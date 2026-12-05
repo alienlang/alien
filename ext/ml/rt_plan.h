@@ -56,7 +56,11 @@ typedef enum {
     /* CR1-W3 end */
     POP_KERNEL_LAUNCH,
     POP_CPU_FUSED,
-    POP_PAGED_ATTN_APPEND
+    POP_PAGED_ATTN_APPEND,
+    /* CR3-W1 begin */
+    POP_ALLOC,
+    POP_TOPK_F32
+    /* CR3-W1 end */
 } RtPlanOpKind;
 
 typedef enum {
@@ -207,6 +211,29 @@ struct RtCompiledPlan {
     RtDtype cg_out_dtype[RT_PLAN_MAX_IO];
     int cg_n_scratch;
     RtPlanCgBuf cg_scratch_bufs[RT_PLAN_MAX_CG_BUFS];
+    /* CR3-W1 begin */
+    /* Zero-copy replay. A staged input is copied into the plan-owned cg_in_bufs[i] before every
+     * replay; a bound input is read in place at the caller address captured in cg_in_ptrs[i],
+     * so a replay may run only while that run's input slot still sits at exactly that address
+     * (same signature, live handle). Graph-safe plans never write their inputs (see
+     * rt_plan_is_cgraph_safe), so in-place reads match the staged snapshot bit for bit. */
+    CUdeviceptr cg_in_ptrs[RT_PLAN_MAX_IO];
+    bool cg_in_bound[RT_PLAN_MAX_IO];
+    /* Bind policy: inputs whose caller address held for RT_PLAN_BIND_STREAK consecutive runs are
+     * bound by one recapture; an input that later moves is recaptured staged and never bound
+     * again, and a second move disables binding for the plan (at most 3 extra captures). */
+    bool cg_bind_want[RT_PLAN_MAX_IO];
+    bool cg_bind_never[RT_PLAN_MAX_IO];
+    CUdeviceptr cg_last_ptr[RT_PLAN_MAX_IO];
+    uint32_t cg_ptr_streak[RT_PLAN_MAX_IO];
+    bool cg_bind_enable;
+    bool cg_bind_pending;
+    uint64_t cg_binds, cg_unbinds, cg_in_copies, cg_in_skipped;
+    /* Remaining replay copies (staged inputs, outputs) go through one batch-copy launch per 128
+     * (ALIEN_ML_PLAN_CG_BATCH_COPY=0 keeps one cuMemcpyDtoDAsync_v2 per buffer). */
+    bool cg_bcopy_enable;
+    uint64_t cg_copy_batches;
+    /* CR3-W1 end */
     /* CR1-W3 begin */
     /* Per-plan CPU static scratch arena state (greedy interval packing). */
     int *last_use;
@@ -263,6 +290,9 @@ static void rt_plan_cg_destroy(RtState *st, RtCompiledPlan *pl) {
     }
     pl->cg_exec = NULL;
     pl->cg_n_in = 0; pl->cg_n_out = 0; pl->cg_n_scratch = 0;
+    /* CR3-W1: bound inputs belong to the caller and were never cuMemFree'd above (dev_ptr 0). */
+    memset(pl->cg_in_ptrs, 0, sizeof(pl->cg_in_ptrs));
+    memset(pl->cg_in_bound, 0, sizeof(pl->cg_in_bound));
     memset(pl->cg_in_bufs, 0, sizeof(pl->cg_in_bufs));
     memset(pl->cg_out_bufs, 0, sizeof(pl->cg_out_bufs));
     memset(pl->cg_scratch_bufs, 0, sizeof(pl->cg_scratch_bufs));
@@ -651,14 +681,21 @@ static void rt_plan_info_payload(const RtCompiledPlan *pl, char *buf, size_t sz)
     /* CR1-W3 begin */
     snprintf(buf, sz,
              "ops=%d cgraph=%d replays=%llu captures=%llu "
-             "arena_bytes=%zu arena_runs=%llu arena_builds=%llu arena_last_host_allocs=%llu",
+             "arena_bytes=%zu arena_runs=%llu arena_builds=%llu arena_last_host_allocs=%llu "
+             "cg_bind=%d cg_binds=%llu cg_unbinds=%llu cg_in_copies=%llu cg_in_skipped=%llu cg_copy_batches=%llu",
              pl->n_ops, pl->cgraph_enable ? 1 : 0,
              (unsigned long long)pl->cg_replays,
              (unsigned long long)pl->cg_captures,
              pl->arena_bytes,
              (unsigned long long)pl->arena_runs,
              (unsigned long long)pl->arena_builds,
-             (unsigned long long)pl->arena_last_host_allocs);
+             (unsigned long long)pl->arena_last_host_allocs,
+             pl->cg_bind_enable ? 1 : 0,
+             (unsigned long long)pl->cg_binds,
+             (unsigned long long)pl->cg_unbinds,
+             (unsigned long long)pl->cg_in_copies,
+             (unsigned long long)pl->cg_in_skipped,
+             (unsigned long long)pl->cg_copy_batches);
     /* CR1-W3 end */
 }
 
@@ -869,6 +906,82 @@ bad:
     return false;
 }
 
+/* CR3-W1 begin */
+/* ALLOC <dtype> <numel>: a zero-filled plan register (e.g. the index output of TOPK_F32 or a
+ * KERNEL_LAUNCH 'w' buffer). The byte size is checked here, so a run fails only on OOM. */
+static bool rt_plan_parse_alloc(char **toks, int ntoks, RtPlanOp *op, char *errbuf, size_t errsz) {
+    size_t nbytes = 0, es = 0;
+    if (ntoks != 3 || !rt_parse_dtype(toks[1], &op->dtype) || (es = rt_dtype_size(op->dtype)) == 0 ||
+        !rt_parse_i64(toks[2], &op->dims[0]) || op->dims[0] < 0 ||
+        __builtin_mul_overflow((size_t)op->dims[0], es, &nbytes) || nbytes > RT_MAX_SLOT_BYTES) {
+        snprintf(errbuf, errsz, "bad plan ALLOC (expects ALLOC <dtype> <numel>, 0 <= bytes <= limit)");
+        return false;
+    }
+    op->kind = POP_ALLOC;
+    return true;
+}
+
+/* TOPK_F32 <scores> <B> <N> <K> <idx-reg>: the indices land in a plan register (normally an ALLOC
+ * i64[B*K]) so the op never writes a caller tensor and stays CUDA-Graph capturable. */
+static bool rt_plan_parse_topk(char **toks, int ntoks, int n_inputs, int cur_op, int *last_use,
+                               RtPlanOp *op, char *errbuf, size_t errsz) {
+    int64_t bn = 0, bk = 0;
+    if (ntoks != 6 ||
+        !rt_plan_parse_ref(toks[1], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
+        !rt_parse_i64(toks[2], &op->dims[0]) || !rt_parse_i64(toks[3], &op->dims[1]) ||
+        !rt_parse_i64(toks[4], &op->dims[2]) ||
+        !rt_plan_parse_ref(toks[5], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz)) {
+        if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan TOPK_F32");
+        return false;
+    }
+    if (op->refs[1].kind != REF_REG) {
+        snprintf(errbuf, errsz, "plan TOPK_F32 indices must be a plan register (r:<i>, e.g. ALLOC i64 B*K)");
+        return false;
+    }
+    if (op->dims[0] < 0 || op->dims[1] < 0 || op->dims[2] < 0 || op->dims[2] > op->dims[1] ||
+        op->dims[1] > INT32_MAX || op->dims[0] > INT32_MAX ||
+        __builtin_mul_overflow(op->dims[0], op->dims[1], &bn) || __builtin_mul_overflow(op->dims[0], op->dims[2], &bk)) {
+        snprintf(errbuf, errsz, "plan TOPK_F32 needs 0 <= K <= N < 2^31");
+        return false;
+    }
+    op->kind = POP_TOPK_F32;
+    return true;
+}
+
+/* Executes ALLOC: zero-filled on both backends (cuMemsetD8Async is a capturable memset node), so
+ * a register never exposes recycled pool bytes. A failed fill releases the slot (no handle leak). */
+static bool rt_plan_exec_alloc(RtState *st, const RtPlanOp *op, uint64_t *out_h,
+                               char *errcode, char *errbuf, size_t errsz) {
+    int slot = rt_alloc_slot_ex(st, op->dtype, op->dims[0], true, out_h, errbuf, errsz);
+    if (slot < 0) {
+        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+        return false;
+    }
+    RtSlot *s = &st->slots[slot];
+    if (st->is_cuda && s->nbytes > 0 &&
+        st->cu.cuMemsetD8Async(s->dev_ptr, 0, s->nbytes, st->cu.stream) != CUDA_SUCCESS) {
+        rt_free_slot_idx(st, slot);
+        *out_h = 0;
+        strcpy(errcode, "ERR_CUDA");
+        snprintf(errbuf, errsz, "plan ALLOC zero fill failed");
+        return false;
+    }
+    return true;
+}
+
+/* Executes TOPK_F32 on the session backend; the index register must still be live. */
+static bool rt_plan_exec_topk(RtState *st, const RtPlanOp *op, const uint64_t *reg_h, RtSlot *const *in_slots,
+                              uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    RtSlot *sx = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+    RtSlot *si = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+    if (!sx || !si || !si->in_use) {
+        strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
+    }
+    if (st->is_cuda) return rt_cuda_topk_f32(st, sx, op->dims[0], op->dims[1], op->dims[2], si, out_h, errcode, errbuf, errsz);
+    return rt_op_topk_f32(st, sx, op->dims[0], op->dims[1], op->dims[2], si, out_h, errcode, errbuf, errsz);
+}
+/* CR3-W1 end */
+
 static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
                              int n_inputs, int cur_op, int *last_use,
                              RtPlanOp *op, char *errbuf, size_t errsz) {
@@ -884,6 +997,11 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
         op->kind = POP_FILL;
         return true;
     }
+    /* CR3-W1 begin */
+    if (strcmp(v, "ALLOC") == 0) return rt_plan_parse_alloc(toks, ntoks, op, errbuf, errsz);
+    if (strcmp(v, "TOPK_F32") == 0)
+        return rt_plan_parse_topk(toks, ntoks, n_inputs, cur_op, last_use, op, errbuf, errsz);
+    /* CR3-W1 end */
     if (strcmp(v, "CPU_FUSED") == 0) {
         if (st->is_cuda) {
             snprintf(errbuf, errsz, "CPU_FUSED requires a CPU backend");
@@ -1714,6 +1832,13 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
         pl->cgraph_enable = (en && en[0] == '1' && en[1] == '\0');
     }
     pl->cg_mutates_ext = rt_plan_mutates_ext(pl);
+    /* CR3-W1: zero-copy bound replay inputs (ALIEN_ML_PLAN_CG_BIND=0 keeps every input staged). */
+    if (pl->cgraph_enable) {
+        const char *ben = getenv("ALIEN_ML_PLAN_CG_BIND");
+        pl->cg_bind_enable = !(ben && ben[0] == '0' && ben[1] == '\0');
+        const char *cen = getenv("ALIEN_ML_PLAN_CG_BATCH_COPY");
+        pl->cg_bcopy_enable = !(cen && cen[0] == '0' && cen[1] == '\0');
+    }
     st->plans[slot_id] = pl;
     *out_plan_id = pl->id;
     return true;
@@ -2081,6 +2206,12 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
     switch (op->kind) {
         case POP_CPU_FUSED:
             return rt_plan_cpu_fused(st, op->cpu_fused, in_slots, out_h, errcode, errbuf, errsz);
+        /* CR3-W1 begin */
+        case POP_ALLOC:
+            return rt_plan_exec_alloc(st, op, out_h, errcode, errbuf, errsz);
+        case POP_TOPK_F32:
+            return rt_plan_exec_topk(st, op, reg_h, in_slots, out_h, errcode, errbuf, errsz);
+        /* CR3-W1 end */
         case POP_FILL:
             if (st->is_cuda) return rt_cuda_fill(st, op->dtype, op->dims[0], &op->scalar, out_h, errcode, errbuf, errsz);
             return rt_op_fill(st, op->dtype, op->dims[0], &op->scalar, out_h, errcode, errbuf, errsz);
@@ -2717,6 +2848,105 @@ static bool rt_plan_cg_sig_match(const RtCompiledPlan *pl,
     return true;
 }
 
+/* CR3-W1 begin */
+/* Bind only steady-state plans: one recapture is amortized over the long replay tail. */
+#define RT_PLAN_BIND_STREAK 16
+
+/* Replay gate for bound inputs: true when every bound input of this run still sits at its
+ * captured address and no bind recapture is pending. Otherwise the live graph is destroyed and
+ * the caller falls through to the capture path, which re-records this run (the warm-up runs
+ * every op eagerly, so the result is exact). A bound input that moved is never bound again. */
+static bool rt_plan_cg_bind_gate(RtState *st, RtCompiledPlan *pl, RtSlot *const *in_slots, int ni) {
+    bool moved = false;
+    for (int i = 0; i < ni; ++i) {
+        if (!pl->cg_in_bound[i] || in_slots[i]->dev_ptr == pl->cg_in_ptrs[i]) continue;
+        moved = true;
+        pl->cg_bind_want[i] = false;
+        pl->cg_bind_never[i] = true;
+        pl->cg_ptr_streak[i] = 0;
+    }
+    if (!moved && !pl->cg_bind_pending) return true;
+    /* Two moves in one plan: its callers re-allocate inputs, so stop binding (bounds recaptures). */
+    if (moved && ++pl->cg_unbinds >= 2) {
+        pl->cg_bind_enable = false;
+        memset(pl->cg_bind_want, 0, sizeof(pl->cg_bind_want));
+    }
+    rt_plan_cg_destroy(st, pl);
+    return false;
+}
+
+/* Records each input's caller address after a run that used (or just built) the graph. Once, when
+ * some input kept its address for RT_PLAN_BIND_STREAK runs, arms one recapture that binds every
+ * input stable that long; plans that already bound or unbound are never re-armed. */
+static void rt_plan_cg_track_ptrs(RtCompiledPlan *pl, RtSlot *const *in_slots, int ni) {
+    bool may_arm = pl->cg_bind_enable && pl->cg_binds == 0 && pl->cg_unbinds == 0 && !pl->cg_bind_pending;
+    bool arm = false;
+    for (int i = 0; i < ni; ++i) {
+        CUdeviceptr p = in_slots[i]->dev_ptr;
+        if (p == pl->cg_last_ptr[i]) {
+            if (pl->cg_ptr_streak[i] < UINT32_MAX) pl->cg_ptr_streak[i]++;
+        } else {
+            pl->cg_last_ptr[i] = p;
+            pl->cg_ptr_streak[i] = 1;
+        }
+        arm = arm || (may_arm && !pl->cg_bind_never[i] && pl->cg_ptr_streak[i] >= RT_PLAN_BIND_STREAK);
+    }
+    if (!arm) return;
+    for (int i = 0; i < ni; ++i)
+        pl->cg_bind_want[i] = !pl->cg_bind_never[i] && pl->cg_ptr_streak[i] >= RT_PLAN_BIND_STREAK;
+    pl->cg_bind_pending = true;
+}
+
+/* Stages every replay input the graph does not read in place into its plan-owned buffer. */
+static bool rt_plan_cg_stage_inputs(RtState *st, RtCompiledPlan *pl, RtSlot *const *in_slots) {
+    static RtCudaCopy copies[RT_PLAN_MAX_IO];
+    int n = 0;
+    for (int i = 0; i < pl->cg_n_in; ++i) {
+        if (pl->cg_in_bound[i] || pl->cg_in_nbytes[i] == 0) {
+            pl->cg_in_skipped++;
+            continue;
+        }
+        pl->cg_in_copies++;
+        copies[n++] = (RtCudaCopy){ pl->cg_in_bufs[i].dev_ptr, in_slots[i]->dev_ptr, pl->cg_in_nbytes[i] };
+    }
+    return rt_cuda_copy_many(st, copies, n, pl->cg_bcopy_enable, &pl->cg_copy_batches);
+}
+
+/* Copies the replayed graph's outputs into the freshly reserved output slots. */
+static bool rt_plan_cg_copy_outputs(RtState *st, RtCompiledPlan *pl, const uint64_t *out_hs) {
+    static RtCudaCopy copies[RT_PLAN_MAX_IO];
+    int n = 0;
+    for (int j = 0; j < pl->cg_n_out; ++j)
+        if (pl->cg_out_nbytes[j] > 0)
+            copies[n++] = (RtCudaCopy){ st->slots[rt_handle_slot(out_hs[j])].dev_ptr, pl->cg_out_bufs[j].dev_ptr,
+                                        pl->cg_out_nbytes[j] };
+    return rt_cuda_copy_many(st, copies, n, pl->cg_bcopy_enable, &pl->cg_copy_batches);
+}
+
+/* Capture-time input setup: bound inputs keep the caller address, the rest get a plan-owned
+ * staging buffer filled from the caller's tensor. Returns false on allocation / copy failure. */
+static bool rt_plan_cg_prepare_input(RtState *st, RtCompiledPlan *pl, int i, const RtSlot *in_s) {
+    if (!in_s) return false;
+    pl->cg_in_nbytes[i] = in_s->nbytes;
+    pl->cg_in_numel[i] = in_s->numel;
+    pl->cg_in_dtype[i] = in_s->dtype;
+    pl->cg_n_in = i + 1;
+    if (pl->cg_bind_enable && pl->cg_bind_want[i] && !pl->cg_bind_never[i] && in_s->dev_ptr) {
+        pl->cg_in_bound[i] = true;
+        pl->cg_in_ptrs[i] = in_s->dev_ptr;
+        return true;
+    }
+    size_t a = 0;
+    if (!rt_cuda_alloc_dev(st, in_s->alloc_bytes ? in_s->alloc_bytes : 1, &pl->cg_in_bufs[i].dev_ptr, &a))
+        return false;
+    pl->cg_in_bufs[i].alloc_bytes = a;
+    pl->cg_in_ptrs[i] = pl->cg_in_bufs[i].dev_ptr;
+    return in_s->nbytes == 0 ||
+           st->cu.cuMemcpyDtoDAsync_v2(pl->cg_in_bufs[i].dev_ptr, in_s->dev_ptr,
+                                       in_s->nbytes, st->cu.stream) == CUDA_SUCCESS;
+}
+/* CR3-W1 end */
+
 /* PLAN_RUN is serialized by the dispatcher. Keep the infrequently used CUDA
  * capture scratch on the heap for reuse across runs, not in each RPC frame. */
 typedef struct {
@@ -2858,7 +3088,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     if (cg_alias) rt_plan_cg_destroy(st, pl);
     if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable && !pl->cg_disabled &&
         !cg_alias && rt_plan_cg_sig_match(pl, in_slots, (int)ni) &&
-        rt_plan_ref_handles_live(st, pl)) {
+        rt_plan_ref_handles_live(st, pl) && rt_plan_cg_bind_gate(st, pl, in_slots, (int)ni)) {
         int n_alloced = 0;
         bool launched = false;
         /* Reserve every output slot before any copy or launch: a full slot table then fails the
@@ -2871,24 +3101,11 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
             }
             n_alloced = j + 1;
         }
-        for (int i = 0; i < pl->cg_n_in; ++i) {
-            RtSlot *in_s = in_slots[i];
-            if (pl->cg_in_nbytes[i] > 0 &&
-                st->cu.cuMemcpyDtoDAsync_v2(pl->cg_in_bufs[i].dev_ptr, in_s->dev_ptr,
-                                            pl->cg_in_nbytes[i], st->cu.stream) != CUDA_SUCCESS) {
-                goto cg_replay_fail;
-            }
-        }
+        if (!rt_plan_cg_stage_inputs(st, pl, in_slots)) goto cg_replay_fail;
         /* From here a failure may follow a (partial) graph run that already updated tables. */
         launched = true;
         if (st->cu.cuGraphLaunch(pl->cg_exec, st->cu.stream) != CUDA_SUCCESS) goto cg_replay_fail;
-        for (int j = 0; j < pl->cg_n_out; ++j) {
-            if (pl->cg_out_nbytes[j] > 0 &&
-                st->cu.cuMemcpyDtoDAsync_v2(st->slots[rt_handle_slot(out_hs[j])].dev_ptr, pl->cg_out_bufs[j].dev_ptr,
-                                            pl->cg_out_nbytes[j], st->cu.stream) != CUDA_SUCCESS) {
-                strcpy(errcode, "ERR_CUDA"); goto cg_replay_fail;
-            }
-        }
+        if (!rt_plan_cg_copy_outputs(st, pl, out_hs)) { strcpy(errcode, "ERR_CUDA"); goto cg_replay_fail; }
         if (rt_cuda_sync(st) != CUDA_SUCCESS) { strcpy(errcode, "ERR_CUDA"); goto cg_replay_fail; }
         if (nd) {
             for (int j = 0; j < pl->cg_n_out; ++j) {
@@ -2903,6 +3120,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
             for (uint64_t d = 0; d < nd; ++d) rt_free_slot_idx(st, donate_slots[d]);
         }
         pl->cg_replays++;
+        rt_plan_cg_track_ptrs(pl, in_slots, (int)ni); /* CR3-W1 */
         rt_plan_send_outputs(st, fd, req_id, out_hs, pl->cg_n_out);
         return;
 cg_replay_fail:
@@ -2975,22 +3193,9 @@ cg_replay_fail:
          * (otherwise the warmup pool entries would be consumed by cg_in_bufs). */
         rt_plan_cg_destroy(st, pl);
         bool prep_ok = true;
-        for (int i = 0; i < (int)ni && prep_ok; ++i) {
-            RtSlot *in_s = in_slots[i];
-            size_t a = 0;
-            if (!in_s || !rt_cuda_alloc_dev(st, in_s->alloc_bytes ? in_s->alloc_bytes : 1,
-                                            &pl->cg_in_bufs[i].dev_ptr, &a)) { prep_ok = false; break; }
-            pl->cg_in_bufs[i].alloc_bytes = a;
-            pl->cg_in_nbytes[i] = in_s->nbytes;
-            pl->cg_in_numel[i] = in_s->numel;
-            pl->cg_in_dtype[i] = in_s->dtype;
-            pl->cg_n_in = i + 1;
-            if (in_s->nbytes > 0 &&
-                st->cu.cuMemcpyDtoDAsync_v2(pl->cg_in_bufs[i].dev_ptr, in_s->dev_ptr,
-                                            in_s->nbytes, st->cu.stream) != CUDA_SUCCESS) {
-                prep_ok = false; break;
-            }
-        }
+        /* CR3-W1: staged inputs get a plan-owned copy, bound inputs keep the caller address. */
+        for (int i = 0; i < (int)ni && prep_ok; ++i)
+            prep_ok = rt_plan_cg_prepare_input(st, pl, i, in_slots[i]);
         if (prep_ok && rt_cuda_sync(st) != CUDA_SUCCESS) prep_ok = false;
 
         /* CRITICAL-4 + H-1: warm-up eager pass pre-fills st->cu_pool with buffers of
@@ -3040,8 +3245,9 @@ cg_replay_fail:
             for (int i = 0; i < (int)ni; ++i) {
                 RtSlot *s = &plan_capture_scratch->in_slots[i];
                 *s = *in_slots[i];
-                s->dev_ptr = pl->cg_in_bufs[i].dev_ptr;
-                s->alloc_bytes = pl->cg_in_bufs[i].alloc_bytes;
+                /* CR3-W1: a bound input's synthetic slot names the caller's own buffer. */
+                s->dev_ptr = pl->cg_in_ptrs[i];
+                if (!pl->cg_in_bound[i]) s->alloc_bytes = pl->cg_in_bufs[i].alloc_bytes;
                 s->host_ptr = NULL;
                 s->is_cuda = true;
                 s->in_use = true;
@@ -3245,6 +3451,15 @@ plan_exec:
         }
         pl->cg_captured = true;
         pl->cg_captures++;
+        /* CR3-W1 begin */
+        {
+            bool any_bound = false;
+            for (int i = 0; i < pl->cg_n_in; ++i) any_bound = any_bound || pl->cg_in_bound[i];
+            if (any_bound) pl->cg_binds++;
+            pl->cg_bind_pending = false;
+            rt_plan_cg_track_ptrs(pl, in_slots, (int)ni);
+        }
+        /* CR3-W1 end */
         /* Reserve every output slot before the first launch: a full slot table then fails the
          * run cleanly (the recorded graph never ran and is kept for the next run). */
         int n_alloced = 0;
