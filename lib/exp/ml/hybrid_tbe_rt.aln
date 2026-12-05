@@ -1,9 +1,9 @@
 ;;; lib/exp/ml/hybrid_tbe_rt.aln -- Typed runtime wrappers for hybrid host/HBM embeddings
 ;;;
 ;;; Thin imperative shell over exp.ml.runtime's rt-rpc and rt-rpc-i64 for the
-;;; HYBRID_TBE_* verb family, with zero !dyn. Configuration, batch, scalar,
-;;; dense, and QComms validation lives in exp.ml.hybrid_tbe and runs before
-;;; any RPC is sent, so an invalid call never reaches the daemon. BF16
+;;; HYBRID_TBE_* verb family, with zero !dyn. The wrappers validate configuration
+;;; and explicit arguments before RPC. The daemon validates live handles and
+;;; their tensor shapes, CSR contents, row ID ranges, and cache capacity. BF16
 ;;; transfers carry pre-encoded BF16 slots and INT8 transfers carry one row
 ;;; packet per row ([4-byte float scale + dim signed int8] packed into u8);
 ;;; callers upload those encodings with the runtime upload verbs first, this
