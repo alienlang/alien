@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C: a fully annotated trait program, the shape --strict-types accepts; every lowered impl
+;; helper and every specialization carries its concrete parameter and return types.
+(struct Point (px i64) (py i64))
+
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64))
+
+(trait (Show a)
+  (show ((x a)) -> str))
+
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+(impl (Show i64) (def show ((x i64)) -> str (str x)))
+(impl (Ord Point) (def cmp ((x Point) (y Point)) -> i64 (- (Point-px x) (Point-px y))))
+(impl (Show Point) (def show ((x Point)) -> str (str (Point-py x))))
+
+(def (describe (a Ord Show)) ((x a) (y a)) -> str
+  (cat (show x) (str (cmp x y))))
+
+(def main () -> (list i64)
+  (list (len (describe 12 3)) (len (describe (make-Point 4 56) (make-Point 1 0)))))

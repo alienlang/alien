@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C: a trait with no methods is rejected.
+(trait (Ord a))
+(def main () -> i64 0)

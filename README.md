@@ -21,6 +21,7 @@ For updates follow [@yarivs](http://x.com/yarivs).
 - **Zero Syntax Overhead**: Pure S-expression ASTs eliminate parser ceremony and syntax edge cases, letting AI agents generate, edit, and transform code reliably while compiling directly to native x86-64 and AArch64 machine code.
 - **Pure & Immutable by Default**: All values are strictly immutable and functions are pure unless explicitly tagged with [transitive capabilities](docs/verification-and-security.md#5-static-effect--capability-system-caps--dyn) (`!io`, `!net`, `!try`), giving deterministic tests, data-race-free parallelism, stronger compiler optimization, static `--caps none` containment, and 1-to-1 Lean 4 proofs ([why purity matters](#4-pure-by-default--static-capability-checking)).
 - **Optional Strong Static Typing**: Gradual static typing (generic ADTs, parameterized containers, nullable `(? T)` and closed unions `(or T1 T2 ...)` with flow-sensitive narrowing, fixed-arity `(tuple ...)`, parameterized `(future T)`, typed actors `(pid M)`, typed `&rest`, checked `(values ...)` and typed `lambda`/`bind`, effect-polymorphic `(fn ... !e)` and effect-parameterized [`(struct (Router !e) ...)`](docs/language-guide.md#effect-parameterized-struct-data--type-e), [length-indexed vectors `(vec T N)`](docs/language-guide.md#length-indexed-vectors-vec-t-n), and affine uniqueness [`!T`](docs/language-guide.md#explicit-affine-unique-types-t)) catches bugs early and unlocks unboxed native speed, zero-allocation in-place updates, and AVX2 SIMD. Dial checking per command from [`--no-typecheck`](docs/cli-and-tooling.md#--no-typecheck-reference--compatibility) through default gradual typing to opt-in [`--strict-types`](docs/cli-and-tooling.md#--strict-types-reference--compatibility) ([Language Guide](docs/language-guide.md#data-types-generics-struct-data-and-match)).
+- **Lightweight Traits & Constrained Generics**: Declare named method interfaces with `trait`, provide concrete implementations with `impl`, and constrain generic type parameters (`(a Ord)`, `(a Eq Ord)`, composable with effect variables `!e`). Dispatch is resolved statically by monomorphization with no dictionaries, no vtables, and zero runtime overhead ([Language Guide](docs/language-guide.md#lightweight-traits--constrained-generics-trait-impl)).
 - **Explicit, Contained Error Handling**: Replaces unchecked exceptions with three clear layers (safe default lookups, pure [`Option`](lib/result.aln#L19)/[`Result`](lib/result.aln#L22) values, and isolated [`!try`](docs/language-guide.md#layer-3-nestable-try-fault-boundaries-xa-try--actor-supervision) / Erlang-style actor supervision) so expected errors stay explicit and unexpected faults stay contained ([Error Handling Model](docs/language-guide.md#error-handling-model-rusterlang-3-layer-split)).
 - **Built-In Formal Verification (Beyond Rust-Style Safety)**: Write a function with an inline contract and get free mathematical guarantees against regressions across **every possible input**, not just tested cases or memory safety alone (`0` static hazards vs `145` in Rust; **13/13** auto-proved freebie theorems in [`contracts_demo.lean`](bench/verify/contracts_demo.lean) plus **512** kernel-checked Lean 4 theorems with `0 sorry`; [verifiability benchmarks](#verifiability--token-efficiency)).
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
@@ -166,6 +167,19 @@ export function totalPair(scores: Scores, k1: string, k2: string): Result<bigint
 ```
 
 Notice that `(def (swap a b) ((p (pair a b))) ...)` attaches the **type parameters** `<A, B>` to the function name and places the value parameters in the next list. See [Reading Alien Types: TypeScript, Rust & Lean 4 Mental Translation](docs/language-guide.md#reading-alien-types-typescript-rust--lean-4-mental-translation) for the full mapping (including Rust ownership for `!T` unique handles and Lean 4 for verified refinements).
+
+Generic type parameters can also carry lightweight trait bounds (`trait` / `impl`), resolved statically by monomorphization with zero runtime overhead ([Language Guide](docs/language-guide.md#lightweight-traits--constrained-generics-trait-impl)):
+
+```lisp
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64)
+  (eqv ((x a) (y a)) -> bool))
+(impl (Ord i64)
+  (def cmp ((x i64) (y i64)) -> i64 (if (fx< x y) -1 (if (fx> x y) 1 0)))
+  (def eqv ((x i64) (y i64)) -> bool (fx= x y)))
+(def (max-of (a Ord)) ((x a) (y a)) -> a
+  (if (fx> (cmp x y) 0) x y))
+```
 
 ### 3. Human-Readable Code Review (`--render`)
 

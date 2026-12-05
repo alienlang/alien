@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C: one trait declaring several methods, implemented for two different types.
+(trait (Show a)
+  (show ((x a)) -> str)
+  (tag ((x a)) -> sym)
+  (width ((x a)) -> i64))
+
+(impl (Show i64)
+  (def show ((x i64)) -> str (str x))
+  (def tag ((x i64)) -> sym 'int)
+  (def width ((x i64)) -> i64 (len (str x))))
+
+(impl (Show str)
+  (def show ((x str)) -> str x)
+  (def tag ((x str)) -> sym 'text)
+  (def width ((x str)) -> i64 (len x)))
+
+(def main () -> (list i64)
+  (list (len (show 1234)) (width 1234) (if (equal (tag 7) 'int) 1 0)
+        (len (show "hello")) (width "hello") (if (equal (tag "s") 'text) 1 0)))

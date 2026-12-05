@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 823 fns, 0 structs | 74 effectful]
+// [Alien pure view (go) | 832 fns, 0 structs | 75 effectful]
 // effects: sys-exec=25
 package alien
 
@@ -515,15 +515,55 @@ func xaoEparamSymP(x any) bool {
 	)
 }
 
-// Validate generic type and effect parameter symbols in a function header, rejecting empty, duplicate, and invalid ! names.
+// Trait names name a Wave-T9C trait, never a builtin type, effect sigil or module-qualified symbol, so a constraint
+// naming one of those is malformed and must fail closed rather than silently type-check.
+func xaoTraitNameP(x any) bool {
+	return alAnd(
+		xaoNonNilSymP(x),
+		func() any {
+			return func() any {
+				low := stringDowncase(alStr(x))
+				return ((alLen(low) > 0) &&
+					(!(alAt(low, 0) == 33)) &&
+					(!alTruthy(xaoStrHasSlash(low))) &&
+					(!alTruthy(xaoReservedTypeAliasNameP(low))))
+			}()
+		},
+	)
+}
+
+// Recognize a Wave-T9C constrained generic binder `(tyvar TraitName)` in a def header tail; a 1 or 3+ element list,
+// a non-symbol member, or a builtin type name in trait position is rejected so the whole header stays invalid.
+func xaoFnHdrConstraintP(x any) bool {
+	return alAnd(
+		xaoListLenEq(x, 2),
+		func() any {
+			return alAnd(xaoNonNilSymP(alHead(x)), func() any { return xaoTraitNameP(alHead(alTail(x))) })
+		},
+	)
+}
+
+// Reduce a header-tail entry to the binder it introduces: the tyvar of a `(tyvar TraitName)` constraint, else itself.
+func xaoFnHdrParamBinder(p any) any {
+	if pairp(p) {
+		return alHead(p)
+	} else {
+		return p
+	}
+}
+
+// Validate generic type, constrained `(tyvar TraitName)`, and effect parameter symbols in a function header,
+// rejecting empty, duplicate, and invalid ! names.
 func xaoFnHdrParamsValidLoop(xs any, seen any) bool {
 	if (xs == nil) {
 		return true
 	} else if (!pairp(xs)) {
 		return nil
 	} else {
-		p := alHead(xs)
-		if (!alTruthy(xaoNonNilSymP(p))) {
+		p0 := alHead(xs)
+		cstr := pairp(p0)
+		p := xaoFnHdrParamBinder(p0)
+		if ((alTruthy(cstr) && (!alTruthy(xaoFnHdrConstraintP(p0)))) || (!alTruthy(xaoNonNilSymP(p)))) {
 			return nil
 		} else {
 			low := stringDowncase(alStr(p))
@@ -534,7 +574,7 @@ func xaoFnHdrParamsValidLoop(xs any, seen any) bool {
 			} else if alHas(seen, low) {
 				return nil
 			} else if (alAt(low, 0) == 33) {
-				if alTruthy(xaoEparamSymP(p)) {
+				if ((!alTruthy(cstr)) && alTruthy(xaoEparamSymP(p))) {
 					return xaoFnHdrParamsValidLoop(alTail(xs), alPut(seen, low, true))
 				} else {
 					panic("non-exhaustive")
@@ -548,22 +588,24 @@ func xaoFnHdrParamsValidLoop(xs any, seen any) bool {
 	}
 }
 
-// Tail-recursively extract either value type params (want-eff=nil) or effect params (want-eff=t) from a header tail.
+// Tail-recursively extract either value type params (want-eff=nil) or effect params (want-eff=t) from a header tail,
+// reporting a constrained `(tyvar TraitName)` binder as the plain value type param `tyvar`.
 func xaoFnHdrFilterParamsLoop(xs any, wantEff bool, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
 	} else {
-		p := alHead(xs)
-		isEff := xaoSymBangP(p)
+		p0 := alHead(xs)
+		isEff := alAnd((!pairp(p0)), func() any { return xaoSymBangP(p0) })
 		return xaoFnHdrFilterParamsLoop(
 			alTail(xs),
 			wantEff,
-			func() any { if alEq(isEff, wantEff) { return alCons(p, acc) }; return acc }(),
+			func() any { if alEq(isEff, wantEff) { return alCons(xaoFnHdrParamBinder(p0), acc) }; return acc }(),
 		)
 	}
 }
 
-// Validate a def/def-/defun/defun-local header: a non-empty symbol or (name p1 ...) of unique type/effect params.
+// Validate a def/def-/defun/defun-local header: a non-empty symbol or (name p1 ...) of unique type, constrained
+// `(tyvar TraitName)`, and effect params.
 func xaoFnHdrValidP(hdr any) any {
 	if (alTruthy(xaoNonNilSymP(hdr)) && (alLen(alStr(hdr)) > 0)) {
 		return true
@@ -592,7 +634,8 @@ func xaoFnHdrName(hdr any) any {
 	}
 }
 
-// Extract value type parameters (excluding !e effect params) from a parameterized function header, or nil.
+// Extract value type parameters (excluding !e effect params, constrained binders reduced to their tyvar) from a
+// parameterized function header, or nil.
 func xaoFnHdrTparams(hdr any) any {
 	if (pairp(hdr) && alTruthy(xaoFnHdrValidP(hdr))) {
 		return xaoFnHdrFilterParamsLoop(alTail(hdr), nil, nil)
@@ -12252,12 +12295,15 @@ func xaoKnownFieldTypeP(x any) bool {
 	)
 }
 
-// Collect generic struct type parameter names into a lowercase set for field-list disambiguation.
+// Collect generic struct and function type parameter names into a lowercase set for field-list disambiguation and
+// typing; a constrained `(tyvar TraitName)` binder registers its tyvar, so it types exactly like a plain type param.
 func xaoTparamsSet(tps []any, acc XaoUniqStrSet) XaoUniqStrSet {
 	if (tps == nil) {
 		return acc
 	} else if symbolp(alHead(tps)) {
 		return xaoTparamsSet(alTail(tps), alPut(acc, stringDowncase(alStr(alHead(tps))), true))
+	} else if (pairp(alHead(tps)) && alTruthy(xaoNonNilSymP(alHead(alHead(tps))))) {
+		return xaoTparamsSet(alTail(tps), alPut(acc, stringDowncase(alStr(alHead(alHead(tps)))), true))
 	} else {
 		return xaoTparamsSet(alTail(tps), acc)
 	}
@@ -12293,7 +12339,21 @@ func xaoExtractStructFields(r2 any) any {
 	return xaoExtractStructFieldsWith(r2, map[any]any{})
 }
 
-// Collect all top-level definitions (defuns, defvars, structs, ADTs, and module-qualified names) that shadow builtins.
+// A trait method name is callable wherever the trait is in scope and dispatches to an impl, so it shadows any
+// same-named builtin for the whole file; bodyless member specs contribute only their head symbol.
+func xaoShadowTraitMembers(ms []any, acc XaoUniqShadowSet) XaoUniqShadowSet {
+	if (ms == nil) {
+		return acc
+	} else {
+		m := alHead(ms)
+		return xaoShadowTraitMembers(
+			alTail(ms),
+			func() any { if (pairp(m) && alTruthy(xaoNonNilSymP(alHead(m)))) { return xaoPutSymBoth(acc, alHead(m)) }; return acc }(),
+		)
+	}
+}
+
+// Collect all top-level definitions (defuns, defvars, structs, ADTs, traits, and module-qualified names) that shadow builtins.
 func xaoCollectTopShadow(forms []any, acc XaoUniqShadowSet) XaoUniqShadowSet {
 	if (forms == nil) {
 		return acc
@@ -12337,6 +12397,13 @@ func xaoCollectTopShadow(forms []any, acc XaoUniqShadowSet) XaoUniqShadowSet {
 				sub := xaoCollectTopShadow(alTail(alTail(f)), map[any]any{})
 				var acc1 XaoUniqShadowSet = xaoShadowPrefixAll(mapKeys(sub), sub, mpfx, acc)
 				return xaoCollectTopShadow(alTail(forms), acc1)
+			} else if alTruthy(xaoOptTraitFormP(f)) {
+				return xaoCollectTopShadow(
+					alTail(forms),
+					xaoShadowTraitMembers(alTail(alTail(f)), xaoPutSymType(acc, alHead(alHead(alTail(f))))),
+				)
+			} else if alTruthy(xaoOptImplFormP(f)) {
+				return xaoCollectTopShadow(alTail(forms), xaoCollectTopShadow(alTail(alTail(f)), acc))
 			} else {
 				return xaoCollectTopShadow(alTail(forms), acc)
 			}
@@ -13089,6 +13156,62 @@ func xaoOptOneDefunForm(f any, laws any, maxIters any, nodeCap any, impureFns an
 	)
 }
 
+// Optimize the `def` members of an `(impl (Trait Type) ...)` block with the per-defun optimizer, keeping every
+// non-def member verbatim, and accumulate defun/rewrite/verified counts and Lean certificate records in source order.
+func xaoOptImplMembersLoop(ms any, laws any, maxIters any, nodeCap any, impureFns any, topShadow any, requireLeanCert any, bmap any, aliases any, acc any, crecs any, dcnt any, rcnt any, vcnt any) (any, any, any) {
+	if (ms == nil) {
+		return reverse(acc), []any{dcnt, rcnt, vcnt}, reverse(crecs)
+	} else {
+		m := alHead(ms)
+		if alTruthy(xaoOptDefunFormP(m)) {
+			nm, dd, dr, dv, mcrecs := xaoOptOneDefunFormA(
+	m,
+	laws,
+	maxIters,
+	nodeCap,
+	impureFns,
+	topShadow,
+	requireLeanCert,
+	bmap,
+	aliases,
+)
+			return xaoOptImplMembersLoop(
+				alTail(ms),
+				laws,
+				maxIters,
+				nodeCap,
+				impureFns,
+				topShadow,
+				requireLeanCert,
+				bmap,
+				aliases,
+				alCons(nm, acc),
+				func() any { if (mcrecs == nil) { return crecs }; return xaoRevAppend(mcrecs, crecs) }(),
+				alWrap((dcnt + dd)),
+				alWrap((rcnt + dr)),
+				alWrap((vcnt + dv)),
+			)
+		} else {
+			return xaoOptImplMembersLoop(
+				alTail(ms),
+				laws,
+				maxIters,
+				nodeCap,
+				impureFns,
+				topShadow,
+				requireLeanCert,
+				bmap,
+				aliases,
+				alCons(m, acc),
+				crecs,
+				dcnt,
+				rcnt,
+				vcnt,
+			)
+		}
+	}
+}
+
 // Pure per-form optimizer with alias map `aliases`, returning (values opt-form dcnt rcnt vcnt crecs-list).
 func xaoOptOneTopFormA(f any, laws any, maxIters any, nodeCap any, impureFns any, topShadow any, modExps any, requireLeanCert any, bmap any, allowPar any, aliases any) any {
 	if alTruthy(xaoOptModuleFormP(f)) {
@@ -13112,11 +13235,26 @@ func xaoOptOneTopFormA(f any, laws any, maxIters any, nodeCap any, impureFns any
 )
 			return alValues(alCons(alSym("module"), alCons(alHead(alTail(f)), mobody)), alAt(mcnts, 0), alAt(mcnts, 1), alAt(mcnts, 2), mcrecs)
 		}
-	} else if (pairp(f) &&
-		alTruthy(xaoDefunHeadP(alHead(f))) &&
-		(xaoProperListLen(f) >= 4) &&
-		alTruthy(xaoFnHdrValidP(alHead(alTail(f)))) &&
-		alTruthy(xaoProperListP(nth(2, f)))) {
+	} else if alTruthy(xaoOptImplFormP(f)) {
+		implShadow := xaoShadowMerge(topShadow, xaoCollectTopShadow(alTail(alTail(f)), map[any]any{}))
+		ibody, icnts, icrecs := xaoOptImplMembersLoop(
+	alTail(alTail(f)),
+	laws,
+	maxIters,
+	nodeCap,
+	impureFns,
+	implShadow,
+	requireLeanCert,
+	bmap,
+	aliases,
+	nil,
+	nil,
+	0,
+	0,
+	0,
+)
+		return alValues(alCons(alSym("impl"), alCons(alHead(alTail(f)), ibody)), alAt(icnts, 0), alAt(icnts, 1), alAt(icnts, 2), icrecs)
+	} else if alTruthy(xaoOptDefunFormP(f)) {
 		return xaoOptOneDefunFormA(
 			f,
 			laws,
@@ -13371,9 +13509,12 @@ func xaoOptProgramChunk(pforms any, laws any, maxIters any, nodeCap any, impureF
 }
 
 // AST-weighted 4-chunk deterministic splitter for balanced 4-core pmap-vec dispatch
-// Estimate optimization work weight for a top-level form using its AST size (defuns and modules weighted, others 1).
+// Estimate optimization work weight for a top-level form using its AST size (defuns, modules and impls weighted, others 1).
 func xaoFormOptWeight(f any) int64 {
-	if (pairp(f) && (alTruthy(xaoDefunHeadP(alHead(f))) || alEq(alHead(f), alSym("module")))) {
+	if (pairp(f) &&
+		(alTruthy(xaoDefunHeadP(alHead(f))) ||
+			alEq(alHead(f), alSym("module")) ||
+			alEq(alHead(f), alSym("impl")))) {
 		return alWrap((xaoAstSize(f) + 1))
 	} else {
 		return 1
@@ -26225,6 +26366,477 @@ func xaoStTestT9b(laws any, tmpDir any, rulesResult any) any {
 	)
 }
 
+// Self-test Wave-T9C trait support: constrained generic `(tyvar TraitName)` headers, verbatim `(trait ...)` and impl
+// wrapper preservation, impl member optimization, fail-closed malformed constraints, and sequential/parallel parity.
+// !caps: (!io !fs-ro !try)
+func xaoStTestT9c(laws any, tmpDir any) any {
+	emptySym := alSym("")
+	hdrOk := alAnd(
+		xaoFnHdrValidP([]any{alSym("max-of"), []any{alSym("a"), alSym("ord")}}),
+		func() any {
+			return alAnd(
+				alEqual(xaoFnHdrName(
+					[]any{
+						alSym("max-of"),
+						[]any{alSym("a"), alSym("ord")},
+						[]any{alSym("b"), alSym("show")},
+						alSym("!e"),
+					},
+				), alSym("max-of")),
+				func() any {
+					return alAnd(
+						alEqual(xaoFnHdrTparams(
+							[]any{
+								alSym("max-of"),
+								[]any{alSym("a"), alSym("ord")},
+								[]any{alSym("b"), alSym("show")},
+								alSym("!e"),
+							},
+						), []any{alSym("a"), alSym("b")}),
+						func() any {
+							return alAnd(
+								alEqual(xaoFnHdrEparams(
+									[]any{
+										alSym("max-of"),
+										[]any{alSym("a"), alSym("ord")},
+										[]any{alSym("b"), alSym("show")},
+										alSym("!e"),
+									},
+								), []any{alSym("!e")}),
+								func() any {
+									return alAnd(
+										alHas(xaoTparamsSet(
+											xaoFnHdrTparams(
+												[]any{
+													alSym("max-of"),
+													[]any{alSym("a"), alSym("ord")},
+													[]any{alSym("b"), alSym("show")},
+													alSym("!e"),
+												},
+											),
+											map[any]any{},
+										), "a"),
+										func() any {
+											return alAnd(
+												alHas(xaoTparamsSet(
+													xaoFnHdrTparams(
+														[]any{
+															alSym("max-of"),
+															[]any{alSym("a"), alSym("ord")},
+															[]any{alSym("b"), alSym("show")},
+															alSym("!e"),
+														},
+													),
+													map[any]any{},
+												), "b"),
+												func() any {
+													return alAnd(
+														xaoFnHdrValidP([]any{alSym("mix"), alSym("a"), []any{alSym("b"), alSym("ord")}, alSym("!e")}),
+														func() any {
+															return (alEqual(xaoFnHdrTparams([]any{alSym("mix"), alSym("a"), []any{alSym("b"), alSym("ord")}, alSym("!e")}), []any{alSym("a"), alSym("b")}) &&
+																alEqual(xaoFnHdrEparams([]any{alSym("mix"), alSym("a"), []any{alSym("b"), alSym("ord")}, alSym("!e")}), []any{alSym("!e")}) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("i64")}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("str")}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("bool")}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("vec")}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("map")}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("fn")}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("type")}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a")}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("ord"), alSym("extra")}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), nil}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), "Ord"}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), 7}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{[]any{alSym("a")}, alSym("ord")}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("!e"), alSym("ord")}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("!e")}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{true, alSym("ord")}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("i64"), alSym("ord")}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a/b"), alSym("ord")}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("m/Ord")}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{emptySym, alSym("ord")}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), emptySym}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("ord")}, []any{alSym("a"), alSym("show")}}) == nil) &&
+																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("ord")}, alSym("a")}) == nil))
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	r1 := xaoStReport(
+		"t9c-constrained-generic-headers",
+		hdrOk,
+		"(tyvar TraitName) binders accepted and typed as value type params; builtin trait names, wrong arity, non-symbols, ! binders, '/' names and duplicates rejected",
+	)
+	r2 := xaoStCheckProg(
+		"t9c-trait-roundtrip",
+		alCat("(trait (Ord a) (cmp ((x a) (y a)) -> i64 (ensures (fx>= 1 0))) (eqv ((x a) (y a)) -> bool))\n", "(def plain ((n i64)) -> i64 (fx+ n 0))\n"),
+		[]any{
+			[]any{
+				alSym("trait"),
+				[]any{alSym("ord"), alSym("a")},
+				[]any{
+					alSym("cmp"),
+					[]any{[]any{alSym("x"), alSym("a")}, []any{alSym("y"), alSym("a")}},
+					alSym("->"),
+					alSym("i64"),
+					[]any{alSym("ensures"), []any{alSym("fx>="), 1, 0}},
+				},
+				[]any{
+					alSym("eqv"),
+					[]any{[]any{alSym("x"), alSym("a")}, []any{alSym("y"), alSym("a")}},
+					alSym("->"),
+					alSym("bool"),
+				},
+			},
+			[]any{
+				alSym("def"),
+				alSym("plain"),
+				[]any{[]any{alSym("n"), alSym("i64")}},
+				alSym("->"),
+				alSym("i64"),
+				alSym("n"),
+			},
+		},
+		laws,
+	)
+	r3 := xaoStCheckProg(
+		"t9c-impl-members-optimized",
+		alCat("(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (+ x 0))", " (def eqv ((x i64) (y i64)) -> bool (fx= (fx+ x 0) y)))\n"),
+		[]any{
+			[]any{
+				alSym("impl"),
+				[]any{alSym("ord"), alSym("i64")},
+				[]any{
+					alSym("def"),
+					alSym("cmp"),
+					[]any{[]any{alSym("x"), alSym("i64")}, []any{alSym("y"), alSym("i64")}},
+					alSym("->"),
+					alSym("i64"),
+					alSym("x"),
+				},
+				[]any{
+					alSym("def"),
+					alSym("eqv"),
+					[]any{[]any{alSym("x"), alSym("i64")}, []any{alSym("y"), alSym("i64")}},
+					alSym("->"),
+					alSym("bool"),
+					[]any{alSym("fx="), alSym("x"), alSym("y")},
+				},
+			},
+		},
+		laws,
+	)
+	r4 := xaoStCheckProg(
+		"t9c-impl-malformed-passthrough",
+		alCat("(impl (Ord) (def c1 ((x i64)) -> i64 (fx+ x 0)))\n", "(impl (i64 i64) (def c2 ((x i64)) -> i64 (fx+ x 0)))\n", "(impl (Ord i64 Extra) (def c3 ((x i64)) -> i64 (fx+ x 0)))\n", "(impl (Ord i64) \"doc\" (def c4 ((x i64)) -> i64 (fx+ x 0)))\n"),
+		[]any{
+			[]any{
+				alSym("impl"),
+				[]any{alSym("ord")},
+				[]any{
+					alSym("def"),
+					alSym("c1"),
+					[]any{[]any{alSym("x"), alSym("i64")}},
+					alSym("->"),
+					alSym("i64"),
+					[]any{alSym("fx+"), alSym("x"), 0},
+				},
+			},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("i64"), alSym("i64")},
+				[]any{
+					alSym("def"),
+					alSym("c2"),
+					[]any{[]any{alSym("x"), alSym("i64")}},
+					alSym("->"),
+					alSym("i64"),
+					[]any{alSym("fx+"), alSym("x"), 0},
+				},
+			},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("ord"), alSym("i64"), alSym("extra")},
+				[]any{
+					alSym("def"),
+					alSym("c3"),
+					[]any{[]any{alSym("x"), alSym("i64")}},
+					alSym("->"),
+					alSym("i64"),
+					[]any{alSym("fx+"), alSym("x"), 0},
+				},
+			},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("ord"), alSym("i64")},
+				"doc",
+				[]any{
+					alSym("def"),
+					alSym("c4"),
+					[]any{[]any{alSym("x"), alSym("i64")}},
+					alSym("->"),
+					alSym("i64"),
+					alSym("x"),
+				},
+			},
+		},
+		laws,
+	)
+	r5 := xaoStCheckProg(
+		"t9c-constrained-generic-body-optimized",
+		"(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (n i64)) -> a (progn (fx* n 8) x))\n",
+		[]any{
+			[]any{
+				alSym("def"),
+				[]any{
+					alSym("max-of"),
+					[]any{alSym("a"), alSym("ord")},
+					[]any{alSym("b"), alSym("show")},
+					alSym("!e"),
+				},
+				[]any{
+					[]any{alSym("x"), alSym("a")},
+					[]any{alSym("y"), alSym("a")},
+					[]any{alSym("n"), alSym("i64")},
+				},
+				alSym("->"),
+				alSym("a"),
+				[]any{alSym("progn"), []any{alSym("fxshl"), alSym("n"), 3}, alSym("x")},
+			},
+		},
+		laws,
+	)
+	r6 := xaoStCheckProg(
+		"t9c-malformed-constraint-kept",
+		alCat("(def (bad-ty (a i64)) ((n i64)) -> i64 (fx+ n 0))\n", "(def (bad-arity (a Ord Extra)) ((n i64)) -> i64 (fx+ n 0))\n", "(def (bad-dup (a Ord) (a Show)) ((n i64)) -> i64 (fx+ n 0))\n"),
+		[]any{
+			[]any{
+				alSym("def"),
+				[]any{alSym("bad-ty"), []any{alSym("a"), alSym("i64")}},
+				[]any{[]any{alSym("n"), alSym("i64")}},
+				alSym("->"),
+				alSym("i64"),
+				[]any{alSym("fx+"), alSym("n"), 0},
+			},
+			[]any{
+				alSym("def"),
+				[]any{alSym("bad-arity"), []any{alSym("a"), alSym("ord"), alSym("extra")}},
+				[]any{[]any{alSym("n"), alSym("i64")}},
+				alSym("->"),
+				alSym("i64"),
+				[]any{alSym("fx+"), alSym("n"), 0},
+			},
+			[]any{
+				alSym("def"),
+				[]any{alSym("bad-dup"), []any{alSym("a"), alSym("ord")}, []any{alSym("a"), alSym("show")}},
+				[]any{[]any{alSym("n"), alSym("i64")}},
+				alSym("->"),
+				alSym("i64"),
+				[]any{alSym("fx+"), alSym("n"), 0},
+			},
+		},
+		laws,
+	)
+	mgSrc := alCat("(defmacro twice (e) (list 'fx+ e e))\n", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n", "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (twice (fx+ x 0)))", " (def eqv ((x i64) (y i64)) -> bool (fx= (fx+ x 0) y)))\n", "(def plain ((n i64)) -> i64 (fx+ n 0))\n")
+	mgP := xaoParseProgram(mgSrc)
+	mgOk := alAnd(
+		alHead(mgP),
+		func() any {
+			return func() any {
+				mgOf, mgSv, _mgCr := xaoOptimizeProgramGuarded(alTail(mgP), laws, 4, 250, nil, tmpDir)
+				return (alEqual(mgOf, []any{
+						[]any{
+							alSym("defmacro"),
+							alSym("twice"),
+							[]any{alSym("e")},
+							[]any{alSym("list"), []any{alSym("quote"), alSym("fx+")}, alSym("e"), alSym("e")},
+						},
+						[]any{
+							alSym("trait"),
+							[]any{alSym("ord"), alSym("a")},
+							[]any{
+								alSym("cmp"),
+								[]any{[]any{alSym("x"), alSym("a")}, []any{alSym("y"), alSym("a")}},
+								alSym("->"),
+								alSym("i64"),
+							},
+						},
+						[]any{
+							alSym("impl"),
+							[]any{alSym("ord"), alSym("i64")},
+							[]any{
+								alSym("def"),
+								alSym("cmp"),
+								[]any{[]any{alSym("x"), alSym("i64")}, []any{alSym("y"), alSym("i64")}},
+								alSym("->"),
+								alSym("i64"),
+								[]any{alSym("twice"), []any{alSym("fx+"), alSym("x"), 0}},
+							},
+							[]any{
+								alSym("def"),
+								alSym("eqv"),
+								[]any{[]any{alSym("x"), alSym("i64")}, []any{alSym("y"), alSym("i64")}},
+								alSym("->"),
+								alSym("bool"),
+								[]any{alSym("fx="), alSym("x"), alSym("y")},
+							},
+						},
+						[]any{
+							alSym("def"),
+							alSym("plain"),
+							[]any{[]any{alSym("n"), alSym("i64")}},
+							alSym("->"),
+							alSym("i64"),
+							alSym("n"),
+						},
+					}) &&
+					(alAt(mgSv, 0) == 3) &&
+					(alAt(mgSv, 1) == 2))
+			}()
+		},
+	)
+	r7 := xaoStReport(
+		"t9c-macro-guard-impl-member",
+		mgOk,
+		"trait/impl keep the file out of strict mode; the macro-calling impl member is restored verbatim, defuns=3 rewritten=2",
+	)
+	parSrc := alCat("(trait (Ord a) (cmp ((x a) (y a)) -> i64) (eqv ((x a) (y a)) -> bool))\n", "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (fx- (fx+ x y) y))", " (def eqv ((x i64) (y i64)) -> bool (fx= (fx+ x 0) y)))\n", "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 (fx+ 1 2)))\n", "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (n i64)) -> a (progn (fx* n 8) x))\n", "(def q0 ((x i64)) -> i64 (fx+ x 0))\n", "(def q1 ((x i64)) -> i64 (fx* x 8))\n", "(def q2 ((x i64)) -> i64 (fx- x x))\n", "(def q3 ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))\n", "(def q4 ((x i64)) -> i64 (fx+ (fx* 3 4) (fx- 10 5)))\n", "(def q5 ((x i64)) -> i64 (if t (fx+ x 0) 9))\n")
+	parP := xaoParseLisp(parSrc)
+	parOk := alAnd(
+		alHead(parP),
+		func() any {
+			return func() any {
+				pf := alTail(parP)
+				imp := xaoFindImpureDefuns(pf)
+				sh := xaoCollectTopShadow(pf, map[any]any{})
+				bmap := xaoBuiltinLawNamesMap()
+				parOf, parSv, parCr := xaoOptimizeProgramCert(pf, laws, 4, 250)
+				seqOf, seqCnt, seqCr := xaoOptProgramSeqLoop(pf, laws, 4, 250, imp, sh, true, bmap, nil, nil, nil, 0, 0, 0)
+				ncOf, _ncD, ncRc, ncVc, ncOn, ncNn := xaoOptimizeProgram(pf, laws, 4, 250)
+				leanPar := xaoEmitLeanProofText(parCr, laws)
+				leanSeq := xaoEmitLeanProofText(seqCr, laws)
+				return alAnd(
+					alEqual(parOf, seqOf),
+					func() any {
+						return alAnd(
+							(alAt(parSv, 0) == alAt(seqCnt, 0)),
+							func() any {
+								return alAnd(
+									(alAt(parSv, 1) == alAt(seqCnt, 1)),
+									func() any {
+										return alAnd(
+											(alAt(parSv, 2) == alAt(seqCnt, 2)),
+											func() any {
+												return alAnd(
+													alEqual(leanPar, leanSeq),
+													func() any {
+														return alAnd(
+															(alAt(parSv, 0) == 10),
+															func() any {
+																return alAnd(
+																	(alAt(parSv, 1) == 9),
+																	func() any {
+																		return alAnd(
+																			(alAt(parSv, 2) == 9),
+																			func() any {
+																				return alAnd(
+																					xaoStrContainsP(leanPar, "theorem opt_cmp_sound "),
+																					func() any {
+																						return alAnd(
+																							xaoStrContainsP(leanPar, "theorem opt_cmp_sound_1 "),
+																							func() any {
+																								return alAnd(
+																									xaoStrContainsP(leanPar, "theorem opt_eqv_sound "),
+																									func() any {
+																										return (alEqual(nth(0, parOf), nth(0, pf)) &&
+																											(ncRc == 10) &&
+																											(ncVc == 10) &&
+																											(ncNn < ncOn) &&
+																											alEqual(nth(3, ncOf), []any{
+																												alSym("def"),
+																												[]any{
+																													alSym("max-of"),
+																													[]any{alSym("a"), alSym("ord")},
+																													[]any{alSym("b"), alSym("show")},
+																													alSym("!e"),
+																												},
+																												[]any{
+																													[]any{alSym("x"), alSym("a")},
+																													[]any{alSym("y"), alSym("a")},
+																													[]any{alSym("n"), alSym("i64")},
+																												},
+																												alSym("->"),
+																												alSym("a"),
+																												[]any{alSym("progn"), []any{alSym("fxshl"), alSym("n"), 3}, alSym("x")},
+																											}))
+																									},
+																								)
+																							},
+																						)
+																					},
+																				)
+																			},
+																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			}()
+		},
+	)
+	r8 := xaoStReport(
+		"t9c-trait-impl-parallel-parity",
+		parOk,
+		"10 top-forms (trait + 2 impls + constrained generic) pmap-vec AST, count & Lean4 cert exact parity, defuns=10 certified=9 uncertified-rewritten=10",
+	)
+	return alAnd(
+		r1,
+		func() any {
+			return alAnd(
+				r2,
+				func() any {
+					return alAnd(
+						r3,
+						func() any {
+							return alAnd(
+								r4,
+								func() any {
+									return alAnd(
+										r5,
+										func() any {
+											return alAnd(r6, func() any { return alAnd(r7, func() any { return r8 }) })
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // R29 adversarial soundness regressions: quote arity, lambda totality, module/import visibility, case catch-all, and cert float arith.
 // !caps: (!io !fs !try)
 func xaoStTestR29Soundness(laws any, tmpDir any) any {
@@ -26656,6 +27268,7 @@ func xaoRunSelfTestIn(tmpDir any) any {
 		xaoStTestW8Fixes(laws, tmpDir),
 		xaoStTestT9a(laws, tmpDir),
 		xaoStTestT9b(laws, tmpDir, rulesResult),
+		xaoStTestT9c(laws, tmpDir),
 		xaoStTestR29Soundness(laws, tmpDir),
 		func() any {
 			badVer := xaoVerifyOneStepCtx(
@@ -27250,6 +27863,88 @@ func xaoOptModuleFormP(f any) bool {
 		symbolp(alHead(alTail(f))))
 }
 
+// Wave-T9C trait declaration shape `(trait (TraitName tyvar) member-spec ...)`: recognized only so the form is kept
+// verbatim and its method names shadow same-named builtins; anything else is an ordinary opaque top-level form.
+func xaoOptTraitFormP(f any) bool {
+	return alAnd(
+		pairp(f),
+		func() any {
+			return alAnd(
+				alEq(alHead(f), alSym("trait")),
+				func() any {
+					return alAnd(
+						(xaoProperListLen(f) >= 2),
+						func() any {
+							return alAnd(
+								xaoListLenEq(alHead(alTail(f)), 2),
+								func() any {
+									return alAnd(
+										xaoTraitNameP(alHead(alHead(alTail(f)))),
+										func() any {
+											return xaoTraitNameP(alHead(alTail(alHead(alTail(f)))))
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Wave-T9C impl shape `(impl (TraitName ConcreteType) def ...)` the optimizer recurses into (shared by the optimizer,
+// defun counting, the protect pass and the restore pass); the concrete type may be any type name, builtins included.
+func xaoOptImplFormP(f any) bool {
+	return alAnd(
+		pairp(f),
+		func() any {
+			return alAnd(
+				alEq(alHead(f), alSym("impl")),
+				func() any {
+					return alAnd(
+						(xaoProperListLen(f) >= 2),
+						func() any {
+							return alAnd(
+								xaoListLenEq(alHead(alTail(f)), 2),
+								func() any {
+									return alAnd(
+										xaoTraitNameP(alHead(alHead(alTail(f)))),
+										func() any {
+											return xaoNonNilSymP(alHead(alTail(alHead(alTail(f)))))
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Defun form shape the per-defun optimizer accepts, shared by the top-level branch, impl members and defun counting.
+func xaoOptDefunFormP(f any) bool {
+	return alAnd(
+		pairp(f),
+		func() any {
+			return alAnd(
+				xaoDefunHeadP(alHead(f)),
+				func() any {
+					return alAnd(
+						(xaoProperListLen(f) >= 4),
+						func() any {
+							return alAnd(xaoFnHdrValidP(alHead(alTail(f))), func() any { return xaoProperListP(nth(2, f)) })
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Def form the optimizer would rewrite whose tail mentions a known macro call, so it must be kept verbatim.
 func xaoMgGuardedDefP(f any, macros any) bool {
 	return alAnd(
@@ -27293,6 +27988,14 @@ func xaoMgProtectLoop(forms []any, macros any, acc []any, n int64) ([]any, int64
 				alTail(forms),
 				macros,
 				alCons(alCons(alSym("module"), alCons(alHead(alTail(f)), sub)), acc),
+				n2,
+			)
+		} else if alTruthy(xaoOptImplFormP(f)) {
+			sub, n2 := xaoMgProtectLoop(alTail(alTail(f)), macros, nil, n)
+			return xaoMgProtectLoop(
+				alTail(forms),
+				macros,
+				alCons(alCons(alSym("impl"), alCons(alHead(alTail(f)), sub)), acc),
 				n2,
 			)
 		} else if alTruthy(xaoMgGuardedDefP(f, macros)) {
@@ -27341,6 +28044,25 @@ func xaoMgRestoreLoop(forms []any, oforms []any, macros any, acc []any) struct{ 
 			} else {
 				return alCons(nil, nil)
 			}
+		} else if alTruthy(xaoOptImplFormP(f)) {
+			if (pairp(of) &&
+				alEq(alHead(of), alSym("impl")) &&
+				pairp(alTail(of)) &&
+				alEqual(alHead(alTail(of)), alHead(alTail(f)))) {
+				sub := xaoMgRestoreLoop(alTail(alTail(f)), alTail(alTail(of)), macros, nil)
+				if alTruthy(alHead(sub)) {
+					return xaoMgRestoreLoop(
+						alTail(forms),
+						alTail(oforms),
+						macros,
+						alCons(alCons(alSym("impl"), alCons(alHead(alTail(f)), alTail(sub))), acc),
+					)
+				} else {
+					return sub
+				}
+			} else {
+				return alCons(nil, nil)
+			}
 		} else if alTruthy(xaoMgGuardedDefP(f, macros)) {
 			return xaoMgRestoreLoop(alTail(forms), alTail(oforms), macros, alCons(f, acc))
 		} else {
@@ -27363,7 +28085,9 @@ func xaoMgDeclHeadP(hd AlSym) bool {
 				alEq(hd, alSym("type")) ||
 				alEq(hd, alSym("module")) ||
 				alEq(hd, alSym("import")) ||
-				alEq(hd, alSym("export")))
+				alEq(hd, alSym("export")) ||
+				alEq(hd, alSym("trait")) ||
+				alEq(hd, alSym("impl")))
 		},
 	)
 }
@@ -27418,6 +28142,12 @@ func xaoMgScanToplevel(forms []any, strict bool, m XaoSymSet) struct{ Head bool;
 		} else if (symbolp(alHead(f)) && alEq(alHead(f), alSym("module")) && alTruthy(xaoProperListP(f))) {
 			r := xaoMgScanToplevel(alTail(alTail(f)), strict, m)
 			return xaoMgScanToplevel(alTail(forms), alHead(r), alTail(r))
+		} else if (symbolp(alHead(f)) &&
+			alEq(alHead(f), alSym("impl")) &&
+			(!(alHas(m, alHead(f)))) &&
+			alTruthy(xaoProperListP(f))) {
+			r := xaoMgScanToplevel(alTail(alTail(f)), strict, m)
+			return xaoMgScanToplevel(alTail(forms), alHead(r), alTail(r))
 		} else if (symbolp(alHead(f)) && alTruthy(xaoMgDeclHeadP(alHead(f))) && (!(alHas(m, alHead(f))))) {
 			return xaoMgScanToplevel(
 				alTail(forms),
@@ -27440,7 +28170,7 @@ func xaoMgScanToplevel(forms []any, strict bool, m XaoSymSet) struct{ Head bool;
 	}
 }
 
-// Count valid defun forms at top level and inside modules (for fail-closed stats when imports are unresolved).
+// Count valid defun forms at top level and inside modules and impls (for fail-closed stats when imports are unresolved).
 func xaoCountDefuns(forms []any, acc int64) int64 {
 	if (forms == nil) {
 		return acc
@@ -27451,11 +28181,9 @@ func xaoCountDefuns(forms []any, acc int64) int64 {
 			(xaoProperListLen(f) >= 2) &&
 			symbolp(alHead(alTail(f)))) {
 			return xaoCountDefuns(alTail(forms), xaoCountDefuns(alTail(alTail(f)), acc))
-		} else if (pairp(f) &&
-			alTruthy(xaoDefunHeadP(alHead(f))) &&
-			(xaoProperListLen(f) >= 4) &&
-			alTruthy(xaoFnHdrValidP(alHead(alTail(f)))) &&
-			alTruthy(xaoProperListP(nth(2, f)))) {
+		} else if alTruthy(xaoOptImplFormP(f)) {
+			return xaoCountDefuns(alTail(forms), xaoCountDefuns(alTail(alTail(f)), acc))
+		} else if alTruthy(xaoOptDefunFormP(f)) {
 			return xaoCountDefuns(alTail(forms), alWrap((acc + 1)))
 		} else {
 			return xaoCountDefuns(alTail(forms), acc)
