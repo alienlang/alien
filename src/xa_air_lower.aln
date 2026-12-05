@@ -11837,6 +11837,41 @@
          (s10 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (car ret)) src) (cdr ret))))
     (xa-air-h2l-open-blk (car join) (list (list dst "val" nil)) nil s10)))
 
+;; Inline certified affine `strbuf-push-byte!` updates for nursery-resident builders with spare capacity.
+;; Old-space, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
+(def- xa-air-h2l-emit-strbuf-push-byte (args kf dst st)
+  (let* ((sb-op (nth 1 args)) (b-op (nth 2 args))
+         (src (xa-air-h2l-st-src st))
+         (slow (xa-air-h2l-fresh-blk st))
+         (fail (car slow))
+         (join (xa-air-h2l-fresh-blk (cdr slow)))
+         (sbm (xa-air-h2l-emit-fresh "i64" "l.tc.load" (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) (cdr join)))
+         (s0 (xa-air-h2l-guard "l.ne" (list (list 'var (car sbm)) (list 'imm-i 2)) fail src (cdr sbm)))
+         (s1 (xa-air-h2l-emit-subtag-guard sb-op 208 fail src s0))
+         (s2 (if kf s1 (xa-air-h2l-emit-fix-guard b-op fail src s1)))
+         (vw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list sb-op) s2))
+         (obj (xa-air-h2l-emit-fresh "i64" "l.sub" (list (list 'var (car vw)) (list 'imm-i 5)) (cdr vw)))
+         (owner (xa-air-h2l-emit-fresh "i64" "call.rt"
+                  (list (list 'imm-sym "rt_w1d_in_nursery") (list 'var (car obj))) (cdr obj)))
+         (s3 (xa-air-h2l-guard "l.ne" (list (list 'var (car owner)) (list 'imm-i 0)) fail src (cdr owner)))
+         (nr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") sb-op (list 'imm-i 3)) s3))
+         (capr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") sb-op (list 'imm-i 11)) (cdr nr)))
+         (s4 (xa-air-h2l-guard "l.ult" (list (list 'var (car nr)) (list 'var (car capr))) fail src (cdr capr)))
+         (bw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list b-op) s4))
+         (raw (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car bw)) (list 'imm-i 3)) (cdr bw)))
+         (b8 (xa-air-h2l-emit-fresh "i8" "l.trunc" (list (list 'imm-type "i8") (list 'var (car raw))) (cdr raw)))
+         (s5 (xa-air-h2l-emit-facts nil "l.storex"
+               (list (list 'imm-type "i8") sb-op (list 'var (car nr)) (list 'imm-i 1) (list 'imm-i 19)
+                 (list 'var (car b8))) nil nil (cdr b8)))
+         (n1 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car nr)) (list 'imm-i 1)) s5))
+         (s6 (xa-air-h2l-emit-facts nil "l.store"
+               (list (list 'imm-type "i64") sb-op (list 'imm-i 3) (list 'var (car n1))) nil nil (cdr n1)))
+         (s7 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (xa-air-v-op-arg1 sb-op)) src) s6))
+         (s8 (xa-air-h2l-open-blk fail nil (list "cold") s7))
+         (ret (xa-air-h2l-emit-fresh "val" "call.rt" args s8))
+         (s9 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (car ret)) src) (cdr ret))))
+    (xa-air-h2l-open-blk (car join) (list (list dst "val" nil)) nil s9)))
+
 ;; Lower a length read whose exact value a dominating fact proved (a `len == N` guard edge, or an
 ;; `h.vec.new` of `N` elements) as that fixnum constant: no header load at all. Alien vectors never change
 ;; length, so the fact holds for every later read of the same value.
@@ -13295,6 +13330,17 @@
                  (equal (xa-air-v-op-type (nth 2 args) valtbl) "val")
                  (equal (xa-air-v-op-type (nth 3 args) valtbl) "val"))
             (xa-air-h2l-emit-packed-set cname args dst st0))
+           ((and (equal cname "rt_fbip_strbuf_push_byte")
+                 (not (null dst))
+                 (fx= (xa-list-len args) 3)
+                 (eq (xa-air-v-op-tag (nth 1 args)) 'var)
+                 (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
+                 (equal (xa-air-v-op-type (nth 2 args) valtbl) "val"))
+            (let* ((b-op (nth 2 args))
+                   (kf (or (equal ak2 "fix")
+                           (xa-air-h2l-op-is-kind-p b-op kmap "fix")
+                           (xa-air-h2l-op-known-fix-p b-op valtbl blocks))))
+              (xa-air-h2l-emit-strbuf-push-byte args kf dst st0)))
            ((and (equal cname "rt_b_bytes_u32_at") (fx= (xa-list-len args) 3)
                  (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
                  (equal (xa-air-v-op-type (nth 2 args) valtbl) "val")

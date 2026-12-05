@@ -4853,6 +4853,11 @@
              (values t (list (if (xaire-fixnum-p iv) iv (xaire-wrap-arena iv astk))))
              (values nil (list 'trap "type" "rt_i64_to_val expects i64"))))
          (values nil (list 'trap "arity" "rt_i64_to_val expects 1 arg"))))
+      ;; Virtual AIR-L heap values never live in a native nursery, so in-place fast paths take the checked call.rt.
+      ((equal rname "rt_w1d_in_nursery")
+       (if (= (xaire-list-len vals) 1)
+         (values t (list (xaire-mk-i64 0)))
+         (values nil (list 'trap "arity" "rt_w1d_in_nursery expects 1 arg"))))
       ((string-eq-at rname 0 "rt_b_fx")
        (let ((op (xaire-rt-fx-name rname)))
          (if (null op)
