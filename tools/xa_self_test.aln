@@ -655,7 +655,7 @@
         "xa_be_x64" "xa_be_a64" "xa_be_wasm" "xa_be_wasm_isel"
         "xa_comp_mac" "xa_comp_traits" "xa_comp_types" "xa_comp_o2" "xa_comp_caps" "xa_comp_mod"
         "xa_acr_driver" "xa_acr_x64_switch" "xa_acr_a64_switch" "xa_acr_links"
-        "xa_acr_runtime" "xa_acr_dirty_io" "xa_acr_reactor" "xa_acr_par" "xa_acr_pass"
+        "xa_acr_runtime" "xa_acr_dirty_io" "xa_acr_dirty_io_pool" "xa_acr_reactor" "xa_acr_par" "xa_acr_pass"
         "xa_acr_compile" "xa_acr_compile_a64"))
 
 ;; Concatenate all compiler module `.aln` sources in order to verify parity with `xa_compiler_all.aln`.
