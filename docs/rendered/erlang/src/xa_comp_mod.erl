@@ -21709,7 +21709,15 @@ xa_obj_finish_x64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps, Ext
     ),
     T2 = xa_air_m4b_tramp_par_sb_ir_opts(T1, TcR15P),
     TrampIr = xa_append_fast(lists:reverse(xa_air_m4b_tramp_shani_ir(T2)), al_cdr(Pswap)),
-    ExpIr = xa_obj_x64_emit_tramps_td(Exps, LibPfx, TgtDesc, FnLblMap, nil),
+    ExpIr = xa_be_x64_emit_export_c_tramps_td(
+        Exps,
+        LibPfx,
+        TgtDesc,
+        FnLblMap,
+        LibP,
+        xa_air_mod_funcs(Lmod),
+        UIrs
+    ),
     CbIr = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(Cbs, nil), TgtDesc, FnLblMap),
     SaP = xa_obj_sa_anchor_p(LibP, Exps, Cbs),
     SaSlotsP = case al_truthy(SaP) of
