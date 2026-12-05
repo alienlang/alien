@@ -903,8 +903,8 @@
 
 ;; Checks that malformed tooling arguments fail before rendering or benchmark updates.
 (def run-script-cli-group (alien-run tdir env-base fail) (!io !exec)
-  (let* ((render (list alien-run "--lib-dir" "lib" "scripts/render-src.aln"))
-         (bench (list alien-run "--lib-dir" "lib" "scripts/update-bench-docs.aln"))
+  (let* ((render (list alien-run "--lib-dir" "lib" "tools/scripts/render-src.aln"))
+         (bench (list alien-run "--lib-dir" "lib" "tools/scripts/update-bench-docs.aln"))
          (missing (sh/path-join tdir "missing.json"))
          (out (sh/path-join tdir "render-unused"))
          (stamps (sh/path-join tdir "stamps-unused"))
@@ -1004,7 +1004,7 @@
 
 ;; Attacks update-bench-docs with hostile metadata, rounding-boundary metrics, and corrupted BENCH markers in scratch roots.
 (def run-bench-docs-attack-group (alien-run tdir env-base fail) (!io !fs !exec !try)
-  (let* ((bench (list alien-run "--lib-dir" "lib" "scripts/update-bench-docs.aln"))
+  (let* ((bench (list alien-run "--lib-dir" "lib" "tools/scripts/update-bench-docs.aln"))
          (root (sh/path-join tdir "bench-docs-root"))
          (made (mk-bench-docs-root root))
          (_wc (write-file (sh/path-join root "bench/acr/conc_bench/results.json") (hostile-conc-json)))
@@ -1080,7 +1080,7 @@
 
 ;; Checks sync-doc-links anchor/path resolution against GitHub: dropped Unicode punctuation, decoded entities, and %XX links.
 (def run-sync-doc-links-parity-group (alien-run tdir env-base fail) (!io !fs !exec)
-  (let* ((sync (list alien-run "--lib-dir" "lib" "scripts/sync-doc-links.aln"))
+  (let* ((sync (list alien-run "--lib-dir" "lib" "tools/scripts/sync-doc-links.aln"))
          (root (sh/path-join tdir "sdl-root"))
          (_md (sh/mkdir-p (sh/path-join root "docs")))
          (mdot (bytes-str-loop (list 194 183) nil))
