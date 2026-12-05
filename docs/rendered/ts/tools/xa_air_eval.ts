@@ -7662,6 +7662,12 @@ export function xaireCallRt(rname: string, vals: XaaeAnyList, st: XaaeState): un
     } else {
       return [null, [sym("trap"), "arity", "rt_i64_to_val expects 1 arg"]];
     }
+  } else if (al_equal(rname, "rt_w1d_in_nursery")) {
+    if ((xaireListLen(vals) === 1n)) {
+      return [true, [xaireMkI64(0n)]];
+    } else {
+      return [null, [sym("trap"), "arity", "rt_w1d_in_nursery expects 1 arg"]];
+    }
   } else if (al_truthy(stringEqAt(rname, 0n, "rt_b_fx"))) {
     const op = xaireRtFxName(rname);
     if ((op === null)) {

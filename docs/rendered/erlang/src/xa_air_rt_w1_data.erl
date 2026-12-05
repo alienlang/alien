@@ -11213,8 +11213,77 @@ xa_air_rt_w1d_slice_routines() ->
                             [[rlen, i64, ['-', sj, si]]],
                             ['if', ['!=', rlen, lb], [ret, [nil]]],
                             ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, rlen, 6]]]],
-                            ['if', ['==', ['+', ba, si], bb], [ret, [true]]],
-                            [ret, ['if', ['!=', [call, "rt_w1d_eq_bytes_raw", ['+', ba, si], rlen, bb, lb], 0], [true], [nil]]]
+                            [
+                                'let',
+                                [[pa, i64, ['+', ba, si]]],
+                                ['if', ['==', pa, bb], [ret, [true]]],
+                                [
+                                    'if',
+                                    ['<', rlen, 16],
+                                    [
+                                        'let',
+                                        [[a, ptr, ['i64->ptr', pa]], [b, ptr, ['i64->ptr', bb]]],
+                                        [
+                                            'if',
+                                            ['>=', rlen, 8],
+                                            [
+                                                ret,
+                                                [
+                                                    'if',
+                                                    [
+                                                        'and',
+                                                        ['==', [load, i64, a, 0], [load, i64, b, 0]],
+                                                        ['==', [load, i64, a, ['-', rlen, 8]], [load, i64, b, ['-', rlen, 8]]]
+                                                    ],
+                                                    [true],
+                                                    [nil]
+                                                ]
+                                            ]
+                                        ],
+                                        [
+                                            'if',
+                                            ['>=', rlen, 4],
+                                            [
+                                                ret,
+                                                [
+                                                    'if',
+                                                    [
+                                                        'and',
+                                                        ['==', [zext, i64, [load, i32, a, 0]], [zext, i64, [load, i32, b, 0]]],
+                                                        ['==', [zext, i64, [load, i32, a, ['-', rlen, 4]]], [zext, i64, [load, i32, b, ['-', rlen, 4]]]]
+                                                    ],
+                                                    [true],
+                                                    [nil]
+                                                ]
+                                            ]
+                                        ],
+                                        [
+                                            'if',
+                                            ['>=', rlen, 2],
+                                            [
+                                                ret,
+                                                [
+                                                    'if',
+                                                    [
+                                                        'and',
+                                                        ['==', [zext, i64, [load, i16, a, 0]], [zext, i64, [load, i16, b, 0]]],
+                                                        ['==', [zext, i64, [load, i16, a, ['-', rlen, 2]]], [zext, i64, [load, i16, b, ['-', rlen, 2]]]]
+                                                    ],
+                                                    [true],
+                                                    [nil]
+                                                ]
+                                            ]
+                                        ],
+                                        [
+                                            'if',
+                                            ['==', rlen, 1],
+                                            [ret, ['if', ['==', [zext, i64, [load, i8, a, 0]], [zext, i64, [load, i8, b, 0]]], [true], [nil]]]
+                                        ],
+                                        [ret, [true]]
+                                    ]
+                                ],
+                                [ret, ['if', ['!=', [call, "rt_w1d_eq_bytes_raw", pa, rlen, bb, lb], 0], [true], [nil]]]
+                            ]
                         ]
                     ]
                 ]
@@ -11388,9 +11457,7 @@ xa_air_rt_w1d_slice_routines() ->
                     'if',
                     [
                         'or',
-                        ['!=', ['and', ws, 7], 2],
-                        ['!=', ['and', wsub, 7], 2],
-                        ['!=', ['and', wi, 7], 0],
+                        ['!=', ['and', ['or', ['or', ['xor', ws, 2], ['xor', wsub, 2]], wi], 7], 0],
                         ['==', ['tc-load', sandbox], 2]
                     ],
                     [tailcall, "rt_w1d_string_eq_at_full", s, idx, sub]
@@ -11399,52 +11466,81 @@ xa_air_rt_w1d_slice_routines() ->
                     'let*',
                     [
                         [i, i64, [sar, wi, 3]],
-                        [slen, i64, [load, i64, ['i64->ptr', ['-', ws, 2]], 8]],
-                        [n, i64, [load, i64, ['i64->ptr', ['-', wsub, 2]], 8]]
+                        [slen, i64, [load, i64, ['i64->ptr', ws], 6]],
+                        [n, i64, [load, i64, ['i64->ptr', wsub], 6]]
                     ],
-                    ['if', ['or', ['<', i, 0], ['>', i, ['-', slen, n]]], [ret, [nil]]],
+                    ['if', ['or', ['<', slen, n], ['u>', i, ['-', slen, n]]], [ret, [nil]]],
                     [
-                        impl,
+                        'let',
+                        [[a, ptr, ['i64->ptr', ['+', ws, ['+', i, 14]]]], [b, ptr, ['i64->ptr', ['+', wsub, 14]]]],
                         [
-                            'x86-64',
+                            'if',
+                            ['<', n, 16],
                             [
-                                'let',
-                                [[a, ptr, ['i64->ptr', ['+', ws, ['+', i, 14]]]], [b, ptr, ['i64->ptr', ['+', wsub, 14]]]],
+                                progn,
                                 [
                                     'if',
-                                    ['<', n, 16],
+                                    ['>=', n, 8],
                                     [
-                                        progn,
+                                        ret,
                                         [
                                             'if',
-                                            ['>=', n, 8],
                                             [
-                                                progn,
-                                                [
-                                                    'if',
-                                                    [
-                                                        'and',
-                                                        ['==', [load, i64, a, 0], [load, i64, b, 0]],
-                                                        ['==', [load, i64, a, ['-', n, 8]], [load, i64, b, ['-', n, 8]]]
-                                                    ],
-                                                    [ret, [true]]
-                                                ],
-                                                [ret, [nil]]
-                                            ]
-                                        ],
-                                        [
-                                            'let',
-                                            [[j, i64, 0]],
-                                            [
-                                                while,
-                                                ['<', j, n],
-                                                ['if', ['!=', [zext, i64, [load, i8, a, j]], [zext, i64, [load, i8, b, j]]], [ret, [nil]]],
-                                                ['set!', j, ['+', j, 1]]
+                                                'and',
+                                                ['==', [load, i64, a, 0], [load, i64, b, 0]],
+                                                ['==', [load, i64, a, ['-', n, 8]], [load, i64, b, ['-', n, 8]]]
                                             ],
-                                            [ret, [true]]
+                                            [true],
+                                            [nil]
                                         ]
                                     ]
                                 ],
+                                [
+                                    'if',
+                                    ['>=', n, 4],
+                                    [
+                                        ret,
+                                        [
+                                            'if',
+                                            [
+                                                'and',
+                                                ['==', [zext, i64, [load, i32, a, 0]], [zext, i64, [load, i32, b, 0]]],
+                                                ['==', [zext, i64, [load, i32, a, ['-', n, 4]]], [zext, i64, [load, i32, b, ['-', n, 4]]]]
+                                            ],
+                                            [true],
+                                            [nil]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    'if',
+                                    ['>=', n, 2],
+                                    [
+                                        ret,
+                                        [
+                                            'if',
+                                            [
+                                                'and',
+                                                ['==', [zext, i64, [load, i16, a, 0]], [zext, i64, [load, i16, b, 0]]],
+                                                ['==', [zext, i64, [load, i16, a, ['-', n, 2]]], [zext, i64, [load, i16, b, ['-', n, 2]]]]
+                                            ],
+                                            [true],
+                                            [nil]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    'if',
+                                    ['==', n, 1],
+                                    [ret, ['if', ['==', [zext, i64, [load, i8, a, 0]], [zext, i64, [load, i8, b, 0]]], [true], [nil]]]
+                                ],
+                                [ret, [true]]
+                            ]
+                        ],
+                        [
+                            impl,
+                            [
+                                'x86-64',
                                 [
                                     'let',
                                     [[k, i64, [shr, ['-', n, 1], 4]]],
@@ -11471,48 +11567,9 @@ xa_air_rt_w1d_slice_routines() ->
                                     ],
                                     [ret, [true]]
                                 ]
-                            ]
-                        ],
-                        [
-                            aarch64,
+                            ],
                             [
-                                'let',
-                                [[a, ptr, ['i64->ptr', ['+', ws, ['+', i, 14]]]], [b, ptr, ['i64->ptr', ['+', wsub, 14]]]],
-                                [
-                                    'if',
-                                    ['<', n, 16],
-                                    [
-                                        progn,
-                                        [
-                                            'if',
-                                            ['>=', n, 8],
-                                            [
-                                                progn,
-                                                [
-                                                    'if',
-                                                    [
-                                                        'and',
-                                                        ['==', [load, i64, a, 0], [load, i64, b, 0]],
-                                                        ['==', [load, i64, a, ['-', n, 8]], [load, i64, b, ['-', n, 8]]]
-                                                    ],
-                                                    [ret, [true]]
-                                                ],
-                                                [ret, [nil]]
-                                            ]
-                                        ],
-                                        [
-                                            'let',
-                                            [[j, i64, 0]],
-                                            [
-                                                while,
-                                                ['<', j, n],
-                                                ['if', ['!=', [zext, i64, [load, i8, a, j]], [zext, i64, [load, i8, b, j]]], [ret, [nil]]],
-                                                ['set!', j, ['+', j, 1]]
-                                            ],
-                                            [ret, [true]]
-                                        ]
-                                    ]
-                                ],
+                                aarch64,
                                 [
                                     'let',
                                     [[k, i64, [shr, ['-', n, 1], 4]]],
@@ -11540,15 +11597,8 @@ xa_air_rt_w1d_slice_routines() ->
                                     [ret, [true]]
                                 ]
                             ]
-                        ]
-                    ],
-                    [
-                        tailcall,
-                        "rt_w1d_eq_bytes_val",
-                        ['+', ['+', ['-', ws, 2], 16], i],
-                        n,
-                        ['+', ['-', wsub, 2], 16],
-                        n
+                        ],
+                        [tailcall, "rt_w1d_eq_bytes_val", ['+', ws, ['+', i, 14]], n, ['+', wsub, 14], n]
                     ]
                 ]
             ]
@@ -11597,34 +11647,63 @@ xa_air_rt_w1d_slice_routines() ->
                         ]
                     ],
                     [
-                        'if',
-                        ['>=', n, 8],
-                        [
-                            progn,
-                            [
-                                'if',
-                                [
-                                    'and',
-                                    ['==', [load, i64, ['i64->ptr', pa], 0], [load, i64, ['i64->ptr', pb], 0]],
-                                    ['==', [load, i64, ['i64->ptr', pa], ['-', n, 8]], [load, i64, ['i64->ptr', pb], ['-', n, 8]]]
-                                ],
-                                [ret, [true]]
-                            ],
-                            [ret, [nil]]
-                        ]
-                    ],
-                    [
                         'let',
-                        [[i, i64, 0]],
+                        [[a, ptr, ['i64->ptr', pa]], [b, ptr, ['i64->ptr', pb]]],
                         [
-                            while,
-                            ['<', i, n],
+                            'if',
+                            ['>=', n, 8],
                             [
-                                'if',
-                                ['!=', [zext, i64, [load, i8, ['i64->ptr', pa], i]], [zext, i64, [load, i8, ['i64->ptr', pb], i]]],
-                                [ret, [nil]]
-                            ],
-                            ['set!', i, ['+', i, 1]]
+                                ret,
+                                [
+                                    'if',
+                                    [
+                                        'and',
+                                        ['==', [load, i64, a, 0], [load, i64, b, 0]],
+                                        ['==', [load, i64, a, ['-', n, 8]], [load, i64, b, ['-', n, 8]]]
+                                    ],
+                                    [true],
+                                    [nil]
+                                ]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['>=', n, 4],
+                            [
+                                ret,
+                                [
+                                    'if',
+                                    [
+                                        'and',
+                                        ['==', [zext, i64, [load, i32, a, 0]], [zext, i64, [load, i32, b, 0]]],
+                                        ['==', [zext, i64, [load, i32, a, ['-', n, 4]]], [zext, i64, [load, i32, b, ['-', n, 4]]]]
+                                    ],
+                                    [true],
+                                    [nil]
+                                ]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['>=', n, 2],
+                            [
+                                ret,
+                                [
+                                    'if',
+                                    [
+                                        'and',
+                                        ['==', [zext, i64, [load, i16, a, 0]], [zext, i64, [load, i16, b, 0]]],
+                                        ['==', [zext, i64, [load, i16, a, ['-', n, 2]]], [zext, i64, [load, i16, b, ['-', n, 2]]]]
+                                    ],
+                                    [true],
+                                    [nil]
+                                ]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['==', n, 1],
+                            [ret, ['if', ['==', [zext, i64, [load, i8, a, 0]], [zext, i64, [load, i8, b, 0]]], [true], [nil]]]
                         ],
                         [ret, [true]]
                     ]
@@ -11664,34 +11743,63 @@ xa_air_rt_w1d_slice_routines() ->
                         ]
                     ],
                     [
-                        'if',
-                        ['>=', n, 8],
-                        [
-                            progn,
-                            [
-                                'if',
-                                [
-                                    'and',
-                                    ['==', [load, i64, ['i64->ptr', pa], 0], [load, i64, ['i64->ptr', pb], 0]],
-                                    ['==', [load, i64, ['i64->ptr', pa], ['-', n, 8]], [load, i64, ['i64->ptr', pb], ['-', n, 8]]]
-                                ],
-                                [ret, [true]]
-                            ],
-                            [ret, [nil]]
-                        ]
-                    ],
-                    [
                         'let',
-                        [[i, i64, 0]],
+                        [[a, ptr, ['i64->ptr', pa]], [b, ptr, ['i64->ptr', pb]]],
                         [
-                            while,
-                            ['<', i, n],
+                            'if',
+                            ['>=', n, 8],
                             [
-                                'if',
-                                ['!=', [zext, i64, [load, i8, ['i64->ptr', pa], i]], [zext, i64, [load, i8, ['i64->ptr', pb], i]]],
-                                [ret, [nil]]
-                            ],
-                            ['set!', i, ['+', i, 1]]
+                                ret,
+                                [
+                                    'if',
+                                    [
+                                        'and',
+                                        ['==', [load, i64, a, 0], [load, i64, b, 0]],
+                                        ['==', [load, i64, a, ['-', n, 8]], [load, i64, b, ['-', n, 8]]]
+                                    ],
+                                    [true],
+                                    [nil]
+                                ]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['>=', n, 4],
+                            [
+                                ret,
+                                [
+                                    'if',
+                                    [
+                                        'and',
+                                        ['==', [zext, i64, [load, i32, a, 0]], [zext, i64, [load, i32, b, 0]]],
+                                        ['==', [zext, i64, [load, i32, a, ['-', n, 4]]], [zext, i64, [load, i32, b, ['-', n, 4]]]]
+                                    ],
+                                    [true],
+                                    [nil]
+                                ]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['>=', n, 2],
+                            [
+                                ret,
+                                [
+                                    'if',
+                                    [
+                                        'and',
+                                        ['==', [zext, i64, [load, i16, a, 0]], [zext, i64, [load, i16, b, 0]]],
+                                        ['==', [zext, i64, [load, i16, a, ['-', n, 2]]], [zext, i64, [load, i16, b, ['-', n, 2]]]]
+                                    ],
+                                    [true],
+                                    [nil]
+                                ]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['==', n, 1],
+                            [ret, ['if', ['==', [zext, i64, [load, i8, a, 0]], [zext, i64, [load, i8, b, 0]]], [true], [nil]]]
                         ],
                         [ret, [true]]
                     ]
@@ -18109,9 +18217,91 @@ xa_air_rt_w1d_bytes_routines() ->
             [attrs, noguard],
             [
                 'let',
-                [[w, i64, ['val->i64', ch]]],
-                ['if', ['!=', ['and', w, 7], 0], [tailcall, "rt_prim_oob_val"]],
-                [tailcall, "rt_w1d_bounded_scan", s, start, 'end', 0, ['and', [sar, w, 3], 255]]
+                [
+                    [ws, i64, ['val->i64', s]],
+                    [a, i64, ['val->i64', start]],
+                    [b, i64, ['val->i64', 'end']],
+                    [wch, i64, ['val->i64', ch]]
+                ],
+                [
+                    'if',
+                    ['!=', ['and', ['or', ['or', ['xor', ws, 2], a], ['or', b, wch]], 7], 0],
+                    [
+                        progn,
+                        ['if', ['!=', ['and', wch, 7], 0], [tailcall, "rt_prim_oob_val"]],
+                        ['if', ['!=', ['and', ws, 7], 2], [tailcall, "rt_w1d_err_not_str_val"]],
+                        [tailcall, "rt_prim_oob_val"]
+                    ]
+                ],
+                [
+                    'let*',
+                    [
+                        [n, i64, [load, i64, ['i64->ptr', ws], 6]],
+                        [lo, i64, [sar, a, 3]],
+                        [hi, i64, [sar, b, 3]],
+                        [target, i64, ['and', [sar, wch, 3], 255]]
+                    ],
+                    ['if', ['<', hi, 0], ['set!', hi, 0]],
+                    ['if', ['>', hi, n], ['set!', hi, n]],
+                    ['if', ['<', lo, 0], ['set!', lo, 0]],
+                    ['if', ['>', lo, hi], ['set!', lo, hi]],
+                    [
+                        'if',
+                        ['==', ['tc-load', sandbox], 2],
+                        ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, ['-', hi, lo], 6]]]
+                    ],
+                    ['if', ['==', lo, hi], [ret, ['i64->val', -8]]],
+                    [
+                        'let',
+                        [[sp, ptr, ['i64->ptr', ['+', ws, 14]]]],
+                        [
+                            'if',
+                            ['<', ['-', hi, lo], 16],
+                            [
+                                progn,
+                                [
+                                    while,
+                                    ['<', lo, hi],
+                                    ['if', ['==', [zext, i64, [load, i8, sp, lo]], target], [ret, ['fix-word', [shl, lo, 3]]]],
+                                    ['set!', lo, ['+', lo, 1]]
+                                ],
+                                [ret, ['i64->val', -8]]
+                            ]
+                        ],
+                        [
+                            impl,
+                            [
+                                'x86-64',
+                                [
+                                    'let*',
+                                    [
+                                        [vt, [vec, i8, 16], [vbcast, [vec, i8, 16], target]],
+                                        [m0, i64, [vmask, [veq, [vload, [vec, i8, 16], sp, lo], vt]]]
+                                    ],
+                                    ['if', ['!=', m0, 0], [ret, ['fix-word', [shl, ['+', lo, [ctz, m0]], 3]]]],
+                                    ['set!', lo, ['+', lo, 16]],
+                                    ['if', ['==', lo, hi], [ret, ['i64->val', -8]]],
+                                    [
+                                        'if',
+                                        ['<', ['-', hi, lo], 16],
+                                        [
+                                            progn,
+                                            [
+                                                while,
+                                                ['<', lo, hi],
+                                                ['if', ['==', [zext, i64, [load, i8, sp, lo]], target], [ret, ['fix-word', [shl, lo, 3]]]],
+                                                ['set!', lo, ['+', lo, 1]]
+                                            ],
+                                            [ret, ['i64->val', -8]]
+                                        ]
+                                    ],
+                                    [tailcall, "rt_w1d_find_byte_words", sp, lo, hi, target]
+                                ]
+                            ],
+                            [portable, [tailcall, "rt_w1d_find_byte_words", sp, lo, hi, target]]
+                        ]
+                    ]
+                ]
             ]
         ],
         [
@@ -18121,7 +18311,60 @@ xa_air_rt_w1d_bytes_routines() ->
             '->',
             [val],
             [attrs, noguard],
-            [tailcall, "rt_w1d_bounded_scan", s, start, 'end', 1, 0]
+            [
+                'let',
+                [[ws, i64, ['val->i64', s]], [a, i64, ['val->i64', start]], [b, i64, ['val->i64', 'end']]],
+                [
+                    'if',
+                    ['!=', ['and', ['or', ['xor', ws, 2], ['or', a, b]], 7], 0],
+                    [
+                        progn,
+                        ['if', ['!=', ['and', ws, 7], 2], [tailcall, "rt_w1d_err_not_str_val"]],
+                        [tailcall, "rt_prim_oob_val"]
+                    ]
+                ],
+                [
+                    'let*',
+                    [[n, i64, [load, i64, ['i64->ptr', ws], 6]], [lo, i64, [sar, a, 3]], [hi, i64, [sar, b, 3]]],
+                    ['if', ['<', hi, 0], ['set!', hi, 0]],
+                    ['if', ['>', hi, n], ['set!', hi, n]],
+                    ['if', ['<', lo, 0], ['set!', lo, 0]],
+                    ['if', ['>', lo, hi], ['set!', lo, hi]],
+                    [
+                        'if',
+                        ['==', ['tc-load', sandbox], 2],
+                        ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, ['-', hi, lo], 6]]]
+                    ],
+                    ['if', ['==', lo, hi], [ret, ['fix-word', [shl, hi, 3]]]],
+                    [
+                        'let',
+                        [[sp, ptr, ['i64->ptr', ['+', ws, 14]]]],
+                        [
+                            'if',
+                            ['<', ['-', hi, lo], 16],
+                            [
+                                progn,
+                                [
+                                    while,
+                                    ['<', lo, hi],
+                                    [
+                                        'let',
+                                        [[c, i64, [zext, i64, [load, i8, sp, lo]]]],
+                                        [
+                                            'if',
+                                            ['or', ['<', c, 32], ['>=', c, 128], ['==', c, 34], ['==', c, 92]],
+                                            [ret, ['fix-word', [shl, lo, 3]]]
+                                        ]
+                                    ],
+                                    ['set!', lo, ['+', lo, 1]]
+                                ],
+                                [ret, ['fix-word', [shl, hi, 3]]]
+                            ]
+                        ],
+                        [tailcall, "rt_w1d_json_special", sp, lo, hi]
+                    ]
+                ]
+            ]
         ],
         [
             routine,
@@ -18149,7 +18392,7 @@ xa_air_rt_w1d_bytes_routines() ->
                 [store, i64, pp, 0, ['or', [shl, size, 8], 208]],
                 [store, i64, pp, 8, n],
                 [store, i64, pp, 16, cap],
-                [memset, ['ptr+', pp, 24], [trunc, i8, 0], ['-', size, 24]],
+                ['if', ['==', ['tc-load', sandbox], 2], [memset, ['ptr+', pp, 24], [trunc, i8, 0], ['-', size, 24]]],
                 [ret, ['i64->val', ['or', p, 5]]]
             ]
         ],
@@ -18203,11 +18446,16 @@ xa_air_rt_w1d_bytes_routines() ->
             [val],
             [attrs, noguard],
             [
-                'if',
-                ['==', ['val->i64', [call, "rt_b_strbufp", sb]], ['val->i64', [nil]]],
-                [tailcall, "rt_w1d_strbuf_err", sb]
-            ],
-            [ret, ['fix-word', [shl, [load, i64, ['i64->ptr', ['val->i64', sb]], 3], 3]]]
+                'let',
+                [[w, i64, ['val->i64', sb]]],
+                ['if', ['!=', ['and', w, 7], 5], [tailcall, "rt_w1d_strbuf_err", sb]],
+                [
+                    'if',
+                    ['!=', ['and', [load, i64, ['i64->ptr', w], -5], 248], 208],
+                    [tailcall, "rt_w1d_strbuf_err", sb]
+                ],
+                [ret, ['fix-word', [shl, [load, i64, ['i64->ptr', w], 3], 3]]]
+            ]
         ],
         [
             routine,
@@ -18368,18 +18616,60 @@ xa_air_rt_w1d_bytes_routines() ->
             [attrs, noguard],
             [
                 'let',
-                [[w, i64, ['val->i64', b]]],
-                ['if', ['!=', ['and', w, 7], 0], [tailcall, "rt_w1d_err_not_num_val"]],
+                [[wb, i64, ['val->i64', b]]],
+                ['if', ['!=', ['and', wb, 7], 0], [tailcall, "rt_w1d_err_not_num_val"]],
                 [
-                    'let',
-                    [[n, i64, [call, "rt_w1d_strbuf_room", sb, 1]]],
-                    ['if', ['<', n, 0], [tailcall, "rt_w1d_strbuf_push_byte", sb, b, 1]],
+                    'let*',
+                    [[ws, i64, ['val->i64', sb]], [mode, i64, ['tc-load', sandbox]]],
+                    [
+                        'if',
+                        ['or', ['!=', ['and', ws, 7], 5], ['==', mode, 2]],
+                        [tailcall, "rt_w1d_strbuf_push_byte", sb, b, 1]
+                    ],
                     [
                         'let',
-                        [[p, ptr, ['i64->ptr', ['val->i64', sb]]]],
-                        [store, i8, p, ['+', n, 19], [trunc, i8, [sar, w, 3]]],
-                        [store, i64, p, 3, ['+', n, 1]],
-                        [ret, sb]
+                        [[p, ptr, ['i64->ptr', ws]]],
+                        [
+                            'if',
+                            ['!=', ['and', [load, i64, p, -5], 248], 208],
+                            [tailcall, "rt_w1d_strbuf_push_byte", sb, b, 1]
+                        ],
+                        [
+                            'let',
+                            [[n, i64, [load, i64, p, 3]], [cap, i64, [load, i64, p, 11]]],
+                            ['if', ['u>=', n, cap], [tailcall, "rt_w1d_strbuf_push_byte", sb, b, 1]],
+                            [
+                                'let*',
+                                [
+                                    [obj, i64, ['-', ws, 5]],
+                                    [ns, i64, ['tc-load', 'nursery-start']],
+                                    [ne, i64, ['tc-load', 'nursery-end']],
+                                    [ab, i64, ['tc-load', 'arena-base']]
+                                ],
+                                [
+                                    'if',
+                                    [
+                                        'or',
+                                        ['and', ['u>=', obj, ns], ['u>=', obj, ab], ['u<', obj, ne]],
+                                        [
+                                            'and',
+                                            ['==', ab, 0],
+                                            ['==', ['tc-load', 'arena-depth'], 0],
+                                            ['or', ['==', mode, 0], ['==', mode, 3]],
+                                            ['u>=', obj, ['tc-load', 'old-start']],
+                                            ['u<', obj, ['tc-load', 'old-bump']]
+                                        ]
+                                    ],
+                                    [
+                                        progn,
+                                        [store, i8, p, ['+', n, 19], [trunc, i8, [sar, wb, 3]]],
+                                        [store, i64, p, 3, ['+', n, 1]],
+                                        [ret, sb]
+                                    ]
+                                ]
+                            ],
+                            [tailcall, "rt_w1d_strbuf_push_byte", sb, b, 1]
+                        ]
                     ]
                 ]
             ]
@@ -18489,7 +18779,103 @@ xa_air_rt_w1d_bytes_routines() ->
             '->',
             [val],
             [attrs, noguard],
-            [tailcall, "rt_w1d_strbuf_push_str", sb, s, 1]
+            [
+                'let',
+                [[ws, i64, ['val->i64', s]]],
+                ['if', ['!=', ['and', ws, 7], 2], [tailcall, "rt_w1d_err_not_str_val"]],
+                [
+                    'let*',
+                    [
+                        [count, i64, [load, i64, ['i64->ptr', ws], 6]],
+                        [wb, i64, ['val->i64', sb]],
+                        [mode, i64, ['tc-load', sandbox]]
+                    ],
+                    [
+                        'if',
+                        ['or', ['!=', ['and', wb, 7], 5], ['==', mode, 2]],
+                        [tailcall, "rt_w1d_strbuf_copy_span", sb, s, 0, count, 1]
+                    ],
+                    [
+                        'let',
+                        [[p, ptr, ['i64->ptr', wb]]],
+                        [
+                            'if',
+                            ['!=', ['and', [load, i64, p, -5], 248], 208],
+                            [tailcall, "rt_w1d_strbuf_copy_span", sb, s, 0, count, 1]
+                        ],
+                        ['if', ['==', count, 0], [ret, sb]],
+                        [
+                            'let',
+                            [[n, i64, [load, i64, p, 3]], [cap, i64, [load, i64, p, 11]]],
+                            ['if', ['u>', ['+', n, count], cap], [tailcall, "rt_w1d_strbuf_copy_span", sb, s, 0, count, 1]],
+                            [
+                                'let*',
+                                [
+                                    [obj, i64, ['-', wb, 5]],
+                                    [ns, i64, ['tc-load', 'nursery-start']],
+                                    [ne, i64, ['tc-load', 'nursery-end']],
+                                    [ab, i64, ['tc-load', 'arena-base']]
+                                ],
+                                [
+                                    'if',
+                                    [
+                                        'or',
+                                        ['and', ['u>=', obj, ns], ['u>=', obj, ab], ['u<', obj, ne]],
+                                        [
+                                            'and',
+                                            ['==', ab, 0],
+                                            ['==', ['tc-load', 'arena-depth'], 0],
+                                            ['or', ['==', mode, 0], ['==', mode, 3]],
+                                            ['u>=', obj, ['tc-load', 'old-start']],
+                                            ['u<', obj, ['tc-load', 'old-bump']]
+                                        ]
+                                    ],
+                                    [
+                                        'let',
+                                        [[src, ptr, ['i64->ptr', ['+', ws, 14]]], [dst, ptr, ['ptr+', p, ['+', n, 19]]]],
+                                        [
+                                            'if',
+                                            ['>=', count, 16],
+                                            [memcpy, dst, src, count],
+                                            [
+                                                'if',
+                                                ['>=', count, 8],
+                                                [
+                                                    progn,
+                                                    [store, i64, dst, 0, [load, i64, src, 0]],
+                                                    [store, i64, dst, ['-', count, 8], [load, i64, src, ['-', count, 8]]]
+                                                ],
+                                                [
+                                                    'if',
+                                                    ['>=', count, 4],
+                                                    [
+                                                        progn,
+                                                        [store, i32, dst, 0, [load, i32, src, 0]],
+                                                        [store, i32, dst, ['-', count, 4], [load, i32, src, ['-', count, 4]]]
+                                                    ],
+                                                    [
+                                                        'if',
+                                                        ['>=', count, 2],
+                                                        [
+                                                            progn,
+                                                            [store, i16, dst, 0, [load, i16, src, 0]],
+                                                            [store, i8, dst, ['-', count, 1], [load, i8, src, ['-', count, 1]]]
+                                                        ],
+                                                        [store, i8, dst, 0, [load, i8, src, 0]]
+                                                    ]
+                                                ]
+                                            ]
+                                        ],
+                                        [store, i64, p, 3, ['+', n, count]],
+                                        [ret, sb]
+                                    ]
+                                ]
+                            ],
+                            [tailcall, "rt_w1d_strbuf_copy_span", sb, s, 0, count, 1]
+                        ]
+                    ]
+                ]
+            ]
         ],
         [
             routine,
@@ -18531,7 +18917,109 @@ xa_air_rt_w1d_bytes_routines() ->
             '->',
             [val],
             [attrs, noguard],
-            [tailcall, "rt_w1d_strbuf_push_slice", sb, s, start, 'end', 1]
+            [
+                'let',
+                [[ws, i64, ['val->i64', s]], [a, i64, ['val->i64', start]], [b, i64, ['val->i64', 'end']]],
+                ['if', ['!=', ['and', ws, 7], 2], [tailcall, "rt_w1d_err_not_str_val"]],
+                ['if', ['!=', ['and', ['or', a, b], 7], 0], [tailcall, "rt_prim_oob_val"]],
+                [
+                    'let',
+                    [[lo, i64, [sar, a, 3]], [hi, i64, [sar, b, 3]]],
+                    [
+                        'if',
+                        ['or', ['u>', lo, hi], ['u>', hi, [load, i64, ['i64->ptr', ws], 6]]],
+                        [tailcall, "rt_prim_oob_val"]
+                    ],
+                    [
+                        'let*',
+                        [[count, i64, ['-', hi, lo]], [wb, i64, ['val->i64', sb]], [mode, i64, ['tc-load', sandbox]]],
+                        [
+                            'if',
+                            ['or', ['!=', ['and', wb, 7], 5], ['==', mode, 2]],
+                            [tailcall, "rt_w1d_strbuf_copy_span", sb, s, lo, count, 1]
+                        ],
+                        [
+                            'let',
+                            [[p, ptr, ['i64->ptr', wb]]],
+                            [
+                                'if',
+                                ['!=', ['and', [load, i64, p, -5], 248], 208],
+                                [tailcall, "rt_w1d_strbuf_copy_span", sb, s, lo, count, 1]
+                            ],
+                            ['if', ['==', count, 0], [ret, sb]],
+                            [
+                                'let',
+                                [[n, i64, [load, i64, p, 3]], [cap, i64, [load, i64, p, 11]]],
+                                ['if', ['u>', ['+', n, count], cap], [tailcall, "rt_w1d_strbuf_copy_span", sb, s, lo, count, 1]],
+                                [
+                                    'let*',
+                                    [
+                                        [obj, i64, ['-', wb, 5]],
+                                        [ns, i64, ['tc-load', 'nursery-start']],
+                                        [ne, i64, ['tc-load', 'nursery-end']],
+                                        [ab, i64, ['tc-load', 'arena-base']]
+                                    ],
+                                    [
+                                        'if',
+                                        [
+                                            'or',
+                                            ['and', ['u>=', obj, ns], ['u>=', obj, ab], ['u<', obj, ne]],
+                                            [
+                                                'and',
+                                                ['==', ab, 0],
+                                                ['==', ['tc-load', 'arena-depth'], 0],
+                                                ['or', ['==', mode, 0], ['==', mode, 3]],
+                                                ['u>=', obj, ['tc-load', 'old-start']],
+                                                ['u<', obj, ['tc-load', 'old-bump']]
+                                            ]
+                                        ],
+                                        [
+                                            'let',
+                                            [[src, ptr, ['i64->ptr', ['+', ['+', ws, 14], lo]]], [dst, ptr, ['ptr+', p, ['+', n, 19]]]],
+                                            [
+                                                'if',
+                                                ['>=', count, 16],
+                                                [memcpy, dst, src, count],
+                                                [
+                                                    'if',
+                                                    ['>=', count, 8],
+                                                    [
+                                                        progn,
+                                                        [store, i64, dst, 0, [load, i64, src, 0]],
+                                                        [store, i64, dst, ['-', count, 8], [load, i64, src, ['-', count, 8]]]
+                                                    ],
+                                                    [
+                                                        'if',
+                                                        ['>=', count, 4],
+                                                        [
+                                                            progn,
+                                                            [store, i32, dst, 0, [load, i32, src, 0]],
+                                                            [store, i32, dst, ['-', count, 4], [load, i32, src, ['-', count, 4]]]
+                                                        ],
+                                                        [
+                                                            'if',
+                                                            ['>=', count, 2],
+                                                            [
+                                                                progn,
+                                                                [store, i16, dst, 0, [load, i16, src, 0]],
+                                                                [store, i8, dst, ['-', count, 1], [load, i8, src, ['-', count, 1]]]
+                                                            ],
+                                                            [store, i8, dst, 0, [load, i8, src, 0]]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ],
+                                            [store, i64, p, 3, ['+', n, count]],
+                                            [ret, sb]
+                                        ]
+                                    ]
+                                ],
+                                [tailcall, "rt_w1d_strbuf_copy_span", sb, s, lo, count, 1]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
         ],
         [
             routine,
@@ -18546,10 +19034,56 @@ xa_air_rt_w1d_bytes_routines() ->
                     [x, i64, [call, "rt_w1d_val_to_i64", value]],
                     [neg, i64, ['if', ['<', x, 0], 1, 0]],
                     [m, i64, ['if', ['<', x, 0], ['-', 0, x], x]],
-                    [u, i64, m],
-                    [digits, i64, 1]
+                    [
+                        digits,
+                        i64,
+                        [
+                            'if',
+                            ['u<', m, 10],
+                            1,
+                            [
+                                'if',
+                                ['u<', m, 100],
+                                2,
+                                [
+                                    'if',
+                                    ['u<', m, 1000],
+                                    3,
+                                    [
+                                        'if',
+                                        ['u<', m, 10000],
+                                        4,
+                                        [
+                                            'if',
+                                            ['u<', m, 100000],
+                                            5,
+                                            [
+                                                'if',
+                                                ['u<', m, 1000000],
+                                                6,
+                                                [
+                                                    'if',
+                                                    ['u<', m, 10000000],
+                                                    7,
+                                                    ['if', ['u<', m, 100000000], 8, ['if', ['u<', m, 1000000000], 9, 10]]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
                 ],
-                [while, ['u>=', u, 10], ['set!', u, [udiv, u, 10]], ['set!', digits, ['+', digits, 1]]],
+                [
+                    'if',
+                    ['==', digits, 10],
+                    [
+                        'let',
+                        [[u, i64, [udiv, m, 1000000000]]],
+                        [while, ['u>=', u, 10], ['set!', u, [udiv, u, 10]], ['set!', digits, ['+', digits, 1]]]
+                    ]
+                ],
                 [
                     'let',
                     [[count, i64, ['+', digits, neg]]],
@@ -18563,9 +19097,13 @@ xa_air_rt_w1d_bytes_routines() ->
                             [
                                 while,
                                 ['u>=', m, 10],
-                                [store, i8, p, i, [trunc, i8, ['+', [urem, m, 10], 48]]],
-                                ['set!', m, [udiv, m, 10]],
-                                ['set!', i, ['-', i, 1]]
+                                [
+                                    'let',
+                                    [[q, i64, [udiv, m, 10]]],
+                                    [store, i8, p, i, [trunc, i8, ['+', ['-', m, ['*', q, 10]], 48]]],
+                                    ['set!', m, q],
+                                    ['set!', i, ['-', i, 1]]
+                                ]
                             ],
                             [store, i8, p, i, [trunc, i8, ['+', m, 48]]],
                             ['if', ['!=', neg, 0], [store, i8, p, ['+', n, 19], [trunc, i8, 45]]],
@@ -18592,7 +19130,130 @@ xa_air_rt_w1d_bytes_routines() ->
             '->',
             [val],
             [attrs, noguard],
-            [tailcall, "rt_w1d_strbuf_push_i64", sb, x, 1]
+            [
+                'let*',
+                [[wx, i64, ['val->i64', x]], [wb, i64, ['val->i64', sb]], [mode, i64, ['tc-load', sandbox]]],
+                [
+                    'if',
+                    ['or', ['!=', ['and', wx, 7], 0], ['!=', ['and', wb, 7], 5], ['==', mode, 2]],
+                    [tailcall, "rt_w1d_strbuf_push_i64", sb, x, 1]
+                ],
+                [
+                    'let',
+                    [[p, ptr, ['i64->ptr', wb]]],
+                    [
+                        'if',
+                        ['!=', ['and', [load, i64, p, -5], 248], 208],
+                        [tailcall, "rt_w1d_strbuf_push_i64", sb, x, 1]
+                    ],
+                    [
+                        'let*',
+                        [
+                            [v, i64, [sar, wx, 3]],
+                            [neg, i64, ['if', ['<', v, 0], 1, 0]],
+                            [m, i64, ['if', ['<', v, 0], ['-', 0, v], v]],
+                            [
+                                digits,
+                                i64,
+                                [
+                                    'if',
+                                    ['u<', m, 10],
+                                    1,
+                                    [
+                                        'if',
+                                        ['u<', m, 100],
+                                        2,
+                                        [
+                                            'if',
+                                            ['u<', m, 1000],
+                                            3,
+                                            [
+                                                'if',
+                                                ['u<', m, 10000],
+                                                4,
+                                                [
+                                                    'if',
+                                                    ['u<', m, 100000],
+                                                    5,
+                                                    [
+                                                        'if',
+                                                        ['u<', m, 1000000],
+                                                        6,
+                                                        [
+                                                            'if',
+                                                            ['u<', m, 10000000],
+                                                            7,
+                                                            ['if', ['u<', m, 100000000], 8, ['if', ['u<', m, 1000000000], 9, 10]]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['==', digits, 10],
+                            [
+                                'let',
+                                [[u, i64, [udiv, m, 1000000000]]],
+                                [while, ['u>=', u, 10], ['set!', u, [udiv, u, 10]], ['set!', digits, ['+', digits, 1]]]
+                            ]
+                        ],
+                        [
+                            'let',
+                            [[count, i64, ['+', digits, neg]], [n, i64, [load, i64, p, 3]], [cap, i64, [load, i64, p, 11]]],
+                            ['if', ['u>', ['+', n, count], cap], [tailcall, "rt_w1d_strbuf_push_i64", sb, x, 1]],
+                            [
+                                'let*',
+                                [
+                                    [obj, i64, ['-', wb, 5]],
+                                    [ns, i64, ['tc-load', 'nursery-start']],
+                                    [ne, i64, ['tc-load', 'nursery-end']],
+                                    [ab, i64, ['tc-load', 'arena-base']]
+                                ],
+                                [
+                                    'if',
+                                    [
+                                        'or',
+                                        ['and', ['u>=', obj, ns], ['u>=', obj, ab], ['u<', obj, ne]],
+                                        [
+                                            'and',
+                                            ['==', ab, 0],
+                                            ['==', ['tc-load', 'arena-depth'], 0],
+                                            ['or', ['==', mode, 0], ['==', mode, 3]],
+                                            ['u>=', obj, ['tc-load', 'old-start']],
+                                            ['u<', obj, ['tc-load', 'old-bump']]
+                                        ]
+                                    ],
+                                    [
+                                        'let',
+                                        [[i, i64, ['+', n, count, 18]]],
+                                        [
+                                            while,
+                                            ['u>=', m, 10],
+                                            [
+                                                'let',
+                                                [[q, i64, [udiv, m, 10]]],
+                                                [store, i8, p, i, [trunc, i8, ['+', ['-', m, ['*', q, 10]], 48]]],
+                                                ['set!', m, q],
+                                                ['set!', i, ['-', i, 1]]
+                                            ]
+                                        ],
+                                        [store, i8, p, i, [trunc, i8, ['+', m, 48]]],
+                                        ['if', ['!=', neg, 0], [store, i8, p, ['+', n, 19], [trunc, i8, 45]]],
+                                        [store, i64, p, 3, ['+', n, count]],
+                                        [ret, sb]
+                                    ]
+                                ]
+                            ],
+                            [tailcall, "rt_w1d_strbuf_push_i64", sb, x, 1]
+                        ]
+                    ]
+                ]
+            ]
         ],
         [
             routine,
@@ -18602,23 +19263,71 @@ xa_air_rt_w1d_bytes_routines() ->
             [val],
             [attrs, noguard],
             [
-                'if',
-                ['==', ['val->i64', [call, "rt_b_strbufp", sb]], ['val->i64', [nil]]],
-                [tailcall, "rt_w1d_strbuf_err", sb]
-            ],
-            [
                 'let',
-                [[n, i64, [load, i64, ['i64->ptr', ['val->i64', sb]], 3]]],
-                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, n, 6]]]],
+                [[w, i64, ['val->i64', sb]]],
+                ['if', ['!=', ['and', w, 7], 5], [tailcall, "rt_w1d_strbuf_err", sb]],
+                [
+                    'if',
+                    ['!=', ['and', [load, i64, ['i64->ptr', w], -5], 248], 208],
+                    [tailcall, "rt_w1d_strbuf_err", sb]
+                ],
                 [
                     'let',
-                    [[out, val, [call, "rt_str_alloc_any", n]]],
+                    [[n, i64, [load, i64, ['i64->ptr', w], 3]]],
+                    ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, n, 6]]]],
+                    ['if', ['==', n, 0], [ret, [data, "rt_d_empty"]]],
                     [
-                        'if',
-                        ['>', n, 0],
-                        [memcpy, ['i64->ptr', ['+', ['val->i64', out], 14]], ['i64->ptr', ['+', ['val->i64', sb], 19]], n]
-                    ],
-                    [ret, out]
+                        'let*',
+                        [
+                            [out, val, [call, "rt_str_alloc_any", n]],
+                            [dst, ptr, ['i64->ptr', ['+', ['val->i64', out], 14]]],
+                            [src, ptr, ['i64->ptr', ['+', ['val->i64', sb], 19]]]
+                        ],
+                        [
+                            'if',
+                            ['>', n, 64],
+                            [memcpy, dst, src, n],
+                            [
+                                'if',
+                                ['>=', n, 16],
+                                [
+                                    'let',
+                                    [[i, i64, 0], [lim, i64, ['-', n, 8]]],
+                                    [while, ['<', i, lim], [store, i64, dst, i, [load, i64, src, i]], ['set!', i, ['+', i, 8]]],
+                                    [store, i64, dst, lim, [load, i64, src, lim]]
+                                ],
+                                [
+                                    'if',
+                                    ['>=', n, 8],
+                                    [
+                                        progn,
+                                        [store, i64, dst, 0, [load, i64, src, 0]],
+                                        [store, i64, dst, ['-', n, 8], [load, i64, src, ['-', n, 8]]]
+                                    ],
+                                    [
+                                        'if',
+                                        ['>=', n, 4],
+                                        [
+                                            progn,
+                                            [store, i32, dst, 0, [load, i32, src, 0]],
+                                            [store, i32, dst, ['-', n, 4], [load, i32, src, ['-', n, 4]]]
+                                        ],
+                                        [
+                                            'if',
+                                            ['>=', n, 2],
+                                            [
+                                                progn,
+                                                [store, i16, dst, 0, [load, i16, src, 0]],
+                                                [store, i8, dst, ['-', n, 1], [load, i8, src, ['-', n, 1]]]
+                                            ],
+                                            [store, i8, dst, 0, [load, i8, src, 0]]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [ret, out]
+                    ]
                 ]
             ]
         ],
@@ -18630,15 +19339,20 @@ xa_air_rt_w1d_bytes_routines() ->
             [val],
             [attrs, noguard],
             [
-                'if',
-                ['==', ['val->i64', [call, "rt_b_strbufp", sb]], ['val->i64', [nil]]],
-                [tailcall, "rt_w1d_strbuf_err", sb]
-            ],
-            [
                 'let',
-                [[cap, i64, [load, i64, ['i64->ptr', ['val->i64', sb]], 11]]],
-                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, cap, 6]]]],
-                [tailcall, "rt_w1d_strbuf_alloc", cap, 0]
+                [[w, i64, ['val->i64', sb]]],
+                ['if', ['!=', ['and', w, 7], 5], [tailcall, "rt_w1d_strbuf_err", sb]],
+                [
+                    'if',
+                    ['!=', ['and', [load, i64, ['i64->ptr', w], -5], 248], 208],
+                    [tailcall, "rt_w1d_strbuf_err", sb]
+                ],
+                [
+                    'let',
+                    [[cap, i64, [load, i64, ['i64->ptr', w], 11]]],
+                    ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, cap, 6]]]],
+                    [tailcall, "rt_w1d_strbuf_alloc", cap, 0]
+                ]
             ]
         ],
         [
@@ -18649,13 +19363,42 @@ xa_air_rt_w1d_bytes_routines() ->
             [val],
             [attrs, noguard],
             [
-                'if',
-                ['==', ['val->i64', [call, "rt_b_strbufp", sb]], ['val->i64', [nil]]],
-                [tailcall, "rt_w1d_strbuf_err", sb]
-            ],
-            ['if', ['==', [call, "rt_w1d_strbuf_writable", sb], 0], [tailcall, "rt_b_strbuf_clear", sb]],
-            [store, i64, ['i64->ptr', ['val->i64', sb]], 3, 0],
-            [ret, sb]
+                'let',
+                [[w, i64, ['val->i64', sb]]],
+                ['if', ['!=', ['and', w, 7], 5], [tailcall, "rt_w1d_strbuf_err", sb]],
+                [
+                    'let',
+                    [[p, ptr, ['i64->ptr', w]]],
+                    ['if', ['!=', ['and', [load, i64, p, -5], 248], 208], [tailcall, "rt_w1d_strbuf_err", sb]],
+                    [
+                        'let*',
+                        [
+                            [obj, i64, ['-', w, 5]],
+                            [ns, i64, ['tc-load', 'nursery-start']],
+                            [ne, i64, ['tc-load', 'nursery-end']],
+                            [ab, i64, ['tc-load', 'arena-base']],
+                            [mode, i64, ['tc-load', sandbox]]
+                        ],
+                        [
+                            'if',
+                            [
+                                'or',
+                                ['and', ['u>=', obj, ns], ['u>=', obj, ab], ['u<', obj, ne]],
+                                [
+                                    'and',
+                                    ['==', ab, 0],
+                                    ['==', ['tc-load', 'arena-depth'], 0],
+                                    ['or', ['==', mode, 0], ['==', mode, 3]],
+                                    ['u>=', obj, ['tc-load', 'old-start']],
+                                    ['u<', obj, ['tc-load', 'old-bump']]
+                                ]
+                            ],
+                            [progn, [store, i64, p, 3, 0], [ret, sb]]
+                        ],
+                        [tailcall, "rt_b_strbuf_clear", sb]
+                    ]
+                ]
+            ]
         ],
         [
             routine,
