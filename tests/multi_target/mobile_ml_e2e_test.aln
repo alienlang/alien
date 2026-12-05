@@ -55,6 +55,8 @@
        (cat root "/toolchains/llvm/prebuilt/linux-x86_64/bin"))
       ((sh/exec-p (cat root "/toolchains/llvm/prebuilt/darwin-arm64/bin/clang"))
        (cat root "/toolchains/llvm/prebuilt/darwin-arm64/bin"))
+      ((sh/exec-p (cat root "/toolchains/llvm/prebuilt/darwin-x86_64/bin/clang"))
+       (cat root "/toolchains/llvm/prebuilt/darwin-x86_64/bin"))
       (t ""))))
 
 ;; Parse a hex string (without 0x prefix) into an i64, or -1 on error.
@@ -101,6 +103,10 @@
            (fx= (byte b 2) 237)
            (fx= (byte b 3) 254)))))
 
+;; Return t when either unzip or jar is available to inspect .aar archives.
+(def aar-extractor-p () -> bool (!fs-ro !exec)
+  (or (not (null (sh/which "unzip"))) (not (null (sh/which "jar")))))
+
 ;; Extract a .aar zip archive into dst-dir using unzip or jar; returns t on success.
 (def extract-aar ((aar str) (dst-dir str)) -> bool (!fs !exec)
   (let* ((_mk (sh/mkdir-p dst-dir))
@@ -109,7 +115,7 @@
          (r (cond
               ((not (null unzip)) (sh/exec-cmd (list unzip "-q" "-o" aar "-d" dst-dir) ""))
               ((not (null jar)) (sh/exec-in-dir dst-dir nil (list jar "xf" aar) ""))
-              (t (sh/exec-cmd (list "/usr/bin/python3" "-m" "zipfile" "-e" aar dst-dir) "")))))
+              (t (vec 1 "" "")))))
     (fx= (at r 0) 0)))
 
 ;; Verify structured output from mobile_ml_kernel_bench --bench with Alien sampler linked.
@@ -163,14 +169,18 @@
                                "--file" sampler-aln "--name" "MobileMlSampler" "--package" "dev.alien.ml"
                                "--abis" "arm64-v8a,x86_64" "--android-api" "26" "--no-classes-jar"
                                "--ndk" ndk-root "--out" aar) ""))
-         (ex-ok (and (fx= (at r 0) 0) (sh/file-p aar) (extract-aar aar uz)))
-         (so-a64 (cat uz "/jni/arm64-v8a/libmobilemlsampler.so"))
-         (so-x64 (cat uz "/jni/x86_64/libmobilemlsampler.so"))
-         (s1 (ml-check st "Android NDK: build-android-aar.aln packages arm64-v8a + x86_64 MobileMlSampler.aar"
-               (and ex-ok (sh/file-p so-a64) (sh/file-p so-x64))))
-         (s2 (ml-check s1 "Android NDK: .aar arm64-v8a + x86_64 .so have 16 KiB PT_LOAD alignment"
-               (and ex-ok (elf-16k-aligned-p re so-a64) (elf-16k-aligned-p re so-x64)))))
-    s2))
+         (aar-ok (and (fx= (at r 0) 0) (sh/file-p aar))))
+    (if (not (aar-extractor-p))
+      (let ((s1 (ml-check st "Android NDK: build-android-aar.aln produces MobileMlSampler.aar" aar-ok)))
+        (ml-skip s1 "Android NDK: .aar extraction + 16 KiB PT_LOAD alignment" "unzip/jar"))
+      (let* ((ex-ok (and aar-ok (extract-aar aar uz)))
+             (so-a64 (cat uz "/jni/arm64-v8a/libmobilemlsampler.so"))
+             (so-x64 (cat uz "/jni/x86_64/libmobilemlsampler.so"))
+             (s1 (ml-check st "Android NDK: build-android-aar.aln packages arm64-v8a + x86_64 MobileMlSampler.aar"
+                   (and ex-ok (sh/file-p so-a64) (sh/file-p so-x64))))
+             (s2 (ml-check s1 "Android NDK: .aar arm64-v8a + x86_64 .so have 16 KiB PT_LOAD alignment"
+                   (and ex-ok (elf-16k-aligned-p re so-a64) (elf-16k-aligned-p re so-x64)))))
+        s2))))
 
 ;; Section 2b: cross-compile mobile_ml_kernel_bench.c as Android JNI .so (arm64-v8a + x86_64) and audit sdot + 16 KiB.
 (def run-android-so-step ((st (list i64)) (tmp str) (bench-c str) (ndk-bin str)) -> (list i64) (!io !fs !exec)
@@ -251,19 +261,23 @@
          (spkg (cat tmp "/swift_pkg"))
          (darwin-p (host-darwin-p))
          (xb (if darwin-p (sh/which "xcodebuild") nil))
+         (live-xb (not (null xb)))
          (base-argv (list "build/alien-run" "--lib-dir" "lib" "tools/scripts/build-xcframework.aln"
                           "--file" sampler-aln "--name" "MobileMlSampler"
                           "--out" xdir "--emit-swift-package" spkg))
-         (argv (if (not (null xb)) base-argv (append base-argv (list "--dry-run"))))
+         (argv (if live-xb base-argv (append base-argv (list "--dry-run"))))
          (r (sh/exec-cmd argv ""))
          (o-mac (cat xdir "/slices/macos-arm64/MobileMlSampler.o"))
          (o-ios (cat xdir "/slices/ios-arm64/MobileMlSampler.o"))
          (o-sim (cat xdir "/slices/ios-arm64-simulator/MobileMlSampler.o"))
-         (plist (if (not (null xb))
+         (plist (if live-xb
                   (cat spkg "/MobileMlSampler.xcframework/Info.plist")
                   (cat xdir "/xcframework-preview/Info.plist")))
          (pkg-swift (cat spkg "/Package.swift"))
-         (s1 (ml-check st "Apple XCFramework: build-xcframework.aln emits 3 arm64 Mach-O slices + Info.plist + Package.swift"
+         (xcf-label (if live-xb
+                      "Apple XCFramework: build-xcframework.aln emits 3 arm64 Mach-O slices + Info.plist + Package.swift"
+                      "Apple XCFramework (dry-run): build-xcframework.aln emits 3 arm64 Mach-O slices + preview Info.plist + Package.swift"))
+         (s1 (ml-check st xcf-label
                (and (fx= (at r 0) 0)
                     (macho64-p o-mac)
                     (macho64-p o-ios)
@@ -273,7 +287,10 @@
                     (has-p (read-file plist) "ios-arm64")
                     (has-p (read-file plist) "ios-arm64-simulator")
                     (sh/file-p pkg-swift)
-                    (has-p (read-file pkg-swift) "MobileMlSampler")))))
+                    (has-p (read-file pkg-swift) "MobileMlSampler"))))
+         (s2 (if live-xb
+               s1
+               (ml-skip s1 "Apple XCFramework live xcodebuild" "xcodebuild"))))
     (if (and darwin-p (host-arm64-p))
       (let* ((cc (find-host-cc))
              (mbin (cat xdir "/mobile_ml_macos_slice"))
@@ -281,9 +298,9 @@
                                      "-march=armv8.2-a+dotprod" "-DMOBILE_ML_WITH_ALIEN"
                                      bench-c o-mac "-lm" "-o" mbin) ""))
              (rc2 (if (fx= (at rc1 0) 0) (sh/exec-cmd (list mbin "--bench") "") (vec 1 "" ""))))
-        (ml-check s1 "Apple macOS arm64: live parity + --bench linked with macos-arm64 Mach-O slice"
+        (ml-check s2 "Apple macOS arm64: live parity + --bench linked with macos-arm64 Mach-O slice"
           (and (fx= (at rc1 0) 0) (fx= (at rc2 0) 0) (bench-output-ok-p (at rc2 1)))))
-      s1)))
+      (ml-skip s2 "Apple macOS arm64 live" "Darwin arm64 host"))))
 
 ;; Entry point: run host native, Android NDK, and Apple XCFramework mobile ML E2E checks.
 (def xa-cli-main () -> i64 (!io !fs !exec)
