@@ -2588,6 +2588,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"lib/exp/fs_safe.aln",
 		"lib/exp/path.aln",
 		"lib/exp/lsp.aln",
+		"lib/exp/prop.aln",
+		"lib/exp/prop_json.aln",
+		"lib/exp/prop_try.aln",
 	}
 	exFs := xrtListMatchingFiles(repoRoot, "examples", "", ".aln", nil)
 	benchFs := []any{
@@ -2607,6 +2610,7 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tools/scripts/sync-doc-links.aln",
 		"tools/scripts/alien-flamegraph.aln",
 		"tools/scripts/alien-lsp.aln",
+		"tools/scripts/alien-prop.aln",
 	}
 	testFs := []any{
 		"tests/tooling_harness_check.aln",
@@ -2641,6 +2645,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_lib_fastpaths_test.aln",
 		"tests/exp_lsp_test.aln",
 		"tests/exp_lsp_e2e_test.aln",
+		"tests/exp_prop_test.aln",
+		"tests/exp_prop_cli_test.aln",
 	}
 	return append(
 		srcFs,
@@ -2875,6 +2881,14 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			"exp-lsp-e2e-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"lsp"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-prop-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"prop"}),
 			envS,
 			wd,
 			nil,
