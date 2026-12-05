@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 172 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1833,72 +1833,11 @@ function xarPjtrMCallList(fn, args, env, stbl, lang) {
   return (fn + "(" + stringJoin(xarRenderExprList(args, env, stbl, lang, null), ", ") + ")");
 }
 
-/**
- * Dispatch any symbol-headed S-expression through local shadowing, builtins, typed arrays, compound
- * forms, ADT constructors, or user calls.
- */
-function xarRenderBuiltinExpr(expr, env, stbl, lang) {
-  const hd = head(expr);
-  const args = tail(expr);
-  const hn = al_str(hd);
-  const n = xarProperListLen(args);
-  if (((!al_truthy(xarSpecialHeadP(hn))) && (!(xarEnvRmap(env).get(hn) === null)))) {
-    const vals0 = xarRenderExprList(args, env, stbl, lang, null);
-    const vals = (al_equal(lang, "rust") ? xarRustPackArgs(vals0, xarVarfnCallK(hn, env, stbl, lang)) : vals0);
-    const fn = xarEnvLookupInOpt(hn, env, stbl, lang, null);
-    return (fn + "(" + stringJoin(vals, ", ") + ")");
-  } else if (al_equal(hn, "quote")) {
-    if (pairp(args)) {
-      return xarRenderQuote(head(args), lang);
-    } else {
-      return xarLitNil(lang);
-    }
-  } else if (al_equal(hn, "quasiquote")) {
-    if (pairp(args)) {
-      return xarRenderQq(head(args), env, stbl, lang, 1n);
-    } else {
-      return xarLitNil(lang);
-    }
-  } else if ((al_equal(hn, "unquote") && (n === 1n))) {
-    return ("unquote(" + xarRenderExpr(head(args), env, stbl, lang) + ")");
-  } else if ((al_equal(hn, "unquote-splicing") && (n === 1n))) {
-    return ("unquote_splicing(" + xarRenderExpr(head(args), env, stbl, lang) + ")");
-  } else if (al_equal(hn, "->>")) {
-    return xarRenderExpr(xarDesugarThread(args, env), env, stbl, lang);
-  } else if (al_equal(hn, "__xa_vec_lit")) {
-    const inner = stringJoin(xarRenderExprList(args, env, stbl, lang, null), ", ");
-    if (al_equal(lang, "rust")) {
-      return ("vec![" + inner + "]");
-    } else {
-      return ("[" + inner + "]");
-    }
-  } else if (al_truthy(xarStrEq2(hn, "and", "or"))) {
-    return xarRenderAndor(hn, args, env, stbl, lang);
-  } else if ((al_equal(hn, "eq") && (n === 2n))) {
-    return xarPjtrMCallList("al_eq", args, env, stbl, lang);
-  } else if ((al_equal(hn, "equal") &&
-    (n === 2n) &&
-    (al_equal(lang, "py") || al_truthy(xarStrEq2(lang, "js", "ts"))))) {
-    return xarPjtrMCallList("al_equal", args, env, stbl, lang);
-  } else if ((al_equal(hn, "f64/") && al_equal(lang, "py") && (n >= 2n))) {
-    const vals = xarPyFloatVals(args, xarRenderExprList(args, env, stbl, lang, null), null);
-    return xarRenderHelperFold("al_div", tail(vals), head(vals));
-  } else if ((al_equal(hn, "/") && (n >= 2n))) {
-    const vals = xarRenderExprList(args, env, stbl, lang, null);
-    return xarRenderHelperFold("al_div", tail(vals), head(vals));
-  } else if ((al_equal(hn, "fx/") && (n >= 2n) && (!(al_equal(lang, "py"))))) {
-    const vals = xarRenderExprList(args, env, stbl, lang, null);
-    return xarFxWrap(xarRenderHelperFold("al_div", tail(vals), head(vals)));
-  } else if ((al_truthy(xarStrEq2(hn, "mod", "fxmod")) && (n >= 2n) && (!(al_equal(lang, "py"))))) {
-    const vals = xarRenderExprList(args, env, stbl, lang, null);
-    return xarRenderHelperFold("al_mod", tail(vals), head(vals));
-  } else if (al_truthy(xarRawBoolCallP(hn, n))) {
-    return xarWrapAlBool(xarRenderRawBoolCall(hn, args, n, env, stbl, lang), lang);
-  } else if (al_truthy(xarInfixOp(hn, lang))) {
-    return xarRenderInfix(hn, args, env, stbl, lang);
-  } else if ((al_equal(hn, "if") && (n >= 2n))) {
-    return xarFmtCondExpr(xarRenderCond(head(args), env, stbl, lang), xarRenderExpr(head(tail(args)), env, stbl, lang), ((n >= 3n) ? xarRenderExpr(head(tail(tail(args))), env, stbl, lang) : xarLitNil(lang)), lang);
-  } else if ((al_truthy(xarPjtrMStrIn(hn, "vec-ref", "at", "i64-vec-ref", "f64-vec-ref", "f32-vec-ref", "i32-vec-ref", "u8-vec-ref")) &&
+/** Render typed arrays, indexing, maps and scalar conversions for the shared targets. */
+// local
+/** @param {string} hn @param {bigint} n @param {string} lang @returns {string} */
+function xarRenderPrimitiveCall(expr, hd, hn, args, n, env, stbl, lang) {
+  if ((al_truthy(xarPjtrMStrIn(hn, "vec-ref", "at", "i64-vec-ref", "f64-vec-ref", "f32-vec-ref", "i32-vec-ref", "u8-vec-ref")) &&
     (n === 2n))) {
     const v0 = xarRenderExpr(head(args), env, stbl, lang);
     const i = xarRenderExpr(head(tail(args)), env, stbl, lang);
@@ -2006,7 +1945,16 @@ function xarRenderBuiltinExpr(expr, env, stbl, lang) {
     } else {
       return ("al_int(" + x + ")");
     }
-  } else if ((al_equal(hn, "car") && (n === 1n))) {
+  } else {
+    return xarRenderCompoundCall(expr, hd, hn, args, n, env, stbl, lang);
+  }
+}
+
+/** Render compound and constructor calls before falling back to the scoped function. */
+// local
+/** @param {string} hn @param {bigint} n @param {string} lang @returns {string} */
+function xarRenderCompoundCall(expr, hd, hn, args, n, env, stbl, lang) {
+  if ((al_equal(hn, "car") && (n === 1n))) {
     return ("head(" + xarRenderExpr(head(args), env, stbl, lang) + ")");
   } else if ((al_equal(hn, "cdr") && (n === 1n))) {
     return ("tail(" + xarRenderExpr(head(args), env, stbl, lang) + ")");
@@ -2097,6 +2045,73 @@ function xarRenderBuiltinExpr(expr, env, stbl, lang) {
         return ((!(tl === null)) ? xarTraitOwnsMethodP(tl, mlow, stbl) : null);
       })())) ? xarRustCoerceTraitStrArgs(args, vals1, stbl, null) : vals1));
     return xarFmtDelim((fn + "("), ")", vals, xarLangUnit(lang), null, 100n);
+  }
+}
+
+/** Resolve local call shadowing, syntax and operators before dispatching other shared-backend calls. */
+function xarRenderBuiltinExpr(expr, env, stbl, lang) {
+  const hd = head(expr);
+  const args = tail(expr);
+  const hn = al_str(hd);
+  const n = xarProperListLen(args);
+  if (((!al_truthy(xarSpecialHeadP(hn))) && (!(xarEnvRmap(env).get(hn) === null)))) {
+    const vals0 = xarRenderExprList(args, env, stbl, lang, null);
+    const vals = (al_equal(lang, "rust") ? xarRustPackArgs(vals0, xarVarfnCallK(hn, env, stbl, lang)) : vals0);
+    const fn = xarEnvLookupInOpt(hn, env, stbl, lang, null);
+    return (fn + "(" + stringJoin(vals, ", ") + ")");
+  } else if (al_equal(hn, "quote")) {
+    if (pairp(args)) {
+      return xarRenderQuote(head(args), lang);
+    } else {
+      return xarLitNil(lang);
+    }
+  } else if (al_equal(hn, "quasiquote")) {
+    if (pairp(args)) {
+      return xarRenderQq(head(args), env, stbl, lang, 1n);
+    } else {
+      return xarLitNil(lang);
+    }
+  } else if ((al_equal(hn, "unquote") && (n === 1n))) {
+    return ("unquote(" + xarRenderExpr(head(args), env, stbl, lang) + ")");
+  } else if ((al_equal(hn, "unquote-splicing") && (n === 1n))) {
+    return ("unquote_splicing(" + xarRenderExpr(head(args), env, stbl, lang) + ")");
+  } else if (al_equal(hn, "->>")) {
+    return xarRenderExpr(xarDesugarThread(args, env), env, stbl, lang);
+  } else if (al_equal(hn, "__xa_vec_lit")) {
+    const inner = stringJoin(xarRenderExprList(args, env, stbl, lang, null), ", ");
+    if (al_equal(lang, "rust")) {
+      return ("vec![" + inner + "]");
+    } else {
+      return ("[" + inner + "]");
+    }
+  } else if (al_truthy(xarStrEq2(hn, "and", "or"))) {
+    return xarRenderAndor(hn, args, env, stbl, lang);
+  } else if ((al_equal(hn, "eq") && (n === 2n))) {
+    return xarPjtrMCallList("al_eq", args, env, stbl, lang);
+  } else if ((al_equal(hn, "equal") &&
+    (n === 2n) &&
+    (al_equal(lang, "py") || al_truthy(xarStrEq2(lang, "js", "ts"))))) {
+    return xarPjtrMCallList("al_equal", args, env, stbl, lang);
+  } else if ((al_equal(hn, "f64/") && al_equal(lang, "py") && (n >= 2n))) {
+    const vals = xarPyFloatVals(args, xarRenderExprList(args, env, stbl, lang, null), null);
+    return xarRenderHelperFold("al_div", tail(vals), head(vals));
+  } else if ((al_equal(hn, "/") && (n >= 2n))) {
+    const vals = xarRenderExprList(args, env, stbl, lang, null);
+    return xarRenderHelperFold("al_div", tail(vals), head(vals));
+  } else if ((al_equal(hn, "fx/") && (n >= 2n) && (!(al_equal(lang, "py"))))) {
+    const vals = xarRenderExprList(args, env, stbl, lang, null);
+    return xarFxWrap(xarRenderHelperFold("al_div", tail(vals), head(vals)));
+  } else if ((al_truthy(xarStrEq2(hn, "mod", "fxmod")) && (n >= 2n) && (!(al_equal(lang, "py"))))) {
+    const vals = xarRenderExprList(args, env, stbl, lang, null);
+    return xarRenderHelperFold("al_mod", tail(vals), head(vals));
+  } else if (al_truthy(xarRawBoolCallP(hn, n))) {
+    return xarWrapAlBool(xarRenderRawBoolCall(hn, args, n, env, stbl, lang), lang);
+  } else if (al_truthy(xarInfixOp(hn, lang))) {
+    return xarRenderInfix(hn, args, env, stbl, lang);
+  } else if ((al_equal(hn, "if") && (n >= 2n))) {
+    return xarFmtCondExpr(xarRenderCond(head(args), env, stbl, lang), xarRenderExpr(head(tail(args)), env, stbl, lang), ((n >= 3n) ? xarRenderExpr(head(tail(tail(args))), env, stbl, lang) : xarLitNil(lang)), lang);
+  } else {
+    return xarRenderPrimitiveCall(expr, hd, hn, args, n, env, stbl, lang);
   }
 }
 
