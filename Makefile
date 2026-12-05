@@ -70,9 +70,9 @@ TMPL_GEN_SRCS := tests/run_air_m4b_gen_templates.aln tests/air_m4b_gen_templates
 	lib/exp/str.aln lib/exp/cli.aln lib/exp/sh.aln lib/exp/testkit.aln
 COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln obj_elf.aln obj_macho.aln obj_coff.aln obj_wasm.aln stdlib.aln stdlib_embed.aln air.aln air_lower.aln ffi_abi.aln air_rt.aln air_rt_pal.aln air_rt_pal_win.aln air_rt_w1_num.aln air_rt_w1_data.aln air_rt_w1_sys.aln air_rt_w2_sb.aln air_rt_w2_par.aln air_rt_x64_tmpl.aln air_rt_x64_tmpl_core.aln air_rt_x64_tmpl_num.aln air_rt_x64_tmpl_data.aln air_rt_x64_tmpl_sys.aln air_rt_x64_tmpl_sb.aln air_rt_x64_tmpl_par.aln air_rt_x64_tmpl_pal.aln air_opt.aln air_opt_airh.aln air_opt_airl_a.aln air_opt_airl_b.aln air_opt_selftest.aln air_ra.aln be_x64.aln be_a64.aln be_wasm.aln comp_mac.aln comp_traits.aln comp_types.aln comp_o2.aln comp_caps.aln comp_mod.aln acr_driver.aln acr_x64_switch.aln acr_a64_switch.aln acr_links.aln acr_runtime.aln acr_dirty_io.aln acr_reactor.aln acr_par.aln acr_pass.aln acr_compile.aln acr_compile_a64.aln)
 TMPL_NON_SHARD_MODULES := $(filter-out $(TMPL_SHARDS),$(COMPILER_MODULES))
-# alien-render source shards, in concatenation order: shared core, the four curly/indent targets, then one module per
-# standalone backend, the self-test suite and finally the tools/xa_render.aln CLI driver.
-RENDER_MODULES := $(addprefix tools/render/xa_render_,core.aln py_js_ts_rust_expr.aln py_js_ts_rust_forms.aln compact.aln go.aln erl.aln cpp.aln selftest.aln) tools/xa_render.aln
+# alien-render source shards, in concatenation order: shared core, shared Python/JS/TS/Rust renderer,
+# then Compact, Go, Erlang, C++, the self-tests and finally the tools/xa_render.aln CLI driver.
+RENDER_MODULES := $(addprefix tools/render/xa_render_,core.aln core_traits.aln core_types.aln py_js_ts_rust_expr.aln py_js_ts_rust_forms.aln py_js_ts_rust_decls.aln compact.aln go.aln go_forms.aln erl.aln erl_forms.aln cpp.aln cpp_forms.aln cpp_prelude.aln selftest.aln selftest_regress.aln selftest_types.aln) tools/xa_render.aln
 # alien-air-eval source shards, in concatenation order: values/arithmetic core, memory + parser + runtime helpers,
 # runtime-call/SIMD evaluation, instruction dispatch and step loop, the self-test suite, then the tools/xa_air_eval.aln
 # CLI driver.
@@ -442,13 +442,16 @@ build/alien-verify: tools/xa_verify.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 # alien-render is split across tools/render/*.aln shards plus the tools/xa_render.aln driver (last: every macro a
-# shard uses is already defined above it). They are concatenated, in this order, into the gitignored
+# shard uses is already defined above it). They are concatenated with newline separators into the gitignored
 # build/xa_render_all.aln, which is the single compilation unit the renderer has always been.
 build/xa_render_all.aln: $(RENDER_MODULES) Makefile | build
 	@set -eu; tmp=$$(mktemp build/.xa_render_all.XXXXXX); \
 	trap 'rm -f -- "$$tmp"' EXIT; \
 	trap 'exit 1' HUP INT TERM; \
-	cat -- $(RENDER_MODULES) > "$$tmp"; \
+	first=1; for module in $(RENDER_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
 	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
 	chmod 644 "$$tmp"; \
 	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
