@@ -10809,8 +10809,11 @@
                                          cg nf tsigs (put (map) nm t) (list (cat lname "_typed"))))))
                    (proof-tac (if is-rec
                                 (cat "  fun_induction " call-rhs " <;> (try simp_all +zetaDelta) <;>\n"
-                                     "    repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all +zetaDelta | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n")
-                                (cat "  dsimp only [" (xal-join unfold-callees ", ") "]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n"))))
+                                     "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n"
+                                     "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide)\n")
+                                (cat "  unfold " (xal-join unfold-callees " ") ";\n"
+                                     "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n"
+                                     "    all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide)\n"))))
               (cat "set_option linter.unusedSimpArgs false in\n"
                    "theorem " lname "_spec" sig-binders " :\n"
                    "    let " let-binder " := " call-rhs "\n"
@@ -11016,9 +11019,14 @@
                                      (t (cat tpstr " " (xal-join rrstrs " ")))))
                                  (rstr (xal-kind-lean-type ret-k))
                                  (emit-body (cdr bres))
+                                 ;; Mark small non-recursive _typed defs as @[simp] so caller `_h_req`
+                                 ;; auto-discharge can unfold them via simp_all and prove range obligations
+                                 ;; (e.g. `pz_bit_neg_typed a` returns 0 or 1).  Skip recursive and
+                                 ;; very-large case-split bodies to avoid simp_all explosion.
+                                 (tsimp-attr (if (and (not is-rec) (fx< (len emit-body) 512)) "@[simp] " ""))
                                  (tdef (if (fx= (len all-pstr) 0)
-                                         (cat "def " lname "_typed : " rstr " :=\n  " emit-body term-str "\n\n")
-                                         (cat "def " lname "_typed " all-pstr " : " rstr " :=\n  " emit-body term-str "\n\n")))
+                                         (cat tsimp-attr "def " lname "_typed : " rstr " :=\n  " emit-body term-str "\n\n")
+                                         (cat tsimp-attr "def " lname "_typed " all-pstr " : " rstr " :=\n  " emit-body term-str "\n\n")))
                                  (vlen-thm (if (and (not is-rec) (not has-reqs) (not (null ret-vlen)))
                                              (xal-try-emit-vlen-theorem lname nm params pkinds vfacts reqs ret-vlen vt0 tsigs-body tenv1 cg nf has-reqs)
                                              ""))
