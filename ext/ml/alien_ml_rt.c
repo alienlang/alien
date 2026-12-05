@@ -122,6 +122,32 @@ static bool rt_write_file_all(int fd, const void *buf, size_t len) {
     return true;
 }
 
+static bool rt_write_mmap_to_fd(int bfd, const void *src, size_t nbytes, bool *out_sigbus) {
+    if (out_sigbus) *out_sigbus = false;
+    if (nbytes == 0) return true;
+    size_t chunk_sz = nbytes < (1024ULL * 1024ULL) ? nbytes : (1024ULL * 1024ULL);
+    uint8_t *tmp = (uint8_t *)malloc(chunk_sz);
+    if (!tmp) return false;
+    size_t off = 0;
+    bool ok = true;
+    while (off < nbytes) {
+        size_t take = nbytes - off;
+        if (take > chunk_sz) take = chunk_sz;
+        if (!rt_memcpy_sigbus_guarded(tmp, (const uint8_t *)src + off, take)) {
+            if (out_sigbus) *out_sigbus = true;
+            ok = false;
+            break;
+        }
+        if (!rt_write_file_all(bfd, tmp, take)) {
+            ok = false;
+            break;
+        }
+        off += take;
+    }
+    free(tmp);
+    return ok;
+}
+
 static bool rt_read_file_all(int dirfd, const char *name, uint8_t **out_buf, size_t *out_len) {
     /* O_NONBLOCK: a FIFO planted under the blob name must not wedge the
      * single-threaded daemon in open(); the S_ISREG check below rejects it. */
@@ -358,6 +384,7 @@ static void rt_free_slot_idx(RtState *st, int slot) {
         s->host_ptr = NULL;
         s->is_mmap = false;
         s->mmap_writable = false;
+        if (st->active_mmap_handles > 0) st->active_mmap_handles--;
     } else if (s->arena_owned) {
         if (s->host_ptr && s->nbytes > 0) {
             RT_ASAN_POISON(s->host_ptr, s->nbytes);
@@ -813,25 +840,34 @@ static bool parse_i64_csv(const char *s, int expected_n, int64_t *out) {
     return true;
 }
 
-/* Resolve handle reference: either plain "<u64>" (standalone) or "h:<u64>" / "r:<idx>" (batch) */
-static bool resolve_ref(RtState *st, const char *tok, bool in_batch,
-                        const uint64_t *reg_h, int cur_op,
-                        uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+static const char RT_MMAP_OP_ERR[] = "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD";
+
+static inline bool rt_handle_is_mmap(RtState *st, uint64_t h) {
+    RtSlot *s = rt_lookup_handle(st, h);
+    return s && s->is_mmap;
+}
+
+/* Resolve handle reference: either plain "<u64>" (standalone) or "h:<u64>" / "r:<idx>" (batch).
+ * Rejects TBE_MMAP_OPEN slots when allow_mmap is false so non-TBE ops never dereference a
+ * potentially truncated file mapping without a SIGBUS guard. */
+static bool resolve_ref_ex(RtState *st, const char *tok, bool in_batch,
+                           const uint64_t *reg_h, int cur_op, bool allow_mmap,
+                           uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    uint64_t h = 0;
+    RtSlot *s = NULL;
     if (in_batch) {
         if (tok[0] == 'h' && tok[1] == ':') {
-            uint64_t h = 0;
             if (!rt_parse_u64(tok + 2, &h)) {
                 strcpy(errcode, "ERR_PARSE");
                 snprintf(errbuf, errsz, "bad handle ref");
                 return false;
             }
-            if (!rt_lookup_handle(st, h)) {
+            s = rt_lookup_handle(st, h);
+            if (!s) {
                 strcpy(errcode, "ERR_STALE_HANDLE");
                 snprintf(errbuf, errsz, "stale handle");
                 return false;
             }
-            *out_h = h;
-            return true;
         } else if (tok[0] == 'r' && tok[1] == ':') {
             uint64_t r = 0;
             if (!rt_parse_u64(tok + 2, &r) || r >= (uint64_t)cur_op || reg_h[r] == 0) {
@@ -839,27 +875,39 @@ static bool resolve_ref(RtState *st, const char *tok, bool in_batch,
                 snprintf(errbuf, errsz, "invalid batch register ref");
                 return false;
             }
-            *out_h = reg_h[r];
-            return true;
+            h = reg_h[r];
+            s = rt_lookup_handle(st, h);
+        } else {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "batch ref must start with h: or r:");
+            return false;
         }
-        strcpy(errcode, "ERR_PARSE");
-        snprintf(errbuf, errsz, "batch ref must start with h: or r:");
-        return false;
     } else {
-        uint64_t h = 0;
         if (!rt_parse_u64(tok, &h)) {
             strcpy(errcode, "ERR_PARSE");
             snprintf(errbuf, errsz, "invalid handle integer");
             return false;
         }
-        if (!rt_lookup_handle(st, h)) {
+        s = rt_lookup_handle(st, h);
+        if (!s) {
             strcpy(errcode, "ERR_STALE_HANDLE");
             snprintf(errbuf, errsz, "stale or invalid handle");
             return false;
         }
-        *out_h = h;
-        return true;
     }
+    if (!allow_mmap && s && s->is_mmap) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "%s", RT_MMAP_OP_ERR);
+        return false;
+    }
+    *out_h = h;
+    return true;
+}
+
+static bool resolve_ref(RtState *st, const char *tok, bool in_batch,
+                        const uint64_t *reg_h, int cur_op,
+                        uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    return resolve_ref_ex(st, tok, in_batch, reg_h, cur_op, false, out_h, errcode, errbuf, errsz);
 }
 
 static bool parse_kernel_arg(RtState *st, const char *spec, bool in_batch,
@@ -1718,13 +1766,13 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
     if (strcmp(verb, "TBE_FWD") == 0) {
         if (ntoks != 10) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "TBE_FWD expects 9 args"); return false; }
         uint64_t hw = 0, hro = 0, hi = 0, hbo = 0, hpsw = 0;
-        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hw, errcode, errbuf, errsz)) return false;
-        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hro, errcode, errbuf, errsz)) return false;
-        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hi, errcode, errbuf, errsz)) return false;
-        if (!resolve_ref(st, toks[4], in_batch, reg_h, cur_op, &hbo, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref_ex(st, toks[1], in_batch, reg_h, cur_op, true, &hw, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref_ex(st, toks[2], in_batch, reg_h, cur_op, true, &hro, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref_ex(st, toks[3], in_batch, reg_h, cur_op, true, &hi, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref_ex(st, toks[4], in_batch, reg_h, cur_op, true, &hbo, errcode, errbuf, errsz)) return false;
         RtSlot *spsw = NULL;
         if (strcmp(toks[5], "none") != 0) {
-            if (!resolve_ref(st, toks[5], in_batch, reg_h, cur_op, &hpsw, errcode, errbuf, errsz)) return false;
+            if (!resolve_ref_ex(st, toks[5], in_batch, reg_h, cur_op, true, &hpsw, errcode, errbuf, errsz)) return false;
             spsw = rt_lookup_handle(st, hpsw);
             if (!spsw) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale TBE_FWD per_sample_weights handle"); return false; }
         }
@@ -1741,14 +1789,14 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
     if (strcmp(verb, "TBE_QUANT_FWD") == 0) {
         if (ntoks != 12) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "TBE_QUANT_FWD expects 11 args"); return false; }
         uint64_t hq = 0, hp = 0, hro = 0, hi = 0, hbo = 0, hpsw = 0;
-        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hq, errcode, errbuf, errsz)) return false;
-        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hp, errcode, errbuf, errsz)) return false;
-        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hro, errcode, errbuf, errsz)) return false;
-        if (!resolve_ref(st, toks[4], in_batch, reg_h, cur_op, &hi, errcode, errbuf, errsz)) return false;
-        if (!resolve_ref(st, toks[5], in_batch, reg_h, cur_op, &hbo, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref_ex(st, toks[1], in_batch, reg_h, cur_op, true, &hq, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref_ex(st, toks[2], in_batch, reg_h, cur_op, true, &hp, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref_ex(st, toks[3], in_batch, reg_h, cur_op, true, &hro, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref_ex(st, toks[4], in_batch, reg_h, cur_op, true, &hi, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref_ex(st, toks[5], in_batch, reg_h, cur_op, true, &hbo, errcode, errbuf, errsz)) return false;
         RtSlot *spsw = NULL;
         if (strcmp(toks[6], "none") != 0) {
-            if (!resolve_ref(st, toks[6], in_batch, reg_h, cur_op, &hpsw, errcode, errbuf, errsz)) return false;
+            if (!resolve_ref_ex(st, toks[6], in_batch, reg_h, cur_op, true, &hpsw, errcode, errbuf, errsz)) return false;
             spsw = rt_lookup_handle(st, hpsw);
             if (!spsw) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale TBE_QUANT_FWD per_sample_weights handle"); return false; }
         }
@@ -2453,8 +2501,13 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
             if (!ref) continue;
             if (ref[0] == 'h') {
                 uint64_t h = 0;
-                if (!rt_parse_u64(ref + 2, &h) || !rt_lookup_handle(st, h)) {
+                RtSlot *hs = NULL;
+                if (!rt_parse_u64(ref + 2, &h) || !(hs = rt_lookup_handle(st, h))) {
                     send_err(fd, req_id, (int)i, "ERR_STALE_HANDLE", "invalid handle in batch op");
+                    goto cleanup;
+                }
+                if (hs->is_mmap && strcmp(v, "TBE_FWD") != 0 && strcmp(v, "TBE_QUANT_FWD") != 0) {
+                    send_err(fd, req_id, (int)i, "ERR_INVALID_ARG", RT_MMAP_OP_ERR);
                     goto cleanup;
                 }
             } else {
@@ -2753,6 +2806,160 @@ static bool rt_parse_header3(char *line, char **t0, char **t1, char **t2, char *
 #include "rt_plan.h"
 #include "rt_parquet_ops.h"
 
+_Static_assert((RT_PLAN_MAX_IO + 63) / 64 <= RT_PLAN_MMAP_MAX_IO_WORDS,
+               "RT_PLAN_MMAP_MAX_IO_WORDS must cover RT_PLAN_MAX_IO");
+
+static void rt_plan_mmap_record_ref(RtPlanMmapCache *mc, const RtPlanRef *ref, int n_inputs) {
+    if (ref->kind == REF_INPUT) {
+        if (ref->idx >= 0 && ref->idx < n_inputs) {
+            mc->non_tbe_in_mask[(unsigned)ref->idx >> 6] |= UINT64_C(1) << ((unsigned)ref->idx & 63u);
+            mc->has_non_tbe_in = true;
+        }
+    } else if (ref->kind == REF_HANDLE && mc->n_ext_handles >= 0) {
+        for (int i = 0; i < mc->n_ext_handles; ++i) {
+            if (mc->ext_handles[i] == ref->handle) return;
+        }
+        if (mc->n_ext_handles < RT_PLAN_MMAP_EXT_INLINE) {
+            mc->ext_handles[mc->n_ext_handles++] = ref->handle;
+        } else {
+            mc->n_ext_handles = -1;
+        }
+    }
+}
+
+static void rt_plan_mmap_cache_build(RtPlanMmapCache *mc, const RtCompiledPlan *pl) {
+    memset(mc, 0, sizeof(*mc));
+    mc->plan_id = pl->id;
+    for (int i = 0; i < pl->n_ops; ++i) {
+        const RtPlanOp *op = &pl->ops[i];
+        if (op->kind == POP_TBE_FWD || op->kind == POP_TBE_QUANT_FWD) continue;
+        if (op->kind == POP_TBE_BWD_ADAGRAD) {
+            rt_plan_mmap_record_ref(mc, &op->refs[7], pl->n_inputs);
+            continue;
+        }
+        for (int r = 0; r < (int)(sizeof(op->refs) / sizeof(op->refs[0])); ++r) {
+            rt_plan_mmap_record_ref(mc, &op->refs[r], pl->n_inputs);
+        }
+        if (op->kind == POP_KERNEL_LAUNCH && op->klaunch) {
+            for (int a = 0; a < op->klaunch->nargs; ++a) {
+                const RtPlanKernelArg *pa = &op->klaunch->args[a];
+                if (pa->arg_kind == 1 || pa->arg_kind == 2) {
+                    rt_plan_mmap_record_ref(mc, &pa->ref, pl->n_inputs);
+                }
+            }
+        }
+        if (op->kind == POP_CPU_FUSED && op->cpu_fused) {
+            for (int k = 0; k < op->cpu_fused->count; ++k) {
+                if (op->cpu_fused->insns[k].code == CF_INPUT &&
+                    op->cpu_fused->insns[k].input < (uint16_t)pl->n_inputs) {
+                    unsigned idx = (unsigned)op->cpu_fused->insns[k].input;
+                    mc->non_tbe_in_mask[idx >> 6] |= UINT64_C(1) << (idx & 63u);
+                    mc->has_non_tbe_in = true;
+                }
+            }
+        }
+    }
+}
+
+static bool rt_plan_ext_handles_have_mmap_slow(RtState *st, const RtCompiledPlan *pl) {
+    for (int i = 0; i < pl->n_ops; ++i) {
+        const RtPlanOp *op = &pl->ops[i];
+        if (op->kind == POP_TBE_FWD || op->kind == POP_TBE_QUANT_FWD) continue;
+        if (op->kind == POP_TBE_BWD_ADAGRAD) {
+            if (op->refs[7].kind == REF_HANDLE && rt_handle_is_mmap(st, op->refs[7].handle)) return true;
+            continue;
+        }
+        for (int r = 0; r < (int)(sizeof(op->refs) / sizeof(op->refs[0])); ++r) {
+            if (op->refs[r].kind == REF_HANDLE && rt_handle_is_mmap(st, op->refs[r].handle)) return true;
+        }
+        if (op->kind == POP_KERNEL_LAUNCH && op->klaunch) {
+            for (int a = 0; a < op->klaunch->nargs; ++a) {
+                const RtPlanKernelArg *pa = &op->klaunch->args[a];
+                if ((pa->arg_kind == 1 || pa->arg_kind == 2) &&
+                    pa->ref.kind == REF_HANDLE && rt_handle_is_mmap(st, pa->ref.handle)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static bool rt_plan_check_mmap_allowed(RtState *st, char **toks, int ntoks) {
+    if (st->active_mmap_handles <= 0) return true;
+    if (ntoks < 6) return true;
+    int plan_id = 0;
+    uint64_t ni = 0;
+    RtCompiledPlan *pl = NULL;
+    if (!rt_parse_int(toks[3], &plan_id) || !(pl = rt_plan_lookup(st, plan_id))) return true;
+    if (!rt_parse_u64(toks[4], &ni) || ni > RT_PLAN_MAX_IO ||
+        ni != (uint64_t)pl->n_inputs || ntoks < 6 + (int)ni) return true;
+    RtPlanMmapCache *mc = &st->plan_mmap[plan_id & (RT_MAX_PLANS - 1)];
+    if (mc->plan_id != pl->id) {
+        rt_plan_mmap_cache_build(mc, pl);
+    }
+    if (mc->n_ext_handles < 0) {
+        if (rt_plan_ext_handles_have_mmap_slow(st, pl)) return false;
+    } else {
+        for (int i = 0; i < mc->n_ext_handles; ++i) {
+            if (rt_handle_is_mmap(st, mc->ext_handles[i])) return false;
+        }
+    }
+    if (mc->has_non_tbe_in) {
+        for (uint64_t i = 0; i < ni; ++i) {
+            if (mc->non_tbe_in_mask[i >> 6] & (UINT64_C(1) << (i & 63u))) {
+                uint64_t h = 0;
+                if (rt_parse_u64(toks[5 + i], &h) && rt_handle_is_mmap(st, h)) return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool rt_tok_is_mmap_handle(RtState *st, const char *tok) {
+    uint64_t h = 0;
+    return parse_opt_handle(tok, &h) && rt_handle_is_mmap(st, h);
+}
+
+static bool rt_ext_verb_uses_mmap(RtState *st, const char *verb, char **toks, int ntoks) {
+    if (st->active_mmap_handles <= 0) return false;
+    if (strcmp(verb, "ANN_TRAIN") == 0 && ntoks == 6) {
+        return rt_tok_is_mmap_handle(st, toks[4]);
+    }
+    if (strcmp(verb, "ANN_ADD") == 0 && ntoks == 7) {
+        return rt_tok_is_mmap_handle(st, toks[4]) ||
+               (strcmp(toks[6], "none") != 0 && rt_tok_is_mmap_handle(st, toks[6]));
+    }
+    if (strcmp(verb, "ANN_SEARCH") == 0 && ntoks >= 7) {
+        if (rt_tok_is_mmap_handle(st, toks[4])) return true;
+        for (int i = 7; i < ntoks; ++i) {
+            if (strncmp(toks[i], "filter=", 7) == 0 && rt_tok_is_mmap_handle(st, toks[i] + 7)) return true;
+            if (strncmp(toks[i], "rerank_src=", 11) == 0 && rt_tok_is_mmap_handle(st, toks[i] + 11)) return true;
+        }
+        return false;
+    }
+    if (strcmp(verb, "DYN_EMB_LOOKUP") == 0 && ntoks == 8) {
+        return rt_tok_is_mmap_handle(st, toks[4]) || rt_tok_is_mmap_handle(st, toks[5]);
+    }
+    if (strcmp(verb, "DYN_EMB_BWD_ADAGRAD") == 0 && ntoks == 11) {
+        return rt_tok_is_mmap_handle(st, toks[4]) || rt_tok_is_mmap_handle(st, toks[5]) ||
+               rt_tok_is_mmap_handle(st, toks[6]);
+    }
+    if (strcmp(verb, "DYN_EMB_IMPORT") == 0 && ntoks == 6) {
+        return rt_tok_is_mmap_handle(st, toks[4]) || rt_tok_is_mmap_handle(st, toks[5]);
+    }
+    if (strcmp(verb, "DIST_SEND") == 0 && ntoks == 7) {
+        return rt_tok_is_mmap_handle(st, toks[6]);
+    }
+    if (strcmp(verb, "DIST_SENDRECV") == 0 && ntoks == 10) {
+        return rt_tok_is_mmap_handle(st, toks[6]);
+    }
+    if (strcmp(verb, "DIST_ALLTOALL") == 0 && (ntoks == 6 || ntoks == 7)) {
+        return rt_tok_is_mmap_handle(st, toks[5]) || (ntoks == 7 && rt_tok_is_mmap_handle(st, toks[6]));
+    }
+    return false;
+}
+
 /* -------------------------------------------------------------------------
  * V1 ASCII-Line Protocol Dispatcher
  * ------------------------------------------------------------------------- */
@@ -2800,6 +3007,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
                 int nr = split_ws(rest, ptoks + 3, RT_PLAN_MAX_IO * 2 + 13);
                 if (nr < 0) {
                     send_err(fd, req_id, 0, "ERR_PARSE", "PLAN_RUN too many tokens");
+                    return true;
+                }
+                if (!rt_plan_check_mmap_allowed(st, ptoks, 3 + nr)) {
+                    send_err(fd, req_id, 0, "ERR_INVALID_ARG", RT_MMAP_OP_ERR);
                     return true;
                 }
                 handle_plan_run(st, fd, req_id, ptoks, 3 + nr);
@@ -2903,6 +3114,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "DIST_ALL_TO_ALL_V split count does not match world_size");
             return true;
         }
+        if (rt_handle_is_mmap(st, in_h)) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", RT_MMAP_OP_ERR);
+            return true;
+        }
         if (!rt_dist_all_to_all_v(st, pg_id, seq_num, in_h, W, ss, rs, &out_h, errcode, errbuf, sizeof(errbuf))) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             return true;
@@ -2940,6 +3155,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
         }
         if (W != pg->world_size) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "DIST_ALLTOALLV_QUANT split count does not match world_size");
+            return true;
+        }
+        if (rt_handle_is_mmap(st, in_h)) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", RT_MMAP_OP_ERR);
             return true;
         }
         if (!rt_dist_all_to_all_v_quant(st, pg_id, seq_num, in_h, qmode, row_dim,
@@ -3189,6 +3408,12 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "BAD_ARGS", "bad KV_POOL_APPLY args");
             return true;
         }
+        if (rt_handle_is_mmap(st, k_pool_h) || rt_handle_is_mmap(st, v_pool_h) ||
+            rt_handle_is_mmap(st, copy_ops_h) || rt_handle_is_mmap(st, k_new_h) ||
+            rt_handle_is_mmap(st, v_new_h) || rt_handle_is_mmap(st, slot_map_h)) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", RT_MMAP_OP_ERR);
+            return true;
+        }
         char errcode[64] = {0}, errbuf[256] = {0};
         if (!rt_op_kv_pool_apply(st, k_pool_h, v_pool_h, copy_ops_h, num_copies,
                                  k_new_h, v_new_h, slot_map_h, num_tokens,
@@ -3343,19 +3568,21 @@ static bool handle_line(RtState *st, int fd, char *line) {
             static const char HEX[] = "0123456789abcdef";
             uint8_t tmp[512];
             const uint8_t *src = (const uint8_t *)s->host_ptr;
-            if (s->nbytes > 0 && s->is_cuda) {
-                if (st->cu.cuMemcpyDtoH_v2(tmp, s->dev_ptr, s->nbytes) != CUDA_SUCCESS) {
-                    send_err(fd, req_id, 0, "ERR_CUDA", "cuMemcpyDtoH_v2 failed");
-                    return true;
+            if (s->nbytes > 0) {
+                if (s->is_cuda) {
+                    if (st->cu.cuMemcpyDtoH_v2(tmp, s->dev_ptr, s->nbytes) != CUDA_SUCCESS) {
+                        send_err(fd, req_id, 0, "ERR_CUDA", "cuMemcpyDtoH_v2 failed");
+                        return true;
+                    }
+                    src = tmp;
+                } else if (s->is_mmap) {
+                    if (!rt_memcpy_sigbus_guarded(tmp, s->host_ptr, s->nbytes)) {
+                        send_err(fd, req_id, 0, "ERR_IO",
+                                 "DOWNLOAD_INLINE mmap I/O error (SIGBUS: backing file truncated)");
+                        return true;
+                    }
+                    src = tmp;
                 }
-                src = tmp;
-            } else if (s->nbytes > 0 && s->is_mmap) {
-                if (!rt_memcpy_sigbus_guarded(tmp, s->host_ptr, s->nbytes)) {
-                    send_err(fd, req_id, 0, "ERR_IO",
-                             "DOWNLOAD_INLINE mmap I/O error (SIGBUS: backing file truncated)");
-                    return true;
-                }
-                src = tmp;
             }
             char payload[512 * 2 + 48];
             int pfx = snprintf(payload, sizeof(payload), "INLINE %zu", s->nbytes);
@@ -3383,9 +3610,12 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         bool wok = true;
+        bool sigbus = false;
         if (s->nbytes > 0) {
             if (s->is_cuda) {
                 wok = rt_cuda_download_to_fd(st, s->dev_ptr, s->nbytes, bfd);
+            } else if (s->is_mmap) {
+                wok = rt_write_mmap_to_fd(bfd, s->host_ptr, s->nbytes, &sigbus);
             } else {
                 wok = rt_write_file_all(bfd, s->host_ptr, s->nbytes);
             }
@@ -3393,7 +3623,9 @@ static bool handle_line(RtState *st, int fd, char *line) {
         close(bfd);
         if (!wok) {
             rt_blob_unlink(st, b);
-            send_err(fd, req_id, 0, s->is_cuda ? "ERR_CUDA" : "ERR_IO", "download write failed");
+            send_err(fd, req_id, 0, s->is_cuda ? "ERR_CUDA" : "ERR_IO",
+                     sigbus ? "DOWNLOAD_INLINE mmap I/O error (SIGBUS: backing file truncated)"
+                            : "download write failed");
             return true;
         }
         char payload[PATH_MAX + 96];
@@ -3520,9 +3752,12 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         bool wok = true;
+        bool sigbus = false;
         if (s->nbytes > 0) {
             if (s->is_cuda) {
                 wok = rt_cuda_download_to_fd(st, s->dev_ptr, s->nbytes, bfd);
+            } else if (s->is_mmap) {
+                wok = rt_write_mmap_to_fd(bfd, s->host_ptr, s->nbytes, &sigbus);
             } else {
                 wok = rt_write_file_all(bfd, s->host_ptr, s->nbytes);
             }
@@ -3530,7 +3765,9 @@ static bool handle_line(RtState *st, int fd, char *line) {
         close(bfd);
         if (!wok) {
             rt_blob_unlink(st, b);
-            send_err(fd, req_id, 0, s->is_cuda ? "ERR_CUDA" : "ERR_IO", "download write failed");
+            send_err(fd, req_id, 0, s->is_cuda ? "ERR_CUDA" : "ERR_IO",
+                     sigbus ? "DOWNLOAD mmap I/O error (SIGBUS: backing file truncated)"
+                            : "download write failed");
             return true;
         }
         char payload[PATH_MAX + 96];
@@ -3770,6 +4007,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         st->plans[plan_id & (RT_MAX_PLANS - 1)] = NULL;
+        st->plan_mmap[plan_id & (RT_MAX_PLANS - 1)].plan_id = 0;
         rt_plan_free_with_cg(st, pl);
         send_ok(fd, req_id, NULL);
         return true;
@@ -3799,6 +4037,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
         if (!rt_parse_int(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq_num) ||
             !rt_parse_u64(toks[5], &in_h)) {
             send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_ALL_TO_ALL args");
+            return true;
+        }
+        if (rt_handle_is_mmap(st, in_h)) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", RT_MMAP_OP_ERR);
             return true;
         }
         char errcode[64] = {0}, errbuf[256] = {0};
@@ -3848,6 +4090,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_ALLREDUCE args");
             return true;
         }
+        if (rt_handle_is_mmap(st, in_h)) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", RT_MMAP_OP_ERR);
+            return true;
+        }
         char errcode[64] = {0}, errbuf[256] = {0};
         if (!rt_dist_allreduce(st, pg_id, seq_num, toks[5], in_h, &out_h,
                                errcode, errbuf, sizeof(errbuf))) {
@@ -3870,6 +4116,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
         if (!rt_parse_int(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq_num) ||
             !rt_parse_u64(toks[5], &in_h)) {
             send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_ALLGATHER args");
+            return true;
+        }
+        if (rt_handle_is_mmap(st, in_h)) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", RT_MMAP_OP_ERR);
             return true;
         }
         char errcode[64] = {0}, errbuf[256] = {0};
@@ -3896,6 +4146,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_REDUCESCATTER args");
             return true;
         }
+        if (rt_handle_is_mmap(st, in_h)) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", RT_MMAP_OP_ERR);
+            return true;
+        }
         char errcode[64] = {0}, errbuf[256] = {0};
         if (!rt_dist_reducescatter(st, pg_id, seq_num, toks[5], in_h, &out_h,
                                    errcode, errbuf, sizeof(errbuf))) {
@@ -3918,6 +4172,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
         if (!rt_parse_int(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq_num) ||
             !rt_parse_int(toks[5], &src_rank) || !rt_parse_u64(toks[6], &in_h)) {
             send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_BROADCAST args");
+            return true;
+        }
+        if (rt_handle_is_mmap(st, in_h)) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", RT_MMAP_OP_ERR);
             return true;
         }
         char errcode[64] = {0}, errbuf[256] = {0};
@@ -4184,6 +4442,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
         return true;
     }
     /* CR1-W4 begin */
+    if (rt_ext_verb_uses_mmap(st, verb, toks, ntoks)) {
+        send_err(fd, req_id, 0, "ERR_INVALID_ARG", RT_MMAP_OP_ERR);
+        return true;
+    }
     {
         char ann_payload[512] = {0}, errcode[64] = {0}, errbuf[256] = {0};
         int ar = rt_ann_try_dispatch(st, verb, toks, ntoks, ann_payload, sizeof(ann_payload),
