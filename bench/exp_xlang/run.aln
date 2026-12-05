@@ -1,0 +1,254 @@
+#!/usr/bin/env alien-run
+(import exp.bench :as bench)
+(import exp.sh :as sh)
+(import exp.sjson :as json)
+(import exp.str :as s)
+
+(struct Arm (name str) (argv (list str)) (works (list str)) (missing str) (version str))
+(struct Options (against str) (out str) (only str) (reps i64))
+(struct Sample (wall-ns i64) (cpu-us i64) (rss-kib i64) (packed i64))
+
+;; Order is stable so the same interleaving can be reproduced on another host.
+(def- workloads () -> (list str)
+  (list "json" "regex" "sha256" "hmac" "base64" "deflate" "csv" "url"))
+
+;; Resolve command-line options as separate argv items, with the same defaults for every host.
+(def- options ((args (list str)) (o Options)) -> Options
+  (cond ((null args) o)
+        ((null (cdr args)) (error "missing option value: --against, --out, --only, or --reps"))
+        ((equal (car args) "--against")
+         (options (cddr args) (make-options (cadr args) (options-out o) (options-only o) (options-reps o))))
+        ((equal (car args) "--out")
+         (options (cddr args) (make-options (options-against o) (cadr args) (options-only o) (options-reps o))))
+        ((and (equal (car args) "--only") (member (cadr args) (workloads)))
+         (options (cddr args) (make-options (options-against o) (options-out o) (cadr args) (options-reps o))))
+        ((equal (car args) "--reps")
+         (let ((reps (s/parse-pos-int (cadr args))))
+           (if (and (numberp reps) (>= reps 7) (<= reps 101))
+               (options (cddr args) (make-options (options-against o) (options-out o) (options-only o) reps))
+               (error "--reps requires an integer from 7 to 101"))))
+        (t (error (cat "invalid option or value: " (car args) " " (cadr args))))))
+
+;; Do not publish timings from a failed build, probe or sample.
+(def- checked ((argv (list str)) (label str)) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0) (s/trim (at r 1))
+        (error (cat label " failed (" (str (at r 0)) "): " (at r 2) " " (at r 1))))))
+
+;; Only execute located tools, including fixed paths that bypass interpreter wrappers.
+(def- locate ((tool str)) -> str (!fs-ro !exec)
+  (if (= (byte tool 0) 47)
+      (if (sh/exec-p tool) tool "")
+      (let ((p (sh/which tool))) (if (stringp p) p ""))))
+
+;; List tools needed by the runner even if some optional comparison arms are absent.
+(def- needs ((tools (list str)) (ok bool)) -> bool (!io !fs-ro !exec)
+  (cond
+    ((null tools) ok)
+    ((equal (locate (car tools)) "")
+     (progn (print (cat "[SKIP] exp-xlang: " (car tools) " not found")) (needs (cdr tools) nil)))
+    (t (needs (cdr tools) ok))))
+
+;; Store only the first version line, not installation paths or build-host details.
+(def- version ((bin str) (args (list str))) -> str !exec
+  (car (s/split-char (checked (cons bin args) "version probe") 10)))
+
+;; Build optional compiled baselines with standard libraries only and no Go downloads.
+(def- compiled-arm ((name str) (tool str) (works (list str)) (src str) (dir str)) -> Arm (!fs-ro !exec)
+  (let* ((bin (locate tool)) (out (cat dir "/" name)))
+    (if (equal bin "") (make-arm name nil works (cat tool " not found") "")
+        (progn
+          (checked (cond ((equal name "c") (list bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" out src))
+                         ((equal name "rust") (list bin "--edition=2021" "-O" "-D" "warnings" "-o" out src))
+                         (t (list "/usr/bin/env" "GOTOOLCHAIN=local" "GOFLAGS=" "GOPROXY=off" "GO111MODULE=off"
+                                  "CGO_ENABLED=0" bin "build" "-o" out src)))
+                   (cat name " build"))
+          (make-arm name (list out) works "" (version bin (if (equal name "go") (list "version") (list "--version"))))))))
+
+;; Check the requested absolute interpreter path and enforce Node's major version.
+(def- interpreted-arm ((name str) (tool str) (works (list str)) (src str)) -> Arm (!fs-ro !exec)
+  (if (equal (locate tool) "") (make-arm name nil works (cat tool " not found") "")
+      (let ((v (version tool (list "--version"))))
+        (if (and (equal name "node") (not (s/starts-with v "v24.")))
+            (make-arm name nil works "Node 24 not found at /usr/bin/node" v)
+            (make-arm name (if (equal name "python") (list tool "-I" src) (list tool src)) works "" v)))))
+
+;; OTP releases without the standard json module still participate in other workloads.
+(def- erlang-arm ((src str) (dir str)) -> Arm (!fs-ro !exec)
+  (let* ((erl (locate "erl")) (erlc (locate "erlc"))
+         (works (list "json" "regex" "sha256" "hmac" "base64" "deflate" "url")))
+    (cond ((equal erl "") (make-arm "erlang" nil works "erl not found" ""))
+          ((equal erlc "") (make-arm "erlang" nil works "erlc not found" ""))
+          (t
+           (let* ((common (list erl "+S" "1:1" "+SDcpu" "1" "+SDio" "1" "-noshell"))
+                  (probe (s/split-ws (checked (append common (list "-eval" "io:format(\"~s ~p\", [erlang:system_info(otp_release), code:ensure_loaded(json) =:= {module,json}]), halt().")) "OTP probe")))
+                  (available (if (equal (cadr probe) "true") works (cdr works))))
+             (checked (list "/usr/bin/env" "ERL_FLAGS=+S 1:1 +SDcpu 1 +SDio 1" erlc "-Werror" "-o" dir src) "Erlang build")
+             (make-arm "erlang" (append common (list "-pa" dir "-s" "baseline" "main" "-extra")) available "" (cat "OTP " (car probe))))))))
+
+;; Build the Alien worker once, with launch, compilation and profiling kept separate.
+(def- arms ((src str) (dir str) (runner str) (against str)) -> (list Arm) (!fs-ro !exec)
+  (let* ((native (checked (list runner "-O2" "--build-only" (cat src "/driver.aln")) "Alien driver build"))
+         (main (make-arm "alien" (list native) (workloads) "" "-O2"))
+         (others (list (compiled-arm "c" "cc" (list "json" "regex" "sha256" "hmac" "base64" "csv" "url") (cat src "/baseline.c") dir)
+                       (compiled-arm "go" "go" (workloads) (cat src "/baseline.go") dir)
+                       (compiled-arm "rust" "rustc" (list "base64" "csv") (cat src "/baseline.rs") dir)
+                       (interpreted-arm "node" "/usr/bin/node" (list "json" "regex" "sha256" "hmac" "base64" "deflate" "url") (cat src "/baseline.js"))
+                       (interpreted-arm "python" "/usr/bin/python3" (workloads) (cat src "/baseline.py"))
+                       (erlang-arm (cat src "/baseline.erl") dir))))
+    (cond
+      ((equal against "") (cons main others))
+      ((sh/exec-p against)
+       (cons (make-arm "alien-before" (list (sh/abs-path against)) (workloads) "" "external -O2") (cons main others)))
+      (t (error "--against must name an executable driver")))))
+
+;; Distinguish unavailable tools from workloads with no comparable implementation.
+(def- skip-reason ((a Arm) (w str)) -> str
+  (cond ((not (equal (arm-missing a) "")) (arm-missing a))
+        ((member w (arm-works a)) "")
+        ((and (equal (arm-name a) "erlang") (equal w "json")) "OTP json not found (requires OTP 27+)")
+        (t "not implemented by this baseline")))
+
+;; Start children in the C locale and bound their time independently of the runner.
+(def- limit ((argv (list str))) -> (list str)
+  (append (list "/usr/bin/env" "-u" "NODE_OPTIONS" "LC_ALL=C" "GOMAXPROCS=1"
+                "/usr/bin/timeout" "-k" "2" "120") argv))
+
+;; Verify the complete canonical output before any timed iteration.
+(def- precheck ((a Arm) (work str) (input str) (verify-path str) (gold str)) -> bool (!fs-ro !exec)
+  (let* ((cmd (append (arm-argv a) (list work input verify-path)))
+         (_ (checked (limit cmd) (cat (arm-name a) "/" work " verification")))
+         (digest (s/bytes-to-hex (sha256 (read-file verify-path)))))
+    (if (equal digest gold) t
+        (error (cat (arm-name a) "/" work " full SHA-256 mismatch: " digest " expected " gold)))))
+
+;; Parse GNU time's exact two-decimal seconds without binary-float rounding.
+(def- centiseconds ((text str)) -> i64
+  (let* ((p (s/split-char text 46)) (whole (s/parse-uint (car p))) (frac (s/parse-uint (cadr p))))
+    (if (and (= (len p) 2) (= (len (cadr p)) 2) (numberp whole) (numberp frac))
+        (+ (* 100 whole) frac)
+        (error (cat "invalid GNU time seconds: " text)))))
+
+;; Use the libc adapter for microsecond CPU counters; keep GNU time as a no-compiler fallback.
+(def- timing-tool ((src str) (dir str)) -> str (!io !fs-ro !exec)
+  (let ((cc (locate "cc")) (timer (cat dir "/timer")))
+    (if (equal cc "")
+        (progn (print "[SKIP] wait4 timing adapter: cc not found")
+               (if (needs (list "/usr/bin/time") t) "/usr/bin/time" ""))
+        (progn (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/timer.c"))
+                        "wait4 timing adapter build")
+               timer))))
+
+;; Consume one checked subprocess sample. Read the timing data after the wall clock stops.
+(def- measure ((a Arm) (w str) (input str) (stats str) (sig str) (timer str)) -> Sample (!io !fs-ro !exec)
+  (let* ((gnu (equal timer "/usr/bin/time"))
+         (prefix (if gnu (list timer "-f" "%e %U %S %M" "-o" stats "--") (list timer stats)))
+         (cmd (limit (append prefix (arm-argv a) (list w input))))
+         (start (sys-time-ns)) (out (checked cmd (cat (arm-name a) "/" w " sample")))
+         (elapsed (- (sys-time-ns) start))
+         (words (s/split-ws out)) (fields (s/split-ws (read-file stats)))
+         (wall (if gnu elapsed (s/parse-uint (car fields))))
+         (user (if gnu (* 10000 (centiseconds (cadr fields))) (s/parse-uint (cadr fields))))
+         (sys (if gnu (* 10000 (centiseconds (nth 2 fields))) (s/parse-uint (nth 2 fields))))
+         (rss (s/parse-uint (nth 3 fields))) (packed (s/parse-uint (cadr words))))
+    (if (and (= (length fields) 4) (= (length words) 2) (equal (car words) sig)
+             (numberp wall) (> wall 0) (numberp user) (numberp sys) (numberp rss) (> rss 0)
+             (numberp packed) (if (equal w "deflate") (> packed 0) (= packed 0)))
+        (make-sample wall (+ user sys) rss packed)
+        (error (cat (arm-name a) "/" w " invalid timing or checksum: " out " [" (s/trim (read-file stats)) "]")))))
+
+;; Gather timings without overlapping any measured programs.
+(def- round ((as (list Arm)) (w str) (input str) (stats str) (sig str) (timer str) (rows (map str any))) -> (map str any) (!io !fs-ro !exec)
+  (if (null as) rows
+      (let* ((a (car as)) (key (arm-name a)) (sample (measure a w input stats sig timer)))
+        (round (cdr as) w input stats sig timer (put rows key (cons sample (get-or rows key nil)))))))
+
+;; Rotate the starting arm so no language permanently gets the first position.
+(def- rounds ((as (list Arm)) (w str) (input str) (stats str) (sig str) (timer str) (left i64) (rows (map str any))) -> (map str any) (!io !fs-ro !exec)
+  (if (= left 0) rows
+      (rounds (append (cdr as) (list (car as))) w input stats sig timer (- left 1) (round as w input stats sig timer rows))))
+
+;; Extract one scalar from every measurement for the shared bench median.
+(def- sample-values ((f (fn (Sample) i64)) (samples (list Sample)) (out (list i64))) -> (list i64)
+  (if (null samples) out (sample-values f (cdr samples) (cons (funcall f (car samples)) out))))
+
+;; Publish the medians and their units at full available precision.
+(def- row ((a Arm) (samples (list Sample))) -> (map str any)
+  (map "arm" (arm-name a) "version" (arm-version a) "runs" (length samples)
+       "wall_ns" (bench/median-i64 (sample-values sample-wall-ns samples nil))
+       "cpu_us" (bench/median-i64 (sample-values sample-cpu-us samples nil))
+       "max_rss_kib" (bench/median-i64 (sample-values sample-rss-kib samples nil))
+       "compressed_bytes" (bench/median-i64 (sample-values sample-packed samples nil))))
+
+;; Return summary rows in matrix order, regardless of measurement order.
+(def- arm-rows ((as (list Arm)) (timings (map str any))) -> (list any)
+  (if (null as) nil
+      (cons (row (car as) (get timings (arm-name (car as)))) (arm-rows (cdr as) timings))))
+
+;; Keep a complete matrix, including skipped arms, in both log and JSON output.
+(def- select ((as (list Arm)) (w str) (input str) (target str) (digest str)
+              (eligible (list Arm)) (skips (list any))) -> (pair (list Arm) (list any)) (!io !fs-ro !exec)
+  (if (null as) (cons (reverse eligible) (reverse skips))
+      (let* ((a (car as)) (why (skip-reason a w)))
+        (if (equal why "")
+            (progn (precheck a w input (cat target "." (arm-name a)) digest) (select (cdr as) w input target digest (cons a eligible) skips))
+            (progn (print (cat "[SKIP] " w "/" (arm-name a) ": " why))
+                   (select (cdr as) w input target digest eligible (cons (map "arm" (arm-name a) "reason" why) skips)))))))
+
+;; Verify fixture identity and produce one interleaved series per workload.
+(def- one ((w str) (g (map str any)) (as (list Arm)) (dir str) (timer str) (n i64)) -> (map str any) (!io !fs-ro !exec)
+  (let* ((input (cat dir "/" (get g "fixture"))) (bytes (sh/file-size input))
+         (input-hash (get g "input_sha256")) (output-hash (get g "output_sha256"))
+         (sig (get g "sample")))
+    (if (not (and (= bytes (get g "input_bytes")) (equal (s/bytes-to-hex (sha256 (read-file input))) input-hash)))
+        (error (cat w " fixture SHA-256 mismatch"))
+        (let* ((_ (print (cat "[RUN] " w " (" (str bytes) " input bytes)")))
+               (selected (select as w input (cat dir "/" w ".verify") output-hash nil nil))
+               (eligible (car selected)) (timings (rounds eligible w input (cat dir "/timing") sig timer n (map))))
+          (map "workload" w "input_bytes" bytes "input_sha256" input-hash "output_sha256" output-hash
+               "sample_signature" sig "skips" (apply vec (cdr selected))
+               "arms" (apply vec (arm-rows eligible timings)))))))
+
+;; Use local Linux metadata without recording the machine's hostname or user paths.
+(def- proc-field ((lines (list str)) (key str)) -> str
+  (cond
+    ((null lines) "unknown")
+    ((s/starts-with (car lines) key)
+     (s/trim (cadr (s/split-char (car lines) 58))))
+    (t (proc-field (cdr lines) key))))
+
+;; Run the prepared matrix serially and atomically publish only complete results.
+(def- suite ((o Options) (src str) (runner str) (dir str) (timer str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((decoded (json/decode (read-file (cat src "/goldens.json"))))
+         (gold (if (eq (car decoded) 'ok) (cdr decoded) (error (cdr decoded))))
+         (as (arms src dir runner (options-against o)))
+         (ws (if (equal (options-only o) "") (workloads) (list (options-only o))))
+         (_ (checked (list runner "-O2" (cat src "/fixtures.aln") dir) "fixture generation"))
+         (uptime (locate "uptime"))
+         (cpu (proc-field (s/split-lines (read-file "/proc/cpuinfo")) "model name"))
+         (affinity (proc-field (s/split-lines (read-file "/proc/self/status")) "Cpus_allowed_list:"))
+         (start (checked (list uptime) "uptime"))
+         (rows (suite-rows ws gold as dir timer (options-reps o) nil))
+         (end (checked (list uptime) "uptime"))
+         (results (map "schema" 1 "timing_method" (if (equal timer "/usr/bin/time") "gnu-time" "wait4") "cpu" cpu "cpu_affinity" affinity "uptime_start" start "uptime_end" end
+                       "reps" (options-reps o) "workloads" (apply vec rows))))
+    (if (not (sh/write-atomic (options-out o) (cat (json/encode-pretty results) "\n") nil))
+        (error "could not write results.json")
+        (progn (print (cat "[OK] Wrote " (options-out o))) 0))))
+
+;; Keep effectful iteration explicit rather than hiding it in a higher-order pure map.
+(def- suite-rows ((ws (list str)) (gold (map str any)) (as (list Arm)) (dir str) (timer str) (n i64) (out (list any))) -> (list any) (!io !fs-ro !exec)
+  (if (null ws) (reverse out)
+      (suite-rows (cdr ws) gold as dir timer n (cons (one (car ws) (get gold (car ws)) as dir timer n) out))))
+
+;; Anchor discovery to the script's canonical path rather than the caller's CWD.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((src (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "")))
+         (root (sh/dirname (sh/dirname src)))
+         (runner (cat root "/build/alien-run"))
+         (o (options (cdr (sys-argv)) (make-options "" (cat src "/results.json") "" 7))))
+    (if (not (needs (list runner "/usr/bin/timeout" "/usr/bin/env" "/bin/sh" "mktemp" "rm" "chmod" "uptime") t))
+        77
+        (sh/with-temp-dir "alien-exp-xlang" (lambda (dir)
+                                              (let ((timer (timing-tool src dir)))
+                                                (if (equal timer "") 77 (suite o src runner dir timer))))))))
