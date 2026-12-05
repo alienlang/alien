@@ -5023,7 +5023,16 @@ def xa_acr_rt_core_routines():
                         [[sym("sh"), sym("i64"), [sym("+"), sym("shs"), [sym("shl"), sym("wid"), 7]]]],
                         [
                             sym("ret"),
-                            [sym("if"), [sym(">"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sh")], 32], 0], 1, 0]
+                            [
+                                sym("if"),
+                                [
+                                    sym("or"),
+                                    [sym(">"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sh")], 32], 0],
+                                    [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sh")], 48], 0]
+                                ],
+                                1,
+                                0
+                            ]
                         ]
                     ]
                 ]

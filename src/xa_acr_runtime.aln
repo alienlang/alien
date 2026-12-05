@@ -1964,7 +1964,8 @@
       (let ((k i64 (call "rt_acr_claim_worker_wake_ex" w)))
         (ret (if (!= k 0) 1 0))))
 
-    ;; Return 1 when worker w has an initialized worker-integrated epoll shard with active waiters.
+    ;; An inline ring can still post CQEs with no parked actors (cached readiness or cancels).
+    ;; Keep its owner in reactor sleep mode so those CQEs wake it instead of sitting behind futex sleep.
     (routine "rt_acr_reactor_shard_has_waiters" ((w i64)) -> (i64)
       (attrs noguard)
       (let ((shs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0)))
@@ -1973,7 +1974,8 @@
               (nsh i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
           (if (or (< wid 0) (>= wid nsh)) (ret 0))
           (let ((sh i64 (+ shs (shl wid 7))))
-            (ret (if (> (load-acq i64 (i64->ptr sh) 32) 0) 1 0))))))
+            (ret (if (or (> (load-acq i64 (i64->ptr sh) 32) 0)
+                         (!= (load-acq i64 (i64->ptr sh) 48) 0)) 1 0))))))
 
     ;; Wake worker w from epoll_pwait by writing 1 to its integrated shard's eventfd.
     (routine "rt_acr_reactor_kick_worker" ((w i64)) -> ()
