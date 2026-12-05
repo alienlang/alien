@@ -8851,9 +8851,10 @@ def xa_chk_shape_form_b(hn, args, n):
     else:
         return True
 
-# Reports whether a lambda return type (or any slot of `(values ...)`) contains an unsupported `!` uniqueness annotation.
+# Reports whether a lambda return type (or any slot of `(values ...)`) contains an unsupported `!` uniqueness annotation;
+# a dotted `(values i64 . str)` tail is no slot, so it is left to type validation's clean error.
 def xa_lam_ret_has_uniq_list_p(xs):
-    if (xs is None):
+    if (not pairp(xs)):
         return None
     elif al_truthy(xa_type_is_unique_p(head(xs))):
         return True

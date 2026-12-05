@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 624 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 657 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4052,7 +4052,19 @@ func xaGtypEffClaimPolP(stk any, subst any, n any) any {
 			if (alTruthy(pos) && alTruthy(xaGtypNomClaimP(t0, subst))) {
 				return true
 			} else {
-				return xaGtypEffClaimPolP(xaGtypClaimPushG(nth(1, t0), nth(2, t0), pos, 0, subst, rem), subst, (n + 1))
+				lits := xaNthSafe(3, t0)
+				return xaGtypEffClaimPolP(
+					xaGtypClaimPushG(
+						nth(1, t0),
+						nth(2, t0),
+						pos,
+						0,
+						subst,
+						func() any { if pairp(lits) { return xaGtypClaimPushPol(lits, pos, rem) }; return rem }(),
+					),
+					subst,
+					(n + 1),
+				)
 			}
 		} else if alEqual(alHead(t0), "tp") {
 			if (alTruthy(pos) && alTruthy(xaGtypTpMarkedP(nth(1, t0), subst))) {
@@ -4091,9 +4103,122 @@ func xaGtypEffCastBadP(t2 any, subst any) any {
 	return alAnd(
 		(!(t2 == nil)),
 		func() any {
-			return alAnd((!(alEqual(t2, "__err__"))), func() any { return xaGtypEffClaimP([]any{t2}, subst, 0) })
+			return alAnd((!(alEqual(t2, "__err__"))), func() any { return xaGtypClaimBotP([]any{t2}, subst) })
 		},
 	)
+}
+
+// True when a type in `ts` makes a definite effect claim (`xa-gtyp-eff-claim-p`) or holds a bottom slot `"__err__"` in
+// a POSITIVE position (bound unification variables followed): a bottom slot claims its values never exist, which no
+// unknown or wider value satisfies, so every guard keeping a claiming type against `any` must keep bottom out too.
+func xaGtypClaimBotP(ts any, subst any) any {
+	return alOr(
+		xaGtypEffClaimP(ts, subst, 0),
+		func() any {
+			return xaGtypBotPosLoop(xaGtypClaimPushPol(ts, true, nil), subst, 0, nil)
+		},
+	)
+}
+
+// Worker of `xa-gtyp-claim-bot-p` over `(type . positive-p)` items (a function type's parameters flip polarity, the
+// top-level bottom of an item counts only below the root), true on a positive `"__err__"` below the root.
+func xaGtypBotPosLoop(stk any, subst any, n any, seen any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		it := alHead(stk)
+		raw := alHead(it)
+		pos := alTail(it)
+		mk := func() any { if (pairp(raw) && alEqual(alHead(raw), "uv") && pairp(alTail(raw))) { return alCat(alStr(xaGtypUvKey(nth(1, raw))), func() any { if alTruthy(pos) { return "+" }; return "-" }()) }; return nil }()
+		t0 := func() any { if ((!(mk == nil)) && (!(xaSbHasP(mk, seen) == nil))) { return nil }; return xaGtypDeref(raw, subst) }()
+		seen_2 := func() any { if (mk == nil) { return seen }; return xaAvlPut(mk, true, seen) }()
+		rem := alTail(stk)
+		if (n > (4 * xaGtypSizeLim())) {
+			return true
+		} else if (pairp(t0) == nil) {
+			if (alTruthy(pos) && alEqual(t0, "__err__") && (n > 0)) {
+				return true
+			} else {
+				return xaGtypBotPosLoop(rem, subst, (n + 1), seen_2)
+			}
+		} else if alEqual(alHead(t0), "fn") {
+			return xaGtypBotPosLoop(
+				alCons(alCons(nth(2, t0), pos), xaGtypClaimPushPol(nth(1, t0), (!alTruthy(pos)), rem)),
+				subst,
+				(n + 1),
+				seen_2,
+			)
+		} else if (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m")) {
+			lits := xaNthSafe(3, t0)
+			return xaGtypBotPosLoop(
+				xaGtypClaimPushG(
+					nth(1, t0),
+					nth(2, t0),
+					pos,
+					0,
+					subst,
+					func() any { if pairp(lits) { return xaGtypClaimPushPol(lits, pos, rem) }; return rem }(),
+				),
+				subst,
+				(n + 1),
+				seen_2,
+			)
+		} else if alEqual(alHead(t0), "h") {
+			lits := xaNthSafe(2, t0)
+			return xaGtypBotPosLoop(
+				func() any { if pairp(lits) { return xaGtypClaimPushPol(lits, pos, rem) }; return rem }(),
+				subst,
+				(n + 1),
+				seen_2,
+			)
+		} else if (alEqual(alHead(t0), "or") || alEqual(alHead(t0), "values")) {
+			return xaGtypBotPosLoop(xaGtypClaimPushPol(nth(1, t0), pos, rem), subst, (n + 1), seen_2)
+		} else if alEqual(alHead(t0), "?") {
+			return xaGtypBotPosLoop(alCons(alCons(nth(1, t0), pos), rem), subst, (n + 1), seen_2)
+		} else if alEqual(alHead(t0), "u") {
+			return xaGtypBotPosLoop(
+				alCons(alCons(nth(1, t0), pos), alCons(alCons(nth(2, t0), pos), rem)),
+				subst,
+				(n + 1),
+				seen_2,
+			)
+		} else if alEqual(alHead(t0), "vn") {
+			return xaGtypBotPosLoop(alCons(alCons(nth(2, t0), pos), rem), subst, (n + 1), seen_2)
+		} else {
+			return xaGtypBotPosLoop(rem, subst, (n + 1), seen_2)
+		}
+	}
+}
+
+// True when unification variable key `key` is RIGID in `subst`: its binding was fixed by a receiver (it flowed into a
+// type holding bottom), so its bottom slots must stay empty and are never refilled.
+func xaGtypRigidKeyP(key any, subst any) any {
+	rs := alGet(subst, " ?rigid")
+	return ((!(rs == nil)) && (!(xaSbHasP(key, rs) == nil)))
+}
+
+// `subst` with unification variable key `key` marked rigid (`xa-gtyp-rigid-key-p`).
+func xaGtypRigidMark(key any, subst any) any {
+	return xaAvlPut(" ?rigid", xaAvlPut(key, true, alGet(subst, " ?rigid")), subst)
+}
+
+// The binding key of the chain end of the raw term `r` when `r` is a bound, non-rigid unification variable whose binding
+// holds bottom (`xa-gtyp-has-bot-p`), else nil: such a FLEXIBLE binding only ever took values in, so a further value
+// refills its bottom slots (`xa-gtyp-bot-fill`).
+func xaGtypFlexBotKey(r any, subst any) any {
+	if (pairp(r) &&
+		alEqual(alHead(r), "uv") &&
+		pairp(alTail(r)) &&
+		(!(alGet(subst, xaGtypUvKey(nth(1, r))) == nil))) {
+		key := xaGtypUvKey(nth(1, xaGtypUvChainEnd(r, subst)))
+		if ((xaGtypRigidKeyP(key, subst) == nil) && alTruthy(xaGtypHasBotP(alGet(subst, key), subst))) {
+			return key
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
 }
 
 // True when any invariant (`'strict`) or contravariant (`'contra`) argument of `("g"/"m" name args)` makes a
@@ -4133,7 +4258,8 @@ func xaGtypEffEraseBadP(t1 any, subst any) any {
 // `(def (pick A) ((xs (list A)) (d A)) -> A ...)` an `any` or bare-`list` `x`. A variable that absorbed an unknown
 // value is `any` from then on, exactly as one meeting a heterogeneous slot is: binding it later to `(Router !pure)`
 // (here through `d`) would let every value it types, the unknown one included, pass for a pure router. A variable
-// already bound is left alone.
+// already bound is left alone, except that a flexible binding holding bottom (`xa-gtyp-flex-bot-key`) has its bottom
+// slots refilled with `any`: `(pick (None) x)` with an unknown `x` is an `(Opt any)`, never an `(Opt __err__)`.
 func xaGtypAbsorbUnkDeep(t2 any, subst any) any {
 	return xaGtypAbsorbDeepLoop([]any{t2}, subst, 0)
 }
@@ -4144,12 +4270,14 @@ func xaGtypAbsorbDeepLoop(stk any, subst any, n any) any {
 		return subst
 	} else {
 		_c := xaGtypSizeChk(n, (4 * xaGtypSizeLim()))
-		t0 := xaGtypDeref(alHead(stk), subst)
+		fk := xaGtypFlexBotKey(alHead(stk), subst)
+		subst_2 := func() any { if (fk == nil) { return subst }; return xaAvlPut(fk, xaGtypResolveEval(xaGtypBotFill(nil, alGet(subst, fk), subst), subst, nil), subst) }()
+		t0 := xaGtypDeref(alHead(stk), subst_2)
 		rem := alTail(stk)
 		if (pairp(t0) == nil) {
-			return xaGtypAbsorbDeepLoop(rem, subst, (n + 1))
+			return xaGtypAbsorbDeepLoop(rem, subst_2, (n + 1))
 		} else if alEqual(alHead(t0), "uv") {
-			return xaGtypAbsorbDeepLoop(rem, xaAvlPut(xaGtypUvKey(nth(1, t0)), nil, subst), (n + 1))
+			return xaGtypAbsorbDeepLoop(rem, xaAvlPut(xaGtypUvKey(nth(1, t0)), nil, subst_2), (n + 1))
 		} else if (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m")) {
 			lits := xaNthSafe(3, t0)
 			return xaGtypAbsorbDeepLoop(
@@ -4157,28 +4285,28 @@ func xaGtypAbsorbDeepLoop(stk any, subst any, n any) any {
 					nth(2, t0),
 					func() any { if pairp(lits) { return xaRevPrepend(lits, rem) }; return rem }(),
 				),
-				subst,
+				subst_2,
 				(n + 1),
 			)
 		} else if alEqual(alHead(t0), "fn") {
-			return xaGtypAbsorbDeepLoop(alCons(nth(2, t0), xaRevPrepend(nth(1, t0), rem)), subst, (n + 1))
+			return xaGtypAbsorbDeepLoop(alCons(nth(2, t0), xaRevPrepend(nth(1, t0), rem)), subst_2, (n + 1))
 		} else if alEqual(alHead(t0), "h") {
 			lits := xaNthSafe(2, t0)
 			return xaGtypAbsorbDeepLoop(
 				func() any { if pairp(lits) { return xaRevPrepend(lits, rem) }; return rem }(),
-				subst,
+				subst_2,
 				(n + 1),
 			)
 		} else if (alEqual(alHead(t0), "or") || alEqual(alHead(t0), "values")) {
-			return xaGtypAbsorbDeepLoop(xaRevPrepend(nth(1, t0), rem), subst, (n + 1))
+			return xaGtypAbsorbDeepLoop(xaRevPrepend(nth(1, t0), rem), subst_2, (n + 1))
 		} else if alEqual(alHead(t0), "?") {
-			return xaGtypAbsorbDeepLoop(alCons(nth(1, t0), rem), subst, (n + 1))
+			return xaGtypAbsorbDeepLoop(alCons(nth(1, t0), rem), subst_2, (n + 1))
 		} else if alEqual(alHead(t0), "u") {
-			return xaGtypAbsorbDeepLoop(alCons(nth(1, t0), alCons(nth(2, t0), rem)), subst, (n + 1))
+			return xaGtypAbsorbDeepLoop(alCons(nth(1, t0), alCons(nth(2, t0), rem)), subst_2, (n + 1))
 		} else if alEqual(alHead(t0), "vn") {
-			return xaGtypAbsorbDeepLoop(alCons(nth(2, t0), rem), subst, (n + 1))
+			return xaGtypAbsorbDeepLoop(alCons(nth(2, t0), rem), subst_2, (n + 1))
 		} else {
-			return xaGtypAbsorbDeepLoop(rem, subst, (n + 1))
+			return xaGtypAbsorbDeepLoop(rem, subst_2, (n + 1))
 		}
 	}
 }
@@ -5429,7 +5557,9 @@ func xaGtypUnifyLoop(stk any, subst any) any {
 
 // Worker of `xa-gtyp-unify-loop` threading the processed-pair count `n` (bounded by 4x `xa-gtyp-size-lim`); a uv
 // unified with a heterogeneous slot `"__het__"` binds to `any`, so the marker never escapes as a type. Gradual
-// `any`, bare `fn` and bare container names stay compatible with everything except a definite effect claim.
+// `any`, bare `fn` and bare container names stay compatible with everything except a definite effect claim. A bound
+// uv whose binding has a bottom slot is rebound once a pair puts a type against that slot (`xa-gtyp-bot-rebind-p`), and
+// a heterogeneous vector literal type's recorded slots take in only matching slots (`xa-gtyp-unify-het-slots`).
 func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 	if (stk == nil) {
 		return alCons(true, subst)
@@ -5446,10 +5576,33 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			} else {
 				return alCons(nil, subst)
 			}
+		} else if alEq(t1, alSym("xa-gtyp-bot-rebind")) {
+			key := xaGtypUvKey(nth(1, t2))
+			nb := xaGtypResolveEval(xaGtypBotNarrow(nth(2, t2), nth(3, t2), subst), subst, nil)
+			s1 := xaAvlPut(key, nb, subst)
+			return xaGtypUnifyLoopN(
+				rem,
+				func() any { if alTruthy(xaGtypHasBotP(nb, s1)) { return xaGtypRigidMark(key, s1) }; return s1 }(),
+				n,
+			)
+		} else if ((!(alEqual(t1, "__err__"))) &&
+			(!(pairp(t1) && alEqual(alHead(t1), "uv"))) &&
+			(!(xaGtypFlexBotKey(alTail(pr), subst) == nil)) &&
+			(xaGtypOccursP(nth(1, xaGtypUvChainEnd(alTail(pr), subst)), []any{t1}, subst) == nil)) {
+			key := xaGtypFlexBotKey(alTail(pr), subst)
+			nb := xaGtypResolveEval(xaGtypBotFill(t1, t2, subst), subst, nil)
+			return xaGtypUnifyLoopN(alCons(alCons(t1, nb), rem), xaAvlPut(key, nb, subst), n)
+		} else if (pairp(alTail(pr)) &&
+			alEqual(alHead(alTail(pr)), "uv") &&
+			alTruthy(xaGtypRigidRawP(alTail(pr), subst)) &&
+			alTruthy(xaGtypBotSinkBadP(t1, t2, subst))) {
+			return alCons(nil, subst)
+		} else if alTruthy(xaGtypBotRebindP(alHead(pr), t2, t1, subst)) {
+			return xaGtypUnifyLoopN(alCons(alCons(t1, t2), xaGtypBotRebindPush(pr, t1, t2, subst, rem)), subst, n)
 		} else if ((t1 == nil) &&
 			(!(t2 == nil)) &&
 			(!(pairp(t2) && alEqual(alHead(t2), "eff"))) &&
-			alTruthy(xaGtypEffCastBadP(t2, subst))) {
+			alTruthy(xaGtypEffCastBadP(t2, xaGtypAbsorbUnkDeep(alTail(pr), subst)))) {
 			return alCons(nil, subst)
 		} else if ((t2 == nil) &&
 			pairp(t1) &&
@@ -5457,7 +5610,9 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			(xaGtypEvarsHasEuvP(nth(2, t1)) == nil)) {
 			return alCons(nil, subst)
 		} else if ((t1 == nil) && pairp(t2) && (!(alEqual(alHead(t2), "eff")))) {
-			return xaGtypUnifyLoopN(rem, xaGtypAbsorbUnkDeep(t2, subst), n)
+			return xaGtypUnifyLoopN(rem, xaGtypAbsorbUnkDeep(alTail(pr), subst), n)
+		} else if (alEqual(t2, "__err__") && pairp(t1) && alEqual(alHead(t1), "uv")) {
+			return xaGtypUnifyLoopN(rem, xaAvlPut(xaGtypUvKey(nth(1, t1)), "__err__", subst), n)
 		} else if ((t1 == nil) || (t2 == nil) || alEqual(t1, "__err__") || alEqual(t2, "__err__")) {
 			return xaGtypUnifyLoopN(rem, subst, n)
 		} else if (pairp(t1) && alEqual(alHead(t1), "uv")) {
@@ -5468,7 +5623,12 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			} else if alTruthy(xaGtypOccursP(nth(1, t1), []any{t2}, subst)) {
 				return alCons(nil, subst)
 			} else {
-				return xaGtypUnifyLoopN(rem, xaAvlPut(xaGtypUvKey(nth(1, t1)), xaGtypStripVecTp(t2), subst), n)
+				s1 := xaAvlPut(xaGtypUvKey(nth(1, t1)), xaGtypStripVecTp(t2), subst)
+				return xaGtypUnifyLoopN(
+					rem,
+					func() any { if alTruthy(xaGtypHasBotP(t2, subst)) { return xaGtypRigidMark(xaGtypUvKey(nth(1, t1)), s1) }; return s1 }(),
+					n,
+				)
 			}
 		} else if (pairp(t2) && alEqual(alHead(t2), "uv")) {
 			if alEqual(t1, "__het__") {
@@ -5570,6 +5730,8 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 		} else if (pairp(t1) && alEqual(alHead(t1), "h") && pairp(t2) && alEqual(alHead(t2), "h")) {
 			if (alEqual(nth(1, t1), nth(1, t2)) == nil) {
 				return alCons(nil, subst)
+			} else if alTruthy(xaGtypHetVecSlotsP(t2)) {
+				return xaGtypUnifyHetSlots(xaNthSafe(2, t1), t2, rem, subst, n)
 			} else if (xaGtypHetListElemsP(t2) == nil) {
 				return xaGtypUnifyLoopN(rem, subst, n)
 			} else if alTruthy(xaGtypHetListElemsP(t1)) {
@@ -5589,10 +5751,12 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 				return alCons(nil, subst)
 			}
 		} else if (stringp(t1) && pairp(t2) && alEqual(alHead(t2), "h")) {
-			if alTruthy(xaGtypHetCompatStrP(t2, t1)) {
-				return xaGtypUnifyLoopN(rem, subst, n)
-			} else {
+			if (xaGtypHetCompatStrP(t2, t1) == nil) {
 				return alCons(nil, subst)
+			} else if alTruthy(xaGtypHetVecSlotsP(t2)) {
+				return xaGtypUnifyHetSlots(nil, t2, rem, subst, n)
+			} else {
+				return xaGtypUnifyLoopN(rem, subst, n)
 			}
 		} else if (pairp(t1) && alEqual(alHead(t1), "h") && pairp(t2) && alEqual(alHead(t2), "g")) {
 			if (alEqual(nth(1, t1), "vec") && alEqual(nth(1, t2), "tuple")) {
@@ -5606,15 +5770,21 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			} else if alTruthy(xaGtypHetOrElemP(t1, t2, subst)) {
 				return xaGtypUnifyLoopN(xaGtypPushAllToOne(nth(2, t1), alHead(nth(2, t2)), rem), subst, n)
 			} else if alTruthy(xaGtypHetCompatGP(t1, t2, subst)) {
-				return xaGtypUnifyLoopN(rem, subst, n)
+				if pairp(xaNthSafe(3, t2)) {
+					return xaGtypUnifyLitSlots(xaNthSafe(2, t1), nth(3, t2), t2, rem, subst, n)
+				} else {
+					return xaGtypUnifyLoopN(rem, subst, n)
+				}
 			} else {
 				return alCons(nil, subst)
 			}
 		} else if (pairp(t1) && alEqual(alHead(t1), "g") && pairp(t2) && alEqual(alHead(t2), "h")) {
-			if alTruthy(xaGtypHetCompatGP(t2, t1, subst)) {
-				return xaGtypUnifyLoopN(rem, subst, n)
-			} else {
+			if (xaGtypHetCompatGP(t2, t1, subst) == nil) {
 				return alCons(nil, subst)
+			} else if alTruthy(xaGtypHetVecSlotsP(t2)) {
+				return xaGtypUnifyHetSlots(xaNthSafe(3, t1), t2, rem, subst, n)
+			} else {
+				return xaGtypUnifyLoopN(rem, subst, n)
 			}
 		} else if (pairp(t1) && (alEqual(alHead(t1), "g") || alEqual(alHead(t1), "m")) && stringp(t2)) {
 			if alTruthy(xaGtypGradualCompatP(t1, t2)) {
@@ -5642,7 +5812,8 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			}
 		} else if (pairp(t1) && alEqual(alHead(t1), "fn") && pairp(t2) && alEqual(alHead(t2), "fn")) {
 			if (alEqual(xaListLen(nth(1, t1)), xaListLen(nth(1, t2))) &&
-				alTruthy(xaGtypEffSubP(xaGtypFnEff(t1), xaGtypFnEff(t2)))) {
+				alTruthy(xaGtypEffSubP(xaGtypFnEff(t1), xaGtypFnEff(t2))) &&
+				(xaGtypBotSinksBadP(nth(1, t2), nth(1, t1), subst) == nil)) {
 				return xaGtypUnifyLoopN(
 					alCons(alCons(nth(2, t1), nth(2, t2)), xaGtypPushPairs(nth(1, t2), nth(1, t1), rem)),
 					subst,
@@ -5664,19 +5835,38 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			if (alEqual(nth(1, t1), nth(1, t2)) && alEqual(xaListLen(nth(2, t1)), xaListLen(nth(2, t2)))) {
 				mode := xaGtypInvMode(nth(1, t1))
 				if alTruthy(xaGtypInvArgsOkP(nth(1, t1), mode, nth(2, t1), nth(2, t2), subst, 0)) {
-					return xaGtypUnifyLoopN(
-						xaGtypPushGArgs(
-							nth(1, t1),
-							mode,
-							nth(2, t1),
-							nth(2, t2),
+					if pairp(xaNthSafe(3, t2)) {
+						return xaGtypUnifyLitSlots(
+							xaNthSafe(3, t1),
+							nth(3, t2),
+							t2,
+							xaGtypPushGArgs(
+								nth(1, t1),
+								mode,
+								nth(2, t1),
+								nth(2, t2),
+								subst,
+								0,
+								xaGtypInvRecheckPush(nth(1, t1), mode, nth(2, t1), nth(2, t2), subst, rem),
+							),
 							subst,
-							0,
-							xaGtypInvRecheckPush(nth(1, t1), mode, nth(2, t1), nth(2, t2), subst, rem),
-						),
-						subst,
-						n,
-					)
+							n,
+						)
+					} else {
+						return xaGtypUnifyLoopN(
+							xaGtypPushGArgs(
+								nth(1, t1),
+								mode,
+								nth(2, t1),
+								nth(2, t2),
+								subst,
+								0,
+								xaGtypInvRecheckPush(nth(1, t1), mode, nth(2, t1), nth(2, t2), subst, rem),
+							),
+							subst,
+							n,
+						)
+					}
 				} else {
 					return alCons(nil, subst)
 				}
@@ -5715,6 +5905,149 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			}
 		} else {
 			return alCons(nil, subst)
+		}
+	}
+}
+
+// Unifies an actual vector whose literal slot types are `ls1` (nil when unknown) against the heterogeneous vector
+// literal type `t2`, whose recorded slots a tuple check reads as exact claims: equal-length slots pair up, other
+// recorded slots fail, and unknown slots pass only when no slot of `t2` makes a definite effect claim
+// (`xa-gtyp-eff-cast-bad-p`), binding `t2`'s open variables to `any` like any other unknown actual.
+func xaGtypUnifyHetSlots(ls1 any, t2 any, rem any, subst any, n any) any {
+	if (pairp(ls1) && alEqual(xaListLen(ls1), xaListLen(nth(2, t2)))) {
+		return xaGtypUnifyLoopN(xaGtypPushPairs(ls1, nth(2, t2), rem), subst, n)
+	} else if pairp(ls1) {
+		return alCons(nil, subst)
+	} else if alTruthy(xaGtypEffCastBadP(t2, subst)) {
+		return alCons(nil, subst)
+	} else {
+		return xaGtypUnifyLoopN(rem, xaGtypAbsorbUnkDeep(t2, subst), n)
+	}
+}
+
+// Unifies the recorded literal slot types `ls1` of an actual vector (nil when unknown) against the recorded slots `ls2`
+// of an expected `("g" "vec" (E) ls2)` term `t2` (exact per-slot claims a tuple check reads): equal-length slots pair
+// up, other recorded slots fail, and unknown slots pass only when no slot makes a claim (`xa-gtyp-claim-bot-p`).
+func xaGtypUnifyLitSlots(ls1 any, ls2 any, t2 any, rem any, subst any, n any) any {
+	if (pairp(ls1) && alEqual(xaListLen(ls1), xaListLen(ls2))) {
+		return xaGtypUnifyLoopN(xaGtypPushPairs(ls1, ls2, rem), subst, n)
+	} else if pairp(ls1) {
+		return alCons(nil, subst)
+	} else if alTruthy(xaGtypClaimBotP(ls2, subst)) {
+		return alCons(nil, subst)
+	} else {
+		return xaGtypUnifyLoopN(rem, xaGtypAbsorbUnkDeep(t2, subst), n)
+	}
+}
+
+// True when the raw term `r` is a bound unification variable whose chain end is rigid (`xa-gtyp-rigid-key-p`).
+func xaGtypRigidRawP(r any, subst any) any {
+	return alAnd(
+		(!(alGet(subst, xaGtypUvKey(nth(1, r))) == nil)),
+		func() any {
+			return xaGtypRigidKeyP(xaGtypUvKey(nth(1, xaGtypUvChainEnd(r, subst))), subst)
+		},
+	)
+}
+
+// True when a value of type `a` flowing into a receiver of type `e` would put a value into one of `e`'s bottom slots:
+// a `"__err__"` receiver slot met by anything but bottom or an open variable (which binds to it), followed through
+// matching constructors, with a function's parameters flowing back the other way. Such a receiver is RIGID (a
+// function's parameter, a rigid binding): its body or users assumed the slot empty, so the value must be refused.
+// Never inside a bottom-flag probe (`" ?probe"`, `xa-gtyp-probe-body`), whose parameters are bottom by construction.
+func xaGtypBotSinkBadP(a any, e any, subst any) any {
+	return alAnd(
+		(alGet(subst, " ?probe") == nil),
+		func() any {
+			return xaGtypBotSinkLoop([]any{alCons(a, e)}, subst, 0, nil)
+		},
+	)
+}
+
+// True when some argument type of `as` would put a value into a bottom slot of the matching receiver type in `es`.
+func xaGtypBotSinksBadP(as any, es any, subst any) any {
+	if ((pairp(as) == nil) || (pairp(es) == nil)) {
+		return nil
+	} else if alTruthy(xaGtypBotSinkBadP(alHead(as), alHead(es), subst)) {
+		return true
+	} else {
+		return xaGtypBotSinksBadP(alTail(as), alTail(es), subst)
+	}
+}
+
+// Worker of `xa-gtyp-bot-sink-bad-p` over `(source . receiver)` pairs aligned structurally; mismatched shapes stop the
+// walk there (the unifier itself decides whether they fit).
+func xaGtypBotSinkLoop(stk any, subst any, n any, seen any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		ra := alHead(alHead(stk))
+		re := alTail(alHead(stk))
+		mk := func() any { if ((pairp(ra) && alEqual(alHead(ra), "uv")) || (pairp(re) && alEqual(alHead(re), "uv"))) { return alCat(alStr(func() any { if pairp(ra) { return nth(1, ra) }; return ra }()), alCat("|", alStr(func() any { if pairp(re) { return nth(1, re) }; return re }()))) }; return nil }()
+		dup := ((!(mk == nil)) && (!(xaSbHasP(mk, seen) == nil)))
+		seen_2 := func() any { if (mk == nil) { return seen }; return xaAvlPut(mk, true, seen) }()
+		a := func() any { if alTruthy(dup) { return nil }; return xaGtypDeref(ra, subst) }()
+		e := func() any { if alTruthy(dup) { return "__ok__" }; return xaGtypDeref(re, subst) }()
+		rem := alTail(stk)
+		if (n > (4 * xaGtypSizeLim())) {
+			return true
+		} else if alTruthy(dup) {
+			return xaGtypBotSinkLoop(rem, subst, (n + 1), seen_2)
+		} else if alEqual(e, "__err__") {
+			if (alEqual(a, "__err__") || (pairp(a) && alEqual(alHead(a), "uv"))) {
+				return xaGtypBotSinkLoop(rem, subst, (n + 1), seen_2)
+			} else {
+				return true
+			}
+		} else if (pairp(e) &&
+			((a == nil) || (stringp(a) && (!(alEqual(a, "nil"))) && (!(alEqual(a, "__err__"))))) &&
+			alTruthy(xaGtypBotPosLoop([]any{alCons(e, true)}, subst, 1, nil))) {
+			return true
+		} else if ((pairp(a) == nil) || (pairp(e) == nil)) {
+			return xaGtypBotSinkLoop(rem, subst, (n + 1), seen_2)
+		} else if alEqual(alHead(e), "?") {
+			return xaGtypBotSinkLoop(
+				alCons(alCons(func() any { if alEqual(alHead(a), "?") { return nth(1, a) }; return a }(), nth(1, e)), rem),
+				subst,
+				(n + 1),
+				seen_2,
+			)
+		} else if ((alEqual(alHead(a), "g") || alEqual(alHead(a), "m")) &&
+			(alEqual(alHead(e), "g") || alEqual(alHead(e), "m")) &&
+			alEqual(nth(1, a), nth(1, e)) &&
+			alEqual(xaListLen(nth(2, a)), xaListLen(nth(2, e)))) {
+			la := xaNthSafe(3, a)
+			le := xaNthSafe(3, e)
+			r1 := func() any { if (pairp(la) && pairp(le) && alEqual(xaListLen(la), xaListLen(le))) { return xaGtypPushPairs(la, le, rem) }; return rem }()
+			return xaGtypBotSinkLoop(
+				xaGtypPushGArgs(nth(1, a), xaGtypInvMode(nth(1, a)), nth(2, a), nth(2, e), subst, 0, r1),
+				subst,
+				(n + 1),
+				seen_2,
+			)
+		} else if (alEqual(alHead(a), "fn") &&
+			alEqual(alHead(e), "fn") &&
+			alEqual(xaListLen(nth(1, a)), xaListLen(nth(1, e)))) {
+			return xaGtypBotSinkLoop(
+				alCons(alCons(nth(2, a), nth(2, e)), xaGtypPushPairs(nth(1, e), nth(1, a), rem)),
+				subst,
+				(n + 1),
+				seen_2,
+			)
+		} else if (alEqual(alHead(a), "values") &&
+			alEqual(alHead(e), "values") &&
+			alEqual(xaListLen(nth(1, a)), xaListLen(nth(1, e)))) {
+			return xaGtypBotSinkLoop(xaGtypPushPairs(nth(1, a), nth(1, e), rem), subst, (n + 1), seen_2)
+		} else if (alTruthy(xaGtypVnP(a)) && alTruthy(xaGtypVnP(e))) {
+			return xaGtypBotSinkLoop(alCons(alCons(nth(2, a), nth(2, e)), rem), subst, (n + 1), seen_2)
+		} else if (alEqual(alHead(a), "h") &&
+			alEqual(alHead(e), "h") &&
+			pairp(xaNthSafe(2, a)) &&
+			pairp(xaNthSafe(2, e)) &&
+			alEqual(xaListLen(nth(2, a)), xaListLen(nth(2, e)))) {
+			return xaGtypBotSinkLoop(xaGtypPushPairs(nth(2, a), nth(2, e), rem), subst, (n + 1), seen_2)
+		} else {
+			return xaGtypBotSinkLoop(rem, subst, (n + 1), seen_2)
 		}
 	}
 }
@@ -6332,7 +6665,7 @@ func xaGtypPidSplitP(d1 any, d2 any, subst any) any {
 // an unknown actual only fails against an expected type making a definite effect claim (`xa-gtyp-eff-cast-bad-p`),
 // and binds the open expected variables it meets to `any` (`xa-gtyp-absorb-unk-deep`).
 func xaGtypUnifyOne(t1 any, t2 any, dyn any) any {
-	if ((t1 == nil) && alTruthy(xaGtypEffCastBadP(t2, alHead(dyn)))) {
+	if ((t1 == nil) && alTruthy(xaGtypEffCastBadP(t2, xaGtypAbsorbUnkDeep(t2, alHead(dyn))))) {
 		return alCons(nil, dyn)
 	} else if (t1 == nil) {
 		return alCons(true, alCons(xaGtypAbsorbUnkDeep(t2, alHead(dyn)), alTail(dyn)))
@@ -6359,6 +6692,584 @@ func xaGtypCompatOne(ta any, tk any, dyn any) any {
 	} else {
 		return xaGtypUnifyOne(ta, tk, dyn)
 	}
+}
+
+// Explicit-stack test whether the bottom type `"__err__"` occurs anywhere in the type term `t0` as written (bound
+// unification variables are not followed), visiting at most 4x `xa-gtyp-size-lim` cons cells (past that, `t`).
+func xaGtypLitBotP(t0 any) any {
+	return xaGtypLitBotLoop([]any{t0}, 0)
+}
+
+// Worker of `xa-gtyp-lit-bot-p` walking every cons cell of the pending terms `stk`.
+func xaGtypLitBotLoop(stk any, n any) any {
+	if (stk == nil) {
+		return nil
+	} else if (n > (4 * xaGtypSizeLim())) {
+		return true
+	} else if pairp(alHead(stk)) {
+		return xaGtypLitBotLoop(alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))), (n + 1))
+	} else if alEqual(alHead(stk), "__err__") {
+		return true
+	} else {
+		return xaGtypLitBotLoop(alTail(stk), (n + 1))
+	}
+}
+
+// Explicit-stack test whether the bottom type `"__err__"` occurs anywhere in the type term `t0`, also inside the
+// bindings `subst` gives its unification variables (bounded like `xa-gtyp-lit-bot-p`).
+func xaGtypHasBotP(t0 any, subst any) any {
+	return xaGtypHasBotLoop([]any{t0}, subst, 0, nil)
+}
+
+// Worker of `xa-gtyp-has-bot-p`; a bound `("uv" id)` cell also queues the binding it dereferences to, once per variable
+// (`seen`), so a binding shared through an exponential DAG of variables is walked a single time.
+func xaGtypHasBotLoop(stk any, subst any, n any, seen any) any {
+	if (stk == nil) {
+		return nil
+	} else if (n > (4 * xaGtypSizeLim())) {
+		return true
+	} else if pairp(alHead(stk)) {
+		x := alHead(stk)
+		s1 := alCons(alHead(x), alCons(alTail(x), alTail(stk)))
+		uvp := (alEqual(alHead(x), "uv") && pairp(alTail(x)))
+		key := func() any { if alTruthy(uvp) { return xaGtypUvKey(nth(1, x)) }; return nil }()
+		if (alTruthy(uvp) && (!(xaSbHasP(key, seen) == nil))) {
+			return xaGtypHasBotLoop(alTail(stk), subst, (n + 1), seen)
+		} else if alTruthy(uvp) {
+			d := xaGtypDeref(x, subst)
+			return xaGtypHasBotLoop(
+				func() any { if (pairp(d) && alEqual(alHead(d), "uv")) { return alTail(stk) }; return alCons(d, alTail(stk)) }(),
+				subst,
+				(n + 1),
+				xaAvlPut(key, true, seen),
+			)
+		} else {
+			return xaGtypHasBotLoop(s1, subst, (n + 1), seen)
+		}
+	} else if alEqual(alHead(stk), "__err__") {
+		return true
+	} else {
+		return xaGtypHasBotLoop(alTail(stk), subst, (n + 1), seen)
+	}
+}
+
+// Bottom-filling retention for a check that accepted actual `a` into the expected or accumulated type `e`. The unifier
+// lets a bottom slot (`"__err__"`: a phantom `None` payload, a provably empty list) accept any value, so a check that
+// keeps `e` keeps it with each bottom slot replaced by `a`'s matching slot; otherwise `car`, `Some-v` and friends
+// would read a concrete (say `!io`-carrying) value back as bottom, which every type accepts. Slots `a` does not line
+// up with become gradual `any`, and function parameters keep `e`'s (contravariant) types.
+func xaGtypBotFill(a any, e any, subst any) any {
+	return xaGtypBotFillEv(a, e, subst, nil, 0, nil)
+}
+
+// Constraint form of `xa-gtyp-bot-fill` for a value of type `e` (a bound variable's binding) that flowed into `a`: each
+// bottom slot takes `a`'s matching slot, so later values for the variable must also fit it, while slots `a` leaves
+// unknown or unaligned stay bottom, as `a` constrains nothing there.
+func xaGtypBotNarrow(a any, e any, subst any) any {
+	return xaGtypBotFillEv(a, e, subst, nil, 0, true)
+}
+
+// Worker of `xa-gtyp-bot-fill` / `xa-gtyp-bot-narrow` (`cm`) over the continuation stack `kstk`, counting visited nodes
+// in `n`.
+func xaGtypBotFillEv(a any, e any, subst any, kstk any, n any, cm any) any {
+	n1 := (n + 1)
+	_c := xaGtypSizeChk(n1, (4 * xaGtypSizeLim()))
+	de := xaGtypDeref(e, subst)
+	d0 := xaGtypDeref(a, subst)
+	da := func() any { if alEqual(d0, "__het__") { return nil }; return d0 }()
+	if alEqual(de, "__err__") {
+		return xaGtypBotFillCont(
+			func() any { if (alTruthy(cm) && (da == nil)) { return "__err__" }; return da }(),
+			subst,
+			kstk,
+			n1,
+			cm,
+		)
+	} else if ((!pairp(de)) || (xaGtypHasBotP(de, subst) == nil)) {
+		return xaGtypBotFillCont(de, subst, kstk, n1, cm)
+	} else if (alEqual(alHead(de), "g") || alEqual(alHead(de), "m")) {
+		args := nth(2, de)
+		dh := xaGtypBotFillSameHead(de, da, subst)
+		as := xaGtypBotFillAlign(de, dh, subst)
+		if (!pairp(args)) {
+			return xaGtypBotFillCont([]any{alHead(de), nth(1, de), args}, subst, kstk, n1, cm)
+		} else if (alTruthy(cm) && (as == nil) && (!(da == nil))) {
+			return xaGtypBotFillCont(func() any { if pairp(dh) { return dh }; return da }(), subst, kstk, n1, cm)
+		} else {
+			return xaGtypBotFillEv(
+				alHead(as),
+				alHead(args),
+				subst,
+				alCons([]any{
+					0,
+					alHead(de),
+					nth(1, de),
+					nil,
+					alTail(as),
+					alTail(args),
+					xaNthSafe(3, de),
+					xaGtypBotFillAlits(de, dh),
+				}, kstk),
+				n1,
+				cm,
+			)
+		}
+	} else if alEqual(alHead(de), "?") {
+		return xaGtypBotFillEv(
+			func() any {
+				if (pairp(da) && alEqual(alHead(da), "?")) {
+					return nth(1, da)
+				} else if alEqual(da, "nil") {
+					return "__err__"
+				} else {
+					return da
+				}
+			}(),
+			nth(1, de),
+			subst,
+			alCons([]any{1, xaNthSafe(2, de)}, kstk),
+			n1,
+			cm,
+		)
+	} else if alEqual(alHead(de), "fn") {
+		return xaGtypBotFillEv(
+			func() any {
+				if (pairp(da) &&
+					alEqual(alHead(da), "fn") &&
+					alEqual(xaListLen(nth(1, da)), xaListLen(nth(1, de)))) {
+					return nth(2, da)
+				} else {
+					return nil
+				}
+			}(),
+			nth(2, de),
+			subst,
+			alCons([]any{2, nth(1, de), xaGtypFnEff(de)}, kstk),
+			n1,
+			cm,
+		)
+	} else if (alEqual(alHead(de), "values") && pairp(nth(1, de))) {
+		ts := nth(1, de)
+		as := func() any {
+			if (pairp(da) &&
+				alEqual(alHead(da), "values") &&
+				alEqual(xaListLen(nth(1, da)), xaListLen(nth(1, de)))) {
+				return nth(1, da)
+			} else {
+				return nil
+			}
+		}()
+		return xaGtypBotFillEv(
+			alHead(as),
+			alHead(ts),
+			subst,
+			alCons([]any{3, nil, alTail(as), alTail(ts), xaNthSafe(2, de)}, kstk),
+			n1,
+			cm,
+		)
+	} else if alTruthy(xaGtypVnP(de)) {
+		return xaGtypBotFillEv(
+			func() any {
+				if (alTruthy(xaGtypVnP(da)) && alEqual(nth(1, da), nth(1, de))) {
+					return nth(2, da)
+				} else if (pairp(da) &&
+					alEqual(alHead(da), "g") &&
+					alEqual(nth(1, da), "vec") &&
+					alEqual(xaListLen(nth(2, da)), 1)) {
+					return alHead(nth(2, da))
+				} else {
+					return nil
+				}
+			}(),
+			nth(2, de),
+			subst,
+			alCons([]any{4, nth(1, de), nth(3, de), xaNthSafe(4, de)}, kstk),
+			n1,
+			cm,
+		)
+	} else if (alEqual(alHead(de), "h") && pairp(xaNthSafe(2, de))) {
+		ls := nth(2, de)
+		as := xaGtypBotFillHlits(de, da)
+		if pairp(as) {
+			return xaGtypBotFillEv(
+				alHead(as),
+				alHead(ls),
+				subst,
+				alCons([]any{5, nth(1, de), nil, alTail(as), alTail(ls)}, kstk),
+				n1,
+				cm,
+			)
+		} else if (alTruthy(cm) && (!(da == nil))) {
+			return xaGtypBotFillCont(da, subst, kstk, n1, cm)
+		} else {
+			return xaGtypBotFillCont(
+				func() any { if alTruthy(cm) { return de }; return []any{"h", nth(1, de)} }(),
+				subst,
+				kstk,
+				n1,
+				cm,
+			)
+		}
+	} else if (alTruthy(cm) && (!(da == nil))) {
+		return xaGtypBotFillCont(da, subst, kstk, n1, cm)
+	} else {
+		return xaGtypBotFillCont(
+			func() any { if alTruthy(cm) { return de }; return nil }(),
+			subst,
+			kstk,
+			n1,
+			cm,
+		)
+	}
+}
+
+// Continuation step of `xa-gtyp-bot-fill-ev` rebuilding `"g"`/`"m"` (arguments, then vector literal slots, which are
+// dropped when they hold bottom and `a` has no matching slots, unless `cm`), `"?"`, `"fn"`, `"values"`, `"vn"` and `"h"`
+// terms.
+func xaGtypBotFillCont(val any, subst any, kstk any, n any, cm any) any {
+	if (kstk == nil) {
+		return val
+	} else {
+		fr := alHead(kstk)
+		rem := alTail(kstk)
+		kind := alHead(fr)
+		if alEqual(kind, 0) {
+			ndone := alCons(val, nth(3, fr))
+			as := nth(4, fr)
+			es := nth(5, fr)
+			lits := nth(6, fr)
+			alits := nth(7, fr)
+			if pairp(es) {
+				return xaGtypBotFillEv(
+					alHead(as),
+					alHead(es),
+					subst,
+					alCons([]any{0, nth(1, fr), nth(2, fr), ndone, alTail(as), alTail(es), lits, alits}, rem),
+					n,
+					cm,
+				)
+			} else if (lits == nil) {
+				return xaGtypBotFillCont([]any{nth(1, fr), nth(2, fr), reverse(ndone)}, subst, rem, n, cm)
+			} else if ((!pairp(lits)) || (xaGtypHasBotP(lits, subst) == nil)) {
+				return xaGtypBotFillCont([]any{nth(1, fr), nth(2, fr), reverse(ndone), lits}, subst, rem, n, cm)
+			} else if pairp(alits) {
+				return xaGtypBotFillEv(
+					alHead(alits),
+					alHead(lits),
+					subst,
+					alCons([]any{6, nth(1, fr), nth(2, fr), reverse(ndone), nil, alTail(alits), alTail(lits)}, rem),
+					n,
+					cm,
+				)
+			} else if alTruthy(cm) {
+				return xaGtypBotFillCont([]any{nth(1, fr), nth(2, fr), reverse(ndone), lits}, subst, rem, n, cm)
+			} else {
+				return xaGtypBotFillCont([]any{nth(1, fr), nth(2, fr), reverse(ndone)}, subst, rem, n, cm)
+			}
+		} else if alEqual(kind, 1) {
+			return xaGtypBotFillCont(xaGtypMkOptK(val, nth(1, fr)), subst, rem, n, cm)
+		} else if alEqual(kind, 2) {
+			return xaGtypBotFillCont(xaGtypMkFn(nth(1, fr), val, nth(2, fr)), subst, rem, n, cm)
+		} else if alEqual(kind, 3) {
+			ndone := alCons(val, nth(1, fr))
+			as := nth(2, fr)
+			es := nth(3, fr)
+			expl := nth(4, fr)
+			if pairp(es) {
+				return xaGtypBotFillEv(
+					alHead(as),
+					alHead(es),
+					subst,
+					alCons([]any{3, ndone, alTail(as), alTail(es), expl}, rem),
+					n,
+					cm,
+				)
+			} else {
+				return xaGtypBotFillCont(
+					func() any { if alTruthy(expl) { return []any{"values", reverse(ndone), true} }; return []any{"values", reverse(ndone)} }(),
+					subst,
+					rem,
+					n,
+					cm,
+				)
+			}
+		} else if alEqual(kind, 4) {
+			return xaGtypBotFillCont(xaGtypMkVnK(nth(1, fr), val, nth(2, fr), nth(3, fr)), subst, rem, n, cm)
+		} else if alEqual(kind, 5) {
+			ndone := alCons(val, nth(2, fr))
+			as := nth(3, fr)
+			es := nth(4, fr)
+			if pairp(es) {
+				return xaGtypBotFillEv(
+					alHead(as),
+					alHead(es),
+					subst,
+					alCons([]any{5, nth(1, fr), ndone, alTail(as), alTail(es)}, rem),
+					n,
+					cm,
+				)
+			} else {
+				return xaGtypBotFillCont([]any{"h", nth(1, fr), reverse(ndone)}, subst, rem, n, cm)
+			}
+		} else {
+			ndone := alCons(val, nth(4, fr))
+			as := nth(5, fr)
+			es := nth(6, fr)
+			if pairp(es) {
+				return xaGtypBotFillEv(
+					alHead(as),
+					alHead(es),
+					subst,
+					alCons([]any{6, nth(1, fr), nth(2, fr), nth(3, fr), ndone, alTail(as), alTail(es)}, rem),
+					n,
+					cm,
+				)
+			} else {
+				return xaGtypBotFillCont([]any{nth(1, fr), nth(2, fr), nth(3, fr), reverse(ndone)}, subst, rem, n, cm)
+			}
+		}
+	}
+}
+
+// Slot types of actual `da` lined up with the type arguments of the `"g"`/`"m"` term `de` for `xa-gtyp-bot-fill`: the
+// same constructor's arguments, the head of a one-cell `(pair A nil)` for a list element, a list's element and the
+// list itself for a pair, or a vector literal's slots for a tuple; nil (every slot unknown) otherwise.
+func xaGtypBotFillAlign(de any, da any, subst any) any {
+	args := nth(2, de)
+	nm := nth(1, de)
+	if (!pairp(da)) {
+		return nil
+	} else if ((alEqual(alHead(da), "g") || alEqual(alHead(da), "m")) &&
+		alEqual(nth(1, da), nm) &&
+		alEqual(xaListLen(nth(2, da)), xaListLen(args))) {
+		return nth(2, da)
+	} else if (alEqual(nm, "list") &&
+		alEqual(xaListLen(args), 1) &&
+		alEqual(alHead(da), "g") &&
+		alEqual(nth(1, da), "pair") &&
+		alEqual(xaListLen(nth(2, da)), 2) &&
+		alEqual(xaGtypDeref(nth(1, nth(2, da)), subst), "nil")) {
+		return []any{nth(0, nth(2, da))}
+	} else if (alEqual(nm, "pair") &&
+		alEqual(xaListLen(args), 2) &&
+		alEqual(alHead(da), "g") &&
+		alEqual(nth(1, da), "list") &&
+		alEqual(xaListLen(nth(2, da)), 1)) {
+		return []any{alHead(nth(2, da)), da}
+	} else if (alEqual(nm, "tuple") &&
+		alEqual(alHead(da), "g") &&
+		alEqual(nth(1, da), "vec") &&
+		pairp(xaNthSafe(3, da)) &&
+		alEqual(xaListLen(nth(3, da)), xaListLen(args))) {
+		return nth(3, da)
+	} else if (alEqual(nm, "tuple") &&
+		alEqual(alHead(da), "h") &&
+		alEqual(nth(1, da), "vec") &&
+		pairp(xaNthSafe(2, da)) &&
+		alEqual(xaListLen(nth(2, da)), xaListLen(args))) {
+		return nth(2, da)
+	} else {
+		return nil
+	}
+}
+
+// The part of the other side `da` that lines up with the `"g"`/`"m"` term `de` in `xa-gtyp-bot-fill-ev`: the payload of a
+// nullable `(? T)`, the only closed-union member with `de`'s constructor and name (nil when none or several), or `da`.
+func xaGtypBotFillSameHead(de any, da any, subst any) any {
+	if (pairp(da) && alEqual(alHead(da), "?")) {
+		return xaGtypBotFillSameHead(de, xaGtypDeref(nth(1, da), subst), subst)
+	} else if alTruthy(xaGtypOrP(da)) {
+		return xaGtypBotFillOrMember(de, nth(1, da), subst, nil)
+	} else {
+		return da
+	}
+}
+
+// The only member of the closed union `ms` sharing the constructor and name of the `"g"`/`"m"` term `de` (the one met so
+// far is `found`), else nil.
+func xaGtypBotFillOrMember(de any, ms any, subst any, found any) any {
+	if (ms == nil) {
+		return found
+	} else {
+		m := xaGtypDeref(alHead(ms), subst)
+		if (!(pairp(m) &&
+			(alEqual(alHead(m), "g") || alEqual(alHead(m), "m")) &&
+			alEqual(nth(1, m), nth(1, de)))) {
+			return xaGtypBotFillOrMember(de, alTail(ms), subst, found)
+		} else if (found == nil) {
+			return xaGtypBotFillOrMember(de, alTail(ms), subst, m)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Literal slot types of actual `da` lined up with the literal slot list of the `"g"`/`"m"` vector term `de`, else nil.
+func xaGtypBotFillAlits(de any, da any) any {
+	ls := xaNthSafe(3, de)
+	if ((!pairp(ls)) || (!pairp(da))) {
+		return nil
+	} else if ((alEqual(alHead(da), "g") || alEqual(alHead(da), "m")) &&
+		pairp(xaNthSafe(3, da)) &&
+		alEqual(xaListLen(nth(3, da)), xaListLen(ls))) {
+		return nth(3, da)
+	} else if (alEqual(alHead(da), "h") &&
+		alEqual(nth(1, da), nth(1, de)) &&
+		pairp(xaNthSafe(2, da)) &&
+		alEqual(xaListLen(nth(2, da)), xaListLen(ls))) {
+		return nth(2, da)
+	} else {
+		return nil
+	}
+}
+
+// Slot types of actual `da` lined up with the recorded slots of the heterogeneous vector term `de`, else nil (a
+// heterogeneous list records a set of distinct element types, which has no slots to line up).
+func xaGtypBotFillHlits(de any, da any) any {
+	ls := nth(2, de)
+	if ((!(alEqual(nth(1, de), "vec"))) || (!pairp(da))) {
+		return nil
+	} else if (alEqual(alHead(da), "h") &&
+		alEqual(nth(1, da), "vec") &&
+		pairp(xaNthSafe(2, da)) &&
+		alEqual(xaListLen(nth(2, da)), xaListLen(ls))) {
+		return nth(2, da)
+	} else if ((alEqual(alHead(da), "g") || alEqual(alHead(da), "m")) &&
+		alEqual(nth(1, da), "vec") &&
+		pairp(xaNthSafe(3, da)) &&
+		alEqual(xaListLen(nth(3, da)), xaListLen(ls))) {
+		return nth(3, da)
+	} else if (alEqual(alHead(da), "g") &&
+		alEqual(nth(1, da), "tuple") &&
+		alEqual(xaListLen(nth(2, da)), xaListLen(ls))) {
+		return nth(2, da)
+	} else {
+		return nil
+	}
+}
+
+// The expected type a container update checks its value `ta` against: the element, slot, key or value type `tk` with
+// its bottom slots filled from `ta` (`xa-gtyp-bot-keep`, `any` for an unknown value), since the update keeps that
+// filled type; `tk` itself when it holds no bottom.
+func xaGtypBotExp(ta any, tk any, subst any) any {
+	if alTruthy(xaGtypHasBotP(tk, subst)) {
+		return xaGtypBotKeep(ta, tk, subst)
+	} else {
+		return tk
+	}
+}
+
+// The type a check keeps after accepting actual `ta` into the expected or accumulated type `tk`: `tk` resolved, with
+// its bottom slots filled from `ta` (`xa-gtyp-bot-fill`) when it has any.
+func xaGtypBotKeep(ta any, tk any, subst any) any {
+	rk := xaGtypResolveEval(tk, subst, nil)
+	if alTruthy(xaGtypLitBotP(rk)) {
+		return xaGtypResolveEval(xaGtypBotFill(ta, rk, subst), subst, nil)
+	} else {
+		return rk
+	}
+}
+
+// Tuple slot types after `vec-set`/`put` stores a value of type `tval` at slot `ridx` (at every slot when `ridx` is
+// nil, a non-constant index): each such slot keeps its type with bottom slots filled from `tval` (`xa-gtyp-bot-keep`).
+func xaGtypBotKeepSlots(ts any, tval any, ridx any, i any, subst any, acc any) any {
+	if (ts == nil) {
+		return reverse(acc)
+	} else {
+		return xaGtypBotKeepSlots(
+			alTail(ts),
+			tval,
+			ridx,
+			(i + 1),
+			subst,
+			alCons(func() any { if ((ridx == nil) || alEqual(i, ridx)) { return xaGtypBotKeep(tval, alHead(ts), subst) }; return alHead(ts) }(), acc),
+		)
+	}
+}
+
+// The last unification variable on the binding chain from the bound variable term `tp`: the one bound to a term that
+// is not itself a bound variable, whose binding every alias on the chain shares.
+func xaGtypUvChainEnd(tp any, subst any) any {
+	v := alGet(subst, xaGtypUvKey(nth(1, tp)))
+	if (pairp(v) &&
+		alEqual(alHead(v), "uv") &&
+		pairp(alTail(v)) &&
+		(!(alGet(subst, xaGtypUvKey(nth(1, v))) == nil))) {
+		return xaGtypUvChainEnd(v, subst)
+	} else {
+		return tp
+	}
+}
+
+// True when the raw ACTUAL term `r` of a unifier pair is a bound, non-rigid unification variable whose binding `tb`
+// holds bottom (`xa-gtyp-has-bot-p`) and its values flow into a known receiver `to` (neither `any`, bottom,
+// `"__het__"` nor an open variable): the variable is then narrowed to the receiver's slot types once the pair unifies
+// (`xa-gtyp-bot-rebind-push`), so a later value cannot refill a slot a receiver already constrained.
+func xaGtypBotRebindP(r any, to_2 any, tb any, subst any) any {
+	return alAnd(
+		pairp(r),
+		func() any {
+			return alAnd(
+				alEqual(alHead(r), "uv"),
+				func() any {
+					return alAnd(
+						pairp(alTail(r)),
+						func() any {
+							return alAnd(
+								(!(alGet(subst, xaGtypUvKey(nth(1, r))) == nil)),
+								func() any {
+									return alAnd(
+										(xaGtypRigidRawP(r, subst) == nil),
+										func() any {
+											return alAnd(
+												(!(to_2 == nil)),
+												func() any {
+													return alAnd(
+														(!(alEqual(to_2, "__err__"))),
+														func() any {
+															return alAnd(
+																(!(alEqual(to_2, "__het__"))),
+																func() any {
+																	return alAnd(
+																		(!(pairp(to_2) && alEqual(alHead(to_2), "uv"))),
+																		func() any {
+																			return alAnd(
+																				(!(pairp(tb) && alEqual(alHead(tb), "uv"))),
+																				func() any {
+																					return xaGtypHasBotP(tb, subst)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Queues the `'xa-gtyp-bot-rebind` marker below a pair (it runs once the pair unified) narrowing the actual-side
+// variable of `(car pr)` to the receiver `t2` (`xa-gtyp-bot-narrow`), so `(app (None) pf (Some r))` of
+// `(def (app A) ((x A) (f (fn (A) i64)) (y A)) ...)` cannot hand an `!io` router to a `pf` typed for `!pure` ones.
+func xaGtypBotRebindPush(pr any, t1 any, t2 any, subst any, rem any) any {
+	return alCons(alCons(alSym("xa-gtyp-bot-rebind"), []any{alSym("bot"), nth(1, xaGtypUvChainEnd(alHead(pr), subst)), t2, t1, true}), rem)
+}
+
+// True when `h` is a heterogeneous vector literal type recording its per-slot types, which a tuple check reads as
+// exact slot claims (so an h-vec may only take in vectors whose slots satisfy them).
+func xaGtypHetVecSlotsP(h any) any {
+	return (pairp(h) && alEqual(alHead(h), "h") && alEqual(nth(1, h), "vec") && pairp(xaNthSafe(2, h)))
 }
 
 // Joins two optional function effect annotations (`nil` if either is unconstrained, else bitwise union of caps and union of evars).
@@ -6578,7 +7489,7 @@ func xaGtypJoinVnOne(dv any, dother any, subst any) any {
 	oe := xaGtypJoinVnOtherElem(dother)
 	if (alEqual(dother, nth(1, dv)) &&
 		alEqual(dother, "vec") &&
-		alTruthy(xaGtypEffClaimP([]any{nth(2, dv)}, subst, 0))) {
+		alTruthy(xaGtypClaimBotP([]any{[]any{"?", nth(2, dv)}}, subst))) {
 		return "vec"
 	} else if alEqual(dother, nth(1, dv)) {
 		return xaGtypMkVnK(nth(1, dv), nth(2, dv), nth(3, dv), alSym("inf"))
@@ -6611,9 +7522,10 @@ func xaGtypVnUnindex(t0 any) any {
 }
 
 // Explicit-stack gradual join of two types (bounded by 4x `xa-gtyp-size-lim` visited nodes): widens `(any, T)` to `any`,
-// preserves explicit `(? T)`, joins `"nil"` via `xa-gtyp-join-nil-with`, joins `"values"`, `"g"`, and `"fn"` element-wise,
-// unifies `"uv"`s, rejects two differing nominal effect arguments outright (invariant), splits differing `(pid M)` to a
-// closed union (`xa-gtyp-pid-split-p`), and merges heterogeneous list literal element types (`xa-gtyp-het-list-join`).
+// preserves explicit `(? T)`, joins `"nil"` via `xa-gtyp-join-nil-with`, joins `"values"`, `"g"`, `"fn"` and same-length
+// heterogeneous vector literal slots element-wise, unifies `"uv"`s, rejects two differing nominal effect arguments outright
+// (invariant), splits differing `(pid M)` to a closed union (`xa-gtyp-pid-split-p`), merges heterogeneous list literal
+// element types (`xa-gtyp-het-list-join`), and otherwise keeps the side the other unifies into, bottom-filled.
 func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 	n1 := (n + 1)
 	_c := xaGtypSizeChk(n1, (4 * xaGtypSizeLim()))
@@ -6800,7 +7712,7 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 					return xaGtypMkOr([]any{d1, xaGtypNormBase(d2)})
 				} else if ((!(strictP == nil)) &&
 					alEq(xaGtypInvMode(nth(1, d1)), alSym("strict")) &&
-					(xaGtypEffClaimP([]any{d1}, subst, 0) == nil)) {
+					(xaGtypClaimBotP([]any{d1}, subst) == nil)) {
 					return d1
 				} else {
 					return xaGtypNormBase(d2)
@@ -6821,7 +7733,7 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 					return xaGtypMkOr([]any{xaGtypNormBase(d1), d2})
 				} else if ((!(strictP == nil)) &&
 					alEq(xaGtypInvMode(nth(1, d2)), alSym("strict")) &&
-					(xaGtypEffClaimP([]any{d2}, subst, 0) == nil)) {
+					(xaGtypClaimBotP([]any{d2}, subst) == nil)) {
 					return d2
 				} else {
 					return xaGtypNormBase(d1)
@@ -6855,14 +7767,27 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 		alEqual(nth(1, d1), "list") &&
 		alEqual(nth(1, d2), "list")) {
 		return xaGtypJoinCont(xaGtypHetListJoin(d1, d2, subst), kstk, dyn, n1, strictP)
+	} else if (alTruthy(xaGtypHetVecSlotsP(d1)) &&
+		alTruthy(xaGtypHetVecSlotsP(d2)) &&
+		alEqual(xaListLen(nth(2, d1)), xaListLen(nth(2, d2)))) {
+		l1 := nth(2, d1)
+		l2 := nth(2, d2)
+		return xaGtypJoinEval(
+			alHead(l1),
+			alHead(l2),
+			alCons([]any{5, nil, alTail(l1), alTail(l2)}, kstk),
+			dyn,
+			n1,
+			strictP,
+		)
 	} else {
 		ur := xaGtypUnifyOne(d1, d2, dyn)
 		if alTruthy(alHead(ur)) {
-			return xaGtypJoinCont(xaGtypResolveEval(d2, alHead(alTail(ur)), nil), kstk, alTail(ur), n1, strictP)
+			return xaGtypJoinCont(xaGtypBotKeep(d1, d2, alHead(alTail(ur))), kstk, alTail(ur), n1, strictP)
 		} else {
 			ur2 := xaGtypUnifyOne(d2, d1, dyn)
 			if alTruthy(alHead(ur2)) {
-				return xaGtypJoinCont(xaGtypResolveEval(d1, alHead(alTail(ur2)), nil), kstk, alTail(ur2), n1, strictP)
+				return xaGtypJoinCont(xaGtypBotKeep(d2, d1, alHead(alTail(ur2))), kstk, alTail(ur2), n1, strictP)
 			} else {
 				return xaGtypJoinCont(nil, kstk, dyn, n1, strictP)
 			}
@@ -6870,7 +7795,8 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 	}
 }
 
-// Continuation step of `xa-gtyp-join-eval` rebuilding joined `"g"`, `"fn"`, `"values"`, and `"?"` type terms while threading node count `n`.
+// Continuation step of `xa-gtyp-join-eval` rebuilding joined `"g"`, `"fn"`, `"values"`, heterogeneous vector and `"?"` type
+// terms while threading node count `n`.
 func xaGtypJoinCont(val any, kstk any, dyn any, n any, strictP any) any {
 	if (kstk == nil) {
 		return alCons(val, dyn)
@@ -6937,6 +7863,22 @@ func xaGtypJoinCont(val any, kstk any, dyn any, n any, strictP any) any {
 					alHead(r1),
 					alHead(r2),
 					alCons([]any{3, ndone, alTail(r1), alTail(r2), expl}, rem),
+					dyn,
+					n,
+					strictP,
+				)
+			}
+		} else if alEqual(kind, 5) {
+			ndone := alCons(val, nth(1, fr))
+			r1 := nth(2, fr)
+			r2 := nth(3, fr)
+			if (r1 == nil) {
+				return xaGtypJoinCont([]any{"h", "vec", reverse(ndone)}, rem, dyn, n, strictP)
+			} else {
+				return xaGtypJoinEval(
+					alHead(r1),
+					alHead(r2),
+					alCons([]any{5, ndone, alTail(r1), alTail(r2)}, rem),
 					dyn,
 					n,
 					strictP,
@@ -8118,7 +9060,8 @@ func xaGtypArgPairsFit(args any, exps any, dyn any, i any) any {
 	} else {
 		ta := alHead(args)
 		tk := alHead(exps)
-		if ((tk == nil) || ((ta == nil) && (xaGtypEffCastBadP(tk, alHead(dyn)) == nil))) {
+		if ((tk == nil) ||
+			((ta == nil) && (xaGtypEffCastBadP(tk, xaGtypAbsorbUnkDeep(tk, alHead(dyn))) == nil))) {
 			return xaGtypArgPairsFit(
 				alTail(args),
 				alTail(exps),
@@ -8178,7 +9121,8 @@ func xaGtypChkArgPairsRaise(hn any, args any, exps any, state any, dyn any) any 
 	} else {
 		ta := alHead(args)
 		tk := alHead(exps)
-		if ((tk == nil) || ((ta == nil) && (xaGtypEffCastBadP(tk, alHead(dyn)) == nil))) {
+		if ((tk == nil) ||
+			((ta == nil) && (xaGtypEffCastBadP(tk, xaGtypAbsorbUnkDeep(tk, alHead(dyn))) == nil))) {
 			return xaGtypChkArgPairsRaise(
 				hn,
 				alTail(args),
@@ -8396,7 +9340,8 @@ func xaGtypIsVecLikeP(t0 any) any {
 
 // Joins a non-empty list of element types under `dyn`, promoting `nil` + `T` to `(? T)`, widening mixed
 // list-of-lists / vec-of-vecs to `"list"` / `"vec"`, keeping typed pids of differing protocols apart as their
-// closed union, and returning `"__het__"` on unrelated concrete conflicts.
+// closed union, and returning `"__het__"` on unrelated concrete conflicts. A kept element type has its bottom slots
+// filled from the other (`xa-gtyp-bot-keep`), so `(list (Some r) (None))` stays `(list (Opt R))`.
 func xaGtypJoinListLoop(xs any, acc any, hasany any, dyn any) any {
 	if (xs == nil) {
 		return alCons(func() any { if alTruthy(hasany) { return nil }; return acc }(), dyn)
@@ -8425,12 +9370,12 @@ func xaGtypJoinListLoop(xs any, acc any, hasany any, dyn any) any {
 			ur := xaGtypUnifyOne(d1, d2, dyn)
 			if alTruthy(alHead(ur)) {
 				dyn1 := alTail(ur)
-				return xaGtypJoinListLoop(alTail(xs), xaGtypResolveEval(d2, alHead(dyn1), nil), hasany, dyn1)
+				return xaGtypJoinListLoop(alTail(xs), xaGtypBotKeep(d1, d2, alHead(dyn1)), hasany, dyn1)
 			} else {
 				ur2 := xaGtypUnifyOne(d2, d1, dyn)
 				if alTruthy(alHead(ur2)) {
 					dyn1 := alTail(ur2)
-					return xaGtypJoinListLoop(alTail(xs), xaGtypResolveEval(d1, alHead(dyn1), nil), hasany, dyn1)
+					return xaGtypJoinListLoop(alTail(xs), xaGtypBotKeep(d2, d1, alHead(dyn1)), hasany, dyn1)
 				} else if (alTruthy(xaGtypIsListLikeP(d1)) && alTruthy(xaGtypIsListLikeP(d2))) {
 					return xaGtypJoinListLoop(alTail(xs), "list", hasany, dyn)
 				} else if (alTruthy(xaGtypIsVecLikeP(d1)) && alTruthy(xaGtypIsVecLikeP(d2))) {
@@ -8531,7 +9476,11 @@ func xaGtypVecFieldsFitLoop(vals any, exps any, dyn any) any {
 			return xaGtypVecFieldsFitLoop(alTail(vals), alTail(exps), dyn)
 		} else if (pairp(dk) && alEqual(alHead(dk), "uv")) {
 			if (da == nil) {
-				return xaGtypVecFieldsFitLoop(alTail(vals), alTail(exps), dyn)
+				return xaGtypVecFieldsFitLoop(
+					alTail(vals),
+					alTail(exps),
+					alCons(xaGtypAbsorbUnkDeep(dk, subst), alTail(dyn)),
+				)
 			} else {
 				ur := xaGtypUnifyOne(da, dk, dyn)
 				if alTruthy(alHead(ur)) {
@@ -8736,7 +9685,7 @@ func xaGtypPutInferredMap(margs any, tk any, tv any, dyn any) any {
 		} else {
 			ur := xaGtypUnifyOne(tk, mk, dyn)
 			if alTruthy(alHead(ur)) {
-				return alCons(mk, alTail(ur))
+				return alCons(xaGtypBotKeep(tk, mk, alHead(alTail(ur))), alTail(ur))
 			} else {
 				jr := xaGtypJoin2Strict(tk, mk, dyn, true)
 				if (alHead(jr) == nil) {
@@ -8755,7 +9704,7 @@ func xaGtypPutInferredMap(margs any, tk any, tv any, dyn any) any {
 		} else {
 			ur := xaGtypUnifyOne(tv, mv, dyn1)
 			if alTruthy(alHead(ur)) {
-				return alCons(mv, alTail(ur))
+				return alCons(xaGtypBotKeep(tv, mv, alHead(alTail(ur))), alTail(ur))
 			} else {
 				jr := xaGtypJoin2Strict(tv, mv, dyn1, true)
 				if (alHead(jr) == nil) {
@@ -9220,7 +10169,8 @@ func xaGtypEvalVecref(hn any, args_orig any, arg_vals any, env any, state any, d
 }
 
 // Preserves a nominal struct only for a literal, in-bounds data slot and a value compatible with its field.
-// `vec any` carries no nominal type or field information, including for ADTs whose variant is unknown.
+// `vec any` carries no nominal type or field information, including for ADTs whose variant is unknown, and is also
+// the result when the field's type has a bottom slot (a phantom type argument) the stored value may fill.
 func xaGtypEvalVecsetStruct(hn any, tp any, name any, targs any, idx any, tidx any, tval any, state any, dyn any) any {
 	st0 := alVecRef(state, 3)
 	tm := xaSbGetVal(alCat(" ?typmeta:", name), st0)
@@ -9238,7 +10188,7 @@ func xaGtypEvalVecsetStruct(hn any, tp any, name any, targs any, idx any, tidx a
 			return alCons(wide, dyn1)
 		} else {
 			dyn2 := xaGtypChkArgPairs(hn, []any{tval}, []any{expf}, state, dyn1)
-			return alCons(xaGtypResolveEval(tp, alHead(dyn2), nil), dyn2)
+			return alCons(func() any { if alTruthy(xaGtypHasBotP(expf, alHead(dyn2))) { return wide }; return xaGtypResolveEval(tp, alHead(dyn2), nil) }(), dyn2)
 		}
 	} else {
 		return alCons(wide, dyn1)
@@ -9360,7 +10310,7 @@ func xaGtypFitsAllSlots(ts any, tval any, dyn any) any {
 	} else if (xaGtypSlotStrictFitP([]any{alCons(tval, alHead(ts))}, alHead(dyn)) == nil) {
 		return alCons(nil, dyn)
 	} else {
-		ur := xaGtypCompatOne(tval, alHead(ts), dyn)
+		ur := xaGtypCompatOne(tval, xaGtypBotExp(tval, alHead(ts), alHead(dyn)), dyn)
 		if alTruthy(alHead(ur)) {
 			return xaGtypFitsAllSlots(alTail(ts), tval, alTail(ur))
 		} else {
@@ -9369,7 +10319,8 @@ func xaGtypFitsAllSlots(ts any, tval any, dyn any) any {
 	}
 }
 
-// Types `vec-set`/`put` updates by collection kind, checking parameterized element types and struct fields.
+// Types `vec-set`/`put` updates by collection kind, checking parameterized element types and struct fields; an updated
+// element, slot, key or value type keeps its bottom slots filled from the stored value (`xa-gtyp-bot-keep`).
 func xaGtypEvalVecset(hn any, args_orig any, arg_vals any, state any, dyn any) any {
 	t0 := xaGtypDeref(nth(0, arg_vals), alHead(dyn))
 	idx := nth(1, args_orig)
@@ -9389,11 +10340,26 @@ func xaGtypEvalVecset(hn any, args_orig any, arg_vals any, state any, dyn any) a
 			nth(3, t0),
 			state,
 		)
-		dyn2 := xaGtypChkArgPairs(hn, []any{tval}, []any{nth(2, t0)}, state, dyn1)
+		dyn2 := xaGtypChkArgPairs(
+			hn,
+			[]any{tval},
+			[]any{xaGtypBotExp(tval, nth(2, t0), alHead(dyn1))},
+			state,
+			dyn1,
+		)
 		if (alEqual(hn, "vec-set") && (alEqual(nth(1, t0), "vec") == nil)) {
 			panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to vec-set expected vec, got ", xaGtypFmtEval(t0, alHead(dyn), nil)))))
 		} else {
-			return alCons(xaGtypResolveEval(t0, alHead(dyn2), nil), dyn2)
+			return alCons(xaGtypResolveEval(
+				xaGtypMkVnK(
+					nth(1, t0),
+					xaGtypBotKeep(tval, nth(2, t0), alHead(dyn2)),
+					nth(3, t0),
+					xaNthSafe(4, t0),
+				),
+				alHead(dyn2),
+				nil,
+			), dyn2)
 		}
 	} else if (pairp(t0) && alEqual(alHead(t0), "g") && alEqual(nth(1, t0), "tuple")) {
 		dyn1 := xaGtypChkArgPairs(hn, []any{t1}, []any{"i64"}, state, dyn)
@@ -9404,13 +10370,27 @@ func xaGtypEvalVecset(hn any, args_orig any, arg_vals any, state any, dyn any) a
 			if ((ridx < 0) || (ridx >= n)) {
 				panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": tuple index ", alCat(alStr(idx), alCat(" out of bounds for ", alCat(alStr(n), "-tuple")))))))
 			} else {
-				dyn2 := xaGtypChkArgPairs(hn, []any{tval}, []any{nth(ridx, ts)}, state, dyn1)
-				return alCons(xaGtypResolveEval(t0, alHead(dyn2), nil), dyn2)
+				dyn2 := xaGtypChkArgPairs(
+					hn,
+					[]any{tval},
+					[]any{xaGtypBotExp(tval, nth(ridx, ts), alHead(dyn1))},
+					state,
+					dyn1,
+				)
+				return alCons(xaGtypResolveEval(
+					[]any{"g", "tuple", xaGtypBotKeepSlots(ts, tval, ridx, 0, alHead(dyn2), nil)},
+					alHead(dyn2),
+					nil,
+				), dyn2)
 			}
 		} else {
 			fr := xaGtypFitsAllSlots(ts, tval, dyn1)
 			if alTruthy(alHead(fr)) {
-				return alCons(xaGtypResolveEval(t0, alHead(alTail(fr)), nil), alTail(fr))
+				return alCons(xaGtypResolveEval(
+					[]any{"g", "tuple", xaGtypBotKeepSlots(ts, tval, nil, 0, alHead(alTail(fr)), nil)},
+					alHead(alTail(fr)),
+					nil,
+				), alTail(fr))
 			} else {
 				return alCons([]any{"g", "vec", []any{nil}}, dyn1)
 			}
@@ -9419,8 +10399,14 @@ func xaGtypEvalVecset(hn any, args_orig any, arg_vals any, state any, dyn any) a
 		alEqual(alHead(t0), "g") &&
 		alEqual(xaListLen(nth(2, t0)), 1) &&
 		alEqual(nth(1, t0), "vec")) {
-		dyn2 := xaGtypChkArgPairs(hn, []any{t1, tval}, []any{"i64", alHead(nth(2, t0))}, state, dyn)
-		return alCons(xaGtypResolveEval([]any{"g", "vec", nth(2, t0)}, alHead(dyn2), nil), dyn2)
+		dyn2 := xaGtypChkArgPairs(
+			hn,
+			[]any{t1, tval},
+			[]any{"i64", xaGtypBotExp(tval, alHead(nth(2, t0)), alHead(dyn))},
+			state,
+			dyn,
+		)
+		return alCons([]any{"g", "vec", []any{xaGtypBotKeep(tval, alHead(nth(2, t0)), alHead(dyn2))}}, dyn2)
 	} else if (alEqual(t0, "vec") ||
 		alTruthy(xaGtypVecTpP(t0)) ||
 		(pairp(t0) && alEqual(alHead(t0), "h") && alEqual(nth(1, t0), "vec"))) {
@@ -9440,8 +10426,24 @@ func xaGtypEvalVecset(hn any, args_orig any, arg_vals any, state any, dyn any) a
 		alEqual(nth(1, t0), "map") &&
 		alEqual(xaListLen(nth(2, t0)), 2)) {
 		if alEqual(hn, "put") {
-			dyn2 := xaGtypChkArgPairs(hn, []any{t1, tval}, nth(2, t0), state, dyn)
-			return alCons(xaGtypResolveEval(t0, alHead(dyn2), nil), dyn2)
+			dyn2 := xaGtypChkArgPairs(
+				hn,
+				[]any{t1, tval},
+				[]any{
+					xaGtypBotExp(t1, nth(0, nth(2, t0)), alHead(dyn)),
+					xaGtypBotExp(tval, nth(1, nth(2, t0)), alHead(dyn)),
+				},
+				state,
+				dyn,
+			)
+			return alCons([]any{
+				"g",
+				"map",
+				[]any{
+					xaGtypBotKeep(t1, nth(0, nth(2, t0)), alHead(dyn2)),
+					xaGtypBotKeep(tval, nth(1, nth(2, t0)), alHead(dyn2)),
+				},
+			}, dyn2)
 		} else {
 			panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to vec-set expected vec, got ", xaGtypFmtEval(t0, alHead(dyn), nil)))))
 		}
@@ -10124,15 +11126,16 @@ func xaGtypGetorElemAnyP(t0 any, uv any, subst0 any, subst1 any) any {
 
 // Checks the fallback argument of `*-get-or` / `list-head-or` against container element type `ev`:
 // a `nil` fallback yields nullable `(? ev)` (via `xa-gtyp-join-nil-with`), while any other fallback
-// must unify with `ev` (preserving type-mismatch diagnostics).
+// must unify with `ev` (preserving type-mismatch diagnostics), and the result keeps `ev` with its bottom slots
+// filled from the fallback (`xa-gtyp-bot-keep`), which the call returns when the element is missing.
 func xaGtypChkGetorDef(hn any, tdef any, ev any, ownGid any, state any, dyn any) any {
 	ddef := xaGtypDeref(tdef, alHead(dyn))
 	dev := func() any { if (ev == nil) { return nil }; return xaGtypDeref(ev, alHead(dyn)) }()
 	if (alEqual(ddef, "nil") && (!(dev == nil)) && (!(pairp(dev) && alEqual(alHead(dev), "uv")))) {
 		return alCons(xaGtypJoinNilWith(xaGtypResolveEval(dev, alHead(dyn), nil), true), dyn)
 	} else {
-		dyn2 := xaGtypChkArgPairs(hn, []any{tdef}, []any{ev}, state, dyn)
-		rt := func() any { if (ev == nil) { return nil }; return xaGtypResolveEval(ev, alHead(dyn2), nil) }()
+		dyn2 := xaGtypChkArgPairs(hn, []any{tdef}, []any{xaGtypBotExp(tdef, ev, alHead(dyn))}, state, dyn)
+		rt := func() any { if (ev == nil) { return nil }; return xaGtypBotKeep(tdef, ev, alHead(dyn2)) }()
 		return alCons(func() any { if (ownGid == nil) { return rt }; return xaGtypOwnUvOrNil(rt, ownGid) }(), dyn2)
 	}
 }
@@ -10453,10 +11456,11 @@ func xaGtypEvalBiPoly(hn any, argc any, args_orig any, arg_vals any, state any, 
 			alEqual(alHead(tb), "g") &&
 			alEqual(nth(1, tb), "list") &&
 			alEqual(xaListLen(nth(2, tb)), 1)) {
-			ur := xaGtypCompatOne(ta0, alHead(nth(2, tb)), dyn)
+			ur := xaGtypCompatOne(ta0, xaGtypBotExp(ta, alHead(nth(2, tb)), alHead(dyn)), dyn)
 			if alTruthy(alHead(ur)) {
 				dyn1 := alTail(ur)
-				return alCons(xaGtypResolveEval(tb, alHead(dyn1), nil), dyn1)
+				rt := xaGtypResolveEval(tb, alHead(dyn1), nil)
+				return alCons(func() any { if alTruthy(xaGtypLitBotP(rt)) { return []any{"g", "list", []any{xaGtypBotKeep(ta, alHead(nth(2, rt)), alHead(dyn1))}} }; return rt }(), dyn1)
 			} else {
 				return alCons([]any{"g", "pair", []any{ta, tb}}, dyn)
 			}
@@ -13640,6 +14644,7 @@ func xaGtypCallFnType(callee any, ftype any, arg_vals any, args_orig any, env an
 			fps1 := func() any { if alTruthy(hasEv) { return xaGtypInstEffPtypes(fps, evs, nil) }; return fps }()
 			la := xaGtypLitArgs(args_orig, arg_vals, fps1, env, state, dyn, nil)
 			dyn1 := xaGtypChkArgPairs(callee, alHead(la), fps1, state, alTail(la))
+			_bs := xaGtypChkBotSinks(callee, alHead(la), fps1, state, dyn1)
 			_sl := xaGtypChkStrictLamArgs(args_orig, fps1, state, dyn1)
 			dyn2 := xaGtypRefineLambdaArgs(callee, args_orig, arg_vals, fps1, env, state, dyn1)
 			emap := func() any { if alTruthy(hasEv) { return xaGtypBindEffWork(xaGtypPushEffPairs(fps, arg_vals, nil, nil), evs, alHead(dyn2), nil, nil) }; return nil }()
@@ -14106,10 +15111,22 @@ func xaGtypChkApplySameClaims(ets any, ps any, state any, dyn any) any {
 // bound to the types they receive: `(apply id (list r))` then types as `r` does, never as an open variable a later
 // use could claim as `(Router !pure)` while `r` is an `(Router !io)` or unknown.
 func xaGtypChkApplyEachClaim(ets any, tk any, state any, dyn any) any {
-	if alTruthy(xaGtypEffClaimP([]any{tk}, alHead(dyn), 0)) {
+	if (alTruthy(xaGtypEffClaimP([]any{tk}, alHead(dyn), 0)) ||
+		alTruthy(xaGtypChkApplySinks(ets, tk, state, dyn))) {
 		return xaGtypChkApplyHardLoop(ets, tk, state, dyn)
 	} else {
 		return xaGtypApplySoftLoop(ets, tk, dyn, dyn)
+	}
+}
+
+// Rejects an `apply` value of `ets` that would fill a bottom slot of the parameter type `tk`
+// (`xa-gtyp-chk-bot-sinks`); returns nil when none does.
+func xaGtypChkApplySinks(ets any, tk any, state any, dyn any) any {
+	if (ets == nil) {
+		return nil
+	} else {
+		_bs := xaGtypChkBotSinks("apply", []any{alHead(ets)}, []any{tk}, state, dyn)
+		return xaGtypChkApplySinks(alTail(ets), tk, state, dyn)
 	}
 }
 
@@ -14279,19 +15296,19 @@ func xaGtypEvalHoBi(hn any, argc any, args_orig any, arg_vals any, env any, stat
 		} else if alEqual(tret, "__err__") {
 			return alCons(tinit, dyn4)
 		} else if (tinit == nil) {
-			return alCons(func() any { if alTruthy(xaGtypEffClaimP([]any{tret}, alHead(dyn4), 0)) { return nil }; return tret }(), dyn4)
+			return alCons(func() any { if alTruthy(xaGtypClaimBotP([]any{tret}, alHead(dyn4))) { return nil }; return tret }(), dyn4)
 		} else if (tret == nil) {
-			return alCons(func() any { if alTruthy(xaGtypEffClaimP([]any{tinit}, alHead(dyn4), 0)) { return nil }; return tinit }(), dyn4)
+			return alCons(func() any { if alTruthy(xaGtypClaimBotP([]any{tinit}, alHead(dyn4))) { return nil }; return tinit }(), dyn4)
 		} else {
 			ur := xaGtypUnifyOne(tinit, tret, dyn4)
 			if alTruthy(alHead(ur)) {
 				dyn5 := alTail(ur)
-				return alCons(xaGtypResolveEval(tret, alHead(dyn5), nil), dyn5)
+				return alCons(xaGtypBotKeep(tinit, tret, alHead(dyn5)), dyn5)
 			} else {
 				ur2 := xaGtypUnifyOne(tret, tinit, dyn4)
 				if alTruthy(alHead(ur2)) {
 					dyn5 := alTail(ur2)
-					return alCons(xaGtypResolveEval(tinit, alHead(dyn5), nil), dyn5)
+					return alCons(xaGtypBotKeep(tret, tinit, alHead(dyn5)), dyn5)
 				} else {
 					return alCons([]any{"u", tinit, tret}, dyn4)
 				}
@@ -14554,7 +15571,8 @@ func xaGtypFnTparamSet(fn any, st0 any) any {
 	return xaStrListToAvl(xaSbGetVal(alCat(" ?gfntp:", fn), st0), xaSbGetVal(" ?all_tparams", st0))
 }
 
-// Probes a polymorphic body's result with selected parameters overridden to bottom, reusing its mutability facts.
+// Probes a polymorphic body's result with selected parameters overridden to bottom, reusing its mutability facts. The
+// probe's substitution carries `" ?probe"`: it only computes bottom flags, so bottom sink checks stay off there.
 func xaGtypProbeBody(fn any, funs any, ft2 any, st0 any, msets any, grtbl any, tmap any, wlim any, w any) any {
 	frec := xaSbGetVal(fn, funs)
 	rawps := alHead(xaSbGetVal(alCat(" ?gfn:", fn), st0))
@@ -14564,7 +15582,14 @@ func xaGtypProbeBody(fn any, funs any, ft2 any, st0 any, msets any, grtbl any, t
 	ptypes := xaGtypRawList(rawps, ptmap, st0, nil)
 	env0 := xaGtypEnvBindParams(nth(2, frec), ptypes, alCons(nil, nil))
 	state := xaGtypMakeState(fn, funs, ft2, st0, alGet(msets, fn), grtbl, true, sktmap, wlim)
-	er := xaGtypEval(xaTypLastExpr(body), env0, nil, state, xaGtypInitDyn(st0, wlim, w))
+	d0 := xaGtypInitDyn(st0, wlim, w)
+	er := xaGtypEval(
+		xaTypLastExpr(body),
+		env0,
+		nil,
+		state,
+		alCons(xaAvlPut(" ?probe", true, alHead(d0)), alTail(d0)),
+	)
 	return alCons(xaGtypResolveEval(alHead(er), alHead(alTail(er)), nil), func() any { if (wlim == nil) { return w }; return alTail(alTail(er)) }())
 }
 
@@ -15007,6 +16032,19 @@ func xaGtypGenUnionTry(ms any, spec any, state any, dyn any) any {
 		return xaGtypGenUnionEval(ms, spec, state, dyn, nil)
 	} else {
 		return nil
+	}
+}
+
+// Rejects a call through a function VALUE that would put an argument value into a bottom slot of the function's
+// parameter type (`xa-gtyp-bot-sink-bad-p`): the function was checked or joined assuming that slot empty, as for the
+// `(fn ((Opt __err__)) i64)` join of `(mk (None))` and a `pf` trusting `(Opt (Router !pure))`.
+func xaGtypChkBotSinks(callee any, args any, fps any, state any, dyn any) any {
+	if ((pairp(args) == nil) || (pairp(fps) == nil)) {
+		return true
+	} else if alTruthy(xaGtypBotSinkBadP(alHead(args), alHead(fps), alHead(dyn))) {
+		panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to ", alCat(callee, alCat(" expected ", alCat(xaGtypFmtEval(alHead(fps), alHead(dyn), nil), alCat(", got ", xaGtypFmtEval(alHead(args), alHead(dyn), nil)))))))))
+	} else {
+		return xaGtypChkBotSinks(callee, alTail(args), alTail(fps), state, dyn)
 	}
 }
 
@@ -18862,7 +19900,12 @@ func xaStrictCheckRawTypeLoop(stk any, st0 any, ctx any, what any) any {
 				s1 := func() any { if alTruthy(xaProperListP(fps)) { return xaRevPrepend(fps, rem) }; return rem }()
 				return xaStrictCheckRawTypeLoop(alCons(fret, s1), st0, ctx, what)
 			} else {
-				return xaStrictCheckRawTypeLoop(xaRevPrepend(alTail(t0), rem), st0, ctx, what)
+				return xaStrictCheckRawTypeLoop(
+					func() any { if alTruthy(xaProperListP(alTail(t0))) { return xaRevPrepend(alTail(t0), rem) }; return alCons(alTail(t0), rem) }(),
+					st0,
+					ctx,
+					what,
+				)
 			}
 		} else if pairp(t0) {
 			return xaStrictCheckRawTypeLoop(alCons(alHead(t0), alCons(alTail(t0), rem)), st0, ctx, what)
