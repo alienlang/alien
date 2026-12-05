@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 46 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 54 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -348,22 +348,34 @@ func xaAirM4bTmplMaxShards() any {
 	return 16
 }
 
-// Parse one shard table into its #(text labels pieces) sub-index and add its records to the shared name maps.
-// Returns (sub o1 o2); an empty shard (a stubbed or routine-free table) contributes no records.
+// Return the offset of the optional link line at line offset i (its first byte is =), or -1 when records start there.
+func xaAirM4bTmplLinkAt(s any, i any, n any) any {
+	if ((i < n) && (alAt(s, i) == 61)) {
+		return i
+	} else {
+		return -1
+	}
+}
+
+// Parse one shard table into its #(text labels pieces link) sub-index, where link is the offset of its link line or -1,
+// and add its records to the shared name maps. Returns (sub o1 o2); an empty shard (a stubbed or routine-free table)
+// contributes no records.
 func xaAirM4bTmplShard(lut any, text any, shard any, o1 any, o2 any) any {
 	n := alLen(text)
 	if (n == 0) {
-		return []any{[]any{text, []any{}, []any{}}, o1, o2}
+		return []any{[]any{text, []any{}, []any{}, -1}, o1, o2}
 	} else {
 		e1 := stringFind(text, "\n", 0)
 		e2 := func() any { if (e1 < 0) { return -1 }; return stringFind(text, "\n", alWrap((e1 + 1))) }()
 		if ((e2 < 0) || (!(alAt(text, alWrap((n - 1))) == 10))) {
 			return xaAirM4bTmplCorrupt()
 		} else {
+			lk := xaAirM4bTmplLinkAt(text, alWrap((e2 + 1)), n)
+			r0 := func() any { if (lk < 0) { return alWrap((e2 + 1)) }; return alWrap((stringFind(text, "\n", lk) + 1)) }()
 			dict := xaAirListToVec(xaAirM4bTmplWords(text, 0, e1, nil))
-			recs := xaAirM4bTmplRecords(lut, text, alWrap((e2 + 1)), n, dict, shard, o1, o2)
+			recs := xaAirM4bTmplRecords(lut, text, r0, n, dict, shard, o1, o2)
 			return []any{
-				[]any{text, dict, xaAirM4bTmplPieces(lut, text, alWrap((e1 + 1)), e2, nil)},
+				[]any{text, dict, xaAirM4bTmplPieces(lut, text, alWrap((e1 + 1)), e2, nil), lk},
 				alHead(recs),
 				alTail(recs),
 			}
@@ -607,6 +619,17 @@ func xaAirM4bTmplSkipDeps(s any, i any, end any) any {
 	}
 }
 
+// Return the end of the token at i, its next space or newline byte (every table line ends with a newline), without
+// scanning the rest of a long record line.
+func xaAirM4bTmplTokEndNl(s any, i any) any {
+	c := alAt(s, i)
+	if ((c == 32) || (c == 10)) {
+		return i
+	} else {
+		return xaAirM4bTmplTokEndNl(s, alWrap((i + 1)))
+	}
+}
+
 // Prepend decoded dependencies to the link worklist; all tokens are compiler-generated label indices.
 func xaAirM4bTmplPushDeps(lut any, dict any, s any, i any, end any, wl any) any {
 	if (i == end) {
@@ -632,23 +655,142 @@ func xaAirM4bTmplDeps(index any, name any, wl any) any {
 	if (start == nil) {
 		return nil
 	} else {
-		sub := alAt(alAt(index, 0), (start & 15))
-		s := alAt(sub, 0)
-		off := alShr(start, 4)
-		end := stringFind(s, "\n", off)
-		i := alWrap((xaAirM4bTmplTokEnd(s, alWrap((off + 3)), end) + 1))
-		if ((i < end) && (alAt(s, i) == 94)) {
-			return alCons(true, xaAirM4bTmplPushDeps(
-				alAt(index, 4),
-				alAt(sub, 1),
+		return xaAirM4bTmplStartDeps(index, start, wl)
+	}
+}
+
+// Prepend the dependency prefix of the record packed in `start` to wl, returning (t . wl1), or nil without a prefix.
+func xaAirM4bTmplStartDeps(index any, start any, wl any) any {
+	sub := alAt(alAt(index, 0), (start & 15))
+	s := alAt(sub, 0)
+	h := xaAirM4bTmplTokEndNl(s, alWrap((alShr(start, 4) + 3)))
+	if ((alAt(s, h) == 32) && (alAt(s, alWrap((h + 1))) == 94)) {
+		return alCons(true, xaAirM4bTmplPushDeps(
+			alAt(index, 4),
+			alAt(sub, 1),
+			s,
+			alWrap((h + 2)),
+			xaAirM4bTmplTokEndNl(s, alWrap((h + 1))),
+			wl,
+		))
+	} else {
+		return nil
+	}
+}
+
+// Add the ~CANON ALIAS tokens of a link line, from the delimiter at i (a space, or the line's newline) on, to the
+// alias -> routine map acc.
+func xaAirM4bTmplLinkAliases(lut any, dict any, s any, i any, acc any) any {
+	if (alAt(s, i) == 10) {
+		return acc
+	} else {
+		j := xaAirM4bTmplTokEndNl(s, alWrap((i + 1)))
+		if ((alWrap((j - i)) == 6) && (alAt(s, alWrap((i + 1))) == 126)) {
+			return xaAirM4bTmplLinkAliases(
+				lut,
+				dict,
 				s,
-				alWrap((i + 1)),
-				xaAirM4bTmplTokEnd(s, i, end),
-				wl,
-			))
+				j,
+				xaSbPut(
+					alAt(dict, xaAirM4bTmplIdx(lut, s, alWrap((i + 4)))),
+					alAt(dict, xaAirM4bTmplIdx(lut, s, alWrap((i + 2)))),
+					acc,
+				),
+			)
 		} else {
-			return nil
+			return xaAirM4bTmplCorrupt()
 		}
+	}
+}
+
+// Collect every shard's link line from shard k on: (merged-order routine names, reversed . alias map), or nil when a
+// shard has none (a stubbed live-path or older table), so the caller falls back to the raw routine forms.
+func xaAirM4bTmplLinkInfo(index any, k any, names any, als any) any {
+	subs := alAt(index, 0)
+	if (k >= alLen(subs)) {
+		return alCons(names, als)
+	} else {
+		sub := alAt(subs, k)
+		lk := func() any { if (alLen(sub) > 3) { return alAt(sub, 3) }; return -1 }()
+		if (lk < 0) {
+			return nil
+		} else {
+			s := alAt(sub, 0)
+			e := xaAirM4bTmplTokEndNl(s, alWrap((lk + 1)))
+			return xaAirM4bTmplLinkInfo(
+				index,
+				alWrap((k + 1)),
+				xaAirM4bTmplPushDeps(alAt(index, 4), alAt(sub, 1), s, alWrap((lk + 1)), e, names),
+				xaAirM4bTmplLinkAliases(alAt(index, 4), alAt(sub, 1), s, e, als),
+			)
+		}
+	}
+}
+
+// Prepend the routine names starting with rt_err_ (runtime error entry points every shaken runtime keeps) onto acc.
+func xaAirM4bTmplErrRoots(names any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		return xaAirM4bTmplErrRoots(
+			alTail(names),
+			func() any { if alTruthy(stringEqAt(alHead(names), 0, "rt_err_")) { return alCons(alHead(names), acc) }; return acc }(),
+		)
+	}
+}
+
+// Raw runtime reachability from template dependency prefixes alone, reaching the same set as
+// xa-air-rt-raw-worklist-indexed: a name is a routine when the -O1 record map recs holds it, an alias in als stands for
+// its routine, and an rt_clo_* label reaches its builtin's target. Returns the visited set (routine names plus the
+// other labels they reference, for static-data liveness), or nil when a reached routine has no dependency prefix.
+func xaAirM4bTmplReach(wl any, visited any, recs any, als any, bcloTbl any, index any) any {
+	if (wl == nil) {
+		return visited
+	} else {
+		sym := alHead(wl)
+		rest := alTail(wl)
+		if ((!stringp(sym)) || alTruthy(xaSbHasP(sym, visited))) {
+			return xaAirM4bTmplReach(rest, visited, recs, als, bcloTbl, index)
+		} else {
+			start0 := xaSbGetVal(sym, recs)
+			canon := func() any { if (start0 == nil) { return xaSbGetVal(sym, als) }; return nil }()
+			key := func() any { if (canon == nil) { return sym }; return canon }()
+			start := func() any { if (canon == nil) { return start0 }; return xaSbGetVal(canon, recs) }()
+			if ((!(canon == nil)) && alTruthy(xaSbHasP(key, visited))) {
+				return xaAirM4bTmplReach(rest, visited, recs, als, bcloTbl, index)
+			} else if (start == nil) {
+				clo := func() any { if alTruthy(stringEqAt(key, 0, "rt_clo_")) { return xaSbGetVal(key, bcloTbl) }; return nil }()
+				return xaAirM4bTmplReach(
+					func() any { if (clo == nil) { return rest }; return alCons(alHead(clo), rest) }(),
+					xaSbPut(key, true, visited),
+					recs,
+					als,
+					bcloTbl,
+					index,
+				)
+			} else {
+				deps := xaAirM4bTmplStartDeps(index, start, rest)
+				if (deps == nil) {
+					return nil
+				} else {
+					return xaAirM4bTmplReach(alTail(deps), xaSbPut(key, true, visited), recs, als, bcloTbl, index)
+				}
+			}
+		}
+	}
+}
+
+// Keep the reached routines of the reversed merged-order name list in forward merged order. Returns nil when a reached
+// routine has no -O1 record, so it would have to be lowered live from its raw form.
+func xaAirM4bTmplKept(rnames any, visited any, recs any, acc any) any {
+	if (rnames == nil) {
+		return acc
+	} else if (!(alTruthy(xaSbHasP(alHead(rnames), visited)))) {
+		return xaAirM4bTmplKept(alTail(rnames), visited, recs, acc)
+	} else if alTruthy(xaSbHasP(alHead(rnames), recs)) {
+		return xaAirM4bTmplKept(alTail(rnames), visited, recs, alCons(alHead(rnames), acc))
+	} else {
+		return nil
 	}
 }
 

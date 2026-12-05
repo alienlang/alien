@@ -41745,15 +41745,26 @@
   (let* ((m0 (xa-air-rt-build-fn-lbl-loop (xa-air-mod-funcs (xa-air-rt-core-mod "x86-64")) (map))))
     (xa-sb-put "rt_gc_entry" (list "rt_gc_entry" nil 0) m0)))
 
+;; Flattens the static (data ...) forms of core, W1 (num/data/sys), W2 (sb/par), and PAL in merge order: the data
+;; prefix of `xa-air-rt-full-merged-forms`, built without touching any routine form.
+(def xa-air-rt-full-data-forms ()
+  (xa-air-rt-full-data-forms-pal (xa-air-rt-pal-data)))
+
+;; `xa-air-rt-full-data-forms` over an already computed PAL data list (callers that also index the PAL labels).
+(def xa-air-rt-full-data-forms-pal (pal)
+  (xa-air-rt-flatten-data
+    (list (xa-air-rt-core-data)
+          (xa-air-rt-w1n-data)
+          (xa-air-rt-w1d-data)
+          (xa-air-rt-w1s-data)
+          (xa-air-rt-w2s-data)
+          (xa-air-rt-w2p-data)
+          pal)
+    nil))
+
 ;; Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 (def xa-air-rt-full-merged-forms ()
-  (let* ((data-list (list (xa-air-rt-core-data)
-                          (xa-air-rt-w1n-data)
-                          (xa-air-rt-w1d-data)
-                          (xa-air-rt-w1s-data)
-                          (xa-air-rt-w2s-data)
-                          (xa-air-rt-w2p-data)
-                          (xa-air-rt-pal-data)))
+  (let* ((dlist (xa-air-rt-full-data-forms))
          (routine-lists (list (xa-air-rt-core-routines)
                               (xa-air-rt-w1n-routines)
                               (xa-air-rt-w1d-routines)
@@ -41761,7 +41772,6 @@
                               (xa-air-rt-w2s-routines)
                               (xa-air-rt-w2p-routines)
                               (xa-air-rt-pal-routines)))
-         (dlist (xa-air-rt-flatten-data data-list nil))
          (routines (xa-air-rt-merge-routine-groups routine-lists nil)))
     (xa-append-fast dlist routines)))
 
@@ -42350,6 +42360,18 @@
           acc
           (cons f acc))))))
 
+;; Returns the GC, allocation, symbol, arena and error routines every shaken raw runtime keeps, whatever the program.
+(def xa-air-rt-shake-core-roots ()
+  (list "rt_alloc" "rt_alloc_slow" "rt_rem_slot"
+        "rt_gc_run" "rt_gc_copy" "rt_gc_scan_obj"
+        "rt_gc_scan_range" "rt_gc_sweep_syms" "rt_gc_grow_for"
+        "rt_intern_buf" "rt_b_string_to_symbol" "rt_str_alloc"
+        "rt_sb_stack_err" "rt_div_zero" "rt_prim_oob"
+        "rt_b_error" "rt_fatal_str" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
+        "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth"
+        "rt_arena_enter" "rt_arena_exit" "rt_arena_exit_mv" "rt_arena_unwind_to"
+        "rt_alloc_clo"))
+
 ;; Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
 ;; data on static targets), keeping complete signatures and function label map for lowering and lookup.
 (def xa-air-rt-shaken-raw-from-refs-opts (target u-refs extra-roots trim-data index)
@@ -42360,16 +42382,8 @@
          (sigs (nth 2 maps))
          (err-roots (nth 3 maps))
          (lbl-map (xa-air-rt-add-tramp-lbls (nth 4 maps)))
-         (core-roots (list "rt_alloc" "rt_alloc_slow" "rt_rem_slot"
-                           "rt_gc_run" "rt_gc_copy" "rt_gc_scan_obj"
-                           "rt_gc_scan_range" "rt_gc_sweep_syms" "rt_gc_grow_for"
-                           "rt_intern_buf" "rt_b_string_to_symbol" "rt_str_alloc"
-                           "rt_sb_stack_err" "rt_div_zero" "rt_prim_oob"
-                           "rt_b_error" "rt_fatal_str" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
-                           "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth"
-                           "rt_arena_enter" "rt_arena_exit" "rt_arena_exit_mv" "rt_arena_unwind_to"
-                           "rt_alloc_clo"))
-         (wl0 (xa-rev-prepend err-roots (xa-rev-prepend core-roots (xa-rev-prepend extra-roots u-refs))))
+         (wl0 (xa-rev-prepend err-roots
+                (xa-rev-prepend (xa-air-rt-shake-core-roots) (xa-rev-prepend extra-roots u-refs))))
          (bclo-tbl (xa-air-rt-bclo-table))
          (visited (if trim-data
                     (xa-air-rt-raw-worklist-indexed wl0 (map) alias-m body-m target bclo-tbl index)
@@ -43211,6 +43225,77 @@
     (reverse acc)
     (let ((item (car data)))
       (xa-air-rt-raw-live-data (cdr data) visited (if (xa-sb-has-p (car item) visited) (cons item acc) acc)))))
+
+;; Parse only the portable data a static ELF interns eagerly, straight from the flattened data forms: PAL-only labels
+;; (pal-m) and labels the reachability walk never recorded are dropped before parsing, keeping the merged order.
+(def xa-air-rt-live-data-forms (forms pal-m visited acc)
+  (if (null forms)
+    (reverse acc)
+    (let* ((f (car forms))
+           (lbl (if (and (pairp f) (pairp (cdr f))) (car (cdr f)) nil)))
+      (if (and (stringp lbl) (or (xa-sb-has-p lbl pal-m) (not (xa-sb-has-p lbl visited))))
+        (xa-air-rt-live-data-forms (cdr forms) pal-m visited acc)
+        (let ((dr (xa-air-parse-data f)))
+          (cond
+            ((xa-air-err-p dr) (error (cdr dr)))
+            ((xa-sb-has-p (car (cdr dr)) visited)
+             (xa-air-rt-live-data-forms (cdr forms) pal-m visited (cons (cdr dr) acc)))
+            (t (xa-air-rt-live-data-forms (cdr forms) pal-m visited acc))))))))
+
+;; The program-independent half of `xa-air-rt-live-data-forms` (a fused wave computes it on a worker): every portable
+;; data form but the PAL-only ones (pal-m), parsed, each paired with the builtin-closure labels a scan of the record
+;; finds, in scan order. Returns ((label kind payload) . closures) pairs in merged order.
+(def xa-air-rt-static-data-items (forms pal-m tbl acc)
+  (if (null forms)
+    (reverse acc)
+    (let* ((f (car forms))
+           (lbl (if (and (pairp f) (pairp (cdr f))) (car (cdr f)) nil)))
+      (if (and (stringp lbl) (xa-sb-has-p lbl pal-m))
+        (xa-air-rt-static-data-items (cdr forms) pal-m tbl acc)
+        (let ((dr (xa-air-parse-data f)))
+          (if (xa-air-err-p dr)
+            (error (cdr dr))
+            (xa-air-rt-static-data-items (cdr forms) pal-m tbl
+              (cons (cons (cdr dr) (reverse (cdr (xa-air-rt-scan-sexp-bclos (list (cdr dr)) tbl (map) nil)))) acc))))))))
+
+;; Keep the `xa-air-rt-static-data-items` records whose label the reachability walk recorded, in order. Returns
+;; (records . per-record-closure-lists).
+(def xa-air-rt-live-data-items (items visited acc bacc)
+  (if (null items)
+    (cons (reverse acc) (reverse bacc))
+    (let ((it (car items)))
+      (if (xa-sb-has-p (car (car it)) visited)
+        (xa-air-rt-live-data-items (cdr items) visited (cons (car it) acc) (cons (cdr it) bacc))
+        (xa-air-rt-live-data-items (cdr items) visited acc bacc)))))
+
+;; `xa-air-rt-bclo-refs-from-fn-lists` without a module, for data records whose closures were scanned per record
+;; (`data-lists`, in record order): the same first-occurrence merge without walking the payloads again.
+(def xa-air-rt-bclo-refs-from-lists (fn-lists data-lists)
+  (let* ((r0 (xa-air-rt-merge-fn-bclo-lists fn-lists (map) nil))
+         (r1 (xa-air-rt-merge-fn-bclo-lists data-lists (car r0) (cdr r0))))
+    (reverse (cdr r1))))
+
+;; Map routine names (a template-selected runtime carries names) back to their merged raw forms; forms pass through.
+(def xa-air-rt-named-forms (rforms)
+  (if (or (null rforms) (not (stringp (car rforms))))
+    rforms
+    (xa-air-rt-names-to-forms rforms (xa-air-rt-index-forms-by-name (xa-air-rt-full-merged-forms) (map)) nil)))
+
+;; Index the merged raw routine forms by routine name.
+(def xa-air-rt-index-forms-by-name (forms m)
+  (if (null forms)
+    m
+    (let ((nm (xa-air-rt-routine-name (car forms))))
+      (xa-air-rt-index-forms-by-name (cdr forms) (if (stringp nm) (xa-sb-put nm (car forms) m) m)))))
+
+;; Look every name up in the form index, raising on a name that is not a runtime routine.
+(def xa-air-rt-names-to-forms (names m acc)
+  (if (null names)
+    (reverse acc)
+    (let ((f (xa-sb-get-val (car names) m)))
+      (if (null f)
+        (error (cat "xa-air-rt: unknown runtime routine " (car names)))
+        (xa-air-rt-names-to-forms (cdr names) m (cons f acc))))))
 
 ;;; src/xa_air_rt_pal.aln -- OS Platform Abstraction Layer (Linux Static, Linux Lib, Darwin, iOS)
 ;;; Stage-0 compliant, pure Alien-S v2 routines lowering to direct Linux syscalls or libSystem call.ext.
@@ -79727,8 +79812,13 @@
 ;;; made of newline-terminated lines:
 ;;;   line 1   label dictionary: space-separated labels, referenced by a two-character index
 ;;;   line 2   piece pool: space-separated code runs that several routines share
-;;;   line 3+  one record per routine: NAME HDR [^DEPS] EVENT* [%LBL]* [!LBLOFF]* DATA* CODE*; a line starting with * is the
-;;;            routine's variant for modules that compile at -O2 (the x86-64 backend's -O2 GC-slot pass rewrites some
+;;;   line 3   optional link line, starting with =: =NAMES [~CANON ALIAS]*. NAMES lists by dictionary index the shard
+;;;            module's routines in declaration order, minus those an earlier shard's module already declares, so the
+;;;            shards' lists concatenated in shard order are the merged runtime's routine order; each ~ token maps an
+;;;            (entry ...) alias of a routine whose record is in this shard to that routine. When every shard has one,
+;;;            a static compile shakes and orders the runtime from the tables alone, without the raw routine forms
+;;;   rest     one record per routine: NAME HDR [^DEPS] EVENT* [%LBL]* [!LBLOFF]* DATA* CODE*; a line starting with * is
+;;;            the routine's variant for modules that compile at -O2 (the x86-64 backend's -O2 GC-slot pass rewrites some
 ;;;            frames), present only when that emission differs
 ;;;     NAME     dictionary index of the routine name
 ;;;     HDR      A (the layout needs a 16-byte aligned entry) or U (any entry), then the routine's final label-id
@@ -79886,19 +79976,26 @@
 ;; Return how many shards a record start can address, so adding one past the limit fails closed instead of aliasing.
 (def xa-air-m4b-tmpl-max-shards () 16)
 
-;; Parse one shard table into its #(text labels pieces) sub-index and add its records to the shared name maps.
-;; Returns (sub o1 o2); an empty shard (a stubbed or routine-free table) contributes no records.
+;; Return the offset of the optional link line at line offset i (its first byte is =), or -1 when records start there.
+(def xa-air-m4b-tmpl-link-at (s i n)
+  (if (and (fx< i n) (fx= (char-code-at s i) 61)) i -1))
+
+;; Parse one shard table into its #(text labels pieces link) sub-index, where link is the offset of its link line or -1,
+;; and add its records to the shared name maps. Returns (sub o1 o2); an empty shard (a stubbed or routine-free table)
+;; contributes no records.
 (def xa-air-m4b-tmpl-shard (lut text shard o1 o2)
   (let ((n (len text)))
     (if (fx= n 0)
-      (list (vec text (vec) (vec)) o1 o2)
+      (list (vec text (vec) (vec) -1) o1 o2)
       (let* ((e1 (string-find text "\n" 0))
              (e2 (if (fx< e1 0) -1 (string-find text "\n" (fx+ e1 1)))))
         (if (or (fx< e2 0) (not (fx= (char-code-at text (fx- n 1)) 10)))
           (xa-air-m4b-tmpl-corrupt)
-          (let* ((dict (xa-air-list-to-vec (xa-air-m4b-tmpl-words text 0 e1 nil)))
-                 (recs (xa-air-m4b-tmpl-records lut text (fx+ e2 1) n dict shard o1 o2)))
-            (list (vec text dict (xa-air-m4b-tmpl-pieces lut text (fx+ e1 1) e2 nil)) (car recs) (cdr recs))))))))
+          (let* ((lk (xa-air-m4b-tmpl-link-at text (fx+ e2 1) n))
+                 (r0 (if (fx< lk 0) (fx+ e2 1) (fx+ (string-find text "\n" lk) 1)))
+                 (dict (xa-air-list-to-vec (xa-air-m4b-tmpl-words text 0 e1 nil)))
+                 (recs (xa-air-m4b-tmpl-records lut text r0 n dict shard o1 o2)))
+            (list (vec text dict (xa-air-m4b-tmpl-pieces lut text (fx+ e1 1) e2 nil) lk) (car recs) (cdr recs))))))))
 
 ;; Parse the shard tables in order, numbering them exactly as the record starts encode them.
 (def xa-air-m4b-tmpl-index-loop (lut texts shard subs o1 o2)
@@ -80037,6 +80134,12 @@
     (fx+ (xa-air-m4b-tmpl-tok-end s i end) 1)
     i))
 
+;; Return the end of the token at i, its next space or newline byte (every table line ends with a newline), without
+;; scanning the rest of a long record line.
+(def xa-air-m4b-tmpl-tok-end-nl (s i)
+  (let ((c (char-code-at s i)))
+    (if (or (fx= c 32) (fx= c 10)) i (xa-air-m4b-tmpl-tok-end-nl s (fx+ i 1)))))
+
 ;; Prepend decoded dependencies to the link worklist; all tokens are compiler-generated label indices.
 (def xa-air-m4b-tmpl-push-deps (lut dict s i end wl)
   (cond
@@ -80049,17 +80152,88 @@
 ;; A missing record/prefix (live bootstrap or an older table) requires the raw-body scanner.
 (def xa-air-m4b-tmpl-deps (index name wl)
   (let ((start (if (null index) nil (xa-sb-get-val name (at index 3)))))
-    (if (null start)
-      nil
-      (let* ((sub (at (at index 0) (fxand start 15)))
-             (s (at sub 0))
-             (off (fxshr start 4))
-             (end (string-find s "\n" off))
-             (i (fx+ (xa-air-m4b-tmpl-tok-end s (fx+ off 3) end) 1)))
-        (if (and (fx< i end) (fx= (char-code-at s i) 94))
-          (cons t (xa-air-m4b-tmpl-push-deps (at index 4) (at sub 1) s (fx+ i 1)
-                    (xa-air-m4b-tmpl-tok-end s i end) wl))
-          nil)))))
+    (if (null start) nil (xa-air-m4b-tmpl-start-deps index start wl))))
+
+;; Prepend the dependency prefix of the record packed in `start` to wl, returning (t . wl1), or nil without a prefix.
+(def xa-air-m4b-tmpl-start-deps (index start wl)
+  (let* ((sub (at (at index 0) (fxand start 15)))
+         (s (at sub 0))
+         (h (xa-air-m4b-tmpl-tok-end-nl s (fx+ (fxshr start 4) 3))))
+    (if (and (fx= (char-code-at s h) 32) (fx= (char-code-at s (fx+ h 1)) 94))
+      (cons t (xa-air-m4b-tmpl-push-deps (at index 4) (at sub 1) s (fx+ h 2)
+                (xa-air-m4b-tmpl-tok-end-nl s (fx+ h 1)) wl))
+      nil)))
+
+;; Add the ~CANON ALIAS tokens of a link line, from the delimiter at i (a space, or the line's newline) on, to the
+;; alias -> routine map acc.
+(def xa-air-m4b-tmpl-link-aliases (lut dict s i acc)
+  (if (fx= (char-code-at s i) 10)
+    acc
+    (let ((j (xa-air-m4b-tmpl-tok-end-nl s (fx+ i 1))))
+      (if (and (fx= (fx- j i) 6) (fx= (char-code-at s (fx+ i 1)) 126))
+        (xa-air-m4b-tmpl-link-aliases lut dict s j
+          (xa-sb-put (at dict (xa-air-m4b-tmpl-idx lut s (fx+ i 4)))
+            (at dict (xa-air-m4b-tmpl-idx lut s (fx+ i 2))) acc))
+        (xa-air-m4b-tmpl-corrupt)))))
+
+;; Collect every shard's link line from shard k on: (merged-order routine names, reversed . alias map), or nil when a
+;; shard has none (a stubbed live-path or older table), so the caller falls back to the raw routine forms.
+(def xa-air-m4b-tmpl-link-info (index k names als)
+  (let ((subs (at index 0)))
+    (if (fx>= k (vec-len subs))
+      (cons names als)
+      (let* ((sub (at subs k))
+             (lk (if (fx> (vec-len sub) 3) (at sub 3) -1)))
+        (if (fx< lk 0)
+          nil
+          (let* ((s (at sub 0))
+                 (e (xa-air-m4b-tmpl-tok-end-nl s (fx+ lk 1))))
+            (xa-air-m4b-tmpl-link-info index (fx+ k 1)
+              (xa-air-m4b-tmpl-push-deps (at index 4) (at sub 1) s (fx+ lk 1) e names)
+              (xa-air-m4b-tmpl-link-aliases (at index 4) (at sub 1) s e als))))))))
+
+;; Prepend the routine names starting with rt_err_ (runtime error entry points every shaken runtime keeps) onto acc.
+(def xa-air-m4b-tmpl-err-roots (names acc)
+  (if (null names)
+    acc
+    (xa-air-m4b-tmpl-err-roots (cdr names) (if (string-eq-at (car names) 0 "rt_err_") (cons (car names) acc) acc))))
+
+;; Raw runtime reachability from template dependency prefixes alone, reaching the same set as
+;; xa-air-rt-raw-worklist-indexed: a name is a routine when the -O1 record map recs holds it, an alias in als stands for
+;; its routine, and an rt_clo_* label reaches its builtin's target. Returns the visited set (routine names plus the
+;; other labels they reference, for static-data liveness), or nil when a reached routine has no dependency prefix.
+(def xa-air-m4b-tmpl-reach (wl visited recs als bclo-tbl index)
+  (if (null wl)
+    visited
+    (let ((sym (car wl))
+          (rest (cdr wl)))
+      (if (or (not (stringp sym)) (xa-sb-has-p sym visited))
+        (xa-air-m4b-tmpl-reach rest visited recs als bclo-tbl index)
+        (let* ((start0 (xa-sb-get-val sym recs))
+               (canon (if (null start0) (xa-sb-get-val sym als) nil))
+               (key (if (null canon) sym canon))
+               (start (if (null canon) start0 (xa-sb-get-val canon recs))))
+          (cond
+            ((and (not (null canon)) (xa-sb-has-p key visited))
+             (xa-air-m4b-tmpl-reach rest visited recs als bclo-tbl index))
+            ((null start)
+             (let ((clo (if (string-eq-at key 0 "rt_clo_") (xa-sb-get-val key bclo-tbl) nil)))
+               (xa-air-m4b-tmpl-reach (if (null clo) rest (cons (car clo) rest)) (xa-sb-put key t visited)
+                 recs als bclo-tbl index)))
+            (t
+             (let ((deps (xa-air-m4b-tmpl-start-deps index start rest)))
+               (if (null deps)
+                 nil
+                 (xa-air-m4b-tmpl-reach (cdr deps) (xa-sb-put key t visited) recs als bclo-tbl index))))))))))
+
+;; Keep the reached routines of the reversed merged-order name list in forward merged order. Returns nil when a reached
+;; routine has no -O1 record, so it would have to be lowered live from its raw form.
+(def xa-air-m4b-tmpl-kept (rnames visited recs acc)
+  (cond
+    ((null rnames) acc)
+    ((not (xa-sb-has-p (car rnames) visited)) (xa-air-m4b-tmpl-kept (cdr rnames) visited recs acc))
+    ((xa-sb-has-p (car rnames) recs) (xa-air-m4b-tmpl-kept (cdr rnames) visited recs (cons (car rnames) acc)))
+    (t nil)))
 
 ;; Append a record's code runs, pool pieces and deferred rel32 references at the chunk position, reading the labels
 ;; and pool of the record's own shard sub-index. Returns (pos . acc).
@@ -80173,8 +80347,9 @@
 ;; Templates for 117 of 117 core portable runtime routines (0 with an -O2 variant).
 ;; Returns the x86-64 template table for the core portable runtime routines (format in src/xa_air_rt_x64_tmpl.aln).
 (def xa-air-m4b-tmpl-text-core ()
-  "rt_write_all rt_write_cstr rt_write_raw_cstr rt_bt_scan_tbl rt_bt_scan_any rt_print_backtrace rt_d_bt_hdr rt_d_bt_at rt_d_nl xa_exports_table xa_init_program xstr_28 xstr_29 xstr_30 rt_fatal_nl xstr_7 rt_type_name rt_d_type_int rt_d_type_pair rt_d_type_str rt_d_type_sym rt_d_type_fn rt_d_type_vec rt_d_type_f32v rt_d_type_i64v rt_d_type_map rt_d_type_i32v rt_d_type_slice rt_d_type_f64 rt_d_type_u8v rt_d_type_f64v rt_d_type_pid rt_d_type_struct rt_d_type_obj rt_d_type_nil xstr_38 xstr_39 xstr_40 xstr_41 xstr_42 xstr_43 xstr_44 xstr_45 xstr_46 xstr_47 xstr_48 xstr_49 xstr_50 xstr_51 xstr_52 xstr_53 xstr_54 xstr_55 rt_err_pair rt_d_msg_pair rt_fatal_str xstr_2 rt_err_pair_val rt_err_not_num rt_d_msg_not_num rt_err_not_str rt_d_msg_not_str rt_err_not_vec rt_d_msg_not_vec rt_div_zero rt_d_msg_div_zero rt_prim_oob rt_d_msg_oob rt_prim_oob_val rt_err_str_big rt_d_msg_str_big rt_err_str_big_val rt_err_arity rt_d_msg_arity rt_err_notfn rt_d_msg_notfn rt_gc_oom rt_d_msg_gc_oom rt_err_user rt_d_msg_user rt_err_type rt_d_msg_type rt_err_type_val rt_err_not_str_val rt_err_i64raw_ovf rt_d_msg_i64raw_ovf rt_err_i64_msg rt_d_msg_i64ovf rt_d_msg_i64ty_int rt_d_msg_i64ty_pair rt_d_msg_i64ty_str rt_d_msg_i64ty_sym rt_d_msg_i64ty_fn rt_d_msg_i64ty_vec rt_d_msg_i64ty_f32v rt_d_msg_i64ty_i64v rt_d_msg_i64ty_map rt_d_msg_i64ty_i32v rt_d_msg_i64ty_slice rt_d_msg_i64ty_f64 rt_d_msg_i64ty_u8v rt_d_msg_i64ty_f64v rt_d_msg_i64ty_pid rt_d_msg_i64ty_struct rt_d_msg_i64ty_obj rt_d_msg_i64ty_nil xstr_56 xstr_57 rt_err_i64_val rt_sb_cap_err rt_d_msg_sb_cap rt_sb_charge rt_sandbox_fuel_err rt_err_catch_depth rt_d_msg_catch_depth rt_err_expects rt_str_append2 rt_sb_stack_err rt_clo_name_in_table rt_clo_name rt_str_alloc xstr_21 rt_err_arity_clo rt_d_ar_pfx rt_d_ar_expects rt_b_number_to_string rt_d_ar_arg rt_d_ar_s rt_d_ar_got xstr_5 xstr_6 xstr_8 xstr_9 xstr_10 rt_err_len_type rt_d_ef_len rt_alloc rt_alloc_slow rt_gc_copy rt_gc_scan_range rt_gc_sweep_syms rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_numberp rt_val_t rt_b_null rt_b_not rt_b_pairp rt_b_symbolp rt_b_stringp rt_b_functionp rt_b_vecp rt_b_eq rt_variadic_arg rt_variadic_f64p rt_b_add rt_variadic_add rt_d_ef_f64 rt_add2 xstr_17 rt_b_mul rt_variadic_mul rt_mul2 rt_b_sub rt_sub2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_cons_slow rt_b_cons rt_b_car rt_b_cdr rt_length_slow rt_nth_slow rt_b_elt rt_b_string_ref rt_b_vec_ref rt_b_nth rt_reverse_slow rt_reverse_onto rt_sandbox_tick rt_b_list rt_variadic_list rt_variadic_append rt_d_msg_append_arg rt_rem_slot rt_core_eq_self_kind rt_core_nan_cand rt_core_has_nan rt_equal_slow rt_equal_bool rt_b_equal rt_str_alloc_slow rt_d_empty rt_val_empty_str rt_str_alloc_any rt_b_string_length rt_str_fill2 rt_str_fill_at rt_str_append2_slow rt_str_append_fill rt_variadic_string_append rt_d_efs_sapp xstr_31 rt_str_join_fill0 rt_str_join_fill rt_string_join_slow rt_str_fill_long rt_substring_slow rt_string_downcase_slow rt_b_string_downcase rt_b_char_code rt_b_symbol_to_string rt_d_nil rt_d_t rt_vec_slow rt_b_vec rt_f64_box rt_f64_box_slow rt_vec_ref_raw rt_i64_to_val rt_try_unbox_i64 rt_vec_set_raw rt_quote_str rt_print_fd rt_d_sp rt_b_format_sexp xstr_12 xstr_13 rt_b_print rt_b_print_err rt_prof_write_u64 rt_prof_write_cstr_raw rt_prof_utf8_len rt_prof_write_u00xx rt_prof_write_json_cstr rt_d_profj_ufffd rt_d_profj_esc_q rt_d_profj_esc_bs xstr_35 xstr_36 xstr_37 rt_print_profile rt_d_prof_hdr rt_d_profj_hdr rt_d_profj_end rt_d_prof_at rt_d_prof_calls rt_d_prof_cyc rt_d_profj_comma rt_d_profj_fn rt_d_profj_calls rt_d_profj_cyc rt_d_profj_rbrace xa_prof_table xstr_32 xstr_33 rt_cli_env_prefix_eq1 rt_cli_env_telemetry rt_d_env_gcstats rt_d_env_profjson rt_cli_envp xstr_18
+  "rt_write_all rt_write_cstr rt_write_raw_cstr rt_bt_scan_tbl rt_bt_scan_any rt_print_backtrace rt_d_bt_hdr rt_d_bt_at rt_d_nl xa_exports_table xa_init_program xstr_28 xstr_29 xstr_30 rt_fatal_nl xstr_7 rt_type_name rt_d_type_int rt_d_type_pair rt_d_type_str rt_d_type_sym rt_d_type_fn rt_d_type_vec rt_d_type_f32v rt_d_type_i64v rt_d_type_map rt_d_type_i32v rt_d_type_slice rt_d_type_f64 rt_d_type_u8v rt_d_type_f64v rt_d_type_pid rt_d_type_struct rt_d_type_obj rt_d_type_nil xstr_38 xstr_39 xstr_40 xstr_41 xstr_42 xstr_43 xstr_44 xstr_45 xstr_46 xstr_47 xstr_48 xstr_49 xstr_50 xstr_51 xstr_52 xstr_53 xstr_54 xstr_55 rt_err_pair rt_d_msg_pair rt_fatal_str xstr_2 rt_err_pair_val rt_err_not_num rt_d_msg_not_num rt_err_not_str rt_d_msg_not_str rt_err_not_vec rt_d_msg_not_vec rt_div_zero rt_d_msg_div_zero rt_prim_oob rt_d_msg_oob rt_prim_oob_val rt_err_str_big rt_d_msg_str_big rt_err_str_big_val rt_err_arity rt_d_msg_arity rt_err_notfn rt_d_msg_notfn rt_gc_oom rt_d_msg_gc_oom rt_err_user rt_d_msg_user rt_err_type rt_d_msg_type rt_err_type_val rt_err_not_str_val rt_err_i64raw_ovf rt_d_msg_i64raw_ovf rt_err_i64_msg rt_d_msg_i64ovf rt_d_msg_i64ty_int rt_d_msg_i64ty_pair rt_d_msg_i64ty_str rt_d_msg_i64ty_sym rt_d_msg_i64ty_fn rt_d_msg_i64ty_vec rt_d_msg_i64ty_f32v rt_d_msg_i64ty_i64v rt_d_msg_i64ty_map rt_d_msg_i64ty_i32v rt_d_msg_i64ty_slice rt_d_msg_i64ty_f64 rt_d_msg_i64ty_u8v rt_d_msg_i64ty_f64v rt_d_msg_i64ty_pid rt_d_msg_i64ty_struct rt_d_msg_i64ty_obj rt_d_msg_i64ty_nil xstr_56 xstr_57 rt_err_i64_val rt_sb_cap_err rt_d_msg_sb_cap rt_sb_charge rt_sandbox_fuel_err rt_err_catch_depth rt_d_msg_catch_depth rt_err_expects rt_str_append2 rt_sb_stack_err rt_clo_name_in_table rt_clo_name rt_str_alloc xstr_21 rt_err_arity_clo rt_d_ar_pfx rt_d_ar_expects rt_b_number_to_string rt_d_ar_arg rt_d_ar_s rt_d_ar_got xstr_5 xstr_6 xstr_8 xstr_9 xstr_10 rt_err_len_type rt_d_ef_len rt_alloc rt_alloc_slow rt_gc_copy rt_gc_scan_range rt_gc_sweep_syms rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_numberp rt_val_t rt_b_null rt_b_not rt_b_pairp rt_b_symbolp rt_b_stringp rt_b_functionp rt_b_vecp rt_b_eq rt_variadic_arg rt_variadic_f64p rt_b_add rt_variadic_add rt_d_ef_f64 rt_add2 xstr_17 rt_b_mul rt_variadic_mul rt_mul2 rt_b_sub rt_sub2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_cons_slow rt_b_cons rt_b_car rt_b_cdr rt_length_slow rt_nth_slow rt_b_elt rt_b_string_ref rt_b_vec_ref rt_b_nth rt_reverse_slow rt_reverse_onto rt_sandbox_tick rt_b_list rt_variadic_list rt_variadic_append rt_d_msg_append_arg rt_rem_slot rt_core_eq_self_kind rt_core_nan_cand rt_core_has_nan rt_equal_slow rt_equal_bool rt_b_equal rt_str_alloc_slow rt_d_empty rt_val_empty_str rt_str_alloc_any rt_b_string_length rt_str_fill2 rt_str_fill_at rt_str_append2_slow rt_str_append_fill rt_variadic_string_append rt_d_efs_sapp xstr_31 rt_str_join_fill0 rt_str_join_fill rt_string_join_slow rt_str_fill_long rt_substring_slow rt_string_downcase_slow rt_b_string_downcase rt_b_char_code rt_b_symbol_to_string rt_d_nil rt_d_t rt_vec_slow rt_b_vec rt_f64_box rt_f64_box_slow rt_vec_ref_raw rt_i64_to_val rt_try_unbox_i64 rt_vec_set_raw rt_quote_str rt_print_fd rt_d_sp rt_b_format_sexp xstr_12 xstr_13 rt_b_print rt_b_print_err rt_prof_write_u64 rt_prof_write_cstr_raw rt_prof_utf8_len rt_prof_write_u00xx rt_prof_write_json_cstr rt_d_profj_ufffd rt_d_profj_esc_q rt_d_profj_esc_bs xstr_35 xstr_36 xstr_37 rt_print_profile rt_d_prof_hdr rt_d_profj_hdr rt_d_profj_end rt_d_prof_at rt_d_prof_calls rt_d_prof_cyc rt_d_profj_comma rt_d_profj_fn rt_d_profj_calls rt_d_profj_cyc rt_d_profj_rbrace xa_prof_table xstr_32 xstr_33 rt_cli_env_prefix_eq1 rt_cli_env_telemetry rt_d_env_gcstats rt_d_env_profjson rt_cli_envp xstr_18 rt_arena_unwind_to rt_val_to_i64 rt_val_to_raw_i64 rt_gc_scan_obj rt_gc_run rt_gc_grow_for rt_div2 rt_mod2 rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_length rt_b_reverse rt_b_append rt_b_char_code_at rt_b_string_append rt_b_string_join rt_b_substring rt_b_string_to_symbol rt_intern_buf rt_b_sym rt_b_str rt_b_string_to_number rt_b_int rt_b_vec_len rt_b_vec_set rt_b_len rt_b_at rt_b_put rt_b_error rt_b_sys_time_ns
 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM 4eAAAAQZIdMBlAOAAAAAAAAADD AAAAAg0xFhM I14dC8rAAAAAoD INI+D8Ah2HAAAg0g4TwDEOdAAAASDifB0lBSNWA INIwCUGSHTQJgDAAAAAAAAww It4R7jUggjPAAAASDiPaPQohBAAAINI+Y9AhjFAAAgUg4jIAAAwDE2TAAAA IFI+oCAAA8AhXEAAAgUg4jLAAAwDEGPAAAA IFI+IDAAA8AhLDAAAgUg4jNAAAwDEWKAAAA IFI+4DAAA8Ah/BAAAg0g4jDdgh0g4jEdBh0g4jHdigUg4jJAAAAdZgUjFA IN4xCkO VhUilrGAINI7IgO lx0icUC+BAAAMlD3PYI Il43IloxoD INoxCgUiHjO Il4xItYXwjUis3V6 xAcZIdMBlAOAAAAAAAAADD lh0xEUC4AAAAAAAAAMM Jl4xIl43ItYdIrbAAAAAoD IVIw0JBSL2H2oD ItYTAj0gBHQSJaMSJ2EwItYRAz0idBNT5gNfJzUiwXGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD CAAAAg0iFBMTL2F0MlD2P0InAAAAIl43ItYdIj0iVBM6 IVIw0hCTJePTJ6P6 ItYTAj0gBHQSJaMSJ2EwIlIyMtYXQzUOYznurTFSNWA 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w VhUilrmATFkV I1IeCwUi2jO 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM INI7IgUi7nUi2jO IVIw09DTJeP6 IVIw1JDSNWA Il43Mlo9ItYXwz0i1hOSJyeXpD IN4/HQ3HI14R/j6B0VQ6 4KAAAAQZIdMBlAOAAAAAAAAADD 4GAAAAQZIdMBlAOAAAAAAAAADD xAcZIdMBlAOAAAAAAAAAIlI7dNM IlI2lh0xEUC4AAAAAAAAAg0idBPSJyeXDD lh0xEUC4AAAAAAAAAg0idBPSJyeXDD 4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w xAcMSH0uCAAAAUGTJyRJYDAAAwUjcRCClxUicUC4AAAADD 4SAAAAQZIdMBlAOAAAAAAAAADD 4OAAAAQZIdMBlAOAAAAAAAAADD INoxCg0i9BP6 ItYdI/rAAAAAoD ItYdA/rAAAAAoD ItYd4+rAAAAAoD
+=AABACADAEAFAOA3AQA1A5A6A8A+AABCBEBFBHBIBKBMB1BOBQBSBTBUBWBsBtBwBvBxB8CKELEMEfDzB2B3B6BGCICJCKCLCNEMCOEPEhCnClCQERESETEUEVEWEXEYEZEaEbEcEdEeEfEgENCOCPCQCRCSCUCWCXCYCZCaCbCcCdCeCfCjCkCmCoCpCqCrCsCtCuChEvC0CwCxC1C2CiE4C5CjE6C9C+C/CBDADCDDD4BGDHDkE0BIDKDlELDMDmEPDQDRDnESDJDTDUDVDyCWDXDoEpEqErE9BsEtEaDbDuEcDdDzCeDgDhDvEwExEyEiDlDjDoDpDzE0EqDrDsDtDuD1DEEFE ~UCVC
 AA A11 ^ !AA0 VhUilrGAINI7ogUidBPTJWH6MlYfgjUi7jUi1hdSJedRxY/638wHACAAAAwDfAEAItYdYzUA2zUi6zUKyjUifjbAAAAAPUASDiP/09ASFCsfPkUAG3UO+zn1rXQT54PfPj7BAAAAlh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w
 BA U2 ^AA !BA0 VhUilrGAINI7Ig0guLASLaFCINoxQgO @AA #AA
 CA A5 ^AA !CA0 VhUilrGAINI7IEDwrbAkQi0gAHASPYLDGgUhJXn8IlowoD @AA #AA
@@ -80309,6 +80484,7 @@ FE U19 ^GEEEHEIE $17:BxUSF50XHN0XTRVQUNVP $18:BxUSF50XQJ1TGlETF9lST9kT9A !FE0 Vh
 (def xa-air-m4b-tmpl-text-num ()
   "rt_val_to_i64 rt_val_to_i64_checked rt_val_to_raw_i64 rt_i64_to_val rt_alloc_big rt_u64_to_val rt_add2 rt_w1n_add_slow rt_sub2 rt_w1n_sub_slow rt_mul2 rt_w1n_mul_slow rt_div2 rt_divmod_big rt_div_zero rt_w1n_div_big_fixnum rt_mod2 rt_w1n_mod_big_fixnum rt_b_lt rt_cmp rt_val_t rt_b_gt rt_b_le rt_cmp_i rt_b_ge rt_b_num_eq rt_b_fx_add rt_err_not_num rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_number_to_string rt_d_byte_strs rt_w1n_fmt_u64 rt_w1n_fmt_big rt_w1n_fmt_bad xbx_dr_ xbx_dr_8 rt_b_string_to_number rt_err_not_str rt_w1n_s2n_ws_fuel rt_w1n_s2n_big rt_w1n_sb_charge rt_d_ryu_pow10_u64 rt_neg rt_w1n_parse_fixnum_fast xbx_dr_61 rt_sb_stack_err rt_b_int rt_b_f64_to_int rt_d_ef_int rt_err_expects xstr_12 rt_b_f64_add rt_w1n_f64_add_slow rt_f64_box rt_f64_unbox rt_b_f64_sub rt_w1n_f64_sub_slow rt_b_f64_mul rt_w1n_f64_mul_slow rt_b_f64_div rt_w1n_f64_div_slow rt_b_f64_lt rt_w1n_f64_lt_slow rt_b_f64_gt rt_w1n_f64_gt_slow rt_b_f64_eq rt_w1n_f64_eq_slow rt_w1n_scan_dec_exp rt_ryu_format rt_ryu rt_d_w1n_ryu_hot_inv rt_d_w1n_p5div rt_d_w1n_ryu_hot_pos rt_w1n_ryu_shorten xbx_dr_36 xbx_dr_37 xbx_dr_38 rt_ryu_ent_mv xbx_dr_35 rt_ryu_emit_digits xbx_dr_56 rt_err_f64_int rt_d_msg_f64_int rt_fatal_str xstr_2 rt_w1n_fatal_sb_mem rt_d_w1n_sb_mem rt_w1n_ws_prefix rt_sandbox_fuel_err rt_w1n_alloc_big_slow rt_alloc rt_prim_oob rt_w1n_alloc_big_raw rt_w1n_alloc_big_raw_slow rt_big_norm rt_to_big rt_val_to_i64_overflow rt_err_i64raw_ovf rt_big_cmp_abs rt_big_add_abs rt_big_sub_abs rt_f64_both rt_w1n_add_gen rt_w1n_sub_gen rt_w1n_add_big_signed rt_w1n_mul_gen rt_w1n_mul_fix rt_w1n_mul_big_fix rt_w1n_mul_big_small rt_w1n_mul_big64 rt_w1n_big_u64 rt_w1n_signed_u64 rt_str_alloc rt_w1n_cmp_slow rt_b_fx_sub_v rt_err_arity rt_w1n_fmt_u64_d8 rt_w1n_fmt_u64_long rt_d_digits100 xstr_19 rt_w1n_fmt_short_slow xstr_22 xstr_23 rt_d_zero_str rt_w1n_fmt_big_stack rt_w1n_fmt_big_digits xstr_36 xstr_9 xstr_55 rt_cstr_to_num xbx_dr_17 rt_w1n_f64_unbox_slow xq_48 rt_b_f64p rt_b_f64_sqrt rt_f64_pow10 rt_d_f64_pow10 xbx_dr_13 rt_b_f64 rt_f64_parse_str rt_w1n_ryu_ent_cold xbx_dr_7 rt_d_ryu_csp rt_d_ryu_bsp rt_d_ryu_cinv rt_d_ryu_binv rt_d_ryu_p5 xbx_dr_12 xbx_dr_14 xbx_dr_15 xbx_dr_16 rt_w1n_ryu_shorten_long rt_ryu_shorten_slow rt_f64_to_str_raw rt_w1n_f64_str_special rt_w1n_f64_str_slow rt_d_neg_zero rt_d_pos_zero rt_d_neg_inf rt_d_inf rt_d_nan xstr_13 xstr_14 xstr_15 xstr_16 rt_b_f64_to_str rt_w1n_f64_str_big rt_el_core xbx_dr_28 xbx_dr_31 rt_el_scan rt_big_bitlen rt_big_shl rt_big_pow rt_f64_ldexp xq_14 xq_15 rt_f64_parse_exact rt_f64_parse_fast_raw rt_w1n_f64_parse_general xbx_dr_123 xbx_dr_124 xbx_dr_156 xbx_dr_157 rt_vref_f64s rt_err_type rt_vref_i64s
 I1IS6j0gBjBSLWF8INm0JGBSLWF8IFs6gg0YSnYUEUGSHTQJgDAAAAAAAAASJyeXDD IlI7dlO lh0xEUC4AAAAAAAAAMM VhUilrGAINI7IgO lh0xEUC4AAAAAAAAAgUis31w 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM lx0icUC+BAAAMlD3PYI VhUilrmATFkV Il4zItYXwz0i1hOSJyeXpD 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD IlI+lh0xEUC4AAAAAAAAAMM AZ/xHQ3KI14R7j6B1tBSLe0+IFI44DAAAgUg4jNAAAQdHI/DQc0ArTRRxsd6 IlI+IFM+DIPSPoCwAZvxHQ3KI1oR7j6B1tBSLa0+IFI44DAAAgUg4jNAAAQdHI/DQ40ArHRRxsd6 VhUilrWATh0gsDFSJOP6 y/QEFhOSJ+N6 lh0xEUC4AAAAAAAAAg0idBPSJyeXDD xAcZIdMBlAOAAAAAAAAADD IlIyIdP2lh0xEUC4AAAAAAAAAMM MlowItYXwz0i1hOTL2H4IlI7dlO 4eAAAAQZIdMBlAOAAAAAAAAADD IlI+IdP2IFM4DUGSHTQJgDAAAAAAAAww xAcZIdMBlAOAAAAAAAAAIlI7dNM IdMw/////XGSHTQJgDAAAAAAAAww 4GAAAAQZIdMBlAOAAAAAAAAADD Il4wMl49oD Il43Mlo9ItYXwz0i1hOSJyeXpD VhUilr2ATFkV Il43Mlo9ItYXwz0i1hOTL2H4IlI7dlO Il4xItYXwz0i1hOTL2H4IlI7dlO lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM xAcZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD IFc6DMPSli0gifAdFgUiRPPplh0xEUC4AAAAAAAAAgUis31w INIwCUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w MtYXo3UADbWQJOA IdMw/////XGSHTQJgDAAAAAAAAASJyeXDD INIwCUGSHTQJgDAAAAAAAAww xAcMSH0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASJyeXDD MtYXg3UhbXHDIhLAAAAAAAA8/t+FIhLAAAAAAAA8/l0uAAAAAAAAAAITxgtuBAAAAE0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASJyeXDD
+=7A8A/AABBBCBDBEBFBGBHBIBJBKBzALBMBNBXBZBdBfBuAwAEAhBkBlBmBnBFAoBBAqBrBsByAtBHAuBJAvBwBLAxByBzB0B1B2B3BNAPARATA5BXA6BpA8BnAAC9BoAECFCJCvA+ALCNCOC3APCSCVBUCRBfCgChCiCjCtCuCvCyCzC0C1C2C5C6C7CTCADCD
 AA U2 ^BA !AA0 xYf6 @BA
 CA U2 ^BA !CA0 +GAAAAQ6 @BA
 DA U7 ^EAFA !DA0 VhUilrGAINI7Ik0uAAAAAAAAAAPT58NfPk0u//////////AT58tfkl0u//////////AT589fMlUi7n09bzUidB/vCAAAAg0xG/////P6 @EA #AA #BA @FA IF85DgUi4XGSHTQJgDAAAAAAAAASJyeXDD
@@ -80447,8 +80623,9 @@ CD U16 ^bABDjBDA !CD0 VhUilrGAINI7IAk9GfwDFaMAAAASNe0+oewDF6JAAAASLe0+IlYwIFY44D
 ;; Templates for 395 of 395 data portable runtime routines (0 with an -O2 variant).
 ;; Returns the x86-64 template table for the data portable runtime routines (format in src/xa_air_rt_x64_tmpl.aln).
 (def xa-air-m4b-tmpl-text-data ()
-  "rt_b_length rt_w1d_length_sb rt_b_nth rt_w1d_err_not_num_val rt_w1d_nth_sb rt_b_reverse rt_reverse_onto rt_b_append rt_variadic_append rt_equal_bool rt_w1d_equal_slow rt_w1d_eq_bytes_raw rt_b_char_code_at rt_w1d_err_not_str_val rt_prim_oob_val rt_str_append2 rt_w1d_str_append2_sb rt_err_str_big_val rt_w1d_str_append2_slow rt_w1d_str_append2_copy_long rt_w1d_str_append2_fill rt_b_string_append rt_d_efs_sapp rt_w1d_err_expects_val rt_d_empty rt_variadic_string_append rt_w1d_str_append_copy_long rt_w1d_str_append_fill xstr_32 rt_val_empty_str rt_b_string_join rt_w1d_string_join_sb rt_w1d_join_nosep rt_w1d_join_sep1 rt_w1d_join_sepN rt_b_substring rt_w1d_substring_sb rt_w1d_substring_clamp rt_d_byte_strs rt_w1d_substring_alloc xbx_dr_ xbx_dr_17 rt_b_string_ref xbx_dr_14 rt_b_sym rt_b_string_to_symbol rt_b_slice_to_symbol rt_d_ef_sym xstr_11 rt_b_str rt_b_number_to_string rt_b_symbol_to_string rt_b_slice_to_string rt_b_f64_to_str rt_b_format_sexp rt_b_vec_len rt_b_vec_ref rt_d_ef_vref rt_vec_ref_raw xstr_20 rt_b_vec_set rt_d_ef_vset rt_vec_set_raw rt_w1d_vec_set_slow xstr_24 rt_b_len rt_b_string_length rt_w1d_err_len_type_val rt_b_at rt_w1d_raws_at rt_b_slice_ref rt_b_i64_vec_ref rt_b_f64_vec_ref rt_b_f32_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_ref rt_d_ef_at xstr_28 rt_b_put rt_w1d_map_put_unchecked rt_b_i64_vec_set rt_b_f64_vec_set rt_b_f32_vec_set rt_b_i32_vec_set rt_b_u8_vec_set rt_d_ef_put xstr_21 rt_w1d_fmt_inner rt_w1d_fmt_list rt_sb_stack_err rt_w1d_eq_bytes rt_w1d_sb_charge rt_w1d_eq_rec_top rt_w1d_eq_rec rt_w1d_eq_cross_struct rt_err_depth rt_w1d_eq_ieee_obj rt_w1d_eq_self_kind rt_w1d_key_eq_rem rt_w1d_key_eq rt_w1d_nan_cand rt_w1d_sb_try_charge rt_w1d_has_nan_mmap rt_w1d_has_nan_v_grow rt_w1d_has_nan_s_grow rt_w1d_has_nan rt_sandbox_fuel_err rt_sandbox_mem_err rt_gc_oom rt_w1d_hnode_subset_sb rt_w1d_hnode_subset rt_w1d_i64_to_val rt_f64_box rt_w1d_idx_bounds rt_w1d_str_copy_finish rt_w1d_substring_slow rt_str_alloc_any xbx_dr_27 rt_w1d_str_copy_med rt_str_alloc rt_w1d_string_join_slow rt_err_not_str rt_err_pair rt_w1d_join_copy_long rt_w1d_join_fill_nosep rt_err_pair_val rt_w1d_join_fill_sep1 xbx_dr_30 xbx_dr_31 rt_w1d_join_fill_sepN rt_alloc rt_sb_charge rt_w1d_big_to_str rt_div_zero rt_w1d_quote_bytes rt_w1d_fmt_sym rt_d_fmt_bar rt_d_lut_delim xbx_dr_111 xstr_112 rt_w1d_fmt_tag_len rt_d_fmt_gt rt_w1d_u64_to_str xstr_2 rt_w1d_join_rev_chunks rt_b_cons rt_d_fmt_squote rt_d_lparen rt_d_rparen rt_d_dot rt_d_sp xstr_40 xstr_41 xstr_42 xstr_43 xstr_44 rt_d_nil rt_d_t rt_d_clo_str rt_d_fmt_map_pfx rt_d_fmt_i64v_pfx rt_d_fmt_f64v_pfx rt_d_fmt_f32v_pfx rt_d_fmt_i32v_pfx rt_d_fmt_u8v_pfx rt_d_fmt_fut rt_d_fmt_pid_pfx rt_d_fmt_dotch rt_d_vec_open rt_d_obj_str rt_val_t xstr_64 xstr_65 xstr_67 xstr_68 xstr_70 xstr_71 xstr_72 xstr_73 xstr_74 xstr_75 xstr_76 xstr_77 xstr_78 xstr_79 xstr_80 xstr_82 xstr_81 rt_w1d_sha256_block_scalar rt_d_sha_k64 xbx_dr_8 rt_w1d_sha256_block rt_has_sha_ni rt_sha256_blocks_shani rt_w1d_sha_init rt_d_sha_h0 xbx_dr_2 rt_w1d_sha_update rt_w1d_sha_final rt_sha256_raw xbx_dr_32 rt_b_sha256 rt_hmac_sha256_raw rt_d_hmac_consts xbx_dr_71 xbx_dr_72 xbx_dr_73 xbx_dr_74 xbx_dr_75 rt_b_hmac_sha256 rt_w1d_bytes_byte_slow rt_w1d_val_to_low_u64 xbx_dr_5 rt_b_bytes_byte xbx_dr_4 rt_w1d_bytes_u32_slow rt_b_bytes_u32 rt_w1d_bytes_u64_slow rt_b_bytes_u64 rt_b_bytes_concat rt_b_bytes_u32_at rt_b_bytes_u64_at rt_w1d_alloc_big2 rt_b_bytes_i64_at rt_w1d_bytes_patch_u32_slow rt_w1d_bytes_patch_copy_long rt_w1d_bytes_patch_fill rt_b_bytes_patch_u32 rt_w1d_find_byte_words rt_has_avx2_fma rt_w1x_find_byte_avx rt_w1x_find_byte_sse rt_w1d_find_byte_short rt_b_bytes_find_byte rt_w1d_bytes_find_byte_full rt_b_bytes_skip_ws rt_w1d_bytes_skip_ws_full rt_w1d_skip_ws_rest rt_d_lut_ws rt_w1x_skip_ws_avx rt_d_simd_ws xbx_dr_46 rt_b_bytes_scan_atom rt_w1d_bytes_scan_atom_full rt_w1d_scan_atom_rest rt_w1x_scan_atom_avx xbx_dr_23 xbx_dr_24 rt_prim_oob xbx_dr_52 xbx_dr_43 rt_b_bytes_write_file rt_err_nul rt_err_io rt_w1s_stat_fd rt_sb_chk_cap rt_w1x_f64_add_avx rt_w1x_f64_add_sse rt_w1x_f64_mul_avx rt_w1x_f64_mul_sse rt_w1x_f64_scale_avx rt_w1x_f64_scale_sse rt_w1x_f32_add_avx rt_w1x_f32_add_sse rt_w1x_f32_scale_avx rt_w1x_f32_scale_sse rt_w1x_i32_add_avx rt_w1x_i32_add_sse rt_w1x_f64_sum_avx rt_w1x_f64_sum_sse rt_w1x_f64_dot_avx rt_w1x_f64_dot_sse rt_w1x_f64_axpy_avx rt_w1x_f64_axpy_sse rt_w1x_f32_sum_avx xq_14 rt_w1x_f32_dot_avx rt_w1x_i32_sum_avx rt_w1x_eq_bytes rt_d_simd_hmask xbx_dr_19 xbx_dr_28 xbx_dr_12 xbx_dr_15 rt_d_simd_delim rt_w1d_find_byte_raw rt_b_i64_vecp rt_b_i64_vec_len rt_w1d_err_not_i64v_val rt_w1d_i64_vec_make_slow rt_w1d_val_to_i64 rt_b_i64_vec_make rt_w1d_err_vsz_val rt_b_i64_vec_from_list rt_w1d_i64_vec_set_slow rt_w1d_fbip_i64_vec_set_slow rt_fbip_i64_vec_set rt_w1d_i64_sum_lanes rt_b_i64_vec_sum rt_err_not_i64v rt_w1d_i128_to_val rt_b_f64_vecp rt_b_f64_vec_len rt_w1d_err_not_f64v_val rt_b_f64_vec_from_list rt_w1d_val_to_f64 rt_w1d_f64_vec_set_slow rt_w1d_fbip_f64_vec_set_slow rt_fbip_f64_vec_set rt_w1d_f64_sum_chunk rt_w1d_f64_dot_chunk rt_b_f64_vec_sum rt_err_not_f64v rt_w1d_f64_add_lanes rt_b_f64_vec_add rt_w1d_f64_mul_lanes rt_b_f64_vec_mul rt_w1d_f64_scale_lanes rt_b_f64_vec_scale rt_w1d_scalar_f64 rt_b_f64_vec_dot rt_w1d_f64_axpy_lanes rt_b_f64_vec_axpy rt_fbip_f64_vec_axpy rt_w1d_in_nursery rt_b_f32_vecp rt_b_f32_vec_len rt_w1d_err_not_f32v_val rt_w1d_f32_vec_make_slow rt_w1d_val_to_f32_bits rt_b_f32_vec_make rt_b_f32_vec_from_list rt_w1d_f32_vec_set_slow rt_w1d_fbip_f32_vec_set_slow rt_fbip_f32_vec_set rt_w1d_f32_sum4_lanes rt_w1d_f32_dot4_lanes rt_w1d_f32_red_tiled rt_w1d_f32_red_chunk xq_16 xq_17 rt_b_f32_vec_sum rt_err_not_f32v rt_w1d_f32_add_lanes rt_b_f32_vec_add rt_err_f32add_len rt_w1d_f32_scale_lanes rt_b_f32_vec_scale rt_b_f32_vec_dot rt_b_i32_vecp rt_b_i32_vec_len rt_w1d_err_not_i32v_val rt_w1d_i32_vec_make_slow rt_w1d_val_to_i32 rt_b_i32_vec_make rt_w1d_err_i32_rng_val rt_b_i32_vec_from_list rt_w1d_i32_vec_set_slow rt_fbip_i32_vec_set rt_w1d_i32_sum_lanes rt_b_i32_vec_sum rt_err_not_i32v rt_w1d_i32_add_lanes rt_b_i32_vec_add rt_err_i32add_len rt_w1d_i32_dot_lanes rt_b_i32_vec_dot rt_b_u8_vecp rt_b_u8_vec_len rt_w1d_err_not_u8v_val rt_w1d_u8_vec_make_slow rt_w1d_val_to_u8 rt_b_u8_vec_make rt_w1d_err_u8_rng_val rt_b_u8_vec_from_list rt_w1d_u8_vec_set_slow rt_fbip_u8_vec_set rt_w1d_u8_sum_lanes rt_b_u8_vec_sum rt_err_not_u8v rt_b_u8_vec_find rt_w1d_u8_vec_find_full rt_slice_chk rt_w1d_slice_alloc_slow rt_b_slice rt_b_slicep rt_b_slice_len rt_w1d_err_not_slice_val rt_b_slice_eq rt_w1d_slice_eq_full rt_w1d_eq_bytes_val rt_err_not_slice rt_w1d_slice_to_symbol_long rt_intern_buf_ptr rt_str_range_eq rt_str_range_to_str rt_w1d_str_range_to_sym_long rt_b_string_eq_at rt_w1d_string_eq_at_full rt_err_not_num rt_w1d_string_find_sb rt_w1d_sfind_tail rt_w1d_sfind_verify_resume rt_w1d_sfind_avx2 rt_w1d_sfind_sse2 rt_w1d_sfind_neon rt_w1d_sfind_swar rt_w1d_string_find_dispatch rt_b_string_find rt_w1d_hash_hnode rt_w1d_hash_take rt_w1d_hash_d rt_w1d_hash_bytes rt_hash_seed rt_w1d_mix_i64 rt_w1d_hash_cost rt_w1d_sb_fuel_chk rt_val_hash rt_w1d_map_alloc_slow rt_w1d_map_alloc rt_w1d_hnode_mk1_slow rt_w1d_hnode_mk1 rt_w1d_hnode_mk2_slow rt_w1d_hnode_mk2 rt_w1d_hnode_replace_slow rt_w1d_hnode_replace rt_w1d_hnode_replace_kv_slow rt_w1d_hnode_replace_kv rt_w1d_hnode_insert_slow rt_w1d_hnode_insert rt_w1d_hnode_insert_kv_slow rt_w1d_hnode_insert_kv rt_w1d_hnode_remove_slow rt_w1d_hnode_remove rt_w1d_hnode_merge2 rt_d_bit32 xbx_dr_9 rt_w1d_map_id_coll rt_w1d_map_str_leaf_slow rt_w1d_map_str_coll rt_w1d_map_find_slow_eq xbx_dr_48 rt_w1d_map_find_slow rt_w1d_map_str_leaf_get rt_w1d_map_str_leaf_has rt_w1d_map_str_leaf_pair rt_w1d_map_str_probe_h rt_w1d_map_str_long rt_w1d_map_get_str xbx_dr_49 rt_w1d_map_has_str rt_w1d_map_find_str xbx_dr_34 rt_w1d_map_find_pair xbx_dr_22 rt_w1d_map_find_pair_eq rt_b_make_map rt_d_empty_map_raw rt_b_mapp rt_b_map_len rt_w1d_err_not_map_val rt_b_map_get_raw xbx_dr_25 rt_b_map_has_raw rt_b_map_get rt_b_map_has rt_w1d_map_sym_find rt_b_map_get_sym_raw rt_b_map_has_sym_raw xbx_dr_37 rt_w1d_hnode_put xbx_dr_41 rt_w1d_map_put_root_ins rt_w1d_map_put_h rt_w1d_map_put_root_upd rt_w1d_map_put_child_slow rt_w1d_map_put_lvl2_upd rt_w1d_map_put_lvl2_ins rt_w1d_map_put_lvl2 rt_w1d_map_put_empty_slow rt_w1d_map_put_slow rt_w1d_map_put_str_lvl2 xbx_dr_51 rt_w1d_map_put_str_h xbx_dr_55 rt_w1d_map_put_str_long rt_w1d_map_put_str_mid rt_w1d_map_put_str rt_b_map_put rt_w1d_fbip_hnode_put xbx_dr_65 rt_w1d_fbip_map_put_h rt_w1d_fbip_map_put_slow rt_w1d_fbip_map_put_str_h rt_w1d_fbip_map_put_str_long rt_w1d_fbip_map_put_str_mid rt_w1d_fbip_map_put_str rt_fbip_map_put xbx_dr_35 rt_w1d_hnode_del xbx_dr_54 rt_w1d_map_del_h rt_w1d_map_del_slow rt_b_map_del xbx_dr_18 rt_w1d_key_rank rt_w1d_cmp_i64 rt_w1d_cmp_num rt_w1d_cmp_f64 rt_w1d_cmp_bytes rt_w1d_cmp_str rt_w1d_key_cmp_push rt_w1d_key_cmp_map_push rt_w1d_key_cache_new rt_w1d_key_store rt_w1d_key_cache_reindex rt_w1d_alloc_nil_vec rt_rem_slot rt_w1d_key_bucket rt_w1d_key_bucket_insert rt_w1d_key_cache_sync rt_w1d_key_cache_visit rt_w1d_key_prepare_push rt_w1d_key_prepare rt_w1d_sort_keys rt_w1d_map_keys_raw rt_w1d_key_cmp rt_w1d_key_cmp_atom rt_w1d_key_cmp_charge rt_w1d_hnode_keys rt_b_map_keys rt_err_not_map rt_b_map_new rt_d_msg_map_odd rt_fatal_str xstr_7 rt_b_map_from_pairs rt_w1d_hnode_merge_into rt_b_map_merge rt_w1d_slice_eq_range rt_map_get_str_range xbx_dr_36 rt_d_msg_not_map rt_d_msg_not_slice rt_d_msg_depth rt_err_i32_rng rt_d_msg_i32_rng rt_err_u8_rng rt_d_msg_u8_rng rt_err_vsz rt_d_ef_vsz1 rt_d_ef_vsz2 xstr_3 rt_err_not_f64 rt_d_ef_f64 rt_err_expects rt_d_ef_i64v rt_d_ef_f64v rt_d_ef_f32v rt_d_ef_i32v rt_d_ef_u8v rt_d_msg_f32add_len rt_d_msg_i32add_len rt_d_msg_nul rt_d_w1d_io rt_err_len_type rt_w1d_u64_to_val rt_try_unbox_i64 rt_w1d_big_to_f64 xq_11 xq_7 rt_w1d_f64_box
+  "rt_b_length rt_w1d_length_sb rt_b_nth rt_w1d_err_not_num_val rt_w1d_nth_sb rt_b_reverse rt_reverse_onto rt_b_append rt_variadic_append rt_equal_bool rt_w1d_equal_slow rt_w1d_eq_bytes_raw rt_b_char_code_at rt_w1d_err_not_str_val rt_prim_oob_val rt_str_append2 rt_w1d_str_append2_sb rt_err_str_big_val rt_w1d_str_append2_slow rt_w1d_str_append2_copy_long rt_w1d_str_append2_fill rt_b_string_append rt_d_efs_sapp rt_w1d_err_expects_val rt_d_empty rt_variadic_string_append rt_w1d_str_append_copy_long rt_w1d_str_append_fill xstr_32 rt_val_empty_str rt_b_string_join rt_w1d_string_join_sb rt_w1d_join_nosep rt_w1d_join_sep1 rt_w1d_join_sepN rt_b_substring rt_w1d_substring_sb rt_w1d_substring_clamp rt_d_byte_strs rt_w1d_substring_alloc xbx_dr_ xbx_dr_17 rt_b_string_ref xbx_dr_14 rt_b_sym rt_b_string_to_symbol rt_b_slice_to_symbol rt_d_ef_sym xstr_11 rt_b_str rt_b_number_to_string rt_b_symbol_to_string rt_b_slice_to_string rt_b_f64_to_str rt_b_format_sexp rt_b_vec_len rt_b_vec_ref rt_d_ef_vref rt_vec_ref_raw xstr_20 rt_b_vec_set rt_d_ef_vset rt_vec_set_raw rt_w1d_vec_set_slow xstr_24 rt_b_len rt_b_string_length rt_w1d_err_len_type_val rt_b_at rt_w1d_raws_at rt_b_slice_ref rt_b_i64_vec_ref rt_b_f64_vec_ref rt_b_f32_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_ref rt_d_ef_at xstr_28 rt_b_put rt_w1d_map_put_unchecked rt_b_i64_vec_set rt_b_f64_vec_set rt_b_f32_vec_set rt_b_i32_vec_set rt_b_u8_vec_set rt_d_ef_put xstr_21 rt_w1d_fmt_inner rt_w1d_fmt_list rt_sb_stack_err rt_w1d_eq_bytes rt_w1d_sb_charge rt_w1d_eq_rec_top rt_w1d_eq_rec rt_w1d_eq_cross_struct rt_err_depth rt_w1d_eq_ieee_obj rt_w1d_eq_self_kind rt_w1d_key_eq_rem rt_w1d_key_eq rt_w1d_nan_cand rt_w1d_sb_try_charge rt_w1d_has_nan_mmap rt_w1d_has_nan_v_grow rt_w1d_has_nan_s_grow rt_w1d_has_nan rt_sandbox_fuel_err rt_sandbox_mem_err rt_gc_oom rt_w1d_hnode_subset_sb rt_w1d_hnode_subset rt_w1d_i64_to_val rt_f64_box rt_w1d_idx_bounds rt_w1d_str_copy_finish rt_w1d_substring_slow rt_str_alloc_any xbx_dr_27 rt_w1d_str_copy_med rt_str_alloc rt_w1d_string_join_slow rt_err_not_str rt_err_pair rt_w1d_join_copy_long rt_w1d_join_fill_nosep rt_err_pair_val rt_w1d_join_fill_sep1 xbx_dr_30 xbx_dr_31 rt_w1d_join_fill_sepN rt_alloc rt_sb_charge rt_w1d_big_to_str rt_div_zero rt_w1d_quote_bytes rt_w1d_fmt_sym rt_d_fmt_bar rt_d_lut_delim xbx_dr_111 xstr_112 rt_w1d_fmt_tag_len rt_d_fmt_gt rt_w1d_u64_to_str xstr_2 rt_w1d_join_rev_chunks rt_b_cons rt_d_fmt_squote rt_d_lparen rt_d_rparen rt_d_dot rt_d_sp xstr_40 xstr_41 xstr_42 xstr_43 xstr_44 rt_d_nil rt_d_t rt_d_clo_str rt_d_fmt_map_pfx rt_d_fmt_i64v_pfx rt_d_fmt_f64v_pfx rt_d_fmt_f32v_pfx rt_d_fmt_i32v_pfx rt_d_fmt_u8v_pfx rt_d_fmt_fut rt_d_fmt_pid_pfx rt_d_fmt_dotch rt_d_vec_open rt_d_obj_str rt_val_t xstr_64 xstr_65 xstr_67 xstr_68 xstr_70 xstr_71 xstr_72 xstr_73 xstr_74 xstr_75 xstr_76 xstr_77 xstr_78 xstr_79 xstr_80 xstr_82 xstr_81 rt_w1d_sha256_block_scalar rt_d_sha_k64 xbx_dr_8 rt_w1d_sha256_block rt_has_sha_ni rt_sha256_blocks_shani rt_w1d_sha_init rt_d_sha_h0 xbx_dr_2 rt_w1d_sha_update rt_w1d_sha_final rt_sha256_raw xbx_dr_32 rt_b_sha256 rt_hmac_sha256_raw rt_d_hmac_consts xbx_dr_71 xbx_dr_72 xbx_dr_73 xbx_dr_74 xbx_dr_75 rt_b_hmac_sha256 rt_w1d_bytes_byte_slow rt_w1d_val_to_low_u64 xbx_dr_5 rt_b_bytes_byte xbx_dr_4 rt_w1d_bytes_u32_slow rt_b_bytes_u32 rt_w1d_bytes_u64_slow rt_b_bytes_u64 rt_b_bytes_concat rt_b_bytes_u32_at rt_b_bytes_u64_at rt_w1d_alloc_big2 rt_b_bytes_i64_at rt_w1d_bytes_patch_u32_slow rt_w1d_bytes_patch_copy_long rt_w1d_bytes_patch_fill rt_b_bytes_patch_u32 rt_w1d_find_byte_words rt_has_avx2_fma rt_w1x_find_byte_avx rt_w1x_find_byte_sse rt_w1d_find_byte_short rt_b_bytes_find_byte rt_w1d_bytes_find_byte_full rt_b_bytes_skip_ws rt_w1d_bytes_skip_ws_full rt_w1d_skip_ws_rest rt_d_lut_ws rt_w1x_skip_ws_avx rt_d_simd_ws xbx_dr_46 rt_b_bytes_scan_atom rt_w1d_bytes_scan_atom_full rt_w1d_scan_atom_rest rt_w1x_scan_atom_avx xbx_dr_23 xbx_dr_24 rt_prim_oob xbx_dr_52 xbx_dr_43 rt_b_bytes_write_file rt_err_nul rt_err_io rt_w1s_stat_fd rt_sb_chk_cap rt_w1x_f64_add_avx rt_w1x_f64_add_sse rt_w1x_f64_mul_avx rt_w1x_f64_mul_sse rt_w1x_f64_scale_avx rt_w1x_f64_scale_sse rt_w1x_f32_add_avx rt_w1x_f32_add_sse rt_w1x_f32_scale_avx rt_w1x_f32_scale_sse rt_w1x_i32_add_avx rt_w1x_i32_add_sse rt_w1x_f64_sum_avx rt_w1x_f64_sum_sse rt_w1x_f64_dot_avx rt_w1x_f64_dot_sse rt_w1x_f64_axpy_avx rt_w1x_f64_axpy_sse rt_w1x_f32_sum_avx xq_14 rt_w1x_f32_dot_avx rt_w1x_i32_sum_avx rt_w1x_eq_bytes rt_d_simd_hmask xbx_dr_19 xbx_dr_28 xbx_dr_12 xbx_dr_15 rt_d_simd_delim rt_w1d_find_byte_raw rt_b_i64_vecp rt_b_i64_vec_len rt_w1d_err_not_i64v_val rt_w1d_i64_vec_make_slow rt_w1d_val_to_i64 rt_b_i64_vec_make rt_w1d_err_vsz_val rt_b_i64_vec_from_list rt_w1d_i64_vec_set_slow rt_w1d_fbip_i64_vec_set_slow rt_fbip_i64_vec_set rt_w1d_i64_sum_lanes rt_b_i64_vec_sum rt_err_not_i64v rt_w1d_i128_to_val rt_b_f64_vecp rt_b_f64_vec_len rt_w1d_err_not_f64v_val rt_b_f64_vec_from_list rt_w1d_val_to_f64 rt_w1d_f64_vec_set_slow rt_w1d_fbip_f64_vec_set_slow rt_fbip_f64_vec_set rt_w1d_f64_sum_chunk rt_w1d_f64_dot_chunk rt_b_f64_vec_sum rt_err_not_f64v rt_w1d_f64_add_lanes rt_b_f64_vec_add rt_w1d_f64_mul_lanes rt_b_f64_vec_mul rt_w1d_f64_scale_lanes rt_b_f64_vec_scale rt_w1d_scalar_f64 rt_b_f64_vec_dot rt_w1d_f64_axpy_lanes rt_b_f64_vec_axpy rt_fbip_f64_vec_axpy rt_w1d_in_nursery rt_b_f32_vecp rt_b_f32_vec_len rt_w1d_err_not_f32v_val rt_w1d_f32_vec_make_slow rt_w1d_val_to_f32_bits rt_b_f32_vec_make rt_b_f32_vec_from_list rt_w1d_f32_vec_set_slow rt_w1d_fbip_f32_vec_set_slow rt_fbip_f32_vec_set rt_w1d_f32_sum4_lanes rt_w1d_f32_dot4_lanes rt_w1d_f32_red_tiled rt_w1d_f32_red_chunk xq_16 xq_17 rt_b_f32_vec_sum rt_err_not_f32v rt_w1d_f32_add_lanes rt_b_f32_vec_add rt_err_f32add_len rt_w1d_f32_scale_lanes rt_b_f32_vec_scale rt_b_f32_vec_dot rt_b_i32_vecp rt_b_i32_vec_len rt_w1d_err_not_i32v_val rt_w1d_i32_vec_make_slow rt_w1d_val_to_i32 rt_b_i32_vec_make rt_w1d_err_i32_rng_val rt_b_i32_vec_from_list rt_w1d_i32_vec_set_slow rt_fbip_i32_vec_set rt_w1d_i32_sum_lanes rt_b_i32_vec_sum rt_err_not_i32v rt_w1d_i32_add_lanes rt_b_i32_vec_add rt_err_i32add_len rt_w1d_i32_dot_lanes rt_b_i32_vec_dot rt_b_u8_vecp rt_b_u8_vec_len rt_w1d_err_not_u8v_val rt_w1d_u8_vec_make_slow rt_w1d_val_to_u8 rt_b_u8_vec_make rt_w1d_err_u8_rng_val rt_b_u8_vec_from_list rt_w1d_u8_vec_set_slow rt_fbip_u8_vec_set rt_w1d_u8_sum_lanes rt_b_u8_vec_sum rt_err_not_u8v rt_b_u8_vec_find rt_w1d_u8_vec_find_full rt_slice_chk rt_w1d_slice_alloc_slow rt_b_slice rt_b_slicep rt_b_slice_len rt_w1d_err_not_slice_val rt_b_slice_eq rt_w1d_slice_eq_full rt_w1d_eq_bytes_val rt_err_not_slice rt_w1d_slice_to_symbol_long rt_intern_buf_ptr rt_str_range_eq rt_str_range_to_str rt_w1d_str_range_to_sym_long rt_b_string_eq_at rt_w1d_string_eq_at_full rt_err_not_num rt_w1d_string_find_sb rt_w1d_sfind_tail rt_w1d_sfind_verify_resume rt_w1d_sfind_avx2 rt_w1d_sfind_sse2 rt_w1d_sfind_neon rt_w1d_sfind_swar rt_w1d_string_find_dispatch rt_b_string_find rt_w1d_hash_hnode rt_w1d_hash_take rt_w1d_hash_d rt_w1d_hash_bytes rt_hash_seed rt_w1d_mix_i64 rt_w1d_hash_cost rt_w1d_sb_fuel_chk rt_val_hash rt_w1d_map_alloc_slow rt_w1d_map_alloc rt_w1d_hnode_mk1_slow rt_w1d_hnode_mk1 rt_w1d_hnode_mk2_slow rt_w1d_hnode_mk2 rt_w1d_hnode_replace_slow rt_w1d_hnode_replace rt_w1d_hnode_replace_kv_slow rt_w1d_hnode_replace_kv rt_w1d_hnode_insert_slow rt_w1d_hnode_insert rt_w1d_hnode_insert_kv_slow rt_w1d_hnode_insert_kv rt_w1d_hnode_remove_slow rt_w1d_hnode_remove rt_w1d_hnode_merge2 rt_d_bit32 xbx_dr_9 rt_w1d_map_id_coll rt_w1d_map_str_leaf_slow rt_w1d_map_str_coll rt_w1d_map_find_slow_eq xbx_dr_48 rt_w1d_map_find_slow rt_w1d_map_str_leaf_get rt_w1d_map_str_leaf_has rt_w1d_map_str_leaf_pair rt_w1d_map_str_probe_h rt_w1d_map_str_long rt_w1d_map_get_str xbx_dr_49 rt_w1d_map_has_str rt_w1d_map_find_str xbx_dr_34 rt_w1d_map_find_pair xbx_dr_22 rt_w1d_map_find_pair_eq rt_b_make_map rt_d_empty_map_raw rt_b_mapp rt_b_map_len rt_w1d_err_not_map_val rt_b_map_get_raw xbx_dr_25 rt_b_map_has_raw rt_b_map_get rt_b_map_has rt_w1d_map_sym_find rt_b_map_get_sym_raw rt_b_map_has_sym_raw xbx_dr_37 rt_w1d_hnode_put xbx_dr_41 rt_w1d_map_put_root_ins rt_w1d_map_put_h rt_w1d_map_put_root_upd rt_w1d_map_put_child_slow rt_w1d_map_put_lvl2_upd rt_w1d_map_put_lvl2_ins rt_w1d_map_put_lvl2 rt_w1d_map_put_empty_slow rt_w1d_map_put_slow rt_w1d_map_put_str_lvl2 xbx_dr_51 rt_w1d_map_put_str_h xbx_dr_55 rt_w1d_map_put_str_long rt_w1d_map_put_str_mid rt_w1d_map_put_str rt_b_map_put rt_w1d_fbip_hnode_put xbx_dr_65 rt_w1d_fbip_map_put_h rt_w1d_fbip_map_put_slow rt_w1d_fbip_map_put_str_h rt_w1d_fbip_map_put_str_long rt_w1d_fbip_map_put_str_mid rt_w1d_fbip_map_put_str rt_fbip_map_put xbx_dr_35 rt_w1d_hnode_del xbx_dr_54 rt_w1d_map_del_h rt_w1d_map_del_slow rt_b_map_del xbx_dr_18 rt_w1d_key_rank rt_w1d_cmp_i64 rt_w1d_cmp_num rt_w1d_cmp_f64 rt_w1d_cmp_bytes rt_w1d_cmp_str rt_w1d_key_cmp_push rt_w1d_key_cmp_map_push rt_w1d_key_cache_new rt_w1d_key_store rt_w1d_key_cache_reindex rt_w1d_alloc_nil_vec rt_rem_slot rt_w1d_key_bucket rt_w1d_key_bucket_insert rt_w1d_key_cache_sync rt_w1d_key_cache_visit rt_w1d_key_prepare_push rt_w1d_key_prepare rt_w1d_sort_keys rt_w1d_map_keys_raw rt_w1d_key_cmp rt_w1d_key_cmp_atom rt_w1d_key_cmp_charge rt_w1d_hnode_keys rt_b_map_keys rt_err_not_map rt_b_map_new rt_d_msg_map_odd rt_fatal_str xstr_7 rt_b_map_from_pairs rt_w1d_hnode_merge_into rt_b_map_merge rt_w1d_slice_eq_range rt_map_get_str_range xbx_dr_36 rt_d_msg_not_map rt_d_msg_not_slice rt_d_msg_depth rt_err_i32_rng rt_d_msg_i32_rng rt_err_u8_rng rt_d_msg_u8_rng rt_err_vsz rt_d_ef_vsz1 rt_d_ef_vsz2 xstr_3 rt_err_not_f64 rt_d_ef_f64 rt_err_expects rt_d_ef_i64v rt_d_ef_f64v rt_d_ef_f32v rt_d_ef_i32v rt_d_ef_u8v rt_d_msg_f32add_len rt_d_msg_i32add_len rt_d_msg_nul rt_d_w1d_io rt_err_len_type rt_w1d_u64_to_val rt_try_unbox_i64 rt_w1d_big_to_f64 xq_11 xq_7 rt_w1d_f64_box rt_str_range_to_sym
 IFM4DUGSHTQJgDAAAAAAAAww It4RDgUwgPQZIdMBlAOAAAAAAAAADD 4eAAAAQZIdMBlAOAAAAAAAAADD ItIQHUGSHTQJgDAAAAAAAAww +eAAAAQ6 IlI0lh0xEUC4AAAAAAAAAMM 4GAAAAQZIdMBlAOAAAAAAAAADD xAcZIdMBlAOAAAAAAAAADD INI+BQnBINI+FUnVINI+FUXNIt4R7jUggjPAAAASBiP2AAAA0FCSDiPa0tBSBiPqAAAA0JBSDiPO0xASDiPW0ZASDiPe1hQRxsd6 lh0xEUC4AAAAAAAAAMM IlI+lh0xEUC4AAAAAAAAAMM ItGwYgUABj0gJLASJicZIdMBlAOAAAAAAAAADD IN4xCgUiGnO 6GAAAAQ6 ItIQIgUwgPQZIdMBlAOAAAAAAAAADD lx0icUC+BAAAMlD3PYI xAcZIdMBlAOAAAAAAAAAIlI7dNM VhUilrmATFkV xAcZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD 4GAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM It4RGg0iOZAS5g8DFeKAAAASDiPE3xASDiPC9hFSDiPB9NBSDesDI1oVOgUiGjUiBnO L+kDLalDIlT01FBSBc8iPpASBY8iGpAS5EMdQEDwlh0xEUC4AAAAAAAAAMM It4TOg0iW5AS5EddTgUAHj0iPZASBYMSLakBIlTw0BRMAXGSHTQJgDAAAAAAAAww xAcQ7KAAAAQZMlIHlgNAAAATN2FElxUicUC4AAAAIlI7dNM It4hAFAAAg0g4LAdHgLBAAAArXAuDAAAAgUiCHDwBtrAAAAAlxUicUC2AAAAM1YXQUGTJyRJgDAAAgUis31w ItYRoi0iAhASL2EoItYSIgUOITHHxAcZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD IVIwPQJwPYLwlh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM ItYXwjUis3V6 IFc6DMPSli0gifAdFgUiRPPpINIyCUGSHTQJgDAAAAAAAAww IFc6DMPSli0gifAdFgUiRPPplh0xEUC4AAAAAAAAAg0idBPSJyeXDD ItGwYgUABj0gJLASJicZIdMBlAOAAAAAAAAAItYXwjUis31w /GAAAAA6 lh0xEUC4AAAAAAAAAg0idBPSJyeXDD M1IHIMfQP83A IlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM Il43Mlo9ItYXwz0i1hOSJyeXpD MlI8lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM VhUilr2ATFkV lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM It4RHgUjI5v9BfAdFkO Il4xI14c7j0iVhNSFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTKTL2F4OlIdYDBSDicBlh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM Il43IloxoD VhUilrWBTFkV IN4xCgUiejO Il4xMlo9oD INIwCUGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD IN4xC47BAAAAoD Jl4xIl4xMlo9oD ItYdYj0gGHASJeMSL2F8MtYdoz0i9BOSJyeXpD IN4xCg0iwhASL2F8MtYdoz0i9BOSJyeXpD ItYXwz0i1hOTL2H4IlI7dlO INIwCUGSHTQJgDAAAAAAAAww PkMSjlM JiQQLuEBINWy JiEBBt4SIg0YJD JiECBt4SMg0YJD JiEDBt4SQg0YJD JiEEBt4SUg0YJD JiEFBt4SYg0YJD JiEGBt4Scg0YJD JiEH4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM rLBSLWH0ItYfYrbAAAAAoD ItYRgz0idhdQLuASjlM 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD MlI+lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w VhUilrGAINI7IAk9HfAdLgO Ilo//GAAAAQ6 IVIw0VQ6 IdMw4////XGSHTQJgDAAAAAAAAww I1oRIUGSHTQJgDAAAAAAAAww IFs4DgUiQXGSHTQJgDAAAAAAAAww IlI8lh0xEUC4AAAAAAAAAMM IFs5DgUiwXGSHTQJgDAAAAAAAAww IFs5DgUiwXGSHTQJgDAAAAAAAAASJyeXDD IdMw4////XGSHTQJgDAAAAAAAAASJyeXDD ItYRwjUwgPQZIdMBlAOAAAAAAAAAIlI7dNM 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM INoxCgUwmPASJCfZIdMBlAOAAAAAAAAAIlI7dNM INoxBgUwmPASJCfZIdMBlAOAAAAAAAAAIlI7dNM MlI2IFM4DUGSHTQJgDAAAAAAAAASJyeXDD ItYRojUwgPQZIdMBlAOAAAAAAAAAIlI7dNM lh0iEUCQBAAAINI+CUnC/GAAAAA6 y/AEHI/DYhsZPERTwa2DQUEs4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM y/AEHI/DQYh8Pklwy/AWIb2DR0Esm9AEFBLuHAAAAUGSHTQJgDAAAAAAAAASJyeXDD nQc49hFxEHOfaB nBBxhXHWMTc48pF nBCxh3GWUTc48pF uQs4djbxEHOfaB uBBxi3NuNTc48pF uBCxi3NuVTc48pF I1oR/jUwoTASN6E8M1IHPMfQP82A Fj/dBtLQAAAAI9AvPn0DEtMSBgMSBD+Alh0xEUC4AAAAAAAAAMM IdMw/////XGSHTQJgDAAAAAAAAww INI7YgUi7nUi+j0xFBOAAAAAN1oX/Hk9DfQdAVGSLSQJAFAAAg0g4LQdK8bAAAAAoD VhUilrWATh0gsDGSJuPSJWH6Il41Mt4WDwUidBO6 IlYRYXGSLSQJAFAAAg0g4LQdRg0iFBOSBjuBI1IeBgO ItYRgjUwgPATNiFEMlYXgzUifjO VhUilrWATh0gsDBSJuPSJWH6Il41oD lx0icUC4AAAAJlz41BCSJWE0lx0icUC2AAAA4eAAAAQSDufAI9gTQj0iFB96Fo7BAAAAFFz2lxUicUC4AAAAIlYwIFc4ggUj8EBSBjPIIlz1PIZw 4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w IlI7dlO Il4xIlI7dlO y/AENBt8E9QE9Bq8E9AE9hs8B9AWPLPRPARfgKPRPERfgKPRPAB+y/AEFBM yH0DYds8E9AE9Bq8PgFyy/AEBj0idBPSJyeXpD INI7YgUi7nUi2jUjXtv9CfwDFiPAAAASLe1+IFo44DAAAg0g6jzDFOOAAAASNa1+2L8BPU4rAAAAItoV7jUgijPAAAASDqPOPUomAAAAMt4XDwUidBOSLa0AJlzwPUI0AAAAlh0iEUCQBAAAINI+CUXDItYfgj0gHHA6 ItYRgjUwgPATNiFEMlYXYzUifjO IlYRQj0iNhNSBHOCINYy4gUiIw0idBOTJiFCI1IeQgUjztQSNa1CMlY2oD ItYRQj0gIXQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD ItYRQj0gIXQZIdMBlAOAAAAAAAAAItYXwjUis31w y/AENhs8E9QE9Bp8E9AE9Bs8B9AWPLPRPARfQKPRPERfQKPRPAB+y/AEFhr8B9AWHLPRPARfQK/DYhs8PARwItYXwz0i1hOSJyeXpD VhUilrWATh0gsDCSJ2H6Il48lh0iEUCQBAAAINI+CUXDItYfoj0gHHA6 IlYRQj0iNhNSBHOCINYyYhUiIw0idBOTJiFCNV42+NBSL2E2INY6IwUjcgQSHPA AAAAAg0xFhN lh0iEUCQBAAAINI+CUXDItYfgj0gHHA6 ItYRgjUwgLATNi1FJN444zUidhNTJ+N6 AAAAAg0i9BNSDeMEI14cLkUjWtASL2E4oD M1oX6Hk9DfAdakO IlYRQj0iNhNSBHOCIFYy4CAAAgUiIw0idBOTJiFCNV42+NBSL2E2INY6IwUjcgQSHPA VhUilrWATh0gsDGSJuPSJWH6IlYVgz0ifNATJ2F2lh0iEUCQBAAAINI+CUXEItYRYjUwobASNiXAoD M1oW6Hk9DfAdikO Il4xItYXwjUis3V6 IVIw1dBuHAAAAUGSHTQJgDAAAAAAAAASJyeXDD lh0xEUC4AAAAAAAAAgUis31w VhUilrGAINI7IgO IdMw4////XGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD IFzxIlI+IFM6egUMHn0u5WO5c02RY9bSP86+IlI+IFM6bgUMHn0urHRMTA IhbJjIChkzp8LXGSHTQJgDAAAAAAAAASL2F8IlI7dNM ItYRQXGSHTQJgDAAAAAAAAASL2F8IlI7dNM Il43ItYXwjUis3V6 ItYRwXGSHTQJgDAAAAAAAAASJyeXDD VhUilrWATh0gsDBSJ2H6Il48/iBAAAA6 MlI4J1IVkgBT5IucuwUOqbXBpD ItYXwz0i1hOSJyeXpD xAcZIdMBlAOAAAAAAAAAItYXwjUis31w IVIw1pDTL2F6NV420tBuHAAAAUGSHTQJgDAAAAAAAAASL2F8IlI7dNM MtYXon0g7HAd8k0g7LAdZgUiYXGSHTQJgDAAAAAAAAASL2F8IlI7dNM It4QPUGSHTQJgDAAAAAAAAASL2F8IlI7dNM Jt4RPUGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD MtYXYn0g7HAdMl0g7LAdhwUi4XGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD MtYXY3UhbT3B4eAAAAw6CEDwlh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w It4RPUGSHTQJgDAAAAAAAAww ItYQPUGSHTQJgDAAAAAAAAww IFc6ggUhJX3E4eAAAAQZIdMBlAOAAAAAAAAADD Il4x6GAAAAQ6 ItISHgUOxXnEItIQPUGSHTQJgDAAAAAAAAww Il4x6KAAAAQ6 ItISHgUOxXXFItYB IFj8Ilo1IFs7egUMyn0u5WO5c02RY9bSP860Ilo1IFs7bgUMyn0urHRMTA 7mE0Um0DvONSJaNSB7+HIFj8rTASLaVDI1YN IFT8IloyIFs6egUMRn0u5WO5c02RY9bSP86yIloyIFs6bgUMRn0urHRMTA INI7wgUi7nUi2jUiVhNSJ2E0It4R7jUwojASDiOEJl4wJF86DwUidhMSHXEw IVIwPQ4dAAAAINI+CQHGItIcPg0iVhNSDqcAMl4/ItYTQjO IVIw01CTL2F2BZ/wBQnR4KAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM 4GAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM xAcZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM ItIQPUGSHTQJgDAAAAAAAAww IF87ggUh/X3E4eAAAAQZIdMBlAOAAAAAAAAADD Il4xIloz6GAAAAQ6 Il4xIloz6KAAAAQ6 IFs7ggUh2X3E4eAAAAQZIdMBlAOAAAAAAAAADD ItIUHgUOKT3E4eAAAAQZIdMBlAOAAAAAAAAADD IFs6ggUhSX3E4eAAAAQZIdMBlAOAAAAAAAAADD ItIQHgUOwT3E4eAAAAQZIdMBlAOAAAAAAAAADD 6GAAAAQQ7KAAAAQZMlIHlgNAAAATN2FElxUicUC4AAAAItYXwz0i1hOTL2H4IlI7dNM xIdQ7KAAAAQZMlIHlgNAAAATN2FElxUicUC4AAAAItYXwz0i1hOTL2H4IlI7dNM IlI2xIdQ7KAAAAQZMlIHlgNAAAATN2FElxUicUC4AAAAItYXwz0i1hOTL2H4IlI7dNM ItYVIH0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASL2F8MtYdoz0i9BOSJyeXDD IlowIlgyMlo3MlY8oD It4R7jUwojASDiOEJl4wJF86DwUidhMSHXEw Il43ItYdIzUix3Ui4jkuAAAAAEAAAAA6 Il4+Jlo9Jl41Il49oD Il43IloxMlo8MlY+ItYXwz0i1hOTL2H4IlI7dlO ItYRYjUwgjASJIMSL2F8MtYdoz0i9BOSJyeXpD JlIyIlY0Mlo0ItYXwz0i1hOTL2H4IlI7dlO IFT8JlIyJFM6ewUMBn0u5WO5c02RY9bSP86yJlIyJFM6bwUMBn0urHRMTA 7mE0Um0DvucSJicSBj+HMFTwrTRRxsd6 ItoTNg0iABBTNWA INI+H8Ah9CAAAA INI6Fw0iIhQTJqcSBrOINVo01xTSJqcSDK+HHtIBQC N1IU/3UIKPfTPgr0NVYwPQ4bAAAAKtIRQDBTNC0/BZPwHUHTINI6Bw0iAhQS5APdRkUizjUiOjUiRzUianO ItIQQgUOQXXEIlI+lh0xEUC4AAAAAAAAAMM JlI0Mlo0Jl48IlozMlY2pD MlIyMlAwJlI8IlozIlYwJlY0Mlo0pD MlI4J1IfkgET58+djlUi8j0xAgAGAAASJCHCIlIUQg0xAhB6YAAAINY4fE0iMgISJiEIIlYwINYyBgUiIhCSHDEMoiBAAg0xAhTAAAAAI1ISYg0gJXASJiEQINIwwg0gIXQZIdMBlAOAAAAAAAAADD ItYRQzUOwTHBMlYcIwUi5BBSJidMSH0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASL2F8MtYdoz0i9BOSJyeXDD IlI2ItYXwz0i1hOSJyeXDD IlI+lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w MtYXwm0g7HwDOyJAAAQSDuvA1tBTL2FuNV42PQJwPYLwItIRDvASNi0/2H8B0lESLWFyMtYXAzUMajUifj0i1hL6 4eAAAAguBAAAAE0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASL2F8MtYdoz0i9BOSJyeXDD IdMw/////XGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD IdMw/////XGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w Il43IloxItYXwz0i1hOSJyeXpD IN4xCkO Ilo/I1YP JiEGItYTojUwpDCSjlM M14X6Hk9DfAdZgO Nt4WDYWSP42w4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM y/AEHNAuHAAAAUGSHTQJgDAAAAAAAAASJyeXDD
+=aBcBeBgBhBiBjBkBlBmBnBoBpBdBKAFByBzBkA2BlAnASAQATAUAaAbA4BfA7B8BgA+BhABCiA/AEABAECGCHCMCQCYBXB8C/CCDFDGDHDJDKDRDSDVDXDYDZDaDbDcDdDfDgDhDiDjDkDoDpDrDtDyD0DqDsDzD7DAEBECEDEEEFEGEHEIEJEKELEMENEOEPEQERESEUEVEWEmDnDvD1DdEeEfEhEjElEHBmEQBnEoEpEqEtEuEwEIByERBzE0E1E2E3E5E6E7E8E9E+EAFBFCFDFFFGFIFKFLFJBMFSBNFOFPFQFRFSFVFXFYFaFbFcFdFeFgFiFkFKBlFTBmFnFoFqFrFtFuFvFwFyF0F2FLB3FUB4F5F6F8F9F+F/FAGBGCGGBEGFG0AIGuAKGLGMG8INGGGOGQGRGSGUGTGVGWGXGYGZGcGeGaGfGbGgGhGiGjGkGlGmGnGoGpGqGrGsGtGuGvGwGxGyG1G2G3G4G6G7G8G9G+G/GAHCHDHFHHHuBtBIHKHLHNHPHQHRHSHTHUHWHYHaHbHcHdHeHfHZHgHhHjHlHmHnHPBoHpHrHsHtHuHvHwHxHzH1H2H3H5H6H7H8H9HLA+H/HAIBICIGIHIDIIIJIKILIOIQIPIEIMIRINISIUIYIZIaIbIcITIHGfBhIjIlIpIrE4EWFpF7FZFsF8D9DMHDGNADAgEvEHFfFxFjF1FDBXAkEbBEFeD2IvBsETDiEhFzF4IxE/E7IJFxBOC
 AA A24 ^BA !AA0 IlI+INI4Hg0g4LwDESPAAAASDifB19CSLe0+IlYwIFY44DAAAg0g5j2DECMAAAASDmPePQInAAAAIFY+YCAAA8AhPCAAAUGSLSQJAFAAAg0g4LwDESHAAAQMAveQP8BAIt4TPg0gAHASNG1/2L8B1pESLm0DINIwBgUjR9v9CfQd5g0iJ9ASDCcAI1YU/bvwHUnFItYSPg0gAHASJ+MSN+0/2H8B0l76SgUwgPQZIdMBlAOAAAAAAAAADD #AA FFz2pD @BA IFM6Ig0gojASDCO+lh0xEUC4AAAAAAAAAMM #BA It4RGgUwgPQZIdMBlAOAAAAAAAAADD
 CA A40 ^DAEA !CA0 AZ/xH8QhVHAAAgUg/DgAAAgccgUh//AiwGAAAUGSLSQJAFAAAg0g4LwDESZAAAASNa0/oewDFWXAAAASF+/DEqVAAAASLa0DI1IS/bfwH8Qh2EAAAg0g/jwDEqRAAAASLC0DI1IS/bfwH8Qh2DAAAg0g/DxDEqNAAAASB//AIN47CsOSP8BgAAAAA8wHEBAAI1IS/bfwH8QhECAAAg0iA9ASNi0/2H8B1BFSLC0DI1IS/bfwHUHMItIQPgUjI9v9BfQdQg0iA9ASD+OBIN4/E0nvr3EuHAAAAUGSHTQJgDAAAAAAAAww #CA #CA P8BAI1IS/bfwHUXDItIQPg0gvHASF+/fqjUjI9v9BfAdTg7BAAAAlh0xEUC4AAAAAAAAAMM #DA #DA #CA #DA #CA ItoRHUGSHTQJgDAAAAAAAAww #CA IF8/DkO @EA #CA FFz2pD @DA
 FA A28 ^GA !FA0 lh0iEUCQBAAAINI+C8AhfIAAAgUjH9PqH8QhAIAAAg0iH9ASNi0/2H8BPUIrBAAAItISPgUjR9v9CfwDFaTAAAATJKOTJ6eTNSEJw0UOo/whYEAAAg0xCgAGAAASL+3BJlIfkgASHLEEHAAAAg0xChBCYAAAItIQHkUiERCIMlI4INIyBkUiERCKpLKAAAAkJdMAIgBAAg0iRdQSJCFCJ1IUpnUiQBBSLm0DI1YU/bvwHUXPJdMQYgAGAAASLG1BJlIUgwUiCj0gKHQSJCFKItYSPgUjR9v9CfAdSlUiEj0gofRZIdMBlAOAAAAAAAAAD3UjghRSDicAMlIwlh0xEUC4AAAAAAAAAMcSHDACYAAAItYUHkUiQhQSNCV6JlIUQg0iJ9ASNG1/2L8B1tRSJCcSNCEMIlD8PYoU////J1IQYgUOwb3wrXRSJSMSDi+Flh0xEUC4AAAAAAAAAMcTJSMSJ+cSNCX6pD @GA #EA @GA MlY4J1IVkADT5o+dOlUiUj0xBgAGAAASLe1BIlYUIg0xBBxBAAAAIdcQYgAGAAASLC0BIlYQggUiIj0gIHASJGEKINYwYg0gJHASJicZIdMBlAOAAAAAAAAADD #EA @GA MlI4J1ITkgBT5k+dskUiMj0xAgAGAAASL+0BIlISIg0xABxBAAAAINIyBUGSHTQJgDAAAAAAAAww #EA @GA #CA #EA @GA
@@ -80861,6 +81038,7 @@ OC A11 ^FC3B !OC0 #PA @ZB VhUilrGAINI7YgUi9BPSJmPuBAAAAsuHm9wHEBAAI1IcBE0uKAAAAg
 (def xa-air-m4b-tmpl-text-sys ()
   "rt_rem_slot rt_w1s_rem_grow_and_push rt_arena_unwind_to rt_gc_scan_obj rt_w1s_gc_scan_obj_2gen rt_gc_run rt_w1s_ring_ok rt_w1s_ring_leave rt_gc_oom rt_w1s_sync_arenas rt_w1s_gc_scan_all_roots_minor rt_w1s_gc_sweep_syms_2gen rt_w1s_fut_weak_sweep rt_w1s_nursery_unmap rt_w1s_nursery_soft_end rt_w1s_gc_scan_minor_loop rt_w1s_gc_scan_all_roots rt_w1s_sbin_sweep rt_w1s_old_trim rt_w1s_old_keep rt_w1s_gc_scan_major_loop rt_w1s_gc_scan_major_loop_sbin rt_w1s_req_room rt_gc_grow_for rt_gc_entry rt_b_sys_time_ns rt_u64_to_val rt_w1s_chk_cap rt_sb_stack_err rt_alloc_clo rt_alloc rt_prim_oob rt_w1s_err_arity_val rt_err_arity rt_b_funcall rt_call_clo rt_b_apply rt_w1s_apply rt_w1s_large_apply_kind rt_err_notfn rt_b_add rt_b_mul rt_b_list rt_b_vec rt_b_append rt_b_string_append rt_d_w1s_ap_post rt_str_append2 rt_fatal_str rt_clo_name rt_d_w1s_ap_pre xstr_16 xstr_17 rt_w1s_apply_slow rt_w1s_sb_tick rt_d_ef_aplist rt_err_expects rt_variadic_add rt_variadic_mul rt_variadic_list rt_variadic_append rt_variadic_string_append rt_call_clo_vec xstr_71 rt_apply_tp rt_b_caar rt_b_car rt_b_cadr rt_b_cdr rt_b_cdar rt_b_cddr rt_w1s_member_slow rt_w1d_key_eq rt_b_member rt_w1s_assoc_slow rt_b_assoc rt_w1s_rev_copy_slow rt_sandbox_tick rt_b_cons rt_w1s_rev_copy rt_fbip_reverse rt_b_reverse rt_fbip_vec_set rt_b_vec_set rt_prim_oob_val rt_err_arena_depth rt_d_w1s_arena_depth xstr_2 rt_w1s_fatal_sb_mem rt_d_w1s_sb_mem rt_arena_enter rt_arena_unwind_to_depth rt_w1s_rlim_inf rt_w1s_thp_hint rt_opt_sbworker rt_w1s_map_nursery rt_nur_rsv_base rt_nur_rsv_end rt_w1s_init_heap rt_sym_buckets rt_w1s_prefault_init rt_hash_seed rt_w1s_arena_grow rt_w1s_nursery_shrink rt_w1s_arena_do_reset rt_w1s_old_try_init rt_old_alloc rt_w1s_arena_evac_copy rt_w1s_arena_evac_val rt_w1s_remset_ptr_obj_p rt_arena_exit_mv rt_w1s_arena_reset_ret rt_w1s_arena_exit_evac rt_w1s_arena_exit_remchk rt_w1s_arena_exit_dirty rt_w1s_arena_shrink_ret rt_arena_exit rt_w1s_sbin_mark rt_w1s_fut_release_blk rt_w1s_fut_weak_reg_tc rt_div_zero rt_w1s_fut_weak_reg rt_w1s_fut_weak_unreg rt_w1s_fut_weak_release_all rt_w1s_fut_weak_unmap_tab rt_w1s_gc_copy_2gen rt_w1s_gc_scan_range_2gen rt_w1s_gc_copy_nursery rt_w1s_gc_scan_range_minor rt_w1s_gc_scan_obj_minor rt_static_roots_start rt_static_roots_end xa_mut_globals_start xa_mut_globals_end rt_const_frozen xa_const_globals_start xa_const_globals_end rt_weak_swept rt_multicore_active rt_w1s_perm_alloc rt_perm_ptr rt_perm_end rt_perm_lock rt_w1s_perm_alloc_grow_nolock rt_w1s_freeze_val_nolock rt_w1s_freeze_val rt_w1s_fwd_range rt_w1s_fwd_all_roots rt_w1s_fwd_obj rt_w1s_promote_init_prefix rt_freeze_const_globals rt_val_t rt_w1s_prefault_nursery rt_sigaction_ign_pipe rt_w1s_sig_dfl_child rt_init_main_stk rt_cli_argv rt_main_stk_limit rt_cli_envp rt_b_cli_args rt_user_cli_list rt_b_sys_argv rt_w1s_str_from_cstr rt_cli_argc rt_w1s_io_err rt_d_w1s_io rt_sb_cap_err rt_w1s_str_check_no_nul rt_err_not_str rt_w1s_file_str_storage rt_w1s_str_alloc_large rt_d_empty rt_val_empty_str rt_w1s_str_from_buf rt_str_alloc rt_w1s_write_all_chk rt_w1s_out_oflags rt_w1s_trunc_tail rt_w1s_stat_fd rt_w1s_mmap_anon rt_w1s_grow_buf rt_w1s_read_stream rt_d_w1s_rf_toolarge xstr_35 rt_w1s_stat_at rt_w1s_stat_path rt_b_read_file rt_b_write_file rt_b_append_file rt_b_mmap_file rt_d_w1s_mmf_notreg rt_d_w1s_sb_mmap xstr_30 xstr_31 rt_w1s_rl_lookahead rt_w1s_rl_poison rt_w1s_proc_unlock rt_rl_stdin_poison rt_proc_tab rt_w1s_proc_lock rt_w1s_fd_read_line rt_d_w1s_rl_toolarge rt_sandbox_mem_err xstr_60 rt_b_read_line rt_w1s_unpack_i64pair rt_w1s_unpack_chunks rt_b_write_elf_raw rt_err_not_num rt_err_pair rt_b_sys_stat rt_i64_to_val rt_b_sys_lstat rt_b_sys_readlink rt_b_sys_getcwd rt_b_write_stdout rt_b_sys_mkdir rt_b_sys_rename rt_b_sys_unlink rt_b_sys_readdir rt_w1s_close_gt2 rt_w1s_exec_try_pfx rt_b_sys_exec rt_d_w1s_usrbin rt_d_w1s_bin rt_d_w1s_usrlocbin rt_d_w1s_sexec_pre rt_write_cstr rt_write_all rt_d_w1s_sexec_post2 rt_d_w1s_sexec_post rt_d_nl xstr_194 xstr_195 xstr_196 xstr_197 xstr_198 xstr_199 xstr_200 rt_w1s_ux_sb_chk rt_w1s_ux_lock rt_ux_fd_lock rt_w1s_ux_unlock rt_w1s_ux_fd_publish rt_unix_fd_tab rt_ux_fd_generation rt_w1s_ux_fd_get rt_w1s_fill_sockaddr rt_w1s_now_ns rt_w1s_ppoll_fd rt_b_unix_listen rt_b_unix_connect rt_b_unix_accept rt_w1s_helper_reap rt_w1s_ux_read_line_impl rt_b_unix_read_line rt_b_unix_read_line_bounded rt_b_unix_write rt_b_unix_write_bounded rt_b_unix_close rt_w1s_shm_sb_chk rt_w1s_shm_unmap rt_w1s_shm_peer_dead rt_w1s_shm_release rt_shm_tab rt_b_shm_ring_attach rt_shm_generation rt_w1s_shm_classify rt_w1s_shm_deadline rt_w1s_shm_call_begin rt_w1s_shm_call_wait rt_w1s_shm_call_finish rt_b_shm_ring_call rt_b_shm_ring_close rt_proc_lock rt_b_proc_spawn rt_d_w1s_proc_full rt_proc_generation rt_d_w1s_pspawn_pre xstr_55 xstr_56 xstr_57 xstr_58 xstr_59 xstr_61 xstr_62 rt_b_proc_write rt_d_w1s_proc_handle xstr_23 rt_b_proc_read_line xstr_14 xstr_15 rt_b_proc_wait xstr_53 rt_w1s_str_join_rev rt_w1s_pl_unesc rt_w1s_pl_is_fl rt_w1s_pl_cache_syms rt_d_w1s_quote rt_b_string_to_symbol rt_d_w1s_qq rt_d_w1s_unq rt_d_w1s_unqs rt_d_w1s_dot rt_d_w1s_veclit xstr_3 xstr_4 xstr_5 xstr_6 xstr_7 rt_w1s_pl_err rt_b_error rt_w1s_pl_err_suffix rt_w1d_find_byte_short rt_d_w1s_pl_ustr rt_d_w1s_pl_ubar rt_d_w1s_pl_delim xbx_dr_ xbx_dr_40 xstr_42 xstr_43 rt_w1s_parse_lisp_core rt_sandbox_fuel_err rt_d_w1s_pl_unexp rt_d_w1s_pl_dang rt_d_w1s_pl_vdot rt_intern_buf_ptr rt_b_substring rt_b_string_to_number rt_b_f64 rt_d_w1s_pl_uncl xbx_dr_249 xstr_243 xstr_244 xstr_245 xstr_246 xstr_247 xstr_248 xstr_256 xstr_257 xstr_258 xstr_259 xstr_260 xstr_261 rt_b_parse_lisp rt_parse_lisp_val rt_parse_lisp rt_w1s_spaces rt_w1s_list_len rt_w1s_proper_list_p rt_cli_args_list rt_d_w1s_cli_args rt_w1s_fmt_prog_push_rev rt_w1s_fmt_flat_list rt_d_sp rt_b_format_sexp xstr_9 rt_w1s_fmt_one_form rt_d_rparen rt_d_w1s_fp_empty_p rt_d_lparen rt_d_w1s_fp_defun_p rt_d_w1s_fp_let_p rt_d_w1s_fp_if_p rt_d_w1s_fp_while_p rt_b_symbol_to_string rt_d_w1s_defun_k rt_d_w1s_let_k rt_d_w1s_if_k rt_d_w1s_list_k rt_d_w1s_catch_k rt_d_w1s_while_k rt_d_w1s_progn_k rt_d_w1s_and_k rt_d_w1s_or_k xstr_65 xstr_66 xstr_67 xstr_68 xstr_69 xstr_70 xstr_72 xstr_73 xstr_75 xstr_76 xstr_77 xstr_78 xstr_79 xstr_80 xstr_81 xstr_82 xstr_83 rt_b_format_program rt_d_w1s_fp_nl2 rt_d_w1s_fp_nl xstr_20 xstr_21 rt_cli_file_arg rt_cli_aln_file_arg rt_cli_aln_manifest_val rt_cli_aln_manifest rt_cli_cstr_eq_str rt_cli_validate_u64 rt_cli_validate_int rt_cli_vcf_die_missing rt_d_w1s_vcf_miss2 rt_prof_write_cstr_raw rt_d_w1s_vcf_miss rt_d_w1s_vcf_err rt_cli_vcf_die_invalid rt_d_w1s_vcf_inv2 rt_d_w1s_vcf_inv rt_cli_vcf_die_unknown rt_d_w1s_vcf_unk2 rt_d_w1s_vcf_unk rt_cli_is_val_flag rt_d_w1s_fl_sfile rt_d_w1s_fl_tsep rt_d_w1s_fl_rreply rt_d_w1s_fl_rstep rt_d_w1s_fl_rinit rt_d_w1s_fl_jitaln rt_d_w1s_fl_outhex rt_d_w1s_fl_outelf rt_d_w1s_fl_out rt_d_w1s_fl_alnman rt_d_w1s_fl_alnfile rt_d_w1s_fl_filearg2 rt_d_w1s_fl_filearg rt_d_w1s_fl_args rt_d_w1s_fl_arg rt_d_w1s_fl_call xstr_34 xstr_36 xstr_37 xstr_38 xstr_39 xstr_40 xstr_41 xstr_44 xstr_45 xstr_46 xstr_47 xstr_48 xstr_49 rt_cli_is_bool_flag rt_d_w1s_fl_strict rt_d_w1s_fl_notc rt_d_w1s_fl_compd rt_d_w1s_fl_sbw rt_d_w1s_fl_profj rt_d_w1s_fl_prof rt_d_w1s_fl_gcst rt_d_w1s_fl_fmtp rt_d_w1s_fl_raw xstr_22 xstr_24 xstr_25 xstr_26 xstr_27 xstr_28 rt_cli_validate_flags rt_d_w1s_fl_dd rt_d_w1s_fl_gcsz rt_d_w1s_fl_gcth rt_d_w1s_vcf_invgc rt_d_w1s_fl_s rt_d_w1s_vcf_invs rt_d_w1s_fl_bench rt_d_w1s_vcf_invb rt_d_w1s_fl_intarg rt_d_w1s_vcf_invint xstr_52 xstr_54 rt_cli_repl_cstr_eq rt_cli_repl_readline rt_cli_run_repl rt_d_w1s_bad_call rt_apply_list rt_d_w1s_turn_h1 rt_prof_write_u64 rt_d_w1s_turn_h2 rt_d_w1s_turn_e1 rt_find_export xa_exports_table xstr_122 xstr_123 xstr_124 xstr_125 xstr_126 rt_cli_run_comp_daemon rt_d_w1s_ok_pfx rt_d_w1s_dmn_pfx rt_d_w1s_dmn_comp xstr_32 xstr_33 rt_cli_write_elf_hex rt_err_type rt_b_bytes_write_file rt_w1s_env_flag1 rt_cli_env_prefix_eq1 rt_w1s_helper_spawn rt_w1s_helper_fork rt_w1s_helper_main rt_w1s_helper_exit rt_w1s_helper_fault rt_w1s_init_code_span xa_init_program rt_d_w1s_env_noprefault xstr_13 rt_w1s_exit_detach rt_d_w1s_env_syncexit rt_cli_emit_result
 4eAAAAQZIdMBlAOAAAAAAAAADD 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM lx0icUC+BAAAMlD3PYI lh0xEUC4AAAAAAAAAgUis31w 4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w VhUilrGAINI7IgO xAcZIdMBlAOAAAAAAAAAIlI7dNM 4OAAAAQZIdMBlAOAAAAAAAAAIlI7dNM 4GAAAAQZIdMBlAOAAAAAAAAAIlI7dNM VhUilrGBTFkV Ml49ItYdAHj0ItYXwz0i1hOTL2H4IlI7dlO 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IN4/HQHTI14R/j6B1xDSL+3BIN4/HQ3HI14R/j6B0VQ6 It4RHUGSHTQJgDAAAAAAAAww IN4/HQHTI14R/j6B1xDSL+3DIN4/HQ3HI14R/j6B0VQ6 It4RPUGSHTQJgDAAAAAAAAww VhUilrmATFkV 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD IlI8lh0xEUC4AAAAAAAAAMM VhUilr2ATFkV lh0xEUC4AAAAAAAAAMM IlI+lh0xEUC4AAAAAAAAAMM xAcZIdMBlAOAAAAAAAAAItYXwjUis31w xAcZIdMBlAOAAAAAAAAADD ItYRQXGSHTQJgDAAAAAAAAASJyeXDD IlI2lh0xEUC4AAAAAAAAAg0idBPSJyeXDD VhUilrWAThUi7jO ItYRwXGSHTQJgDAAAAAAAAASJyeXDD MlYXwzUjdA 4GAAAAQZIdMBlAOAAAAAAAAADD lh0iEUCAAAAAIFIwwGAAAg0iIg0gh7PSJiASNWA IdMAAAAAAgO IlI+lh0xEUC4AAAAAAAAAgUis31w VhUilrGAINI7I8bAAAAAoD Il4xIlo3oD ItYfwjUis3V6 IdMw/////XGSHTQJgDAAAAAAAAww IdMw/////XGSHTQJgDAAAAAAAAASJyeXDD IdMw+////XGSHTQJgDAAAAAAAAASJyeXDD lx0icUC+BAAANV420ZRSBOMkQAAAPII lh0xEUC4AAAAAAAAAg0idBPSJyeXDD I1IeCgO ItYfgj7AAAAAPUA6 ItYfgj0idBPSJyeXpD IFI7ICAAAgUi7nUi2/LBAAAAoD IVIw4lATL2F4Jt4CrLQMJjUhA/AiGCAAAgUghDA8AAASBmPAACAAPUocAAAAJ1oR+j0iQhASNCHEItYfYjO IlYRgj0i9hNuDAAAA8QBMtYXg3UhbjXIItYB lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM ItYfYj7AAAAAPUA6 ItYfoj0idBPSJyeXpD ItYfoj7AAAAAPUA6 NV4/1dAuBAAAAseB4KAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IdMw/////XGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD ItYfQj0i1hNuLAAAA8QBoD VhUilrWAThUgsDJAAAASJufZItIBlAUAAAASDivA1hRZItIBlAfAAAASDCuAINI+CQXBoD IlYRAj0iFhOTLiBTJ2F4MtIWIwUidhNTLiFEMlYXoj0iFBOSBCOAwDAAIFI+AAEAAQ3B/eAAAAw6Hg0i9A ItYfgjUwnPASJaM6 Il4wIlYRAj0iFheS7CAAAAAAAAA8MlD289QS7+/////////DMlD2+5ASL2H6oD Il4xrjASL2H6IF85DgUiejO Il4wIlYRAj0iFhdS7CAAAAAAAAA8MlD289QS7+/////////DMlD2+5ASL2H2oD Il4xrjASL2H2IF85DgUiej0idBPSJyeXpD INI++THLINI+sTnJINI+cTHIoD lx0icUC+BAAANV420ZRSBOMcQAAAPII VhUilrWAThUi7/LBAAAAoD IN4xCg0i1hISLWJe////ItYTYz0iFBI6 I14dC8rAAAAAoD IdMAAAAAAg7BAAAAlh0xEUC4AAAAAAAAAMM ItYfgj7AAAAAPUAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w VhUilrWAThUgsDMAAAASJuP6 ItYRQj0xAC//AAAAAAAAItYfYj7AAAAAPUAuHAAAAUGSHTQJgDAAAAAAAAASL2F8IlI7dNM INI7whUi7nUi2nUiXjO lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w ItYfIj7AAAAAPUAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD ItYfYj0i1BOSLWFsoD ItYfoj7AAAAAPUAuHAAAAUGSHTQJgDAAAAAAAAASL2F8IlI7dNM IN4xCg0i1BJSLWFgItYTgz0iFhI6 ItYRQjUwgXATL2F2MFA2IdMAAAAAAgO MlY2INY4/gUwhXASBgMSJWE4oD IN4xCgO IlYRYjUj9A IlYRQjUj9A ItYTIjUiZiHEBAATJGLgQEAAMlYuICRAAw0idhNTJmJkQEAAMtYXQzUiZiJEBAASJGIoQEAA4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM Jl4xMl49oD ItYvw9///jUiGjO INYwCgUifj0i1ix///PSLWJY////oD /iAAAAASJaM6 N1oX/Hk9DfQdTgUj9A IN4xCgUj1A IlYhw9///jUj9A ItYv49///jUiGjO ItYvg9///jUiGjO ItYvY9///jUiGjO IlYho9///j0i9C3///P6 IlYho9///j0i9BJ6 ItYvQ9///jUiGjO ItYvI9///jUiGjO ItYvo9///jUiGjO Il4xIlI7dlO VhUilrGAINI7IgUi9BPSN2D ItYdw/rAAAAAoD 4eOAAAwvCAAAA8QB4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM VhUilrGAINI7IgUi9BPSNWD INoxCg0i9BP6 IVIwPUoqBAAAI1YN IVIwPUodBAAAI1YN IVIwPUoQBAAAI1YN IVIwPUoDBAAAI1YN IVIwPUo2AAAAI1YN IVIwPUopAAAAI1YN IVIwPUocAAAAI1YN IVIw1JRZIdMBlAOAAAAAAAAAIlI7dNM INoxCg0i9hN6 IVIw1hBSNWB INowCg0i9hNSLWHyoD IlYRY77BAAAAIl43oD I14dC8bAAAAAoD ItYt49////bAAAAAoD IN4xC4rEAAAAoD
+=dAgAiAkAmAlA1AABBBDBFBGBHBJBKBLBMBPBQBSBVBYBBAaBbBJAcBdBfBiBmBOAnBNAoBpBqBrBsBtBuBvBwBxByBzB0B1BRA2B3B5B6BMA7B8B9B+BUAVAEA/BACPABCKALAQAWATASAGAHALCPCQCRCSCTCUCVCWCZCaCbCfChCkCbA2AnCpCqCtCiCvCwCxCzC0C1C4CyC5C6C7C8C9CCDDDIDMDNDODPDSDUDVDWDXDYDZDaDbDcDdDeDvDwDyDzD2D3D4D5D6D7D8D+D/DAEBECEDEEEFEGEHEJELEMENEOEPEQEREHDEDTEeEhEkEmEnEoEpE2E4EBFYFaFbFcFdFeFgFhFlFIGNGOGPGQGRGSGTGUGZGcGfG9GNHaHbHcHqHwHzH1H2H9D4H5H3H6HkBYC+HAI ~YFZF
 AA U26 ^BA !AA0 Il4NIlI8INI4HgUjI9PSDmvBPM4MBAAAlh0iMUCEAAAAlh0iUUCGAAAAIliylx0iEUC2/DAANVIw19QSJmfSpkcS5E9DC6OAAAASpYMSJCPSpgMS5A9DDmMAAAQTFCsfQVGSLSQJAAAAAw0iIC89AAQTJKOT54sc4wUOmLnArHTZItINlA9/AAAS5cvcFwUOnLnHIFIwAfPAAk0goHQSBDeBMFAwItIcQg0gOHASJCHEIlI+IlCyIlD0yZVZItIBlAIAAAQZItIDlgIAAAQZItIFlgHAAAASFKNdugUOIzXBpD @BA IlIPCj0gAHQZIlIBlAIAAAAuHAAAAUGSHTQJgDAAAAAAAAwwFFz2pD @BA #AA #AA #AA #AA
 CA A14 ^ !CA0 lh0iEUC2/DAAlh0iMUCAAAAAIFYwAfPAAEj0pfGAAAATNC0/JFM4F4UjEEQTLiEGJlT+y5UdSgUh2TXDNtISQkUwpHQS5E/c0k0iIBBSDmcAJlISQk0iIUGSJSQJY/PAAUGSJyQJQ/PAAg7BAAAAlh0xEUC4AAAAAAAAAMMSDieArTASDieAIVIwP8Ik////rXSZIlIBlg9/AAQZIlIDlA9/AAAuHAAAAUGSHTQJgDAAAAAAAAwwIlY0rbN
 DA U2 ^EA !DA0 lh0xEUCACAAAAAAAAUGSHTQJIDAAAEAAAAQSJmcMJXUMAnO @EA
@@ -81094,6 +81272,7 @@ AI U27 ^jDIGnDjFiCyHwH+HPDxH $26:KA !AI0 #CA @cA #QA INI7IgUi7jUi1BOSJeNSJiMSFC8
 (def xa-air-m4b-tmpl-text-sb ()
   "rt_fatal_str rt_print_backtrace rt_fatal_nl rt_write_cstr rt_d_err_pfx rt_w2s_jev_memo_end rt_jit_invoke_tramp rt_w2s_unwind_try_jit rt_sb_unlock_locks rt_sb_longjmp xstr_19 rt_sb_stack_err rt_d_msg_stk_ovf rt_d_w2s_msg_sb_stack xstr_4 xstr_5 rt_sandbox_fuel_err rt_d_w2s_msg_sb_fuel xstr_2 rt_alloc_slow rt_sandbox_mem_err rt_w1s_arena_grow rt_w2s_large_old_p rt_w2s_alloc_old_large rt_gc_entry rt_gc_grow_for rt_gc_oom rt_prim_oob rt_b_error rt_w2s_error_uncaught rt_d_msg_error rt_w2s_error_join_fatal rt_d_w2s_msg_sb_err rt_w2s_error_format xstr_15 xstr_16 rt_perm_lock rt_sym_lock rt_pool_l0_lock rt_pool_l1_lock rt_ux_fd_lock rt_pool_fut_lock rt_peer_lock rt_w2p_msg_free rt_w2p_pool_try_enc rt_w2p_fut_release_blk rt_d_w2s_msg_clo_jit rt_jit_evacuate_val xstr_33 rt_b_format_sexp rt_w2s_error_join rt_str_append2 rt_d_sp rt_w2s_error_part xstr_18 xstr_20 rt_d_nl xstr_17 rt_sandbox_stack_err rt_d_w2s_msg_sb_mem rt_sandbox_tick rt_sb_chk_cap rt_sb_cap_err rt_w2s_rem_push_obj rt_old_alloc rt_w2s_cstr_len rt_w2s_cstr_eq rt_w2s_str_has_nul rt_w2s_check_no_nul rt_err_not_str rt_w1s_io_err rt_w2s_str_from_buf rt_str_alloc rt_d_empty rt_val_empty_str rt_w2s_str_from_cstr rt_find_export rt_w2s_jit_cache_cells rt_d_w2s_jit_cache xbx_db_ xbx_db_2 rt_w2s_host_export_cached xa_exports_table rt_jit_lookup_sym rt_build_jit_symalist rt_w2s_symalist_heap rt_w2s_symalist_perm rt_jit_symtab rt_perm_alloc_try rt_b_cons rt_apply_list rt_w1s_apply rt_err_notfn rt_w2s_unpack_chunks rt_w2s_install_jit rt_w2s_jit_mmap rt_w2s_now_ns rt_w2s_jev_charge rt_w2s_jev_depth_inc rt_d_w2s_msg_depth rt_w2s_jev_depth_dec rt_w2s_jev_memo_sync rt_w2s_jev_memo_get rt_w2s_jev_memo_put rt_alloc rt_rem_slot rt_w2s_jev_rawbox rt_w2s_jev_tagbox1 rt_w2s_jev_rec rt_w2s_jev_map rt_w2s_jev_hnode rt_w2s_jev_vec rt_w2s_jev_pair_mark_clean rt_w2s_jev_pair_copy_prefix rt_w2s_jev_pair_finish_prefix rt_w2s_jev_pair rt_b_string_to_symbol xstr_85 rt_w2s_cleanup_jit_chain rt_sb_parse_cap_tok rt_w2s_sb_is_all_str rt_w2s_sb_parse_str_csv rt_sb_parse_caps rt_b_xa_jit_call rt_d_w2s_msg_nojit rt_d_w2s_msg_jit_oom rt_err_catch_depth rt_bad_ret rt_d_w2s_msg_notfound rt_d_w2s_jit_comp rt_d_w2s_msg_sb_jitcall xstr_28 xstr_31 xstr_32 xstr_34 rt_w2s_jit_cli_cleanup rt_multicore_active rt_w2s_jit_cli_exec rt_d_w2s_jit_dem rt_w1s_str_from_cstr xstr_21 xstr_22 xstr_25 xstr_26 xstr_27 rt_w2s_capture_sb_stats rt_w2s_sb_runner rt_d_w2s_jit_sb xstr_37 xstr_38 xstr_39 rt_w2s_sb_early_err rt_w2s_iso_mk_pair rt_u64_to_val rt_d_w2s_err rt_intern_buf xstr_7 rt_w2s_sb_common rt_d_msg_not_num rt_d_w2s_msg_sb_lim rt_d_msg_not_str rt_d_w1s_io rt_d_w2s_msg_sb_nested rt_d_w2s_msg_sb_arity xstr_42 xstr_43 xstr_44 xstr_45 xstr_46 xstr_47 xstr_48 rt_b_xa_jit_sandbox rt_b_xa_jit_sandbox_stats rt_w2s_iso_enc_u8 rt_w2s_iso_enc_u32 rt_w2s_iso_enc_i64 rt_w2s_iso_enc_bytes rt_w2s_iso_count_hnode rt_w2s_iso_enc_hnode rt_w2s_iso_enc_val rt_w2s_iso_encode_into rt_w2s_iso_dec_u8 rt_w2s_iso_dec_u32 rt_w2s_iso_dec_i64 rt_w2s_iso_dec_val rt_big_norm rt_b_map_put rt_b_make_map rt_w2s_iso_decode_from rt_w2s_emit_bpf_ins rt_build_seccomp_bpf rt_w2s_iso_mk_err rt_w2s_iso_now_ms rt_div_zero rt_w2s_iso_write_timed rt_w2s_iso_read_timed rt_w2s_iso_read_exact rt_w2s_iso_write_all_chk rt_w2s_iso_wait_reap rt_w2s_iso_reap_err rt_d_w2s_iso_seccomp rt_d_w2s_iso_xcpu rt_d_w2s_iso_segv rt_d_w2s_iso_term xstr_24 rt_w2s_iso_move_fd_ge2 rt_w2s_iso_dup3_retry rt_b_xa_jit_sandbox_isolated rt_d_w2s_iso_forms rt_d_w2s_iso_fn rt_d_w2s_iso_args rt_d_w2s_iso_caps rt_d_w2s_iso_limits rt_d_w2s_iso_enc rt_d_w2s_iso_pipe rt_d_w2s_iso_fork rt_d_w2s_iso_dashdash rt_d_w2s_iso_notc_flag rt_d_w2s_iso_strict_flag rt_d_w2s_iso_f_call rt_d_w2s_iso_f_args rt_d_w2s_iso_f_arg rt_d_w2s_iso_f_intarg rt_d_w2s_iso_f_farg rt_d_w2s_iso_f_farg2 rt_d_w2s_iso_f_larg rt_d_w2s_iso_f_lman rt_d_w2s_iso_f_out rt_d_w2s_iso_f_oelf rt_d_w2s_iso_f_ohex rt_d_w2s_iso_f_jit rt_d_w2s_iso_f_gcsz rt_d_w2s_iso_f_gcth rt_d_w2s_iso_f_bench rt_d_w2s_iso_f_rinit rt_d_w2s_iso_f_rstep rt_d_w2s_iso_f_rrep rt_d_w2s_iso_f_tsep rt_d_w2s_iso_f_sfile rt_d_w2s_iso_f_s rt_d_w2s_iso_self_exe rt_d_w2s_iso_worker_flag rt_cli_argc rt_cli_argv rt_d_w2s_iso_timeout rt_d_w2s_iso_inv_rep rt_w2p_validate_wire rt_d_w2s_iso_mal_rep rt_d_w2s_ok rt_d_w2s_iso_arity xstr_175 xstr_176 xstr_177 xstr_178 xstr_179 xstr_180 xstr_181 xstr_182 xstr_183 xstr_184 xstr_185 xstr_186 xstr_187 xstr_188 xstr_189 xstr_190 xstr_191 xstr_192 xstr_193 xstr_194 xstr_195 xstr_196 xstr_197 xstr_198 xstr_199 xstr_200 xstr_201 xstr_202 xstr_203 xstr_204 xstr_205 xstr_206 xstr_207 xstr_208 xstr_209 xstr_210 xstr_211 xstr_212 xstr_213 xstr_214 rt_w2s_iso_set_rlimit rt_w2s_iso_prctl rt_sandbox_worker_main rt_parse_lisp rt_d_w2s_iso_none rt_d_w2s_iso_rep_big xstr_86 xstr_87 xstr_88 xstr_89
 I14dC8rAAAAAoD 4eOAAAwvBAAAA8QB4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w xAcZIdMBlAOAAAAAAAAAIlI7dNM AAAAAg0xAiGEBAA AAAAAk7BAAAAIdMgwBRAAA VhUilrmATFkV VhUilrGAINI7IgO Il43IloxoD lx0icUC+BAAAMlD3PYI lh0xEUC4AAAAAAAAAMM 4eOAAAwvBAAAA8QB4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM 4eAAAAQZIdMBlAOAAAAAAAAADD 4GAAAAQZIdMBlAOAAAAAAAAADD xAcZIdMBlAOAAAAAAAAADD lh0xEUC4AAAAAAAAAgUis31w VhUilrGAINI7IgUi9BP6 IdMw/////XGSHTQJgDAAAAAAAAASL2F8IlI7dNM xAcMSHTyFFDwBtLBAAAAlxUicUC2AAAAM1YXQUGTJyRJgDAAAgUis31w IdMw/////XGSHTQJgDAAAAAAAAww xAcZIdMBlAOAAAAAAAAAItYXwjUis31w I1IeCgO 4eAAAAQMSH0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASL2F8IlI7dNM 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD MlI8lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM IlI+lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM INI7ogUi7jUi1BOSJWF2oD IlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM ItYRQj0i4BBSLWH4ItYVYjO VhUilr2ATFkV INI7AhUi7jUi1hNSJWF0oD I14Q7z0idhqSLyH2Qg0i1hNSLWF0oD ItYRgi0gAHASJWEoItYRgy0idhKT5gNfDjbAAAAAIlYRwy0idBbTFuNdYkUjGtASL2EqIFc4DgUj8gATJ6P6 MlI8lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w VhUilrGBTFkV Il43ItYd4i0idBPTLWH6MtYfgjUis3V6 IlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w lh0xEUC4AAAAAAAAAgUifjO Il43ItYdgj0iVhNSL2F8MtYdojUis3V6 ItYXwz0i1hOSJyeXDD IVIwPQogAAAAlh0xEUC4AAAAAAAAAgUifjO lx0icUC4AAAAJlz41BCSJWEolx0icUC2AAAA4eAAAAQSDufAI9gTQj0iFB66Fo7BAAAAFFz2lxUicUC4AAAAIVo001ASL2F8MtYdojUis31w JloxIl43IloxoD IlI+lh0xEUC4AAAAAAAAAMM 4aAAAAQZIdMBlAOAAAAAAAAADD 4+LAAAQZIdMBlAOAAAAAAAAADD lh0xEUC4AAAAAAAAAg0idBPSJyeXDD VhUilrWBTFkV I1IcQ8LCAAAAoD ItYfQjUiGjO ItYfYjUiGjO 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IFIww+//Bg0xAIAAAAASLWEgIFIw4+//Bw0idhLTJiBSLWEgIFIwA///Bw0idBLTJiBSLWEgIFIwI///Bw0idhKTJiBSLWEgIFIwQ///Bw0idBKTJiBSLWEgIFIwY///Bw0idhJTJiBSLWEgIFIwg///Bw0idBJTJiBSLWEgIFIwo///Bg0xAAAAAAASLWEgIFIww///Bg0xAAAAAAASLWEgIFIw4///Bw0idhITJiBSLWEwMtYXAyUiYCZAAAA6 Ml4/IloxoD Iloxlh0xEUC4AAAAAAAAAg0i9BI6 lx0icUC4AAAAJlz41pDSJWIc////lx0icUC2AAAA4eAAAAQSDufAI9gTQn0g7LASP4EyJN4+Dw0DOBMSJWFqItYhw9///v+EIdcRoeAAAAQuHAAAAEEuHAAAAUUMbXGTJyRJgDAAAgUhA/AhkDAAAw0idhZTFuddag0iVBMTL2FuMlomgHAAAw0idBLTJqJ6BAAAItYVAjUiKiRAAAATJKIIBAAAMtYXoyUiaiSAAAASJKIMBAAAlh0xEUCACAAAAAAAAUGSHTQJIDAAAEAAAAASJecM2Hj0xkcRxAcRxkM6 MtYXI3UhbTnPItYfoyUiejO IVIwPQ4oAAAAIl4xMlo9oD lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w ItYRAz0idhITJiJkBAAAItYfAi7CAAAA+CAAAIwDFgUjFA BAAAAg7BAAAAlh0xEUC4AAAAAAAAAgUis31w IFIwI///Bg0iNhJSLmIKBAAAIlICItYRIiUgAj+//HASHDAAAAAAItYRIiUgAD///HASHDAAAAAAItYRIiUgAj///HATL2FkMlIGItYRYy0idhITJiJkBAAAoD I1IcQ8LEAAAAoD lh0xEUC4AAAAAAAAAg0i9hISJaM6 ItYRYj0goLASNCHEItYfAiO IVIwPQoCBAAAIl4xMlo/oD ItYTYyUihCaAAAATLmKcBAAAlh0xEUC8BAAAAAAAAUGSHTQJAFAAAEAAAAASL2EwIdcQQAAAAAASL2EmIdcgAHAAAAAAAAASL2EqIFc6DgUg5DAABAwcFkLAAEAAIFY+AAAQAYXB5CAAABASLWFmIloiYHAAAw0idhaSBuPAAAQAydQuAAAABs+AMlY2INYwBgUiKi//AAASLWFiIFowAAAACgUiHj0i1hI6 Il4wItYRYi0xAidAAAAAAAAAIdMg4/PAAAAAAAATL2FuNV420lASL2HwoD I1IeQ47AAAAAoD AAAAEgUg5DgyauzfGgUiNB76Ig0xFBLAKr5OItYfYjO IdMAoBDAAg0xAhABAAAAFFz2KlIXYDRQ7GAAAAgTJSH2QE0uCAAAA4Ui8hNEIlYhA9///jUiNCz///fuDAAAAgUwhPASBgMSDCMEMtYXYzUiYg0iFC0///PSDicBI1YjA8///jUiBw0idC2///PTJmFCI1YP MtYXoWGTJyRJAIAAAUGSHTQJIDAAAEAAAAASJqMTLWEsMtYTA7rAAAAA5GAAAAA6 JloxItYRgy0idhJTJiJGBAAAMtYXQyUiYCSAAAATL2FiMlImoEAAAw0idBITJiJMBAAAMtYn49///zUiYCeAAAATL2Jc////MlImoHAAAw0idi2///PTJiJkBAAAIdMgoGAAAAAAAAATL2F0lxUicUCy/DAAMtYXI3Uhb/AheDAAAg0iFC2///PSLiHGoD Jl4xItYhg9///j0i4BC6 IlYRYj0iFC2///PSLiHKoD IlYRQ/LOAAAAoD IdMAohDAAg0xAhQBAAAAFFz2KlIXYDRQ7GAAAAgTJSH2QE0uCAAAA4Ui8hNEIlYhA9///jUiNCz///fuDAAAAgUwhPASBgMSDCMEMtYXYzUiYg0iFC0///fuEAAAAgUwhPASBgMSDCMEMtYXQzUiYg0iFC0///PSDicBlh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w Il43Mlo9ItYXwz0i1hOTL2H4IlI7dlO ItYvY9///j7CAAAA+CAAAEwDFgUjFA IN4xCg0i1hMSLWFuoD IVIw51BSHD8/////lh0xEUC4AAAAAAAAAg0idBPSJyeXDD IVIw4BFSL2H6ItYdIjO ItYdQj0gGDBSLWFyIFs4Dg0i9hOSL2F8IlI7dlO IVIw4xESL2H6ItYdQjO ItYdgj0gGDBSL2H6ItYVQj0idBPSJyeXpD IdMw/////XGSHTQJgDAAAAAAAAASJyeXDD Id8RQAAAAAQMAXGSHTQJgDAAAAAAAAww ItYfgjO IdMQQAAAAAAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM ItYRgj0xABBAAAAA4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD IdcQQAAAAAAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w IdMw+////XGSHTQJgDAAAAAAAAASJyeXDD IN4xCgUis3V6 I1IcQg0i9i0///P6 INIwQkUiDBRSHPEG ItYfAirPAAAA+mAAAAwDFg0i9BI6 I1IeQ4rAAAAAoD ItYf4i7CAAAA+CAEABwDFgUj9A IN4xCg0idBPTLWH6MtYfgjUis3V6 ItYfIi7AAAAAPUASL2Hg46DAAAgvJAAAA8QBItYfAiO ItYfIi7AAAAAPUASL2Hu4uAAAAgvAABQA8QBItYfAi0idBPTLWH6MtYfgjUis3V6 /eAAAAgvEAAAAgO /mAAAAgvAAAAggO /GAAAAgvJAAAAgO /aCAAAgvBAAAAgO M1Ynwz///zUidhKTJ+dM2jO I1Yjw7///j0D/CsZJGASLWEqIlYQIgUiKjbPBAAA/GAAAAgvAAAAA8QBIVIw0xAunDAAA87eAAAAPUAuJAAAA8LAAAAA+CAEABguDAAAAEkuiAAAAk0xA/////fQ5CAAAAwDFgUiFhaSJOMSFCsfJgUg4DA8//vdMg75AAAA/GAAAAwDFg0i9hKSNeHFx8vuEAAAAgO IVIw1xAunDAAA8bAAAAAPUASLWEqEtIWUwUidBaSDufA8lQSBuPAAAEA2xAunDAAA8bAAAAAPUASL2HqI14dYg0iVBaM/jO IVIw1xAunDAAA8bAAAAAPUASNWIA////IlYRYi0i9hKSDeMGItYdgiUiCjO JloxItYRQi0iACXAAAASFCMdDkUiFnUjGtPTLiHEMtIWYwUidBLSNWA Il4xItYRIj6B0dAuAAAQAsOBIFM+DgUg4DAEAAAfUgUg4DAAABgfFgLAAAEAIlYRguOCIdcRgCAEAAASLWHqINoxYg0iVBK6 IVIw+lATL2FoMlD22pESN2D ItYdoi0gGjBSJesuAABAAgO IlYRgmUiDjUhA7XCIFI+AABAAYHD4eOAAAwvBAAAA8QBItYRgi0iNhKSjBdiRRBSNCFBI1YcU8bAAAAAoD 4eOAAAwvAAAAA8QB4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IN4xCg0xFh/BAAAAoD
+=IAHAhAfAyA1AdA6AUA8A9AWAXA/ABBCBDBEBHBLBMBNBRBTBUBWBVBaBdBeBfBgBhBiBkBFAlBmBnBqBrBtBuBvBwBxByBzBsBvA2B3B4B5B6B7BHCJCRCSCXCdCrCsCtCuCvCwCxCyCzC0C1C2C3C4C8C9C+CYC/CADCDDDEDFDGDHDNDODPDiEjEkE
 AA U20 ^BACADAEAFAGAHAIAJA $19:Ml2cwVkcy9mc6AC !AA0 VhUilrWATh0gsDGSJufZItIBlAUAAAASFC8DFmNAAAQZItIBlAAAAAATLiJo3DAAMlYXojO @FA MtYXo3UhbXnVI1YP @KA #AA @DA Ilo3/KAAAAA6 @DA Il43oD @CA oD @BA #BA I1YRQiUiYUGSHTQJAIAAAAAAAAQZIdMBlgMAAAQAAAAAItYfojUiC7bAAAAAxkcRxAcRxkM6 @GA #BA lh0iMUCAAAAAlh0xEUC+BAAAAAAAAg0g4LQdWwUihCaAAAASLGJcBAAAIVo00NQSJWNSDi/A1pSZItIBlAZAAAASFCMdMg0iJC79AAAS5gcdFgUiYvOCIl43oD @HA Il4wIl43oD @IA Il43oD @JA 4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w
 LA U6 ^MAAANA $4:TRXYjtGIvZXZyZGbvdnC $5:TFmbkJ2b4Byc0F2YrBCbp1Wa0BSZ4NWZlRWZkB !LA0 lh0iEUCQBAAAINI+CQHEI1YP @OA IN4xCkO @AA I1YP @PA IN4xCkO @AA
 QA U3 ^RAAA $2:TFmbkJ2b4BiZ1VGbgwWatlGdgUGejVWZkVGZ !QA0 I1YP @SA IN4xCkO @AA
@@ -81214,6 +81393,7 @@ kE U90 ^ED7A/CRA4DbClEGAmEdC0CnEFD8C+CjEiE $85:vtG $86:TFmbkJ2b4BiZ1VGbgwWatlGdg
 (def xa-air-m4b-tmpl-text-par ()
   "rt_b_string_to_symbol rt_w2p_s2sym_bad rt_intern_buf_ptr rt_multicore_active rt_intern_buf_long rt_w2p_s2sym_cold rt_intern_buf rt_sb_stack_err rt_str_range_to_sym rt_w2p_srsym_slow rt_w2p_sym_c1_miss rt_d_w2p_mask8 rt_w2p_intern_str_short xbx_dr_ xbx_dr_19 rt_spin_lock rt_spin_unlock rt_w2p_tc_lock_set rt_w2p_tc_lock_clr rt_perm_alloc_try rt_perm_ptr rt_perm_end rt_perm_lock rt_sandbox_mem_err rt_perm_alloc rt_gc_oom rt_prim_oob rt_w2p_alloc_local_id rt_next_local_id rt_w2p_semi_sz rt_semi_size rt_w2p_sym_find_range rt_w2p_sym_find_bucket rt_sym_buckets rt_w2p_copy_lower rt_w2p_perm_sym_str_ptr rt_w2p_perm_sym_str rt_w2p_perm_alloc_sym rt_intern_buf_miss rt_str_alloc rt_d_w2p_msg_intern_heap rt_fatal_str rt_rem_slot rt_alloc rt_d_empty rt_val_empty_str xstr_37 rt_w2p_enter_multicore rt_w1s_freeze_val rt_gc_entry rt_sym_lock rt_w2p_alloc_thread_tc rt_node_id rt_w2p_dead_push rt_dead_thr_lock rt_dead_thr_head rt_w2p_tid_dead_p rt_div_zero rt_d_w2p_proc_task xbx_dr_17 xbx_dr_20 rt_w2p_reap_dead_threads rt_w2p_msg_alloc rt_msg_slab_lock rt_msg_slab_head rt_msg_slab_cnt rt_w2p_msg_free_sbins rt_w2p_fut_release_blk rt_w2p_msg_free rt_w2p_xf_release_refs rt_remote_pend rt_conn_pend rt_pool_l0_scratch rt_w2p_xf_blk_release rt_w2p_fut_drain_dead rt_w2p_sbin_register_tc rt_w2p_sbin_register rt_w2p_sbin_release_all_tc rt_w2p_sbin_release_all rt_w2p_enc_abort rt_sandbox_fuel_err rt_d_w2p_msg_unser xstr_19 rt_w2p_enc_reserve rt_w2p_enc_u8 rt_w2p_enc_u32 rt_w2p_enc_u64 rt_w2p_enc_bytes rt_w2p_enc_str rt_w2p_enc_hnode rt_w2p_enc_val rt_w2p_encode_impl rt_wire_encode_status rt_wire_encode xstr_18 rt_w2p_dec_fail rt_d_w2p_msg_msg_err xstr_5 rt_w2p_dec_val rt_w1s_str_from_buf rt_b_cons rt_w2p_alloc_vec_nil rt_fbip_map_put rt_b_make_map rt_big_norm rt_w1s_fut_weak_reg rt_alloc_clo rt_w1s_sb_tick rt_wire_decode rt_xheap_copy xstr_7 rt_w2p_zero_qwords rt_w2p_xf_fields rt_w2p_xf_blk_cls rt_w2p_xf_blk_get rt_xf_blk_lock rt_xf_blk_head rt_xf_blk_cnt rt_w2p_xf_reserve rt_w2p_xf_htgrow rt_w2p_xf_addref rt_w2p_xf_val_slow rt_w2p_xf_val rt_w2p_xf_pack_loop rt_w2p_smsg_alloc rt_w2p_xfer_pack_opt rt_w2p_xfer_pack rt_w2p_xfer_fail_msg rt_d_w2p_msg_xfer_bad rt_d_w2p_msg_xfer_cell rt_d_w2p_msg_xfer_big xstr_6 xstr_8 rt_w2p_xfer_raise rt_w2p_xf_reloc_range rt_w2p_xfer_unpack rt_w2p_sym_hash rt_hash_seed rt_w2p_intern_ci rt_w2p_intern_xlong_fold rt_w2p_intern_empty rt_w2p_intern_xlong rt_w2p_sb_sym_cap rt_w2p_intern_long_fold rt_w2p_intern_long_core rt_w2p_intern_fold rt_val_t rt_d_w2p_lc256 xbx_dr_80 rt_w2p_intern_ptr_core rt_const_frozen rt_w2p_sym_c1_ptr_miss rt_w2p_sym_c2_miss rt_err_not_str rt_b_string_downcase rt_str_range_to_str rt_w2p_in_jit_call_p rt_w2p_run_fresh_arena rt_w2p_call_clo_barrier rt_b_xa_try rt_w2p_try_fresh_arena rt_w2p_task_fresh_arena rt_w2p_is_ok_sym rt_w2p_task_vec_entry rt_call_clo_vec rt_w2p_task_fresh_p rt_call_clo_task rt_call_clo rt_err_catch_depth rt_bad_ret rt_call_clo_task_vec rt_w2p_apply1_entry rt_w2p_actor_reclaim_heap rt_w2p_pool_reset_scratch rt_w2p_actor_catch rt_d_err_pfx rt_write_cstr rt_d_nl rt_sb_unlock_locks rt_d_msg_user rt_pool_l0_done rt_pool_l0_job rt_pool_nworkers rt_pool_l1_helpers rt_pool_l1_job rt_w2p_pool_exit_steal rt_sb_longjmp xstr_73 xstr_76 xstr_77 rt_w2p_apply_list_entry rt_apply_list rt_w2p_pmap_chunk_entry rt_w2p_coll_elem rt_b_i64_vec_ref rt_b_f64_vec_ref rt_b_f32_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_ref rt_w2p_pfold_chunk_entry rt_b_add rt_i64_to_val rt_w2p_count_allowed_cpus rt_d_w2p_thread_status xbx_dr_32 rt_w2p_count_online_cpus rt_d_w2p_cpu_online xbx_dr_33 rt_w2p_pool_worker_count rt_w2p_pool_cap_of rt_w2p_pool_nursery_sz rt_opt_sbworker rt_w1s_rlim_inf rt_w2p_pool_alloc_scratch rt_w1s_thp_hint rt_w1s_fut_weak_release_all rt_w2p_pool_enter_steal rt_d_w2p_msg_clone_err xstr_23 rt_w1s_fut_weak_unmap_tab rt_w2p_pool_enc_out rt_w2p_pool_dec_out rt_w2p_pool_check_traps rt_b_error rt_w2p_pool_rec_clear rt_b_format_sexp rt_w2p_pool_prep_job rt_pool_l0_inline_job xstr_20 rt_w2p_pool_enc_entry rt_w2p_pool_try_enc rt_w2p_pool_try_enc_opt rt_pool_exec_task rt_w2p_fut_build_clo rt_w2p_fut_run_entry rt_pool_exec_future rt_w2p_exec_future_inline_try rt_pool_worker_entry rt_pool_l1_done rt_pool_fut_head rt_pool_fut_tail rt_pool_fut_lock rt_pool_fut_ring rt_pool_l0_gen rt_w2p_pool_park_trim rt_pool_wake_seq rt_w2p_pool_init_abort rt_pool_inited rt_pool_ensure_init rt_pal_spawn_thread rt_pool_lock rt_w2p_pool_run_l0 rt_w2p_pool_grow rt_b_pmap rt_err_pair rt_b_reverse rt_pool_l0_lock rt_err_notfn rt_sb_cap_err rt_b_pmap_vec rt_err_type rt_w2p_pool_chunk_workers rt_b_pfold rt_b_par_run rt_pool_l1_inline_job rt_pool_l1_lock rt_b_future rt_w1s_fut_weak_unreg rt_b_futurep rt_w2p_fut_can_cache rt_w2p_fut_cache_and_free rt_b_force rt_d_w2p_msg_not_fut rt_d_w2p_msg_sb_fut xstr_44 xstr_45 rt_w2p_mon_alloc rt_mon_fl_lock rt_mon_freelist rt_w2p_mon_free rt_w2p_actor_ensure_self rt_actor_lock rt_actor_buckets rt_w2p_actor_lookup rt_w2p_actor_unlink rt_w2p_actor_push_msg rt_w2p_actor_send_if_alive rt_w2p_actor_drain_lifo rt_w2p_cap_copy_one rt_w1s_fut_weak_reg_tc rt_w2p_copy_capture rt_b_make_pid rt_d_w2p_msg_pid_rng rt_w1s_chk_cap xstr_10 rt_b_pidp rt_b_self rt_w2p_actor_exit_cleanup rt_w2p_actor_child_entry rt_pal_thread_handle rt_b_spawn rt_d_w2p_sym_noproc rt_d_w2p_sym_error rt_d_w2p_sym_normal rt_d_w2p_sym_down rt_d_w2p_sym_err rt_d_w2p_sym_ok rt_d_w2p_spawn_list rt_err_expects rt_d_w2p_msg_jit_spawn xstr_53 xstr_54 xstr_55 xstr_56 xstr_57 xstr_58 xstr_65 xstr_66 xstr_67 xstr_68 rt_w2p_sb_cap_err_val rt_w2p_err_type_val rt_w2p_send_remote rt_d_w2p_msg_net_err rt_w2p_tcp_lock_until rt_w2p_tcp_write_until rt_w1s_now_ns rt_w2p_peer_lookup xstr_15 rt_b_send rt_d_w2p_msg_not_pid xstr_36 rt_w2p_recv_mbox_impl rt_b_recv rt_b_recv_timeout rt_err_not_num xstr_24 rt_b_recv_stash_take rt_b_recv_stash_put rt_b_recv_deadline rt_b_recv_mbox_raw xstr_11 rt_b_monitor xstr_16 xstr_17 rt_w2p_env_get rt_cli_envp rt_w2p_cookie_get rt_d_w2p_env_cookie xbx_dr_6 rt_w2p_parse_ipv4 rt_d_w2p_localhost xbx_dr_36 rt_w2p_bind_addr rt_d_w2p_msg_bind rt_d_w2p_env_bind xbx_dr_8 rt_w2p_hmac_sha256_raw rt_hmac_sha256_raw rt_w2p_mac rt_w2p_ct_eq rt_w2p_hs_reg rt_hs_next rt_hs_slots rt_w2p_hs_rel rt_w2p_cpend_claim rt_cpend_next rt_w2p_read_exact rt_w2p_nsec_server_hs rt_d_w2p_nsec_magic rt_d_w2p_nsec_lbl_c rt_d_w2p_nsec_lbl_s rt_tcp_conn_cnt xbx_dr_35 xbx_dr_37 xbx_dr_38 rt_w2p_nsec_client_hs xbx_dr_41 xbx_dr_42 xbx_dr_43 rt_peer_lock rt_peer_buckets rt_w2p_validate_wire rt_w2p_tcl_reserve rt_w2p_tcp_conn_loop rt_w2p_tcp_accept_loop rt_b_node_listen rt_d_w2p_msg_id0 rt_d_w2p_msg_cookie rt_listen_port rt_listen_fd xstr_34 xstr_35 rt_b_node_connect rt_d_w2p_msg_nc_cap rt_d_w2p_msg_nc_to rt_d_w2p_msg_nc_sh rt_d_w2p_msg_nc_rst rt_d_w2p_msg_auth xstr_60 xstr_61 xstr_62 xstr_63 xstr_64
 lx0icUC+BAAAMlD3PYI ItIQIUGSHTQJgDAAAAAAAAww 4eAAAAQZIdMBlAOAAAAAAAAADD IlYfgj0iFhOSBCMsBAAAIlYRYnUi7jbAAAAAwn0hDA IVIw0VA6 MtYXYn0iDg0gIHQSJOASNWA IlYRQjUjFA AAAAAUGSHTQJgDAAAAAAAAASJyeXDD MtYXYn0iDg0gg7fSJOATL2F4Jd8A AAAAAEDwlh0xEUC4AAAAAAAAAgUis31w xAcZIdMBlAOAAAAAAAAAIlI7dNM xAcZIdMBlAOAAAAAAAAADD 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM lh0xEUC4AAAAAAAAAgUis31w I1IeCgO ItYfgjO 4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w lh0xEUC4AAAAAAAAAg0idBPSJyeXDD IdMABAAAA8rAAAAAoD 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM MlYXwjUjFA IVIw0lASL2H8oD MtYXon0xDA IlI+lh0xEUC4AAAAAAAAAgUis31w AAAAAg7BAAAAlh0xEUC4AAAAAAAAAgUis31w ItYRwj0xAhAAQAAAIdMQQAAAAAASJeM6 xAcZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM Ilo/lh0i8UCAAAAApD ItYRoj0iAgUhATHFItISQobAAAAAIFs48gUCRjUiIBBuHAAAAUGSHTQJgDAAAAAAAAASL2F8IlI7dNM VhUilrmATFkV 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD ItYfgj0i1hM6 ItYfgj0i1BM6 ItYfgHj9oD ItYRgj0iAgUhAXHR4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD xYPSP4r9AhIdRgBSDKcAIlIUIg7BAAAAlh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM 6KAAAAQQ7KAAAAQZMlIHlgNAAAATN2FElxUicUC4AAAAItYXwjUis31w VhUilrGAINI7IgO VhUilrGAINI7IVGSHTQJgDAAAAAAAAA6 lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM IlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM INo/BUXDI1YeJgUOX/ghiCAAAg0g+TQdJgUj5VAS5ctdZh0g+PQdJgUjxVAS5YtdKgUiBHDwpHMAAAwixFASNmXBIFo/AAAAEcXCI1ID3gUORbnCIlYwxAc6eCAAAg0iFBOSNywNIlICoD IlI2lh0xEUC4AAAAAAAAAg0idBPSJyeXDD 4GAAAAQZIdMBlAOAAAAAAAAADD 4GAAAAQZIdMBlAOAAAAAAAAAIlI7dNM ItYRgXGSHTQJgDAAAAAAAAASJyeXDD ItYRwj0xABDBAAAAxAcZIdMBlAOAAAAAAAAAIlI7dNM IVIwPQovAAAAJlIwI1Iewg0i1BNSLWFyIVo0+JFSJGNSDqPQzdDSBn+A0RBTL6BTJ+BSDaMCIN4xIg0gpHQdsj0gifAdpw0D26BRI+BSDacAIN4xBg0gqHQdrvuEIFc6DMPSli0gifAdFgUiRPPpItYTIj0gBjRSJiEEItYTYn0uAAAAAAAAAAITJkdSJiEGMtYXI3UiYBSSHDEKAAAAAEj0BtrAAAAAlxUicUC2AAAAM1YXQUGTJyRJgDAAAg0idBPSJyeXDD INIwCUGSHTQJgDAAAAAAAAww ItYRoXGSHTQJgDAAAAAAAAASJyeXDD INIwDUGSHTQJgDAAAAAAAAww ItYXwjUis3V6 IlowIFo4//DAAgUiBnO I1oQDUGSHTQJgDAAAAAAAAww IloyIFjwIFA8IFIwVwnS/h09inUiAnUMQzUiAjUwoDSSxAMSLWA IlowIFjyIFYwZwnS/h0gJHASP8a0IlY0IFc6ggUMKj0iNA IFo4//DAAg0iMENSFm8DEaFAAAASLGFCMtoQGk0g4TQdIsoUOgUOCTHSItYSYseIP8BgAAAAAg0iRhATLKkBJNI+EUHCLKlDIljw0tASLmEGIVYy1F+6SgUjBNQZIdMBlAOAAAAAAAAADD I1YQDUGSHTQJgDAAAAAAAAww IlowIFjyIFYwWwnS/h0gJHASP8a0IlY0IFc6ggUMKj0iNA IlIylh0xEUC4AAAAAAAAAMM I9wvHgUgg///AAASL2A IlowIFjyIFYwXwnS/h0gJHASP8a0IlY0IFc6ggUMKj0iNA IFo4//DAAg0iMENSFm8DEaGAAAASLGFCMtoQGk0g4LQdTsoUOgUgi///AAAS5I8DE2EAAAA ItYSYsuJP8BRAAASLGFCMtoQGk0g4LQdPsoUOgUgi///AAAS5IMdLg0iJhBSFmcdavuEI1YQDUGSHTQJgDAAAAAAAAww IlowIFjyIFYwYwnS/h0gJHASP8a0IlY0IFc6ggUMKj0iNA VhUilrWATh0gsDCSJWF6IlYTgjO Il4wM1IW9Hk9DfwDFiPAAAQZItIBlAUAAAASDivAPQY5AAAA lh0iEUCEBAAAINI+B8AhSDAAAg0iFA IVIw1VQ6BDAAAUGTLSRJAAAAAwUiVhdZItIBlAJAAAQZItIDlgJAAAASBgMTNiVAMlYXQn0iCC/HBAAT5g9DEqGAAAASFCMdWh0iFhNSBCMAAFAAxkMSJeMSP4b86CAQAAASFKtf4gUgm/PAAAAS4GQABEQABEQAI9wrGjUiHg0gHjASDqOCINo+I037IVo001AQIeDSDecAINo6BU38ItYRYz0idBNTJiJ8fEAAItYRYjUgADAQBAATL2F4MFA2MtYXozUiYgUiYhASJidZIdMBlAOAAAAAAAAAItYXwjUis31w INI6Fg0i4BBSLiFGoD lh0xEUC4AAAAAAAAAMM Il43Mlo9oD 5eAAAAQM2rrAAAAAoD 4qMAAAgvACAAAEkuAAAAAEEuAAAAAEUuAAAAA8QBItYF I14dC8rAAAAAoD VhUilr2ATFkV VhUilrGBTFkV AAAAAgUiFBLSLWEwMtYXIzUOY/QjdCAAAA J1oR7j0iNBNTL2FwMFQ2ItIRIDBTNuF/BZ/wH8QhcCAAAw0ibxQSDufAPUojAAAAIl4xJlo2Mt4WEE0/TnUjPtfZItIFlABAAAQZItINlgBAAAAS5EtcFgUOxLnGItYVAjUwiPASDKMEI1IPRgUiGjO rnATL2FwKlIRZDBSLWEwINIwBgUiFBMSJWEsMtYXIzUOY/Ajj9///zUi4XGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD Il4wIlYT4iUiFBKTL2FwMlT2P0oQBAAAJtIfPvASJiPSBD+AIFM+DgUO4T3BoD IlI2lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w Il4wIlYT4iUiFBKTL2FwMlT2P0YzAAAA 4SAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM IlYRYjUhAXHEI1YB ItYfYjO IlIWkwUi4xCTJCHNMtYXYzUiYxDSL2EwIFc4DgUiIRESL2EuIFc4DgUiIx06tx0idhsSLyg2Jl4yJF86gwUidBMSJicQ7+////PThgNSJWEuIt4X4w0i3hBSN2D 5eAAAAQM2rLBAAAAoD IlIWkwUiwxCSL2EwIFc4DgUiIRDSL2EuIFc4DgUiIxz6Iw0idhsSLSg2Il4xr/CSL+FOMtYXI70i0oNSN2D IlIWkwUiwxCSJeM6 IVIw1dgvBAAAAsuAxYPSFafdLY/wHQXPIN4+HQ3NIl436GAAAAA6 lh0xEUC4AAAAAAAAAg0iNBNSLmEKItYVIjUwiPASBENSJGA6 rvBSL2E0ItYSog0iVhMSBL+AIFQ0IlYGoD Il4z4qMAAAgvBCAAAo7////fBpLAAAAABhLAAAAABlLAAAAAPUASL2H6oD 4GAAAAA8J9QwDA IdMAAAAAAgUjFA ItYXwz0i1hOTL2H4IlI7dNM lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w ItYRYj0gAHASJWE2IlYRgi0iFhNTL2F4MlD2PwYd//// MlI8lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNM I1IS+bfwHQXDIl4xoD JloxrPQSJaMSJ+NSJaMSLWF45GAAAAA6 Il43IloxItYVgHTyItYXwz0i1hOSJyeXpD ItYRgj0i4hivBAAAAgO IdMw/////XGSHTQJgDAAAAAAAAASJyeXDD IlIylh0xEUC4AAAAAAAAAgUis31w IN4xCgO ItYfIj7CAAAA+CAAgAwDFg0i9BO6 Il4xIlo3ItYXwjUis3V6 4eAAAAASL2F8IlI7dNM xAcMSH0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASJyeXDD VhUilrGAINI7IhUj9A IdMw/////XGSHTQJgDAAAAAAAAww 4CAAAAASP8LwmFUiDZA VhUilrGAIFI7IFAAAgUi9BPTN2Js+///MlYXon0xDA ItYdQj0iVhNSL2EuoD AAAAA0Uiaj0i9BPu2AAAA4bAAAAA6SBAAAQQ4CBAAAwDFgUhAj3F4GAAAAQZIdMBlAOAAAAAAAAAIlI7dNM MtYXgj0xA/////P8J9QwDA 4KAAAAQZIdMBlAOAAAAAAAAAIlI7dNM ItYfgj7AAAAAPUASNWA ItYfAj7AAAAAPUASNWA IdMw/////XGSHTQJgDAAAAAAAAASL2F8MtYdoz0i9BOSJyeXDD
+=PAQARASATAYAbAdAfAgAiAjAkAlAmAvAzA1A4A9A+ACBEBKBLBMBNBOBPBTBUBVBWBXBYBZBaBbBcBdBfBiBsBtBvBwBxByBJB2B3B4BFB5B6B7B8B9B+B/BFCGCHCICKCLCMCNCPCQCMARCVCKAXCYCEACABAOCFAJAcCdCgChCjClCmCeCqCrCsCuC+CADBDHDlBKDNDQDSDVDtCYD5CcDdDeDgDiDlDiCnDmDoDDBpDqDrDsDtD2D4D7D9DDEGEHEKEMENEOEPEUEXEYEbEcEdEeEfEgEiEjEnEoEpEqEsEAFBFCFJFMFNFOFRFSFTFUFWFZFbFeFhFlFnFoFpFsFtFvFFFEFwF4FHF+F/FAGBGCGJGRDFE8D0D
 AA U10 ^BACADAEAFA !AA0 I14R+j6B1RESLenBINo/IIXMIFo/AIAAAY3HItYB @DA IVIw1NRZItIBlg9/AAASFC8fFkO @FA IN4xOkO @EA IN4xOkO @CA FFz2pD @BA
 GA U2 ^CA !GA0 #AA @HA pD @CA
 IA U20 ^JAKALAMAEA &19:NA !IA0 .A .LOA .N0 .N255 .N65535 .N16777215 .N4294967295 .N1099511627775 .N281474976710655 .N72057594037927935 IN4xOgUiwjUCQjUC4j6BPUoFBAAAIt4R4jUOW/whAEAAAgUiBjUwhPAS5o8DHCPAAAASJGPSBn/AJlI0JlC8JFM+DwUjM8QTNC1/JNo+HMXCINYwIgUOBbnLJNI+IIXHJFI+AIAAAc3CMl4zMloxpD @EA IN47OkO @JA Ml4zMloxpD @MA JtYAI1YD @OA KtIDBjUIIzUiBjUwhjDSJKMSJoMSJCdS7WBfK9Xu5djnJ9wrDjUwoLDSJGMSBGO8/AAAlh0iEUCAAAAAlh0i0UCkAAAAlh0i8UCmAAAAIFg/INoxBg0i4C/HBAAS5cfdSgUgADAQBAASBgMSLCDS5YNdLwUiPzUiGnO @KA #BA IN47OkO @JA IN47OkO @JA
@@ -81426,6 +81606,7 @@ FE U8 ^3D !FE0 ItYB @3D IFM6Ig0g4/wfZg0g4HQfFgbAAAAAlh0xEUC4AAAAAAAAAMMuPAAAAUGS
 (def xa-air-m4b-tmpl-text-pal ()
   "rt_pal_init_fsgsbase rt_pal_map_open_flags rt_pal_map_os_errno rt_pal_neg_errno rt_pal_neg_errno_raw rt_pal_mmap_anon rt_pal_mmap_anon_raw rt_pal_munmap rt_pal_munmap_raw rt_pal_mprotect rt_pal_madvise rt_pal_mmap_file_ro rt_pal_jit_wx rt_pal_open rt_pal_close rt_pal_read rt_pal_write rt_pal_stat rt_w1s_stat_path rt_pal_fstat rt_w1s_stat_fd rt_pal_mkdir rt_pal_unlink rt_pal_rename rt_pal_readlink rt_pal_getcwd rt_pal_chmod rt_pal_fcntl_nonblock rt_pal_fcntl_cloexec rt_pal_clock_ns rt_pal_nanosleep rt_div_zero rt_pal_getrandom rt_pal_exit rt_pal_pipe rt_pal_self_exe rt_pal_posix_spawn rt_pal_thread_spawn rt_clone_thread rt_pal_spawn_thread rt_pal_thread_handle rt_pal_thread_tryjoin rt_pal_thread_join rt_pal_tid rt_pal_stack_limit rt_main_stk_limit rt_pal_stack_limit_raw rt_pal_sched_yield rt_pal_futex_table_init rt_pal_futex_table_destroy rt_pal_futex_wait rt_pal_futex_wake rt_pal_sockaddr_to_darwin rt_pal_socket rt_pal_bind rt_pal_listen rt_pal_accept rt_pal_connect rt_pal_sendto rt_pal_recvfrom rt_pal_setsockopt rt_pal_getsockopt rt_pal_getsockname rt_pal_shutdown rt_pal_poll rt_pal_sys_mmap rt_pal_sys_openat rt_pal_sys_getrandom rt_pal_sys_clock_gettime rt_pal_sys_nanosleep rt_pal_sys_futex rt_pal_sys_fcntl rt_pal_sys_accept4 rt_pal_sys_ppoll rt_pal_sys_pipe2 rt_pal_sys_mkdirat rt_pal_sys_unlinkat rt_pal_sys_renameat rt_pal_sys_readlinkat rt_pal_sys_fchmod rt_pal_sys_fchmodat rt_pal_sys_wait4 rt_pal_sys_kill rt_pal_sys_dup3 rt_pal_sys_ioctl rt_pal_sys_enosys0 rt_pal_sys_enosys2 rt_pal_sys_enosys3 rt_pal_sys_enosys4 rt_pal_sys_enosys5 rt_pal_sys_sigaction rt_pal_sys_prlimit64 rt_pal_sys_getrlimit rt_pal_sys_statx rt_pal_sys_fstatat rt_ffi_trap_msg rt_fatal_str rt_ffi_i64_to_val rt_i64_to_val rt_ffi_u64_to_val rt_u64_to_val rt_ffi_val_to_i64 rt_val_to_raw_i64 rt_ffi_val_to_u64 rt_d_ffi_int_ovf rt_err_not_num xstr_17 rt_ffi_val_to_i32 xstr_5 rt_ffi_val_to_u32 xstr_4 rt_ffi_val_to_f64 rt_f64_unbox rt_ffi_val_to_f32 rt_ffi_val_to_bool rt_ffi_box_f64 rt_f64_box rt_ffi_bool_to_val rt_val_t rt_ffi_cstr_to_val rt_d_ffi_cstr_term rt_str_alloc rt_d_ffi_null_ptr xstr_20 xstr_21 rt_ffi_val_to_cstr_buf rt_err_not_str rt_d_ffi_oob rt_d_ffi_cstr_nul rt_gc_oom xstr_31 xstr_42 rt_ffi_cleanup_free_node rt_ffi_cleanup_pop_one rt_ffi_cleanup_unwind rt_ffi_set_last_err rt_ffi_set_last_err_val rt_d_ffi_generic_err rt_ffi_ptr_add_raw rt_d_ffi_ptr_ovf xstr_10 xstr_11 rt_ffi_ptr_add rt_ffi_read_bytes rt_alloc xstr_15 xstr_16 rt_ffi_write_bytes rt_err_not_u8v xstr_19 rt_ffi_read_str rt_ffi_read_cstr xstr_25 xstr_26 rt_ffi_read_i64 rt_ffi_write_i64 rt_ffi_read_f64 rt_ffi_write_f64 rt_lib_abi_version rt_lib_lock_acquire rt_lib_lock_release rt_lib_set_init_err rt_lib_free_perm_slabs rt_lib_free_scratch rt_lib_release_msgs rt_lib_drain_orphans rt_lib_free_orphans_raw rt_lib_actor_detach rt_lib_tc_free rt_w1s_fut_weak_release_all rt_w2p_sbin_release_all_tc rt_lib_tc_destroy rt_lib_alloc_tc_raw rt_init_main_tc rt_cli_argc rt_cli_argv rt_hash_seed rt_sym_buckets rt_val_empty_str rt_str_empty rt_d_sym_t rt_intern_buf rt_lib_init_globals_on_tc rt_freeze_const_globals xa_init_program rt_lib_release_globals rt_lib_init_rollback rt_lib_do_init rt_lib_ensure_init rt_lib_init rt_lib_attach_tc rt_lib_thread_detach rt_pal_sched_yield_raw rt_lib_thr_key_set rt_lib_thr_key_clear rt_lib_stop_check rt_lib_wake_actors rt_lib_evict_handshakes rt_lib_reap_all rt_lib_stop_pool rt_lib_stop_threads rt_lib_shutdown rt_lib_last_error
 4eAAAAww 4eAAAAQZIdMBlAOAAAAAAAAADD IVIw1RESLWE8MtYXon0iLg0YJD JiEBJt4SIgUiIhQSLuEEIlISQg0xAhBAAAAAxAcZIdMBlAOAAAAAAAAAIlI7dNM lh0xEUC4AAAAAAAAAgUis31w xAcZIdMBlAOAAAAAAAAAIlI7dNM IdMwa////XGSHTQJgDAAAAAAAAww 4qLAAAwDFUGSHTQJgDAAAAAAAAww xAcZIdMBlAOAAAAAAAAADD lh0xEUC4AAAAAAAAAMM IlI8Ilo1Il4xpD IN4xCgO VhUilrGAINI7IgO 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM VhUilrWATh0gsDBSJOP6 IlYRojUifjO ItYfojUiGjO 4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w VhUilrmATFkV INI7IgUiznUiWjO IlYRgjUifjO 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD I1ISOw0idBeTFu9DOGGAAAA Il4zItYdozUiajUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98kWGSHTQJgDAAAAAAAAASL2F8IlI7dNM 4eAAAAASJyeXDD MtYXwzUiYgUjFA JtbF8p0f5m3NeyUiY8LAAIAAoD INYwCgUiIgUjFA I1IeQ4bAAAAAoD IdMw/////PM
+=AABACADAEAFAGAHAIAJAKALAMANAOAPAQARATAVAWAXAYAZAaAbAcAdAeAgAhAiAjAkAlAnAoApAqArAsAuAvAwAxAyAzA0A1A2A3A4A5A6A7A8A9A+A/AABBBCBDBEBFBGBHBIBJBKBLBMBNBOBPBQBRBSBTBUBVBWBXBYBZBaBbBcBdBeBfBhBjBlBnBrBtBvBxByBzB1B3B9BECFCGCHCICKCOCPCTCWCXCaCbCcCdCeCfCgChCiCjCkClCmCnCoCrCsCtC2C5C6C7C8C9C+C/CADBDCDDDEDFDGDHDIDJDKD
 AA U2 ^ !AA0 #AA
 BA U23 ^ !BA0 IlI+INI4DAk9HTAdEg0gIDEQ2fMC0dASBiMACAAAAZ/xQQ3BIFIyAQAAAAk9HDCdHgUgIDACAAAQ2fMQ0dASBiMAAgAAId/xACAAAQ3BIFIyAAgAAg09HDQAAAAdHgUgIDAABAQZIdMBlAOAAAAAAAAADD
 CA U5 ^ !CA0 IV4/+RASJi/w4aBAAAww
@@ -201682,18 +201863,20 @@ KD U2 ^ !KD0 xA8w
     (let ((r (xa-comp-tmpl-run-direct lut s i end 0 nil)))
       (xa-comp-tmpl-pieces lut s (nth 0 r) end (cons (cons (nth 1 r) (reverse (nth 2 r))) acc)))))
 
-;; Fast drop-in replacement for `xa-air-m4b-tmpl-shard` returning the identical 3-element shard sub-index.
+;; Fast drop-in replacement for `xa-air-m4b-tmpl-shard` returning the identical 4-element shard sub-index.
 (def xa-comp-tmpl-shard (lut text shard o1 o2)
   (let ((n (len text)))
     (if (fx= n 0)
-      (list (vec text (vec) (vec)) o1 o2)
+      (list (vec text (vec) (vec) -1) o1 o2)
       (let* ((e1 (string-find text "\n" 0))
              (e2 (if (fx< e1 0) -1 (string-find text "\n" (fx+ e1 1)))))
         (if (or (fx< e2 0) (not (fx= (char-code-at text (fx- n 1)) 10)))
           (xa-air-m4b-tmpl-corrupt)
-          (let* ((dict (xa-comp-tmpl-words text 0 e1 nil))
-                 (recs (xa-air-m4b-tmpl-records lut text (fx+ e2 1) n dict shard o1 o2)))
-            (list (vec text dict (xa-comp-tmpl-pieces lut text (fx+ e1 1) e2 nil)) (car recs) (cdr recs))))))))
+          (let* ((lk (xa-air-m4b-tmpl-link-at text (fx+ e2 1) n))
+                 (r0 (if (fx< lk 0) (fx+ e2 1) (fx+ (string-find text "\n" lk) 1)))
+                 (dict (xa-comp-tmpl-words text 0 e1 nil))
+                 (recs (xa-air-m4b-tmpl-records lut text r0 n dict shard o1 o2)))
+            (list (vec text dict (xa-comp-tmpl-pieces lut text (fx+ e1 1) e2 nil) lk) (car recs) (cdr recs))))))))
 
 ;; Parse the shard tables in order with the single-pass decoders, numbering them as the record starts encode them.
 (def xa-comp-tmpl-index-loop (lut texts shard subs o1 o2)
@@ -201825,11 +202008,13 @@ KD U2 ^ !KD0 xA8w
   (let ((r (xa-comp-rt-full-fast-loop (xa-air-rt-full-merged-forms) nil nil (map))))
     (list (nth 0 r) (nth 1 r) nil (nth 2 r))))
 
-;; Resolve every routine form in `rforms` to its template byte offset; returns nil if any routine lacks a template.
+;; Resolve every routine (a raw form, or the name a template-selected runtime carries) to its template byte offset;
+;; returns nil if any routine lacks a template.
 (def xa-comp-rt-tmpl-starts (rforms tmpl mod acc)
   (if (null rforms)
     (reverse acc)
-    (let ((st (xa-air-m4b-tmpl-find tmpl (xa-air-rt-routine-name (car rforms)) mod)))
+    (let* ((f (car rforms))
+           (st (xa-air-m4b-tmpl-find tmpl (if (stringp f) f (xa-air-rt-routine-name f)) mod)))
       (if (null st)
         nil
         (xa-comp-rt-tmpl-starts (cdr rforms) tmpl mod (cons st acc))))))
@@ -201883,6 +202068,7 @@ KD U2 ^ !KD0 xA8w
 
 ;; Lower raw runtime routines and compile them like `xa-air-par-compile-fns` (identical code, IDs and chunking),
 ;; preferring fast template-only workers when every routine hits the template table and falling back lazily otherwise.
+;; `rforms` holds raw forms or, from the template-only selection, routine names (mapped back to forms before lowering).
 ;; Returns (cmod sst per-routine-bclo-lists-in-module-order); the lists are nil when `bclo-tbl` is nil.
 (def xa-air-par-lower-compile-rt (rforms target-s sigs bclo-tbl mod-data fn-lbl-map data-map cmod sst0 tmpl)
   (let ((n (xa-list-len rforms)))
@@ -201902,8 +202088,8 @@ KD U2 ^ !KD0 xA8w
                         (sigs1 (if (null sigs) (xa-air-rt-scan-mod-sigs full-forms (xa-air-rt-default-sigs)) sigs))
                         (flm1 (if (null sigs) (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop full-forms (map))) fn-lbl-map))
                         (dm1 (if (null data-map) (xa-be-x64-build-data-map-loop mod-data (map)) data-map))
-                        (tasks (xa-air-split-chunks-rr rforms nworkers id0 10000000 cmodw flm1 dm1 sigs1
-                                 (list target-s bclo-tbl tmpl))))
+                        (tasks (xa-air-split-chunks-rr (xa-air-rt-named-forms rforms) nworkers id0 10000000 cmodw
+                                 flm1 dm1 sigs1 (list target-s bclo-tbl tmpl))))
                    (pmap-vec xa-air-par-rt-lower-compile-chunk tasks))))
              (pos0 (car sst0))
              (pad0 (xa-align16-pad pos0))
@@ -201922,7 +202108,7 @@ KD U2 ^ !KD0 xA8w
              (sigs1 (if (null sigs) (xa-air-rt-scan-mod-sigs full-forms (xa-air-rt-default-sigs)) sigs))
              (flm1 (if (null sigs) (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop full-forms (map))) fn-lbl-map))
              (dm1 (if (null data-map) (xa-be-x64-build-data-map-loop mod-data (map)) data-map))
-             (fns (xa-air-rt-lower-routines rforms target-s sigs1))
+             (fns (xa-air-rt-lower-routines (xa-air-rt-named-forms rforms) target-s sigs1))
              (cpr (xa-air-compile-fns-loop fns flm1 dm1 cmod nil sst0)))
         (list (car cpr) (cdr cpr)
               (if (null bclo-tbl) nil (xa-air-rt-fns-bclo-lists fns bclo-tbl nil)))))))
@@ -204938,22 +205124,26 @@ KD U2 ^ !KD0 xA8w
 (def xa-air-m4b-merge-bclos (a b)
   (xa-air-m4b-merge-bclos-loop (xa-append-fast a b) (map) nil))
 
+;; Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program.
+(def xa-air-m4b-static-rt-roots ()
+  (list "rt_gc_run" "rt_intern_buf" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
+        "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth" "rt_fatal_str" "rt_b_vec"
+        "rt_arena_unwind_to" "rt_arena_unwind_to_depth" "rt_sigaction_ign_pipe" "rt_init_main_stk"
+        "rt_w1s_init_heap"
+        "rt_freeze_const_globals" "rt_find_export" "rt_b_format_sexp"
+        "rt_write_cstr" "rt_write_all" "rt_b_string_to_number"
+        "rt_b_number_to_string" "rt_w1s_str_from_cstr" "rt_b_cons"
+        "rt_b_reverse" "rt_b_parse_lisp" "rt_cli_args_list" "rt_b_car" "rt_apply_list"
+        "rt_cstr_to_num" "rt_w2s_cstr_len" "rt_prim_oob"
+        "rt_sb_stack_err" "rt_alloc" "rt_alloc_slow" "rt_rem_slot"
+        "rt_cli_file_arg" "rt_cli_aln_file_arg" "rt_cli_aln_manifest"
+        "rt_cli_env_telemetry" "rt_cli_validate_flags"
+        "rt_cli_run_repl" "rt_cli_run_comp_daemon"
+        "rt_cli_emit_result" "rt_print_profile"))
+
 ;; Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking.
 (def xa-air-m4b-extra-roots-opts (cmod bclo-refs bclo-tbl uses-jit-p)
-  (let* ((r0a (list "rt_gc_run" "rt_intern_buf" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
-                    "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth" "rt_fatal_str" "rt_b_vec"
-                    "rt_arena_unwind_to" "rt_arena_unwind_to_depth" "rt_sigaction_ign_pipe" "rt_init_main_stk"
-                    "rt_w1s_init_heap"
-                    "rt_freeze_const_globals" "rt_find_export" "rt_b_format_sexp"
-                    "rt_write_cstr" "rt_write_all" "rt_b_string_to_number"
-                    "rt_b_number_to_string" "rt_w1s_str_from_cstr" "rt_b_cons"
-                    "rt_b_reverse" "rt_b_parse_lisp" "rt_cli_args_list" "rt_b_car" "rt_apply_list"
-                    "rt_cstr_to_num" "rt_w2s_cstr_len" "rt_prim_oob"
-                    "rt_sb_stack_err" "rt_alloc" "rt_alloc_slow" "rt_rem_slot"
-                    "rt_cli_file_arg" "rt_cli_aln_file_arg" "rt_cli_aln_manifest"
-                    "rt_cli_env_telemetry" "rt_cli_validate_flags"
-                    "rt_cli_run_repl" "rt_cli_run_comp_daemon"
-                    "rt_cli_emit_result" "rt_print_profile"))
+  (let* ((r0a (xa-air-m4b-static-rt-roots))
          (r0 (if uses-jit-p
                (cons "rt_sandbox_worker_main"
                  (cons "rt_w2s_jit_cli_exec"
@@ -205578,7 +205768,14 @@ KD U2 ^ !KD0 xA8w
   (xa-air-m4b-select-rt-raw-indexed u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl nil))
 
 ;; Use dependency prefixes from the same index used by the linker, falling back to the raw graph for missing records.
+;; With a complete index (every shard has its link line and every reached routine a record) a non-sandbox compile
+;; selects, orders and filters the runtime from the tables alone (`xa-air-m4b-select-rt-tmpl`).
 (def xa-air-m4b-select-rt-raw-indexed (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index)
+  (xa-air-m4b-select-rt-raw-prep u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index nil))
+
+;; `xa-air-m4b-select-rt-raw-indexed` handing a fused wave's runtime preparation `prep` (`xa-air-m4b-rt-prep`, or nil)
+;; to the template-only selection.
+(def xa-air-m4b-select-rt-raw-prep (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index prep)
   (if uses-jit-p
     (if (xa-air-m4b-tmpl-have-p)
       (xa-comp-rt-full-fast)
@@ -205588,27 +205785,77 @@ KD U2 ^ !KD0 xA8w
                           (cons "rt_b_cons" (cons "rt_b_map_from_pairs" (cons "rt_b_f64" (cons "rt_cstr_to_num" er0))))
                           er0))
            (roots (xa-air-m4b-unbacked-jit-roots u-refs bclo-refs0 extra-roots))
-           (r1 (xa-air-rt-shaken-raw-from-refs-opts "x86-64" u-refs roots t index))
-           (nm1 (xa-air-rt-rform-names-map (nth 1 r1) (map))))
-      (if (and (xa-sb-has-p "rt_b_xa_jit_sandbox_isolated" nm1)
-               (not (xa-sb-has-p "rt_sandbox_worker_main" nm1)))
-        (let ((r2 (xa-air-rt-shaken-raw-from-refs-opts "x86-64" u-refs (cons "rt_sandbox_worker_main" roots) t index)))
-          (xa-append-fast r2 (list (xa-air-rt-rform-names-map (nth 1 r2) (map)))))
-        (xa-append-fast r1 (list nm1))))))
+           (fast (if (or (null index) (xa-cmod-sandbox-p cmod0b))
+                   nil
+                   (xa-air-m4b-select-rt-tmpl index u-refs roots bclo-tbl prep))))
+      (if (not (null fast))
+        fast
+        (let* ((r1 (xa-air-rt-shaken-raw-from-refs-opts "x86-64" u-refs roots t index))
+               (nm1 (xa-air-rt-rform-names-map (nth 1 r1) (map))))
+          (if (and (xa-sb-has-p "rt_b_xa_jit_sandbox_isolated" nm1)
+                   (not (xa-sb-has-p "rt_sandbox_worker_main" nm1)))
+            (let ((r2 (xa-air-rt-shaken-raw-from-refs-opts "x86-64" u-refs (cons "rt_sandbox_worker_main" roots) t
+                        index)))
+              (xa-append-fast r2 (list (xa-air-rt-rform-names-map (nth 1 r2) (map)))))
+            (xa-append-fast r1 (list nm1))))))))
+
+;; Template-only runtime selection for a static x86-64 compile: walk the dependency prefixes, order the reached routines
+;; by the shards' link lines and keep only the portable data they reference, never loading the raw routine forms (their
+;; lazily fixed quote images, merge and per-routine maps cost the critical path milliseconds and megabytes). Returns
+;; (data routine-names nil nil visited), the shape of `xa-air-m4b-select-rt-raw-indexed` with names in place of forms
+;; and the visited set (a superset that agrees on every routine name) as the kept-name set, or nil when a shard lacks
+;; its link line, a reached routine lacks a record, or the template workers would not link the whole runtime. With the
+;; wave's preparation `prep` the walk starts from its closed set, the data records come pre-parsed and a sixth element
+;; holds (per-record-closure-lists) for the closure merge.
+(def xa-air-m4b-select-rt-tmpl (index u-refs roots bclo-tbl prep)
+  (let ((li (xa-air-m4b-tmpl-link-info index 0 nil (map))))
+    (if (null li)
+      nil
+      (let* ((rnames (car li))
+             (recs (at index 3))
+             (wl0 (xa-air-m4b-tmpl-err-roots rnames
+                    (xa-rev-prepend (xa-air-rt-shake-core-roots) (xa-rev-prepend roots u-refs))))
+             ;; The wave's preparation already closed the roots every static ELF keeps; walking on from that closed
+             ;; set reaches exactly the closure of all the roots.
+             (v0 (xa-air-m4b-tmpl-reach wl0 (if (or (null prep) (null (at prep 4))) (map) (at prep 4)) recs (cdr li)
+                   bclo-tbl index))
+             (v1 (if (and (not (null v0)) (xa-sb-has-p "rt_b_xa_jit_sandbox_isolated" v0)
+                          (not (xa-sb-has-p "rt_sandbox_worker_main" v0)))
+                   (xa-air-m4b-tmpl-reach (list "rt_sandbox_worker_main") v0 recs (cdr li) bclo-tbl index)
+                   v0))
+             (kept (if (null v1) nil (xa-air-m4b-tmpl-kept rnames v1 recs nil))))
+        (cond
+          ((< (xa-list-len kept) 48) nil)
+          ((null prep)
+           (let ((pal (xa-air-rt-pal-data)))
+             (list (xa-air-rt-live-data-forms (xa-air-rt-full-data-forms-pal pal) (xa-air-m4b-static-pal-labels pal) v1 nil)
+                   kept nil nil v1)))
+          (t
+           ;; The preparation parsed and scanned every candidate record: keep the live ones and their closure lists.
+           (let ((live (xa-air-rt-live-data-items (at prep 1) v1 nil nil)))
+             (list (car live) kept nil nil v1 (list (cdr live))))))))))
 
 ;; M4b Stage 2 from pre-scanned user runtime refs: shake (or keep whole for JIT hosts) and lower-compile the runtime,
 ;; stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
 ;; collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
 (def xa-air-m4b-stage2-rt-from-refs (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p jit-note-p)
+  (xa-air-m4b-stage2-rt-prep u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p jit-note-p nil))
+
+;; `xa-air-m4b-stage2-rt-from-refs` reusing a fused wave's runtime preparation `prep` (`xa-air-m4b-rt-prep`, or nil):
+;; its template index, its trampoline stream when no JIT note moves the code offset, and its closed root set and parsed
+;; data records for the selection.
+(def xa-air-m4b-stage2-rt-prep (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p jit-note-p prep)
   (let* ((bclo-tbl (xa-air-rt-bclo-table))
          ;; Routines are lowered inside the codegen workers; the shaken runtime's kept-name set feeds the non-JIT stubs.
-         (index (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)))
-         (raw (xa-air-m4b-select-rt-raw-indexed u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index))
+         (index (if (null prep) (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)) (at prep 5)))
+         (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index prep))
          (rt-data (nth 0 raw))
          (rt-rforms (nth 1 raw))
          (rt-fn-lbl-map (nth 3 raw))
-         (sst0 (xa-stream-new (if jit-note-p (xa-elf-air-jit-code-off) 176) nil))
-         (sst1a (xa-stream-add-ir (xa-air-m4b-trampoline-ir) 4194304 sst0))
+         (sst1a (if (and (not (null prep)) (not jit-note-p))
+                  (at prep 0)
+                  (xa-stream-add-ir (xa-air-m4b-trampoline-ir) 4194304
+                    (xa-stream-new (if jit-note-p (xa-elf-air-jit-code-off) 176) nil))))
          (sst1 (if uses-jit-p
                  (xa-stream-add-ir (xa-air-m4b-jit-compat-ir) 4194304 sst1a)
                  (let ((stubs (xa-air-m4b-nonjit-stubs-ir (nth 4 raw))))
@@ -205617,10 +205864,15 @@ KD U2 ^ !KD0 xA8w
                 rt-data rt-fn-lbl-map nil cmod0b sst1 index))
          (cmod0d (nth 0 rpr))
          (sst2 (nth 1 rpr))
-         (bclo-refs (if uses-jit-p
-                      (map-keys bclo-tbl)
-                      (xa-air-m4b-merge-bclos bclo-refs0
-                        (xa-air-rt-bclo-refs-from-fn-lists (nth 2 rpr) rt-data cmod0b bclo-tbl))))
+         ;; Every caller's `bclo-refs0` already holds the closures of `cmod0b`'s data and quotes, which the merge would
+         ;; drop as duplicates, so only the runtime routines and runtime data are scanned here.
+         (bclo-refs (cond
+                      (uses-jit-p (map-keys bclo-tbl))
+                      ((pairp (nth 5 raw))
+                       (xa-air-m4b-merge-bclos bclo-refs0 (xa-air-rt-bclo-refs-from-lists (nth 2 rpr) (car (nth 5 raw)))))
+                      (t
+                       (xa-air-m4b-merge-bclos bclo-refs0
+                         (xa-air-rt-bclo-refs-from-fn-lists (nth 2 rpr) rt-data nil bclo-tbl)))))
          (jit-syms (if uses-jit-p
                      (let* ((rt-data0 (xa-air-m4b-rt-data-opts bclo-refs nil))
                             (def-lbls (xa-air-m4b-collect-data-lbls rt-data0
@@ -206033,14 +206285,48 @@ KD U2 ^ !KD0 xA8w
            (item (if (null tag) raw (cons tag raw))))
       (xa-air-m4b-mk-hfn-tasks (cdr chunks) (fx+ k 1) id0 cmodw data-kinds fn-lbl-map data-map top-fn wopts tag (cons item acc)))))
 
-;; `pmap-vec` worker for a non-JIT fused wave that carries a deferred type check: `(tychk . chk)` runs the check,
-;; `(hfn . task)` and `(def . task)` return the complete fused AIR-H / def chunk results.
+;; `pmap-vec` worker for a non-JIT fused wave: `(tychk . chk)` runs a deferred type check, `(rtprep . task)` the runtime
+;; preparation (`xa-air-m4b-rt-prep`), and `(hfn . task)` and `(def . task)` return the complete fused AIR-H / def chunk
+;; results.
 (def xa-air-m4b-chk-wave-worker (task)
   (let ((tag (car task)))
     (cond
       ((eq tag 'tychk) (xa-air-run-deferred-chk (cdr task)))
+      ((eq tag 'rtprep) (xa-air-m4b-rt-prep (cdr task)))
       ((eq tag 'hfn) (xa-air-m4b-par-fused-hfunc-chunk (cdr task)))
       (t (xa-air-m4b-par-fused-chunk (cdr task))))))
+
+;; Runtime work a shaken static M4b compile needs from no user runtime reference, run as one more task of the fused user
+;; wave (a worker that finished its chunks takes it while the slowest chunk finishes) instead of on the critical path
+;; after the wave: the trampoline stream at the static code offset, the parsed non-PAL portable data records with their
+;; builtin closures, the builtin closures of a module's data and quotes and of AIR data, the template index and the
+;; template reachability closure of the roots every static ELF keeps (nil without complete templates). Transferring
+;; them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil).
+;; Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index).
+(def xa-air-m4b-rt-prep (task)
+  (xa-air-m4b-rt-prep-index task (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts))))
+
+;; `xa-air-m4b-rt-prep` over a given template index (the template generator checks freshly built tables with it).
+(def xa-air-m4b-rt-prep-index (task index)
+  (let* ((cmodp (nth 0 task))
+         (md (nth 1 task))
+         (bclo-tbl (xa-air-rt-bclo-table))
+         (pal (xa-air-rt-pal-data))
+         (li (xa-air-m4b-tmpl-link-info index 0 nil (map))))
+    (vec (xa-stream-add-ir (xa-air-m4b-trampoline-ir) 4194304 (xa-stream-new 176 nil))
+         (xa-air-rt-static-data-items (xa-air-rt-full-data-forms-pal pal) (xa-air-m4b-static-pal-labels pal) bclo-tbl nil)
+         (if (null cmodp) nil (xa-air-rt-collect-bclo-refs nil cmodp))
+         (if (null md) nil (reverse (cdr (xa-air-rt-scan-sexp-bclos md bclo-tbl (map) nil))))
+         (if (null li)
+           nil
+           (xa-air-m4b-tmpl-reach
+             (xa-air-m4b-tmpl-err-roots (car li) (xa-rev-prepend (xa-air-rt-shake-core-roots) (xa-air-m4b-static-rt-roots)))
+             (map) (at index 3) (cdr li) bclo-tbl index))
+         index)))
+
+;; The PAL-only data labels a static x86-64 ELF drops (none when the target keeps PAL data).
+(def xa-air-m4b-static-pal-labels (pal)
+  (if (xa-air-rt-static-target-p "x86-64") (xa-air-rt-pal-data-label-set pal (map)) (map)))
 
 ;; Collect `v[i..k)` into a fresh vector, walking `k` down (used to drop the deferred-check slot from wave results).
 (def xa-air-vec-from-loop (v i k acc)
@@ -206048,18 +206334,17 @@ KD U2 ^ !KD0 xA8w
     (xa-air-list-to-vec acc)
     (xa-air-vec-from-loop v i (fx- k 1) (cons (at v (fx- k 1)) acc))))
 
-;; Results of a fused wave `tasks` (`hfn` or `def` chunk tasks). A pending deferred type check `chk` runs as the last
-;; task, so the heaviest (first) chunk still starts at once on the calling thread; any wave error sends
+;; Results of a fused wave `tasks` (`hfn` or `def` chunk tasks) plus the runtime preparation task `prep`
+;; ((cmodp ir-data), see `xa-air-m4b-rt-prep`) queued after the chunks. A pending deferred type check `chk` runs as the
+;; last task, so the heaviest (first) chunk still starts at once on the calling thread; any wave error sends
 ;; `xa-compile-air-m4b-elf-full-prof` to its canonical fallback, so a type error still outranks every codegen trap.
-(def xa-air-m4b-pmap-fused (tasks tag chk)
-  (cond
-    ((not (null chk))
-     (let* ((n (vec-len tasks))
-            (tl (xa-air-m4b-tag-tasks-loop tasks tag (fx- n 1) (list (cons 'tychk chk))))
-            (rv (pmap-vec xa-air-m4b-chk-wave-worker (xa-air-list-to-vec tl))))
-       (xa-air-vec-from-loop rv 0 n nil)))
-    ((eq tag 'hfn) (pmap-vec xa-air-m4b-par-fused-hfunc-chunk tasks))
-    (t (pmap-vec xa-air-m4b-par-fused-chunk tasks))))
+;; Returns (chunk-results . preparation).
+(def xa-air-m4b-pmap-fused (tasks tag chk prep)
+  (let* ((n (vec-len tasks))
+         (tail (cons (cons 'rtprep prep) (if (null chk) nil (list (cons 'tychk chk)))))
+         (rv (pmap-vec xa-air-m4b-chk-wave-worker
+               (xa-air-list-to-vec (xa-air-m4b-tag-tasks-loop tasks tag (fx- n 1) tail)))))
+    (cons (xa-air-vec-from-loop rv 0 n nil) (at rv n))))
 
 ;; Tag every task of `tasks[0..i]` with `tag`, preserving order.
 (def xa-air-m4b-tag-tasks-loop (tasks tag i acc)
@@ -206136,8 +206421,9 @@ KD U2 ^ !KD0 xA8w
          (f-sp (xa-air-split-top-fn hfuncs top-fn (xa-cmod-xcmfuns cmodp) nil nil))
          (u-hfns (car f-sp))
          (top-hfns (cdr f-sp))
-         (pre-jit-p (or (xa-air-m4b-hfuncs-jit-p hfuncs)
-                        (xa-air-m4b-any-full-runtime-ref-p (xa-air-rt-collect-bclo-refs nil cmodp))))
+         (hjit (xa-air-m4b-hfuncs-jit-p hfuncs))
+         (cmod-bclos0 (if hjit nil (xa-air-rt-collect-bclo-refs nil cmodp)))
+         (pre-jit-p (or hjit (xa-air-m4b-any-full-runtime-ref-p cmod-bclos0)))
          (cmodw (xa-air-m4b-worker-cmod cmodp prof))
          (id0 (xa-cmod-xcmid cmodp))
          (n-u (xa-list-len u-hfns))
@@ -206158,7 +206444,9 @@ KD U2 ^ !KD0 xA8w
                             (xa-append-fast u-tasks
                               (list (list (+ id0 (* (+ k-user 1) 10000000)) top-hfns cmodw data-kinds fn-lbl-map data-map top-fn wopts)))
                             u-tasks)))
-             (raw-vec (xa-air-m4b-pmap-fused all-tasks 'hfn chk))
+             (wave (xa-air-m4b-pmap-fused all-tasks 'hfn chk (list nil mod-data)))
+             (raw-vec (car wave))
+             (prep (cdr wave))
              (top-raw (if has-top (at raw-vec k-user) nil))
              (unp0 (xa-air-m4b-unpack-fused-loop raw-vec 0 k-user nil pre-jit-p (map) nil (map) nil nil))
              (unp (if (null top-raw)
@@ -206175,15 +206463,13 @@ KD U2 ^ !KD0 xA8w
              (chunk-bclos (nth 2 unp))
              (u-refs (nth 3 unp))
              (has-quos-p (nth 4 unp))
-             (md-bclos (if jit-chunks
-                         nil
-                         (reverse (cdr (xa-air-rt-scan-sexp-bclos mod-data (xa-air-rt-bclo-table) (map) nil)))))
-             (cmod-bclos (if jit-chunks nil (xa-air-rt-collect-bclo-refs nil cmodp)))
+             (md-bclos (if jit-chunks nil (at prep 3)))
+             (cmod-bclos (if jit-chunks nil cmod-bclos0))
              (bclo-refs0 (if jit-chunks nil (xa-air-m4b-merge-bclos chunk-bclos (xa-air-m4b-merge-bclos md-bclos cmod-bclos))))
              (uses-jit-p (or jit-chunks (xa-air-m4b-any-full-runtime-ref-p bclo-refs0)))
              (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmodp))
              (cmod-rt0 (xa-cmod-upd cmodp :id (+ id0 (* (+ k-user 3) 10000000))))
-             (s2 (xa-air-m4b-stage2-rt-from-refs u-refs cmod-rt0 uses-jit-p bclo-refs0 has-quos-p jit-note-p))
+             (s2 (xa-air-m4b-stage2-rt-prep u-refs cmod-rt0 uses-jit-p bclo-refs0 has-quos-p jit-note-p prep))
              (cmod0d (nth 0 s2))
              (sst2 (nth 1 s2))
              (bclo-refs (nth 2 s2))
@@ -206307,7 +206593,9 @@ KD U2 ^ !KD0 xA8w
                                       (list (list k-user (+ id0 (* (+ k-user 1) 10000000)) (* (+ k-user 1) 1000000)
                                                   top-defs cmodw fn-sigs fn-lbl-map0 top-fn wopts)))
                                     u-tasks)))
-                     (raw-vec (xa-air-m4b-pmap-fused all-tasks 'def chk))
+                     (wave (xa-air-m4b-pmap-fused all-tasks 'def chk (list cmodp nil)))
+                     (raw-vec (car wave))
+                     (prep (cdr wave))
                      (top-raw (if has-top (at raw-vec k-user) nil))
                      (unp0 (xa-air-m4b-unpack-fused-loop raw-vec 0 k-user nil pre-jit-p (map) nil (map) nil nil))
                      (unp (if (null top-raw)
@@ -206324,13 +206612,13 @@ KD U2 ^ !KD0 xA8w
                      (chunk-bclos (nth 2 unp))
                      (u-refs (nth 3 unp))
                      (has-quos-p (nth 4 unp))
-                     (cmod-bclos (if jit-chunks nil (xa-air-rt-collect-bclo-refs nil cmodp)))
+                     (cmod-bclos (if jit-chunks nil (at prep 2)))
                      (bclo-refs0 (if jit-chunks nil (xa-air-m4b-merge-bclos chunk-bclos cmod-bclos)))
                      (uses-jit-p (or jit-chunks (xa-air-m4b-any-full-runtime-ref-p bclo-refs0)))
                      (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmodp))
                      ;; Keep RT label IDs strictly disjoint from all user + top worker IDs
                      (cmod-rt0 (xa-cmod-upd cmodp :id (+ id0 (* (+ k-user 3) 10000000))))
-                     (s2 (xa-air-m4b-stage2-rt-from-refs u-refs cmod-rt0 uses-jit-p bclo-refs0 has-quos-p jit-note-p))
+                     (s2 (xa-air-m4b-stage2-rt-prep u-refs cmod-rt0 uses-jit-p bclo-refs0 has-quos-p jit-note-p prep))
                      (cmod0d (nth 0 s2))
                      (sst2 (nth 1 s2))
                      (bclo-refs (nth 2 s2))
