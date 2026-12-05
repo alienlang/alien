@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 19 fns, 3 structs | 1 effectful]
+// [Alien pure view (rust) | 21 fns, 3 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -165,10 +165,9 @@ fn compute_adt_none(fallback: i64) -> i64 {
     adt::unwrap_or(adt::core::Option::adt::None, (if (fallback >= 0) { fallback } else { 0 }))
 }
 
-/// Increments elements [0, rem) of a linear !i32-vec in place with verified bounds and termination.
+/// Increments elements [0, rem) of a linear 4-lane !i32-vec in place with verified bounds and termination.
 // local
-// !unique: iv: !i32-vec, -> !i32-vec
-fn bump_i32(iv: Vec<i32>, rem: i64) -> Vec<i32> {
+fn bump_i32(iv: [i32; 4], rem: i64) -> [i32; 4] {
     // decreases: rem
     debug_assert!((rem >= 0));
     if (rem <= 0) {
@@ -186,22 +185,32 @@ fn bump_i32(iv: Vec<i32>, rem: i64) -> Vec<i32> {
 
 /// Allocates a 4-element !i32-vec initialized to 10 and increments every slot in place.
 // local
-// !unique: -> !i32-vec
-fn make_bumped_i32() -> Vec<i32> {
+fn make_bumped_i32() -> [i32; 4] {
     bump_i32(vec![10; (4) as usize], 4)
 }
 
-/// Exercises packed !i32-vec and u8-vec SIMD primitives and returns a fixed-arity SimdStats tuple.
+/// Allocates the 4-lane packed i32 weight vector consumed by the dot product.
+// local
+fn make_weights_i32() -> [i32; 4] {
+    vec![2; (4) as usize]
+}
+
+/// Builds the 5-byte u8 tag buffer carrying a marker byte at index 2.
+// local
+fn make_tags_u8() -> [u8; 5] {
+    u8_vec_set(vec![65; (5) as usize], 2, 73)
+}
+
+/// Exercises packed length-indexed !i32-vec and u8-vec SIMD primitives and returns a fixed-arity SimdStats tuple.
 // local
 fn simd_summary() -> SimdStats {
-    let w0 = vec![2; (4) as usize];
+    let w0 = make_weights_i32();
     let iv1 = make_bumped_i32();
     let idot_raw = (if (w0.len() == iv1.len()) { i32_vec_dot(w0, iv1) } else { 0 });
     let idot = (if ((idot_raw >= 0) && (idot_raw <= 1000000)) { idot_raw } else { 0 });
     let isum_raw = iv1.iter().sum();
     let isum = (if ((isum_raw >= 0) && (isum_raw <= 1000000)) { isum_raw } else { 0 });
-    let uv0 = vec![65; (5) as usize];
-    let uv1 = u8_vec_set(uv0, 2, 73);
+    let uv1 = make_tags_u8();
     let uidx_raw = u8_vec_find(uv1, 73, 0);
     let uidx = (if ((uidx_raw >= -1) && (uidx_raw <= 1000000)) { uidx_raw } else { -1 });
     let usum_raw = uv1.iter().sum();
@@ -238,9 +247,9 @@ fn split_budget(total: i64) -> ScorePair {
     }
 }
 
-/// Builds a 2-element (vec i64) holding (id, id^2) for bounded id values.
+/// Builds a 2-element length-indexed (vec i64 2) holding (id, id^2) for bounded id values.
 // local
-fn make_entry(id: i64) -> Vec<i64> {
+fn make_entry(id: i64) -> [i64; 2] {
     if ((id >= 0) && (id <= 100000)) {
         vec![id, (id * id)]
     } else {
