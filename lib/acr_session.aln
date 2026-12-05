@@ -34,6 +34,7 @@
     (SessionData (from (pid sym)) (value a))
     (Select (from (pid sym)) (right bool))
     (SessionAck (from (pid sym)) (count i64))
+    (SessionPending (from (pid sym)) (count i64))
     (SessionPeerDown (from (pid sym)) (reason sym)))
 
   ;; The accepted arm of an external choice.
@@ -43,7 +44,9 @@
   ;; from the endpoint, not from an unrelated caller-chosen return annotation.
   (struct (SessionPeer incoming outgoing)
     (local (pid (SessionWire incoming)))
-    (remote (pid (SessionWire outgoing))))
+    (remote (pid (SessionWire outgoing)))
+    (remote-id (pid sym))
+    (capacity i64))
 
   ;; Start a local typed worker with an explicit per-lane credit window.
   ;; Each endpoint monitors its peer; call session-close or receive DOWN to finish cleanly.
@@ -58,13 +61,13 @@
                        (monitor owner)
                        (let (((local (pid (SessionWire outgoing))) (self)))
                          (send local (SessionAck owner-id capacity))
-                         (worker (make-sessionpeer local owner))))
+                         (worker (make-sessionpeer local owner owner-id capacity))))
                      nil))
              ((peer-id (pid sym)) raw-peer)
              ((peer (pid (SessionWire outgoing))) raw-peer))
         (monitor peer)
         (send owner (SessionAck peer-id capacity))
-        (make-sessionpeer owner peer))))
+        (make-sessionpeer owner peer peer-id capacity))))
 
   ;; Start a local typed worker with a default credit window of 2 per lane
   ;; (safe under ALIEN_ACR_MAX_MBOX=4).
@@ -103,11 +106,29 @@
         ((list 'down from reason) :when (equal from worker)
          (make-sessionclosed reason)))))
 
-  ;; Drain any queued credit acks from peer without blocking.
+  ;; Drain any queued credit acks and local pending credit counters from peer without blocking.
   (def- (session-drain-acks m) ((peer (pid m))) -> bool !actors
     (recv-match
       ((SessionAck from _) :when (equal from peer) (session-drain-acks peer))
+      ((SessionPending from _) :when (equal from peer) (session-drain-acks peer))
       ((:after 0) t)))
+
+  ;; Pop any local unacknowledged receive count for peer without blocking.
+  (def- (session-pop-pending m) ((peer (pid m))) -> i64 !actors
+    (recv-match
+      ((SessionPending from count) :when (equal from peer) count)
+      ((:after 0) 0)))
+
+  ;; Batch returned credits by the lane capacity so at most one SessionAck is ever in flight per lane
+  ;; and endpoint mailbox occupancy never exceeds capacity + 2 (so capacity 2 fits ALIEN_ACR_MAX_MBOX=4).
+  (def- (session-return-credit a b) ((owner (pid (SessionWire a))) (peer (pid (SessionWire b)))
+                                     (peer-id (pid sym)) (cap i64)) -> bool !actors
+    (if (fx<= cap 1)
+      (progn (send peer (SessionAck (self) 1)) t)
+      (let ((n (fx+ (session-pop-pending peer) 1)))
+        (if (fx>= n cap)
+          (progn (send peer (SessionAck (self) n)) t)
+          (progn (send owner (SessionPending peer-id n)) t)))))
 
   ;; Spend one outgoing credit before sending a frame; record peer DOWN if observed.
   (def- (session-spend a b) ((endpoint (SessionPeer a b))) -> bool !actors
@@ -143,18 +164,21 @@
       (progn (send (sessionpeer-remote endpoint) (SessionData (self) value)) t)
       nil))
 
-  ;; Receive the next frame from a monitored peer, returning one credit. A choice
+  ;; Receive the next frame from a monitored peer, returning batched credit. A choice
   ;; in a data step is an error, rather than a message to skip past.
   (def (session-recv a b) ((endpoint (SessionPeer a b))) -> (SessionResult a) !actors
-    (let ((peer (sessionpeer-remote endpoint)))
-      (if (not (equal (self) (sessionpeer-local endpoint)))
+    (let ((owner (sessionpeer-local endpoint))
+          (peer (sessionpeer-remote endpoint))
+          (peer-id (sessionpeer-remote-id endpoint))
+          (cap (sessionpeer-capacity endpoint)))
+      (if (not (equal (self) owner))
         (make-sessionclosed 'not-owner)
         (recv-match
           ((SessionData from value) :when (equal from peer)
-           (send peer (SessionAck (self) 1))
+           (session-return-credit owner peer peer-id cap)
            (make-sessionreply value))
           ((Select from _) :when (equal from peer)
-           (send peer (SessionAck (self) 1))
+           (session-return-credit owner peer peer-id cap)
            (make-sessionclosed 'protocol))
           ((SessionPeerDown from reason) :when (equal from peer)
            (session-drain-acks peer)
@@ -169,17 +193,20 @@
       (progn (send (sessionpeer-remote endpoint) (Select (self) right)) t)
       nil))
 
-  ;; Accept the peer's choice, returning one credit, or report a wrong step or peer exit.
+  ;; Accept the peer's choice, returning batched credit, or report a wrong step or peer exit.
   (def (session-offer a b) ((endpoint (SessionPeer a b))) -> (or Offer SessionClosed) !actors
-    (let ((peer (sessionpeer-remote endpoint)))
-      (if (not (equal (self) (sessionpeer-local endpoint)))
+    (let ((owner (sessionpeer-local endpoint))
+          (peer (sessionpeer-remote endpoint))
+          (peer-id (sessionpeer-remote-id endpoint))
+          (cap (sessionpeer-capacity endpoint)))
+      (if (not (equal (self) owner))
         (make-sessionclosed 'not-owner)
         (recv-match
           ((Select from right) :when (equal from peer)
-           (send peer (SessionAck (self) 1))
+           (session-return-credit owner peer peer-id cap)
            (make-offer right))
           ((SessionData from _) :when (equal from peer)
-           (send peer (SessionAck (self) 1))
+           (session-return-credit owner peer peer-id cap)
            (make-sessionclosed 'protocol))
           ((SessionPeerDown from reason) :when (equal from peer)
            (session-drain-acks peer)
@@ -198,6 +225,7 @@
        (session-drain-acks peer)
        (if (eq reason 'normal) t (make-sessionclosed reason)))
       ((SessionAck from _) :when (equal from peer) (session-join-peer peer))
+      ((SessionPending from _) :when (equal from peer) (session-join-peer peer))
       ((SessionData from _) :when (equal from peer) (session-join-peer peer))
       ((Select from _) :when (equal from peer) (session-join-peer peer))))
 
@@ -209,10 +237,11 @@
         (make-sessionclosed 'not-owner)
         (session-join-peer peer))))
 
-  ;; The private consumer inbox holds only credited data, EOF, and local batch count.
+  ;; The private consumer inbox holds only credited data, EOF, producer abort, and local batch count.
   (data (BoundedFrame a)
     (BoundedItem (value a))
     (BoundedEnd)
+    (BoundedAbort (reason sym))
     (BoundedPending (count i64)))
 
   ;; Single-shot acknowledgement from the coordinator to the producer.
@@ -220,8 +249,8 @@
     (ChanAck (from (pid sym)) (result (or bool SessionClosed))))
 
   ;; Messages delivered to the per-channel credit and lifecycle coordinator.
-  (data ChanCtrlMsg
-    (ChanBind (worker (pid sym)))
+  (data (ChanCtrlMsg a)
+    (ChanBind (worker (pid (BoundedFrame a))))
     (ChanSendReq (reply (pid ChanReply)))
     (ChanCloseReq (reply (pid ChanReply)))
     (ChanJoinReq (reply (pid ChanReply)))
@@ -232,14 +261,28 @@
   (struct (BoundedChan a)
     (owner (pid ChanReply))
     (peer (pid (BoundedFrame a)))
-    (ctrl (pid ChanCtrlMsg))
+    (ctrl (pid (ChanCtrlMsg a)))
     (capacity i64))
 
   ;; The read capability belongs to the private consumer worker.
   (struct (BoundedReceiver a)
     (reader (pid (BoundedFrame a)))
-    (ctrl (pid ChanCtrlMsg))
+    (ctrl (pid (ChanCtrlMsg a)))
     (batch i64))
+
+  ;; After the producer exits without completing EOF, wait until a free slot is guaranteed (via credit
+  ;; return if sent is nil), deliver BoundedAbort once, and exit once the consumer exits.
+  (def- (chan-ctrl-owner-dead a) ((worker (pid (BoundedFrame a))) (reason sym) (sent bool)) -> bool !actors
+    (recv-match
+      ((ChanCredit from _) :when (equal from worker)
+       (if sent
+         (chan-ctrl-owner-dead worker reason t)
+         (progn
+           (send worker (BoundedAbort reason))
+           (chan-ctrl-owner-dead worker reason t))))
+      ((ChanDrained from) :when (equal from worker)
+       (chan-ctrl-owner-dead worker reason t))
+      ((list 'down from _) :when (equal from worker) t)))
 
   ;; After the consumer dies, immediately answer further sends with SessionClosed
   ;; and exit once the producer closes or terminates.
@@ -256,8 +299,8 @@
       ((list 'down from _) :when (equal from owner) t)))
 
   ;; Wait for both consumer EOF acknowledgement and exit before answering close.
-  (def- chan-ctrl-joining ((owner (pid ChanReply)) (worker (pid sym))
-                           (drained bool) (down-reason (? sym)) (join-waiting bool)) -> bool !actors
+  (def- (chan-ctrl-joining a) ((owner (pid ChanReply)) (worker (pid (BoundedFrame a))) (credits i64)
+                               (drained bool) (down-reason (? sym)) (join-waiting bool)) -> bool !actors
     (if (and join-waiting (not (null down-reason)))
       (progn
         (if (and drained (eq down-reason 'normal))
@@ -265,26 +308,32 @@
           (send owner (ChanAck (self) (make-sessionclosed down-reason))))
         t)
       (recv-match
-        ((ChanJoinReq _) (chan-ctrl-joining owner worker drained down-reason t))
-        ((ChanCredit from _) :when (equal from worker)
-         (chan-ctrl-joining owner worker drained down-reason join-waiting))
+        ((ChanJoinReq _) (chan-ctrl-joining owner worker credits drained down-reason t))
+        ((ChanCredit from count) :when (equal from worker)
+         (chan-ctrl-joining owner worker (fx+ credits count) drained down-reason join-waiting))
         ((ChanDrained from) :when (equal from worker)
-         (chan-ctrl-joining owner worker t down-reason join-waiting))
+         (chan-ctrl-joining owner worker credits t down-reason join-waiting))
         ((list 'down from reason) :when (equal from worker)
-         (chan-ctrl-joining owner worker drained reason join-waiting))
-        ((list 'down from _) :when (equal from owner) t))))
+         (chan-ctrl-joining owner worker credits drained reason join-waiting))
+        ((list 'down from reason) :when (equal from owner)
+         (cond
+           ((or drained (not (null down-reason))) t)
+           ((fx> credits 0)
+            (send worker (BoundedAbort reason))
+            (chan-ctrl-owner-dead worker reason t))
+           (t (chan-ctrl-owner-dead worker reason nil)))))))
 
-  ;; Coordinate bounded channel credits and consumer failure notifications so the
-  ;; producer mailbox never fills with credit messages and never loses DOWN.
-  (def- chan-ctrl-loop ((owner (pid ChanReply)) (worker (pid sym)) (credits i64)
-                        (waiting-send bool) (waiting-close bool)) -> bool !actors
+  ;; Coordinate bounded channel credits and consumer/producer failure notifications so the
+  ;; producer mailbox never fills with credit messages and neither side is orphaned on crash.
+  (def- (chan-ctrl-loop a) ((owner (pid ChanReply)) (worker (pid (BoundedFrame a))) (credits i64)
+                            (waiting-send bool) (waiting-close bool)) -> bool !actors
     (cond
       ((and waiting-send (fx> credits 0))
        (send owner (ChanAck (self) t))
        (chan-ctrl-loop owner worker (fx- credits 1) nil nil))
       ((and waiting-close (fx> credits 0))
        (send owner (ChanAck (self) t))
-       (chan-ctrl-joining owner worker nil nil nil))
+       (chan-ctrl-joining owner worker (fx- credits 1) nil nil nil))
       (t
        (recv-match
          ((ChanSendReq reply)
@@ -295,7 +344,7 @@
          ((ChanCloseReq reply)
           (if (fx> credits 0)
             (progn (send reply (ChanAck (self) t))
-                   (chan-ctrl-joining owner worker nil nil nil))
+                   (chan-ctrl-joining owner worker (fx- credits 1) nil nil nil))
             (chan-ctrl-loop owner worker credits nil t)))
          ((ChanCredit from count) :when (equal from worker)
           (chan-ctrl-loop owner worker (fx+ credits count) waiting-send waiting-close))
@@ -308,7 +357,12 @@
              (send owner (ChanAck (self) (make-sessionclosed reason)))
              (chan-ctrl-dead owner reason))
             (t (chan-ctrl-dead owner reason))))
-         ((list 'down from _) :when (equal from owner) t)))))
+         ((list 'down from reason) :when (equal from owner)
+          (if (fx> credits 0)
+            (progn
+              (send worker (BoundedAbort reason))
+              (chan-ctrl-owner-dead worker reason t))
+            (chan-ctrl-owner-dead worker reason nil)))))))
 
   ;; Start a private consumer and credit coordinator. Consumer credit returns are
   ;; batched at ceil(capacity/2) so at most 2 credit messages can be in flight,
@@ -319,7 +373,7 @@
       (error "bounded-chan-new: capacity must be positive")
       (let* (((owner (pid ChanReply)) (self))
              (batch (fx/ (fx+ capacity 1) 2))
-             ((ctrl (pid ChanCtrlMsg))
+             ((ctrl (pid (ChanCtrlMsg a)))
               (spawn (lambda ()
                        (monitor owner)
                        (recv-match
@@ -334,7 +388,7 @@
                             nil))
              ((peer (pid (BoundedFrame a))) worker))
         (monitor ctrl)
-        (send ctrl (ChanBind worker))
+        (send ctrl (ChanBind peer))
         (make-boundedchan owner peer ctrl capacity))))
 
   ;; Enqueue an item, blocking only when no credit is available. Repeated sends
@@ -378,7 +432,10 @@
           ((BoundedEnd)
            (bounded-pop-pending)
            (send ctrl (ChanDrained (self)))
-           (make-sessionclosed 'closed))))))
+           (make-sessionclosed 'closed))
+          ((BoundedAbort reason)
+           (bounded-pop-pending)
+           (make-sessionclosed reason))))))
 
   ;; Send credited EOF and join the consumer. Closing after SessionClosed
   ;; returns SessionClosed immediately without blocking and cleans up the coordinator.

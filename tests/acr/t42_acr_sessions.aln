@@ -361,6 +361,71 @@
     (check (s/protocol-compatible-p chain40 chain40-dual) "40-node protocol dual compatible")
     (check (equal chain40 (s/protocol-dual chain40-dual)) "40-node dual involution")))
 
+;; Regression (R30): valid half-duplex 2-send -> 2-reply -> exit conversation under default
+;; session-spawn (capacity=2) must never drop DOWN or SessionAck under ALIEN_ACR_MAX_MBOX=4.
+(def- test-session-half-duplex-mbox4 () -> bool (!actors !io)
+  (let ((peer (s/session-spawn
+                (lambda ((p (s/SessionPeer i64 i64))) -> bool
+                  (check (fx= (reply (s/session-recv p)) 1) "mbox4 half-duplex recv 1")
+                  (check (fx= (reply (s/session-recv p)) 2) "mbox4 half-duplex recv 2")
+                  (check (s/session-send p 100) "mbox4 half-duplex reply 1")
+                  (check (s/session-send p 200) "mbox4 half-duplex reply 2")
+                  t))))
+    (check (s/session-send peer 1) "mbox4 half-duplex send 1")
+    (check (s/session-send peer 2) "mbox4 half-duplex send 2")
+    (wait-until (fx+ (sys-time-ns) 100000000))
+    (check (fx= (reply (s/session-recv peer)) 100) "mbox4 owner recv 1")
+    (check (fx= (reply (s/session-recv peer)) 200) "mbox4 owner recv 2")
+    (check (closed (s/session-recv peer) 'normal) "mbox4 half-duplex DOWN preserved")
+    (check (null (recv-timeout 0)) "no stale ack/pending/DOWN after half-duplex mbox4")))
+
+;; Drain n FIFO items and verify the consumer observes SessionClosed 'error after producer crash.
+(def- drain-until-abort ((r (s/BoundedReceiver i64)) (i i64) (n i64) (report (pid sym))) -> bool !actors
+  (let ((res (s/bounded-chan-recv r)))
+    (cond
+      ((fx< i n)
+       (if (and (s/sessionreply-p res) (fx= (s/sessionreply-value res) i))
+         (drain-until-abort r (fx+ i 1) n report)
+         (send report 'bad-item)))
+      ((closed res 'error) (send report 'abort-ok))
+      (t (send report 'bad-abort)))))
+
+;; Regression (R30): a crashing producer must wake its consumer cleanly (never orphan it),
+;; both on an empty channel and when the consumer mailbox is full (capacity=4 under MAX_MBOX=4).
+(def- test-producer-crash-wakes-consumer () -> bool (!actors !io)
+  (let* (((report (pid sym)) (self))
+         (p1 (spawn (lambda ()
+                      (let ((_ch (s/bounded-chan-new 2
+                                   (lambda ((r (s/BoundedReceiver i64))) -> bool
+                                     (drain-until-abort r 0 0 report)
+                                     t))))
+                        (wait-until (fx+ (sys-time-ns) 50000000))
+                        (error "intentional empty producer crash")))
+                    nil)))
+    (monitor p1)
+    (check (eq (recv-match ('abort-ok 'abort-ok) ('bad-item 'bad-item) ('bad-abort 'bad-abort)) 'abort-ok)
+           "empty producer crash wakes consumer")
+    (recv-match ((list 'down from _) :when (equal from p1) t)))
+  (let* (((report (pid sym)) (self))
+         (release (fx+ (sys-time-ns) 80000000))
+         (p2 (spawn (lambda ()
+                      (let ((ch (s/bounded-chan-new 4
+                                  (lambda ((r (s/BoundedReceiver i64))) -> bool
+                                    (wait-until release)
+                                    (drain-until-abort r 0 4 report)
+                                    t))))
+                        (s/bounded-chan-send ch 0)
+                        (s/bounded-chan-send ch 1)
+                        (s/bounded-chan-send ch 2)
+                        (s/bounded-chan-send ch 3)
+                        (error "intentional full-mbox producer crash")))
+                    nil)))
+    (monitor p2)
+    (check (eq (recv-match ('abort-ok 'abort-ok) ('bad-item 'bad-item) ('bad-abort 'bad-abort)) 'abort-ok)
+           "full-mbox producer crash drains 4 items then wakes consumer")
+    (recv-match ((list 'down from _) :when (equal from p2) t))
+    (check (null (recv-timeout 0)) "no stale mail after producer crash tests")))
+
 ;; Run pure validation and live actor tests from a clean mailbox.
 (def xa-cli-main () -> i64 (!actors !io)
   (test-protocols)
@@ -369,6 +434,7 @@
   (test-wrong-step)
   (test-session-close-clean)
   (test-session-credit-backpressure)
+  (test-session-half-duplex-mbox4)
   (test-worker-sees-owner-crash)
   (test-non-owner)
   (test-credit 1)
@@ -376,5 +442,6 @@
   (test-early-exit)
   (test-credit-crash)
   (test-full-mbox-crash)
+  (test-producer-crash-wakes-consumer)
   (print "PASS t42_acr_sessions")
   0)

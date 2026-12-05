@@ -6,15 +6,23 @@
       (`ProtoGraph`, `dualGraph`, `DualCompatible`) matching `Protocol` and
       `protocol-compatible-p`: dual involution, self-duality compatibility,
       preservation of residual duality and lane credit balance across send,
-      recv, credit grant, close, and crash/DOWN transitions, deadlock freedom
+      recv, credit grant, close, and crash/DOWN transitions, non-vacuous
+      active-step progress (`d.phase = .active`, ruling out vacuous crash steps)
       for active states with `0 < cap`, crash-termination cleanup to
-      `bothClosed`, and empty lanes at normal termination.
-   2. Batched-credit bounded SPSC channels (`ChanState`, `ChanStep`) with
-      `batch = (cap + 1) / 2`, explicit EOF, drain/join, consumer crash, and
-      non-blocking post-crash send/close: credit conservation, at-most-2
+      `bothClosed` with empty lanes, and empty lanes at normal termination.
+   2. Capacity-batched `SessionPeer` lanes (`BatchedLane`, `batch = cap`):
+      credit conservation, at-most-1 in-flight `SessionAck`, mutual exclusion
+      between local credit remainder and in-flight `SessionAck`, no credit
+      deadlock, and the exact `≤ cap + 2` endpoint mailbox occupancy bound
+      (so default `cap = 2` fits `ALIEN_ACR_MAX_MBOX = 4` including `DOWN`).
+   3. Batched-credit bounded SPSC channels (`ChanState`, `ChanStep`) with
+      `batch = (cap + 1) / 2`, explicit EOF, buffered-item draining during
+      `.closing`, drain/join, consumer crash, producer crash (`BoundedAbort`),
+      and non-blocking post-crash send/close: credit conservation, at-most-2
       in-flight credit-batch message bound (`3 * batch > cap` for all
-      `0 < cap`), clean normal join, and immediate post-crash close.
-   3. One-shot `session-call` (`CallState`): orphan freedom and exact exit
+      `0 < cap`) across both `.open` and `.closing`, clean normal join,
+      consumer abort after producer crash, and immediate post-crash close.
+   4. One-shot `session-call` (`CallState`): orphan freedom and exact exit
       reason preservation under early exit, unanswered crash, or normal reply.
 
    Known limits (honest scope):
@@ -408,14 +416,14 @@ theorem graph_credit_bound {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n �
 
 theorem graph_progress_send {gA : ProtoGraph n} {gB : ProtoGraph m} {c : GraphConfig n m}
     (hph : c.phase = .active) (h : c.lr.Balanced cap) (hq : c.lr.queue = []) (pos : 0 < cap)
-    (out : GraphOutput gA c.left f t) : ∃ d, GraphStep gA gB c d := by
+    (out : GraphOutput gA c.left f t) : ∃ d, GraphStep gA gB c d ∧ d.phase = .active := by
   by_cases hc : 0 < c.lr.credits
-  · exact ⟨_, .left (.send hph out hc)⟩
+  · exact ⟨_, .left (.send hph out hc), hph⟩
   · have hp : 0 < c.lr.pending := by
       simp [Lane.Balanced, hq] at h
       omega
     have hphf : c.flip.phase = .active := by simp [GraphConfig.flip, hph]
-    exact ⟨_, .right (.grant hphf hp)⟩
+    exact ⟨_, .right (.grant hphf hp), by simp [GraphConfig.flip, hph]⟩
 
 theorem graphStep_flip {gA : ProtoGraph n} {gB : ProtoGraph m} {c d : GraphConfig n m}
     (h : GraphStep gA gB c d) : GraphStep gB gA c.flip d.flip := by
@@ -442,58 +450,75 @@ theorem graph_progress_empty {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n 
     {c : GraphConfig n m} (hR : DualCompatible gA gB R)
     (hph : c.phase = .active) (hlr : c.lr.queue = []) (hrl : c.rl.queue = [])
     (hr : R c.left c.right) (bl : c.lr.Balanced cap) (br : c.rl.Balanced cap)
-    (pos : 0 < cap) (live : ¬ c.Terminated gA gB) : ∃ d, GraphStep gA gB c d := by
+    (pos : 0 < cap) (live : ¬ c.Terminated gA gB) :
+    ∃ d, GraphStep gA gB c d ∧ d.phase = .active := by
   rcases hR c.left c.right hr with ⟨ha, hb⟩ | ⟨k, i', _, ha, _, _⟩ | ⟨k, _, j', _, hb, _⟩ |
     ⟨_, _, lB, _, _, hb, _, _⟩ | ⟨lA, _, _, _, ha, _, _, _⟩
   · exact (live (Or.inr ⟨hph, ha, hb⟩)).elim
   · exact graph_progress_send hph bl hlr pos (.data ha)
   · have hphf : c.flip.phase = .active := by simp [GraphConfig.flip, hph]
-    obtain ⟨d, step⟩ := graph_progress_send (gA := gB) (gB := gA) (c := c.flip) hphf br hrl pos (.data hb)
-    exact ⟨d.flip, by simpa [GraphConfig.flip_flip] using graphStep_flip step⟩
+    obtain ⟨d, step, hdph⟩ := graph_progress_send (gA := gB) (gB := gA) (c := c.flip) hphf br hrl pos (.data hb)
+    exact ⟨d.flip, by simpa [GraphConfig.flip_flip] using graphStep_flip step, by simp [GraphConfig.flip, hdph]⟩
   · have hphf : c.flip.phase = .active := by simp [GraphConfig.flip, hph]
-    obtain ⟨d, step⟩ := graph_progress_send (gA := gB) (gB := gA) (c := c.flip) hphf br hrl pos (.left hb)
-    exact ⟨d.flip, by simpa [GraphConfig.flip_flip] using graphStep_flip step⟩
+    obtain ⟨d, step, hdph⟩ := graph_progress_send (gA := gB) (gB := gA) (c := c.flip) hphf br hrl pos (.left hb)
+    exact ⟨d.flip, by simpa [GraphConfig.flip_flip] using graphStep_flip step, by simp [GraphConfig.flip, hdph]⟩
   · exact graph_progress_send hph bl hlr pos (.left ha)
 
+/-- Non-vacuous active protocol progress: every non-terminated active safe
+    configuration with `0 < cap` can take an active protocol step (send, recv,
+    or credit grant) staying in `.active`, ruling out vacuous crash steps. -/
+theorem graph_progress_active {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
+    {c : GraphConfig n m} (hR : DualCompatible gA gB R) (h : c.ActiveCompatible gA gB R cap)
+    (pos : 0 < cap) (live : ¬ c.Terminated gA gB) :
+    ∃ d, GraphStep gA gB c d ∧ d.phase = .active := by
+  obtain ⟨hph, bl, br, hdu⟩ := h
+  cases hdu with
+  | inl h =>
+    obtain ⟨hrl, j', hcon, hr⟩ := h
+    cases hq : c.lr.queue with
+    | nil =>
+      rw [hq] at hcon
+      have hj : c.right = j' := graphConsume_nil hcon
+      subst hj
+      exact graph_progress_empty hR hph hq hrl hr bl br pos live
+    | cons f fs =>
+      rw [hq] at hcon
+      obtain ⟨_, hin, _⟩ := graphConsume_cons hcon
+      have hphf : c.flip.phase = .active := by simp [GraphConfig.flip, hph]
+      exact ⟨_, .right (.recv hphf hin hq), by simp [GraphConfig.flip, hph]⟩
+  | inr h =>
+    obtain ⟨hlr, i', hcon, hr⟩ := h
+    cases hq : c.rl.queue with
+    | nil =>
+      rw [hq] at hcon
+      have hi : c.left = i' := graphConsume_nil hcon
+      subst hi
+      exact graph_progress_empty hR hph hlr hq hr bl br pos live
+    | cons f fs =>
+      rw [hq] at hcon
+      obtain ⟨_, hin, _⟩ := graphConsume_cons hcon
+      exact ⟨_, .left (.recv hph hin hq), hph⟩
+
 /-- Progress and crash-termination: every non-terminated safe configuration
-    (whether active with `0 < cap` or in a `leftDown`/`rightDown` crash state)
-    can take a step toward either continuing the protocol or clean `bothClosed`. -/
+    takes an active protocol step when `.active` (never a vacuous crash step),
+    or transitions directly to clean `.bothClosed` with empty lanes when a peer
+    has crashed. -/
 theorem graph_progress_or_cleanup {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
     {c : GraphConfig n m} (hR : DualCompatible gA gB R) (h : c.Safe gA gB R cap)
-    (pos : 0 < cap) (live : ¬ c.Terminated gA gB) : ∃ d, GraphStep gA gB c d := by
+    (pos : 0 < cap) (live : ¬ c.Terminated gA gB) :
+    ∃ d, GraphStep gA gB c d ∧
+      ((c.phase = .active ∧ d.phase = .active) ∨
+       (d.phase = .bothClosed ∧ d.lr.queue = [] ∧ d.rl.queue = [])) := by
   cases hph : c.phase with
   | bothClosed => exact (live (Or.inl hph)).elim
-  | leftDown r => exact ⟨_, .cleanupRight hph⟩
-  | rightDown r => exact ⟨_, .cleanupLeft hph⟩
+  | leftDown r =>
+    exact ⟨_, .cleanupRight hph, Or.inr ⟨rfl, rfl, rfl⟩⟩
+  | rightDown r =>
+    exact ⟨_, .cleanupLeft hph, Or.inr ⟨rfl, rfl, rfl⟩⟩
   | active =>
     have ha : c.ActiveCompatible gA gB R cap := by simpa [GraphConfig.Safe, hph] using h
-    obtain ⟨_, bl, br, hdu⟩ := ha
-    cases hdu with
-    | inl h =>
-      obtain ⟨hrl, j', hcon, hr⟩ := h
-      cases hq : c.lr.queue with
-      | nil =>
-        rw [hq] at hcon
-        have hj : c.right = j' := graphConsume_nil hcon
-        subst hj
-        exact graph_progress_empty hR hph hq hrl hr bl br pos live
-      | cons f fs =>
-        rw [hq] at hcon
-        obtain ⟨_, hin, _⟩ := graphConsume_cons hcon
-        have hphf : c.flip.phase = .active := by simp [GraphConfig.flip, hph]
-        exact ⟨_, .right (.recv hphf hin hq)⟩
-    | inr h =>
-      obtain ⟨hlr, i', hcon, hr⟩ := h
-      cases hq : c.rl.queue with
-      | nil =>
-        rw [hq] at hcon
-        have hi : c.left = i' := graphConsume_nil hcon
-        subst hi
-        exact graph_progress_empty hR hph hlr hq hr bl br pos live
-      | cons f fs =>
-        rw [hq] at hcon
-        obtain ⟨_, hin, _⟩ := graphConsume_cons hcon
-        exact ⟨_, .left (.recv hph hin hq)⟩
+    obtain ⟨d, step, hdph⟩ := graph_progress_active hR ha pos live
+    exact ⟨d, step, Or.inl ⟨rfl, hdph⟩⟩
 
 /-- Active completion at `(.end, .end)` leaves both lanes empty. -/
 theorem graph_terminated_empty {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
@@ -507,6 +532,112 @@ theorem graph_terminated_empty {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin 
   | inr h =>
     obtain ⟨hlr, _, hcon, _⟩ := h
     exact ⟨hlr, graphConsume_end_empty ha hcon⟩
+
+/-! ### Capacity-Batched `SessionPeer` Mailbox Bound (`batch = cap`) -/
+
+/-- One directional lane of `SessionPeer` using capacity-batched credit returns
+    (`session-return-credit` in `lib/acr_session.aln`). -/
+structure BatchedLane where
+  queue : List Frame
+  credits : Nat
+  pending : Nat
+  inFlightAcks : Nat
+
+def BatchedLane.initial (cap : Nat) : BatchedLane :=
+  ⟨[], cap, 0, 0⟩
+
+def BatchedLane.Balanced (l : BatchedLane) (cap : Nat) : Prop :=
+  l.queue.length + l.credits + l.pending + l.inFlightAcks * cap = cap ∧
+  l.pending < cap
+
+theorem batchedLane_initial_balanced (pos : 0 < cap) : (BatchedLane.initial cap).Balanced cap := by
+  simp [BatchedLane.Balanced, BatchedLane.initial, pos]
+
+inductive BatchedLaneStep (cap : Nat) : BatchedLane → BatchedLane → Prop where
+  | send (f : Frame) (hc : 0 < l.credits) :
+      BatchedLaneStep cap l { l with queue := l.queue ++ [f], credits := l.credits - 1 }
+  | recvLocal (hq : l.queue = f :: fs) (hp : l.pending + 1 < cap) :
+      BatchedLaneStep cap l { l with queue := fs, pending := l.pending + 1 }
+  | recvFlush (hq : l.queue = f :: fs) (hp : l.pending + 1 = cap) :
+      BatchedLaneStep cap l { l with queue := fs, pending := 0, inFlightAcks := l.inFlightAcks + 1 }
+  | deliverAck (ha : 0 < l.inFlightAcks) :
+      BatchedLaneStep cap l { l with credits := l.credits + cap, inFlightAcks := l.inFlightAcks - 1 }
+
+theorem batchedLane_preservation (pos : 0 < cap) (hb : l.Balanced cap)
+    (step : BatchedLaneStep cap l l') : l'.Balanced cap := by
+  obtain ⟨hsum, hlt⟩ := hb
+  cases step with
+  | send f hc =>
+    simp [BatchedLane.Balanced] at *
+    omega
+  | recvLocal hq hp =>
+    simp [BatchedLane.Balanced, hq] at *
+    omega
+  | recvFlush hq hp =>
+    simp [BatchedLane.Balanced, hq] at *
+    have hmul : (l.inFlightAcks + 1) * cap = l.inFlightAcks * cap + cap := by
+      rw [Nat.add_mul, Nat.one_mul]
+    omega
+  | deliverAck ha =>
+    simp [BatchedLane.Balanced] at *
+    have hmul : (l.inFlightAcks - 1) * cap + cap = l.inFlightAcks * cap := by
+      rw [← Nat.add_one_mul, Nat.sub_add_cancel ha]
+    omega
+
+/-- At most one `SessionAck` message is ever in flight on a capacity-batched lane,
+    and it is mutually exclusive with any local positive credit remainder. -/
+theorem batchedLane_ack_mbox_bound {l : BatchedLane} (pos : 0 < cap) (hb : l.Balanced cap) :
+    l.inFlightAcks ≤ 1 ∧ (if 0 < l.credits then 1 else 0) + l.inFlightAcks ≤ 1 := by
+  obtain ⟨hsum, _⟩ := hb
+  have hle1 : l.inFlightAcks ≤ 1 := by
+    by_cases h1 : l.inFlightAcks ≤ 1
+    · exact h1
+    · have h2 : 2 ≤ l.inFlightAcks := by omega
+      have hmul : 2 * cap ≤ l.inFlightAcks * cap := Nat.mul_le_mul_right cap h2
+      omega
+  refine ⟨hle1, ?_⟩
+  by_cases hc : 0 < l.credits
+  · have ha0 : l.inFlightAcks = 0 := by
+      by_cases h0 : l.inFlightAcks = 0
+      · exact h0
+      · have h1 : 1 ≤ l.inFlightAcks := by omega
+        have hmul : cap ≤ l.inFlightAcks * cap := by
+          simpa using Nat.mul_le_mul_right cap h1
+        omega
+    simp [hc, ha0]
+  · simp [hc, hle1]
+
+/-- Receive-side mailbox slots occupied by incoming data plus local pending counter
+    never exceed `cap`. -/
+theorem batchedLane_rx_mbox_bound {l : BatchedLane} (hb : l.Balanced cap) :
+    l.queue.length + (if 0 < l.pending then 1 else 0) ≤ cap := by
+  obtain ⟨hsum, _⟩ := hb
+  by_cases hp : 0 < l.pending
+  · simp [hp]; omega
+  · simp [hp]; omega
+
+/-- Exact endpoint mailbox occupancy bound for a bidirectional `SessionPeer`
+    (incoming data + optional local `SessionPending` + local/in-flight `SessionAck`
+    + 1 `DOWN` notice): `≤ cap + 2` for every reachable state, so default `cap = 2`
+    fits `ALIEN_ACR_MAX_MBOX = 4` without ever dropping `SessionAck` or `DOWN`. -/
+theorem batchedLane_endpoint_mbox_bound {tx rx : BatchedLane} (pos : 0 < cap)
+    (htx : tx.Balanced cap) (hrx : rx.Balanced cap) :
+    rx.queue.length + (if 0 < rx.pending then 1 else 0) +
+    (if 0 < tx.credits then 1 else 0) + tx.inFlightAcks + 1 ≤ cap + 2 := by
+  have h1 := batchedLane_rx_mbox_bound hrx
+  have h2 := (batchedLane_ack_mbox_bound pos htx).2
+  omega
+
+/-- Capacity batching cannot credit-deadlock: if the sender has 0 credits and the
+    receiver queue is empty, the full-batch `SessionAck` is guaranteed in flight. -/
+theorem batchedLane_no_credit_deadlock {l : BatchedLane} (pos : 0 < cap) (hb : l.Balanced cap)
+    (hc : l.credits = 0) (hq : l.queue = []) : l.inFlightAcks = 1 := by
+  have hle1 := (batchedLane_ack_mbox_bound pos hb).1
+  obtain ⟨hsum, hlt⟩ := hb
+  simp [hc, hq] at hsum
+  by_cases h0 : l.inFlightAcks = 0
+  · simp [h0] at hsum; omega
+  · omega
 
 /-! ### Batched-Credit Bounded SPSC Channel Model (`BoundedChan`) -/
 
@@ -527,6 +658,7 @@ inductive ChanPhase where
   | open
   | closing (eofSent : Bool) (drained : Bool)
   | dead (reason : DownReason)
+  | ownerDead (reason : DownReason)
   | closedClean
   | closedError (reason : DownReason)
 
@@ -544,7 +676,8 @@ def ChanState.initial (cap : Nat) : ChanState :=
 
 /-- Conservation invariant: total tokens across items, producer credits,
     consumer local batch count, and in-flight credit batches never exceed `cap`,
-    and at most 2 credit-batch messages are in flight. -/
+    and at most 2 credit-batch messages are in flight across both `.open` and
+    `.closing` draining. -/
 def ChanState.Valid (s : ChanState) (cap : Nat) : Prop :=
   match s.phase with
   | .open =>
@@ -553,8 +686,13 @@ def ChanState.Valid (s : ChanState) (cap : Nat) : Prop :=
     s.inFlightCreditMsgs ≤ 2
   | .closing _ _ =>
     s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
+    s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
     s.inFlightCreditMsgs ≤ 2
   | .dead _ =>
+    s.inFlightCreditMsgs ≤ 2
+  | .ownerDead _ =>
+    s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
+    s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
     s.inFlightCreditMsgs ≤ 2
   | .closedClean =>
     s.items = 0 ∧ s.inFlightCreditMsgs = 0
@@ -564,8 +702,9 @@ def ChanState.Valid (s : ChanState) (cap : Nat) : Prop :=
 theorem chan_initial_valid (cap : Nat) : (ChanState.initial cap).Valid cap := by
   simp [ChanState.Valid, ChanState.initial]
 
-/-- Transitions of the batched-credit bounded channel, including EOF, join,
-    consumer crash, and non-blocking post-crash send/close. -/
+/-- Transitions of the batched-credit bounded channel, including EOF, closing-phase
+    buffered-item drain, join, consumer crash, producer crash (`BoundedAbort`), and
+    non-blocking post-crash send/close. -/
 inductive ChanStep (cap : Nat) : ChanState → ChanState → Prop where
   | send (hph : s.phase = .open) (hc : 0 < s.credits) :
       ChanStep cap s { s with items := s.items + 1, credits := s.credits - 1 }
@@ -585,6 +724,21 @@ inductive ChanStep (cap : Nat) : ChanState → ChanState → Prop where
         inFlightCreditMsgs := s.inFlightCreditMsgs - 1 }
   | sendEof (hph : s.phase = .open) (hc : 0 < s.credits) :
       ChanStep cap s { s with credits := s.credits - 1, phase := .closing true false }
+  | recvLocalClosing (hph : s.phase = .closing true false) (hi : 0 < s.items)
+      (hb : s.consumerPending + 1 < creditBatch cap) :
+      ChanStep cap s { s with items := s.items - 1, consumerPending := s.consumerPending + 1 }
+  | recvFlushClosing (hph : s.phase = .closing true false) (hi : 0 < s.items)
+      (hb : s.consumerPending + 1 = creditBatch cap) :
+      ChanStep cap s { s with
+        items := s.items - 1
+        consumerPending := 0
+        inFlightCredits := s.inFlightCredits + creditBatch cap
+        inFlightCreditMsgs := s.inFlightCreditMsgs + 1 }
+  | discardCreditsClosing (hph : s.phase = .closing eof d) (hm : 0 < s.inFlightCreditMsgs)
+      (hc : creditBatch cap ≤ s.inFlightCredits) :
+      ChanStep cap s { s with
+        inFlightCredits := s.inFlightCredits - creditBatch cap
+        inFlightCreditMsgs := s.inFlightCreditMsgs - 1 }
   | recvEof (hph : s.phase = .closing true false) (hi : s.items = 0) :
       ChanStep cap s { s with consumerPending := 0, phase := .closing true true }
   | joinNormal (hph : s.phase = .closing true true) (hi : s.items = 0) :
@@ -593,6 +747,22 @@ inductive ChanStep (cap : Nat) : ChanState → ChanState → Prop where
       ChanStep cap s { s with phase := .dead reason }
   | consumerCrashClosing (hph : s.phase = .closing eof d) (reason : DownReason) :
       ChanStep cap s { s with phase := .dead reason }
+  | producerCrashOpen (hph : s.phase = .open) (reason : DownReason) :
+      ChanStep cap s { s with phase := .ownerDead reason }
+  | producerCrashClosing (hph : s.phase = .closing eof false) (reason : DownReason) :
+      ChanStep cap s { s with phase := .ownerDead reason }
+  | recvLocalOwnerDead (hph : s.phase = .ownerDead reason) (hi : 0 < s.items)
+      (hb : s.consumerPending + 1 < creditBatch cap) :
+      ChanStep cap s { s with items := s.items - 1, consumerPending := s.consumerPending + 1 }
+  | recvFlushOwnerDead (hph : s.phase = .ownerDead reason) (hi : 0 < s.items)
+      (hb : s.consumerPending + 1 = creditBatch cap) :
+      ChanStep cap s { s with
+        items := s.items - 1
+        consumerPending := 0
+        inFlightCredits := s.inFlightCredits + creditBatch cap
+        inFlightCreditMsgs := s.inFlightCreditMsgs + 1 }
+  | consumerAbort (hph : s.phase = .ownerDead reason) (hi : s.items = 0) :
+      ChanStep cap s { s with consumerPending := 0, inFlightCreditMsgs := 0, phase := .closedError reason }
   | sendAfterCrash (hph : s.phase = .dead reason) :
       ChanStep cap s s
   | closeAfterCrash (hph : s.phase = .dead reason) :
@@ -656,12 +826,54 @@ theorem chan_preservation (pos : 0 < cap) (hv : s.Valid cap) (step : ChanStep ca
              s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
              s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, hph] using hv
     simp [ChanState.Valid]
-    exact ⟨by omega, h.2.2⟩
+    exact ⟨by omega, h.2.1, h.2.2⟩
+  | recvLocalClosing hph hi _ =>
+    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
+             s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+             s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, hph] using hv
+    simpa [ChanState.Valid, hph] using (⟨by omega, h.2.1, h.2.2⟩ :
+      (s.items - 1) + s.credits + (s.consumerPending + 1) + s.inFlightCredits ≤ cap ∧
+      s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+      s.inFlightCreditMsgs ≤ 2)
+  | recvFlushClosing hph hi hb =>
+    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
+             s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+             s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, hph] using hv
+    have hsum : s.items - 1 + s.credits + 0 + (s.inFlightCredits + creditBatch cap) ≤ cap := by omega
+    have hmul : (s.inFlightCreditMsgs + 1) * creditBatch cap ≤ s.inFlightCredits + creditBatch cap := by
+      calc (s.inFlightCreditMsgs + 1) * creditBatch cap
+          = s.inFlightCreditMsgs * creditBatch cap + creditBatch cap := by rw [Nat.add_mul, Nat.one_mul]
+        _ ≤ s.inFlightCredits + creditBatch cap := Nat.add_le_add_right h.2.1 _
+    have hle2 : s.inFlightCreditMsgs + 1 ≤ 2 := by
+      by_cases hle : s.inFlightCreditMsgs + 1 ≤ 2
+      · exact hle
+      · have hge3 : 3 ≤ s.inFlightCreditMsgs + 1 := by omega
+        have h3b : 3 * creditBatch cap ≤ (s.inFlightCreditMsgs + 1) * creditBatch cap :=
+          Nat.mul_le_mul_right (creditBatch cap) hge3
+        omega
+    simpa [ChanState.Valid, hph] using (⟨hsum, hmul, hle2⟩ :
+      (s.items - 1) + s.credits + 0 + (s.inFlightCredits + creditBatch cap) ≤ cap ∧
+      (s.inFlightCreditMsgs + 1) * creditBatch cap ≤ s.inFlightCredits + creditBatch cap ∧
+      s.inFlightCreditMsgs + 1 ≤ 2)
+  | discardCreditsClosing hph hm hc =>
+    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
+             s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+             s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, hph] using hv
+    have hmul : (s.inFlightCreditMsgs - 1) * creditBatch cap ≤ s.inFlightCredits - creditBatch cap := by
+      have hsub : (s.inFlightCreditMsgs - 1) * creditBatch cap + creditBatch cap =
+                  s.inFlightCreditMsgs * creditBatch cap := by
+        rw [← Nat.add_one_mul, Nat.sub_add_cancel hm]
+      omega
+    simpa [ChanState.Valid, hph] using (⟨by omega, hmul, by omega⟩ :
+      s.items + s.credits + s.consumerPending + (s.inFlightCredits - creditBatch cap) ≤ cap ∧
+      (s.inFlightCreditMsgs - 1) * creditBatch cap ≤ s.inFlightCredits - creditBatch cap ∧
+      s.inFlightCreditMsgs - 1 ≤ 2)
   | recvEof hph _ =>
     have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
+             s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
              s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, hph] using hv
     simp [ChanState.Valid]
-    exact ⟨by omega, h.2⟩
+    exact ⟨by omega, h.2.1, h.2.2⟩
   | joinNormal _ hi => exact ⟨hi, rfl⟩
   | consumerCrashOpen hph _ =>
     have h : s.items + s.credits + s.consumerPending + s.inFlightCredits = cap ∧
@@ -670,8 +882,50 @@ theorem chan_preservation (pos : 0 < cap) (hv : s.Valid cap) (step : ChanStep ca
     exact h.2.2
   | consumerCrashClosing hph _ =>
     have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
+             s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
              s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, hph] using hv
-    exact h.2
+    exact h.2.2
+  | producerCrashOpen hph _ =>
+    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits = cap ∧
+             s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+             s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, hph] using hv
+    simp [ChanState.Valid]
+    exact ⟨by omega, h.2.1, h.2.2⟩
+  | producerCrashClosing hph _ =>
+    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
+             s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+             s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, hph] using hv
+    simp [ChanState.Valid]
+    exact ⟨h.1, h.2.1, h.2.2⟩
+  | recvLocalOwnerDead hph hi _ =>
+    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
+             s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+             s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, hph] using hv
+    simpa [ChanState.Valid, hph] using (⟨by omega, h.2.1, h.2.2⟩ :
+      (s.items - 1) + s.credits + (s.consumerPending + 1) + s.inFlightCredits ≤ cap ∧
+      s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+      s.inFlightCreditMsgs ≤ 2)
+  | recvFlushOwnerDead hph hi hb =>
+    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
+             s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+             s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, hph] using hv
+    have hsum : s.items - 1 + s.credits + 0 + (s.inFlightCredits + creditBatch cap) ≤ cap := by omega
+    have hmul : (s.inFlightCreditMsgs + 1) * creditBatch cap ≤ s.inFlightCredits + creditBatch cap := by
+      calc (s.inFlightCreditMsgs + 1) * creditBatch cap
+          = s.inFlightCreditMsgs * creditBatch cap + creditBatch cap := by rw [Nat.add_mul, Nat.one_mul]
+        _ ≤ s.inFlightCredits + creditBatch cap := Nat.add_le_add_right h.2.1 _
+    have hle2 : s.inFlightCreditMsgs + 1 ≤ 2 := by
+      by_cases hle : s.inFlightCreditMsgs + 1 ≤ 2
+      · exact hle
+      · have hge3 : 3 ≤ s.inFlightCreditMsgs + 1 := by omega
+        have h3b : 3 * creditBatch cap ≤ (s.inFlightCreditMsgs + 1) * creditBatch cap :=
+          Nat.mul_le_mul_right (creditBatch cap) hge3
+        omega
+    simpa [ChanState.Valid, hph] using (⟨hsum, hmul, hle2⟩ :
+      (s.items - 1) + s.credits + 0 + (s.inFlightCredits + creditBatch cap) ≤ cap ∧
+      (s.inFlightCreditMsgs + 1) * creditBatch cap ≤ s.inFlightCredits + creditBatch cap ∧
+      s.inFlightCreditMsgs + 1 ≤ 2)
+  | consumerAbort _ _ => rfl
   | sendAfterCrash _ => exact hv
   | closeAfterCrash _ => rfl
 
@@ -681,6 +935,46 @@ theorem chan_crash_close_nonblocking (hph : s.phase = .dead reason) :
     (∃ t, ChanStep cap s t ∧ t.phase = .dead reason) ∧
     (∃ t, ChanStep cap s t ∧ t.phase = .closedError reason ∧ t.inFlightCreditMsgs = 0) :=
   ⟨⟨s, .sendAfterCrash hph, hph⟩, ⟨_, .closeAfterCrash hph, rfl, rfl⟩⟩
+
+/-- Whenever the coordinator holds at least one unspent credit (`0 < s.credits`)
+    in an `.open`, `.closing`, or `.ownerDead` phase, the consumer mailbox
+    (`items + optional BoundedPending`) has at least one free slot below `cap`,
+    guaranteeing `BoundedAbort` fits without overflowing `ALIEN_ACR_MAX_MBOX = cap`. -/
+theorem chan_abort_slot_when_credit_pos {s : ChanState} (hv : s.Valid cap) (hc : 0 < s.credits)
+    (hph : s.phase = .open ∨ (∃ eof d, s.phase = .closing eof d) ∨ (∃ r, s.phase = .ownerDead r)) :
+    s.items + (if 0 < s.consumerPending then 1 else 0) + 1 ≤ cap := by
+  have hsum : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap := by
+    rcases hph with h | ⟨eof, d, h⟩ | ⟨r, h⟩
+    · have ho : s.items + s.credits + s.consumerPending + s.inFlightCredits = cap ∧
+                s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+                s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, h] using hv
+      omega
+    · have hcl : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
+                 s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+                 s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, h] using hv
+      exact hcl.1
+    · have hod : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
+                 s.inFlightCreditMsgs * creditBatch cap ≤ s.inFlightCredits ∧
+                 s.inFlightCreditMsgs ≤ 2 := by simpa [ChanState.Valid, h] using hv
+      exact hod.1
+  by_cases hp : 0 < s.consumerPending
+  · simp [hp]; omega
+  · simp [hp]; omega
+
+/-- After a producer crash (`ownerDead`), the consumer always makes progress:
+    draining any queued item (decreasing `s.items`), or aborting to `closedError`
+    once empty (never orphaned). -/
+theorem chan_producer_crash_progress (hph : s.phase = .ownerDead reason)
+    (hp : s.consumerPending < creditBatch cap) :
+    (0 < s.items ∧ ∃ t, ChanStep cap s t ∧ t.items < s.items) ∨
+    (s.items = 0 ∧ ∃ t, ChanStep cap s t ∧ t.phase = .closedError reason) := by
+  by_cases hi : 0 < s.items
+  · by_cases hb : s.consumerPending + 1 < creditBatch cap
+    · exact Or.inl ⟨hi, _, .recvLocalOwnerDead hph hi hb, by simp; omega⟩
+    · have heq : s.consumerPending + 1 = creditBatch cap := by omega
+      exact Or.inl ⟨hi, _, .recvFlushOwnerDead hph hi heq, by simp; omega⟩
+  · have h0 : s.items = 0 := by omega
+    exact Or.inr ⟨h0, _, .consumerAbort hph h0, rfl⟩
 
 /-! ### One-Shot `session-call` Orphan Freedom (`CallState`) -/
 
