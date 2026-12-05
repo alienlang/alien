@@ -42,7 +42,11 @@
 #ifndef __has_feature
 #define __has_feature(x) 0
 #endif
-#if defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer)
+#ifndef __has_include
+#define __has_include(x) 0
+#endif
+#if (defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer)) && \
+    __has_include(<sanitizer/asan_interface.h>)
 #include <sanitizer/asan_interface.h>
 #define S0_POISON(p, n) ASAN_POISON_MEMORY_REGION((p), (n))
 #define S0_UNPOISON(p, n) ASAN_UNPOISON_MEMORY_REGION((p), (n))
@@ -7714,7 +7718,8 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
 static Val pack_rest_args(VM *vm, const Proto *pr, const Val *args, uint32_t argc) {
     uint32_t fixed = (uint32_t)pr->arity - 1u;
     if (argc < fixed) {
-        vm_errorf(vm, "Function %s expects at least %u args, got %u", pr->name, fixed, argc);
+        vm_errorf(vm, "Function %s expects at least %u args, got %u",
+                  pr->name ? pr->name : "<lambda>", fixed, argc);
     }
     Val rest = VAL_NIL;
     /* Pair allocation does not collect here. The caller publishes this list
@@ -8466,11 +8471,18 @@ start_dispatch:;
             }
             ObjClo *target_clo = (ObjClo *)as_obj(fn);
             Proto *target_proto = target_clo->proto;
-            if (argc != target_proto->arity && !target_proto->has_rest) {
+            if (!target_proto->has_rest) {
+                if (argc != target_proto->arity) {
+                    SYNC_ALL();
+                    vm_errorf(vm, "Function %s expects %u args, got %u",
+                              target_proto->name ? target_proto->name : "<lambda>",
+                              target_proto->arity, argc);
+                }
+            } else if (argc < (uint32_t)target_proto->arity - 1u) {
                 SYNC_ALL();
-                vm_errorf(vm, "Function %s expects %u args, got %u",
+                vm_errorf(vm, "Function %s expects at least %u args, got %u",
                           target_proto->name ? target_proto->name : "<lambda>",
-                          target_proto->arity, argc);
+                          (uint32_t)target_proto->arity - 1u, argc);
             }
             if (vm->has_fuel) {
                 if (vm->fuel_left == 0) {
@@ -8761,9 +8773,14 @@ static Val vm_call(VM *vm, Val fn, const Val *args, uint32_t argc) {
     }
     ObjClo *clo = (ObjClo *)as_obj(fn);
     Proto *pr = clo->proto;
-    if (argc != pr->arity && !pr->has_rest) {
-        vm_errorf(vm, "Function %s expects %u args, got %u",
-                  pr->name ? pr->name : "<lambda>", pr->arity, argc);
+    if (!pr->has_rest) {
+        if (argc != pr->arity) {
+            vm_errorf(vm, "Function %s expects %u args, got %u",
+                      pr->name ? pr->name : "<lambda>", pr->arity, argc);
+        }
+    } else if (argc < (uint32_t)pr->arity - 1u) {
+        vm_errorf(vm, "Function %s expects at least %u args, got %u",
+                  pr->name ? pr->name : "<lambda>", (uint32_t)pr->arity - 1u, argc);
     }
     if (vm->has_fuel) {
         if (vm->fuel_left == 0) vm_errorf(vm, "Sandbox fuel limit exceeded");
@@ -11415,6 +11432,12 @@ static int run_self_test(bool gc_stress) {
         "(trait (T9CDup a) (t9c-twice ((x a)) -> a))\n"
         "(impl (T9CDup i64) (def t9c-dup ((x i64)) -> i64 (t9c-twice x)))\n"
         "(assert-eq \"t9c-macro-body\" (t9c-dup 21) 42)\n"
+        "(assert-eq \"t9-rest-arity-before-fuel\" (xa-jit-sandbox\n"
+        "  '((def entry () ((lambda (a &rest xs) a))))\n"
+        "  \"entry\" '() \"none\" 67108864 1) #(err \"Function <lambda> expects at least 1 args, got 0\"))\n"
+        "(assert-eq \"t9-rest-vmcall-arity-before-fuel\" (xa-jit-sandbox\n"
+        "  '((def entry () (pmap (lambda (a b &rest xs) a) '(1))))\n"
+        "  \"entry\" '() \"none\" 67108864 1) #(err \"Function <lambda> expects at least 2 args, got 1\"))\n"
         "'macro-self-test-ok\n";
 
     VM vm2;
