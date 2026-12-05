@@ -21,7 +21,7 @@
     reload-validate-xao-file
     reload-build-xao7-bytes
     ;; Version descriptor, status, audit, and fleet report types
-    VersionSpec
+    VersionSpecE VersionSpec
     versionspec-version versionspec-metadata versionspec-xao-info
     make-version-spec
     RegModEntry
@@ -611,27 +611,45 @@
   ;; ==========================================================================
 
   ;; Descriptor for one versioned actor behavior module supporting hot upgrade and rollback.
-  (struct (VersionSpec s q r k x)
+  ;; The !e parameter publishes the behavior callbacks' capabilities, so the whole reload path
+  ;; invokes them through statically checked calls instead of dynamic dispatch.
+  (struct (VersionSpecE s q r k x !e)
     (version sym)
-    (handle-call (fn (s q) (pair s r)))
-    (handle-cast (fn (s k) s))
-    (code-change (fn (sym s x) (res/Result s str)))
-    (rollback-fn (? (fn (sym sym s) s)))
-    (health-check (? (fn (s) (res/Result bool str))))
+    (handle-call (fn (s q) (pair s r) !e))
+    (handle-cast (fn (s k) s !e))
+    (code-change (fn (sym s x) (res/Result s str) !e))
+    (rollback-fn (? (fn (sym sym s) s !e)))
+    (health-check (? (fn (s) (res/Result bool str) !e)))
     (metadata (map sym str))
     (xao-info (? XaoInfo)))
 
-  ;; Convenience constructor for a VersionSpec without an attached XAO artifact.
-  (def (make-version-spec s q r k x)
+  ;; Backwards-compatible 5-parameter spelling of a spec whose callbacks publish no effects:
+  ;; only this instantiation pays for dynamic invocation.
+  (type (VersionSpec s q r k x) (VersionSpecE s q r k x !dyn))
+
+  ;; Stable accessor name for the version symbol at any effect instantiation.
+  (def (versionspec-version s q r k x !e) ((spec (VersionSpecE s q r k x !e))) -> sym !e
+    (versionspece-version spec))
+
+  ;; Stable accessor name for the release metadata at any effect instantiation.
+  (def (versionspec-metadata s q r k x !e) ((spec (VersionSpecE s q r k x !e))) -> (map sym str) !e
+    (versionspece-metadata spec))
+
+  ;; Stable accessor name for the attached artifact record at any effect instantiation.
+  (def (versionspec-xao-info s q r k x !e) ((spec (VersionSpecE s q r k x !e))) -> (? XaoInfo) !e
+    (versionspece-xao-info spec))
+
+  ;; Convenience constructor for a VersionSpecE without an attached XAO artifact.
+  (def (make-version-spec s q r k x !e)
        ((version sym)
-        (handle-call (fn (s q) (pair s r)))
-        (handle-cast (fn (s k) s))
-        (code-change (fn (sym s x) (res/Result s str)))
-        (rollback-fn (? (fn (sym sym s) s)))
-        (health-check (? (fn (s) (res/Result bool str))))
-        (metadata (map sym str))) -> (VersionSpec s q r k x)
-    (make-VersionSpec version handle-call handle-cast code-change
-                      rollback-fn health-check metadata nil))
+        (handle-call (fn (s q) (pair s r) !e))
+        (handle-cast (fn (s k) s !e))
+        (code-change (fn (sym s x) (res/Result s str) !e))
+        (rollback-fn (? (fn (sym sym s) s !e)))
+        (health-check (? (fn (s) (res/Result bool str) !e)))
+        (metadata (map sym str))) -> (VersionSpecE s q r k x !e) !e
+    (make-VersionSpecE version handle-call handle-cast code-change
+                       rollback-fn health-check metadata nil))
 
   ;; Structured audit record capturing every registry and lifecycle reload transition.
   (struct ReloadAuditEntry
@@ -765,35 +783,36 @@
   (def- acr-monotonic-ns () -> i64 !io
     (__acr_rt_monotonic_ns 0))
 
-  ;; Interpret an invocation inside the worker's exception boundary. Callbacks are dynamic user code, so this
-  ;; carries !dyn: the module then composes with programs or libraries holding escaping effectful closures.
-  (def- (run-work s q r k x) ((spec (VersionSpec s q r k x)) (op (WorkOp s q k x)))
-        -> (res/Result (WorkValue s r) str) !dyn
+  ;; Interpret an invocation inside the worker's exception boundary. The spec's !e instantiation
+  ;; publishes exactly what the behavior callbacks may do, so every call here is statically checked
+  ;; and the module composes with programs holding escaping effectful closures.
+  (def- (run-work s q r k x !e) ((spec (VersionSpecE s q r k x !e)) (op (WorkOp s q k x)))
+        -> (res/Result (WorkValue s r) str) !e
     (match op
       ((DoCall st req)
-       (let ((p (funcall (versionspec-handle-call spec) st req)))
+       (let ((p (funcall (versionspece-handle-call spec) st req)))
          (res/Ok (WorkCall (car p) (cdr p)))))
-      ((DoCast st msg) (res/Ok (WorkState (funcall (versionspec-handle-cast spec) st msg))))
+      ((DoCast st msg) (res/Ok (WorkState (funcall (versionspece-handle-cast spec) st msg))))
       ((DoChange vsn st extra)
-       (match (funcall (versionspec-code-change spec) vsn st extra)
+       (match (funcall (versionspece-code-change spec) vsn st extra)
          ((res/Ok migrated) (res/Ok (WorkState migrated)))
          ((res/Err e) (res/Err e))))
       ((DoHealth st)
-       (let ((check (versionspec-health-check spec)))
+       (let ((check (versionspece-health-check spec)))
          (if (null check)
            (res/Ok (WorkHealth))
            (match (funcall check st)
              ((res/Ok ok) (if ok (res/Ok (WorkHealth)) (res/Err "health-check returned false")))
              ((res/Err e) (res/Err e))))))
       ((DoRollback failed old live)
-       (let ((hook (versionspec-rollback-fn spec)))
+       (let ((hook (versionspece-rollback-fn spec)))
          (if (null hook) (res/Err "no rollback hook")
            (res/Ok (WorkState (funcall hook failed old live))))))))
 
   ;; Run the operation once the server sent 'run, unless its exit was already queued, and report back.
-  (def- (work-run s q r k x) ((spec (VersionSpec s q r k x)) (op (WorkOp s q k x))
-                             (to (ReloadSrvPid s q r k x)) (ref i64) (deadline i64))
-        -> sym (!io !actors !try !dyn)
+  (def- (work-run s q r k x !e) ((spec (VersionSpecE s q r k x !e)) (op (WorkOp s q k x))
+                                (to (ReloadSrvPid s q r k x)) (ref i64) (deadline i64))
+        -> sym (!io !actors !try !e)
     (recv-match
       ((list 'exit p _) :when (equal p to) 'dead)
       ((:after 0)
@@ -807,9 +826,9 @@
   ;; links the server before parking, trapping exits only while parked, so a server that is already dead
   ;; (noproc) or dies before sending 'run ends it at once instead of leaving it parked until the deadline;
   ;; once running, the untrapped link kills it with its server.
-  (def- (work-loop s q r k x) ((spec (VersionSpec s q r k x)) (op (WorkOp s q k x))
-                              (to (ReloadSrvPid s q r k x)) (ref i64) (deadline i64))
-        -> sym (!io !actors !try !dyn)
+  (def- (work-loop s q r k x !e) ((spec (VersionSpecE s q r k x !e)) (op (WorkOp s q k x))
+                                 (to (ReloadSrvPid s q r k x)) (ref i64) (deadline i64))
+        -> sym (!io !actors !try !e)
     (sup/trap-exit t)
     (sup/link to)
     (recv-match
@@ -822,15 +841,16 @@
   ;; Spawn one parked worker and announce it, killing it when the announcement raises (a dead server is
   ;; caught by the worker's own link); a failed spawn or send never escapes, since every server of this
   ;; version shares the dispatcher.
-  (def- (mod-dispatch s q r k x) ((spec (VersionSpec s q r k x)) (op (WorkOp s q k x))
-                                  (to (ReloadSrvPid s q r k x)) (ref i64) (deadline i64)) -> bool (!io !actors !try !dyn)
+  (def- (mod-dispatch s q r k x !e) ((spec (VersionSpecE s q r k x !e)) (op (WorkOp s q k x))
+                                     (to (ReloadSrvPid s q r k x)) (ref i64) (deadline i64)) -> bool
+                                    (!io !actors !try !e)
     (let ((r (xa-try (lambda () -> bool
                        (let (((worker (pid sym)) (spawn (lambda () (work-loop spec op to ref deadline)) nil)))
                          (if (srv-send to (SrvWorkStarted ref worker)) t (sup/exit-actor worker 'kill)))))))
       (and (vecp r) (eq (at r 0) 'ok))))
 
   ;; Dispatch without invoking user code or waiting for another server's worker.
-  (def- (mod-actor-loop s q r k x) ((spec (VersionSpec s q r k x))) -> sym (!io !actors !try !dyn)
+  (def- (mod-actor-loop s q r k x !e) ((spec (VersionSpecE s q r k x !e))) -> sym (!io !actors !try !e)
     (recv-match
       ((ModWork ref to deadline op)
        (if (fx> (remaining-ms deadline) 0) (mod-dispatch spec op to ref deadline) nil)
@@ -841,7 +861,8 @@
   ;; Spawn a dispatch-only actor encapsulating a registered version's compiled functions. It traps exits:
   ;; servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
   ;; dispatcher (and with it every other server on the version) down; the exit notices are discarded.
-  (def- (spawn-mod-actor s q r k x) ((spec (VersionSpec s q r k x))) -> (ModActorPid s q r k x) (!io !actors !try !dyn)
+  (def- (spawn-mod-actor s q r k x !e) ((spec (VersionSpecE s q r k x !e))) -> (ModActorPid s q r k x)
+                                       (!io !actors !try !e)
     (spawn (lambda () (sup/trap-exit t) (mod-actor-loop spec)) nil))
 
   ;; ==========================================================================
@@ -980,13 +1001,14 @@
       (not (null resp))))
 
   ;; Register an immutable version identity. Reusing a version name would invalidate saved entries.
-  ;; Installing the spec's callbacks as dynamic code requires !dyn (as with grpc-route-unary).
-  (def (reload-register-version s q r k x)
-       ((reg (ReloadRegPid s q r k x)) (spec (VersionSpec s q r k x)))
-       -> (res/Result sym str) (!io !actors !try !dyn)
-    (let* ((vsn (versionspec-version spec))
+  ;; The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
+  ;; needs no dynamic dispatch.
+  (def (reload-register-version s q r k x !e)
+       ((reg (ReloadRegPid s q r k x)) (spec (VersionSpecE s q r k x !e)))
+       -> (res/Result sym str) (!io !actors !try !e)
+    (let* ((vsn (versionspece-version spec))
            (mpid (spawn-mod-actor spec))
-           (ent (make-RegModEntry vsn mpid (versionspec-metadata spec) (versionspec-xao-info spec)))
+           (ent (make-RegModEntry vsn mpid (versionspece-metadata spec) (versionspece-xao-info spec)))
            (resp (otp/gen-call reg (RegRegister ent 'register "registered") 5000)))
       (if (null resp)
         (progn
@@ -1003,20 +1025,20 @@
 
   ;; Verify the compiled artifact manifest/checksum alongside the registered in-process behavior.
   ;; This neither loads the XAO's code nor proves that the behavior was built from the artifact.
-  (def (reload-load-xao-version s q r k x)
+  (def (reload-load-xao-version s q r k x !e)
        ((reg (ReloadRegPid s q r k x))
-        (spec (VersionSpec s q r k x))
+        (spec (VersionSpecE s q r k x !e))
         (xao-path str)
         (expected-sha256 (? str))
-        (expected-arch (? sym))) -> (res/Result XaoInfo str) (!io !fs-ro !actors !try !dyn)
-    (let ((vsn (versionspec-version spec)))
+        (expected-arch (? sym))) -> (res/Result XaoInfo str) (!io !fs-ro !actors !try !e)
+    (let ((vsn (versionspece-version spec)))
       (match (reload-validate-xao-file xao-path expected-sha256 expected-arch)
         ((res/Err reason)
          (reg-record-audit reg 'load-xao (reload-current-version reg) vsn 'rejected reason)
          (res/Err reason))
         ((res/Ok info)
          (let* ((mpid (spawn-mod-actor spec))
-                (ent (make-RegModEntry vsn mpid (versionspec-metadata spec) info))
+                (ent (make-RegModEntry vsn mpid (versionspece-metadata spec) info))
                 (detail (cat "manifest-only (behavior registered separately): xao=" (xaoinfo-obj-id info) " sha256=" (xaoinfo-sha256-hex info)))
                 (resp (otp/gen-call reg (RegRegister ent 'load-xao detail) 5000)))
            (if (null resp)

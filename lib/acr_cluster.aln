@@ -94,18 +94,18 @@
     (names-to-alist-loop (map-keys names) names nil))
 
   ;; Preserve the existing heterogeneous wire lists at the gradual mailbox boundary.
-  (def- (send-wire m n) ((p (pid m)) (msg n)) -> bool (!actors !dyn)
+  (def- (send-wire m n) ((p (pid m)) (msg n)) -> bool !actors
     (let ((wire (if (fx= 0 1) 'wire msg)))
       (send p wire)
       t))
 
   ;; Keep a failed asynchronous reply or gossip send from taking down the registry.
-  (def- (reg-send m n) ((p (pid m)) (msg n)) -> bool (!actors !try !dyn)
+  (def- (reg-send m n) ((p (pid m)) (msg n)) -> bool (!actors !try)
     (let ((res (xa-try (lambda () (send-wire p msg)))))
       (eq (at res 0) 'ok)))
 
   ;; Broadcast a wire message to every connected peer registry actor in peers.
-  (def- (broadcast-peers-loop m) ((ks (list i64)) (peers (map i64 RegistryPid)) (msg m)) -> bool (!actors !try !dyn)
+  (def- (broadcast-peers-loop m) ((ks (list i64)) (peers (map i64 RegistryPid)) (msg m)) -> bool (!actors !try)
     (if (null ks)
       t
       (let ((nid (car ks)))
@@ -115,7 +115,7 @@
         (broadcast-peers-loop (cdr ks) peers msg))))
 
   ;; Best-effort broadcast to all peer registry actors without failing on a racing disconnect.
-  (def- (broadcast-peers m) ((peers (map i64 RegistryPid)) (msg m)) -> bool (!actors !try !dyn)
+  (def- (broadcast-peers m) ((peers (map i64 RegistryPid)) (msg m)) -> bool (!actors !try)
     (broadcast-peers-loop (map-keys peers) peers msg))
 
   ;; Demonitor every remote monitor ref stored in a string->ref map.
@@ -163,7 +163,7 @@
           (vec names (del rmon-names ref) (del name-rmons name) (at state 3))))))
 
   ;; Retire all bindings for an exited local actor, including any monitor index entries.
-  (def- evict-names-loop ((ks (list str)) (state RegistryNames) (peers (map i64 RegistryPid))) -> RegistryNames (!actors !try !dyn)
+  (def- evict-names-loop ((ks (list str)) (state RegistryNames) (peers (map i64 RegistryPid))) -> RegistryNames (!actors !try)
     (if (null ks)
       state
       (let ((k (car ks)))
@@ -171,7 +171,7 @@
         (evict-names-loop (cdr ks) (reg-unbind-name k state) peers))))
 
   ;; Rearm remote monitors across reconnects, but reuse local watchers until their actors exit.
-  (def- reg-bind-name ((name str) (target ServicePid) (nid i64) (state RegistryNames)) -> RegistryNames (!actors !dyn)
+  (def- reg-bind-name ((name str) (target ServicePid) (nid i64) (state RegistryNames)) -> RegistryNames !actors
     (let* ((rmon-names (at state 1))
            (name-rmons (at state 2))
            (local-watchers (at state 3))
@@ -190,7 +190,7 @@
             (vec names1 rmon-names1 name-rmons1 (put local-watchers key t)))))))
 
   ;; Merge the peer's snapshot through the same monitor bookkeeping as a local bind.
-  (def- reg-merge-alist ((entries NameSnapshot) (nid i64) (state RegistryNames)) -> RegistryNames (!actors !dyn)
+  (def- reg-merge-alist ((entries NameSnapshot) (nid i64) (state RegistryNames)) -> RegistryNames !actors
     (if (not (pairp entries))
       state
       (let ((ent (car entries)))
@@ -202,7 +202,7 @@
   ;; Returns (vec peers2 peer-rmons2 node-rmons2).
   (def- reg-track-peer ((peer-nid i64) (peer-reg RegistryPid)
                         (peers (map i64 RegistryPid)) (peer-rmons (map i64 i64)) (node-rmons (map i64 i64)))
-                       -> (tuple (map i64 RegistryPid) (map i64 i64) (map i64 i64)) (!actors !dyn)
+                       -> (tuple (map i64 RegistryPid) (map i64 i64) (map i64 i64)) !actors
     (let* ((had-old (has node-rmons peer-nid))
            (old-ref (if had-old (get node-rmons peer-nid) 0))
            (_dm (if had-old (demonitor old-ref) nil))
@@ -220,7 +220,7 @@
   ;; ============================================================================
 
   ;; Bound dynamic wire integers before passing them to fixnum operations.
-  (def- (wire-id-ok a) ((field a) (min-val i64) (max-val i64)) -> bool !dyn
+  (def- (wire-id-ok a) ((field a) (min-val i64) (max-val i64)) -> bool
     (let ((n (if (fx= 0 1) 'wire field)))
       (and (numberp n) (>= n min-val) (<= n max-val))))
 
@@ -235,7 +235,7 @@
                   (peers (map i64 RegistryPid))
                   (peer-rmons (map i64 i64))
                   (node-rmons (map i64 i64))
-                  (pending (map str PendingPeer))) -> sym (!net !actors !try !dyn)
+                  (pending (map str PendingPeer))) -> sym (!net !actors !try)
     (let ((names (at state 0)))
       (match (recv)
             ;; Local command: (cmd-register reply-to name target-pid)
@@ -370,7 +370,7 @@
   ;; ============================================================================
 
   ;; Start a local ACR distributed node listener on (node-id, port) and spawn its registry actor.
-  (def cluster-start ((node-id i64) (port i64)) -> ClusterNode (!net !actors !try !dyn)
+  (def cluster-start ((node-id i64) (port i64)) -> ClusterNode (!net !actors !try)
     (node-listen node-id port)
     (let* (((names (map str ServicePid)) (make-map))
            ((rmon-names (map i64 str)) (make-map))
@@ -393,13 +393,13 @@
     (clusternode-reg-pid cluster))
 
   ;; A private wire waiter bounds ACK delivery and isolates responses from later attempts.
-  (def- (await-peer m) ((caller (pid m))) -> bool (!actors !dyn)
+  (def- (await-peer m) ((caller (pid m))) -> bool !actors
     (let ((ok (recv-match ((list 'peer-connected success) (not (null success)))
                 ((:after 5000) nil))))
       (send-wire caller (list 'connect-result (self) ok))))
 
   ;; Connect a remote registry, publishing it only after its matching handshake ack.
-  (def cluster-connect ((cluster ClusterNode) (peer-node-id i64) (host str) (peer-port i64) (peer-reg-pid RegistryPid)) -> bool (!net !actors !dyn)
+  (def cluster-connect ((cluster ClusterNode) (peer-node-id i64) (host str) (peer-port i64) (peer-reg-pid RegistryPid)) -> bool (!net !actors)
     (let ((reg (clusternode-reg-pid cluster)))
       (if (or (fx< peer-node-id 1) (fx> peer-node-id 4294967294)
               (fx= peer-node-id (clusternode-node-id cluster)) (equal peer-reg-pid reg)
@@ -416,35 +416,35 @@
           ok))))
 
   ;; Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit.
-  (def (cluster-register m) ((cluster ClusterNode) (name str) (target-pid (pid m))) -> bool (!actors !dyn)
+  (def (cluster-register m) ((cluster ClusterNode) (name str) (target-pid (pid m))) -> bool !actors
     (send-wire (clusternode-reg-pid cluster) (list 'cmd-register (self) name target-pid))
     (recv-match
       ((list 'reg-ok nm ok) :when (equal nm name) (not (null ok)))
       ((:after 5000) nil)))
 
   ;; Look up the live pid (local or remote) registered under name across the cluster, or return nil.
-  (def (cluster-whereis m) ((cluster ClusterNode) (name str)) -> (? (pid m)) (!actors !dyn)
+  (def (cluster-whereis m) ((cluster ClusterNode) (name str)) -> (? (pid m)) !actors
     (send-wire (clusternode-reg-pid cluster) (list 'cmd-whereis (self) name))
     (recv-match
       ((list 'whereis-reply nm res) :when (equal nm name) (if (pidp res) res nil))
       ((:after 5000) nil)))
 
   ;; Remove name from the cluster registry and propagate unregistration to connected peers.
-  (def cluster-unregister ((cluster ClusterNode) (name str)) -> bool (!actors !dyn)
+  (def cluster-unregister ((cluster ClusterNode) (name str)) -> bool !actors
     (send-wire (clusternode-reg-pid cluster) (list 'cmd-unregister (self) name))
     (recv-match
       ((list 'unreg-ok nm ok) :when (equal nm name) (not (null ok)))
       ((:after 5000) nil)))
 
   ;; Return the list of currently connected live cluster node IDs (including this node).
-  (def cluster-nodes ((cluster ClusterNode)) -> (list i64) (!actors !dyn)
+  (def cluster-nodes ((cluster ClusterNode)) -> (list i64) !actors
     (send-wire (clusternode-reg-pid cluster) (list 'cmd-nodes (self)))
     (recv-match
       ((list 'nodes-reply ns) ns)
       ((:after 5000) (list (clusternode-node-id cluster)))))
 
   ;; Cleanly stop the local cluster registry actor and cancel its active remote monitors.
-  (def cluster-stop ((cluster ClusterNode)) -> bool (!actors !dyn)
+  (def cluster-stop ((cluster ClusterNode)) -> bool !actors
     (send-wire (clusternode-reg-pid cluster) (list 'cmd-stop (self)))
     (recv-match
       ((list 'stopped ok) (not (null ok)))
@@ -547,7 +547,7 @@
 
   ;; Serve persistent length-prefixed encrypted RPC frames on one accepted TLS 1.3 connection.
   ;; Closes the accepted socket on EOF, read/frame errors, handler exceptions, and >4 MiB replies.
-  (def- tls-conn-loop ((conn tls/TLSConnection) (handler (fn (str) str)) (cursor TlsCursor)) -> bool (!io !try !dyn)
+  (def- (tls-conn-loop !e) ((conn tls/TLSConnection) (handler (fn (str) str !e)) (cursor TlsCursor)) -> bool (!io !try !e)
     (let ((fr (tls-read-frame conn 30000 cursor)))
       (if (null fr)
         (tls/acr-tls-close conn)
@@ -594,7 +594,8 @@
 
   ;; Complete one accepted socket's TLS 1.3 handshake off the accept loop, report completion to the
   ;; accept actor, then serve its frames (a failed handshake or an unreportable completion closes the fd).
-  (def- tls-handshake-conn ((fd i64) (cert-der str) (priv-seed str) (handler (fn (str) str)) (acceptor (pid TlsAccMsg))) -> bool (!io !fs-ro !actors !try !dyn)
+  (def- (tls-handshake-conn !e) ((fd i64) (cert-der str) (priv-seed str) (handler (fn (str) str !e))
+                                (acceptor (pid TlsAccMsg))) -> bool (!io !fs-ro !actors !try !e)
     (xa-try (lambda ()
               (let ((conn (tls/acr-tls-accept-fd fd cert-der priv-seed (tls-handshake-ms))))
                 (if (null conn)
@@ -667,7 +668,8 @@
 
   ;; Admit one accepted socket: close it when at the handshake cap or when spawning or monitoring its
   ;; worker fails, otherwise start a gated, monitored handshake actor and record it.
-  (def- tls-admit ((st TlsAccState) (fd i64) (cert-der str) (priv-seed str) (handler (fn (str) str))) -> TlsAccState (!io !fs-ro !actors !try !dyn)
+  (def- (tls-admit !e) ((st TlsAccState) (fd i64) (cert-der str) (priv-seed str) (handler (fn (str) str !e)))
+                       -> TlsAccState (!io !fs-ro !actors !try !e)
     (if (fx>= (len (tlsaccstate-hs st)) (tls-max-handshakes))
       (progn (net/acr-tcp-close fd) st)
       (let* (((me (pid TlsAccMsg)) (self))
@@ -699,8 +701,8 @@
   ;; (at most tls-max-handshakes handshaking at once). Continues after handshake failures and exits on
   ;; 'stop or a closed lfd after killing every connection; transient accept failures (EMFILE) back off
   ;; after 8 fast errors, and a 'stop arriving during that backoff is never lost.
-  (def- tls-accept-loop ((lfd i64) (cert-der str) (priv-seed str) (handler (fn (str) str)) (fast-errs i64)
-                         (st0 TlsAccState)) -> bool (!io !fs-ro !actors !try !dyn)
+  (def- (tls-accept-loop !e) ((lfd i64) (cert-der str) (priv-seed str) (handler (fn (str) str !e)) (fast-errs i64)
+                              (st0 TlsAccState)) -> bool (!io !fs-ro !actors !try !e)
     (let ((st (tls-acc-drain st0 0)))
       (if (tlsaccstate-stop st)
         (tls-stop-acceptor lfd st)
@@ -725,7 +727,8 @@
 
   ;; Start a TLS 1.3 encrypted inter-node RPC listener (port=0 picks an ephemeral port).
   ;; Validates certificate, 32-byte Ed25519 private seed, and listener bind synchronously before spawning.
-  (def cluster-tls-listen ((port i64) (cert-der str) (priv-seed str) (handler (fn (str) str))) -> ClusterTlsListener (!io !fs-ro !actors !try !dyn)
+  (def (cluster-tls-listen !e) ((port i64) (cert-der str) (priv-seed str) (handler (fn (str) str !e)))
+                               -> ClusterTlsListener (!io !fs-ro !actors !try !e)
     (let ((pub (tls/acr-tls-cert-pubkey cert-der)))
       (cond
         ((or (fx> (len cert-der) 262131) (null pub) (not (fx= (len pub) 32)))

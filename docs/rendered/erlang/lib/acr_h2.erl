@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 226 fns, 39 structs | 96 effectful]
+% [Alien pure view (erlang) | 228 fns, 39 structs | 98 effectful]
 % effects: spawn=12
 -module(acr_h2).
--export([acr_h2_preface/0, acr_h2_encode_frame/4, acr_h2_decode_frame/2, acr_h2_frame_settings/1, acr_h2_frame_settings_ack/0, acr_h2_frame_ping/2, acr_h2_frame_goaway/3, acr_h2_frame_rst_stream/2, acr_h2_frame_window_update/2, acr_h2_hpack_int_encode/3, acr_h2_hpack_int_decode/3, acr_h2_huffman_encode/1, acr_h2_huffman_decode/1, acr_h2_hpack_new/1, acr_h2_hpack_set_max_size/2, acr_h2_hpack_set_proto_max/2, acr_h2_hpack_encode/3, acr_h2_max_header_list/0, acr_h2_hpack_decode/2, acr_h2_tcp_transport/1, acr_h2_make_transport/3, acr_h2_response/3, acr_h2_req_method/1, acr_h2_req_path/1, acr_h2_req_scheme/1, acr_h2_req_authority/1, acr_h2_req_headers/1, acr_h2_req_body/1, acr_h2_resp_status/1, acr_h2_resp_headers/1, acr_h2_resp_body/1, acr_h2_req_trailers/1, acr_h2_default_max_body/0, acr_h2_max_conn_buffer/0, acr_h2_max_pending_ctl/0, acr_h2_max_ctl_frames/0, acr_h2_reader_window/0, acr_h2_serve_transport_opts/4, acr_h2_serve_transport/2, acr_h2_start_opts/4, acr_h2_start/2, acr_h2_serve/2, acr_h2_port/1, acr_h2_stop/1, acr_h2_connect_transport_opts/4, acr_h2_connect_transport/3, acr_h2_connect_opts/3, acr_h2_connect/2, acr_h2_request_async/5, acr_h2_await/2, acr_h2_request_timeout/6, acr_h2_request/5, acr_h2_reset_stream/3, acr_h2_ping/3, acr_h2_close/1]).
+-export([acr_h2_preface/0, acr_h2_encode_frame/4, acr_h2_decode_frame/2, acr_h2_frame_settings/1, acr_h2_frame_settings_ack/0, acr_h2_frame_ping/2, acr_h2_frame_goaway/3, acr_h2_frame_rst_stream/2, acr_h2_frame_window_update/2, acr_h2_hpack_int_encode/3, acr_h2_hpack_int_decode/3, acr_h2_huffman_encode/1, acr_h2_huffman_decode/1, acr_h2_hpack_new/1, acr_h2_hpack_set_max_size/2, acr_h2_hpack_set_proto_max/2, acr_h2_hpack_encode/3, acr_h2_max_header_list/0, acr_h2_hpack_decode/2, acr_h2_tcp_transport/1, acr_h2_make_transport/3, acr_h2_response/3, acr_h2_req_method/1, acr_h2_req_path/1, acr_h2_req_scheme/1, acr_h2_req_authority/1, acr_h2_req_headers/1, acr_h2_req_body/1, acr_h2_resp_status/1, acr_h2_resp_headers/1, acr_h2_resp_body/1, acr_h2_req_trailers/1, acr_h2_default_max_body/0, acr_h2_max_conn_buffer/0, acr_h2_max_pending_ctl/0, acr_h2_max_ctl_frames/0, acr_h2_reader_window/0, acr_h2_serve_transport_opts/4, acr_h2_serve_transport/2, acr_h2_start_opts/4, acr_h2_start/2, acr_h2_serve/2, acr_h2_port/1, acr_h2_stop/1, acr_h2_connect_transport_opts/4, acr_h2_connect_transport/3, acr_h2_connect_opts/3, acr_h2_connect/2, acr_h2_request_async/5, acr_h2_request_async_within/6, acr_h2_await/2, acr_h2_request_timeout/6, acr_h2_request/5, acr_h2_reset_stream/3, acr_h2_cancel_stream/2, acr_h2_ping/3, acr_h2_close/1]).
 
 %% Decoded RFC 9113 HTTP/2 frame header and payload bytes.
 -record(h2frame, {ftype, flags, stream_id, payload}).
@@ -1940,14 +1940,15 @@ hpack_decode_emit(Ctx, Block, Pos, Blen, Name, Val, Acc, Used) ->
     Used1 = al_wrap((Used + hpack_entry_size(Name, Val))),
     case (Used1 > acr_h2_max_header_list()) of
         true -> {hpackerr, hpack_list_err()};
-        false -> hpack_decode_loop(Ctx, Block, Pos, Blen, nil, al_cons(al_cons(Name, Val), Acc), Used1)
+        false -> hpack_decode_loop(Ctx, Block, Pos, Blen, -1, al_cons(al_cons(Name, Val), Acc), Used1)
     end.
 
-%% Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, and
-%% the acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
+%% Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, a bound
+%% on consecutive leading dynamic table size updates (upds-left: -1 after any field), and the
+%% acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
 % local
-% -spec hpack_decode_loop(hpackctx(), string(), integer(), integer(), boolean(), list({string(), string()}), integer()) -> hpackdecoderes().
-hpack_decode_loop(Ctx, Block, Pos, Blen, AllowSizeUpd, Acc, Used) ->
+% -spec hpack_decode_loop(hpackctx(), string(), integer(), integer(), integer(), list({string(), string()}), integer()) -> hpackdecoderes().
+hpack_decode_loop(Ctx, Block, Pos, Blen, UpdsLeft, Acc, Used) ->
     case (Pos >= Blen) of
         true -> {hpackok, lists:reverse(Acc), Ctx};
         false ->
@@ -1965,17 +1966,28 @@ hpack_decode_loop(Ctx, Block, Pos, Blen, AllowSizeUpd, Acc, Used) ->
                 false -> case (not ((B band 64) =:= 0)) of
                     true -> hpack_decode_literal(Ctx, Block, Pos, 6, true, Acc, Used);
                     false -> case (not ((B band 32) =:= 0)) of
-                        true -> case (not al_truthy(AllowSizeUpd)) of
+                        true -> case (UpdsLeft < 0) of
                             true -> {hpackerr, "HPACK dynamic table size update after header field"};
-                            false ->
-                                case acr_h2_hpack_int_decode(Block, Pos, 5) of
+                            false -> case (UpdsLeft =:= 0) of
+                                true -> {hpackerr, "too many HPACK dynamic table size updates"};
+                                false -> case acr_h2_hpack_int_decode(Block, Pos, 5) of
                                     {hpackinterr, Detail_1} -> {hpackerr, Detail_1};
                                     {hpackintok, Nsz, P1_1} -> case (Nsz > hpackctx_proto_max_size(Ctx)) of
                                         true -> {hpackerr, "HPACK dynamic table size update exceeds protocol max"};
-                                        false -> hpack_decode_loop(acr_h2_hpack_set_max_size(Ctx, Nsz), Block, P1_1, Blen, true, Acc, Used)
+                                        false ->
+                                            hpack_decode_loop(
+                                                acr_h2_hpack_set_max_size(Ctx, Nsz),
+                                                Block,
+                                                P1_1,
+                                                Blen,
+                                                al_wrap((UpdsLeft - 1)),
+                                                Acc,
+                                                Used
+                                            )
                                     end;
                                     _ -> nil
                                 end
+                            end
                         end;
                         false -> hpack_decode_literal(Ctx, Block, Pos, 4, nil, Acc, Used)
                     end
@@ -1986,7 +1998,7 @@ hpack_decode_loop(Ctx, Block, Pos, Blen, AllowSizeUpd, Acc, Used) ->
 %% Decode an RFC 7541 HPACK header block, returning HpackOk(headers, updated-ctx) or HpackErr.
 % -spec acr_h2_hpack_decode(hpackctx(), string()) -> hpackdecoderes().
 acr_h2_hpack_decode(Ctx, Block) ->
-    hpack_decode_loop(Ctx, Block, 0, al_len(Block), true, nil, 0).
+    hpack_decode_loop(Ctx, Block, 0, al_len(Block), 32, nil, 0).
 
 %% Wrap a lib/acr_net.aln TCP socket descriptor in a pluggable H2Transport.
 % -spec acr_h2_tcp_transport(integer()) -> h2transport().
@@ -4649,14 +4661,14 @@ h2_cli_coord_loop(Cs) ->
         {h2clictlack} -> h2_cli_coord_loop(h2clistate_with_ctl_pending(Cs, fx_max(0, al_wrap((h2clistate_ctl_pending(Cs) - 1)))));
         {h2cliclose, ReplyTo_3} -> erlang:monitor(process, Writer),
         (Writer ! {h2wgoawayandclose, 0, 0, "client close", nil}),
-        receive
+        ClosedOk = receive
             [down, P, _] when (P =:= Writer) -> true
         after 2000 ->
             nil
         end,
         cli_wake_reader(Cs),
         cli_fail_everything(Cs, {h2err, "client closed"}),
-        (ReplyTo_3 ! {h2closeans, Cself, true}),
+        (ReplyTo_3 ! {h2closeans, Cself, ClosedOk}),
         closed;
         {h2cliineof} -> (Writer ! {h2wstop, nil}),
         cli_wake_reader(Cs),
@@ -4750,16 +4762,25 @@ acr_h2_connect_opts(Host, Port, MaxBody) ->
 acr_h2_connect(Host, Port) ->
     acr_h2_connect_opts(Host, Port, acr_h2_default_max_body()).
 
-%% Start an asynchronous HTTP/2 request on client, returning an H2StreamHandle immediately.
+%% Start an asynchronous HTTP/2 request on client, returning its H2StreamHandle once the coordinator has
+%% assigned a stream ID (queued requests get one at once), or a handle with stream ID -1 after 10 s.
 % !caps: !actors
 % -spec acr_h2_request_async(h2client(), string(), string(), #{string() => string()}, string()) -> h2streamhandle().
 acr_h2_request_async(Client, Method, Path, Headers, Body) ->
+    acr_h2_request_async_within(Client, Method, Path, Headers, Body, 10000).
+
+%% acr-h2-request-async waiting at most admit-ms for the stream ID, so a caller with a deadline is never held past
+%% it by a slow or dead coordinator (stream ID -1 then). A late ID only leaves a stale reply in this actor's mailbox:
+%% call it from a short-lived actor when that matters.
+% !caps: !actors
+% -spec acr_h2_request_async_within(h2client(), string(), string(), #{string() => string()}, string(), integer()) -> h2streamhandle().
+acr_h2_request_async_within(Client, Method, Path, Headers, Body, AdmitMs) ->
     Me = self(),
     Coord = h2client_coord(Client),
     (Coord ! {h2clireq, Me, Method, Path, Headers, Body}),
     Sid = receive
         {h2streamstarted, From, S} when (From =:= Coord) -> S
-    after 10000 ->
+    after fx_max(AdmitMs, 0) ->
         -1
     end,
     make_h2streamhandle(Sid, Coord).
@@ -4816,6 +4837,14 @@ acr_h2_reset_stream(Client, StreamId, ErrCode) ->
         nil
     end.
 
+%% Cancel a client stream like acr-h2-reset-stream with CANCEL (8), without waiting for (or ever receiving) an
+%% answer, so a caller past its deadline never blocks on the coordinator. t once the request was queued.
+% !caps: !actors
+% -spec acr_h2_cancel_stream(h2client(), integer()) -> boolean().
+acr_h2_cancel_stream(Client, StreamId) ->
+    (h2client_coord(Client) ! {h2clicancel, StreamId}),
+    true.
+
 %% Send an HTTP/2 PING with an 8-byte opaque payload and wait up to timeout-ms for its ACK; returns
 %% nil on timeout (the waiter is then marked stale), when the same payload is still outstanding, or
 %% when 64 pings are already outstanding.
@@ -4846,7 +4875,8 @@ acr_h2_ping(Client, Opaque8, TimeoutMs) ->
     end.
 
 %% Gracefully close an HTTP/2 client connection by sending GOAWAY(NO_ERROR) and closing transport;
-%% returns nil at once when the connection already ended (coordinator down).
+%% returns nil at once when the connection already ended (coordinator down). The coordinator exits right after
+%% answering, and its down notice is consumed too, so connect/close cycles leave nothing in the caller's mailbox.
 % !caps: !actors
 % -spec acr_h2_close(h2client()) -> boolean().
 acr_h2_close(Client) ->
@@ -4855,8 +4885,13 @@ acr_h2_close(Client) ->
     erlang:monitor(process, Coord),
     (Coord ! {h2cliclose, Me}),
     receive
-        {h2closeans, From, Ok} when (From =:= Coord) -> Ok;
-        [down, P, _] when (P =:= Coord) -> nil
+        {h2closeans, From, Ok} when (From =:= Coord) -> receive
+            [down, P, _] when (P =:= Coord) -> true
+        after 5000 ->
+            nil
+        end,
+        Ok;
+        [down, P_1, _] when (P_1 =:= Coord) -> nil
     after 5000 ->
         nil
     end.

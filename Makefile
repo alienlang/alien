@@ -26,11 +26,9 @@ DARWIN_LINK = "$(DARWIN_CC)" -arch arm64 -mmacosx-version-min=$(MACOS_MINOS)
 DARWIN_OBJ_CLI = --call xa-compile-air-obj-cli -- --target aarch64-apple-darwin --minos $(MACOS_MINOS)
 # tools/cli/xa_compiler_main.aln gives the object-built compiler the `--call <fn>` dispatcher of the Linux ELF runtime.
 COMPILER_MAIN := tools/cli/xa_compiler_main.aln
-MV_T := mv -f
 TIMEOUT_120 := $(shell command -v timeout >/dev/null 2>&1 && echo 'timeout 120')
 else
 BOOTSTRAP_BIN ?= build/alien-compiler
-MV_T := mv -fT
 TIMEOUT_120 := timeout 120
 endif
 # GNU make splits prerequisite lists on spaces even when the recipe quotes the path.
@@ -50,18 +48,31 @@ RENDER_JOBS ?= 4
 # $ALIEN_SCRIPT_NO_CACHE=1 bypass it. `make assemble` is a plain concatenation (about 0.1 s) and is never cached.
 GIT_COMMON_DIR := $(shell git rev-parse --git-common-dir 2>/dev/null || true)
 ifneq ($(strip $(ALIEN_DERIVED_CACHE)),)
-DERIVED_CACHE_DIR ?= $(ALIEN_DERIVED_CACHE)
+ifeq ($(origin DERIVED_CACHE_DIR),undefined)
+DERIVED_CACHE_DIR := $(ALIEN_DERIVED_CACHE)
+endif
 else ifneq ($(strip $(GIT_COMMON_DIR)),)
 DERIVED_CACHE_DIR ?= $(GIT_COMMON_DIR)/alien-derived-cache
 else
 DERIVED_CACHE_DIR ?= $(BUILD_CACHE_DIR)/derived
 endif
 export DERIVED_CACHE_DIR
+# abspath splits words, so prefix rather than normalize when the directory contains spaces.
+override export ALIEN_DERIVED_CACHE := $(if $(findstring $(space),$(DERIVED_CACHE_DIR)),$(if $(filter /%,$(firstword $(DERIVED_CACHE_DIR))),,$(CURDIR)/)$(DERIVED_CACHE_DIR),$(abspath $(DERIVED_CACHE_DIR)))
+ifneq ($(NO_CACHE),0)
+override export ALIEN_NO_MACRO_CACHE := 1
+endif
+ifeq ($(ALIEN_SCRIPT_NO_CACHE),1)
+override export ALIEN_NO_MACRO_CACHE := 1
+endif
 TMPL_SHARDS := $(addprefix src/xa_air_rt_x64_tmpl_,core.aln num.aln data.aln sys.aln sb.aln par.aln pal.aln)
 TMPL_GEN_SRCS := tests/run_air_m4b_gen_templates.aln tests/air_m4b_gen_templates.aln \
 	lib/exp/str.aln lib/exp/cli.aln lib/exp/sh.aln lib/exp/testkit.aln
 COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln obj_elf.aln obj_macho.aln obj_coff.aln obj_wasm.aln stdlib.aln stdlib_embed.aln air.aln air_lower.aln ffi_abi.aln air_rt.aln air_rt_pal.aln air_rt_pal_win.aln air_rt_w1_num.aln air_rt_w1_data.aln air_rt_w1_sys.aln air_rt_w2_sb.aln air_rt_w2_par.aln air_rt_x64_tmpl.aln air_rt_x64_tmpl_core.aln air_rt_x64_tmpl_num.aln air_rt_x64_tmpl_data.aln air_rt_x64_tmpl_sys.aln air_rt_x64_tmpl_sb.aln air_rt_x64_tmpl_par.aln air_rt_x64_tmpl_pal.aln air_opt.aln air_ra.aln be_x64.aln be_a64.aln be_wasm.aln comp_analysis.aln comp_mod.aln acr_driver.aln acr_x64_switch.aln acr_a64_switch.aln acr_links.aln acr_runtime.aln acr_dirty_io.aln acr_reactor.aln acr_par.aln acr_pass.aln acr_compile.aln acr_compile_a64.aln)
 TMPL_NON_SHARD_MODULES := $(filter-out $(TMPL_SHARDS),$(COMPILER_MODULES))
+# alien-render source shards, in concatenation order: shared core, the four curly/indent targets, then one module per
+# standalone backend, the self-test suite and finally the tools/xa_render.aln CLI driver.
+RENDER_MODULES := $(addprefix tools/render/xa_render_,core.aln py_js_ts_rust_expr.aln py_js_ts_rust_forms.aln compact.aln go.aln erl.aln cpp.aln selftest.aln) tools/xa_render.aln
 
 # Shell helpers for the build/XAO caches (expanded at the top of each cache recipe).
 #  cache_mark DIR FRESH: atomically drop the ownership marker .alien-cache-marker (mode 600 whatever the caller's umask,
@@ -108,7 +119,7 @@ DERIVED_SH = derived_dir() { _dc="$${DERIVED_CACHE_DIR:-}"; \
 derived_mark() { { [ -e "$$1/.alien-cache-marker" ] || [ -L "$$1/.alien-cache-marker" ]; } && return 0; \
 	if [ "$$2" != 1 ]; then \
 		for _e in "$$1"/* "$$1"/.[!.]*; do [ -e "$$_e" ] || [ -L "$$_e" ] || continue; \
-			case "$${_e\#\#*/}" in assemble|templates|render|doclinks|.tmp.*) ;; *) return 0;; esac; \
+			case "$${_e\#\#*/}" in assemble|templates|render|doclinks|.tmp.*) ;; macros) [ ! -L "$$_e" ] && [ -f "$$_e/.alien-cache-marker" ] && [ ! -L "$$_e/.alien-cache-marker" ] || return 0 ;; *) return 0;; esac; \
 		done; \
 	fi; \
 	_mt=$$(mktemp "$$1/.tmp.mark.XXXXXX" 2>/dev/null) || return 0; \
@@ -361,7 +372,19 @@ build/alien-lean: tools/xa_lean.aln $(compiler-prereq) | build
 build/alien-verify: tools/xa_verify.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-build/alien-render: tools/xa_render.aln $(compiler-prereq) | build
+# alien-render is split across tools/render/*.aln shards plus the tools/xa_render.aln driver (last: every macro a
+# shard uses is already defined above it). They are concatenated, in this order, into the gitignored
+# build/xa_render_all.aln, which is the single compilation unit the renderer has always been.
+build/xa_render_all.aln: $(RENDER_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_render_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	cat -- $(RENDER_MODULES) > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" = 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
+
+build/alien-render: build/xa_render_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 build/alien-fuzz: tools/xa_fuzz.aln $(compiler-prereq) | build
@@ -425,7 +448,7 @@ src/xa_compiler_all.aln: $(COMPILER_MODULES) Makefile
 	done > "$$tmp"; \
 	if [ "$$(tail -c 1 "$$tmp" | wc -l)" = 0 ]; then printf '\n' >> "$$tmp"; fi; \
 	chmod 644 "$$tmp"; \
-	if ! cmp -s "$$tmp" "$@"; then $(MV_T) -- "$$tmp" "$@"; fi
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
 
 assemble: src/xa_compiler_all.aln
 
@@ -471,7 +494,7 @@ templates: assemble | build/alien-run
 		if [ "$$hit" = 1 ]; then \
 			for m in $(TMPL_SHARDS); do \
 				b=$${m##*/}; \
-				if ! cmp -s "$$stage/$$b" "$$m"; then $(MV_T) -- "$$stage/$$b" "$$m"; fi; \
+				if ! cmp -s "$$stage/$$b" "$$m"; then mv -f -- "$$stage/$$b" "$$m"; fi; \
 			done; \
 			echo "[CACHE HIT] $(words $(TMPL_SHARDS)) x86-64 template shards from $$cdir (restored from the shared derived cache; use NO_CACHE=1 to re-run the generator)"; \
 		fi; \
@@ -686,7 +709,12 @@ clean:
 # tree and any directory containing it are refused after resolving symlinks. The quoted case pattern compares the
 # resolved paths literally (no glob or backslash-escape processing).
 clean-cache:
-	@set -u; for raw in "$(BUILD_CACHE_DIR)" "$(XAO_CACHE_DIR)" "$$DERIVED_CACHE_DIR"; do \
+	@set -u; macros=; derived="$${DERIVED_CACHE_DIR%/}"; \
+	if [ -n "$$derived" ]; then \
+		case "$$derived" in /*) abs="$$derived" ;; *) abs="$$PWD/$$derived" ;; esac; \
+		if [ "$$(realpath -m -- "$$abs" 2>/dev/null)" = "$$abs" ]; then macros="$$derived/macros"; fi; \
+	fi; \
+	for raw in "$$macros" "$(BUILD_CACHE_DIR)" "$(XAO_CACHE_DIR)" "$$DERIVED_CACHE_DIR"; do \
 		[ -n "$$raw" ] || continue; \
 		while [ "$$raw" != "/" ] && [ "$$raw" != "$${raw%/}" ]; do raw="$${raw%/}"; done; \
 		if [ -L "$$raw" ]; then echo "[clean-cache] refusing '$$raw': it is a symlink, not a plain directory" >&2; continue; fi; \
@@ -699,5 +727,5 @@ clean-cache:
 		if [ "$$d" = "/" ] || [ "$$d" = "$$home" ] || [ "$$d" = "$$cur" ]; then echo "[clean-cache] refusing unsafe cache dir '$$raw'" >&2; continue; fi; \
 		if [ -f "$$raw/.alien-cache-marker" ] && [ ! -L "$$raw/.alien-cache-marker" ]; then \
 			if rm -rf -- "$$raw" && [ ! -e "$$raw" ]; then echo "[clean-cache] removed $$raw"; else echo "[clean-cache] failed to remove '$$raw'" >&2; fi; \
-		else echo "[clean-cache] refusing '$$raw': no .alien-cache-marker (the Makefile did not create it); remove it manually if it is really a cache" >&2; fi; \
+		else echo "[clean-cache] refusing '$$raw': no .alien-cache-marker; remove it manually if it is really a cache" >&2; fi; \
 	done

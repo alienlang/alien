@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 401 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 405 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -853,7 +853,9 @@ pub fn xa_rt_pro_slots(extra: Val, acc: Val) -> Val {
 }
 
 /// Emit the standard Alien runtime GC-scannable frame prologue: push rbp, nslots tag, rbx/r14/r15, nil slots, and raw scratch.
+/// A frame needing more GC slots than the walkers scan fails the compile (`xa-frame-slots-check`).
 pub fn xa_rt_pro_with(nslots: Val, rawb: Val, acc: Val) -> Val {
+    let _n = xa_frame_slots_check(nslots);
     let buf = xa_asm(acc, push(5));
     let buf_2 = xa_asm(buf, mov_rr(5, 4));
     let buf_3 = xa_asm(buf_2, push_i(nslots));
@@ -891,6 +893,37 @@ pub fn xa_rt_data_q(lbl: Val, val: Val, acc: Val) -> Val {
 pub fn xa_slot_off(slot: i64) -> i64 {
     let s8 = (slot * 8);
     (-40 - s8)
+}
+
+/// Largest GC slot count a counted frame may declare in its `[fp-8]` header: the runtime GC stack walkers scan a frame
+/// only while that header is below 65536, so the slots of a larger frame would never be traced or updated.
+pub fn xa_frame_max_slots() -> i64 {
+    65535
+}
+
+/// Return `nslots` when a counted frame of that many GC slots stays within `xa-frame-max-slots`; otherwise fail the
+/// compile, since the GC would silently skip the whole frame and leave its objects stale after the first collection.
+pub fn xa_frame_slots_check(nslots: i64) -> i64 {
+    if (nslots > xa_frame_max_slots()) {
+        panic!("{}", concat("Frame error: a counted GC frame needs ", concat(nslots.to_string(), " slots, above the 65535 the GC stack walkers scan (nest quoted literals less deeply or split the function)")));
+    } else {
+        nslots
+    }
+}
+
+/// Highest init-frame GC slot a quoted `#(...)` literal may stage its elements in for one `rt_b_vec` call (16 KiB of
+/// slots, half the 4096-slot sandbox frame cap). A literal whose `n` staging slots would end past it is built in place in
+/// a heap vector instead (one slot), which keeps every startup init frame small and far below `xa-frame-max-slots`
+/// however wide its quoted vectors are.
+pub fn xa_init_qvec_slot_budget() -> i64 {
+    2048
+}
+
+/// True when a quoted vector literal of `n` elements whose staging slots start at init-frame slot `slot` evaluates its
+/// elements into consecutive GC slots for `rt_b_vec`; nil selects the in-place build (`rt_w2p_alloc_vec_nil`, then one
+/// `rt_rem_slot` barrier store per element). Every x86-64 and AArch64 quote emitter and slot counter uses this test.
+pub fn xa_init_qvec_staged_p(slot: i64, n: i64) -> bool {
+    (al_wrap((slot + n)) <= xa_init_qvec_slot_budget())
 }
 
 /// Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil),

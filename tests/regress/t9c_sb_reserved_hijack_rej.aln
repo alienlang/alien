@@ -1,0 +1,49 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+;; Wave-T9C security: the `__xat_` trait-lowering namespace stays closed to user programs. A user-authored
+;; binder taking a mangled impl name (`__xat_impl_ord_i64_cmp`) or embedding the prefix inside its own name
+;; (`max-of__xat_i64`) must be rejected under `--jit-aln --sandbox`, `--jit-aln --safe-jit`, plain
+;; `--jit-aln` and AOT alike, so running trait lowering exactly once never costs the reservation check.
+
+;; Source of a program whose top-level binder hijacks a mangled trait-impl name.
+(def- t9c-sb-hijack-exact-src () -> str
+  (string-join
+    (list
+      "(def __xat_impl_ord_i64_cmp ((x i64) (y i64)) -> i64 777)"
+      "(def main () -> i64 (__xat_impl_ord_i64_cmp 1 2))")
+    "\n"))
+
+;; Source of a program that buries the reserved prefix inside an otherwise ordinary name.
+(def- t9c-sb-hijack-infix-src () -> str
+  (string-join
+    (list
+      "(def max-of__xat_i64 ((x i64) (y i64)) -> i64 777)"
+      "(def main () -> i64 (max-of__xat_i64 1 2))")
+    "\n"))
+
+;; One build must fail and name the reservation, never merely fail for some unrelated reason.
+(def- t9c-sb-rejected-p ((argv (list str))) -> bool (!exec)
+  (let* ((r (sys-exec argv ""))
+         (comb (cat (cadr r) (nth 2 r))))
+    (and (not (fx= (car r) 0))
+      (fx>= (string-find comb "forbidden internal compiler name" 0) 0))))
+
+;; Reject verdicts for one source file across Tier-1 sandbox, Tier-2 safe-jit, plain JIT and AOT.
+(def- t9c-sb-reject-all-modes ((path str)) -> (list bool) (!exec)
+  (list
+    (t9c-sb-rejected-p (list "./build/alien" "--jit-aln" path "--sandbox" "--run" "main"))
+    (t9c-sb-rejected-p (list "./build/alien" "--jit-aln" path "--safe-jit" "--run" "main"))
+    (t9c-sb-rejected-p (list "./build/alien" "--jit-aln" path "--run" "main"))
+    (t9c-sb-rejected-p (list "./build/alien" "--file" path "--run" "main"))))
+
+;; Check both hijack shapes against all four build modes and clean up the temporary sources.
+(def main () (!io !fs !exec)
+  (let* ((tag (str (sys-time-ns)))
+         (f-exact (cat "/tmp/alien_t9c_sb_exact_" tag ".aln"))
+         (f-infix (cat "/tmp/alien_t9c_sb_infix_" tag ".aln"))
+         (_w1 (write-file f-exact (t9c-sb-hijack-exact-src)))
+         (_w2 (write-file f-infix (t9c-sb-hijack-infix-src)))
+         (r-exact (t9c-sb-reject-all-modes f-exact))
+         (r-infix (t9c-sb-reject-all-modes f-infix))
+         (_u1 (sys-unlink f-exact))
+         (_u2 (sys-unlink f-infix)))
+    (append r-exact r-infix)))
