@@ -97,7 +97,13 @@ def xa_air_rt_w2s_data():
         [sym("data"), "rt_d_w2s_iso_inv_rep", "string", "Isolated sandbox invalid reply"],
         [sym("data"), "rt_d_w2s_iso_mal_rep", "string", "Isolated sandbox malformed reply"],
         [sym("data"), "rt_d_w2s_iso_rep_big", "string", "Isolated sandbox reply too large"],
-        [sym("data"), "rt_d_w2s_iso_forms", "string", "Isolated sandbox invalid forms"]
+        [sym("data"), "rt_d_w2s_iso_forms", "string", "Isolated sandbox invalid forms"],
+        [
+            sym("data"),
+            "rt_d_w2s_jit_cache",
+            "bytes",
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        ]
     ]
 
 # Returns Wave 2 Sandbox abort/unwind guards (lock cleanup, rt_fatal_str, rt_b_error),
@@ -1711,6 +1717,47 @@ def xa_air_rt_w2s_jit_helpers():
         ],
         [
             sym("routine"),
+            "rt_w2s_jit_cache_cells",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w2s_jit_cache"]], 2], 16]]
+        ],
+        [
+            sym("routine"),
+            "rt_w2s_host_export_cached",
+            [[sym("cell"), sym("i64")], [sym("name_cstr"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("slot"), sym("i64"), [sym("+"), [sym("call"), "rt_w2s_jit_cache_cells"], sym("cell")]],
+                    [sym("c"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0]]
+                ],
+                [sym("if"), [sym("!="), sym("c"), 0], [sym("ret"), [sym("i64->val"), sym("c")]]],
+                [
+                    sym("let"),
+                    [
+                        [
+                            sym("clo"),
+                            sym("val"),
+                            [sym("call"), "rt_find_export", [sym("sym-addr"), "xa_exports_table"], sym("name_cstr")]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), [sym("val->i64"), sym("clo")], 0],
+                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0, [sym("val->i64"), sym("clo")]]
+                    ],
+                    [sym("ret"), sym("clo")]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_jit_lookup_sym",
             [[sym("symtab"), sym("i64")], [sym("name_cstr"), sym("i64")]],
             sym("->"),
@@ -1740,6 +1787,123 @@ def xa_air_rt_w2s_jit_helpers():
         [
             sym("routine"),
             "rt_build_jit_symalist",
+            None,
+            sym("->"),
+            [sym("val")],
+            [
+                sym("impl"),
+                [
+                    sym("static"),
+                    [
+                        sym("let*"),
+                        [
+                            [sym("slot"), sym("i64"), [sym("call"), "rt_w2s_jit_cache_cells"]],
+                            [sym("c"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0]]
+                        ],
+                        [sym("if"), [sym("!="), sym("c"), 0], [sym("ret"), [sym("i64->val"), sym("c")]]],
+                        [
+                            sym("if"),
+                            [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                            [sym("tailcall"), "rt_w2s_symalist_heap"]
+                        ],
+                        [
+                            sym("let"),
+                            [[sym("p"), sym("i64"), [sym("call"), "rt_w2s_symalist_perm"]]],
+                            [sym("if"), [sym("=="), sym("p"), 0], [sym("tailcall"), "rt_w2s_symalist_heap"]],
+                            [
+                                sym("let-mv"),
+                                [[sym("old"), sym("i64")], [sym("ok"), sym("b1")]],
+                                [sym("cas"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0, 0, sym("p")],
+                                [sym("if"), sym("ok"), [sym("ret"), [sym("i64->val"), sym("p")]]],
+                                [sym("ret"), [sym("i64->val"), sym("old")]]
+                            ]
+                        ]
+                    ]
+                ],
+                [sym("portable"), [sym("tailcall"), "rt_w2s_symalist_heap"]]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w2s_symalist_perm",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("cur"), sym("i64"), [sym("sym-addr"), "rt_jit_symtab"]], [sym("total"), sym("i64"), 0]],
+                [
+                    sym("while"),
+                    [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0], 0],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("n"),
+                                sym("i64"),
+                                [sym("call"), "rt_w2s_cstr_len", [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0]]
+                            ]
+                        ],
+                        [sym("if"), [sym("u>"), [sym("-"), sym("n"), 1], 67108863], [sym("ret"), 0]],
+                        [
+                            sym("set!"),
+                            sym("total"),
+                            [sym("+"), sym("total"), [sym("+"), [sym("and"), [sym("+"), sym("n"), 24], -8], 48]]
+                        ]
+                    ],
+                    [sym("set!"), sym("cur"), [sym("+"), sym("cur"), 16]]
+                ],
+                [sym("if"), [sym("=="), sym("total"), 0], [sym("ret"), 7]],
+                [
+                    sym("let"),
+                    [
+                        [sym("p"), sym("i64"), [sym("call"), "rt_perm_alloc_try", sym("total")]],
+                        [sym("acc"), sym("i64"), 7]
+                    ],
+                    [sym("if"), [sym("=="), sym("p"), 0], [sym("ret"), 0]],
+                    [sym("set!"), sym("cur"), [sym("sym-addr"), "rt_jit_symtab"]],
+                    [
+                        sym("while"),
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0], 0],
+                        [
+                            sym("let*"),
+                            [
+                                [sym("nm"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0]],
+                                [sym("n"), sym("i64"), [sym("call"), "rt_w2s_cstr_len", sym("nm")]],
+                                [sym("sbytes"), sym("i64"), [sym("and"), [sym("+"), sym("n"), 24], -8]],
+                                [sym("sp"), sym("ptr"), [sym("i64->ptr"), sym("p")]],
+                                [sym("pair"), sym("i64"), [sym("+"), sym("p"), sym("sbytes")]],
+                                [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("pair")]]
+                            ],
+                            [sym("store"), sym("i64"), sym("sp"), 0, [sym("or"), [sym("shl"), sym("sbytes"), 8], 16]],
+                            [sym("store"), sym("i64"), sym("sp"), 8, sym("n")],
+                            [sym("store"), sym("i64"), sym("sp"), [sym("-"), sym("sbytes"), 8], 0],
+                            [sym("memcpy"), [sym("i64->ptr"), [sym("+"), sym("p"), 16]], [sym("i64->ptr"), sym("nm")], sym("n")],
+                            [sym("store"), sym("i64"), sym("pp"), 0, 6152],
+                            [sym("store"), sym("i64"), sym("pp"), 8, [sym("or"), sym("p"), 2]],
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                sym("pp"),
+                                16,
+                                [sym("shl"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8], 3]
+                            ],
+                            [sym("store"), sym("i64"), sym("pp"), 24, 6152],
+                            [sym("store"), sym("i64"), sym("pp"), 32, [sym("or"), sym("pair"), 1]],
+                            [sym("store"), sym("i64"), sym("pp"), 40, sym("acc")],
+                            [sym("set!"), sym("acc"), [sym("or"), [sym("+"), sym("pair"), 24], 1]],
+                            [sym("set!"), sym("p"), [sym("+"), sym("pair"), 48]]
+                        ],
+                        [sym("set!"), sym("cur"), [sym("+"), sym("cur"), 16]]
+                    ],
+                    [sym("ret"), sym("acc")]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w2s_symalist_heap",
             None,
             sym("->"),
             [sym("val")],
@@ -4413,8 +4577,8 @@ def xa_air_rt_w2s_sb_routines():
                         sym("val"),
                         [
                             sym("call"),
-                            "rt_find_export",
-                            [sym("sym-addr"), "xa_exports_table"],
+                            "rt_w2s_host_export_cached",
+                            8,
                             [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w2s_jit_comp"]], 2], 16]
                         ]
                     ]
@@ -4840,8 +5004,8 @@ def xa_air_rt_w2s_sb_routines():
                         sym("val"),
                         [
                             sym("call"),
-                            "rt_find_export",
-                            [sym("sym-addr"), "xa_exports_table"],
+                            "rt_w2s_host_export_cached",
+                            8,
                             [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w2s_jit_comp"]], 2], 16]
                         ]
                     ]
@@ -5232,8 +5396,8 @@ def xa_air_rt_w2s_sb_routines():
                                 sym("val"),
                                 [
                                     sym("call"),
-                                    "rt_find_export",
-                                    [sym("sym-addr"), "xa_exports_table"],
+                                    "rt_w2s_host_export_cached",
+                                    16,
                                     [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w2s_jit_sb"]], 2], 16]
                                 ]
                             ]
