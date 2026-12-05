@@ -13045,7 +13045,8 @@
       (xa-obj-cb-fn-names (cdr cbs) (cons afn acc)))))
 
 ;; Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c, callback, and
-;; standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved.
+;; standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved; `&rest` calls are normalized before the
+;; `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
 (def xa-air-prep-cmod-mt (forms caps-str shk o2 contracts tc-mode mt-opts) (!jit !try)
   (let* ((cspec (xa-parse-caps-spec caps-str))
          (cflags0 (if (or contracts (not (null cspec))) (list contracts cspec nil nil) nil))
@@ -13056,13 +13057,15 @@
          (uforms (xa-expand-user-macros-opts forms nil))
          (has-user-std (not (null (xa-prep-user-std-defs uforms nil))))
          (hmask (xa-air-needed-hook-mask uforms t has-user-std))
-         (need-embed (or has-user-std (not (fx= (fxand hmask 96) 0))))
+         (needs-plp (xa-air-rest-apply-plp-p uforms))
+         (need-embed (or has-user-std needs-plp (not (fx= (fxand hmask 96) 0))))
          (pforms (xa-prep-forms-opts uforms need-embed nil))
-         (std-roots0 (xa-air-std-roots t hmask nil))
+         (std-roots0a (xa-air-std-roots t hmask nil))
+         (std-roots0 (if needs-plp (cons "xa-std-proper-list-p" std-roots0a) std-roots0a))
          (mod0a (xa-cmod-new))
          (xcmo2 (list o2 nil nil cflags))
          (mod0 (xa-cmod-upd mod0a :prof nil :pure t :o2 xcmo2))
-         (mod1 (xa-scan-top-loop-pre pforms mod0))
+         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop-pre pforms mod0)))
          (ffi (xa-cmod-ffi mod1))
          (exps (if (pairp ffi) (cdr ffi) nil))
          (cbs (xa-ffi-collect-callbacks mod1))
@@ -13108,6 +13111,11 @@
                              "rt_lib_init_globals_on_tc" "rt_lib_tc_destroy")
                        (list "rt_init_main_tc"))))
     (xa-append-fast bclo-flbls (xa-append-fast mode-roots (xa-append-fast ffi-roots base)))))
+
+;; Runtime roots the generated `xa_init_program` needs beyond the user module: `rt_cstr_to_num` parses BigInt literals
+;; (standalone or inside quoted constants), matching the `--out-elf` root rule.
+(def xa-obj-init-rt-roots (cmod)
+  (if (and (null (xa-cmod-xcmbigord cmod)) (null (xa-cmod-xcmquos cmod))) nil (list "rt_cstr_to_num")))
 
 ;; Resolve an export-c alien-fn symbol to its mangled AIR function label from fn-lbl-map.
 (def xa-obj-resolve-fn-lbl (fname fn-lbl-map)
@@ -13357,7 +13365,7 @@
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (cbs (xa-ffi-collect-callbacks cmod0))
          (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
-         (extra-roots (xa-obj-rt-extra-roots lib-p has-ffi bclo-flbls))
+         (extra-roots (xa-append-fast (xa-obj-init-rt-roots cmod0) (xa-obj-rt-extra-roots lib-p has-ffi bclo-flbls)))
          (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts tgt-desc lmod extra-roots nil))
          (rt-mod (car rt-pr))
          (rt-lbl-map (cdr rt-pr))
@@ -13427,7 +13435,7 @@
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (cbs (xa-ffi-collect-callbacks cmod0))
          (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
-         (extra-roots (xa-obj-rt-extra-roots lib-p has-ffi bclo-flbls))
+         (extra-roots (xa-append-fast (xa-obj-init-rt-roots cmod0) (xa-obj-rt-extra-roots lib-p has-ffi bclo-flbls)))
          (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts tgt-desc lmod extra-roots nil))
          (rt-mod (car rt-pr))
          (rt-lbl-map (cdr rt-pr))
