@@ -3045,14 +3045,15 @@
     (xan-subst-type-list (cdr xs) subst (cons (xan-subst-type (car xs) subst) acc))))
 
 ;; Substitute effect parameters inside a (fn ... eff) annotation, splicing a capability list and dropping a pure
-;; argument, so instantiating an effect-parameterized alias rewrites !e to the effect actually supplied.
+;; argument (`()` or `!pure`), so instantiating an effect-parameterized alias rewrites !e to its actual effects.
 (def xan-subst-eff-list (xs subst acc)
   (if (null xs)
     (reverse acc)
     (let* ((e (car xs))
            (r (if (symbolp e) (get-or subst e e) e)))
       (cond
-        ((null r) (xan-subst-eff-list (cdr xs) subst acc))
+        ((or (null r) (and (symbolp r) (equal (string-downcase (str r)) "!pure")))
+         (xan-subst-eff-list (cdr xs) subst acc))
         ((and (pairp r) (xan-proper-list-p r)) (xan-subst-eff-list (cdr xs) subst (xan-rev-append r acc)))
         (t (xan-subst-eff-list (cdr xs) subst (cons r acc)))))))
 
@@ -3076,6 +3077,10 @@
        (cond
          ((or (eq hd '__xan_nom) (equal hs "struct"))
           ty)
+         ((and (xan-sym-bang-p hd)
+               (not (equal hs "!vec")) (not (equal hs "!map"))
+               (not (xan-packed-vec-base-p (xan-unbang-type-str hd))))
+          (xan-subst-eff ty subst))
          ((and (equal hs "?") (fx= n 2))
           (xan-collapse-opt-type (xan-subst-type (cadr ty) subst)))
          ((and (equal hs "or") (fx>= n 3))
@@ -14667,7 +14672,13 @@
              "(struct (Two !a !b) (f (fn (i64) i64 !a)) (g (fn (i64) i64 !b)))\n"
              "(def (two-same !a !b) ((x (Two !a !b))) -> (fn (i64) i64 !a) (Two-f x))\n"
              "(def two-mk-io ((h (fn (i64) i64 !io))) -> (Router !io) (make-Router h 1))\n"
-             "(def two-pure ((r (Router ()))) -> (fn (i64) i64) (Router-handler r))\n"))
+             "(def two-pure ((r (Router ()))) -> (fn (i64) i64) (Router-handler r))\n"
+             "(type (WrapEff !e) (fn (i64) i64 (!io !e)))\n"
+             "(type (WrapEff2 !e) (Handler (!io !e)))\n"
+             "(def wrap-eff-pure ((h (WrapEff !pure))) -> (fn (i64) i64 !io) h)\n"
+             "(def wrap-eff-empty ((h (WrapEff ()))) -> (fn (i64) i64 !io) h)\n"
+             "(def wrap-eff-list ((h (WrapEff (!fs !net)))) -> (fn (i64) i64 (!io !fs !net)) h)\n"
+             "(def wrap-eff2-pure ((h (WrapEff2 !pure))) -> (fn (i64) i64 !io) h)\n"))
          (ok-r (xan-verify-source ok-src))
          (bad-srcs
            (list
