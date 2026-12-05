@@ -4656,6 +4656,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['call-void', "rt_w1s_chk_cap", 512],
             [
                 'let*',
                 [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [n, i64, [call, "rt_ffi_val_to_i64", nv]]],
@@ -4669,7 +4670,6 @@ xa_air_rt_pal_ffi_routines() ->
                     ['or', ['<', n, 0], ['u>', n, 33554432]],
                     [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
                 ],
-                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', [shr, n, 6], 1]]],
                 [
                     'let*',
                     [
@@ -4691,6 +4691,36 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['call-void', "rt_w1s_chk_cap", 512],
+            [
+                'let',
+                [[wd, i64, ['val->i64', dstv]]],
+                ['if', ['!=', ['and', wd, 7], 5], [tailcall, "rt_w1d_err_not_f64v_val", wd]],
+                [
+                    'let*',
+                    [[ov, i64, ['-', wd, 5]], [hdr, i64, [load, i64, ['i64->ptr', ov], 0]]],
+                    ['if', ['!=', ['and', hdr, 248], 56], [tailcall, "rt_w1d_err_not_f64v_val", wd]],
+                    [
+                        'let*',
+                        [[nchk, i64, [call, "rt_ffi_val_to_i64", nv]], [dlen0, i64, [load, i64, ['i64->ptr', ov], 8]]],
+                        [
+                            'if',
+                            ['or', ['<', nchk, 0], ['!=', nchk, dlen0]],
+                            [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
+                        ]
+                    ],
+                    [tailcall, "rt_ffi_read_f64_vec", pv, nv]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_fbip_ffi_read_f64_vec_into",
+            [[dstv, val], [pv, val], [nv, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['call-void', "rt_w1s_chk_cap", 512],
             [
                 'let',
                 [[wd, i64, ['val->i64', dstv]]],
@@ -4711,7 +4741,6 @@ xa_air_rt_pal_ffi_routines() ->
                             [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
                         ]
                     ],
-                    ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_read_f64_vec", pv, nv]],
                     [
                         'let*',
                         [
@@ -4924,6 +4953,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['call-void', "rt_w1s_chk_cap", 513],
             [
                 'let*',
                 [
@@ -4959,6 +4989,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['call-void', "rt_w1s_chk_cap", 513],
             [
                 'let*',
                 [
@@ -5009,6 +5040,7 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            ['call-void', "rt_w1s_chk_cap", 513],
             [
                 'let*',
                 [
