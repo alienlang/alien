@@ -199,6 +199,10 @@ static bool rt_cublas_gemm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
     if (M == 0 || N == 0) {
         return true;
     }
+    if (K > 0 && (C == A || C == B || C->dev_ptr == A->dev_ptr || C->dev_ptr == B->dev_ptr)) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS GEMM output aliases input");
+        return false;
+    }
     if (K == 0) {
         size_t elem_bytes = rt_dtype_size(C->dtype);
         size_t zero_bytes = 0;
@@ -299,6 +303,10 @@ static bool rt_cublas_bmm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
 
     if (batch == 0 || M == 0 || N == 0) {
         return true;
+    }
+    if (K > 0 && (C == A || C == B || C->dev_ptr == A->dev_ptr || C->dev_ptr == B->dev_ptr)) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS BMM output aliases input");
+        return false;
     }
     if (K == 0) {
         size_t elem_bytes = rt_dtype_size(C->dtype);

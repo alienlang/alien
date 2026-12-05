@@ -808,15 +808,17 @@
          (r (xa-try
               (lambda ()
                 (ptxas-cert! dir)
-                (let ((sess (expect-ok "cpu daemon" (rt/rt-start "build/alien_ml_rt" "cpu"))))
+                (let* ((rt-bin (expect-ok "build alien_ml_rt"
+                                          (rt/rt-build-daemon (sh/path-join dir "alien_ml_rt") nil)))
+                       (sess (expect-ok "cpu daemon" (rt/rt-start rt-bin "cpu"))))
                   (plan-info-cpu! sess)
                   (plan-info-unknown! sess)
-                  (expect-ok "stop daemon" (rt/rt-stop sess)))
-                (let ((mock-so (build-mock-cuda! dir)))
-                  (cuda-session-tests! "build/alien_ml_rt" mock-so dir)
-                  ;; H-1 regression on a FRESH session (own launcher/daemon):
-                  (cuda-same-size-chain! "build/alien_ml_rt" mock-so dir)
-                  (cuda-asan-no-leak! mock-so dir))
+                  (expect-ok "stop daemon" (rt/rt-stop sess))
+                  (let ((mock-so (build-mock-cuda! dir)))
+                    (cuda-session-tests! rt-bin mock-so dir)
+                    ;; H-1 regression on a FRESH session (own launcher/daemon):
+                    (cuda-same-size-chain! rt-bin mock-so dir)
+                    (cuda-asan-no-leak! mock-so dir)))
                 t))))
     (sh/rm-rf dir)
     (check (cat "all checks ok: " (format-sexp r)) (eq 'ok (at r 0))))
