@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 46 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 54 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -262,24 +262,36 @@ export function xaAirM4bTmplMaxShards(): unknown {
   return 16n;
 }
 
+/** Return the offset of the optional link line at line offset i (its first byte is =), or -1 when records start there. */
+export function xaAirM4bTmplLinkAt(s: unknown, i: unknown, n: unknown): unknown {
+  if (((i < n) && (al_at(s, i) === 61n))) {
+    return i;
+  } else {
+    return -1n;
+  }
+}
+
 /**
- * Parse one shard table into its #(text labels pieces) sub-index and add its records to the shared name maps.
- * Returns (sub o1 o2); an empty shard (a stubbed or routine-free table) contributes no records.
+ * Parse one shard table into its #(text labels pieces link) sub-index, where link is the offset of its link line or -1,
+ * and add its records to the shared name maps. Returns (sub o1 o2); an empty shard (a stubbed or routine-free table)
+ * contributes no records.
  */
 export function xaAirM4bTmplShard(lut: unknown, text: unknown, shard: unknown, o1: unknown, o2: unknown): unknown {
   const n = al_len(text);
   if ((n === 0n)) {
-    return [[text, [], []], o1, o2];
+    return [[text, [], [], -1n], o1, o2];
   } else {
     const e1 = stringFind(text, "\n", 0n);
     const e2 = ((e1 < 0n) ? -1n : stringFind(text, "\n", al_wrap((e1 + 1n))));
     if (((e2 < 0n) || (!(al_at(text, al_wrap((n - 1n))) === 10n)))) {
       return xaAirM4bTmplCorrupt();
     } else {
+      const lk = xaAirM4bTmplLinkAt(text, al_wrap((e2 + 1n)), n);
+      const r0 = ((lk < 0n) ? al_wrap((e2 + 1n)) : al_wrap((stringFind(text, "\n", lk) + 1n)));
       const dict_2 = xaAirListToVec(xaAirM4bTmplWords(text, 0n, e1, null));
-      const recs = xaAirM4bTmplRecords(lut, text, al_wrap((e2 + 1n)), n, dict_2, shard, o1, o2);
+      const recs = xaAirM4bTmplRecords(lut, text, r0, n, dict_2, shard, o1, o2);
       return [
-        [text, dict_2, xaAirM4bTmplPieces(lut, text, al_wrap((e1 + 1n)), e2, null)],
+        [text, dict_2, xaAirM4bTmplPieces(lut, text, al_wrap((e1 + 1n)), e2, null), lk],
         head(recs),
         tail(recs)
       ];
@@ -488,6 +500,19 @@ export function xaAirM4bTmplSkipDeps(s: unknown, i: unknown, end: unknown): unkn
   }
 }
 
+/**
+ * Return the end of the token at i, its next space or newline byte (every table line ends with a newline), without
+ * scanning the rest of a long record line.
+ */
+export function xaAirM4bTmplTokEndNl(s: unknown, i: unknown): unknown {
+  const c = al_at(s, i);
+  if (((c === 32n) || (c === 10n))) {
+    return i;
+  } else {
+    return xaAirM4bTmplTokEndNl(s, al_wrap((i + 1n)));
+  }
+}
+
 /** Prepend decoded dependencies to the link worklist; all tokens are compiler-generated label indices. */
 export function xaAirM4bTmplPushDeps(lut: unknown, dict_2: unknown, s: unknown, i: unknown, end: unknown, wl: unknown): unknown {
   if ((i === end)) {
@@ -508,19 +533,125 @@ export function xaAirM4bTmplDeps(index: unknown, name: unknown, wl: unknown): un
   if ((start === null)) {
     return null;
   } else {
-    const sub = al_at(al_at(index, 0n), (start & 15n));
-    const s = al_at(sub, 0n);
-    const off = (start >> 4n);
-    const end = stringFind(s, "\n", off);
-    const i = al_wrap((xaAirM4bTmplTokEnd(s, al_wrap((off + 3n)), end) + 1n));
-    if (((i < end) && (al_at(s, i) === 94n))) {
-      return cons(
-        true,
-        xaAirM4bTmplPushDeps(al_at(index, 4n), al_at(sub, 1n), s, al_wrap((i + 1n)), xaAirM4bTmplTokEnd(s, i, end), wl)
-      );
+    return xaAirM4bTmplStartDeps(index, start, wl);
+  }
+}
+
+/** Prepend the dependency prefix of the record packed in `start` to wl, returning (t . wl1), or nil without a prefix. */
+export function xaAirM4bTmplStartDeps(index: unknown, start: unknown, wl: unknown): unknown {
+  const sub = al_at(al_at(index, 0n), (start & 15n));
+  const s = al_at(sub, 0n);
+  const h = xaAirM4bTmplTokEndNl(s, al_wrap(((start >> 4n) + 3n)));
+  if (((al_at(s, h) === 32n) && (al_at(s, al_wrap((h + 1n))) === 94n))) {
+    return cons(
+      true,
+      xaAirM4bTmplPushDeps(al_at(index, 4n), al_at(sub, 1n), s, al_wrap((h + 2n)), xaAirM4bTmplTokEndNl(s, al_wrap((h + 1n))), wl)
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Add the ~CANON ALIAS tokens of a link line, from the delimiter at i (a space, or the line's newline) on, to the
+ * alias -> routine map acc.
+ */
+export function xaAirM4bTmplLinkAliases(lut: unknown, dict_2: unknown, s: unknown, i: unknown, acc: unknown): unknown {
+  if ((al_at(s, i) === 10n)) {
+    return acc;
+  } else {
+    const j = xaAirM4bTmplTokEndNl(s, al_wrap((i + 1n)));
+    if (((al_wrap((j - i)) === 6n) && (al_at(s, al_wrap((i + 1n))) === 126n))) {
+      return xaAirM4bTmplLinkAliases(lut, dict_2, s, j, xaSbPut(
+        al_at(dict_2, xaAirM4bTmplIdx(lut, s, al_wrap((i + 4n)))),
+        al_at(dict_2, xaAirM4bTmplIdx(lut, s, al_wrap((i + 2n)))),
+        acc
+      ));
     } else {
-      return null;
+      return xaAirM4bTmplCorrupt();
     }
+  }
+}
+
+/**
+ * Collect every shard's link line from shard k on: (merged-order routine names, reversed . alias map), or nil when a
+ * shard has none (a stubbed live-path or older table), so the caller falls back to the raw routine forms.
+ */
+export function xaAirM4bTmplLinkInfo(index: unknown, k: unknown, names: unknown, als: unknown): unknown {
+  const subs = al_at(index, 0n);
+  if ((k >= al_len(subs))) {
+    return cons(names, als);
+  } else {
+    const sub = al_at(subs, k);
+    const lk = ((al_len(sub) > 3n) ? al_at(sub, 3n) : -1n);
+    if ((lk < 0n)) {
+      return null;
+    } else {
+      const s = al_at(sub, 0n);
+      const e = xaAirM4bTmplTokEndNl(s, al_wrap((lk + 1n)));
+      return xaAirM4bTmplLinkInfo(index, al_wrap((k + 1n)), xaAirM4bTmplPushDeps(al_at(index, 4n), al_at(sub, 1n), s, al_wrap((lk + 1n)), e, names), xaAirM4bTmplLinkAliases(al_at(index, 4n), al_at(sub, 1n), s, e, als));
+    }
+  }
+}
+
+/** Prepend the routine names starting with rt_err_ (runtime error entry points every shaken runtime keeps) onto acc. */
+export function xaAirM4bTmplErrRoots(names: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else {
+    return xaAirM4bTmplErrRoots(tail(names), (al_truthy(stringEqAt(head(names), 0n, "rt_err_")) ? cons(head(names), acc) : acc));
+  }
+}
+
+/**
+ * Raw runtime reachability from template dependency prefixes alone, reaching the same set as
+ * xa-air-rt-raw-worklist-indexed: a name is a routine when the -O1 record map recs holds it, an alias in als stands for
+ * its routine, and an rt_clo_* label reaches its builtin's target. Returns the visited set (routine names plus the
+ * other labels they reference, for static-data liveness), or nil when a reached routine has no dependency prefix.
+ */
+export function xaAirM4bTmplReach(wl: unknown, visited: unknown, recs: unknown, als: unknown, bcloTbl: unknown, index: unknown): unknown {
+  if ((wl === null)) {
+    return visited;
+  } else {
+    const sym_2 = head(wl);
+    const rest = tail(wl);
+    if (((!stringp(sym_2)) || al_truthy(xaSbHasP(sym_2, visited)))) {
+      return xaAirM4bTmplReach(rest, visited, recs, als, bcloTbl, index);
+    } else {
+      const start0 = xaSbGetVal(sym_2, recs);
+      const canon = ((start0 === null) ? xaSbGetVal(sym_2, als) : null);
+      const key = ((canon === null) ? sym_2 : canon);
+      const start = ((canon === null) ? start0 : xaSbGetVal(canon, recs));
+      if (((!(canon === null)) && al_truthy(xaSbHasP(key, visited)))) {
+        return xaAirM4bTmplReach(rest, visited, recs, als, bcloTbl, index);
+      } else if ((start === null)) {
+        const clo = (al_truthy(stringEqAt(key, 0n, "rt_clo_")) ? xaSbGetVal(key, bcloTbl) : null);
+        return xaAirM4bTmplReach(((clo === null) ? rest : cons(head(clo), rest)), xaSbPut(key, true, visited), recs, als, bcloTbl, index);
+      } else {
+        const deps = xaAirM4bTmplStartDeps(index, start, rest);
+        if ((deps === null)) {
+          return null;
+        } else {
+          return xaAirM4bTmplReach(tail(deps), xaSbPut(key, true, visited), recs, als, bcloTbl, index);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Keep the reached routines of the reversed merged-order name list in forward merged order. Returns nil when a reached
+ * routine has no -O1 record, so it would have to be lowered live from its raw form.
+ */
+export function xaAirM4bTmplKept(rnames: unknown, visited: unknown, recs: unknown, acc: unknown): unknown {
+  if ((rnames === null)) {
+    return acc;
+  } else if ((!(al_truthy(xaSbHasP(head(rnames), visited))))) {
+    return xaAirM4bTmplKept(tail(rnames), visited, recs, acc);
+  } else if (al_truthy(xaSbHasP(head(rnames), recs))) {
+    return xaAirM4bTmplKept(tail(rnames), visited, recs, cons(head(rnames), acc));
+  } else {
+    return null;
   }
 }
 

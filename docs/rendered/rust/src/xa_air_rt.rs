@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 313 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 323 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -14805,17 +14805,28 @@ pub fn xa_air_rt_core_fn_lbl_map() -> Val {
     xa_sb_put("rt_gc_entry", vec!["rt_gc_entry", None, 0], m0)
 }
 
-/// Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
-pub fn xa_air_rt_full_merged_forms() -> Val {
-    let data_list = vec![
+/// Flattens the static (data ...) forms of core, W1 (num/data/sys), W2 (sb/par), and PAL in merge order: the data
+/// prefix of `xa-air-rt-full-merged-forms`, built without touching any routine form.
+pub fn xa_air_rt_full_data_forms() -> Val {
+    xa_air_rt_full_data_forms_pal(xa_air_rt_pal_data())
+}
+
+/// `xa-air-rt-full-data-forms` over an already computed PAL data list (callers that also index the PAL labels).
+pub fn xa_air_rt_full_data_forms_pal(pal: Val) -> Val {
+    xa_air_rt_flatten_data(vec![
         xa_air_rt_core_data(),
         xa_air_rt_w1n_data(),
         xa_air_rt_w1d_data(),
         xa_air_rt_w1s_data(),
         xa_air_rt_w2s_data(),
         xa_air_rt_w2p_data(),
-        xa_air_rt_pal_data()
-    ];
+        pal
+    ], None)
+}
+
+/// Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
+pub fn xa_air_rt_full_merged_forms() -> Val {
+    let dlist = xa_air_rt_full_data_forms();
     let routine_lists = vec![
         xa_air_rt_core_routines(),
         xa_air_rt_w1n_routines(),
@@ -14825,7 +14836,6 @@ pub fn xa_air_rt_full_merged_forms() -> Val {
         xa_air_rt_w2p_routines(),
         xa_air_rt_pal_routines()
     ];
-    let dlist = xa_air_rt_flatten_data(data_list, None);
     let routines = xa_air_rt_merge_routine_groups(routine_lists, None);
     xa_append_fast(dlist, routines)
 }
@@ -15779,17 +15789,9 @@ pub fn xa_air_rt_drop_pal_data(forms: Val, pal_m: Val, acc: Val) -> Val {
     }
 }
 
-/// Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
-/// data on static targets), keeping complete signatures and function label map for lowering and lookup.
-pub fn xa_air_rt_shaken_raw_from_refs_opts(target: Val, u_refs: Val, extra_roots: Val, trim_data: Val, index: Val) -> Val {
-    let forms = xa_air_rt_full_merged_forms_for(target);
-    let maps = xa_air_rt_raw_build_maps_and_lbls(forms, HashMap::new(), HashMap::new(), xa_air_rt_default_sigs(), None, HashMap::new());
-    let body_m = nth(0, maps);
-    let alias_m = nth(1, maps);
-    let sigs = nth(2, maps);
-    let err_roots = nth(3, maps);
-    let lbl_map = xa_air_rt_add_tramp_lbls(nth(4, maps));
-    let core_roots = vec![
+/// Returns the GC, allocation, symbol, arena and error routines every shaken raw runtime keeps, whatever the program.
+pub fn xa_air_rt_shake_core_roots() -> Val {
+    vec![
         "rt_alloc",
         "rt_alloc_slow",
         "rt_rem_slot",
@@ -15818,8 +15820,23 @@ pub fn xa_air_rt_shaken_raw_from_refs_opts(target: Val, u_refs: Val, extra_roots
         "rt_arena_exit_mv",
         "rt_arena_unwind_to",
         "rt_alloc_clo"
-    ];
-    let wl0 = xa_rev_prepend(err_roots, xa_rev_prepend(core_roots, xa_rev_prepend(extra_roots, u_refs)));
+    ]
+}
+
+/// Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
+/// data on static targets), keeping complete signatures and function label map for lowering and lookup.
+pub fn xa_air_rt_shaken_raw_from_refs_opts(target: Val, u_refs: Val, extra_roots: Val, trim_data: Val, index: Val) -> Val {
+    let forms = xa_air_rt_full_merged_forms_for(target);
+    let maps = xa_air_rt_raw_build_maps_and_lbls(forms, HashMap::new(), HashMap::new(), xa_air_rt_default_sigs(), None, HashMap::new());
+    let body_m = nth(0, maps);
+    let alias_m = nth(1, maps);
+    let sigs = nth(2, maps);
+    let err_roots = nth(3, maps);
+    let lbl_map = xa_air_rt_add_tramp_lbls(nth(4, maps));
+    let wl0 = xa_rev_prepend(
+        err_roots,
+        xa_rev_prepend(xa_air_rt_shake_core_roots(), xa_rev_prepend(extra_roots, u_refs))
+    );
     let bclo_tbl = xa_air_rt_bclo_table();
     let visited = if al_truthy(trim_data) {
         xa_air_rt_raw_worklist_indexed(wl0, HashMap::new(), alias_m, body_m, target, bclo_tbl, index)
@@ -17273,6 +17290,111 @@ pub fn xa_air_rt_raw_live_data(data: Val, visited: Val, acc: Val) -> Val {
     } else {
         let item = head(data);
         xa_air_rt_raw_live_data(tail(data), visited, (if al_truthy(xa_sb_has_p(head(item), visited)) { cons(item, acc) } else { acc }))
+    }
+}
+
+/// Parse only the portable data a static ELF interns eagerly, straight from the flattened data forms: PAL-only labels
+/// (pal-m) and labels the reachability walk never recorded are dropped before parsing, keeping the merged order.
+pub fn xa_air_rt_live_data_forms(forms: Val, pal_m: Val, visited: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(forms);
+        let lbl = (if (pairp(f) && pairp(tail(f))) { head(tail(f)) } else { None });
+        if (stringp(lbl) &&
+            (al_truthy(xa_sb_has_p(lbl, pal_m)) || (!(al_truthy(xa_sb_has_p(lbl, visited)))))) {
+            xa_air_rt_live_data_forms(tail(forms), pal_m, visited, acc)
+        } else {
+            let dr = xa_air_parse_data(f);
+            if al_truthy(xa_air_err_p(dr)) {
+                panic!("{}", tail(dr));
+            } else if al_truthy(xa_sb_has_p(head(tail(dr)), visited)) {
+                xa_air_rt_live_data_forms(tail(forms), pal_m, visited, cons(tail(dr), acc))
+            } else {
+                xa_air_rt_live_data_forms(tail(forms), pal_m, visited, acc)
+            }
+        }
+    }
+}
+
+/// The program-independent half of `xa-air-rt-live-data-forms` (a fused wave computes it on a worker): every portable
+/// data form but the PAL-only ones (pal-m), parsed, each paired with the builtin-closure labels a scan of the record
+/// finds, in scan order. Returns ((label kind payload) . closures) pairs in merged order.
+pub fn xa_air_rt_static_data_items(forms: Val, pal_m: Val, tbl: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(forms);
+        let lbl = (if (pairp(f) && pairp(tail(f))) { head(tail(f)) } else { None });
+        if (stringp(lbl) && al_truthy(xa_sb_has_p(lbl, pal_m))) {
+            xa_air_rt_static_data_items(tail(forms), pal_m, tbl, acc)
+        } else {
+            let dr = xa_air_parse_data(f);
+            if al_truthy(xa_air_err_p(dr)) {
+                panic!("{}", tail(dr));
+            } else {
+                xa_air_rt_static_data_items(tail(forms), pal_m, tbl, cons(
+                    cons(tail(dr), reverse(tail(xa_air_rt_scan_sexp_bclos(vec![tail(dr)], tbl, HashMap::new(), None)))),
+                    acc
+                ))
+            }
+        }
+    }
+}
+
+/// Keep the `xa-air-rt-static-data-items` records whose label the reachability walk recorded, in order. Returns
+/// (records . per-record-closure-lists).
+pub fn xa_air_rt_live_data_items(items: Val, visited: Val, acc: Val, bacc: Val) -> Val {
+    if items.is_none() {
+        cons(reverse(acc), reverse(bacc))
+    } else {
+        let it = head(items);
+        if al_truthy(xa_sb_has_p(head(head(it)), visited)) {
+            xa_air_rt_live_data_items(tail(items), visited, cons(head(it), acc), cons(tail(it), bacc))
+        } else {
+            xa_air_rt_live_data_items(tail(items), visited, acc, bacc)
+        }
+    }
+}
+
+/// `xa-air-rt-bclo-refs-from-fn-lists` without a module, for data records whose closures were scanned per record
+/// (`data-lists`, in record order): the same first-occurrence merge without walking the payloads again.
+pub fn xa_air_rt_bclo_refs_from_lists(fn_lists: Val, data_lists: Val) -> Val {
+    let r0 = xa_air_rt_merge_fn_bclo_lists(fn_lists, HashMap::new(), None);
+    let r1 = xa_air_rt_merge_fn_bclo_lists(data_lists, head(r0), tail(r0));
+    reverse(tail(r1))
+}
+
+/// Map routine names (a template-selected runtime carries names) back to their merged raw forms; forms pass through.
+pub fn xa_air_rt_named_forms(rforms: Val) -> Val {
+    if (rforms.is_none() || (!stringp(head(rforms)))) {
+        rforms
+    } else {
+        xa_air_rt_names_to_forms(rforms, xa_air_rt_index_forms_by_name(xa_air_rt_full_merged_forms(), HashMap::new()), None)
+    }
+}
+
+/// Index the merged raw routine forms by routine name.
+pub fn xa_air_rt_index_forms_by_name(forms: Val, m: Val) -> Val {
+    if forms.is_none() {
+        m
+    } else {
+        let nm = xa_air_rt_routine_name(head(forms));
+        xa_air_rt_index_forms_by_name(tail(forms), (if stringp(nm) { xa_sb_put(nm, head(forms), m) } else { m }))
+    }
+}
+
+/// Look every name up in the form index, raising on a name that is not a runtime routine.
+pub fn xa_air_rt_names_to_forms(names: Val, m: Val, acc: Val) -> Val {
+    if names.is_none() {
+        reverse(acc)
+    } else {
+        let f = xa_sb_get_val(head(names), m);
+        if f.is_none() {
+            panic!("{}", concat("xa-air-rt: unknown runtime routine ", head(names)));
+        } else {
+            xa_air_rt_names_to_forms(tail(names), m, cons(f, acc))
+        }
     }
 }
 
