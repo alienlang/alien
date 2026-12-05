@@ -299,6 +299,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   - Explicit `any` or `t` in user signatures, `struct`/`data` fields, `(type ...)` targets, and inline `let`/`bind`/`lambda` annotations.
   - Bare unparameterized containers, function/future types, or generic user types (`vec`, `vector`, `list`, `map`, `pair`, `pvec`, `fn`, `function`, `future`, `tuple`, or bare generic `struct`/`data` names like `Option`).
   - Unconstrained untyped `lambda` parameters (an untyped parameter on `lambda` is allowed only when constrained by a concrete expected `(fn (E ...) R)` context).
+  - Branch joins of functions whose parameter types admit no common argument (`Strict type error: branches join function types ...`), whose gradual result would be a bare `fn`.
 - **Import scope and macros**: The check covers imported runtime definitions, not just the entry point, so gradual modules (such as most `lib/exp/*` modules) cannot be imported unchanged. User `defmacro` expansion helpers run in a scratch sandbox without `--strict-types`, and the expanded user code is then checked under `--strict-types`.
 - **Conflict with `--no-typecheck`**: Combining `--strict-types` and `--no-typecheck` is always an error (`--strict-types cannot be combined with --no-typecheck`) across `alien`, `alien-run`, `alien-link`, and `alien-compiler`.
 - **Supported modes**:

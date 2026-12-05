@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 2539 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 2586 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -31168,9 +31168,10 @@ func xaGtypEffDefiniteP(ef any) any {
 // POSITIVE position: a nominal effect argument (`(Router !pure)`) or a function type's effect (`(fn (i64) i64 !e)`)
 // that is `xa-gtyp-eff-definite-p`, wherever the holder reads a value of the type (the type itself, a function's
 // effect and result, a container's elements) or receives one back through a callback (a parameter of a parameter).
-// A function's own parameters are negative: they only constrain what the holder passes in. Effects are erased at
-// runtime, so no value of unknown type may be cast to such a type: a `(Router !pure)` forged from `any` would let an
-// effect-tracked call through it run its real effect uncharged.
+// A user nominal whose declared fields make such a claim (`xa-gtyp-nom-claim-p`) and a type parameter a generic
+// re-check marks (`xa-gtyp-tp-marked-p`) claim too. A function's own parameters are negative: they only constrain
+// what the holder passes in. Effects are erased at runtime, so no value of unknown type may be cast to such a type:
+// a `(Router !pure)` forged from `any` would let an effect-tracked call through it run its real effect uncharged.
 func xaGtypEffClaimP(stk any, subst any, n any) any {
 	return xaGtypEffClaimPolP(xaGtypClaimPushPol(stk, true, nil), subst, n)
 }
@@ -31196,7 +31197,11 @@ func xaGtypEffClaimPolP(stk any, subst any, n any) any {
 		if (n > (4 * xaGtypSizeLim())) {
 			return true
 		} else if (pairp(t0) == nil) {
-			return xaGtypEffClaimPolP(rem, subst, (n + 1))
+			if (alTruthy(pos) && stringp(t0) && alTruthy(xaGtypNomClaimP(t0, subst))) {
+				return true
+			} else {
+				return xaGtypEffClaimPolP(rem, subst, (n + 1))
+			}
 		} else if alEqual(alHead(t0), "eff") {
 			if (alTruthy(pos) && alTruthy(xaGtypEffDefiniteP(t0))) {
 				return true
@@ -31214,7 +31219,17 @@ func xaGtypEffClaimPolP(stk any, subst any, n any) any {
 				)
 			}
 		} else if (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m")) {
-			return xaGtypEffClaimPolP(xaGtypClaimPushPol(nth(2, t0), pos, rem), subst, (n + 1))
+			if (alTruthy(pos) && alTruthy(xaGtypNomClaimP(t0, subst))) {
+				return true
+			} else {
+				return xaGtypEffClaimPolP(xaGtypClaimPushPol(nth(2, t0), pos, rem), subst, (n + 1))
+			}
+		} else if alEqual(alHead(t0), "tp") {
+			if (alTruthy(pos) && alTruthy(xaGtypTpMarkedP(nth(1, t0), subst))) {
+				return true
+			} else {
+				return xaGtypEffClaimPolP(rem, subst, (n + 1))
+			}
 		} else if alEqual(alHead(t0), "h") {
 			lits := xaNthSafe(2, t0)
 			return xaGtypEffClaimPolP(
@@ -31240,18 +31255,6 @@ func xaGtypEffClaimPolP(stk any, subst any, n any) any {
 	}
 }
 
-// Binds the unbound unification variable `t2` (already dereferenced) to `any` when actual `t1` meets it with an
-// unknown type, as when `(g x)` passes an `any` to the open parameter of `(lambda (y) y)`. A variable that absorbed
-// an unknown value is `any` from then on, exactly as one meeting a heterogeneous slot is: binding it later to
-// `(Router !pure)` would let every value it types, the unknown one included, pass for a pure router.
-func xaGtypAbsorbUnk(t1 any, t2 any, subst any) any {
-	if ((t1 == nil) && pairp(t2) && alEqual(alHead(t2), "uv")) {
-		return xaAvlPut(xaGtypUvKey(nth(1, t2)), nil, subst)
-	} else {
-		return subst
-	}
-}
-
 // True when an unknown actual (`any`, or the bare `fn` / container name standing for every instance) may NOT be
 // cast to expected type `t2` because `t2` makes a definite effect claim (`xa-gtyp-eff-claim-p`).
 func xaGtypEffCastBadP(t2 any, subst any) any {
@@ -31261,6 +31264,721 @@ func xaGtypEffCastBadP(t2 any, subst any) any {
 			return alAnd((!(alEqual(t2, "__err__"))), func() any { return xaGtypEffClaimP([]any{t2}, subst, 0) })
 		},
 	)
+}
+
+// Binds every unbound unification variable inside expected type `t2` to `any` when an unknown actual meets it,
+// as when `(g x)` passes an `any` to the open parameter of `(lambda (y) y)`, or `(pick x r)` of
+// `(def (pick A) ((xs (list A)) (d A)) -> A ...)` an `any` or bare-`list` `x`. A variable that absorbed an unknown
+// value is `any` from then on, exactly as one meeting a heterogeneous slot is: binding it later to `(Router !pure)`
+// (here through `d`) would let every value it types, the unknown one included, pass for a pure router. A variable
+// already bound is left alone.
+func xaGtypAbsorbUnkDeep(t2 any, subst any) any {
+	return xaGtypAbsorbDeepLoop([]any{t2}, subst, 0)
+}
+
+// Worker of `xa-gtyp-absorb-unk-deep` over a worklist of type terms (bounded by 4x `xa-gtyp-size-lim` nodes).
+func xaGtypAbsorbDeepLoop(stk any, subst any, n any) any {
+	if (stk == nil) {
+		return subst
+	} else {
+		_c := xaGtypSizeChk(n, (4 * xaGtypSizeLim()))
+		t0 := xaGtypDeref(alHead(stk), subst)
+		rem := alTail(stk)
+		if (pairp(t0) == nil) {
+			return xaGtypAbsorbDeepLoop(rem, subst, (n + 1))
+		} else if alEqual(alHead(t0), "uv") {
+			return xaGtypAbsorbDeepLoop(rem, xaAvlPut(xaGtypUvKey(nth(1, t0)), nil, subst), (n + 1))
+		} else if (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m")) {
+			lits := xaNthSafe(3, t0)
+			return xaGtypAbsorbDeepLoop(
+				xaRevPrepend(
+					nth(2, t0),
+					func() any { if pairp(lits) { return xaRevPrepend(lits, rem) }; return rem }(),
+				),
+				subst,
+				(n + 1),
+			)
+		} else if alEqual(alHead(t0), "fn") {
+			return xaGtypAbsorbDeepLoop(alCons(nth(2, t0), xaRevPrepend(nth(1, t0), rem)), subst, (n + 1))
+		} else if alEqual(alHead(t0), "h") {
+			lits := xaNthSafe(2, t0)
+			return xaGtypAbsorbDeepLoop(
+				func() any { if pairp(lits) { return xaRevPrepend(lits, rem) }; return rem }(),
+				subst,
+				(n + 1),
+			)
+		} else if (alEqual(alHead(t0), "or") || alEqual(alHead(t0), "values")) {
+			return xaGtypAbsorbDeepLoop(xaRevPrepend(nth(1, t0), rem), subst, (n + 1))
+		} else if alEqual(alHead(t0), "?") {
+			return xaGtypAbsorbDeepLoop(alCons(nth(1, t0), rem), subst, (n + 1))
+		} else if alEqual(alHead(t0), "u") {
+			return xaGtypAbsorbDeepLoop(alCons(nth(1, t0), alCons(nth(2, t0), rem)), subst, (n + 1))
+		} else if alEqual(alHead(t0), "vn") {
+			return xaGtypAbsorbDeepLoop(alCons(nth(2, t0), rem), subst, (n + 1))
+		} else {
+			return xaGtypAbsorbDeepLoop(rem, subst, (n + 1))
+		}
+	}
+}
+
+// Name of the user nominal a resolved term refers to: the `"struct:<name>"` string a struct or ADT evaluates to
+// (`"data:"` / `"adt:"` too) or the head of a `("g" name args)` application; else nil.
+func xaGtypClaimNomName(t0 any) any {
+	if stringp(t0) {
+		n := alLen(t0)
+		if ((n > 7) && alTruthy(stringEqAt(t0, 0, "struct:"))) {
+			return alSub(t0, 7, n)
+		} else if ((n > 5) && alTruthy(stringEqAt(t0, 0, "data:"))) {
+			return alSub(t0, 5, n)
+		} else if ((n > 4) && alTruthy(stringEqAt(t0, 0, "adt:"))) {
+			return alSub(t0, 4, n)
+		} else {
+			return nil
+		}
+	} else if (pairp(t0) && (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m")) && stringp(nth(1, t0))) {
+		return nth(1, t0)
+	} else {
+		return nil
+	}
+}
+
+// True when the user nominal `t0` names is in the effect-claim table `xa-gtyp-init-dyn` seeds into `subst` under
+// `" ?eclaims"` (`xa-gtyp-claim-noms`): one of its declared fields, such as the `r` of
+// `(struct Holder2 (r (Router !pure)))`, makes a definite effect claim no type argument of it covers.
+func xaGtypNomClaimP(t0 any, subst any) any {
+	tbl := func() any { if (subst == nil) { return nil }; return alGet(subst, " ?eclaims") }()
+	return alAnd(
+		(!(tbl == nil)),
+		func() any {
+			return func() any {
+				nm := xaGtypClaimNomName(t0)
+				return ((!(nm == nil)) && (!(alGet(tbl, nm) == nil)))
+			}()
+		},
+	)
+}
+
+// True when rigid type parameter `nm` is marked effect-carrying in `subst` (`" ?efftp"`, seeded by `xa-gtyp-init-dyn`
+// for the generic re-check `xa-gtyp-eff-tp-recheck` runs once a call instantiates it with a claiming type).
+func xaGtypTpMarkedP(nm any, subst any) any {
+	ms := func() any { if (subst == nil) { return nil }; return alGet(subst, " ?efftp") }()
+	return alAnd((!(ms == nil)), func() any { return xaSbHasP(nm, ms) })
+}
+
+// `st0` with the effect-claim table of its user nominals (`xa-gtyp-claim-noms` over its `keys`) under
+// `" ?eclaims"` when one qualifies.
+func xaGtypWithClaimNoms(keys any, st0 any) any {
+	tbl := xaGtypClaimNoms(keys, st0)
+	if (tbl == nil) {
+		return st0
+	} else {
+		return alPut(st0, " ?eclaims", tbl)
+	}
+}
+
+// Effect-claim table (`name -> t`) of the user nominals recorded in `st0`, or nil when none qualifies: a struct or
+// ADT whose declared field types make a definite effect claim by themselves (`xa-gtyp-eff-claim-p` with its own
+// type parameters rigid and its effect parameters standing for `!dyn`, which its type arguments cover), directly
+// or through a field of another qualifying nominal; iterated to a fixpoint over the finite set of declarations.
+func xaGtypClaimNoms(keys any, st0 any) any {
+	decls := xaGtypClaimDecls(keys, st0, nil)
+	if (decls == nil) {
+		return nil
+	} else {
+		return xaGtypClaimFix(decls, nil)
+	}
+}
+
+// `(name . field-types)` for every user nominal recorded under `" ?typmeta:<name>"` among `keys` of `st0` (an
+// ADT's variants flattened), its field types evaluated with `xa-gtyp-claim-tmap`.
+func xaGtypClaimDecls(keys any, st0 any, acc any) any {
+	if (keys == nil) {
+		return acc
+	} else {
+		k := alHead(keys)
+		if (stringp(k) && (alLen(k) > 10) && alTruthy(stringEqAt(k, 0, " ?typmeta:"))) {
+			tm := alGet(st0, k)
+			raws := func() any { if alTruthy(xaNthSafe(3, tm)) { return xaDataVarsRawTypes(nth(2, tm), nil) }; return nth(2, tm) }()
+			fts := xaGtypRawList(raws, xaGtypClaimTmap(nth(1, tm), nil), st0, nil)
+			return xaGtypClaimDecls(
+				alTail(keys),
+				st0,
+				func() any { if (fts == nil) { return acc }; return alCons(alCons(alSub(k, 10, alLen(k)), fts), acc) }(),
+			)
+		} else {
+			return xaGtypClaimDecls(alTail(keys), st0, acc)
+		}
+	}
+}
+
+// Type-parameter map of `xa-gtyp-claim-decls`: a type parameter stays a rigid `("tp" name)` and an effect
+// parameter `"!e"` reads as `!dyn`, so only the claims a declaration pins itself count.
+func xaGtypClaimTmap(tps any, acc any) any {
+	if (pairp(tps) == nil) {
+		return acc
+	} else if (stringp(alHead(tps)) && (alLen(alHead(tps)) > 1) && alEqual(alAt(alHead(tps), 0), 33)) {
+		return xaGtypClaimTmap(alTail(tps), xaAvlPut(alHead(tps), []any{"eff", 256, nil}, acc))
+	} else if stringp(alHead(tps)) {
+		return xaGtypClaimTmap(alTail(tps), xaAvlPut(alHead(tps), []any{"tp", alHead(tps)}, acc))
+	} else {
+		return xaGtypClaimTmap(alTail(tps), acc)
+	}
+}
+
+// Fixpoint of `xa-gtyp-claim-noms`: each pass moves every pending declaration whose fields claim under `tbl` into
+// it, and a pass that moves none ends the iteration, so it runs at most one pass per declaration.
+func xaGtypClaimFix(decls any, tbl any) any {
+	r := xaGtypClaimPass(decls, tbl, nil, nil)
+	if alTruthy(nth(0, r)) {
+		return xaGtypClaimFix(nth(2, r), nth(1, r))
+	} else {
+		return tbl
+	}
+}
+
+// One pass of `xa-gtyp-claim-fix`, returning `(moved-p tbl pending)`.
+func xaGtypClaimPass(decls any, tbl any, moved any, pend any) any {
+	if (decls == nil) {
+		return []any{moved, tbl, pend}
+	} else {
+		d := alHead(decls)
+		if alTruthy(xaGtypEffClaimP(alTail(d), xaAvlPut(" ?eclaims", tbl, nil), 0)) {
+			return xaGtypClaimPass(alTail(decls), xaAvlPut(alHead(d), true, tbl), true, pend)
+		} else {
+			return xaGtypClaimPass(alTail(decls), tbl, moved, alCons(d, pend))
+		}
+	}
+}
+
+// Type parameters among `tps` that a generic instantiation `tmap` binds (under `subst`) to a type making a definite
+// effect claim.
+func xaGtypEffTpBound(tps any, tmap any, subst any, acc any) any {
+	if (tps == nil) {
+		return acc
+	} else {
+		hit := xaAvlGet(alHead(tps), tmap)
+		hot := alAnd(
+			(!(hit == nil)),
+			func() any {
+				return alAnd(
+					(!(alTail(hit) == nil)),
+					func() any {
+						return xaGtypEffClaimP([]any{alTail(hit)}, subst, 0)
+					},
+				)
+			},
+		)
+		return xaGtypEffTpBound(
+			alTail(tps),
+			tmap,
+			subst,
+			func() any { if alTruthy(hot) { return alCons(alHead(tps), acc) }; return acc }(),
+		)
+	}
+}
+
+// Type parameters among `tps` through which a value can flow from the generic back to its caller, judged on the
+// generic's raw signature `ghit` (`(params . ret)`): those occurring in the result type, in a parameter of a
+// function-typed parameter, or anywhere inside a user nominal or `pid` (whose variance is not tracked). A generic
+// declaring no result type returns the type inferred for its body, `grhit` from `grtbl` (`xa-gtyp-inf-ret-tp-out-p`).
+// A parameter met only in plain argument positions such as `(xs (list A))` only receives values, so the body, which
+// sees it rigid, can never hand a forged one to code trusting its instantiation.
+func xaGtypTpOutFilter(tps any, ghit any, grhit any, acc any) any {
+	if (tps == nil) {
+		return reverse(acc)
+	} else if ((ghit == nil) ||
+		alTruthy(xaGtypRawTpOutP(
+			alHead(tps),
+			alCons(alCons(alTail(ghit), alSym("pos")), xaGtypRawPolPush(alHead(ghit), alSym("neg"), nil)),
+			0,
+		)) ||
+		((alTail(ghit) == nil) && alTruthy(xaGtypInfRetTpOutP(alHead(tps), grhit)))) {
+		return xaGtypTpOutFilter(alTail(tps), ghit, grhit, alCons(alHead(tps), acc))
+	} else {
+		return xaGtypTpOutFilter(alTail(tps), ghit, grhit, acc)
+	}
+}
+
+// True when type parameter `nm` of a generic declaring no result type can flow back through the result inferred for
+// its body, `grhit` (rigid parameters read `("tp" nm)`): it occurs there at a positive or invariant position
+// (`xa-gtyp-res-tp-out-p`), or the inferred result is missing (`any`) or widened (`xa-gtyp-widened-p`), which fails
+// closed. `(def (sneak A) ((x A) (y any)) (mv-let ((r A)) y r))` returns its rigid `A` while declaring nothing.
+func xaGtypInfRetTpOutP(nm any, grhit any) any {
+	return alOr(
+		(grhit == nil),
+		func() any {
+			return alOr(
+				xaGtypWidenedP(grhit),
+				func() any {
+					return xaGtypResTpOutP(nm, []any{alCons(grhit, alSym("pos"))}, 0)
+				},
+			)
+		},
+	)
+}
+
+// `xa-gtyp-raw-tp-out-p` over resolved type terms: true when the rigid parameter `("tp" nm)` occurs at a positive or
+// invariant position of the `(term . polarity)` worklist `stk`. A function type flips the polarity of its parameters,
+// the builtin immutable containers keep it, any other application (a user nominal, `pid`) is invariant, and an
+// unknown form or a budget past 4x `xa-gtyp-size-lim` answers true (fails closed). An unbound variable of an inferred
+// result is generalized at every call (`xa-gtyp-fresh-uvs-eval`), so it never carries the parameter.
+func xaGtypResTpOutP(nm any, stk any, n any) any {
+	if (stk == nil) {
+		return nil
+	} else if (n > (4 * xaGtypSizeLim())) {
+		return true
+	} else {
+		it := alHead(stk)
+		x := alHead(it)
+		pol := alTail(it)
+		rem := alTail(stk)
+		if (pairp(x) == nil) {
+			return xaGtypResTpOutP(nm, rem, (n + 1))
+		} else if alEqual(alHead(x), "tp") {
+			if ((!(alEq(pol, alSym("neg")))) && alEqual(nth(1, x), nm)) {
+				return true
+			} else {
+				return xaGtypResTpOutP(nm, rem, (n + 1))
+			}
+		} else if alTruthy(xaStrIn(alHead(x), "uv", "eff")) {
+			return xaGtypResTpOutP(nm, rem, (n + 1))
+		} else if alEqual(alHead(x), "fn") {
+			return xaGtypResTpOutP(
+				nm,
+				alCons(alCons(nth(2, x), pol), xaGtypRawPolPush(nth(1, x), xaGtypRawPolFlip(pol), rem)),
+				(n + 1),
+			)
+		} else if (alEqual(alHead(x), "g") || alEqual(alHead(x), "m")) {
+			lits := xaNthSafe(3, x)
+			p1 := func() any { if alTruthy(xaStrIn(nth(1, x), "list", "vec", "pvec", "pair", "tuple", "map", "future")) { return pol }; return alSym("both") }()
+			return xaGtypResTpOutP(
+				nm,
+				xaGtypRawPolPush(
+					nth(2, x),
+					p1,
+					func() any { if pairp(lits) { return xaGtypRawPolPush(lits, p1, rem) }; return rem }(),
+				),
+				(n + 1),
+			)
+		} else if alEqual(alHead(x), "h") {
+			lits := xaNthSafe(2, x)
+			return xaGtypResTpOutP(
+				nm,
+				func() any { if pairp(lits) { return xaGtypRawPolPush(lits, pol, rem) }; return rem }(),
+				(n + 1),
+			)
+		} else if (alEqual(alHead(x), "or") || alEqual(alHead(x), "values")) {
+			return xaGtypResTpOutP(nm, xaGtypRawPolPush(nth(1, x), pol, rem), (n + 1))
+		} else if alEqual(alHead(x), "?") {
+			return xaGtypResTpOutP(nm, alCons(alCons(nth(1, x), pol), rem), (n + 1))
+		} else if alEqual(alHead(x), "u") {
+			return xaGtypResTpOutP(
+				nm,
+				alCons(alCons(nth(1, x), pol), alCons(alCons(nth(2, x), pol), rem)),
+				(n + 1),
+			)
+		} else if alEqual(alHead(x), "vn") {
+			return xaGtypResTpOutP(nm, alCons(alCons(nth(2, x), pol), rem), (n + 1))
+		} else {
+			return true
+		}
+	}
+}
+
+// Pushes each raw type of `xs` with polarity `pol` (`'pos`, `'neg` or `'both`) onto `rem`.
+func xaGtypRawPolPush(xs any, pol any, rem any) any {
+	if (pairp(xs) == nil) {
+		return rem
+	} else {
+		return xaGtypRawPolPush(alTail(xs), pol, alCons(alCons(alHead(xs), pol), rem))
+	}
+}
+
+// Flips a raw-type polarity across a function parameter (`'both` stays).
+func xaGtypRawPolFlip(pol any) any {
+	if alEq(pol, alSym("pos")) {
+		return alSym("neg")
+	} else if alEq(pol, alSym("neg")) {
+		return alSym("pos")
+	} else {
+		return alSym("both")
+	}
+}
+
+// True when type parameter `nm` occurs at a positive or invariant position of the `(raw-type . polarity)`
+// worklist `stk`; a budget past 4x `xa-gtyp-size-lim` answers true (fails closed).
+func xaGtypRawTpOutP(nm any, stk any, n any) any {
+	if (stk == nil) {
+		return nil
+	} else if (n > (4 * xaGtypSizeLim())) {
+		return true
+	} else {
+		it := alHead(stk)
+		x := alHead(it)
+		pol := alTail(it)
+		rem := alTail(stk)
+		if symbolp(x) {
+			if ((!(x == nil)) && (!(alEq(pol, alSym("neg")))) && alEqual(stringDowncase(alStr(x)), nm)) {
+				return true
+			} else {
+				return xaGtypRawTpOutP(nm, rem, (n + 1))
+			}
+		} else if ((pairp(x) == nil) || (xaProperListP(x) == nil)) {
+			return xaGtypRawTpOutP(nm, rem, (n + 1))
+		} else if (symbolp(alHead(x)) && alEqual(stringDowncase(alStr(alHead(x))), "fn")) {
+			ps := xaNthSafe(1, x)
+			return xaGtypRawTpOutP(
+				nm,
+				alCons(alCons(xaNthSafe(2, x), pol), func() any { if alTruthy(xaProperListP(ps)) { return xaGtypRawPolPush(ps, xaGtypRawPolFlip(pol), rem) }; return rem }()),
+				(n + 1),
+			)
+		} else if (symbolp(alHead(x)) &&
+			alTruthy(xaStrIn(
+				stringDowncase(alStr(alHead(x))),
+				"list",
+				"vec",
+				"pvec",
+				"pair",
+				"tuple",
+				"?",
+				"or",
+				"values",
+				"map",
+				"future",
+			))) {
+			return xaGtypRawTpOutP(nm, xaGtypRawPolPush(alTail(x), pol, rem), (n + 1))
+		} else {
+			return xaGtypRawTpOutP(nm, xaGtypRawPolPush(x, alSym("both"), rem), (n + 1))
+		}
+	}
+}
+
+// True when every type-parameter name in `tps` is in AVL set `done`.
+func xaGtypStrListInAvlP(tps any, done any) any {
+	if (tps == nil) {
+		return true
+	} else if ((done == nil) || (xaSbHasP(alHead(tps), done) == nil)) {
+		return nil
+	} else {
+		return xaGtypStrListInAvlP(alTail(tps), done)
+	}
+}
+
+// Re-runs the generic checker over the body `frec` of `fn` with the type parameters in AVL set `tpavl` marked as
+// claiming (`" ?efftp"`, seeded into the substitution by `xa-gtyp-init-dyn`), so a body casting an unknown value into
+// one of them is refused. A generic declaring no result type is checked against the result inferred for its body
+// (`grtbl`, its variables renamed apart by `xa-gtyp-fresh-uvs-eval`) unless that result is missing or widened. The set
+// is also kept as `" ?efftp-active:<fn>"`, so polymorphic recursion re-checks only when it marks a further parameter
+// (at most `|tps|` nested re-checks per function). Returns the sandbox work clock `w`, advanced by the re-check when
+// `state` has a budget.
+func xaGtypEffTpRecheck(fn any, frec any, ghit any, tpavl any, state any, w any) any {
+	st0a := alVecRef(state, 3)
+	funs := alVecRef(state, 1)
+	grtbl := alVecRef(state, 5)
+	wlim := alVecRef(state, 8)
+	st0 := xaSbPut(" ?efftp", tpavl, xaSbPut(alCat(" ?efftp-active:", fn), tpavl, st0a))
+	rawps := alHead(ghit)
+	fntps := xaSbGetVal(alCat(" ?gfntp:", fn), st0)
+	sktmap := xaGtypRetOnlyTmap(
+		fn,
+		rawps,
+		st0,
+		func() any { if (fntps == nil) { return nil }; return xaGtypSkolemTmap(fntps, nil) }(),
+	)
+	ptypes := xaRestFixPtypes(fn, st0, xaGtypRawList(rawps, sktmap, st0, nil))
+	dyni := xaGtypInitDyn(st0, wlim, w)
+	gret := func() any { if (alTail(ghit) == nil) { return xaSbGetVal(fn, grtbl) }; return nil }()
+	gfr := func() any { if ((gret == nil) || alTruthy(xaGtypWidenedP(gret))) { return nil }; return xaGtypFreshUvsEval(gret, nil, nil, nil, alTail(dyni)) }()
+	ret := func() any {
+		if (!(alTail(ghit) == nil)) {
+			return xaGtypRawEval(alTail(ghit), sktmap, st0, nil)
+		} else if (gfr == nil) {
+			return nil
+		} else {
+			return nth(0, gfr)
+		}
+	}()
+	env0 := xaGtypEnvBindParams(nth(2, frec), ptypes, alCons(nil, nil))
+	msets := xaSbGetVal(" ?gtyp-msets", st0)
+	st := xaGtypMakeState(
+		fn,
+		funs,
+		alVecRef(state, 2),
+		st0,
+		func() any { if (msets == nil) { return nil }; return alGet(msets, fn) }(),
+		grtbl,
+		nil,
+		sktmap,
+		wlim,
+	)
+	dyn0 := xaGtypChkLoop(
+		xaGtypChkPushSeq(nth(3, frec), env0, ret, nil),
+		st,
+		func() any { if (gfr == nil) { return dyni }; return alCons(alHead(dyni), nth(2, gfr)) }(),
+	)
+	dyn := xaGtypEffTpDrain(st, dyn0)
+	if (wlim == nil) {
+		return w
+	} else {
+		return alTail(dyn)
+	}
+}
+
+// At an instantiation `tmap` of generic module function `hn` with type parameters `tps`, re-checks the body
+// (`xa-gtyp-eff-tp-recheck`) for the parameters a value can flow back through (`xa-gtyp-tp-out-filter`) that the
+// instantiation binds to a claiming type (`xa-gtyp-eff-tp-bound`), unless all of them are already active for `hn`. A
+// body the module does not hold, as for a generic imported from a separately compiled unit, cannot be re-checked,
+// so such an instantiation is refused (fail closed). Skipped while return types are inferred. Returns `dyn`, its
+// work clock advanced in a sandbox.
+func xaGtypEffTpChkCall(hn any, tps any, tmap any, state any, dyn any) any {
+	if ((tps == nil) || (!(alVecRef(state, 6) == nil))) {
+		return dyn
+	} else {
+		st0 := alVecRef(state, 3)
+		ghit := xaSbGetVal(alCat(" ?gfn:", hn), st0)
+		grhit := func() any { if ((ghit == nil) || (!(alTail(ghit) == nil))) { return nil }; return xaSbGetVal(hn, alVecRef(state, 5)) }()
+		bound := func() any { if (ghit == nil) { return nil }; return xaGtypEffTpBound(xaGtypTpOutFilter(tps, ghit, grhit, nil), tmap, alHead(dyn), nil) }()
+		funs := alVecRef(state, 1)
+		frec := func() any { if (funs == nil) { return nil }; return alGet(funs, hn) }()
+		if (bound == nil) {
+			return dyn
+		} else if ((frec == nil) || (nth(3, frec) == nil)) {
+			panic(alCat("Capability error in ", alCat(alVecRef(state, 0), alCat(": generic ", alCat(hn, alCat(" is defined in a separately compiled unit, so its body cannot be re-checked for the ", "effect-carrying instantiation of its type parameters; compile the units together"))))))
+		} else {
+			prev := xaSbGetVal(alCat(" ?efftp-active:", hn), st0)
+			if alTruthy(xaGtypStrListInAvlP(bound, prev)) {
+				return dyn
+			} else {
+				w := xaGtypEffTpRecheck(hn, frec, ghit, xaStrListToAvl(bound, prev), state, alTail(dyn))
+				if (alVecRef(state, 8) == nil) {
+					return dyn
+				} else {
+					return alCons(alHead(dyn), w)
+				}
+			}
+		}
+	}
+}
+
+// `dyn` with an instantiation `tmap` of generic `nm` (type parameters `tps`), a direct call or a first-class
+// reference, recorded under `" ?efftp-refs"` in its substitution, so `xa-gtyp-eff-tp-drain` re-checks the body
+// against the bindings the instantiation has once the enclosing body is fully unified: `(funcall sneak r1 r2)`
+// binds `A` only after the reference is typed, and an empty `(vec)` argument may be bound to `(vec (Router !pure))`
+// by a later use.
+func xaGtypEffTpNoteRef(nm any, tps any, tmap any, state any, dyn any) any {
+	if ((tps == nil) || (!(alVecRef(state, 6) == nil))) {
+		return dyn
+	} else {
+		s0 := alHead(dyn)
+		old := func() any { if (s0 == nil) { return nil }; return alGet(s0, " ?efftp-refs") }()
+		return alCons(xaAvlPut(" ?efftp-refs", alCons([]any{nm, tps, tmap}, old), s0), alTail(dyn))
+	}
+}
+
+// Re-checks every generic instantiation recorded in `dyn` (`xa-gtyp-eff-tp-note-ref`: direct calls and first-class
+// references) against the bindings it has at the end of the enclosing body.
+func xaGtypEffTpDrain(state any, dyn any) any {
+	refs := func() any { if (alHead(dyn) == nil) { return nil }; return alGet(alHead(dyn), " ?efftp-refs") }()
+	if ((refs == nil) || (!(alVecRef(state, 6) == nil))) {
+		return dyn
+	} else {
+		return xaGtypEffTpDrainLoop(refs, state, dyn)
+	}
+}
+
+// Worker of `xa-gtyp-eff-tp-drain`.
+func xaGtypEffTpDrainLoop(refs any, state any, dyn any) any {
+	if (refs == nil) {
+		return dyn
+	} else {
+		r := alHead(refs)
+		return xaGtypEffTpDrainLoop(
+			alTail(refs),
+			state,
+			xaGtypEffTpChkCall(nth(0, r), nth(1, r), nth(2, r), state, dyn),
+		)
+	}
+}
+
+// The recorded generic references among `refs` whose instantiation shares a variable of a `let`-polymorphic
+// binding (an unbound variable with id >= `bgid`, at any depth: `xa-gtyp-has-uv-ge-deep-p`), which
+// `xa-gtyp-bind-val-type` keeps with the binding.
+func xaGtypEffRefsGe(refs any, bgid any, subst any, acc any) any {
+	if (refs == nil) {
+		return acc
+	} else {
+		r := alHead(refs)
+		return xaGtypEffRefsGe(
+			alTail(refs),
+			bgid,
+			subst,
+			func() any { if alTruthy(xaGtypHasUvGeDeepP(xaGtypTmapVals(nth(1, r), nth(2, r), nil), bgid, subst, 0)) { return alCons(r, acc) }; return acc }(),
+		)
+	}
+}
+
+// `xa-gtyp-has-uv-ge-p` over every constructor that can hold a variable, the literal element types of `"g"` and
+// `"h"` terms and the element of a length-indexed vector (`(sneak (vec x x) z)` binds `A` to `("vn" "vec" x 2)`)
+// included: true when a term of `stk` holds an unbound variable with id >= `min_gid`. A budget past 4x
+// `xa-gtyp-size-lim` nodes answers true (fails closed).
+func xaGtypHasUvGeDeepP(stk any, min_gid any, subst any, n any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		t0 := xaGtypDeref(alHead(stk), subst)
+		rem := alTail(stk)
+		if (n > (4 * xaGtypSizeLim())) {
+			return true
+		} else if (pairp(t0) == nil) {
+			return xaGtypHasUvGeDeepP(rem, min_gid, subst, (n + 1))
+		} else if alEqual(alHead(t0), "uv") {
+			if (nth(1, t0) >= min_gid) {
+				return true
+			} else {
+				return xaGtypHasUvGeDeepP(rem, min_gid, subst, (n + 1))
+			}
+		} else if (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m")) {
+			lits := xaNthSafe(3, t0)
+			return xaGtypHasUvGeDeepP(
+				xaRevPrepend(
+					nth(2, t0),
+					func() any { if pairp(lits) { return xaRevPrepend(lits, rem) }; return rem }(),
+				),
+				min_gid,
+				subst,
+				(n + 1),
+			)
+		} else if alEqual(alHead(t0), "fn") {
+			return xaGtypHasUvGeDeepP(alCons(nth(2, t0), xaRevPrepend(nth(1, t0), rem)), min_gid, subst, (n + 1))
+		} else if alEqual(alHead(t0), "h") {
+			lits := xaNthSafe(2, t0)
+			return xaGtypHasUvGeDeepP(
+				func() any { if pairp(lits) { return xaRevPrepend(lits, rem) }; return rem }(),
+				min_gid,
+				subst,
+				(n + 1),
+			)
+		} else if (alEqual(alHead(t0), "or") || alEqual(alHead(t0), "values")) {
+			return xaGtypHasUvGeDeepP(xaRevPrepend(nth(1, t0), rem), min_gid, subst, (n + 1))
+		} else if alEqual(alHead(t0), "?") {
+			return xaGtypHasUvGeDeepP(alCons(nth(1, t0), rem), min_gid, subst, (n + 1))
+		} else if alEqual(alHead(t0), "u") {
+			return xaGtypHasUvGeDeepP(alCons(nth(1, t0), alCons(nth(2, t0), rem)), min_gid, subst, (n + 1))
+		} else if alEqual(alHead(t0), "vn") {
+			return xaGtypHasUvGeDeepP(alCons(nth(2, t0), rem), min_gid, subst, (n + 1))
+		} else {
+			return xaGtypHasUvGeDeepP(rem, min_gid, subst, (n + 1))
+		}
+	}
+}
+
+// Values of `tmap` for the names `tps`.
+func xaGtypTmapVals(tps any, tmap any, acc any) any {
+	if (tps == nil) {
+		return acc
+	} else {
+		h := xaAvlGet(alHead(tps), tmap)
+		return xaGtypTmapVals(
+			alTail(tps),
+			tmap,
+			func() any { if (h == nil) { return acc }; return alCons(alTail(h), acc) }(),
+		)
+	}
+}
+
+// Re-records the generic references `refs` a `let`-polymorphic binding kept for one use of it, renaming their
+// instantiation variables through `uvmap` to the use's fresh copies.
+func xaGtypEffRemapRefs(refs any, uvmap any, subst any, acc any) any {
+	if (refs == nil) {
+		return acc
+	} else {
+		r := alHead(refs)
+		tps := nth(1, r)
+		ntmap := xaGtypEffRemapTmap(tps, nth(2, r), uvmap, subst, nil)
+		return xaGtypEffRemapRefs(alTail(refs), uvmap, subst, alCons([]any{nth(0, r), tps, ntmap}, acc))
+	}
+}
+
+// Renames each type parameter's binding in `tmap` through `uvmap` (keys are printed variable ids) at any depth
+// (`xa-gtyp-uv-rename`): `(sneak (list x) z)` in a `let`-polymorphic lambda binds `A` to `("g" "list" (x))`, whose
+// `x` must become the use's fresh copy too, or the use's bindings never reach the re-check.
+func xaGtypEffRemapTmap(tps any, tmap any, uvmap any, subst any, acc any) any {
+	if (tps == nil) {
+		return acc
+	} else {
+		k := alHead(tps)
+		h := xaAvlGet(k, tmap)
+		nv := func() any { if (h == nil) { return nil }; return xaGtypUvRename(alTail(h), uvmap, subst) }()
+		return xaGtypEffRemapTmap(alTail(tps), tmap, uvmap, subst, xaAvlPut(k, nv, acc))
+	}
+}
+
+// Type `t0`, resolved under `subst`, with every unbound unification variable that `uvmap` renames (keys are printed
+// variable ids) replaced by its copy wherever it occurs: the renamings are added to `subst` as bindings of the old
+// variables (`xa-gtyp-uv-ren-subst`), which `xa-gtyp-resolve-eval` then substitutes through every constructor.
+func xaGtypUvRename(t0 any, uvmap any, subst any) any {
+	if (t0 == nil) {
+		return nil
+	} else {
+		return xaGtypResolveEval(t0, xaGtypUvRenSubst([]any{t0}, uvmap, subst, subst, 0), nil)
+	}
+}
+
+// `ren` (initially `subst`) extended with a binding of each unbound variable reachable from the terms of `stk`
+// under `subst` that `uvmap` renames, to its copy (bounded by 4x `xa-gtyp-size-lim` visited nodes).
+func xaGtypUvRenSubst(stk any, uvmap any, subst any, ren any, n any) any {
+	if (stk == nil) {
+		return ren
+	} else {
+		_c := xaGtypSizeChk(n, (4 * xaGtypSizeLim()))
+		t0 := xaGtypDeref(alHead(stk), subst)
+		rem := alTail(stk)
+		if (pairp(t0) == nil) {
+			return xaGtypUvRenSubst(rem, uvmap, subst, ren, (n + 1))
+		} else if alEqual(alHead(t0), "uv") {
+			uh := xaAvlGet(alStr(nth(1, t0)), uvmap)
+			return xaGtypUvRenSubst(
+				rem,
+				uvmap,
+				subst,
+				func() any { if (uh == nil) { return ren }; return xaAvlPut(xaGtypUvKey(nth(1, t0)), alTail(uh), ren) }(),
+				(n + 1),
+			)
+		} else if (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m")) {
+			lits := xaNthSafe(3, t0)
+			return xaGtypUvRenSubst(
+				xaRevPrepend(
+					nth(2, t0),
+					func() any { if pairp(lits) { return xaRevPrepend(lits, rem) }; return rem }(),
+				),
+				uvmap,
+				subst,
+				ren,
+				(n + 1),
+			)
+		} else if alEqual(alHead(t0), "fn") {
+			return xaGtypUvRenSubst(alCons(nth(2, t0), xaRevPrepend(nth(1, t0), rem)), uvmap, subst, ren, (n + 1))
+		} else if alEqual(alHead(t0), "h") {
+			lits := xaNthSafe(2, t0)
+			return xaGtypUvRenSubst(
+				func() any { if pairp(lits) { return xaRevPrepend(lits, rem) }; return rem }(),
+				uvmap,
+				subst,
+				ren,
+				(n + 1),
+			)
+		} else if (alEqual(alHead(t0), "or") || alEqual(alHead(t0), "values")) {
+			return xaGtypUvRenSubst(xaRevPrepend(nth(1, t0), rem), uvmap, subst, ren, (n + 1))
+		} else if alEqual(alHead(t0), "?") {
+			return xaGtypUvRenSubst(alCons(nth(1, t0), rem), uvmap, subst, ren, (n + 1))
+		} else if alEqual(alHead(t0), "u") {
+			return xaGtypUvRenSubst(alCons(nth(1, t0), alCons(nth(2, t0), rem)), uvmap, subst, ren, (n + 1))
+		} else if alEqual(alHead(t0), "vn") {
+			return xaGtypUvRenSubst(alCons(nth(2, t0), rem), uvmap, subst, ren, (n + 1))
+		} else {
+			return xaGtypUvRenSubst(rem, uvmap, subst, ren, (n + 1))
+		}
+	}
 }
 
 // Pushes `(src . target_i)` pairs for every expected slot in `ys`, so one actual element type is checked
@@ -31613,8 +32331,8 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 				return alCons(nil, subst)
 			}
 		} else if ((t1 == nil) &&
-			pairp(t2) &&
-			(!(alEqual(alHead(t2), "eff"))) &&
+			(!(t2 == nil)) &&
+			(!(pairp(t2) && alEqual(alHead(t2), "eff"))) &&
 			alTruthy(xaGtypEffCastBadP(t2, subst))) {
 			return alCons(nil, subst)
 		} else if ((t2 == nil) &&
@@ -31622,8 +32340,8 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			alEqual(alHead(t1), "eff") &&
 			(xaGtypEvarsHasEuvP(nth(2, t1)) == nil)) {
 			return alCons(nil, subst)
-		} else if ((t1 == nil) && pairp(t2) && alEqual(alHead(t2), "uv")) {
-			return xaGtypUnifyLoopN(rem, xaGtypAbsorbUnk(t1, t2, subst), n)
+		} else if ((t1 == nil) && pairp(t2) && (!(alEqual(alHead(t2), "eff")))) {
+			return xaGtypUnifyLoopN(rem, xaGtypAbsorbUnkDeep(t2, subst), n)
 		} else if ((t1 == nil) || (t2 == nil) || alEqual(t1, "__err__") || alEqual(t2, "__err__")) {
 			return xaGtypUnifyLoopN(rem, subst, n)
 		} else if (pairp(t1) && alEqual(alHead(t1), "uv")) {
@@ -31723,6 +32441,8 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 		} else if (stringp(t1) && stringp(t2)) {
 			if alEqual(t1, t2) {
 				return xaGtypUnifyLoopN(rem, subst, n)
+			} else if (alEqual(t1, "vec") && alTruthy(xaTypIsStructP(t2)) && alTruthy(xaGtypNomClaimP(t2, subst))) {
+				return alCons(nil, subst)
 			} else if ((alTruthy(xaTypIsStructP(t1)) && alEqual(t2, "vec")) ||
 				(alTruthy(xaTypIsStructP(t2)) && alEqual(t1, "vec")) ||
 				(alEqual(t1, "list") && alEqual(t2, "pair")) ||
@@ -31788,7 +32508,7 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			}
 		} else if (stringp(t1) && pairp(t2) && (alEqual(alHead(t2), "g") || alEqual(alHead(t2), "m"))) {
 			if (alTruthy(xaGtypGradualCompatP(t2, t1)) && (xaGtypEffCastBadP(t2, subst) == nil)) {
-				return xaGtypUnifyLoopN(rem, subst, n)
+				return xaGtypUnifyLoopN(rem, xaGtypAbsorbUnkDeep(t2, subst), n)
 			} else {
 				return alCons(nil, subst)
 			}
@@ -31802,7 +32522,7 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			if alTruthy(xaGtypEffCastBadP(t2, subst)) {
 				return alCons(nil, subst)
 			} else {
-				return xaGtypUnifyLoopN(rem, subst, n)
+				return xaGtypUnifyLoopN(rem, xaGtypAbsorbUnkDeep(t2, subst), n)
 			}
 		} else if (pairp(t1) && alEqual(alHead(t1), "fn") && pairp(t2) && alEqual(alHead(t2), "fn")) {
 			if (alEqual(xaListLen(nth(1, t1)), xaListLen(nth(1, t2))) &&
@@ -31948,10 +32668,29 @@ func xaGtypOpenUvP(d any) any {
 	return (pairp(d) && alEqual(alHead(d), "uv"))
 }
 
-// Initial `(subst . next-uid)` state for one generic-checker run, seeding `subst` with `st0` under `" ?st0"` so
-// unifier guards (`xa-gtyp-eff-opaque-p`) can resolve nominal struct/ADT field types without extra threading.
+// Initial `(subst . next-uid)` state for one generic-checker run in module table `st0` (the uid starts at `w` under a
+// sandbox work budget `wlim`, else at 1). `subst` starts out holding `st0` itself under `" ?st0"`, so unifier guards
+// (`xa-gtyp-eff-opaque-p`) can resolve nominal struct/ADT field types without extra threading, plus the nominal
+// effect-claim table (`" ?eclaims"`) and the type parameters a generic re-check marks (`" ?efftp"`), both read by
+// `xa-gtyp-eff-claim-p`. Unification variable ids are fixnums, so the string keys never meet a binding.
 func xaGtypInitDyn(st0 any, wlim any, w any) any {
-	return alCons(func() any { if (st0 == nil) { return nil }; return xaAvlPut(" ?st0", st0, nil) }(), func() any { if (wlim == nil) { return 1 }; return w }())
+	gid := func() any { if (wlim == nil) { return 1 }; return w }()
+	if (st0 == nil) {
+		return alCons(nil, gid)
+	} else {
+		cl := xaSbGetVal(" ?eclaims", st0)
+		mk := xaSbGetVal(" ?efftp", st0)
+		s1 := xaAvlPut(" ?st0", st0, nil)
+		s2 := func() any { if (cl == nil) { return s1 }; return xaAvlPut(" ?eclaims", cl, s1) }()
+		return alCons(func() any { if (mk == nil) { return s2 }; return xaAvlPut(" ?efftp", mk, s2) }(), gid)
+	}
+}
+
+// True when the substitution `subst` of a generic-checker run (`xa-gtyp-init-dyn`) belongs to a `--strict-types`
+// compile (`" ?strict_tc"` in the module table it holds under `" ?st0"`).
+func xaGtypSubstStrictP(subst any) any {
+	st0 := xaSbGetVal(" ?st0", subst)
+	return ((!(st0 == nil)) && (!(xaSbGetVal(" ?strict_tc", st0) == nil)))
 }
 
 // True when string atom `s` is a known scalar or bare container name carrying no hidden effect parameter or
@@ -32327,12 +33066,12 @@ func xaGtypPidSplitP(d1 any, d2 any, subst any) any {
 
 // Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`;
 // an unknown actual only fails against an expected type making a definite effect claim (`xa-gtyp-eff-cast-bad-p`),
-// and binds an open expected variable it meets to `any` (`xa-gtyp-absorb-unk`).
+// and binds the open expected variables it meets to `any` (`xa-gtyp-absorb-unk-deep`).
 func xaGtypUnifyOne(t1 any, t2 any, dyn any) any {
 	if ((t1 == nil) && alTruthy(xaGtypEffCastBadP(t2, alHead(dyn)))) {
 		return alCons(nil, dyn)
 	} else if (t1 == nil) {
-		return alCons(true, alCons(xaGtypAbsorbUnk(t1, xaGtypDeref(t2, alHead(dyn)), alHead(dyn)), alTail(dyn)))
+		return alCons(true, alCons(xaGtypAbsorbUnkDeep(t2, alHead(dyn)), alTail(dyn)))
 	} else if ((t2 == nil) ||
 		alEqual(t1, "__err__") ||
 		alEqual(t2, "__err__") ||
@@ -32416,6 +33155,44 @@ func xaGtypParamSubP(ta any, tb any, subst any) any {
 	}
 }
 
+// Contravariant meet of a `(list E)` parameter with a non-empty `(pair A B)` one, in either order, as `(type . dyn)`:
+// the pair side when it fits the list side (its head into `E` and its tail into `(list E)`, `xa-gtyp-unify-one`),
+// so every argument it admits suits both functions; nil for other shapes or when it does not fit, leaving the
+// general unification of `xa-gtyp-meet-param-list`. Keeping the pair side unchecked would let
+// `(if c f1 f2)` of `f1 ((xs (list (Router !pure))))` and `f2 ((p (pair (Router !io) (list (Router !io)))))` take an
+// `!io` router for `f1`, or a `(pair str (list str))` for a `(list i64)`.
+func xaGtypMeetListPair(da any, db any, dyn any) any {
+	if alTruthy(xaGtypListPairShapesP(da, db)) {
+		return xaGtypMeetPairFit(db, da, dyn)
+	} else if alTruthy(xaGtypListPairShapesP(db, da)) {
+		return xaGtypMeetPairFit(da, db, dyn)
+	} else {
+		return nil
+	}
+}
+
+// True when `dl` is a `("g" "list" (E))` term and `dp` a `("g" "pair" (A B))` term.
+func xaGtypListPairShapesP(dl any, dp any) any {
+	return (pairp(dl) &&
+		alEqual(alHead(dl), "g") &&
+		alEqual(nth(1, dl), "list") &&
+		alEqual(xaListLen(nth(2, dl)), 1) &&
+		pairp(dp) &&
+		alEqual(alHead(dp), "g") &&
+		alEqual(nth(1, dp), "pair") &&
+		alEqual(xaListLen(nth(2, dp)), 2))
+}
+
+// `(dp . dyn)`, `dp` resolved, when the pair parameter type `dp` unifies into the list parameter type `dl`, else nil.
+func xaGtypMeetPairFit(dp any, dl any, dyn any) any {
+	ur := xaGtypUnifyOne(dp, dl, dyn)
+	if alTruthy(alHead(ur)) {
+		return alCons(xaGtypResolveEval(dp, alHead(alTail(ur)), nil), alTail(ur))
+	} else {
+		return nil
+	}
+}
+
 // Computes the contravariant parameter meet of two function parameter lists for branch joins, returning `(params . dyn)` or `nil` when incompatible.
 func xaGtypMeetParamList(p1 any, p2 any, dyn any, acc any) any {
 	if (p1 == nil) {
@@ -32424,6 +33201,7 @@ func xaGtypMeetParamList(p1 any, p2 any, dyn any, acc any) any {
 		subst := alHead(dyn)
 		da := xaGtypDeref(alHead(p1), subst)
 		db := xaGtypDeref(alHead(p2), subst)
+		lp := xaGtypMeetListPair(da, db, dyn)
 		if alEqual(da, db) {
 			return xaGtypMeetParamList(alTail(p1), alTail(p2), dyn, alCons(da, acc))
 		} else if (da == nil) {
@@ -32444,20 +33222,8 @@ func xaGtypMeetParamList(p1 any, p2 any, dyn any, acc any) any {
 			(alEqual(alHead(da), "g") || alEqual(alHead(da), "m")) &&
 			alTruthy(xaGtypGradualCompatP(da, db))) {
 			return xaGtypMeetParamList(alTail(p1), alTail(p2), dyn, alCons(da, acc))
-		} else if (pairp(da) &&
-			pairp(db) &&
-			alEqual(alHead(da), "g") &&
-			alEqual(alHead(db), "g") &&
-			alEqual(nth(1, da), "list") &&
-			alEqual(nth(1, db), "pair")) {
-			return xaGtypMeetParamList(alTail(p1), alTail(p2), dyn, alCons(db, acc))
-		} else if (pairp(da) &&
-			pairp(db) &&
-			alEqual(alHead(da), "g") &&
-			alEqual(alHead(db), "g") &&
-			alEqual(nth(1, da), "pair") &&
-			alEqual(nth(1, db), "list")) {
-			return xaGtypMeetParamList(alTail(p1), alTail(p2), dyn, alCons(da, acc))
+		} else if (!(lp == nil)) {
+			return xaGtypMeetParamList(alTail(p1), alTail(p2), alTail(lp), alCons(alHead(lp), acc))
 		} else {
 			u1 := xaGtypUnifyOne(da, db, dyn)
 			if alTruthy(alHead(u1)) {
@@ -32498,7 +33264,7 @@ func xaGtypVnWide(d any) any {
 // Joins a length-indexed vector with another type. The join never invents an element type: equal kind,
 // element and length keep the index; a differing length keeps the element and drops the index; a differing
 // element drops to the bare vector kind (which claims nothing about elements) or to gradual `any`.
-func xaGtypJoinVn(d1 any, d2 any) any {
+func xaGtypJoinVn(d1 any, d2 any, subst any) any {
 	if (alTruthy(xaGtypVnP(d1)) && alTruthy(xaGtypVnP(d2))) {
 		if (alEqual(nth(1, d1), nth(1, d2)) == nil) {
 			return nil
@@ -32519,9 +33285,9 @@ func xaGtypJoinVn(d1 any, d2 any) any {
 			return xaGtypVnWide(d1)
 		}
 	} else if alTruthy(xaGtypVnP(d1)) {
-		return xaGtypJoinVnOne(d1, d2)
+		return xaGtypJoinVnOne(d1, d2, subst)
 	} else {
-		return xaGtypJoinVnOne(d2, d1)
+		return xaGtypJoinVnOne(d2, d1, subst)
 	}
 }
 
@@ -32540,11 +33306,17 @@ func xaGtypJoinVnOtherElem(dother any) any {
 
 // Joins a length-indexed vector `dv` with a non-indexed partner. A bare vector kind claims nothing at all,
 // so the gradual join keeps `dv`'s element and length as an INFERRED index (static index rejection stays
-// off, the runtime guard stays on); a `(vec T)` partner with the same element keeps that element and drops
-// only the length; anything else falls back to the common kind, which claims nothing about elements.
-func xaGtypJoinVnOne(dv any, dother any) any {
+// off, the runtime guard stays on), unless that element makes a definite effect claim (`xa-gtyp-eff-claim-p`
+// under `subst`): the bare branch's unknown elements would then pass for `(Router !pure)`, so the join drops to
+// the bare kind. A `(vec T)` partner with the same element keeps that element and drops only the length;
+// anything else falls back to the common kind, which claims nothing about elements.
+func xaGtypJoinVnOne(dv any, dother any, subst any) any {
 	oe := xaGtypJoinVnOtherElem(dother)
-	if alEqual(dother, nth(1, dv)) {
+	if (alEqual(dother, nth(1, dv)) &&
+		alEqual(dother, "vec") &&
+		alTruthy(xaGtypEffClaimP([]any{nth(2, dv)}, subst, 0))) {
+		return "vec"
+	} else if alEqual(dother, nth(1, dv)) {
 		return xaGtypMkVnK(nth(1, dv), nth(2, dv), nth(3, dv), alSym("inf"))
 	} else if (alEqual(nth(1, dv), "vec") && (!(alEq(oe, alSym("none")))) && alEqual(oe, nth(2, dv))) {
 		return dother
@@ -32653,7 +33425,7 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 	} else if (alTruthy(xaGtypOrP(d1)) || alTruthy(xaGtypOrP(d2))) {
 		return xaGtypJoinCont(xaGtypMkOr([]any{d1, d2}), kstk, dyn, n1, strictP)
 	} else if (alTruthy(xaGtypVnP(d1)) || alTruthy(xaGtypVnP(d2))) {
-		return xaGtypJoinCont(xaGtypJoinVn(d1, d2), kstk, dyn, n1, strictP)
+		return xaGtypJoinCont(xaGtypJoinVn(d1, d2, subst), kstk, dyn, n1, strictP)
 	} else if (stringp(d1) && stringp(d2)) {
 		s1 := xaGtypNormBase(d1)
 		s2 := xaGtypNormBase(d2)
@@ -32740,9 +33512,7 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 		p2 := nth(1, d2)
 		je := xaGtypJoinEff(xaGtypFnEff(d1), xaGtypFnEff(d2))
 		mp := xaGtypMeetParamList(p1, p2, dyn, nil)
-		if (mp == nil) {
-			return xaGtypJoinCont("fn", kstk, dyn, n1, strictP)
-		} else {
+		if (!(mp == nil)) {
 			return xaGtypJoinEval(
 				nth(2, d1),
 				nth(2, d2),
@@ -32751,13 +33521,25 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 				n1,
 				strictP,
 			)
+		} else if alTruthy(xaGtypSubstStrictP(subst)) {
+			panic(alCat("Strict type error: branches join function types ", alCat(xaGtypFmtEval(d1, subst, nil), alCat(" and ", alCat(xaGtypFmtEval(d2, subst, nil), " whose parameter types admit no common argument")))))
+		} else {
+			return xaGtypJoinCont("fn", kstk, dyn, n1, strictP)
 		}
 	} else if (stringp(d2) &&
 		pairp(d1) &&
 		(alEqual(alHead(d1), "g") || alEqual(alHead(d1), "m")) &&
 		alTruthy(xaGtypGradualCompatP(d1, d2))) {
 		return xaGtypJoinCont(
-			func() any { if ((!(strictP == nil)) && alEq(xaGtypInvMode(nth(1, d1)), alSym("strict"))) { return d1 }; return xaGtypNormBase(d2) }(),
+			func() any {
+				if ((!(strictP == nil)) &&
+					alEq(xaGtypInvMode(nth(1, d1)), alSym("strict")) &&
+					(xaGtypEffClaimP([]any{d1}, subst, 0) == nil)) {
+					return d1
+				} else {
+					return xaGtypNormBase(d2)
+				}
+			}(),
 			kstk,
 			dyn,
 			n1,
@@ -32768,7 +33550,15 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 		(alEqual(alHead(d2), "g") || alEqual(alHead(d2), "m")) &&
 		alTruthy(xaGtypGradualCompatP(d2, d1))) {
 		return xaGtypJoinCont(
-			func() any { if ((!(strictP == nil)) && alEq(xaGtypInvMode(nth(1, d2)), alSym("strict"))) { return d2 }; return xaGtypNormBase(d1) }(),
+			func() any {
+				if ((!(strictP == nil)) &&
+					alEq(xaGtypInvMode(nth(1, d2)), alSym("strict")) &&
+					(xaGtypEffClaimP([]any{d2}, subst, 0) == nil)) {
+					return d2
+				} else {
+					return xaGtypNormBase(d1)
+				}
+			}(),
 			kstk,
 			dyn,
 			n1,
@@ -33363,20 +34153,25 @@ func xaGtypNarrowOrSp(base any, ms any, isopt any, truth any, boxed any) any {
 // locals; `strict` additionally requires the positive narrowing to be admissible (unknown, `vec`, `__err__`, a
 // unification variable, or already that struct/ADT), as source-level `<base>-p` tests demand, while the
 // compiler-generated raw-struct tests narrow unconditionally. `boxed` marks a tagged-vector layout,
-// which an anonymous `(vec ...)` / `(tuple ...)` union member can impersonate.
-func xaGtypNarrowStructType(base any, cur any, truth any, strict any, boxed any) any {
+// which an anonymous `(vec ...)` / `(tuple ...)` union member can impersonate. A struct/ADT whose declared fields
+// make a definite effect claim (`xa-gtyp-nom-claim-p` under `subst`) is never narrowed INTO: the predicate checks
+// only the tag and length, so a forged `(vec '__struct_holder2 io-router)` would pass for a pure one.
+func xaGtypNarrowStructType(base any, cur any, truth any, strict any, boxed any, subst any) any {
 	isopt := (pairp(cur) && alEqual(alHead(cur), "?"))
 	inner := func() any { if alTruthy(isopt) { return nth(1, cur) }; return cur }()
 	if alTruthy(xaGtypOrP(inner)) {
 		return xaGtypNarrowOrSp(base, nth(1, inner), isopt, truth, boxed)
 	} else if alTruthy(truth) {
-		if ((strict == nil) ||
+		if alTruthy(xaGtypSpMemberMustP(base, inner)) {
+			return alCons(true, inner)
+		} else if alTruthy(xaGtypNomClaimP(alCat("struct:", base), subst)) {
+			return nil
+		} else if ((strict == nil) ||
 			(inner == nil) ||
 			alEqual(inner, "vec") ||
 			alEqual(inner, "__err__") ||
-			alTruthy(xaGtypSpMemberMustP(base, inner)) ||
 			(pairp(inner) && (alEqual(alHead(inner), "uv") || alEqual(alHead(inner), "u")))) {
-			return alCons(true, func() any { if alTruthy(xaGtypSpMemberMustP(base, inner)) { return inner }; return alCat("struct:", base) }())
+			return alCons(true, alCat("struct:", base))
 		} else {
 			return nil
 		}
@@ -33891,7 +34686,7 @@ func xaGtypNarrowEnvLoop(stk any, env any, state any, dyn any) any {
 							if ((alTruthy(xaSbHasP(alCat("struct:", base), st0)) ||
 									alTruthy(xaSbHasP(alCat("data:", base), st0))) &&
 								alTruthy(xaGtypGenPredP(rhn, base, alVecRef(state, 1), st0))) {
-								sres := xaGtypNarrowStructType(base, cur, truth, true, xaGtypStructBoxedP(base, st0))
+								sres := xaGtypNarrowStructType(base, cur, truth, true, xaGtypStructBoxedP(base, st0), alHead(dyn))
 								if (sres == nil) {
 									return xaGtypNarrowEnvLoop(rem, env, state, dyn)
 								} else {
@@ -33917,7 +34712,7 @@ func xaGtypNarrowEnvLoop(stk any, env any, state any, dyn any) any {
 						return xaGtypNarrowEnvLoop(rem, env, state, dyn)
 					} else {
 						cur := xaGtypDeref(alTail(hit), alHead(dyn))
-						sres := xaGtypNarrowStructType(base, cur, truth, nil, nil)
+						sres := xaGtypNarrowStructType(base, cur, truth, nil, nil, alHead(dyn))
 						if (sres == nil) {
 							return xaGtypNarrowEnvLoop(rem, env, state, dyn)
 						} else {
@@ -33983,7 +34778,7 @@ func xaGtypCaseArmEnv(scrut any, cl any, env any, state any, dyn any) any {
 // Unifies actual call argument types against expected parameter types during generic checking, raising capability
 // errors on function sub-effect mismatches and type errors on all other mismatches. A gradual `any` argument skips
 // the check unless the parameter makes a definite effect claim (`xa-gtyp-eff-cast-bad-p`), which it never satisfies;
-// an open parameter variable it meets becomes `any` (`xa-gtyp-absorb-unk`).
+// the open parameter variables it meets become `any` (`xa-gtyp-absorb-unk-deep`).
 func xaGtypChkArgPairs(hn any, args any, exps any, state any, dyn any) any {
 	if ((args == nil) || (exps == nil)) {
 		return dyn
@@ -33996,7 +34791,7 @@ func xaGtypChkArgPairs(hn any, args any, exps any, state any, dyn any) any {
 				alTail(args),
 				alTail(exps),
 				state,
-				func() any { if (ta == nil) { return alCons(xaGtypAbsorbUnk(ta, xaGtypDeref(tk, alHead(dyn)), alHead(dyn)), alTail(dyn)) }; return dyn }(),
+				func() any { if (ta == nil) { return alCons(xaGtypAbsorbUnkDeep(tk, alHead(dyn)), alTail(dyn)) }; return dyn }(),
 			)
 		} else {
 			ur := xaGtypCompatOne(ta, tk, dyn)
@@ -34103,7 +34898,8 @@ func xaGtypLitFit(e any, ta any, tk any, env any, state any, dyn any) any {
 }
 
 // Replaces the type of every list/vector literal argument that `xa-gtyp-lit-fit` accepts with its expected type,
-// so the ordinary argument check that follows sees a fitting container; returns `(arg-types . dyn)`.
+// so the ordinary argument check that follows sees a fitting container, and gives an inline `lambda` argument a
+// provisional result variable (`xa-gtyp-lam-arg-provisional`); returns `(arg-types . dyn)`.
 func xaGtypLitArgs(exprs any, tas any, tks any, env any, state any, dyn any, acc any) any {
 	if ((pairp(exprs) == nil) || (tas == nil) || (tks == nil)) {
 		return alCons(xaAppendFast(reverse(acc), tas), dyn)
@@ -34120,16 +34916,44 @@ func xaGtypLitArgs(exprs any, tas any, tks any, env any, state any, dyn any, acc
 				alCons(alHead(tks), acc),
 			)
 		} else {
+			pr := xaGtypLamArgProvisional(alHead(exprs), alHead(tas), alHead(tks), dyn)
 			return xaGtypLitArgs(
 				alTail(exprs),
 				alTail(tas),
 				alTail(tks),
 				env,
 				state,
-				dyn,
-				alCons(alHead(tas), acc),
+				alTail(pr),
+				alCons(alHead(pr), acc),
 			)
 		}
+	}
+}
+
+// Gives an inline `lambda` argument `e` without a declared return type, whose body's type is still unknown (`nil`),
+// a fresh result variable while it meets an expected function type `tk` of its arity: `xa-gtyp-refine-lambda-args`
+// re-checks that body against the expected result right after the call's arguments unify, so the provisional `nil`
+// must not absorb the expected result's variables into `any` (`xa-gtyp-absorb-unk-deep`) the way a function value
+// of unknown result type does. Returns `(type . dyn)`.
+func xaGtypLamArgProvisional(e any, ta any, tk any, dyn any) any {
+	da := xaGtypDeref(ta, alHead(dyn))
+	dk := xaGtypUnwrapOpt(tk, alHead(dyn))
+	if (pairp(e) &&
+		symbolp(alHead(e)) &&
+		alEqual(alStr(alHead(e)), "lambda") &&
+		pairp(alTail(e)) &&
+		pairp(alTail(alTail(e))) &&
+		pairp(da) &&
+		alEqual(alHead(da), "fn") &&
+		(nth(2, da) == nil) &&
+		pairp(dk) &&
+		alEqual(alHead(dk), "fn") &&
+		alEqual(xaListLen(nth(1, e)), xaListLen(nth(1, dk))) &&
+		(nth(2, xaParseLambdaHdr(alTail(e))) == nil)) {
+		gid := alTail(dyn)
+		return alCons(xaGtypMkFn(nth(1, da), []any{"uv", gid}, xaGtypFnEff(da)), alCons(alHead(dyn), (gid + 1)))
+	} else {
+		return alCons(ta, dyn)
 	}
 }
 
@@ -36252,15 +37076,15 @@ func xaGtypEvalBiPoly(hn any, argc any, args_orig any, arg_vals any, state any, 
 			alEqual(xaListLen(nth(2, tm)), 2)) {
 			mk0 := xaGtypDeref(nth(0, nth(2, tm)), alHead(dyn))
 			ek := func() any { if alEqual(mk0, "__het__") { return nil }; return mk0 }()
-			return alCons(nil, xaGtypChkArgPairs(hn, alTail(arg_vals), []any{ek}, state, dyn))
+			dyn1 := xaGtypChkArgPairs(hn, alTail(arg_vals), []any{ek}, state, dyn)
+			return alCons(xaGtypGetClaimVal(nth(1, nth(2, tm)), alHead(dyn1)), dyn1)
 		} else {
 			gid := alTail(dyn)
 			uk := []any{"uv", gid}
 			uv := []any{"uv", (gid + 1)}
 			mexp := []any{"g", "map", []any{uk, uv}}
-			__th_1 := alCons(alHead(dyn), (gid + 2))
-			__th_2 := xaGtypChkArgPairs(hn, arg_vals, []any{mexp, uk}, state, __th_1)
-			return alCons(nil, __th_2)
+			dyn1 := xaGtypChkArgPairs(hn, arg_vals, []any{mexp, uk}, state, alCons(alHead(dyn), (gid + 2)))
+			return alCons(xaGtypGetClaimVal(uv, alHead(dyn1)), dyn1)
 		}
 	} else if ((alEqual(hn, "map-has") || alEqual(hn, "has")) && alEqual(argc, 2)) {
 		tm := xaGtypDeref(nth(0, arg_vals), alHead(dyn))
@@ -36827,7 +37651,13 @@ func xaGtypBindValType(vn any, val any, bgid any, mset any, subst any, state any
 		if (pairp(rval) &&
 			alEqual(alHead(rval), "fn") &&
 			alTruthy(xaGtypHasUvGeP([]any{rval}, bgid, subst))) {
-			return []any{"poly", bgid, rval}
+			refs := func() any { if (subst == nil) { return nil }; return alGet(subst, " ?efftp-refs") }()
+			prefs := func() any { if (refs == nil) { return nil }; return xaGtypEffRefsGe(refs, bgid, subst, nil) }()
+			if (prefs == nil) {
+				return []any{"poly", bgid, rval}
+			} else {
+				return []any{"poly", bgid, rval, prefs}
+			}
 		} else if alTruthy(xaGtypCurfnUntypedP(state)) {
 			return xaGtypWidenInfOpt(rval)
 		} else {
@@ -36840,7 +37670,25 @@ func xaGtypBindValType(vn any, val any, bgid any, mset any, subst any, state any
 func xaGtypEnvLookupInst(tp any, dyn any) any {
 	if (pairp(tp) && alEqual(alHead(tp), "poly")) {
 		ir := xaGtypInstPolyEval(nth(2, tp), nth(1, tp), nil, nil, alTail(dyn))
-		return alCons(nth(0, ir), alCons(alHead(dyn), nth(2, ir)))
+		prefs := xaNthSafe(3, tp)
+		s0 := alHead(dyn)
+		s1 := func() any {
+			if (prefs == nil) {
+				return s0
+			} else {
+				return xaAvlPut(
+					" ?efftp-refs",
+					xaGtypEffRemapRefs(
+						prefs,
+						nth(1, ir),
+						s0,
+						func() any { if (s0 == nil) { return nil }; return alGet(s0, " ?efftp-refs") }(),
+					),
+					s0,
+				)
+			}
+		}()
+		return alCons(nth(0, ir), alCons(s1, nth(2, ir)))
 	} else {
 		return alCons(tp, dyn)
 	}
@@ -38773,23 +39621,24 @@ func xaGtypFnRefType(nm any, state any, dyn any) any {
 		fr := xaGtypFreshTmapLoop([]any{rawps, rawret}, alltp, alHead(fr0), alTail(fr0))
 		tmap1 := alHead(fr)
 		gid1 := alTail(fr)
+		subst1 := alHead(xaGtypEffTpNoteRef(nm, xaGtypTmapNames(tmap1), tmap1, state, dyn))
 		iptypes0 := xaGtypRawList(rawps, tmap1, st0, nil)
 		iptypes := func() any { if (fneff == nil) { return iptypes0 }; return xaGtypInstEffPtypes(iptypes0, fneff, nil) }()
 		feff1 := func() any { if (fneff == nil) { return feff }; return xaGtypEffSubstOne(feff, fneff, nil, alSym("erase"), nil) }()
 		if (!(rawret == nil)) {
 			iret0 := xaGtypRawEval(rawret, tmap1, st0, nil)
 			iret := func() any { if (fneff == nil) { return iret0 }; return xaGtypRwEffEval(iret0, fneff, nil, alSym("erase"), nil) }()
-			return alCons(xaGtypMkFn(iptypes, iret, feff1), alCons(alHead(dyn), gid1))
+			return alCons(xaGtypMkFn(iptypes, iret, feff1), alCons(subst1, gid1))
 		} else if (!(grhit == nil)) {
 			ufr := xaGtypFreshUvsEval(grhit, tmap1, nil, nil, gid1)
 			iret := func() any { if (fneff == nil) { return nth(0, ufr) }; return xaGtypRwEffEval(nth(0, ufr), fneff, nil, alSym("erase"), nil) }()
-			return alCons(xaGtypMkFn(iptypes, iret, feff1), alCons(alHead(dyn), nth(2, ufr)))
+			return alCons(xaGtypMkFn(iptypes, iret, feff1), alCons(subst1, nth(2, ufr)))
 		} else if alTruthy(grw) {
-			return alCons(xaGtypMkFn(iptypes, nil, feff1), alCons(alHead(dyn), gid1))
+			return alCons(xaGtypMkFn(iptypes, nil, feff1), alCons(subst1, gid1))
 		} else {
 			rbase := func() any { if (fhit == nil) { return nil }; return xaGtypNormBase(alTail(fhit)) }()
 			iret := func() any { if alTruthy(xaTypStypesGenericP(rbase, st0)) { return nil }; return rbase }()
-			return alCons(xaGtypMkFn(iptypes, iret, feff1), alCons(alHead(dyn), gid1))
+			return alCons(xaGtypMkFn(iptypes, iret, feff1), alCons(subst1, gid1))
 		}
 	} else if ((!(fhit == nil)) && (!alTruthy(xaGtypFhitUntypedP(fhit)))) {
 		ptypes := xaGtypNormList(alHead(fhit), nil)
@@ -39110,7 +39959,15 @@ func xaGtypRefineLambdaArgs(hn any, args_orig any, arg_vals any, exps any, env a
 				tr := alHead(er)
 				dyn1 := alTail(er)
 				if ((tr == nil) || alEqual(tr, "__err__") || (fret == nil)) {
-					return xaGtypRefineLambdaArgs(hn, alTail(args_orig), alTail(arg_vals), alTail(exps), env, state, dyn1)
+					return xaGtypRefineLambdaArgs(
+						hn,
+						alTail(args_orig),
+						alTail(arg_vals),
+						alTail(exps),
+						env,
+						state,
+						func() any { if ((tr == nil) && (!(fret == nil))) { return alCons(xaGtypAbsorbUnkDeep(fret, alHead(dyn1)), alTail(dyn1)) }; return dyn1 }(),
+					)
 				} else {
 					ur := xaGtypCompatOne(tr, fret, dyn1)
 					if alTruthy(alHead(ur)) {
@@ -39197,10 +40054,205 @@ func xaGtypApplyVecElem(args_orig any, arg_vals any, env any, state any, subst a
 	}
 }
 
+// Result type of `(get m k)`: `any`, as for every map lookup, except that a value type `vt` making a definite effect
+// claim (`xa-gtyp-eff-claim-p`) is kept. A missing key yields `nil`, through which no callback can run, so a lookup
+// in a typed `(map str (Router !pure))` stays usable although no value of unknown type may pass for that type.
+func xaGtypGetClaimVal(vt any, subst any) any {
+	r := xaGtypResolveEval(vt, subst, nil)
+	if ((!(r == nil)) && alTruthy(xaGtypEffClaimP([]any{r}, subst, 0))) {
+		return r
+	} else {
+		return nil
+	}
+}
+
+// At a direct call of `hn`, a verified pure higher-order function (`" ?xsafe <hn>"` from the capability pass: its
+// dynamic calls of the parameters at those indices need no `!dyn`), refuses an argument there whose function type
+// trusts a parameter making a definite effect claim (`xa-gtyp-eff-claim-p`), such as `(r (Router !pure))` or an
+// unannotated lambda parameter inferred as one: `hn` calls it with values of unchecked type, so an `!io` router
+// could run inside that "pure" function uncharged.
+func xaGtypChkPureHoArgs(hn any, arg_vals any, state any, dyn any) any {
+	st0 := alVecRef(state, 3)
+	globs := func() any { if (st0 == nil) { return nil }; return xaSbGetVal(" ?xfglobs", st0) }()
+	pidxs := func() any { if (globs == nil) { return nil }; return xaSbGetVal(alCat(" ?xsafe ", stringDowncase(hn)), globs) }()
+	if (pidxs == nil) {
+		return true
+	} else {
+		return xaGtypChkPureHoIdxs(hn, pidxs, arg_vals, state, dyn)
+	}
+}
+
+// Worker of `xa-gtyp-chk-pure-ho-args` over the dynamically called parameter indices `pidxs`.
+func xaGtypChkPureHoIdxs(hn any, pidxs any, arg_vals any, state any, dyn any) any {
+	if (pidxs == nil) {
+		return true
+	} else {
+		at := xaGtypDeref(xaNthSafe(alHead(pidxs), arg_vals), alHead(dyn))
+		if (pairp(at) &&
+			alEqual(alHead(at), "fn") &&
+			alTruthy(xaGtypEffClaimP(nth(1, at), alHead(dyn), 0))) {
+			panic(alCat("Capability error in ", alCat(hn, alCat(": dynamic closure call requires !dyn when module has escaping effectful closures (argument ", alCat(alStr((alHead(pidxs) + 1)), alCat(" passed in ", alCat(alVecRef(state, 0), alCat(" has type ", alCat(xaGtypFmtEval(at, alHead(dyn), nil), ", whose parameter types make effect claims the dynamic call cannot check)")))))))))
+		} else {
+			return xaGtypChkPureHoIdxs(hn, alTail(pidxs), arg_vals, state, dyn)
+		}
+	}
+}
+
+// Checks the arguments `avs` (source forms `aos`) of `(apply f a1 ... an xs)` against `f`'s parameter types `ps` as a
+// direct call would (`xa-gtyp-chk-apply-each-claim`): `apply` hands them over unchecked and its result is typed from
+// `ps` themselves, so a positional argument meets the parameter it fills, and every element the spread list `xs`
+// may hold meets each parameter it may fill (`xa-gtyp-chk-apply-rest-claims`). Returns the updated `dyn`.
+func xaGtypChkApplyClaims(avs any, aos any, ps any, env any, state any, dyn any) any {
+	if ((avs == nil) || (ps == nil)) {
+		return dyn
+	} else if (alTail(avs) == nil) {
+		return xaGtypChkApplyRestClaims(
+			xaGtypDeref(alHead(avs), alHead(dyn)),
+			func() any { if pairp(aos) { return alHead(aos) }; return nil }(),
+			ps,
+			env,
+			state,
+			dyn,
+		)
+	} else {
+		return xaGtypChkApplyClaims(
+			alTail(avs),
+			func() any { if pairp(aos) { return alTail(aos) }; return nil }(),
+			alTail(ps),
+			env,
+			state,
+			xaGtypChkClaimArg(alHead(avs), alHead(ps), state, dyn),
+		)
+	}
+}
+
+// Checks one `apply` argument type `ta` (nil when unknown) against the parameter type `tk` it fills
+// (`xa-gtyp-chk-apply-each-claim`).
+func xaGtypChkClaimArg(ta any, tk any, state any, dyn any) any {
+	return xaGtypChkApplyEachClaim([]any{ta}, tk, state, dyn)
+}
+
+// `xa-gtyp-chk-apply-claims` for the spread list of type `lt` and source form `lo` against the parameters `ps` it
+// fills: `nil` fills nothing, a literal `(list e1 ... en)` fills them in order (each element typed on its own), a
+// `(pair A B)` fills one with `A` and the rest from `B`, a `(list E)` fills each with `E`, a heterogeneous list of
+// recorded element types may put any of them anywhere, and any other list holds elements of unknown type.
+func xaGtypChkApplyRestClaims(lt any, lo any, ps any, env any, state any, dyn any) any {
+	if ((ps == nil) || alEqual(lt, "nil")) {
+		return dyn
+	} else if (pairp(lo) &&
+		symbolp(alHead(lo)) &&
+		alEqual(xaBiName(alStr(alHead(lo))), "list") &&
+		alTruthy(xaGtypBuiltinHeadP(alStr(alHead(lo)), env, state)) &&
+		alTruthy(xaProperListP(lo))) {
+		return xaGtypChkApplyLitClaims(alTail(lo), ps, env, state, dyn)
+	} else if (pairp(lt) &&
+		alEqual(alHead(lt), "g") &&
+		alEqual(nth(1, lt), "pair") &&
+		alEqual(xaListLen(nth(2, lt)), 2)) {
+		dyn1 := xaGtypChkClaimArg(nth(0, nth(2, lt)), alHead(ps), state, dyn)
+		return xaGtypChkApplyRestClaims(
+			xaGtypDeref(nth(1, nth(2, lt)), alHead(dyn1)),
+			nil,
+			alTail(ps),
+			env,
+			state,
+			dyn1,
+		)
+	} else if (pairp(lt) &&
+		alEqual(alHead(lt), "g") &&
+		alEqual(nth(1, lt), "list") &&
+		alEqual(xaListLen(nth(2, lt)), 1)) {
+		return xaGtypChkApplySameClaims([]any{alHead(nth(2, lt))}, ps, state, dyn)
+	} else if (pairp(lt) &&
+		alEqual(alHead(lt), "h") &&
+		alEqual(nth(1, lt), "list") &&
+		pairp(xaNthSafe(2, lt))) {
+		return xaGtypChkApplySameClaims(nth(2, lt), ps, state, dyn)
+	} else {
+		return xaGtypChkApplySameClaims([]any{nil}, ps, state, dyn)
+	}
+}
+
+// Types each element form of a literal spread list in `env` and checks it against the parameter it fills.
+func xaGtypChkApplyLitClaims(es any, ps any, env any, state any, dyn any) any {
+	if ((es == nil) || (ps == nil)) {
+		return dyn
+	} else {
+		er := xaGtypEval(alHead(es), env, nil, state, dyn)
+		return xaGtypChkApplyLitClaims(
+			alTail(es),
+			alTail(ps),
+			env,
+			state,
+			xaGtypChkClaimArg(alHead(er), alHead(ps), state, alTail(er)),
+		)
+	}
+}
+
+// Checks every possible spread-list element type in `ets` (nil when unknown) against every parameter in `ps`.
+func xaGtypChkApplySameClaims(ets any, ps any, state any, dyn any) any {
+	if (ps == nil) {
+		return dyn
+	} else {
+		return xaGtypChkApplySameClaims(
+			ets,
+			alTail(ps),
+			state,
+			xaGtypChkApplyEachClaim(ets, alHead(ps), state, dyn),
+		)
+	}
+}
+
+// Checks the possible types `ets` (nil when unknown) of the value `apply` passes to a parameter of type `tk`, as a
+// direct call checks its argument. A parameter making a definite effect claim (`xa-gtyp-eff-claim-p`) is unified with
+// each of them and raises the direct call's type error on a mismatch. Any other parameter is unified with all of them
+// in turn (`xa-gtyp-apply-soft-loop`), so its open variables, such as the `A` of `(def (id A) ((x A)) -> A x)`, are
+// bound to the types they receive: `(apply id (list r))` then types as `r` does, never as an open variable a later
+// use could claim as `(Router !pure)` while `r` is an `(Router !io)` or unknown.
+func xaGtypChkApplyEachClaim(ets any, tk any, state any, dyn any) any {
+	if alTruthy(xaGtypEffClaimP([]any{tk}, alHead(dyn), 0)) {
+		return xaGtypChkApplyHardLoop(ets, tk, state, dyn)
+	} else {
+		return xaGtypApplySoftLoop(ets, tk, dyn, dyn)
+	}
+}
+
+// Worker of `xa-gtyp-chk-apply-each-claim` for a claiming parameter type `tk`.
+func xaGtypChkApplyHardLoop(ets any, tk any, state any, dyn any) any {
+	if (ets == nil) {
+		return dyn
+	} else {
+		return xaGtypChkApplyHardLoop(
+			alTail(ets),
+			tk,
+			state,
+			xaGtypChkArgPairs("apply", []any{alHead(ets)}, []any{tk}, state, dyn),
+		)
+	}
+}
+
+// Worker of `xa-gtyp-chk-apply-each-claim` for a non-claiming parameter type `tk`: unifies it with each of `ets` in
+// turn (an unknown one binds its open variables to `any`, `xa-gtyp-absorb-unk-deep`). A type that does not fit, a
+// mismatch `apply` leaves to the callee's runtime guards, drops the bindings made since `dyn0` and binds the open
+// variables of `tk` to `any` instead, so no single element type stands for values of another type.
+func xaGtypApplySoftLoop(ets any, tk any, dyn0 any, dyn any) any {
+	if (ets == nil) {
+		return dyn
+	} else {
+		ur := xaGtypCompatOne(alHead(ets), tk, dyn)
+		if alTruthy(alHead(ur)) {
+			return xaGtypApplySoftLoop(alTail(ets), tk, dyn0, alTail(ur))
+		} else {
+			return alCons(xaGtypAbsorbUnkDeep(tk, alHead(dyn0)), alTail(dyn))
+		}
+	}
+}
+
 // Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
 // `pmap`, `pfold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
 // `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
-// effectful callback extracted from a container still demands its capability instead of escaping unchecked.
+// effectful callback extracted from a container still demands its capability instead of escaping unchecked;
+// its arguments meet the parameters they fill first (`xa-gtyp-chk-apply-claims`).
 func xaGtypEvalHoBi(hn any, argc any, args_orig any, arg_vals any, env any, state any, dyn any) any {
 	if (alEqual(hn, "funcall") && pairp(arg_vals)) {
 		_sl0 := func() any { if pairp(args_orig) { return xaGtypChkStrictLamArgs([]any{alHead(args_orig)}, nil, state, dyn) }; return true }()
@@ -39229,7 +40281,15 @@ func xaGtypEvalHoBi(hn any, argc any, args_orig any, arg_vals any, env any, stat
 		}())) {
 		ft := xaGtypDeref(alHead(arg_vals), alHead(dyn))
 		_sl0 := func() any { if pairp(args_orig) { return xaGtypChkStrictLamArgs([]any{alHead(args_orig)}, nil, state, dyn) }; return true }()
-		return xaGtypCallFnType("apply", ft, nth(1, ft), nil, env, state, dyn)
+		dyn1 := xaGtypChkApplyClaims(
+			alTail(arg_vals),
+			func() any { if pairp(args_orig) { return alTail(args_orig) }; return nil }(),
+			nth(1, ft),
+			env,
+			state,
+			dyn,
+		)
+		return xaGtypCallFnType("apply", ft, nth(1, ft), nil, env, state, dyn1)
 	} else if ((alEqual(hn, "pmap-vec") || alEqual(hn, "pmap")) && alEqual(argc, 2)) {
 		ctor := func() any { if alEqual(hn, "pmap-vec") { return "vec" }; return "list" }()
 		gid := alTail(dyn)
@@ -39263,6 +40323,8 @@ func xaGtypEvalHoBi(hn any, argc any, args_orig any, arg_vals any, env any, stat
 				return xaGtypChkArgPairs(hn, []any{"i64"}, []any{ua}, state, dyn0)
 			} else if (alEqual(txs, "f64-vec") || alEqual(txs, "f32-vec")) {
 				return xaGtypChkArgPairs(hn, []any{"f64"}, []any{ua}, state, dyn0)
+			} else if ((txs == nil) || (pairp(txs) && alEqual(alHead(txs), "uv"))) {
+				return alCons(xaGtypAbsorbUnkDeep(ua, alHead(dyn0)), alTail(dyn0))
 			} else {
 				return dyn0
 			}
@@ -39316,10 +40378,14 @@ func xaGtypEvalHoBi(hn any, argc any, args_orig any, arg_vals any, env any, stat
 				return dyn3
 			}
 		}()
-		if ((tinit == nil) || alEqual(tinit, "__err__")) {
+		if alEqual(tinit, "__err__") {
 			return alCons(tret, dyn4)
-		} else if ((tret == nil) || alEqual(tret, "__err__")) {
+		} else if alEqual(tret, "__err__") {
 			return alCons(tinit, dyn4)
+		} else if (tinit == nil) {
+			return alCons(func() any { if alTruthy(xaGtypEffClaimP([]any{tret}, alHead(dyn4), 0)) { return nil }; return tret }(), dyn4)
+		} else if (tret == nil) {
+			return alCons(func() any { if alTruthy(xaGtypEffClaimP([]any{tinit}, alHead(dyn4), 0)) { return nil }; return tinit }(), dyn4)
 		} else {
 			ur := xaGtypUnifyOne(tinit, tret, dyn4)
 			if alTruthy(alHead(ur)) {
@@ -39946,6 +41012,7 @@ func xaGtypApplyCallVal(hn any, args_orig any, arg_vals0 any, env any, state any
 		} else if (alTruthy(ghit) || alTruthy(xaSbHasP(hn, funs))) {
 			fhit := xaSbGetVal(hn, ft2)
 			grhit := xaSbGetVal(hn, grtbl)
+			_ph := xaGtypChkPureHoArgs(hn, arg_vals, state, dyn)
 			if (ghit == nil) {
 				ptypes := func() any { if (fhit == nil) { return nil }; return xaGtypNormList(alHead(fhit), nil) }()
 				_sl := xaGtypChkStrictLamArgs(args_orig, ptypes, state, dyn)
@@ -39988,7 +41055,8 @@ func xaGtypApplyCallVal(hn any, args_orig any, arg_vals0 any, env any, state any
 					la := xaGtypLitArgs(args_orig, arg_vals, iptypes, env, state, dyn1, nil)
 					dyn2a := xaGtypChkArgPairs(hn, alHead(la), iptypes, state, alTail(la))
 					_sl := xaGtypChkStrictLamArgs(args_orig, iptypes, state, dyn2a)
-					dyn2 := xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, iptypes, env, state, dyn2a)
+					dyn2b := xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, iptypes, env, state, dyn2a)
+					dyn2 := xaGtypEffTpNoteRef(hn, xaGtypTmapNames(tmap1), tmap1, state, dyn2b)
 					emap := func() any {
 						if (fneff == nil) {
 							return nil
@@ -41975,7 +43043,8 @@ func xaGtypChkDefuns(names any, funs any, ft2 any, st0 any, hasGen any, msets an
 			mset := alGet(msets, fn)
 			env0 := xaGtypEnvBindParams(params, ptypes, alCons(nil, nil))
 			state := xaGtypMakeState(fn, funs, ft2, st0, mset, grtbl, nil, sktmap, wlim)
-			dyn := xaGtypChkLoop(xaGtypChkPushSeq(body, env0, ret, nil), state, xaGtypInitDyn(st0, wlim, w))
+			dyn0 := xaGtypChkLoop(xaGtypChkPushSeq(body, env0, ret, nil), state, xaGtypInitDyn(st0, wlim, w))
+			dyn := xaGtypEffTpDrain(state, dyn0)
 			return xaGtypChkDefuns(
 				alTail(names),
 				funs,
@@ -42004,10 +43073,14 @@ func xaGtypIndexRaws(keys any, st0 any, acc any) any {
 }
 
 // Runs postorder return inference and bottom-flag discovery before checking each definition.
-// The sandbox keeps the original order of every charged inference, probe, and body check.
+// The sandbox keeps the original order of every charged inference, probe, and body check. A module with generics
+// also records its mutation sets (for generic re-checks) and its nominal effect-claim table in `st0`.
 func xaGtypCheckModLim(names any, funs any, tops any, ft2 any, st0 any, msets any, wlim any) any {
 	hasGen := xaSbHasP(" ?has_gen", st0)
-	st0_2 := func() any { if alTruthy(hasGen) { return alPut(st0, " ?gfn-index", xaGtypIndexRaws(mapKeys(st0), st0, nil)) }; return st0 }()
+	keys := func() any { if ((st0 == nil) || (hasGen == nil)) { return nil }; return mapKeys(st0) }()
+	st0g := func() any { if alTruthy(hasGen) { return alPut(st0, " ?gfn-index", xaGtypIndexRaws(keys, st0, nil)) }; return st0 }()
+	st0m := func() any { if alTruthy(hasGen) { return alPut(st0g, " ?gtyp-msets", msets) }; return st0g }()
+	st0_2 := func() any { if alTruthy(hasGen) { return xaGtypWithClaimNoms(keys, st0m) }; return st0m }()
 	eligible := xaGtypInferNames(names, funs, st0_2, hasGen, nil)
 	c1 := func() any { if alTruthy(hasGen) { return xaGtypFlagCands(names, funs, st0_2, nil, true, nil) }; return nil }()
 	f1 := func() any { if (c1 == nil) { return alCons(nil, 1) }; return xaGtypFlagsFix(c1, funs, ft2, st0_2, msets, xaGtypFlagsSeed(c1, nil), 0, wlim, 1) }()
@@ -42018,11 +43091,13 @@ func xaGtypCheckModLim(names any, funs any, tops any, ft2 any, st0 any, msets an
 		return true
 	} else {
 		tmset := xaTypScanMsetLoop(tops, nil)
-		_dyn := xaGtypChkLoop(
+		tstate := xaGtypMakeState("<top>", funs, ft2, st0_2, tmset, gr3, nil, nil, wlim)
+		tdyn := xaGtypChkLoop(
 			xaGtypChkPushSeq(tops, alCons(nil, nil), nil, nil),
-			xaGtypMakeState("<top>", funs, ft2, st0_2, tmset, gr3, nil, nil, wlim),
+			tstate,
 			xaGtypInitDyn(st0_2, wlim, w3),
 		)
+		_dr := xaGtypEffTpDrain(tstate, tdyn)
 		return true
 	}
 }
@@ -62896,6 +63971,22 @@ func xaFncapMarkAllCloOk(names any, info any, globs any, acc any) any {
 	}
 }
 
+// Records `" ?xsafe <fn>" -> pidxs` in `globs` for every verified pure higher-order candidate in `safe-info` (its
+// dynamically called parameter indices), so `xa-gtyp-chk-pure-ho-args` checks each argument passed there against the
+// types the checker inferred, including the parameters of an unannotated lambda, which this pass cannot see.
+func xaFncapMarkSafe(names any, safeInfo any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		ce := xaSbGetVal(alHead(names), safeInfo)
+		return xaFncapMarkSafe(
+			alTail(names),
+			safeInfo,
+			func() any { if (pairp(ce) && pairp(alTail(ce))) { return xaSbPut(alCat(" ?xsafe ", stringDowncase(alHead(names))), alTail(ce), acc) }; return acc }(),
+		)
+	}
+}
+
 // Top-level per-function capability verifier enforcing pure-by-default, effect-annotated/polymorphic function
 // bounds, `!dyn` isolation, worker purity, and `.xao2` ` ?xf`/` ?xe`/` ?xi` metadata.
 func xaCheckFnCapsMod(mod any, checkModP any) any {
@@ -62982,10 +64073,11 @@ func xaCheckFnCapsMod(mod any, checkModP any) any {
 		globs0,
 		xaFncapMarkAllCloOk(names, info1, globs0, globs1),
 	)
+	globs1c := func() any { if (safeInfo == nil) { return globs1b }; return xaFncapMarkSafe(mapKeys(safeInfo), safeInfo, globs1b) }()
 	globs2 := xaSbPut(
 		" ?xi ",
 		func() any { if alTruthy(hasPi) { return 1 }; return 0 }(),
-		xaSbPut(" ?xe ", func() any { if alTruthy(hasEe) { return 1 }; return 0 }(), globs1b),
+		xaSbPut(" ?xe ", func() any { if alTruthy(hasEe) { return 1 }; return 0 }(), globs1c),
 	)
 	mod1 := xaCmodWithV(mod, alPut(alTail(alTail(alTail(mod))), 2, globs2))
 	hasRealU := (!(alEqual((hasu & 1), 0)))

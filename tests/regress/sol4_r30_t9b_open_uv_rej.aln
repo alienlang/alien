@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k
+;; An `any` (or bare `list`) argument meeting `(list A)` binds `A` to `any`, so a later argument cannot bind it to
+;; `(Router !pure)` and retype the unknown elements as pure routers.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def (pick A) ((xs (list A)) (d A)) -> A (car xs))
+
+(def launder ((x any) (y list)) -> i64 (+ (pure-call (pick x (make-Router inc)) 1) (pure-call (pick y (make-Router inc)) 2)))
+
+(def main () -> i64 !io (launder (list (make-Router io-fn)) (list (make-Router io-fn))))
