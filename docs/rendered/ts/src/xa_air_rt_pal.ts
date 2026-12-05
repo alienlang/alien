@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 17 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 18 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2371,6 +2371,50 @@ export function xaAirRtPalSyncNetRoutines(): unknown {
             [sym("ret")]
           ]
         ],
+        [
+          sym("android"),
+          [
+            sym("let*"),
+            [
+              [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("pkt")]],
+              [sym("op"), sym("ptr"), [sym("i64->ptr"), sym("out_buf")]],
+              [sym("entry_fn"), sym("i64"), [sym("load"), sym("i64"), sym("pp"), 0n]],
+              [sym("arg"), sym("i64"), [sym("load"), sym("i64"), sym("pp"), 8n]],
+              [sym("tc"), sym("i64"), [sym("load"), sym("i64"), sym("pp"), 16n]]
+            ],
+            [sym("call-ext-raw-void"), "free", 0n, sym("pkt")],
+            [sym("store"), sym("i64"), sym("op"), 0n, sym("entry_fn")],
+            [sym("store"), sym("i64"), sym("op"), 8n, sym("arg")],
+            [sym("store"), sym("i64"), sym("op"), 16n, sym("tc")],
+            [sym("store"), sym("i64"), sym("op"), 24n, 0n],
+            [
+              sym("let"),
+              [[sym("slim"), sym("i64"), [sym("call"), "rt_pal_stack_limit_raw"]]],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 504n]], 0n, sym("slim")]
+            ],
+            [
+              sym("if"),
+              [
+                sym("=="),
+                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0n],
+                1n
+              ],
+              [
+                sym("let"),
+                [
+                  [
+                    sym("key"),
+                    sym("i64"),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_tc_key"]], 0n]
+                  ]
+                ],
+                [sym("call-ext-raw-void"), "pthread_setspecific", 0n, sym("key"), sym("tc")],
+                [sym("store"), sym("i64"), sym("op"), 24n, 1n]
+              ]
+            ],
+            [sym("ret")]
+          ]
+        ],
         [sym("portable"), [sym("ret")]]
       ]
     ],
@@ -2402,6 +2446,25 @@ export function xaAirRtPalSyncNetRoutines(): unknown {
           ],
           [sym("ret")]
         ],
+        [
+          sym("android"),
+          [
+            sym("if"),
+            [sym("!="), sym("tls_bound"), 0n],
+            [
+              sym("let"),
+              [
+                [
+                  sym("key"),
+                  sym("i64"),
+                  [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_tc_key"]], 0n]
+                ]
+              ],
+              [sym("call-ext-raw-void"), "pthread_setspecific", 0n, sym("key"), 0n]
+            ]
+          ],
+          [sym("ret")]
+        ],
         [sym("portable"), [sym("ret")]]
       ]
     ],
@@ -2415,6 +2478,7 @@ export function xaAirRtPalSyncNetRoutines(): unknown {
       [
         sym("impl"),
         [sym("apple"), [sym("call-ext-raw-void"), "abort", 0n], [sym("ret"), 0n]],
+        [sym("android"), [sym("call-ext-raw-void"), "abort", 0n], [sym("ret"), 0n]],
         [sym("portable"), [sym("ret"), 0n]]
       ]
     ],
@@ -2471,6 +2535,97 @@ export function xaAirRtPalSyncNetRoutines(): unknown {
                 ]
               ],
               [sym("call-ext-raw-void"), "pthread_attr_setdetachstate", 0n, sym("attr_i"), 2n],
+              [
+                sym("let"),
+                [
+                  [
+                    sym("rc2"),
+                    sym("i64"),
+                    [sym("call-ext-raw"), "pthread_attr_setstacksize", 0n, sym("attr_i"), 8388608n]
+                  ]
+                ],
+                [
+                  sym("if"),
+                  [sym("!="), sym("rc2"), 0n],
+                  [
+                    sym("progn"),
+                    [sym("call-ext-raw-void"), "pthread_attr_destroy", 0n, sym("attr_i")],
+                    [sym("call-ext-raw-void"), "free", 0n, sym("pkt")],
+                    [sym("ret"), [sym("-"), 0n, [sym("call"), "rt_pal_map_os_errno", sym("rc2")]]]
+                  ]
+                ],
+                [
+                  sym("let"),
+                  [
+                    [
+                      sym("rc3"),
+                      sym("i64"),
+                      [
+                        sym("call-ext-raw"),
+                        "pthread_create",
+                        0n,
+                        sym("out_tid"),
+                        sym("attr_i"),
+                        [sym("sym-addr"), "rt_pal_pthread_trampoline"],
+                        sym("pkt")
+                      ]
+                    ]
+                  ],
+                  [sym("call-ext-raw-void"), "pthread_attr_destroy", 0n, sym("attr_i")],
+                  [
+                    sym("if"),
+                    [sym("!="), sym("rc3"), 0n],
+                    [
+                      sym("progn"),
+                      [sym("call-ext-raw-void"), "free", 0n, sym("pkt")],
+                      [sym("ret"), [sym("-"), 0n, [sym("call"), "rt_pal_map_os_errno", sym("rc3")]]]
+                    ]
+                  ],
+                  [sym("ret"), 0n]
+                ]
+              ]
+            ]
+          ]
+        ],
+        [
+          sym("android"),
+          [
+            sym("if"),
+            [
+              sym("or"),
+              [sym("=="), sym("entry_fn"), [sym("sym-addr"), "rt_pal_pthread_trampoline_prep"]],
+              [sym("=="), sym("entry_fn"), [sym("sym-addr"), "rt_pal_pthread_trampoline_fini"]]
+            ],
+            [sym("ret"), -22n]
+          ],
+          [
+            sym("let"),
+            [[sym("pkt"), sym("i64"), [sym("call-ext-raw"), "malloc", 0n, 32n]]],
+            [sym("if"), [sym("=="), sym("pkt"), 0n], [sym("ret"), -12n]],
+            [
+              sym("let"),
+              [[sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("pkt")]]],
+              [sym("store"), sym("i64"), sym("pp"), 0n, sym("entry_fn")],
+              [sym("store"), sym("i64"), sym("pp"), 8n, sym("arg")],
+              [sym("store"), sym("i64"), sym("pp"), 16n, sym("tc")],
+              [sym("store"), sym("i64"), sym("pp"), 24n, 0n]
+            ],
+            [
+              sym("let*"),
+              [
+                [sym("attr_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 64n]]],
+                [sym("rc1"), sym("i64"), [sym("call-ext-raw"), "pthread_attr_init", 0n, sym("attr_i")]]
+              ],
+              [
+                sym("if"),
+                [sym("!="), sym("rc1"), 0n],
+                [
+                  sym("progn"),
+                  [sym("call-ext-raw-void"), "free", 0n, sym("pkt")],
+                  [sym("ret"), [sym("-"), 0n, [sym("call"), "rt_pal_map_os_errno", sym("rc1")]]]
+                ]
+              ],
+              [sym("call-ext-raw-void"), "pthread_attr_setdetachstate", 0n, sym("attr_i"), 1n],
               [
                 sym("let"),
                 [
@@ -9571,7 +9726,8 @@ export function xaAirRtPalLibRoutines(): unknown {
  * packet) as AArch64 ASM IR: saves x19..x30, unpacks the packet through rt_pal_pthread_trampoline_prep, sets
  * x28 = tc, x27 = [tc+16] (hp), x26 = [tc+24] (hl), x19..x22 = nil and a hard-terminated counted frame
  * ([x29] = 0, [x29-8] = 0 slots), calls entry(arg), publishes [tc+192] = 1 (store-release; the reaper may
- * free the TC only after this), clears the --lib TLS binding and returns NULL. Appended to Apple objects only.
+ * free the TC only after this), clears the --lib TLS binding and returns NULL. Appended to Apple and Android objects
+ * only (never writes TPIDR_EL0, so Bionic's thread pointer stays intact).
  */
 export function xaAirRtPalA64PthreadTrampIr(): unknown {
   return [
@@ -9619,8 +9775,59 @@ export function xaAirRtPalA64PthreadTrampIr(): unknown {
 }
 
 /**
+ * Return the x86-64 Android (tc-r15) machine-level pthread start routine rt_pal_pthread_trampoline (SysV C ABI, rdi =
+ * start packet) as x86-64 IR: saves rbx/rbp/r12..r15, unpacks the packet through rt_pal_pthread_trampoline_prep,
+ * sets r15 = tc ([tc] = tc), r12 = [tc+16] (hp), r13 = [tc+24] (hl), rbx/r14 = nil and a terminated counted frame
+ * ([rbp] = 0, [rbp-8] = 0 slots), calls entry(arg), publishes [tc+192] = 1 (a plain x86-64 store is a release
+ * store; the reaper may free the TC only after this), clears the --lib TLS binding, restores the callee-saved
+ * registers and returns NULL. Never touches %gs, FSGSBASE or arch_prctl (Bionic owns the thread's TLS).
+ */
+export function xaAirRtPalX64PthreadTrampIr(): unknown {
+  return [
+    [0n, "rt_pal_pthread_trampoline"],
+    [18n, 3n],
+    [18n, 5n],
+    [18n, 12n],
+    [18n, 13n],
+    [18n, 14n],
+    [18n, 15n],
+    [12n, 4n, 40n],
+    [1n, 6n, 4n],
+    [9n, "rt_pal_pthread_trampoline_prep"],
+    [2n, 15n, 4n, 16n],
+    [3n, 15n, 0n, 15n],
+    [2n, 12n, 15n, 16n],
+    [2n, 13n, 15n, 24n],
+    [4n, 3n, 7n],
+    [4n, 14n, 7n],
+    [2n, 0n, 4n, 0n],
+    [2n, 7n, 4n, 8n],
+    [20n, 0n],
+    [1n, 5n, 4n],
+    [20n, 0n],
+    [59n, 0n],
+    [11n, 4n, 16n],
+    [2n, 10n, 4n, 16n],
+    [4n, 11n, 1n],
+    [3n, 10n, 192n, 11n],
+    [2n, 7n, 4n, 24n],
+    [9n, "rt_pal_pthread_trampoline_fini"],
+    [11n, 4n, 40n],
+    [19n, 15n],
+    [19n, 14n],
+    [19n, 13n],
+    [19n, 12n],
+    [19n, 5n],
+    [19n, 3n],
+    [163n, 0n, 0n],
+    [21n]
+  ];
+}
+
+/**
  * Drop the fail-closed AIR rt_pal_pthread_trampoline from a lowered runtime function list, for object writers
- * that append the machine-level trampoline (xa-air-rt-pal-a64-pthread-tramp-ir) under the same label.
+ * that append the machine-level trampoline (xa-air-rt-pal-a64-pthread-tramp-ir, xa-air-rt-pal-x64-pthread-tramp-ir)
+ * under the same label.
  */
 export function xaAirRtPalDropFallbackTramp(fns: unknown, acc: unknown): unknown {
   if ((fns === null)) {

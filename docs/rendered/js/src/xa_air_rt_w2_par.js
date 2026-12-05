@@ -1937,6 +1937,41 @@ function xaAirRtW2pLockCodecRoutines() {
                     ]
                   ],
                   [
+                    sym("android"),
+                    [
+                      sym("if"),
+                      [
+                        sym("!="),
+                        [
+                          sym("load-acq"),
+                          sym("i64"),
+                          [sym("i64->ptr"), [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 16n], 192n]],
+                          0n
+                        ],
+                        0n
+                      ],
+                      [
+                        sym("let"),
+                        [
+                          [sym("sb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n]],
+                          [sym("ssz"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8n]],
+                          [sym("tc"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 16n]]
+                        ],
+                        [
+                          sym("if"),
+                          [sym("and"), [sym("!="), sym("sb"), 0n], [sym(">"), sym("ssz"), 0n]],
+                          [sym("sys-void"), sym("munmap"), sym("sb"), sym("ssz")]
+                        ],
+                        [sym("if"), [sym("!="), sym("tc"), 0n], [sym("sys-void"), sym("munmap"), sym("tc"), 131072n]]
+                      ],
+                      [
+                        sym("progn"),
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 32n, sym("keep")],
+                        [sym("set!"), sym("keep"), sym("cur")]
+                      ]
+                    ]
+                  ],
+                  [
                     sym("portable"),
                     [
                       sym("if"),
@@ -14180,6 +14215,76 @@ function xaAirRtW2pPoolRoutines() {
                   ]
                 ],
                 [
+                  sym("android"),
+                  [
+                    sym("let*"),
+                    [
+                      [sym("dp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("descs"), [sym("*"), sym("i"), 40n]]]],
+                      [sym("blk"), sym("i64"), [sym("load"), sym("i64"), sym("dp"), 0n]],
+                      [sym("tc"), sym("i64"), [sym("+"), sym("blk"), 2097152n]],
+                      [
+                        sym("tid"),
+                        sym("i64"),
+                        [
+                          sym("call"),
+                          "rt_pal_thread_spawn_tc",
+                          [sym("sym-addr"), "rt_pool_worker_entry"],
+                          0n,
+                          sym("tc"),
+                          [sym("ptr->i64"), [sym("alloca"), 8n]]
+                        ]
+                      ]
+                    ],
+                    [
+                      sym("if"),
+                      [sym("<"), sym("tid"), 0n],
+                      [
+                        sym("let"),
+                        [[sym("k"), sym("i64"), sym("i")]],
+                        [
+                          sym("while"),
+                          [sym("<"), sym("k"), sym("nw")],
+                          [
+                            sym("let*"),
+                            [
+                              [sym("dp2"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("descs"), [sym("*"), sym("k"), 40n]]]],
+                              [sym("kb"), sym("i64"), [sym("load"), sym("i64"), sym("dp2"), 0n]],
+                              [sym("kn"), sym("i64"), [sym("load"), sym("i64"), sym("dp2"), 8n]],
+                              [sym("kw"), sym("i64"), [sym("load"), sym("i64"), sym("dp2"), 16n]],
+                              [sym("ko"), sym("i64"), [sym("load"), sym("i64"), sym("dp2"), 24n]],
+                              [sym("ke"), sym("i64"), [sym("load"), sym("i64"), sym("dp2"), 32n]]
+                            ],
+                            [
+                              sym("if"),
+                              [sym("and"), [sym("!="), sym("ko"), 0n], [sym("u>"), sym("ke"), sym("ko")]],
+                              [sym("sys-void"), sym("munmap"), sym("ko"), [sym("-"), sym("ke"), sym("ko")]]
+                            ],
+                            [sym("sys-void"), sym("munmap"), sym("kn"), sym("kw")],
+                            [sym("sys-void"), sym("munmap"), sym("kb"), 2228224n]
+                          ],
+                          [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]
+                        ],
+                        [
+                          sym("store-rel"),
+                          sym("i64"),
+                          [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_nworkers"]],
+                          0n,
+                          sym("i")
+                        ],
+                        [
+                          sym("store-rel"),
+                          sym("i64"),
+                          [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_inited"]],
+                          0n,
+                          [sym("or"), 1n, [sym("shl"), sym("i"), 8n]]
+                        ],
+                        [sym("call-void"), "rt_spin_unlock", sym("plk")],
+                        [sym("ret")]
+                      ]
+                    ]
+                  ]
+                ],
+                [
                   sym("portable"),
                   [
                     sym("let*"),
@@ -14224,48 +14329,6 @@ function xaAirRtW2pPoolRoutines() {
                           ]
                         ]
                       ]
-                    ],
-                    [
-                      sym("impl"),
-                      [
-                        sym("android"),
-                        [
-                          sym("if"),
-                          [sym("and"), [sym("=="), sym("tid"), -38n], [sym("=="), sym("i"), 0n]],
-                          [
-                            sym("let"),
-                            [[sym("k"), sym("i64"), 0n]],
-                            [
-                              sym("while"),
-                              [sym("<"), sym("k"), sym("nw")],
-                              [
-                                sym("let*"),
-                                [
-                                  [sym("dp2"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("descs"), [sym("*"), sym("k"), 40n]]]],
-                                  [sym("kb"), sym("i64"), [sym("load"), sym("i64"), sym("dp2"), 0n]],
-                                  [sym("kn"), sym("i64"), [sym("load"), sym("i64"), sym("dp2"), 8n]],
-                                  [sym("kw"), sym("i64"), [sym("load"), sym("i64"), sym("dp2"), 16n]],
-                                  [sym("ko"), sym("i64"), [sym("load"), sym("i64"), sym("dp2"), 24n]],
-                                  [sym("ke"), sym("i64"), [sym("load"), sym("i64"), sym("dp2"), 32n]]
-                                ],
-                                [
-                                  sym("if"),
-                                  [sym("and"), [sym("!="), sym("ko"), 0n], [sym("u>"), sym("ke"), sym("ko")]],
-                                  [sym("sys-void"), sym("munmap"), sym("ko"), [sym("-"), sym("ke"), sym("ko")]]
-                                ],
-                                [sym("sys-void"), sym("munmap"), sym("kn"), sym("kw")],
-                                [sym("sys-void"), sym("munmap"), sym("kb"), 2228224n]
-                              ],
-                              [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]
-                            ],
-                            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_nworkers"]], 0n, 0n],
-                            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_inited"]], 0n, 1n],
-                            [sym("call-void"), "rt_spin_unlock", sym("plk")],
-                            [sym("ret")]
-                          ]
-                        ]
-                      ],
-                      [sym("portable")]
                     ],
                     [
                       sym("if"),

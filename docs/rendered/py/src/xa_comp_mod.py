@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1009 fns, 0 structs | 112 effectful]
+# [Alien pure view (python) | 1010 fns, 0 structs | 112 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -17665,12 +17665,21 @@ def xa_obj_a64_has_fn_p(fns, nm):
     else:
         return xa_obj_a64_has_fn_p(tail(fns), nm)
 
-# Apple objects: replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the machine-level trampoline
-# (x28/x27/x26 setup, terminated frame chain, [tc+192] release store). Returns (rt-fns . extra-tramp-ir); objects that
-# never start a thread keep their runtime list and get no extra IR.
-def xa_obj_a64_apple_pthread_swap(apple_p, fns):
-    if (al_truthy(apple_p) and al_truthy(xa_obj_a64_has_fn_p(fns, "rt_pal_pthread_trampoline"))):
+# Apple and Android objects (pthread-p): replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the
+# machine-level trampoline (x28/x27/x26 setup, terminated frame chain, [tc+192] release store, zero TPIDR_EL0 writes).
+# Returns (rt-fns . extra-tramp-ir); objects that never start a thread keep their runtime list and get no extra IR.
+def xa_obj_a64_apple_pthread_swap(pthread_p, fns):
+    if (al_truthy(pthread_p) and al_truthy(xa_obj_a64_has_fn_p(fns, "rt_pal_pthread_trampoline"))):
         return cons(xa_air_rt_pal_drop_fallback_tramp(fns, None), xa_air_rt_pal_a64_pthread_tramp_ir())
+    else:
+        return cons(fns, None)
+
+# x86-64 Android (tc-r15) objects: replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the
+# machine-level tc-r15 trampoline (r15/r12/r13 setup, terminated frame, [tc+192] store, zero %gs/arch_prctl).
+# Returns (rt-fns . extra-tramp-ir); other x86-64 objects keep their runtime list unchanged and get no extra IR.
+def xa_obj_x64_android_pthread_swap(android_p, fns):
+    if (al_truthy(android_p) and al_truthy(xa_obj_a64_has_fn_p(fns, "rt_pal_pthread_trampoline"))):
+        return cons(xa_air_rt_pal_drop_fallback_tramp(fns, None), xa_air_rt_pal_x64_pthread_tramp_ir())
     else:
         return cons(fns, None)
 
@@ -17809,7 +17818,8 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     ur = xa_obj_x64_compile_fns_td(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, tgt_desc, None)
     cmod2 = head(ur)
     u_irs = tail(ur)
-    rr = xa_obj_x64_compile_fns_td(xa_air_mod_funcs(rt_mod), rt_lbl_map, rt_dm, cmod2, ra_tgt, tgt_desc, None)
+    pswap = xa_obj_x64_android_pthread_swap((xa_tgt_android_p(tgt_desc) if (not (tgt_desc is None)) else None), xa_air_mod_funcs(rt_mod))
+    rr = xa_obj_x64_compile_fns_td(head(pswap), rt_lbl_map, rt_dm, cmod2, ra_tgt, tgt_desc, None)
     cmod3 = head(rr)
     rt_irs = tail(rr)
     ipr = xa_obj_x64_init_program_ir_opts(cmod3, top_fn, tc_r15_p)
@@ -17819,7 +17829,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     t0 = xa_air_m4b_tramp_clo_ir_opts(None, tc_r15_p)
     t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, tc_r15_p, (lib_p if al_truthy(lib_p) else has_ffi))
     t2 = xa_air_m4b_tramp_par_sb_ir_opts(t1, tc_r15_p)
-    tramp_ir = reverse(xa_air_m4b_tramp_shani_ir(t2))
+    tramp_ir = xa_append_fast(reverse(xa_air_m4b_tramp_shani_ir(t2)), tail(pswap))
     exp_ir = xa_obj_x64_emit_tramps_td(exps, lib_pfx, tgt_desc, fn_lbl_map, None)
     cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), tgt_desc, fn_lbl_map)
     sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
@@ -17911,7 +17921,7 @@ def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     ur = xa_obj_a64_compile_fns(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, None)
     cmod2 = head(ur)
     u_irs = tail(ur)
-    pswap = xa_obj_a64_apple_pthread_swap(apple_p, xa_air_mod_funcs(rt_mod))
+    pswap = xa_obj_a64_apple_pthread_swap((apple_p if al_truthy(apple_p) else xa_tgt_android_p(tgt_desc)), xa_air_mod_funcs(rt_mod))
     rr = xa_obj_a64_compile_fns(head(pswap), rt_lbl_map, rt_dm, cmod2, ra_tgt, None)
     cmod3 = head(rr)
     rt_irs = tail(rr)
