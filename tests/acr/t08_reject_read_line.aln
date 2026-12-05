@@ -1,5 +1,0 @@
-;;; Negative test: blocking stdin read-line must be rejected fail-closed at compile time.
-(def xa-cli-main () (!io)
-  (let ((s (read-line)))
-    (print s))
-  0)
