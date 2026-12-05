@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C module traits: an impl written inside a module is lowered before macro expansion, so its body still
+;; expands user macros, `match` on the module's own ADT, and calls to the module's private helpers.
+(defmacro twice (e) (list '+ e e))
+(module m
+  (export Ord Col Red Blue cmp rank)
+  (data Col (Red) (Blue))
+  (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+  (def- rank-of ((c Col)) -> i64 (match c ((Red) 1) ((Blue) 2)))
+  (impl (Ord Col) (def cmp ((x Col) (y Col)) -> i64 (twice (- (rank-of x) (rank-of y)))))
+  (def rank ((c Col)) -> i64 (rank-of c)))
+(import m)
+(def main () -> (list i64) (list (cmp (Red) (Blue)) (rank (Blue))))
