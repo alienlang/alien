@@ -3501,7 +3501,19 @@ xa_acr_rt_core_routines() ->
                     [
                         'let',
                         [[sh, i64, ['+', shs, [shl, wid, 7]]]],
-                        [ret, ['if', ['>', ['load-acq', i64, ['i64->ptr', sh], 32], 0], 1, 0]]
+                        [
+                            ret,
+                            [
+                                'if',
+                                [
+                                    'or',
+                                    ['>', ['load-acq', i64, ['i64->ptr', sh], 32], 0],
+                                    ['!=', ['load-acq', i64, ['i64->ptr', sh], 48], 0]
+                                ],
+                                1,
+                                0
+                            ]
+                        ]
                     ]
                 ]
             ]
