@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 455 fns, 0 structs | 28 effectful]
+// [Alien pure view (go) | 469 fns, 0 structs | 35 effectful]
 // effects: sys-exec=24, pmap=2
 package alien
 
@@ -251,12 +251,14 @@ func xafWsP(cc int64) bool {
 
 // Identify delimiter bytes that terminate plain atoms in the Alien reader grammar.
 func xafDelimP(cc int64) bool {
-	return alOr(
-		xafWsP(cc),
-		func() any {
-			return ((cc == 40) || (cc == 41) || (cc == 59) || (cc == 34) || (cc == 39) || (cc == 44) || (cc == 96))
-		},
-	)
+	return (alTruthy(xafWsP(cc)) ||
+		(cc == 40) ||
+		(cc == 41) ||
+		(cc == 59) ||
+		(cc == 34) ||
+		(cc == 39) ||
+		(cc == 44) ||
+		(cc == 96))
 }
 
 // Tail-recursive accumulator measuring list length without stack growth.
@@ -967,6 +969,8 @@ func xafThreadBadHeadP(hn any) any {
 		alEqual(hn, "defstruct") ||
 		alEqual(hn, "data") ||
 		alEqual(hn, "module") ||
+		alEqual(hn, "trait") ||
+		alEqual(hn, "impl") ||
 		alEqual(hn, "import") ||
 		alEqual(hn, "export") ||
 		alEqual(hn, "extern-c") ||
@@ -1481,8 +1485,24 @@ func xafCollectEvarsItems(items any, acc any) any {
 		} else {
 			xs := alAt(nd, 1)
 			hn := xafSymLow(xafItemNode(alHead(xs)))
-			if ((alEqual(hn, "module") || alTruthy(xafTraitImplHeadP(hn))) && pairp(alTail(xs))) {
+			if (alEqual(hn, "module") && pairp(alTail(xs))) {
 				return xafCollectEvarsItems(alTail(items), xafCollectEvarsItems(alTail(alTail(xs)), acc))
+			} else if (alTruthy(xafTraitImplHeadP(hn)) && pairp(alTail(xs))) {
+				hdr, members := xafSplitTraitImplHdr(hn, alTail(xs))
+				h0 := xafItemNode(alHead(hdr))
+				acc1 := func() any {
+					if (alEqual(hn, "trait") && alEq(alAt(h0, 0), alSym("list")) && pairp(alAt(h0, 1))) {
+						return xafCollectHdrEvars(alTail(alAt(h0, 1)), acc)
+					} else if (alEqual(hn, "impl") &&
+						pairp(alTail(hdr)) &&
+						alEq(alAt(h0, 0), alSym("list")) &&
+						pairp(alAt(h0, 1))) {
+						return xafCollectHdrEvars(alAt(h0, 1), acc)
+					} else {
+						return acc
+					}
+				}()
+				return xafCollectEvarsItems(alTail(items), xafCollectEvarsItems(members, acc1))
 			} else if ((alEqual(hn, "type") ||
 					alEqual(hn, "struct") ||
 					alEqual(hn, "defstruct") ||
@@ -1959,6 +1979,8 @@ func xafIsBuiltinTypeNameP(s any) any {
 		alEqual(s, "i64") ||
 		alEqual(s, "int") ||
 		alEqual(s, "fixnum") ||
+		alEqual(s, "num") ||
+		alEqual(s, "number") ||
 		alEqual(s, "f64") ||
 		alEqual(s, "float") ||
 		alEqual(s, "bool") ||
@@ -2172,7 +2194,7 @@ func xafNodeHasBangTypeLoop(stk any, allTmaps any, hasExtImp any, evars any, see
 // local
 func xafItemsHaveUqOrImpLoop(items [][]any, stack [][][]any) bool {
 	if (items == nil) {
-		return alAnd(pairp(stack), func() any { return xafItemsHaveUqOrImpLoop(alHead(stack), alTail(stack)) })
+		return (pairp(stack) && alTruthy(xafItemsHaveUqOrImpLoop(alHead(stack), alTail(stack))))
 	} else {
 		nd := xafItemNode(alHead(items))
 		rest := alTail(items)
@@ -3342,6 +3364,8 @@ func xafIsCoreSymP(s any) any {
 																				alEqual(s, "pvec-push") ||
 																				alEqual(s, "i64") ||
 																				alEqual(s, "f64") ||
+																				alEqual(s, "num") ||
+																				alEqual(s, "number") ||
 																				alEqual(s, "bool") ||
 																				alEqual(s, "any") ||
 																				alEqual(s, "pvec") ||
@@ -3640,6 +3664,8 @@ func xafIsBuiltinTypeNodeP(nd any, tparams any) any {
 			alEqual(s, "int") ||
 			alEqual(s, "i64") ||
 			alEqual(s, "f64") ||
+			alEqual(s, "num") ||
+			alEqual(s, "number") ||
 			alEqual(s, "str") ||
 			alEqual(s, "string") ||
 			alEqual(s, "bool") ||
@@ -4588,6 +4614,123 @@ func xafT2AllParamsUsedP(params any, used any) any {
 	}
 }
 
+// Recognize a bare type-variable symbol valid in a parameterized `impl` constraint list
+// (plain non-builtin, non-keyword, non-`!`, unqualified identifier).
+// local
+func xafImplTyvarSymP(nd []any) bool {
+	return (alTruthy(xafIsSymNode(nd)) &&
+		alTruthy(func() any {
+			s := alAt(nd, 2)
+			return ((alLen(s) > 0) &&
+				(!(alAt(s, 0) == 58)) &&
+				(!(alAt(s, 0) == 33)) &&
+				(bytesFindByte(s, 0, 47) < 0) &&
+				(!alTruthy(xafIsBuiltinTypeNameP(s))))
+		}()))
+}
+
+// Recognize a trait name symbol inside a `(tyvar Trait ...)` constraint clause.
+// local
+func xafImplTraitSymP(nd []any) bool {
+	return (alTruthy(xafIsSymNode(nd)) &&
+		alTruthy(func() any {
+			s := alAt(nd, 2)
+			return ((alLen(s) > 0) && (!(alAt(s, 0) == 58)) && (!(alAt(s, 0) == 33)))
+		}()))
+}
+
+// Check whether one element of an `impl` constraint list is `(tyvar Trait ...)`, a bare tyvar, or an `!e` effect var.
+// local
+func xafImplConsElemP(it []any) bool {
+	nd := xafItemNode(it)
+	if (alEq(alAt(nd, 0), alSym("list")) && pairp(alAt(nd, 1))) {
+		xs := alAt(nd, 1)
+		return (alTruthy(xafImplTyvarSymP(xafItemNode(alHead(xs)))) &&
+			alTruthy(xafAllP(
+				alTail(xs),
+				func(tIt any) any {
+					return xafImplTraitSymP(xafItemNode(tIt))
+				},
+			)))
+	} else if alTruthy(xafImplTyvarSymP(nd)) {
+		return true
+	} else if alTruthy(xafIsSymNode(nd)) {
+		s := alAt(nd, 2)
+		return ((alLen(s) > 1) && (alAt(s, 0) == 33) && (!alTruthy(xafCapSymP(s))))
+	} else {
+		return nil
+	}
+}
+
+// Recognize the leading constraint list `((a Ord) ...)` (or single bare tyvar `(a)`) of a parameterized `impl`,
+// distinguishing it from concrete `(Trait Type ...)` headers even when the first body form is a macro call.
+// local
+func xafImplConsShapeP(nd []any) bool {
+	return (alEq(alAt(nd, 0), alSym("list")) &&
+		pairp(alAt(nd, 1)) &&
+		alTruthy(func() any {
+			xs := alAt(nd, 1)
+			x0 := xafItemNode(alHead(xs))
+			return alAnd(
+				(alEq(alAt(x0, 0), alSym("list")) || (alTail(xs) == nil)),
+				func() any {
+					return xafAllP(
+						xs,
+						func(it any) any {
+							return xafImplConsElemP(it)
+						},
+					)
+				},
+			)
+		}()))
+}
+
+// Split the arguments after `trait` or `impl` into `(values hdr-items member-items)`, keeping
+// `:super <arg>` on `trait` and a leading `<constraints> <trait-app>` pair on parameterized `impl` as header.
+// local
+func xafSplitTraitImplHdr(hn string, args [][]any) (any, any) {
+	if (args == nil) {
+		return nil, nil
+	} else {
+		a0 := alHead(args)
+		rest := alTail(args)
+		if (alEqual(hn, "trait") &&
+			pairp(rest) &&
+			alEqual(xafSymLow(xafItemNode(alHead(rest))), ":super") &&
+			pairp(alTail(rest))) {
+			return []any{a0, alHead(rest), alHead(alTail(rest))}, alTail(alTail(rest))
+		} else if (alEqual(hn, "impl") &&
+			pairp(rest) &&
+			alTruthy(xafImplConsShapeP(xafItemNode(a0))) &&
+			alTruthy(func() any {
+				a1Nd := xafItemNode(alHead(rest))
+				return alAnd(
+					alEq(alAt(a1Nd, 0), alSym("list")),
+					func() any {
+						return alAnd(
+							pairp(alAt(a1Nd, 1)),
+							func() any {
+								return alAnd(
+									pairp(alTail(alAt(a1Nd, 1))),
+									func() any {
+										return func() any {
+											h1 := xafSymLow(xafItemNode(alHead(alAt(a1Nd, 1))))
+											return ((!(h1 == nil)) && (!alTruthy(xafDefunHeadP(h1))))
+										}()
+									},
+								)
+							},
+						)
+					},
+				)
+			}())) {
+			return []any{a0, alHead(rest)}, alTail(rest)
+		} else {
+			return []any{a0}, rest
+		}
+	}
+}
+
 // Name bound by one `trait` or `impl` member: the head of a bodyless method declaration, or the
 // defined name of a `def`/`def-`/`defun`/`defun-local` member (plain or parameterized header).
 // local
@@ -4627,7 +4770,8 @@ func xafCollectTraitImplDefs(items any, acc any) any {
 			if (alEqual(hn, "module") && pairp(alTail(xs))) {
 				return xafCollectTraitImplDefs(alTail(items), xafCollectTraitImplDefs(alTail(alTail(xs)), acc))
 			} else if (alTruthy(xafTraitImplHeadP(hn)) && pairp(alTail(xs))) {
-				return xafCollectTraitImplDefs(alTail(items), xafCollectMemberNames(alTail(alTail(xs)), acc))
+				_hdr, members := xafSplitTraitImplHdr(hn, alTail(xs))
+				return xafCollectTraitImplDefs(alTail(items), xafCollectMemberNames(members, acc))
 			} else {
 				return xafCollectTraitImplDefs(alTail(items), acc)
 			}
@@ -6343,7 +6487,7 @@ func xafSkipDefunContracts(rest any, acc any) (any, any) {
 	}
 }
 
-// Transform only the member definitions (`def`, `def-`, `defun`, `defun-local`, fixed-arity or
+// Transform only the member definitions (`def`, `def-`, `defun`, `defun-local` with a body, fixed-arity or
 // rest-symbol) of a `trait` or `impl` body; headers and bodyless declarations keep their source form.
 // local
 func xafXformTraitMembers(items any, bound any, flags any, acc any, anyChg any) (any, any) {
@@ -6359,7 +6503,7 @@ func xafXformTraitMembers(items any, bound any, flags any, acc any, anyChg any) 
 				return alAnd(
 					xafDefunHeadP(xafSymLow(xafItemNode(alHead(xs)))),
 					func() any {
-						return (xafListLen(xs) >= 3)
+						return alAnd((xafListLen(xs) >= 4), func() any { return xafParamSpecNodeP(xafItemNode(nth(2, xs))) })
 					},
 				)
 			},
@@ -6380,12 +6524,29 @@ func xafXformTraitMembers(items any, bound any, flags any, acc any, anyChg any) 
 	}
 }
 
-// Declaration-level handler for `(trait (C a) ...)` and `(impl (C T) ...)`: never rewrite or fold the
-// form itself, its constraint header, or a method declaration; only descend into member definition bodies.
+// Declaration-level handler for `(trait (C a) [:super ...] ...)` and `(impl [<constraints>] (C T) ...)`:
+// never rewrite or fold the form itself, its header, or a bodyless method declaration; only descend into member bodies.
 // local
-func xafXformTraitImplForm(nd any, items any, bound any, flags any) any {
-	chg, ms := xafXformTraitMembers(alTail(alTail(items)), bound, flags, nil, nil)
-	return xafRetListIf(chg, alCons(alHead(items), alCons(alHead(alTail(items)), ms)), alAt(nd, 2), nd)
+func xafXformTraitImplForm(nd any, hn any, items any, bound any, flags any) any {
+	hdr, members := xafSplitTraitImplHdr(hn, alTail(items))
+	h0 := xafItemNode(alHead(hdr))
+	b0 := func() any {
+		if (alEqual(hn, "trait") &&
+			alEq(alAt(h0, 0), alSym("list")) &&
+			pairp(alAt(h0, 1)) &&
+			pairp(alTail(alAt(h0, 1)))) {
+			return alPut(bound, "__xaf_fn_tparams__", xafBindTparamsMap(alTail(alAt(h0, 1)), alMapGetOr(bound, "__xaf_fn_tparams__", map[any]any{})))
+		} else if (alEqual(hn, "impl") &&
+			pairp(alTail(hdr)) &&
+			alEq(alAt(h0, 0), alSym("list")) &&
+			pairp(alAt(h0, 1))) {
+			return alPut(bound, "__xaf_fn_tparams__", xafBindTparamsMap(alAt(h0, 1), alMapGetOr(bound, "__xaf_fn_tparams__", map[any]any{})))
+		} else {
+			return bound
+		}
+	}()
+	chg, ms := xafXformTraitMembers(members, b0, flags, nil, nil)
+	return xafRetListIf(chg, alCons(alHead(items), xafAppend(hdr, ms)), alAt(nd, 2), nd)
 }
 
 // Top-level CST node transformer; folds discovered templates in preorder before descending.
@@ -6510,7 +6671,16 @@ func xafXformNodeInner(nd any, bound any, flags any) any {
 							alTruthy(xafParamSpecNodeP(xafItemNode(nth(2, items))))) {
 							hdrNd := xafItemNode(alHead(alTail(items)))
 							pNd := xafItemNode(nth(2, items))
-							b1 := func() any { if alEq(alAt(hdrNd, 0), alSym("list")) { return alPut(bound, "__xaf_fn_tparams__", xafTypeHdrTparams(hdrNd)) }; return bound }()
+							b1 := func() any {
+								if (alEq(alAt(hdrNd, 0), alSym("list")) && pairp(alAt(hdrNd, 1)) && pairp(alTail(alAt(hdrNd, 1)))) {
+									return alPut(bound, "__xaf_fn_tparams__", xafBindTparamsMap(
+										alTail(alAt(hdrNd, 1)),
+										alMapGetOr(bound, "__xaf_fn_tparams__", map[any]any{}),
+									))
+								} else {
+									return bound
+								}
+							}()
 							b2 := xafBindParamSpec(pNd, b1)
 							hdr, rest1 := xafSkipDefunHeader(alTail(alTail(alTail(items))))
 							ctrs, body := xafSkipDefunContracts(rest1, nil)
@@ -6622,13 +6792,13 @@ func xafXformNodeInner(nd any, bound any, flags any) any {
 						if alEqual(hn, "if") {
 							return xafXformIfForm(nd, bound, flags)
 						} else if (alEqual(hn, "impl") && (alGet(bound, hn) == nil) && (xafListLen(items) >= 2)) {
-							return xafXformTraitImplForm(nd, items, bound, flags)
+							return xafXformTraitImplForm(nd, hn, items, bound, flags)
 						} else {
 							return xafXformCallDefault(nd, items, bound, flags)
 						}
 					case 116:
 						if (alEqual(hn, "trait") && (alGet(bound, hn) == nil) && (xafListLen(items) >= 2)) {
-							return xafXformTraitImplForm(nd, items, bound, flags)
+							return xafXformTraitImplForm(nd, hn, items, bound, flags)
 						} else {
 							return xafXformCallDefault(nd, items, bound, flags)
 						}
@@ -6986,6 +7156,44 @@ func xafEmitDefunHdr(src any, hdr any, col any, hdrCol any) any {
 	}
 }
 
+// Render additional `trait` (`:super <arg>`) or parameterized `impl` (`<trait-app>`) header items
+// on the opening line when comment-free, breaking to `col + 2` only for leading trivia or prior EOL comments.
+// local
+func xafEmitTraitHdrRest(src string, items [][]any, col int64, curCol int64, acc XafStrList) string {
+	if (items == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		it := alHead(items)
+		tr := xafItemTriv(it)
+		eol := xafItemEol(it)
+		needNl := ((curCol < 0) || (!(tr == nil)))
+		icol := func() any { if alTruthy(needNl) { return alWrap((col + 2)) }; return alWrap((curCol + 1)) }()
+		pfx := func() any { if alTruthy(needNl) { return alCat("\n", xafEmitTriv(tr, icol, nil), xafSpaces(icol)) }; return " " }()
+		bs := xafEmitItemBody(src, it, icol)
+		nextCol := func() any { if ((alLen(eol) > 0) || alTruthy(xafHasNl(bs))) { return -1 }; return alWrap((icol + alLen(bs))) }()
+		return xafEmitTraitHdrRest(src, alTail(items), col, nextCol, alCons(alCat(pfx, bs), acc))
+	}
+}
+
+// Wave-T11 trait and impl arm of `xaf-emit-node`: lays out a `trait`/`impl` form's header items and its members,
+// keeping the first header item on the head line when it carries no leading trivia.
+func xafEmitTraitImpl(src any, hn any, args any, hdS any, trail any, col any) any {
+	hdr, members := xafSplitTraitImplHdr(hn, args)
+	a0 := alHead(hdr)
+	hdrS := func() any {
+		if (xafItemTriv(a0) == nil) {
+			a0Col := (col + alLen(hn) + 2)
+			a0S := xafEmitItemBody(src, a0, a0Col)
+			endCol := func() any { if ((alLen(xafItemEol(a0)) > 0) || alTruthy(xafHasNl(a0S))) { return -1 }; return alWrap((a0Col + alLen(a0S))) }()
+			return alCat(" ", a0S, xafEmitTraitHdrRest(src, alTail(hdr), col, endCol, nil))
+		} else {
+			return xafEmitTraitHdrRest(src, hdr, col, -1, nil)
+		}
+	}()
+	restS := func() any { if (members == nil) { return "" }; return alCat("\n", xafEmitLinesLoop(src, members, alWrap((col + 2)), nil)) }()
+	return xafEmitClose(alCat("(", hdS, hdrS, restS), trail, alWrap((col + 2)))
+}
+
 // Pretty-print a CST node: verbatim-reindent unmodified spans and lay out rewritten forms cleanly.
 func xafEmitNode(src any, nd any, col any) any {
 	st := xafNodeStart(nd)
@@ -7151,14 +7359,15 @@ func xafEmitNode(src any, nd any, col any) any {
 					restS := func() any { if (lbody == nil) { return "" }; return alCat("\n", xafEmitLinesLoop(src, lbody, alWrap((col + 2)), nil)) }()
 					return xafEmitClose(alCat("(", hdS, " ", psS, hdrS, restS), trail, alWrap((col + 2)))
 				} else if (pairp(args) &&
-					(alEqual(hn, "case") ||
-						alEqual(hn, "match") ||
-						alEqual(hn, "module") ||
-						(alTruthy(xafTraitImplHeadP(hn)) && alEq(alAt(xafItemNode(alHead(args)), 0), alSym("list")))) &&
+					(alEqual(hn, "case") || alEqual(hn, "match") || alEqual(hn, "module")) &&
 					(!alTruthy(xafItemHasCmtsP(alHead(args))))) {
 					a0S := xafEmitItemBody(src, alHead(args), (col + alLen(hn) + 2))
 					restS := func() any { if (alTail(args) == nil) { return "" }; return alCat("\n", xafEmitLinesLoop(src, alTail(args), alWrap((col + 2)), nil)) }()
 					return xafEmitClose(alCat("(", hdS, " ", a0S, restS), trail, alWrap((col + 2)))
+				} else if (pairp(args) &&
+					alTruthy(xafTraitImplHeadP(hn)) &&
+					alEq(alAt(xafItemNode(alHead(args)), 0), alSym("list"))) {
+					return xafEmitTraitImpl(src, hn, args, hdS, trail, col)
 				} else if (alEqual(hn, "progn") || alEqual(hn, "with-arena") || alEqual(hn, "recv-match")) {
 					if (args == nil) {
 						return xafEmitClose(alCat("(", hdS), trail, alWrap((col + 2)))
@@ -8658,8 +8867,8 @@ func xafDiscWalkLoop(stk any, fileIdx any, fnHasCmts any, fileHasInt any, seq an
 								return alCons([]any{alSym("enter"), xafItemNode(nth(2, items)), bound, fctx}, s1)
 							} else if (alEqual(hn, "lambda") &&
 								(xafListLen(items) >= 3) &&
-								alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
-								b2 := xafBindParamsMap(alAt(xafItemNode(alHead(alTail(items))), 1), bound)
+								alTruthy(xafParamSpecNodeP(xafItemNode(alHead(alTail(items)))))) {
+								b2 := xafBindParamSpec(xafItemNode(alHead(alTail(items))), bound)
 								_lhdr, lbody := xafSkipLambdaHeader(alTail(alTail(items)))
 								return xafDiscPushItems(lbody, b2, fctx, rem1)
 							} else if (alEqual(hn, "case") && (xafListLen(items) >= 2)) {
@@ -10875,17 +11084,13 @@ func xafCollectCmtsLoop(s string, i int64, n int64, acc XafStrList) XafStrList {
 
 // Verify that formatting neither dropped, altered, nor reordered any shebang line or comment.
 func xafCheckCommentsPreserved(before string, after string) bool {
-	return alOr(
-		alEqual(before, after),
-		func() any {
-			return func() any {
-				sbB := xafShebangEnd(before)
-				sbA := xafShebangEnd(after)
-				return (alEqual(alSub(before, 0, sbB), alSub(after, 0, sbA)) &&
-					alEqual(xafCollectCmtsLoop(before, sbB, alLen(before), nil), xafCollectCmtsLoop(after, sbA, alLen(after), nil)))
-			}()
-		},
-	)
+	return (alEqual(before, after) ||
+		alTruthy(func() any {
+			sbB := xafShebangEnd(before)
+			sbA := xafShebangEnd(after)
+			return (alEqual(alSub(before, 0, sbB), alSub(after, 0, sbA)) &&
+				alEqual(xafCollectCmtsLoop(before, sbB, alLen(before), nil), xafCollectCmtsLoop(after, sbA, alLen(after), nil)))
+		}()))
 }
 
 // Self-test assertion checking exact formatted output, lossless comment preservation, and idempotency.
@@ -12378,6 +12583,274 @@ func xafRunWaveT9cSelfTests() any {
 	)
 }
 
+// Wave T11 self-tests: `int`/`num` types, `:super` supertraits, default `def` trait methods,
+// and parameterized `impl` headers stay clean, idempotent, and free of false folding or discovery.
+// !caps: (!io !fs !exec)
+func xafRunWaveT11SelfTests() any {
+	return xafAllPass(
+		xafStT11Types(),
+		xafStT11Supertraits(),
+		xafStT11ParamImpls(),
+		xafStT11Headers(),
+		xafStT11Idempotence(),
+		xafStT11ImplMembers(),
+	)
+}
+
+// Wave T11 part 1: `int` and `num` in every type position stay byte-identical, call positions still format
+// and thread, and neither macro folding nor type discovery fires on repeated type syntax.
+// !caps: (!io !fs !exec)
+func xafStT11Types() any {
+	all := []any{true, true, true, true, nil, nil}
+	allFold := []any{true, true, true, true, true, nil}
+	dcfgLow := []any{true, "auto-mac-", 1, 15, nil}
+	dcfgHo := []any{true, "auto-mac-", 1, 15, true}
+	sIntNumTypes := alCat("(type BigInt int)\n", "(type Qty num)\n", "(type OptInt (? int))\n", "(type IntOrStr (or int str))\n", "(type NumFn (fn (int) num))\n", "(type IntNumTup (tuple int num))\n", "(type IntNumVals (values int num))\n", "(type Containers (pair (list int) (pair (vec num) (pair (map str int) (pvec int)))))\n", "(struct Ledger (id int) (bal num) (tags (map str int)))\n", "(struct Counter (val num))\n", "(data Measure\n", "  (Exact (n int))\n", "  (Approx (v num))\n", "  (Batch (xs (vec num)) (ys (pvec int))))\n", "(def f1 ((a int) (b num) (c (? int)) (d (or int str))) -> (values int num)\n", "  (let* (((x int) a)\n", "         ((y num) b))\n", "    (values x y)))\n", "(def- f2 ((xs (list int)) (vs (vec num)) (m (map str int)) (p (pvec int)) (g (fn (int) num))) -> (tuple int num)\n", "  (bind ((k int) (v num)) (f1 (car xs) (at vs 0) nil (car xs))\n", "    (mv-let ((u int) (w num)) (values k (funcall g k))\n", "      (list u w (len m) (len p)))))\n", "(defun f3 ((x int) &rest (rs (list int))) -> (or int str)\n", "  (let (((n int) (len rs)))\n", "    (+ x n)))\n", "(defun-local f4 ((f (fn (int) num))) -> (fn (int) num)\n", "  (lambda ((z int)) -> num\n", "    (funcall f z)))\n", "(def f5 () -> (fn () int)\n", "  (lambda nil -> int 0))\n")
+	return xafAllPass(
+		xafStUnchanged("t11-int-num-all-type-positions-unchanged", sIntNumTypes, all),
+		xafStCase(
+			"t11-int-call-position-still-formatted-and-threaded",
+			alCat("(import other/mod)\n", "(def to-int-chain ((x num)) -> int\n", "  (let ((a (str x)))\n", "    (let ((b (int a)))\n", "      (str b))))\n", "(def parse-pair ((s str) (n int)) -> (values int num)\n", "  (let (((v int) (int s)))\n", "    (let (((w num) (+ v n)))\n", "      (values v w))))\n"),
+			alCat("(import other/mod)\n", "(def to-int-chain ((x num)) -> int\n", "  (->> x\n", "    str\n", "    int\n", "    str))\n", "(def parse-pair ((s str) (n int)) -> (values int num)\n", "  (let* (((v int) (int s))\n", "         ((w num) (+ v n)))\n", "    (values v w)))\n"),
+			all,
+		),
+		xafStCaseWithPrefix(
+			"t11-int-num-no-false-fold-macros",
+			alCat("(defmacro wrap-list (x) `(list (list ,x)))\n", "(defmacro wrap-vec (x) `(vec (vec ,x)))\n", "(defmacro wrap-or (x) `(or ,x str bool))\n", "(defmacro to-int-inc (x) `(+ (int ,x) 1))\n", "(type IntList (list (list int)))\n", "(type NumVec (vec (vec num)))\n", "(type IntOrStr (or int str bool))\n", "(struct Box (xs (list (list int))) (vs (vec (vec num))) (u (or int str bool)))\n", "(data Val (IV (n int)) (NV (v num)) (LV (xs (list (list int)))))\n", "(def f ((a (list (list int))) (b (vec (vec num))) (c (or int str bool)) &rest (rs (list (list int)))) -> (fn (int) num)\n", "  (let (((y (or int str bool)) c))\n", "    (bind ((p (list (list int))) (q (vec (vec num)))) (values a b)\n", "      (lambda ((z int)) -> num\n"),
+			"        (list (+ (int z) 1) (or y str bool))))))\n",
+			"        (list (to-int-inc z) (wrap-or y))))))\n",
+			allFold,
+		),
+		func() any {
+			sDisc := alCat("(type T1 (list int))\n", "(type T2 (list int))\n", "(type T3 (vec num))\n", "(type T4 (vec num))\n", "(type T5 (or int str))\n", "(type T6 (or int str))\n", "(type T7 (fn (int) num))\n", "(type T8 (fn (int) num))\n", "(def f1 ((a (list int)) (b (vec num)) (c (map str int)) (d (pvec int))) -> (values int num) (values 1 2))\n", "(def f2 ((a (list int)) (b (vec num)) (c (map str int)) (d (pvec int))) -> (values int num) (values 3 4))\n", "(def f3 ((a (list int)) (b (vec num)) (c (map str int)) (d (pvec int))) -> (values int num) (values 5 6))\n", "(def f4 ((a (list int)) (b (vec num)) (c (map str int)) (d (pvec int))) -> (values int num) (values 7 8))\n", "(def g ()\n", "  (list\n", "    (lambda nil -> (list int) nil)\n", "    (lambda nil -> (list int) nil)\n", "    (lambda nil -> (vec num) (vec))\n", "    (lambda nil -> (vec num) (vec))))\n")
+			return xafStNoTypeCandidates(
+				"t11-int-num-no-false-discover-macros-and-ho",
+				"t11-types.aln",
+				sDisc,
+				dcfgLow,
+				dcfgHo,
+			)
+		}(),
+	)
+}
+
+// Wave T11 part 2: single and multiple `:super` supertrait headers stay unchanged, default trait-method
+// bodies still flatten, header comments survive, and a default method never shadows a macro of the same name.
+// !caps: (!io !fs !exec)
+func xafStT11Supertraits() any {
+	all := []any{true, true, true, true, nil, nil}
+	allFold := []any{true, true, true, true, true, nil}
+	sSuperCanon := alCat("(trait (Ord a) :super (Eq a)\n", "  (cmp ((x a) (y a)) -> i64)\n", "  (def lt ((x a) (y a)) -> bool\n", "    (fx< (cmp x y) 0)))\n", "\n", "(trait (PrettyOrd a) :super ((Eq a) (Show a))\n", "  (pord ((x a) (y a)) -> i64)\n", "  (def show-cmp ((x a) (y a)) -> str\n", "    (str (pord x y))))\n")
+	return xafAllPass(
+		xafStUnchanged("t11-supertrait-single-and-multi-unchanged", sSuperCanon, all),
+		xafStCase(
+			"t11-supertrait-default-method-flattened-bodyless-kept",
+			alCat("(trait (Ord a) :super (Eq a)\n", "  (cmp ((x a) (y a)) -> (or int (or str bool)))\n", "  (def lt ((x a) (y a)) -> bool (let ((c (cmp x y))) (let ((r (fx< c 0))) r)))\n", "  (def sign ((x a) (y a)) -> i64 (if (fx< (cmp x y) 0) -1 (if (fx> (cmp x y) 0) 1 0))))\n", "(trait (RichOrd a) :super ((Eq a) (Show a))\n", "  (rcmp ((x a) (y a)) -> i64)\n", "  (def pipe ((x a)) -> str (let ((p (f1 x))) (let ((q (f2 p))) (f3 q)))))\n"),
+			alCat("(trait (Ord a) :super (Eq a)\n", "  (cmp ((x a) (y a)) -> (or int (or str bool)))\n", "  (def lt ((x a) (y a)) -> bool\n", "    (let* ((c (cmp x y))\n", "           (r (fx< c 0)))\n", "      r))\n", "  (def sign ((x a) (y a)) -> i64\n", "    (cond\n", "      ((fx< (cmp x y) 0) -1)\n", "      ((fx> (cmp x y) 0) 1)\n", "      (t 0))))\n", "(trait (RichOrd a) :super ((Eq a) (Show a))\n", "  (rcmp ((x a) (y a)) -> i64)\n", "  (def pipe ((x a)) -> str\n", "    (->> x\n", "      f1\n", "      f2\n", "      f3)))\n"),
+			all,
+		),
+		xafStCase(
+			"t11-supertrait-header-comments-preserved",
+			alCat("(trait (Ord a) :super (Eq a) ; extends Eq\n", "  (cmp ((x a) (y a)) -> i64)\n", "  (def lt ((x a) (y a)) -> bool (let ((c (cmp x y))) (let ((r (fx< c 0))) r))))\n", "(trait (ShowOrd a)\n", "  ;; requires both Eq and Show\n", "  :super ((Eq a) (Show a))\n", "  (def tag ((x a)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q)))))\n"),
+			alCat("(trait (Ord a) :super (Eq a) ; extends Eq\n", "  (cmp ((x a) (y a)) -> i64)\n", "  (def lt ((x a) (y a)) -> bool\n", "    (let* ((c (cmp x y))\n", "           (r (fx< c 0)))\n", "      r)))\n", "(trait (ShowOrd a)\n", "  ;; requires both Eq and Show\n", "  :super ((Eq a) (Show a))\n", "  (def tag ((x a)) -> i64\n", "    (->> x\n", "      f1\n", "      f2\n", "      f3)))\n"),
+			all,
+		),
+		xafStCase(
+			"t11-default-trait-method-shadows-t1-and-t2-not-super",
+			alCat("(import macros)\n", "(defmacro lt (a b) `(< (* ,a 2) ,b))\n", "(defmacro clone (x) `(+ (* ,x 3) 1))\n", "(trait (Guard a) :super (Clone a)\n", "  (cmp ((x a) (y a)) -> i64)\n", "  (def when ((x a)) -> a x)\n", "  (def lt ((x a) (y a)) -> bool (fx< (cmp x y) 0)))\n", "(def use-sites ((x i64) (y i64)) -> (list any)\n", "  (list\n", "    (if (fx> x 0) (when x) nil)\n", "    (let ((v (lookup x)))\n", "      (if v (+ v 1) 0))\n", "    (< (* x 2) y)\n", "    (+ (* x 3) 1)))\n"),
+			alCat("(import macros)\n", "(defmacro lt (a b) `(< (* ,a 2) ,b))\n", "(defmacro clone (x) `(+ (* ,x 3) 1))\n", "(trait (Guard a) :super (Clone a)\n", "  (cmp ((x a) (y a)) -> i64)\n", "  (def when ((x a)) -> a x)\n", "  (def lt ((x a) (y a)) -> bool (fx< (cmp x y) 0)))\n", "(def use-sites ((x i64) (y i64)) -> (list any)\n", "  (list (if (fx> x 0) (when x) nil)\n", "    (if-let (v (lookup x))\n", "      (+ v 1)\n", "      0)\n", "    (< (* x 2) y)\n", "    (clone x)))\n"),
+			allFold,
+		),
+	)
+}
+
+// Wave T11 part 3: parameterized `impl` headers stay unchanged while their member bodies transform, an empty
+// parameterized impl is kept, and no trait or impl name is mistaken for a macro or a type parameter.
+// !caps: (!io !fs !exec)
+func xafStT11ParamImpls() any {
+	all := []any{true, true, true, true, nil, nil}
+	allFold := []any{true, true, true, true, true, nil}
+	return xafAllPass(
+		xafStCase(
+			"t11-param-impl-headers-unchanged-bodies-transformed",
+			alCat("(struct (Box a) (val a))\n", "(data (Tree a) (Leaf (v a)) (Node (l (Tree a)) (r (Tree a))))\n", "(impl ((a Ord)) (Ord (list a))\n", "  (def cmp ((xs (list a)) (ys (list a))) -> i64 (if (null xs) -1 (if (null ys) 1 0))))\n", "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n", "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 (let ((u (f1 p1))) (let ((v (f2 u))) (f3 v)))))\n", "(impl ((a Ord)) (Ord (Box a))\n", "  (def cmp ((x (Box a)) (y (Box a))) -> i64 (let ((vx (Box-val x))) (let ((vy (Box-val y))) (cmp vx vy)))))\n", "(impl (a) (Show (Tree a))\n", "  (def show ((t (Tree a))) -> str (let ((s (to-str t))) (let ((r (wrap s))) r))))\n"),
+			alCat("(struct (Box a) (val a))\n", "(data (Tree a) (Leaf (v a)) (Node (l (Tree a)) (r (Tree a))))\n", "(impl ((a Ord)) (Ord (list a))\n", "  (def cmp ((xs (list a)) (ys (list a))) -> i64\n", "    (cond\n", "      ((null xs) -1)\n", "      ((null ys) 1)\n", "      (t 0))))\n", "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n", "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64\n", "    (->> p1\n", "      f1\n", "      f2\n", "      f3)))\n", "(impl ((a Ord)) (Ord (Box a))\n", "  (def cmp ((x (Box a)) (y (Box a))) -> i64\n", "    (let* ((vx (Box-val x))\n", "           (vy (Box-val y)))\n", "      (cmp vx vy))))\n", "(impl (a) (Show (Tree a))\n", "  (def show ((t (Tree a))) -> str\n", "    (let* ((s (to-str t))\n", "           (r (wrap s)))\n", "      r)))\n"),
+			all,
+		),
+		xafStCase(
+			"t11-param-impl-empty-and-no-false-trait-shadow",
+			alCat("(struct Counter (val num))\n", "(defmacro ord (x) `(+ (* ,x 2) 1))\n", "(defmacro cmp (x y) `(- (* ,x 3) ,y))\n", "(defmacro Counter-num (x) `(+ ,x 99))\n", "(impl ((a Ord)) (Ord (list a)))\n", "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n", "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 0))\n", "(def f ((x i64) (y i64)) -> (list i64)\n", "  (list (+ (* x 2) 1) (- (* x 3) y) (+ x 99)))\n"),
+			alCat("(struct Counter (val num))\n", "(defmacro ord (x) `(+ (* ,x 2) 1))\n", "(defmacro cmp (x y) `(- (* ,x 3) ,y))\n", "(defmacro Counter-num (x) `(+ ,x 99))\n", "(impl ((a Ord)) (Ord (list a)))\n", "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n", "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 0))\n", "(def f ((x i64) (y i64)) -> (list i64)\n", "  (list (ord x) (- (* x 3) y) (Counter-num x)))\n"),
+			allFold,
+		),
+		xafStCase(
+			"t11-tparam-in-trait-default-and-param-impl-not-unique",
+			alCat("(import other/mod)\n", "(def step1 (x) x)\n", "(def step2 (x) x)\n", "(def step3 (x) x)\n", "(trait (Ord a) :super (Eq a)\n", "  (cmp ((x a) (y a)) -> i64)\n", "  (def norm ((x a)) -> a\n", "    (let* ((p (step1 x)) (q (step2 p))) (step3 q))))\n", "(impl ((a Ord)) (Ord (Box a))\n", "  (def cmp ((x a) (y a)) -> i64\n", "    (let* ((p (step1 x)) (q (step2 p))) (step3 q))))\n"),
+			alCat("(import other/mod)\n", "(def step1 (x) x)\n", "(def step2 (x) x)\n", "(def step3 (x) x)\n", "(trait (Ord a) :super (Eq a)\n", "  (cmp ((x a) (y a)) -> i64)\n", "  (def norm ((x a)) -> a\n", "    (->> x\n", "      step1\n", "      step2\n", "      step3)))\n", "(impl ((a Ord)) (Ord (Box a))\n", "  (def cmp ((x a) (y a)) -> i64\n", "    (->> x\n", "      step1\n", "      step2\n", "      step3)))\n"),
+			all,
+		),
+	)
+}
+
+// Wave T11 part 4: macro folding inside trait and parameterized impl headers folds only real call sites, and
+// neither discovery mode proposes a candidate from a repeated supertrait header or default-method body.
+// !caps: (!io !fs !exec)
+func xafStT11Headers() any {
+	allFold := []any{true, true, true, true, true, nil}
+	foldDisc := []any{nil, nil, nil, nil, true, true}
+	dcfgLow := []any{true, "auto-mac-", 1, 15, nil}
+	dcfgHo := []any{true, "auto-mac-", 1, 15, true}
+	return xafAllPass(
+		func() any {
+			sHdrFold := alCat("(defmacro super-eq (a) `(Eq (list ,a)))\n", "(defmacro ord-list (a) `(Ord (list ,a)))\n", "(defmacro ord-pair (a b) `(Ord (pair ,a ,b)))\n", "(defmacro inc1 (x) `(+ (* ,x 2) 1))\n", "(trait (Ord a) :super (Eq (list a))\n", "  (cmp ((x a) (y a)) -> i64)\n", "  (def bump ((x i64)) -> i64 (+ (* x 2) 1)))\n", "(trait (RichOrd a) :super ((Eq (list a)) (Show a))\n", "  (rcmp ((x a) (y a)) -> i64))\n", "(impl ((a Ord)) (Ord (list a))\n", "  (def cmp ((xs (list a)) (ys (list a))) -> i64 (+ (* (len xs) 2) 1)))\n", "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n", "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 0))\n", "(def mirror (f)\n", "  (list (f (Eq (list a))) (f (Ord (list a))) (f (Ord (pair a b)))))\n")
+			sHdrFoldOut := alCat("(defmacro super-eq (a) `(Eq (list ,a)))\n", "(defmacro ord-list (a) `(Ord (list ,a)))\n", "(defmacro ord-pair (a b) `(Ord (pair ,a ,b)))\n", "(defmacro inc1 (x) `(+ (* ,x 2) 1))\n", "(trait (Ord a) :super (Eq (list a))\n", "  (cmp ((x a) (y a)) -> i64)\n", "  (def bump ((x i64)) -> i64\n", "    (inc1 x)))\n", "(trait (RichOrd a) :super ((Eq (list a)) (Show a))\n", "  (rcmp ((x a) (y a)) -> i64))\n", "(impl ((a Ord)) (Ord (list a))\n", "  (def cmp ((xs (list a)) (ys (list a))) -> i64\n", "    (inc1 (len xs))))\n", "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n", "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 0))\n", "(def mirror (f)\n", "  (list (f (super-eq a)) (f (ord-list a)) (f (ord-pair a b))))\n")
+			sHdrDiscOut := alCat("(defmacro super-eq (a) `(Eq (list ,a)))\n", "(defmacro ord-list (a) `(Ord (list ,a)))\n", "(defmacro ord-pair (a b) `(Ord (pair ,a ,b)))\n", "(defmacro inc1 (x) `(+ (* ,x 2) 1))\n", "(trait (Ord a) :super (Eq (list a))\n", "  (cmp ((x a) (y a)) -> i64)\n", "  (def bump ((x i64)) -> i64 (+ (* x 2) 1)))\n", "(trait (RichOrd a) :super ((Eq (list a)) (Show a))\n", "  (rcmp ((x a) (y a)) -> i64))\n", "(impl ((a Ord)) (Ord (list a))\n", "  (def cmp ((xs (list a)) (ys (list a))) -> i64 (+ (* (len xs) 2) 1)))\n", "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n", "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 0))\n", "(def mirror (f)\n", "  (list (f (super-eq a)) (f (ord-list a)) (f (ord-pair a b))))\n")
+			ok1, _c1, out1 := xafFormatSource(sHdrFold, allFold)
+			ok2, _c2, out2 := xafFormatSource(sHdrFold, foldDisc)
+			if (alTruthy(ok1) && alEqual(out1, sHdrFoldOut) && alTruthy(ok2) && alEqual(out2, sHdrDiscOut)) {
+				print("  [PASS] t11-no-false-fold-macros-and-discovered-new-headers")
+				return true
+			} else {
+				print(alCat("[FAIL] t11-no-false-fold-macros-and-discovered-new-headers:\n", out1, "\n--\n", out2))
+				return nil
+			}
+		}(),
+		func() any {
+			sDiscHdrs := alCat("(trait (Ord1 a) :super (Eq a)\n", "  (c1 ((x a) (y a)) -> i64)\n", "  (def d1 ((x a) (y a)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3))))\n", "(trait (Ord2 a) :super ((Eq a) (Show a))\n", "  (c2 ((x a) (y a)) -> i64)\n", "  (def d2 ((x a) (y a)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3))))\n", "(impl ((a Ord)) (Ord (list a))\n", "  (def m1 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3))))\n", "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n", "  (def m2 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3))))\n")
+			return xafStNoTypeCandidates(
+				"t11-no-false-discover-new-headers-and-defaults",
+				"t11-hdrs.aln",
+				sDiscHdrs,
+				dcfgLow,
+				dcfgHo,
+			)
+		}(),
+	)
+}
+
+// Wave T11 part 5: formatting every construct of the wave twice equals formatting it once, with and without
+// folding, and stream mode over a padded source agrees byte for byte with the whole-file run.
+// !caps: (!io !fs !exec)
+func xafStT11Idempotence() any {
+	all := []any{true, true, true, true, nil, nil}
+	allFold := []any{true, true, true, true, true, nil}
+	sIdempAll := alCat("(type Qty num)\n", "(type IntPair (tuple int num))\n", "(struct (Box a) (val a) (cnt int) (wt num))\n", "(data (Tree a) (Leaf (v a)) (Node (l (Tree a)) (r (Tree a))))\n", "(trait (Ord a) :super (Eq a)\n", "  (cmp ((x a) (y a)) -> (or int (or str bool)))\n", "  (def lt ((x a) (y a)) -> bool\n", "    (let ((c (cmp x y)))\n", "      (let ((r (fx< c 0)))\n", "        r))))\n", "(trait (RichOrd a) :super ((Eq a) (Show a))\n", "  (rcmp ((x a) (y a)) -> int)\n", "  (def rtag ((x a) (y a)) -> int\n", "    (if (fx< (rcmp x y) 0) -1 (if (fx> (rcmp x y) 0) 1 0))))\n", "(impl ((a Ord)) (Ord (list a))\n", "  (def cmp ((xs (list a)) (ys (list a))) -> i64\n", "    (let ((n (len xs)))\n", "      (let ((m (len ys)))\n", "        (fx- n m)))))\n", "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n", "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64\n", "    (let ((a1 (step1 p1)))\n", "      (let ((a2 (step2 a1)))\n", "        (step3 a2)))))\n", "(impl ((a Ord)) (Ord (Box a))\n", "  (def cmp ((x (Box a)) (y (Box a))) -> i64\n", "    (let ((vx (Box-val x)))\n", "      (let ((vy (Box-val y)))\n", "        (cmp vx vy)))))\n", "(def parse-num ((s str) (k num)) -> int\n", "  (let ((n (int s)))\n", "    (let ((m (+ n k)))\n", "      (int m))))\n")
+	return xafAllPass(
+		func() any {
+			ok1, _c1, out1 := xafFormatSource(sIdempAll, all)
+			ok2, chg2, out2 := xafFormatSource(out1, all)
+			ok3, chg3, out3 := xafFormatSource(out2, all)
+			okf1, _cf1, outf1 := xafFormatSource(sIdempAll, allFold)
+			okf2, chgf2, outf2 := xafFormatSource(outf1, allFold)
+			if (alTruthy(ok1) &&
+				alTruthy(ok2) &&
+				alTruthy(ok3) &&
+				alTruthy(okf1) &&
+				alTruthy(okf2) &&
+				(!(alEqual(out1, sIdempAll))) &&
+				(!alTruthy(chg2)) &&
+				alEqual(out2, out1) &&
+				(!alTruthy(chg3)) &&
+				alEqual(out3, out1) &&
+				(!alTruthy(chgf2)) &&
+				alEqual(outf2, outf1)) {
+				print("  [PASS] t11-idempotent-twice-equals-once-all-constructs")
+				return true
+			} else {
+				print(alCat("[FAIL] t11-idempotent-twice-equals-once-all-constructs:\n", out1, "\n--\n", out2))
+				return nil
+			}
+		}(),
+		func() any {
+			pad := xafStRepeat(
+				60,
+				";; xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+				nil,
+			)
+			bigSrc := alCat(pad, sIdempAll)
+			ok1, chg1, out1 := xafFormatSource(bigSrc, all)
+			ok2, chg2, out2 := xafFormatSource(out1, all)
+			okSm, _cs, outSm := xafFormatSource(sIdempAll, all)
+			if (alTruthy(ok1) &&
+				alTruthy(chg1) &&
+				alTruthy(ok2) &&
+				(!alTruthy(chg2)) &&
+				alTruthy(okSm) &&
+				alEqual(out1, alCat(pad, outSm)) &&
+				alEqual(out2, out1)) {
+				print("  [PASS] t11-stream-mode-parity-all-constructs")
+				return true
+			} else {
+				print(alCat("[FAIL] t11-stream-mode-parity-all-constructs:\n", out1))
+				return nil
+			}
+		}(),
+	)
+}
+
+// Wave T11 part 6: a macro call or a non-`def` form as an impl's first member stays a member rather than
+// becoming a header item, and every parameterized impl cons shape is classified the same way on a reformat.
+// !caps: (!io !fs !exec)
+func xafStT11ImplMembers() any {
+	all := []any{true, true, true, true, nil, nil}
+	return xafAllPass(
+		func() any {
+			sIn := alCat("(defmacro gen-cmp (x) `(def cmp ((a i64) (b i64)) -> i64 ,x))\n", "(impl (Ord i64)\n", "  (gen-cmp (let ((u (f1 1))) (let ((v (f2 u))) (f3 v))))\n", "  (def lt ((x i64) (y i64)) -> bool (let ((c (cmp x y))) (let ((r (fx< c 0))) r))))\n")
+			sOut := alCat("(defmacro gen-cmp (x) `(def cmp ((a i64) (b i64)) -> i64 ,x))\n", "(impl (Ord i64)\n", "  (gen-cmp (let ((u (f1 1))) (let ((v (f2 u))) (f3 v))))\n", "  (def lt ((x i64) (y i64)) -> bool\n", "    (let* ((c (cmp x y))\n", "           (r (fx< c 0)))\n", "      r)))\n")
+			ok1, chg1, out1 := xafFormatSource(sIn, all)
+			ok2, chg2, out2 := xafFormatSource(out1, all)
+			if (alTruthy(ok1) &&
+				alTruthy(chg1) &&
+				alEqual(out1, sOut) &&
+				alTruthy(ok2) &&
+				(!alTruthy(chg2)) &&
+				alEqual(out2, out1)) {
+				print("  [PASS] t11-concrete-impl-macro-first-member-stays-member")
+				return true
+			} else {
+				print(alCat("[FAIL] t11-concrete-impl-macro-first-member-stays-member:\n", out1))
+				return nil
+			}
+		}(),
+		func() any {
+			sIn := alCat("(impl (Ord Pt)\n", "  (with-defaults (cmp eqv))\n", "  (def lt ((x Pt) (y Pt)) -> bool (if (fx< (cmp x y) 0) t (if (fx> (cmp x y) 0) nil nil))))\n", "(impl (Ord (Box i64))\n", "  (note-impl \"box\")\n", "  (def cmp ((x (Box i64)) (y (Box i64))) -> i64 (let ((a (Box-val x))) (let ((b (Box-val y))) (fx- a b)))))\n")
+			sOut := alCat("(impl (Ord Pt)\n", "  (with-defaults (cmp eqv))\n", "  (def lt ((x Pt) (y Pt)) -> bool\n", "    (cond\n", "      ((fx< (cmp x y) 0) t)\n", "      ((fx> (cmp x y) 0) nil)\n", "      (t nil))))\n", "(impl (Ord (Box i64))\n", "  (note-impl \"box\")\n", "  (def cmp ((x (Box i64)) (y (Box i64))) -> i64\n", "    (let* ((a (Box-val x))\n", "           (b (Box-val y)))\n", "      (fx- a b))))\n")
+			ok1, chg1, out1 := xafFormatSource(sIn, all)
+			ok2, chg2, out2 := xafFormatSource(out1, all)
+			if (alTruthy(ok1) &&
+				alTruthy(chg1) &&
+				alEqual(out1, sOut) &&
+				alTruthy(ok2) &&
+				(!alTruthy(chg2)) &&
+				alEqual(out2, out1)) {
+				print("  [PASS] t11-concrete-impl-nondef-first-member-stays-member")
+				return true
+			} else {
+				print(alCat("[FAIL] t11-concrete-impl-nondef-first-member-stays-member:\n", out1))
+				return nil
+			}
+		}(),
+		func() any {
+			sIn := alCat("(defmacro gen-eq (x) `(def eqv ((a (list t)) (b (list t))) -> bool ,x))\n", "(impl ((a Ord)) (Ord (list a))\n", "  (gen-eq t)\n", "  (def cmp ((xs (list a)) (ys (list a))) -> i64 (let ((n (len xs))) (let ((m (len ys))) (fx- n m)))))\n", "(impl ((a m/Ord) (b Ord)) (Ord (pair a b))\n", "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 (let ((u (f1 p1))) (let ((v (f2 u))) (f3 v)))))\n", "(impl ((a)) (Show (Box a))\n", "  (def show ((x (Box a))) -> str (let ((s (to-str x))) (let ((r (wrap s))) r))))\n", "(impl (a) (Show (Tree a))\n", "  (def show ((t (Tree a))) -> str (let ((s (to-str t))) (let ((r (wrap s))) r))))\n")
+			sOut := alCat("(defmacro gen-eq (x) `(def eqv ((a (list t)) (b (list t))) -> bool ,x))\n", "(impl ((a Ord)) (Ord (list a))\n", "  (gen-eq t)\n", "  (def cmp ((xs (list a)) (ys (list a))) -> i64\n", "    (let* ((n (len xs))\n", "           (m (len ys)))\n", "      (fx- n m))))\n", "(impl ((a m/Ord) (b Ord)) (Ord (pair a b))\n", "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64\n", "    (->> p1\n", "      f1\n", "      f2\n", "      f3)))\n", "(impl ((a)) (Show (Box a))\n", "  (def show ((x (Box a))) -> str\n", "    (let* ((s (to-str x))\n", "           (r (wrap s)))\n", "      r)))\n", "(impl (a) (Show (Tree a))\n", "  (def show ((t (Tree a))) -> str\n", "    (let* ((s (to-str t))\n", "           (r (wrap s)))\n", "      r)))\n")
+			ok1, chg1, out1 := xafFormatSource(sIn, all)
+			ok2, chg2, out2 := xafFormatSource(out1, all)
+			if (alTruthy(ok1) &&
+				alTruthy(chg1) &&
+				alEqual(out1, sOut) &&
+				alTruthy(ok2) &&
+				(!alTruthy(chg2)) &&
+				alEqual(out2, out1)) {
+				print("  [PASS] t11-param-impl-cons-shape-classified-and-idempotent")
+				return true
+			} else {
+				print(alCat("[FAIL] t11-param-impl-cons-shape-classified-and-idempotent:\n", out1))
+				return nil
+			}
+		}(),
+	)
+}
+
 // Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 // !caps: (!io !fs !exec !try)
 func xafRunSelfTest() any {
@@ -12813,9 +13286,10 @@ func xafRunSelfTest() any {
 		xafRunWaveT9aSelfTests(),
 		xafRunWaveT9bSelfTests(),
 		xafRunWaveT9cSelfTests(),
+		xafRunWaveT11SelfTests(),
 	)
 	if alTruthy(ok) {
-		print("[PASS] alien-fmt self-test: 224/224 cases passed")
+		print("[PASS] alien-fmt self-test: 242/242 cases passed")
 		return 0
 	} else {
 		print("[FAIL] alien-fmt self-test failed")

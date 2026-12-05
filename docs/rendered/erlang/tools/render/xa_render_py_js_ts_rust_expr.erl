@@ -73,14 +73,19 @@ xar_lit_false(Lang) ->
     end.
 
 %% Integer literal: exact in every target.  In JS/TS every Alien integer is a BigInt (`123n`) so arithmetic
-%% never silently loses precision; beyond i64 (Rust) it is rendered as a bigint(...) call.
+%% never silently loses precision; in Rust a literal beyond i64 is an `i128` literal and one beyond i128 is a
+%% `compile_error!`, so a too-wide literal never compiles to a wrong value.
 xar_render_int_lit(Q, Lang) ->
     case al_truthy(xar_str_eq2(Lang, "js", "ts")) of
         true -> (al_str(Q) ++ "n");
         false -> case (Lang =:= "rust") of
-            true -> case ((Q > 9223372036854775807) orelse (Q < -9223372036854775808)) of
-                true -> ("bigint(\"" ++ al_str(Q) ++ "\")");
-                false -> al_str(Q)
+            true -> case ((Q > 170141183460469231731687303715884105727) orelse
+                (Q < -170141183460469231731687303715884105728)) of
+                true -> ("compile_error!(\"Alien integer literal " ++ al_str(Q) ++ " exceeds the Rust view's i128 range\")");
+                false -> case ((Q > 9223372036854775807) orelse (Q < -9223372036854775808)) of
+                    true -> (al_str(Q) ++ "i128");
+                    false -> al_str(Q)
+                end
             end;
             false -> al_str(Q)
         end
@@ -118,9 +123,12 @@ xar_static_bool_p(Expr, Env) ->
     end.
 
 %% Wrap a rendered expression in `al_truthy(...)` to enforce Alien truthiness (only `nil` is false;
-%% `0`, `""`, `[]` are truthy).
+%% `0`, `""`, `[]` are truthy). Rust takes it by reference so the operand stays usable afterwards.
 xar_truthy_call(S, Lang) ->
-    ("al_truthy(" ++ S ++ ")").
+    case (Lang =:= "rust") of
+        true -> ("al_truthy(&(" ++ S ++ "))");
+        false -> ("al_truthy(" ++ S ++ ")")
+    end.
 
 %% Negate a rendered boolean condition using Python `not` or JS/TS/Rust `!`.
 xar_not_str(S, Lang) ->
@@ -592,8 +600,8 @@ end ++ case maps:is_key("al_wrap", Used) of
     false -> ""
 end).
 
-%% Emit Rust semantics comments and `al_div`/`al_mod`/`al_wrap` helpers for any `al_*` calls present
-%% in the view.
+%% Emit Rust semantics comments, the `AlienTruthy` truthiness rule behind `al_truthy`/`al_or`, and the
+%% `al_div`/`al_mod`/`al_wrap` helpers for any `al_*` calls present in the view.
 xar_prelude_rust(Used) ->
     (case (maps:is_key("al_truthy", Used) orelse
     maps:is_key("al_or", Used) orelse
@@ -605,6 +613,12 @@ xar_prelude_rust(Used) ->
     maps:is_key("al_vec_get_or", Used) orelse
     maps:is_key("al_list_head_or", Used)) of
     true -> ("// al_truthy(v): false only for nil (0, \"\", empty vec are true); al_or(a, f): first non-nil\n" ++ "// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end\n" ++ "// al_vec_ref(v, i): negative i counts from the end, out of range is an error\n" ++ "// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default\n");
+    false -> ""
+end ++ case maps:is_key("al_truthy", Used) of
+    true -> ("pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n" ++ "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n" ++ "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n" ++ "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n" ++ "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n" ++ "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n" ++ "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n" ++ "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n");
+    false -> ""
+end ++ case maps:is_key("al_or", Used) of
+    true -> "fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand\n";
     false -> ""
 end ++ case maps:is_key("al_div", Used) of
     true -> "fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored\n";

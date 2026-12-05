@@ -667,7 +667,7 @@ func intToHex(n int64) string {
 func startsWithP(s string, prefix string) bool {
 	ns := alLen(s)
 	np := alLen(prefix)
-	return alAnd((np <= ns), func() any { return stringEqAt(s, 0, prefix) })
+	return ((np <= ns) && alTruthy(stringEqAt(s, 0, prefix)))
 }
 
 // Returns the standard HTTP/1.1 reason phrase for status code.
@@ -807,12 +807,8 @@ func eqCiSliceLoop(raw string, lo int64, target string, i int64, n int64) bool {
 // local
 func eqCiSliceP(raw string, lo int64, hi int64, target string) bool {
 	n := alLen(target)
-	return alAnd(
-		(alWrap((hi - lo)) == n),
-		func() any {
-			return alOr(stringEqAt(raw, lo, target), func() any { return eqCiSliceLoop(raw, lo, target, 0, n) })
-		},
-	)
+	return ((alWrap((hi - lo)) == n) &&
+		(alTruthy(stringEqAt(raw, lo, target)) || alTruthy(eqCiSliceLoop(raw, lo, target, 0, n))))
 }
 
 // Canonicalizes common HTTP header names from raw[lo..hi) without allocating lowercase copies.
@@ -908,7 +904,7 @@ func tokenLoop(s string, i int64, n int64) bool {
 // Returns t if s[lo..hi) is a non-empty RFC 9110 token.
 // local
 func tokenRangeP(s string, lo int64, hi int64) bool {
-	return alAnd((lo < hi), func() any { return tokenLoop(s, lo, hi) })
+	return ((lo < hi) && alTruthy(tokenLoop(s, lo, hi)))
 }
 
 // Returns t if s[i..n) has no byte that could split a request line (SP, HTAB, CTL, or DEL).
@@ -929,12 +925,7 @@ func atomLoop(s string, i int64, n int64) bool {
 // Returns t if s is non-empty and safe to place between spaces of an HTTP request line or in Host.
 // local
 func wireAtomP(s string) bool {
-	return alAnd(
-		stringp(s),
-		func() any {
-			return alAnd((alLen(s) > 0), func() any { return atomLoop(s, 0, alLen(s)) })
-		},
-	)
+	return (stringp(s) && (alLen(s) > 0) && alTruthy(atomLoop(s, 0, alLen(s))))
 }
 
 // Returns t if every LF found in s at or after pos is directly preceded by CR.
@@ -967,12 +958,9 @@ func crPairedLoop(s string, pos int64, n int64) bool {
 // honors bare LF line ends or NUL truncation sees exactly the same field lines as this parser.
 // local
 func headFramingOkP(blk string) bool {
-	return alAnd(
-		(bytesFindByte(blk, 0, 0) < 0),
-		func() any {
-			return alAnd(crPairedLoop(blk, 0, alLen(blk)), func() any { return lfPairedLoop(blk, 0) })
-		},
-	)
+	return ((bytesFindByte(blk, 0, 0) < 0) &&
+		alTruthy(crPairedLoop(blk, 0, alLen(blk))) &&
+		alTruthy(lfPairedLoop(blk, 0)))
 }
 
 // Prefixes ", " separators onto duplicate field values given newest-first, yielding arrival order.
@@ -1096,20 +1084,12 @@ func internVersion(raw string, lo int64, hi int64) string {
 // Returns t if raw[lo..hi) is "HTTP/1." followed by a single minor-version digit.
 // local
 func http1VersionRangeP(raw string, lo int64, hi int64) bool {
-	return alAnd(
-		(alWrap((hi - lo)) == 8),
-		func() any {
-			return alAnd(
-				stringEqAt(raw, lo, "HTTP/1."),
-				func() any {
-					return func() any {
-						d := alAt(raw, alWrap((lo + 7)))
-						return ((d >= 48) && (d <= 57))
-					}()
-				},
-			)
-		},
-	)
+	return ((alWrap((hi - lo)) == 8) &&
+		alTruthy(stringEqAt(raw, lo, "HTTP/1.")) &&
+		alTruthy(func() any {
+			d := alAt(raw, alWrap((lo + 7)))
+			return ((d >= 48) && (d <= 57))
+		}()))
 }
 
 // Parses a request line in place, recognizing literal GET/HEAD without scanning their method token.
@@ -1250,22 +1230,10 @@ func hostNameLoop(s string, i int64, n int64) bool {
 		if alTruthy(hostNameByteP(b)) {
 			return hostNameLoop(s, alWrap((i + 1)), n)
 		} else if (b == 37) {
-			return alAnd(
-				(alWrap((i + 2)) < n),
-				func() any {
-					return alAnd(
-						(hexDigitVal(alAt(s, alWrap((i + 1)))) >= 0),
-						func() any {
-							return alAnd(
-								(hexDigitVal(alAt(s, alWrap((i + 2)))) >= 0),
-								func() any {
-									return hostNameLoop(s, alWrap((i + 3)), n)
-								},
-							)
-						},
-					)
-				},
-			)
+			return ((alWrap((i + 2)) < n) &&
+				(hexDigitVal(alAt(s, alWrap((i + 1)))) >= 0) &&
+				(hexDigitVal(alAt(s, alWrap((i + 2)))) >= 0) &&
+				alTruthy(hostNameLoop(s, alWrap((i + 3)), n)))
 		} else {
 			return nil
 		}
@@ -1275,69 +1243,57 @@ func hostNameLoop(s string, i int64, n int64) bool {
 // Checks a URI port's decimal syntax without imposing a machine-integer limit on the grammar.
 // local
 func hostPortLoop(s string, i int64, n int64) bool {
-	return alOr(
-		(i >= n),
-		func() any {
-			return func() any {
-				b := alAt(s, i)
-				return alAnd(
-					(b >= 48),
-					func() any {
-						return alAnd((b <= 57), func() any { return hostPortLoop(s, alWrap((i + 1)), n) })
-					},
-				)
-			}()
-		},
-	)
+	return ((i >= n) ||
+		alTruthy(func() any {
+			b := alAt(s, i)
+			return alAnd(
+				(b >= 48),
+				func() any {
+					return alAnd((b <= 57), func() any { return hostPortLoop(s, alWrap((i + 1)), n) })
+				},
+			)
+		}()))
 }
 
 // Checks the nonempty address suffix of an IPvFuture literal.
 // local
 func hostFutureAddressLoop(s string, i int64, end int64) bool {
-	return alOr(
-		(i >= end),
-		func() any {
-			return func() any {
-				b := alAt(s, i)
-				return alAnd(
-					alOr(hostNameByteP(b), func() any { return (b == 58) }),
-					func() any {
-						return hostFutureAddressLoop(s, alWrap((i + 1)), end)
-					},
-				)
-			}()
-		},
-	)
+	return ((i >= end) ||
+		alTruthy(func() any {
+			b := alAt(s, i)
+			return alAnd(
+				alOr(hostNameByteP(b), func() any { return (b == 58) }),
+				func() any {
+					return hostFutureAddressLoop(s, alWrap((i + 1)), end)
+				},
+			)
+		}()))
 }
 
 // Checks the hex version before the separating dot in a bracketed IPvFuture literal.
 // local
 func hostFutureVersionLoop(s string, i int64, end int64) bool {
-	return alAnd(
-		(i < end),
-		func() any {
-			return func() any {
-				b := alAt(s, i)
-				if (hexDigitVal(b) >= 0) {
-					return hostFutureVersionLoop(s, alWrap((i + 1)), end)
-				} else if (b == 46) {
-					return alAnd(
-						(i > 2),
-						func() any {
-							return alAnd(
-								(alWrap((i + 1)) < end),
-								func() any {
-									return hostFutureAddressLoop(s, alWrap((i + 1)), end)
-								},
-							)
-						},
-					)
-				} else {
-					return nil
-				}
-			}()
-		},
-	)
+	return ((i < end) &&
+		alTruthy(func() any {
+			b := alAt(s, i)
+			if (hexDigitVal(b) >= 0) {
+				return hostFutureVersionLoop(s, alWrap((i + 1)), end)
+			} else if (b == 46) {
+				return alAnd(
+					(i > 2),
+					func() any {
+						return alAnd(
+							(alWrap((i + 1)) < end),
+							func() any {
+								return hostFutureAddressLoop(s, alWrap((i + 1)), end)
+							},
+						)
+					},
+				)
+			} else {
+				return nil
+			}
+		}()))
 }
 
 // Reuses TLS's IPv6 parser via exact IP identity matching rather than accepting malformed literals.
@@ -1348,43 +1304,31 @@ func hostIpLiteralP(s string, end int64) bool {
 		return hostFutureVersionLoop(s, 2, end)
 	} else {
 		literal := alSub(s, 0, alWrap((end + 1)))
-		return alAnd(
-			(bytesFindByte(literal, 1, 58) >= 0),
-			func() any {
-				return tls.acrTlsHostnameMatch(literal, []any{literal}, "", true)
-			},
-		)
+		return ((bytesFindByte(literal, 1, 58) >= 0) &&
+			alTruthy(tls.acrTlsHostnameMatch(literal, []any{literal}, "", true)))
 	}
 }
 
 // Detects an explicit target authority, for which an empty Host field is not valid.
 // local
 func targetAuthorityP(method string, path string) bool {
-	return alOr(
-		alEqual(method, "CONNECT"),
-		func() any {
-			return alAnd(
-				(!(alTruthy(startsWithP(path, "/")))),
-				func() any {
-					return func() any {
-						colon := bytesFindByte(path, 0, 58)
-						first := alWrap((colon + 3))
+	return (alEqual(method, "CONNECT") ||
+		((!(alTruthy(startsWithP(path, "/")))) &&
+			alTruthy(func() any {
+				colon := bytesFindByte(path, 0, 58)
+				first := alWrap((colon + 3))
+				return alAnd(
+					(colon > 0),
+					func() any {
 						return alAnd(
-							(colon > 0),
+							stringEqAt(path, colon, "://"),
 							func() any {
-								return alAnd(
-									stringEqAt(path, colon, "://"),
-									func() any {
-										return ((first < alLen(path)) && (!(alAt(path, first) == 47)))
-									},
-								)
+								return ((first < alLen(path)) && (!(alAt(path, first) == 47)))
 							},
 						)
-					}()
-				},
-			)
-		},
-	)
+					},
+				)
+			}())))
 }
 
 // Validates the single Host field. HTTP/1.0 may omit it, and a target with no authority
@@ -1401,41 +1345,16 @@ func requestHostOkP(version string, method string, path string, headers map[stri
 		} else if (alAt(host, 0) == 91) {
 			end := bytesFindByte(host, 1, 93)
 			after := alWrap((end + 1))
-			return alAnd(
-				(end > 1),
-				func() any {
-					return alAnd(
-						hostIpLiteralP(host, end),
-						func() any {
-							return alOr(
-								(after == n),
-								func() any {
-									return alAnd(
-										(alAt(host, after) == 58),
-										func() any {
-											return hostPortLoop(host, alWrap((after + 1)), n)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
+			return ((end > 1) &&
+				alTruthy(hostIpLiteralP(host, end)) &&
+				((after == n) ||
+					((alAt(host, after) == 58) && alTruthy(hostPortLoop(host, alWrap((after + 1)), n)))))
 		} else {
 			colon := bytesFindByte(host, 0, 58)
 			end := func() any { if (colon < 0) { return n }; return colon }()
-			return alAnd(
-				(end > 0),
-				func() any {
-					return alAnd(
-						hostNameLoop(host, 0, end),
-						func() any {
-							return alOr((end == n), func() any { return hostPortLoop(host, alWrap((end + 1)), n) })
-						},
-					)
-				},
-			)
+			return ((end > 0) &&
+				alTruthy(hostNameLoop(host, 0, end)) &&
+				((end == n) || alTruthy(hostPortLoop(host, alWrap((end + 1)), n))))
 		}
 	}
 }
@@ -2174,22 +2093,10 @@ func headersClosesConnP[K any, U any](hdrs map[K]U) bool {
 func respClosesConnP[V any](resp0 map[AlSym]V) bool {
 	resp := func() any { if (0 == 1) { return alSym("resp") }; return resp0 }()
 	hdrs := alGet(resp, alSym(":headers"))
-	return alAnd(
-		mapp(hdrs),
-		func() any {
-			return alAnd(
-				(alLen(hdrs) > 0),
-				func() any {
-					return alAnd(
-						(!((alLen(hdrs) == 1) && alHas(hdrs, "content-type"))),
-						func() any {
-							return headersClosesConnP(hdrs)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (mapp(hdrs) &&
+		(alLen(hdrs) > 0) &&
+		(!((alLen(hdrs) == 1) && alHas(hdrs, "content-type"))) &&
+		alTruthy(headersClosesConnP(hdrs)))
 }
 
 // Returns a complete wire line for either built-in media type without converting or sanitizing it.
@@ -3408,7 +3315,7 @@ func serveResponse[W any](fd int64, resp0 map[AlSym]W, ka bool, headP bool, wrTm
 				alLen(body),
 				nil,
 			)
-			return alAnd(writeHttpWire(fd, wire, wrTmo), func() any { return ka })
+			return (alTruthy(writeHttpWire(fd, wire, wrTmo)) && alTruthy(ka))
 		} else {
 			keep := alAnd(
 				ka,
@@ -3416,7 +3323,7 @@ func serveResponse[W any](fd int64, resp0 map[AlSym]W, ka bool, headP bool, wrTm
 					return ((!alTruthy(statusInterimP(status))) && (!alTruthy(respClosesConnP(resp))))
 				},
 			)
-			return alAnd(writeHttpResponse(fd, resp, keep, wrTmo, headP), func() any { return keep })
+			return (alTruthy(writeHttpResponse(fd, resp, keep, wrTmo, headP)) && alTruthy(keep))
 		}
 	}
 }
@@ -5280,14 +5187,10 @@ func poolHeadersSafeP[K any, U any](headers map[K]U, keys []K) bool {
 		return true
 	} else {
 		name := asciiLower(trimOws(alStr(alHead(keys))))
-		return alAnd(
-			(!(alEqual(name, "transfer-encoding") ||
+		return ((!(alEqual(name, "transfer-encoding") ||
 				alEqual(name, "content-length") ||
-				alEqual(name, "connection"))),
-			func() any {
-				return poolHeadersSafeP(headers, alTail(keys))
-			},
-		)
+				alEqual(name, "connection"))) &&
+			alTruthy(poolHeadersSafeP(headers, alTail(keys))))
 	}
 }
 

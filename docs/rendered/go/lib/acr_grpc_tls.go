@@ -337,39 +337,35 @@ func tlsTicketExtensions(msg string, off int64, end int64) bool {
 // Tickets are deliberately not cached, but must still have well-formed vectors.
 func tlsTicketOk(msg string) bool {
 	end := alLen(msg)
-	return alAnd(
-		(end >= 17),
-		func() any {
-			return func() any {
-				ticket := alWrap((13 + alAt(msg, 12)))
-				return alAnd(
-					(alWrap((ticket + 2)) <= end),
-					func() any {
-						return func() any {
-							n := gc.rdU16(msg, ticket)
-							ext := alWrap((alWrap((ticket + 2)) + n))
-							return alAnd(
-								(n > 0),
-								func() any {
-									return alAnd(
-										(alWrap((ext + 2)) <= end),
-										func() any {
-											return alAnd(
-												(alWrap((alWrap((ext + 2)) + gc.rdU16(msg, ext))) == end),
-												func() any {
-													return tlsTicketExtensions(msg, alWrap((ext + 2)), end)
-												},
-											)
-										},
-									)
-								},
-							)
-						}()
-					},
-				)
-			}()
-		},
-	)
+	return ((end >= 17) &&
+		alTruthy(func() any {
+			ticket := alWrap((13 + alAt(msg, 12)))
+			return alAnd(
+				(alWrap((ticket + 2)) <= end),
+				func() any {
+					return func() any {
+						n := gc.rdU16(msg, ticket)
+						ext := alWrap((alWrap((ticket + 2)) + n))
+						return alAnd(
+							(n > 0),
+							func() any {
+								return alAnd(
+									(alWrap((ext + 2)) <= end),
+									func() any {
+										return alAnd(
+											(alWrap((alWrap((ext + 2)) + gc.rdU16(msg, ext))) == end),
+											func() any {
+												return tlsTicketExtensions(msg, alWrap((ext + 2)), end)
+											},
+										)
+									},
+								)
+							},
+						)
+					}()
+				},
+			)
+		}()))
 }
 
 // A bounded in-progress post-handshake message, with fragments held newest first.
@@ -435,28 +431,24 @@ func trWriteAll(tr h2.H2transport, data string, tmo int64) bool {
 	}
 	if false {
 		var me AlPid[h2.H2transportreply] = self()
-		return alAnd(
-			grpcSend(writer, h2.h2trwrite(me, data, tmo)),
-			func() any {
-				return func() any {
-					w := func() any {
-						__xar_msg := alRecvTimeout(tmo) // recv-match
-						if __xar_msg == nil {
-							return nil
-						} else {
-							__xar_m_2 := alAt(__xar_msg, 1)
-							if false {
-								if alEqual(from, writer) {
-									return wrote
-								}
+		return (alTruthy(grpcSend(writer, h2.h2trwrite(me, data, tmo))) &&
+			alTruthy(func() any {
+				w := func() any {
+					__xar_msg := alRecvTimeout(tmo) // recv-match
+					if __xar_msg == nil {
+						return nil
+					} else {
+						__xar_m_2 := alAt(__xar_msg, 1)
+						if false {
+							if alEqual(from, writer) {
+								return wrote
 							}
-							return nil
 						}
-					}()
-					return ((!(w == nil)) && (w >= alLen(data)))
+						return nil
+					}
 				}()
-			},
-		)
+				return ((!(w == nil)) && (w >= alLen(data)))
+			}()))
 	}
 	panic("non-exhaustive")
 }

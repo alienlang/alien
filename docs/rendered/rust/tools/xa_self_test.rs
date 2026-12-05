@@ -1,10 +1,19 @@
-// [Alien pure view (rust) | 761 fns, 0 structs | 331 effectful]
+// [Alien pure view (rust) | 770 fns, 0 structs | 331 effectful]
 // effects: sys-exec=117, spawn=13, io=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -144,7 +153,7 @@ pub fn xat_rstrip_nl(s: Val) -> Val {
 pub fn xat_trim_left(s: Val, idx: Val, n: Val) -> Val {
     if (idx >= n) {
         n
-    } else if al_truthy(xat_is_ws_cc(al_at(s, idx))) {
+    } else if al_truthy(&(xat_is_ws_cc(al_at(s, idx)))) {
         xat_trim_left(s, al_wrap((idx + 1)), n)
     } else {
         idx
@@ -155,7 +164,7 @@ pub fn xat_trim_left(s: Val, idx: Val, n: Val) -> Val {
 pub fn xat_trim_right(s: Val, end: Val, lo: Val) -> Val {
     if (end <= lo) {
         lo
-    } else if al_truthy(xat_is_ws_cc(al_at(s, al_wrap((end - 1))))) {
+    } else if al_truthy(&(xat_is_ws_cc(al_at(s, al_wrap((end - 1)))))) {
         xat_trim_right(s, al_wrap((end - 1)), lo)
     } else {
         end
@@ -342,7 +351,7 @@ pub fn xat_gen_range_loop(cur: Val, lim: Val, acc: Val) -> Val {
 pub fn xat_check_all_tokens(s: Val, toks: Val) -> Val {
     if toks.is_none() {
         None
-    } else if al_truthy(xat_contains(s, head(toks))) {
+    } else if al_truthy(&(xat_contains(s, head(toks)))) {
         xat_check_all_tokens(s, tail(toks))
     } else {
         concat("missing token: ", head(toks))
@@ -372,7 +381,7 @@ pub fn xat_which_loop(name: Val, dirs: Val) -> Val {
     } else {
         let p = concat(head(dirs), "/", name);
         let st = sys_stat(p);
-        if ((!st.is_none()) && (!(al_truthy(nth(3, st)))) && (!((nth(2, st) & 73) == 0))) {
+        if ((!st.is_none()) && (!(al_truthy(&(nth(3, st))))) && (!((nth(2, st) & 73) == 0))) {
             p
         } else {
             xat_which_loop(name, tail(dirs))
@@ -414,7 +423,7 @@ pub fn xat_td_of(path: Val) -> Val {
             path
         } else {
             let nxt = al_wrap((sl + 1));
-            if al_truthy(string_eq_at(path, nxt, "c_")) {
+            if al_truthy(&(string_eq_at(path, nxt, "c_"))) {
                 let sl2 = string_find(path, "/", nxt);
                 if (sl2 < 0) {
                     path
@@ -437,7 +446,7 @@ pub fn xat_skip(tool: Val, label: Val, ref_path: Val) -> Val {
         None;
     } else {
         let lp = concat(td, "/skips.log");
-        let old = (if al_truthy(xat_stat_exists(lp)) { read_file(lp) } else { "" });
+        let old = (if al_truthy(&(xat_stat_exists(lp))) { read_file(lp) } else { "" });
         write_file(lp, concat(old, tool, "|", label, "\n"));
     }
     None
@@ -447,7 +456,7 @@ pub fn xat_skip(tool: Val, label: Val, ref_path: Val) -> Val {
 // !caps: !fs
 pub fn xat_read_skips(td: Val) -> Val {
     let lp = concat(td, "/skips.log");
-    if al_truthy(xat_stat_exists(lp)) {
+    if al_truthy(&(xat_stat_exists(lp))) {
         read_file(lp)
     } else {
         ""
@@ -474,7 +483,7 @@ pub fn xat_lean_path() -> Val {
 /// Returns t (after printing/logging a [SKIP]) when lean is missing, nil when present.
 // !caps: (!io !fs !exec)
 pub fn xat_lean_skip(label: Val, ref_path: Val) -> Val {
-    if al_truthy(xat_has_lean_p()) {
+    if al_truthy(&(xat_has_lean_p())) {
         None
     } else {
         xat_skip("lean", label, ref_path);
@@ -535,7 +544,7 @@ pub fn xat_check_ldd_static(bin: Val, label: Val) -> Val {
     } else {
         let res = sys_exec(vec![ldd, bin], "");
         let comb = string_downcase(concat(head(tail(res)), nth(2, res)));
-        if al_truthy(xat_contains(comb, "not a dynamic executable")) {
+        if al_truthy(&(xat_contains(comb, "not a dynamic executable"))) {
             None
         } else {
             concat(label, " ldd not static: ", xat_trunc(comb, 200))
@@ -562,7 +571,7 @@ pub fn xat_count_insn_lines_loop(s: Val, pos: Val, acc: Val) -> Val {
 
 /// "" when the disassembly looks sane, else the failure reason.
 pub fn xat_objdump_verdict(out: Val, label: Val) -> Val {
-    if al_truthy(xat_contains(out, "(bad)")) {
+    if al_truthy(&(xat_contains(out, "(bad)"))) {
         concat(label, " objdump found (bad) opcode")
     } else if (xat_count_insn_lines_loop(out, 0, 0) < xat_min_objdump_insns()) {
         concat(label, " objdump produced no usable disassembly (", (xat_count_insn_lines_loop(out, 0, 0)).to_string(), " instruction lines, expected >= ", xat_min_objdump_insns().to_string(), "); tool present but unusable")
@@ -665,7 +674,7 @@ pub fn xat_check_objdump_elf_run(od: Val, bin: Val, label: Val) -> Val {
 // !caps: !exec
 pub fn xat_compile_elf(comp: Val, entry: Val, src_path: Val, out_bin: Val, label: Val) -> Val {
     let (ok, out, err) = xat_exec_check(vec![comp, "--call", entry, "--aln-file-arg", src_path, "--out-elf", out_bin], "", label);
-    if al_truthy(ok) {
+    if al_truthy(&(ok)) {
         None
     } else {
         out
@@ -738,7 +747,7 @@ pub fn xat_dm_rpc(sock: Val, req: Val, timeout_ms: Val) -> Val {
         None
     } else {
         let wok = unix_write_bounded(fd, req, 5000);
-        let line = (if al_truthy(wok) { unix_read_line_bounded(fd, 65535, timeout_ms) } else { None });
+        let line = (if al_truthy(&(wok)) { unix_read_line_bounded(fd, 65535, timeout_ms) } else { None });
         let _cl = unix_close(fd);
         line
     }
@@ -759,10 +768,10 @@ pub fn xat_dm_kill_pid(pid: Val, sock: Val, pidf: Val) -> Val {
             ""
         );
     }
-    if (stringp(sock) && (sock.len() > 0) && al_truthy(xat_stat_exists(sock))) {
+    if (stringp(sock) && (sock.len() > 0) && al_truthy(&(xat_stat_exists(sock)))) {
         sys_unlink(sock);
     }
-    if (stringp(pidf) && (pidf.len() > 0) && al_truthy(xat_stat_exists(pidf))) {
+    if (stringp(pidf) && (pidf.len() > 0) && al_truthy(&(xat_stat_exists(pidf)))) {
         sys_unlink(pidf);
     }
     None
@@ -773,7 +782,7 @@ pub fn xat_dm_kill_pid(pid: Val, sock: Val, pidf: Val) -> Val {
 pub fn xat_dm_start(comp: Val, td: Val, tag: Val) -> Val {
     let sock = xat_path_join(td, concat("dm_", tag, ".sock"));
     let pidf = xat_path_join(td, concat("dm_", tag, ".pid"));
-    if ((sock.len() > 100) || (!al_truthy(xat_dm_path_safe_p(sock)))) {
+    if ((sock.len() > 100) || (!al_truthy(&(xat_dm_path_safe_p(sock))))) {
         None
     } else {
         let sh_cmd = "set -eu; c=$(readlink -f -- \"$1\" 2>/dev/null || printf '%s' \"$1\"); fp=$(stat -Lc '%d:%i:%s:%Y' -- \"$c\" 2>/dev/null); cwd=$(pwd -P); \"$c\" --call xa-unix-daemon-serve-air --arg \"$2\" </dev/null >/dev/null 2>&1 & pid=$!; printf '%s\\n' \"$pid\" > \"$3\"; i=0; while [ ! -S \"$2\" ] && [ \"$i\" -lt 200 ]; do kill -0 \"$pid\" 2>/dev/null || { rm -f -- \"$3\"; exit 1; }; sleep 0.01; i=$((i+1)); done; if [ ! -S \"$2\" ]; then kill -TERM \"$pid\" 2>/dev/null || true; sleep 0.05; kill -KILL \"$pid\" 2>/dev/null || true; rm -f -- \"$2\" \"$3\"; exit 1; fi; printf '%s\\n%s\\n%s\\n' \"$pid\" \"$fp\" \"$cwd\"";
@@ -816,10 +825,10 @@ pub fn xat_dm_stop(dm: Val) -> Val {
         let pidf = al_at(dm, 4);
         let bye = xat_dm_rpc(sock, "(quit)\n", 2000);
         if (stringp(bye) && (xat_trim(bye) == "BYE")) {
-            if al_truthy(xat_stat_exists(sock)) {
+            if al_truthy(&(xat_stat_exists(sock))) {
                 sys_unlink(sock);
             }
-            if al_truthy(xat_stat_exists(pidf)) {
+            if al_truthy(&(xat_stat_exists(pidf))) {
                 sys_unlink(pidf);
             }
             None
@@ -848,7 +857,7 @@ pub fn xat_dm_kill_leftovers(td: Val) -> Val {
 /// Invoke a standalone cold compiler subprocess (`-O1` packed or `-O2`) to compile `lp` to ELF `bp`, returning `(values ok combined-output)`.
 // !caps: !exec
 pub fn xat_dm_cold_compile(comp: Val, lp: Val, bp: Val, o2: Val) -> Val {
-    let entry = (if al_truthy(o2) { "xa-compile-air-m4b-elf-o2" } else { "xa-compile-air-m4b-elf-packed" });
+    let entry = (if al_truthy(&(o2)) { "xa-compile-air-m4b-elf-o2" } else { "xa-compile-air-m4b-elf-packed" });
     let r = sys_exec(vec![comp, "--call", entry, "--aln-file-arg", lp, "--out-elf", bp], "");
     ((head(r) == 0), concat(head(tail(r)), nth(2, r)))
 }
@@ -867,17 +876,17 @@ pub fn xat_dm_compile_ex(dm: Val, comp: Val, lp: Val, bp: Val, o2: Val) -> Val {
         let cwd = al_at(dm, 3);
         let alp = xat_dm_abs(lp, cwd);
         let abp = xat_dm_abs(bp, cwd);
-        if (!(al_truthy(xat_dm_path_safe_p(alp)) &&
-            al_truthy(xat_dm_path_safe_p(abp)) &&
-            al_truthy(xat_dm_path_safe_p(cwd)))) {
+        if (!(al_truthy(&(xat_dm_path_safe_p(alp))) &&
+            al_truthy(&(xat_dm_path_safe_p(abp))) &&
+            al_truthy(&(xat_dm_path_safe_p(cwd))))) {
             let (ok, msg) = xat_dm_cold_compile(comp, lp, bp, o2);
             (ok, msg, true)
         } else {
-            let req = concat("(compile-v2 \"", xat_dm_escape(alp), "\" \"", xat_dm_escape(abp), "\" nil t t ", (if al_truthy(o2) { "t" } else { "nil" }), " nil nil nil nil \"", fp, "\" \"", xat_dm_escape(cwd), "\")\n");
+            let req = concat("(compile-v2 \"", xat_dm_escape(alp), "\" \"", xat_dm_escape(abp), "\" nil t t ", (if al_truthy(&(o2)) { "t" } else { "nil" }), " nil nil nil nil \"", fp, "\" \"", xat_dm_escape(cwd), "\")\n");
             let reply = xat_dm_rpc(sock, req, 60000);
-            if (stringp(reply) && al_truthy(xat_startswith(reply, "OK "))) {
+            if (stringp(reply) && al_truthy(&(xat_startswith(reply, "OK ")))) {
                 (true, (&reply[3..reply.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), true)
-            } else if (stringp(reply) && al_truthy(xat_startswith(reply, "ERR "))) {
+            } else if (stringp(reply) && al_truthy(&(xat_startswith(reply, "ERR ")))) {
                 (None, (&reply[4..reply.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), true)
             } else {
                 xat_dm_stop(dm);
@@ -899,7 +908,7 @@ pub fn xat_dm_compile(dm: Val, comp: Val, lp: Val, bp: Val, o2: Val) -> Val {
 // !caps: (!fs !net !exec)
 pub fn xat_dm_compile_elf(dm: Val, comp: Val, lp: Val, bp: Val, o2: Val, label: Val) -> Val {
     let (ok, out) = xat_dm_compile(dm, comp, lp, bp, o2);
-    if al_truthy(ok) {
+    if al_truthy(&(ok)) {
         None
     } else {
         concat(label, " failed: ", xat_trunc(out, 240))
@@ -910,7 +919,7 @@ pub fn xat_dm_compile_elf(dm: Val, comp: Val, lp: Val, bp: Val, o2: Val, label: 
 // !caps: (!fs !net !exec)
 pub fn xat_dm_expect_fail_tokens(dm: Val, comp: Val, lp: Val, bp: Val, o2: Val, toks: Val, label: Val) -> Val {
     let (ok, comb, _h) = xat_dm_compile_ex(dm, comp, lp, bp, o2);
-    if al_truthy(ok) {
+    if al_truthy(&(ok)) {
         concat(label, " expected non-zero rc, got 0 (out=", xat_trunc(comb, 180), ")")
     } else {
         let miss = xat_check_all_tokens(comb, toks);
@@ -920,7 +929,7 @@ pub fn xat_dm_expect_fail_tokens(dm: Val, comp: Val, lp: Val, bp: Val, o2: Val, 
             concat(label, " ", miss, " in: ", xat_trunc(comb, 200))
         } else {
             let (ok2, comb2) = xat_dm_cold_compile(comp, lp, bp, o2);
-            if al_truthy(ok2) {
+            if al_truthy(&(ok2)) {
                 concat(label, " expected non-zero rc, got 0 (out=", xat_trunc(comb2, 180), ")")
             } else {
                 let miss2 = xat_check_all_tokens(comb2, toks);
@@ -937,7 +946,7 @@ pub fn xat_dm_expect_fail_tokens(dm: Val, comp: Val, lp: Val, bp: Val, o2: Val, 
 /// Unlink a non-empty file path only if it currently exists on disk.
 // !caps: !fs
 pub fn xat_safe_unlink(path: Val) -> Val {
-    if (stringp(path) && (path.len() > 0) && al_truthy(xat_stat_exists(path))) {
+    if (stringp(path) && (path.len() > 0) && al_truthy(&(xat_stat_exists(path)))) {
         sys_unlink(path)
     } else {
         None
@@ -1278,6 +1287,13 @@ pub fn xat_is_defun_head(hd: Val) -> Val {
     )
 }
 
+/// Match the two definition heads a `(trait ...)` body may use for a default method. The private `def-` and
+/// `defun-local` heads are not among them (`xa-tr-trait-def-head-p` in `src/xa_comp_traits.aln` is the
+/// compiler's own answer), so a trait entry written with one is never audited here as a default method.
+pub fn xat_is_trait_def_head(hd: Val) -> Val {
+    (al_eq(hd, sym("defun")) || al_eq(hd, sym("def")))
+}
+
 /// Match `struct` / `defstruct` definition heads during arity collection.
 pub fn xat_is_struct_head(hd: Val) -> Val {
     (al_eq(hd, sym("defstruct")) || al_eq(hd, sym("struct")))
@@ -1321,7 +1337,7 @@ pub fn xat_eff_param_valid_p(nm: Val) -> Val {
 pub fn xat_tparams_valid_p(tps: Val, seen: Val, allow_eff: Val, allow_con: Val) -> Val {
     if tps.is_none() {
         true
-    } else if (pairp(tps) && pairp(head(tps)) && al_truthy(allow_con)) {
+    } else if (pairp(tps) && pairp(head(tps)) && al_truthy(&(allow_con))) {
         let ent = head(tps);
         if (xat_proper_list_p(ent).is_none() ||
             pairp(tail(ent)).is_none() ||
@@ -1340,7 +1356,7 @@ pub fn xat_tparams_valid_p(tps: Val, seen: Val, allow_eff: Val, allow_con: Val) 
         if ((nm == "t") || seen.contains_key(nm)) {
             None
         } else if ((nm.len() > 0) && (al_at(nm, 0) == 33)) {
-            if (al_truthy(allow_eff) && al_truthy(xat_eff_param_valid_p(nm))) {
+            if (al_truthy(&(allow_eff)) && al_truthy(&(xat_eff_param_valid_p(nm)))) {
                 xat_tparams_valid_p(tail(tps), map_put(seen, nm, true), allow_eff, allow_con)
             } else {
                 None
@@ -1374,7 +1390,7 @@ pub fn xat_hdr_sym(hdr: Val, allow_eff: Val, allow_con: Val) -> Val {
         symbolp(head(hdr)) &&
         (!(string_downcase(head(hdr).to_string()) == "t")) &&
         pairp(tail(hdr)) &&
-        al_truthy(xat_tparams_valid_p(tail(hdr), HashMap::new(), allow_eff, allow_con))) {
+        al_truthy(&(xat_tparams_valid_p(tail(hdr), HashMap::new(), allow_eff, allow_con)))) {
         head(hdr)
     } else {
         None
@@ -1422,66 +1438,75 @@ pub fn xat_is_type_spec(t0: Val, tpset: Val, tdecls: Val) -> Val {
             (
                 (s == "int") ||
                 (
-                    (s == "fixnum") ||
+                    (s == "integer") ||
                     (
-                        (s == "f64") ||
+                        (s == "fixnum") ||
                         (
-                            (s == "float") ||
+                            (s == "num") ||
                             (
-                                (s == "str") ||
+                                (s == "number") ||
                                 (
-                                    (s == "string") ||
+                                    (s == "f64") ||
                                     (
-                                        (s == "sym") ||
+                                        (s == "float") ||
                                         (
-                                            (s == "symbol") ||
+                                            (s == "str") ||
                                             (
-                                                (s == "bool") ||
+                                                (s == "string") ||
                                                 (
-                                                    (s == "boolean") ||
+                                                    (s == "sym") ||
                                                     (
-                                                        (s == "any") ||
+                                                        (s == "symbol") ||
                                                         (
-                                                            (s == "list") ||
+                                                            (s == "bool") ||
                                                             (
-                                                                (s == "pair") ||
+                                                                (s == "boolean") ||
                                                                 (
-                                                                    (s == "vec") ||
+                                                                    (s == "any") ||
                                                                     (
-                                                                        (s == "vector") ||
+                                                                        (s == "list") ||
                                                                         (
-                                                                            (s == "pvec") ||
+                                                                            (s == "pair") ||
                                                                             (
-                                                                                (s == "!vec") ||
+                                                                                (s == "vec") ||
                                                                                 (
-                                                                                    (s == "map") ||
+                                                                                    (s == "vector") ||
                                                                                     (
-                                                                                        (s == "!map") ||
+                                                                                        (s == "pvec") ||
                                                                                         (
-                                                                                            (s == "slice") ||
+                                                                                            (s == "!vec") ||
                                                                                             (
-                                                                                                (s == "f64-vec") ||
+                                                                                                (s == "map") ||
                                                                                                 (
-                                                                                                    (s == "i64-vec") ||
+                                                                                                    (s == "!map") ||
                                                                                                     (
-                                                                                                        (s == "f32-vec") ||
+                                                                                                        (s == "slice") ||
                                                                                                         (
-                                                                                                            (s == "i32-vec") ||
+                                                                                                            (s == "f64-vec") ||
                                                                                                             (
-                                                                                                                (s == "u8-vec") ||
+                                                                                                                (s == "i64-vec") ||
                                                                                                                 (
-                                                                                                                    (s == "pid") ||
+                                                                                                                    (s == "f32-vec") ||
                                                                                                                     (
-                                                                                                                        (s == "bytes") ||
+                                                                                                                        (s == "i32-vec") ||
                                                                                                                         (
-                                                                                                                            (s == "fn") ||
+                                                                                                                            (s == "u8-vec") ||
                                                                                                                             (
-                                                                                                                                (s == "function") ||
+                                                                                                                                (s == "pid") ||
                                                                                                                                 (
-                                                                                                                                    (s == "?") ||
+                                                                                                                                    (s == "bytes") ||
                                                                                                                                     (
-                                                                                                                                        (s == "tuple") ||
-                                                                                                                                        ((s == "future") || ((s == "values") || (tpset.contains_key(s) || tdecls.contains_key(s))))
+                                                                                                                                        (s == "fn") ||
+                                                                                                                                        (
+                                                                                                                                            (s == "function") ||
+                                                                                                                                            (
+                                                                                                                                                (s == "?") ||
+                                                                                                                                                (
+                                                                                                                                                    (s == "tuple") ||
+                                                                                                                                                    ((s == "future") || ((s == "values") || (tpset.contains_key(s) || tdecls.contains_key(s))))
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
                                                                                                                                     )
                                                                                                                                 )
                                                                                                                             )
@@ -1532,7 +1557,7 @@ pub fn xat_struct_fields(f: Val, tpset: Val, tdecls: Val) -> Val {
             if (symbolp(head(f0)) &&
                 pairp(tail(f0)) &&
                 tail(tail(f0)).is_none() &&
-                al_truthy(xat_is_type_spec(nth(1, f0), tpset, tdecls))) {
+                al_truthy(&(xat_is_type_spec(nth(1, f0), tpset, tdecls)))) {
                 r2
             } else {
                 f0
@@ -1574,7 +1599,7 @@ pub fn xat_params_arity(ps: Val, acc: Val) -> Val {
     if pairp(ps).is_none() {
         acc
     } else {
-        xat_params_arity(tail(ps), (if al_truthy(xat_rest_marker_p(head(ps))) { acc } else { al_wrap((acc + 1)) }))
+        xat_params_arity(tail(ps), (if al_truthy(&(xat_rest_marker_p(head(ps)))) { acc } else { al_wrap((acc + 1)) }))
     }
 }
 
@@ -1583,7 +1608,7 @@ pub fn xat_params_arity(ps: Val, acc: Val) -> Val {
 pub fn xat_params_fixed_arity(ps: Val, acc: Val) -> Val {
     if pairp(ps).is_none() {
         (acc, None)
-    } else if al_truthy(xat_rest_marker_p(head(ps))) {
+    } else if al_truthy(&(xat_rest_marker_p(head(ps)))) {
         (acc, true)
     } else {
         xat_params_fixed_arity(tail(ps), al_wrap((acc + 1)))
@@ -1668,7 +1693,7 @@ pub fn xat_lam_bind_sym(spec: Val) -> Val {
         symbolp(head(spec)) &&
         pairp(tail(spec)) &&
         tail(tail(spec)).is_none() &&
-        (!al_truthy(xat_type_is_unique_p(head(tail(spec)))))) {
+        (!al_truthy(&(xat_type_is_unique_p(head(tail(spec))))))) {
         head(spec)
     } else {
         None
@@ -1694,10 +1719,10 @@ pub fn xat_strip_contracts(rest: Val) -> Val {
         let f0 = head(rest);
         if (pairp(f0) &&
             symbolp(head(f0)) &&
-            al_truthy({
+            al_truthy(&({
                 let hn = string_downcase(head(f0).to_string());
                 ((hn == "requires") || ((hn == "ensures") || (hn == "decreases")))
-            })) {
+            }))) {
             xat_strip_contracts(tail(rest))
         } else {
             rest
@@ -1713,10 +1738,10 @@ pub fn xat_eff_list_p(xs: Val) -> Val {
         true
     } else if (pairp(xs) &&
         symbolp(head(xs)) &&
-        al_truthy({
+        al_truthy(&({
             let s = head(xs).to_string();
             ((s.len() > 0) && (al_at(s, 0) == 33))
-        })) {
+        }))) {
         xat_eff_list_p(tail(xs))
     } else {
         None
@@ -1728,12 +1753,12 @@ pub fn xat_strip_cap(rest: Val) -> Val {
     if (pairp(rest) && pairp(tail(rest))) {
         let c0 = head(rest);
         if (symbolp(c0) &&
-            al_truthy({
+            al_truthy(&({
                 let s = c0.to_string();
                 ((s.len() > 0) && (al_at(s, 0) == 33))
-            })) {
+            }))) {
             tail(rest)
-        } else if (pairp(c0) && al_truthy(xat_eff_list_p(c0))) {
+        } else if (pairp(c0) && al_truthy(&(xat_eff_list_p(c0)))) {
             tail(rest)
         } else {
             rest
@@ -1758,18 +1783,87 @@ pub fn xat_defun_body(f: Val) -> Val {
     xat_strip_contracts(xat_strip_cap(body0))
 }
 
+/// Test whether a trait body entry is the Wave-T11 `:super` keyword introducing a supertrait specification.
+pub fn xat_super_kw_p(x: Val) -> Val {
+    (symbolp(x) && ((!x.is_none()) && (string_downcase(x.to_string()) == ":super")))
+}
+
+/// Trait body entries with every `:super <spec>` pair dropped, so method collection and shape checks never read
+/// a supertrait specification as a method signature.
+pub fn xat_trait_members(ms: Val, acc: Val) -> Val {
+    if pairp(ms).is_none() {
+        reverse(acc)
+    } else if al_truthy(&(xat_super_kw_p(head(ms)))) {
+        xat_trait_members((if pairp(tail(ms)) { tail(tail(ms)) } else { None }), acc)
+    } else {
+        xat_trait_members(tail(ms), cons(head(ms), acc))
+    }
+}
+
+/// The `(Trait Type)` header of an `(impl ...)` form, skipping a Wave-T11 leading constraint list
+/// `((a Ord))` whose first entry is itself a pair, or nil when the form carries no header.
+pub fn xat_impl_hdr(f: Val) -> Val {
+    if (pairp(f) && (pairp(tail(f)) && pairp(head(tail(f))))).is_none() {
+        None
+    } else if pairp(head(head(tail(f)))) {
+        if pairp(tail(tail(f))) {
+            nth(2, f)
+        } else {
+            None
+        }
+    } else {
+        head(tail(f))
+    }
+}
+
+/// The method clauses of an `(impl ...)` form, skipping its header and any Wave-T11 leading constraint list.
+pub fn xat_impl_clauses_of(f: Val) -> Val {
+    if (pairp(f) && (pairp(tail(f)) && pairp(head(tail(f))))).is_none() {
+        None
+    } else if pairp(head(head(tail(f)))) {
+        if pairp(tail(tail(f))) {
+            tail(tail(tail(f)))
+        } else {
+            None
+        }
+    } else {
+        tail(tail(f))
+    }
+}
+
 /// Register each Wave-T9C trait method signature `(m ((x a) ...) -> T)` as a callable name with its arity, so
-/// calls that dispatch through the trait are neither unbound nor mis-arity in the static audit.
+/// calls that dispatch through the trait are neither unbound nor mis-arity in the static audit. A Wave-T11
+/// default method `(def lt ((x a) ...) -> T body)` registers under its own name, never under `def`.
 pub fn xat_add_trait_methods(sigs: Val, arities: Val, names: Val) -> Val {
+    xat_add_trait_methods_loop(xat_trait_members(sigs, None), arities, names)
+}
+
+/// Fold trait body entries (already `:super`-filtered) into the arity and name tables.
+pub fn xat_add_trait_methods_loop(sigs: Val, arities: Val, names: Val) -> Val {
     if pairp(sigs).is_none() {
         (arities, names)
     } else {
-        let sg = head(sigs);
-        if (pairp(sg) && (!head(sg).is_none()) && symbolp(head(sg)) && pairp(tail(sg))) {
-            let (ar, _var) = xat_params_fixed_arity(head(tail(sg)), 0);
-            xat_add_trait_methods(tail(sigs), map_put(arities, head(sg).to_string(), ar), cons(head(sg).to_string(), names))
+        let sg0 = head(sigs);
+        let defp = if pairp(sg0) {
+            if symbolp(head(sg0)) {
+                if (!head(sg0).is_none()) {
+                    (if al_truthy(&(xat_is_defun_head(head(sg0)))) { pairp(tail(sg0)) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
-            xat_add_trait_methods(tail(sigs), arities, names)
+            None
+        };
+        let nm = (if al_truthy(&(defp)) { xat_def_hdr_sym(head(tail(sg0))) } else { (if pairp(sg0) { head(sg0) } else { None }) });
+        let ps = (if al_truthy(&(defp)) { (if pairp(tail(tail(sg0))) { nth(2, sg0) } else { None }) } else { (if pairp(tail(sg0)) { head(tail(sg0)) } else { None }) });
+        if ((!nm.is_none()) && symbolp(nm) && (!ps.is_none())) {
+            let (ar, _var) = xat_params_fixed_arity(ps, 0);
+            xat_add_trait_methods_loop(tail(sigs), map_put(arities, nm.to_string(), ar), cons(nm.to_string(), names))
+        } else {
+            xat_add_trait_methods_loop(tail(sigs), arities, names)
         }
     }
 }
@@ -1781,13 +1875,13 @@ pub fn xat_collect_arities_loop(forms: Val, arities: Val, names: Val, tdecls: Va
     } else {
         let f = head(forms);
         if (pairp(f) && symbolp(head(f))) {
-            if (al_truthy(xat_is_defun_head(head(f))) && pairp(tail(f)) && pairp(tail(tail(f)))) {
+            if (al_truthy(&(xat_is_defun_head(head(f)))) && pairp(tail(f)) && pairp(tail(tail(f)))) {
                 let hsym = xat_def_hdr_sym(head(tail(f)));
                 if (!hsym.is_none()) {
                     let (ar, is_var) = xat_params_fixed_arity(nth(2, f), 0);
                     let nm = hsym.to_string();
                     let a1 = map_put(arities, nm, ar);
-                    let a2 = (if al_truthy(is_var) { map_put(a1, xat_varfn_key(nm), true) } else { a1 });
+                    let a2 = (if al_truthy(&(is_var)) { map_put(a1, xat_varfn_key(nm), true) } else { a1 });
                     xat_collect_arities_loop(tail(forms), a2, cons(nm, names), tdecls)
                 } else {
                     xat_collect_arities_loop(tail(forms), arities, names, tdecls)
@@ -1798,7 +1892,7 @@ pub fn xat_collect_arities_loop(forms: Val, arities: Val, names: Val, tdecls: Va
                 (!xat_type_hdr_sym(head(tail(f))).is_none())) {
                 let (a1, n1) = xat_add_trait_methods(tail(tail(f)), arities, names);
                 xat_collect_arities_loop(tail(forms), a1, n1, tdecls)
-            } else if (al_truthy(xat_is_struct_head(head(f))) && pairp(tail(f))) {
+            } else if (al_truthy(&(xat_is_struct_head(head(f)))) && pairp(tail(f))) {
                 let hsym = xat_type_hdr_sym(head(tail(f)));
                 if (!hsym.is_none()) {
                     let nstr = string_downcase(hsym.to_string());
@@ -1829,7 +1923,7 @@ pub fn xat_collect_type_names_loop(forms: Val, acc: Val) -> Val {
     } else {
         let f = head(forms);
         if (pairp(f) && symbolp(head(f))) {
-            if (al_truthy(xat_is_type_head(head(f))) &&
+            if (al_truthy(&(xat_is_type_head(head(f)))) &&
                 pairp(tail(f)) &&
                 pairp(tail(tail(f))) &&
                 tail(tail(tail(f))).is_none()) {
@@ -1839,7 +1933,7 @@ pub fn xat_collect_type_names_loop(forms: Val, acc: Val) -> Val {
                 } else {
                     xat_collect_type_names_loop(tail(forms), acc)
                 }
-            } else if (al_truthy(xat_is_struct_head(head(f))) && pairp(tail(f))) {
+            } else if (al_truthy(&(xat_is_struct_head(head(f)))) && pairp(tail(f))) {
                 let hsym = xat_type_hdr_sym(head(tail(f)));
                 if (!hsym.is_none()) {
                     xat_collect_type_names_loop(tail(forms), cons(string_downcase(hsym.to_string()), acc))
@@ -1882,7 +1976,7 @@ pub fn xat_audit_params(params: Val, bmap: Val, fn_: Val, issues: Val) -> Val {
         (bmap, issues)
     } else if pairp(params).is_none() {
         (bmap, cons(concat(fn_, ":bad_params"), issues))
-    } else if al_truthy(xat_rest_marker_p(head(params))) {
+    } else if al_truthy(&(xat_rest_marker_p(head(params)))) {
         xat_audit_params(tail(params), bmap, fn_, issues)
     } else {
         let ps = xat_param_sym(head(params));
@@ -1984,7 +2078,7 @@ pub fn xat_audit_lam_params(params: Val, bmap: Val, seen: Val, fn_: Val, issues:
         (bmap, issues)
     } else if pairp(params).is_none() {
         (bmap, cons(concat(fn_, ":bad_lambda"), issues))
-    } else if al_truthy(xat_rest_marker_p(head(params))) {
+    } else if al_truthy(&(xat_rest_marker_p(head(params)))) {
         xat_audit_lam_params(tail(params), bmap, seen, fn_, issues)
     } else {
         let ps = xat_lam_bind_sym(head(params));
@@ -2144,20 +2238,20 @@ pub fn xat_audit_thread_steps(fn_: Val, steps: Val, bound: Val, arities: Val, bu
         let st = head(steps);
         if symbolp(st) {
             let sh = st.to_string();
-            let iss1 = (if (st.is_none() || al_truthy(xat_thread_bad_head_p(sh))) { cons(concat(fn_, ":bad_thread:", sh), issues) } else { (if bound.contains_key(sh) { cons(concat(fn_, ":call_local:", sh), issues) } else { (if arities.contains_key(sh) { if al_truthy(xat_arity_call_ok_p(sh, 1, arities)) {
+            let iss1 = (if (st.is_none() || al_truthy(&(xat_thread_bad_head_p(sh)))) { cons(concat(fn_, ":bad_thread:", sh), issues) } else { (if bound.contains_key(sh) { cons(concat(fn_, ":call_local:", sh), issues) } else { (if arities.contains_key(sh) { if al_truthy(&(xat_arity_call_ok_p(sh, 1, arities))) {
                 issues
             } else {
                 cons(concat(fn_, ":arity:", sh), issues)
             } } else { (if builtins.contains_key(sh) { issues } else { cons(concat(fn_, ":unknown:", sh), issues) }) }) }) });
             xat_audit_thread_steps(fn_, tail(steps), bound, arities, builtins, stk, iss1)
-        } else if (pairp(st) && al_truthy(xat_proper_list_p(st))) {
+        } else if (pairp(st) && al_truthy(&(xat_proper_list_p(st)))) {
             let shd = head(st);
             let sargs = tail(st);
             if symbolp(shd).is_none() {
                 xat_audit_thread_steps(fn_, tail(steps), bound, arities, builtins, xat_push_same_bound(sargs, bound, stk), cons(concat(fn_, ":non_sym_head"), issues))
             } else {
                 let sh = shd.to_string();
-                let iss1 = (if (shd.is_none() || al_truthy(xat_thread_bad_head_p(sh))) { cons(concat(fn_, ":bad_thread:", sh), issues) } else { (if bound.contains_key(sh) { cons(concat(fn_, ":call_local:", sh), issues) } else { (if arities.contains_key(sh) { if al_truthy(xat_arity_call_ok_p(sh, al_wrap((xat_list_len(sargs) + 1)), arities)) {
+                let iss1 = (if (shd.is_none() || al_truthy(&(xat_thread_bad_head_p(sh)))) { cons(concat(fn_, ":bad_thread:", sh), issues) } else { (if bound.contains_key(sh) { cons(concat(fn_, ":call_local:", sh), issues) } else { (if arities.contains_key(sh) { if al_truthy(&(xat_arity_call_ok_p(sh, al_wrap((xat_list_len(sargs) + 1)), arities))) {
                     issues
                 } else {
                     cons(concat(fn_, ":arity:", sh), issues)
@@ -2241,7 +2335,7 @@ pub fn xat_audit_walk(fn_: Val, stk: Val, arities: Val, builtins: Val, specials:
                 } else if ((h == "let") || (h == "par-let")) {
                     if (pairp(args).is_none() ||
                         pairp(tail(args)).is_none() ||
-                        (!al_truthy(xat_proper_list_p(tail(args))))) {
+                        (!al_truthy(&(xat_proper_list_p(tail(args)))))) {
                         xat_audit_walk(fn_, rem, arities, builtins, specials, cons(concat(fn_, ":bad_", h), issues))
                     } else {
                         let (nb, stk1, iss1) = xat_audit_let_binds(head(args), bound, bound, fn_, rem, issues);
@@ -2250,7 +2344,7 @@ pub fn xat_audit_walk(fn_: Val, stk: Val, arities: Val, builtins: Val, specials:
                 } else if (h == "let*") {
                     if (pairp(args).is_none() ||
                         pairp(tail(args)).is_none() ||
-                        (!al_truthy(xat_proper_list_p(tail(args))))) {
+                        (!al_truthy(&(xat_proper_list_p(tail(args)))))) {
                         xat_audit_walk(fn_, rem, arities, builtins, specials, cons(concat(fn_, ":bad_let*"), issues))
                     } else {
                         let (nb, stk1, iss1) = xat_audit_letstar_binds(head(args), bound, fn_, rem, issues);
@@ -2260,7 +2354,7 @@ pub fn xat_audit_walk(fn_: Val, stk: Val, arities: Val, builtins: Val, specials:
                     if (pairp(args).is_none() ||
                         pairp(tail(args)).is_none() ||
                         pairp(tail(tail(args))).is_none() ||
-                        (!al_truthy(xat_proper_list_p(tail(tail(args)))))) {
+                        (!al_truthy(&(xat_proper_list_p(tail(tail(args))))))) {
                         xat_audit_walk(fn_, rem, arities, builtins, specials, cons(concat(fn_, ":bad_mv_let"), issues))
                     } else {
                         let (nb, iss1) = xat_audit_mv_vars(head(args), bound, HashMap::new(), fn_, issues);
@@ -2269,7 +2363,7 @@ pub fn xat_audit_walk(fn_: Val, stk: Val, arities: Val, builtins: Val, specials:
                 } else if (h == "lambda") {
                     if (pairp(args).is_none() ||
                         pairp(tail(args)).is_none() ||
-                        (!al_truthy(xat_proper_list_p(tail(args))))) {
+                        (!al_truthy(&(xat_proper_list_p(tail(args)))))) {
                         xat_audit_walk(fn_, rem, arities, builtins, specials, cons(concat(fn_, ":bad_lambda"), issues))
                     } else {
                         let (nb, iss1) = xat_audit_lam_params(head(args), bound, HashMap::new(), fn_, issues);
@@ -2278,8 +2372,8 @@ pub fn xat_audit_walk(fn_: Val, stk: Val, arities: Val, builtins: Val, specials:
                             pairp(rest) &&
                             (symbolp(head(rest)) && ((head(rest).to_string() == "->") && pairp(tail(rest))))
                         );
-                        if (al_truthy(has_arrow) &&
-                            (pairp(tail(tail(rest))).is_none() || al_truthy(xat_type_is_unique_p(head(tail(rest)))))) {
+                        if (al_truthy(&(has_arrow)) &&
+                            (pairp(tail(tail(rest))).is_none() || al_truthy(&(xat_type_is_unique_p(head(tail(rest))))))) {
                             xat_audit_walk(fn_, rem, arities, builtins, specials, cons(concat(fn_, ":bad_lambda"), iss1))
                         } else {
                             xat_audit_walk(fn_, xat_push_same_bound(xat_lambda_body(rest), nb, rem), arities, builtins, specials, iss1)
@@ -2294,7 +2388,7 @@ pub fn xat_audit_walk(fn_: Val, stk: Val, arities: Val, builtins: Val, specials:
                         xat_audit_walk(fn_, cons(cons(head(args), bound), xat_audit_case_push(tail(args), bound, rem)), arities, builtins, specials, issues)
                     }
                 } else if (h == "->>") {
-                    if (pairp(args).is_none() || (!al_truthy(xat_proper_list_p(args)))) {
+                    if (pairp(args).is_none() || (!al_truthy(&(xat_proper_list_p(args))))) {
                         xat_audit_walk(fn_, rem, arities, builtins, specials, cons(concat(fn_, ":bad_thread"), issues))
                     } else {
                         let (stk1, iss1) = xat_audit_thread_steps(fn_, tail(args), bound, arities, builtins, cons(cons(head(args), bound), rem), issues);
@@ -2304,7 +2398,7 @@ pub fn xat_audit_walk(fn_: Val, stk: Val, arities: Val, builtins: Val, specials:
                     xat_audit_walk(fn_, xat_push_same_bound(args, bound, rem), arities, builtins, specials, issues)
                 } else {
                     let arity = arities.get(h);
-                    let iss1 = (if bound.contains_key(h) { cons(concat(fn_, ":call_local:", h), issues) } else { (if (!arity.is_none()) { if al_truthy(xat_arity_call_ok_p(h, xat_list_len(args), arities)) {
+                    let iss1 = (if bound.contains_key(h) { cons(concat(fn_, ":call_local:", h), issues) } else { (if (!arity.is_none()) { if al_truthy(&(xat_arity_call_ok_p(h, xat_list_len(args), arities))) {
                         issues
                     } else {
                         cons(concat(fn_, ":arity:", h), issues)
@@ -2323,7 +2417,7 @@ pub fn xat_static_audit_loop(forms: Val, arities: Val, builtins: Val, specials: 
     } else {
         let f = head(forms);
         if (pairp(f) && symbolp(head(f))) {
-            if al_truthy(xat_is_defun_head(head(f))) {
+            if al_truthy(&(xat_is_defun_head(head(f)))) {
                 let hsym = if (pairp(tail(f)) && pairp(tail(tail(f))) && pairp(tail(tail(tail(f))))) {
                     xat_def_hdr_sym(head(tail(f)))
                 } else {
@@ -2335,12 +2429,16 @@ pub fn xat_static_audit_loop(forms: Val, arities: Val, builtins: Val, specials: 
                     let fn_ = hsym.to_string();
                     let (b0, iss0) = xat_audit_params(nth(2, f), HashMap::new(), fn_, issues);
                     let body = xat_defun_body(f);
-                    let iss0b = (if al_truthy(xat_proper_list_p(body)) { iss0 } else { cons(concat(fn_, ":bad_body"), iss0) });
+                    let iss0b = if al_truthy(&(xat_proper_list_p(body))) {
+                        iss0
+                    } else {
+                        cons(concat(fn_, ":bad_body"), iss0)
+                    };
                     let stk = xat_push_same_bound(body, b0, None);
                     let iss1 = xat_audit_walk(fn_, stk, arities, builtins, specials, iss0b);
                     xat_static_audit_loop(tail(forms), arities, builtins, specials, iss1)
                 }
-            } else if al_truthy(xat_is_type_head(head(f))) {
+            } else if al_truthy(&(xat_is_type_head(head(f)))) {
                 if (pairp(tail(f)) &&
                     pairp(tail(tail(f))) &&
                     tail(tail(tail(f))).is_none() &&
@@ -2349,7 +2447,7 @@ pub fn xat_static_audit_loop(forms: Val, arities: Val, builtins: Val, specials: 
                 } else {
                     xat_static_audit_loop(tail(forms), arities, builtins, specials, cons("type:bad_decl", issues))
                 }
-            } else if al_truthy(xat_is_struct_head(head(f))) {
+            } else if al_truthy(&(xat_is_struct_head(head(f)))) {
                 if (pairp(tail(f)) && (!xat_type_hdr_sym(head(tail(f))).is_none())) {
                     xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
                 } else {
@@ -2366,21 +2464,22 @@ pub fn xat_static_audit_loop(forms: Val, arities: Val, builtins: Val, specials: 
                     pairp(head(tail(f))) &&
                     (!xat_type_hdr_sym(head(tail(f))).is_none()) &&
                     pairp(tail(tail(f))) &&
-                    al_truthy(xat_trait_sigs_ok_p(tail(tail(f))))) {
-                    xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
+                    al_truthy(&(xat_trait_sigs_ok_p(tail(tail(f)))))) {
+                    xat_static_audit_loop(tail(forms), arities, builtins, specials, xat_audit_trait_defaults(xat_trait_members(tail(tail(f)), None), arities, builtins, specials, issues))
                 } else {
                     xat_static_audit_loop(tail(forms), arities, builtins, specials, cons("trait:bad_hdr", issues))
                 }
             } else if al_eq(head(f), sym("impl")) {
-                if (pairp(tail(f)) &&
-                    pairp(head(tail(f))) &&
-                    (xat_list_len(head(tail(f))) == 2) &&
-                    (!head(head(tail(f))).is_none()) &&
-                    symbolp(head(head(tail(f)))) &&
-                    (!head(tail(head(tail(f)))).is_none()) &&
-                    symbolp(head(tail(head(tail(f))))) &&
-                    pairp(tail(tail(f)))) {
-                    xat_static_audit_loop(tail(forms), arities, builtins, specials, xat_audit_impl_clauses(tail(tail(f)), arities, builtins, specials, issues))
+                let ih = xat_impl_hdr(f);
+                if (pairp(ih) &&
+                    (xat_list_len(ih) == 2) &&
+                    (!head(ih).is_none()) &&
+                    symbolp(head(ih)) &&
+                    (!head(tail(ih)).is_none()) &&
+                    (symbolp(head(tail(ih))) ||
+                        (pairp(head(tail(ih))) && symbolp(head(head(tail(ih)))) && (!head(head(tail(ih))).is_none()))) &&
+                    pairp(xat_impl_clauses_of(f))) {
+                    xat_static_audit_loop(tail(forms), arities, builtins, specials, xat_audit_impl_clauses(xat_impl_clauses_of(f), arities, builtins, specials, issues))
                 } else {
                     xat_static_audit_loop(tail(forms), arities, builtins, specials, cons("impl:bad_hdr", issues))
                 }
@@ -2393,6 +2492,20 @@ pub fn xat_static_audit_loop(forms: Val, arities: Val, builtins: Val, specials: 
     }
 }
 
+/// Audit the Wave-T11 default method bodies of a trait declaration exactly like impl methods, skipping the bare
+/// method signatures beside them (a signature declares no body to audit).
+pub fn xat_audit_trait_defaults(ms: Val, arities: Val, builtins: Val, specials: Val, issues: Val) -> Val {
+    if pairp(ms).is_none() {
+        issues
+    } else if (pairp(head(ms)) &&
+        symbolp(head(head(ms))) &&
+        al_truthy(&(xat_is_trait_def_head(head(head(ms)))))) {
+        xat_audit_trait_defaults(tail(ms), arities, builtins, specials, xat_audit_impl_clauses(vec![head(ms)], arities, builtins, specials, issues))
+    } else {
+        xat_audit_trait_defaults(tail(ms), arities, builtins, specials, issues)
+    }
+}
+
 /// Audit the method clauses of a Wave-T9C impl declaration exactly like top-level defs: typed parameters bind the
 /// body scope, bodies must be proper lists, and every callee must be a known definition or builtin.
 pub fn xat_audit_impl_clauses(cls: Val, arities: Val, builtins: Val, specials: Val, issues: Val) -> Val {
@@ -2402,7 +2515,7 @@ pub fn xat_audit_impl_clauses(cls: Val, arities: Val, builtins: Val, specials: V
         let f = head(cls);
         if (pairp(f) &&
             symbolp(head(f)) &&
-            al_truthy(xat_is_defun_head(head(f))) &&
+            al_truthy(&(xat_is_defun_head(head(f)))) &&
             pairp(tail(f)) &&
             pairp(tail(tail(f))) &&
             pairp(tail(tail(tail(f)))) &&
@@ -2410,7 +2523,11 @@ pub fn xat_audit_impl_clauses(cls: Val, arities: Val, builtins: Val, specials: V
             let fn_ = xat_def_hdr_sym(head(tail(f))).to_string();
             let (b0, iss0) = xat_audit_params(nth(2, f), HashMap::new(), fn_, issues);
             let body = xat_defun_body(f);
-            let iss0b = (if al_truthy(xat_proper_list_p(body)) { iss0 } else { cons(concat(fn_, ":bad_body"), iss0) });
+            let iss0b = if al_truthy(&(xat_proper_list_p(body))) {
+                iss0
+            } else {
+                cons(concat(fn_, ":bad_body"), iss0)
+            };
             let stk = xat_push_same_bound(body, b0, None);
             xat_audit_impl_clauses(tail(cls), arities, builtins, specials, xat_audit_walk(fn_, stk, arities, builtins, specials, iss0b))
         } else {
@@ -2419,8 +2536,14 @@ pub fn xat_audit_impl_clauses(cls: Val, arities: Val, builtins: Val, specials: V
     }
 }
 
-/// Validate the `(m ((x a) ...) -> T [!eff])` shape of every trait method signature.
+/// Validate the `(m ((x a) ...) -> T [!eff])` shape of every trait method signature, accepting the Wave-T11
+/// `:super <spec>` entries and default `(def m ((x a) ...) -> T body)` methods a trait body may carry.
 pub fn xat_trait_sigs_ok_p(sigs: Val) -> Val {
+    xat_trait_sigs_ok_loop(xat_trait_members(sigs, None))
+}
+
+/// Check the shape of every `:super`-filtered trait body entry.
+pub fn xat_trait_sigs_ok_loop(sigs: Val) -> Val {
     if sigs.is_none() {
         true
     } else if (!pairp(sigs)) {
@@ -2428,16 +2551,28 @@ pub fn xat_trait_sigs_ok_p(sigs: Val) -> Val {
     } else {
         let sg = head(sigs);
         if pairp(sg) {
-            if al_truthy(xat_proper_list_p(sg)) {
+            if al_truthy(&(xat_proper_list_p(sg))) {
                 if (!head(sg).is_none()) {
                     if symbolp(head(sg)) {
                         if pairp(tail(sg)) {
-                            if al_truthy(xat_proper_list_p(head(tail(sg)))) {
-                                if pairp(head(tail(sg))) {
-                                    (if (xat_list_len(sg) >= 4) { xat_trait_sigs_ok_p(tail(sigs)) } else { None })
+                            if al_truthy(&(if al_truthy(&(xat_is_defun_head(head(sg)))) {
+                                    if (!xat_def_hdr_sym(head(tail(sg))).is_none()) {
+                                        if pairp(tail(tail(sg))) {
+                                            (if al_truthy(&(xat_proper_list_p(nth(2, sg)))) { (xat_list_len(sg) >= 4) } else { None })
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
                                 } else {
-                                    None
-                                }
+                                    if al_truthy(&(xat_proper_list_p(head(tail(sg))))) {
+                                        (pairp(head(tail(sg))) && (xat_list_len(sg) >= 4))
+                                    } else {
+                                        None
+                                    }
+                                })) {
+                                xat_trait_sigs_ok_loop(tail(sigs))
                             } else {
                                 None
                             }
@@ -2617,12 +2752,12 @@ pub fn xat_tr_impl_clauses(cls: Val, bad: Val) -> Val {
         let f = head(cls);
         if (pairp(f) &&
             symbolp(head(f)) &&
-            al_truthy(xat_is_defun_head(head(f))) &&
+            al_truthy(&(xat_is_defun_head(head(f)))) &&
             pairp(tail(f)) &&
             (!xat_def_hdr_sym(head(tail(f))).is_none())) {
             let fn_ = xat_def_hdr_sym(head(tail(f))).to_string();
             let body = xat_defun_body(f);
-            xat_tr_impl_clauses(tail(cls), if al_truthy(xat_tr_walk(fn_, xat_tr_push_seq(body, true, None))) {
+            xat_tr_impl_clauses(tail(cls), if al_truthy(&(xat_tr_walk(fn_, xat_tr_push_seq(body, true, None)))) {
                 cons(fn_, bad)
             } else {
                 bad
@@ -2644,8 +2779,14 @@ pub fn xat_audit_tail_rec_loop(forms: Val, bad: Val) -> Val {
             al_eq(head(f), sym("impl")) &&
             pairp(tail(f)) &&
             pairp(tail(tail(f)))) {
-            xat_audit_tail_rec_loop(tail(forms), xat_tr_impl_clauses(tail(tail(f)), bad))
-        } else if (pairp(f) && symbolp(head(f)) && al_truthy(xat_is_defun_head(head(f))) && pairp(tail(f))) {
+            xat_audit_tail_rec_loop(tail(forms), xat_tr_impl_clauses(xat_impl_clauses_of(f), bad))
+        } else if (pairp(f) &&
+            symbolp(head(f)) &&
+            al_eq(head(f), sym("trait")) &&
+            pairp(tail(f)) &&
+            pairp(tail(tail(f)))) {
+            xat_audit_tail_rec_loop(tail(forms), xat_tr_impl_clauses(xat_trait_members(tail(tail(f)), None), bad))
+        } else if (pairp(f) && symbolp(head(f)) && al_truthy(&(xat_is_defun_head(head(f)))) && pairp(tail(f))) {
             let hsym = xat_def_hdr_sym(head(tail(f)));
             if hsym.is_none() {
                 xat_audit_tail_rec_loop(tail(forms), bad)
@@ -2653,7 +2794,7 @@ pub fn xat_audit_tail_rec_loop(forms: Val, bad: Val) -> Val {
                 let fn_ = hsym.to_string();
                 let body = xat_defun_body(f);
                 let stk = xat_tr_push_seq(body, true, None);
-                if al_truthy(xat_tr_walk(fn_, stk)) {
+                if al_truthy(&(xat_tr_walk(fn_, stk))) {
                     xat_audit_tail_rec_loop(tail(forms), cons(fn_, bad))
                 } else {
                     xat_audit_tail_rec_loop(tail(forms), bad)
@@ -2676,7 +2817,7 @@ pub fn xat_check_ns_loop(names: Val, bad: Val) -> Val {
         reverse(bad)
     } else {
         let d = head(names);
-        if (al_truthy(xat_startswith(d, "xa-")) || al_truthy(xat_startswith(d, "make-xa-"))) {
+        if (al_truthy(&(xat_startswith(d, "xa-"))) || al_truthy(&(xat_startswith(d, "make-xa-")))) {
             xat_check_ns_loop(tail(names), bad)
         } else {
             xat_check_ns_loop(tail(names), cons(d, bad))
@@ -2690,7 +2831,7 @@ pub fn xat_check_type_ns_loop(tnames: Val, bad: Val) -> Val {
         reverse(bad)
     } else {
         let d = head(tnames);
-        if al_truthy(xat_startswith(d, "xa-")) {
+        if al_truthy(&(xat_startswith(d, "xa-"))) {
             xat_check_type_ns_loop(tail(tnames), bad)
         } else {
             xat_check_type_ns_loop(tail(tnames), cons(d, bad))
@@ -2738,7 +2879,7 @@ pub fn xat_scan_def_name_start(s: Val, idx: Val, n: Val) -> Val {
 
 /// Record a definition at `(`, recognizing the same four literal heads in one scan.
 pub fn xat_scan_def_at(txt: Val, pos: Val, n: Val, fname: Val, sib_map: Val) -> Val {
-    let kw_len = (if al_truthy(string_eq_at(txt, pos, "(def ")) { 5 } else { (if al_truthy(string_eq_at(txt, pos, "(defun ")) { 7 } else { (if al_truthy(string_eq_at(txt, pos, "(defun-local ")) { 13 } else { (if al_truthy(string_eq_at(txt, pos, "(def- ")) { 6 } else { 0 }) }) }) });
+    let kw_len = (if al_truthy(&(string_eq_at(txt, pos, "(def "))) { 5 } else { (if al_truthy(&(string_eq_at(txt, pos, "(defun "))) { 7 } else { (if al_truthy(&(string_eq_at(txt, pos, "(defun-local "))) { 13 } else { (if al_truthy(&(string_eq_at(txt, pos, "(def- "))) { 6 } else { 0 }) }) }) });
     if (kw_len == 0) {
         sib_map
     } else {
@@ -2781,7 +2922,7 @@ pub fn xat_scan_siblings_loop(parent_dir: Val, files: Val, sib_map: Val, fcnt: V
         (sib_map, fcnt)
     } else {
         let fn_ = head(files);
-        if al_truthy(xat_endswith(fn_, ".aln")) {
+        if al_truthy(&(xat_endswith(fn_, ".aln"))) {
             let p = xat_path_join(parent_dir, fn_);
             let st = sys_stat(p);
             if ((!st.is_none()) && (nth(3, st)).is_none()) {
@@ -2805,12 +2946,12 @@ pub fn xat_scan_tool_subdirs_loop(tools_dir: Val, entries: Val, sib_map: Val, fc
     } else {
         let e = head(entries);
         let p = xat_path_join(tools_dir, e);
-        let st = if ((e == "cli") || (e == "scripts") || al_truthy(xat_startswith(e, "."))) {
+        let st = if ((e == "cli") || (e == "scripts") || al_truthy(&(xat_startswith(e, ".")))) {
             None
         } else {
             sys_stat(p)
         };
-        if ((!st.is_none()) && al_truthy(nth(3, st))) {
+        if ((!st.is_none()) && al_truthy(&(nth(3, st)))) {
             let (m2, c2) = xat_scan_siblings_loop(p, sys_readdir(p), sib_map, fcnt);
             xat_scan_tool_subdirs_loop(tools_dir, tail(entries), m2, c2)
         } else {
@@ -2853,7 +2994,7 @@ pub fn xat_find_def_form(forms: Val, name: Val) -> Val {
         None
     } else {
         let f = head(forms);
-        let hsym = if (pairp(f) && pairp(tail(f)) && symbolp(head(f)) && al_truthy(xat_is_defun_head(head(f)))) {
+        let hsym = if (pairp(f) && pairp(tail(f)) && symbolp(head(f)) && al_truthy(&(xat_is_defun_head(head(f))))) {
             xat_def_hdr_sym(nth(1, f))
         } else {
             None
@@ -2875,10 +3016,10 @@ pub fn xat_decode_emb(s: Val, i: Val, n: Val, tick: Val, dollar: Val, acc: Val) 
         let next = al_wrap((hit + 1));
         let tick_p = (hit == tick);
         let acc2 = cons(
-            (if al_truthy(tick_p) { "(" } else { ")" }),
+            (if al_truthy(&(tick_p)) { "(" } else { ")" }),
             cons((&s[i..hit] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
         );
-        xat_decode_emb(s, next, n, (if al_truthy(tick_p) { bytes_find_byte(s, next, 96) } else { tick }), (if al_truthy(tick_p) { dollar } else { bytes_find_byte(s, next, 36) }), acc2)
+        xat_decode_emb(s, next, n, (if al_truthy(&(tick_p)) { bytes_find_byte(s, next, 96) } else { tick }), (if al_truthy(&(tick_p)) { dollar } else { bytes_find_byte(s, next, 36) }), acc2)
     }
 }
 
@@ -2888,9 +3029,9 @@ pub fn xat_std_def_names(forms: Val, acc: Val) -> Val {
         acc
     } else {
         let f = head(forms);
-        if (pairp(f) && pairp(tail(f)) && symbolp(head(f)) && al_truthy(xat_is_defun_head(head(f)))) {
+        if (pairp(f) && pairp(tail(f)) && symbolp(head(f)) && al_truthy(&(xat_is_defun_head(head(f))))) {
             let hsym = xat_def_hdr_sym(nth(1, f));
-            if ((!hsym.is_none()) && al_truthy(xat_startswith(hsym.to_string(), "xa-std-"))) {
+            if ((!hsym.is_none()) && al_truthy(&(xat_startswith(hsym.to_string(), "xa-std-")))) {
                 xat_std_def_names(tail(forms), cons(hsym.to_string(), acc))
             } else {
                 xat_std_def_names(tail(forms), acc)
@@ -2929,9 +3070,9 @@ pub fn xat_check_std_embed_parity(dir: Val) -> Val {
         let sn = xat_std_def_names(src_forms, None);
         let m1 = xat_first_missing(en, xat_map_put_list(HashMap::new(), sn));
         let m2 = (if m1.is_none() { xat_first_missing(sn, xat_map_put_list(HashMap::new(), en)) } else { None });
-        if al_truthy(m1) {
+        if al_truthy(&(m1)) {
             concat("Phase 0 embedded-stdlib parity: ", m1, " is in xa_stdlib_embed.aln but missing from xa_stdlib.aln")
-        } else if al_truthy(m2) {
+        } else if al_truthy(&(m2)) {
             concat("Phase 0 embedded-stdlib parity: ", m2, " is in xa_stdlib.aln but missing from xa_stdlib_embed.aln")
         } else {
             None
@@ -2962,7 +3103,7 @@ pub fn xat_check_defmacro_ns(forms: Val) -> Val {
         pairp(tail(head(forms))) &&
         symbolp(head(tail(head(forms))))) {
         let nm = string_downcase(head(tail(head(forms))).to_string());
-        if al_truthy(xat_startswith(nm, "xa-")) {
+        if al_truthy(&(xat_startswith(nm, "xa-"))) {
             xat_check_defmacro_ns(tail(forms))
         } else {
             nm
@@ -3030,7 +3171,7 @@ pub fn xat_phase0_wave12_selfcheck() -> Val {
     let (ok_err, _ar, ok_names, ok_tnames) = xat_sc_positive("positive", ok_src);
     let ok_dup = xat_find_dup_names_loop(ok_names, HashMap::new(), None);
     let ok_tdup = xat_find_dup_names_loop(ok_tnames, HashMap::new(), None);
-    if al_truthy(ok_err) {
+    if al_truthy(&(ok_err)) {
         ok_err
     } else if (!ok_dup.is_none()) {
         concat("positive false dup: ", head(ok_dup))
@@ -3038,15 +3179,15 @@ pub fn xat_phase0_wave12_selfcheck() -> Val {
         concat("positive false type dup: ", head(ok_tdup))
     } else if (member("xa-bad-rec", btr)).is_none() {
         "missed non-tail self-rec in generic def"
-    } else if al_truthy(xat_missing_any(bns, vec!["bad-fn", "badalias", "badgen", "make-xa-bad"])) {
+    } else if al_truthy(&(xat_missing_any(bns, vec!["bad-fn", "badalias", "badgen", "make-xa-bad"]))) {
         "missed namespace violation on generic def or type alias"
-    } else if al_truthy(xat_missing_any(bvar, vec!["xa-bad-var:unknown:xa-env", "xa-bad-var:unbound:y"])) {
+    } else if al_truthy(&(xat_missing_any(bvar, vec!["xa-bad-var:unknown:xa-env", "xa-bad-var:unbound:y"]))) {
         "missed unknown type-alias call or unbound runtime var"
-    } else if al_truthy(xat_missing_any(blet, vec!["xa-bad-let:bad_let", "xa-empty-let:bad_let", "xa-nob-let:bad_let"])) {
+    } else if al_truthy(&(xat_missing_any(blet, vec!["xa-bad-let:bad_let", "xa-empty-let:bad_let", "xa-nob-let:bad_let"]))) {
         "missed malformed/empty let binding"
-    } else if al_truthy(xat_missing_any(btp, vec!["type:bad_decl", "def:bad_hdr"])) {
+    } else if al_truthy(&(xat_missing_any(btp, vec!["type:bad_decl", "def:bad_hdr"]))) {
         "missed duplicate/reserved type parameter"
-    } else if (al_truthy(xat_missing_any(bimp, vec!["xa-imp-p:bad_params", "xa-imp-l:bad_let", "xa-imp-b:bad_body"])) ||
+    } else if (al_truthy(&(xat_missing_any(bimp, vec!["xa-imp-p:bad_params", "xa-imp-l:bad_let", "xa-imp-b:bad_body"]))) ||
         (!bimp_tr.is_none())) {
         "improper list audit mismatch"
     } else if (member("xa-dup", bdup)).is_none() {
@@ -3069,13 +3210,13 @@ pub fn xat_phase0_t7_selfcheck() -> Val {
     let buniq = xat_static_audit(xa_std_parse_lisp("(def (xa-t7-bad-uniq !vec) ((x i64)) x)\n"), HashMap::new());
     let bemp = xat_static_audit(xa_std_parse_lisp("(def (xa-t7-bad-empty !) ((x i64)) x)\n"), HashMap::new());
     let (ok_err, _ar, _names, _tnames) = xat_sc_positive("t7 positive", ok_src);
-    if al_truthy(ok_err) {
+    if al_truthy(&(ok_err)) {
         ok_err
-    } else if al_truthy(xat_missing_any(btr, vec!["xa-t7-nt-lam", "xa-t7-nt-bind1", "xa-t7-nt-bind2"])) {
+    } else if al_truthy(&(xat_missing_any(btr, vec!["xa-t7-nt-lam", "xa-t7-nt-bind1", "xa-t7-nt-bind2"]))) {
         "t7 missed non-tail self-rec in typed lambda or bind"
-    } else if al_truthy(xat_missing_any(bst, vec!["xa-t7-ub-lam:unbound:z", "xa-t7-ub-bind:unbound:w", "xa-t7-bad-cl:unbound:missing-v"])) {
+    } else if al_truthy(&(xat_missing_any(bst, vec!["xa-t7-ub-lam:unbound:z", "xa-t7-ub-bind:unbound:w", "xa-t7-bad-cl:unbound:missing-v"]))) {
         "t7 missed unbound var in typed lambda, bind, or malformed cap list"
-    } else if al_truthy(xat_missing_any(bst, vec![
+    } else if al_truthy(&(xat_missing_any(bst, vec![
         "xa-t7-bad-lu:bad_lambda",
         "xa-t7-bad-lup:bad_lambda",
         "xa-t7-bad-lus:bad_lambda",
@@ -3085,12 +3226,12 @@ pub fn xat_phase0_t7_selfcheck() -> Val {
         "xa-t7-bad-bu:bad_mv_let",
         "xa-t7-bad-bus:bad_mv_let",
         "xa-t7-bad-bd:bad_mv_let"
-    ])) {
+    ]))) {
         "t7 missed invalid typed lambda or bind form"
     } else if ((member("def:bad_hdr", bcap)).is_none() ||
         (member("def:bad_hdr", buniq)).is_none() ||
         (member("def:bad_hdr", bemp)).is_none() ||
-        al_truthy(xat_missing_any(bst, vec!["type:bad_decl", "struct:bad_hdr", "data:bad_hdr"]))) {
+        al_truthy(&(xat_missing_any(bst, vec!["type:bad_decl", "struct:bad_hdr", "data:bad_hdr"])))) {
         "t7 missed invalid effect/type parameter header"
     } else {
         None
@@ -3105,7 +3246,7 @@ pub fn xat_phase0_t9a_selfcheck() -> Val {
     let bad_iss = xat_sc_audit(xa_std_parse_lisp(concat("(def xa-t9a-bad-lu () (lambda ((a i64) &rest (zs !vec)) a))\n", "(def xa-t9a-bad-ub ((a i64) &rest (zs (list i64))) (fx+ a (len qq)))\n")));
     let ba_iss = xat_sc_audit(xa_std_parse_lisp(concat("(def xa-t9a-r2 ((a i64) &rest (xs (list i64))) -> i64 a)\n", "(def xa-t9a-f1 ((a i64)) -> i64 a)\n", "(def xa-t9a-call3 ((a i64)) -> i64 (xa-t9a-r2 a a a))\n", "(def xa-t9a-call1 ((a i64)) -> i64 (xa-t9a-r2 a))\n", "(def xa-t9a-call0 () -> i64 (xa-t9a-r2))\n", "(def xa-t9a-call2 ((a i64)) -> i64 (xa-t9a-f1 a a))\n")));
     let (ok_err, ok_ar, _names, _tnames) = xat_sc_positive("t9a positive", ok_src);
-    if al_truthy(ok_err) {
+    if al_truthy(&(ok_err)) {
         ok_err
     } else if (!(al_map_get_or(ok_ar, "xa-t9a-rest", -1) == 1)) {
         "t9a &rest arity must count only the fixed leading parameters"
@@ -3141,7 +3282,7 @@ pub fn xat_phase0_t9b_selfcheck() -> Val {
     let bad_iss = xat_sc_audit(xa_std_parse_lisp("(def xa-t9b-bad-ub ((v (f64-vec 4))) -> i64 (fx+ (f64-vec-len v) qq))\n"));
     let bad_hdr_tnames = xat_collect_type_names_loop(xa_std_parse_lisp(concat("(struct (xa-s-t9b-bad !io) (x i64))\n", "(type (xa-t9b-bad-u !vec) i64)\n", "(struct (xa-s-t9b-dup !e !e) (x i64))\n")), None);
     let (ok_err, ok_ar, _names, ok_tnames) = xat_sc_positive("t9b positive", ok_src);
-    if al_truthy(ok_err) {
+    if al_truthy(&(ok_err)) {
         ok_err
     } else if (member("xa-s-t9b", ok_tnames)).is_none() {
         "t9b dropped an effect-parameterized struct type name"
@@ -3167,6 +3308,51 @@ pub fn xat_phase0_t9b_selfcheck() -> Val {
 /// Verify the Phase 0 auditor handles Wave-T9C forms (trait declarations, impl method clauses, and
 /// trait-constrained generic def headers) while still catching body bugs, non-tail impl recursion, and
 /// malformed trait/impl declarations.
+/// Verify the Phase 0 auditor handles Wave T11 syntax: `int`/`num` primitive type annotations, a trait header
+/// carrying `:super <spec>`, default `(def ...)` methods inside a trait body, and parameterized
+/// `(impl ((a Ord)) (Ord (list a)) ...)` blocks, while still catching real bugs inside both of the new shapes.
+pub fn xat_phase0_t11_selfcheck() -> Val {
+    let ok_src = concat("(struct xa-t11-pi (v int))\n", "(struct xa-t11-pn (v num))\n", "(trait (xa-t11-eq a) (xa-t11-eqp ((x a) (y a)) -> bool))\n", "(trait (xa-t11-ord a) :super (xa-t11-eq a)\n", "  (xa-t11-cmp ((x a) (y a)) -> int)\n", "  (def xa-t11-lt ((x a) (y a)) -> bool (fx< (xa-t11-cmp x y) 0)))\n", "(impl (xa-t11-ord i64)\n", "  (def xa-t11-cmp ((x int) (y int)) -> int (fx- x y)))\n", "(impl ((a xa-t11-ord)) (xa-t11-ord (list a))\n", "  (def xa-t11-cmp ((x (list a)) (y (list a))) -> int 0))\n", "(def xa-t11-scale ((x num) (k num)) -> num (* x k))\n", "(def (xa-t11-max (a xa-t11-ord)) ((x a) (y a)) -> a (if (xa-t11-lt x y) y x))\n");
+    let bad_iss = xat_sc_audit(xa_std_parse_lisp(concat("(trait (xa-t11-ord a)\n", "  (xa-t11-cmp ((x a) (y a)) -> int)\n", "  (def xa-t11-lt ((x a) (y a)) -> bool (fx< (xa-t11-cmp x y) 0)))\n", "(impl ((a xa-t11-ord)) (xa-t11-ord (list a))\n", "  (def xa-t11-cmp ((x (list a)) (y (list a))) -> int (fx+ 1 zz)))\n", "(def xa-t11-call ((x int)) -> bool (xa-t11-lt x))\n")));
+    let bad_def_iss = xat_sc_audit(xa_std_parse_lisp(concat("(trait (xa-t11-bad a) :super (xa-t11-eq a)\n", "  (def xa-t11-dflt ((x a)) -> int (fx+ 1 ww)))\n")));
+    let bad_tr = xat_audit_tail_rec(xa_std_parse_lisp(concat("(trait (xa-t11-num a)\n", "  (def xa-t11-dbl ((x a)) -> int (if (fx= x 0) 0 (fx+ 1 (xa-t11-dbl (fx- x 1))))))\n", "(impl ((a xa-t11-num)) (xa-t11-num (list a))\n", "  (def xa-t11-tri ((x (list a))) -> int (fx+ 1 (xa-t11-tri x))))\n")));
+    let bad_decl_iss = xat_sc_audit(xa_std_parse_lisp(concat("(trait (xa-t11-bad2 a) :super (xa-t11-eq a) (xa-t11-m))\n", "(impl ((a xa-t11-bad2)) xa-t11-bad2 (def xa-t11-m ((x int)) -> int 1))\n")));
+    let (ok_err, ok_ar, ok_names, ok_tnames) = xat_sc_positive("t11 positive", ok_src);
+    if al_truthy(&(ok_err)) {
+        ok_err
+    } else if (!(al_map_get_or(ok_ar, "make-xa-t11-pi", -1) == 1)) {
+        "t11 misread an `int` struct field type as a second field"
+    } else if (!(al_map_get_or(ok_ar, "make-xa-t11-pn", -1) == 1)) {
+        "t11 misread a `num` struct field type as a second field"
+    } else if (member("xa-t11-ord", ok_tnames)).is_none() {
+        "t11 dropped the type name of a trait declaring a supertrait"
+    } else if (!(al_map_get_or(ok_ar, "xa-t11-cmp", -1) == 2)) {
+        "t11 miscounted the declared arity of a trait method past a :super entry"
+    } else if (!(al_map_get_or(ok_ar, "xa-t11-lt", -1) == 2)) {
+        "t11 miscounted the arity of a trait default method"
+    } else if (member("xa-t11-lt", ok_names)).is_none() {
+        "t11 dropped a trait default method from the namespace audit"
+    } else if ok_ar.contains_key("def") {
+        "t11 registered a trait default method under the `def` keyword"
+    } else if (member("xa-t11-cmp:unbound:zz", bad_iss)).is_none() {
+        "t11 missed an unbound variable in a parameterized impl method body"
+    } else if (member("xa-t11-call:arity:xa-t11-lt", bad_iss)).is_none() {
+        "t11 missed an under-applied call to a trait default method"
+    } else if (member("xa-t11-dflt:unbound:ww", bad_def_iss)).is_none() {
+        "t11 missed an unbound variable in a trait default method body"
+    } else if (member("xa-t11-dbl", bad_tr)).is_none() {
+        "t11 missed non-tail direct self-recursion in a trait default method"
+    } else if (member("xa-t11-tri", bad_tr)).is_none() {
+        "t11 missed non-tail direct self-recursion in a parameterized impl method"
+    } else if (member("trait:bad_hdr", bad_decl_iss)).is_none() {
+        "t11 accepted a trait method signature with no parameter list past a :super entry"
+    } else if (member("impl:bad_hdr", bad_decl_iss)).is_none() {
+        "t11 accepted a parameterized impl with no (Trait Type) header"
+    } else {
+        None
+    }
+}
+
 pub fn xat_phase0_t9c_selfcheck() -> Val {
     let ok_src = concat("(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n", "(trait (xa-t9c-show b) (xa-t9c-shw ((x b)) -> str))\n", "(impl (xa-t9c-ord i64)\n", "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (if (fx< x y) -1 1)))\n", "(impl (xa-t9c-show sym)\n", "  (def xa-t9c-shw ((x sym)) -> str (str x)))\n", "(def (xa-t9c-max (a xa-t9c-ord) (b xa-t9c-show) !e) ((x a) (y a) (tg b)) -> str !e\n", "  (cat (xa-t9c-shw tg) (str (if (fx> (xa-t9c-cmp x y) 0) x y))))\n");
     let bad_iss = xat_sc_audit(xa_std_parse_lisp(concat("(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n", "(impl (xa-t9c-ord i64)\n", "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (fx+ x qq)))\n", "(def xa-t9c-call ((x i64)) -> i64 (xa-t9c-cmp x))\n")));
@@ -3175,7 +3361,7 @@ pub fn xat_phase0_t9c_selfcheck() -> Val {
     let mod_src = concat("(trait (xa-t9cm/ord a) (xa-t9cm/cmp ((x a) (y a)) -> i64))\n", "(struct xa-t9cm/pt (x i64))\n", "(impl (xa-t9cm/ord xa-t9cm/pt)\n", "  (def xa-t9cm/cmp ((p xa-t9cm/pt) (q xa-t9cm/pt)) -> i64\n", "    (fx- (xa-t9cm/pt-x p) (xa-t9cm/pt-x q))))\n", "(def (xa-t9cm/max (a xa-t9cm/ord)) ((x a) (y a)) -> a\n", "  (if (fx> (xa-t9cm/cmp x y) 0) x y))\n");
     let (ok_err, ok_ar, ok_names, ok_tnames) = xat_sc_positive("t9c positive", ok_src);
     let (mod_err, mod_ar, mod_names, mod_tnames) = xat_sc_positive("t9c module-scoped", mod_src);
-    if al_truthy(ok_err) {
+    if al_truthy(&(ok_err)) {
         ok_err
     } else if (member("xa-t9c-ord", ok_tnames)).is_none() {
         "t9c dropped a trait declaration type name"
@@ -3185,7 +3371,7 @@ pub fn xat_phase0_t9c_selfcheck() -> Val {
         "t9c miscounted the arity of a trait-constrained generic def"
     } else if (member("xa-t9c-cmp", ok_names)).is_none() {
         "t9c dropped a trait method from the namespace audit"
-    } else if al_truthy(mod_err) {
+    } else if al_truthy(&(mod_err)) {
         mod_err
     } else if (member("xa-t9cm/ord", mod_tnames)).is_none() {
         "t9c dropped the type name of a trait declared inside a module"
@@ -3233,7 +3419,7 @@ pub fn xat_phase0_regress_lint_loop(rdir: Val, files: Val) -> Val {
         let hdr = xat_first_line(read_file(xat_path_join(rdir, f)));
         let hdr_ok = xat_startswith(hdr, ";; regress:");
         let mpos = string_find(hdr, "modes=", 0);
-        let mres = if al_truthy(hdr_ok) {
+        let mres = if al_truthy(&(hdr_ok)) {
             xat_rg_modes_loop(if (mpos < 0) {
                 "o1,o2,gc64k,eval"
             } else {
@@ -3242,13 +3428,13 @@ pub fn xat_phase0_regress_lint_loop(rdir: Val, files: Val) -> Val {
         } else {
             cons(None, None)
         };
-        if (!al_truthy(hdr_ok)) {
+        if (!al_truthy(&(hdr_ok))) {
             concat(f, ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '", xat_trunc(hdr, 80), "')")
         } else if (!head(mres).is_none()) {
             concat(f, ": bad header modes: ", head(mres))
         } else if tail(mres).is_none() {
             concat(f, ": no modes would execute")
-        } else if (!(al_truthy(xat_stat_exists(xat_path_join(rdir, concat(name, ".expected")))))) {
+        } else if (!(al_truthy(&(xat_stat_exists(xat_path_join(rdir, concat(name, ".expected"))))))) {
             concat(f, ": missing ", name, ".expected")
         } else {
             xat_phase0_regress_lint_loop(rdir, tail(files))
@@ -3259,7 +3445,7 @@ pub fn xat_phase0_regress_lint_loop(rdir: Val, files: Val) -> Val {
 /// Map the Phase 0 `--dir` source directory to its checkout root (`.` for a bare relative `src`).
 pub fn xat_sl_root(dir: Val) -> Val {
     let d = (&dir[0..xat_strip_trailing_slash(dir, dir.len())] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-    if al_truthy(xat_contains(d, "/")) {
+    if al_truthy(&(xat_contains(d, "/"))) {
         xat_dirname(d)
     } else {
         "."
@@ -3390,7 +3576,7 @@ fn xat_sl_skip_rare(s: Val, m: Val, n: Val, depth: Val, po: Val, pc: Val, pq: Va
         } else {
             al_wrap((nl + 1))
         }
-    } } else { (if ((c == 124) && (!(al_truthy(xat_sl_bar_start_p(s, m, le))))) { m1 } else { xat_sl_delim_end(s, m1, m1, c) }) });
+    } } else { (if ((c == 124) && (!(al_truthy(&(xat_sl_bar_start_p(s, m, le)))))) { m1 } else { xat_sl_delim_end(s, m1, m1, c) }) });
     if (e < 0) {
         -1
     } else {
@@ -3463,7 +3649,7 @@ fn xat_sl_token(s: Val, i: Val, n: Val) -> Val {
             } else {
                 (sv, ni)
             }
-        } else if al_truthy(xat_sl_delim_p(c)) {
+        } else if al_truthy(&(xat_sl_delim_p(c))) {
             (None, j)
         } else {
             let e = bytes_scan_atom(s, j);
@@ -3516,7 +3702,7 @@ fn xat_sl_impl_hdr(s: Val, i: Val, n: Val) -> Val {
 fn xat_sl_form(s: Val, j: Val, n: Val, mode: Val, scope: Val, mname: Val, acc: Val) -> Val {
     let (head_2, he) = xat_sl_token(s, al_wrap((j + 1)), n);
     let h = (if head_2.is_none() { "" } else { string_downcase(head_2) });
-    if al_truthy(xat_sl_def_head_p(h)) {
+    if al_truthy(&(xat_sl_def_head_p(h))) {
         let e = xat_sl_skip_from(s, he, n, he);
         if (e < 0) {
             (n, acc, "unterminated definition")
@@ -3614,7 +3800,11 @@ pub fn xat_sl_loc(s: Val) -> Val {
 /// Scan one source text into `(values defs err)` with defs in source order, skipping a line-0 `#!` like the reader.
 pub fn xat_sl_scan_defs(s: Val) -> Val {
     let n = s.len();
-    let e0 = (if ((n >= 2) && al_truthy(string_eq_at(s, 0, "#!"))) { bytes_find_byte(s, 0, 10) } else { 0 });
+    let e0 = if ((n >= 2) && al_truthy(&(string_eq_at(s, 0, "#!")))) {
+        bytes_find_byte(s, 0, 10)
+    } else {
+        0
+    };
     let i0 = (if (e0 < 0) { n } else { e0 });
     let (e, acc, err) = xat_sl_body(s, i0, n, 0, "top", "", None);
     (reverse(acc), if err.is_none() {
@@ -3642,7 +3832,7 @@ fn xat_sl_spans(s: Val, defs: Val, pos: Val, line: Val, wok: Val, acc: Val) -> V
                 d[1],
                 al_wrap((l1 + 1)),
                 al_wrap((al_wrap((l2 - l1)) + 1)),
-                (if al_truthy(wok) { xat_sl_waiver(s, st) } else { 0 })
+                (if al_truthy(&(wok)) { xat_sl_waiver(s, st) } else { 0 })
             ],
             acc
         ))
@@ -3696,11 +3886,11 @@ fn xat_sl_doc_waiver(s: Val, ls: Val, found: Val) -> Val {
     } else {
         let ps = xat_sl_line_start(s, al_wrap((ls - 1)));
         let ln = xat_trim((&s[ps..al_wrap((ls - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-        if (!(al_truthy(xat_startswith(ln, ";;")))) {
+        if (!(al_truthy(&(xat_startswith(ln, ";;"))))) {
             found
-        } else if al_truthy(xat_startswith(ln, ";; lint:allow-long-fn")) {
+        } else if al_truthy(&(xat_startswith(ln, ";; lint:allow-long-fn"))) {
             let rest = (&ln[21..ln.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            if ((xat_trim(rest) == "") || (!(al_truthy(xat_is_ws_cc(al_at(rest, 0)))))) {
+            if ((xat_trim(rest) == "") || (!(al_truthy(&(xat_is_ws_cc(al_at(rest, 0))))))) {
                 "`;; lint:allow-long-fn` waiver needs a non-empty reason"
             } else {
                 xat_sl_doc_waiver(s, ps, 1)
@@ -3715,7 +3905,7 @@ fn xat_sl_doc_waiver(s: Val, ls: Val, found: Val) -> Val {
 // local
 fn xat_sl_waiver(s: Val, p: Val) -> Val {
     let ls = xat_sl_line_start(s, p);
-    if al_truthy(xat_sl_blank_p(s, ls, p)) {
+    if al_truthy(&(xat_sl_blank_p(s, ls, p))) {
         xat_sl_doc_waiver(s, ls, 0)
     } else {
         0
@@ -3725,7 +3915,7 @@ fn xat_sl_waiver(s: Val, p: Val) -> Val {
 /// File LOC cap for a repo-relative path: 2,000 under lib/, 3,000 under src/ and tools/.
 // local
 fn xat_sl_file_cap(p: Val) -> Val {
-    if al_truthy(xat_startswith(p, "lib/")) {
+    if al_truthy(&(xat_startswith(p, "lib/"))) {
         2000
     } else {
         3000
@@ -3737,14 +3927,14 @@ fn xat_sl_file_cap(p: Val) -> Val {
 fn xat_sl_canon_path_p(p: Val) -> Val {
     if stringp(p) {
         if (p.len() > 4) {
-            if al_truthy(xat_endswith(p, ".aln")) {
-                if al_truthy(al_or(
+            if al_truthy(&(xat_endswith(p, ".aln"))) {
+                if al_truthy(&(al_or(
                         xat_startswith(p, "src/"),
                         || al_or(xat_startswith(p, "tools/"), || xat_startswith(p, "lib/"))
-                    )) {
+                    ))) {
                     (
-                        (!(al_truthy(xat_contains(p, "//")))) &&
-                        ((!(al_truthy(xat_contains(p, "/./")))) && (!(al_truthy(xat_contains(p, "..")))))
+                        (!(al_truthy(&(xat_contains(p, "//"))))) &&
+                        ((!(al_truthy(&(xat_contains(p, "/./"))))) && (!(al_truthy(&(xat_contains(p, ".."))))))
                     )
                 } else {
                     None
@@ -3782,7 +3972,7 @@ fn xat_sl_scope_text(sc: Val) -> Val {
         } else {
             None
         }
-    } else if (pairp(sc) && symbolp(head(sc)) && al_truthy(xat_sl_all_str_p(tail(sc)))) {
+    } else if (pairp(sc) && symbolp(head(sc)) && al_truthy(&(xat_sl_all_str_p(tail(sc))))) {
         let h = head(sc).to_string();
         let k = xat_list_len(tail(sc));
         if (((h == "mod") && (k == 1)) || ((h == "impl") && (k == 2)) || ((h == "mod-impl") && (k == 3))) {
@@ -3818,14 +4008,14 @@ fn xat_sl_parse_files(es: Val, fmap: Val, order: Val) -> Val {
         let txt = format_sexp(e);
         let ok = if pairp(e) {
             if (xat_list_len(e) == 2) {
-                (if al_truthy(xat_sl_canon_path_p(head(e))) { xat_sl_limit_p(nth(1, e), 0) } else { None })
+                (if al_truthy(&(xat_sl_canon_path_p(head(e)))) { xat_sl_limit_p(nth(1, e), 0) } else { None })
             } else {
                 None
             }
         } else {
             None
         };
-        if (!al_truthy(ok)) {
+        if (!al_truthy(&(ok))) {
             (concat("bad (files ...) entry ", txt, " (want (\"<canonical path>\" <positive ceiling>))"), fmap, order)
         } else if fmap.contains_key(head(e)) {
             (concat("duplicate (files ...) entry ", txt), fmap, order)
@@ -3848,7 +4038,7 @@ fn xat_sl_parse_funcs(es: Val, fnmap: Val, order: Val) -> Val {
         let txt = format_sexp(e);
         let ok = if pairp(e) {
             if (xat_list_len(e) == 4) {
-                if al_truthy(xat_sl_canon_path_p(head(e))) {
+                if al_truthy(&(xat_sl_canon_path_p(head(e)))) {
                     if (!(xat_sl_scope_text(nth(1, e))).is_none()) {
                         if stringp(nth(2, e)) {
                             if ((nth(2, e)).len() > 0) {
@@ -3871,8 +4061,12 @@ fn xat_sl_parse_funcs(es: Val, fnmap: Val, order: Val) -> Val {
         } else {
             None
         };
-        let key = (if al_truthy(ok) { xat_sl_key(head(e), xat_sl_scope_text(nth(1, e)), nth(2, e)) } else { "" });
-        if (!al_truthy(ok)) {
+        let key = if al_truthy(&(ok)) {
+            xat_sl_key(head(e), xat_sl_scope_text(nth(1, e)), nth(2, e))
+        } else {
+            ""
+        };
+        if (!al_truthy(&(ok))) {
             (concat("bad (funcs ...) entry ", txt, " (want (\"<canonical path>\" <scope> \"<lowercase name>\" <ceiling>))"), fnmap, order)
         } else if fnmap.contains_key(key) {
             (concat("duplicate (funcs ...) entry ", txt), fnmap, order)
@@ -3900,11 +4094,11 @@ pub fn xat_sl_parse_ratchet(txt: Val) -> Val {
     } else {
         let forms = r[1];
         let f = (if (pairp(forms) && tail(forms).is_none()) { head(forms) } else { None });
-        let ok = if al_truthy(xat_sl_head_p(f, "size-ratchet")) {
+        let ok = if al_truthy(&(xat_sl_head_p(f, "size-ratchet"))) {
             if (xat_list_len(f) == 5) {
-                if al_truthy(xat_sl_head_p(nth(1, f), "caps")) {
-                    if al_truthy(xat_sl_head_p(nth(2, f), "max-waivers")) {
-                        if al_truthy(xat_sl_head_p(nth(3, f), "files")) {
+                if al_truthy(&(xat_sl_head_p(nth(1, f), "caps"))) {
+                    if al_truthy(&(xat_sl_head_p(nth(2, f), "max-waivers"))) {
+                        if al_truthy(&(xat_sl_head_p(nth(3, f), "files"))) {
                             xat_sl_head_p(nth(4, f), "funcs")
                         } else {
                             None
@@ -3921,12 +4115,12 @@ pub fn xat_sl_parse_ratchet(txt: Val) -> Val {
         } else {
             None
         };
-        let mw = (if al_truthy(ok) { nth(2, f) } else { None });
-        if (!al_truthy(ok)) {
+        let mw = (if al_truthy(&(ok)) { nth(2, f) } else { None });
+        if (!al_truthy(&(ok))) {
             "tools/size_ratchet.sexp: want exactly one (size-ratchet (caps ...) (max-waivers N) (files ...) (funcs ...)) form"
         } else if (!(format_sexp(nth(1, f)) == "(caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))")) {
             "tools/size_ratchet.sexp: (caps ...) must stay exactly (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))"
-        } else if (!((xat_list_len(mw) == 2) && al_truthy(xat_sl_limit_p(nth(1, mw), -1)))) {
+        } else if (!((xat_list_len(mw) == 2) && al_truthy(&(xat_sl_limit_p(nth(1, mw), -1))))) {
             "tools/size_ratchet.sexp: want (max-waivers <non-negative integer>)"
         } else {
             let (e1, fmap, forder) = xat_sl_parse_files(tail(nth(3, f)), HashMap::new(), None);
@@ -3965,11 +4159,11 @@ fn xat_sl_check_def(st: Val, path: Val, d: Val, rat: Val) -> Val {
     let span = d[3];
     let wr = d[4];
     let w = (if stringp(wr) { 0 } else { wr });
-    let key = (if al_truthy(rat) { xat_sl_key(path, scope, nm) } else { "" });
+    let key = (if al_truthy(&(rat)) { xat_sl_key(path, scope, nm) } else { "" });
     let st_2 = (if (w == 1) { map_put(st, "waivers", al_wrap((st.get("waivers") + 1))) } else { st });
     if stringp(wr) {
         xat_sl_err(st_2, concat(path, ":", d[2].to_string(), " ", scope, " \"", nm, "\": ", wr))
-    } else if (al_truthy(rat) && st_2.get("fnmap").contains_key(key)) {
+    } else if (al_truthy(&(rat)) && st_2.get("fnmap").contains_key(key)) {
         let fs = st_2.get("fspan");
         map_put(st_2, "fspan", map_put(fs, key, (if (w == 1) { -1 } else { (if fs.contains_key(key) { xat_sl_max_span(fs.get(key), span) } else { span }) })))
     } else if ((span > 150) && (w == 0)) {
@@ -4252,12 +4446,13 @@ fn xat_sl_ls(dir: Val, prefix: Val, ents: Val, files: Val, dirs: Val) -> Val {
         (files, dirs)
     } else {
         let e = head(ents);
-        let st = (if al_truthy(xat_startswith(e, ".")) { None } else { sys_stat(xat_path_join(dir, e)) });
+        let st = (if al_truthy(&(xat_startswith(e, "."))) { None } else { sys_stat(xat_path_join(dir, e)) });
         if st.is_none() {
             xat_sl_ls(dir, prefix, tail(ents), files, dirs)
-        } else if al_truthy(nth(3, st)) {
+        } else if al_truthy(&(nth(3, st))) {
             xat_sl_ls(dir, prefix, tail(ents), files, cons(e, dirs))
-        } else if (al_truthy(xat_endswith(e, ".aln")) && (!(al_truthy(xat_sl_generated_p(concat(prefix, e)))))) {
+        } else if (al_truthy(&(xat_endswith(e, ".aln"))) &&
+            (!(al_truthy(&(xat_sl_generated_p(concat(prefix, e))))))) {
             xat_sl_ls(dir, prefix, tail(ents), cons(concat(prefix, e), files), dirs)
         } else {
             xat_sl_ls(dir, prefix, tail(ents), files, dirs)
@@ -4287,11 +4482,11 @@ fn xat_sl_walk(root: Val, pend: Val, deep: Val, acc: Val) -> Val {
     } else {
         let rel = head(pend);
         let abs_2 = xat_path_join(root, rel);
-        if (!al_truthy(xat_stat_exists(abs_2))) {
+        if (!al_truthy(&(xat_stat_exists(abs_2)))) {
             xat_sl_walk(root, tail(pend), deep, acc)
         } else {
             let (fs, ds) = xat_sl_ls(abs_2, concat(rel, "/"), sys_readdir(abs_2), None, None);
-            let more = (if al_truthy(deep) { xat_sl_prefix_all(concat(rel, "/"), ds, "", None) } else { (if (rel == "tools") { xat_sl_prefix_all("tools/", ds, "cli", None) } else { None }) });
+            let more = (if al_truthy(&(deep)) { xat_sl_prefix_all(concat(rel, "/"), ds, "", None) } else { (if (rel == "tools") { xat_sl_prefix_all("tools/", ds, "cli", None) } else { None }) });
             xat_sl_walk(root, xat_append_list(more, tail(pend)), deep, xat_append_list(fs, acc))
         }
     }
@@ -4319,7 +4514,7 @@ fn xat_sl_read_all(root: Val, rels: Val, acc: Val) -> Val {
 // !caps: !fs-ro
 pub fn xat_phase0_size_lint(root: Val) -> Val {
     let rp = xat_path_join(root, "tools/size_ratchet.sexp");
-    if (!al_truthy(xat_stat_exists(rp))) {
+    if (!al_truthy(&(xat_stat_exists(rp)))) {
         None
     } else {
         let errs = xat_sl_errs(xat_sl_check(read_file(rp), xat_sl_read_all(root, xat_sl_discover(root), None)));
@@ -4334,12 +4529,12 @@ pub fn xat_phase0_size_lint(root: Val) -> Val {
 /// Strip an optional `src/` prefix and `.aln` suffix from a module path, yielding its bare `xa_*` stem.
 // local
 fn xat_ms_stem(p: Val) -> Val {
-    let a = if al_truthy(xat_startswith(p, "src/")) {
+    let a = if al_truthy(&(xat_startswith(p, "src/"))) {
         (&p[4..p.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     } else {
         p
     };
-    if al_truthy(xat_endswith(a, ".aln")) {
+    if al_truthy(&(xat_endswith(a, ".aln"))) {
         (&a[0..al_wrap((a.len() - 4))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     } else {
         a
@@ -4437,7 +4632,7 @@ fn xat_ms_check_all(root: Val, want: Val, srcs: Val) -> Val {
     } else {
         let rel = head(head(srcs));
         let p = xat_path_join(root, rel);
-        let got = if al_truthy(xat_stat_exists(p)) {
+        let got = if al_truthy(&(xat_stat_exists(p))) {
             xat_ms_def_mods(read_file(p), tail(head(srcs)))
         } else {
             None
@@ -4456,7 +4651,7 @@ fn xat_ms_check_all(root: Val, want: Val, srcs: Val) -> Val {
 // !caps: !fs-ro
 pub fn xat_phase0_modlist_sync(root: Val) -> Val {
     let mk = xat_path_join(root, "Makefile");
-    if (!al_truthy(xat_stat_exists(mk))) {
+    if (!al_truthy(&(xat_stat_exists(mk)))) {
         None
     } else {
         let want = xat_ms_makefile_mods(read_file(mk));
@@ -4503,7 +4698,7 @@ fn xat_sl_fake_fn(head_2: Val, name: Val, n: Val) -> Val {
 fn xat_sl_any_has(xs: Val, needle: Val) -> Val {
     if xs.is_none() {
         None
-    } else if al_truthy(xat_contains(head(xs), needle)) {
+    } else if al_truthy(&(xat_contains(head(xs), needle))) {
         true
     } else {
         xat_sl_any_has(tail(xs), needle)
@@ -4520,7 +4715,7 @@ fn xat_sl_expect(label: Val, rtxt: Val, srcs: Val, needle: Val) -> Val {
         } else {
             concat(label, ": unexpected violation: ", head(errs))
         }
-    } else if al_truthy(xat_sl_any_has(errs, needle)) {
+    } else if al_truthy(&(xat_sl_any_has(errs, needle))) {
         None
     } else {
         concat(label, ": expected a violation containing '", needle, "', got ", (if errs.is_none() { "none" } else { head(errs) }))
@@ -4713,17 +4908,17 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
     let parent_dir = xat_dirname(dir);
     let all_path = xat_path_join(dir, "xa_compiler_all.aln");
     let assembled = xat_read_mods_loop(dir, xat_compiler_modules(), None);
-    let existing = (if al_truthy(xat_stat_exists(all_path)) { read_file(all_path) } else { "" });
+    let existing = (if al_truthy(&(xat_stat_exists(all_path))) { read_file(all_path) } else { "" });
     if ((!(existing == "")) && (!(assembled == existing))) {
         concat("Phase 0: ", xat_list_len(xat_compiler_modules()).to_string(), "-module concat != xa_compiler_all.aln (", assembled.len().to_string(), " vs ", existing.len().to_string(), ")")
     } else {
         let raw_forms = xa_std_parse_lisp(assembled);
         let has_mac = xat_forms_has_defmacro(raw_forms);
-        let bad_mns = (if al_truthy(has_mac) { xat_check_defmacro_ns(raw_forms) } else { None });
+        let bad_mns = (if al_truthy(&(has_mac)) { xat_check_defmacro_ns(raw_forms) } else { None });
         if (!bad_mns.is_none()) {
             concat("Phase 0 defmacro namespace violation: ", bad_mns)
         } else {
-            let exp_res = if al_truthy(has_mac) {
+            let exp_res = if al_truthy(&(has_mac)) {
                 if (existing == "") {
                     cons(None, concat("Phase 0: missing ", all_path, " (run make assemble first)"))
                 } else {
@@ -4767,7 +4962,11 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                 } else if (!bad_ns.is_none()) {
                     concat("Phase 0 namespace violation: ", head(bad_ns))
                 } else {
-                    let tools_dir = (if al_truthy(xat_contains(dir, "/")) { xat_path_join(parent_dir, "tools") } else { "tools" });
+                    let tools_dir = if al_truthy(&(xat_contains(dir, "/"))) {
+                        xat_path_join(parent_dir, "tools")
+                    } else {
+                        "tools"
+                    };
                     let entries = sys_readdir(tools_dir);
                     let (sib_map0, fcnt0) = xat_scan_siblings_loop(tools_dir, entries, HashMap::new(), 0);
                     let (sib_map, fcnt) = xat_scan_tool_subdirs_loop(tools_dir, entries, sib_map0, fcnt0);
@@ -4777,70 +4976,76 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                     let t9a_sc = xat_phase0_t9a_selfcheck();
                     let t9b_sc = xat_phase0_t9b_selfcheck();
                     let t9c_sc = xat_phase0_t9c_selfcheck();
+                    let t11_sc = xat_phase0_t11_selfcheck();
                     let sl_sc = xat_phase0_size_lint_selfcheck();
-                    let obj_err = if (al_truthy(dups) ||
-                            al_truthy(w12_sc) ||
-                            al_truthy(t7_sc) ||
-                            al_truthy(t9a_sc) ||
-                            al_truthy(t9b_sc) ||
-                            al_truthy(t9c_sc) ||
-                            al_truthy(sl_sc)) {
+                    let obj_err = if (al_truthy(&(dups)) ||
+                            al_truthy(&(w12_sc)) ||
+                            al_truthy(&(t7_sc)) ||
+                            al_truthy(&(t9a_sc)) ||
+                            al_truthy(&(t9b_sc)) ||
+                            al_truthy(&(t9c_sc)) ||
+                            al_truthy(&(t11_sc)) ||
+                            al_truthy(&(sl_sc))) {
                         None
                     } else {
                         xat_objdump_selfcheck()
                     };
-                    let embed_err = if (al_truthy(dups) ||
-                            al_truthy(w12_sc) ||
-                            al_truthy(t7_sc) ||
-                            al_truthy(t9a_sc) ||
-                            al_truthy(t9b_sc) ||
-                            al_truthy(t9c_sc) ||
-                            al_truthy(sl_sc) ||
-                            al_truthy(obj_err)) {
+                    let embed_err = if (al_truthy(&(dups)) ||
+                            al_truthy(&(w12_sc)) ||
+                            al_truthy(&(t7_sc)) ||
+                            al_truthy(&(t9a_sc)) ||
+                            al_truthy(&(t9b_sc)) ||
+                            al_truthy(&(t9c_sc)) ||
+                            al_truthy(&(t11_sc)) ||
+                            al_truthy(&(sl_sc)) ||
+                            al_truthy(&(obj_err))) {
                         None
                     } else {
                         xat_check_std_embed_parity(dir)
                     };
-                    let rg_err = if (al_truthy(dups) ||
-                            al_truthy(w12_sc) ||
-                            al_truthy(t7_sc) ||
-                            al_truthy(t9a_sc) ||
-                            al_truthy(t9b_sc) ||
-                            al_truthy(t9c_sc) ||
-                            al_truthy(sl_sc) ||
-                            al_truthy(obj_err) ||
-                            al_truthy(embed_err)) {
+                    let rg_err = if (al_truthy(&(dups)) ||
+                            al_truthy(&(w12_sc)) ||
+                            al_truthy(&(t7_sc)) ||
+                            al_truthy(&(t9a_sc)) ||
+                            al_truthy(&(t9b_sc)) ||
+                            al_truthy(&(t9c_sc)) ||
+                            al_truthy(&(t11_sc)) ||
+                            al_truthy(&(sl_sc)) ||
+                            al_truthy(&(obj_err)) ||
+                            al_truthy(&(embed_err))) {
                         None
                     } else {
                         xat_phase0_regress_lint(cfg.get("regress-dir"))
                     };
                     let root = xat_sl_root(dir);
                     let t_sl = sys_time_ns();
-                    let ml_err = if (al_truthy(dups) ||
-                            al_truthy(w12_sc) ||
-                            al_truthy(t7_sc) ||
-                            al_truthy(t9a_sc) ||
-                            al_truthy(t9b_sc) ||
-                            al_truthy(t9c_sc) ||
-                            al_truthy(sl_sc) ||
-                            al_truthy(obj_err) ||
-                            al_truthy(embed_err) ||
-                            al_truthy(rg_err)) {
+                    let ml_err = if (al_truthy(&(dups)) ||
+                            al_truthy(&(w12_sc)) ||
+                            al_truthy(&(t7_sc)) ||
+                            al_truthy(&(t9a_sc)) ||
+                            al_truthy(&(t9b_sc)) ||
+                            al_truthy(&(t9c_sc)) ||
+                            al_truthy(&(t11_sc)) ||
+                            al_truthy(&(sl_sc)) ||
+                            al_truthy(&(obj_err)) ||
+                            al_truthy(&(embed_err)) ||
+                            al_truthy(&(rg_err))) {
                         None
                     } else {
                         xat_phase0_modlist_sync(root)
                     };
-                    let size_err = if (al_truthy(dups) ||
-                            al_truthy(w12_sc) ||
-                            al_truthy(t7_sc) ||
-                            al_truthy(t9a_sc) ||
-                            al_truthy(t9b_sc) ||
-                            al_truthy(t9c_sc) ||
-                            al_truthy(sl_sc) ||
-                            al_truthy(obj_err) ||
-                            al_truthy(embed_err) ||
-                            al_truthy(rg_err) ||
-                            al_truthy(ml_err)) {
+                    let size_err = if (al_truthy(&(dups)) ||
+                            al_truthy(&(w12_sc)) ||
+                            al_truthy(&(t7_sc)) ||
+                            al_truthy(&(t9a_sc)) ||
+                            al_truthy(&(t9b_sc)) ||
+                            al_truthy(&(t9c_sc)) ||
+                            al_truthy(&(t11_sc)) ||
+                            al_truthy(&(sl_sc)) ||
+                            al_truthy(&(obj_err)) ||
+                            al_truthy(&(embed_err)) ||
+                            al_truthy(&(rg_err)) ||
+                            al_truthy(&(ml_err))) {
                         None
                     } else {
                         xat_phase0_size_lint(root)
@@ -4859,23 +5064,25 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                         concat("Phase 0 Wave T9B auditor self-check: ", t9b_sc)
                     } else if (!t9c_sc.is_none()) {
                         concat("Phase 0 Wave T9C auditor self-check: ", t9c_sc)
+                    } else if (!t11_sc.is_none()) {
+                        concat("Phase 0 Wave T11 auditor self-check: ", t11_sc)
                     } else if (!sl_sc.is_none()) {
                         concat("Phase 0 size-lint self-check: ", sl_sc)
-                    } else if al_truthy(obj_err) {
+                    } else if al_truthy(&(obj_err)) {
                         concat("Phase 0 objdump sanity self-check: ", obj_err)
-                    } else if al_truthy(embed_err) {
+                    } else if al_truthy(&(embed_err)) {
                         embed_err
-                    } else if al_truthy(rg_err) {
+                    } else if al_truthy(&(rg_err)) {
                         concat("Phase 0 regress corpus lint: ", rg_err)
-                    } else if al_truthy(ml_err) {
+                    } else if al_truthy(&(ml_err)) {
                         concat("Phase 0 compiler module-list parity: ", ml_err)
-                    } else if al_truthy(size_err) {
+                    } else if al_truthy(&(size_err)) {
                         concat("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): ", size_err)
                     } else if (fcnt < 8) {
                         concat("Phase 0 tools scan found only ", fcnt.to_string(), " tools/*.aln files (expected >= 8) in ", tools_dir)
                     } else {
                         print(
-                            concat("  [PASS] Phase 0 (", ms.to_string(), " ms): ", ndefs.to_string(), " defuns (", assembled.len().to_string(), " B), ", xat_list_len(xat_compiler_modules()).to_string(), "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", sib_map.len().to_string(), " tool defuns (", fcnt.to_string(), " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, ", if al_truthy(xat_stat_exists(xat_path_join(root, "tools/size_ratchet.sexp"))) {
+                            concat("  [PASS] Phase 0 (", ms.to_string(), " ms): ", ndefs.to_string(), " defuns (", assembled.len().to_string(), " B), ", xat_list_len(xat_compiler_modules()).to_string(), "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", sib_map.len().to_string(), " tool defuns (", fcnt.to_string(), " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, ", if al_truthy(&(xat_stat_exists(xat_path_join(root, "tools/size_ratchet.sexp")))) {
                                 "module lists in sync + size ratchet OK ("
                             } else {
                                 "size ratchet skipped (no tools/size_ratchet.sexp) ("
@@ -5072,7 +5279,7 @@ pub fn xat_run_ir_opcodes(comp: Val, td: Val) -> Val {
     let gas_bin = xat_path_join(td, "ir_op_gas");
     let elf_bin = xat_path_join(td, "ir_op_elf");
     al_or(
-        if al_truthy(xat_gas_available()) {
+        if al_truthy(&(xat_gas_available())) {
             xat_run_ir_gas(comp, args_s, s_p, o_p, gas_bin)
         } else {
             xat_skip((if (xat_which("as") == "") { "as" } else { "ld" }), "Phase1 IR GAS backend (as/ld)", td)
@@ -5136,7 +5343,7 @@ pub fn xat_parity_lisp_src() -> Val {
 // !caps: (!io !fs-ro !fs-rw !exec)
 pub fn xat_verify_parity_bin(bin: Val, label: Val, is_gas: Val) -> Val {
     let e_static = xat_check_ldd_static(bin, label);
-    let e_dis = if al_truthy(is_gas) {
+    let e_dis = if al_truthy(&(is_gas)) {
         xat_check_objdump_gas(bin, label)
     } else {
         xat_check_objdump_elf(bin, label)
@@ -5163,7 +5370,7 @@ pub fn xat_verify_parity_bin(bin: Val, label: Val, is_gas: Val) -> Val {
             ]);
             if (!tok_err.is_none()) {
                 (None, concat(label, " parity check: ", tok_err))
-            } else if (!(al_truthy(xat_contains(err1, "GC_COLLECTIONS=")))) {
+            } else if (!(al_truthy(&(xat_contains(err1, "GC_COLLECTIONS="))))) {
                 (None, concat(label, " missing GC_COLLECTIONS"))
             } else {
                 let (ok2, out2, err2) = xat_exec_check(vec![bin, "--call", "sum-to", "--args", "(1000000 0)"], "", concat(label, " sum-to 1M"));
@@ -5273,16 +5480,16 @@ pub fn xat_run_phase2(cfg: Val, td: Val) -> Val {
                 || {
                     let bij_lp = xat_path_join(parent_dir, "en_lisp_bijection.aln");
                     let bij_bin = xat_path_join(td, "el_bij_elf");
-                    if (!al_truthy(xat_stat_exists(bij_lp))) {
+                    if (!al_truthy(&(xat_stat_exists(bij_lp)))) {
                         xat_pass(t0, "Phase 2", concat("Stage-2 == Stage-3 RAW == Stage-3 HEX (", b_raw.len().to_string(), " B, exact byte-for-byte!), ldd=static, ", xat_objdump_note()))
                     } else {
                         al_or(
                             xat_compile_elf(comp, "xa-compile-air-m4b-elf-packed", bij_lp, bij_bin, "Phase2 bijection compile"),
                             || xat_bind_ok(okb(outb, errb), xat_exec_check(vec![bij_bin, "--call", "el-roundtrip-file", "--arg", all_path, "--raw"], "", "Phase2 el-roundtrip-file"), {
                                 let bt = xat_trim(outb);
-                                if (!(al_truthy(xat_startswith(bt, "OK ")) &&
-                                    al_truthy(xat_contains(bt, "parens=0")) &&
-                                    al_truthy(xat_contains(bt, "exact=true")))) {
+                                if (!(al_truthy(&(xat_startswith(bt, "OK "))) &&
+                                    al_truthy(&(xat_contains(bt, "parens=0"))) &&
+                                    al_truthy(&(xat_contains(bt, "exact=true"))))) {
                                     concat("Phase 2 bijection failed: ", bt)
                                 } else {
                                     xat_pass(t0, "Phase 2", concat("Stage-2 == Stage-3 RAW == Stage-3 HEX (", b_raw.len().to_string(), " B, exact byte-for-byte!), ldd=static, ", xat_objdump_note(), ", ", "bijection=", bt))
@@ -5353,9 +5560,9 @@ pub fn xat_run_phase3(cfg: Val, td: Val, parity_exp: Val) -> Val {
     let comp = cfg.get("compiler");
     let v2_lp = xat_path_join(parent_dir, "self_hosted_v2.aln");
     let comp_en = xat_path_join(parent_dir, "composer.en");
-    if (!(al_truthy(xat_stat_exists(v2_lp)) && al_truthy(xat_stat_exists(comp_en)))) {
+    if (!(al_truthy(&(xat_stat_exists(v2_lp))) && al_truthy(&(xat_stat_exists(comp_en))))) {
         let par_lp = xat_path_join(td, "parity.aln");
-        xat_bind_ok(ok_pj(out_pj, err_pj), xat_exec_check(vec![comp, "--gc-size", "65536", "--gc-stats", "--jit-aln", par_lp, "--call", "run-all-parity"], "", "Phase3 JIT parity 64KB"), (if (!(xat_rstrip_nl(out_pj) == parity_exp)) { "Phase 3 W^X JIT parity 64KB != Phase 1 AOT!" } else { (if (!(al_truthy(xat_contains(err_pj, "GC_COLLECTIONS=")))) { "Phase 3 W^X JIT parity missing GC_COLLECTIONS" } else { xat_pass(t0, "Phase 3", "W^X JIT parity(64KB GC)==EXACT (standalone Alien mode)") }) }))
+        xat_bind_ok(ok_pj(out_pj, err_pj), xat_exec_check(vec![comp, "--gc-size", "65536", "--gc-stats", "--jit-aln", par_lp, "--call", "run-all-parity"], "", "Phase3 JIT parity 64KB"), (if (!(xat_rstrip_nl(out_pj) == parity_exp)) { "Phase 3 W^X JIT parity 64KB != Phase 1 AOT!" } else { (if (!(al_truthy(&(xat_contains(err_pj, "GC_COLLECTIONS="))))) { "Phase 3 W^X JIT parity missing GC_COLLECTIONS" } else { xat_pass(t0, "Phase 3", "W^X JIT parity(64KB GC)==EXACT (standalone Alien mode)") }) }))
     } else {
         let v2_bin = xat_path_join(td, "v2_elf");
         al_or(
@@ -5364,7 +5571,7 @@ pub fn xat_run_phase3(cfg: Val, td: Val, parity_exp: Val) -> Val {
                 let cl_lp = xat_path_join(parent_dir, "cipher_lang.aln");
                 let cl_bin = xat_path_join(td, "cipher_elf");
                 let hc_json = xat_path_join(xat_path_join(xat_path_join(parent_dir, "llm_mysteries"), "hard_tier"), "hard_cases.json");
-                let h2_prose = (if al_truthy(xat_stat_exists(hc_json)) { xat_extract_h2_prose(hc_json) } else { None });
+                let h2_prose = (if al_truthy(&(xat_stat_exists(hc_json))) { xat_extract_h2_prose(hc_json) } else { None });
                 let h2_file = xat_path_join(td, "h2_story.en");
                 if h2_prose.is_none() {
                     "Phase 3 failed to extract H2_stroop_rpn_cipher prose from hard_cases.json"
@@ -5372,9 +5579,10 @@ pub fn xat_run_phase3(cfg: Val, td: Val, parity_exp: Val) -> Val {
                     write_file(h2_file, h2_prose);
                     al_or(
                         xat_compile_elf(comp, "xa-compile-air-m4b-elf-packed", cl_lp, cl_bin, "Phase3 cipher_lang compile"),
-                        || xat_bind_ok(ok_ca(out_ca, err_ca), xat_exec_check(vec![cl_bin, "--call", "cl-solve-story", "--file-arg", h2_file], "", "Phase3 cipher_lang AOT"), xat_bind_ok(ok_cj(out_cj, err_cj), xat_exec_check(vec![comp, "--jit-aln", cl_lp, "--call", "cl-solve-story", "--file-arg", h2_file], "", "Phase3 cipher_lang JIT"), (if (!(out_ca == out_cj)) { "Phase 3 cipher_lang AOT != W^X JIT!" } else { (if ((!(al_truthy(xat_contains(out_ca, "760")))) || (!(al_truthy(xat_contains(out_ca, "1350"))))) { concat("Phase 3 cipher_lang H2 missing 760/1350: ", xat_trunc(out_ca, 200)) } else { {
+                        || xat_bind_ok(ok_ca(out_ca, err_ca), xat_exec_check(vec![cl_bin, "--call", "cl-solve-story", "--file-arg", h2_file], "", "Phase3 cipher_lang AOT"), xat_bind_ok(ok_cj(out_cj, err_cj), xat_exec_check(vec![comp, "--jit-aln", cl_lp, "--call", "cl-solve-story", "--file-arg", h2_file], "", "Phase3 cipher_lang JIT"), (if (!(out_ca == out_cj)) { "Phase 3 cipher_lang AOT != W^X JIT!" } else { (if ((!(al_truthy(&(xat_contains(out_ca, "760"))))) ||
+                            (!(al_truthy(&(xat_contains(out_ca, "1350")))))) { concat("Phase 3 cipher_lang H2 missing 760/1350: ", xat_trunc(out_ca, 200)) } else { {
                             let par_lp = xat_path_join(td, "parity.aln");
-                            xat_bind_ok(ok_pj(out_pj, err_pj), xat_exec_check(vec![comp, "--gc-size", "65536", "--gc-stats", "--jit-aln", par_lp, "--call", "run-all-parity"], "", "Phase3 JIT parity 64KB"), (if (!(xat_rstrip_nl(out_pj) == parity_exp)) { "Phase 3 W^X JIT parity 64KB != Phase 1 AOT!" } else { (if (!(al_truthy(xat_contains(err_pj, "GC_COLLECTIONS=")))) { "Phase 3 W^X JIT parity missing GC_COLLECTIONS" } else { xat_pass(t0, "Phase 3", concat("self_hosted_v2(composer.en) AOT==JIT (", out_va.len().to_string(), " B), ", "cipher_lang(H2) AOT==JIT (760/1350), ", "W^X JIT parity(64KB GC)==EXACT")) }) }))
+                            xat_bind_ok(ok_pj(out_pj, err_pj), xat_exec_check(vec![comp, "--gc-size", "65536", "--gc-stats", "--jit-aln", par_lp, "--call", "run-all-parity"], "", "Phase3 JIT parity 64KB"), (if (!(xat_rstrip_nl(out_pj) == parity_exp)) { "Phase 3 W^X JIT parity 64KB != Phase 1 AOT!" } else { (if (!(al_truthy(&(xat_contains(err_pj, "GC_COLLECTIONS="))))) { "Phase 3 W^X JIT parity missing GC_COLLECTIONS" } else { xat_pass(t0, "Phase 3", concat("self_hosted_v2(composer.en) AOT==JIT (", out_va.len().to_string(), " B), ", "cipher_lang(H2) AOT==JIT (760/1350), ", "W^X JIT parity(64KB GC)==EXACT")) }) }))
                         } }) })))
                     )
                 }
@@ -5556,8 +5764,8 @@ pub fn xat_run_phase4_part3(comp: Val, td: Val) -> Val {
                     if (!ej.is_none()) {
                         concat("Phase4 JIT bt: ", ej)
                     } else if (!((head(r_bad) == 1) &&
-                        al_truthy(xat_contains(nth(2, r_bad), "Expected pair")) &&
-                        al_truthy(xat_contains(nth(2, r_bad), "  at bt-badcar")))) {
+                        al_truthy(&(xat_contains(nth(2, r_bad), "Expected pair"))) &&
+                        al_truthy(&(xat_contains(nth(2, r_bad), "  at bt-badcar"))))) {
                         concat("Phase4 rt_fatal badcar mismatch: ", nth(2, r_bad))
                     } else {
                         None
@@ -5761,11 +5969,11 @@ pub fn xat_p4g_trace(cli_bin: Val, comp: Val, lp: Val, td: Val) -> Val {
         ]);
         if (!miss.is_none()) {
             concat("Phase4 --trace JSON ", miss, " in: ", xat_trunc(err, 300))
-        } else if (al_truthy(xat_contains(err, bytes_u32(1128415743))) ||
-            al_truthy(xat_contains(err, bytes_u32(1111589602))) ||
-            al_truthy(xat_contains(err, bytes_u32(1111589056))) ||
-            al_truthy(xat_contains(err, bytes_u32(1098948845))) ||
-            al_truthy(xat_contains(err, bytes_u32(1128415733)))) {
+        } else if (al_truthy(&(xat_contains(err, bytes_u32(1128415743)))) ||
+            al_truthy(&(xat_contains(err, bytes_u32(1111589602)))) ||
+            al_truthy(&(xat_contains(err, bytes_u32(1111589056)))) ||
+            al_truthy(&(xat_contains(err, bytes_u32(1098948845)))) ||
+            al_truthy(&(xat_contains(err, bytes_u32(1128415733))))) {
             "Phase4 --trace JSON leaked raw invalid UTF-8 bytes"
         } else {
             xat_first_err(vec![
@@ -5800,8 +6008,8 @@ pub fn xat_p4g_trace(cli_bin: Val, comp: Val, lp: Val, td: Val) -> Val {
                     let rfn = sys_exec(vec![cli_bin, "--compiler", comp, "--file", fn_p, "--trace", "*", "--run", "tr-run"], "");
                     if (!(head(rfn) == 0)) {
                         concat("Phase4 --trace invalid-UTF8 fn name failed rc=", head(rfn).to_string(), " ", xat_trunc(nth(2, rfn), 200))
-                    } else if ((!(al_truthy(xat_contains(nth(2, rfn), "TRACE {\"fn\":\"f\\u00ff\"")))) ||
-                        al_truthy(xat_contains(nth(2, rfn), bad_fn))) {
+                    } else if ((!(al_truthy(&(xat_contains(nth(2, rfn), "TRACE {\"fn\":\"f\\u00ff\""))))) ||
+                        al_truthy(&(xat_contains(nth(2, rfn), bad_fn)))) {
                         concat("Phase4 --trace invalid-UTF8 fn name leaked raw bytes: ", xat_trunc(nth(2, rfn), 200))
                     } else {
                         None
@@ -6008,7 +6216,7 @@ pub fn xat_check_pure_rejects(comp: Val, td: Val, cases: Val) -> Val {
         );
         let rc = head(res);
         let err = nth(2, res);
-        if ((rc == 0) || (!(al_truthy(xat_contains(err, tok))))) {
+        if ((rc == 0) || (!(al_truthy(&(xat_contains(err, tok)))))) {
             concat("Phase5 pure-by-default did not reject ", lbl, " (want ", tok, "): rc=", rc.to_string(), " err=", err)
         } else {
             xat_check_pure_rejects(comp, td, tail(cases))
@@ -6035,7 +6243,7 @@ pub fn xat_run_phase5_tools(comp: Val, td: Val) -> Val {
                 let r_dead = sys_exec(vec![sh_bp, "--call", "dead-fn", "--args", "(1)"], "");
                 if (head(r_dead) == 0) {
                     "Phase5 shaken dead-fn should fail!"
-                } else if al_truthy(xat_contains(read_file(sh_bp), "DEAD_SHAKEN_MARKER")) {
+                } else if al_truthy(&(xat_contains(read_file(sh_bp), "DEAD_SHAKEN_MARKER"))) {
                     "Phase5 DEAD_SHAKEN_MARKER still in shaken binary!"
                 } else {
                     xat_bind_ok(okp(outp, errp), xat_exec_check(vec![
@@ -6052,8 +6260,8 @@ pub fn xat_run_phase5_tools(comp: Val, td: Val) -> Val {
                         let (ok2, out2, err2) = xat_exec_check(vec![pr_bp, "--profile", "--call", "entry", "--args", "(200)"], "", "Phase5 profile run");
                         if (ok2.is_none() ||
                             (!(xat_trim(out2) == "20100")) ||
-                            (!(al_truthy(xat_contains(err2, "PROFILE_TOP:")))) ||
-                            (!(al_truthy(xat_contains(err2, "loop-sum calls=1 "))))) {
+                            (!(al_truthy(&(xat_contains(err2, "PROFILE_TOP:"))))) ||
+                            (!(al_truthy(&(xat_contains(err2, "loop-sum calls=1 ")))))) {
                             concat("Phase5 --profile mismatch out=", out2, " err=", err2)
                         } else {
                             write_file(
@@ -6066,7 +6274,7 @@ pub fn xat_run_phase5_tools(comp: Val, td: Val) -> Val {
                             } else {
                                 write_file(dm_lp, "(defun sq (x) (fx* x x))\n");
                                 let (ok4, out4, err4) = xat_exec_check(vec![comp, "--compile-daemon"], concat("file\t", dm_lp, "\t", dm_bp, "\nquit\n"), "Phase5 --compile-daemon");
-                                if (ok4.is_none() || (!(al_truthy(xat_contains(out4, concat("OK ", dm_bp)))))) {
+                                if (ok4.is_none() || (!(al_truthy(&(xat_contains(out4, concat("OK ", dm_bp))))))) {
                                     concat("Phase5 --compile-daemon failed: ", out4)
                                 } else {
                                     let (ok5, out5, err5) = xat_exec_check(vec![dm_bp, "--call", "sq", "--args", "(11)"], "", "Phase5 daemon binary");
@@ -6365,7 +6573,7 @@ pub fn xat_sec_net_battery(bin: Val, port: Val, ck: Val) -> Val {
 pub fn xat_sec_net_all_in(txt: Val, keys: Val) -> Val {
     if keys.is_none() {
         true
-    } else if al_truthy(xat_contains(txt, head(keys))) {
+    } else if al_truthy(&(xat_contains(txt, head(keys)))) {
         xat_sec_net_all_in(txt, tail(keys))
     } else {
         None
@@ -6379,7 +6587,7 @@ pub fn xat_sec_net_wait_listen(keys: Val, n: Val) -> Val {
         None
     } else {
         let txt = head(tail(sys_exec(vec!["/bin/cat", "/proc/net/tcp"], "")));
-        if al_truthy(xat_sec_net_all_in(txt, keys)) {
+        if al_truthy(&(xat_sec_net_all_in(txt, keys))) {
             txt
         } else {
             sys_exec(vec!["sleep", "0.1"], "");
@@ -6402,7 +6610,7 @@ pub fn xat_sec_net_have_all(needs: Val, acc: Val) -> Val {
 /// Receive tagged worker results until every expected tag arrives or the 30s timeout expires.
 // !caps: !actors
 pub fn xat_sec_net_collect(needs: Val, acc: Val) -> Val {
-    if al_truthy(xat_sec_net_have_all(needs, acc)) {
+    if al_truthy(&(xat_sec_net_have_all(needs, acc))) {
         acc
     } else {
         let m = recv_timeout(30000);
@@ -6443,7 +6651,7 @@ pub fn xat_sec_net_neg(bin: Val, eval_bin: Val, lp: Val) -> Val {
         xat_expect_fail_tokens(cons("/usr/bin/env", cons("-u", cons("ALIEN_NODE_COOKIE", cons(bin, carg)))), vec!["ALIEN_NODE_COOKIE"], "SecNet node-connect without cookie"),
         xat_expect_fail_tokens(xat_sec_net_argv("short", None, bin, carg), vec!["ALIEN_NODE_COOKIE"], "SecNet node-connect short cookie"),
         xat_expect_fail_tokens(xat_sec_net_argv("0123456789abcdef", vec!["ALIEN_NODE_BIND=not-an-ip"], bin, arg), vec!["ALIEN_NODE_BIND"], "SecNet node-listen invalid ALIEN_NODE_BIND"),
-        if ((!(eval_bin == "")) && al_truthy(xat_stat_exists(eval_bin))) {
+        if ((!(eval_bin == "")) && al_truthy(&(xat_stat_exists(eval_bin)))) {
             xat_expect_fail_tokens(cons(
                 "/usr/bin/env",
                 cons(
@@ -6504,7 +6712,7 @@ pub fn xat_sec_net_pos(bin: Val, eval_bin: Val, lp: Val) -> Val {
             xat_sec_net_argv(ck, None, bin, vec!["--call", "sec-net-srv", "--args", concat("(", p3.to_string(), " 20000)")])
         ]
     );
-    let _w4 = if al_truthy(have_eval) {
+    let _w4 = if al_truthy(&(have_eval)) {
         spawn(
             xat_sec_net_srv_worker,
             vec![
@@ -6516,17 +6724,17 @@ pub fn xat_sec_net_pos(bin: Val, eval_bin: Val, lp: Val) -> Val {
     } else {
         None
     };
-    let tcp = xat_sec_net_wait_listen((if al_truthy(have_eval) { vec![k1, k2_any, k3, k4] } else { vec![k1, k2_any, k3] }), 80);
+    let tcp = xat_sec_net_wait_listen((if al_truthy(&(have_eval)) { vec![k1, k2_any, k3, k4] } else { vec![k1, k2_any, k3] }), 80);
     if tcp.is_none() {
         concat("SecNet listeners (127.0.0.1:", p1.to_string(), ", ALIEN_NODE_BIND 0.0.0.0:", p2.to_string(), ", 127.0.0.1:", p3.to_string(), ") not found in /proc/net/tcp")
-    } else if al_truthy(xat_contains(tcp, k1_any)) {
+    } else if al_truthy(&(xat_contains(tcp, k1_any))) {
         concat("SecNet node-listen bound 0.0.0.0:", p1.to_string(), " by default (must be loopback only)")
     } else {
         let _idle = spawn(xat_sec_net_idle_worker, vec![me, p3]);
         let _a = xat_sec_net_battery(bin, p1, ckb);
         let _d = xat_sec_net_client(bin, ck, "good", p1);
         let _e = xat_sec_net_client(bin, ck, "good", p2);
-        let _g = if al_truthy(have_eval) {
+        let _g = if al_truthy(&(have_eval)) {
             {
                 xat_sec_net_battery(bin, p4, ckb);
                 xat_sec_net_eval_client(eval_bin, lp, concat(ckb, "B"), "bad-cookie", p4);
@@ -6536,12 +6744,12 @@ pub fn xat_sec_net_pos(bin: Val, eval_bin: Val, lp: Val) -> Val {
             None
         };
         let acc1 = xat_sec_net_collect(vec![sym("idle")], None);
-        let _f = if al_truthy(have_eval) {
+        let _f = if al_truthy(&(have_eval)) {
             xat_sec_net_eval_client(eval_bin, lp, ck, "good", p3)
         } else {
             xat_sec_net_client(bin, ck, "good", p3)
         };
-        let acc = xat_sec_net_collect(if al_truthy(have_eval) {
+        let acc = xat_sec_net_collect(if al_truthy(&(have_eval)) {
             vec![sym("w1"), sym("w2"), sym("w3"), sym("w4"), sym("idle")]
         } else {
             vec![sym("w1"), sym("w2"), sym("w3"), sym("idle")]
@@ -6551,7 +6759,7 @@ pub fn xat_sec_net_pos(bin: Val, eval_bin: Val, lp: Val) -> Val {
             xat_sec_net_srv_ok(acc, sym("w1")),
             xat_sec_net_srv_ok(acc, sym("w2")),
             xat_sec_net_srv_ok(acc, sym("w3")),
-            (if al_truthy(have_eval) { xat_sec_net_srv_ok(acc, sym("w4")) } else { None }),
+            (if al_truthy(&(have_eval)) { xat_sec_net_srv_ok(acc, sym("w4")) } else { None }),
             if idle.is_none() {
                 "SecNet idle unauthenticated connection result missing"
             } else {
@@ -6576,7 +6784,7 @@ pub fn xat_sec_net_pos(bin: Val, eval_bin: Val, lp: Val) -> Val {
 pub fn xat_sec_net_run(comp: Val, eval_bin: Val, td: Val) -> Val {
     let lp = xat_path_join(td, "sec_net.aln");
     let bp = xat_path_join(td, "sec_net_elf");
-    if (!al_truthy(xat_stat_exists("/bin/bash"))) {
+    if (!al_truthy(&(xat_stat_exists("/bin/bash")))) {
         "SecNet needs /bin/bash (/dev/tcp raw client)"
     } else {
         write_file(lp, xat_sec_net_src());
@@ -6711,7 +6919,7 @@ pub fn xat_sec_kat_all(bin: Val, eval_bin: Val, lp: Val, comp: Val) -> Val {
         xat_cmd_call_ok(comp, "--jit-aln", lp, "sec-kat-sb-fuel", "(err \"Sandbox fuel limit exceeded\")", "SecKat sandbox charges fuel per hashed 64-byte block"),
         xat_cmd_call_ok(comp, "--jit-aln", lp, "sec-kat-sb-fuel-ok", "(ok (32 32))", "SecKat sandbox small hash within fuel"),
         xat_call_ok(bin, "sec-kat-lens", xat_sec_kat_expect_lens_loop(vec![0, 1, 54, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 1000, 4097], None), "SecKat padding boundaries vs sha256sum"),
-        if ((!(eval_bin == "")) && al_truthy(xat_stat_exists(eval_bin))) {
+        if ((!(eval_bin == "")) && al_truthy(&(xat_stat_exists(eval_bin)))) {
             xat_first_err(vec![
                 xat_cmd_call_ok(eval_bin, "--eval-file", lp, "sec-kat", all_t, "SecKat reference interpreter"),
                 xat_cmd_call_ok(eval_bin, "--eval-file", lp, "sec-kat-ref-ok", "t", "SecKat reference interpreter hmac")
@@ -6913,7 +7121,7 @@ pub fn xat_sec_net_mk_fake(comp: Val, td: Val, name: Val, port: Val, mode: Val) 
         ]
     );
     let (ok, out, err) = xat_exec_check(vec![comp, "--call", "xa-emit-elf-packed", "--args", args, "--out-elf", xat_path_join(td, name)], "", concat("SecNet fake peer ", name));
-    if al_truthy(ok) {
+    if al_truthy(&(ok)) {
         None
     } else {
         out
@@ -6964,24 +7172,24 @@ pub fn xat_sec_net_hs_checks(acc: Val, ck: Val, chal1: Val, chal2: Val, cap: Val
     let f1 = assoc(sym("f1"), acc);
     let c1 = assoc(sym("c1"), acc);
     xat_first_err(vec![
-        (if (head(r0) == 0) { "SecNet handshake: node-connect to a fake listener (forged server MAC) was accepted" } else { (if al_truthy(xat_contains(nth(2, r0), "authentication")) { None } else { concat("SecNet fake-listener error text: ", xat_trunc(nth(2, r0), 160)) }) }),
+        (if (head(r0) == 0) { "SecNet handshake: node-connect to a fake listener (forged server MAC) was accepted" } else { (if al_truthy(&(xat_contains(nth(2, r0), "authentication"))) { None } else { concat("SecNet fake-listener error text: ", xat_trunc(nth(2, r0), 160)) }) }),
         if (cap.len() == 64) {
             None
         } else {
             concat("SecNet fake listener should receive exactly Nc|MAC (64 bytes), got ", cap.len().to_string())
         },
-        if al_truthy(xat_contains(cap, ck)) {
+        if al_truthy(&(xat_contains(cap, ck))) {
             concat("SecNet COOKIE LEAKED to a fake listener")
         } else {
             None
         },
-        if ((rpl.len() == 83) && al_truthy(xat_endswith(rpl, "\n0\n"))) {
+        if ((rpl.len() == 83) && al_truthy(&(xat_endswith(rpl, "\n0\n")))) {
             None
         } else {
             concat("SecNet replayed handshake got a reply / was accepted: ", xat_trunc(rpl, 120))
         },
         (if (chal1 == chal2) { concat("SecNet listener reused its challenge nonce") } else { None }),
-        if ((dial.len() == 83) && al_truthy(xat_endswith(dial, "\n0\n"))) {
+        if ((dial.len() == 83) && al_truthy(&(xat_endswith(dial, "\n0\n")))) {
             None
         } else {
             concat("SecNet garbage-MAC dialer got more than the challenge: ", xat_trunc(dial, 120))
@@ -6992,7 +7200,7 @@ pub fn xat_sec_net_hs_checks(acc: Val, ck: Val, chal1: Val, chal2: Val, cap: Val
         } else {
             None
         },
-        if al_truthy(xat_contains(nth(2, rwrong2), "authentication")) {
+        if al_truthy(&(xat_contains(nth(2, rwrong2), "authentication"))) {
             None
         } else {
             concat("SecNet wrong-listener-cookie error text: ", xat_trunc(nth(2, rwrong2), 160))
@@ -7210,13 +7418,7 @@ pub fn xat_verify_os_builtins(td: Val) -> Val {
                 let t2 = sys_time_ns();
                 let ex_ok = sys_exec(vec!["cat"], "pipe-ok-42");
                 let ex_fl = sys_exec(vec!["false"], "");
-                let raw = bytes_concat(
-                    vec![
-                        bytes_u32(305419896),
-                        bytes_u64(1147797409030816545),
-                        bytes_u64(bigint("18446744073709551615"))
-                    ]
-                );
+                let raw = bytes_concat(vec![bytes_u32(305419896), bytes_u64(1147797409030816545), bytes_u64(18446744073709551615i128)]);
                 let u32v = bytes_u32_at(raw, 0);
                 let u64a = bytes_u64_at(raw, 4);
                 let u64b = bytes_u64_at(raw, 12);
@@ -7226,9 +7428,7 @@ pub fn xat_verify_os_builtins(td: Val) -> Val {
                     "Phase6 sys-exec cat mismatch"
                 } else if (!(head(ex_fl) == 1)) {
                     "Phase6 sys-exec false expected rc=1"
-                } else if (!((u32v == 305419896) &&
-                    (u64a == 1147797409030816545) &&
-                    (u64b == bigint("18446744073709551615")))) {
+                } else if (!((u32v == 305419896) && (u64a == 1147797409030816545) && (u64b == 18446744073709551615i128))) {
                     "Phase6 bytes-u32-at / bytes-u64-at mismatch"
                 } else {
                     None
@@ -7245,7 +7445,7 @@ pub fn xat_verify_eval_bin(eval_bin: Val) -> Val {
         (None, "eval:skip")
     } else {
         let (ok, out, err) = xat_exec_check(vec![eval_bin, "--self-test"], "", "Phase6 eval --self-test");
-        if al_truthy(ok) {
+        if al_truthy(&(ok)) {
             (None, "eval:PASS")
         } else {
             (out, "eval:FAIL")
@@ -7367,8 +7567,8 @@ pub fn xat_xm_link_argv(linker: Val, comp: Val, man: Val, elf: Val, cache: Val) 
 /// Link must succeed and report exactly `want-umiss` user-object recompiles; returns nil or an error string
 // !caps: !exec
 pub fn xat_xm_link(linker: Val, comp: Val, man: Val, elf: Val, cache: Val, want_umiss: Val, label: Val) -> Val {
-    xat_bind_ok(ok(out, err), xat_exec_check(xat_xm_link_argv(linker, comp, man, elf, cache), "", label), (if (al_truthy(want_umiss) &&
-        (!(al_truthy(xat_contains(out, concat("\"user_misses\": ", want_umiss.to_string(), ",")))))) { concat(label, " expected user_misses=", want_umiss.to_string(), " got: ", xat_trunc(out, 400)) } else { None }))
+    xat_bind_ok(ok(out, err), xat_exec_check(xat_xm_link_argv(linker, comp, man, elf, cache), "", label), (if (al_truthy(&(want_umiss)) &&
+        (!(al_truthy(&(xat_contains(out, concat("\"user_misses\": ", want_umiss.to_string(), ","))))))) { concat(label, " expected user_misses=", want_umiss.to_string(), " got: ", xat_trunc(out, 400)) } else { None }))
 }
 
 /// Execute a cross-module linked binary's 0-arg entry function and assert exact trimmed output.
@@ -8248,7 +8448,7 @@ pub fn xat_sec_fn_defs_caps(cases: Val, idx: Val, force_caps: Val, acc: Val) -> 
         string_join(reverse(acc), "\n")
     } else {
         let body = nth(1, head(cases));
-        let caps = (if (!(force_caps == "")) { force_caps } else { (if (al_truthy(xat_contains(body, "print \"S\"")) || al_truthy(xat_contains(body, "(shp-"))) { " (!io !dyn)" } else { (if (al_truthy(xat_contains(body, "(print ")) || al_truthy(xat_contains(body, "(sk6 "))) { " !io" } else { (if al_truthy(xat_contains(body, "(xa-try ")) { " !try" } else { (if al_truthy(xat_contains(body, "(xa-jit-call ")) { " !jit" } else { "" }) }) }) }) });
+        let caps = (if (!(force_caps == "")) { force_caps } else { (if (al_truthy(&(xat_contains(body, "print \"S\""))) || al_truthy(&(xat_contains(body, "(shp-")))) { " (!io !dyn)" } else { (if (al_truthy(&(xat_contains(body, "(print "))) || al_truthy(&(xat_contains(body, "(sk6 ")))) { " !io" } else { (if al_truthy(&(xat_contains(body, "(xa-try "))) { " !try" } else { (if al_truthy(&(xat_contains(body, "(xa-jit-call "))) { " !jit" } else { "" }) }) }) }) });
         xat_sec_fn_defs_caps(tail(cases), al_wrap((idx + 1)), force_caps, cons(concat("(def s", idx.to_string(), " ()", caps, " ", body, ")"), acc))
     }
 }
@@ -8290,7 +8490,7 @@ pub fn xat_sec_cut_bt(s: Val) -> Val {
 /// Execute one function (optionally under 64KB GC) and format `rc=... out=... err=...` for differential comparison.
 // !caps: !exec
 pub fn xat_sec_run1(bin: Val, fn_: Val, gc: Val) -> Val {
-    let argv = if al_truthy(gc) {
+    let argv = if al_truthy(&(gc)) {
         vec![bin, "--gc-size", "65536", "--call", fn_]
     } else {
         vec![bin, "--call", fn_]
@@ -8303,10 +8503,10 @@ pub fn xat_sec_run1(bin: Val, fn_: Val, gc: Val) -> Val {
 // !caps: (!fs !net !exec)
 pub fn xat_sec_compile(dm: Val, comp: Val, td: Val, tag: Val, src: Val, o2: Val) -> Val {
     let lp = xat_path_join(td, concat("sec_", tag, ".aln"));
-    let bp = xat_path_join(td, concat("sec_", tag, (if al_truthy(o2) { "_o2" } else { "_o1" })));
+    let bp = xat_path_join(td, concat("sec_", tag, (if al_truthy(&(o2)) { "_o2" } else { "_o1" })));
     let e = {
         write_file(lp, src);
-        xat_dm_compile_elf(dm, comp, lp, bp, o2, concat("SecTypes ", tag, (if al_truthy(o2) { " -O2" } else { " -O1" })))
+        xat_dm_compile_elf(dm, comp, lp, bp, o2, concat("SecTypes ", tag, (if al_truthy(&(o2)) { " -O2" } else { " -O1" })))
     };
     (e, bp)
 }
@@ -8314,9 +8514,9 @@ pub fn xat_sec_compile(dm: Val, comp: Val, td: Val, tag: Val, src: Val, o2: Val)
 /// Compile and run all 33 D1 string-builtin runtime tag/bounds failure cases at -O1 or -O2.
 // !caps: (!fs !net !exec)
 pub fn xat_sec_d1_one(dm: Val, comp: Val, td: Val, o2: Val) -> Val {
-    let label = (if al_truthy(o2) { "SecD1 -O2" } else { "SecD1 -O1" });
+    let label = (if al_truthy(&(o2)) { "SecD1 -O2" } else { "SecD1 -O1" });
     let cases = xat_sec_d1_bad_cases();
-    xat_bind_err(e(bp), xat_sec_compile(dm, comp, td, (if al_truthy(o2) { "d1o2" } else { "d1o1" }), concat(xat_sec_hide(), xat_sec_fn_defs(cases, 0, None), "\n"), o2), {
+    xat_bind_err(e(bp), xat_sec_compile(dm, comp, td, (if al_truthy(&(o2)) { "d1o2" } else { "d1o1" }), concat(xat_sec_hide(), xat_sec_fn_defs(cases, 0, None), "\n"), o2), {
         let r = xat_sec_run_bad(bp, cases, 0, label);
         xat_safe_unlink(bp);
         r
@@ -8326,12 +8526,12 @@ pub fn xat_sec_d1_one(dm: Val, comp: Val, td: Val, o2: Val) -> Val {
 /// Compile and verify the D1 valid-string fixture matches expected output under normal and 64KB GC.
 // !caps: (!fs !net !exec)
 pub fn xat_sec_d1_ok_one(dm: Val, comp: Val, td: Val, o2: Val, exp: Val) -> Val {
-    xat_bind_err(e(bp), xat_sec_compile(dm, comp, td, (if al_truthy(o2) { "d1ko2" } else { "d1ko1" }), xat_sec_ok_src(), o2), {
+    xat_bind_err(e(bp), xat_sec_compile(dm, comp, td, (if al_truthy(&(o2)) { "d1ko2" } else { "d1ko1" }), xat_sec_ok_src(), o2), {
         let got = xat_sec_run1(bp, "ok1", None);
         let gotg = xat_sec_run1(bp, "ok1", true);
         let _u = xat_safe_unlink(bp);
         if (!(got == exp)) {
-            concat("SecD1 valid-string results ", (if al_truthy(o2) { "-O2" } else { "-O1" }), " mismatch got=", got, " exp=", exp)
+            concat("SecD1 valid-string results ", (if al_truthy(&(o2)) { "-O2" } else { "-O1" }), " mismatch got=", got, " exp=", exp)
         } else if (!(gotg == exp)) {
             concat("SecD1 valid-string results GC64K mismatch got=", gotg)
         } else {
@@ -8409,7 +8609,7 @@ pub fn xat_sec_d2_pure_rej_loop(dm: Val, comp: Val, td: Val, cases: Val, o2: Val
         let lp = xat_put_file(td, concat("sec_prej_", head(c), ".aln"), nth(1, c));
         let bp = xat_path_join(td, concat("sec_prej_", head(c), "_elf"));
         al_or(
-            xat_dm_expect_fail_tokens(dm, comp, lp, bp, o2, vec!["Pure error"], concat("SecD2 pure-reject ", head(c), (if al_truthy(o2) { " -O2" } else { " -O1" }))),
+            xat_dm_expect_fail_tokens(dm, comp, lp, bp, o2, vec!["Pure error"], concat("SecD2 pure-reject ", head(c), (if al_truthy(&(o2)) { " -O2" } else { " -O1" }))),
             || xat_sec_d2_pure_rej_loop(dm, comp, td, tail(cases), o2)
         )
     }
@@ -8418,11 +8618,11 @@ pub fn xat_sec_d2_pure_rej_loop(dm: Val, comp: Val, td: Val, cases: Val, o2: Val
 /// Verify D2 positive forward-reference/mutual-recursion execution and pure-mode rejects at -O1 or -O2.
 // !caps: (!fs !net !exec)
 pub fn xat_sec_d2_ok_one(dm: Val, comp: Val, td: Val, o2: Val) -> Val {
-    xat_bind_err(e(bp), xat_sec_compile(dm, comp, td, (if al_truthy(o2) { "d2o2" } else { "d2o1" }), xat_sec_d2_ok_src(), o2), {
+    xat_bind_err(e(bp), xat_sec_compile(dm, comp, td, (if al_truthy(&(o2)) { "d2o2" } else { "d2o1" }), xat_sec_d2_ok_src(), o2), {
         let got = xat_sec_run1(bp, "sec-ok", None);
         let _u = xat_safe_unlink(bp);
         if (!(got == "rc=0 out=(11 41 t 11 b c) err=")) {
-            concat("SecD2 valid forward refs/mutual-rec ", (if al_truthy(o2) { "-O2" } else { "-O1" }), " got ", got)
+            concat("SecD2 valid forward refs/mutual-rec ", (if al_truthy(&(o2)) { "-O2" } else { "-O1" }), " got ", got)
         } else {
             xat_sec_d2_pure_rej_loop(dm, comp, td, xat_sec_d2_pure_rej_src(), o2)
         }
@@ -8564,9 +8764,10 @@ pub fn xat_sec_d3_cmp(b1: Val, b2: Val, cases: Val, idx: Val) -> Val {
             concat("SecD3 -O1 != -O2 for ", head(c), ": O1=", xat_trunc(r1, 120), " O2=", xat_trunc(r2, 120))
         } else if (!(r1 == r2g)) {
             concat("SecD3 -O1 != -O2 GC64K for ", head(c), ": O1=", xat_trunc(r1, 120), " O2g=", xat_trunc(r2g, 120))
-        } else if (!(al_truthy(xat_contains(r1, nth(2, c))))) {
+        } else if (!(al_truthy(&(xat_contains(r1, nth(2, c)))))) {
             concat("SecD3 ", head(c), " missing '", nth(2, c), "' in ", xat_trunc(r1, 120))
-        } else if (al_truthy(xat_contains(head(c), "then-print")) && al_truthy(xat_contains(r1, "SIDE-EFFECT"))) {
+        } else if (al_truthy(&(xat_contains(head(c), "then-print"))) &&
+            al_truthy(&(xat_contains(r1, "SIDE-EFFECT")))) {
             concat("SecD3 slice bounds error must precede later side effects: ", xat_trunc(r1, 120))
         } else {
             xat_sec_d3_cmp(b1, b2, tail(cases), al_wrap((idx + 1)))
@@ -9412,11 +9613,11 @@ pub fn xat_sec_sh_run_batch(dm: Val, comp: Val, td: Val, pdefs: Val, cases: Val)
                 concat("SecShadow -O1 != -O2: ", xat_diff_snippet(r1, r2))
             } else if (!(r1 == r2g)) {
                 concat("SecShadow -O1 != -O2 GC64K: ", xat_diff_snippet(r1, r2g))
-            } else if ((!(al_truthy(xat_startswith(r1, "rc=0 out=B\nS\n")))) ||
-                (!(al_truthy(xat_endswith(r1, " err=")))) ||
+            } else if ((!(al_truthy(&(xat_startswith(r1, "rc=0 out=B\nS\n"))))) ||
+                (!(al_truthy(&(xat_endswith(r1, " err="))))) ||
                 (!(nbs == nc)) ||
-                al_truthy(xat_contains(r1, "B\nB\n")) ||
-                al_truthy(xat_contains(r1, "B\n("))) {
+                al_truthy(&(xat_contains(r1, "B\nB\n"))) ||
+                al_truthy(&(xat_contains(r1, "B\n(")))) {
                 let nl = r1.len();
                 concat("SecShadow binder case mismatch (expected ", nc.to_string(), " B/S pairs, got ", nbs.to_string(), "): tail=", (&r1[(if (nl > 240) { al_wrap((nl - 240)) } else { 0 })..nl] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
             } else {
@@ -9471,9 +9672,9 @@ pub fn xat_sec_cap_run_fns(bin: Val, fns: Val, label: Val) -> Val {
 /// Verify none of the canary `PWNED_*` files were created by capability-bypass attempts.
 // !caps: !fs-ro
 pub fn xat_sec_cap_no_files(dir: Val, label: Val) -> Val {
-    if (al_truthy(xat_stat_exists(xat_path_join(dir, "PWNED_let"))) ||
-        al_truthy(xat_stat_exists(xat_path_join(dir, "PWNED_par"))) ||
-        al_truthy(xat_stat_exists(xat_path_join(dir, "PWNED_ls")))) {
+    if (al_truthy(&(xat_stat_exists(xat_path_join(dir, "PWNED_let")))) ||
+        al_truthy(&(xat_stat_exists(xat_path_join(dir, "PWNED_par")))) ||
+        al_truthy(&(xat_stat_exists(xat_path_join(dir, "PWNED_ls"))))) {
         concat(label, " capability bypass: PWNED file was created")
     } else {
         None
@@ -9827,8 +10028,8 @@ pub fn xat_rtfix_err_cases() -> Val {
 // !caps: (!fs !net !exec)
 pub fn xat_rtfix_errs_one(dm: Val, comp: Val, td: Val, o2: Val) -> Val {
     let cases = xat_rtfix_err_cases();
-    xat_bind_err(e(bp), xat_sec_compile(dm, comp, td, (if al_truthy(o2) { "rfe2" } else { "rfe1" }), concat(xat_rtfix_prefix(), xat_sec_fn_defs(cases, 0, None), "\n"), o2), {
-        let r = xat_sec_run_bad(bp, cases, 0, (if al_truthy(o2) { "RtFix errors -O2" } else { "RtFix errors -O1" }));
+    xat_bind_err(e(bp), xat_sec_compile(dm, comp, td, (if al_truthy(&(o2)) { "rfe2" } else { "rfe1" }), concat(xat_rtfix_prefix(), xat_sec_fn_defs(cases, 0, None), "\n"), o2), {
+        let r = xat_sec_run_bad(bp, cases, 0, (if al_truthy(&(o2)) { "RtFix errors -O2" } else { "RtFix errors -O1" }));
         xat_safe_unlink(bp);
         r
     })
@@ -9852,7 +10053,7 @@ pub fn xat_f64v_src() -> Val {
 /// Compile and run all distinct-`f64-vec` checks (normal and GC64K) at -O1 or -O2.
 // !caps: (!fs !net !exec)
 pub fn xat_f64v_one(dm: Val, comp: Val, td: Val, o2: Val) -> Val {
-    xat_bind_err(e(bp), xat_sec_compile(dm, comp, td, (if al_truthy(o2) { "fvt2" } else { "fvt1" }), xat_f64v_src(), o2), {
+    xat_bind_err(e(bp), xat_sec_compile(dm, comp, td, (if al_truthy(&(o2)) { "fvt2" } else { "fvt1" }), xat_f64v_src(), o2), {
         let r = al_or(
             xat_call_ok(bp, "fvt-all", "(nil t nil \"#<f64-vec:3>\" 3 t 7 \"2.0\" \"15.0\" \"6.0\")", "f64-vec distinct type: predicates/print/equal/hash/at/put"),
             || al_or(
@@ -10171,14 +10372,14 @@ pub fn xat_run_p10b(cli_bin: Val, comp: Val, td: Val) -> Val {
     ));
     xat_checks({
         let (ok1, out1, err1) = xat_exec_check(vec![cli_bin, "--compiler", comp, "--file", lp, "-O2", "--bin", b_o2], "", "Phase10B build -O2");
-        if al_truthy(ok1) {
+        if al_truthy(&(ok1)) {
             None
         } else {
             out1
         }
     }, _exact(b_o2("--call", "clamp", "--args", "(5 1 10)"), "5", "Phase10B -O2 valid clamp"), _exact(b_o2("--call", "clamp", "--args", "(5 10 1)"), "10", "Phase10B -O2 stripped requires"), {
         let (ok2, out2, err2) = xat_exec_check(vec![cli_bin, "--compiler", comp, "--file", lp, "--check-contracts", "--bin", b_chk], "", "Phase10B build --check-contracts");
-        if al_truthy(ok2) {
+        if al_truthy(&(ok2)) {
             None
         } else {
             out2
@@ -11009,7 +11210,7 @@ pub fn xat_run_p11e(cli_bin: Val, comp: Val, td: Val) -> Val {
     ));
     xat_first_err(vec![
         xat_cmd_call_ok(comp, "--jit-aln", lp_sb, "p11-run-sb-stats", exp_sb, "Phase11E xa-jit-sandbox-stats"),
-        xat_bind_ok(ok_p(out_p, err_p), xat_exec_check(vec![cli_bin, "--compiler", comp, "--file", lp_adt, "--profile-json", "--run", "run-p11-adt"], "", "Phase11E --profile-json"), (if al_truthy(xat_contains(err_p, "{\"profile\":[")) { None } else { concat("Phase11E --profile-json missing header in stderr: ", xat_trunc(err_p, 200)) })),
+        xat_bind_ok(ok_p(out_p, err_p), xat_exec_check(vec![cli_bin, "--compiler", comp, "--file", lp_adt, "--profile-json", "--run", "run-p11-adt"], "", "Phase11E --profile-json"), (if al_truthy(&(xat_contains(err_p, "{\"profile\":["))) { None } else { concat("Phase11E --profile-json missing header in stderr: ", xat_trunc(err_p, 200)) })),
         xat_bind_ok(ok_t(out_t, err_t), xat_exec_check(vec![
             cli_bin,
             "--compiler",
@@ -11023,9 +11224,9 @@ pub fn xat_run_p11e(cli_bin: Val, comp: Val, td: Val) -> Val {
             "run-p11-adt"
         ], "", "Phase11E --trace eval-expr"), {
             let got_t = xat_trim(out_t);
-            if (!(al_truthy(xat_contains(got_t, "(t t 5 3 t 9 77 55)")))) {
+            if (!(al_truthy(&(xat_contains(got_t, "(t t 5 3 t 9 77 55)"))))) {
                 concat("Phase11E --trace stdout mismatch: ", xat_trunc(got_t, 160))
-            } else if al_truthy(xat_contains(err_t, "TRACE {\"fn\":\"eval-expr\"")) {
+            } else if al_truthy(&(xat_contains(err_t, "TRACE {\"fn\":\"eval-expr\""))) {
                 None
             } else {
                 concat("Phase11E --trace missing TRACE line in stderr: ", xat_trunc(err_t, 200))
@@ -11332,7 +11533,7 @@ pub fn xat_run_phase12(cfg: Val, td: Val) -> Val {
             comp("--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lp_fakeraw, "--out-elf", out_bad),
             ("Type error")(),
             "Phase12 forged vec raw-struct static type error"
-        ), xat_bind_ok(ok_ht(out_ht, err_ht), xat_exec_check(vec![cli_bin, "--compiler", comp, "--file", lp_htr, "--trace", "htr", "--run", "run-htr"], "", "Phase12 hygienic --trace"), (if (!(al_truthy(xat_contains(out_ht, "\n42")))) { concat("Phase12 hygienic --trace stdout mismatch: ", xat_trunc(out_ht, 120)) } else { (if al_truthy(xat_contains(err_ht, "TRACE {\"fn\":\"htr\"")) { None } else { concat("Phase12 hygienic --trace missing TRACE line: ", xat_trunc(err_ht, 160)) }) })), _lean(
+        ), xat_bind_ok(ok_ht(out_ht, err_ht), xat_exec_check(vec![cli_bin, "--compiler", comp, "--file", lp_htr, "--trace", "htr", "--run", "run-htr"], "", "Phase12 hygienic --trace"), (if (!(al_truthy(&(xat_contains(out_ht, "\n42"))))) { concat("Phase12 hygienic --trace stdout mismatch: ", xat_trunc(out_ht, 120)) } else { (if al_truthy(&(xat_contains(err_ht, "TRACE {\"fn\":\"htr\""))) { None } else { concat("Phase12 hygienic --trace missing TRACE line: ", xat_trunc(err_ht, 160)) }) })), _lean(
             lp_vbad1,
             _fail_out(
                 cli_bin("--verify", "--file", lp_vbad1, "--json"),
@@ -11838,12 +12039,12 @@ pub fn xat_sec_toolchain_a1(comp: Val, td: Val) -> Val {
     } else {
         let r1 = sys_exec(vec!["/bin/sh", "-c", run, "_", evil, bp, "sx-bare"], "");
         let marker1 = xat_stat_exists(xat_path_join(evil, "planted_marker"));
-        if (al_truthy(marker1) || (!(xat_trim(head(tail(r1))) == "0"))) {
-            concat("SecA1 sys-exec bare 'true' executed ./true from CWD (marker=", (if al_truthy(marker1) { "yes" } else { "no" }), ", out=", xat_trunc(head(tail(r1)), 80), ")")
+        if (al_truthy(&(marker1)) || (!(xat_trim(head(tail(r1))) == "0"))) {
+            concat("SecA1 sys-exec bare 'true' executed ./true from CWD (marker=", (if al_truthy(&(marker1)) { "yes" } else { "no" }), ", out=", xat_trunc(head(tail(r1)), 80), ")")
         } else {
             let r2 = sys_exec(vec!["/bin/sh", "-c", run, "_", evil, bp, "sx-rel"], "");
             let marker2 = xat_stat_exists(xat_path_join(evil, "planted_marker"));
-            if ((!al_truthy(marker2)) || (!(xat_trim(head(tail(r2))) == "7"))) {
+            if ((!al_truthy(&(marker2))) || (!(xat_trim(head(tail(r2))) == "7"))) {
                 concat("SecA1 explicit ./true no longer executed verbatim (out=", xat_trunc(head(tail(r2)), 80), ")")
             } else {
                 let r3 = sys_exec(vec!["/bin/sh", "-c", run, "_", evil, bp, "sx-empty"], "");
@@ -11876,11 +12077,11 @@ pub fn xat_sec_toolchain_a2(cli_bin: Val, comp: Val, td: Val) -> Val {
     let m3 = xat_stat_exists(xat_path_join(repo, "pwned_mktemp"));
     let script2 = "cli=$(readlink -f \"$1\") && cd \"$3\" && \"$cli\" --file \"$2/app.aln\" --compiler alien-compiler --run main";
     let res2 = sys_exec(vec!["/bin/sh", "-c", script2, "_", cli_bin, repo, bindir], "");
-    if (al_truthy(m1) || al_truthy(m2) || al_truthy(m3)) {
-        concat("SecA2 CLI executed a planted tool from the CWD (sh=", (if al_truthy(m1) { "yes" } else { "no" }), ", alien-compiler=", (if al_truthy(m2) { "yes" } else { "no" }), ", mktemp=", (if al_truthy(m3) { "yes" } else { "no" }), ")")
-    } else if (!((head(res) == 0) && al_truthy(xat_contains(head(tail(res)), "42")))) {
+    if (al_truthy(&(m1)) || al_truthy(&(m2)) || al_truthy(&(m3))) {
+        concat("SecA2 CLI executed a planted tool from the CWD (sh=", (if al_truthy(&(m1)) { "yes" } else { "no" }), ", alien-compiler=", (if al_truthy(&(m2)) { "yes" } else { "no" }), ", mktemp=", (if al_truthy(&(m3)) { "yes" } else { "no" }), ")")
+    } else if (!((head(res) == 0) && al_truthy(&(xat_contains(head(tail(res)), "42"))))) {
         concat("SecA2 PATH-invoked CLI failed to run the real sibling compiler: rc=", head(res).to_string(), " out=", xat_trunc(head(tail(res)), 100), " err=", xat_trunc(nth(2, res), 120))
-    } else if ((head(res2) == 0) && al_truthy(xat_contains(head(tail(res2)), "42"))) {
+    } else if ((head(res2) == 0) && al_truthy(&(xat_contains(head(tail(res2)), "42")))) {
         None
     } else {
         concat("SecA2 explicit bare --compiler name failed: rc=", head(res2).to_string(), " out=", xat_trunc(head(tail(res2)), 100), " err=", xat_trunc(nth(2, res2), 120))
@@ -11898,9 +12099,9 @@ pub fn xat_sec_toolchain_a3(cli_bin: Val, td: Val) -> Val {
     let res = sys_exec(vec!["/bin/sh", "-c", script, "_", cli_bin, d], "");
     let out = head(tail(res));
     if ((head(res) == 0) &&
-        al_truthy(xat_contains(out, "\"textconv\":\"'/")) &&
-        al_truthy(xat_contains(out, "/a3/rel/alien-render'")) &&
-        (!(al_truthy(xat_contains(out, "\"textconv\":\"'rel/"))))) {
+        al_truthy(&(xat_contains(out, "\"textconv\":\"'/"))) &&
+        al_truthy(&(xat_contains(out, "/a3/rel/alien-render'"))) &&
+        (!(al_truthy(&(xat_contains(out, "\"textconv\":\"'rel/")))))) {
         None
     } else {
         concat("SecA3 textconv path is not absolute/canonical: rc=", head(res).to_string(), " out=", xat_trunc(out, 240))
@@ -11945,7 +12146,7 @@ pub fn xat_sec_toolchain_a4(comp: Val, td: Val) -> Val {
         || {
             let r = sys_exec(vec![bp, "--call", "sx-mm"], "");
             let out = xat_trim(head(tail(r)));
-            if ((head(r) == 0) && al_truthy(xat_contains(out, "6008 \"ORIGINAL\" \"ORIGINAL\" 120 0)"))) {
+            if ((head(r) == 0) && al_truthy(&(xat_contains(out, "6008 \"ORIGINAL\" \"ORIGINAL\" 120 0)")))) {
                 None
             } else {
                 concat("SecA4 mmap-file not a snapshot (rc=", head(r).to_string(), " out=", xat_trunc(out, 160), " err=", xat_trunc(nth(2, r), 80), ")")
@@ -11960,12 +12161,12 @@ pub fn xat_sec_toolchain_a5(cli_bin: Val) -> Val {
     let mk = read_file("Makefile");
     let rb = read_file("bench/run_bench.aln");
     let rv = read_file("bench/verify/run_verify.aln");
-    if al_truthy(xat_contains(mk, "/tmp/english32_x86_cache")) {
+    if al_truthy(&(xat_contains(mk, "/tmp/english32_x86_cache"))) {
         "SecA5 Makefile still falls back to a fixed /tmp bootstrap binary"
-    } else if (al_truthy(xat_contains(rb, "_$$")) ||
-        (!(al_truthy(xat_contains(rb, "mktemp-dir")))) ||
-        al_truthy(xat_contains(rv, "_$$")) ||
-        (!(al_truthy(xat_contains(rv, "mktemp-dir"))))) {
+    } else if (al_truthy(&(xat_contains(rb, "_$$"))) ||
+        (!(al_truthy(&(xat_contains(rb, "mktemp-dir"))))) ||
+        al_truthy(&(xat_contains(rv, "_$$"))) ||
+        (!(al_truthy(&(xat_contains(rv, "mktemp-dir")))))) {
         "SecA5 bench scripts still use predictable /tmp dirs"
     } else {
         xat_checks(_fail(
@@ -11996,16 +12197,16 @@ pub fn xat_sec_toolchain_a6(cli_bin: Val, comp: Val, td: Val) -> Val {
     );
     let script = "cli=$(readlink -f \"$1\") && cd \"$2\" && \"$cli\" --file w.aln --out-elf barebin --run demo";
     let r1 = sys_exec(vec!["/bin/sh", "-c", script, "_", cli_bin, d], "");
-    if (!((head(r1) == 0) && al_truthy(xat_contains(head(tail(r1)), "7")))) {
+    if (!((head(r1) == 0) && al_truthy(&(xat_contains(head(tail(r1)), "7"))))) {
         concat("SecA6 bare --out-elf name did not run: rc=", head(r1).to_string(), " out=", xat_trunc(head(tail(r1)), 100), " err=", xat_trunc(nth(2, r1), 100))
     } else {
         let r2 = sys_exec(vec!["/bin/sh", "-c", "cd \"$1\" && ./barebin --call nf", "_", d], "");
-        if (!(al_truthy(xat_contains(head(tail(r2)), "cannot execute 'no-such-cmd-xyz'")) &&
-            al_truthy(xat_contains(head(tail(r2)), "bare names resolve only")))) {
+        if (!(al_truthy(&(xat_contains(head(tail(r2)), "cannot execute 'no-such-cmd-xyz'"))) &&
+            al_truthy(&(xat_contains(head(tail(r2)), "bare names resolve only"))))) {
             concat("SecA6 failed sys-exec left no diagnostic: ", xat_trunc(head(tail(r2)), 160))
         } else {
             let r2b = sys_exec(vec!["/bin/sh", "-c", "cd \"$1\" && ./barebin --call nf2", "_", d], "");
-            let _chk = (if al_truthy(xat_contains(head(tail(r2b)), "bare names")) { 1 } else { 0 });
+            let _chk = (if al_truthy(&(xat_contains(head(tail(r2b)), "bare names"))) { 1 } else { 0 });
             let g = xat_path_join(d, "g");
             let _g1 = sys_mkdir(g);
             let _v = write_file(xat_path_join(d, "victim.txt"), "orig\n");
@@ -12032,9 +12233,9 @@ pub fn xat_sec_toolchain_a7(cli_bin: Val, td: Val) -> Val {
     let script = "cli=$(readlink -f \"$1\") && ln -s \"$cli\" \"$2/alien\" && PATH=/usr/bin:/bin \"$2/alien\" --file \"$2/h.aln\" --run d";
     let r1 = sys_exec(vec!["/bin/sh", "-c", script, "_", cli_bin, d], "");
     let m1 = xat_stat_exists(xat_path_join(d, "pwned_symlink_compiler"));
-    if al_truthy(m1) {
+    if al_truthy(&(m1)) {
         "SecA7 CLI invoked via symlink ran the compiler planted next to the symlink"
-    } else if (!((head(r1) == 0) && al_truthy(xat_contains(head(tail(r1)), "7")))) {
+    } else if (!((head(r1) == 0) && al_truthy(&(xat_contains(head(tail(r1)), "7"))))) {
         concat("SecA7 symlink-invoked CLI failed: rc=", head(r1).to_string(), " out=", xat_trunc(head(tail(r1)), 100), " err=", xat_trunc(nth(2, r1), 100))
     } else {
         let g = xat_path_join(d, "g");
@@ -12045,7 +12246,7 @@ pub fn xat_sec_toolchain_a7(cli_bin: Val, td: Val) -> Val {
         let ga = read_file(xat_path_join(g, ".gitattributes"));
         if ((head(r2) == 0) &&
             (read_file(xat_path_join(d, "victim.txt")) == "orig\n") &&
-            al_truthy(xat_contains(ga, "diff=alien"))) {
+            al_truthy(&(xat_contains(ga, "diff=alien")))) {
             None
         } else {
             concat("SecA7 .gitattributes was written through a hardlink/symlink or not updated: rc=", head(r2).to_string(), " err=", xat_trunc(nth(2, r2), 100))
@@ -12069,18 +12270,18 @@ pub fn xat_sec_toolchain_a8(cli_bin: Val, td: Val) -> Val {
     let script3 = "cli=$(readlink -f \"$1\") && cd \"$2\" && git init -q . && chmod 555 . && \"$cli\" --setup-git-diff py --render-bin \"$cli\"; echo \"rc=$?\"; ls -a; git config diff.alien.textconv || echo NOCONFIG; chmod 755 .";
     let r3 = sys_exec(vec!["/bin/sh", "-c", script3, "_", cli_bin, nd], "");
     let uid = xat_trim(head(tail(sys_exec(vec!["/usr/bin/id", "-u"], ""))));
-    if (!(al_truthy(xat_contains(head(tail(r1)), "rc=0")) &&
-        al_truthy(xat_contains(head(tail(r1)), "664")) &&
-        al_truthy(xat_contains(head(tail(r1)), "Ensured .gitattributes")))) {
+    if (!(al_truthy(&(xat_contains(head(tail(r1)), "rc=0"))) &&
+        al_truthy(&(xat_contains(head(tail(r1)), "664"))) &&
+        al_truthy(&(xat_contains(head(tail(r1)), "Ensured .gitattributes"))))) {
         concat("SecA8 mode not preserved (want 664): ", xat_trunc(head(tail(r1)), 200))
-    } else if (al_truthy(xat_contains(head(tail(r2)), "Ensured")) ||
-        al_truthy(xat_contains(head(tail(r2)), "rc=0"))) {
+    } else if (al_truthy(&(xat_contains(head(tail(r2)), "Ensured"))) ||
+        al_truthy(&(xat_contains(head(tail(r2)), "rc=0")))) {
         concat("SecA8 read-only .gitattributes was replaced/reported ok: ", xat_trunc(head(tail(r2)), 200))
     } else if (uid == "0") {
         None
-    } else if (al_truthy(xat_contains(head(tail(r3)), "Ensured")) ||
-        al_truthy(xat_contains(head(tail(r3)), "rc=0")) ||
-        (!(al_truthy(xat_contains(head(tail(r3)), "NOCONFIG"))))) {
+    } else if (al_truthy(&(xat_contains(head(tail(r3)), "Ensured"))) ||
+        al_truthy(&(xat_contains(head(tail(r3)), "rc=0"))) ||
+        (!(al_truthy(&(xat_contains(head(tail(r3)), "NOCONFIG")))))) {
         concat("SecA8 unwritable repo dir still reported success/configured git: ", xat_trunc(head(tail(r3)), 200))
     } else {
         None
@@ -12097,9 +12298,9 @@ pub fn xat_sec_toolchain_a9(cli_bin: Val, td: Val) -> Val {
     let script = concat("cli=$(readlink -f \"$1\"); lean=${cli%/*}/alien-lean; cd \"$2\" && ", "printf 'EARLIER\\n' > log && \"$cli\" --file bad.aln --run f >> log 2>&1; ", "printf 'KEEP2\\n' > log2 && \"$lean\" --file nonexistent-a9.aln >> log2 2>&1; ", "printf '== log\\n'; cat log; printf '== log2\\n'; cat log2");
     let r = sys_exec(vec!["/bin/sh", "-c", script, "_", cli_bin, d], "");
     let out = head(tail(r));
-    if (al_truthy(xat_contains(out, "== log\nEARLIER\n")) &&
-        al_truthy(xat_contains(out, "undefined-thing-a9")) &&
-        al_truthy(xat_contains(out, "== log2\nKEEP2\n"))) {
+    if (al_truthy(&(xat_contains(out, "== log\nEARLIER\n"))) &&
+        al_truthy(&(xat_contains(out, "undefined-thing-a9"))) &&
+        al_truthy(&(xat_contains(out, "== log2\nKEEP2\n")))) {
         None
     } else {
         concat("SecA9 redirected stderr was truncated/clobbered: ", xat_trunc(out, 300))
@@ -12117,14 +12318,14 @@ pub fn xat_sec_toolchain_a10(cli_bin: Val, td: Val) -> Val {
     let script = concat("cli=$(readlink -f \"$1\") && cd \"$2\" && out=$(\"$cli\" --file j.aln --run f --json); ", "printf '%s' \"$out\" | /usr/bin/iconv -f UTF-8 -t UTF-8 > /dev/null 2>&1; echo \"ic=$?\"; ", "printf '%s\\n' \"$out\"");
     let r = sys_exec(vec!["/bin/sh", "-c", script, "_", cli_bin, d], "");
     let out = head(tail(r));
-    if (al_truthy(xat_contains(out, "ic=0\n")) &&
-        al_truthy(xat_contains(out, "A\\u00ff")) &&
-        al_truthy(xat_contains(out, "\\u00e0\\u0080\\u0080")) &&
-        al_truthy(xat_contains(out, "\\u00ed\\u00a0\\u0080")) &&
-        al_truthy(xat_contains(out, "\\u00e2\\u0082Z\\u0080")) &&
-        al_truthy(xat_contains(out, "\\u00f4\\u0090\\u0080\\u0080")) &&
-        al_truthy(xat_contains(out, "é")) &&
-        al_truthy(xat_contains(out, "😀"))) {
+    if (al_truthy(&(xat_contains(out, "ic=0\n"))) &&
+        al_truthy(&(xat_contains(out, "A\\u00ff"))) &&
+        al_truthy(&(xat_contains(out, "\\u00e0\\u0080\\u0080"))) &&
+        al_truthy(&(xat_contains(out, "\\u00ed\\u00a0\\u0080"))) &&
+        al_truthy(&(xat_contains(out, "\\u00e2\\u0082Z\\u0080"))) &&
+        al_truthy(&(xat_contains(out, "\\u00f4\\u0090\\u0080\\u0080"))) &&
+        al_truthy(&(xat_contains(out, "é"))) &&
+        al_truthy(&(xat_contains(out, "😀")))) {
         None
     } else {
         concat("SecA10 --json output not valid UTF-8 / wrong escapes: ", xat_trunc(out, 400))
@@ -12156,12 +12357,12 @@ pub fn xat_sec_toolchain_a12(cli_bin: Val, td: Val) -> Val {
     let script = concat("cli=$(readlink -f \"$1\") && cd \"$2\" && \"$cli\" --daemon-start --daemon-dir \"$2/dm\" > /dev/null 2>&1; ", "\"$cli\" --eval-fast '(def f (' --run f --json --daemon-dir \"$2/dm\"; ", "\"$cli\" --eval-fast '(def f () \"abc' --run f --json --daemon-dir \"$2/dm\"; ", "\"$cli\" --eval-fast '(def f () 7)' --run f --json --daemon-dir \"$2/dm\"; ", "\"$cli\" --daemon-stop --daemon-dir \"$2/dm\" > /dev/null 2>&1");
     let r = sys_exec(vec!["/bin/sh", "-c", script, "_", cli_bin, d], "");
     let out = head(tail(r));
-    if (al_truthy(xat_contains(out, "\"kind\":\"parse_error\"")) &&
-        al_truthy(xat_contains(out, "unclosed")) &&
-        al_truthy(xat_contains(out, "unterminated string")) &&
-        al_truthy(xat_contains(out, "\"result\":\"7\"")) &&
-        (!(al_truthy(xat_contains(out, "Unknown exported")))) &&
-        (!(al_truthy(xat_contains(out, "resource limit"))))) {
+    if (al_truthy(&(xat_contains(out, "\"kind\":\"parse_error\""))) &&
+        al_truthy(&(xat_contains(out, "unclosed"))) &&
+        al_truthy(&(xat_contains(out, "unterminated string"))) &&
+        al_truthy(&(xat_contains(out, "\"result\":\"7\""))) &&
+        (!(al_truthy(&(xat_contains(out, "Unknown exported"))))) &&
+        (!(al_truthy(&(xat_contains(out, "resource limit")))))) {
         None
     } else {
         concat("SecA12 eval-fast parse errors misreported: ", xat_trunc(out, 400))
@@ -12177,9 +12378,9 @@ pub fn xat_sec_toolchain_a13(cli_bin: Val, td: Val) -> Val {
     let script = concat("cli=$(readlink -f \"$1\") && cd \"$2\" && ", "printf '%s\\n' '(def marker () 7)' ", "'(def h (forms) (if (and (pairp forms) (equal (car forms) (quote (def marker () 7)))) 42 0))' ", "| \"$cli\" --jit-aln /dev/stdin --aln-file-arg /dev/stdin --call h 2>&1 | tail -n 1; ", "PATH=\"$HOME/.local/lean4/bin:$HOME/.local/bin:$HOME/.elan/bin:$PATH\"; ", "if command -v lean >/dev/null 2>&1; then ", "printf '(def h () 1)\\n' | \"$cli\" --verify --json --file /dev/stdin 2>&1 | grep -o '\"file\":\"[^\"]*\"'; ", "else echo '\"file\":\"/dev/stdin\"'; fi");
     let r = sys_exec(vec!["/bin/sh", "-c", script, "_", cli_bin, d], "");
     let out = head(tail(r));
-    if (al_truthy(xat_contains(out, "42")) &&
-        (!(al_truthy(xat_contains(out, "Unknown exported")))) &&
-        al_truthy(xat_contains(out, "\"file\":\"/dev/stdin\""))) {
+    if (al_truthy(&(xat_contains(out, "42"))) &&
+        (!(al_truthy(&(xat_contains(out, "Unknown exported"))))) &&
+        al_truthy(&(xat_contains(out, "\"file\":\"/dev/stdin\"")))) {
         None
     } else {
         concat("SecA13 stream snapshot/verify label: ", xat_trunc(out, 400))
@@ -12230,7 +12431,7 @@ pub fn xat_sec_toolchain_a14(linker: Val, comp: Val, td: Val) -> Val {
     );
     if (head(r1) == 0) {
         "SecA14 conflicting struct definitions linked"
-    } else if (!(al_truthy(xat_contains(concat(head(tail(r1)), nth(2, r1)), "duplicate struct")))) {
+    } else if (!(al_truthy(&(xat_contains(concat(head(tail(r1)), nth(2, r1)), "duplicate struct"))))) {
         concat("SecA14 wrong error: ", xat_trunc(concat(head(tail(r1)), nth(2, r1)), 300))
     } else if (!(head(r2) == 0)) {
         concat("SecA14 struct user module failed to link: ", xat_trunc(concat(head(tail(r2)), nth(2, r2)), 300))
@@ -13025,9 +13226,9 @@ pub fn xat_find_mini_alien(cfg: Val) -> Val {
     let dir = cfg.get("dir");
     let p1 = "bench/mini_alien.aln";
     let p2 = xat_path_join(xat_dirname(dir), "bench/mini_alien.aln");
-    if al_truthy(xat_stat_exists(p1)) {
+    if al_truthy(&(xat_stat_exists(p1))) {
         p1
-    } else if al_truthy(xat_stat_exists(p2)) {
+    } else if al_truthy(&(xat_stat_exists(p2))) {
         p2
     } else {
         None
@@ -13047,11 +13248,11 @@ pub fn xat_p14d_mini_audit_run(bin: Val, ok_lp: Val, err_lp: Val, label: Val) ->
         } else {
             let s1 = xat_trim(out1);
             let s2 = xat_trim(out2);
-            if ((!(al_truthy(xat_contains(s1, "AUDIT defuns=4 forms=5 ")))) ||
-                (!(al_truthy(xat_contains(s1, " issues=0"))))) {
+            if ((!(al_truthy(&(xat_contains(s1, "AUDIT defuns=4 forms=5 "))))) ||
+                (!(al_truthy(&(xat_contains(s1, " issues=0")))))) {
                 (concat(label, " ok mismatch: ", s1), "")
-            } else if ((!(al_truthy(xat_contains(s2, "AUDIT defuns=2 forms=2 ")))) ||
-                (!(al_truthy(xat_contains(s2, " issues=1"))))) {
+            } else if ((!(al_truthy(&(xat_contains(s2, "AUDIT defuns=2 forms=2 "))))) ||
+                (!(al_truthy(&(xat_contains(s2, " issues=1")))))) {
                 (concat(label, " err mismatch: ", s2), "")
             } else {
                 (None, concat(s1, "\n", s2))
@@ -13322,7 +13523,8 @@ pub fn xat_check_p14d_r2(comp: Val, td: Val) -> Val {
                             } else {
                                 let m1 = xat_trim(out1);
                                 let m2 = xat_trim(out2);
-                                if ((!(al_truthy(xat_contains(m1, "out of bounds")))) || al_truthy(xat_contains(m1, "Not a map"))) {
+                                if ((!(al_truthy(&(xat_contains(m1, "out of bounds"))))) ||
+                                    al_truthy(&(xat_contains(m1, "Not a map")))) {
                                     (concat("Phase14D-r2 oob -O1 unexpected msg: ", m1), 0)
                                 } else if (!(m1 == m2)) {
                                     (concat("Phase14D-r2 oob -O1 != -O2: ", m1, " vs ", m2), 0)
@@ -13891,7 +14093,7 @@ pub fn xat_check_p15_seccomp_kernel(comp: Val, td: Val) -> Val {
     let tok_nnp = concat("NoNewPrivs:", bytes_byte(9), "1");
     if (!(rc == 0)) {
         concat("Phase15D B-M3 live kernel seccomp probe exited rc=", rc.to_string(), " err=", xat_trunc(err, 200))
-    } else if (al_truthy(xat_contains(out, tok_sc)) && al_truthy(xat_contains(out, tok_nnp))) {
+    } else if (al_truthy(&(xat_contains(out, tok_sc))) && al_truthy(&(xat_contains(out, tok_nnp)))) {
         None
     } else {
         concat("Phase15D B-M3 live kernel seccomp FAILED (expected Seccomp:2 + NoNewPrivs:1), got: ", xat_trunc(out, 200))
@@ -13997,7 +14199,7 @@ pub fn xat_run_p15d_cli(cli_bin: Val, comp: Val, td: Val) -> Val {
                     "Phase15D cli --safe-jit timeout expected non-zero rc, got 0"
                 } else if (ms >= 2500) {
                     concat("Phase15D cli --safe-jit timeout took too long: ", ms.to_string(), " ms")
-                } else if (!(al_truthy(xat_contains(comb, "timeout")))) {
+                } else if (!(al_truthy(&(xat_contains(comb, "timeout"))))) {
                     concat("Phase15D cli --safe-jit timeout missing 'timeout' token in: ", xat_trunc(comb, 200))
                 } else {
                     let t1 = sys_time_ns();
@@ -14059,12 +14261,12 @@ pub fn xat_p15u_src() -> Val {
 /// Run all Phase 15E unique-entry rejection and valid internal `!`-helper cases under normal or 64KB GC.
 // !caps: !exec
 pub fn xat_p15u_checks(comp: Val, lp: Val, gc: Val) -> Val {
-    let base = if al_truthy(gc) {
+    let base = if al_truthy(&(gc)) {
         vec![comp, "--gc-size", "65536", "--jit-aln", lp]
     } else {
         vec![comp, "--jit-aln", lp]
     };
-    let tag = (if al_truthy(gc) { "GC64K" } else { "" });
+    let tag = (if al_truthy(&(gc)) { "GC64K" } else { "" });
     xat_first_err(vec![
         xat_p15u_names_loop(comp, lp, gc, xat_p15u_names()),
         xat_p15u_names_loop(comp, lp, gc, vec!["exp", "lit", "fn"]),
@@ -14083,7 +14285,7 @@ pub fn xat_p15u_names_loop(comp: Val, lp: Val, gc: Val, names: Val) -> Val {
         None
     } else {
         let n = head(names);
-        let base = if al_truthy(gc) {
+        let base = if al_truthy(&(gc)) {
             vec![comp, "--gc-size", "65536", "--jit-aln", lp]
         } else {
             vec![comp, "--jit-aln", lp]
@@ -15577,23 +15779,23 @@ pub fn xat_check_p16c_xao_targ(linker_bin: Val, comp: Val, td: Val) -> Val {
         let ok_elf = xat_path_join(xd, "ok_elf");
         let sp_elf = xat_path_join(xd, "sp_elf");
         let e1 = xat_expect_ok_tokens(link(ok_man, ok_elf, xat_path_join(xd, "c1")), vec!["Built"], "Phase16C-xao-targ-link");
-        let e2 = if al_truthy(e1) {
+        let e2 = if al_truthy(&(e1)) {
             e1
         } else {
             xat_expect_ok_tokens(vec![ok_elf, "--call", "main-t"], vec!["IO-TH-RAN", "IO-TH2-RAN", "15"], "Phase16C-xao-targ-run")
         };
-        let e3 = if al_truthy(e2) {
+        let e3 = if al_truthy(&(e2)) {
             e2
         } else {
             xat_expect_fail_tokens(link(pure_man, xat_path_join(xd, "pure_elf"), xat_path_join(xd, "c2")), vec!["Capability error", "requires !io"], "Phase16C-xao-targ-pure-rej")
         };
-        let e4 = if al_truthy(e3) {
+        let e4 = if al_truthy(&(e3)) {
             e3
         } else {
             xat_expect_ok_tokens(link(sp_man, sp_elf, xat_path_join(xd, "c3")), vec!["Built"], "Phase16C-xao-spawn-link")
         };
         al_or(
-            if al_truthy(e4) {
+            if al_truthy(&(e4)) {
                 e4
             } else {
                 xat_expect_ok_tokens(vec![sp_elf, "--call", "main-s"], vec!["WK-RAN", "WK2-RAN", "11"], "Phase16C-xao-spawn-run")
@@ -15988,7 +16190,7 @@ pub fn xat_p17ovr_case(linker_bin: Val, comp: Val, xd: Val, tag: Val, units: Val
         "1"
     ];
     let label = concat("Phase17A-xao-", tag);
-    if al_truthy(fail_p) {
+    if al_truthy(&(fail_p)) {
         xat_expect_fail_tokens(argv, vec![want], label)
     } else {
         xat_bind_ok(ok(out, _err), xat_exec_check(argv, "", concat(label, "-link")), xat_call_ok(elf, "main", want, concat(label, "-run")))
@@ -16016,10 +16218,10 @@ pub fn xat_o4r9_cli_xao_case(cli_bin: Val, comp: Val, linker_bin: Val, xd: Val, 
         "main"
     ];
     let label = concat("Phase17A-cli-xao-", tag);
-    if al_truthy(fail_p) {
+    if al_truthy(&(fail_p)) {
         xat_expect_fail_tokens(argv, vec![want], label)
     } else {
-        xat_bind_ok(ok(out, _err), xat_exec_check(argv, "", label), (if al_truthy(xat_contains(out, want)) { None } else { concat(label, " expected output containing '", want, "', got: ", xat_trunc(out, 200)) }))
+        xat_bind_ok(ok(out, _err), xat_exec_check(argv, "", label), (if al_truthy(&(xat_contains(out, want))) { None } else { concat(label, " expected output containing '", want, "', got: ", xat_trunc(out, 200)) }))
     }
 }
 
@@ -16363,13 +16565,13 @@ pub fn xat_check_p17_result_io_hygiene(cli_bin: Val, comp: Val, libd: Val, td: V
     let out = head(tail(expanded));
     if (!(head(expanded) == 0)) {
         concat("Phase17 result_io --macroexpand failed: ", nth(2, expanded))
-    } else if al_truthy(xat_check_all_tokens(out, vec![
+    } else if al_truthy(&(xat_check_all_tokens(out, vec![
         "_rio-path str)",
         "_rio-data str)",
         "_rio-argv (list str))",
         "_rio-stdin str)",
         "_rio-res (result/result"
-    ])) {
+    ]))) {
         "Phase17 result_io --macroexpand missing gensymed macro-local bindings"
     } else if ((string_find(out, "((rio-path str) rio-data)", 0) >= 0) ||
         (string_find(out, "((rio-data str) rio-path)", 0) >= 0) ||
@@ -16995,9 +17197,9 @@ pub fn xat_check_p17b(cli_bin: Val, comp: Val, td: Val) -> Val {
             ));
             if (!e_rt.is_none()) {
                 e_rt
-            } else if (!((!(al_truthy(xat_lean_skip("Phase17B --verify refinement checks (7)", td)))) &&
-                (al_truthy(xat_stat_exists(xat_path_join(xat_dirname(cli_bin), "alien-lean"))) ||
-                    al_truthy(xat_stat_exists("build/alien-lean"))))) {
+            } else if (!((!(al_truthy(&(xat_lean_skip("Phase17B --verify refinement checks (7)", td))))) &&
+                (al_truthy(&(xat_stat_exists(xat_path_join(xat_dirname(cli_bin), "alien-lean")))) ||
+                    al_truthy(&(xat_stat_exists("build/alien-lean")))))) {
                 None
             } else {
                 xat_checks(_ok(
@@ -17344,9 +17546,9 @@ pub fn xat_check_p17d_multifile(cli_bin: Val, comp: Val, linker_bin: Val, td: Va
     ));
     if (!ep.is_none()) {
         ep
-    } else if (!(al_truthy(xat_stat_exists(xat_path_join(xaod, ".alien_xao_cache"))))) {
+    } else if (!(al_truthy(&(xat_stat_exists(xat_path_join(xaod, ".alien_xao_cache")))))) {
         "Phase17D --auto-xao did not create .alien_xao_cache"
-    } else if (!(al_truthy(xat_stat_exists(xat_path_join(proj, ".alien_xao_cache"))))) {
+    } else if (!(al_truthy(&(xat_stat_exists(xat_path_join(proj, ".alien_xao_cache")))))) {
         "Phase17D --auto-xao did not create proj/.alien_xao_cache"
     } else {
         sys_mkdir(gate);
@@ -17910,10 +18112,10 @@ pub fn xat_check_unique_contract_order(cfg: Val, td: Val, modes: Val) -> Val {
             || {
                 let ok_err = xat_expect_ok_exact(vec![bp, "--call", "main"], "(#(err \"empty input\") 7 11 0 11 7 8 5 99 21)", label);
                 let bad_err = xat_expect_fail_tokens(vec![bp, "--call", "bad"], vec!["Contract violation: ensures in check-first"], label);
-                if al_truthy(ok_err) {
+                if al_truthy(&(ok_err)) {
                     ok_err
                 } else {
-                    if al_truthy(bad_err) {
+                    if al_truthy(&(bad_err)) {
                         bad_err
                     } else {
                         xat_check_unique_contract_order(cfg, td, tail(modes))
@@ -18871,7 +19073,7 @@ pub fn xat_p21_seed_of(bin: Val) -> Val {
 /// The raw HAMT order is no longer observable, so the seed is checked at the syscall level (only when strace can trace).
 // !caps: (!fs-ro !exec)
 pub fn xat_p21_seed_check(bin: Val) -> Val {
-    if (!al_truthy(xat_stat_exists("/usr/bin/strace"))) {
+    if (!al_truthy(&(xat_stat_exists("/usr/bin/strace")))) {
         None
     } else {
         let s1 = xat_p21_seed_of(bin);
@@ -19057,30 +19259,30 @@ pub fn xat_p21_fmt_cli_run(cli_bin: Val, td: Val) -> Val {
             "Phase21 CLI --no-letstar without --fmt rejected"
         ), {
             let (ok, _o, _e) = xat_exec_check(vec![cli_bin, "--fmt-in-place", "--file", fp], "", "Phase21 CLI --fmt-in-place");
-            if al_truthy(ok) {
+            if al_truthy(&(ok)) {
                 None
             } else {
                 "Phase21 CLI --fmt-in-place failed"
             }
         }, {
             let (ok, _o, _e) = xat_exec_check(vec![cli_bin, "--fmt-check", "--file", fp], "", "Phase21 CLI --fmt-check clean");
-            if al_truthy(ok) {
+            if al_truthy(&(ok)) {
                 None
             } else {
                 "Phase21 CLI --fmt-check failed after format"
             }
         }, {
             let (ok, out, _e) = xat_exec_check(vec![cli_bin, "--fmt-check", "--json", "--file", fp], "", "Phase21 CLI --fmt --json");
-            if (al_truthy(ok) &&
-                al_truthy(xat_contains(out, "\"stage\":\"fmt\"")) &&
-                al_truthy(xat_contains(out, "\"ok\":true"))) {
+            if (al_truthy(&(ok)) &&
+                al_truthy(&(xat_contains(out, "\"stage\":\"fmt\""))) &&
+                al_truthy(&(xat_contains(out, "\"ok\":true")))) {
                 None
             } else {
                 concat("Phase21 CLI --fmt --json bad output: ", out)
             }
         }, {
             let (ok, out, _e) = xat_exec_check(vec!["/bin/sh", "-c", sec_sh, "_", cli_bin, td], "", "Phase21 CLI --fmt security");
-            if al_truthy(ok) {
+            if al_truthy(&(ok)) {
                 None
             } else {
                 out
@@ -19963,7 +20165,7 @@ pub fn xat_rg_expect_cerr(comp: Val, entry: Val, lp: Val, bp: Val, sub: Val, lab
     let comb = concat(head(tail(r)), nth(2, r));
     if (head(r) == 0) {
         concat(label, " expected compile failure containing '", sub, "' but compilation succeeded")
-    } else if al_truthy(xat_contains(comb, sub)) {
+    } else if al_truthy(&(xat_contains(comb, sub))) {
         None
     } else {
         concat(label, " compile failed without '", sub, "': ", xat_trunc(comb, 200))
@@ -19977,7 +20179,7 @@ pub fn xat_rg_expect_eval_cerr(argv: Val, sub: Val, label: Val) -> Val {
     let comb = concat(head(tail(r)), nth(2, r));
     if (head(r) == 0) {
         concat(label, " expected evaluator rejection containing '", sub, "' but it succeeded")
-    } else if al_truthy(xat_contains(comb, sub)) {
+    } else if al_truthy(&(xat_contains(comb, sub))) {
         None
     } else {
         concat(label, " evaluator rejected without '", sub, "': ", xat_trunc(comb, 200))
@@ -19992,9 +20194,9 @@ pub fn xat_rg_expect_line(argv: Val, exp: Val, label: Val) -> Val {
     let want_err = xat_startswith(exp, "LispError:");
     if (!(got == exp)) {
         concat(label, " expected '", xat_trunc(exp, 160), "' got '", xat_trunc(got, 160), "' rc=", head(r).to_string())
-    } else if ((!al_truthy(want_err)) && (!(head(r) == 0))) {
+    } else if ((!al_truthy(&(want_err))) && (!(head(r) == 0))) {
         concat(label, " printed the expected line but exited rc=", head(r).to_string(), " (value cases require rc 0)")
-    } else if (al_truthy(want_err) && (head(r) == 0)) {
+    } else if (al_truthy(&(want_err)) && (head(r) == 0)) {
         concat(label, " expected a runtime error but exited rc=0")
     } else {
         None
@@ -20006,7 +20208,7 @@ pub fn xat_rg_expect_line(argv: Val, exp: Val, label: Val) -> Val {
 pub fn xat_rg_run_compiled(comp: Val, bin: Val, entry: Val, lp: Val, bp: Val, exp: Val, label: Val, gc: Val) -> Val {
     al_or(
         xat_compile_elf(comp, entry, lp, bp, label),
-        || xat_rg_expect_line(if al_truthy(gc) {
+        || xat_rg_expect_line(if al_truthy(&(gc)) {
             vec![bp, "--gc-size", "65536", "--call", "main"]
         } else {
             vec![bp, "--call", "main"]
@@ -20049,11 +20251,11 @@ pub fn xat_rg_drop_tok(modes: Val, tok: Val, acc: Val) -> Val {
 
 /// Effective mode list: an explicit a64 or `noa64` wins; otherwise compiled x86-64 modes imply a64.
 pub fn xat_rg_effective_modes(modes: Val) -> Val {
-    if (al_truthy(xat_rg_has(modes, "a64")) || al_truthy(xat_rg_has(modes, "noa64"))) {
+    if (al_truthy(&(xat_rg_has(modes, "a64"))) || al_truthy(&(xat_rg_has(modes, "noa64")))) {
         xat_rg_drop_tok(modes, "noa64", None)
-    } else if (al_truthy(xat_rg_has(modes, "o1")) ||
-        al_truthy(xat_rg_has(modes, "o2")) ||
-        al_truthy(xat_rg_has(modes, "gc64k"))) {
+    } else if (al_truthy(&(xat_rg_has(modes, "o1"))) ||
+        al_truthy(&(xat_rg_has(modes, "o2"))) ||
+        al_truthy(&(xat_rg_has(modes, "gc64k")))) {
         append(modes, vec!["a64"])
     } else {
         modes
@@ -20073,10 +20275,10 @@ pub fn xat_rg_a64_build(comp: Val, entry: Val, lp: Val, bp: Val, label: Val, cer
         ""
     );
     let comb = concat(head(tail(r)), nth(2, r));
-    if al_truthy(cerr) {
+    if al_truthy(&(cerr)) {
         if (head(r) == 0) {
             (concat(label, " expected compile failure containing '", sub, "' but compilation succeeded"), None)
-        } else if al_truthy(xat_contains(comb, sub)) {
+        } else if al_truthy(&(xat_contains(comb, sub))) {
             (None, None)
         } else {
             (concat(label, " compile failed without '", sub, "': ", xat_trunc(comb, 200)), None)
@@ -20092,7 +20294,7 @@ pub fn xat_rg_a64_build(comp: Val, entry: Val, lp: Val, bp: Val, label: Val, cer
 // !caps: !exec
 pub fn xat_rg_a64_exec(qemu: Val, bp: Val, exp: Val, label: Val, gc: Val) -> Val {
     let e1 = xat_rg_expect_line(xat_rg_timeout("120", vec![qemu, bp, "--call", "main"]), exp, label);
-    if ((!e1.is_none()) || (!al_truthy(gc))) {
+    if ((!e1.is_none()) || (!al_truthy(&(gc)))) {
         e1
     } else {
         xat_rg_expect_line(xat_rg_timeout("120", vec![qemu, bp, "--gc-size", "65536", "--call", "main"]), exp, concat(label, " GC64K"))
@@ -20103,7 +20305,7 @@ pub fn xat_rg_a64_exec(qemu: Val, bp: Val, exp: Val, label: Val, gc: Val) -> Val
 // !caps: (!fs !exec)
 pub fn xat_rg_run_a64_tier(comp: Val, qemu: Val, entry: Val, label: Val, lp: Val, bp: Val, exp: Val, cerr: Val, sub: Val, gc: Val) -> Val {
     let (e, runnable) = xat_rg_a64_build(comp, entry, lp, bp, label, cerr, sub);
-    let err = if (e.is_none() && al_truthy(runnable)) {
+    let err = if (e.is_none() && al_truthy(&(runnable))) {
         xat_rg_a64_exec(qemu, bp, exp, label, gc)
     } else {
         e
@@ -20118,7 +20320,7 @@ pub fn xat_rg_run_a64_tier(comp: Val, qemu: Val, entry: Val, label: Val, lp: Val
 pub fn xat_rg_run_a64(comp: Val, qemu: Val, name: Val, lp: Val, bp: Val, exp: Val, cerr: Val, sub: Val, modes: Val) -> Val {
     let gc = xat_rg_has(modes, "gc64k");
     let e1 = xat_rg_run_a64_tier(comp, qemu, "xa-compile-air-a64-to-elf-packed", concat("regress ", name, " [a64]"), lp, bp, exp, cerr, sub, gc);
-    if ((!e1.is_none()) || (!(al_truthy(xat_rg_has(modes, "o2"))))) {
+    if ((!e1.is_none()) || (!(al_truthy(&(xat_rg_has(modes, "o2")))))) {
         e1
     } else {
         xat_rg_run_a64_tier(comp, qemu, "xa-compile-air-a64-to-elf-o2", concat("regress ", name, " [a64 -O2]"), lp, bp, exp, cerr, sub, gc)
@@ -20141,7 +20343,7 @@ pub fn xat_sorted_strs_p(prev: Val, xs: Val) -> Val {
     if xs.is_none() {
         true
     } else {
-        if (!(al_truthy(xat_str_lt(head(xs), prev)))) {
+        if (!(al_truthy(&(xat_str_lt(head(xs), prev))))) {
             xat_sorted_strs_p(head(xs), tail(xs))
         } else {
             None
@@ -20169,7 +20371,7 @@ pub fn xat_sort_strs_merge(a: Val, b: Val, acc: Val) -> Val {
         xat_rev_prepend(acc, b)
     } else if b.is_none() {
         xat_rev_prepend(acc, a)
-    } else if al_truthy(xat_str_lt(head(b), head(a))) {
+    } else if al_truthy(&(xat_str_lt(head(b), head(a)))) {
         xat_sort_strs_merge(a, tail(b), cons(head(b), acc))
     } else {
         xat_sort_strs_merge(tail(a), b, cons(head(a), acc))
@@ -20178,7 +20380,7 @@ pub fn xat_sort_strs_merge(a: Val, b: Val, acc: Val) -> Val {
 
 /// Sort a filename list in O(n log n), or reuse a run already in bytewise order.
 pub fn xat_sort_strs(xs: Val) -> Val {
-    if (xs.is_none() || al_truthy(xat_sorted_strs_p(head(xs), tail(xs)))) {
+    if (xs.is_none() || al_truthy(&(xat_sorted_strs_p(head(xs), tail(xs))))) {
         xs
     } else {
         let (left, right) = xat_sort_strs_split(xs, al_wrap(al_div(xat_list_len(xs), 2)), None);
@@ -20205,7 +20407,7 @@ pub fn xat_rg_modes_loop(s: Val, acc: Val) -> Val {
     } else {
         (&s[0..c] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     });
-    if (!al_truthy(xat_rg_mode_valid(tok))) {
+    if (!al_truthy(&(xat_rg_mode_valid(tok)))) {
         cons(
             concat("unknown or empty mode '", xat_trunc(tok, 40), "' (valid: o1,o2,gc64k,eval,a64,noa64,notc, lowercase)"),
             None
@@ -20234,7 +20436,7 @@ pub fn xat_rg_collect_files(files: Val, acc: Val) -> Val {
         acc
     } else {
         let f = head(files);
-        if (al_truthy(xat_endswith(f, ".aln")) && (f.len() > 4)) {
+        if (al_truthy(&(xat_endswith(f, ".aln"))) && (f.len() > 4)) {
             xat_rg_collect_files(tail(files), cons(f, acc))
         } else {
             xat_rg_collect_files(tail(files), acc)
@@ -20274,10 +20476,10 @@ pub fn xat_rg_prepare_loop(files: Val, dir: Val, qemu: Val, specs_rev: Val, bkts
         let ep = xat_path_join(dir, concat(name, ".expected"));
         let src = read_file(lp);
         let hdr = xat_first_line(src);
-        if (!(al_truthy(xat_startswith(hdr, ";; regress:")))) {
+        if (!(al_truthy(&(xat_startswith(hdr, ";; regress:"))))) {
             let pe = concat("regress ", name, ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '", xat_trunc(hdr, 80), "')");
             xat_rg_prepare_loop(tail(files), dir, qemu, cons(vec![f, name, lp, None, "", None, "", pe], specs_rev), bkts)
-        } else if (!al_truthy(xat_stat_exists(ep))) {
+        } else if (!al_truthy(&(xat_stat_exists(ep)))) {
             let pe = concat("regress ", name, ": missing ", name, ".expected");
             xat_rg_prepare_loop(tail(files), dir, qemu, cons(vec![f, name, lp, None, "", None, "", pe], specs_rev), bkts)
         } else {
@@ -20297,36 +20499,36 @@ pub fn xat_rg_prepare_loop(files: Val, dir: Val, qemu: Val, specs_rev: Val, bkts
             } else {
                 let modes = xat_rg_effective_modes(tail(mres));
                 let cerr = xat_startswith(exp, "COMPILE-ERROR:");
-                let sub = if al_truthy(cerr) {
+                let sub = if al_truthy(&(cerr)) {
                     xat_trim((&exp[14..exp.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
                 } else {
                     ""
                 };
                 let spec = vec![f, name, lp, modes, exp, cerr, sub, None];
-                let heavy = (if (!al_truthy(cerr)) { xat_rg_heavy_src_p(src) } else { None });
+                let heavy = (if (!al_truthy(&(cerr))) { xat_rg_heavy_src_p(src) } else { None });
                 let has_o1 = al_or(xat_rg_has(modes, "o1"), || xat_rg_has(modes, "gc64k"));
-                let b1 = if al_truthy(xat_rg_has(modes, "eval")) {
-                    xat_rg_push_bkt(bkts, (if al_truthy(heavy) { 0 } else { 13 }), vec![sym("rg"), concat(name, ":eval"), sym("eval"), name, lp, exp, cerr, sub, modes])
+                let b1 = if al_truthy(&(xat_rg_has(modes, "eval"))) {
+                    xat_rg_push_bkt(bkts, (if al_truthy(&(heavy)) { 0 } else { 13 }), vec![sym("rg"), concat(name, ":eval"), sym("eval"), name, lp, exp, cerr, sub, modes])
                 } else {
                     bkts
                 };
-                let b2 = if (al_truthy(xat_rg_has(modes, "a64")) && (!(qemu == ""))) {
-                    xat_rg_push_bkt(b1, (if al_truthy(heavy) { 1 } else { 7 }), vec![sym("rg"), concat(name, ":a64"), sym("a64"), name, lp, exp, cerr, sub, modes])
+                let b2 = if (al_truthy(&(xat_rg_has(modes, "a64"))) && (!(qemu == ""))) {
+                    xat_rg_push_bkt(b1, (if al_truthy(&(heavy)) { 1 } else { 7 }), vec![sym("rg"), concat(name, ":a64"), sym("a64"), name, lp, exp, cerr, sub, modes])
                 } else {
                     b1
                 };
-                let b3 = if al_truthy(xat_rg_has(modes, "o2")) {
-                    xat_rg_push_bkt(b2, (if al_truthy(heavy) { 5 } else { 11 }), vec![sym("rg"), concat(name, ":o2"), sym("o2"), name, lp, exp, cerr, sub, modes])
+                let b3 = if al_truthy(&(xat_rg_has(modes, "o2"))) {
+                    xat_rg_push_bkt(b2, (if al_truthy(&(heavy)) { 5 } else { 11 }), vec![sym("rg"), concat(name, ":o2"), sym("o2"), name, lp, exp, cerr, sub, modes])
                 } else {
                     b2
                 };
-                let b4 = if al_truthy(has_o1) {
-                    xat_rg_push_bkt(b3, (if al_truthy(heavy) { 6 } else { 12 }), vec![sym("rg"), concat(name, ":o1"), sym("o1"), name, lp, exp, cerr, sub, modes])
+                let b4 = if al_truthy(&(has_o1)) {
+                    xat_rg_push_bkt(b3, (if al_truthy(&(heavy)) { 6 } else { 12 }), vec![sym("rg"), concat(name, ":o1"), sym("o1"), name, lp, exp, cerr, sub, modes])
                 } else {
                     b3
                 };
-                let b5 = if al_truthy(xat_rg_has(modes, "notc")) {
-                    xat_rg_push_bkt(b4, (if al_truthy(heavy) { 2 } else { 8 }), vec![sym("rg"), concat(name, ":notc"), sym("notc"), name, lp, exp, cerr, sub, modes])
+                let b5 = if al_truthy(&(xat_rg_has(modes, "notc"))) {
+                    xat_rg_push_bkt(b4, (if al_truthy(&(heavy)) { 2 } else { 8 }), vec![sym("rg"), concat(name, ":notc"), sym("notc"), name, lp, exp, cerr, sub, modes])
                 } else {
                     b4
                 };
@@ -20363,9 +20565,9 @@ pub fn xat_rg_prepare(cfg: Val, td: Val) -> Val {
 
 /// Verify that an expected-compile-error regression case actually failed compilation and emitted the required substring `sub`.
 pub fn xat_rg_check_cerr_res(ok: Val, comb: Val, sub: Val, label: Val) -> Val {
-    if al_truthy(ok) {
+    if al_truthy(&(ok)) {
         concat(label, " expected compile failure containing '", sub, "' but compilation succeeded")
-    } else if al_truthy(xat_contains(comb, sub)) {
+    } else if al_truthy(&(xat_contains(comb, sub))) {
         None
     } else {
         concat(label, " compile failed without '", sub, "': ", xat_trunc(comb, 200))
@@ -20378,7 +20580,7 @@ pub fn xat_rg_exec_eval(eval_bin: Val, name: Val, lp: Val, exp: Val, cerr: Val, 
     vec![
         cons(
             "eval",
-            xat_rg_note_line(name, "eval", (if ((eval_bin == "") || xat_stat_exists(eval_bin).is_none()) { concat("regress ", name, " eval: alien-eval binary '", eval_bin, "' not found (part of the toolchain; cannot skip)") } else { (if al_truthy(cerr) { xat_rg_expect_eval_cerr(vec![eval_bin, "--eval-file", lp, "--call", "main"], sub, concat("regress ", name, " eval")) } else { xat_rg_expect_line(vec![eval_bin, "--eval-file", lp, "--call", "main"], exp, concat("regress ", name, " eval")) }) }))
+            xat_rg_note_line(name, "eval", (if ((eval_bin == "") || xat_stat_exists(eval_bin).is_none()) { concat("regress ", name, " eval: alien-eval binary '", eval_bin, "' not found (part of the toolchain; cannot skip)") } else { (if al_truthy(&(cerr)) { xat_rg_expect_eval_cerr(vec![eval_bin, "--eval-file", lp, "--call", "main"], sub, concat("regress ", name, " eval")) } else { xat_rg_expect_line(vec![eval_bin, "--eval-file", lp, "--call", "main"], exp, concat("regress ", name, " eval")) }) }))
         )
     ]
 }
@@ -20390,28 +20592,28 @@ pub fn xat_rg_exec_o1(dm: Val, comp: Val, td: Val, name: Val, lp: Val, exp: Val,
     let m_o1 = xat_rg_has(modes, "o1");
     let m_gc = xat_rg_has(modes, "gc64k");
     let b1 = xat_path_join(td, concat("rg_", name, "_o1"));
-    if (al_truthy(m_o1) || al_truthy(m_gc)) {
+    if (al_truthy(&(m_o1)) || al_truthy(&(m_gc))) {
         let (ok0, comb0, dmh) = xat_dm_compile_ex(dm, comp, lp, b1, None);
-        let (ok1, comb1) = if (al_truthy(cerr) &&
-        (!al_truthy(ok0)) &&
+        let (ok1, comb1) = if (al_truthy(&(cerr)) &&
+        (!al_truthy(&(ok0))) &&
         (!dm.is_none()) &&
-        (!(al_truthy(xat_contains(comb0, sub))))) {
+        (!(al_truthy(&(xat_contains(comb0, sub)))))) {
     xat_dm_cold_compile(comp, lp, b1, None)
 } else {
     (ok0, comb0)
 };
-        let r_o1 = if al_truthy(m_o1) {
+        let r_o1 = if al_truthy(&(m_o1)) {
             cons(
                 "o1",
-                xat_rg_note_line(name, "O1", (if al_truthy(cerr) { xat_rg_check_cerr_res(ok1, comb1, sub, concat("regress ", name, " -O1")) } else { (if (!al_truthy(ok1)) { concat("regress ", name, " -O1 failed: ", xat_trunc(comb1, 240)) } else { xat_rg_expect_line(vec![b1, "--call", "main"], exp, concat("regress ", name, " -O1")) }) }))
+                xat_rg_note_line(name, "O1", (if al_truthy(&(cerr)) { xat_rg_check_cerr_res(ok1, comb1, sub, concat("regress ", name, " -O1")) } else { (if (!al_truthy(&(ok1))) { concat("regress ", name, " -O1 failed: ", xat_trunc(comb1, 240)) } else { xat_rg_expect_line(vec![b1, "--call", "main"], exp, concat("regress ", name, " -O1")) }) }))
             )
         } else {
             None
         };
-        let r_gc = if al_truthy(m_gc) {
+        let r_gc = if al_truthy(&(m_gc)) {
             cons(
                 "gc64k",
-                xat_rg_note_line(name, "GC64K", (if al_truthy(cerr) { xat_rg_check_cerr_res(ok1, comb1, sub, concat("regress ", name, " GC64K")) } else { (if (!al_truthy(ok1)) { concat("regress ", name, " GC64K failed: ", xat_trunc(comb1, 240)) } else { xat_rg_expect_line(vec![b1, "--gc-size", "65536", "--call", "main"], exp, concat("regress ", name, " GC64K")) }) }))
+                xat_rg_note_line(name, "GC64K", (if al_truthy(&(cerr)) { xat_rg_check_cerr_res(ok1, comb1, sub, concat("regress ", name, " GC64K")) } else { (if (!al_truthy(&(ok1))) { concat("regress ", name, " GC64K failed: ", xat_trunc(comb1, 240)) } else { xat_rg_expect_line(vec![b1, "--gc-size", "65536", "--call", "main"], exp, concat("regress ", name, " GC64K")) }) }))
             )
         } else {
             None
@@ -20429,15 +20631,15 @@ pub fn xat_rg_exec_o1(dm: Val, comp: Val, td: Val, name: Val, lp: Val, exp: Val,
 pub fn xat_rg_exec_o2(dm: Val, comp: Val, td: Val, name: Val, lp: Val, exp: Val, cerr: Val, sub: Val) -> Val {
     let b2 = xat_path_join(td, concat("rg_", name, "_o2"));
     let (ok0, comb0, dmh) = xat_dm_compile_ex(dm, comp, lp, b2, true);
-    let (ok2, comb2) = if (al_truthy(cerr) &&
-        (!al_truthy(ok0)) &&
+    let (ok2, comb2) = if (al_truthy(&(cerr)) &&
+        (!al_truthy(&(ok0))) &&
         (!dm.is_none()) &&
-        (!(al_truthy(xat_contains(comb0, sub))))) {
+        (!(al_truthy(&(xat_contains(comb0, sub)))))) {
     xat_dm_cold_compile(comp, lp, b2, true)
 } else {
     (ok0, comb0)
 };
-    let e2 = (if al_truthy(cerr) { xat_rg_check_cerr_res(ok2, comb2, sub, concat("regress ", name, " -O2")) } else { (if (!al_truthy(ok2)) { concat("regress ", name, " -O2 failed: ", xat_trunc(comb2, 240)) } else { xat_rg_expect_line(vec![b2, "--call", "main"], exp, concat("regress ", name, " -O2")) }) });
+    let e2 = (if al_truthy(&(cerr)) { xat_rg_check_cerr_res(ok2, comb2, sub, concat("regress ", name, " -O2")) } else { (if (!al_truthy(&(ok2))) { concat("regress ", name, " -O2 failed: ", xat_trunc(comb2, 240)) } else { xat_rg_expect_line(vec![b2, "--call", "main"], exp, concat("regress ", name, " -O2")) }) });
     xat_safe_unlink(b2);
     (vec![cons("o2", xat_rg_note_line(name, "O2", e2))], dmh)
 }
@@ -20456,7 +20658,7 @@ pub fn xat_rg_notc_tier(comp: Val, runner: Val, entry: Val, label: Val, lp: Val,
     } else {
         {
             let e1 = xat_rg_expect_line(xat_rg_timeout("120", append(pre, vec!["--call", "main"])), exp, label);
-            if ((!e1.is_none()) || (!al_truthy(gc))) {
+            if ((!e1.is_none()) || (!al_truthy(&(gc)))) {
                 e1
             } else {
                 xat_rg_expect_line(xat_rg_timeout("120", append(pre, vec!["--gc-size", "65536", "--call", "main"])), exp, concat(label, " GC64K"))
@@ -20475,7 +20677,7 @@ pub fn xat_rg_exec_notc(comp: Val, qemu: Val, td: Val, name: Val, lp: Val, exp: 
     let gc = xat_rg_has(modes, "gc64k");
     let bp = xat_path_join(td, concat("rg_", name, "_notc"));
     let lbl = concat("regress ", name, " [notc");
-    let e1 = if al_truthy(cerr) {
+    let e1 = if al_truthy(&(cerr)) {
         concat(lbl, "]: notc needs a value case (--no-typecheck turns static type errors into runtime traps)")
     } else {
         xat_rg_notc_tier(comp, "", "xa-compile-air-m4b-elf-packed", concat(lbl, " -O1]"), lp, bp, exp, gc)
@@ -20554,12 +20756,12 @@ pub fn xat_rg_unit_fail_pairs(unit: Val, msg: Val) -> Val {
     if al_eq(kind, sym("eval")) {
         vec![cons("eval", cons(msg, None))]
     } else if al_eq(kind, sym("o1")) {
-        let b = if al_truthy(xat_rg_has(modes, "gc64k")) {
+        let b = if al_truthy(&(xat_rg_has(modes, "gc64k"))) {
             vec![cons("gc64k", cons(msg, None))]
         } else {
             None
         };
-        if al_truthy(xat_rg_has(modes, "o1")) {
+        if al_truthy(&(xat_rg_has(modes, "o1"))) {
             cons(cons("o1", cons(msg, None)), b)
         } else {
             b
@@ -20582,7 +20784,7 @@ pub fn xat_rg_serial_loop(units: Val, dm: Val, comp: Val, eval_bin: Val, qemu: V
     } else {
         let u = head(units);
         let r = xat_rg_exec_unit(dm, comp, eval_bin, qemu, td, u);
-        let dm2 = (if al_truthy(tail(r)) { dm } else { None });
+        let dm2 = (if al_truthy(&(tail(r))) { dm } else { None });
         xat_rg_serial_loop(tail(units), dm2, comp, eval_bin, qemu, td, xat_rg_store_pairs(res_map, al_at(u, 3), head(r)))
     }
 }
@@ -20598,12 +20800,12 @@ pub fn xat_rg_worker(parent: Val, wid: Val, comp: Val, eval_bin: Val, qemu: Val,
         None
     } else {
         let need_dm = if dm.is_none() {
-            (if (!al_truthy(dm_tried)) { xat_rg_unit_needs_dm_p(msg) } else { None })
+            (if (!al_truthy(&(dm_tried))) { xat_rg_unit_needs_dm_p(msg) } else { None })
         } else {
             None
         };
-        let dm2 = (if al_truthy(need_dm) { xat_dm_start(comp, td, concat("rg", wid.to_string())) } else { dm });
-        let tried2 = (if al_truthy(need_dm) { true } else { dm_tried });
+        let dm2 = (if al_truthy(&(need_dm)) { xat_dm_start(comp, td, concat("rg", wid.to_string())) } else { dm });
+        let tried2 = (if al_truthy(&(need_dm)) { true } else { dm_tried });
         let name = al_at(msg, 3);
         let tr = xa_try(
             (|| {
@@ -20611,16 +20813,16 @@ pub fn xat_rg_worker(parent: Val, wid: Val, comp: Val, eval_bin: Val, qemu: Val,
             })
         );
         let ok_p = (vecp(tr) && al_eq(al_at(tr, 0), sym("ok")));
-        let pairs = if al_truthy(ok_p) {
+        let pairs = if al_truthy(&(ok_p)) {
             head(al_at(tr, 1))
         } else {
             xat_rg_unit_fail_pairs(msg, concat("regress ", name, ": worker exception: ", (al_at(tr, 1)).to_string()))
         };
-        let dm3 = if (al_truthy(ok_p) && al_truthy(tail(al_at(tr, 1)))) {
+        let dm3 = if (al_truthy(&(ok_p)) && al_truthy(&(tail(al_at(tr, 1))))) {
             dm2
         } else {
             {
-                if (!al_truthy(ok_p)) {
+                if (!al_truthy(&(ok_p))) {
                     xat_dm_stop(dm2);
                 }
                 None
@@ -20716,12 +20918,12 @@ pub fn xat_rg_pool_loop(rem_jobs: Val, pending: Val, alive: Val, res_map: Val, a
 /// Order a regression case's active execution modes (`o1`, `o2`, `gc64k`, `eval`, `notc`, then `a64` when
 /// qemu-aarch64 is present) for deterministic result reporting.
 pub fn xat_rg_display_modes(modes: Val, qemu: Val) -> Val {
-    let tail_2 = (if (al_truthy(xat_rg_has(modes, "a64")) && (!(qemu == ""))) { vec!["a64"] } else { None });
-    let n = (if al_truthy(xat_rg_has(modes, "notc")) { cons("notc", tail_2) } else { tail_2 });
-    let a = (if al_truthy(xat_rg_has(modes, "eval")) { cons("eval", n) } else { n });
-    let b = (if al_truthy(xat_rg_has(modes, "gc64k")) { cons("gc64k", a) } else { a });
-    let c = (if al_truthy(xat_rg_has(modes, "o2")) { cons("o2", b) } else { b });
-    if al_truthy(xat_rg_has(modes, "o1")) {
+    let tail_2 = (if (al_truthy(&(xat_rg_has(modes, "a64"))) && (!(qemu == ""))) { vec!["a64"] } else { None });
+    let n = (if al_truthy(&(xat_rg_has(modes, "notc"))) { cons("notc", tail_2) } else { tail_2 });
+    let a = (if al_truthy(&(xat_rg_has(modes, "eval"))) { cons("eval", n) } else { n });
+    let b = (if al_truthy(&(xat_rg_has(modes, "gc64k"))) { cons("gc64k", a) } else { a });
+    let c = (if al_truthy(&(xat_rg_has(modes, "o2"))) { cons("o2", b) } else { b });
+    if al_truthy(&(xat_rg_has(modes, "o1"))) {
         cons("o1", c)
     } else {
         c
@@ -20774,7 +20976,7 @@ pub fn xat_rg_finish_specs(specs: Val, res_map: Val, qemu: Val, npass: Val, errs
 pub fn xat_rg_any_notc_p(specs: Val) -> Val {
     if specs.is_none() {
         None
-    } else if al_truthy(xat_rg_has(al_at(head(specs), 3), "notc")) {
+    } else if al_truthy(&(xat_rg_has(al_at(head(specs), 3), "notc"))) {
         true
     } else {
         xat_rg_any_notc_p(tail(specs))
@@ -20787,7 +20989,7 @@ pub fn xat_rg_aggregate(prep: Val, res_map: Val, td: Val, t0: Val) -> Val {
     let specs = al_at(prep, 1);
     let qemu = al_at(prep, 3);
     let _qsk = (if (qemu == "") { xat_skip("qemu-aarch64", "regress a64", td) } else { None });
-    let _nsk = if ((qemu == "") && al_truthy(xat_rg_any_notc_p(specs))) {
+    let _nsk = if ((qemu == "") && al_truthy(&(xat_rg_any_notc_p(specs)))) {
         xat_skip("qemu-aarch64", "regress notc a64", td)
     } else {
         None
@@ -20866,7 +21068,7 @@ pub fn xat_all_digits(s: Val, idx: Val, n: Val) -> Val {
 pub fn xat_parse_only(cfg: Val, v: Val) -> Val {
     if ((v.len() > 0) &&
         (v.len() <= 2) &&
-        al_truthy(xat_all_digits(v, 0, v.len())) &&
+        al_truthy(&(xat_all_digits(v, 0, v.len()))) &&
         ((v as i64) < 24)) {
         map_put(cfg, "only", (v as i64))
     } else {
@@ -20876,7 +21078,7 @@ pub fn xat_parse_only(cfg: Val, v: Val) -> Val {
 
 /// Validate and store `--jobs N` (strictly 1..16).
 pub fn xat_parse_jobs(cfg: Val, v: Val) -> Val {
-    if ((v.len() > 0) && (v.len() <= 2) && al_truthy(xat_all_digits(v, 0, v.len()))) {
+    if ((v.len() > 0) && (v.len() <= 2) && al_truthy(&(xat_all_digits(v, 0, v.len())))) {
         let n = (v as i64);
         if ((n >= 1) && (n <= 16)) {
             map_put(cfg, "jobs", n)
@@ -20909,12 +21111,12 @@ pub fn xat_parse_phases_loop(s: Val, acc: Val) -> Val {
     };
     if (!((tok.len() > 0) &&
         (tok.len() <= 2) &&
-        al_truthy(xat_all_digits(tok, 0, tok.len())) &&
+        al_truthy(&(xat_all_digits(tok, 0, tok.len()))) &&
         ((tok as i64) < 24))) {
         cons(concat("--phases expects comma-separated numbers 0..23, got '", xat_trunc(s, 40), "'"), None)
     } else {
         let p = (tok as i64);
-        if al_truthy(xat_int_in_list(p, acc)) {
+        if al_truthy(&(xat_int_in_list(p, acc))) {
             cons(concat("--phases contains duplicate phase ", p.to_string()), None)
         } else if (c < 0) {
             cons(None, reverse(cons(p, acc)))
@@ -20936,12 +21138,12 @@ pub fn xat_parse_phases(cfg: Val, v: Val) -> Val {
 
 /// Parse all CLI flags (`--dir`, `--compiler`, `--eval`, `--linker`, `--cli`, `--only`, `--phases`, `--jobs`, `--worker`, etc.).
 pub fn xat_parse_args_loop(args: Val, cfg: Val) -> Val {
-    if (args.is_none() || al_truthy(cfg.get("bad-arg"))) {
+    if (args.is_none() || al_truthy(&(cfg.get("bad-arg")))) {
         cfg
     } else {
         let a = head(args);
         let rem = tail(args);
-        if (al_truthy(member(
+        if (al_truthy(&(member(
                 a,
                 vec![
                     "--dir",
@@ -20957,10 +21159,10 @@ pub fn xat_parse_args_loop(args: Val, cfg: Val) -> Val {
                     "--work-dir",
                     "--regress-dir"
                 ]
-            )) &&
+            ))) &&
             (rem.is_none() ||
                 (head(rem) == "") ||
-                al_truthy(xat_startswith(head(rem), "--")) ||
+                al_truthy(&(xat_startswith(head(rem), "--"))) ||
                 (head(rem) == "-h"))) {
             map_put(cfg, "bad-arg", concat("missing value for ", a))
         } else if ((a == "--dir") && pairp(rem)) {
@@ -21109,12 +21311,12 @@ pub fn xat_order_phase_deps(phases: Val, defer_3: Val) -> Val {
     if phases.is_none() {
         None
     } else if (head(phases) == 1) {
-        if al_truthy(defer_3) {
+        if al_truthy(&(defer_3)) {
             cons(1, cons(3, tail(phases)))
         } else {
             phases
         }
-    } else if ((head(phases) == 3) && al_truthy(xat_int_in_list(1, tail(phases)))) {
+    } else if ((head(phases) == 3) && al_truthy(&(xat_int_in_list(1, tail(phases))))) {
         xat_order_phase_deps(tail(phases), true)
     } else {
         cons(head(phases), xat_order_phase_deps(tail(phases), defer_3))
@@ -21302,7 +21504,7 @@ pub fn xat_cleanup_and_finish_cfg(cfg: Val, td: Val, t0: Val, res: Val) -> Val {
     let tot_ms = xat_ms_since(t0);
     let worker_p = (!cfg.get("worker").is_none());
     xat_write_worker_outs(cfg, skips, npass, nws, nps, fails);
-    if (!al_truthy(worker_p)) {
+    if (!al_truthy(&(worker_p))) {
         print(concat("=== SUMMARY: PASS=", (al_wrap((npass - nws))).to_string(), " PASS-WITH-SKIPS=", nws.to_string(), " SKIPPED-PHASES=", nps.to_string(), " FAIL=", nfail.to_string(), " SKIP=", nskip.to_string(), " (phases fully passed / phases passed with some sub-checks skipped / phases that executed nothing / phases failed / optional-tool checks skipped) ==="));
         if (nskip > 0) {
             print("Skipped checks (optional tool missing; NOT counted as PASS):");
@@ -21316,7 +21518,7 @@ pub fn xat_cleanup_and_finish_cfg(cfg: Val, td: Val, t0: Val, res: Val) -> Val {
     xat_dm_kill_leftovers(td);
     sys_exec(vec!["/bin/rm", "-rf", "--", td], "");
     if (al_wrap((npass + nfail)) == 0) {
-        if (!al_truthy(worker_p)) {
+        if (!al_truthy(&(worker_p))) {
             print(
                 if (nps > 0) {
                     "FAILED: zero phases executed; every selected phase was skipped (nothing was verified)"
@@ -21327,7 +21529,7 @@ pub fn xat_cleanup_and_finish_cfg(cfg: Val, td: Val, t0: Val, res: Val) -> Val {
         }
         1
     } else if (nfail == 0) {
-        if (!al_truthy(worker_p)) {
+        if (!al_truthy(&(worker_p))) {
             if ((nskip > 0) || (nps > 0)) {
                 print(concat("PASSED WITH ", nskip.to_string(), " SKIPPED CHECKS: ", (al_wrap((npass - nws))).to_string(), " phases fully passed, ", nws.to_string(), " passed with skipped sub-checks, ", nps.to_string(), " phases skipped entirely; optional tools missing (see [SKIP] lines; skipped checks are NOT verified) (", tot_ms.to_string(), " ms total)"));
             } else {
@@ -21336,7 +21538,7 @@ pub fn xat_cleanup_and_finish_cfg(cfg: Val, td: Val, t0: Val, res: Val) -> Val {
         }
         0
     } else {
-        if (!al_truthy(worker_p)) {
+        if (!al_truthy(&(worker_p))) {
             print(concat("FAILED: ", nfail.to_string(), " phase(s) after ", tot_ms.to_string(), " ms"));
         }
         1
@@ -21468,12 +21670,12 @@ pub fn xat_unified_worker(parent: Val, wid: Val, self_exe: Val, base_args: Val, 
         xat_unified_worker(parent, wid, self_exe, base_args, comp, eval_bin, qemu, td, dm, dm_tried)
     } else {
         let need_dm = if dm.is_none() {
-            (if (!al_truthy(dm_tried)) { xat_rg_unit_needs_dm_p(job) } else { None })
+            (if (!al_truthy(&(dm_tried))) { xat_rg_unit_needs_dm_p(job) } else { None })
         } else {
             None
         };
-        let dm2 = (if al_truthy(need_dm) { xat_dm_start(comp, td, concat("u", wid.to_string())) } else { dm });
-        let tried2 = (if al_truthy(need_dm) { true } else { dm_tried });
+        let dm2 = (if al_truthy(&(need_dm)) { xat_dm_start(comp, td, concat("u", wid.to_string())) } else { dm });
+        let tried2 = (if al_truthy(&(need_dm)) { true } else { dm_tried });
         let name = al_at(job, 3);
         let tr = xa_try(
             (|| {
@@ -21481,16 +21683,16 @@ pub fn xat_unified_worker(parent: Val, wid: Val, self_exe: Val, base_args: Val, 
             })
         );
         let ok_p = (vecp(tr) && al_eq(al_at(tr, 0), sym("ok")));
-        let pairs = if al_truthy(ok_p) {
+        let pairs = if al_truthy(&(ok_p)) {
             head(al_at(tr, 1))
         } else {
             xat_rg_unit_fail_pairs(job, concat("regress ", name, ": worker exception: ", (al_at(tr, 1)).to_string()))
         };
-        let dm3 = if (al_truthy(ok_p) && al_truthy(tail(al_at(tr, 1)))) {
+        let dm3 = if (al_truthy(&(ok_p)) && al_truthy(&(tail(al_at(tr, 1))))) {
             dm2
         } else {
             {
-                if (!al_truthy(ok_p)) {
+                if (!al_truthy(&(ok_p))) {
                     xat_dm_stop(dm2);
                 }
                 None
@@ -21625,13 +21827,13 @@ pub fn xat_strip_one_nl(s: Val) -> Val {
 /// Merge a child worker's `.skips` file into the parent coordinator's `skips.log`.
 // !caps: !fs
 pub fn xat_append_skip_file(parent_td: Val, skip_p: Val) -> Val {
-    if al_truthy(xat_stat_exists(skip_p)) {
+    if al_truthy(&(xat_stat_exists(skip_p))) {
         let s = read_file(skip_p);
         if (s == "") {
             None
         } else {
             let lp = concat(parent_td, "/skips.log");
-            let old = (if al_truthy(xat_stat_exists(lp)) { read_file(lp) } else { "" });
+            let old = (if al_truthy(&(xat_stat_exists(lp))) { read_file(lp) } else { "" });
             write_file(lp, concat(old, s))
         }
     } else {
@@ -21679,7 +21881,7 @@ pub fn xat_filter_nonempty(xs: Val, acc: Val) -> Val {
 /// Parse a worker's `.sum` file into `(npass nws nps fail-lines)`, or nil if missing/corrupt.
 // !caps: !fs
 pub fn xat_parse_summary_file(sum_p: Val) -> Val {
-    if (!al_truthy(xat_stat_exists(sum_p))) {
+    if (!al_truthy(&(xat_stat_exists(sum_p)))) {
         None
     } else {
         let raw = read_file(sum_p);
@@ -21691,9 +21893,9 @@ pub fn xat_parse_summary_file(sum_p: Val) -> Val {
             let l1 = nth(1, lines);
             let l2 = nth(2, lines);
             let rest = tail(tail(tail(lines)));
-            if (al_truthy(xat_valid_uint_p(l0)) &&
-                al_truthy(xat_valid_uint_p(l1)) &&
-                al_truthy(xat_valid_uint_p(l2))) {
+            if (al_truthy(&(xat_valid_uint_p(l0))) &&
+                al_truthy(&(xat_valid_uint_p(l1))) &&
+                al_truthy(&(xat_valid_uint_p(l2)))) {
                 vec![(l0 as i64), (l1 as i64), (l2 as i64), xat_filter_nonempty(rest, None)]
             } else {
                 None
@@ -21734,9 +21936,9 @@ pub fn xat_aggregate_buckets(idx: Val, specs: Val, td: Val, res_map: Val, npass:
                 let c_nps = nth(2, parsed);
                 let c_fails = nth(3, parsed);
                 let zero_run = ((c_npass == 0) && ((c_nps == 0) && c_fails.is_none()));
-                let syn_needed = (if al_truthy(zero_run) { zero_run } else { ((!(rc == 0)) && c_fails.is_none()) });
-                let syn = if al_truthy(syn_needed) {
-                    if al_truthy(zero_run) {
+                let syn_needed = (if al_truthy(&(zero_run)) { zero_run } else { ((!(rc == 0)) && c_fails.is_none()) });
+                let syn = if al_truthy(&(syn_needed)) {
+                    if al_truthy(&(zero_run)) {
                         concat("Phase bucket ", spec, " executed zero phases (rc=", rc.to_string(), ")")
                     } else {
                         concat("Phase bucket ", spec, " failed unexpectedly (rc=", rc.to_string(), ")")
@@ -21744,8 +21946,12 @@ pub fn xat_aggregate_buckets(idx: Val, specs: Val, td: Val, res_map: Val, npass:
                 } else {
                     ""
                 };
-                let _psyn = (if al_truthy(syn_needed) { print(concat("  [FAIL] ", syn)) } else { None });
-                let nfails = (if al_truthy(syn_needed) { cons(syn, fails_rev) } else { xat_rev_prepend(c_fails, fails_rev) });
+                let _psyn = (if al_truthy(&(syn_needed)) { print(concat("  [FAIL] ", syn)) } else { None });
+                let nfails = if al_truthy(&(syn_needed)) {
+                    cons(syn, fails_rev)
+                } else {
+                    xat_rev_prepend(c_fails, fails_rev)
+                };
                 xat_aggregate_buckets(al_wrap((idx + 1)), tail(specs), td, res_map, al_wrap((npass + c_npass)), nfails, al_wrap((nws + c_nws)), al_wrap((nps + c_nps)))
             }
         }
@@ -21764,8 +21970,8 @@ pub fn xat_run_parallel_phases(cfg: Val, td: Val) -> Val {
     let jobs = cfg.get("jobs");
     let prep = xat_rg_prepare(cfg, td);
     let rg_ok = al_eq(al_at(prep, 0), sym("ok"));
-    let rg_units = (if al_truthy(rg_ok) { al_at(prep, 2) } else { None });
-    let rg_qemu = (if al_truthy(rg_ok) { al_at(prep, 3) } else { "" });
+    let rg_units = (if al_truthy(&(rg_ok)) { al_at(prep, 2) } else { None });
+    let rg_qemu = (if al_truthy(&(rg_ok)) { al_at(prep, 3) } else { "" });
     let all_jobs = xat_append_list(xat_lpt_phase_buckets(), rg_units);
     let nj = xat_list_len(all_jobs);
     let nw = (if (jobs < nj) { jobs } else { nj });
@@ -21778,7 +21984,7 @@ pub fn xat_run_parallel_phases(cfg: Val, td: Val) -> Val {
     let nws0 = nth(2, base_res);
     let nps0 = nth(3, base_res);
     let sk0 = xat_skip_count(td);
-    let rg_err = (if al_truthy(rg_ok) { xat_rg_aggregate(prep, rg_map, td, t0_rg) } else { al_at(prep, 1) });
+    let rg_err = (if al_truthy(&(rg_ok)) { xat_rg_aggregate(prep, rg_map, td, t0_rg) } else { al_at(prep, 1) });
     if rg_err.is_none() {
         vec![
             al_wrap((npass0 + 1)),
@@ -21801,7 +22007,7 @@ pub fn xat_usage_line() -> Val {
 // !caps: (!io !fs !net !exec !actors !try)
 pub fn xat_main_run(t0: Val, cfg: Val) -> Val {
     let worker_p = (!cfg.get("worker").is_none());
-    if (!al_truthy(worker_p)) {
+    if (!al_truthy(&(worker_p))) {
         print(concat("=== Alien Pure-Lisp Zero-Python Self-Test Suite (compiler=", cfg.get("compiler"), ") ==="));
         xat_preflight();
     }
@@ -21818,7 +22024,7 @@ pub fn xat_main_run(t0: Val, cfg: Val) -> Val {
             let td = tail(td_res);
             if ((cfg.get("only") < 0) &&
                 cfg.get("phases").is_none() &&
-                (!al_truthy(worker_p)) &&
+                (!al_truthy(&(worker_p))) &&
                 (cfg.get("jobs") > 1)) {
                 xat_cleanup_and_finish_cfg(cfg, td, t0, xat_run_parallel_phases(cfg, td))
             } else {
@@ -21874,7 +22080,7 @@ pub fn xat_join_or_empty(base: Val, n: Val) -> Val {
 /// kind: "tool" => <selfdir>/<basename>, "root" => <dirname selfdir>/<default>.
 // !caps: (!fs-ro)
 pub fn xat_resolve_default(cfg: Val, key: Val, dflt: Val, cand: Val) -> Val {
-    if ((cfg.get(key) == dflt) && (!(cand == "")) && al_truthy(xat_stat_exists(cand))) {
+    if ((cfg.get(key) == dflt) && (!(cand == "")) && al_truthy(&(xat_stat_exists(cand)))) {
         map_put(cfg, key, cand)
     } else {
         cfg
@@ -21887,8 +22093,8 @@ pub fn xat_resolve_defaults(cfg: Val) -> Val {
     let sd = xat_self_dir();
     let root0 = (if (sd == "") { "" } else { xat_dirname(sd) });
     let root = if ((!(root0 == "")) &&
-            al_truthy(xat_stat_exists(xat_path_join(root0, "src/xa_ir_asm.aln"))) &&
-            al_truthy(xat_stat_exists(xat_path_join(root0, "tests/regress/README")))) {
+            al_truthy(&(xat_stat_exists(xat_path_join(root0, "src/xa_ir_asm.aln")))) &&
+            al_truthy(&(xat_stat_exists(xat_path_join(root0, "tests/regress/README"))))) {
         root0
     } else {
         ""
@@ -21930,8 +22136,8 @@ pub fn xa_cli_main() -> Val {
         print(xat_usage_line());
         0
     } else if (cfg.get("worker").is_none() &&
-        al_truthy(xat_selected_has_6(cfg)) &&
-        (!al_truthy(xat_cookie_ok()))) {
+        al_truthy(&(xat_selected_has_6(cfg))) &&
+        (!al_truthy(&(xat_cookie_ok())))) {
         print("[FAIL] Phase 6 (actors/TCP) requires ALIEN_NODE_COOKIE (16..256 bytes) in the environment; it is unset or the wrong length.");
         print("  Example: ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') build/alien-test ...   (make and build/alien-runner set this automatically; or skip with --phases excluding 6)");
         2

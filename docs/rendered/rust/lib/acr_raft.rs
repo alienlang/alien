@@ -5,6 +5,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -475,8 +483,8 @@ pub mod acr_raft {
             let vf = raftnodestate_voted_for(st1);
             let vote_ok = (vf.is_none() || (vf == candidate));
             let log_ok = raft_log_up_to_date(last_term, last_index, raftnodestate_last_term(st1), raftnodestate_last_index(st1));
-            let grant = (if al_truthy(vote_ok) { log_ok } else { None });
-            if al_truthy(grant) {
+            let grant = (if al_truthy(&(vote_ok)) { log_ok } else { None });
+            if al_truthy(&(grant)) {
                 let voted = raftnodestate_with_voted_for(st1, candidate);
                 cons((if (candidate == raftnodestate_id(st1)) { voted } else { become_follower(voted) }), true)
             } else {
@@ -492,7 +500,7 @@ pub mod acr_raft {
         } else {
             cons(
                 st,
-                if al_truthy(granted) {
+                if al_truthy(&(granted)) {
                     (al_eq(raftnodestate_role(st), sym("candidate")) && (reply_term == raftnodestate_term(st)))
                 } else {
                     None
@@ -638,7 +646,7 @@ pub mod acr_raft {
             cur_commit
         } else if (!(raft_term_at(st, idx) == cur_term)) {
             cur_commit
-        } else if al_truthy(raft_majority(count_replicated(0, n, idx, raftnodestate_id(st), raftnodestate_last_index(st), raftnodestate_match_index(st), 0), n)) {
+        } else if al_truthy(&(raft_majority(count_replicated(0, n, idx, raftnodestate_id(st), raftnodestate_last_index(st), raftnodestate_match_index(st), 0), n))) {
             idx
         } else {
             find_figure8_commit(st, n, cur_term, cur_commit, al_wrap((idx - 1)))
@@ -680,7 +688,7 @@ pub mod acr_raft {
             step_down_if_higher(st, reply_term)
         } else if ((!(al_eq(raftnodestate_role(st), sym("leader")))) || (reply_term < raftnodestate_term(st))) {
             st
-        } else if al_truthy(success) {
+        } else if al_truthy(&(success)) {
             let old_match = al_map_get_or(raftnodestate_match_index(st), peer, 0);
             let new_match = (if (match_idx > old_match) { match_idx } else { old_match });
             let capped = if (new_match > raftnodestate_last_index(st)) {
@@ -730,7 +738,7 @@ pub mod acr_raft {
                 cons(st1, true)
             } else {
                 let same_entry = (raft_term_at(st1, last_included_index) == last_included_term);
-                let new_log = if al_truthy(same_entry) {
+                let new_log = if al_truthy(&(same_entry)) {
                     if (last_included_index == raftnodestate_last_index(st1)) {
                         Map::new()
                     } else {
@@ -739,8 +747,8 @@ pub mod acr_raft {
                 } else {
                     Map::new()
                 };
-                let last_index = (if al_truthy(same_entry) { raftnodestate_last_index(st1) } else { last_included_index });
-                let last_term = (if al_truthy(same_entry) { raftnodestate_last_term(st1) } else { last_included_term });
+                let last_index = (if al_truthy(&(same_entry)) { raftnodestate_last_index(st1) } else { last_included_index });
+                let last_term = (if al_truthy(&(same_entry)) { raftnodestate_last_term(st1) } else { last_included_term });
                 cons(
                     make_raftnodestate(
                         raftnodestate_id(st1),
@@ -774,7 +782,7 @@ pub mod acr_raft {
             step_down_if_higher(st, reply_term)
         } else if ((!(al_eq(raftnodestate_role(st), sym("leader")))) ||
             (reply_term < raftnodestate_term(st)) ||
-            (!al_truthy(success))) {
+            (!al_truthy(&(success)))) {
             st
         } else {
             let old_match = al_map_get_or(raftnodestate_match_index(st), peer, 0);
@@ -1000,7 +1008,7 @@ pub mod acr_raft {
         let st = raftnodert_st(rt);
         let n = raftnodert_n(rt);
         if (al_eq(raftnodestate_role(st), sym("candidate")) &&
-            al_truthy(raft_majority(raftnodert_votes(rt).len(), n))) {
+            al_truthy(&(raft_majority(raftnodert_votes(rt).len(), n)))) {
             let rt1 = raftnodert_with_acked(
                 raftnodert_with_leader_hint(raftnodert_with_st(rt, raft_become_leader(st, n)), raftnodestate_id(st)),
                 Map::new()
@@ -1055,7 +1063,7 @@ pub mod acr_raft {
                 let r = raft_request_vote(st, from, term, last_term, last_index);
                 rt_send(rt, from, acr_raft::RaftRpc::RpcVoteResp(raftnodestate_term(head(r)), tail(r)));
                 let rt1 = raftnodert_with_st(rt, head(r));
-                if al_truthy(tail(r)) {
+                if al_truthy(&(tail(r))) {
                     raftnodert_with_idle(rt1, 0)
                 } else {
                     rt1
@@ -1064,7 +1072,7 @@ pub mod acr_raft {
             acr_raft::RaftRpc::RpcVoteResp(term, granted) => {
                 let r = raft_handle_vote_reply(st, term, granted);
                 let rt1 = raftnodert_with_st(rt, head(r));
-                if al_truthy(tail(r)) {
+                if al_truthy(&(tail(r))) {
                     maybe_win(raftnodert_with_votes(rt1, map_put(raftnodert_votes(rt1), from, true)))
                 } else {
                     rt1
@@ -1074,7 +1082,7 @@ pub mod acr_raft {
                 let r = raft_append_entries(st, term, prev_index, prev_term, entries, leader_commit);
                 let st1 = head(r);
                 let ok = tail(r);
-                let match_idx = if al_truthy(ok) {
+                let match_idx = if al_truthy(&(ok)) {
                     al_wrap((prev_index + entries.len()))
                 } else {
                     raftnodestate_last_index(st1)
@@ -1091,11 +1099,11 @@ pub mod acr_raft {
                 let st1 = append_reply_core(st, from, term, success, match_idx, n);
                 let rt1 = raftnodert_with_st(rt, st1);
                 let current = ((term == cur) && al_eq(raftnodestate_role(st1), sym("leader")));
-                if (!al_truthy(current)) {
+                if (!al_truthy(&(current))) {
                     rt1
                 } else {
                     let rt2 = note_ack(rt1, from, round);
-                    if ((!al_truthy(success)) ||
+                    if ((!al_truthy(&(success))) ||
                         (al_map_get_or(raftnodestate_match_index(st1), from, 0) < raftnodestate_last_index(st1))) {
                         rt_send(rt2, from, replicate_rpc(st1, from, raftnodert_round(rt2)));
                     } else {
@@ -1119,7 +1127,7 @@ pub mod acr_raft {
                 let st1 = snapshot_reply_core(st, from, term, success, last_index, n);
                 let rt1 = raftnodert_with_st(rt, st1);
                 let current = ((term == cur) && al_eq(raftnodestate_role(st1), sym("leader")));
-                if (!al_truthy(current)) {
+                if (!al_truthy(&(current))) {
                     rt1
                 } else {
                     let rt2 = note_ack(rt1, from, round);
@@ -1187,7 +1195,7 @@ pub mod acr_raft {
                     acr_raft::RaftReplyMsg::RaftReply(
                         raftpendwrite_ref(pw),
                         acr_raft::RaftResult::ResBool(
-                            if al_truthy(ok) {
+                            if al_truthy(&(ok)) {
                                 (raft_term_at(raftnodert_st(rt), idx) == raftpendwrite_term(pw))
                             } else {
                                 None
@@ -1255,12 +1263,12 @@ pub mod acr_raft {
         } else {
             let pr = head(reads);
             let st = raftnodert_st(rt);
-            let ready = if al_truthy(raft_read_ready(st)) {
+            let ready = if al_truthy(&(raft_read_ready(st))) {
                 raft_majority(count_acked(0, raftnodert_n(rt), raftnodestate_id(st), raftnodert_acked(rt), raftpendread_round(pr), 0), raftnodert_n(rt))
             } else {
                 None
             };
-            if al_truthy(ready) {
+            if al_truthy(&(ready)) {
                 let kv = raftnodestate_kv(st);
                 let key = raftpendread_key(pr);
                 send(
@@ -1305,7 +1313,7 @@ pub mod acr_raft {
             answer_writes(raftnodert_with_st(rt, head(ap)), tail(ap))
         } } else { (if al_eq(st, st0) { rt } else { raftnodert_with_st(rt, st) }) });
         let leader = al_eq(raftnodestate_role(raftnodert_st(rt1)), sym("leader"));
-        let rt2 = (if al_truthy(leader) { if raftnodert_pend_r(rt1).is_none() {
+        let rt2 = (if al_truthy(&(leader)) { if raftnodert_pend_r(rt1).is_none() {
             rt1
         } else {
             answer_reads(rt1, raftnodert_pend_r(rt1), None)
@@ -1566,8 +1574,8 @@ pub mod acr_raft {
     /// Return true when two live nodes share a partition component.
     // local
     fn router_link_p(rs: RaftRouterSt, a: i64, b: i64) -> bool {
-        if al_truthy(router_alive_p(rs, a)) {
-            if al_truthy(router_alive_p(rs, b)) {
+        if al_truthy(&(router_alive_p(rs, a))) {
+            if al_truthy(&(router_alive_p(rs, b))) {
                 (node_group(raftrouterst_groups(rs), a) == node_group(raftrouterst_groups(rs), b))
             } else {
                 None
@@ -1583,7 +1591,7 @@ pub mod acr_raft {
         if (id >= raftrouterst_n(rs)) {
             acc
         } else {
-            live_in_group(rs, al_wrap((id + 1)), group, if (al_truthy(router_alive_p(rs, id)) && (node_group(raftrouterst_groups(rs), id) == group)) {
+            live_in_group(rs, al_wrap((id + 1)), group, if (al_truthy(&(router_alive_p(rs, id))) && (node_group(raftrouterst_groups(rs), id) == group)) {
                 al_wrap((acc + 1))
             } else {
                 acc
@@ -1598,9 +1606,9 @@ pub mod acr_raft {
             best
         } else {
             let term = al_map_get_or(raftrouterst_terms(rs), id, 0);
-            if (al_truthy(router_alive_p(rs, id)) &&
+            if (al_truthy(&(router_alive_p(rs, id))) &&
                 al_eq(al_map_get_or(raftrouterst_roles(rs), id, sym("follower")), sym("leader")) &&
-                al_truthy(raft_majority(live_in_group(rs, 0, node_group(raftrouterst_groups(rs), id), 0), raftrouterst_n(rs))) &&
+                al_truthy(&(raft_majority(live_in_group(rs, 0, node_group(raftrouterst_groups(rs), id), 0), raftrouterst_n(rs)))) &&
                 (term > best_term)) {
                 router_best_leader(rs, al_wrap((id + 1)), id, term)
             } else {
@@ -1619,7 +1627,7 @@ pub mod acr_raft {
     // local
     // !caps: !actors
     fn router_deliver(rs: RaftRouterSt, from: i64, to: i64, rpc: RaftRpc) -> bool {
-        if al_truthy(router_link_p(rs, from, to)) {
+        if al_truthy(&(router_link_p(rs, from, to))) {
             send(raftrouterst_nodes(rs).get(to), acr_raft::RaftNodeMsg::NodeRpc(from, rpc));
             true
         } else {
@@ -1651,7 +1659,7 @@ pub mod acr_raft {
     // local
     // !caps: !actors
     fn router_forward(rs: RaftRouterSt, from: i64, to: i64, rpc: RaftRpc) -> RaftRouterSt {
-        if (!(al_truthy(router_link_p(rs, from, to)))) {
+        if (!(al_truthy(&(router_link_p(rs, from, to))))) {
             raftrouterst_with_stat_drop(rs, al_wrap((raftrouterst_stat_drop(rs) + 1)))
         } else if ((raftrouterst_drop_every(rs) == 0) &&
             (raftrouterst_dup_every(rs) == 0) &&
@@ -1665,16 +1673,17 @@ pub mod acr_raft {
         } else {
             let c = al_wrap((raftrouterst_counter(rs) + 1));
             let rs1 = raftrouterst_with_counter(rs, c);
-            if al_truthy(chaos_hit(raftrouterst_drop_every(rs1), c)) {
+            if al_truthy(&(chaos_hit(raftrouterst_drop_every(rs1), c))) {
                 raftrouterst_with_stat_drop(rs1, al_wrap((raftrouterst_stat_drop(rs1) + 1)))
-            } else if al_truthy(chaos_hit(raftrouterst_dup_every(rs1), c)) {
+            } else if al_truthy(&(chaos_hit(raftrouterst_dup_every(rs1), c))) {
                 router_deliver(rs1, from, to, rpc);
                 router_deliver(rs1, from, to, rpc);
                 release_held(raftrouterst_with_stat_dup(
                     raftrouterst_with_stat_fwd(rs1, al_wrap((raftrouterst_stat_fwd(rs1) + 1))),
                     al_wrap((raftrouterst_stat_dup(rs1) + 1))
                 ))
-            } else if (al_truthy(chaos_hit(raftrouterst_reorder_every(rs1), c)) && raftrouterst_held(rs1).is_none()) {
+            } else if (al_truthy(&(chaos_hit(raftrouterst_reorder_every(rs1), c))) &&
+                raftrouterst_held(rs1).is_none()) {
                 set_st(rs1, raftrouterst_with_stat_reord(al_wrap((raftrouterst_stat_reord(rs1) + 1))), raftrouterst_with_held_from(from), raftrouterst_with_held_to(to), raftrouterst_with_held(rpc))
             } else {
                 router_deliver(rs1, from, to, rpc);
@@ -1752,7 +1761,7 @@ pub mod acr_raft {
             }
             acr_raft::RaftRouterMsg::RouterClient(reply_to, ref_, target, req) => {
                 let tgt = (if (target >= 0) { target } else { raftrouterst_cached_leader(rs) });
-                if al_truthy(router_alive_p(rs, tgt)) {
+                if al_truthy(&(router_alive_p(rs, tgt))) {
                     router_to_node(rs, tgt, acr_raft::RaftNodeMsg::NodeClient(reply_to, ref_, req), reply_to, ref_, acr_raft::RaftResult::ResNotLeader(-1));
                 } else {
                     send(reply_to, acr_raft::RaftReplyMsg::RaftReply(ref_, acr_raft::RaftResult::ResNotLeader(-1)));
@@ -1788,7 +1797,7 @@ pub mod acr_raft {
                 if ((id >= 0) && (id < raftrouterst_n(rs)) && raftrouterst_nodes(rs).contains_key(id)) {
                     send(
                         raftrouterst_nodes(rs).get(id),
-                        if al_truthy(alive) {
+                        if al_truthy(&(alive)) {
                             acr_raft::RaftNodeMsg::NodeRestart
                         } else {
                             acr_raft::RaftNodeMsg::NodeCrash
@@ -1977,7 +1986,7 @@ pub mod acr_raft {
                 None
             } else if ((target < 0) &&
                 (budget > 20) &&
-                al_truthy({
+                al_truthy(&({
                     match res {
                         acr_raft::RaftResult::ResNotLeader(_) => {
                             true
@@ -1986,7 +1995,7 @@ pub mod acr_raft {
                             None
                         }
                     }
-                })) {
+                }))) {
                 sleep_ms(15);
                 client_call(cluster, target, req, al_wrap((budget - 20)))
             } else {
