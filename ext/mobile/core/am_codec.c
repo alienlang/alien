@@ -71,6 +71,11 @@ int am_amev_decode(const uint8_t *buf, size_t len, AmEvHdr *hdr,
                 if (r->arg0 < AM_SCALE_Q4_MIN || r->arg0 > AM_SCALE_Q4_MAX) return AM_ERR_INVALID;
                 if (r->arg1 < 0 || r->arg2 < 0 || r->arg3 < 0 || r->arg4 < 0) return AM_ERR_INVALID;
                 if (r->arg1 > AM_Q4_COORD_MAX || r->arg2 > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
+                /* safe_top/safe_bot become root frame origins and feed the
+                 * h - top - bot content height, so they share the q4 size
+                 * envelope: an unbounded inset overflowed int32 in layout and
+                 * produced an out-of-range OP_SET_FRAME y (R15 H-1). */
+                if (r->arg3 > AM_Q4_COORD_MAX || r->arg4 > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
                 if (r->aux_seq < 1U || r->aux_seq >= AM_ROLLOVER_LIMIT) return AM_ERR_INVALID;
                 if (r->target_node_id != 0U || r->handler_id != 0U) return AM_ERR_INVALID;
                 break;
@@ -1078,6 +1083,10 @@ static int dec_direct(SdWalk *w, uint32_t tpos, uint32_t depth, AmVal *out) {
             }
             uint32_t n = am_rd_u32(p);
             if (n > AM_AMST_MAX_NODES) return AM_ERR_STATE_TOO_LARGE;
+            /* Every element occupies at least its 1-byte tag, so a count above
+             * the remaining input can never decode; reject it before sizing
+             * the scratch array from an attacker-controlled count (R15 H-6). */
+            if (n > w->in_len - w->in_pos) return AM_ERR_INVALID;
             AmVal *tmp = NULL;
             if (n != 0U) {
                 tmp = (AmVal *)am_arena_alloc_raw(w->ctx->arena, 8U * (size_t)n);
@@ -1104,8 +1113,7 @@ static int dec_direct(SdWalk *w, uint32_t tpos, uint32_t depth, AmVal *out) {
             uint32_t toff = w->types[idx];
             const uint8_t *nm;
             uint16_t nl;
-            AmVal *fields = (AmVal *)am_arena_alloc_raw(w->ctx->arena, 8U * 255U);
-            if (fields == NULL) return AM_ERR_OOM;
+            AmVal *fields = NULL;
             if (w->d[toff] == SD_STRUCT) {
                 if (tag != AMST_TAG_STRUCT) return AM_ERR_SCHEMA_MISMATCH;
                 if (!in_name(w, &nm, &nl)) return AM_ERR_INVALID;
@@ -1114,6 +1122,13 @@ static int dec_direct(SdWalk *w, uint32_t tpos, uint32_t depth, AmVal *out) {
                 uint16_t fc = am_rd_u16(w->d + pos);
                 pos += 2U;
                 if (!in_take(w, 2, &p) || am_rd_u16(p) != fc) return AM_ERR_SCHEMA_MISMATCH;
+                /* Size the field scratch to this struct only (none when it has
+                 * no fields): a fixed 255-slot buffer per node exhausted the
+                 * arena on a few thousand small structs (R15 H-6). */
+                if (fc != 0U) {
+                    fields = (AmVal *)am_arena_alloc_raw(w->ctx->arena, 8U * (size_t)fc);
+                    if (fields == NULL) return AM_ERR_OOM;
+                }
                 for (uint32_t i = 0; i < fc; ++i) {
                     if (!in_name(w, &nm, &nl)) return AM_ERR_INVALID;
                     if (!name_eq_desc(w, pos, nm, nl)) return AM_ERR_SCHEMA_MISMATCH;
@@ -1143,6 +1158,12 @@ static int dec_direct(SdWalk *w, uint32_t tpos, uint32_t depth, AmVal *out) {
             }
             if (found == 0xFFFFFFFFU) return AM_ERR_SCHEMA_MISMATCH;
             if (!in_take(w, 2, &p) || am_rd_u16(p) != fc) return AM_ERR_SCHEMA_MISMATCH;
+            /* Exact per-constructor field scratch; nullary constructors need
+             * none (R15 H-6). */
+            if (fc != 0U) {
+                fields = (AmVal *)am_arena_alloc_raw(w->ctx->arena, 8U * (size_t)fc);
+                if (fields == NULL) return AM_ERR_OOM;
+            }
             for (uint32_t i = 0; i < fc; ++i) {
                 rc = dec_direct(w, foff, depth + 1U, &fields[i]);
                 if (rc != AM_OK) return rc;
@@ -1220,6 +1241,7 @@ static int dec_generic(SdWalk *w, uint32_t depth, AmVal *out) {
             if (!in_take(w, 4, &p)) return AM_ERR_INVALID;
             uint32_t n = am_rd_u32(p);
             if (n > AM_AMST_MAX_NODES) return AM_ERR_STATE_TOO_LARGE;
+            if (n > w->in_len - w->in_pos) return AM_ERR_INVALID;
             AmVal *tmp = NULL;
             if (n != 0U) {
                 tmp = (AmVal *)am_arena_alloc_raw(w->ctx->arena, 8U * (size_t)n);
@@ -1242,8 +1264,11 @@ static int dec_generic(SdWalk *w, uint32_t depth, AmVal *out) {
             if (!in_take(w, 2, &p)) return AM_ERR_INVALID;
             uint16_t fc = am_rd_u16(p);
             if (fc > 255U) return AM_ERR_INVALID;
-            AmVal *pairs = (AmVal *)am_arena_alloc_raw(w->ctx->arena, 8U * 255U);
-            if (pairs == NULL) return AM_ERR_OOM;
+            AmVal *pairs = NULL;
+            if (fc != 0U) {
+                pairs = (AmVal *)am_arena_alloc_raw(w->ctx->arena, 8U * (size_t)fc);
+                if (pairs == NULL) return AM_ERR_OOM;
+            }
             for (uint32_t i = 0; i < fc; ++i) {
                 const uint8_t *fnm;
                 uint16_t fnl;
@@ -1272,8 +1297,11 @@ static int dec_generic(SdWalk *w, uint32_t depth, AmVal *out) {
             if (!in_take(w, 2, &p)) return AM_ERR_INVALID;
             uint16_t fc = am_rd_u16(p);
             if (fc > 255U) return AM_ERR_INVALID;
-            AmVal *vals = (AmVal *)am_arena_alloc_raw(w->ctx->arena, 8U * 255U);
-            if (vals == NULL) return AM_ERR_OOM;
+            AmVal *vals = NULL;
+            if (fc != 0U) {
+                vals = (AmVal *)am_arena_alloc_raw(w->ctx->arena, 8U * (size_t)fc);
+                if (vals == NULL) return AM_ERR_OOM;
+            }
             for (uint32_t i = 0; i < fc; ++i) {
                 if ((rc = dec_generic(w, depth + 1U, &vals[i])) != AM_OK) return rc;
             }
