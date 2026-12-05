@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 659 fns, 0 structs | 246 effectful]
+// [Alien pure view (go) | 665 fns, 0 structs | 246 effectful]
 // effects: sys-exec=66, io=3
 package alien
 
@@ -1059,20 +1059,12 @@ func xacStatRegularP(st any) bool {
 // Check via a precomputed sys-stat tuple whether a path is an executable regular file (S_IFREG + x-bit).
 // local
 func xacStatRegularExecP(st any) bool {
-	return alAnd(
-		(!(st == nil)),
-		func() any {
-			return alAnd(
-				(!(alTruthy(nth(3, st)))),
-				func() any {
-					return func() any {
-						mode := nth(2, st)
-						return (((mode & 61440) == 32768) && (!((mode & 73) == 0)))
-					}()
-				},
-			)
-		},
-	)
+	return ((!(st == nil)) &&
+		(!(alTruthy(nth(3, st)))) &&
+		alTruthy(func() any {
+			mode := nth(2, st)
+			return (((mode & 61440) == 32768) && (!((mode & 73) == 0)))
+		}()))
 }
 
 // Check via a single sys-stat that a path exists, is a regular file (S_IFREG), and has an execute bit.
@@ -1322,12 +1314,8 @@ func xacRealSelfDir(argv0 string) string {
 // every macOS install ships is a regular file, so every Linux code path stays unchanged.
 // !caps: (!fs-ro !try)
 func xacHostIsMacosP() bool {
-	return alAnd(
-		(xacTryLstat("/proc/self") == nil),
-		func() any {
-			return xacRegularFileP("/System/Library/CoreServices/SystemVersion.plist")
-		},
-	)
+	return ((xacTryLstat("/proc/self") == nil) &&
+		alTruthy(xacRegularFileP("/System/Library/CoreServices/SystemVersion.plist")))
 }
 
 // Physical directory ("/private/tmp" or "/private/var") behind the two root-owned Apple OS symlinks /tmp and /var
@@ -1562,7 +1550,7 @@ func xacProcEuid() any {
 // !caps: (!fs-ro !try)
 func xacProcEuidNonzeroP() bool {
 	euid := xacProcEuid()
-	return alAnd(euid, func() any { return (!(alEqual(euid, "0"))) })
+	return (alTruthy(euid) && (!(alEqual(euid, "0"))))
 }
 
 // Check whether Linux kernel fs.protected_symlinks is enabled ("1") via /proc without forking.
@@ -1585,51 +1573,35 @@ func xacProtectedSymlinksP() bool {
 func xacStagingDirSafeForFileP(dir string) bool {
 	if (alEqual(dir, "/tmp") || alEqual(dir, "/var/tmp") || alEqual(dir, "/dev/shm")) {
 		st := xacTryLstat(dir)
-		return alAnd(
-			(!(st == nil)),
-			func() any {
+		return ((!(st == nil)) &&
+			(!(nth(3, st) == nil)) &&
+			alTruthy(func() any {
+				mode := nth(2, st)
 				return alAnd(
-					(!(nth(3, st) == nil)),
+					((mode & 61440) == 16384),
 					func() any {
-						return func() any {
-							mode := nth(2, st)
-							return alAnd(
-								((mode & 61440) == 16384),
-								func() any {
-									return alAnd(
-										(!((mode & 512) == 0)),
-										func() any {
-											return alAnd(xacProcEuidNonzeroP(), func() any { return xacProtectedSymlinksP() })
-										},
-									)
-								},
-							)
-						}()
+						return alAnd(
+							(!((mode & 512) == 0)),
+							func() any {
+								return alAnd(xacProcEuidNonzeroP(), func() any { return xacProtectedSymlinksP() })
+							},
+						)
 					},
 				)
-			},
-		)
+			}()))
 	} else {
 		st := xacTryStat(dir)
-		return alAnd(
-			(!(st == nil)),
-			func() any {
+		return ((!(st == nil)) &&
+			(!(nth(3, st) == nil)) &&
+			alTruthy(func() any {
+				mode := nth(2, st)
 				return alAnd(
-					(!(nth(3, st) == nil)),
+					((mode & 61440) == 16384),
 					func() any {
-						return func() any {
-							mode := nth(2, st)
-							return alAnd(
-								((mode & 61440) == 16384),
-								func() any {
-									return alAnd(((mode & 18) == 0), func() any { return xacProcEuidNonzeroP() })
-								},
-							)
-						}()
+						return alAnd(((mode & 18) == 0), func() any { return xacProcEuidNonzeroP() })
 					},
 				)
-			},
-		)
+			}()))
 	}
 }
 
@@ -2114,7 +2086,7 @@ func xacIosTargetP(opts XacOpts) bool {
 
 // Check whether the parsed CLI options target any Apple Silicon platform (Darwin, iOS, or iOS Simulator).
 func xacAppleTargetP(opts XacOpts) bool {
-	return alOr(xacDarwinTargetP(opts), func() any { return xacIosTargetP(opts) })
+	return (alTruthy(xacDarwinTargetP(opts)) || alTruthy(xacIosTargetP(opts)))
 }
 
 // Check whether the parsed CLI options explicitly select a non-x86-64-linux target.
@@ -2126,34 +2098,19 @@ func xacNonX64TargetP(opts XacOpts) bool {
 // Check whether any object-emission or host-linking output flag is active (including the native macOS temporary
 // link `darwin-tmp-link`).
 func xacObjModeP(opts XacOpts) bool {
-	return alOr(
-		(!(alGet(opts, "out-obj") == nil)),
-		func() any {
-			return alOr(
-				alGet(opts, "darwin-tmp-link"),
-				func() any {
-					return ((!(alGet(opts, "link-exe") == nil)) ||
-						(!(alGet(opts, "link-shared") == nil)) ||
-						(!(alGet(opts, "link-staticlib") == nil)))
-				},
-			)
-		},
-	)
+	return ((!(alGet(opts, "out-obj") == nil)) ||
+		alTruthy(alGet(opts, "darwin-tmp-link")) ||
+		(!(alGet(opts, "link-exe") == nil)) ||
+		(!(alGet(opts, "link-shared") == nil)) ||
+		(!(alGet(opts, "link-staticlib") == nil)))
 }
 
 // Check whether library mode is active (explicit --lib, iOS target, or --link-shared/--link-staticlib).
 func xacEffectiveLibP(opts XacOpts) bool {
-	return alOr(
-		(!(alGet(opts, "lib") == nil)),
-		func() any {
-			return alOr(
-				xacIosTargetP(opts),
-				func() any {
-					return ((!(alGet(opts, "link-shared") == nil)) || (!(alGet(opts, "link-staticlib") == nil)))
-				},
-			)
-		},
-	)
+	return ((!(alGet(opts, "lib") == nil)) ||
+		alTruthy(xacIosTargetP(opts)) ||
+		(!(alGet(opts, "link-shared") == nil)) ||
+		(!(alGet(opts, "link-staticlib") == nil)))
 }
 
 // Canonical --target triples paired with their accepted aliases (mirrors the compiler's xa-tgt-lookup table).
@@ -2270,7 +2227,7 @@ func xacCIdentHeadP(cc int64) bool {
 
 // Return true if byte cc is an ASCII alphanumeric or underscore ([A-Za-z0-9_]).
 func xacCIdentBodyP(cc int64) bool {
-	return alOr(xacCIdentHeadP(cc), func() any { return ((cc >= 48) && (cc <= 57)) })
+	return (alTruthy(xacCIdentHeadP(cc)) || ((cc >= 48) && (cc <= 57)))
 }
 
 // Tail-recursively verify all remaining bytes in a C identifier satisfy [A-Za-z0-9_].
@@ -2287,12 +2244,7 @@ func xacCIdentLoop(s string, i int64, n int64) bool {
 // Return true iff s matches the strict ASCII C identifier grammar ^[A-Za-z_][A-Za-z0-9_]*$.
 func xacCIdentP(s string) bool {
 	n := alLen(s)
-	return alAnd(
-		(n > 0),
-		func() any {
-			return alAnd(xacCIdentHeadP(alAt(s, 0)), func() any { return xacCIdentLoop(s, 1, n) })
-		},
-	)
+	return ((n > 0) && alTruthy(xacCIdentHeadP(alAt(s, 0))) && alTruthy(xacCIdentLoop(s, 1, n)))
 }
 
 // Consume and validate --lib-prefix <ident> against ^[A-Za-z_][A-Za-z0-9_]*$.
@@ -2334,24 +2286,12 @@ func xacValidAppleVerP(s string) bool {
 		parts := xacSplitDotsLoop(s, 0, alLen(s), 0, nil)
 		cnt := alLen(parts)
 		if (cnt == 2) {
-			return alAnd(
-				xacAppleVerPartOkP(nth(0, parts), 65535),
-				func() any {
-					return xacAppleVerPartOkP(nth(1, parts), 255)
-				},
-			)
+			return (alTruthy(xacAppleVerPartOkP(nth(0, parts), 65535)) &&
+				alTruthy(xacAppleVerPartOkP(nth(1, parts), 255)))
 		} else if (cnt == 3) {
-			return alAnd(
-				xacAppleVerPartOkP(nth(0, parts), 65535),
-				func() any {
-					return alAnd(
-						xacAppleVerPartOkP(nth(1, parts), 255),
-						func() any {
-							return xacAppleVerPartOkP(nth(2, parts), 255)
-						},
-					)
-				},
-			)
+			return (alTruthy(xacAppleVerPartOkP(nth(0, parts), 65535)) &&
+				alTruthy(xacAppleVerPartOkP(nth(1, parts), 255)) &&
+				alTruthy(xacAppleVerPartOkP(nth(2, parts), 255)))
 		} else {
 			return nil
 		}
@@ -2479,12 +2419,8 @@ func xacCapsPartsValidLoop(s string, n int64, start int64, i int64) bool {
 	if (i >= n) {
 		return xacCapsFlagNameOkP(alSub(s, start, n))
 	} else if (alAt(s, i) == 44) {
-		return alAnd(
-			xacCapsFlagNameOkP(alSub(s, start, i)),
-			func() any {
-				return xacCapsPartsValidLoop(s, n, alWrap((i + 1)), alWrap((i + 1)))
-			},
-		)
+		return (alTruthy(xacCapsFlagNameOkP(alSub(s, start, i))) &&
+			alTruthy(xacCapsPartsValidLoop(s, n, alWrap((i + 1)), alWrap((i + 1)))))
 	} else {
 		return xacCapsPartsValidLoop(s, n, start, alWrap((i + 1)))
 	}
@@ -2492,22 +2428,11 @@ func xacCapsPartsValidLoop(s string, n int64, start int64, i int64) bool {
 
 // "none" / "all" / "*" / "" stand alone; otherwise every comma-separated name must be a known capability.
 func xacCapsValidP(s string) bool {
-	return alOr(
-		alEqual(s, ""),
-		func() any {
-			return alOr(
-				alEqual(s, "none"),
-				func() any {
-					return alOr(
-						alEqual(s, "all"),
-						func() any {
-							return alOr(alEqual(s, "*"), func() any { return xacCapsPartsValidLoop(s, alLen(s), 0, 0) })
-						},
-					)
-				},
-			)
-		},
-	)
+	return (alEqual(s, "") ||
+		alEqual(s, "none") ||
+		alEqual(s, "all") ||
+		alEqual(s, "*") ||
+		alTruthy(xacCapsPartsValidLoop(s, alLen(s), 0, 0)))
 }
 
 // Consume, lowercase, and validate the --caps static capability specification.
@@ -2835,10 +2760,18 @@ func xacCompilerModules() XacStrList {
 		"xa_air_rt_x64_tmpl_par.aln",
 		"xa_air_rt_x64_tmpl_pal.aln",
 		"xa_air_opt.aln",
+		"xa_air_opt_airh.aln",
+		"xa_air_opt_airl_a.aln",
+		"xa_air_opt_airl_b.aln",
+		"xa_air_opt_selftest.aln",
 		"xa_air_ra.aln",
+		"xa_air_ra_live.aln",
+		"xa_air_ra_alloc.aln",
+		"xa_air_ra_emit.aln",
 		"xa_be_x64.aln",
 		"xa_be_a64.aln",
 		"xa_be_wasm.aln",
+		"xa_be_wasm_isel.aln",
 		"xa_comp_mac.aln",
 		"xa_comp_traits.aln",
 		"xa_comp_types.aln",
@@ -3266,7 +3199,7 @@ func xacCompilerFingerprint(compiler string) any {
 
 // Compare an identity RPC reply with the selected compiler fingerprint.
 func xacDaemonIdentityMatchesP(reply XacResult[string], fingerprint string) bool {
-	return alAnd(alHead(reply), func() any { return alEqual(alTail(reply), alCat("PONG ", fingerprint)) })
+	return (alTruthy(alHead(reply)) && alEqual(alTail(reply), alCat("PONG ", fingerprint)))
 }
 
 // Confirm the selected compiler fingerprint before sending a build request.
@@ -3280,15 +3213,11 @@ func xacDaemonMatchesP(sock string, fingerprint string) bool {
 func xacWaitDaemonLoop(ddir string, sock string, fingerprint string, tries int64) bool {
 	st := xacCheckDaemonSock(ddir, sock)
 	if alEqual(st, "ok") {
-		return alOr(
-			xacDaemonMatchesP(sock, fingerprint),
-			func() any {
-				return func() any {
-					sysExec([]any{"/bin/sleep", "0.02"}, "")
-					return xacDaemonMatchesP(sock, fingerprint)
-				}()
-			},
-		)
+		return (alTruthy(xacDaemonMatchesP(sock, fingerprint)) ||
+			alTruthy(func() any {
+				sysExec([]any{"/bin/sleep", "0.02"}, "")
+				return xacDaemonMatchesP(sock, fingerprint)
+			}()))
 	} else if (alEqual(st, "untrusted") || (tries <= 0)) {
 		return nil
 	} else {
@@ -3459,21 +3388,13 @@ func xacDoDaemonStart(opts XacOpts, selfDir string, t0 int64) int64 {
 // !caps: !exec
 func xacStopManagedDaemon(pidStr string, sock string) bool {
 	pid := xacParseUint(pidStr)
-	return alAnd(
-		pid,
-		func() any {
-			return alAnd(
-				(pid > 1),
-				func() any {
-					return func() any {
-						shCmd := alCat("PATH=/usr/bin:/bin; ", "is_daemon() { ALIEN_DAEMON_SOCKET=\"$2\" awk 'BEGIN {RS=\"\\0\"} ", "NR==2 {a=$0} NR==3 {b=$0} NR==4 {c=$0} NR==5 {d=$0} ", "END {exit !(NR==5 && a==\"--call\" && b==\"xa-unix-daemon-serve-air\" && c==\"--arg\" && d==ENVIRON[\"ALIEN_DAEMON_SOCKET\"])}' \"/proc/$1/cmdline\" 2>/dev/null; }; ", "wait_daemon() { i=0; while is_daemon \"$1\" \"$2\"; do ", "[ \"$i\" -lt 15 ] || return 1; sleep 0.02; i=$((i+1)); done; }; ", "is_daemon \"$1\" \"$2\" || exit 1; ", "wait_daemon \"$1\" \"$2\" || { is_daemon \"$1\" \"$2\" && kill \"$1\" 2>/dev/null; wait_daemon \"$1\" \"$2\"; }")
-						ex := sysExec([]any{"/bin/sh", "-c", shCmd, "_", pidStr, sock}, "")
-						return (alHead(ex) == 0)
-					}()
-				},
-			)
-		},
-	)
+	return (alTruthy(pid) &&
+		(pid > 1) &&
+		alTruthy(func() any {
+			shCmd := alCat("PATH=/usr/bin:/bin; ", "is_daemon() { ALIEN_DAEMON_SOCKET=\"$2\" awk 'BEGIN {RS=\"\\0\"} ", "NR==2 {a=$0} NR==3 {b=$0} NR==4 {c=$0} NR==5 {d=$0} ", "END {exit !(NR==5 && a==\"--call\" && b==\"xa-unix-daemon-serve-air\" && c==\"--arg\" && d==ENVIRON[\"ALIEN_DAEMON_SOCKET\"])}' \"/proc/$1/cmdline\" 2>/dev/null; }; ", "wait_daemon() { i=0; while is_daemon \"$1\" \"$2\"; do ", "[ \"$i\" -lt 15 ] || return 1; sleep 0.02; i=$((i+1)); done; }; ", "is_daemon \"$1\" \"$2\" || exit 1; ", "wait_daemon \"$1\" \"$2\" || { is_daemon \"$1\" \"$2\" && kill \"$1\" 2>/dev/null; wait_daemon \"$1\" \"$2\"; }")
+			ex := sysExec([]any{"/bin/sh", "-c", shCmd, "_", pidStr, sock}, "")
+			return (alHead(ex) == 0)
+		}()))
 }
 
 // Under the start lock, send (quit), stop any managed daemon process, and unlink pidfile and socket.
@@ -3834,15 +3755,11 @@ func xacHostDarwinP() bool {
 // gates the `uname -sm` check, so a Linux host only pays one failed stat and never forks.
 // !caps: (!fs-ro !exec !try)
 func xacHostMacosArm64P() bool {
-	return alAnd(
-		xacRegularFileP("/System/Library/CoreServices/SystemVersion.plist"),
-		func() any {
-			return func() any {
-				ex := sysExec([]any{"uname", "-sm"}, "")
-				return ((nth(0, ex) == 0) && alEqual(xacTrim(nth(1, ex)), "Darwin arm64"))
-			}()
-		},
-	)
+	return (alTruthy(xacRegularFileP("/System/Library/CoreServices/SystemVersion.plist")) &&
+		alTruthy(func() any {
+			ex := sysExec([]any{"uname", "-sm"}, "")
+			return ((nth(0, ex) == 0) && alEqual(xacTrim(nth(1, ex)), "Darwin arm64"))
+		}()))
 }
 
 // True when opts describe a source build (a --file/--aln-manifest input with no non-compile mode such as --fmt,
@@ -4985,12 +4902,9 @@ func xacTryBuildFast(opts XacOpts, compiler string, binPath string) bool {
 					},
 				)
 				res := xacUxRpc(sock, req, "30s", "30000")
-				return alAnd(
-					alHead(res),
-					func() any {
-						return alAnd(xacStartsWithP(alTail(res), "OK "), func() any { return xacRegularFileP(binPath) })
-					},
-				)
+				return (alTruthy(alHead(res)) &&
+					alTruthy(xacStartsWithP(alTail(res), "OK ")) &&
+					alTruthy(xacRegularFileP(binPath)))
 			}
 		}
 	}
@@ -5092,22 +5006,10 @@ func xacRunBuilt(opts XacOpts, binPath string, tmpBin bool, usedBackend string, 
 
 // Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux library ELF64.
 func xacAcrObjTargetP(opts XacOpts) bool {
-	return alOr(
-		xacAppleTargetP(opts),
-		func() any {
-			return alOr(
-				xacAndroidTargetP(opts),
-				func() any {
-					return alAnd(
-						xacEffectiveLibP(opts),
-						func() any {
-							return alOr(alEqual(xacTargetName(opts), "x86-64-linux"), func() any { return xacA64TargetP(opts) })
-						},
-					)
-				},
-			)
-		},
-	)
+	return (alTruthy(xacAppleTargetP(opts)) ||
+		alTruthy(xacAndroidTargetP(opts)) ||
+		(alTruthy(xacEffectiveLibP(opts)) &&
+			(alEqual(xacTargetName(opts), "x86-64-linux") || alTruthy(xacA64TargetP(opts)))))
 }
 
 // Object format named in --acr object diagnostics ("a Mach-O" on Apple, "an ELF64" on Android).
@@ -6049,17 +5951,10 @@ func xacDoRender(opts XacOpts, selfDir string, t0 int64) int64 {
 // Return true if a path is a symlink or not a regular file via sys-lstat (guards --fmt-in-place without forking).
 // !caps: (!fs-ro !try)
 func xacPathNotRegularP(path any) bool {
-	return alOr(
-		(path == nil),
-		func() any {
-			return alOr(
-				(alLen(path) == 0),
-				func() any {
-					return alOr(xacHasBadCtrlP(path), func() any { return (!alTruthy(xacLstatRegularP(path))) })
-				},
-			)
-		},
-	)
+	return ((path == nil) ||
+		(alLen(path) == 0) ||
+		alTruthy(xacHasBadCtrlP(path)) ||
+		(!alTruthy(xacLstatRegularP(path))))
 }
 
 // Tail-recursively replace every occurrence of needle in text with repl.
@@ -6462,41 +6357,25 @@ func xacBuildOutputAliasWithStP(opts XacOpts, output any, compiler string, compS
 		} else {
 			manifest := alGet(opts, "manifest")
 			fileP := alGet(opts, "file")
-			return alOr(
-				func() any { if (compSt == nil) { return xacOutputAliasStP(output, outSt, compiler) }; return xacOutputAliasStsP(output, outSt, compiler, compSt) }(),
-				func() any {
-					return alOr(
-						func() any {
-							if (fileP == nil) {
-								return nil
-							} else if (fileSt == nil) {
-								return xacOutputAliasStP(output, outSt, fileP)
-							} else {
-								return xacOutputAliasStsP(output, outSt, fileP, fileSt)
-							}
-						}(),
-						func() any {
-							return alOr(
-								xacOutputAliasStP(output, outSt, manifest),
-								func() any {
-									return alAnd(
-										manifest,
-										func() any {
-											return xacManifestOutputAliasLoop(
-												readFile(manifest),
-												0,
-												output,
-												outSt,
-												func() any { if alTruthy(alGet(opts, "xao-cache")) { return xacDirname(manifest) }; return nil }(),
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
+			return (alTruthy(func() any { if (compSt == nil) { return xacOutputAliasStP(output, outSt, compiler) }; return xacOutputAliasStsP(output, outSt, compiler, compSt) }()) ||
+				alTruthy(func() any {
+					if (fileP == nil) {
+						return nil
+					} else if (fileSt == nil) {
+						return xacOutputAliasStP(output, outSt, fileP)
+					} else {
+						return xacOutputAliasStsP(output, outSt, fileP, fileSt)
+					}
+				}()) ||
+				alTruthy(xacOutputAliasStP(output, outSt, manifest)) ||
+				(alTruthy(manifest) &&
+					alTruthy(xacManifestOutputAliasLoop(
+						readFile(manifest),
+						0,
+						output,
+						outSt,
+						func() any { if alTruthy(alGet(opts, "xao-cache")) { return xacDirname(manifest) }; return nil }(),
+					))))
 		}
 	}
 }
@@ -6703,17 +6582,9 @@ func xacRunShadowedP(path string, fn any) bool {
 				return nil
 			} else {
 				acc := xacRunShadowScan(alAt(pr, 1), stringDowncase(fn), []any{nil, nil, nil, nil})
-				return alAnd(
-					alAt(acc, 0),
-					func() any {
-						return alAnd(
-							alAt(acc, 1),
-							func() any {
-								return alOr((!(alTruthy(alAt(acc, 2)))), func() any { return alAt(acc, 3) })
-							},
-						)
-					},
-				)
+				return (alTruthy(alAt(acc, 0)) &&
+					alTruthy(alAt(acc, 1)) &&
+					((!(alTruthy(alAt(acc, 2)))) || alTruthy(alAt(acc, 3))))
 			}
 		}
 	}
@@ -6851,7 +6722,7 @@ func xacDoCompile(opts XacOpts, selfDir string, t0 int64) int64 {
 
 // The limits are spliced unquoted into the daemon request: digits only, positive, no bignums.
 func xacEvalLimitOkP(s any) bool {
-	return alAnd(xacPosUintStr(s), func() any { return (alLen(s) <= 18) })
+	return (alTruthy(xacPosUintStr(s)) && (alLen(s) <= 18))
 }
 
 // Resolve and authenticate the local endpoint, then require the daemon to run the selected compiler build before
@@ -7287,12 +7158,14 @@ func xacIsWs(cc int64) bool {
 
 // Check whether a byte terminates an Alien Lisp symbol token (whitespace, parens, comment, quote, comma, backquote).
 func xacIsDelim(cc int64) bool {
-	return alOr(
-		xacIsWs(cc),
-		func() any {
-			return ((cc == 40) || (cc == 41) || (cc == 59) || (cc == 34) || (cc == 39) || (cc == 44) || (cc == 96))
-		},
-	)
+	return (alTruthy(xacIsWs(cc)) ||
+		(cc == 40) ||
+		(cc == 41) ||
+		(cc == 59) ||
+		(cc == 34) ||
+		(cc == 39) ||
+		(cc == 44) ||
+		(cc == 96))
 }
 
 // Skip an Alien ';' line comment up to the next LF byte or end of buffer.
@@ -7332,52 +7205,16 @@ func xacAsciiTolower(c int64) int64 {
 
 // Test whether index i begins a case-insensitive delimiter-terminated 'defmacro' token.
 func xacMatchDefmacroAtP(s string, i int64, n int64) bool {
-	return alAnd(
-		(alWrap((i + 8)) <= n),
-		func() any {
-			return alAnd(
-				(xacAsciiTolower(alAt(s, i)) == 100),
-				func() any {
-					return alAnd(
-						(xacAsciiTolower(alAt(s, alWrap((i + 1)))) == 101),
-						func() any {
-							return alAnd(
-								(xacAsciiTolower(alAt(s, alWrap((i + 2)))) == 102),
-								func() any {
-									return alAnd(
-										(xacAsciiTolower(alAt(s, alWrap((i + 3)))) == 109),
-										func() any {
-											return alAnd(
-												(xacAsciiTolower(alAt(s, alWrap((i + 4)))) == 97),
-												func() any {
-													return alAnd(
-														(xacAsciiTolower(alAt(s, alWrap((i + 5)))) == 99),
-														func() any {
-															return alAnd(
-																(xacAsciiTolower(alAt(s, alWrap((i + 6)))) == 114),
-																func() any {
-																	return alAnd(
-																		(xacAsciiTolower(alAt(s, alWrap((i + 7)))) == 111),
-																		func() any {
-																			return alOr((alWrap((i + 8)) == n), func() any { return xacIsDelim(alAt(s, alWrap((i + 8)))) })
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return ((alWrap((i + 8)) <= n) &&
+		(xacAsciiTolower(alAt(s, i)) == 100) &&
+		(xacAsciiTolower(alAt(s, alWrap((i + 1)))) == 101) &&
+		(xacAsciiTolower(alAt(s, alWrap((i + 2)))) == 102) &&
+		(xacAsciiTolower(alAt(s, alWrap((i + 3)))) == 109) &&
+		(xacAsciiTolower(alAt(s, alWrap((i + 4)))) == 97) &&
+		(xacAsciiTolower(alAt(s, alWrap((i + 5)))) == 99) &&
+		(xacAsciiTolower(alAt(s, alWrap((i + 6)))) == 114) &&
+		(xacAsciiTolower(alAt(s, alWrap((i + 7)))) == 111) &&
+		((alWrap((i + 8)) == n) || alTruthy(xacIsDelim(alAt(s, alWrap((i + 8)))))))
 }
 
 // Decode a backslash escape character inside a '|...|' escaped Alien symbol.
@@ -7565,20 +7402,12 @@ func xacMacroCacheDacP() bool {
 		s := alAt(r, 1)
 		i := stringFind(s, "\nCapEff:\t", 0)
 		end := func() any { if (i < 0) { return -1 }; return bytesFindByte(s, alWrap((i + 9)), 10) }()
-		return alAnd(
-			(end == alWrap((i + 25))),
-			func() any {
-				return alAnd(
-					(i >= 0),
-					func() any {
-						return func() any {
-							c := alAt(s, alWrap((end - 1)))
-							return ((c == 48) || (c == 49) || (c == 56) || (c == 57))
-						}()
-					},
-				)
-			},
-		)
+		return ((end == alWrap((i + 25))) &&
+			(i >= 0) &&
+			alTruthy(func() any {
+				c := alAt(s, alWrap((end - 1)))
+				return ((c == 48) || (c == 49) || (c == 56) || (c == 57))
+			}()))
 	} else {
 		panic("non-exhaustive")
 	}
@@ -8200,19 +8029,15 @@ func xacFormsHaveDefmacroP(forms any) bool {
 // Detect surviving top-level `defmacro` forms in an expanded payload so compile/JIT never runs a spurious second pass.
 // local
 func xacExpandedHasDefmacroP(txt string) bool {
-	return alAnd(
-		xacMayHaveDefmacroP(txt),
-		func() any {
-			return func() any {
-				r := xacParseLisp(txt)
-				if alTruthy(alHead(r)) {
-					return xacFormsHaveDefmacroP(alTail(r))
-				} else {
-					return true
-				}
-			}()
-		},
-	)
+	return (alTruthy(xacMayHaveDefmacroP(txt)) &&
+		alTruthy(func() any {
+			r := xacParseLisp(txt)
+			if alTruthy(alHead(r)) {
+				return xacFormsHaveDefmacroP(alTail(r))
+			} else {
+				return true
+			}
+		}()))
 }
 
 // For compile/JIT, only split out expansion when caching is available. Tooling must expand even without it.
@@ -8696,23 +8521,11 @@ func xacFindImportPos(s string, start int64, n int64) int64 {
 // Search only at a candidate i/I. Folding bit 5 matches ASCII case pairs without copying the source.
 func xacFindImportCase(s string, i int64, last int64, lead int64) bool {
 	p := bytesFindByte(s, i, lead)
-	return alAnd(
-		(p >= 0),
-		func() any {
-			return alAnd(
-				(p <= last),
-				func() any {
-					return alOr(
-						(((bytesU32At(s, p) & 3755991007) == 1330662729) &&
-							((bytesU32At(s, alWrap((p + 2))) & 3755991007) == 1414680400)),
-						func() any {
-							return xacFindImportCase(s, alWrap((p + 1)), last, lead)
-						},
-					)
-				},
-			)
-		},
-	)
+	return ((p >= 0) &&
+		(p <= last) &&
+		((((bytesU32At(s, p) & 3755991007) == 1330662729) &&
+				((bytesU32At(s, alWrap((p + 2))) & 3755991007) == 1414680400)) ||
+			alTruthy(xacFindImportCase(s, alWrap((p + 1)), last, lead))))
 }
 
 // Strictly O(n) string-body skipper retaining the next '"' position across non-quote escapes (\n, \\, etc.).
@@ -8800,7 +8613,7 @@ func xacModSegStartP(c int64) bool {
 
 // Check whether a byte is valid inside a module path segment (alphanumeric, underscore, or hyphen).
 func xacModSegCharP(c int64) bool {
-	return alOr(xacModSegStartP(c), func() any { return (((c >= 48) && (c <= 57)) || (c == 45)) })
+	return (alTruthy(xacModSegStartP(c)) || ((c >= 48) && (c <= 57)) || (c == 45))
 }
 
 // Validate dot-separated module segments (at most 8 segments, no empty segments, safe identifier charset).
@@ -9504,17 +9317,9 @@ func xacConcatPairContentsLoop(pairs []XacStrPair, acc XacStrList) string {
 // Check raw bundle parts so macro-free builds never resolve or hash a compiler for the cache.
 // local
 func xacMacroPairsP(pairs []XacStrPair) bool {
-	return alAnd(
-		pairs,
-		func() any {
-			return alOr(
-				xacMayHaveDefmacroP(alTail(alHead(pairs))),
-				func() any {
-					return xacMacroPairsP(alTail(pairs))
-				},
-			)
-		},
-	)
+	return (alTruthy(pairs) &&
+		(alTruthy(xacMayHaveDefmacroP(alTail(alHead(pairs)))) ||
+			alTruthy(xacMacroPairsP(alTail(pairs)))))
 }
 
 // Extract the lowercased declared name from a bare symbol or generic `(name ...)` header, or nil if invalid.
@@ -10715,21 +10520,12 @@ func xacMacroInputConflictsP(input string, amb any) bool {
 				mDefs := alAt(idx, 2)
 				vmap := alAt(idx, 3)
 				tmap := alAt(idx, 4)
-				return alOr(
-					alAnd(
-						(alLen(ambNulls) > 0),
-						func() any {
-							return xacMacMatchNullaryConflictP(body, mDefs, ambNulls)
-						},
-					),
-					func() any {
-						return func() any {
-							mw := xacMacAnyMultiWaveP(macs, mset)
-							roots := xacMacMacroRoots(macs, vmap, tmap, mw, nil)
-							return xacMacReachConflictLoop(roots, macs, mset, mDefs, vmap, tmap, ambAll, mw, map[any]any{})
-						}()
-					},
-				)
+				return (((alLen(ambNulls) > 0) && alTruthy(xacMacMatchNullaryConflictP(body, mDefs, ambNulls))) ||
+					alTruthy(func() any {
+						mw := xacMacAnyMultiWaveP(macs, mset)
+						roots := xacMacMacroRoots(macs, vmap, tmap, mw, nil)
+						return xacMacReachConflictLoop(roots, macs, mset, mDefs, vmap, tmap, ambAll, mw, map[any]any{})
+					}()))
 			}
 		}
 	}
@@ -10791,28 +10587,24 @@ func xacMacroModuleInput(part any, cleanDeps map[string]any, conflictDeps XacStr
 // Only a single macro-free module with the target name can replace one source pair in the bundle.
 // local
 func xacMacroModuleOutputP(out string, name string) bool {
-	return alAnd(
-		(!alTruthy(xacMayHaveDefmacroP(out))),
-		func() any {
-			return func() any {
-				r := xacParseLisp(out)
-				forms := alTail(r)
-				form := func() any { if pairp(forms) { return alHead(forms) }; return nil }()
-				return alAnd(
-					alHead(r),
-					func() any {
-						return (pairp(form) &&
-							(alTail(forms) == nil) &&
-							alEq(alHead(form), alSym("module")) &&
-							pairp(alTail(form)) &&
-							symbolp(alHead(alTail(form))) &&
-							alEqual(alStr(alHead(alTail(form))), name) &&
-							(xacProperListLenLoop(form, 0) >= 2))
-					},
-				)
-			}()
-		},
-	)
+	return ((!alTruthy(xacMayHaveDefmacroP(out))) &&
+		alTruthy(func() any {
+			r := xacParseLisp(out)
+			forms := alTail(r)
+			form := func() any { if pairp(forms) { return alHead(forms) }; return nil }()
+			return alAnd(
+				alHead(r),
+				func() any {
+					return (pairp(form) &&
+						(alTail(forms) == nil) &&
+						alEq(alHead(form), alSym("module")) &&
+						pairp(alTail(form)) &&
+						symbolp(alHead(alTail(form))) &&
+						alEqual(alStr(alHead(alTail(form))), name) &&
+						(xacProperListLenLoop(form, 0) >= 2))
+				},
+			)
+		}()))
 }
 
 // Cache only the expanded target. Keep its raw text when the closure is incomplete or expansion is rejected.
@@ -10962,15 +10754,11 @@ func xacProperListLenLoop(xs any, acc int64) int64 {
 
 // Test whether an AST node is a symbol beginning with '!' (capability annotation).
 func xacBangSymP(x any) bool {
-	return alAnd(
-		symbolp(x),
-		func() any {
-			return func() any {
-				s := alStr(x)
-				return ((alLen(s) > 0) && (alAt(s, 0) == 33))
-			}()
-		},
-	)
+	return (symbolp(x) &&
+		alTruthy(func() any {
+			s := alStr(x)
+			return ((alLen(s) > 0) && (alAt(s, 0) == 33))
+		}()))
 }
 
 // Lowercase a symbol name and strip a leading '!' if present.
@@ -11004,7 +10792,7 @@ func xacValidCapNameP(low string) bool {
 
 // Check whether an AST node is a valid '!cap' capability symbol.
 func xacValidCapSymP(x any) bool {
-	return alAnd(xacBangSymP(x), func() any { return xacValidCapNameP(xacUnbangStr(x)) })
+	return (alTruthy(xacBangSymP(x)) && alTruthy(xacValidCapNameP(xacUnbangStr(x))))
 }
 
 // Check whether an AST node is a non-empty proper list of valid '!cap' capability symbols.
@@ -11014,13 +10802,13 @@ func xacValidCapListP(xs any) bool {
 	} else if (alTail(xs) == nil) {
 		return xacValidCapSymP(alHead(xs))
 	} else {
-		return alAnd(xacValidCapSymP(alHead(xs)), func() any { return xacValidCapListP(alTail(xs)) })
+		return (alTruthy(xacValidCapSymP(alHead(xs))) && alTruthy(xacValidCapListP(alTail(xs))))
 	}
 }
 
 // Test whether an AST node is a valid capability annotation (single '!cap' or list of them).
 func xacCapFormP(x any) bool {
-	return alOr(xacValidCapSymP(x), func() any { return xacValidCapListP(x) })
+	return (alTruthy(xacValidCapSymP(x)) || alTruthy(xacValidCapListP(x)))
 }
 
 // Skip an optional leading capability annotation before a function's contract/body forms.
@@ -11040,7 +10828,10 @@ func xacKnownPrimTypeP(sym any) bool {
 		s := xacUnbangStr(sym)
 		return (alEqual(s, "i64") ||
 			alEqual(s, "int") ||
+			alEqual(s, "integer") ||
 			alEqual(s, "fixnum") ||
+			alEqual(s, "num") ||
+			alEqual(s, "number") ||
 			alEqual(s, "f64") ||
 			alEqual(s, "float") ||
 			alEqual(s, "bool") ||
@@ -11288,27 +11079,11 @@ func xacUnionMemberListP(xs any, tmap XacStrIntMap) bool {
 
 // Recognize a well-formed closed union so `(list (or i64 str))` is read as a type, never as a refinement predicate.
 func xacOrTypeExprP(p0 any, tmap XacStrIntMap) bool {
-	return alAnd(
-		pairp(p0),
-		func() any {
-			return alAnd(
-				symbolp(alHead(p0)),
-				func() any {
-					return alAnd(
-						(!(alHead(p0) == nil)),
-						func() any {
-							return alAnd(
-								alEqual(stringDowncase(alStr(alHead(p0))), "or"),
-								func() any {
-									return xacTypeExprP(p0, tmap)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (pairp(p0) &&
+		symbolp(alHead(p0)) &&
+		(!(alHead(p0) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(p0))), "or") &&
+		alTruthy(xacTypeExprP(p0, tmap)))
 }
 
 // Check whether an AST node is a syntactically valid `!cap` or `!e` effect symbol inside a 3-arg `fn` type.
@@ -11317,46 +11092,34 @@ func xacFnEffSymP(x any, allowPure bool) bool {
 		return nil
 	} else {
 		raw := alStr(x)
-		return alAnd(
-			(alLen(raw) > 1),
-			func() any {
+		return ((alLen(raw) > 1) &&
+			(alAt(raw, 0) == 33) &&
+			(bytesFindByte(raw, 0, 47) < 0) &&
+			alTruthy(func() any {
+				low := stringDowncase(alSub(raw, 1, alLen(raw)))
 				return alAnd(
-					(alAt(raw, 0) == 33),
+					alOr(allowPure, func() any { return (!(alEqual(low, "pure"))) }),
 					func() any {
-						return alAnd(
-							(bytesFindByte(raw, 0, 47) < 0),
+						return alOr(
+							alEqual(low, "pure"),
 							func() any {
-								return func() any {
-									low := stringDowncase(alSub(raw, 1, alLen(raw)))
-									return alAnd(
-										alOr(allowPure, func() any { return (!(alEqual(low, "pure"))) }),
-										func() any {
-											return alOr(
-												alEqual(low, "pure"),
-												func() any {
-													return alOr(
-														xacValidCapNameP(low),
-														func() any {
-															return (!(alEqual(low, "vec") ||
-																alEqual(low, "map") ||
-																alEqual(low, "i64-vec") ||
-																alEqual(low, "f64-vec") ||
-																alEqual(low, "f32-vec") ||
-																alEqual(low, "i32-vec") ||
-																alEqual(low, "u8-vec")))
-														},
-													)
-												},
-											)
-										},
-									)
-								}()
+								return alOr(
+									xacValidCapNameP(low),
+									func() any {
+										return (!(alEqual(low, "vec") ||
+											alEqual(low, "map") ||
+											alEqual(low, "i64-vec") ||
+											alEqual(low, "f64-vec") ||
+											alEqual(low, "f32-vec") ||
+											alEqual(low, "i32-vec") ||
+											alEqual(low, "u8-vec")))
+									},
+								)
 							},
 						)
 					},
 				)
-			},
-		)
+			}()))
 	}
 }
 
@@ -11367,7 +11130,7 @@ func xacFnEffListP(xs any) bool {
 	} else if (alTail(xs) == nil) {
 		return xacFnEffSymP(alHead(xs), nil)
 	} else {
-		return alAnd(xacFnEffSymP(alHead(xs), nil), func() any { return xacFnEffListP(alTail(xs)) })
+		return (alTruthy(xacFnEffSymP(alHead(xs), nil)) && alTruthy(xacFnEffListP(alTail(xs))))
 	}
 }
 
@@ -11420,7 +11183,7 @@ func xacTargListP(xs any, tmap XacStrIntMap) bool {
 func xacTypeExprP(expr any, tmap XacStrIntMap) bool {
 	if symbolp(expr) {
 		ls := stringDowncase(alStr(expr))
-		return alOr(xacKnownPrimTypeP(expr), func() any { return (alMapGetOr(tmap, ls, -1) == 0) })
+		return (alTruthy(xacKnownPrimTypeP(expr)) || (alMapGetOr(tmap, ls, -1) == 0))
 	} else if (pairp(expr) &&
 		(xacProperListLenLoop(expr, 0) >= 0) &&
 		symbolp(alHead(expr)) &&
@@ -11432,63 +11195,32 @@ func xacTypeExprP(expr any, tmap XacStrIntMap) bool {
 		s := xacUnbangStr(hd)
 		n := xacProperListLenLoop(args, 0)
 		if alEqual(s, "vec") {
-			return alAnd(
-				alOr(
-					(n == 1),
-					func() any {
-						return alAnd((n == 2), func() any { return xacVecLenOkP(alHead(alTail(args))) })
-					},
-				),
-				func() any {
-					return xacTypeExprP(alHead(args), tmap)
-				},
-			)
+			return (((n == 1) || ((n == 2) && alTruthy(xacVecLenOkP(alHead(alTail(args)))))) &&
+				alTruthy(xacTypeExprP(alHead(args), tmap)))
 		} else if alTruthy(xacTypedVecHeadP(s)) {
-			return alAnd((n == 1), func() any { return xacVecLenOkP(alHead(args)) })
+			return ((n == 1) && alTruthy(xacVecLenOkP(alHead(args))))
 		} else if (alEqual(hs, "list") || alEqual(hs, "pvec") || alEqual(hs, "?") || alEqual(hs, "future")) {
-			return alAnd((n == 1), func() any { return xacTypeExprP(alHead(args), tmap) })
+			return ((n == 1) && alTruthy(xacTypeExprP(alHead(args), tmap)))
 		} else if (alEqual(hs, "pair") || alEqual(s, "map")) {
-			return alAnd((n == 2), func() any { return xacTypeExprListP(args, tmap) })
+			return ((n == 2) && alTruthy(xacTypeExprListP(args, tmap)))
 		} else if alEqual(hs, "pid") {
-			return alAnd((n == 1), func() any { return xacTypeExprP(alHead(args), tmap) })
+			return ((n == 1) && alTruthy(xacTypeExprP(alHead(args), tmap)))
 		} else if alEqual(hs, "or") {
-			return alAnd((n >= 2), func() any { return xacUnionMemberListP(args, tmap) })
+			return ((n >= 2) && alTruthy(xacUnionMemberListP(args, tmap)))
 		} else if alEqual(hs, "values") {
 			return xacTypeExprListP(args, tmap)
 		} else if alEqual(hs, "tuple") {
-			return alAnd((n >= 1), func() any { return xacTypeExprListP(args, tmap) })
+			return ((n >= 1) && alTruthy(xacTypeExprListP(args, tmap)))
 		} else if alEqual(hs, "struct") {
-			return alAnd((n == 1), func() any { return xacTypeExprP(alHead(args), tmap) })
+			return ((n == 1) && alTruthy(xacTypeExprP(alHead(args), tmap)))
 		} else if (alEqual(hs, "fn") || alEqual(hs, "function")) {
-			return alAnd(
-				alOr(
-					(n == 2),
-					func() any {
-						return alAnd((n == 3), func() any { return xacFnEffSyntaxP(nth(2, args)) })
-					},
-				),
-				func() any {
-					return alAnd(
-						(xacProperListLenLoop(alHead(args), 0) >= 0),
-						func() any {
-							return alAnd(
-								xacTypeExprListP(alHead(args), tmap),
-								func() any {
-									return xacTypeExprP(alHead(alTail(args)), tmap)
-								},
-							)
-						},
-					)
-				},
-			)
+			return (((n == 2) || ((n == 3) && alTruthy(xacFnEffSyntaxP(nth(2, args))))) &&
+				(xacProperListLenLoop(alHead(args), 0) >= 0) &&
+				alTruthy(xacTypeExprListP(alHead(args), tmap)) &&
+				alTruthy(xacTypeExprP(alHead(alTail(args)), tmap)))
 		} else {
 			nt := alMapGetOr(tmap, hs, 0)
-			return alAnd(
-				(nt > 0),
-				func() any {
-					return alAnd((n == nt), func() any { return xacTargListP(args, tmap) })
-				},
-			)
+			return ((nt > 0) && (n == nt) && alTruthy(xacTargListP(args, tmap)))
 		}
 	} else {
 		return nil
@@ -11525,46 +11257,38 @@ func xacRetMentionsResultLoop(stk []any) bool {
 
 // Mirror of the compiler's xa-ret-pred-head-p: does a return spec's second item start with a refinement predicate?
 func xacRetPredHeadP(p0 any) bool {
-	return alAnd(
-		pairp(p0),
-		func() any {
-			return alAnd(
-				symbolp(alHead(p0)),
-				func() any {
-					return func() any {
-						s := stringDowncase(alStr(alHead(p0)))
-						return (alEqual(s, "=") ||
-							alEqual(s, "<") ||
-							alEqual(s, ">") ||
-							alEqual(s, "<=") ||
-							alEqual(s, ">=") ||
-							alEqual(s, "fx=") ||
-							alEqual(s, "fx<") ||
-							alEqual(s, "fx>") ||
-							alEqual(s, "fx<=") ||
-							alEqual(s, "fx>=") ||
-							alEqual(s, "f64=") ||
-							alEqual(s, "f64<") ||
-							alEqual(s, "f64>") ||
-							alEqual(s, "and") ||
-							alEqual(s, "or") ||
-							alEqual(s, "not") ||
-							alEqual(s, "eq") ||
-							alEqual(s, "equal") ||
-							alEqual(s, "null") ||
-							alEqual(s, "pairp") ||
-							alEqual(s, "vecp") ||
-							alEqual(s, "pvecp") ||
-							alEqual(s, "mapp") ||
-							alEqual(s, "numberp") ||
-							alEqual(s, "stringp") ||
-							alEqual(s, "symbolp") ||
-							alEqual(s, "futurep"))
-					}()
-				},
-			)
-		},
-	)
+	return (pairp(p0) &&
+		symbolp(alHead(p0)) &&
+		alTruthy(func() any {
+			s := stringDowncase(alStr(alHead(p0)))
+			return (alEqual(s, "=") ||
+				alEqual(s, "<") ||
+				alEqual(s, ">") ||
+				alEqual(s, "<=") ||
+				alEqual(s, ">=") ||
+				alEqual(s, "fx=") ||
+				alEqual(s, "fx<") ||
+				alEqual(s, "fx>") ||
+				alEqual(s, "fx<=") ||
+				alEqual(s, "fx>=") ||
+				alEqual(s, "f64=") ||
+				alEqual(s, "f64<") ||
+				alEqual(s, "f64>") ||
+				alEqual(s, "and") ||
+				alEqual(s, "or") ||
+				alEqual(s, "not") ||
+				alEqual(s, "eq") ||
+				alEqual(s, "equal") ||
+				alEqual(s, "null") ||
+				alEqual(s, "pairp") ||
+				alEqual(s, "vecp") ||
+				alEqual(s, "pvecp") ||
+				alEqual(s, "mapp") ||
+				alEqual(s, "numberp") ||
+				alEqual(s, "stringp") ||
+				alEqual(s, "symbolp") ||
+				alEqual(s, "futurep"))
+		}()))
 }
 
 // Mirror the compiler's return splitter (xa-split-ret-refinement-tp): is a 2-element return spec `(T0 P0)` a
@@ -11596,12 +11320,7 @@ func xacRetHasRefinementP(rawret any, tmap XacStrIntMap, resIsTp bool) bool {
 				alEqual(ts, "pvec") ||
 				alEqual(ts, "!vec") ||
 				alEqual(ts, "future")) {
-				return alOr(
-					ment,
-					func() any {
-						return alAnd(xacRetPredHeadP(p0), func() any { return (!(alTruthy(xacOrTypeExprP(p0, tmap)))) })
-					},
-				)
+				return (alTruthy(ment) || (alTruthy(xacRetPredHeadP(p0)) && (!(alTruthy(xacOrTypeExprP(p0, tmap))))))
 			} else {
 				return true
 			}
@@ -11613,7 +11332,7 @@ func xacRetHasRefinementP(rawret any, tmap XacStrIntMap, resIsTp bool) bool {
 
 // Return true when a function header's type-parameter list declares a parameter named `result` (case-insensitive).
 func xacHdrResultTparamP(hdr any) bool {
-	return alAnd(pairp(hdr), func() any { return xacSymListHasResultP(alTail(hdr)) })
+	return (pairp(hdr) && alTruthy(xacSymListHasResultP(alTail(hdr))))
 }
 
 // Scan a (possibly improper) list for a symbol spelled `result` in any letter case, looking inside Wave-T9C
@@ -11701,10 +11420,76 @@ func xacIsImplFormP(f any) bool {
 		pairp(alHead(alTail(f))))
 }
 
-// Method clauses of an impl declaration (its def forms), or nil for any other form.
+// Test whether an impl declaration is the Wave-T11 parameterized spelling `(impl ((a Ord)) (Ord (list a)) ...)`,
+// whose first form is a constraint list (its head is itself a pair) rather than the `(Trait Type)` header.
+func xacImplConstrainedP(f any) bool {
+	return (alTruthy(xacIsImplFormP(f)) && pairp(alHead(alHead(alTail(f)))))
+}
+
+// Method clauses of an impl declaration (its def forms), skipping a Wave-T11 leading constraint list, or nil
+// for any other form.
 func xacImplClauses(f any) any {
-	if alTruthy(xacIsImplFormP(f)) {
+	if (!alTruthy(xacIsImplFormP(f))) {
+		return nil
+	} else if alTruthy(xacImplConstrainedP(f)) {
+		if pairp(alTail(alTail(f))) {
+			return alTail(alTail(alTail(f)))
+		} else {
+			return nil
+		}
+	} else {
 		return alTail(alTail(f))
+	}
+}
+
+// Test whether a form introduces a trait default method: the `def` and `defun` heads a `(trait ...)` body may
+// use. The private `def-` and `defun-local` heads are not among them (`xa-tr-trait-def-head-p` in
+// `src/xa_comp_traits.aln` is the compiler's own answer), so a trait entry written with one is never scanned
+// here as a default method the compiler then rejects.
+func xacDefClauseP(m any) bool {
+	return (pairp(m) &&
+		symbolp(alHead(m)) &&
+		alTruthy(func() any {
+			h := stringDowncase(alStr(alHead(m)))
+			return (alEqual(h, "def") || alEqual(h, "defun"))
+		}()))
+}
+
+// Test whether a trait body entry is the Wave-T11 `:super` keyword introducing a supertrait specification.
+func xacSuperKwP(x any) bool {
+	return (symbolp(x) && (!(x == nil)) && alEqual(stringDowncase(alStr(x)), ":super"))
+}
+
+// Test whether a top-level form is a `(trait (Ord a) ...)` declaration, whose Wave-T11 body may carry default
+// `(def ...)` methods the contract and spec scanners must still see.
+func xacIsTraitFormP(f any) bool {
+	return (pairp(f) &&
+		symbolp(alHead(f)) &&
+		alEqual(stringDowncase(alStr(alHead(f))), "trait") &&
+		pairp(alTail(f)))
+}
+
+// Collect the default `(def ...)` methods of a trait body, skipping bare method signatures and every
+// `:super <spec>` pair.
+func xacTraitDefsLoop(ms any, acc any) any {
+	if (!pairp(ms)) {
+		return reverse(acc)
+	} else if alTruthy(xacSuperKwP(alHead(ms))) {
+		return xacTraitDefsLoop(
+			func() any { if pairp(alTail(ms)) { return alTail(alTail(ms)) }; return nil }(),
+			acc,
+		)
+	} else if alTruthy(xacDefClauseP(alHead(ms))) {
+		return xacTraitDefsLoop(alTail(ms), alCons(alHead(ms), acc))
+	} else {
+		return xacTraitDefsLoop(alTail(ms), acc)
+	}
+}
+
+// Default method clauses of a trait declaration, or nil for any other form.
+func xacTraitClauses(f any) any {
+	if alTruthy(xacIsTraitFormP(f)) {
+		return xacTraitDefsLoop(alTail(alTail(f)), nil)
 	} else {
 		return nil
 	}
@@ -11732,6 +11517,9 @@ func xacCountContractsLoop(forms []any, acc int64, curMod any, baseTmap XacStrIn
 			return xacCountContractsLoop(rem, acc, curMod, baseTmap, nt, mexps, mtyps)
 		} else if alTruthy(xacIsImplFormP(f)) {
 			subCnt := xacCountContractsLoop(xacImplClauses(f), 0, curMod, baseTmap, tmap, mexps, mtyps)
+			return xacCountContractsLoop(rem, (acc + subCnt), curMod, baseTmap, tmap, mexps, mtyps)
+		} else if alTruthy(xacIsTraitFormP(f)) {
+			subCnt := xacCountContractsLoop(xacTraitClauses(f), 0, curMod, baseTmap, tmap, mexps, mtyps)
 			return xacCountContractsLoop(rem, (acc + subCnt), curMod, baseTmap, tmap, mexps, mtyps)
 		} else {
 			return xacCountContractsLoop(
@@ -11876,61 +11664,41 @@ func xacLawBindersValidP(vars any, seen XacSymSet) bool {
 	if (vars == nil) {
 		return true
 	} else {
-		return alAnd(
-			pairp(vars),
-			func() any {
-				return func() any {
-					v := alHead(vars)
-					return alAnd(
-						symbolp(v),
-						func() any {
-							return alAnd(
-								(!(v == nil)),
-								func() any {
-									return alAnd(
-										(!(alEq(v, true))),
-										func() any {
-											return alAnd(
-												(!(alHas(seen, v))),
-												func() any {
-													return xacLawBindersValidP(alTail(vars), alPut(seen, v, true))
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				}()
-			},
-		)
+		return (pairp(vars) &&
+			alTruthy(func() any {
+				v := alHead(vars)
+				return alAnd(
+					symbolp(v),
+					func() any {
+						return alAnd(
+							(!(v == nil)),
+							func() any {
+								return alAnd(
+									(!(alEq(v, true))),
+									func() any {
+										return alAnd(
+											(!(alHas(seen, v))),
+											func() any {
+												return xacLawBindersValidP(alTail(vars), alPut(seen, v, true))
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			}()))
 	}
 }
 
 // Validate the 5-element shape, name, and distinct binder list of a law/bidi-law/verify-theorem form.
 func xacLawFormValidP(f any) bool {
-	return alAnd(
-		(xacProperListLenLoop(f, 0) == 5),
-		func() any {
-			return alAnd(
-				symbolp(alHead(alTail(f))),
-				func() any {
-					return alAnd(
-						(!(alHead(alTail(f)) == nil)),
-						func() any {
-							return alAnd(
-								(!(alEq(alHead(alTail(f)), true))),
-								func() any {
-									return xacLawBindersValidP(nth(2, f), map[any]any{})
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return ((xacProperListLenLoop(f, 0) == 5) &&
+		symbolp(alHead(alTail(f))) &&
+		(!(alHead(alTail(f)) == nil)) &&
+		(!(alEq(alHead(alTail(f)), true))) &&
+		alTruthy(xacLawBindersValidP(nth(2, f), map[any]any{})))
 }
 
 // Only verification treats top-level laws as proof declarations. Keep the
@@ -12035,35 +11803,15 @@ func xacPruneDefName(f any) any {
 func xacPruneMaybeContractP(f any) bool {
 	after := alTail(alTail(alTail(f)))
 	resTp := xacHdrResultTparamP(alHead(alTail(f)))
-	return alOr(
-		xacParamsHaveRefinementP(nth(2, f)),
-		func() any {
-			return alOr(
-				alAnd(
-					pairp(after),
-					func() any {
-						return alAnd(
-							xacArrowSymP(alHead(after)),
-							func() any {
-								return alAnd(
-									pairp(alTail(after)),
-									func() any {
-										return xacRetHasRefinementP(alHead(alTail(after)), map[any]any{}, resTp)
-									},
-								)
-							},
-						)
-					},
-				),
-				func() any {
-					return xacSplitContractsHasAnyP(
-						xacSkipCapSpec(func() any { if (pairp(after) && alTruthy(xacArrowSymP(alHead(after))) && pairp(alTail(after))) { return alTail(alTail(after)) }; return after }()),
-						nil,
-					)
-				},
-			)
-		},
-	)
+	return (alTruthy(xacParamsHaveRefinementP(nth(2, f))) ||
+		(pairp(after) &&
+			alTruthy(xacArrowSymP(alHead(after))) &&
+			pairp(alTail(after)) &&
+			alTruthy(xacRetHasRefinementP(alHead(alTail(after)), map[any]any{}, resTp))) ||
+		alTruthy(xacSplitContractsHasAnyP(
+			xacSkipCapSpec(func() any { if (pairp(after) && alTruthy(xacArrowSymP(alHead(after))) && pairp(alTail(after))) { return alTail(alTail(after)) }; return after }()),
+			nil,
+		)))
 }
 
 // Is a module-body form a prunable candidate (a contract-free def)?
@@ -12308,6 +12056,18 @@ func xacCountNativeLoop(forms []any, sAcc int64, lAcc int64, curMod any, baseTma
 			return xacCountNativeLoop(rem, sAcc, (lAcc + 1), curMod, baseTmap, tmap, mexps, mtyps)
 		} else if alTruthy(xacIsImplFormP(f)) {
 			sub := xacCountNativeLoop(xacImplClauses(f), 0, 0, curMod, baseTmap, tmap, mexps, mtyps)
+			return xacCountNativeLoop(
+				rem,
+				(sAcc + alHead(sub)),
+				(lAcc + alTail(sub)),
+				curMod,
+				baseTmap,
+				tmap,
+				mexps,
+				mtyps,
+			)
+		} else if alTruthy(xacIsTraitFormP(f)) {
+			sub := xacCountNativeLoop(xacTraitClauses(f), 0, 0, curMod, baseTmap, tmap, mexps, mtyps)
 			return xacCountNativeLoop(
 				rem,
 				(sAcc + alHead(sub)),
@@ -12706,7 +12466,7 @@ func xacLeanScanLoop(s string, i int64, n int64, thm int64, thmNames XacStrList,
 // A `<fn>_spec` theorem name: the extracted proof of a declared user contract. Such a theorem is never a
 // synthetic helper, whatever namespace its function lives in.
 func xacSpecSuffixP(tname string) bool {
-	return alAnd((alLen(tname) >= 6), func() any { return xacStrEndsWithP(tname, "_spec") })
+	return ((alLen(tname) >= 6) && alTruthy(xacStrEndsWithP(tname, "_spec")))
 }
 
 // Identify built-in extracted Lean 4 prelude helper theorems, and the synthetic Wave-T9C `__xat_*`
@@ -12714,50 +12474,29 @@ func xacSpecSuffixP(tname string) bool {
 // exclusion: `__xat_impl_<trait>_<ty>_<method>_spec` proves a contract the user declared on a trait impl
 // method, so dropping it would let the proof-count gate pass a program whose contract was never proved.
 func xacPreludeThmP(tname string) bool {
-	return alOr(
-		alEqual(tname, "aTruth_aBool"),
-		func() any {
-			return alOr(
-				alEqual(tname, "aTruth_if_true_nil"),
-				func() any {
-					return alOr(
-						xacStrStartsWithP(tname, "__xal_vlen_"),
-						func() any {
-							return alOr(
-								alAnd(
-									xacStrStartsWithP(tname, "__xat_"),
-									func() any {
-										return (!alTruthy(xacSpecSuffixP(tname)))
-									},
-								),
-								func() any {
-									return (alEqual(tname, "aMapGetList_remove_ne") ||
-										alEqual(tname, "aMapGetOrList_remove_ne") ||
-										alEqual(tname, "aMapAnyDataTagCmp_sym") ||
-										alEqual(tname, "aMapAnyDataTagCmp_str") ||
-										alEqual(tname, "aMapAnyDataTagCmp_nil") ||
-										alEqual(tname, "aMapHasList_put_eq") ||
-										alEqual(tname, "aMapHasList_put_ne") ||
-										alEqual(tname, "aMapHasList_remove_eq") ||
-										alEqual(tname, "aMapHasList_remove_ne") ||
-										alEqual(tname, "aI64VecLenTyped_set") ||
-										alEqual(tname, "aI32VecLenTyped_set") ||
-										alEqual(tname, "aU8VecLenTyped_set") ||
-										alEqual(tname, "aF32VecLenTyped_set") ||
-										alEqual(tname, "aF32VecLenTyped_scale"))
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (alEqual(tname, "aTruth_aBool") ||
+		alEqual(tname, "aTruth_if_true_nil") ||
+		alTruthy(xacStrStartsWithP(tname, "__xal_vlen_")) ||
+		(alTruthy(xacStrStartsWithP(tname, "__xat_")) && (!alTruthy(xacSpecSuffixP(tname)))) ||
+		alEqual(tname, "aMapGetList_remove_ne") ||
+		alEqual(tname, "aMapGetOrList_remove_ne") ||
+		alEqual(tname, "aMapAnyDataTagCmp_sym") ||
+		alEqual(tname, "aMapAnyDataTagCmp_str") ||
+		alEqual(tname, "aMapAnyDataTagCmp_nil") ||
+		alEqual(tname, "aMapHasList_put_eq") ||
+		alEqual(tname, "aMapHasList_put_ne") ||
+		alEqual(tname, "aMapHasList_remove_eq") ||
+		alEqual(tname, "aMapHasList_remove_ne") ||
+		alEqual(tname, "aI64VecLenTyped_set") ||
+		alEqual(tname, "aI32VecLenTyped_set") ||
+		alEqual(tname, "aU8VecLenTyped_set") ||
+		alEqual(tname, "aF32VecLenTyped_set") ||
+		alEqual(tname, "aF32VecLenTyped_scale"))
 }
 
 // Identify non-prelude extracted Lean 4 contract specification theorems ending in '_spec'.
 func xacSpecThmP(tname string) bool {
-	return alAnd(xacSpecSuffixP(tname), func() any { return (!alTruthy(xacPreludeThmP(tname))) })
+	return (alTruthy(xacSpecSuffixP(tname)) && (!alTruthy(xacPreludeThmP(tname))))
 }
 
 // Count extracted user *_spec contract theorems in a scanned Lean 4 file.
@@ -13887,12 +13626,7 @@ func xacInputCap() int64 {
 
 // Check whether a string is a 1..9-digit ASCII decimal file descriptor number.
 func xacAllDigitsP(s string) bool {
-	return alAnd(
-		(alLen(s) > 0),
-		func() any {
-			return alAnd((alLen(s) <= 9), func() any { return xacAllDigitsLoop(s, 0, alLen(s)) })
-		},
-	)
+	return ((alLen(s) > 0) && (alLen(s) <= 9) && alTruthy(xacAllDigitsLoop(s, 0, alLen(s))))
 }
 
 // Tail-recursively verify every byte in a string is an ASCII digit ('0'..'9').
@@ -14125,87 +13859,29 @@ func xacFmtConflictErr(opts XacOpts) any {
 
 // Check for tool modes that bypass AOT compilation, even if a source input is present.
 func xacNonCompileModeP(opts XacOpts) bool {
-	return alOr(
-		alGet(opts, "reader-self-test"),
-		func() any {
-			return alOr(
-				alGet(opts, "verify"),
-				func() any {
-					return alOr(
-						alGet(opts, "verify-native"),
-						func() any {
-							return alOr(
-								alGet(opts, "compile-daemon"),
-								func() any {
-									return alOr(
-										alGet(opts, "daemon-start"),
-										func() any {
-											return alOr(
-												alGet(opts, "daemon-stop"),
-												func() any {
-													return alOr(
-														alGet(opts, "daemon-status"),
-														func() any {
-															return alOr(
-																alGet(opts, "eval-fast"),
-																func() any {
-																	return alOr(
-																		alGet(opts, "setup-git-diff"),
-																		func() any {
-																			return alOr(
-																				alGet(opts, "jit-aln"),
-																				func() any {
-																					return alOr(
-																						alGet(opts, "lean"),
-																						func() any {
-																							return alOr(
-																								alGet(opts, "expand-macros"),
-																								func() any {
-																									return alOr(
-																										alGet(opts, "emit-air"),
-																										func() any {
-																											return alOr(
-																												alGet(opts, "emit-air-l"),
-																												func() any {
-																													return alOr(alGet(opts, "render"), func() any { return alGet(opts, "fmt") })
-																												},
-																											)
-																										},
-																									)
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (alTruthy(alGet(opts, "reader-self-test")) ||
+		alTruthy(alGet(opts, "verify")) ||
+		alTruthy(alGet(opts, "verify-native")) ||
+		alTruthy(alGet(opts, "compile-daemon")) ||
+		alTruthy(alGet(opts, "daemon-start")) ||
+		alTruthy(alGet(opts, "daemon-stop")) ||
+		alTruthy(alGet(opts, "daemon-status")) ||
+		alTruthy(alGet(opts, "eval-fast")) ||
+		alTruthy(alGet(opts, "setup-git-diff")) ||
+		alTruthy(alGet(opts, "jit-aln")) ||
+		alTruthy(alGet(opts, "lean")) ||
+		alTruthy(alGet(opts, "expand-macros")) ||
+		alTruthy(alGet(opts, "emit-air")) ||
+		alTruthy(alGet(opts, "emit-air-l")) ||
+		alTruthy(alGet(opts, "render")) ||
+		alTruthy(alGet(opts, "fmt")))
 }
 
 // Check whether assembly can chain into another mode or an AOT compile.
 func xacHasActionAfterAssemble(opts XacOpts) bool {
-	return alOr(
-		xacNonCompileModeP(opts),
-		func() any {
-			return alOr(alGet(opts, "file"), func() any { return alGet(opts, "manifest") })
-		},
-	)
+	return (alTruthy(xacNonCompileModeP(opts)) ||
+		alTruthy(alGet(opts, "file")) ||
+		alTruthy(alGet(opts, "manifest")))
 }
 
 // Reject incompatible source inputs before dispatch, stream reads, or other side effects.

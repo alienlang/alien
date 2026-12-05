@@ -14,10 +14,8 @@
 ;;; Disjoint xar-* helper namespace + exported (xa-cli-main) returning 0 on ok / 1 on error.
 ;;;
 ;;; Top-level driver.  The renderer body lives in the `tools/render/xa_render_*.aln` shards,
-;;; which the Makefile concatenates with this file (last, so every macro is already defined)
-;;; into the gitignored `build/xa_render_all.aln` compiled to `build/alien-render`:
-;;;   core -> py_js_ts_rust_expr -> py_js_ts_rust_forms -> compact -> go -> erl -> cpp
-;;;   -> selftest -> this file.
+;;; which the Makefile concatenates in `RENDER_MODULES` order, with this driver last,
+;;; into the gitignored `build/xa_render_all.aln` compiled to `build/alien-render`.
 
 ;;; ============================================================================
 ;;; Section 10: CLI Argument Parsing & Exported Entrypoint (xa-cli-main)
@@ -183,8 +181,8 @@
            (xar-err (cat "invalid --st-case index: " sidx))
            (let ((idx (int sidx)))
              (cond
-               ((or (fx< idx 1) (fx> idx 45))
-                (xar-err (cat "invalid --st-case index (expected 1..45): " sidx)))
+               ((or (fx< idx 1) (fx> idx 48))
+                (xar-err (cat "invalid --st-case index (expected 1..48): " sidx)))
                ((xar-st-run-one idx (nth 2 args)) 0)
                (t 1))))))
       (t

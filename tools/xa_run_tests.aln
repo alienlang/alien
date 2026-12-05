@@ -1044,7 +1044,7 @@
         "src/xa_air_rt_x64_tmpl_core.aln" "src/xa_air_rt_x64_tmpl_num.aln" "src/xa_air_rt_x64_tmpl_data.aln"
         "src/xa_air_rt_x64_tmpl_sys.aln" "src/xa_air_rt_x64_tmpl_sb.aln" "src/xa_air_rt_x64_tmpl_par.aln"
         "src/xa_air_rt_x64_tmpl_pal.aln"
-        "src/xa_air_opt.aln" "src/xa_air_ra.aln" "src/xa_be_x64.aln" "src/xa_be_a64.aln" "src/xa_be_wasm.aln"
+        "src/xa_air_opt.aln" "src/xa_air_opt_airh.aln" "src/xa_air_opt_airl_a.aln" "src/xa_air_opt_airl_b.aln" "src/xa_air_opt_selftest.aln" "src/xa_air_ra.aln" "src/xa_air_ra_live.aln" "src/xa_air_ra_alloc.aln" "src/xa_air_ra_emit.aln" "src/xa_be_x64.aln" "src/xa_be_a64.aln" "src/xa_be_wasm.aln" "src/xa_be_wasm_isel.aln"
         "src/xa_comp_mac.aln" "src/xa_comp_traits.aln" "src/xa_comp_types.aln" "src/xa_comp_o2.aln" "src/xa_comp_caps.aln"
         "src/xa_comp_mod.aln"
         "src/xa_acr_driver.aln" "src/xa_acr_x64_switch.aln" "src/xa_acr_a64_switch.aln"
@@ -1765,13 +1765,15 @@
                         "tests/exp_sql_test.aln" "tests/exp_sql_dos_time.aln"
                         "tests/exp_toml_test.aln" "tests/exp_toml_dos_time.aln"
                         "tests/exp_toml_mem_test.aln"
+                        "tests/exp_cbor_scale_test.aln"
                         "tests/exp_graph_test.aln" "tests/exp_diff_test.aln" "tests/exp_diff_scale_test.aln" "tests/exp_datetime_test.aln" "tests/exp_datetime_cron_time.aln" "tests/exp_markdown_test.aln" "tests/exp_markdown_redos_test.aln" "tests/exp_semver_test.aln" "tests/exp_http1_test.aln" "tests/exp_csv_test.aln" "tests/exp_csv_scale_test.aln" "tests/exp_template_test.aln" "tests/exp_template_bomb_time.aln" "tests/exp_glob_test.aln" "tests/exp_glob_redos_test.aln" "tests/exp_cbor_test.aln" "tests/exp_cbor_bomb_time.aln" "tests/exp_xml_test.aln" "tests/exp_xml_scale_test.aln" "tests/exp_cidr_test.aln" "tests/exp_cidr_scale_test.aln"
                         "tests/exp_jsonpath_test.aln" "tests/exp_jsonpath_dos_time.aln" "tests/exp_yaml_test.aln" "tests/exp_yaml_bomb_time.aln"
                         "tests/exp_uri_test.aln" "tests/exp_uri_scale_test.aln"
                         "tests/exp_protobuf_test.aln" "tests/exp_protobuf_bomb_time.aln"
                         "tests/exp_dns_test.aln" "tests/exp_dns_scale_test.aln"
                         "tests/exp_graphql_test.aln" "tests/exp_graphql_dos_time.aln"
-                        "tests/exp_asn1_test.aln" "tests/exp_asn1_scale_test.aln")))
+                        "tests/exp_asn1_test.aln" "tests/exp_asn1_scale_test.aln"
+                        "tests/exp_sketch_test.aln" "tests/exp_sketch_scale_test.aln")))
     (append src-fs
       (append tool-fs
         (append tool-shard-fs
@@ -1926,6 +1928,8 @@
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "graphql")) env-s wd nil)
       (xrt-cmd-job "exp-asn1-test" ""
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "asn1")) env-s wd nil)
+      (xrt-cmd-job "exp-sketch-test" ""
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "sketch")) env-s wd nil)
       (xrt-cmd-job "alien-run --self-test" "" (list "build/alien-run" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-air-eval --self-test" "" (list "build/alien-air-eval" "--self-test") env-s wd nil)
       (xrt-cmd-job "tooling-harness-check" ""

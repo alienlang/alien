@@ -1,0 +1,365 @@
+;;; lib/exp/db/btree.aln -- Pure persistent ordered index (AVL tree) for AlienDB range scans
+;;; 100% pure (--caps none --strict-types). Orders (DbVal, pk) pairs with deterministic PK
+;;; tie-breaking, supporting O(log N) persistent insert/delete and O(log N + K) asc/desc range scans.
+
+(module exp.db.btree
+  (export
+    OrdKey make-ordkey ordkey-p ordkey-val ordkey-pk
+    OrdTree OrdEmpty OrdNode
+    ord-empty ord-size ord-height ord-insert ord-delete ord-contains
+    ord-range ord-range-desc ord-eq-pks ord-to-list
+    IntOrdTree IntOrdEmpty IntOrdNode
+    iord-empty iord-size iord-insert iord-delete iord-top-desc iord-range-desc)
+
+  (import exp.db.types :as dbt)
+
+  ;; Composite ordered index key pairing a column value with its primary key tie-breaker.
+  (struct OrdKey
+    (val dbt/DbVal)
+    (pk i64))
+
+  ;; Persistent height-balanced binary search tree storing unique OrdKey entries.
+  (data OrdTree
+    (OrdEmpty)
+    (OrdNode (h i64) (sz i64) (k OrdKey) (left OrdTree) (right OrdTree)))
+
+  ;; Construct an empty ordered index tree.
+  (def ord-empty () -> OrdTree
+    (OrdEmpty))
+
+  ;; Return the height of tree tr (0 for empty).
+  (def ord-height ((tr OrdTree)) -> i64
+    (match tr
+      (OrdEmpty 0)
+      ((OrdNode h _ _ _ _) h)))
+
+  ;; Return the total number of entries in tree tr in O(1).
+  (def ord-size ((tr OrdTree)) -> i64
+    (match tr
+      (OrdEmpty 0)
+      ((OrdNode _ sz _ _ _) sz)))
+
+  ;; Compare two OrdKey records by DbVal first, then ascending primary key.
+  (def- cmp-ordkey ((a OrdKey) (b OrdKey)) -> i64
+    (let ((vc (dbt/dbval-compare (ordkey-val a) (ordkey-val b))))
+      (if (not (fx= vc 0))
+        vc
+        (let ((pa (ordkey-pk a))
+              (pb (ordkey-pk b)))
+          (cond ((fx< pa pb) -1) ((fx> pa pb) 1) (t 0))))))
+
+  ;; Smart node constructor computing height and subtree size from children.
+  (def- mk-node ((k OrdKey) (l OrdTree) (r OrdTree)) -> OrdTree
+    (let ((hl (ord-height l))
+          (hr (ord-height r)))
+      (OrdNode (fx+ 1 (if (fx> hl hr) hl hr))
+               (fx+ 1 (fx+ (ord-size l) (ord-size r)))
+               k l r)))
+
+  ;; Compute AVL balance factor (height(left) - height(right)).
+  (def- bal-factor ((tr OrdTree)) -> i64
+    (match tr
+      (OrdEmpty 0)
+      ((OrdNode _ _ _ l r) (fx- (ord-height l) (ord-height r)))))
+
+  ;; Single right rotation around a left-heavy node.
+  (def- rot-right ((tr OrdTree)) -> OrdTree
+    (match tr
+      ((OrdNode _ _ y (OrdNode _ _ x a b) c)
+       (mk-node x a (mk-node y b c)))
+      (_ tr)))
+
+  ;; Single left rotation around a right-heavy node.
+  (def- rot-left ((tr OrdTree)) -> OrdTree
+    (match tr
+      ((OrdNode _ _ x a (OrdNode _ _ y b c))
+       (mk-node y (mk-node x a b) c))
+      (_ tr)))
+
+  ;; Restore AVL height invariant after an insertion or deletion.
+  (def- rebalance ((k OrdKey) (l OrdTree) (r OrdTree)) -> OrdTree
+    (let ((bf (fx- (ord-height l) (ord-height r))))
+      (cond
+        ((fx> bf 1)
+         (if (fx< (bal-factor l) 0)
+           (rot-right (mk-node k (rot-left l) r))
+           (rot-right (mk-node k l r))))
+        ((fx< bf -1)
+         (if (fx> (bal-factor r) 0)
+           (rot-left (mk-node k l (rot-right r)))
+           (rot-left (mk-node k l r))))
+        (t (mk-node k l r)))))
+
+  ;; Insert (val, pk) into tree tr persistently, ignoring exact duplicates.
+  (def ord-insert ((tr OrdTree) (val dbt/DbVal) (pk i64)) -> OrdTree
+    (let ((target (make-ordkey val pk)))
+      (ord-insert-key tr target)))
+
+  ;; Recursive AVL insertion helper preserving balance on unwind.
+  (def- ord-insert-key ((tr OrdTree) (target OrdKey)) -> OrdTree
+    (match tr
+      (OrdEmpty (OrdNode 1 1 target (OrdEmpty) (OrdEmpty)))
+      ((OrdNode _ _ k l r)
+       (let ((c (cmp-ordkey target k)))
+         (cond
+           ((fx< c 0) (rebalance k (ord-insert-key l target) r))
+           ((fx> c 0) (rebalance k l (ord-insert-key r target)))
+           (t tr))))))
+
+  ;; Extract the leftmost key and the remaining tree from a non-empty subtree.
+  (def- pop-min ((tr OrdTree)) -> (pair OrdKey OrdTree)
+    (match tr
+      ((OrdNode _ _ k OrdEmpty r) (cons k r))
+      ((OrdNode _ _ k l r)
+       (let ((pr (pop-min l)))
+         (cons (car pr) (rebalance k (cdr pr) r))))
+      (OrdEmpty (cons (make-ordkey (dbt/DbNull) 0) (OrdEmpty)))))
+
+  ;; Delete (val, pk) from tree tr persistently if present.
+  (def ord-delete ((tr OrdTree) (val dbt/DbVal) (pk i64)) -> OrdTree
+    (ord-delete-key tr (make-ordkey val pk)))
+
+  ;; Recursive AVL deletion helper preserving balance on unwind.
+  (def- ord-delete-key ((tr OrdTree) (target OrdKey)) -> OrdTree
+    (match tr
+      (OrdEmpty (OrdEmpty))
+      ((OrdNode _ _ k l r)
+       (let ((c (cmp-ordkey target k)))
+         (cond
+           ((fx< c 0) (rebalance k (ord-delete-key l target) r))
+           ((fx> c 0) (rebalance k l (ord-delete-key r target)))
+           (t
+            (match l
+              (OrdEmpty r)
+              (_ (match r
+                   (OrdEmpty l)
+                   (_ (let ((pr (pop-min r)))
+                        (rebalance (car pr) l (cdr pr)))))))))))))
+
+  ;; Return t iff (val, pk) is stored in tree tr.
+  (def ord-contains ((tr OrdTree) (val dbt/DbVal) (pk i64)) -> bool
+    (ord-contains-key tr (make-ordkey val pk)))
+
+  ;; Tail-recursive membership search in tree tr.
+  (def- ord-contains-key ((tr OrdTree) (target OrdKey)) -> bool
+    (match tr
+      (OrdEmpty nil)
+      ((OrdNode _ _ k l r)
+       (let ((c (cmp-ordkey target k)))
+         (cond
+           ((fx< c 0) (ord-contains-key l target))
+           ((fx> c 0) (ord-contains-key r target))
+           (t t))))))
+
+  ;; Collect primary keys with lo <= val <= hi in ascending (val, pk) order, bounded by limit (< 0 = all).
+  (def- range-asc-loop ((tr OrdTree) (lo dbt/DbVal) (hi dbt/DbVal) (rem i64) (acc (list i64)))
+      -> (pair i64 (list i64))
+    (if (fx= rem 0)
+      (cons 0 acc)
+      (match tr
+        (OrdEmpty (cons rem acc))
+        ((OrdNode _ _ k l r)
+         (let* ((v (ordkey-val k))
+                (clo (dbt/dbval-compare v lo))
+                (chi (dbt/dbval-compare v hi))
+                (st1 (if (fx>= clo 0)
+                       (range-asc-loop l lo hi rem acc)
+                       (cons rem acc)))
+                (rem1 (car st1))
+                (acc1 (cdr st1)))
+           (if (fx= rem1 0)
+             st1
+             (let* ((in-rng (and (fx>= clo 0) (fx<= chi 0)))
+                    (rem2 (if in-rng (if (fx> rem1 0) (fx- rem1 1) rem1) rem1))
+                    (acc2 (if in-rng (cons (ordkey-pk k) acc1) acc1)))
+               (if (and (not (fx= rem2 0)) (fx<= chi 0))
+                 (range-asc-loop r lo hi rem2 acc2)
+                 (cons rem2 acc2)))))))))
+
+  ;; Return primary keys in [lo, hi] in ascending (val, pk) order (limit < 0 returns all).
+  (def ord-range ((tr OrdTree) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64)) -> (list i64)
+    (reverse (cdr (range-asc-loop tr lo hi limit nil))))
+
+  ;; Collect primary keys with lo <= val <= hi in descending val (ascending pk tie-break) order.
+  (def- range-desc-loop ((tr OrdTree) (lo dbt/DbVal) (hi dbt/DbVal) (rem i64) (acc (list i64)))
+      -> (pair i64 (list i64))
+    (if (fx= rem 0)
+      (cons 0 acc)
+      (match tr
+        (OrdEmpty (cons rem acc))
+        ((OrdNode _ _ k l r)
+         (let* ((v (ordkey-val k))
+                (clo (dbt/dbval-compare v lo))
+                (chi (dbt/dbval-compare v hi))
+                (st1 (if (fx<= chi 0)
+                       (range-desc-loop r lo hi rem acc)
+                       (cons rem acc)))
+                (rem1 (car st1))
+                (acc1 (cdr st1)))
+           (if (fx= rem1 0)
+             st1
+             (let* ((in-rng (and (fx>= clo 0) (fx<= chi 0)))
+                    (rem2 (if in-rng (if (fx> rem1 0) (fx- rem1 1) rem1) rem1))
+                    (acc2 (if in-rng (cons (ordkey-pk k) acc1) acc1)))
+               (if (and (not (fx= rem2 0)) (fx>= clo 0))
+                 (range-desc-loop l lo hi rem2 acc2)
+                 (cons rem2 acc2)))))))))
+
+  ;; Return primary keys in [lo, hi] in descending (val, pk) order (limit < 0 returns all).
+  (def ord-range-desc ((tr OrdTree) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64)) -> (list i64)
+    (reverse (cdr (range-desc-loop tr lo hi limit nil))))
+
+  ;; Return all primary keys whose indexed value equals val in ascending PK order.
+  (def ord-eq-pks ((tr OrdTree) (val dbt/DbVal)) -> (list i64)
+    (ord-range tr val val -1))
+
+  ;; Materialize all OrdKey entries in ascending order.
+  (def- to-list-acc ((tr OrdTree) (acc (list OrdKey))) -> (list OrdKey)
+    (match tr
+      (OrdEmpty acc)
+      ((OrdNode _ _ k l r)
+       (to-list-acc l (cons k (to-list-acc r acc))))))
+
+  ;; Return all OrdKey entries in sorted ascending order.
+  (def ord-to-list ((tr OrdTree)) -> (list OrdKey)
+    (to-list-acc tr nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Specialized Unboxed Integer Persistent AVL Tree (Zero DbVal/OrdKey Boxing)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unboxed persistent AVL tree keyed directly by (key:i64, pk:i64) for integer indexes & TAO timestamps.
+  (data IntOrdTree
+    (IntOrdEmpty)
+    (IntOrdNode (h i64) (sz i64) (key i64) (pk i64) (left IntOrdTree) (right IntOrdTree)))
+
+  ;; Construct an empty unboxed integer ordered index.
+  (def iord-empty () -> IntOrdTree (IntOrdEmpty))
+
+  ;; Return height of unboxed integer tree tr.
+  (def- iord-h ((tr IntOrdTree)) -> i64
+    (match tr (IntOrdEmpty 0) ((IntOrdNode h _ _ _ _ _) h)))
+
+  ;; Return exact O(1) entry count of unboxed integer tree tr.
+  (def iord-size ((tr IntOrdTree)) -> i64
+    (match tr (IntOrdEmpty 0) ((IntOrdNode _ sz _ _ _ _) sz)))
+
+  ;; Construct a balanced IntOrdNode with computed height and subtree size.
+  (def- imk ((k i64) (pk i64) (l IntOrdTree) (r IntOrdTree)) -> IntOrdTree
+    (let ((hl (iord-h l))
+          (hr (iord-h r)))
+      (IntOrdNode (fx+ 1 (if (fx> hl hr) hl hr))
+                  (fx+ 1 (fx+ (iord-size l) (iord-size r)))
+                  k pk l r)))
+
+  ;; Compute balance factor of IntOrdTree.
+  (def- ibf ((tr IntOrdTree)) -> i64
+    (match tr (IntOrdEmpty 0) ((IntOrdNode _ _ _ _ l r) (fx- (iord-h l) (iord-h r)))))
+
+  ;; Right rotation for IntOrdTree.
+  (def- irot-r ((tr IntOrdTree)) -> IntOrdTree
+    (match tr
+      ((IntOrdNode _ _ yk yp (IntOrdNode _ _ xk xp a b) c) (imk xk xp a (imk yk yp b c)))
+      (_ tr)))
+
+  ;; Left rotation for IntOrdTree.
+  (def- irot-l ((tr IntOrdTree)) -> IntOrdTree
+    (match tr
+      ((IntOrdNode _ _ xk xp a (IntOrdNode _ _ yk yp b c)) (imk yk yp (imk xk xp a b) c))
+      (_ tr)))
+
+  ;; Restore AVL balance on IntOrdTree.
+  (def- irebal ((k i64) (pk i64) (l IntOrdTree) (r IntOrdTree)) -> IntOrdTree
+    (let ((bf (fx- (iord-h l) (iord-h r))))
+      (cond
+        ((fx> bf 1)
+         (if (fx< (ibf l) 0) (irot-r (imk k pk (irot-l l) r)) (irot-r (imk k pk l r))))
+        ((fx< bf -1)
+         (if (fx> (ibf r) 0) (irot-l (imk k pk l (irot-r r))) (irot-l (imk k pk l r))))
+        (t (imk k pk l r)))))
+
+  ;; Insert unboxed (key, pk) into IntOrdTree persistently.
+  (def iord-insert ((tr IntOrdTree) (k i64) (pk i64)) -> IntOrdTree
+    (match tr
+      (IntOrdEmpty (IntOrdNode 1 1 k pk (IntOrdEmpty) (IntOrdEmpty)))
+      ((IntOrdNode _ _ nk np l r)
+       (cond
+         ((or (fx< k nk) (and (fx= k nk) (fx< pk np)))
+          (irebal nk np (iord-insert l k pk) r))
+         ((or (fx> k nk) (and (fx= k nk) (fx> pk np)))
+          (irebal nk np l (iord-insert r k pk)))
+         (t tr)))))
+
+  ;; Extract minimum (key, pk) node from non-empty IntOrdTree.
+  (def- ipop-min ((tr IntOrdTree)) -> (tuple i64 i64 IntOrdTree)
+    (match tr
+      ((IntOrdNode _ _ k pk IntOrdEmpty r) (vec k pk r))
+      ((IntOrdNode _ _ k pk l r)
+       (let ((res (ipop-min l)))
+         (vec (vec-ref res 0) (vec-ref res 1) (irebal k pk (vec-ref res 2) r))))
+      (IntOrdEmpty (vec 0 0 (IntOrdEmpty)))))
+
+  ;; Delete unboxed (key, pk) from IntOrdTree persistently.
+  (def iord-delete ((tr IntOrdTree) (k i64) (pk i64)) -> IntOrdTree
+    (match tr
+      (IntOrdEmpty (IntOrdEmpty))
+      ((IntOrdNode _ _ nk np l r)
+       (cond
+         ((or (fx< k nk) (and (fx= k nk) (fx< pk np)))
+          (irebal nk np (iord-delete l k pk) r))
+         ((or (fx> k nk) (and (fx= k nk) (fx> pk np)))
+          (irebal nk np l (iord-delete r k pk)))
+         (t
+          (match l
+            (IntOrdEmpty r)
+            (_ (match r
+                 (IntOrdEmpty l)
+                 (_ (let ((m (ipop-min r)))
+                      (irebal (vec-ref m 0) (vec-ref m 1) l (vec-ref m 2))))))))))))
+
+  ;; Collect top-K PKs in descending (key, pk) order without key comparisons or cons-pair churn.
+  (def- iord-top-desc-walk ((tr IntOrdTree) (rem i64) (acc (list i64))) -> (list i64)
+    (if (fx<= rem 0)
+      acc
+      (match tr
+        (IntOrdEmpty acc)
+        ((IntOrdNode _ _ _ pk l r)
+         (let* ((rsz (iord-size r)))
+           (if (fx>= rsz rem)
+             (iord-top-desc-walk r rem acc)
+             (let* ((acc1 (iord-top-desc-walk r rsz acc))
+                    (rem1 (fx- rem rsz))
+                    (acc2 (cons pk acc1))
+                    (rem2 (fx- rem1 1)))
+               (if (fx<= rem2 0)
+                 acc2
+                 (iord-top-desc-walk l rem2 acc2)))))))))
+
+  ;; Return up to limit PKs in descending (key, pk) order in O(log N + limit) with zero intermediate pair allocations.
+  (def iord-top-desc ((tr IntOrdTree) (limit i64)) -> (list i64)
+    (reverse (iord-top-desc-walk tr limit nil)))
+
+  ;; Walk descending [lo, hi] range on IntOrdTree using unboxed fixnum comparisons.
+  (def- iord-range-desc-walk ((tr IntOrdTree) (lo i64) (hi i64) (rem i64) (acc (list i64)))
+      -> (pair i64 (list i64))
+    (if (fx<= rem 0)
+      (cons 0 acc)
+      (match tr
+        (IntOrdEmpty (cons rem acc))
+        ((IntOrdNode _ _ k pk l r)
+         (let* ((st1 (if (fx<= k hi) (iord-range-desc-walk r lo hi rem acc) (cons rem acc)))
+                (rem1 (car st1))
+                (acc1 (cdr st1)))
+           (if (fx<= rem1 0)
+             st1
+             (let* ((in-r (and (fx>= k lo) (fx<= k hi)))
+                    (rem2 (if in-r (fx- rem1 1) rem1))
+                    (acc2 (if in-r (cons pk acc1) acc1)))
+               (if (and (fx> rem2 0) (fx>= k lo))
+                 (iord-range-desc-walk l lo hi rem2 acc2)
+                 (cons rem2 acc2)))))))))
+
+  ;; Return up to limit PKs with lo <= key <= hi in descending (key, pk) order.
+  (def iord-range-desc ((tr IntOrdTree) (lo i64) (hi i64) (limit i64)) -> (list i64)
+    (reverse (cdr (iord-range-desc-walk tr lo hi limit nil))))
+)

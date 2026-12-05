@@ -132,7 +132,7 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch.
 func xaAirRtKwStr(x any) any {

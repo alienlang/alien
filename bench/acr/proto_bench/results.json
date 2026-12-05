@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "base_revision": "199b4b14",
-  "host": "devvm53963.knd0.facebook.com",
+  "host": "linux-x86_64",
   "architecture": "x86_64",
-  "kernel": "6.16.1-0_fbk5_0_g0e127f210adc",
+  "kernel": "6.16.1",
   "cpu": "AMD EPYC-Genoa Processor",
   "logical_cpus": 192,
   "acr_workers": 4,
@@ -14,7 +14,7 @@
     "bench_raft.aln": "c3c39e7b68fb430dafb7e9f78b8fb0de68731bd1fb4e8c160acb73cb9bc34abb",
     "bench_scale.aln": "55d3082d2c65df50cdbdb07f946ad7d9eeb8b9fd24bee14d8bfaf4a84b0926e4",
     "bench_tls_https.aln": "828eb60c881e94a35d4689e0052adb0281d3d436a22d7dd13d49b13f549333a3",
-    "run_proto_bench.sh": "e77a5437f1af791b65ec18c024ad5cd9d3f4d27533d389a85b360a83253c58ae"
+    "run_proto_bench.sh": "003bfcde88c580c6e335e90db299570cacdee789afc7b9b85309e6cecbbdd906"
   },
   "results": [
     {
