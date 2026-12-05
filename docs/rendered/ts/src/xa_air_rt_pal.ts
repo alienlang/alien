@@ -96,6 +96,7 @@ export function xaAirRtPalData(): unknown {
     [sym("data"), "rt_perm_chunk_head", "raw", 0n],
     [sym("data"), "rt_lib_lifecycle_lock", "raw", 0n],
     [sym("data"), "rt_lib_init_state", "raw", 0n],
+    [sym("data"), "rt_lib_err_active", "raw", 0n],
     [sym("data"), "rt_lib_init_owner", "raw", 0n],
     [sym("data"), "rt_lib_tc_count", "raw", 0n],
     [sym("data"), "rt_lib_tc_key", "raw", 0n],
@@ -3705,6 +3706,29 @@ export function xaAirRtPalFfiRoutines(): unknown {
     ],
     [
       sym("routine"),
+      "rt_lib_err_active_add",
+      [[sym("delta"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
+      [
+        sym("impl"),
+        [sym("static"), [sym("ret")]],
+        [
+          sym("portable"),
+          [
+            sym("xadd"),
+            sym("i64"),
+            [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_err_active"]],
+            0n,
+            sym("delta")
+          ],
+          [sym("ret")]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_ffi_set_last_err",
       [[sym("msg_ptr"), sym("i64")], [sym("msg_len"), sym("i64")]],
       sym("->"),
@@ -3738,7 +3762,32 @@ export function xaAirRtPalFfiRoutines(): unknown {
           0n,
           [sym("trunc"), sym("i8"), 0n]
         ],
-        [sym("tc-store"), sym("ffi-last-err"), 1n]
+        [
+          sym("if"),
+          [sym("=="), [sym("tc-load"), sym("ffi-last-err")], 0n],
+          [
+            sym("progn"),
+            [sym("tc-store"), sym("ffi-last-err"), 1n],
+            [sym("call-void"), "rt_lib_err_active_add", 1n]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_ffi_clear_last_err",
+      null,
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("!="), [sym("tc-load"), sym("ffi-last-err")], 0n],
+        [
+          sym("progn"),
+          [sym("tc-store"), sym("ffi-last-err"), 0n],
+          [sym("call-void"), "rt_lib_err_active_add", -1n]
+        ]
       ]
     ],
     [
@@ -4581,6 +4630,15 @@ export function xaAirRtPalLibRoutines(): unknown {
       null,
       [sym("attrs"), sym("noguard"), sym("no-tc")],
       [sym("if"), [sym("=="), sym("tc"), 0n], [sym("ret")]],
+      [
+        sym("if"),
+        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70048n]], 0n], 0n],
+        [
+          sym("progn"),
+          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70048n]], 0n, 0n],
+          [sym("call-void"), "rt_lib_err_active_add", -1n]
+        ]
+      ],
       [
         sym("let"),
         [

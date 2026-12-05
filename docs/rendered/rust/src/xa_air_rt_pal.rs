@@ -62,6 +62,7 @@ pub fn xa_air_rt_pal_data() -> Val {
         vec![sym("data"), "rt_perm_chunk_head", "raw", 0],
         vec![sym("data"), "rt_lib_lifecycle_lock", "raw", 0],
         vec![sym("data"), "rt_lib_init_state", "raw", 0],
+        vec![sym("data"), "rt_lib_err_active", "raw", 0],
         vec![sym("data"), "rt_lib_init_owner", "raw", 0],
         vec![sym("data"), "rt_lib_tc_count", "raw", 0],
         vec![sym("data"), "rt_lib_tc_key", "raw", 0],
@@ -3925,6 +3926,29 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_lib_err_active_add",
+            vec![vec![sym("delta"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
+            vec![
+                sym("impl"),
+                vec![sym("static"), vec![sym("ret")]],
+                vec![
+                    sym("portable"),
+                    vec![
+                        sym("xadd"),
+                        sym("i64"),
+                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_lib_err_active"]],
+                        0,
+                        sym("delta")
+                    ],
+                    vec![sym("ret")]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_ffi_set_last_err",
             vec![vec![sym("msg_ptr"), sym("i64")], vec![sym("msg_len"), sym("i64")]],
             sym("->"),
@@ -3963,7 +3987,32 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                     0,
                     vec![sym("trunc"), sym("i8"), 0]
                 ],
-                vec![sym("tc-store"), sym("ffi-last-err"), 1]
+                vec![
+                    sym("if"),
+                    vec![sym("=="), vec![sym("tc-load"), sym("ffi-last-err")], 0],
+                    vec![
+                        sym("progn"),
+                        vec![sym("tc-store"), sym("ffi-last-err"), 1],
+                        vec![sym("call-void"), "rt_lib_err_active_add", 1]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_ffi_clear_last_err",
+            None,
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("tc-load"), sym("ffi-last-err")], 0],
+                vec![
+                    sym("progn"),
+                    vec![sym("tc-store"), sym("ffi-last-err"), 0],
+                    vec![sym("call-void"), "rt_lib_err_active_add", -1]
+                ]
             ]
         ],
         vec![
@@ -4855,6 +4904,19 @@ pub fn xa_air_rt_pal_lib_routines() -> Val {
             None,
             vec![sym("attrs"), sym("noguard"), sym("no-tc")],
             vec![sym("if"), vec![sym("=="), sym("tc"), 0], vec![sym("ret")]],
+            vec![
+                sym("if"),
+                vec![
+                    sym("!="),
+                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 70048]], 0],
+                    0
+                ],
+                vec![
+                    sym("progn"),
+                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 70048]], 0, 0],
+                    vec![sym("call-void"), "rt_lib_err_active_add", -1]
+                ]
+            ],
             vec![
                 sym("let"),
                 vec![
