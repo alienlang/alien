@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 902 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 903 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -15898,14 +15898,36 @@ export function xaAirH2lGenCmpInfo(op: unknown): unknown {
 }
 
 /**
- * Emit the fixnum fast-path overflow-checked arithmetic op (`l.add/sub/mul.ovf`) branching to the slow
- * path on signed overflow.
+ * True when a generic `h.mul` fast path by fixnum constant `c` must untag its variable operand `w-op` first. The
+ * tagged word times the untagged `c` is tag-correct only for a proven fixnum, and a fact-trusted operand (`trusted`:
+ * no tag check was emitted, as for a typed call result or a closed-world `def-` parameter) carries no proof that
+ * alien-ir-verify can see, so its product would be raw (R1) whenever it stays live across a GC call.
  */
-export function xaAirH2lEmitGenArithBody(ovfOp: unknown, isMul: unknown, waOp: unknown, wbOp: unknown, aConst: unknown, bConst: unknown, oblk: unknown, sblk: unknown, src: unknown, st: unknown): unknown {
-  const lr = ((!al_truthy(isMul)) ? [waOp, wbOp, st] : ((!(aConst === null)) ? [[sym("imm-i"), tail(aConst)], wbOp, st] : ((!(bConst === null)) ? [waOp, [sym("imm-i"), tail(bConst)], st] : (() => {
+export function xaAirH2lMulUntagP(wOp: unknown, c: unknown, trusted: unknown): unknown {
+  return (
+    al_truthy(trusted)
+      ? (al_eq(head(wOp), sym("var")) && al_bool((!(al_mod(c, 8n) === 0n))))
+      : null
+  );
+}
+
+/**
+ * Emit the fixnum fast-path overflow-checked arithmetic op (`l.add/sub/mul.ovf`) branching to the slow
+ * path on signed overflow. A constant multiplier against a fact-trusted operand (xa-air-h2l-mul-untag-p) multiplies
+ * `(w >> 3)` by the tagged constant `8c` like the variable-multiplier path: the same product and overflow flag for
+ * every fixnum `w`, with the low 3 bits zero whatever `w` holds, so the result is a fixnum word by construction.
+ */
+export function xaAirH2lEmitGenArithBody(ovfOp: unknown, isMul: unknown, waOp: unknown, wbOp: unknown, aConst: unknown, bConst: unknown, trusted: unknown, oblk: unknown, sblk: unknown, src: unknown, st: unknown): unknown {
+  const lr = ((!al_truthy(isMul)) ? [waOp, wbOp, st] : (((!(aConst === null)) && al_truthy(xaAirH2lMulUntagP(wbOp, tail(aConst), trusted))) ? (() => {
+    const sr = xaAirH2lEmitFresh("i64", "l.sar", [wbOp, [sym("imm-i"), 3n]], st);
+    return [[sym("imm-i"), (tail(aConst) * 8n)], [sym("var"), head(sr)], tail(sr)];
+  })() : ((!(aConst === null)) ? [[sym("imm-i"), tail(aConst)], wbOp, st] : (((!(bConst === null)) && al_truthy(xaAirH2lMulUntagP(waOp, tail(bConst), trusted))) ? (() => {
+    const sr = xaAirH2lEmitFresh("i64", "l.sar", [waOp, [sym("imm-i"), 3n]], st);
+    return [[sym("var"), head(sr)], [sym("imm-i"), (tail(bConst) * 8n)], tail(sr)];
+  })() : ((!(bConst === null)) ? [waOp, [sym("imm-i"), tail(bConst)], st] : (() => {
     const sr = xaAirH2lEmitFresh("i64", "l.sar", [waOp, [sym("imm-i"), 3n]], st);
     return [[sym("var"), head(sr)], wbOp, tail(sr)];
-  })())));
+  })())))));
   const lhs = nth(0n, lr);
   const rhs = nth(1n, lr);
   const st1 = nth(2n, lr);
@@ -15950,7 +15972,7 @@ export function xaAirH2lEmitGenArith(info: unknown, aOp: unknown, bOp: unknown, 
         return xaAirH2lOpenBlk(fblk, null, null, s0);
       })()
   );
-  const bdr = xaAirH2lEmitGenArithBody(ovfOp, isMul, waOp, wbOp, aConst, bConst, oblk, sblk, src, st2);
+  const bdr = xaAirH2lEmitGenArithBody(ovfOp, isMul, waOp, wbOp, aConst, bConst, al_bool((okV === null)), oblk, sblk, src, st2);
   const rw = head(bdr);
   const st5 = tail(bdr);
   const st6 = xaAirH2lOpenBlk(oblk, null, null, st5);

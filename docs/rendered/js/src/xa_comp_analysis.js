@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 2465 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 2473 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -29150,15 +29150,184 @@ function xaGtypOpenUvP(d) {
 }
 
 /**
+ * Initial `(subst . next-uid)` state for one generic-checker run, seeding `subst` with `st0` under `" ?st0"` so
+ * unifier guards (`xa-gtyp-eff-opaque-p`) can resolve nominal struct/ADT field types without extra threading.
+ */
+function xaGtypInitDyn(st0, wlim, w) {
+  return cons(((st0 === null) ? null : xaAvlPut(" ?st0", st0, null)), ((wlim === null) ? 1n : w));
+}
+
+/**
+ * True when string atom `s` is a known scalar or bare container name carrying no hidden effect parameter or
+ * function type (`"fn"` and `"__het__"` are excluded, and unknown atoms fail closed).
+ */
+function xaGtypEffOpaqueAtomOkP(s) {
+  return al_or(
+    xaStrIn(s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice", "pid"),
+    () => al_or(
+      xaStrIn(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec"),
+      () => xaStrIn(s, "vec", "list", "pvec", "map", "pair", "tuple", "future", "__err__")
+    )
+  );
+}
+
+/** Builtin generic container constructors whose type arguments alone determine effect opacity. */
+function xaGtypEffOpaqueBuiltinGP(nm) {
+  return xaStrIn(nm, "vec", "list", "pvec", "map", "pair", "tuple", "pid", "future");
+}
+
+/** True when a nominal type's formal parameter list `tps` declares any effect parameter (leading `!`). */
+function xaGtypTparamsHasEffP(tps) {
+  if ((tps === null)) {
+    return null;
+  } else if ((stringp(head(tps)) && (al_len(head(tps)) > 0n) && al_equal(al_at(head(tps), 0n), 33n))) {
+    return true;
+  } else {
+    return xaGtypTparamsHasEffP(tail(tps));
+  }
+}
+
+/**
+ * Maps every non-effect formal type parameter in `tps` to the effect-free scalar `"i64"` so expanding a generic
+ * nominal type's body checks only concrete types introduced by its declaration (its actual type arguments are
+ * checked directly on the worklist).
+ */
+function xaGtypEffOpaqueTmap(tps, acc) {
+  if ((tps === null)) {
+    return acc;
+  } else {
+    return xaGtypEffOpaqueTmap(tail(tps), xaAvlPut(head(tps), "i64", acc));
+  }
+}
+
+/**
+ * Resolves nominal struct/ADT `nm` through `st0`'s `" ?typmeta:"` table for `xa-gtyp-eff-opaque-p`, skipping
+ * already-visited names (`seen`) to terminate on recursive declarations, failing closed on missing metadata,
+ * effect-parameterized headers, or unapplied generics, and returning `(opaque . (rem . seen))`.
+ */
+function xaGtypEffOpaqueNomExpand(nm, targs, hasArgs, rem, st0, seen) {
+  if (al_truthy(xaSbHasP(nm, seen))) {
+    return cons(null, cons(rem, seen));
+  } else {
+    const tm = ((st0 === null) ? null : xaSbGetVal((" ?typmeta:" + nm), st0));
+    if ((tm === null)) {
+      return cons(true, null);
+    } else if (((hasArgs === null) && (nth(0n, tm) > 0n))) {
+      return cons(true, null);
+    } else if (al_truthy(xaGtypTparamsHasEffP(nth(1n, tm)))) {
+      return cons(true, null);
+    } else if ((al_truthy(hasArgs) && (xaListLen(targs) < nth(0n, tm)))) {
+      return cons(true, null);
+    } else {
+      const tmap = (al_truthy(hasArgs) ? xaGtypEffOpaqueTmap(nth(1n, tm), null) : null);
+      const rawts = (al_truthy(nth(3n, tm)) ? xaDataVarsRawTypes(nth(2n, tm), null) : nth(2n, tm));
+      const ftys = xaGtypRawList(rawts, tmap, st0, null);
+      const seen1 = xaSbPut(nm, true, seen);
+      return cons(null, cons(xaRevPrepend(ftys, rem), seen1));
+    }
+  }
+}
+
+/**
+ * Explicit-stack structural test whether a type term may carry an effect that runtime guards cannot see: a
+ * function type (bare `"fn"` or `("fn" ...)`), an effect argument (`(Router !io)` and `(Router !pure)` share one
+ * runtime layout), a type/unification variable, or a nominal `struct`/`data` type whose declared fields/payloads
+ * transitively reach one (resolved via `st0` with cycle detection `seen`). Walks type-AST constructors explicitly
+ * (never raw cons tails) and fails closed on unknown forms or budget exhaustion, so closed-union checking stays
+ * member-order-independent and blocks monomorphic struct/ADT wrappers holding effect-parameterized values.
+ */
+function xaGtypEffOpaqueP(stk, subst, st0, seen, n) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const t0 = xaGtypDeref(head(stk), subst);
+    const rem = tail(stk);
+    if ((n > (4n * xaGtypSizeLim()))) {
+      return true;
+    } else if ((t0 === null)) {
+      return xaGtypEffOpaqueP(rem, subst, st0, seen, (n + 1n));
+    } else if (stringp(t0)) {
+      if (al_truthy(xaGtypEffOpaqueAtomOkP(t0))) {
+        return xaGtypEffOpaqueP(rem, subst, st0, seen, (n + 1n));
+      } else if (al_truthy(xaTypIsStructP(t0))) {
+        const er = xaGtypEffOpaqueNomExpand(al_sub(t0, 7n, al_len(t0)), null, null, rem, st0, seen);
+        if (al_truthy(head(er))) {
+          return true;
+        } else {
+          return xaGtypEffOpaqueP(head(tail(er)), subst, st0, tail(tail(er)), (n + 1n));
+        }
+      } else {
+        return true;
+      }
+    } else if ((pairp(t0) === null)) {
+      return true;
+    } else if (al_truthy(xaStrIn(head(t0), "eff", "tp", "uv", "fn", "poly"))) {
+      return true;
+    } else if ((al_equal(head(t0), "g") || al_equal(head(t0), "m"))) {
+      const nm = nth(1n, t0);
+      const targs = nth(2n, t0);
+      const lits = xaNthSafe(3n, t0);
+      const s1 = xaRevPrepend(targs, (pairp(lits) ? xaRevPrepend(lits, rem) : rem));
+      if (al_truthy(xaGtypEffOpaqueBuiltinGP(nm))) {
+        return xaGtypEffOpaqueP(s1, subst, st0, seen, (n + 1n));
+      } else {
+        const er = xaGtypEffOpaqueNomExpand(nm, targs, true, s1, st0, seen);
+        if (al_truthy(head(er))) {
+          return true;
+        } else {
+          return xaGtypEffOpaqueP(head(tail(er)), subst, st0, tail(tail(er)), (n + 1n));
+        }
+      }
+    } else if (al_equal(head(t0), "h")) {
+      const lits = xaNthSafe(2n, t0);
+      if (pairp(lits)) {
+        return xaGtypEffOpaqueP(xaRevPrepend(lits, rem), subst, st0, seen, (n + 1n));
+      } else {
+        return true;
+      }
+    } else if ((al_equal(head(t0), "or") || al_equal(head(t0), "values"))) {
+      return xaGtypEffOpaqueP(xaRevPrepend(nth(1n, t0), rem), subst, st0, seen, (n + 1n));
+    } else if (al_equal(head(t0), "?")) {
+      return xaGtypEffOpaqueP(cons(nth(1n, t0), rem), subst, st0, seen, (n + 1n));
+    } else if (al_equal(head(t0), "u")) {
+      return xaGtypEffOpaqueP(cons(nth(1n, t0), cons(nth(2n, t0), rem)), subst, st0, seen, (n + 1n));
+    } else if (al_equal(head(t0), "vn")) {
+      return xaGtypEffOpaqueP(cons(nth(2n, t0), rem), subst, st0, seen, (n + 1n));
+    } else {
+      return true;
+    }
+  }
+}
+
+/**
+ * Gradual `any` (the unifier's `nil`) or an earlier `__err__` against a closed union in a container argument: `any`
+ * is consistent with every type, a union included, exactly as `(pair sym i64)` meets `(pair sym any)`, unless the
+ * union holds an effect-opaque member (`xa-gtyp-eff-opaque-p`), which keeps the closed-union guard.
+ */
+function xaGtypGradualUnionOkP(da, db, subst) {
+  const st0 = xaSbGetVal(" ?st0", subst);
+  if ((((da === null) || al_equal(da, "__err__")) && al_truthy(xaGtypOrP(db)))) {
+    return al_bool((xaGtypEffOpaqueP([db], subst, st0, null, 0n) === null));
+  } else if ((((db === null) || al_equal(db, "__err__")) && al_truthy(xaGtypOrP(da)))) {
+    return al_bool((xaGtypEffOpaqueP([da], subst, st0, null, 0n) === null));
+  } else {
+    return null;
+  }
+}
+
+/**
  * Invariance guard for a container's type argument: a closed union may only meet an identical union
  * there, because `(map (or i64 str) V)` and `(map i64 V)` must stay distinct types. An open type variable
  * is the exception: `(get m 1)` instantiates `(map K V)`, and binding `K` to the union itself keeps both
- * sides identical, so union-keyed containers reach every generic builtin and user generic.
+ * sides identical, so union-keyed containers reach every generic builtin and user generic. Gradual `any`
+ * meets an effect-free union in either direction (`xa-gtyp-gradual-union-ok-p`).
  */
 function xaGtypInvArgOkP(a, b, subst) {
   const da = xaGtypDeref(a, subst);
   const db = xaGtypDeref(b, subst);
   if ((al_truthy(xaGtypOpenUvP(da)) || al_truthy(xaGtypOpenUvP(db)))) {
+    return true;
+  } else if (al_truthy(xaGtypGradualUnionOkP(da, db, subst))) {
     return true;
   } else if ((al_truthy(xaGtypOrP(da)) && al_truthy(xaGtypOrP(db)))) {
     return xaGtypOrSetEqP(nth(1n, da), nth(1n, db));
@@ -29175,12 +29344,15 @@ function xaGtypInvArgOkP(a, b, subst) {
  * Element-position guard for the immutable containers `(list T)` and `(vec T)`: a narrower actual element
  * may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), and an open type
  * variable binds to an actual union element (`(list-head-or xs d)`), while a wider actual union into a
- * narrower expected element stays rejected.
+ * narrower expected element stays rejected. An effect-free union element also flows into gradual `any`
+ * (`(list (or i64 str))` into `(list any)`, `xa-gtyp-gradual-union-ok-p`).
  */
 function xaGtypCovArgOkP(a, b, subst) {
   const da = xaGtypDeref(a, subst);
   const db = xaGtypDeref(b, subst);
-  if ((al_truthy(xaGtypOrP(da)) && al_truthy(xaGtypOrP(db)))) {
+  if (al_truthy(xaGtypGradualUnionOkP(da, db, subst))) {
+    return true;
+  } else if ((al_truthy(xaGtypOrP(da)) && al_truthy(xaGtypOrP(db)))) {
     return xaGtypOrSubsetP(nth(1n, da), nth(1n, db));
   } else if ((al_truthy(xaGtypOrP(da)) && (xaGtypOpenUvP(db) === null))) {
     return null;
@@ -36068,7 +36240,7 @@ function xaGtypProbeBody(fn, funs, ft2, st0, msets, grtbl, tmap, wlim, w) {
   const ptypes = xaGtypRawList(rawps, ptmap, st0, null);
   const env0 = xaGtypEnvBindParams(nth(2n, frec), ptypes, cons(null, null));
   const state = xaGtypMakeState(fn, funs, ft2, st0, msets.get(fn), grtbl, true, sktmap, wlim);
-  const er = xaGtypEval(xaTypLastExpr(body), env0, null, state, cons(null, ((wlim === null) ? 1n : w)));
+  const er = xaGtypEval(xaTypLastExpr(body), env0, null, state, xaGtypInitDyn(st0, wlim, w));
   return cons(xaGtypResolveEval(head(er), head(tail(er)), null), ((wlim === null) ? w : tail(tail(er))));
 }
 
@@ -37842,7 +38014,7 @@ function xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, selfs, grtbl, wl
 function xaGtypInferOne(fn, params, body, ptypes, sktmap, funs, ft2, st0, mset, grtbl, wlim, w) {
   const env0 = xaGtypEnvBindParams(params, ptypes, cons(null, null));
   const state = xaGtypMakeState(fn, funs, ft2, st0, mset, grtbl, true, sktmap, wlim);
-  const er = xaGtypEval(xaTypLastExpr(body), env0, null, state, cons(null, ((wlim === null) ? 1n : w)));
+  const er = xaGtypEval(xaTypLastExpr(body), env0, null, state, xaGtypInitDyn(st0, wlim, w));
   const w1 = ((wlim === null) ? w : tail(tail(er)));
   const inf0 = xaGtypResolveEval(head(er), head(tail(er)), null);
   const inf = ((pairp(inf0) &&
@@ -38039,7 +38211,7 @@ function xaGtypChkDefuns(names, funs, ft2, st0, hasGen, msets, grtbl, wlim, w) {
       const mset = msets.get(fn);
       const env0 = xaGtypEnvBindParams(params, ptypes, cons(null, null));
       const state = xaGtypMakeState(fn, funs, ft2, st0, mset, grtbl, null, sktmap, wlim);
-      const dyn = xaGtypChkLoop(xaGtypChkPushSeq(body, env0, ret, null), state, cons(null, ((wlim === null) ? 1n : w)));
+      const dyn = xaGtypChkLoop(xaGtypChkPushSeq(body, env0, ret, null), state, xaGtypInitDyn(st0, wlim, w));
       return xaGtypChkDefuns(tail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, ((wlim === null) ? w : tail(dyn)));
     }
   }
@@ -38086,7 +38258,7 @@ function xaGtypCheckModLim(names, funs, tops, ft2, st0, msets, wlim) {
     return true;
   } else {
     const tmset = xaTypScanMsetLoop(tops, null);
-    const _dyn = xaGtypChkLoop(xaGtypChkPushSeq(tops, cons(null, null), null, null), xaGtypMakeState("<top>", funs, ft2, st0_2, tmset, gr3, null, null, wlim), cons(null, ((wlim === null) ? 1n : w3)));
+    const _dyn = xaGtypChkLoop(xaGtypChkPushSeq(tops, cons(null, null), null, null), xaGtypMakeState("<top>", funs, ft2, st0_2, tmset, gr3, null, null, wlim), xaGtypInitDyn(st0_2, wlim, w3));
     return true;
   }
 }

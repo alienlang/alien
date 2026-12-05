@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 902 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 903 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -19406,14 +19406,30 @@ func xaAirH2lGenCmpInfo(op any) any {
 	}
 }
 
+// True when a generic `h.mul` fast path by fixnum constant `c` must untag its variable operand `w-op` first. The
+// tagged word times the untagged `c` is tag-correct only for a proven fixnum, and a fact-trusted operand (`trusted`:
+// no tag check was emitted, as for a typed call result or a closed-world `def-` parameter) carries no proof that
+// alien-ir-verify can see, so its product would be raw (R1) whenever it stays live across a GC call.
+func xaAirH2lMulUntagP(wOp any, c any, trusted any) any {
+	return alAnd(trusted, func() any { return (alEq(alHead(wOp), alSym("var")) && (!(alMod(c, 8) == 0))) })
+}
+
 // Emit the fixnum fast-path overflow-checked arithmetic op (`l.add/sub/mul.ovf`) branching to the slow
-// path on signed overflow.
-func xaAirH2lEmitGenArithBody(ovfOp any, isMul any, waOp any, wbOp any, aConst any, bConst any, oblk any, sblk any, src any, st any) any {
+// path on signed overflow. A constant multiplier against a fact-trusted operand (xa-air-h2l-mul-untag-p) multiplies
+// `(w >> 3)` by the tagged constant `8c` like the variable-multiplier path: the same product and overflow flag for
+// every fixnum `w`, with the low 3 bits zero whatever `w` holds, so the result is a fixnum word by construction.
+func xaAirH2lEmitGenArithBody(ovfOp any, isMul any, waOp any, wbOp any, aConst any, bConst any, trusted any, oblk any, sblk any, src any, st any) any {
 	lr := func() any {
 		if (!alTruthy(isMul)) {
 			return []any{waOp, wbOp, st}
+		} else if ((!(aConst == nil)) && alTruthy(xaAirH2lMulUntagP(wbOp, alTail(aConst), trusted))) {
+			sr := xaAirH2lEmitFresh("i64", "l.sar", []any{wbOp, []any{alSym("imm-i"), 3}}, st)
+			return []any{[]any{alSym("imm-i"), (alTail(aConst) * 8)}, []any{alSym("var"), alHead(sr)}, alTail(sr)}
 		} else if (!(aConst == nil)) {
 			return []any{[]any{alSym("imm-i"), alTail(aConst)}, wbOp, st}
+		} else if ((!(bConst == nil)) && alTruthy(xaAirH2lMulUntagP(waOp, alTail(bConst), trusted))) {
+			sr := xaAirH2lEmitFresh("i64", "l.sar", []any{waOp, []any{alSym("imm-i"), 3}}, st)
+			return []any{[]any{alSym("var"), alHead(sr)}, []any{alSym("imm-i"), (alTail(bConst) * 8)}, alTail(sr)}
 		} else if (!(bConst == nil)) {
 			return []any{waOp, []any{alSym("imm-i"), alTail(bConst)}, st}
 		} else {
@@ -19469,7 +19485,19 @@ func xaAirH2lEmitGenArith(info any, aOp any, bOp any, dst any, aFix any, bFix an
 			return xaAirH2lOpenBlk(fblk, nil, nil, s0)
 		}
 	}()
-	bdr := xaAirH2lEmitGenArithBody(ovfOp, isMul, waOp, wbOp, aConst, bConst, oblk, sblk, src, st2)
+	bdr := xaAirH2lEmitGenArithBody(
+		ovfOp,
+		isMul,
+		waOp,
+		wbOp,
+		aConst,
+		bConst,
+		(okV == nil),
+		oblk,
+		sblk,
+		src,
+		st2,
+	)
 	rw := alHead(bdr)
 	st5 := alTail(bdr)
 	st6 := xaAirH2lOpenBlk(oblk, nil, nil, st5)
