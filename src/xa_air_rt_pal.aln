@@ -302,11 +302,13 @@
         (portable
           (ret (sys mprotect addr sz prot)))))
 
-    ;; Memory-use hint for [addr, addr + sz): madvise on Linux, 0 on Apple (no transparent huge pages to request).
+    ;; Memory-use hint for [addr, addr + sz): madvise on Linux, 0 on Apple and Windows (no transparent huge pages to
+    ;; request). Those PAL targets must answer here: their (sys madvise ...) would lower back into this routine.
     (routine "rt_pal_madvise" ((addr i64) (sz i64) (advice i64)) -> (i64)
       (attrs noguard)
       (impl
         (apple (ret 0))
+        (windows (ret 0))
         (portable (ret (sys madvise addr sz advice)))))
 
     ;; Map sz bytes of file descriptor fd read-only (MAP_PRIVATE); returns address or -PAL_E*.
