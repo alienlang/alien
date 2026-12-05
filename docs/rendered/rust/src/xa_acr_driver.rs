@@ -4,6 +4,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Construct a checked P0 optional runtime manifest record bundling trusted forms, signatures,
@@ -166,7 +174,7 @@ pub fn xa_acr_index_expected_sigs(xs: Val, seen: Val) -> Val {
     } else {
         let it = head(xs);
         if (!(pairp(it) &&
-            al_truthy(xa_air_proper_list_p(it)) &&
+            al_truthy(&(xa_air_proper_list_p(it))) &&
             (xa_list_len(it) == 3) &&
             stringp(nth(0, it)))) {
             xa_acr_err("acr-manifest: malformed expected-sigs entry")
@@ -237,13 +245,13 @@ pub fn xa_acr_val_rt_forms(forms: Val, exp_sigs: Val, stock_rt: Val, stock_data:
         xa_acr_ok(vec![reverse(data_rev), reverse(rforms_rev), opt_sigs, opt_lbls, seen_syms, matched_sigs, rt_ptypes])
     } else {
         let f = head(forms);
-        if (!(pairp(f) && al_truthy(xa_air_proper_list_p(f)))) {
+        if (!(pairp(f) && al_truthy(&(xa_air_proper_list_p(f))))) {
             xa_acr_err("acr-manifest: malformed form in rt-forms")
         } else {
             let kw = xa_air_rt_kw_str(head(f));
             if (kw == "data") {
                 let dr = xa_air_parse_data(f);
-                if al_truthy(xa_air_err_p(dr)) {
+                if al_truthy(&(xa_air_err_p(dr))) {
                     xa_acr_err(concat("acr-manifest: invalid data form: ", tail(dr)))
                 } else {
                     let drec = tail(dr);
@@ -282,7 +290,7 @@ pub fn xa_acr_val_rt_forms(forms: Val, exp_sigs: Val, stock_rt: Val, stock_data:
                     let opt_lbls1 = xa_sb_put(nm, vec![nm, None, arity], opt_lbls);
                     let seen1 = xa_sb_put(nm, true, seen_syms);
                     let ar = xa_acr_val_aliases(aliases, arity, stock_rt, stock_data, opt_lbls1, seen1);
-                    if (!al_truthy(xa_acr_ok_p(ar))) {
+                    if (!al_truthy(&(xa_acr_ok_p(ar)))) {
                         ar
                     } else {
                         xa_acr_val_rt_forms(tail(forms), exp_sigs, stock_rt, stock_data, data_rev, cons(f, rforms_rev), xa_sb_put(nm, rets, opt_sigs), head(tail(ar)), tail(tail(ar)), xa_sb_put(nm, true, matched_sigs), xa_sb_put(nm, cons(ptypes, rets), rt_ptypes))
@@ -339,11 +347,11 @@ pub fn xa_acr_val_asm_roots(roots: Val, asm_lbls: Val, stock_rt: Val, stock_data
     } else {
         let it = head(roots);
         if (!(pairp(it) &&
-            al_truthy(xa_air_proper_list_p(it)) &&
+            al_truthy(&(xa_air_proper_list_p(it))) &&
             (xa_list_len(it) == 3) &&
             stringp(nth(0, it)) &&
-            al_truthy(xa_air_proper_list_p(nth(1, it))) &&
-            al_truthy(xa_air_proper_list_p(nth(2, it))))) {
+            al_truthy(&(xa_air_proper_list_p(nth(1, it)))) &&
+            al_truthy(&(xa_air_proper_list_p(nth(2, it)))))) {
             xa_acr_err("acr-manifest: malformed asm-roots entry")
         } else {
             let nm = nth(0, it);
@@ -438,7 +446,7 @@ pub fn xa_acr_val_bridge_map(bmap: Val, rt_ptypes: Val, seen_users: Val) -> Val 
     } else {
         let it = head(bmap);
         if (!(pairp(it) &&
-            al_truthy(xa_air_proper_list_p(it)) &&
+            al_truthy(&(xa_air_proper_list_p(it))) &&
             (xa_list_len(it) == 3) &&
             stringp(nth(0, it)) &&
             stringp(nth(1, it)) &&
@@ -455,7 +463,7 @@ pub fn xa_acr_val_bridge_map(bmap: Val, rt_ptypes: Val, seen_users: Val) -> Val 
                 xa_acr_err(concat("acr-manifest: bridge target is not an optional routine: ", rtgt))
             } else if (!(xa_list_len(head(tail(rhit))) == arity)) {
                 xa_acr_err(concat("acr-manifest: bridge arity mismatch for ", ufn))
-            } else if (!al_truthy(xa_acr_all_val_types_p(head(tail(rhit))))) {
+            } else if (!al_truthy(&(xa_acr_all_val_types_p(head(tail(rhit)))))) {
                 xa_acr_err(concat("acr-manifest: bridge target must take val parameters: ", rtgt))
             } else if (!(tail(tail(rhit)) == vec!["val"])) {
                 xa_acr_err(concat("acr-manifest: bridge target must return (val): ", rtgt))
@@ -470,20 +478,20 @@ pub fn xa_acr_val_bridge_map(bmap: Val, rt_ptypes: Val, seen_users: Val) -> Val 
 // local
 fn xa_acr_validate_manifest_with_stock(man: Val, stock_raw: Val) -> Val {
     if (!(pairp(man) &&
-        al_truthy(xa_air_proper_list_p(man)) &&
+        al_truthy(&(xa_air_proper_list_p(man))) &&
         (xa_list_len(man) == 9) &&
         stringp(xa_acr_man_name(man)))) {
         xa_acr_err("acr-manifest: malformed manifest record")
     } else {
         let esr = xa_acr_index_expected_sigs(xa_acr_man_expected_sigs(man), HashMap::new());
-        if (!al_truthy(xa_acr_ok_p(esr))) {
+        if (!al_truthy(&(xa_acr_ok_p(esr)))) {
             esr
         } else {
             let exp_sigs = tail(esr);
             let stock_rt = xa_sb_put("_start", true, xa_sb_put("xa_bss_base", true, nth(3, stock_raw)));
             let stock_data = xa_acr_stock_data_names_from(nth(0, stock_raw));
             let rtr = xa_acr_val_rt_forms(xa_acr_man_rt_forms(man), exp_sigs, stock_rt, stock_data, None, None, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
-            if (!al_truthy(xa_acr_ok_p(rtr))) {
+            if (!al_truthy(&(xa_acr_ok_p(rtr)))) {
                 rtr
             } else {
                 let rtv = tail(rtr);
@@ -495,29 +503,29 @@ fn xa_acr_validate_manifest_with_stock(man: Val, stock_raw: Val) -> Val {
                 let matched_sigs = nth(5, rtv);
                 let rt_ptypes = nth(6, rtv);
                 let msr = xa_acr_check_all_sigs_matched(map_keys(exp_sigs), matched_sigs);
-                if (!al_truthy(xa_acr_ok_p(msr))) {
+                if (!al_truthy(&(xa_acr_ok_p(msr)))) {
                     msr
                 } else {
                     let asm_norm = xa_norm_insts(xa_acr_man_extra_asm_ir(man));
                     let asr = xa_acr_scan_asm_ir(asm_norm, HashMap::new(), None);
-                    if (!al_truthy(xa_acr_ok_p(asr))) {
+                    if (!al_truthy(&(xa_acr_ok_p(asr)))) {
                         asr
                     } else {
                         let asm_lbls = head(tail(asr));
                         let asm_names = map_keys(asm_lbls);
                         let acr = xa_acr_check_asm_no_stock_coll(asm_names, stock_rt, stock_data);
                         let asj = xa_acr_join_asm_names(asm_names, seen0);
-                        if (!(al_truthy(xa_acr_ok_p(acr)) && al_truthy(xa_acr_ok_p(asj)) && tail(tail(asr)).is_none())) {
-                            if (!al_truthy(xa_acr_ok_p(acr))) {
+                        if (!(al_truthy(&(xa_acr_ok_p(acr))) && al_truthy(&(xa_acr_ok_p(asj))) && tail(tail(asr)).is_none())) {
+                            if (!al_truthy(&(xa_acr_ok_p(acr)))) {
                                 acr
-                            } else if (!al_truthy(xa_acr_ok_p(asj))) {
+                            } else if (!al_truthy(&(xa_acr_ok_p(asj)))) {
                                 asj
                             } else {
                                 xa_acr_err("acr-manifest: quad-label outside data")
                             }
                         } else {
                             let arr = xa_acr_val_asm_roots(xa_acr_man_asm_roots(man), asm_lbls, stock_rt, stock_data, opt_sigs0, opt_lbls0, seen0);
-                            if (!al_truthy(xa_acr_ok_p(arr))) {
+                            if (!al_truthy(&(xa_acr_ok_p(arr)))) {
                                 arr
                             } else {
                                 let arv = tail(arr);
@@ -526,31 +534,31 @@ fn xa_acr_validate_manifest_with_stock(man: Val, stock_raw: Val) -> Val {
                                 let seen1 = tail(asj);
                                 let data_norm = xa_norm_insts(xa_acr_man_extra_data_ir(man));
                                 let dsr = xa_acr_scan_asm_ir(data_norm, HashMap::new(), None);
-                                if (!al_truthy(xa_acr_ok_p(dsr))) {
+                                if (!al_truthy(&(xa_acr_ok_p(dsr)))) {
                                     dsr
                                 } else {
                                     let ir_dlbls = head(tail(dsr));
                                     let ir_relocs = tail(tail(dsr));
                                     let dlr = xa_acr_val_data_labels(xa_acr_man_data_labels(man), ir_dlbls, stock_rt, stock_data, seen1, HashMap::new());
-                                    if (!al_truthy(xa_acr_ok_p(dlr))) {
+                                    if (!al_truthy(&(xa_acr_ok_p(dlr)))) {
                                         dlr
                                     } else {
                                         let seen2 = head(tail(dlr));
                                         let decl_dlbls = tail(tail(dlr));
                                         let udr = xa_acr_check_no_undeclared_data_lbls(map_keys(ir_dlbls), decl_dlbls);
-                                        if (!al_truthy(xa_acr_ok_p(udr))) {
+                                        if (!al_truthy(&(xa_acr_ok_p(udr)))) {
                                             udr
                                         } else {
                                             let rtr2 = xa_acr_val_reloc_targets(xa_acr_man_reloc_targets(man), seen2, HashMap::new());
-                                            if (!al_truthy(xa_acr_ok_p(rtr2))) {
+                                            if (!al_truthy(&(xa_acr_ok_p(rtr2)))) {
                                                 rtr2
                                             } else {
                                                 let irr = xa_acr_check_ir_relocs(ir_relocs, tail(rtr2), seen2);
-                                                if (!al_truthy(xa_acr_ok_p(irr))) {
+                                                if (!al_truthy(&(xa_acr_ok_p(irr)))) {
                                                     irr
                                                 } else {
                                                     let bmr = xa_acr_val_bridge_map(xa_acr_man_bridge_map(man), rt_ptypes, HashMap::new());
-                                                    if (!al_truthy(xa_acr_ok_p(bmr))) {
+                                                    if (!al_truthy(&(xa_acr_ok_p(bmr)))) {
                                                         bmr
                                                     } else {
                                                         xa_acr_ok(vec![opt_data, opt_rforms, opt_sigs, opt_lbls, asm_norm, data_norm, tail(bmr)])
@@ -659,8 +667,8 @@ fn xa_acr_check_asm_insts(is: Val, i: Val, n: Val, table: Val, roots_m: Val, pfx
     } else {
         let ins = xa_air_v_inst_at(is, i);
         let op = xa_air_inst_op(ins);
-        if (al_truthy(xa_air_v_any_call_op_p(op)) &&
-            (!(al_truthy(xa_acr_asm_signature_ok(xa_air_inst_args(ins), xa_acr_param_types(xa_air_inst_dsts(ins), None), table, roots_m))))) {
+        if (al_truthy(&(xa_air_v_any_call_op_p(op))) &&
+            (!(al_truthy(&(xa_acr_asm_signature_ok(xa_air_inst_args(ins), xa_acr_param_types(xa_air_inst_dsts(ins), None), table, roots_m)))))) {
             panic!("{}", concat(pfx, concat(": ASM call signature mismatch: ", xa_air_v_callee_name(xa_air_inst_args(ins)))));
         } else {
             xa_acr_check_asm_insts(is, al_wrap((i + 1)), n, table, roots_m, pfx)
@@ -680,7 +688,7 @@ fn xa_acr_check_asm_blocks(bs: Val, i: Val, n: Val, table: Val, rets: Val, roots
         let op = xa_air_term_op(term);
         xa_acr_check_asm_insts(is, 0, xa_air_v_ninsts(is), table, roots_m, pfx);
         if (((op == "tailcall.rt") || (op == "tailcall") || (op == "tailcall.u")) &&
-            (!(al_truthy(xa_acr_asm_signature_ok(xa_air_term_args(term), rets, table, roots_m))))) {
+            (!(al_truthy(&(xa_acr_asm_signature_ok(xa_air_term_args(term), rets, table, roots_m)))))) {
             panic!("{}", concat(pfx, concat(": ASM tailcall signature mismatch: ", xa_air_v_callee_name(xa_air_term_args(term)))));
         } else {
             xa_acr_check_asm_blocks(bs, al_wrap((i + 1)), n, table, rets, roots_m, pfx)
@@ -783,7 +791,7 @@ fn xa_acr_shake_data_norm(xs: Val, visited: Val, alias_m0: Val, acc: Val) -> Val
             let flbl = nth(1, hit);
             let canon = xa_sb_get_val(flbl, alias_m0);
             let keep = (if canon.is_none() { true } else { xa_sb_has_p(canon, visited) });
-            if al_truthy(keep) {
+            if al_truthy(&(keep)) {
                 let xs1 = tail(xs);
                 let xs2 = tail(xs1);
                 let xs3 = tail(xs2);
@@ -918,7 +926,7 @@ pub fn xa_acr_shake_opt_bundle(opt_rforms: Val, data_norm: Val, asm_refs: Val, u
 // !caps: (!jit !io !try)
 fn xa_acr_compile_bundle(user_forms: Val, man: Val) -> Val {
     let vr = xa_acr_validate_manifest(man);
-    if (!al_truthy(xa_acr_ok_p(vr))) {
+    if (!al_truthy(&(xa_acr_ok_p(vr)))) {
         panic!("{}", tail(vr));
     } else {
         let vv = tail(vr);
@@ -937,13 +945,13 @@ fn xa_acr_compile_bundle(user_forms: Val, man: Val) -> Val {
         let lmod = nth(4, s1);
         let uses_jit_p = nth(5, s1);
         let bclo_refs0 = nth(6, s1);
-        if al_truthy(uses_jit_p) {
+        if al_truthy(&(uses_jit_p)) {
             panic!("{}", "acr-adapter: P0 prototype rejects JIT-host compilation");
         } else {
             let lfuncs0 = xa_air_mod_funcs(lmod);
             let lf_set = xa_acr_lfunc_name_set(lfuncs0, HashMap::new());
             let br = xa_acr_build_bridge_ir(xa_acr_man_bridge_map(man), fn_lbl_map, lf_set, None);
-            if (!al_truthy(xa_acr_ok_p(br))) {
+            if (!al_truthy(&(xa_acr_ok_p(br)))) {
                 panic!("{}", tail(br));
             } else {
                 let bridge_ir = tail(br);
@@ -1261,7 +1269,7 @@ pub fn xa_acr_build_probe() -> Val {
 /// Assert that a negative manifest validation case fails closed with a message containing expected substring.
 pub fn xa_acr_expect_reject(label: Val, man: Val) -> Val {
     let r = xa_acr_validate_manifest(man);
-    if al_truthy(xa_acr_ok_p(r)) {
+    if al_truthy(&(xa_acr_ok_p(r))) {
         panic!("{}", concat("acr-manifest-selftest FAILED (unexpectedly accepted): ", label));
     } else {
         true
@@ -1470,7 +1478,7 @@ fn xa_acr_rt_qos_flat_flag_def_p(f: Val) -> Val {
 fn xa_acr_rt_qos_stamp_body(body: Val, acc: Val, hits: Val) -> Val {
     if body.is_none() {
         cons(hits, reverse(acc))
-    } else if al_truthy(xa_acr_rt_qos_flag_def_p(head(body))) {
+    } else if al_truthy(&(xa_acr_rt_qos_flag_def_p(head(body)))) {
         xa_acr_rt_qos_stamp_body(tail(body), cons(vec![head(head(body)), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), true], acc), (hits + 1))
     } else {
         xa_acr_rt_qos_stamp_body(tail(body), cons(head(body), acc), hits)
@@ -1494,10 +1502,10 @@ fn xa_acr_rt_qos_stamp_loop(forms: Val, acc: Val, hits: Val) -> Val {
         cons(hits, reverse(acc))
     } else {
         let f = head(forms);
-        if al_truthy(xa_acr_rt_qos_module_p(f)) {
+        if al_truthy(&(xa_acr_rt_qos_module_p(f))) {
             let r = xa_acr_rt_qos_stamp_body(tail(tail(f)), None, 0);
             xa_acr_rt_qos_stamp_loop(tail(forms), cons(cons(sym("module"), cons(sym("acr_qos"), tail(r))), acc), (hits + head(r)))
-        } else if al_truthy(xa_acr_rt_qos_flat_flag_def_p(f)) {
+        } else if al_truthy(&(xa_acr_rt_qos_flat_flag_def_p(f))) {
             xa_acr_rt_qos_stamp_loop(tail(forms), cons(vec![head(f), sym("acr_qos/qos-build-flag-p"), None, sym("->"), sym("bool"), true], acc), (hits + 1))
         } else {
             xa_acr_rt_qos_stamp_loop(tail(forms), cons(f, acc), hits)
@@ -1584,9 +1592,9 @@ pub fn xa_acr_selftest_rt_qos() -> Val {
     let res = xa_acr_rt_qos_stamp_loop(forms, None, 0);
     let out = tail(res);
     let qmod = nth(1, out);
-    if (!al_truthy(xa_acr_rt_qos_flag_p(argv))) {
+    if (!al_truthy(&(xa_acr_rt_qos_flag_p(argv)))) {
         panic!("{}", "acr-rt-qos-selftest: flag not detected");
-    } else if al_truthy(xa_acr_rt_qos_flag_p(stripped)) {
+    } else if al_truthy(&(xa_acr_rt_qos_flag_p(stripped))) {
         panic!("{}", "acr-rt-qos-selftest: flag not stripped");
     } else if (!(stripped == vec!["--call", "x", "--strict-types"])) {
         panic!("{}", "acr-rt-qos-selftest: strip reordered argv");

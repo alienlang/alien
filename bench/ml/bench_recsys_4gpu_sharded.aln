@@ -1,6 +1,6 @@
 ;;; bench/ml/bench_recsys_4gpu_sharded.aln
 ;;;
-;;; 4-GPU Meta-Scale Hybrid Parallel Sharded TBE + Data-Parallel Dense DLRM
+;;; 4-GPU Production-Scale Hybrid Parallel Sharded TBE + Data-Parallel Dense DLRM
 ;;; Certification & Benchmark Suite on 4x NVIDIA A100 40GB (real libnccl.so.2 + CUDA Graphs).
 ;;; Use --comm alltoall for compact pooled-embedding exchange, or --comm agrs (the default).
 ;;;
@@ -532,7 +532,7 @@
         (worker-main! rt-bin rank port mode prefix comm n-steps warmup iters))
       (let ((self (car (sys-argv))))
         (print "==============================================================================")
-        (print " Alien-ML 4-GPU Meta-Scale Sharded RecSys DLRM (4x A100 40GB + NCCL + CGraphs)")
+        (print " Alien-ML 4-GPU Production-Scale Sharded RecSys DLRM (4x A100 40GB + NCCL + CGraphs)")
         (print "==============================================================================")
         (cond
           ((equal mode "parity")

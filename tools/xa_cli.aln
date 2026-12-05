@@ -1904,10 +1904,18 @@
     "xa_air_rt_x64_tmpl_par.aln"
     "xa_air_rt_x64_tmpl_pal.aln"
     "xa_air_opt.aln"
+    "xa_air_opt_airh.aln"
+    "xa_air_opt_airl_a.aln"
+    "xa_air_opt_airl_b.aln"
+    "xa_air_opt_selftest.aln"
     "xa_air_ra.aln"
+    "xa_air_ra_live.aln"
+    "xa_air_ra_alloc.aln"
+    "xa_air_ra_emit.aln"
     "xa_be_x64.aln"
     "xa_be_a64.aln"
     "xa_be_wasm.aln"
+    "xa_be_wasm_isel.aln"
     "xa_comp_mac.aln"
     "xa_comp_traits.aln"
     "xa_comp_types.aln"
@@ -6992,7 +7000,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
   (if (not (symbolp sym))
     nil
     (let ((s (xac-unbang-str sym)))
-      (or (equal s "i64") (equal s "int") (equal s "fixnum")
+      (or (equal s "i64") (equal s "int") (equal s "integer") (equal s "fixnum")
+          (equal s "num") (equal s "number")
           (equal s "f64") (equal s "float") (equal s "bool")
           (equal s "boolean") (equal s "str") (equal s "string")
           (equal s "sym") (equal s "symbol") (equal s "slice")
@@ -7376,9 +7385,51 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
        (equal (string-downcase (str (car f))) "impl")
        (pairp (cdr f)) (pairp (car (cdr f)))))
 
-;; Method clauses of an impl declaration (its def forms), or nil for any other form.
+;; Test whether an impl declaration is the Wave-T11 parameterized spelling `(impl ((a Ord)) (Ord (list a)) ...)`,
+;; whose first form is a constraint list (its head is itself a pair) rather than the `(Trait Type)` header.
+(def xac-impl-constrained-p ((f any)) -> bool
+  (and (xac-is-impl-form-p f) (pairp (car (car (cdr f))))))
+
+;; Method clauses of an impl declaration (its def forms), skipping a Wave-T11 leading constraint list, or nil
+;; for any other form.
 (def xac-impl-clauses ((f any)) -> any
-  (if (xac-is-impl-form-p f) (cddr f) nil))
+  (cond
+    ((not (xac-is-impl-form-p f)) nil)
+    ((xac-impl-constrained-p f) (if (pairp (cddr f)) (cdr (cddr f)) nil))
+    (t (cddr f))))
+
+;; Test whether a form introduces a trait default method: the `def` and `defun` heads a `(trait ...)` body may
+;; use. The private `def-` and `defun-local` heads are not among them (`xa-tr-trait-def-head-p` in
+;; `src/xa_comp_traits.aln` is the compiler's own answer), so a trait entry written with one is never scanned
+;; here as a default method the compiler then rejects.
+(def xac-def-clause-p ((m any)) -> bool
+  (and (pairp m) (symbolp (car m))
+       (let ((h (string-downcase (str (car m)))))
+         (or (equal h "def") (equal h "defun")))))
+
+;; Test whether a trait body entry is the Wave-T11 `:super` keyword introducing a supertrait specification.
+(def xac-super-kw-p ((x any)) -> bool
+  (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) ":super")))
+
+;; Test whether a top-level form is a `(trait (Ord a) ...)` declaration, whose Wave-T11 body may carry default
+;; `(def ...)` methods the contract and spec scanners must still see.
+(def xac-is-trait-form-p ((f any)) -> bool
+  (and (pairp f) (symbolp (car f))
+       (equal (string-downcase (str (car f))) "trait")
+       (pairp (cdr f))))
+
+;; Collect the default `(def ...)` methods of a trait body, skipping bare method signatures and every
+;; `:super <spec>` pair.
+(def xac-trait-defs-loop ((ms any) (acc any)) -> any
+  (cond
+    ((not (pairp ms)) (reverse acc))
+    ((xac-super-kw-p (car ms)) (xac-trait-defs-loop (if (pairp (cdr ms)) (cddr ms) nil) acc))
+    ((xac-def-clause-p (car ms)) (xac-trait-defs-loop (cdr ms) (cons (car ms) acc)))
+    (t (xac-trait-defs-loop (cdr ms) acc))))
+
+;; Default method clauses of a trait declaration, or nil for any other form.
+(def xac-trait-clauses ((f any)) -> any
+  (if (xac-is-trait-form-p f) (xac-trait-defs-loop (cddr f) nil) nil))
 
 ;; Count functions with ensures/refinement contracts across top-level and module forms to guard against silent proof skipping.
 (def xac-count-contracts-loop ((forms (list any)) (acc i64) (cur-mod any) (base-tmap xac-StrIntMap) (tmap xac-StrIntMap) (mexps xac-Opts) (mtyps xac-ModTypeMap)) -> i64
@@ -7398,6 +7449,9 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
            (xac-count-contracts-loop rem acc cur-mod base-tmap nt mexps mtyps)))
         ((xac-is-impl-form-p f)
          (let ((sub-cnt (xac-count-contracts-loop (xac-impl-clauses f) 0 cur-mod base-tmap tmap mexps mtyps)))
+           (xac-count-contracts-loop rem (+ acc sub-cnt) cur-mod base-tmap tmap mexps mtyps)))
+        ((xac-is-trait-form-p f)
+         (let ((sub-cnt (xac-count-contracts-loop (xac-trait-clauses f) 0 cur-mod base-tmap tmap mexps mtyps)))
            (xac-count-contracts-loop rem (+ acc sub-cnt) cur-mod base-tmap tmap mexps mtyps)))
         (t
          (xac-count-contracts-loop rem
@@ -7735,6 +7789,9 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
          (xac-count-native-loop rem s-acc (+ l-acc 1) cur-mod base-tmap tmap mexps mtyps))
         ((xac-is-impl-form-p f)
          (let ((sub (xac-count-native-loop (xac-impl-clauses f) 0 0 cur-mod base-tmap tmap mexps mtyps)))
+           (xac-count-native-loop rem (+ s-acc (car sub)) (+ l-acc (cdr sub)) cur-mod base-tmap tmap mexps mtyps)))
+        ((xac-is-trait-form-p f)
+         (let ((sub (xac-count-native-loop (xac-trait-clauses f) 0 0 cur-mod base-tmap tmap mexps mtyps)))
            (xac-count-native-loop rem (+ s-acc (car sub)) (+ l-acc (cdr sub)) cur-mod base-tmap tmap mexps mtyps)))
         (t
          (xac-count-native-loop rem

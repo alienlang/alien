@@ -1170,7 +1170,7 @@ send_wire_file \"done.bin\" 0
 ;; Section 10a: BCE wrap safety at -O1 and -O2.
 (def- sec-10a-r2-bce (ctx pass) (!fs !exec)
   (let* ((src (write-src ctx "r2_bce.aln"
-"(def leak ((v u8-vec) (n int) (i int))
+"(def leak ((v u8-vec) (n i64) (i i64))
   (if (and (fx>= i 0) (fx<= n (u8-vec-len v)) (fx< i (fx- n 1)))
     (u8-vec-ref v i)
     -1))

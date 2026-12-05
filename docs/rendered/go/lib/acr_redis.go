@@ -14,7 +14,6 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
-func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -934,7 +933,7 @@ func validBignumP(s string) bool {
 	if (n == 0) {
 		return nil
 	} else if ((alAt(s, 0) == 45) || (alAt(s, 0) == 43)) {
-		return alAnd((n > 1), func() any { return validBignumLoop(s, 1, n) })
+		return ((n > 1) && alTruthy(validBignumLoop(s, 1, n)))
 	} else {
 		return validBignumLoop(s, 0, n)
 	}
@@ -975,7 +974,7 @@ func validDoubleP(s string) bool {
 		return nil
 	} else if ((p1 < n) && (alAt(s, p1) == 46)) {
 		p2 := skipDigits(s, alWrap((p1 + 1)), n)
-		return alAnd((p2 > alWrap((p1 + 1))), func() any { return validDoubleExp(s, p2, n) })
+		return ((p2 > alWrap((p1 + 1))) && alTruthy(validDoubleExp(s, p2, n)))
 	} else {
 		return validDoubleExp(s, p1, n)
 	}

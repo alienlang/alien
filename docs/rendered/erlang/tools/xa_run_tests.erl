@@ -1609,10 +1609,18 @@ xrt_compiler_modules() ->
         "src/xa_air_rt_x64_tmpl_par.aln",
         "src/xa_air_rt_x64_tmpl_pal.aln",
         "src/xa_air_opt.aln",
+        "src/xa_air_opt_airh.aln",
+        "src/xa_air_opt_airl_a.aln",
+        "src/xa_air_opt_airl_b.aln",
+        "src/xa_air_opt_selftest.aln",
         "src/xa_air_ra.aln",
+        "src/xa_air_ra_live.aln",
+        "src/xa_air_ra_alloc.aln",
+        "src/xa_air_ra_emit.aln",
         "src/xa_be_x64.aln",
         "src/xa_be_a64.aln",
         "src/xa_be_wasm.aln",
+        "src/xa_be_wasm_isel.aln",
         "src/xa_comp_mac.aln",
         "src/xa_comp_traits.aln",
         "src/xa_comp_types.aln",
@@ -2671,6 +2679,7 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_toml_test.aln",
         "tests/exp_toml_dos_time.aln",
         "tests/exp_toml_mem_test.aln",
+        "tests/exp_cbor_scale_test.aln",
         "tests/exp_graph_test.aln",
         "tests/exp_diff_test.aln",
         "tests/exp_diff_scale_test.aln",
@@ -2705,7 +2714,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_graphql_test.aln",
         "tests/exp_graphql_dos_time.aln",
         "tests/exp_asn1_test.aln",
-        "tests/exp_asn1_scale_test.aln"
+        "tests/exp_asn1_scale_test.aln",
+        "tests/exp_sketch_test.aln",
+        "tests/exp_sketch_scale_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3176,6 +3187,14 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
             "exp-asn1-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["asn1"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-sketch-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["sketch"]),
             EnvS,
             Wd,
             nil

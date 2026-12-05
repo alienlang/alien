@@ -5,6 +5,15 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -324,7 +333,7 @@ pub mod acr_h3 {
     fn st_find(ns: Vec<String>, vs: Vec<String>, name: String, value: String, want_value: bool, i: i64) -> i64 {
         if (i >= 99) {
             -1
-        } else if ((al_at(ns, i) == name) && ((!al_truthy(want_value)) || (al_at(vs, i) == value))) {
+        } else if ((al_at(ns, i) == name) && ((!al_truthy(&(want_value))) || (al_at(vs, i) == value))) {
             i
         } else {
             st_find(ns, vs, name, value, want_value, al_wrap((i + 1)))
@@ -620,7 +629,7 @@ pub mod acr_h3 {
         } else if (ft == 1) {
             acr_h3::H3Frame::H3Headers(p)
         } else if (ft == 4) {
-            if al_truthy(settings_valid(p, 0, HashMap::new())) {
+            if al_truthy(&(settings_valid(p, 0, HashMap::new()))) {
                 acr_h3::H3Frame::H3Settings(dec_settings(p, 0, None))
             } else {
                 None
@@ -854,7 +863,7 @@ pub mod acr_h3 {
     fn token_lower(s: String, i: i64) -> bool {
         if (i >= s.len()) {
             (i > 0)
-        } else if al_truthy(tchar_lower(al_at(s, i))) {
+        } else if al_truthy(&(tchar_lower(al_at(s, i)))) {
             token_lower(s, al_wrap((i + 1)))
         } else {
             None
@@ -872,7 +881,7 @@ pub mod acr_h3 {
     fn token_ok(s: String, i: i64) -> bool {
         if (i >= s.len()) {
             (i > 0)
-        } else if al_truthy(tchar(al_at(s, i))) {
+        } else if al_truthy(&(tchar(al_at(s, i)))) {
             token_ok(s, al_wrap((i + 1)))
         } else {
             None
@@ -892,7 +901,7 @@ pub mod acr_h3 {
             true
         } else {
             let c = al_at(s, i);
-            if (al_truthy(alpha_p(c)) || ((c >= 48) && (c <= 57)) || (c == 43) || (c == 45) || (c == 46)) {
+            if (al_truthy(&(alpha_p(c))) || ((c >= 48) && (c <= 57)) || (c == 43) || (c == 45) || (c == 46)) {
                 scheme_tail(s, al_wrap((i + 1)))
             } else {
                 None
@@ -904,7 +913,7 @@ pub mod acr_h3 {
     // local
     fn scheme_ok(s: String) -> bool {
         if (s.len() > 0) {
-            (if al_truthy(alpha_p(al_at(s, 0))) { scheme_tail(s, 1) } else { None })
+            (if al_truthy(&(alpha_p(al_at(s, 0)))) { scheme_tail(s, 1) } else { None })
         } else {
             None
         }
@@ -922,7 +931,7 @@ pub mod acr_h3 {
         (
             (s.len() > 0) &&
             (
-                (!al_truthy(has_ws(s))) &&
+                (!al_truthy(&(has_ws(s)))) &&
                 (
                     (bytes_find_byte(s, 0, 64) < 0) &&
                     (
@@ -937,7 +946,7 @@ pub mod acr_h3 {
     /// True when n is a valid field name: a lowercase token, or ':' followed by one for pseudo-headers.
     // local
     fn name_ok(n: String) -> bool {
-        if al_truthy(pseudo_p(n)) {
+        if al_truthy(&(pseudo_p(n))) {
             if (n.len() > 1) {
                 token_lower((&n[1..n.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0)
             } else {
@@ -959,7 +968,7 @@ pub mod acr_h3 {
     fn value_bytes(s: String, i: i64) -> bool {
         if (i >= s.len()) {
             true
-        } else if al_truthy(value_byte(al_at(s, i))) {
+        } else if al_truthy(&(value_byte(al_at(s, i)))) {
             value_bytes(s, al_wrap((i + 1)))
         } else {
             None
@@ -976,7 +985,7 @@ pub mod acr_h3 {
     /// or leading/trailing SP/HTAB makes the field malformed (RFC 9114 Sections 4.2 and 10.3).
     // local
     fn has_ctl(s: String) -> bool {
-        if (!(al_truthy(value_bytes(s, 0)))) {
+        if (!(al_truthy(&(value_bytes(s, 0))))) {
             true
         } else {
             if (s.len() > 0) {
@@ -996,12 +1005,12 @@ pub mod acr_h3 {
         } else {
             let n = head(head(fs));
             let pseudo = pseudo_p(n);
-            if ((!al_truthy(name_ok(n))) || al_truthy(has_ctl(tail(head(fs))))) {
+            if ((!al_truthy(&(name_ok(n)))) || al_truthy(&(has_ctl(tail(head(fs)))))) {
                 None
-            } else if (al_truthy(pseudo) && al_truthy(seen_regular)) {
+            } else if (al_truthy(&(pseudo)) && al_truthy(&(seen_regular))) {
                 None
             } else {
-                fields_valid(tail(fs), (if al_truthy(seen_regular) { seen_regular } else { (!al_truthy(pseudo)) }))
+                fields_valid(tail(fs), (if al_truthy(&(seen_regular)) { seen_regular } else { (!al_truthy(&(pseudo))) }))
             }
         }
     }
@@ -1036,9 +1045,9 @@ pub mod acr_h3 {
             true
         } else {
             let n = head(head(fs));
-            if al_truthy(conn_specific(n, tail(head(fs)))) {
+            if al_truthy(&(conn_specific(n, tail(head(fs))))) {
                 None
-            } else if al_truthy(pseudo_p(n)) {
+            } else if al_truthy(&(pseudo_p(n))) {
                 if ((member(n, allowed)).is_none() || (!(member(n, seen)).is_none())) {
                     None
                 } else {
@@ -1068,11 +1077,11 @@ pub mod acr_h3 {
         let au = h3_header_get(fs, ":authority");
         let ho = h3_header_get(fs, "host");
         if (hc <= 1) {
-            if al_truthy((if (ac == 0) { true } else { authority_ok(au) })) {
+            if al_truthy(&((if (ac == 0) { true } else { authority_ok(au) }))) {
                 if (hc == 0) {
                     true
                 } else {
-                    if al_truthy(authority_ok(ho)) {
+                    if al_truthy(&(authority_ok(ho))) {
                         ((ac == 0) || (lower_loop(au, 0, None) == lower_loop(ho, 0, None)))
                     } else {
                         None
@@ -1093,7 +1102,7 @@ pub mod acr_h3 {
         (
             (p.len() > 0) &&
             (
-                (!al_truthy(has_ws(p))) &&
+                (!al_truthy(&(has_ws(p)))) &&
                 (
                     (!((sl == "http") || (sl == "https"))) ||
                     ((al_at(p, 0) == 47) || ((m == "OPTIONS") && (p == "*")))
@@ -1109,17 +1118,17 @@ pub mod acr_h3 {
         let m = h3_header_get(fs, ":method");
         let sc = h3_header_get(fs, ":scheme");
         let p = h3_header_get(fs, ":path");
-        if al_truthy(fields_valid(fs, None)) {
-            if al_truthy(fields_allowed(fs, vec![":method", ":scheme", ":authority", ":path"], None)) {
-                if al_truthy(token_ok(m, 0)) {
-                    if al_truthy(host_authority_ok(fs)) {
+        if al_truthy(&(fields_valid(fs, None))) {
+            if al_truthy(&(fields_allowed(fs, vec![":method", ":scheme", ":authority", ":path"], None))) {
+                if al_truthy(&(token_ok(m, 0))) {
+                    if al_truthy(&(host_authority_ok(fs))) {
                         if (m == "CONNECT") {
                             (
                                 (count_field(fs, ":scheme", 0) == 0) &&
                                 ((count_field(fs, ":path", 0) == 0) && (count_field(fs, ":authority", 0) == 1))
                             )
                         } else {
-                            (if al_truthy(scheme_ok(sc)) { path_ok(m, sc, p) } else { None })
+                            (if al_truthy(&(scheme_ok(sc))) { path_ok(m, sc, p) } else { None })
                         }
                     } else {
                         None
@@ -1138,8 +1147,8 @@ pub mod acr_h3 {
     /// True for a well-formed response header section: valid names and exactly one :status pseudo-header.
     // local
     fn response_fields_ok(fs: Vec<(String, String)>) -> bool {
-        if al_truthy(fields_valid(fs, None)) {
-            if al_truthy(fields_allowed(fs, vec![":status"], None)) {
+        if al_truthy(&(fields_valid(fs, None))) {
+            if al_truthy(&(fields_allowed(fs, vec![":status"], None))) {
                 (count_field(fs, ":status", 0) == 1)
             } else {
                 None
@@ -1155,7 +1164,7 @@ pub mod acr_h3 {
     fn trailers_ok(blk: String) -> bool {
         let fs = qpack_decode_field_section(blk);
         if (!fs.is_none()) {
-            (if al_truthy(fields_valid(fs, None)) { fields_allowed(fs, None, None) } else { None })
+            (if al_truthy(&(fields_valid(fs, None))) { fields_allowed(fs, None, None) } else { None })
         } else {
             None
         }
@@ -1167,7 +1176,7 @@ pub mod acr_h3 {
         if fs.is_none() {
             reverse(acc)
         } else {
-            regular_fields(tail(fs), (if al_truthy(pseudo_p(head(head(fs)))) { acc } else { cons(head(fs), acc) }))
+            regular_fields(tail(fs), (if al_truthy(&(pseudo_p(head(head(fs))))) { acc } else { cons(head(fs), acc) }))
         }
     }
 
@@ -1180,14 +1189,14 @@ pub mod acr_h3 {
         } else {
             match head(fs) {
                 acr_h3::H3Frame::H3Data(d) => {
-                    if al_truthy(trailers) {
+                    if al_truthy(&(trailers)) {
                         None
                     } else {
                         data_body(tail(fs), cons(d, acc), None)
                     }
                 }
                 acr_h3::H3Frame::H3Headers(b) => {
-                    if (al_truthy(trailers) || (!al_truthy(trailers_ok(b)))) {
+                    if (al_truthy(&(trailers)) || (!al_truthy(&(trailers_ok(b))))) {
                         None
                     } else {
                         data_body(tail(fs), acc, true)
@@ -1250,8 +1259,8 @@ pub mod acr_h3 {
                         let body = data_body(tail(fs), None, None);
                         if (fields.is_none() ||
                             body.is_none() ||
-                            (!al_truthy(request_fields_ok(fields))) ||
-                            (!(al_truthy(length_ok(fields, body.len(), true))))) {
+                            (!al_truthy(&(request_fields_ok(fields)))) ||
+                            (!(al_truthy(&(length_ok(fields, body.len(), true)))))) {
                             None
                         } else {
                             make_h3request(
@@ -1296,7 +1305,7 @@ pub mod acr_h3 {
             None
         } else {
             let v = parse_dec(h3_header_get(fields, "content-length"), 0, 0);
-            ((v >= 0) && ((!al_truthy(check)) || (v == n)))
+            ((v >= 0) && ((!al_truthy(&(check))) || (v == n)))
         }
     }
 
@@ -1328,7 +1337,7 @@ pub mod acr_h3 {
             match head(fs1) {
                 acr_h3::H3Frame::H3Headers(blk) => {
                     let fields = qpack_decode_field_section(blk);
-                    if (fields.is_none() || (!al_truthy(response_fields_ok(fields)))) {
+                    if (fields.is_none() || (!al_truthy(&(response_fields_ok(fields))))) {
                         None
                     } else {
                         let st = parse_status(h3_header_get(fields, ":status"));
@@ -1357,7 +1366,7 @@ pub mod acr_h3 {
     /// Section 6.4.1); its DATA must be empty and its content-length is not compared with the body.
     // local
     fn no_content(status: i64, head_2: bool) -> bool {
-        (if al_truthy(head_2) { head_2 } else { ((status == 204) || (status == 304)) })
+        (if al_truthy(&(head_2)) { head_2 } else { ((status == 204) || (status == 304)) })
     }
 
     /// Parse a complete response stream (interim 1xx blocks skipped; HEAD, 204 and 304 responses must
@@ -1377,8 +1386,8 @@ pub mod acr_h3 {
                 let status = parse_status(h3_header_get(fields, ":status"));
                 if (body.is_none() ||
                     (status < 0) ||
-                    (al_truthy(no_content(status, head_2)) && (body.len() > 0)) ||
-                    (!(al_truthy(length_ok(fields, body.len(), (!(al_truthy(no_content(status, head_2))))))))) {
+                    (al_truthy(&(no_content(status, head_2))) && (body.len() > 0)) ||
+                    (!(al_truthy(&(length_ok(fields, body.len(), (!(al_truthy(&(no_content(status, head_2))))))))))) {
                     None
                 } else {
                     make_h3response(status, regular_fields(fields, None), body)
@@ -1395,10 +1404,10 @@ pub mod acr_h3 {
             reverse(acc)
         } else {
             let n = head(head(hs));
-            user_headers(tail(hs), if (al_truthy(pseudo_p(n)) ||
+            user_headers(tail(hs), if (al_truthy(&(pseudo_p(n))) ||
                     (n == "content-length") ||
                     (n == "te") ||
-                    al_truthy(conn_specific(n, tail(head(hs))))) {
+                    al_truthy(&(conn_specific(n, tail(head(hs)))))) {
                 acc
             } else {
                 cons(head(hs), acc)
@@ -1417,11 +1426,11 @@ pub mod acr_h3 {
         let fields = append(
             vec![cons(":status", st.to_string())],
             user_headers(lower_headers(h3response_headers(r), None), None),
-            (if al_truthy(bare) { None } else { vec![cons("content-length", body.len().to_string())] })
+            (if al_truthy(&(bare)) { None } else { vec![cons("content-length", body.len().to_string())] })
         );
         h3_encode_frames(cons(
             acr_h3::H3Frame::H3Headers(qpack_encode_field_section(fields)),
-            (if (al_truthy(head_2) || al_truthy(bare)) { None } else { data_frames(body, 0, None) })
+            (if (al_truthy(&(head_2)) || al_truthy(&(bare))) { None } else { data_frames(body, 0, None) })
         ))
     }
 
@@ -1447,7 +1456,7 @@ pub mod acr_h3 {
                     (ft == 13)) {
                     261
                 } else if (ft == 5) {
-                    if al_truthy(from_server) {
+                    if al_truthy(&(from_server)) {
                         264
                     } else {
                         261
@@ -1479,7 +1488,7 @@ pub mod acr_h3 {
                 None
             } else if (al_wrap((total + head(r).len())) > limit) {
                 None
-            } else if al_truthy(tail(r)) {
+            } else if al_truthy(&(tail(r))) {
                 bytes_concat(reverse(cons(head(r), acc)))
             } else {
                 read_to_fin(c, sid, cons(head(r), acc), al_wrap((total + head(r).len())), limit, deadline)
@@ -1515,12 +1524,12 @@ pub mod acr_h3 {
         let t1 = q::quic_vlq_decode(buf, 0);
         let ft = (if t1.is_none() { -1 } else { head(t1) });
         if (ft == 4) {
-            if al_truthy(got) {
+            if al_truthy(&(got)) {
                 261
             } else {
                 265
             }
-        } else if (!al_truthy(got)) {
+        } else if (!al_truthy(&(got))) {
             266
         } else if ((ft == 3) || (ft == 7) || (ft == 13)) {
             262
@@ -1561,46 +1570,46 @@ pub mod acr_h3 {
                 let nx = tail(r);
                 match head(r) {
                     acr_h3::H3Frame::H3Settings(_) => {
-                        if al_truthy(got) {
+                        if al_truthy(&(got)) {
                             make_h3ctlstep(261, 0, -1, None)
                         } else {
                             make_h3ctlstep(1, nx, -1, true)
                         }
                     }
                     acr_h3::H3Frame::H3Goaway(id) => {
-                        if (!al_truthy(got)) {
+                        if (!al_truthy(&(got))) {
                             make_h3ctlstep(266, 0, -1, None)
-                        } else if ((al_truthy(client) && (!((id & 3) == 0))) || ((last >= 0) && (id > last))) {
+                        } else if ((al_truthy(&(client)) && (!((id & 3) == 0))) || ((last >= 0) && (id > last))) {
                             make_h3ctlstep(264, 0, -1, None)
                         } else {
                             make_h3ctlstep(1, nx, id, None)
                         }
                     }
                     acr_h3::H3Frame::H3Unknown(_, _) => {
-                        if al_truthy(got) {
+                        if al_truthy(&(got)) {
                             make_h3ctlstep(1, nx, -1, None)
                         } else {
                             make_h3ctlstep(266, 0, -1, None)
                         }
                     }
                     acr_h3::H3Frame::H3MaxPushId(_) => {
-                        if (!al_truthy(got)) {
+                        if (!al_truthy(&(got))) {
                             make_h3ctlstep(266, 0, -1, None)
-                        } else if al_truthy(client) {
+                        } else if al_truthy(&(client)) {
                             make_h3ctlstep(261, 0, -1, None)
                         } else {
                             make_h3ctlstep(1, nx, -1, None)
                         }
                     }
                     acr_h3::H3Frame::H3CancelPush(_) => {
-                        if al_truthy(got) {
+                        if al_truthy(&(got)) {
                             make_h3ctlstep(1, nx, -1, None)
                         } else {
                             make_h3ctlstep(266, 0, -1, None)
                         }
                     }
                     _ => {
-                        make_h3ctlstep((if al_truthy(got) { 261 } else { 266 }), 0, -1, None)
+                        make_h3ctlstep((if al_truthy(&(got)) { 261 } else { 266 }), 0, -1, None)
                     }
                 }
             }
@@ -1612,7 +1621,7 @@ pub mod acr_h3 {
     fn ctl_check(buf: String, got: bool, client: bool, last: i64) -> i64 {
         let s = control_next(buf, got, client, last);
         if (h3ctlstep_code(s) == 1) {
-            ctl_check((&buf[h3ctlstep_next(s)..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (if al_truthy(got) { got } else { h3ctlstep_settings(s) }), client, (if (h3ctlstep_goaway(s) >= 0) { h3ctlstep_goaway(s) } else { last }))
+            ctl_check((&buf[h3ctlstep_next(s)..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (if al_truthy(&(got)) { got } else { h3ctlstep_settings(s) }), client, (if (h3ctlstep_goaway(s) >= 0) { h3ctlstep_goaway(s) } else { last }))
         } else {
             h3ctlstep_code(s)
         }
@@ -1653,7 +1662,7 @@ pub mod acr_h3 {
     // local
     // !caps: (!io !actors)
     fn critical_closed(c: q::Quicconn) -> Symbol {
-        if al_truthy(conn_open(c)) {
+        if al_truthy(&(conn_open(c))) {
             q::quic_close(c, 260, "critical stream closed");
             sym("error")
         } else {
@@ -1675,12 +1684,12 @@ pub mod acr_h3 {
             if (h3ctlstep_goaway(s) >= 0) {
                 send(owner, acr_h3::H3Ctl::H3GoawaySeen(h3ctlstep_goaway(s)));
             }
-            control_loop(c, sid, (&buf[h3ctlstep_next(s)..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (if al_truthy(got_settings) { got_settings } else { h3ctlstep_settings(s) }), owner, client, (if (h3ctlstep_goaway(s) >= 0) { h3ctlstep_goaway(s) } else { last }))
+            control_loop(c, sid, (&buf[h3ctlstep_next(s)..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (if al_truthy(&(got_settings)) { got_settings } else { h3ctlstep_settings(s) }), owner, client, (if (h3ctlstep_goaway(s) >= 0) { h3ctlstep_goaway(s) } else { last }))
         } else {
             let r = q::quic_stream_recv(c, sid, 30000);
             if r.is_none() {
                 critical_closed(c)
-            } else if al_truthy(tail(r)) {
+            } else if al_truthy(&(tail(r))) {
                 critical_closed(c)
             } else {
                 control_loop(c, sid, concat(buf, head(r)), got_settings, owner, client, last)
@@ -1693,7 +1702,7 @@ pub mod acr_h3 {
     // !caps: (!io !actors)
     fn drain_loop(c: q::Quicconn, sid: i64) -> Symbol {
         let r = q::quic_stream_recv(c, sid, 30000);
-        if (r.is_none() || al_truthy(tail(r))) {
+        if (r.is_none() || al_truthy(&(tail(r)))) {
             sym("done")
         } else {
             drain_loop(c, sid)
@@ -1706,7 +1715,7 @@ pub mod acr_h3 {
     // !caps: (!io !actors)
     fn critical_drain(c: q::Quicconn, sid: i64) -> Symbol {
         let r = q::quic_stream_recv(c, sid, 30000);
-        if (r.is_none() || al_truthy(tail(r))) {
+        if (r.is_none() || al_truthy(&(tail(r)))) {
             critical_closed(c)
         } else {
             critical_drain(c, sid)
@@ -1746,7 +1755,7 @@ pub mod acr_h3 {
             drain_loop(c, sid)
         } else if ty.is_none() {
             let r = q::quic_stream_recv(c, sid, 30000);
-            if (r.is_none() || (al_truthy(tail(r)) && (head(r).len() == 0))) {
+            if (r.is_none() || (al_truthy(&(tail(r))) && (head(r).len() == 0))) {
                 sym("closed")
             } else {
                 uni_stream(c, sid, owner, concat(buf, head(r)), client)
@@ -1859,7 +1868,7 @@ pub mod acr_h3 {
                         q::quic_accept_stream_async(c, ntag, 1000);
                         server_conn(c, handler, ctl_sid, ntag, (if ((sid & 2) == 2) { active } else { map_put(active, p, sid) }), (if ((sid & 2) == 2) { max_bidi } else { (if (sid > max_bidi) { sid } else { max_bidi }) }), claimed)
                     } else {
-                        if (!al_truthy(conn_open(c))) {
+                        if (!al_truthy(&(conn_open(c)))) {
                             sym("closed")
                         } else {
                             let ntag = sys_time_ns();
@@ -1979,7 +1988,7 @@ pub mod acr_h3 {
                 if (false && (tg == tag)) {
                     let ntag = sys_time_ns();
                     q::quic_accept_async(l, ntag, 1000);
-                    if al_truthy(pidp(p)) {
+                    if al_truthy(&(pidp(p))) {
                         let qc = q::make_quicconn(p, None);
                         let cp = spawn(
                             (|| {
@@ -2069,7 +2078,7 @@ pub mod acr_h3 {
         let __xar_msg = recv_timeout(60000); // recv-match
         match __xar_msg {
             None => {
-                if al_truthy(conn_open(c)) {
+                if al_truthy(&(conn_open(c))) {
                     client_ctl(c, tag, goaway, claimed)
                 } else {
                     client_ctl_closed(goaway)
@@ -2081,7 +2090,7 @@ pub mod acr_h3 {
                     let p = head(tail(__xar_m));
                     client_ctl_closed(goaway)
                 } else if (false && (tg == tag)) {
-                    if ((sid < 0) && (!al_truthy(conn_open(c)))) {
+                    if ((sid < 0) && (!al_truthy(&(conn_open(c))))) {
                         client_ctl_closed(goaway)
                     } else if ((sid >= 0) && ((sid & 2) == 0)) {
                         q::quic_close(c, 259, "server-initiated bidirectional stream");
@@ -2181,7 +2190,7 @@ pub mod acr_h3 {
             None
         } else {
             let ctl = q::quic_open_stream(c, None);
-            if ((ctl < 0) || (!(al_truthy(q::quic_stream_send(c, ctl, control_preface(), None))))) {
+            if ((ctl < 0) || (!(al_truthy(&(q::quic_stream_send(c, ctl, control_preface(), None)))))) {
                 q::quic_close(c, 258, "control stream");
                 None
             } else {
@@ -2263,7 +2272,7 @@ pub mod acr_h3 {
                 (if (body.len() > 0) { vec![cons("content-length", body.len().to_string())] } else { None })
             );
             let wire = h3_encode_frames(cons(acr_h3::H3Frame::H3Headers(qpack_encode_field_section(fields)), data_frames(body, 0, None)));
-            if ((sid < 0) || (!(al_truthy(q::quic_stream_send(c, sid, wire, true))))) {
+            if ((sid < 0) || (!(al_truthy(&(q::quic_stream_send(c, sid, wire, true)))))) {
                 None
             } else {
                 let resp = read_to_fin(c, sid, None, 0, 67108864, al_wrap((sys_time_ns() + al_wrap((tmo * 1000000)))));

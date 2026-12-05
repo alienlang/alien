@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 657 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 684 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -102,7 +102,47 @@ export function xaTypJoin2(acc: unknown, val: unknown): unknown {
   }
 }
 
-/** Infers the gradual type of a quoted literal datum (`bool`, fixnum `1`, `f64`, `str`, `sym`, `vec`, `pair`, or `0`). */
+/** Tests whether a mono-pass descriptor is one of the four numeric scalars (`1` is `i64`). */
+export function xaTypNumBaseMonoP(d: unknown): unknown {
+  return (al_equal(d, 1n) || (al_equal(d, "int") || (al_equal(d, "num") || al_equal(d, "f64"))));
+}
+
+/**
+ * Mono-pass result type of a 2-argument `+`/`-`/`*`/`/`: keeps the legacy `f64 x f64 -> f64` and
+ * `otherwise gradual` rules untouched, and adds the exact lattice once an `int` or `num` operand appears
+ * (`i64 x int -> int`, `int x f64 -> num`, `num x anything-numeric -> num`), so an inexact result never
+ * reaches an `i64`, `int` or `f64` slot unchecked.
+ */
+export function xaTypNumResMono(a: unknown, b: unknown): unknown {
+  if ((al_equal(a, "f64") && al_equal(b, "f64"))) {
+    return "f64";
+  } else if (((al_truthy(xaTypNumBaseMonoP(a)) ? xaTypNumBaseMonoP(b) : null) === null)) {
+    return 0n;
+  } else if (((xaStrIn(a, "int", "num") === null) && (xaStrIn(b, "int", "num") === null))) {
+    return 0n;
+  } else if (((al_equal(a, 1n) || al_equal(a, "int")) && (al_equal(b, 1n) || al_equal(b, "int")))) {
+    return "int";
+  } else {
+    return "num";
+  }
+}
+
+/**
+ * Mono descriptor of an integer literal in Pass A, matching the generic checker's `xa-gtyp-int-lit-type`: a
+ * 61-bit fixnum is `i64` (`1`); a BigInt still inside the signed 64-bit range stays gradual (`0`), because raw
+ * `i64` struct fields, `i64-vec` slots and the 64-bit builtins legitimately take one (the `allowbig` codegen
+ * path); anything wider is the exact `int`, whose `"int"` runtime guards AIR lowering now emits.
+ */
+export function xaTypIntLitType(x: unknown): unknown {
+  if (al_truthy(xaFixnumFits(x))) {
+    return 1n;
+  } else if (((x >= -9223372036854775808n) && (x <= 9223372036854775807n))) {
+    return 0n;
+  } else {
+    return "int";
+  }
+}
+
 export function xaTypQuoteType(qv: unknown): unknown {
   if ((qv === null)) {
     return 0n;
@@ -111,11 +151,7 @@ export function xaTypQuoteType(qv: unknown): unknown {
   } else if (f64p(qv)) {
     return "f64";
   } else if (numberp(qv)) {
-    if (al_truthy(xaFixnumFits(qv))) {
-      return 1n;
-    } else {
-      return 0n;
-    }
+    return xaTypIntLitType(qv);
   } else if (stringp(qv)) {
     return "str";
   } else if (symbolp(qv)) {
@@ -142,7 +178,23 @@ export function xaTypF64PushTests(tests: unknown, truth: unknown, stk: unknown):
   }
 }
 
-/** Collects immutable local types proved by unshadowed `f64p` calls along a test path. */
+/**
+ * Names the scalar type a 1-argument numeric predicate proves about its argument, or `nil` for every other
+ * builtin: `f64p` proves `f64`, `integerp` proves the exact `int`, and `fixnump` proves the 61-bit `i64`.
+ */
+export function xaTypScalarPredTarget(name: unknown): unknown {
+  if (al_equal(name, "f64p")) {
+    return "f64";
+  } else if (al_equal(name, "integerp")) {
+    return "int";
+  } else if (al_equal(name, "fixnump")) {
+    return "i64";
+  } else {
+    return null;
+  }
+}
+
+/** Collects `(local . proved-scalar-type)` facts from unshadowed `f64p` / `integerp` / `fixnump` calls along a test path. */
 export function xaTypF64TestVars(stk: unknown, env: unknown, funs: unknown, mset: unknown, acc: unknown): unknown {
   if ((stk === null)) {
     return acc;
@@ -158,8 +210,8 @@ export function xaTypF64TestVars(stk: unknown, env: unknown, funs: unknown, mset
       } else if ((pairp(args) && (tail(args) === null))) {
         const name = xaBiName(hn);
         const isnot = al_equal(name, "not");
-        const isf64 = (al_truthy(truth) ? (al_equal(name, "f64p") && symbolp(head(args))) : null);
-        if ((!(al_truthy(isnot) || al_truthy(isf64)))) {
+        const tgt = ((al_truthy(truth) && symbolp(head(args))) ? xaTypScalarPredTarget(name) : null);
+        if ((!(al_truthy(isnot) || al_truthy(tgt)))) {
           return xaTypF64TestVars(rem, env, funs, mset, acc);
         } else if (((!al_truthy(xaBiAliasP(hn))) &&
           (al_truthy(xaSbHasP(hn, env)) || al_truthy(xaSbHasP(hn, funs))))) {
@@ -168,7 +220,11 @@ export function xaTypF64TestVars(stk: unknown, env: unknown, funs: unknown, mset
           return xaTypF64TestVars(cons(cons(head(args), al_bool((truth === null))), rem), env, funs, mset, acc);
         } else {
           const vn = al_str(head(args));
-          return xaTypF64TestVars(rem, env, funs, mset, ((al_truthy(xaSbHasP(vn, env)) && (xaSbHasP(vn, mset) === null)) ? cons(vn, acc) : acc));
+          return xaTypF64TestVars(rem, env, funs, mset, (
+            (al_truthy(xaSbHasP(vn, env)) && (xaSbHasP(vn, mset) === null))
+              ? cons(cons(vn, tgt), acc)
+              : acc
+          ));
         }
       } else {
         return xaTypF64TestVars(rem, env, funs, mset, acc);
@@ -179,17 +235,64 @@ export function xaTypF64TestVars(stk: unknown, env: unknown, funs: unknown, mset
   }
 }
 
-/** Refines immutable locals and returns nil when a checked type makes the path unreachable. */
+/**
+ * Refined mono descriptor a local of current type `tp` takes once a scalar predicate proving `tgt` holds,
+ * or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
+ * `integerp` accept any numeric or gradual current type, and both keep the narrower side of the lattice.
+ * A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
+ * narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
+ */
+export function xaTypPredRefineOne(tp: unknown, tgt: unknown): unknown {
+  if (al_equal(tgt, "f64")) {
+    if ((al_equal(tp, 1n) ||
+      (stringp(tp) &&
+        (!(al_truthy(xaStrIn(tp, "f64", "opt:f64", "float", "any", "__err__", "num", "opt:num"))))))) {
+      return sym("dead");
+    } else {
+      return "f64";
+    }
+  } else if (al_equal(tgt, "int")) {
+    if (al_equal(tp, 1n)) {
+      return 1n;
+    } else if (((tp === null) || al_equal(tp, 0n))) {
+      return "int";
+    } else if ((stringp(tp) === null)) {
+      return "int";
+    } else if (al_truthy(xaStrIn(tp, "int", "num", "opt:int", "opt:num", "any", "__err__"))) {
+      return "int";
+    } else {
+      return sym("dead");
+    }
+  } else {
+    if (al_equal(tp, 1n)) {
+      return 1n;
+    } else if (((tp === null) || al_equal(tp, 0n))) {
+      return 1n;
+    } else if ((stringp(tp) === null)) {
+      return 1n;
+    } else if (al_truthy(xaStrIn(tp, "int", "num", "opt:int", "opt:num", "any", "__err__"))) {
+      return 1n;
+    } else {
+      return sym("dead");
+    }
+  }
+}
+
+/**
+ * Refines immutable locals through `(local . proved-type)` facts and returns nil when one of them makes the
+ * path unreachable.
+ */
 export function xaTypF64Refine(vars: unknown, env: unknown): unknown {
   if ((vars === null)) {
     return cons(true, env);
   } else {
-    const tp = xaSbGetVal(head(vars), env);
-    if ((al_equal(tp, 1n) ||
-      (stringp(tp) && (!(al_truthy(xaStrIn(tp, "f64", "opt:f64", "float", "any", "__err__"))))))) {
+    const vn = head(head(vars));
+    const tgt = tail(head(vars));
+    const nt = xaTypPredRefineOne(xaSbGetVal(vn, env), tgt);
+    if (al_eq(nt, sym("dead"))) {
       return null;
     } else {
-      return xaTypF64Refine(tail(vars), xaAvlPut(head(vars), "f64", env));
+      return xaTypF64Refine(tail(vars), xaAvlPut(vn, nt, env));
     }
   }
 }
@@ -309,9 +412,12 @@ export function xaGtypF64Refine(vars: unknown, env: unknown, subst: unknown): un
   if ((vars === null)) {
     return cons(true, env);
   } else {
-    const vn = head(vars);
+    const vn = head(head(vars));
+    const tgt = tail(head(vars));
     const tp = xaGtypDeref(xaSbGetVal(vn, head(env)), subst);
-    if ((pairp(tp) && al_equal(head(tp), "?"))) {
+    if ((!(al_equal(tgt, "f64")))) {
+      return xaGtypF64Refine(tail(vars), env, subst);
+    } else if ((pairp(tp) && al_equal(head(tp), "?"))) {
       const in_ = xaGtypDeref(nth(1n, tp), subst);
       if ((pairp(in_) && al_equal(head(in_), "tp"))) {
         return xaGtypF64Refine(tail(vars), env, subst);
@@ -332,7 +438,9 @@ export function xaGtypF64Refine(vars: unknown, env: unknown, subst: unknown): un
       } else {
         return xaGtypF64Refine(tail(vars), env, subst);
       }
-    } else if (((tp === null) || al_equal(tp, 0n) || al_truthy(xaStrIn(tp, "f64", "float", "any", "__err__")))) {
+    } else if (((tp === null) ||
+      al_equal(tp, 0n) ||
+      al_truthy(xaStrIn(tp, "f64", "float", "any", "__err__", "num")))) {
       return xaGtypF64Refine(tail(vars), xaGtypEnvPut(vn, "f64", env), subst);
     } else {
       return null;
@@ -970,6 +1078,57 @@ export function xaTypEvalCall(hn0: unknown, args: unknown, env: unknown, kstk: u
   }
 }
 
+/**
+ * Lowercase numeric-tower name the `(quote <T>)` tag of a typed `let`/`let*` binder declares, or nil for every
+ * other tag. Only `int` and `num` are read here, and only when the module declares no struct or ADT shadowing
+ * that name: they are the two annotations the generic pass reads back wider than a literal initializer's own
+ * `i64` or `f64`, so Pass A must honour them or the two passes disagree about the binding's type.
+ */
+export function xaTypAnnNumName(tag: unknown, state: unknown): unknown {
+  if ((pairp(tag) &&
+    symbolp(head(tag)) &&
+    al_equal(al_str(head(tag)), "quote") &&
+    pairp(tail(tag)) &&
+    (tail(tail(tag)) === null) &&
+    symbolp(nth(1n, tag)) &&
+    (!(nth(1n, tag) === null)))) {
+    const s = stringDowncase(al_str(nth(1n, tag)));
+    if ((!(xaTypStypesRec(s, nth(2n, state)) === null))) {
+      return null;
+    } else if (al_equal(s, "int")) {
+      return "int";
+    } else if ((al_equal(s, "num") || al_equal(s, "number"))) {
+      return "num";
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Widens a typed binder's initializer type to the `int` or `num` the binder declares, leaving every other
+ * inferred type exactly as it was: `(let (((x int) 5)) x)` infers `int`, not the literal's `i64`.
+ */
+export function xaTypAnnWiden(d: unknown, val: unknown): unknown {
+  if (al_equal(d, "int")) {
+    if ((al_equal(val, 1n) || al_equal(val, "int"))) {
+      return "int";
+    } else {
+      return val;
+    }
+  } else if (al_equal(d, "num")) {
+    if ((al_equal(val, 1n) || (stringp(val) && al_truthy(xaStrIn(val, "int", "num", "f64", "float"))))) {
+      return "num";
+    } else {
+      return val;
+    }
+  } else {
+    return val;
+  }
+}
+
 /** Type-inference step for `let`/`let*`, threading inferred initializer types into the body environment. */
 export function xaTypEvalLet(isstar: unknown, args: unknown, env: unknown, kstk: unknown, state: unknown): unknown {
   const bnds = head(args);
@@ -996,7 +1155,7 @@ export function xaTypEval(expr: unknown, env: unknown, kstk: unknown, state: unk
   } else if (f64p(expr)) {
     return xaTypCont("f64", kstk, state);
   } else if (numberp(expr)) {
-    return xaTypCont((al_truthy(xaFixnumFits(expr)) ? 1n : 0n), kstk, state);
+    return xaTypCont(xaTypIntLitType(expr), kstk, state);
   } else if (stringp(expr)) {
     return xaTypCont("str", kstk, state);
   } else if (symbolp(expr)) {
@@ -1032,7 +1191,8 @@ export function xaTypEval(expr: unknown, env: unknown, kstk: unknown, state: unk
         if ((pairp(tail(args)) && pairp(tail(tail(args))) && al_truthy(xaCcCopyTagP(nth(2n, args))))) {
           return xaTypEval(nth(1n, nth(2n, args)), env, kstk, state);
         } else if (pairp(tail(args))) {
-          return xaTypEval(nth(1n, args), env, kstk, state);
+          const d = (pairp(tail(tail(args))) ? xaTypAnnNumName(nth(2n, args), state) : null);
+          return xaTypEval(nth(1n, args), env, ((d === null) ? kstk : cons([14n, d], kstk)), state);
         } else {
           return xaTypCont(0n, kstk, state);
         }
@@ -1221,15 +1381,15 @@ export function xaTypCont(val: unknown, kstk: unknown, state: unknown): unknown 
         return xaTypCont(0n, rem, state);
       }
     } else if (al_equal(kind, 8n)) {
-      return xaTypCont((al_equal(val, 1n) ? 1n : 0n), rem, state);
+      return xaTypCont((al_equal(val, 1n) ? 1n : ((al_equal(val, "int") || al_equal(val, "num")) ? "int" : 0n)), rem, state);
     } else if (al_equal(kind, 9n)) {
-      if (al_equal(val, "f64")) {
-        return xaTypEval(nth(1n, fr), nth(2n, fr), cons([10n], rem), state);
+      if (al_truthy(xaTypNumBaseMonoP(val))) {
+        return xaTypEval(nth(1n, fr), nth(2n, fr), cons([10n, val], rem), state);
       } else {
         return xaTypCont(0n, rem, state);
       }
     } else if (al_equal(kind, 10n)) {
-      return xaTypCont((al_equal(val, "f64") ? "f64" : 0n), rem, state);
+      return xaTypCont(xaTypNumResMono(nth(1n, fr), val), rem, state);
     } else if (al_equal(kind, 12n)) {
       if (al_equal(val, nth(6n, fr))) {
         return xaTypVecChkStep(nth(1n, fr), nth(2n, fr), nth(3n, fr), nth(4n, fr), nth(5n, fr), rem, state);
@@ -1242,6 +1402,8 @@ export function xaTypCont(val: unknown, kstk: unknown, state: unknown): unknown 
       } else {
         return xaTypCont((al_equal(val, nth(2n, fr)) ? nth(1n, fr) : "vec"), rem, state);
       }
+    } else if (al_equal(kind, 14n)) {
+      return xaTypCont(xaTypAnnWiden(nth(1n, fr), val), rem, state);
     } else {
       return xaTypCont(0n, rem, state);
     }
@@ -1608,7 +1770,7 @@ export function xaTypBuiltinArgType(hn: unknown, argc: unknown, idx: unknown): u
         } else if ((al_equal(argc, 1n) && al_equal(hn, "symbol-to-string"))) {
           return "sym";
         } else if ((al_equal(argc, 1n) && al_equal(hn, "number-to-string"))) {
-          return 1n;
+          return "num";
         } else if ((al_equal(argc, 2n) && al_equal(idx, 0n) && al_equal(hn, "send"))) {
           return "pid";
         } else if ((al_equal(argc, 2n) && al_equal(idx, 0n) && al_equal(hn, "has"))) {
@@ -1624,7 +1786,7 @@ export function xaTypBuiltinArgType(hn: unknown, argc: unknown, idx: unknown): u
         if ((al_equal(argc, 1n) && al_equal(hn, "monitor"))) {
           return "pid";
         } else if ((al_equal(argc, 2n) && al_equal(hn, "mod"))) {
-          return 1n;
+          return "int";
         } else if (((al_equal(argc, 1n) && al_truthy(xaStrIn(hn, "map-len", "map-keys"))) ||
           (al_equal(argc, 2n) &&
             (al_equal(hn, "map-merge") ||
@@ -1883,7 +2045,13 @@ export function xaTypNonNumP(ta0: unknown): unknown {
       al_bool((!(al_equal(ta, 0n)))) &&
       (
         al_bool((!(al_equal(ta, 1n)))) &&
-        (al_bool((!(al_equal(ta, "f64")))) && al_bool((!(al_equal(ta, "__err__")))))
+        (
+          al_bool((!(al_equal(ta, "int")))) &&
+          (
+            al_bool((!(al_equal(ta, "num")))) &&
+            (al_bool((!(al_equal(ta, "f64")))) && al_bool((!(al_equal(ta, "__err__")))))
+          )
+        )
       )
     );
   }
@@ -2300,8 +2468,12 @@ export function xaGtypNormBase(t0: unknown): unknown {
   } else if (stringp(t0)) {
     if (al_equal(t0, "any")) {
       return null;
-    } else if ((al_equal(t0, "i64") || al_equal(t0, "int") || al_equal(t0, "fixnum"))) {
+    } else if ((al_equal(t0, "i64") || al_equal(t0, "fixnum"))) {
       return "i64";
+    } else if (al_equal(t0, "int")) {
+      return "int";
+    } else if ((al_equal(t0, "num") || al_equal(t0, "number"))) {
+      return "num";
     } else if (al_equal(t0, "float")) {
       return "f64";
     } else if (al_equal(t0, "boolean")) {
@@ -2333,6 +2505,57 @@ export function xaGtypNormBase(t0: unknown): unknown {
     return xaGtypMkOpt(xaGtypMkOr(xaGtypNormList(tail(tail(t0)), null)));
   } else {
     return null;
+  }
+}
+
+/**
+ * Static type of an integer literal in the generic checker: a 61-bit fixnum is `i64`; a BigInt still inside
+ * the signed 64-bit range stays gradual, because raw `i64` struct fields, `i64-vec` slots and the 64-bit
+ * builtins legitimately take one (the `allowbig` codegen path); anything wider is the exact `int`.
+ */
+export function xaGtypIntLitType(x: unknown): unknown {
+  if (al_truthy(xaFixnumFits(x))) {
+    return "i64";
+  } else if (((x >= -9223372036854775808n) && (x <= 9223372036854775807n))) {
+    return null;
+  } else {
+    return "int";
+  }
+}
+
+/**
+ * Exact-integer and numeric widening lattice shared by unification, container element positions and branch
+ * joins: `i64 <: int <: num` and `f64 <: num` hold one way only, so narrowing (`int -> i64`, `num -> int`,
+ * `num -> f64`) stays statically rejected and only a predicate refinement recovers the narrower type.
+ */
+export function xaGtypNumWidenOkP(t1: unknown, t2: unknown): unknown {
+  if (al_equal(t2, "num")) {
+    return xaStrIn(t1, "i64", "int", "f64", "num");
+  } else if (al_equal(t2, "int")) {
+    return xaStrIn(t1, "i64", "int");
+  } else {
+    return null;
+  }
+}
+
+/** Tests whether a normalized base name is one of the four numeric scalars. */
+export function xaGtypNumBaseP(s: unknown): unknown {
+  return xaStrIn(s, "i64", "int", "f64", "num");
+}
+
+/**
+ * Least upper bound of two numeric scalar bases, or `nil` when the pair has no `int`/`num` member (keeping the
+ * legacy `i64` vs `f64` join, which widens to gradual `any` rather than collapsing to `num`).
+ */
+export function xaGtypNumJoinBase(s1: unknown, s2: unknown): unknown {
+  if (((al_truthy(xaGtypNumBaseP(s1)) ? xaGtypNumBaseP(s2) : null) === null)) {
+    return null;
+  } else if (((xaStrIn(s1, "int", "num") === null) && (xaStrIn(s2, "int", "num") === null))) {
+    return null;
+  } else if ((al_truthy(xaStrIn(s1, "i64", "int")) && al_truthy(xaStrIn(s2, "i64", "int")))) {
+    return "int";
+  } else {
+    return "num";
   }
 }
 
@@ -2804,6 +3027,18 @@ export function xaGtypChkTargKinds(hs: unknown, params: unknown, args: unknown):
 }
 
 /**
+ * Primitive or declared type a bare type symbol names in the generic pass. A `num` or `number` the program
+ * declares a struct, ADT or alias for resolves to that declaration; every other name keeps `xa-norm-sym-type`.
+ */
+export function xaGtypSymType(low: unknown, st0: unknown): unknown {
+  if ((al_truthy(xaNumPrimNameP(low)) && al_truthy(xaTdeclAnyP(low, st0)))) {
+    return ("struct:" + low);
+  } else {
+    return xaNormSymType(low);
+  }
+}
+
+/**
  * Explicit-stack evaluator instantiating a raw surface type expression into a generic-unifier term (`"tp"`,
  * `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string).
  */
@@ -2846,7 +3081,7 @@ export function xaGtypRawEval(rawt: unknown, tmap: unknown, st0: unknown, kstk: 
       if (al_truthy(xaSbHasP(low, alltp))) {
         return xaGtypRawCont(["tp", low], tmap, st0, kstk);
       } else {
-        return xaGtypRawCont(xaGtypNormBase(xaNormSymType(low)), tmap, st0, kstk);
+        return xaGtypRawCont(xaGtypNormBase(xaGtypSymType(low, st0)), tmap, st0, kstk);
       }
     }
   } else if ((pairp(rawt) && symbolp(head(rawt)))) {
@@ -5260,6 +5495,8 @@ export function xaGtypUnifyLoopN(stk: unknown, subst: unknown, n0: unknown): unk
       return cons(null, subst);
     } else if (al_truthy(xaGtypBotRebindP(head(pr), t2, t1, subst))) {
       return xaGtypUnifyLoopN(cons(cons(t1, t2), xaGtypBotRebindPush(pr, t1, t2, subst, rem)), subst, n);
+    } else if (al_eq(t1, sym("xa-gtyp-eff-cov"))) {
+      return xaGtypUnifyEffCov(t2, rem, subst, n);
     } else if (((t1 === null) &&
       (!(t2 === null)) &&
       (!(pairp(t2) && al_equal(head(t2), "eff"))) &&
@@ -5373,6 +5610,8 @@ export function xaGtypUnifyLoopN(stk: unknown, subst: unknown, n0: unknown): unk
       return cons(null, subst);
     } else if ((stringp(t1) && stringp(t2))) {
       if (al_equal(t1, t2)) {
+        return xaGtypUnifyLoopN(rem, subst, n);
+      } else if (al_truthy(xaGtypNumWidenOkP(t1, t2))) {
         return xaGtypUnifyLoopN(rem, subst, n);
       } else if ((al_equal(t1, "vec") && al_truthy(xaTypIsStructP(t2)) && al_truthy(xaGtypNomClaimP(t2, subst)))) {
         return cons(null, subst);
@@ -5524,6 +5763,24 @@ export function xaGtypUnifyLoopN(stk: unknown, subst: unknown, n0: unknown): unk
     } else {
       return cons(null, subst);
     }
+  }
+}
+
+/**
+ * Wave-T11 covariant-effect arm of `xa-gtyp-unify-loop-n`: a definite effect pair passes when the actual set is a
+ * subset of the expected one, and anything else falls back to the invariant unify path.
+ */
+export function xaGtypUnifyEffCov(t2: unknown, rem: unknown, subst: unknown, n: unknown): unknown {
+  const ea = xaGtypDeref(head(t2), subst);
+  const eb = xaGtypDeref(tail(t2), subst);
+  if ((pairp(ea) && al_equal(head(ea), "eff") && pairp(eb) && al_equal(head(eb), "eff"))) {
+    if (al_truthy(xaGtypEffSubP(ea, eb))) {
+      return xaGtypUnifyLoopN(rem, subst, n);
+    } else {
+      return cons(null, subst);
+    }
+  } else {
+    return xaGtypUnifyLoopN(cons(cons(ea, eb), rem), subst, n);
   }
 }
 
@@ -5755,10 +6012,12 @@ export function xaGtypInitDyn(st0: unknown, wlim: unknown, w: unknown): unknown 
     const cl = xaSbGetVal(" ?eclaims", st0);
     const tv = xaSbGetVal(" ?tvar", st0);
     const mk = xaSbGetVal(" ?efftp", st0);
+    const ec = xaSbGetVal(" ?effcov", st0);
     const s1 = xaAvlPut(" ?st0", st0, null);
     const s2 = ((cl === null) ? s1 : xaAvlPut(" ?eclaims", cl, s1));
     const s3 = ((tv === null) ? s2 : xaAvlPut(" ?tvar", tv, s2));
-    return cons(((mk === null) ? s3 : xaAvlPut(" ?efftp", mk, s3)), gid);
+    const s4 = ((ec === null) ? s3 : xaAvlPut(" ?effcov", ec, s3));
+    return cons(((mk === null) ? s4 : xaAvlPut(" ?efftp", mk, s4)), gid);
   }
 }
 
@@ -6080,6 +6339,246 @@ export function xaGtypInvEqLoop(stk: unknown, subst: unknown): unknown {
   }
 }
 
+/** True when `tps` declares at least one effect parameter (a `"!e"` entry). */
+export function xaGtypHasEffparamP(tps: unknown): unknown {
+  if ((pairp(tps) === null)) {
+    return null;
+  } else if ((stringp(head(tps)) && (al_len(head(tps)) > 1n) && (al_at(head(tps), 0n) === 33n))) {
+    return true;
+  } else {
+    return xaGtypHasEffparamP(tail(tps));
+  }
+}
+
+/**
+ * `(name tps raw-field-types)` for every user nominal in `st0` declaring an effect parameter, an ADT's
+ * variant field types flattened, forming the input of the variance fixpoint.
+ */
+export function xaGtypEffvarDecls(keys: unknown, st0: unknown, acc: unknown): unknown {
+  if ((keys === null)) {
+    return acc;
+  } else {
+    const k = head(keys);
+    if ((stringp(k) && (al_len(k) > 10n) && al_truthy(stringEqAt(k, 0n, " ?typmeta:")))) {
+      const tm = st0.get(k);
+      return xaGtypEffvarDecls(tail(keys), st0, (
+        al_truthy(xaGtypHasEffparamP(nth(1n, tm)))
+          ? cons(
+            [
+              al_sub(k, 10n, al_len(k)),
+              nth(1n, tm),
+              (al_truthy(xaNthSafe(3n, tm)) ? xaDataVarsRawTypes(nth(2n, tm), null) : nth(2n, tm))
+            ],
+            acc
+          )
+          : acc
+      ));
+    } else {
+      return xaGtypEffvarDecls(tail(keys), st0, acc);
+    }
+  }
+}
+
+/** Flips the polarity of a stored function's parameter position; an invariant position stays invariant. */
+export function xaGtypEvFlip(pol: unknown): unknown {
+  if (al_eq(pol, sym("pos"))) {
+    return sym("neg");
+  } else if (al_eq(pol, sym("neg"))) {
+    return sym("pos");
+  } else {
+    return sym("inv");
+  }
+}
+
+/** Pushes every member of `xs` onto the variance walk stack at polarity `pol`. */
+export function xaGtypEvPush(xs: unknown, pol: unknown, rem: unknown): unknown {
+  if ((pairp(xs) === null)) {
+    return rem;
+  } else {
+    return xaGtypEvPush(tail(xs), pol, cons(cons(head(xs), pol), rem));
+  }
+}
+
+/**
+ * Pushes a nominal application's type arguments at the polarity its own variance entry allows: a covariant
+ * effect slot keeps `pol`, every other slot is invariant.
+ */
+export function xaGtypEvPushNom(args: unknown, flags: unknown, pol: unknown, rem: unknown): unknown {
+  if ((pairp(args) === null)) {
+    return rem;
+  } else {
+    return xaGtypEvPushNom(tail(args), (pairp(flags) ? tail(flags) : null), pol, cons(cons(head(args), ((pairp(flags) && al_truthy(head(flags))) ? pol : sym("inv"))), rem));
+  }
+}
+
+/**
+ * Explicit-stack walk of one declaration's raw field types collecting, into AVL set `bad`, every effect
+ * parameter occurring at a non-covariant position.
+ */
+export function xaGtypEvScan(stk: unknown, tbl: unknown, bad: unknown, n: unknown): unknown {
+  if ((stk === null)) {
+    return bad;
+  } else {
+    const _c = xaGtypSizeChk(n, (4n * xaGtypSizeLim()));
+    const it = head(stk);
+    const x = head(it);
+    const pol = tail(it);
+    const rem = tail(stk);
+    const n1 = (n + 1n);
+    if (symbolp(x)) {
+      const sy = ((x === null) ? "" : stringDowncase(al_str(x)));
+      return xaGtypEvScan(rem, tbl, (
+        ((al_len(sy) > 1n) && (al_at(sy, 0n) === 33n) && (al_eq(pol, sym("pos")) === null))
+          ? xaSbPut(sy, true, bad)
+          : bad
+      ), n1);
+    } else if (((pairp(x) === null) || (xaProperListP(x) === null))) {
+      return xaGtypEvScan(rem, tbl, bad, n1);
+    } else if ((symbolp(head(x)) === null)) {
+      return xaGtypEvScan(xaGtypEvPush(x, sym("inv"), rem), tbl, bad, n1);
+    } else {
+      const hs = stringDowncase(al_str(head(x)));
+      const hit = xaAvlGet(stringDowncase(al_str(head(x))), tbl);
+      if (al_equal(hs, "fn")) {
+        const ps = xaNthSafe(1n, x);
+        return xaGtypEvScan(xaGtypEvPush(tail(tail(x)), pol, (al_truthy(xaProperListP(ps)) ? xaGtypEvPush(ps, xaGtypEvFlip(pol), rem) : rem)), tbl, bad, n1);
+      } else if (al_truthy(xaStrIn(hs, "list", "vec", "pvec", "pair", "tuple", "?", "or", "values", "future"))) {
+        return xaGtypEvScan(xaGtypEvPush(tail(x), pol, rem), tbl, bad, n1);
+      } else if (al_equal(hs, "map")) {
+        return xaGtypEvScan(xaGtypEvPush(tail(tail(x)), pol, xaGtypEvPush([xaNthSafe(1n, x)], sym("inv"), rem)), tbl, bad, n1);
+      } else if ((!(hit === null))) {
+        return xaGtypEvScan(xaGtypEvPushNom(tail(x), tail(hit), pol, rem), tbl, bad, n1);
+      } else {
+        return xaGtypEvScan(xaGtypEvPush(tail(x), sym("inv"), rem), tbl, bad, n1);
+      }
+    }
+  }
+}
+
+/**
+ * Variance flags for one declaration: an effect parameter is covariant (`t`) unless `bad` holds its name,
+ * and every value type parameter stays invariant (`nil`).
+ */
+export function xaGtypEvFlags(tps: unknown, bad: unknown, acc: unknown): unknown {
+  if ((pairp(tps) === null)) {
+    return reverse(acc);
+  } else {
+    return xaGtypEvFlags(tail(tps), bad, cons(
+      (
+        stringp(head(tps)) &&
+        (
+          al_bool((al_len(head(tps)) > 1n)) &&
+          (
+            al_bool((al_at(head(tps), 0n) === 33n)) &&
+            al_bool((xaSbHasP(stringDowncase(head(tps)), bad) === null))
+          )
+        )
+      ),
+      acc
+    ));
+  }
+}
+
+/** One fixpoint pass rescanning every declaration under the current table; returns `(changed . tbl)`. */
+export function xaGtypEvPass(decls: unknown, tbl: unknown, changed: unknown): unknown {
+  if ((decls === null)) {
+    return cons(changed, tbl);
+  } else {
+    const d = head(decls);
+    const nm = nth(0n, d);
+    const nf = xaGtypEvFlags(nth(1n, d), xaGtypEvScan(xaGtypEvPush(nth(2n, d), sym("pos"), null), tbl, null, 0n), null);
+    const old = xaAvlGet(nm, tbl);
+    if (al_equal(tail(old), nf)) {
+      return xaGtypEvPass(tail(decls), tbl, changed);
+    } else {
+      return xaGtypEvPass(tail(decls), xaAvlPut(nm, nf, tbl), true);
+    }
+  }
+}
+
+/**
+ * Greatest fixpoint of the variance table: passes only demote, so `rounds` (one per declaration) always
+ * reaches a stable table.
+ */
+export function xaGtypEvFix(decls: unknown, tbl: unknown, rounds: unknown): unknown {
+  if ((rounds <= 0n)) {
+    return tbl;
+  } else {
+    const r = xaGtypEvPass(decls, tbl, null);
+    if (al_truthy(head(r))) {
+      return xaGtypEvFix(decls, tail(r), al_wrap((rounds - 1n)));
+    } else {
+      return tail(r);
+    }
+  }
+}
+
+/** Seeds every declaration's effect parameters as covariant before the fixpoint demotes them. */
+export function xaGtypEvSeed(decls: unknown, tbl: unknown): unknown {
+  if ((decls === null)) {
+    return tbl;
+  } else {
+    return xaGtypEvSeed(tail(decls), xaAvlPut(nth(0n, head(decls)), xaGtypEvFlags(nth(1n, head(decls)), null, null), tbl));
+  }
+}
+
+/**
+ * Effect-parameter variance table for every user nominal in `st0`, keyed by the lowercase declaration name
+ * and holding one flag per declared type parameter (`t` marks a covariant effect parameter).
+ */
+export function xaGtypEffvarTbl(keys: unknown, st0: unknown): unknown {
+  if ((st0 === null)) {
+    return null;
+  } else {
+    const decls = xaGtypEffvarDecls(keys, st0, null);
+    if ((decls === null)) {
+      return null;
+    } else {
+      return xaGtypEvFix(decls, xaGtypEvSeed(decls, null), (xaListLen(decls) + 1n));
+    }
+  }
+}
+
+/**
+ * True when type-argument position `idx` of user nominal `nm` is an effect parameter proven covariant, so a
+ * narrower effect set may flow into it and two branches may union there.
+ */
+export function xaGtypEffCovAtP(nm: unknown, idx: unknown, subst: unknown): unknown {
+  const tbl = xaSbGetVal(" ?effcov", subst);
+  if ((tbl === null)) {
+    return null;
+  } else {
+    const hit = xaAvlGet(nm, tbl);
+    return (al_bool((!(hit === null))) && al_bool((!(xaNthSafe(idx, tail(hit)) === null))));
+  }
+}
+
+/**
+ * Replaces each covariant effect argument of nominal `name` with the union of both branches' effects, so the
+ * element-wise branch join widens `(Route !pure)` and `(Route !io)` to `(Route !io)`; every other position
+ * keeps the value from `xs`.
+ */
+export function xaGtypJoinEvArgs(name: unknown, xs: unknown, ys: unknown, idx: unknown, subst: unknown, acc: unknown): unknown {
+  if (((xs === null) || (ys === null))) {
+    return reverse(acc);
+  } else {
+    const da = xaGtypDeref(head(xs), subst);
+    const db = xaGtypDeref(head(ys), subst);
+    return xaGtypJoinEvArgs(name, tail(xs), tail(ys), (idx + 1n), subst, cons(
+      (
+        (al_truthy(xaGtypEffCovAtP(name, idx, subst)) &&
+          pairp(da) &&
+          al_equal(head(da), "eff") &&
+          pairp(db) &&
+          al_equal(head(db), "eff"))
+          ? xaGtypJoinEff(da, db)
+          : head(xs)
+      ),
+      acc
+    ));
+  }
+}
+
 /**
  * Variance of a container's type arguments: `strict` structural equality for `(pid M)` message protocols,
  * `cov` for immutable `list`/`vec`/`pvec` elements, and the closed-union guard for every other container.
@@ -6180,7 +6679,11 @@ export function xaGtypPushGArgs(name: unknown, mode: unknown, as: unknown, bs: u
     const ad = xaGtypDeref(a, subst);
     const bd = xaGtypDeref(b, subst);
     const effp = ((pairp(ad) && al_equal(head(ad), "eff")) || (pairp(bd) && al_equal(head(bd), "eff")));
-    const rem1 = (al_truthy(effp) ? cons(cons(a, b), rem) : (al_eq(m, sym("strict")) ? cons(cons(a, b), cons(cons(b, a), rem)) : (al_eq(m, sym("contra")) ? cons(cons(b, a), rem) : cons(cons(a, b), rem))));
+    const rem1 = (al_truthy(effp) ? (
+      al_truthy(xaGtypEffCovAtP(name, idx, subst))
+        ? cons(cons(sym("xa-gtyp-eff-cov"), cons(a, b)), rem)
+        : cons(cons(a, b), rem)
+    ) : (al_eq(m, sym("strict")) ? cons(cons(a, b), cons(cons(b, a), rem)) : (al_eq(m, sym("contra")) ? cons(cons(b, a), rem) : cons(cons(a, b), rem))));
     return xaGtypPushGArgs(name, mode, tail(as), tail(bs), subst, (idx + 1n), rem1);
   }
 }
@@ -7138,9 +7641,9 @@ export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unk
   } else if ((stringp(d1) && stringp(d2))) {
     const s1 = xaGtypNormBase(d1);
     const s2 = xaGtypNormBase(d2);
-    return xaGtypJoinCont((al_equal(s1, s2) ? s1 : (((al_equal(s1, "pair") && al_equal(s2, "list")) ||
+    return xaGtypJoinCont((al_equal(s1, s2) ? s1 : ((!(xaGtypNumJoinBase(s1, s2) === null)) ? xaGtypNumJoinBase(s1, s2) : (((al_equal(s1, "pair") && al_equal(s2, "list")) ||
       (al_equal(s2, "pair") && al_equal(s1, "list"))) ? "list" : (((al_equal(s1, "vec") && al_truthy(xaTypIsStructP(s2))) ||
-      (al_equal(s2, "vec") && al_truthy(xaTypIsStructP(s1)))) ? "vec" : null))), kstk, dyn, n1, strictP);
+      (al_equal(s2, "vec") && al_truthy(xaTypIsStructP(s1)))) ? "vec" : null)))), kstk, dyn, n1, strictP);
   } else if ((pairp(d1) && pairp(d2) && al_equal(head(d1), "tp") && al_equal(head(d2), "tp"))) {
     return xaGtypJoinCont(((!(al_equal(nth(1n, d1), nth(1n, d2)))) ? null : ((al_truthy(xaGtypVecTpP(d1)) && al_truthy(xaGtypVecTpP(d2))) ? d1 : ["tp", nth(1n, d1)])), kstk, dyn, n1, strictP);
   } else if (((al_truthy(xaGtypVecTpP(d1)) && al_truthy(xaGtypVecAnyP(d2, subst))) ||
@@ -7155,8 +7658,8 @@ export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unk
     al_equal(nth(1n, d1), nth(1n, d2)) &&
     al_equal(xaListLen(nth(2n, d1)), xaListLen(nth(2n, d2))) &&
     pairp(nth(2n, d1)))) {
-    const a1 = nth(2n, d1);
-    const a2 = nth(2n, d2);
+    const a1 = xaGtypJoinEvArgs(nth(1n, d1), nth(2n, d1), nth(2n, d2), 0n, subst, null);
+    const a2 = xaGtypJoinEvArgs(nth(1n, d1), nth(2n, d2), nth(2n, d1), 0n, subst, null);
     return xaGtypJoinEval(head(a1), head(a2), cons([0n, nth(1n, d1), null, tail(a1), tail(a2)], kstk), dyn, n1, strictP);
   } else if ((pairp(d1) &&
     pairp(d2) &&
@@ -7613,6 +8116,10 @@ export function xaGtypPredKindMustP(bn: unknown, k: unknown): unknown {
   } else if (al_equal(bn, "f64p")) {
     return al_equal(k, "f64");
   } else if (al_equal(bn, "numberp")) {
+    return (al_equal(k, "i64") || al_equal(k, "int"));
+  } else if (al_equal(bn, "integerp")) {
+    return (al_equal(k, "i64") || al_equal(k, "int"));
+  } else if (al_equal(bn, "fixnump")) {
     return al_equal(k, "i64");
   } else if (al_equal(bn, "symbolp")) {
     return al_equal(k, "sym");
@@ -7648,7 +8155,13 @@ export function xaGtypPredKindMayP(bn: unknown, k: unknown): unknown {
   if ((k === null)) {
     return true;
   } else if (al_equal(bn, "numberp")) {
-    return (al_equal(k, "i64") || al_equal(k, "f64"));
+    return xaStrIn(k, "i64", "int", "num", "f64");
+  } else if (al_equal(bn, "integerp")) {
+    return xaStrIn(k, "i64", "int", "num");
+  } else if (al_equal(bn, "fixnump")) {
+    return xaStrIn(k, "i64", "int", "num");
+  } else if (al_equal(bn, "f64p")) {
+    return (al_equal(k, "f64") || al_equal(k, "num"));
   } else if (al_equal(bn, "symbolp")) {
     return (al_equal(k, "sym") || al_equal(k, "bool"));
   } else if (al_equal(bn, "pairp")) {
@@ -7860,7 +8373,7 @@ export function xaGtypNarrowPredBnP(bn: unknown): unknown {
     al_equal(bn, "strbufp")
       ? true
       : al_or(
-        xaStrIn(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
+        xaStrIn(bn, "stringp", "f64p", "numberp", "integerp", "fixnump", "symbolp", "slicep", "pidp"),
         () => al_or(
           xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
           () => al_or(
@@ -7894,7 +8407,9 @@ export function xaGtypNarrowPredType(bn: unknown, cur: unknown, truth: unknown):
     if ((al_truthy(isopt) &&
       ((al_equal(bn, "stringp") && al_equal(inner, "str")) ||
         (al_equal(bn, "f64p") && al_equal(inner, "f64")) ||
-        (al_equal(bn, "numberp") && al_equal(inner, "i64")) ||
+        (al_equal(bn, "numberp") && (al_equal(inner, "i64") || al_equal(inner, "int"))) ||
+        (al_equal(bn, "integerp") && (al_equal(inner, "i64") || al_equal(inner, "int"))) ||
+        (al_equal(bn, "fixnump") && al_equal(inner, "i64")) ||
         (al_equal(bn, "symbolp") && al_equal(inner, "sym")) ||
         (al_equal(bn, "slicep") && al_equal(inner, "slice")) ||
         (al_equal(bn, "strbufp") && al_equal(inner, "strbuf")) ||
@@ -7947,16 +8462,33 @@ export function xaGtypNarrowPredType(bn: unknown, cur: unknown, truth: unknown):
       return cons(true, "__err__");
     }
   } else if (al_equal(bn, "f64p")) {
-    if (al_truthy(xaGtypNarrowScalarOkP(inner, "f64"))) {
+    if ((al_equal(inner, "num") || al_truthy(xaGtypNarrowScalarOkP(inner, "f64")))) {
       return cons(true, "f64");
     } else {
       return cons(true, "__err__");
     }
   } else if (al_equal(bn, "numberp")) {
-    if (al_equal(inner, "i64")) {
-      return cons(true, "i64");
+    if (al_truthy(xaStrIn(inner, "i64", "int", "num", "f64"))) {
+      return cons(true, inner);
     } else {
       return null;
+    }
+  } else if (al_equal(bn, "integerp")) {
+    if (al_equal(inner, "i64")) {
+      return cons(true, "i64");
+    } else if ((al_equal(inner, "int") || al_equal(inner, "num"))) {
+      return cons(true, "int");
+    } else if (al_truthy(xaGtypNarrowScalarOkP(inner, "int"))) {
+      return cons(true, "int");
+    } else {
+      return cons(true, "__err__");
+    }
+  } else if (al_equal(bn, "fixnump")) {
+    if ((al_truthy(xaStrIn(inner, "i64", "int", "num")) ||
+      al_truthy(xaGtypNarrowScalarOkP(inner, "i64")))) {
+      return cons(true, "i64");
+    } else {
+      return cons(true, "__err__");
     }
   } else if (al_equal(bn, "symbolp")) {
     if ((al_equal(inner, "bool") || al_equal(inner, "nil"))) {
@@ -9953,11 +10485,7 @@ export function xaGtypQuoteAtomType(x: unknown): unknown {
   } else if (f64p(x)) {
     return "f64";
   } else if (numberp(x)) {
-    if (al_truthy(xaFixnumFits(x))) {
-      return "i64";
-    } else {
-      return null;
-    }
+    return xaGtypIntLitType(x);
   } else if (stringp(x)) {
     return "str";
   } else if (symbolp(x)) {
@@ -10101,7 +10629,7 @@ export function xaGtypQuoteEval(qv: unknown, kstk: unknown, dyn: unknown): unkno
   } else if (f64p(qv)) {
     return xaGtypQuoteCont("f64", kstk, dyn);
   } else if (numberp(qv)) {
-    return xaGtypQuoteCont((al_truthy(xaFixnumFits(qv)) ? "i64" : null), kstk, dyn);
+    return xaGtypQuoteCont(xaGtypIntLitType(qv), kstk, dyn);
   } else if (stringp(qv)) {
     return xaGtypQuoteCont("str", kstk, dyn);
   } else if (symbolp(qv)) {
@@ -10424,7 +10952,12 @@ export function xaGtypNonNumLoop(stk: unknown): unknown {
   } else {
     const t0 = head(stk);
     const rem = tail(stk);
-    if (((t0 === null) || al_equal(t0, "__err__") || al_equal(t0, "i64") || al_equal(t0, "f64"))) {
+    if (((t0 === null) ||
+      al_equal(t0, "__err__") ||
+      al_equal(t0, "i64") ||
+      al_equal(t0, "f64") ||
+      al_equal(t0, "int") ||
+      al_equal(t0, "num"))) {
       return xaGtypNonNumLoop(rem);
     } else if ((pairp(t0) && al_equal(head(t0), "uv"))) {
       return xaGtypNonNumLoop(rem);
@@ -10475,20 +11008,35 @@ export function xaGtypChkNumArgs(hn: unknown, args: unknown, state: unknown, dyn
   }
 }
 
-/** Infers the numeric result type (`"i64"` if all args are `"i64"`, `"f64"` if all `"i64"`/`"f64"` with at least one `"f64"`, else `nil`). */
-export function xaGtypNumResType(args: unknown, subst: unknown, hasf: unknown): unknown {
+/**
+ * Least upper bound of two numeric scalar result types; `i64` and `f64` keep their legacy `f64` join (f64
+ * wins on `+`/`-`/`*`/`/`), while any `int`/`num` operand mixed with `f64` widens to the exact-or-float `num`.
+ */
+export function xaGtypNumResJoin(a: unknown, b: unknown): unknown {
+  if (al_equal(a, b)) {
+    return a;
+  } else if (al_truthy(xaGtypNumWidenOkP(a, b))) {
+    return b;
+  } else if (al_truthy(xaGtypNumWidenOkP(b, a))) {
+    return a;
+  } else if (((al_equal(a, "i64") && al_equal(b, "f64")) || (al_equal(a, "f64") && al_equal(b, "i64")))) {
+    return "f64";
+  } else {
+    return "num";
+  }
+}
+
+/**
+ * Infers the numeric result type by folding `xa-gtyp-num-res-join` over the argument types, starting from the
+ * carried accumulator (`"i64"` for an empty argument list); any non-numeric argument makes the result gradual.
+ */
+export function xaGtypNumResType(args: unknown, subst: unknown, acc: unknown): unknown {
   if ((args === null)) {
-    if (al_truthy(hasf)) {
-      return "f64";
-    } else {
-      return "i64";
-    }
+    return acc;
   } else {
     const t0 = xaGtypDeref(head(args), subst);
-    if (al_equal(t0, "i64")) {
-      return xaGtypNumResType(tail(args), subst, hasf);
-    } else if (al_equal(t0, "f64")) {
-      return xaGtypNumResType(tail(args), subst, true);
+    if (al_truthy(xaGtypNumBaseP(t0))) {
+      return xaGtypNumResType(tail(args), subst, xaGtypNumResJoin(acc, t0));
     } else {
       return null;
     }
@@ -12231,7 +12779,7 @@ export function xaGtypPushEffGPairs(name: unknown, mode: unknown, pts: unknown, 
     return acc;
   } else {
     const m = xaGtypInvModeAt(name, mode, idx, subst);
-    const ninv = (al_truthy(invp) ? invp : (al_eq(m, sym("strict")) || al_eq(m, sym("contra"))));
+    const ninv = (((invp === null) && al_truthy(xaGtypEffCovAtP(name, idx, subst))) ? sym("cov") : ((al_truthy(invp) || al_eq(m, sym("strict")) || al_eq(m, sym("contra"))) ? true : null));
     return xaGtypPushEffGPairs(name, mode, tail(pts), tail(ats), invp, (idx + 1n), subst, cons([head(pts), head(ats), ninv], acc));
   }
 }
@@ -12542,6 +13090,13 @@ export function xaGtypBindEffWork(stk: unknown, fneff: unknown, subst: unknown, 
       } else if (al_equal(tg, "vn")) {
         const es = xaGtypEffVecElems(at);
         return xaGtypBindEffWork(((es === null) ? rem : xaGtypPushEffOneToAll(nth(2n, pt), es, invp, rem)), fneff, subst, emap, imap);
+      } else if ((al_equal(tg, "eff") && al_eq(invp, sym("cov")))) {
+        const defp = (
+          pairp(at) &&
+          (al_equal(head(at), "eff") && al_bool((xaGtypEvarsHasEuvP(nth(2n, at)) === null)))
+        );
+        const inp = xaGtypEvarsAnyInP(nth(2n, pt), fneff);
+        return xaGtypBindEffWork(rem, fneff, subst, ((al_truthy(defp) && al_truthy(inp)) ? xaGtypBindEffEvars(nth(2n, pt), at, fneff, emap) : emap), (((at === null) || (inp === null)) ? imap : (al_truthy(defp) ? imap : xaGtypBindEffInvUnk(nth(2n, pt), fneff, imap))));
       } else if (al_equal(tg, "eff")) {
         return xaGtypBindEffWork(rem, fneff, subst, emap, (((at === null) || (xaGtypEvarsAnyInP(nth(2n, pt), fneff) === null)) ? imap : ((pairp(at) && al_equal(head(at), "eff") && (xaGtypEvarsHasEuvP(nth(2n, at)) === null)) ? xaGtypBindEffEvarsK(nth(2n, pt), at, fneff, imap, true) : xaGtypBindEffInvUnk(nth(2n, pt), fneff, imap))));
       } else {
@@ -15213,10 +15768,13 @@ export function xaGtypApplyCallVal(hn: unknown, args_orig: unknown, arg_vals0: u
               const dyn1 = xaGtypChkBiArgs(hn_2, argc, arg_vals, 0n, state, dyn);
               if ((al_equal(hn_2, "int") && al_equal(argc, 1n))) {
                 const t0 = xaGtypDeref(head(arg_vals), head(dyn1));
-                return cons(((al_equal(t0, "f64") || al_equal(t0, "i64")) ? "i64" : null), dyn1);
+                return cons(
+                  ((al_equal(t0, "f64") || al_equal(t0, "i64")) ? "i64" : ((al_equal(t0, "int") || al_equal(t0, "num")) ? "int" : null)),
+                  dyn1
+                );
               } else if (al_truthy(xaStrIn(hn_2, "+", "-", "*", "/"))) {
                 const dyn2 = xaGtypChkNumArgs(hn_2, arg_vals, state, dyn1);
-                return cons(((argc > 0n) ? xaGtypNumResType(arg_vals, head(dyn2), null) : "i64"), dyn2);
+                return cons(((argc > 0n) ? xaGtypNumResType(arg_vals, head(dyn2), "i64") : "i64"), dyn2);
               } else if (al_truthy(xaStrIn(hn_2, "<", "<=", ">", ">="))) {
                 const dyn2 = xaGtypChkNumArgs(hn_2, arg_vals, state, dyn1);
                 return cons("bool", dyn2);
@@ -15561,7 +16119,7 @@ export function xaGtypTryAtomVal(e: unknown, lex: unknown): unknown {
   } else if (f64p(e)) {
     return cons(sym("ok"), "f64");
   } else if (numberp(e)) {
-    return cons(sym("ok"), (al_truthy(xaFixnumFits(e)) ? "i64" : null));
+    return cons(sym("ok"), xaGtypIntLitType(e));
   } else if (stringp(e)) {
     return cons(sym("ok"), "str");
   } else if (symbolp(e)) {
@@ -15596,7 +16154,7 @@ export function xaGtypEval(expr: unknown, env: unknown, kstk: unknown, state: un
   } else if (f64p(expr)) {
     return xaGtypCont("f64", env, kstk, state, dyn);
   } else if (numberp(expr)) {
-    return xaGtypCont((al_truthy(xaFixnumFits(expr)) ? "i64" : null), env, kstk, state, dyn);
+    return xaGtypCont(xaGtypIntLitType(expr), env, kstk, state, dyn);
   } else if (stringp(expr)) {
     return xaGtypCont("str", env, kstk, state, dyn);
   } else if (symbolp(expr)) {
@@ -17200,11 +17758,13 @@ export function xaGtypCheckModLim(names: unknown, funs: unknown, tops: unknown, 
   );
   const fnidx = ((ft2 === null) ? null : xaGtypBuildFt2Norm(mapKeys(ft2), ft2, gidx, hasGen, st1, new Map()));
   const st0a = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(st1, " ?gfn-index", gidx), " ?gfntp-index", tpidx), " ?gfneff-index", efidx), " ?gfn-mono", midx), " ?ft2-norm", fnidx), " ?has-user-std", hasUstd), " ?has-struct-data", hasSd);
-  const st0_2 = (
+  const st0b = (
     al_truthy(hasGen)
       ? xaGtypWithClaimNoms(keys, xaGtypWithTvarNoms(keys, mapPut(st0a, " ?gtyp-msets", msets)))
       : st0a
   );
+  const evtbl = (al_truthy(hasGen) ? xaGtypEffvarTbl(keys, st0b) : null);
+  const st0_2 = ((evtbl === null) ? st0b : mapPut(st0b, " ?effcov", evtbl));
   const eligible = xaGtypInferNames(names, funs, st0_2, hasGen, null);
   const c1 = (al_truthy(hasGen) ? xaGtypFlagCands(names, funs, st0_2, null, true, null) : null);
   const f1 = (
@@ -17392,6 +17952,10 @@ export function xaInlineTypeGuardBase(vsym: unknown, pt: unknown, st0: unknown):
     ];
   } else if (al_equal(pt, "f64")) {
     return [sym("__xa_b_f64p"), vsym];
+  } else if (al_equal(pt, "int")) {
+    return [sym("and"), [sym("__xa_b_numberp"), vsym], [sym("__xa_b_not"), [sym("__xa_b_f64p"), vsym]]];
+  } else if (al_equal(pt, "num")) {
+    return [sym("or"), [sym("__xa_b_numberp"), vsym], [sym("__xa_b_f64p"), vsym]];
   } else if (al_equal(pt, "str")) {
     return [sym("__xa_b_stringp"), vsym];
   } else if (al_equal(pt, "sym")) {

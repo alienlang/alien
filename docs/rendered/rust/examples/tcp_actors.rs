@@ -5,6 +5,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 
@@ -67,7 +75,7 @@ pub fn run_server(server_port: Port, client_port: Port) -> Val {
         }
         Some(__xar_m) => {
             match __xar_m {
-                TcpMsg::TcpReq(n, vals) if al_truthy(valid_tcp_req_p(n, vals)) => {
+                TcpMsg::TcpReq(n, vals) if al_truthy(&(valid_tcp_req_p(n, vals))) => {
                     node_connect(2, "127.0.0.1", client_port);
                     let peer: TcpPid = make_pid(2, 1);
                     send(peer, build_tcp_reply(n, vals))
@@ -86,7 +94,7 @@ pub fn run_client(server_port: Port) -> TcpReplyTuple {
     node_connect(1, "127.0.0.1", server_port);
     {
         let server: TcpPid = make_pid(1, 1);
-        send(server, TcpMsg::TcpReq(bigint("1000000000000000000000000000000"), vec![10, 20, 30, 40]));
+        send(server, TcpMsg::TcpReq(1000000000000000000000000000000i128, vec![10, 20, 30, 40]));
     }
     let __xar_msg = recv_timeout(2000); // recv-match
     match __xar_msg {
