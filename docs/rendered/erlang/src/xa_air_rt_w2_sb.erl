@@ -1529,12 +1529,46 @@ xa_air_rt_w2s_jit_helpers() ->
                         [ret, 0, 0, 0, 0]
                     ],
                     [
-                        'let',
-                        [[chunks, val, [load, val, ['i64->ptr', ['-', cur, 1]], 8]]],
-                        ['if', ['!=', [call, "rt_w2s_unpack_chunks", base, chunks, 'end'], 0], [ret, 0, 0, 0, 0]]
+                        impl,
+                        [
+                            darwin,
+                            [
+                                'let',
+                                [
+                                    [mj, i64, [load, i64, ['i64->ptr', base], 33554344]],
+                                    [chunks, val, [load, val, ['i64->ptr', ['-', cur, 1]], 8]]
+                                ],
+                                [
+                                    'if',
+                                    ['and', ['!=', mj, 0], ['u<', code, 33488896]],
+                                    [
+                                        'if',
+                                        ['!=', [sys, mmap, ['+', base, code], ['-', 33488896, code], 3, 50, -1, 0], ['+', base, code]],
+                                        [ret, 0, 0, 0, 0]
+                                    ]
+                                ],
+                                ['call-void', "rt_pal_jit_write_protect", 1],
+                                [
+                                    'let',
+                                    [[urc, i64, [call, "rt_w2s_unpack_chunks", base, chunks, 'end']]],
+                                    ['call-void', "rt_pal_jit_write_protect", 0],
+                                    ['if', ['!=', urc, 0], [ret, 0, 0, 0, 0]]
+                                ],
+                                ['call-void', "rt_pal_jit_icache_invalidate", base, code],
+                                ['if', ['==', mj, 0], ['if', ['<', [sys, mprotect, base, code, 5], 0], [ret, 0, 0, 0, 0]]]
+                            ]
+                        ],
+                        [
+                            portable,
+                            [
+                                'let',
+                                [[chunks, val, [load, val, ['i64->ptr', ['-', cur, 1]], 8]]],
+                                ['if', ['!=', [call, "rt_w2s_unpack_chunks", base, chunks, 'end'], 0], [ret, 0, 0, 0, 0]]
+                            ],
+                            ['icache-flush', base, code],
+                            ['if', ['<', [sys, mprotect, base, code, 5], 0], [ret, 0, 0, 0, 0]]
+                        ]
                     ],
-                    ['icache-flush', base, code],
-                    ['if', ['<', [sys, mprotect, base, code, 5], 0], [ret, 0, 0, 0, 0]],
                     [store, i64, ['i64->ptr', base], 33554408, roots_lo],
                     [store, i64, ['i64->ptr', base], 33554416, roots_hi],
                     [ret, entry, exports, roots_lo, roots_hi]
@@ -1548,6 +1582,30 @@ xa_air_rt_w2s_jit_helpers() ->
             '->',
             [i64],
             [attrs, noguard],
+            [
+                impl,
+                [
+                    darwin,
+                    [
+                        'let',
+                        [[mj, i64, [call, "rt_pal_jit_alloc", 33554432]]],
+                        [
+                            'if',
+                            ['and', ['>', mj, 0], ['u<=', mj, -4096]],
+                            [
+                                progn,
+                                [
+                                    'if',
+                                    ['==', [sys, mmap, ['+', mj, 33488896], 65536, 3, 50, -1, 0], ['+', mj, 33488896]],
+                                    [progn, [store, i64, ['i64->ptr', mj], 33554344, 1], [ret, mj]]
+                                ],
+                                ['sys-void', munmap, mj, 33554432]
+                            ]
+                        ]
+                    ]
+                ],
+                [portable]
+            ],
             [
                 'if',
                 ['==', ['arch-id'], 0],

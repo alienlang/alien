@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 1726 fns, 0 structs | 111 effectful]
-# effects: sys-exec=56, spawn=1
+# [Alien pure view (python) | 1754 fns, 0 structs | 116 effectful]
+# effects: sys-exec=58, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4699,6 +4699,15 @@ def xar_mod_put_def(stbl, mod_pfx, sym_low):
         cur = stbl.get(("__mod_defs_" + mod_pfx))
         return map_put(stbl, ("__mod_defs_" + mod_pfx), map_put(({} if (cur is None) else cur), sym_low, True))
 
+# Collect raw variant names of a `(data ...)` declaration in source order so renderers can emit
+# tag/class runtime dispatch checks across multi-impl trait forwarders.
+def xar_data_var_raws(vs, acc):
+    if (not pairp(vs)):
+        return reverse(acc)
+    else:
+        v = head(vs)
+        return xar_data_var_raws(tail(vs), (cons(str(v), acc) if symbolp(v) else (cons(str(head(v)), acc) if (pairp(v) and symbolp(head(v))) else acc)))
+
 # Register every variant of a `data` ADT in the symbol table with its fields, owning ADT, recursion
 # flags, and PascalCase base.
 def xar_prescan_data_variants(tlow, variants, stbl, cases, mod_pfx):
@@ -4855,7 +4864,7 @@ def xar_prescan_type_hdrs_loop(forms, stbl, cases, mod_pfx):
                 slow = string_downcase(sname)
                 pbase = xar_pascal_base_for(sname, cases)
                 key = (slow if (mod_pfx is None) else (mod_pfx + "/" + slow))
-                st00 = map_put(map_put(stbl, ("__type_" + key), True), ("__pascal_" + key), pbase)
+                st00 = map_put(map_put(map_put(stbl, ("__type_" + key), True), ("__is_struct_" + key), True), ("__pascal_" + key), pbase)
                 st0 = map_put(st00, (("__top_type_" if (mod_pfx is None) else "__mod_type_") + key), True)
                 st1 = (
                     st0
@@ -4871,8 +4880,9 @@ def xar_prescan_type_hdrs_loop(forms, stbl, cases, mod_pfx):
                 tlow = string_downcase(traw)
                 tpbase = xar_pascal_base_for(traw, cases)
                 dtag = xar_data_pick_dtag(tail(tail(f)))
+                vraws = xar_data_var_raws(tail(tail(f)), None)
                 key = (tlow if (mod_pfx is None) else (mod_pfx + "/" + tlow))
-                st00 = map_put(map_put(map_put(stbl, ("__type_" + key), True), ("__adt_dtag_" + key), dtag), ("__pascal_" + key), tpbase)
+                st00 = map_put(map_put(map_put(map_put(stbl, ("__type_" + key), True), ("__adt_dtag_" + key), dtag), ("__adt_vraws_" + key), vraws), ("__pascal_" + key), tpbase)
                 st0 = map_put(st00, (("__top_type_" if (mod_pfx is None) else "__mod_type_") + key), True)
                 st1 = (
                     st0
@@ -5776,6 +5786,7 @@ def xar_helper_names():
         "al_bytes",
         "al_int",
         "al_idx",
+        "al_str",
         "sym"
     ]
 
@@ -5868,6 +5879,10 @@ def xar_prelude_js(used, ts):
     return ((
         ("const sym = (s" + (": string" if al_truthy(ts) else "") + ")" + (": symbol" if al_truthy(ts) else "") + " => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name\n")
         if ("sym" in used)
+        else ""
+    ) + (
+        ("const al_str = (x" + a + ")" + (": string" if al_truthy(ts) else "") + " => (typeof x === \"symbol\" ? (Symbol.keyFor(x) ?? x.description ?? \"\") : (x === null ? \"nil\" : (x === true ? \"t\" : (x === false ? \"nil\" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n\n")
+        if ("al_str" in used)
         else ""
     ) + (
         ("const al_truthy = (x" + a + ") => x !== null && x !== undefined && x !== false; // only nil is false (0, \"\", [] are true)\n")
@@ -5990,7 +6005,12 @@ def xar_drop_name(xs, n):
 # including transitive dependencies.
 def xar_render_prelude(body, lang):
     names0 = xar_helpers_used_loop(xar_helper_names(), body, None)
-    names = (xar_drop_name(names0, "sym") if al_equal(lang, "rust") else names0)
+    names1 = (
+        cons("sym", names0)
+        if (al_equal(lang, "py") and al_truthy(xar_str_contains_p(body, "_AlSym")))
+        else names0
+    )
+    names = (xar_drop_name(names1, "sym") if al_equal(lang, "rust") else names1)
     if (names is None):
         return ""
     else:
@@ -7184,7 +7204,7 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
         if al_equal(lang, "py"):
             return ("str(" + x + ")")
         elif al_truthy(xar_str_eq2(lang, "js", "ts")):
-            return ("String(" + x + ")")
+            return ("al_str(" + x + ")")
         else:
             return (xar_wrap_recv(x) + ".to_string()")
     elif (al_truthy(xar_str_eq2(hn, "string-to-symbol", "sym")) and al_num_eq(n, 1)):
@@ -10974,7 +10994,9 @@ def xar_py_elem_guard(base: str, vn: str, elem: str) -> str:
     elif al_equal(elem, "str"):
         return (base + " and (len(" + vn + ") == 0 or isinstance(" + vn + "[0], str))")
     elif al_equal(elem, "bool"):
-        return (base + " and (len(" + vn + ") == 0 or isinstance(" + vn + "[0], bool))")
+        return (base + " and (len(" + vn + ") == 0 or " + vn + "[0] is None or isinstance(" + vn + "[0], bool))")
+    elif al_equal(elem, "sym"):
+        return (base + " and (len(" + vn + ") == 0 or isinstance(" + vn + "[0], _AlSym))")
     else:
         return base
 
@@ -10987,20 +11009,227 @@ def xar_impl_len_guard(base: str, vn: str, vlen: int, lang: str) -> str:
     else:
         return (base + " && " + vn + ".length === " + str(vlen))
 
-# Runtime test a dispatching forwarder uses for one impl's concrete type (including primitive
-# vectors, maps, and length-indexed vectors), or `""` when the type has no cheap test and becomes
-# the fallback clause. TypeScript erases struct interfaces, so only JavaScript tests a user type
-# with `instanceof`.
-def xar_impl_type_test_ex(tlab: str, vlen: int, elem: str, vn: str, lang: str, tystr: str) -> str:
+# Resolve a concrete impl type head label (`point`, `color`, `m/color`) to its canonical struct or
+# ADT key in `stbl` (handling current module, import aliases, and unqualified imports), or `nil`.
+def xar_impl_resolve_tkey(tlab: str, env, stbl):
+    if ((stbl is None) or al_num_eq(al_len(tlab), 0)):
+        return None
+    else:
+        n = al_len(tlab)
+        sl = xar_last_slash_loop(tlab, 0, n, -1)
+        if ((sl > 0) and (al_wrap((sl + 1)) < n)):
+            pfx = string_downcase(al_sub(tlab, 0, sl))
+            meml = string_downcase(al_sub(tlab, al_wrap((sl + 1)), n))
+            al = (None if (env is None) else xar_env_aliases(env))
+            tm = (pfx if (al is None) else al_map_get_or(al, pfx, pfx))
+            qk = (tm + "/" + meml)
+            if ((("__is_struct_" + qk) in stbl) or (("__adt_vraws_" + qk) in stbl)):
+                return qk
+            else:
+                return None
+        else:
+            cm = (None if (env is None) else xar_env_curmod(env))
+            uq = (None if (env is None) else xar_env_unqual(env))
+            tm = (None if (uq is None) else uq.get(tlab))
+            ck = (None if (cm is None) else (cm + "/" + tlab))
+            uk = (None if (tm is None) else (tm + "/" + tlab))
+            if ((not (ck is None)) and ((("__is_struct_" + ck) in stbl) or (("__adt_vraws_" + ck) in stbl))):
+                return ck
+            elif ((not (uk is None)) and ((("__is_struct_" + uk) in stbl) or (("__adt_vraws_" + uk) in stbl))):
+                return uk
+            elif ((("__is_struct_" + tlab) in stbl) or (("__adt_vraws_" + tlab) in stbl)):
+                return tlab
+            else:
+                return None
+
+# Recognize primitive JS/TS type keywords that are never valid right-hand operands of `instanceof`.
+def xar_js_prim_tyname_p(s: str) -> bool:
+    return (
+        al_equal(s, "string") or
+        (
+            al_equal(s, "number") or
+            (
+                al_equal(s, "boolean") or
+                (
+                    al_equal(s, "bigint") or
+                    (
+                        al_equal(s, "symbol") or
+                        (
+                            al_equal(s, "object") or
+                            (
+                                al_equal(s, "unknown") or
+                                (
+                                    al_equal(s, "any") or
+                                    (
+                                        al_equal(s, "void") or
+                                        (al_equal(s, "never") or (al_equal(s, "null") or al_equal(s, "undefined")))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Extract the declaring module prefix of a resolved struct/ADT key (`geo/color` -> `"geo"`),
+# returning `nil` for top-level types (including bar-escaped slash names like `|V/a|`).
+def xar_tkey_mod(tkey: str, stbl):
+    sl = xar_last_slash_loop(tkey, 0, al_len(tkey), -1)
+    if ((sl > 0) and
+        (al_wrap((sl + 1)) < al_len(tkey)) and
+        al_truthy(xar_mod_has_type_p(al_sub(tkey, 0, sl), al_sub(tkey, al_wrap((sl + 1)), al_len(tkey)), stbl))):
+        return al_sub(tkey, 0, sl)
+    else:
+        return None
+
+# Render the Python class names of one ADT's variants for an `isinstance(x, (...))` guard.
+def xar_py_adt_variant_names(vraws, tmod, env, stbl, kw, acc):
+    if (not pairp(vraws)):
+        return reverse(acc)
+    else:
+        vraw = head(vraws)
+        qname = (vraw if (tmod is None) else (tmod + "/" + vraw))
+        nm = xar_lookup_pascal_in(qname, env, stbl, kw, "py")
+        return xar_py_adt_variant_names(tail(vraws), tmod, env, stbl, kw, cons(nm, acc))
+
+# Build a JS/TS tag-discriminant test checking `vn.<dtag> === "<Variant>"` across every variant
+# of a declared ADT, honoring flattened module tags in JS and namespace-local tags in TS.
+def xar_js_adt_tag_checks(vraws, tmod, vn: str, dtag: str, lang: str, env, stbl, kw, acc):
+    if (not pairp(vraws)):
+        return reverse(acc)
+    else:
+        vraw = head(vraws)
+        cname = (
+            (
+                lambda qlow:
+                    (
+                        lambda hit:
+                            (
+                                lambda base:
+                                    xar_fix_ident_head(base, kw)
+                            )((xar_pascal_loop(vraw, 0, al_len(vraw), True, None) if (hit is None) else hit))
+                    )((None if (stbl is None) else stbl.get(("__pascal_" + qlow))))
+            )((string_downcase(vraw) if (tmod is None) else (tmod + "/" + string_downcase(vraw))))
+            if al_equal(lang, "ts")
+            else xar_lookup_pascal_in((vraw if (tmod is None) else (tmod + "/" + vraw)), env, stbl, kw, lang)
+        )
+        return xar_js_adt_tag_checks(tail(vraws), tmod, vn, dtag, lang, env, stbl, kw, cons((vn + "." + dtag + " === \"" + cname + "\""), acc))
+
+# Lexicographical byte-order less-than comparison on strings, used to canonicalize TS struct field sets.
+def xar_str_lt_loop(a: str, b: str, i: int) -> bool:
+    if (i >= al_len(b)):
+        return None
+    elif (i >= al_len(a)):
+        return True
+    elif (al_at(a, i) < al_at(b, i)):
+        return True
+    elif (al_at(a, i) > al_at(b, i)):
+        return None
+    else:
+        return xar_str_lt_loop(a, b, al_wrap((i + 1)))
+
+# Insert a string into an ascending-sorted list without duplicates.
+def xar_str_insert_sorted(s: str, xs):
+    if (xs is None):
+        return [s]
+    elif al_equal(s, head(xs)):
+        return xs
+    elif al_truthy(xar_str_lt_loop(s, head(xs), 0)):
+        return cons(s, xs)
+    else:
+        return cons(head(xs), xar_str_insert_sorted(s, tail(xs)))
+
+# Sort and deduplicate the sanitized TypeScript field names of a declared struct.
+def xar_ts_sort_field_names(fnames, kw, acc):
+    if (not pairp(fnames)):
+        return acc
+    else:
+        raw = (str(head(fnames)) if symbolp(head(fnames)) else head(fnames))
+        fnm = xar_sanitize_ident(raw, "ts", kw)
+        return xar_ts_sort_field_names(tail(fnames), kw, xar_str_insert_sorted(fnm, acc))
+
+# Canonical sorted field-name set signature for a TypeScript struct entry (or `nil` for non-structs),
+# used to detect indistinguishable structural interfaces across multi-impl trait dispatchers.
+def xar_ts_entry_struct_sig(e, env, stbl):
+    tlab = al_at(e, 1)
+    tkey = xar_impl_resolve_tkey(tlab, env, stbl)
+    if ((not (tkey is None)) and (("__is_struct_" + tkey) in stbl)):
+        kw = (None if (env is None) else xar_env_kw(env))
+        fnames = stbl.get(tkey)
+        sorted = xar_ts_sort_field_names(fnames, kw, None)
+        return ("S:" + string_join(sorted, ","))
+    else:
+        return None
+
+# Map each TypeScript struct field-set signature across `entries` to the list of struct type names
+# sharing that exact structural shape.
+def xar_ts_collect_struct_sigs(entries, env, stbl, acc):
+    if (not pairp(entries)):
+        return acc
+    else:
+        e = head(entries)
+        sig = xar_ts_entry_struct_sig(e, env, stbl)
+        return xar_ts_collect_struct_sigs(tail(entries), env, stbl, (acc if (sig is None) else map_put(acc, sig, cons(al_at(e, 2), al_map_get_or(acc, sig, None)))))
+
+# Partition TypeScript forwarder entries into unambiguous entries and deduplicated ambiguous struct
+# field-set groups `(vec representative-entry type-names)` so colliding structs never dispatch silently.
+def xar_ts_split_ambig_structs(entries, sigmap, env, stbl, seen, acc_ok, acc_amb):
+    if (not pairp(entries)):
+        return (reverse(acc_ok), reverse(acc_amb))
+    else:
+        e = head(entries)
+        sig = xar_ts_entry_struct_sig(e, env, stbl)
+        hit = (None if (sig is None) else sigmap.get(sig))
+        is_amb = (pairp(hit) and pairp(tail(hit)))
+        if (not al_truthy(is_amb)):
+            return xar_ts_split_ambig_structs(tail(entries), sigmap, env, stbl, seen, cons(e, acc_ok), acc_amb)
+        elif (sig in seen):
+            return xar_ts_split_ambig_structs(tail(entries), sigmap, env, stbl, seen, acc_ok, acc_amb)
+        else:
+            return xar_ts_split_ambig_structs(tail(entries), sigmap, env, stbl, map_put(seen, sig, True), acc_ok, cons([e, reverse(hit)], acc_amb))
+
+# Emit fail-closed TypeScript guards for struct impls sharing identical erased field-name sets.
+def xar_ts_ambig_clauses(nm: str, ambigs, vn: str, env, stbl, acc: XarStrList) -> str:
+    if (not pairp(ambigs)):
+        return bytes_concat(reverse(acc))
+    else:
+        g = head(ambigs)
+        e = al_at(g, 0)
+        names = string_join(al_at(g, 1), ", ")
+        test = xar_impl_type_test_ex(al_at(e, 1), al_at(e, 3), al_at(e, 4), vn, "ts", al_at(e, 2), env, stbl)
+        msg = xar_escape_str(("ambiguous TypeScript struct dispatch for " + nm + ": " + names + " share identical fields (Alien resolves this statically)"))
+        return xar_ts_ambig_clauses(nm, tail(ambigs), vn, env, stbl, cons(("  if (" + test + ") {\n    throw new Error(" + msg + ");\n  }\n"), acc))
+
+# Build TypeScript `"field" in x` property checks for every field of a declared struct interface.
+def xar_ts_struct_in_checks(fnames, vn: str, kw, acc):
+    if (not pairp(fnames)):
+        return reverse(acc)
+    else:
+        raw = (str(head(fnames)) if symbolp(head(fnames)) else head(fnames))
+        fnm = xar_sanitize_ident(raw, "ts", kw)
+        return xar_ts_struct_in_checks(tail(fnames), vn, kw, cons(("\"" + fnm + "\" in " + vn), acc))
+
+# Runtime test a dispatching forwarder uses for one impl's concrete type (including primitives,
+# symbols, nil-inclusive booleans, structs, ADTs, primitive vectors, maps, and length-indexed
+# vectors), or `""` when the type has no cheap test and becomes the fallback clause.
+def xar_impl_type_test_ex(tlab: str, vlen: int, elem: str, vn: str, lang: str, tystr: str, env, stbl) -> str:
+    kw = (None if (env is None) else xar_env_kw(env))
+    tkey = xar_impl_resolve_tkey(tlab, env, stbl)
+    vraws = (None if (tkey is None) else stbl.get(("__adt_vraws_" + tkey)))
+    is_struct = (al_bool((not (tkey is None))) and al_bool((("__is_struct_" + tkey) in stbl)))
     if al_equal(lang, "py"):
         if al_equal(tlab, "bool"):
-            return ("isinstance(" + vn + ", bool)")
+            return ("(" + vn + " is None or isinstance(" + vn + ", bool))")
         elif al_equal(tlab, "i64"):
             return ("isinstance(" + vn + ", int) and not isinstance(" + vn + ", bool)")
         elif al_equal(tlab, "f64"):
             return ("isinstance(" + vn + ", float)")
         elif al_equal(tlab, "str"):
             return ("isinstance(" + vn + ", str)")
+        elif al_equal(tlab, "sym"):
+            return ("isinstance(" + vn + ", _AlSym)")
         elif (al_equal(tlab, "f64-vec") or al_equal(tlab, "f32-vec")):
             return xar_py_elem_guard(xar_impl_len_guard(("isinstance(" + vn + ", list)"), vn, vlen, "py"), vn, "f64")
         elif (al_equal(tlab, "i64-vec") or al_equal(tlab, "i32-vec") or al_equal(tlab, "u8-vec")):
@@ -11009,18 +11238,29 @@ def xar_impl_type_test_ex(tlab: str, vlen: int, elem: str, vn: str, lang: str, t
             return xar_py_elem_guard(xar_impl_len_guard(("isinstance(" + vn + ", list)"), vn, vlen, "py"), vn, elem)
         elif al_equal(tlab, "map"):
             return ("isinstance(" + vn + ", dict)")
+        elif (not (vraws is None)):
+            tmod = xar_tkey_mod(tkey, stbl)
+            cls = xar_py_adt_variant_names(vraws, tmod, env, stbl, kw, None)
+            if (cls is None):
+                return ""
+            elif (tail(cls) is None):
+                return ("isinstance(" + vn + ", " + head(cls) + ")")
+            else:
+                return ("isinstance(" + vn + ", (" + string_join(cls, ", ") + "))")
         elif al_truthy(xar_ident_like_p(tystr)):
             return ("isinstance(" + vn + ", " + tystr + ")")
         else:
             return ""
     elif al_equal(tlab, "bool"):
-        return ("typeof " + vn + " === \"boolean\"")
+        return ("(" + vn + " === null || typeof " + vn + " === \"boolean\")")
     elif al_equal(tlab, "i64"):
         return ("typeof " + vn + " === \"bigint\"")
     elif al_equal(tlab, "f64"):
         return ("typeof " + vn + " === \"number\"")
     elif al_equal(tlab, "str"):
         return ("typeof " + vn + " === \"string\"")
+    elif al_equal(tlab, "sym"):
+        return ("typeof " + vn + " === \"symbol\"")
     elif al_equal(tlab, "f64-vec"):
         return xar_impl_len_guard((vn + " instanceof Float64Array"), vn, vlen, lang)
     elif al_equal(tlab, "f32-vec"):
@@ -11036,27 +11276,47 @@ def xar_impl_type_test_ex(tlab: str, vlen: int, elem: str, vn: str, lang: str, t
         return xar_impl_len_guard(("Array.isArray(" + vn + ")"), vn, vlen, lang)
     elif al_equal(tlab, "map"):
         return (vn + " instanceof Map")
-    elif (al_equal(lang, "js") and al_truthy(xar_ident_like_p(tystr))):
+    elif (not (vraws is None)):
+        tmod = xar_tkey_mod(tkey, stbl)
+        dtag = al_map_get_or(stbl, ("__adt_dtag_" + tkey), "tag")
+        chks = xar_js_adt_tag_checks(vraws, tmod, vn, dtag, lang, env, stbl, kw, None)
+        if (chks is None):
+            return ""
+        elif (tail(chks) is None):
+            return ("(" + vn + " !== null && typeof " + vn + " === \"object\" && " + head(chks) + ")")
+        else:
+            return ("(" + vn + " !== null && typeof " + vn + " === \"object\" && (" + string_join(chks, " || ") + "))")
+    elif (al_equal(lang, "ts") and al_truthy(is_struct)):
+        fnames = stbl.get(tkey)
+        inchks = xar_ts_struct_in_checks(fnames, vn, kw, None)
+        nf = xar_proper_list_len(fnames)
+        if (inchks is None):
+            return ("(" + vn + " !== null && typeof " + vn + " === \"object\" && !Array.isArray(" + vn + ") && !(" + vn + " instanceof Map) && Object.keys(" + vn + ").length === 0)")
+        else:
+            return ("(" + vn + " !== null && typeof " + vn + " === \"object\" && !Array.isArray(" + vn + ") && " + string_join(inchks, " && ") + " && Object.keys(" + vn + ").length === " + str(nf) + ")")
+    elif (al_equal(lang, "js") and
+        al_truthy(xar_ident_like_p(tystr)) and
+        (not al_truthy(xar_js_prim_tyname_p(tystr)))):
         return (vn + " instanceof " + tystr)
     else:
         return ""
 
 # Split dispatcher entries into those carrying a cheap runtime test and those without one.
-def xar_split_testable(entries, lang: str, vn: str, acc_t, acc_u):
+def xar_split_testable(entries, lang: str, vn: str, env, stbl, acc_t, acc_u):
     if (entries is None):
         return (reverse(acc_t), reverse(acc_u))
     else:
         e = head(entries)
-        tst = xar_impl_type_test_ex(al_at(e, 1), al_at(e, 3), al_at(e, 4), vn, lang, al_at(e, 2))
+        tst = xar_impl_type_test_ex(al_at(e, 1), al_at(e, 3), al_at(e, 4), vn, lang, al_at(e, 2), env, stbl)
         if al_num_eq(al_len(tst), 0):
-            return xar_split_testable(tail(entries), lang, vn, acc_t, cons(e, acc_u))
+            return xar_split_testable(tail(entries), lang, vn, env, stbl, acc_t, cons(e, acc_u))
         else:
-            return xar_split_testable(tail(entries), lang, vn, cons(e, acc_t), acc_u)
+            return xar_split_testable(tail(entries), lang, vn, env, stbl, cons(e, acc_t), acc_u)
 
 # Order dispatcher entries so every testable impl is checked before the single untestable impl that
 # becomes the catch-all clause: a catch-all must never shadow a guarded one.
-def xar_order_entries(entries, lang: str, vn: str):
-    tst, unt = xar_split_testable(entries, lang, vn, None, None)
+def xar_order_entries(entries, lang: str, vn: str, env, stbl):
+    tst, unt = xar_split_testable(entries, lang, vn, env, stbl, None, None)
     if (unt is None):
         return tst
     else:
@@ -11135,21 +11395,21 @@ def xar_forwarder_params(mlow: str, tf, impls, env, stbl, lang, kw):
     pn, _pt = xar_prep_struct_fields_in(params, env, stbl, lang, kw, None, None)
     return pn
 
-# Emit the dispatch clauses of a multi-impl forwarder, the last entry staying unguarded so the
-# forwarder always resolves to some impl.
-def xar_forwarder_clauses(entries, pstr: str, vn: str, lang: str, acc: XarStrList) -> str:
+# Emit the dispatch clauses of a multi-impl forwarder; unless `force-guard` is set, the last entry
+# stays unguarded so the forwarder always resolves to some impl.
+def xar_forwarder_clauses(entries, pstr: str, vn: str, lang: str, force_guard: bool, env, stbl, acc: XarStrList) -> str:
     if (entries is None):
         return bytes_concat(reverse(acc))
     else:
         e = head(entries)
-        last = al_bool((tail(entries) is None))
+        last = (al_bool((not al_truthy(force_guard))) and al_bool((tail(entries) is None)))
         test = (
             ""
             if al_truthy(last)
-            else xar_impl_type_test_ex(al_at(e, 1), al_at(e, 3), al_at(e, 4), vn, lang, al_at(e, 2))
+            else xar_impl_type_test_ex(al_at(e, 1), al_at(e, 3), al_at(e, 4), vn, lang, al_at(e, 2), env, stbl)
         )
         call = (al_at(e, 0) + "(" + pstr + ")")
-        return xar_forwarder_clauses(tail(entries), pstr, vn, lang, cons(
+        return xar_forwarder_clauses(tail(entries), pstr, vn, lang, force_guard, env, stbl, cons(
             ((
                 ("    return " + call + "\n")
                 if al_num_eq(al_len(test), 0)
@@ -11163,27 +11423,51 @@ def xar_forwarder_clauses(entries, pstr: str, vn: str, lang: str, acc: XarStrLis
         ))
 
 # Render the monomorphic forwarder for one trait method: a direct alias when a single impl provides
-# it, a first-argument type dispatch when several do.
-def xar_render_forwarder(nm: str, entries0, pns: XarStrList, lang: str, didx: int) -> str:
+# it, a first-argument type dispatch when several do, and fail-closed errors in TypeScript whenever
+# multiple struct impls share identical erased field-name sets.
+def xar_render_forwarder(nm: str, entries0, pns: XarStrList, lang: str, didx: int, env, stbl) -> str:
     note = "Alien resolves this trait method statically; this view forwards to the impls."
     vn = ("" if ((didx < 0) or (didx >= xar_proper_list_len(pns))) else nth(didx, pns))
-    entries = ([head(entries0)] if al_equal(vn, "") else xar_order_entries(entries0, lang, vn))
-    if (tail(entries) is None):
-        if al_equal(lang, "py"):
-            return ("# " + note + "\n" + nm + " = " + al_at(head(entries), 0) + "\n\n")
-        elif al_equal(lang, "ts"):
-            return ("// " + note + "\nexport const " + nm + " = " + al_at(head(entries), 0) + ";\n\n")
+    if (al_equal(lang, "ts") and (not al_equal(vn, "")) and pairp(tail(entries0))):
+        sigmap = xar_ts_collect_struct_sigs(entries0, env, stbl, {})
+        ok_entries, ambigs = xar_ts_split_ambig_structs(entries0, sigmap, env, stbl, {}, None, None)
+        if (not (ambigs is None)):
+            tst, unt = xar_split_testable(ok_entries, "ts", vn, env, stbl, None, None)
+            pstr = string_join(pns, ", ")
+            ok_code = xar_forwarder_clauses(tst, pstr, vn, "ts", True, env, stbl, None)
+            amb_code = xar_ts_ambig_clauses(nm, ambigs, vn, env, stbl, None)
+            tail_code = (
+                ("  throw new Error(" + xar_escape_str(("no matching impl for " + nm)) + ");\n")
+                if (unt is None)
+                else ("  return " + al_at(head(unt), 0) + "(" + pstr + ");\n")
+            )
+            return ("// " + note + "\nexport function " + nm + "(" + xar_ts_any_params(pns, None) + "): any {\n" + ok_code + amb_code + tail_code + "}\n\n")
         else:
-            return ("// " + note + "\nconst " + nm + " = " + al_at(head(entries), 0) + ";\n\n")
+            entries = xar_order_entries(entries0, lang, vn, env, stbl)
+            if (tail(entries) is None):
+                return ("// " + note + "\nexport const " + nm + " = " + al_at(head(entries), 0) + ";\n\n")
+            else:
+                pstr = string_join(pns, ", ")
+                body = xar_forwarder_clauses(entries, pstr, vn, lang, None, env, stbl, None)
+                return ("// " + note + "\nexport function " + nm + "(" + xar_ts_any_params(pns, None) + "): any {\n" + body + "}\n\n")
     else:
-        pstr = string_join(pns, ", ")
-        body = xar_forwarder_clauses(entries, pstr, vn, lang, None)
-        if al_equal(lang, "py"):
-            return ("# " + note + "\ndef " + nm + "(" + pstr + "):\n" + body + "\n")
-        elif al_equal(lang, "ts"):
-            return ("// " + note + "\nexport function " + nm + "(" + xar_ts_any_params(pns, None) + "): any {\n" + body + "}\n\n")
+        entries = ([head(entries0)] if al_equal(vn, "") else xar_order_entries(entries0, lang, vn, env, stbl))
+        if (tail(entries) is None):
+            if al_equal(lang, "py"):
+                return ("# " + note + "\n" + nm + " = " + al_at(head(entries), 0) + "\n\n")
+            elif al_equal(lang, "ts"):
+                return ("// " + note + "\nexport const " + nm + " = " + al_at(head(entries), 0) + ";\n\n")
+            else:
+                return ("// " + note + "\nconst " + nm + " = " + al_at(head(entries), 0) + ";\n\n")
         else:
-            return ("// " + note + "\nfunction " + nm + "(" + pstr + ") {\n" + body + "}\n\n")
+            pstr = string_join(pns, ", ")
+            body = xar_forwarder_clauses(entries, pstr, vn, lang, None, env, stbl, None)
+            if al_equal(lang, "py"):
+                return ("# " + note + "\ndef " + nm + "(" + pstr + "):\n" + body + "\n")
+            elif al_equal(lang, "ts"):
+                return ("// " + note + "\nexport function " + nm + "(" + xar_ts_any_params(pns, None) + "): any {\n" + body + "}\n\n")
+            else:
+                return ("// " + note + "\nfunction " + nm + "(" + pstr + ") {\n" + body + "}\n\n")
 
 # Type every forwarder parameter `any` in TypeScript, since one forwarder spans several impls.
 def xar_ts_any_params(pns: XarStrList, acc: XarStrList) -> str:
@@ -11218,7 +11502,7 @@ def xar_render_trait_forwarders_loop(mlows, tlow, tf, impls, env, stbl, lang, kw
         code = (
             ""
             if al_truthy(skip)
-            else xar_render_forwarder(xar_sanitize_ident(mlow, lang, kw), entries, xar_forwarder_params(mlow, tf, impls, env, stbl, lang, kw), lang, xar_trait_dispatch_idx(mlow, tf))
+            else xar_render_forwarder(xar_sanitize_ident(mlow, lang, kw), entries, xar_forwarder_params(mlow, tf, impls, env, stbl, lang, kw), lang, xar_trait_dispatch_idx(mlow, tf), env, stbl)
         )
         return xar_render_trait_forwarders_loop(tail(mlows), tlow, tf, impls, env, stbl, lang, kw, (acc if al_num_eq(al_len(code), 0) else cons(code, acc)))
 
@@ -22009,24 +22293,80 @@ def xar_erl_vec_elem_guard(base: str, vn: str, elem: str) -> str:
     elif al_equal(elem, "i64"):
         return (base + ", (element(2, " + vn + ") =:= [] orelse is_integer(hd(element(2, " + vn + "))))")
     elif al_equal(elem, "bool"):
-        return (base + ", (element(2, " + vn + ") =:= [] orelse is_boolean(hd(element(2, " + vn + "))))")
+        return (base + ", (element(2, " + vn + ") =:= [] orelse is_boolean(hd(element(2, " + vn + "))) orelse hd(element(2, " + vn + ")) =:= nil)")
     elif al_equal(elem, "str"):
         return (base + ", (element(2, " + vn + ") =:= [] orelse is_list(hd(element(2, " + vn + "))))")
     else:
         return base
 
-# Erlang guard testing one impl's concrete type (including `{al_vec, L}` vectors and length-indexed
-# primitive/generic vectors), or `""` when the type has no cheap guard and becomes the catch-all.
-def xar_erl_type_guard(ty, vn: str) -> str:
+# Resolve a concrete impl type head label (`point`, `color`, `m/color`) to its canonical struct or
+# ADT key in `stbl` using Erlang's module scope, aliases, and unqualified imports.
+def xar_erl_impl_resolve_tkey(tlab: str, env, stbl):
+    if ((stbl is None) or al_num_eq(al_len(tlab), 0)):
+        return None
+    else:
+        n = al_len(tlab)
+        sl = xar_last_slash_loop(tlab, 0, n, -1)
+        if ((sl > 0) and (al_wrap((sl + 1)) < n)):
+            pfx = string_downcase(al_sub(tlab, 0, sl))
+            meml = string_downcase(al_sub(tlab, al_wrap((sl + 1)), n))
+            al = (None if (env is None) else xar_erl_env_aliases(env))
+            tm = (pfx if (al is None) else al_map_get_or(al, pfx, pfx))
+            qk = (tm + "/" + meml)
+            if ((("__is_struct_" + qk) in stbl) or (("__adt_vraws_" + qk) in stbl)):
+                return qk
+            else:
+                return None
+        else:
+            cm = (None if (env is None) else xar_erl_env_curmod(env))
+            uq = (None if (env is None) else xar_erl_env_unqual(env))
+            tm = (None if (uq is None) else uq.get(tlab))
+            ck = (None if (cm is None) else (cm + "/" + tlab))
+            uk = (None if (tm is None) else (tm + "/" + tlab))
+            if ((not (ck is None)) and ((("__is_struct_" + ck) in stbl) or (("__adt_vraws_" + ck) in stbl))):
+                return ck
+            elif ((not (uk is None)) and ((("__is_struct_" + uk) in stbl) or (("__adt_vraws_" + uk) in stbl))):
+                return uk
+            elif ((("__is_struct_" + tlab) in stbl) or (("__adt_vraws_" + tlab) in stbl)):
+                return tlab
+            else:
+                return None
+
+# Build `element(1, X) =:= <tag>` disjuncts for every variant of an Erlang ADT tuple guard.
+def xar_erl_adt_tag_checks(vraws, vn: str, kw, acc):
+    if (not pairp(vraws)):
+        return reverse(acc)
+    else:
+        tag = xar_erl_adt_tag(head(vraws), kw)
+        return xar_erl_adt_tag_checks(tail(vraws), vn, kw, cons(("element(1, " + vn + ") =:= " + tag), acc))
+
+# Compute the Erlang record atom for a resolved struct key (`point` or `m/point`).
+def xar_erl_struct_key_atom(tkey: str, kw, stbl) -> str:
+    sl = xar_last_slash_loop(tkey, 0, al_len(tkey), -1)
+    if ((sl > 0) and
+        (al_wrap((sl + 1)) < al_len(tkey)) and
+        al_truthy(xar_mod_has_type_p(al_sub(tkey, 0, sl), al_sub(tkey, al_wrap((sl + 1)), al_len(tkey)), stbl))):
+        return xar_erl_flat_fn_name(al_sub(tkey, al_wrap((sl + 1)), al_len(tkey)), al_sub(tkey, 0, sl), kw, stbl)
+    else:
+        return xar_erl_flat_fn_name(tkey, None, kw, stbl)
+
+# Erlang guard testing one impl's concrete type (including primitives, nil-inclusive booleans,
+# non-boolean symbols, structs, ADTs, `{al_vec, L}` vectors, and length-indexed vectors), or `""`
+# when the type has no cheap guard and becomes the catch-all.
+def xar_erl_type_guard(ty, vn: str, env, stbl) -> str:
     tlab = xar_ty_head_label(ty)
     vlen = xar_ty_sized_len(ty)
     elem = xar_ty_elem_head(ty)
+    kw = (None if (env is None) else xar_erl_env_kw(env))
+    tkey = xar_erl_impl_resolve_tkey(tlab, env, stbl)
+    vraws = (None if (tkey is None) else stbl.get(("__adt_vraws_" + tkey)))
+    is_struct = (al_bool((not (tkey is None))) and al_bool((("__is_struct_" + tkey) in stbl)))
     if al_equal(tlab, "i64"):
         return ("is_integer(" + vn + ")")
     elif al_equal(tlab, "f64"):
         return ("is_float(" + vn + ")")
     elif al_equal(tlab, "bool"):
-        return ("is_boolean(" + vn + ")")
+        return ("(is_boolean(" + vn + ") orelse " + vn + " =:= nil)")
     elif (al_equal(tlab, "f64-vec") or al_equal(tlab, "f32-vec")):
         base = ("is_tuple(" + vn + "), tuple_size(" + vn + ") =:= 2, element(1, " + vn + ") =:= al_vec, is_list(element(2, " + vn + "))")
         lchk = ((", length(element(2, " + vn + ")) =:= " + str(vlen)) if (vlen >= 0) else "")
@@ -22042,26 +22382,37 @@ def xar_erl_type_guard(ty, vn: str) -> str:
     elif (al_equal(tlab, "str") or al_equal(tlab, "list")):
         return ("is_list(" + vn + ")")
     elif al_equal(tlab, "sym"):
-        return ("is_atom(" + vn + ")")
+        return ("is_atom(" + vn + ") andalso not is_boolean(" + vn + ") andalso " + vn + " =/= nil")
     elif al_equal(tlab, "map"):
         return ("is_map(" + vn + ")")
+    elif al_truthy(is_struct):
+        rname = xar_erl_struct_key_atom(tkey, kw, stbl)
+        return ("is_tuple(" + vn + "), tuple_size(" + vn + ") >= 1, element(1, " + vn + ") =:= " + rname)
+    elif (not (vraws is None)):
+        chks = xar_erl_adt_tag_checks(vraws, vn, kw, None)
+        if (chks is None):
+            return ""
+        elif (tail(chks) is None):
+            return ("is_tuple(" + vn + "), tuple_size(" + vn + ") >= 1, " + head(chks))
+        else:
+            return ("is_tuple(" + vn + "), tuple_size(" + vn + ") >= 1, (" + string_join(chks, " orelse ") + ")")
     else:
         return ""
 
 # Split Erlang impls into those with a guard and those without, so the unguarded one lands last.
-def xar_erl_split_guarded(impls, vn: str, acc_g, acc_u):
+def xar_erl_split_guarded(impls, vn: str, env, stbl, acc_g, acc_u):
     if (impls is None):
         return (reverse(acc_g), reverse(acc_u))
     else:
         _tr, ty = xar_impl_hdr(head(impls))
-        if al_num_eq(al_len(xar_erl_type_guard(ty, vn)), 0):
-            return xar_erl_split_guarded(tail(impls), vn, acc_g, cons(head(impls), acc_u))
+        if al_num_eq(al_len(xar_erl_type_guard(ty, vn, env, stbl)), 0):
+            return xar_erl_split_guarded(tail(impls), vn, env, stbl, acc_g, cons(head(impls), acc_u))
         else:
-            return xar_erl_split_guarded(tail(impls), vn, cons(head(impls), acc_g), acc_u)
+            return xar_erl_split_guarded(tail(impls), vn, env, stbl, cons(head(impls), acc_g), acc_u)
 
 # Order Erlang dispatch impls: every guarded clause first, then the single catch-all clause.
-def xar_erl_order_impls(impls, vn: str):
-    g, u = xar_erl_split_guarded(impls, vn, None, None)
+def xar_erl_order_impls(impls, vn: str, env, stbl):
+    g, u = xar_erl_split_guarded(impls, vn, env, stbl, None, None)
     if (u is None):
         return g
     else:
@@ -22077,16 +22428,16 @@ def xar_erl_param_vars(params, acc: XarStrList) -> XarStrList:
 
 # Emit the guarded clauses of an Erlang trait-method dispatcher, the last impl staying unguarded so
 # the function is total.
-def xar_erl_dispatch_clauses(nm: str, mlow: str, impls, vars: XarStrList, vn: str, kw, stbl, acc: XarStrList) -> str:
+def xar_erl_dispatch_clauses(nm: str, mlow: str, impls, vars: XarStrList, vn: str, env, kw, stbl, acc: XarStrList) -> str:
     if (impls is None):
         return bytes_concat(reverse(acc))
     else:
         traw, ty = xar_impl_hdr(head(impls))
         last = al_bool((tail(impls) is None))
-        g = ("" if al_truthy(last) else xar_erl_type_guard(ty, vn))
+        g = ("" if al_truthy(last) else xar_erl_type_guard(ty, vn, env, stbl))
         call = (xar_erl_flat_fn_name((xar_impl_base_raw(traw, ty) + "-" + mlow), stbl.get("__erl_disp_mod"), kw, stbl) + "(" + string_join(vars, ", ") + ")")
         head_2 = (nm + "(" + string_join(vars, ", ") + ")" + ("" if al_num_eq(al_len(g), 0) else (" when " + g)) + " ->\n    " + call + (".\n\n" if al_truthy(last) else ";\n"))
-        return xar_erl_dispatch_clauses(nm, mlow, tail(impls), vars, vn, kw, stbl, cons(head_2, acc))
+        return xar_erl_dispatch_clauses(nm, mlow, tail(impls), vars, vn, env, kw, stbl, cons(head_2, acc))
 
 # Render the Erlang dispatchers of a trait's multi-impl methods as one guarded multi-clause
 # function each, the idiomatic Erlang stand-in for a dispatch Alien already resolved.
@@ -22115,10 +22466,10 @@ def xar_erl_trait_dispatchers(mlows, tlow, impls, env, stbl, acc: XarStrList) ->
                                                     (
                                                         lambda ordered:
                                                             cons(
-                                                                ("% " + xar_sanitize_comment(("Alien resolves trait method " + mlow + " statically; this view dispatches on the implementing argument."), None) + "\n" + xar_erl_dispatch_clauses(xar_erl_flat_fn_name(mlow, xar_erl_env_curmod(env), kw, stbl), mlow, ordered, vars, (("X" if (vars is None) else head(vars)) if al_equal(vn, "") else vn), kw, stbl, None)),
+                                                                ("% " + xar_sanitize_comment(("Alien resolves trait method " + mlow + " statically; this view dispatches on the implementing argument."), None) + "\n" + xar_erl_dispatch_clauses(xar_erl_flat_fn_name(mlow, xar_erl_env_curmod(env), kw, stbl), mlow, ordered, vars, (("X" if (vars is None) else head(vars)) if al_equal(vn, "") else vn), env, kw, stbl, None)),
                                                                 acc
                                                             )
-                                                    )(([head(defs)] if al_equal(vn, "") else xar_erl_order_impls(defs, vn)))
+                                                    )(([head(defs)] if al_equal(vn, "") else xar_erl_order_impls(defs, vn, env, stbl)))
                                             )(("" if ((didx < 0) or (didx >= xar_proper_list_len(vars))) else nth(didx, vars)))
                                     )(xar_trait_dispatch_idx(mlow, xar_trait_form_of(tlow, stbl)))
                             )(xar_erl_param_vars(params, None))
@@ -23495,14 +23846,86 @@ def xar_cpp_earlier_has_sig_p(impls, target, sig: str, tlow: str, env, stbl) -> 
     else:
         return xar_cpp_earlier_has_sig_p(tail(impls), target, sig, tlow, env, stbl)
 
-# Rename one C++20 impl member when its trait does not own the bare method name, or when an earlier
-# impl already claims the exact same C++ overload signature (such as zero-arg methods or sized
-# vectors of different lengths sharing `std::vector<T>`).
+# Test whether a C++20 parameter-type list contains at least one plain `bool` parameter.
+def xar_cpp_has_bool_pty_p(ptypes) -> bool:
+    if (not pairp(ptypes)):
+        return None
+    elif al_equal(xar_strip_blk_cmts(head(ptypes)), "bool"):
+        return True
+    else:
+        return xar_cpp_has_bool_pty_p(tail(ptypes))
+
+# True when a `bool` impl member should render its body under a per-impl helper and expose a
+# C++20 `std::same_as<bool> || std::same_as<std::nullptr_t>` forwarding template on the trait
+# method name, so string literals (`const char*`) bind to `std::string` instead of `bool` and
+# `nullptr` (`nil`) binds to `bool` instead of `std::string(nullptr)`.
+def xar_cpp_bool_wrap_p(f, d, tlow: str, env, stbl) -> bool:
+    _traw, ty = xar_impl_hdr(f)
+    if (not al_equal(xar_ty_head_label(ty), "bool")):
+        return None
+    else:
+        sig = xar_cpp_member_sig_key(d, tlow, env, stbl)
+        collides = xar_cpp_earlier_has_sig_p(xar_trait_impls(tlow, stbl), f, sig, tlow, env, stbl)
+        if al_truthy(collides):
+            return None
+        else:
+            params = head(tail(tail(d)))
+            if (not ((params is None) or pairp(params))):
+                return None
+            else:
+                _pns, ptypes, has_rest, _pr, _up, _e1 = xar_cpp_bind_params(params, None, env, stbl)
+                return (xar_cpp_has_bool_pty_p(ptypes) if (not al_truthy(has_rest)) else None)
+
+# Assemble template parameters, `requires` clauses, wrapper parameters, and forwarding arguments
+# for a C++20 constrained `bool` trait overload.
+def xar_cpp_bool_wrap_parts(pnames, ptypes, idx: int, acc_tp, acc_req, acc_p, acc_arg):
+    if ((not pairp(pnames)) or (not pairp(ptypes))):
+        return (reverse(acc_tp), reverse(acc_req), reverse(acc_p), reverse(acc_arg))
+    else:
+        pn = head(pnames)
+        pt = head(ptypes)
+        is_bool = al_equal(xar_strip_blk_cmts(pt), "bool")
+        if al_truthy(is_bool):
+            tv = ("XarB" + str(idx))
+            return xar_cpp_bool_wrap_parts(tail(pnames), tail(ptypes), al_wrap((idx + 1)), cons(("typename " + tv), acc_tp), cons(
+                ("(std::same_as<std::decay_t<" + tv + ">, bool> || std::same_as<std::decay_t<" + tv + ">, std::nullptr_t>)"),
+                acc_req
+            ), cons((tv + " " + pn), acc_p), cons(("static_cast<bool>(" + pn + ")"), acc_arg))
+        else:
+            return xar_cpp_bool_wrap_parts(tail(pnames), tail(ptypes), al_wrap((idx + 1)), acc_tp, acc_req, cons((pt + " " + pn), acc_p), cons(("std::move(" + pn + ")"), acc_arg))
+
+# Emit the constrained inline forwarding template overload of one `bool` impl member so `const char*`
+# never beats `std::string` via pointer-to-bool conversion and `nullptr` dispatches to `bool`.
+def xar_cpp_bool_wrap_decl(f, d, tlow: str, env, stbl) -> str:
+    traw, ty = xar_impl_hdr(f)
+    kw = xar_env_kw(env)
+    cm = xar_env_curmod(env)
+    mraw = xar_impl_member_name(d)
+    ov_name = xar_cpp_fn_name_for(xar_cpp_method_raw(tlow, mraw, stbl), cm, kw)
+    helper_name = xar_cpp_fn_name_for((xar_impl_base_raw(traw, ty) + "-" + string_downcase(mraw)), cm, kw)
+    params = head(tail(tail(d)))
+    rest = tail(tail(tail(d)))
+    mod_ctx = xar_env_to_mod_ctx(env)
+    has_ret, raw_ret, _hc, _cs, _rq, _en, _dc, body = xar_split_defun_parts_ev(rest, None)
+    ret_ty_expr, _hrp, _rpred = (
+    xar_split_ret_refinement_tp(raw_ret, stbl, None, mod_ctx)
+    if al_truthy(has_ret)
+    else (None, None, None)
+)
+    pnames, ptypes, _has_rest, _pr, _up, env1 = xar_cpp_bind_params(params, None, env, stbl)
+    inferred_mv = (0 if al_truthy(has_ret) else xar_cpp_body_values_arity(body))
+    ret_ann = (xar_cpp_render_ret_type_tp(ret_ty_expr, kw, env1, stbl, None) if al_truthy(has_ret) else (xar_cpp_tuple_alval_loop(inferred_mv, None) if (inferred_mv >= 2) else "AlVal"))
+    tps, reqs, wps, wargs = xar_cpp_bool_wrap_parts(pnames, ptypes, 0, None, None, None, None)
+    return ("template <" + string_join(tps, ", ") + ">\n" + "requires (" + string_join(reqs, " && ") + ")\n" + "[[nodiscard]] inline " + ret_ann + " " + ov_name + "(" + string_join(wps, ", ") + ") {\n" + "  return " + helper_name + "(" + string_join(wargs, ", ") + ");\n" + "}\n")
+
+# Rename one C++20 impl member when its trait does not own the bare method name, when an earlier
+# impl already claims the exact same C++ overload signature, or when a `bool` impl member is
+# fronted by a constrained forwarding template.
 def xar_cpp_impl_member_for(f, d, tlow: str, env, stbl):
     mraw = xar_impl_member_name(d)
     sig = xar_cpp_member_sig_key(d, tlow, env, stbl)
     collides = xar_cpp_earlier_has_sig_p(xar_trait_impls(tlow, stbl), f, sig, tlow, env, stbl)
-    if al_truthy(collides):
+    if (al_truthy(collides) or al_truthy(xar_cpp_bool_wrap_p(f, d, tlow, env, stbl))):
         traw, ty = xar_impl_hdr(f)
         return xar_impl_member_rename(xar_impl_base_raw(traw, ty), d)
     elif al_truthy(xar_trait_owns_method_p(tlow, string_downcase(mraw), stbl)):
@@ -23538,6 +23961,34 @@ def xar_cpp_concept_args(params, mraw: str, kw, acc: XarStrList) -> str:
         psym, _ht, _ty = xar_split_typed_item(head(params))
         return xar_cpp_concept_args(tail(params), mraw, kw, cons(xar_cpp_concept_pname(mraw, str(psym), kw), acc))
 
+# Emit prototypes (and constrained `bool` forwarding templates) for every member of one impl.
+def xar_cpp_impl_protos_for(f, ds, tlow: str, env, stbl, acc: XarStrList) -> str:
+    if (ds is None):
+        return bytes_concat(reverse(acc))
+    else:
+        d = head(ds)
+        named = xar_cpp_impl_member_for(f, d, tlow, env, stbl)
+        proto = xar_cpp_render_defun_proto(named, "pub", env, stbl)
+        wrap = (
+            xar_cpp_bool_wrap_decl(f, d, tlow, env, stbl)
+            if al_truthy(xar_cpp_bool_wrap_p(f, d, tlow, env, stbl))
+            else ""
+        )
+        return xar_cpp_impl_protos_for(f, tail(ds), tlow, env, stbl, cons((proto + wrap), acc))
+
+# Emit constrained `bool` forwarding templates for an orphan impl whose trait was not declared here.
+def xar_cpp_impl_bool_wraps(f, ds, tlow: str, env, stbl, acc: XarStrList) -> str:
+    if (ds is None):
+        return bytes_concat(reverse(acc))
+    else:
+        d = head(ds)
+        wrap = (
+            (xar_cpp_bool_wrap_decl(f, d, tlow, env, stbl) + "\n")
+            if al_truthy(xar_cpp_bool_wrap_p(f, d, tlow, env, stbl))
+            else ""
+        )
+        return xar_cpp_impl_bool_wraps(f, tail(ds), tlow, env, stbl, (acc if al_num_eq(al_len(wrap), 0) else cons(wrap, acc)))
+
 # Hoist the prototypes of every impl method of a trait above its concept, so unqualified lookup in
 # the concept and in later constrained templates finds the whole overload set.
 def xar_cpp_trait_impl_protos(impls, tlow: str, env, stbl, acc: XarStrList) -> str:
@@ -23545,7 +23996,7 @@ def xar_cpp_trait_impl_protos(impls, tlow: str, env, stbl, acc: XarStrList) -> s
         return bytes_concat(reverse(acc))
     else:
         return xar_cpp_trait_impl_protos(tail(impls), tlow, env, stbl, cons(
-            xar_cpp_impl_protos(xar_cpp_impl_members_named(head(impls), tlow, env, stbl), env, stbl, None),
+            xar_cpp_impl_protos_for(head(impls), xar_impl_members(head(impls)), tlow, env, stbl, None),
             acc
         ))
 
@@ -23584,7 +24035,12 @@ def xar_cpp_render_impl_env(f, env, stbl):
     kw = xar_env_kw(env)
     tlow = string_downcase(traw)
     cname = xar_cpp_trait_name(traw, stbl, kw)
-    return ("// " + xar_cpp_sanitize_comment(("Alien impl (" + cname + " " + xar_ty_expr_label(ty) + ")"), None) + "\n" + xar_cpp_render_impl_defs(xar_cpp_impl_members_named(f, tlow, env, stbl), env, stbl, None))
+    wraps = (
+        xar_cpp_impl_bool_wraps(f, xar_impl_members(f), tlow, env, stbl, None)
+        if (xar_trait_form_of(tlow, stbl) is None)
+        else ""
+    )
+    return ("// " + xar_cpp_sanitize_comment(("Alien impl (" + cname + " " + xar_ty_expr_label(ty) + ")"), None) + "\n" + xar_cpp_render_impl_defs(xar_cpp_impl_members_named(f, tlow, env, stbl), env, stbl, None) + wraps)
 
 # Render the member definitions of a C++20 impl as overloads of the trait method name.
 def xar_cpp_render_impl_defs(ds, env, stbl, acc: XarStrList) -> str:
@@ -29354,7 +29810,10 @@ def xar_cpp_render_includes(prelude, body):
             )
         )
     )
-    need_cstddef = xar_cpp_has_in_either(prelude, body, "std::size_t")
+    need_cstddef = al_or(
+        xar_cpp_has_in_either(prelude, body, "std::size_t"),
+        lambda: xar_cpp_has_in_either(prelude, body, "std::nullptr_t")
+    )
     need_limits = xar_cpp_has_in_either(prelude, body, "std::numeric_limits")
     need_stdexcept = al_or(
         xar_cpp_has_in_either(prelude, body, "std::runtime_error"),
@@ -29373,12 +29832,18 @@ def xar_cpp_render_includes(prelude, body):
                 xar_str_contains_p(prelude, "std::enable_if_t"),
                 lambda: al_or(
                     xar_str_contains_p(prelude, "std::conditional_t"),
-                    lambda: xar_str_contains_p(body, "std::type_identity_t")
+                    lambda: al_or(
+                        xar_str_contains_p(body, "std::type_identity_t"),
+                        lambda: xar_str_contains_p(body, "std::decay_t")
+                    )
                 )
             )
         )
     )
-    need_concepts = xar_cpp_has_in_either(prelude, body, "std::convertible_to")
+    need_concepts = al_or(
+        xar_cpp_has_in_either(prelude, body, "std::convertible_to"),
+        lambda: xar_cpp_has_in_either(prelude, body, "std::same_as")
+    )
     return (("#include <cmath>\n" if al_truthy(need_cmath) else "") + ("#include <concepts>\n" if al_truthy(need_concepts) else "") + ("#include <cstddef>\n" if al_truthy(need_cstddef) else "") + "#include <cstdint>\n" + "#include <functional>\n" + ("#include <limits>\n" if al_truthy(need_limits) else "") + "#include <memory>\n" + "#include <optional>\n" + ("#include <stdexcept>\n" if al_truthy(need_stdexcept) else "") + "#include <string>\n" + ("#include <string_view>\n" if al_truthy(need_sv) else "") + ("#include <tuple>\n" if al_truthy(need_tuple) else "") + ("#include <type_traits>\n" if al_truthy(need_tt) else "") + "#include <unordered_map>\n" + "#include <utility>\n" + "#include <variant>\n" + "#include <vector>\n\n")
 
 # Emit the C++20 view summary header comment and optional file-level effect summary.
@@ -36353,7 +36818,182 @@ def xar_st_w10_render_gaps(td):
         else (al_at(ab, 1) + " " + al_at(cc, 1))
     ))
 
-# Dispatch one numbered self-test case (1..44) in an isolated temp directory for `--st-case` worker subprocesses.
+# Execute rendered JavaScript plus a driver tail under `node` (skipping cleanly when absent) and
+# compare trimmed stdout against `want`.
+# !caps: (!io !fs !exec)
+def xar_st_run_js(td, label, js, tail_2, want):
+    nodeb = xar_which_cached("node", td)
+    if al_equal(nodeb, ""):
+        xar_skip("node", label, (td + "/x"))
+        return True
+    else:
+        r = sys_exec([nodeb, "-"], (js + "\n" + tail_2 + "\n"))
+        return (al_bool(al_num_eq(head(r), 0)) and al_equal(xar_trim(head(tail(r))), want))
+
+# Strip TypeScript annotations via Node `stripTypeScriptTypes` and execute under ESM Node,
+# comparing trimmed stdout against `want` (skipping cleanly when unavailable).
+# !caps: (!io !fs !exec)
+def xar_st_run_ts(td, label, ts, tail_2, want):
+    nodeb = xar_which_cached("node", td)
+    if al_equal(nodeb, ""):
+        xar_skip("node", label, (td + "/x"))
+        return True
+    else:
+        tp = xar_path_join(td, ("run_" + label + ".ts"))
+        _w = write_file(tp, (ts + "\n" + tail_2 + "\n"))
+        js_cmd = ("const fs=require('fs'), m=require('module'), cp=require('child_process');" + "if(typeof m.stripTypeScriptTypes!=='function'){process.stdout.write('NO_STRIP_TS');process.exit(0);}" + "const out=m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8'),{mode:'transform'});" + "const r=cp.spawnSync(process.execPath,['--input-type=module'],{input:out,encoding:'utf8'});" + "if(r.status!==0){process.stderr.write(r.stderr||'ts exec failed');process.exit(r.status||1);}" + "process.stdout.write(r.stdout||'');")
+        r = sys_exec([nodeb, "-e", js_cmd, tp], "")
+        xar_safe_unlink(tp)
+        if (al_num_eq(head(r), 0) and al_equal(nth(1, r), "NO_STRIP_TS")):
+            xar_skip("node(stripTypeScriptTypes)", label, (td + "/x"))
+            return True
+        else:
+            return (al_bool(al_num_eq(head(r), 0)) and al_equal(xar_trim(head(tail(r))), want))
+
+# Compile and execute a rendered C++20 program plus a `main()` driver under `g++ -std=c++20 -Werror`.
+# !caps: (!io !fs !exec)
+def xar_st_run_cpp_one(td, stem, cpp, tail_2, want):
+    cp = xar_path_join(td, (stem + ".cpp"))
+    write_file(cp, (cpp + "\n" + tail_2 + "\n"))
+    ok, _err = xar_compile_run_cpp("g++", cp, td, (want + "\n"))
+    xar_safe_unlink(cp)
+    return ok
+
+# Render one multi-impl trait fixture to py/js/ts/erl/cpp and execute all 5 targets, asserting exact
+# Alien parity on every target.
+# !caps: (!io !fs !exec)
+def xar_st_t10_run5(td, stem, src, py_tail, js_tail, ts_tail, cpp_tail, py_want, js_want, erl_want, cpp_want):
+    pres = xar_parse_lisp(src)
+    if (head(pres) is None):
+        return [None, (stem + ":parse-err")]
+    else:
+        forms = tail(pres)
+        py, _a1, _b1, _c1, _d1 = xar_render_program_src(src, forms, "py", None)
+        js, _a2, _b2, _c2, _d2 = xar_render_program_src(src, forms, "js", None)
+        ts, _a3, _b3, _c3, _d3 = xar_render_program_src(src, forms, "ts", None)
+        erl, _a4, _b4, _c4, _d4 = xar_render_program_src(src, forms, "erl", None)
+        cpp, _a5, _b5, _c5, _d5 = xar_render_program_src(src, forms, "cpp", None)
+        ok_py = xar_st_run_py(td, (stem + "-py"), py, py_tail, py_want)
+        ok_js = xar_st_run_js(td, (stem + "-js"), js, js_tail, js_want)
+        ok_ts = xar_st_run_ts(td, (stem + "-ts"), ts, ts_tail, js_want)
+        ok_erl = xar_st_run_erl(td, (stem + "-erl"), erl, "alien_mod:main()", erl_want)
+        ok_cpp = xar_st_run_cpp_one(td, (stem + "_cpp"), cpp, cpp_tail, cpp_want)
+        ok = (
+            (
+                ((ok_cpp if al_truthy(ok_erl) else None) if al_truthy(ok_ts) else None)
+                if al_truthy(ok_js)
+                else None
+            )
+            if al_truthy(ok_py)
+            else None
+        )
+        return [
+            ok,
+            (stem + "=" + ("P" if al_truthy(ok_py) else "p") + ("J" if al_truthy(ok_js) else "j") + ("T" if al_truthy(ok_ts) else "t") + ("E" if al_truthy(ok_erl) else "e") + ("C" if al_truthy(ok_cpp) else "c"))
+        ]
+
+# Self-test case 45: M4 multi-impl trait dispatch parity across Python, JS, TS, Erlang, and C++20
+# covering `sym`+`bool`, multi-`struct` (`Point`+`Box`), multi-ADT (`Color`+`Shape`+`i64`), `bool`+`str`,
+# module-scoped ADT (`geo/Color`+`i64`, M-C), and fail-closed TS dispatch on identical-field structs (M-D).
+# !caps: (!io !fs !exec)
+def xar_st_t10_multi_impl_traits(td):
+    s_sb = ("(trait (Rank a) (rank ((x a)) -> i64))\n" + "(impl (Rank sym) (def rank ((x sym)) -> i64 (len (str x))))\n" + "(impl (Rank bool) (def rank ((x bool)) -> i64 (if x 1 0)))\n" + "(def main () -> (list i64)\n" + "  (let (((f bool) nil))\n" + "    (list (rank 'abc) (rank 'z) (rank t) (rank f) (rank (equal 1 2)))))\n")
+    s_st = ("(struct Point (px i64) (py i64))\n" + "(struct Box (w i64) (h i64))\n" + "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "(impl (Ord Point) (def cmp ((x Point) (y Point)) -> i64 (- (+ (Point-px x) (Point-py x)) (+ (Point-px y) (Point-py y)))))\n" + "(impl (Ord Box) (def cmp ((x Box) (y Box)) -> i64 (- (* (Box-w x) (Box-h x)) (* (Box-w y) (Box-h y)))))\n" + "(def main () -> (list i64)\n" + "  (let* ((p1 (make-Point 1 2)) (p2 (make-Point 5 5)) (b1 (make-Box 2 3)) (b2 (make-Box 1 1)))\n" + "    (list (cmp p1 p2) (cmp p2 p1) (cmp b1 b2) (cmp b2 b2))))\n")
+    s_adt = ("(data Color (Red (shade i64)) (Blue (shade i64)))\n" + "(data Shape Zero (Circle (r i64)) (Square (s i64)))\n" + "(trait (Rank a) (rank ((x a)) -> i64))\n" + "(impl (Rank Color) (def rank ((x Color)) -> i64 (match x ((Red s) s) ((Blue s) (+ 100 s)))))\n" + "(impl (Rank Shape) (def rank ((x Shape)) -> i64 (match x (Zero 0) ((Circle r) (* 3 r)) ((Square s) (* s s)))))\n" + "(impl (Rank i64) (def rank ((x i64)) -> i64 (+ 1000 x)))\n" + "(def (twice (a Rank)) ((x a)) -> i64 (* 2 (rank x)))\n" + "(def main () -> (list i64)\n" + "  (list (rank (Red 3)) (rank (Blue 3)) (rank (Zero)) (rank (Circle 4)) (rank (Square 5)) (rank 7) (twice (Red 4)) (twice (Blue 4))))\n")
+    s_bs = ("(trait (Show a) (sh ((x a)) -> str))\n" + "(impl (Show bool) (def sh ((x bool)) -> str (if x \"TRUE\" \"FALSE\")))\n" + "(impl (Show str) (def sh ((x str)) -> str (cat \"S:\" x)))\n" + "(def (wrap (a Show)) ((x a)) -> str (sh x))\n" + "(def main () -> (list str)\n" + "  (let (((f bool) nil))\n" + "    (list (sh t) (sh f) (sh (equal 1 2)) (sh \"abc\") (wrap t) (wrap f) (wrap \"hi\"))))\n")
+    s_mod = ("(module geo\n" + "  (export Color Red Blue)\n" + "  (data Color (Red (shade i64)) (Blue (shade i64))))\n" + "(trait (Rank a) (rank ((x a)) -> i64))\n" + "(impl (Rank geo/Color) (def rank ((x geo/Color)) -> i64 (match x ((geo/Red s) s) ((geo/Blue s) (+ 100 s)))))\n" + "(impl (Rank i64) (def rank ((x i64)) -> i64 (+ 1000 x)))\n" + "(def main () -> (list i64) (list (rank (geo/Red 5)) (rank (geo/Blue -3)) (rank 7)))\n")
+    s_dup = ("(struct Point (x i64) (y i64))\n" + "(struct Vec2 (x i64) (y i64))\n" + "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n" + "(impl (Ord Point) (def cmp ((x Point) (y Point)) -> i64 (+ (- (Point-x x) (Point-x y)) (- (Point-y x) (Point-y y)))))\n" + "(impl (Ord Vec2) (def cmp ((x Vec2) (y Vec2)) -> i64 (- (* (Vec2-x x) (Vec2-y x)) (* (Vec2-x y) (Vec2-y y)))))\n" + "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n" + "(def main () -> (list i64)\n" + "  (let* ((p1 (make-Point 1 2)) (p2 (make-Point 5 5)) (v1 (make-Vec2 2 3)) (v2 (make-Vec2 1 1)))\n" + "    (list (cmp p1 p2) (cmp v1 v2) (cmp 10 3))))\n")
+    cpp_vec_i64 = ("#include <iostream>\n" + "int main() { auto v = main_(); for (size_t i = 0; i < v.size(); ++i) std::cout << (i ? \",\" : \"\") << v[i]; std::cout << \"\\n\"; return 0; }")
+    cpp_vec_str = cpp_vec_i64
+    r1 = xar_st_t10_run5(td, "t10_sb", s_sb, "print(main())", "console.log(main().map(String).join(','));", "console.log(main().map(String).join(','));", cpp_vec_i64, "[3, 1, 1, 0, 0]", "3,1,1,0,0", "[3,1,1,0,0]", "3,1,1,0,0")
+    r2 = xar_st_t10_run5(td, "t10_st", s_st, "make_point = Point\nmake_box = Box\npoint_px = lambda p: p.px\npoint_py = lambda p: p.py\nbox_w = lambda b: b.w\nbox_h = lambda b: b.h\nprint(main())", "const makePoint=(px,py)=>new Point(px,py), makeBox=(w,h)=>new Box(w,h), pointPx=p=>p.px, pointPy=p=>p.py, boxW=b=>b.w, boxH=b=>b.h; console.log(main().map(String).join(','));", "const makePoint=(px:bigint,py:bigint):Point=>({px,py}), makeBox=(w:bigint,h:bigint):Box=>({w,h}), pointPx=(p:Point)=>p.px, pointPy=(p:Point)=>p.py, boxW=(b:Box)=>b.w, boxH=(b:Box)=>b.h; console.log(main().map(String).join(','));", cpp_vec_i64, "[-7, 7, 5, 0]", "-7,7,5,0", "[-7,7,5,0]", "-7,7,5,0")
+    r3 = xar_st_t10_run5(td, "t10_adt", s_adt, "print(main())", "console.log(main().map(String).join(','));", "console.log(main().map(String).join(','));", cpp_vec_i64, "[3, 103, 0, 12, 25, 1007, 8, 208]", "3,103,0,12,25,1007,8,208", "[3,103,0,12,25,1007,8,208]", "3,103,0,12,25,1007,8,208")
+    r4 = xar_st_t10_run5(td, "t10_bs", s_bs, "print(main())", "console.log(main().join(','));", "console.log(main().join(','));", cpp_vec_str, "['TRUE', 'FALSE', 'FALSE', 'S:abc', 'TRUE', 'FALSE', 'S:hi']", "TRUE,FALSE,FALSE,S:abc,TRUE,FALSE,S:hi", "[\"TRUE\",\"FALSE\",\"FALSE\",\"S:abc\",\"TRUE\",\"FALSE\",\"S:hi\"]", "TRUE,FALSE,FALSE,S:abc,TRUE,FALSE,S:hi")
+    r5 = xar_st_t10_run5(td, "t10_mod", s_mod, "print(main())", "console.log(main().map(String).join(','));", "console.log(main().map(String).join(','));", cpp_vec_i64, "[5, 97, 1007]", "5,97,1007", "[5,97,1007]", "5,97,1007")
+    p_dup = xar_parse_lisp(s_dup)
+    r6 = (
+        [None, "t10_dup:parse-err"]
+        if (head(p_dup) is None)
+        else (
+            lambda fs:
+                (
+                    lambda py, _a1, _b1, _c1, _d1:
+                        (
+                            lambda js, _a2, _b2, _c2, _d2:
+                                (
+                                    lambda ts, _a3, _b3, _c3, _d3:
+                                        (
+                                            lambda erl, _a4, _b4, _c4, _d4:
+                                                (
+                                                    lambda cpp, _a5, _b5, _c5, _d5:
+                                                        (
+                                                            lambda ok_py:
+                                                                (
+                                                                    lambda ok_js:
+                                                                        (
+                                                                            lambda ok_ts_txt:
+                                                                                (
+                                                                                    lambda ok_ts_run:
+                                                                                        (
+                                                                                            lambda ok_erl:
+                                                                                                (
+                                                                                                    lambda ok_cpp:
+                                                                                                        (
+                                                                                                            lambda ok6:
+                                                                                                                [
+                                                                                                                    ok6,
+                                                                                                                    ("t10_dup=" + ("P" if al_truthy(ok_py) else "p") + ("J" if al_truthy(ok_js) else "j") + ("T" if (al_truthy(ok_ts_txt) and al_truthy(ok_ts_run)) else "t") + ("E" if al_truthy(ok_erl) else "e") + ("C" if al_truthy(ok_cpp) else "c"))
+                                                                                                                ]
+                                                                                                        )((
+                                                                                                                (
+                                                                                                                    (
+                                                                                                                        ((ok_cpp if al_truthy(ok_erl) else None) if al_truthy(ok_ts_run) else None)
+                                                                                                                        if al_truthy(ok_ts_txt)
+                                                                                                                        else None
+                                                                                                                    )
+                                                                                                                    if al_truthy(ok_js)
+                                                                                                                    else None
+                                                                                                                )
+                                                                                                                if al_truthy(ok_py)
+                                                                                                                else None
+                                                                                                            ))
+                                                                                                )(xar_st_run_cpp_one(td, "t10_dup_cpp", cpp, cpp_vec_i64, "-7,5,7"))
+                                                                                        )(xar_st_run_erl(td, "t10_dup-erl", erl, "alien_mod:main()", "[-7,5,7]"))
+                                                                                )(xar_st_run_ts(td, "t10_dup-ts", ts, ("const makePoint=(x:bigint,y:bigint):Point=>({x,y}), makeVec2=(x:bigint,y:bigint):Vec2=>({x,y}), pointX=(p:Point)=>p.x, pointY=(p:Point)=>p.y, vec2X=(v:Vec2)=>v.x, vec2Y=(v:Vec2)=>v.y;\n" + "let e1='', e2='';\n" + "try { cmp(makePoint(1n,2n), makePoint(5n,5n)); } catch (e: any) { e1 = e.message; }\n" + "try { cmp(makeVec2(2n,3n), makeVec2(1n,1n)); } catch (e: any) { e2 = e.message; }\n" + "console.log(String(cmp(10n,3n)) + '|' + String(e1.includes('ambiguous')) + '|' + String(e2.includes('ambiguous')));\n"), "7|true|true"))
+                                                                        )((
+                                                                                al_bool((not al_truthy(xar_str_contains_p(ts, "export const cmp ="))))
+                                                                                if al_truthy(xar_str_contains_p(ts, "ambiguous TypeScript struct dispatch for cmp: Point, Vec2"))
+                                                                                else None
+                                                                            ))
+                                                                )(xar_st_run_js(td, "t10_dup-js", js, "const makePoint=(x,y)=>new Point(x,y), makeVec2=(x,y)=>new Vec2(x,y), pointX=p=>p.x, pointY=p=>p.y, vec2X=v=>v.x, vec2Y=v=>v.y; console.log(main().map(String).join(','));", "-7,5,7"))
+                                                        )(xar_st_run_py(td, "t10_dup-py", py, "make_point = Point\nmake_vec2 = Vec2\npoint_x = lambda p: p.x\npoint_y = lambda p: p.y\nvec2_x = lambda v: v.x\nvec2_y = lambda v: v.y\nprint(main())", "[-7, 5, 7]"))
+                                                )(*(xar_render_program_src(s_dup, fs, "cpp", None)))
+                                        )(*(xar_render_program_src(s_dup, fs, "erl", None)))
+                                )(*(xar_render_program_src(s_dup, fs, "ts", None)))
+                        )(*(xar_render_program_src(s_dup, fs, "js", None)))
+                )(*(xar_render_program_src(s_dup, fs, "py", None)))
+        )(tail(p_dup))
+    )
+    ok = (
+        (
+            (
+                ((al_at(r6, 0) if al_truthy(al_at(r5, 0)) else None) if al_truthy(al_at(r4, 0)) else None)
+                if al_truthy(al_at(r3, 0))
+                else None
+            )
+            if al_truthy(al_at(r2, 0))
+            else None
+        )
+        if al_truthy(al_at(r1, 0))
+        else None
+    )
+    return xar_st_report("t10-multi-impl-traits", ok, (
+        "sym+bool, struct+struct, multi-ADT+i64, bool+str, module-ADT, and TS identical-field fail-closed dispatch verified across Py/JS/TS/Erl/C++20"
+        if al_truthy(ok)
+        else (al_at(r1, 1) + " " + al_at(r2, 1) + " " + al_at(r3, 1) + " " + al_at(r4, 1) + " " + al_at(r5, 1) + " " + al_at(r6, 1))
+    ))
+
+# Dispatch one numbered self-test case (1..45) in an isolated temp directory for `--st-case` worker subprocesses.
 # !caps: (!io !fs !exec !try)
 def xar_st_run_one(idx, td):
     __xar_case_k = idx
@@ -36445,6 +37085,8 @@ def xar_st_run_one(idx, td):
         return xar_st_t9c_traits_all_langs(td)
     elif al_equal(__xar_case_k, 44):
         return xar_st_w10_render_gaps(td)
+    elif al_equal(__xar_case_k, 45):
+        return xar_st_t10_multi_impl_traits(td)
     else:
         return None
 
@@ -36549,7 +37191,7 @@ def xar_st_collect(i, n, td, rmap, all_ok, nskip):
                 print(("[FAIL] self-test case " + str(i) + " exited rc=" + str(rc)))
             return xar_st_collect(al_wrap((i + 1)), n, td, rmap, (al_bool(al_num_eq(rc, 0)) if al_truthy(all_ok) else None), al_wrap((nskip + skp)))
 
-# Orchestrate all 44 built-in `--self-test` checks, report optional-tool skip counts and elapsed
+# Orchestrate all 45 built-in `--self-test` checks, report optional-tool skip counts and elapsed
 # time, clean up the temp dir, and return exit code 0 or 1.
 # !caps: (!io !fs !exec !actors !try)
 def xar_run_self_test():
@@ -36565,6 +37207,7 @@ def xar_run_self_test():
         self_exe = (argv0 if (stringp(argv0) and (string_find(argv0, "/", 0) >= 0)) else "/proc/self/exe")
         order = [
             15,
+            45,
             41,
             40,
             42,
@@ -36612,7 +37255,7 @@ def xar_run_self_test():
         pids = xar_st_spawn_workers(self(), self_exe, td, 6, None)
         rem, pend, active = xar_st_dispatch_init(pids, order, 0, {})
         rmap = xar_st_pool_loop(rem, pend, 6, {}, active)
-        all_ok, nskip = xar_st_collect(1, 44, td, rmap, True, 0)
+        all_ok, nskip = xar_st_collect(1, 45, td, rmap, True, 0)
         ms = xar_format_ms((sys_time_ns() - t0))
         print(("SUMMARY: " + ("all checks PASS" if al_truthy(all_ok) else "FAIL present") + "; SKIP=" + str(nskip) + " optional-tool checks skipped (not counted as PASS)"))
         xar_rm_temp_dir(td)
@@ -36796,8 +37439,8 @@ def xa_cli_main():
             return xar_err(("invalid --st-case index: " + sidx))
         else:
             idx = al_int(sidx)
-            if ((idx < 1) or (idx > 44)):
-                return xar_err(("invalid --st-case index (expected 1..44): " + sidx))
+            if ((idx < 1) or (idx > 45)):
+                return xar_err(("invalid --st-case index (expected 1..45): " + sidx))
             elif al_truthy(xar_st_run_one(idx, nth(2, args))):
                 return 0
             else:

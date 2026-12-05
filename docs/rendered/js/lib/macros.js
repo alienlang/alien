@@ -3,6 +3,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -70,7 +71,7 @@ function macros__validSymP(s) {
   if (((symbolp(s) === null) || (s === null) || al_eq(s, true))) {
     return null;
   } else {
-    const low = stringDowncase(String(s));
+    const low = stringDowncase(al_str(s));
     const n = al_len(low);
     if ((n === 0n)) {
       return null;
@@ -107,7 +108,7 @@ function macros__validSymP(s) {
 /** Restricts valid-sym-p to unqualified local variable names by forbidding module-qualified '/'. */
 // local
 function macros__validBinderP(s) {
-  return (al_truthy(macros__validSymP(s)) ? al_bool((stringFind(String(s), "/", 0n) < 0n)) : null);
+  return (al_truthy(macros__validSymP(s)) ? al_bool((stringFind(al_str(s), "/", 0n) < 0n)) : null);
 }
 
 /** Lowers a macro body list into nil, a bare single form, or (progn ...) to keep expansions minimal. */
@@ -199,7 +200,7 @@ function macros__expandLetOk(bnds, body, rgs, vgs, idx) {
     return macros__seqBody(body);
   } else {
     const b = head(bnds);
-    const rsym = stringToSymbol((String(rgs) + "_" + String(idx)));
+    const rsym = stringToSymbol((al_str(rgs) + "_" + al_str(idx)));
     const rest = macros__expandLetOk(tail(bnds), body, rgs, vgs, (idx + 1n));
     return [
       sym("let"),
@@ -244,7 +245,7 @@ function macros__expandCondLet(clauses, tgs, idx) {
     const rem = tail(clauses);
     if (((pairp(cl) === null) || (macros__properListP(cl) === null))) {
       throw new Error(("cond-let: invalid clause " + formatSexp(cl)));
-    } else if ((symbolp(head(cl)) && al_equal(stringDowncase(String(head(cl))), "else"))) {
+    } else if ((symbolp(head(cl)) && al_equal(stringDowncase(al_str(head(cl))), "else"))) {
       if ((!(rem === null))) {
         throw new Error("cond-let: else clause must be last");
       } else {
@@ -259,7 +260,7 @@ function macros__expandCondLet(clauses, tgs, idx) {
       if ((macros__validBinderP(var_) === null)) {
         throw new Error(("cond-let: invalid binding variable " + formatSexp(var_)));
       } else {
-        const tsym = stringToSymbol((String(tgs) + ("_" + String(idx))));
+        const tsym = stringToSymbol((al_str(tgs) + ("_" + al_str(idx))));
         const thenExpr = ((body === null) ? tsym : [sym("let"), [[var_, tsym]], macros__seqBody(body)]);
         const elseExpr = macros__expandCondLet(rem, tgs, (idx + 1n));
         return [sym("let"), [[tsym, expr]], [sym("if"), tsym, thenExpr, elseExpr]];
@@ -274,7 +275,7 @@ function macros__expandSomeThread(x, forms, sgs, idx) {
   if ((forms === null)) {
     return x;
   } else {
-    const ssym = stringToSymbol((String(sgs) + ("_" + String(idx))));
+    const ssym = stringToSymbol((al_str(sgs) + ("_" + al_str(idx))));
     const stepExpr = macros__threadStep(ssym, head(forms), "some->");
     const rest = tail(forms);
     const nextExpr = ((rest === null) ? stepExpr : macros__expandSomeThread(stepExpr, rest, sgs, (idx + 1n)));
@@ -308,7 +309,7 @@ function macros__expandCondThread(acc, clauses, vgs, idx) {
     if ((rest === null)) {
       return branch;
     } else {
-      const vsym = stringToSymbol((String(vgs) + ("_" + String(idx))));
+      const vsym = stringToSymbol((al_str(vgs) + ("_" + al_str(idx))));
       return [sym("let"), [[vsym, branch]], macros__expandCondThread(vsym, rest, vgs, (idx + 1n))];
     }
   }
@@ -331,7 +332,7 @@ function macros__validFnSymP(s) {
   if ((macros__validSymP(s) === null)) {
     return null;
   } else {
-    const low = stringDowncase(String(s));
+    const low = stringDowncase(al_str(s));
     return (
       al_bool((!(al_equal(low, "_")))) &&
       (
@@ -373,7 +374,7 @@ function macros__parseAdtLet(arg1, rest, defC1, defC2, who) {
   const body = (al_truthy(hc) ? tail(rest) : rest);
   if ((al_truthy(hc) && (!(al_truthy(macros__validFnSymP(c1)) && al_truthy(macros__validFnSymP(c2)))))) {
     throw new Error((who + ": invalid constructor pair " + formatSexp(arg1)));
-  } else if ((al_truthy(hc) && al_equal(stringDowncase(String(c1)), stringDowncase(String(c2))))) {
+  } else if ((al_truthy(hc) && al_equal(stringDowncase(al_str(c1)), stringDowncase(al_str(c2))))) {
     throw new Error((who + ": constructor pair must be distinct " + formatSexp(arg1)));
   } else if ((macros__properListP(bnds) === null)) {
     throw new Error((who + ": bindings must be a proper list"));
@@ -396,7 +397,7 @@ function macros__expandLetResult(bnds, body, rgs, idx, okCtor, errCtor) {
     const b = head(bnds);
     const var_ = head(b);
     const expr = nth(1n, b);
-    const rsym = stringToSymbol((String(rgs) + ("_" + String(idx))));
+    const rsym = stringToSymbol((al_str(rgs) + ("_" + al_str(idx))));
     const rest = macros__expandLetResult(tail(bnds), body, rgs, (idx + 1n), okCtor, errCtor);
     return [
       sym("let"),
@@ -420,7 +421,7 @@ function macros__expandLetSome(bnds, body, ogs, idx, someCtor, noneCtor) {
     const b = head(bnds);
     const var_ = head(b);
     const expr = nth(1n, b);
-    const osym = stringToSymbol((String(ogs) + ("_" + String(idx))));
+    const osym = stringToSymbol((al_str(ogs) + ("_" + al_str(idx))));
     const rest = macros__expandLetSome(tail(bnds), body, ogs, (idx + 1n), someCtor, noneCtor);
     return [
       sym("let"),
@@ -460,7 +461,7 @@ function macros__validTypeIdentP(s) {
   return (
     al_truthy(macros__validBinderP(s))
       ? (() => {
-        const low = stringDowncase(String(s));
+        const low = stringDowncase(al_str(s));
         return (
           al_bool((stringFind(low, "|", 0n) >= 0n)) ||
           al_bool((stringFind(
@@ -483,7 +484,7 @@ function macros__checkNewtypeTparams(ps, seen) {
     const tp = head(ps);
     const low = (
       al_truthy(macros__validTypeIdentP(tp))
-        ? stringDowncase(String(tp))
+        ? stringDowncase(al_str(tp))
         : (() => { throw new Error(("newtype: invalid type parameter " + formatSexp(tp))); })()
     );
     if (al_truthy(member(low, seen))) {
@@ -507,7 +508,7 @@ function macros__checkNewtypeHdr(hdr) {
     al_truthy(macros__properListP(hdr)) &&
     al_truthy(macros__validTypeIdentP(head(hdr))))) {
     if (pairp(tail(hdr))) {
-      return macros__checkNewtypeTparams(tail(hdr), [stringDowncase(String(head(hdr)))]);
+      return macros__checkNewtypeTparams(tail(hdr), [stringDowncase(al_str(head(hdr)))]);
     } else {
       throw new Error(("newtype: generic type header expects at least 1 type parameter " + formatSexp(hdr)));
     }
@@ -522,7 +523,7 @@ function macros__validTypeSymP(s) {
   return (
     symbolp(s)
       ? (() => {
-        const low = stringDowncase(String(s));
+        const low = stringDowncase(al_str(s));
         const n = al_len(low);
         return (
           (n > 0n)
@@ -581,7 +582,7 @@ function macros__doWithShadowedP(bfLow, bnds) {
     return null;
   } else {
     return (
-      al_equal(stringDowncase(String(head(head(bnds)))), bfLow)
+      al_equal(stringDowncase(al_str(head(head(bnds)))), bfLow)
         ? true
         : macros__doWithShadowedP(bfLow, tail(bnds))
     );
@@ -596,7 +597,7 @@ function macros__expandDoWith(bf, bnds, body, dgs, idx) {
   } else {
     const b = head(bnds);
     const var_ = head(b);
-    const p = (al_equal(String(var_), "_") ? stringToSymbol((String(dgs) + ("_" + String(idx)))) : var_);
+    const p = (al_equal(al_str(var_), "_") ? stringToSymbol((al_str(dgs) + ("_" + al_str(idx)))) : var_);
     const k = [sym("lambda"), [p], macros__expandDoWith(bf, tail(bnds), body, dgs, (idx + 1n))];
     return [bf, nth(1n, b), k];
   }
@@ -706,7 +707,7 @@ function macros__condTo(expr, ...clauses) {
     return expr;
   } else {
     const vgs = sym("v#");
-    const v0 = stringToSymbol((String(vgs) + "_0"));
+    const v0 = stringToSymbol((al_str(vgs) + "_0"));
     return [sym("let"), [[v0, expr]], macros__expandCondThread(v0, clauses, vgs, 1n)];
   }
 }
@@ -771,8 +772,8 @@ function macros__newtype(hdr, baseType, ...rest) {
   const field = ((rest === null) ? sym("val") : ((pairp(rest) && (tail(rest) === null)) ? (() => {
     const f = head(rest);
     if ((al_truthy(macros__validBinderP(f)) &&
-      (!(al_equal(String(f), "_"))) &&
-      (!(al_equal(stringDowncase(String(f)), "p"))))) {
+      (!(al_equal(al_str(f), "_"))) &&
+      (!(al_equal(stringDowncase(al_str(f)), "p"))))) {
       return f;
     } else {
       throw new Error(("newtype: invalid field name " + formatSexp(f)));
@@ -801,7 +802,7 @@ function macros__doWith(bindFn, bindings, ...body) {
     if ((bindings === null)) {
       return [sym("let"), [[sym("bf#"), bindFn]], macros__seqBody(body)];
     } else if ((symbolp(bindFn) &&
-      (macros__doWithShadowedP(stringDowncase(String(bindFn)), bindings) === null))) {
+      (macros__doWithShadowedP(stringDowncase(al_str(bindFn)), bindings) === null))) {
       return macros__expandDoWith(bindFn, bindings, body, sym("d#"), 0n);
     } else {
       const bfsym = sym("bf#");
@@ -814,7 +815,7 @@ function macros__doWith(bindFn, bindings, ...body) {
 // local
 function macros__adtLetSuccessArm(ctor, var_, scrutinee, rest) {
   if (al_eq(var_, sym("_"))) {
-    const payload = stringToSymbol((String(scrutinee) + "_value"));
+    const payload = stringToSymbol((al_str(scrutinee) + "_value"));
     return [[ctor, payload], [sym("let"), [[var_, payload]], rest]];
   } else {
     return [[ctor, var_], rest];

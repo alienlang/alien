@@ -3,6 +3,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -180,7 +181,7 @@ function xaAcrPRewriteLinkHook(nm, userFns) {
 /** Return t iff AIR type ty (a string or symbol) is the tagged `val` representation. */
 // local
 function xaAcrPValTypeP(ty) {
-  return (al_bool((!(ty === null))) && al_equal(String(ty), "val"));
+  return (al_bool((!(ty === null))) && al_equal(al_str(ty), "val"));
 }
 
 /** Return t iff every parameter entry in params is AIR type `val` (no raw i64/f64/ptr representation). */
@@ -246,7 +247,7 @@ function xaAcrPValRetsP(rets) {
 // local
 function xaAcrPCheckHookSite(hk, tgt, ops, dstsOkP, valtbl, fnName, opstr) {
   if ((!(xaListLen(ops) === nth(2n, hk)))) {
-    throw new Error(("acr-pass: hook stub " + tgt + " called with " + String(xaListLen(ops)) + " argument(s) in " + fnName + " (" + opstr + "), expected " + String(nth(2n, hk))));
+    throw new Error(("acr-pass: hook stub " + tgt + " called with " + al_str(xaListLen(ops)) + " argument(s) in " + fnName + " (" + opstr + "), expected " + al_str(nth(2n, hk))));
   } else if ((!(al_truthy(xaAcrPAllValOpsP(ops, valtbl))))) {
     throw new Error(("acr-pass: hook stub " + tgt + " called with a non-val argument in " + fnName + " (" + opstr + ")"));
   } else if ((!al_truthy(dstsOkP))) {
@@ -846,7 +847,7 @@ function xaAcrPAuditSexpStk(stk, where) {
         return xaAcrPAuditSexpStk(rest, where);
       }
     } else if (symbolp(x)) {
-      const s = String(x);
+      const s = al_str(x);
       if (al_truthy(xaAcrPForbiddenSymP(s))) {
         throw new Error(xaCat4("acr-pass: unsupported runtime reference in ", where, ": ", s));
       } else {
@@ -897,7 +898,7 @@ function xaAcrPVarResultsP(attrs) {
     return null;
   } else if ((!pairp(attrs))) {
     return null;
-  } else if (al_equal(String(head(attrs)), "var-results")) {
+  } else if (al_equal(al_str(head(attrs)), "var-results")) {
     return true;
   } else {
     return xaAcrPVarResultsP(tail(attrs));
@@ -917,7 +918,7 @@ function xaAcrPCheckHookStub(fn, hk) {
   if ((!(al_truthy(xaAcrPFnDeclaresCapP(fn, nth(1n, hk)))))) {
     throw new Error(xaCat4("acr-pass: hook stub ", nm, " must declare !", xaAcrPHookCapStr(nth(1n, hk))));
   } else if ((!(xaListLen(params) === nth(2n, hk)))) {
-    throw new Error(("acr-pass: hook stub " + nm + " takes " + String(xaListLen(params)) + " parameter(s), expected " + String(nth(2n, hk))));
+    throw new Error(("acr-pass: hook stub " + nm + " takes " + al_str(xaListLen(params)) + " parameter(s), expected " + al_str(nth(2n, hk))));
   } else if ((!al_truthy(xaAcrPAllValParamsP(params)))) {
     throw new Error(xaCat3("acr-pass: hook stub ", nm, " must take only val parameters (no raw i64/f64 representation)"));
   } else if (((!al_truthy(xaAcrPValRetsP(xaAirFnRets(fn)))) ||
@@ -960,7 +961,7 @@ function xaAcrPAuditOpsStk(stk, fnName, opstr) {
     const rest = tail(stk);
     const tag = xaAirVOpTag(a);
     if (al_eq(tag, sym("imm-sym"))) {
-      const s = String(xaAirVOpArg1(a));
+      const s = al_str(xaAirVOpArg1(a));
       if (al_truthy(xaAcrPForbiddenSymP(s))) {
         throw new Error(xaCat3("acr-pass: unsupported runtime symbol in ", fnName, xaCat4(" (", opstr, "): ", s)));
       } else {
@@ -986,7 +987,7 @@ function xaAcrPSendMoveAttrP(attrs) {
   if ((!pairp(attrs))) {
     return null;
   } else if ((pairp(head(attrs)) &&
-    al_equal(String(head(head(attrs))), "send-move") &&
+    al_equal(al_str(head(head(attrs))), "send-move") &&
     pairp(tail(head(attrs))) &&
     (al_equal(nth(1n, head(attrs)), "i64-vec") || al_equal(nth(1n, head(attrs)), "f64-vec")))) {
     return true;
@@ -1002,7 +1003,7 @@ function xaAcrPSendMoveAttrP(attrs) {
 // local
 function xaAcrPRwInst(ins, fnName, userFns, valtbl) {
   const op = xaAirInstOp(ins);
-  const opstr = String(op);
+  const opstr = al_str(op);
   const args = xaAirInstArgs(ins);
   if (al_equal(opstr, "call.rt")) {
     const tgt = xaAirVCalleeName(args);
@@ -1079,7 +1080,7 @@ function xaAcrPRwInst(ins, fnName, userFns, valtbl) {
       }
     }
   } else if ((al_equal(opstr, "l.sym.addr") || al_equal(opstr, "l.sym-addr"))) {
-    const tgt = (pairp(args) ? String(xaAirVOpArg1(head(args))) : "");
+    const tgt = (pairp(args) ? al_str(xaAirVOpArg1(head(args))) : "");
     if (al_truthy(xaAcrPForbiddenSymP(tgt))) {
       throw new Error(xaCat4("acr-pass: unsupported l.sym.addr target in ", fnName, ": ", tgt));
     } else if ((!(xaAcrPRewriteLinkHook(tgt, userFns) === null))) {
@@ -1104,7 +1105,7 @@ function xaAcrPRwTerm(term, fnName, userFns, valtbl, rets) {
     return cons(null, 0n);
   } else {
     const op = xaAirTermOp(term);
-    const opstr = String(op);
+    const opstr = al_str(op);
     const args = xaAirTermArgs(term);
     if (al_equal(opstr, "tailcall.rt")) {
       const tgt = xaAirVCalleeName(args);
@@ -1201,7 +1202,7 @@ function xaAcrPCollectSuccInsts(insts, i, n, blkidx, seen, acc) {
     return cons(seen, acc);
   } else {
     const ins = xaAirVInstAt(insts, i);
-    const opstr = String(xaAirInstOp(ins));
+    const opstr = al_str(xaAirInstOp(ins));
     if ((al_equal(opstr, "h.catch.enter") || al_equal(opstr, "h.case"))) {
       const r = xaAcrPCollectSuccArgs(xaAirInstArgs(ins), blkidx, seen, acc);
       return xaAcrPCollectSuccInsts(insts, al_wrap((i + 1n)), n, blkidx, head(r), tail(r));
@@ -1282,7 +1283,7 @@ function xaAcrPCheckNoPtrParams(params, fnName, blkName) {
   if ((params === null)) {
     return true;
   } else {
-    const pty = String(xaAirVParamType(head(params)));
+    const pty = al_str(xaAirVParamType(head(params)));
     if (al_equal(pty, "ptr")) {
       throw new Error(xaCat4("acr-pass: cycle header has raw ptr block parameter in ", fnName, " block ", blkName));
     } else {
@@ -1304,7 +1305,7 @@ function xaAcrPInsertAfterCloSelf(insts, pollInst, acc) {
     return reverse(cons(pollInst, acc));
   } else {
     const ins = head(insts);
-    const opstr = String(xaAirInstOp(ins));
+    const opstr = al_str(xaAirInstOp(ins));
     if (al_equal(opstr, "l.clo.self")) {
       return xaAcrPInsertAfterCloSelf(tail(insts), pollInst, cons(ins, acc));
     } else {
@@ -1532,7 +1533,7 @@ function xaAcrVerifyModPar(mod, allowPrivP) {
     const modAttrs = xaAirModAttrs(mod);
     const ep = (
       ((allowPrivP === null) && al_truthy(xaAirVHasAttrP(modAttrs, "privileged")))
-        ? [("[AIR verify] " + (String(xaAirModName(mod)) + ": Module declares privileged attr without allow-privileged-p"))]
+        ? [("[AIR verify] " + (al_str(xaAirModName(mod)) + ": Module declares privileged attr without allow-privileged-p"))]
         : null
     );
     const modPrivP = (al_truthy(allowPrivP) ? xaAirVHasAttrP(modAttrs, "privileged") : null);
@@ -2174,14 +2175,14 @@ function xaAcrCfgResolve(rawVec, i, nb, lblMap, jtblMap, fnName, icAcc, scAcc, e
     })() : (al_eq(tkind, sym("jtbl")) ? (() => {
       const jhit = ((jtblMap === null) ? null : xaSbGet(targ, jtblMap));
       if ((!(jhit === null))) {
-        const tgts = xaAcrCfgResolveJtblTgts(tail(jhit), lblMap, fnName, String(targ), null, null);
+        const tgts = xaAcrCfgResolveJtblTgts(tail(jhit), lblMap, fnName, al_str(targ), null, null);
         if ((tgts === null)) {
-          throw new Error(("acr-cfg: empty jump table " + (String(targ) + (" in " + fnName))));
+          throw new Error(("acr-cfg: empty jump table " + (al_str(targ) + (" in " + fnName))));
         } else {
           return cons(tgts, null);
         }
       } else if ((!(jtblMap === null))) {
-        throw new Error(xaCat4("acr-cfg: jump table ", String(targ), " missing from .data metadata in ", fnName));
+        throw new Error(xaCat4("acr-cfg: jump table ", al_str(targ), " missing from .data metadata in ", fnName));
       } else {
         const loc = xaAcrCfgScanLocalJtbl(rawVec, nextBid, nb, null);
         const tgts = ((!(loc === null)) ? loc : xaAcrCfgAllJtblTargets(rawVec, 0n, nb, null));
@@ -2191,7 +2192,7 @@ function xaAcrCfgResolve(rawVec, i, nb, lblMap, jtblMap, fnName, icAcc, scAcc, e
           return cons(tgts, null);
         }
       }
-    })() : (al_eq(tkind, sym("jmp-r")) ? cons(null, ("jmp-r:" + String(targ))) : cons(s0, null)))));
+    })() : (al_eq(tkind, sym("jmp-r")) ? cons(null, ("jmp-r:" + al_str(targ))) : cons(s0, null)))));
     return xaAcrCfgResolve(rawVec, al_wrap((i + 1n)), nb, lblMap, jtblMap, fnName, cons(icnt, icAcc), cons(head(res), scAcc), cons(tail(res), exAcc));
   }
 }
@@ -2329,7 +2330,7 @@ function xaAcrCfgCheckJtblCovered(rawVec, i, nb, hasIn, fnName) {
     const lbls = nth(6n, al_at(rawVec, i));
     if (((al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjta_")) || al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjtd_"))) &&
       (!(al_truthy(xaSbHasP(i, hasIn)))))) {
-      throw new Error(xaCat4("acr-cfg: unclaimed jump-table target in ", fnName, " at block ", String(i)));
+      throw new Error(xaCat4("acr-cfg: unclaimed jump-table target in ", fnName, " at block ", al_str(i)));
     } else {
       return xaAcrCfgCheckJtblCovered(rawVec, al_wrap((i + 1n)), nb, hasIn, fnName);
     }
@@ -2386,7 +2387,7 @@ function xaAcrCfgDfsPaths(stk, state, mx, icntV, succsV, fnName, prefix) {
       if ((dv === null)) {
         return xaAcrCfgDfsPaths(cons(cons(v, cons(0n, al_at(succsV, v))), cons(cons(u, cons(best, tail(rem))), rest)), xaSbPut(v, -1n, state), mx, icntV, succsV, fnName, prefix);
       } else if ((dv === -1n)) {
-        throw new Error(xaCat4(prefix, fnName, " at block ", String(v)));
+        throw new Error(xaCat4(prefix, fnName, " at block ", al_str(v)));
       } else {
         return xaAcrCfgDfsPaths(cons(cons(u, cons(((dv > best) ? dv : best), tail(rem))), rest), state, mx, icntV, succsV, fnName, prefix);
       }
@@ -2433,7 +2434,7 @@ function xaAcrVerifyPostRaCfgNorm(fnName, insts, jtblMap) {
       const _e = xaAcrCfgCheckEntryTail(roots, new Map(), succsV, extV, fnName);
       const mx = xaAcrCfgAllPaths(0n, nb, null, 0n, icntV, succsV, fnName, "acr-cfg: poll-free cycle detected in ");
       if ((mx > 100000n)) {
-        throw new Error(xaCat4("acr-cfg: straight-line non-poll bound exceeded in ", fnName, " max=", String(mx)));
+        throw new Error(xaCat4("acr-cfg: straight-line non-poll bound exceeded in ", fnName, " max=", al_str(mx)));
       } else {
         return cons(true, mx);
       }
@@ -2554,13 +2555,13 @@ function xaAcrStAttrsCapP(attrs, c) {
     return null;
   } else if ((stringp(c) &&
     pairp(head(attrs)) &&
-    al_equal(String(head(head(attrs))), "cap") &&
+    al_equal(al_str(head(head(attrs))), "cap") &&
     pairp(tail(head(attrs))) &&
-    al_equal(String(nth(1n, head(attrs))), c))) {
+    al_equal(al_str(nth(1n, head(attrs))), c))) {
     return true;
   } else if ((numberp(c) &&
     pairp(head(attrs)) &&
-    al_equal(String(head(head(attrs))), "caps") &&
+    al_equal(al_str(head(head(attrs))), "caps") &&
     pairp(tail(head(attrs))) &&
     al_equal(nth(1n, head(attrs)), c))) {
     return true;
@@ -2579,7 +2580,7 @@ function xaAcrStCapInsts(insts, i, n, rtName, c, miss, pres) {
     return cons(miss, pres);
   } else {
     const ins = xaAirVInstAt(insts, i);
-    if ((al_equal(String(xaAirInstOp(ins)), "call.rt") &&
+    if ((al_equal(al_str(xaAirInstOp(ins)), "call.rt") &&
       al_equal(xaAirVCalleeName(xaAirInstArgs(ins)), rtName))) {
       if (al_truthy(xaAcrStAttrsCapP(xaAirInstAttrs(ins), c))) {
         return xaAcrStCapInsts(insts, al_wrap((i + 1n)), n, rtName, c, miss, al_wrap((pres + 1n)));
@@ -2605,7 +2606,7 @@ function xaAcrStCapBlks(blks, b, nb, rtName, c, acc) {
     const tailP = (
       al_bool((!(tm === null))) &&
       (
-        al_equal(String(xaAirTermOp(tm)), "tailcall.rt") &&
+        al_equal(al_str(xaAirTermOp(tm)), "tailcall.rt") &&
         al_equal(xaAirVCalleeName(xaAirTermArgs(tm)), rtName)
       )
     );
@@ -2621,7 +2622,7 @@ function xaAcrStAssertHookCap(fns, rtName, c, acc) {
     if (((head(acc) === 0n) && (tail(acc) > 0n))) {
       return true;
     } else {
-      throw new Error(("acr-pass-selftest FAILED: hook sites of " + rtName + " missing (cap " + String(c) + "): " + formatSexp(acc)));
+      throw new Error(("acr-pass-selftest FAILED: hook sites of " + rtName + " missing (cap " + al_str(c) + "): " + formatSexp(acc)));
     }
   } else {
     const blks = xaAirFnBlocks(head(fns));
@@ -2659,7 +2660,7 @@ function xaAcrStScanInsts(insts, i, n, rtM, cloM) {
     return cons(rtM, cloM);
   } else {
     const ins = xaAirVInstAt(insts, i);
-    const op = String(xaAirInstOp(ins));
+    const op = al_str(xaAirInstOp(ins));
     const tgt = xaAirVCalleeName(xaAirInstArgs(ins));
     if (al_equal(op, "call.rt")) {
       return xaAcrStScanInsts(insts, al_wrap((i + 1n)), n, xaSbPut(tgt, true, rtM), cloM);
@@ -2682,7 +2683,7 @@ function xaAcrStScanBlks(blks, i, nb, rtM, cloM) {
     const r0 = xaAcrStScanInsts(insts, 0n, xaAirVNinsts(insts), rtM, cloM);
     const tm = xaAirBlkTerm(blk);
     const rt1 = (
-      ((!(tm === null)) && al_equal(String(xaAirTermOp(tm)), "tailcall.rt"))
+      ((!(tm === null)) && al_equal(al_str(xaAirTermOp(tm)), "tailcall.rt"))
         ? xaSbPut(xaAirVCalleeName(xaAirTermArgs(tm)), true, head(r0))
         : head(r0)
     );
@@ -3609,6 +3610,6 @@ function xaAcrSelftestPass() {
     xaAcrStAssert(al_eq(head(jtOk), true), "exact jump-table wiring rejected a valid dispatch");
   }
   xaAcrStFrontFastPath();
-  return ("acr-pass-selftest ok: funcs=" + String(head(cv)) + " rewrites=" + String(nth(1n, stats)) + " polls=" + String(nth(2n, stats)) + " max_nonpoll=" + String(tail(cv)));
+  return ("acr-pass-selftest ok: funcs=" + al_str(head(cv)) + " rewrites=" + al_str(nth(1n, stats)) + " polls=" + al_str(nth(2n, stats)) + " max_nonpoll=" + al_str(tail(cv)));
 }
 

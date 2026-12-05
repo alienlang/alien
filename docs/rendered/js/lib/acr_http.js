@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -693,7 +694,7 @@ function acr_http__formatStatusLine(code) {
     }
     default:
     {
-      return ("HTTP/1.1 " + String(code) + " " + acr_http__statusReason(code) + "\r\n");
+      return ("HTTP/1.1 " + al_str(code) + " " + acr_http__statusReason(code) + "\r\n");
     }
   }
 }
@@ -2028,7 +2029,7 @@ function acr_http__sanitizeHdrStr(s) {
 function acr_http__formatCookiesLoop(ks, cookies0, acc) {
   const cookies = ((0n === 1n) ? sym("cs") : cookies0);
   if (pairp(cookies)) {
-    return acr_http__formatCookiesLoop(ks, tail(cookies), cons((ks + ": " + acr_http__sanitizeHdrStr(String(head(cookies))) + "\r\n"), acc));
+    return acr_http__formatCookiesLoop(ks, tail(cookies), cons((ks + ": " + acr_http__sanitizeHdrStr(al_str(head(cookies))) + "\r\n"), acc));
   } else {
     return acc;
   }
@@ -2045,7 +2046,7 @@ function acr_http__formatHeadersTracked(hdrs, keys, acc, hasCl, hasConn, hasTe, 
     return [acc, hasCl, hasConn, hasTe, hasHost];
   } else {
     const k0 = head(keys);
-    const name = acr_http__trimOws(String(k0));
+    const name = acr_http__trimOws(al_str(k0));
     const n = al_len(name);
     const cl = ((n === 14n) ? acr_http__eqCiSliceP(name, 0n, 14n, "content-length") : null);
     const te = ((n === 17n) ? acr_http__eqCiSliceP(name, 0n, 17n, "transfer-encoding") : null);
@@ -2060,7 +2061,7 @@ function acr_http__formatHeadersTracked(hdrs, keys, acc, hasCl, hasConn, hasTe, 
           al_truthy(acr_http__eqCiSliceP(name, 0n, 10n, "set-cookie")) &&
           ((v === null) || pairp(v)))
           ? acr_http__formatCookiesLoop(name, v, acc)
-          : cons((name + ": " + acr_http__sanitizeHdrStr(String(v)) + "\r\n"), acc)
+          : cons((name + ": " + acr_http__sanitizeHdrStr(al_str(v)) + "\r\n"), acc)
       );
       return acr_http__formatHeadersTracked(hdrs, tail(keys), lines, (al_truthy(hasCl) ? hasCl : cl), (
         al_truthy(hasConn)
@@ -2108,10 +2109,10 @@ function acr_http__headersCloseLoop(hdrs, keys) {
     return null;
   } else {
     const k0 = head(keys);
-    const name = acr_http__trimOws(String(k0));
+    const name = acr_http__trimOws(al_str(k0));
     if (((al_len(name) === 10n) &&
       al_truthy(acr_http__eqCiSliceP(name, 0n, 10n, "connection")) &&
-      al_truthy(acr_http__headerHasTokenCiP(acr_http__sanitizeHdrStr(String(hdrs.get(k0))), "close")))) {
+      al_truthy(acr_http__headerHasTokenCiP(acr_http__sanitizeHdrStr(al_str(hdrs.get(k0))), "close")))) {
       return true;
     } else {
       return acr_http__headersCloseLoop(hdrs, tail(keys));
@@ -2167,7 +2168,7 @@ function acr_http__bodyLengthText(size) {
   if ((size < 100n)) {
     return al_at(["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99"], size);
   } else {
-    return String(size);
+    return al_str(size);
   }
 }
 
@@ -2207,7 +2208,7 @@ function acr_http__formatHttpResponseWire(resp0, keepAlive, headP) {
   } else if (((hlen === 1n) && hdrs.has("content-type"))) {
     const ct = hdrs.get("content-type");
     const line = acr_http__canonicalContentTypeLine(ct);
-    return acr_http__formatSimpleResponse(statusLine, ((line === null) ? ("content-type: " + acr_http__sanitizeHdrStr(String(ct)) + "\r\n") : line), connHdr, body, al_len(body0), noBody);
+    return acr_http__formatSimpleResponse(statusLine, ((line === null) ? ("content-type: " + acr_http__sanitizeHdrStr(al_str(ct)) + "\r\n") : line), connHdr, body, al_len(body0), noBody);
   } else {
     const keepCl = al_or(
       (al_truthy(headP) ? al_bool((!al_truthy(noBody))) : null),
@@ -2221,7 +2222,7 @@ function acr_http__formatHttpResponseWire(resp0, keepAlive, headP) {
     const h2 = (
       (al_truthy(noBody) || al_truthy(hasCl) || al_truthy(hasTe))
         ? h1
-        : cons(("content-length: " + String(al_len(body0)) + "\r\n"), h1)
+        : cons(("content-length: " + al_str(al_len(body0)) + "\r\n"), h1)
     );
     const h3 = (
       al_truthy(hasConn)
@@ -2608,7 +2609,7 @@ function acr_http__stripFramingLoop(hdrs, keys) {
     return hdrs;
   } else {
     const k0 = head(keys);
-    const name = acr_http__trimOws(String(k0));
+    const name = acr_http__trimOws(al_str(k0));
     const n = al_len(name);
     const drop = al_or(
       ((n === 14n) ? acr_http__eqCiSliceP(name, 0n, 14n, "content-length") : null),
@@ -2629,7 +2630,7 @@ function acr_http__copyStrHeaders(hdrs, keys, acc) {
     return acc;
   } else {
     const k0 = head(keys);
-    return acr_http__copyStrHeaders(hdrs, tail(keys), mapPut(acc, String(k0), String(hdrs.get(k0))));
+    return acr_http__copyStrHeaders(hdrs, tail(keys), mapPut(acc, al_str(k0), al_str(hdrs.get(k0))));
   }
 }
 
@@ -2680,7 +2681,7 @@ function acr_http__acrHttpSendFile(req, status, headers, path) {
     const h2 = (
       al_truthy(acr_http__statusNoBodyP(status))
         ? h1
-        : cons(("content-length: " + String(size) + "\r\n"), h1)
+        : cons(("content-length: " + al_str(size) + "\r\n"), h1)
     );
     const h3 = cons((al_truthy(kaEff) ? "connection: keep-alive\r\n" : "connection: close\r\n"), h2);
     const wire = bytesConcat(reverse(cons("\r\n", h3)));
@@ -3314,7 +3315,7 @@ function acr_http__httpListenerSpecs(listeners, reaper, pollMs, idx) {
   } else {
     return cons(
       sup.acrChildSpec(
-        stringToSymbol(("http-listener-" + String(idx))),
+        stringToSymbol(("http-listener-" + al_str(idx))),
         (() => {
           return acr_http__acceptLoopActor(head(listeners), reaper, pollMs);
         })
@@ -3948,7 +3949,7 @@ function acr_http__formatHttpRequestWire(host, port, method, reqPath, headers, b
   const hasConn = al_at(ft, 2n);
   const hasTe = al_at(ft, 3n);
   const hasHost = al_at(ft, 4n);
-  const h2 = (al_truthy(hasHost) ? h1 : cons(("Host: " + host + ":" + String(port) + "\r\n"), h1));
+  const h2 = (al_truthy(hasHost) ? h1 : cons(("Host: " + host + ":" + al_str(port) + "\r\n"), h1));
   const h3 = (
     al_truthy(hasConn)
       ? h2
@@ -3959,7 +3960,7 @@ function acr_http__formatHttpRequestWire(host, port, method, reqPath, headers, b
       al_truthy(hasTe) ||
       ((al_len(reqBody) === 0n) && (al_equal(method, "GET") || al_equal(method, "HEAD"))))
       ? h3
-      : cons(("Content-Length: " + String(al_len(reqBody)) + "\r\n"), h3)
+      : cons(("Content-Length: " + al_str(al_len(reqBody)) + "\r\n"), h3)
   );
   const parts = ((al_len(reqBody) > 0n) ? cons(reqBody, cons("\r\n", h4)) : cons("\r\n", h4));
   return bytesConcat(reverse(parts));
@@ -4571,7 +4572,7 @@ function acr_http__poolHeadersSafeP(headers, keys) {
   if ((keys === null)) {
     return true;
   } else {
-    const name = acr_http__asciiLower(acr_http__trimOws(String(head(keys))));
+    const name = acr_http__asciiLower(acr_http__trimOws(al_str(head(keys))));
     return (
       (!(al_equal(name, "transfer-encoding") ||
         al_equal(name, "content-length") ||
@@ -4687,7 +4688,7 @@ function acr_http__poolRequestImpl(pool, host, port, method, path, headers, body
   } else {
     const wire = acr_http__formatHttpRequestWire(host, port, method, reqPath, headers, body, true);
     const nonce = net.acrMonotonicNs();
-    const key = (host + ":" + String(port));
+    const key = (host + ":" + al_str(port));
     const ioMs = ((timeoutMs < 0n) ? 15000n : ((timeoutMs > 86400000n) ? 86400000n : timeoutMs));
     const deadline = al_wrap((nonce + 2000000000n));
     send(pool, AcrHttp__HttpPoolCheckout(self(), nonce, key, deadline));

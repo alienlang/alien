@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -190,7 +191,7 @@ export namespace acr_grpc {
     if (((code >= 0n) && (code <= 16n))) {
       return nth(code, names);
     } else {
-      return ("CODE_" + String(code));
+      return ("CODE_" + al_str(code));
     }
   }
 
@@ -759,9 +760,9 @@ export namespace acr_grpc {
     if ((ms <= 0n)) {
       return "0m";
     } else if ((ms <= 99999999n)) {
-      return (String(ms) + "m");
+      return (al_str(ms) + "m");
     } else {
-      return (String(imin(al_wrap((al_wrap(al_div(ms, 1000n)) + ((al_mod(ms, 1000n) === 0n) ? 0n : 1n))), 99999999n)) + "S");
+      return (al_str(imin(al_wrap((al_wrap(al_div(ms, 1000n)) + ((al_mod(ms, 1000n) === 0n) ? 0n : 1n))), 99999999n)) + "S");
     }
   }
 
@@ -1911,8 +1912,8 @@ export namespace acr_grpc {
   function gsStatusPairs(status: bigint, message: string, md: ReadonlyMap<string, string>): readonly [string, string][] {
     const base = (
       (al_len(message) === 0n)
-        ? [cons("grpc-status", String(status))]
-        : [cons("grpc-status", String(status)), cons("grpc-message", grpcPctEncode(message))]
+        ? [cons("grpc-status", al_str(status))]
+        : [cons("grpc-status", al_str(status)), cons("grpc-message", grpcPctEncode(message))]
     );
     return append(base, gsCustomPairs(md));
   }
@@ -1969,7 +1970,7 @@ export namespace acr_grpc {
   /** Send an HTTP-level error response (no gRPC status) and end the stream. */
   // local
   function gsHttpError(st: GsConn, sid: bigint, status: bigint): GsConn {
-    return gsEmitHeaders(st, sid, [cons(":status", String(status)), cons("content-type", "text/plain")], true);
+    return gsEmitHeaders(st, sid, [cons(":status", al_str(status)), cons("content-type", "text/plain")], true);
   }
 
   /** Send a trailers-only gRPC response (HEADERS with :status 200, grpc-status and END_STREAM). */
@@ -2467,7 +2468,7 @@ export namespace acr_grpc {
     }
     if (false) {
       if ((!(al_len(frames) === 1n))) {
-        return gsDrop(gsTrailersOnly(st, sid, 13n, ("unary request must carry exactly one message, got " + String(al_len(frames))), new Map()), sid);
+        return gsDrop(gsTrailersOnly(st, sid, 13n, ("unary request must carry exactly one message, got " + al_str(al_len(frames))), new Map()), sid);
       } else if (al_truthy(pb.grpcframeCompressed(head(frames)))) {
         return gsDrop(gsTrailersOnly(st, sid, 13n, "compressed message without grpc-encoding", new Map()), sid);
       } else if ((al_len(pb.grpcframePayload(head(frames))) > grpcserveroptsMaxRecv(gsconnOpts(st)))) {
@@ -4008,7 +4009,7 @@ export namespace acr_grpc {
       return null;
     } else {
       const tr = h2.h2tcptransport(fd);
-      const auth = (host + ":" + String(port));
+      const auth = (host + ":" + al_str(port));
       const c = h2.acrH2ConnectTransportOpts(tr, auth, "http", grpcClientMaxBody());
       if ((c === null)) {
         return null;
@@ -4029,7 +4030,7 @@ export namespace acr_grpc {
       return null;
     } else {
       const tr = grpctlslinkTransport(link);
-      const auth = (((al_len(sni) > 0n) ? sni : host) + ":" + String(port));
+      const auth = (((al_len(sni) > 0n) ? sni : host) + ":" + al_str(port));
       const c = h2.acrH2ConnectTransportOpts(tr, auth, "https", grpcClientMaxBody());
       if ((c === null)) {
         return null;
@@ -4093,7 +4094,7 @@ export namespace acr_grpc {
       if (((code < 0n) && (!(status === 200n)))) {
         return makeGrpcstreamresponse(
           grpcHttpStatusToCode(status),
-          ("HTTP status " + String(status)),
+          ("HTTP status " + al_str(status)),
           null,
           headers,
           trailers
@@ -4121,7 +4122,7 @@ export namespace acr_grpc {
     if (false) {
       return makeGrpcstreamresponse(
         ((code === 8n) ? 1n : ((code === 7n) ? 14n : 13n)),
-        ("stream reset (HTTP/2 error " + String(code) + ")"),
+        ("stream reset (HTTP/2 error " + al_str(code) + ")"),
         null,
         new Map(),
         new Map()
@@ -4130,7 +4131,7 @@ export namespace acr_grpc {
     if (false) {
       return makeGrpcstreamresponse(
         14n,
-        ("connection GOAWAY (HTTP/2 error " + String(code) + ")"),
+        ("connection GOAWAY (HTTP/2 error " + al_str(code) + ")"),
         null,
         new Map(),
         new Map()
@@ -4260,7 +4261,7 @@ export namespace acr_grpc {
     } else if ((!(al_len(msgs) === 1n))) {
       return makeGrpcresponse(
         13n,
-        ("unary response must carry exactly one message, got " + String(al_len(msgs))),
+        ("unary response must carry exactly one message, got " + al_str(al_len(msgs))),
         "",
         hs,
         ts

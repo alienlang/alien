@@ -24069,6 +24069,8 @@
                (xa-be-a64-emit-add-off-onto 29 31 16 17)
                (cons (list 'str-x 31 29 0))
                (cons (list 'stur-x 31 29 -8))
+               ;; Ignore SIGPIPE like the Linux _start (sys-exec stdin writes to an exited child return EPIPE)
+               (cons (list 'bl "rt_sigaction_ign_pipe"))
                (cons (list 'bl "xa_init_program"))
                (cons (list 'bl "rt_freeze_const_globals"))))
          (a5b (if (and (stringp entry-fn-lbl) (fx> (len entry-fn-lbl) 0))

@@ -39669,8 +39669,9 @@ func xaBeA64EmitDarwinMainSized(entryFnLbl any, tgtDesc any, nurseryBytes any) a
 		__th_12 := xaBeA64EmitAddOffOnto(29, 31, 16, 17, __th_11)
 		__th_13 := alCons([]any{alSym("str-x"), 31, 29, 0}, __th_12)
 		__th_14 := alCons([]any{alSym("stur-x"), 31, 29, -8}, __th_13)
-		__th_15 := alCons([]any{alSym("bl"), "xa_init_program"}, __th_14)
-		return alCons([]any{alSym("bl"), "rt_freeze_const_globals"}, __th_15)
+		__th_15 := alCons([]any{alSym("bl"), "rt_sigaction_ign_pipe"}, __th_14)
+		__th_16 := alCons([]any{alSym("bl"), "xa_init_program"}, __th_15)
+		return alCons([]any{alSym("bl"), "rt_freeze_const_globals"}, __th_16)
 	}()
 	a5b := func() any { if (stringp(entryFnLbl) && (alLen(entryFnLbl) > 0)) { return alCons([]any{alSym("bl"), entryFnLbl}, a5) }; return alCons([]any{alSym("movz"), 0, 0, 0}, a5) }()
 	a5c := func() any {

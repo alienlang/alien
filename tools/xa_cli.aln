@@ -3336,8 +3336,25 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
               (if tmp-bin (xac-safe-unlink bin-path) nil)
               nrc)))))))
 
+;; Compiler argv for an Apple --acr object: the AArch64 ACR object compiler (Mach-O, kqueue reactor, machine-level
+;; pthread trampoline). iOS targets always build a library, like the stock object path.
+(def xac-apple-acr-obj-argv ((opts xac-Opts) (compiler str) (obj-path str)) -> xac-StrList
+  (let* ((r0 (reverse (list compiler "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" (xac-target-name opts)
+                            "--out-obj" obj-path)))
+         (r1 (xac-push-opt-flag r0 "--lib" (xac-effective-lib-p opts)))
+         (r2 (xac-push-opt-kv r1 "--lib-prefix" (get opts "lib-prefix")))
+         (r3 (cons (if (get opts "o2") "-O2" "-O1") r2))
+         (r4 (xac-push-opt-kv r3 "--file" (get opts "file"))))
+    (reverse r4)))
+
 ;; Build deterministic compiler argv for --out-obj compilation (and --link-* temp object emission).
 (def xac-obj-compile-argv ((opts xac-Opts) (compiler str) (obj-path str)) -> xac-StrList
+  (if (and (get opts "acr") (xac-apple-target-p opts))
+    (xac-apple-acr-obj-argv opts compiler obj-path)
+    (xac-stock-obj-compile-argv opts compiler obj-path)))
+
+;; Build the stock-runtime compiler argv for --out-obj compilation.
+(def xac-stock-obj-compile-argv ((opts xac-Opts) (compiler str) (obj-path str)) -> xac-StrList
   (let* ((r0 (reverse (list compiler "--call" "xa-compile-air-obj-cli" "--" "--target" (xac-target-name opts) "--out-obj" obj-path)))
          (r1 (xac-push-opt-flag r0 "--lib" (xac-effective-lib-p opts)))
          (r2 (xac-push-opt-kv r1 "--lib-prefix" (get opts "lib-prefix")))
@@ -3975,6 +3992,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                       (null (get opts "acr-workers"))
                       (null (get opts "no-actor-fastpath"))
                       (not (xac-a64-target-p opts))
+                      (not (xac-apple-target-p opts))
                       (xac-acr-source-actor-free-p file-p)))
          (opts0 (if acr-fp
                   (put opts "acr-fastpath" t)
@@ -7729,11 +7747,26 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        ((get opts "no-actor-fastpath")
         (cons "cli" "--no-actor-fastpath requires --acr (or --runtime acr)"))
        (t nil)))
-    ((xac-apple-target-p opts)
-     (cons "compile" (cat "--acr is not supported on " (get opts "target") " (deferred to Phase 2B)")))
-    ((not (xac-elf-exe-target-p opts))
-     (cons "compile" (cat "--acr is not supported on " (get opts "target") " (ACR targets: x86-64-linux, aarch64-linux)")))
-    ((or (xac-obj-mode-p opts) (get opts "lib"))
+    ;; Apple targets: --acr builds a Mach-O object with the kqueue reactor through xa-acr-compile-a64-obj-cli, which
+    ;; takes one --file plus --lib/--lib-prefix/-O2; reject every flag it cannot honor instead of dropping it.
+    ((and (xac-apple-target-p opts) (not (xac-obj-mode-p opts)))
+     (cons "compile" (cat "--acr on " (get opts "target") " builds a Mach-O object: use --out-obj (or --link-*)")))
+    ((and (xac-apple-target-p opts) (or (get opts "acr-coop") (get opts "acr-rt-qos")))
+     (cons "compile" (cat "--acr-coop and --acr-rt-qos are not supported for " (get opts "target") " ACR objects")))
+    ((and (xac-apple-target-p opts) (or (not (null (get opts "acr-workers"))) (get opts "no-actor-fastpath")))
+     (cons "cli" "--acr-workers / --no-actor-fastpath apply to --acr runs; set ALIEN_ACR_WORKERS in the host process"))
+    ((and (xac-apple-target-p opts)
+          (or (not (null (get opts "manifest"))) (not (null (get opts "emit-header")))
+              (not (null (get opts "emit-modulemap"))) (not (null (get opts "minos")))
+              (not (null (get opts "sdk-version")))))
+     (cons "compile" (cat "--acr on " (get opts "target")
+                          " supports only --file, --lib, --lib-prefix and -O2 (emit headers with a stock --out-obj build)")))
+    ((and (xac-apple-target-p opts) (or (get opts "strict-types") (get opts "no-typecheck")))
+     (cons "compile" (cat "--acr on " (get opts "target") " does not support --strict-types or --no-typecheck")))
+    ((and (not (xac-apple-target-p opts)) (not (xac-elf-exe-target-p opts)))
+     (cons "compile" (cat "--acr is not supported on " (get opts "target")
+                          " (ACR targets: x86-64-linux, aarch64-linux, and Apple --out-obj objects)")))
+    ((and (not (xac-apple-target-p opts)) (or (xac-obj-mode-p opts) (get opts "lib")))
      (cons "compile" "--acr can only be used with ELF compilation (--file or --aln-manifest)"))
     ((and (get opts "acr-coop") (get opts "o2"))
      (cons "compile" "--acr-coop cannot be combined with -O2"))

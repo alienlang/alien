@@ -3,6 +3,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -268,7 +269,7 @@ function xaObjLblName(lbl) {
   if (stringp(lbl)) {
     return lbl;
   } else {
-    return (".Lxa_blk_" + String(lbl));
+    return (".Lxa_blk_" + al_str(lbl));
   }
 }
 
@@ -291,7 +292,7 @@ function xaObjNumLblDef(nm, textM, dataM, seen, defs) {
   } else if (dataM.has(nm)) {
     return cons(xaObjMkSym(xaObjLblName(nm), sym("data"), xaObjLblOff(dataM, nm), 0n, sym("obj")), defs);
   } else {
-    throw new Error(("xa-obj: relocation against undefined block label " + String(nm)));
+    throw new Error(("xa-obj: relocation against undefined block label " + al_str(nm)));
   }
 }
 
@@ -445,7 +446,7 @@ function xaObjElfSecShndx(sec) {
   } else if ((al_eq(sec, sym("bss")) || al_equal(sec, "bss"))) {
     return 3n;
   } else {
-    throw new Error(("xa-obj-elf-emit: invalid section " + String(sec)));
+    throw new Error(("xa-obj-elf-emit: invalid section " + al_str(sec)));
   }
 }
 
@@ -458,7 +459,7 @@ function xaObjElfSecSize(sec, textSz, dataSz, bssSz) {
   } else if ((al_eq(sec, sym("bss")) || al_equal(sec, "bss"))) {
     return bssSz;
   } else {
-    throw new Error(("xa-obj-elf-emit: invalid section " + String(sec)));
+    throw new Error(("xa-obj-elf-emit: invalid section " + al_str(sec)));
   }
 }
 
@@ -615,7 +616,7 @@ function xaObjElfPushRela(rOff, symIdx, rType, rAddend, acc) {
 /** Fail-closed check that addend fits within small PIC signed 32-bit range (±2 GiB). */
 function xaObjElfChkPicAddend(a, ctx) {
   if (((a < -2147483648n) || (a > 2147483647n))) {
-    throw new Error(("xa-obj-elf-emit: small-PIC addend overflow in " + (ctx + (": " + String(a)))));
+    throw new Error(("xa-obj-elf-emit: small-PIC addend overflow in " + (ctx + (": " + al_str(a)))));
   } else {
     return a;
   }
@@ -629,7 +630,7 @@ function xaObjElfResolveLocal(skind, sname, localM) {
   } else {
     const lsec = xaObjSymSec(ldef);
     if ((!(xaObjElfSecShndx(lsec) === xaObjElfSecShndx(skind)))) {
-      throw new Error(("xa-obj-elf-emit: section mismatch for symbol " + (sname + (": expected " + (String(skind) + (", got " + String(lsec)))))));
+      throw new Error(("xa-obj-elf-emit: section mismatch for symbol " + (sname + (": expected " + (al_str(skind) + (", got " + al_str(lsec)))))));
     } else {
       return cons(xaObjElfSecShndx(skind), xaObjSymOff(ldef));
     }
@@ -656,7 +657,7 @@ function xaObjElfEmitX64Treloc(r, textSz, localM, extIdxM, acc) {
   const nextoff = xaObjTrNextoff(r);
   const delta = ((nextoff > off) ? al_wrap((nextoff - off)) : 4n);
   if (((off < 0n) || ((off + 4n) > textSz))) {
-    throw new Error(("xa-obj-elf-emit: x86-64 text reloc offset out of bounds: " + String(off)));
+    throw new Error(("xa-obj-elf-emit: x86-64 text reloc offset out of bounds: " + al_str(off)));
   } else if ((al_eq(kind, sym("x64-plt32")) || al_equal(kind, "x64-plt32"))) {
     if ((al_eq(skind, sym("ext")) || al_equal(skind, "ext"))) {
       const sidx = xaObjElfResolveExt(sname, extIdxM);
@@ -682,7 +683,7 @@ function xaObjElfEmitX64Treloc(r, textSz, localM, extIdxM, acc) {
       return xaObjElfPushRela(off, head(lr), 2n, ra, acc);
     }
   } else {
-    throw new Error(("xa-obj-elf-emit: unsupported x86-64 text reloc kind: " + String(kind)));
+    throw new Error(("xa-obj-elf-emit: unsupported x86-64 text reloc kind: " + al_str(kind)));
   }
 }
 
@@ -694,7 +695,7 @@ function xaObjElfEmitA64Treloc(r, textSz, localM, extIdxM, acc) {
   const sname = xaObjTrSname(r);
   const addend = xaObjTrAddend(r);
   if (((off < 0n) || ((off + 4n) > textSz) || (!((off & 3n) === 0n)))) {
-    throw new Error(("xa-obj-elf-emit: AArch64 text reloc offset invalid/unaligned: " + String(off)));
+    throw new Error(("xa-obj-elf-emit: AArch64 text reloc offset invalid/unaligned: " + al_str(off)));
   } else if ((al_eq(kind, sym("a64-call26")) ||
     al_equal(kind, "a64-call26") ||
     al_eq(kind, sym("a64-jump26")) ||
@@ -743,7 +744,7 @@ function xaObjElfEmitA64Treloc(r, textSz, localM, extIdxM, acc) {
     xaObjElfChkPicAddend(ra, sname);
     return xaObjElfPushRela(off, sidx, rtype, ra, acc);
   } else {
-    throw new Error(("xa-obj-elf-emit: unsupported AArch64 text reloc kind: " + String(kind)));
+    throw new Error(("xa-obj-elf-emit: unsupported AArch64 text reloc kind: " + al_str(kind)));
   }
 }
 
@@ -772,7 +773,7 @@ function xaObjElfEmitDrelocs(drelocs, rtype, dataSz, localM, extIdxM, acc) {
     const sname = xaObjDrSname(r);
     const addend = xaObjDrAddend(r);
     if (((off < 0n) || ((off + 8n) > dataSz))) {
-      throw new Error(("xa-obj-elf-emit: data reloc offset out of bounds: " + String(off)));
+      throw new Error(("xa-obj-elf-emit: data reloc offset out of bounds: " + al_str(off)));
     } else {
       const nacc = (
         (al_eq(skind, sym("ext")) || al_equal(skind, "ext"))
@@ -865,7 +866,7 @@ function xaObjElfEmit(bundle) {
   const arch = xaObjBArch(bundle);
   const isX64 = al_equal(arch, "x86-64");
   const isA64 = al_equal(arch, "aarch64");
-  const eMachine = (al_truthy(isX64) ? 62n : (al_truthy(isA64) ? 183n : (() => { throw new Error(("xa-obj-elf-emit: unsupported arch " + String(arch))); })()));
+  const eMachine = (al_truthy(isX64) ? 62n : (al_truthy(isA64) ? 183n : (() => { throw new Error(("xa-obj-elf-emit: unsupported arch " + al_str(arch))); })()));
   const textP = xaObjBText(bundle);
   const dataP = xaObjBData(bundle);
   const textSz = xaObjElfPayloadLen(textP);

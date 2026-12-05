@@ -1,9 +1,10 @@
-// [Alien pure view (ts) | 1006 fns, 0 structs | 35 effectful]
+// [Alien pure view (ts) | 1005 fns, 0 structs | 35 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -323,7 +324,7 @@ export function xanFormatMs(dtNs: unknown): string {
   const tenths = al_div((safeDt + 50000n), 100000n);
   const whole = al_div(tenths, 10n);
   const frac = al_mod(tenths, 10n);
-  return (String(whole) + "." + String(frac));
+  return (al_str(whole) + "." + al_str(frac));
 }
 
 /** Recognize a literal byte prefix without an interpreted per-byte loop. */
@@ -464,7 +465,7 @@ export function xanHasF64P(stk: readonly unknown[]): boolean {
 export function xanParseLisp(src: string): XanResPair {
   const r = tryParseLisp(src);
   if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
-    return cons(null, ("parse error: " + String(al_at(r, 1n))));
+    return cons(null, ("parse error: " + al_str(al_at(r, 1n))));
   } else if (al_truthy(xanHasF64P([al_at(r, 1n)]))) {
     return cons(
       null,
@@ -528,7 +529,7 @@ export function xanTylenLenOp(s: unknown): unknown {
 
 /** Strip a valid leading '!' uniqueness prefix from a container type name and lowercase it. */
 export function xanUnbangTypeStr(sym_2: unknown): unknown {
-  const s = stringDowncase((symbolp(sym_2) ? String(sym_2) : sym_2));
+  const s = stringDowncase((symbolp(sym_2) ? al_str(sym_2) : sym_2));
   if (((al_len(s) > 1n) && (al_at(s, 0n) === 33n))) {
     const base = al_sub(s, 1n, al_len(s));
     if (al_truthy(xanBangBaseP(base))) {
@@ -762,7 +763,7 @@ export function xanKnownPrimTypeP(sym_2: unknown): unknown {
 
 /** Return true if a token is the '->' return-type separator symbol. */
 export function xanArrowSymP(x: unknown): unknown {
-  return (symbolp(x) && al_equal(String(x), "->"));
+  return (symbolp(x) && al_equal(al_str(x), "->"));
 }
 
 /** Return true if a symbol begins with '!' (capability annotation or uniqueness sigil). */
@@ -770,7 +771,7 @@ export function xanSymBangP(x: unknown): unknown {
   return (
     symbolp(x)
       ? (() => {
-        const s = String(x);
+        const s = al_str(x);
         return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
       })()
       : null
@@ -815,7 +816,7 @@ export function xanEffVarP(x: unknown): unknown {
           ? (
             (!(al_eq(x, true)))
               ? (() => {
-                const raw = String(x);
+                const raw = al_str(x);
                 return (
                   (al_len(raw) > 1n)
                     ? (
@@ -852,9 +853,9 @@ export function xanCapFormP(c0: unknown): unknown {
 /** Parse a single capability symbol or in-scope effect variable, rejecting removed !pure and undeclared effects. */
 export function xanParseOneCap(sym_2: unknown, epSet: unknown): unknown {
   if ((!symbolp(sym_2))) {
-    return xanErrCat("Unknown capability annotation: ", String(sym_2));
+    return xanErrCat("Unknown capability annotation: ", al_str(sym_2));
   } else {
-    const raw = String(sym_2);
+    const raw = al_str(sym_2);
     if (((al_len(raw) < 2n) || (!(al_at(raw, 0n) === 33n)))) {
       return xanErrCat("Unknown capability annotation: ", raw);
     } else {
@@ -885,7 +886,7 @@ export function xanParseCapListLoop(xs: unknown, hasother: unknown, acc: unknown
   } else {
     return xanLetOk((pr(xanParseOneCap(head(xs), epSet)))(), (() => {
       const sep = ((tail(acc) === null) ? "" : " ");
-      const nacc = cons(String(head(xs)), cons(sep, acc));
+      const nacc = cons(al_str(head(xs)), cons(sep, acc));
       return xanParseCapListLoop(tail(xs), true, nacc, epSet);
     })());
   }
@@ -896,9 +897,9 @@ export function xanParseFnCapSpec(c0: unknown, epSet: unknown): unknown {
   if (symbolp(c0)) {
     const pr = xanParseOneCap(c0, epSet);
     if ((head(pr) === null)) {
-      return [sym("effect"), tail(pr), String(c0)];
+      return [sym("effect"), tail(pr), al_str(c0)];
     } else {
-      return [sym("effect"), null, String(c0)];
+      return [sym("effect"), null, al_str(c0)];
     }
   } else if ((pairp(c0) && al_truthy(xanProperListP(c0)))) {
     const res = xanParseCapListLoop(c0, null, ["("], epSet);
@@ -923,7 +924,7 @@ export function xanValidFnEffListP(xs: unknown, epSet: unknown): unknown {
     if ((!symbolp(c))) {
       return null;
     } else {
-      const raw = String(c);
+      const raw = al_str(c);
       if (((al_len(raw) < 2n) || (!(al_at(raw, 0n) === 33n)))) {
         return null;
       } else {
@@ -944,7 +945,7 @@ export function xanValidFnEffP(eff: unknown, epSet: unknown): unknown {
   if ((eff === null)) {
     return true;
   } else if (symbolp(eff)) {
-    const raw = String(eff);
+    const raw = al_str(eff);
     if (((al_len(raw) < 2n) || (!(al_at(raw, 0n) === 33n)))) {
       return null;
     } else {
@@ -1000,7 +1001,7 @@ export function xanNormFnEffList(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return acc;
   } else {
-    return xanNormFnEffList(tail(xs), xanInsertStrSorted(stringDowncase(String(head(xs))), acc));
+    return xanNormFnEffList(tail(xs), xanInsertStrSorted(stringDowncase(al_str(head(xs))), acc));
   }
 }
 
@@ -1009,7 +1010,7 @@ export function xanNormFnEff(eff: unknown): unknown {
   if ((eff === null)) {
     return null;
   } else if (symbolp(eff)) {
-    const s = stringDowncase(String(eff));
+    const s = stringDowncase(al_str(eff));
     if (al_equal(s, "!pure")) {
       return null;
     } else {
@@ -1024,7 +1025,7 @@ export function xanNormFnEff(eff: unknown): unknown {
 
 /** Recognize the ':when' guard keyword inside match clauses. */
 export function xanWhenKwP(x: unknown): unknown {
-  return (symbolp(x) && al_equal(stringDowncase(String(x)), ":when"));
+  return (symbolp(x) && al_equal(stringDowncase(al_str(x)), ":when"));
 }
 
 /** Decompose a match clause into validity flag, pattern, optional :when guard, and body expressions. */
@@ -1301,7 +1302,7 @@ export function xanImpureOpP(sym_2: unknown): unknown {
   if ((!symbolp(sym_2))) {
     return null;
   } else {
-    const raw = stringDowncase(String(sym_2));
+    const raw = stringDowncase(al_str(sym_2));
     const s = (
       ((al_len(raw) > 7n) && al_equal(al_sub(raw, 0n, 7n), "__xa_b_"))
         ? al_sub(raw, 7n, al_len(raw))
@@ -2313,9 +2314,9 @@ export function xanValidateTparamsLoop(tps: unknown, seen: unknown, ctx: unknown
   } else {
     const tp = head(tps);
     if (((!symbolp(tp)) || (tp === null) || al_eq(tp, true))) {
-      return cons(null, ("Invalid type parameter in " + ctx + ": " + String(tp)));
+      return cons(null, ("Invalid type parameter in " + ctx + ": " + al_str(tp)));
     } else {
-      const raw = String(tp);
+      const raw = al_str(tp);
       const low = stringDowncase(raw);
       if (((al_len(raw) > 0n) && (al_at(raw, 0n) === 33n))) {
         if ((!al_truthy(xanEffVarP(tp)))) {
@@ -2397,9 +2398,9 @@ export function xanSplitDefParamsLoop(ps: unknown, seenTp: unknown, seenEp: unkn
   } else {
     const p = head(ps);
     if (((!symbolp(p)) || (p === null) || al_eq(p, true))) {
-      return cons(null, ("Invalid parameter in " + ctx + ": " + String(p)));
+      return cons(null, ("Invalid parameter in " + ctx + ": " + al_str(p)));
     } else {
-      const raw = String(p);
+      const raw = al_str(p);
       const low = stringDowncase(raw);
       if (((al_len(raw) > 0n) && (al_at(raw, 0n) === 33n))) {
         if ((!al_truthy(xanEffVarP(p)))) {
@@ -2427,18 +2428,18 @@ export function xanSplitDefParams(ps: unknown, ctx: unknown): unknown {
 
 /** Return true if a token is the '&rest' variadic parameter keyword. */
 export function xanRestKwP(x: unknown): unknown {
-  return (symbolp(x) && al_equal(stringDowncase(String(x)), "&rest"));
+  return (symbolp(x) && al_equal(stringDowncase(al_str(x)), "&rest"));
 }
 
 /** Validate that an alias-expanded &rest parameter type is bare list or parameterized (list T). */
 export function xanRestTypeValidP(ty: unknown): unknown {
   if (symbolp(ty)) {
-    return al_equal(stringDowncase(String(ty)), "list");
+    return al_equal(stringDowncase(al_str(ty)), "list");
   } else if ((pairp(ty) &&
     al_truthy(xanProperListP(ty)) &&
     (xanProperListLen(ty) === 2n) &&
     symbolp(head(ty)))) {
-    return al_equal(stringDowncase(String(head(ty))), "list");
+    return al_equal(stringDowncase(al_str(head(ty))), "list");
   } else {
     return null;
   }
@@ -2452,7 +2453,7 @@ export function xanParseBindSpecsLoop(specs: unknown, seen: unknown, names: unkn
     const s = head(specs);
     if ((symbolp(s) && (!(s === null)) && (!(al_eq(s, true))) && (!al_truthy(xanRestKwP(s))))) {
       if (seen.has(s)) {
-        return cons(null, ("Duplicate binder '" + String(s) + "' in " + ctx));
+        return cons(null, ("Duplicate binder '" + al_str(s) + "' in " + ctx));
       } else {
         return xanParseBindSpecsLoop(tail(specs), mapPut(seen, s, true), cons(s, names), hasT, cons([s, null, null], acc), ctx);
       }
@@ -2466,12 +2467,12 @@ export function xanParseBindSpecsLoop(specs: unknown, seen: unknown, names: unkn
       const nm = head(s);
       const ty = head(tail(s));
       if (seen.has(nm)) {
-        return cons(null, ("Duplicate binder '" + String(nm) + "' in " + ctx));
+        return cons(null, ("Duplicate binder '" + al_str(nm) + "' in " + ctx));
       } else {
         return xanParseBindSpecsLoop(tail(specs), mapPut(seen, nm, true), cons(nm, names), true, cons([nm, true, ty], acc), ctx);
       }
     } else {
-      return cons(null, ("Malformed binder in " + ctx + ": " + String(s)));
+      return cons(null, ("Malformed binder in " + ctx + ": " + al_str(s)));
     }
   }
 }
@@ -2493,7 +2494,7 @@ export function xanParseLambdaRest(tail_2: unknown, seen: unknown, names: unknow
     const p = head(tail_2);
     if ((symbolp(p) && (!(p === null)) && (!(al_eq(p, true))) && (!al_truthy(xanRestKwP(p))))) {
       if (seen.has(p)) {
-        return cons(null, ("Duplicate lambda parameter '" + String(p) + "' in " + ctx));
+        return cons(null, ("Duplicate lambda parameter '" + al_str(p) + "' in " + ctx));
       } else {
         return cons(true, [reverse(cons(p, names)), reverse(acc), hasT, true, [p, null, null]]);
       }
@@ -2507,12 +2508,12 @@ export function xanParseLambdaRest(tail_2: unknown, seen: unknown, names: unknow
       const nm = head(p);
       const ty = head(tail(p));
       if (seen.has(nm)) {
-        return cons(null, ("Duplicate lambda parameter '" + String(nm) + "' in " + ctx));
+        return cons(null, ("Duplicate lambda parameter '" + al_str(nm) + "' in " + ctx));
       } else {
         return cons(true, [reverse(cons(nm, names)), reverse(acc), true, true, [nm, true, ty]]);
       }
     } else {
-      return cons(null, ("Malformed &rest lambda parameter in " + ctx + ": " + String(p)));
+      return cons(null, ("Malformed &rest lambda parameter in " + ctx + ": " + al_str(p)));
     }
   }
 }
@@ -2527,7 +2528,7 @@ export function xanParseLambdaParamsLoop(ps: unknown, seen: unknown, names: unkn
       return xanParseLambdaRest(tail(ps), seen, names, hasT, acc, ctx);
     } else if ((symbolp(p) && (!(p === null)) && (!(al_eq(p, true))))) {
       if (seen.has(p)) {
-        return cons(null, ("Duplicate lambda parameter '" + String(p) + "' in " + ctx));
+        return cons(null, ("Duplicate lambda parameter '" + al_str(p) + "' in " + ctx));
       } else {
         return xanParseLambdaParamsLoop(tail(ps), mapPut(seen, p, true), cons(p, names), hasT, cons([p, null, null], acc), ctx);
       }
@@ -2541,12 +2542,12 @@ export function xanParseLambdaParamsLoop(ps: unknown, seen: unknown, names: unkn
       const nm = head(p);
       const ty = head(tail(p));
       if (seen.has(nm)) {
-        return cons(null, ("Duplicate lambda parameter '" + String(nm) + "' in " + ctx));
+        return cons(null, ("Duplicate lambda parameter '" + al_str(nm) + "' in " + ctx));
       } else {
         return xanParseLambdaParamsLoop(tail(ps), mapPut(seen, nm, true), cons(nm, names), true, cons([nm, true, ty], acc), ctx);
       }
     } else {
-      return cons(null, ("Malformed lambda parameter in " + ctx + ": " + String(p)));
+      return cons(null, ("Malformed lambda parameter in " + ctx + ": " + al_str(p)));
     }
   }
 }
@@ -2616,10 +2617,10 @@ export function xanModAddStructNames(nstr: unknown, fields: unknown, defmap: unk
     if (((!symbolp(fsym)) ||
       (fsym === null) ||
       al_eq(fsym, true) ||
-      al_truthy(xanHasSlashP(String(fsym))))) {
+      al_truthy(xanHasSlashP(al_str(fsym))))) {
       return xanErrCat("Module error: invalid struct field in ", nstr);
     } else {
-      const fnm = stringDowncase(String(fsym));
+      const fnm = stringDowncase(al_str(fsym));
       const getNm = (nstr + "-" + fnm);
       const withNm = (nstr + "-with-" + fnm);
       if ((al_truthy(xanReservedOpP(stringToSymbol(getNm))) ||
@@ -2644,10 +2645,10 @@ export function xanModAddDataVarFields(vn: unknown, fspecs: unknown, defmap: unk
     if (((!symbolp(fsym)) ||
       (fsym === null) ||
       al_eq(fsym, true) ||
-      al_truthy(xanHasSlashP(String(fsym))))) {
+      al_truthy(xanHasSlashP(al_str(fsym))))) {
       return xanErrCat("Module error: invalid field in variant ", vn);
     } else {
-      const accNm = (vn + "-" + stringDowncase(String(fsym)));
+      const accNm = (vn + "-" + stringDowncase(al_str(fsym)));
       if (al_truthy(xanReservedOpP(stringToSymbol(accNm)))) {
         return cons(null, ("Module error: variant accessor '" + accNm + "' shadows builtin"));
       } else {
@@ -2667,10 +2668,10 @@ export function xanModAddDataVars(tname: unknown, vars: unknown, defmap: unknown
     if (((!symbolp(vsym)) ||
       (vsym === null) ||
       al_eq(vsym, true) ||
-      al_truthy(xanHasSlashP(String(vsym))))) {
+      al_truthy(xanHasSlashP(al_str(vsym))))) {
       return xanErrCat("Module error: invalid variant in ", tname);
     } else {
-      const vn = stringDowncase(String(vsym));
+      const vn = stringDowncase(al_str(vsym));
       const fspecs = (symbolp(v) ? null : (al_truthy(xanProperListP(tail(v))) ? tail(v) : null));
       if ((al_truthy(xanReservedOpP(vsym)) || al_truthy(xanReservedOpP(stringToSymbol((vn + "-p")))))) {
         return cons(null, ("Module error: variant '" + vn + "' shadows builtin/special op"));
@@ -2691,10 +2692,10 @@ export function xanModCollectExps(syms: unknown, mname: unknown, exps: unknown, 
     return cons(true, cons(exps, seen));
   } else {
     const s = head(syms);
-    if (((!symbolp(s)) || (s === null) || al_eq(s, true) || al_truthy(xanHasSlashP(String(s))))) {
+    if (((!symbolp(s)) || (s === null) || al_eq(s, true) || al_truthy(xanHasSlashP(al_str(s))))) {
       return xanErrCat("Module error: invalid export in module ", mname);
     } else {
-      const nm = stringDowncase(String(s));
+      const nm = stringDowncase(al_str(s));
       if (seen.has(nm)) {
         return cons(null, ("Module error: duplicate export '" + nm + "' in module " + mname));
       } else {
@@ -2719,7 +2720,7 @@ export function xanModScanBody(body: unknown, mname: unknown, exps: unknown, exp
       } else if (al_eq(hd, sym("import"))) {
         if (((tail(f) === null) ||
           (!symbolp(head(tail(f)))) ||
-          (!al_truthy(xanModValidNameP(stringDowncase(String(head(tail(f))))))))) {
+          (!al_truthy(xanModValidNameP(stringDowncase(al_str(head(tail(f))))))))) {
           return xanErrCat("Module error: invalid import inside module ", mname);
         } else {
           return xanModScanBody(tail(body), mname, exps, expseen, defmap, typmap, adtset, cons(f, imps));
@@ -2730,25 +2731,25 @@ export function xanModScanBody(body: unknown, mname: unknown, exps: unknown, exp
         const hdr = (pairp(tail(f)) ? xanParseDefHeader(head(tail(f))) : null);
         if (((xanProperListLen(f) < 4n) ||
           (hdr === null) ||
-          al_truthy(xanHasSlashP(String(head(hdr)))) ||
+          al_truthy(xanHasSlashP(al_str(head(hdr)))) ||
           (!(al_truthy(xanProperListP(nth(2n, f))))))) {
           return xanErrCat("Module error: invalid def in module ", mname);
         } else if (al_truthy(xanReservedOpP(head(hdr)))) {
           return cons(
             null,
-            ("Module error: cannot redefine builtin/special op '" + String(head(hdr)) + "' in module " + mname)
+            ("Module error: cannot redefine builtin/special op '" + al_str(head(hdr)) + "' in module " + mname)
           );
         } else {
-          return xanLetOk((_tchk(xanSplitDefParams(tail(hdr), ("def " + String(head(hdr)) + " in module " + mname))))(), xanModScanBody(tail(body), mname, exps, expseen, mapPut(defmap, stringDowncase(String(head(hdr))), true), typmap, adtset, imps));
+          return xanLetOk((_tchk(xanSplitDefParams(tail(hdr), ("def " + al_str(head(hdr)) + " in module " + mname))))(), xanModScanBody(tail(body), mname, exps, expseen, mapPut(defmap, stringDowncase(al_str(head(hdr))), true), typmap, adtset, imps));
         }
       } else if (al_eq(hd, sym("type"))) {
         const hdr = ((xanProperListLen(f) === 3n) ? xanParseTypeHeader(head(tail(f))) : null);
         if (((hdr === null) ||
-          al_truthy(xanHasSlashP(String(head(hdr)))) ||
+          al_truthy(xanHasSlashP(al_str(head(hdr)))) ||
           al_truthy(xanSymBangP(head(hdr))))) {
           return xanErrCat("Module error: invalid type alias in module ", mname);
         } else {
-          const tn = stringDowncase(String(head(hdr)));
+          const tn = stringDowncase(al_str(head(hdr)));
           if ((al_truthy(xanReservedOpP(head(hdr))) || al_truthy(xanBuiltinTypeNameP(tn)))) {
             return cons(
               null,
@@ -2760,10 +2761,10 @@ export function xanModScanBody(body: unknown, mname: unknown, exps: unknown, exp
         }
       } else if ((al_eq(hd, sym("struct")) || al_eq(hd, sym("defstruct")))) {
         const hdr = (pairp(tail(f)) ? xanParseTypeHeader(head(tail(f))) : null);
-        if (((hdr === null) || al_truthy(xanHasSlashP(String(head(hdr)))))) {
+        if (((hdr === null) || al_truthy(xanHasSlashP(al_str(head(hdr)))))) {
           return xanErrCat("Module error: invalid struct in module ", mname);
         } else {
-          const tn = stringDowncase(String(head(hdr)));
+          const tn = stringDowncase(al_str(head(hdr)));
           if ((al_truthy(xanReservedOpP(head(hdr))) ||
             al_truthy(xanReservedOpP(stringToSymbol(("make-" + tn)))) ||
             al_truthy(xanReservedOpP(stringToSymbol((tn + "-p")))))) {
@@ -2777,10 +2778,10 @@ export function xanModScanBody(body: unknown, mname: unknown, exps: unknown, exp
         }
       } else if (al_eq(hd, sym("data"))) {
         const hdr = (pairp(tail(f)) ? xanParseTypeHeader(head(tail(f))) : null);
-        if (((hdr === null) || al_truthy(xanHasSlashP(String(head(hdr)))))) {
+        if (((hdr === null) || al_truthy(xanHasSlashP(al_str(head(hdr)))))) {
           return xanErrCat("Module error: invalid data in module ", mname);
         } else {
-          const tn = stringDowncase(String(head(hdr)));
+          const tn = stringDowncase(al_str(head(hdr)));
           if ((al_truthy(xanReservedOpP(head(hdr))) || al_truthy(xanReservedOpP(stringToSymbol((tn + "-p")))))) {
             return cons(null, ("Module error: data '" + tn + "' shadows builtin/special op in module " + mname));
           } else {
@@ -2790,7 +2791,7 @@ export function xanModScanBody(body: unknown, mname: unknown, exps: unknown, exp
       } else if ((al_eq(hd, sym("law")) || al_eq(hd, sym("bidi-law")) || al_eq(hd, sym("verify-theorem")))) {
         return xanModScanBody(tail(body), mname, exps, expseen, defmap, typmap, adtset, imps);
       } else {
-        return cons(null, ("Module error: unsupported form (" + String(hd) + ") inside module " + mname));
+        return cons(null, ("Module error: unsupported form (" + al_str(hd) + ") inside module " + mname));
       }
     }
   }
@@ -2817,13 +2818,13 @@ export function xanModParseImportOpts(opts: unknown, alias: unknown, onlys: unkn
   } else {
     const kw = head(opts);
     if ((symbolp(kw) &&
-      al_equal(stringDowncase(String(kw)), ":as") &&
+      al_equal(stringDowncase(al_str(kw)), ":as") &&
       pairp(tail(opts)) &&
       symbolp(head(tail(opts))) &&
-      (!al_truthy(xanHasSlashP(String(head(tail(opts)))))))) {
-      return xanModParseImportOpts(tail(tail(opts)), stringDowncase(String(head(tail(opts)))), onlys, hasOnly);
+      (!al_truthy(xanHasSlashP(al_str(head(tail(opts)))))))) {
+      return xanModParseImportOpts(tail(tail(opts)), stringDowncase(al_str(head(tail(opts)))), onlys, hasOnly);
     } else if ((symbolp(kw) &&
-      al_equal(stringDowncase(String(kw)), ":only") &&
+      al_equal(stringDowncase(al_str(kw)), ":only") &&
       pairp(tail(opts)) &&
       al_truthy(xanProperListP(head(tail(opts)))) &&
       al_truthy(xanAllSymbolsP(head(tail(opts)))))) {
@@ -2839,7 +2840,7 @@ export function xanModListToStrSet<A>(syms: readonly A[], m: XanStrSet): XanStrS
   if ((syms === null)) {
     return m;
   } else {
-    return xanModListToStrSet(tail(syms), mapPut(m, stringDowncase(String(head(syms))), true));
+    return xanModListToStrSet(tail(syms), mapPut(m, stringDowncase(al_str(head(syms))), true));
   }
 }
 
@@ -2848,7 +2849,7 @@ export function xanModCheckOnlyExported(onlys: XanSymList, expSet: XanStrSet, ta
   if ((onlys === null)) {
     return cons(true, null);
   } else {
-    const nm = stringDowncase(String(head(onlys)));
+    const nm = stringDowncase(al_str(head(onlys)));
     if (expSet.has(nm)) {
       return xanModCheckOnlyExported(tail(onlys), expSet, target);
     } else {
@@ -2900,7 +2901,7 @@ export function xanModBuildImpenv(imps: unknown, curMod: unknown, mods: unknown,
     return cons(true, [umap, amb, amap, iset, uorig]);
   } else {
     const f = head(imps);
-    const target = stringDowncase(String(head(tail(f))));
+    const target = stringDowncase(al_str(head(tail(f))));
     if (((!(curMod === null)) && al_equal(target, curMod))) {
       return cons(null, ("Module error: circular import " + curMod + " -> " + curMod));
     } else if ((!mods.has(target))) {
@@ -2948,7 +2949,7 @@ export function xanModCycleImps(imps: unknown, mods: unknown, visiting: unknown,
   if ((imps === null)) {
     return cons(true, mapPut(visited, cur, true));
   } else {
-    const target = stringDowncase(String(head(tail(head(imps)))));
+    const target = stringDowncase(al_str(head(tail(head(imps)))));
     if ((!mods.has(target))) {
       return xanErrCat("Module error: unknown module ", target);
     } else {
@@ -2962,7 +2963,7 @@ export function xanModRewriteSym(sym_2: unknown, curMod: unknown, localDefs: unk
   if (((!symbolp(sym_2)) || (sym_2 === null) || al_eq(sym_2, true) || bnd.has(sym_2))) {
     return cons(true, sym_2);
   } else {
-    const s = stringDowncase(String(sym_2));
+    const s = stringDowncase(al_str(sym_2));
     const sl = xanLastSlashLoop(s, 0n, -1n);
     if ((sl >= 0n)) {
       const pfx = al_sub(s, 0n, sl);
@@ -3001,7 +3002,7 @@ export function xanModRwType(ty: unknown, curMod: unknown, localTyps: unknown, i
     if ((tparams.has(ty) ||
       al_truthy(xanKnownPrimTypeP(ty)) ||
       al_truthy((() => {
-        const s = stringDowncase(String(ty));
+        const s = stringDowncase(al_str(ty));
         return (
           al_equal(s, "fn") ||
           (
@@ -3025,7 +3026,7 @@ export function xanModRwType(ty: unknown, curMod: unknown, localTyps: unknown, i
     }
   } else if ((pairp(ty) && al_truthy(xanProperListP(ty)))) {
     if ((symbolp(head(ty)) &&
-      al_equal(stringDowncase(String(head(ty))), "fn") &&
+      al_equal(stringDowncase(al_str(head(ty))), "fn") &&
       ((xanProperListLen(ty) === 3n) || (xanProperListLen(ty) === 4n)) &&
       al_truthy(xanProperListP(head(tail(ty)))))) {
       return xanLetOk((pr(xanModRwTypeList(head(tail(ty)), curMod, localTyps, impenv, mods, tparams, null)))(rr(xanModRwType(nth(2n, ty), curMod, localTyps, impenv, mods, tparams))), (
@@ -3126,7 +3127,7 @@ export function xanModRwPat(pat: unknown, curMod: unknown, ldefs: unknown, ltyps
     if (al_eq(pat, sym("_"))) {
       return cons(true, cons(pat, bnd));
     } else {
-      const s = stringDowncase(String(pat));
+      const s = stringDowncase(al_str(pat));
       const isLocNull = (
         (!(curMod === null))
           ? (
@@ -3277,15 +3278,15 @@ export function xanModRwExpr(expr: unknown, curMod: unknown, ldefs: unknown, lty
       return cons(true, expr);
     } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*")))) {
       if (((xanProperListLen(expr) < 3n) || (!al_truthy(xanProperListP(head(tail(expr))))))) {
-        return xanErrCat("Module error: malformed ", String(hd));
+        return xanErrCat("Module error: malformed ", al_str(hd));
       } else {
         return xanLetOk((br(xanModRwLetBinds(head(tail(expr)), curMod, ldefs, ltyps, impenv, mods, tparams, bnd, bnd, al_eq(hd, sym("let*")), null)))(bd(xanModRwExprList(tail(tail(expr)), curMod, ldefs, ltyps, impenv, mods, tparams, tail(br), null))), cons(true, cons(hd, cons(head(br), bd))));
       }
     } else if (((al_eq(hd, sym("bind")) || al_eq(hd, sym("mv-let"))) && (!bnd.has(hd)))) {
       if ((xanProperListLen(expr) < 4n)) {
-        return xanErrCat("Module error: malformed ", String(hd));
+        return xanErrCat("Module error: malformed ", al_str(hd));
       } else {
-        return xanLetOk((bv(xanParseBindSpecs(head(tail(expr)), ("module " + String(hd)))))(
+        return xanLetOk((bv(xanParseBindSpecs(head(tail(expr)), ("module " + al_str(hd)))))(
           bs1(xanModRwTypedSpecs(al_at(bv, 1n), curMod, ltyps, impenv, mods, tparams, null)),
           p1(xanModRwExpr(nth(2n, expr), curMod, ldefs, ltyps, impenv, mods, tparams, bnd)),
           bd(xanModRwExprList(tail(tail(tail(expr))), curMod, ldefs, ltyps, impenv, mods, tparams, xanModBindSyms(al_at(bv, 0n), bnd), null))
@@ -3335,7 +3336,7 @@ export function xanModRwExpr(expr: unknown, curMod: unknown, ldefs: unknown, lty
         return xanLetOk((s1(xanModRwExpr(head(tail(expr)), curMod, ldefs, ltyps, impenv, mods, tparams, bnd)))(c1(xanModRwMatchClauses(tail(tail(expr)), curMod, ldefs, ltyps, impenv, mods, tparams, bnd, null))), cons(true, cons(sym("match"), cons(s1, c1))));
       }
     } else {
-      const hs = stringDowncase(String(hd));
+      const hs = stringDowncase(al_str(hd));
       const shadowRes = (
         al_truthy(xanReservedOpP(hd))
           ? (
@@ -3440,10 +3441,10 @@ export function xanModRwDataVars(vs: unknown, curMod: unknown, ltyps: unknown, i
   } else {
     const v = head(vs);
     if (symbolp(v)) {
-      const nv = ((curMod === null) ? v : xanModQualSym(curMod, stringDowncase(String(v))));
+      const nv = ((curMod === null) ? v : xanModQualSym(curMod, stringDowncase(al_str(v))));
       return xanModRwDataVars(tail(vs), curMod, ltyps, impenv, mods, tparams, cons(nv, acc));
     } else if ((pairp(v) && al_truthy(xanProperListP(v)) && symbolp(head(v)))) {
-      const nv = ((curMod === null) ? head(v) : xanModQualSym(curMod, stringDowncase(String(head(v)))));
+      const nv = ((curMod === null) ? head(v) : xanModQualSym(curMod, stringDowncase(al_str(head(v)))));
       return xanLetOk((fr(xanModRwStructFields(tail(v), curMod, ltyps, impenv, mods, tparams, null)))(), xanModRwDataVars(tail(vs), curMod, ltyps, impenv, mods, tparams, cons(cons(nv, fr), acc)));
     } else {
       return cons(null, "Module error: malformed data variant");
@@ -3456,7 +3457,7 @@ export function xanModIsTypeHeadP(sym_2: unknown, curMod: unknown, ltyps: unknow
   if ((!symbolp(sym_2))) {
     return null;
   } else {
-    const s = stringDowncase(String(sym_2));
+    const s = stringDowncase(al_str(sym_2));
     return al_or(
       xanKnownPrimTypeP(sym_2),
       () => (
@@ -3541,7 +3542,7 @@ export function xanRetMentionsResultLoop(stk: unknown, curMod: unknown, ltyps: u
     const e = head(stk);
     const rem = tail(stk);
     if (symbolp(e)) {
-      if (al_equal(stringDowncase(String(e)), "result")) {
+      if (al_equal(stringDowncase(al_str(e)), "result")) {
         return true;
       } else {
         return xanRetMentionsResultLoop(rem, curMod, ltyps, impenv, mods);
@@ -3575,7 +3576,7 @@ export function xanModOrMembersTypeP(xs: unknown, curMod: unknown, ltyps: unknow
     const m = head(xs);
     return (
       al_truthy(((m === null) ? true : (symbolp(m) ? (tparams.has(m) ? true : xanModIsTypeHeadP(m, curMod, ltyps, impenv, mods)) : ((pairp(m) && al_truthy(xanProperListP(m)) && symbolp(head(m))) ? (
-        al_equal(stringDowncase(String(head(m))), "or")
+        al_equal(stringDowncase(al_str(head(m))), "or")
           ? xanModOrTypeP(m, curMod, ltyps, impenv, mods, tparams)
           : xanModIsTypeHeadP(head(m), curMod, ltyps, impenv, mods)
       ) : null))))
@@ -3598,7 +3599,7 @@ export function xanModOrTypeP(expr: unknown, curMod: unknown, ltyps: unknown, im
               ? (
                 symbolp(head(expr))
                   ? (
-                    al_equal(stringDowncase(String(head(expr))), "or")
+                    al_equal(stringDowncase(al_str(head(expr))), "or")
                       ? xanModOrMembersTypeP(tail(expr), curMod, ltyps, impenv, mods, tparams)
                       : null
                   )
@@ -3619,7 +3620,7 @@ export function xanModRwRetSpec(spec: unknown, curMod: unknown, ldefs: unknown, 
     pairp(head(tail(spec))) &&
     (!(symbolp(head(spec)) &&
       al_truthy((() => {
-        const s0 = stringDowncase(String(head(spec)));
+        const s0 = stringDowncase(al_str(head(spec)));
         return (
           al_equal(s0, "?") ||
           (
@@ -3633,7 +3634,7 @@ export function xanModRwRetSpec(spec: unknown, curMod: unknown, ldefs: unknown, 
       })()))) &&
     (!(symbolp(head(spec)) &&
       al_truthy((() => {
-        const s0 = stringDowncase(String(head(spec)));
+        const s0 = stringDowncase(al_str(head(spec)));
         return (
           al_equal(s0, "list")
             ? true
@@ -3709,10 +3710,10 @@ export function xanModRwForm(f: unknown, curMod: unknown, ldefs: unknown, ltyps:
       } else {
         const nm = head(hdr);
         const rawPs = tail(hdr);
-        const nnm = ((curMod === null) ? nm : xanModQualSym(curMod, stringDowncase(String(nm))));
+        const nnm = ((curMod === null) ? nm : xanModQualSym(curMod, stringDowncase(al_str(nm))));
         const nhdr = ((rawPs === null) ? nnm : cons(nnm, rawPs));
         const ps = nth(2n, f);
-        return xanLetOk((sp(xanSplitDefParams(rawPs, ("def " + String(nm)))))(), (() => {
+        return xanLetOk((sp(xanSplitDefParams(rawPs, ("def " + al_str(nm)))))(), (() => {
           const tpSet = xanModBindSyms(head(sp), new Map());
           return xanLetOk((pr(xanModRwParams(ps, curMod, ldefs, ltyps, impenv, mods, tpSet, new Map(), null)))(), (() => {
             const ps1 = head(pr);
@@ -3745,11 +3746,11 @@ export function xanModRwForm(f: unknown, curMod: unknown, ldefs: unknown, ltyps:
         return cons(null, "Module error: malformed type alias");
       } else {
         const tn = head(hdr);
-        const ntn = ((curMod === null) ? tn : xanModQualSym(curMod, stringDowncase(String(tn))));
+        const ntn = ((curMod === null) ? tn : xanModQualSym(curMod, stringDowncase(al_str(tn))));
         const tps = tail(hdr);
         const nhdr = ((tps === null) ? ntn : cons(ntn, tps));
         const tpSet = xanModBindSyms(tps, new Map());
-        return xanLetOk((_tchk(xanValidateTparams(tps, ("type " + String(tn)))))(tr(xanModRwType(nth(2n, f), curMod, ltyps, impenv, mods, tpSet))), cons(true, [[sym("type"), nhdr, tr]]));
+        return xanLetOk((_tchk(xanValidateTparams(tps, ("type " + al_str(tn)))))(tr(xanModRwType(nth(2n, f), curMod, ltyps, impenv, mods, tpSet))), cons(true, [[sym("type"), nhdr, tr]]));
       }
     } else if ((al_eq(hd, sym("struct")) || al_eq(hd, sym("defstruct")))) {
       const hdr = (pairp(tail(f)) ? xanParseTypeHeader(head(tail(f))) : null);
@@ -3757,11 +3758,11 @@ export function xanModRwForm(f: unknown, curMod: unknown, ldefs: unknown, ltyps:
         return cons(null, "Module error: malformed struct");
       } else {
         const tn = head(hdr);
-        const ntn = ((curMod === null) ? tn : xanModQualSym(curMod, stringDowncase(String(tn))));
+        const ntn = ((curMod === null) ? tn : xanModQualSym(curMod, stringDowncase(al_str(tn))));
         const tps = tail(hdr);
         const nhdr = ((tps === null) ? ntn : cons(ntn, tps));
         const tpSet = xanModBindSyms(tps, new Map());
-        return xanLetOk((_tchk(xanValidateTparams(tps, ("struct " + String(tn)))))(fr(xanModRwStructFields(tail(tail(f)), curMod, ltyps, impenv, mods, tpSet, null))), cons(true, [cons(hd, cons(nhdr, fr))]));
+        return xanLetOk((_tchk(xanValidateTparams(tps, ("struct " + al_str(tn)))))(fr(xanModRwStructFields(tail(tail(f)), curMod, ltyps, impenv, mods, tpSet, null))), cons(true, [cons(hd, cons(nhdr, fr))]));
       }
     } else if (al_eq(hd, sym("data"))) {
       const hdr = (pairp(tail(f)) ? xanParseTypeHeader(head(tail(f))) : null);
@@ -3769,20 +3770,20 @@ export function xanModRwForm(f: unknown, curMod: unknown, ldefs: unknown, ltyps:
         return cons(null, "Module error: malformed data");
       } else {
         const tn = head(hdr);
-        const ntn = ((curMod === null) ? tn : xanModQualSym(curMod, stringDowncase(String(tn))));
+        const ntn = ((curMod === null) ? tn : xanModQualSym(curMod, stringDowncase(al_str(tn))));
         const tps = tail(hdr);
         const nhdr = ((tps === null) ? ntn : cons(ntn, tps));
         const tpSet = xanModBindSyms(tps, new Map());
-        return xanLetOk((_tchk(xanValidateTparams(tps, ("data " + String(tn)))))(vr(xanModRwDataVars(tail(tail(f)), curMod, ltyps, impenv, mods, tpSet, null))), cons(true, [cons(sym("data"), cons(nhdr, vr))]));
+        return xanLetOk((_tchk(xanValidateTparams(tps, ("data " + al_str(tn)))))(vr(xanModRwDataVars(tail(tail(f)), curMod, ltyps, impenv, mods, tpSet, null))), cons(true, [cons(sym("data"), cons(nhdr, vr))]));
       }
     } else if ((al_eq(hd, sym("law")) || al_eq(hd, sym("bidi-law")) || al_eq(hd, sym("verify-theorem")))) {
       if ((!al_truthy(xanLawFormValidP(f)))) {
         return cons(null, "Module error: malformed law form");
       } else {
         const lnm = head(tail(f));
-        const nlnm = ((curMod === null) ? lnm : xanModQualSym(curMod, stringDowncase(String(lnm))));
+        const nlnm = ((curMod === null) ? lnm : xanModQualSym(curMod, stringDowncase(al_str(lnm))));
         const lvars = nth(2n, f);
-        return xanLetOk((_vchk(xanCheckUniqueSyms(lvars, new Map(), ("law " + String(nlnm)))))(), (() => {
+        return xanLetOk((_vchk(xanCheckUniqueSyms(lvars, new Map(), ("law " + al_str(nlnm)))))(), (() => {
           const lbnd = xanModBindSyms(lvars, new Map());
           return xanLetOk((lr(xanModRwExpr(nth(3n, f), curMod, ldefs, ltyps, impenv, mods, new Map(), lbnd)))(rr(xanModRwExpr(nth(4n, f), curMod, ldefs, ltyps, impenv, mods, new Map(), lbnd))), cons(true, [[hd, nlnm, lvars, lr, rr]]));
         })());
@@ -3812,7 +3813,7 @@ export function xanModCollectAll(forms: unknown, mods: unknown, modOrder: unknow
       if (((xanProperListLen(f) < 2n) || (!symbolp(head(tail(f)))))) {
         return cons(null, "Module error: malformed module declaration");
       } else {
-        const mname = stringDowncase(String(head(tail(f))));
+        const mname = stringDowncase(al_str(head(tail(f))));
         if ((!al_truthy(xanModValidNameP(mname)))) {
           return cons(null, ("Module error: invalid module name '" + mname + "'"));
         } else if (mods.has(mname)) {
@@ -3828,7 +3829,7 @@ export function xanModCollectAll(forms: unknown, mods: unknown, modOrder: unknow
     } else if ((pairp(f) && al_truthy(xanProperListP(f)) && al_eq(head(f), sym("import")))) {
       if (((tail(f) === null) ||
         (!symbolp(head(tail(f)))) ||
-        (!al_truthy(xanModValidNameP(stringDowncase(String(head(tail(f))))))))) {
+        (!al_truthy(xanModValidNameP(stringDowncase(al_str(head(tail(f))))))))) {
         return cons(null, "Module error: invalid top-level import");
       } else {
         return xanModCollectAll(tail(forms), mods, modOrder, cons(f, topImps), topForms);
@@ -3877,7 +3878,7 @@ export function xanModCollectTopTyps(forms: unknown, acc: unknown): unknown {
       if ((hdr === null)) {
         return xanModCollectTopTyps(tail(forms), acc);
       } else {
-        return xanModCollectTopTyps(tail(forms), mapPut(acc, stringDowncase(String(head(hdr))), true));
+        return xanModCollectTopTyps(tail(forms), mapPut(acc, stringDowncase(al_str(head(hdr))), true));
       }
     } else {
       return xanModCollectTopTyps(tail(forms), acc);
@@ -3900,7 +3901,7 @@ export function xanModCollectTopDefs(forms: unknown, acc: unknown): unknown {
       if ((hdr === null)) {
         return xanModCollectTopDefs(tail(forms), acc);
       } else {
-        return xanModCollectTopDefs(tail(forms), mapPut(acc, stringDowncase(String(head(hdr))), true));
+        return xanModCollectTopDefs(tail(forms), mapPut(acc, stringDowncase(al_str(head(hdr))), true));
       }
     } else {
       return xanModCollectTopDefs(tail(forms), acc);
@@ -4101,7 +4102,7 @@ export function xanThreadUsedLoop(stk: unknown, used: unknown): unknown {
     const e = head(stk);
     const rem = tail(stk);
     if (symbolp(e)) {
-      return xanThreadUsedLoop(rem, mapPut(used, stringDowncase(String(e)), true));
+      return xanThreadUsedLoop(rem, mapPut(used, stringDowncase(al_str(e)), true));
     } else if (pairp(e)) {
       return xanThreadUsedLoop(cons(head(e), cons(tail(e), rem)), used);
     } else if (vecp(e)) {
@@ -4114,7 +4115,7 @@ export function xanThreadUsedLoop(stk: unknown, used: unknown): unknown {
 
 /** Allocate the next fresh hygienic __th_N temporary symbol not present in the source AST. */
 export function xanThreadFresh(n: unknown, used: unknown): unknown {
-  const nm = ("__th_" + String(n));
+  const nm = ("__th_" + al_str(n));
   if (used.has(nm)) {
     return xanThreadFresh(al_wrap((n + 1n)), used);
   } else {
@@ -4125,7 +4126,7 @@ export function xanThreadFresh(n: unknown, used: unknown): unknown {
 /** Thread a temporary variable into the final argument position of one ->> pipeline step. */
 export function xanThreadApplyStep(st: unknown, tsym: unknown): unknown {
   if (symbolp(st)) {
-    if (((st === null) || al_eq(st, true) || al_truthy(xanThreadBadHeadP(stringDowncase(String(st)))))) {
+    if (((st === null) || al_eq(st, true) || al_truthy(xanThreadBadHeadP(stringDowncase(al_str(st)))))) {
       return xanErrCat("Invalid ->> step: ", formatSexp(st));
     } else {
       return cons(true, [st, tsym]);
@@ -4135,7 +4136,7 @@ export function xanThreadApplyStep(st: unknown, tsym: unknown): unknown {
     if ((symbolp(shd) &&
       (!(shd === null)) &&
       (!(al_eq(shd, true))) &&
-      (!al_truthy(xanThreadBadHeadP(stringDowncase(String(shd))))))) {
+      (!al_truthy(xanThreadBadHeadP(stringDowncase(al_str(shd))))))) {
       return cons(true, xanAppendFast(st, [tsym]));
     } else {
       return xanErrCat("Invalid ->> step: ", formatSexp(st));
@@ -4476,7 +4477,7 @@ export function xanThreadExpandRest(rest: unknown, n: unknown, used: unknown, bn
     pairp(head(tail(rt))) &&
     (!(symbolp(head(rt)) &&
       al_truthy((() => {
-        const s0 = stringDowncase(String(head(rt)));
+        const s0 = stringDowncase(al_str(head(rt)));
         return (
           al_equal(s0, "?") ||
           (
@@ -4605,7 +4606,7 @@ export function xanExpandThreadForms(forms: unknown): unknown {
 
 /** Reject invalid uniqueness prefixes like !i64 (only vec/map/typed-vecs allowed) */
 export function xanValidBangTypeP(sym_2: unknown): unknown {
-  const s = stringDowncase(String(sym_2));
+  const s = stringDowncase(al_str(sym_2));
   if (((al_len(s) > 0n) && (al_at(s, 0n) === 33n))) {
     return ((al_len(s) > 1n) ? xanBangBaseP(al_sub(s, 1n, al_len(s))) : null);
   } else {
@@ -4627,7 +4628,7 @@ export function xanCollapseOptType(inner: unknown): unknown {
     al_truthy(xanProperListP(inner)) &&
     (xanProperListLen(inner) === 2n) &&
     symbolp(head(inner)) &&
-    al_equal(stringDowncase(String(head(inner))), "?"))) {
+    al_equal(stringDowncase(al_str(head(inner))), "?"))) {
     return inner;
   } else {
     return [sym("?"), inner];
@@ -4636,7 +4637,7 @@ export function xanCollapseOptType(inner: unknown): unknown {
 
 /** Canonicalize built-in primitive type synonym symbols (int/fixnum -> i64, string -> str, etc.) for structural deduplication. */
 export function xanCanonPrimSym(s: unknown): unknown {
-  const low = stringDowncase(String(s));
+  const low = stringDowncase(al_str(s));
   if ((al_equal(low, "int") || al_equal(low, "fixnum"))) {
     return sym("i64");
   } else if (al_equal(low, "float")) {
@@ -4675,7 +4676,7 @@ export function xanCanonPrimTypeExpr(ty: unknown): unknown {
     return xanCanonPrimSym(ty);
   } else if ((pairp(ty) && al_truthy(xanProperListP(ty)) && symbolp(head(ty)))) {
     const hd = head(ty);
-    const hs = stringDowncase(String(hd));
+    const hs = stringDowncase(al_str(hd));
     const n = xanProperListLen(ty);
     if ((al_eq(hd, sym("__xan_nom")) || al_equal(hs, "struct"))) {
       return ty;
@@ -4715,17 +4716,17 @@ export function xanFlattenOrTypes(xs: unknown, hasNil: unknown, acc: unknown): u
     if ((m === null)) {
       return xanFlattenOrTypes(tail(xs), true, acc);
     } else if (al_truthy(xanTypeIsUniqueP(m))) {
-      return cons(null, ("Unique '!' type is not allowed inside (or ...) union: " + String(m)));
+      return cons(null, ("Unique '!' type is not allowed inside (or ...) union: " + al_str(m)));
     } else if ((pairp(m) &&
       al_truthy(xanProperListP(m)) &&
       symbolp(head(m)) &&
-      al_equal(stringDowncase(String(head(m))), "or"))) {
+      al_equal(stringDowncase(al_str(head(m))), "or"))) {
       return xanFlattenOrTypes(append(tail(m), tail(xs)), hasNil, acc);
     } else if ((pairp(m) &&
       al_truthy(xanProperListP(m)) &&
       (xanProperListLen(m) === 2n) &&
       symbolp(head(m)) &&
-      al_equal(stringDowncase(String(head(m))), "?"))) {
+      al_equal(stringDowncase(al_str(head(m))), "?"))) {
       return xanFlattenOrTypes(cons(head(tail(m)), tail(xs)), true, acc);
     } else {
       const cm = xanCanonPrimTypeExpr(m);
@@ -4816,7 +4817,7 @@ export function xanVariantsMentionFutureP(vs: unknown, smap: unknown, dmap: unkn
 /** Return true if a resolved type expression mentions future or (future T) directly or through referenced struct/data fields. */
 export function xanTypeMentionsFutureP(ty: unknown, smap: unknown, dmap: unknown, visited: unknown): unknown {
   if (symbolp(ty)) {
-    if (al_equal(stringDowncase(String(ty)), "future")) {
+    if (al_equal(stringDowncase(al_str(ty)), "future")) {
       return true;
     } else if (((!(smap === null)) && smap.has(ty) && (!visited.has(ty)))) {
       return xanFieldsMentionFutureP(al_at(smap.get(ty), 1n), smap, dmap, mapPut(visited, ty, true));
@@ -4827,7 +4828,7 @@ export function xanTypeMentionsFutureP(ty: unknown, smap: unknown, dmap: unknown
     }
   } else if ((pairp(ty) && al_truthy(xanProperListP(ty)) && symbolp(head(ty)))) {
     const hd = head(ty);
-    const s = stringDowncase(String(hd));
+    const s = stringDowncase(al_str(hd));
     if (al_equal(s, "future")) {
       return true;
     } else if (((al_eq(hd, sym("__xan_nom")) || al_equal(s, "struct")) &&
@@ -4909,7 +4910,7 @@ export function xanTypeExprPIn(expr: unknown, tmap: unknown, tparams: unknown, e
     (!(al_eq(head(expr), true))))) {
     const hd = head(expr);
     const args = tail(expr);
-    const s = stringDowncase(String(hd));
+    const s = stringDowncase(al_str(hd));
     const bs = xanUnbangTypeStr(hd);
     const n = xanProperListLen(args);
     if ((al_truthy(allowNom) && al_eq(hd, sym("__xan_nom")))) {
@@ -5178,7 +5179,7 @@ export function xanTypeKindIn(expr: unknown, smap: unknown, dmap: unknown, tpBin
         }
       }
     } else {
-      const s = stringDowncase(String(expr));
+      const s = stringDowncase(al_str(expr));
       if ((al_equal(s, "i64") || al_equal(s, "int") || al_equal(s, "fixnum"))) {
         return sym("int");
       } else if ((al_equal(s, "f64") || al_equal(s, "float"))) {
@@ -5230,7 +5231,7 @@ export function xanTypeKindIn(expr: unknown, smap: unknown, dmap: unknown, tpBin
   } else if ((pairp(expr) && al_truthy(xanProperListP(expr)) && symbolp(head(expr)))) {
     const hd = head(expr);
     const args = tail(expr);
-    const s = stringDowncase(String(hd));
+    const s = stringDowncase(al_str(hd));
     const n = xanProperListLen(args);
     if ((al_eq(hd, sym("__xan_nom")) && (n === 1n) && symbolp(head(args)))) {
       const nm = head(args);
@@ -5454,7 +5455,7 @@ export function xanNormFnEffTok(c: unknown, tpBind: unknown, acc: unknown): unkn
       return cons(null, null);
     }
   } else {
-    return cons(true, xanInsertStrSorted(stringDowncase(String(c)), acc));
+    return cons(true, xanInsertStrSorted(stringDowncase(al_str(c)), acc));
   }
 }
 
@@ -5480,7 +5481,7 @@ export function xanNormFnEffBound(eff: unknown, tpBind: unknown): unknown {
   if ((eff === null)) {
     return cons(true, null);
   } else if (symbolp(eff)) {
-    if (al_equal(stringDowncase(String(eff)), "!pure")) {
+    if (al_equal(stringDowncase(al_str(eff)), "!pure")) {
       return cons(true, null);
     } else {
       return xanNormFnEffTok(eff, tpBind, null);
@@ -5848,25 +5849,25 @@ export function xanCollectTypeArities(forms: unknown, tmap: unknown, amap: unkno
       const hd = head(f);
       if ((al_eq(hd, sym("struct")) || al_eq(hd, sym("defstruct")) || al_eq(hd, sym("data")))) {
         if ((xanProperListLen(f) < 2n)) {
-          return cons(null, ("Malformed " + String(hd) + " declaration"));
+          return cons(null, ("Malformed " + al_str(hd) + " declaration"));
         } else {
           const hdr = xanParseTypeHeader(head(tail(f)));
           if ((hdr === null)) {
-            return xanErrCat("Malformed header in ", String(hd));
+            return xanErrCat("Malformed header in ", al_str(hd));
           } else {
             const tn = head(hdr);
             const tps = tail(hdr);
-            const tlow = stringDowncase(String(tn));
+            const tlow = stringDowncase(al_str(tn));
             const ar = xanTmapEntry(tps);
             if ((al_truthy(xanSymBangP(tn)) ||
-              al_truthy(xanHasSlashP(String(tn))) ||
+              al_truthy(xanHasSlashP(al_str(tn))) ||
               al_truthy(xanReservedOpP(tn)) ||
               al_truthy(xanBuiltinTypeNameP(tlow)))) {
-              return cons(null, ("Cannot redefine reserved type/op '" + String(tn) + "'"));
+              return cons(null, ("Cannot redefine reserved type/op '" + al_str(tn) + "'"));
             } else if ((tmap.has(tn) || seenLow.has(tlow))) {
-              return cons(null, ("Duplicate type declaration '" + String(tn) + "'"));
+              return cons(null, ("Duplicate type declaration '" + al_str(tn) + "'"));
             } else {
-              return xanLetOk((_tc(xanValidateTparams(tps, (String(hd) + " " + String(tn)))))(), xanCollectTypeArities(tail(forms), mapPut(tmap, tn, ar), amap, anames, mapPut(seenLow, tlow, true)));
+              return xanLetOk((_tc(xanValidateTparams(tps, (al_str(hd) + " " + al_str(tn)))))(), xanCollectTypeArities(tail(forms), mapPut(tmap, tn, ar), amap, anames, mapPut(seenLow, tlow, true)));
             }
           }
         }
@@ -5880,17 +5881,17 @@ export function xanCollectTypeArities(forms: unknown, tmap: unknown, amap: unkno
           } else {
             const tn = head(hdr);
             const tps = tail(hdr);
-            const tlow = stringDowncase(String(tn));
+            const tlow = stringDowncase(al_str(tn));
             const ar = xanTmapEntry(tps);
             if ((al_truthy(xanSymBangP(tn)) ||
-              al_truthy(xanHasSlashP(String(tn))) ||
+              al_truthy(xanHasSlashP(al_str(tn))) ||
               al_truthy(xanReservedOpP(tn)) ||
               al_truthy(xanBuiltinTypeNameP(tlow)))) {
-              return cons(null, ("Cannot redefine reserved type/op '" + String(tn) + "'"));
+              return cons(null, ("Cannot redefine reserved type/op '" + al_str(tn) + "'"));
             } else if ((tmap.has(tn) || seenLow.has(tlow))) {
-              return cons(null, ("Duplicate type declaration '" + String(tn) + "'"));
+              return cons(null, ("Duplicate type declaration '" + al_str(tn) + "'"));
             } else {
-              return xanLetOk((_tc(xanValidateTparams(tps, ("type " + String(tn)))))(), xanCollectTypeArities(tail(forms), mapPut(tmap, tn, ar), mapPut(amap, tn, [tps, nth(2n, f)]), cons(tn, anames), mapPut(seenLow, tlow, true)));
+              return xanLetOk((_tc(xanValidateTparams(tps, ("type " + al_str(tn)))))(), xanCollectTypeArities(tail(forms), mapPut(tmap, tn, ar), mapPut(amap, tn, [tps, nth(2n, f)]), cons(tn, anames), mapPut(seenLow, tlow, true)));
             }
           }
         }
@@ -5973,7 +5974,7 @@ export function xanSubstType(ty: unknown, subst: unknown): unknown {
     return al_map_get_or(subst, ty, ty);
   } else if ((pairp(ty) && al_truthy(xanProperListP(ty)) && symbolp(head(ty)))) {
     const hd = head(ty);
-    const hs = stringDowncase(String(hd));
+    const hs = stringDowncase(al_str(hd));
     const n = xanProperListLen(ty);
     if ((al_eq(hd, sym("__xan_nom")) || al_equal(hs, "struct"))) {
       return ty;
@@ -6028,7 +6029,7 @@ export function xanNormTypeExpr(ty: unknown, tmap: unknown, amap: unknown, tpSet
         if ((!(atps === null))) {
           return cons(
             null,
-            ("Type alias '" + String(ty) + "' expects " + String(xanProperListLen(atps)) + " type argument(s)")
+            ("Type alias '" + al_str(ty) + "' expects " + al_str(xanProperListLen(atps)) + " type argument(s)")
           );
         } else {
           return cons(true, cons(anorm, nm1));
@@ -6041,7 +6042,7 @@ export function xanNormTypeExpr(ty: unknown, tmap: unknown, amap: unknown, tpSet
     }
   } else if ((pairp(ty) && al_truthy(xanProperListP(ty)) && symbolp(head(ty)))) {
     const hd = head(ty);
-    const hs = stringDowncase(String(hd));
+    const hs = stringDowncase(al_str(hd));
     const args = tail(ty);
     const n = xanProperListLen(ty);
     if ((al_equal(hs, "?") && (n === 2n))) {
@@ -6074,11 +6075,11 @@ export function xanNormTypeExpr(ty: unknown, tmap: unknown, amap: unknown, tpSet
         const atps = al_at(narec, 0n);
         const anorm = al_at(narec, 1n);
         if ((!(xanProperListLen(expArgs) === xanProperListLen(atps)))) {
-          return cons(null, ("Type alias '" + String(hd) + "' arity mismatch"));
+          return cons(null, ("Type alias '" + al_str(hd) + "' arity mismatch"));
         } else {
           const inst = xanSubstType(anorm, xanBindTparams(atps, expArgs, new Map()));
           if ((!al_truthy(xanTypeSizeOkP(inst)))) {
-            return cons(null, ("Type alias expansion size limit exceeded for '" + String(hd) + "'"));
+            return cons(null, ("Type alias expansion size limit exceeded for '" + al_str(hd) + "'"));
           } else {
             return cons(true, cons(inst, nm2));
           }
@@ -6095,7 +6096,7 @@ export function xanNormTypeExpr(ty: unknown, tmap: unknown, amap: unknown, tpSet
 /** Normalize one type alias via memoized DFS, rejecting direct, mutual, parameterized, and nested cycles. */
 export function xanNormOneAlias(an: unknown, tmap: unknown, amap: unknown, visiting: unknown, normMap: unknown): unknown {
   if (visiting.has(an)) {
-    return cons(null, ("Cyclic type alias involving '" + String(an) + "'"));
+    return cons(null, ("Cyclic type alias involving '" + al_str(an) + "'"));
   } else if (normMap.has(an)) {
     return cons(true, normMap);
   } else {
@@ -6107,9 +6108,9 @@ export function xanNormOneAlias(an: unknown, tmap: unknown, amap: unknown, visit
       const ntgt = head(er);
       const nm1 = tail(er);
       if ((!al_truthy(xanTypeSizeOkP(ntgt)))) {
-        return cons(null, ("Type alias expansion size limit exceeded for '" + String(an) + "'"));
+        return cons(null, ("Type alias expansion size limit exceeded for '" + al_str(an) + "'"));
       } else if ((!(al_truthy(xanTypeExprExpandedP(ntgt, tmap, tpSet, tpSet, true))))) {
-        return cons(null, ("Invalid expanded target type in type alias '" + String(an) + "': " + String(ntgt)));
+        return cons(null, ("Invalid expanded target type in type alias '" + al_str(an) + "': " + al_str(ntgt)));
       } else {
         return cons(true, mapPut(nm1, an, [tps, ntgt]));
       }
@@ -6128,7 +6129,7 @@ export function xanCheckAliasTargets(anames: unknown, tmap: unknown, amap: unkno
     const target = al_at(arec, 1n);
     const tpSet = xanModBindSyms(tps, new Map());
     if ((!(al_truthy(xanTypeExprP(target, tmap, tpSet, tpSet, true))))) {
-      return cons(null, ("Invalid target type in type alias '" + String(an) + "': " + String(target)));
+      return cons(null, ("Invalid target type in type alias '" + al_str(an) + "': " + al_str(target)));
     } else {
       return xanCheckAliasTargets(tail(anames), tmap, amap);
     }
@@ -6174,7 +6175,7 @@ export function xanExpandType(ty: unknown, normAmap: unknown, tpSet: unknown): u
       if ((!(atps === null))) {
         return cons(
           null,
-          ("Type alias '" + String(ty) + "' expects " + String(xanProperListLen(atps)) + " type argument(s)")
+          ("Type alias '" + al_str(ty) + "' expects " + al_str(xanProperListLen(atps)) + " type argument(s)")
         );
       } else {
         return cons(true, anorm);
@@ -6184,7 +6185,7 @@ export function xanExpandType(ty: unknown, normAmap: unknown, tpSet: unknown): u
     }
   } else if ((pairp(ty) && al_truthy(xanProperListP(ty)) && symbolp(head(ty)))) {
     const hd = head(ty);
-    const hs = stringDowncase(String(hd));
+    const hs = stringDowncase(al_str(hd));
     const args = tail(ty);
     const n = xanProperListLen(ty);
     if (al_eq(hd, sym("__xan_nom"))) {
@@ -6210,11 +6211,11 @@ export function xanExpandType(ty: unknown, normAmap: unknown, tpSet: unknown): u
         const atps = al_at(narec, 0n);
         const anorm = al_at(narec, 1n);
         if ((!(xanProperListLen(expArgs) === xanProperListLen(atps)))) {
-          return cons(null, ("Type alias '" + String(hd) + "' arity mismatch"));
+          return cons(null, ("Type alias '" + al_str(hd) + "' arity mismatch"));
         } else {
           const inst = xanSubstType(anorm, xanBindTparams(atps, expArgs, new Map()));
           if ((!al_truthy(xanTypeSizeOkP(inst)))) {
-            return cons(null, ("Type alias expansion size limit exceeded for '" + String(hd) + "'"));
+            return cons(null, ("Type alias expansion size limit exceeded for '" + al_str(hd) + "'"));
           } else {
             return cons(true, inst);
           }
@@ -6330,9 +6331,9 @@ export function xanTylenPosOkP(ty: unknown, allowTop: unknown): unknown {
  */
 export function xanResolveTypeExprIn(ty: unknown, tmap: unknown, normAmap: unknown, tpSet: unknown, epSet: unknown, ctx: unknown, allowLen: unknown): unknown {
   if ((!(al_truthy(xanTypeExprP(ty, tmap, tpSet, epSet, null))))) {
-    return cons(null, ("Invalid type in " + ctx + ": " + String(ty)));
+    return cons(null, ("Invalid type in " + ctx + ": " + al_str(ty)));
   } else {
-    return xanLetOk((exp(xanExpandType(ty, normAmap, tpSet)))(), ((!(al_truthy(xanTypeExprExpandedP(exp, tmap, tpSet, epSet, null)))) ? cons(null, ("Invalid expanded type in " + ctx + ": " + String(exp))) : ((!al_truthy(xanTylenModelledOkP(exp))) ? cons(null, ("Unmodelled float-lane length index in " + ctx + ": " + String(exp))) : ((!(al_truthy(xanTylenPosOkP(exp, allowLen)))) ? cons(null, ("Unchecked vector length index in " + ctx + ": " + String(exp))) : cons(true, exp)))));
+    return xanLetOk((exp(xanExpandType(ty, normAmap, tpSet)))(), ((!(al_truthy(xanTypeExprExpandedP(exp, tmap, tpSet, epSet, null)))) ? cons(null, ("Invalid expanded type in " + ctx + ": " + al_str(exp))) : ((!al_truthy(xanTylenModelledOkP(exp))) ? cons(null, ("Unmodelled float-lane length index in " + ctx + ": " + al_str(exp))) : ((!(al_truthy(xanTylenPosOkP(exp, allowLen)))) ? cons(null, ("Unchecked vector length index in " + ctx + ": " + al_str(exp))) : cons(true, exp)))));
   }
 }
 
@@ -6352,9 +6353,9 @@ export function xanResolveParamTypeExpr(ty: unknown, tmap: unknown, normAmap: un
  */
 export function xanResolveRetTypeExprIn(ty: unknown, tmap: unknown, normAmap: unknown, tpSet: unknown, epSet: unknown, ctx: unknown, allowLen: unknown): unknown {
   if ((!(al_truthy(xanTypeExprP(ty, tmap, tpSet, epSet, true))))) {
-    return cons(null, ("Invalid return type in " + ctx + ": " + String(ty)));
+    return cons(null, ("Invalid return type in " + ctx + ": " + al_str(ty)));
   } else {
-    return xanLetOk((exp(xanExpandType(ty, normAmap, tpSet)))(), ((!(al_truthy(xanTypeExprExpandedP(exp, tmap, tpSet, epSet, true)))) ? cons(null, ("Invalid expanded return type in " + ctx + ": " + String(exp))) : ((!al_truthy(xanTylenModelledOkP(exp))) ? cons(null, ("Unmodelled float-lane length index in " + ctx + ": " + String(exp))) : ((!(al_truthy(xanTylenPosOkP(exp, allowLen)))) ? cons(null, ("Unchecked vector length index in " + ctx + ": " + String(exp))) : cons(true, exp)))));
+    return xanLetOk((exp(xanExpandType(ty, normAmap, tpSet)))(), ((!(al_truthy(xanTypeExprExpandedP(exp, tmap, tpSet, epSet, true)))) ? cons(null, ("Invalid expanded return type in " + ctx + ": " + al_str(exp))) : ((!al_truthy(xanTylenModelledOkP(exp))) ? cons(null, ("Unmodelled float-lane length index in " + ctx + ": " + al_str(exp))) : ((!(al_truthy(xanTylenPosOkP(exp, allowLen)))) ? cons(null, ("Unchecked vector length index in " + ctx + ": " + al_str(exp))) : cons(true, exp)))));
   }
 }
 
@@ -6375,9 +6376,9 @@ export function xanCheckUniqueSyms(syms: unknown, seen: unknown, ctx: unknown): 
   } else {
     const s = head(syms);
     if (((!symbolp(s)) || (s === null) || al_eq(s, true))) {
-      return cons(null, ("Invalid binder in " + ctx + ": " + String(s)));
+      return cons(null, ("Invalid binder in " + ctx + ": " + al_str(s)));
     } else if (seen.has(s)) {
-      return cons(null, ("Duplicate binder '" + String(s) + "' in " + ctx));
+      return cons(null, ("Duplicate binder '" + al_str(s) + "' in " + ctx));
     } else {
       return xanCheckUniqueSyms(tail(syms), mapPut(seen, s, true), ctx);
     }
@@ -6400,7 +6401,7 @@ export function xanParseFieldSpecs(fs: unknown, tmap: unknown, normAmap: unknown
       const fnm = head(f);
       const fty = head(tail(f));
       if (seen.has(fnm)) {
-        return cons(null, ("Duplicate field '" + String(fnm) + "' in " + ctx));
+        return cons(null, ("Duplicate field '" + al_str(fnm) + "' in " + ctx));
       } else {
         return xanLetOk((ef(xanResolveTypeExpr(fty, tmap, normAmap, tpSet, tpSet, ctx)))(), xanParseFieldSpecs(tail(fs), tmap, normAmap, tpSet, ctx, mapPut(seen, fnm, true), cons(cons(fnm, ef), acc)));
       }
@@ -6416,9 +6417,9 @@ export function xanParseDataVariants(dname: unknown, vs: unknown, tmap: unknown,
     const v = head(vs);
     if ((symbolp(v) && (!(v === null)) && (!(al_eq(v, true))))) {
       if (al_truthy(xanReservedOpP(v))) {
-        return cons(null, ("Data variant cannot shadow builtin '" + String(v) + "'"));
+        return cons(null, ("Data variant cannot shadow builtin '" + al_str(v) + "'"));
       } else if (vmap.has(v)) {
-        return cons(null, ("Duplicate data variant '" + String(v) + "'"));
+        return cons(null, ("Duplicate data variant '" + al_str(v) + "'"));
       } else {
         const vrec = [dname, v, null];
         return xanParseDataVariants(dname, tail(vs), tmap, normAmap, tpSet, mapPut(vmap, v, vrec), cons(cons(v, null), acc));
@@ -6430,17 +6431,17 @@ export function xanParseDataVariants(dname: unknown, vs: unknown, tmap: unknown,
       (!(al_eq(head(v), true))))) {
       const vn = head(v);
       if (al_truthy(xanReservedOpP(vn))) {
-        return cons(null, ("Data variant cannot shadow builtin '" + String(vn) + "'"));
+        return cons(null, ("Data variant cannot shadow builtin '" + al_str(vn) + "'"));
       } else if (vmap.has(vn)) {
-        return cons(null, ("Duplicate data variant '" + String(vn) + "'"));
+        return cons(null, ("Duplicate data variant '" + al_str(vn) + "'"));
       } else {
-        return xanLetOk((fr(xanParseFieldSpecs(tail(v), tmap, normAmap, tpSet, ("variant " + String(vn)), new Map(), null)))(), (() => {
+        return xanLetOk((fr(xanParseFieldSpecs(tail(v), tmap, normAmap, tpSet, ("variant " + al_str(vn)), new Map(), null)))(), (() => {
           const vrec = [dname, vn, fr];
           return xanParseDataVariants(dname, tail(vs), tmap, normAmap, tpSet, mapPut(vmap, vn, vrec), cons(cons(vn, fr), acc));
         })());
       }
     } else {
-      return xanErrCat("Malformed variant in data ", String(dname));
+      return xanErrCat("Malformed variant in data ", al_str(dname));
     }
   }
 }
@@ -6455,10 +6456,10 @@ export function xanTypeStructRefs(ty: unknown, smap: unknown, tpSet: unknown, ac
     }
   } else if ((pairp(ty) && al_truthy(xanProperListP(ty)))) {
     const hd = head(ty);
-    if ((symbolp(hd) && (al_eq(hd, sym("__xan_nom")) || al_equal(stringDowncase(String(hd)), "struct")))) {
+    if ((symbolp(hd) && (al_eq(hd, sym("__xan_nom")) || al_equal(stringDowncase(al_str(hd)), "struct")))) {
       return xanTypeStructRefsList(tail(ty), smap, null, acc);
     } else if ((symbolp(hd) &&
-      al_equal(stringDowncase(String(hd)), "fn") &&
+      al_equal(stringDowncase(al_str(hd)), "fn") &&
       ((xanProperListLen(ty) === 3n) || (xanProperListLen(ty) === 4n)) &&
       al_truthy(xanProperListP(head(tail(ty)))))) {
       return xanTypeStructRefs(nth(2n, ty), smap, tpSet, xanTypeStructRefsList(head(tail(ty)), smap, tpSet, acc));
@@ -6492,7 +6493,7 @@ export function xanStructFieldsRefs(fields: unknown, smap: unknown, tpSet: unkno
 /** DFS cycle detector rejecting mutually recursive or self-referential struct definitions. */
 export function xanCheckStructCycleDfs(sn: unknown, smap: unknown, visiting: unknown, visited: unknown): unknown {
   if (visiting.has(sn)) {
-    return cons(null, ("Cyclic struct definition involving '" + String(sn) + "'"));
+    return cons(null, ("Cyclic struct definition involving '" + al_str(sn) + "'"));
   } else if (visited.has(sn)) {
     return cons(true, visited);
   } else {
@@ -6531,7 +6532,7 @@ export function xanParseRestParam(tail_2: unknown, tmap: unknown, normAmap: unkn
       if (((p === null) || al_eq(p, true) || al_truthy(xanRestKwP(p)))) {
         return xanErrCat("Invalid &rest parameter name in ", ctx);
       } else if (seen.has(p)) {
-        return cons(null, ("Duplicate parameter '" + String(p) + "' in " + ctx));
+        return cons(null, ("Duplicate parameter '" + al_str(p) + "' in " + ctx));
       } else {
         return cons(true, [reverse(cons(p, names)), reverse(cons(null, types)), hasT, reverse(reqs), true]);
       }
@@ -6544,13 +6545,13 @@ export function xanParseRestParam(tail_2: unknown, tmap: unknown, normAmap: unkn
       const pn = head(p);
       const pt = head(tail(p));
       if (seen.has(pn)) {
-        return cons(null, ("Duplicate parameter '" + String(pn) + "' in " + ctx));
+        return cons(null, ("Duplicate parameter '" + al_str(pn) + "' in " + ctx));
       } else {
         return xanLetOk((ept(xanResolveTypeExpr(pt, tmap, normAmap, tpSet, epSet, ctx)))(), (
           (!al_truthy(xanRestTypeValidP(ept)))
             ? cons(
               null,
-              ("Invalid &rest parameter type for '" + String(pn) + "' in " + ctx + ": expected list or (list T), got " + String(ept))
+              ("Invalid &rest parameter type for '" + al_str(pn) + "' in " + ctx + ": expected list or (list T), got " + al_str(ept))
             )
             : (() => {
               const nreqs = ((xanProperListLen(p) === 3n) ? cons(nth(2n, p), reqs) : reqs);
@@ -6581,7 +6582,7 @@ export function xanParseParams(ps: unknown, tmap: unknown, normAmap: unknown, tp
       if (((p === null) || al_eq(p, true))) {
         return xanErrCat("Invalid parameter name in ", ctx);
       } else if (seen.has(p)) {
-        return cons(null, ("Duplicate parameter '" + String(p) + "' in " + ctx));
+        return cons(null, ("Duplicate parameter '" + al_str(p) + "' in " + ctx));
       } else {
         return xanParseParams(tail(ps), tmap, normAmap, tpSet, epSet, ctx, mapPut(seen, p, true), cons(p, names), cons(null, types), hasT, reqs);
       }
@@ -6594,7 +6595,7 @@ export function xanParseParams(ps: unknown, tmap: unknown, normAmap: unknown, tp
       const pn = head(p);
       const pt = head(tail(p));
       if (seen.has(pn)) {
-        return cons(null, ("Duplicate parameter '" + String(pn) + "' in " + ctx));
+        return cons(null, ("Duplicate parameter '" + al_str(pn) + "' in " + ctx));
       } else {
         return xanLetOk((ept(xanResolveParamTypeExpr(pt, tmap, normAmap, tpSet, epSet, ctx)))(), (() => {
           const nreqs = ((xanProperListLen(p) === 3n) ? cons(nth(2n, p), reqs) : reqs);
@@ -6761,7 +6762,7 @@ export function xanCcRetMentionsResultLoop(stk: unknown): unknown {
     const e = head(stk);
     const rem = tail(stk);
     if (symbolp(e)) {
-      if (al_equal(stringDowncase(String(e)), "result")) {
+      if (al_equal(stringDowncase(al_str(e)), "result")) {
         return true;
       } else {
         return xanCcRetMentionsResultLoop(rem);
@@ -6769,7 +6770,7 @@ export function xanCcRetMentionsResultLoop(stk: unknown): unknown {
     } else if (pairp(e)) {
       const hd = head(e);
       if ((symbolp(hd) &&
-        (al_equal(stringDowncase(String(hd)), "quote") || al_equal(String(hd), "__xa_vec_lit")))) {
+        (al_equal(stringDowncase(al_str(hd)), "quote") || al_equal(al_str(hd), "__xa_vec_lit")))) {
         return xanCcRetMentionsResultLoop(rem);
       } else {
         return xanCcRetMentionsResultLoop(cons(head(e), cons(tail(e), rem)));
@@ -6787,7 +6788,7 @@ export function xanCcRetPredHeadP(p0: unknown): unknown {
       ? (
         symbolp(head(p0))
           ? (() => {
-            const s = stringDowncase(String(head(p0)));
+            const s = stringDowncase(al_str(head(p0)));
             return (
               al_equal(s, "=") ||
               (
@@ -6879,7 +6880,7 @@ export function xanCcRetSplitP(rawret: unknown, tmap: unknown, tpSet: unknown, e
     if ((!symbolp(t0))) {
       return true;
     } else {
-      const ts = stringDowncase(String(t0));
+      const ts = stringDowncase(al_str(t0));
       if ((al_equal(ts, "values") ||
         al_equal(ts, "fn") ||
         al_equal(ts, "struct") ||
@@ -6901,7 +6902,7 @@ export function xanCcRetSplitP(rawret: unknown, tmap: unknown, tpSet: unknown, e
         al_equal(ts, "pid"))) {
         if (((!al_truthy(ment)) &&
           symbolp(head(p0)) &&
-          al_equal(stringDowncase(String(head(p0))), "or") &&
+          al_equal(stringDowncase(al_str(head(p0))), "or") &&
           al_truthy(xanTypeExprP(p0, tmap, tpSet, epSet, null)))) {
           return null;
         } else {
@@ -6973,18 +6974,18 @@ export function xanParseDefun(f: unknown, tmap: unknown, normAmap: unknown): unk
     if ((hdr === null)) {
       return cons(null, "Invalid function header");
     } else if (al_truthy(xanReservedOpP(head(hdr)))) {
-      return cons(null, ("Cannot redefine builtin/special op '" + String(head(hdr)) + "'"));
+      return cons(null, ("Cannot redefine builtin/special op '" + al_str(head(hdr)) + "'"));
     } else if ((!al_truthy(xanProperListP(ps)))) {
-      return xanErrCat("Malformed parameter list in ", String(head(hdr)));
+      return xanErrCat("Malformed parameter list in ", al_str(head(hdr)));
     } else {
       const nm = head(hdr);
       const rawPs = tail(hdr);
-      return xanLetOk((sp(xanSplitDefParams(rawPs, ("function " + String(nm)))))(), (() => {
+      return xanLetOk((sp(xanSplitDefParams(rawPs, ("function " + al_str(nm)))))(), (() => {
         const tps = head(sp);
         const eps = tail(sp);
         const tpSet = xanModBindSyms(tps, new Map());
         const epSet = xanModBindSyms(eps, new Map());
-        return xanLetOk((pv(xanParseParams(ps, tmap, normAmap, tpSet, epSet, String(nm), new Map(), null, null, null, null)))(), (() => {
+        return xanLetOk((pv(xanParseParams(ps, tmap, normAmap, tpSet, epSet, al_str(nm), new Map(), null, null, null, null)))(), (() => {
           const pnames = al_at(pv, 0n);
           const ptypes = al_at(pv, 1n);
           const ireqs = al_at(pv, 3n);
@@ -7000,7 +7001,7 @@ export function xanParseDefun(f: unknown, tmap: unknown, normAmap: unknown): unk
               (al_truthy(retIsRef) && al_truthy(xanTypeExprP(retSpec, tmap, tpSet, epSet, true)))
                 ? cons(
                   null,
-                  ("Ambiguous return spec in " + String(nm) + ": the compiler treats it as a refinement because it mentions `result`" + " (rename the `result`/`Result` type or alias)")
+                  ("Ambiguous return spec in " + al_str(nm) + ": the compiler treats it as a refinement because it mentions `result`" + " (rename the `result`/`Result` type or alias)")
                 )
                 : cons(true, null)
             )
@@ -7008,7 +7009,7 @@ export function xanParseDefun(f: unknown, tmap: unknown, normAmap: unknown): unk
             retTy(
               (
                 al_truthy(hasRet)
-                  ? xanResolveDefRetTypeExpr(rawRetTy, tmap, normAmap, tpSet, epSet, ("return type of " + String(nm)))
+                  ? xanResolveDefRetTypeExpr(rawRetTy, tmap, normAmap, tpSet, epSet, ("return type of " + al_str(nm)))
                   : cons(true, null)
               )
             )
@@ -7029,12 +7030,12 @@ export function xanParseDefun(f: unknown, tmap: unknown, normAmap: unknown): unk
               const decs = al_at(clv, 2n);
               const body = al_at(clv, 3n);
               if ((body === null)) {
-                return cons(null, ("Empty function body in " + String(nm)));
+                return cons(null, ("Empty function body in " + al_str(nm)));
               } else {
-                return xanLetOk((reqs1(xanNormLetList(reqs, tmap, normAmap, tpSet, epSet, String(nm), null)))(
-                  ens1(xanNormLetList(ens, tmap, normAmap, tpSet, epSet, String(nm), null)),
-                  decs1(xanNormLetList(decs, tmap, normAmap, tpSet, epSet, String(nm), null)),
-                  body1(xanNormLetList(body, tmap, normAmap, tpSet, epSet, String(nm), null))
+                return xanLetOk((reqs1(xanNormLetList(reqs, tmap, normAmap, tpSet, epSet, al_str(nm), null)))(
+                  ens1(xanNormLetList(ens, tmap, normAmap, tpSet, epSet, al_str(nm), null)),
+                  decs1(xanNormLetList(decs, tmap, normAmap, tpSet, epSet, al_str(nm), null)),
+                  body1(xanNormLetList(body, tmap, normAmap, tpSet, epSet, al_str(nm), null))
                 ), cons(
                   true,
                   [
@@ -7080,7 +7081,7 @@ export function xanStructMakeSymsLoop(nstr: unknown, i: unknown, n: unknown, acc
 
 /** Return all valid make-S constructor symbol spellings for a struct (plain and module-flattened). */
 export function xanStructMakeSyms(sn: unknown): unknown {
-  const nstr = stringDowncase(String(sn));
+  const nstr = stringDowncase(al_str(sn));
   const mk1 = stringToSymbol(("make-" + nstr));
   return cons(mk1, xanStructMakeSymsLoop(nstr, 0n, al_len(nstr), null));
 }
@@ -7090,14 +7091,14 @@ export function xanStructFieldOpSyms(nstr: unknown, fields: unknown, acc: unknow
   if ((fields === null)) {
     return reverse(acc);
   } else {
-    const fn = stringDowncase(String(head(head(fields))));
+    const fn = stringDowncase(al_str(head(head(fields))));
     return xanStructFieldOpSyms(nstr, tail(fields), cons(stringToSymbol((nstr + "-with-" + fn)), cons(stringToSymbol((nstr + "-" + fn)), acc)));
   }
 }
 
 /** Collect all auto-generated predicate, constructor, accessor, and updater symbols for a struct. */
 export function xanStructOpSyms(sn: unknown, fields: unknown): unknown {
-  const nstr = stringDowncase(String(sn));
+  const nstr = stringDowncase(al_str(sn));
   const mks = xanStructMakeSyms(sn);
   const pr = stringToSymbol((nstr + "-p"));
   return xanAppendFast(cons(pr, mks), xanStructFieldOpSyms(nstr, fields, null));
@@ -7108,7 +7109,7 @@ export function xanDataVarFieldOpSyms(vstr: unknown, fspecs: unknown, acc: unkno
   if ((fspecs === null)) {
     return reverse(acc);
   } else {
-    const fn = stringDowncase(String(head(head(fspecs))));
+    const fn = stringDowncase(al_str(head(head(fspecs))));
     return xanDataVarFieldOpSyms(vstr, tail(fspecs), cons(stringToSymbol((vstr + "-" + fn)), acc));
   }
 }
@@ -7120,7 +7121,7 @@ export function xanDataVarOpSyms(vars: unknown, acc: unknown): unknown {
   } else {
     const v = head(vars);
     const vn = head(v);
-    const vstr = stringDowncase(String(vn));
+    const vstr = stringDowncase(al_str(vn));
     const fops = xanDataVarFieldOpSyms(vstr, tail(v), null);
     return xanDataVarOpSyms(tail(vars), xanAppendFast(acc, cons(vn, cons(stringToSymbol((vstr + "-p")), fops))));
   }
@@ -7128,7 +7129,7 @@ export function xanDataVarOpSyms(vars: unknown, acc: unknown): unknown {
 
 /** Collect all auto-generated predicate, constructor, and accessor symbols for a data declaration. */
 export function xanDataOpSyms(dname: unknown, vars: unknown): unknown {
-  return cons(stringToSymbol((stringDowncase(String(dname)) + "-p")), xanDataVarOpSyms(vars, null));
+  return cons(stringToSymbol((stringDowncase(al_str(dname)) + "-p")), xanDataVarOpSyms(vars, null));
 }
 
 /** Reserve generated struct/ADT operator symbols, failing closed on builtin or user-definition collisions. */
@@ -7140,12 +7141,12 @@ export function xanClaimOpSyms(ops: unknown, used: unknown, allowed: unknown, ct
     if (al_truthy(xanReservedOpP(op))) {
       return cons(
         null,
-        ("Name collision in " + ctx + ": generated op '" + String(op) + "' collides with reserved/builtin op")
+        ("Name collision in " + ctx + ": generated op '" + al_str(op) + "' collides with reserved/builtin op")
       );
     } else if (used.has(op)) {
       return cons(
         null,
-        ("Name collision in " + ctx + ": generated op '" + String(op) + "' collides with existing definition")
+        ("Name collision in " + ctx + ": generated op '" + al_str(op) + "' collides with existing definition")
       );
     } else {
       return xanClaimOpSyms(tail(ops), mapPut(used, op, true), mapPut(allowed, op, true), ctx);
@@ -7170,14 +7171,14 @@ export function xanCollectDecls(forms: unknown, tmap: unknown, normAmap: unknown
         const hdr = xanParseTypeHeader(head(tail(f)));
         const sn = head(hdr);
         const tps = tail(hdr);
-        const tchk = xanValidateTparams(tps, ("struct " + String(sn)));
+        const tchk = xanValidateTparams(tps, ("struct " + al_str(sn)));
         if ((smap.has(sn) || dmap.has(sn))) {
-          return cons(null, ("Duplicate type definition '" + String(sn) + "'"));
+          return cons(null, ("Duplicate type definition '" + al_str(sn) + "'"));
         } else if ((head(tchk) === null)) {
           return tchk;
         } else {
           const tpSet = xanModBindSyms(tps, new Map());
-          return xanLetOk((fr(xanParseFieldSpecs(tail(tail(f)), tmap, normAmap, tpSet, ("struct " + String(sn)), new Map(), null)))(cl(xanClaimOpSyms(xanStructOpSyms(sn, fr), used, allowed, ("struct " + String(sn))))), (() => {
+          return xanLetOk((fr(xanParseFieldSpecs(tail(tail(f)), tmap, normAmap, tpSet, ("struct " + al_str(sn)), new Map(), null)))(cl(xanClaimOpSyms(xanStructOpSyms(sn, fr), used, allowed, ("struct " + al_str(sn))))), (() => {
             const srec = [tps, fr];
             return xanCollectDecls(tail(forms), tmap, normAmap, mapPut(smap, sn, srec), cons(sn, snames), dmap, vmap, defuns, fnmap, laws, effects, tail(cl), head(cl));
           })());
@@ -7186,9 +7187,9 @@ export function xanCollectDecls(forms: unknown, tmap: unknown, normAmap: unknown
         const hdr = xanParseTypeHeader(head(tail(f)));
         const dn = head(hdr);
         const tps = tail(hdr);
-        const tchk = xanValidateTparams(tps, ("data " + String(dn)));
+        const tchk = xanValidateTparams(tps, ("data " + al_str(dn)));
         if ((smap.has(dn) || dmap.has(dn))) {
-          return cons(null, ("Duplicate type definition '" + String(dn) + "'"));
+          return cons(null, ("Duplicate type definition '" + al_str(dn) + "'"));
         } else if ((head(tchk) === null)) {
           return tchk;
         } else {
@@ -7198,9 +7199,9 @@ export function xanCollectDecls(forms: unknown, tmap: unknown, normAmap: unknown
             const vmap1 = tail(vr);
             const drec = [tps, vlist];
             if ((vlist === null)) {
-              return cons(null, ("Data type '" + String(dn) + "' must have at least one variant"));
+              return cons(null, ("Data type '" + al_str(dn) + "' must have at least one variant"));
             } else {
-              return xanLetOk((cl(xanClaimOpSyms(xanDataOpSyms(dn, vlist), used, allowed, ("data " + String(dn)))))(), xanCollectDecls(tail(forms), tmap, normAmap, smap, snames, mapPut(dmap, dn, drec), vmap1, defuns, fnmap, laws, effects, tail(cl), head(cl)));
+              return xanLetOk((cl(xanClaimOpSyms(xanDataOpSyms(dn, vlist), used, allowed, ("data " + al_str(dn)))))(), xanCollectDecls(tail(forms), tmap, normAmap, smap, snames, mapPut(dmap, dn, drec), vmap1, defuns, fnmap, laws, effects, tail(cl), head(cl)));
             }
           })());
         }
@@ -7213,13 +7214,13 @@ export function xanCollectDecls(forms: unknown, tmap: unknown, normAmap: unknown
           if ((fnmap.has(nm) || used.has(nm))) {
             return cons(
               null,
-              ("Name collision: function '" + String(nm) + "' collides with existing function or struct/data op")
+              ("Name collision: function '" + al_str(nm) + "' collides with existing function or struct/data op")
             );
           } else if ((al_eq(capMode, sym("effect")) &&
             ((!(al_at(d, 6n) === null)) || (!(al_at(d, 7n) === null)) || (!(al_at(d, 8n) === null))))) {
             return cons(
               null,
-              ("Verification error in " + String(nm) + ": effectful function cannot have requires/ensures/decreases contracts")
+              ("Verification error in " + al_str(nm) + ": effectful function cannot have requires/ensures/decreases contracts")
             );
           } else {
             const eff1 = (al_eq(capMode, sym("effect")) ? mapPut(effects, nm, al_at(d, 5n)) : effects);
@@ -7231,7 +7232,7 @@ export function xanCollectDecls(forms: unknown, tmap: unknown, normAmap: unknown
         if ((!al_truthy(xanLawFormValidP(f)))) {
           return cons(null, "Malformed law/verify-theorem form");
         } else {
-          const lctx = ("law " + String(head(tail(f))));
+          const lctx = ("law " + al_str(head(tail(f))));
           return xanLetOk((vchk(xanCheckUniqueSyms(nth(2n, f), new Map(), lctx)))(
             nlhs(xanNormLetExpr(nth(3n, f), tmap, normAmap, new Map(), new Map(), lctx)),
             nrhs(xanNormLetExpr(nth(4n, f), tmap, normAmap, new Map(), new Map(), lctx))
@@ -7246,7 +7247,7 @@ export function xanCollectDecls(forms: unknown, tmap: unknown, normAmap: unknown
         const eff1 = ((pairp(tail(f)) && symbolp(head(tail(f)))) ? mapPut(effects, head(tail(f)), "!ffi") : effects);
         return xanCollectDecls(tail(forms), tmap, normAmap, smap, snames, dmap, vmap, defuns, fnmap, laws, eff1, allowed, used);
       } else {
-        return cons(null, ("Unsupported top-level form (" + String(hd) + ") in verified program"));
+        return cons(null, ("Unsupported top-level form (" + al_str(hd) + ") in verified program"));
       }
     }
   }
@@ -7263,7 +7264,7 @@ export function xanPatCollectVars(pat: unknown, vmap: unknown, smap: unknown, se
     if ((al_eq(pat, sym("_")) || (vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
       return cons(true, seen);
     } else if (seen.has(pat)) {
-      return cons(null, ("Match error: duplicate pattern variable '" + String(pat) + "' in " + ctx));
+      return cons(null, ("Match error: duplicate pattern variable '" + al_str(pat) + "' in " + ctx));
     } else {
       return cons(true, mapPut(seen, pat, true));
     }
@@ -7288,7 +7289,7 @@ export function xanPatCollectVars(pat: unknown, vmap: unknown, smap: unknown, se
       if ((!(xanProperListLen(tail(pat)) === nf))) {
         return cons(
           null,
-          ("Match error: variant '" + String(hd) + "' expects " + String(nf) + " fields in " + ctx)
+          ("Match error: variant '" + al_str(hd) + "' expects " + al_str(nf) + " fields in " + ctx)
         );
       } else {
         return xanPatCollectVarsList(tail(pat), vmap, smap, seen, ctx);
@@ -7296,12 +7297,12 @@ export function xanPatCollectVars(pat: unknown, vmap: unknown, smap: unknown, se
     } else if (smap.has(hd)) {
       const nf = xanProperListLen(al_at(smap.get(hd), 1n));
       if ((!(xanProperListLen(tail(pat)) === nf))) {
-        return cons(null, ("Match error: struct '" + String(hd) + "' expects " + String(nf) + " fields in " + ctx));
+        return cons(null, ("Match error: struct '" + al_str(hd) + "' expects " + al_str(nf) + " fields in " + ctx));
       } else {
         return xanPatCollectVarsList(tail(pat), vmap, smap, seen, ctx);
       }
     } else {
-      return cons(null, ("Match error: unknown pattern constructor '" + String(hd) + "' in " + ctx));
+      return cons(null, ("Match error: unknown pattern constructor '" + al_str(hd) + "' in " + ctx));
     }
   } else {
     return xanErrCat("Match error: invalid pattern in ", ctx);
@@ -7896,11 +7897,11 @@ export function xanAuditTypedSpecs(pspecs: unknown, tctx: unknown, role: unknown
     if ((!(al_truthy(al_at(sp, 1n))))) {
       return xanAuditTypedSpecs(tail(pspecs), tctx, role, ctx);
     } else {
-      return xanLetOk((exp(xanResolveTypeExpr(al_at(sp, 2n), al_at(tctx, 0n), al_at(tctx, 1n), al_at(tctx, 2n), al_at(tctx, 3n), (role + " '" + String(al_at(sp, 0n)) + "' in " + ctx))))(), (
+      return xanLetOk((exp(xanResolveTypeExpr(al_at(sp, 2n), al_at(tctx, 0n), al_at(tctx, 1n), al_at(tctx, 2n), al_at(tctx, 3n), (role + " '" + al_str(al_at(sp, 0n)) + "' in " + ctx))))(), (
         al_truthy(xanTypeIsUniqueP(exp))
           ? cons(
             null,
-            ("Unique '!' type is forbidden in " + role + " '" + String(al_at(sp, 0n)) + "' in " + ctx + ": " + String(exp))
+            ("Unique '!' type is forbidden in " + role + " '" + al_str(al_at(sp, 0n)) + "' in " + ctx + ": " + al_str(exp))
           )
           : xanAuditTypedSpecs(tail(pspecs), tctx, role, ctx)
       ));
@@ -7913,12 +7914,12 @@ export function xanAuditRestSpec(hasRest: unknown, rsp: unknown, tctx: unknown, 
   if (((!al_truthy(hasRest)) || (rsp === null) || (!(al_truthy(al_at(rsp, 1n)))))) {
     return cons(true, null);
   } else {
-    return xanLetOk((exp(xanResolveTypeExpr(al_at(rsp, 2n), al_at(tctx, 0n), al_at(tctx, 1n), al_at(tctx, 2n), al_at(tctx, 3n), ("&rest lambda parameter '" + String(al_at(rsp, 0n)) + "' in " + ctx))))(), (al_truthy(xanTypeIsUniqueP(exp)) ? cons(
+    return xanLetOk((exp(xanResolveTypeExpr(al_at(rsp, 2n), al_at(tctx, 0n), al_at(tctx, 1n), al_at(tctx, 2n), al_at(tctx, 3n), ("&rest lambda parameter '" + al_str(al_at(rsp, 0n)) + "' in " + ctx))))(), (al_truthy(xanTypeIsUniqueP(exp)) ? cons(
       null,
-      ("Unique '!' type is forbidden in &rest lambda parameter '" + String(al_at(rsp, 0n)) + "' in " + ctx + ": " + String(exp))
+      ("Unique '!' type is forbidden in &rest lambda parameter '" + al_str(al_at(rsp, 0n)) + "' in " + ctx + ": " + al_str(exp))
     ) : ((!al_truthy(xanRestTypeValidP(exp))) ? cons(
       null,
-      ("Invalid &rest lambda parameter type for '" + String(al_at(rsp, 0n)) + "' in " + ctx + ": expected list or (list T), got " + String(exp))
+      ("Invalid &rest lambda parameter type for '" + al_str(al_at(rsp, 0n)) + "' in " + ctx + ": expected list or (list T), got " + al_str(exp))
     ) : cons(true, null))));
   }
 }
@@ -7936,7 +7937,7 @@ export function xanAuditEffLetBinds(binds: unknown, bnd: unknown, seqP: unknown,
         (
           (tail(lp) === null)
             ? cons(true, null)
-            : xanResolveTypeExpr(tail(lp), al_at(tctx, 0n), al_at(tctx, 1n), al_at(tctx, 2n), al_at(tctx, 3n), ("let binder '" + String(nm) + "' in " + ctx))
+            : xanResolveTypeExpr(tail(lp), al_at(tctx, 0n), al_at(tctx, 1n), al_at(tctx, 2n), al_at(tctx, 3n), ("let binder '" + al_str(nm) + "' in " + ctx))
         )
       ))(_r(xanAuditEffExpr(head(tail(b)), bnd, tctx, ctx))), (() => {
         const nbnd = mapPut(bnd, nm, true);
@@ -8032,10 +8033,10 @@ export function xanAuditEffExpr(expr: unknown, bnd: unknown, tctx: unknown, ctx:
       return xanLetOk((_sr(xanAuditEffExpr(head(tail(expr)), bnd, tctx, ctx)))(), xanAuditEffMatch(tail(tail(expr)), bnd, tctx, ctx));
     } else if ((al_eq(hd, sym("bind")) || al_eq(hd, sym("mv-let")))) {
       if ((xanProperListLen(expr) < 4n)) {
-        return cons(null, ("Malformed " + String(hd) + " in " + ctx));
+        return cons(null, ("Malformed " + al_str(hd) + " in " + ctx));
       } else {
-        return xanLetOk((bv(xanParseBindSpecs(head(tail(expr)), (String(hd) + " in " + ctx))))(
-          _bt(xanAuditTypedSpecs(al_at(bv, 1n), tctx, (String(hd) + " binder"), ctx)),
+        return xanLetOk((bv(xanParseBindSpecs(head(tail(expr)), (al_str(hd) + " in " + ctx))))(
+          _bt(xanAuditTypedSpecs(al_at(bv, 1n), tctx, (al_str(hd) + " binder"), ctx)),
           _pr(xanAuditEffExpr(nth(2n, expr), bnd, tctx, ctx))
         ), xanAuditEffExprList(tail(tail(tail(expr))), xanModBindSyms(al_at(bv, 0n), bnd), tctx, ctx));
       }
@@ -8048,7 +8049,7 @@ export function xanAuditEffExpr(expr: unknown, bnd: unknown, tctx: unknown, ctx:
             al_truthy(al_at(lv, 3n))
               ? xanLetOk((rexp(xanResolveRetTypeExpr(al_at(lv, 4n), al_at(tctx, 0n), al_at(tctx, 1n), al_at(tctx, 2n), al_at(tctx, 3n), ("lambda return type in " + ctx))))(), (
                 al_truthy(xanTypeIsUniqueP(rexp))
-                  ? cons(null, ("Unique '!' type is forbidden in lambda return type in " + ctx + ": " + String(rexp)))
+                  ? cons(null, ("Unique '!' type is forbidden in lambda return type in " + ctx + ": " + al_str(rexp)))
                   : cons(true, rexp)
               ))
               : cons(true, null)
@@ -8075,7 +8076,7 @@ export function xanAuditLetBinds(binds: unknown, bnd: unknown, seqP: unknown, se
     } else {
       const nm = head(lp);
       if (((!al_truthy(seqP)) && seen.has(nm))) {
-        return cons(null, ("Duplicate binder '" + String(nm) + "' in parallel let/par-let in " + ctx));
+        return cons(null, ("Duplicate binder '" + al_str(nm) + "' in parallel let/par-let in " + ctx));
       } else {
         return xanLetOk((vr(xanAuditExpr(head(tail(b)), (al_truthy(seqP) ? bnd : bnd), ctx, allowed, effects, dmap, smap, vmap, tctx)))(), (() => {
           const nbnd = mapPut(bnd, nm, true);
@@ -8162,12 +8163,12 @@ export function xanAuditExpr(expr: unknown, bnd: unknown, ctx: unknown, allowed:
       if ((al_truthy(xanImpureOpP(expr)) || effects.has(expr))) {
         return cons(
           null,
-          ("Purity violation in " + ctx + ": effectful op/function cannot be used as value: " + String(expr))
+          ("Purity violation in " + ctx + ": effectful op/function cannot be used as value: " + al_str(expr))
         );
       } else if (al_truthy(xanSpecialHeadP(expr))) {
         return cons(
           null,
-          ("Purity violation in " + ctx + ": special form cannot be used as bare value: " + String(expr))
+          ("Purity violation in " + ctx + ": special form cannot be used as bare value: " + al_str(expr))
         );
       } else if ((vmap.has(expr) || allowed.has(expr))) {
         return cons(true, null);
@@ -8186,23 +8187,23 @@ export function xanAuditExpr(expr: unknown, bnd: unknown, ctx: unknown, allowed:
     } else if ((al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit")) || al_eq(hd, sym("__xan_float")))) {
       return cons(true, null);
     } else if (al_truthy(xanImpureOpP(hd))) {
-      return cons(null, ("Purity violation in " + ctx + ": forbidden impure form (" + String(hd) + " ...)"));
+      return cons(null, ("Purity violation in " + ctx + ": forbidden impure form (" + al_str(hd) + " ...)"));
     } else if (bnd.has(hd)) {
       return cons(
         null,
-        ("Hygiene violation in " + ctx + ": cannot call local variable '" + String(hd) + "' in call-head position")
+        ("Hygiene violation in " + ctx + ": cannot call local variable '" + al_str(hd) + "' in call-head position")
       );
     } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*")))) {
       if ((xanProperListLen(expr) < 3n)) {
-        return cons(null, ("Malformed " + String(hd) + " in " + ctx));
+        return cons(null, ("Malformed " + al_str(hd) + " in " + ctx));
       } else {
         return xanLetOk((br(xanAuditLetBinds(head(tail(expr)), bnd, al_eq(hd, sym("let*")), new Map(), ctx, allowed, effects, dmap, smap, vmap, tctx)))(), xanAuditExprList(tail(tail(expr)), br, ctx, allowed, effects, dmap, smap, vmap, tctx));
       }
     } else if ((al_eq(hd, sym("bind")) || al_eq(hd, sym("mv-let")))) {
       if ((xanProperListLen(expr) < 4n)) {
-        return cons(null, ("Malformed " + String(hd) + " in " + ctx));
+        return cons(null, ("Malformed " + al_str(hd) + " in " + ctx));
       } else {
-        return xanLetOk((bv(xanParseBindSpecs(head(tail(expr)), (String(hd) + " in " + ctx))))(_bt(xanAuditTypedSpecs(al_at(bv, 1n), tctx, (String(hd) + " binder"), ctx))), (() => {
+        return xanLetOk((bv(xanParseBindSpecs(head(tail(expr)), (al_str(hd) + " in " + ctx))))(_bt(xanAuditTypedSpecs(al_at(bv, 1n), tctx, (al_str(hd) + " binder"), ctx))), (() => {
           const prod = nth(2n, expr);
           return xanLetOk((pr(
             (
@@ -8229,7 +8230,7 @@ export function xanAuditExpr(expr: unknown, bnd: unknown, ctx: unknown, allowed:
             al_truthy(al_at(lv, 3n))
               ? xanLetOk((rexp(xanResolveRetTypeExpr(al_at(lv, 4n), al_at(tctx, 0n), al_at(tctx, 1n), al_at(tctx, 2n), al_at(tctx, 3n), ("lambda return type in " + ctx))))(), (
                 al_truthy(xanTypeIsUniqueP(rexp))
-                  ? cons(null, ("Unique '!' type is forbidden in lambda return type in " + ctx + ": " + String(rexp)))
+                  ? cons(null, ("Unique '!' type is forbidden in lambda return type in " + ctx + ": " + al_str(rexp)))
                   : cons(true, rexp)
               ))
               : cons(true, null)
@@ -8272,7 +8273,7 @@ export function xanAuditExpr(expr: unknown, bnd: unknown, ctx: unknown, allowed:
     } else if (effects.has(hd)) {
       return cons(
         null,
-        ("Purity violation in " + ctx + ": pure code cannot call effectful function " + String(hd))
+        ("Purity violation in " + ctx + ": pure code cannot call effectful function " + al_str(hd))
       );
     } else if ((al_eq(hd, sym("ffi-callback")) && (!bnd.has(hd)))) {
       return cons(
@@ -8284,7 +8285,7 @@ export function xanAuditExpr(expr: unknown, bnd: unknown, ctx: unknown, allowed:
     } else {
       return cons(
         null,
-        ("Purity/verification error in " + ctx + ": disallowed or unknown op (" + String(hd) + " ...)")
+        ("Purity/verification error in " + ctx + ": disallowed or unknown op (" + al_str(hd) + " ...)")
       );
     }
   }
@@ -8938,7 +8939,7 @@ export function xanKPolyOfAst(expr: unknown, env: unknown): unknown {
     const args = tail(expr);
     const n = xanProperListLen(args);
     if (env.has(hd)) {
-      return xanErrCat("local variable cannot be called in polynomial law: ", String(hd));
+      return xanErrCat("local variable cannot be called in polynomial law: ", al_str(hd));
     } else if (al_eq(hd, sym("+"))) {
       if ((n < 2n)) {
         return cons(null, "bad + arity");
@@ -8978,7 +8979,7 @@ export function xanKPolyOfAst(expr: unknown, env: unknown): unknown {
         return xanKPolyProgn(args, env);
       }
     } else {
-      return xanErrCat("non-polynomial op in law: ", String(hd));
+      return xanErrCat("non-polynomial op in law: ", al_str(hd));
     }
   } else {
     return cons(null, "non-polynomial expr in law");
@@ -10653,7 +10654,7 @@ export function xanSEmitOneMccormick(mv: unknown, va: unknown, vb: unknown, b1: 
     const k1 = head(b1);
     const i2 = tail(b2);
     const k2 = head(b2);
-    const dk = ("mc:" + String(mv) + ":" + String(i1) + ":" + String(i2));
+    const dk = ("mc:" + al_str(mv) + ":" + al_str(i1) + ":" + al_str(i2));
     if (done.has(dk)) {
       return cons(st, done);
     } else {
@@ -10713,13 +10714,13 @@ export function xanSEnrichNl(tids: unknown, allTids: unknown, terms: unknown, lo
         ((!(loa === null)) &&
           (!(hia === null)) &&
           ((head(loa) + head(hia)) === 0n) &&
-          (!(done.has(("mc0:" + String(tid))))))
+          (!(done.has(("mc0:" + al_str(tid))))))
           ? (() => {
             const c = head(loa);
             const eqLin = xanLinSub(xanLinVar(tid), xanLinVarC(vb, c));
             const s1 = xanSEmitStep(st, [sym("mul-const"), tid, 0n, tail(hia), tail(loa), 1n], eqLin);
             const s2 = xanSEmitStep(s1, [sym("mul-const"), tid, 0n, tail(hia), tail(loa), -1n], xanLinNeg(eqLin));
-            return cons(s2, mapPut(done, ("mc0:" + String(tid)), true));
+            return cons(s2, mapPut(done, ("mc0:" + al_str(tid)), true));
           })()
           : cons(st, done)
       );
@@ -10727,13 +10728,13 @@ export function xanSEnrichNl(tids: unknown, allTids: unknown, terms: unknown, lo
         ((!(lob === null)) &&
           (!(hib === null)) &&
           ((head(lob) + head(hib)) === 0n) &&
-          (!(tail(r0).has(("mc1:" + String(tid))))))
+          (!(tail(r0).has(("mc1:" + al_str(tid))))))
           ? (() => {
             const c = head(lob);
             const eqLin = xanLinSub(xanLinVar(tid), xanLinVarC(va, c));
             const s1 = xanSEmitStep(head(r0), [sym("mul-const"), tid, 1n, tail(hib), tail(lob), 1n], eqLin);
             const s2 = xanSEmitStep(s1, [sym("mul-const"), tid, 1n, tail(hib), tail(lob), -1n], xanLinNeg(eqLin));
-            return cons(s2, mapPut(tail(r0), ("mc1:" + String(tid)), true));
+            return cons(s2, mapPut(tail(r0), ("mc1:" + al_str(tid)), true));
           })()
           : r0
       );
@@ -10749,7 +10750,7 @@ export function xanSEnrichNl(tids: unknown, allTids: unknown, terms: unknown, lo
       const hid = him.get(vd);
       const isPos = (al_bool((!(lod === null))) && al_bool((head(lod) >= 1n)));
       const isNeg = (al_bool((!(hid === null))) && al_bool((head(hid) >= 1n)));
-      const dk = ("fdv:" + String(tid));
+      const dk = ("fdv:" + al_str(tid));
       if (((al_truthy(isPos) || al_truthy(isNeg)) && (!done.has(dk)))) {
         const rp = xanSFindFmodAndMul(allTids, terms, va, vd, tid);
         const rv = head(rp);
@@ -10782,27 +10783,22 @@ export function xanSEnrichNl(tids: unknown, allTids: unknown, terms: unknown, lo
 }
 
 /**
- * Polynomial equality shortcut over linear defs + mul terms (structural HAMT keys, zero string allocs!)
- * Collect opposite inequality pairs (l <= 0 and -l <= 0) representing exact linear equalities in the active set.
+ * Match normalized inequalities by coefficient direction. Dedup leaves at most one row per direction,
+ * so the constant need not be part of the key, but must be compared exactly before returning a pair.
  */
-export function xanSFindLinDefs(act: unknown, seenMap: unknown): unknown {
-  return xanSFindEqPairs(act, new Map(), null);
-}
-
-/** Hash-match opposing active inequalities (l and -l) to identify exact equalities in O(n). */
-export function xanSFindEqPairs(act: readonly unknown[], tbl: XanAnyUMap, eqs: readonly unknown[]): readonly unknown[] {
+// local
+function xanSFindEqPairs(act: readonly unknown[], tbl: XanAnyUMap, eqs: readonly unknown[]): readonly unknown[] {
   if ((act === null)) {
     return eqs;
   } else {
     const it = head(act);
     const lin = tail(it);
     const csKey = xanSCsKey(tail(lin));
-    const oppKey = cons((0n - head(lin)), xanSCsOppositeKey(csKey));
-    const hit = tbl.get(oppKey);
-    if ((!(hit === null))) {
+    const hit = tbl.get(xanSCsOppositeKey(csKey));
+    if (((!(hit === null)) && ((head(lin) + head(tail(hit))) === 0n))) {
       return xanSFindEqPairs(tail(act), tbl, cons(cons(it, hit), eqs));
     } else {
-      return xanSFindEqPairs(tail(act), mapPut(tbl, cons(head(lin), csKey), it), eqs);
+      return xanSFindEqPairs(tail(act), mapPut(tbl, csKey, it), eqs);
     }
   }
 }
@@ -12075,12 +12071,12 @@ export function xanStWithEvs(st: unknown, evs: unknown, mode: unknown): unknown 
 
 /** Intern a cached symbolic term constrained to equal a specific exact BigInt constant. */
 export function xanStIntConst(st: unknown, n: unknown): unknown {
-  const key = ("int:" + String(n));
+  const key = ("int:" + al_str(n));
   const tc = al_at(st, 2n);
   if (tc.has(key)) {
     return cons(tc.get(key), st);
   } else {
-    const ar = xanStAllocCached(st, key, [sym("var"), ("__c_" + String(n)), sym("int")]);
+    const ar = xanStAllocCached(st, key, [sym("var"), ("__c_" + al_str(n)), sym("int")]);
     const id = head(ar);
     const s1 = tail(ar);
     const s2 = xanStAddEqInt(s1, xanLinAdd(xanLinVar(id), xanLinConst((0n - n))));
@@ -12090,7 +12086,7 @@ export function xanStIntConst(st: unknown, n: unknown): unknown {
 
 /** Intern a cached symbolic literal term (string, symbol, or empty list) with its semantic kind. */
 export function xanStLit(st: unknown, val: unknown, kind: unknown): unknown {
-  const key = ("lit:" + String(kind) + ":" + String(val));
+  const key = ("lit:" + al_str(kind) + ":" + al_str(val));
   return xanStAllocCached(st, key, [sym("app"), cons(sym("lit"), val), null, kind]);
 }
 
@@ -12103,7 +12099,7 @@ export function xanStAssumeRange(st: unknown, vid: unknown, lo: unknown, hi: unk
 
 /** Intern the cached non-negative container length term vlen(vid) bounded by [0, xan-vlen-max]. */
 export function xanStVlen(st: unknown, vid: unknown): unknown {
-  const key = ("vlen:" + String(vid));
+  const key = ("vlen:" + al_str(vid));
   const tc = al_at(st, 2n);
   if (tc.has(key)) {
     return cons(tc.get(key), st);
@@ -12117,7 +12113,7 @@ export function xanStVlen(st: unknown, vid: unknown): unknown {
 
 /** Intern the cached positive ADT structural size term sizeof(tid) >= 1 for termination proofs. */
 export function xanStSizeof(st: unknown, tid: unknown): unknown {
-  const key = ("sizeof:" + String(tid));
+  const key = ("sizeof:" + al_str(tid));
   const tc = al_at(st, 2n);
   if (tc.has(key)) {
     return cons(tc.get(key), st);
@@ -12134,7 +12130,7 @@ export function xanIdsKey(ids: unknown, acc: unknown): unknown {
   if ((ids === null)) {
     return bytesConcat(reverse(acc));
   } else {
-    return xanIdsKey(tail(ids), cons(("," + String(head(ids))), acc));
+    return xanIdsKey(tail(ids), cons(("," + al_str(head(ids))), acc));
   }
 }
 
@@ -12192,7 +12188,7 @@ export function xanVcProveIntEq(st: unknown, v1: unknown, v2: unknown, desc: unk
 
 /** Prove range lo <= vid <= hi */
 export function xanVcProveRange(st: unknown, vid: unknown, lo: unknown, hi: unknown, desc: unknown): unknown {
-  return xanLetOk((r1(xanVcProveLe(st, xanLinAdd(xanLinVarC(vid, -1n), xanLinConst(lo)), (desc + " >= " + String(lo)))))(), xanVcProveLe(r1, xanLinAdd(xanLinVar(vid), xanLinConst((0n - hi))), (desc + " <= " + String(hi))));
+  return xanLetOk((r1(xanVcProveLe(st, xanLinAdd(xanLinVarC(vid, -1n), xanLinConst(lo)), (desc + " >= " + al_str(lo)))))(), xanVcProveLe(r1, xanLinAdd(xanLinVar(vid), xanLinConst((0n - hi))), (desc + " <= " + al_str(hi))));
 }
 
 /** Prove all states in a list are dead (used for proving any boolean condition!) */
@@ -12811,7 +12807,7 @@ export function xanVcResolveLocalKind(rawTy: unknown, genv: unknown, allowVal: u
   ) : (() => {
     const k = xanTypeKind(exp, xanGeSmap(genv), xanGeDmap(genv), tpBind);
     if ((k === null)) {
-      return cons(null, ("Unmodeled type in " + ctx + ": " + String(exp)));
+      return cons(null, ("Unmodeled type in " + ctx + ": " + al_str(exp)));
     } else {
       return cons(true, cons(exp, k));
     }
@@ -12850,7 +12846,7 @@ export function xanUnifyOne(fty: unknown, ak0: unknown, tpSet: unknown, bind: un
       return cons(true, mapPut(bind, fty, ak));
     }
   } else if ((pairp(fty) && al_truthy(xanProperListP(fty)) && symbolp(head(fty)))) {
-    const hs = stringDowncase(String(head(fty)));
+    const hs = stringDowncase(al_str(head(fty)));
     const n = xanProperListLen(fty);
     if ((al_equal(hs, "?") && (n === 2n))) {
       if (al_truthy(xanOptKindP(ak))) {
@@ -12952,7 +12948,7 @@ export function xanLookupStructOp(sym_2: unknown, smap: unknown, snames: unknown
     return null;
   } else {
     const sn = head(snames);
-    const sstr = stringDowncase(String(sn));
+    const sstr = stringDowncase(al_str(sn));
     const srec = smap.get(sn);
     const fields = al_at(srec, 1n);
     if (al_eq(sym_2, sym_2(("make-" + sstr)))) {
@@ -12974,7 +12970,7 @@ export function xanLookupStructFieldOp(sym_2: unknown, sstr: unknown, sn: unknow
     return null;
   } else {
     const f = head(fields);
-    const fstr = stringDowncase(String(head(f)));
+    const fstr = stringDowncase(al_str(head(f)));
     if (al_eq(sym_2, sym_2((sstr + "-" + fstr)))) {
       return [sym("get"), sn, srec, idx, tail(f)];
     } else if (al_eq(sym_2, sym_2((sstr + "-with-" + fstr)))) {
@@ -13155,7 +13151,7 @@ export function xanVcEvalCond(expr: unknown, env: unknown, st: unknown, genv: un
     return cons(true, cons(null, [st]));
   } else if (symbolp(expr)) {
     if ((!env.has(expr))) {
-      return xanErrCat("Unbound variable in condition: ", String(expr));
+      return xanErrCat("Unbound variable in condition: ", al_str(expr));
     } else {
       const bk = env.get(expr);
       const vid = head(bk);
@@ -13163,7 +13159,7 @@ export function xanVcEvalCond(expr: unknown, env: unknown, st: unknown, genv: un
       if (al_eq(k, sym("null"))) {
         return cons(true, cons(null, [st]));
       } else if ((!al_truthy(xanBoolishKindP(k)))) {
-        return xanErrCat("Non-bool variable used as condition: ", String(expr));
+        return xanErrCat("Non-bool variable used as condition: ", al_str(expr));
       } else {
         return xanLetOk((tPr(xanVcPruneStates([xanStAddTne(st, vid, xanStFalseId())], null)))(fPr(xanVcPruneStates([xanStAddTeq(st, vid, xanStFalseId())], null))), cons(true, cons(tPr, fPr)));
       }
@@ -13173,10 +13169,10 @@ export function xanVcEvalCond(expr: unknown, env: unknown, st: unknown, genv: un
     const args = tail(expr);
     const alen = xanProperListLen(args);
     if (env.has(hd)) {
-      return cons(null, ("Hygiene violation: cannot call local variable '" + String(hd) + "' in condition"));
+      return cons(null, ("Hygiene violation: cannot call local variable '" + al_str(hd) + "' in condition"));
     } else if (al_eq(hd, sym("not"))) {
       if ((!(alen === 1n))) {
-        return xanErrCat("Arity error: 'not' expects 1 argument, got ", String(alen));
+        return xanErrCat("Arity error: 'not' expects 1 argument, got ", al_str(alen));
       } else {
         return xanLetOk((r(xanVcEvalCond(head(args), env, st, genv)))(), cons(true, cons(tail(r), head(r))));
       }
@@ -13195,7 +13191,7 @@ export function xanVcEvalCond(expr: unknown, env: unknown, st: unknown, genv: un
       al_eq(hd, sym("fx>=")) ||
       al_eq(hd, sym("fx=")))) {
       if ((!(alen === 2n))) {
-        return cons(null, ("Arity error: '" + String(hd) + "' expects 2 arguments, got " + String(alen)));
+        return cons(null, ("Arity error: '" + al_str(hd) + "' expects 2 arguments, got " + al_str(alen)));
       } else {
         const isFx = (
           al_eq(hd, sym("fx<")) ||
@@ -13208,31 +13204,31 @@ export function xanVcEvalCond(expr: unknown, env: unknown, st: unknown, genv: un
       }
     } else if (al_eq(hd, sym("equal"))) {
       if ((!(alen === 2n))) {
-        return xanErrCat("Arity error: 'equal' expects 2 arguments, got ", String(alen));
+        return xanErrCat("Arity error: 'equal' expects 2 arguments, got ", al_str(alen));
       } else {
         return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcCondEqualBrs(ar, genv, null, null));
       }
     } else if (al_eq(hd, sym("eq"))) {
       if ((!(alen === 2n))) {
-        return xanErrCat("Arity error: 'eq' expects 2 arguments, got ", String(alen));
+        return xanErrCat("Arity error: 'eq' expects 2 arguments, got ", al_str(alen));
       } else {
         return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcCondEqBrs(ar, null, null));
       }
     } else if ((al_eq(hd, sym("null")) || al_eq(hd, sym("pairp")))) {
       if ((!(alen === 1n))) {
-        return cons(null, ("Arity error: '" + String(hd) + "' expects 1 argument, got " + String(alen)));
+        return cons(null, ("Arity error: '" + al_str(hd) + "' expects 1 argument, got " + al_str(alen)));
       } else {
         return xanLetOk((ar(xanVcEval(head(args), env, st, genv, null)))(), xanVcCondListPred(hd, ar, null, null));
       }
     } else if (al_truthy(xanTypePredOpP(hd))) {
       if ((!(alen === 1n))) {
-        return cons(null, ("Arity error: '" + String(hd) + "' expects 1 argument, got " + String(alen)));
+        return cons(null, ("Arity error: '" + al_str(hd) + "' expects 1 argument, got " + al_str(alen)));
       } else {
         return xanLetOk((ar(xanVcEval(head(args), env, st, genv, null)))(), xanVcCondTypePred(hd, ar, null, null));
       }
     } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*")))) {
       if ((alen < 2n)) {
-        return cons(null, ("Malformed " + String(hd) + " in condition"));
+        return cons(null, ("Malformed " + al_str(hd) + " in condition"));
       } else {
         return xanLetOk((br(xanVcEvalLetBinds(head(args), env, [cons(env, st)], al_eq(hd, sym("let*")), genv)))(), xanVcCondOverEnvSts(tail(args), br, genv, null, null));
       }
@@ -13316,7 +13312,7 @@ export function xanVcCondFromBoolBrs(brs: unknown, tacc: unknown, facc: unknown)
     const k = al_at(b, 1n);
     const st = al_at(b, 2n);
     if ((!al_truthy(xanBoolishKindP(k)))) {
-      return xanErrCat("Expected bool expression in condition, got ", String(k));
+      return xanErrCat("Expected bool expression in condition, got ", al_str(k));
     } else {
       return xanVcCondFromBoolBrs(tail(brs), cons(xanStAddTne(st, vid, xanStFalseId()), tacc), cons(xanStAddTeq(st, vid, xanStFalseId()), facc));
     }
@@ -13370,10 +13366,10 @@ export function xanVcCondCmpBrs(op: unknown, isFx: unknown, brs: unknown, tacc: 
     if ((!(al_truthy(xanIntOperandsOkP(ka, kb, isFx))))) {
       return cons(
         null,
-        ("Numeric comparison '" + String(op) + "' requires int operands, got " + String(ka) + " and " + String(kb))
+        ("Numeric comparison '" + al_str(op) + "' requires int operands, got " + al_str(ka) + " and " + al_str(kb))
       );
     } else {
-      return xanLetOk((sr((al_truthy(isFx) ? xanLetOk((r1(xanVcProveRange(st0, a, xanFxMin(), xanFxMax(), (String(op) + " lhs fixnum"))))(), xanVcProveRange(r1, v2, xanFxMin(), xanFxMax(), (String(op) + " rhs fixnum"))) : (al_truthy(xanUtdP(ka)) ? xanStEvent(st0, sym("int"), [a]) : (al_truthy(xanUtdP(kb)) ? xanStEvent(st0, sym("int"), [v2]) : cons(true, st0))))))(), (() => {
+      return xanLetOk((sr((al_truthy(isFx) ? xanLetOk((r1(xanVcProveRange(st0, a, xanFxMin(), xanFxMax(), (al_str(op) + " lhs fixnum"))))(), xanVcProveRange(r1, v2, xanFxMin(), xanFxMax(), (al_str(op) + " rhs fixnum"))) : (al_truthy(xanUtdP(ka)) ? xanStEvent(st0, sym("int"), [a]) : (al_truthy(xanUtdP(kb)) ? xanStEvent(st0, sym("int"), [v2]) : cons(true, st0))))))(), (() => {
         const st = sr;
         const dAb = xanLinSub(xanLinVar(a), xanLinVar(v2));
         const dBa = xanLinSub(xanLinVar(v2), xanLinVar(a));
@@ -13455,7 +13451,7 @@ export function xanKindDecidableEqP(k: unknown, smap: unknown, dmap: unknown, se
   } else if ((pairp(k) && (al_eq(head(k), sym("tuple")) || al_eq(head(k), sym("values"))))) {
     return xanKindListDecidableEqP(tail(k), smap, dmap, seen);
   } else if ((pairp(k) && al_eq(head(k), sym("struct")))) {
-    const key = String(k);
+    const key = al_str(k);
     if (seen.has(key)) {
       return true;
     } else if ((!smap.has(head(tail(k))))) {
@@ -13471,7 +13467,7 @@ export function xanKindDecidableEqP(k: unknown, smap: unknown, dmap: unknown, se
       );
     }
   } else if ((pairp(k) && al_eq(head(k), sym("data")))) {
-    const key = String(k);
+    const key = al_str(k);
     if (seen.has(key)) {
       return true;
     } else if ((!dmap.has(head(tail(k))))) {
@@ -13523,19 +13519,19 @@ export function xanVcCondEqualBrs(brs: unknown, genv: unknown, tacc: unknown, fa
     if ((al_truthy(xanUtdP(ka)) || al_truthy(xanUtdP(kb)))) {
       return cons(
         null,
-        ("equal is unmodeled on an unvalidated value (container element, ADT payload, generic field or bool): " + String(ka) + " / " + String(kb))
+        ("equal is unmodeled on an unvalidated value (container element, ADT payload, generic field or bool): " + al_str(ka) + " / " + al_str(kb))
       );
     } else if (((al_eq(ka, sym("bool")) || al_eq(ka, sym("null"))) &&
       (al_eq(kb, sym("bool")) || al_eq(kb, sym("null"))))) {
       return xanVcCondEqualBrs(tail(brs), genv, cons(xanStAddTeq(st, a, v2), tacc), cons(xanStAddTne(st, a, v2), facc));
     } else if ((!(al_truthy(xanKindCompatP(ka, kb)) || al_truthy(xanKindCompatP(kb, ka))))) {
-      return cons(null, ("equal requires matching types, got " + String(ka) + " and " + String(kb)));
+      return cons(null, ("equal requires matching types, got " + al_str(ka) + " and " + al_str(kb)));
     } else if ((!((al_eq(ka, sym("empty-list")) && al_truthy(xanListKindP(kb))) ||
       (al_eq(kb, sym("empty-list")) && al_truthy(xanListKindP(ka))) ||
       (al_truthy(xanKindRuntimeEqualP(ka)) && al_truthy(xanKindRuntimeEqualP(kb)))))) {
       return cons(
         null,
-        ("equal is unmodeled on float/container/struct/ADT type: " + String(ka) + " / " + String(kb))
+        ("equal is unmodeled on float/container/struct/ADT type: " + al_str(ka) + " / " + al_str(kb))
       );
     } else if (al_eq(ka, sym("int"))) {
       const dAb = xanLinSub(xanLinVar(a), xanLinVar(v2));
@@ -13578,7 +13574,7 @@ export function xanVcCondEqBrs(brs: unknown, tacc: unknown, facc: unknown): unkn
     } else {
       return cons(
         null,
-        ("eq is unmodeled/unsafe on heap or mismatched types: " + String(ka) + ", " + String(kb))
+        ("eq is unmodeled/unsafe on heap or mismatched types: " + al_str(ka) + ", " + al_str(kb))
       );
     }
   }
@@ -14033,7 +14029,7 @@ export function xanStAssertValTagNe(st: unknown, rootVid: unknown, tagNum: unkno
 /** Build one true-state and false-state pair for a 1-arg predicate on (vid, k, st), respecting utd non-pruning. */
 export function xanVcSplitTypePredOne(op: unknown, vid: unknown, k: unknown, st: unknown): unknown {
   const rootVid = xanVcNarrowRootVid(vid, al_at(st, 1n));
-  const ar = xanStApp(st, ("pred:" + String(op)), cons(sym("pred"), op), [rootVid], sym("bool"));
+  const ar = xanStApp(st, ("pred:" + al_str(op)), cons(sym("pred"), op), [rootVid], sym("bool"));
   const pid = head(ar);
   const s1 = tail(ar);
   const dtag = xanPredDisjointTag(op);
@@ -14085,7 +14081,7 @@ export function xanVcCondTypePred(op: unknown, brs: unknown, tacc: unknown, facc
     const k = al_at(b, 1n);
     const st = al_at(b, 2n);
     if (al_truthy(xanValuesKindP(xanStripUtd(k)))) {
-      return cons(null, (String(op) + " cannot take multi-value (values ...) operand"));
+      return cons(null, (al_str(op) + " cannot take multi-value (values ...) operand"));
     } else {
       const sp = xanVcSplitTypePredOne(op, vid, k, st);
       return xanVcCondTypePred(op, tail(brs), xanRevAppend(head(sp), tacc), xanRevAppend(tail(sp), facc));
@@ -14136,7 +14132,7 @@ export function xanVcCondListPred(op: unknown, brs: unknown, tacc: unknown, facc
     } else {
       return cons(
         null,
-        (String(op) + " requires list, union, or nullable operand in verified contract, got " + String(k))
+        (al_str(op) + " requires list, union, or nullable operand in verified contract, got " + al_str(k))
       );
     }
   }
@@ -14157,8 +14153,8 @@ export function xanVcEvalLetBinds(binds: unknown, outerEnv: unknown, ests: unkno
       ((al_truthy(ty) &&
         al_truthy(xanTypeMentionsFutureP(ty, xanGeSmap(genv), xanGeDmap(genv), new Map()))) ? cons(
         null,
-        ("Verification error in let binding " + String(nm) + ": future / (future T) is impure concurrency and fails closed")
-      ) : ((al_truthy(ty) && (want === null)) ? xanErrCat("Unsupported typed let binding: ", String(nm)) : cons(true, null)))
+        ("Verification error in let binding " + al_str(nm) + ": future / (future T) is impure concurrency and fails closed")
+      ) : ((al_truthy(ty) && (want === null)) ? xanErrCat("Unsupported typed let binding: ", al_str(nm)) : cons(true, null)))
     ))(r(xanVcEvalOneBind(nm, rhs, want, outerEnv, ests, seqP, genv, null))), (
       (xanProperListLen(r) > 128n)
         ? cons(null, "Verification failed: branch explosion limit (128) exceeded in let")
@@ -14194,7 +14190,7 @@ export function xanVcCheckLetKinds(nm: unknown, want: unknown, brs: unknown): un
     } else {
       return cons(
         null,
-        ("Type mismatch in let binding " + String(nm) + ": expected " + String(want) + ", got " + String(got))
+        ("Type mismatch in let binding " + al_str(nm) + ": expected " + al_str(want) + ", got " + al_str(got))
       );
     }
   }
@@ -14209,7 +14205,7 @@ export function xanVcBindResults(nm: unknown, baseEnv: unknown, brs: unknown, ac
     if (al_truthy(xanValuesKindP(al_at(b, 1n)))) {
       return cons(
         null,
-        ("Multi-value (values ...) cannot be bound in let/let*/par-let for '" + String(nm) + "' (use bind/mv-let)")
+        ("Multi-value (values ...) cannot be bound in let/let*/par-let for '" + al_str(nm) + "' (use bind/mv-let)")
       );
     } else {
       return xanVcBindResults(nm, baseEnv, tail(brs), cons(cons(mapPut(baseEnv, nm, cons(al_at(b, 0n), al_at(b, 1n))), al_at(b, 2n)), acc));
@@ -14323,7 +14319,7 @@ export function xanVcGuardIntArgs(aids: unknown, aks: unknown, ks: unknown, gs: 
       if (al_eq(ak, sym("int"))) {
         return xanLetOk((r(xanVcProveRange(st, aid, lo, hi, desc)))(), xanVcGuardIntArgs(tail(aids), tail(aks), tail(ks), tail(gs), lo, hi, r, desc));
       } else if (al_truthy(xanUtdP(ak))) {
-        return cons(null, ("Unvalidated value cannot cross " + String(k) + " boundary in " + desc));
+        return cons(null, ("Unvalidated value cannot cross " + al_str(k) + " boundary in " + desc));
       } else {
         return xanVcGuardIntArgs(tail(aids), tail(aks), tail(ks), tail(gs), lo, hi, st, desc);
       }
@@ -14354,17 +14350,17 @@ export function xanVcEvalArithOp(op: unknown, isFx: unknown, brs: unknown, acc: 
     if ((rk === null)) {
       return cons(
         null,
-        ("Arithmetic op '" + String(op) + "' requires int operands, got " + String(ka) + " and " + String(kb))
+        ("Arithmetic op '" + al_str(op) + "' requires int operands, got " + al_str(ka) + " and " + al_str(kb))
       );
     } else {
-      return xanLetOk((st((al_truthy(isFx) ? xanLetOk((r1(xanVcProveRange(st0, a, xanFxMin(), xanFxMax(), (String(op) + " lhs fixnum"))))(), xanVcProveRange(r1, v2, xanFxMin(), xanFxMax(), (String(op) + " rhs fixnum"))) : (al_truthy(xanUtdP(rk)) ? xanStEvent(st0, (al_eq(op, sym("mod")) ? sym("num2i") : (al_eq(op, sym("/")) ? sym("num2d") : sym("num2"))), [a, v2]) : (al_truthy(xanUtdP(ka)) ? xanStEvent(st0, sym("int"), [a]) : (al_truthy(xanUtdP(kb)) ? xanStEvent(st0, sym("int"), [v2]) : cons(true, st0)))))))(), (al_truthy(xanUtdP(rk)) ? xanLetOk((s1(
+      return xanLetOk((st((al_truthy(isFx) ? xanLetOk((r1(xanVcProveRange(st0, a, xanFxMin(), xanFxMax(), (al_str(op) + " lhs fixnum"))))(), xanVcProveRange(r1, v2, xanFxMin(), xanFxMax(), (al_str(op) + " rhs fixnum"))) : (al_truthy(xanUtdP(rk)) ? xanStEvent(st0, (al_eq(op, sym("mod")) ? sym("num2i") : (al_eq(op, sym("/")) ? sym("num2d") : sym("num2"))), [a, v2]) : (al_truthy(xanUtdP(ka)) ? xanStEvent(st0, sym("int"), [a]) : (al_truthy(xanUtdP(kb)) ? xanStEvent(st0, sym("int"), [v2]) : cons(true, st0)))))))(), (al_truthy(xanUtdP(rk)) ? xanLetOk((s1(
         (
           (al_eq(op, sym("/")) || al_eq(op, sym("mod")))
-            ? xanVcProveNz(st, v2, (String(op) + " divisor != 0"))
+            ? xanVcProveNz(st, v2, (al_str(op) + " divisor != 0"))
             : cons(true, st)
         )
       ))(), (() => {
-        const ar = xanStAllocCached(s1, ("utdarith:" + String(op) + ":" + String(a) + ":" + String(v2)), [sym("var"), "__utd_arith", sym("int")]);
+        const ar = xanStAllocCached(s1, ("utdarith:" + al_str(op) + ":" + al_str(a) + ":" + al_str(v2)), [sym("var"), "__utd_arith", sym("int")]);
         const s2 = xanStAddEvFact(tail(ar), sym("deriv"), [head(ar), a, v2]);
         return xanVcEvalArithOp(op, isFx, tail(brs), cons([head(ar), rk, s2], acc));
       })()) : ((al_eq(op, sym("+")) || al_eq(op, sym("fx+"))) ? (() => {
@@ -14403,7 +14399,7 @@ export function xanVcEvalArithOp(op: unknown, isFx: unknown, brs: unknown, acc: 
           const s1 = xanStAddEqInt(tail(ar), xanLinSub(xanLinVar(rid), xanLinVarC(a, cb)));
           return cons(rid, s1);
         })() : (() => {
-          const k = ("mul:" + String(a) + ":" + String(v2));
+          const k = ("mul:" + al_str(a) + ":" + al_str(v2));
           return xanStAllocCached(st, k, [sym("mul"), a, v2]);
         })()));
         const rid = head(resPair);
@@ -14418,27 +14414,27 @@ export function xanVcEvalArithOp(op: unknown, isFx: unknown, brs: unknown, acc: 
       })() : ((al_eq(op, sym("/")) ||
         al_eq(op, sym("mod")) ||
         al_eq(op, sym("fx/")) ||
-        al_eq(op, sym("fxmod"))) ? xanLetOk((s1(xanVcProveNz(st, v2, (String(op) + " divisor != 0"))))(), (() => {
+        al_eq(op, sym("fxmod"))) ? xanLetOk((s1(xanVcProveNz(st, v2, (al_str(op) + " divisor != 0"))))(), (() => {
         const cd = xanVcKnownConst(v2, al_at(s1, 3n));
         const isDiv = (al_eq(op, sym("/")) || al_eq(op, sym("fx/")));
         const pair = (
           ((!(cd === null)) && (!(cd === 0n)))
             ? (() => {
-              const qr = xanStAllocCached(s1, ("fdivc:" + String(a) + ":" + String(cd)), [sym("fdiv-c"), a, cd]);
+              const qr = xanStAllocCached(s1, ("fdivc:" + al_str(a) + ":" + al_str(cd)), [sym("fdiv-c"), a, cd]);
               const qid = head(qr);
               const s2 = tail(qr);
               if (al_truthy(isDiv)) {
                 return cons(qid, s2);
               } else {
-                return xanStAllocCached(s2, ("fmodc:" + String(a) + ":" + String(cd)), [sym("fmod-c"), a, cd]);
+                return xanStAllocCached(s2, ("fmodc:" + al_str(a) + ":" + al_str(cd)), [sym("fmod-c"), a, cd]);
               }
             })()
             : (() => {
-              const qr = xanStAllocCached(s1, ("fdiv:" + String(a) + ":" + String(v2)), [sym("fdiv"), a, v2]);
+              const qr = xanStAllocCached(s1, ("fdiv:" + al_str(a) + ":" + al_str(v2)), [sym("fdiv"), a, v2]);
               const qid = head(qr);
-              const rr = xanStAllocCached(tail(qr), ("fmod:" + String(a) + ":" + String(v2)), [sym("fmod"), a, v2]);
+              const rr = xanStAllocCached(tail(qr), ("fmod:" + al_str(a) + ":" + al_str(v2)), [sym("fmod"), a, v2]);
               const rid = head(rr);
-              const pr = xanStAllocCached(tail(rr), ("mul:" + String(qid) + ":" + String(v2)), [sym("mul"), qid, v2]);
+              const pr = xanStAllocCached(tail(rr), ("mul:" + al_str(qid) + ":" + al_str(v2)), [sym("mul"), qid, v2]);
               return cons((al_truthy(isDiv) ? qid : rid), tail(pr));
             })()
         );
@@ -14447,7 +14443,7 @@ export function xanVcEvalArithOp(op: unknown, isFx: unknown, brs: unknown, acc: 
         return xanLetOk((sr1(
           (
             al_truthy(isFx)
-              ? xanVcProveRange(s2, rid, xanFxMin(), xanFxMax(), (String(op) + " result fixnum"))
+              ? xanVcProveRange(s2, rid, xanFxMin(), xanFxMax(), (al_str(op) + " result fixnum"))
               : cons(true, s2)
           )
         ))(), xanVcEvalArithOp(op, isFx, tail(brs), cons([rid, rk, sr1], acc)));
@@ -14462,7 +14458,7 @@ export function xanVcEvalArithOp(op: unknown, isFx: unknown, brs: unknown, acc: 
           const s1 = xanStAddEqInt(tail(ar), xanLinSub(xanLinVar(rid), xanLinVarC(a, mult)));
           return xanLetOk((sr1(xanVcProveRange(s1, rid, xanFxMin(), xanFxMax(), "fxshl result fixnum")))(), xanVcEvalArithOp(op, isFx, tail(brs), cons([rid, rk, sr1], acc)));
         }
-      })() : cons(null, ("Unsupported arithmetic op: " + String(op))))))))));
+      })() : cons(null, ("Unsupported arithmetic op: " + al_str(op))))))))));
     }
   }
 }
@@ -14591,7 +14587,7 @@ export function xanVcEvalVecOp(op: unknown, brs: unknown, acc: unknown): unknown
         }
       })();
       if ((!((nargs === 1n) && al_eq(nth(0n, ks), want)))) {
-        return cons(null, (String(op) + " requires 1 arg of type " + String(want)));
+        return cons(null, (al_str(op) + " requires 1 arg of type " + al_str(want)));
       } else {
         const lr = xanStVlen(st, nth(0n, ids));
         return xanVcEvalVecOp(op, tail(brs), cons([head(lr), sym("int"), tail(lr)], acc));
@@ -14610,7 +14606,7 @@ export function xanVcEvalVecOp(op: unknown, brs: unknown, acc: unknown): unknown
           const lr = xanStVlen(st, v0);
           return xanVcEvalVecOp(op, tail(brs), cons([head(lr), sym("int"), tail(lr)], acc));
         } else {
-          return xanErrCat("vec-len unsupported on type ", String(k0));
+          return xanErrCat("vec-len unsupported on type ", al_str(k0));
         }
       }
     } else if (al_eq(op, sym("vec-ref"))) {
@@ -14622,7 +14618,7 @@ export function xanVcEvalVecOp(op: unknown, brs: unknown, acc: unknown): unknown
         const vId = nth(0n, ids);
         const iId = nth(1n, ids);
         if ((!(al_eq(k1, sym("int"))))) {
-          return cons(null, ("vec-ref requires int index, got " + String(k1)));
+          return cons(null, ("vec-ref requires int index, got " + al_str(k1)));
         } else if (al_truthy(xanTupleKindP(k0))) {
           const elemKs = tail(k0);
           const tn = xanProperListLen(elemKs);
@@ -14635,7 +14631,7 @@ export function xanVcEvalVecOp(op: unknown, brs: unknown, acc: unknown): unknown
             if (((c < 0n) || (c >= tn))) {
               return cons(
                 null,
-                ("vec-ref tuple index " + String(c) + " out of bounds for tuple of length " + String(tn))
+                ("vec-ref tuple index " + al_str(c) + " out of bounds for tuple of length " + al_str(tn))
               );
             } else {
               return xanLetOk((r1(xanVcProveLe(s1b, xanLinVarC(iId, -1n), "vec-ref tuple index >= 0")))(r2(xanVcProveLe(r1, xanLinAdd(xanLinSub(xanLinVar(iId), xanLinVar(lid)), xanLinConst(1n)), "vec-ref tuple index < len"))), (() => {
@@ -14646,7 +14642,7 @@ export function xanVcEvalVecOp(op: unknown, brs: unknown, acc: unknown): unknown
                   (c < xanProperListLen(al_at(vd, 2n))))) {
                   return xanVcEvalVecOp(op, tail(brs), cons([nth(c, al_at(vd, 2n)), ek, r2], acc));
                 } else {
-                  const ar = xanStApp(r2, ("tup-ref:" + String(c)), cons(sym("tup-ref"), c), [vId], ek);
+                  const ar = xanStApp(r2, ("tup-ref:" + al_str(c)), cons(sym("tup-ref"), c), [vId], ek);
                   return xanVcEvalVecOp(op, tail(brs), cons([head(ar), xanUtdKind(ek), tail(ar)], acc));
                 }
               })());
@@ -14670,7 +14666,7 @@ export function xanVcEvalVecOp(op: unknown, brs: unknown, acc: unknown): unknown
             return xanVcEvalVecOp(op, tail(brs), cons([head(ar), xanUtdKind(ek), tail(ar)], acc));
           })());
         } else {
-          return cons(null, ("vec-ref requires tuple or parameterized (vec T), got " + String(k0)));
+          return cons(null, ("vec-ref requires tuple or parameterized (vec T), got " + al_str(k0)));
         }
       }
     } else if (al_eq(op, sym("len"))) {
@@ -14694,7 +14690,7 @@ export function xanVcEvalVecOp(op: unknown, brs: unknown, acc: unknown): unknown
           const lr = xanStVlen(st, v0);
           return xanVcEvalVecOp(op, tail(brs), cons([head(lr), sym("int"), tail(lr)], acc));
         } else {
-          return xanErrCat("len unsupported on type ", String(k0));
+          return xanErrCat("len unsupported on type ", al_str(k0));
         }
       }
     } else if (al_eq(op, sym("length"))) {
@@ -14711,7 +14707,7 @@ export function xanVcEvalVecOp(op: unknown, brs: unknown, acc: unknown): unknown
           const lr = xanStVlen(st, v0);
           return xanVcEvalVecOp(op, tail(brs), cons([head(lr), sym("int"), tail(lr)], acc));
         } else {
-          return cons(null, ("length unsupported on typed vector/type " + String(k0) + " (use len)"));
+          return cons(null, ("length unsupported on typed vector/type " + al_str(k0) + " (use len)"));
         }
       }
     } else if ((al_eq(op, sym("i64-vec-make")) ||
@@ -14719,7 +14715,7 @@ export function xanVcEvalVecOp(op: unknown, brs: unknown, acc: unknown): unknown
       al_eq(op, sym("u8-vec-make")) ||
       al_eq(op, sym("f32-vec-make")))) {
       if ((!(nargs === 2n))) {
-        return xanErrCat(String(op), " requires 2 args");
+        return xanErrCat(al_str(op), " requires 2 args");
       } else {
         const vt = (() => {
           switch (op) {
@@ -14744,10 +14740,10 @@ export function xanVcEvalVecOp(op: unknown, brs: unknown, acc: unknown): unknown
         const nId = nth(0n, ids);
         const vId = nth(1n, ids);
         if ((!(al_eq(nth(0n, ks), sym("int"))))) {
-          return xanErrCat(String(op), " size must be int");
+          return xanErrCat(al_str(op), " size must be int");
         } else {
-          return xanLetOk((r1(xanVcProveRange(st, nId, 0n, xanVcVecCapFor(vt), (String(op) + " length cap"))))(r2(xanVcProveVecElemRange(r1, vt, vId, nth(1n, ks)))), (() => {
-            const ar = xanStApp(r2, ("vmake:" + String(vt)), cons(sym("vmake"), vt), [nId, vId], vt);
+          return xanLetOk((r1(xanVcProveRange(st, nId, 0n, xanVcVecCapFor(vt), (al_str(op) + " length cap"))))(r2(xanVcProveVecElemRange(r1, vt, vId, nth(1n, ks)))), (() => {
+            const ar = xanStApp(r2, ("vmake:" + al_str(vt)), cons(sym("vmake"), vt), [nId, vId], vt);
             const vid = head(ar);
             const lr = xanStVlen(tail(ar), vid);
             const s3 = xanStAddEqInt(tail(lr), xanLinSub(xanLinVar(head(lr)), xanLinVar(nId)));
@@ -14760,7 +14756,7 @@ export function xanVcEvalVecOp(op: unknown, brs: unknown, acc: unknown): unknown
       al_eq(op, sym("u8-vec-ref")) ||
       al_eq(op, sym("f32-vec-ref")))) {
       if ((!(nargs === 2n))) {
-        return xanErrCat(String(op), " requires 2 args");
+        return xanErrCat(al_str(op), " requires 2 args");
       } else {
         const vt = (() => {
           switch (op) {
@@ -14785,14 +14781,14 @@ export function xanVcEvalVecOp(op: unknown, brs: unknown, acc: unknown): unknown
         const vId = nth(0n, ids);
         const iId = nth(1n, ids);
         if ((!(al_eq(nth(0n, ks), vt) && al_eq(nth(1n, ks), sym("int"))))) {
-          return xanErrCat(String(op), " type mismatch");
+          return xanErrCat(al_str(op), " type mismatch");
         } else {
           const lr = xanStVlen(st, vId);
           const lid = head(lr);
           const s1 = tail(lr);
-          return xanLetOk((r1(xanVcProveLe(s1, xanLinVarC(iId, -1n), (String(op) + " index >= 0"))))(r2(xanVcProveLe(r1, xanLinAdd(xanLinSub(xanLinVar(iId), xanLinVar(lid)), xanLinConst(1n)), (String(op) + " index < len")))), (() => {
+          return xanLetOk((r1(xanVcProveLe(s1, xanLinVarC(iId, -1n), (al_str(op) + " index >= 0"))))(r2(xanVcProveLe(r1, xanLinAdd(xanLinSub(xanLinVar(iId), xanLinVar(lid)), xanLinConst(1n)), (al_str(op) + " index < len")))), (() => {
             const ek = xanVcVecElemKind(vt);
-            const ar = xanStApp(r2, ("vref:" + String(vt)), cons(sym("vref"), vt), [vId, iId], ek);
+            const ar = xanStApp(r2, ("vref:" + al_str(vt)), cons(sym("vref"), vt), [vId, iId], ek);
             const rid = head(ar);
             const s2 = tail(ar);
             const s3 = (al_eq(vt, sym("u8vec")) ? xanStAddLe(xanStAddLe(s2, xanLinVarC(rid, -1n)), xanLinAdd(xanLinVar(rid), xanLinConst(-255n))) : (al_eq(vt, sym("i32vec")) ? xanStAddLe(xanStAddLe(s2, xanLinAdd(xanLinVarC(rid, -1n), xanLinConst(xanI32Min()))), xanLinAdd(xanLinVar(rid), xanLinConst((0n - xanI32Max())))) : (al_eq(vt, sym("i64vec")) ? xanStAssumeRange(s2, rid, xanI64RawMin(), xanI64RawMax()) : s2)));
@@ -14805,7 +14801,7 @@ export function xanVcEvalVecOp(op: unknown, brs: unknown, acc: unknown): unknown
       al_eq(op, sym("u8-vec-set")) ||
       al_eq(op, sym("f32-vec-set")))) {
       if ((!(nargs === 3n))) {
-        return xanErrCat(String(op), " requires 3 args");
+        return xanErrCat(al_str(op), " requires 3 args");
       } else {
         const vt = (() => {
           switch (op) {
@@ -14831,16 +14827,16 @@ export function xanVcEvalVecOp(op: unknown, brs: unknown, acc: unknown): unknown
         const iId = nth(1n, ids);
         const xId = nth(2n, ids);
         if ((!(al_eq(nth(0n, ks), vt) && al_eq(nth(1n, ks), sym("int"))))) {
-          return xanErrCat(String(op), " type mismatch");
+          return xanErrCat(al_str(op), " type mismatch");
         } else {
           const lr = xanStVlen(st, vId);
           const lid = head(lr);
           const s1 = tail(lr);
-          return xanLetOk((r1(xanVcProveLe(s1, xanLinVarC(iId, -1n), (String(op) + " index >= 0"))))(
-            r2(xanVcProveLe(r1, xanLinAdd(xanLinSub(xanLinVar(iId), xanLinVar(lid)), xanLinConst(1n)), (String(op) + " index < len"))),
+          return xanLetOk((r1(xanVcProveLe(s1, xanLinVarC(iId, -1n), (al_str(op) + " index >= 0"))))(
+            r2(xanVcProveLe(r1, xanLinAdd(xanLinSub(xanLinVar(iId), xanLinVar(lid)), xanLinConst(1n)), (al_str(op) + " index < len"))),
             r3(xanVcProveVecElemRange(r2, vt, xId, nth(2n, ks)))
           ), (() => {
-            const ar = xanStApp(r3, ("vset:" + String(vt)), cons(sym("vset"), vt), [vId, iId, xId], vt);
+            const ar = xanStApp(r3, ("vset:" + al_str(vt)), cons(sym("vset"), vt), [vId, iId, xId], vt);
             const nid = head(ar);
             const nlr = xanStVlen(tail(ar), nid);
             const s4 = xanStAddEqInt(tail(nlr), xanLinSub(xanLinVar(head(nlr)), xanLinVar(lid)));
@@ -14852,24 +14848,24 @@ export function xanVcEvalVecOp(op: unknown, brs: unknown, acc: unknown): unknown
       al_eq(op, sym("f32-vec-add")) ||
       al_eq(op, sym("i32-vec-dot")))) {
       if ((!(nargs === 2n))) {
-        return xanErrCat(String(op), " requires 2 args");
+        return xanErrCat(al_str(op), " requires 2 args");
       } else {
         const vt = (al_eq(op, sym("f32-vec-add")) ? sym("f32vec") : sym("i32vec"));
         const aId = nth(0n, ids);
         const bId = nth(1n, ids);
         if ((!(al_eq(nth(0n, ks), vt) && al_eq(nth(1n, ks), vt)))) {
-          return xanErrCat(String(op), " type mismatch");
+          return xanErrCat(al_str(op), " type mismatch");
         } else {
           const la = xanStVlen(st, aId);
           const lb = xanStVlen(tail(la), bId);
-          return xanLetOk((er(xanVcProveIntEq(tail(lb), head(la), head(lb), (String(op) + " equal lengths"))))(), (
+          return xanLetOk((er(xanVcProveIntEq(tail(lb), head(la), head(lb), (al_str(op) + " equal lengths"))))(), (
             al_eq(op, sym("i32-vec-dot"))
               ? (() => {
                 const ar = xanStApp(er, "i32dot", sym("i32dot"), [aId, bId], sym("int"));
                 return xanVcEvalVecOp(op, tail(brs), cons([head(ar), sym("int"), tail(ar)], acc));
               })()
               : (() => {
-                const ar = xanStApp(er, ("vadd:" + String(vt)), cons(sym("vadd"), vt), [aId, bId], vt);
+                const ar = xanStApp(er, ("vadd:" + al_str(vt)), cons(sym("vadd"), vt), [aId, bId], vt);
                 const nid = head(ar);
                 const nlr = xanStVlen(tail(ar), nid);
                 const s3 = xanStAddEqInt(tail(nlr), xanLinSub(xanLinVar(head(nlr)), xanLinVar(head(la))));
@@ -14940,19 +14936,19 @@ export function xanVcEvalVecOp(op: unknown, brs: unknown, acc: unknown): unknown
         }
       })();
       if ((!((nargs === 1n) && al_eq(nth(0n, ks), want)))) {
-        return cons(null, (String(op) + " requires 1 arg of type " + String(want)));
+        return cons(null, (al_str(op) + " requires 1 arg of type " + al_str(want)));
       } else {
         const vid = nth(0n, ids);
         const lr = xanStVlen(st, vid);
         const lid = head(lr);
-        const ar = xanStApp(tail(lr), ("vsum:" + String(want)), cons(sym("vsum"), want), [vid], sym("int"));
+        const ar = xanStApp(tail(lr), ("vsum:" + al_str(want)), cons(sym("vsum"), want), [vid], sym("int"));
         const rid = head(ar);
         const s0 = tail(ar);
         const s1 = (al_eq(op, sym("u8-vec-sum")) ? xanStAddLe(xanStAddLe(s0, xanLinVarC(rid, -1n)), xanLinSub(xanLinVar(rid), xanLinVarC(lid, 255n))) : (al_eq(op, sym("i32-vec-sum")) ? xanStAddLe(xanStAddLe(s0, xanLinAdd(xanLinVarC(lid, xanI32Min()), xanLinVarC(rid, -1n))), xanLinSub(xanLinVar(rid), xanLinVarC(lid, xanI32Max()))) : xanStAddLe(xanStAddLe(s0, xanLinAdd(xanLinVarC(lid, xanI64RawMin()), xanLinVarC(rid, -1n))), xanLinSub(xanLinVar(rid), xanLinVarC(lid, xanI64RawMax())))));
         return xanVcEvalVecOp(op, tail(brs), cons([rid, sym("int"), s1], acc));
       }
     } else {
-      return xanErrCat("Unsupported vector op: ", String(op));
+      return xanErrCat("Unsupported vector op: ", al_str(op));
     }
   }
 }
@@ -14972,24 +14968,24 @@ export function xanVcEvalSafeStdlib(op: unknown, brs: unknown, acc: unknown): un
     const nargs = xanProperListLen(ids);
     if ((al_eq(op, sym("map-get-or")) || al_eq(op, sym("get-or")))) {
       if ((!(nargs === 3n))) {
-        return xanErrCat(String(op), " requires 3 args");
+        return xanErrCat(al_str(op), " requires 3 args");
       } else {
         const mk = nth(0n, ks);
         const kk = nth(1n, ks);
         const dk = nth(2n, ks);
         if ((!(pairp(mk) && al_eq(head(mk), sym("map")) && pairp(tail(mk))))) {
-          return xanErrCat(String(op), " requires parameterized (map K V) container");
+          return xanErrCat(al_str(op), " requires parameterized (map K V) container");
         } else {
           const expKk = head(tail(mk));
           const expVk = tail(tail(mk));
           if ((!(al_truthy(xanKindCompatP(kk, expKk)) && al_truthy(xanKindCompatP(dk, expVk))))) {
-            return xanErrCat(String(op), " key/default type mismatch");
+            return xanErrCat(al_str(op), " key/default type mismatch");
           } else {
             return xanLetOk((s1(
               (
                 (al_eq(dk, sym("int")) &&
                   (al_eq(expVk, sym("int")) || al_truthy(xanKindOptOrUnionHasIntP(expVk))))
-                  ? xanVcProveRange(st, nth(2n, ids), xanFxMin(), xanFxMax(), (String(op) + " default fix61"))
+                  ? xanVcProveRange(st, nth(2n, ids), xanFxMin(), xanFxMax(), (al_str(op) + " default fix61"))
                   : cons(true, st)
               )
             ))(), (() => {
@@ -15094,7 +15090,7 @@ export function xanVcEvalSafeStdlib(op: unknown, brs: unknown, acc: unknown): un
         return xanVcEvalSafeStdlib(op, tail(brs), cons([rid, sym("vec"), tail(ar)], acc));
       }
     } else {
-      return xanErrCat("Unsupported safe stdlib op: ", String(op));
+      return xanErrCat("Unsupported safe stdlib op: ", al_str(op));
     }
   }
 }
@@ -15183,14 +15179,14 @@ export function xanVcMatchPat(pat: unknown, sv: unknown, sk0: unknown, env: unkn
     al_truthy(xanPatWildLikeP(pat, xanGeVmap(genv))))) {
     return cons(
       null,
-      ("Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " + String(sk))
+      ("Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " + al_str(sk))
     );
   } else if ((al_truthy(u) && (al_eq(pat, true) || (pat === null)))) {
-    return cons(null, ("Pattern t/nil on an unvalidated value is unmodeled: " + String(sk)));
+    return cons(null, ("Pattern t/nil on an unvalidated value is unmodeled: " + al_str(sk)));
   } else if ((al_truthy(u) && (numberp(pat) || stringp(pat)))) {
     return cons(
       null,
-      ("Literal pattern on an unvalidated value (payload, element or generic field) is unmodeled: " + String(sk))
+      ("Literal pattern on an unvalidated value (payload, element or generic field) is unmodeled: " + al_str(sk))
     );
   } else if (al_eq(pat, sym("_"))) {
     return cons(true, [[cons(env, st)], null]);
@@ -15198,7 +15194,7 @@ export function xanVcMatchPat(pat: unknown, sv: unknown, sk0: unknown, env: unkn
     const vmap = xanGeVmap(genv);
     if ((vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))) {
       if ((!(pairp(sk) && al_eq(head(sk), sym("data")) && al_eq(head(tail(sk)), al_at(vmap.get(pat), 0n))))) {
-        return cons(null, ("ADT pattern '" + String(pat) + "' does not match scrutinee type " + String(sk)));
+        return cons(null, ("ADT pattern '" + al_str(pat) + "' does not match scrutinee type " + al_str(sk)));
       } else {
         const bc = xanVcFindBoundCtor(sv, st);
         if ((!(bc === null))) {
@@ -15208,7 +15204,7 @@ export function xanVcMatchPat(pat: unknown, sv: unknown, sk0: unknown, env: unkn
             return cons(true, [null, [st]]);
           }
         } else {
-          const cr = xanStApp(st, ("ctor:" + String(pat)), cons(sym("ctor"), pat), null, sk);
+          const cr = xanStApp(st, ("ctor:" + al_str(pat)), cons(sym("ctor"), pat), null, sk);
           const cid = head(cr);
           const s1 = tail(cr);
           const mSt = xanStAddTeq(s1, sv, cid);
@@ -15225,7 +15221,7 @@ export function xanVcMatchPat(pat: unknown, sv: unknown, sk0: unknown, env: unkn
     } else if ((al_truthy(isTop) && (!al_truthy(fromOr)) && pairp(sk) && al_eq(head(sk), sym("data")))) {
       return cons(true, [[cons(env, st)], null]);
     } else {
-      return xanErrCat("Pattern 't' is not a valid wildcard for type ", String(sk));
+      return xanErrCat("Pattern 't' is not a valid wildcard for type ", al_str(sk));
     }
   } else if ((pat === null)) {
     if (al_eq(sk, sym("bool"))) {
@@ -15236,11 +15232,11 @@ export function xanVcMatchPat(pat: unknown, sv: unknown, sk0: unknown, env: unkn
       const s1 = tail(lr);
       return xanLetOk((mp(xanVcPruneStates([xanStAddEqInt(s1, xanLinVar(lid))], null)))(fp(xanVcPruneStates([xanStAddLe(s1, xanLinAdd(xanLinVarC(lid, -1n), xanLinConst(1n)))], null))), cons(true, [xanVcTagEnv(env, mp, null), fp]));
     } else {
-      return xanErrCat("Pattern 'nil' does not match type ", String(sk));
+      return xanErrCat("Pattern 'nil' does not match type ", al_str(sk));
     }
   } else if (numberp(pat)) {
     if ((!(al_eq(sk, sym("int"))))) {
-      return cons(null, ("Integer pattern " + String(pat) + " does not match type " + String(sk)));
+      return cons(null, ("Integer pattern " + al_str(pat) + " does not match type " + al_str(sk)));
     } else {
       const mSt = xanStAddEqInt(st, xanLinAdd(xanLinVar(sv), xanLinConst((0n - pat))));
       const f1 = xanStAddLe(st, xanLinAdd(xanLinVar(sv), xanLinConst((1n + (0n - pat)))));
@@ -15249,7 +15245,7 @@ export function xanVcMatchPat(pat: unknown, sv: unknown, sk0: unknown, env: unkn
     }
   } else if (stringp(pat)) {
     if ((!(al_eq(sk, sym("str"))))) {
-      return xanErrCat("String pattern does not match type ", String(sk));
+      return xanErrCat("String pattern does not match type ", al_str(sk));
     } else {
       const lr = xanStLit(st, pat, sym("str"));
       const lid = head(lr);
@@ -15265,13 +15261,13 @@ export function xanVcMatchPat(pat: unknown, sv: unknown, sk0: unknown, env: unkn
       const dname = al_at(vrec, 0n);
       const fspecs = al_at(vrec, 2n);
       if ((!(pairp(sk) && al_eq(head(sk), sym("data")) && al_eq(head(tail(sk)), dname)))) {
-        return cons(null, ("ADT pattern '" + String(hd) + "' does not match scrutinee type " + String(sk)));
+        return cons(null, ("ADT pattern '" + al_str(hd) + "' does not match scrutinee type " + al_str(sk)));
       } else {
         const drec = xanGeDmap(genv).get(dname);
         const tpBind = xanBindTparams(al_at(drec, 0n), tail(tail(sk)), new Map());
         const fksR = xanVcFieldKinds(fspecs, xanGeSmap(genv), xanGeDmap(genv), tpBind, null);
         if ((head(fksR) === null)) {
-          return xanErrCat("Could not resolve ADT field types for ", String(hd));
+          return xanErrCat("Could not resolve ADT field types for ", al_str(hd));
         } else {
           const fks = tail(fksR);
           const bc = xanVcFindBoundCtor(sv, st);
@@ -15285,7 +15281,7 @@ export function xanVcMatchPat(pat: unknown, sv: unknown, sk0: unknown, env: unkn
             const ar = xanVcAllocAdtFields(tail(pat), fks, st, null);
             const fids = head(ar);
             const s1 = tail(ar);
-            const cr = xanStApp(s1, ("ctor:" + String(hd)), cons(sym("ctor"), hd), fids, sk);
+            const cr = xanStApp(s1, ("ctor:" + al_str(hd)), cons(sym("ctor"), hd), fids, sk);
             const cid = head(cr);
             const s2 = tail(cr);
             const srSv = xanStSizeof(s2, sv);
@@ -15297,7 +15293,7 @@ export function xanVcMatchPat(pat: unknown, sv: unknown, sk0: unknown, env: unkn
         }
       }
     } else {
-      return xanErrCat("Unsupported match pattern: ", String(hd));
+      return xanErrCat("Unsupported match pattern: ", al_str(hd));
     }
   } else {
     return cons(null, "Unsupported match pattern");
@@ -15421,13 +15417,13 @@ export function xanVcExpandAdtVariants(vlist: unknown, sv: unknown, sk: unknown,
     const fspecs = tail(v);
     const fkr = xanVcFieldKinds(fspecs, xanGeSmap(genv), xanGeDmap(genv), tpBind, null);
     if ((head(fkr) === null)) {
-      return xanErrCat("Could not resolve ADT variant field types for ", String(vn));
+      return xanErrCat("Could not resolve ADT variant field types for ", al_str(vn));
     } else {
       const fks = tail(fkr);
       const ar = xanVcAllocAdtFields(fspecs, fks, st, null);
       const fids = head(ar);
       const s1 = tail(ar);
-      const cr = xanStApp(s1, ("ctor:" + String(vn)), cons(sym("ctor"), vn), fids, sk);
+      const cr = xanStApp(s1, ("ctor:" + al_str(vn)), cons(sym("ctor"), vn), fids, sk);
       const cid = head(cr);
       const s2 = tail(cr);
       const srSv = xanStSizeof(s2, sv);
@@ -15484,7 +15480,7 @@ export function xanPatsAnyCtorRefutP(ps: unknown, vmap: unknown, smap: unknown):
 /** Pre-scan nested constructor sub-patterns inside `pat`, threading `marks` left-to-right across `(or ...)` alternatives. */
 export function xanPrescanNestedPat(pat: unknown, vmap: unknown, smap: unknown, marks: unknown): unknown {
   if ((pairp(pat) && symbolp(head(pat)) && (vmap.has(head(pat)) || smap.has(head(pat))))) {
-    return xanPrescanCtorArgs(String(head(pat)), tail(pat), 0n, vmap, smap, marks);
+    return xanPrescanCtorArgs(al_str(head(pat)), tail(pat), 0n, vmap, smap, marks);
   } else {
     return cons(true, marks);
   }
@@ -15518,7 +15514,7 @@ export function xanPrescanCtorArgs(cname: unknown, args: unknown, idx: unknown, 
   if ((!pairp(args))) {
     return cons(true, marks);
   } else {
-    const k = (cname + (":" + String(idx)));
+    const k = (cname + (":" + al_str(idx)));
     return xanLetOk((m1(xanPrescanCtorArg(k, head(args), vmap, smap, marks)))(), xanPrescanCtorArgs(cname, tail(args), al_wrap((idx + 1n)), vmap, smap, m1));
   }
 }
@@ -15530,7 +15526,7 @@ export function xanPrescanTopPat(pat: unknown, sk: unknown, utdAdtP: unknown, vm
   } else if ((al_truthy(utdAdtP) && al_truthy(xanPatWildLikeP(pat, vmap)))) {
     return cons(
       null,
-      ("Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " + String(sk))
+      ("Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " + al_str(sk))
     );
   } else if (((al_len(marks) > 0n) && al_truthy(xanPatWildLikeP(pat, vmap)))) {
     return cons(
@@ -15821,7 +15817,7 @@ export function xanVcEvalMeasureExpr(mexpr: unknown, env: unknown, st: unknown, 
           const sr = xanStSizeof(s1, id);
           return cons(true, cons(head(sr), tail(sr)));
         } else {
-          return cons(null, ("Unsupported decreases measure type: " + String(k)));
+          return cons(null, ("Unsupported decreases measure type: " + al_str(k)));
         }
       })()
   ));
@@ -15865,7 +15861,7 @@ export function xanVcProveEntryMeasures(decs: unknown, env: unknown, st: unknown
           const k = al_at(b, 1n);
           const s1 = al_at(b, 2n);
           if (al_eq(k, sym("int"))) {
-            return xanLetOk((s2(xanVcProveLe(s1, xanLinVarC(id, -1n), ("decreases measure >= 0 on entry to " + String(nm)))))(), xanVcProveEntryMeasures(tail(decs), env, s2, genv, nm));
+            return xanLetOk((s2(xanVcProveLe(s1, xanLinVarC(id, -1n), ("decreases measure >= 0 on entry to " + al_str(nm)))))(), xanVcProveEntryMeasures(tail(decs), env, s2, genv, nm));
           } else {
             return xanVcProveEntryMeasures(tail(decs), env, s1, genv, nm);
           }
@@ -15969,7 +15965,7 @@ export function xanTypeHasTparamP(ty: unknown, tps: unknown): unknown {
     return al_bool((!(member(ty, tps) === null)));
   } else if ((pairp(ty) && al_truthy(xanProperListP(ty)) && symbolp(head(ty)))) {
     const hd = head(ty);
-    const s = stringDowncase(String(head(ty)));
+    const s = stringDowncase(al_str(head(ty)));
     if ((al_eq(hd, sym("__xan_nom")) || al_equal(s, "struct"))) {
       return null;
     } else if ((al_equal(s, "fn") &&
@@ -16039,7 +16035,7 @@ export function xanMarkPolyRetKind(rawRt: unknown, instK: unknown, tps: unknown)
   } else if ((al_truthy(xanValuesKindP(instK)) &&
     pairp(rawRt) &&
     symbolp(head(rawRt)) &&
-    al_equal(stringDowncase(String(head(rawRt))), "values"))) {
+    al_equal(stringDowncase(al_str(head(rawRt))), "values"))) {
     return cons(sym("values"), xanMarkPolyRetList(tail(rawRt), tail(instK), tps, null));
   } else if ((al_truthy(xanTypeHasTparamP(rawRt, tps)) && (!al_truthy(xanKindHasTparamP(instK))))) {
     return xanUtdKind(instK);
@@ -16164,11 +16160,11 @@ export function xanVcCheckArgKinds(aks: unknown, pkinds: unknown, fnNm: unknown)
   if (((aks === null) && (pkinds === null))) {
     return cons(true, null);
   } else if (((aks === null) || (pkinds === null))) {
-    return xanErrCat("Arity mismatch in call to ", String(fnNm));
+    return xanErrCat("Arity mismatch in call to ", al_str(fnNm));
   } else if ((!(al_truthy(xanKindGuardCompatP(head(aks), head(pkinds), true))))) {
     return cons(
       null,
-      ("Type mismatch in call to " + String(fnNm) + ": expected " + String(head(pkinds)) + ", got " + String(head(aks)))
+      ("Type mismatch in call to " + al_str(fnNm) + ": expected " + al_str(head(pkinds)) + ", got " + al_str(head(aks)))
     );
   } else {
     return xanVcCheckArgKinds(tail(aks), tail(pkinds), fnNm);
@@ -16194,7 +16190,7 @@ export function xanVcEvalVecLitDatum(el: unknown, ek: unknown, st: unknown): unk
     const id = head(cr);
     const s1 = tail(cr);
     if ((!(al_truthy(xanKindCompatP(sym("int"), ek))))) {
-      return cons(null, ("Tuple literal element type mismatch: expected " + String(ek) + ", got int"));
+      return cons(null, ("Tuple literal element type mismatch: expected " + al_str(ek) + ", got int"));
     } else {
       return xanLetOk((s2(
         (
@@ -16206,7 +16202,7 @@ export function xanVcEvalVecLitDatum(el: unknown, ek: unknown, st: unknown): unk
     }
   } else if (stringp(el)) {
     if ((!(al_truthy(xanKindCompatP(sym("str"), ek))))) {
-      return cons(null, ("Tuple literal element type mismatch: expected " + String(ek) + ", got str"));
+      return cons(null, ("Tuple literal element type mismatch: expected " + al_str(ek) + ", got str"));
     } else {
       const ar = xanStLit(st, el, sym("str"));
       const lr = xanStVlen(tail(ar), head(ar));
@@ -16215,7 +16211,7 @@ export function xanVcEvalVecLitDatum(el: unknown, ek: unknown, st: unknown): unk
     }
   } else if (al_eq(el, true)) {
     if ((!(al_truthy(xanKindCompatP(sym("bool"), ek))))) {
-      return cons(null, ("Tuple literal element type mismatch: expected " + String(ek) + ", got bool"));
+      return cons(null, ("Tuple literal element type mismatch: expected " + al_str(ek) + ", got bool"));
     } else {
       return cons(true, cons(xanStTrueId(), st));
     }
@@ -16231,11 +16227,11 @@ export function xanVcEvalVecLitDatum(el: unknown, ek: unknown, st: unknown): unk
     } else if (al_eq(ek, sym("bool"))) {
       return cons(true, cons(xanStFalseId(), st));
     } else {
-      return cons(null, ("Tuple literal element type mismatch: expected " + String(ek) + ", got nil"));
+      return cons(null, ("Tuple literal element type mismatch: expected " + al_str(ek) + ", got nil"));
     }
   } else if (symbolp(el)) {
     if ((!(al_truthy(xanKindCompatP(sym("sym"), ek))))) {
-      return cons(null, ("Tuple literal element type mismatch: expected " + String(ek) + ", got sym"));
+      return cons(null, ("Tuple literal element type mismatch: expected " + al_str(ek) + ", got sym"));
     } else {
       const ar = xanStLit(st, el, sym("sym"));
       return cons(true, cons(head(ar), tail(ar)));
@@ -16246,7 +16242,7 @@ export function xanVcEvalVecLitDatum(el: unknown, ek: unknown, st: unknown): unk
       if ((!(al_truthy(xanKindCompatP(al_at(b, 1n), ek))))) {
         return cons(
           null,
-          ("Tuple literal nested vector mismatch: expected " + String(ek) + ", got " + String(al_at(b, 1n)))
+          ("Tuple literal nested vector mismatch: expected " + al_str(ek) + ", got " + al_str(al_at(b, 1n)))
         );
       } else {
         return cons(true, cons(al_at(b, 0n), al_at(b, 2n)));
@@ -16278,7 +16274,7 @@ export function xanVcEvalVecLitTyped(st: unknown, els: unknown, expK: unknown): 
     const m = xanProperListLen(eks);
     const n = xanProperListLen(els);
     if ((!(n === m))) {
-      return cons(null, ("Tuple literal arity mismatch: expected " + String(m) + ", got " + String(n)));
+      return cons(null, ("Tuple literal arity mismatch: expected " + al_str(m) + ", got " + al_str(n)));
     } else {
       return xanLetOk((er(xanVcEvalTupleLitElems(els, eks, st, null)))(), (() => {
         const ids = head(er);
@@ -16300,7 +16296,7 @@ export function xanVcCheckVecHomogElems(aids: unknown, aks: unknown, ek: unknown
     const aid = head(aids);
     const ak = head(aks);
     if ((!(al_truthy(xanKindGuardCompatP(ak, ek, true))))) {
-      return cons(null, ("vec element type mismatch: expected " + String(ek) + ", got " + String(ak)));
+      return cons(null, ("vec element type mismatch: expected " + al_str(ek) + ", got " + al_str(ak)));
     } else {
       return xanLetOk((s1(
         (
@@ -16414,7 +16410,7 @@ export function xanVcEvalVecCtor(args: unknown, env: unknown, st: unknown, genv:
   if (al_truthy(xanTupleKindP(innerEk))) {
     const m = xanProperListLen(tail(innerEk));
     if ((!(alen === m))) {
-      return cons(null, ("Tuple arity mismatch: expected " + String(m) + " elements, got " + String(alen)));
+      return cons(null, ("Tuple arity mismatch: expected " + al_str(m) + " elements, got " + al_str(alen)));
     } else {
       return xanLetOk((ar(xanVcEvalArgsTyped(args, tail(innerEk), env, st, genv)))(), xanVcEvalVecCtorBrs(ar, sym("tuple"), innerEk, null));
     }
@@ -16473,7 +16469,7 @@ export function xanVcNarrowVarPredInEsts(sym_2: unknown, op: unknown, polarity: 
           const uidPair = (
             al_eq(newK, sym("null"))
               ? cons(vid, st1)
-              : xanStApp(st1, ("union-narrow:" + String(newK)), cons(sym("union-narrow"), newK), [rootVid], newK)
+              : xanStApp(st1, ("union-narrow:" + al_str(newK)), cons(sym("union-narrow"), newK), [rootVid], newK)
           );
           const uid = head(uidPair);
           const s2 = tail(uidPair);
@@ -16591,9 +16587,9 @@ export function xanVcResolveBindSpecs(pspecs: unknown, genv: unknown, ctx: unkno
     if ((!(al_truthy(al_at(sp, 1n))))) {
       return xanVcResolveBindSpecs(tail(pspecs), genv, ctx, cons(null, acc));
     } else {
-      return xanLetOk((rk(xanVcResolveLocalKind(al_at(sp, 2n), genv, null, (ctx + " binder '" + String(al_at(sp, 0n)) + "'"))))(), (
+      return xanLetOk((rk(xanVcResolveLocalKind(al_at(sp, 2n), genv, null, (ctx + " binder '" + al_str(al_at(sp, 0n)) + "'"))))(), (
         al_truthy(xanTypeIsUniqueP(head(rk)))
-          ? cons(null, ("Unique '!' type is forbidden in " + ctx + " binder '" + String(al_at(sp, 0n)) + "'"))
+          ? cons(null, ("Unique '!' type is forbidden in " + ctx + " binder '" + al_str(al_at(sp, 0n)) + "'"))
           : xanVcResolveBindSpecs(tail(pspecs), genv, ctx, cons(tail(rk), acc))
       ));
     }
@@ -16625,7 +16621,7 @@ export function xanVcProjectValSlots(vid: unknown, slotKs: unknown, idx: unknown
     const baseSk = xanStripUtd(sk);
     const inContract = al_eq(xanStMode(st), sym("off"));
     const bk = (al_truthy(xanUtdP(sk)) ? sk : (al_truthy(inContract) ? xanUtdKind(baseSk) : (al_truthy(xanBoolOrOptBoolP(sk)) ? xanUtdKind(sk) : sk)));
-    const ar = xanStApp(st, ("val-slot:" + String(idx)), cons(sym("val-slot"), idx), [vid], baseSk);
+    const ar = xanStApp(st, ("val-slot:" + al_str(idx)), cons(sym("val-slot"), idx), [vid], baseSk);
     const sid = head(ar);
     const s1 = tail(ar);
     const s2 = (al_truthy(inContract) ? s1 : (al_eq(bk, sym("int")) ? xanStAssumeRange(s1, sid, xanFxMin(), xanFxMax()) : (al_truthy(xanTupleKindP(bk)) ? xanStAssumeTupleLen(s1, sid, bk) : s1)));
@@ -16649,7 +16645,7 @@ export function xanVcBindOneSlotList(names: unknown, bks: unknown, slotIds: unkn
     } else if ((!(al_truthy(xanKindGuardCompatP(sk, bk, true))))) {
       return cons(
         null,
-        ("Type mismatch in " + ctx + " for binder '" + String(nm) + "': expected " + String(bk) + ", got " + String(sk))
+        ("Type mismatch in " + ctx + " for binder '" + al_str(nm) + "': expected " + al_str(bk) + ", got " + al_str(sk))
       );
     } else {
       return xanLetOk((s1(
@@ -16696,9 +16692,9 @@ export function xanVcBindFromProdBrs(names: unknown, bks: unknown, pbrs: unknown
 /** Symbolically evaluate (bind specs prod body...) and (mv-let specs prod body...) with full (values ...) propagation. */
 export function xanVcEvalBind(hd: unknown, args: unknown, env: unknown, st: unknown, genv: unknown, expK: unknown): unknown {
   if ((xanProperListLen(args) < 3n)) {
-    return xanErrCat("Malformed ", String(hd));
+    return xanErrCat("Malformed ", al_str(hd));
   } else {
-    const ctx = String(hd);
+    const ctx = al_str(hd);
     const rawSpecs = nth(0n, args);
     const prod = nth(1n, args);
     const body = tail(tail(args));
@@ -16709,7 +16705,7 @@ export function xanVcEvalBind(hd: unknown, args: unknown, env: unknown, st: unkn
         if ((!(xanProperListLen(tail(prod)) === nb))) {
           return cons(
             null,
-            ("Arity mismatch in " + ctx + ": expected " + String(nb) + " value(s), got " + String(xanProperListLen(tail(prod))))
+            ("Arity mismatch in " + ctx + ": expected " + al_str(nb) + " value(s), got " + al_str(xanProperListLen(tail(prod))))
           );
         } else {
           return xanLetOk((abrs(xanVcEvalArgsTyped(tail(prod), bks, env, st, genv)))(ests(xanVcBindFromArgBrs(names, bks, abrs, env, ctx, null))), xanVcEvalOverEsts(body, ests, genv, expK, null));
@@ -16734,9 +16730,9 @@ export function xanVcResolveLambdaParams(pspecs: unknown, expPks: unknown, genv:
     const epk = (pairp(expPks) ? head(expPks) : null);
     const nextEpks = (pairp(expPks) ? tail(expPks) : null);
     if (al_truthy(al_at(sp, 1n))) {
-      return xanLetOk((rk(xanVcResolveLocalKind(al_at(sp, 2n), genv, null, ("lambda parameter '" + String(al_at(sp, 0n)) + "'"))))(), (
+      return xanLetOk((rk(xanVcResolveLocalKind(al_at(sp, 2n), genv, null, ("lambda parameter '" + al_str(al_at(sp, 0n)) + "'"))))(), (
         al_truthy(xanTypeIsUniqueP(head(rk)))
-          ? cons(null, ("Unique '!' type is forbidden in lambda parameter '" + String(al_at(sp, 0n)) + "'"))
+          ? cons(null, ("Unique '!' type is forbidden in lambda parameter '" + al_str(al_at(sp, 0n)) + "'"))
           : xanVcResolveLambdaParams(tail(pspecs), nextEpks, genv, cons(tail(rk), fnAcc), cons(tail(rk), envAcc))
       ));
     } else {
@@ -16769,10 +16765,10 @@ export function xanVcCheckRetValue(rid: unknown, rk: unknown, retK: unknown, gua
       (al_truthy(xanValuesKindP(effRk)) && al_truthy(xanAnyUtdP(tail(effRk))))))) {
     return cons(
       null,
-      ("Unvalidated value cannot be returned across unguarded return in " + nm + ": " + String(rk))
+      ("Unvalidated value cannot be returned across unguarded return in " + nm + ": " + al_str(rk))
     );
   } else if ((!(al_truthy(xanKindGuardCompatP(effRk, effRet, null))))) {
-    return cons(null, ("Return type mismatch in " + nm + ": expected " + String(retK) + ", got " + String(rk)));
+    return cons(null, ("Return type mismatch in " + nm + ": expected " + al_str(retK) + ", got " + al_str(rk)));
   } else if ((al_truthy(xanValuesKindP(effRet)) && al_truthy(xanValuesKindP(effRk)))) {
     const rd = (al_at(st, 1n)).get(rid);
     if ((al_eq(al_at(rd, 0n), sym("app")) && al_eq(al_at(rd, 1n), sym("values")))) {
@@ -16787,9 +16783,9 @@ export function xanVcCheckRetValue(rid: unknown, rk: unknown, retK: unknown, gua
     }
   } else if (al_truthy(xanKindOptOrUnionHasIntP(effRet))) {
     if (al_eq(effRk, sym("int"))) {
-      return xanVcProveRange(st, rid, xanFxMin(), xanFxMax(), ("return " + String(effRet) + " fix61 in " + nm));
+      return xanVcProveRange(st, rid, xanFxMin(), xanFxMax(), ("return " + al_str(effRet) + " fix61 in " + nm));
     } else if (al_truthy(xanUtdP(effRk))) {
-      return cons(null, ("Unvalidated value cannot be returned as " + String(effRet) + " in " + nm));
+      return cons(null, ("Unvalidated value cannot be returned as " + al_str(effRet) + " in " + nm));
     } else {
       return cons(true, st);
     }
@@ -16831,13 +16827,13 @@ export function xanVcCheckLambdaBrs(brs: unknown, retK: unknown, hasRet: unknown
       const effRk = xanUnwrapSingleVal(rk);
       if ((al_truthy(xanUtdP(effRk)) ||
         (al_truthy(xanValuesKindP(effRk)) && al_truthy(xanAnyUtdP(tail(effRk)))))) {
-        return cons(null, ("Unvalidated value cannot be returned from unannotated lambda: " + String(rk)));
+        return cons(null, ("Unvalidated value cannot be returned from unannotated lambda: " + al_str(rk)));
       } else {
         const nextK = ((infK === null) ? effRk : (al_truthy(xanKindCompatP(effRk, infK)) ? infK : (al_truthy(xanKindCompatP(infK, effRk)) ? effRk : null)));
         if (((nextK === null) || al_truthy(xanKindHasAnyP(nextK)))) {
           return cons(
             null,
-            ("Lambda branches have incompatible or unmodeled return types: " + String(infK) + " vs " + String(rk))
+            ("Lambda branches have incompatible or unmodeled return types: " + al_str(infK) + " vs " + al_str(rk))
           );
         } else {
           return xanLetOk((stR(xanVcCheckRetValue(rid, effRk, nextK, null, st, "lambda")))(), xanVcCheckLambdaBrs(tail(brs), null, null, nextK, al_wrap((vcAcc + al_at(stR, 6n))), al_wrap((certAcc + al_at(stR, 7n)))));
@@ -16873,7 +16869,7 @@ export function xanVcEvalLambda(expr: unknown, env: unknown, st: unknown, genv: 
               al_truthy(hasRet)
                 ? xanLetOk((rk(xanVcResolveLocalKind(rawRet, genv, true, "lambda return type")))(), (
                   al_truthy(xanTypeIsUniqueP(head(rk)))
-                    ? cons(null, ("Unique '!' type is forbidden in lambda return type: " + String(head(rk))))
+                    ? cons(null, ("Unique '!' type is forbidden in lambda return type: " + al_str(head(rk))))
                     : cons(true, tail(rk))
                 ))
                 : cons(true, expRk)
@@ -16912,7 +16908,7 @@ export function xanVcEvalOrSplitBrs(brs: unknown, tbrAcc: unknown, fstAcc: unkno
     const k = al_at(b, 1n);
     const s1 = al_at(b, 2n);
     if ((!al_truthy(xanBoolishKindP(k)))) {
-      return xanErrCat("Expected bool operand in value-position 'or', got ", String(k));
+      return xanErrCat("Expected bool operand in value-position 'or', got ", al_str(k));
     } else {
       return xanLetOk((tPr(xanVcPruneStates([xanStAddTne(s1, vid, xanStFalseId())], null)))(fPr(xanVcPruneStates([xanStAddTeq(s1, vid, xanStFalseId())], null))), (() => {
         const tbrs = xanVcStsToBrs(tPr, vid, k, null);
@@ -17005,17 +17001,17 @@ export function xanVcEval(expr: unknown, env: unknown, st: unknown, genv: unknow
     } else if ((xanGeVmap(genv).has(expr) && (al_at(xanGeVmap(genv).get(expr), 2n) === null))) {
       return cons(
         null,
-        ("Nullary ADT constructor '" + String(expr) + "' must be called as (" + String(expr) + ") in expression position")
+        ("Nullary ADT constructor '" + al_str(expr) + "' must be called as (" + al_str(expr) + ") in expression position")
       );
     } else {
-      return xanErrCat("Unbound variable in verified function: ", String(expr));
+      return xanErrCat("Unbound variable in verified function: ", al_str(expr));
     }
   } else if ((pairp(expr) && al_truthy(xanProperListP(expr)) && symbolp(head(expr)))) {
     const hd = head(expr);
     const args = tail(expr);
     const alen = xanProperListLen(args);
     if (env.has(hd)) {
-      return cons(null, ("Hygiene violation: cannot call local variable '" + String(hd) + "'"));
+      return cons(null, ("Hygiene violation: cannot call local variable '" + al_str(hd) + "'"));
     } else if (al_eq(hd, sym("__xan_float"))) {
       return cons(null, "Unsupported float literal syntax in Alien");
     } else if ((al_eq(hd, sym("quote")) && (alen === 1n))) {
@@ -17141,7 +17137,7 @@ export function xanVcEval(expr: unknown, env: unknown, st: unknown, genv: unknow
       return xanLetOk((sr(xanVcEval(head(args), env, st, genv, null)))(), xanVcEvalMatchBrs(tail(args), sr, env, genv, expK, null));
     } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*")))) {
       if ((alen < 2n)) {
-        return xanErrCat("Malformed ", String(hd));
+        return xanErrCat("Malformed ", al_str(hd));
       } else {
         return xanLetOk((br(xanVcEvalLetBinds(head(args), env, [cons(env, st)], al_eq(hd, sym("let*")), genv)))(), xanVcEvalOverEsts(tail(args), br, genv, expK, null));
       }
@@ -17232,7 +17228,7 @@ export function xanVcEval(expr: unknown, env: unknown, st: unknown, genv: unknow
       const pkinds = ((al_at(sig, 8n) === null) ? al_at(sig, 1n) : null);
       return xanLetOk((ar(xanVcEvalArgsTyped(args, pkinds, env, st, genv)))(), xanVcEvalFnCall(hd, ar, genv, expK, null));
     } else {
-      return cons(null, ("Unsupported or unmodeled op in verified contract/body: (" + String(hd) + " ...)"));
+      return cons(null, ("Unsupported or unmodeled op in verified contract/body: (" + al_str(hd) + " ...)"));
     }
   } else {
     return cons(null, "Unsupported expression in verified function");
@@ -17337,9 +17333,9 @@ export function xanCaseKeyTag(k: unknown): unknown {
   if ((k === null)) {
     return "o:nil";
   } else if (symbolp(k)) {
-    return ("y:" + stringDowncase(String(k)));
+    return ("y:" + stringDowncase(al_str(k)));
   } else if (numberp(k)) {
-    return ("n:" + String(k));
+    return ("n:" + al_str(k));
   } else if (stringp(k)) {
     return ("s:" + k);
   } else {
@@ -17354,7 +17350,7 @@ export function xanCaseAddKeys(ks: unknown, seen: unknown): unknown {
   } else {
     const tag = xanCaseKeyTag(head(ks));
     if (al_truthy(member(tag, seen))) {
-      return cons(null, ("Duplicate case key " + ((head(ks) === null) ? "nil" : String(head(ks)))));
+      return cons(null, ("Duplicate case key " + ((head(ks) === null) ? "nil" : al_str(head(ks)))));
     } else {
       return xanCaseAddKeys(tail(ks), cons(tag, seen));
     }
@@ -17477,9 +17473,9 @@ export function xanVcEvalConsBrs(brs: unknown, expK: unknown, acc: unknown): unk
       const ak = head(tail(expK));
       const bk = tail(tail(expK));
       if ((!(al_truthy(xanKindCompatP(xanStripUtd(hk), ak))))) {
-        return cons(null, ("cons pair car type mismatch: expected " + String(ak) + ", got " + String(hk)));
+        return cons(null, ("cons pair car type mismatch: expected " + al_str(ak) + ", got " + al_str(hk)));
       } else if ((!(al_truthy(xanKindCompatP(xanStripUtd(tk), bk))))) {
-        return cons(null, ("cons pair cdr type mismatch: expected " + String(bk) + ", got " + String(tk)));
+        return cons(null, ("cons pair cdr type mismatch: expected " + al_str(bk) + ", got " + al_str(tk)));
       } else {
         return xanLetOk((s0(
           (
@@ -17501,11 +17497,11 @@ export function xanVcEvalConsBrs(brs: unknown, expK: unknown, acc: unknown): unk
         })());
       }
     } else if ((!al_truthy(xanListKindP(tk)))) {
-      return xanErrCat("cons tail must be a list in verified function, got ", String(tk));
+      return xanErrCat("cons tail must be a list in verified function, got ", al_str(tk));
     } else if ((pairp(tk) &&
       al_eq(head(tk), sym("list")) &&
       (!(al_truthy(xanKindCompatP(xanStripUtd(hk), tail(tk))))))) {
-      return cons(null, ("cons element type mismatch: expected " + String(tail(tk)) + ", got " + String(hk)));
+      return cons(null, ("cons element type mismatch: expected " + al_str(tail(tk)) + ", got " + al_str(hk)));
     } else {
       const lk = (al_eq(tk, sym("empty-list")) ? cons(sym("list"), xanStripUtd(hk)) : (al_eq(tk, sym("list")) ? sym("list") : tk));
       return xanLetOk((s0(
@@ -17537,7 +17533,7 @@ export function xanVcEvalConsBrs(brs: unknown, expK: unknown, acc: unknown): unk
  */
 export function xanFieldTypeGuardedP(ty: unknown, tps: unknown): unknown {
   if (symbolp(ty)) {
-    const s = stringDowncase(String(ty));
+    const s = stringDowncase(al_str(ty));
     return al_bool((!((!(member(ty, tps) === null)) ||
       al_equal(s, "any") ||
       al_equal(s, "val") ||
@@ -17549,7 +17545,7 @@ export function xanFieldTypeGuardedP(ty: unknown, tps: unknown): unknown {
     al_truthy(xanProperListP(ty)) &&
     symbolp(head(ty)) &&
     (xanProperListLen(ty) === 2n) &&
-    al_equal(stringDowncase(String(head(ty))), "?"))) {
+    al_equal(stringDowncase(al_str(head(ty))), "?"))) {
     return xanFieldTypeGuardedP(head(tail(ty)), tps);
   } else {
     return true;
@@ -17585,10 +17581,10 @@ export function xanVcEvalAdtCtor(cname: unknown, brs: unknown, genv: unknown, ex
     if (al_truthy(xanTypeMentionsFutureP(dname, xanGeSmap(genv), xanGeDmap(genv), new Map()))) {
       return cons(
         null,
-        ("Verification error: ADT '" + String(dname) + "' contains future/(future T) and fails closed in pure verification")
+        ("Verification error: ADT '" + al_str(dname) + "' contains future/(future T) and fails closed in pure verification")
       );
     } else if ((!(xanProperListLen(aids) === xanProperListLen(fspecs)))) {
-      return xanErrCat("Arity mismatch in ADT constructor ", String(cname));
+      return xanErrCat("Arity mismatch in ADT constructor ", al_str(cname));
     } else {
       const tpSet = xanModBindSyms(tps, new Map());
       const initBind = (
@@ -17599,21 +17595,21 @@ export function xanVcEvalAdtCtor(cname: unknown, brs: unknown, genv: unknown, ex
       const ftys = xanExtractFieldTypes(fspecs, null);
       const ur = xanUnifyList(ftys, aks, tpSet, initBind);
       if ((head(ur) === null)) {
-        return xanErrCat("Type mismatch in ADT constructor ", String(cname));
+        return xanErrCat("Type mismatch in ADT constructor ", al_str(cname));
       } else {
         const tr = xanResolveTpArgs(tps, tail(ur), null);
         if ((head(tr) === null)) {
-          return xanErrCat("Cannot infer type parameters for ADT constructor ", String(cname));
+          return xanErrCat("Cannot infer type parameters for ADT constructor ", al_str(cname));
         } else {
           const targs = tail(tr);
           const tpBind = xanBindTparams(tps, targs, new Map());
           const fkr = xanVcFieldKinds(fspecs, xanGeSmap(genv), xanGeDmap(genv), tpBind, null);
           if (((head(fkr) === null) || (head(xanVcCheckArgKinds(aks, tail(fkr), cname)) === null))) {
-            return xanErrCat("Field type mismatch in ADT constructor ", String(cname));
+            return xanErrCat("Field type mismatch in ADT constructor ", al_str(cname));
           } else {
             const rk = cons(sym("data"), cons(dname, targs));
             const gs = xanFieldGuards(fspecs, tps, null);
-            const ar = xanStApp(st, ("ctor:" + String(cname)), cons(sym("ctor"), cname), aids, rk);
+            const ar = xanStApp(st, ("ctor:" + al_str(cname)), cons(sym("ctor"), cname), aids, rk);
             const cid = head(ar);
             return xanLetOk((cchk(
               (
@@ -17623,7 +17619,7 @@ export function xanVcEvalAdtCtor(cname: unknown, brs: unknown, genv: unknown, ex
               )
             ))(
               se((al_truthy(xanAnyUtdP(aks)) ? xanStEvent(tail(ar), sym("ctor"), [cid]) : cons(true, tail(ar)))),
-              brng(xanVcGuardIntArgs(aids, aks, tail(fkr), gs, xanFxMin(), xanFxMax(), xanStAddIntFacts(se, aids, aks), ("ADT " + String(cname) + " i64 field fix61")))
+              brng(xanVcGuardIntArgs(aids, aks, tail(fkr), gs, xanFxMin(), xanFxMax(), xanStAddIntFacts(se, aids, aks), ("ADT " + al_str(cname) + " i64 field fix61")))
             ), (() => {
               const sr = xanStSizeof(brng, cid);
               const s2 = xanVcAddAdtSizeofEq(head(sr), aids, xanListMap(((k) => {
@@ -17647,7 +17643,7 @@ export function xanBuildSopmapFields(sn: unknown, sstr: unknown, srec: unknown, 
     return m;
   } else {
     const f = head(fields);
-    const fstr = stringDowncase(String(head(f)));
+    const fstr = stringDowncase(al_str(head(f)));
     const m1 = mapPut(m, stringToSymbol((sstr + "-" + fstr)), [sym("get"), sn, srec, idx, tail(f)]);
     const m2 = mapPut(m1, stringToSymbol((sstr + "-with-" + fstr)), [sym("with"), sn, srec, idx, tail(f)]);
     return xanBuildSopmapFields(sn, sstr, srec, tail(fields), al_wrap((idx + 1n)), m2);
@@ -17669,7 +17665,7 @@ export function xanBuildSopmap(snames: unknown, smap: unknown, m: unknown): unkn
     return m;
   } else {
     const sn = head(snames);
-    const sstr = stringDowncase(String(sn));
+    const sstr = stringDowncase(al_str(sn));
     const srec = smap.get(sn);
     const __th_1 = m;
     const __th_2 = xanPutSymList(xanStructMakeSyms(sn), [sym("make"), sn, srec], __th_1);
@@ -17721,11 +17717,11 @@ export function xanVcEvalStructOp(sinfo: unknown, brs: unknown, genv: unknown, e
     if (al_truthy(xanTypeMentionsFutureP(sn, xanGeSmap(genv), xanGeDmap(genv), new Map()))) {
       return cons(
         null,
-        ("Verification error: struct '" + String(sn) + "' contains future/(future T) and fails closed in pure verification")
+        ("Verification error: struct '" + al_str(sn) + "' contains future/(future T) and fails closed in pure verification")
       );
     } else if (al_eq(kind, sym("make"))) {
       if ((!(xanProperListLen(aids) === xanProperListLen(fspecs)))) {
-        return xanErrCat("Arity mismatch in make-", String(sn));
+        return xanErrCat("Arity mismatch in make-", al_str(sn));
       } else {
         const tpSet = xanModBindSyms(tps, new Map());
         const initBind = (
@@ -17736,25 +17732,25 @@ export function xanVcEvalStructOp(sinfo: unknown, brs: unknown, genv: unknown, e
         const ftys = xanExtractFieldTypes(fspecs, null);
         const ur = xanUnifyList(ftys, aks, tpSet, initBind);
         if ((head(ur) === null)) {
-          return xanErrCat("Type mismatch in make-", String(sn));
+          return xanErrCat("Type mismatch in make-", al_str(sn));
         } else {
           const tr = xanResolveTpArgs(tps, tail(ur), null);
           if ((head(tr) === null)) {
-            return xanErrCat("Cannot infer type params for make-", String(sn));
+            return xanErrCat("Cannot infer type params for make-", al_str(sn));
           } else {
             const targs = tail(tr);
             const tpBind = xanBindTparams(tps, targs, new Map());
             const fkr = xanVcFieldKinds(fspecs, xanGeSmap(genv), xanGeDmap(genv), tpBind, null);
             if (((head(fkr) === null) || (head(xanVcCheckArgKinds(aks, tail(fkr), sn)) === null))) {
-              return xanErrCat("Field type mismatch in make-", String(sn));
+              return xanErrCat("Field type mismatch in make-", al_str(sn));
             } else {
               const rk = cons(sym("struct"), cons(sn, targs));
               const gs = xanFieldGuards(fspecs, tps, null);
-              const ar = xanStApp(st, ("smake:" + String(sn)), cons(sym("smake"), sn), aids, rk);
+              const ar = xanStApp(st, ("smake:" + al_str(sn)), cons(sym("smake"), sn), aids, rk);
               return xanLetOk((cchk(
                 (
                   al_eq(xanStMode(st), sym("off"))
-                    ? xanVcContractGuardCheck(aks, tail(fkr), gs, ("make-" + String(sn)))
+                    ? xanVcContractGuardCheck(aks, tail(fkr), gs, ("make-" + al_str(sn)))
                     : cons(true, null)
                 )
               ))(
@@ -17765,7 +17761,7 @@ export function xanVcEvalStructOp(sinfo: unknown, brs: unknown, genv: unknown, e
                       : cons(true, tail(ar))
                   )
                 ),
-                brng(xanVcGuardIntArgs(aids, aks, tail(fkr), gs, intLo, intHi, xanStAddIntFacts(se, aids, aks), ("make-" + String(sn) + (al_truthy(isRaw) ? " i64 raw64" : " i64 fix61"))))
+                brng(xanVcGuardIntArgs(aids, aks, tail(fkr), gs, intLo, intHi, xanStAddIntFacts(se, aids, aks), ("make-" + al_str(sn) + (al_truthy(isRaw) ? " i64 raw64" : " i64 fix61"))))
               ), xanVcEvalStructOp(sinfo, tail(brs), genv, expK, cons([head(ar), rk, brng], acc)));
             }
           }
@@ -17773,14 +17769,14 @@ export function xanVcEvalStructOp(sinfo: unknown, brs: unknown, genv: unknown, e
       }
     } else if (al_eq(kind, sym("get"))) {
       if ((!(xanProperListLen(aids) === 1n))) {
-        return xanErrCat("Struct accessor expects 1 arg for ", String(sn));
+        return xanErrCat("Struct accessor expects 1 arg for ", al_str(sn));
       } else {
         const sk = xanStripUtd(nth(0n, aks));
         const sid = nth(0n, aids);
         const fidx = al_at(sinfo, 3n);
         const fty = al_at(sinfo, 4n);
         if ((!(pairp(sk) && al_eq(head(sk), sym("struct")) && al_eq(head(tail(sk)), sn)))) {
-          return xanErrCat("Struct accessor type mismatch for ", String(sn));
+          return xanErrCat("Struct accessor type mismatch for ", al_str(sn));
         } else {
           const tpBind = xanBindTparams(tps, tail(tail(sk)), new Map());
           const fk = xanTypeKind(fty, xanGeSmap(genv), xanGeDmap(genv), tpBind);
@@ -17800,7 +17796,7 @@ export function xanVcEvalStructOp(sinfo: unknown, brs: unknown, genv: unknown, e
             );
             const fieldGuarded = xanFieldTypeGuardedP(fty, tps);
             const rk = ((al_truthy(checked) && (!al_truthy(inContract))) ? fk : xanUtdKind(fk));
-            const ar = xanStApp(st, ("sget:" + String(sn) + ":" + String(fidx)), cons(sym("sget"), cons(sn, fidx)), [sid], fk);
+            const ar = xanStApp(st, ("sget:" + al_str(sn) + ":" + al_str(fidx)), cons(sym("sget"), cons(sn, fidx)), [sid], fk);
             const gid = head(ar);
             const s1 = tail(ar);
             const mayTrap = al_or(
@@ -17810,7 +17806,7 @@ export function xanVcEvalStructOp(sinfo: unknown, brs: unknown, genv: unknown, e
             return xanLetOk((s1e(
               (
                 al_truthy(mayTrap)
-                  ? xanStEvent(s1, cons(sym("acc"), (String(sn) + ":" + String(fidx))), [sid])
+                  ? xanStEvent(s1, cons(sym("acc"), (al_str(sn) + ":" + al_str(fidx))), [sid])
                   : cons(true, s1)
               )
             ))(), (() => {
@@ -17835,7 +17831,7 @@ export function xanVcEvalStructOp(sinfo: unknown, brs: unknown, genv: unknown, e
       }
     } else if (al_eq(kind, sym("with"))) {
       if ((!(xanProperListLen(aids) === 2n))) {
-        return xanErrCat("Struct updater expects 2 args for ", String(sn));
+        return xanErrCat("Struct updater expects 2 args for ", al_str(sn));
       } else {
         const sk = xanStripUtd(nth(0n, aks));
         const sid = nth(0n, aids);
@@ -17844,34 +17840,34 @@ export function xanVcEvalStructOp(sinfo: unknown, brs: unknown, genv: unknown, e
         const fidx = al_at(sinfo, 3n);
         const fty = al_at(sinfo, 4n);
         if ((!(pairp(sk) && al_eq(head(sk), sym("struct")) && al_eq(head(tail(sk)), sn)))) {
-          return xanErrCat("Struct updater type mismatch for ", String(sn));
+          return xanErrCat("Struct updater type mismatch for ", al_str(sn));
         } else {
           const tpBind = xanBindTparams(tps, tail(tail(sk)), new Map());
           const fk = xanTypeKind(fty, xanGeSmap(genv), xanGeDmap(genv), tpBind);
           const fg = xanFieldTypeGuardedP(fty, tps);
           if (((fk === null) || (!(al_truthy(xanKindGuardCompatP(vk, fk, true)))))) {
-            return xanErrCat("Struct updater value type mismatch for ", String(sn));
+            return xanErrCat("Struct updater value type mismatch for ", al_str(sn));
           } else {
             return xanLetOk((cchk(
               (
                 al_eq(xanStMode(st), sym("off"))
-                  ? xanVcContractGuardCheck([nth(0n, aks), vk], [sk, fk], [true, fg], (stringDowncase(String(sn)) + "-with-" + String(head(nth(fidx, fspecs)))))
+                  ? xanVcContractGuardCheck([nth(0n, aks), vk], [sk, fk], [true, fg], (stringDowncase(al_str(sn)) + "-with-" + al_str(head(nth(fidx, fspecs)))))
                   : cons(true, null)
               )
             ))(
               se(
                 (
                   (al_truthy(xanUtdP(nth(0n, aks))) || al_truthy(xanUtdP(vk)))
-                    ? xanStEvent(st, cons(sym("with"), (String(sn) + ":" + String(fidx))), [sid, vid])
+                    ? xanStEvent(st, cons(sym("with"), (al_str(sn) + ":" + al_str(fidx))), [sid, vid])
                     : cons(true, st)
                 )
               ),
-              brng(xanVcGuardIntArgs([vid], [vk], [fk], [fg], intLo, intHi, se, (String(sn) + "-with i64" + (al_truthy(isRaw) ? " raw64" : " fix61")))),
+              brng(xanVcGuardIntArgs([vid], [vk], [fk], [fg], intLo, intHi, se, (al_str(sn) + "-with i64" + (al_truthy(isRaw) ? " raw64" : " fix61")))),
               fr(xanVcBuildUpdatedFields(sn, fspecs, tpBind, sid, fidx, vid, 0n, brng, genv, null))
             ), (() => {
               const fids = head(fr);
               const s1 = tail(fr);
-              const ar = xanStApp(s1, ("smake:" + String(sn)), cons(sym("smake"), sn), fids, sk);
+              const ar = xanStApp(s1, ("smake:" + al_str(sn)), cons(sym("smake"), sn), fids, sk);
               return xanVcEvalStructOp(sinfo, tail(brs), genv, expK, cons([head(ar), sk, tail(ar)], acc));
             })());
           }
@@ -17894,7 +17890,7 @@ export function xanVcBuildUpdatedFields(sn: unknown, fspecs: unknown, tpBind: un
     if ((fk === null)) {
       return cons(null, "Could not resolve struct field type");
     } else {
-      const ar = xanStApp(st, ("sget:" + String(sn) + ":" + String(cur)), cons(sym("sget"), cons(sn, cur)), [sid], fk);
+      const ar = xanStApp(st, ("sget:" + al_str(sn) + ":" + al_str(cur)), cons(sym("sget"), cons(sn, cur)), [sid], fk);
       return xanVcBuildUpdatedFields(sn, tail(fspecs), tpBind, sid, fidx, vid, al_wrap((cur + 1n)), tail(ar), genv, cons(head(ar), acc));
     }
   }
@@ -17911,21 +17907,21 @@ export function xanVcInstFnSig(sig: unknown, aks: unknown, expK: unknown, smap: 
     const tpSet = xanModBindSyms(fnTps, new Map());
     const ur0 = xanUnifyList(ptypes, aks, tpSet, new Map());
     if ((head(ur0) === null)) {
-      return xanErrCat("Type mismatch in polymorphic call to ", String(fname));
+      return xanErrCat("Type mismatch in polymorphic call to ", al_str(fname));
     } else {
       const ur1 = ((!(expK === null)) ? xanUnifyOne(retTy, expK, tpSet, tail(ur0)) : ur0);
       if ((head(ur1) === null)) {
-        return xanErrCat("Return type mismatch in polymorphic call to ", String(fname));
+        return xanErrCat("Return type mismatch in polymorphic call to ", al_str(fname));
       } else {
         const tr = xanResolveTpArgs(fnTps, tail(ur1), null);
         if ((head(tr) === null)) {
-          return xanErrCat("Cannot infer type parameters in call to ", String(fname));
+          return xanErrCat("Cannot infer type parameters in call to ", al_str(fname));
         } else {
           const tpBind = xanBindTparams(fnTps, tail(tr), new Map());
           const pkr = xanTypedParamKindsIn(ptypes, smap, dmap, tpBind, null);
           const rk = xanTypeKind(retTy, smap, dmap, tpBind);
           if (((head(pkr) === null) || (rk === null))) {
-            return xanErrCat("Could not instantiate polymorphic signature of ", String(fname));
+            return xanErrCat("Could not instantiate polymorphic signature of ", al_str(fname));
           } else {
             return cons(true, [tail(pkr), rk, tpBind]);
           }
@@ -17948,7 +17944,7 @@ export function xanVcContractGuardCheck(aks: unknown, pkinds: unknown, gs: unkno
     (!al_truthy(xanBoolOrOptBoolP(head(pkinds)))))) {
     return cons(
       null,
-      ("Contract calls " + String(fname) + " with an unvalidated argument for a runtime-guarded parameter; " + "contracts never run that guard, so the call is unmodeled (validate the value first)")
+      ("Contract calls " + al_str(fname) + " with an unvalidated argument for a runtime-guarded parameter; " + "contracts never run that guard, so the call is unmodeled (validate the value first)")
     );
   } else {
     return xanVcContractGuardCheck(tail(aks), tail(pkinds), tail(gs), fname);
@@ -18008,10 +18004,10 @@ export function xanVcEvalFnCall(fname: unknown, brs: unknown, genv: unknown, exp
               : cons(true, null)
           )
         ),
-        stA(xanVcGuardIntArgs(aids, aks, pkinds, gs, xanFxMin(), xanFxMax(), st0, ("call to " + String(fname) + " i64 arg fix61")))
+        stA(xanVcGuardIntArgs(aids, aks, pkinds, gs, xanFxMin(), xanFxMax(), st0, ("call to " + al_str(fname) + " i64 arg fix61")))
       ), (() => {
         const cenv = xanVcBindCallEnv(pnames, aids, aks, pkinds, gs, new Map());
-        return xanLetOk((st1r(xanVcProvePredsOnSt(reqs, cenv, xanStEvOff(stA), gCall, ("requires of " + String(fname)))))(), (() => {
+        return xanLetOk((st1r(xanVcProvePredsOnSt(reqs, cenv, xanStEvOff(stA), gCall, ("requires of " + al_str(fname)))))(), (() => {
           const st1 = xanStEvRestore(st1r, stA);
           if (al_eq(fname, xanGeCurFn(genv))) {
             return xanLetOk((s3r(
@@ -18026,9 +18022,9 @@ export function xanVcEvalFnCall(fname: unknown, brs: unknown, genv: unknown, exp
               )
             ))(), (() => {
               const s3 = xanStEvRestore(s3r, st1);
-              const ar = xanStApp(s3, ("fn:" + String(fname)), cons(sym("fn"), fname), aids, retK);
+              const ar = xanStApp(s3, ("fn:" + al_str(fname)), cons(sym("fn"), fname), aids, retK);
               const rid = head(ar);
-              return xanLetOk((s4e(xanStEvent(tail(ar), cons(sym("call"), String(fname)), aids)))(), (() => {
+              return xanLetOk((s4e(xanStEvent(tail(ar), cons(sym("call"), al_str(fname)), aids)))(), (() => {
                 const s4 = (al_truthy(inContract) ? s4e : (al_eq(xanUnwrapSingleVal(formalRetK), sym("int")) ? xanStAssumeRange(s4e, rid, xanFxMin(), xanFxMax()) : ((al_truthy(retGuarded) && al_truthy(xanTupleKindP(resK))) ? xanStAssumeTupleLen(s4e, rid, resK) : s4e)));
                 const ihEnv = mapPut(cenv, sym("result"), cons(rid, resK));
                 return xanLetOk((ihr(xanVcAssumePreds((al_truthy(inContract) ? null : ens), ihEnv, [xanStEvOff(s4)], gCall)))(), xanVcEvalFnCall(fname, tail(brs), genv, expK, xanRevAppend(xanVcStsToBrs(xanStEvRestoreList(ihr, s4, null), rid, outK, null), acc)));
@@ -18039,9 +18035,9 @@ export function xanVcEvalFnCall(fname: unknown, brs: unknown, genv: unknown, exp
             const genvIn = xanGeWithInline(gCall, al_wrap((xanGeIdepth(genv) + 1n)), xanGeTctx(gCall));
             return xanLetOk((ir(xanVcEvalProgn(al_at(d, 9n), cenv, st1, genvIn, retK)))(gr(xanVcGuardRetBrs(ir, retK, retGuarded, null))), xanVcEvalFnCall(fname, tail(brs), genv, expK, xanRevAppend(gr, acc)));
           } else {
-            const ar = xanStApp(st1, ("fn:" + String(fname)), cons(sym("fn"), fname), aids, retK);
+            const ar = xanStApp(st1, ("fn:" + al_str(fname)), cons(sym("fn"), fname), aids, retK);
             const rid = head(ar);
-            return xanLetOk((s2e(xanStEvent(tail(ar), cons(sym("call"), String(fname)), aids)))(), (() => {
+            return xanLetOk((s2e(xanStEvent(tail(ar), cons(sym("call"), al_str(fname)), aids)))(), (() => {
               const s2 = (al_truthy(inContract) ? s2e : (al_eq(xanUnwrapSingleVal(formalRetK), sym("int")) ? xanStAssumeRange(s2e, rid, xanFxMin(), xanFxMax()) : ((al_truthy(retGuarded) && al_truthy(xanTupleKindP(resK))) ? xanStAssumeTupleLen(s2e, rid, resK) : s2e)));
               const eEnv = mapPut(cenv, sym("result"), cons(rid, resK));
               return xanLetOk((er(xanVcAssumePreds((al_truthy(inContract) ? null : ens), eEnv, [xanStEvOff(s2)], gCall)))(), xanVcEvalFnCall(fname, tail(brs), genv, expK, xanRevAppend(xanVcStsToBrs(xanStEvRestoreList(er, s2, null), rid, outK, null), acc)));
@@ -18065,7 +18061,7 @@ export function xanVcAllocParamsG(pnames: unknown, pkinds: unknown, pguards: unk
     const pk = head(pkinds);
     const pg = (pairp(pguards) ? head(pguards) : true);
     const nextPgs = (pairp(pguards) ? tail(pguards) : null);
-    const ar = xanStAllocFresh(st, [sym("var"), String(pn), xanStripUtd(pk)]);
+    const ar = xanStAllocFresh(st, [sym("var"), al_str(pn), xanStripUtd(pk)]);
     const vid = head(ar);
     const s1 = ((al_truthy(pg) && al_truthy(boundI64P) && al_eq(pk, sym("int"))) ? xanStAssumeRange(tail(ar), vid, xanFxMin(), xanFxMax()) : ((al_truthy(pg) && al_truthy(xanTupleKindP(pk))) ? xanStAssumeTupleLen(tail(ar), vid, pk) : tail(ar)));
     const bk = ((!al_truthy(pg)) ? xanUtdKind(pk) : ((al_truthy(xanBoolOrOptBoolP(pk)) || al_truthy(xanKindHasAnyP(pk))) ? xanUtdKind(pk) : pk));
@@ -18104,10 +18100,10 @@ export function xanVcCheckValuesRetRanges(aids: unknown, aks: unknown, rks: unkn
     if ((!(al_truthy(xanKindGuardCompatP(ak, rk, null))))) {
       return cons(
         null,
-        ("Return values slot type mismatch in " + nm + ": expected " + String(rk) + ", got " + String(ak))
+        ("Return values slot type mismatch in " + nm + ": expected " + al_str(rk) + ", got " + al_str(ak))
       );
     } else if ((al_truthy(xanKindOptOrUnionHasIntP(rk)) && al_truthy(xanUtdP(ak)))) {
-      return cons(null, ("Unvalidated value cannot be returned as " + String(rk) + " in " + nm));
+      return cons(null, ("Unvalidated value cannot be returned as " + al_str(rk) + " in " + nm));
     } else if (((guardedRetP === null) && al_truthy(xanUtdP(ak)))) {
       return cons(null, ("Unvalidated value cannot be returned in unguarded (values ...) slot in " + nm));
     } else {
@@ -18132,20 +18128,20 @@ export function xanVcCheckEnsuresOnBrs(brs: unknown, retK: unknown, ens: unknown
     const st = al_at(b, 2n);
     const effRet = xanUnwrapSingleVal(retK);
     const guardedRetP = al_bool((!al_truthy(xanValuesKindP(retK))));
-    return xanLetOk((stR(xanVcCheckRetValue(rid, rk, retK, guardedRetP, st, String(nm))))(), (
+    return xanLetOk((stR(xanVcCheckRetValue(rid, rk, retK, guardedRetP, st, al_str(nm))))(), (
       (ens === null)
         ? xanVcCheckEnsuresOnBrs(tail(brs), retK, ens, baseEnv, genv, nm, al_wrap((vcAcc + al_at(stR, 6n))), al_wrap((certAcc + al_at(stR, 7n))))
         : (
           al_truthy(xanMultiValuesKindP(effRet))
             ? cons(
               null,
-              ("Verification error in " + String(nm) + ": ensures is not supported on multi-value (values ...) return")
+              ("Verification error in " + al_str(nm) + ": ensures is not supported on multi-value (values ...) return")
             )
             : (() => {
               const resEnvK = ((al_truthy(xanOptKindP(effRet)) &&
                 (al_eq(rk, sym("null")) || al_truthy(xanNonnullValidatedKindP(rk)))) ? rk : ((al_truthy(xanUnionKindP(effRet)) && (!al_truthy(xanUtdP(rk)))) ? rk : effRet));
               const eenv = mapPut(baseEnv, sym("result"), cons(rid, resEnvK));
-              return xanLetOk((sf(xanVcProvePredsOnSt(ens, eenv, xanStEvOff(stR), genv, ("ensures in " + String(nm)))))(), xanVcCheckEnsuresOnBrs(tail(brs), retK, ens, baseEnv, genv, nm, al_wrap((vcAcc + al_at(sf, 6n))), al_wrap((certAcc + al_at(sf, 7n)))));
+              return xanLetOk((sf(xanVcProvePredsOnSt(ens, eenv, xanStEvOff(stR), genv, ("ensures in " + al_str(nm)))))(), xanVcCheckEnsuresOnBrs(tail(brs), retK, ens, baseEnv, genv, nm, al_wrap((vcAcc + al_at(sf, 6n))), al_wrap((certAcc + al_at(sf, 7n)))));
             })()
         )
     ));
@@ -18189,17 +18185,17 @@ export function xanVcVerifyTypedDefun(d: unknown, sig: unknown, smap: unknown, d
   if ((al_truthy(isRec) && al_truthy(inMut))) {
     return cons(
       null,
-      ("Verification error in " + String(nm) + ": mutually recursive typed function is not supported")
+      ("Verification error in " + al_str(nm) + ": mutually recursive typed function is not supported")
     );
   } else if ((al_truthy(isRec) && (decs === null) && (!al_truthy(xanHasAdtKindP(pkinds))))) {
     return cons(
       null,
-      ("Verification error in " + String(nm) + ": recursive typed function requires (decreases ...) or ADT structural param")
+      ("Verification error in " + al_str(nm) + ": recursive typed function requires (decreases ...) or ADT structural param")
     );
   } else if (al_truthy(member(nm, cCalls))) {
     return cons(
       null,
-      ("Verification error in " + String(nm) + ": function cannot call itself (or mutual cycle) inside requires/ensures/decreases")
+      ("Verification error in " + al_str(nm) + ": function cannot call itself (or mutual cycle) inside requires/ensures/decreases")
     );
   } else {
     const st0 = xanStInit();
@@ -18216,7 +18212,7 @@ export function xanVcVerifyTypedDefun(d: unknown, sig: unknown, smap: unknown, d
       (reqEsts === null)
         ? cons(
           null,
-          ("Verification error in " + String(nm) + ": requires precondition is unsatisfiable (vacuous contract rejected)")
+          ("Verification error in " + al_str(nm) + ": requires precondition is unsatisfiable (vacuous contract rejected)")
         )
         : xanVcVerifyDefunOnReqSts(d, sig, reqEsts, g0, gCt, decs, ens, retK, 0n, 0n)
     ));
@@ -18427,7 +18423,7 @@ export function xanUntypedFxConstOkP(op: unknown, args: unknown): unknown {
 
 /** Recognize any i64-vec-*, i32-vec-*, u8-vec-*, f32-vec-*, or f64-vec-* operator name. */
 export function xanIsTypedVecOpP(hd: unknown): unknown {
-  const s = stringDowncase(String(hd));
+  const s = stringDowncase(al_str(hd));
   return al_or(
     xanStrStartsWithP(s, "i64-vec-"),
     () => al_or(
@@ -18657,7 +18653,7 @@ export function xanUntypedSafetyBinds(bs: unknown, bvars: unknown, outBvars: unk
       if ((al_truthy(ty) &&
         (!(al_eq(want, sym("any")) ||
           (al_truthy(want) && al_truthy(got) && al_truthy(xanKindCompatP(got, want))))))) {
-        return cons(null, ("Cannot verify typed let binding " + String(nm) + " in untyped " + ctx));
+        return cons(null, ("Cannot verify typed let binding " + al_str(nm) + " in untyped " + ctx));
       } else {
         return xanUntypedSafetyBinds(tail(bs), bvars, nbv, env, nenv, seqP, tsigs, vmap, sopmap, fnmap, ctx);
       }
@@ -18675,12 +18671,12 @@ export function xanUntypedSafetyExpr(expr: unknown, bvars: unknown, env: unknown
     } else if (vmap.has(expr)) {
       return cons(
         null,
-        ("Safety error in untyped " + ctx + ": nullary/ADT constructor '" + String(expr) + "' cannot be used bare in expression position")
+        ("Safety error in untyped " + ctx + ": nullary/ADT constructor '" + al_str(expr) + "' cannot be used bare in expression position")
       );
     } else {
       return cons(
         null,
-        ("Safety error in untyped " + ctx + ": unbound or unverified symbol '" + String(expr) + "'")
+        ("Safety error in untyped " + ctx + ": unbound or unverified symbol '" + al_str(expr) + "'")
       );
     }
   } else if ((!pairp(expr))) {
@@ -18701,15 +18697,15 @@ export function xanUntypedSafetyExpr(expr: unknown, bvars: unknown, env: unknown
       const rawVars = head(args);
       const prod = head(tail(args));
       const body = tail(tail(args));
-      return xanLetOk((bv(xanParseBindSpecs(rawVars, (String(hd) + " in " + ctx))))(), (al_truthy(al_at(bv, 2n)) ? cons(
+      return xanLetOk((bv(xanParseBindSpecs(rawVars, (al_str(hd) + " in " + ctx))))(), (al_truthy(al_at(bv, 2n)) ? cons(
         null,
-        ("Safety error in untyped " + ctx + ": typed " + String(hd) + " binders require type annotations on enclosing function")
+        ("Safety error in untyped " + ctx + ": typed " + al_str(hd) + " binders require type annotations on enclosing function")
       ) : ((!(pairp(prod) &&
         al_eq(head(prod), sym("values")) &&
         al_truthy(xanProperListP(prod)) &&
         (xanProperListLen(al_at(bv, 0n)) === xanProperListLen(tail(prod))))) ? cons(
         null,
-        ("Safety error in untyped " + ctx + ": " + String(hd) + " requires (values ...) producer with matching arity")
+        ("Safety error in untyped " + ctx + ": " + al_str(hd) + " requires (values ...) producer with matching arity")
       ) : xanLetOk((pr(xanUntypedSafetyList(tail(prod), bvars, env, tsigs, vmap, sopmap, fnmap, ctx)))(), xanUntypedSafetyList(body, xanModBindSyms(al_at(bv, 0n), bvars), xanDelSyms(al_at(bv, 0n), env), tsigs, vmap, sopmap, fnmap, ctx)))));
     } else if ((al_eq(hd, sym("if")) && ((alen === 2n) || (alen === 3n)))) {
       return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx);
@@ -18742,7 +18738,7 @@ export function xanUntypedSafetyExpr(expr: unknown, bvars: unknown, env: unknown
       } else {
         return cons(
           null,
-          ("Safety error in untyped " + ctx + ": cannot call typed/contracted function '" + String(hd) + "' from untyped function (add type annotations to caller)")
+          ("Safety error in untyped " + ctx + ": cannot call typed/contracted function '" + al_str(hd) + "' from untyped function (add type annotations to caller)")
         );
       }
     } else if (((al_eq(hd, sym("null")) ||
@@ -18795,7 +18791,7 @@ export function xanUntypedSafetyExpr(expr: unknown, bvars: unknown, env: unknown
       } else {
         return cons(
           null,
-          ("Safety error in untyped " + ctx + ": unprovable fixnum bounds/overflow in (" + String(hd) + " ...)")
+          ("Safety error in untyped " + ctx + ": unprovable fixnum bounds/overflow in (" + al_str(hd) + " ...)")
         );
       }
     } else if ((al_eq(hd, sym("+")) ||
@@ -18808,7 +18804,7 @@ export function xanUntypedSafetyExpr(expr: unknown, bvars: unknown, env: unknown
       } else {
         return cons(
           null,
-          ("Safety error in untyped " + ctx + ": unprovable integer operands/divisor in (" + String(hd) + " ...)")
+          ("Safety error in untyped " + ctx + ": unprovable integer operands/divisor in (" + al_str(hd) + " ...)")
         );
       }
     } else if ((al_eq(hd, sym("<")) ||
@@ -18821,7 +18817,7 @@ export function xanUntypedSafetyExpr(expr: unknown, bvars: unknown, env: unknown
       } else {
         return cons(
           null,
-          ("Safety error in untyped " + ctx + ": unprovable integer comparison in (" + String(hd) + " ...)")
+          ("Safety error in untyped " + ctx + ": unprovable integer comparison in (" + al_str(hd) + " ...)")
         );
       }
     } else if ((al_eq(hd, sym("eq")) && (alen === 2n))) {
@@ -18875,7 +18871,7 @@ export function xanUntypedSafetyExpr(expr: unknown, bvars: unknown, env: unknown
         al_truthy(xanUntypedElemConstOkP(vt, nth(1n, args))))) {
         return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx);
       } else {
-        return cons(null, ("Safety error in untyped " + ctx + ": unprovable cap/element domain in " + String(hd)));
+        return cons(null, ("Safety error in untyped " + ctx + ": unprovable cap/element domain in " + al_str(hd)));
       }
     } else if ((al_eq(hd, sym("i64-vec-from-list")) ||
       al_eq(hd, sym("i32-vec-from-list")) ||
@@ -18885,7 +18881,7 @@ export function xanUntypedSafetyExpr(expr: unknown, bvars: unknown, env: unknown
       if ((!(xanUntypedConstVecInfo(expr, env) === null))) {
         return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx);
       } else {
-        return cons(null, ("Safety error in untyped " + ctx + ": unprovable literal list/domain in " + String(hd)));
+        return cons(null, ("Safety error in untyped " + ctx + ": unprovable literal list/domain in " + al_str(hd)));
       }
     } else if ((al_eq(hd, sym("i64-vec-len")) ||
       al_eq(hd, sym("i32-vec-len")) ||
@@ -18929,7 +18925,7 @@ export function xanUntypedSafetyExpr(expr: unknown, bvars: unknown, env: unknown
       if (((!(vi === null)) && al_eq(head(vi), want))) {
         return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx);
       } else {
-        return cons(null, ("Safety error in untyped " + ctx + ": unprovable vector type in " + String(hd)));
+        return cons(null, ("Safety error in untyped " + ctx + ": unprovable vector type in " + al_str(hd)));
       }
     } else if ((al_eq(hd, sym("i64-vec-ref")) ||
       al_eq(hd, sym("i32-vec-ref")) ||
@@ -18965,7 +18961,7 @@ export function xanUntypedSafetyExpr(expr: unknown, bvars: unknown, env: unknown
       if (((!(vi === null)) && al_eq(head(vi), want) && numberp(idx) && (idx >= 0n) && (idx < tail(vi)))) {
         return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx);
       } else {
-        return cons(null, ("Safety error in untyped " + ctx + ": unprovable kind/bounds in " + String(hd)));
+        return cons(null, ("Safety error in untyped " + ctx + ": unprovable kind/bounds in " + al_str(hd)));
       }
     } else if ((al_eq(hd, sym("i64-vec-set")) ||
       al_eq(hd, sym("i32-vec-set")) ||
@@ -19007,7 +19003,7 @@ export function xanUntypedSafetyExpr(expr: unknown, bvars: unknown, env: unknown
         al_truthy(xanUntypedElemConstOkP(want, val)))) {
         return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx);
       } else {
-        return cons(null, ("Safety error in untyped " + ctx + ": unprovable kind/bounds/domain in " + String(hd)));
+        return cons(null, ("Safety error in untyped " + ctx + ": unprovable kind/bounds/domain in " + al_str(hd)));
       }
     } else if ((al_eq(hd, sym("i32-vec-add")) ||
       al_eq(hd, sym("f32-vec-add")) ||
@@ -19042,7 +19038,7 @@ export function xanUntypedSafetyExpr(expr: unknown, bvars: unknown, env: unknown
         (tail(v1) === tail(v2)))) {
         return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx);
       } else {
-        return cons(null, ("Safety error in untyped " + ctx + ": unprovable kind/equal lengths in " + String(hd)));
+        return cons(null, ("Safety error in untyped " + ctx + ": unprovable kind/equal lengths in " + al_str(hd)));
       }
     } else if ((al_eq(hd, sym("f32-vec-scale")) || al_eq(hd, sym("f64-vec-scale")))) {
       const want = (al_eq(hd, sym("f32-vec-scale")) ? sym("f32vec") : sym("f64vec"));
@@ -19051,7 +19047,7 @@ export function xanUntypedSafetyExpr(expr: unknown, bvars: unknown, env: unknown
       if (((!(vi === null)) && al_eq(head(vi), want) && al_truthy(xanUntypedF64LitP(k)))) {
         return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx);
       } else {
-        return cons(null, ("Safety error in untyped " + ctx + ": unprovable kind/float scalar in " + String(hd)));
+        return cons(null, ("Safety error in untyped " + ctx + ": unprovable kind/float scalar in " + al_str(hd)));
       }
     } else if (al_eq(hd, sym("u8-vec-find"))) {
       const vi = ((alen === 3n) ? xanUntypedConstVecInfo(nth(0n, args), env) : null);
@@ -19070,24 +19066,24 @@ export function xanUntypedSafetyExpr(expr: unknown, bvars: unknown, env: unknown
         return cons(null, ("Safety error in untyped " + ctx + ": unprovable kind/bounds in u8-vec-find"));
       }
     } else if (al_truthy(xanIsTypedVecOpP(hd))) {
-      return cons(null, ("Safety error in untyped " + ctx + ": unverified typed vector op " + String(hd)));
+      return cons(null, ("Safety error in untyped " + ctx + ": unverified typed vector op " + al_str(hd)));
     } else if ((fnmap.has(hd) && (!tsigs.has(hd)) && (!sopmap.has(hd)) && (!vmap.has(hd)))) {
       const fd = fnmap.get(hd);
       const wantN = xanProperListLen(al_at(fd, 1n));
       if (al_truthy(al_at(fd, 12n))) {
         return cons(
           null,
-          ("Safety error in untyped " + ctx + ": cannot call variadic &rest function " + String(hd))
+          ("Safety error in untyped " + ctx + ": cannot call variadic &rest function " + al_str(hd))
         );
       } else if ((!(alen === wantN))) {
-        return cons(null, ("Safety error in untyped " + ctx + ": arity mismatch calling " + String(hd)));
+        return cons(null, ("Safety error in untyped " + ctx + ": arity mismatch calling " + al_str(hd)));
       } else {
         return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx);
       }
     } else {
       return cons(
         null,
-        ("Safety error in untyped " + ctx + ": unverified or potentially trapping op (" + String(hd) + " ...) requires type annotations")
+        ("Safety error in untyped " + ctx + ": unverified or potentially trapping op (" + al_str(hd) + " ...) requires type annotations")
       );
     }
   }
@@ -19146,7 +19142,7 @@ export function xanVcVerifyLaw(lawForm: unknown, smap: unknown, dmap: unknown, v
     const env0 = al_at(pv, 1n);
     const tctx = [tmap, normAmap, null, new Map(), new Map()];
     const g0 = [smap, dmap, vmap, fnmap, tsigs, cg, null, al_at(pv, 2n), null, null, 0n, sopmap, tctx];
-    return xanLetOk((sf(xanVcProvePred([sym("equal"), lhs, rhs], env0, xanStEvOff(st1), g0, ("law " + String(lnm)))))(), cons(true, cons(al_at(sf, 6n), al_at(sf, 7n))));
+    return xanLetOk((sf(xanVcProvePred([sym("equal"), lhs, rhs], env0, xanStEvOff(st1), g0, ("law " + al_str(lnm)))))(), cons(true, cons(al_at(sf, 6n), al_at(sf, 7n))));
   }
 }
 
@@ -19223,13 +19219,13 @@ export function xanTryBuildTsigCore(d: unknown, smap: unknown, dmap: unknown, re
   } else if (al_truthy(al_at(d, 12n))) {
     return cons(
       null,
-      ("Verification error in " + String(nm) + ": variadic &rest function is not modeled in pure verification (fails closed)")
+      ("Verification error in " + al_str(nm) + ": variadic &rest function is not modeled in pure verification (fails closed)")
     );
   } else if ((((!(retTy === null)) && al_truthy(xanTypeMentionsFutureP(retTy, smap, dmap, new Map()))) ||
     al_truthy(xanTypeListMentionsFutureP(ptypes, smap, dmap, new Map())))) {
     return cons(
       null,
-      ("Verification error in " + String(nm) + ": future / (future T) is impure concurrency and fails closed in pure verification")
+      ("Verification error in " + al_str(nm) + ": future / (future T) is impure concurrency and fails closed in pure verification")
     );
   } else {
     const tpBind = ((fnTps === null) ? null : xanBindFnTparams(fnTps, new Map()));
@@ -19238,7 +19234,7 @@ export function xanTryBuildTsigCore(d: unknown, smap: unknown, dmap: unknown, re
     if (((retK === null) || (head(pkr) === null))) {
       return cons(
         null,
-        ("Verification error in " + String(nm) + ": cannot verify contract or partially-typed/unmodeled signature")
+        ("Verification error in " + al_str(nm) + ": cannot verify contract or partially-typed/unmodeled signature")
       );
     } else {
       const kind = recursion.get(nm);
@@ -19288,7 +19284,7 @@ export function xanAuditAllDefuns(defuns: unknown, allowed: unknown, effects: un
     const d = head(defuns);
     const nm = al_at(d, 0n);
     const capMode = al_at(d, 4n);
-    const name = String(nm);
+    const name = al_str(nm);
     const tctx = [tmap, normAmap, xanModBindSyms(al_at(d, 10n), new Map()), xanModBindSyms(al_at(d, 11n), new Map())];
     if (al_eq(capMode, sym("effect"))) {
       return xanLetOk((_er(xanAuditEffExprList(al_at(d, 9n), xanModBindSyms(al_at(d, 1n), new Map()), tctx, name)))(), xanAuditAllDefuns(tail(defuns), allowed, effects, dmap, smap, vmap, tmap, normAmap));
@@ -19337,7 +19333,7 @@ export function xanAuditAllLaws(laws: unknown, allowed: unknown, effects: unknow
   } else {
     const f = head(laws);
     const name = nth(1n, f);
-    const lnm = String(name);
+    const lnm = al_str(name);
     const bnd = xanModBindSyms(nth(2n, f), new Map());
     const tctx = [tmap, normAmap, new Map(), new Map()];
     if (seen.has(name)) {
@@ -19373,11 +19369,11 @@ export function xanVerifyAllDefuns(defuns: unknown, smap: unknown, dmap: unknown
       if ((al_truthy(directSelf) || al_eq(kind, sym("self")) || al_eq(kind, sym("mutual")))) {
         return cons(
           null,
-          ("Verification error in " + String(nm) + ": recursive untyped pure function is not supported (add type annotations and decreases/ADT measure)")
+          ("Verification error in " + al_str(nm) + ": recursive untyped pure function is not supported (add type annotations and decreases/ADT measure)")
         );
       } else {
         const bvars = xanModBindSyms(al_at(d, 1n), new Map());
-        return xanLetOk((sr(xanUntypedSafetyList(al_at(d, 9n), bvars, new Map(), tsigs, vmap, sopmap, fnmap, String(nm))))(), xanVerifyAllDefuns(tail(defuns), smap, dmap, vmap, fnmap, tsigs, cg, sopmap, next, tmap, normAmap, specs, vcs, certs));
+        return xanLetOk((sr(xanUntypedSafetyList(al_at(d, 9n), bvars, new Map(), tsigs, vmap, sopmap, fnmap, al_str(nm))))(), xanVerifyAllDefuns(tail(defuns), smap, dmap, vmap, fnmap, tsigs, cg, sopmap, next, tmap, normAmap, specs, vcs, certs));
       }
     }
   }
@@ -19442,7 +19438,7 @@ export function xanMnormClauses(cls: unknown, racc: unknown): unknown {
   } else if ((pairp(head(cls)) &&
     symbolp(head(head(cls))) &&
     (!(head(head(cls)) === null)) &&
-    al_equal(stringDowncase(String(head(head(cls)))), "else"))) {
+    al_equal(stringDowncase(al_str(head(head(cls)))), "else"))) {
     return xanMnormClauses(tail(cls), cons(cons(sym("_"), tail(head(cls))), racc));
   } else {
     return xanMnormClauses(tail(cls), cons(head(cls), racc));
@@ -19523,7 +19519,7 @@ function xanMnormNeededP(e: unknown, pending: readonly unknown[]): boolean {
 
 /** Canonical lowercase spelling of a trait, type, method, or binder symbol, used as the key of every T9C table. */
 export function xanT9cLc(x: unknown): unknown {
-  return stringDowncase(String(x));
+  return stringDowncase(al_str(x));
 }
 
 /** Only the scalars this verifier models exactly may carry a trait impl, so no obligation is discharged vacuously. */
@@ -19562,7 +19558,7 @@ export function xanT9cInstSfx(tys: unknown, acc: unknown): unknown {
 
 /** Mangled name of one monomorphic instance of a constrained generic, for example max-of__xat_i64. */
 export function xanT9cInstName(f: unknown, tys: unknown): unknown {
-  return stringToSymbol((String(f) + "__xat" + xanT9cInstSfx(tys, "")));
+  return stringToSymbol((al_str(f) + "__xat" + xanT9cInstSfx(tys, "")));
 }
 
 /** Impl table key pairing a trait with the concrete type it is implemented for. */
@@ -19690,7 +19686,7 @@ export function xanT9cScanReserved(stk: unknown): unknown {
     } else if (vecp(e)) {
       return xanT9cScanReserved(xanT9cPushVec(e, al_wrap((al_len(e) - 1n)), tail(stk)));
     } else if ((symbolp(e) && (!(e === null)) && al_truthy(xanStrContainsP(xanT9cLc(e), "__xat_")))) {
-      return String(e);
+      return al_str(e);
     } else {
       return xanT9cScanReserved(tail(stk));
     }
@@ -19948,27 +19944,27 @@ export function xanT9cParseContracts(tail_2: unknown, acc: unknown, ctx: unknown
 
 /** Validate one bodyless trait method spec and return its (vec name params ret contracts) record. */
 export function xanT9cParseMethod(spec: unknown, tvlc: unknown, tname: unknown): unknown {
-  const ctx = ("trait method in trait " + String(tname));
+  const ctx = ("trait method in trait " + al_str(tname));
   if ((!(pairp(spec) && al_truthy(xanProperListP(spec)) && (xanProperListLen(spec) >= 4n)))) {
     return xanErrCat("Malformed ", ctx);
   } else if ((!(symbolp(head(spec)) &&
     (!(head(spec) === null)) &&
     (!(al_eq(head(spec), true))) &&
     (!al_truthy(xanSymBangP(head(spec)))) &&
-    (!al_truthy(xanHasSlashP(String(head(spec)))))))) {
+    (!al_truthy(xanHasSlashP(al_str(head(spec)))))))) {
     return xanErrCat("Invalid method name in ", ctx);
   } else if (al_truthy(xanT9cReservedNameP(head(spec)))) {
-    return xanErrCat("A trait method may not redefine a builtin or special name: ", String(head(spec)));
+    return xanErrCat("A trait method may not redefine a builtin or special name: ", al_str(head(spec)));
   } else if ((!(al_truthy(xanProperListP(nth(1n, spec)))))) {
-    return xanErrCat("Malformed parameter list in ", (ctx + (": " + String(head(spec)))));
+    return xanErrCat("Malformed parameter list in ", (ctx + (": " + al_str(head(spec)))));
   } else if ((nth(1n, spec) === null)) {
-    return xanErrCat("A trait method needs a receiver parameter in ", (ctx + (": " + String(head(spec)))));
+    return xanErrCat("A trait method needs a receiver parameter in ", (ctx + (": " + al_str(head(spec)))));
   } else if ((!(al_truthy(xanArrowSymP(nth(2n, spec)))))) {
-    return xanErrCat("Missing -> return type in ", (ctx + (": " + String(head(spec)))));
+    return xanErrCat("Missing -> return type in ", (ctx + (": " + al_str(head(spec)))));
   } else if ((!(al_truthy(xanT9cMtypeOkP(nth(3n, spec), tvlc))))) {
-    return xanErrCat("Unmodelled trait method return type in ", (ctx + (": " + String(head(spec)))));
+    return xanErrCat("Unmodelled trait method return type in ", (ctx + (": " + al_str(head(spec)))));
   } else {
-    const mctx = (ctx + (": " + String(head(spec))));
+    const mctx = (ctx + (": " + al_str(head(spec))));
     return xanLetOk((pv(xanT9cParseMparams(nth(1n, spec), tvlc, new Map(), null, mctx)))(cs(xanT9cParseContracts(tail(tail(tail(tail(spec)))), null, mctx))), (
       (!(al_equal(xanT9cLc(nth(1n, head(pv))), tvlc)))
         ? xanErrCat("A trait method must take the trait type as its first parameter in ", mctx)
@@ -19984,7 +19980,7 @@ export function xanT9cParseMethods(ms: unknown, tvlc: unknown, tname: unknown, s
   } else {
     return xanLetOk((m(xanT9cParseMethod(head(ms), tvlc, tname)))(), (
       seen.has(xanT9cLc(al_at(m, 0n)))
-        ? xanErrCat("Duplicate trait method ", (String(al_at(m, 0n)) + (" in trait " + String(tname))))
+        ? xanErrCat("Duplicate trait method ", (al_str(al_at(m, 0n)) + (" in trait " + al_str(tname))))
         : xanT9cParseMethods(tail(ms), tvlc, tname, mapPut(seen, xanT9cLc(al_at(m, 0n)), true), cons(m, acc))
     ));
   }
@@ -20017,19 +20013,19 @@ export function xanT9cAddTrait(f: unknown, traits: unknown, mmap: unknown): unkn
   } else if (((head(hdr) === null) ||
     al_eq(head(hdr), true) ||
     al_truthy(xanSymBangP(head(hdr))) ||
-    al_truthy(xanHasSlashP(String(head(hdr)))) ||
+    al_truthy(xanHasSlashP(al_str(head(hdr)))) ||
     al_truthy(xanBuiltinTypeNameP(xanT9cLc(head(hdr)))))) {
-    return xanErrCat("Invalid trait name: ", String(head(hdr)));
+    return xanErrCat("Invalid trait name: ", al_str(head(hdr)));
   } else if (((nth(1n, hdr) === null) ||
     al_eq(nth(1n, hdr), true) ||
     al_truthy(xanSymBangP(nth(1n, hdr))) ||
-    al_truthy(xanHasSlashP(String(nth(1n, hdr)))) ||
+    al_truthy(xanHasSlashP(al_str(nth(1n, hdr)))) ||
     al_truthy(xanBuiltinTypeNameP(xanT9cLc(nth(1n, hdr)))))) {
-    return xanErrCat("Invalid trait type parameter in trait ", String(head(hdr)));
+    return xanErrCat("Invalid trait type parameter in trait ", al_str(head(hdr)));
   } else if (traits.has(xanT9cLc(head(hdr)))) {
-    return xanErrCat("Duplicate trait declaration: ", String(head(hdr)));
+    return xanErrCat("Duplicate trait declaration: ", al_str(head(hdr)));
   } else if ((ms === null)) {
-    return xanErrCat("Trait declares no methods: ", String(head(hdr)));
+    return xanErrCat("Trait declares no methods: ", al_str(head(hdr)));
   } else {
     return xanLetOk((mr(xanT9cParseMethods(ms, xanT9cLc(nth(1n, hdr)), head(hdr), new Map(), null)))(nm(xanT9cRegMethods(mr, xanT9cLc(head(hdr)), mmap))), cons(true, cons(mapPut(traits, xanT9cLc(head(hdr)), [head(hdr), nth(1n, hdr), mr]), nm)));
   }
@@ -20087,7 +20083,7 @@ export function xanT9cSplitImplTail(tail_2: unknown, acc: unknown, ctx: unknown)
 
 /** Validate one impl member against its trait method spec and return its lowered record. */
 export function xanT9cParseImplDef(d: unknown, trec: unknown, trlc: unknown, tylc: unknown, tname: unknown): unknown {
-  const ctx = ("impl (" + (String(tname) + (" " + (tylc + ")"))));
+  const ctx = ("impl (" + (al_str(tname) + (" " + (tylc + ")"))));
   if ((!(pairp(d) &&
     al_truthy(xanProperListP(d)) &&
     (xanProperListLen(d) >= 6n) &&
@@ -20097,10 +20093,10 @@ export function xanT9cParseImplDef(d: unknown, trec: unknown, trlc: unknown, tyl
   } else if ((!(symbolp(head(tail(d))) && (!(head(tail(d)) === null)) && (!(al_eq(head(tail(d)), true)))))) {
     return xanErrCat("An impl method may not carry type parameters in ", ctx);
   } else if ((xanT9cFindMethod(al_at(trec, 2n), xanT9cLc(head(tail(d)))) === null)) {
-    return xanErrCat("Unknown trait method in ", (ctx + (": " + String(head(tail(d))))));
+    return xanErrCat("Unknown trait method in ", (ctx + (": " + al_str(head(tail(d))))));
   } else {
     const mrec = xanT9cFindMethod(al_at(trec, 2n), xanT9cLc(head(tail(d))));
-    const mctx = (ctx + (": " + String(head(tail(d)))));
+    const mctx = (ctx + (": " + al_str(head(tail(d)))));
     const ps = nth(2n, d);
     const tvlc = xanT9cLc(al_at(trec, 1n));
     if ((!al_truthy(xanProperListP(ps)))) {
@@ -20170,13 +20166,13 @@ export function xanT9cAddImpl(f: unknown, traits: unknown, implset: unknown, imp
     symbolp(head(hdr))))) {
     return cons(null, "Invalid impl header: expected (impl (Trait Type) def ...)");
   } else if ((!traits.has(xanT9cLc(head(hdr))))) {
-    return xanErrCat("Impl for undeclared trait: ", String(head(hdr)));
+    return xanErrCat("Impl for undeclared trait: ", al_str(head(hdr)));
   } else if ((!(al_truthy(xanT9cModeledTypeP(nth(1n, hdr)))))) {
-    return xanErrCat("Unmodelled trait type in impl of ", String(head(hdr)));
+    return xanErrCat("Unmodelled trait type in impl of ", al_str(head(hdr)));
   } else if (implset.has(xanT9cImplKey(xanT9cLc(head(hdr)), xanT9cLc(nth(1n, hdr))))) {
     return xanErrCat("Duplicate impl: ", xanT9cImplKey(xanT9cLc(head(hdr)), xanT9cLc(nth(1n, hdr))));
   } else if ((ds === null)) {
-    return xanErrCat("Impl block declares no methods: ", String(head(hdr)));
+    return xanErrCat("Impl block declares no methods: ", al_str(head(hdr)));
   } else {
     const trlc = xanT9cLc(head(hdr));
     const tylc = xanT9cLc(nth(1n, hdr));
@@ -20212,9 +20208,9 @@ export function xanT9cParseTraitBounds(ts: unknown, traits: unknown, seen: unkno
     if ((!(symbolp(tr) && (!(tr === null)) && (!(al_eq(tr, true)))))) {
       return xanErrCat("Malformed trait constraint in ", ctx);
     } else if ((!traits.has(xanT9cLc(tr)))) {
-      return xanErrCat("Undeclared trait constraint in ", (ctx + (": " + String(tr))));
+      return xanErrCat("Undeclared trait constraint in ", (ctx + (": " + al_str(tr))));
     } else if (seen.has(xanT9cLc(tr))) {
-      return xanErrCat("Duplicate trait constraint in ", (ctx + (": " + String(tr))));
+      return xanErrCat("Duplicate trait constraint in ", (ctx + (": " + al_str(tr))));
     } else {
       const tlc = xanT9cLc(tr);
       return xanT9cParseTraitBounds(tail(ts), traits, mapPut(seen, tlc, true), ctx, cons(tlc, acc));
@@ -20228,7 +20224,7 @@ export function xanT9cParseGhdr(ps: unknown, traits: unknown, gname: unknown, se
     return cons(true, [reverse(tvs), reverse(trs), reverse(eps)]);
   } else {
     const p = head(ps);
-    const ctx = ("constrained generic " + String(gname));
+    const ctx = ("constrained generic " + al_str(gname));
     if ((symbolp(p) && al_truthy(xanSymBangP(p)))) {
       if ((!al_truthy(xanEffVarP(p)))) {
         return xanErrCat("Invalid effect parameter in ", ctx);
@@ -20244,7 +20240,7 @@ export function xanT9cParseGhdr(ps: unknown, traits: unknown, gname: unknown, se
     } else if (((head(p) === null) ||
       al_eq(head(p), true) ||
       al_truthy(xanSymBangP(head(p))) ||
-      al_truthy(xanHasSlashP(String(head(p)))) ||
+      al_truthy(xanHasSlashP(al_str(head(p)))) ||
       al_truthy(xanBuiltinTypeNameP(xanT9cLc(head(p)))))) {
       return xanErrCat("Invalid constrained type parameter in ", ctx);
     } else if (seen.has(xanT9cLc(head(p)))) {
@@ -20260,14 +20256,14 @@ export function xanT9cParseGeneric(f: unknown, traits: unknown): unknown {
   const hdr = head(tail(f));
   const gname = xanT9cHdrName(hdr);
   const ps = nth(2n, f);
-  if (((gname === null) || al_eq(gname, true) || al_truthy(xanHasSlashP(String(gname))))) {
+  if (((gname === null) || al_eq(gname, true) || al_truthy(xanHasSlashP(al_str(gname))))) {
     return cons(null, "Invalid constrained generic function name");
   } else if (al_truthy(xanT9cReservedNameP(gname))) {
-    return xanErrCat("A constrained generic may not redefine a builtin or special name: ", String(gname));
+    return xanErrCat("A constrained generic may not redefine a builtin or special name: ", al_str(gname));
   } else if ((!al_truthy(xanProperListP(ps)))) {
-    return xanErrCat("Malformed parameter list in constrained generic ", String(gname));
+    return xanErrCat("Malformed parameter list in constrained generic ", al_str(gname));
   } else if (al_truthy(xanT9cRestParamP(ps))) {
-    return xanErrCat("&rest is not supported in constrained generic ", String(gname));
+    return xanErrCat("&rest is not supported in constrained generic ", al_str(gname));
   } else {
     return xanLetOk((hv(xanT9cParseGhdr(tail(hdr), traits, gname, new Map(), null, null, null)))(), cons(true, [head(f), gname, al_at(hv, 0n), al_at(hv, 1n), al_at(hv, 2n), ps, tail(tail(tail(f)))]));
   }
@@ -20463,7 +20459,7 @@ export function xanT9cCollectLoop(forms: unknown, traits: unknown, mmap: unknown
       al_truthy(xanT9cConstrainedHdrP(head(tail(f)))))) {
       return xanLetOk((g(xanT9cParseGeneric(f, traits)))(), (
         gmap.has(xanT9cLc(al_at(g, 1n)))
-          ? xanErrCat("Duplicate constrained generic: ", String(al_at(g, 1n)))
+          ? xanErrCat("Duplicate constrained generic: ", al_str(al_at(g, 1n)))
           : xanT9cCollectLoop(tail(forms), traits, mmap, implset, implmeth, impltypes, mapPut(gmap, xanT9cLc(al_at(g, 1n)), g), defret)
       ));
     } else if ((al_truthy(xanDefHeadP(head(f))) &&
@@ -20548,7 +20544,7 @@ export function xanT9cCheckConstraints(trs: unknown, impltypes: unknown, gname: 
   if ((trs === null)) {
     return cons(true, null);
   } else if ((xanT9cIntersectTypes(head(trs), impltypes) === null)) {
-    return xanErrCat("Missing impl for trait constraint ", (head(head(trs)) + (" of " + String(gname))));
+    return xanErrCat("Missing impl for trait constraint ", (head(head(trs)) + (" of " + al_str(gname))));
   } else {
     return xanT9cCheckConstraints(tail(trs), impltypes, gname);
   }
@@ -20952,9 +20948,9 @@ export function xanT9cOrderSol(tvs: unknown, trs: unknown, bm: unknown, gt: unkn
 /** Solve a constrained generic's type variables from the inferred argument types at one call site. */
 export function xanT9cSolve(g: unknown, args: unknown, env: unknown, gt: unknown): unknown {
   if ((!(xanProperListLen(args) === xanProperListLen(al_at(g, 5n))))) {
-    return xanErrCat("Arity mismatch calling constrained generic ", String(al_at(g, 1n)));
+    return xanErrCat("Arity mismatch calling constrained generic ", al_str(al_at(g, 1n)));
   } else {
-    return xanLetOk((bm(xanT9cSolveLoop(al_at(g, 5n), args, env, gt, al_at(g, 2n), new Map(), String(al_at(g, 1n)))))(), xanT9cOrderSol(al_at(g, 2n), al_at(g, 3n), bm, gt, String(al_at(g, 1n)), null));
+    return xanLetOk((bm(xanT9cSolveLoop(al_at(g, 5n), args, env, gt, al_at(g, 2n), new Map(), al_str(al_at(g, 1n)))))(), xanT9cOrderSol(al_at(g, 2n), al_at(g, 3n), bm, gt, al_str(al_at(g, 1n)), null));
   }
 }
 
@@ -21027,9 +21023,9 @@ export function xanT9cCheckShadow(names: unknown, gt: unknown, ctx: unknown): un
   } else if ((!symbolp(head(names)))) {
     return xanT9cCheckShadow(tail(names), gt, ctx);
   } else if (xanT9cGtMmap(gt).has(xanT9cLc(head(names)))) {
-    return xanErrCat("A binder may not shadow trait method ", (String(head(names)) + (" in " + ctx)));
+    return xanErrCat("A binder may not shadow trait method ", (al_str(head(names)) + (" in " + ctx)));
   } else if (xanT9cGtGmap(gt).has(xanT9cLc(head(names)))) {
-    return xanErrCat("A binder may not shadow constrained generic ", (String(head(names)) + (" in " + ctx)));
+    return xanErrCat("A binder may not shadow constrained generic ", (al_str(head(names)) + (" in " + ctx)));
   } else {
     return xanT9cCheckShadow(tail(names), gt, ctx);
   }
@@ -21065,9 +21061,9 @@ export function xanT9cRwAtom(e: unknown, env: unknown, gt: unknown, ctx: unknown
   } else if (env.has(xanT9cLc(e))) {
     return cons(true, e);
   } else if (xanT9cGtMmap(gt).has(xanT9cLc(e))) {
-    return xanErrCat("Trait method used as a value: ", (String(e) + (" in " + ctx)));
+    return xanErrCat("Trait method used as a value: ", (al_str(e) + (" in " + ctx)));
   } else if (xanT9cGtGmap(gt).has(xanT9cLc(e))) {
-    return xanErrCat("Constrained generic used as a value: ", (String(e) + (" in " + ctx)));
+    return xanErrCat("Constrained generic used as a value: ", (al_str(e) + (" in " + ctx)));
   } else {
     return cons(true, e);
   }
@@ -21309,7 +21305,7 @@ export function xanT9cCheckGenArgs(ps: unknown, args: unknown, g: unknown, tvenv
       const gCmap = xanT9cCmap(al_at(g, 2n), al_at(g, 3n), new Map());
       const reqTrs = al_map_get_or(gCmap, xanT9cLc(pty), null);
       if ((!(al_truthy(xanT9cTvsHaveAllP(argTvs, reqTrs, cmap))))) {
-        return xanErrCat("Unconstrained call to constrained generic ", (String(al_at(g, 1n)) + (" in " + ctx)));
+        return xanErrCat("Unconstrained call to constrained generic ", (al_str(al_at(g, 1n)) + (" in " + ctx)));
       } else {
         return xanT9cCheckGenArgs(tail(ps), tail(args), g, tvenv, cmap, gt, ctx);
       }
@@ -21347,7 +21343,7 @@ export function xanT9cRwBinds(bs: unknown, cmap: unknown, gt: unknown, ctx: unkn
         if ((!symbolp(nm))) {
           return cons(null, ("Malformed let binder in " + ctx));
         } else if ((xanT9cGtMmap(gt).has(xanT9cLc(nm)) || xanT9cGtGmap(gt).has(xanT9cLc(nm)))) {
-          return xanErrCat("A let binder may not shadow a trait method or constrained generic: ", String(nm));
+          return xanErrCat("A let binder may not shadow a trait method or constrained generic: ", al_str(nm));
         } else {
           return xanT9cRwBinds(tail(bs), cmap, gt, ctx, seq, ienv, itv, (
             al_truthy(xanT9cModeledTypeP(ty))
@@ -21433,15 +21429,15 @@ export function xanT9cRwTraitCall(e: unknown, env: unknown, tvenv: unknown, cmap
   const mrec = xanT9cFindMethod(al_at(trec, 2n), mlc);
   const args = tail(e);
   if ((!(xanProperListLen(args) === xanProperListLen(al_at(mrec, 1n))))) {
-    return xanErrCat("Trait method call arity mismatch for ", (String(m) + (" in " + ctx)));
+    return xanErrCat("Trait method call arity mismatch for ", (al_str(m) + (" in " + ctx)));
   } else if ((!(al_truthy(xanT9cTvsHaveTraitP(xanT9cTvsOf(head(args), tvenv, gt), trlc, cmap))))) {
-    return xanErrCat("Unconstrained trait method call: ", (String(m) + (" in " + ctx)));
+    return xanErrCat("Unconstrained trait method call: ", (al_str(m) + (" in " + ctx)));
   } else {
     const rty = xanT9cTypeof(head(args), env, gt);
     if ((rty === null)) {
-      return xanErrCat("Unconstrained trait method call (receiver type unknown): ", (String(m) + (" in " + ctx)));
+      return xanErrCat("Unconstrained trait method call (receiver type unknown): ", (al_str(m) + (" in " + ctx)));
     } else if ((!(xanT9cGtImplset(gt).has(xanT9cImplKey(trlc, xanT9cLc(rty)))))) {
-      return xanErrCat("Missing impl for trait method call ", (String(m) + (" at type " + xanT9cLc(rty))));
+      return xanErrCat("Missing impl for trait method call ", (al_str(m) + (" at type " + xanT9cLc(rty))));
     } else {
       return xanLetOk((as(xanT9cRwItems(args, env, tvenv, cmap, gt, ctx, null)))(), cons(true, cons(xanT9cImplName(trlc, xanT9cLc(rty), mlc), as)));
     }
@@ -21569,7 +21565,7 @@ export function xanT9cEmitImpl(ms: unknown, trlc: unknown, tylc: unknown, implme
     const r = implmeth.get(xanT9cMethKey(trlc, tylc, xanT9cLc(al_at(head(ms), 0n))));
     const nm = al_at(r, 5n);
     const env = xanT9cParamEnv(al_at(r, 1n), new Map());
-    const ctx = ("impl method " + String(nm));
+    const ctx = ("impl method " + al_str(nm));
     return xanLetOk((_s(xanT9cCheckShadow(xanT9cParamNames(al_at(r, 1n), null), gt, ctx)))(
       cs(xanT9cRwDefBody(al_at(r, 3n), env, new Map(), new Map(), gt, ctx, al_at(r, 2n), null, null)),
       bd(xanT9cRwItems(al_at(r, 4n), env, new Map(), new Map(), gt, ctx, null))
@@ -21597,7 +21593,7 @@ export function xanT9cEmitInst(g: unknown, tys: unknown, gt: unknown): unknown {
       ? [xanT9cLc(gret)]
       : null
   );
-  const ctx = ("constrained generic instance " + String(nm));
+  const ctx = ("constrained generic instance " + al_str(nm));
   return xanLetOk((_s(xanT9cCheckShadow(xanT9cParamNames(ps0, null), gt, ctx)))(
     ps(xanT9cRwParams(ps0, env, tvenv, cmap, gt, ctx, null)),
     tl(xanT9cRwTail(xanT9cSubstTail(al_at(g, 6n), tymap, al_at(g, 2n)), env, tvenv, cmap, gt, ctx, retTvs))
@@ -21618,7 +21614,7 @@ export function xanT9cEmitInsts(g: unknown, tuples: unknown, gt: unknown, acc: u
 
 /** Rewrite an ordinary def in place so its parameter refinements, contracts, and body call lowered targets. */
 export function xanT9cEmitDef(f: unknown, gt: unknown): unknown {
-  const ctx = ("function " + String(xanT9cHdrName(head(tail(f)))));
+  const ctx = ("function " + al_str(xanT9cHdrName(head(tail(f)))));
   const env = xanT9cParamEnv(nth(2n, f), new Map());
   return xanLetOk((_s(xanT9cCheckShadow(xanT9cParamNames(nth(2n, f), null), gt, ctx)))(
     ps(xanT9cRwParams(nth(2n, f), env, new Map(), new Map(), gt, ctx, null)),
@@ -21894,7 +21890,7 @@ export function xanVcProveValEqList(st: unknown, ids1: unknown, ks1: unknown, id
   if (((ids1 === null) && (ids2 === null))) {
     return cons(true, st);
   } else if (((ids1 === null) || (ids2 === null) || (ks1 === null) || (ks2 === null))) {
-    return cons(null, ("Equivalence failed in " + String(nm) + ": compound value arity mismatch"));
+    return cons(null, ("Equivalence failed in " + al_str(nm) + ": compound value arity mismatch"));
   } else {
     return xanLetOk((s1(xanVcProveValEq(st, head(ids1), head(ks1), head(ids2), head(ks2), gEq, smap, dmap, nm, null, lamDepth)))(), xanVcProveValEqList(s1, tail(ids1), tail(ks1), tail(ids2), tail(ks2), gEq, smap, dmap, nm, lamDepth));
   }
@@ -21905,7 +21901,7 @@ export function xanVcProveValEq(st: unknown, id1: unknown, k1: unknown, id2: unk
   const sk1 = xanUnwrapSingleVal(xanStripUtd(k1));
   const sk2 = xanUnwrapSingleVal(xanStripUtd(k2));
   if ((al_eq(sk1, sym("int")) && al_eq(sk2, sym("int")))) {
-    const eqr = xanVcProveIntEq(st, id1, id2, ("opt equivalence in " + String(nm)));
+    const eqr = xanVcProveIntEq(st, id1, id2, ("opt equivalence in " + al_str(nm)));
     if (al_truthy(head(eqr))) {
       return eqr;
     } else if (al_truthy(polyOk)) {
@@ -21935,11 +21931,11 @@ export function xanVcProveValEq(st: unknown, id1: unknown, k1: unknown, id2: unk
       } else {
         return cons(
           null,
-          ("Equivalence failed in " + String(nm) + ": could not prove optimized value equals original")
+          ("Equivalence failed in " + al_str(nm) + ": could not prove optimized value equals original")
         );
       }
     } else {
-      return cons(null, ("Equivalence failed in " + String(nm) + ": unmodeled float/opaque equivalence"));
+      return cons(null, ("Equivalence failed in " + al_str(nm) + ": unmodeled float/opaque equivalence"));
     }
   } else if ((pairp(sk1) &&
     al_eq(head(sk1), sym("fn")) &&
@@ -21952,7 +21948,7 @@ export function xanVcProveValEq(st: unknown, id1: unknown, k1: unknown, id2: unk
       (al_len(d1) >= 4n) &&
       al_eq(al_at(d2, 0n), sym("var")) &&
       (al_len(d2) >= 4n)))) {
-      return cons(null, ("Equivalence failed in " + String(nm) + ": unmodeled opaque function equivalence"));
+      return cons(null, ("Equivalence failed in " + al_str(nm) + ": unmodeled opaque function equivalence"));
     } else {
       const l1 = al_at(d1, 3n);
       const l2 = al_at(d2, 3n);
@@ -21975,7 +21971,7 @@ export function xanVcProveValEq(st: unknown, id1: unknown, k1: unknown, id2: unk
         al_equal(pguards1, pguards2) &&
         al_eq(hasRet1, hasRet2) &&
         al_equal(finalRk1, finalRk2)))) {
-        return cons(null, ("Equivalence failed in " + String(nm) + ": lambda signature or guard mismatch"));
+        return cons(null, ("Equivalence failed in " + al_str(nm) + ": lambda signature or guard mismatch"));
       } else {
         const stIn = xanStWithEvs(xanStWithCounts(st, 0n, 0n), xanStEvs(st), null);
         const pv = xanVcAllocParamsG(pnames1, pkinds1, pguards1, 0n, stIn, env1, null, null, true);
@@ -21983,7 +21979,7 @@ export function xanVcProveValEq(st: unknown, id1: unknown, k1: unknown, id2: unk
         const lamEnv1 = al_at(pv, 1n);
         const lamEnv2 = xanVcBindAlphaParams(pnames1, pnames2, lamEnv1, env2);
         const gLam = xanGeForLambda(gEq);
-        const lnm = ("lambda in " + String(nm));
+        const lnm = ("lambda in " + al_str(nm));
         return xanLetOk((brs1(xanVcEvalProgn(body1, lamEnv1, stL, gLam, finalRk1)))(
           er(xanVcCheckEquivBrs1(brs1, body2, lamEnv2, gLam, finalRk1, hasRet1, smap, dmap, lnm, null, al_wrap((lamDepth + 1n)), 0n, 0n)),
           tr(xanVcEquivTrapFrom(body2, lamEnv2, body1, lamEnv1, stL, gLam, finalRk1, hasRet1, lnm))
@@ -22002,11 +21998,11 @@ export function xanVcProveValEq(st: unknown, id1: unknown, k1: unknown, id2: unk
     } else {
       return cons(
         null,
-        ("Equivalence failed in " + String(nm) + ": could not prove optimized value equals original")
+        ("Equivalence failed in " + al_str(nm) + ": could not prove optimized value equals original")
       );
     }
   } else {
-    return cons(null, ("Equivalence failed in " + String(nm) + ": unmodeled float/opaque equivalence"));
+    return cons(null, ("Equivalence failed in " + al_str(nm) + ": unmodeled float/opaque equivalence"));
   }
 }
 
@@ -22022,9 +22018,9 @@ export function xanVcCheckEquivBrs2(id1: unknown, k1: unknown, brs2: unknown, gE
     if ((!(al_truthy(xanKindGuardCompatP(k2, retK, null)) &&
       (al_truthy(xanKindCompatP(xanStripUtd(k1), xanStripUtd(k2))) ||
         al_truthy(xanKindCompatP(xanStripUtd(k2), xanStripUtd(k1))))))) {
-      return cons(null, ("Equivalence failed in " + String(nm) + ": optimized branch type mismatch"));
+      return cons(null, ("Equivalence failed in " + al_str(nm) + ": optimized branch type mismatch"));
     } else {
-      return xanLetOk((st2b(xanVcCheckRetValue(id2, k2, retK, retGuardedP, st2, ("opt " + String(nm)))))(sf(xanVcProveValEq(st2b, id1, k1, id2, k2, gEq, smap, dmap, nm, polyOk, lamDepth))), xanVcCheckEquivBrs2(id1, k1, tail(brs2), gEq, retK, retGuardedP, smap, dmap, nm, polyOk, lamDepth, al_wrap((vcAcc + al_at(sf, 6n))), al_wrap((certAcc + al_at(sf, 7n)))));
+      return xanLetOk((st2b(xanVcCheckRetValue(id2, k2, retK, retGuardedP, st2, ("opt " + al_str(nm)))))(sf(xanVcProveValEq(st2b, id1, k1, id2, k2, gEq, smap, dmap, nm, polyOk, lamDepth))), xanVcCheckEquivBrs2(id1, k1, tail(brs2), gEq, retK, retGuardedP, smap, dmap, nm, polyOk, lamDepth, al_wrap((vcAcc + al_at(sf, 6n))), al_wrap((certAcc + al_at(sf, 7n)))));
     }
   }
 }
@@ -22038,7 +22034,7 @@ export function xanVcCheckEquivBrs1(brs1: unknown, body2: unknown, env0: unknown
     const id1 = al_at(b1, 0n);
     const k1 = al_at(b1, 1n);
     const st1 = al_at(b1, 2n);
-    return xanLetOk((rrng(xanVcCheckRetValue(id1, k1, retK, retGuardedP, st1, ("orig " + String(nm)))))(
+    return xanLetOk((rrng(xanVcCheckRetValue(id1, k1, retK, retGuardedP, st1, ("orig " + al_str(nm)))))(
       br2(xanVcEvalProgn(body2, env0, xanStWithEvs(rrng, xanStEvs(rrng), true), gEq, retK)),
       er(xanVcCheckEquivBrs2(id1, k1, br2, gEq, retK, retGuardedP, smap, dmap, nm, polyOk, lamDepth, 0n, 0n))
     ), xanVcCheckEquivBrs1(tail(brs1), body2, env0, gEq, retK, retGuardedP, smap, dmap, nm, polyOk, lamDepth, al_wrap((vcAcc + head(er))), al_wrap((certAcc + tail(er)))));
@@ -22089,7 +22085,7 @@ export function xanVcEquivTrapBrs(bra: unknown, bodyB: unknown, env0: unknown, g
     return cons(true, cons(vcAcc, certAcc));
   } else {
     const b = head(bra);
-    return xanLetOk((rr(xanVcCheckRetValue(al_at(b, 0n), al_at(b, 1n), retK, retGuardedP, al_at(b, 2n), ("trap pass " + String(nm)))))(
+    return xanLetOk((rr(xanVcCheckRetValue(al_at(b, 0n), al_at(b, 1n), retK, retGuardedP, al_at(b, 2n), ("trap pass " + al_str(nm)))))(
       brb(xanVcEvalProgn(bodyB, env0, xanStWithEvs(rr, xanStEvs(rr), true), gEq, retK)),
       cr(xanVcEquivTrapRets(brb, retK, retGuardedP, nm, 0n, 0n))
     ), xanVcEquivTrapBrs(tail(bra), bodyB, env0, gEq, retK, retGuardedP, nm, al_wrap((vcAcc + head(cr))), al_wrap((certAcc + tail(cr)))));
@@ -22102,7 +22098,7 @@ export function xanVcEquivTrapRets(brs: unknown, retK: unknown, retGuardedP: unk
     return cons(true, cons(vcAcc, certAcc));
   } else {
     const b = head(brs);
-    return xanLetOk((sr(xanVcCheckRetValue(al_at(b, 0n), al_at(b, 1n), retK, retGuardedP, al_at(b, 2n), ("trap pass " + String(nm)))))(), xanVcEquivTrapRets(tail(brs), retK, retGuardedP, nm, al_wrap((vcAcc + al_at(sr, 6n))), al_wrap((certAcc + al_at(sr, 7n)))));
+    return xanLetOk((sr(xanVcCheckRetValue(al_at(b, 0n), al_at(b, 1n), retK, retGuardedP, al_at(b, 2n), ("trap pass " + al_str(nm)))))(), xanVcEquivTrapRets(tail(brs), retK, retGuardedP, nm, al_wrap((vcAcc + al_at(sr, 6n))), al_wrap((certAcc + al_at(sr, 7n)))));
   }
 }
 
@@ -22151,7 +22147,7 @@ export function xanVcProveDefunEquiv(d1: unknown, d2: unknown, sig: unknown, sma
   const gEq = [smap, dmap, vmap, fnmap, tsigs, cg, null, pids, null, adtPs, 4n, sopmap, tctx];
   return xanLetOk((reqEsts(xanVcAssumeRequiresEsts(reqs, env0, st1, gCt)))(), (
     (reqEsts === null)
-      ? cons(null, ("Equivalence error in " + String(nm) + ": requires precondition is unsatisfiable"))
+      ? cons(null, ("Equivalence error in " + al_str(nm) + ": requires precondition is unsatisfiable"))
       : xanLetOk((p1(xanEquivErrIn(nm, xanVcProveEquivOnSts(body1, body2, reqEsts, gEq, retK, retGuardedP, smap, dmap, nm, polyOk, 0n, 0n))))(p2(xanEquivErrIn(nm, xanVcEquivTrapPass(body2, body1, reqEsts, gEq, retK, retGuardedP, nm, 0n, 0n)))), cons(true, cons(al_wrap((head(p1) + head(p2))), al_wrap((tail(p1) + tail(p2))))))
   ));
 }
@@ -22162,7 +22158,7 @@ export function xanEquivErrIn(nm: unknown, r: unknown): unknown {
     stringp(tail(r)) &&
     (al_len(tail(r)) >= 14n) &&
     al_equal(al_sub(tail(r), 0n, 14n), "runtime check "))) {
-    return cons(null, ("Equivalence failed in " + String(nm) + ": " + tail(r)));
+    return cons(null, ("Equivalence failed in " + al_str(nm) + ": " + tail(r)));
   } else {
     return r;
   }
@@ -22195,7 +22191,7 @@ export function xanVcProvePureEffPolyEquiv(d1: unknown, d2: unknown, p1: unknown
   const epSet = xanModBindSyms(al_at(d1, 11n), new Map());
   const tctx = [tmap, normAmap, tpSet, epSet];
   const tctx2 = [tmap2, normAmap2, tpSet, epSet];
-  const name = String(nm);
+  const name = al_str(nm);
   if (((al_at(d1, 11n) === null) || al_truthy(al_at(d1, 12n)))) {
     return cons(
       null,
@@ -22282,7 +22278,7 @@ export function xanVerifyOptEquivDefuns(ds1: unknown, ds2: unknown, p1: unknown,
     const d2 = head(ds2);
     const nm = al_at(d1, 0n);
     if ((!(al_truthy(xanDefunSigEqualP(d1, d2))))) {
-      return xanErrCat("Equivalence failed: signature or contract changed for ", String(nm));
+      return xanErrCat("Equivalence failed: signature or contract changed for ", al_str(nm));
     } else if (al_equal(al_at(d1, 9n), al_at(d2, 9n))) {
       return xanVerifyOptEquivDefuns(tail(ds1), tail(ds2), p1, p2, rwCnt, vcAcc, certAcc);
     } else {
@@ -22293,7 +22289,7 @@ export function xanVerifyOptEquivDefuns(ds1: unknown, ds2: unknown, p1: unknown,
       } else if ((!(tsigs1.has(nm) && tsigs2.has(nm)))) {
         return cons(
           null,
-          ("Equivalence failed in " + String(nm) + ": cannot prove equivalence of modified untyped function")
+          ("Equivalence failed in " + al_str(nm) + ": cannot prove equivalence of modified untyped function")
         );
       } else {
         return xanLetOk((eqr(xanVcProveDefunEquiv(d1, d2, tsigs1.get(nm), al_at(p1, 0n), al_at(p1, 1n), al_at(p1, 2n), al_at(p1, 4n), tsigs1, al_at(p1, 7n), al_at(p1, 8n), al_at(p1, 10n), al_at(p1, 11n))))(), xanVerifyOptEquivDefuns(tail(ds1), tail(ds2), p1, p2, al_wrap((rwCnt + 1n)), al_wrap((vcAcc + head(eqr))), al_wrap((certAcc + tail(eqr)))));
@@ -22364,7 +22360,7 @@ export function xanStAllRejected(srcs: XanStrList, idx: bigint): XanResPair {
     if ((head(r) === null)) {
       return xanStAllRejected(tail(srcs), al_wrap((idx + 1n)));
     } else {
-      return cons(null, ("case #" + String(idx) + " unexpectedly PASSED: " + head(srcs)));
+      return cons(null, ("case #" + al_str(idx) + " unexpectedly PASSED: " + head(srcs)));
     }
   }
 }
@@ -22409,33 +22405,45 @@ function xanStSolverKeys(): boolean {
   const wide = [cons(134217727n, 1n), cons(134217728n, -1n)];
   const hyps = [xanLinVar(0n), xanLinConst(7n), xanLinConst(8n)];
   const first = xanSLoadHyps(hyps, 0n, new Map(), null);
+  const large = 1152921504606846977n;
+  const pos = cons(0n, cons(large, mixed));
+  const neg = cons(1n, cons((0n - large), xanLinNegCoeffs(mixed, null)));
+  const loose = cons(1n, cons((-1n - large), tail(tail(neg))));
   return (
-    al_equal(xanSCsKey(unit), unit)
+    al_equal(xanSFindEqPairs([pos, neg], new Map(), null), [cons(neg, pos)])
       ? (
-        al_equal(xanSCsOppositeKey(xanSCsKey(unit)), [cons(vmax, -1n)])
+        (xanSFindEqPairs([pos, loose], new Map(), null) === null)
           ? (
-            al_eq(xanSCsKey(tail(xanLinVar(0n))), 0n)
+            al_equal(xanSCsKey(unit), unit)
               ? (
-                al_eq(xanSCsKey(tail(xanLinVarC(0n, -1n))), -1n)
+                al_equal(xanSCsOppositeKey(xanSCsKey(unit)), [cons(vmax, -1n)])
                   ? (
-                    al_equal(xanSCsOppositeKey(xanSCsKey(nonunit)), [cons(0n, -1152921504606846976n)])
+                    al_eq(xanSCsKey(tail(xanLinVar(0n))), 0n)
                       ? (
-                        al_eq(xanSCsOppositeKey(xanSCsKey(mixed)), xanSCsKey([cons(0n, 1n), cons(1n, -1n)]))
+                        al_eq(xanSCsKey(tail(xanLinVarC(0n, -1n))), -1n)
                           ? (
-                            al_eq(xanSCsOppositeKey(xanSCsKey(same)), xanSCsKey([cons(0n, 1n), cons(1n, 1n)]))
+                            al_equal(xanSCsOppositeKey(xanSCsKey(nonunit)), [cons(0n, -1152921504606846976n)])
                               ? (
-                                (!(al_eq(xanSCsKey(same), xanSCsKey(mixed))))
+                                al_eq(xanSCsOppositeKey(xanSCsKey(mixed)), xanSCsKey([cons(0n, 1n), cons(1n, -1n)]))
                                   ? (
-                                    numberp(xanSCsKey(edge))
+                                    al_eq(xanSCsOppositeKey(xanSCsKey(same)), xanSCsKey([cons(0n, 1n), cons(1n, 1n)]))
                                       ? (
-                                        al_equal(xanSCsKey(wide), wide)
+                                        (!(al_eq(xanSCsKey(same), xanSCsKey(mixed))))
                                           ? (
-                                            al_equal(xanSCsKey([cons(36028797018963968n, 1n)]), [cons(36028797018963968n, 1n)])
+                                            numberp(xanSCsKey(edge))
                                               ? (
-                                                al_eq(head(first), 1n)
+                                                al_equal(xanSCsKey(wide), wide)
                                                   ? (
-                                                    al_truthy(xanKCheckRefutation(hyps, null, null, new Map(), [sym("cg"), null, head(first)], 0n))
-                                                      ? xanStDirectCg()
+                                                    al_equal(xanSCsKey([cons(36028797018963968n, 1n)]), [cons(36028797018963968n, 1n)])
+                                                      ? (
+                                                        al_eq(head(first), 1n)
+                                                          ? (
+                                                            al_truthy(xanKCheckRefutation(hyps, null, null, new Map(), [sym("cg"), null, head(first)], 0n))
+                                                              ? xanStDirectCg()
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
                                                       : null
                                                   )
                                                   : null
@@ -22620,7 +22628,7 @@ export function xanStContracts(): unknown {
     al_truthy(head(r))
       ? (() => {
         const v = tail(r);
-        return ("defuns=" + String(al_at(v, 0n)) + " specs=" + String(al_at(v, 1n)) + " vcs=" + String(al_at(v, 3n)) + " kernel_certs=" + String(al_at(v, 4n)));
+        return ("defuns=" + al_str(al_at(v, 0n)) + " specs=" + al_str(al_at(v, 1n)) + " vcs=" + al_str(al_at(v, 3n)) + " kernel_certs=" + al_str(al_at(v, 4n)));
       })()
       : tail(r)
   ));
@@ -22647,7 +22655,7 @@ export function xanStRecAdt(): unknown {
   const ok = (al_truthy(head(r)) ? head(br) : null);
   return xanStReport("adt-rec-decreases-nonlinear", ok, (al_truthy(ok) ? (() => {
     const v = tail(r);
-    return ("specs=" + String(al_at(v, 1n)) + " vcs=" + String(al_at(v, 3n)) + " kernel_certs=" + String(al_at(v, 4n)) + " bad_rec_rejected=" + String(tail(br)));
+    return ("specs=" + al_str(al_at(v, 1n)) + " vcs=" + al_str(al_at(v, 3n)) + " kernel_certs=" + al_str(al_at(v, 4n)) + " bad_rec_rejected=" + al_str(tail(br)));
   })() : ((head(r) === null) ? tail(r) : tail(br))));
 }
 
@@ -22702,7 +22710,7 @@ export function xanStCallGraph(): unknown {
   return xanStReport("call-graph-recursion", ok, (
     al_truthy(ok)
       ? "diamond certified and typed contract cycles and untyped cycles rejected"
-      : ("diamond=" + String(diamond) + " mutual=" + String(mutual) + " self=" + String(self) + " untyped=" + String(untyped) + " direct=" + String(direct))
+      : ("diamond=" + al_str(diamond) + " mutual=" + al_str(mutual) + " self=" + al_str(self) + " untyped=" + al_str(untyped) + " direct=" + al_str(direct))
   ));
 }
 
@@ -22715,7 +22723,7 @@ export function xanStModulesLawsParity(): unknown {
     al_truthy(head(r))
       ? (() => {
         const v = tail(r);
-        return ("defuns=" + String(al_at(v, 0n)) + " specs=" + String(al_at(v, 1n)) + " laws=" + String(al_at(v, 2n)) + " vcs=" + String(al_at(v, 3n)) + " kernel_certs=" + String(al_at(v, 4n)));
+        return ("defuns=" + al_str(al_at(v, 0n)) + " specs=" + al_str(al_at(v, 1n)) + " laws=" + al_str(al_at(v, 2n)) + " vcs=" + al_str(al_at(v, 3n)) + " kernel_certs=" + al_str(al_at(v, 4n)));
       })()
       : tail(r)
   ));
@@ -22736,7 +22744,7 @@ export function xanStIntGaps(): unknown {
   const r1 = xanVerifySource(okSrc);
   const r2 = xanStAllRejected(badSat, 0n);
   const pass = (al_truthy(head(r1)) ? head(r2) : null);
-  return xanStReport("integer-cg-bnb-and-sat", pass, (al_truthy(pass) ? ("int_gap_specs=" + String(al_at(tail(r1), 1n)) + " sat_rejected=" + String(tail(r2))) : ((head(r1) === null) ? tail(r1) : tail(r2))));
+  return xanStReport("integer-cg-bnb-and-sat", pass, (al_truthy(pass) ? ("int_gap_specs=" + al_str(al_at(tail(r1), 1n)) + " sat_rejected=" + al_str(tail(r2))) : ((head(r1) === null) ? tail(r1) : tail(r2))));
 }
 
 /** Test 6: Hardening Fail-Closed Suite (60+ adversarial rejection cases matching xa_lean) */
@@ -22948,7 +22956,7 @@ export function xanStHardening(): unknown {
   const r = xanStAllRejected(rejectSrcs, 0n);
   const okp = xanVerifySource(("(def proc-item ((x i64)) -> i64 (requires (and (>= x 0) (< x 1000))) (ensures (>= result 1)) (+ x 1))\n" + "(def use-proc-item ((x i64)) -> i64 (if (and (>= x 0) (< x 1000)) (proc-item x) 1))\n"));
   const pass = (al_truthy(head(r)) ? head(okp) : null);
-  return xanStReport("hardening-fail-closed", pass, (al_truthy(pass) ? ("rejected=" + String(tail(r)) + "/" + String(xanProperListLen(rejectSrcs)) + " + pure proc-item accepted") : ((head(r) === null) ? tail(r) : ("pure user proc-item rejected: " + String(tail(okp))))));
+  return xanStReport("hardening-fail-closed", pass, (al_truthy(pass) ? ("rejected=" + al_str(tail(r)) + "/" + al_str(xanProperListLen(rejectSrcs)) + " + pure proc-item accepted") : ((head(r) === null) ? tail(r) : ("pure user proc-item rejected: " + al_str(tail(okp))))));
 }
 
 /** Test 7: Kernel-Certified Optimizer Equivalence (--equiv-orig) */
@@ -23088,7 +23096,7 @@ export function xanStAllAgree(srcs: unknown, idx: unknown): unknown {
   } else if (al_truthy(xanStReaderAgree(head(srcs)))) {
     return xanStAllAgree(tail(srcs), al_wrap((idx + 1n)));
   } else {
-    return cons(null, ("snippet #" + String(idx) + " disagrees with parse-lisp: " + head(srcs)));
+    return cons(null, ("snippet #" + al_str(idx) + " disagrees with parse-lisp: " + head(srcs)));
   }
 }
 
@@ -23103,7 +23111,7 @@ export function xanStAllRejectedNot(srcs: XanStrList, idx: bigint): XanResPair {
     } else {
       return cons(
         null,
-        ("case #" + String(idx) + " unexpectedly FAILED (" + String(tail(r)) + "): " + head(srcs))
+        ("case #" + al_str(idx) + " unexpectedly FAILED (" + al_str(tail(r)) + "): " + head(srcs))
       );
     }
   }
@@ -23213,7 +23221,7 @@ export function xanStW2AliasesPolyContainers(): unknown {
   const ok = (al_truthy(head(okR)) ? head(badR) : null);
   return xanStReport("w2-aliases-poly-containers-stdlib", ok, (al_truthy(ok) ? (() => {
     const v = tail(okR);
-    return ("defuns=" + String(al_at(v, 0n)) + " specs=" + String(al_at(v, 1n)) + " vcs=" + String(al_at(v, 3n)) + " rejected=" + String(tail(badR)) + "/" + String(xanProperListLen(badSrcs)));
+    return ("defuns=" + al_str(al_at(v, 0n)) + " specs=" + al_str(al_at(v, 1n)) + " vcs=" + al_str(al_at(v, 3n)) + " rejected=" + al_str(tail(badR)) + "/" + al_str(xanProperListLen(badSrcs)));
   })() : ((head(okR) === null) ? ("positive suite failed: " + tail(okR)) : tail(badR))));
 }
 
@@ -23288,7 +23296,7 @@ export function xanStTypesAuditSoundness(): unknown {
   const ok = (al_truthy(head(okR)) ? head(badR) : null);
   return xanStReport("types-audit-v01-v10-soundness", ok, (al_truthy(ok) ? (() => {
     const v = tail(okR);
-    return ("defuns=" + String(al_at(v, 0n)) + " specs=" + String(al_at(v, 1n)) + " vcs=" + String(al_at(v, 3n)) + " rejected=" + String(tail(badR)) + "/" + String(xanProperListLen(badSrcs)));
+    return ("defuns=" + al_str(al_at(v, 0n)) + " specs=" + al_str(al_at(v, 1n)) + " vcs=" + al_str(al_at(v, 3n)) + " rejected=" + al_str(tail(badR)) + "/" + al_str(xanProperListLen(badSrcs)));
   })() : ((head(okR) === null) ? ("positive suite failed: " + tail(okR)) : tail(badR))));
 }
 
@@ -23310,7 +23318,7 @@ export function xanStElseOrPatterns(): unknown {
   ];
   const badR = xanStAllRejected(badSrcs, 0n);
   const ok = (al_truthy(head(okR)) ? head(badR) : null);
-  return xanStReport("else-or-pattern-semantics", ok, (al_truthy(ok) ? ("nested else binds (true specs proved, false specs refused), top-level else catch-all, asymmetric or rejected=" + String(tail(badR)) + "/" + String(xanProperListLen(badSrcs))) : ((head(okR) === null) ? ("valid else/or patterns failed: " + String(tail(okR))) : tail(badR))));
+  return xanStReport("else-or-pattern-semantics", ok, (al_truthy(ok) ? ("nested else binds (true specs proved, false specs refused), top-level else catch-all, asymmetric or rejected=" + al_str(tail(badR)) + "/" + al_str(xanProperListLen(badSrcs))) : ((head(okR) === null) ? ("valid else/or patterns failed: " + al_str(tail(okR))) : tail(badR))));
 }
 
 /** Test 14: T7 typing and effect parity ((? T), (tuple ...), future/(future T), 3-arg fn & !e, typed lambda, values + bind/mv-let). */
@@ -23484,7 +23492,7 @@ export function xanStT7Types(): unknown {
   const ok = (al_truthy(head(okR)) ? (al_truthy(head(badR)) ? head(eqM1) : null) : null);
   return xanStReport("t7-types-values-nullable-tuple-lambda-eff", ok, (al_truthy(ok) ? (() => {
     const v = tail(okR);
-    return ("defuns=" + String(al_at(v, 0n)) + " specs=" + String(al_at(v, 1n)) + " vcs=" + String(al_at(v, 3n)) + " rejected=" + String(tail(badR)) + "/" + String(xanProperListLen(badSrcs)) + " equiv_m1=ok");
+    return ("defuns=" + al_str(al_at(v, 0n)) + " specs=" + al_str(al_at(v, 1n)) + " vcs=" + al_str(al_at(v, 3n)) + " rejected=" + al_str(tail(badR)) + "/" + al_str(xanProperListLen(badSrcs)) + " equiv_m1=ok");
   })() : ((head(okR) === null) ? ("positive suite failed: " + tail(okR)) : ((head(eqM1) === null) ? ("M1 equiv failed: " + tail(eqM1)) : tail(badR)))));
 }
 
@@ -23508,8 +23516,8 @@ export function xanStR6SoundnessAndRegressions(): unknown {
   const ok = (al_truthy(head(okR)) ? head(badR) : null);
   return xanStReport("r6-soundness-and-regressions", ok, (al_truthy(ok) ? (() => {
     const v = tail(okR);
-    return ("defuns=" + String(al_at(v, 0n)) + " specs=" + String(al_at(v, 1n)) + " rejected=" + String(tail(badR)) + "/" + String(xanProperListLen(badSrcs)));
-  })() : ((head(okR) === null) ? ("positive suite failed: " + String(tail(okR))) : tail(badR))));
+    return ("defuns=" + al_str(al_at(v, 0n)) + " specs=" + al_str(al_at(v, 1n)) + " rejected=" + al_str(tail(badR)) + "/" + al_str(xanProperListLen(badSrcs)));
+  })() : ((head(okR) === null) ? ("positive suite failed: " + al_str(tail(okR))) : tail(badR))));
 }
 
 /** Verify typed let/let* /par-let bindings (plain, !unique, with-arena, aliased, and module-qualified) and reject invalid let types. */
@@ -23528,7 +23536,7 @@ export function xanStTypedLets(): unknown {
   ];
   const badR = xanStAllRejected(badSrcs, 0n);
   const ok = (al_truthy(head(okR)) ? head(badR) : null);
-  return xanStReport("typed-let-bindings", ok, (al_truthy(ok) ? ("typed let/let*/par-let/!unique/with-arena proved, invalid let types and RHS mismatches rejected=" + String(tail(badR)) + "/" + String(xanProperListLen(badSrcs))) : ((head(okR) === null) ? ("valid typed-let suite failed: " + String(tail(okR))) : tail(badR))));
+  return xanStReport("typed-let-bindings", ok, (al_truthy(ok) ? ("typed let/let*/par-let/!unique/with-arena proved, invalid let types and RHS mismatches rejected=" + al_str(tail(badR)) + "/" + al_str(xanProperListLen(badSrcs))) : ((head(okR) === null) ? ("valid typed-let suite failed: " + al_str(tail(okR))) : tail(badR))));
 }
 
 /**
@@ -23590,7 +23598,7 @@ export function xanStW8BugFixes(): unknown {
       : null
   );
   const ok = (al_truthy(head(okR)) ? (al_truthy(head(badR)) ? eqOk : null) : null);
-  return xanStReport("w8-bug-fixes", ok, (al_truthy(ok) ? ("positive=ok rejected=" + String(tail(badR)) + "/" + String(xanProperListLen(badSrcs)) + " equiv_valid=3/3 equiv_bad_rejected=6/6") : ((head(okR) === null) ? ("positive suite failed: " + String(tail(okR))) : ((head(badR) === null) ? tail(badR) : ((head(eq1) === null) ? ("eq1 failed: " + String(tail(eq1))) : ((head(eq2) === null) ? ("eq2 failed: " + String(tail(eq2))) : ((head(eq3) === null) ? ("eq3 failed: " + String(tail(eq3))) : "an invalid T7 equivalence was unexpectedly accepted")))))));
+  return xanStReport("w8-bug-fixes", ok, (al_truthy(ok) ? ("positive=ok rejected=" + al_str(tail(badR)) + "/" + al_str(xanProperListLen(badSrcs)) + " equiv_valid=3/3 equiv_bad_rejected=6/6") : ((head(okR) === null) ? ("positive suite failed: " + al_str(tail(okR))) : ((head(badR) === null) ? tail(badR) : ((head(eq1) === null) ? ("eq1 failed: " + al_str(tail(eq1))) : ((head(eq2) === null) ? ("eq2 failed: " + al_str(tail(eq2))) : ((head(eq3) === null) ? ("eq3 failed: " + al_str(tail(eq3))) : "an invalid T7 equivalence was unexpectedly accepted")))))));
 }
 
 /** Test 18: Wave-T9A (pid M), (or T1 T2 ...) unions + flow-sensitive narrowing, and &rest (xs (list T)) validation. */
@@ -23712,7 +23720,7 @@ export function xanStT9aUnionsPidRest(): unknown {
       : null
   );
   const ok = (al_truthy(head(okR)) ? (al_truthy(head(badR)) ? eqOk : null) : null);
-  return xanStReport("t9a-unions-pid-rest", ok, (al_truthy(ok) ? ("positive=ok rejected=" + String(tail(badR)) + "/" + String(xanProperListLen(badSrcs)) + " equiv_valid=5/5 equiv_bad_rejected=5/5") : ((head(okR) === null) ? ("positive suite failed: " + String(tail(okR))) : ((head(badR) === null) ? tail(badR) : ((head(eq1) === null) ? ("eq1 failed: " + String(tail(eq1))) : ((head(eq2) === null) ? ("eq2 failed: " + String(tail(eq2))) : ((head(eq3) === null) ? ("eq3 failed: " + String(tail(eq3))) : ((head(eq4) === null) ? ("eq4 failed: " + String(tail(eq4))) : ((head(eq5) === null) ? ("eq5 failed: " + String(tail(eq5))) : "an invalid T9A equivalence was unexpectedly accepted")))))))));
+  return xanStReport("t9a-unions-pid-rest", ok, (al_truthy(ok) ? ("positive=ok rejected=" + al_str(tail(badR)) + "/" + al_str(xanProperListLen(badSrcs)) + " equiv_valid=5/5 equiv_bad_rejected=5/5") : ((head(okR) === null) ? ("positive suite failed: " + al_str(tail(okR))) : ((head(badR) === null) ? tail(badR) : ((head(eq1) === null) ? ("eq1 failed: " + al_str(tail(eq1))) : ((head(eq2) === null) ? ("eq2 failed: " + al_str(tail(eq2))) : ((head(eq3) === null) ? ("eq3 failed: " + al_str(tail(eq3))) : ((head(eq4) === null) ? ("eq4 failed: " + al_str(tail(eq4))) : ((head(eq5) === null) ? ("eq5 failed: " + al_str(tail(eq5))) : "an invalid T9A equivalence was unexpectedly accepted")))))))));
 }
 
 /**
@@ -23828,7 +23836,7 @@ export function xanStT9bEffDataAndLenVecs(): unknown {
       : null
   );
   const ok = (al_truthy(head(okR)) ? (al_truthy(head(badR)) ? eqOk : null) : null);
-  return xanStReport("t9b-eff-data-and-len-vecs", ok, (al_truthy(ok) ? ("positive=ok rejected=" + String(tail(badR)) + "/" + String(xanProperListLen(badSrcs)) + " equiv_valid=3/3 equiv_bad_rejected=4/4") : ((head(okR) === null) ? ("positive suite failed: " + String(tail(okR))) : ((head(badR) === null) ? tail(badR) : ((head(eq1) === null) ? ("eq1 failed: " + String(tail(eq1))) : ((head(eq2) === null) ? ("eq2 failed: " + String(tail(eq2))) : ((head(eq3) === null) ? ("eq3 failed: " + String(tail(eq3))) : "an invalid T9B equivalence was unexpectedly accepted")))))));
+  return xanStReport("t9b-eff-data-and-len-vecs", ok, (al_truthy(ok) ? ("positive=ok rejected=" + al_str(tail(badR)) + "/" + al_str(xanProperListLen(badSrcs)) + " equiv_valid=3/3 equiv_bad_rejected=4/4") : ((head(okR) === null) ? ("positive suite failed: " + al_str(tail(okR))) : ((head(badR) === null) ? tail(badR) : ((head(eq1) === null) ? ("eq1 failed: " + al_str(tail(eq1))) : ((head(eq2) === null) ? ("eq2 failed: " + al_str(tail(eq2))) : ((head(eq3) === null) ? ("eq3 failed: " + al_str(tail(eq3))) : "an invalid T9B equivalence was unexpectedly accepted")))))));
 }
 
 /**
@@ -23976,7 +23984,7 @@ export function xanStT9cTraitsConstrainedGenerics(): unknown {
       : null
   );
   const ok = (al_truthy(head(okR)) ? (al_truthy(head(badR)) ? eqOk : null) : null);
-  return xanStReport("t9c-traits-constrained-generics", ok, (al_truthy(ok) ? ("positive=ok defuns=" + String(al_at(tail(okR), 0n)) + " kernel_certs=" + String(al_at(tail(okR), 4n)) + " rejected=" + String(tail(badR)) + "/" + String(xanProperListLen(badSrcs)) + " equiv_valid=3/3 equiv_bad_rejected=4/4") : ((head(okR) === null) ? ("positive suite failed: " + String(tail(okR))) : ((head(badR) === null) ? tail(badR) : ((head(eq1) === null) ? ("eq1 failed: " + String(tail(eq1))) : ((head(eq2) === null) ? ("eq2 failed: " + String(tail(eq2))) : ((head(eq3) === null) ? ("eq3 failed: " + String(tail(eq3))) : "an invalid T9C equivalence was unexpectedly accepted")))))));
+  return xanStReport("t9c-traits-constrained-generics", ok, (al_truthy(ok) ? ("positive=ok defuns=" + al_str(al_at(tail(okR), 0n)) + " kernel_certs=" + al_str(al_at(tail(okR), 4n)) + " rejected=" + al_str(tail(badR)) + "/" + al_str(xanProperListLen(badSrcs)) + " equiv_valid=3/3 equiv_bad_rejected=4/4") : ((head(okR) === null) ? ("positive suite failed: " + al_str(tail(okR))) : ((head(badR) === null) ? tail(badR) : ((head(eq1) === null) ? ("eq1 failed: " + al_str(tail(eq1))) : ((head(eq2) === null) ? ("eq2 failed: " + al_str(tail(eq2))) : ((head(eq3) === null) ? ("eq3 failed: " + al_str(tail(eq3))) : "an invalid T9C equivalence was unexpectedly accepted")))))));
 }
 
 /** Run --equiv-orig on each (orig-f . opt-f) pair over shared declarations and count the rejected pairs. */
@@ -24117,7 +24125,7 @@ export function xanStEquivTrapModel(): unknown {
   const dupR = xanStAllRejected(dupSrcs, 0n);
   const dupOk = head(xanVerifySource("(def f ((s str)) -> i64 (case s (\"abc\" 1) ((\"\" \"k\") 2) (nil 4) (else 3)))"));
   const ok = ((rej === nbad) ? ((gfail === null) ? (al_truthy(head(dupR)) ? dupOk : null) : null) : null);
-  return xanStReport("equiv-trap-model", ok, (al_truthy(ok) ? ("same runtime checks proved valid=" + String(xanProperListLen(good)) + "/" + String(xanProperListLen(good)) + " trap-asymmetric/fail-closed rejected=" + String(rej) + "/" + String(nbad) + " dup-case-keys rejected=" + String(tail(dupR)) + "/" + String(xanProperListLen(dupSrcs))) : ((!(gfail === null)) ? ("valid trap-equivalent pair failed: " + gfail) : ((!al_truthy(head(dupR))) ? tail(dupR) : ((!al_truthy(dupOk)) ? "a case with distinct keys was rejected" : ("a trap-asymmetric equivalence was accepted: rejected=" + String(rej) + "/" + String(nbad)))))));
+  return xanStReport("equiv-trap-model", ok, (al_truthy(ok) ? ("same runtime checks proved valid=" + al_str(xanProperListLen(good)) + "/" + al_str(xanProperListLen(good)) + " trap-asymmetric/fail-closed rejected=" + al_str(rej) + "/" + al_str(nbad) + " dup-case-keys rejected=" + al_str(tail(dupR)) + "/" + al_str(xanProperListLen(dupSrcs))) : ((!(gfail === null)) ? ("valid trap-equivalent pair failed: " + gfail) : ((!al_truthy(head(dupR))) ? tail(dupR) : ((!al_truthy(dupOk)) ? "a case with distinct keys was rejected" : ("a trap-asymmetric equivalence was accepted: rejected=" + al_str(rej) + "/" + al_str(nbad)))))));
 }
 
 /**
@@ -24141,7 +24149,7 @@ export function xanStContractGuards(): unknown {
   const badR = xanStAllRejected(bad, 0n);
   const goodR = xanStAllRejectedNot(good, 0n);
   const ok = (al_truthy(head(badR)) ? head(goodR) : null);
-  return xanStReport("contract-guards-never-run", ok, (al_truthy(ok) ? ("guarded calls on unvalidated values in requires/ensures/decreases rejected=" + String(tail(badR)) + "/" + String(xanProperListLen(bad)) + ", validated uses verified=" + String(xanProperListLen(good)) + "/" + String(xanProperListLen(good))) : ((!al_truthy(head(badR))) ? tail(badR) : ("valid contract suite failed: " + String(tail(goodR))))));
+  return xanStReport("contract-guards-never-run", ok, (al_truthy(ok) ? ("guarded calls on unvalidated values in requires/ensures/decreases rejected=" + al_str(tail(badR)) + "/" + al_str(xanProperListLen(bad)) + ", validated uses verified=" + al_str(xanProperListLen(good)) + "/" + al_str(xanProperListLen(good))) : ((!al_truthy(head(badR))) ? tail(badR) : ("valid contract suite failed: " + al_str(tail(goodR))))));
 }
 
 /**
@@ -24155,8 +24163,8 @@ export function xanStRejectedWhy(cases: unknown): unknown {
     const r = xanVerifySource(head(head(cases)));
     if (al_truthy(head(r))) {
       return ("unexpectedly PASSED: " + head(head(cases)));
-    } else if ((!(al_truthy(xanStrContainsP(String(tail(r)), tail(head(cases))))))) {
-      return ("rejected for another reason (" + String(tail(r)) + "), expected '" + tail(head(cases)) + "': " + head(head(cases)));
+    } else if ((!(al_truthy(xanStrContainsP(al_str(tail(r)), tail(head(cases))))))) {
+      return ("rejected for another reason (" + al_str(tail(r)) + "), expected '" + tail(head(cases)) + "': " + head(head(cases)));
     } else {
       return xanStRejectedWhy(tail(cases));
     }
@@ -24175,8 +24183,8 @@ export function xanStEqvRejectedWhy(decls: unknown, cases: unknown): unknown {
     const r = xanVerifyOptEquiv((decls + " " + nth(0n, c)), (decls + " " + nth(1n, c)));
     if (al_truthy(head(r))) {
       return ("trap-asymmetric pair unexpectedly ACCEPTED: " + nth(0n, c));
-    } else if ((!(al_truthy(xanStrContainsP(String(tail(r)), nth(2n, c)))))) {
-      return ("pair rejected for another reason (" + String(tail(r)) + "), expected '" + nth(2n, c) + "': " + nth(0n, c));
+    } else if ((!(al_truthy(xanStrContainsP(al_str(tail(r)), nth(2n, c)))))) {
+      return ("pair rejected for another reason (" + al_str(tail(r)) + "), expected '" + nth(2n, c) + "': " + nth(0n, c));
     } else {
       return xanStEqvRejectedWhy(decls, tail(cases));
     }
@@ -24300,7 +24308,7 @@ export function xanStR29ContractMode(): unknown {
       ? (al_truthy(head(gr)) ? (al_bool((efail === null)) && al_bool((egfail === null))) : null)
       : null
   );
-  return xanStReport("r29-contract-mode", ok, (al_truthy(ok) ? ("contract-mode leaks rejected=" + String(xanProperListLen(bad)) + "/" + String(xanProperListLen(bad)) + " requires/lambda trap asymmetries rejected=" + String(xanProperListLen(eqvBad)) + "/" + String(xanProperListLen(eqvBad)) + " valid contracts verified=" + String(xanProperListLen(good)) + "/" + String(xanProperListLen(good)) + " valid equivalences proved=" + String(xanProperListLen(eqvGood)) + "/" + String(xanProperListLen(eqvGood))) : ((!(bfail === null)) ? bfail : ((!al_truthy(head(gr))) ? ("valid contract suite failed: " + String(tail(gr))) : ((!(efail === null)) ? efail : ("valid equivalence failed: " + egfail))))));
+  return xanStReport("r29-contract-mode", ok, (al_truthy(ok) ? ("contract-mode leaks rejected=" + al_str(xanProperListLen(bad)) + "/" + al_str(xanProperListLen(bad)) + " requires/lambda trap asymmetries rejected=" + al_str(xanProperListLen(eqvBad)) + "/" + al_str(xanProperListLen(eqvBad)) + " valid contracts verified=" + al_str(xanProperListLen(good)) + "/" + al_str(xanProperListLen(good)) + " valid equivalences proved=" + al_str(xanProperListLen(eqvGood)) + "/" + al_str(xanProperListLen(eqvGood))) : ((!(bfail === null)) ? bfail : ((!al_truthy(head(gr))) ? ("valid contract suite failed: " + al_str(tail(gr))) : ((!(efail === null)) ? efail : ("valid equivalence failed: " + egfail))))));
 }
 
 /**
@@ -24320,15 +24328,15 @@ export function xanStValuesSlotEvents(): unknown {
   const rc = xanVcCheckValuesRetRanges([sid], [uk], [sym("str")], true, xanStWithEvs(st, null, true), "slot test");
   const ru = xanVcCheckValuesRetRanges([sid], [uk], [sym("str")], null, st, "slot test");
   if ((!al_truthy(head(rn)))) {
-    return ("guarded (values str str) slot check failed: " + String(tail(rn)));
+    return ("guarded (values str str) slot check failed: " + al_str(tail(rn)));
   } else if ((!((xanProperListLen(evs) === 1n) &&
     al_equal(al_at(head(evs), 0n), xanEvGuardKind(sym("str"))) &&
     al_equal(al_at(head(evs), 1n), [sid])))) {
-    return ("expected exactly one (ret . \"str\") event on the unvalidated slot, got " + String(evs));
+    return ("expected exactly one (ret . \"str\") event on the unvalidated slot, got " + al_str(evs));
   } else if (al_truthy(head(rc))) {
     return "check mode accepted an unjustified guarded (values ...) str slot re-check";
-  } else if ((!(al_truthy(xanStrContainsP(String(tail(rc)), "runtime check"))))) {
-    return ("check mode rejected the slot for another reason: " + String(tail(rc)));
+  } else if ((!(al_truthy(xanStrContainsP(al_str(tail(rc)), "runtime check"))))) {
+    return ("check mode rejected the slot for another reason: " + al_str(tail(rc)));
   } else if (al_truthy(head(ru))) {
     return "an unguarded (values ...) accepted an unvalidated slot";
   } else {
@@ -24435,7 +24443,7 @@ export function xanStR32ContractEquiv(): unknown {
       )
       : null
   );
-  return xanStReport("r32-contract-equiv", ok, (al_truthy(ok) ? ("contract-mode leaks rejected=" + String(xanProperListLen(bad)) + "/" + String(xanProperListLen(bad)) + " accessor trap asymmetries rejected=" + String(xanProperListLen(eqvBad)) + "/" + String(xanProperListLen(eqvBad)) + " values-slot guard events=ok valid contracts verified=" + String(xanProperListLen(good)) + "/" + String(xanProperListLen(good)) + " valid equivalences proved=" + String(xanProperListLen(eqvGood)) + "/" + String(xanProperListLen(eqvGood))) : ((!(bfail === null)) ? bfail : ((!al_truthy(head(gr))) ? ("valid contract suite failed: " + String(tail(gr))) : ((!(efail === null)) ? efail : ((!(egfail === null)) ? ("valid equivalence failed: " + egfail) : mfail))))));
+  return xanStReport("r32-contract-equiv", ok, (al_truthy(ok) ? ("contract-mode leaks rejected=" + al_str(xanProperListLen(bad)) + "/" + al_str(xanProperListLen(bad)) + " accessor trap asymmetries rejected=" + al_str(xanProperListLen(eqvBad)) + "/" + al_str(xanProperListLen(eqvBad)) + " values-slot guard events=ok valid contracts verified=" + al_str(xanProperListLen(good)) + "/" + al_str(xanProperListLen(good)) + " valid equivalences proved=" + al_str(xanProperListLen(eqvGood)) + "/" + al_str(xanProperListLen(eqvGood))) : ((!(bfail === null)) ? bfail : ((!al_truthy(head(gr))) ? ("valid contract suite failed: " + al_str(tail(gr))) : ((!(efail === null)) ? efail : ((!(egfail === null)) ? ("valid equivalence failed: " + egfail) : mfail))))));
 }
 
 /**
@@ -24506,17 +24514,17 @@ export function xanStValuesForwardEvents(): unknown {
   );
   const ru = xanVcCheckRetValue(rid, rk, retK, null, st, "forward test");
   if ((!al_truthy(head(rn)))) {
-    return ("guarded forwarding of (values str i64) failed: " + String(tail(rn)));
+    return ("guarded forwarding of (values str i64) failed: " + al_str(tail(rn)));
   } else if ((!((xanProperListLen(evs) === 1n) &&
     al_equal(al_at(head(evs), 0n), xanEvGuardKind(sym("str"))) &&
     al_equal(al_at(head(evs), 1n), [slot0])))) {
-    return ("expected exactly one (ret . \"str\") event on the producer's slot-0 term, got " + String(evs));
+    return ("expected exactly one (ret . \"str\") event on the producer's slot-0 term, got " + al_str(evs));
   } else if (al_truthy(head(rc))) {
     return "check mode accepted an unjustified forwarded slot re-check";
-  } else if ((!(al_truthy(xanStrContainsP(String(tail(rc)), "runtime check"))))) {
-    return ("check mode rejected the forwarded slot for another reason: " + String(tail(rc)));
+  } else if ((!(al_truthy(xanStrContainsP(al_str(tail(rc)), "runtime check"))))) {
+    return ("check mode rejected the forwarded slot for another reason: " + al_str(tail(rc)));
   } else if ((!al_truthy(head(rj)))) {
-    return ("the bind form's slot event did not justify the forwarded re-check: " + String(tail(rj)));
+    return ("the bind form's slot event did not justify the forwarded re-check: " + al_str(tail(rj)));
   } else if (al_truthy(head(ru))) {
     return "an unguarded return accepted a forwarded unvalidated slot";
   } else {
@@ -24678,7 +24686,7 @@ export function xanStR34ContractEquiv(): unknown {
       )
       : null
   );
-  return xanStReport("r34-contract-equiv", ok, (al_truthy(ok) ? ("contract call/param leaks rejected=" + String(xanProperListLen(bad)) + "/" + String(xanProperListLen(bad)) + " int-ok requires-equality justifications rejected=" + String(xanProperListLen(eqvBad)) + "/" + String(xanProperListLen(eqvBad)) + " int-ok read-backs=ok values-forward slot events=ok" + " valid contracts verified=" + String(xanProperListLen(good)) + "/" + String(xanProperListLen(good)) + " valid equivalences proved=" + String(xanProperListLen(eqvGood)) + "/" + String(xanProperListLen(eqvGood))) : ((!(bfail === null)) ? bfail : ((!al_truthy(head(gr))) ? ("valid contract suite failed: " + String(tail(gr))) : ((!(efail === null)) ? efail : ((!(egfail === null)) ? ("valid equivalence failed: " + egfail) : ((!(ifail === null)) ? ifail : vfail)))))));
+  return xanStReport("r34-contract-equiv", ok, (al_truthy(ok) ? ("contract call/param leaks rejected=" + al_str(xanProperListLen(bad)) + "/" + al_str(xanProperListLen(bad)) + " int-ok requires-equality justifications rejected=" + al_str(xanProperListLen(eqvBad)) + "/" + al_str(xanProperListLen(eqvBad)) + " int-ok read-backs=ok values-forward slot events=ok" + " valid contracts verified=" + al_str(xanProperListLen(good)) + "/" + al_str(xanProperListLen(good)) + " valid equivalences proved=" + al_str(xanProperListLen(eqvGood)) + "/" + al_str(xanProperListLen(eqvGood))) : ((!(bfail === null)) ? bfail : ((!al_truthy(head(gr))) ? ("valid contract suite failed: " + al_str(tail(gr))) : ((!(efail === null)) ? efail : ((!(egfail === null)) ? ("valid equivalence failed: " + egfail) : ((!(ifail === null)) ? ifail : vfail)))))));
 }
 
 /**
@@ -24901,9 +24909,9 @@ export function xaCliMain(): unknown {
             const vcnt = al_at(v, 2n);
             const ccnt = al_at(v, 3n);
             if (al_truthy(opts.get("json"))) {
-              print(("{\"ok\":true,\"stage\":\"verify-native-equiv\",\"orig\":" + xanJsonStr(origFp) + ",\"file\":" + xanJsonStr(fp) + ",\"defuns\":" + String(dcnt) + ",\"rewritten\":" + String(rwcnt) + ",\"vcs\":" + String(vcnt) + ",\"kernel_certs\":" + String(ccnt) + ",\"ms\":" + ms + "}"));
+              print(("{\"ok\":true,\"stage\":\"verify-native-equiv\",\"orig\":" + xanJsonStr(origFp) + ",\"file\":" + xanJsonStr(fp) + ",\"defuns\":" + al_str(dcnt) + ",\"rewritten\":" + al_str(rwcnt) + ",\"vcs\":" + al_str(vcnt) + ",\"kernel_certs\":" + al_str(ccnt) + ",\"ms\":" + ms + "}"));
             } else {
-              print(("VERIFY-NATIVE-EQUIV OK defuns=" + String(dcnt) + " rewritten=" + String(rwcnt) + " vcs=" + String(vcnt) + " kernel_certs=" + String(ccnt) + " ms=" + ms));
+              print(("VERIFY-NATIVE-EQUIV OK defuns=" + al_str(dcnt) + " rewritten=" + al_str(rwcnt) + " vcs=" + al_str(vcnt) + " kernel_certs=" + al_str(ccnt) + " ms=" + ms));
             }
             return 0n;
           }
@@ -24926,9 +24934,9 @@ export function xaCliMain(): unknown {
             const vcnt = al_at(v, 3n);
             const ccnt = al_at(v, 4n);
             if (al_truthy(opts.get("json"))) {
-              print(("{\"ok\":true,\"stage\":\"verify-native\",\"file\":" + xanJsonStr(fp) + ",\"backend\":\"native\",\"defuns\":" + String(dcnt) + ",\"specs\":" + String(scnt) + ",\"laws\":" + String(lcnt) + ",\"vcs\":" + String(vcnt) + ",\"kernel_certs\":" + String(ccnt) + ",\"ms\":" + ms + "}"));
+              print(("{\"ok\":true,\"stage\":\"verify-native\",\"file\":" + xanJsonStr(fp) + ",\"backend\":\"native\",\"defuns\":" + al_str(dcnt) + ",\"specs\":" + al_str(scnt) + ",\"laws\":" + al_str(lcnt) + ",\"vcs\":" + al_str(vcnt) + ",\"kernel_certs\":" + al_str(ccnt) + ",\"ms\":" + ms + "}"));
             } else {
-              print(("VERIFY-NATIVE OK defuns=" + String(dcnt) + " specs=" + String(scnt) + " laws=" + String(lcnt) + " vcs=" + String(vcnt) + " kernel_certs=" + String(ccnt) + " ms=" + ms));
+              print(("VERIFY-NATIVE OK defuns=" + al_str(dcnt) + " specs=" + al_str(scnt) + " laws=" + al_str(lcnt) + " vcs=" + al_str(vcnt) + " kernel_certs=" + al_str(ccnt) + " ms=" + ms));
             }
             return 0n;
           }

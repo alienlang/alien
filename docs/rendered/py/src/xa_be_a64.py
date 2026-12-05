@@ -31361,8 +31361,11 @@ def xa_be_a64_emit_darwin_main_sized(entry_fn_lbl, tgt_desc, nursery_bytes):
                                                                                                                 lambda __th_14:
                                                                                                                     (
                                                                                                                         lambda __th_15:
-                                                                                                                            cons([sym("bl"), "rt_freeze_const_globals"], __th_15)
-                                                                                                                    )(cons([sym("bl"), "xa_init_program"], __th_14))
+                                                                                                                            (
+                                                                                                                                lambda __th_16:
+                                                                                                                                    cons([sym("bl"), "rt_freeze_const_globals"], __th_16)
+                                                                                                                            )(cons([sym("bl"), "xa_init_program"], __th_15))
+                                                                                                                    )(cons([sym("bl"), "rt_sigaction_ign_pipe"], __th_14))
                                                                                                             )(cons([sym("stur-x"), 31, 29, -8], __th_13))
                                                                                                     )(cons([sym("str-x"), 31, 29, 0], __th_12))
                                                                                             )(xa_be_a64_emit_add_off_onto(29, 31, 16, 17, __th_11))

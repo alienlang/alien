@@ -1,8 +1,9 @@
-// [Alien pure view (ts) | 44 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 54 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -156,17 +157,71 @@ function xaAcrA64ScanAsmLbls(insts: unknown, seen: unknown, acc: unknown): unkno
   }
 }
 
-/** Build the combined AArch64 ACR runtime + dirty-I/O + epoll reactor handwritten ASM IR. */
+/** Rewrite Linux svc 0 traps/stubs in xa-acr-a64-switch-runtime-ir to public libSystem calls for Apple targets (zero svc). */
 // local
-function xaAcrA64FullAsmIr(): unknown {
-  return xaAppendFast(xaAcrA64SwitchRuntimeIr(), xaAcrReactorA64AsmIr());
+function xaAcrA64StripSvcApple(ir: unknown, acc: unknown): unknown {
+  if ((ir === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(ir), [sym("lbl"), "rt_acr_sys_epoll_wait"])) {
+    return xaAcrA64StripSvcApple(xaAcrA64SkipToRet(tail(ir)), acc);
+  } else if (al_equal(head(ir), [sym("lbl"), "rt_acr_madvise"])) {
+    return xaAcrA64StripSvcApple(xaAcrA64SkipToRet(tail(ir)), xaRevPrepend(
+      [
+        [sym("lbl"), "rt_acr_madvise"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("movz"), 2n, 5n, 0n],
+        [sym("bl"), "madvise"],
+        [sym("sbfm"), 0n, 0n, 0n, 31n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ],
+      acc
+    ));
+  } else if (al_equal(head(ir), [sym("lbl"), "rt_acr_sys_mremap"])) {
+    return xaAcrA64StripSvcApple(xaAcrA64SkipToRet(tail(ir)), cons([sym("ret")], cons([sym("movn"), 0n, 21n, 0n], cons([sym("lbl"), "rt_acr_sys_mremap"], acc))));
+  } else if ((al_equal(head(ir), [sym("movz"), 8n, 94n, 0n]) &&
+    pairp(tail(ir)) &&
+    al_equal(head(tail(ir)), [sym("svc"), 0n]))) {
+    return xaAcrA64StripSvcApple(tail(tail(ir)), cons([sym("bl"), "_exit"], acc));
+  } else {
+    return xaAcrA64StripSvcApple(tail(ir), cons(head(ir), acc));
+  }
+}
+
+/** Skip instructions up to and including the next (ret) instruction. */
+// local
+function xaAcrA64SkipToRet(ir: unknown): unknown {
+  if ((ir === null)) {
+    return null;
+  } else if (al_equal(head(ir), [sym("ret")])) {
+    return tail(ir);
+  } else {
+    return xaAcrA64SkipToRet(tail(ir));
+  }
 }
 
 /**
- * Build the validated AArch64 ACR runtime + dirty-I/O + epoll reactor manifest record using label
- * placeholders derived directly from the real AArch64 handwritten ASM IR.
+ * Build the combined AArch64 ACR runtime + dirty-I/O + optional Linux epoll reactor handwritten ASM IR.
+ * Emits the 6 raw Linux svc reactor stubs ONLY when td is nil or a Linux-kernel target (zero svc on Apple).
  */
-export function xaAcrA64Manifest(a64AsmIr: unknown): unknown {
+// local
+function xaAcrA64FullAsmIrFor(td: unknown): unknown {
+  if (((td === null) || al_truthy(xaTgtLinuxKernelP(td)))) {
+    return xaAppendFast(xaAcrA64SwitchRuntimeIr(), xaAcrReactorA64AsmIr());
+  } else {
+    return xaAcrA64StripSvcApple(xaAcrA64SwitchRuntimeIr(), null);
+  }
+}
+
+/** Build the default Linux AArch64 ACR handwritten ASM IR (context switch + Linux epoll svc stubs). */
+// local
+function xaAcrA64FullAsmIr(): unknown {
+  return xaAcrA64FullAsmIrFor(null);
+}
+
+/** Build the validated AArch64 ACR runtime + dirty-I/O + reactor manifest for target descriptor td (nil = Linux). */
+export function xaAcrA64ManifestFor(a64AsmIr: unknown, td: unknown): unknown {
   const chk = xaBeA64CheckIrOpts(a64AsmIr, null, 0n, true);
   if ((head(chk) === null)) {
     throw new Error(("acr-compile-a64: AArch64 ASM IR check failed: " + xaBeA64JoinErrs(tail(chk))));
@@ -175,27 +230,42 @@ export function xaAcrA64Manifest(a64AsmIr: unknown): unknown {
     if ((!al_truthy(xaAcrOkP(lsr)))) {
       throw new Error(tail(lsr));
     } else {
+      const linuxK = ((td === null) ? true : xaTgtLinuxKernelP(td));
       const dioForms = xaAcrCDropDioEpollForms(xaAcrDioForms(), null);
       const dioSigs = xaAcrCDropDioEpollSigs(xaAcrDioExpectedSigs(), null);
+      const asmRoots = (
+        al_truthy(linuxK)
+          ? xaAppendFast(
+            xaAcrRtAsmRoots(),
+            xaAppendFast(
+              xaAcrReactorAsmRoots(),
+              [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
+            )
+          )
+          : xaAcrRtAsmRoots()
+      );
       return xaAcrMkManifest(
         "xa_acr_runtime_dio_reactor_par_a64",
         xaAppendFast(
           xaAcrRtForms(),
-          xaAppendFast(dioForms, xaAppendFast(xaAcrReactorForms(), xaAcrParForms()))
+          xaAppendFast(
+            dioForms,
+            xaAppendFast(xaAcrReactorForms(), xaAppendFast(xaAcrReactorAppleFormsFor(td), xaAcrParForms()))
+          )
         ),
         xaAppendFast(
           xaAcrRtExpectedSigs(),
-          xaAppendFast(dioSigs, xaAppendFast(xaAcrReactorExpectedSigs(), xaAcrParExpectedSigs()))
+          xaAppendFast(
+            dioSigs,
+            xaAppendFast(
+              xaAcrReactorExpectedSigs(),
+              xaAppendFast(xaAcrReactorAppleSigsFor(td), xaAcrParExpectedSigs())
+            )
+          )
         ),
         null,
         tail(lsr),
-        xaAppendFast(
-          xaAcrRtAsmRoots(),
-          xaAppendFast(
-            xaAcrReactorAsmRoots(),
-            [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
-          )
-        ),
+        asmRoots,
         xaAppendFast(
           xaAcrRtDataIr(),
           xaAppendFast(xaAcrDioDataIr(), xaAppendFast(xaAcrReactorDataIr(), xaAcrParDataIr()))
@@ -214,6 +284,11 @@ export function xaAcrA64Manifest(a64AsmIr: unknown): unknown {
       );
     }
   }
+}
+
+/** Build the validated AArch64 ACR runtime + dirty-I/O + epoll reactor manifest record for Linux AArch64. */
+export function xaAcrA64Manifest(a64AsmIr: unknown): unknown {
+  return xaAcrA64ManifestFor(a64AsmIr, null);
 }
 
 /** Return t iff external target label lbl is a known noreturn error trap or unwind/guard exit. */
@@ -445,7 +520,7 @@ function xaAcrA64ResolveJtblLbls(lbls: unknown, lblMap: unknown, fnName: unknown
     const l = head(lbls);
     const bid = xaSbGetVal(l, lblMap);
     if ((bid === null)) {
-      throw new Error(xaCat4("acr-cfg-a64: jump table target not local in ", fnName, ": ", String(l)));
+      throw new Error(xaCat4("acr-cfg-a64: jump table target not local in ", fnName, ": ", al_str(l)));
     } else if (al_truthy(xaSbHasP(bid, seen))) {
       return xaAcrA64ResolveJtblLbls(tail(lbls), lblMap, fnName, seen, acc);
     } else {
@@ -474,7 +549,7 @@ function xaAcrA64CfgResolve(rawVec: unknown, i: unknown, nb: unknown, lblMap: un
       } else if (al_truthy(xaAcrA64KnownTrapP(targ))) {
         return cons(succs0, null);
       } else {
-        throw new Error(xaCat4("acr-cfg-a64: unresolved cond branch in ", fnName, " -> ", String(targ)));
+        throw new Error(xaCat4("acr-cfg-a64: unresolved cond branch in ", fnName, " -> ", al_str(targ)));
       }
     })() : (al_eq(tkind, sym("jmp")) ? (() => {
       const hit = xaSbGet(targ, lblMap);
@@ -581,7 +656,7 @@ function xaAcrA64CheckEntryTail(stk: unknown, seen: unknown, succsV: unknown, ex
     } else {
       const ext = al_at(extV, u);
       if ((!(ext === null))) {
-        throw new Error(xaCat4("acr-cfg-a64: unpolled external tail-jump in ", fnName, " -> ", String(ext)));
+        throw new Error(xaCat4("acr-cfg-a64: unpolled external tail-jump in ", fnName, " -> ", al_str(ext)));
       } else {
         return xaAcrA64CheckEntryTail(xaAppendFast(al_at(succsV, u), rest), xaSbPut(u, true, seen), succsV, extV, fnName);
       }
@@ -623,7 +698,7 @@ export function xaAcrVerifyPostRaCfgA64Opts(fnName: unknown, irList: unknown, jt
         "acr-cfg-a64: poll-free cycle detected in "
       );
       if ((mx > 100000n)) {
-        throw new Error(xaCat4("acr-cfg-a64: straight-line non-poll bound exceeded in ", fnName, " max=", String(mx)));
+        throw new Error(xaCat4("acr-cfg-a64: straight-line non-poll bound exceeded in ", fnName, " max=", al_str(mx)));
       } else {
         return cons(true, mx);
       }
@@ -688,7 +763,7 @@ function xaAcrA64UserFrameBytes(irList: unknown, acc: unknown): unknown {
         al_eq(op, sym("sub-r")) ||
         al_eq(op, sym("subs-i")) ||
         al_eq(op, sym("subs-i12"))) &&
-      al_equal(nth(1n, ins), 31n)) ? (() => { throw new Error(("acr-compile-a64: unresolvable dynamic sp update: " + String(op))); })() : 0n))));
+      al_equal(nth(1n, ins), 31n)) ? (() => { throw new Error(("acr-compile-a64: unresolvable dynamic sp update: " + al_str(op))); })() : 0n))));
     const next = (acc + add);
     if ((next > 1073741824n)) {
       throw new Error("acr-compile-a64: frame stack claim exceeds 1 GiB limit");
@@ -1022,12 +1097,311 @@ function xaAcrA64StExpectCfgErr(label: unknown, fnName: unknown, ir: unknown): u
   }
 }
 
+/** Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges. */
+// local
+function xaAcrA64LowerAndVerifyOpt(man: unknown, optData: unknown, optRforms: unknown, mergedSigs: unknown, td: unknown): unknown {
+  const optFns0 = xaAirRtLowerRoutines(optRforms, td, mergedSigs);
+  const palFns = (
+    al_truthy(xaAirRtTargetPalSysP(td))
+      ? xaAirRtLowerRoutines(xaAirRtPalRoutines(), td, mergedSigs)
+      : null
+  );
+  const allFns = xaAirLFixEffectsOpts(xaAppendFast(optFns0, palFns), true);
+  const optFns = xaAcrA64TakeN(allFns, xaListLen(optFns0), null);
+  const _asmOk = xaAcrA64CheckAsmCalls(optFns, xaAcrManAsmRoots(man));
+  const vdata = (
+    al_truthy(xaAirRtTargetPalSysP(td))
+      ? xaAppendFast(
+        optData,
+        head(xaAirRtSplitModItems(xaAppendFast(xaAirRtPalData(), xaAirRtW1sData()), null, null))
+      )
+      : optData
+  );
+  const vmod = xaAirMkMod(xaAcrManName(man), vdata, allFns, ["privileged"]);
+  const ver = xaAirVerifyModOpts(vmod, true);
+  if ((nth(0n, ver) === null)) {
+    throw new Error(("acr-compile-a64: optional AIR verification failed: " + xaBeA64JoinErrs(nth(1n, ver))));
+  } else {
+    return cons(optFns, xaAirMkMod(xaAcrManName(man), optData, optFns, ["privileged"]));
+  }
+}
+
+/** Return the first n elements of xs tail-recursively. */
+// local
+function xaAcrA64TakeN(xs: unknown, n: unknown, acc: unknown): unknown {
+  if (((n <= 0n) || (xs === null))) {
+    return reverse(acc);
+  } else {
+    return xaAcrA64TakeN(tail(xs), al_wrap((n - 1n)), cons(head(xs), acc));
+  }
+}
+
 /**
- * Verify AArch64 ACR manifest, ASM IR legality, "aarch64" Alien-S live-lowering + AIR verification,
+ * Compile user AIR-L functions to AArch64 IR lists for an ACR object, verifying the post-RA preemption CFG
+ * when preempt-p is set. Returns (list cmod irs-rev max-frame-bytes).
+ */
+// local
+function xaAcrA64ObjCompileUser(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, preemptP: unknown, raTgt: unknown, svM: unknown, irs: unknown, mf: unknown): unknown {
+  if ((funcs === null)) {
+    return [cmod, irs, mf];
+  } else {
+    const afn = head(funcs);
+    const fname = xaAirFnName(afn);
+    const oldData = xaCmodXcmdata(cmod);
+    const res = xaBeA64CompileFnWithTgtSv(afn, fnLblMap, dataMap, cmod, null, null, raTgt, svM);
+    if (al_truthy(xaAirErrP(res))) {
+      throw new Error(tail(res));
+    } else {
+      const payload = tail(res);
+      const irList = nth(0n, payload);
+      const newCmod = nth(1n, payload);
+      const jtblMap = (
+        al_truthy(preemptP)
+          ? xaAcrA64ExtractJtbls(xaCmodXcmdata(newCmod), oldData, null, new Map())
+          : null
+      );
+      xaAcrA64VerifyUserIr(fname, irList, jtblMap, preemptP);
+      return xaAcrA64ObjCompileUser(tail(funcs), fnLblMap, dataMap, xaBeA64CmodResetCode(newCmod), preemptP, raTgt, svM, cons(irList, irs), xaAcrA64MaxFrame(mf, irList));
+    }
+  }
+}
+
+/**
+ * Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
+ * reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
+ * routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split).
+ */
+/** @caps (!jit !io !try) */
+export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, preemptP: unknown, libP: unknown, libPfx: unknown): unknown {
+  const td1 = (stringp(td) ? xaTgtLookup(td) : td);
+  const _tchk = (
+    (td1 === null)
+      ? (() => { throw new Error(("acr-compile-a64-obj: unknown target: " + al_str(td))); })()
+      : true
+  );
+  const _achk = (
+    al_equal(xaTgtIsa(td1), "aarch64")
+      ? true
+      : (() => { throw new Error(("acr-compile-a64-obj: not an AArch64 target: " + al_str(td))); })()
+  );
+  const appleP = xaTgtAppleP(td1);
+  const libP1 = (al_truthy(libP) ? libP : xaTgtIosP(td1));
+  const pfx = (stringp(libPfx) ? libPfx : "");
+  const s1 = xaAirM4bStage1UserMt(forms, "all", true, true, o2P, xaMtOptsMk(td1, true, libP1, pfx, null, null));
+  const topFn = nth(0n, s1);
+  const fnLblMap0 = nth(1n, s1);
+  const cmod0b = nth(2n, s1);
+  const dataMap = nth(3n, s1);
+  const lmod0 = nth(4n, s1);
+  const usesJitP = nth(5n, s1);
+  const bcloRefs0 = nth(6n, s1);
+  if (al_truthy(usesJitP)) {
+    throw new Error("acr-compile-a64-obj: JIT-host compilation is not supported by the ACR runtime");
+  } else {
+    const passRes = xaAcrAuditAndRewriteMod(lmod0, cmod0b, bcloRefs0, preemptP);
+    const lmod1 = nth(0n, passRes);
+    const bcloRefs1 = nth(1n, passRes);
+    const fnLblMap = xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))));
+    const a64AsmIr = xaAcrA64FullAsmIrFor(td1);
+    const man = xaAcrA64ManifestFor(a64AsmIr, td1);
+    const manifest = xaAcrPrepareManifest(man);
+    const stockRaw = tail(manifest);
+    const vr = head(manifest);
+    if ((!al_truthy(xaAcrOkP(vr)))) {
+      throw new Error(tail(vr));
+    } else if ((!(xaAcrManBridgeMap(man) === null))) {
+      throw new Error("acr-compile-a64-obj: unexpected bridge-map in bundled AArch64 ACR runtime manifest");
+    } else {
+      const vv = tail(vr);
+      const optData = nth(0n, vv);
+      const optRforms0 = nth(1n, vv);
+      const optSigs = nth(2n, vv);
+      const optLbls = nth(3n, vv);
+      const dataNorm0 = nth(5n, vv);
+      const userLfuncs = xaAirModFuncs(lmod1);
+      const uRefs0 = xaAirRtShakeScanModFns(userLfuncs, null);
+      const optUserRefs = ((bcloRefs1 === null) ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0));
+      const asmOptRefs = xaAcrScanA64AsmRefs(a64AsmIr, null);
+      const shaken = xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, td1);
+      const optRforms = nth(0n, shaken);
+      const dataNorm = nth(1n, shaken);
+      const mergedSigs = xaAcrMergeMap(optSigs, nth(2n, stockRaw));
+      const mergedLbls = xaAcrMergeMap(optLbls, nth(3n, stockRaw));
+      const lvPr = xaAcrA64LowerAndVerifyOpt(man, optData, optRforms, mergedSigs, td1);
+      const optFns = head(lvPr);
+      const optLmod = tail(lvPr);
+      const cmod0p = xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b);
+      const raTgt = xaAirRaTargetA64();
+      const svM = xaBeA64ComputeSvLbls(userLfuncs, fnLblMap);
+      const ur = xaAcrA64ObjCompileUser(userLfuncs, fnLblMap, dataMap, cmod0p, preemptP, raTgt, svM, null, 0n);
+      const cmod0c = nth(0n, ur);
+      const uIrs = reverse(nth(1n, ur));
+      const mf = nth(2n, ur);
+      const bcloTbl = xaAirRtBcloTable();
+      const bcloRefs2 = xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(optLmod, cmod0c));
+      const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs2, bcloTbl, null);
+      const uRefs1 = xaAirRtShakeScanModFns(optFns, uRefs0);
+      const asmRefs = xaAcrRtStockAsmRefs();
+      const uRefs = ((asmRefs === null) ? uRefs1 : xaAppendFast(asmRefs, uRefs1));
+      const ffi = xaCmodFfi(cmod0b);
+      const exts = (pairp(ffi) ? head(ffi) : null);
+      const exps = (pairp(ffi) ? tail(ffi) : null);
+      const cbs = xaFfiCollectCallbacks(cmod0b);
+      const hasFfi = (al_bool((!(exps === null))) || (al_bool((!(exts === null))) || al_bool((!(cbs === null)))));
+      const extraRoots = xaObjA64DarwinMainRoots(
+        appleP,
+        libP1,
+        xaAppendFast(uRefs, xaObjRtExtraRoots(libP1, hasFfi, bcloFlbls))
+      );
+      const rtPr = xaAirRtShakenModAndLblMapOpts(td1, null, extraRoots, null);
+      const rtMod = head(rtPr);
+      const rtFnLblMap = tail(rtPr);
+      const bcloRefs3 = xaBeA64MergeBclos(bcloRefs2, xaAirRtCollectBcloRefs(rtMod, cmod0c));
+      const rtModData = xaAirModData(rtMod);
+      const rtDm = xaBeA64BuildDataMapLoop(rtModData, new Map());
+      const cmod0r = xaAirPreinternDataLoop(rtModData, cmod0c);
+      const rtFns = (
+        al_truthy(appleP)
+          ? xaAirRtPalDropFallbackTramp(xaAirModFuncs(rtMod), null)
+          : xaAirModFuncs(rtMod)
+      );
+      const rr = xaObjA64CompileFns(rtFns, rtFnLblMap, rtDm, cmod0r, raTgt, null);
+      const cmod1 = head(rr);
+      const rtIrs = tail(rr);
+      const optDm = xaBeA64BuildDataMapLoop(optData, new Map());
+      const cmod1p = xaAirPreinternDataLoop(optData, cmod1);
+      const or1 = xaObjA64CompileFns(optFns, mergedLbls, optDm, cmod1p, raTgt, null);
+      const cmod2 = head(or1);
+      const optIrs = tail(or1);
+      const ipr = xaBeA64InitProgramIr(cmod2, topFn, fnLblMap);
+      const modf = head(ipr);
+      const initIr = tail(ipr);
+      const bcloRefsF = xaBeA64MergeBclos(bcloRefs3, xaAirRtCollectBcloRefs(null, modf));
+      const trampIr = (
+        al_truthy(appleP)
+          ? xaAppendFast(
+            xaObjA64RtTramps(true, (al_truthy(libP1) ? libP1 : hasFfi)),
+            xaAirRtPalA64PthreadTrampIr()
+          )
+          : xaObjA64RtTramps(null, (al_truthy(libP1) ? libP1 : hasFfi))
+      );
+      const expIr = xaObjA64EmitTrampsOpts(exps, pfx, td1, fnLblMap, libP1, null);
+      const cbIr = xaBeA64EmitCallbackTramps(cbs, libP1, td1, fnLblMap);
+      const saP = xaObjSaAnchorP(libP1, exps, cbs);
+      const mainIr0 = (al_truthy(libP1) ? null : (al_truthy(appleP) ? xaBeA64EmitDarwinMain(xaObjPickEntryLbl(fnLblMap), td1) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), 4194304n)));
+      const entryIr = (al_truthy(libP1) ? xaBeA64EmitLibLifecycleWrappers(pfx) : (al_truthy(saP) ? xaObjA64SaAnchorMain(mainIr0) : mainIr0));
+      const codeAll = xaObjFlattenIrsRev(
+        [
+          entryIr,
+          expIr,
+          cbIr,
+          trampIr,
+          (al_truthy(appleP) ? null : xaBeA64EmitPthreadStartTramp()),
+          a64AsmIr,
+          xaObjFlattenIrsRev(rtIrs, null),
+          xaObjFlattenIrsRev(optIrs, null),
+          xaObjFlattenIrsRev(uIrs, null),
+          initIr
+        ],
+        null
+      );
+      const rtSplit = xaRtBssSplit(
+        xaAppendFast(xaBeA64RtDataForOpts(bcloRefsF, null), xaBeA64RtDataPal(appleP)),
+        sym("lbl"),
+        sym("zeros")
+      );
+      const acrData = cons(
+        [sym("align8")],
+        xaBeA64X86dataToA64Loop(xaAcrA64PatchMaxFrame(dataNorm, ((mf > 4096n) ? mf : 4096n), null), null)
+      );
+      const udata0 = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
+      const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjA64SaAnchorData()) : udata0);
+      const dataAll = xaAppendFast(head(rtSplit), xaAppendFast(acrData, udata));
+      const expCsyms = xaObjExportCSyms(exps, null);
+      const gdefs = (al_truthy(libP1) ? xaAppendFast(xaFfiLifecycleNames(pfx), expCsyms) : cons("main", expCsyms));
+      const opts = [
+        cons(sym("lib-p"), libP1),
+        cons(sym("lib-pfx"), pfx),
+        cons(sym("minos"), null),
+        cons(sym("sdk"), null),
+        cons(sym("bss-lbls"), tail(tail(rtSplit)))
+      ];
+      const bundle = xaBeA64EmitObjBundle(codeAll, dataAll, head(tail(rtSplit)), gdefs, null, td1, opts);
+      if (al_truthy(appleP)) {
+        return xaObjMachoEmit(bundle);
+      } else {
+        return xaObjElfEmit(bundle);
+      }
+    }
+  }
+}
+
+/** CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor). */
+/** @caps (!io !fs !try !jit) */
+export function xaAcrCompileA64ObjCli(): unknown {
+  const av = xaObjCliAfterDd(sysArgv());
+  const defaults = mapPut(mapPut(new Map(), "target", "aarch64-apple-darwin"), "lib-prefix", "");
+  const opts = xaObjCliParse(av, defaults);
+  const tgt = opts.get("target");
+  const outObj = opts.get("out-obj");
+  const filePath = opts.get("file");
+  const libP = al_bool((!(opts.get("lib") === null)));
+  const libPfx = opts.get("lib-prefix");
+  const o2 = al_bool((!(opts.get("o2") === null)));
+  const _chk1 = (
+    (stringp(outObj) && (al_len(outObj) > 0n))
+      ? true
+      : (() => { throw new Error("xa-acr-compile-a64-obj-cli: missing --out-obj <path.o>"); })()
+  );
+  const _chk2 = (
+    (stringp(filePath) && (al_len(filePath) > 0n))
+      ? true
+      : (() => { throw new Error("xa-acr-compile-a64-obj-cli: missing --file <path.aln>"); })()
+  );
+  const forms = xaObjReadFormsLoop([filePath], null);
+  const bytes = xaAcrCompileA64ObjTd(forms, tgt, o2, true, libP, libPfx);
+  xaObjWriteFile(outObj, bytes);
+  return outObj;
+}
+
+/** Check that an AArch64 ASM IR list contains zero raw svc instructions. */
+// local
+function xaAcrA64IrHasSvcP(ir: unknown): unknown {
+  if ((ir === null)) {
+    return null;
+  } else if ((pairp(head(ir)) && al_eq(head(head(ir)), sym("svc")))) {
+    return true;
+  } else {
+    return xaAcrA64IrHasSvcP(tail(ir));
+  }
+}
+
+/**
+ * Verify AArch64 ACR manifest, ASM IR legality, "aarch64" and "aarch64-apple-darwin" Alien-S live-lowering + AIR verification,
  * and positive/negative post-RA AArch64 preemption CFG checks.
  */
 /** @caps (!jit !io !try) */
 export function xaAcrSelftestA64(): unknown {
+  const darwinTd = xaTgtLookup("aarch64-apple-darwin");
+  const darwinAsmIr = xaAcrA64FullAsmIrFor(darwinTd);
+  const _noSvc = (
+    al_truthy(xaAcrA64IrHasSvcP(darwinAsmIr))
+      ? (() => { throw new Error("acr-a64-selftest: Apple ACR ASM IR must contain zero svc instructions"); })()
+      : true
+  );
+  const darwinMan = xaAcrA64ManifestFor(darwinAsmIr, darwinTd);
+  const darwinVr = xaAcrValidateManifest(darwinMan);
+  const _dOk = (
+    (!al_truthy(xaAcrOkP(darwinVr)))
+      ? (() => { throw new Error(("acr-a64-selftest: Darwin manifest failed: " + tail(darwinVr))); })()
+      : (() => {
+        const dvv = tail(darwinVr);
+        const stockRaw = xaAirRtFullRawAndLblMap();
+        const dsigs = xaAcrMergeMap(nth(2n, dvv), nth(2n, stockRaw));
+        const _dlv = xaAcrA64LowerAndVerifyOpt(darwinMan, nth(0n, dvv), nth(1n, dvv), dsigs, darwinTd);
+        return true;
+      })()
+  );
   const a64AsmIr = xaAcrA64FullAsmIr();
   const man = xaAcrA64Manifest(a64AsmIr);
   const vr = xaAcrValidateManifest(man);
@@ -1191,9 +1565,9 @@ export function xaAcrSelftestA64(): unknown {
           })
         );
         if ((!(al_equal(fb, expectedFb)))) {
-          throw new Error(("acr-a64-selftest: frame bytes " + (String(fb) + (" != " + String(expectedFb)))));
+          throw new Error(("acr-a64-selftest: frame bytes " + (al_str(fb) + (" != " + al_str(expectedFb)))));
         } else if ((!(al_equal(mf, expectedFb)))) {
-          throw new Error(("acr-a64-selftest: max frame " + (String(mf) + (" != " + String(expectedFb)))));
+          throw new Error(("acr-a64-selftest: max frame " + (al_str(mf) + (" != " + al_str(expectedFb)))));
         } else if ((!(al_truthy(xaAcrCQuadAfterP(pd, "acr_max_frame", 54321n))))) {
           throw new Error("acr-a64-selftest: acr_max_frame was not patched");
         } else if ((vecp(miss) && al_eq(al_at(miss, 0n), sym("ok")))) {
@@ -1219,7 +1593,7 @@ export function xaAcrSelftestA64(): unknown {
         } else if ((vecp(badOvf) && al_eq(al_at(badOvf, 0n), sym("ok")))) {
           throw new Error("acr-a64-selftest: >1GiB frame overflow accepted");
         } else {
-          return ("acr-a64-selftest ok (" + String(xaListLen(optFns)) + " aarch64 routines, " + String(xaListLen(xaAcrManAsmRoots(man))) + " asm roots, CFG + frame-guard verified)");
+          return ("acr-a64-selftest ok (" + al_str(xaListLen(optFns)) + " aarch64 routines, " + al_str(xaListLen(xaAcrManAsmRoots(man))) + " asm roots, CFG + frame-guard verified)");
         }
       }
     }
