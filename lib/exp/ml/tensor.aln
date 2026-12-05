@@ -1275,6 +1275,14 @@
              (nv (eval-cast-flt dt (f64* dv scale))))
         (eval-scale-row dst-off scale dt (fx+ j 1) d (pvec-set dst (fx+ dst-off j) nv)))))
 
+  ;; Rejects a first CSR offset outside [0, l] as the runtime does, which also covers B = 0 where
+  ;; no per-bag check runs.
+  (def- eval-check-first-offset ((opv any) (l i64) (who str)) -> bool
+    (let ((o0 (pvec-ref opv 0)))
+      (if (or (fx< o0 0) (fx> o0 l))
+        (error (cat "ml-eval-pure: " who " offset out of bounds"))
+        t)))
+
   ;; Loops entries k in [s0, s1) for one bag of embedding-bag forward.
   (def- eval-eb-bag-loop ((tpv any) (vpv any) (wpv any) (v i64) (d i64) (b i64) (k i64) (s1 i64) (dt sym) (dst any)) -> any
     (if (fx>= k s1)
@@ -1315,7 +1323,8 @@
              (vpv (ensure-pure-contiguous-vec vals))
              (opv (ensure-pure-contiguous-vec offs))
              (wpv (if (null w-opt) nil (ensure-pure-contiguous-vec w-opt)))
-             (init (fill-pvec-loop (fx* bsz d) 0.0 (pvec-empty))))
+             (init (fill-pvec-loop (fx* bsz d) 0.0 (pvec-empty)))
+             (_o (eval-check-first-offset opv (pvec-len vpv) "embedding-bag")))
         (eval-eb-bags-loop tpv vpv opv wpv v 0 bsz d mode dt init))))
 
   ;; Loops entries k in [s0, s1) for one bag of embedding-bag backward.
@@ -1355,7 +1364,8 @@
              (vpv (ensure-pure-contiguous-vec vals))
              (opv (ensure-pure-contiguous-vec offs))
              (wpv (if (null w-opt) nil (ensure-pure-contiguous-vec w-opt)))
-             (init (fill-pvec-loop (fx* v d) 0.0 (pvec-empty))))
+             (init (fill-pvec-loop (fx* v d) 0.0 (pvec-empty)))
+             (_o (eval-check-first-offset opv (pvec-len vpv) "embedding-bag-bwd")))
         (eval-eb-bwd-bags-loop gpv vpv opv wpv v 0 bsz d mode dt init))))
 
   ;; Computes sum of squared effective grads for row v of RowWiseAdagrad.
@@ -2217,20 +2227,22 @@
                 (ml (car attrs))
                 (pv-raw (car (cdr attrs)))
                 (pv (if (float-dtype-p dt) (eval-cast-flt dt (to-f64 pv-raw)) (int (to-f64 pv-raw))))
-                (init (fill-pvec-loop (fx* (fx* bsz ml) (car (cdr vsh))) pv (pvec-empty))))
+                (init (fill-pvec-loop (fx* (fx* bsz ml) (car (cdr vsh))) pv (pvec-empty)))
+                (opv (ensure-pure-contiguous-vec offs))
+                (_o (eval-check-first-offset opv (car vsh) "jagged-to-padded")))
            (realize-with-pvec x (eval-j2p-loop (ensure-pure-contiguous-vec vals)
-                                               (ensure-pure-contiguous-vec offs)
-                                               0 bsz ml (car (cdr vsh)) (car vsh) init))))
+                                               opv 0 bsz ml (car (cdr vsh)) (car vsh) init))))
         ((eq op 'padded-to-jagged)
          (let* ((dense (car ins)) (offs (car (cdr ins)))
                 (dsh (tensor-shape dense))
                 (bsz (car dsh)) (ml (car (cdr dsh))) (d (car (cdr (cdr dsh))))
                 (l (car attrs))
                 (zero (if (float-dtype-p dt) 0.0 0))
-                (init (fill-pvec-loop (fx* l d) zero (pvec-empty))))
+                (init (fill-pvec-loop (fx* l d) zero (pvec-empty)))
+                (opv (ensure-pure-contiguous-vec offs))
+                (_o (eval-check-first-offset opv l "padded-to-jagged")))
            (realize-with-pvec x (eval-p2j-loop (ensure-pure-contiguous-vec dense)
-                                               (ensure-pure-contiguous-vec offs)
-                                               0 bsz ml d l init))))
+                                               opv 0 bsz ml d l init))))
         ((eq op 'argsort)
          (let* ((a (car ins))
                 (ax (car attrs))
