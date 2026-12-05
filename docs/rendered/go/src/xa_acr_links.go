@@ -433,6 +433,7 @@ func xaAcrLinksRoutines() any {
 														},
 														[]any{
 															alSym("progn"),
+															[]any{alSym("call-void"), "rt_acr_timer_remove_locked", alSym("w"), alSym("target")},
 															[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("target")}, 16, 0},
 															[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("target")}, 128, 0},
 															[]any{alSym("call-void"), "rt_acr_runq_push_locked", alSym("w"), alSym("target")},

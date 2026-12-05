@@ -318,6 +318,6 @@
            (pp-ns (nth 2 res))
            (churn-ns-per-act (/ churn-ns 2000))
            (pp-ns-per-hop (/ pp-ns 20000)))
-      (print (cat "t51_acr_churn_fastpath OK: churn_ns_per_act=" (str churn-ns-per-act)
+      (print (cat "PASS t51_acr_churn_fastpath: churn_ns_per_act=" (str churn-ns-per-act)
                   " pingpong_ns_per_hop=" (str pp-ns-per-hop)))
       0)))

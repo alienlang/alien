@@ -27,14 +27,17 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Live AF_UNIX session handle to the alien-ml-rt compute daemon.
-;; tmo is the per-wait RPC stall threshold in ms; notify (when set) receives (link-state ok|stalled|dead) events.
+;; tmo is the per-wait RPC timeout/stall threshold in ms; notify (when set) receives (link-state ok|stalled|dead) events.
 (struct RtSess
   (proc i64)
+  (daemon-pid i64)
+  (inner-pid i64)
   (sock i64)
   (backend str)
   (dir str)
   (tmo i64)
-  (notify (? pid)))
+  (notify (? pid))
+  (restart-on-timeout bool))
 
 ;; Generates a positive per-RPC / per-request correlation ID from the monotonic nanosecond clock.
 (def- next-req-id () -> i64 !io
@@ -48,11 +51,62 @@
 (def- int-in-bounds-p ((v any) (lo i64) (hi i64)) -> bool
   (and (numberp v) (not (f64p v)) (>= v lo) (<= v hi)))
 
-;; Closes child stdin and reaps a failed daemon process without blocking.
-(def- cleanup-failed-proc! ((ph i64)) -> bool (!exec !try)
-  (xa-try (lambda () (proc-write ph nil)))
-  (xa-try (lambda () (proc-wait ph)))
+;; Returns a copy of sess with proc, daemon-pid, inner-pid, sock, and dir cleared after reaping.
+(def- rtsess-mark-reaped ((sess RtSess)) -> RtSess
+  (make-rtsess 0 0 0 -1 (rtsess-backend sess) "" (rtsess-tmo sess)
+               (rtsess-notify sess) (rtsess-restart-on-timeout sess)))
+
+;; Extracts the alien-ml-rt OS PID embedded in session dir name "alien-ml-<uid>-<pid>-<nonce>", or 0.
+(def- parse-sess-dir-pid ((sess-dir str)) -> i64
+  (let ((base (sh/basename sess-dir)))
+    (if (strx/starts-with base "alien-ml-")
+      (let* ((rest (sub base 9 (len base)))
+             (parts (strx/split-char rest 45)))
+        (if (fx>= (len parts) 3)
+          (let ((p (strx/parse-int-strict (nth 1 parts))))
+            (if (int-in-bounds-p p 1 2147483647) p 0))
+          0))
+      0)))
+
+;; Sends SIGKILL to os-pid when positive (waking and terminating even SIGSTOPped daemons).
+(def- kill-pid-9! ((os-pid i64)) -> bool (!exec !try)
+  (if (fx> os-pid 0)
+    (progn
+      (xa-try (lambda () (progn (sys-exec (list "kill" "-9" (str os-pid)) "") t)))
+      t)
+    t))
+
+;; Removes a killed daemon's session directory under /dev/shm/alien-ml-* or /tmp/alien-ml-*.
+(def- safe-cleanup-sess-dir! ((sess-dir str)) -> bool (!fs !fs-ro !exec !try)
+  (if (and (fx> (len sess-dir) 0)
+           (or (strx/starts-with sess-dir "/dev/shm/alien-ml-")
+               (strx/starts-with sess-dir "/tmp/alien-ml-"))
+           (not (strx/contains sess-dir "..")))
+    (progn
+      (xa-try (lambda () (sh/rm-rf sess-dir)))
+      t)
+    t))
+
+;; Force-kills a retired/hung/crashed daemon (and distinct inner daemon) BEFORE proc-wait so SIGSTOP cannot hang.
+(def- kill-and-reap-daemon! ((ph i64) (daemon-pid i64) (inner-pid i64)
+                             (sess-dir str)) -> bool (!fs !fs-ro !exec !try)
+  (kill-pid-9! daemon-pid)
+  (if (and (fx> inner-pid 0) (not (fx= inner-pid daemon-pid)))
+    (kill-pid-9! inner-pid)
+    t)
+  (if (fx> ph 0)
+    (progn
+      (xa-try (lambda () (proc-write ph nil)))
+      (xa-try (lambda () (proc-wait ph)))
+      t)
+    t)
+  (safe-cleanup-sess-dir! sess-dir)
   t)
+
+;; Kills and reaps a failed daemon process without blocking.
+(def- cleanup-failed-proc! ((ph i64) (daemon-pid i64) (inner-pid i64)
+                            (sess-dir str)) -> bool (!fs !fs-ro !exec !try)
+  (kill-and-reap-daemon! ph daemon-pid inner-pid sess-dir))
 
 ;; Parses a strict decimal fixnum token within 61-bit signed bounds, returning (ok . i64) or (err . msg).
 (def- parse-i64-res ((tok str) (ctx str)) -> (pair sym any)
@@ -71,35 +125,47 @@
 (def- join-ints ((xs (list i64)) (sep str)) -> str
   (string-join (join-ints-loop xs nil) sep))
 
-;; Spawns alien-ml-rt for backend, reads the READY handshake, and connects AF_UNIX.
-(def- rts-start! ((rt-bin str) (backend str) (tmo i64)) -> (pair sym any) (!net !exec !try)
-  (let ((sp (xa-try (lambda () (proc-spawn (list rt-bin "--backend" backend))))))
+;; Spawns alien-ml-rt via sh exec wrapper to capture its exact OS PID, reads READY, and connects AF_UNIX.
+(def- rts-start! ((rt-bin str) (backend str) (tmo i64) (restart-on-timeout bool)) -> (pair sym any)
+                 (!fs !fs-ro !net !exec !try)
+  (let ((sp (xa-try (lambda () (proc-spawn (list "/bin/sh" "-c" "echo $$; exec \"$@\"" "_"
+                                                 rt-bin "--backend" backend))))))
     (if (not (eq (at sp 0) 'ok))
       (cons 'err (cat "rts-start: proc-spawn failed: " (str (at sp 1))))
       (let* ((ph (at sp 1))
-             (rl (xa-try (lambda () (proc-read-line ph)))))
-        (if (or (not (eq (at rl 0) 'ok)) (null (at rl 1)))
+             (pl (xa-try (lambda () (proc-read-line ph))))
+             (dpid (if (and (eq (at pl 0) 'ok) (stringp (at pl 1)))
+                     (let ((pv (strx/parse-int-strict (strx/trim (at pl 1)))))
+                       (if (int-in-bounds-p pv 1 2147483647) pv 0))
+                     0)))
+        (if (fx<= dpid 0)
           (progn
-            (cleanup-failed-proc! ph)
-            (cons 'err "rts-start: failed to read READY line"))
-          (let* ((line (strx/trim (at rl 1)))
-                 (parts (strx/split-ws line)))
-            (if (or (not (fx= (len parts) 4)) (not (equal (car parts) "READY")))
+            (cleanup-failed-proc! ph 0 0 "")
+            (cons 'err "rts-start: failed to capture daemon PID"))
+          (let ((rl (xa-try (lambda () (proc-read-line ph)))))
+            (if (or (not (eq (at rl 0) 'ok)) (null (at rl 1)))
               (progn
-                (cleanup-failed-proc! ph)
-                (cons 'err (cat "rts-start: malformed READY handshake: " line)))
-              (let* ((sock-path (nth 1 parts))
-                     (sess-dir (nth 2 parts))
-                     (actual-be (nth 3 parts))
-                     (conn (xa-try (lambda () (unix-connect sock-path)))))
-                (if (or (not (eq (at conn 0) 'ok))
-                        (null (at conn 1))
-                        (not (numberp (at conn 1)))
-                        (fx< (at conn 1) 0))
+                (cleanup-failed-proc! ph dpid 0 "")
+                (cons 'err "rts-start: failed to read READY line"))
+              (let* ((line (strx/trim (at rl 1)))
+                     (parts (strx/split-ws line)))
+                (if (or (not (fx= (len parts) 4)) (not (equal (car parts) "READY")))
                   (progn
-                    (cleanup-failed-proc! ph)
-                    (cons 'err (cat "rts-start: unix-connect failed on " sock-path)))
-                  (cons 'ok (make-rtsess ph (at conn 1) actual-be sess-dir tmo nil)))))))))))
+                    (cleanup-failed-proc! ph dpid 0 "")
+                    (cons 'err (cat "rts-start: malformed READY handshake: " line)))
+                  (let* ((sock-path (nth 1 parts))
+                         (sess-dir (nth 2 parts))
+                         (actual-be (nth 3 parts))
+                         (ipid (parse-sess-dir-pid sess-dir))
+                         (conn (xa-try (lambda () (unix-connect sock-path)))))
+                    (if (or (not (eq (at conn 0) 'ok))
+                            (null (at conn 1))
+                            (not (numberp (at conn 1)))
+                            (fx< (at conn 1) 0))
+                      (progn
+                        (cleanup-failed-proc! ph dpid ipid sess-dir)
+                        (cons 'err (cat "rts-start: unix-connect failed on " sock-path)))
+                      (cons 'ok (make-rtsess ph dpid ipid (at conn 1) actual-be sess-dir tmo nil restart-on-timeout)))))))))))))
 
 ;; Sends an optional link-state event to the session's notify actor (the scheduler), if one is attached.
 (def- rts-notify! ((sess RtSess) (state sym)) -> bool (!io !actors)
@@ -108,11 +174,16 @@
       nil
       (progn (send np (list 'link-state state)) t))))
 
-;; Marks the daemon link permanently dead: closes the socket (so every later RPC fails fast), notifies, and returns err.
+;; Marks the daemon link permanently dead (or flags restart in restart-on-timeout mode) and closes the socket.
 (def- rts-link-dead! ((sess RtSess) (msg str)) -> (pair sym any) (!io !net !actors !try)
-  (xa-try (lambda () (unix-close (rtsess-sock sess))))
-  (rts-notify! sess 'dead)
-  (cons 'err (cat "rts-link: " msg)))
+  (if (fx>= (rtsess-sock sess) 0)
+    (xa-try (lambda () (unix-close (rtsess-sock sess))))
+    nil)
+  (if (rtsess-restart-on-timeout sess)
+    (cons 'err (cat "rts-restart: " msg))
+    (progn
+      (rts-notify! sess 'dead)
+      (cons 'err (cat "rts-link: " msg)))))
 
 ;; Returns the request-ID token of a daemon reply body (the text after "OK " or "ERR ").
 (def- reply-id-token ((rest str)) -> str
@@ -137,14 +208,10 @@
          (cons 'desync (cat "response id mismatch: " rid)))))
     (t (cons 'desync (cat "malformed daemon reply: " (if (fx> (len resp) 64) (sub resp 0 64) resp))))))
 
-;; Waits for the reply to request id-str without ever abandoning it while the daemon is alive: each wait of tmo ms
-;; that expires reports the link 'stalled once (so the scheduler fails closed with 503), and the matching reply
-;; reports 'ok again. A late reply therefore always lands on its own request and the stream can never desync.
-;; EOF, a socket error, an over-long line, or an out-of-order/malformed reply marks the link dead (fail closed),
-;; as does a timeout with no listener attached (startup), so a hung daemon cannot block startup forever.
-(def- rts-await-reply! ((sess RtSess) (id-str str) (stalled bool)) -> (pair sym any) (!io !net !actors !try)
-  (let* ((tmo (rtsess-tmo sess))
-         (t0 (sys-time-ns))
+;; Waits for the reply to request id-str. In fail-closed mode, a timeout reports 'stalled and waits so late replies
+;; never desync; in restart-on-timeout mode, a timeout returns rts-restart so the worker kills and replaces the daemon.
+(def- rts-await-reply! ((sess RtSess) (id-str str) (stalled bool) (tmo i64)) -> (pair sym any) (!io !net !actors !try)
+  (let* ((t0 (sys-time-ns))
          (rd (xa-try (lambda () (unix-read-line-bounded (rtsess-sock sess) 8388608 tmo)))))
     (cond
       ((and (eq (at rd 0) 'ok) (stringp (at rd 1)))
@@ -154,22 +221,30 @@
            (progn
              (if stalled (rts-notify! sess 'ok) nil)
              cr))))
+      ((rtsess-restart-on-timeout sess)
+       (rts-link-dead! sess (cat "rts-rpc: daemon timed out or failed within " (str tmo) " ms")))
       ((< (- (sys-time-ns) t0) (* tmo 1000000))
        (rts-link-dead! sess "rts-rpc: runtime daemon connection closed or failed"))
       ((null (rtsess-notify sess))
        (rts-link-dead! sess (cat "rts-rpc: no daemon reply within " (str tmo) " ms")))
       (t
        (if stalled nil (rts-notify! sess 'stalled))
-       (rts-await-reply! sess id-str t)))))
+       (rts-await-reply! sess id-str t tmo)))))
+
+;; Sends one V1 framed ASCII RPC line over AF_UNIX with explicit timeout tmo.
+(def- rts-rpc-with-tmo! ((sess RtSess) (cmd str) (tmo i64)) -> (pair sym any) (!io !net !actors !try)
+  (if (fx< (rtsess-sock sess) 0)
+    (rts-link-dead! sess "rts-rpc: session closed")
+    (let* ((id-str (str (next-rpc-id)))
+           (wire (cat "V1 " id-str " " cmd "\n"))
+           (wr (xa-try (lambda () (unix-write-bounded (rtsess-sock sess) wire tmo)))))
+      (if (or (not (eq (at wr 0) 'ok)) (null (at wr 1)))
+        (rts-link-dead! sess "rts-rpc: socket write failed")
+        (rts-await-reply! sess id-str nil tmo)))))
 
 ;; Sends one V1 framed ASCII RPC line over AF_UNIX and returns its id-matched (ok . payload) or (err . msg) reply.
 (def- rts-rpc! ((sess RtSess) (cmd str)) -> (pair sym any) (!io !net !actors !try)
-  (let* ((id-str (str (next-rpc-id)))
-         (wire (cat "V1 " id-str " " cmd "\n"))
-         (wr (xa-try (lambda () (unix-write-bounded (rtsess-sock sess) wire (rtsess-tmo sess))))))
-    (if (or (not (eq (at wr 0) 'ok)) (null (at wr 1)))
-      (rts-link-dead! sess "rts-rpc: socket write failed")
-      (rts-await-reply! sess id-str nil))))
+  (rts-rpc-with-tmo! sess cmd (rtsess-tmo sess)))
 
 ;; Sends an RPC expecting an integer handle/ID payload.
 (def- rts-rpc-i64! ((sess RtSess) (cmd str) (ctx str)) -> (pair sym any) (!io !net !actors !try)
@@ -199,17 +274,50 @@
           (cons 'err "rts-info: missing active_handles or active_blobs")
           (cons 'ok (cons ah ab)))))))
 
-;; Sends SHUTDOWN, closes the AF_UNIX socket and child stdin, and reaps the daemon once it acknowledged SHUTDOWN.
-;; After a failed SHUTDOWN (dead link) the reap is skipped: a live daemon would block in accept() forever, and the
-;; exiting server's PR_SET_PDEATHSIG terminates it instead.
-(def- rts-stop! ((sess RtSess)) -> bool (!io !net !actors !exec !try)
-  (let ((r (rts-rpc! sess "SHUTDOWN")))
+;; Sends bounded SHUTDOWN, closes the socket, kills+reaps if hung/dead, and returns a cleared RtSess (no-op if already reaped).
+(def- rts-stop! ((sess RtSess)) -> RtSess (!io !fs !fs-ro !net !actors !exec !try)
+  (if (and (fx<= (rtsess-proc sess) 0)
+           (fx<= (rtsess-daemon-pid sess) 0)
+           (fx<= (rtsess-inner-pid sess) 0)
+           (fx< (rtsess-sock sess) 0))
+    sess
+    (let* ((sd-tmo (if (fx< (rtsess-tmo sess) 2000) (rtsess-tmo sess) 2000))
+           (r (if (fx>= (rtsess-sock sess) 0)
+                (rts-rpc-with-tmo! (rtsess-with-notify sess nil) "SHUTDOWN" sd-tmo)
+                (cons 'err "session closed"))))
+      (if (fx>= (rtsess-sock sess) 0)
+        (xa-try (lambda () (unix-close (rtsess-sock sess))))
+        nil)
+      (if (eq (car r) 'ok)
+        (progn
+          (if (fx> (rtsess-proc sess) 0)
+            (progn
+              (xa-try (lambda () (proc-write (rtsess-proc sess) nil)))
+              (xa-try (lambda () (proc-wait (rtsess-proc sess)))))
+            nil)
+          (rtsess-mark-reaped sess))
+        (progn
+          (kill-and-reap-daemon! (rtsess-proc sess)
+                                 (rtsess-daemon-pid sess)
+                                 (rtsess-inner-pid sess)
+                                 (rtsess-dir sess))
+          (rtsess-mark-reaped sess))))))
+
+;; Immediately closes a hung/retired daemon's socket, SIGKILLs+reaps it, removes its session dir, and returns a cleared RtSess.
+(def- rts-abort! ((sess RtSess)) -> RtSess (!io !fs !fs-ro !net !exec !try)
+  (if (fx>= (rtsess-sock sess) 0)
     (xa-try (lambda () (unix-close (rtsess-sock sess))))
-    (xa-try (lambda () (proc-write (rtsess-proc sess) nil)))
-    (if (eq (car r) 'ok)
-      (xa-try (lambda () (proc-wait (rtsess-proc sess))))
-      nil)
-    t))
+    nil)
+  (if (or (fx> (rtsess-proc sess) 0)
+          (fx> (rtsess-daemon-pid sess) 0)
+          (fx> (rtsess-inner-pid sess) 0)
+          (fx> (len (rtsess-dir sess)) 0))
+    (kill-and-reap-daemon! (rtsess-proc sess)
+                           (rtsess-daemon-pid sess)
+                           (rtsess-inner-pid sess)
+                           (rtsess-dir sess))
+    nil)
+  (rtsess-mark-reaped sess))
 
 ;; Frees a single daemon buffer handle (best-effort).
 (def- rts-free! ((sess RtSess) (h i64)) -> bool (!io !net !actors !try)
@@ -395,14 +503,16 @@
   (reply-pid pid)
   (ref i64)
   (req rs/PredictRequest)
-  (enqueue-ns i64))
+  (enqueue-ns i64)
+  (req-deadline-ns i64))
 
 ;; Raw unparsed prediction request staged behind a pending hot reload so it validates against the post-reload schema.
 (struct RawPredReq
   (reply-pid pid)
   (ref i64)
   (body str)
-  (enqueue-ns i64))
+  (enqueue-ns i64)
+  (req-deadline-ns i64))
 
 ;; Queued atomic hot-reload command awaiting pre-reload drain.
 (struct PendingReload
@@ -484,59 +594,93 @@
         (let ((h (cdr ru)))
           (upload-dense-params! sess dn-map raw-m (cdr ks) (cons h acc-hs) (cons h all-hs)))))))
 
-;; Loads, SHA-256 verifies, uploads, and pre-compiles a standalone DLRM inference bundle without touching any active model.
+;; Returns t iff POSIX stat mode indicates a regular file (S_IFREG).
+(def- stat-regular-file-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 32768))
+
+;; Returns t iff POSIX stat mode indicates a directory (S_IFDIR).
+(def- stat-dir-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 16384))
+
+;; Verifies path via sys-stat is a regular file within max-bytes before reading so FIFOs/devices never block.
+(def- read-regular-file-checked! ((path str) (label str) (max-bytes i64)) -> (pair sym any) (!fs-ro !try)
+  (let ((sr (xa-try (lambda () (sys-stat path)))))
+    (cond
+      ((not (eq (at sr 0) 'ok))
+       (cons 'err (cat "load-infer-bundle: failed to stat " label ": " (str (at sr 1)))))
+      ((null (at sr 1))
+       (cons 'err (cat "load-infer-bundle: " label " not found")))
+      (t
+       (let* ((st (at sr 1))
+              (fsize (nth 0 st))
+              (mode (nth 2 st)))
+         (cond
+           ((not (stat-regular-file-p mode))
+            (cons 'err (cat "load-infer-bundle: " label " must be a regular file")))
+           ((or (< fsize 0) (> fsize max-bytes))
+            (cons 'err (cat "load-infer-bundle: " label " size exceeds maximum limit")))
+           (t
+            (let ((rr (xa-try (lambda () (read-file path)))))
+              (if (eq (at rr 0) 'ok)
+                (cons 'ok (at rr 1))
+                (cons 'err (cat "load-infer-bundle: failed to read " label ": " (str (at rr 1)))))))))))))
+
+;; Loads, regular-file checks, SHA-256 verifies, uploads, and pre-compiles a standalone DLRM inference bundle.
 (def- load-model-bundle! ((sess RtSess) (bundle-dir str)) -> (pair sym any) (!io !fs !fs-ro !net !actors !try)
-  (let* ((m-path (sh/path-join bundle-dir "manifest.json"))
-         (w-path (sh/path-join bundle-dir "weights.safetensors"))
-         (mr (xa-try (lambda () (read-file m-path)))))
-    (if (not (eq (at mr 0) 'ok))
-      (cons 'err (cat "load-infer-bundle: failed to read manifest.json: " (str (at mr 1))))
-      (let ((wr (xa-try (lambda () (read-file w-path)))))
-        (if (not (eq (at wr 0) 'ok))
-          (cons 'err (cat "load-infer-bundle: failed to read weights.safetensors: " (str (at wr 1))))
-          (let ((rd-try (xa-try (lambda () (rs/decode-infer-bundle-bytes (at mr 1) (at wr 1))))))
-            (if (not (eq (at rd-try 0) 'ok))
-              (cons 'err (cat "load-infer-bundle: decode error: " (str (at rd-try 1))))
-              (let ((rd (at rd-try 1)))
-                (if (eq (car rd) 'err)
-                  rd
-                  (let* ((res (cdr rd))
-                         (ver (nth 0 res))
-                         (cfg (nth 1 res))
-                         (tree (nth 2 res))
-                         (raw-m (nth 3 res))
-                         (dn-map (get tree "dense"))
-                         (tnames (rec/dlrmcfg-table-names cfg))
-                         (tsizes (rec/dlrmcfg-table-sizes cfg))
-                         (d (rec/dlrmcfg-embedding-dim cfg))
-                         (dn-ks (map-keys dn-map))
-                         (usp (upload-sparse-tables! sess raw-m tnames tsizes d (map) nil)))
-                    (if (eq (car usp) 'err)
-                      (progn
-                        (free-handles-best-effort! sess (cdr (cdr usp)))
-                        (cons 'err (car (cdr usp))))
-                      (let* ((sp-hs-map (car (cdr usp)))
-                             (hs1 (cdr (cdr usp)))
-                             (udn (upload-dense-params! sess dn-map raw-m dn-ks nil hs1)))
-                        (if (eq (car udn) 'err)
+  (let ((dsr (xa-try (lambda () (sys-stat bundle-dir)))))
+    (if (or (not (eq (at dsr 0) 'ok)) (null (at dsr 1)) (not (stat-dir-p (nth 2 (at dsr 1)))))
+      (cons 'err (cat "load-infer-bundle: bundle path is not a readable directory: " bundle-dir))
+      (let* ((m-path (sh/path-join bundle-dir "manifest.json"))
+             (w-path (sh/path-join bundle-dir "weights.safetensors"))
+             (mr (read-regular-file-checked! m-path "manifest.json" 16777216)))
+        (if (eq (car mr) 'err)
+          mr
+          (let ((wr (read-regular-file-checked! w-path "weights.safetensors" 4294967296)))
+            (if (eq (car wr) 'err)
+              wr
+              (let ((rd-try (xa-try (lambda () (rs/decode-infer-bundle-bytes (cdr mr) (cdr wr))))))
+                (if (not (eq (at rd-try 0) 'ok))
+                  (cons 'err (cat "load-infer-bundle: decode error: " (str (at rd-try 1))))
+                  (let ((rd (at rd-try 1)))
+                    (if (eq (car rd) 'err)
+                      rd
+                      (let* ((res (cdr rd))
+                             (ver (nth 0 res))
+                             (cfg (nth 1 res))
+                             (tree (nth 2 res))
+                             (raw-m (nth 3 res))
+                             (dn-map (get tree "dense"))
+                             (tnames (rec/dlrmcfg-table-names cfg))
+                             (tsizes (rec/dlrmcfg-table-sizes cfg))
+                             (d (rec/dlrmcfg-embedding-dim cfg))
+                             (dn-ks (map-keys dn-map))
+                             (usp (upload-sparse-tables! sess raw-m tnames tsizes d (map) nil)))
+                        (if (eq (car usp) 'err)
                           (progn
-                            (free-handles-best-effort! sess (cdr (cdr udn)))
-                            (cons 'err (car (cdr udn))))
-                          (let* ((dn-hs (car (cdr udn)))
-                                 (hs2 (cdr (cdr udn)))
-                                 (triu-vals (ten/tensor-to-list (rec/dlrm-triu-indices (len tnames))))
-                                 (rtriu (rts-upload-i64-list! sess triu-vals)))
-                            (if (eq (car rtriu) 'err)
+                            (free-handles-best-effort! sess (cdr (cdr usp)))
+                            (cons 'err (car (cdr usp))))
+                          (let* ((sp-hs-map (car (cdr usp)))
+                                 (hs1 (cdr (cdr usp)))
+                                 (udn (upload-dense-params! sess dn-map raw-m dn-ks nil hs1)))
+                            (if (eq (car udn) 'err)
                               (progn
-                                (free-handles-best-effort! sess hs2)
-                                (cons 'err (cat "upload triu indices failed: " (str (cdr rtriu)))))
-                              (let* ((mdl0 (make-activemodel ver cfg sp-hs-map dn-ks dn-hs (cdr rtriu) (map)))
-                                     (rplan (get-or-compile-plan! sess mdl0 1)))
-                                (if (eq (car rplan) 'err)
+                                (free-handles-best-effort! sess (cdr (cdr udn)))
+                                (cons 'err (car (cdr udn))))
+                              (let* ((dn-hs (car (cdr udn)))
+                                     (hs2 (cdr (cdr udn)))
+                                     (triu-vals (ten/tensor-to-list (rec/dlrm-triu-indices (len tnames))))
+                                     (rtriu (rts-upload-i64-list! sess triu-vals)))
+                                (if (eq (car rtriu) 'err)
                                   (progn
-                                    (free-active-model! sess mdl0)
-                                    (cons 'err (cat "precompile plan failed: " (str (cdr rplan)))))
-                                  (cons 'ok (cdr (cdr rplan))))))))))))))))))))
+                                    (free-handles-best-effort! sess hs2)
+                                    (cons 'err (cat "upload triu indices failed: " (str (cdr rtriu)))))
+                                  (let* ((mdl0 (make-activemodel ver cfg sp-hs-map dn-ks dn-hs (cdr rtriu) (map)))
+                                         (rplan (get-or-compile-plan! sess mdl0 1)))
+                                    (if (eq (car rplan) 'err)
+                                      (progn
+                                        (free-active-model! sess mdl0)
+                                        (cons 'err (cat "precompile plan failed: " (str (cdr rplan)))))
+                                      (cons 'ok (cdr (cdr rplan))))))))))))))))))))))
 
 ;; Runs fused C11 EMBEDDING_BAG for one sparse table at padded batch size bucket-b, freeing temp index handles.
 (def- eval-sparse-table! ((sess RtSess) (tbl-h i64) (vocab i64) (d i64) (mode-code i64)
@@ -691,10 +835,34 @@
 (def- batch-err-tag ((msg str)) -> sym
   (if (strx/contains msg "rts-link: ") 'predict-unavail 'predict-err))
 
+;; Kills a timed-out/failed daemon, starts a fresh one, reloads active-dir, and reports the new PID to sched.
+;; Returns (list 'ok sess1 mdl1) on success or (list 'err msg reaped-sess) on failure so reaped PIDs are never reused.
+(def- restart-daemon-and-reload! ((sched-pid pid) (old-sess RtSess) (rt-bin str)
+                                  (backend str) (active-dir str)) -> (list any)
+                                 (!io !fs !fs-ro !net !exec !actors !try)
+  (let ((reaped (rts-abort! old-sess)))
+    (send sched-pid (list 'daemon-active 0 0 0 ""))
+    (let ((rs (rts-start! rt-bin backend (rtsess-tmo old-sess) t)))
+      (if (eq (car rs) 'err)
+        (list 'err (str (cdr rs)) reaped)
+        (let* ((sess1 (rtsess-with-notify (cdr rs) sched-pid))
+               (_da (send sched-pid (list 'daemon-active (rtsess-daemon-pid sess1)
+                                          (rtsess-inner-pid sess1) (rtsess-proc sess1)
+                                          (rtsess-dir sess1))))
+               (rm (load-model-bundle! sess1 active-dir)))
+          (if (eq (car rm) 'err)
+            (let ((reaped1 (rts-abort! sess1)))
+              (send sched-pid (list 'daemon-active 0 0 0 ""))
+              (list 'err (str (cdr rm)) reaped1))
+            (list 'ok sess1 (cdr rm))))))))
+
 ;; Executes one dispatched micro-batch on the worker, replying directly to handlers and notifying sched.
+;; In restart-on-timeout mode, a daemon timeout/IO fault kills and replaces the daemon before releasing the worker.
+;; Returns (cons next-sess next-mdl).
 (def- worker-run-batch! ((sess RtSess) (mdl ActiveModel) (max-batch i64)
-                         (sched-pid pid) (batch-id i64) (qs (list QueuedReq))) -> ActiveModel
-                        (!io !fs !fs-ro !net !actors !try)
+                         (rt-bin str) (backend str) (active-dir str)
+                         (sched-pid pid) (batch-id i64) (qs (list QueuedReq))) -> (pair RtSess ActiveModel)
+                        (!io !fs !fs-ro !net !exec !actors !try)
   (let ((tr (xa-try
               (lambda ()
                 (let* ((reqs (queued-to-reqs qs nil))
@@ -708,20 +876,31 @@
                   (if (eq (nth 0 exec-r) 'err)
                     (let ((emsg (str (nth 1 exec-r))))
                       (reply-batch-err-loop qs (batch-err-tag emsg) emsg)
-                      (send sched-pid (list 'batch-done batch-id 'err (len qs) 0 nil))
-                      mdl2)
+                      (if (and (rtsess-restart-on-timeout sess) (strx/contains emsg "rts-restart: "))
+                        (let ((rr (restart-daemon-and-reload! sched-pid sess rt-bin backend active-dir)))
+                          (if (eq (nth 0 rr) 'ok)
+                            (progn
+                              (send sched-pid (list 'batch-done batch-id 'err (len qs) 0 nil))
+                              (cons (nth 1 rr) (nth 2 rr)))
+                            (let ((reaped (nth 2 rr)))
+                              (rts-notify! reaped 'dead)
+                              (send sched-pid (list 'batch-done batch-id 'err (len qs) 0 nil))
+                              (cons reaped mdl2))))
+                        (progn
+                          (send sched-pid (list 'batch-done batch-id 'err (len qs) 0 nil))
+                          (cons (if (strx/contains emsg "rts-link: ") (rtsess-with-sock sess -1) sess) mdl2))))
                     (let* ((flat-logits (nth 1 exec-r))
                            (per-req-logits (rs/split-predict-outputs flat-logits (rs/coalescedbatch-split-lengths batch)))
                            (now-ns (sys-time-ns))
                            (lats (reply-batch-ok-loop qs per-req-logits (activemodel-version mdl2) b-size now-ns nil)))
                       (send sched-pid (list 'batch-done batch-id 'ok (len qs) b-size lats))
-                      mdl2)))))))
+                      (cons sess mdl2))))))))
     (if (eq (at tr 0) 'ok)
       (at tr 1)
       (let ((emsg (cat "batch execution error: " (str (at tr 1)))))
         (reply-batch-err-loop qs (batch-err-tag emsg) emsg)
         (send sched-pid (list 'batch-done batch-id 'err (len qs) 0 nil))
-        mdl))))
+        (cons sess mdl)))))
 
 ;; Waits for the scheduler's commit/abort verdict on a staged reload (the LOW-2 fence), defaulting to abort.
 (def- await-reload-verdict ((ref i64)) -> sym (!io !actors)
@@ -732,63 +911,125 @@
 
 ;; Executes one fenced hot reload: loads the new bundle beside the live model, asks the scheduler to commit, then
 ;; frees the old model (commit) or the staged one (abort, e.g. the client already got 504), never both.
-(def- worker-do-reload! ((sess RtSess) (mdl ActiveModel) (sched-pid pid)
-                         (reply-pid pid) (ref i64) (new-dir str)) -> ActiveModel
-                        (!io !fs !fs-ro !net !actors !try)
+;; Returns (list next-sess next-mdl next-active-dir).
+(def- worker-do-reload! ((sess RtSess) (mdl ActiveModel) (rt-bin str) (backend str) (active-dir str)
+                         (sched-pid pid) (reply-pid pid) (ref i64) (new-dir str)) -> (list any)
+                        (!io !fs !fs-ro !net !exec !actors !try)
   (let ((tr (xa-try (lambda () (load-model-bundle! sess new-dir)))))
     (if (or (not (eq (at tr 0) 'ok)) (eq (car (at tr 1)) 'err))
       (let ((msg (if (eq (at tr 0) 'ok) (str (cdr (at tr 1))) (cat "reload error: " (str (at tr 1))))))
-        (send sched-pid (list 'reload-done reply-pid ref 'err msg))
-        mdl)
+        (if (and (rtsess-restart-on-timeout sess) (strx/contains msg "rts-restart: "))
+          (let ((rr (restart-daemon-and-reload! sched-pid sess rt-bin backend active-dir)))
+            (if (eq (nth 0 rr) 'ok)
+              (progn
+                (send sched-pid (list 'reload-done reply-pid ref 'err msg))
+                (list (nth 1 rr) (nth 2 rr) active-dir))
+              (let ((reaped (nth 2 rr)))
+                (rts-notify! reaped 'dead)
+                (send sched-pid (list 'reload-done reply-pid ref 'err msg))
+                (list reaped mdl active-dir))))
+          (progn
+            (send sched-pid (list 'reload-done reply-pid ref 'err msg))
+            (list (if (strx/contains msg "rts-link: ") (rtsess-with-sock sess -1) sess) mdl active-dir))))
       (let ((new-mdl (cdr (at tr 1))))
         (send sched-pid (list 'reload-staged (self) ref (activemodel-version new-mdl) (activemodel-cfg new-mdl)))
         (if (eq (await-reload-verdict ref) 'commit)
           (progn
             (free-active-model! sess mdl)
             (send sched-pid (list 'reload-done reply-pid ref 'ok ""))
-            new-mdl)
+            (list sess new-mdl new-dir))
           (progn
             (free-active-model! sess new-mdl)
             (send sched-pid (list 'reload-done reply-pid ref 'cancelled "reload cancelled after client timeout"))
-            mdl))))))
+            (list sess mdl active-dir)))))))
 
-;; Answers a /readyz probe with live daemon INFO counts: (probe-done ok active-handles active-blobs) or (probe-done err msg).
-(def- worker-probe! ((sess RtSess) (sched-pid pid)) -> bool (!io !net !actors !try)
-  (let ((ri (xa-try (lambda () (rts-info-leaks! sess)))))
+;; Answers a /readyz probe with live daemon INFO counts; in restart mode, kills/restarts/reloads on timeout/IO fault.
+;; Returns (cons next-sess next-mdl).
+(def- worker-probe! ((sess RtSess) (mdl ActiveModel) (rt-bin str) (backend str)
+                     (active-dir str) (sched-pid pid)) -> (pair RtSess ActiveModel)
+                    (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((ri (xa-try (lambda () (rts-info-leaks! sess))))
+         (err-msg (cond
+                    ((not (eq (at ri 0) 'ok)) (cat "runtime probe error: " (str (at ri 1))))
+                    ((eq (car (at ri 1)) 'ok) "")
+                    (t (str (cdr (at ri 1)))))))
     (cond
-      ((not (eq (at ri 0) 'ok))
-       (send sched-pid (list 'probe-done 'err (cat "runtime probe error: " (str (at ri 1))) 0)))
-      ((eq (car (at ri 1)) 'ok)
-       (send sched-pid (list 'probe-done 'ok (car (cdr (at ri 1))) (cdr (cdr (at ri 1))))))
-      (t (send sched-pid (list 'probe-done 'err (str (cdr (at ri 1))) 0))))
-    t))
+      ((fx= (len err-msg) 0)
+       (let ((counts (cdr (at ri 1))))
+         (send sched-pid (list 'probe-done 'ok (car counts) (cdr counts)))
+         (cons sess mdl)))
+      ((and (rtsess-restart-on-timeout sess)
+            (or (not (eq (at ri 0) 'ok)) (strx/contains err-msg "rts-restart: ")))
+       (let ((rr (restart-daemon-and-reload! sched-pid sess rt-bin backend active-dir)))
+         (if (eq (nth 0 rr) 'ok)
+           (let* ((sess1 (nth 1 rr))
+                  (mdl1 (nth 2 rr))
+                  (ri2 (xa-try (lambda () (rts-info-leaks! sess1)))))
+             (if (and (eq (at ri2 0) 'ok) (eq (car (at ri2 1)) 'ok))
+               (let ((counts (cdr (at ri2 1))))
+                 (send sched-pid (list 'probe-done 'ok (car counts) (cdr counts)))
+                 (cons sess1 mdl1))
+               (let* ((m2 (if (eq (at ri2 0) 'ok) (str (cdr (at ri2 1))) (str (at ri2 1))))
+                      (reaped1 (rts-abort! sess1)))
+                 (send sched-pid (list 'daemon-active 0 0 0 ""))
+                 (rts-notify! reaped1 'dead)
+                 (send sched-pid (list 'probe-done 'err m2 0))
+                 (cons reaped1 mdl1))))
+           (let ((rmsg (nth 1 rr))
+                 (reaped (nth 2 rr)))
+             (rts-notify! reaped 'dead)
+             (send sched-pid (list 'probe-done 'err rmsg 0))
+             (cons reaped mdl)))))
+      (t
+       (send sched-pid (list 'probe-done 'err err-msg 0))
+       (cons (if (strx/contains err-msg "rts-link: ") (rtsess-with-sock sess -1) sess) mdl)))))
 
 ;; Tail-recursive execution worker actor owning RtSess and ActiveModel exclusively.
-(def- worker-loop ((sess RtSess) (mdl ActiveModel) (max-batch i64)) -> sym (!io !fs !fs-ro !net !actors !exec !try)
+(def- worker-loop ((sess RtSess) (mdl ActiveModel) (max-batch i64)
+                   (rt-bin str) (backend str) (active-dir str)) -> sym (!io !fs !fs-ro !net !actors !exec !try)
   (let* ((msg (recv))
          (tag (if (pairp msg) (car msg) nil)))
     (cond
       ((eq tag 'attach)
-       (worker-loop (rtsess-with-notify sess (nth 1 msg)) mdl max-batch))
+       (worker-loop (rtsess-with-notify sess (nth 1 msg)) mdl max-batch rt-bin backend active-dir))
       ((eq tag 'run-batch)
-       (let ((mdl2 (worker-run-batch! sess mdl max-batch (nth 1 msg) (nth 2 msg) (nth 3 msg))))
-         (worker-loop sess mdl2 max-batch)))
+       (let ((res (worker-run-batch! sess mdl max-batch rt-bin backend active-dir
+                                     (nth 1 msg) (nth 2 msg) (nth 3 msg))))
+         (worker-loop (car res) (cdr res) max-batch rt-bin backend active-dir)))
       ((eq tag 'do-reload)
-       (let ((mdl2 (worker-do-reload! sess mdl (nth 1 msg) (nth 2 msg) (nth 3 msg) (nth 4 msg))))
-         (worker-loop sess mdl2 max-batch)))
+       (let ((res (worker-do-reload! sess mdl rt-bin backend active-dir
+                                     (nth 1 msg) (nth 2 msg) (nth 3 msg) (nth 4 msg))))
+         (worker-loop (nth 0 res) (nth 1 res) max-batch rt-bin backend (nth 2 res))))
       ((eq tag 'probe)
-       (worker-probe! sess (nth 1 msg))
-       (worker-loop sess mdl max-batch))
+       (let ((res (worker-probe! sess mdl rt-bin backend active-dir (nth 1 msg))))
+         (worker-loop (car res) (cdr res) max-batch rt-bin backend active-dir)))
       ((eq tag 'stop-worker)
        (let* ((sched-pid (nth 1 msg))
-              (_fm (free-active-model! sess mdl))
-              (ri (rts-info-leaks! sess))
-              (ah (if (eq (car ri) 'ok) (car (cdr ri)) -1))
-              (ab (if (eq (car ri) 'ok) (cdr (cdr ri)) -1))
-              (_st (rts-stop! sess)))
-         (send sched-pid (list 'worker-stopped ah ab))
-         'stopped))
-      (t (worker-loop sess mdl max-batch)))))
+              (stop-sess (rtsess-with-notify sess nil)))
+         (if (fx< (rtsess-sock stop-sess) 0)
+           (progn
+             (rts-stop! stop-sess)
+             (send sched-pid (list 'daemon-active 0 0 0 ""))
+             (send sched-pid (list 'worker-stopped -1 -1))
+             'stopped)
+           (let* ((sd-tmo (if (fx< (rtsess-tmo stop-sess) 2000) (rtsess-tmo stop-sess) 2000))
+                  (fast-sess (rtsess-with-tmo stop-sess sd-tmo))
+                  (ri0 (rts-info-leaks! fast-sess)))
+             (if (eq (car ri0) 'err)
+               (progn
+                 (rts-abort! fast-sess)
+                 (send sched-pid (list 'daemon-active 0 0 0 ""))
+                 (send sched-pid (list 'worker-stopped -1 -1))
+                 'stopped)
+               (let* ((_fm (free-active-model! fast-sess mdl))
+                      (ri (rts-info-leaks! fast-sess))
+                      (ah (if (eq (car ri) 'ok) (car (cdr ri)) -1))
+                      (ab (if (eq (car ri) 'ok) (cdr (cdr ri)) -1))
+                      (_st (rts-stop! fast-sess)))
+                 (send sched-pid (list 'daemon-active 0 0 0 ""))
+                 (send sched-pid (list 'worker-stopped ah ab))
+                 'stopped))))))
+      (t (worker-loop sess mdl max-batch rt-bin backend active-dir)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Non-Blocking Admission Scheduler & Dynamic Micro-Batcher Actor
@@ -801,6 +1042,12 @@
   (worker pid)
   (worker-alive bool)
   (worker-busy bool)
+  (worker-daemon-pid i64)
+  (worker-inner-pid i64)
+  (worker-proc-h i64)
+  (worker-sess-dir str)
+  (restart-on-timeout bool)
+  (shutdown-nudged bool)
   (in-flight-qs (list QueuedReq))
   (in-flight-reload (? PendingReload))
   (cfg rec/DlrmCfg)
@@ -878,22 +1125,120 @@
         (cancel-raw-list (cdr xs) target-pid target-ref acc (fx+ rem-r 1))
         (cancel-raw-list (cdr xs) target-pid target-ref (cons q acc) rem-r)))))
 
-;; Validates staged RawPredReqs against the current active schema, returning (list valid-fifo telem' n-reqs n-items).
+;; Validates staged RawPredReqs against the current active schema, pruning expired entries first.
+;; Returns (list valid-fifo telem' n-reqs n-items).
 (def- promote-staged-loop ((xs (list RawPredReq)) (nd i64) (ns i64) (max-batch i64) (ts (list i64))
-                           (telem rs/ServeTelemetry) (acc (list QueuedReq))
+                           (now-ns i64) (telem rs/ServeTelemetry) (acc (list QueuedReq))
                            (n-reqs i64) (n-items i64)) -> (list any) (!io !actors)
   (if (null xs)
     (list (reverse acc) telem n-reqs n-items)
-    (let* ((raw (car xs))
-           (rp (rs/parse-predict-request-opts (rawpredreq-body raw) nd ns max-batch ts)))
-      (if (eq (car rp) 'err)
+    (let ((raw (car xs)))
+      (if (>= now-ns (rawpredreq-req-deadline-ns raw))
         (progn
-          (send (rawpredreq-reply-pid raw) (list 'bad-request (rawpredreq-ref raw) (str (cdr rp))))
-          (promote-staged-loop (cdr xs) nd ns max-batch ts (rs/telemetry-record-error telem) acc n-reqs n-items))
-        (let* ((req (cdr rp))
-               (ni (len (rs/predictrequest-items req)))
-               (q (make-queuedreq (rawpredreq-reply-pid raw) (rawpredreq-ref raw) req (rawpredreq-enqueue-ns raw))))
-          (promote-staged-loop (cdr xs) nd ns max-batch ts telem (cons q acc) (fx+ n-reqs 1) (fx+ n-items ni)))))))
+          (send (rawpredreq-reply-pid raw) (list 'predict-timeout (rawpredreq-ref raw) "prediction timed out"))
+          (promote-staged-loop (cdr xs) nd ns max-batch ts now-ns
+                               (rs/telemetry-record-error telem) acc n-reqs n-items))
+        (let ((rp (rs/parse-predict-request-opts (rawpredreq-body raw) nd ns max-batch ts)))
+          (if (eq (car rp) 'err)
+            (progn
+              (send (rawpredreq-reply-pid raw) (list 'bad-request (rawpredreq-ref raw) (str (cdr rp))))
+              (promote-staged-loop (cdr xs) nd ns max-batch ts now-ns
+                                   (rs/telemetry-record-error telem) acc n-reqs n-items))
+            (let* ((req (cdr rp))
+                   (ni (len (rs/predictrequest-items req)))
+                   (q (make-queuedreq (rawpredreq-reply-pid raw) (rawpredreq-ref raw) req
+                                      (rawpredreq-enqueue-ns raw) (rawpredreq-req-deadline-ns raw))))
+              (promote-staged-loop (cdr xs) nd ns max-batch ts now-ns telem
+                                   (cons q acc) (fx+ n-reqs 1) (fx+ n-items ni)))))))))
+
+;; Prunes expired QueuedReqs (now-ns >= req-deadline-ns), sending 504 'predict-timeout immediately.
+;; Returns (list kept-fifo telem' n-reqs n-items).
+(def- prune-expired-ready-loop ((xs (list QueuedReq)) (now-ns i64) (telem rs/ServeTelemetry)
+                                (acc (list QueuedReq)) (n-reqs i64) (n-items i64)) -> (list any) (!io !actors)
+  (if (null xs)
+    (list (reverse acc) telem n-reqs n-items)
+    (let ((q (car xs)))
+      (if (>= now-ns (queuedreq-req-deadline-ns q))
+        (progn
+          (send (queuedreq-reply-pid q) (list 'predict-timeout (queuedreq-ref q) "prediction timed out"))
+          (prune-expired-ready-loop (cdr xs) now-ns (rs/telemetry-record-error telem) acc n-reqs n-items))
+        (let ((ni (len (rs/predictrequest-items (queuedreq-req q)))))
+          (prune-expired-ready-loop (cdr xs) now-ns telem (cons q acc)
+                                    (fx+ n-reqs 1) (fx+ n-items ni)))))))
+
+;; Prunes expired RawPredReqs (now-ns >= req-deadline-ns), sending 504 'predict-timeout immediately.
+;; Returns (list kept-fifo telem' n-reqs).
+(def- prune-expired-staged-loop ((xs (list RawPredReq)) (now-ns i64) (telem rs/ServeTelemetry)
+                                 (acc (list RawPredReq)) (n-reqs i64)) -> (list any) (!io !actors)
+  (if (null xs)
+    (list (reverse acc) telem n-reqs)
+    (let ((r (car xs)))
+      (if (>= now-ns (rawpredreq-req-deadline-ns r))
+        (progn
+          (send (rawpredreq-reply-pid r) (list 'predict-timeout (rawpredreq-ref r) "prediction timed out"))
+          (prune-expired-staged-loop (cdr xs) now-ns (rs/telemetry-record-error telem) acc n-reqs))
+        (prune-expired-staged-loop (cdr xs) now-ns telem (cons r acc) (fx+ n-reqs 1))))))
+
+;; Re-validates every QueuedReq in xs against target model schema, rejecting mismatches with HTTP 400.
+;; Returns (list kept-fifo telem' n-reqs n-items).
+(def- revalidate-ready-loop ((xs (list QueuedReq)) (nd i64) (ns i64) (max-batch i64) (ts (list i64))
+                             (telem rs/ServeTelemetry) (acc (list QueuedReq))
+                             (n-reqs i64) (n-items i64)) -> (list any) (!io !actors !try)
+  (if (null xs)
+    (list (reverse acc) telem n-reqs n-items)
+    (let* ((q (car xs))
+           (tr (xa-try (lambda () (rs/validate-predict-request-for-cfg (queuedreq-req q) nd ns max-batch ts))))
+           (ok-p (and (eq (at tr 0) 'ok) (eq (car (at tr 1)) 'ok))))
+      (if ok-p
+        (let ((ni (len (rs/predictrequest-items (queuedreq-req q)))))
+          (revalidate-ready-loop (cdr xs) nd ns max-batch ts telem (cons q acc)
+                                 (fx+ n-reqs 1) (fx+ n-items ni)))
+        (let ((reason (if (eq (at tr 0) 'ok) (str (cdr (at tr 1))) (str (at tr 1)))))
+          (send (queuedreq-reply-pid q)
+                (list 'bad-request (queuedreq-ref q) (cat "model config changed during reload: " reason)))
+          (revalidate-ready-loop (cdr xs) nd ns max-batch ts (rs/telemetry-record-error telem)
+                                 acc n-reqs n-items))))))
+
+;; Finds the minimum deadline across best-ns and every queued request's individual deadline.
+(def- min-ready-deadline-loop ((xs (list QueuedReq)) (best-ns i64)) -> i64
+  (if (null xs)
+    best-ns
+    (let ((d (queuedreq-req-deadline-ns (car xs))))
+      (min-ready-deadline-loop (cdr xs) (if (< d best-ns) d best-ns)))))
+
+;; Computes the earliest scheduler wakeup deadline for ready-xs (batch coalescing window or request expiry).
+(def- ready-wakeup-deadline ((xs (list QueuedReq)) (max-wait-ms i64)) -> i64
+  (if (null xs)
+    0
+    (let ((batch-dl (+ (queuedreq-enqueue-ns (car xs)) (* max-wait-ms 1000000))))
+      (min-ready-deadline-loop xs batch-dl))))
+
+;; Clears tracked daemon process metadata in SchedState after reaping so PIDs are never signaled twice.
+(def- sched-clear-daemon ((st SchedState)) -> SchedState
+  (schedstate-with-worker-sess-dir
+    (schedstate-with-worker-proc-h
+      (schedstate-with-worker-inner-pid
+        (schedstate-with-worker-daemon-pid st 0)
+        0)
+      0)
+    ""))
+
+;; Sends SIGKILL (without proc-wait) to wake a worker stuck on a stalled daemon during shutdown; worker reaps cleanly.
+(def- sched-nudge-stalled-shutdown! ((st SchedState)) -> SchedState (!exec !try)
+  (if (and (not (null (schedstate-shutdown-waiter st)))
+           (eq (schedstate-link st) 'stalled)
+           (not (schedstate-restart-on-timeout st))
+           (not (schedstate-shutdown-nudged st))
+           (or (fx> (schedstate-worker-daemon-pid st) 0)
+               (fx> (schedstate-worker-inner-pid st) 0)))
+    (progn
+      (kill-pid-9! (schedstate-worker-daemon-pid st))
+      (if (and (fx> (schedstate-worker-inner-pid st) 0)
+               (not (fx= (schedstate-worker-inner-pid st) (schedstate-worker-daemon-pid st))))
+        (kill-pid-9! (schedstate-worker-inner-pid st))
+        t)
+      (schedstate-with-shutdown-nudged st t))
+    st))
 
 ;; Updates SchedState fields for normal dispatch progression.
 (def- sched-with-queues ((st SchedState) (worker-busy bool) (in-flight-qs (list QueuedReq))
@@ -906,6 +1251,12 @@
     (schedstate-worker st)
     (schedstate-worker-alive st)
     worker-busy
+    (schedstate-worker-daemon-pid st)
+    (schedstate-worker-inner-pid st)
+    (schedstate-worker-proc-h st)
+    (schedstate-worker-sess-dir st)
+    (schedstate-restart-on-timeout st)
+    (schedstate-shutdown-nudged st)
     in-flight-qs
     in-flight-reload
     (schedstate-cfg st)
@@ -927,95 +1278,151 @@
     (schedstate-rel-cancelled st)
     (schedstate-rel-committed st)))
 
+;; Prunes all expired ready and staged requests BEFORE admission backpressure checks or batch dispatch.
+(def- sched-prune-expired! ((st SchedState) (now-ns i64)) -> SchedState (!io !actors)
+  (if (and (fx= (schedstate-ready-reqs st) 0) (fx= (schedstate-staged-reqs st) 0))
+    st
+    (let* ((ready-all (fifo-to-list (schedstate-ready-front st) (schedstate-ready-back st)))
+           (pr (prune-expired-ready-loop ready-all now-ns (schedstate-telem st) nil 0 0))
+           (r-kept (nth 0 pr))
+           (t1 (nth 1 pr))
+           (r-cnt (nth 2 pr))
+           (r-items (nth 3 pr))
+           (staged-all (fifo-to-list (schedstate-staged-front st) (schedstate-staged-back st)))
+           (ps (prune-expired-staged-loop staged-all now-ns t1 nil 0))
+           (s-kept (nth 0 ps))
+           (t2 (nth 1 ps))
+           (s-cnt (nth 2 ps))
+           (dl (if (fx<= r-cnt 0) 0 (ready-wakeup-deadline r-kept (schedstate-max-wait-ms st)))))
+      (sched-with-queues st (schedstate-worker-busy st)
+                         (schedstate-in-flight-qs st) (schedstate-in-flight-reload st)
+                         t2 (schedstate-next-batch-id st)
+                         r-kept nil r-cnt r-items
+                         (schedstate-reload-front st) (schedstate-reload-back st)
+                         s-kept nil s-cnt dl))))
+
+;; Re-validates any ready QueuedReqs against st's active cfg (e.g., immediately after reload commit).
+(def- sched-revalidate-ready! ((st SchedState)) -> SchedState (!io !actors !try)
+  (if (fx= (schedstate-ready-reqs st) 0)
+    st
+    (let* ((ready-all (fifo-to-list (schedstate-ready-front st) (schedstate-ready-back st)))
+           (cfg (schedstate-cfg st))
+           (rv (revalidate-ready-loop ready-all
+                                      (rec/dlrmcfg-num-dense-features cfg)
+                                      (len (rec/dlrmcfg-table-names cfg))
+                                      (schedstate-max-batch st)
+                                      (rec/dlrmcfg-table-sizes cfg)
+                                      (schedstate-telem st) nil 0 0))
+           (kept (nth 0 rv))
+           (t1 (nth 1 rv))
+           (r-cnt (nth 2 rv))
+           (r-items (nth 3 rv))
+           (dl (if (fx<= r-cnt 0) 0 (ready-wakeup-deadline kept (schedstate-max-wait-ms st)))))
+      (sched-with-queues st (schedstate-worker-busy st)
+                         (schedstate-in-flight-qs st) (schedstate-in-flight-reload st)
+                         t1 (schedstate-next-batch-id st)
+                         kept nil r-cnt r-items
+                         (schedstate-reload-front st) (schedstate-reload-back st)
+                         (schedstate-staged-front st) (schedstate-staged-back st)
+                         (schedstate-staged-reqs st) dl))))
+
 ;; Evaluates whether the idle execution worker should immediately start a micro-batch, reload, stage promotion, or stop.
-(def- sched-maybe-dispatch ((st SchedState)) -> SchedState (!io !actors)
-  (cond
-    ((or (not (schedstate-worker-alive st)) (schedstate-worker-busy st)) st)
-    ;; Fail closed: a stalled or dead daemon link starts no batch, reload, or promotion (queues were already failed).
-    ((not (eq (schedstate-link st) 'ok))
-     (if (null (schedstate-shutdown-waiter st))
-       st
-       (progn
-         (send (schedstate-worker st) (list 'stop-worker (self)))
-         (sched-with-queues st t nil nil (schedstate-telem st) (schedstate-next-batch-id st)
-                            nil nil 0 0 nil nil nil nil 0 0))))
-    ;; Priority 1: ready validated requests exist.
-    ((fx> (schedstate-ready-reqs st) 0)
-     (let* ((rf0 (if (null (schedstate-ready-front st))
-                   (reverse (schedstate-ready-back st))
-                   (schedstate-ready-front st)))
-            (rb0 (if (null (schedstate-ready-front st)) nil (schedstate-ready-back st)))
-            (oldest-ns (queuedreq-enqueue-ns (car rf0)))
-            (mw (schedstate-max-wait-ms st))
-            (dl0
-              (cond
-                ((fx> (schedstate-deadline-ns st) 0)
-                 (schedstate-deadline-ns st))
-                ((fx> mw 0) (+ oldest-ns (* mw 1000000)))
-                (t 0)))
-            (has-rel (or (not (null (schedstate-reload-front st))) (not (null (schedstate-reload-back st)))))
-            (total-q (fx+ (schedstate-ready-reqs st) (schedstate-staged-reqs st)))
-            (should-go (or (fx>= (schedstate-ready-items st) (schedstate-max-batch st))
-                           (fx>= total-q (schedstate-max-queue st))
-                           (fx<= mw 0)
-                           has-rel
-                           (not (null (schedstate-shutdown-waiter st)))
-                           (and (fx> dl0 0) (fx<= (remaining-ms dl0) 0)))))
-       (if (not should-go)
-         (sched-with-queues st nil nil nil (schedstate-telem st) (schedstate-next-batch-id st)
-                            rf0 rb0 (schedstate-ready-reqs st) (schedstate-ready-items st)
-                            (schedstate-reload-front st) (schedstate-reload-back st)
+(def- sched-maybe-dispatch ((st0 SchedState)) -> SchedState (!io !actors !try)
+  (let ((st (sched-prune-expired! st0 (sys-time-ns))))
+    (cond
+      ((or (not (schedstate-worker-alive st)) (schedstate-worker-busy st)) st)
+      ;; Fail closed: a stalled or dead daemon link starts no batch, reload, or promotion (queues were already failed).
+      ((not (eq (schedstate-link st) 'ok))
+       (if (null (schedstate-shutdown-waiter st))
+         st
+         (progn
+           (send (schedstate-worker st) (list 'stop-worker (self)))
+           (sched-with-queues st t nil nil (schedstate-telem st) (schedstate-next-batch-id st)
+                              nil nil 0 0 nil nil nil nil 0 0))))
+      ;; Priority 1: ready validated requests exist (already pruned of expired entries above).
+      ((fx> (schedstate-ready-reqs st) 0)
+       (let* ((st-v (sched-revalidate-ready! st)))
+         (if (fx<= (schedstate-ready-reqs st-v) 0)
+           (sched-maybe-dispatch st-v)
+           (let* ((rf0 (if (null (schedstate-ready-front st-v))
+                         (reverse (schedstate-ready-back st-v))
+                         (schedstate-ready-front st-v)))
+                  (rb0 (if (null (schedstate-ready-front st-v)) nil (schedstate-ready-back st-v)))
+                  (mw (schedstate-max-wait-ms st-v))
+                  (dl0 (if (fx> (schedstate-deadline-ns st-v) 0)
+                         (schedstate-deadline-ns st-v)
+                         (ready-wakeup-deadline rf0 mw)))
+                  (has-rel (or (not (null (schedstate-reload-front st-v))) (not (null (schedstate-reload-back st-v)))))
+                  (total-q (fx+ (schedstate-ready-reqs st-v) (schedstate-staged-reqs st-v)))
+                  (should-go (or (fx>= (schedstate-ready-items st-v) (schedstate-max-batch st-v))
+                                 (fx>= total-q (schedstate-max-queue st-v))
+                                 (fx<= mw 0)
+                                 has-rel
+                                 (not (null (schedstate-shutdown-waiter st-v)))
+                                 (and (fx> dl0 0) (fx<= (remaining-ms dl0) 0)))))
+             (if (not should-go)
+               (sched-with-queues st-v nil nil nil (schedstate-telem st-v) (schedstate-next-batch-id st-v)
+                                  rf0 rb0 (schedstate-ready-reqs st-v) (schedstate-ready-items st-v)
+                                  (schedstate-reload-front st-v) (schedstate-reload-back st-v)
+                                  (schedstate-staged-front st-v) (schedstate-staged-back st-v)
+                                  (schedstate-staged-reqs st-v) dl0)
+               (let* ((all-ready (if (null rb0) rf0 (append rf0 (reverse rb0))))
+                      (popped (pop-batch-loop all-ready (schedstate-max-batch st-v) nil 0 0))
+                      (batch-qs (nth 0 popped))
+                      (rest-front (nth 1 popped))
+                      (t-reqs (nth 2 popped))
+                      (t-items (nth 3 popped))
+                      (bid (schedstate-next-batch-id st-v)))
+                 (send (schedstate-worker st-v) (list 'run-batch (self) bid batch-qs))
+                 (sched-with-queues st-v t batch-qs nil (schedstate-telem st-v) (fx+ bid 1)
+                                    rest-front nil
+                                    (fx- (schedstate-ready-reqs st-v) t-reqs)
+                                    (fx- (schedstate-ready-items st-v) t-items)
+                                    (schedstate-reload-front st-v) (schedstate-reload-back st-v)
+                                    (schedstate-staged-front st-v) (schedstate-staged-back st-v)
+                                    (schedstate-staged-reqs st-v)
+                                    (if (null rest-front) 0 (ready-wakeup-deadline rest-front mw)))))))))
+      ;; Priority 2: pending reload(s) waiting (ready-q is now drained).
+      ((or (not (null (schedstate-reload-front st))) (not (null (schedstate-reload-back st))))
+       (let* ((relf0 (if (null (schedstate-reload-front st))
+                       (reverse (schedstate-reload-back st))
+                       (schedstate-reload-front st)))
+              (relb0 (if (null (schedstate-reload-front st)) nil (schedstate-reload-back st)))
+              (rel (car relf0)))
+         (send (schedstate-worker st)
+               (list 'do-reload (self) (pendingreload-reply-pid rel)
+                     (pendingreload-ref rel) (pendingreload-bundle-dir rel)))
+         (sched-with-queues st t nil rel (schedstate-telem st) (schedstate-next-batch-id st)
+                            nil nil 0 0
+                            (cdr relf0) relb0
                             (schedstate-staged-front st) (schedstate-staged-back st)
-                            (schedstate-staged-reqs st) dl0)
-         (let* ((all-ready (if (null rb0) rf0 (append rf0 (reverse rb0))))
-                (popped (pop-batch-loop all-ready (schedstate-max-batch st) nil 0 0))
-                (batch-qs (nth 0 popped))
-                (rest-front (nth 1 popped))
-                (t-reqs (nth 2 popped))
-                (t-items (nth 3 popped))
-                (bid (schedstate-next-batch-id st)))
-           (send (schedstate-worker st) (list 'run-batch (self) bid batch-qs))
-           (sched-with-queues st t batch-qs nil (schedstate-telem st) (fx+ bid 1)
-                              rest-front nil
-                              (fx- (schedstate-ready-reqs st) t-reqs)
-                              (fx- (schedstate-ready-items st) t-items)
-                              (schedstate-reload-front st) (schedstate-reload-back st)
-                              (schedstate-staged-front st) (schedstate-staged-back st)
-                              (schedstate-staged-reqs st) 0)))))
-    ;; Priority 2: pending reload(s) waiting (ready-q is now drained).
-    ((or (not (null (schedstate-reload-front st))) (not (null (schedstate-reload-back st))))
-     (let* ((relf0 (if (null (schedstate-reload-front st))
-                     (reverse (schedstate-reload-back st))
-                     (schedstate-reload-front st)))
-            (relb0 (if (null (schedstate-reload-front st)) nil (schedstate-reload-back st)))
-            (rel (car relf0)))
-       (send (schedstate-worker st)
-             (list 'do-reload (self) (pendingreload-reply-pid rel)
-                   (pendingreload-ref rel) (pendingreload-bundle-dir rel)))
-       (sched-with-queues st t nil rel (schedstate-telem st) (schedstate-next-batch-id st)
-                          nil nil 0 0
-                          (cdr relf0) relb0
-                          (schedstate-staged-front st) (schedstate-staged-back st)
-                          (schedstate-staged-reqs st) 0)))
-    ;; Priority 3: staged post-reload raw requests can now validate against the active schema.
-    ((fx> (schedstate-staged-reqs st) 0)
-     (let* ((all-staged (fifo-to-list (schedstate-staged-front st) (schedstate-staged-back st)))
-            (cfg (schedstate-cfg st))
-            (nd (rec/dlrmcfg-num-dense-features cfg))
-            (ns (len (rec/dlrmcfg-table-names cfg)))
-            (ts (rec/dlrmcfg-table-sizes cfg))
-            (prom (promote-staged-loop all-staged nd ns (schedstate-max-batch st) ts
-                                       (schedstate-telem st) nil 0 0))
-            (st1 (sched-with-queues st nil nil nil (nth 1 prom) (schedstate-next-batch-id st)
-                                    (nth 0 prom) nil (nth 2 prom) (nth 3 prom)
-                                    nil nil nil nil 0 0)))
-       (sched-maybe-dispatch st1)))
-    ;; Priority 4: shutdown requested and all queues drained.
-    ((not (null (schedstate-shutdown-waiter st)))
-     (send (schedstate-worker st) (list 'stop-worker (self)))
-     (sched-with-queues st t nil nil (schedstate-telem st) (schedstate-next-batch-id st)
-                        nil nil 0 0 nil nil nil nil 0 0))
-    (t st)))
+                            (schedstate-staged-reqs st) 0)))
+      ;; Priority 3: staged post-reload raw requests can now validate against the active schema.
+      ((fx> (schedstate-staged-reqs st) 0)
+       (let* ((all-staged (fifo-to-list (schedstate-staged-front st) (schedstate-staged-back st)))
+              (cfg (schedstate-cfg st))
+              (nd (rec/dlrmcfg-num-dense-features cfg))
+              (ns (len (rec/dlrmcfg-table-names cfg)))
+              (ts (rec/dlrmcfg-table-sizes cfg))
+              (prom (promote-staged-loop all-staged nd ns (schedstate-max-batch st) ts
+                                         (sys-time-ns) (schedstate-telem st) nil 0 0))
+              (st1 (sched-with-queues st nil nil nil (nth 1 prom) (schedstate-next-batch-id st)
+                                      (nth 0 prom) nil (nth 2 prom) (nth 3 prom)
+                                      nil nil nil nil 0 0)))
+         (sched-maybe-dispatch st1)))
+      ;; Priority 4: shutdown requested and all queues drained.
+      ((not (null (schedstate-shutdown-waiter st)))
+       (send (schedstate-worker st) (list 'stop-worker (self)))
+       (sched-with-queues st t nil nil (schedstate-telem st) (schedstate-next-batch-id st)
+                          nil nil 0 0 nil nil nil nil 0 0))
+      (t st))))
+
+;; Runs sched-maybe-dispatch inside xa-try so dispatch faults can never crash the scheduler silently.
+(def- sched-try-dispatch ((st SchedState)) -> SchedState (!io !actors !try)
+  (let ((tr (xa-try (lambda () (sched-maybe-dispatch st)))))
+    (if (eq (at tr 0) 'ok)
+      (at tr 1)
+      (schedstate-with-telem st (rs/telemetry-record-error (schedstate-telem st))))))
 
 ;; Returns the client-facing reason a non-ok daemon link refuses work.
 (def- link-reason ((link sym)) -> str
@@ -1064,8 +1471,14 @@
                                  nil nil 0 0 nil nil nil nil 0 0)))
     (schedstate-with-probe-waiters (schedstate-with-link st1 link) nil)))
 
-;; Handles an unexpected execution worker crash by failing all pending waiters cleanly without deadlocking.
-(def- sched-handle-worker-down ((st SchedState)) -> (pair sym SchedState) (!io !actors)
+;; Handles an unexpected execution worker crash: kills any orphan daemon and fails all pending waiters cleanly.
+(def- sched-handle-worker-down ((st SchedState)) -> (pair sym SchedState) (!io !fs !fs-ro !exec !actors !try)
+  (if (or (fx> (schedstate-worker-daemon-pid st) 0) (fx> (schedstate-worker-proc-h st) 0))
+    (kill-and-reap-daemon! (schedstate-worker-proc-h st)
+                           (schedstate-worker-daemon-pid st)
+                           (schedstate-worker-inner-pid st)
+                           (schedstate-worker-sess-dir st))
+    t)
   (let* ((msg "inference worker exited unexpectedly")
          (st1 (sched-fail-queued st 'dead))
          (_e1 (reply-batch-err-loop (schedstate-in-flight-qs st) 'predict-unavail msg))
@@ -1074,13 +1487,21 @@
                 nil
                 (send (pendingreload-reply-pid ifr) (list 'reload-unavail (pendingreload-ref ifr) msg))))
          (st-dead (sched-reset-reload
-                    (schedstate-with-probe-out
-                      (schedstate-with-worker-busy
-                        (schedstate-with-worker-alive
-                          (schedstate-with-telem st1 (rs/telemetry-record-error (schedstate-telem st1)))
-                          nil)
-                        nil)
-                      nil)))
+                    (schedstate-with-worker-sess-dir
+                      (schedstate-with-worker-proc-h
+                        (schedstate-with-worker-inner-pid
+                          (schedstate-with-worker-daemon-pid
+                            (schedstate-with-probe-out
+                              (schedstate-with-worker-busy
+                                (schedstate-with-worker-alive
+                                  (schedstate-with-telem st1 (rs/telemetry-record-error (schedstate-telem st1)))
+                                  nil)
+                                nil)
+                              nil)
+                            0)
+                          0)
+                        0)
+                      "")))
          (sw (schedstate-shutdown-waiter st)))
     (if (not (null sw))
       (progn
@@ -1092,56 +1513,62 @@
 (def- sched-cont-telem ((st SchedState) (telem rs/ServeTelemetry)) -> (pair sym SchedState)
   (cons 'cont (schedstate-with-telem st telem)))
 
-;; Handles POST /v1/predict admission: fail fast when unavailable or overloaded, stage behind reloads, else enqueue.
-(def- sched-on-predict ((st SchedState) (reply-pid pid) (ref i64) (body str) (enq-ns i64))
-                       -> (pair sym SchedState) (!io !actors)
-  (cond
-    ((or (not (schedstate-worker-alive st)) (not (null (schedstate-shutdown-waiter st))))
-     (send reply-pid (list 'predict-unavail ref "server unavailable"))
-     (cons 'cont st))
-    ((not (eq (schedstate-link st) 'ok))
-     (send reply-pid (list 'predict-unavail ref (link-reason (schedstate-link st))))
-     (cons 'cont st))
-    ((fx>= (fx+ (len (schedstate-in-flight-qs st))
-                (fx+ (schedstate-ready-reqs st) (schedstate-staged-reqs st)))
-           (schedstate-max-queue st))
-     (send reply-pid (list 'overloaded ref))
-     (sched-cont-telem st (rs/telemetry-record-429 (schedstate-telem st))))
-    ((or (not (null (schedstate-in-flight-reload st)))
-         (not (null (schedstate-reload-front st)))
-         (not (null (schedstate-reload-back st))))
-     (let* ((raw (make-rawpredreq reply-pid ref body enq-ns))
-            (st1 (schedstate-with-staged-reqs
-                   (schedstate-with-staged-back st (cons raw (schedstate-staged-back st)))
-                   (fx+ (schedstate-staged-reqs st) 1))))
-       (cons 'cont (sched-maybe-dispatch st1))))
-    (t
-     (let* ((cfg (schedstate-cfg st))
-            (rp (rs/parse-predict-request-opts body (rec/dlrmcfg-num-dense-features cfg)
-                                               (len (rec/dlrmcfg-table-names cfg))
-                                               (schedstate-max-batch st) (rec/dlrmcfg-table-sizes cfg))))
-       (if (eq (car rp) 'err)
-         (progn
-           (send reply-pid (list 'bad-request ref (str (cdr rp))))
-           (sched-cont-telem st (rs/telemetry-record-error (schedstate-telem st))))
-         (let* ((req (cdr rp))
-                (ni (len (rs/predictrequest-items req)))
-                (q (make-queuedreq reply-pid ref req enq-ns))
-                (mw (schedstate-max-wait-ms st))
-                (dl (cond
-                      ((fx> (schedstate-deadline-ns st) 0) (schedstate-deadline-ns st))
-                      ((and (not (schedstate-worker-busy st)) (fx> mw 0)) (+ (sys-time-ns) (* mw 1000000)))
-                      (t 0)))
-                (st1 (sched-with-queues st (schedstate-worker-busy st)
-                                        (schedstate-in-flight-qs st) (schedstate-in-flight-reload st)
-                                        (schedstate-telem st) (schedstate-next-batch-id st)
-                                        (schedstate-ready-front st) (cons q (schedstate-ready-back st))
-                                        (fx+ (schedstate-ready-reqs st) 1)
-                                        (fx+ (schedstate-ready-items st) ni)
-                                        (schedstate-reload-front st) (schedstate-reload-back st)
-                                        (schedstate-staged-front st) (schedstate-staged-back st)
-                                        (schedstate-staged-reqs st) dl)))
-           (cons 'cont (sched-maybe-dispatch st1))))))))
+;; Handles POST /v1/predict admission: prune expired first, fail fast on timeout/unavail/overload, stage behind reloads, else enqueue.
+(def- sched-on-predict ((st0 SchedState) (reply-pid pid) (ref i64) (body str) (enq-ns i64)
+                        (req-dl-ns i64)) -> (pair sym SchedState) (!io !actors !try)
+  (let* ((now-ns (sys-time-ns))
+         (st (sched-prune-expired! st0 now-ns)))
+    (cond
+      ((or (not (schedstate-worker-alive st)) (not (null (schedstate-shutdown-waiter st))))
+       (send reply-pid (list 'predict-unavail ref "server unavailable"))
+       (cons 'cont st))
+      ((not (eq (schedstate-link st) 'ok))
+       (send reply-pid (list 'predict-unavail ref (link-reason (schedstate-link st))))
+       (cons 'cont st))
+      ((>= now-ns req-dl-ns)
+       (send reply-pid (list 'predict-timeout ref "prediction timed out"))
+       (sched-cont-telem st (rs/telemetry-record-error (schedstate-telem st))))
+      ((fx>= (fx+ (len (schedstate-in-flight-qs st))
+                  (fx+ (schedstate-ready-reqs st) (schedstate-staged-reqs st)))
+             (schedstate-max-queue st))
+       (send reply-pid (list 'overloaded ref))
+       (sched-cont-telem st (rs/telemetry-record-429 (schedstate-telem st))))
+      ((or (not (null (schedstate-in-flight-reload st)))
+           (not (null (schedstate-reload-front st)))
+           (not (null (schedstate-reload-back st))))
+       (let* ((raw (make-rawpredreq reply-pid ref body enq-ns req-dl-ns))
+              (st1 (schedstate-with-staged-reqs
+                     (schedstate-with-staged-back st (cons raw (schedstate-staged-back st)))
+                     (fx+ (schedstate-staged-reqs st) 1))))
+         (cons 'cont (sched-try-dispatch st1))))
+      (t
+       (let* ((cfg (schedstate-cfg st))
+              (rp (rs/parse-predict-request-opts body (rec/dlrmcfg-num-dense-features cfg)
+                                                 (len (rec/dlrmcfg-table-names cfg))
+                                                 (schedstate-max-batch st) (rec/dlrmcfg-table-sizes cfg))))
+         (if (eq (car rp) 'err)
+           (progn
+             (send reply-pid (list 'bad-request ref (str (cdr rp))))
+             (sched-cont-telem st (rs/telemetry-record-error (schedstate-telem st))))
+           (let* ((req (cdr rp))
+                  (ni (len (rs/predictrequest-items req)))
+                  (q (make-queuedreq reply-pid ref req enq-ns req-dl-ns))
+                  (mw (schedstate-max-wait-ms st))
+                  (dl0 (cond
+                         ((fx> (schedstate-deadline-ns st) 0) (schedstate-deadline-ns st))
+                         ((and (not (schedstate-worker-busy st)) (fx> mw 0)) (+ now-ns (* mw 1000000)))
+                         (t 0)))
+                  (dl (if (and (fx> dl0 0) (< req-dl-ns dl0)) req-dl-ns dl0))
+                  (st1 (sched-with-queues st (schedstate-worker-busy st)
+                                          (schedstate-in-flight-qs st) (schedstate-in-flight-reload st)
+                                          (schedstate-telem st) (schedstate-next-batch-id st)
+                                          (schedstate-ready-front st) (cons q (schedstate-ready-back st))
+                                          (fx+ (schedstate-ready-reqs st) 1)
+                                          (fx+ (schedstate-ready-items st) ni)
+                                          (schedstate-reload-front st) (schedstate-reload-back st)
+                                          (schedstate-staged-front st) (schedstate-staged-back st)
+                                          (schedstate-staged-reqs st) dl)))
+             (cons 'cont (sched-try-dispatch st1)))))))))
 
 ;; Handles a client-timeout cancel of a reload (LOW-2 fence): a queued reload is dropped, an uncommitted in-flight
 ;; one is marked so the worker aborts it at its commit point; both answer 'reload-cancelled. A reload whose verdict
@@ -1167,9 +1594,9 @@
       (t (cons 'cont st)))))
 
 ;; Handles the worker's staged-reload commit request: aborts a cancelled reload, otherwise commits it atomically
-;; (new schema/version become active and the client gets 200 before any later cancel can be honored).
+;; and re-validates any ready queued requests against the new schema (rejecting mismatches with HTTP 400).
 (def- sched-on-reload-staged ((st SchedState) (wpid pid) (ref i64) (new-ver i64) (new-cfg rec/DlrmCfg))
-                             -> (pair sym SchedState) (!io !actors)
+                             -> (pair sym SchedState) (!io !actors !try)
   (let ((ifr (schedstate-in-flight-reload st)))
     (if (or (null ifr) (not (fx= (pendingreload-ref ifr) ref)) (schedstate-rel-cancelled st))
       (progn
@@ -1178,17 +1605,17 @@
       (progn
         (send wpid (list 'reload-commit ref))
         (send (pendingreload-reply-pid ifr) (list 'reload-ok ref new-ver))
-        (cons 'cont
-              (schedstate-with-rel-committed
-                (schedstate-with-telem
-                  (schedstate-with-active-ver (schedstate-with-cfg st new-cfg) new-ver)
-                  (rs/telemetry-record-reload-ok (schedstate-telem st) new-ver))
-                t))))))
+        (let ((st1 (schedstate-with-rel-committed
+                     (schedstate-with-telem
+                       (schedstate-with-active-ver (schedstate-with-cfg st new-cfg) new-ver)
+                       (rs/telemetry-record-reload-ok (schedstate-telem st) new-ver))
+                     t)))
+          (cons 'cont (sched-revalidate-ready! (sched-prune-expired! st1 (sys-time-ns)))))))))
 
 ;; Handles the worker's reload completion: frees the worker, records failures, and answers an uncancelled failed
 ;; reload (503 when the daemon link died, else 422); committed reloads were already answered at commit.
 (def- sched-on-reload-done ((st SchedState) (reply-pid pid) (ref i64) (status sym) (err-msg str))
-                           -> (pair sym SchedState) (!io !actors)
+                           -> (pair sym SchedState) (!io !actors !try)
   (let* ((answered (or (schedstate-rel-cancelled st) (schedstate-rel-committed st)))
          (_r (if (or answered (eq status 'ok))
                nil
@@ -1200,7 +1627,7 @@
          (st1 (schedstate-with-deadline-ns
                 (schedstate-with-worker-busy (sched-reset-reload (schedstate-with-telem st telem)) nil)
                 0)))
-    (cons 'cont (sched-maybe-dispatch st1))))
+    (cons 'cont (sched-try-dispatch st1))))
 
 ;; Handles a GET/HEAD /readyz probe: answers 503 at once when not serving, else joins the single live INFO probe.
 (def- sched-on-health ((st SchedState) (reply-pid pid) (ref i64)) -> (pair sym SchedState) (!io !actors)
@@ -1233,20 +1660,31 @@
     (cons 'cont (schedstate-with-probe-out (schedstate-with-probe-waiters st nil) nil))))
 
 ;; Handles a worker link-state event: 'stalled/'dead fail all queued work closed ('dead is terminal); 'ok resumes.
-(def- sched-on-link-state ((st SchedState) (state sym)) -> (pair sym SchedState) (!io !actors)
+(def- sched-on-link-state ((st SchedState) (state sym)) -> (pair sym SchedState) (!io !exec !actors !try)
   (cond
     ((eq (schedstate-link st) 'dead) (cons 'cont st))
-    ((eq state 'ok) (cons 'cont (sched-maybe-dispatch (schedstate-with-link st 'ok))))
+    ((eq state 'ok) (cons 'cont (sched-try-dispatch (schedstate-with-link st 'ok))))
     ((or (eq state 'stalled) (eq state 'dead))
-     (cons 'cont (sched-maybe-dispatch (sched-fail-queued st state))))
+     (let* ((st1 (sched-fail-queued st state))
+            (st2 (sched-nudge-stalled-shutdown! st1)))
+       (cons 'cont (sched-try-dispatch st2))))
     (t (cons 'cont st))))
 
 ;; Processes one scheduler message and returns ('cont . next-state) or ('stop . final-state).
-(def- sched-handle-msg ((st SchedState) (msg any)) -> (pair sym SchedState) (!io !actors)
+(def- sched-handle-msg ((st SchedState) (msg any)) -> (pair sym SchedState) (!io !fs !fs-ro !exec !actors !try)
   (let ((tag (if (pairp msg) (car msg) nil)))
     (cond
       ((eq tag 'predict)
-       (sched-on-predict st (nth 1 msg) (nth 2 msg) (nth 3 msg) (nth 4 msg)))
+       (sched-on-predict st (nth 1 msg) (nth 2 msg) (nth 3 msg) (nth 4 msg) (nth 5 msg)))
+      ((eq tag 'daemon-active)
+       (cons 'cont
+             (schedstate-with-worker-sess-dir
+               (schedstate-with-worker-proc-h
+                 (schedstate-with-worker-inner-pid
+                   (schedstate-with-worker-daemon-pid st (nth 1 msg))
+                   (nth 2 msg))
+                 (nth 3 msg))
+               (nth 4 msg))))
       ((eq tag 'batch-done)
        (let* ((status (nth 2 msg))
               (n-reqs (nth 3 msg))
@@ -1261,7 +1699,7 @@
                                       (schedstate-reload-front st) (schedstate-reload-back st)
                                       (schedstate-staged-front st) (schedstate-staged-back st)
                                       (schedstate-staged-reqs st) 0)))
-         (cons 'cont (sched-maybe-dispatch st1))))
+         (cons 'cont (sched-try-dispatch st1))))
       ((eq tag 'reload)
        (let ((reply-pid (nth 1 msg))
              (ref (nth 2 msg))
@@ -1278,7 +1716,7 @@
             (cons 'cont st))
            (t
             (let ((rel (make-pendingreload reply-pid ref new-dir)))
-              (cons 'cont (sched-maybe-dispatch
+              (cons 'cont (sched-try-dispatch
                             (schedstate-with-reload-back st (cons rel (schedstate-reload-back st))))))))))
       ((eq tag 'reload-cancel)
        (sched-on-reload-cancel st (nth 1 msg) (nth 2 msg)))
@@ -1303,7 +1741,7 @@
                                       (nth 0 cf) (nth 0 cb) nr ni
                                       (schedstate-reload-front st) (schedstate-reload-back st)
                                       (car sf) (car sb) ns dl)))
-         (cons 'cont (sched-maybe-dispatch st1))))
+         (cons 'cont (sched-try-dispatch st1))))
       ((eq tag 'metrics)
        (let* ((reply-pid (nth 1 msg))
               (ref (nth 2 msg))
@@ -1326,7 +1764,33 @@
            (progn
              (send reply-pid (list 'shutdown-done -1 -1))
              (cons 'stop st))
-           (cons 'cont (sched-maybe-dispatch (schedstate-with-shutdown-waiter st reply-pid))))))
+           (let* ((st1 (schedstate-with-shutdown-waiter st reply-pid))
+                  (st2 (sched-nudge-stalled-shutdown! st1)))
+             (cons 'cont (sched-try-dispatch st2))))))
+      ((eq tag 'force-shutdown)
+       (let* ((reply-pid (nth 1 msg))
+              (st1 (if (or (fx> (schedstate-worker-daemon-pid st) 0)
+                           (fx> (schedstate-worker-inner-pid st) 0)
+                           (fx> (schedstate-worker-proc-h st) 0))
+                     (progn
+                       (if (or (not (schedstate-worker-alive st))
+                               (not (schedstate-restart-on-timeout st)))
+                         (kill-and-reap-daemon! (schedstate-worker-proc-h st)
+                                                (schedstate-worker-daemon-pid st)
+                                                (schedstate-worker-inner-pid st)
+                                                (schedstate-worker-sess-dir st))
+                         (progn
+                           (kill-pid-9! (schedstate-worker-daemon-pid st))
+                           (if (and (fx> (schedstate-worker-inner-pid st) 0)
+                                    (not (fx= (schedstate-worker-inner-pid st)
+                                              (schedstate-worker-daemon-pid st))))
+                             (kill-pid-9! (schedstate-worker-inner-pid st))
+                             t)
+                           (safe-cleanup-sess-dir! (schedstate-worker-sess-dir st))))
+                       (sched-clear-daemon st))
+                     st)))
+         (send reply-pid (list 'force-shutdown-done))
+         (cons 'stop st1)))
       ((eq tag 'worker-stopped)
        (let ((ah (nth 1 msg))
              (ab (nth 2 msg))
@@ -1339,20 +1803,27 @@
        (sched-handle-worker-down st))
       (t (cons 'cont st)))))
 
-;; Tail-recursive non-blocking admission and micro-batch scheduler loop.
-(def- sched-loop ((st SchedState)) -> sym (!io !actors)
+;; Runs sched-handle-msg inside xa-try so no malformed message or unexpected error can crash the scheduler.
+(def- sched-try-handle ((st SchedState) (msg any)) -> (pair sym SchedState) (!io !fs !fs-ro !exec !actors !try)
+  (let ((tr (xa-try (lambda () (sched-handle-msg st msg)))))
+    (if (eq (at tr 0) 'ok)
+      (at tr 1)
+      (cons 'cont (schedstate-with-telem st (rs/telemetry-record-error (schedstate-telem st)))))))
+
+;; Tail-recursive non-blocking admission and micro-batch scheduler loop (all dispatch/handle paths xa-try guarded).
+(def- sched-loop ((st SchedState)) -> sym (!io !fs !fs-ro !exec !actors !try)
   (if (and (not (schedstate-worker-busy st))
            (fx> (schedstate-ready-reqs st) 0)
            (fx> (schedstate-deadline-ns st) 0))
     (let ((rem (remaining-ms (schedstate-deadline-ns st))))
       (if (fx<= rem 0)
-        (sched-loop (sched-maybe-dispatch st))
+        (sched-loop (sched-try-dispatch st))
         (let ((got (recv-timeout rem)))
           (if (null got)
-            (sched-loop (sched-maybe-dispatch st))
-            (let ((res (sched-handle-msg st (cdr got))))
+            (sched-loop (sched-try-dispatch st))
+            (let ((res (sched-try-handle st (cdr got))))
               (if (eq (car res) 'stop) 'stopped (sched-loop (cdr res))))))))
-    (let ((res (sched-handle-msg st (recv))))
+    (let ((res (sched-try-handle st (recv))))
       (if (eq (car res) 'stop) 'stopped (sched-loop (cdr res))))))
 
 ;; ---------------------------------------------------------------------------
@@ -1386,13 +1857,34 @@
          "allow" allow)
     (rs/format-error-response "method not allowed")))
 
-;; Handles POST /v1/predict by forwarding the request to the scheduler with correlation ID and timeout cancellation.
-(def- handle-predict ((req map) (sched pid)) -> map (!io !actors)
+;; Extracts an optional lowercased request header value from req's :headers map, defaulting to "".
+(def- req-hdr ((req map) (hname str)) -> str
+  (let ((hdrs (if (has req ':headers) (get req ':headers) nil)))
+    (if (and (mapp hdrs) (has hdrs hname))
+      (let ((val (get hdrs hname)))
+        (if (stringp val) val ""))
+      "")))
+
+;; Computes effective per-request predict timeout (clamping default-ms tighter if x-request-timeout-ms is valid).
+;; Uses BigInt-safe int-in-bounds-p so arbitrarily large header values never throw a fixnum type error.
+(def- effective-predict-timeout-ms ((req map) (default-ms i64)) -> i64
+  (let ((raw (strx/trim (req-hdr req "x-request-timeout-ms"))))
+    (if (fx= (len raw) 0)
+      default-ms
+      (let ((parsed (strx/parse-int-strict raw)))
+        (if (int-in-bounds-p parsed 1 (fx- default-ms 1))
+          parsed
+          default-ms)))))
+
+;; Handles POST /v1/predict by forwarding the request to the scheduler with correlation ID and finite deadline.
+(def- handle-predict ((req map) (sched pid) (predict-timeout-ms i64)) -> map (!io !actors)
   (let* ((body (get req ':body))
          (me (self))
          (ref (next-req-id))
-         (enq-ns (sys-time-ns)))
-    (send sched (list 'predict me ref body enq-ns))
+         (enq-ns (sys-time-ns))
+         (eff-tmo (effective-predict-timeout-ms req predict-timeout-ms))
+         (req-dl-ns (+ enq-ns (* eff-tmo 1000000))))
+    (send sched (list 'predict me ref body enq-ns req-dl-ns))
     (recv-match
       ((list 'predict-ok r logits probs ver bsize latus) :when (fx= r ref)
        (http/acr-http-json 200 (rs/format-predict-response logits probs ver bsize latus)))
@@ -1400,11 +1892,13 @@
        (http/acr-http-json 429 (rs/format-error-response "queue overloaded")))
       ((list 'bad-request r msg) :when (fx= r ref)
        (http/acr-http-json 400 (rs/format-error-response (str msg))))
+      ((list 'predict-timeout r msg) :when (fx= r ref)
+       (json-close-response 504 (rs/format-error-response (str msg))))
       ((list 'predict-unavail r msg) :when (fx= r ref)
        (http/acr-http-json 503 (rs/format-error-response (str msg))))
       ((list 'predict-err r msg) :when (fx= r ref)
        (http/acr-http-json 500 (rs/format-error-response (str msg))))
-      ((:after 30000)
+      ((:after eff-tmo)
        (send sched (list 'cancel me ref))
        (json-close-response 504 (rs/format-error-response "prediction timed out"))))))
 
@@ -1501,14 +1995,14 @@
   (json-close-response 200 "{\"status\":\"shutting_down\"}"))
 
 ;; Builds the HTTP router dispatching all RecSys serving endpoints with RFC-compliant 405/404 responses.
-(def- make-router ((sched pid) (main-pid pid) (reload-timeout-ms i64)) (!io !actors !dyn)
+(def- make-router ((sched pid) (main-pid pid) (reload-timeout-ms i64) (predict-timeout-ms i64)) (!io !actors !dyn)
   (lambda ((req map)) -> map
     (let ((method (get req ':method))
           (path (get req ':path)))
       (cond
         ((equal path "/v1/predict")
          (if (equal method "POST")
-           (handle-predict req sched)
+           (handle-predict req sched predict-timeout-ms)
            (method-not-allowed "POST")))
         ((equal path "/v1/reload")
          (if (equal method "POST")
@@ -1547,10 +2041,24 @@
     (list "max-queue" 'pos-int nil 128 "Maximum pending requests before HTTP 429 (1..65536)")
     (list "backend" 'str nil "cpu" "Compute backend: cpu or cuda")
     (list "rpc-timeout-ms" 'pos-int nil 30000
-          "Daemon RPC stall threshold in ms: past it /readyz and new requests fail closed (503) until the reply lands (1..60000)")
+          "Daemon RPC timeout/stall threshold in ms (1..60000)")
     (list "reload-timeout-ms" 'pos-int nil 60000
           "POST /v1/reload wait in ms before the reload is cancelled and answered 504 (1..600000)")
+    (list "predict-timeout-ms" 'pos-int nil 30000
+          "POST /v1/predict wait in ms before timing out and pruning from queue (1..600000)")
+    (list "shutdown-timeout-ms" 'pos-int nil 10000
+          "Graceful scheduler shutdown wait in ms before force-killing a hung daemon (1..600000)")
+    (list "daemon-recovery" 'str nil "fail-closed"
+          "Daemon fault policy: fail-closed (stall/503 until resume) or restart (SIGKILL & respawn on timeout)")
     (list "port-file" 'str nil "" "Optional file path where bound TCP port is written")))
+
+;; Normalizes an executable path so sh exec always invokes the exact file rather than searching PATH.
+(def- normalize-exec-path ((p str)) -> str (!fs-ro !exec)
+  (let ((ap (sh/abs-path p)))
+    (cond
+      ((and (stringp ap) (fx> (len ap) 0)) ap)
+      ((fx< (strx/index-of p "/") 0) (cat "./" p))
+      (t p))))
 
 ;; Atomically writes the bound TCP port to port-file when requested, returning (ok . t) or (err . msg).
 (def- write-port-file! ((path str) (port i64)) -> (pair sym any) (!fs !try)
@@ -1570,11 +2078,11 @@
 (def- resolve-rt-bin! ((rt-bin-opt str)) -> (pair sym any) (!io !fs !fs-ro !exec !try)
   (if (fx> (len rt-bin-opt) 0)
     (if (and (sh/file-p rt-bin-opt) (sh/exec-p rt-bin-opt))
-      (cons 'ok rt-bin-opt)
+      (cons 'ok (normalize-exec-path rt-bin-opt))
       (cons 'err (cat "rt-bin not found or not executable: " rt-bin-opt)))
     (let ((default-bin "ext/ml/build/alien-ml-rt"))
       (if (and (sh/file-p default-bin) (sh/exec-p default-bin))
-        (cons 'ok default-bin)
+        (cons 'ok (normalize-exec-path default-bin))
         (let ((gcc (sh/sys-which "gcc")))
           (if (null gcc)
             (cons 'err "alien-ml-rt not found and gcc is unavailable")
@@ -1585,11 +2093,12 @@
                                 "ext/ml/alien_ml_rt.c" "-o" default-bin "-pthread" "-ldl" "-lm")
                           "")))
                 (if (fx= (at rc 0) 0)
-                  (cons 'ok default-bin)
+                  (cons 'ok (normalize-exec-path default-bin))
                   (cons 'err (cat "failed to compile alien-ml-rt: " (at rc 2))))))))))))
 
 ;; Cleanly shuts down the scheduler + worker + runtime daemon and verifies zero leaked handles/blobs.
-(def- shutdown-scheduler! ((sched pid) (main-pid pid)) -> i64 (!io !actors)
+;; On timeout (e.g. a SIGSTOPped daemon in fail-closed mode), forces daemon SIGKILL+reap so none can orphan.
+(def- shutdown-scheduler! ((sched pid) (main-pid pid) (timeout-ms i64)) -> i64 (!io !actors)
   (send sched (list 'shutdown main-pid))
   (recv-match
     ((list 'shutdown-done ah ab)
@@ -1602,9 +2111,12 @@
         (print-err (cat "serve_recsys: leaked runtime resources on teardown: active_handles="
                         (str ah) " active_blobs=" (str ab)))
         2)))
-    ((:after 10000)
-     (print-err "serve_recsys: timed out waiting for clean scheduler shutdown")
-     2)))
+    ((:after timeout-ms)
+     (print-err "serve_recsys: timed out waiting for clean scheduler shutdown; force-killing runtime daemon")
+     (send sched (list 'force-shutdown main-pid))
+     (recv-match
+       ((list 'force-shutdown-done) 2)
+       ((:after 3000) 2)))))
 
 ;; Starts the ACR HTTP/1.1 RecSys serving server and blocks until graceful shutdown.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !actors !exec !try !dyn)
@@ -1630,6 +2142,9 @@
                  (backend (get opts "backend"))
                  (rpc-timeout-ms (get opts "rpc-timeout-ms"))
                  (reload-timeout-ms (get opts "reload-timeout-ms"))
+                 (predict-timeout-ms (get opts "predict-timeout-ms"))
+                 (shutdown-timeout-ms (get opts "shutdown-timeout-ms"))
+                 (daemon-recovery (get opts "daemon-recovery"))
                  (port-file (get opts "port-file")))
             (cond
               ((not (null pos-args))
@@ -1660,11 +2175,22 @@
               ((not (int-in-bounds-p reload-timeout-ms 1 600000))
                (print-err "serve_recsys: --reload-timeout-ms must be in 1..600000")
                1)
+              ((not (int-in-bounds-p predict-timeout-ms 1 600000))
+               (print-err "serve_recsys: --predict-timeout-ms must be in 1..600000")
+               1)
+              ((not (int-in-bounds-p shutdown-timeout-ms 1 600000))
+               (print-err "serve_recsys: --shutdown-timeout-ms must be in 1..600000")
+               1)
+              ((not (or (equal daemon-recovery "fail-closed") (equal daemon-recovery "restart")))
+               (print-err "serve_recsys: --daemon-recovery must be fail-closed or restart")
+               1)
               (t
-               (let ((rbin (resolve-rt-bin! rt-bin-opt)))
+               (let* ((restart-p (equal daemon-recovery "restart"))
+                      (rbin (resolve-rt-bin! rt-bin-opt)))
                  (if (eq (car rbin) 'err)
                    (progn (print-err (cat "serve_recsys: " (str (cdr rbin)))) 1)
-                   (let ((rsess (rts-start! (cdr rbin) backend rpc-timeout-ms)))
+                   (let* ((rt-bin (cdr rbin))
+                          (rsess (rts-start! rt-bin backend rpc-timeout-ms restart-p)))
                      (if (eq (car rsess) 'err)
                        (progn (print-err (cat "serve_recsys: failed to start runtime daemon: " (str (cdr rsess)))) 1)
                        (let* ((sess (cdr rsess))
@@ -1680,8 +2206,12 @@
                                   (telem0 (rs/telemetry-init ver0))
                                   (start-ns (sys-time-ns))
                                   (main-pid (self))
-                                  (worker (spawn (lambda () (worker-loop sess mdl0 max-batch)) nil))
-                                  (st0 (make-schedstate worker t nil nil nil cfg0 ver0 'ok nil telem0
+                                  (worker (spawn (lambda () (worker-loop sess mdl0 max-batch rt-bin backend bundle-dir)) nil))
+                                  (st0 (make-schedstate worker t nil
+                                                        (rtsess-daemon-pid sess) (rtsess-inner-pid sess)
+                                                        (rtsess-proc sess) (rtsess-dir sess)
+                                                        restart-p nil
+                                                        nil nil cfg0 ver0 'ok nil telem0
                                                         start-ns max-batch max-wait-ms max-queue 1
                                                         nil nil 0 0 nil nil nil nil 0 0 nil
                                                         nil nil nil))
@@ -1691,13 +2221,13 @@
                                                   (send worker (list 'attach (self)))
                                                   (sched-loop st0))
                                                 nil))
-                                  (router (make-router sched main-pid reload-timeout-ms))
+                                  (router (make-router sched main-pid reload-timeout-ms predict-timeout-ms))
                                   (srv (http/acr-http-start port router (map ':read-timeout-ms 15000
                                                                              ':write-timeout-ms 15000
                                                                              ':max-body-bytes 4194304))))
                              (if (null srv)
                                (progn
-                                 (shutdown-scheduler! sched main-pid)
+                                 (shutdown-scheduler! sched main-pid shutdown-timeout-ms)
                                  (print-err (cat "serve_recsys: failed to bind port " (str port)))
                                  1)
                                (let* ((bound-port (http/acr-http-port srv))
@@ -1705,7 +2235,7 @@
                                  (if (eq (car wpf) 'err)
                                    (progn
                                      (http/acr-http-stop srv)
-                                     (shutdown-scheduler! sched main-pid)
+                                     (shutdown-scheduler! sched main-pid shutdown-timeout-ms)
                                      (print-err (cat "serve_recsys: " (str (cdr wpf))))
                                      1)
                                    (progn
@@ -1714,4 +2244,4 @@
                                      (recv-match
                                        ((list 'shutdown-now) 'ok))
                                      (http/acr-http-stop srv)
-                                     (shutdown-scheduler! sched main-pid))))))))))))))))))))
+                                     (shutdown-scheduler! sched main-pid shutdown-timeout-ms))))))))))))))))))))

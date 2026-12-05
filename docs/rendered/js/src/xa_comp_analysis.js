@@ -940,14 +940,6 @@ function xaBuiltinInfoB(name) {
     return [2n, "rt_b_bytes_scan_atom", "rt_clo_bytes_scan_atom"];
   } else if (al_equal(name, "bytes-find-byte")) {
     return [3n, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"];
-  } else if (al_equal(name, "bytes-find-byte-in")) {
-    return [4n, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"];
-  } else if (al_equal(name, "bytes-find-json-special")) {
-    return [3n, "rt_b_bytes_find_json_special", "rt_clo_bytes_find_json_special"];
-  } else if (al_equal(name, "bytes-skip-json-ws")) {
-    return [3n, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"];
-  } else if (al_equal(name, "bytes-span-eq")) {
-    return [3n, "rt_b_string_eq_at", "rt_clo_string_eq_at"];
   } else if (al_equal(name, "bytes-i64-at")) {
     return [2n, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"];
   } else {
@@ -1140,28 +1132,6 @@ function xaBuiltinInfoFfi(name) {
     return [2n, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"];
   } else if (al_equal(name, "ffi-write-f64")) {
     return [3n, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"];
-  } else if (al_equal(name, "ffi-alloc-buf")) {
-    return [1n, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"];
-  } else if (al_equal(name, "ffi-free-buf")) {
-    return [2n, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"];
-  } else if (al_equal(name, "ffi-read-u8")) {
-    return [2n, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"];
-  } else if (al_equal(name, "ffi-write-u8")) {
-    return [3n, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"];
-  } else if (al_equal(name, "ffi-memcpy")) {
-    return [3n, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"];
-  } else if (al_equal(name, "ffi-memset")) {
-    return [3n, "rt_ffi_memset", "rt_clo_ffi_memset"];
-  } else if (al_equal(name, "ffi-read-f64-vec")) {
-    return [2n, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"];
-  } else if (al_equal(name, "ffi-read-f64-vec-into!")) {
-    return [3n, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"];
-  } else if (al_equal(name, "ffi-write-f64-vec")) {
-    return [3n, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"];
-  } else if (al_equal(name, "ffi-read-i64-vec")) {
-    return [2n, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"];
-  } else if (al_equal(name, "ffi-write-i64-vec")) {
-    return [3n, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"];
   } else {
     return null;
   }
@@ -1333,25 +1303,7 @@ function xaBuiltinInfoR(name) {
 
 /** Builtin table partition (`st*`): string inspection, search, join, and conversion primitives. */
 function xaBuiltinInfoSt(name) {
-  if (al_equal(name, "strbuf-new")) {
-    return [1n, "rt_b_strbuf_new", "rt_clo_strbuf_new"];
-  } else if (al_equal(name, "strbufp")) {
-    return [1n, "rt_b_strbufp", "rt_clo_strbufp"];
-  } else if (al_equal(name, "strbuf-len")) {
-    return [1n, "rt_b_strbuf_len", "rt_clo_strbuf_len"];
-  } else if (al_equal(name, "strbuf-push-byte!")) {
-    return [2n, "rt_b_strbuf_push_byte", "rt_clo_strbuf_push_byte"];
-  } else if (al_equal(name, "strbuf-push-str!")) {
-    return [2n, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"];
-  } else if (al_equal(name, "strbuf-push-slice!")) {
-    return [4n, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"];
-  } else if (al_equal(name, "strbuf-push-i64!")) {
-    return [2n, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"];
-  } else if (al_equal(name, "strbuf-to-str")) {
-    return [1n, "rt_b_strbuf_to_str", "rt_clo_strbuf_to_str"];
-  } else if (al_equal(name, "strbuf-clear!")) {
-    return [1n, "rt_b_strbuf_clear", "rt_clo_strbuf_clear"];
-  } else if (al_equal(name, "str")) {
+  if (al_equal(name, "str")) {
     return [1n, "rt_b_str", "rt_clo_str"];
   } else if (al_equal(name, "stringp")) {
     return [1n, "rt_b_stringp", "rt_clo_stringp"];
@@ -1408,16 +1360,6 @@ function xaBuiltinInfoSy(name) {
     return [1n, "rt_b_sys_readdir", "rt_clo_sys_readdir"];
   } else if (al_equal(name, "sys-exec")) {
     return [2n, "rt_b_sys_exec", "rt_clo_sys_exec"];
-  } else if (al_equal(name, "sys-fd-read-ptr")) {
-    return [3n, "rt_b_sys_fd_read_ptr", "rt_clo_sys_fd_read_ptr"];
-  } else if (al_equal(name, "sys-fd-read-exact-ptr")) {
-    return [3n, "rt_b_sys_fd_read_exact_ptr", "rt_clo_sys_fd_read_exact_ptr"];
-  } else if (al_equal(name, "sys-fd-write-ptr")) {
-    return [3n, "rt_b_sys_fd_write_ptr", "rt_clo_sys_fd_write_ptr"];
-  } else if (al_equal(name, "sys-fd-read-bytes")) {
-    return [2n, "rt_b_sys_fd_read_bytes", "rt_clo_sys_fd_read_bytes"];
-  } else if (al_equal(name, "sys-fd-write-bytes")) {
-    return [4n, "rt_b_sys_fd_write_bytes", "rt_clo_sys_fd_write_bytes"];
   } else {
     return null;
   }
@@ -1881,17 +1823,14 @@ function xaArityCheck(name, rng, argc) {
 /** Recognizes container base types eligible for `!T` affine uniqueness ownership and FBIP in-place updates. */
 function xaTypeFbipBaseP(s) {
   return (
-    al_equal(s, "strbuf") ||
+    al_equal(s, "vec") ||
     (
-      al_equal(s, "vec") ||
+      al_equal(s, "map") ||
       (
-        al_equal(s, "map") ||
+        al_equal(s, "i64-vec") ||
         (
-          al_equal(s, "i64-vec") ||
-          (
-            al_equal(s, "f64-vec") ||
-            (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
-          )
+          al_equal(s, "f64-vec") ||
+          (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
         )
       )
     )
@@ -2159,7 +2098,7 @@ function xaBuiltinTypeCtorP(s) {
 
 /** Recognizes reserved built-in type names so generic declarations reject them as type parameter names. */
 function xaBuiltinTypeNameP(s) {
-  return xaStrIn(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or");
+  return xaStrIn(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or");
 }
 
 /** Tail-recursive scan locating the final `/` in a qualified name to separate module prefix from local name. */
@@ -3204,8 +3143,6 @@ function xaNormSymType(s) {
     return "sym";
   } else if (al_equal(s, "slice")) {
     return "slice";
-  } else if (al_equal(s, "strbuf")) {
-    return "strbuf";
   } else if ((al_equal(s, "f64-vec") ||
     al_equal(s, "i64-vec") ||
     al_equal(s, "f32-vec") ||
@@ -3561,25 +3498,19 @@ function xaTypBuiltinRetFix(hname, argc) {
       return 0n;
     }
   } else if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf"))) {
+    if (al_truthy(xaStrIn(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum"))) {
       return 1n;
     } else {
       return 0n;
     }
   } else if (al_equal(argc, 2n)) {
-    if (al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8"))) {
+    if (al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64"))) {
       return 1n;
     } else {
       return 0n;
     }
   } else if (al_equal(argc, 3n)) {
-    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
-      return 1n;
-    } else {
-      return 0n;
-    }
-  } else if (al_equal(argc, 4n)) {
-    if (al_truthy(xaStrIn(hname, "bytes-find-byte-in", "sys-fd-write-bytes"))) {
+    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes"))) {
       return 1n;
     } else {
       return 0n;
@@ -3591,10 +3522,8 @@ function xaTypBuiltinRetFix(hname, argc) {
 
 /** Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity. */
 function xaTypBuiltinRetBool(hname, argc) {
-  if ((al_equal(argc, 3n) && al_equal(hname, "bytes-span-eq"))) {
-    return "bool";
-  } else if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"))) {
+  if (al_equal(argc, 1n)) {
+    if (al_truthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"))) {
       return "bool";
     } else {
       return 0n;
@@ -3615,7 +3544,7 @@ function xaTypBuiltinRetStr(hname, argc) {
   if (al_truthy(xaStrIn(hname, "string-append", "cat"))) {
     return "str";
   } else if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "string-downcase", "number-to-string", "sha256", "symbol-to-string", "slice-to-string", "f64->str", "bytes-concat", "str", "mmap-file", "strbuf-to-str"))) {
+    if (al_truthy(xaStrIn(hname, "string-downcase", "number-to-string", "sha256", "symbol-to-string", "slice-to-string", "f64->str", "bytes-concat", "str", "mmap-file"))) {
       return "str";
     } else {
       return 0n;
@@ -3650,9 +3579,6 @@ function xaTypBuiltinRet(hname, argc) {
       const sr = xaTypBuiltinRetStr(hname, argc);
       if ((!(al_equal(sr, 0n)))) {
         return sr;
-      } else if (((al_equal(argc, 1n) && al_truthy(xaStrIn(hname, "strbuf-new", "strbuf-clear!"))) ||
-        al_truthy(xaStrbufUpdateP(hname, argc)))) {
-        return "strbuf";
       } else if (((al_equal(argc, 1n) &&
           al_truthy(xaStrIn(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) ||
         (al_equal(argc, 2n) &&
@@ -3660,9 +3586,7 @@ function xaTypBuiltinRet(hname, argc) {
         return "f64";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "f64-vec-from-list")) ||
         (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) ||
-        (al_equal(argc, 2n) && al_equal(hname, "ffi-read-f64-vec")) ||
-        (al_equal(argc, 3n) &&
-          al_truthy(xaStrIn(hname, "f64-vec-axpy", "f64-vec-set", "ffi-read-f64-vec-into!"))))) {
+        (al_equal(argc, 3n) && al_truthy(xaStrIn(hname, "f64-vec-axpy", "f64-vec-set"))))) {
         return "f64-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "f32-vec-from-list")) ||
         (al_equal(argc, 2n) &&
@@ -3671,7 +3595,6 @@ function xaTypBuiltinRet(hname, argc) {
         return "f32-vec";
       } else if (((al_equal(argc, 2n) && al_equal(hname, "i64-vec-make")) ||
         (al_equal(argc, 1n) && al_equal(hname, "i64-vec-from-list")) ||
-        (al_equal(argc, 2n) && al_equal(hname, "ffi-read-i64-vec")) ||
         (al_equal(argc, 3n) && al_equal(hname, "i64-vec-set")))) {
         return "i64-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "i32-vec-from-list")) ||
@@ -3679,8 +3602,7 @@ function xaTypBuiltinRet(hname, argc) {
         (al_equal(argc, 3n) && al_equal(hname, "i32-vec-set")))) {
         return "i32-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "u8-vec-from-list")) ||
-        (al_equal(argc, 2n) &&
-          al_truthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) ||
+        (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes"))) ||
         (al_equal(argc, 3n) && al_equal(hname, "u8-vec-set")))) {
         return "u8-vec";
       } else if ((al_equal(argc, 2n) && al_equal(hname, "ffi-read-cstr"))) {
@@ -4683,6 +4605,8 @@ function xaCcMutFinishCall(hn, pvals, env, mut, kstk, state) {
       if ((tidx >= 0n)) {
         const tp = nth(tidx, pvals);
         return xaCcMutCont(tp, xaCcMutMark(tp, mut), kstk, state);
+      } else if ((al_equal(bhn, "send") && al_equal(xaListLen(pvals), 2n))) {
+        return xaCcMutCont(null, xaCcMutMark(nth(1n, pvals), mut), kstk, state);
       } else {
         return xaCcMutCont(null, mut, kstk, state);
       }
@@ -8267,7 +8191,9 @@ function xaMacRecvStashExpr(qsym, sksym) {
 
 /**
  * Wraps a `recv-match` `:when` guard: installs the skipped, peeked and remaining stash envelopes in `TLS[65480]` FIFO
- * order (enveloping an MPSC message once), then reconciles the post-guard stash purely by envelope identity.
+ * order (enveloping an MPSC message once), then reconciles the post-guard stash purely by envelope identity. The
+ * installed view is cached in the view symbol (rsyms 10) and reused while it stays exact (skipping a message keeps
+ * its content), so a scan of N messages whose guards all run builds the view once instead of N times.
  */
 function xaMacRecvGuardWrap(rguard, rsyms, gid) {
   const mgsym = nth(0n, rsyms);
@@ -8276,6 +8202,7 @@ function xaMacRecvGuardWrap(rguard, rsyms, gid) {
   const stlsym = nth(5n, rsyms);
   const q0oksym = nth(7n, rsyms);
   const mesym = nth(9n, rsyms);
+  const vwsym = nth(10n, rsyms);
   const g0 = xaMacGensym(gid);
   const accsym = head(g0);
   const g1 = xaMacGensym(tail(g0));
@@ -8310,6 +8237,7 @@ function xaMacRecvGuardWrap(rguard, rsyms, gid) {
     sym("let"),
     [[sfsym, savedsym], [cursym, postsym], [nsksym, null]],
     [sym("__xa_setq"), q0oksym, null],
+    [sym("__xa_setq"), vwsym, null],
     [
       sym("__xa_while"),
       [
@@ -8342,7 +8270,7 @@ function xaMacRecvGuardWrap(rguard, rsyms, gid) {
     [sym("if"), mesym, null, [sym("__xa_setq"), mesym, [sym("__xa_b_cons"), mgsym, null]]],
     [
       sym("let"),
-      [[savedsym, buildSaved]],
+      [[savedsym, [sym("progn"), [sym("if"), vwsym, null, [sym("__xa_setq"), vwsym, buildSaved]], vwsym]]],
       [sym("__xa_recv_stash_put"), savedsym],
       [
         sym("let"),
@@ -8509,6 +8437,59 @@ function xaMacRecvClausesLoop(rcls, rsyms, anyG, allowAdt, stbl, gid, acc, aidx,
 }
 
 /**
+ * Emits the guarded `recv-match` mailbox drain run after each blocking pull: it invalidates the cached guard view and
+ * moves up to 64 + (messages drained so far) further already-queued messages into the scan queue as envelopes, so the
+ * view is rebuilt once per batch rather than once per message. Draining stops at an empty mailbox (never blocks).
+ */
+function xaMacRecvDrainExprs(qsym, q0oksym, vwsym, dtsym, dasym, dcsym, dmsym, dgsym) {
+  return [
+    [sym("__xa_setq"), vwsym, null],
+    [
+      sym("let"),
+      [[dasym, null], [dcsym, 0n], [dmsym, true]],
+      [
+        sym("__xa_while"),
+        dmsym,
+        [
+          sym("if"),
+          [sym("__xa_b_fx<"), dcsym, [sym("__xa_b_fx+"), dtsym, 64n]],
+          [
+            sym("let"),
+            [[dgsym, [sym("__xa_recv_mbox_raw"), 0n]]],
+            [
+              sym("if"),
+              [sym("__xa_b_null"), dgsym],
+              [sym("__xa_setq"), dmsym, null],
+              [
+                sym("progn"),
+                [
+                  sym("__xa_setq"),
+                  dasym,
+                  [sym("__xa_b_cons"), [sym("__xa_b_cons"), [sym("__xa_b_cdr"), dgsym], null], dasym]
+                ],
+                [sym("__xa_setq"), dcsym, [sym("__xa_b_fx+"), dcsym, 1n]]
+              ]
+            ]
+          ],
+          [sym("__xa_setq"), dmsym, null]
+        ]
+      ],
+      [
+        sym("if"),
+        [sym("__xa_b_null"), dasym],
+        null,
+        [
+          sym("progn"),
+          [sym("__xa_setq"), qsym, [sym("__xa_b_reverse"), dasym]],
+          [sym("__xa_setq"), q0oksym, null],
+          [sym("__xa_setq"), dtsym, [sym("__xa_b_fx+"), dtsym, dcsym]]
+        ]
+      ]
+    ]
+  ];
+}
+
+/**
  * Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop with TCO: clause bodies execute in tail
  * position after the loop via arm-index dispatch, enabling self-recursive actor loops without stack overflow.
  */
@@ -8545,10 +8526,22 @@ function xaMacExpandRecvMatch(rws, stbl, gid) {
   const stlsym = head(g11);
   const g12 = xaMacGensym(tail(g11));
   const mesym = head(g12);
-  const rsyms = [mgsym, qsym, sksym, rssym, dnsym, stlsym, q0sym, q0oksym, fromqsym, mesym];
-  const cr = xaMacRecvClausesLoop(reverse(pcls), rsyms, anyG, allowAdt, stbl, tail(g12), null, 1n, null, null);
+  const g13 = (al_truthy(anyG) ? xaMacGensym(tail(g12)) : g12);
+  const vwsym = (al_truthy(anyG) ? head(g13) : null);
+  const rsyms = [mgsym, qsym, sksym, rssym, dnsym, stlsym, q0sym, q0oksym, fromqsym, mesym, vwsym];
+  const cr = xaMacRecvClausesLoop(reverse(pcls), rsyms, anyG, allowAdt, stbl, tail(g13), null, 1n, null, null);
   const matchExpr = head(cr);
-  const gidF = nth(1n, cr);
+  const gd0 = (al_truthy(anyG) ? xaMacGensym(nth(1n, cr)) : null);
+  const dtsym = (al_truthy(anyG) ? head(gd0) : null);
+  const gd1 = (al_truthy(anyG) ? xaMacGensym(tail(gd0)) : null);
+  const dasym = (al_truthy(anyG) ? head(gd1) : null);
+  const gd2 = (al_truthy(anyG) ? xaMacGensym(tail(gd1)) : null);
+  const dcsym = (al_truthy(anyG) ? head(gd2) : null);
+  const gd3 = (al_truthy(anyG) ? xaMacGensym(tail(gd2)) : null);
+  const dmsym = (al_truthy(anyG) ? head(gd3) : null);
+  const gd4 = (al_truthy(anyG) ? xaMacGensym(tail(gd3)) : null);
+  const dgsym = (al_truthy(anyG) ? head(gd4) : null);
+  const gidF = (al_truthy(anyG) ? tail(gd4) : nth(1n, cr));
   const dispatchInfo = nth(2n, cr);
   const captureBnds = nth(3n, cr);
   const ams = (al_truthy(hasafter) ? head(aspec) : null);
@@ -8589,14 +8582,21 @@ function xaMacExpandRecvMatch(rws, stbl, gid) {
         sym("if"),
         [sym("__xa_b_null"), gotsym],
         toAct,
-        [
-          sym("progn"),
-          [sym("__xa_setq"), mgsym, [sym("__xa_b_cdr"), gotsym]],
-          [sym("__xa_setq"), mesym, null],
-          [sym("__xa_setq"), fromqsym, null],
-          [sym("__xa_setq"), stlsym, null],
-          [sym("__xa_setq"), hvsym, true]
-        ]
+        xaAppendFast(
+          [
+            sym("progn"),
+            [sym("__xa_setq"), mgsym, [sym("__xa_b_cdr"), gotsym]],
+            [sym("__xa_setq"), mesym, null],
+            [sym("__xa_setq"), fromqsym, null],
+            [sym("__xa_setq"), stlsym, null],
+            [sym("__xa_setq"), hvsym, true]
+          ],
+          (
+            al_truthy(anyG)
+              ? xaMacRecvDrainExprs(qsym, q0oksym, vwsym, dtsym, dasym, dcsym, dmsym, dgsym)
+              : null
+          )
+        )
       ]
     ]
   ];
@@ -8637,7 +8637,7 @@ function xaMacExpandRecvMatch(rws, stbl, gid) {
           [mesym, null],
           [stlsym, null]
         ],
-        captureBnds
+        xaAppendFast((al_truthy(anyG) ? [[vwsym, q0sym], [dtsym, 0n]] : null), captureBnds)
       ),
       wloop,
       dispatch
@@ -23512,18 +23512,7 @@ function xaOpRequiredCap(hname0) {
           al_equal(nm, "ffi-read-i64") ||
           al_equal(nm, "ffi-write-i64") ||
           al_equal(nm, "ffi-read-f64") ||
-          al_equal(nm, "ffi-write-f64") ||
-          al_equal(nm, "ffi-alloc-buf") ||
-          al_equal(nm, "ffi-free-buf") ||
-          al_equal(nm, "ffi-read-u8") ||
-          al_equal(nm, "ffi-write-u8") ||
-          al_equal(nm, "ffi-memcpy") ||
-          al_equal(nm, "ffi-memset") ||
-          al_equal(nm, "ffi-read-f64-vec") ||
-          al_equal(nm, "ffi-read-f64-vec-into!") ||
-          al_equal(nm, "ffi-write-f64-vec") ||
-          al_equal(nm, "ffi-read-i64-vec") ||
-          al_equal(nm, "ffi-write-i64-vec"))) {
+          al_equal(nm, "ffi-write-f64"))) {
           return "ffi";
         } else {
           return null;
@@ -23578,15 +23567,8 @@ function xaOpRequiredCap(hname0) {
       }
       case 115n:
       {
-        if ((al_equal(nm, "sys-argv") ||
-          al_equal(nm, "sys-time-ns") ||
-          al_equal(nm, "sys-fd-read-bytes") ||
-          al_equal(nm, "sys-fd-write-bytes"))) {
+        if ((al_equal(nm, "sys-argv") || al_equal(nm, "sys-time-ns"))) {
           return "io";
-        } else if ((al_equal(nm, "sys-fd-read-ptr") ||
-          al_equal(nm, "sys-fd-read-exact-ptr") ||
-          al_equal(nm, "sys-fd-write-ptr"))) {
-          return "io+ffi";
         } else if ((al_equal(nm, "sys-stat") ||
           al_equal(nm, "sys-readdir") ||
           al_equal(nm, "sys-lstat") ||
@@ -23679,8 +23661,6 @@ function xaCapAllowedP(reqcap, allowedList) {
     return al_or(xaStrInListP("fs", allowedList), () => xaStrInListP("fs-rw", allowedList));
   } else if (al_equal(reqcap, "fs-rw")) {
     return xaStrInListP("fs", allowedList);
-  } else if (al_equal(reqcap, "io+ffi")) {
-    return (al_truthy(xaStrInListP("io", allowedList)) ? xaStrInListP("ffi", allowedList) : null);
   } else {
     return (
       al_equal(reqcap, "fs")
@@ -23991,11 +23971,17 @@ function xaCapsFromDenyMask(denyMask) {
 }
 
 /**
- * Return the target-level capability deny mask enforced on mod. Static zero-libc ELF builds allow PAL-backed
- * `!ffi` raw-buffer/FD builtins (while `extern-c` / `export-c` remain strictly gated on `--out-obj` / `--lib`).
+ * Return the capability deny mask enforced on mod: the target's mask, plus ffi (bit 9, 512) for every build that is
+ * not a relocatable --out-obj (static ELF binaries contain no C ABI). `fxor` is Alien's bitwise inclusive OR
+ * (`fxxor` is exclusive OR), so bit 9 is set whether or not the target already denies it.
  */
 function xaCapsEffDenyMask(mod) {
-  return xaTgtCapsDeny(xaCmodTargetDesc(mod));
+  const denyMask = xaTgtCapsDeny(xaCmodTargetDesc(mod));
+  if (al_truthy(xaCmodOutObjP(mod))) {
+    return denyMask;
+  } else {
+    return (denyMask | 512n);
+  }
 }
 
 /**
@@ -26033,18 +26019,6 @@ function xaTypBuiltinVec3Arg(hn, argc, idx) {
   }
 }
 
-/** Recognize the arity of each strbuf append for typing and ownership transfer. */
-function xaStrbufUpdateP(hn, argc) {
-  return al_or(
-    (
-      al_equal(argc, 2n)
-        ? xaStrIn(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!")
-        : null
-    ),
-    () => (al_equal(argc, 4n) && al_equal(hn, "strbuf-push-slice!"))
-  );
-}
-
 /** Filters builtin signatures by initial byte before checking arity and argument position. */
 function xaTypBuiltinArgType(hn, argc, idx) {
   if ((al_len(hn) === 0n)) {
@@ -26133,34 +26107,7 @@ function xaTypBuiltinArgType(hn, argc, idx) {
       case 115n:
       case 116n:
       {
-        if ((al_equal(argc, 1n) && al_equal(hn, "strbuf-new"))) {
-          return 1n;
-        } else if ((al_equal(argc, 1n) && al_truthy(xaStrIn(hn, "strbuf-to-str", "strbuf-len", "strbuf-clear!")))) {
-          return "strbuf";
-        } else if (al_truthy(xaStrbufUpdateP(hn, argc))) {
-          if (al_equal(idx, 0n)) {
-            return "strbuf";
-          } else if (al_equal(hn, "strbuf-push-i64!")) {
-            return 0n;
-          } else if ((al_equal(idx, 1n) && al_truthy(xaStrIn(hn, "strbuf-push-str!", "strbuf-push-slice!")))) {
-            return "str";
-          } else {
-            return 1n;
-          }
-        } else if (((al_equal(argc, 4n) && al_equal(hn, "bytes-find-byte-in")) ||
-          (al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws"))))) {
-          if (al_equal(idx, 0n)) {
-            return "str";
-          } else {
-            return 1n;
-          }
-        } else if ((al_equal(argc, 3n) && al_equal(hn, "bytes-span-eq"))) {
-          if (al_equal(idx, 1n)) {
-            return 1n;
-          } else {
-            return "str";
-          }
-        } else if ((al_truthy(xaStrIn(hn, "string-append", "cat")) ||
+        if ((al_truthy(xaStrIn(hn, "string-append", "cat")) ||
           (al_equal(argc, 2n) && al_equal(hn, "hmac-sha256")) ||
           (al_equal(argc, 1n) &&
             al_truthy(xaStrIn(hn, "string-length", "string-downcase", "string-to-symbol", "sha256", "try-parse-lisp"))))) {
@@ -30011,8 +29958,6 @@ function xaGtypPredKindMustP(bn, k) {
     return al_equal(k, "sym");
   } else if (al_equal(bn, "slicep")) {
     return al_equal(k, "slice");
-  } else if (al_equal(bn, "strbufp")) {
-    return al_equal(k, "strbuf");
   } else if (al_equal(bn, "pidp")) {
     return al_equal(k, "pid");
   } else if (al_equal(bn, "pairp")) {
@@ -30244,19 +30189,15 @@ function xaGtypVnPredMatchP(bn, inner) {
  * the argument's type and must never narrow it (least of all to the bottom type `"__err__"`).
  */
 function xaGtypNarrowPredBnP(bn) {
-  return (
-    al_equal(bn, "strbufp")
-      ? true
-      : al_or(
-        xaStrIn(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
-        () => al_or(
-          xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
-          () => al_or(
-            xaStrIn(bn, "pvecp", "mapp", "pairp", "functionp", "futurep"),
-            () => xaStrIn(bn, "vecp", "__xa_plain_vec_p")
-          )
-        )
+  return al_or(
+    xaStrIn(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
+    () => al_or(
+      xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
+      () => al_or(
+        xaStrIn(bn, "pvecp", "mapp", "pairp", "functionp", "futurep"),
+        () => xaStrIn(bn, "vecp", "__xa_plain_vec_p")
       )
+    )
   );
 }
 
@@ -30285,7 +30226,6 @@ function xaGtypNarrowPredType(bn, cur, truth) {
         (al_equal(bn, "numberp") && al_equal(inner, "i64")) ||
         (al_equal(bn, "symbolp") && al_equal(inner, "sym")) ||
         (al_equal(bn, "slicep") && al_equal(inner, "slice")) ||
-        (al_equal(bn, "strbufp") && al_equal(inner, "strbuf")) ||
         (al_equal(bn, "pidp") &&
           (al_equal(inner, "pid") ||
             (pairp(inner) && al_equal(head(inner), "g") && al_equal(nth(1n, inner), "pid")))) ||
@@ -30357,12 +30297,6 @@ function xaGtypNarrowPredType(bn, cur, truth) {
   } else if (al_equal(bn, "slicep")) {
     if (al_truthy(xaGtypNarrowScalarOkP(inner, "slice"))) {
       return cons(true, "slice");
-    } else {
-      return cons(true, "__err__");
-    }
-  } else if (al_equal(bn, "strbufp")) {
-    if (al_truthy(xaGtypNarrowScalarOkP(inner, "strbuf"))) {
-      return cons(true, "strbuf");
     } else {
       return cons(true, "__err__");
     }
@@ -38080,8 +38014,6 @@ function xaInlineTypeGuardBase(vsym, pt, st0) {
     return [sym("__xa_b_mapp"), vsym];
   } else if (al_equal(pt, "slice")) {
     return [sym("__xa_b_slicep"), vsym];
-  } else if (al_equal(pt, "strbuf")) {
-    return [sym("__xa_b_strbufp"), vsym];
   } else if (al_equal(pt, "pid")) {
     return [sym("__xa_b_pidp"), vsym];
   } else if (al_equal(pt, "future")) {
@@ -51459,7 +51391,7 @@ function xaO2FunctionSingleRetP(callee, funs, globs, retcnts) {
  * `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512).
  */
 function xaCapOneMask(c) {
-  return xaStrCase(c, "io"(1n), "fs-ro"(2n), "fs-rw"(4n), "fs"(6n), "net"(8n), "exec"(16n), "actors"(32n), "jit"(64n), "try"(128n), "dyn"(256n), "ffi"(512n), "io+ffi"(513n), t(0n));
+  return xaStrCase(c, "io"(1n), "fs-ro"(2n), "fs-rw"(4n), "fs"(6n), "net"(8n), "exec"(16n), "actors"(32n), "jit"(64n), "try"(128n), "dyn"(256n), "ffi"(512n), t(0n));
 }
 
 /** Folds a list of capability names into a combined capability bitmask. */
@@ -55547,7 +55479,7 @@ function xaUqJoinVals(v1, v2) {
 
 /** Unary read-only builtins (predicates, lengths, sums) that borrow a `!T` argument without consuming ownership. */
 function xaUqRo1argP(hn) {
-  return xaStrIn(hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "futurep", "vecp", "pvecp", "__xa_plain_vec_p", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "len", "length", "vec-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "map-len", "map-keys", "strbuf-len", "strbuf-to-str", "strbufp", "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum");
+  return xaStrIn(hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "futurep", "vecp", "pvecp", "__xa_plain_vec_p", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "len", "length", "vec-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "map-len", "map-keys", "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum");
 }
 
 /**
@@ -55563,9 +55495,7 @@ function xaUqRo2argP(hn) {
  * to their `!T` base type.
  */
 function xaUqFreshProdType(hn, argc) {
-  if ((al_equal(argc, 1n) && al_equal(hn, "strbuf-new"))) {
-    return "strbuf";
-  } else if (al_truthy(xaStrIn(hn, "vec", "__xa_par_vec"))) {
+  if (al_truthy(xaStrIn(hn, "vec", "__xa_par_vec"))) {
     return "vec";
   } else if ((al_truthy(xaStrIn(hn, "make-map", "map")) && al_equal(argc, 0n))) {
     return "map";
@@ -55605,9 +55535,7 @@ function xaUqFreshRoP(hn, argc) {
 function xaUqUpdResultBase(hn, vbase) {
   if (al_equal(hn, "i64-vec-set")) {
     return "i64-vec";
-  } else if ((al_equal(hn, "f64-vec-set") ||
-    al_equal(hn, "f64-vec-axpy") ||
-    al_equal(hn, "ffi-read-f64-vec-into!"))) {
+  } else if ((al_equal(hn, "f64-vec-set") || al_equal(hn, "f64-vec-axpy"))) {
     return "f64-vec";
   } else if (al_equal(hn, "f32-vec-set")) {
     return "f32-vec";
@@ -55629,9 +55557,7 @@ function xaUqUpdResultBase(hn, vbase) {
  * `f64-vec-axpy`, `0` for `*-set`/`put`/`del`, else `-1`).
  */
 function xaUqUpdTargetIdx(hn, argc) {
-  if ((al_truthy(xaStrbufUpdateP(hn, argc)) || (al_equal(argc, 1n) && al_equal(hn, "strbuf-clear!")))) {
-    return 0n;
-  } else if ((al_equal(argc, 3n) && al_equal(hn, "f64-vec-axpy"))) {
+  if ((al_equal(argc, 3n) && al_equal(hn, "f64-vec-axpy"))) {
     return 2n;
   } else if (((al_equal(argc, 3n) &&
       (al_equal(hn, "put") ||
@@ -55641,8 +55567,7 @@ function xaUqUpdTargetIdx(hn, argc) {
         al_equal(hn, "f32-vec-set") ||
         al_equal(hn, "i32-vec-set") ||
         al_equal(hn, "u8-vec-set") ||
-        al_equal(hn, "map-put") ||
-        al_equal(hn, "ffi-read-f64-vec-into!"))) ||
+        al_equal(hn, "map-put"))) ||
     (al_equal(argc, 2n) && (al_equal(hn, "map-del") || al_equal(hn, "del"))))) {
     return 0n;
   } else {
