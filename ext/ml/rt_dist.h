@@ -666,6 +666,54 @@ static bool dist_preflight_ring(RtDistGroup *pg, const DistPreflight *local,
     return true;
 }
 
+/* Ring preflight for QComms collectives: validates schedule agreement (pg_id,
+ * seq_num, op_code, dtype, qmode, |row_dim|) while allowing ranks to propagate
+ * a negative meta1 (-row_dim) on local data validation errors (e.g. NaN/Inf in
+ * int8 input). All W-1 ring steps complete before returning so TCP streams stay
+ * synchronized and the process group remains healthy for subsequent collectives. */
+static bool dist_preflight_ring_qcomms(RtDistGroup *pg, const DistPreflight *local,
+                                       int64_t expected_row_dim, int64_t deadline,
+                                       bool *out_data_err,
+                                       char *errcode, char *errbuf, size_t errsz) {
+    bool any_data_err = (local->meta1 < 0);
+    if (pg->world_size <= 1) {
+        if (out_data_err) *out_data_err = any_data_err;
+        return true;
+    }
+
+    DistPreflight send_pf = *local;
+    DistPreflight recv_pf;
+    for (int s = 0; s < pg->world_size - 1; ++s) {
+        bool timed_out = false;
+        if (!dist_ring_sendrecv(pg->send_fd, &send_pf, sizeof(send_pf),
+                                pg->recv_fd, &recv_pf, sizeof(recv_pf),
+                                deadline, &timed_out)) {
+            rt_dist_abort_group(pg);
+            strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED");
+            snprintf(errbuf, errsz, timed_out ? "preflight timed out" : "peer closed during preflight");
+            return false;
+        }
+        int64_t rdim = (recv_pf.meta1 == INT64_MIN) ? -1
+                       : (recv_pf.meta1 < 0 ? -recv_pf.meta1 : recv_pf.meta1);
+        if (recv_pf.pg_id != local->pg_id ||
+            recv_pf.seq_num != local->seq_num ||
+            recv_pf.op_code != local->op_code ||
+            recv_pf.meta2 != local->meta2 ||
+            recv_pf.meta3 != local->meta3 ||
+            rdim != expected_row_dim) {
+            rt_dist_abort_group(pg);
+            strcpy(errcode, "ERR_DIST_SCHEDULE_MISMATCH");
+            snprintf(errbuf, errsz, "collective schedule mismatch (seq=%" PRId64 " vs %" PRId64 ", op=%d vs %d)",
+                     local->seq_num, recv_pf.seq_num, local->op_code, recv_pf.op_code);
+            return false;
+        }
+        if (recv_pf.meta1 < 0) any_data_err = true;
+        send_pf = recv_pf;
+    }
+    if (out_data_err) *out_data_err = any_data_err;
+    return true;
+}
+
 /* -------------------------------------------------------------------------
  * Slot <-> Host Buffer Copy Helpers
  * ------------------------------------------------------------------------- */
@@ -2368,6 +2416,42 @@ static inline bool rt_dist_quant_split_bytes(int64_t nelem, int qmode, int64_t r
     return false;
 }
 
+static inline uint8_t rt_dist_quant_int8_f32_scalar(float v, float mn, float inv_scale) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+    float qf = (v - mn) * inv_scale + 0.5f;
+    if (qf < 0.0f) qf = 0.0f;
+    if (qf > 255.0f) qf = 255.0f;
+    return (uint8_t)(int)qf;
+}
+
+static bool rt_dist_check_finite_f32(const float *src, int64_t nelem) {
+    if (nelem <= 0) return true;
+    int64_t i = 0;
+#if defined(__AVX512F__)
+    if (nelem >= 16) {
+        __m512 vmin = _mm512_loadu_ps(src);
+        __m512 vmax = vmin;
+        __mmask16 nan_m = _mm512_cmp_ps_mask(vmin, vmin, _CMP_UNORD_Q);
+        for (i = 16; i + 16 <= nelem; i += 16) {
+            __m512 v = _mm512_loadu_ps(src + i);
+            nan_m |= _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
+            vmin = _mm512_min_ps(vmin, v);
+            vmax = _mm512_max_ps(vmax, v);
+        }
+        if (nan_m != 0) return false;
+        if (!isfinite(_mm512_reduce_min_ps(vmin)) || !isfinite(_mm512_reduce_max_ps(vmax))) {
+            return false;
+        }
+    }
+#endif
+    for (; i < nelem; ++i) {
+        if (!isfinite(src[i])) return false;
+    }
+    return true;
+}
+
 static bool rt_dist_quant_pack_buf(const float *src, int64_t nelem, int qmode, int64_t row_dim, uint8_t *dst) {
     if (nelem <= 0) return true;
     if (qmode == RT_DIST_Q_BF16) {
@@ -2429,6 +2513,7 @@ static bool rt_dist_quant_pack_buf(const float *src, int64_t nelem, int qmode, i
                 if (v > mx) mx = v;
             }
             if (!isfinite(mn) || !isfinite(mx)) return false;
+            if (mn == 0.0f) mn = 0.0f;
             double range = (double)mx - (double)mn;
             double scale_d = (range > 0.0) ? (range / 255.0) : 0.0;
             float scale_f = (float)scale_d;
@@ -2438,11 +2523,13 @@ static bool rt_dist_quant_pack_buf(const float *src, int64_t nelem, int qmode, i
             uint8_t *qrow = dst_row + 8;
             if (scale_f == 0.0f) {
                 memset(qrow, 0, (size_t)row_dim);
-            } else {
+            } else if (scale_f > 1e-30f && range < 1e30) {
+                /* Identical non-FMA f32 formula in AVX-512 body and scalar tail
+                 * (and non-AVX-512 hosts) for cross-ISA bit-exact wire bytes. */
+                float inv_scale = (float)(1.0 / scale_d);
                 int64_t qd = 0;
 #if defined(__AVX512F__)
-                if (row_dim >= 16 && scale_f > 1e-30f && range < 1e30) {
-                    float inv_scale = (float)(1.0 / scale_d);
+                if (row_dim >= 16) {
                     __m512 vmn = _mm512_set1_ps(mn);
                     __m512 vinv = _mm512_set1_ps(inv_scale);
                     __m512 vzero = _mm512_setzero_ps();
@@ -2458,6 +2545,10 @@ static bool rt_dist_quant_pack_buf(const float *src, int64_t nelem, int qmode, i
                 }
 #endif
                 for (; qd < row_dim; ++qd) {
+                    qrow[qd] = rt_dist_quant_int8_f32_scalar(row[qd], mn, inv_scale);
+                }
+            } else {
+                for (int64_t qd = 0; qd < row_dim; ++qd) {
                     qrow[qd] = rt_tbe_quant_scalar(row[qd], mn, scale_d, 255.0);
                 }
             }
@@ -2550,12 +2641,21 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
             snprintf(errbuf, errsz, "invalid input handle");
             return false;
         }
+        int W0 = pg0->world_size;
+        int r0 = pg0->rank;
+        size_t es0 = rt_dtype_size(in0->dtype);
         if (!rt_dist_all_to_all_v(st, pg_id, seq_num, in_h, n_splits, send_splits, recv_splits,
                                   out_h, errcode, errbuf, errsz)) {
             return false;
         }
         if (out_wire_bytes) {
-            *out_wire_bytes = (pg0->world_size >= 2) ? (uint64_t)in0->nbytes : 0u;
+            uint64_t peer_elems = 0;
+            if (W0 >= 2 && n_splits == W0 && send_splits && r0 >= 0 && r0 < W0) {
+                for (int p = 0; p < W0; ++p) {
+                    if (p != r0 && send_splits[p] > 0) peer_elems += (uint64_t)send_splits[p];
+                }
+            }
+            *out_wire_bytes = peer_elems * (uint64_t)es0;
         }
         return true;
     }
@@ -2584,6 +2684,11 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
         n_splits != W || !send_splits || !recv_splits || row_dim <= 0) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "invalid all_to_all_v_quant world, splits, or row_dim");
+        return false;
+    }
+    if (qmode == RT_DIST_Q_INT8 && row_dim < 3) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "int8 all_to_all_v_quant requires row_dim >= 3 (use bf16 or f16 for smaller rows)");
         return false;
     }
 
@@ -2635,8 +2740,9 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
         return false;
     }
 
-    /* Pre-compress peer slices before entering the ring so non-finite INT8 inputs
-     * are rejected cleanly before mutating ring state. */
+    /* Validate self slice finiteness for int8 and pre-compress peer slices.
+     * Any non-finite value is propagated through preflight (meta1 = -row_dim)
+     * so all ranks fail fast with ERR_INVALID_ARG without stalling or aborting pg. */
     int64_t wire_splits[RT_DIST_MAX_WORLD];
     size_t hdr_bytes = (size_t)W * sizeof(int64_t);
     size_t wire_payload_bytes = 0;
@@ -2652,6 +2758,13 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
         }
     }
 
+    bool local_finite_ok = true;
+    if (qmode == RT_DIST_Q_INT8 && send_splits[r] > 0) {
+        if (!rt_dist_check_finite_f32(sbuf + send_off[r], send_splits[r])) {
+            local_finite_ok = false;
+        }
+    }
+
     uint8_t *cur_pkt = NULL;
     size_t cur_len = 0;
     if (W >= 2) {
@@ -2661,27 +2774,28 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
             snprintf(errbuf, errsz, "all_to_all_v_quant packet size overflow");
             return false;
         }
-        cur_pkt = (uint8_t *)malloc(cur_len > 0 ? cur_len : 1u);
-        if (!cur_pkt) {
-            free(send_stage);
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "all_to_all_v_quant packet OOM");
-            return false;
-        }
-        memcpy(cur_pkt, wire_splits, hdr_bytes);
-        size_t woff = hdr_bytes;
-        for (int p = 0; p < W; ++p) {
-            if (wire_splits[p] <= 0) continue;
-            size_t sb = 0;
-            (void)rt_dist_quant_split_bytes(wire_splits[p], qmode, row_dim, &sb);
-            if (!rt_dist_quant_pack_buf(sbuf + send_off[p], wire_splits[p], qmode, row_dim, cur_pkt + woff)) {
-                free(cur_pkt);
+        if (local_finite_ok) {
+            cur_pkt = (uint8_t *)malloc(cur_len > 0 ? cur_len : 1u);
+            if (!cur_pkt) {
                 free(send_stage);
-                strcpy(errcode, "ERR_INVALID_ARG");
-                snprintf(errbuf, errsz, "all_to_all_v_quant non-finite value in int8 input");
+                strcpy(errcode, "ERR_OOM");
+                snprintf(errbuf, errsz, "all_to_all_v_quant packet OOM");
                 return false;
             }
-            woff += sb;
+            memcpy(cur_pkt, wire_splits, hdr_bytes);
+            size_t woff = hdr_bytes;
+            for (int p = 0; p < W; ++p) {
+                if (wire_splits[p] <= 0) continue;
+                size_t sb = 0;
+                (void)rt_dist_quant_split_bytes(wire_splits[p], qmode, row_dim, &sb);
+                if (!rt_dist_quant_pack_buf(sbuf + send_off[p], wire_splits[p], qmode, row_dim, cur_pkt + woff)) {
+                    local_finite_ok = false;
+                    free(cur_pkt);
+                    cur_pkt = NULL;
+                    break;
+                }
+                woff += sb;
+            }
         }
     }
 
@@ -2695,12 +2809,24 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
     RtSlot *out = &st->slots[out_slot];
 
     int64_t deadline = dist_now_ms() + (int64_t)pg->timeout_ms;
-    DistPreflight pf = { pg_id, 7, seq_num, row_dim, (int32_t)in->dtype, (int32_t)qmode };
-    if (!dist_preflight_ring(pg, &pf, true, NULL, deadline, errcode, errbuf, errsz)) {
+    DistPreflight pf = { pg_id, 8, seq_num, local_finite_ok ? row_dim : -row_dim,
+                         (int32_t)in->dtype, (int32_t)qmode };
+    bool any_data_err = false;
+    if (!dist_preflight_ring_qcomms(pg, &pf, row_dim, deadline, &any_data_err, errcode, errbuf, errsz)) {
         free(cur_pkt);
         free(send_stage);
         rt_free_slot_idx(st, out_slot); *out_h = 0;
         if (st->poisoned) strcpy(errcode, "ERR_SESSION_POISONED");
+        return false;
+    }
+    if (any_data_err) {
+        free(cur_pkt);
+        free(send_stage);
+        rt_free_slot_idx(st, out_slot); *out_h = 0;
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, local_finite_ok
+                                    ? "all_to_all_v_quant peer non-finite value in int8 input"
+                                    : "all_to_all_v_quant non-finite value in int8 input");
         return false;
     }
 
@@ -2737,6 +2863,8 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
                 snprintf(errbuf, errsz, "all_to_all_v_quant length relay failed");
                 return false;
             }
+            /* Since row_dim >= 3 for int8, (row_dim + 8) < 4 * row_dim and bf16/f16
+             * is 0.5x f32, so every valid payload is strictly bounded by RT_MAX_SLOT_BYTES. */
             if (rlen64 < (uint64_t)hdr_bytes || rlen64 > (uint64_t)(RT_MAX_SLOT_BYTES + hdr_bytes)) {
                 free(cur_pkt); free(send_stage); free(recv_stage);
                 rt_dist_abort_group(pg);
