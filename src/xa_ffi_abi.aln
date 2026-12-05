@@ -83,8 +83,8 @@
     ((stringp x) (string-downcase x))
     (t nil)))
 
-;; Return true when `ty` is in the v1 closed FFI parameter type subset (excludes `void`).
-(def xa-ffi-param-type-valid-p (ty)
+;; Return true when `ty` is in the closed atomic FFI parameter type subset (excludes `void` and `c-fn`).
+(def xa-ffi-atomic-param-type-valid-p (ty)
   (and (stringp ty)
        (or (equal ty "i64")
            (equal ty "u64")
@@ -96,7 +96,12 @@
            (equal ty "c-ptr")
            (equal ty "c-str"))))
 
-;; Return true when `ty` is in the v1 closed FFI return type subset (excludes `c-str`).
+;; Return true when `ty` is a valid FFI parameter type (atomic or structured `c-fn` callback).
+(def xa-ffi-param-type-valid-p (ty)
+  (or (xa-ffi-atomic-param-type-valid-p ty)
+      (xa-ffi-c-fn-ty-p ty)))
+
+;; Return true when `ty` is in the closed FFI return type subset (excludes `c-str` and `c-fn`).
 (def xa-ffi-ret-type-valid-p (ty)
   (and (stringp ty)
        (or (equal ty "i64")
@@ -109,13 +114,24 @@
            (equal ty "c-ptr")
            (equal ty "void"))))
 
+;; Return the parameter list `((name . ffi-ty) ...)` of a structured `(c-fn ...)` type AST.
+(def xa-ffi-c-fn-params (fty) (nth 1 fty))
+
+;; Return the return type string of a structured `(c-fn ...)` type AST.
+(def xa-ffi-c-fn-ret (fty) (nth 2 fty))
+
+;; Return true when raw S-expression `x` has head symbol `c-fn` (case-insensitive).
+(def xa-ffi-raw-c-fn-form-p (x)
+  (and (pairp x) (symbolp (car x)) (equal (string-downcase (str (car x))) "c-fn")))
+
 ;; Return true when FFI type `ty` is passed/returned in a floating-point register (`f64` or `f32`).
 (def xa-ffi-type-is-fpr-p (ty)
-  (or (equal ty "f64") (equal ty "f32")))
+  (and (stringp ty) (or (equal ty "f64") (equal ty "f32"))))
 
-;; Map an FFI boundary type string to its gradual-type normal form (`1`=int/i64, `"f64"`, `"bool"`, `"str"`, `0`=any).
+;; Map an FFI boundary type (atomic string or `c-fn`) to its gradual-type normal form (`1`=int/i64, `"f64"`, `"bool"`, `"str"`, `0`=any).
 (def xa-ffi-type-to-alien-norm (ty)
   (cond
+    ((xa-ffi-c-fn-ty-p ty) 1)
     ((or (equal ty "i64") (equal ty "u64") (equal ty "i32") (equal ty "u32") (equal ty "c-ptr")) 1)
     ((or (equal ty "f64") (equal ty "f32")) "f64")
     ((equal ty "bool") "bool")
@@ -153,24 +169,67 @@
        (equal norm-ty "str"))
       (t nil))))
 
-;; Parse and validate a typed FFI parameter list `((p0 ty0) ...)` into `((name . ffi-ty) ...)`.
-(def xa-ffi-parse-params-loop (ps seen acc ctx)
+;; Parse and validate a structured `(c-fn ((p0 ty0) ...) -> ret-ty)` callback type (non-nested atomic members only in v2.0).
+(def xa-ffi-parse-c-fn-type (raw ctx)
+  (if (or (null (pairp raw)) (not (fx= (xa-ffi-list-len raw) 4)))
+    (error (cat "FFI error in " (cat ctx ": c-fn type requires (c-fn ((p0 ty0) ...) -> ret-ty)")))
+    (let ((raw-ps (nth 1 raw))
+          (arrow (nth 2 raw))
+          (raw-ret (nth 3 raw)))
+      (cond
+        ((fx< (xa-ffi-list-len raw-ps) 0)
+         (error (cat "FFI error in " (cat ctx ": c-fn parameter list must be a proper list"))))
+        ((fx> (xa-ffi-list-len raw-ps) 16)
+         (error (cat "FFI error in " (cat ctx ": c-fn has too many parameters (max 16)"))))
+        ((or (null (symbolp arrow)) (not (equal (str arrow) "->")))
+         (error (cat "FFI error in " (cat ctx ": c-fn expected -> before return type"))))
+        ((xa-ffi-raw-c-fn-form-p raw-ret)
+         (error (cat "FFI error in " (cat ctx ": nested c-fn return types are not supported in v2.0"))))
+        (t
+         (let* ((ps (xa-ffi-parse-params-loop-opts raw-ps nil nil (cat ctx " c-fn") nil t))
+                (rty (xa-ffi-type-tok raw-ret)))
+           (cond
+             ((equal rty "c-str")
+              (error (cat "FFI error in " (cat ctx ": c-str is param-only and disallowed as c-fn return type"))))
+             ((null (xa-ffi-ret-type-valid-p rty))
+              (error (cat "FFI error in " (cat ctx (cat ": invalid c-fn return type " (str raw-ret))))))
+             (t
+              (list 'c-fn ps rty)))))))))
+
+;; Parse and validate a typed FFI parameter list `((p0 ty0) ...)` into `((name . ffi-ty) ...)`, optionally allowing `c-fn`.
+(def xa-ffi-parse-params-loop-opts (ps seen acc ctx allow-cfn in-cfn)
   (if (null ps)
     (reverse acc)
     (let ((p (car ps)))
       (if (or (null (pairp p)) (not (fx= (xa-ffi-list-len p) 2)) (null (symbolp (car p))))
         (error (cat "FFI error in " (cat ctx ": parameter must be (name type)")))
         (let* ((pnm (str (car p)))
-               (ty (xa-ffi-type-tok (nth 1 p))))
+               (raw-ty (nth 1 p)))
           (cond
             ((xa-ffi-str-in-p pnm seen)
              (error (cat "FFI error in " (cat ctx (cat ": duplicate parameter name " pnm)))))
-            ((equal ty "void")
-             (error (cat "FFI error in " (cat ctx ": void is only allowed as a return type"))))
-            ((null (xa-ffi-param-type-valid-p ty))
-             (error (cat "FFI error in " (cat ctx (cat ": invalid FFI parameter type " (str (nth 1 p)))))))
+            ((xa-ffi-raw-c-fn-form-p raw-ty)
+             (cond
+               (in-cfn
+                (error (cat "FFI error in " (cat ctx ": nested c-fn callback types are not supported in v2.0"))))
+               ((null allow-cfn)
+                (error (cat "FFI error in " (cat ctx ": c-fn callback types are only allowed in extern-c parameters in v2.0"))))
+               (t
+                (let ((cfn (xa-ffi-parse-c-fn-type raw-ty ctx)))
+                  (xa-ffi-parse-params-loop-opts (cdr ps) (cons pnm seen) (cons (cons pnm cfn) acc) ctx allow-cfn in-cfn)))))
             (t
-             (xa-ffi-parse-params-loop (cdr ps) (cons pnm seen) (cons (cons pnm ty) acc) ctx))))))))
+             (let ((ty (xa-ffi-type-tok raw-ty)))
+               (cond
+                 ((equal ty "void")
+                  (error (cat "FFI error in " (cat ctx ": void is only allowed as a return type"))))
+                 ((null (xa-ffi-atomic-param-type-valid-p ty))
+                  (error (cat "FFI error in " (cat ctx (cat ": invalid FFI parameter type " (str raw-ty))))))
+                 (t
+                  (xa-ffi-parse-params-loop-opts (cdr ps) (cons pnm seen) (cons (cons pnm ty) acc) ctx allow-cfn in-cfn)))))))))))
+
+;; Parse and validate a typed FFI parameter list `((p0 ty0) ...)` into `((name . ffi-ty) ...)` (atomic types only).
+(def xa-ffi-parse-params-loop (ps seen acc ctx)
+  (xa-ffi-parse-params-loop-opts ps seen acc ctx nil nil))
 
 ;; Parse and validate a top-level `(extern-c alien-name "c_sym" ((p0 ty0) ...) -> ret-ty)` form.
 (def xa-ffi-parse-extern (form)
@@ -191,11 +250,15 @@
          (error (cat "FFI error: extern-c C symbol must be a valid C identifier: " (str c-sym))))
         ((fx< (xa-ffi-list-len raw-ps) 0)
          (error (cat "FFI error in extern-c " (cat (str aname-sym) ": parameter list must be a proper list"))))
+        ((fx> (xa-ffi-list-len raw-ps) 16)
+         (error (cat "FFI error in extern-c " (cat (str aname-sym) (cat ": too many parameters (" (cat (str (xa-ffi-list-len raw-ps)) ", max 16)"))))))
         ((or (null (symbolp arrow)) (not (equal (str arrow) "->")))
          (error (cat "FFI error in extern-c " (cat (str aname-sym) ": expected -> before return type"))))
+        ((xa-ffi-raw-c-fn-form-p raw-ret)
+         (error (cat "FFI error in extern-c " (cat (str aname-sym) ": c-fn is not allowed as a return type in v2.0"))))
         (t
          (let* ((ctx (cat "extern-c " (str aname-sym)))
-                (params (xa-ffi-parse-params-loop raw-ps nil nil ctx))
+                (params (xa-ffi-parse-params-loop-opts raw-ps nil nil ctx t nil))
                 (rty (xa-ffi-type-tok raw-ret)))
            (cond
              ((equal rty "c-str")
@@ -221,11 +284,15 @@
          (error "FFI error: export-c target function must be a non-reserved symbol"))
         ((fx< (xa-ffi-list-len raw-ps) 0)
          (error (cat "FFI error in export-c " (cat c-sym ": parameter list must be a proper list"))))
+        ((fx> (xa-ffi-list-len raw-ps) 16)
+         (error (cat "FFI error in export-c " (cat c-sym (cat ": too many parameters (" (cat (str (xa-ffi-list-len raw-ps)) ", max 16)"))))))
         ((or (null (symbolp arrow)) (not (equal (str arrow) "->")))
          (error (cat "FFI error in export-c " (cat c-sym ": expected -> before return type"))))
+        ((xa-ffi-raw-c-fn-form-p raw-ret)
+         (error (cat "FFI error in export-c " (cat c-sym ": c-fn is not allowed as a return type in v2.0"))))
         (t
          (let* ((ctx (cat "export-c " c-sym))
-                (params (xa-ffi-parse-params-loop raw-ps nil nil ctx))
+                (params (xa-ffi-parse-params-loop-opts raw-ps nil nil ctx nil nil))
                 (rty (xa-ffi-type-tok raw-ret)))
            (cond
              ((equal rty "c-str")
@@ -234,6 +301,39 @@
               (error (cat "FFI error in " (cat ctx (cat ": invalid FFI return type " (str raw-ret))))))
              (t
               (xa-ffi-mk-export c-sym (str afn-sym) params rty)))))))))
+
+;; Parse and validate a compile-time `(ffi-callback alien-fn ((p0 ty0) ...) -> ret-ty)` expression form.
+(def xa-ffi-parse-callback (form)
+  (if (or (null (pairp form)) (not (fx= (xa-ffi-list-len form) 5)))
+    (error "FFI error: ffi-callback requires (ffi-callback alien-fn ((p0 ty0) ...) -> ret-ty)")
+    (let* ((afn-sym (nth 1 form))
+           (raw-ps (nth 2 form))
+           (arrow (nth 3 form))
+           (raw-ret (nth 4 form)))
+      (cond
+        ((and (pairp afn-sym) (symbolp (car afn-sym)) (equal (string-downcase (str (car afn-sym))) "lambda"))
+         (error "FFI error: ffi-callback target must be a top-level def function (lambdas/closures are not allowed)"))
+        ((or (null (symbolp afn-sym)) (null afn-sym) (eq afn-sym t))
+         (error "FFI error: ffi-callback target must be a top-level def function symbol"))
+        ((fx< (xa-ffi-list-len raw-ps) 0)
+         (error (cat "FFI error in ffi-callback " (cat (str afn-sym) ": parameter list must be a proper list"))))
+        ((fx> (xa-ffi-list-len raw-ps) 16)
+         (error (cat "FFI error in ffi-callback " (cat (str afn-sym) (cat ": too many parameters (" (cat (str (xa-ffi-list-len raw-ps)) ", max 16)"))))))
+        ((or (null (symbolp arrow)) (not (equal (str arrow) "->")))
+         (error (cat "FFI error in ffi-callback " (cat (str afn-sym) ": expected -> before return type"))))
+        ((xa-ffi-raw-c-fn-form-p raw-ret)
+         (error (cat "FFI error in ffi-callback " (cat (str afn-sym) ": c-fn is not allowed as a return type in v2.0"))))
+        (t
+         (let* ((ctx (cat "ffi-callback " (str afn-sym)))
+                (params (xa-ffi-parse-params-loop-opts raw-ps nil nil ctx nil t))
+                (rty (xa-ffi-type-tok raw-ret)))
+           (cond
+             ((equal rty "c-str")
+              (error (cat "FFI error in " (cat ctx ": c-str is param-only and disallowed as return type in v1"))))
+             ((null (xa-ffi-ret-type-valid-p rty))
+              (error (cat "FFI error in " (cat ctx (cat ": invalid FFI return type " (str raw-ret))))))
+             (t
+              (list 'ffi-callback (str afn-sym) params rty)))))))))
 
 ;; Tail-recursively count GPR and FPR arguments in a typed FFI parameter list.
 (def xa-ffi-count-regs-loop (params gpr fpr)
@@ -244,18 +344,12 @@
         (xa-ffi-count-regs-loop (cdr params) gpr (fx+ fpr 1))
         (xa-ffi-count-regs-loop (cdr params) (fx+ gpr 1) fpr)))))
 
-;; Enforce v1 register-only C ABI parameter limits (6 GPR + 8 FPR on x86-64; 8 GPR + 8 FPR on AArch64).
+;; Enforce FFI v2 C ABI parameter limits (0..16 parameters on all targets).
 (def xa-ffi-check-abi-regs (params isa ctx)
-  (let* ((rc (xa-ffi-count-regs-loop params 0 0))
-         (gpr (car rc))
-         (fpr (cdr rc))
-         (max-gpr (if (equal isa "aarch64") 8 6)))
-    (cond
-      ((fx> gpr max-gpr)
-       (error (cat "FFI error in " (cat ctx (cat ": too many integer/pointer params (" (cat (str gpr) (cat ", max " (cat (str max-gpr) (cat " on " (cat isa ")"))))))))))
-      ((fx> fpr 8)
-       (error (cat "FFI error in " (cat ctx (cat ": too many floating-point params (" (cat (str fpr) ", max 8)"))))))
-      (t t))))
+  (let ((n (xa-ffi-list-len params)))
+    (if (fx> n 16)
+      (error (cat "FFI error in " (cat ctx (cat ": too many parameters (" (cat (str n) ", max 16)")))))
+      t)))
 
 ;; Return the 5 logical C lifecycle export names with `--lib-prefix` applied.
 (def xa-ffi-lifecycle-names (lib-pfx)
@@ -269,18 +363,26 @@
 (def xa-ffi-norm-sym (sym-pfx c-name)
   (cat sym-pfx c-name))
 
-;; Compare two FFI parameter lists for identical boundary type sequences.
+;; Compare two FFI types (atomic strings or structured `c-fn` ASTs) for structural equality (ignoring param names).
+(def xa-ffi-type-eq-p (t1 t2)
+  (cond
+    ((and (xa-ffi-c-fn-ty-p t1) (xa-ffi-c-fn-ty-p t2))
+     (xa-ffi-sigs-equal-p (xa-ffi-c-fn-params t1) (xa-ffi-c-fn-ret t1)
+                          (xa-ffi-c-fn-params t2) (xa-ffi-c-fn-ret t2)))
+    (t (equal t1 t2))))
+
+;; Compare two FFI parameter lists for structurally identical boundary type sequences.
 (def xa-ffi-param-types-eq-p (p1 p2)
   (cond
     ((and (null p1) (null p2)) t)
     ((or (null p1) (null p2)) nil)
-    ((equal (cdr (car p1)) (cdr (car p2)))
+    ((xa-ffi-type-eq-p (cdr (car p1)) (cdr (car p2)))
      (xa-ffi-param-types-eq-p (cdr p1) (cdr p2)))
     (t nil)))
 
-;; Return true when two FFI declarations have identical C parameter types and return type.
+;; Return true when two FFI declarations have structurally identical C parameter types and return type.
 (def xa-ffi-sigs-equal-p (p1 r1 p2 r2)
-  (and (equal r1 r2) (xa-ffi-param-types-eq-p p1 p2)))
+  (and (xa-ffi-type-eq-p r1 r2) (xa-ffi-param-types-eq-p p1 p2)))
 
 ;; Seed a symbol collision map with a list of normalized reserved/lifecycle symbol names.
 (def xa-ffi-seed-sym-map (names sym-pfx tag tbl)
@@ -385,7 +487,514 @@
         (error (cat "Target error in " (cat fn (cat ": capability not supported on target: " (car (xa-mask-to-caps bad))))))
         (xa-ffi-check-denied-caps-loop (cdr names) fncaps deny-mask)))))
 
-;; Run full §2.1 and §3.3 static validation for FFI declarations, `--lib-prefix`, target-denied caps, and `--out-elf` gates.
+;; Build a canonical structural type key string for an FFI parameter list (ignoring parameter names).
+(def xa-ffi-param-types-key-loop (ps acc)
+  (if (null ps)
+    acc
+    (let* ((ty (cdr (car ps)))
+           (ts (if (xa-ffi-c-fn-ty-p ty)
+                 (cat "cfn(" (cat (xa-ffi-sig-type-key (xa-ffi-c-fn-params ty) (xa-ffi-c-fn-ret ty)) ")"))
+                 (str ty)))
+           (nacc (if (fx= (len acc) 0) ts (cat acc (cat "," ts)))))
+      (xa-ffi-param-types-key-loop (cdr ps) nacc))))
+
+;; Build a canonical structural signature key string for `(params -> ret)` (ignoring parameter names).
+(def xa-ffi-sig-type-key (params rty)
+  (cat (xa-ffi-param-types-key-loop params "") (cat "->" (str rty))))
+
+;; Build a deterministic deduplication key for a `(ffi-callback afn params -> ret)` descriptor.
+(def xa-ffi-cb-sig-key (afn params rty)
+  (cat afn (cat "|" (xa-ffi-sig-type-key params rty))))
+
+;; Sanitize an Alien function name into a lowercase C/assembler symbol suffix for callback labels.
+(def xa-ffi-cb-sanitize-fn (s)
+  (if (and (stringp s) (fx> (len s) 0))
+    (string-downcase (xa-ffi-sanitize-param-loop s 0 (len s) ""))
+    "fn"))
+
+;; Return true when `e` is a pair whose head is the (reader-downcased) symbol `nm`.
+(def xa-ffi-head-is-p (e nm)
+  (and (pairp e) (eq (car e) nm)))
+
+;; Join sanitized C parameter names of `ps` with commas (the canonical `__xa_ffi_cb` name field).
+(def xa-ffi-cb-names-loop (ps idx acc)
+  (if (null ps)
+    acc
+    (let* ((nm (xa-ffi-c-param-name (car (car ps)) idx))
+           (nacc (if (fx= idx 0) nm (cat acc (cat "," nm)))))
+      (xa-ffi-cb-names-loop (cdr ps) (fx+ idx 1) nacc))))
+
+;; Encode a parsed `(ffi-callback afn params rty)` into the opaque canonical `(__xa_ffi_cb "afn" "names" "sig")` form.
+(def xa-ffi-cb-encode (cb)
+  (list '__xa_ffi_cb (nth 1 cb) (xa-ffi-cb-names-loop (nth 2 cb) 0 "") (xa-ffi-sig-type-key (nth 2 cb) (nth 3 cb))))
+
+;; Return true when `e` is a canonical `(__xa_ffi_cb "afn" "names" "sig")` form with three string operands.
+(def xa-ffi-cb-canon-p (e)
+  (and (xa-ffi-head-is-p e '__xa_ffi_cb)
+       (fx= (xa-ffi-list-len e) 4)
+       (stringp (nth 1 e))
+       (stringp (nth 2 e))
+       (stringp (nth 3 e))))
+
+;; Split string `s` on byte `sep` from index `i`, collecting the reversed field list into `acc`.
+(def xa-ffi-split-loop (s sep i start n acc)
+  (cond
+    ((fx>= i n) (reverse (cons (sub s start n) acc)))
+    ((fx= (at s i) sep) (xa-ffi-split-loop s sep (fx+ i 1) (fx+ i 1) n (cons (sub s start i) acc)))
+    (t (xa-ffi-split-loop s sep (fx+ i 1) start n acc))))
+
+;; Split string `s` on byte `sep`, returning nil for the empty string.
+(def xa-ffi-split (s sep)
+  (if (fx= (len s) 0) nil (xa-ffi-split-loop s sep 0 0 (len s) nil)))
+
+;; Zip callback parameter names and atomic type strings into `((name . ty) ...)`, failing closed on mismatch.
+(def xa-ffi-cb-zip-loop (names tys acc)
+  (cond
+    ((and (null names) (null tys)) (reverse acc))
+    ((or (null names) (null tys)) (error "FFI error: malformed internal ffi-callback descriptor"))
+    ((null (xa-ffi-atomic-param-type-valid-p (car tys)))
+     (error (cat "FFI error: invalid ffi-callback parameter type " (car tys))))
+    (t (xa-ffi-cb-zip-loop (cdr names) (cdr tys) (cons (cons (car names) (car tys)) acc)))))
+
+;; Decode a canonical `(__xa_ffi_cb ...)` form back into the parsed `(ffi-callback afn params rty)` shape.
+(def xa-ffi-cb-decode (e)
+  (let* ((afn (nth 1 e))
+         (sig (nth 3 e))
+         (ai (string-find sig "->" 0)))
+    (if (or (null ai) (fx< ai 0))
+      (error "FFI error: malformed internal ffi-callback signature")
+      (let* ((tys (xa-ffi-split (sub sig 0 ai) 44))
+             (rty (sub sig (fx+ ai 2) (len sig)))
+             (ps (xa-ffi-cb-zip-loop (xa-ffi-split (nth 2 e) 44) tys nil)))
+        (if (null (xa-ffi-ret-type-valid-p rty))
+          (error (cat "FFI error: invalid ffi-callback return type " rty))
+          (list 'ffi-callback afn ps rty))))))
+
+;; Push elements of proper list `xs` onto worklist `stk` in left-to-right evaluation order.
+(def xa-ffi-push-list-ltr (xs stk)
+  (if (null xs)
+    stk
+    (xa-ffi-push-list-ltr (cdr xs) (cons (car xs) stk))))
+
+;; Push every element (including an improper dotted tail) of `xs` onto worklist `stk`.
+(def xa-ffi-push-any (xs stk)
+  (cond
+    ((null xs) stk)
+    ((pairp xs) (xa-ffi-push-any (cdr xs) (cons (car xs) stk)))
+    (t (cons xs stk))))
+
+;; Iteratively test whether any raw `(ffi-callback ...)` form occurs outside quoted data in worklist `stk`.
+(def xa-ffi-cb-has-p (stk)
+  (if (null stk)
+    nil
+    (let ((e (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((null (pairp e)) (xa-ffi-cb-has-p rem))
+        ((or (xa-ffi-head-is-p e 'quote) (xa-ffi-head-is-p e '__xa_vec_lit)) (xa-ffi-cb-has-p rem))
+        ((xa-ffi-head-is-p e 'ffi-callback) t)
+        (t (xa-ffi-cb-has-p (xa-ffi-push-any e rem)))))))
+
+;; Rewrite one expression, replacing raw `(ffi-callback ...)` forms in expression positions by canonical `__xa_ffi_cb`
+;; forms (binders, `case` keys and quoted data are never rewritten); returns `(expr . afns)`.
+(def xa-ffi-cb-rw-expr (e afns)
+  (cond
+    ((null (pairp e)) (cons e afns))
+    ((or (xa-ffi-head-is-p e 'quote) (xa-ffi-head-is-p e '__xa_vec_lit)) (cons e afns))
+    ((xa-ffi-head-is-p e 'ffi-callback)
+     (let ((cb (xa-ffi-parse-callback e)))
+       (cons (xa-ffi-cb-encode cb) (cons (nth 1 cb) afns))))
+    ((and (or (xa-ffi-head-is-p e 'let) (xa-ffi-head-is-p e 'let*)) (pairp (cdr e)))
+     (let* ((rb (xa-ffi-cb-rw-bnds (nth 1 e) nil afns))
+            (rr (xa-ffi-cb-rw-list (cdr (cdr e)) nil (cdr rb))))
+       (cons (cons (car e) (cons (car rb) (car rr))) (cdr rr))))
+    ((and (or (xa-ffi-head-is-p e 'lambda) (xa-ffi-head-is-p e 'mv-let) (xa-ffi-head-is-p e '__xa_setq)) (pairp (cdr e)))
+     (let ((rr (xa-ffi-cb-rw-list (cdr (cdr e)) nil afns)))
+       (cons (cons (car e) (cons (nth 1 e) (car rr))) (cdr rr))))
+    ((and (xa-ffi-head-is-p e 'case) (pairp (cdr e)))
+     (let* ((rk (xa-ffi-cb-rw-list (list (nth 1 e)) nil afns))
+            (rc (xa-ffi-cb-rw-clauses (cdr (cdr e)) t nil (cdr rk))))
+       (cons (cons (car e) (cons (car (car rk)) (car rc))) (cdr rc))))
+    ((xa-ffi-head-is-p e 'cond)
+     (let ((rc (xa-ffi-cb-rw-clauses (cdr e) nil nil afns)))
+       (cons (cons (car e) (car rc)) (cdr rc))))
+    (t (xa-ffi-cb-rw-list e nil afns))))
+
+;; Rewrite `let`/`let*` bindings: binder names and type annotations are kept, only each binding's RHS is rewritten.
+(def xa-ffi-cb-rw-bnds (bnds out afns)
+  (cond
+    ((null bnds) (cons (reverse out) afns))
+    ((null (pairp bnds)) (cons (xa-ffi-append-tail (reverse out) bnds) afns))
+    (t
+     (let ((b (car bnds)))
+       (if (and (pairp b) (pairp (cdr b)) (fx>= (xa-ffi-list-len b) 2))
+         (let* ((rb (reverse b))
+                (rr (xa-ffi-cb-rw-expr (car rb) afns)))
+           (xa-ffi-cb-rw-bnds (cdr bnds) (cons (reverse (cons (car rr) (cdr rb))) out) (cdr rr)))
+         (xa-ffi-cb-rw-bnds (cdr bnds) (cons b out) afns))))))
+
+;; Rewrite `case` (`keep-head` t: clause keys kept) or `cond` (every clause element is an expression) clauses.
+(def xa-ffi-cb-rw-clauses (cls keep-head out afns)
+  (cond
+    ((null cls) (cons (reverse out) afns))
+    ((null (pairp cls)) (cons (xa-ffi-append-tail (reverse out) cls) afns))
+    (t
+     (let ((cl (car cls)))
+       (cond
+         ((null (pairp cl)) (xa-ffi-cb-rw-clauses (cdr cls) keep-head (cons cl out) afns))
+         (keep-head
+          (let ((rr (xa-ffi-cb-rw-list (cdr cl) nil afns)))
+            (xa-ffi-cb-rw-clauses (cdr cls) keep-head (cons (cons (car cl) (car rr)) out) (cdr rr))))
+         (t
+          (let ((rr (xa-ffi-cb-rw-list cl nil afns)))
+            (xa-ffi-cb-rw-clauses (cdr cls) keep-head (cons (car rr) out) (cdr rr)))))))))
+
+;; Rewrite each element of (possibly improper) list `xs` via `xa-ffi-cb-rw-expr`, accumulating reversed output.
+(def xa-ffi-cb-rw-list (xs out afns)
+  (cond
+    ((null xs) (cons (reverse out) afns))
+    ((pairp xs)
+     (let ((r (xa-ffi-cb-rw-expr (car xs) afns)))
+       (xa-ffi-cb-rw-list (cdr xs) (cons (car r) out) (cdr r))))
+    (t
+     (let ((r (xa-ffi-cb-rw-expr xs afns)))
+       (cons (xa-ffi-append-tail (reverse out) (car r)) (cdr r))))))
+
+;; Rebuild proper list `xs` with improper dotted tail `tl` (used for dotted forms during callback rewriting).
+(def xa-ffi-append-tail (xs tl)
+  (if (null xs) tl (xa-ffi-append-tail-loop (reverse xs) tl)))
+
+;; Tail-recursively cons reversed elements `rxs` onto tail `acc`.
+(def xa-ffi-append-tail-loop (rxs acc)
+  (if (null rxs) acc (xa-ffi-append-tail-loop (cdr rxs) (cons (car rxs) acc))))
+
+;; Rewrite all raw `(ffi-callback ...)` forms in expression list `body`; returns `(new-body . target-fn-names)`.
+(def xa-ffi-cb-rewrite-body (body)
+  (if (null (xa-ffi-cb-has-p (xa-ffi-push-any body nil)))
+    (cons body nil)
+    (xa-ffi-cb-rw-list body nil nil)))
+
+;; Iteratively walk expression worklist `stk` to collect and deduplicate callback descriptors `(lbl afn ps rty)`.
+(def xa-ffi-collect-cbs-loop (stk seen idx acc)
+  (if (null stk)
+    (cons (reverse acc) seen)
+    (let ((e (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((null (pairp e))
+         (xa-ffi-collect-cbs-loop rem seen idx acc))
+        ((or (xa-ffi-head-is-p e 'quote) (xa-ffi-head-is-p e '__xa_vec_lit))
+         (xa-ffi-collect-cbs-loop rem seen idx acc))
+        ((xa-ffi-cb-canon-p e)
+         (let* ((cb (xa-ffi-cb-decode e))
+                (afn (nth 1 cb))
+                (ps (nth 2 cb))
+                (rty (nth 3 cb))
+                (key (xa-ffi-cb-sig-key afn ps rty)))
+           (if (has seen key)
+             (xa-ffi-collect-cbs-loop rem seen idx acc)
+             (let* ((lbl (cat "__alien_cb_" (cat (str idx) (cat "_" (xa-ffi-cb-sanitize-fn afn)))))
+                    (desc (list lbl afn ps rty)))
+               (xa-ffi-collect-cbs-loop rem (put seen key lbl) (fx+ idx 1) (cons desc acc))))))
+        (t
+         (xa-ffi-collect-cbs-loop (xa-ffi-push-any-ltr e rem) seen idx acc))))))
+
+;; Push all elements (and any dotted tail) of `xs` onto `stk` so they pop in left-to-right order.
+(def xa-ffi-push-any-ltr (xs stk)
+  (xa-ffi-push-list-ltr (xa-ffi-push-any xs nil) stk))
+
+;; Collect expression roots from all compiled functions in `funord` followed by top-level forms `tops`.
+(def xa-ffi-cmod-all-exprs-loop (names funs acc)
+  (if (null names)
+    acc
+    (let ((hit (xa-sb-get (car names) funs)))
+      (if (null hit)
+        (xa-ffi-cmod-all-exprs-loop (cdr names) funs acc)
+        (xa-ffi-cmod-all-exprs-loop (cdr names) funs
+          (xa-ffi-push-list-ltr (nth 3 (cdr hit)) acc))))))
+
+;; Collect `(descs . key-to-label-map)` deterministically across all functions and top-level forms in `cmod`.
+(def xa-ffi-collect-callbacks-full (cmod)
+  (if (or (null cmod) (null (xa-ffi-cmod-cb-used-p cmod)))
+    (cons nil (map))
+    (let* ((fexprs (xa-ffi-cmod-all-exprs-loop (xa-cmod-xcmfunord cmod) (xa-cmod-xcmfuns cmod) nil))
+           (all-rev (xa-ffi-push-list-ltr (xa-cmod-xcmtops cmod) fexprs))
+           (stk0 (reverse all-rev)))
+      (xa-ffi-collect-cbs-loop stk0 (map) 0 nil))))
+
+;; Return true when the scanner recorded at least one `ffi-callback` in `cmod` (the `" ?ffi_cb_used"` stypes marker).
+(def xa-ffi-cmod-cb-used-p (cmod)
+  (let ((tt (xa-cmod-typtbl cmod)))
+    (and (pairp tt) (pairp (cdr tt)) (not (null (xa-sb-get-val " ?ffi_cb_used" (car (cdr tt))))))))
+
+;; Collect `(descs . key-to-label-map)` deterministically from a raw top-level form list (AIR forms-lowering path).
+(def xa-ffi-collect-callbacks-forms (forms)
+  (xa-ffi-collect-cbs-loop forms (map) 0 nil))
+
+;; Build a map from `(xa-ffi-cb-sig-key afn params rty)` to `"__alien_cb_<N>_<fn>"` for `cmod`.
+(def xa-ffi-collect-callback-map (cmod)
+  (cdr (xa-ffi-collect-callbacks-full cmod)))
+
+;; Return the callback label for parsed callback `cb` from key map `cb-map`, or nil when unregistered.
+(def xa-ffi-cb-label-of (cb cb-map)
+  (if (null cb-map)
+    nil
+    (get cb-map (xa-ffi-cb-sig-key (nth 1 cb) (nth 2 cb) (nth 3 cb)))))
+
+;; Convert internal `((name . ty) ...)` callback params into the frozen `((name ty) ...)` descriptor format.
+(def xa-ffi-cb-params-2list (ps acc)
+  (if (null ps)
+    (reverse acc)
+    (xa-ffi-cb-params-2list (cdr ps) (cons (list (car (car ps)) (cdr (car ps))) acc))))
+
+;; Convert internal callback descriptors into the frozen `(cb-label alien-fn-name ((name ty) ...) ret-ty)` format.
+(def xa-ffi-cb-descs-frozen (ds acc)
+  (if (null ds)
+    (reverse acc)
+    (let ((d (car ds)))
+      (xa-ffi-cb-descs-frozen (cdr ds)
+        (cons (list (nth 0 d) (nth 1 d) (xa-ffi-cb-params-2list (nth 2 d) nil) (nth 3 d)) acc)))))
+
+;; Check every callback parameter type against the target Alien function's normalized and raw parameter types.
+(def xa-ffi-check-cb-params-loop (ffi-ps norm-ps raw-ps idx afn)
+  (if (null ffi-ps)
+    t
+    (let* ((fty (cdr (car ffi-ps)))
+           (nty (if (pairp norm-ps) (car norm-ps) 0))
+           (rty (if (pairp raw-ps) (car raw-ps) nil)))
+      (if (xa-ffi-alien-type-compat-p fty nty rty nil)
+        (xa-ffi-check-cb-params-loop (cdr ffi-ps)
+          (if (pairp norm-ps) (cdr norm-ps) nil)
+          (if (pairp raw-ps) (cdr raw-ps) nil)
+          (fx+ idx 1) afn)
+        (error (cat "FFI error in ffi-callback "
+                 (cat afn (cat ": parameter " (cat (str idx) (cat " of " (cat afn (cat " is incompatible with FFI type " fty))))))))))))
+
+;; Validate all collected callback descriptors against their target top-level Alien `def` functions.
+(def xa-ffi-validate-callbacks-loop (cbs mod isa funs ftypes stypes utbl)
+  (if (null cbs)
+    t
+    (let* ((d (car cbs))
+           (afn (nth 1 d))
+           (ps (nth 2 d))
+           (rty (nth 3 d))
+           (_rok (xa-ffi-check-abi-regs ps isa (cat "ffi-callback " afn)))
+           (frec (xa-sb-get-val afn funs)))
+      (cond
+        ((null frec)
+         (error (cat "FFI error in ffi-callback: target must be a defined top-level def function: " afn)))
+        ((or (not (null (xa-sb-get-val (cat " ?gfntp:" afn) stypes)))
+             (not (null (xa-sb-get-val (cat " ?gfneff:" afn) stypes))))
+         (error (cat "FFI error in ffi-callback: target function " (cat afn " cannot be generic"))))
+        ((let ((rc (xa-cmod-declared-retcnt afn mod)))
+           (and (numberp rc) (not (fx= rc 1))))
+         (error (cat "FFI error in ffi-callback: target function " (cat afn " cannot return multiple values"))))
+        ((not (fx= (nth 1 frec) (xa-ffi-list-len ps)))
+         (error (cat "FFI error in ffi-callback: arity mismatch for " (cat afn (cat " (expected " (cat (str (nth 1 frec)) (cat ", got " (cat (str (xa-ffi-list-len ps)) ")"))))))))
+        ((not (null (xa-sb-get-val afn utbl)))
+         (error (cat "FFI error in ffi-callback: target function " (cat afn " cannot use affine !T types"))))
+        (t
+         (let* ((ft (if (null ftypes) nil (xa-sb-get-val afn ftypes)))
+                (norm-ps (if (pairp ft) (car ft) nil))
+                (norm-ret (if (pairp ft) (cdr ft) 0))
+                (raw-rec (if (null stypes) nil (xa-sb-get-val (cat " ?ffi_raw:" afn) stypes)))
+                (raw-ps (if (pairp raw-rec) (car raw-rec) nil))
+                (raw-ret (if (pairp raw-rec) (cdr raw-rec) nil))
+                (_pok (xa-ffi-check-cb-params-loop ps norm-ps raw-ps 0 afn)))
+           (if (null (xa-ffi-alien-type-compat-p rty norm-ret raw-ret t))
+             (error (cat "FFI error in ffi-callback "
+                      (cat afn (cat ": return type of " (cat afn (cat " is incompatible with FFI type " rty))))))
+             (xa-ffi-validate-callbacks-loop (cdr cbs) mod isa funs ftypes stypes utbl))))))))
+
+;; Build a lookup map from `extern-c` Alien function name to its parsed parameter list.
+(def xa-ffi-extern-params-map-loop (exts tbl)
+  (if (null exts)
+    tbl
+    (let ((d (car exts)))
+      (xa-ffi-extern-params-map-loop (cdr exts)
+        (put tbl (xa-ffi-ext-alien-name d) (xa-ffi-ext-params d))))))
+
+;; Raise the standard callback signature mismatch error for parameter `idx` of extern-c `ext-name`.
+(def xa-ffi-cb-mismatch-err (ext-name idx cb exp-ps exp-rty)
+  (error (cat "FFI error in call to extern-c "
+           (cat ext-name (cat " parameter " (cat (str idx) (cat ": ffi-callback signature mismatch (got "
+             (cat (xa-ffi-sig-type-key (nth 2 cb) (nth 3 cb)) (cat ", expected " (cat (xa-ffi-sig-type-key exp-ps exp-rty) ")"))))))))))
+
+;; Check one `extern-c` call's arguments against any `(c-fn ...)` parameter types; `cb-env` maps locals to a callback or `t`.
+(def xa-ffi-check-ext-call-args (ext-name args params idx cb-env)
+  (if (or (null args) (null params))
+    t
+    (let ((arg (car args))
+          (fty (cdr (car params))))
+      (if (xa-ffi-c-fn-ty-p fty)
+        (let* ((exp-ps (xa-ffi-c-fn-params fty))
+               (exp-rty (xa-ffi-c-fn-ret fty))
+               (local (if (and (symbolp arg) (not (null arg)) (has cb-env (str arg))) (get cb-env (str arg)) nil)))
+          (cond
+            ((or (xa-ffi-head-is-p arg 'lambda) (xa-ffi-head-is-p arg 'fn))
+             (error (cat "FFI error in call to extern-c "
+                      (cat ext-name (cat " parameter " (cat (str idx) ": lambda/closure cannot be passed as c-fn callback; use (ffi-callback top-level-fn ...)"))))))
+            ((xa-ffi-cb-canon-p arg)
+             (let ((cb (xa-ffi-cb-decode arg)))
+               (if (xa-ffi-sigs-equal-p (nth 2 cb) (nth 3 cb) exp-ps exp-rty)
+                 (xa-ffi-check-ext-call-args ext-name (cdr args) (cdr params) (fx+ idx 1) cb-env)
+                 (xa-ffi-cb-mismatch-err ext-name idx cb exp-ps exp-rty))))
+            ((pairp local)
+             (if (xa-ffi-sigs-equal-p (nth 2 local) (nth 3 local) exp-ps exp-rty)
+               (xa-ffi-check-ext-call-args ext-name (cdr args) (cdr params) (fx+ idx 1) cb-env)
+               (xa-ffi-cb-mismatch-err ext-name idx local exp-ps exp-rty)))
+            (t
+             (xa-ffi-check-ext-call-args ext-name (cdr args) (cdr params) (fx+ idx 1) cb-env))))
+        (xa-ffi-check-ext-call-args ext-name (cdr args) (cdr params) (fx+ idx 1) cb-env)))))
+
+;; Extend `cb-env` with `let`/`let*` binders: callback-valued RHSs map to their descriptor, other binders map to `t`.
+(def xa-ffi-cb-env-bind-loop (bnds cur-env orig-env seq-p)
+  (if (null (pairp bnds))
+    cur-env
+    (let ((b (car bnds)))
+      (if (and (pairp b) (symbolp (car b)) (not (null (car b))) (pairp (cdr b)))
+        (let* ((vn (str (car b)))
+               (rhs (xa-ffi-last-elem b))
+               (lookup-env (if seq-p cur-env orig-env))
+               (rloc (if (and (symbolp rhs) (not (null rhs)) (has lookup-env (str rhs))) (get lookup-env (str rhs)) nil))
+               (nenv (cond
+                       ((xa-ffi-cb-canon-p rhs)
+                        (put cur-env vn (xa-ffi-cb-decode rhs)))
+                       ((pairp rloc) (put cur-env vn rloc))
+                       (t (put cur-env vn t)))))
+          (xa-ffi-cb-env-bind-loop (cdr bnds) nenv orig-env seq-p))
+        (if (and (symbolp b) (not (null b)))
+          (xa-ffi-cb-env-bind-loop (cdr bnds) (put cur-env (str b) t) orig-env seq-p)
+          (xa-ffi-cb-env-bind-loop (cdr bnds) cur-env orig-env seq-p))))))
+
+;; Mark every symbol bound by a lambda/def/mv-let parameter list as a plain (non-callback) local in `env`.
+(def xa-ffi-cb-env-unbind-params (ps env)
+  (cond
+    ((null ps) env)
+    ((symbolp ps) (put env (str ps) t))
+    ((pairp ps)
+     (let* ((p (car ps))
+            (nm (cond
+                  ((symbolp p) p)
+                  ((and (pairp p) (symbolp (car p))) (car p))
+                  (t nil))))
+       (xa-ffi-cb-env-unbind-params (cdr ps)
+         (if (null nm) env (put env (str nm) t)))))
+    (t env)))
+
+;; Push `(expr . cb-env)` items for a list of expressions onto the call-site checker worklist.
+(def xa-ffi-push-env-exprs (xs cb-env stk)
+  (cond
+    ((null xs) stk)
+    ((pairp xs) (xa-ffi-push-env-exprs (cdr xs) cb-env (cons (cons (car xs) cb-env) stk)))
+    (t (cons (cons xs cb-env) stk))))
+
+;; Reject a callback form whose target name is shadowed by a local binding (closures can never be C callbacks).
+(def xa-ffi-check-cb-target-local (e cb-env)
+  (let ((cb (xa-ffi-cb-decode e)))
+    (if (has cb-env (nth 1 cb))
+      (error (cat "FFI error in ffi-callback: target " (cat (nth 1 cb) " is a local binding (lambdas/closures are not allowed); it must name a top-level def function")))
+      t)))
+
+;; Iteratively verify all call sites in `stk`: `c-fn` callback signatures at `extern-c` calls and callback targets.
+(def xa-ffi-check-cb-calls-loop (stk ext-map)
+  (if (null stk)
+    t
+    (let* ((item (car stk))
+           (e (car item))
+           (cb-env (cdr item))
+           (rem (cdr stk)))
+      (if (null (pairp e))
+        (xa-ffi-check-cb-calls-loop rem ext-map)
+        (let ((hd (car e))
+              (args (cdr e)))
+          (if (or (null (symbolp hd)) (null hd))
+            (xa-ffi-check-cb-calls-loop (xa-ffi-push-env-exprs e cb-env rem) ext-map)
+            (let ((hn (string-downcase (str hd))))
+              (cond
+                ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
+                 (xa-ffi-check-cb-calls-loop rem ext-map))
+                ((xa-ffi-cb-canon-p e)
+                 (let ((_ok (xa-ffi-check-cb-target-local e cb-env)))
+                   (xa-ffi-check-cb-calls-loop rem ext-map)))
+                ((and (equal hn "case") (pairp args))
+                 (xa-ffi-check-cb-calls-loop
+                   (cons (cons (car args) cb-env) (xa-ffi-push-case-bodies (cdr args) cb-env rem)) ext-map))
+                ((and (or (equal hn "let") (equal hn "let*")) (pairp args) (xa-ffi-list-len-ok-p (car args)))
+                 (let* ((bnds (car args))
+                        (body (cdr args))
+                        (nenv (xa-ffi-cb-env-bind-loop bnds cb-env cb-env (equal hn "let*")))
+                        (s1 (xa-ffi-push-env-exprs body nenv rem)))
+                   (xa-ffi-check-cb-calls-loop (xa-ffi-push-env-exprs (xa-ffi-bnd-rhss bnds nil) (if (equal hn "let*") nenv cb-env) s1) ext-map)))
+                ((and (equal hn "lambda") (pairp args))
+                 (xa-ffi-check-cb-calls-loop
+                   (xa-ffi-push-env-exprs (cdr args) (xa-ffi-cb-env-unbind-params (car args) cb-env) rem) ext-map))
+                ((and (equal hn "mv-let") (pairp args) (pairp (cdr args)))
+                 (xa-ffi-check-cb-calls-loop
+                   (cons (cons (nth 1 args) cb-env)
+                     (xa-ffi-push-env-exprs (cdr (cdr args)) (xa-ffi-cb-env-unbind-params (car args) cb-env) rem)) ext-map))
+                ((has ext-map (str hd))
+                 (let ((_ok (xa-ffi-check-ext-call-args (str hd) args (get ext-map (str hd)) 0 cb-env)))
+                   (xa-ffi-check-cb-calls-loop (xa-ffi-push-env-exprs args cb-env rem) ext-map)))
+                (t
+                 (xa-ffi-check-cb-calls-loop (xa-ffi-push-env-exprs args cb-env rem) ext-map))))))))))
+
+;; Collect the RHS expressions of a `let`/`let*` binding list (skipping malformed binders).
+(def xa-ffi-bnd-rhss (bnds acc)
+  (if (null (pairp bnds))
+    (reverse acc)
+    (let ((b (car bnds)))
+      (if (and (pairp b) (pairp (cdr b)))
+        (xa-ffi-bnd-rhss (cdr bnds) (cons (xa-ffi-last-elem b) acc))
+        (xa-ffi-bnd-rhss (cdr bnds) acc)))))
+
+;; Push the body expressions (never the keys) of every `case` clause onto the checker worklist.
+(def xa-ffi-push-case-bodies (cls cb-env stk)
+  (if (null (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (xa-ffi-push-case-bodies (cdr cls) cb-env
+        (if (pairp cl) (xa-ffi-push-env-exprs (cdr cl) cb-env stk) stk)))))
+
+;; Return true when `xs` is a proper (possibly empty) list.
+(def xa-ffi-list-len-ok-p (xs)
+  (fx>= (xa-ffi-list-len xs) 0))
+
+;; Collect the top-level function bodies of `mod` into checker worklist items paired with an empty callback env.
+(def xa-ffi-cmod-env-items-loop (names funs acc)
+  (if (null names)
+    acc
+    (let ((hit (xa-sb-get (car names) funs)))
+      (if (null hit)
+        (xa-ffi-cmod-env-items-loop (cdr names) funs acc)
+        (let* ((frec (cdr hit))
+               (env0 (xa-ffi-cb-env-unbind-params (nth 2 frec) (map))))
+          (xa-ffi-cmod-env-items-loop (cdr names) funs
+            (xa-ffi-push-env-exprs (nth 3 frec) env0 acc)))))))
+
+;; Return the last element of non-empty proper list `xs` (the RHS of a plain or typed `let` binding).
+(def xa-ffi-last-elem (xs)
+  (if (null (pairp (cdr xs))) (car xs) (xa-ffi-last-elem (cdr xs))))
+
+;; Pre-tree-shaking callback gate: validate every `ffi-callback` target and every `c-fn` call-site signature in all
+;; functions (dead code included), so diagnostics never depend on `--shake`; affine checks run later in `xa-ffi-validate-mod`.
+(def xa-ffi-check-callbacks-early (mod)
+  (let ((cbs (car (xa-ffi-collect-callbacks-full mod))))
+    (if (null cbs)
+      t
+      (let* ((td (xa-cmod-target-desc mod))
+             (isa (if (null td) nil (xa-tgt-isa td)))
+             (tt (xa-cmod-typtbl mod))
+             (ftypes (if (null tt) nil (car tt)))
+             (stypes (if (null tt) nil (car (cdr tt))))
+             (_v (xa-ffi-validate-callbacks-loop cbs mod isa (xa-cmod-xcmfuns mod) ftypes stypes nil))
+             (ffi (xa-cmod-ffi mod))
+             (exts (if (pairp ffi) (car ffi) nil))
+             (ext-map (xa-ffi-extern-params-map-loop exts (map)))
+             (fitems (xa-ffi-cmod-env-items-loop (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) nil)))
+        (xa-ffi-check-cb-calls-loop (xa-ffi-push-env-exprs (xa-cmod-xcmtops mod) (map) fitems) ext-map)))))
+
+;; Run full §2.1, §3.3, and §6 static validation for FFI declarations, callbacks, `--lib-prefix`, target-denied caps, and `--out-elf` gates.
 (def xa-ffi-validate-mod (mod)
   (let* ((td (xa-cmod-target-desc mod))
          (isa (xa-tgt-isa td))
@@ -396,7 +1005,8 @@
          (lib-pfx (xa-cmod-lib-prefix mod))
          (ffi (xa-cmod-ffi mod))
          (exts (if (pairp ffi) (car ffi) nil))
-         (exps (if (pairp ffi) (cdr ffi) nil)))
+         (exps (if (pairp ffi) (cdr ffi) nil))
+         (cbs (car (xa-ffi-collect-callbacks-full mod))))
     (cond
       ((null (xa-ffi-lib-prefix-valid-p lib-pfx))
        (error (cat "FFI error: invalid --lib-prefix identifier: " (str lib-pfx))))
@@ -406,11 +1016,13 @@
        (error "FFI error: --lib mode forbids mutable defvar globals"))
       ((and (not out-obj-p) (not (null exts)))
        (error "FFI error: extern-c requires --out-obj <path.o> (not supported in static --out-elf mode)"))
+      ((and (not out-obj-p) (not (null cbs)))
+       (error "FFI error: ffi-callback requires --out-obj <path.o> (not supported in static --out-elf mode)"))
       (t
        (let* ((_dok (if (fx= deny-mask 0)
                       t
                       (xa-ffi-check-denied-caps-loop (xa-cmod-xcmfunord mod) (xa-cmod-fncaps mod) deny-mask)))
-              (has-ffi (or (not (null exts)) (not (null exps)) lib-p)))
+              (has-ffi (or (not (null exts)) (not (null exps)) (not (null cbs)) lib-p)))
          (if (null has-ffi)
            mod
            (let* ((t0 (xa-ffi-seed-sym-map (list "main" "_start") sym-pfx 'reserved (map)))
@@ -420,7 +1032,15 @@
                   (ftypes (if (null tt) nil (car tt)))
                   (stypes (if (null tt) nil (car (cdr tt))))
                   (_t3 (xa-ffi-validate-exports-loop exps mod isa sym-pfx
-                         (xa-cmod-xcmfuns mod) ftypes stypes (xa-cmod-utbl mod) t2)))
+                         (xa-cmod-xcmfuns mod) ftypes stypes (xa-cmod-utbl mod) t2))
+                  (_t4 (xa-ffi-validate-callbacks-loop cbs mod isa
+                         (xa-cmod-xcmfuns mod) ftypes stypes (xa-cmod-utbl mod)))
+                  (_t5 (if (and (null exts) (null cbs))
+                         t
+                         (let* ((ext-map (xa-ffi-extern-params-map-loop exts (map)))
+                                (fitems (xa-ffi-cmod-env-items-loop (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) nil)))
+                           (xa-ffi-check-cb-calls-loop
+                             (xa-ffi-push-env-exprs (xa-cmod-xcmtops mod) (map) fitems) ext-map)))))
              mod)))))))
 
 ;; Tail-recursively collect and parse `(extern-c ...)` and `(export-c ...)` forms from a top-level form list.
@@ -521,21 +1141,62 @@
         cand
         (xa-ffi-c99-dedup-param-k cand 1 seen)))))
 
-;; Format a typed FFI parameter list into a C99 parameter list string (emitting `"void"` when empty).
-(def xa-ffi-c99-params-loop (ps idx seen acc)
+;; Map an FFI boundary type (atomic or `c-fn` looked up in `cb-map`) to its C99 type spelling.
+(def xa-ffi-type-to-c99-with-cb (ty cb-map)
+  (if (xa-ffi-c-fn-ty-p ty)
+    (let ((key (xa-ffi-sig-type-key (xa-ffi-c-fn-params ty) (xa-ffi-c-fn-ret ty))))
+      (if (and (not (null cb-map)) (has cb-map key))
+        (get cb-map key)
+        "void *"))
+    (xa-ffi-type-to-c99 ty)))
+
+;; Format a typed FFI parameter list into a C99 parameter list string (emitting `"void"` when empty), resolving `c-fn` via `cb-map`.
+(def xa-ffi-c99-params-loop-cb (ps idx seen cb-map acc)
   (if (null ps)
     (if (fx= idx 0) "void" acc)
     (let* ((p (car ps))
            (pnm0 (xa-ffi-c-param-name (car p) idx))
            (pnm (xa-ffi-c99-dedup-param pnm0 idx seen))
            (nseen (put seen pnm t))
-           (cty (xa-ffi-type-to-c99 (cdr p)))
+           (cty (xa-ffi-type-to-c99-with-cb (cdr p) cb-map))
            (decl (xa-ffi-c99-decl cty pnm))
            (nacc (if (fx= idx 0) decl (cat acc (cat ", " decl)))))
-      (xa-ffi-c99-params-loop (cdr ps) (fx+ idx 1) nseen nacc))))
+      (xa-ffi-c99-params-loop-cb (cdr ps) (fx+ idx 1) nseen cb-map nacc))))
 
-;; Format all `(export-c ...)` entries into C99 function prototype lines.
-(def xa-ffi-emit-exports-loop (exps acc)
+;; Format a typed FFI parameter list into a C99 parameter list string (emitting `"void"` when empty).
+(def xa-ffi-c99-params-loop (ps idx seen acc)
+  (xa-ffi-c99-params-loop-cb ps idx seen nil acc))
+
+;; Collect structurally deduplicated C99 callback `typedef`s from one parameter list into `(cb-map idx lines-rev)`.
+(def xa-ffi-collect-cb-typedefs-params (ps pfx cb-map idx lines-rev)
+  (if (null ps)
+    (list cb-map idx lines-rev)
+    (let ((ty (cdr (car ps))))
+      (if (xa-ffi-c-fn-ty-p ty)
+        (let* ((cps (xa-ffi-c-fn-params ty))
+               (crty (xa-ffi-c-fn-ret ty))
+               (key (xa-ffi-sig-type-key cps crty)))
+          (if (has cb-map key)
+            (xa-ffi-collect-cb-typedefs-params (cdr ps) pfx cb-map idx lines-rev)
+            (let* ((td-name (cat pfx (cat "cb_" (cat (str idx) "_t"))))
+                   (ret-c (xa-ffi-type-to-c99 crty))
+                   (ps-c (xa-ffi-c99-params-loop cps 0 (map) ""))
+                   (sep (if (and (fx> (len ret-c) 0) (fx= (at ret-c (fx- (len ret-c) 1)) 42)) "" " "))
+                   (line (cat "typedef " (cat ret-c (cat sep (cat "(*" (cat td-name (cat ")(" (cat ps-c ");\n")))))))))
+              (xa-ffi-collect-cb-typedefs-params (cdr ps) pfx (put cb-map key td-name) (fx+ idx 1) (cons line lines-rev)))))
+        (xa-ffi-collect-cb-typedefs-params (cdr ps) pfx cb-map idx lines-rev)))))
+
+;; Collect structurally deduplicated C99 callback `typedef`s across a list of `extern-c` or `export-c` declarations.
+(def xa-ffi-collect-cb-typedefs-decls (decls pfx cb-map idx lines-rev)
+  (if (null decls)
+    (list cb-map idx lines-rev)
+    (let* ((d (car decls))
+           (ps (nth 3 d))
+           (res (xa-ffi-collect-cb-typedefs-params ps pfx cb-map idx lines-rev)))
+      (xa-ffi-collect-cb-typedefs-decls (cdr decls) pfx (nth 0 res) (nth 1 res) (nth 2 res)))))
+
+;; Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for any callback typedefs.
+(def xa-ffi-emit-exports-loop-cb (exps cb-map acc)
   (if (null exps)
     acc
     (let* ((d (car exps))
@@ -543,9 +1204,13 @@
            (ps (xa-ffi-exp-params d))
            (rty (xa-ffi-exp-ret d))
            (ret-c (xa-ffi-type-to-c99 rty))
-           (ps-c (xa-ffi-c99-params-loop ps 0 (map) ""))
+           (ps-c (xa-ffi-c99-params-loop-cb ps 0 (map) cb-map ""))
            (line (cat (xa-ffi-c99-decl ret-c csym) (cat "(" (cat ps-c ");\n")))))
-      (xa-ffi-emit-exports-loop (cdr exps) (cat acc line)))))
+      (xa-ffi-emit-exports-loop-cb (cdr exps) cb-map (cat acc line)))))
+
+;; Format all `(export-c ...)` entries into C99 function prototype lines.
+(def xa-ffi-emit-exports-loop (exps acc)
+  (xa-ffi-emit-exports-loop-cb exps nil acc))
 
 ;; Concatenate a list of strings in order into a single string.
 (def xa-ffi-join-strs (xs acc)
@@ -553,14 +1218,22 @@
     acc
     (xa-ffi-join-strs (cdr xs) (cat acc (car xs)))))
 
-;; Emit a deterministic, C99/C++-compatible header declaring the 5 lifecycle exports and every `(export-c ...)` entry.
-(def xa-ffi-emit-header (exports lib-pfx)
+;; Emit a deterministic, C99/C++-compatible header with deduplicated callback typedefs, lifecycle exports, and user exports.
+(def xa-ffi-emit-header-ext (exports externs lib-pfx)
   (let ((pfx (if (null lib-pfx) "" lib-pfx)))
     (if (null (xa-ffi-lib-prefix-valid-p pfx))
       (error (cat "FFI error: invalid --lib-prefix identifier: " (str pfx)))
       (let* ((guard (if (fx> (len pfx) 0)
                       (cat "ALIEN_FFI_" (cat (xa-ffi-upper-ascii pfx) "_EXPORTS_H"))
                       "ALIEN_FFI_EXPORTS_H"))
+             (cb-r1 (xa-ffi-collect-cb-typedefs-decls externs pfx (map) 0 nil))
+             (cb-r2 (xa-ffi-collect-cb-typedefs-decls exports pfx (nth 0 cb-r1) (nth 1 cb-r1) (nth 2 cb-r1)))
+             (cb-map (nth 0 cb-r2))
+             (cb-lines (reverse (nth 2 cb-r2)))
+             (cb-sec (if (null cb-lines)
+                       ""
+                       (cat "/* Callback function-pointer typedefs */\n"
+                         (cat (xa-ffi-join-strs cb-lines "") "\n"))))
              (hdr (xa-ffi-join-strs
                     (list "/* Auto-generated by Alien (--emit-header). Do not edit by hand.\n"
                           " *\n"
@@ -589,22 +1262,120 @@
              (body (if (null exports)
                      ""
                      (cat "/* User-exported Alien functions (export-c) */\n"
-                       (cat (xa-ffi-emit-exports-loop exports "") "\n"))))
+                       (cat (xa-ffi-emit-exports-loop-cb exports cb-map "") "\n"))))
              (ftr (cat "#ifdef __cplusplus\n}\n#endif\n\n#endif /* " (cat guard " */\n"))))
-        (xa-ffi-join-strs (list hdr incs life body ftr) "")))))
+        (xa-ffi-join-strs (list hdr incs cb-sec life body ftr) "")))))
 
-;; Wave 0 interface helper: report whether an FFI type AST represents a structured (c-fn ...) callback type.
+;; Emit a deterministic, C99/C++-compatible header declaring the 5 lifecycle exports and every `(export-c ...)` entry.
+(def xa-ffi-emit-header (exports lib-pfx)
+  (xa-ffi-emit-header-ext exports nil lib-pfx))
+
+;; Report whether an FFI type AST represents a structured `(c-fn ...)` callback type.
 (def xa-ffi-c-fn-ty-p (fty)
   (and (pairp fty) (equal (car fty) 'c-fn)))
 
-;; Wave 0 interface helper: classify FFI parameter list into ABI register/stack slots for target td.
+;; Extract the FFI type from a parameter entry of the form `(name . ty)`, `(name ty)`, or bare `ty`.
+(def xa-ffi-param-ty-of (p)
+  (cond
+    ((xa-ffi-c-fn-ty-p p) p)
+    ((stringp p) p)
+    ((pairp p)
+     (let ((d (cdr p)))
+       (if (and (pairp d) (null (cdr d)) (null (xa-ffi-c-fn-ty-p d)))
+         (car d)
+         d)))
+    (t (str p))))
+
+;; Return the natural C ABI scalar byte size for an FFI boundary type (`bool`=1, `i32`/`u32`/`f32`=4, 64-bit/ptr/`c-fn`=8).
+(def xa-ffi-type-size (ty)
+  (cond
+    ((xa-ffi-c-fn-ty-p ty) 8)
+    ((equal ty "bool") 1)
+    ((or (equal ty "i32") (equal ty "u32") (equal ty "f32")) 4)
+    (t 8)))
+
+;; Round non-negative byte offset `off` up to the next multiple of power-of-two `align`.
+(def xa-ffi-align-up (off align)
+  (if (fx<= align 1)
+    off
+    (let ((rem (fxand off (fx- align 1))))
+      (if (fx= rem 0) off (fx+ off (fx- align rem))))))
+
+;; Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4..15 at `[rsp + 32 + (slot - 4)*8]`.
+(def xa-ffi-classify-win64-loop (ps idx acc)
+  (if (null ps)
+    (reverse acc)
+    (let* ((ty (xa-ffi-param-ty-of (car ps)))
+           (sz (xa-ffi-type-size ty))
+           (cls (if (fx< idx 4) (if (xa-ffi-type-is-fpr-p ty) "fpr" "gpr") "stack"))
+           (slot (if (fx< idx 4) idx (fx+ 32 (fx* (fx- idx 4) 8)))))
+      (xa-ffi-classify-win64-loop (cdr ps) (fx+ idx 1) (cons (list idx cls slot sz) acc)))))
+
+;; Classify independent-counter 8-byte-stack ABI arguments (SysV x86-64 with max-gpr=6; Linux AAPCS64 with max-gpr=8).
+(def xa-ffi-classify-indep8-loop (ps idx gpr fpr stk-off max-gpr acc)
+  (if (null ps)
+    (reverse acc)
+    (let* ((ty (xa-ffi-param-ty-of (car ps)))
+           (sz (xa-ffi-type-size ty))
+           (is-fpr (xa-ffi-type-is-fpr-p ty)))
+      (cond
+        ((and is-fpr (fx< fpr 8))
+         (xa-ffi-classify-indep8-loop (cdr ps) (fx+ idx 1) gpr (fx+ fpr 1) stk-off max-gpr
+           (cons (list idx "fpr" fpr sz) acc)))
+        ((and (null is-fpr) (fx< gpr max-gpr))
+         (xa-ffi-classify-indep8-loop (cdr ps) (fx+ idx 1) (fx+ gpr 1) fpr stk-off max-gpr
+           (cons (list idx "gpr" gpr sz) acc)))
+        (t
+         (xa-ffi-classify-indep8-loop (cdr ps) (fx+ idx 1) gpr fpr (fx+ stk-off 8) max-gpr
+           (cons (list idx "stack" stk-off sz) acc)))))))
+
+;; Classify Apple arm64 (AAPCS64-Darwin) arguments: packed naturally-aligned fixed stack args, 8-byte variadic stack slots.
+(def xa-ffi-classify-apple-a64-loop (ps idx gpr fpr stk-off nfixed acc)
+  (if (null ps)
+    (reverse acc)
+    (let* ((ty (xa-ffi-param-ty-of (car ps)))
+           (sz (xa-ffi-type-size ty))
+           (is-fpr (xa-ffi-type-is-fpr-p ty))
+           (is-var (and (fx> nfixed 0) (fx>= idx nfixed))))
+      (cond
+        (is-var
+         (let ((off (xa-ffi-align-up stk-off 8)))
+           (xa-ffi-classify-apple-a64-loop (cdr ps) (fx+ idx 1) gpr fpr (fx+ off 8) nfixed
+             (cons (list idx "stack" off 8) acc))))
+        ((and is-fpr (fx< fpr 8))
+         (xa-ffi-classify-apple-a64-loop (cdr ps) (fx+ idx 1) gpr (fx+ fpr 1) stk-off nfixed
+           (cons (list idx "fpr" fpr sz) acc)))
+        ((and (null is-fpr) (fx< gpr 8))
+         (xa-ffi-classify-apple-a64-loop (cdr ps) (fx+ idx 1) (fx+ gpr 1) fpr stk-off nfixed
+           (cons (list idx "gpr" gpr sz) acc)))
+        (t
+         (let ((off (xa-ffi-align-up stk-off sz)))
+           (xa-ffi-classify-apple-a64-loop (cdr ps) (fx+ idx 1) gpr fpr (fx+ off sz) nfixed
+             (cons (list idx "stack" off sz) acc))))))))
+
+;; Classify FFI parameter list into `(list param-index class slot size)` entries for target descriptor `td` and `nfixed`.
 (def xa-ffi-classify-args (params td nfixed)
-  nil)
+  (let ((nf (if (and (numberp nfixed) (fx> nfixed 0)) nfixed 0)))
+    (cond
+      ((xa-tgt-win64-abi-p td)
+       (xa-ffi-classify-win64-loop params 0 nil))
+      ((xa-tgt-x64-p td)
+       (xa-ffi-classify-indep8-loop params 0 0 0 0 6 nil))
+      ((and (xa-tgt-a64-p td) (xa-tgt-apple-p td))
+       (xa-ffi-classify-apple-a64-loop params 0 0 0 0 nf nil))
+      (t
+       (xa-ffi-classify-indep8-loop params 0 0 0 0 8 nil)))))
 
-;; Wave 0 interface helper: emit a Clang/Swift module.modulemap referencing hdr-file.
+;; Emit a validated Clang/Swift `module.modulemap` referencing `hdr-file` for module `mod-name`.
 (def xa-ffi-emit-modulemap (mod-name hdr-file)
-  (cat "module " (cat mod-name (cat " {\n  header \"" (cat hdr-file "\"\n  export *\n}\n")))))
+  (cond
+    ((null (xa-ffi-c-ident-p mod-name))
+     (error (cat "FFI error: invalid modulemap module name: " (str mod-name))))
+    ((or (null (stringp hdr-file)) (fx= (len hdr-file) 0))
+     (error "FFI error: modulemap header path must be a non-empty string"))
+    (t
+     (cat "module " (cat mod-name (cat " {\n  header \"" (cat hdr-file "\"\n  export *\n}\n")))))))
 
-;; Wave 0 interface helper: collect static ffi-callback descriptors recorded in cmod (Wave 1 W2 populates).
+;; Collect static `ffi-callback` descriptors `(list cb-label alien-fn-name ((name ty) ...) ret-ty)` recorded in `cmod`.
 (def xa-ffi-collect-callbacks (cmod)
-  nil)
+  (xa-ffi-cb-descs-frozen (car (xa-ffi-collect-callbacks-full cmod)) nil))

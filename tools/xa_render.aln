@@ -8475,11 +8475,75 @@
            (pn (if (and (pairp p) (symbolp (car p)))
                  (xar-sanitize-ident (str (car p)) lang kw)
                  (xar-sanitize-ident (str p) lang kw)))
-           (pt (if (and (pairp p) (pairp (cdr p)))
-                 (string-downcase (str (cadr p)))
-                 "i64"))
-           (ts (if (equal lang "rust") (xar-ffi-rust-ty pt) pt)))
+           (pty (if (and (pairp p) (pairp (cdr p))) (cadr p) nil))
+           (ts (cond
+                 ((xar-ffi-cfn-ty-p pty) (xar-ffi-cfn-text pty lang))
+                 ((null pty) "i64")
+                 ((equal lang "rust") (xar-ffi-rust-ty (string-downcase (str pty))))
+                 (t (string-downcase (str pty))))))
       (xar-ffi-fmt-params-loop (cdr ps) lang kw (cons (cat pn ": " ts) acc)))))
+
+;; Recognize a structured FFI v2 callback type `(c-fn ((p t) ...) -> ret)` in an extern-c parameter position.
+(def xar-ffi-cfn-ty-p (ty) -> bool
+  (and (pairp ty) (symbolp (car ty)) (equal (string-downcase (str (car ty))) "c-fn")
+       (pairp (cdr ty)) (pairp (cddr ty)) (pairp (cdr (cddr ty)))))
+
+;; Collect the member type spellings of a `c-fn` parameter list (Rust C-ABI types for `rust`, Alien names otherwise).
+(def xar-ffi-cfn-member-tys (ps lang acc)
+  (if (not (pairp ps))
+    (reverse acc)
+    (let* ((p (car ps))
+           (t0 (if (and (pairp p) (pairp (cdr p))) (string-downcase (str (cadr p))) "i64")))
+      (xar-ffi-cfn-member-tys (cdr ps) lang (cons (if (equal lang "rust") (xar-ffi-rust-ty t0) t0) acc)))))
+
+;; Render a `c-fn` callback type: a Rust `extern "C" fn(..) -> R` pointer type, or `c-fn(..) -> R` text in comments.
+(def xar-ffi-cfn-text (ty (lang str)) -> str
+  (let* ((ps (cadr ty))
+         (rty (string-downcase (str (nth 3 ty))))
+         (mts (string-join (xar-ffi-cfn-member-tys ps lang nil) ", ")))
+    (if (equal lang "rust")
+      (cat "extern \"C\" fn(" mts ")" (if (equal rty "void") "" (cat " -> " (xar-ffi-rust-ty rty))))
+      (cat "c-fn(" mts ") -> " rty))))
+
+;; Render-side canonical callback signature text `t1,t2->ret` for an `ffi-callback` parameter list and return type.
+(def xar-ffi-cb-sig-text (ps rty) -> str
+  (cat (string-join (xar-ffi-cfn-member-tys ps "alien" nil) ",") "->" (string-downcase (str rty))))
+
+;; Rewrite one expression so every well-formed `(ffi-callback f ((p t) ...) -> r)` becomes `(ffi-callback f "sig")`,
+;; letting every target-language renderer print it as an ordinary call taking a function reference.
+(def xar-ffi-cb-norm-expr (e)
+  (cond
+    ((not (pairp e)) e)
+    ((and (symbolp (car e)) (equal (str (car e)) "quote")) e)
+    ((and (symbolp (car e)) (equal (str (car e)) "ffi-callback") (fx= (xar-proper-list-len e) 5)
+          (symbolp (cadr e)) (symbolp (nth 3 e)) (equal (str (nth 3 e)) "->"))
+     (list (car e) (cadr e) (xar-ffi-cb-sig-text (nth 2 e) (nth 4 e))))
+    (t (xar-ffi-cb-norm-list e nil))))
+
+;; Rewrite each element of (possibly improper) list `xs` with `xar-ffi-cb-norm-expr`, preserving any dotted tail.
+(def xar-ffi-cb-norm-list (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((pairp xs) (xar-ffi-cb-norm-list (cdr xs) (cons (xar-ffi-cb-norm-expr (car xs)) acc)))
+    (t (xar-ffi-cb-rev-onto acc (xar-ffi-cb-norm-expr xs)))))
+
+;; Cons reversed accumulator `racc` back onto tail `tl`, rebuilding a dotted list in original order.
+(def xar-ffi-cb-rev-onto (racc tl)
+  (if (null racc) tl (xar-ffi-cb-rev-onto (cdr racc) (cons (car racc) tl))))
+
+;; Test whether any `ffi-callback` head occurs in `stk` (iterative), so callback-free programs skip normalization.
+(def xar-ffi-cb-any-p (stk) -> bool
+  (if (null stk)
+    nil
+    (let ((e (car stk)))
+      (cond
+        ((not (pairp e)) (xar-ffi-cb-any-p (cdr stk)))
+        ((and (symbolp (car e)) (equal (str (car e)) "ffi-callback")) t)
+        (t (xar-ffi-cb-any-p (cons (car e) (cons (cdr e) (cdr stk)))))))))
+
+;; Normalize `ffi-callback` forms in a whole program before rendering (identity when the program has none).
+(def xar-ffi-cb-norm-forms (forms)
+  (if (xar-ffi-cb-any-p (list forms)) (xar-ffi-cb-norm-list forms nil) forms))
 
 ;; Extract sanitized argument names from an FFI parameter list for Rust `export-c` forwarding calls.
 (def xar-ffi-arg-names-loop (ps lang kw acc)
@@ -10318,7 +10382,7 @@
 ;; Full rendering pipeline: match normalization, pre-scan, injective mangling, PascalCase collision
 ;; fix, TS import disambiguation, banner, body, minimal `al_*` prelude, and UTF-8 byte escaping.
 (def xar-render-program-with-cases (forms0 lang annotate cases docmap)
-  (let ((forms (if (equal lang "compact") forms0 (xar-mnorm-forms forms0 lang))))
+  (let ((forms (if (equal lang "compact") forms0 (xar-mnorm-forms (xar-ffi-cb-norm-forms forms0) lang))))
     (xar-render-program-dispatch forms lang annotate cases docmap)))
 
 ;; Dispatches a (normalized) program to the compact, Go, Erlang, C++20, or shared py/js/ts/rust renderer.
@@ -20595,7 +20659,7 @@
            (xar-cpp-partition-scope rem (fx+ idx 1) raw-vals
              (cons (cons idx f) p1) p2 split-mods)))
         ((or (xar-cpp-type-decl-form-p f)
-             (and is-pair (or (equal hn "import") (equal hn "export"))))
+             (and is-pair (or (equal hn "import") (equal hn "export") (equal hn "extern-c") (equal hn "export-c"))))
          (xar-cpp-partition-scope rem (fx+ idx 1) raw-vals (cons (cons idx f) p1) p2 split-mods))
         (t
          (xar-cpp-partition-scope rem (fx+ idx 1) raw-vals p1 (cons (cons idx f) p2) split-mods))))))
