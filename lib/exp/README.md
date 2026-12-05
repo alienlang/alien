@@ -23,6 +23,7 @@ Hardened, pure RFC 8259 JSON parser and serializer:
   - Rejects invalid UTF-8 in string literals (overlong forms, CESU-8-encoded surrogates, code points above U+10FFFF).
   - Accepts at most 128 nested arrays/objects (empty or not); 129 levels are rejected.
   - Rejects integer literals longer than 4300 digits (BigInt conversion is quadratic; the cap keeps parsing linear).
+- **Linear memory on escape-heavy strings**: the string decoder and every string encoder collapse their pending chunk list into one chunk every 64 chunks, so a 16 MB literal of `\n` escapes or a 5 MB control-byte string stays well below 96 MiB peak live heap (it reached 0.27-0.4 GB); `exp.sjson`, `exp.jsonl`, `exp.jsonrpc` and the `exp.lsp` codec share the bound, checked per case by `tests/exp_json_mem_test.aln` in `./tests/run_exp_pkg_test.aln pkg`.
 - **Key policy**: For repeated decoded object keys, `parse` keeps the last value. Use `parse-unique` (or `exp.sjson/decode`) if duplicate keys must be rejected; names are compared after escape decoding, so `"\u0061"` and `"a"` collide. `parse-array-item`/`parse-unique-array-item` reserve one nesting level for an enclosing array.
 - **Safe Field Accessors** (accept any parsed value: a document that is not an object returns `fallback` instead of raising; `json-*` aliases are also exported for every parser/serializer/accessor):
   - `parse` / `json-parse`: `(parse s) -> (cons t value) | (cons nil err-msg)`
