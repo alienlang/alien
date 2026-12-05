@@ -733,6 +733,14 @@
     (assert-eq "wrong GQA bias shape rejected" 'err (car (llama/llama-load-hf-safetensors file cfg)))
     (assert-ok "save missing-head fixture" (llama/llama-save-hf-safetensors file ps cfg))
     (assert-eq "missing untied head rejected" 'err (car (llama/llama-load-hf-safetensors file untied)))
+    (let* ((norm (get ps "model.norm.weight"))
+           (bare (put (del ps "model.norm.weight") "norm.weight" norm)))
+      (assert-ok "save bare norm alias" (llama/llama-save-hf-safetensors file bare cfg))
+      (assert-tensor-close "bare norm alias is accepted" norm
+        (get (assert-ok "load bare norm alias" (llama/llama-load-hf-safetensors file cfg)) "model.norm.weight") 0.0)
+      (assert-ok "save distinct spellings for same canonical key"
+        (llama/llama-save-hf-safetensors file (put ps "norm.weight" (ten/tensor-zeros '(8) 'f32)) cfg))
+      (assert-eq "ambiguous canonical parameter rejected" 'err (car (llama/llama-load-hf-safetensors file cfg))))
     t))
 
 ;; CLI entry point: run M8 rather than exiting after loading its definitions.
