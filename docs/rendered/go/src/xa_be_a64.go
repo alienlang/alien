@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1105 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 1106 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -39607,7 +39607,7 @@ func xaBeA64EmitPthreadStartTramp() any {
 }
 
 // Emit the Darwin standalone C-ABI `_main(argc, argv)` entrypoint using public libSystem APIs (zero `svc`, x18 preserved).
-func xaBeA64EmitDarwinMain(entryFnLbl any, tgtDesc any) any {
+func xaBeA64EmitDarwinMainSized(entryFnLbl any, tgtDesc any, nurseryBytes any) any {
 	_chk := func() any { if ((!(tgtDesc == nil)) && alTruthy(xaTgtDarwinP(tgtDesc))) { return true }; return func() any { panic("xa-be-a64-emit-darwin-main requires aarch64-apple-darwin target") }() }()
 	savedRegs := xaAppendFast([]any{alCons(29, 32), alCons(30, 40)}, xaBeA64TrampRegPairs(19, 28, 48, nil))
 	frameSz := 128
@@ -39658,18 +39658,19 @@ func xaBeA64EmitDarwinMain(entryFnLbl any, tgtDesc any) any {
 		__th_1 := a4
 		__th_2 := alCons([]any{alSym("mov-rr"), 0, 19}, __th_1)
 		__th_3 := alCons([]any{alSym("mov-rr"), 1, 20}, __th_2)
-		__th_4 := alCons([]any{alSym("bl"), "rt_init_main_tc"}, __th_3)
-		__th_5 := xaBeA64EmitLoadOffOnto(alSym("x"), 27, 28, 70016, 17, __th_4)
-		__th_6 := xaBeA64EmitLoadOffOnto(alSym("x"), 26, 28, 70024, 17, __th_5)
-		__th_7 := alCons([]any{alSym("movz"), 19, 7, 0}, __th_6)
-		__th_8 := alCons([]any{alSym("movz"), 20, 7, 0}, __th_7)
-		__th_9 := alCons([]any{alSym("movz"), 21, 7, 0}, __th_8)
-		__th_10 := alCons([]any{alSym("movz"), 22, 7, 0}, __th_9)
-		__th_11 := xaBeA64EmitAddOffOnto(29, 31, 16, 17, __th_10)
-		__th_12 := alCons([]any{alSym("str-x"), 31, 29, 0}, __th_11)
-		__th_13 := alCons([]any{alSym("stur-x"), 31, 29, -8}, __th_12)
-		__th_14 := alCons([]any{alSym("bl"), "xa_init_program"}, __th_13)
-		return alCons([]any{alSym("bl"), "rt_freeze_const_globals"}, __th_14)
+		__th_4 := xaBeA64EmitImm64Onto(2, nurseryBytes, __th_3)
+		__th_5 := alCons([]any{alSym("bl"), "rt_init_main_tc"}, __th_4)
+		__th_6 := xaBeA64EmitLoadOffOnto(alSym("x"), 27, 28, 70016, 17, __th_5)
+		__th_7 := xaBeA64EmitLoadOffOnto(alSym("x"), 26, 28, 70024, 17, __th_6)
+		__th_8 := alCons([]any{alSym("movz"), 19, 7, 0}, __th_7)
+		__th_9 := alCons([]any{alSym("movz"), 20, 7, 0}, __th_8)
+		__th_10 := alCons([]any{alSym("movz"), 21, 7, 0}, __th_9)
+		__th_11 := alCons([]any{alSym("movz"), 22, 7, 0}, __th_10)
+		__th_12 := xaBeA64EmitAddOffOnto(29, 31, 16, 17, __th_11)
+		__th_13 := alCons([]any{alSym("str-x"), 31, 29, 0}, __th_12)
+		__th_14 := alCons([]any{alSym("stur-x"), 31, 29, -8}, __th_13)
+		__th_15 := alCons([]any{alSym("bl"), "xa_init_program"}, __th_14)
+		return alCons([]any{alSym("bl"), "rt_freeze_const_globals"}, __th_15)
 	}()
 	a5b := func() any { if (stringp(entryFnLbl) && (alLen(entryFnLbl) > 0)) { return alCons([]any{alSym("bl"), entryFnLbl}, a5) }; return alCons([]any{alSym("movz"), 0, 0, 0}, a5) }()
 	a5c := func() any {
@@ -39692,8 +39693,13 @@ func xaBeA64EmitDarwinMain(entryFnLbl any, tgtDesc any) any {
 	return reverse(a6)
 }
 
+// Preserve the default nursery size for callers that emit a Darwin entrypoint directly.
+func xaBeA64EmitDarwinMain(entryFnLbl any, tgtDesc any) any {
+	return xaBeA64EmitDarwinMainSized(entryFnLbl, tgtDesc, 4194304)
+}
+
 // Emit C-ABI main(argc, argv) wrapper for aarch64-linux --out-obj standalone (non---lib) executables.
-func xaBeA64EmitLinuxCMain(entryFnLbl any) any {
+func xaBeA64EmitLinuxCMain(entryFnLbl any, nurseryBytes any) any {
 	savedRegs := xaAppendFast([]any{alCons(29, 32), alCons(30, 40)}, xaBeA64TrampRegPairs(19, 28, 48, nil))
 	frameSz := 128
 	failLbl := ".La64_cmain_fail"
@@ -39715,18 +39721,19 @@ func xaBeA64EmitLinuxCMain(entryFnLbl any) any {
 		__th_13 := xaBeA64EmitStoreOffOnto(alSym("x"), 0, 28, 504, 17, __th_12)
 		__th_14 := alCons([]any{alSym("mov-rr"), 0, 19}, __th_13)
 		__th_15 := alCons([]any{alSym("mov-rr"), 1, 20}, __th_14)
-		__th_16 := alCons([]any{alSym("bl"), "rt_init_main_tc"}, __th_15)
-		__th_17 := xaBeA64EmitLoadOffOnto(alSym("x"), 27, 28, 70016, 17, __th_16)
-		__th_18 := xaBeA64EmitLoadOffOnto(alSym("x"), 26, 28, 70024, 17, __th_17)
-		__th_19 := alCons([]any{alSym("movz"), 19, 7, 0}, __th_18)
-		__th_20 := alCons([]any{alSym("movz"), 20, 7, 0}, __th_19)
-		__th_21 := alCons([]any{alSym("movz"), 21, 7, 0}, __th_20)
-		__th_22 := alCons([]any{alSym("movz"), 22, 7, 0}, __th_21)
-		__th_23 := xaBeA64EmitAddOffOnto(29, 31, 16, 17, __th_22)
-		__th_24 := alCons([]any{alSym("str-x"), 31, 29, 0}, __th_23)
-		__th_25 := alCons([]any{alSym("stur-x"), 31, 29, -8}, __th_24)
-		__th_26 := alCons([]any{alSym("bl"), "xa_init_program"}, __th_25)
-		return alCons([]any{alSym("bl"), "rt_freeze_const_globals"}, __th_26)
+		__th_16 := xaBeA64EmitImm64Onto(2, nurseryBytes, __th_15)
+		__th_17 := alCons([]any{alSym("bl"), "rt_init_main_tc"}, __th_16)
+		__th_18 := xaBeA64EmitLoadOffOnto(alSym("x"), 27, 28, 70016, 17, __th_17)
+		__th_19 := xaBeA64EmitLoadOffOnto(alSym("x"), 26, 28, 70024, 17, __th_18)
+		__th_20 := alCons([]any{alSym("movz"), 19, 7, 0}, __th_19)
+		__th_21 := alCons([]any{alSym("movz"), 20, 7, 0}, __th_20)
+		__th_22 := alCons([]any{alSym("movz"), 21, 7, 0}, __th_21)
+		__th_23 := alCons([]any{alSym("movz"), 22, 7, 0}, __th_22)
+		__th_24 := xaBeA64EmitAddOffOnto(29, 31, 16, 17, __th_23)
+		__th_25 := alCons([]any{alSym("str-x"), 31, 29, 0}, __th_24)
+		__th_26 := alCons([]any{alSym("stur-x"), 31, 29, -8}, __th_25)
+		__th_27 := alCons([]any{alSym("bl"), "xa_init_program"}, __th_26)
+		return alCons([]any{alSym("bl"), "rt_freeze_const_globals"}, __th_27)
 	}()
 	a2 := func() any { if (stringp(entryFnLbl) && (alLen(entryFnLbl) > 0)) { return alCons([]any{alSym("bl"), entryFnLbl}, a1) }; return alCons([]any{alSym("movz"), 0, 0, 0}, a1) }()
 	a3 := func() any {
