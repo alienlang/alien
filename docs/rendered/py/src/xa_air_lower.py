@@ -1523,6 +1523,8 @@ def xa_air_l_infer_call_retcnt(hn, env, fn_ret_map):
     )
     if (not (rc is None)):
         return rc
+    elif ((not al_truthy(lexical_p)) and al_equal(name, "ffi-f64-dot-norm-ptr")):
+        return 2
     elif ((name is None) or al_truthy(lexical_p) or al_equal(name, "funcall") or al_equal(name, "apply")):
         return -1
     else:
@@ -1544,6 +1546,8 @@ def xa_air_l_infer_call_retcnt_args(hn, args, env, fn_ret_map):
     )
     if (not (rc is None)):
         return rc
+    elif ((not al_truthy(lexical_p)) and al_equal(name, "ffi-f64-dot-norm-ptr")):
+        return 2
     elif ((not al_truthy(lexical_p)) and (al_equal(name, "funcall") or al_equal(name, "apply"))):
         if (pairp(args) and
             symbolp(head(args)) and
@@ -1558,6 +1562,8 @@ def xa_air_l_infer_call_retcnt_args(hn, args, env, fn_ret_map):
                 return -1
             elif ((not al_truthy(t_alias)) and al_truthy(xa_air_l_retcnt_has_p(t_base, fn_ret_map))):
                 return xa_air_l_retcnt_get(t_base, fn_ret_map)
+            elif al_equal(t_base, "ffi-f64-dot-norm-ptr"):
+                return 2
             elif al_truthy(xa_air_l_builtin_sym_p(t_base)):
                 return 1
             else:
@@ -2589,6 +2595,10 @@ def xa_air_l_rt_builtin_lo(hn):
         return [2, 2, "rt_ffi_read_i64_vec", "ffi"]
     elif al_equal(hn, "ffi-write-i64-vec"):
         return [3, 3, "rt_ffi_write_i64_vec", "ffi"]
+    elif al_equal(hn, "ffi-f64-dot-ptr"):
+        return [3, 3, "rt_ffi_f64_dot_ptr", "ffi"]
+    elif al_equal(hn, "ffi-f64-dot-norm-ptr"):
+        return [3, 3, "rt_ffi_f64_dot_norm_ptr", "ffi"]
     elif al_equal(hn, "cli-args"):
         return [0, 0, "rt_b_cli_args", "io"]
     elif al_equal(hn, "append-file"):
@@ -4045,13 +4055,17 @@ def xa_air_l_finish_args(tag, data, vnames, env, kstk, st):
         xattrs = xa_air_l_nth_or_nil(data, 4)
         attrs = (xattrs if (cap is None) else cons(["cap", cap], xattrs))
         st1 = (st if (cap is None) else xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)))
-        mv_rt_p = (al_equal(rt_name, "rt_b_apply") or al_equal(rt_name, "rt_b_funcall"))
+        mv_rt_p = (
+            al_equal(rt_name, "rt_b_apply") or
+            (al_equal(rt_name, "rt_b_funcall") or al_equal(rt_name, "rt_ffi_f64_dot_norm_ptr"))
+        )
         rcnt = xa_air_l_st_retcnt(st1)
-        eff_mv = (
+        eff_mv0 = (
             xa_air_l_retcnt_capacity(rcnt)
             if (al_truthy(in_tail) and (xa_air_l_retcnt_capacity(rcnt) > want_mv))
             else want_mv
         )
+        eff_mv = (2 if (al_equal(rt_name, "rt_ffi_f64_dot_norm_ptr") and (eff_mv0 < 2)) else eff_mv0)
         call_args = cons([sym("imm-sym"), rt_name], xa_air_l_map_vars(vnames, None))
         tg = xa_air_l_tail_retguard_kind(st1)
         tg_ok = (al_bool((tg is None)) or stringp(tg))
