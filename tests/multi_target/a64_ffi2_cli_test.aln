@@ -709,12 +709,12 @@
           (chk st3 (not (s/contains (at (run (list readobj "--dynamic-table" so)) 1) "TEXTREL")) "Android .so has no TEXTREL dynamic entry"))))))
 
 ;; ------------------------------------------------------------------------------------------------
-;; Group 8: scripts/build-xcframework.aln (3 Apple slices + deterministic plan when xcodebuild is absent).
+;; Group 8: tools/scripts/build-xcframework.aln (3 Apple slices + deterministic plan when xcodebuild is absent).
 ;; ------------------------------------------------------------------------------------------------
 
 ;; Run the XCFramework packager twice and check slice artifacts, the plan, determinism, and honest xcodebuild skip.
 (def run-xcframework-group (st bin-dir tdir) (!io !fs !exec !try)
-  (let* ((script "scripts/build-xcframework.aln")
+  (let* ((script "tools/scripts/build-xcframework.aln")
          (runner (pj bin-dir "alien-run"))
          (ar (or (sh/which "llvm-ar") (if (sh/exec-p "/opt/llvm/bin/llvm-ar") "/opt/llvm/bin/llvm-ar" nil))))
     (cond
