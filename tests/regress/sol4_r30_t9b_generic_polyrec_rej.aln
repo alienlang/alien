@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k
+;; Polymorphic recursion instantiating `B` with the marked `A` re-checks `swap` with both parameters marked
+;; (rev-1 CRIT-11), so the `any` it pairs into `B` is refused once `A` is instantiated with `(Router !pure)`.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def (swap A B) ((x A) (y B) (z any) (n i64)) -> (pair A B)
+  (if (= n 0) (cons x z) (let ((p (swap y x z 0))) (cons (cdr p) (car p)))))
+
+(def main () -> i64 !io (pure-call (car (swap (make-Router inc) 0 (make-Router io-fn) 1)) 1))
