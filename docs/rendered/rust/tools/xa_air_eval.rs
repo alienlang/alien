@@ -7400,6 +7400,12 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val {
         } else {
             (None, vec![sym("trap"), "arity", "rt_i64_to_val expects 1 arg"])
         }
+    } else if (rname == "rt_w1d_in_nursery") {
+        if (xaire_list_len(vals) == 1) {
+            (true, vec![xaire_mk_i64(0)])
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_w1d_in_nursery expects 1 arg"])
+        }
     } else if al_truthy(string_eq_at(rname, 0, "rt_b_fx")) {
         let op = xaire_rt_fx_name(rname);
         if op.is_none() {
