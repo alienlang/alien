@@ -886,13 +886,13 @@
 
   ;; Erase a caller's actor protocol parameter into ObsTargetPid for monitor-only storage.
   (def- (as-target-pid m) ((p (pid m))) -> ObsTargetPid
-    (let ((erased (if (fx= 0 1) 'p p)))
-      erased))
+    (let ((k 1))
+      (vec-ref (vec 0 p) k)))
 
   ;; Reinterpret an observed handle as a WsSubCmd key solely for map membership cleanup on DOWN.
   (def- as-ws-sub-key ((p ObsTargetPid)) -> (pid WsSubCmd)
-    (let ((erased (if (fx= 0 1) 'p p)))
-      erased))
+    (let ((k 1))
+      (vec-ref (vec 0 p) k)))
 
   ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_demonitor) ref).
   ;; Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -1612,7 +1612,7 @@
 
   ;; Extract string field k from an HTTP request map with "" fallback.
   (def- (req-str v) ((req0 (map sym v)) (k sym)) -> str
-    (let ((req (if (fx= 0 1) 'req req0)))
+    (let ((req (let ((k__ 1)) (vec-ref (vec 0 req0) k__))))
       (if (has req k)
         (let ((val (get req k)))
           (if (stringp val) val ""))
@@ -1620,7 +1620,7 @@
 
   ;; Extract lowercase HTTP header hname from request map req0, returning "" if absent.
   (def- (req-header v) ((req0 (map sym v)) (hname str)) -> str
-    (let ((req (if (fx= 0 1) 'req req0)))
+    (let ((req (let ((k__ 1)) (vec-ref (vec 0 req0) k__))))
       (if (has req ':headers)
         (let ((hdrs (get req ':headers)))
           (if (and (mapp hdrs) (has hdrs hname))
@@ -1881,7 +1881,7 @@
     (let ((me (self))
           (ws-srv (observer-ws-srv o))
           (eng-sup (observer-engine-sup o))
-          (hs (if (fx= 0 1) 'hs (observer-http-srv o)))
+          (hs (let ((k__ 1)) (vec-ref (vec 0 (observer-http-srv o)) k__)))
           (sref (next-rpc-ref)))
       (http/acr-http-stop hs)
       (if (null ws-srv) nil (ws/acr-ws-stop ws-srv))

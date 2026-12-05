@@ -90,7 +90,7 @@
 
   ;; Erases the static type at the raw JSON boundary so value classification precedes narrowing.
   (def- (cast a b) ((x a)) -> b
-    (vec-ref (vec 0 x) 1))
+    (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; Converts a raw exp.json value (nil and t are also accepted as null and true) into a JVal, or Err for other values,
   ;; non-string member names or more than 1024 nested containers.

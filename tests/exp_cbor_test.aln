@@ -178,10 +178,10 @@
 
 ;; Extracts a backing tag only to test the boundary with malformed data, as from parse-lisp.
 (def- (raw-tag a) ((v c/CborVal)) -> a
-  (vec-ref (vec-ref (vec 0 v) 1) 0))
+  (vec-ref (let ((k 1)) (vec-ref (vec 0 v) k)) 0))
 
 ;; Treats a deliberately forged reader value as a statically typed CBOR operand.
-(def- (as-cbor a) ((x a)) -> c/CborVal (vec-ref (vec 0 x) 1))
+(def- (as-cbor a) ((x a)) -> c/CborVal (let ((k 1)) (vec-ref (vec 0 x) k)))
 
 ;; Float item shorthand.
 (def- fv ((x f64)) -> c/CborVal
@@ -1007,7 +1007,7 @@
 
 ;; Forges a conventional reader vector using the tag of a valid CBOR value.
 (def- (read-forged a) ((v c/CborVal) (fields str)) -> a
-  (vec-ref (vec 0 (car (parse-lisp (cat "#(" (format-sexp (raw-tag v)) " cbor-record " fields ")")))) 1))
+  (let ((k 1)) (vec-ref (vec 0 (car (parse-lisp (cat "#(" (format-sexp (raw-tag v)) " cbor-record " fields ")")))) k)))
 
 ;; Covers malformed field types, vector arity, improper spines, and spoofed collection budgets.
 (def- t-forged ((tl Tally)) -> Tally

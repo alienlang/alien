@@ -1550,4 +1550,4 @@
       ((null specs) nil)
       ((not (specs-ok-p specs))
        (error "exp.sh/run-parallel: specs must be a proper list of 5-element vectors"))
-      (t (apply run-pool (list jobs specs))))))
+      (t (let ((idx 1)) (run-pool jobs (vec-ref (vec 0 specs) idx)))))))
