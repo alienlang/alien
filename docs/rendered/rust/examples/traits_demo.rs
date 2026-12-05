@@ -1,0 +1,274 @@
+// [Alien pure view (rust) | 26 fns, 1 structs | 2 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+
+/// Named record ordered by points first and tag second, showing traits over a user struct type.
+pub struct Score {
+    pub tag: String,
+    pub pts: i64,
+}
+
+pub fn make_score(tag: String, pts: i64) -> Score {
+    Score { tag, pts }
+}
+
+/// Total order over one type: cmp returns a negative, zero, or positive i64 like strcmp.
+// Alien trait Ord: statically monomorphized, zero runtime dispatch.
+pub trait Ord {
+    fn cmp(x: Self, y: Self) -> i64;
+}
+
+/// Rendering of one type to a stable, human-readable string.
+// Alien trait Show: statically monomorphized, zero runtime dispatch.
+pub trait Show {
+    fn show(x: Self) -> String;
+}
+
+/// Three-way integer comparison normalized to -1/0/1, contracted so callers may rely on the sign
+/// alone and never on a subtraction that could overflow the 61-bit fixnum range.
+// local
+fn i64_cmp(x: i64, y: i64) -> i64 {
+    let result = (if (x < y) { -1 } else { (if (x > y) { 1 } else { 0 }) });
+    debug_assert!(((result >= -1) && (result <= 1)));
+    result
+}
+
+// Alien impl (Ord i64)
+impl Ord for i64 {
+    fn cmp(x: i64, y: i64) -> i64 {
+        i64_cmp(x, y)
+    }
+}
+
+// Alien impl (Show i64)
+impl Show for i64 {
+    fn show(x: i64) -> String {
+        x.to_string()
+    }
+}
+
+/// Compares two strings byte by byte from index i, the loop behind the (Ord str) impl.
+// local
+fn str_cmp_at(x: String, y: String, i: i64) -> i64 {
+    // decreases: (x.len() - i)
+    debug_assert!(((i >= 0) && (i <= x.len())));
+    if ((i >= x.len()) && (i >= y.len())) {
+        0
+    } else if (i >= x.len()) {
+        -1
+    } else if (i >= y.len()) {
+        1
+    } else if (al_at(x, i) < al_at(y, i)) {
+        -1
+    } else if (al_at(x, i) > al_at(y, i)) {
+        1
+    } else {
+        str_cmp_at(x, y, (i + 1))
+    }
+}
+
+// Alien impl (Ord str)
+impl Ord for String {
+    fn cmp(x: String, y: String) -> i64 {
+        str_cmp_at(x, y, 0)
+    }
+}
+
+// Alien impl (Show str)
+impl Show for String {
+    fn show(x: String) -> String {
+        x
+    }
+}
+
+// Alien impl (Ord score)
+impl Ord for Score {
+    fn cmp(x: Score, y: Score) -> i64 {
+        let d = cmp(score_pts(x), score_pts(y));
+        if (d == 0) {
+            cmp(score_tag(x), score_tag(y))
+        } else {
+            d
+        }
+    }
+}
+
+// Alien resolves trait method cmp statically; this view forwards through the trait bound.
+pub fn cmp<A: Ord>(x: A, y: A) -> i64 {
+    A::cmp(x, y)
+}
+
+// Alien impl (Show score)
+impl Show for Score {
+    fn show(x: Score) -> String {
+        concat(score_tag(x), ":", score_pts(x).to_string())
+    }
+}
+
+// Alien resolves trait method show statically; this view forwards through the trait bound.
+pub fn show<A: Show>(x: A) -> String {
+    A::show(x)
+}
+
+/// Reverses one element list onto acc in a single tail-recursive pass, the loop every worker shares.
+// local
+fn rev_onto<A>(xs: Vec<A>, acc: Vec<A>) -> Vec<A> {
+    if xs.is_none() {
+        acc
+    } else {
+        rev_onto(tail(xs), cons(head(xs), acc))
+    }
+}
+
+/// Reverses a list of runs, the same loop one level up, so each merge pass can rebuild in input order.
+// local
+fn rev_runs<A>(runs: Vec<Vec<A>>, acc: Vec<Vec<A>>) -> Vec<Vec<A>> {
+    if runs.is_none() {
+        acc
+    } else {
+        rev_runs(tail(runs), cons(head(runs), acc))
+    }
+}
+
+/// Merges two Ord-sorted lists into one, accumulating in reverse to stay tail recursive and stable.
+// local
+fn merge_onto<A: Ord + Clone>(xs: Vec<A>, ys: Vec<A>, acc: Vec<A>) -> Vec<A> {
+    if xs.is_none() {
+        rev_onto(acc, ys)
+    } else if ys.is_none() {
+        rev_onto(acc, xs)
+    } else if (A::cmp(head(xs), head(ys)) <= 0) {
+        merge_onto(tail(xs), ys, cons(head(xs), acc))
+    } else {
+        merge_onto(xs, tail(ys), cons(head(ys), acc))
+    }
+}
+
+/// Wraps one element as a one-element run, the base case every bottom-up merge starts from.
+// local
+fn one_run<A>(x: A) -> Vec<A> {
+    vec![x]
+}
+
+/// Seeds the bottom-up sort with one single-element run per input element, in input order.
+// local
+fn singletons<A>(xs: Vec<A>, acc: Vec<Vec<A>>) -> Vec<Vec<A>> {
+    if xs.is_none() {
+        rev_runs(acc, None)
+    } else {
+        singletons(tail(xs), cons(one_run(head(xs)), acc))
+    }
+}
+
+/// Merges adjacent run pairs once, halving the run count while preserving stability.
+// local
+fn merge_pass<A: Ord + Clone>(runs: Vec<Vec<A>>, acc: Vec<Vec<A>>) -> Vec<Vec<A>> {
+    if runs.is_none() {
+        rev_runs(acc, None)
+    } else if tail(runs).is_none() {
+        merge_pass(tail(runs), cons(merge_onto(head(runs), None, None), acc))
+    } else {
+        merge_pass(tail(tail(runs)), cons(merge_onto(head(runs), head(tail(runs)), None), acc))
+    }
+}
+
+/// Repeats merge passes until a single run remains, giving O(n log n) merges in O(1) stack.
+// local
+fn merge_rounds<A: Ord + Clone>(runs: Vec<Vec<A>>) -> Vec<A> {
+    if runs.is_none() {
+        None
+    } else if tail(runs).is_none() {
+        head(runs)
+    } else {
+        merge_rounds(merge_pass(runs, None))
+    }
+}
+
+/// Stable bottom-up merge sort for any Ord type, specialized per element type with no dispatch.
+pub fn merge_sort<A: Ord + Clone>(xs: Vec<A>) -> Vec<A> {
+    merge_rounds(singletons(xs, None))
+}
+
+/// Clamps x into the inclusive lo..hi window of any Ord type, returning one of its three arguments.
+pub fn clamp<A: Ord + Clone>(x: A, lo: A, hi: A) -> A {
+    let result = (if (A::cmp(x.clone(), lo.clone()) < 0) { lo } else { (if (A::cmp(x.clone(), hi.clone()) > 0) { hi } else { x }) });
+    debug_assert!(((result == x) || (result == lo) || (result == hi)));
+    result
+}
+
+/// Applies an effect-annotated transform to every element, preserving order and the caller's effect.
+// local
+// !caps: !e
+fn map_onto<A>(f: impl Fn(A) -> A, xs: Vec<A>, acc: Vec<A>) -> Vec<A> {
+    if xs.is_none() {
+        rev_onto(acc, None)
+    } else {
+        map_onto(f, tail(xs), cons(f(head(xs)), acc))
+    }
+}
+
+/// Sorts first, then maps: one constrained generic that is generic in its element type and its effect.
+// !caps: !e
+pub fn map_sorted<A: Ord + Clone>(f: impl Fn(A) -> A, xs: Vec<A>) -> Vec<A> {
+    map_onto(f, merge_sort(xs), None)
+}
+
+/// Joins shown elements with commas, the tail-recursive worker behind render.
+// local
+fn show_onto<A: Show + Clone>(xs: Vec<A>, acc: String) -> String {
+    if xs.is_none() {
+        acc
+    } else {
+        show_onto(tail(xs), (if (acc == "") { A::show(head(xs)) } else { concat(acc, ",", A::show(head(xs))) }))
+    }
+}
+
+/// Renders any Show list as a single comma-separated line, so every demo row prints identically.
+pub fn render<A: Show + Clone>(xs: Vec<A>) -> String {
+    show_onto(xs, "")
+}
+
+/// Doubles a score's points, the pure transform passed to map-sorted at the Score instance.
+// local
+fn double_pts(s: Score) -> Score {
+    make_score(score_tag(s), (2 * score_pts(s)))
+}
+
+/// Integer sample carrying duplicates and negatives, declared so its element type is inferable.
+// local
+fn nums() -> Vec<i64> {
+    vec![42, -7, 13, 0, 13, 99, -7]
+}
+
+/// String sample carrying a duplicate and a shared prefix, to exercise lexicographic byte order.
+// local
+fn fruits() -> Vec<String> {
+    vec!["pear", "fig", "apple", "fig", "quince"]
+}
+
+/// Score roster whose ties on points are broken by tag, exercising both impls of the struct type.
+// local
+fn roster() -> Vec<Score> {
+    vec![make_score("mu", 30), make_score("alpha", 12), make_score("zeta", 30), make_score("beta", 7)]
+}
+
+/// One generic sort, one generic clamp, and one effect-polymorphic map, run at i64, str and Score.
+pub fn main() -> Vec<String> {
+    let clamped_i64: Vec<i64> = vec![clamp(42, 0, 10), clamp(-7, 0, 10), clamp(5, 0, 10)];
+    let clamped_str: Vec<String> = vec![clamp("pear", "fig", "kiwi"), clamp("ant", "fig", "kiwi")];
+    let clamped_score: Vec<Score> = vec![clamp(make_score("mu", 30), make_score("beta", 7), make_score("alpha", 12))];
+    let step = double_pts;
+    vec![
+        render(merge_sort(nums())),
+        render(merge_sort(fruits())),
+        render(merge_sort(roster())),
+        render(clamped_i64),
+        render(clamped_str),
+        render(clamped_score),
+        render(map_sorted(step, roster()))
+    ]
+}
+

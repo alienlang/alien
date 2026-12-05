@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 146 fns, 21 structs | 72 effectful]
+// [Alien pure view (ts) | 151 fns, 21 structs | 73 effectful]
 // effects: spawn=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -793,7 +793,11 @@ export namespace acr_ws {
     if ((got >= want)) {
       const joined = bytesConcat(reverse(chunks));
       const jlen = al_len(joined);
-      return WsExactOk(al_sub(joined, 0n, want), ((jlen === want) ? "" : al_sub(joined, want, jlen)));
+      if ((jlen === want)) {
+        return WsExactOk(joined, "");
+      } else {
+        return WsExactOk(al_sub(joined, 0n, want), al_sub(joined, want, jlen));
+      }
     } else {
       const rem = al_wrap((want - got));
       const ask = ((rem < 4096n) ? 4096n : ((rem > 65536n) ? 65536n : rem));
@@ -838,54 +842,83 @@ export namespace acr_ws {
     return (al_bool((!(nw === null))) && al_bool((nw === al_len(data))));
   }
 
-  /** Prepend the last few non-word-aligned bytes so bulk chunks can be built in wire order. */
+  /** Prepend the last few non-word-aligned payload bytes (payload byte i at data[base + i]) in wire order. */
   // local
-  function xorMaskTail(data: string, end: bigint, stop: bigint, mask4: string, acc: readonly string[]): readonly string[] {
+  function xorMaskTail(data: string, base: bigint, end: bigint, stop: bigint, maskU32: bigint, acc: readonly string[]): readonly string[] {
     if ((end === stop)) {
       return acc;
     } else {
       const i = al_wrap((end - 1n));
-      return xorMaskTail(data, i, stop, mask4, cons(bytesByte((al_at(data, i) ^ al_at(mask4, (i & 3n)))), acc));
+      const k = ((maskU32 >> (al_wrap(((i & 3n) << 3n)) & 63n)) & 255n);
+      return xorMaskTail(data, base, i, stop, maskU32, cons(bytesByte((al_at(data, al_wrap((base + i))) ^ k)), acc));
     }
   }
 
-  /** XOR eight bytes per iteration using two fixnum-safe words; prepend in wire order without a reversal. */
+  /**
+   * XOR eight payload bytes per iteration using two fixnum-safe words, prepending the chunks in wire order
+   * without a reversal; returns the chunk list.
+   */
   // local
-  function xorMaskWords(data: string, end: bigint, maskU32: bigint, acc: readonly string[]): string {
+  function xorMaskWords(data: string, base: bigint, end: bigint, maskU32: bigint, acc: readonly string[]): readonly string[] {
     if ((end === 0n)) {
-      return bytesConcat(acc);
+      return acc;
     } else {
       const i = al_wrap((end - 8n));
-      const lo = bytesU32((bytesU32At(data, i) ^ maskU32));
-      const hi = bytesU32((bytesU32At(data, al_wrap((i + 4n))) ^ maskU32));
-      return xorMaskWords(data, i, maskU32, cons(lo, cons(hi, acc)));
+      const lo = bytesU32((bytesU32At(data, al_wrap((base + i))) ^ maskU32));
+      const hi = bytesU32((bytesU32At(data, al_wrap((base + al_wrap((i + 4n))))) ^ maskU32));
+      return xorMaskWords(data, base, i, maskU32, cons(lo, cons(hi, acc)));
     }
   }
 
-  /** Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values. */
+  /**
+   * RFC 6455 XOR masking/unmasking of the n bytes data[base..base+n) with a 4-byte key, as a wire-order chunk
+   * list (masking is relative to the payload start, so base only selects where the payload lies).
+   */
   // local
-  function wsXorMask(data: string, mask4: string): string {
-    const n = al_len(data);
+  function wsXorMaskChunks(data: string, base: bigint, n: bigint, maskU32: bigint): readonly string[] {
     const aligned = (n & -8n);
+    return xorMaskWords(data, base, aligned, maskU32, xorMaskTail(data, base, n, aligned, maskU32, null));
+  }
+
+  /** Unmask the payload directly from its enclosing buffer, with the key at mask-off. */
+  // local
+  function wsUnmask(buf: string, base: bigint, n: bigint, maskOff: bigint): string {
     if ((n === 0n)) {
       return "";
     } else {
-      return xorMaskWords(data, aligned, bytesU32At(mask4, 0n), xorMaskTail(data, n, aligned, mask4, null));
+      return bytesConcat(wsXorMaskChunks(buf, base, n, bytesU32At(buf, maskOff)));
     }
   }
 
-  /** Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true). */
+  /** Encode the RFC 6455 payload-length field (7-bit, 16-bit or 64-bit form) with the mask bit mbit. */
+  // local
+  function wsLenHdr(plen: bigint, mbit: bigint): string {
+    if ((plen <= 125n)) {
+      return bytesByte((mbit | plen));
+    } else if ((plen <= 65535n)) {
+      return (bytesByte((mbit | 126n)) + bytesU16Be(plen));
+    } else {
+      return (bytesByte((mbit | 127n)) + bytesU32Be((plen >> 32n)) + bytesU32Be((plen & 4294967295n)));
+    }
+  }
+
+  /**
+   * Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true); a masked frame is
+   * assembled in one concatenation of the header and the masked payload chunks.
+   */
   // local
   function encodeWsFrame(opcode: bigint, fin: boolean, maskedP: boolean, mask4: string, payload: string): string {
     const b0 = ((al_truthy(fin) ? 128n : 0n) | (opcode & 15n));
     const plen = al_len(payload);
-    const mbit = (al_truthy(maskedP) ? 128n : 0n);
-    const lenHdr = ((plen <= 125n) ? bytesByte((mbit | plen)) : ((plen <= 65535n) ? (bytesByte((mbit | 126n)) + bytesU16Be(plen)) : (bytesByte((mbit | 127n)) + bytesU32Be((plen >> 32n)) + bytesU32Be((plen & 4294967295n)))));
-    const body = (al_truthy(maskedP) ? wsXorMask(payload, mask4) : payload);
     if (al_truthy(maskedP)) {
-      return (bytesByte(b0) + lenHdr + mask4 + body);
+      return bytesConcat(
+        cons(
+          bytesByte(b0),
+          cons(wsLenHdr(plen, 128n), cons(mask4, wsXorMaskChunks(payload, 0n, plen, bytesU32At(mask4, 0n))))
+        )
+      );
     } else {
-      return (bytesByte(b0) + lenHdr + body);
+      return (bytesByte(b0) + wsLenHdr(plen, 0n) + payload);
     }
   }
 
@@ -900,6 +933,8 @@ export namespace acr_ws {
   function wsValidUtf8Loop(s: string, i: bigint, n: bigint): boolean {
     if ((i >= n)) {
       return true;
+    } else if (((al_wrap((n - i)) >= 4n) && ((bytesU32At(s, i) & 2155905152n) === 0n))) {
+      return wsValidUtf8Loop(s, al_wrap((i + 4n)), n);
     } else {
       const b0 = al_at(s, i);
       if ((b0 <= 127n)) {
@@ -1033,20 +1068,17 @@ export namespace acr_ws {
   }
 
   /**
-   * Return t iff code is a legal RFC 6455 Section 7.4.1/7.4.2 on-the-wire close status code.
-   * Accepts 1000-1003, 1007-1011, 1012-2999 (IANA-assigned/reserved), and 3000-4999 (private use).
-   * Rejects 0-999, 1004-1006 (reserved, MUST NOT appear on wire), 1015, and 5000+.
+   * Return t iff code is a legal RFC 6455 Section 7.4.1/7.4.2 on-the-wire close status code under the IANA
+   * WebSocket Close Code registry: 1000-1003, 1007-1014 (assigned), and 3000-4999 (registered/private use).
+   * Rejects 0-999, 1004-1006 and 1015 (reserved, MUST NOT appear on the wire), unassigned 1016-2999, and 5000+.
    */
   // local
   function wsValidCloseCodeP(code: bigint): boolean {
     return (
       (al_bool((code >= 1000n)) && al_bool((code <= 1003n))) ||
       (
-        (al_bool((code >= 1007n)) && al_bool((code <= 1011n))) ||
-        (
-          (al_bool((code >= 1012n)) && (al_bool((code <= 2999n)) && al_bool((!(code === 1015n))))) ||
-          (al_bool((code >= 3000n)) && al_bool((code <= 4999n)))
-        )
+        (al_bool((code >= 1007n)) && al_bool((code <= 1014n))) ||
+        (al_bool((code >= 3000n)) && al_bool((code <= 4999n)))
       )
     );
   }
@@ -1056,19 +1088,36 @@ export namespace acr_ws {
   /** @caps !io */
   function readFramePayload(fd: bigint, buf: string, fin: boolean, rsv: bigint, opcode: bigint, masked: boolean, plen: bigint, timeoutMs: bigint): WsFrameRes {
     if (al_truthy(masked)) {
-      const __xar_m = readExactBuf(fd, buf, 4n, timeoutMs);
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "WsExactOk")) {
-        const mask4 = __xar_m.data;
-        const buf1 = __xar_m.rest;
-        const __xar_m_2 = readExactBuf(fd, buf1, plen, timeoutMs);
-        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "WsExactOk")) {
-          const raw = __xar_m_2.data;
-          const buf2 = __xar_m_2.rest;
-          return WsFrameOk(fin, rsv, opcode, true, wsXorMask(raw, mask4), buf2);
+      if ((plen <= 1152921504606846971n)) {
+        const __xar_m = readExactBuf(fd, buf, al_wrap((4n + plen)), timeoutMs);
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "WsExactOk")) {
+          const wire = __xar_m.data;
+          const rest = __xar_m.rest;
+          return WsFrameOk(fin, rsv, opcode, true, wsUnmask(wire, 4n, plen, 0n), rest);
+        }
+        return WsFrameEof();
+      } else {
+        const __xar_m = readExactBuf(fd, buf, 4n, timeoutMs);
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "WsExactOk")) {
+          const key = __xar_m.data;
+          const rest = __xar_m.rest;
+          const __xar_m_2 = readExactBuf(fd, rest, plen, timeoutMs);
+          if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "WsExactOk")) {
+            const wire = __xar_m_2.data;
+            const rest1 = __xar_m_2.rest;
+            return WsFrameOk(
+              fin,
+              rsv,
+              opcode,
+              true,
+              bytesConcat(wsXorMaskChunks(wire, 0n, plen, bytesU32At(key, 0n))),
+              rest1
+            );
+          }
+          return WsFrameEof();
         }
         return WsFrameEof();
       }
-      return WsFrameEof();
     } else {
       const __xar_m = readExactBuf(fd, buf, plen, timeoutMs);
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "WsExactOk")) {
@@ -1081,13 +1130,113 @@ export namespace acr_ws {
   }
 
   /**
+   * Payload length of a frame whose header starts buf when it passes every check read-one-frame applies (the
+   * 7/16/64-bit forms, minimal encoding, 64-bit MSB clear, max-frame-bytes), else -1; ext is the extended-length
+   * byte count (0, 2 or 8) and buf holds at least 2 + ext bytes.
+   */
+  // local
+  function wsFastPlen(buf: string, len7: bigint, ext: bigint, maxFrameBytes: bigint): bigint {
+    if ((ext === 0n)) {
+      if ((len7 > maxFrameBytes)) {
+        return -1n;
+      } else {
+        return len7;
+      }
+    } else if ((ext === 2n)) {
+      const plen = u16BeAt(buf, 2n);
+      if (((plen < 126n) || (plen > maxFrameBytes))) {
+        return -1n;
+      } else {
+        return plen;
+      }
+    } else {
+      const hi = u32BeAt(buf, 2n);
+      const lo = u32BeAt(buf, 6n);
+      const maxHi = (maxFrameBytes >> 32n);
+      const maxLo = (maxFrameBytes & 4294967295n);
+      if (((!((hi & 2147483648n) === 0n)) ||
+        ((hi === 0n) && (lo < 65536n)) ||
+        (hi > maxHi) ||
+        ((hi === maxHi) && (lo > maxLo)))) {
+        return -1n;
+      } else {
+        return (al_wrap((hi << 32n)) | lo);
+      }
+    }
+  }
+
+  /**
+   * Decode a valid frame lying entirely in buf in place: the header fields, mask and payload are read at their
+   * offsets, so only the payload and the leftover bytes are copied (the incremental path copies the remaining
+   * buffer once per header field). Returns nil when a check fails or bytes are missing; read-one-frame then runs
+   * the incremental path, which yields the canonical result (the same WsFrameOk for every frame accepted here).
+   */
+  // local
+  function readFrameFast(buf: string, isClient: boolean, maxFrameBytes: bigint): WsFrameRes | null {
+    const blen = al_len(buf);
+    if ((blen < 2n)) {
+      return null;
+    } else {
+      const b0 = al_at(buf, 0n);
+      const b1 = al_at(buf, 1n);
+      const fin = al_bool((!((b0 & 128n) === 0n)));
+      const opcode = (b0 & 15n);
+      const masked = al_bool((!((b1 & 128n) === 0n)));
+      const len7 = (b1 & 127n);
+      const isCtrl = al_bool((opcode >= 8n));
+      const ext = ((len7 <= 125n) ? 0n : ((len7 === 126n) ? 2n : 8n));
+      const hdr = al_wrap((2n + ext));
+      if (((!((b0 & 112n) === 0n)) ||
+        (!al_truthy(wsValidOpcodeP(opcode))) ||
+        (al_truthy(isCtrl) && (!al_truthy(fin))) ||
+        (al_truthy(isCtrl) && (len7 > 125n)) ||
+        (!(al_eq(masked, al_bool((!al_truthy(isClient)))))) ||
+        (blen < hdr))) {
+        return null;
+      } else {
+        const plen = wsFastPlen(buf, len7, ext, maxFrameBytes);
+        const start = (al_truthy(masked) ? al_wrap((hdr + 4n)) : hdr);
+        if (((plen < 0n) || (blen < start) || (plen > al_wrap((blen - start))))) {
+          return null;
+        } else {
+          const end = al_wrap((start + plen));
+          return WsFrameOk(
+            fin,
+            0n,
+            opcode,
+            masked,
+            ((plen === 0n) ? "" : (al_truthy(masked) ? wsUnmask(buf, start, plen, hdr) : al_sub(buf, start, end))),
+            ((end === blen) ? "" : al_sub(buf, end, blen))
+          );
+        }
+      }
+    }
+  }
+
+  /**
    * Read and strictly validate one RFC 6455 frame from buffered TCP stream (fd + buf).
    * Enforces RSV==0, valid opcodes, control frame <=125 & FIN==1, client/server masking rules,
    * minimal length encoding, 64-bit MSB==0, and max-frame-bytes fail-closed before reading payload bytes.
+   * A complete valid frame already buffered is decoded in place by read-frame-fast.
    */
   // local
   /** @caps !io */
   function readOneFrame(fd: bigint, buf: string, isClient: boolean, maxFrameBytes: bigint, timeoutMs: bigint): WsFrameRes {
+    const fast = readFrameFast(buf, isClient, maxFrameBytes);
+    if ((!(fast === null))) {
+      return fast;
+    } else {
+      return readOneFrameSlow(fd, buf, isClient, maxFrameBytes, timeoutMs);
+    }
+  }
+
+  /**
+   * Incremental frame reader behind read-one-frame: consumes the header fields one read-exact-buf at a time,
+   * reading more bytes from fd as needed, and reports every protocol violation with its leftover buffer.
+   */
+  // local
+  /** @caps !io */
+  function readOneFrameSlow(fd: bigint, buf: string, isClient: boolean, maxFrameBytes: bigint, timeoutMs: bigint): WsFrameRes {
     const __xar_m = readExactBuf(fd, buf, 2n, timeoutMs);
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "WsExactTimeout")) {
       return WsFrameTimeout();
@@ -2465,14 +2614,13 @@ export namespace acr_ws {
       return WssParseNeed(total);
     } else {
       const pstart = al_wrap((off + al_wrap((hlen + mlen))));
-      const raw = al_sub(buf, pstart, al_wrap((pstart + plen)));
       return WssParseFrame(
         fin,
         opcode,
         (
           al_truthy(masked)
-            ? wsXorMask(raw, al_sub(buf, al_wrap((off + hlen)), al_wrap((off + al_wrap((hlen + 4n))))))
-            : raw
+            ? wsUnmask(buf, pstart, plen, al_wrap((off + hlen)))
+            : al_sub(buf, pstart, al_wrap((pstart + plen)))
         ),
         total
       );

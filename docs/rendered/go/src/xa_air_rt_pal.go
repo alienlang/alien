@@ -689,6 +689,29 @@ func xaAirRtPalCoreRoutines() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_pal_madvise",
+			[]any{
+				[]any{alSym("addr"), alSym("i64")},
+				[]any{alSym("sz"), alSym("i64")},
+				[]any{alSym("advice"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("apple"), []any{alSym("ret"), 0}},
+				[]any{
+					alSym("portable"),
+					[]any{
+						alSym("ret"),
+						[]any{alSym("sys"), alSym("madvise"), alSym("addr"), alSym("sz"), alSym("advice")},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_pal_mmap_file_ro",
 			[]any{[]any{alSym("fd"), alSym("i64")}, []any{alSym("sz"), alSym("i64")}},
 			alSym("->"),

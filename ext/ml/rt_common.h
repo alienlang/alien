@@ -60,6 +60,9 @@
 #define RT_MAX_POOL 2048
 #define RT_HOST_POOL_MAX 256
 #define RT_HOST_POOL_MAX_BYTES (64ULL * 1024ULL * 1024ULL)
+#define RT_HOST_POOL_BUCKETS 32
+#define RT_HOST_BUCKET_CAP 32
+#define RT_HOST_POOL_MAX_ALLOC (4ULL * 1024ULL * 1024ULL)
 #define RT_MAX_ALIASES 32
 #define RT_POOL_DEFAULT_THREADS 8
 #define RT_POOL_MAX_THREADS 16
@@ -492,11 +495,6 @@ typedef struct {
     int ptx_nparams;
 } RtKernel;
 
-typedef struct {
-    size_t alloc_bytes;
-    void *ptr;
-} HostPoolEntry;
-
 typedef struct RtCompiledPlan RtCompiledPlan;
 
 typedef struct {
@@ -535,7 +533,8 @@ typedef struct {
      * the captured work reads on every replay) and drained right after the capture ends. */
     CudaPoolEntry deferred_frees[RT_MAX_DEFERRED_FREES];
     int n_deferred_frees;
-    HostPoolEntry host_pool[RT_HOST_POOL_MAX];
+    void *host_pool[RT_HOST_POOL_BUCKETS][RT_HOST_BUCKET_CAP];
+    unsigned int host_bucket_len[RT_HOST_POOL_BUCKETS];
     int host_pool_len;
     size_t host_pool_bytes;
     uint64_t cuda_allocs;
@@ -675,6 +674,18 @@ static inline bool rt_parse_int(const char *s, int *out) {
     if (!rt_parse_i64(s, &n) || n < INT_MIN || n > INT_MAX) return false;
     *out = (int)n;
     return true;
+}
+
+/* Emits a decimal u64 without a trailing NUL; the caller provides at least 20 bytes. */
+static inline size_t rt_fmt_u64(char *dst, uint64_t v) {
+    char tmp[20];
+    size_t n = 0;
+    do {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0u);
+    for (size_t i = 0; i < n; ++i) dst[i] = tmp[n - 1u - i];
+    return n;
 }
 
 static inline bool rt_parse_hex_u64(const char *s, uint64_t *out) {

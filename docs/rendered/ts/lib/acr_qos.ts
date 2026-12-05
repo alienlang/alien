@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 169 fns, 21 structs | 86 effectful]
-// effects: sys-exec=1, spawn=7
+// [Alien pure view (ts) | 178 fns, 22 structs | 96 effectful]
+// effects: sys-exec=1, spawn=8
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -65,7 +65,7 @@ import * as sup from "./acr_supervisor";
 import * as res from "./result";
 
 export namespace acr_qos {
-  // export: qosconfig, qos-build-flag-p, qos-config, qos-config-from-environ, qos-enabled-p, qos-parse-cpu-list, qos-format-cpu-list, qos-affinity-syscall-nr, qos-get-affinity, qos-thread-affinity, qos-cpu-count, qos-threads, qos-thread-cpu, qos-set-thread-affinity, qos-pin-worker, qos-pin-workers, qos-pin-tool, qostask, qosreply, qosworkercmd, qoscmd, qosstats, qosdone, qosfailed, qossubmitted, qosprioack, qoscancelack, qosstatsack, qoslaneack, qosstopack, qos-sched-start, qos-sched-start-opts, qos-sched-start-capped, qos-submit, qos-await, qos-call, qos-spawn-lane, qos-set-priority, qos-stats, qos-sched-stop, qos-lane-norm, qosmeter, qosguardmsg, qosnotice, qosdown, qoshandle, qoshandoff, qoshandoffmsg, qos-spawn-quota, qos-charge, qos-release, qos-check-quota, qos-quota-stats, qoshandle-id, qoshandle-worker, qoshandle-guard, qosconfig-enabled, qosconfig-source, qosconfig-pin-workers, qosconfig-heap-quota-kb, qosconfig-mbox-watermark, qoschancmd, qoschanreply, qoschanstats, qossendresult, qosrecvresult, qosaccepted, qosfull, qostimedout, qosdeadconsumer, qosclosed, qosgot, qosempty, qosrecvtimedout, qosrecvclosed, qosrecvdenied, qos-chan-new, qos-chan-bind, qos-try-send, qos-send-backpressure, qos-recv, qos-chan-stats, qos-chan-close
+  // export: qosconfig, qos-build-flag-p, qos-config, qos-config-from-environ, qos-config-from-file, qos-enabled-p, qos-parse-cpu-list, qos-format-cpu-list, qos-affinity-syscall-nr, qos-get-affinity, qos-thread-affinity, qos-cpu-count, qos-threads, qos-thread-cpu, qos-set-thread-affinity, qos-pin-worker, qos-pin-workers, qos-pin-tool, qostask, qosreply, qosworkercmd, qoscmd, qosstats, qossubmit, qosdone, qosfailed, qossubmitted, qosprioack, qoscancelack, qosstatsack, qoslaneack, qosstopack, qos-sched-start, qos-sched-start-opts, qos-sched-start-capped, qos-submit, qos-await, qos-call, qos-spawn-lane, qos-set-priority, qos-stats, qos-sched-stop, qos-lane-norm, qosmeter, qosguardmsg, qosnotice, qosdown, qoshandle, qoshandoff, qoshandoffmsg, qos-spawn-quota, qos-charge, qos-release, qos-check-quota, qos-quota-stats, qoshandle-id, qoshandle-worker, qoshandle-guard, qosconfig-enabled, qosconfig-source, qosconfig-pin-workers, qosconfig-heap-quota-kb, qosconfig-mbox-watermark, qoschancmd, qoschanreply, qoschanstats, qossendresult, qosrecvresult, qosaccepted, qosfull, qostimedout, qosdeadconsumer, qosclosed, qosgot, qosempty, qosrecvtimedout, qosrecvclosed, qosrecvdenied, qos-chan-new, qos-chan-bind, qos-try-send, qos-send-backpressure, qos-recv, qos-chan-stats, qos-chan-close
 
   /** Compile-time `--acr-rt-qos` stamp: the driver's rt-qos entries rewrite this exact form to t. */
   // local
@@ -160,25 +160,24 @@ export namespace acr_qos {
     );
   }
 
-  /** Read the process's initial environment, or "" when procfs is unavailable. */
-  // local
-  /** @caps !fs-ro */
-  function qosReadEnviron(): string {
-    if ((sysStat("/proc/self/environ") === null)) {
-      return "";
-    } else {
-      return readFile("/proc/self/environ");
-    }
+  /**
+   * Configuration from a raw environ image file (as /proc/self/environ); a missing, unreadable or
+   * non-regular path is trapped and reads as an empty environment instead of raising.
+   */
+  /** @caps (!fs-ro !try) */
+  export function qosConfigFromFile(path: string, buildFlag: boolean): QosConfig {
+    const env = qosReadProc(path);
+    return qosConfigFromEnviron(((env === null) ? "" : env), buildFlag);
   }
 
   /** Effective rt-qos configuration of the running process. */
-  /** @caps !fs-ro */
+  /** @caps (!fs-ro !try) */
   export function qosConfig(): QosConfig {
-    return qosConfigFromEnviron(qosReadEnviron(), qosBuildFlagP());
+    return qosConfigFromFile("/proc/self/environ", qosBuildFlagP());
   }
 
   /** True when rt-qos was requested by `--acr-rt-qos` or ALIEN_ACR_RT_QOS=1. */
-  /** @caps !fs-ro */
+  /** @caps (!fs-ro !try) */
   export function qosEnabledP(): boolean {
     return qosconfigEnabled(qosConfig());
   }
@@ -467,6 +466,53 @@ export namespace acr_qos {
     } else {
       return al_wrap((s * 2n));
     }
+  }
+
+  /**
+   * Whole milliseconds left before deadline (sys-time-ns), rounded UP so a positive sub-millisecond
+   * remainder still waits 1 ms instead of spinning on `:after 0`; 0 once the deadline has passed.
+   */
+  // local
+  /** @caps !io */
+  function qosMsLeft(deadline: bigint): bigint {
+    const rem = al_wrap((deadline - sysTimeNs()));
+    if ((rem <= 0n)) {
+      return 0n;
+    } else {
+      return al_wrap((1n + al_wrap(al_div(al_wrap((rem - 1n)), 1000000n))));
+    }
+  }
+
+  /** Quiet-slice wait before the next liveness probe: the slice, capped by the deadline (< 0: none). */
+  // local
+  /** @caps !io */
+  function qosSliceWait(slice: bigint, deadline: bigint): bigint {
+    if ((deadline < 0n)) {
+      return slice;
+    } else {
+      const left = qosMsLeft(deadline);
+      if ((left < slice)) {
+        return left;
+      } else {
+        return slice;
+      }
+    }
+  }
+
+  /**
+   * Send from a server actor, trapping a raised send failure (a message nested past the wire encoder's
+   * depth limit, a full mailbox): t when the runtime took the message, nil when the send raised. A send to
+   * a dead pid is taken and silently dropped, so dead peers are detected through links or probes instead.
+   */
+  // local
+  /** @caps (!actors !try) */
+  function qosSend<M>(p: Pid<M>, msg: M): boolean {
+    const r = xaTry(
+      ((): boolean => {
+        return send(p, msg);
+      })
+    );
+    return (vecp(r) && al_eq(al_at(r, 0n), sym("ok")));
   }
 
   /** Skip spaces and tabs from i. */
@@ -862,11 +908,12 @@ export namespace acr_qos {
 
   /**
    * Replies sent by the dispatcher. Every admitted task gets exactly one terminal QosDone or
-   * QosFailed, unless its caller canceled it first (qos-call timeout).
+   * QosFailed, unless its caller canceled it first (qos-call timeout). Task ids are only unique per
+   * scheduler, so terminal replies carry the dispatcher's pid (sched) to keep schedulers apart.
    */
-  export type QosReply<R> = { tag: "QosDone"; id: bigint; lane: string; val: R; waitNs: bigint; runNs: bigint } | { tag: "QosFailed"; id: bigint; lane: string } | { tag: "QosSubmitted"; ref: bigint; id: bigint; ok: boolean } | { tag: "QosPrioAck"; ref: bigint; found: boolean } | { tag: "QosCancelAck"; ref: bigint; state: string } | { tag: "QosStatsAck"; ref: bigint; stats: QosStats } | { tag: "QosLaneAck"; ref: bigint; count: bigint } | { tag: "QosStopAck"; ref: bigint; clean: boolean };
-  export function QosDone<R>(id: bigint, lane: string, val: R, waitNs: bigint, runNs: bigint): QosReply<R> { return { tag: "QosDone", id, lane, val, waitNs, runNs }; }
-  export function QosFailed<R>(id: bigint, lane: string): QosReply<R> { return { tag: "QosFailed", id, lane }; }
+  export type QosReply<R> = { tag: "QosDone"; sched: Pid<string>; id: bigint; lane: string; val: R; waitNs: bigint; runNs: bigint } | { tag: "QosFailed"; sched: Pid<string>; id: bigint; lane: string } | { tag: "QosSubmitted"; ref: bigint; id: bigint; ok: boolean } | { tag: "QosPrioAck"; ref: bigint; found: boolean } | { tag: "QosCancelAck"; ref: bigint; state: string } | { tag: "QosStatsAck"; ref: bigint; stats: QosStats } | { tag: "QosLaneAck"; ref: bigint; count: bigint } | { tag: "QosStopAck"; ref: bigint; clean: boolean };
+  export function QosDone<R>(sched: Pid<string>, id: bigint, lane: string, val: R, waitNs: bigint, runNs: bigint): QosReply<R> { return { tag: "QosDone", sched, id, lane, val, waitNs, runNs }; }
+  export function QosFailed<R>(sched: Pid<string>, id: bigint, lane: string): QosReply<R> { return { tag: "QosFailed", sched, id, lane }; }
   export function QosSubmitted<R>(ref: bigint, id: bigint, ok: boolean): QosReply<R> { return { tag: "QosSubmitted", ref, id, ok }; }
   export function QosPrioAck<R>(ref: bigint, found: boolean): QosReply<R> { return { tag: "QosPrioAck", ref, found }; }
   export function QosCancelAck<R>(ref: bigint, state: string): QosReply<R> { return { tag: "QosCancelAck", ref, state }; }
@@ -1000,12 +1047,6 @@ export namespace acr_qos {
     } else {
       return cons(head(hit), makeQosqueue(tail(hit), null, al_wrap((qosqueueN(q) - 1n))));
     }
-  }
-
-  /** Remove the task with id from a queue, returning (pair found-task new-queue). */
-  // local
-  function qosQRemove<A, R>(q: QosQueue<A, R>, id: bigint): [QosTask<A, R> | null, QosQueue<A, R>] {
-    return qosQRemoveFor(q, id, null);
   }
 
   /** Add delta to one named counter. */
@@ -1152,15 +1193,37 @@ export namespace acr_qos {
     return al_map_get_or(qosstIdle(st), cls, null);
   }
 
-  /** Wait of a normalized queue head at now, or -1 when the queue is empty. */
+  /**
+   * Wait of a normalized queue head at now (clamped at 0, so a stamp ahead of the dispatcher's clock
+   * never reads as empty), or -1 strictly for an empty queue.
+   */
   // local
   function qosHeadWait<A, R>(q: QosQueue<A, R>, now: bigint): bigint {
     const h = qosQHead(q);
     if ((h === null)) {
       return -1n;
     } else {
-      return al_wrap((now - qostaskSubmitNs(h)));
+      const w = al_wrap((now - qostaskSubmitNs(h)));
+      if ((w < 0n)) {
+        return 0n;
+      } else {
+        return w;
+      }
     }
+  }
+
+  /** The dispatcher's own pid, stamped on terminal replies (only ever called inside the dispatcher). */
+  // local
+  /** @caps !actors */
+  function qosMe(): Pid<string> {
+    return self();
+  }
+
+  /** Terminal failure reply for task tk. */
+  // local
+  /** @caps (!actors !try) */
+  function qosSendFailed<A, R>(tk: QosTask<A, R>): boolean {
+    return qosSend(qostaskReplyTo(tk), QosFailed(qosMe(), qostaskId(tk), qostaskLane(tk)));
   }
 
   /**
@@ -1202,15 +1265,23 @@ export namespace acr_qos {
     }
   }
 
-  /** Hand task to worker w, recording it busy and updating wait counters. */
+  /**
+   * Hand task to worker w, recording it busy and updating wait counters. A task the runtime cannot
+   * forward (its argument nested past the wire depth limit) fails alone with QosFailed (counter
+   * "undeliverable") and w is offered the next task, so the dispatcher itself never dies of it.
+   */
   // local
-  /** @caps !actors */
+  /** @caps (!io !actors !try) */
   function qosDispatch<A, R>(st: QosSt<A, R>, w: Pid<QosWorkerCmd<A, R>>, task: QosTask<A, R>, now: bigint): QosSt<A, R> {
-    const lane = qostaskLane(task);
-    const k = qosLaneKey(lane);
-    const ctr = qosRaise(qosBump(qosstCtr(st), ("dispatched." + k), 1n), ("maxwait_us." + k), al_wrap(al_div(al_wrap((now - qostaskSubmitNs(task))), 1000n)));
-    send(w, QosRun(task));
-    return qosStSetWorkers(qosStSetCtr(st, ctr, qosstStreak(st)), qosstIdle(st), mapPut(qosstBusy(st), w, task), qosstClasses(st));
+    if ((!(al_truthy(qosSend(w, QosRun(task)))))) {
+      qosSendFailed(task);
+      return qosAssign(qosStBump(st, "undeliverable"), w, al_map_get_or(qosstClasses(st), w, sym(":any")));
+    } else {
+      const lane = qostaskLane(task);
+      const k = qosLaneKey(lane);
+      const ctr = qosRaise(qosBump(qosstCtr(st), ("dispatched." + k), 1n), ("maxwait_us." + k), al_wrap(al_div(al_wrap((now - qostaskSubmitNs(task))), 1000n)));
+      return qosStSetWorkers(qosStSetCtr(st, ctr, qosstStreak(st)), qosstIdle(st), mapPut(qosstBusy(st), w, task), qosstClasses(st));
+    }
   }
 
   /** Park an idle worker of class cls on its idle list. */
@@ -1222,7 +1293,7 @@ export namespace acr_qos {
 
   /** Give an idle worker of class cls its next task, or park it on the idle list for its class. */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function qosAssign<A, R>(st0: QosSt<A, R>, w: Pid<QosWorkerCmd<A, R>>, cls: string): QosSt<A, R> {
     const st = qosStNorm(st0);
     const now = sysTimeNs();
@@ -1250,7 +1321,7 @@ export namespace acr_qos {
 
   /** Re-offer queued work to each worker in ws (each is parked again when nothing suits it). */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function qosAssignAll<A, R>(st: QosSt<A, R>, ws: readonly Pid<QosWorkerCmd<A, R>>[], cls: string): QosSt<A, R> {
     if ((ws === null)) {
       return st;
@@ -1261,7 +1332,7 @@ export namespace acr_qos {
 
   /** Re-offer queued work to every idle worker of the given classes, in order. */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function qosPumpClasses<A, R>(st: QosSt<A, R>, cs: readonly string[]): QosSt<A, R> {
     if ((cs === null)) {
       return st;
@@ -1278,7 +1349,7 @@ export namespace acr_qos {
    * run after a task changes lane so an idle reserved worker picks it up at once.
    */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function qosPump<A, R>(st: QosSt<A, R>): QosSt<A, R> {
     return qosPumpClasses(st, [sym(":high"), sym(":normal"), sym(":low"), sym(":any")]);
   }
@@ -1322,7 +1393,7 @@ export namespace acr_qos {
 
   /** Spawn n workers of class cls, registering each and offering it queued work. */
   // local
-  /** @caps (!io !actors !e) */
+  /** @caps (!io !actors !try !e) */
   function qosAddWorkers<A, R>(st: QosSt<A, R>, sched: Pid<QosCmd<A, R>>, workerFn: ((a0: A) => R), cls: string, n: bigint): QosSt<A, R> {
     if ((n <= 0n)) {
       return st;
@@ -1355,11 +1426,18 @@ export namespace acr_qos {
   /**
    * Admit one submitted task under the next id: acknowledge the submitter (QosSubmitted), then
    * dispatch it to a suitable idle worker, append it to its lane queue, or reject it with QosFailed
-   * (counter "rejected") when that queue already holds `cap` tasks.
+   * (counter "rejected") when that queue already holds `cap` tasks. A submit stamp ahead of the
+   * dispatcher's clock is clamped to now, so reported waits are never negative.
    */
   // local
-  /** @caps (!io !actors) */
-  function qosAdmit<A, R>(st0: QosSt<A, R>, ref: bigint, task: QosTask<A, R>): QosSt<A, R> {
+  /** @caps (!io !actors !try) */
+  function qosAdmit<A, R>(st0: QosSt<A, R>, ref: bigint, task0: QosTask<A, R>): QosSt<A, R> {
+    const now = sysTimeNs();
+    const task = (
+      (qostaskSubmitNs(task0) > now)
+        ? makeQostask(qostaskId(task0), qostaskLane(task0), qostaskArg(task0), qostaskReplyTo(task0), now)
+        : task0
+    );
     const lane = qostaskLane(task);
     const id = qostaskId(task);
     const from = qostaskReplyTo(task);
@@ -1367,14 +1445,14 @@ export namespace acr_qos {
     const hit = qosFindIdle(st, lane);
     const cls = head(hit);
     if (((cls === null) && (qosqueueN(qosStQueue(st, lane)) >= qosstCap(st)))) {
-      send(from, QosSubmitted(ref, id, null));
-      send(from, QosFailed(id, lane));
+      qosSend(from, QosSubmitted(ref, id, null));
+      qosSendFailed(task);
       return qosStBump(st, "rejected");
     } else if ((cls === null)) {
-      send(from, QosSubmitted(ref, id, true));
+      qosSend(from, QosSubmitted(ref, id, true));
       return qosStSetQueue(st, lane, qosQPush(qosStQueue(st, lane), task));
     } else {
-      send(from, QosSubmitted(ref, id, true));
+      qosSend(from, QosSubmitted(ref, id, true));
       const ws = tail(hit);
       const st2 = qosStSetWorkers(st, mapPut(qosstIdle(st), cls, tail(ws)), qosstBusy(st), qosstClasses(st));
       return qosDispatch(st2, head(ws), task, sysTimeNs());
@@ -1402,19 +1480,14 @@ export namespace acr_qos {
     }
   }
 
-  /** Remove a queued task by id from whichever lane holds it; (pair found-or-nil new-state). */
-  // local
-  function qosRemoveAny<A, R>(st: QosSt<A, R>, id: bigint): [QosTask<A, R> | null, QosSt<A, R>] {
-    return qosRemoveAnyFor(st, id, null);
-  }
-
   /**
-   * Move a queued task to another lane, keeping its submit stamp and honoring the target lane cap;
-   * (pair outcome new-state) with outcome :moved, :same, :capped, or :missing.
+   * Move a queued task owned by from (its submitter, like a cancel) to another lane, keeping its submit
+   * stamp and honoring the target lane cap; (pair outcome new-state) with outcome :moved, :same,
+   * :capped, or :missing (also for another actor's task, so ids cannot be hijacked).
    */
   // local
-  function qosReprio<A, R>(st: QosSt<A, R>, id: bigint, lane: string): [string, QosSt<A, R>] {
-    const rm = qosRemoveAny(st, id);
+  function qosReprio<A, R>(st: QosSt<A, R>, id: bigint, lane: string, from: Pid<QosReply<R>>): [string, QosSt<A, R>] {
+    const rm = qosRemoveAnyFor(st, id, from);
     const found = head(rm);
     if ((found === null)) {
       return cons(sym(":missing"), st);
@@ -1464,19 +1537,19 @@ export namespace acr_qos {
 
   /** Reply QosFailed to every task in a list. */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosFailList<A, R>(xs: readonly QosTask<A, R>[]): boolean {
     if ((xs === null)) {
       return true;
     } else {
-      send(qostaskReplyTo(head(xs)), QosFailed(qostaskId(head(xs)), qostaskLane(head(xs))));
+      qosSendFailed(head(xs));
       return qosFailList(tail(xs));
     }
   }
 
   /** Fail every queued task of a queue. */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosFailQueue<A, R>(q: QosQueue<A, R>): boolean {
     qosFailList(qosqueueFront(q));
     return qosFailList(reverse(qosqueueBack(q)));
@@ -1499,7 +1572,7 @@ export namespace acr_qos {
    * it, count it done, and mark w no longer busy. A stale or duplicate report changes nothing.
    */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosComplete<A, R>(st: QosSt<A, R>, w: Pid<QosWorkerCmd<A, R>>, id: bigint, v: R, wait: bigint, run: bigint): [boolean, QosSt<A, R>] {
     const busy = qosstBusy(st);
     if ((busy.has(w) && (qostaskId(busy.get(w)) === id))) {
@@ -1509,7 +1582,7 @@ export namespace acr_qos {
       if (abd.has(id)) {
         null;
       } else {
-        send(qostaskReplyTo(tk), QosDone(id, lane, v, wait, run));
+        qosSend(qostaskReplyTo(tk), QosDone(qosMe(), id, lane, v, wait, run));
       }
       return cons(
         true,
@@ -1525,7 +1598,7 @@ export namespace acr_qos {
    * gave up, counted "failed"; w is no longer busy.
    */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosFailBusy<A, R>(st: QosSt<A, R>, w: Pid<QosWorkerCmd<A, R>>): QosSt<A, R> {
     const busy = qosstBusy(st);
     if (busy.has(w)) {
@@ -1535,7 +1608,7 @@ export namespace acr_qos {
       if (abd.has(id)) {
         null;
       } else {
-        send(qostaskReplyTo(tk), QosFailed(id, qostaskLane(tk)));
+        qosSendFailed(tk);
       }
       return qosStSetIds(qosStSetWorkers(qosStBump(st, "failed"), qosstIdle(st), mapDel(busy, w), qosstClasses(st)), qosstSeq(st), mapDel(abd, id));
     } else {
@@ -1553,7 +1626,7 @@ export namespace acr_qos {
 
   /** Fail the tasks of every worker in ws. */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosFailAllBusy<A, R>(st: QosSt<A, R>, ws: readonly Pid<QosWorkerCmd<A, R>>[]): QosSt<A, R> {
     if ((ws === null)) {
       return st;
@@ -1580,17 +1653,17 @@ export namespace acr_qos {
    * result is discarded (:abandoned), anything else is :gone.
    */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosOnCancel<A, R>(st: QosSt<A, R>, ref: bigint, id: bigint, from: Pid<QosReply<R>>): QosSt<A, R> {
     const rm = qosRemoveAnyFor(st, id, from);
     if ((!(head(rm) === null))) {
-      send(from, QosCancelAck(ref, sym(":removed")));
+      qosSend(from, QosCancelAck(ref, sym(":removed")));
       return qosStBump(tail(rm), "canceled");
     } else if (al_truthy(qosBusyIdForP(mapKeys(qosstBusy(st)), qosstBusy(st), id, from))) {
-      send(from, QosCancelAck(ref, sym(":abandoned")));
+      qosSend(from, QosCancelAck(ref, sym(":abandoned")));
       return qosStSetIds(st, qosstSeq(st), mapPut(qosstAbandoned(st), id, true));
     } else {
-      send(from, QosCancelAck(ref, sym(":gone")));
+      qosSend(from, QosCancelAck(ref, sym(":gone")));
       return st;
     }
   }
@@ -1600,7 +1673,7 @@ export namespace acr_qos {
    * controls get negative acks), collecting extra stop requesters; ends when the mailbox is empty.
    */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function qosStopDrain<A, R>(st: QosSt<A, R>, stoppers: readonly [bigint, Pid<QosReply<R>>][]): readonly [bigint, Pid<QosReply<R>>][] {
     const __xar_msg = recvTimeout(0n); // recv-match
     if (__xar_msg === null) {
@@ -1612,32 +1685,32 @@ export namespace acr_qos {
         const lane = __xar_m.lane;
         const from = __xar_m.replyTo;
         const id = al_wrap((qosstSeq(st) + 1n));
-        send(from, QosSubmitted(ref, id, null));
-        send(from, QosFailed(id, qosLaneNorm(lane)));
+        qosSend(from, QosSubmitted(ref, id, null));
+        qosSend(from, QosFailed(qosMe(), id, qosLaneNorm(lane)));
         return qosStopDrain(qosStSetIds(st, id, qosstAbandoned(st)), stoppers);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosSetPrio")) {
         const ref = __xar_m.ref;
         const from = __xar_m.replyTo;
-        send(from, QosPrioAck(ref, null));
+        qosSend(from, QosPrioAck(ref, null));
         return qosStopDrain(st, stoppers);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosCancel")) {
         const ref = __xar_m.ref;
         const from = __xar_m.replyTo;
-        send(from, QosCancelAck(ref, sym(":gone")));
+        qosSend(from, QosCancelAck(ref, sym(":gone")));
         return qosStopDrain(st, stoppers);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosAddLane")) {
         const ref = __xar_m.ref;
         const from = __xar_m.replyTo;
-        send(from, QosLaneAck(ref, -1n));
+        qosSend(from, QosLaneAck(ref, -1n));
         return qosStopDrain(st, stoppers);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosStatsReq")) {
         const ref = __xar_m.ref;
         const from = __xar_m.replyTo;
-        send(from, QosStatsAck(ref, qosSnapshot(st)));
+        qosSend(from, QosStatsAck(ref, qosSnapshot(st)));
         return qosStopDrain(st, stoppers);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosSchedStop")) {
@@ -1651,12 +1724,12 @@ export namespace acr_qos {
 
   /** Acknowledge every stop requester with whether all workers were confirmed dead. */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosAckStoppers<R>(xs: readonly [bigint, Pid<QosReply<R>>][], clean: boolean): boolean {
     if ((xs === null)) {
       return true;
     } else {
-      send(tail(head(xs)), QosStopAck(head(head(xs)), clean));
+      qosSend(tail(head(xs)), QosStopAck(head(head(xs)), clean));
       return qosAckStoppers(tail(xs), clean);
     }
   }
@@ -1666,7 +1739,7 @@ export namespace acr_qos {
    * kill, so each task gets exactly one terminal outcome; then drain the mailbox and acknowledge.
    */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function qosStopWait<A, R>(st: QosSt<A, R>, deadline: bigint, stoppers: readonly [bigint, Pid<QosReply<R>>][]): string {
     if ((al_len(qosstClasses(st)) === 0n)) {
       qosAckStoppers(qosStopDrain(st, stoppers), true);
@@ -1706,7 +1779,7 @@ export namespace acr_qos {
 
   /** Begin stop: fail every queued task, kill every worker, and wait up to 5 s for their exits. */
   // local
-  /** @caps (!io !actors) */
+  /** @caps (!io !actors !try) */
   function qosStopBegin<A, R>(st: QosSt<A, R>, ref: bigint, from: Pid<QosReply<R>>): string {
     qosFailQueue(qosstHi(st));
     qosFailQueue(qosstNm(st));
@@ -1721,7 +1794,7 @@ export namespace acr_qos {
    * gets QosFailed), and stop.
    */
   // local
-  /** @caps (!io !actors !e) */
+  /** @caps (!io !actors !try !e) */
   function qosSchedLoop<A, R>(me: Pid<QosCmd<A, R>>, workerFn: ((a0: A) => R), st: QosSt<A, R>): string {
     const __xar_msg = recv(); // recv-match
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "QosSubmit")) {
@@ -1750,9 +1823,9 @@ export namespace acr_qos {
       const id = __xar_msg.id;
       const lane = __xar_msg.lane;
       const from = __xar_msg.replyTo;
-      const rp = qosReprio(st, id, qosLaneNorm(lane));
+      const rp = qosReprio(st, id, qosLaneNorm(lane), from);
       const out = head(rp);
-      send(from, QosPrioAck(ref, (al_eq(out, sym(":moved")) || al_eq(out, sym(":same")))));
+      qosSend(from, QosPrioAck(ref, (al_eq(out, sym(":moved")) || al_eq(out, sym(":same")))));
       return qosSchedLoop(me, workerFn, (al_eq(out, sym(":moved")) ? qosPump(tail(rp)) : tail(rp)));
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "QosCancel")) {
@@ -1768,13 +1841,13 @@ export namespace acr_qos {
       const from = __xar_msg.replyTo;
       const cls = (al_eq(lane, sym(":any")) ? sym(":any") : qosLaneNorm(lane));
       const st1 = qosAddWorkers(st, me, workerFn, cls, n);
-      send(from, QosLaneAck(ref, al_len(qosstClasses(st1))));
+      qosSend(from, QosLaneAck(ref, al_len(qosstClasses(st1))));
       return qosSchedLoop(me, workerFn, st1);
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "QosStatsReq")) {
       const ref = __xar_msg.ref;
       const from = __xar_msg.replyTo;
-      send(from, QosStatsAck(ref, qosSnapshot(st)));
+      qosSend(from, QosStatsAck(ref, qosSnapshot(st)));
       return qosSchedLoop(me, workerFn, st);
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "QosSchedStop")) {
@@ -2006,57 +2079,90 @@ export namespace acr_qos {
   }
 
   /**
-   * Wait for the reply to one submitted id (any id when id < 0); nil on timeout (timeout-ms < 0
-   * waits forever, 0 only takes an already-queued reply).
+   * Take an already-queued terminal reply from sched for id (any id when id < 0) without waiting:
+   * (pair :ok reply), or (pair :dead nil) when there is none.
    */
+  // local
   /** @caps !actors */
-  export function qosAwait<R>(id: bigint, timeoutMs: bigint): QosReply<R> | null {
-    if ((timeoutMs < 0n)) {
-      const __xar_msg = recv(); // recv-match
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "QosDone")) {
-        const i = __xar_msg.id;
-        const l = __xar_msg.lane;
-        const v = __xar_msg.val;
-        const w = __xar_msg.waitNs;
-        const x = __xar_msg.runNs;
-        if (((id < 0n) || (i === id))) {
-          return QosDone(i, l, v, w, x);
+  function qosAwaitDrain<A, R>(sched: Pid<QosCmd<A, R>>, id: bigint): [string, QosReply<R> | null] {
+    const __xar_msg = recvTimeout(0n); // recv-match
+    if (__xar_msg === null) {
+      return cons(sym(":dead"), null);
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosDone")) {
+        const s = __xar_m.sched;
+        const i = __xar_m.id;
+        const l = __xar_m.lane;
+        const v = __xar_m.val;
+        const w = __xar_m.waitNs;
+        const x = __xar_m.runNs;
+        if ((al_equal(s, sched) && ((id < 0n) || (i === id)))) {
+          return cons(sym(":ok"), QosDone(s, i, l, v, w, x));
         }
       }
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "QosFailed")) {
-        const i = __xar_msg.id;
-        const l = __xar_msg.lane;
-        if (((id < 0n) || (i === id))) {
-          return QosFailed(i, l);
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosFailed")) {
+        const s = __xar_m.sched;
+        const i = __xar_m.id;
+        const l = __xar_m.lane;
+        if ((al_equal(s, sched) && ((id < 0n) || (i === id)))) {
+          return cons(sym(":ok"), QosFailed(s, i, l));
         }
       }
       return null;
-    } else {
-      const __xar_msg = recvTimeout(timeoutMs); // recv-match
-      if (__xar_msg === null) {
-        return null;
-      } else {
-        const __xar_m = __xar_msg[1];
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosDone")) {
-          const i = __xar_m.id;
-          const l = __xar_m.lane;
-          const v = __xar_m.val;
-          const w = __xar_m.waitNs;
-          const x = __xar_m.runNs;
-          if (((id < 0n) || (i === id))) {
-            return QosDone(i, l, v, w, x);
-          }
-        }
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosFailed")) {
-          const i = __xar_m.id;
-          const l = __xar_m.lane;
-          if (((id < 0n) || (i === id))) {
-            return QosFailed(i, l);
-          }
-        }
-        return null;
-      }
     }
+  }
+
+  /**
+   * Wait until deadline (< 0: none) for sched's terminal reply to id (any id when id < 0), matching
+   * only that scheduler's replies and probing its liveness after each quiet slice: (pair :ok reply),
+   * (pair :timeout nil), or (pair :dead nil) once the dispatcher is gone with nothing queued.
+   */
+  // local
+  /** @caps (!io !actors) */
+  function qosAwaitLoop<A, R>(sched: Pid<QosCmd<A, R>>, id: bigint, slice: bigint, deadline: bigint): [string, QosReply<R> | null] {
+    const __xar_msg = recvTimeout(qosSliceWait(slice, deadline)); // recv-match
+    if (__xar_msg === null) {
+      if (((deadline >= 0n) && (sysTimeNs() >= deadline))) {
+        return cons(sym(":timeout"), null);
+      } else if (al_truthy(qosAliveP(sched))) {
+        return qosAwaitLoop(sched, id, qosNextSlice(slice), deadline);
+      } else {
+        return qosAwaitDrain(sched, id);
+      }
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosDone")) {
+        const s = __xar_m.sched;
+        const i = __xar_m.id;
+        const l = __xar_m.lane;
+        const v = __xar_m.val;
+        const w = __xar_m.waitNs;
+        const x = __xar_m.runNs;
+        if ((al_equal(s, sched) && ((id < 0n) || (i === id)))) {
+          return cons(sym(":ok"), QosDone(s, i, l, v, w, x));
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosFailed")) {
+        const s = __xar_m.sched;
+        const i = __xar_m.id;
+        const l = __xar_m.lane;
+        if ((al_equal(s, sched) && ((id < 0n) || (i === id)))) {
+          return cons(sym(":ok"), QosFailed(s, i, l));
+        }
+      }
+      return null;
+    }
+  }
+
+  /**
+   * Wait for sched's reply to one submitted id (any id when id < 0); nil on timeout or once the
+   * dispatcher is gone (timeout-ms < 0 waits until one of those, 0 only takes an already-queued reply).
+   * Replies from other schedulers are never taken, even when their ids collide.
+   */
+  /** @caps (!io !actors) */
+  export function qosAwait<A, R>(sched: Pid<QosCmd<A, R>>, id: bigint, timeoutMs: bigint): QosReply<R> | null {
+    return tail(qosAwaitLoop(sched, id, 25n, qosDeadline(timeoutMs)));
   }
 
   /** Value of a QosDone reply, or nil. */
@@ -2082,7 +2188,7 @@ export namespace acr_qos {
     const ref = qosFreshRef();
     send(sched, QosCancel(ref, id, me));
     qosCtlWait(sched, ref, 25n);
-    const late: QosReply<R> | null = qosAwait(id, 0n);
+    const late: QosReply<R> | null = tail(qosAwaitDrain(sched, id));
     if ((late === null)) {
       return null;
     } else {
@@ -2091,8 +2197,8 @@ export namespace acr_qos {
   }
 
   /**
-   * Synchronous submit: the task result, or nil on failure or timeout (a timed-out task is canceled
-   * and leaves no stray reply behind).
+   * Synchronous submit: the task result, or nil on failure, timeout (a timed-out task is canceled and
+   * leaves no stray reply behind), or the dispatcher's death (even with timeout-ms < 0).
    */
   /** @caps (!io !actors) */
   export function qosCall<A, R>(sched: Pid<QosCmd<A, R>>, lane: string, arg: A, timeoutMs: bigint): R | null {
@@ -2100,11 +2206,14 @@ export namespace acr_qos {
     if ((id < 0n)) {
       return null;
     } else {
-      const rep: QosReply<R> | null = qosAwait(id, timeoutMs);
-      if ((rep === null)) {
-        return qosCallAbandon(sched, id);
-      } else {
+      const w = qosAwaitLoop(sched, id, 25n, qosDeadline(timeoutMs));
+      const rep: QosReply<R> | null = tail(w);
+      if ((!(rep === null))) {
         return qosReplyVal(rep);
+      } else if (al_eq(head(w), sym(":dead"))) {
+        return null;
+      } else {
+        return qosCallAbandon(sched, id);
       }
     }
   }
@@ -2196,21 +2305,29 @@ export namespace acr_qos {
     }
   }
 
-  /** Usage reports sent by a metered actor to its guard. */
-  export type QosGuardMsg = { tag: "QosUsage"; used: bigint; over: boolean };
-  export function QosUsage(used: bigint, over: boolean): QosGuardMsg { return { tag: "QosUsage", used, over }; }
+  /**
+   * Usage reports sent by a metered actor to its guard: absolute used and peak bytes after every change
+   * (releases included), so the guard's final view is exact; over marks a refused overrun.
+   */
+  export type QosGuardMsg = { tag: "QosUsage"; used: bigint; peak: bigint; over: boolean };
+  export function QosUsage(used: bigint, peak: bigint, over: boolean): QosGuardMsg { return { tag: "QosUsage", used, peak, over }; }
 
   /**
-   * Supervisor notice delivered when a quota-guarded actor terminates (reason :normal, :error,
-   * :heap_quota_exceeded, or :unknown when only a liveness probe saw it die), with its last reported
-   * and peak usage and its quota in bytes.
+   * Supervisor notice delivered exactly once when a quota-guarded actor terminates (reason :normal,
+   * :error, :heap_quota_exceeded, :guard_down when its guard died first and the actor was killed, or
+   * :unknown when only a liveness probe saw it die), with its final used and peak bytes and its quota.
    */
   export type QosNotice = { tag: "QosDown"; id: string; reason: string; used: bigint; peak: bigint; quota: bigint };
   export function QosDown(id: string, reason: string, used: bigint, peak: bigint, quota: bigint): QosNotice { return { tag: "QosDown", id, reason, used, peak, quota }; }
 
+  /** Guard-to-notifier messages: the usage shadow after each report, then the final notice fields. */
+  export type QosNotifyMsg = { tag: "QosShadow"; used: bigint; peak: bigint } | { tag: "QosFinal"; reason: string; used: bigint; peak: bigint };
+  export function QosShadow(used: bigint, peak: bigint): QosNotifyMsg { return { tag: "QosShadow", used, peak }; }
+  export function QosFinal(reason: string, used: bigint, peak: bigint): QosNotifyMsg { return { tag: "QosFinal", reason, used, peak }; }
+
   /**
    * Allocation meter threaded through a quota-guarded actor: charges are checked against the quota
-   * (invariant 0 <= used <= quota) and progress is reported to the guard every report-step bytes.
+   * (invariant 0 <= used <= quota) and every change is reported to the guard.
    */
   export interface QosMeter {
     readonly guard: Pid<QosGuardMsg>;
@@ -2218,8 +2335,6 @@ export namespace acr_qos {
     readonly used: bigint;
     readonly peak: bigint;
     readonly charges: bigint;
-    readonly reportStep: bigint;
-    readonly reported: bigint;
   }
 
   /** Start-up handoff from a freshly spawned quota-guarded actor to its creator. */
@@ -2239,20 +2354,25 @@ export namespace acr_qos {
     return 1152921504606846975n;
   }
 
+  /** Largest of three byte counts. */
+  // local
+  function qosMax3(a: bigint, b: bigint, c: bigint): bigint {
+    const ab = ((a > b) ? a : b);
+    if ((ab > c)) {
+      return ab;
+    } else {
+      return c;
+    }
+  }
+
   /**
-   * Send a usage report, retrying up to tries more times (1 ms apart) while the guard's mailbox is
-   * full; a raised mailbox-full never escapes, so the quota error is always what the caller sees.
+   * Send a usage report, retrying up to tries more times (1 ms apart) while the send raises (a full guard
+   * mailbox); a raised send failure never escapes. t once the runtime took the report.
    */
   // local
   /** @caps (!actors !try) */
-  function qosReport(g: Pid<QosGuardMsg>, used: bigint, over: boolean, tries: bigint): boolean {
-    const r = xaTry(
-      ((): boolean => {
-        send(g, QosUsage(used, over));
-        return true;
-      })
-    );
-    if ((vecp(r) && al_eq(al_at(r, 0n), sym("ok")))) {
+  function qosReport(g: Pid<QosGuardMsg>, used: bigint, peak: bigint, over: boolean, tries: bigint): boolean {
+    if (al_truthy(qosSend(g, QosUsage(used, peak, over)))) {
       return true;
     } else if ((tries <= 0n)) {
       return null;
@@ -2264,7 +2384,7 @@ export namespace acr_qos {
         } else {
         }
       }
-      return qosReport(g, used, over, al_wrap((tries - 1n)));
+      return qosReport(g, used, peak, over, al_wrap((tries - 1n)));
     }
   }
 
@@ -2272,7 +2392,9 @@ export namespace acr_qos {
    * Charge bytes (>= 0) against the meter. The fit test compares against the remaining capacity
    * before adding, so no charge (even 2^60-1) can wrap the meter. Crossing the quota delivers the
    * overrun to the guard (retrying while its mailbox is full), which kills the actor even if it
-   * catches the raised "heap_quota_exceeded". A negative charge raises "qos: negative byte count".
+   * catches the raised "heap_quota_exceeded". Every accepted charge is reported. The guard's death is
+   * enforced by its link to the actor (and, for an actor that traps exits, the hidden notifier's
+   * untrappable kill), not by charges. A negative charge raises "qos: negative byte count".
    */
   /** @caps (!actors !try) */
   export function qosCharge(m: QosMeter, bytes: bigint): QosMeter {
@@ -2282,45 +2404,32 @@ export namespace acr_qos {
       throw new Error("qos: negative byte count");
     } else if ((bytes > room)) {
       const sat = ((bytes > al_wrap((qosFixMax() - used0))) ? qosFixMax() : al_wrap((used0 + bytes)));
-      qosReport(qosmeterGuard(m), sat, true, 5000n);
+      qosReport(qosmeterGuard(m), sat, sat, true, 5000n);
       throw new Error("heap_quota_exceeded");
     } else {
       const used = al_wrap((used0 + bytes));
       const peak = ((used > qosmeterPeak(m)) ? used : qosmeterPeak(m));
-      const due = al_bool((al_wrap((used - qosmeterReported(m))) >= qosmeterReportStep(m)));
-      if (al_truthy(due)) {
-        qosReport(qosmeterGuard(m), used, null, 0n);
+      if ((bytes > 0n)) {
+        qosReport(qosmeterGuard(m), used, peak, null, 0n);
       }
-      return makeQosmeter(
-        qosmeterGuard(m),
-        qosmeterQuota(m),
-        used,
-        peak,
-        al_wrap((qosmeterCharges(m) + 1n)),
-        qosmeterReportStep(m),
-        (al_truthy(due) ? used : qosmeterReported(m))
-      );
+      return makeQosmeter(qosmeterGuard(m), qosmeterQuota(m), used, peak, al_wrap((qosmeterCharges(m) + 1n)));
     }
   }
 
   /**
-   * Return bytes (>= 0) the actor no longer retains to the meter (usage never drops below 0); a
-   * negative count raises "qos: negative byte count", matching qos-charge.
+   * Return bytes (>= 0) the actor no longer retains to the meter (usage never drops below 0) and report
+   * the new usage; a negative count raises "qos: negative byte count", matching qos-charge.
    */
+  /** @caps (!actors !try) */
   export function qosRelease(m: QosMeter, bytes: bigint): QosMeter {
     if ((bytes < 0n)) {
       throw new Error("qos: negative byte count");
     } else {
       const used = ((bytes > qosmeterUsed(m)) ? 0n : al_wrap((qosmeterUsed(m) - bytes)));
-      return makeQosmeter(
-        qosmeterGuard(m),
-        qosmeterQuota(m),
-        used,
-        qosmeterPeak(m),
-        qosmeterCharges(m),
-        qosmeterReportStep(m),
-        ((used < qosmeterReported(m)) ? used : qosmeterReported(m))
-      );
+      if ((used < qosmeterUsed(m))) {
+        qosReport(qosmeterGuard(m), used, qosmeterPeak(m), null, 0n);
+      }
+      return makeQosmeter(qosmeterGuard(m), qosmeterQuota(m), used, qosmeterPeak(m), qosmeterCharges(m));
     }
   }
 
@@ -2337,7 +2446,7 @@ export namespace acr_qos {
     return mapPut(mapPut(mapPut(mapPut(mapPut(new Map(), "used", qosmeterUsed(m)), "peak", qosmeterPeak(m)), "quota", qosmeterQuota(m)), "remaining", al_wrap((qosmeterQuota(m) - qosmeterUsed(m)))), "charges", qosmeterCharges(m));
   }
 
-  /** Map a local monitor reason onto the notice reason vocabulary. */
+  /** Map a local exit reason onto the notice reason vocabulary. */
   // local
   function qosDownReason(why: string, over: boolean): string {
     if (al_truthy(over)) {
@@ -2349,80 +2458,155 @@ export namespace acr_qos {
     }
   }
 
-  /** Fold reports already queued behind a death into (pair over peak), then send the notice. */
+  /**
+   * Fold reports already queued behind the actor's exit, then hand the final notice to the notifier,
+   * which delivers it, so the notice still goes out exactly once if this guard dies right after.
+   */
   // local
-  /** @caps !actors */
-  function qosGuardFinal<M>(id: string, w: Pid<M>, quota: bigint, supPid: Pid<QosNotice>, used: bigint, peak: bigint, over: boolean, why: string): string {
+  /** @caps (!actors !try) */
+  function qosGuardFinal<M>(w: Pid<M>, quota: bigint, nt: Pid<QosNotifyMsg>, used: bigint, peak: bigint, over: boolean, why: string): string {
     const __xar_msg = recvTimeout(0n); // recv-match
     if (__xar_msg === null) {
-      send(supPid, QosDown(id, (al_truthy(over) ? sym(":heap_quota_exceeded") : why), used, peak, quota));
+      qosSend(nt, QosFinal((al_truthy(over) ? sym(":heap_quota_exceeded") : why), used, peak));
       return sym("done");
     } else {
       const __xar_m = __xar_msg[1];
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosUsage")) {
         const u = __xar_m.used;
+        const p = __xar_m.peak;
         const o = __xar_m.over;
-        return qosGuardFinal(id, w, quota, supPid, u, ((u > peak) ? u : peak), (al_truthy(over) ? over : (al_truthy(o) ? o : al_bool((u > quota)))), why);
+        return qosGuardFinal(w, quota, nt, u, qosMax3(peak, p, u), (al_truthy(over) ? over : (al_truthy(o) ? o : al_bool((u > quota)))), why);
       }
       return null;
     }
   }
 
   /**
-   * Guard watchdog loop: tracks reported usage, kills the actor on overrun, and on its exit sends
-   * exactly one QosDown notice to the supervisor. A liveness probe after 5 s of silence covers a
-   * `down` the runtime dropped on a full mailbox, so the guard never waits forever.
+   * Guard watchdog loop: trapping the exit of the actor it is linked to, it tracks reported usage
+   * (mirroring it to the notifier), kills the actor on overrun, and finalizes once it exits. A
+   * liveness probe after 5 s of silence covers an exit notice the runtime dropped on a full mailbox.
    */
   // local
-  /** @caps (!io !actors) */
-  function qosGuardLoop<M>(id: string, w: Pid<M>, quota: bigint, supPid: Pid<QosNotice>, used: bigint, peak: bigint, over: boolean): string {
+  /** @caps (!io !actors !try) */
+  function qosGuardLoop<M>(w: Pid<M>, quota: bigint, nt: Pid<QosNotifyMsg>, used: bigint, peak: bigint, over: boolean): string {
     const __xar_msg = recvTimeout(5000n); // recv-match
     if (__xar_msg === null) {
       if (al_truthy(qosAliveP(w))) {
-        return qosGuardLoop(id, w, quota, supPid, used, peak, over);
+        return qosGuardLoop(w, quota, nt, used, peak, over);
       } else {
-        return qosGuardFinal(id, w, quota, supPid, used, peak, over, sym(":unknown"));
+        return qosGuardFinal(w, quota, nt, used, peak, over, sym(":unknown"));
       }
     } else {
       const __xar_m = __xar_msg[1];
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosUsage")) {
         const u = __xar_m.used;
+        const p = __xar_m.peak;
         const o = __xar_m.over;
         const nowOver = (al_truthy(over) ? over : (al_truthy(o) ? o : al_bool((u > quota))));
+        const pk = qosMax3(peak, p, u);
         if ((al_truthy(nowOver) && (!al_truthy(over)))) {
           sup.exitActor(w, sym("kill"));
         }
-        return qosGuardLoop(id, w, quota, supPid, u, ((u > peak) ? u : peak), nowOver);
+        qosSend(nt, QosShadow(u, pk));
+        return qosGuardLoop(w, quota, nt, u, pk, nowOver);
       }
-      if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("exit")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
         const p = head(tail(__xar_m));
         const why = head(tail(tail(__xar_m)));
         if ((al_truthy(pidp(p)) && al_equal(p, w))) {
-          return qosGuardFinal(id, w, quota, supPid, used, peak, over, qosDownReason((symbolp(why) ? why : sym("error")), null));
+          return qosGuardFinal(w, quota, nt, used, peak, over, qosDownReason((symbolp(why) ? why : sym("error")), null));
         }
       }
-      return qosGuardLoop(id, w, quota, supPid, used, peak, over);
+      return qosGuardLoop(w, quota, nt, used, peak, over);
     }
   }
 
   /**
-   * Spawn body under a heap quota (bytes; <= 0 uses ALIEN_ACR_HEAP_QUOTA_KB when rt-qos is enabled,
-   * else 64 MiB). A guard actor monitors the body; when the body charges past its quota it is
-   * killed and sup-pid receives (QosDown id :heap_quota_exceeded used peak quota) while siblings
-   * keep running. Normal and crashed exits are reported as :normal and :error.
+   * Hidden notifier loop (its pid is never handed out): it sends the single QosDown, either the guard's
+   * final notice or, when the guard dies first, :guard_down with the last usage shadow after killing
+   * the guarded actor, which could otherwise keep running without a quota.
    */
-  /** @caps (!io !fs-ro !actors !e) */
+  // local
+  /** @caps (!actors !try) */
+  function qosNotifyLoop<M>(id: string, w: Pid<M>, g: Pid<QosGuardMsg>, quota: bigint, supPid: Pid<QosNotice>, used: bigint, peak: bigint, wDead: boolean): string {
+    const __xar_msg = recv(); // recv-match
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "QosShadow")) {
+      const u = __xar_msg.used;
+      const p = __xar_msg.peak;
+      return qosNotifyLoop(id, w, g, quota, supPid, u, p, wDead);
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "QosFinal")) {
+      const why = __xar_msg.reason;
+      const u = __xar_msg.used;
+      const p = __xar_msg.peak;
+      qosSend(supPid, QosDown(id, why, u, p, quota));
+      return sym("done");
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      const q = head(tail(__xar_msg));
+      if ((al_truthy(pidp(q)) && al_equal(q, w))) {
+        return qosNotifyLoop(id, w, g, quota, supPid, used, peak, true);
+      }
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("exit")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      const q = head(tail(__xar_msg));
+      if ((al_truthy(pidp(q)) && al_equal(q, g))) {
+        sup.exitActor(w, sym("kill"));
+        if (al_truthy(wDead)) {
+          true;
+        } else {
+          const __xar_msg_2 = recvTimeout(5000n); // recv-match
+          if (__xar_msg_2 === null) {
+            true;
+          } else {
+            const __xar_m = __xar_msg_2[1];
+            if (((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null)))) &&
+              ((q2) => (al_truthy(pidp(q2)) && al_equal(q2, w)))(head(tail(__xar_m))))) {
+              const q2 = head(tail(__xar_m));
+              true;
+            }
+          }
+        }
+        qosSend(supPid, QosDown(id, sym(":guard_down"), used, peak, quota));
+        return sym("guard-down");
+      }
+    }
+    return qosNotifyLoop(id, w, g, quota, supPid, used, peak, wDead);
+  }
+
+  /**
+   * Guard entry: trap exits and link the actor (so killing the guard also kills the actor), start the
+   * hidden notifier, then release the actor's start gate.
+   */
+  // local
+  /** @caps (!io !actors !try) */
+  function qosGuardStart<M>(id: string, w: Pid<M>, gate: Pid<QosGuardMsg>, quota: bigint, supPid: Pid<QosNotice>): string {
+    sup.trapExit(true);
+    sup.link(w);
+    const g: Pid<QosGuardMsg> = self();
+    const nt: Pid<QosNotifyMsg> = spawn(
+      (() => {
+        sup.trapExit(true);
+        sup.link(g);
+        monitor(w);
+        return qosNotifyLoop(id, w, g, quota, supPid, 0n, 0n, null);
+      }),
+      null
+    );
+    qosSend(gate, QosUsage(0n, 0n, null));
+    return qosGuardLoop(w, quota, nt, 0n, 0n, null);
+  }
+
+  /**
+   * Spawn body under a heap quota (bytes; <= 0 uses ALIEN_ACR_HEAP_QUOTA_KB when rt-qos is enabled,
+   * else 64 MiB). A guard actor linked to the body kills it when it charges past its quota, and sup-pid
+   * receives (QosDown id :heap_quota_exceeded used peak quota) while siblings keep running. Normal and
+   * crashed exits are reported as :normal and :error; killing the guard kills the body (:guard_down).
+   */
+  /** @caps (!io !fs-ro !actors !try !e) */
   export function qosSpawnQuota<M, R>(supPid: Pid<QosNotice>, id: string, quota: bigint, body: ((a0: QosMeter) => R)): QosHandle<M> {
     const qkb = ((quota > 0n) ? 0n : qosconfigHeapQuotaKb(qosConfig()));
     const q = ((quota > 0n) ? quota : ((qkb > 0n) ? al_wrap((qkb * 1024n)) : 67108864n));
-    const step = (() => {
-      const s = al_wrap(al_div(q, 16n));
-      if ((s < 4096n)) {
-        return 4096n;
-      } else {
-        return s;
-      }
-    })();
     const ref = qosFreshRef();
     const me: Pid<QosHandoff<M>> = self();
     const w0: Pid<M> = spawn(
@@ -2431,20 +2615,23 @@ export namespace acr_qos {
         const wm: Pid<M> = self();
         const g: Pid<QosGuardMsg> = spawn(
           (() => {
-            monitor(wm);
-            send(wg, QosUsage(0n, null));
-            return qosGuardLoop(id, wm, q, supPid, 0n, 0n, null);
+            return qosGuardStart(id, wm, wg, q, supPid);
           }),
           null
         );
         {
-          const __xar_msg = recv(); // recv-match
-          if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "QosUsage")) {
-            true;
+          const __xar_msg = recvTimeout(10000n); // recv-match
+          if (__xar_msg === null) {
+            throw new Error("qos-spawn-quota: guard failed to start");
+          } else {
+            const __xar_m = __xar_msg[1];
+            if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosUsage")) {
+              true;
+            }
           }
         }
         send(me, QosHandoffMsg(ref, wm, g));
-        return body(makeQosmeter(g, q, 0n, 0n, 0n, step, 0n));
+        return body(makeQosmeter(g, q, 0n, 0n, 0n));
       }),
       null
     );
@@ -2488,9 +2675,14 @@ export namespace acr_qos {
    */
   export type QosChanStats = ReadonlyMap<string, bigint>;
 
-  /** Replies sent by a channel broker (QosRCancelAck canceled=nil means the decision was sent first). */
-  export type QosChanReply<V> = { tag: "QosRSent"; ref: bigint; res: QosSendResult } | { tag: "QosRCancelAck"; ref: bigint; canceled: boolean } | { tag: "QosRItem"; ref: bigint; res: QosRecvResult<V> } | { tag: "QosRStats"; ref: bigint; stats: QosChanStats } | { tag: "QosRBind"; ref: bigint; ok: boolean } | { tag: "QosRAck"; ref: bigint };
+  /**
+   * Replies sent by a channel broker (QosRCancelAck canceled=nil means the decision was sent first).
+   * QosRGot hands over an item at the same nesting depth its QosPut carried it, so any value a producer
+   * could send can be delivered; QosRItem carries the other receive outcomes.
+   */
+  export type QosChanReply<V> = { tag: "QosRSent"; ref: bigint; res: QosSendResult } | { tag: "QosRGot"; ref: bigint; val: V } | { tag: "QosRCancelAck"; ref: bigint; canceled: boolean } | { tag: "QosRItem"; ref: bigint; res: QosRecvResult<V> } | { tag: "QosRStats"; ref: bigint; stats: QosChanStats } | { tag: "QosRBind"; ref: bigint; ok: boolean } | { tag: "QosRAck"; ref: bigint };
   export function QosRSent<V>(ref: bigint, res: QosSendResult): QosChanReply<V> { return { tag: "QosRSent", ref, res }; }
+  export function QosRGot<V>(ref: bigint, val: V): QosChanReply<V> { return { tag: "QosRGot", ref, val }; }
   export function QosRCancelAck<V>(ref: bigint, canceled: boolean): QosChanReply<V> { return { tag: "QosRCancelAck", ref, canceled }; }
   export function QosRItem<V>(ref: bigint, res: QosRecvResult<V>): QosChanReply<V> { return { tag: "QosRItem", ref, res }; }
   export function QosRStats<V>(ref: bigint, stats: QosChanStats): QosChanReply<V> { return { tag: "QosRStats", ref, stats }; }
@@ -2679,22 +2871,26 @@ export namespace acr_qos {
     return qosCsFlow(st1, al_or(qoschanstBp(st1), () => engage), qosBump((al_truthy(engage) ? qosBump(qoschanstCtr(st1), "bp_episodes", 1n) : qoschanstCtr(st1)), "sent", 1n));
   }
 
-  /** Deliver x straight to the consumer's blocked take, or enqueue it. */
+  /**
+   * Deliver x straight to the consumer's blocked take, or enqueue it (also when that delivery fails,
+   * so an accepted item is never lost).
+   */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosCsOffer<V>(st: QosChanSt<V>, x: V): QosChanSt<V> {
     const w = qoschanstWaiter(st);
     if ((w === null)) {
       return qosCsEnqueue(st, x);
-    } else {
-      send(qoswaiterReplyTo(w), QosRItem(qoswaiterRef(w), QosGot(x)));
+    } else if (al_truthy(qosSend(qoswaiterReplyTo(w), QosRGot(qoswaiterRef(w), x)))) {
       return qosCsBump(qosCsBump(qosCsWait(st, null), "sent", 1n), "received", 1n);
+    } else {
+      return qosCsEnqueue(qosCsWait(st, null), x);
     }
   }
 
   /** Admit parked producers in FIFO order while back-pressure is released, releasing their watch. */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosCsAdmit<V>(st: QosChanSt<V>): QosChanSt<V> {
     const pf0 = qoschanstPfront(st);
     const pf = ((pf0 === null) ? reverse(qoschanstPback(st)) : pf0);
@@ -2704,9 +2900,19 @@ export namespace acr_qos {
     } else {
       const p = head(pf);
       const st1 = qosCsOffer(qosCsPark(st, tail(pf), pb, al_wrap((qoschanstNpark(st) - 1n))), qosparkedVal(p));
-      send(qosparkedReplyTo(p), QosRSent(qosparkedRef(p), QosAccepted(qoschanstDepth(st1))));
-      send(qoschanstWatcher(st), QosUnwatch(qosparkedReplyTo(p)));
+      qosSend(qosparkedReplyTo(p), QosRSent(qosparkedRef(p), QosAccepted(qoschanstDepth(st1))));
+      qosSend(qoschanstWatcher(st), QosUnwatch(qosparkedReplyTo(p)));
       return qosCsAdmit(st1);
+    }
+  }
+
+  /** Persist a normalized item FIFO, so a non-empty FIFO always has a non-empty front to peek. */
+  // local
+  function qosCsNorm<V>(st: QosChanSt<V>): QosChanSt<V> {
+    if (((qoschanstFront(st) === null) && (!(qoschanstBack(st) === null)))) {
+      return qosCsItems(st, reverse(qoschanstBack(st)), null, qoschanstDepth(st));
+    } else {
+      return st;
     }
   }
 
@@ -2715,7 +2921,7 @@ export namespace acr_qos {
    * nil payload is never mistaken for emptiness), releasing back-pressure at the low watermark.
    */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosCsPop<V>(st: QosChanSt<V>): [readonly V[], QosChanSt<V>] {
     const front0 = qoschanstFront(st);
     const front = ((front0 === null) ? reverse(qoschanstBack(st)) : front0);
@@ -2733,25 +2939,25 @@ export namespace acr_qos {
 
   /** Wake every parked producer with res and release its watch, returning how many were woken. */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosWakeParked<V>(ps: readonly QosParked<V>[], res: QosSendResult, watcher: Pid<QosWatchCmd<V>>, n: bigint): bigint {
     if ((ps === null)) {
       return n;
     } else {
-      send(qosparkedReplyTo(head(ps)), QosRSent(qosparkedRef(head(ps)), res));
-      send(watcher, QosUnwatch(qosparkedReplyTo(head(ps))));
+      qosSend(qosparkedReplyTo(head(ps)), QosRSent(qosparkedRef(head(ps)), res));
+      qosSend(watcher, QosUnwatch(qosparkedReplyTo(head(ps))));
       return qosWakeParked(tail(ps), res, watcher, al_wrap((n + 1n)));
     }
   }
 
   /** Wake the consumer's blocked take, if any, with res. */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosWakeWaiter<V>(w: QosWaiter<V> | null, res: QosRecvResult<V>): boolean {
     if ((w === null)) {
       return null;
     } else {
-      send(qoswaiterReplyTo(w), QosRItem(qoswaiterRef(w), res));
+      qosSend(qoswaiterReplyTo(w), QosRItem(qoswaiterRef(w), res));
       return true;
     }
   }
@@ -2782,9 +2988,9 @@ export namespace acr_qos {
 
   /** Bind c as the consumer and watch it so its death wakes blocked producers. */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosCsBind<V>(st: QosChanSt<V>, c: Pid<QosChanReply<V>>): QosChanSt<V> {
-    send(qoschanstWatcher(st), QosWatch(c));
+    qosSend(qoschanstWatcher(st), QosWatch(c));
     return qosCsTerm(st, c, qoschanstDead(st), qoschanstClosed(st));
   }
 
@@ -2799,23 +3005,23 @@ export namespace acr_qos {
    * and its producer watched, so a producer that dies while parked is pruned.
    */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosCsPut<V>(st: QosChanSt<V>, ref: bigint, x: V, block: boolean, from: Pid<QosChanReply<V>>): QosChanSt<V> {
     if (al_truthy(qoschanstClosed(st))) {
-      send(from, QosRSent(ref, QosClosed()));
+      qosSend(from, QosRSent(ref, QosClosed()));
       return st;
     } else if (al_truthy(qoschanstDead(st))) {
-      send(from, QosRSent(ref, QosDeadConsumer()));
+      qosSend(from, QosRSent(ref, QosDeadConsumer()));
       return st;
     } else if ((!al_truthy(qoschanstBp(st)))) {
       const st1 = qosCsOffer(st, x);
-      send(from, QosRSent(ref, QosAccepted(qoschanstDepth(st1))));
+      qosSend(from, QosRSent(ref, QosAccepted(qoschanstDepth(st1))));
       return st1;
     } else if (al_truthy(block)) {
-      send(qoschanstWatcher(st), QosWatch(from));
+      qosSend(qoschanstWatcher(st), QosWatch(from));
       return qosCsPark(st, qoschanstPfront(st), cons(makeQosparked(ref, x, from), qoschanstPback(st)), al_wrap((qoschanstNpark(st) + 1n)));
     } else {
-      send(from, QosRSent(ref, QosFull(qoschanstDepth(st))));
+      qosSend(from, QosRSent(ref, QosFull(qoschanstDepth(st))));
       return qosCsBump(st, "full", 1n);
     }
   }
@@ -2823,33 +3029,35 @@ export namespace acr_qos {
   /**
    * Answer one take request. Only the bound consumer may take (the first taker binds when nobody
    * is bound); others get QosRecvDenied. A dead or closed-and-empty channel answers QosRecvClosed.
+   * The oldest item is removed only once its delivery succeeded, so a failed send never loses it.
    */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosCsTake<V>(st0: QosChanSt<V>, ref: bigint, block: boolean, from: Pid<QosChanReply<V>>): QosChanSt<V> {
     const c = qoschanstConsumer(st0);
     if (al_truthy(qoschanstDead(st0))) {
-      send(from, QosRItem(ref, QosRecvClosed()));
+      qosSend(from, QosRItem(ref, QosRecvClosed()));
       return st0;
     } else if (((!(c === null)) && (!(al_equal(c, from))))) {
-      send(from, QosRItem(ref, QosRecvDenied()));
+      qosSend(from, QosRItem(ref, QosRecvDenied()));
       return qosCsBump(st0, "denied", 1n);
     } else {
-      const st = (((c === null) && (!al_truthy(qoschanstClosed(st0)))) ? qosCsBind(st0, from) : st0);
-      const popped = qosCsPop(st);
-      const items = head(popped);
-      const st1 = tail(popped);
-      if ((!(items === null))) {
-        send(from, QosRItem(ref, QosGot(head(items))));
-        return st1;
-      } else if (al_truthy(qoschanstClosed(st1))) {
-        send(from, QosRItem(ref, QosRecvClosed()));
-        return st1;
+      const st = qosCsNorm((((c === null) && (!al_truthy(qoschanstClosed(st0)))) ? qosCsBind(st0, from) : st0));
+      const front = qoschanstFront(st);
+      if ((!(front === null))) {
+        if (al_truthy(qosSend(from, QosRGot(ref, head(front))))) {
+          return tail(qosCsPop(st));
+        } else {
+          return st;
+        }
+      } else if (al_truthy(qoschanstClosed(st))) {
+        qosSend(from, QosRItem(ref, QosRecvClosed()));
+        return st;
       } else if (al_truthy(block)) {
-        return qosCsWait(st1, makeQoswaiter(ref, from));
+        return qosCsWait(st, makeQoswaiter(ref, from));
       } else {
-        send(from, QosRItem(ref, QosEmpty()));
-        return st1;
+        qosSend(from, QosRItem(ref, QosEmpty()));
+        return st;
       }
     }
   }
@@ -2859,7 +3067,7 @@ export namespace acr_qos {
    * producers with QosDeadConsumer; a dead producer's parked puts are pruned.
    */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosCsDown<V>(st: QosChanSt<V>, who: Pid<QosChanReply<V>>): QosChanSt<V> {
     const c = qoschanstConsumer(st);
     if (((!(c === null)) && al_equal(c, who) && (!al_truthy(qoschanstDead(st))))) {
@@ -2882,7 +3090,7 @@ export namespace acr_qos {
    * stay receivable and the broker exits once the FIFO is empty.
    */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosCsClose<V>(st: QosChanSt<V>): QosChanSt<V> {
     qosWakeParked(qosCsParked(st), QosClosed(), qoschanstWatcher(st), 0n);
     qosWakeWaiter(qoschanstWaiter(st), QosRecvClosed());
@@ -2894,7 +3102,7 @@ export namespace acr_qos {
    * once the channel is closed and drained.
    */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosChanNext<V>(st: QosChanSt<V>): string {
     if ((al_truthy(qoschanstClosed(st)) && (qoschanstDepth(st) === 0n))) {
       return sym("closed");
@@ -2905,7 +3113,7 @@ export namespace acr_qos {
 
   /** Broker recv-match TCO loop. */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosChanLoop<V>(st: QosChanSt<V>): string {
     const __xar_msg = recv(); // recv-match
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "QosPut")) {
@@ -2919,9 +3127,9 @@ export namespace acr_qos {
       const ref = __xar_msg.ref;
       const from = __xar_msg.replyTo;
       const hit = qosUnpark(qosCsParked(st), ref, from, null);
-      send(from, QosRCancelAck(ref, head(hit)));
+      qosSend(from, QosRCancelAck(ref, head(hit)));
       if (al_truthy(head(hit))) {
-        send(qoschanstWatcher(st), QosUnwatch(from));
+        qosSend(qoschanstWatcher(st), QosUnwatch(from));
         return qosChanNext(qosCsBump(qosCsPark(st, tail(hit), null, al_wrap((qoschanstNpark(st) - 1n))), "timeouts", 1n));
       } else {
         return qosChanNext(st);
@@ -2941,7 +3149,7 @@ export namespace acr_qos {
         al_bool((!(w === null))) &&
         (al_bool((qoswaiterRef(w) === ref)) && al_equal(qoswaiterReplyTo(w), from))
       );
-      send(from, QosRCancelAck(ref, hit));
+      qosSend(from, QosRCancelAck(ref, hit));
       return qosChanNext((al_truthy(hit) ? qosCsBump(qosCsWait(st, null), "timeouts", 1n) : st));
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "QosBind")) {
@@ -2949,30 +3157,30 @@ export namespace acr_qos {
       const c = __xar_msg.consumer;
       const cur = qoschanstConsumer(st);
       if ((al_truthy(qoschanstDead(st)) || al_truthy(qoschanstClosed(st)))) {
-        send(c, QosRBind(ref, null));
+        qosSend(c, QosRBind(ref, null));
         return qosChanNext(st);
       } else if ((cur === null)) {
-        send(c, QosRBind(ref, true));
+        qosSend(c, QosRBind(ref, true));
         return qosChanNext(qosCsBind(st, c));
       } else if (al_equal(cur, c)) {
-        send(c, QosRBind(ref, true));
+        qosSend(c, QosRBind(ref, true));
         return qosChanNext(st);
       } else {
-        send(c, QosRBind(ref, null));
+        qosSend(c, QosRBind(ref, null));
         return qosChanNext(qosCsBump(st, "bind_rejected", 1n));
       }
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "QosCStats")) {
       const ref = __xar_msg.ref;
       const from = __xar_msg.replyTo;
-      send(from, QosRStats(ref, qosCsSnapshot(st)));
+      qosSend(from, QosRStats(ref, qosCsSnapshot(st)));
       return qosChanNext(st);
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "QosCClose")) {
       const ref = __xar_msg.ref;
       const from = __xar_msg.replyTo;
       const st1 = qosCsClose(st);
-      send(from, QosRAck(ref));
+      qosSend(from, QosRAck(ref));
       return qosChanNext(st1);
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "QosWatchDown")) {
@@ -3000,7 +3208,7 @@ export namespace acr_qos {
    * closed channel leaves no actor, link, or monitor behind.
    */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosWatchLoop<V>(broker: Pid<QosChanCmd<V>>, cnt: ReadonlyMap<Pid<QosChanReply<V>>, bigint>): string {
     const __xar_msg = recv(); // recv-match
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "QosWatch")) {
@@ -3030,7 +3238,7 @@ export namespace acr_qos {
           qosUnlinkAll(mapKeys(cnt));
           return sym("done");
         } else if (cnt.has(q)) {
-          send(broker, QosWatchDown(q));
+          qosSend(broker, QosWatchDown(q));
           return qosWatchLoop(broker, mapDel(cnt, q));
         } else {
           return qosWatchLoop(broker, cnt);
@@ -3042,7 +3250,7 @@ export namespace acr_qos {
 
   /** Watcher entry: trap exits and link the broker (a broker that already exited reports noproc). */
   // local
-  /** @caps !actors */
+  /** @caps (!actors !try) */
   function qosWatchStart<V>(broker: Pid<QosChanCmd<V>>): string {
     sup.trapExit(true);
     sup.link(broker);
@@ -3053,7 +3261,7 @@ export namespace acr_qos {
    * Create a bounded channel: back-pressure engages when depth reaches high (<= 0 uses
    * ALIEN_ACR_MBOX_WATERMARK under rt-qos, else 1024) and releases at low (clamped below high).
    */
-  /** @caps (!fs-ro !actors) */
+  /** @caps (!fs-ro !actors !try) */
   export function qosChanNew<V>(high: bigint, low: bigint): Pid<QosChanCmd<V>> {
     const wm = ((high > 0n) ? 0n : qosconfigMboxWatermark(qosConfig()));
     const h = ((high > 0n) ? high : ((wm > 0n) ? wm : 1024n));
@@ -3087,6 +3295,13 @@ export namespace acr_qos {
         const x = __xar_m.res;
         if ((r2 === ref)) {
           return cons(sym(":ok"), QosRSent(r2, x));
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosRGot")) {
+        const r2 = __xar_m.ref;
+        const x = __xar_m.val;
+        if ((r2 === ref)) {
+          return cons(sym(":ok"), QosRGot(r2, x));
         }
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosRCancelAck")) {
@@ -3129,18 +3344,21 @@ export namespace acr_qos {
 
   /**
    * Wait for the broker's next reply to ref until deadline-ns (< 0: no deadline), probing broker
-   * liveness after each quiet slice. Returns (pair :ok reply), (pair :timeout nil), or (pair :dead
-   * nil) once the broker is gone with nothing queued (a dead broker can admit nothing further).
+   * liveness after each quiet slice; the wait rounds the remaining time up, so a sub-millisecond rest
+   * never spins. Returns (pair :ok reply), (pair :timeout nil) only while the broker is alive, or (pair
+   * :dead nil) once it is gone with nothing queued (a dead broker can admit nothing further).
    */
   // local
   /** @caps (!io !actors) */
   function qosCwWait<V>(ch: Pid<QosChanCmd<V>>, ref: bigint, slice: bigint, deadline: bigint): [string, QosChanReply<V> | null] {
-    const left = ((deadline < 0n) ? slice : al_wrap(al_div(al_wrap((deadline - sysTimeNs())), 1000000n)));
-    const wait = ((left < 0n) ? 0n : ((left < slice) ? left : slice));
-    const __xar_msg = recvTimeout(wait); // recv-match
+    const __xar_msg = recvTimeout(qosSliceWait(slice, deadline)); // recv-match
     if (__xar_msg === null) {
       if (((deadline >= 0n) && (sysTimeNs() >= deadline))) {
-        return cons(sym(":timeout"), null);
+        if (al_truthy(qosAliveP(ch))) {
+          return cons(sym(":timeout"), null);
+        } else {
+          return qosCwDrain(ref);
+        }
       } else if (al_truthy(qosAliveP(ch))) {
         return qosCwWait(ch, ref, qosNextSlice(slice), deadline);
       } else {
@@ -3153,6 +3371,13 @@ export namespace acr_qos {
         const x = __xar_m.res;
         if ((r2 === ref)) {
           return cons(sym(":ok"), QosRSent(r2, x));
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosRGot")) {
+        const r2 = __xar_m.ref;
+        const x = __xar_m.val;
+        if ((r2 === ref)) {
+          return cons(sym(":ok"), QosRGot(r2, x));
         }
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosRCancelAck")) {
@@ -3226,6 +3451,10 @@ export namespace acr_qos {
       return QosRecvClosed();
     } else {
       const __xar_m = rep;
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosRGot")) {
+        const x = __xar_m.val;
+        return QosGot(x);
+      }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosRItem")) {
         const x = __xar_m.res;
         return x;
@@ -3236,9 +3465,9 @@ export namespace acr_qos {
 
   /**
    * Settle a canceled put: wait for the broker's cancel ack (and the decision, which the broker sends
-   * first when it already admitted or failed the put). Returns that decision, or QosTimedOut only
-   * when the broker confirmed the put was withdrawn (or died before deciding), so a timed-out value
-   * is never admitted behind the caller's back.
+   * first when it already admitted or failed the put). Returns that decision, QosTimedOut only when
+   * the broker confirmed the put was withdrawn, or QosClosed when it died before deciding, so a
+   * timed-out value is never admitted behind the caller's back.
    */
   // local
   /** @caps (!io !actors) */
@@ -3247,7 +3476,7 @@ export namespace acr_qos {
     const rep = tail(w);
     if (((!(al_eq(head(w), sym(":ok")))) || (rep === null))) {
       if ((got === null)) {
-        return QosTimedOut();
+        return QosClosed();
       } else {
         return got;
       }
@@ -3286,12 +3515,20 @@ export namespace acr_qos {
     const rep = tail(w);
     if (((!(al_eq(head(w), sym(":ok")))) || (rep === null))) {
       if ((got === null)) {
-        return QosRecvTimedOut();
+        return QosRecvClosed();
       } else {
         return got;
       }
     } else {
       const __xar_m = rep;
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosRGot")) {
+        const x = __xar_m.val;
+        if (al_truthy(acked)) {
+          return QosGot(x);
+        } else {
+          return qosRecvSettle(ch, ref, QosGot(x), null);
+        }
+      }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "QosRItem")) {
         const x = __xar_m.res;
         if (al_truthy(acked)) {

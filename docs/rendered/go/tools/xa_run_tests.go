@@ -2592,6 +2592,10 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"lib/exp/fs_safe.aln",
 		"lib/exp/path.aln",
 		"lib/exp/lsp.aln",
+		"lib/exp/prop.aln",
+		"lib/exp/prop_json.aln",
+		"lib/exp/prop_try.aln",
+		"lib/exp/regex.aln",
 	}
 	exFs := xrtListMatchingFiles(repoRoot, "examples", "", ".aln", nil)
 	benchFs := []any{
@@ -2611,6 +2615,7 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tools/scripts/sync-doc-links.aln",
 		"tools/scripts/alien-flamegraph.aln",
 		"tools/scripts/alien-lsp.aln",
+		"tools/scripts/alien-prop.aln",
 	}
 	testFs := []any{
 		"tests/tooling_harness_check.aln",
@@ -2645,6 +2650,10 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_lib_fastpaths_test.aln",
 		"tests/exp_lsp_test.aln",
 		"tests/exp_lsp_e2e_test.aln",
+		"tests/exp_prop_test.aln",
+		"tests/exp_prop_cli_test.aln",
+		"tests/exp_regex_test.aln",
+		"tests/exp_regex_redos_test.aln",
 	}
 	return append(
 		srcFs,
@@ -2883,6 +2892,22 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			wd,
 			nil,
 		),
+		xrtCmdJob(
+			"exp-prop-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"prop"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-regex-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"regex"}),
+			envS,
+			wd,
+			nil,
+		),
 		xrtCmdJob("alien-run --self-test", "", []any{"build/alien-run", "--self-test"}, envS, wd, nil),
 		xrtCmdJob(
 			"alien-air-eval --self-test",
@@ -3079,7 +3104,7 @@ func xrtDoTestBody(st any, cfg any, jobs any, leanLog any, irvLog any) any {
 	}
 }
 
-// Build and execute the five showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
+// Build and execute the six showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
 // !caps: (!io !fs !exec !actors !try)
 func xrtRunExamplesWork(st any, cfg any, work any, jobs any) any {
 	repo := alGet(cfg, "repo")
@@ -3100,6 +3125,23 @@ func xrtRunExamplesWork(st any, cfg any, work any, jobs any) any {
 			"example: macros_demo.aln",
 			"",
 			[]any{"build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"},
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"example: traits_demo.aln",
+			"",
+			[]any{
+				"build/alien",
+				"--strict-types",
+				"--caps",
+				"none",
+				"--file",
+				"examples/traits_demo.aln",
+				"--run",
+				"main",
+			},
 			envS,
 			wd,
 			nil,

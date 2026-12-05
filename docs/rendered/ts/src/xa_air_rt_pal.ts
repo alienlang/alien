@@ -538,6 +538,19 @@ export function xaAirRtPalCoreRoutines(): unknown {
     ],
     [
       sym("routine"),
+      "rt_pal_madvise",
+      [[sym("addr"), sym("i64")], [sym("sz"), sym("i64")], [sym("advice"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("impl"),
+        [sym("apple"), [sym("ret"), 0n]],
+        [sym("portable"), [sym("ret"), [sym("sys"), sym("madvise"), sym("addr"), sym("sz"), sym("advice")]]]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_pal_mmap_file_ro",
       [[sym("fd"), sym("i64")], [sym("sz"), sym("i64")]],
       sym("->"),

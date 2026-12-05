@@ -8,6 +8,7 @@
   (import exp.str :as s)
   (import exp.ml.num :as num)
   (import exp.ml.shape :as sh)
+  (import exp.ml.bin_codec :as bc)
   (import exp.ml.tensor :as ten)
   (import exp.ml.graph :as gr)
   (import exp.ml.gpu_ir :as ir)
@@ -36,6 +37,7 @@
           fusedplan-fused-launches
           fusedplan-fused-kernels
           fuse-graph
+          fuse-cpu-program
           synth-fused-adamw-kernel)
 
   ;; ---------------------------------------------------------------------------
@@ -1521,6 +1523,151 @@
       (if (not (ok-p r))
         r
         (ok (renumber-steps (cdr r) 0 nil)))))
+
+  ;; Classifies the physical footprint of a contiguous value relative to the output.
+  (def- cpu-layout ((dims (list i64)) (rows i64) (cols i64)) -> i64
+    (cond
+      ((equal dims (list rows cols)) 3)
+      ((equal dims (list rows 1)) 2)
+      ((or (equal dims (list cols)) (equal dims (list 1 cols))) 1)
+      ((or (null dims) (equal dims '(1)) (equal dims '(1 1))) 0)
+      (t -1)))
+
+  ;; Prints a bit-preserving f32 literal without decimal parsing or rounding.
+  (def- cpu-hex ((bits i64) (shift i64) (acc str)) -> str
+    (if (fx< shift 0)
+      acc
+      (cpu-hex bits (fx- shift 4)
+               (cat acc (string-ref "0123456789abcdef" (fxand (fxshr bits shift) 15))))))
+
+  ;; Preserves widened normalization literals through the native plan protocol.
+  (def- cpu-literal ((dt sym) (val f64)) -> str
+    (if (eq dt 'f32)
+      (cat "lit:" (cpu-hex (bc/f32-to-bits val) 28 "0x"))
+      (let ((bits (bc/f64-to-bits val)))
+        (cat "lit64:" (cpu-hex (cdr bits) 28 "0x") (cpu-hex (car bits) 28 "")))))
+
+  ;; Tests opcode membership without comparing compound values.
+  (def- cpu-op-member-p ((op sym) (ops (list sym))) -> bool
+    (and (not (null ops)) (or (eq op (car ops)) (cpu-op-member-p op (cdr ops)))))
+
+  ;; Returns a wire instruction for a verified dense operation, or nil for unsupported shapes or ops.
+  (def- cpu-op-insn ((nd gr/MlNode) (mode i64) (rows i64) (cols i64)
+                    (nmap vec) (regs any)) -> any
+    (let* ((op (gr/mlnode-op nd))
+           (idxs (gr/mlnode-input-idxs nd))
+           (a (if (null idxs) nil (get-or regs (car idxs) nil)))
+           (b (if (or (null idxs) (null (cdr idxs))) nil (get-or regs (cadr idxs) nil)))
+           (shape (gr/mlnode-shape nd))
+           (dt (gr/mlnode-dtype nd))
+           (m (str mode)))
+      (cond
+        ((eq op 'fill)
+         (let ((attrs (gr/mlnode-attrs nd)))
+           (if (and (null idxs) (fx= mode 0) (pairp attrs) (null (cdr attrs)) (f64p (car attrs)))
+             (cpu-literal dt (car attrs)) nil)))
+        ((null a) nil)
+        ((eq op 'cast)
+         (let* ((src (n-get nmap (car idxs)))
+                (src-dt (gr/mlnode-dtype src)))
+           (if (and (null (cdr idxs)) (equal (gr/mlnode-shape src) shape)
+                    (equal (gr/mlnode-attrs nd) (list dt)) (not (eq src-dt dt)))
+             (cat (if (eq dt 'f64) "widen:" "narrow:") (str (car a)) ":" m)
+             nil)))
+        ((eq op 'sum)
+         (if (and (null (cdr idxs)) (fx= mode 2) (fx= (cdr a) 3)
+                  (equal (gr/mlnode-attrs nd) '(1 t))
+                  (equal (gr/mlnode-shape (n-get nmap (car idxs))) (list rows cols)))
+           (cat "sum:" (str (car a)))
+           nil))
+        ((and (null (cdr idxs))
+              (or (cpu-op-member-p op '(neg abs sqrt rsqrt relu))
+                  (and (eq dt 'f32) (cpu-op-member-p op '(exp tanh sigmoid silu gelu))
+                       (or (not (fx= mode 2)) (fx< rows 16))))
+              (equal (gr/mlnode-shape (n-get nmap (car idxs))) (gr/mlnode-shape nd)))
+         (cat (str op) ":" (str (car a)) ":" m))
+        ((and b (null (cddr idxs)) (cpu-op-member-p op '(add sub mul div))
+              (equal (gr/mlnode-shape (n-get nmap (car idxs))) (gr/mlnode-shape nd))
+              (equal (gr/mlnode-shape (n-get nmap (cadr idxs))) (gr/mlnode-shape nd)))
+         (cat (str op) ":" (str (car a)) ":" (str (car b)) ":" m))
+        (t nil))))
+
+  ;; Elides a canonical zero-stride expand, leaving the physical layout on its original register.
+  (def- cpu-expand-reg ((nd gr/MlNode) (nmap vec) (regs any)) -> any
+    (let ((idxs (gr/mlnode-input-idxs nd)))
+      (if (or (null idxs) (not (null (cdr idxs))))
+        nil
+        (let* ((src (n-get nmap (car idxs)))
+               (r (sh/shape-expand (gr/mlnode-shape src) (gr/mlnode-strides src) (gr/mlnode-shape nd)))
+               (payload (cdr r)))
+          (if (and (eq (car r) 'ok) (pairp payload)
+                   (eq (gr/mlnode-dtype src) (gr/mlnode-dtype nd))
+                   (equal (cadr payload) (gr/mlnode-strides nd)))
+            (get-or regs (car idxs) nil)
+            nil)))))
+
+  ;; Assigns dense SSA registers, rejecting graphs that cannot use the bounded CPU executor.
+  (def- cpu-insns-loop ((nodes (list gr/MlNode)) (nmap vec) (rows i64) (cols i64)
+                        (regs any) (next i64) (sums i64) (acc (list str))) -> (list str)
+    (if (null nodes)
+      (reverse acc)
+      (let* ((nd (car nodes))
+             (idx (gr/mlnode-idx nd))
+             (kind (gr/mlnode-kind nd))
+             (op (gr/mlnode-op nd))
+             (shape (gr/mlnode-shape nd))
+             (dt (gr/mlnode-dtype nd))
+             (mode (cpu-layout shape rows cols)))
+        (cond
+          ((or (fx< mode 0) (not (or (eq dt 'f32) (eq dt 'f64))) (not (fx= (gr/mlnode-offset nd) 0))) nil)
+          ((and (eq kind 'op) (eq op 'expand))
+           (let ((a (cpu-expand-reg nd nmap regs)))
+             (if (null a) nil
+               (cpu-insns-loop (cdr nodes) nmap rows cols (put regs idx a) next sums acc))))
+          ((or (fx>= next 32) (and (eq op 'sum) (fx>= sums 2))
+               (not (equal (gr/mlnode-strides nd) (sh/shape-contiguous-strides shape)))) nil)
+          (t
+           (let ((insn
+                   (cond
+                     ((eq kind 'input)
+                      (if (eq dt 'f32) (cat "input:" (str (gr/mlnode-attrs nd)) ":" (str mode)) nil))
+                     ((and (eq kind 'const) (fx= mode 0))
+                      (let ((ct (gr/mlnode-const-tensor nd)))
+                        (if (and (ten/tensor-is-pure-p ct) (fx= (ten/tensor-numel ct) 1))
+                          (cpu-literal dt (car (ten/tensor-to-list ct))) nil)))
+                     ((eq kind 'op) (cpu-op-insn nd mode rows cols nmap regs))
+                     (t nil))))
+             (if (null insn) nil
+               (cpu-insns-loop (cdr nodes) nmap rows cols (put regs idx (cons next mode))
+                               (fx+ next 1) (if (eq op 'sum) (fx+ sums 1) sums) (cons insn acc)))))))))
+
+  ;; Recognizes dense f32 DAGs large enough to amortize native dispatch and tile setup.
+  ;; Fast-math and small kernels stay on the existing optimizer/Alien-S-GPU path.
+  (def fuse-cpu-program ((g gr/MlGraph)) -> (? (pair FusedPlan str))
+    (let* ((nodes (gr/mlgraph-nodes g))
+           (outs (gr/mlgraph-output-idxs g))
+           (n (length nodes)))
+      (if (or (gr/mlgraph-fast-math g) (null outs) (not (null (cdr outs)))
+              (not (fx= (car outs) (fx- n 1))) (fx> n 64))
+        nil
+        (let* ((nv (build-node-vec nodes))
+               (out (n-get nv (car outs)))
+               (dims (gr/mlnode-shape out))
+               (rank (length dims)))
+          (if (or (not (eq (gr/mlnode-kind out) 'op)) (not (eq (gr/mlnode-dtype out) 'f32))
+                  (eq (gr/mlnode-op out) 'expand)
+                  (fx< rank 1) (fx> rank 2))
+            nil
+            (let* ((rows (if (fx= rank 2) (car dims) 1))
+                   (cols (if (fx= rank 2) (cadr dims) (car dims)))
+                   (code (if (and (fx> rows 0) (fx> cols 0) (fx>= (sh/shape-numel dims) 1024)
+                                  (or (fx= rows 1) (fx= (fxmod cols 16) 0)))
+                           (cpu-insns-loop nodes nv rows cols (map) 0 0 nil)
+                           nil)))
+              (if (null code) nil
+                (let* ((st (make-fusedstep 0 'cpu-fused nil nil nil nil nil outs nil nil nil))
+                       (plan (make-fusedplan g (list st) (gr/graph-op-count g) 1 nil)))
+                  (cons plan (cat "CPU_FUSED " (str rows) " " (str cols) " " (string-join code " ")))))))))))
 
   ;; Optimizes an MlGraph, fuses RMSNorm/Softmax/pointwise patterns into verified Alien-S-GPU kernels.
   (def fuse-graph ((g gr/MlGraph)) -> (pair sym any)

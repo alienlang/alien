@@ -14,7 +14,7 @@
   (import exp.ml.cpu_emit :as cpu)
   (import exp.ml.ptx_emit :as ptx)
   (export RtSession rtsession-p rtsession-backend rtsession-dir
-          rtsession-shm-handle rtsession-shm-cap
+          rtsession-shm-handle rtsession-shm-cap rtsession-has-cpu-fused
           rt-build-daemon rt-start rt-start-device rt-stop rt-raw-rpc
           rt-enable-fast-ipc! rt-fast-raw-rpc!
           rt-ping rt-info rt-session-arch rt-session-has-cublas rt-session-has-cublas-gemm-ex
@@ -57,6 +57,7 @@
     (arch sym)
     (has-cublas bool)
     (has-cublas-gemm-ex bool)
+    (has-cpu-fused bool)
     (shm-handle i64)
     (shm-cap i64))
 
@@ -224,6 +225,31 @@
           (parse-kv-loop (cdr toks)
                          (put m (sub tok 0 eq-pos) (sub tok (fx+ eq-pos 1) (len tok))))
           (parse-kv-loop (cdr toks) m)))))
+
+  ;; V1 INFO ends with two path fields. Do not treat tokens inside those paths as capabilities.
+  (def- parse-info ((payload str) (session-dir str)) -> (map str str)
+    (let* ((n (len payload))
+           (session-tag " session_dir=")
+           (cache-tag " cache_dir=")
+           (session-pos (string-find payload session-tag 0))
+           (session-start (fx+ session-pos (len session-tag)))
+           (session-end (fx+ session-start (len session-dir)))
+           (known-session (and (fx>= session-pos 0)
+                               (string-eq-at payload session-start session-dir)
+                               (or (fx= session-end n) (string-eq-at payload session-end cache-tag))))
+           (cache-pos (if known-session
+                        (if (fx< session-end n) session-end -1)
+                        (string-find payload cache-tag 0)))
+           (cache-bound (if (fx>= cache-pos 0) cache-pos n))
+           (has-session (and (fx>= session-pos 0) (fx< session-pos cache-bound)))
+           (head-end (if has-session session-pos cache-bound))
+           (m (parse-kv-loop (s/split-ws (sub payload 0 head-end)) (map)))
+           (with-session (if has-session
+                           (put m "session_dir" (sub payload session-start cache-bound))
+                           m)))
+      (if (fx>= cache-pos 0)
+        (put with-session "cache_dir" (sub payload (fx+ cache-pos (len cache-tag)) n))
+        with-session)))
 
   ;; Converts a bool flag to "1" or "0" for the V1 wire protocol.
   (def- bool-flag ((b bool)) -> str
@@ -523,22 +549,22 @@
           'sm_90
           'sm_80))))
 
-  ;; Queries immutable CUDA INFO fields once during rt-start over the connected AF_UNIX fd.
-  (def- probe-cuda-session-caps ((fd i64)) -> (list any) (!net !try)
+  ;; Takes one startup INFO snapshot so later capability checks never issue RPCs.
+  (def- probe-session-caps ((fd i64) (session-dir str)) -> (list any) (!net !try)
     (let ((wr (xa-try (lambda () (unix-write-bounded fd "V1 1 INFO\n" 30000)))))
       (if (or (not (eq (at wr 0) 'ok)) (null (at wr 1)))
-        (list 'sm_80 nil nil)
+        (list 'sm_80 nil nil nil)
         (let ((rd (xa-try (lambda () (unix-read-line-bounded fd 8388608 30000)))))
           (if (or (not (eq (at rd 0) 'ok)) (null (at rd 1)))
-            (list 'sm_80 nil nil)
+            (list 'sm_80 nil nil nil)
             (let ((resp (s/rstrip-nl (at rd 1))))
               (if (not (s/starts-with resp "OK 1 "))
-                (list 'sm_80 nil nil)
-                (let* ((payload (sub resp 5 (len resp)))
-                       (kv (parse-kv-loop (s/split-ws payload) (map))))
+                (list 'sm_80 nil nil nil)
+                (let ((kv (parse-info (sub resp 5 (len resp)) session-dir)))
                   (list (parse-sm-arch (map-get-or kv "sm_arch" "sm_80"))
                         (equal (map-get-or kv "cublas" "0") "1")
-                        (equal (map-get-or kv "cublas_gemm_ex" "0") "1"))))))))))
+                        (equal (map-get-or kv "cublas_gemm_ex" "0") "1")
+                        (equal (map-get-or kv "cpu_fused" "0") "1"))))))))))
 
   ;; Negotiates SHM_INIT + shm-ring-attach + SHM_ENTER over AF_UNIX, returning (handle . cap) or (0 . 0).
   (def- try-enable-shm ((fd i64)) -> (pair i64 i64) (!net !try)
@@ -607,15 +633,14 @@
                       (cons 'err (cat "rt-start: unix-connect failed on " sock-path ": "
                                       (if (eq (at conn 0) 'ok) "nil" (str (at conn 1))))))
                     (let* ((fd (at conn 1))
-                           (caps (if (equal actual-be "cuda")
-                                   (probe-cuda-session-caps fd)
-                                   (list 'sm_80 nil nil)))
+                           (caps (probe-session-caps fd sess-dir))
                            (shm-env (sh/getenv "ALIEN_ML_SHM"))
                            (shm-info (if (equal shm-env "0")
                                        (cons 0 0)
                                        (try-enable-shm fd))))
                       (cons 'ok (make-rtsession ph fd actual-be sess-dir
                                                 (nth 0 caps) (nth 1 caps) (nth 2 caps)
+                                                (nth 3 caps)
                                                 (car shm-info) (cdr shm-info)))))))))))))
 
   ;; Spawns alien-ml-rt for backend and explicit CUDA device-id, returning (ok . RtSession).
@@ -681,28 +706,29 @@
       (cons 'err "rt-fast-raw-rpc!: expected one clean V1 line")
       (rt-raw-rpc sess line)))
 
-  ;; Sends a pre-validated V1 framed command (caller guarantees no NUL/LF/CR) and returns payload.
-  (def- rt-rpc-checked ((sess RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
-    (let* ((req-id (next-req-id))
-           (id-str (str req-id))
-           (line (cat "V1 " id-str " " cmd))
-           (rr (rt-raw-rpc sess line)))
+  ;; Exchanges a pre-framed clean line and extracts only the payload after matching its ID.
+  (def- rt-rpc-framed ((sess RtSession) (id-str str) (line str)) -> (pair sym any) (!net !try)
+    (let ((rr (rt-raw-rpc sess line)))
       (if (eq (car rr) 'err)
         rr
         (let ((resp (cdr rr)))
           (cond
             ((s/starts-with resp "OK ")
-             (let* ((rest (sub resp 3 (len resp)))
-                    (sp (s/index-of rest " "))
-                    (resp-id (if (fx< sp 0) rest (sub rest 0 sp)))
-                    (payload (if (fx< sp 0) "" (sub rest (fx+ sp 1) (len rest)))))
-               (if (not (equal resp-id id-str))
-                 (cons 'err (cat "rt-rpc: req-id mismatch: expected " id-str " got " resp-id))
-                 (cons 'ok payload))))
-            ((s/starts-with resp "ERR ")
-             (cons 'err resp))
-            (t
-             (cons 'err (cat "rt-rpc: unexpected response: " resp))))))))
+             (let* ((end (fx+ 3 (len id-str)))
+                    (n (len resp)))
+               (cond
+                 ((or (not (string-eq-at resp 3 id-str))
+                      (and (fx< end n) (not (fx= (byte resp end) 32))))
+                  (cons 'err (cat "rt-rpc: req-id mismatch: expected " id-str ", got " resp)))
+                 ((fx= end n) (cons 'ok ""))
+                 (t (cons 'ok (sub resp (fx+ end 1) n))))))
+            ((s/starts-with resp "ERR ") (cons 'err resp))
+            (t (cons 'err (cat "rt-rpc: unexpected response: " resp))))))))
+
+  ;; Adds the V1 framing to a command already validated by its caller.
+  (def- rt-rpc-checked ((sess RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let ((id-str (str (next-req-id))))
+      (rt-rpc-framed sess id-str (cat "V1 " id-str " " cmd))))
 
   ;; Sends a V1 framed command, validates the response prefix and req-id, and returns payload.
   (def- rt-rpc ((sess RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
@@ -746,7 +772,7 @@
     (let ((r (rt-rpc sess "INFO")))
       (if (eq (car r) 'err)
         r
-        (cons 'ok (parse-kv-loop (s/split-ws (cdr r)) (map))))))
+        (cons 'ok (parse-info (cdr r) (rtsession-dir sess))))))
 
   ;; Returns the cached PTX target arch ('sm_90 for sm_90+ / major >= 9, else 'sm_80) with zero RPCs.
   (def rt-session-arch ((sess RtSession)) -> sym
@@ -1299,12 +1325,43 @@
                        (all-toks (append head-toks arg-toks)))
                   (rt-rpc-i64 sess (string-join all-toks " ") "rt-kernel-launch")))))))))
 
-  ;; Counts op-lines and checks if any line contains ';' using native string-find.
-  (def- count-ops-semi ((ops (list str)) (n i64) (has-semi bool)) -> (pair i64 bool)
+  ;; Classifies an op line in one pass: -1 for framing bytes, 1 for semicolon, 0 otherwise.
+  (def- scan-op-line ((line str) (i i64) (n i64) (semi i64)) -> i64
+    (if (fx>= i n)
+      semi
+      (let ((b (byte line i)))
+        (cond
+          ((or (fx= b 0) (fx= b 10) (fx= b 13)) -1)
+          (t (scan-op-line line (fx+ i 1) n (if (fx= b 59) 1 semi)))))))
+
+  ;; Counts ops and their separator-inclusive byte size without constructing a temporary command.
+  (def- scan-op-lines ((ops (list str)) (n i64) (bytes i64) (semi i64)) -> (? (pair i64 (pair i64 i64)))
     (if (null ops)
-      (cons n has-semi)
-      (let ((s (or has-semi (fx>= (string-find (car ops) ";" 0) 0))))
-        (count-ops-semi (cdr ops) (fx+ n 1) s))))
+      (cons n (cons bytes semi))
+      (let* ((line (car ops))
+             (size (len line))
+             (flag (scan-op-line line 0 size semi)))
+        (if (fx< flag 0)
+          nil
+          (scan-op-lines (cdr ops) (fx+ n 1) (fx+ bytes (fx+ size 1)) flag)))))
+
+  ;; Frames inline commands by joining directly into a wire line rather than copying a joined body.
+  (def- rt-inline-rpc ((sess RtSession) (verb str) (first-line str) (rest-lines (list str))) -> (pair sym any) (!io !net !try)
+    (let* ((id-str (str (next-req-id)))
+           (prefix (cat "V1 " id-str " " verb " " first-line))
+           (wire (string-join (cons prefix rest-lines) ";")))
+      (rt-rpc-framed sess id-str wire)))
+
+  ;; Runs a blob-backed command and acknowledges the temporary file on rejected requests.
+  (def- rt-op-blob-rpc ((sess RtSession) (verb str) (lines (list str))) -> (pair sym any) (!io !fs !net !try)
+    (let ((rb (alloc-and-write-blob sess (cat (string-join lines "\n") "\n"))))
+      (if (eq (car rb) 'err)
+        rb
+        (let* ((blob-id (cdr rb))
+               (rr (rt-rpc-checked sess (cat verb " " blob-id))))
+          (if (eq (car rr) 'err)
+            (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id)))) rr)
+            rr)))))
 
   ;; Parses the space-separated handle list returned by BATCH_RUN or BATCH_INLINE.
   (def- parse-batch-handles ((rr (pair sym any))) -> (pair sym any)
@@ -1320,49 +1377,22 @@
                      (donate-hs (list i64))
                      (out-regs (list i64))
                      (op-lines (list str))) -> (pair sym any) (!io !fs !net !try)
-    (let* ((cs (count-ops-semi op-lines 0 nil))
-           (nops (car cs))
-           (has-semi (cdr cs))
-           (l1 (format-prefixed-ints "DONATE" donate-hs))
-           (l2 (format-prefixed-ints "OUTPUTS" out-regs))
-           (l3 (cat "NOPS " (str nops)))
-           (all-lines (cons l1 (cons l2 (cons l3 op-lines)))))
-      (if (not has-semi)
-        (let* ((joined (string-join all-lines ";"))
-               (shm-h (rtsession-shm-handle sess))
-               (max-inline (if (fx> shm-h 0)
+    (let ((scan (scan-op-lines op-lines 0 0 0)))
+      (if (null scan)
+        (cons 'err "rt-batch-run: invalid control character in op line")
+        (let* ((l1 (format-prefixed-ints "DONATE" donate-hs))
+               (l2 (format-prefixed-ints "OUTPUTS" out-regs))
+               (l3 (cat "NOPS " (str (car scan))))
+               (rest (cons l2 (cons l3 op-lines)))
+               (size (fx+ (cadr scan) (fx+ (len l1) (fx+ (len l2) (fx+ (len l3) 2)))))
+               (max-inline (if (fx> (rtsession-shm-handle sess) 0)
                              (let ((avail (fx- (rtsession-shm-cap sess) 256)))
                                (if (fx< avail 8388608) avail 8388608))
                              8388608)))
-          (cond
-            ((has-ctl-char-p joined)
-             (cons 'err "rt-batch-run: invalid control character in op line"))
-            ((and (fx> max-inline 0) (fx<= (len joined) max-inline))
-             (parse-batch-handles (rt-rpc-checked sess (cat "BATCH_INLINE " joined))))
-            (t
-             (let* ((body (cat (string-join all-lines "\n") "\n"))
-                    (rb (alloc-and-write-blob sess body)))
-               (if (eq (car rb) 'err)
-                 rb
-                 (let* ((blob-id (cdr rb))
-                        (rr (rt-rpc-checked sess (cat "BATCH_RUN " blob-id))))
-                   (if (eq (car rr) 'err)
-                     (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
-                       rr)
-                     (parse-batch-handles rr))))))))
-        (let ((bad (has-ctl-char-p (string-join op-lines " "))))
-          (if bad
-            (cons 'err "rt-batch-run: invalid control character in op line")
-            (let* ((body (cat (string-join all-lines "\n") "\n"))
-                   (rb (alloc-and-write-blob sess body)))
-              (if (eq (car rb) 'err)
-                rb
-                (let* ((blob-id (cdr rb))
-                       (rr (rt-rpc-checked sess (cat "BATCH_RUN " blob-id))))
-                  (if (eq (car rr) 'err)
-                    (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
-                      rr)
-                    (parse-batch-handles rr))))))))))
+          (parse-batch-handles
+            (if (and (fx= (cddr scan) 0) (fx<= size max-inline))
+              (rt-inline-rpc sess "BATCH_INLINE" l1 rest)
+              (rt-op-blob-rpc sess "BATCH_RUN" (cons l1 rest))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Built-in compute op wrappers (12 ops)
@@ -1643,57 +1673,31 @@
                        (n-inputs i64)
                        (out-regs (list i64))
                        (op-lines (list str))) -> (pair sym any) (!io !fs !net !try)
-    (let* ((cs (count-ops-semi op-lines 0 nil))
-           (nops (car cs))
-           (has-semi (cdr cs))
-           (l1 (cat "INPUTS " (str n-inputs)))
-           (l2 (format-prefixed-ints "OUTPUTS" out-regs))
-           (l3 (cat "NOPS " (str nops)))
-           (all-lines (cons l1 (cons l2 (cons l3 op-lines)))))
-      (cond
-        ((not has-semi)
-         (let ((joined (string-join all-lines ";")))
-           (cond
-             ((has-ctl-char-p joined)
-              (cons 'err "rt-plan-create: invalid control character in op line"))
-             ((fx<= (len joined) 2097152)
-              (let ((rr (rt-rpc-checked sess (cat "PLAN_CREATE_INLINE " joined))))
-                (if (eq (car rr) 'err) rr (parse-i64-res (cdr rr) "rt-plan-create"))))
-             (t
-              (let* ((body (cat (string-join all-lines "\n") "\n"))
-                     (rb (alloc-and-write-blob sess body)))
-                (if (eq (car rb) 'err)
-                  rb
-                  (let* ((blob-id (cdr rb))
-                         (rr (rt-rpc-checked sess (cat "PLAN_CREATE " blob-id))))
-                    (if (eq (car rr) 'err)
-                      (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id)))) rr)
-                      (parse-i64-res (cdr rr) "rt-plan-create")))))))))
-        ((has-ctl-char-p (string-join op-lines " "))
-         (cons 'err "rt-plan-create: invalid control character in op line"))
-        (t
-         (let* ((body (cat (string-join all-lines "\n") "\n"))
-                (rb (alloc-and-write-blob sess body)))
-           (if (eq (car rb) 'err)
-             rb
-             (let* ((blob-id (cdr rb))
-                    (rr (rt-rpc-checked sess (cat "PLAN_CREATE " blob-id))))
-               (if (eq (car rr) 'err)
-                 (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id)))) rr)
-                 (parse-i64-res (cdr rr) "rt-plan-create")))))))))
+    (let ((scan (scan-op-lines op-lines 0 0 0)))
+      (if (null scan)
+        (cons 'err "rt-plan-create: invalid control character in op line")
+        (let* ((l1 (cat "INPUTS " (str n-inputs)))
+               (l2 (format-prefixed-ints "OUTPUTS" out-regs))
+               (l3 (cat "NOPS " (str (car scan))))
+               (rest (cons l2 (cons l3 op-lines)))
+               (size (fx+ (cadr scan) (fx+ (len l1) (fx+ (len l2) (fx+ (len l3) 2)))))
+               (rr (if (and (fx= (cddr scan) 0) (fx<= size 2097152))
+                     (rt-inline-rpc sess "PLAN_CREATE_INLINE" l1 rest)
+                     (rt-op-blob-rpc sess "PLAN_CREATE" (cons l1 rest)))))
+          (if (eq (car rr) 'err) rr (parse-i64-res (cdr rr) "rt-plan-create"))))))
 
   ;; Executes a precompiled daemon plan in a single compact RPC and returns (ok . (list handle)).
   (def rt-plan-run ((sess RtSession)
                     (plan-id i64)
                     (in-hs (list i64))
                     (donate-hs (list i64))) -> (pair sym any) (!io !net !try)
-    (let* ((ni (length in-hs))
-           (nd (length donate-hs))
-           (cmd (cat "PLAN_RUN " (str plan-id) " " (str ni)
-                     (if (fx> ni 0) (cat " " (join-ints in-hs " ")) "")
-                     " " (str nd)
-                     (if (fx> nd 0) (cat " " (join-ints donate-hs " ")) ""))))
-      (parse-batch-handles (rt-rpc-checked sess cmd))))
+    (let* ((id-str (str (next-req-id)))
+           (ins (format-prefixed-ints-loop in-hs 0 nil))
+           (ds (format-prefixed-ints-loop donate-hs 0 nil))
+           (tail (cons (str (car ds)) (cdr ds)))
+           (tokens (cons "V1" (cons id-str (cons "PLAN_RUN"
+                     (cons (str plan-id) (cons (str (car ins)) (append (cdr ins) tail))))))))
+      (parse-batch-handles (rt-rpc-framed sess id-str (string-join tokens " ")))))
 
   ;; Releases a daemon-side compiled plan.
   (def rt-plan-free ((sess RtSession) (plan-id i64)) -> (pair sym any) (!io !net !try)

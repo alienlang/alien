@@ -279,7 +279,60 @@
   (assert-equal "realpath-m root" (cons t "/") (fs/realpath-m "/"))
   (assert-equal "realpath-m root dotdot" (cons t "/") (fs/realpath-m "/.."))
   (assert-fail-msg "walk of a file fails" (fs/walk-files-safe "f1.txt" ws) "not a directory")
-  (assert-false "walk of escaping dir fails" (car (fs/walk-files-safe "link_outside_dir" ws))))
+  (assert-false "walk of escaping dir fails" (car (fs/walk-files-safe "link_outside_dir" ws)))
+  ;; R12: NAME_MAX (>255 byte component) fails closed instead of treating ENAMETOOLONG as missing, while 255 bytes works
+  (let ((seg255 (s/repeat "a" 255))
+        (seg256 (s/repeat "a" 256)))
+    (assert-equal "NAME_MAX 255-byte component accepted by realpath-m"
+                  (cons t (cat ws "/" seg255))
+                  (fs/realpath-m (cat ws "/" seg255)))
+    (assert-equal "NAME_MAX 255-byte component accepted by resolve-canonical"
+                  (cons t (cat ws "/" seg255))
+                  (fs/resolve-canonical ws seg255))
+    (assert-fail-msg "NAME_MAX 256-byte component fails closed in realpath-m"
+                     (fs/realpath-m (cat ws "/" seg256))
+                     "NAME_MAX")
+    (assert-fail-msg "NAME_MAX 256-byte component fails closed in resolve-canonical"
+                     (fs/resolve-canonical ws seg256)
+                     "NAME_MAX")
+    (assert-fail-msg "NAME_MAX 256-byte component before .. fails closed"
+                     (fs/resolve-canonical ws (cat seg256 "/../f1.txt"))
+                     "NAME_MAX")
+    (assert-fail-msg "NAME_MAX 256-byte component after missing dir fails closed"
+                     (fs/realpath-m (cat ws "/missing_dir/" seg256))
+                     "NAME_MAX")
+    (assert-fail-msg "NAME_MAX 256-byte component in workspace fails closed"
+                     (fs/resolve-canonical (cat ws "/" seg256) "f1.txt")
+                     "NAME_MAX"))
+  ;; R12 rev-M3: PATH_MAX (>= 4096 bytes) fails closed even after hitting a missing component
+  (let* ((seg250 (s/repeat "a" 250))
+         (tail17 (cat "definitely-missing/" (string-join (rep-list seg250 17 nil) "/")))
+         (back18 (string-join (rep-list ".." 18 nil) "/"))
+         (base-miss (cat ws "/m"))
+         (rem-4095 (fx- 4095 (len base-miss)))
+         ;; Build exact 4095-byte (valid) and 4096-byte (too long) paths under ws/m using <= 202-byte segments
+         (n-chunks (fx/ (fx- rem-4095 2) 201))
+         (chunk200 (s/repeat "b" 200))
+         (mid-segs (string-join (rep-list chunk200 n-chunks nil) "/"))
+         (used-len (fx+ (len base-miss) (fx+ 1 (len mid-segs))))
+         (last-len (fx- 4095 (fx+ used-len 1)))
+         (p4095 (cat "m/" mid-segs "/" (s/repeat "c" last-len)))
+         (p4096 (cat "m/" mid-segs "/" (s/repeat "c" (fx+ last-len 1)))))
+    (assert-fail-msg "PATH_MAX 17x250 after missing component fails in resolve-canonical"
+                     (fs/resolve-canonical ws tail17)
+                     "PATH_MAX")
+    (assert-fail-msg "PATH_MAX 17x250 after missing component fails in realpath-m"
+                     (fs/realpath-m (cat ws "/" tail17))
+                     "PATH_MAX")
+    (assert-fail-msg "PATH_MAX 17x250 followed by .. fails closed"
+                     (fs/resolve-canonical ws (cat tail17 "/" back18 "/ok"))
+                     "PATH_MAX")
+    (assert-equal "PATH_MAX exact 4095-byte missing path succeeds"
+                  (cons t (cat ws "/" p4095))
+                  (fs/resolve-canonical ws p4095))
+    (assert-fail-msg "PATH_MAX exact 4096-byte missing path fails closed"
+                     (fs/resolve-canonical ws p4096)
+                     "PATH_MAX")))
 
 ;; Builds a chain of n relative symlinks dir/<pfx><i> -> <pfx><i+1> ending at the regular file dir/<pfx><n>.
 (def- setup-chain ((dir str) (pfx str) (i i64) (n i64)) (!io !fs-ro !fs-rw !exec !try !dyn)

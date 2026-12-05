@@ -3,7 +3,7 @@
 
 #include "rt_common.h"
 
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
@@ -19,7 +19,7 @@
  *                               in row-major (r, c) order.
  *
  * Computes pairwise dots directly without materializing [B, T+1, T+1].
- * Uses non-contracted ascending-K mul+add so AVX-512F, scalar, and the pure
+ * Uses non-contracted ascending-K mul+add so both SIMD paths, scalar, and the pure
  * evaluator agree bit for bit. The general BMM reference can use AVX-512 FMA
  * and round differently while computing the same interaction.
  * ------------------------------------------------------------------------- */
@@ -80,6 +80,136 @@ static inline int rt_interact_choose_threads(RtState *st, int64_t B, int64_t out
     return nt;
 }
 
+#if defined(__AVX512F__) || defined(__AVX2__)
+#if defined(__AVX512F__)
+typedef __m512 RtInteractVec;
+#define RT_INTERACT_LANES 16
+#define rt_interact_load _mm512_loadu_ps
+#define rt_interact_store _mm512_storeu_ps
+#define rt_interact_broadcast _mm512_set1_ps
+#define rt_interact_add _mm512_add_ps
+#define rt_interact_mul _mm512_mul_ps
+#else
+typedef __m256 RtInteractVec;
+#define RT_INTERACT_LANES 8
+#define rt_interact_load _mm256_loadu_ps
+#define rt_interact_store _mm256_storeu_ps
+#define rt_interact_broadcast _mm256_set1_ps
+#define rt_interact_add _mm256_add_ps
+#define rt_interact_mul _mm256_mul_ps
+#endif
+#define RT_INTERACT_K_TILE 128
+
+/* Pack consecutive columns so each SIMD lane owns one complete dot product. */
+static inline void rt_interact_pack(float *vt, const float *src, int64_t D,
+                                    int64_t kb, int64_t cb) {
+    const int W = RT_INTERACT_LANES;
+    if (cb < W) memset(vt, 0, (size_t)kb * W * sizeof(float));
+    int64_t j = 0;
+    for (; j + 4 <= cb; j += 4) {
+        const float *rows = src + j * D;
+        int64_t k = 0;
+        for (; k + 4 <= kb; k += 4) {
+            __m128 a = _mm_loadu_ps(rows + k), b = _mm_loadu_ps(rows + D + k);
+            __m128 c = _mm_loadu_ps(rows + 2 * D + k), d = _mm_loadu_ps(rows + 3 * D + k);
+            _MM_TRANSPOSE4_PS(a, b, c, d);
+            _mm_store_ps(vt + j + k * W, a);
+            _mm_store_ps(vt + j + (k + 1) * W, b);
+            _mm_store_ps(vt + j + (k + 2) * W, c);
+            _mm_store_ps(vt + j + (k + 3) * W, d);
+        }
+        for (; k < kb; ++k)
+            for (int u = 0; u < 4; ++u) vt[k * W + j + u] = rows[u * D + k];
+    }
+    for (; j < cb; ++j)
+        for (int64_t k = 0; k < kb; ++k) vt[k * W + j] = src[j * D + k];
+}
+
+/* A diagonal row may start partway into the vector. Its valid dots are
+ * contiguous in the output; never read or write the neighboring row's dots.
+ * The caller guarantees p - lo stays in this batch's pair-output buffer. */
+static inline RtInteractVec rt_interact_load_partial(const float *p, int lo, int hi) {
+    if (lo == 0 && hi == RT_INTERACT_LANES) return rt_interact_load(p);
+#if defined(__AVX512F__)
+    return _mm512_maskz_loadu_ps((__mmask16)((1u << hi) - (1u << lo)), p - lo);
+#else
+    float lanes[RT_INTERACT_LANES] = {0};
+    memcpy(lanes + lo, p, (size_t)(hi - lo) * sizeof(float));
+    return rt_interact_load(lanes);
+#endif
+}
+
+static inline void rt_interact_store_partial(float *p, int lo, int hi, RtInteractVec v) {
+    if (lo == 0 && hi == RT_INTERACT_LANES) {
+        rt_interact_store(p, v);
+        return;
+    }
+#if defined(__AVX512F__)
+    _mm512_mask_storeu_ps(p - lo, (__mmask16)((1u << hi) - (1u << lo)), v);
+#else
+    float lanes[RT_INTERACT_LANES];
+    rt_interact_store(lanes, v);
+    memcpy(p, lanes + lo, (size_t)(hi - lo) * sizeof(float));
+#endif
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize ("fp-contract=off")
+#endif
+static inline void rt_interact_dot_tile(const float *vt, const float *db, const float *sb,
+                                        float *out, int64_t T, int64_t D, int64_t c0,
+                                        int64_t k0, int64_t kb, int cb) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+    int64_t r_end = c0 + cb - 1, pair = 0;
+    for (int64_t r = 0; r < r_end; r += 4) {
+        const float *row[4];
+        float *dst[4];
+        int lo[4];
+        RtInteractVec acc[4];
+        int nr = (r_end - r < 4) ? (int)(r_end - r) : 4;
+        for (int u = 0; u < nr; ++u) {
+            int64_t ru = r + u;
+            lo[u] = (ru + 1 > c0) ? (int)(ru + 1 - c0) : 0;
+            row[u] = (ru ? sb + (ru - 1) * D : db) + k0;
+            /* pair is zero only for ru=0, when c0>=1 and lo=0. Otherwise
+             * pair>=T and ru<=T-1, so the shifted base index is nonnegative. */
+            dst[u] = out + pair + (c0 + lo[u] - ru - 1);
+            acc[u] = k0 ? rt_interact_load_partial(dst[u], lo[u], cb) : rt_interact_broadcast(0);
+            pair += T - ru;
+        }
+        for (int u = nr; u < 4; ++u) {
+            row[u] = row[0];
+            acc[u] = rt_interact_broadcast(0);
+        }
+        /* Four independent chains hide add latency and share the column load.
+         * No horizontal reduction or FMA: each dot still adds in K order. */
+        for (int64_t k = 0; k < kb; ++k) {
+            RtInteractVec col = rt_interact_load(vt + k * RT_INTERACT_LANES);
+            acc[0] = rt_interact_add(acc[0], rt_interact_mul(rt_interact_broadcast(row[0][k]), col));
+            acc[1] = rt_interact_add(acc[1], rt_interact_mul(rt_interact_broadcast(row[1][k]), col));
+            acc[2] = rt_interact_add(acc[2], rt_interact_mul(rt_interact_broadcast(row[2][k]), col));
+            acc[3] = rt_interact_add(acc[3], rt_interact_mul(rt_interact_broadcast(row[3][k]), col));
+        }
+        for (int u = 0; u < nr; ++u) rt_interact_store_partial(dst[u], lo[u], cb, acc[u]);
+    }
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
+#undef rt_interact_load
+#undef rt_interact_store
+#undef rt_interact_broadcast
+#undef rt_interact_add
+#undef rt_interact_mul
+#endif
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize ("fp-contract=off")
+#endif
 static void rt_interact_dot_fwd_worker(void *vctx, int tid, int nthreads) {
 #if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
@@ -87,105 +217,58 @@ static void rt_interact_dot_fwd_worker(void *vctx, int tid, int nthreads) {
     const RtInteractFwdCtx *c = (const RtInteractFwdCtx *)vctx;
     int64_t B = c->B, T = c->T, D = c->D, P = c->P, out_dim = c->out_dim;
     int64_t M = T + 1;
+    if (!B || !out_dim) return;
     int64_t chunk = (B + nthreads - 1) / nthreads;
     int64_t b_start = (int64_t)tid * chunk;
     int64_t b_end = b_start + chunk;
     if (b_end > B) b_end = B;
-    if (b_start >= b_end) return;
 
-#if defined(__AVX512F__)
-    /* Fixed 16 KiB + padding L1-resident transposed column tile vt[kb][64]. */
-    _Alignas(64) float vt[64 * 64 + 16];
-    memset(vt, 0, sizeof(vt));
+#if defined(__AVX512F__) || defined(__AVX2__)
+    _Alignas(64) float vt[RT_INTERACT_K_TILE * RT_INTERACT_LANES];
 #endif
-
     for (int64_t b = b_start; b < b_end; ++b) {
-        const float *db = c->dense + b * D;
-        const float *sb = c->sparse + b * T * D;
         float *ob = c->out + b * out_dim;
-
-        if (D > 0) {
-            memcpy(ob, db, (size_t)D * sizeof(float));
-        }
-        if (P == 0) continue;
         if (D == 0) {
             memset(ob, 0, (size_t)P * sizeof(float));
             continue;
         }
+        const float *db = c->dense + b * D;
+        memcpy(ob, db, (size_t)D * sizeof(float));
+        if (P == 0) continue;
+        const float *sb = c->sparse + b * T * D;
 
-#if defined(__AVX512F__)
-        for (int64_t c0 = 1; c0 < M; c0 += 64) {
-            int64_t cb = (M - c0 < 64) ? (M - c0) : 64;
-            int64_t r_end = c0 + cb - 1;
-            int64_t cb_pad = (cb + 15) & ~(int64_t)15;
-            for (int64_t k0 = 0; k0 < D; k0 += 64) {
-                int64_t kb = (D - k0 < 64) ? (D - k0) : 64;
-                /* Pack sparse[b, c0-1 .. c0+cb-2, k0 .. k0+kb-1] transposed into vt[kk][cc]. */
-                for (int64_t cc = 0; cc < cb; ++cc) {
-                    const float *src = sb + (c0 - 1 + cc) * D + k0;
-                    for (int64_t kk = 0; kk < kb; ++kk) {
-                        vt[kk * 64 + cc] = src[kk];
-                    }
-                }
-                if (cb_pad > cb) {
-                    for (int64_t kk = 0; kk < kb; ++kk) {
-                        for (int64_t cc = cb; cc < cb_pad; ++cc) {
-                            vt[kk * 64 + cc] = 0.0f;
-                        }
-                    }
-                }
-
-                for (int64_t r = 0; r < r_end; ++r) {
-                    const float *vr = ((r == 0) ? db : (sb + (r - 1) * D)) + k0;
-                    int64_t c_lo = (r + 1 > c0) ? (r + 1) : c0;
-                    int64_t c_hi = c0 + cb;
-                    int64_t pair_base = r * M - ((r * (r + 1)) >> 1) + (c_lo - r - 1);
-                    float *op = ob + D + pair_base;
-                    int64_t cc_start = c_lo - c0;
-                    int64_t cnt = c_hi - c_lo;
-
-                    int64_t j = 0;
-                    for (; j + 16 <= cnt; j += 16) {
-                        __m512 acc = (k0 == 0) ? _mm512_setzero_ps() : _mm512_loadu_ps(op + j);
-                        const float *vt_col = vt + (cc_start + j);
-                        for (int64_t kk = 0; kk < kb; ++kk) {
-                            __m512 v_r = _mm512_set1_ps(vr[kk]);
-                            __m512 v_c = _mm512_loadu_ps(vt_col + kk * 64);
-                            acc = _mm512_add_ps(acc, _mm512_mul_ps(v_r, v_c));
-                        }
-                        _mm512_storeu_ps(op + j, acc);
-                    }
-                    if (j < cnt) {
-                        int64_t rem = cnt - j;
-                        __mmask16 mask = (__mmask16)((1u << (unsigned)rem) - 1u);
-                        __m512 acc = (k0 == 0) ? _mm512_setzero_ps() : _mm512_maskz_loadu_ps(mask, op + j);
-                        const float *vt_col = vt + (cc_start + j);
-                        for (int64_t kk = 0; kk < kb; ++kk) {
-                            __m512 v_r = _mm512_set1_ps(vr[kk]);
-                            __m512 v_c = _mm512_maskz_loadu_ps(mask, vt_col + kk * 64);
-                            acc = _mm512_add_ps(acc, _mm512_mul_ps(v_r, v_c));
-                        }
-                        _mm512_mask_storeu_ps(op + j, mask, acc);
-                    }
+#if defined(__AVX512F__) || defined(__AVX2__)
+        if (T >= 4) {
+            for (int64_t c0 = 1; c0 < M; c0 += RT_INTERACT_LANES) {
+                int cb = (M - c0 < RT_INTERACT_LANES) ? (int)(M - c0) : RT_INTERACT_LANES;
+                for (int64_t k0 = 0; k0 < D; k0 += RT_INTERACT_K_TILE) {
+                    int64_t kb = (D - k0 < RT_INTERACT_K_TILE) ? (D - k0) : RT_INTERACT_K_TILE;
+                    rt_interact_pack(vt, sb + (c0 - 1) * D + k0, D, kb, cb);
+                    rt_interact_dot_tile(vt, db, sb, ob + D, T, D, c0, k0, kb, cb);
                 }
             }
+            continue;
         }
-#else
+#endif
         int64_t p = 0;
-        for (int64_t r = 0; r < M - 1; ++r) {
+        for (int64_t r = 0; r < T; ++r) {
             const float *vr = (r == 0) ? db : (sb + (r - 1) * D);
             for (int64_t c_idx = r + 1; c_idx < M; ++c_idx) {
                 const float *vc = sb + (c_idx - 1) * D;
                 float acc = 0.0f;
-                for (int64_t k = 0; k < D; ++k) {
-                    acc = acc + vr[k] * vc[k];
-                }
+                for (int64_t k = 0; k < D; ++k) acc = acc + vr[k] * vc[k];
                 ob[D + p++] = acc;
             }
         }
-#endif
     }
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
+#if defined(__AVX512F__) || defined(__AVX2__)
+#undef RT_INTERACT_K_TILE
+#undef RT_INTERACT_LANES
+#endif
 
 static bool rt_op_interact_dot_fwd(RtState *st, const RtSlot *dense, const RtSlot *sparse,
                                    int64_t B, int64_t T, int64_t D,

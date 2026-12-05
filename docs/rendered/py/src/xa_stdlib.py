@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -426,9 +426,23 @@ def xa_std_format_program(forms):
         rp = xa_std_rparen()
         return xa_std_format_prog_loop(forms, None, lp, rp)
 
-# Recognizes ASCII whitespace bytes (space, tab, LF, CR) for the Lisp tokenizer.
+# Recognizes ASCII whitespace bytes (space, LF, tab, CR) for the Lisp tokenizer.
 def xa_std_is_ws(cc):
-    return (al_equal(cc, 32) or (al_equal(cc, 9) or (al_equal(cc, 10) or al_equal(cc, 13))))
+    return (
+        al_bool(al_num_eq(cc, 32)) or
+        (al_bool(al_num_eq(cc, 10)) or (al_bool(al_num_eq(cc, 9)) or al_bool(al_num_eq(cc, 13))))
+    )
+
+# Advances past contiguous ASCII whitespace in a tight 3-argument loop (Stage-0 compliant).
+def xa_std_skip_ws(s: str, idx: int, n: int) -> int:
+    if (idx >= n):
+        return idx
+    else:
+        cc = al_at(s, idx)
+        if (al_num_eq(cc, 32) or al_num_eq(cc, 10) or al_num_eq(cc, 9) or al_num_eq(cc, 13)):
+            return xa_std_skip_ws(s, al_wrap((idx + 1)), n)
+        else:
+            return idx
 
 # Recognizes whitespace and punctuation that terminate a bare atom. The mask marks bytes
 # 9, 10, 13, 32, 34, 39, 40, 41, 44, 59; backtick (96) is outside fixnum-mask range.
@@ -446,12 +460,23 @@ def xa_std_skip_comment(s, idx, n):
     else:
         return end
 
-# Scans from after a bare atom's first byte to its delimiter or EOF, without allocating byte strings.
-def xa_std_scan_atom(s, idx, n):
-    if ((idx >= n) or al_truthy(xa_std_is_delim(al_at(s, idx)))):
+# Scans from after a bare atom's first byte to its delimiter or EOF, with inlined delimiter test.
+def xa_std_scan_atom(s: str, idx: int, n: int) -> int:
+    if (idx >= n):
         return idx
     else:
-        return xa_std_scan_atom(s, al_wrap((idx + 1)), n)
+        cc = al_at(s, idx)
+        if (cc > 96):
+            return xa_std_scan_atom(s, al_wrap((idx + 1)), n)
+        elif (cc >= 60):
+            if al_num_eq(cc, 96):
+                return idx
+            else:
+                return xa_std_scan_atom(s, al_wrap((idx + 1)), n)
+        elif al_num_eq(((576482214255011328 >> (cc & 63)) & 1), 0):
+            return xa_std_scan_atom(s, al_wrap((idx + 1)), n)
+        else:
+            return idx
 
 # Decodes single-character escape codes (n, t, r, ", \), passing unrecognized escaped chars literally.
 def xa_std_unesc(ch):
@@ -611,31 +636,87 @@ def xa_std_fl_lit_p(s):
             e3 = xa_std_fl_exp_end(s, e2, n)
             return ((dot if al_truthy(dot) else al_bool((e3 > e2))) if al_equal(e3, n) else None)
 
-# Converts an atom span without allocating lowercase copies or testing number syntax on symbols.
+# Folds up to 18 ASCII decimal digits directly from s[idx..end) without slicing; returns -1 on any non-digit.
+def xa_std_parse_fixnum(s: str, idx: int, end: int, acc: int) -> int:
+    if (idx >= end):
+        return acc
+    else:
+        d = al_wrap((al_at(s, idx) - 48))
+        if ((d >= 0) and (d <= 9)):
+            return xa_std_parse_fixnum(s, al_wrap((idx + 1)), end, al_wrap((al_wrap((acc * 10)) + d)))
+        else:
+            return -1
+
+# Converts an atom span with zero heap allocation for t, nil, +, -, and <=18-digit fixnums.
 def xa_std_parse_atom(s, idx, end, cc):
     n = al_wrap((end - idx))
-    if (al_num_eq(n, 1) and al_num_eq(cc, 46)):
-        return xa_std_dot_marker()
-    elif (al_num_eq(n, 1) and (al_num_eq(cc, 116) or al_num_eq(cc, 84))):
-        return True
-    else:
-        text = al_sub(s, idx, end)
-        if (
-            al_bool(al_num_eq(cc, 45)) or
-            (al_bool(al_num_eq(cc, 43)) or (al_bool((cc >= 48)) and al_bool((cc <= 57))))
-        ):
+    if ((cc >= 48) and (cc <= 57)):
+        if al_num_eq(n, 1):
+            return al_wrap((cc - 48))
+        elif (n <= 18):
+            v = xa_std_parse_fixnum(s, al_wrap((idx + 1)), end, al_wrap((cc - 48)))
+            if (v >= 0):
+                return v
+            else:
+                text = al_sub(s, idx, end)
+                if al_truthy(xa_std_fl_lit_p(text)):
+                    return xa_std_f64_parse(text)
+                else:
+                    return string_to_symbol(text)
+        else:
+            text = al_sub(s, idx, end)
             if al_truthy(xa_std_is_int_str(text)):
                 return al_int(text)
             elif al_truthy(xa_std_fl_lit_p(text)):
                 return xa_std_f64_parse(text)
             else:
                 return string_to_symbol(text)
-        elif (al_num_eq(n, 3) and
-            (al_num_eq(cc, 110) or al_num_eq(cc, 78)) and
-            al_equal(string_downcase(text), "nil")):
-            return None
+    elif al_num_eq(cc, 45):
+        if al_num_eq(n, 1):
+            return sym("-")
+        elif (n <= 19):
+            v = xa_std_parse_fixnum(s, al_wrap((idx + 1)), end, 0)
+            if (v >= 0):
+                return al_wrap((0 - v))
+            else:
+                text = al_sub(s, idx, end)
+                if al_truthy(xa_std_fl_lit_p(text)):
+                    return xa_std_f64_parse(text)
+                else:
+                    return string_to_symbol(text)
         else:
-            return string_to_symbol(text)
+            text = al_sub(s, idx, end)
+            if al_truthy(xa_std_is_int_str(text)):
+                return al_int(text)
+            elif al_truthy(xa_std_fl_lit_p(text)):
+                return xa_std_f64_parse(text)
+            else:
+                return string_to_symbol(text)
+    elif (al_num_eq(n, 1) and (al_num_eq(cc, 116) or al_num_eq(cc, 84))):
+        return True
+    elif (al_num_eq(n, 3) and
+        (al_num_eq(cc, 110) or al_num_eq(cc, 78)) and
+        al_truthy((
+            lambda c1, c2:
+                (
+                    (al_bool(al_num_eq(c1, 105)) or al_bool(al_num_eq(c1, 73))) and
+                    (al_bool(al_num_eq(c2, 108)) or al_bool(al_num_eq(c2, 76)))
+                )
+        )(al_at(s, al_wrap((idx + 1))), al_at(s, al_wrap((idx + 2)))))):
+        return None
+    elif al_num_eq(cc, 43):
+        if al_num_eq(n, 1):
+            return sym("+")
+        else:
+            text = al_sub(s, idx, end)
+            if al_truthy(xa_std_fl_lit_p(text)):
+                return xa_std_f64_parse(text)
+            else:
+                return string_to_symbol(text)
+    elif (al_num_eq(n, 1) and al_num_eq(cc, 46)):
+        return xa_std_dot_marker()
+    else:
+        return string_to_symbol(al_sub(s, idx, end))
 
 # Wraps a datum in accumulated reader-prefix symbols (quote/quasiquote/unquote*) from innermost out.
 def xa_std_wrap_quotes(val, pfxs):
@@ -701,12 +782,16 @@ def xa_std_close_list(ritems):
 def xa_std_close_vec(items: list[Any]):
     return vec(*(xa_std_fix_dots(items, None)))
 
-# Constructs the active frame's value after its delimiter and prefixes have been checked.
+# Constructs the active frame's value: dot-free frames use native reverse directly without scanning for sentinels.
 def xa_std_close_frame(kind: int, items: list[Any]):
-    if al_num_eq(kind, 2):
-        return xa_std_close_vec(items)
-    else:
+    if al_num_eq(kind, 1):
+        return reverse(items)
+    elif al_num_eq(kind, 2):
+        return vec(*reverse(items))
+    elif al_num_eq(kind, 5):
         return xa_std_close_list(items)
+    else:
+        return xa_std_close_vec(items)
 
 # Finalizes the top-level frame or reports an unmatched opening delimiter or prefix.
 def xa_std_parse_end(items, pfx, parents) -> tuple[str, Any]:
@@ -715,9 +800,9 @@ def xa_std_parse_end(items, pfx, parents) -> tuple[str, Any]:
     else:
         return [sym("ok"), xa_std_fix_dots(items, None)]
 
-# Wraps pending prefixes (neutralizing a quoted dot) and adds the value to the current frame.
+# Wraps pending prefixes and adds a non-dot value to the current frame.
 def xa_std_attach(val, s: str, idx: int, n: int, items, pfx, kind: int, parents) -> tuple[str, Any]:
-    v = (val if (pfx is None) else xa_std_wrap_quotes(xa_std_undot(val), pfx))
+    v = (val if (pfx is None) else xa_std_wrap_quotes(val, pfx))
     return xa_std_parse_loop(s, idx, n, cons(v, items), None, kind, parents)
 
 # Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
@@ -726,7 +811,7 @@ def xa_std_parse_rparen(s: str, idx: int, n: int, items, pfx, kind: int, parents
         return xa_std_tok_loop(s, idx, n, "Unexpected ')'")
     elif (not (pfx is None)):
         return xa_std_tok_loop(s, idx, n, "Dangling quote before ')'")
-    elif (al_num_eq(kind, 2) and al_truthy(xa_std_dot_penult_p(items))):
+    elif (al_num_eq(kind, 6) and al_truthy(xa_std_dot_penult_p(items))):
         return xa_std_tok_loop(s, idx, n, "Dotted pair syntax not allowed inside vector literal")
     else:
         val = xa_std_close_frame(kind, items)
@@ -742,16 +827,18 @@ def xa_std_parse_delimited(s: str, idx: int, n: int, items, pfx, kind: int, pare
     else:
         return xa_std_attach((string_to_symbol(sv) if al_num_eq(cc, 124) else sv), s, nidx, n, items, pfx, kind, parents)
 
-# Reads directly into reversed frame elements instead of building and then walking a token list.
+# Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.
 def xa_std_parse_loop(s: str, idx: int, n: int, items, pfx, kind: int, parents) -> tuple[str, Any]:
-    if (idx >= n):
-        return xa_std_parse_end(items, pfx, parents)
+    idx_2 = xa_std_skip_ws(s, idx, n)
+    if (idx_2 >= n):
+        if ((parents is None) and (pfx is None) and al_num_eq(kind, 0)):
+            return [sym("ok"), reverse(items)]
+        else:
+            return xa_std_parse_end(items, pfx, parents)
     else:
-        cc = al_at(s, idx)
-        next = al_wrap((idx + 1))
-        if al_truthy(xa_std_is_ws(cc)):
-            return xa_std_parse_loop(s, next, n, items, pfx, kind, parents)
-        elif al_num_eq(cc, 40):
+        cc = al_at(s, idx_2)
+        next = al_wrap((idx_2 + 1))
+        if al_num_eq(cc, 40):
             return xa_std_parse_loop(s, next, n, None, None, 1, cons(cons(cons(kind, items), pfx), parents))
         elif al_num_eq(cc, 41):
             return xa_std_parse_rparen(s, next, n, items, pfx, kind, parents)
@@ -772,9 +859,15 @@ def xa_std_parse_loop(s: str, idx: int, n: int, items, pfx, kind: int, parents) 
             return xa_std_parse_delimited(s, next, n, items, pfx, kind, parents, cc)
         else:
             end = xa_std_scan_atom(s, next, n)
-            val = xa_std_parse_atom(s, idx, end, cc)
-            v = (val if (pfx is None) else xa_std_wrap_quotes(xa_std_undot(val), pfx))
-            return xa_std_parse_loop(s, end, n, cons(v, items), None, kind, parents)
+            if (al_num_eq(end, next) and al_num_eq(cc, 46)):
+                if (pfx is None):
+                    return xa_std_parse_loop(s, end, n, cons(xa_std_dot_marker(), items), None, (kind | 4), parents)
+                else:
+                    return xa_std_parse_loop(s, end, n, cons(xa_std_wrap_quotes(sym("."), pfx), items), None, kind, parents)
+            else:
+                val = xa_std_parse_atom(s, idx_2, end, cc)
+                v = (val if (pfx is None) else xa_std_wrap_quotes(val, pfx))
+                return xa_std_parse_loop(s, end, n, cons(v, items), None, kind, parents)
 
 # Pure shared reader core, skipping a line-0 shebang and returning #(ok forms) or #(err msg).
 def xa_std_parse_lisp_try(src) -> tuple[str, Any]:
@@ -1766,6 +1859,158 @@ def xa_std_sort_str_keys(a, b, c, d, r4):
             else:
                 return xa_std_sms_loop(xa_std_sms_runs4(r4, cons(xa_std_sort4_str(a, b, c, d), None)), True)
 
+# Compares two pairs directly with eq and string fast paths before falling back to the iterative worklist.
+def xa_std_cmp_pair(a, b):
+    if al_eq(a, b):
+        return 0
+    else:
+        ah = head(a)
+        bh = head(b)
+        if al_eq(ah, bh):
+            at = tail(a)
+            bt = tail(b)
+            if al_eq(at, bt):
+                return 0
+            elif (stringp(at) and stringp(bt)):
+                return xa_std_cmp_str(at, bt)
+            else:
+                return xa_std_kcmp_loop(cons(cons(at, bt), None))
+        elif (stringp(ah) and stringp(bh)):
+            c = xa_std_cmp_str(ah, bh)
+            if al_num_eq(c, 0):
+                return xa_std_kcmp_loop(cons(cons(tail(a), tail(b)), None))
+            else:
+                return c
+        else:
+            return xa_std_kcmp_loop(cons(cons(ah, bh), cons(cons(tail(a), tail(b)), None)))
+
+# Compares equal-length vectors from index i with eq and string fast paths, falling back to the iterative worklist.
+def xa_std_cmp_vec_at(a, b, i, n):
+    if (i >= n):
+        return 0
+    else:
+        av = al_vec_ref(a, i)
+        bv = al_vec_ref(b, i)
+        next = al_wrap((i + 1))
+        if al_eq(av, bv):
+            return xa_std_cmp_vec_at(a, b, next, n)
+        elif (stringp(av) and stringp(bv)):
+            c = xa_std_cmp_str(av, bv)
+            if al_num_eq(c, 0):
+                return xa_std_cmp_vec_at(a, b, next, n)
+            else:
+                return c
+        else:
+            return xa_std_kcmp_loop(xa_std_push_elems(a, b, al_wrap((n - 1)), None))
+
+# Compares two vectors directly by length then elements without rank decoration overhead.
+def xa_std_cmp_vec(a, b):
+    if al_eq(a, b):
+        return 0
+    else:
+        la = al_len(a)
+        lb = al_len(b)
+        if (la < lb):
+            return -1
+        elif (la > lb):
+            return 1
+        else:
+            return xa_std_cmp_vec_at(a, b, 0, la)
+
+# Merges two same-rank undecorated runs of direction dir (1 asc / -1 desc) into a reversed-direction run.
+def xa_std_rms_merge(r, a, b, acc, dir):
+    if (a is None):
+        return xa_std_ms_rev_onto(b, acc)
+    elif (b is None):
+        return xa_std_ms_rev_onto(a, acc)
+    elif al_truthy((
+        lambda c:
+            (al_bool((c <= 0)) if al_num_eq(dir, 1) else al_bool((c >= 0)))
+    )((xa_std_cmp_pair(head(a), head(b)) if al_num_eq(r, 5) else (xa_std_cmp_vec(head(a), head(b)) if al_num_eq(r, 6) else (xa_std_cmp_num(head(a), head(b)) if al_num_eq(r, 0) else xa_std_cmp_f64(head(a), head(b))))))):
+        return xa_std_rms_merge(r, tail(a), b, cons(head(a), acc), dir)
+    else:
+        return xa_std_rms_merge(r, a, tail(b), cons(head(b), acc), dir)
+
+# Merges adjacent pairs of undecorated same-rank runs in one bottom-up pass.
+def xa_std_rms_pass(r, runs, dir, acc):
+    if (runs is None):
+        return acc
+    elif (tail(runs) is None):
+        return cons(reverse(head(runs)), acc)
+    else:
+        return xa_std_rms_pass(r, tail(tail(runs)), dir, cons(xa_std_rms_merge(r, head(runs), head(tail(runs)), None, dir), acc))
+
+# Alternates bottom-up merge passes over same-rank runs until one ascending list remains.
+def xa_std_rms_loop(r, runs, dir):
+    if (tail(runs) is None):
+        if al_num_eq(dir, 1):
+            return head(runs)
+        else:
+            return reverse(head(runs))
+    else:
+        return xa_std_rms_loop(r, xa_std_rms_pass(r, runs, dir, None), al_wrap((0 - dir)))
+
+# Pairs raw keys into descending 2-element runs to skip pass 1 of undecorated same-rank merge sort.
+def xa_std_rms_pairs(r, ks, acc):
+    if (ks is None):
+        return acc
+    else:
+        a = head(ks)
+        t1 = tail(ks)
+        if (t1 is None):
+            return cons(ks, acc)
+        else:
+            b = head(t1)
+            c = (xa_std_cmp_pair(a, b) if al_num_eq(r, 5) else (xa_std_cmp_vec(a, b) if al_num_eq(r, 6) else (xa_std_cmp_num(a, b) if al_num_eq(r, 0) else xa_std_cmp_f64(a, b))))
+            return xa_std_rms_pairs(r, tail(t1), cons(([b, a] if (c <= 0) else [a, b]), acc))
+
+# Sorts a homogeneous same-rank bucket without allocating decoration tuples.
+def xa_std_sort_rank(r, ks):
+    if ((ks is None) or (tail(ks) is None)):
+        return ks
+    else:
+        return xa_std_rms_loop(r, xa_std_rms_pairs(r, ks, None), -1)
+
+# Concatenates two sorted rank buckets without copying when either side is empty.
+def xa_std_cat_bucket(a, b):
+    if (a is None):
+        return b
+    elif (b is None):
+        return a
+    else:
+        return append(a, b)
+
+# Partitions mixed keys by canonical type rank in one pass, sorts each non-empty bucket undecorated, and joins them.
+def xa_std_bucket_loop(ks, b0, b1, b2, b3, b4, b5, b6, b7):
+    if (ks is None):
+        __th_1 = (b7 if ((b7 is None) or (tail(b7) is None)) else xa_std_sort_decorated(b7))
+        __th_2 = xa_std_cat_bucket(xa_std_sort_rank(6, b6), __th_1)
+        __th_3 = xa_std_cat_bucket(xa_std_sort_rank(5, b5), __th_2)
+        __th_4 = xa_std_cat_bucket(b4, __th_3)
+        __th_5 = xa_std_cat_bucket((b3 if ((b3 is None) or (tail(b3) is None)) else xa_std_sort_decorated(b3)), __th_4)
+        __th_6 = xa_std_cat_bucket(xa_std_sort_keys(b2), __th_5)
+        __th_7 = xa_std_cat_bucket(xa_std_sort_rank(1, b1), __th_6)
+        return xa_std_cat_bucket(xa_std_sort_rank(0, b0), __th_7)
+    else:
+        k = head(ks)
+        rest = tail(ks)
+        if stringp(k):
+            return xa_std_bucket_loop(rest, b0, b1, cons(k, b2), b3, b4, b5, b6, b7)
+        elif numberp(k):
+            return xa_std_bucket_loop(rest, cons(k, b0), b1, b2, b3, b4, b5, b6, b7)
+        elif symbolp(k):
+            return xa_std_bucket_loop(rest, b0, b1, b2, cons(k, b3), b4, b5, b6, b7)
+        elif pairp(k):
+            return xa_std_bucket_loop(rest, b0, b1, b2, b3, b4, cons(k, b5), b6, b7)
+        elif vecp(k):
+            return xa_std_bucket_loop(rest, b0, b1, b2, b3, b4, b5, cons(k, b6), b7)
+        elif (k is None):
+            return xa_std_bucket_loop(rest, b0, b1, b2, b3, cons(k, b4), b5, b6, b7)
+        elif f64p(k):
+            return xa_std_bucket_loop(rest, b0, cons(k, b1), b2, b3, b4, b5, b6, b7)
+        else:
+            return xa_std_bucket_loop(rest, b0, b1, b2, b3, b4, b5, b6, cons(k, b7))
+
 # Runtime hook (xfn___xa_sort_keys) sorting raw HAMT map-keys into deterministic canonical order.
 def xa_std_sort_keys(ks):
     if (ks is None):
@@ -1787,7 +2032,7 @@ def xa_std_sort_keys(ks):
                     if (stringp(a) and stringp(b) and stringp(c)):
                         return xa_std_sort3_str(a, b, c, ks)
                     else:
-                        return xa_std_sort_decorated(ks)
+                        return xa_std_bucket_loop(ks, None, None, None, None, None, None, None, None)
                 else:
                     d = head(t3)
                     t4 = tail(t3)
@@ -1795,9 +2040,9 @@ def xa_std_sort_keys(ks):
                         if (stringp(a) and stringp(b) and stringp(c) and stringp(d)):
                             return xa_std_sort4_str(a, b, c, d)
                         else:
-                            return xa_std_sort_decorated(ks)
+                            return xa_std_bucket_loop(ks, None, None, None, None, None, None, None, None)
                     elif (stringp(a) and stringp(b) and stringp(c) and stringp(d) and al_truthy(xa_std_all_str_p(t4))):
                         return xa_std_sort_str_keys(a, b, c, d, t4)
                     else:
-                        return xa_std_sort_decorated(ks)
+                        return xa_std_bucket_loop(ks, None, None, None, None, None, None, None, None)
 

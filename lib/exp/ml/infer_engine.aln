@@ -27,7 +27,7 @@
           rolloutresult-adapter-ver
           WeightSnapshot make-weightsnapshot weightsnapshot-p
           weightsnapshot-weight-ver weightsnapshot-weights
-          weightsnapshot-active-reqs weightsnapshot-retired
+          weightsnapshot-active-reqs weightsnapshot-retired weightsnapshot-plan
           AdapterSnapshot make-adaptersnapshot adaptersnapshot-p
           adaptersnapshot-adapter-id adaptersnapshot-adapter-ver
           adaptersnapshot-weights adaptersnapshot-active-reqs
@@ -69,12 +69,14 @@
     (weight-ver i64)
     (adapter-ver i64))
 
-  ;; Immutable generation-stamped base weight snapshot with drain-ordered lifecycle.
+  ;; Immutable generation-stamped base weight snapshot with drain-ordered lifecycle; plan is the
+  ;; snapshot-owned forward plan (pre-rendered operands plus resident RoPE tables), freed with the weights.
   (struct WeightSnapshot
     (weight-ver i64)
     (weights mdl/ModelWeights)
     (active-reqs i64)
-    (retired bool))
+    (retired bool)
+    (plan mdl/FwdPlan))
 
   ;; Immutable generation-stamped LoRA adapter snapshot with drain-ordered lifecycle.
   (struct AdapterSnapshot
@@ -221,14 +223,28 @@
         (latest-adapter-ver-loop (cdr snaps) id
           (if (and (equal (adaptersnapshot-adapter-id s) id) (fx> v best)) v best)))))
 
+  ;; Returns s with new drain counters, keeping its weights and forward plan.
+  (def- snap-with ((s WeightSnapshot) (active i64) (retired bool)) -> WeightSnapshot
+    (make-weightsnapshot (weightsnapshot-weight-ver s) (weightsnapshot-weights s) active retired
+                         (weightsnapshot-plan s)))
+
+  ;; Builds mw's forward plan with resident RoPE tables for every position the engine can write (its
+  ;; context limit, capped at 4096 so huge contexts never stall init); later positions fall back to the
+  ;; per-forward upload. A failed table upload only loses that fast path: the host-only plan remains.
+  (def- snapshot-plan! ((sess rt/RtSession) (mw mdl/ModelWeights) (max-blocks i64) (block-size i64))
+    -> mdl/FwdPlan (!io !fs !net !try)
+    (let* ((kv-cap (fx* max-blocks block-size))
+           (msl (mdl/infermodelconfig-max-seq-len (mdl/modelweights-cfg mw)))
+           (lim (if (fx< msl kv-cap) msl kv-cap))
+           (r (mdl/infer-fwd-plan! sess mw (if (fx> lim 4096) 4096 lim))))
+      (if (ok-p r) (cdr r) (mdl/infer-fwd-plan mw))))
+
   ;; Updates a weight snapshot's active-reqs in the list.
   (def- update-weight-active ((snaps (list WeightSnapshot)) (ver i64) (delta i64)) -> (list WeightSnapshot)
     (if (null snaps) nil
       (let ((s (car snaps)))
         (if (fx= (weightsnapshot-weight-ver s) ver)
-          (cons (make-weightsnapshot ver (weightsnapshot-weights s)
-                  (fx+ (weightsnapshot-active-reqs s) delta)
-                  (weightsnapshot-retired s))
+          (cons (snap-with s (fx+ (weightsnapshot-active-reqs s) delta) (weightsnapshot-retired s))
                 (cdr snaps))
           (cons s (update-weight-active (cdr snaps) ver delta))))))
 
@@ -303,18 +319,23 @@
         (let* ((sess (inferengine-sess eng))
                (mw (weightsnapshot-weights ws))
                (rfree (mdl/infer-free-weights! sess mw))
+               (rplan (mdl/infer-free-fwd-plan! sess (weightsnapshot-plan ws)))
                (pager2 (kp/pager-invalidate-namespace
                          (inferengine-pager eng)
                          (lambda ((ns kp/CacheNamespace)) -> bool
                            (fx= (kp/cachenamespace-weight-ver ns) ver))))
                (snaps2 (remove-weight-snap (inferengine-weight-snaps eng) ver)))
-          (ok (make-inferengine sess (inferengine-cfg eng) pager2
-                (inferengine-k-pools eng) (inferengine-v-pools eng)
-                snaps2 (inferengine-adapter-snaps eng)
-                (inferengine-requests eng) (inferengine-waiting eng)
-                (inferengine-next-req-id eng) (inferengine-next-seq-id eng)
-                (inferengine-block-size eng) (inferengine-max-blocks eng)
-                (inferengine-prefill-chunk-size eng)))))))
+          ;; Both frees are always attempted; a failed one is reported rather than swallowed.
+          (cond
+            ((not (ok-p rfree)) rfree)
+            ((not (ok-p rplan)) rplan)
+            (t (ok (make-inferengine sess (inferengine-cfg eng) pager2
+                     (inferengine-k-pools eng) (inferengine-v-pools eng)
+                     snaps2 (inferengine-adapter-snaps eng)
+                     (inferengine-requests eng) (inferengine-waiting eng)
+                     (inferengine-next-req-id eng) (inferengine-next-seq-id eng)
+                     (inferengine-block-size eng) (inferengine-max-blocks eng)
+                     (inferengine-prefill-chunk-size eng)))))))))
 
   ;; Removes a weight snapshot from the list.
   (def- remove-weight-snap ((snaps (list WeightSnapshot)) (ver i64)) -> (list WeightSnapshot)
@@ -400,7 +421,7 @@
                (k-pools (car pools))
                (v-pools (cdr pools))
                (pager (kp/pager-init num-blocks block-size max-blocks))
-               (snap (make-weightsnapshot 1 mw 0 nil)))
+               (snap (make-weightsnapshot 1 mw 0 nil (snapshot-plan! sess mw num-blocks block-size))))
           (ok (make-inferengine sess cfg pager k-pools v-pools
                 (list snap) nil (map) nil 1 1 block-size max-blocks
                 (if (fx> block-size 128) 128 block-size)))))))
@@ -445,7 +466,8 @@
            (rbind (mdl/infer-bind-weights! sess cfg new-params qm owns-handles)))
       (if (not (ok-p rbind)) rbind
         (let* ((mw (cdr rbind))
-               (new-snap (make-weightsnapshot new-ver mw 0 nil))
+               (new-snap (make-weightsnapshot new-ver mw 0 nil
+                           (snapshot-plan! sess mw (inferengine-max-blocks eng) (inferengine-block-size eng))))
                ;; Mark old retired
                (snaps2 (retire-weight-snap (inferengine-weight-snaps eng) old-ver))
                (snaps3 (list-append snaps2 (list new-snap)))
@@ -455,16 +477,21 @@
                        (inferengine-requests eng) (inferengine-waiting eng)
                        (inferengine-next-req-id eng) (inferengine-next-seq-id eng)
                        (inferengine-block-size eng) (inferengine-max-blocks eng)
-                       (inferengine-prefill-chunk-size eng))))
-          (try-drain-weight! eng2 old-ver)))))
+                       (inferengine-prefill-chunk-size eng)))
+               (rd (try-drain-weight! eng2 old-ver)))
+          (if (ok-p rd) rd
+            ;; Draining the old snapshot failed: release the replacement too, so a failed publish
+            ;; leaks none of its handles, and report the drain error.
+            (let* ((_fw (mdl/infer-free-weights! sess mw))
+                   (_fp (mdl/infer-free-fwd-plan! sess (weightsnapshot-plan new-snap))))
+              rd))))))
 
   ;; Marks a weight snapshot as retired.
   (def- retire-weight-snap ((snaps (list WeightSnapshot)) (ver i64)) -> (list WeightSnapshot)
     (if (null snaps) nil
       (let ((s (car snaps)))
         (if (fx= (weightsnapshot-weight-ver s) ver)
-          (cons (make-weightsnapshot ver (weightsnapshot-weights s)
-                  (weightsnapshot-active-reqs s) t)
+          (cons (snap-with s (weightsnapshot-active-reqs s) t)
                 (cdr snaps))
           (cons s (retire-weight-snap (cdr snaps) ver))))))
 
@@ -922,6 +949,22 @@
       ((fx<= count 0) nil)
       (t (cons (car xs) (extract-range-skip (cdr xs) 0 (fx- count 1))))))
 
+  ;; Returns t iff cfg samples greedily with neutral penalties: sample-token then picks the lowest-id
+  ;; maximum of the raw logits (when all are finite), which the daemon can compute without a download.
+  (def- greedy-neutral-cfg-p ((cfg samp/SamplingConfig)) -> bool
+    (and (f64= (samp/samplingconfig-temperature cfg) 0.0)
+         (not (f64> (samp/samplingconfig-rep-penalty cfg) 1.0))
+         (f64= (samp/samplingconfig-freq-penalty cfg) 0.0)
+         (f64= (samp/samplingconfig-pres-penalty cfg) 0.0)))
+
+  ;; Returns t iff every request in rids is unconstrained and greedy-neutral (see greedy-neutral-cfg-p).
+  (def- all-greedy-p ((reqs (map i64 InferRequest)) (rids (list i64))) -> bool
+    (or (null rids)
+        (let ((req (get reqs (car rids))))
+          (and (null (inferrequest-grammar req))
+               (greedy-neutral-cfg-p (inferrequest-sampling-cfg req))
+               (all-greedy-p reqs (cdr rids))))))
+
   ;; Runs one forward step for a single revision group, samples tokens, and updates request states.
   (def- run-batch-step! ((eng InferEngine) (rids (list i64)) (types (list sym)))
     -> (pair sym any) (!io !fs !net !try)
@@ -966,11 +1009,11 @@
               (let* ((mw (weightsnapshot-weights ws))
                      (slices (if (null as) nil (list (adaptersnapshot-weights as))))
                      ;; Run ragged forward with the batch adapter and the tight block width
-                     (rfwd (mdl/infer-ragged-forward! (inferengine-sess eng) mw
+                     (rfwd (mdl/infer-ragged-forward-plan! (inferengine-sess eng) mw (weightsnapshot-plan ws)
                              (inferengine-k-pools eng) (inferengine-v-pools eng)
                              copy-i32 num-copies slot-i32
                              token-ids pos-ids q-lens seq-lens bt-flat
-                             width slices)))
+                             width slices (all-greedy-p (inferengine-requests eng) rids) nil)))
                 (if (not (ok-p rfwd)) rfwd
                   (let* ((logits-list (cdr rfwd))
                          ;; Commit writes
@@ -1076,7 +1119,7 @@
   ;; is lost. A per-request sampling failure finishes only that request ('error), so one poisoned
   ;; request can never wedge every later step.
   (def- sample-and-update ((eng InferEngine) (rids (list i64)) (types (list sym))
-                           (logits-list (list (list f64))) (bi i64))
+                           (logits-list (list any)) (bi i64))
     -> (pair sym any) (!io !fs !net !try)
     (if (null rids)
       (ok eng)
@@ -1107,7 +1150,9 @@
                                                           (inferrequest-emitted-count req)))))
                   (mask (if (null gm) nil (cdr gm)))
                   (step (inferrequest-philox-step req))
-                  (rs (samp/sample-token logits cfg-s (inferrequest-seen req) mask rid step)))
+                  ;; A greedy forward already returned this row's argmax, the token sample-token would pick.
+                  (rs (if (numberp logits) (ok logits)
+                        (samp/sample-token logits cfg-s (inferrequest-seen req) mask rid step))))
              (if (not (ok-p rs))
                (let ((rf (finish-request! eng rid 'error 'error)))
                  (if (not (ok-p rf)) rf
@@ -1327,65 +1372,58 @@
   (def infer-engine-vocab-size ((eng InferEngine)) -> i64
     (mdl/infermodelconfig-vocab-size (inferengine-cfg eng)))
 
-  ;; Live spec steppers use the newest base snapshot and no adapter.
-  (def- stepper-step-impl ((st any) (toks (list i64)) (poss (list i64)))
-    -> (pair sym any) (!io !fs !net !try)
-    (seq-forward! st toks poss (latest-weight-ver (inferengine-weight-snaps (car st))) nil))
+  ;; Repeats xs n times (the per-query block tables of a multi-query verify).
+  (def- repeat-list ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (repeat-list xs (fx- n 1) (list-append xs acc))))
 
-  ;; Run a single-sequence ragged forward pinned to the specified snapshot and commit KV writes.
-  (def- seq-forward! ((st any) (toks (list i64)) (poss (list i64)) (wver i64) (lora-w any))
+  ;; Returns (1 1 ... 1) of length n.
+  (def- ones-list ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (ones-list (fx- n 1) (cons 1 acc))))
+
+  ;; Appends toks to sequence sid of eng's newest base snapshot in one forward and commits the KV
+  ;; writes, returning (ok . (eng2 . rows)). rows nil runs one query and yields only the last token's
+  ;; result; rows t runs one single-token query per token over the same block table (query i attends
+  ;; to positions <= written + i, exactly like sequential decode steps) and yields every token's result.
+  ;; A result is a greedy argmax token id (greedy, all-finite logits) or that row's logits list.
+  (def- spec-forward! ((eng InferEngine) (sid i64) (toks (list i64)) (rows bool) (greedy bool))
     -> (pair sym any) (!io !fs !net !try)
-    (let* ((eng (car st))
-           (sid (cdr st))
-           (sess (inferengine-sess eng))
-           (q-len (length toks))
+    (let* ((n (length toks))
            (pager (inferengine-pager eng))
            (written (kp/pager-seq-len pager sid))
-           (seq-len (fx+ written q-len))
-           ;; Prepare writes
-           (rprep (kp/pager-prepare-writes pager (list (cons sid q-len)))))
-      (if (not (ok-p rprep))
-        rprep
-        (let* ((prep-res (cdr rprep))
-               (pager2 (car prep-res))
-               (plan (cdr prep-res))
-               (copy-ops (kp/kvapplyplan-copy-ops plan))
-               (write-slots (kp/kvapplyplan-write-slots plan))
-               (copy-i32 (flatten-copy-ops copy-ops nil))
-               (slot-i32 (flatten-write-slots write-slots nil))
-               (num-copies (length copy-ops))
-               ;; The same tight block-table width as the scheduler's forward.
-               (width (batch-block-width pager2 (list (cons sid q-len)) (inferengine-block-size eng) 1))
-               (bt (kp/pager-seq-block-table pager2 sid width))
-               (ws (find-weight-snap (inferengine-weight-snaps eng) wver)))
-          (if (null ws) (err "stepper: no weight snapshot")
-            (let* ((mw (weightsnapshot-weights ws))
-                   ;; The model takes nil or a one-element list holding the adapter weights.
-                   (rfwd (mdl/infer-ragged-forward! sess mw
-                           (inferengine-k-pools eng) (inferengine-v-pools eng)
-                           copy-i32 num-copies slot-i32
-                           toks poss (list q-len) (list seq-len) bt
-                           width (if (null lora-w) nil (list lora-w)))))
-              (if (not (ok-p rfwd)) rfwd
-                (let* ((logits-list (cdr rfwd))
-                       ;; Commit writes
-                       (rcommit (kp/pager-commit-writes pager2 (list (cons sid toks)))))
-                  (if (not (ok-p rcommit)) rcommit
-                    (let* ((pager3 (cdr rcommit))
-                           (eng2 (eng-with-pager eng pager3)))
-                      (ok (cons (cons eng2 sid) (car logits-list)))))))))))))
+           (rprep (kp/pager-prepare-writes pager (list (cons sid n))))
+           (ws (find-weight-snap (inferengine-weight-snaps eng) (latest-weight-ver (inferengine-weight-snaps eng)))))
+      (cond
+        ((not (ok-p rprep)) rprep)
+        ((null ws) (err "spec: no weight snapshot"))
+        (t
+         (let* ((pager2 (car (cdr rprep)))
+                (plan (cdr (cdr rprep)))
+                (copy-ops (kp/kvapplyplan-copy-ops plan))
+                (width (batch-block-width pager2 (list (cons sid n)) (inferengine-block-size eng) 1))
+                (bt (kp/pager-seq-block-table pager2 sid width))
+                (rfwd (mdl/infer-ragged-forward-plan! (inferengine-sess eng) (weightsnapshot-weights ws)
+                        (weightsnapshot-plan ws) (inferengine-k-pools eng) (inferengine-v-pools eng)
+                        (flatten-copy-ops copy-ops nil) (length copy-ops)
+                        (flatten-write-slots (kp/kvapplyplan-write-slots plan) nil)
+                        toks (iota written n nil)
+                        (if rows (ones-list n nil) (list n))
+                        (if rows (iota (fx+ written 1) n nil) (list (fx+ written n)))
+                        (if rows (repeat-list bt n nil) bt)
+                        width nil greedy rows)))
+           (if (not (ok-p rfwd)) rfwd
+             (let ((rcommit (kp/pager-commit-writes pager2 (list (cons sid toks)))))
+               (if (not (ok-p rcommit)) rcommit
+                 (ok (cons (eng-with-pager eng (cdr rcommit)) (cdr rfwd)))))))))))
 
-  ;; Truncation callback: truncates a pager sequence to new-kv-len.
-  (def- stepper-trunc-impl ((st any) (new-kv-len i64))
-    -> (pair sym any) (!io !fs !net !try)
-    (let* ((eng (car st))
-           (sid (cdr st))
-           (rt (kp/pager-truncate-seq (inferengine-pager eng) sid new-kv-len)))
-      (if (not (ok-p rt)) rt
-        (ok (cons (eng-with-pager eng (cdr rt)) sid)))))
+  ;; Picks the greedy token of one forward result: a daemon argmax id as is, else sample-token over the
+  ;; logits with the running repetition counts (temperature 0, so Philox never draws).
+  (def- spec-pick ((row any) (cfg samp/SamplingConfig) (seen (map i64 i64))) -> (pair sym any)
+    (if (numberp row) (ok row) (samp/sample-token row cfg seen nil 0 0)))
 
-  ;; Greedy live speculative decoding (one verified proposal per round, run-local KV freed on return),
-  ;; returning (tokens accepted drafted rounds reason draft target) identical to a standalone target request.
+  ;; Greedy live speculative decoding returning (tokens accepted drafted rounds reason draft target),
+  ;; token-for-token identical to a standalone target request. Each round the draft proposes up to
+  ;; k-draft tokens, the target verifies them all in ONE multi-query forward, the longest agreeing prefix
+  ;; plus the target's own next token is emitted, and both KV caches roll back by O(1) pager truncation.
   (def infer-spec-generate! ((draft-eng InferEngine) (target-eng InferEngine)
                              (prompt-ids (list i64)) (cfg samp/SamplingConfig)
                              (k-draft i64) (max-new i64)) -> (pair sym any) (!io !fs !net !try)
@@ -1403,19 +1441,14 @@
         ((fx= max-new 0) (ok (list nil 0 0 0 'length draft-eng target-eng)))
         ((or (fx> (length prompt-ids) (ctx-limit draft-eng)) (fx> (length prompt-ids) (ctx-limit target-eng)))
          (err "infer-spec: prompt exceeds engine context limit"))
-        (t (spec-allocate! draft-eng target-eng prompt-ids cfg max-new)))))
+        (t (spec-allocate! draft-eng target-eng prompt-ids cfg k-draft max-new)))))
 
-  ;; Position prefill at the actual suffix after a compatible cached prefix.
-  (def- prefill-seq! ((eng InferEngine) (sid i64) (prompt (list i64)) (wver i64) (lora-w any))
-    -> (pair sym any) (!io !fs !net !try)
-    (let* ((written (kp/pager-seq-len (inferengine-pager eng) sid))
-           (suffix (extract-range prompt written (fx- (length prompt) written))))
-      (seq-forward! (cons eng sid) suffix (iota written (length suffix) nil) wver lora-w)))
-
-  ;; Allocate run-local sequences and prefill only the uncached suffix on each engine. Each sequence
-  ;; uses its engine's base-model Radix namespace, quant mode included, exactly as a scheduler request.
+  ;; Allocates run-local sequences and prefills only the uncached prompt suffix on each engine (each in
+  ;; its engine's base-model Radix namespace, quant mode included, exactly as a scheduler request). The
+  ;; target's prefill yields the first token; like the scheduler's context cap, generation ends 'length
+  ;; once a further KV write would cross either engine's context limit.
   (def- spec-allocate! ((draft-eng InferEngine) (target-eng InferEngine) (prompt-ids (list i64))
-                       (cfg samp/SamplingConfig) (max-new i64)) -> (pair sym any) (!io !fs !net !try)
+                       (cfg samp/SamplingConfig) (k-draft i64) (max-new i64)) -> (pair sym any) (!io !fs !net !try)
     (let* ((d-sid (inferengine-next-seq-id draft-eng))
            (t-sid (inferengine-next-seq-id target-eng))
            (d-ver (latest-weight-ver (inferengine-weight-snaps draft-eng)))
@@ -1428,64 +1461,266 @@
         (t
          (let* ((d-eng (eng-with-pager draft-eng (cdr rd-alloc)))
                 (t-eng (eng-with-pager target-eng (cdr rt-alloc)))
-                (rd (prefill-seq! d-eng d-sid prompt-ids d-ver nil)))
+                (greedy (greedy-neutral-cfg-p cfg))
+                (plen (length prompt-ids))
+                (d-done (kp/pager-seq-len (inferengine-pager d-eng) d-sid))
+                (t-done (kp/pager-seq-len (inferengine-pager t-eng) t-sid))
+                (rd (spec-forward! d-eng d-sid (extract-range prompt-ids d-done (fx- plen d-done)) nil greedy)))
            (if (not (ok-p rd)) rd
-             (let ((rt (prefill-seq! t-eng t-sid prompt-ids t-ver nil)))
+             (let ((rt (spec-forward! t-eng t-sid (extract-range prompt-ids t-done (fx- plen t-done)) nil greedy)))
                (if (not (ok-p rt)) rt
-                 (let ((dp (cdr rd)) (tp (cdr rt)))
-                   ;; The target's stop rule decides, exactly as for a standalone target request.
-                   (spec-loop (car (car dp)) d-sid (car (car tp)) t-sid (cdr dp) (cdr tp) cfg
-                     (effective-eos-ids cfg (inferengine-cfg target-eng)) max-new 0 0 nil (map)))))))))))
+                 (let* ((pt (spec-pick (car (cdr (cdr rt))) cfg (map))))
+                   (if (not (ok-p pt)) pt
+                     (let* ((lim (if (fx< (ctx-limit d-eng) (ctx-limit t-eng)) (ctx-limit d-eng) (ctx-limit t-eng)))
+                            (cap (fx+ (fx- lim plen) 1))
+                            (n-max (if (fx< max-new cap) max-new cap)))
+                       (spec-emit (car (cdr rd)) d-sid (car (cdr rt)) t-sid cfg
+                                  (effective-eos-ids cfg (inferengine-cfg target-eng)) k-draft 1 n-max greedy
+                                  (cdr pt) (list (cdr pt)) nil 0 (map) 0 0 0))))))))))))
 
-  ;; Only the verified target token controls the stop decision, including when the draft proposes EOS.
-  ;; Like the scheduler's context cap, a next KV write past either engine's context limit finishes 'length.
-  (def- spec-loop ((d-eng InferEngine) (d-sid i64) (t-eng InferEngine) (t-sid i64)
-                   (d-logits (list f64)) (t-logits (list f64)) (cfg samp/SamplingConfig)
-                   (eos-ids (list i64)) (max-new i64) (n-gen i64) (accepted i64)
-                   (acc (list i64)) (seen (map i64 i64))) -> (pair sym any) (!io !fs !net !try)
-    (let* ((pd (samp/sample-token d-logits cfg seen nil 0 n-gen))
-           (pt (samp/sample-token t-logits cfg seen nil 0 n-gen)))
-      (cond
-        ((not (ok-p pd)) pd)
-        ((not (ok-p pt)) pt)
-        (t
-         (let* ((tok (cdr pt))
-                (stop (member-i64 tok eos-ids))
-                (n (fx+ n-gen 1))
-                (accepted2 (if (fx= (cdr pd) tok) (fx+ accepted 1) accepted))
-                (acc2 (cons tok acc))
-                (full (or (fx>= (kp/pager-seq-len (inferengine-pager t-eng) t-sid) (ctx-limit t-eng))
-                          (fx>= (kp/pager-seq-len (inferengine-pager d-eng) d-sid) (ctx-limit d-eng)))))
-           (if (or stop full (fx>= n max-new))
-             (spec-finalize d-eng d-sid t-eng t-sid (rev acc2 nil) n accepted2 (if stop 'stop 'length))
-             (spec-advance-both d-eng d-sid t-eng t-sid tok cfg eos-ids max-new n accepted2 acc2
-               (seen-inc seen tok))))))))
+  ;; Emits token tok (the target's verified choice); stops on a target EOS or the token budget, else
+  ;; starts the next round with tok pending and d-feed queued for the draft. Only the target's token
+  ;; controls the stop decision, including when the draft proposed EOS.
+  (def- spec-emit ((d-eng InferEngine) (d-sid i64) (t-eng InferEngine) (t-sid i64)
+                   (cfg samp/SamplingConfig) (eos-ids (list i64)) (k i64) (kcur i64) (n-max i64) (greedy bool)
+                   (tok i64) (d-feed (list i64)) (acc (list i64)) (n i64) (seen (map i64 i64))
+                   (accepted i64) (drafted i64) (rounds i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((acc2 (cons tok acc))
+          (n2 (fx+ n 1)))
+      (if (or (member-i64 tok eos-ids) (fx>= n2 n-max))
+        (spec-finalize d-eng d-sid t-eng t-sid (rev acc2 nil) accepted drafted rounds
+                       (if (member-i64 tok eos-ids) 'stop 'length))
+        (spec-round! d-eng d-sid t-eng t-sid cfg eos-ids k kcur n-max greedy tok d-feed acc2 n2
+                     (seen-inc seen tok) accepted drafted rounds))))
 
-  ;; Run the verified token on each model; a failed forward is not an EOS stop.
-  (def- spec-advance-both ((d-eng InferEngine) (d-sid i64)
-                           (t-eng InferEngine) (t-sid i64)
-                           (tok i64) (cfg samp/SamplingConfig) (eos-ids (list i64))
-                           (max-new i64) (n-gen i64) (accepted i64)
-                           (acc (list i64)) (seen (map i64 i64)))
+  ;; A reserved KV write of a speculative step: the pager holding the prepared (uncommitted) write, its
+  ;; apply plan, the block-table width and table covering every reserved position, and the sequence
+  ;; length before the reservation. Nothing reaches the Radix prefix cache until spec-commit.
+  (struct SpecRes (pager kp/KvPagerState) (plan kp/KvApplyPlan) (width i64) (bt (list i64)) (base i64))
+
+  ;; Prepares (without committing) n KV writes for sequence sid, returning (ok . SpecRes).
+  (def- spec-reserve ((eng InferEngine) (sid i64) (n i64)) -> (pair sym any)
+    (let* ((pager (inferengine-pager eng))
+           (rprep (kp/pager-prepare-writes pager (list (cons sid n)))))
+      (if (not (ok-p rprep)) rprep
+        (let* ((pager2 (car (cdr rprep)))
+               (width (batch-block-width pager2 (list (cons sid n)) (inferengine-block-size eng) 1)))
+          (ok (make-specres pager2 (cdr (cdr rprep)) width (kp/pager-seq-block-table pager2 sid width)
+                            (kp/pager-seq-len pager sid)))))))
+
+  ;; Returns xs without its first n elements.
+  (def- drop-i64 ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-i64 (cdr xs) (fx- n 1))))
+
+  ;; Returns the first n elements of xs.
+  (def- take-i64 ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-i64 (cdr xs) (fx- n 1)))))
+
+  ;; Runs toks at reserved positions [base + off, base + off + len) of res (its write slots
+  ;; [off, off + len); the CoW copies ride with off 0) as one query, or one single-token query per token
+  ;; with rows, returning (ok . results) like spec-forward!. The pager is left untouched.
+  (def- spec-run! ((eng InferEngine) (res SpecRes) (toks (list i64)) (off i64) (rows bool) (greedy bool))
     -> (pair sym any) (!io !fs !net !try)
-    (let* ((d-pos (kp/pager-seq-len (inferengine-pager d-eng) d-sid))
-           (rd (stepper-step-impl (cons d-eng d-sid) (list tok) (list d-pos))))
-      (if (not (ok-p rd)) rd
-        (let* ((t-pos (kp/pager-seq-len (inferengine-pager t-eng) t-sid))
-               (rt (stepper-step-impl (cons t-eng t-sid) (list tok) (list t-pos))))
-          (if (not (ok-p rt)) rt
-            (let ((dp (cdr rd)) (tp (cdr rt)))
-              (spec-loop (car (car dp)) d-sid (car (car tp)) t-sid
-                (cdr dp) (cdr tp) cfg eos-ids max-new n-gen accepted acc seen)))))))
+    (let* ((n (length toks))
+           (start (fx+ (specres-base res) off))
+           (plan (specres-plan res))
+           (copy-ops (if (fx= off 0) (kp/kvapplyplan-copy-ops plan) nil))
+           (slots (take-i64 (drop-i64 (flatten-write-slots (kp/kvapplyplan-write-slots plan) nil) (fx* 2 off)) (fx* 2 n)))
+           (ws (find-weight-snap (inferengine-weight-snaps eng) (latest-weight-ver (inferengine-weight-snaps eng))))
+           (bt (specres-bt res)))
+      (if (null ws) (err "spec: no weight snapshot")
+        (let ((rfwd (mdl/infer-ragged-forward-plan! (inferengine-sess eng) (weightsnapshot-weights ws)
+                      (weightsnapshot-plan ws) (inferengine-k-pools eng) (inferengine-v-pools eng)
+                      (flatten-copy-ops copy-ops nil) (length copy-ops) slots
+                      toks (iota start n nil)
+                      (if rows (ones-list n nil) (list n))
+                      (if rows (iota (fx+ start 1) n nil) (list (fx+ start n)))
+                      (if rows (repeat-list bt n nil) bt)
+                      (specres-width res) nil greedy rows)))
+          (if (not (ok-p rfwd)) rfwd (ok (cdr rfwd)))))))
 
-  ;; Reclaim both run-local sequences and return real proposal and acceptance counters.
+  ;; Returns the physical block of every (phys off) slot pair in slots.
+  (def- slot-blocks ((slots (list i64)) (acc (list i64))) -> (list i64)
+    (if (or (null slots) (null (cdr slots))) acc (slot-blocks (cdr (cdr slots)) (cons (car slots) acc))))
+
+  ;; Returns t iff every block in blks is in ok-a or ok-b.
+  (def- blocks-within ((blks (list i64)) (ok-a (list i64)) (ok-b (list i64))) -> bool
+    (or (null blks)
+        (and (or (member-i64 (car blks) ok-a) (member-i64 (car blks) ok-b))
+             (blocks-within (cdr blks) ok-a ok-b))))
+
+  ;; Returns the CoW destination block of every flattened (src dst valid) copy op.
+  (def- copy-dsts ((ops (list i64)) (acc (list i64))) -> (list i64)
+    (if (or (null ops) (null (cdr ops)) (null (cdr (cdr ops)))) acc
+      (copy-dsts (cdr (cdr (cdr ops))) (cons (car (cdr ops)) acc))))
+
+  ;; Returns t iff tentative writes through res can never touch live state: every written or CoW
+  ;; destination block is free in eng's pager, or (with no CoW) one of the sequence's own unshared
+  ;; blocks. A reservation that had to evict a cached block fails this, so speculation never runs on
+  ;; it; dropping a safe reservation leaves the pager and every cached block's KV exactly as before.
+  (def- spec-res-safe-p ((eng InferEngine) (sid i64) (res SpecRes)) -> bool
+    (let* ((pager (inferengine-pager eng))
+           (plan (specres-plan res))
+           (free (kp/kvpagerstate-free-list pager))
+           (cops (flatten-copy-ops (kp/kvapplyplan-copy-ops plan) nil))
+           (own (if (null cops)
+                  (kp/pager-seq-block-table pager sid (kp/pagedkvconfig-max-blocks-per-seq (kp/kvpagerstate-cfg pager)))
+                  nil)))
+      (and (blocks-within (copy-dsts cops nil) free nil)
+           (blocks-within (slot-blocks (flatten-write-slots (kp/kvapplyplan-write-slots plan) nil) nil) free own))))
+
+  ;; Reserves n tentative writes for sid and returns (ok . res) only when spec-res-safe-p holds,
+  ;; else (ok . nil): the caller then speculates less instead of overwriting a cached block.
+  (def- spec-reserve-safe ((eng InferEngine) (sid i64) (n i64)) -> (pair sym any)
+    (if (fx<= n 0) (ok nil)
+      (let ((rr (spec-reserve eng sid n)))
+        (if (and (ok-p rr) (spec-res-safe-p eng sid (cdr rr))) rr (ok nil)))))
+
+  ;; Commits the verified first keep tokens of a safe reservation res that wrote toks-all (res nil or
+  ;; keep 0 commits nothing). Nothing tentative reaches the Radix prefix cache: a fresh keep-token
+  ;; prepare must reuse exactly the reserved slots and CoW copies (the KV is already written there),
+  ;; and if it ever does not, the verified tokens are recomputed through a committed forward.
+  (def- spec-commit! ((eng InferEngine) (sid i64) (res (? SpecRes)) (toks-all (list i64)) (keep i64))
+    -> (pair sym any) (!io !fs !net !try)
+    (cond
+      ((or (null res) (fx<= keep 0)) (ok eng))
+      ((fx>= keep (length toks-all))
+       (let ((rc (kp/pager-commit-writes (specres-pager res) (list (cons sid toks-all)))))
+         (if (not (ok-p rc)) rc (ok (eng-with-pager eng (cdr rc))))))
+      (t
+       (let* ((plan (specres-plan res))
+              (rp (kp/pager-prepare-writes (inferengine-pager eng) (list (cons sid keep))))
+              (prefix-ok (and (ok-p rp)
+                              (equal (flatten-copy-ops (kp/kvapplyplan-copy-ops (cdr (cdr rp))) nil)
+                                     (flatten-copy-ops (kp/kvapplyplan-copy-ops plan) nil))
+                              (equal (flatten-write-slots (kp/kvapplyplan-write-slots (cdr (cdr rp))) nil)
+                                     (take-i64 (flatten-write-slots (kp/kvapplyplan-write-slots plan) nil) (fx* 2 keep))))))
+         (if prefix-ok
+           (let ((rc (kp/pager-commit-writes (car (cdr rp)) (list (cons sid (take-i64 toks-all keep))))))
+             (if (not (ok-p rc)) rc (ok (eng-with-pager eng (cdr rc)))))
+           (let ((rf (spec-forward! eng sid (take-i64 toks-all keep) nil nil)))
+             (if (not (ok-p rf)) rf (ok (car (cdr rf))))))))))
+
+  ;; One speculative round with pending (emitted, not yet in either KV cache). The draft first consumes
+  ;; d-feed (verified tokens only, so that forward commits normally) and picks its first proposal; any
+  ;; further proposals run inside a safe tentative reservation, as does the target's verification of
+  ;; pending plus every proposal in one multi-query forward. k-eff = min(kcur, budget - 1); when no
+  ;; room or no safe reservation remains it is one plain target step. kcur (1 <= kcur <= k) adapts per
+  ;; round: it starts at 1, grows by one after a fully accepted round, and otherwise drops to one past
+  ;; the accepted prefix, so drafting stops paying for proposals a weak draft keeps losing.
+  (def- spec-round! ((d-eng InferEngine) (d-sid i64) (t-eng InferEngine) (t-sid i64)
+                     (cfg samp/SamplingConfig) (eos-ids (list i64)) (k i64) (kcur i64) (n-max i64) (greedy bool)
+                     (pending i64) (d-feed (list i64)) (acc (list i64)) (n i64) (seen (map i64 i64))
+                     (accepted i64) (drafted i64) (rounds i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((k-eff (if (fx< kcur (fx- n-max (fx+ n 1))) kcur (fx- n-max (fx+ n 1)))))
+      (if (fx<= k-eff 0)
+        (spec-plain-step! d-eng d-sid t-eng t-sid cfg eos-ids k kcur n-max greedy pending d-feed acc n seen
+                          accepted drafted rounds)
+        (let ((rd (spec-forward! d-eng d-sid d-feed nil greedy)))
+          (if (not (ok-p rd)) rd
+            (let ((p1 (spec-pick (car (cdr (cdr rd))) cfg seen)))
+              (if (not (ok-p p1)) p1
+                (let* ((d-eng2 (car (cdr rd)))
+                       (rdr (spec-reserve-safe d-eng2 d-sid (fx- k-eff 1))))
+                  (if (not (ok-p rdr)) rdr
+                    (let* ((d-res (cdr rdr))
+                           (rp (if (null d-res) (ok nil)
+                                 (spec-propose! d-eng2 d-res cfg greedy (cdr p1) 0 (fx- k-eff 1)
+                                                (seen-inc seen (cdr p1)) nil))))
+                      (if (not (ok-p rp)) rp
+                        (let* ((props (cons (cdr p1) (cdr rp)))
+                               (k2 (length props))
+                               (t-toks (cons pending props))
+                               (rtr (spec-reserve-safe t-eng t-sid (fx+ k2 1))))
+                          (cond
+                            ((not (ok-p rtr)) rtr)
+                            ;; No safe target reservation: one plain step; the draft already holds pending.
+                            ((null (cdr rtr))
+                             (spec-plain-step! d-eng2 d-sid t-eng t-sid cfg eos-ids k kcur n-max greedy pending nil
+                                               acc n seen accepted drafted rounds))
+                            (t
+                             (let ((rv (spec-run! t-eng (cdr rtr) t-toks 0 t greedy)))
+                               (if (not (ok-p rv)) rv
+                                 (spec-verify! d-eng2 d-sid d-res (take-i64 props (fx- k2 1))
+                                               t-eng t-sid (cdr rtr) t-toks
+                                               cfg eos-ids k k2 n-max greedy props props (cdr rv)
+                                               acc n seen 0 accepted (fx+ drafted k2) (fx+ rounds 1))))))))))))))))))
+
+  ;; One plain (committed) target step for pending; d-feed (the draft's unconsumed verified tokens,
+  ;; ending in pending or empty) gains the new token for the draft's next round.
+  (def- spec-plain-step! ((d-eng InferEngine) (d-sid i64) (t-eng InferEngine) (t-sid i64)
+                          (cfg samp/SamplingConfig) (eos-ids (list i64)) (k i64) (kcur i64) (n-max i64)
+                          (greedy bool) (pending i64) (d-feed (list i64)) (acc (list i64)) (n i64)
+                          (seen (map i64 i64)) (accepted i64) (drafted i64) (rounds i64))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((rt (spec-forward! t-eng t-sid (list pending) nil greedy)))
+      (if (not (ok-p rt)) rt
+        (let ((pt (spec-pick (car (cdr (cdr rt))) cfg seen)))
+          (if (not (ok-p pt)) pt
+            (spec-emit d-eng d-sid (car (cdr rt)) t-sid cfg eos-ids k kcur n-max greedy (cdr pt)
+                       (list-append d-feed (list (cdr pt))) acc n seen accepted drafted (fx+ rounds 1)))))))
+
+  ;; Runs draft proposal steps j (feeding prev, the previous proposal, at reserved offset j) until left
+  ;; proposals exist, picking each greedily with the repetition counts it would see if accepted;
+  ;; returns (ok . later-proposals).
+  (def- spec-propose! ((d-eng InferEngine) (res SpecRes) (cfg samp/SamplingConfig) (greedy bool)
+                       (prev i64) (j i64) (left i64) (seen (map i64 i64)) (props-rev (list i64)))
+    -> (pair sym any) (!io !fs !net !try)
+    (if (fx>= j left) (ok (rev props-rev nil))
+      (let ((rd (spec-run! d-eng res (list prev) j nil greedy)))
+        (if (not (ok-p rd)) rd
+          (let ((pd (spec-pick (car (cdr rd)) cfg seen)))
+            (if (not (ok-p pd)) pd
+              (spec-propose! d-eng res cfg greedy (cdr pd) (fx+ j 1) left
+                             (seen-inc seen (cdr pd)) (cons (cdr pd) props-rev))))))))
+
+  ;; Walks the verify rows: row i is the target's next-token result after pending and props[0..i).
+  ;; Each target choice is emitted (stopping on EOS or budget drops both safe reservations and
+  ;; reclaims the sequences); a choice equal to the proposal accepts it, otherwise the choice is the
+  ;; correction. Then each cache commits only its verified tokens (the target's pending plus accepted
+  ;; proposals, the draft's accepted tentative proposals d-toks); a fully accepted round leaves the
+  ;; last proposal queued for the draft.
+  (def- spec-verify! ((d-eng InferEngine) (d-sid i64) (d-res (? SpecRes)) (d-toks (list i64))
+                      (t-eng InferEngine) (t-sid i64) (t-res SpecRes) (t-toks (list i64))
+                      (cfg samp/SamplingConfig) (eos-ids (list i64)) (k i64) (k-eff i64) (n-max i64) (greedy bool)
+                      (all-props (list i64)) (props (list i64)) (rows (list any))
+                      (acc (list i64)) (n i64) (seen (map i64 i64)) (a i64)
+                      (accepted i64) (drafted i64) (rounds i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((pt (spec-pick (car rows) cfg seen)))
+      (if (not (ok-p pt)) pt
+        (let* ((tok (cdr pt))
+               (agree (and (not (null props)) (fx= tok (car props))))
+               (acc2 (cons tok acc))
+               (n2 (fx+ n 1))
+               (stop (member-i64 tok eos-ids)))
+          (cond
+            ((or stop (fx>= n2 n-max))
+             (spec-finalize d-eng d-sid t-eng t-sid (rev acc2 nil) (if agree (fx+ accepted (fx+ a 1)) (fx+ accepted a))
+                            drafted rounds (if stop 'stop 'length)))
+            (agree
+             (spec-verify! d-eng d-sid d-res d-toks t-eng t-sid t-res t-toks cfg eos-ids k k-eff n-max greedy
+                           all-props (cdr props) (cdr rows) acc2 n2 (seen-inc seen tok) (fx+ a 1) accepted drafted rounds))
+            (t
+             ;; tok is the correction (a < k-eff) or the bonus after a fully accepted round (a == k-eff).
+             (let ((rtc (spec-commit! t-eng t-sid t-res t-toks (fx+ a 1))))
+               (if (not (ok-p rtc)) rtc
+                 (let ((rdc (spec-commit! d-eng d-sid d-res d-toks (if (fx< a k-eff) a (fx- k-eff 1)))))
+                   (if (not (ok-p rdc)) rdc
+                     (spec-round! (cdr rdc) d-sid (cdr rtc) t-sid cfg eos-ids k
+                                  (if (null props) (if (fx< k-eff k) (fx+ k-eff 1) k) (fx+ a 1))
+                                  n-max greedy tok
+                                  (if (null props) (list (last-i64 all-props) tok) (list tok))
+                                  acc2 n2 (seen-inc seen tok) (fx+ accepted a) drafted rounds)))))))))))
+
+  ;; Reclaims both run-local sequences and returns the emitted tokens with real proposal, acceptance,
+  ;; and round counters.
   (def- spec-finalize ((d-eng InferEngine) (d-sid i64)
                        (t-eng InferEngine) (t-sid i64)
-                       (tokens (list i64)) (rounds i64) (accepted i64) (reason sym))
+                       (tokens (list i64)) (accepted i64) (drafted i64) (rounds i64) (reason sym))
     -> (pair sym any)
     (let ((d-pager (kp/pager-free-seq (inferengine-pager d-eng) d-sid))
           (t-pager (kp/pager-free-seq (inferengine-pager t-eng) t-sid)))
-      (ok (list tokens accepted rounds rounds reason
+      (ok (list tokens accepted drafted rounds reason
                 (eng-with-pager d-eng d-pager) (eng-with-pager t-eng t-pager)))))
 
   ;; ---------------------------------------------------------------------------
@@ -1545,8 +1780,10 @@
   (def- free-all-weight-snaps ((sess rt/RtSession) (snaps (list WeightSnapshot)) (acc (pair sym any)))
     -> (pair sym any) (!io !fs !net !try)
     (if (null snaps) acc
-      (let ((rf (mdl/infer-free-weights! sess (weightsnapshot-weights (car snaps)))))
-        (free-all-weight-snaps sess (cdr snaps) (if (ok-p acc) rf acc)))))
+      (let* ((rf (mdl/infer-free-weights! sess (weightsnapshot-weights (car snaps))))
+             (rp (mdl/infer-free-fwd-plan! sess (weightsnapshot-plan (car snaps)))))
+        (free-all-weight-snaps sess (cdr snaps)
+                               (cond ((not (ok-p acc)) acc) ((not (ok-p rf)) rf) (t rp))))))
 
   ;; Frees all adapter snapshots, keeping the first failure in acc while still freeing the rest.
   (def- free-all-adapter-snaps ((sess rt/RtSession) (snaps (list AdapterSnapshot)) (acc (pair sym any)))

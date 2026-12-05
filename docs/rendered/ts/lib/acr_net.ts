@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 95 fns, 0 structs | 55 effectful]
+// [Alien pure view (ts) | 106 fns, 0 structs | 55 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -65,6 +65,9 @@ export namespace acr_net {
 
   /** Numeric scanner result pairing next byte offset (or run start) with parsed value (or run length). */
   export type ParsePosVal = [bigint, bigint];
+
+  /** Parsed RFC-1035 DNS answer section pairing next byte offset with resolved IP strings. */
+  export type DnsAnswersRes = [bigint, readonly string[]];
 
   /** Parsed RFC-1035 DNS response pairing status symbol 'ok with resolved IP strings. */
   export type DnsParsedResp = [string, readonly string[]];
@@ -551,6 +554,80 @@ export namespace acr_net {
     return __acr_rt_udp_close(fd);
   }
 
+  /** Scan dotted-decimal IPv4 octets in s[pos..end) without allocating intermediate pairs. */
+  // local
+  function ipv4LitScan(s: string, pos: bigint, end: bigint, oct: bigint, acc: bigint, nd: bigint): boolean {
+    if ((pos >= end)) {
+      return (al_bool((oct === 3n)) && al_bool((nd > 0n)));
+    } else {
+      const c = al_at(s, pos);
+      if (((c >= 48n) && (c <= 57n))) {
+        const nv = al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n))));
+        if (((nv > 255n) || (nd >= 3n))) {
+          return null;
+        } else {
+          return ipv4LitScan(s, al_wrap((pos + 1n)), end, oct, nv, al_wrap((nd + 1n)));
+        }
+      } else if (((c === 46n) && (nd > 0n) && (oct < 3n))) {
+        return ipv4LitScan(s, al_wrap((pos + 1n)), end, al_wrap((oct + 1n)), 0n, 0n);
+      } else {
+        return null;
+      }
+    }
+  }
+
+  /** Return t iff s[start..end) is a valid dotted-decimal IPv4 literal without allocating substrings. */
+  // local
+  function ipv4LitRangeP(s: string, start: bigint, end: bigint): boolean {
+    const n = al_wrap((end - start));
+    if (((n < 7n) || (n > 15n))) {
+      return null;
+    } else {
+      return ipv4LitScan(s, start, end, 0n, 0n, 0n);
+    }
+  }
+
+  /** Return t iff already-validated IPv4 literal s has no leading zeros in any octet (already canonical). */
+  // local
+  function ipv4CanonicalP(s: string, pos: bigint, n: bigint, atStart: boolean): boolean {
+    if ((pos >= n)) {
+      return true;
+    } else {
+      const c = al_at(s, pos);
+      if ((c === 46n)) {
+        return ipv4CanonicalP(s, al_wrap((pos + 1n)), n, true);
+      } else if ((al_truthy(atStart) &&
+        (c === 48n) &&
+        (al_wrap((pos + 1n)) < n) &&
+        (!(al_at(s, al_wrap((pos + 1n))) === 46n)))) {
+        return null;
+      } else {
+        return ipv4CanonicalP(s, al_wrap((pos + 1n)), n, null);
+      }
+    }
+  }
+
+  /** Return t iff s contains any ASCII uppercase letter A..Z. */
+  // local
+  function dnsHasUpperP(s: string, pos: bigint, n: bigint): boolean {
+    if ((pos >= n)) {
+      return null;
+    } else {
+      const c = al_at(s, pos);
+      if (((c >= 65n) && (c <= 90n))) {
+        return true;
+      } else {
+        return dnsHasUpperP(s, al_wrap((pos + 1n)), n);
+      }
+    }
+  }
+
+  /** Return t iff s is a valid dotted-decimal IPv4 literal (e.g. "127.0.0.1"). */
+  // local
+  function ipv4LiteralP(s: string): boolean {
+    return ipv4LitRangeP(s, 0n, al_len(s));
+  }
+
   /** Parse one decimal IPv4 octet starting at pos, returning (cons next-pos val) or nil. */
   // local
   function ipv4ParseOct(s: string, pos: bigint, n: bigint, acc: bigint, nd: bigint): ParsePosVal | null {
@@ -577,35 +654,6 @@ export namespace acr_net {
     }
   }
 
-  /** Check whether s[pos..n) consists of rem remaining dotted-decimal IPv4 octets. */
-  // local
-  function ipv4LitLoop(s: string, pos: bigint, n: bigint, oct: bigint): boolean {
-    const r = ipv4ParseOct(s, pos, n, 0n, 0n);
-    if ((r === null)) {
-      return null;
-    } else {
-      const npos = head(r);
-      if ((oct === 3n)) {
-        return al_bool((npos === n));
-      } else if (((npos < n) && (al_at(s, npos) === 46n))) {
-        return ipv4LitLoop(s, al_wrap((npos + 1n)), n, al_wrap((oct + 1n)));
-      } else {
-        return null;
-      }
-    }
-  }
-
-  /** Return t iff s is a valid dotted-decimal IPv4 literal (e.g. "127.0.0.1"). */
-  // local
-  function ipv4LiteralP(s: string): boolean {
-    const n = al_len(s);
-    if (((n < 7n) || (n > 15n))) {
-      return null;
-    } else {
-      return ipv4LitLoop(s, 0n, n, 0n);
-    }
-  }
-
   /** Return t iff byte c is an ASCII hexadecimal digit. */
   // local
   function hexDigitP(c: bigint): boolean {
@@ -615,32 +663,32 @@ export namespace acr_net {
     );
   }
 
-  /** Scan 1..4 hex digits starting at pos, returning (cons next-pos count) or nil if > 4 digits. */
+  /** Scan 1..4 ASCII hex digits in s[pos..end), returning the next byte offset or -1 if invalid. */
   // local
-  function ipv6ScanHex(s: string, pos: bigint, n: bigint, nd: bigint): ParsePosVal | null {
-    if ((pos >= n)) {
+  function ipv6ScanHexEnd(s: string, pos: bigint, end: bigint, nd: bigint): bigint {
+    if ((pos >= end)) {
       if ((nd > 0n)) {
-        return cons(pos, nd);
+        return pos;
       } else {
-        return null;
+        return -1n;
       }
     } else if (al_truthy(hexDigitP(al_at(s, pos)))) {
       if ((nd >= 4n)) {
-        return null;
+        return -1n;
       } else {
-        return ipv6ScanHex(s, al_wrap((pos + 1n)), n, al_wrap((nd + 1n)));
+        return ipv6ScanHexEnd(s, al_wrap((pos + 1n)), end, al_wrap((nd + 1n)));
       }
     } else if ((nd > 0n)) {
-      return cons(pos, nd);
+      return pos;
     } else {
-      return null;
+      return -1n;
     }
   }
 
-  /** Validate IPv6 groups starting at pos with ng groups seen and has-dc tracking "::". */
+  /** Validate IPv6 groups in s[pos..end) with ng groups seen and has-dc tracking "::", zero allocations. */
   // local
-  function ipv6LitLoop(s: string, pos: bigint, n: bigint, ng: bigint, hasDc: boolean): boolean {
-    if ((pos >= n)) {
+  function ipv6LitLoop(s: string, pos: bigint, end: bigint, ng: bigint, hasDc: boolean): boolean {
+    if ((pos >= end)) {
       if (al_truthy(hasDc)) {
         return al_bool((ng < 8n));
       } else {
@@ -649,63 +697,66 @@ export namespace acr_net {
     } else if ((ng >= 8n)) {
       return null;
     } else {
-      const r = ipv6ScanHex(s, pos, n, 0n);
-      if ((r === null)) {
+      const npos = ipv6ScanHexEnd(s, pos, end, 0n);
+      if ((npos < 0n)) {
         return null;
-      } else {
-        const npos = head(r);
-        if (((npos < n) && (al_at(s, npos) === 46n))) {
-          return (
-            al_truthy(((ng > 0n) ? true : hasDc))
-              ? (
-                (ng <= 6n)
-                  ? (
-                    al_truthy(ipv4LiteralP(al_sub(s, pos, n)))
-                      ? (al_truthy(hasDc) ? al_bool((al_wrap((ng + 2n)) < 8n)) : al_bool((al_wrap((ng + 2n)) === 8n)))
-                      : null
-                  )
-                  : null
-              )
-              : null
-          );
-        } else if ((npos === n)) {
-          if (al_truthy(hasDc)) {
-            return al_bool((al_wrap((ng + 1n)) < 8n));
-          } else {
-            return al_bool((al_wrap((ng + 1n)) === 8n));
-          }
-        } else if ((!(al_at(s, npos) === 58n))) {
-          return null;
-        } else if ((al_wrap((npos + 1n)) === n)) {
-          return null;
-        } else if ((al_at(s, al_wrap((npos + 1n))) === 58n)) {
-          if (al_truthy(hasDc)) {
-            return null;
-          } else {
-            return ipv6LitLoop(s, al_wrap((npos + 2n)), n, al_wrap((ng + 1n)), true);
-          }
+      } else if (((npos < end) && (al_at(s, npos) === 46n))) {
+        return (
+          al_truthy(((ng > 0n) ? true : hasDc))
+            ? (
+              (ng <= 6n)
+                ? (
+                  al_truthy(ipv4LitRangeP(s, pos, end))
+                    ? (al_truthy(hasDc) ? al_bool((al_wrap((ng + 2n)) < 8n)) : al_bool((al_wrap((ng + 2n)) === 8n)))
+                    : null
+                )
+                : null
+            )
+            : null
+        );
+      } else if ((npos === end)) {
+        if (al_truthy(hasDc)) {
+          return al_bool((al_wrap((ng + 1n)) < 8n));
         } else {
-          return ipv6LitLoop(s, al_wrap((npos + 1n)), n, al_wrap((ng + 1n)), hasDc);
+          return al_bool((al_wrap((ng + 1n)) === 8n));
         }
+      } else if ((!(al_at(s, npos) === 58n))) {
+        return null;
+      } else if ((al_wrap((npos + 1n)) === end)) {
+        return null;
+      } else if ((al_at(s, al_wrap((npos + 1n))) === 58n)) {
+        if (al_truthy(hasDc)) {
+          return null;
+        } else {
+          return ipv6LitLoop(s, al_wrap((npos + 2n)), end, al_wrap((ng + 1n)), true);
+        }
+      } else {
+        return ipv6LitLoop(s, al_wrap((npos + 1n)), end, al_wrap((ng + 1n)), hasDc);
       }
+    }
+  }
+
+  /** Return t iff s[start..end) is a valid IPv6 literal without allocating substrings. */
+  // local
+  function ipv6LitRangeP(s: string, start: bigint, end: bigint): boolean {
+    const n = al_wrap((end - start));
+    if (((n < 2n) || (n > 45n))) {
+      return null;
+    } else if ((al_at(s, start) === 58n)) {
+      if ((al_at(s, al_wrap((start + 1n))) === 58n)) {
+        return ipv6LitLoop(s, al_wrap((start + 2n)), end, 0n, true);
+      } else {
+        return null;
+      }
+    } else {
+      return ipv6LitLoop(s, start, end, 0n, null);
     }
   }
 
   /** Return t iff s is a valid IPv6 literal (full, compressed ::, or IPv4-mapped). */
   // local
   function ipv6LiteralP(s: string): boolean {
-    const n = al_len(s);
-    if (((n < 2n) || (n > 45n))) {
-      return null;
-    } else if ((al_at(s, 0n) === 58n)) {
-      if ((al_at(s, 1n) === 58n)) {
-        return ipv6LitLoop(s, 2n, n, 0n, true);
-      } else {
-        return null;
-      }
-    } else {
-      return ipv6LitLoop(s, 0n, n, 0n, null);
-    }
+    return ipv6LitRangeP(s, 0n, al_len(s));
   }
 
   /** Collect the decimal octet values of a validated dotted-decimal IPv4 literal s[pos..n). */
@@ -782,18 +833,6 @@ export namespace acr_net {
     }
   }
 
-  /** Split s[pos..end) on horizontal whitespace into a list of non-empty tokens. */
-  // local
-  function dnsSplitWs(s: string, pos: bigint, end: bigint, acc: readonly string[]): readonly string[] {
-    const p0 = dnsSkipWs(s, pos, end);
-    if ((p0 >= end)) {
-      return reverse(acc);
-    } else {
-      const p1 = dnsScanTok(s, p0, end);
-      return dnsSplitWs(s, p1, end, cons(al_sub(s, p0, p1), acc));
-    }
-  }
-
   /** Find the next newline byte (10) in s[pos..n), returning n if none. */
   // local
   function dnsFindNl(s: string, pos: bigint, n: bigint): bigint {
@@ -817,36 +856,64 @@ export namespace acr_net {
     }
   }
 
-  /** Return t iff any hostname token in names matches target-lc case-insensitively. */
+  /** Return t iff s[pos..pos+tlen) equals already-lowercased target-lc ASCII case-insensitively. */
   // local
-  function dnsHostMatchP(targetLc: string, names: readonly string[]): boolean {
-    if ((names === null)) {
-      return null;
-    } else if (al_equal(targetLc, stringDowncase(head(names)))) {
+  function dnsAsciiEqLcP(s: string, pos: bigint, targetLc: string, ti: bigint, tlen: bigint): boolean {
+    if ((ti >= tlen)) {
       return true;
     } else {
-      return dnsHostMatchP(targetLc, tail(names));
+      const c0 = al_at(s, al_wrap((pos + ti)));
+      const c = (((c0 >= 65n) && (c0 <= 90n)) ? al_wrap((c0 + 32n)) : c0);
+      if ((c === al_at(targetLc, ti))) {
+        return dnsAsciiEqLcP(s, pos, targetLc, al_wrap((ti + 1n)), tlen);
+      } else {
+        return null;
+      }
     }
   }
 
-  /** Scan /etc/hosts lines collecting all IP addresses matching target-lc. */
+  /** Scan whitespace-separated hostname tokens in txt[pos..lim) for an ASCII case-insensitive match to target-lc. */
   // local
-  function dnsHostsLoop(txt: string, pos: bigint, n: bigint, targetLc: string, acc: readonly string[]): readonly string[] {
+  function dnsHostsLineMatchP(txt: string, pos: bigint, lim: bigint, targetLc: string, tlen: bigint): boolean {
+    const p0 = dnsSkipWs(txt, pos, lim);
+    if ((p0 >= lim)) {
+      return null;
+    } else {
+      const p1 = dnsScanTok(txt, p0, lim);
+      if (((al_wrap((p1 - p0)) === tlen) && al_truthy(dnsAsciiEqLcP(txt, p0, targetLc, 0n, tlen)))) {
+        return true;
+      } else {
+        return dnsHostsLineMatchP(txt, p1, lim, targetLc, tlen);
+      }
+    }
+  }
+
+  /** Scan /etc/hosts lines collecting all IP addresses matching target-lc without allocating on skipped lines. */
+  // local
+  function dnsHostsLoop(txt: string, pos: bigint, n: bigint, targetLc: string, tlen: bigint, acc: readonly string[]): readonly string[] {
     if ((pos >= n)) {
       return reverse(acc);
     } else {
       const nl = dnsFindNl(txt, pos, n);
       const lim = dnsStripComment(txt, pos, nl, null);
-      const toks = dnsSplitWs(txt, pos, lim, null);
       const nextPos = ((nl < n) ? al_wrap((nl + 1n)) : n);
-      if ((pairp(toks) &&
-        pairp(tail(toks)) &&
-        (al_truthy(ipv4LiteralP(head(toks))) || al_truthy(ipv6LiteralP(head(toks)))) &&
-        al_truthy(dnsHostMatchP(targetLc, tail(toks))) &&
-        (!(al_truthy(dnsStrMemP(head(toks), acc)))))) {
-        return dnsHostsLoop(txt, nextPos, n, targetLc, cons(head(toks), acc));
+      const ip0 = dnsSkipWs(txt, pos, lim);
+      if ((ip0 >= lim)) {
+        return dnsHostsLoop(txt, nextPos, n, targetLc, tlen, acc);
       } else {
-        return dnsHostsLoop(txt, nextPos, n, targetLc, acc);
+        const ip1 = dnsScanTok(txt, ip0, lim);
+        if (((ip1 < lim) &&
+          al_truthy(dnsHostsLineMatchP(txt, ip1, lim, targetLc, tlen)) &&
+          (al_truthy(ipv4LitRangeP(txt, ip0, ip1)) || al_truthy(ipv6LitRangeP(txt, ip0, ip1))))) {
+          const ip = al_sub(txt, ip0, ip1);
+          if (al_truthy(dnsStrMemP(ip, acc))) {
+            return dnsHostsLoop(txt, nextPos, n, targetLc, tlen, acc);
+          } else {
+            return dnsHostsLoop(txt, nextPos, n, targetLc, tlen, cons(ip, acc));
+          }
+        } else {
+          return dnsHostsLoop(txt, nextPos, n, targetLc, tlen, acc);
+        }
       }
     }
   }
@@ -859,11 +926,13 @@ export namespace acr_net {
     if ((al_len(txt) === 0n)) {
       return null;
     } else {
-      return dnsHostsLoop(txt, 0n, al_len(txt), stringDowncase(host), null);
+      const hlen = al_len(host);
+      const lc = (al_truthy(dnsHasUpperP(host, 0n, hlen)) ? stringDowncase(host) : host);
+      return dnsHostsLoop(txt, 0n, al_len(txt), lc, hlen, null);
     }
   }
 
-  /** Scan /etc/resolv.conf lines collecting valid nameserver IP strings. */
+  /** Scan /etc/resolv.conf lines collecting valid nameserver IP strings without allocating on skipped lines. */
   // local
   function dnsResolvLoop(txt: string, pos: bigint, n: bigint, acc: readonly string[]): readonly string[] {
     if ((pos >= n)) {
@@ -871,16 +940,32 @@ export namespace acr_net {
     } else {
       const nl = dnsFindNl(txt, pos, n);
       const lim = dnsStripComment(txt, pos, nl, true);
-      const toks = dnsSplitWs(txt, pos, lim, null);
       const nextPos = ((nl < n) ? al_wrap((nl + 1n)) : n);
-      if ((pairp(toks) &&
-        pairp(tail(toks)) &&
-        al_equal(head(toks), "nameserver") &&
-        (al_truthy(ipv4LiteralP(nth(1n, toks))) || al_truthy(ipv6LiteralP(nth(1n, toks)))) &&
-        (!(al_truthy(dnsStrMemP(nth(1n, toks), acc)))))) {
-        return dnsResolvLoop(txt, nextPos, n, cons(nth(1n, toks), acc));
-      } else {
+      const k0 = dnsSkipWs(txt, pos, lim);
+      if ((k0 >= lim)) {
         return dnsResolvLoop(txt, nextPos, n, acc);
+      } else {
+        const k1 = dnsScanTok(txt, k0, lim);
+        if (((al_wrap((k1 - k0)) === 10n) && al_truthy(stringEqAt(txt, k0, "nameserver")))) {
+          const v0 = dnsSkipWs(txt, k1, lim);
+          if ((v0 >= lim)) {
+            return dnsResolvLoop(txt, nextPos, n, acc);
+          } else {
+            const v1 = dnsScanTok(txt, v0, lim);
+            if ((al_truthy(ipv4LitRangeP(txt, v0, v1)) || al_truthy(ipv6LitRangeP(txt, v0, v1)))) {
+              const ip = al_sub(txt, v0, v1);
+              if (al_truthy(dnsStrMemP(ip, acc))) {
+                return dnsResolvLoop(txt, nextPos, n, acc);
+              } else {
+                return dnsResolvLoop(txt, nextPos, n, cons(ip, acc));
+              }
+            } else {
+              return dnsResolvLoop(txt, nextPos, n, acc);
+            }
+          }
+        } else {
+          return dnsResolvLoop(txt, nextPos, n, acc);
+        }
       }
     }
   }
@@ -897,19 +982,28 @@ export namespace acr_net {
     }
   }
 
-  /** Encode an unsigned 16-bit integer as a 2-byte big-endian string. */
-  // local
-  function dnsU16Bytes(v: bigint): string {
-    return bytesConcat([bytesByte(((v >> 8n) & 255n)), bytesByte((v & 255n))]);
-  }
-
   /** Read an unsigned 16-bit big-endian integer from pkt at byte offset off. */
   // local
   function dnsReadU16(pkt: string, off: bigint): bigint {
     return (al_wrap((al_at(pkt, off) << 8n)) | al_at(pkt, al_wrap((off + 1n))));
   }
 
-  /** Encode dot-separated hostname labels into RFC-1035 wire QNAME chunks. */
+  /** Return t iff s[pos..end) contains no NUL, ASCII control characters, whitespace, or DEL. */
+  // local
+  function dnsBytesCleanP(s: string, pos: bigint, end: bigint): boolean {
+    if ((pos >= end)) {
+      return true;
+    } else {
+      const c = al_at(s, pos);
+      if (((c <= 32n) || (c === 127n))) {
+        return null;
+      } else {
+        return dnsBytesCleanP(s, al_wrap((pos + 1n)), end);
+      }
+    }
+  }
+
+  /** Encode dot-separated hostname labels into RFC-1035 wire QNAME chunks, rejecting empty or control bytes. */
   // local
   function dnsEncodeLabels(s: string, pos: bigint, n: bigint, acc: readonly string[]): string | null {
     if ((pos >= n)) {
@@ -919,7 +1013,7 @@ export namespace acr_net {
       const dot = (((dot0 >= 0n) && (dot0 < n)) ? dot0 : -1n);
       const end = ((dot < 0n) ? n : dot);
       const llen = al_wrap((end - pos));
-      if (((llen <= 0n) || (llen > 63n))) {
+      if (((llen <= 0n) || (llen > 63n) || (!(al_truthy(dnsBytesCleanP(s, pos, end)))))) {
         return null;
       } else {
         const acc1 = cons(al_sub(s, pos, end), cons(bytesByte(llen), acc));
@@ -932,7 +1026,7 @@ export namespace acr_net {
     }
   }
 
-  /** Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname or empty labels. */
+  /** Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname, empty labels, or control bytes. */
   // local
   function dnsEncodeQname(host: string): string | null {
     const n0 = al_len(host);
@@ -944,51 +1038,45 @@ export namespace acr_net {
     }
   }
 
-  /** Build a complete RFC-1035 standard recursive DNS query packet (RD=1, QDCOUNT=1). */
+  /** Build a complete RFC-1035 standard recursive DNS query packet (RD=1, QDCOUNT=1) from an encoded qname. */
   // local
-  function dnsBuildQuery(txid: bigint, host: string, qtype: bigint): string | null {
-    const qname = dnsEncodeQname(host);
-    if ((qname === null)) {
-      return null;
-    } else {
-      return bytesConcat(
-        [
-          dnsU16Bytes(txid),
-          dnsU16Bytes(256n),
-          dnsU16Bytes(1n),
-          dnsU16Bytes(0n),
-          dnsU16Bytes(0n),
-          dnsU16Bytes(0n),
-          qname,
-          dnsU16Bytes(qtype),
-          dnsU16Bytes(1n)
-        ]
-      );
-    }
+  function dnsBuildQueryQname(txid: bigint, qname: string, qtype: bigint): string {
+    const hdr0 = bytesU32((((txid >> 8n) & 255n) | (al_wrap(((txid & 255n) << 8n)) | 65536n)));
+    const hdr1 = bytesU64(256n);
+    const tail_2 = bytesU32((((qtype >> 8n) & 255n) | (al_wrap(((qtype & 255n) << 8n)) | 16777216n)));
+    return (hdr0 + hdr1 + qname + tail_2);
   }
 
-  /** Validate a DNS name chain at off (>= 12, outside header) with bounded compression jumps (max 16). */
+  /**
+   * Validate a DNS name chain at off with segment lower bound base, cumulative wire length nlen <= 255,
+   * and strictly backward compression pointers (12 <= ptr < base, max 16 hops) preventing loops and forward jumps.
+   */
   // local
-  function dnsValidateName(pkt: string, off: bigint, plen: bigint, jumps: bigint): boolean {
+  function dnsValidateName(pkt: string, off: bigint, base: bigint, plen: bigint, nlen: bigint, jumps: bigint): boolean {
     if (((off < 12n) || (off >= plen) || (jumps > 16n))) {
       return null;
     } else {
       const b = al_at(pkt, off);
       if ((b === 0n)) {
-        return true;
+        return al_bool((al_wrap((nlen + 1n)) <= 255n));
       } else if (((b & 192n) === 192n)) {
         if ((al_wrap((off + 1n)) >= plen)) {
           return null;
         } else {
           const ptr = (al_wrap(((b & 63n) << 8n)) | al_at(pkt, al_wrap((off + 1n))));
-          return dnsValidateName(pkt, ptr, plen, al_wrap((jumps + 1n)));
+          if (((ptr < 12n) || (ptr >= base))) {
+            return null;
+          } else {
+            return dnsValidateName(pkt, ptr, ptr, plen, nlen, al_wrap((jumps + 1n)));
+          }
         }
       } else if (((b & 192n) === 0n)) {
+        const nlen1 = al_wrap((al_wrap((nlen + 1n)) + b));
         const next = al_wrap((al_wrap((off + 1n)) + b));
-        if ((next > plen)) {
+        if (((nlen1 > 254n) || (next >= plen))) {
           return null;
         } else {
-          return dnsValidateName(pkt, next, plen, jumps);
+          return dnsValidateName(pkt, next, base, plen, nlen1, jumps);
         }
       } else {
         return null;
@@ -996,32 +1084,42 @@ export namespace acr_net {
     }
   }
 
-  /** Skip an RFC-1035 domain name (handling 0xC0 compression pointers safely), returning next offset or -1. */
+  /**
+   * Skip an RFC-1035 domain name starting at off (segment start base, cumulative wire length nlen <= 255),
+   * rejecting forward/header/looping compression pointers and truncated labels. Returns next offset or -1.
+   */
   // local
-  function dnsSkipName(pkt: string, off: bigint, plen: bigint, jumps: bigint): bigint {
-    if (((off < 12n) || (off >= plen) || (jumps > 16n))) {
+  function dnsSkipName(pkt: string, off: bigint, base: bigint, plen: bigint, nlen: bigint): bigint {
+    if (((off < 12n) || (off >= plen))) {
       return -1n;
     } else {
       const b = al_at(pkt, off);
       if ((b === 0n)) {
-        return al_wrap((off + 1n));
+        if ((al_wrap((nlen + 1n)) <= 255n)) {
+          return al_wrap((off + 1n));
+        } else {
+          return -1n;
+        }
       } else if (((b & 192n) === 192n)) {
         if ((al_wrap((off + 1n)) >= plen)) {
           return -1n;
         } else {
           const ptr = (al_wrap(((b & 63n) << 8n)) | al_at(pkt, al_wrap((off + 1n))));
-          if (al_truthy(dnsValidateName(pkt, ptr, plen, al_wrap((jumps + 1n))))) {
+          if (((ptr < 12n) || (ptr >= base))) {
+            return -1n;
+          } else if (al_truthy(dnsValidateName(pkt, ptr, ptr, plen, nlen, 1n))) {
             return al_wrap((off + 2n));
           } else {
             return -1n;
           }
         }
       } else if (((b & 192n) === 0n)) {
+        const nlen1 = al_wrap((al_wrap((nlen + 1n)) + b));
         const next = al_wrap((al_wrap((off + 1n)) + b));
-        if ((next > plen)) {
+        if (((nlen1 > 254n) || (next >= plen))) {
           return -1n;
         } else {
-          return dnsSkipName(pkt, next, plen, jumps);
+          return dnsSkipName(pkt, next, base, plen, nlen1);
         }
       } else {
         return -1n;
@@ -1029,17 +1127,49 @@ export namespace acr_net {
     }
   }
 
-  /** Skip rem DNS question entries starting at off, returning next offset or -1 on error. */
+  /** Compare rem label bytes in pkt[po..) and qname[qo..) ASCII case-insensitively. */
   // local
-  function dnsSkipQuestions(pkt: string, off: bigint, plen: bigint, rem: bigint): bigint {
+  function dnsLabelEqCiP(pkt: string, po: bigint, qname: string, qo: bigint, rem: bigint): boolean {
     if ((rem <= 0n)) {
-      return off;
+      return true;
     } else {
-      const off1 = dnsSkipName(pkt, off, plen, 0n);
-      if (((off1 < 0n) || (al_wrap((off1 + 4n)) > plen))) {
+      const a0 = al_at(pkt, po);
+      const b0 = al_at(qname, qo);
+      const a = (((a0 >= 65n) && (a0 <= 90n)) ? al_wrap((a0 + 32n)) : a0);
+      const b = (((b0 >= 65n) && (b0 <= 90n)) ? al_wrap((b0 + 32n)) : b0);
+      if ((a === b)) {
+        return dnsLabelEqCiP(pkt, al_wrap((po + 1n)), qname, al_wrap((qo + 1n)), al_wrap((rem - 1n)));
+      } else {
+        return null;
+      }
+    }
+  }
+
+  /**
+   * Verify that the uncompressed Question QNAME at pkt[off..plen) matches wire qname case-insensitively.
+   * Returns the byte offset immediately after the Question QNAME, or -1 on mismatch or truncation.
+   */
+  // local
+  function dnsMatchQname(pkt: string, off: bigint, plen: bigint, qname: string, qoff: bigint, qlen: bigint): bigint {
+    if (((qoff >= qlen) || (off >= plen))) {
+      return -1n;
+    } else {
+      const qb = al_at(qname, qoff);
+      const pb = al_at(pkt, off);
+      if ((!(qb === pb))) {
+        return -1n;
+      } else if ((qb === 0n)) {
+        if ((al_wrap((qoff + 1n)) === qlen)) {
+          return al_wrap((off + 1n));
+        } else {
+          return -1n;
+        }
+      } else if (((al_wrap((al_wrap((qoff + 1n)) + qb)) > qlen) || (al_wrap((al_wrap((off + 1n)) + pb)) >= plen))) {
+        return -1n;
+      } else if ((!(al_truthy(dnsLabelEqCiP(pkt, al_wrap((off + 1n)), qname, al_wrap((qoff + 1n)), qb))))) {
         return -1n;
       } else {
-        return dnsSkipQuestions(pkt, al_wrap((off1 + 4n)), plen, al_wrap((rem - 1n)));
+        return dnsMatchQname(pkt, al_wrap((al_wrap((off + 1n)) + pb)), plen, qname, al_wrap((al_wrap((qoff + 1n)) + qb)), qlen);
       }
     }
   }
@@ -1050,19 +1180,44 @@ export namespace acr_net {
     return (String(al_at(pkt, off)) + "." + String(al_at(pkt, al_wrap((off + 1n)))) + "." + String(al_at(pkt, al_wrap((off + 2n)))) + "." + String(al_at(pkt, al_wrap((off + 3n)))));
   }
 
-  /** Format a 16-bit integer v in lowercase hexadecimal without leading zeros. */
+  /** Map a 4-bit nibble 0..15 to its lowercase ASCII hex byte code. */
   // local
-  function dnsHex16Loop(v: bigint, sh: bigint, started: boolean, acc: readonly string[]): string {
-    if ((sh < 0n)) {
-      return bytesConcat(reverse(acc));
+  function dnsHexNib(nib: bigint): bigint {
+    if ((nib < 10n)) {
+      return al_wrap((48n + nib));
     } else {
-      const nib = ((v >> (sh & 63n)) & 15n);
-      if (((!(nib === 0n)) || al_truthy(started) || (sh === 0n))) {
-        const ch = ((nib < 10n) ? al_wrap((48n + nib)) : al_wrap((87n + nib)));
-        return dnsHex16Loop(v, al_wrap((sh - 4n)), true, cons(bytesByte(ch), acc));
+      return al_wrap((87n + nib));
+    }
+  }
+
+  /** Format a 16-bit integer v in lowercase hexadecimal without leading zeros using at most one slice. */
+  // local
+  function dnsHex16(v: bigint): string {
+    if ((v < 16n)) {
+      return bytesByte(dnsHexNib(v));
+    } else {
+      const c0 = dnsHexNib(((v >> 12n) & 15n));
+      const c1 = dnsHexNib(((v >> 8n) & 15n));
+      const c2 = dnsHexNib(((v >> 4n) & 15n));
+      const c3 = dnsHexNib((v & 15n));
+      const w4 = bytesU32((c0 | (al_wrap((c1 << 8n)) | (al_wrap((c2 << 16n)) | al_wrap((c3 << 24n))))));
+      if ((v >= 4096n)) {
+        return w4;
+      } else if ((v >= 256n)) {
+        return al_sub(w4, 1n, 4n);
       } else {
-        return dnsHex16Loop(v, al_wrap((sh - 4n)), null, acc);
+        return al_sub(w4, 2n, 4n);
       }
+    }
+  }
+
+  /** Drop k leading elements from a list of 16-bit words. */
+  // local
+  function dnsDropWords(ws: readonly bigint[], k: bigint): readonly bigint[] {
+    if (((k <= 0n) || (ws === null))) {
+      return ws;
+    } else {
+      return dnsDropWords(tail(ws), al_wrap((k - 1n)));
     }
   }
 
@@ -1091,18 +1246,18 @@ export namespace acr_net {
     }
   }
 
-  /** Emit canonical RFC-5952 IPv6 text chunks from 8 16-bit groups. */
+  /** Emit canonical RFC-5952 IPv6 text chunks from remaining 16-bit groups starting at index i. */
   // local
   function dnsFmtIpv6Loop(ws: readonly bigint[], i: bigint, bpos: bigint, blen: bigint, acc: readonly string[]): string {
-    if ((i >= 8n)) {
+    if (((i >= 8n) || (ws === null))) {
       return bytesConcat(reverse(acc));
     } else if (((blen >= 2n) && (i === bpos))) {
-      return dnsFmtIpv6Loop(ws, al_wrap((i + blen)), bpos, blen, cons("::", acc));
+      return dnsFmtIpv6Loop(dnsDropWords(ws, blen), al_wrap((i + blen)), bpos, blen, cons("::", acc));
     } else {
-      const sep = (((i > 0n) && (!((blen >= 2n) && (i === al_wrap((bpos + blen)))))) ? ":" : "");
-      const grp = dnsHex16Loop(nth(i, ws), 12n, null, null);
-      const acc1 = ((al_len(sep) > 0n) ? cons(grp, cons(sep, acc)) : cons(grp, acc));
-      return dnsFmtIpv6Loop(ws, al_wrap((i + 1n)), bpos, blen, acc1);
+      const needSep = (al_bool((i > 0n)) && al_bool((!((blen >= 2n) && (i === al_wrap((bpos + blen)))))));
+      const grp = dnsHex16(head(ws));
+      const acc1 = (al_truthy(needSep) ? cons(grp, cons(":", acc)) : cons(grp, acc));
+      return dnsFmtIpv6Loop(tail(ws), al_wrap((i + 1n)), bpos, blen, acc1);
     }
   }
 
@@ -1114,16 +1269,37 @@ export namespace acr_net {
     return dnsFmtIpv6Loop(ws, 0n, head(br), tail(br), null);
   }
 
+  /** Skip and validate rem Authority/Additional RRs starting at off, returning next offset or -1 on error. */
+  // local
+  function dnsSkipRrs(pkt: string, off: bigint, plen: bigint, rem: bigint): bigint {
+    if ((rem <= 0n)) {
+      return off;
+    } else {
+      const off1 = dnsSkipName(pkt, off, off, plen, 0n);
+      if (((off1 < 0n) || (al_wrap((off1 + 10n)) > plen))) {
+        return -1n;
+      } else {
+        const rdlen = dnsReadU16(pkt, al_wrap((off1 + 8n)));
+        const next = al_wrap((al_wrap((off1 + 10n)) + rdlen));
+        if ((next > plen)) {
+          return -1n;
+        } else {
+          return dnsSkipRrs(pkt, next, plen, al_wrap((rem - 1n)));
+        }
+      }
+    }
+  }
+
   /**
-   * Parse rem DNS answer RRs starting at off, collecting matching A/AAAA IP strings.
-   * Rejects the whole response (returns nil) if any answer RR is truncated or malformed.
+   * Parse rem DNS answer RRs starting at off, returning (cons next-off ips) or nil on any malformed RR.
+   * Rejects truncated RRs, bad names, and IN A / AAAA records with invalid RDLENGTH.
    */
   // local
-  function dnsParseAnswers(pkt: string, off: bigint, plen: bigint, rem: bigint, wantQtype: bigint, acc: readonly string[]): readonly string[] {
+  function dnsParseAnswers(pkt: string, off: bigint, plen: bigint, rem: bigint, wantQtype: bigint, acc: readonly string[]): DnsAnswersRes | null {
     if ((rem <= 0n)) {
-      return reverse(acc);
+      return cons(off, reverse(acc));
     } else {
-      const off1 = dnsSkipName(pkt, off, plen, 0n);
+      const off1 = dnsSkipName(pkt, off, off, plen, 0n);
       if (((off1 < 0n) || (al_wrap((off1 + 10n)) > plen))) {
         return null;
       } else {
@@ -1134,21 +1310,19 @@ export namespace acr_net {
         const next = al_wrap((rdata + rdlen));
         if ((next > plen)) {
           return null;
+        } else if (((rclass === 1n) && (rtype === 1n) && (!(rdlen === 4n)))) {
+          return null;
+        } else if (((rclass === 1n) && (rtype === 28n) && (!(rdlen === 16n)))) {
+          return null;
         } else {
-          const acc1 = (((rclass === 1n) &&
-            (rtype === 1n) &&
-            (rdlen === 4n) &&
-            ((wantQtype === 0n) || (wantQtype === 1n))) ? (() => {
+          const acc1 = (((rclass === 1n) && (rtype === 1n) && ((wantQtype === 0n) || (wantQtype === 1n))) ? (() => {
             const ip = dnsFmtIpv4Rdata(pkt, rdata);
             if (al_truthy(dnsStrMemP(ip, acc))) {
               return acc;
             } else {
               return cons(ip, acc);
             }
-          })() : (((rclass === 1n) &&
-            (rtype === 28n) &&
-            (rdlen === 16n) &&
-            ((wantQtype === 0n) || (wantQtype === 28n))) ? (() => {
+          })() : (((rclass === 1n) && (rtype === 28n) && ((wantQtype === 0n) || (wantQtype === 28n))) ? (() => {
             const ip = dnsFmtIpv6Rdata(pkt, rdata);
             if (al_truthy(dnsStrMemP(ip, acc))) {
               return acc;
@@ -1164,10 +1338,11 @@ export namespace acr_net {
 
   /**
    * Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch.
-   * Rejects truncated (TC=1) and error (RCODE != 0) packets with empty result.
+   * Rejects non-zero OPCODE/RCODE, TC=1, QDCOUNT > 1, mismatched questions, impossible header counts,
+   * and truncated or malformed Answer, Authority, or Additional RRs.
    */
   // local
-  function dnsParseResponse(pkt: string, expectedTxid: bigint, wantQtype: bigint): DnsParsedResp | null {
+  function dnsParseResponse(pkt: string, expectedTxid: bigint, expectedQname: string, wantQtype: bigint): DnsParsedResp | null {
     const plen = al_len(pkt);
     if ((plen < 12n)) {
       return null;
@@ -1176,16 +1351,39 @@ export namespace acr_net {
       const flags = dnsReadU16(pkt, 2n);
       if (((!(txid === expectedTxid)) || ((flags & 32768n) === 0n))) {
         return null;
-      } else if (((!((flags & 15n) === 0n)) || (!((flags & 512n) === 0n)))) {
+      } else if (((!((flags & 30720n) === 0n)) || (!((flags & 15n) === 0n)) || (!((flags & 512n) === 0n)))) {
         return cons(sym("ok"), null);
       } else {
         const qdcount = dnsReadU16(pkt, 4n);
         const ancount = dnsReadU16(pkt, 6n);
-        const aoff = dnsSkipQuestions(pkt, 12n, plen, qdcount);
-        if ((aoff < 0n)) {
+        const nscount = dnsReadU16(pkt, 8n);
+        const arcount = dnsReadU16(pkt, 10n);
+        const aoff = ((qdcount === 0n) ? 12n : ((qdcount === 1n) ? (() => {
+          const qend = dnsMatchQname(pkt, 12n, plen, expectedQname, 0n, al_len(expectedQname));
+          if (((qend < 0n) || (al_wrap((qend + 4n)) > plen))) {
+            return -1n;
+          } else {
+            const qtype = dnsReadU16(pkt, qend);
+            const qclass = dnsReadU16(pkt, al_wrap((qend + 2n)));
+            if (((qclass === 1n) && ((wantQtype === 0n) || (qtype === wantQtype)))) {
+              return al_wrap((qend + 4n));
+            } else {
+              return -1n;
+            }
+          }
+        })() : -1n));
+        const totalRrs = al_wrap((ancount + al_wrap((nscount + arcount))));
+        if (((aoff < 0n) || (al_wrap((totalRrs * 11n)) > al_wrap((plen - aoff))))) {
           return cons(sym("ok"), null);
         } else {
-          return cons(sym("ok"), dnsParseAnswers(pkt, aoff, plen, ancount, wantQtype, null));
+          const ans = dnsParseAnswers(pkt, aoff, plen, ancount, wantQtype, null);
+          if ((ans === null)) {
+            return cons(sym("ok"), null);
+          } else if ((dnsSkipRrs(pkt, head(ans), plen, al_wrap((nscount + arcount))) < 0n)) {
+            return cons(sym("ok"), null);
+          } else {
+            return cons(sym("ok"), tail(ans));
+          }
         }
       }
     }
@@ -1245,49 +1443,52 @@ export namespace acr_net {
     if ((pos >= n)) {
       return cons(head_2, tail_2);
     } else {
-      const r = ipv6ScanHex(s, pos, n, 0n);
-      if ((r === null)) {
+      const npos = ipv6ScanHexEnd(s, pos, n, 0n);
+      if ((npos < 0n)) {
         return cons(head_2, tail_2);
-      } else {
-        const npos = head(r);
-        if (((npos < n) && (al_at(s, npos) === 46n))) {
-          const ws = dnsParseIpv4Words(s, pos, n);
-          const w0 = nth(0n, ws);
-          const w1 = nth(1n, ws);
-          if (al_truthy(inTail)) {
-            return cons(head_2, cons(w1, cons(w0, tail_2)));
-          } else {
-            return cons(cons(w1, cons(w0, head_2)), tail_2);
-          }
+      } else if (((npos < n) && (al_at(s, npos) === 46n))) {
+        const ws = dnsParseIpv4Words(s, pos, n);
+        const w0 = nth(0n, ws);
+        const w1 = nth(1n, ws);
+        if (al_truthy(inTail)) {
+          return cons(head_2, cons(w1, cons(w0, tail_2)));
         } else {
-          const w = dnsParseHexVal(s, pos, npos, 0n);
-          const head1 = (al_truthy(inTail) ? head_2 : cons(w, head_2));
-          const tail1 = (al_truthy(inTail) ? cons(w, tail_2) : tail_2);
-          if ((npos >= n)) {
-            return cons(head1, tail1);
-          } else if (((al_wrap((npos + 1n)) < n) && (al_at(s, al_wrap((npos + 1n))) === 58n))) {
-            return dnsParseIpv6Groups(s, al_wrap((npos + 2n)), n, true, head1, tail1);
-          } else {
-            return dnsParseIpv6Groups(s, al_wrap((npos + 1n)), n, inTail, head1, tail1);
-          }
+          return cons(cons(w1, cons(w0, head_2)), tail_2);
+        }
+      } else {
+        const w = dnsParseHexVal(s, pos, npos, 0n);
+        const head1 = (al_truthy(inTail) ? head_2 : cons(w, head_2));
+        const tail1 = (al_truthy(inTail) ? cons(w, tail_2) : tail_2);
+        if ((npos >= n)) {
+          return cons(head1, tail1);
+        } else if (((al_wrap((npos + 1n)) < n) && (al_at(s, al_wrap((npos + 1n))) === 58n))) {
+          return dnsParseIpv6Groups(s, al_wrap((npos + 2n)), n, true, head1, tail1);
+        } else {
+          return dnsParseIpv6Groups(s, al_wrap((npos + 1n)), n, inTail, head1, tail1);
         }
       }
     }
   }
 
   /**
-   * Canonicalize a nameserver literal into the text rt_acr_fmt_ipv4 / rt_acr_fmt_ipv6 report for its
-   * replies: dotted decimal without leading zeros for IPv4 ("localhost" as 127.0.0.1) and RFC-5952
-   * lowercase form for IPv6. Non-literals are returned unchanged.
+   * Canonicalize a validated nameserver literal into rt_acr_fmt_ipv4 / rt_acr_fmt_ipv6 form
+   * without re-validating or allocating when already canonical (e.g. "127.0.0.1", "::1", "::").
    */
   // local
-  function dnsCanonicalIp(ip: string): string {
+  function dnsCanonicalIp(ip: string, isV4: boolean, isV6: boolean): string {
     if (al_equal(ip, "localhost")) {
       return "127.0.0.1";
-    } else if (al_truthy(ipv4LiteralP(ip))) {
-      const os = ipv4Octets(ip, 0n, al_len(ip), null);
-      return (String(nth(0n, os)) + "." + String(nth(1n, os)) + "." + String(nth(2n, os)) + "." + String(nth(3n, os)));
-    } else if ((!al_truthy(ipv6LiteralP(ip)))) {
+    } else if (al_truthy(isV4)) {
+      const n = al_len(ip);
+      if (al_truthy(ipv4CanonicalP(ip, 0n, n, true))) {
+        return ip;
+      } else {
+        const os = ipv4Octets(ip, 0n, n, null);
+        return (String(nth(0n, os)) + "." + String(nth(1n, os)) + "." + String(nth(2n, os)) + "." + String(nth(3n, os)));
+      }
+    } else if ((!al_truthy(isV6))) {
+      return ip;
+    } else if ((al_equal(ip, "::1") || al_equal(ip, "::"))) {
       return ip;
     } else {
       const n = al_len(ip);
@@ -1306,16 +1507,29 @@ export namespace acr_net {
     }
   }
 
+  /** Clamp a positive millisecond timeout to [1, 86400000] (24h) so ns conversion never overflows 61-bit fixnums. */
+  // local
+  function dnsClampTimeout(timeoutMs: bigint, defaultMs: bigint): bigint {
+    if ((timeoutMs <= 0n)) {
+      return defaultMs;
+    } else if ((timeoutMs > 86400000n)) {
+      return 86400000n;
+    } else {
+      return timeoutMs;
+    }
+  }
+
   /**
    * Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
-   * Accepts only datagrams whose peer equals server-ip (already canonicalized) and server-port.
+   * Accepts only datagrams from server-ip:server-port; counts skips-left only on bad packets from
+   * the queried server so spoofed traffic from unrelated ports cannot abort the query early.
    */
   // local
   /** @caps !io */
-  function dnsRecvLoop(fd: bigint, txid: bigint, qtype: bigint, serverIp: string, serverPort: bigint, deadlineNs: bigint): readonly string[] {
+  function dnsRecvLoop(fd: bigint, txid: bigint, qname: string, qtype: bigint, serverIp: string, serverPort: bigint, deadlineNs: bigint, skipsLeft: bigint): readonly string[] {
     const now = sysTimeNs();
     const remNs = al_wrap((deadlineNs - now));
-    if ((remNs <= 0n)) {
+    if (((remNs <= 0n) || (skipsLeft <= 0n))) {
       return null;
     } else {
       const remMs0 = al_wrap(al_div(al_wrap((remNs + 999999n)), 1000000n));
@@ -1327,13 +1541,13 @@ export namespace acr_net {
         const peerIp = nth(1n, rec);
         const peerPort = nth(2n, rec);
         if (((!(al_equal(peerIp, serverIp))) || (!(peerPort === serverPort)))) {
-          return dnsRecvLoop(fd, txid, qtype, serverIp, serverPort, deadlineNs);
+          return dnsRecvLoop(fd, txid, qname, qtype, serverIp, serverPort, deadlineNs, skipsLeft);
         } else {
-          const parsed = dnsParseResponse(head(rec), txid, qtype);
+          const parsed = dnsParseResponse(head(rec), txid, qname, qtype);
           if (pairp(parsed)) {
             return tail(parsed);
           } else {
-            return dnsRecvLoop(fd, txid, qtype, serverIp, serverPort, deadlineNs);
+            return dnsRecvLoop(fd, txid, qname, qtype, serverIp, serverPort, deadlineNs, al_wrap((skipsLeft - 1n)));
           }
         }
       }
@@ -1342,47 +1556,89 @@ export namespace acr_net {
 
   /**
    * Send one non-blocking RFC-1035 DNS query (qtype 1=A, 28=AAAA) to server-ip:server-port over UDP.
-   * Returns a list of resolved IP strings, or nil on timeout/NXDOMAIN/error.
+   * Returns a list of resolved IP strings, or nil on timeout/NXDOMAIN/malformed input or response.
    */
   /** @caps !io */
   export function acrDnsQueryServer(host: string, serverIp: string, serverPort: bigint, qtype: bigint, timeoutMs: bigint): readonly string[] {
-    const tmo = ((timeoutMs <= 0n) ? 2000n : timeoutMs);
-    const now = sysTimeNs();
-    const txid0 = ((now >> 4n) & 65535n);
-    const txid = ((txid0 === 0n) ? 1n : txid0);
-    const pkt = dnsBuildQuery(txid, host, qtype);
-    if ((pkt === null)) {
+    if (((serverPort < 1n) || (serverPort > 65535n) || (qtype < 0n) || (qtype > 65535n))) {
       return null;
     } else {
-      const canonSrv = dnsCanonicalIp(serverIp);
-      const bindHost = (al_truthy(ipv6LiteralP(serverIp)) ? "::" : "0.0.0.0");
-      const bp = acrUdpBindOpt(bindHost, 0n);
-      if ((bp === null)) {
+      const isV4 = ipv4LiteralP(serverIp);
+      const isV6 = (al_truthy(isV4) ? null : ipv6LiteralP(serverIp));
+      const srvOk = (al_truthy(isV4) ? isV4 : (al_truthy(isV6) ? isV6 : al_equal(serverIp, "localhost")));
+      if ((!al_truthy(srvOk))) {
         return null;
       } else {
-        const fd = head(bp);
-        const sent = acrUdpSendToOpt(fd, serverIp, serverPort, pkt, tmo);
-        if ((sent === null)) {
-          acrUdpClose(fd);
+        const qname = dnsEncodeQname(host);
+        if ((qname === null)) {
           return null;
         } else {
-          const res = dnsRecvLoop(fd, txid, qtype, canonSrv, serverPort, al_wrap((sysTimeNs() + al_wrap((tmo * 1000000n)))));
-          acrUdpClose(fd);
-          return res;
+          const tmo = dnsClampTimeout(timeoutMs, 2000n);
+          const now = sysTimeNs();
+          const txid0 = (((now >> 4n) | (now >> 20n)) & 65535n);
+          const txid = ((txid0 === 0n) ? 1n : txid0);
+          const pkt = dnsBuildQueryQname(txid, qname, qtype);
+          const canonSrv = dnsCanonicalIp(serverIp, isV4, isV6);
+          const bindHost = (al_truthy(isV6) ? "::" : "0.0.0.0");
+          const bp = acrUdpBindOpt(bindHost, 0n);
+          if ((bp === null)) {
+            return null;
+          } else {
+            const fd = head(bp);
+            const sent = acrUdpSendToOpt(fd, canonSrv, serverPort, pkt, tmo);
+            if (((sent === null) || (!(sent === al_len(pkt))))) {
+              acrUdpClose(fd);
+              return null;
+            } else {
+              const res = dnsRecvLoop(fd, txid, qname, qtype, canonSrv, serverPort, al_wrap((sysTimeNs() + al_wrap((tmo * 1000000n)))), 256n);
+              acrUdpClose(fd);
+              return res;
+            }
+          }
         }
       }
     }
   }
 
-  /** Append elements of ys not already in xs (preserving order). */
+  /** Collect elements of ys not present in xs or acc (in reverse order). */
+  // local
+  function dnsMergeFilter(xs: readonly string[], ys: readonly string[], acc: readonly string[]): readonly string[] {
+    if ((ys === null)) {
+      return reverse(acc);
+    } else if ((al_truthy(dnsStrMemP(head(ys), xs)) || al_truthy(dnsStrMemP(head(ys), acc)))) {
+      return dnsMergeFilter(xs, tail(ys), acc);
+    } else {
+      return dnsMergeFilter(xs, tail(ys), cons(head(ys), acc));
+    }
+  }
+
+  /** Append elements of ys not already in xs (preserving order in linear time). */
   // local
   function dnsMergeIps(xs: readonly string[], ys: readonly string[]): readonly string[] {
     if ((ys === null)) {
       return xs;
-    } else if (al_truthy(dnsStrMemP(head(ys), xs))) {
-      return dnsMergeIps(xs, tail(ys));
+    } else if ((xs === null)) {
+      return dnsMergeFilter(null, ys, null);
     } else {
-      return dnsMergeIps(append(xs, [head(ys)]), tail(ys));
+      const extra = dnsMergeFilter(xs, ys, null);
+      if ((extra === null)) {
+        return xs;
+      } else {
+        return append(xs, extra);
+      }
+    }
+  }
+
+  /** Split remaining budget rem-ns evenly across slots without overflowing 61-bit fixnums. */
+  // local
+  function dnsSlotTimeoutMs(remNs: bigint, slots: bigint): bigint {
+    const remMs = al_wrap(al_div(al_wrap((remNs + 999999n)), 1000000n));
+    const s = ((slots < 1n) ? 1n : slots);
+    const per = al_wrap(al_div(al_wrap((remMs + al_wrap((s - 1n)))), s));
+    if ((per < 1n)) {
+      return 1n;
+    } else {
+      return per;
     }
   }
 
@@ -1402,19 +1658,14 @@ export namespace acr_net {
       } else {
         const nsrv = al_len(servers);
         const slots4 = al_wrap((nsrv * 2n));
-        const perMs0 = al_wrap(al_div(al_wrap((remNs + al_wrap((al_wrap((slots4 * 1000000n)) - 1n)))), al_wrap((slots4 * 1000000n))));
-        const perMs = ((perMs0 < 1n) ? 1n : perMs0);
+        const perMs = dnsSlotTimeoutMs(remNs, slots4);
         const srv = head(servers);
         const ips4 = acrDnsQueryServer(host, srv, 53n, 1n, perMs);
         const rem2Ns = al_wrap((deadlineNs - sysTimeNs()));
         const slots6 = al_wrap((slots4 - 1n));
         const ips6 = (
           (rem2Ns > 0n)
-            ? (() => {
-              const m2 = al_wrap(al_div(al_wrap((rem2Ns + al_wrap((al_wrap((slots6 * 1000000n)) - 1n)))), al_wrap((slots6 * 1000000n))));
-              const t2 = ((m2 < 1n) ? 1n : m2);
-              return acrDnsQueryServer(host, srv, 53n, 28n, t2);
-            })()
+            ? acrDnsQueryServer(host, srv, 53n, 28n, dnsSlotTimeoutMs(rem2Ns, slots6))
             : null
         );
         const merged = dnsMergeIps(ips4, ips6);
@@ -1433,7 +1684,10 @@ export namespace acr_net {
    */
   /** @caps (!io !fs-ro !try) */
   export function acrDnsResolve(host: string, timeoutMs: bigint): readonly string[] {
-    if ((al_truthy(ipv4LiteralP(host)) || al_truthy(ipv6LiteralP(host)))) {
+    const hlen = al_len(host);
+    if (((hlen <= 0n) || (hlen > 254n) || (!(al_truthy(dnsBytesCleanP(host, 0n, hlen)))))) {
+      return null;
+    } else if ((al_truthy(ipv4LiteralP(host)) || al_truthy(ipv6LiteralP(host)))) {
       return [host];
     } else {
       const fromHosts = dnsLookupHosts(host);
@@ -1444,7 +1698,7 @@ export namespace acr_net {
         if ((servers === null)) {
           return null;
         } else {
-          const tmo = ((timeoutMs <= 0n) ? 3000n : timeoutMs);
+          const tmo = dnsClampTimeout(timeoutMs, 3000n);
           return dnsTryServers(host, servers, al_wrap((sysTimeNs() + al_wrap((tmo * 1000000n)))));
         }
       }

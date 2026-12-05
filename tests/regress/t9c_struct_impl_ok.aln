@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C: traits implemented for named struct types dispatch on the struct's declared type.
+(struct Point (px i64) (py i64))
+(struct Box (w i64) (h i64))
+
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64))
+
+(impl (Ord Point)
+  (def cmp ((x Point) (y Point)) -> i64 (- (+ (Point-px x) (Point-py x)) (+ (Point-px y) (Point-py y)))))
+
+(impl (Ord Box)
+  (def cmp ((x Box) (y Box)) -> i64 (- (* (Box-w x) (Box-h x)) (* (Box-w y) (Box-h y)))))
+
+(def main () -> (list i64)
+  (let* ((p1 (make-Point 1 2))
+         (p2 (make-Point 5 5))
+         (b1 (make-Box 2 3))
+         (b2 (make-Box 1 1)))
+    (list (cmp p1 p2) (cmp p2 p1) (cmp b1 b2) (cmp b2 b2))))

@@ -20,10 +20,10 @@ Models slot word `+0` (48-bit generation), the packed `+8` word (fd number, `CLO
 
 | Model step | Source |
 | --- | --- |
-| `publish` | `rt_acr_tcp_fd_publish`, `src/xa_acr_reactor.aln:1230-1266` (generation wrap at `:1256-1257`) |
-| `casBump`, `validate`, `reject`, `rollbackPut` | `rt_acr_tcp_fd_get`, `src/xa_acr_reactor.aln:1301-1329` (cap at `:1314`, CAS at `:1319`, rollback at `:1327`) |
-| `take` | `rt_acr_tcp_fd_take`, `src/xa_acr_reactor.aln:1333-1352` |
-| `borrowerPut`, `closerPut`, `drop` | `rt_acr_tcp_fd_put`, `src/xa_acr_reactor.aln:1356-1398` |
+| `publish` | `rt_acr_tcp_fd_publish`, `src/xa_acr_reactor.aln:1299-1335` (generation wrap at `:1325-1326`) |
+| `casBump`, `validate`, `reject`, `rollbackPut` | `rt_acr_tcp_fd_get`, `src/xa_acr_reactor.aln:1370-1398` (cap at `:1383`, CAS at `:1388`, rollback at `:1396`) |
+| `take` | `rt_acr_tcp_fd_take`, `src/xa_acr_reactor.aln:1402-1421` |
+| `borrowerPut`, `closerPut`, `drop` | `rt_acr_tcp_fd_put`, `src/xa_acr_reactor.aln:1425-1467` |
 
 - `Handle.reachable_inv`: the count equals active borrows plus in-flight bumps plus pending rollbacks plus the closer. It stays at or below `2^32 - 1`, and at or below `2^32 - 2` while the slot is open. A live count implies a live fd, every active borrow names the current generation, and the close history has no duplicates.
 - `Handle.handle_no_refcount_overflow`: projection of the count bounds.
@@ -43,12 +43,12 @@ Models one actor across any number of re-armed I/O operations, for both reactor 
 
 | Model step | Source |
 | --- | --- |
-| `park`, `returnFrame` (reactor) | `rt_acr_reactor_wait_impl`, `src/xa_acr_reactor.aln:806-810` |
-| `park`, `returnFrame` (dirty I/O) | dirty job submit loop, `src/xa_acr_dirty_io.aln:1563-1564` |
-| `consume`, `parkCommit`, `dispatch` | `rt_acr_park_wait_io`, `src/xa_acr_runtime.aln:1100-1114` |
-| `completed`, `deliver` | waiter `+56` / job `+120` publication, then `rt_acr_wake_from_io`, `src/xa_acr_runtime.aln:1117` |
-| `cancelReactor` | `rt_acr_reactor_cancel_actor`, `src/xa_acr_reactor.aln:461-464` |
-| `markDirty` | `act+192 = 2` in `rt_acr_otp_force_exit`, `src/xa_acr_links.aln:64-66` |
+| `park`, `returnFrame` (reactor) | `rt_acr_reactor_wait_impl`, `src/xa_acr_reactor.aln:875-879` |
+| `park`, `returnFrame` (dirty I/O) | dirty job submit loop, `src/xa_acr_dirty_io.aln:1887-1888` |
+| `consume`, `parkCommit`, `dispatch` | `rt_acr_park_wait_io`, `src/xa_acr_runtime.aln:2033-2049` |
+| `completed`, `deliver` | waiter `+56` / job `+120` publication, then `rt_acr_wake_from_io`, `src/xa_acr_runtime.aln:2052` |
+| `cancelReactor` | `rt_acr_reactor_cancel_actor`, `src/xa_acr_reactor.aln:496-499` |
+| `markDirty` | `act+192 = 2` in `rt_acr_otp_force_exit`, `src/xa_acr_links.aln:124-126` |
 
 - `IO.reachable_inv`: a completer owns the waiter frame exactly while the completion is unpublished, and an owned frame is live. A parked actor is inside `park_wait_io` with no token. If the actor is inside `park_wait_io`, its completion is published, and no token is present, then a wake is still in flight.
 - `IO.completed_cannot_repark`: once the actor has left `park_wait_io` with its completion published, no step can park it. This rules out the reviewed `init, completed, consume, park` trace.
@@ -71,10 +71,10 @@ Models two workers and unboundedly many actors. Roles rotate along any handoff c
 
 | Model step | Source |
 | --- | --- |
-| `startHandoff` | `rt_acr_try_recv_handoff`, `src/xa_acr_runtime.aln:702-739` (cap at `:707`, increment at `:735`) |
-| `switchDone` | `rt_acr_ctx_switch` call, `src/xa_acr_runtime.aln:737` |
-| `finish` | `rt_acr_finish_handoff`, `src/xa_acr_runtime.aln:688`; called at `:738` (`tryRecvHandoff`), `:1000-1004` (`schedulerReturn`), `:1111` (`parkIOReturn`), `:1423` (`actorEntry`), `:1518` (`yieldReturn`, in `rt_acr_poll_slow`), `:1592` (`recvMboxReturn`), and `src/xa_acr_reactor.aln:2300` (`nodeBackoffReturn`) |
-| `otherWorkerResume`, `enterScheduler`, `resetStreak` | `rt_acr_worker_entry`, `src/xa_acr_runtime.aln:857` (streak reset at `:906-907`) |
+| `startHandoff` | `rt_acr_try_recv_handoff`, `src/xa_acr_runtime.aln:1469-1511` (cap at `:1480`, increment at `:1507`) |
+| `switchDone` | `rt_acr_ctx_switch` call, `src/xa_acr_runtime.aln:1509` |
+| `finish` | `rt_acr_finish_handoff`, `src/xa_acr_runtime.aln:1454`; called at `:1510` (`tryRecvHandoff`), `:1906-1910` (`schedulerReturn`), `:2046` (`parkIOReturn`), `:2415` (`actorEntry`), `:2530` (`yieldReturn`, in `rt_acr_poll_slow`), `:2623` (`recvMboxReturn`), and `src/xa_acr_reactor.aln:2638` (`nodeBackoffReturn`) |
+| `otherWorkerResume`, `enterScheduler`, `resetStreak` | `rt_acr_worker_entry`, `src/xa_acr_runtime.aln:1678` (streak reset at `:1742-1743`) |
 
 - `Handoff.reachable_inv`: no actor is claimed by two workers at once. A claimed actor is not runnable, `prev` differs from `next`, and every streak is at most 64.
 - `Handoff.handoff_no_concurrent_stack_exec`: no two workers execute the same actor's stack at once, even though the peer worker can resume any runnable actor.
@@ -95,11 +95,11 @@ The workers move through repeated epochs: publish idle intent, recheck, then `fu
 
 | Model step | Source |
 | --- | --- |
-| `publishIdle`, `recheckEmpty`, `recheckFoundWork`, `futexSleep`, `futexEagain`, `futexReturn` | `rt_acr_worker_entry` sleep path, `src/xa_acr_runtime.aln:961-990` |
-| `enqueue` (claim of the own worker, `head != tail` peer notification) | `rt_acr_deliver_msg` push path, `src/xa_acr_runtime.aln:672-683` (same pattern in `rt_acr_wake_from_io` at `:1142-1156`) |
-| `claim` | `rt_acr_claim_worker_wake`, `src/xa_acr_runtime.aln:504-512` |
-| `wakeSleepingPeer` | `rt_acr_wake_sleeping_peer`, `src/xa_acr_runtime.aln:445-463` (steal gate at `:447`) |
-| `dequeue` (steal case) | `rt_acr_try_steal`, `src/xa_acr_runtime.aln:467-501` |
+| `publishIdle`, `recheckEmpty`, `recheckFoundWork`, `futexSleep`, `futexEagain`, `futexReturn` | `rt_acr_worker_entry` sleep path, `src/xa_acr_runtime.aln:1801-1866` |
+| `enqueue` (claim of the own worker, `head != tail` peer notification) | `rt_acr_deliver_msg` push path, `src/xa_acr_runtime.aln:1435-1449` (same pattern in `rt_acr_wake_from_io` at `:2077-2093`) |
+| `claim` | `rt_acr_claim_worker_wake`, `src/xa_acr_runtime.aln:1165-1174` |
+| `wakeSleepingPeer` | `rt_acr_wake_sleeping_peer`, `src/xa_acr_runtime.aln:1048-1075` (steal gate at `:1050`) |
+| `dequeue` (steal case) | `rt_acr_try_steal`, `src/xa_acr_runtime.aln:1083-1162` |
 
 - `Dekker.reachable_inv`: the claim count and sequence obligations hold on both workers across any number of empty and non-empty cycles. A worker in `checked` or `sleeping` whose sequence is unchanged has an empty queue. With stealing enabled, such a worker also has an owed peer wake whenever its peer holds two or more entries.
 - `Dekker.local_work_not_asleep`: queued work never coexists with its owner blocked in `futex_wait`.
@@ -119,11 +119,11 @@ Separately, it models the `act.mlk`-serialized race between `rt_acr_dio_publish_
 
 | Model step | Source |
 | --- | --- |
-| `acquireRef`, `releaseRef`, `borrowerPublish`, `borrowerUnpublish` | `src/xa_acr_dirty_io.aln:977-981`, `:1032-1038`, `:1077-1083` |
-| `retireHandle` | `rt_acr_dio_exec_proc_wait`, `src/xa_acr_dirty_io.aln:1146-1150` (under `rt_w1s_proc_lock`) |
-| `publishChild` | `rt_acr_dio_publish_child`, `src/xa_acr_dirty_io.aln:1151` (routine at `:812-822`) |
-| `waitidWnowait`, `reaperUnpublish`, `wait4` | `rt_acr_dio_reap_child`, `src/xa_acr_dirty_io.aln:843` |
-| `KillStep.forceExit` | `rt_acr_otp_force_exit`, `src/xa_acr_links.aln:53-103` (gates at `:64`, `:72`, `:74`, `:76`) |
+| `acquireRef`, `releaseRef`, `borrowerPublish`, `borrowerUnpublish` | `src/xa_acr_dirty_io.aln:1134-1138`, `:1189-1195`, `:1234-1240` |
+| `retireHandle` | `rt_acr_dio_exec_proc_wait`, `src/xa_acr_dirty_io.aln:1303-1307` (under `rt_w1s_proc_lock`) |
+| `publishChild` | `rt_acr_dio_publish_child`, `src/xa_acr_dirty_io.aln:1308` (routine at `:969-979`) |
+| `waitidWnowait`, `reaperUnpublish`, `wait4` | `rt_acr_dio_reap_child`, `src/xa_acr_dirty_io.aln:1000` |
+| `KillStep.forceExit` | `rt_acr_otp_force_exit`, `src/xa_acr_links.aln:112-167` (gates at `:124`, `:133`, `:135`, `:137`) |
 
 - `DirtyIO.reachable_inv`: published borrowers never exceed refs. The PID stays pinned until `wait4`, and a reaped slot has no refs and no publications.
 - `DirtyIO.wait4_implies_zero_published`: observing zero refs while draining implies that no job advertises the PID.
@@ -140,11 +140,12 @@ Separately, it models the `act.mlk`-serialized race between `rt_acr_dio_publish_
 - **Over-approximated getter check.** `casBump` accepts any expected generation, which covers every stale `+0` read. `rt_acr_tcp_fd_put`'s own generation re-check is not modeled, since the invariant shows a held reference pins the generation.
 - **Scheduler lock check abstracted.** `parkCommit` requires no token, atomically. This stands for the `yk == 5` re-check of `io_done` under `act.mlk` and `w.lock`. A claim plus its `FUTEX_WAKE` is likewise a single step.
 - **Coalesced peer wakes.** Each worker has one Boolean for owed `rt_acr_wake_sleeping_peer` calls. With two workers, the second of two coalesced calls has no other target. The model has exactly two workers; `acr_nworkers <= 1` is not covered.
+- **ACR Wave 3E steal and peer-wake heuristics are not modeled.** Since `372cdda`, `rt_acr_wake_sleeping_peer` wakes a peer unconditionally only when the caller's run queue holds exactly 2 entries or a multiple of 256, and otherwise only while `acr_idle_sleepers` is nonzero. Producers also call it for a single entry queued behind an owner that is not asleep. `rt_acr_try_steal` robs a victim only when its queue is at least 256 deep or its backlog has persisted for 200 us, taking up to half of it (at most 32 entries), and an idle worker that tracks a peer backlog or lingers after an idle wake naps for at most 250 us. `Dekker` keeps the earlier rule: a peer wake is owed exactly when a queue holds two or more entries, `wakeSleepingPeer` always claims a sleeping peer, and `dequeue` may steal any queued entry. Its peer-wake results describe that rule. The local protocol it checks (publishing `w+176`, the local recheck, `rt_acr_claim_worker_wake`, and `futex_wait` on the saved `w+32`) is unchanged.
 - **Abstract resume and receiver wake.** `finish` nondeterministically chooses whether a sender makes `prev` runnable. `Handoff` omits mailbox contents and the forced-exit reduction-budget transfer.
 - **Single slot, single job.** `DirtyIO` models one process-table slot. The kill model treats the TC and job attachments as fixed per trace.
 - **Progress, not fairness.** Liveness results show that an enabled step exists. They do not prove that a fair scheduler eventually takes it.
 - **One reactor shard per waiter.** The reactor is sharded by fd number. A waiter is linked only in its fd's shard, and `rt_acr_reactor_cancel_where` visits every shard under that shard's lock, so cancelling one waiter is still the single atomic `cancelReactor` step.
-- **Gate wiring.** `make verify` depends on `make verify-acr`, which rejects `sorry`, `axiom`, `admit` and `native_decide` and checks every `bench/verify/acr/*.lean` with `lean -DwarningAsError=true`. `bench/verify/run_verify.aln` does not run these files.
+- **Gate wiring.** `make verify` depends on `make verify-acr`, which rejects `sorry`, `sorryAx`, `axiom`, `admit` and `native_decide` and checks every `bench/verify/acr/*.lean` with `lean -DwarningAsError=true`. `bench/verify/run_verify.aln` does not run these files.
 
 ## Reproduce
 
