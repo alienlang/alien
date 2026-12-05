@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 19 fns, 3 structs | 1 effectful]
+// [Alien pure view (ts) | 21 fns, 3 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -199,10 +199,10 @@ function computeAdtNone(fallback: bigint): bigint {
   return adt.core.unwrapOr(adt.core.None(), ((fallback >= 0n) ? fallback : 0n));
 }
 
-/** Increments elements [0, rem) of a linear !i32-vec in place with verified bounds and termination. */
+/** Increments elements [0, rem) of a linear 4-lane !i32-vec in place with verified bounds and termination. */
 // local
-/** @unique iv: !i32-vec, -> !i32-vec @requires (rem >= 0n) */
-function bumpI32(iv: Int32Array, rem: bigint): Int32Array {
+/** @requires (rem >= 0n) */
+function bumpI32(iv: Int32Array /* len=4 */, rem: bigint): Int32Array /* len=4 */ {
   // decreases: rem
   if ((rem <= 0n)) {
     return iv;
@@ -219,22 +219,32 @@ function bumpI32(iv: Int32Array, rem: bigint): Int32Array {
 
 /** Allocates a 4-element !i32-vec initialized to 10 and increments every slot in place. */
 // local
-/** @unique -> !i32-vec */
-function makeBumpedI32(): Int32Array {
+function makeBumpedI32(): Int32Array /* len=4 */ {
   return bumpI32(new Int32Array(al_idx(4n)).fill(Number(10n)), 4n);
 }
 
-/** Exercises packed !i32-vec and u8-vec SIMD primitives and returns a fixed-arity SimdStats tuple. */
+/** Allocates the 4-lane packed i32 weight vector consumed by the dot product. */
+// local
+function makeWeightsI32(): Int32Array /* len=4 */ {
+  return new Int32Array(al_idx(4n)).fill(Number(2n));
+}
+
+/** Builds the 5-byte u8 tag buffer carrying a marker byte at index 2. */
+// local
+function makeTagsU8(): Uint8Array /* len=5 */ {
+  return u8VecSet(new Uint8Array(al_idx(5n)).fill(Number(65n)), 2n, 73n);
+}
+
+/** Exercises packed length-indexed !i32-vec and u8-vec SIMD primitives and returns a fixed-arity SimdStats tuple. */
 // local
 function simdSummary(): SimdStats {
-  const w0 = new Int32Array(al_idx(4n)).fill(Number(2n));
+  const w0 = makeWeightsI32();
   const iv1 = makeBumpedI32();
   const idotRaw = ((al_len(w0) === al_len(iv1)) ? i32VecDot(w0, iv1) : 0n);
   const idot = (((idotRaw >= 0n) && (idotRaw <= 1000000n)) ? idotRaw : 0n);
   const isumRaw = iv1.reduce((a, b) => a + BigInt(b), 0n);
   const isum = (((isumRaw >= 0n) && (isumRaw <= 1000000n)) ? isumRaw : 0n);
-  const uv0 = new Uint8Array(al_idx(5n)).fill(Number(65n));
-  const uv1 = u8VecSet(uv0, 2n, 73n);
+  const uv1 = makeTagsU8();
   const uidxRaw = u8VecFind(uv1, 73n, 0n);
   const uidx = (((uidxRaw >= -1n) && (uidxRaw <= 1000000n)) ? uidxRaw : -1n);
   const usumRaw = uv1.reduce((a, b) => a + BigInt(b), 0n);
@@ -271,9 +281,9 @@ function splitBudget(total: bigint): ScorePair {
   }
 }
 
-/** Builds a 2-element (vec i64) holding (id, id^2) for bounded id values. */
+/** Builds a 2-element length-indexed (vec i64 2) holding (id, id^2) for bounded id values. */
 // local
-function makeEntry(id: bigint): readonly bigint[] {
+function makeEntry(id: bigint): readonly bigint[] /* len=2 */ {
   if (((id >= 0n) && (id <= 100000n))) {
     return [id, (id * id)];
   } else {

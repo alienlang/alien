@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 19 fns, 3 structs | 1 effectful]
+% [Alien pure view (erlang) | 21 fns, 3 structs | 1 effectful]
 -module(alien_mod).
 -export([adt_core__unwrap_or/2, adt_core__score_result/1, swap/1, score_or/2, keep_seed/2, demo/0]).
 -export_type([optscore/0, scorepair/0, arenareport/0, arenastats/0, adtstats/0, simdstats/0, headerinfo/0, demoresult/0]).
@@ -136,9 +136,8 @@ compute_adt_none(Fallback) ->
         end
     ).
 
-%% Increments elements [0, rem) of a linear !i32-vec in place with verified bounds and termination.
+%% Increments elements [0, rem) of a linear 4-lane !i32-vec in place with verified bounds and termination.
 % local
-% !unique: Iv: !i32-vec, -> !i32-vec
 % -spec bump_i32(list(integer()), integer()) -> list(integer()).
 bump_i32(Iv, Rem) ->
     % decreases: Rem
@@ -167,16 +166,27 @@ bump_i32(Iv, Rem) ->
 
 %% Allocates a 4-element !i32-vec initialized to 10 and increments every slot in place.
 % local
-% !unique: -> !i32-vec
 % -spec make_bumped_i32() -> list(integer()).
 make_bumped_i32() ->
     bump_i32(al_vec(lists:duplicate(4, 10)), 4).
 
-%% Exercises packed !i32-vec and u8-vec SIMD primitives and returns a fixed-arity SimdStats tuple.
+%% Allocates the 4-lane packed i32 weight vector consumed by the dot product.
+% local
+% -spec make_weights_i32() -> list(integer()).
+make_weights_i32() ->
+    al_vec(lists:duplicate(4, 2)).
+
+%% Builds the 5-byte u8 tag buffer carrying a marker byte at index 2.
+% local
+% -spec make_tags_u8() -> list(integer()).
+make_tags_u8() ->
+    u8_vec_set(al_vec(lists:duplicate(5, 65)), 2, 73).
+
+%% Exercises packed length-indexed !i32-vec and u8-vec SIMD primitives and returns a fixed-arity SimdStats tuple.
 % local
 % -spec simd_summary() -> simdstats().
 simd_summary() ->
-    W0 = al_vec(lists:duplicate(4, 2)),
+    W0 = make_weights_i32(),
     Iv1 = make_bumped_i32(),
     IdotRaw = case (al_len(W0) == al_len(Iv1)) of
         true -> i32_vec_dot(W0, Iv1);
@@ -191,8 +201,7 @@ simd_summary() ->
         true -> IsumRaw;
         false -> 0
     end,
-    Uv0 = al_vec(lists:duplicate(5, 65)),
-    Uv1 = u8_vec_set(Uv0, 2, 73),
+    Uv1 = make_tags_u8(),
     UidxRaw = u8_vec_find(Uv1, 73, 0),
     Uidx = case ((UidxRaw >= -1) andalso (UidxRaw =< 1000000)) of
         true -> UidxRaw;
@@ -231,7 +240,7 @@ split_budget(Total) ->
         false -> al_vec([0, 0])
     end.
 
-%% Builds a 2-element (vec i64) holding (id, id^2) for bounded id values.
+%% Builds a 2-element length-indexed (vec i64 2) holding (id, id^2) for bounded id values.
 % local
 % -spec make_entry(integer()) -> list(integer()).
 make_entry(Id) ->
