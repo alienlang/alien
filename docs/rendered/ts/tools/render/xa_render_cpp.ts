@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 269 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 273 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -319,9 +319,13 @@ export function xarCppRenderDocblockFor(f: unknown, docmap: unknown, docPfx: unk
 
 /** Format a C++20 `--annotate` line comment safely neutralized against Phase-2 `\` line splicing and `-Werror` warnings. */
 export function xarCppAnnotateLine(form: unknown): unknown {
-  const raw = formatSexp(form);
-  const cmp = xarCompactStrLoop(raw, 0n, al_len(raw), 0n, null, null);
-  return ("// Alien: " + xarCppSanitizeComment(cmp, null) + "\n");
+  if (al_truthy(xarT11SynthDefP(form))) {
+    return "";
+  } else {
+    const raw = formatSexp(xarT11SrcView(form));
+    const cmp = xarCompactStrLoop(raw, 0n, al_len(raw), 0n, null, null);
+    return ("// Alien: " + xarCppSanitizeComment(cmp, null) + "\n");
+  }
 }
 
 /** Replace raw NUL and invalid UTF-8 bytes outside string literals with `?` so g++ accepts all comments cleanly. */
@@ -1006,8 +1010,12 @@ export function xarCppRenderTypeTp(ty0: unknown, kw: unknown, env: unknown, stbl
       } else {
         return xarCppPascalIdent(nm, kw);
       }
-    } else if ((al_equal(nm, "i64") || al_equal(nm, "int") || al_equal(nm, "fixnum"))) {
+    } else if (al_truthy(xarStrEq2(nm, "i64", "fixnum"))) {
       return "int64_t";
+    } else if (al_equal(nm, "int")) {
+      return xarT11IntName(stbl, "cpp");
+    } else if (al_truthy(xarStrEq2(nm, "num", "number"))) {
+      return "AlVal";
     } else if (al_equal(nm, "i32")) {
       return "int32_t";
     } else if (al_equal(nm, "u32")) {
@@ -1241,14 +1249,16 @@ export function xarCppMethodRaw(tkey: string, mraw: string, stbl: unknown): stri
 
 /**
  * Render one C++20 impl member's comment-stripped parameter-type list so overloads whose C++ types
- * collapse (zero-arg methods or different-length `std::vector<T>` impls) can be detected.
+ * collapse (zero-arg methods, different-length `std::vector<T>` impls, or `int` beside `i64`, both
+ * `int64_t`) can be detected.
  */
 export function xarCppMemberPtysLoop(params: unknown, kw: unknown, env: unknown, stbl: unknown, acc: XarStrlist): string {
   if ((!pairp(params))) {
     return stringJoin(reverse(acc), ",");
   } else {
     const [_ps, hasTy, ty] = xarSplitTypedItem(head(params));
-    const ts = (al_truthy(hasTy) ? xarStripBlkCmts(xarCppRenderType(ty, kw, env, stbl)) : "auto");
+    const ts0 = (al_truthy(hasTy) ? xarStripBlkCmts(xarCppRenderType(ty, kw, env, stbl)) : "auto");
+    const ts = (al_equal(ts0, xarT11IntName(stbl, "cpp")) ? "int64_t" : ts0);
     return xarCppMemberPtysLoop(tail(params), kw, env, stbl, cons(ts, acc));
   }
 }
@@ -1396,22 +1406,32 @@ export function xarCppBoolWrapDecl(f: unknown, d: unknown, tkey: string, env: un
 /**
  * Rename one C++20 impl member when its trait does not own the bare method name, when an earlier
  * impl in the same namespace claims the same overload signature, when a cross-namespace impl lives
- * in another module's namespace, or when a `bool` impl member is fronted by a forwarding template.
+ * in another module's namespace, or when a `bool` impl member is fronted by a forwarding template;
+ * a parameterized impl's own type variables ride along on every shape.
  */
 export function xarCppImplMemberFor(f: unknown, d: unknown, tkey: string, env: unknown, stbl: unknown): unknown {
   const cm = xarEnvCurmod(env);
   const tmod = xarKeyMod(tkey);
   const crossNs = (al_bool((!(cm === null))) && (al_bool((!(tmod === null))) && al_bool((!(al_equal(cm, tmod))))));
   const mraw = xarImplMemberName(d);
+  const cs = xarMapList(
+    xarImplCons(f),
+    ((c) => {
+      return head(c);
+    })
+  );
   const sig = xarCppMemberSigKey(d, tkey, env, stbl);
   const collides = xarCppEarlierHasSigP(xarTraitImplRecs(tkey, stbl), f, cm, sig, tkey, env, stbl);
   if ((al_truthy(crossNs) || al_truthy(collides) || al_truthy(xarCppBoolWrapP(f, d, tkey, env, stbl)))) {
     const [_traw, ty] = xarImplHdr(f);
-    return xarImplMemberRename(xarImplBaseRawIn(tkey, cm, ty), d);
+    return xarImplMemberRename(xarImplBaseRawIn(tkey, cm, ty), d, cs);
   } else if (al_truthy(xarTraitOwnsMethodP(tkey, stringDowncase(mraw), stbl))) {
-    return d;
+    return xarImplMemberGeneric(d, cs);
   } else {
-    return cons(head(d), cons(stringToSymbol(xarCppMethodRaw(tkey, mraw, stbl)), tail(tail(d))));
+    return xarImplMemberGeneric(
+      cons(head(d), cons(stringToSymbol(xarCppMethodRaw(tkey, mraw, stbl)), tail(tail(d)))),
+      cs
+    );
   }
 }
 
@@ -1516,8 +1536,8 @@ export function xarCppImplProtos(ds: unknown, env: unknown, stbl: unknown, acc: 
 }
 
 /**
- * Render a Wave-T9C trait as a C++20 concept: the impls provide plain overloads, so the concept
- * states exactly the call expressions a conforming type must support.
+ * Render a Wave-T9C trait as a C++20 concept conjoined with its `:super` concepts: the impls provide
+ * plain overloads, so the concept states exactly the call expressions a conforming type must support.
  */
 export function xarCppRenderTraitEnv(f: unknown, env: unknown, stbl: unknown): unknown {
   const [traw, tyvar] = xarTraitHdr(f);
@@ -1533,11 +1553,49 @@ export function xarCppRenderTraitEnv(f: unknown, env: unknown, stbl: unknown): u
   const protos = xarCppTraitImplProtos(xarTraitImplRecs(tkey, stbl), tkey, cm, env, stbl, null);
   const ps = xarCppConceptParams(ms, env, stblTp, kw, tpset, new Map(), null);
   const reqs = xarCppConceptReqs(ms, tkey, env, stblTp, kw, tpset, null);
-  return (((al_len(protos) === 0n) ? "" : (protos + "\n")) + "// " + xarCppSanitizeComment(xarTraitNote(cname), null) + "\n" + "template <typename " + tv + ">\n" + (
-    (al_len(reqs) === 0n)
-      ? ("concept " + cname + " = true;\n\n")
-      : ("concept " + cname + " = requires" + ((al_len(ps) === 0n) ? "" : ("(" + ps + ")")) + " {\n" + reqs + "};\n\n")
+  const sups = xarMapList(
+    xarTraitSuperRaws(f),
+    ((r) => {
+      return (xarCppTraitNameIn(r, env, stbl, kw) + "<" + tv + ">");
+    })
+  );
+  const supPfx = ((sups === null) ? "" : (stringJoin(sups, " && ") + ((al_len(reqs) === 0n) ? "" : " && ")));
+  return (((al_len(protos) === 0n) ? "" : (protos + "\n")) + "// " + xarCppSanitizeComment(xarTraitNote(cname), null) + "\n" + (
+    (sups === null)
+      ? ""
+      : ("// Supertraits: every " + cname + " type also satisfies " + stringJoin(sups, ", ") + ".\n")
+  ) + "template <typename " + tv + ">\n" + (((al_len(reqs) === 0n) && (sups === null)) ? ("concept " + cname + " = true;\n\n") : ((al_len(reqs) === 0n) ? ("concept " + cname + " = " + supPfx + ";\n\n") : ("concept " + cname + " = " + supPfx + "requires" + ((al_len(ps) === 0n) ? "" : ("(" + ps + ")")) + " {\n" + reqs + "};\n\n"))) + (
+    (xarTraitDefaults(f) === null)
+      ? ""
+      : ("// Default methods " + stringJoin(xarTraitDefaultLows(f), ", ") + ": an impl omitting one forwards to its shared constrained template.\n\n")
   ));
+}
+
+/** Spell a parameterized impl's constraints as `Eq<A> && Show<B>` for its requires note. */
+export function xarCppConsNote(cs: unknown, stbl: unknown, kw: unknown): string {
+  return stringJoin(
+    xarFilter(
+      xarMapList(
+        cs,
+        ((c) => {
+          const tv = xarPascalIdent(stringDowncase(al_str(head(c))), kw);
+          return stringJoin(
+            xarMapList(
+              tail(c),
+              ((b) => {
+                return (xarCppTraitName(al_str(b), stbl, kw) + "<" + tv + ">");
+              })
+            ),
+            " && "
+          );
+        })
+      ),
+      ((x) => {
+        return al_bool((al_len(x) > 0n));
+      })
+    ),
+    " && "
+  );
 }
 
 /**
@@ -1557,7 +1615,11 @@ export function xarCppRenderImplEnv(f: unknown, env: unknown, stbl: unknown): un
       : ""
   );
   const defs = xarCppRenderImplDefs(xarCppImplMembersNamed(f, tkey, env, stbl), env, stbl, null);
-  const body = ("// " + xarCppSanitizeComment(("Alien impl (" + cname + " " + xarTyExprLabel(ty) + ")"), null) + "\n" + defs + wraps);
+  const body = ("// " + xarCppSanitizeComment(("Alien impl (" + cname + " " + xarTyExprLabel(ty) + ")"), null) + "\n" + (
+    al_truthy(xarImplParamP(f))
+      ? ("// requires: " + xarCppSanitizeComment(xarCppConsNote(xarImplCons(f), stbl, kw), null) + " (checked by Alien; these overloads are declared unconstrained above the concept so it can see them)\n")
+      : ""
+  ) + defs + wraps);
   if (((cm === null) && (!(tmod === null)))) {
     const ns = xarCppFmtModPath(tmod, kw);
     return ("namespace " + ns + " {\n\n" + body + "}  // namespace " + ns + "\n\n");
@@ -1634,6 +1696,41 @@ export function xarCppRequiresTerms(tvars: unknown, bounds: unknown, env: unknow
 }
 
 /**
+ * True when some bound names a trait declared outside the namespace this declaration is emitted in.
+ * A concept is checked by unqualified lookup at its own definition context, which cannot see a
+ * namespace's impl overloads (and a fundamental type such as `int64_t` brings no ADL), so such a
+ * bound is kept as a comment instead of a constraint that can never be satisfied.
+ */
+export function xarCppBoundOutOfNsP(bounds: unknown, env: unknown, stbl: unknown): boolean {
+  const cm = ((env === null) ? null : xarEnvCurmod(env));
+  return ((!(cm === null)) ? xarCppBoundsOutsideP(bounds, cm, env, stbl) : null);
+}
+
+/** True when any parameter's constraint list names a trait homed outside `cm`. */
+// local
+function xarCppBoundsOutsideP(bounds: unknown, cm: string, env: unknown, stbl: unknown): boolean {
+  if ((bounds === null)) {
+    return null;
+  } else if (al_truthy(xarCppCsOutsideP(head(bounds), cm, env, stbl))) {
+    return true;
+  } else {
+    return xarCppBoundsOutsideP(tail(bounds), cm, env, stbl);
+  }
+}
+
+/** True when any trait of one constraint list is homed outside `cm`. */
+// local
+function xarCppCsOutsideP(cs: unknown, cm: string, env: unknown, stbl: unknown): boolean {
+  if ((cs === null)) {
+    return null;
+  } else if ((!(al_equal(xarKeyMod(xarResolveTraitKeyEnv(head(cs), env, stbl)), cm)))) {
+    return true;
+  } else {
+    return xarCppCsOutsideP(tail(cs), cm, env, stbl);
+  }
+}
+
+/**
  * Format the C++20 template header of a Wave-T9C constrained declaration, keeping declaration and
  * definition textually identical so the two agree on their constraints.
  */
@@ -1641,6 +1738,8 @@ export function xarCppTparamsDeclB(tvars: unknown, bounds: unknown, env: unknown
   const multi = xarMultiBoundP(bounds);
   if ((tvars === null)) {
     return "";
+  } else if (al_truthy(xarCppBoundOutOfNsP(bounds, env, stbl))) {
+    return ("// requires: " + stringJoin(xarCppRequiresTerms(tvars, bounds, env, stbl, kw, null), " && ") + " (checked by Alien; a concept declared outside this namespace cannot see its impl overloads)\n" + xarCppFmtTparamsDeclOpts(tvars, withDefaults, null));
   } else {
     return ("template <" + stringJoin(xarCppTparamEntries(tvars, bounds, env, stbl, kw, withDefaults, multi, null), ", ") + ">\n" + (
       al_truthy(multi)
@@ -6543,16 +6642,19 @@ export function xarCppPreludeCode(used: unknown): unknown {
       "  friend AlVal operator+(const AlVal& a, const AlVal& b) {\n",
       "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) + static_cast<uint64_t>(b.iv)));\n",
       "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv + b.fv);\n",
+      "    if ((a.kind == Kind::Int && b.kind == Kind::F64) || (a.kind == Kind::F64 && b.kind == Kind::Int)) throw std::domain_error(\"Alien arithmetic: cannot mix int and f64 (Alien raises a type error)\");\n",
       "    return {};\n",
       "  }\n",
       "  friend AlVal operator-(const AlVal& a, const AlVal& b) {\n",
       "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) - static_cast<uint64_t>(b.iv)));\n",
       "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv - b.fv);\n",
+      "    if ((a.kind == Kind::Int && b.kind == Kind::F64) || (a.kind == Kind::F64 && b.kind == Kind::Int)) throw std::domain_error(\"Alien arithmetic: cannot mix int and f64 (Alien raises a type error)\");\n",
       "    return {};\n",
       "  }\n",
       "  friend AlVal operator*(const AlVal& a, const AlVal& b) {\n",
       "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) * static_cast<uint64_t>(b.iv)));\n",
       "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv * b.fv);\n",
+      "    if ((a.kind == Kind::Int && b.kind == Kind::F64) || (a.kind == Kind::F64 && b.kind == Kind::Int)) throw std::domain_error(\"Alien arithmetic: cannot mix int and f64 (Alien raises a type error)\");\n",
       "    return {};\n",
       "  }\n",
       "  friend AlVal operator/(const AlVal& a, const AlVal& b) {\n",
@@ -6620,7 +6722,15 @@ export function xarCppPreludeCode(used: unknown): unknown {
     "AlMap"("using AlMap = std::unordered_map<AlVal, AlVal>;\n\n"),
     "al_sym"("inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }\n"),
     "sexp"("template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }\n"),
-    "al_list"("template <typename... Args> inline AlVal al_list(Args&&...) { return {}; }\n"),
+    "al_list"(
+      "template <typename... Args> struct al_list_elem { using type = void; };\n",
+      "template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<std::decay_t<T>, std::decay_t<Rest>> && ...), std::decay_t<T>, void>; };\n",
+      "template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed elements build a real vector\n",
+      "  using E = typename al_list_elem<Args...>::type;\n",
+      "  if constexpr (std::is_void_v<E>) { ((void)xs, ...); return AlVal{}; }\n",
+      "  else return std::vector<E>{std::forward<Args>(xs)...};\n",
+      "}\n"
+    ),
     "al_is_null"(
       "template <typename T> inline bool al_is_null(const T& x) {\n",
       "  using D = std::decay_t<T>;\n",
@@ -7206,7 +7316,7 @@ export function xarCppPreludeCode(used: unknown): unknown {
     "al_apply"("inline AlVal al_apply(const AlVal&, const AlVal&) { return {}; }\n"),
     "al_assert"("inline void al_assert(bool ok, const char* kind) { if (!ok) throw std::runtime_error(kind); }\n"),
     "al_error"("[[noreturn]] inline AlVal al_error(const AlVal& msg) { throw std::runtime_error(al_str(msg)); }\n"),
-    "al_big_int"("inline AlVal al_big_int(const char* s) { return std::string(s); }\n"),
+    "al_big_int"("[[noreturn]] inline AlVal al_big_int(const char* s) { throw std::overflow_error(std::string(\"Alien integer literal \") + s + \" exceeds the C++20 view's 64-bit range\"); }\n"),
     "al_nan"("inline double al_nan() { return std::numeric_limits<double>::quiet_NaN(); }\n"),
     "al_inf"("inline double al_inf(double sign) { return sign * std::numeric_limits<double>::infinity(); }\n"),
     "al_catch_return"("template <typename F> inline AlVal al_catch_return(F&& fn) { try { return fn(); } catch (const AlVal& v) { return v; } }\n"),
@@ -7778,7 +7888,13 @@ export function xarCppRenderIncludes(prelude: unknown, body: unknown): unknown {
   const needLimits = xarCppHasInEither(prelude, body, "std::numeric_limits");
   const needStdexcept = al_or(
     xarCppHasInEither(prelude, body, "std::runtime_error"),
-    () => xarStrContainsP(prelude, "std::out_of_range")
+    () => al_or(
+      xarStrContainsP(prelude, "std::out_of_range"),
+      () => al_or(
+        xarStrContainsP(prelude, "std::overflow_error"),
+        () => xarStrContainsP(prelude, "std::domain_error")
+      )
+    )
   );
   const needSv = xarStrContainsP(prelude, "std::string_view");
   const needTuple = al_or(
@@ -8078,18 +8194,25 @@ export function xarCppPrescanExtras(forms: unknown, modPfx: unknown, kw: unknown
   return xarCppPrescanExtrasLoop(forms, modPfx, kw, stbl, cases, stys, new Map());
 }
 
-/** Full C++20 rendering pipeline combining prescan, injective mangling, scope ordering, forward decls, single-pass prelude, includes, and UTF-8 hygiene. */
-export function xarRenderCppProgramFull(forms: unknown, annotate: unknown, cases: unknown, docs: unknown): unknown {
+/**
+ * Full C++20 rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling, scope ordering, forward
+ * decls, single-pass prelude, the checked exact-numeric preamble, includes, and UTF-8 hygiene.
+ */
+export function xarRenderCppProgramFull(forms0: unknown, annotate: unknown, cases: unknown, docs: unknown): unknown {
   const r = (() => {
+    const [forms, info] = xarT11Prepare(forms0, "cpp");
     const stats = xarPrescanWithCases(forms, cases);
     const stblBase = al_at(stats, 7n);
     const kw = xarCppBuildMangle(forms, stblBase);
-    const stbl0 = xarFixPascalCollisions(mapPut(stblBase, "__kw_cpp", kw));
+    const stbl00 = xarFixPascalCollisions(mapPut(stblBase, "__kw_cpp", kw));
+    const stbl0 = xarT11Stbl(stbl00, info, "cpp");
     const stbl = xarCppPrescanExtras(forms, null, kw, stbl0, cases);
     const banner = xarCppRenderBanner(stats);
     const env0 = xarCppEnvSeedTopDefs(forms, xarCppEnvEmpty(stbl));
     const body = xarCppRenderScope(forms, env0, stbl, annotate, docs, "t:");
-    const prelude = xarCppRenderPrelude(body);
+    const numpre = xarT11NumPrelude("cpp", stbl);
+    const prelude0 = xarCppRenderPrelude((numpre + body));
+    const prelude = (prelude0 + numpre);
     const incs = xarCppRenderIncludes(prelude, body);
     const full = (prelude + body);
     const out = xarCppFixUtf8(((al_len(body) === 0n) ? (banner + incs) : (banner + incs + full)));

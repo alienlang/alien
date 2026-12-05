@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 455 fns, 0 structs | 28 effectful]
+// [Alien pure view (js) | 469 fns, 0 structs | 35 effectful]
 // effects: sys-exec=24, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -880,32 +880,38 @@ function xafThreadBadHeadP(hn) {
                                                         (
                                                           al_equal(hn, "module") ||
                                                           (
-                                                            al_equal(hn, "import") ||
+                                                            al_equal(hn, "trait") ||
                                                             (
-                                                              al_equal(hn, "export") ||
+                                                              al_equal(hn, "impl") ||
                                                               (
-                                                                al_equal(hn, "extern-c") ||
+                                                                al_equal(hn, "import") ||
                                                                 (
-                                                                  al_equal(hn, "export-c") ||
+                                                                  al_equal(hn, "export") ||
                                                                   (
-                                                                    al_equal(hn, "ffi-callback") ||
+                                                                    al_equal(hn, "extern-c") ||
                                                                     (
-                                                                      al_equal(hn, "c-fn") ||
+                                                                      al_equal(hn, "export-c") ||
                                                                       (
-                                                                        al_equal(hn, "setq") ||
+                                                                        al_equal(hn, "ffi-callback") ||
                                                                         (
-                                                                          al_equal(hn, "defvar") ||
+                                                                          al_equal(hn, "c-fn") ||
                                                                           (
-                                                                            al_equal(hn, "while") ||
+                                                                            al_equal(hn, "setq") ||
                                                                             (
-                                                                              al_equal(hn, "with-arena") ||
+                                                                              al_equal(hn, "defvar") ||
                                                                               (
-                                                                                al_equal(hn, "catch-return") ||
+                                                                                al_equal(hn, "while") ||
                                                                                 (
-                                                                                  al_equal(hn, "return-val") ||
+                                                                                  al_equal(hn, "with-arena") ||
                                                                                   (
-                                                                                    al_equal(hn, "values") ||
-                                                                                    (al_equal(hn, "future") || (al_equal(hn, "map") || al_equal(hn, "->>")))
+                                                                                    al_equal(hn, "catch-return") ||
+                                                                                    (
+                                                                                      al_equal(hn, "return-val") ||
+                                                                                      (
+                                                                                        al_equal(hn, "values") ||
+                                                                                        (al_equal(hn, "future") || (al_equal(hn, "map") || al_equal(hn, "->>")))
+                                                                                      )
+                                                                                    )
                                                                                   )
                                                                                 )
                                                                               )
@@ -1504,8 +1510,16 @@ function xafCollectEvarsItems(items, acc) {
     } else {
       const xs = al_at(nd, 1n);
       const hn = xafSymLow(xafItemNode(head(xs)));
-      if (((al_equal(hn, "module") || al_truthy(xafTraitImplHeadP(hn))) && pairp(tail(xs)))) {
+      if ((al_equal(hn, "module") && pairp(tail(xs)))) {
         return xafCollectEvarsItems(tail(items), xafCollectEvarsItems(tail(tail(xs)), acc));
+      } else if ((al_truthy(xafTraitImplHeadP(hn)) && pairp(tail(xs)))) {
+        const [hdr, members] = xafSplitTraitImplHdr(hn, tail(xs));
+        const h0 = xafItemNode(head(hdr));
+        const acc1 = ((al_equal(hn, "trait") && al_eq(al_at(h0, 0n), sym("list")) && pairp(al_at(h0, 1n))) ? xafCollectHdrEvars(tail(al_at(h0, 1n)), acc) : ((al_equal(hn, "impl") &&
+          pairp(tail(hdr)) &&
+          al_eq(al_at(h0, 0n), sym("list")) &&
+          pairp(al_at(h0, 1n))) ? xafCollectHdrEvars(al_at(h0, 1n), acc) : acc));
+        return xafCollectEvarsItems(tail(items), xafCollectEvarsItems(members, acc1));
       } else if (((al_equal(hn, "type") ||
           al_equal(hn, "struct") ||
           al_equal(hn, "defstruct") ||
@@ -1991,70 +2005,76 @@ function xafIsBuiltinTypeNameP(s) {
               (
                 al_equal(s, "fixnum") ||
                 (
-                  al_equal(s, "f64") ||
+                  al_equal(s, "num") ||
                   (
-                    al_equal(s, "float") ||
+                    al_equal(s, "number") ||
                     (
-                      al_equal(s, "bool") ||
+                      al_equal(s, "f64") ||
                       (
-                        al_equal(s, "boolean") ||
+                        al_equal(s, "float") ||
                         (
-                          al_equal(s, "str") ||
+                          al_equal(s, "bool") ||
                           (
-                            al_equal(s, "string") ||
+                            al_equal(s, "boolean") ||
                             (
-                              al_equal(s, "sym") ||
+                              al_equal(s, "str") ||
                               (
-                                al_equal(s, "symbol") ||
+                                al_equal(s, "string") ||
                                 (
-                                  al_equal(s, "slice") ||
+                                  al_equal(s, "sym") ||
                                   (
-                                    al_equal(s, "bytes") ||
+                                    al_equal(s, "symbol") ||
                                     (
-                                      al_equal(s, "chan") ||
+                                      al_equal(s, "slice") ||
                                       (
-                                        al_equal(s, "f64-vec") ||
+                                        al_equal(s, "bytes") ||
                                         (
-                                          al_equal(s, "i64-vec") ||
+                                          al_equal(s, "chan") ||
                                           (
-                                            al_equal(s, "f32-vec") ||
+                                            al_equal(s, "f64-vec") ||
                                             (
-                                              al_equal(s, "i32-vec") ||
+                                              al_equal(s, "i64-vec") ||
                                               (
-                                                al_equal(s, "u8-vec") ||
+                                                al_equal(s, "f32-vec") ||
                                                 (
-                                                  al_equal(s, "vec") ||
+                                                  al_equal(s, "i32-vec") ||
                                                   (
-                                                    al_equal(s, "vector") ||
+                                                    al_equal(s, "u8-vec") ||
                                                     (
-                                                      al_equal(s, "pvec") ||
+                                                      al_equal(s, "vec") ||
                                                       (
-                                                        al_equal(s, "map") ||
+                                                        al_equal(s, "vector") ||
                                                         (
-                                                          al_equal(s, "pid") ||
+                                                          al_equal(s, "pvec") ||
                                                           (
-                                                            al_equal(s, "pair") ||
+                                                            al_equal(s, "map") ||
                                                             (
-                                                              al_equal(s, "list") ||
+                                                              al_equal(s, "pid") ||
                                                               (
-                                                                al_equal(s, "?") ||
+                                                                al_equal(s, "pair") ||
                                                                 (
-                                                                  al_equal(s, "or") ||
+                                                                  al_equal(s, "list") ||
                                                                   (
-                                                                    al_equal(s, "tuple") ||
+                                                                    al_equal(s, "?") ||
                                                                     (
-                                                                      al_equal(s, "future") ||
+                                                                      al_equal(s, "or") ||
                                                                       (
-                                                                        al_equal(s, "fn") ||
+                                                                        al_equal(s, "tuple") ||
                                                                         (
-                                                                          al_equal(s, "function") ||
+                                                                          al_equal(s, "future") ||
                                                                           (
-                                                                            al_equal(s, "values") ||
+                                                                            al_equal(s, "fn") ||
                                                                             (
-                                                                              al_equal(s, "struct") ||
+                                                                              al_equal(s, "function") ||
                                                                               (
-                                                                                al_equal(s, "data") ||
-                                                                                (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))
+                                                                                al_equal(s, "values") ||
+                                                                                (
+                                                                                  al_equal(s, "struct") ||
+                                                                                  (
+                                                                                    al_equal(s, "data") ||
+                                                                                    (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))
+                                                                                  )
+                                                                                )
                                                                               )
                                                                             )
                                                                           )
@@ -3527,16 +3547,22 @@ function xafIsCoreSymP(s) {
                                                                               (
                                                                                 al_equal(s, "f64") ||
                                                                                 (
-                                                                                  al_equal(s, "bool") ||
+                                                                                  al_equal(s, "num") ||
                                                                                   (
-                                                                                    al_equal(s, "any") ||
+                                                                                    al_equal(s, "number") ||
                                                                                     (
-                                                                                      al_equal(s, "pvec") ||
+                                                                                      al_equal(s, "bool") ||
                                                                                       (
-                                                                                        al_equal(s, "f64-vec") ||
+                                                                                        al_equal(s, "any") ||
                                                                                         (
-                                                                                          al_equal(s, "i64-vec") ||
-                                                                                          (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
+                                                                                          al_equal(s, "pvec") ||
+                                                                                          (
+                                                                                            al_equal(s, "f64-vec") ||
+                                                                                            (
+                                                                                              al_equal(s, "i64-vec") ||
+                                                                                              (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
+                                                                                            )
+                                                                                          )
                                                                                         )
                                                                                       )
                                                                                     )
@@ -3849,42 +3875,48 @@ function xafIsBuiltinTypeNodeP(nd, tparams) {
             (
               al_equal(s, "f64") ||
               (
-                al_equal(s, "str") ||
+                al_equal(s, "num") ||
                 (
-                  al_equal(s, "string") ||
+                  al_equal(s, "number") ||
                   (
-                    al_equal(s, "bool") ||
+                    al_equal(s, "str") ||
                     (
-                      al_equal(s, "any") ||
+                      al_equal(s, "string") ||
                       (
-                        al_equal(s, "list") ||
+                        al_equal(s, "bool") ||
                         (
-                          al_equal(s, "vec") ||
+                          al_equal(s, "any") ||
                           (
-                            al_equal(s, "pvec") ||
+                            al_equal(s, "list") ||
                             (
-                              al_equal(s, "map") ||
+                              al_equal(s, "vec") ||
                               (
-                                al_equal(s, "pair") ||
+                                al_equal(s, "pvec") ||
                                 (
-                                  al_equal(s, "tuple") ||
+                                  al_equal(s, "map") ||
                                   (
-                                    al_equal(s, "future") ||
+                                    al_equal(s, "pair") ||
                                     (
-                                      al_equal(s, "f64-vec") ||
+                                      al_equal(s, "tuple") ||
                                       (
-                                        al_equal(s, "i64-vec") ||
+                                        al_equal(s, "future") ||
                                         (
-                                          al_equal(s, "f32-vec") ||
+                                          al_equal(s, "f64-vec") ||
                                           (
-                                            al_equal(s, "i32-vec") ||
+                                            al_equal(s, "i64-vec") ||
                                             (
-                                              al_equal(s, "u8-vec") ||
+                                              al_equal(s, "f32-vec") ||
                                               (
-                                                al_equal(s, "bytes") ||
+                                                al_equal(s, "i32-vec") ||
                                                 (
-                                                  al_equal(s, "chan") ||
-                                                  (al_equal(s, "pid") || (al_equal(s, "symbol") || (al_equal(s, "sym") || al_equal(s, "fn"))))
+                                                  al_equal(s, "u8-vec") ||
+                                                  (
+                                                    al_equal(s, "bytes") ||
+                                                    (
+                                                      al_equal(s, "chan") ||
+                                                      (al_equal(s, "pid") || (al_equal(s, "symbol") || (al_equal(s, "sym") || al_equal(s, "fn"))))
+                                                    )
+                                                  )
                                                 )
                                               )
                                             )
@@ -4781,6 +4813,150 @@ function xafT2AllParamsUsedP(params, used) {
 }
 
 /**
+ * Recognize a bare type-variable symbol valid in a parameterized `impl` constraint list
+ * (plain non-builtin, non-keyword, non-`!`, unqualified identifier).
+ */
+// local
+/** @param {readonly unknown[]} nd @returns {boolean} */
+function xafImplTyvarSymP(nd) {
+  return (
+    al_truthy(xafIsSymNode(nd))
+      ? (() => {
+        const s = al_at(nd, 2n);
+        return (
+          al_bool((al_len(s) > 0n)) &&
+          (
+            al_bool((!(al_at(s, 0n) === 58n))) &&
+            (
+              al_bool((!(al_at(s, 0n) === 33n))) &&
+              (al_bool((bytesFindByte(s, 0n, 47n) < 0n)) && al_bool((!al_truthy(xafIsBuiltinTypeNameP(s)))))
+            )
+          )
+        );
+      })()
+      : null
+  );
+}
+
+/** Recognize a trait name symbol inside a `(tyvar Trait ...)` constraint clause. */
+// local
+/** @param {readonly unknown[]} nd @returns {boolean} */
+function xafImplTraitSymP(nd) {
+  return (
+    al_truthy(xafIsSymNode(nd))
+      ? (() => {
+        const s = al_at(nd, 2n);
+        return (
+          al_bool((al_len(s) > 0n)) &&
+          (al_bool((!(al_at(s, 0n) === 58n))) && al_bool((!(al_at(s, 0n) === 33n))))
+        );
+      })()
+      : null
+  );
+}
+
+/** Check whether one element of an `impl` constraint list is `(tyvar Trait ...)`, a bare tyvar, or an `!e` effect var. */
+// local
+/** @param {readonly unknown[]} it @returns {boolean} */
+function xafImplConsElemP(it) {
+  const nd = xafItemNode(it);
+  if ((al_eq(al_at(nd, 0n), sym("list")) && pairp(al_at(nd, 1n)))) {
+    const xs = al_at(nd, 1n);
+    return (
+      al_truthy(xafImplTyvarSymP(xafItemNode(head(xs))))
+        ? xafAllP(tail(xs), ((tIt) => {
+          return xafImplTraitSymP(xafItemNode(tIt));
+        }))
+        : null
+    );
+  } else if (al_truthy(xafImplTyvarSymP(nd))) {
+    return true;
+  } else if (al_truthy(xafIsSymNode(nd))) {
+    const s = al_at(nd, 2n);
+    return (
+      al_bool((al_len(s) > 1n)) &&
+      (al_bool((al_at(s, 0n) === 33n)) && al_bool((!al_truthy(xafCapSymP(s)))))
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Recognize the leading constraint list `((a Ord) ...)` (or single bare tyvar `(a)`) of a parameterized `impl`,
+ * distinguishing it from concrete `(Trait Type ...)` headers even when the first body form is a macro call.
+ */
+// local
+/** @param {readonly unknown[]} nd @returns {boolean} */
+function xafImplConsShapeP(nd) {
+  return (
+    al_eq(al_at(nd, 0n), sym("list"))
+      ? (
+        pairp(al_at(nd, 1n))
+          ? (() => {
+            const xs = al_at(nd, 1n);
+            const x0 = xafItemNode(head(xs));
+            return (
+              (al_eq(al_at(x0, 0n), sym("list")) || (tail(xs) === null))
+                ? xafAllP(xs, ((it) => {
+                  return xafImplConsElemP(it);
+                }))
+                : null
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Split the arguments after `trait` or `impl` into `(values hdr-items member-items)`, keeping
+ * `:super <arg>` on `trait` and a leading `<constraints> <trait-app>` pair on parameterized `impl` as header.
+ */
+// local
+/** @param {string} hn @param {readonly (readonly unknown[])[]} args */
+function xafSplitTraitImplHdr(hn, args) {
+  if ((args === null)) {
+    return [null, null];
+  } else {
+    const a0 = head(args);
+    const rest = tail(args);
+    if ((al_equal(hn, "trait") &&
+      pairp(rest) &&
+      al_equal(xafSymLow(xafItemNode(head(rest))), ":super") &&
+      pairp(tail(rest)))) {
+      return [[a0, head(rest), head(tail(rest))], tail(tail(rest))];
+    } else if ((al_equal(hn, "impl") &&
+      pairp(rest) &&
+      al_truthy(xafImplConsShapeP(xafItemNode(a0))) &&
+      al_truthy((() => {
+        const a1Nd = xafItemNode(head(rest));
+        return (
+          al_eq(al_at(a1Nd, 0n), sym("list"))
+            ? (
+              pairp(al_at(a1Nd, 1n))
+                ? (
+                  pairp(tail(al_at(a1Nd, 1n)))
+                    ? (() => {
+                      const h1 = xafSymLow(xafItemNode(head(al_at(a1Nd, 1n))));
+                      return (al_bool((!(h1 === null))) && al_bool((!al_truthy(xafDefunHeadP(h1)))));
+                    })()
+                    : null
+                )
+                : null
+            )
+            : null
+        );
+      })()))) {
+      return [[a0, head(rest)], tail(rest)];
+    } else {
+      return [[a0], rest];
+    }
+  }
+}
+
+/**
  * Name bound by one `trait` or `impl` member: the head of a bodyless method declaration, or the
  * defined name of a `def`/`def-`/`defun`/`defun-local` member (plain or parameterized header).
  */
@@ -4823,7 +4999,8 @@ function xafCollectTraitImplDefs(items, acc) {
       if ((al_equal(hn, "module") && pairp(tail(xs)))) {
         return xafCollectTraitImplDefs(tail(items), xafCollectTraitImplDefs(tail(tail(xs)), acc));
       } else if ((al_truthy(xafTraitImplHeadP(hn)) && pairp(tail(xs)))) {
-        return xafCollectTraitImplDefs(tail(items), xafCollectMemberNames(tail(tail(xs)), acc));
+        const [_hdr, members] = xafSplitTraitImplHdr(hn, tail(xs));
+        return xafCollectTraitImplDefs(tail(items), xafCollectMemberNames(members, acc));
       } else {
         return xafCollectTraitImplDefs(tail(items), acc);
       }
@@ -6365,7 +6542,7 @@ function xafSkipDefunContracts(rest, acc) {
 }
 
 /**
- * Transform only the member definitions (`def`, `def-`, `defun`, `defun-local`, fixed-arity or
+ * Transform only the member definitions (`def`, `def-`, `defun`, `defun-local` with a body, fixed-arity or
  * rest-symbol) of a `trait` or `impl` body; headers and bodyless declarations keep their source form.
  */
 // local
@@ -6380,7 +6557,7 @@ function xafXformTraitMembers(items, bound, flags, acc, anyChg) {
       (!(xs === null))
         ? (
           al_truthy(xafDefunHeadP(xafSymLow(xafItemNode(head(xs)))))
-            ? al_bool((xafListLen(xs) >= 3n))
+            ? ((xafListLen(xs) >= 4n) ? xafParamSpecNodeP(xafItemNode(nth(2n, xs))) : null)
             : null
         )
         : null
@@ -6396,13 +6573,22 @@ function xafXformTraitMembers(items, bound, flags, acc, anyChg) {
 }
 
 /**
- * Declaration-level handler for `(trait (C a) ...)` and `(impl (C T) ...)`: never rewrite or fold the
- * form itself, its constraint header, or a method declaration; only descend into member definition bodies.
+ * Declaration-level handler for `(trait (C a) [:super ...] ...)` and `(impl [<constraints>] (C T) ...)`:
+ * never rewrite or fold the form itself, its header, or a bodyless method declaration; only descend into member bodies.
  */
 // local
-function xafXformTraitImplForm(nd, items, bound, flags) {
-  const [chg, ms] = xafXformTraitMembers(tail(tail(items)), bound, flags, null, null);
-  return xafRetListIf(chg, cons(head(items), cons(head(tail(items)), ms)), al_at(nd, 2n), nd);
+function xafXformTraitImplForm(nd, hn, items, bound, flags) {
+  const [hdr, members] = xafSplitTraitImplHdr(hn, tail(items));
+  const h0 = xafItemNode(head(hdr));
+  const b0 = ((al_equal(hn, "trait") &&
+    al_eq(al_at(h0, 0n), sym("list")) &&
+    pairp(al_at(h0, 1n)) &&
+    pairp(tail(al_at(h0, 1n)))) ? mapPut(bound, "__xaf_fn_tparams__", xafBindTparamsMap(tail(al_at(h0, 1n)), al_map_get_or(bound, "__xaf_fn_tparams__", new Map()))) : ((al_equal(hn, "impl") &&
+    pairp(tail(hdr)) &&
+    al_eq(al_at(h0, 0n), sym("list")) &&
+    pairp(al_at(h0, 1n))) ? mapPut(bound, "__xaf_fn_tparams__", xafBindTparamsMap(al_at(h0, 1n), al_map_get_or(bound, "__xaf_fn_tparams__", new Map()))) : bound));
+  const [chg, ms] = xafXformTraitMembers(members, b0, flags, null, null);
+  return xafRetListIf(chg, cons(head(items), xafAppend(hdr, ms)), al_at(nd, 2n), nd);
 }
 
 /** Top-level CST node transformer; folds discovered templates in preorder before descending. */
@@ -6553,8 +6739,10 @@ function xafXformNodeInner(nd, bound, flags) {
                 const hdrNd = xafItemNode(head(tail(items)));
                 const pNd = xafItemNode(nth(2n, items));
                 const b1 = (
-                  al_eq(al_at(hdrNd, 0n), sym("list"))
-                    ? mapPut(bound, "__xaf_fn_tparams__", xafTypeHdrTparams(hdrNd))
+                  (al_eq(al_at(hdrNd, 0n), sym("list")) &&
+                    pairp(al_at(hdrNd, 1n)) &&
+                    pairp(tail(al_at(hdrNd, 1n))))
+                    ? mapPut(bound, "__xaf_fn_tparams__", xafBindTparamsMap(tail(al_at(hdrNd, 1n)), al_map_get_or(bound, "__xaf_fn_tparams__", new Map())))
                     : bound
                 );
                 const b2 = xafBindParamSpec(pNd, b1);
@@ -6652,7 +6840,7 @@ function xafXformNodeInner(nd, bound, flags) {
               if (al_equal(hn, "if")) {
                 return xafXformIfForm(nd, bound, flags);
               } else if ((al_equal(hn, "impl") && (bound.get(hn) === null) && (xafListLen(items) >= 2n))) {
-                return xafXformTraitImplForm(nd, items, bound, flags);
+                return xafXformTraitImplForm(nd, hn, items, bound, flags);
               } else {
                 return xafXformCallDefault(nd, items, bound, flags);
               }
@@ -6660,7 +6848,7 @@ function xafXformNodeInner(nd, bound, flags) {
             case 116n:
             {
               if ((al_equal(hn, "trait") && (bound.get(hn) === null) && (xafListLen(items) >= 2n))) {
-                return xafXformTraitImplForm(nd, items, bound, flags);
+                return xafXformTraitImplForm(nd, hn, items, bound, flags);
               } else {
                 return xafXformCallDefault(nd, items, bound, flags);
               }
@@ -7014,6 +7202,53 @@ function xafEmitDefunHdr(src, hdr, col, hdrCol) {
   }
 }
 
+/**
+ * Render additional `trait` (`:super <arg>`) or parameterized `impl` (`<trait-app>`) header items
+ * on the opening line when comment-free, breaking to `col + 2` only for leading trivia or prior EOL comments.
+ */
+// local
+/** @param {string} src @param {readonly (readonly unknown[])[]} items @param {bigint} col @param {bigint} curCol @param {XafStrList} acc @returns {string} */
+function xafEmitTraitHdrRest(src, items, col, curCol, acc) {
+  if ((items === null)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    const it = head(items);
+    const tr = xafItemTriv(it);
+    const eol = xafItemEol(it);
+    const needNl = (al_bool((curCol < 0n)) || al_bool((!(tr === null))));
+    const icol = (al_truthy(needNl) ? al_wrap((col + 2n)) : al_wrap((curCol + 1n)));
+    const pfx = (al_truthy(needNl) ? ("\n" + xafEmitTriv(tr, icol, null) + xafSpaces(icol)) : " ");
+    const bs = xafEmitItemBody(src, it, icol);
+    const nextCol = (((al_len(eol) > 0n) || al_truthy(xafHasNl(bs))) ? -1n : al_wrap((icol + al_len(bs))));
+    return xafEmitTraitHdrRest(src, tail(items), col, nextCol, cons((pfx + bs), acc));
+  }
+}
+
+/**
+ * Wave-T11 trait and impl arm of `xaf-emit-node`: lays out a `trait`/`impl` form's header items and its members,
+ * keeping the first header item on the head line when it carries no leading trivia.
+ */
+function xafEmitTraitImpl(src, hn, args, hdS, trail, col) {
+  const [hdr, members] = xafSplitTraitImplHdr(hn, args);
+  const a0 = head(hdr);
+  const hdrS = (
+    (xafItemTriv(a0) === null)
+      ? (() => {
+        const a0Col = (col + al_len(hn) + 2n);
+        const a0S = xafEmitItemBody(src, a0, a0Col);
+        const endCol = (
+          ((al_len(xafItemEol(a0)) > 0n) || al_truthy(xafHasNl(a0S)))
+            ? -1n
+            : al_wrap((a0Col + al_len(a0S)))
+        );
+        return (" " + a0S + xafEmitTraitHdrRest(src, tail(hdr), col, endCol, null));
+      })()
+      : xafEmitTraitHdrRest(src, hdr, col, -1n, null)
+  );
+  const restS = ((members === null) ? "" : ("\n" + xafEmitLinesLoop(src, members, al_wrap((col + 2n)), null)));
+  return xafEmitClose(("(" + hdS + hdrS + restS), trail, al_wrap((col + 2n)));
+}
+
 /** Pretty-print a CST node: verbatim-reindent unmodified spans and lay out rewritten forms cleanly. */
 function xafEmitNode(src, nd, col) {
   const st = xafNodeStart(nd);
@@ -7197,10 +7432,7 @@ function xafEmitNode(src, nd, col) {
           const restS = ((lbody === null) ? "" : ("\n" + xafEmitLinesLoop(src, lbody, al_wrap((col + 2n)), null)));
           return xafEmitClose(("(" + hdS + " " + psS + hdrS + restS), trail, al_wrap((col + 2n)));
         } else if ((pairp(args) &&
-          (al_equal(hn, "case") ||
-            al_equal(hn, "match") ||
-            al_equal(hn, "module") ||
-            (al_truthy(xafTraitImplHeadP(hn)) && al_eq(al_at(xafItemNode(head(args)), 0n), sym("list")))) &&
+          (al_equal(hn, "case") || al_equal(hn, "match") || al_equal(hn, "module")) &&
           (!al_truthy(xafItemHasCmtsP(head(args)))))) {
           const a0S = xafEmitItemBody(src, head(args), (col + al_len(hn) + 2n));
           const restS = (
@@ -7209,6 +7441,10 @@ function xafEmitNode(src, nd, col) {
               : ("\n" + xafEmitLinesLoop(src, tail(args), al_wrap((col + 2n)), null))
           );
           return xafEmitClose(("(" + hdS + " " + a0S + restS), trail, al_wrap((col + 2n)));
+        } else if ((pairp(args) &&
+          al_truthy(xafTraitImplHeadP(hn)) &&
+          al_eq(al_at(xafItemNode(head(args)), 0n), sym("list")))) {
+          return xafEmitTraitImpl(src, hn, args, hdS, trail, col);
         } else if ((al_equal(hn, "progn") || al_equal(hn, "with-arena") || al_equal(hn, "recv-match"))) {
           if ((args === null)) {
             return xafEmitClose(("(" + hdS), trail, al_wrap((col + 2n)));
@@ -8597,8 +8833,8 @@ function xafDiscWalkLoop(stk, fileIdx, fnHasCmts, fileHasInt, seq, sitesRev, out
               return cons([sym("enter"), xafItemNode(nth(2n, items)), bound, fctx], s1);
             })() : ((al_equal(hn, "lambda") &&
               (xafListLen(items) >= 3n) &&
-              al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list"))) ? (() => {
-              const b2 = xafBindParamsMap(al_at(xafItemNode(head(tail(items))), 1n), bound);
+              al_truthy(xafParamSpecNodeP(xafItemNode(head(tail(items)))))) ? (() => {
+              const b2 = xafBindParamSpec(xafItemNode(head(tail(items))), bound);
               const [_lhdr, lbody] = xafSkipLambdaHeader(tail(tail(items)));
               return xafDiscPushItems(lbody, b2, fctx, rem1);
             })() : ((al_equal(hn, "case") && (xafListLen(items) >= 2n)) ? (() => {
@@ -11270,6 +11506,200 @@ function xafRunWaveT9cSelfTests() {
   })(), xafStThreadTyping("w10-stream-prescan-def-evar-parity", all, xafStRepeat(60n, ";; xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", null), ("(def (run-e !e) ((r (fn () i64 !e))) -> i64 !e")("r", "p", "q", null)));
 }
 
+/**
+ * Wave T11 self-tests: `int`/`num` types, `:super` supertraits, default `def` trait methods,
+ * and parameterized `impl` headers stay clean, idempotent, and free of false folding or discovery.
+ */
+/** @caps (!io !fs !exec) */
+function xafRunWaveT11SelfTests() {
+  return xafAllPass(xafStT11Types(), xafStT11Supertraits(), xafStT11ParamImpls(), xafStT11Headers(), xafStT11Idempotence(), xafStT11ImplMembers());
+}
+
+/**
+ * Wave T11 part 1: `int` and `num` in every type position stay byte-identical, call positions still format
+ * and thread, and neither macro folding nor type discovery fires on repeated type syntax.
+ */
+/** @caps (!io !fs !exec) */
+function xafStT11Types() {
+  const all = [true, true, true, true, null, null];
+  const allFold = [true, true, true, true, true, null];
+  const dcfgLow = [true, "auto-mac-", 1n, 15n, null];
+  const dcfgHo = [true, "auto-mac-", 1n, 15n, true];
+  const sIntNumTypes = ("(type BigInt int)\n" + "(type Qty num)\n" + "(type OptInt (? int))\n" + "(type IntOrStr (or int str))\n" + "(type NumFn (fn (int) num))\n" + "(type IntNumTup (tuple int num))\n" + "(type IntNumVals (values int num))\n" + "(type Containers (pair (list int) (pair (vec num) (pair (map str int) (pvec int)))))\n" + "(struct Ledger (id int) (bal num) (tags (map str int)))\n" + "(struct Counter (val num))\n" + "(data Measure\n" + "  (Exact (n int))\n" + "  (Approx (v num))\n" + "  (Batch (xs (vec num)) (ys (pvec int))))\n" + "(def f1 ((a int) (b num) (c (? int)) (d (or int str))) -> (values int num)\n" + "  (let* (((x int) a)\n" + "         ((y num) b))\n" + "    (values x y)))\n" + "(def- f2 ((xs (list int)) (vs (vec num)) (m (map str int)) (p (pvec int)) (g (fn (int) num))) -> (tuple int num)\n" + "  (bind ((k int) (v num)) (f1 (car xs) (at vs 0) nil (car xs))\n" + "    (mv-let ((u int) (w num)) (values k (funcall g k))\n" + "      (list u w (len m) (len p)))))\n" + "(defun f3 ((x int) &rest (rs (list int))) -> (or int str)\n" + "  (let (((n int) (len rs)))\n" + "    (+ x n)))\n" + "(defun-local f4 ((f (fn (int) num))) -> (fn (int) num)\n" + "  (lambda ((z int)) -> num\n" + "    (funcall f z)))\n" + "(def f5 () -> (fn () int)\n" + "  (lambda nil -> int 0))\n");
+  return xafAllPass(xafStUnchanged("t11-int-num-all-type-positions-unchanged", sIntNumTypes, all), xafStCase("t11-int-call-position-still-formatted-and-threaded", ("(import other/mod)\n" + "(def to-int-chain ((x num)) -> int\n" + "  (let ((a (str x)))\n" + "    (let ((b (int a)))\n" + "      (str b))))\n" + "(def parse-pair ((s str) (n int)) -> (values int num)\n" + "  (let (((v int) (int s)))\n" + "    (let (((w num) (+ v n)))\n" + "      (values v w))))\n"), ("(import other/mod)\n" + "(def to-int-chain ((x num)) -> int\n" + "  (->> x\n" + "    str\n" + "    int\n" + "    str))\n" + "(def parse-pair ((s str) (n int)) -> (values int num)\n" + "  (let* (((v int) (int s))\n" + "         ((w num) (+ v n)))\n" + "    (values v w)))\n"), all), xafStCaseWithPrefix("t11-int-num-no-false-fold-macros", ("(defmacro wrap-list (x) `(list (list ,x)))\n" + "(defmacro wrap-vec (x) `(vec (vec ,x)))\n" + "(defmacro wrap-or (x) `(or ,x str bool))\n" + "(defmacro to-int-inc (x) `(+ (int ,x) 1))\n" + "(type IntList (list (list int)))\n" + "(type NumVec (vec (vec num)))\n" + "(type IntOrStr (or int str bool))\n" + "(struct Box (xs (list (list int))) (vs (vec (vec num))) (u (or int str bool)))\n" + "(data Val (IV (n int)) (NV (v num)) (LV (xs (list (list int)))))\n" + "(def f ((a (list (list int))) (b (vec (vec num))) (c (or int str bool)) &rest (rs (list (list int)))) -> (fn (int) num)\n" + "  (let (((y (or int str bool)) c))\n" + "    (bind ((p (list (list int))) (q (vec (vec num)))) (values a b)\n" + "      (lambda ((z int)) -> num\n"), "        (list (+ (int z) 1) (or y str bool))))))\n", "        (list (to-int-inc z) (wrap-or y))))))\n", allFold), (() => {
+    const sDisc = ("(type T1 (list int))\n" + "(type T2 (list int))\n" + "(type T3 (vec num))\n" + "(type T4 (vec num))\n" + "(type T5 (or int str))\n" + "(type T6 (or int str))\n" + "(type T7 (fn (int) num))\n" + "(type T8 (fn (int) num))\n" + "(def f1 ((a (list int)) (b (vec num)) (c (map str int)) (d (pvec int))) -> (values int num) (values 1 2))\n" + "(def f2 ((a (list int)) (b (vec num)) (c (map str int)) (d (pvec int))) -> (values int num) (values 3 4))\n" + "(def f3 ((a (list int)) (b (vec num)) (c (map str int)) (d (pvec int))) -> (values int num) (values 5 6))\n" + "(def f4 ((a (list int)) (b (vec num)) (c (map str int)) (d (pvec int))) -> (values int num) (values 7 8))\n" + "(def g ()\n" + "  (list\n" + "    (lambda nil -> (list int) nil)\n" + "    (lambda nil -> (list int) nil)\n" + "    (lambda nil -> (vec num) (vec))\n" + "    (lambda nil -> (vec num) (vec))))\n");
+    return xafStNoTypeCandidates("t11-int-num-no-false-discover-macros-and-ho", "t11-types.aln", sDisc, dcfgLow, dcfgHo);
+  })());
+}
+
+/**
+ * Wave T11 part 2: single and multiple `:super` supertrait headers stay unchanged, default trait-method
+ * bodies still flatten, header comments survive, and a default method never shadows a macro of the same name.
+ */
+/** @caps (!io !fs !exec) */
+function xafStT11Supertraits() {
+  const all = [true, true, true, true, null, null];
+  const allFold = [true, true, true, true, true, null];
+  const sSuperCanon = ("(trait (Ord a) :super (Eq a)\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (def lt ((x a) (y a)) -> bool\n" + "    (fx< (cmp x y) 0)))\n" + "\n" + "(trait (PrettyOrd a) :super ((Eq a) (Show a))\n" + "  (pord ((x a) (y a)) -> i64)\n" + "  (def show-cmp ((x a) (y a)) -> str\n" + "    (str (pord x y))))\n");
+  return xafAllPass(xafStUnchanged("t11-supertrait-single-and-multi-unchanged", sSuperCanon, all), xafStCase("t11-supertrait-default-method-flattened-bodyless-kept", ("(trait (Ord a) :super (Eq a)\n" + "  (cmp ((x a) (y a)) -> (or int (or str bool)))\n" + "  (def lt ((x a) (y a)) -> bool (let ((c (cmp x y))) (let ((r (fx< c 0))) r)))\n" + "  (def sign ((x a) (y a)) -> i64 (if (fx< (cmp x y) 0) -1 (if (fx> (cmp x y) 0) 1 0))))\n" + "(trait (RichOrd a) :super ((Eq a) (Show a))\n" + "  (rcmp ((x a) (y a)) -> i64)\n" + "  (def pipe ((x a)) -> str (let ((p (f1 x))) (let ((q (f2 p))) (f3 q)))))\n"), ("(trait (Ord a) :super (Eq a)\n" + "  (cmp ((x a) (y a)) -> (or int (or str bool)))\n" + "  (def lt ((x a) (y a)) -> bool\n" + "    (let* ((c (cmp x y))\n" + "           (r (fx< c 0)))\n" + "      r))\n" + "  (def sign ((x a) (y a)) -> i64\n" + "    (cond\n" + "      ((fx< (cmp x y) 0) -1)\n" + "      ((fx> (cmp x y) 0) 1)\n" + "      (t 0))))\n" + "(trait (RichOrd a) :super ((Eq a) (Show a))\n" + "  (rcmp ((x a) (y a)) -> i64)\n" + "  (def pipe ((x a)) -> str\n" + "    (->> x\n" + "      f1\n" + "      f2\n" + "      f3)))\n"), all), xafStCase("t11-supertrait-header-comments-preserved", ("(trait (Ord a) :super (Eq a) ; extends Eq\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (def lt ((x a) (y a)) -> bool (let ((c (cmp x y))) (let ((r (fx< c 0))) r))))\n" + "(trait (ShowOrd a)\n" + "  ;; requires both Eq and Show\n" + "  :super ((Eq a) (Show a))\n" + "  (def tag ((x a)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q)))))\n"), ("(trait (Ord a) :super (Eq a) ; extends Eq\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (def lt ((x a) (y a)) -> bool\n" + "    (let* ((c (cmp x y))\n" + "           (r (fx< c 0)))\n" + "      r)))\n" + "(trait (ShowOrd a)\n" + "  ;; requires both Eq and Show\n" + "  :super ((Eq a) (Show a))\n" + "  (def tag ((x a)) -> i64\n" + "    (->> x\n" + "      f1\n" + "      f2\n" + "      f3)))\n"), all), xafStCase("t11-default-trait-method-shadows-t1-and-t2-not-super", ("(import macros)\n" + "(defmacro lt (a b) `(< (* ,a 2) ,b))\n" + "(defmacro clone (x) `(+ (* ,x 3) 1))\n" + "(trait (Guard a) :super (Clone a)\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (def when ((x a)) -> a x)\n" + "  (def lt ((x a) (y a)) -> bool (fx< (cmp x y) 0)))\n" + "(def use-sites ((x i64) (y i64)) -> (list any)\n" + "  (list\n" + "    (if (fx> x 0) (when x) nil)\n" + "    (let ((v (lookup x)))\n" + "      (if v (+ v 1) 0))\n" + "    (< (* x 2) y)\n" + "    (+ (* x 3) 1)))\n"), ("(import macros)\n" + "(defmacro lt (a b) `(< (* ,a 2) ,b))\n" + "(defmacro clone (x) `(+ (* ,x 3) 1))\n" + "(trait (Guard a) :super (Clone a)\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (def when ((x a)) -> a x)\n" + "  (def lt ((x a) (y a)) -> bool (fx< (cmp x y) 0)))\n" + "(def use-sites ((x i64) (y i64)) -> (list any)\n" + "  (list (if (fx> x 0) (when x) nil)\n" + "    (if-let (v (lookup x))\n" + "      (+ v 1)\n" + "      0)\n" + "    (< (* x 2) y)\n" + "    (clone x)))\n"), allFold));
+}
+
+/**
+ * Wave T11 part 3: parameterized `impl` headers stay unchanged while their member bodies transform, an empty
+ * parameterized impl is kept, and no trait or impl name is mistaken for a macro or a type parameter.
+ */
+/** @caps (!io !fs !exec) */
+function xafStT11ParamImpls() {
+  const all = [true, true, true, true, null, null];
+  const allFold = [true, true, true, true, true, null];
+  return xafAllPass(xafStCase("t11-param-impl-headers-unchanged-bodies-transformed", ("(struct (Box a) (val a))\n" + "(data (Tree a) (Leaf (v a)) (Node (l (Tree a)) (r (Tree a))))\n" + "(impl ((a Ord)) (Ord (list a))\n" + "  (def cmp ((xs (list a)) (ys (list a))) -> i64 (if (null xs) -1 (if (null ys) 1 0))))\n" + "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n" + "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 (let ((u (f1 p1))) (let ((v (f2 u))) (f3 v)))))\n" + "(impl ((a Ord)) (Ord (Box a))\n" + "  (def cmp ((x (Box a)) (y (Box a))) -> i64 (let ((vx (Box-val x))) (let ((vy (Box-val y))) (cmp vx vy)))))\n" + "(impl (a) (Show (Tree a))\n" + "  (def show ((t (Tree a))) -> str (let ((s (to-str t))) (let ((r (wrap s))) r))))\n"), ("(struct (Box a) (val a))\n" + "(data (Tree a) (Leaf (v a)) (Node (l (Tree a)) (r (Tree a))))\n" + "(impl ((a Ord)) (Ord (list a))\n" + "  (def cmp ((xs (list a)) (ys (list a))) -> i64\n" + "    (cond\n" + "      ((null xs) -1)\n" + "      ((null ys) 1)\n" + "      (t 0))))\n" + "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n" + "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64\n" + "    (->> p1\n" + "      f1\n" + "      f2\n" + "      f3)))\n" + "(impl ((a Ord)) (Ord (Box a))\n" + "  (def cmp ((x (Box a)) (y (Box a))) -> i64\n" + "    (let* ((vx (Box-val x))\n" + "           (vy (Box-val y)))\n" + "      (cmp vx vy))))\n" + "(impl (a) (Show (Tree a))\n" + "  (def show ((t (Tree a))) -> str\n" + "    (let* ((s (to-str t))\n" + "           (r (wrap s)))\n" + "      r)))\n"), all), xafStCase("t11-param-impl-empty-and-no-false-trait-shadow", ("(struct Counter (val num))\n" + "(defmacro ord (x) `(+ (* ,x 2) 1))\n" + "(defmacro cmp (x y) `(- (* ,x 3) ,y))\n" + "(defmacro Counter-num (x) `(+ ,x 99))\n" + "(impl ((a Ord)) (Ord (list a)))\n" + "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n" + "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 0))\n" + "(def f ((x i64) (y i64)) -> (list i64)\n" + "  (list (+ (* x 2) 1) (- (* x 3) y) (+ x 99)))\n"), ("(struct Counter (val num))\n" + "(defmacro ord (x) `(+ (* ,x 2) 1))\n" + "(defmacro cmp (x y) `(- (* ,x 3) ,y))\n" + "(defmacro Counter-num (x) `(+ ,x 99))\n" + "(impl ((a Ord)) (Ord (list a)))\n" + "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n" + "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 0))\n" + "(def f ((x i64) (y i64)) -> (list i64)\n" + "  (list (ord x) (- (* x 3) y) (Counter-num x)))\n"), allFold), xafStCase("t11-tparam-in-trait-default-and-param-impl-not-unique", ("(import other/mod)\n" + "(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(trait (Ord a) :super (Eq a)\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (def norm ((x a)) -> a\n" + "    (let* ((p (step1 x)) (q (step2 p))) (step3 q))))\n" + "(impl ((a Ord)) (Ord (Box a))\n" + "  (def cmp ((x a) (y a)) -> i64\n" + "    (let* ((p (step1 x)) (q (step2 p))) (step3 q))))\n"), ("(import other/mod)\n" + "(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(trait (Ord a) :super (Eq a)\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (def norm ((x a)) -> a\n" + "    (->> x\n" + "      step1\n" + "      step2\n" + "      step3)))\n" + "(impl ((a Ord)) (Ord (Box a))\n" + "  (def cmp ((x a) (y a)) -> i64\n" + "    (->> x\n" + "      step1\n" + "      step2\n" + "      step3)))\n"), all));
+}
+
+/**
+ * Wave T11 part 4: macro folding inside trait and parameterized impl headers folds only real call sites, and
+ * neither discovery mode proposes a candidate from a repeated supertrait header or default-method body.
+ */
+/** @caps (!io !fs !exec) */
+function xafStT11Headers() {
+  const allFold = [true, true, true, true, true, null];
+  const foldDisc = [null, null, null, null, true, true];
+  const dcfgLow = [true, "auto-mac-", 1n, 15n, null];
+  const dcfgHo = [true, "auto-mac-", 1n, 15n, true];
+  return xafAllPass((() => {
+    const sHdrFold = ("(defmacro super-eq (a) `(Eq (list ,a)))\n" + "(defmacro ord-list (a) `(Ord (list ,a)))\n" + "(defmacro ord-pair (a b) `(Ord (pair ,a ,b)))\n" + "(defmacro inc1 (x) `(+ (* ,x 2) 1))\n" + "(trait (Ord a) :super (Eq (list a))\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (def bump ((x i64)) -> i64 (+ (* x 2) 1)))\n" + "(trait (RichOrd a) :super ((Eq (list a)) (Show a))\n" + "  (rcmp ((x a) (y a)) -> i64))\n" + "(impl ((a Ord)) (Ord (list a))\n" + "  (def cmp ((xs (list a)) (ys (list a))) -> i64 (+ (* (len xs) 2) 1)))\n" + "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n" + "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 0))\n" + "(def mirror (f)\n" + "  (list (f (Eq (list a))) (f (Ord (list a))) (f (Ord (pair a b)))))\n");
+    const sHdrFoldOut = ("(defmacro super-eq (a) `(Eq (list ,a)))\n" + "(defmacro ord-list (a) `(Ord (list ,a)))\n" + "(defmacro ord-pair (a b) `(Ord (pair ,a ,b)))\n" + "(defmacro inc1 (x) `(+ (* ,x 2) 1))\n" + "(trait (Ord a) :super (Eq (list a))\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (def bump ((x i64)) -> i64\n" + "    (inc1 x)))\n" + "(trait (RichOrd a) :super ((Eq (list a)) (Show a))\n" + "  (rcmp ((x a) (y a)) -> i64))\n" + "(impl ((a Ord)) (Ord (list a))\n" + "  (def cmp ((xs (list a)) (ys (list a))) -> i64\n" + "    (inc1 (len xs))))\n" + "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n" + "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 0))\n" + "(def mirror (f)\n" + "  (list (f (super-eq a)) (f (ord-list a)) (f (ord-pair a b))))\n");
+    const sHdrDiscOut = ("(defmacro super-eq (a) `(Eq (list ,a)))\n" + "(defmacro ord-list (a) `(Ord (list ,a)))\n" + "(defmacro ord-pair (a b) `(Ord (pair ,a ,b)))\n" + "(defmacro inc1 (x) `(+ (* ,x 2) 1))\n" + "(trait (Ord a) :super (Eq (list a))\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (def bump ((x i64)) -> i64 (+ (* x 2) 1)))\n" + "(trait (RichOrd a) :super ((Eq (list a)) (Show a))\n" + "  (rcmp ((x a) (y a)) -> i64))\n" + "(impl ((a Ord)) (Ord (list a))\n" + "  (def cmp ((xs (list a)) (ys (list a))) -> i64 (+ (* (len xs) 2) 1)))\n" + "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n" + "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 0))\n" + "(def mirror (f)\n" + "  (list (f (super-eq a)) (f (ord-list a)) (f (ord-pair a b))))\n");
+    const [ok1, _c1, out1] = xafFormatSource(sHdrFold, allFold);
+    const [ok2, _c2, out2] = xafFormatSource(sHdrFold, foldDisc);
+    if ((al_truthy(ok1) && al_equal(out1, sHdrFoldOut) && al_truthy(ok2) && al_equal(out2, sHdrDiscOut))) {
+      print("  [PASS] t11-no-false-fold-macros-and-discovered-new-headers");
+      return true;
+    } else {
+      print(("[FAIL] t11-no-false-fold-macros-and-discovered-new-headers:\n" + out1 + "\n--\n" + out2));
+      return null;
+    }
+  })(), (() => {
+    const sDiscHdrs = ("(trait (Ord1 a) :super (Eq a)\n" + "  (c1 ((x a) (y a)) -> i64)\n" + "  (def d1 ((x a) (y a)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3))))\n" + "(trait (Ord2 a) :super ((Eq a) (Show a))\n" + "  (c2 ((x a) (y a)) -> i64)\n" + "  (def d2 ((x a) (y a)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3))))\n" + "(impl ((a Ord)) (Ord (list a))\n" + "  (def m1 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3))))\n" + "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n" + "  (def m2 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3))))\n");
+    return xafStNoTypeCandidates("t11-no-false-discover-new-headers-and-defaults", "t11-hdrs.aln", sDiscHdrs, dcfgLow, dcfgHo);
+  })());
+}
+
+/**
+ * Wave T11 part 5: formatting every construct of the wave twice equals formatting it once, with and without
+ * folding, and stream mode over a padded source agrees byte for byte with the whole-file run.
+ */
+/** @caps (!io !fs !exec) */
+function xafStT11Idempotence() {
+  const all = [true, true, true, true, null, null];
+  const allFold = [true, true, true, true, true, null];
+  const sIdempAll = ("(type Qty num)\n" + "(type IntPair (tuple int num))\n" + "(struct (Box a) (val a) (cnt int) (wt num))\n" + "(data (Tree a) (Leaf (v a)) (Node (l (Tree a)) (r (Tree a))))\n" + "(trait (Ord a) :super (Eq a)\n" + "  (cmp ((x a) (y a)) -> (or int (or str bool)))\n" + "  (def lt ((x a) (y a)) -> bool\n" + "    (let ((c (cmp x y)))\n" + "      (let ((r (fx< c 0)))\n" + "        r))))\n" + "(trait (RichOrd a) :super ((Eq a) (Show a))\n" + "  (rcmp ((x a) (y a)) -> int)\n" + "  (def rtag ((x a) (y a)) -> int\n" + "    (if (fx< (rcmp x y) 0) -1 (if (fx> (rcmp x y) 0) 1 0))))\n" + "(impl ((a Ord)) (Ord (list a))\n" + "  (def cmp ((xs (list a)) (ys (list a))) -> i64\n" + "    (let ((n (len xs)))\n" + "      (let ((m (len ys)))\n" + "        (fx- n m)))))\n" + "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n" + "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64\n" + "    (let ((a1 (step1 p1)))\n" + "      (let ((a2 (step2 a1)))\n" + "        (step3 a2)))))\n" + "(impl ((a Ord)) (Ord (Box a))\n" + "  (def cmp ((x (Box a)) (y (Box a))) -> i64\n" + "    (let ((vx (Box-val x)))\n" + "      (let ((vy (Box-val y)))\n" + "        (cmp vx vy)))))\n" + "(def parse-num ((s str) (k num)) -> int\n" + "  (let ((n (int s)))\n" + "    (let ((m (+ n k)))\n" + "      (int m))))\n");
+  return xafAllPass((() => {
+    const [ok1, _c1, out1] = xafFormatSource(sIdempAll, all);
+    const [ok2, chg2, out2] = xafFormatSource(out1, all);
+    const [ok3, chg3, out3] = xafFormatSource(out2, all);
+    const [okf1, _cf1, outf1] = xafFormatSource(sIdempAll, allFold);
+    const [okf2, chgf2, outf2] = xafFormatSource(outf1, allFold);
+    if ((al_truthy(ok1) &&
+      al_truthy(ok2) &&
+      al_truthy(ok3) &&
+      al_truthy(okf1) &&
+      al_truthy(okf2) &&
+      (!(al_equal(out1, sIdempAll))) &&
+      (!al_truthy(chg2)) &&
+      al_equal(out2, out1) &&
+      (!al_truthy(chg3)) &&
+      al_equal(out3, out1) &&
+      (!al_truthy(chgf2)) &&
+      al_equal(outf2, outf1))) {
+      print("  [PASS] t11-idempotent-twice-equals-once-all-constructs");
+      return true;
+    } else {
+      print(("[FAIL] t11-idempotent-twice-equals-once-all-constructs:\n" + out1 + "\n--\n" + out2));
+      return null;
+    }
+  })(), (() => {
+    const pad = xafStRepeat(60n, ";; xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", null);
+    const bigSrc = (pad + sIdempAll);
+    const [ok1, chg1, out1] = xafFormatSource(bigSrc, all);
+    const [ok2, chg2, out2] = xafFormatSource(out1, all);
+    const [okSm, _cs, outSm] = xafFormatSource(sIdempAll, all);
+    if ((al_truthy(ok1) &&
+      al_truthy(chg1) &&
+      al_truthy(ok2) &&
+      (!al_truthy(chg2)) &&
+      al_truthy(okSm) &&
+      al_equal(out1, (pad + outSm)) &&
+      al_equal(out2, out1))) {
+      print("  [PASS] t11-stream-mode-parity-all-constructs");
+      return true;
+    } else {
+      print(("[FAIL] t11-stream-mode-parity-all-constructs:\n" + out1));
+      return null;
+    }
+  })());
+}
+
+/**
+ * Wave T11 part 6: a macro call or a non-`def` form as an impl's first member stays a member rather than
+ * becoming a header item, and every parameterized impl cons shape is classified the same way on a reformat.
+ */
+/** @caps (!io !fs !exec) */
+function xafStT11ImplMembers() {
+  const all = [true, true, true, true, null, null];
+  return xafAllPass((() => {
+    const sIn = ("(defmacro gen-cmp (x) `(def cmp ((a i64) (b i64)) -> i64 ,x))\n" + "(impl (Ord i64)\n" + "  (gen-cmp (let ((u (f1 1))) (let ((v (f2 u))) (f3 v))))\n" + "  (def lt ((x i64) (y i64)) -> bool (let ((c (cmp x y))) (let ((r (fx< c 0))) r))))\n");
+    const sOut = ("(defmacro gen-cmp (x) `(def cmp ((a i64) (b i64)) -> i64 ,x))\n" + "(impl (Ord i64)\n" + "  (gen-cmp (let ((u (f1 1))) (let ((v (f2 u))) (f3 v))))\n" + "  (def lt ((x i64) (y i64)) -> bool\n" + "    (let* ((c (cmp x y))\n" + "           (r (fx< c 0)))\n" + "      r)))\n");
+    const [ok1, chg1, out1] = xafFormatSource(sIn, all);
+    const [ok2, chg2, out2] = xafFormatSource(out1, all);
+    if ((al_truthy(ok1) &&
+      al_truthy(chg1) &&
+      al_equal(out1, sOut) &&
+      al_truthy(ok2) &&
+      (!al_truthy(chg2)) &&
+      al_equal(out2, out1))) {
+      print("  [PASS] t11-concrete-impl-macro-first-member-stays-member");
+      return true;
+    } else {
+      print(("[FAIL] t11-concrete-impl-macro-first-member-stays-member:\n" + out1));
+      return null;
+    }
+  })(), (() => {
+    const sIn = ("(impl (Ord Pt)\n" + "  (with-defaults (cmp eqv))\n" + "  (def lt ((x Pt) (y Pt)) -> bool (if (fx< (cmp x y) 0) t (if (fx> (cmp x y) 0) nil nil))))\n" + "(impl (Ord (Box i64))\n" + "  (note-impl \"box\")\n" + "  (def cmp ((x (Box i64)) (y (Box i64))) -> i64 (let ((a (Box-val x))) (let ((b (Box-val y))) (fx- a b)))))\n");
+    const sOut = ("(impl (Ord Pt)\n" + "  (with-defaults (cmp eqv))\n" + "  (def lt ((x Pt) (y Pt)) -> bool\n" + "    (cond\n" + "      ((fx< (cmp x y) 0) t)\n" + "      ((fx> (cmp x y) 0) nil)\n" + "      (t nil))))\n" + "(impl (Ord (Box i64))\n" + "  (note-impl \"box\")\n" + "  (def cmp ((x (Box i64)) (y (Box i64))) -> i64\n" + "    (let* ((a (Box-val x))\n" + "           (b (Box-val y)))\n" + "      (fx- a b))))\n");
+    const [ok1, chg1, out1] = xafFormatSource(sIn, all);
+    const [ok2, chg2, out2] = xafFormatSource(out1, all);
+    if ((al_truthy(ok1) &&
+      al_truthy(chg1) &&
+      al_equal(out1, sOut) &&
+      al_truthy(ok2) &&
+      (!al_truthy(chg2)) &&
+      al_equal(out2, out1))) {
+      print("  [PASS] t11-concrete-impl-nondef-first-member-stays-member");
+      return true;
+    } else {
+      print(("[FAIL] t11-concrete-impl-nondef-first-member-stays-member:\n" + out1));
+      return null;
+    }
+  })(), (() => {
+    const sIn = ("(defmacro gen-eq (x) `(def eqv ((a (list t)) (b (list t))) -> bool ,x))\n" + "(impl ((a Ord)) (Ord (list a))\n" + "  (gen-eq t)\n" + "  (def cmp ((xs (list a)) (ys (list a))) -> i64 (let ((n (len xs))) (let ((m (len ys))) (fx- n m)))))\n" + "(impl ((a m/Ord) (b Ord)) (Ord (pair a b))\n" + "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 (let ((u (f1 p1))) (let ((v (f2 u))) (f3 v)))))\n" + "(impl ((a)) (Show (Box a))\n" + "  (def show ((x (Box a))) -> str (let ((s (to-str x))) (let ((r (wrap s))) r))))\n" + "(impl (a) (Show (Tree a))\n" + "  (def show ((t (Tree a))) -> str (let ((s (to-str t))) (let ((r (wrap s))) r))))\n");
+    const sOut = ("(defmacro gen-eq (x) `(def eqv ((a (list t)) (b (list t))) -> bool ,x))\n" + "(impl ((a Ord)) (Ord (list a))\n" + "  (gen-eq t)\n" + "  (def cmp ((xs (list a)) (ys (list a))) -> i64\n" + "    (let* ((n (len xs))\n" + "           (m (len ys)))\n" + "      (fx- n m))))\n" + "(impl ((a m/Ord) (b Ord)) (Ord (pair a b))\n" + "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64\n" + "    (->> p1\n" + "      f1\n" + "      f2\n" + "      f3)))\n" + "(impl ((a)) (Show (Box a))\n" + "  (def show ((x (Box a))) -> str\n" + "    (let* ((s (to-str x))\n" + "           (r (wrap s)))\n" + "      r)))\n" + "(impl (a) (Show (Tree a))\n" + "  (def show ((t (Tree a))) -> str\n" + "    (let* ((s (to-str t))\n" + "           (r (wrap s)))\n" + "      r)))\n");
+    const [ok1, chg1, out1] = xafFormatSource(sIn, all);
+    const [ok2, chg2, out2] = xafFormatSource(out1, all);
+    if ((al_truthy(ok1) &&
+      al_truthy(chg1) &&
+      al_equal(out1, sOut) &&
+      al_truthy(ok2) &&
+      (!al_truthy(chg2)) &&
+      al_equal(out2, out1))) {
+      print("  [PASS] t11-param-impl-cons-shape-classified-and-idempotent");
+      return true;
+    } else {
+      print(("[FAIL] t11-param-impl-cons-shape-classified-and-idempotent:\n" + out1));
+      return null;
+    }
+  })());
+}
+
 /** Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery. */
 /** @caps (!io !fs !exec !try) */
 function xafRunSelfTest() {
@@ -11427,9 +11857,9 @@ function xafRunSelfTest() {
           : null
       )
       : null
-  ), xafStAtomicGuards(), xafStShebangEofStdout(), xafStCliDiscoveryModes(), xafRunFoldSelfTests(), xafRunDiscoverSelfTests(), xafRunAuditRegressionTests(), xafRunWave2TypingSelfTests(), xafRunN08N09SelfTests(), xafRunWaveT7SelfTests(), xafRunWaveT9aSelfTests(), xafRunWaveT9bSelfTests(), xafRunWaveT9cSelfTests());
+  ), xafStAtomicGuards(), xafStShebangEofStdout(), xafStCliDiscoveryModes(), xafRunFoldSelfTests(), xafRunDiscoverSelfTests(), xafRunAuditRegressionTests(), xafRunWave2TypingSelfTests(), xafRunN08N09SelfTests(), xafRunWaveT7SelfTests(), xafRunWaveT9aSelfTests(), xafRunWaveT9bSelfTests(), xafRunWaveT9cSelfTests(), xafRunWaveT11SelfTests());
   if (al_truthy(ok)) {
-    print("[PASS] alien-fmt self-test: 224/224 cases passed");
+    print("[PASS] alien-fmt self-test: 242/242 cases passed");
     return 0n;
   } else {
     print("[FAIL] alien-fmt self-test failed");

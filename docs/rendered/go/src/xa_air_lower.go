@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 926 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 930 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -140,7 +140,7 @@ func alDel(m map[any]any, k any) map[any]any {
 	for mk, mv := range m { if mk != k { out[mk] = mv } }
 	return out
 }
-func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // List of SSA variable names, diagnostic messages, or reserved identifier strings.
 type XaAirLStrList = []string
@@ -229,15 +229,11 @@ func xaAirLMapVars(vnames XaAirLStrList, acc []any) []any {
 
 // Recognize `!`-prefixed capability or annotation symbols (length > 1, leading `!`).
 func xaAirLBangSymP(x any) bool {
-	return alAnd(
-		symbolp(x),
-		func() any {
-			return func() any {
-				s := symbolToString(x)
-				return ((alLen(s) > 1) && (alAt(s, 0) == 33))
-			}()
-		},
-	)
+	return (symbolp(x) &&
+		alTruthy(func() any {
+			s := symbolToString(x)
+			return ((alLen(s) > 1) && (alAt(s, 0) == 33))
+		}()))
 }
 
 // Check that a syntactic keyword is not shadowed by a lexical binding or user function.
@@ -1082,12 +1078,7 @@ func xaAirLEmitF64(f any, st any) any {
 
 // True when element x is a list headed by the reader's `__xa_vec_lit` vector-literal marker.
 func xaAirLVecLitHeadP(x any) bool {
-	return alAnd(
-		pairp(x),
-		func() any {
-			return alAnd(symbolp(alHead(x)), func() any { return xaAirLSymEq(alHead(x), "__xa_vec_lit") })
-		},
-	)
+	return (pairp(x) && symbolp(alHead(x)) && alTruthy(xaAirLSymEq(alHead(x), "__xa_vec_lit")))
 }
 
 // Push every car of list spine x, then a non-nil improper tail (or embedded `__xa_vec_lit` tail), onto the element worklist.
@@ -1304,8 +1295,10 @@ func xaAirLPadValsLoop(vns any, targetN any, st any, acc any) any {
 // Map a canonical lowercase type annotation name (e.g. `i64`, `str`, `fn`) to its AIR runtime guard kind.
 func xaAirLGuardKindSym(s any) any {
 	low := stringDowncase(s)
-	if (alEqual(low, "i64") || alEqual(low, "int") || alEqual(low, "fixnum") || alEqual(low, "fix")) {
+	if (alEqual(low, "i64") || alEqual(low, "fixnum") || alEqual(low, "fix")) {
 		return "fix"
+	} else if (alEqual(low, "int") || alEqual(low, "integer")) {
+		return "int"
 	} else if (alEqual(low, "num") || alEqual(low, "number")) {
 		return "number"
 	} else if (alEqual(low, "str") || alEqual(low, "string")) {
@@ -2962,8 +2955,16 @@ func xaAirLQuoteEval(qval any, st any) any {
 	}
 }
 
-// Map a single-argument type predicate builtin (e.g. `pairp`, `f64p`) to its AIR `h.is` kind name. `__xa_fixp` is
-// the fixnum test that only compiler-synthesized guards use (user code cannot name `__xa_` operators).
+// Builtins the lowerer only ever expands inline, so they carry no `rt_clo_*` closure to reference as a value.
+// `fixnump` is the whole list: it compiles to one `h.is fix` tag test on x86-64 and on AArch64 alike and
+// deliberately owns no runtime routine, so naming it as a value is rejected with a message that says so.
+func xaAirLInlineOnlyBuiltinP(bnm any) any {
+	return alEqual(bnm, "fixnump")
+}
+
+// Map a single-argument type predicate builtin (e.g. `pairp`, `f64p`) to its AIR `h.is` kind name. `fixnump`
+// and the compiler-synthesized `__xa_fixp` (user code cannot name `__xa_` operators) share the one-op `fix`
+// tag test, so `fixnump` needs no runtime routine and no x86-64 template entry of its own.
 func xaAirLPredKind(hn any) any {
 	if alEqual(hn, "pairp") {
 		return "pair"
@@ -2997,7 +2998,7 @@ func xaAirLPredKind(hn any) any {
 		return "u8-vec"
 	} else if alEqual(hn, "futurep") {
 		return "future"
-	} else if alEqual(hn, "__xa_fixp") {
+	} else if (alEqual(hn, "fixnump") || alEqual(hn, "__xa_fixp")) {
 		return "fix"
 	} else {
 		return nil
@@ -3671,20 +3672,27 @@ func xaAirLApplyRefine(bname any, refInfo any, env any, st any) any {
 }
 
 // Emit `h.check` runtime guards for each non-nil parameter guard slot on a self-tail-call edge so
-// recursive iterations enforce declared scalar parameter types identically to function entry.
+// recursive iterations enforce declared scalar parameter types identically to function entry. A descriptor
+// with no single AIR kind (the `int` union) re-enforces through the same member chain function entry uses.
 func xaAirLApplyPguardsLoop(vnames any, pguards any, st any, acc any) any {
 	if ((vnames == nil) || (pguards == nil)) {
 		return alCons(xaRevPrepend(acc, vnames), st)
 	} else if (alHead(pguards) == nil) {
 		return xaAirLApplyPguardsLoop(alTail(vnames), alTail(pguards), st, alCons(alHead(vnames), acc))
-	} else {
+	} else if stringp(xaAirLGkExpand(alHead(pguards))) {
 		r := xaAirLEmit1(
 			"pg",
 			"val",
 			"h.check",
-			[]any{[]any{alSym("imm-kind"), alHead(pguards)}, []any{alSym("var"), alHead(vnames)}},
+			[]any{
+				[]any{alSym("imm-kind"), xaAirLGkExpand(alHead(pguards))},
+				[]any{alSym("var"), alHead(vnames)},
+			},
 			st,
 		)
+		return xaAirLApplyPguardsLoop(alTail(vnames), alTail(pguards), alTail(r), alCons(alHead(r), acc))
+	} else {
+		r := xaAirLEmitOneRetguardNonopt(alHead(vnames), xaAirLGkExpand(alHead(pguards)), st)
 		return xaAirLApplyPguardsLoop(alTail(vnames), alTail(pguards), alTail(r), alCons(alHead(r), acc))
 	}
 }
@@ -4079,7 +4087,8 @@ func xaAirLEmitStructRetguard(v any, gk any, bok0 any, bfail any, st any) any {
 
 // Emit one non-optional return-type guard (scalar `h.check`, boxed/raw struct, ADT, `pvec`, `tup`, or `(or ...)`
 // union) on `v`; a nested `(opt ...)` descriptor goes back through the nullable wrapper.
-func xaAirLEmitOneRetguardNonopt(v any, gk any, st any) any {
+func xaAirLEmitOneRetguardNonopt(v any, gk0 any, st any) any {
+	gk := xaAirLGkExpand(gk0)
 	if stringp(gk) {
 		return xaAirLEmit1(
 			"rg",
@@ -4113,6 +4122,33 @@ func xaAirLEmitOneRetguardNonopt(v any, gk any, st any) any {
 // True for a union guard descriptor `(cons 'or members)`: the value must satisfy at least one member.
 func xaAirLGkOrP(gk any) any {
 	return (pairp(gk) && alEq(alHead(gk), alSym("or")))
+}
+
+// True for the `int` guard descriptor (spelled `int` or `integer` in source): the Alien integer type, whose
+// values are the 61-bit tagged fixnums and the heap BigInts alike, never an `f64`. It is kept as a descriptor
+// string rather than an AIR kind because no single header kind covers both representations, so the closed-world
+// analysis can still reason about it while `xa-air-l-gk-expand` turns it into a test at every emission site.
+func xaAirLGkIntP(gk any) any {
+	return (stringp(gk) && (alEqual(gk, "int") || alEqual(gk, "integer")))
+}
+
+// Expand a scalar guard descriptor into one an emitter can lower directly: `int` becomes the `(or fix bigint)`
+// union matching `integerp` (a BigInt argument must never trap), `num` the `number` kind matching `numberp`
+// (fixnum, BigInt or `f64`), and every other descriptor passes through untouched. Both expansions use only
+// kinds `h.is` already lowers, so x86-64 and AArch64, `-O1` and `-O2` enforce the identical test.
+func xaAirLGkExpand(gk any) any {
+	if alTruthy(xaAirLGkIntP(gk)) {
+		return []any{alSym("or"), "fix", "bigint"}
+	} else if (stringp(gk) && alEqual(gk, "num")) {
+		return "number"
+	} else {
+		return gk
+	}
+}
+
+// True for the kinds the `int` guard accepts: a tagged fixnum or a heap BigInt (never `f64`).
+func xaAirLIntKindP(k any) any {
+	return (alEqual(k, "fix") || alEqual(k, "bigint"))
 }
 
 // True for the head symbol of a composite guard descriptor, so a descriptor carried as the cdr of a dotted
@@ -4175,7 +4211,8 @@ func xaAirLEmitOptTestBr(v any, inner any, bok any, bfail any, st any) any {
 
 // Emit one guard descriptor as a test on `v` branching to `bok` (passes) or `bfail` (fails), never trapping:
 // the building block union members chain through. An unrecognized descriptor jumps to `bok` (no check).
-func xaAirLEmitGuardTestBr(v any, gk any, bok any, bfail any, st any) any {
+func xaAirLEmitGuardTestBr(v any, gk0 any, bok any, bfail any, st any) any {
+	gk := xaAirLGkExpand(gk0)
 	if alEqual(gk, 1) {
 		return xaAirLEmitKindTestBr(v, "fix", bok, bfail, st)
 	} else if stringp(gk) {
@@ -4493,6 +4530,8 @@ func xaAirLTailRetguardKind(st any) any {
 			if (g0 == nil) {
 				return "any"
 			} else if alEqual(g0, "strbuf") {
+				return alSym("unsupported")
+			} else if alTruthy(xaAirLGkIntP(g0)) {
 				return alSym("unsupported")
 			} else if stringp(g0) {
 				return g0
@@ -6216,6 +6255,8 @@ func xaAirLFinishArgs(tag any, data any, vnames any, env any, kstk any, st any) 
 				if stringp(rg0) {
 					if alEqual(rg0, "fix") {
 						return "fix"
+					} else if alTruthy(xaAirLGkIntP(rg0)) {
+						return nil
 					} else if (!(xaAirKindInfo(rg0) == nil)) {
 						return []any{"kind", rg0}
 					} else {
@@ -10630,6 +10671,15 @@ func xaAirLEval(expr any, env any, inTail any, wantMv any, kstk any, st any) any
 			st0 := xaAirLStAddCap(st, fcaps)
 			r := xaAirLEmit1Attrs("clo", "val", "h.clo.new", []any{[]any{alSym("imm-sym"), nm}}, attrs, st0)
 			return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
+		} else if (alTruthy(xaAirLBuiltinSymP(bnm)) && alTruthy(xaAirLInlineOnlyBuiltinP(bnm))) {
+			return xaAirLCont(
+				[]any{
+					alSym("err"),
+					alCat("Builtin ", alCat(bnm, alCat(" has no first-class value; call it directly, as (", alCat(bnm, " x)")))),
+				},
+				kstk,
+				st,
+			)
 		} else if alTruthy(xaAirLBuiltinSymP(bnm)) {
 			bi := xaAirLRtBuiltin(bnm)
 			cap0 := func() any { if (bi == nil) { return xaOpRequiredCap(bnm) }; return nth(3, bi) }()
@@ -12148,16 +12198,17 @@ func xaAirLHasNonnilP(xs any) any {
 }
 
 // Emit `h.check` instructions in the entry block for each typed parameter guard, passing checked SSA
-// values into `body_0`.
+// values into `body_0`. A descriptor with no single AIR kind (the `int` union) lowers to the same
+// short-circuiting member chain a return guard uses, trapping `type` when no member accepts the value.
 func xaAirLEmitParamGuardsLoop(params any, pguards any, st any, argAcc any) any {
 	if (params == nil) {
 		return alCons(reverse(argAcc), st)
 	} else {
 		pnm := nth(0, alHead(params))
-		gk := alHead(pguards)
+		gk := xaAirLGkExpand(alHead(pguards))
 		if (gk == nil) {
 			return xaAirLEmitParamGuardsLoop(alTail(params), alTail(pguards), st, alCons(pnm, argAcc))
-		} else {
+		} else if stringp(gk) {
 			r := xaAirLEmit1(
 				alCat(pnm, "_g"),
 				"val",
@@ -12165,6 +12216,9 @@ func xaAirLEmitParamGuardsLoop(params any, pguards any, st any, argAcc any) any 
 				[]any{[]any{alSym("imm-kind"), gk}, []any{alSym("var"), pnm}},
 				st,
 			)
+			return xaAirLEmitParamGuardsLoop(alTail(params), alTail(pguards), alTail(r), alCons(alHead(r), argAcc))
+		} else {
+			r := xaAirLEmitOneRetguardNonopt(pnm, gk, st)
 			return xaAirLEmitParamGuardsLoop(alTail(params), alTail(pguards), alTail(r), alCons(alHead(r), argAcc))
 		}
 	}
@@ -13455,6 +13509,14 @@ func xaAirLGkTvecP(gk any) any {
 func xaAirLCmodPrimGuardExpr(varSym any, pt any) any {
 	if alEqual(pt, "i64") {
 		return []any{alSym("__xa_fixp"), varSym}
+	} else if (alEqual(pt, "int") || alEqual(pt, "integer")) {
+		return []any{
+			alSym("and"),
+			[]any{alSym("__xa_b_numberp"), varSym},
+			[]any{alSym("__xa_b_not"), []any{alSym("__xa_b_f64p"), varSym}},
+		}
+	} else if (alEqual(pt, "num") || alEqual(pt, "number")) {
+		return []any{alSym("or"), []any{alSym("__xa_b_numberp"), varSym}, []any{alSym("__xa_b_f64p"), varSym}}
 	} else if alEqual(pt, "f64") {
 		return []any{alSym("__xa_b_f64p"), varSym}
 	} else if alEqual(pt, "str") {
@@ -13862,6 +13924,7 @@ func xaAirLCmodGuardReservedNames() XaAirLStrList {
 		"__xa_b_stringp",
 		"__xa_b_symbolp",
 		"__xa_b_pairp",
+		"__xa_b_not",
 		"__xa_b_functionp",
 		"__xa_b_mapp",
 		"__xa_b_slicep",
@@ -14729,6 +14792,8 @@ func xaAirLCwSatP(k any, g any) any {
 		return true
 	} else if alEqual(g, "list") {
 		return xaAirLCwListKP(k)
+	} else if alEqual(g, "int") {
+		return xaAirLIntKindP(k)
 	} else if alEqual(g, "number") {
 		return xaAirLCwNumKP(k)
 	} else if alEqual(g, "vec") {
@@ -16483,14 +16548,10 @@ func xaAirLCwNoneKinds(names any, acc any) any {
 
 // Names the runtime or toolchain may invoke directly (stdlib hooks, `pvec` helpers, the CLI entry, `__xa_b_` aliases).
 func xaAirLCwHookNameP(nm string) bool {
-	return alOr(
-		xaBiAliasP(nm),
-		func() any {
-			return (((alLen(nm) >= 7) && alEqual(alSub(nm, 0, 7), "xa-std-")) ||
-				((alLen(nm) >= 4) && alEqual(alSub(nm, 0, 4), "pvec")) ||
-				alEqual(nm, "xa-cli-main"))
-		},
-	)
+	return (alTruthy(xaBiAliasP(nm)) ||
+		((alLen(nm) >= 7) && alEqual(alSub(nm, 0, 7), "xa-std-")) ||
+		((alLen(nm) >= 4) && alEqual(alSub(nm, 0, 4), "pvec")) ||
+		alEqual(nm, "xa-cli-main"))
 }
 
 // A definition's parameter guard kinds: scalar `h.check` kinds, plus struct kinds for parameters whose struct guard
@@ -16598,10 +16659,13 @@ func xaAirLCwTrues(xs any, acc any) any {
 	}
 }
 
-// Imported fact for guard kind `g`: `fix`, `(kind K)` for a concrete AIR kind, or nil for the `list`/`number` unions.
+// Imported fact for guard kind `g`: `fix`, `(kind K)` for a concrete AIR kind, or nil for the `int`/`list`/`number`
+// unions, whose values span several kinds (a fixnum-only `fix` fact on an `int` would let a BigInt be read as one).
 func xaAirLCwKindFact(g any) any {
 	if alEqual(g, "fix") {
 		return "fix"
+	} else if alTruthy(xaAirLGkIntP(g)) {
+		return nil
 	} else if (!(xaAirKindInfo(g) == nil)) {
 		return []any{"kind", g}
 	} else {
@@ -16664,10 +16728,13 @@ func xaAirLCwStDrops(cg any, proofs any, acc any) any {
 	}
 }
 
-// AIR refinement kind string for the inner type of a dropped `(O . inner)` parameter, or nil for unions.
+// AIR refinement kind string for the inner type of a dropped `(O . inner)` parameter, or nil for unions
+// (the `int` union included: no single kind covers both a fixnum and a BigInt).
 func xaAirLCwOptRefineKind(inner any) any {
 	if alEqual(inner, "fix") {
 		return "fix"
+	} else if alTruthy(xaAirLGkIntP(inner)) {
+		return nil
 	} else if stringp(inner) {
 		if (!(xaAirKindInfo(inner) == nil)) {
 			return inner
@@ -24078,11 +24145,7 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 		if (alEqual(cname, "rt_b_numberp") &&
 			(xaListLen(args) == 2) &&
 			alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) {
-			if alTruthy(xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks)) {
-				return xaAirH2lEmitDst(dst, "val", "h.const", []any{[]any{alSym("imm-t")}}, nil, st0)
-			} else {
-				return xaAirH2lEmitNumberp(nth(1, args), dst, st0)
-			}
+			return xaAirH2lEmitNumberp(nth(1, args), dst, st0)
 		} else if ((!(dst == nil)) &&
 			(!(xaAirH2lVsLenKnown(dst, st0) == nil)) &&
 			(alTruthy(xaAirH2lVsTlenRtP(cname)) || alEqual(cname, "rt_b_len")) &&

@@ -263,19 +263,16 @@ func xaoValidateBtbl(bin string, pos int64, n int64, clen int64) bool {
 		clo := bytesU32At(bin, pos)
 		name := bytesU32At(bin, alWrap((pos + 4)))
 		if ((!(clo == 4294967295)) && (!(name == 4294967295))) {
-			return alAnd(
-				(alWrap((clo + 16)) <= clen),
-				func() any {
-					return alAnd((name < clen), func() any { return xaoValidateBtbl(bin, alWrap((pos + 8)), n, clen) })
-				},
-			)
+			return ((alWrap((clo + 16)) <= clen) &&
+				(name < clen) &&
+				alTruthy(xaoValidateBtbl(bin, alWrap((pos + 8)), n, clen)))
 		} else {
 			p1 := xaoBtblFieldEnd(bin, pos, n, clen, 16)
 			if (p1 < 0) {
 				return nil
 			} else {
 				p2 := xaoBtblFieldEnd(bin, p1, n, clen, 1)
-				return alAnd((p2 >= 0), func() any { return xaoValidateBtbl(bin, p2, n, clen) })
+				return ((p2 >= 0) && alTruthy(xaoValidateBtbl(bin, p2, n, clen)))
 			}
 		}
 	}
@@ -304,17 +301,9 @@ func xaoValidateCchk(bin string, pos int64, end int64) bool {
 			if (npos > end) {
 				return nil
 			} else {
-				return alAnd(
-					(bytesU32At(bin, alWrap((vpos + 4))) == 0),
-					func() any {
-						return alAnd(
-							xaoCchkMaskOk(bytesU32At(bin, vpos)),
-							func() any {
-								return xaoValidateCchk(bin, npos, end)
-							},
-						)
-					},
-				)
+				return ((bytesU32At(bin, alWrap((vpos + 4))) == 0) &&
+					alTruthy(xaoCchkMaskOk(bytesU32At(bin, vpos))) &&
+					alTruthy(xaoValidateCchk(bin, npos, end)))
 			}
 		}
 	}
@@ -346,27 +335,11 @@ func xao7DefsOk(bin string, pos int64, end int64, secLen int64, data bool) bool 
 	} else {
 		off := bytesU32At(bin, pos)
 		slen := bytesU32At(bin, alWrap((pos + 4)))
-		return alAnd(
-			(off <= secLen),
-			func() any {
-				return alAnd(
-					(off < 536870912),
-					func() any {
-						return alAnd(
-							(!(alTruthy(data) && (secLen == 0))),
-							func() any {
-								return alAnd(
-									(slen <= alWrap((end - alWrap((pos + 8))))),
-									func() any {
-										return xao7DefsOk(bin, alWrap((alWrap((pos + 8)) + slen)), end, secLen, data)
-									},
-								)
-							},
-						)
-					},
-				)
-			},
-		)
+		return ((off <= secLen) &&
+			(off < 536870912) &&
+			(!(alTruthy(data) && (secLen == 0))) &&
+			(slen <= alWrap((end - alWrap((pos + 8))))) &&
+			alTruthy(xao7DefsOk(bin, alWrap((alWrap((pos + 8)) + slen)), end, secLen, data)))
 	}
 }
 
@@ -410,27 +383,11 @@ func xao7RelsOk(bin string, pos int64, end int64, secLen int64, mode int64, nsym
 		kind := func() any { if alTruthy(a64) { return alShr(site, 29) }; return 0 }()
 		off := func() any { if alTruthy(a64) { return (site & 536870911) }; return site }()
 		need := func() any { if ((mode == 0) || (kind == 3)) { return 8 }; return 4 }()
-		return alAnd(
-			(kind <= 3),
-			func() any {
-				return alAnd(
-					((!alTruthy(a64)) || (kind == 3) || ((off & 3) == 0)),
-					func() any {
-						return alAnd(
-							(alWrap((off + need)) <= secLen),
-							func() any {
-								return alAnd(
-									xao7TargetOk(bytesU32At(bin, alWrap((pos + 4))), nsyms, lens),
-									func() any {
-										return xao7RelsOk(bin, alWrap((pos + 8)), end, secLen, mode, nsyms, lens)
-									},
-								)
-							},
-						)
-					},
-				)
-			},
-		)
+		return ((kind <= 3) &&
+			((!alTruthy(a64)) || (kind == 3) || ((off & 3) == 0)) &&
+			(alWrap((off + need)) <= secLen) &&
+			alTruthy(xao7TargetOk(bytesU32At(bin, alWrap((pos + 4))), nsyms, lens)) &&
+			alTruthy(xao7RelsOk(bin, alWrap((pos + 8)), end, secLen, mode, nsyms, lens)))
 	}
 }
 
@@ -449,17 +406,9 @@ func xao7ExportsOk(bin string, pos int64, end int64, clen int64) bool {
 		} else {
 			p1 := xaoBtblFieldEnd(bin, alWrap((alWrap((pos + 4)) + slen)), end, clen, 16)
 			p2 := func() any { if (p1 < 0) { return -1 }; return xaoBtblFieldEnd(bin, p1, end, clen, 8) }()
-			return alAnd(
-				(p2 >= 0),
-				func() any {
-					return alAnd(
-						(alWrap((p2 + 4)) <= end),
-						func() any {
-							return xao7ExportsOk(bin, alWrap((p2 + 4)), end, clen)
-						},
-					)
-				},
-			)
+			return ((p2 >= 0) &&
+				(alWrap((p2 + 4)) <= end) &&
+				alTruthy(xao7ExportsOk(bin, alWrap((p2 + 4)), end, clen)))
 		}
 	}
 }
@@ -473,12 +422,8 @@ func xao7U64mapOk(bin string, pos int64, end int64) bool {
 		return nil
 	} else {
 		slen := bytesU32At(bin, pos)
-		return alAnd(
-			(slen <= alWrap((end - alWrap((pos + 12))))),
-			func() any {
-				return xao7U64mapOk(bin, alWrap((alWrap((pos + 12)) + slen)), end)
-			},
-		)
+		return ((slen <= alWrap((end - alWrap((pos + 12))))) &&
+			alTruthy(xao7U64mapOk(bin, alWrap((alWrap((pos + 12)) + slen)), end)))
 	}
 }
 
@@ -487,70 +432,26 @@ func xao7U64mapOk(bin string, pos int64, end int64) bool {
 // local
 func xao7TablesOk(raw string, pos []int64, lens []int64, isA64 bool) bool {
 	nsyms := xao7SymsCount(raw, alAt(pos, 12), alAt(pos, 13), 0)
-	return alAnd(
-		xao7DefsOk(raw, alAt(pos, 6), alAt(pos, 7), alAt(lens, 0), nil),
-		func() any {
-			return alAnd(
-				xao7DefsOk(raw, alAt(pos, 7), alAt(pos, 8), alAt(lens, 1), true),
-				func() any {
-					return alAnd(
-						xao7DefsOk(raw, alAt(pos, 8), alAt(pos, 9), alAt(lens, 2), true),
-						func() any {
-							return alAnd(
-								xao7DefsOk(raw, alAt(pos, 9), alAt(pos, 10), alAt(lens, 3), true),
-								func() any {
-									return alAnd(
-										xao7DefsOk(raw, alAt(pos, 14), alAt(pos, 15), alAt(lens, 3), true),
-										func() any {
-											return alAnd(
-												(nsyms >= 0),
-												func() any {
-													return alAnd(
-														xao7RelsOk(
-															raw,
-															alAt(pos, 10),
-															alAt(pos, 11),
-															alAt(lens, 0),
-															func() any { if alTruthy(isA64) { return 2 }; return 1 }(),
-															nsyms,
-															lens,
-														),
-														func() any {
-															return alAnd(
-																xao7RelsOk(raw, alAt(pos, 11), alAt(pos, 12), alAt(lens, 3), 0, nsyms, lens),
-																func() any {
-																	return alAnd(
-																		xao7ExportsOk(raw, alAt(pos, 13), alAt(pos, 14), alAt(lens, 3)),
-																		func() any {
-																			return alAnd(
-																				xao7U64mapOk(raw, alAt(pos, 15), alAt(pos, 16)),
-																				func() any {
-																					return alAnd(
-																						xao7U64mapOk(raw, alAt(pos, 16), alAt(pos, 17)),
-																						func() any {
-																							return xao7U64mapOk(raw, alAt(pos, 17), alAt(pos, 18))
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (alTruthy(xao7DefsOk(raw, alAt(pos, 6), alAt(pos, 7), alAt(lens, 0), nil)) &&
+		alTruthy(xao7DefsOk(raw, alAt(pos, 7), alAt(pos, 8), alAt(lens, 1), true)) &&
+		alTruthy(xao7DefsOk(raw, alAt(pos, 8), alAt(pos, 9), alAt(lens, 2), true)) &&
+		alTruthy(xao7DefsOk(raw, alAt(pos, 9), alAt(pos, 10), alAt(lens, 3), true)) &&
+		alTruthy(xao7DefsOk(raw, alAt(pos, 14), alAt(pos, 15), alAt(lens, 3), true)) &&
+		(nsyms >= 0) &&
+		alTruthy(xao7RelsOk(
+			raw,
+			alAt(pos, 10),
+			alAt(pos, 11),
+			alAt(lens, 0),
+			func() any { if alTruthy(isA64) { return 2 }; return 1 }(),
+			nsyms,
+			lens,
+		)) &&
+		alTruthy(xao7RelsOk(raw, alAt(pos, 11), alAt(pos, 12), alAt(lens, 3), 0, nsyms, lens)) &&
+		alTruthy(xao7ExportsOk(raw, alAt(pos, 13), alAt(pos, 14), alAt(lens, 3))) &&
+		alTruthy(xao7U64mapOk(raw, alAt(pos, 15), alAt(pos, 16))) &&
+		alTruthy(xao7U64mapOk(raw, alAt(pos, 16), alAt(pos, 17))) &&
+		alTruthy(xao7U64mapOk(raw, alAt(pos, 17), alAt(pos, 18))))
 }
 
 // Start offsets of the 20 XAO7 sections (plus the payload end), accumulated from the header lengths.
@@ -721,12 +622,8 @@ func xao1NameOk(s string, pos int64) bool {
 		return nil
 	} else {
 		c := alAt(s, alWrap((pos + 1)))
-		return alAnd(
-			((c == 92) || (c == 115) || (c == 116) || (c == 110) || (c == 114)),
-			func() any {
-				return xao1NameOk(s, alWrap((pos + 2)))
-			},
-		)
+		return (((c == 92) || (c == 115) || (c == 116) || (c == 110) || (c == 114)) &&
+			alTruthy(xao1NameOk(s, alWrap((pos + 2)))))
 	}
 }
 
@@ -788,59 +685,30 @@ func xao1MetadataOk(tag string, n int64, a string, b string, args []string) bool
 	if alEqual(tag, "INIT") {
 		return (n <= 1)
 	} else if alEqual(tag, "BTBL") {
-		return alAnd(
-			(n == 2),
-			func() any {
-				return alAnd(xao1NameOk(a, 0), func() any { return xao1NameOk(b, 0) })
-			},
-		)
+		return ((n == 2) && alTruthy(xao1NameOk(a, 0)) && alTruthy(xao1NameOk(b, 0)))
 	} else if alEqual(tag, "EXPORT") {
-		return alAnd(
-			(n == 4),
-			func() any {
-				return alAnd(
-					xao1NameOk(a, 0),
-					func() any {
-						return alAnd(
-							xao1NameOk(b, 0),
-							func() any {
-								return alAnd(
-									xao1NameOk(nth(2, args), 0),
-									func() any {
-										return (parseNonnegDec(nth(3, args), 0, 0, 1000000000000000) >= 0)
-									},
-								)
-							},
-						)
-					},
-				)
-			},
-		)
+		return ((n == 4) &&
+			alTruthy(xao1NameOk(a, 0)) &&
+			alTruthy(xao1NameOk(b, 0)) &&
+			alTruthy(xao1NameOk(nth(2, args), 0)) &&
+			(parseNonnegDec(nth(3, args), 0, 0, 1000000000000000) >= 0))
 	} else if (alEqual(tag, "EFF_ESCAPE") || alEqual(tag, "PURE_IND_CALL")) {
 		return ((n == 1) && (alEqual(a, "0") || alEqual(a, "1")))
 	} else if (alEqual(tag, "UNIQ_EXPORT") ||
 		alEqual(tag, "UNIQ_CHECKED") ||
 		alEqual(tag, "CAP_EXPORT") ||
 		alEqual(tag, "CAP_CHECKED")) {
-		return alAnd(
-			(n == 2),
-			func() any {
+		return ((n == 2) &&
+			alTruthy(xao1NameOk(a, 0)) &&
+			alTruthy(func() any {
+				v := parseNonnegDec(b, 0, 0, 1152921504606846975)
 				return alAnd(
-					xao1NameOk(a, 0),
+					(v >= 0),
 					func() any {
-						return func() any {
-							v := parseNonnegDec(b, 0, 0, 1152921504606846975)
-							return alAnd(
-								(v >= 0),
-								func() any {
-									return alOr((!(alEqual(tag, "CAP_CHECKED"))), func() any { return xaoCchkMaskOk(v) })
-								},
-							)
-						}()
+						return alOr((!(alEqual(tag, "CAP_CHECKED"))), func() any { return xaoCchkMaskOk(v) })
 					},
 				)
-			},
-		)
+			}()))
 	} else {
 		return nil
 	}
@@ -903,20 +771,12 @@ func xao1BoundsOk(bounds []Xao1Bound, sizes map[string]int64, arch AlSym) bool {
 		ref := xao1boundReference(b)
 		off := func() any { if (ref == nil) { return xao1boundOffset(b) }; return xao1RefOffset(ref, sizes) }()
 		kind := xao1boundArch(b)
-		return alAnd(
-			((off == -2) ||
+		return (((off == -2) ||
 				((off >= 0) &&
 					(alWrap((off + xao1boundWidth(b))) <= size) &&
-					((size > 0) || alEqual(sec, "TEXT_HEX")))),
-			func() any {
-				return alAnd(
-					((kind == nil) || alEq(kind, arch)),
-					func() any {
-						return xao1BoundsOk(alTail(bounds), sizes, arch)
-					},
-				)
-			},
-		)
+					((size > 0) || alEqual(sec, "TEXT_HEX")))) &&
+			((kind == nil) || alEq(kind, arch)) &&
+			alTruthy(xao1BoundsOk(alTail(bounds), sizes, arch)))
 	}
 }
 
@@ -2339,7 +2199,7 @@ func makeSrvstate[S any, Q any, R any, K any, X any](reg ReloadRegPid[S, Q, R, K
 // local
 func srvHeld[S any, Q any, R any, K any, X any](st SrvState[S, Q, R, K, X]) bool {
 	lease := srvstateLease(st)
-	return alAnd((!(lease == nil)), func() any { return leaseHold(lease) })
+	return ((!(lease == nil)) && alTruthy(leaseHold(lease)))
 }
 
 // Identify a fleet reservation without treating a manual lease as a transaction.
@@ -3479,12 +3339,8 @@ func requestSuspend[S any, Q any, R any, K any, X any](srv ReloadSrvPid[S, Q, R,
 // Buffer business traffic until explicitly resumed or the positive suspend lease elapses.
 // !caps: (!io !actors !try)
 func reloadSuspendLease[S any, Q any, R any, K any, X any](srv ReloadSrvPid[S, Q, R, K, X], timeoutMs int64, leaseMs int64) bool {
-	return alAnd(
-		(leaseMs > 0),
-		func() any {
-			return requestSuspend(srv, timeoutMs, boundedMs(leaseMs, 30000), nil, true)
-		},
-	)
+	return ((leaseMs > 0) &&
+		alTruthy(requestSuspend(srv, timeoutMs, boundedMs(leaseMs, 30000), nil, true)))
 }
 
 // Default suspension leases expire after 30 seconds; an abandoned controller cannot wedge the server.

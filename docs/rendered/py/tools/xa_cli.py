@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 659 fns, 0 structs | 246 effectful]
+# [Alien pure view (python) | 665 fns, 0 structs | 246 effectful]
 # effects: sys-exec=66, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -9302,58 +9302,67 @@ def xac_known_prim_type_p(sym_2: Any) -> bool:
             (
                 al_equal(s, "int") or
                 (
-                    al_equal(s, "fixnum") or
+                    al_equal(s, "integer") or
                     (
-                        al_equal(s, "f64") or
+                        al_equal(s, "fixnum") or
                         (
-                            al_equal(s, "float") or
+                            al_equal(s, "num") or
                             (
-                                al_equal(s, "bool") or
+                                al_equal(s, "number") or
                                 (
-                                    al_equal(s, "boolean") or
+                                    al_equal(s, "f64") or
                                     (
-                                        al_equal(s, "str") or
+                                        al_equal(s, "float") or
                                         (
-                                            al_equal(s, "string") or
+                                            al_equal(s, "bool") or
                                             (
-                                                al_equal(s, "sym") or
+                                                al_equal(s, "boolean") or
                                                 (
-                                                    al_equal(s, "symbol") or
+                                                    al_equal(s, "str") or
                                                     (
-                                                        al_equal(s, "slice") or
+                                                        al_equal(s, "string") or
                                                         (
-                                                            al_equal(s, "f64-vec") or
+                                                            al_equal(s, "sym") or
                                                             (
-                                                                al_equal(s, "i64-vec") or
+                                                                al_equal(s, "symbol") or
                                                                 (
-                                                                    al_equal(s, "f32-vec") or
+                                                                    al_equal(s, "slice") or
                                                                     (
-                                                                        al_equal(s, "i32-vec") or
+                                                                        al_equal(s, "f64-vec") or
                                                                         (
-                                                                            al_equal(s, "u8-vec") or
+                                                                            al_equal(s, "i64-vec") or
                                                                             (
-                                                                                al_equal(s, "vec") or
+                                                                                al_equal(s, "f32-vec") or
                                                                                 (
-                                                                                    al_equal(s, "vector") or
+                                                                                    al_equal(s, "i32-vec") or
                                                                                     (
-                                                                                        al_equal(s, "pvec") or
+                                                                                        al_equal(s, "u8-vec") or
                                                                                         (
-                                                                                            al_equal(s, "map") or
+                                                                                            al_equal(s, "vec") or
                                                                                             (
-                                                                                                al_equal(s, "pid") or
+                                                                                                al_equal(s, "vector") or
                                                                                                 (
-                                                                                                    al_equal(s, "any") or
+                                                                                                    al_equal(s, "pvec") or
                                                                                                     (
-                                                                                                        al_equal(s, "val") or
+                                                                                                        al_equal(s, "map") or
                                                                                                         (
-                                                                                                            al_equal(s, "list") or
+                                                                                                            al_equal(s, "pid") or
                                                                                                             (
-                                                                                                                al_equal(s, "pair") or
+                                                                                                                al_equal(s, "any") or
                                                                                                                 (
-                                                                                                                    al_equal(s, "fn") or
+                                                                                                                    al_equal(s, "val") or
                                                                                                                     (
-                                                                                                                        al_equal(s, "function") or
-                                                                                                                        (al_equal(s, "values") or (al_equal(s, "struct") or al_equal(s, "future")))
+                                                                                                                        al_equal(s, "list") or
+                                                                                                                        (
+                                                                                                                            al_equal(s, "pair") or
+                                                                                                                            (
+                                                                                                                                al_equal(s, "fn") or
+                                                                                                                                (
+                                                                                                                                    al_equal(s, "function") or
+                                                                                                                                    (al_equal(s, "values") or (al_equal(s, "struct") or al_equal(s, "future")))
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
                                                                                                                     )
                                                                                                                 )
                                                                                                             )
@@ -9945,10 +9954,67 @@ def xac_is_impl_form_p(f: Any) -> bool:
         )
     )
 
-# Method clauses of an impl declaration (its def forms), or nil for any other form.
+# Test whether an impl declaration is the Wave-T11 parameterized spelling `(impl ((a Ord)) (Ord (list a)) ...)`,
+# whose first form is a constraint list (its head is itself a pair) rather than the `(Trait Type)` header.
+def xac_impl_constrained_p(f: Any) -> bool:
+    return (pairp(head(head(tail(f)))) if al_truthy(xac_is_impl_form_p(f)) else None)
+
+# Method clauses of an impl declaration (its def forms), skipping a Wave-T11 leading constraint list, or nil
+# for any other form.
 def xac_impl_clauses(f: Any) -> Any:
-    if al_truthy(xac_is_impl_form_p(f)):
+    if (not al_truthy(xac_is_impl_form_p(f))):
+        return None
+    elif al_truthy(xac_impl_constrained_p(f)):
+        if pairp(tail(tail(f))):
+            return tail(tail(tail(f)))
+        else:
+            return None
+    else:
         return tail(tail(f))
+
+# Test whether a form introduces a trait default method: the `def` and `defun` heads a `(trait ...)` body may
+# use. The private `def-` and `defun-local` heads are not among them (`xa-tr-trait-def-head-p` in
+# `src/xa_comp_traits.aln` is the compiler's own answer), so a trait entry written with one is never scanned
+# here as a default method the compiler then rejects.
+def xac_def_clause_p(m: Any) -> bool:
+    return (
+        (
+            (lambda h: (al_equal(h, "def") or al_equal(h, "defun")))(string_downcase(str(head(m))))
+            if symbolp(head(m))
+            else None
+        )
+        if pairp(m)
+        else None
+    )
+
+# Test whether a trait body entry is the Wave-T11 `:super` keyword introducing a supertrait specification.
+def xac_super_kw_p(x: Any) -> bool:
+    return (symbolp(x) and (al_bool((not (x is None))) and al_equal(string_downcase(str(x)), ":super")))
+
+# Test whether a top-level form is a `(trait (Ord a) ...)` declaration, whose Wave-T11 body may carry default
+# `(def ...)` methods the contract and spec scanners must still see.
+def xac_is_trait_form_p(f: Any) -> bool:
+    return (
+        pairp(f) and
+        (symbolp(head(f)) and (al_equal(string_downcase(str(head(f))), "trait") and pairp(tail(f))))
+    )
+
+# Collect the default `(def ...)` methods of a trait body, skipping bare method signatures and every
+# `:super <spec>` pair.
+def xac_trait_defs_loop(ms: Any, acc: Any) -> Any:
+    if (not pairp(ms)):
+        return reverse(acc)
+    elif al_truthy(xac_super_kw_p(head(ms))):
+        return xac_trait_defs_loop((tail(tail(ms)) if pairp(tail(ms)) else None), acc)
+    elif al_truthy(xac_def_clause_p(head(ms))):
+        return xac_trait_defs_loop(tail(ms), cons(head(ms), acc))
+    else:
+        return xac_trait_defs_loop(tail(ms), acc)
+
+# Default method clauses of a trait declaration, or nil for any other form.
+def xac_trait_clauses(f: Any) -> Any:
+    if al_truthy(xac_is_trait_form_p(f)):
+        return xac_trait_defs_loop(tail(tail(f)), None)
     else:
         return None
 
@@ -9978,6 +10044,9 @@ def xac_count_contracts_loop(forms: list[Any], acc: int, cur_mod: Any, base_tmap
             return xac_count_contracts_loop(rem, acc, cur_mod, base_tmap, nt, mexps, mtyps)
         elif al_truthy(xac_is_impl_form_p(f)):
             sub_cnt = xac_count_contracts_loop(xac_impl_clauses(f), 0, cur_mod, base_tmap, tmap, mexps, mtyps)
+            return xac_count_contracts_loop(rem, (acc + sub_cnt), cur_mod, base_tmap, tmap, mexps, mtyps)
+        elif al_truthy(xac_is_trait_form_p(f)):
+            sub_cnt = xac_count_contracts_loop(xac_trait_clauses(f), 0, cur_mod, base_tmap, tmap, mexps, mtyps)
             return xac_count_contracts_loop(rem, (acc + sub_cnt), cur_mod, base_tmap, tmap, mexps, mtyps)
         else:
             return xac_count_contracts_loop(rem, ((acc + 1) if al_truthy(xac_defun_has_ensures_with(f, tmap)) else acc), cur_mod, base_tmap, tmap, mexps, mtyps)
@@ -10430,6 +10499,9 @@ def xac_count_native_loop(forms: list[Any], s_acc: int, l_acc: int, cur_mod: Any
             return xac_count_native_loop(rem, s_acc, (l_acc + 1), cur_mod, base_tmap, tmap, mexps, mtyps)
         elif al_truthy(xac_is_impl_form_p(f)):
             sub = xac_count_native_loop(xac_impl_clauses(f), 0, 0, cur_mod, base_tmap, tmap, mexps, mtyps)
+            return xac_count_native_loop(rem, (s_acc + head(sub)), (l_acc + tail(sub)), cur_mod, base_tmap, tmap, mexps, mtyps)
+        elif al_truthy(xac_is_trait_form_p(f)):
+            sub = xac_count_native_loop(xac_trait_clauses(f), 0, 0, cur_mod, base_tmap, tmap, mexps, mtyps)
             return xac_count_native_loop(rem, (s_acc + head(sub)), (l_acc + tail(sub)), cur_mod, base_tmap, tmap, mexps, mtyps)
         else:
             return xac_count_native_loop(rem, ((s_acc + 1) if al_truthy(xac_defun_has_any_contract_with(f, tmap)) else s_acc), l_acc, cur_mod, base_tmap, tmap, mexps, mtyps)

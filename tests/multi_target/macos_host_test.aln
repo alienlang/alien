@@ -386,14 +386,75 @@
          (e (if (fx< b 0) -1 (string-find src "\n\n" b))))
     (if (fx< e 0) "" (sub src (fx+ b (len hd)) e))))
 
-;; The alien, alien-run and alien-fmt GNU/BSD shell preludes are byte-identical and cover the BSD stat translation.
+;; Check shared GNU/BSD shell behavior; alien-run names the otherwise implicit %i passthrough explicitly.
 (def mh-prelude-check ((st (list i64))) -> (list i64) (!io !fs-ro)
   (let* ((a (mh-prelude-body (read-file "tools/xa_cli.aln") "xac-sh-portable-fns"))
-         (b (mh-prelude-body (read-file "tools/xa_run.aln") "xar-sh-portable-fns"))
+         (b (mh-prelude-body (read-file "tools/run/xa_run_core.aln") "xar-sh-portable-fns"))
          (c (mh-prelude-body (read-file "tools/xa_fmt.aln") "xaf-sh-portable-fns")))
     (mh-check st "MAC-LIVE-3: alien / alien-run / alien-fmt share one GNU+BSD shell prelude (st, cm_d, mv_t, cp_mode, os_lnk)"
-      (and (fx> (len a) 0) (equal a b) (equal a c)
-           (mh-all-p a (list "stat -c " "stat -f " "%Mp%Lp" "mv -fh" "private$1" "shasum -a 256"))))))
+      (and (fx> (len a) 0) (equal a c)
+           (mh-all-p b (list "stat -c " "stat -f " "%Mp%Lp" "mv -fh" "private$1" "shasum -a 256" "%i*)" "%Z*)"))))))
+
+;; Exercise the actual Make recipe helpers with disposable inputs under the OS-owned /tmp symlink.
+(def mh-cache-makefile () -> str
+  (cat ".PHONY: mh-cache-probe mh-cache-key\nmh-cache-key:\n"
+       "\t@set -eu; $(CACHE_PORTABLE_SH); $(call cache-platform,-O2); printf '%s\\n' \"$$platform\"\n"
+       "mh-cache-probe:\n"
+       "\t@set -eu; $(CACHE_SH); $(DERIVED_SH); d=$$MH_CACHE_DIR; me=$$(id -u); "
+       "reject() { if \"$$@\"; then echo \"unexpected success: $$*\" >&2; exit 1; fi; }; "
+       "[ \"$$(_rp_m \"$$d/./missing/../new/leaf\")\" = \"/private$$d/new/leaf\" ]; "
+       "[ \"$$(_rp_m /var/mh-missing)\" = /private/var/mh-missing ]; "
+       "mkdir -m 0755 \"$$d/open\"; ln -s open \"$$d/link\"; ln -s absent \"$$d/dangling\"; "
+       "reject _rp_m \"$$d/link/../new\"; reject _rp_m \"$$d/dangling\"; "
+       "for bad in open link link/cache dangling; do "
+       "cache_dir=$$d/$$bad; reject cache_init; [ -z \"$$(DERIVED_CACHE_DIR=$$d/$$bad derived_dir templates)\" ]; done; "
+       "[ \"$$(_st_ua \"$$d/open\")\" = $$me:755 ]; _cm_d \"$$d/open\"; "
+       "[ \"$$(_st_ua \"$$d/open\")\" = $$me:700 ]; [ \"$$(_st_u \"$$d/open\")\" = $$me ]; "
+       "printf abc > \"$$d/src\"; [ \"$$(_st_sz \"$$d/src\")\" = 3 ]; "
+       "[ \"$$(_sha256 \"$$d/src\")\" = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad ]; "
+       "cache_dir=$$d/buildcache; cache_init; b=$$cache_dir/tool-fixture; "
+       "cache_store \"$$d/src\" \"$$b\"; cache_fetch \"$$b\" \"$$d/bin\" \"$$d/.tmp.XXXXXX\"; "
+       "touch -t 200001010000 \"$$d/bin\"; before=$$(stat -f '%i:%m' \"$$d/bin\"); "
+       "cache_fetch \"$$b\" \"$$d/bin\" \"$$d/.tmp.XXXXXX\"; "
+       "[ \"$$(stat -f '%i:%m' \"$$d/bin\")\" = \"$$before\" ]; "
+       "cache_fetch \"$$b\" \"$$d/bin\" \"$$d/.tmp.XXXXXX\" refresh; "
+       "[ \"$$(stat -f '%i' \"$$d/bin\")\" = \"$${before%%:*}\" ]; "
+       "[ \"$$(stat -f '%m' \"$$d/bin\")\" -gt \"$${before#*:}\" ]; "
+       "reject cache_fetch \"$$b\" \"$$d/open\" \"$$d/.tmp.XXXXXX\" 2>\"$$d/log\"; "
+       "grep -q 'failed to install cache entry' \"$$d/log\"; "
+       "c=$$(DERIVED_CACHE_DIR=$$d/derived derived_dir templates); [ -n \"$$c\" ]; e=$$c/fixture.aln; "
+       "derived_store \"$$d/src\" \"$$e\"; derived_fetch \"$$e\" \"$$d/out\" \"$$d/.tmp.XXXXXX\"; "
+       "printf bad > \"$$b\"; printf bad > \"$$e\"; "
+       "reject cache_fetch \"$$b\" \"$$d/bin\" \"$$d/.tmp.XXXXXX\" 2>\"$$d/log\"; "
+       "grep -q 'failed its sha256 check' \"$$d/log\"; "
+       "reject derived_fetch \"$$e\" \"$$d/out\" \"$$d/.tmp.XXXXXX\"; "
+       "cmp -s \"$$d/bin\" \"$$d/src\"; cmp -s \"$$d/out\" \"$$d/src\"\n"))
+
+;; Run Make's BSD probe and explicitly propagate a failing check before the scratch directory is removed.
+(def mh-cache-shell () -> str
+  (cat "set -eu; d=$(mktemp -d /tmp/mh-cache.XXXXXX); trap 'rm -rf -- \"$d\"' EXIT; "
+       "export MH_CACHE_DIR=$d; unset ALIEN_NO_DERIVED_CACHE ALIEN_SCRIPT_NO_CACHE; "
+       "cat > \"$d/probe.mk\" <<'EOF'\n" (mh-cache-makefile) "EOF\n"
+       "probe() { make --no-print-directory -f Makefile -f \"$d/probe.mk\" HOST_OS=Darwin HOST_ARCH=arm64 NO_CACHE=0 \"$@\"; }; "
+       "probe mh-cache-probe; key=$(probe mh-cache-key); [ ${#key} = 64 ]; "
+       "other_link=$(probe mh-cache-key DARWIN_LINK='cc -different-link'); [ \"$key\" != \"$other_link\" ]; "
+       "other_compile=$(probe mh-cache-key DARWIN_OBJ_CLI='--different-compile'); [ \"$key\" != \"$other_compile\" ]"))
+
+;; Verify a warm run preserves the exact cached binary and emits no GNU stat diagnostics under BSD.
+(def mh-warm-shell () -> str
+  (cat "set -eu; unset ALIEN_SCRIPT_NO_CACHE; "
+       "cached() { build/alien-run --lib-dir lib --cache-dir \"$1/arc\" --build-only \"$2\"; }; "
+       "bin=$(cached \"$1\" \"$2\"); stamp=$(stat -f '%i:%c' -- \"$bin\"); [ -n \"$stamp\" ]; "
+       "[ \"$(build/alien-run --lib-dir lib --cache-dir \"$1/arc\" \"$2\")\" = \"$3\" ]; "
+       "[ \"$(cached \"$1\" \"$2\")\" = \"$bin\" ]; [ \"$(stat -f '%i:%c' -- \"$bin\")\" = \"$stamp\" ]; "
+       "[ \"$(stat -f %Mp%Lp \"$1/arc\")\" = 0700 ]; "
+       "[ \"$(stat -f %Mp%Lp:%l \"$1/arc/.alien-run-v2-owner\")\" = 0600:1 ]"))
+
+;; Report command diagnostics only for a failed assertion, including BSD stat errors on warm hits.
+(def mh-cache-result ((st (list i64)) (name str) (r (list any))) -> (list i64) !io
+  (let ((ok (and (fx= (nth 0 r) 0) (not (mh-has-p (nth 2 r) "stat: illegal option -- c")))))
+    (if ok nil (print-err (cat (nth 1 r) (nth 2 r))))
+    (mh-check st name ok)))
 
 ;; bwrap argv for a Linux sandbox laid out like macOS: no /proc, /System/.../SystemVersion.plist, /tmp -> private/tmp,
 ;; /var -> private/var, /etc -> private/etc, the BSD tool stubs of tests/multi_target/bsd_userland over GNU stat, mv,
@@ -461,17 +522,18 @@
                   (st3 (mh-check st2 "MAC-LIVE-2: every other symlink (user /tmp/ulink, Apple /etc) is still refused"
                          (and (mh-has-p (nth 1 r3) "refusing symlinked --link-exe path: /private/tmp/ulink")
                               (mh-has-p (nth 1 r3) "refusing symlinked --link-exe path: /etc"))))
-                  (ar "build/alien-run --lib-dir lib --cache-dir /tmp/arc /Users/dev/t/h.aln")
-                  (r4 (mh-emu-run argv (cat ar " && " ar " && [ \"$(stat -f %Mp%Lp /tmp/arc)\" = 0700 ] && "
-                                            "[ \"$(stat -f %Mp%Lp:%l /tmp/arc/.alien-run-v2-owner)\" = 0600:1 ] && "
-                                            "build/alien-run --lib-dir lib /Users/dev/t/h.aln")))
-                  (st4 (mh-check st3 "MAC-LIVE-1/2/3: relative build/alien-run (cold + warm /tmp cache, mode 0700, BSD stat)"
-                         (and (fx= (nth 0 r4) 0) (fx= (mh-count (nth 1 r4) "MH_EMU_OK" 0 0) 3))))
+                  (r4 (mh-emu-run argv (cat "set -- /tmp /Users/dev/t/h.aln MH_EMU_OK; " (mh-warm-shell)
+                                            "; build/alien-run --lib-dir lib /Users/dev/t/h.aln | grep -qx MH_EMU_OK")))
+                  (st4 (mh-cache-result st3 "BSD alien-run: warm /tmp cache reuses binary (inode:ctime), mode 0700" r4))
+                  (st-cache (if (not (sh/exec-p "/usr/bin/make"))
+                              (mh-skip st4 "BSD Make cache" "make not found")
+                              (mh-cache-result st4 "BSD Make cache: SHA-256, modes, symlink refusal and build flags"
+                                (mh-emu-run (append (list bw "--unshare-user" "--uid" "0" "--gid" "0") (cdr argv))
+                                  (mh-cache-shell)))))
                   (r5 (mh-emu-run argv (cat "printf '(def f () (let ((a 1)) (let ((b 2)) (+ a b))))\\n' > /tmp/g.aln && "
                                             "chmod 640 /tmp/g.aln && build/alien-fmt -i /tmp/g.aln >/dev/null && "
                                             "grep -q 'let\\*' /tmp/g.aln && [ \"$(stat -f %Mp%Lp /tmp/g.aln)\" = 0640 ] && echo FMT_OK"))))
-             (if (fx= (nth 0 r4) 0) nil (print-err (nth 2 r4)))
-             (mh-check st4 "MAC-LIVE-3: alien-fmt -i under BSD stat/mv/chmod keeps the file mode"
+             (mh-check st-cache "MAC-LIVE-3: alien-fmt -i under BSD stat/mv/chmod keeps the file mode"
                (mh-has-p (nth 1 r5) "FMT_OK")))))))))
 
 ;; Number of non-overlapping occurrences of needle in s from pos.
@@ -493,13 +555,13 @@
          (r-u (mh-run (list "build/alien" "--file" hello "--link-exe" (cat d "/ulink/x"))))
          (st2 (mh-check st1 "MAC-LIVE-2: a user symlink under /tmp is still refused"
                 (mh-has-p (nth 2 r-u) "refusing symlinked --link-exe path")))
-         (ar (list "build/alien-run" "--lib-dir" "lib" "--cache-dir" (cat d "/arc") hello))
-         (r-a1 (mh-run ar))
-         (r-a2 (mh-run ar)))
-    (if (fx= (nth 0 r-a1) 0) nil (print-err (nth 2 r-a1)))
+         (r-a (mh-run (list "/bin/sh" "-c" (mh-warm-shell) "_" d hello "MACOS_HOST_HELLO")))
+         (st3 (mh-cache-result st2 "BSD alien-run: warm /tmp cache reuses binary (inode:ctime), mode 0700" r-a)))
     (sh/rm-rf d)
-    (mh-check st2 "MAC-LIVE-1/3: relative build/alien-run with a /tmp cache dir (cold + warm, BSD stat mode 0700)"
-      (and (mh-has-p (nth 1 r-a1) "MACOS_HOST_HELLO") (mh-has-p (nth 1 r-a2) "MACOS_HOST_HELLO")))))
+    (if (null (sh/which "make"))
+      (mh-skip st3 "BSD Make cache" "make not found")
+      (mh-cache-result st3 "BSD Make cache: SHA-256, modes, symlink refusal and build flags"
+        (mh-run (list "/bin/sh" "-c" (mh-cache-shell)))))))
 
 ;; Linux + qemu-aarch64 heavy check: the dispatcher-enabled compiler built as an AArch64 ELF emits the same Mach-O
 ;; compiler object as build/alien-compiler (the stage1 object `make bootstrap BOOTSTRAP_OBJ=...` links on macOS).
