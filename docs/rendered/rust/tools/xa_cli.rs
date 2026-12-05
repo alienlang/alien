@@ -2697,6 +2697,7 @@ pub fn xac_append_run_flags(base_cmd: XacStrList, opts: XacOpts) -> XacStrList {
 pub fn xac_compiler_modules() -> XacStrList {
     vec![
         "xa_ir_asm.aln",
+        "xa_ir_asm_enc.aln",
         "xa_obj_elf.aln",
         "xa_obj_macho.aln",
         "xa_obj_coff.aln",
@@ -2704,6 +2705,9 @@ pub fn xac_compiler_modules() -> XacStrList {
         "xa_stdlib.aln",
         "xa_stdlib_embed.aln",
         "xa_air.aln",
+        "xa_air_fmt.aln",
+        "xa_air_verify.aln",
+        "xa_air_selftest.aln",
         "xa_air_lower.aln",
         "xa_ffi_abi.aln",
         "xa_air_rt.aln",
