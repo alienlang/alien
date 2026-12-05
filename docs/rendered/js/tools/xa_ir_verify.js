@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 400 fns, 0 structs | 51 effectful]
+// [Alien pure view (js) | 586 fns, 0 structs | 51 effectful]
 // effects: sys-exec=5, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -745,7 +745,10 @@ function xavCollectCodeLblsInsts(insts, m) {
   }
 }
 
-/** Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts)`. */
+/**
+ * Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts [jtbls])`: every
+ * function label and every label defined in any function's instruction stream, with or without jump-table metadata.
+ */
 /** @param {unknown} fents @param {XaiStrSet} m @returns {XaiStrSet} */
 function xavAmirCollectCodeLbls(fents, m) {
   if ((!pairp(fents))) {
@@ -753,7 +756,11 @@ function xavAmirCollectCodeLbls(fents, m) {
   } else {
     const fe = head(fents);
     const m1 = ((pairp(fe) && (!(nth(0n, fe) === null))) ? mapPut(m, xavLblKey(al_str(nth(0n, fe))), true) : m);
-    const m2 = ((pairp(fe) && (xavListLen(fe) === 5n)) ? xavCollectCodeLblsInsts(nth(4n, fe), m1) : m1);
+    const m2 = (
+      (pairp(fe) && ((xavListLen(fe) === 5n) || (xavListLen(fe) === 6n)))
+        ? xavCollectCodeLblsInsts(nth(4n, fe), m1)
+        : m1
+    );
     return xavAmirCollectCodeLbls(tail(fents), m2);
   }
 }
@@ -2178,15 +2185,43 @@ function xavFpBaseEa(base, rsp, framed, fpm) {
   }
 }
 
-/** Delete every register whose bit is set in `mask` from `fpm` (skipping the scan when `fpm` is empty). */
+/**
+ * 16-bit mask of the GPRs holding a frame address: rsp and rbp (this frame's or, unframed, the caller's) always, plus
+ * every register `fpm` tracks as rbp/rsp-derived (keys 0..15; keys 16..31 carry catch-record provenance instead).
+ */
+/** @param {XaiFpMap} fpm @returns {bigint} */
+function xavFpMask(fpm) {
+  if ((al_len(fpm) === 0n)) {
+    return 48n;
+  } else {
+    return xavFpMaskLoop(fpm, 0n, 48n);
+  }
+}
+
+/** Accumulate into `acc` the bit of every register from `r` up to 15 that `fpm` tracks as frame-derived. */
+/** @param {XaiFpMap} fpm @param {bigint} r @param {bigint} acc @returns {bigint} */
+function xavFpMaskLoop(fpm, r, acc) {
+  if ((r >= 16n)) {
+    return acc;
+  } else {
+    return xavFpMaskLoop(fpm, al_wrap((r + 1n)), (fpm.has(r) ? (acc | xavBit(r)) : acc));
+  }
+}
+
+/**
+ * Delete every register whose bit is set in `mask` from `fpm`, both its frame provenance (key r) and its
+ * catch-record provenance (key r + 16), skipping the scan when `fpm` is empty.
+ */
 /** @param {XaiFpMap} fpm @param {bigint} mask @param {bigint} r @returns {XaiFpMap} */
 function xavFpmDelMaskLoop(fpm, mask, r) {
   if (((r >= 16n) || (al_len(fpm) === 0n))) {
     return fpm;
-  } else if (((!((mask & xavBit(r)) === 0n)) && fpm.has(r))) {
-    return xavFpmDelMaskLoop(mapDel(fpm, r), mask, al_wrap((r + 1n)));
-  } else {
+  } else if (((mask & xavBit(r)) === 0n)) {
     return xavFpmDelMaskLoop(fpm, mask, al_wrap((r + 1n)));
+  } else {
+    const f1 = (fpm.has(r) ? mapDel(fpm, r) : fpm);
+    const f2 = (f1.has(al_wrap((r + 16n))) ? mapDel(f1, al_wrap((r + 16n))) : f1);
+    return xavFpmDelMaskLoop(f2, mask, al_wrap((r + 1n)));
   }
 }
 
@@ -2197,6 +2232,317 @@ function xavFpmDelMask(fpm, mask) {
     return fpm;
   } else {
     return xavFpmDelMaskLoop(fpm, mask, 0n);
+  }
+}
+
+/**
+ * Mark every GPR in `mask` from `r` on, rsp and rbp excepted, as a frame address of unknown offset ('raw), dropping
+ * any catch-record provenance it carried.
+ */
+/** @param {XaiFpMap} fpm @param {bigint} mask @param {bigint} r @returns {XaiFpMap} */
+function xavFpmTaintMask(fpm, mask, r) {
+  if ((r >= 16n)) {
+    return fpm;
+  } else if ((((mask & xavBit(r)) === 0n) || (r === 4n) || (r === 5n))) {
+    return xavFpmTaintMask(fpm, mask, al_wrap((r + 1n)));
+  } else {
+    return xavFpmTaintMask(mapPut((fpm.has(al_wrap((r + 16n))) ? mapDel(fpm, al_wrap((r + 16n))) : fpm), r, sym("raw")), mask, al_wrap((r + 1n)));
+  }
+}
+
+/**
+ * Thread-context (TC) provenance of register `r` (key r + 16), tracked like its frame provenance (key r): a pair
+ * `(kind . off)` for a pointer `off` bytes past a tracked base, 'raw for a TC-derived pointer of unknown base or
+ * offset, or nil. Kinds: 'tcb (the TC base, gs:[0]), 'ctop (the innermost catch record, gs:[208]), 'cslot (the free
+ * record slot h.catch.enter fills: gs:[208] + 32 or gs:[0] + 8704) and 'cprev (the previous record, `[ctop+0]`).
+ */
+/** @param {XaiFpMap} fpm @param {bigint} r */
+function xavFpmTcProv(fpm, r) {
+  return al_map_get_or(fpm, al_wrap((r + 16n)), null);
+}
+
+/**
+ * Exact catch-record kind of register `r`: the kind of a TC pointer at offset 0 from its base, else nil ('raw and
+ * offset pointers included). Only an exact 'cslot base may receive rbp and rsp (xav-amir-escape-allowed-p), and only an
+ * exact 'cslot or 'cprev value may become gs:[208] (xav-amir-implicit-mem-err).
+ */
+/** @param {XaiFpMap} fpm @param {bigint} r */
+function xavFpmTcKind(fpm, r) {
+  const p = al_map_get_or(fpm, al_wrap((r + 16n)), null);
+  if ((pairp(p) && al_equal(tail(p), 0n))) {
+    return head(p);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Canonical TC provenance: an offset that left the bounded range (see xav-fpm-add-off) makes the pointer 'raw (the
+ * free catch slot is made canonical by xav-tc-canon-fpm, which needs the state's catch-chain facts).
+ */
+function xavTcCanon(p) {
+  if ((pairp(p) && (!numberp(tail(p))))) {
+    return sym("raw");
+  } else {
+    return p;
+  }
+}
+
+/**
+ * TC provenance `p` that `lea`/`add`/`sub` computed in state `fpm`, with the free catch-record slot made canonical:
+ * `ctop + 32` is the free 'cslot only on a path where the chain is proven non-empty (key 32 'cnonempty, set on the
+ * non-zero edge of a gs:[208] test by xav-amir-cnonempty-blk): with gs:[208] == 0 it would be address 0x20, a NULL-page
+ * record that the depth check `cmp slot, tcb + 63392; jae` passes, so otherwise it stays a TC pointer of unknown
+ * offset; and `tcb + 8704`, the first catch-record slot, is the free 'cslot only while the chain is proven empty (key 32
+ * 'cempty, the zero edge, xav-amir-cempty-blk); otherwise it stays a catch-stack pointer that can neither be written
+ * through nor become gs:[208].
+ */
+/** @param {XaiFpMap} fpm */
+function xavTcCanonFpm(fpm, p) {
+  const cf = al_map_get_or(fpm, 32n, null);
+  if ((!pairp(p))) {
+    return p;
+  } else if ((al_eq(head(p), sym("ctop")) && al_equal(tail(p), 32n))) {
+    if (al_eq(cf, sym("cnonempty"))) {
+      return cons(sym("cslot"), 0n);
+    } else {
+      return sym("raw");
+    }
+  } else if ((al_eq(cf, sym("cempty")) && al_eq(head(p), sym("tcb")) && al_equal(tail(p), 8704n))) {
+    return cons(sym("cslot"), 0n);
+  } else {
+    return p;
+  }
+}
+
+/**
+ * Drop the catch-chain facts of `fpm` where gs:[208] may change (calls, unwinds, gs: stores), since each describes the
+ * current chain top or its free slot: the emptiness proof (key 32, 'cempty or 'cnonempty), the fill state of the free
+ * record (key 33, xav-amir-cslot-fill-step) and the proof that the free slot lies inside the catch-record stack (key 34
+ * 'cbound, xav-amir-cbound-blk). The catch stack of the records this function installed (key 35, xav-amir-cstack-step)
+ * is kept: every verified function leaves gs:[208] as it found it.
+ */
+/** @param {XaiFpMap} fpm @returns {XaiFpMap} */
+function xavFpmDropCatchFacts(fpm) {
+  const f1 = (fpm.has(32n) ? mapDel(fpm, 32n) : fpm);
+  const f2 = (f1.has(33n) ? mapDel(f1, 33n) : f1);
+  if (f2.has(34n)) {
+    return mapDel(f2, 34n);
+  } else {
+    return f2;
+  }
+}
+
+/**
+ * Move TC provenance `p` by the immediate `imm` (`lea`, `add`, `sub`): nil stays nil, and 'raw, an unbounded immediate
+ * or an overflowing offset give 'raw, so no arithmetic launders a TC pointer.
+ */
+function xavTcProvAdd(p, imm) {
+  if ((p === null)) {
+    return null;
+  } else if (pairp(p)) {
+    return xavTcCanon(cons(head(p), xavFpmAddOff(tail(p), imm)));
+  } else {
+    return sym("raw");
+  }
+}
+
+/**
+ * Join two TC provenances (`cmovcc`, CFG merges): equal values survive and any disagreement, a TC pointer on one side
+ * only included, widens to 'raw.
+ */
+function xavTcJoin(a, b) {
+  if (((a === null) && (b === null))) {
+    return null;
+  } else if (al_equal(a, b)) {
+    return a;
+  } else {
+    return sym("raw");
+  }
+}
+
+/** True when some GPR of bitmask `mask`, from `r` up, carries TC provenance (keys 16..31 of `fpm`). */
+/** @param {XaiFpMap} fpm @param {bigint} mask @param {bigint} r @returns {boolean} */
+function xavTcAnyP(fpm, mask, r) {
+  if (((r >= 16n) || ((mask >> (r & 63n)) === 0n) || (al_len(fpm) === 0n))) {
+    return null;
+  } else if (((!((mask & xavBit(r)) === 0n)) && fpm.has(al_wrap((r + 16n))))) {
+    return true;
+  } else {
+    return xavTcAnyP(fpm, mask, al_wrap((r + 1n)));
+  }
+}
+
+/** Mark every GPR in `mask` from `r` on, rsp and rbp excepted, as a TC pointer of unknown base and offset ('raw). */
+/** @param {XaiFpMap} fpm @param {bigint} mask @param {bigint} r @returns {XaiFpMap} */
+function xavFpmTcTaintMask(fpm, mask, r) {
+  if ((r >= 16n)) {
+    return fpm;
+  } else if ((((mask & xavBit(r)) === 0n) || (r === 4n) || (r === 5n))) {
+    return xavFpmTcTaintMask(fpm, mask, al_wrap((r + 1n)));
+  } else {
+    return xavFpmTcTaintMask(mapPut(fpm, al_wrap((r + 16n)), sym("raw")), mask, al_wrap((r + 1n)));
+  }
+}
+
+/**
+ * True when `[off, off+w)` overlaps either catch-record stack: the primary one at `[8704..63392)` that h.catch.enter
+ * fills and the overflow records the runtime's closure call barrier places at `[66624..69632)`; both hold prev links
+ * (TC pointers) and saved rbp/rsp words.
+ */
+// local
+/** @param {bigint} off @param {bigint} w @returns {boolean} */
+function xavTcCatchStackOverlapP(off, w) {
+  const end = al_wrap((off + w));
+  return (
+    (al_bool((off < 63392n)) && al_bool((end > 8704n))) ||
+    (al_bool((off < 69632n)) && al_bool((end > 66624n)))
+  );
+}
+
+/**
+ * Allowlist of the thread-context bytes a load may read as plain data: `[off, off+w)` lies inside one word that never
+ * holds a stack address, a TC pointer or a pointer to runtime memory holding either (docs/internals.md lists the
+ * audit of the whole 128 KiB TC block): nursery-start gs:[16] (a GC heap address), nursery-size gs:[32], extra-argc
+ * gs:[200], mv-count gs:[216], the GC-scanned value slots mv-roots gs:[232..264), root-stash gs:[65480] and the reader
+ * cache gs:[69744..69800), the sandbox mode and fuel gs:[320..336), extra-args gs:[512..8704), arena-depth gs:[65496]
+ * and the FFI heap pointer and limit gs:[70016..70032). Every other byte (the TC base, the catch chain and both
+ * catch-record stacks, the arena stack with its saved rbp and catch-top words, the xa-try / sandbox unwind record, stack
+ * limits, JIT root-range pointers, the FFI frame chain, the ACR words at 122880.. and everything outside the block)
+ * fails closed: its load is a frame address and a TC pointer of unknown offset.
+ */
+/** @param {bigint} off @param {bigint} w @returns {boolean} */
+function xavTcCleanP(off, w) {
+  const end = al_wrap((off + w));
+  return (
+    (al_bool((off >= 16n)) && al_bool((end <= 24n))) ||
+    (
+      (al_bool((off >= 32n)) && al_bool((end <= 40n))) ||
+      (
+        (al_bool((off >= 200n)) && al_bool((end <= 208n))) ||
+        (
+          (al_bool((off >= 216n)) && al_bool((end <= 224n))) ||
+          (
+            (al_bool((off >= 232n)) && al_bool((end <= 264n))) ||
+            (
+              (al_bool((off >= 320n)) && al_bool((end <= 336n))) ||
+              (
+                (al_bool((off >= 512n)) && al_bool((end <= 8704n))) ||
+                (
+                  (al_bool((off >= 65480n)) && al_bool((end <= 65488n))) ||
+                  (
+                    (al_bool((off >= 65496n)) && al_bool((end <= 65504n))) ||
+                    (
+                      (al_bool((off >= 69744n)) && al_bool((end <= 69800n))) ||
+                      (al_bool((off >= 70016n)) && al_bool((end <= 70032n)))
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Taint mask of loading `[disp, disp + w)` through TC provenance `p`: bit 1 when the bytes may hold a TC pointer, bit
+ * 2 when they may hold a stack address. Through the TC base both bits are set unless the bytes are plain data
+ * (xav-tc-clean-p, the allowlist); through a catch record (ctop/cslot/cprev, 32 bytes) bit 1 marks the prev link and
+ * bit 2 the saved rbp/rsp; an unknown base, offset or displacement and bytes outside the record set both; 0 when `p`
+ * is nil.
+ */
+/** @param {bigint} w @returns {bigint} */
+function xavTcLoadTaint(p, disp, w) {
+  if ((p === null)) {
+    return 0n;
+  } else if (((!pairp(p)) ||
+    (!numberp(tail(p))) ||
+    (!(numberp(disp) && (disp >= -1000000000n) && (disp <= 1000000000n))))) {
+    return 3n;
+  } else {
+    const e = al_wrap((tail(p) + disp));
+    const end = al_wrap((e + w));
+    if (al_eq(head(p), sym("tcb"))) {
+      if (al_truthy(xavTcCleanP(e, w))) {
+        return 0n;
+      } else {
+        return 3n;
+      }
+    } else if (((e < 0n) || (end > 32n))) {
+      return 3n;
+    } else {
+      return (((e < 8n) ? 1n : 0n) | (((e < 24n) && (end > 8n)) ? 2n : 0n));
+    }
+  }
+}
+
+/**
+ * True when loading `[base+disp .. +w)` may read a saved `rbp`/`rsp` word or another stack address through a TC-derived
+ * base (xav-tc-load-taint bit 2): the loaded word is then a frame address of unknown offset.
+ */
+// local
+/** @param {XaiFpMap} fpm @param {bigint} base @param {unknown} disp @param {bigint} w @returns {boolean} */
+function xavFpmTcStackLoadP(fpm, base, disp, w) {
+  return al_bool((!((xavTcLoadTaint(xavFpmTcProv(fpm, base), disp, w) & 2n) === 0n)));
+}
+
+/** True when loading `[base+disp .. +w)` may read a TC pointer through a TC-derived base (xav-tc-load-taint bit 1). */
+// local
+/** @param {XaiFpMap} fpm @param {bigint} base @param {unknown} disp @param {bigint} w @returns {boolean} */
+function xavFpmTcPtrLoadP(fpm, base, disp, w) {
+  return al_bool((!((xavTcLoadTaint(xavFpmTcProv(fpm, base), disp, w) & 1n) === 0n)));
+}
+
+/**
+ * Apply the load taint of `[base+disp .. +w)` (xav-tc-load-taint) to destination `d` of `f0`: a stack address makes it
+ * a frame address of unknown offset, a TC pointer a TC pointer of unknown offset.
+ */
+// local
+/** @param {XaiFpMap} f0 @param {XaiFpMap} fpm @param {bigint} d @param {bigint} base @param {unknown} disp @param {bigint} w @returns {XaiFpMap} */
+function xavFpmLoadDst(f0, fpm, d, base, disp, w) {
+  const tm = xavTcLoadTaint(xavFpmTcProv(fpm, base), disp, w);
+  const f1 = (((tm & 2n) === 0n) ? f0 : mapPut(f0, d, sym("raw")));
+  if (((tm & 1n) === 0n)) {
+    return f1;
+  } else {
+    return mapPut(f1, al_wrap((d + 16n)), sym("raw"));
+  }
+}
+
+/**
+ * TC provenance of a `gs:[off]` load of `w` bytes: the TC base gs:[0] and the catch chain gs:[208] read exactly, nil for
+ * plain data (xav-tc-clean-p), and 'raw for every other read (partial or unaligned reads of gs:[0] / gs:[208] included).
+ */
+/** @param {bigint} w */
+function xavTcGsLoadProv(off, w) {
+  if ((!(numberp(off) && (off >= -1000000000n) && (off <= 1000000000n)))) {
+    return sym("raw");
+  } else if (((off === 0n) && (w === 8n))) {
+    return cons(sym("tcb"), 0n);
+  } else if (((off === 208n) && (w === 8n))) {
+    return cons(sym("ctop"), 0n);
+  } else if (al_truthy(xavTcCleanP(off, w))) {
+    return null;
+  } else {
+    return sym("raw");
+  }
+}
+
+/**
+ * True when a `gs:[off]` load of `w` bytes may read a stack address, so its destination becomes a frame address of
+ * unknown offset: every read but the exact TC base, the exact catch chain and plain data (xav-tc-clean-p).
+ */
+/** @param {bigint} w @returns {boolean} */
+function xavTcGsStackLoadP(off, w) {
+  if ((!(numberp(off) && (off >= -1000000000n) && (off <= 1000000000n)))) {
+    return true;
+  } else if (((w === 8n) && ((off === 0n) || (off === 208n)))) {
+    return null;
+  } else {
+    return al_bool((!(al_truthy(xavTcCleanP(off, w)))));
   }
 }
 
@@ -2215,13 +2561,25 @@ function xavFpmAddOff(baseEa, imm) {
 }
 
 /**
- * Advance the rbp/rsp-derived pointer-copy map across one non-call instruction: tracks `mov`, `lea`, `add`/`sub`,
- * bitwise ops on stack copies, `cmovcc`, and `lea-sib`, clearing any other written register from `fpm`.
+ * Advance the frame- and TC-provenance map across one non-call instruction, so no arithmetic launders a frame address
+ * or a thread-context pointer. Exact transfers: mov copies both provenances, lea and add/sub of an immediate move both
+ * offsets (`ctop + 32`, and `tcb + 8704` on a proven-empty chain, become the free 'cslot: xav-tc-canon-fpm), cmov
+ * joins, and lea-sib with a tracked base or index is 'raw. gs:[0] / gs:[208] loads start 'tcb / 'ctop, `[ctop+0]` is
+ * 'cprev, and a load that may read a stack address or a TC pointer (xav-tc-load-taint, xav-tc-gs-load-prov) gives a
+ * 'raw value of that kind; `lock cmpxchg` (74) keeps a tracked `rax` 'raw since a matching memory word leaves `rax`
+ * intact. Any other instruction that reads a tracked GPR as data (xor/sub/or/and/adc/sbb on either operand, imul,
+ * shifts, partial moves, conversions, ...) makes every GPR it writes 'raw of the same kind. Zeroing idioms define
+ * nothing, and neither do general loads whose base is untracked (docs/internals.md, Test-Coverage Gaps).
  */
-/** @param {readonly unknown[]} ins @param {bigint} rsp @param {boolean} framed @param {XaiFpMap} fpm @param {bigint} wmask @returns {XaiFpMap} */
-function xavStepFpm(ins, rsp, framed, fpm, wmask) {
+/** @param {readonly unknown[]} ins @param {bigint} rsp @param {boolean} framed @param {XaiFpMap} fpm @param {bigint} rmask @param {bigint} wmask @returns {XaiFpMap} */
+function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
   const op = head(ins);
   switch (op) {
+    case 9n:
+    case 59n:
+    {
+      return fpm;
+    }
     case 1n:
     {
       const d = nth(1n, ins);
@@ -2230,12 +2588,13 @@ function xavStepFpm(ins, rsp, framed, fpm, wmask) {
         return xavFpmDelMask(fpm, wmask);
       } else {
         const src = xavFpBaseEa(s, rsp, framed, fpm);
-        if ((!(src === null))) {
-          return mapPut(fpm, d, src);
-        } else if (fpm.has(d)) {
-          return mapDel(fpm, d);
+        const tp = xavFpmTcProv(fpm, s);
+        const f0 = xavFpmDelMask(fpm, xavBit(d));
+        const f1 = ((src === null) ? f0 : mapPut(f0, d, src));
+        if ((tp === null)) {
+          return f1;
         } else {
-          return fpm;
+          return mapPut(f1, al_wrap((d + 16n)), tp);
         }
       }
     }
@@ -2248,82 +2607,33 @@ function xavStepFpm(ins, rsp, framed, fpm, wmask) {
         return xavFpmDelMask(fpm, wmask);
       } else {
         const be = xavFpBaseEa(base, rsp, framed, fpm);
-        if ((!(be === null))) {
-          return mapPut(fpm, d, xavFpmAddOff(be, disp));
-        } else if (fpm.has(d)) {
-          return mapDel(fpm, d);
+        const tp = xavTcCanonFpm(fpm, xavTcProvAdd(xavFpmTcProv(fpm, base), disp));
+        const f0 = xavFpmDelMask(fpm, xavBit(d));
+        const f1 = ((be === null) ? f0 : mapPut(f0, d, xavFpmAddOff(be, disp)));
+        if ((tp === null)) {
+          return f1;
         } else {
-          return fpm;
+          return mapPut(f1, al_wrap((d + 16n)), tp);
         }
       }
     }
     case 11n:
-    {
-      const d = nth(1n, ins);
-      const imm = nth(2n, ins);
-      if (((!(d === 4n)) && (!(d === 5n)) && fpm.has(d))) {
-        return mapPut(fpm, d, xavFpmAddOff(fpm.get(d), imm));
-      } else {
-        return xavFpmDelMask(fpm, wmask);
-      }
-    }
     case 12n:
     {
       const d = nth(1n, ins);
       const imm = nth(2n, ins);
-      if (((!(d === 4n)) && (!(d === 5n)) && fpm.has(d))) {
-        const neg = (
-          (numberp(imm) && (imm >= -1000000000n) && (imm <= 1000000000n))
-            ? al_wrap((0n - imm))
-            : sym("raw")
-        );
-        return mapPut(fpm, d, xavFpmAddOff(fpm.get(d), neg));
-      } else {
-        return xavFpmDelMask(fpm, wmask);
-      }
-    }
-    case 23n:
-    {
-      const d = nth(1n, ins);
-      const s = nth(2n, ins);
+      const delta = ((op === 11n) ? imm : ((numberp(imm) && (imm >= -1000000000n) && (imm <= 1000000000n)) ? al_wrap((0n - imm)) : sym("raw")));
       if (((d === 4n) || (d === 5n))) {
         return xavFpmDelMask(fpm, wmask);
-      } else if ((fpm.has(d) || (!(xavFpBaseEa(s, rsp, framed, fpm) === null)))) {
-        return mapPut(fpm, d, sym("raw"));
       } else {
-        return fpm;
-      }
-    }
-    case 24n:
-    case 27n:
-    {
-      const d = nth(1n, ins);
-      const s = nth(2n, ins);
-      if (((d === 4n) || (d === 5n))) {
-        return xavFpmDelMask(fpm, wmask);
-      } else if ((d === s)) {
-        if (fpm.has(d)) {
-          return mapDel(fpm, d);
+        const tp = xavTcCanonFpm(fpm, xavTcProvAdd(xavFpmTcProv(fpm, d), delta));
+        const f0 = xavFpmDelMask(fpm, xavBit(d));
+        const f1 = (fpm.has(d) ? mapPut(f0, d, xavFpmAddOff(fpm.get(d), delta)) : f0);
+        if ((tp === null)) {
+          return f1;
         } else {
-          return fpm;
+          return mapPut(f1, al_wrap((d + 16n)), tp);
         }
-      } else if (fpm.has(d)) {
-        return mapPut(fpm, d, sym("raw"));
-      } else {
-        return fpm;
-      }
-    }
-    case 25n:
-    case 26n:
-    case 31n:
-    case 32n:
-    case 33n:
-    {
-      const d = nth(1n, ins);
-      if (((!(d === 4n)) && (!(d === 5n)) && fpm.has(d))) {
-        return mapPut(fpm, d, sym("raw"));
-      } else {
-        return xavFpmDelMask(fpm, wmask);
       }
     }
     case 76n:
@@ -2335,12 +2645,13 @@ function xavStepFpm(ins, rsp, framed, fpm, wmask) {
       } else {
         const da = (fpm.has(d) ? fpm.get(d) : null);
         const sa = xavFpBaseEa(s, rsp, framed, fpm);
-        if (((da === null) && (sa === null))) {
-          return fpm;
-        } else if (al_equal(da, sa)) {
-          return mapPut(fpm, d, da);
+        const tp = xavTcJoin(xavFpmTcProv(fpm, d), xavFpmTcProv(fpm, s));
+        const f0 = xavFpmDelMask(fpm, xavBit(d));
+        const f1 = (((da === null) && (sa === null)) ? f0 : (al_equal(da, sa) ? mapPut(f0, d, da) : mapPut(f0, d, sym("raw"))));
+        if ((tp === null)) {
+          return f1;
         } else {
-          return mapPut(fpm, d, sym("raw"));
+          return mapPut(f1, al_wrap((d + 16n)), tp);
         }
       }
     }
@@ -2349,31 +2660,220 @@ function xavStepFpm(ins, rsp, framed, fpm, wmask) {
       const d = nth(1n, ins);
       if (((d === 4n) || (d === 5n))) {
         return xavFpmDelMask(fpm, wmask);
-      } else if (((!(xavFpBaseEa(nth(2n, ins), rsp, framed, fpm) === null)) ||
-        (!(xavFpBaseEa(nth(3n, ins), rsp, framed, fpm) === null)))) {
-        return mapPut(fpm, d, sym("raw"));
       } else {
-        return xavFpmDelMask(fpm, wmask);
+        const f0 = xavFpmDelMask(fpm, xavBit(d));
+        const f1 = (
+          ((!(xavFpBaseEa(nth(2n, ins), rsp, framed, fpm) === null)) ||
+            (!(xavFpBaseEa(nth(3n, ins), rsp, framed, fpm) === null)))
+            ? mapPut(f0, d, sym("raw"))
+            : f0
+        );
+        if (((!(xavFpmTcProv(fpm, nth(2n, ins)) === null)) || (!(xavFpmTcProv(fpm, nth(3n, ins)) === null)))) {
+          return mapPut(f1, al_wrap((d + 16n)), sym("raw"));
+        } else {
+          return f1;
+        }
       }
+    }
+    case 70n:
+    {
+      const d = nth(1n, ins);
+      const off = nth(2n, ins);
+      const f0 = xavFpmDelMask(fpm, wmask);
+      if (((d === 4n) || (d === 5n))) {
+        return f0;
+      } else {
+        const f1 = (al_truthy(xavTcGsStackLoadP(off, 8n)) ? mapPut(f0, d, sym("raw")) : f0);
+        const tp = xavTcGsLoadProv(off, 8n);
+        if ((tp === null)) {
+          return f1;
+        } else {
+          return mapPut(f1, al_wrap((d + 16n)), tp);
+        }
+      }
+    }
+    case 2n:
+    {
+      const d = nth(1n, ins);
+      const base = nth(2n, ins);
+      const disp = nth(3n, ins);
+      const f0 = xavFpmDelMask(fpm, wmask);
+      if (((d === 4n) || (d === 5n))) {
+        return f0;
+      } else if ((al_eq(xavFpmTcKind(fpm, base), sym("ctop")) && al_equal(disp, 0n))) {
+        return mapPut(f0, al_wrap((d + 16n)), cons(sym("cprev"), 0n));
+      } else {
+        return xavFpmLoadDst(f0, fpm, d, base, disp, 8n);
+      }
+    }
+    case 38n:
+    case 135n:
+    case 143n:
+    {
+      const d = nth(1n, ins);
+      const w = (() => {
+        switch (op) {
+          case 38n:
+          {
+            return 1n;
+          }
+          case 143n:
+          {
+            return 2n;
+          }
+          default:
+          {
+            return 4n;
+          }
+        }
+      })();
+      const f0 = xavFpmDelMask(fpm, wmask);
+      if (((d === 4n) || (d === 5n))) {
+        return f0;
+      } else {
+        return xavFpmLoadDst(f0, fpm, d, nth(2n, ins), nth(3n, ins), w);
+      }
+    }
+    case 40n:
+    case 42n:
+    case 44n:
+    case 120n:
+    {
+      const d = nth(1n, ins);
+      const f0 = xavFpmDelMask(fpm, wmask);
+      if (((d === 4n) ||
+        (d === 5n) ||
+        ((xavFpmTcProv(fpm, nth(2n, ins)) === null) && (xavFpmTcProv(fpm, nth(3n, ins)) === null)))) {
+        return f0;
+      } else {
+        return mapPut(mapPut(f0, d, sym("raw")), al_wrap((d + 16n)), sym("raw"));
+      }
+    }
+    case 72n:
+    case 73n:
+    {
+      const d = nth(3n, ins);
+      const f0 = xavFpmDelMask(fpm, wmask);
+      if (((d === 4n) || (d === 5n))) {
+        return f0;
+      } else {
+        return xavFpmLoadDst(f0, fpm, d, nth(1n, ins), nth(2n, ins), 8n);
+      }
+    }
+    case 74n:
+    {
+      const f0 = xavFpmDelMask(fpm, wmask);
+      const tm = xavTcLoadTaint(xavFpmTcProv(fpm, nth(1n, ins)), nth(2n, ins), 8n);
+      const f1 = ((fpm.has(0n) || (!((tm & 2n) === 0n))) ? mapPut(f0, 0n, sym("raw")) : f0);
+      if ((fpm.has(16n) || (!((tm & 1n) === 0n)))) {
+        return mapPut(f1, 16n, sym("raw"));
+      } else {
+        return f1;
+      }
+    }
+    case 4n:
+    case 15n:
+    case 16n:
+    case 80n:
+    case 93n:
+    {
+      return xavFpmDelMask(fpm, wmask);
     }
     default:
     {
-      return xavFpmDelMask(fpm, wmask);
+      if ((wmask === 0n)) {
+        return fpm;
+      } else {
+        const zeroP = (
+          (al_bool((op === 24n)) || (al_bool((op === 27n)) || al_bool((op === 163n)))) &&
+          al_equal(nth(1n, ins), nth(2n, ins))
+        );
+        const f0 = (
+          ((!al_truthy(zeroP)) && (!((rmask & xavFpMask(fpm)) === 0n)))
+            ? xavFpmTaintMask(fpm, wmask, 0n)
+            : xavFpmDelMask(fpm, wmask)
+        );
+        if (((!al_truthy(zeroP)) && al_truthy(xavTcAnyP(fpm, rmask, 0n)))) {
+          return xavFpmTcTaintMask(f0, wmask, 0n);
+        } else {
+          return f0;
+        }
+      }
     }
   }
 }
 
-/** Join two rbp/rsp-derived pointer maps at a CFG merge: identical offsets survive, any disagreement widens to `'raw`. */
+/**
+ * Advance `fpm` across `ins` (xav-step-fpm-core), first forgetting what the catch chain held (xav-fpm-catch-changed)
+ * at an instruction that may change gs:[208]: a call, a syscall or a gs: store overlapping it.
+ */
+/** @param {readonly unknown[]} ins @param {bigint} rsp @param {boolean} framed @param {XaiFpMap} fpm @param {bigint} rmask @param {bigint} wmask @returns {XaiFpMap} */
+function xavStepFpm(ins, rsp, framed, fpm, rmask, wmask) {
+  const op = head(ins);
+  return xavStepFpmCore(ins, rsp, framed, (
+    ((op === 9n) ||
+      (op === 59n) ||
+      (op === 53n) ||
+      (((op === 71n) || (op === 150n)) &&
+        al_truthy((() => {
+          const off = nth(1n, ins);
+          return (al_bool((!numberp(off))) || (al_bool((off < 216n)) && al_bool((off > 200n))));
+        })())))
+      ? xavFpmCatchChanged(fpm)
+      : fpm
+  ), rmask, wmask);
+}
+
+/**
+ * State `fpm` after gs:[208] may have changed: the proven-empty catch chain marker (key 32) is dropped and a register
+ * still holding a pointer relative to the old chain top ('ctop, 'cslot or 'cprev, any offset) becomes a TC pointer of
+ * unknown offset, so no stale record pointer proves the chain empty, fills a record or becomes gs:[208] again.
+ */
+/** @param {XaiFpMap} fpm @returns {XaiFpMap} */
+function xavFpmCatchChanged(fpm) {
+  if ((al_len(fpm) === 0n)) {
+    return fpm;
+  } else {
+    return xavFpmCatchChangedLoop(xavFpmDropCatchFacts(fpm), 0n);
+  }
+}
+
+/** Turn the catch-record provenance ('ctop, 'cslot, 'cprev) of every register from `r` up to 15 into 'raw. */
+/** @param {XaiFpMap} fpm @param {bigint} r @returns {XaiFpMap} */
+function xavFpmCatchChangedLoop(fpm, r) {
+  if ((r >= 16n)) {
+    return fpm;
+  } else {
+    const p = al_map_get_or(fpm, al_wrap((r + 16n)), null);
+    return xavFpmCatchChangedLoop((
+      (pairp(p) && (!(al_eq(head(p), sym("tcb")))))
+        ? mapPut(fpm, al_wrap((r + 16n)), sym("raw"))
+        : fpm
+    ), al_wrap((r + 1n)));
+  }
+}
+
+/**
+ * Join two rbp/rsp- and TC-derived pointer maps at a CFG merge: identical values survive, and any disagreement, a key
+ * present on one side only included, widens to `'raw` (a frame address or TC pointer of unknown offset, fail closed);
+ * the catch-chain facts (keys 32..34, xav-fpm-drop-catch-facts) survive only when both sides carry the same one, and
+ * the local-code-label and exact-label-address masks (keys 36, 37) are unioned, a register marked on either side.
+ */
 /** @param {XaiIntList} ks @param {XaiFpMap} a @param {XaiFpMap} b @param {XaiFpMap} acc @returns {XaiFpMap} */
 function xavFpmMergeKeys(ks, a, b, acc) {
   if ((ks === null)) {
     return acc;
   } else {
     const k = head(ks);
-    const inA = al_bool(a.has(k));
-    const inB = al_bool(b.has(k));
-    const v = ((al_truthy(inA) && al_truthy(inB) && al_equal(a.get(k), b.get(k))) ? a.get(k) : sym("raw"));
-    return xavFpmMergeKeys(tail(ks), a, b, mapPut(acc, k, v));
+    const same = (al_bool(a.has(k)) && (al_bool(b.has(k)) && al_equal(a.get(k), b.get(k))));
+    return xavFpmMergeKeys(tail(ks), a, b, (((k === 36n) || (k === 37n)) ? (() => {
+      const m = (al_map_get_or(a, k, 0n) | al_map_get_or(b, k, 0n));
+      if ((m === 0n)) {
+        return acc;
+      } else {
+        return mapPut(acc, k, m);
+      }
+    })() : (al_truthy(same) ? mapPut(acc, k, a.get(k)) : ((k >= 32n) ? acc : mapPut(acc, k, sym("raw"))))));
   }
 }
 
@@ -2613,10 +3113,13 @@ function xavInstRwMasks(ins) {
     }
     case 56n:
     case 69n:
+    {
+      return [xavBit(nth(2n, ins)), xavBit(nth(1n, ins)), 0n, 0n];
+    }
     case 78n:
     case 139n:
     {
-      return [xavBit(nth(2n, ins)), xavBit(nth(1n, ins)), 0n, 0n];
+      return [(xavBit(nth(1n, ins)) | xavBit(nth(2n, ins))), xavBit(nth(1n, ins)), 0n, 0n];
     }
     case 57n:
     case 58n:
@@ -3126,52 +3629,37 @@ function xavMemAccessInfo(ins) {
 }
 
 /**
- * Static .rodata object labels that may be tagged immediately after (15 dst lbl) via (11 dst tag).
- * Excludes all defined .text code labels (code-lbls) and xfn_* / xfn:* prefixes so raw code pointers cannot be laundered!
+ * Static .rodata object labels that may be tagged immediately after (15 dst lbl) via (11 dst tag), each only by its
+ * own tag and classified by its exact namespace (xav-amir-user-ns-p, never a namespace spelled inside a user function
+ * name such as `xclo:foo_xstr_1`). Excludes all defined .text code labels (code-lbls), function entries and the
+ * runtime code routines named like static closures (rt_clo_name, rt_clo_name_in_table) so raw code pointers cannot be
+ * laundered!
  */
 /** @param {bigint} tag @param {XaiStrSet} codeLbls @returns {boolean} */
 function xavStaticDataTagP(lbl, tag, codeLbls) {
   if (((!stringp(lbl)) ||
     ((!(codeLbls === null)) && codeLbls.has(xavLblKey(lbl))) ||
-    al_truthy(xavStrStartsWithP(lbl, "xfn_")) ||
-    al_truthy(xavStrStartsWithP(lbl, "xfn:")) ||
-    al_truthy(xavStrContainsP(lbl, "_xfn_")) ||
-    al_truthy(xavStrContainsP(lbl, "_xfn:")))) {
+    al_truthy(xavAmirUserNsP(lbl, "xfn_")) ||
+    al_truthy(xavAmirUserNsP(lbl, "xfn:")) ||
+    al_equal(lbl, "rt_clo_name") ||
+    al_equal(lbl, "rt_clo_name_in_table"))) {
     return null;
   } else {
     switch (tag) {
       case 2n:
       {
-        return al_or(
-          xavStrStartsWithP(lbl, "xstr_"),
-          () => al_or(
-            xavStrStartsWithP(lbl, "xbx_db_"),
-            () => al_or(xavStrContainsP(lbl, "_xstr_"), () => xavStrContainsP(lbl, "_xbx_db_"))
-          )
-        );
+        return al_or(xavAmirUserNsP(lbl, "xstr_"), () => xavAmirUserNsP(lbl, "xbx_db_"));
       }
       case 4n:
       {
         return al_or(
-          xavStrStartsWithP(lbl, "xclo_"),
-          () => al_or(
-            xavStrStartsWithP(lbl, "xclo:"),
-            () => al_or(
-              xavStrStartsWithP(lbl, "rt_clo_"),
-              () => al_or(xavStrContainsP(lbl, "_xclo_"), () => xavStrContainsP(lbl, "_xclo:"))
-            )
-          )
+          xavAmirUserNsP(lbl, "xclo_"),
+          () => al_or(xavAmirUserNsP(lbl, "xclo:"), () => xavStrStartsWithP(lbl, "rt_clo_"))
         );
       }
       case 5n:
       {
-        return al_or(
-          xavStrStartsWithP(lbl, "xbx_df64_"),
-          () => al_or(
-            xavStrStartsWithP(lbl, "xbx_dtv_"),
-            () => al_or(xavStrContainsP(lbl, "_xbx_df64_"), () => xavStrContainsP(lbl, "_xbx_dtv_"))
-          )
-        );
+        return al_or(xavAmirUserNsP(lbl, "xbx_df64_"), () => xavAmirUserNsP(lbl, "xbx_dtv_"));
       }
       default:
       {
@@ -3181,7 +3669,10 @@ function xavStaticDataTagP(lbl, tag, codeLbls) {
   }
 }
 
-/** Known non-fixnum mov-rrip data labels (symbols, empty string, bigints, quoted constants; not xg_* globals) */
+/**
+ * Known non-fixnum mov-rrip data labels (symbols, empty string, bigints, quoted constants; not xg_* globals), by exact
+ * namespace (xav-amir-user-ns-p), so neither `xfn:foo_xsym_1` nor `alien_foo_xq_1` (code) counts as a value slot.
+ */
 function xavRripNonfxLblP(lbl) {
   return (
     stringp(lbl)
@@ -3192,17 +3683,8 @@ function xavRripNonfxLblP(lbl) {
             al_equal(lbl, "rt_val_empty_str")
               ? true
               : al_or(
-                xavStrStartsWithP(lbl, "xsym_"),
-                () => al_or(
-                  xavStrStartsWithP(lbl, "xbig_"),
-                  () => al_or(
-                    xavStrStartsWithP(lbl, "xq_"),
-                    () => al_or(
-                      xavStrContainsP(lbl, "_xsym_"),
-                      () => al_or(xavStrContainsP(lbl, "_xbig_"), () => xavStrContainsP(lbl, "_xq_"))
-                    )
-                  )
-                )
+                xavAmirUserNsP(lbl, "xsym_"),
+                () => al_or(xavAmirUserNsP(lbl, "xbig_"), () => xavAmirUserNsP(lbl, "xq_"))
               )
           )
       )
@@ -3472,8 +3954,10 @@ function xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, 
       const be = xavFpBaseEa(base, rsp, framed, fpm);
       const fp = (al_truthy(framed) ? numberp(be) : null);
       const roff = (al_truthy(fp) ? al_wrap((al_wrap((be + off)) + 8n)) : 0n);
-      const dk = (al_eq(be, sym("raw")) ? 2n : (al_truthy(fp) ? xavFrameLoadKind(roff, -40n, rslots, xavIsGcSlotP(framed, nslots, roff)) : (numberp(be) ? 2n : 3n)));
-      const dnfx = (al_truthy(fp) ? (al_bool(((roff & 7n) === 0n)) && al_eq(rslots.get(roff), sym("nfx"))) : null);
+      const lk = (al_eq(be, sym("raw")) ? 2n : (al_truthy(fp) ? xavFrameLoadKind(roff, -40n, rslots, xavIsGcSlotP(framed, nslots, roff)) : (numberp(be) ? 2n : 3n)));
+      const dk = ((op === 74n) ? xavVkJoin1(lk, xavVkGet(vk, 0n)) : lk);
+      const ln = (al_truthy(fp) ? (al_bool(((roff & 7n) === 0n)) && al_eq(rslots.get(roff), sym("nfx"))) : null);
+      const dnfx = ((op === 74n) ? (al_truthy(ln) ? ln : xavNfxP(nfx, 0n)) : ln);
       const nrslots = (al_truthy(fp) ? xavTaintStoreRange(roff, al_wrap((roff + 8n)), rslots) : rslots);
       return [xavVkSet(vk, d, dk), nrslots, xavNfxPut(nfx, d, dnfx)];
     }
@@ -5527,15 +6011,16 @@ function xavWriteR3Reg(td) {
 
 /**
  * Write the tail-call regression source into `td` and return its path: adjacent mutually recursive typed functions,
- * an AIR tail call that the x64 backend folds into a conditional tail jcc to another function's entry, and MV values
- * returned through rt_b_funcall inside with-arena (re-tagged only by the gs:[224]/gs:[216] cmovle clamp).
+ * an AIR tail call that the x64 backend folds into a conditional tail jcc to another function's entry, MV values
+ * returned through rt_b_funcall inside with-arena (re-tagged only by the gs:[224]/gs:[216] cmovle clamp), and a
+ * first-class `xa-try` builtin closure reference (`h.clo.new (sym xa-try)`).
  */
 /** @param {string} td @caps !fs @returns {string} */
 function xavWriteTailfallReg(td) {
   const lp = (td + "/reg_tailfall.aln");
   const _w = writeFile(
     lp,
-    ("(def tf-even ((n i64)) -> i64 (if (fx= n 0) 1 (tf-odd (fx- n 1))))\n" + "(def tf-odd ((n i64)) -> i64 (if (fx= n 0) 0 (tf-even (fx- n 1))))\n" + "(def tf-ping ((n i64)) -> i64 (if (= n 0) 0 (tf-pong (- n 1))))\n" + "(def tf-pong ((n i64)) -> i64 (tf-ping n))\n" + "(def tf-arena (x) (with-arena (funcall (lambda (y) (values (list y) (list y y))) x)))\n" + "(def main () (list (tf-even 10) (tf-odd 7) (tf-ping 5) (mv-let (a b) (tf-arena 3) (list a b))))\n")
+    ("(def tf-even ((n i64)) -> i64 (if (fx= n 0) 1 (tf-odd (fx- n 1))))\n" + "(def tf-odd ((n i64)) -> i64 (if (fx= n 0) 0 (tf-even (fx- n 1))))\n" + "(def tf-ping ((n i64)) -> i64 (if (= n 0) 0 (tf-pong (- n 1))))\n" + "(def tf-pong ((n i64)) -> i64 (tf-ping n))\n" + "(def tf-arena (x) (with-arena (funcall (lambda (y) (values (list y) (list y y))) x)))\n" + "(def tf-try-clo () (!try !dyn) (let ((f xa-try)) (funcall f (lambda () 42))))\n" + "(def main () (!try !dyn) (list (tf-even 10) (tf-odd 7) (tf-ping 5) (mv-let (a b) (tf-arena 3) (list a b)) (tf-try-clo)))\n")
   );
   return lp;
 }
@@ -6528,42 +7013,45 @@ function xavAirOpAlwaysSpP(op) {
       (
         al_equal(op, "tailcall.clo") ||
         (
-          al_equal(op, "l.alloc") ||
+          al_equal(op, "call.ext") ||
           (
-            al_equal(op, "l.alloc.fill") ||
+            al_equal(op, "l.alloc") ||
             (
-              al_equal(op, "h.cons") ||
+              al_equal(op, "l.alloc.fill") ||
               (
-                al_equal(op, "h.clo.new") ||
+                al_equal(op, "h.cons") ||
                 (
-                  al_equal(op, "h.add") ||
+                  al_equal(op, "h.clo.new") ||
                   (
-                    al_equal(op, "h.sub") ||
+                    al_equal(op, "h.add") ||
                     (
-                      al_equal(op, "h.mul") ||
+                      al_equal(op, "h.sub") ||
                       (
-                        al_equal(op, "h.div") ||
+                        al_equal(op, "h.mul") ||
                         (
-                          al_equal(op, "h.mod") ||
+                          al_equal(op, "h.div") ||
                           (
-                            al_equal(op, "h.f64.box") ||
+                            al_equal(op, "h.mod") ||
                             (
-                              al_equal(op, "h.map.put") ||
+                              al_equal(op, "h.f64.box") ||
                               (
-                                al_equal(op, "h.map.put.reuse") ||
+                                al_equal(op, "h.map.put") ||
                                 (
-                                  al_equal(op, "h.rev.reuse") ||
+                                  al_equal(op, "h.map.put.reuse") ||
                                   (
-                                    al_equal(op, "h.str.cat") ||
+                                    al_equal(op, "h.rev.reuse") ||
                                     (
-                                      al_equal(op, "h.struct.new") ||
+                                      al_equal(op, "h.str.cat") ||
                                       (
-                                        al_equal(op, "h.vec.new") ||
+                                        al_equal(op, "h.struct.new") ||
                                         (
-                                          al_equal(op, "h.vec.set") ||
+                                          al_equal(op, "h.vec.new") ||
                                           (
-                                            al_equal(op, "h.vec.set.reuse") ||
-                                            (al_equal(op, "h.arena.exit") || al_equal(op, "h.catch.exit"))
+                                            al_equal(op, "h.vec.set") ||
+                                            (
+                                              al_equal(op, "h.vec.set.reuse") ||
+                                              (al_equal(op, "h.arena.exit") || al_equal(op, "h.catch.exit"))
+                                            )
                                           )
                                         )
                                       )
@@ -6587,7 +7075,10 @@ function xavAirOpAlwaysSpP(op) {
   );
 }
 
-/** Classify safepointing AIR instructions (matches src/xa_air.aln xa-air-v-is-safepoint-p). */
+/**
+ * Classify safepointing AIR instructions (matches src/xa_air.aln xa-air-v-is-safepoint-p for the unprivileged modules
+ * alien-ir-verify accepts: a `nogc` attribute is honored only in privileged modules, so every call.rt is a safepoint).
+ */
 /** @param {readonly unknown[]} ins @param {XaiStrSet} fnEffMap @returns {boolean} */
 function xavAirInstIsSafepointP(ins, fnEffMap) {
   const op = nth(1n, ins);
@@ -6605,13 +7096,13 @@ function xavAirInstIsSafepointP(ins, fnEffMap) {
     } else {
       return true;
     }
-  } else if ((al_equal(op, "call.clo") || al_equal(op, "h.mv.call") || al_equal(op, "call.ext"))) {
+  } else if ((al_equal(op, "call.clo") ||
+    al_equal(op, "h.mv.call") ||
+    al_equal(op, "call.rt") ||
+    al_equal(op, "call.ext"))) {
     return true;
   } else if (al_equal(op, "call.ext.raw")) {
     return null;
-  } else if (al_equal(op, "call.rt")) {
-    return al_bool((!(al_truthy(xavAirClausesHasAttrP(cls, "nogc")) &&
-      (!(al_truthy(xavAirClausesHasAttrP(cls, "safepoint")))))));
   } else {
     return xavAirOpAlwaysSpP(op);
   }
@@ -6794,7 +7285,10 @@ function xavAirP1PropSuccs(sids, outSt, isHandlerP, inM, wl) {
   }
 }
 
-/** Determine whether an AIR terminator (`tailcall*`) can trigger GC using transitive callee effects and explicit `nogc`/`safepoint` attributes. */
+/**
+ * Determine whether an AIR terminator (`tailcall*`) can trigger GC using transitive callee effects and explicit
+ * `safepoint` attributes; as for call.rt, a `nogc` tailcall.rt still safepoints in an unprivileged module.
+ */
 /** @param {readonly unknown[]} term @param {XaiStrSet} fnEffMap @returns {boolean} */
 function xavAirTermIsSafepointP(term, fnEffMap) {
   const op = nth(1n, term);
@@ -6812,24 +7306,23 @@ function xavAirTermIsSafepointP(term, fnEffMap) {
     } else {
       return true;
     }
-  } else if (al_equal(op, "tailcall.clo")) {
+  } else if ((al_equal(op, "tailcall.clo") || al_equal(op, "tailcall.rt"))) {
     return true;
-  } else if (al_equal(op, "tailcall.rt")) {
-    return al_bool((!(al_truthy(xavAirClausesHasAttrP(cls, "nogc")) &&
-      (!(al_truthy(xavAirClausesHasAttrP(cls, "safepoint")))))));
   } else {
     return null;
   }
 }
 
 /**
- * Worklist step budget for the Rule P1 dataflow of an `nblks`-block function. The union lattice is monotone, so the
- * budget only guards against runaway input; it grows with the function (a 1047-block recv-match-heavy `xa-cli-main`
- * converges in about 25k block visits) instead of a flat 20000 that falsely rejected valid large functions.
+ * Worklist step budget for the Rule P1 dataflow of an `nblks`-block function holding `nptr` ptr-typed values. The
+ * union lattice is monotone (a block's in-state grows at most 3 x `nptr` times), so the budget only guards against
+ * runaway input: per block, the larger of 64 visits (a 1047-block recv-match-heavy `xa-cli-main` converges in about
+ * 25k) and 2 + 3 x `nptr`, instead of a flat 20000 that falsely rejected valid large functions.
  */
-/** @param {bigint} nblks @returns {bigint} */
-function xavAirP1StepBound(nblks) {
-  return al_wrap((20000n + al_wrap((64n * nblks))));
+/** @param {bigint} nblks @param {bigint} nptr @returns {bigint} */
+function xavAirP1StepBound(nblks, nptr) {
+  const per = al_wrap((2n + al_wrap((3n * nptr))));
+  return al_wrap((20000n + al_wrap((nblks * ((per > 64n) ? per : 64n)))));
 }
 
 /** Worklist dataflow driver verifying Rule P1 and Alloc-Init-Tag across all reachable blocks, terminators, and handler edges of an AIR function. */
@@ -6891,9 +7384,2494 @@ function xavAirIndexBlksM(blks, m) {
   }
 }
 
-/** Verify a single parsed AIR (func ...) form */
-/** @param {XaiStrSet} fnEffMap */
-function xavAirVerifyFnForm(fform, fnEffMap) {
+/**
+ * Count the SSA values declared `ptr`. The P1 merge only unions the live, poisoned and untagged sets (all ptr
+ * names), so each block's in-state grows at most 3x this many times: the worklist budget scales with it.
+ */
+/** @param {XaiStrList} ks @param {XaiStrStrMap} valTy @param {bigint} acc @returns {bigint} */
+function xavAirCountPtrVals(ks, valTy, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    return xavAirCountPtrVals(tail(ks), valTy, (al_equal(al_map_get_or(valTy, head(ks), null), "ptr") ? al_wrap((acc + 1n)) : acc));
+  }
+}
+
+/**
+ * AIR op table mirrored from xa-air-op-info (src/xa_air.aln): (name min-args max-args privileged-p); max -1 = unbounded.
+ * One deliberate difference: the C calls call.ext and call.ext.raw (privileged in the compiler, whose FFI lowering
+ * marks its module privileged) are admitted with the C callee trusted, typed by xav-air-ext-call-typing-err.
+ */
+/** @returns {readonly unknown[]} */
+function xavAirOpRows() {
+  return [
+    ["h.fx.add", 2n, 2n, null],
+    ["h.fx.sub", 2n, 2n, null],
+    ["h.fx.mul", 2n, 2n, null],
+    ["h.fx.div", 2n, 2n, null],
+    ["h.fx.mod", 2n, 2n, null],
+    ["h.fx.and", 2n, 2n, null],
+    ["h.fx.or", 2n, 2n, null],
+    ["h.fx.xor", 2n, 2n, null],
+    ["h.fx.shl", 2n, 2n, null],
+    ["h.fx.shr", 2n, 2n, null],
+    ["h.fx.eq", 2n, 2n, null],
+    ["h.fx.lt", 2n, 2n, null],
+    ["h.fx.le", 2n, 2n, null],
+    ["h.fx.gt", 2n, 2n, null],
+    ["h.fx.ge", 2n, 2n, null],
+    ["h.const", 1n, 1n, null],
+    ["h.check", 2n, 2n, null],
+    ["h.cons", 2n, 2n, null],
+    ["h.car", 1n, 1n, null],
+    ["h.cdr", 1n, 1n, null],
+    ["h.clo.new", 1n, -1n, null],
+    ["h.catch.enter", 1n, 1n, null],
+    ["h.catch.exit", 0n, -1n, null],
+    ["h.catch-ret", 0n, -1n, null],
+    ["h.case", 2n, -1n, null],
+    ["h.add", 2n, 2n, null],
+    ["h.arena.enter", 0n, 0n, null],
+    ["h.arena.exit", 1n, -1n, null],
+    ["h.div", 2n, 2n, null],
+    ["h.eq", 2n, 2n, null],
+    ["h.equal", 2n, 2n, null],
+    ["h.f64.box", 1n, 1n, null],
+    ["h.f64.unbox", 1n, 1n, null],
+    ["h.fuel", 0n, 1n, null],
+    ["h.ge", 2n, 2n, null],
+    ["h.gt", 2n, 2n, null],
+    ["h.is", 2n, 2n, null],
+    ["h.le", 2n, 2n, null],
+    ["h.lt", 2n, 2n, null],
+    ["h.mul", 2n, 2n, null],
+    ["h.mod", 2n, 2n, null],
+    ["h.map.get", 2n, 2n, null],
+    ["h.map.put", 3n, 3n, null],
+    ["h.map.put.reuse", 3n, 3n, null],
+    ["h.mv.call", 1n, -1n, null],
+    ["h.null?", 1n, 1n, null],
+    ["h.num.eq", 2n, 2n, null],
+    ["h.ne", 2n, 2n, null],
+    ["h.refine", 2n, 2n, null],
+    ["h.rev.reuse", 1n, 2n, null],
+    ["h.sub", 2n, 2n, null],
+    ["h.str.len", 1n, 1n, null],
+    ["h.str.byte", 2n, 2n, null],
+    ["h.str.cat", 2n, -1n, null],
+    ["h.struct.new", 1n, -1n, null],
+    ["h.struct.get", 2n, 3n, null],
+    ["h.vec.new", 0n, -1n, null],
+    ["h.vec.ref", 2n, 2n, null],
+    ["h.vec.len", 1n, 1n, null],
+    ["h.vec.set", 3n, 3n, null],
+    ["h.vec.set.reuse", 3n, 3n, null],
+    ["l.add", 2n, 2n, null],
+    ["l.add.ovf", 2n, 2n, null],
+    ["l.add.c", 2n, 2n, null],
+    ["l.and", 2n, 2n, null],
+    ["l.alloc", 2n, 2n, null],
+    ["l.alloc.fill", 3n, 3n, null],
+    ["l.addr", 1n, 1n, null],
+    ["l.alloca", 1n, 1n, true],
+    ["l.bitcast", 1n, 2n, null],
+    ["l.bswap", 1n, 1n, null],
+    ["l.cas", 5n, 5n, null],
+    ["l.clz", 1n, 1n, null],
+    ["l.ctz", 1n, 1n, null],
+    ["l.cycles", 0n, 0n, null],
+    ["l.clo.self", 0n, 0n, null],
+    ["l.cpu.has", 1n, 1n, null],
+    ["l.cvt.i64.f64", 1n, 1n, null],
+    ["l.cvt.f64.i64", 1n, 1n, null],
+    ["l.cvt.f32.f64", 1n, 1n, null],
+    ["l.cvt.f64.f32", 1n, 1n, null],
+    ["l.eq", 2n, 2n, null],
+    ["l.fadd", 2n, 2n, null],
+    ["l.fsub", 2n, 2n, null],
+    ["l.fmul", 2n, 2n, null],
+    ["l.fdiv", 2n, 2n, null],
+    ["l.fsqrt", 1n, 1n, null],
+    ["l.fma", 3n, 3n, null],
+    ["l.fcmp", 2n, 3n, null],
+    ["l.fence", 0n, 1n, null],
+    ["l.fp.get", 0n, 0n, true],
+    ["l.fix.word", 1n, 1n, null],
+    ["l.ge", 2n, 2n, null],
+    ["l.gt", 2n, 2n, null],
+    ["l.hp.get", 0n, 0n, true],
+    ["l.hp.set", 1n, 1n, true],
+    ["l.hl.get", 0n, 0n, true],
+    ["l.hl.set", 1n, 1n, true],
+    ["l.i64.to.ptr", 1n, 1n, true],
+    ["l.icache.flush", 2n, 2n, true],
+    ["l.le", 2n, 2n, null],
+    ["l.lt", 2n, 2n, null],
+    ["l.load", 3n, 3n, null],
+    ["l.load.imm", 3n, 3n, null],
+    ["l.load.vol", 3n, 3n, null],
+    ["l.loadx", 4n, 5n, null],
+    ["l.load.acq", 3n, 3n, null],
+    ["l.load.sc", 3n, 3n, null],
+    ["l.memcpy", 3n, 3n, null],
+    ["l.memset", 3n, 3n, null],
+    ["l.mul", 2n, 2n, null],
+    ["l.mul.ovf", 2n, 2n, null],
+    ["l.mulh", 2n, 2n, null],
+    ["l.ne", 2n, 2n, null],
+    ["l.neg", 1n, 1n, null],
+    ["l.not", 1n, 1n, null],
+    ["l.or", 2n, 2n, null],
+    ["l.popcnt", 1n, 1n, null],
+    ["l.ptr.to.i64", 1n, 1n, true],
+    ["l.ptr.add", 2n, 2n, true],
+    ["l.rotr32", 2n, 2n, null],
+    ["l.sar", 2n, 2n, null],
+    ["l.sdiv", 2n, 2n, null],
+    ["l.select", 3n, 3n, null],
+    ["l.sext", 1n, 2n, null],
+    ["l.shl", 2n, 2n, null],
+    ["l.shr", 2n, 2n, null],
+    ["l.spin-hint", 0n, 0n, null],
+    ["l.srem", 2n, 2n, null],
+    ["l.store", 4n, 4n, null],
+    ["l.storex", 5n, 6n, null],
+    ["l.store.wb", 3n, 4n, null],
+    ["l.store.rel", 4n, 4n, null],
+    ["l.store.sc", 4n, 4n, null],
+    ["l.sub", 2n, 2n, null],
+    ["l.sub.ovf", 2n, 2n, null],
+    ["l.sub.c", 2n, 2n, null],
+    ["l.sym.addr", 1n, 1n, true],
+    ["l.sys", 1n, 7n, null],
+    ["l.tag", 2n, 2n, null],
+    ["l.tc.load", 1n, 3n, null],
+    ["l.tc.store", 2n, 4n, null],
+    ["l.trunc", 1n, 2n, null],
+    ["l.udiv", 2n, 2n, null],
+    ["l.uge", 2n, 2n, null],
+    ["l.ugt", 2n, 2n, null],
+    ["l.ule", 2n, 2n, null],
+    ["l.ult", 2n, 2n, null],
+    ["l.umulh", 2n, 2n, null],
+    ["l.urem", 2n, 2n, null],
+    ["l.val.bits", 1n, 1n, null],
+    ["l.val.from.i64", 1n, 1n, true],
+    ["l.xadd", 4n, 4n, null],
+    ["l.xchg", 4n, 4n, null],
+    ["l.xor", 2n, 2n, null],
+    ["l.zext", 1n, 2n, null],
+    ["v.load", 3n, 3n, null],
+    ["v.store", 4n, 4n, null],
+    ["v.add", 2n, 2n, null],
+    ["v.mul", 2n, 2n, null],
+    ["v.or", 2n, 2n, null],
+    ["v.fma", 3n, 3n, null],
+    ["v.broadcast", 1n, 2n, null],
+    ["v.cmpeq", 2n, 2n, null],
+    ["v.movemask", 1n, 2n, null],
+    ["v.reduce", 1n, 3n, null],
+    ["v.widen", 1n, 2n, null],
+    ["v.extract", 3n, 3n, null],
+    ["v.zeroupper", 0n, 0n, null],
+    ["call", 1n, -1n, null],
+    ["call.u", 1n, -1n, null],
+    ["call.clo", 1n, -1n, null],
+    ["call.rt", 1n, -1n, null],
+    ["call.ext", 2n, -1n, null],
+    ["call.ext.raw", 2n, -1n, null],
+    ["jump", 1n, -1n, null],
+    ["br", 3n, 3n, null],
+    ["switch", 2n, -1n, null],
+    ["ret", 0n, -1n, null],
+    ["tailcall", 1n, -1n, null],
+    ["tailcall.u", 1n, -1n, null],
+    ["tailcall.clo", 1n, -1n, null],
+    ["tailcall.rt", 1n, -1n, null],
+    ["trap", 1n, -1n, null],
+    ["unreachable", 0n, 0n, null]
+  ];
+}
+
+/** Build the op-name -> (vec min-args max-args privileged-p) lookup map used by the type-discipline pass. */
+/** @param {readonly unknown[]} rows @param {ReadonlyMap<string, readonly unknown[]>} m @returns {ReadonlyMap<string, readonly unknown[]>} */
+function xavAirBuildOpMap(rows, m) {
+  if ((rows === null)) {
+    return m;
+  } else {
+    const r = head(rows);
+    return xavAirBuildOpMap(tail(rows), mapPut(m, head(r), [nth(1n, r), nth(2n, r), nth(3n, r)]));
+  }
+}
+
+/**
+ * TC slot table mirrored from xa-air-tc-slot-info, xa-air-tc-slot-qwords and xa-air-tc-slot-public-p
+ * (src/xa_air.aln): (name gc-scanned-p qwords public-p).
+ */
+/** @returns {readonly unknown[]} */
+function xavAirTcSlotRows() {
+  return [
+    ["arena-base", null, 1n, null],
+    ["arena-depth", null, 1n, null],
+    ["arena-stack", null, 256n, null],
+    ["base", null, 1n, null],
+    ["caps-mask", null, 1n, null],
+    ["catch-records", null, 6836n, null],
+    ["catch-top", null, 1n, null],
+    ["efw", null, 8n, null],
+    ["equal-depth", null, 1n, null],
+    ["errbuf", null, 128n, null],
+    ["extra-argc", null, 1n, true],
+    ["extra-args", true, 1024n, true],
+    ["ffi-cleanup-top", null, 1n, null],
+    ["ffi-depth", null, 1n, null],
+    ["ffi-host-gs", null, 1n, null],
+    ["ffi-last-err", null, 1n, null],
+    ["ffi-saved-fp", null, 1n, null],
+    ["ffi-saved-hl", null, 1n, null],
+    ["ffi-saved-hp", null, 1n, null],
+    ["ffi-tramp-prev", null, 1n, null],
+    ["fmt-depth", null, 1n, null],
+    ["gc-bytes-alloc", null, 1n, null],
+    ["gc-bytes-live", null, 1n, null],
+    ["gc-major-cnt", null, 1n, null],
+    ["gc-minor-cnt", null, 1n, null],
+    ["is-major", null, 1n, null],
+    ["jit-chain", true, 1n, null],
+    ["jit-roots", true, 2n, null],
+    ["mv-count", null, 1n, true],
+    ["mv-marker", null, 1n, true],
+    ["mv-roots", true, 4n, true],
+    ["non-main", null, 1n, null],
+    ["nursery-end", null, 1n, null],
+    ["nursery-size", null, 1n, null],
+    ["nursery-start", null, 1n, null],
+    ["old-alt-end", null, 1n, null],
+    ["old-alt-start", null, 1n, null],
+    ["old-bump", null, 1n, null],
+    ["old-end", null, 1n, null],
+    ["old-start", null, 1n, null],
+    ["remset-buf", null, 1n, null],
+    ["remset-cap", null, 1n, null],
+    ["remset-count", null, 1n, null],
+    ["root-stash", true, 1n, null],
+    ["sandbox", null, 10n, null],
+    ["sb-stack-limit", null, 1n, null],
+    ["semi-size", null, 1n, null],
+    ["stack-limit", null, 1n, null],
+    ["thread-kind", null, 1n, null],
+    ["weak-sym-dirty", null, 1n, null],
+    ["weak-sym-head", null, 1n, null]
+  ];
+}
+
+/** Find the TC slot row named `name` in `rows`, or nil for an unknown slot. */
+/** @param {string} name @param {readonly unknown[]} rows @returns {unknown} */
+function xavAirTcSlotRow(name, rows) {
+  if ((rows === null)) {
+    return null;
+  } else if (al_equal(head(head(rows)), name)) {
+    return head(rows);
+  } else {
+    return xavAirTcSlotRow(name, tail(rows));
+  }
+}
+
+/**
+ * Static builtin closure names: every xa-builtin-info entry with a closure label (src/xa_comp_analysis.aln, the
+ * ffi-* and shm-ring-* builtins included) plus the xa-air-l-builtin-sym-p helper tables (src/xa_air_lower.aln);
+ * every entry is a 0-capture runtime closure taking and returning tagged vals.
+ */
+/** @returns {XaiStrList} */
+function xavAirBuiltinCloNames() {
+  return [
+    "*",
+    "+",
+    "-",
+    "/",
+    "<",
+    "<=",
+    "=",
+    ">",
+    ">=",
+    "__xa_contract_fail",
+    "__xa_contract_nonnegative",
+    "__xa_fixp",
+    "__xa_future",
+    "__xa_map_get_str_range",
+    "__xa_par_ref",
+    "__xa_par_run",
+    "__xa_par_vec",
+    "__xa_recv_deadline",
+    "__xa_recv_mbox_raw",
+    "__xa_recv_stash_put",
+    "__xa_recv_stash_take",
+    "__xa_slice_chk",
+    "__xa_str_range_eq",
+    "__xa_str_range_to_str",
+    "__xa_str_range_to_sym",
+    "append",
+    "append-file",
+    "apply",
+    "assoc",
+    "at",
+    "byte",
+    "bytes-byte",
+    "bytes-concat",
+    "bytes-find-byte",
+    "bytes-find-byte-in",
+    "bytes-find-json-special",
+    "bytes-find-non-ascii",
+    "bytes-i64-at",
+    "bytes-patch-u32",
+    "bytes-scan-atom",
+    "bytes-skip-json-ws",
+    "bytes-skip-ws",
+    "bytes-span-eq",
+    "bytes-u32",
+    "bytes-u32-at",
+    "bytes-u64",
+    "bytes-u64-at",
+    "bytes-write-file",
+    "caar",
+    "cadr",
+    "car",
+    "cat",
+    "cdar",
+    "cddr",
+    "cdr",
+    "char-code",
+    "char-code-at",
+    "cli-args",
+    "cons",
+    "del",
+    "elt",
+    "eq",
+    "equal",
+    "error",
+    "f32-vec-add",
+    "f32-vec-dot",
+    "f32-vec-from-list",
+    "f32-vec-len",
+    "f32-vec-make",
+    "f32-vec-ref",
+    "f32-vec-scale",
+    "f32-vec-set",
+    "f32-vec-sum",
+    "f32-vecp",
+    "f64",
+    "f64*",
+    "f64+",
+    "f64-",
+    "f64->int",
+    "f64->str",
+    "f64-vec-add",
+    "f64-vec-axpy",
+    "f64-vec-dot",
+    "f64-vec-from-list",
+    "f64-vec-len",
+    "f64-vec-mul",
+    "f64-vec-ref",
+    "f64-vec-scale",
+    "f64-vec-set",
+    "f64-vec-sum",
+    "f64-vecp",
+    "f64/",
+    "f64<",
+    "f64=",
+    "f64>",
+    "f64p",
+    "f64sqrt",
+    "ffi-alloc-buf",
+    "ffi-free-buf",
+    "ffi-memcpy",
+    "ffi-memset",
+    "ffi-null-ptr",
+    "ffi-ptr-add",
+    "ffi-ptr-null?",
+    "ffi-read-bytes",
+    "ffi-read-cstr",
+    "ffi-read-f64",
+    "ffi-read-f64-vec",
+    "ffi-read-f64-vec-into!",
+    "ffi-read-i64",
+    "ffi-read-i64-vec",
+    "ffi-read-str",
+    "ffi-read-u8",
+    "ffi-write-bytes",
+    "ffi-write-f64",
+    "ffi-write-f64-vec",
+    "ffi-write-i64",
+    "ffi-write-i64-vec",
+    "ffi-write-u8",
+    "force",
+    "format-program",
+    "format-sexp",
+    "funcall",
+    "functionp",
+    "futurep",
+    "fx*",
+    "fx+",
+    "fx-",
+    "fx/",
+    "fx<",
+    "fx<=",
+    "fx=",
+    "fx>",
+    "fx>=",
+    "fxand",
+    "fxmod",
+    "fxor",
+    "fxshl",
+    "fxshr",
+    "fxxor",
+    "get",
+    "has",
+    "hmac-sha256",
+    "i32-vec-add",
+    "i32-vec-dot",
+    "i32-vec-from-list",
+    "i32-vec-len",
+    "i32-vec-make",
+    "i32-vec-ref",
+    "i32-vec-set",
+    "i32-vec-sum",
+    "i32-vecp",
+    "i64-vec-from-list",
+    "i64-vec-len",
+    "i64-vec-make",
+    "i64-vec-ref",
+    "i64-vec-set",
+    "i64-vec-sum",
+    "i64-vecp",
+    "int",
+    "len",
+    "length",
+    "list",
+    "make-map",
+    "make-pid",
+    "map",
+    "map-del",
+    "map-from-pairs",
+    "map-get",
+    "map-has",
+    "map-keys",
+    "map-len",
+    "map-merge",
+    "map-put",
+    "mapp",
+    "member",
+    "mmap-file",
+    "mod",
+    "monitor",
+    "node-connect",
+    "node-listen",
+    "not",
+    "nth",
+    "null",
+    "number-to-string",
+    "numberp",
+    "pairp",
+    "parse-lisp",
+    "pfold",
+    "pidp",
+    "pmap",
+    "pmap-vec",
+    "print",
+    "print-err",
+    "proc-read-line",
+    "proc-spawn",
+    "proc-wait",
+    "proc-write",
+    "put",
+    "read-file",
+    "read-line",
+    "recv",
+    "recv-timeout",
+    "reverse",
+    "self",
+    "send",
+    "sha256",
+    "shm-ring-attach",
+    "shm-ring-call",
+    "shm-ring-close",
+    "slice",
+    "slice-eq",
+    "slice-len",
+    "slice-ref",
+    "slice-to-string",
+    "slice-to-symbol",
+    "slicep",
+    "spawn",
+    "str",
+    "strbuf-clear!",
+    "strbuf-len",
+    "strbuf-new",
+    "strbuf-push-byte!",
+    "strbuf-push-i64!",
+    "strbuf-push-slice!",
+    "strbuf-push-str!",
+    "strbuf-to-str",
+    "strbufp",
+    "string-append",
+    "string-downcase",
+    "string-eq-at",
+    "string-find",
+    "string-join",
+    "string-length",
+    "string-ref",
+    "string-to-number",
+    "string-to-symbol",
+    "stringp",
+    "sub",
+    "substring",
+    "sym",
+    "symbol-to-string",
+    "symbolp",
+    "sys-argv",
+    "sys-exec",
+    "sys-fd-read-bytes",
+    "sys-fd-read-exact-ptr",
+    "sys-fd-read-ptr",
+    "sys-fd-write-bytes",
+    "sys-fd-write-ptr",
+    "sys-getcwd",
+    "sys-lstat",
+    "sys-mkdir",
+    "sys-readdir",
+    "sys-readlink",
+    "sys-rename",
+    "sys-stat",
+    "sys-time-ns",
+    "sys-unlink",
+    "u8-vec-copy-str",
+    "u8-vec-find",
+    "u8-vec-from-list",
+    "u8-vec-len",
+    "u8-vec-make",
+    "u8-vec-ref",
+    "u8-vec-set",
+    "u8-vec-sum",
+    "u8-vecp",
+    "unix-accept",
+    "unix-close",
+    "unix-connect",
+    "unix-listen",
+    "unix-read-line",
+    "unix-read-line-bounded",
+    "unix-write",
+    "unix-write-bounded",
+    "vec",
+    "vec-len",
+    "vec-ref",
+    "vec-set",
+    "vecp",
+    "write-file",
+    "write-stdout",
+    "xa-jit-call",
+    "xa-jit-sandbox",
+    "xa-jit-sandbox-isolated",
+    "xa-jit-sandbox-stats",
+    "xa-try",
+    "xa-write-elf-raw"
+  ];
+}
+
+/** Build a string lookup set from a list of names. */
+/** @param {XaiStrList} xs @param {XaiStrSet} m @returns {XaiStrSet} */
+function xavAirBuildStrSet(xs, m) {
+  if ((xs === null)) {
+    return m;
+  } else {
+    return xavAirBuildStrSet(tail(xs), mapPut(m, head(xs), true));
+  }
+}
+
+/** Tests whether `cn` uses the `__xa_b_` builtin-closure alias prefix. */
+/** @param {string} cn @returns {boolean} */
+function xavAirBiAliasP(cn) {
+  return (al_bool((al_len(cn) >= 7n)) && al_equal(al_sub(cn, 0n, 7n), "__xa_b_"));
+}
+
+/** Tests whether an AIR operand names an SSA variable (a non-nil, non-t symbol). */
+/** @returns {boolean} */
+function xavAirVarOpndP(x) {
+  return (symbolp(x) && (al_bool((!(x === null))) && al_bool((!(al_eq(x, true))))));
+}
+
+/**
+ * Canonical AIR value types: the scalars of xa-air-scalar-type-bytes plus "vec", which xav-air-type-str folds every
+ * (v ELEM LANES) SIMD type to.
+ */
+/** @returns {boolean} */
+function xavAirValidTyP(ty) {
+  return (
+    stringp(ty) &&
+    (
+      al_equal(ty, "val") ||
+      (
+        al_equal(ty, "ptr") ||
+        (
+          al_equal(ty, "i64") ||
+          (
+            al_equal(ty, "i32") ||
+            (
+              al_equal(ty, "i16") ||
+              (
+                al_equal(ty, "i8") ||
+                (al_equal(ty, "b1") || (al_equal(ty, "f64") || (al_equal(ty, "f32") || al_equal(ty, "vec"))))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Unboxed raw integer types i8..i64 (xa-air-v-raw-int-type-p). */
+/** @returns {boolean} */
+function xavAirRawIntTyP(ty) {
+  return (al_equal(ty, "i64") || (al_equal(ty, "i32") || (al_equal(ty, "i16") || al_equal(ty, "i8"))));
+}
+
+/** Byte width of a type that l.bitcast may reinterpret (i8..i64, f32, f64), or -1 for val, ptr, b1, vec and unknowns. */
+/** @returns {bigint} */
+function xavAirBitcastBytes(ty) {
+  if ((al_equal(ty, "i64") || al_equal(ty, "f64"))) {
+    return 8n;
+  } else if ((al_equal(ty, "i32") || al_equal(ty, "f32"))) {
+    return 4n;
+  } else if (al_equal(ty, "i16")) {
+    return 2n;
+  } else if (al_equal(ty, "i8")) {
+    return 1n;
+  } else {
+    return -1n;
+  }
+}
+
+/**
+ * Whether type `ty` is in class `cls`: an exact type name, or "raw-int" (i8..i64), "float" (f32/f64), "scalar" (a raw
+ * integer or float), "mem-base" (val/ptr), "int-or-ptr", "i64-or-ptr", "val-or-i64", "val-or-raw-int",
+ * "b1-or-raw-int" or "i64-or-i8".
+ */
+/** @param {string} cls @returns {boolean} */
+function xavAirTyInP(ty, cls) {
+  if ((!stringp(ty))) {
+    return null;
+  } else if (al_equal(cls, "raw-int")) {
+    return xavAirRawIntTyP(ty);
+  } else if (al_equal(cls, "float")) {
+    return (al_equal(ty, "f64") || al_equal(ty, "f32"));
+  } else if (al_equal(cls, "scalar")) {
+    return al_or(xavAirRawIntTyP(ty), () => (al_equal(ty, "f64") || al_equal(ty, "f32")));
+  } else if (al_equal(cls, "mem-base")) {
+    return (al_equal(ty, "val") || al_equal(ty, "ptr"));
+  } else if (al_equal(cls, "int-or-ptr")) {
+    return al_or(xavAirRawIntTyP(ty), () => al_equal(ty, "ptr"));
+  } else if (al_equal(cls, "i64-or-ptr")) {
+    return (al_equal(ty, "i64") || al_equal(ty, "ptr"));
+  } else if (al_equal(cls, "val-or-i64")) {
+    return (al_equal(ty, "val") || al_equal(ty, "i64"));
+  } else if (al_equal(cls, "val-or-raw-int")) {
+    return (al_equal(ty, "val") ? true : xavAirRawIntTyP(ty));
+  } else if (al_equal(cls, "b1-or-raw-int")) {
+    return (al_equal(ty, "b1") ? true : xavAirRawIntTyP(ty));
+  } else if (al_equal(cls, "i64-or-i8")) {
+    return (al_equal(ty, "i64") || al_equal(ty, "i8"));
+  } else {
+    return al_equal(ty, cls);
+  }
+}
+
+/** Printable name of a possibly missing type. */
+/** @returns {string} */
+function xavAirTyName(ty) {
+  if (stringp(ty)) {
+    return ty;
+  } else {
+    return "none";
+  }
+}
+
+/**
+ * Type of an operand as xa-air-v-op-type infers it: an SSA variable's declared type, i64 for (i N), f64 for (f X),
+ * val for nil, t, (sym S), (str S), (data D) and string literals, and nil for non-value forms ((type T), blocks).
+ */
+/** @param {XaiStrStrMap} valTy @returns {(string | null)} */
+function xavAirOpndTy(x, valTy) {
+  if (al_truthy(xavAirVarOpndP(x))) {
+    return al_map_get_or(valTy, al_str(x), null);
+  } else if (((x === null) || al_eq(x, true) || stringp(x))) {
+    return "val";
+  } else if (f64p(x)) {
+    return "f64";
+  } else if (numberp(x)) {
+    return "i64";
+  } else if (pairp(x)) {
+    const h = xavAirId(head(x));
+    if (al_equal(h, "i")) {
+      return "i64";
+    } else if (al_equal(h, "f")) {
+      return "f64";
+    } else if ((al_equal(h, "sym") || al_equal(h, "str") || al_equal(h, "data"))) {
+      return "val";
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * The i-th operand of `xs`, or an empty-vector placeholder (typed nil by xav-air-opnd-ty) when `xs` is too short, so a
+ * missing operand is never mistaken for the nil literal, which is a val.
+ */
+/** @param {bigint} i @returns {unknown} */
+function xavAirNthOpnd(xs, i) {
+  if ((!pairp(xs))) {
+    return [];
+  } else if ((i <= 0n)) {
+    return head(xs);
+  } else {
+    return xavAirNthOpnd(tail(xs), al_wrap((i - 1n)));
+  }
+}
+
+/** Error unless operand `x` (described by `what`) has a type in class `cls`. */
+/** @param {string} cls @param {XaiStrStrMap} valTy @param {string} what @returns {(string | null)} */
+function xavAirOpndInErr(x, cls, valTy, what) {
+  const ty = xavAirOpndTy(x, valTy);
+  if (al_truthy(xavAirTyInP(ty, cls))) {
+    return null;
+  } else {
+    return (what + " must be " + cls + " (got " + xavAirTyName(ty) + ")");
+  }
+}
+
+/** Error for the first operand of `xs` (numbered from `i`) whose type is outside class `cls`, or nil. */
+/** @param {string} cls @param {XaiStrStrMap} valTy @param {string} op @param {bigint} i @returns {(string | null)} */
+function xavAirOpndsInErr(xs, cls, valTy, op, i) {
+  if ((!pairp(xs))) {
+    return null;
+  } else if (al_truthy(xavAirTyInP(xavAirOpndTy(head(xs), valTy), cls))) {
+    return xavAirOpndsInErr(tail(xs), cls, valTy, op, al_wrap((i + 1n)));
+  } else {
+    return xavAirOpndInErr(head(xs), cls, valTy, (op + " operand " + al_str(i)));
+  }
+}
+
+/** Error unless the instruction has exactly one destination and its type is in class `cls`. */
+/** @param {XaiStrPairList} dsts @param {string} cls @param {string} op @returns {(string | null)} */
+function xavAirDst1Err(dsts, cls, op) {
+  if ((pairp(dsts) && (tail(dsts) === null) && al_truthy(xavAirTyInP(tail(head(dsts)), cls)))) {
+    return null;
+  } else {
+    return (op + " must produce exactly 1 " + cls + " destination");
+  }
+}
+
+/** Error for the first destination whose declared type is outside class `cls`, or nil. */
+/** @param {XaiStrPairList} dsts @param {string} cls @param {string} op @returns {(string | null)} */
+function xavAirDstsInErr(dsts, cls, op) {
+  if ((dsts === null)) {
+    return null;
+  } else if (al_truthy(xavAirTyInP(tail(head(dsts)), cls))) {
+    return xavAirDstsInErr(tail(dsts), cls, op);
+  } else {
+    return (op + " destination '" + head(head(dsts)) + "' must be " + cls + " (got " + tail(head(dsts)) + ")");
+  }
+}
+
+/** Error unless the instruction has no destinations. */
+/** @param {XaiStrPairList} dsts @param {string} op @returns {(string | null)} */
+function xavAirNoDstErr(dsts, op) {
+  if ((dsts === null)) {
+    return null;
+  } else {
+    return (op + " cannot have destinations");
+  }
+}
+
+/** Error for the first destination whose declared type is not a valid AIR type, or nil. */
+/** @param {XaiStrPairList} dsts @param {string} op @returns {(string | null)} */
+function xavAirDstsValidErr(dsts, op) {
+  if ((dsts === null)) {
+    return null;
+  } else if (al_truthy(xavAirValidTyP(tail(head(dsts))))) {
+    return xavAirDstsValidErr(tail(dsts), op);
+  } else {
+    return (op + " destination '" + head(head(dsts)) + "' has invalid AIR type " + tail(head(dsts)));
+  }
+}
+
+/** Tests whether any parsed `(name . type)` destination has type `ptr`. */
+/** @param {XaiStrPairList} dsts @returns {boolean} */
+function xavAirHasPtrDstP(dsts) {
+  if ((dsts === null)) {
+    return null;
+  } else if (al_equal(tail(head(dsts)), "ptr")) {
+    return true;
+  } else {
+    return xavAirHasPtrDstP(tail(dsts));
+  }
+}
+
+/** The type of a leading (type T) operand (canonicalized by xav-air-type-str), or nil when there is none. */
+/** @returns {(string | null)} */
+function xavAirLeadTy(args) {
+  if ((pairp(args) &&
+    pairp(head(args)) &&
+    al_equal(xavAirId(head(head(args))), "type") &&
+    pairp(tail(head(args))))) {
+    return xavAirTypeStr(nth(1n, head(args)));
+  } else {
+    return null;
+  }
+}
+
+/** The operands that follow an optional leading (type T). */
+/** @returns {unknown} */
+function xavAirAfterTy(args) {
+  if ((xavAirLeadTy(args) === null)) {
+    return args;
+  } else {
+    return tail(args);
+  }
+}
+
+/** Tests whether an operand is a (kind K) guard-kind immediate (the optional first operand of h.is and h.check). */
+/** @returns {boolean} */
+function xavAirKindOpndP(x) {
+  return (pairp(x) && al_equal(xavAirId(head(x)), "kind"));
+}
+
+/** Extract an optional leading struct kind from `(kind K)` or a bare kind symbol not bound as an SSA variable. */
+/** @param {XaiStrStrMap} valTy @returns {(string | null)} */
+function xavAirStructKind(x, valTy) {
+  if ((al_truthy(xavAirKindOpndP(x)) && pairp(tail(x)))) {
+    return xavAirId(nth(1n, x));
+  } else if ((symbolp(x) && (!(x === null)) && (!(al_eq(x, true))) && (!valTy.has(al_str(x))))) {
+    const k = al_str(x);
+    if ((al_equal(k, "raw-i64-struct") ||
+      al_equal(k, "raw-f64-struct") ||
+      al_equal(k, "vec") ||
+      al_equal(k, "struct"))) {
+      return k;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Tests whether an operand is a (sym S) immediate. */
+/** @returns {boolean} */
+function xavAirSymOpndP(x) {
+  return (pairp(x) && (al_equal(xavAirId(head(x)), "sym") && pairp(tail(x))));
+}
+
+/** Tests whether an operand is an integer (i N) immediate. */
+/** @returns {boolean} */
+function xavAirIntImmP(x) {
+  return (
+    pairp(x) &&
+    (
+      al_equal(xavAirId(head(x)), "i") &&
+      (pairp(tail(x)) && (numberp(nth(1n, x)) && al_bool((!(f64p(nth(1n, x)))))))
+    )
+  );
+}
+
+/** Tests whether `op` starts with the two-character family prefix `pfx` ("h." or "v."). */
+/** @param {string} op @param {string} pfx @returns {boolean} */
+function xavAirOpFamilyP(op, pfx) {
+  return (al_bool((al_len(op) >= 2n)) && al_equal(al_sub(op, 0n, 2n), pfx));
+}
+
+/** Memory and atomic ops whose first operand is a mandatory (type T) (xa-air-op-takes-type0-p). */
+/** @param {string} op @returns {boolean} */
+function xavAirType0OpP(op) {
+  return (
+    al_equal(op, "l.load") ||
+    (
+      al_equal(op, "l.load.imm") ||
+      (
+        al_equal(op, "l.load.vol") ||
+        (
+          al_equal(op, "l.store") ||
+          (
+            al_equal(op, "l.loadx") ||
+            (
+              al_equal(op, "l.storex") ||
+              (
+                al_equal(op, "l.load.acq") ||
+                (
+                  al_equal(op, "l.load.sc") ||
+                  (
+                    al_equal(op, "l.store.rel") ||
+                    (
+                      al_equal(op, "l.store.sc") ||
+                      (
+                        al_equal(op, "l.cas") ||
+                        (
+                          al_equal(op, "l.xchg") ||
+                          (al_equal(op, "l.xadd") || (al_equal(op, "v.load") || al_equal(op, "v.store")))
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Load ops whose first operand after the (type T) is the memory base. */
+/** @param {string} op @returns {boolean} */
+function xavAirMemLoadOpP(op) {
+  return (
+    al_equal(op, "l.load") ||
+    (
+      al_equal(op, "l.load.imm") ||
+      (
+        al_equal(op, "l.load.vol") ||
+        (
+          al_equal(op, "l.load.acq") ||
+          (al_equal(op, "l.load.sc") || (al_equal(op, "l.loadx") || al_equal(op, "v.load")))
+        )
+      )
+    )
+  );
+}
+
+/** Memory ops (loads, stores and atomics) whose base operand must be a `val` or `ptr`. */
+/** @param {string} op @returns {boolean} */
+function xavAirMemBaseOpP(op) {
+  return al_or(
+    xavAirMemLoadOpP(op),
+    () => (
+      al_equal(op, "l.store") ||
+      (
+        al_equal(op, "l.storex") ||
+        (
+          al_equal(op, "l.store.wb") ||
+          (
+            al_equal(op, "l.store.rel") ||
+            (
+              al_equal(op, "l.store.sc") ||
+              (
+                al_equal(op, "l.cas") ||
+                (al_equal(op, "l.xadd") || (al_equal(op, "l.xchg") || al_equal(op, "v.store")))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Raw-integer ALU ops taking and producing i8..i64 only (never a val or ptr, so neither can be laundered). */
+/** @param {string} op @returns {boolean} */
+function xavAirRawIntOpP(op) {
+  return (
+    al_equal(op, "l.add") ||
+    (
+      al_equal(op, "l.sub") ||
+      (
+        al_equal(op, "l.mul") ||
+        (
+          al_equal(op, "l.and") ||
+          (
+            al_equal(op, "l.or") ||
+            (
+              al_equal(op, "l.xor") ||
+              (
+                al_equal(op, "l.shl") ||
+                (
+                  al_equal(op, "l.shr") ||
+                  (
+                    al_equal(op, "l.sar") ||
+                    (
+                      al_equal(op, "l.sdiv") ||
+                      (
+                        al_equal(op, "l.udiv") ||
+                        (
+                          al_equal(op, "l.srem") ||
+                          (
+                            al_equal(op, "l.urem") ||
+                            (
+                              al_equal(op, "l.mulh") ||
+                              (
+                                al_equal(op, "l.umulh") ||
+                                (
+                                  al_equal(op, "l.not") ||
+                                  (
+                                    al_equal(op, "l.neg") ||
+                                    (
+                                      al_equal(op, "l.popcnt") ||
+                                      (
+                                        al_equal(op, "l.clz") ||
+                                        (al_equal(op, "l.ctz") || (al_equal(op, "l.bswap") || al_equal(op, "l.rotr32")))
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Overflow and carry ops producing (i64 b1) from i64 operands. */
+/** @param {string} op @returns {boolean} */
+function xavAirOvfOpP(op) {
+  return (
+    al_equal(op, "l.add.ovf") ||
+    (
+      al_equal(op, "l.sub.ovf") ||
+      (al_equal(op, "l.mul.ovf") || (al_equal(op, "l.add.c") || al_equal(op, "l.sub.c")))
+    )
+  );
+}
+
+/** Integer and pointer comparisons producing a b1. */
+/** @param {string} op @returns {boolean} */
+function xavAirIntCmpOpP(op) {
+  return (
+    al_equal(op, "l.eq") ||
+    (
+      al_equal(op, "l.ne") ||
+      (
+        al_equal(op, "l.lt") ||
+        (
+          al_equal(op, "l.le") ||
+          (
+            al_equal(op, "l.gt") ||
+            (
+              al_equal(op, "l.ge") ||
+              (
+                al_equal(op, "l.ult") ||
+                (al_equal(op, "l.ule") || (al_equal(op, "l.ugt") || al_equal(op, "l.uge")))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** AIR-H predicates producing a b1 from val operands. */
+/** @param {string} op @returns {boolean} */
+function xavAirHPredOpP(op) {
+  return (
+    al_equal(op, "h.is") ||
+    (
+      al_equal(op, "h.null?") ||
+      (
+        al_equal(op, "h.fx.eq") ||
+        (
+          al_equal(op, "h.fx.lt") ||
+          (
+            al_equal(op, "h.fx.le") ||
+            (
+              al_equal(op, "h.fx.gt") ||
+              (
+                al_equal(op, "h.fx.ge") ||
+                (
+                  al_equal(op, "h.num.eq") ||
+                  (
+                    al_equal(op, "h.lt") ||
+                    (
+                      al_equal(op, "h.le") ||
+                      (
+                        al_equal(op, "h.gt") ||
+                        (
+                          al_equal(op, "h.ge") ||
+                          (al_equal(op, "h.eq") || (al_equal(op, "h.ne") || al_equal(op, "h.equal")))
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** AIR-H value ops producing one val from val operands. */
+/** @param {string} op @returns {boolean} */
+function xavAirHValOpP(op) {
+  return (
+    al_equal(op, "h.check") ||
+    (
+      al_equal(op, "h.add") ||
+      (
+        al_equal(op, "h.sub") ||
+        (
+          al_equal(op, "h.mul") ||
+          (
+            al_equal(op, "h.div") ||
+            (
+              al_equal(op, "h.mod") ||
+              (
+                al_equal(op, "h.fx.add") ||
+                (
+                  al_equal(op, "h.fx.sub") ||
+                  (
+                    al_equal(op, "h.fx.mul") ||
+                    (
+                      al_equal(op, "h.fx.div") ||
+                      (
+                        al_equal(op, "h.fx.mod") ||
+                        (
+                          al_equal(op, "h.fx.and") ||
+                          (
+                            al_equal(op, "h.fx.or") ||
+                            (
+                              al_equal(op, "h.fx.xor") ||
+                              (
+                                al_equal(op, "h.fx.shl") ||
+                                (
+                                  al_equal(op, "h.fx.shr") ||
+                                  (
+                                    al_equal(op, "h.cons") ||
+                                    (
+                                      al_equal(op, "h.car") ||
+                                      (
+                                        al_equal(op, "h.cdr") ||
+                                        (
+                                          al_equal(op, "h.vec.new") ||
+                                          (
+                                            al_equal(op, "h.vec.len") ||
+                                            (
+                                              al_equal(op, "h.str.len") ||
+                                              (
+                                                al_equal(op, "h.str.cat") ||
+                                                (
+                                                  al_equal(op, "h.map.get") ||
+                                                  (al_equal(op, "h.map.put") || (al_equal(op, "h.map.put.reuse") || al_equal(op, "h.rev.reuse")))
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Return the memory base operand: the first argument after an optional leading (type T) form. */
+/** @returns {unknown} */
+function xavAirMemBase(args) {
+  return xavAirNthOpnd(xavAirAfterTy(args), 0n);
+}
+
+/**
+ * Tests whether an instruction carries a `(type ptr)` operand: a raw pointer stored to and reloaded from memory or
+ * the TC block leaves SSA, so Rule P1 could not see it cross a safepoint.
+ */
+/** @returns {boolean} */
+function xavAirHasPtrTypeArgP(args) {
+  if ((!pairp(args))) {
+    return null;
+  } else if ((pairp(head(args)) &&
+    al_equal(xavAirId(head(head(args))), "type") &&
+    pairp(tail(head(args))) &&
+    al_equal(xavAirTypeStr(nth(1n, head(args))), "ptr"))) {
+    return true;
+  } else {
+    return xavAirHasPtrTypeArgP(tail(args));
+  }
+}
+
+/**
+ * Destination and stored-value typing of a memory op (xa-air-v-check-inst-typing) given its (type T) name `mty`
+ * ("none" if absent) and the operands `rem` after it: loads and l.xchg/l.xadd define exactly one value of type T,
+ * stores define nothing and store a T value (a val for l.store.wb, a vector for v.store), and l.cas swaps T values.
+ */
+/** @param {XaiStrPairList} dsts @param {string} op @param {string} mty @param {XaiStrStrMap} valTy @returns {(string | null)} */
+function xavAirMemValueErr(dsts, op, mty, rem, valTy) {
+  const d0 = (pairp(dsts) ? tail(head(dsts)) : null);
+  if (al_truthy(xavAirMemLoadOpP(op))) {
+    if ((!(pairp(dsts) && (tail(dsts) === null)))) {
+      return (op + " requires exactly 1 destination");
+    } else if ((al_equal(op, "v.load") && (!(al_equal(d0, "vec"))))) {
+      return "v.load must produce a vec destination";
+    } else if ((!(al_equal(d0, mty)))) {
+      return (op + " destination type " + xavAirTyName(d0) + " mismatches (type " + mty + ")");
+    } else {
+      return null;
+    }
+  } else if ((al_equal(op, "l.store") || al_equal(op, "l.store.rel") || al_equal(op, "l.store.sc"))) {
+    return al_or(
+      xavAirNoDstErr(dsts, op),
+      () => xavAirOpndInErr(xavAirNthOpnd(rem, 2n), mty, valTy, (op + " stored value"))
+    );
+  } else if (al_equal(op, "l.storex")) {
+    return al_or(
+      xavAirNoDstErr(dsts, op),
+      () => xavAirOpndInErr(xavAirNthOpnd(rem, al_wrap((xavListLen(rem) - 1n))), mty, valTy, "l.storex stored value")
+    );
+  } else if (al_equal(op, "l.store.wb")) {
+    if ((!(dsts === null))) {
+      return "l.store.wb cannot have destinations";
+    } else if ((!(al_equal(mty, "none") || al_equal(mty, "val")))) {
+      return "l.store.wb (type T) must be val";
+    } else if ((!(xavListLen(rem) === 3n))) {
+      return "l.store.wb expects base, offset and value operands";
+    } else {
+      return xavAirOpndInErr(xavAirNthOpnd(rem, 2n), "val", valTy, "l.store.wb value");
+    }
+  } else if (al_equal(op, "v.store")) {
+    return al_or(
+      xavAirNoDstErr(dsts, op),
+      () => al_or(
+        (al_equal(mty, "vec") ? null : "v.store (type T) must be a vector type"),
+        () => xavAirOpndInErr(xavAirNthOpnd(rem, 2n), "vec", valTy, "v.store value")
+      )
+    );
+  } else if (al_equal(op, "l.cas")) {
+    if ((!((xavListLen(dsts) === 1n) || (xavListLen(dsts) === 2n)))) {
+      return "l.cas must have 1 or 2 destinations";
+    } else if ((!(al_equal(d0, mty)))) {
+      return "l.cas old-value destination must match its (type T)";
+    } else if ((pairp(tail(dsts)) && (!(al_truthy(xavAirTyInP(tail(nth(1n, dsts)), "b1-or-raw-int")))))) {
+      return "l.cas success destination must be b1 or a raw integer";
+    } else {
+      return al_or(
+        xavAirOpndInErr(xavAirNthOpnd(rem, 2n), mty, valTy, "l.cas expected value"),
+        () => xavAirOpndInErr(xavAirNthOpnd(rem, 3n), mty, valTy, "l.cas new value")
+      );
+    }
+  } else if ((al_equal(op, "l.xchg") || al_equal(op, "l.xadd"))) {
+    if ((pairp(dsts) && (tail(dsts) === null) && al_equal(d0, mty))) {
+      return xavAirOpndInErr(xavAirNthOpnd(rem, 2n), mty, valTy, (op + " value"));
+    } else {
+      return (op + " must produce exactly 1 destination of its (type T)");
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Typing of memory and atomic ops (xa-air-v-check-inst-typing): a valid leading (type T) on every typed access (never
+ * ptr: a raw pointer that leaves SSA escapes Rule P1), T equal to the loaded or stored value type, a val/ptr base,
+ * and an i64 offset or index.
+ */
+/** @param {XaiStrPairList} dsts @param {string} op @param {XaiStrStrMap} valTy @returns {(string | null)} */
+function xavAirMemTypingErr(dsts, op, args, valTy) {
+  const mty = xavAirLeadTy(args);
+  const rem = xavAirAfterTy(args);
+  if ((al_truthy(xavAirType0OpP(op)) && (mty === null))) {
+    return (op + " requires a leading (type T) operand");
+  } else if (((!(mty === null)) && (!al_truthy(xavAirValidTyP(mty))))) {
+    return (op + " has an invalid (type " + mty + ")");
+  } else {
+    return al_or(
+      xavAirOpndInErr(xavAirNthOpnd(rem, 0n), "mem-base", valTy, (op + " memory base")),
+      () => al_or(
+        xavAirOpndInErr(xavAirNthOpnd(rem, 1n), "i64", valTy, (op + ((al_equal(op, "l.loadx") || al_equal(op, "l.storex")) ? " index" : " offset"))),
+        () => xavAirMemValueErr(dsts, op, xavAirTyName(mty), rem, valTy)
+      )
+    );
+  }
+}
+
+/** The slot name a TC operand denotes ((sym S), (str S), (kind K) or a string literal, as xa-air-v-tc-slot-name). */
+/** @returns {(string | null)} */
+function xavAirTcSlotName(x) {
+  if (stringp(x)) {
+    return x;
+  } else if ((pairp(x) &&
+    pairp(tail(x)) &&
+    (al_equal(xavAirId(head(x)), "sym") ||
+      al_equal(xavAirId(head(x)), "str") ||
+      al_equal(xavAirId(head(x)), "kind")))) {
+    const v = nth(1n, x);
+    if (symbolp(v)) {
+      return al_str(v);
+    } else if (stringp(v)) {
+      return v;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Index check of an indexed TC access in an unprivileged module (xa-air-v-check-tc-idx): an i64 immediate (a dynamic
+ * index needs a privileged module) within an array slot of `qwords` words.
+ */
+/** @param {string} op @param {string} sname @param {bigint} qwords @param {XaiStrStrMap} valTy @returns {(string | null)} */
+function xavAirTcIdxErr(x, op, sname, qwords, valTy) {
+  if ((!(al_equal(xavAirOpndTy(x, valTy), "i64")))) {
+    return (op + " index must have type i64");
+  } else if ((qwords === 1n)) {
+    return (op + " indexed form not allowed on scalar slot " + sname);
+  } else if ((!al_truthy(xavAirIntImmP(x)))) {
+    return (op + " dynamic TC index requires privileged module");
+  } else if (((nth(1n, x) < 0n) || (nth(1n, x) >= qwords))) {
+    return (op + " index out of bounds for TC slot " + sname + ": " + al_str(nth(1n, x)));
+  } else {
+    return null;
+  }
+}
+
+/** Typing of l.tc.store's value operand `vx`: a (type T) match, never a raw ptr, and a val for a GC-scanned slot. */
+/** @param {(string | null)} mty @param {boolean} scannedP @param {string} sname @param {XaiStrStrMap} valTy @returns {(string | null)} */
+function xavAirTcStoreValErr(vx, mty, scannedP, sname, valTy) {
+  const vty = xavAirOpndTy(vx, valTy);
+  if (((vty === null) || ((!(mty === null)) && (!(al_equal(vty, mty)))))) {
+    return "l.tc.store value type mismatches (type T)";
+  } else if (al_equal(vty, "ptr")) {
+    return "l.tc.store cannot store a raw ptr (it would leave SSA and escape Rule P1)";
+  } else if ((al_truthy(scannedP) && (!(al_equal(vty, "val"))))) {
+    return ("Cannot store non-val type " + vty + " into GC-scanned TC slot " + sname);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * TC op typing in an unprivileged module (xa-air-v-check-tc-op): a known slot, public unless reading the sandbox mode
+ * into one i64, a (type T) matching the loaded or stored value, val values for GC-scanned slots, in-range immediate
+ * indices on array slots only, and never a raw ptr in or out of the TC block.
+ */
+/** @param {XaiStrPairList} dsts @param {string} op @param {XaiStrStrMap} valTy @returns {(string | null)} */
+function xavAirTcTypingErr(dsts, op, args, valTy) {
+  const mty = xavAirLeadTy(args);
+  const rem = xavAirAfterTy(args);
+  const nrem = xavListLen(rem);
+  const sname = xavAirTyName(xavAirTcSlotName(xavAirNthOpnd(rem, 0n)));
+  const row = xavAirTcSlotRow(sname, xavAirTcSlotRows());
+  const loadP = al_equal(op, "l.tc.load");
+  const d0 = (pairp(dsts) ? tail(head(dsts)) : null);
+  if (((!(mty === null)) && (!al_truthy(xavAirValidTyP(mty))))) {
+    return (op + " has an invalid (type " + mty + ")");
+  } else if ((row === null)) {
+    return ("Unknown or invalid TC slot in " + op);
+  } else if (((!(al_truthy(nth(3n, row)))) &&
+    (!(al_truthy(loadP) &&
+      al_equal(sname, "sandbox") &&
+      (nrem === 1n) &&
+      pairp(dsts) &&
+      (tail(dsts) === null) &&
+      al_equal(d0, "i64"))))) {
+    return (op + " on privileged TC slot requires privileged module: " + sname);
+  } else if (al_truthy(loadP)) {
+    if ((!(pairp(dsts) && (tail(dsts) === null)))) {
+      return "l.tc.load must have 1 destination";
+    } else if (((!(mty === null)) && (!(al_equal(d0, mty))))) {
+      return "l.tc.load destination type mismatches (type T)";
+    } else if (al_equal(d0, "ptr")) {
+      return "l.tc.load cannot define a ptr destination (a raw ptr never crosses the TC block)";
+    } else if ((al_truthy(nth(1n, row)) && (!(al_equal(d0, "val"))))) {
+      return ("GC-scanned TC slot " + sname + " requires a val destination");
+    } else if ((nrem === 1n)) {
+      return null;
+    } else if ((nrem === 2n)) {
+      return xavAirTcIdxErr(nth(1n, rem), op, sname, nth(2n, row), valTy);
+    } else {
+      return "Malformed l.tc.load operands";
+    }
+  } else if ((!(dsts === null))) {
+    return "l.tc.store cannot have destinations";
+  } else if ((nrem === 2n)) {
+    return xavAirTcStoreValErr(nth(1n, rem), mty, nth(1n, row), sname, valTy);
+  } else if ((nrem === 3n)) {
+    return al_or(
+      xavAirTcIdxErr(nth(1n, rem), op, sname, nth(2n, row), valTy),
+      () => xavAirTcStoreValErr(nth(2n, rem), mty, nth(1n, row), sname, valTy)
+    );
+  } else {
+    return "Malformed l.tc.store operands";
+  }
+}
+
+/**
+ * Typing of the AIR-L conversion ops l.zext/l.sext/l.trunc and l.bitcast (xa-air-v-check-inst-typing): integer
+ * widening and narrowing stays among raw integers (b1 may be zero-extended), and l.bitcast reinterprets only between
+ * equal-width i8..i64/f32/f64 types, never a val, ptr, b1 or vector.
+ */
+/** @param {XaiStrPairList} dsts @param {string} op @param {XaiStrStrMap} valTy @returns {(string | null)} */
+function xavAirConvTypingErr(dsts, op, args, valTy) {
+  const mty = xavAirLeadTy(args);
+  const d0 = (pairp(dsts) ? tail(head(dsts)) : null);
+  const sty = xavAirOpndTy(xavAirNthOpnd(xavAirAfterTy(args), 0n), valTy);
+  if ((!(pairp(dsts) && (tail(dsts) === null)))) {
+    return (op + " requires exactly 1 destination");
+  } else if (((!(mty === null)) && (!(al_equal(d0, mty))))) {
+    return (op + " destination type mismatches (type " + mty + ")");
+  } else if (al_equal(op, "l.bitcast")) {
+    if (((xavAirBitcastBytes(d0) > 0n) && (xavAirBitcastBytes(d0) === xavAirBitcastBytes(sty)))) {
+      return null;
+    } else {
+      return ("Illegal l.bitcast between " + xavAirTyName(sty) + " and " + xavAirTyName(d0));
+    }
+  } else if ((!al_truthy(xavAirRawIntTyP(d0)))) {
+    return (op + " must produce exactly 1 raw-int destination");
+  } else if ((al_truthy(xavAirRawIntTyP(sty)) || (al_equal(op, "l.zext") && al_equal(sty, "b1")))) {
+    return null;
+  } else {
+    return (op + " invalid source type " + xavAirTyName(sty));
+  }
+}
+
+/**
+ * Typing of the AIR-L float, select, pointer and system ops (xa-air-v-check-inst-typing), plus fixed raw
+ * destinations for l.cycles and l.cpu.has, which the compiler leaves unchecked.
+ */
+/** @param {XaiStrPairList} dsts @param {string} op @param {XaiStrStrMap} valTy @returns {(string | null)} */
+function xavAirLMiscTypingErr(dsts, op, args, valTy) {
+  const d0 = (pairp(dsts) ? tail(head(dsts)) : null);
+  const a0 = xavAirNthOpnd(args, 0n);
+  const a1 = xavAirNthOpnd(args, 1n);
+  const a2 = xavAirNthOpnd(args, 2n);
+  if (al_equal(op, "l.select")) {
+    if ((!(pairp(dsts) && (tail(dsts) === null)))) {
+      return "l.select requires exactly 1 destination";
+    } else if ((!(al_equal(xavAirOpndTy(a0, valTy), "b1")))) {
+      return "l.select condition must be b1";
+    } else if ((al_equal(xavAirOpndTy(a1, valTy), d0) && al_equal(xavAirOpndTy(a2, valTy), d0))) {
+      return null;
+    } else {
+      return "l.select arm types must match its destination type";
+    }
+  } else if (al_equal(op, "l.fcmp")) {
+    const rem = (al_truthy(xavAirSymOpndP(a0)) ? tail(args) : args);
+    const t0 = xavAirOpndTy(xavAirNthOpnd(rem, 0n), valTy);
+    const t1 = xavAirOpndTy(xavAirNthOpnd(rem, 1n), valTy);
+    return al_or(
+      xavAirDst1Err(dsts, "b1", op),
+      () => (
+        (al_truthy(xavAirTyInP(t0, "float")) && al_equal(t0, t1))
+          ? null
+          : "l.fcmp expects matching float operands"
+      )
+    );
+  } else if ((al_equal(op, "l.fadd") ||
+    al_equal(op, "l.fsub") ||
+    al_equal(op, "l.fmul") ||
+    al_equal(op, "l.fdiv") ||
+    al_equal(op, "l.fsqrt") ||
+    al_equal(op, "l.fma"))) {
+    return al_or(xavAirDst1Err(dsts, "float", op), () => xavAirOpndsInErr(args, d0, valTy, op, 0n));
+  } else if (al_equal(op, "l.cvt.i64.f64")) {
+    return al_or(xavAirDst1Err(dsts, "i64", op), () => xavAirOpndsInErr(args, "f64", valTy, op, 0n));
+  } else if (al_equal(op, "l.cvt.f64.i64")) {
+    return al_or(xavAirDst1Err(dsts, "f64", op), () => xavAirOpndsInErr(args, "i64", valTy, op, 0n));
+  } else if (al_equal(op, "l.cvt.f32.f64")) {
+    return al_or(xavAirDst1Err(dsts, "f32", op), () => xavAirOpndsInErr(args, "f64", valTy, op, 0n));
+  } else if (al_equal(op, "l.cvt.f64.f32")) {
+    return al_or(xavAirDst1Err(dsts, "f64", op), () => xavAirOpndsInErr(args, "f32", valTy, op, 0n));
+  } else if (al_equal(op, "l.val.bits")) {
+    return al_or(
+      xavAirDst1Err(dsts, "i64", op),
+      () => xavAirOpndInErr(a0, "val", valTy, "l.val.bits operand")
+    );
+  } else if (al_equal(op, "l.fix.word")) {
+    return al_or(
+      xavAirDst1Err(dsts, "val", op),
+      () => xavAirOpndInErr(a0, "i64", valTy, "l.fix.word operand")
+    );
+  } else if (al_equal(op, "l.addr")) {
+    return al_or(xavAirDst1Err(dsts, "ptr", op), () => xavAirOpndInErr(a0, "val", valTy, "l.addr operand"));
+  } else if ((al_equal(op, "l.alloc") || al_equal(op, "l.alloc.fill"))) {
+    return al_or(
+      xavAirDst1Err(dsts, "ptr", op),
+      () => al_or(
+        xavAirOpndInErr(a0, "i64", valTy, (op + " size")),
+        () => al_or(
+          xavAirOpndInErr(a1, "i64", valTy, (op + " header")),
+          () => (
+            (al_equal(op, "l.alloc.fill") &&
+              (!(al_truthy(xavAirTyInP(xavAirOpndTy(a2, valTy), "scalar")) ||
+                al_equal(xavAirOpndTy(a2, valTy), "val") ||
+                al_equal(xavAirOpndTy(a2, valTy), "b1"))))
+              ? "l.alloc.fill fill operand must be a non-ptr scalar or val"
+              : null
+          )
+        )
+      )
+    );
+  } else if (al_equal(op, "l.tag")) {
+    return al_or(
+      xavAirDst1Err(dsts, "val", op),
+      () => al_or(
+        xavAirOpndInErr(a0, "ptr", valTy, "l.tag operand"),
+        () => (
+          (al_truthy(xavAirIntImmP(a1)) && (nth(1n, a1) >= 1n) && (nth(1n, a1) <= 6n))
+            ? null
+            : "l.tag tag must be an (i N) in 1..6"
+        )
+      )
+    );
+  } else if (al_equal(op, "l.clo.self")) {
+    return xavAirDst1Err(dsts, "val", op);
+  } else if (al_equal(op, "l.cycles")) {
+    return xavAirDst1Err(dsts, "i64", op);
+  } else if (al_equal(op, "l.cpu.has")) {
+    return al_or(
+      xavAirDst1Err(dsts, "b1-or-raw-int", op),
+      () => (al_truthy(xavAirSymOpndP(a0)) ? null : "l.cpu.has expects a (sym FEATURE)")
+    );
+  } else if (al_equal(op, "l.sys")) {
+    return al_or(
+      xavAirDst1Err(dsts, "i64", op),
+      () => al_or(
+        (al_truthy(xavAirSymOpndP(a0)) ? null : "l.sys operand 0 must be a (sym SYSCALL)"),
+        () => xavAirOpndsInErr(tail(args), "i64-or-ptr", valTy, op, 1n)
+      )
+    );
+  } else if (al_equal(op, "l.memcpy")) {
+    return al_or(
+      xavAirNoDstErr(dsts, op),
+      () => al_or(
+        xavAirOpndInErr(a0, "ptr", valTy, "l.memcpy destination"),
+        () => al_or(
+          xavAirOpndInErr(a1, "ptr", valTy, "l.memcpy source"),
+          () => xavAirOpndInErr(a2, "i64", valTy, "l.memcpy size")
+        )
+      )
+    );
+  } else if (al_equal(op, "l.memset")) {
+    return al_or(
+      xavAirNoDstErr(dsts, op),
+      () => al_or(
+        xavAirOpndInErr(a0, "ptr", valTy, "l.memset destination"),
+        () => al_or(
+          xavAirOpndInErr(a1, "i64-or-i8", valTy, "l.memset byte"),
+          () => xavAirOpndInErr(a2, "i64", valTy, "l.memset size")
+        )
+      )
+    );
+  } else if ((al_equal(op, "l.fence") || al_equal(op, "l.spin-hint"))) {
+    return xavAirNoDstErr(dsts, op);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Typing of the AIR-L integer ops (xa-air-v-check-inst-typing): raw-integer ALU ops, (i64 b1) overflow and carry ops
+ * on i64 operands, and b1 integer/pointer comparisons; the remaining AIR-L ops dispatch to the conversion and misc
+ * rules.
+ */
+/** @param {XaiStrPairList} dsts @param {string} op @param {XaiStrStrMap} valTy @returns {(string | null)} */
+function xavAirLTypingErr(dsts, op, args, valTy) {
+  if (al_truthy(xavAirRawIntOpP(op))) {
+    return al_or(
+      xavAirDst1Err(dsts, "raw-int", op),
+      () => xavAirOpndsInErr(args, "raw-int", valTy, op, 0n)
+    );
+  } else if (al_truthy(xavAirOvfOpP(op))) {
+    if ((pairp(dsts) &&
+      pairp(tail(dsts)) &&
+      (tail(tail(dsts)) === null) &&
+      al_equal(tail(head(dsts)), "i64") &&
+      al_equal(tail(nth(1n, dsts)), "b1"))) {
+      return xavAirOpndsInErr(args, "i64", valTy, op, 0n);
+    } else {
+      return (op + " must have destinations (i64 b1)");
+    }
+  } else if (al_truthy(xavAirIntCmpOpP(op))) {
+    return al_or(xavAirDst1Err(dsts, "b1", op), () => xavAirOpndsInErr(args, "int-or-ptr", valTy, op, 0n));
+  } else if ((al_equal(op, "l.zext") ||
+    al_equal(op, "l.sext") ||
+    al_equal(op, "l.trunc") ||
+    al_equal(op, "l.bitcast"))) {
+    return xavAirConvTypingErr(dsts, op, args, valTy);
+  } else {
+    return xavAirLMiscTypingErr(dsts, op, args, valTy);
+  }
+}
+
+/**
+ * Typing of AIR-H ops (xa-air-v-check-inst-typing): val operands and destinations for the generic value ops, b1 for
+ * predicates, the f64 box/unbox pair, refine preserving its input type, val/i64 indices, arena exits passing vals
+ * through both operands and destinations, typed struct construction/field access, val h.case dispatch, a (blk HANDLER)
+ * catch entry, a val result for h.clo.new, and no result for the void catch, arena-entry and fuel ops.
+ */
+/** @param {XaiStrPairList} dsts @param {string} op @param {XaiStrStrMap} valTy @returns {(string | null)} */
+function xavAirHTypingErr(dsts, op, args, valTy) {
+  const d0 = (pairp(dsts) ? tail(head(dsts)) : null);
+  if (al_equal(op, "h.refine")) {
+    if ((pairp(dsts) &&
+      (tail(dsts) === null) &&
+      stringp(d0) &&
+      al_equal(d0, xavAirOpndTy(xavAirNthOpnd(args, 0n), valTy)))) {
+      return null;
+    } else {
+      return "h.refine destination type must match its input type";
+    }
+  } else if (al_equal(op, "h.f64.unbox")) {
+    return al_or(xavAirDst1Err(dsts, "f64", op), () => xavAirOpndsInErr(args, "val", valTy, op, 0n));
+  } else if (al_equal(op, "h.f64.box")) {
+    return al_or(xavAirDst1Err(dsts, "val", op), () => xavAirOpndsInErr(args, "f64", valTy, op, 0n));
+  } else if (al_truthy(xavAirHPredOpP(op))) {
+    return al_or(
+      xavAirDst1Err(dsts, "b1", op),
+      () => xavAirOpndsInErr(((al_equal(op, "h.is") && al_truthy(xavAirKindOpndP(head(args)))) ? tail(args) : args), "val", valTy, op, 0n)
+    );
+  } else if (al_equal(op, "h.const")) {
+    return xavAirDst1Err(dsts, "val", op);
+  } else if (al_truthy(xavAirHValOpP(op))) {
+    return al_or(
+      xavAirDst1Err(dsts, "val", op),
+      () => xavAirOpndsInErr(((al_equal(op, "h.check") && al_truthy(xavAirKindOpndP(head(args)))) ? tail(args) : args), "val", valTy, op, 0n)
+    );
+  } else if ((al_equal(op, "h.vec.ref") ||
+    al_equal(op, "h.vec.set") ||
+    al_equal(op, "h.vec.set.reuse") ||
+    al_equal(op, "h.str.byte"))) {
+    return al_or(
+      xavAirDst1Err(dsts, "val", op),
+      () => al_or(
+        xavAirOpndInErr(xavAirNthOpnd(args, 0n), "val", valTy, (op + " operand 0")),
+        () => al_or(
+          xavAirOpndInErr(xavAirNthOpnd(args, 1n), "val-or-i64", valTy, (op + " index")),
+          () => (
+            (al_equal(op, "h.vec.set") || al_equal(op, "h.vec.set.reuse"))
+              ? xavAirOpndInErr(xavAirNthOpnd(args, 2n), "val", valTy, (op + " element"))
+              : null
+          )
+        )
+      )
+    );
+  } else if (al_equal(op, "h.arena.exit")) {
+    if ((xavListLen(dsts) === xavListLen(args))) {
+      return al_or(xavAirDstsInErr(dsts, "val", op), () => xavAirOpndsInErr(args, "val", valTy, op, 0n));
+    } else {
+      return "h.arena.exit destination count must equal its operand count";
+    }
+  } else if (al_equal(op, "h.clo.new")) {
+    return xavAirDst1Err(dsts, "val", op);
+  } else if (al_equal(op, "h.struct.new")) {
+    const k = (pairp(args) ? xavAirStructKind(head(args), valTy) : null);
+    const rem = ((k === null) ? args : tail(args));
+    const fcls = (al_equal(k, "raw-i64-struct") ? "i64" : (al_equal(k, "raw-f64-struct") ? "f64" : "val"));
+    return al_or(
+      xavAirDst1Err(dsts, "val", op),
+      () => xavAirOpndsInErr(rem, fcls, valTy, op, ((k === null) ? 0n : 1n))
+    );
+  } else if (al_equal(op, "h.struct.get")) {
+    const nargs = xavListLen(args);
+    const k = ((nargs === 3n) ? xavAirStructKind(head(args), valTy) : null);
+    const rem = ((nargs === 3n) ? tail(args) : args);
+    const dcls = (al_equal(k, "raw-i64-struct") ? "i64" : (al_equal(k, "raw-f64-struct") ? "f64" : "val"));
+    if (((nargs === 3n) && (k === null))) {
+      return "h.struct.get 3-operand form requires a valid struct kind";
+    } else {
+      return al_or(
+        xavAirDst1Err(dsts, dcls, op),
+        () => al_or(
+          xavAirOpndInErr(xavAirNthOpnd(rem, 0n), "val", valTy, "h.struct.get struct"),
+          () => xavAirOpndInErr(xavAirNthOpnd(rem, 1n), "val-or-i64", valTy, "h.struct.get index")
+        )
+      );
+    }
+  } else if (al_equal(op, "h.case")) {
+    return al_or(
+      xavAirDstsInErr(dsts, "val", op),
+      () => xavAirOpndInErr(xavAirNthOpnd(args, 0n), "val", valTy, "h.case scrutinee")
+    );
+  } else if (al_equal(op, "h.catch.enter")) {
+    return al_or(
+      xavAirNoDstErr(dsts, op),
+      () => (
+        (pairp(args) &&
+          (tail(args) === null) &&
+          pairp(head(args)) &&
+          al_equal(xavAirId(head(head(args))), "blk"))
+          ? null
+          : "h.catch.enter requires exactly 1 (blk HANDLER) argument"
+      )
+    );
+  } else if ((al_equal(op, "h.catch.exit") || al_equal(op, "h.arena.enter") || al_equal(op, "h.fuel"))) {
+    return xavAirNoDstErr(dsts, op);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Typing of the SIMD ops (xa-air-v-check-inst-typing) with every (v ELEM LANES) type folded to "vec": vector
+ * operands and destinations, scalar lanes in and out, and an i64 movemask; no lane is ever a val or ptr.
+ */
+/** @param {XaiStrPairList} dsts @param {string} op @param {XaiStrStrMap} valTy @returns {(string | null)} */
+function xavAirVTypingErr(dsts, op, args, valTy) {
+  const mty = xavAirLeadTy(args);
+  const rem = xavAirAfterTy(args);
+  const d0 = (pairp(dsts) ? tail(head(dsts)) : null);
+  if ((al_equal(op, "v.add") ||
+    al_equal(op, "v.mul") ||
+    al_equal(op, "v.fma") ||
+    al_equal(op, "v.cmpeq") ||
+    al_equal(op, "v.or"))) {
+    return al_or(xavAirDst1Err(dsts, "vec", op), () => xavAirOpndsInErr(args, "vec", valTy, op, 0n));
+  } else if (al_equal(op, "v.broadcast")) {
+    return al_or(
+      xavAirDst1Err(dsts, "vec", op),
+      () => xavAirOpndInErr(xavAirNthOpnd(rem, 0n), "scalar", valTy, "v.broadcast lane")
+    );
+  } else if (al_equal(op, "v.widen")) {
+    return al_or(
+      xavAirDst1Err(dsts, "vec", op),
+      () => xavAirOpndInErr(xavAirNthOpnd(rem, 0n), "vec", valTy, "v.widen operand")
+    );
+  } else if (al_equal(op, "v.movemask")) {
+    return al_or(
+      xavAirDst1Err(dsts, "i64", op),
+      () => xavAirOpndInErr(xavAirNthOpnd(rem, 0n), "vec", valTy, "v.movemask operand")
+    );
+  } else if (al_equal(op, "v.extract")) {
+    if ((!(stringp(mty) && (al_equal(mty, "vec") || al_truthy(xavAirTyInP(mty, "scalar")))))) {
+      return "v.extract needs a leading lane or vector (type T)";
+    } else if ((!(pairp(dsts) && (tail(dsts) === null) && al_equal(d0, mty)))) {
+      return "v.extract needs one destination of its (type T)";
+    } else if ((!(al_truthy(xavAirIntImmP(xavAirNthOpnd(rem, 1n))) && (nth(1n, xavAirNthOpnd(rem, 1n)) >= 0n)))) {
+      return "v.extract expects a vector and an immediate index";
+    } else {
+      return xavAirOpndInErr(xavAirNthOpnd(rem, 0n), "vec", valTy, "v.extract operand");
+    }
+  } else if (al_equal(op, "v.reduce")) {
+    const r1 = (al_truthy(xavAirSymOpndP(head(args))) ? tail(args) : args);
+    const r2 = xavAirAfterTy(r1);
+    return al_or(
+      xavAirDst1Err(dsts, "scalar", op),
+      () => xavAirOpndInErr(xavAirNthOpnd(r2, 0n), "vec", valTy, "v.reduce operand")
+    );
+  } else if (al_equal(op, "v.zeroupper")) {
+    if (((dsts === null) && (args === null))) {
+      return null;
+    } else {
+      return "v.zeroupper takes no operands and no destinations";
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Check a list of operands against expected types for a call, edge or return, also requiring equal counts (a
+ * `var-results` return may stop early, as in xa-air-v-check-ret-types).
+ */
+/** @param {XaiStrList} tys @param {XaiStrStrMap} valTy @param {string} what @param {bigint} i @param {boolean} shortOk @returns {(string | null)} */
+function xavAirOpndsMatchErr(xs, tys, valTy, what, i, shortOk) {
+  if (((xs === null) && (al_truthy(shortOk) || (tys === null)))) {
+    return null;
+  } else if (((xs === null) || (tys === null))) {
+    return (what + " operand count mismatch");
+  } else {
+    return al_or(
+      xavAirOpndInErr(head(xs), head(tys), valTy, (what + " operand " + al_str(i))),
+      () => xavAirOpndsMatchErr(tail(xs), tail(tys), valTy, what, al_wrap((i + 1n)), shortOk)
+    );
+  }
+}
+
+/** Check call destinations against a callee's declared result types (count and order). */
+/** @param {XaiStrPairList} dsts @param {XaiStrList} tys @param {string} what @returns {(string | null)} */
+function xavAirDstsMatchErr(dsts, tys, what) {
+  if (((dsts === null) && (tys === null))) {
+    return null;
+  } else if (((dsts === null) || (tys === null))) {
+    return (what + " result count mismatch");
+  } else if ((!(al_equal(tail(head(dsts)), head(tys))))) {
+    return (what + " result '" + head(head(dsts)) + "' must have type " + head(tys) + " (got " + tail(head(dsts)) + ")");
+  } else {
+    return xavAirDstsMatchErr(tail(dsts), tail(tys), what);
+  }
+}
+
+/** The callee name of a call or tail call whose first operand is (sym F) or a string, or nil. */
+/** @returns {(string | null)} */
+function xavAirCalleeName(args) {
+  const c0 = xavAirNthOpnd(args, 0n);
+  if (stringp(c0)) {
+    return c0;
+  } else if (al_truthy(xavAirSymOpndP(c0))) {
+    return xavAirId(nth(1n, c0));
+  } else {
+    return null;
+  }
+}
+
+/** Resolve the module signature `(param-types . result-types)` of a direct call or tail call callee, or nil. */
+/** @param {ReadonlyMap<string, unknown>} sigm @returns {unknown} */
+function xavAirDirectSig(op, args, sigm) {
+  if ((al_equal(op, "call") ||
+    al_equal(op, "call.u") ||
+    al_equal(op, "tailcall") ||
+    al_equal(op, "tailcall.u"))) {
+    const cn = xavAirCalleeName(args);
+    if ((cn === null)) {
+      return null;
+    } else {
+      return al_map_get_or(sigm, cn, null);
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Tests whether every type of a type list is val. */
+/** @param {XaiStrList} tys @returns {boolean} */
+function xavAirAllValTysP(tys) {
+  if ((tys === null)) {
+    return true;
+  } else if (al_equal(head(tys), "val")) {
+    return xavAirAllValTysP(tail(tys));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Check call.ext C arguments from index `i`: raw i64, ptr, f64 or f32 only (never a val), and no f32 at or past
+ * `nfixed` when `nfixed` > 0 (variadic arguments are promoted), as xa-air-v-check-ext-args.
+ */
+/** @param {bigint} i @param {bigint} nfixed @param {string} op @param {XaiStrStrMap} valTy @returns {(string | null)} */
+function xavAirExtArgsErr(xs, i, nfixed, op, valTy) {
+  if ((!pairp(xs))) {
+    return null;
+  } else {
+    const ty = xavAirOpndTy(head(xs), valTy);
+    if ((!(al_equal(ty, "i64") || al_equal(ty, "ptr") || al_equal(ty, "f64") || al_equal(ty, "f32")))) {
+      return (op + " C argument " + al_str(i) + " must be raw i64/ptr/f64/f32 (got " + xavAirTyName(ty) + ")");
+    } else if (((nfixed > 0n) && (i >= nfixed) && al_equal(ty, "f32"))) {
+      return (op + " variadic C argument " + al_str(i) + " must be promoted to i64/ptr/f64 (got f32)");
+    } else {
+      return xavAirExtArgsErr(tail(xs), al_wrap((i + 1n)), nfixed, op, valTy);
+    }
+  }
+}
+
+/**
+ * Typing of call.ext / call.ext.raw after the `(sym C_NAME) (i nfixed)` metadata the parser checks
+ * (xa-air-v-check-ext-call): raw C arguments and at most one raw i64, f64 or f32 result. Unlike the compiler, no ptr
+ * result: a C return value is unchecked, so a ptr (and through l.tag a val) minted from it would forge provenance.
+ */
+/** @param {XaiStrPairList} dsts @param {string} op @param {XaiStrStrMap} valTy @returns {(string | null)} */
+function xavAirExtCallTypingErr(dsts, op, args, valTy) {
+  const nf = xavAirNthOpnd(args, 1n);
+  const nfixed = (al_truthy(xavAirIntImmP(nf)) ? nth(1n, nf) : 0n);
+  const d0 = (pairp(dsts) ? tail(head(dsts)) : null);
+  if ((pairp(dsts) && pairp(tail(dsts)))) {
+    return (op + " supports at most 1 return value");
+  } else if (al_equal(d0, "ptr")) {
+    return (op + " cannot define a ptr destination (a C result is unchecked)");
+  } else if ((pairp(dsts) && (!(al_equal(d0, "i64") || al_equal(d0, "f64") || al_equal(d0, "f32"))))) {
+    return (op + " return must be raw i64/f64/f32 (got " + xavAirTyName(d0) + ")");
+  } else {
+    return xavAirExtArgsErr(((pairp(args) && pairp(tail(args))) ? tail(tail(args)) : null), 0n, nfixed, op, valTy);
+  }
+}
+
+/**
+ * Typing of calls: a direct call must name a module function and match its signature (xa-air-v-check-call-sig-*),
+ * closure calls (call.clo and h.mv.call) take val callee/arguments and define only val destinations, C calls follow
+ * xav-air-ext-call-typing-err, and no call.rt whose result types are unchecked may define a raw ptr.
+ */
+/** @param {XaiStrPairList} dsts @param {string} op @param {XaiStrStrMap} valTy @param {ReadonlyMap<string, unknown>} sigm @returns {(string | null)} */
+function xavAirCallTypingErr(dsts, op, args, valTy, sigm) {
+  if ((al_equal(op, "call.ext") || al_equal(op, "call.ext.raw"))) {
+    return xavAirExtCallTypingErr(dsts, op, args, valTy);
+  } else if ((al_equal(op, "call") || al_equal(op, "call.u"))) {
+    const sig = xavAirDirectSig(op, args, sigm);
+    if ((sig === null)) {
+      return (op + " target must be a function of this module (got " + xavAirTyName(xavAirCalleeName(args)) + ")");
+    } else {
+      return al_or(
+        xavAirOpndsMatchErr(tail(args), head(sig), valTy, (op + " argument"), 0n, null),
+        () => xavAirDstsMatchErr(dsts, tail(sig), op)
+      );
+    }
+  } else if ((al_equal(op, "call.clo") || al_equal(op, "h.mv.call"))) {
+    return al_or(xavAirDstsInErr(dsts, "val", op), () => xavAirOpndsInErr(args, "val", valTy, op, 0n));
+  } else if (al_truthy(xavAirHasPtrDstP(dsts))) {
+    return (op + " cannot define a ptr destination (its result types are unchecked)");
+  } else {
+    return null;
+  }
+}
+
+/**
+ * The ptr provenance and closure rules for h.clo.new: the target must be a module function whose parameters and
+ * results are all val or (with zero captures) a known static builtin closure (matching xa-be-x64-clo-lbl), and
+ * every captured env operand must be a val so no raw word or ptr enters the GC-scanned closure env.
+ */
+/** @param {XaiStrStrMap} valTy @param {ReadonlyMap<string, unknown>} sigm @param {XaiStrSet} bclos @returns {(string | null)} */
+function xavAirCloNewErr(args, valTy, sigm, bclos) {
+  const cn = xavAirCalleeName(args);
+  const caps = (pairp(args) ? tail(args) : null);
+  const sig = ((cn === null) ? null : al_map_get_or(sigm, cn, null));
+  if ((cn === null)) {
+    return "h.clo.new target must be a (sym FN)";
+  } else if (al_truthy(xavAirBiAliasP(cn))) {
+    if (((caps === null) && bclos.has(al_sub(cn, 7n, al_len(cn))))) {
+      return null;
+    } else {
+      return ("h.clo.new target must be a module function or 0-capture builtin closure (got " + cn + ")");
+    }
+  } else if ((!(sig === null))) {
+    if ((al_truthy(xavAirAllValTysP(head(sig))) && al_truthy(xavAirAllValTysP(tail(sig))))) {
+      return xavAirOpndsInErr(caps, "val", valTy, "h.clo.new", 1n);
+    } else {
+      return ("h.clo.new target " + cn + " must have an all-val signature (closure calls are untyped)");
+    }
+  } else if (((caps === null) && bclos.has(cn))) {
+    return null;
+  } else {
+    return ("h.clo.new target must be a module function or 0-capture builtin closure (got " + cn + ")");
+  }
+}
+
+/** Per-op typing dispatch (memory/atomic, TC, call, SIMD, AIR-H, AIR-L), or nil for ops with no typing rule. */
+/** @param {XaiStrPairList} dsts @param {string} op @param {XaiStrStrMap} valTy @param {ReadonlyMap<string, unknown>} sigm @param {XaiStrSet} bclos @returns {(string | null)} */
+function xavAirOpTypingErr(dsts, op, args, valTy, sigm, bclos) {
+  if (al_truthy(xavAirMemBaseOpP(op))) {
+    return xavAirMemTypingErr(dsts, op, args, valTy);
+  } else if ((al_equal(op, "l.tc.load") || al_equal(op, "l.tc.store"))) {
+    return xavAirTcTypingErr(dsts, op, args, valTy);
+  } else if (al_truthy(xavAirIsAnyCallP(op))) {
+    return xavAirCallTypingErr(dsts, op, args, valTy, sigm);
+  } else if (al_equal(op, "h.clo.new")) {
+    return al_or(xavAirHTypingErr(dsts, op, args, valTy), () => xavAirCloNewErr(args, valTy, sigm, bclos));
+  } else if (al_truthy(xavAirOpFamilyP(op, "v."))) {
+    return xavAirVTypingErr(dsts, op, args, valTy);
+  } else if (al_truthy(xavAirOpFamilyP(op, "h."))) {
+    return xavAirHTypingErr(dsts, op, args, valTy);
+  } else {
+    return xavAirLTypingErr(dsts, op, args, valTy);
+  }
+}
+
+/**
+ * Whether operand position `i` of `op` may hold a raw ptr: a memory base, the l.tag, l.memcpy and l.memset pointer
+ * operands, a comparison, a select arm, refine, an l.sys argument, or a call argument (typed by the callee signature,
+ * or refused at the call's safepoint by Rule P1).
+ */
+/** @param {string} op @param {bigint} i @returns {boolean} */
+function xavAirPtrOpndPosOkP(op, args, i) {
+  if (al_truthy(xavAirMemBaseOpP(op))) {
+    return al_bool((i === ((xavAirLeadTy(args) === null) ? 0n : 1n)));
+  } else if ((al_equal(op, "l.tag") || al_equal(op, "l.memset") || al_equal(op, "h.refine"))) {
+    return al_bool((i === 0n));
+  } else if (al_equal(op, "l.memcpy")) {
+    return al_bool((i < 2n));
+  } else if (al_truthy(xavAirIntCmpOpP(op))) {
+    return true;
+  } else if (al_equal(op, "l.select")) {
+    return al_bool((i > 0n));
+  } else if ((al_equal(op, "l.sys") || al_truthy(xavAirIsAnyCallP(op)))) {
+    return al_bool((i > 0n));
+  } else {
+    return null;
+  }
+}
+
+/** Error for the first ptr-typed SSA operand of `xs` (numbered from `i`) at a position that cannot hold a raw ptr. */
+/** @param {string} op @param {unknown} xs @param {XaiStrStrMap} valTy @param {bigint} i @returns {(string | null)} */
+function xavAirPtrOpndsErr(op, args, xs, valTy, i) {
+  if ((!pairp(xs))) {
+    return null;
+  } else if ((al_truthy(xavAirVarOpndP(head(xs))) &&
+    al_equal(al_map_get_or(valTy, al_str(head(xs)), null), "ptr") &&
+    (!(al_truthy(xavAirPtrOpndPosOkP(op, args, i)))))) {
+    return (op + " operand " + al_str(i) + " cannot be a raw ptr ('" + al_str(head(xs)) + "' would escape Rule P1 tracking)");
+  } else {
+    return xavAirPtrOpndsErr(op, args, tail(xs), valTy, al_wrap((i + 1n)));
+  }
+}
+
+/**
+ * Ops that may define a raw ptr destination: l.addr, l.alloc and l.alloc.fill (the privileged producers never
+ * verify) and a select or refine of ptrs (each typed above). No call may: xav-air-fn-sig-err bars ptr results.
+ */
+/** @param {string} op @returns {boolean} */
+function xavAirPtrDstOkP(op) {
+  return (
+    al_equal(op, "l.addr") ||
+    (
+      al_equal(op, "l.alloc") ||
+      (al_equal(op, "l.alloc.fill") || (al_equal(op, "l.select") || al_equal(op, "h.refine")))
+    )
+  );
+}
+
+/**
+ * Check one non-terminator instruction: a known non-terminator op of the right arity needing no privilege, no
+ * (type ptr) operand, valid destination types, its per-op typing, and the raw ptr operand and destination rules;
+ * `env` is (vec op-map sig-map val-ty block-param-types fn-results var-results-p builtin-clo-set).
+ */
+/** @param {readonly unknown[]} env @param {string} pfx @returns {(string | null)} */
+function xavAirCheckInstTypes(ins, env, pfx) {
+  const dsts = nth(0n, ins);
+  const op = nth(1n, ins);
+  const args = nth(2n, ins);
+  const valTy = al_at(env, 2n);
+  const info = al_map_get_or(al_at(env, 0n), op, null);
+  const nargs = xavListLen(args);
+  const e = ((info === null) ? ("unknown AIR op '" + op + "'") : (al_truthy(xavAirTermOpP(op)) ? ("terminator '" + op + "' used as an instruction") : (((nargs < al_at(info, 0n)) || ((al_at(info, 1n) >= 0n) && (nargs > al_at(info, 1n)))) ? ("AIR op '" + op + "' arity mismatch (got " + al_str(nargs) + " operands)") : (al_truthy(al_at(info, 2n)) ? ("privileged AIR op '" + op + "' requires a privileged module") : (al_truthy(xavAirHasPtrTypeArgP(args)) ? (op + " moves a raw ptr through memory or the TC block, which Rule P1 cannot track") : al_or(
+    xavAirDstsValidErr(dsts, op),
+    () => al_or(
+      xavAirOpTypingErr(dsts, op, args, valTy, al_at(env, 1n), al_at(env, 6n)),
+      () => al_or(
+        xavAirPtrOpndsErr(op, args, args, valTy, 0n),
+        () => (
+          (al_truthy(xavAirHasPtrDstP(dsts)) && (!al_truthy(xavAirPtrDstOkP(op))))
+            ? (op + " cannot define a ptr destination")
+            : null
+        )
+      )
+    )
+  ))))));
+  if ((e === null)) {
+    return null;
+  } else {
+    return (pfx + e);
+  }
+}
+
+/**
+ * Check the argument list of every CFG edge against the target block's parameter types. A handler edge is entered
+ * after the unwind safepoint, so its target takes no raw ptr parameter, and it may omit its arguments only when every
+ * target parameter is a val (the unwinder delivers vals, as xa-air-v-check-edge-args).
+ */
+/** @param {readonly [string, readonly unknown[]][]} tgts @param {ReadonlyMap<string, unknown>} b2p @param {boolean} allowOmit @param {XaiStrStrMap} valTy @param {string} pfx @returns {(string | null)} */
+function xavAirEdgesTypesErr(tgts, b2p, allowOmit, valTy, pfx) {
+  if ((tgts === null)) {
+    return null;
+  } else {
+    const tg = head(tgts);
+    const ptys = al_map_get_or(b2p, head(tg), null);
+    return al_or(
+      ((al_truthy(allowOmit) && al_truthy(xavAirHasTyP(ptys, "ptr"))) ? (pfx + "handler block '" + head(tg) + "' cannot take a raw ptr parameter (it is entered after a safepoint)") : ((al_truthy(allowOmit) && (tail(tg) === null)) ? (
+        al_truthy(xavAirAllValTysP(ptys))
+          ? null
+          : (pfx + "handler edge to '" + head(tg) + "' omits its arguments but the target has non-val parameters")
+      ) : xavAirOpndsMatchErr(tail(tg), ptys, valTy, (pfx + "edge to '" + head(tg) + "'"), 0n, null))),
+      () => xavAirEdgesTypesErr(tail(tgts), b2p, allowOmit, valTy, pfx)
+    );
+  }
+}
+
+/** Tests whether a type list contains `ty`. */
+/** @param {XaiStrList} tys @param {string} ty @returns {boolean} */
+function xavAirHasTyP(tys, ty) {
+  if ((tys === null)) {
+    return null;
+  } else if (al_equal(head(tys), ty)) {
+    return true;
+  } else {
+    return xavAirHasTyP(tail(tys), ty);
+  }
+}
+
+/** Tests whether a tail-call `ret-guard` kind is one the runtime guards support (xa-air-v-ret-guard-kind-valid-p). */
+/** @returns {boolean} */
+function xavAirRetGuardKindP(k) {
+  return (
+    stringp(k) &&
+    (
+      al_equal(k, "any") ||
+      (
+        al_equal(k, "fix") ||
+        (
+          al_equal(k, "f64") ||
+          (
+            al_equal(k, "string") ||
+            (
+              al_equal(k, "symbol") ||
+              (
+                al_equal(k, "pair") ||
+                (
+                  al_equal(k, "list") ||
+                  (
+                    al_equal(k, "vec") ||
+                    (
+                      al_equal(k, "map") ||
+                      (
+                        al_equal(k, "closure") ||
+                        (
+                          al_equal(k, "slice") ||
+                          (
+                            al_equal(k, "pid") ||
+                            (
+                              al_equal(k, "i64-vec") ||
+                              (
+                                al_equal(k, "f64-vec") ||
+                                (
+                                  al_equal(k, "f32-vec") ||
+                                  (
+                                    al_equal(k, "i32-vec") ||
+                                    (
+                                      al_equal(k, "u8-vec") ||
+                                      (
+                                        al_equal(k, "number") ||
+                                        (
+                                          al_equal(k, "bigint") ||
+                                          (al_equal(k, "future") || (al_equal(k, "raw-f64-struct") || al_equal(k, "raw-i64-struct")))
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** The value of the first `(attr KEY V)` clause as `(found-p . V)`, with V nil when the key is absent. */
+/** @param {string} key @returns {[boolean, unknown]} */
+function xavAirClauseAttr(cls, key) {
+  if ((!pairp(cls))) {
+    return cons(null, null);
+  } else if (al_truthy((() => {
+    const c = head(cls);
+    return (
+      pairp(c) &&
+      (al_equal(xavAirId(head(c)), "attr") && (pairp(tail(c)) && al_equal(xavAirId(nth(1n, c)), key)))
+    );
+  })())) {
+    return cons(true, (pairp(tail(tail(head(cls)))) ? nth(2n, head(cls)) : null));
+  } else {
+    return xavAirClauseAttr(tail(cls), key);
+  }
+}
+
+/**
+ * Whether a tailcall.rt ret-guard target returns a tagged val (xa-air-v-rt-returns-val-p): an all-val module
+ * function, rt_call_clo(_vec), or an rt_b_* builtin.
+ */
+/** @param {(string | null)} cn @param {ReadonlyMap<string, unknown>} sigm @returns {boolean} */
+function xavAirRtReturnsValP(cn, sigm) {
+  if ((cn === null)) {
+    return null;
+  } else if (sigm.has(cn)) {
+    return xavAirAllValTysP(tail(sigm.get(cn)));
+  } else if ((al_equal(cn, "rt_call_clo") || al_equal(cn, "rt_call_clo_vec"))) {
+    return true;
+  } else {
+    return (al_bool((al_len(cn) >= 5n)) && al_equal(al_sub(cn, 0n, 5n), "rt_b_"));
+  }
+}
+
+/**
+ * Tail-call typing (xa-air-v-check-term-struct): a direct tail call names a module function, passes its parameter
+ * types and returns the caller's result types (an all-val callee may return fewer than an all-val caller); a
+ * closure tail call takes val callee/arguments and needs an all-val caller return signature; a `ret-guard` needs a
+ * valid kind, a single-val caller and a val-returning target.
+ */
+/** @param {string} op @param {readonly unknown[]} env @returns {(string | null)} */
+function xavAirTailcallTypesErr(op, args, cls, env) {
+  const valTy = al_at(env, 2n);
+  const frets = al_at(env, 4n);
+  const rg = xavAirClauseAttr(cls, "ret-guard");
+  const directP = (al_equal(op, "tailcall") || al_equal(op, "tailcall.u"));
+  const sig = xavAirDirectSig(op, args, al_at(env, 1n));
+  const cn = xavAirCalleeName(args);
+  if ((al_truthy(head(rg)) && (!al_truthy(xavAirRetGuardKindP(tail(rg)))))) {
+    return ("Invalid ret-guard kind on " + op);
+  } else if ((al_truthy(head(rg)) &&
+    (al_truthy(al_at(env, 5n)) ||
+      (!(pairp(frets) && (tail(frets) === null) && al_equal(head(frets), "val")))))) {
+    return (op + " ret-guard requires single val return signature");
+  } else if ((al_truthy(directP) && (sig === null))) {
+    return (op + " target must be a function of this module (got " + xavAirTyName(cn) + ")");
+  } else if (al_truthy(directP)) {
+    return al_or(
+      xavAirOpndsMatchErr(tail(args), head(sig), valTy, (op + " argument"), 0n, null),
+      () => (al_truthy(head(rg)) ? (
+        al_truthy(xavAirAllValTysP(tail(sig)))
+          ? null
+          : (op + " to " + xavAirTyName(cn) + " ret-guard callee must return val results")
+      ) : ((al_truthy(xavAirAllValTysP(tail(sig))) &&
+        al_truthy(xavAirAllValTysP(frets)) &&
+        (xavListLen(tail(sig)) <= xavListLen(frets))) ? null : (al_equal(tail(sig), frets) ? null : (op + " to " + xavAirTyName(cn) + " return types do not match the caller's result types"))))
+    );
+  } else if (al_equal(op, "tailcall.clo")) {
+    return al_or(
+      xavAirOpndsInErr(args, "val", valTy, op, 0n),
+      () => (
+        al_truthy(xavAirAllValTysP(frets))
+          ? null
+          : "tailcall.clo requires an all-val caller return signature"
+      )
+    );
+  } else if ((al_truthy(head(rg)) &&
+    al_equal(op, "tailcall.rt") &&
+    (!(al_truthy(xavAirRtReturnsValP(cn, al_at(env, 1n))))))) {
+    return ("tailcall.rt ret-guard target must return tagged val: " + xavAirTyName(cn));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Check a terminator (xa-air-v-check-term-struct): a known terminator op of the right arity, a b1 br condition, a val
+ * or raw-integer switch scrutinee, val-only h.catch-ret values (the unwinder delivers them as vals), returns against
+ * the function results (a var-results function may return fewer), tail-call typing, no raw ptr outside a typed
+ * return, tail-call or jump position, and typed CFG edges.
+ */
+/** @param {readonly unknown[]} env @param {string} pfx @returns {(string | null)} */
+function xavAirCheckTermTypes(term, env, pfx) {
+  const op = nth(1n, term);
+  const args = nth(2n, term);
+  const valTy = al_at(env, 2n);
+  const info = al_map_get_or(al_at(env, 0n), op, null);
+  const nargs = xavListLen(args);
+  const e = ((info === null) ? ("unknown AIR terminator '" + op + "'") : (((nargs < al_at(info, 0n)) || ((al_at(info, 1n) >= 0n) && (nargs > al_at(info, 1n)))) ? ("AIR terminator '" + op + "' arity mismatch (got " + al_str(nargs) + " operands)") : (al_equal(op, "br") ? xavAirOpndInErr(xavAirNthOpnd(args, 0n), "b1", valTy, "br condition") : (al_equal(op, "switch") ? xavAirOpndInErr(xavAirNthOpnd(args, 0n), "val-or-raw-int", valTy, "switch scrutinee") : (al_equal(op, "h.catch-ret") ? xavAirOpndsInErr(args, "val", valTy, op, 0n) : (al_equal(op, "ret") ? xavAirOpndsMatchErr(args, al_at(env, 4n), valTy, "ret", 0n, al_at(env, 5n)) : ((al_equal(op, "tailcall") ||
+    al_equal(op, "tailcall.u") ||
+    al_equal(op, "tailcall.clo") ||
+    al_equal(op, "tailcall.rt")) ? xavAirTailcallTypesErr(op, args, nth(3n, term), env) : (al_equal(op, "jump") ? null : xavAirPtrOpndsErr(op, args, args, valTy, 0n)))))))));
+  if ((!(e === null))) {
+    return (pfx + e);
+  } else {
+    const [ok, tgts, _vs, _e] = xavAirTermInfo(term);
+    if (al_truthy(ok)) {
+      return xavAirEdgesTypesErr(tgts, al_at(env, 3n), null, valTy, pfx);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Check every instruction, embedded block reference and terminator of every block (including unreachable blocks, so
+ * dead code cannot hide privileged ops, unknown ops, arity mismatches or type violations); first error or nil.
+ */
+/** @param {readonly unknown[]} blks @param {readonly unknown[]} env @param {string} fnName @returns {(string | null)} */
+function xavAirCheckBlksTypes(blks, env, fnName) {
+  if ((blks === null)) {
+    return null;
+  } else {
+    const blk = head(blks);
+    const pfx = (fnName + "/" + nth(1n, blk) + ": ");
+    const insts = nth(3n, blk);
+    const irefs = xavAirPartitionInstBlkRefs(insts, null, null);
+    const e1 = xavAirCheckInstsTypes(insts, env, pfx);
+    return (
+      al_truthy(e1)
+        ? e1
+        : al_or(
+          xavAirEdgesTypesErr(tail(irefs), al_at(env, 3n), null, al_at(env, 2n), pfx),
+          () => al_or(
+            xavAirEdgesTypesErr(head(irefs), al_at(env, 3n), true, al_at(env, 2n), pfx),
+            () => al_or(
+              xavAirCheckTermTypes(nth(4n, blk), env, pfx),
+              () => xavAirCheckBlksTypes(tail(blks), env, fnName)
+            )
+          )
+        )
+    );
+  }
+}
+
+/** Check each instruction of a block in order, returning the first type-discipline violation or nil. */
+/** @param {readonly unknown[]} insts @param {readonly unknown[]} env @param {string} pfx @returns {(string | null)} */
+function xavAirCheckInstsTypes(insts, env, pfx) {
+  if ((insts === null)) {
+    return null;
+  } else {
+    return al_or(
+      xavAirCheckInstTypes(head(insts), env, pfx),
+      () => xavAirCheckInstsTypes(tail(insts), env, pfx)
+    );
+  }
+}
+
+/** Project the type strings out of parsed `(name . type)` parameter pairs, preserving their order. */
+/** @param {XaiStrPairList} ps @param {XaiStrList} acc @returns {XaiStrList} */
+function xavAirPairTys(ps, acc) {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    return xavAirPairTys(tail(ps), cons(tail(head(ps)), acc));
+  }
+}
+
+/** Map every block name of a parsed function to the list of its parameter type strings. */
+/** @param {readonly unknown[]} blks @param {ReadonlyMap<string, unknown>} m @returns {ReadonlyMap<string, unknown>} */
+function xavAirBlkParamTys(blks, m) {
+  if ((blks === null)) {
+    return m;
+  } else {
+    const blk = head(blks);
+    return xavAirBlkParamTys(tail(blks), mapPut(m, nth(1n, blk), xavAirPairTys(nth(2n, blk), null)));
+  }
+}
+
+/** Parse a `(func ...)` result-type list into canonical type strings. */
+/** @param {XaiStrList} acc @returns {XaiStrList} */
+function xavAirResultTys(rform, acc) {
+  if (pairp(rform)) {
+    return xavAirResultTys(tail(rform), cons(xavAirTypeStr(head(rform)), acc));
+  } else {
+    return reverse(acc);
+  }
+}
+
+/**
+ * Error for the first type of `tys` that is invalid or a raw `ptr` (a function boundary is no place for a derived
+ * pointer: closure and runtime calls are untyped), naming the signature part `what`.
+ */
+/** @param {XaiStrList} tys @param {string} what @returns {(string | null)} */
+function xavAirSigTysErr(tys, what) {
+  if ((tys === null)) {
+    return null;
+  } else if ((!al_truthy(xavAirValidTyP(head(tys))))) {
+    return (what + " has invalid AIR type " + head(tys));
+  } else if (al_equal(head(tys), "ptr")) {
+    return (what + " cannot be a raw ptr (Rule P1 tracks ptrs within one function only)");
+  } else {
+    return xavAirSigTysErr(tail(tys), what);
+  }
+}
+
+/** Error for the first block whose parameter list holds an invalid AIR type, or nil. */
+/** @param {readonly unknown[]} blks @param {string} fnName @returns {(string | null)} */
+function xavAirBlkParamsValidErr(blks, fnName) {
+  if ((blks === null)) {
+    return null;
+  } else {
+    const e = xavAirDstsValidErr(nth(2n, head(blks)), "block parameter");
+    if ((e === null)) {
+      return xavAirBlkParamsValidErr(tail(blks), fnName);
+    } else {
+      return (fnName + "/" + nth(1n, head(blks)) + ": " + e);
+    }
+  }
+}
+
+/**
+ * Signature checks of one function: valid, ptr-free parameter and result types, and a var-results attribute only on
+ * the eight-val result signature the multiple-value protocol pads (xa-air-v-verify-fn-opts).
+ */
+/** @param {string} fnName @param {XaiStrList} ptys @param {XaiStrList} frets @param {boolean} vrP @returns {(string | null)} */
+function xavAirFnSigErr(fnName, ptys, frets, vrP) {
+  const e = al_or(
+    xavAirSigTysErr(ptys, "function parameter"),
+    () => al_or(
+      xavAirSigTysErr(frets, "function result"),
+      () => (
+        (al_truthy(vrP) &&
+          (!(al_equal(frets, ["val", "val", "val", "val", "val", "val", "val", "val"]))))
+          ? "var-results requires eight val result slots"
+          : null
+      )
+    )
+  );
+  if ((e === null)) {
+    return null;
+  } else {
+    return (fnName + ": " + e);
+  }
+}
+
+/** Collect each module function's `(param-types . result-types)` signature, rejecting duplicate function names. */
+/** @param {readonly unknown[]} fns @param {ReadonlyMap<string, unknown>} m @returns {[boolean, ReadonlyMap<string, unknown>, (string | null)]} */
+function xavAirCollectSigs(fns, m) {
+  if ((fns === null)) {
+    return [true, m, null];
+  } else {
+    const f = head(fns);
+    const nm = xavAirId(nth(1n, f));
+    if ((nm === null)) {
+      return xavAirCollectSigs(tail(fns), m);
+    } else if (m.has(nm)) {
+      return [null, m, ("duplicate AIR function '" + nm + "'")];
+    } else {
+      const [ok, ps, _e] = ((nth(2n, f) === null) ? [true, null, null] : xavAirParseParamsLoop(nth(2n, f), null));
+      if ((ok === null)) {
+        return xavAirCollectSigs(tail(fns), m);
+      } else {
+        return xavAirCollectSigs(tail(fns), mapPut(m, nm, cons(xavAirPairTys(ps, null), xavAirResultTys(nth(4n, f), null))));
+      }
+    }
+  }
+}
+
+/** Does any module-level `(attrs ...)` item of an air-module carry the `privileged` attribute (runtime modules only)? */
+/** @returns {boolean} */
+function xavAirModPrivilegedP(modForm) {
+  return xavAirItemsPrivilegedP(tail(tail(modForm)));
+}
+
+/** Scan module items for an `(attrs ... privileged ...)` item. */
+/** @returns {boolean} */
+function xavAirItemsPrivilegedP(items) {
+  if ((!pairp(items))) {
+    return null;
+  } else if ((pairp(head(items)) &&
+    al_equal(xavAirId(head(head(items))), "attrs") &&
+    al_truthy(xavAirListHasIdP(tail(head(items)), "privileged")))) {
+    return true;
+  } else {
+    return xavAirItemsPrivilegedP(tail(items));
+  }
+}
+
+/** Verify a single parsed AIR (func ...) form; `menv` is (vec op-map sig-map builtin-clo-set) for the type-discipline pass. */
+/** @param {XaiStrSet} fnEffMap @param {readonly unknown[]} menv */
+function xavAirVerifyFnForm(fform, fnEffMap, menv) {
   if ((!(pairp(fform) && al_equal(xavAirId(head(fform)), "func") && (xavListLen(fform) >= 6n)))) {
     return [null, "malformed (func ...) form"];
   } else {
@@ -6918,6 +9896,8 @@ function xavAirVerifyFnForm(fform, fnEffMap) {
         const [okBs, blks, b2i, b2a, b2h, errBs] = xavAirParseBlocksLoop(bforms, 0n, null, new Map(), new Map(), new Map(), fnName);
         if ((okBs === null)) {
           return [null, errBs];
+        } else if ((!((nth(2n, head(blks)) === null) || al_equal(nth(2n, head(blks)), fparams)))) {
+          return [null, (fnName + ": entry block parameters must be empty or mirror the function parameters")];
         } else {
           const [okCfg, succsM, predsM, errCfg] = xavAirBuildCfgLoop(blks, b2i, b2a, b2h, fnName, new Map(), new Map());
           if ((okCfg === null)) {
@@ -6939,13 +9919,47 @@ function xavAirVerifyFnForm(fform, fnEffMap) {
                 return [null, domConvErr];
               } else {
                 const domErr = xavAirCheckAllDom(blks, reach, domM, defBlk, defPos, fnName);
+                const frets = xavAirResultTys(nth(4n, fform), null);
+                const vrP = (
+                  pairp(body0)
+                    ? (
+                      pairp(head(body0))
+                        ? (
+                          al_equal(xavAirId(head(head(body0))), "attrs")
+                            ? xavAirListHasIdP(tail(head(body0)), "var-results")
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                );
+                const tenv = [
+                  al_at(menv, 0n),
+                  al_at(menv, 1n),
+                  valTy,
+                  xavAirBlkParamTys(blks, new Map()),
+                  frets,
+                  vrP,
+                  al_at(menv, 2n)
+                ];
+                const tyErr = (
+                  (domErr === null)
+                    ? al_or(
+                      xavAirFnSigErr(fnName, xavAirPairTys(fparams, null), frets, vrP),
+                      () => al_or(xavAirBlkParamsValidErr(blks, fnName), () => xavAirCheckBlksTypes(blks, tenv, fnName))
+                    )
+                    : null
+                );
                 if ((!(domErr === null))) {
                   return [null, domErr];
+                } else if ((!(tyErr === null))) {
+                  return [null, tyErr];
                 } else {
                   const blkM = xavAirIndexBlksM(blks, new Map());
                   const eDefd = xavAirP1AddParamPtrs(fparams, new Map());
                   const in0 = mapPut(new Map(), 0n, [eDefd, new Map(), new Map()]);
-                  const p1Err = xavAirP1WlLoop([0n], blkM, b2i, fnEffMap, in0, fnName, xavAirP1StepBound(xavListLen(blks)));
+                  const p1Steps = xavAirP1StepBound(xavListLen(blks), xavAirCountPtrVals(mapKeys(valTy), valTy, 0n));
+                  const p1Err = xavAirP1WlLoop([0n], blkM, b2i, fnEffMap, in0, fnName, p1Steps);
                   if ((!(p1Err === null))) {
                     return [null, p1Err];
                   } else {
@@ -7013,23 +10027,25 @@ function xavAirScanModItems(items, fns, fnEffMap) {
           return xavAirScanModItems(tail(items), cons(it, fns), mapPut(fnEffMap, fnName, allocP));
         }
       }
-    } else {
+    } else if ((pairp(it) && (al_equal(xavAirId(head(it)), "attrs") || al_equal(xavAirId(head(it)), "data")))) {
       return xavAirScanModItems(tail(items), fns, fnEffMap);
+    } else {
+      return [null, null, fnEffMap, ("unknown air-module item: " + xavTrunc(formatSexp(it), 80n))];
     }
   }
 }
 
 /** Verify every AIR `(func ...)` form in a module against `fn-eff-map`, stopping on the first failure and counting verified functions. */
-/** @param {readonly unknown[]} fns @param {XaiStrSet} fnEffMap @param {bigint} cnt @returns {[boolean, string, bigint]} */
-function xavAirVerifyFnsLoop(fns, fnEffMap, cnt) {
+/** @param {readonly unknown[]} fns @param {XaiStrSet} fnEffMap @param {bigint} cnt @param {readonly unknown[]} menv @returns {[boolean, string, bigint]} */
+function xavAirVerifyFnsLoop(fns, fnEffMap, cnt, menv) {
   if ((fns === null)) {
     return [true, "OK", cnt];
   } else {
-    const [ok, err] = xavAirVerifyFnForm(head(fns), fnEffMap);
+    const [ok, err] = xavAirVerifyFnForm(head(fns), fnEffMap, menv);
     if ((ok === null)) {
       return [null, err, cnt];
     } else {
-      return xavAirVerifyFnsLoop(tail(fns), fnEffMap, al_wrap((cnt + 1n)));
+      return xavAirVerifyFnsLoop(tail(fns), fnEffMap, al_wrap((cnt + 1n)), menv);
     }
   }
 }
@@ -7138,7 +10154,10 @@ function xavAirEffFixpt(fns, fnEffMap, iters) {
   }
 }
 
-/** Verify a parsed (air-module ...) S-expression */
+/**
+ * Verify a parsed (air-module ...) S-expression. Like xa-air-verify-str, only unprivileged modules verify: a module
+ * declaring the `privileged` attribute could otherwise use raw pointer ops the type discipline never admits.
+ */
 function xavAirVerifyMod(modForm) {
   return xavAirVerifyModOpts(modForm, null);
 }
@@ -7157,6 +10176,8 @@ function xavAirVerifyModOpts(modForm, allowEmpty) {
     const [okS, fns, fnEff0, errS] = xavAirScanModItems(tail(tail(modForm)), null, new Map());
     if ((okS === null)) {
       return [null, errS, 0n];
+    } else if (al_truthy(xavAirModPrivilegedP(modForm))) {
+      return [null, "air-module declares the privileged attr: alien-ir-verify checks unprivileged modules only", 0n];
     } else if (((fns === null) && al_truthy(allowEmpty))) {
       return [true, "OK", 0n];
     } else if ((fns === null)) {
@@ -7166,15 +10187,754 @@ function xavAirVerifyModOpts(modForm, allowEmpty) {
       if ((okE === null)) {
         return [null, errE, 0n];
       } else {
-        return xavAirVerifyFnsLoop(fns, fnEffMap, 0n);
+        const [okG, sigm, errG] = xavAirCollectSigs(fns, new Map());
+        if ((okG === null)) {
+          return [null, errG, 0n];
+        } else {
+          return xavAirVerifyFnsLoop(fns, fnEffMap, 0n, [
+            xavAirBuildOpMap(xavAirOpRows(), new Map()),
+            sigm,
+            xavAirBuildStrSet(xavAirBuiltinCloNames(), new Map())
+          ]);
+        }
       }
     }
   }
 }
 
-/** Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179). */
-/** @param {string} fnName @param {bigint} idx @param {XaiStrSet} localLbls @param {XaiStrSet} fnEntries */
-function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries) {
+/**
+ * True when label `lbl` lies in a namespace the runtime, its M4b trampolines or the assembler define labels in (besides
+ * `rt_*`, which xav-check-inst-bounds refuses): `_start` and every `_`-prefixed name, `xa_*`, `m4b_*`, `acr_*`, the
+ * trampoline dot-labels `.Lm4b_*`, `.Lrt_*` and `.Lxa_*`, the C `main` wrapper and JIT veneer labels `.Lx64_*`
+ * and `.Ljit_*`, and the backend's switch-lowering labels `.Lswd_*` / `.Lswdr_*` (the ACR pass recognizes a dispatch
+ * by them) and legacy case tables `.Lctbl_*` (a local code label table, xav-amir-code-ref-p). The direct ELF assembler
+ * resolves every label through one table for the whole program, where a later definition overwrites an earlier one
+ * (xa-lbl-put), so a dump may define none of them: its block could take over a runtime label (the entry point, an
+ * internal jump of rt_unwind_return) or its own jumps could land in the runtime.
+ */
+// local
+/** @returns {boolean} */
+function xavAmirRtReservedLblP(lbl) {
+  return (
+    stringp(lbl)
+      ? al_or(
+        xavStrStartsWithP(lbl, "_"),
+        () => al_or(
+          xavStrStartsWithP(lbl, "xa_"),
+          () => al_or(
+            xavStrStartsWithP(lbl, "m4b_"),
+            () => al_or(
+              xavStrStartsWithP(lbl, "acr_"),
+              () => al_or(
+                xavStrStartsWithP(lbl, ".Lm4b_"),
+                () => al_or(
+                  xavStrStartsWithP(lbl, ".Lrt_"),
+                  () => al_or(
+                    xavStrStartsWithP(lbl, ".Lxa_"),
+                    () => al_or(
+                      xavStrStartsWithP(lbl, ".Lx64_"),
+                      () => al_or(
+                        xavStrStartsWithP(lbl, ".Ljit_"),
+                        () => al_or(
+                          xavStrStartsWithP(lbl, ".Lswd_"),
+                          () => al_or(xavStrStartsWithP(lbl, ".Lswdr_"), () => xavStrStartsWithP(lbl, ".Lctbl_"))
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+      : null
+  );
+}
+
+/**
+ * True when a dump may define the string label `lbl` in .text: the AIR x86-64 backend names user code only with
+ * function entries (`xfn_<id>`, `xfn_lam_<id>`, `xfn___air_top_init`, `xfn:<name>`), the jump-table arm and default
+ * labels (`xjta_*`, `xjtd_*`) and numeric block labels, and hand-written MIR may add local `.L*` labels outside the
+ * runtime's dot namespaces (xav-amir-rt-reserved-lbl-p) that do not spell a numeric label's `.L#<n>` key; every other
+ * name (`main`, `alien_*`, and the .data objects `xstr_*`, `xclo_*`, `xjtbl_*`, `xsym_*`, `xq_*`, `xbig_*`, `xbx_*`,
+ * `xpc_*`, ...) would share the one assembler label table with a definition outside the dump.
+ */
+// local
+/** @returns {boolean} */
+function xavAmirTextLblOkP(lbl) {
+  return (
+    stringp(lbl)
+      ? al_or(
+        xavStrStartsWithP(lbl, "xfn_"),
+        () => al_or(
+          xavStrStartsWithP(lbl, "xfn:"),
+          () => al_or(
+            xavStrStartsWithP(lbl, "xjta_"),
+            () => al_or(
+              xavStrStartsWithP(lbl, "xjtd_"),
+              () => (
+                al_truthy(xavStrStartsWithP(lbl, ".L"))
+                  ? al_bool((!(al_truthy(xavStrContainsP(lbl, "#")))))
+                  : null
+              )
+            )
+          )
+        )
+      )
+      : null
+  );
+}
+
+/**
+ * True when `lbl` names an 8-byte .data slot the AIR backend loads a tagged Alien value from with `mov-rrip` (op 16):
+ * the `t` symbol and empty-string singletons and the program's interned symbol, bigint and quoted-constant slots,
+ * also behind an XAO object prefix (xav-rrip-nonfx-lbl-p, by exact namespace), never a code label of the dump, a C-ABI
+ * or M4b trampoline entry (`alien_*`, `main`, xav-amir-rt-tramp-code-lbl-p) nor a label of a runtime-reserved
+ * namespace dressed up as one (`rt_*`, `_*`, `xa_*`, `m4b_*`, `acr_*`, dot-labels).
+ */
+// local
+/** @param {XaiStrSet} codeLbls @returns {boolean} */
+function xavAmirRripValLblP(lbl, codeLbls) {
+  return (
+    stringp(lbl)
+      ? (
+        al_truthy(xavRripNonfxLblP(lbl))
+          ? (
+            al_bool((!((!(codeLbls === null)) && codeLbls.has(lbl)))) &&
+            (
+              al_equal(lbl, "rt_val_t") ||
+              (
+                al_equal(lbl, "rt_val_empty_str") ||
+                al_bool((!(al_truthy(xavStrStartsWithP(lbl, "rt_")) ||
+                  al_truthy(xavAmirRtReservedLblP(lbl)) ||
+                  al_truthy(xavAmirRtTrampCodeLblP(lbl)) ||
+                  al_truthy(xavStrStartsWithP(lbl, ".")))))
+              )
+            )
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * True when `lbl` names a raw data word user MIR may read rip-relative (op 16, value kind raw): the CPU feature flags
+ * the backend tests before AVX2/FMA and FSGSBASE paths, and the profiling counters `xpc_<fid>_c` / `xpc_<fid>_t`, which
+ * are also the only labels mov-ripr (op 17) may write.
+ */
+// local
+/** @param {XaiStrSet} codeLbls @returns {boolean} */
+function xavAmirRripRawLblP(lbl, codeLbls) {
+  return (
+    stringp(lbl)
+      ? (
+        (!((!(codeLbls === null)) && codeLbls.has(lbl)))
+          ? (
+            al_equal(lbl, "rt_has_avx2_fma")
+              ? true
+              : (al_equal(lbl, "rt_has_fsgsbase") ? true : xavStrStartsWithP(lbl, "xpc_"))
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * True when label `lbl` names code of the M4b trampolines entered only by the runtime itself (`_start`, the `m4b_*`
+ * helpers, `xa_init_program` and the static-quote fixups `xa_qs_*`) or a C-ABI entry the backend wraps around the
+ * program (`main` and the `--lib` exports `alien_*`), whose address unprivileged MIR may not take.
+ */
+// local
+/** @returns {boolean} */
+function xavAmirRtTrampCodeLblP(lbl) {
+  return (
+    stringp(lbl)
+      ? al_or(
+        xavStrStartsWithP(lbl, "_"),
+        () => al_or(
+          xavStrStartsWithP(lbl, "m4b_"),
+          () => (
+            al_equal(lbl, "xa_init_program")
+              ? true
+              : al_or(
+                xavStrStartsWithP(lbl, "xa_qs_"),
+                () => (al_equal(lbl, "main") ? true : xavStrStartsWithP(lbl, "alien_"))
+              )
+          )
+        )
+      )
+      : null
+  );
+}
+
+/**
+ * Internal runtime unwind, barrier, catch-hook, thread-start, context-switch and return-guard labels unprivileged MIR
+ * may never branch to, call, or address: each runs on a frame, register or thread layout only the runtime sets up
+ * (rt_try_catch / rt_sb_catch and the actor catch hooks rt_w2p_actor_catch / rt_acr_actor_catch reload the xa-try,
+ * sandbox or actor unwind state; rt_m4b_ur_arena_r15 is rt_unwind_return's arena step on the record in r9; the thread,
+ * worker and pool-job entries (`rt_*_entry`, `rt_*_main`, `rt_*_job`), the OS-thread and GC loops (`rt_*_loop`:
+ * rt_acr_node_conn_loop, rt_w2p_tcp_accept_loop, rt_w1s_gc_scan_minor_loop, ...) and the ACR worker routines
+ * (`rt_*_worker`: rt_acr_par_fut_worker, rt_acr_dio_spawn_worker, rt_acr_signal_worker, ...) expect a fresh stack,
+ * start descriptor or worker record; the ACR green-thread switch `rt_acr_ctx_*` and every `rt_lib_*` routine of the
+ * `--lib` C ABI (rt_lib_enter, rt_lib_run_init_on_tc, ...) load rsp/rbp/rip from memory, write the GS base or call a
+ * code pointer they are handed; the ACR thread-context and descriptor lifecycle wipes, frees, parks or finishes the
+ * context it is handed (rt_acr_clear_tc and rt_acr_clear_desc `rep stosq` at rdi, rt_acr_scrub_tc /
+ * rt_acr_scrub_qwords, every `rt_acr_tc_*` and `rt_acr_desc_*` routine, rt_acr_init_tc, the parks `rt_acr_park_*`
+ * and rt_acr_reactor_wait_park, rt_acr_actor_finish, rt_acr_finish_handoff, and the raw remap wrappers
+ * rt_acr_sys_mremap / rt_acr_madvise); the Tier-1 JIT installers (every `rt_w2s_jit_*` routine, such as
+ * rt_w2s_jit_cli_exec and rt_w2s_jit_cli_cleanup, rt_w2s_install_jit, rt_w2s_unpack_chunks and
+ * rt_w2s_cleanup_jit_chain) write and map code; rt_init_main_tc / rt_init_main_stk / rt_pal_init_fsgsbase set up the
+ * thread context), and every runtime-internal sublabel (an `rt_*` label with a dot, such as
+ * `rt_acr_ctx_switch.gs_done`). Audited by name against src/xa_acr*.aln and src/xa_air_rt*.aln.
+ */
+// local
+/** @returns {boolean} */
+function xavAmirInternalUnwindP(lbl) {
+  return (
+    stringp(lbl)
+      ? (
+        al_equal(lbl, "rt_catch_barrier")
+          ? true
+          : (
+            al_equal(lbl, "rt_sb_longjmp")
+              ? true
+              : (
+                al_equal(lbl, "rt_try_catch")
+                  ? true
+                  : (
+                    al_equal(lbl, "rt_sb_catch")
+                      ? true
+                      : (
+                        al_equal(lbl, "rt_tail_guard_ret")
+                          ? true
+                          : (
+                            al_equal(lbl, "rt_w2p_actor_catch")
+                              ? true
+                              : (
+                                al_equal(lbl, "rt_acr_actor_catch")
+                                  ? true
+                                  : (
+                                    al_equal(lbl, "rt_thr_pthread_start")
+                                      ? true
+                                      : (
+                                        al_equal(lbl, "rt_pal_pthread_trampoline")
+                                          ? true
+                                          : (
+                                            al_equal(lbl, "rt_pal_pthread_trampoline_prep")
+                                              ? true
+                                              : (
+                                                al_equal(lbl, "rt_pal_pthread_trampoline_fini")
+                                                  ? true
+                                                  : (
+                                                    al_equal(lbl, "rt_m4b_ur_arena_r15")
+                                                      ? true
+                                                      : (
+                                                        al_equal(lbl, "rt_init_main_tc")
+                                                          ? true
+                                                          : (
+                                                            al_equal(lbl, "rt_init_main_stk")
+                                                              ? true
+                                                              : (
+                                                                al_equal(lbl, "rt_pal_init_fsgsbase")
+                                                                  ? true
+                                                                  : (
+                                                                    al_equal(lbl, "rt_acr_clear_tc")
+                                                                      ? true
+                                                                      : (
+                                                                        al_equal(lbl, "rt_acr_clear_desc")
+                                                                          ? true
+                                                                          : (
+                                                                            al_equal(lbl, "rt_acr_init_tc")
+                                                                              ? true
+                                                                              : (
+                                                                                al_equal(lbl, "rt_acr_reactor_wait_park")
+                                                                                  ? true
+                                                                                  : (
+                                                                                    al_equal(lbl, "rt_acr_actor_finish")
+                                                                                      ? true
+                                                                                      : (
+                                                                                        al_equal(lbl, "rt_acr_finish_handoff")
+                                                                                          ? true
+                                                                                          : (
+                                                                                            al_equal(lbl, "rt_acr_sys_mremap")
+                                                                                              ? true
+                                                                                              : (
+                                                                                                al_equal(lbl, "rt_acr_madvise")
+                                                                                                  ? true
+                                                                                                  : (
+                                                                                                    al_equal(lbl, "rt_w2s_install_jit")
+                                                                                                      ? true
+                                                                                                      : (
+                                                                                                        al_equal(lbl, "rt_w2s_unpack_chunks")
+                                                                                                          ? true
+                                                                                                          : (
+                                                                                                            al_equal(lbl, "rt_w2s_cleanup_jit_chain")
+                                                                                                              ? true
+                                                                                                              : (
+                                                                                                                al_truthy(xavStrStartsWithP(lbl, "rt_"))
+                                                                                                                  ? al_or(
+                                                                                                                    xavStrStartsWithP(lbl, "rt_acr_ctx_"),
+                                                                                                                    () => al_or(
+                                                                                                                      xavStrStartsWithP(lbl, "rt_lib_"),
+                                                                                                                      () => al_or(
+                                                                                                                        xavStrStartsWithP(lbl, "rt_acr_tc_"),
+                                                                                                                        () => al_or(
+                                                                                                                          xavStrStartsWithP(lbl, "rt_acr_desc_"),
+                                                                                                                          () => al_or(
+                                                                                                                            xavStrStartsWithP(lbl, "rt_acr_scrub_"),
+                                                                                                                            () => al_or(
+                                                                                                                              xavStrStartsWithP(lbl, "rt_acr_park_"),
+                                                                                                                              () => al_or(
+                                                                                                                                xavStrStartsWithP(lbl, "rt_w2s_jit_"),
+                                                                                                                                () => al_or(
+                                                                                                                                  xavStrContainsP(lbl, "."),
+                                                                                                                                  () => al_or(
+                                                                                                                                    xavStrEndsWithP(lbl, "_entry"),
+                                                                                                                                    () => al_or(
+                                                                                                                                      xavStrEndsWithP(lbl, "_main"),
+                                                                                                                                      () => al_or(
+                                                                                                                                        xavStrEndsWithP(lbl, "_job"),
+                                                                                                                                        () => al_or(xavStrEndsWithP(lbl, "_loop"), () => xavStrEndsWithP(lbl, "_worker"))
+                                                                                                                                      )
+                                                                                                                                    )
+                                                                                                                                  )
+                                                                                                                                )
+                                                                                                                              )
+                                                                                                                            )
+                                                                                                                          )
+                                                                                                                        )
+                                                                                                                      )
+                                                                                                                    )
+                                                                                                                  )
+                                                                                                                  : null
+                                                                                                              )
+                                                                                                          )
+                                                                                                      )
+                                                                                                  )
+                                                                                              )
+                                                                                          )
+                                                                                      )
+                                                                                  )
+                                                                              )
+                                                                          )
+                                                                      )
+                                                                  )
+                                                              )
+                                                          )
+                                                      )
+                                                  )
+                                              )
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+      : null
+  );
+}
+
+/**
+ * Labels whose address unprivileged MIR may never materialize via `lea-rip` (op 15) or a quad-label data word (op 47):
+ * non-returning trap/unwind trampolines (including `rt_unwind_return`, `rt_bad_ret`, `rt_b_error`, `rt_err_*`,
+ * `rt_sb_do_longjmp`), internal unwind/barrier/catch-hook/thread-start/return-guard labels, the trampolines that
+ * transfer to a code address passed in a register (xav-amir-tramp-target-reg, so no indirect call bypasses that
+ * register's check), M4b trampoline code only the runtime enters (xav-amir-rt-tramp-code-lbl-p), and non-local
+ * dot-labels (e.g. `.Lm4b_ur_noar` inside `rt_unwind_return`).
+ */
+// local
+/** @param {XaiStrSet} localLbls @returns {boolean} */
+function xavAmirForbidLripP(lbl, localLbls) {
+  if (al_truthy(xavTrapLabelP(lbl))) {
+    return true;
+  } else if (al_truthy(xavAmirInternalUnwindP(lbl))) {
+    return true;
+  } else if ((!stringp(lbl))) {
+    return null;
+  } else if ((al_equal(lbl, "rt_tail_guard") || al_equal(lbl, "rt_tail_guard_chk"))) {
+    return true;
+  } else if (al_truthy(xavAmirRtTrampCodeLblP(lbl))) {
+    return true;
+  } else if ((xavAmirTrampTargetReg(lbl) >= 0n)) {
+    return true;
+  } else if ((al_truthy(xavStrStartsWithP(lbl, ".")) && (!localLbls.has(xavLblKey(lbl))))) {
+    return true;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when `lbl` is a code label some function of the dump defines in its instruction stream (code-lbls) that is
+ * neither a function entry nor defined in the current function (local-lbls): the inside of another function, which
+ * no rip-relative reference may name (its blocks are verified only in that function's own states).
+ */
+// local
+/** @param {XaiStrSet} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @returns {boolean} */
+function xavAmirForeignCodeLblP(lbl, localLbls, fnEntries, codeLbls) {
+  return (
+    (stringp(lbl) || numberp(lbl))
+      ? (() => {
+        const k = xavLblKey(lbl);
+        return (al_bool(codeLbls.has(k)) && (al_bool((!fnEntries.has(k))) && al_bool((!localLbls.has(k)))));
+      })()
+      : null
+  );
+}
+
+/** True when byte `c` is an ASCII letter or digit, the bytes of an XAO object prefix (xav-amir-objpfx-len). */
+// local
+/** @param {bigint} c @returns {boolean} */
+function xavAmirAlnumByteP(c) {
+  return (
+    (al_bool((c >= 48n)) && al_bool((c <= 57n))) ||
+    ((al_bool((c >= 65n)) && al_bool((c <= 90n))) || (al_bool((c >= 97n)) && al_bool((c <= 122n))))
+  );
+}
+
+/** Index of the first byte of `s` at or after `i` (below `n`) that is no ASCII letter or digit, or `n`. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
+function xavAmirAlnumEnd(s, i, n) {
+  if (((i < n) && al_truthy(xavAmirAlnumByteP(al_at(s, i))))) {
+    return xavAmirAlnumEnd(s, al_wrap((i + 1n)), n);
+  } else {
+    return i;
+  }
+}
+
+/** Index of the first byte of `s` at or after `i` (below `n`) that is no ASCII digit, or `n`. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
+function xavAmirDigitEnd(s, i, n) {
+  if (((i < n) && (al_at(s, i) >= 48n) && (al_at(s, i) <= 57n))) {
+    return xavAmirDigitEnd(s, al_wrap((i + 1n)), n);
+  } else {
+    return i;
+  }
+}
+
+/**
+ * Index past the `_`-ended all-digit groups of `s` from `i` (below `n`): the `<idx>_` suffix the linker appends to an
+ * object prefix whose hash another unit already took (`o<hash>_<idx>_`).
+ */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
+function xavAmirDigitGroupsEnd(s, i, n) {
+  const e = xavAmirDigitEnd(s, i, n);
+  if (((e > i) && (e < n) && (al_at(s, e) === 95n))) {
+    return xavAmirDigitGroupsEnd(s, al_wrap((e + 1n)), n);
+  } else {
+    return i;
+  }
+}
+
+/**
+ * Length of the XAO object prefix label `lbl` starts with, or 0 when it has none: xa-obj-sym, xa-fn-lbl-of and
+ * xa-clo-lbl-of spell a unit's labels `<prefix><ns><rest>` with an object prefix of letters and digits ended by `_`,
+ * behind at most one leading `_` and followed by any `_`-ended all-digit groups (`std_`, `o<hash>_`, `o<hash>_2_`,
+ * `_rt_`). A prefix never holds the `:` that ends a function namespace (`xfn:<name>`, `xclo:<name>`), never starts
+ * with `x` (a namespace of its own: `xfn_<id>`, `xclo_lam_*`) and is never the C export namespace `alien_`, whose rest
+ * is a user function name.
+ */
+// local
+/** @param {string} lbl @returns {bigint} */
+function xavAmirObjpfxLen(lbl) {
+  const n = al_len(lbl);
+  const s = (((n > 0n) && (al_at(lbl, 0n) === 95n)) ? 1n : 0n);
+  const e = xavAmirAlnumEnd(lbl, s, n);
+  if (((e > s) &&
+    (e < n) &&
+    (al_at(lbl, e) === 95n) &&
+    (!(al_at(lbl, s) === 120n)) &&
+    (!((al_wrap((e - s)) === 5n) && al_truthy(stringEqAt(lbl, s, "alien")))))) {
+    return xavAmirDigitGroupsEnd(lbl, al_wrap((e + 1n)), n);
+  } else {
+    return 0n;
+  }
+}
+
+/**
+ * True when label `lbl` lies in the user namespace `ns` (`xstr_`, `xfn_`, `xfn:`, ...): `ns` starts the label, bare or
+ * right behind its XAO object prefix (xav-amir-objpfx-len). A namespace spelled anywhere else, inside a user function
+ * name (`xclo:foo_xfn_1`, `xfn:foo_xsym_1`, `alien_xq_1`) or after another namespace (`xfn_foo_xbig_1`), never counts,
+ * so a label lies in one namespace at most.
+ */
+// local
+/** @param {string} lbl @param {string} ns @returns {boolean} */
+function xavAmirUserNsP(lbl, ns) {
+  return stringEqAt(lbl, xavAmirObjpfxLen(lbl), ns);
+}
+
+/**
+ * True when label `lbl` names a static data object the AIR backend materializes with lea-rip only to tag it at once: a
+ * string or byte vector `xstr_*` / `xbx_*` (the raw `xbx_dr_*` bytes included, which are never tagged), a closure
+ * `xclo_*` / `xclo:*` (by exact namespace, xav-amir-user-ns-p, so the closure `xclo:foo_xfn_1` of a function named
+ * `foo_xfn_1` is one) or a static builtin closure `rt_clo_*` (but the code routines rt_clo_name and
+ * rt_clo_name_in_table), never a code label of the dump, a function entry name or another runtime-reserved label. Its
+ * raw address counts as a local code label (fpm key 36, xav-amir-llbl-step) until its static-object tag
+ * (xav-static-data-tag-p) makes it a value, so no call, jump, trampoline, store, delivery or catch handler takes it
+ * as code and every word read through it is marked too (data bytes are never code).
+ */
+// local
+/** @param {XaiStrSet} codeLbls @returns {boolean} */
+function xavAmirStaticObjLblP(lbl, codeLbls) {
+  return (
+    stringp(lbl)
+      ? (
+        (!((!(codeLbls === null)) && codeLbls.has(xavLblKey(lbl))))
+          ? (
+            (!(al_truthy(xavAmirUserNsP(lbl, "xfn_"))))
+              ? (
+                (!(al_truthy(xavAmirUserNsP(lbl, "xfn:"))))
+                  ? al_or(
+                    (
+                      al_truthy(xavStrStartsWithP(lbl, "rt_clo_"))
+                        ? (
+                          al_bool((!(al_equal(lbl, "rt_clo_name")))) &&
+                          al_bool((!(al_equal(lbl, "rt_clo_name_in_table"))))
+                        )
+                        : null
+                    ),
+                    () => (
+                      (!(al_truthy(xavStrStartsWithP(lbl, "rt_"))))
+                        ? (
+                          (!(al_truthy(xavStrStartsWithP(lbl, "."))))
+                            ? (
+                              (!al_truthy(xavAmirRtReservedLblP(lbl)))
+                                ? al_or(
+                                  xavAmirUserNsP(lbl, "xstr_"),
+                                  () => al_or(
+                                    xavAmirUserNsP(lbl, "xbx_"),
+                                    () => al_or(xavAmirUserNsP(lbl, "xclo_"), () => xavAmirUserNsP(lbl, "xclo:"))
+                                  )
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * True when lea-rip (op 15) may materialize label `lbl`, the classes AIR MIR takes the address of: a label of the
+ * current function (local-lbls: a catch handler, jump-table arm or the own entry), a function entry of the dump or, by
+ * name, of another unit (`xfn_*` / `xfn:*`), a jump table (`xjtbl_*`), a static data object
+ * (xav-amir-static-obj-lbl-p) and the two dispatchers a ret-guarded `tailcall.rt` hands rt_tail_guard in r11
+ * (rt_b_apply, rt_b_funcall). Never any other runtime routine or data word (`rt_sa_main_tc`, `rt_val_t`,
+ * `rt_has_fsgsbase`, `rt_b_cons`, ...), a value slot or counter (`xsym_*`, `xq_*`, `xpc_*`), a runtime-reserved
+ * namespace (`acr_*`, `xa_*`, `m4b_*`, `_*`, dot-labels) or a numeric label the current function does not define.
+ */
+// local
+/** @param {XaiStrSet} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @returns {boolean} */
+function xavAmirLripLblOkP(lbl, localLbls, fnEntries, codeLbls) {
+  if ((!(stringp(lbl) || numberp(lbl)))) {
+    return null;
+  } else if (localLbls.has(xavLblKey(lbl))) {
+    return true;
+  } else if (fnEntries.has(xavLblKey(lbl))) {
+    return true;
+  } else if (numberp(lbl)) {
+    return null;
+  } else if ((al_equal(lbl, "rt_b_apply") || al_equal(lbl, "rt_b_funcall"))) {
+    return true;
+  } else if (al_truthy(xavAmirStaticObjLblP(lbl, codeLbls))) {
+    return true;
+  } else if ((al_truthy(xavStrStartsWithP(lbl, "rt_")) ||
+    al_truthy(xavStrStartsWithP(lbl, ".")) ||
+    al_truthy(xavAmirRtReservedLblP(lbl)))) {
+    return null;
+  } else {
+    return al_or(
+      xavAmirUserNsP(lbl, "xfn_"),
+      () => al_or(xavAmirUserNsP(lbl, "xfn:"), () => xavAmirUserNsP(lbl, "xjtbl_"))
+    );
+  }
+}
+
+/** True when string `s` is an element of the string list `xs`. */
+// local
+/** @param {string} s @param {readonly unknown[]} xs @returns {boolean} */
+function xavAmirStrInP(s, xs) {
+  if ((xs === null)) {
+    return null;
+  } else if (al_equal(head(xs), s)) {
+    return true;
+  } else {
+    return xavAmirStrInP(s, tail(xs));
+  }
+}
+
+/**
+ * The runtime .data/.bss words outside the data families of xav-amir-rt-data-lbl-p: the globals the JIT symbol table
+ * exports (xa-air-rt-jit-syms-from in src/xa_air_rt.aln), the other `'data` words of src/xa_air_rt_pal.aln and the
+ * data quads of src/xa_comp_mod.aln.
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavAmirRtDataGlobals() {
+  return [
+    "rt_static_roots_start",
+    "rt_static_roots_end",
+    "rt_str_empty",
+    "rt_user_cli_list",
+    "rt_cli_call_args",
+    "rt_cli_argc",
+    "rt_cli_argv",
+    "rt_cli_envp",
+    "rt_jit_symtab",
+    "rt_dyn_roots_head",
+    "rt_mut_roots_head",
+    "rt_const_roots_head",
+    "rt_arena_stack",
+    "rt_rem_head",
+    "rt_main_stk_limit",
+    "rt_const_frozen",
+    "rt_perm_lock",
+    "rt_perm_ptr",
+    "rt_perm_end",
+    "rt_perm_chunk_head",
+    "rt_sym_lock",
+    "rt_sym_buckets",
+    "rt_hash_seed",
+    "rt_semi_size",
+    "rt_multicore_active",
+    "rt_weak_swept",
+    "rt_node_id",
+    "rt_next_local_id",
+    "rt_actor_lock",
+    "rt_actor_buckets",
+    "rt_mon_fl_lock",
+    "rt_mon_freelist",
+    "rt_msg_slab_lock",
+    "rt_msg_slab_head",
+    "rt_msg_slab_cnt",
+    "rt_xf_blk_lock",
+    "rt_xf_blk_head",
+    "rt_xf_blk_cnt",
+    "rt_dead_thr_lock",
+    "rt_dead_thr_head",
+    "rt_nur_rsv_base",
+    "rt_nur_rsv_end",
+    "rt_pool_lock",
+    "rt_pool_inited",
+    "rt_pool_nworkers",
+    "rt_pool_wake_seq",
+    "rt_pool_stop",
+    "rt_pool_l0_lock",
+    "rt_pool_l0_job",
+    "rt_pool_l0_gen",
+    "rt_pool_l0_done",
+    "rt_pool_l0_scratch",
+    "rt_pool_l0_inline_job",
+    "rt_pool_l1_lock",
+    "rt_pool_l1_job",
+    "rt_pool_l1_done",
+    "rt_pool_l1_helpers",
+    "rt_pool_l1_inline_job",
+    "rt_pool_fut_lock",
+    "rt_pool_fut_ring",
+    "rt_pool_fut_head",
+    "rt_pool_fut_tail",
+    "rt_peer_lock",
+    "rt_peer_buckets",
+    "rt_listen_fd",
+    "rt_listen_port",
+    "rt_tcp_conn_cnt",
+    "rt_remote_pend",
+    "rt_cpend_next",
+    "rt_conn_pend",
+    "rt_hs_next",
+    "rt_hs_slots",
+    "rt_ux_fd_lock",
+    "rt_ux_fd_generation",
+    "rt_unix_fd_tab",
+    "rt_shm_generation",
+    "rt_shm_tab",
+    "rt_proc_lock",
+    "rt_proc_generation",
+    "rt_rl_stdin_poison",
+    "rt_proc_tab",
+    "rt_pal_futex_table"
+  ];
+}
+
+/**
+ * True when label `lbl` names a runtime data word or static object rather than code, which no direct call or jump may
+ * target (its bytes are no instructions): the data tables `rt_d_*` (every `'data` declaration of the AIR runtime), the
+ * feature flags `rt_has_*`, the main thread-context saves `rt_sa_*`, the option words `rt_opt_*`, the static builtin
+ * closures `rt_clo_*` (but the code routines rt_clo_name and rt_clo_name_in_table) and `rt_acr_clo_*`, the value
+ * slots rt_val_t and rt_val_empty_str, and the globals of xav-amir-rt-data-globals (`rt_lib_*` data is internal
+ * already, xav-amir-internal-unwind-p). Audited by name against src/xa_air_rt*.aln, src/xa_acr_runtime.aln and
+ * src/xa_comp_mod.aln.
+ */
+// local
+/** @returns {boolean} */
+function xavAmirRtDataLblP(lbl) {
+  return (
+    stringp(lbl)
+      ? (
+        al_truthy(xavStrStartsWithP(lbl, "rt_"))
+          ? al_or(
+            xavStrStartsWithP(lbl, "rt_d_"),
+            () => al_or(
+              xavStrStartsWithP(lbl, "rt_has_"),
+              () => al_or(
+                xavStrStartsWithP(lbl, "rt_sa_"),
+                () => al_or(
+                  xavStrStartsWithP(lbl, "rt_opt_"),
+                  () => al_or(
+                    xavStrStartsWithP(lbl, "rt_acr_clo_"),
+                    () => al_or(
+                      (
+                        al_truthy(xavStrStartsWithP(lbl, "rt_clo_"))
+                          ? (
+                            al_bool((!(al_equal(lbl, "rt_clo_name")))) &&
+                            al_bool((!(al_equal(lbl, "rt_clo_name_in_table"))))
+                          )
+                          : null
+                      ),
+                      () => (
+                        al_equal(lbl, "rt_val_t")
+                          ? true
+                          : (al_equal(lbl, "rt_val_empty_str") ? true : xavAmirStrInP(lbl, xavAmirRtDataGlobals()))
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176,
+ * FSGSBASE 177..178, paddb 179);
+ * `code-lbls` holds every code label of the dump (xav-amir-collect-code-lbls).
+ */
+/** @param {string} fnName @param {bigint} idx @param {XaiStrSet} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls */
+function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls) {
   if ((!pairp(ins))) {
     return (fnName + "@" + al_str(idx) + ": MIR instruction is not a list");
   } else {
@@ -7183,10 +10943,12 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries) {
     if (((!numberp(op)) || (op < 0n) || (op > 179n) || (op === 146n) || (op === 147n) || (op === 149n))) {
       return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..179: " + al_str(op));
     } else if (((op === 177n) || (op === 178n))) {
-      if (((alen === 2n) && al_truthy(xavRegOkP(nth(1n, ins))))) {
-        return null;
-      } else {
+      if ((!((alen === 2n) && al_truthy(xavRegOkP(nth(1n, ins)))))) {
         return (fnName + "@" + al_str(idx) + ": invalid FSGSBASE reg operand in op " + al_str(op));
+      } else if ((op === 177n)) {
+        return (fnName + "@" + al_str(idx) + ": forbidden rdgsbase: the GS base is the thread-context pointer");
+      } else {
+        return (fnName + "@" + al_str(idx) + ": forbidden wrgsbase: the GS base is the thread-context pointer");
       }
     } else if ((((op >= 164n) && (op <= 170n)) || (op === 173n))) {
       if (((alen === 3n) && al_truthy(xavRegOkP(nth(1n, ins))) && al_truthy(xavRegOkP(nth(2n, ins))))) {
@@ -7354,6 +11116,14 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries) {
       } else {
         return (fnName + "@" + al_str(idx) + ": invalid xor-rr32 operands");
       }
+    } else if (((op === 0n) && (alen === 2n) && al_truthy(xavAmirRtReservedLblP(nth(1n, ins))))) {
+      return (fnName + "@" + al_str(idx) + ": forbidden label definition in a runtime-reserved namespace: " + al_str(nth(1n, ins)));
+    } else if (((op === 0n) &&
+      (alen === 2n) &&
+      stringp(nth(1n, ins)) &&
+      (!(al_truthy(xavStrStartsWithP(nth(1n, ins), "rt_")))) &&
+      (!(al_truthy(xavAmirTextLblOkP(nth(1n, ins))))))) {
+      return (fnName + "@" + al_str(idx) + ": forbidden label definition outside the user code namespaces: " + al_str(nth(1n, ins)));
     } else if ((((op === 5n) || (op === 6n)) &&
       (alen === 3n) &&
       al_truthy(xavValidCcP(nth(1n, ins))) &&
@@ -7361,6 +11131,55 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries) {
       (!(localLbls.has(xavLblKey(nth(2n, ins))))) &&
       fnEntries.has(xavLblKey(nth(2n, ins))))) {
       return null;
+    } else if ((op === 15n)) {
+      if ((!((alen === 3n) &&
+        al_truthy(xavRegOkP(nth(1n, ins))) &&
+        al_truthy(xavLblOperandOkP(nth(2n, ins)))))) {
+        return (fnName + "@" + al_str(idx) + ": invalid rip-load operand in op 15");
+      } else if (al_truthy(xavAmirForbidLripP(nth(2n, ins), localLbls))) {
+        return (fnName + "@" + al_str(idx) + ": forbidden lea-rip of trap/unwind/non-local label: " + al_str(nth(2n, ins)));
+      } else if (al_truthy(xavAmirForeignCodeLblP(nth(2n, ins), localLbls, fnEntries, codeLbls))) {
+        return (fnName + "@" + al_str(idx) + ": rip-relative reference to another function's internal code label: " + al_str(nth(2n, ins)));
+      } else if ((!(al_truthy(xavAmirLripLblOkP(nth(2n, ins), localLbls, fnEntries, codeLbls))))) {
+        return (fnName + "@" + al_str(idx) + ": forbidden lea-rip of a label outside the user code and static data namespaces: " + al_str(nth(2n, ins)));
+      } else {
+        return null;
+      }
+    } else if (((op === 16n) &&
+      (alen === 3n) &&
+      al_truthy(xavAmirForeignCodeLblP(nth(2n, ins), localLbls, fnEntries, codeLbls)))) {
+      return (fnName + "@" + al_str(idx) + ": rip-relative reference to another function's internal code label: " + al_str(nth(2n, ins)));
+    } else if (((op === 17n) &&
+      (alen === 3n) &&
+      al_truthy(xavAmirForeignCodeLblP(nth(1n, ins), localLbls, fnEntries, codeLbls)))) {
+      return (fnName + "@" + al_str(idx) + ": rip-relative reference to another function's internal code label: " + al_str(nth(1n, ins)));
+    } else if (((op === 16n) &&
+      (alen === 3n) &&
+      (!(al_truthy(xavAmirRripValLblP(nth(2n, ins), codeLbls)))) &&
+      (!(al_truthy(xavAmirRripRawLblP(nth(2n, ins), codeLbls)))))) {
+      return (fnName + "@" + al_str(idx) + ": forbidden mov-rrip of a label that is no value slot, flag or counter: " + al_str(nth(2n, ins)));
+    } else if (((op === 17n) &&
+      (alen === 3n) &&
+      (!(stringp(nth(1n, ins)) && al_truthy(xavStrStartsWithP(nth(1n, ins), "xpc_")))))) {
+      return (fnName + "@" + al_str(idx) + ": forbidden mov-ripr to a label that is no profiling counter: " + al_str(nth(1n, ins)));
+    } else if (((op === 47n) &&
+      (alen === 2n) &&
+      al_truthy(xavLblOperandOkP(nth(1n, ins))) &&
+      (al_truthy((() => {
+          const k = xavLblKey(nth(1n, ins));
+          return (al_bool(codeLbls.has(k)) && al_bool((!fnEntries.has(k))));
+        })()) ||
+        al_truthy(xavAmirForbidLripP(nth(1n, ins), localLbls)) ||
+        (!(al_truthy(xavAmirLripLblOkP(nth(1n, ins), localLbls, fnEntries, codeLbls))))))) {
+      return (fnName + "@" + al_str(idx) + ": quad-label data word names a non-entry code label or forbidden runtime label: " + al_str(nth(1n, ins)));
+    } else if ((((op === 7n) || (op === 8n) || (op === 9n)) &&
+      (alen === 2n) &&
+      al_truthy(xavAmirInternalUnwindP(nth(1n, ins))))) {
+      return (fnName + "@" + al_str(idx) + ": forbidden branch/call to internal runtime unwind trampoline: " + al_str(nth(1n, ins)));
+    } else if ((((op === 7n) || (op === 8n) || (op === 9n)) &&
+      (alen === 2n) &&
+      al_truthy(xavAmirRtDataLblP(nth(1n, ins))))) {
+      return (fnName + "@" + al_str(idx) + ": forbidden branch/call to a runtime data label: " + al_str(nth(1n, ins)));
     } else {
       return xavCheckInstBounds(ins, fnName, idx, localLbls, fnEntries);
     }
@@ -7368,27 +11187,31 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries) {
 }
 
 /** Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function. */
-/** @param {readonly unknown[]} insts @param {bigint} idx @param {string} fnName @param {XaiStrSet} localLbls @param {XaiStrSet} fnEntries */
-function xavAmirCheckBoundsLoop(insts, idx, fnName, localLbls, fnEntries) {
+/** @param {readonly unknown[]} insts @param {bigint} idx @param {string} fnName @param {XaiStrSet} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls */
+function xavAmirCheckBoundsLoop(insts, idx, fnName, localLbls, fnEntries, codeLbls) {
   if ((insts === null)) {
     return null;
   } else {
-    const e = xavAmirCheckInstBounds(head(insts), fnName, idx, localLbls, fnEntries);
+    const e = xavAmirCheckInstBounds(head(insts), fnName, idx, localLbls, fnEntries, codeLbls);
     if ((!(e === null))) {
       return e;
     } else {
-      return xavAmirCheckBoundsLoop(tail(insts), al_wrap((idx + 1n)), fnName, localLbls, fnEntries);
+      return xavAmirCheckBoundsLoop(tail(insts), al_wrap((idx + 1n)), fnName, localLbls, fnEntries, codeLbls);
     }
   }
 }
 
-/** RW masks extending xav-inst-rw-masks for R5 opcodes 140..150 */
+/**
+ * RW masks extending xav-inst-rw-masks for R5 opcodes 140..150: setcc (140) writes only the low byte of its register
+ * and keeps bits 8..63, so it reads that register as well (like movzx-rb 141).
+ */
 function xavAmirRwMasks(ins) {
   const op = head(ins);
   switch (op) {
     case 140n:
     {
-      return [0n, xavBit(nth(2n, ins)), 0n, 0n];
+      const b = xavBit(nth(2n, ins));
+      return [b, b, 0n, 0n];
     }
     case 141n:
     {
@@ -7466,7 +11289,10 @@ function xavAmirMemInfo(ins) {
  *   7: saved-offs    (HAMT map of reg-id -> rbp-off where callee-saved reg was saved)
  *   8: aux           (48-bit packed provenance masks: bits 0..15 = hdr-mask, bits 16..31 = fx-mask, bits 32..47 = untag-mask)
  *   9: nfx           (16-bit mask of GPRs holding known non-fixnum tagged values: nil=7, pointers, symbols)
- *  10: fp-map        (HAMT map of GPR -> entry_rsp-relative i64 offset or 'raw for rbp/rsp-derived pointer copies)
+ *  10: fp-map        (HAMT map of GPR -> entry_rsp-relative i64 offset or 'raw for rbp/rsp-derived pointer copies;
+ *                     keys 16..31 hold the catch-record provenance of GPR key-16, see xav-fpm-tc-kind; keys 32..34
+ *                     the catch-chain facts, xav-fpm-drop-catch-facts; key 35 the catch stack, xav-amir-cstack-step;
+ *                     keys 36 and 37 the local-code-label and exact-label-address GPR masks, xav-amir-llbl-step)
  */
 /** @param {bigint} rsp @param {bigint} nslots @param {bigint} flags @param {bigint} amask @param {bigint} r12b @param {bigint} vk @param {XaiRslotsMap} rslots @param {XaiIntIntMap} soffs @param {bigint} aux @param {bigint} nfx @param {XaiFpMap} fpm @returns {readonly unknown[]} */
 function xavAmirMkSt(rsp, nslots, flags, amask, r12b, vk, rslots, soffs, aux, nfx, fpm) {
@@ -7791,7 +11617,10 @@ function xavAmirStEqP(s1, s2) {
   );
 }
 
-/** Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots MUST match! */
+/**
+ * Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots and the catch
+ * records this function installed (fpm key 35) MUST match!
+ */
 /** @param {readonly unknown[]} old @param {readonly unknown[]} new_ @param {string} fnName @param {bigint} blk @returns {[boolean, unknown]} */
 function xavAmirStMerge(old, new_, fnName, blk) {
   const rsp1 = nth(0n, old);
@@ -7808,6 +11637,8 @@ function xavAmirStMerge(old, new_, fnName, blk) {
     return [null, (fnName + " blk#" + al_str(blk) + ": MIR nslots mismatch at merge (" + al_str(ns1) + " vs " + al_str(ns2) + ")")];
   } else if ((!(al_truthy(xavAmirSoffsEqP(nth(7n, old), nth(7n, new_)))))) {
     return [null, (fnName + " blk#" + al_str(blk) + ": MIR saved-root slot offsets mismatch at merge")];
+  } else if ((!(al_equal(al_map_get_or(nth(10n, old), 35n, null), al_map_get_or(nth(10n, new_), 35n, null))))) {
+    return [null, (fnName + " blk#" + al_str(blk) + ": MIR catch record nesting mismatch at merge")];
   } else {
     const structFl = (fl1 & 1087n);
     const dirtyFl = ((fl1 | fl2) & 448n);
@@ -7937,15 +11768,38 @@ function xavTcValueOffP(off) {
 }
 
 /**
+ * True when a 64-bit load of `[base+disp]` through TC provenance `p` does not read an aligned Alien-value word
+ * (xav-tc-value-off-p through the exact TC base 'tcb): raw TC words (gs:[328] fuel, gs:[216] mv-count, nursery/FFI
+ * heap bounds, catch-record fields including `[ctop+24]`), unaligned TC slices and unknown offsets all load raw (2).
+ */
+// local
+/** @returns {boolean} */
+function xavTcRawLoadP(p, disp) {
+  if ((p === null)) {
+    return null;
+  } else if ((pairp(p) &&
+    al_eq(head(p), sym("tcb")) &&
+    numberp(tail(p)) &&
+    numberp(disp) &&
+    (disp >= -1000000000n) &&
+    (disp <= 1000000000n))) {
+    return al_bool((!(al_truthy(xavTcValueOffP(al_wrap((tail(p) + disp)))))));
+  } else {
+    return true;
+  }
+}
+
+/**
  * True when an AIR MIR load leaves a word that is never an Alien value in its destination, which must then be raw (2)
  * rather than "any" (3), so it can neither enter a GC root nor serve as a header-untag base (R2-03): a frame header or
  * caller-frame word (the [rbp-8] slot count, saved rbp, return address, anything above, an unaligned frame word, or any
  * unframed rbp/rsp/fp-copy stack load), a frame slot still marked 'uninit since `sub rsp` reserved it (`rc-frame` nil:
  * outside running-count frames, where 'uninit only ever means never written; a running-count frame also marks slots
  * left unscanned across a GC call 'uninit, and the compiler legitimately keeps fixnums there), a loaded heap-object
- * header word (`aux1`: provenance after the load), or a thread-context word outside xav-tc-value-off-p, the TC base
- * gs:[0] and unaligned offsets included. Covers mov-rm (2), mov-rgs (70), SIB loads (44) and lock xadd / xchg / cmpxchg
- * (72..74) on the frame. A load through any other raw base stays "any": the backend addresses heap fields through raw
+ * header word (`aux1`: provenance after the load), or a thread-context word outside xav-tc-value-off-p (both direct
+ * gs: and 'tcb-based loads, unaligned offsets, catch-record words and unknown TC offsets included, plus any SIB load
+ * with a frame- or TC-derived base or index). Covers mov-rm (2), mov-rgs (70), SIB loads (44) and lock xadd / xchg /
+ * cmpxchg (72..74). A load through any other raw base stays "any": the backend addresses heap fields through raw
  * `lea r, [obj + off - tag]` pointers.
  */
 /** @param {readonly unknown[]} ins @param {bigint} rsp @param {boolean} framed @param {boolean} rcFrame @param {XaiRslotsMap} rslots @param {bigint} aux1 @param {XaiFpMap} fpm @returns {boolean} */
@@ -7970,13 +11824,28 @@ function xavAmirRawLoadP(ins, rsp, framed, rcFrame, rslots, aux1, fpm) {
       );
     } else if (numberp(be)) {
       return true;
+    } else if (al_truthy(xavTcRawLoadP(xavFpmTcProv(fpm, base), off))) {
+      return true;
     } else {
       return xavAmirHdrHasP(aux1, nth(1n, ins));
     }
   } else if ((op === 44n)) {
-    return al_bool((!(xavFpBaseEa(nth(2n, ins), rsp, framed, fpm) === null)));
+    return (
+      al_bool((!(xavFpBaseEa(nth(2n, ins), rsp, framed, fpm) === null))) ||
+      (
+        al_bool((!(xavFpBaseEa(nth(3n, ins), rsp, framed, fpm) === null))) ||
+        (
+          al_bool((!(xavFpmTcProv(fpm, nth(2n, ins)) === null))) ||
+          al_bool((!(xavFpmTcProv(fpm, nth(3n, ins)) === null)))
+        )
+      )
+    );
   } else if (((op === 72n) || (op === 73n) || (op === 74n))) {
-    return al_bool((!(xavFpBaseEa(nth(1n, ins), rsp, framed, fpm) === null)));
+    return (
+      (!(xavFpBaseEa(nth(1n, ins), rsp, framed, fpm) === null))
+        ? true
+        : xavTcRawLoadP(xavFpmTcProv(fpm, nth(1n, ins)), nth(2n, ins))
+    );
   } else {
     return null;
   }
@@ -8103,6 +11972,16 @@ function xavAmirUpdateVkind(ins, prevIns, prevVk, prevAux, prevNfx, rsp, framed,
     {
       const d = nth(2n, ins);
       return [xavVkSet(vk, d, 2n), rslots, xavNfxClr(nfx, d)];
+    }
+    case 16n:
+    {
+      const d = nth(1n, ins);
+      const lbl = nth(2n, ins);
+      if (al_truthy(xavAmirRripValLblP(lbl, codeLbls))) {
+        return xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, rslots, null, nfx, codeLbls, fpm);
+      } else {
+        return [xavVkSet(vk, d, 2n), rslots, xavNfxClr(nfx, d)];
+      }
     }
     case 142n:
     {
@@ -8284,8 +12163,10 @@ function xavAmirUpdateVkind(ins, prevIns, prevVk, prevAux, prevNfx, rsp, framed,
       const be = xavFpBaseEa(base, rsp, framed, fpm);
       const fp = (al_truthy(framed) ? numberp(be) : null);
       const roff = (al_truthy(fp) ? al_wrap((al_wrap((be + off)) + 8n)) : 0n);
-      const dk = (al_eq(be, sym("raw")) ? 2n : (al_truthy(fp) ? xavFrameLoadKind(roff, -16n, rslots, xavAmirIsGcSlotP(framed, hasPushi, nslots, roff)) : (numberp(be) ? 2n : 3n)));
-      const dnfx = (al_truthy(fp) ? (al_bool(((roff & 7n) === 0n)) && al_eq(rslots.get(roff), sym("nfx"))) : null);
+      const lk = (al_eq(be, sym("raw")) ? 2n : (al_truthy(fp) ? xavFrameLoadKind(roff, -16n, rslots, xavAmirIsGcSlotP(framed, hasPushi, nslots, roff)) : (numberp(be) ? 2n : 3n)));
+      const dk = ((op === 74n) ? xavVkJoin1(lk, xavVkGet(vk, 0n)) : lk);
+      const ln = (al_truthy(fp) ? (al_bool(((roff & 7n) === 0n)) && al_eq(rslots.get(roff), sym("nfx"))) : null);
+      const dnfx = ((op === 74n) ? (al_truthy(ln) ? ln : xavNfxP(nfx, 0n)) : ln);
       const nrslots = (al_truthy(fp) ? xavAmirTaintStoreRange(roff, al_wrap((roff + 8n)), rslots) : rslots);
       return [xavVkSet(vk, d, dk), nrslots, xavNfxPut(nfx, d, dnfx)];
     }
@@ -8335,6 +12216,1287 @@ function xavAmirUpdateVkind(ins, prevIns, prevVk, prevAux, prevNfx, rsp, framed,
   }
 }
 
+/**
+ * GPR whose value `ins` copies out of the general registers into memory, a push slot or an XMM register, or -1:
+ * every GPR store (qword, dword, word and byte, rip-relative, gs:, indexed, xadd/xchg/cmpxchg), push, and the
+ * GPR-to-XMM movq/cvtsi2sd (79/92). A frame address copied there would reload with no frame provenance.
+ */
+/** @param {readonly unknown[]} ins @returns {bigint} */
+function xavAmirEscapeSrc(ins) {
+  switch (head(ins)) {
+    case 3n:
+    case 39n:
+    case 41n:
+    case 43n:
+    case 45n:
+    case 72n:
+    case 73n:
+    case 74n:
+    case 136n:
+    case 144n:
+    {
+      return nth(3n, ins);
+    }
+    case 17n:
+    case 71n:
+    case 79n:
+    case 92n:
+    {
+      return nth(2n, ins);
+    }
+    case 18n:
+    {
+      return nth(1n, ins);
+    }
+    default:
+    {
+      return -1n;
+    }
+  }
+}
+
+/**
+ * The only frame addresses a GPR may hand out: the canonical prologue `push rbp` (the caller's frame pointer, checked
+ * by the push rules), rbp and rsp saved into the free catch record h.catch.enter fills (`[slot+8]` and `[slot+16]`
+ * through an exact 'cslot base, see xav-fpm-tc-kind; never a copy, a lea result or another register), and the
+ * multi-value marker `gs:[224]` set to the caller's post-return rsp (exactly entry_rsp + 8).
+ */
+/** @param {readonly unknown[]} ins @param {bigint} rsp @param {boolean} framed @param {XaiFpMap} fpm @returns {boolean} */
+function xavAmirEscapeAllowedP(ins, rsp, framed, fpm) {
+  const op = head(ins);
+  if ((op === 18n)) {
+    return al_bool((nth(1n, ins) === 5n));
+  } else if ((op === 3n)) {
+    return (
+      al_eq(xavFpmTcKind(fpm, nth(1n, ins)), sym("cslot")) &&
+      (
+        (al_equal(nth(2n, ins), 8n) && al_bool((nth(3n, ins) === 5n))) ||
+        (al_equal(nth(2n, ins), 16n) && al_bool((nth(3n, ins) === 4n)))
+      )
+    );
+  } else if ((op === 71n)) {
+    return (al_equal(nth(1n, ins), 224n) && al_equal(xavFpBaseEa(nth(2n, ins), rsp, framed, fpm), 8n));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Frame-escape check: "", or why `ins` copies a frame-derived GPR out of the register file outside
+ * xav-amir-escape-allowed-p (its reload, pop or XMM round trip would carry no frame provenance).
+ */
+/** @param {readonly unknown[]} ins @param {bigint} rsp @param {boolean} framed @param {XaiFpMap} fpm @returns {string} */
+function xavAmirEscapeErr(ins, rsp, framed, fpm) {
+  const src = xavAmirEscapeSrc(ins);
+  if ((src < 0n)) {
+    return "";
+  } else if ((xavFpBaseEa(src, rsp, framed, fpm) === null)) {
+    return "";
+  } else if (al_truthy(xavAmirEscapeAllowedP(ins, rsp, framed, fpm))) {
+    return "";
+  } else if ((head(ins) === 18n)) {
+    return "frame-derived address escapes through push";
+  } else if (((head(ins) === 79n) || (head(ins) === 92n))) {
+    return "frame-derived address escapes into an XMM register";
+  } else {
+    return "frame-derived address escapes through a memory store";
+  }
+}
+
+/**
+ * TC escape check: "" or why `ins` copies a TC-derived GPR (any kind, offset or 'raw) out of the register file,
+ * where a reload, pop or XMM round trip would carry no TC provenance. The only exits are the h.catch.enter prev link
+ * (an exact 'ctop stored at `[cslot+0]`) and gs:[208] (xav-amir-implicit-mem-err admits only an exact 'cslot or
+ * 'cprev there).
+ */
+/** @param {readonly unknown[]} ins @param {XaiFpMap} fpm @returns {string} */
+function xavAmirTcEscapeErr(ins, fpm) {
+  const src = xavAmirEscapeSrc(ins);
+  const op = head(ins);
+  if ((src < 0n)) {
+    return "";
+  } else if ((xavFpmTcProv(fpm, src) === null)) {
+    return "";
+  } else if (((op === 3n) &&
+    al_eq(xavFpmTcKind(fpm, nth(1n, ins)), sym("cslot")) &&
+    al_equal(nth(2n, ins), 0n) &&
+    al_eq(xavFpmTcKind(fpm, src), sym("ctop")))) {
+    return "";
+  } else if (((op === 71n) && al_equal(nth(1n, ins), 208n))) {
+    return "";
+  } else if ((op === 18n)) {
+    return "thread-context address escapes through push";
+  } else if (((op === 79n) || (op === 92n))) {
+    return "thread-context address escapes into an XMM register";
+  } else {
+    return "thread-context address escapes through a memory store";
+  }
+}
+
+/**
+ * True when unprivileged MIR store `ins` (through a 'tcb base, or directly with `gs:` op 71/150) may write the
+ * thread-context bytes `[off, off+w)`: mv-count and mv-marker gs:[216..232) (a write there forgets the multi-value
+ * proofs, xav-amir-step-inst), mv-roots gs:[232..264), the sandbox fuel gs:[328], extra-args gs:[512..8704),
+ * extra-argc gs:[200] only as an immediate qword count in 0..1024 (every collection scans gs:[512 .. 512 + 8*count) as
+ * roots, so a larger count would make it scan the catch records, the arena stack and memory past the TC block), and,
+ * as the direct qword stores of exactly r12 / r13 that `call.ext` makes, the FFI heap pointer and limit gs:[70016] /
+ * gs:[70024]. Every other byte is runtime state no unprivileged code may write: the TC base, the GC heap words, the
+ * sandbox mode, budgets and xa-try / rt_sb_longjmp unwind record gs:[320..512) (saved rbp, rsp, rip, rbx, r14, r15),
+ * the capability mask, the stack limits, the actor hook and arena words, both catch-record stacks and the FFI frame
+ * chain; gs:[208] has its own catch-record rules.
+ */
+/** @param {readonly unknown[]} ins @param {bigint} off @param {bigint} w @returns {boolean} */
+function xavTcWritableP(ins, off, w) {
+  const op = head(ins);
+  const end = al_wrap((off + w));
+  const imm = ((op === 150n) ? nth(2n, ins) : ((op === 142n) ? nth(3n, ins) : null));
+  return (
+    (al_bool((off >= 216n)) && al_bool((end <= 264n))) ||
+    (
+      (al_bool((off >= 328n)) && al_bool((end <= 336n))) ||
+      (
+        (al_bool((off >= 512n)) && al_bool((end <= 8704n))) ||
+        (
+          (
+            al_bool((off === 200n)) &&
+            (al_bool((w === 8n)) && (numberp(imm) && (al_bool((imm >= 0n)) && al_bool((imm <= 1024n)))))
+          ) ||
+          (
+            (al_bool((op === 71n)) && (al_bool((off === 70016n)) && al_equal(nth(2n, ins), 12n))) ||
+            (al_bool((op === 71n)) && (al_bool((off === 70024n)) && al_equal(nth(2n, ins), 13n)))
+          )
+        )
+      )
+    )
+  );
+}
+
+/** True when the `w` thread-context bytes at `off` overlap extra-argc gs:[200], the GC root count of extra-args. */
+// local
+/** @param {bigint} off @param {bigint} w @returns {boolean} */
+function xavTcArgcOverlapP(off, w) {
+  return (al_bool((off < 208n)) && al_bool((al_wrap((off + w)) > 200n)));
+}
+
+/**
+ * Write check for a `w`-byte store at `[base+disp]` through a TC-derived base: "" or why it is refused. An unknown
+ * base, offset or displacement fails closed, and so does any write into an active catch record ('ctop, 'cprev);
+ * through 'tcb a write may not touch gs:[0], the catch chain gs:[208], either catch-record stack, bytes outside the
+ * 128 KiB TC block or any other word outside xav-tc-writable-p; through 'cslot it must fill one field of the free
+ * record as h.catch.enter does (xav-amir-cslot-write-err).
+ */
+/** @param {readonly unknown[]} ins @param {bigint} base @param {bigint} w @param {XaiFpMap} fpm @param {boolean} hlblP @returns {string} */
+function xavAmirTcWriteErr(ins, base, disp, w, fpm, hlblP) {
+  const p = xavFpmTcProv(fpm, base);
+  if ((p === null)) {
+    return "";
+  } else if (((!pairp(p)) ||
+    (!numberp(tail(p))) ||
+    (!(numberp(disp) && (disp >= -1000000000n) && (disp <= 1000000000n))))) {
+    return "store through thread-context address of unknown offset";
+  } else {
+    const e = al_wrap((tail(p) + disp));
+    const end = al_wrap((e + w));
+    if (al_eq(head(p), sym("tcb"))) {
+      if (((e < 8n) && (end > 0n))) {
+        return "forbidden write to thread-context base gs:[0]";
+      } else if (((e < 216n) && (end > 208n))) {
+        return "catch chain gs:[208] set to a value that is not a catch record";
+      } else if (al_truthy(xavTcCatchStackOverlapP(e, w))) {
+        return "forbidden write into the catch-record stack through gs:[0]";
+      } else if (((e < 0n) || (end > 131072n))) {
+        return "store through thread-context address outside the TC block";
+      } else if (al_truthy(xavTcWritableP(ins, e, w))) {
+        return "";
+      } else if (al_truthy(xavTcArgcOverlapP(e, w))) {
+        return "extra-argc gs:[200] set to anything but an immediate count in 0..1024";
+      } else {
+        return ("forbidden write to private thread-context slot gs:[" + al_str(e) + "] through gs:[0]");
+      }
+    } else if (al_eq(head(p), sym("cslot"))) {
+      return xavAmirCslotWriteErr(ins, e, w, fpm, hlblP);
+    } else {
+      return "forbidden write into an active catch record";
+    }
+  }
+}
+
+/**
+ * Free catch-record write check at record offset `e` (`w` bytes) through 'cslot: only a qword `mov` filling one of the
+ * four h.catch.enter fields with its value, the prev link (an exact 'ctop), rbp, rsp or the handler (`hlbl-p`: a local
+ * code label materialized by lea-rip earlier in the block, which xav-amir-exec-blk gives a catch edge), so an unwind
+ * can neither restore a forged rbp/rsp nor resume at an unverified address on this frame's stack; and only once the
+ * free slot is proven inside the catch-record stack (fpm key 34 'cbound: the chain is empty, or the h.catch.enter
+ * depth check passed, xav-amir-cbound-blk), so a record never lands on the TC words past the stack's end.
+ */
+/** @param {readonly unknown[]} ins @param {bigint} e @param {bigint} w @param {XaiFpMap} fpm @param {boolean} hlblP @returns {string} */
+function xavAmirCslotWriteErr(ins, e, w, fpm, hlblP) {
+  const src = ((head(ins) === 3n) ? nth(3n, ins) : -1n);
+  if (((src < 0n) || (!(w === 8n)))) {
+    return "malformed write into the free catch record";
+  } else if (((e === 0n) && (!(al_eq(xavFpmTcKind(fpm, src), sym("ctop")))))) {
+    return "catch record prev link is not the catch chain top";
+  } else if (((e === 8n) && (!(src === 5n)))) {
+    return "catch record saved rbp is not rbp";
+  } else if (((e === 16n) && (!(src === 4n)))) {
+    return "catch record saved rsp is not rsp";
+  } else if (((e === 24n) && (!al_truthy(hlblP)))) {
+    return "catch record handler is not a local code label";
+  } else if ((!((e === 0n) || (e === 8n) || (e === 16n) || (e === 24n)))) {
+    return "malformed write into the free catch record";
+  } else if ((!(al_eq(al_map_get_or(fpm, 34n, null), sym("cbound"))))) {
+    return "catch record slot not proven inside the catch-record stack (missing catch depth check)";
+  } else {
+    return "";
+  }
+}
+
+/**
+ * Install check for gs:[208] := the free 'cslot: "" when all four h.catch.enter fields of this record were written
+ * since gs:[208] last changed (fpm key 33, xav-amir-cslot-fill-step) and its saved rsp is the rsp at the lea-rip of
+ * its handler; else why not, since an unwind would restore a stale rbp/rsp/handler or an rsp the handler was not
+ * materialized for.
+ */
+/** @param {XaiFpMap} fpm @returns {string} */
+function xavAmirCslotInstallErr(fpm) {
+  const fs = al_map_get_or(fpm, 33n, null);
+  if ((!(pairp(fs) && al_equal(nth(0n, fs), 15n)))) {
+    return "catch record installed before its four h.catch.enter fields were written";
+  } else if ((!(al_equal(nth(1n, fs), nth(2n, fs))))) {
+    return "catch record saved rsp differs from the rsp of its handler's catch edge";
+  } else {
+    return "";
+  }
+}
+
+/**
+ * Fill state of the free catch record after `ins` (fpm key 33, `(mask saved-rsp handler-rsp handler-label)`), from the
+ * state `fpm` before it into `fpm1`: a `mov` through a 'cslot base (already checked by xav-amir-cslot-write-err)
+ * records the h.catch.enter field it filled (bit 1 prev link, 2 rbp, 4 rsp, 8 handler), the rsp it saved, and for the
+ * handler the rsp at its lea-rip and its local label (the 4th and 3rd elements of the synthetic lea-rip `prev-ins`,
+ * xav-amir-lrip-prev), which xav-amir-cstack-step pushes on the catch stack at the install.
+ */
+/** @param {readonly unknown[]} ins @param {bigint} rsp @param {XaiFpMap} fpm @param {XaiFpMap} fpm1 @returns {XaiFpMap} */
+function xavAmirCslotFillStep(ins, prevIns, rsp, fpm, fpm1) {
+  const p = ((head(ins) === 3n) ? xavFpmTcProv(fpm, nth(1n, ins)) : null);
+  const disp = nth(2n, ins);
+  if ((!(pairp(p) &&
+    al_eq(head(p), sym("cslot")) &&
+    numberp(tail(p)) &&
+    numberp(disp) &&
+    (disp >= -1000000000n) &&
+    (disp <= 1000000000n)))) {
+    return fpm1;
+  } else {
+    const e = al_wrap((tail(p) + disp));
+    const old = al_map_get_or(fpm, 33n, null);
+    const fs = (pairp(old) ? old : [0n, null, null, null]);
+    const mask = nth(0n, fs);
+    if ((e === 0n)) {
+      return mapPut(fpm1, 33n, [(mask | 1n), nth(1n, fs), nth(2n, fs), nth(3n, fs)]);
+    } else if ((e === 8n)) {
+      return mapPut(fpm1, 33n, [(mask | 2n), nth(1n, fs), nth(2n, fs), nth(3n, fs)]);
+    } else if ((e === 16n)) {
+      return mapPut(fpm1, 33n, [(mask | 4n), rsp, nth(2n, fs), nth(3n, fs)]);
+    } else if ((e === 24n)) {
+      return mapPut(fpm1, 33n, [
+        (mask | 8n),
+        nth(1n, fs),
+        ((pairp(prevIns) && (xavListLen(prevIns) >= 4n)) ? nth(3n, prevIns) : rsp),
+        (pairp(prevIns) ? nth(2n, prevIns) : null)
+      ]);
+    } else {
+      return fpm1;
+    }
+  }
+}
+
+/**
+ * Catch stack after `ins` (fpm key 35: the records this function installed and has not popped, innermost first, each
+ * `(handler-label . saved-rsp)`), from the state `fpm` before it into `fpm1`: gs:[208] := the free 'cslot (its install
+ * check passed) pushes the record, gs:[208] := 'cprev pops the innermost one (xav-amir-implicit-mem-err refuses a pop
+ * of a record this function did not install). Every verified function returns or tail-jumps with an empty catch stack,
+ * so a call leaves gs:[208] as it was and an unwind into a handler of this function comes only from its own throw
+ * points (xav-amir-throw-edge).
+ */
+/** @param {readonly unknown[]} ins @param {XaiFpMap} fpm @param {XaiFpMap} fpm1 @returns {XaiFpMap} */
+function xavAmirCstackStep(ins, fpm, fpm1) {
+  if ((!((head(ins) === 71n) && al_equal(nth(1n, ins), 208n)))) {
+    return fpm1;
+  } else {
+    const kind = xavFpmTcKind(fpm, nth(2n, ins));
+    const cs = al_map_get_or(fpm, 35n, null);
+    if (al_eq(kind, sym("cslot"))) {
+      const fs = al_map_get_or(fpm, 33n, null);
+      return mapPut(fpm1, 35n, cons(cons(nth(3n, fs), nth(1n, fs)), cs));
+    } else if ((al_eq(kind, sym("cprev")) && pairp(cs))) {
+      if (pairp(tail(cs))) {
+        return mapPut(fpm1, 35n, tail(cs));
+      } else if (fpm1.has(35n)) {
+        return mapDel(fpm1, 35n);
+      } else {
+        return fpm1;
+      }
+    } else {
+      return fpm1;
+    }
+  }
+}
+
+/**
+ * True when mov-mr `ins` stores the register that `prev-ins` (the same-block lea-rip provenance, xav-amir-lrip-prev)
+ * just loaded with the address of a non-entry local block label: the only handler a catch record may name (the entry
+ * block is entered only by calls and tail transfers, so it gets no handler registration edge, xav-amir-exec-blk).
+ */
+/** @param {readonly unknown[]} ins @param {XaiStrIntMap} l2b @returns {boolean} */
+function xavAmirHlblP(ins, prevIns, l2b) {
+  return (
+    (head(ins) === 3n)
+      ? (
+        pairp(prevIns)
+          ? (
+            al_equal(head(prevIns), 15n)
+              ? (
+                al_equal(nth(1n, prevIns), nth(3n, ins))
+                  ? (
+                    (stringp(nth(2n, prevIns)) || numberp(nth(2n, prevIns)))
+                      ? (() => {
+                        const k = xavLblKey(nth(2n, prevIns));
+                        return (al_bool(l2b.has(k)) && al_bool((l2b.get(k) > 0n)));
+                      })()
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Direct `gs:` store check (op 71/150) at an offset outside gs:[0..8) and the catch chain gs:[201..216), which
+ * xav-amir-implicit-mem-err checks first: "" or why it is refused (either catch-record stack, bytes outside the TC
+ * block, or any word outside xav-tc-writable-p).
+ */
+/** @param {readonly unknown[]} ins @returns {string} */
+function xavAmirGsStoreErr(ins) {
+  const off = nth(1n, ins);
+  if ((!numberp(off))) {
+    return "direct gs: write at a non-constant offset";
+  } else if (al_truthy(xavTcCatchStackOverlapP(off, 8n))) {
+    return "forbidden direct gs: write into the catch-record stack";
+  } else if (((off < 0n) || (al_wrap((off + 8n)) > 131072n))) {
+    return "direct gs: write outside the 128 KiB thread-context block";
+  } else if (al_truthy(xavTcWritableP(ins, off, 8n))) {
+    return "";
+  } else if (al_truthy(xavTcArgcOverlapP(off, 8n))) {
+    return "extra-argc gs:[200] set to anything but an immediate count in 0..1024";
+  } else {
+    return ("forbidden direct gs: write to private thread-context slot gs:[" + al_str(off) + "]");
+  }
+}
+
+/**
+ * Memory written behind the frame checks' back: a frame or thread-context address, or a local code label or jump-table
+ * address (fpm key 36), handed to an instruction that copies or writes through it on its own (`rep movs` via rsi and
+ * rdi; `syscall` via the pointer arguments rdi, rsi, rdx, r10, r8 and r9), an exact label address (fpm key 37) as a
+ * `rep movs` pointer (the destination rdi or the source rsi) or a `syscall` argument (whose result the kernel may set
+ * to it, unmarked), and direct `gs:` stores (op 71/150),
+ * checked like stores through 'tcb: never the thread-context self-pointer `gs:[0]`, a catch chain `gs:[208]` written
+ * unaligned or set to anything but a catch record ('cprev popping a record this function installed, or a 'cslot
+ * record whose four fields are written and consistent, xav-amir-cslot-install-err; never 0, which would drop the
+ * callers' records), which would turn the catch-record save of rbp/rsp into a store anywhere, and no other word
+ * outside xav-tc-writable-p (xav-amir-gs-store-err). "", or why.
+ */
+/** @param {readonly unknown[]} ins @param {XaiFpMap} fpm @returns {string} */
+function xavAmirImplicitMemErr(ins, fpm) {
+  const op = head(ins);
+  if ((((op === 54n) || (op === 55n)) && (!((xavFpMask(fpm) & 192n) === 0n)))) {
+    return "rep movs through a frame-derived rsi/rdi";
+  } else if (((op === 53n) && (!((xavFpMask(fpm) & 1988n) === 0n)))) {
+    return "frame-derived address passed to syscall";
+  } else if ((((op === 54n) || (op === 55n)) && al_truthy(xavTcAnyP(fpm, 192n, 0n)))) {
+    return "rep movs through a thread-context rsi/rdi";
+  } else if (((op === 53n) && al_truthy(xavTcAnyP(fpm, 1988n, 0n)))) {
+    return "thread-context address passed to syscall";
+  } else if ((((op === 54n) || (op === 55n)) && (!((al_map_get_or(fpm, 36n, 0n) & 192n) === 0n)))) {
+    return "rep movs through a local code label or jump-table rsi/rdi";
+  } else if ((((op === 54n) || (op === 55n)) && (!((al_map_get_or(fpm, 37n, 0n) & 128n) === 0n)))) {
+    return "rep movs writes through a rip-relative label address in rdi";
+  } else if ((((op === 54n) || (op === 55n)) && (!((al_map_get_or(fpm, 37n, 0n) & 64n) === 0n)))) {
+    return "rep movs reads through a rip-relative label address in rsi";
+  } else if (((op === 53n) && (!((al_map_get_or(fpm, 36n, 0n) & 1988n) === 0n)))) {
+    return "local code label passed to syscall";
+  } else if (((op === 53n) && (!((al_map_get_or(fpm, 37n, 0n) & 1988n) === 0n)))) {
+    return "rip-relative label address passed to syscall";
+  } else if ((!((op === 71n) || (op === 150n)))) {
+    return "";
+  } else if (al_truthy((() => {
+    const off = nth(1n, ins);
+    return (numberp(off) && (al_bool((off > -8n)) && al_bool((off < 8n))));
+  })())) {
+    return "forbidden write to thread-context base gs:[0]";
+  } else if (((op === 71n) &&
+    al_truthy((() => {
+      const off = nth(1n, ins);
+      return (numberp(off) && (al_bool((off > 200n)) && al_bool((off < 216n))));
+    })()) &&
+    ((!(al_equal(nth(1n, ins), 208n))) ||
+      ((!(al_eq(xavFpmTcKind(fpm, nth(2n, ins)), sym("cslot")))) &&
+        (!(al_eq(xavFpmTcKind(fpm, nth(2n, ins)), sym("cprev")))))))) {
+    return "catch chain gs:[208] set to a value that is not a catch record";
+  } else if (((op === 150n) &&
+    al_truthy((() => {
+      const off = nth(1n, ins);
+      return (numberp(off) && (al_bool((off > 200n)) && al_bool((off < 216n))));
+    })()))) {
+    return "catch chain gs:[208] cleared or set to a value that is not a catch record";
+  } else if (((op === 71n) &&
+    al_equal(nth(1n, ins), 208n) &&
+    al_eq(xavFpmTcKind(fpm, nth(2n, ins)), sym("cslot")))) {
+    return xavAmirCslotInstallErr(fpm);
+  } else if (((op === 71n) && al_equal(nth(1n, ins), 208n) && (al_map_get_or(fpm, 35n, null) === null))) {
+    return "catch chain gs:[208] popped below the catch records this function installed";
+  } else if (al_equal(nth(1n, ins), 208n)) {
+    return "";
+  } else {
+    return xavAmirGsStoreErr(ins);
+  }
+}
+
+/**
+ * Running-count frames: return the rbp-relative offset if `ins` computes an address inside an uncounted GC slot
+ * `[-8*(meta-ngc+1) .. gc-lo)` in a non-rbp/rsp GPR via `lea` (14), `add` (11), `sub` (12), `mov` (1), or `cmovcc` (76).
+ */
+// local
+/** @param {readonly unknown[]} ins @param {bigint} rsp @param {boolean} framed @param {XaiFpMap} fpm @param {bigint} metaNgc @param {bigint} gcLo @returns {(bigint | null)} */
+function xavAmirUncountedGcAddrOff(ins, rsp, framed, fpm, metaNgc, gcLo) {
+  const op = head(ins);
+  const fea = (() => {
+    switch (op) {
+      case 14n:
+      {
+        const d = nth(1n, ins);
+        if (((d === 4n) || (d === 5n))) {
+          return null;
+        } else {
+          const be = xavFpBaseEa(nth(2n, ins), rsp, framed, fpm);
+          if (numberp(be)) {
+            return xavFpmAddOff(be, nth(3n, ins));
+          } else {
+            return null;
+          }
+        }
+      }
+      case 11n:
+      {
+        const d = nth(1n, ins);
+        if (((!(d === 4n)) && (!(d === 5n)) && fpm.has(d))) {
+          const be = fpm.get(d);
+          if (numberp(be)) {
+            return xavFpmAddOff(be, nth(2n, ins));
+          } else {
+            return null;
+          }
+        } else {
+          return null;
+        }
+      }
+      case 12n:
+      {
+        const d = nth(1n, ins);
+        const imm = nth(2n, ins);
+        if (((!(d === 4n)) &&
+          (!(d === 5n)) &&
+          fpm.has(d) &&
+          numberp(imm) &&
+          (imm >= -1000000000n) &&
+          (imm <= 1000000000n))) {
+          const be = fpm.get(d);
+          if (numberp(be)) {
+            return xavFpmAddOff(be, al_wrap((0n - imm)));
+          } else {
+            return null;
+          }
+        } else {
+          return null;
+        }
+      }
+      case 1n:
+      {
+        const d = nth(1n, ins);
+        if (((d === 4n) || (d === 5n))) {
+          return null;
+        } else {
+          return xavFpBaseEa(nth(2n, ins), rsp, framed, fpm);
+        }
+      }
+      case 76n:
+      {
+        const d = nth(2n, ins);
+        if (((d === 4n) || (d === 5n))) {
+          return null;
+        } else {
+          return xavFpBaseEa(nth(3n, ins), rsp, framed, fpm);
+        }
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  })();
+  if (numberp(fea)) {
+    const loff = al_wrap((fea + 8n));
+    if (((loff >= al_wrap((-8n * al_wrap((metaNgc + 1n))))) && (loff < gcLo))) {
+      return loff;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Running-count frames: return an error suffix (or `""`) if any GPR in `fpm` points into an uncounted GC slot
+ * `[-8*(meta-ngc+1) .. gc-lo)` (address formed at a higher count and kept across a count-lowering store) or if a
+ * SysV call-argument register (`rax/rcx/rdx/rsi/rdi/r8/r9`) holds a frame address of unknown offset (`'raw`) while
+ * uncounted GC slots exist (`nslots < meta-ngc`), blocking ALU/`lea-sib` bypasses of the uncounted GC-slot check.
+ */
+// local
+/** @param {XaiFpMap} fpm @param {bigint} r @param {bigint} nslots @param {bigint} metaNgc @param {bigint} gcLo @returns {string} */
+function xavAmirFpmUncountedGcErr(fpm, r, nslots, metaNgc, gcLo) {
+  if (((r >= 16n) || (al_len(fpm) === 0n))) {
+    return "";
+  } else if (fpm.has(r)) {
+    const v = fpm.get(r);
+    if (numberp(v)) {
+      const loff = al_wrap((v + 8n));
+      if (((loff >= al_wrap((-8n * al_wrap((metaNgc + 1n))))) && (loff < gcLo))) {
+        return ("address of GC slot [rbp" + al_str(loff) + "] escapes outside the counted window (nslots=" + al_str(nslots) + ")");
+      } else {
+        return xavAmirFpmUncountedGcErr(fpm, al_wrap((r + 1n)), nslots, metaNgc, gcLo);
+      }
+    } else if ((al_eq(v, sym("raw")) && (nslots < metaNgc) && (!((967n & xavBit(r)) === 0n)))) {
+      return ("frame-derived address of unknown offset in " + xavRegName(r) + " escapes at GC call outside the counted window (nslots=" + al_str(nslots) + ")");
+    } else {
+      return xavAmirFpmUncountedGcErr(fpm, al_wrap((r + 1n)), nslots, metaNgc, gcLo);
+    }
+  } else {
+    return xavAmirFpmUncountedGcErr(fpm, al_wrap((r + 1n)), nslots, metaNgc, gcLo);
+  }
+}
+
+/**
+ * True when a `w`-byte store at `[base+disp]` goes through a 'tcb base into the multi-value words gs:[208..232)
+ * (mv-count gs:[216], mv-marker gs:[224]), whose proofs (flags 4096/8192/16384) assume only a callee's return set
+ * them, so the store must forget them like a direct `gs:` store does.
+ */
+/** @param {XaiFpMap} fpm @param {bigint} base @param {bigint} w @returns {boolean} */
+function xavAmirTcbMvWriteP(fpm, base, disp, w) {
+  const p = xavFpmTcProv(fpm, base);
+  return (
+    pairp(p)
+      ? (
+        al_eq(head(p), sym("tcb"))
+          ? (
+            numberp(tail(p))
+              ? (
+                numberp(disp)
+                  ? (
+                    (disp >= -1000000000n)
+                      ? (
+                        (disp <= 1000000000n)
+                          ? (() => {
+                            const e = al_wrap((tail(p) + disp));
+                            return (al_bool((e < 232n)) && al_bool((al_wrap((e + w)) > 208n)));
+                          })()
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Provenance state in which `ins` is stepped when it completes a pair whose result never depends on the old value of
+ * its destination `d`: `setcc d` + `movzx d` (0 or 1), and `bsf`/`bsr d, s` + `cmove d, t` with `s` and `t` both
+ * distinct from `d` (a zero source, the only case where bsf/bsr keep `d`, takes `t`). `d` then carries only what the
+ * first instruction derived from `s` ('raw of each kind `s` has), so the destination read of xav-amir-rw-masks taints
+ * only where the old value can survive; any other instruction is stepped in `fpm` itself.
+ */
+/** @param {readonly unknown[]} ins @param {XaiFpMap} fpm @returns {XaiFpMap} */
+function xavAmirPairFpm(ins, prevIns, fpm) {
+  const op = head(ins);
+  if ((!pairp(prevIns))) {
+    return fpm;
+  } else if (((op === 141n) && al_equal(head(prevIns), 140n) && al_equal(nth(2n, prevIns), nth(1n, ins)))) {
+    return xavFpmDelMask(fpm, xavBit(nth(1n, ins)));
+  } else if (((op === 76n) &&
+    al_equal(nth(1n, ins), "e") &&
+    (al_equal(head(prevIns), 78n) || al_equal(head(prevIns), 139n)) &&
+    al_equal(nth(1n, prevIns), nth(2n, ins)) &&
+    (!(al_equal(nth(2n, prevIns), nth(1n, prevIns)))) &&
+    (!(al_equal(nth(3n, ins), nth(2n, ins)))))) {
+    const d = nth(2n, ins);
+    const s = nth(2n, prevIns);
+    const f0 = xavFpmDelMask(fpm, xavBit(d));
+    const f1 = (((xavFpMask(fpm) & xavBit(s)) === 0n) ? f0 : mapPut(f0, d, sym("raw")));
+    if (fpm.has(al_wrap((s + 16n)))) {
+      return mapPut(f1, al_wrap((d + 16n)), sym("raw"));
+    } else {
+      return f1;
+    }
+  } else {
+    return fpm;
+  }
+}
+
+/**
+ * `fpm` at an unwind for every GPR of `mask` from `r` up (the caller-saved GPRs a runtime call on the unwind path may
+ * write): such a register holds either its old value or a runtime one, so one that held a frame or TC pointer becomes
+ * a pointer of that kind and unknown offset ('raw) rather than untracked (a handler must not receive an rbp copy or the
+ * TC base laundered), and an untracked one stays untracked.
+ */
+/** @param {XaiFpMap} fpm @param {bigint} mask @param {bigint} r @returns {XaiFpMap} */
+function xavFpmCallClobber(fpm, mask, r) {
+  if (((r >= 16n) || (al_len(fpm) === 0n))) {
+    return fpm;
+  } else if (((mask & xavBit(r)) === 0n)) {
+    return xavFpmCallClobber(fpm, mask, al_wrap((r + 1n)));
+  } else {
+    const f1 = (fpm.has(r) ? mapPut(fpm, r, sym("raw")) : fpm);
+    const f2 = (f1.has(al_wrap((r + 16n))) ? mapPut(f1, al_wrap((r + 16n)), sym("raw")) : f1);
+    return xavFpmCallClobber(f2, mask, al_wrap((r + 1n)));
+  }
+}
+
+/**
+ * True when GPR `r` of state `st` may be handed to a catch handler as a catch-return value: no frame or TC provenance,
+ * no local code label or exact label address (fpm keys 36, 37: the handler receives it in an unmarked rax, see
+ * xav-amir-handler-st) and a value the handler may root (tagged or any), never a raw or uninitialized word.
+ */
+/** @param {readonly unknown[]} st @param {bigint} r @returns {boolean} */
+function xavAmirDeliverOkP(st, r) {
+  const fpm = nth(10n, st);
+  const k = xavVkGet(nth(5n, st), r);
+  return (
+    al_bool((!fpm.has(r))) &&
+    (
+      al_bool((!(fpm.has(al_wrap((r + 16n)))))) &&
+      (
+        al_bool((((al_map_get_or(fpm, 36n, 0n) | al_map_get_or(fpm, 37n, 0n)) & xavBit(r)) === 0n)) &&
+        (al_bool((k === 1n)) || al_bool((k === 3n)))
+      )
+    )
+  );
+}
+
+/**
+ * "" or why state `st` may not deliver a `k`-value h.catch-ret: the handler takes rdi (copied into rax) as a tagged
+ * value with no provenance or code-label mark and, once its multi-value count check passes, rdx, rcx and r8 as the
+ * 2nd..4th values (xav-amir-handler-st), so each delivered register must pass xav-amir-deliver-ok-p (rt_unwind_return
+ * delivers rdi alone and clears the multi-value marker).
+ */
+/** @param {readonly unknown[]} st @param {bigint} k @returns {string} */
+function xavAmirDeliverErr(st, k) {
+  const r = ((!(al_truthy(xavAmirDeliverOkP(st, 7n)))) ? 7n : (((k >= 2n) && (!(al_truthy(xavAmirDeliverOkP(st, 2n))))) ? 2n : (((k >= 3n) && (!(al_truthy(xavAmirDeliverOkP(st, 1n))))) ? 1n : (((k >= 4n) && (!(al_truthy(xavAmirDeliverOkP(st, 8n))))) ? 8n : -1n))));
+  if ((r < 0n)) {
+    return "";
+  } else if ((!(((al_map_get_or(nth(10n, st), 36n, 0n) | al_map_get_or(nth(10n, st), 37n, 0n)) & xavBit(r)) === 0n))) {
+    return ("catch-return value " + xavRegName(r) + " is a local code label or label address");
+  } else {
+    return ("catch-return value " + xavRegName(r) + " is a frame or thread-context pointer or a raw word");
+  }
+}
+
+/**
+ * Clear the GPR bits of `mask` from the local-code-label and exact-label-address register masks (fpm keys 36 and 37),
+ * removing a key when it becomes zero.
+ */
+// local
+/** @param {XaiFpMap} fpm @param {bigint} mask @returns {XaiFpMap} */
+function xavAmirLlblClr(fpm, mask) {
+  const keep = ((mask ^ 65535n) & 65535n);
+  const m0 = al_map_get_or(fpm, 36n, 0n);
+  const e0 = al_map_get_or(fpm, 37n, 0n);
+  const m1 = (m0 & keep);
+  const e1 = (e0 & keep);
+  const f1 = ((m0 === m1) ? fpm : ((m1 === 0n) ? mapDel(fpm, 36n) : mapPut(fpm, 36n, m1)));
+  if ((e0 === e1)) {
+    return f1;
+  } else if ((e1 === 0n)) {
+    return mapDel(f1, 37n);
+  } else {
+    return mapPut(f1, 37n, e1);
+  }
+}
+
+/**
+ * True when GPR `r` holds a local code label or a pointer into a jump table or a local label (fpm key 36): such a
+ * register may not reach an indirect transfer, be stored, or serve as a load or store address (xav-amir-llbl-step).
+ */
+// local
+/** @param {XaiFpMap} fpm @returns {boolean} */
+function xavAmirLlblRegP(fpm, r) {
+  return (
+    numberp(r) &&
+    (
+      al_bool((r >= 0n)) &&
+      (al_bool((r < 16n)) && al_bool((!((al_map_get_or(fpm, 36n, 0n) & xavBit(r)) === 0n))))
+    )
+  );
+}
+
+/**
+ * True when GPR `r` may hold the exact address of a rip-relative label (fpm key 37): user code never reads or writes
+ * through one (xav-amir-step-inst; AIR MIR reads a static object only through its tagged pointer), so no runtime
+ * `.data`/`.bss` word, static object header or code byte is a user load or store target.
+ */
+// local
+/** @param {XaiFpMap} fpm @returns {boolean} */
+function xavAmirElblRegP(fpm, r) {
+  return (
+    numberp(r) &&
+    (
+      al_bool((r >= 0n)) &&
+      (al_bool((r < 16n)) && al_bool((!((al_map_get_or(fpm, 37n, 0n) & xavBit(r)) === 0n))))
+    )
+  );
+}
+
+/**
+ * State `st` with every GPR that holds a local code label or exact label address (fpm keys 36, 37) raw: value kind 2
+ * and no non-fixnum, header, fixnum or untag proof. A code or label address is never an Alien value, so no fixnum
+ * guard, GC root slot or callee-saved root, header untag or catch-return delivery may treat it as one (a jump-table
+ * word or a syscall's rcx would otherwise keep the kind its register had before).
+ */
+// local
+/** @param {readonly unknown[]} st @returns {readonly unknown[]} */
+function xavAmirLlblRawSt(st) {
+  const fpm = nth(10n, st);
+  const m = (al_map_get_or(fpm, 36n, 0n) | al_map_get_or(fpm, 37n, 0n));
+  if ((m === 0n)) {
+    return st;
+  } else {
+    const keep = ((m ^ 65535n) & 65535n);
+    const aux = nth(8n, st);
+    return xavAmirMkSt(nth(0n, st), nth(1n, st), nth(2n, st), nth(3n, st), nth(4n, st), xavVkClobberMaskLoop(nth(5n, st), m, 0n), nth(6n, st), nth(7n, st), xavAmirPackAux((aux & keep), ((aux >> 16n) & keep), ((aux >> 32n) & keep)), (nth(9n, st) & keep), fpm);
+  }
+}
+
+/**
+ * True when the rip-relative label `lbl` names a non-entry local block label (`l2b[lbl] > 0`, e.g. a catch handler)
+ * or a jump table (`xjtbl_*`, bare or behind an XAO object prefix such as `std_xjtbl_1` (xav-amir-user-ns-p), whose
+ * words are local block labels of the function that dispatches through it, and the legacy `.Lctbl_*` case tables,
+ * which AIR MIR never emits), so its address and every word read through it count as local code labels (fpm key 36).
+ */
+// local
+/** @param {XaiStrIntMap} l2b @returns {boolean} */
+function xavAmirCodeRefP(lbl, l2b) {
+  if ((!(stringp(lbl) || numberp(lbl)))) {
+    return null;
+  } else if ((stringp(lbl) &&
+    (al_truthy(xavAmirUserNsP(lbl, "xjtbl_")) || al_truthy(xavStrContainsP(lbl, ".Lctbl_"))))) {
+    return true;
+  } else {
+    const k = xavLblKey(lbl);
+    return (al_bool(l2b.has(k)) && al_bool((l2b.get(k) > 0n)));
+  }
+}
+
+/**
+ * Runtime trampolines that transfer control to a code address passed in a register (`rt_tail_guard`: r11, the target
+ * it jumps or calls after the epilogue; `rt_clone_thread`, `rt_jit_invoke_tramp` and the PAL thread wrappers around
+ * rt_clone_thread / pthread_create, `rt_pal_spawn_thread` and every `rt_pal_thread_spawn*` routine
+ * (rt_pal_thread_spawn, rt_pal_thread_spawn_tc, rt_pal_thread_spawn_tc_opts, which rt_pal_thread_spawn_tc tail-calls,
+ * and rt_pal_thread_spawn_tc_lib, each taking its entry first): rdi, the entry they run; `rt_alloc_clo`: rdi, the code
+ * pointer of the closure it returns, which rt_call_clo jumps to and which reloads unmarked from the closure), or -1: a
+ * direct call or jump to one is an indirect transfer through that register (xav-amir-step-inst), and none of them may
+ * be materialized (xav-amir-forbid-lrip-p).
+ */
+// local
+/** @returns {bigint} */
+function xavAmirTrampTargetReg(lbl) {
+  if ((!stringp(lbl))) {
+    return -1n;
+  } else if (al_equal(lbl, "rt_tail_guard")) {
+    return 11n;
+  } else if ((al_equal(lbl, "rt_clone_thread") ||
+    al_equal(lbl, "rt_jit_invoke_tramp") ||
+    al_equal(lbl, "rt_pal_spawn_thread") ||
+    al_truthy(xavStrStartsWithP(lbl, "rt_pal_thread_spawn")) ||
+    al_equal(lbl, "rt_alloc_clo"))) {
+    return 7n;
+  } else {
+    return -1n;
+  }
+}
+
+/**
+ * True when the TC bytes `[off, off+w)` lie inside one word that never holds a code address, so a load of them may
+ * leave fpm key 36 clear: the plain-data words (xav-tc-clean-p), the TC self pointer gs:[0], the catch chain
+ * gs:[208], the multi-value marker gs:[224] (a stack address) and the stack limit gs:[504]. Every other word may: the
+ * xa-try / sandbox unwind rip gs:[360] (rt_try_catch or rt_sb_catch), the actor catch hook gs:[63392]
+ * (rt_w2p_actor_catch or rt_acr_actor_catch), the handlers of both catch-record stacks, and any word not audited.
+ */
+// local
+/** @param {bigint} off @param {bigint} w @returns {boolean} */
+function xavTcCodeFreeP(off, w) {
+  const end = al_wrap((off + w));
+  return al_or(
+    xavTcCleanP(off, w),
+    () => (
+      (al_bool((off >= 0n)) && al_bool((end <= 8n))) ||
+      (
+        (al_bool((off >= 208n)) && al_bool((end <= 216n))) ||
+        (
+          (al_bool((off >= 224n)) && al_bool((end <= 232n))) ||
+          (al_bool((off >= 504n)) && al_bool((end <= 512n)))
+        )
+      )
+    )
+  );
+}
+
+/**
+ * True when loading `w` bytes at `[base+disp]` through TC provenance `p` may read a code address: any byte outside
+ * `[0..24)` of a catch record (its handler word `[24..32)`, and the neighbouring records of the contiguous
+ * catch-record stack, e.g. `[cslot-8]` is `[ctop+24]` and `[ctop-8]` the previous record's handler), any TC word
+ * outside xav-tc-code-free-p through the TC base, and an unknown TC base, kind or offset.
+ */
+// local
+/** @param {bigint} w @returns {boolean} */
+function xavTcHandlerLoadP(p, disp, w) {
+  if ((p === null)) {
+    return null;
+  } else if (((!pairp(p)) ||
+    (!numberp(tail(p))) ||
+    (!(numberp(disp) && (disp >= -1000000000n) && (disp <= 1000000000n))))) {
+    return true;
+  } else {
+    const e = al_wrap((tail(p) + disp));
+    if (al_eq(head(p), sym("tcb"))) {
+      return al_bool((!(al_truthy(xavTcCodeFreeP(e, w)))));
+    } else {
+      return (al_bool((e < 0n)) || al_bool((al_wrap((e + w)) > 24n)));
+    }
+  }
+}
+
+/**
+ * True when the direct `gs:` load `(70 d off)` may read a code address (fpm key 36): an offset that is not an i32
+ * constant or a word outside xav-tc-code-free-p.
+ */
+// local
+/** @returns {boolean} */
+function xavTcGsCodeLoadP(off) {
+  return al_bool((!(numberp(off) &&
+    (off >= -2147483648n) &&
+    (off <= 2147483647n) &&
+    al_truthy(xavTcCodeFreeP(off, 8n)))));
+}
+
+/**
+ * Advance the internal-local-label register mask (fpm key 36) across one non-call instruction: a rip-relative `lea` or
+ * `mov` (15/16) of a non-entry local block label or a jump table (xav-amir-code-ref-p) or a `lea` of a static data
+ * object (xav-amir-static-obj-lbl-p), a load that may read a code address from the thread context (a catch-record
+ * handler or neighbouring record, xav-tc-handler-load-p, or a direct `gs:` word outside xav-tc-code-free-p), any GPR
+ * load (plain, partial or indexed) whose base or index is itself marked (a word of a jump table, of a local label or
+ * of an untagged static object), and arithmetic on an exact label address (fpm key 37, below) set bit `d`;
+ * copies/ALU propagate any read bit into `wmask`, constants/clean loads/zeroing idioms clear `wmask`, and the
+ * static-object tag right after a static object's `lea` (xav-static-data-tag-p via the synthetic lea-rip `prev-ins`)
+ * makes an ordinary value. Key 37 marks a register that may hold the exact address of a rip-relative `lea` label that
+ * is not itself marked (a function entry, or rt_b_apply / rt_b_funcall for rt_tail_guard): copies and `cmovcc` keep
+ * it, and every other computation from it marks its result with key 36 instead, so `entry + offset` never reaches an
+ * indirect transfer. No XMM register ever holds a marked word: xav-amir-step-inst rejects an XMM load of a handler
+ * word or through a marked base, and xav-amir-llbl-escape-err a GPR-to-XMM move of a marked GPR.
+ */
+// local
+/** @param {readonly unknown[]} ins @param {XaiFpMap} fpm @param {XaiFpMap} fpm1 @param {XaiStrIntMap} l2b @param {bigint} rmask @param {bigint} wmask @param {XaiStrSet} codeLbls @returns {XaiFpMap} */
+function xavAmirLlblStep(ins, prevIns, fpm, fpm1, l2b, rmask, wmask, codeLbls) {
+  const op = head(ins);
+  const m0 = al_map_get_or(fpm, 36n, 0n);
+  const m1 = (((op === 15n) || (op === 16n)) ? (() => {
+    const b = xavBit(nth(1n, ins));
+    if ((al_truthy(xavAmirCodeRefP(nth(2n, ins), l2b)) ||
+      ((op === 15n) && al_truthy(xavAmirStaticObjLblP(nth(2n, ins), codeLbls))))) {
+      return (m0 | b);
+    } else {
+      return (m0 & ((b ^ 65535n) & 65535n));
+    }
+  })() : ((op === 70n) ? (() => {
+    const b = xavBit(nth(1n, ins));
+    if (al_truthy(xavTcGsCodeLoadP(nth(2n, ins)))) {
+      return (m0 | b);
+    } else {
+      return (m0 & ((b ^ 65535n) & 65535n));
+    }
+  })() : (((op === 2n) || (op === 38n) || (op === 135n) || (op === 143n)) ? (() => {
+    const b = xavBit(nth(1n, ins));
+    const w = (() => {
+      switch (op) {
+        case 38n:
+        {
+          return 1n;
+        }
+        case 143n:
+        {
+          return 2n;
+        }
+        case 135n:
+        {
+          return 4n;
+        }
+        default:
+        {
+          return 8n;
+        }
+      }
+    })();
+    if ((al_truthy(xavAmirLlblRegP(fpm, nth(2n, ins))) ||
+      al_truthy(xavTcHandlerLoadP(xavFpmTcProv(fpm, nth(2n, ins)), nth(3n, ins), w)))) {
+      return (m0 | b);
+    } else {
+      return (m0 & ((b ^ 65535n) & 65535n));
+    }
+  })() : (((op === 40n) || (op === 42n) || (op === 44n) || (op === 120n)) ? (() => {
+    const b = xavBit(nth(1n, ins));
+    if ((al_truthy(xavAmirLlblRegP(fpm, nth(2n, ins))) ||
+      al_truthy(xavAmirLlblRegP(fpm, nth(3n, ins))) ||
+      (!(xavFpmTcProv(fpm, nth(2n, ins)) === null)) ||
+      (!(xavFpmTcProv(fpm, nth(3n, ins)) === null)))) {
+      return (m0 | b);
+    } else {
+      return (m0 & ((b ^ 65535n) & 65535n));
+    }
+  })() : ((op === 53n) ? ((m0 & ((2051n ^ 65535n) & 65535n)) | 2n) : (((m0 === 0n) || (wmask === 0n)) ? m0 : (((op === 9n) || (op === 59n)) ? m0 : (((op === 4n) ||
+    (op === 80n) ||
+    (op === 93n) ||
+    (((op === 24n) || (op === 27n) || (op === 163n)) && al_equal(nth(1n, ins), nth(2n, ins)))) ? (m0 & ((wmask ^ 65535n) & 65535n)) : ((((op === 11n) && al_truthy(xavAmirStaticTagP(prevIns, nth(1n, ins), nth(2n, ins), codeLbls))) ||
+    ((op === 14n) && al_truthy(xavAmirStaticTagP(prevIns, nth(2n, ins), nth(3n, ins), codeLbls)))) ? (m0 & ((wmask ^ 65535n) & 65535n)) : ((op === 1n) ? (() => {
+    const b = xavBit(nth(1n, ins));
+    if (((m0 & xavBit(nth(2n, ins))) === 0n)) {
+      return (m0 & ((b ^ 65535n) & 65535n));
+    } else {
+      return (m0 | b);
+    }
+  })() : ((op === 76n) ? (() => {
+    const d = nth(2n, ins);
+    const s = nth(3n, ins);
+    if (((!((m0 & xavBit(d)) === 0n)) || (!((m0 & xavBit(s)) === 0n)))) {
+      return (m0 | xavBit(d));
+    } else {
+      return m0;
+    }
+  })() : ((!((rmask & m0) === 0n)) ? (m0 | wmask) : (m0 & ((wmask ^ 65535n) & 65535n))))))))))))));
+  const e0 = al_map_get_or(fpm, 37n, 0n);
+  const [e1, pm] = xavAmirElblStep(ins, e0, rmask, wmask, l2b, codeLbls);
+  const m2 = (m1 | pm);
+  const e2 = (e1 & ((m2 ^ 65535n) & 65535n));
+  const f1 = ((m2 === 0n) ? (fpm1.has(36n) ? mapDel(fpm1, 36n) : fpm1) : mapPut(fpm1, 36n, m2));
+  if ((e2 === 0n)) {
+    if (f1.has(37n)) {
+      return mapDel(f1, 37n);
+    } else {
+      return f1;
+    }
+  } else {
+    return mapPut(f1, 37n, e2);
+  }
+}
+
+/**
+ * True when `ins` reads GPRs only as memory addresses or leaves its written GPRs independent of their values (loads
+ * of every width, xadd / xchg, which load their register from memory, pop, syscall): such a read of an exact label
+ * address (fpm key 37) computes no code address in a register (a load or store through one is rejected outright,
+ * xav-amir-step-inst, and a word stored or modified in memory is untracked, docs/internals.md). Never `rep movs`
+ * (54/55), which leaves `rsi + n*rcx` and `rdi + n*rcx` in rsi and rdi (the
+ * marked address itself with rcx = 0, touching no memory), so a marked rcx, rsi or rdi marks all three key 36, nor
+ * `lock cmpxchg` (74), which keeps rax when the memory word equals it (xav-amir-elbl-step keeps rax's own mark).
+ */
+// local
+/** @param {bigint} op @returns {boolean} */
+function xavAmirAddrReadOpP(op) {
+  return (
+    al_bool((op === 2n)) ||
+    (
+      al_bool((op === 16n)) ||
+      (
+        al_bool((op === 19n)) ||
+        (
+          al_bool((op === 38n)) ||
+          (
+            al_bool((op === 40n)) ||
+            (
+              al_bool((op === 42n)) ||
+              (
+                al_bool((op === 44n)) ||
+                (
+                  al_bool((op === 53n)) ||
+                  (
+                    al_bool((op === 70n)) ||
+                    (
+                      al_bool((op === 72n)) ||
+                      (
+                        al_bool((op === 73n)) ||
+                        (al_bool((op === 120n)) || (al_bool((op === 135n)) || al_bool((op === 143n))))
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * True when `prev-ins` (the synthetic same-block lea-rip of xav-amir-lrip-prev) shows register `r` still holding the
+ * raw address of a static .rodata object that `tag` tags (xav-static-data-tag-p): the only arithmetic AIR code does on
+ * a rip-relative label address, which turns the object's raw address (fpm key 36, xav-amir-static-obj-lbl-p) into a
+ * value.
+ */
+// local
+/** @param {bigint} r @param {XaiStrSet} codeLbls @returns {boolean} */
+function xavAmirStaticTagP(prevIns, r, tag, codeLbls) {
+  return (
+    pairp(prevIns)
+      ? (
+        al_equal(head(prevIns), 15n)
+          ? (
+            al_equal(nth(1n, prevIns), r)
+              ? (
+                numberp(tag)
+                  ? ((tag >= 1n) ? ((tag <= 7n) ? xavStaticDataTagP(nth(2n, prevIns), tag, codeLbls) : null) : null)
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Exact-label-address mask (fpm key 37) after `ins` from `e0`, with the GPRs whose result must be marked a local code
+ * label (key 36) instead: (values e1 promoted). A rip-relative `lea` of a label that is neither a local code label nor
+ * a static data object (both key 36, xav-amir-llbl-step) sets its register, `mov`, `cmovcc` and `lea r, [s+0]` copy
+ * the bit, `lock cmpxchg` keeps rax's own bit (rax is unchanged when the memory word equals it, else that untracked
+ * word), every write that does not compute from a marked register clears it, and every other computation from a marked
+ * register (add/sub of any immediate, `lea` with a displacement, reg-reg ALU, partial moves, shifts, lea-sib,
+ * `rep movs`, ...) promotes its written GPRs to key 36.
+ */
+// local
+/** @param {readonly unknown[]} ins @param {bigint} e0 @param {bigint} rmask @param {bigint} wmask @param {XaiStrIntMap} l2b @param {XaiStrSet} codeLbls */
+function xavAmirElblStep(ins, e0, rmask, wmask, l2b, codeLbls) {
+  const op = head(ins);
+  const notw = ((wmask ^ 65535n) & 65535n);
+  if ((op === 15n)) {
+    const b = xavBit(nth(1n, ins));
+    if ((al_truthy(xavAmirCodeRefP(nth(2n, ins), l2b)) ||
+      al_truthy(xavAmirStaticObjLblP(nth(2n, ins), codeLbls)))) {
+      return [(e0 & ((b ^ 65535n) & 65535n)), 0n];
+    } else {
+      return [((e0 & ((b ^ 65535n) & 65535n)) | b), 0n];
+    }
+  } else if ((e0 === 0n)) {
+    return [0n, 0n];
+  } else if ((op === 74n)) {
+    return [e0, 0n];
+  } else if ((op === 1n)) {
+    const b = xavBit(nth(1n, ins));
+    const e1 = (e0 & notw);
+    return [(((e0 & xavBit(nth(2n, ins))) === 0n) ? e1 : (e1 | b)), 0n];
+  } else if ((op === 76n)) {
+    const b = xavBit(nth(2n, ins));
+    return [(((e0 & (b | xavBit(nth(3n, ins)))) === 0n) ? e0 : (e0 | b)), 0n];
+  } else if (((op === 14n) && (!((e0 & xavBit(nth(2n, ins))) === 0n)))) {
+    const b = xavBit(nth(1n, ins));
+    const e1 = (e0 & notw);
+    if (al_equal(nth(3n, ins), 0n)) {
+      return [(e1 | b), 0n];
+    } else {
+      return [e1, b];
+    }
+  } else if ((((op === 11n) || (op === 12n)) && (!((e0 & xavBit(nth(1n, ins))) === 0n)))) {
+    if (al_equal(nth(2n, ins), 0n)) {
+      return [e0, 0n];
+    } else {
+      return [(e0 & notw), xavBit(nth(1n, ins))];
+    }
+  } else if (((wmask === 0n) || ((rmask & e0) === 0n) || al_truthy(xavAmirAddrReadOpP(op)))) {
+    return [(e0 & notw), 0n];
+  } else {
+    return [(e0 & notw), wmask];
+  }
+}
+
+/**
+ * Local-code-label escape check: "", or why `ins` copies a local code label (fpm key 36) out of the register file
+ * outside the h.catch.enter handler slot `[cslot+24]`, preventing spill-and-reload indirect jumps to local labels.
+ */
+// local
+/** @param {readonly unknown[]} ins @param {XaiFpMap} fpm @param {XaiStrIntMap} l2b @returns {string} */
+function xavAmirLlblEscapeErr(ins, prevIns, fpm, l2b) {
+  const src = xavAmirEscapeSrc(ins);
+  const m0 = al_map_get_or(fpm, 36n, 0n);
+  if (((src < 0n) || ((m0 & xavBit(src)) === 0n))) {
+    return "";
+  } else if (((head(ins) === 3n) &&
+    al_eq(xavFpmTcKind(fpm, nth(1n, ins)), sym("cslot")) &&
+    al_equal(nth(2n, ins), 24n) &&
+    al_truthy(xavAmirHlblP(ins, prevIns, l2b)))) {
+    return "";
+  } else {
+    return "local code label escapes register file outside h.catch.enter handler slot";
+  }
+}
+
+/**
+ * Exact-label-address escape check: "", or why `ins` copies an exact label address (fpm key 37) where the verifier
+ * would lose its mark although it tracks the destination: an XMM register, a frame slot (push, or a store whose base
+ * is rbp, rsp or a frame copy, `be` non-nil) or a thread-context word (a direct `gs:` store, or a store through a TC
+ * pointer, `tcbp` non-nil: the fuel and multi-value words take any value and reload unmarked from the code-free
+ * allowlist), from which a reload or round trip could take arithmetic unmarked (MED-1: `entry + offset`), or a global
+ * (mov-ripr, whose only target, a profiling counter, mov-rrip reloads raw and unmarked). A store to other memory is
+ * allowed (a closure's code pointer) and reloads untracked, like every word read through an untracked pointer
+ * (docs/internals.md).
+ */
+// local
+/** @param {readonly unknown[]} ins @param {XaiFpMap} fpm @returns {string} */
+function xavAmirElblEscapeErr(ins, be, tcbp, fpm) {
+  const src = xavAmirEscapeSrc(ins);
+  const op = head(ins);
+  if (((src < 0n) || ((al_map_get_or(fpm, 37n, 0n) & xavBit(src)) === 0n))) {
+    return "";
+  } else if (((op === 79n) || (op === 92n))) {
+    return "rip-relative label address escapes into an XMM register";
+  } else if (((op === 18n) || (!(be === null)))) {
+    return "rip-relative label address escapes into a frame slot";
+  } else if (((op === 71n) || (!(tcbp === null)))) {
+    return "rip-relative label address escapes into the thread context";
+  } else if ((op === 17n)) {
+    return "rip-relative label address escapes into a global";
+  } else {
+    return "";
+  }
+}
+
+/**
+ * Entry state of the handler of the catch record `(label . rsp-h)` on top of this function's catch stack for an unwind
+ * from throw state `s` (xav-amir-throw-edge): the frame as `s` holds it (slots, GC count, saved roots), rsp and rbp
+ * restored from the record (rsp-h), the record popped (catch stack `rest`); rax the delivered value (tagged and
+ * unmarked: both unwind paths copy rdi into rax, and every delivery site refuses an rdi with provenance or an fpm key
+ * 36/37 mark, xav-amir-deliver-err), r9 and r10 the popped record and its prev link (TC pointers of unknown
+ * offset), r11 the handler address (both unwind paths enter through `jmp r11`, so r11 is a local code label, fpm key
+ * 36, and the handler can never call or jump back into itself in an unchecked state), rbx/r14/r15 what the thrower
+ * left (raw, dirty, frame and TC pointers of unknown offset), the other caller-saved GPRs raw with the provenance `s`
+ * gives them, and the multi-value registers clean for the receiver's count check (rt_unwind_return clears the marker;
+ * a catch-ret tail checks every value it delivers).
+ */
+/** @param {readonly unknown[]} s @param {bigint} rspH @param {readonly unknown[]} rest @returns {readonly unknown[]} */
+function xavAmirHandlerSt(s, rspH, rest) {
+  const fc = xavAmirLlblClr(xavFpmCatchChanged(nth(10n, s)), 1537n);
+  const f0 = mapPut(fc, 36n, (al_map_get_or(fc, 36n, 0n) | 2048n));
+  const f1 = xavFpmTcTaintMask(xavFpmDelMask(f0, 3585n), 1536n, 0n);
+  const f2 = xavFpmTcTaintMask(xavFpmTaintMask(f1, 49160n, 0n), 49160n, 0n);
+  const f3 = (pairp(rest) ? mapPut(f2, 35n, rest) : (f2.has(35n) ? mapDel(f2, 35n) : f2));
+  return xavAmirMkSt(rspH, nth(1n, s), xavFlagSet(xavFlagSet(xavFlagClr(nth(2n, s), 14848n), 16384n), 448n), 4096n, 0n, xavVkSet(xavVkClobberMaskLoop(nth(5n, s), 53198n, 0n), 0n, 1n), nth(6n, s), nth(7n, s), xavAmirPackAux(0n, 0n, 0n), (nth(9n, s) & 4096n), f3);
+}
+
+/**
+ * Catch edge of throw point `ins` at index `idx`, stepped from `st` to `nst`: when this function's catch stack (fpm key
+ * 35, xav-amir-cstack-step) is non-empty, every call (a callee may execute h.catch-ret) and every call, jump or
+ * conditional jump to a trap label (rt_unwind_return unwinds; the others are fatal, counted all the same) may unwind
+ * into the handler of the innermost record, which is entered in xav-amir-handler-st of the state after the call (or at
+ * the trap), with each caller-saved GPR that held a frame or TC pointer before it tainted (the thrower may leave it as
+ * it was, xav-fpm-call-clobber); the inline catch-ret tail passes its own state as `nst` with `tail-p`. The throw
+ * point's rsp may not lie above the record's saved rsp, whose frame the call's return address, a callee's frame or
+ * rt_unwind_return's saves would overwrite, nor may the record's saved rsp lie above the active GC root window
+ * `-8*(nhi+2)` (running-count HI). Returns (values ok edges err).
+ */
+/** @param {readonly unknown[]} ins @param {readonly unknown[]} st @param {readonly unknown[]} nst @param {boolean} tailP @param {XaiStrIntMap} l2b @param {string} fnName @param {bigint} idx @param {XaiEdgeList} edges */
+function xavAmirThrowEdge(ins, st, nst, tailP, l2b, fnName, idx, edges) {
+  const cs = al_map_get_or(nth(10n, st), 35n, null);
+  if ((!pairp(cs))) {
+    return [true, edges, ""];
+  } else {
+    const op = head(ins);
+    const tgt = (((op === 9n) || (op === 7n) || (op === 8n)) ? nth(1n, ins) : (((op === 5n) || (op === 6n)) ? nth(2n, ins) : null));
+    const trap = ((!(tgt === null)) ? xavTrapLabelP(tgt) : null);
+    const s = (al_truthy(tailP) ? nst : ((al_truthy(trap) || (op === 9n) || (op === 59n)) ? xavAmirMkSt(nth(0n, nst), nth(1n, nst), nth(2n, nst), nth(3n, nst), nth(4n, nst), nth(5n, nst), nth(6n, nst), nth(7n, nst), nth(8n, nst), nth(9n, nst), xavFpmCallClobber(nth(10n, st), 4039n, 0n)) : null));
+    const top = head(cs);
+    const sNs = ((s === null) ? 0n : nth(1n, s));
+    const sFl = ((s === null) ? 0n : nth(2n, s));
+    const sNhi = ((xavHi(sFl) > sNs) ? xavHi(sFl) : sNs);
+    if ((s === null)) {
+      return [true, edges, ""];
+    } else if ((nth(0n, st) > tail(top))) {
+      return [null, edges, (fnName + "@" + al_str(idx) + ": unwind from rsp=" + al_str(nth(0n, st)) + " above the saved rsp=" + al_str(tail(top)) + " of the catch record it targets")];
+    } else if ((al_truthy(xavFlagP(sFl, 1n)) &&
+      al_truthy(xavFlagP(sFl, 2n)) &&
+      (sNhi > 0n) &&
+      (tail(top) > al_wrap((-8n * al_wrap((sNhi + 2n))))))) {
+      return [null, edges, (fnName + "@" + al_str(idx) + ": unwind to saved rsp=" + al_str(tail(top)) + " above active GC root slots (nhi=" + al_str(sNhi) + ")")];
+    } else {
+      return [true, cons(cons(l2b.get(xavLblKey(head(top))), xavAmirHandlerSt(s, tail(top), tail(cs))), edges), ""];
+    }
+  }
+}
+
+/**
+ * GC-root check of a store of `w` bytes into the thread context at offset `off` (direct gs: or through the exact TC
+ * base) by `ins` in value-kind state `vk`: every collection scans mv-roots gs:[232..264) and extra-args
+ * gs:[512 .. 512 + 8*gs:[200]) as roots, and multi-value receivers, catch handlers and callees load them as tagged
+ * values, so a store overlapping gs:[232..264) or gs:[512..8704) must be an aligned qword of a value (a GPR of kind
+ * tagged or any, an immediate fixnum or nil), never a raw or uninitialized word or a partial, XMM or atomic store.
+ * "" or why.
+ */
+/** @param {readonly unknown[]} ins @param {bigint} w @param {bigint} vk @returns {string} */
+function xavAmirRootWordStoreErr(ins, off, w, vk) {
+  const rgn = ((!numberp(off)) ? "" : (((off < 264n) && (al_wrap((off + w)) > 232n)) ? "mv-roots gs:[232..264)" : (((off < 8704n) && (al_wrap((off + w)) > 512n)) ? "extra-args gs:[512..8704)" : "")));
+  if (al_equal(rgn, "")) {
+    return "";
+  } else if ((!((w === 8n) && ((off & 7n) === 0n)))) {
+    return ("partial or unaligned store into the GC-scanned " + rgn);
+  } else {
+    const op = head(ins);
+    if (((op === 71n) || (op === 3n))) {
+      const k = xavVkGet(vk, ((op === 71n) ? nth(2n, ins) : nth(3n, ins)));
+      if (((k === 1n) || (k === 3n))) {
+        return "";
+      } else {
+        return ("raw word stored into the GC-scanned " + rgn);
+      }
+    } else if (((op === 150n) || (op === 142n))) {
+      const imm = ((op === 150n) ? nth(2n, ins) : nth(3n, ins));
+      if ((al_equal(imm, 7n) || al_equal(al_mod(imm, 8n), 0n))) {
+        return "";
+      } else {
+        return ("raw immediate stored into the GC-scanned " + rgn);
+      }
+    } else {
+      return ("XMM or atomic store into the GC-scanned " + rgn);
+    }
+  }
+}
+
 /** Step one AIR MIR instruction; enforces CFG, stack balance, and R1-R4 invariants! */
 /** @param {readonly unknown[]} ins @param {bigint} prevVk @param {bigint} prevAux @param {bigint} prevNfx @param {readonly unknown[]} st @param {string} fnName @param {bigint} idx @param {boolean} isJtblLast @param {XaiStrIntMap} l2b @param {readonly unknown[]} rtTbls @param {XaiStrSet} codeLbls */
 function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx, metaNgc, isJtblLast, l2b, rtTbls, codeLbls) {
@@ -8355,14 +13517,34 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
   const rbpSaved = xavFlagP(flags, 4n);
   const inGcPro = xavFlagP(flags, 512n);
   const strictNoalloc = nth(0n, rtTbls);
-  const [_rmask, wmask, _xrm, _xwm] = xavAmirRwMasks(ins);
+  const [rmask, wmask, _xrm, _xwm] = xavAmirRwMasks(ins);
   const [mkind, base, disp, width] = xavAmirMemInfo(ins);
   const isWr = (al_bool((mkind === 3n)) || (al_bool((mkind === 4n)) || al_bool((mkind === 5n))));
   const isFlt = al_bool((mkind === 5n));
   const isSibWr = al_bool((mkind === 7n));
   const isBd = (al_bool((mkind >= 1n)) && al_bool((mkind <= 5n)));
-  const rbpOff = ((base === 5n) ? disp : al_wrap((al_wrap((rsp + 8n)) + disp)));
+  const be = ((al_truthy(isBd) || al_truthy(isSibWr)) ? xavFpBaseEa(base, rsp, framed, fpm) : null);
+  const fb = numberp(be);
+  const fea = (al_truthy(fb) ? al_wrap((be + disp)) : 0n);
+  const rbpOff = al_wrap((fea + 8n));
   const rbpEnd = al_wrap((rbpOff + width));
+  const escErr = xavAmirEscapeErr(ins, rsp, framed, fpm);
+  const tcEscErr = xavAmirTcEscapeErr(ins, fpm);
+  const tcWrErr = (
+    (al_truthy(isBd) && al_truthy(isWr))
+      ? xavAmirTcWriteErr(ins, base, disp, width, fpm, xavAmirHlblP(ins, prevIns, l2b))
+      : ""
+  );
+  const impErr = xavAmirImplicitMemErr(ins, fpm);
+  const llblEscErr = xavAmirLlblEscapeErr(ins, prevIns, fpm, l2b);
+  const tcbp = ((al_truthy(isBd) && al_truthy(isWr)) ? xavFpmTcProv(fpm, base) : null);
+  const elblEscErr = xavAmirElblEscapeErr(ins, be, tcbp, fpm);
+  const mvrErr = (((op === 71n) || (op === 150n)) ? xavAmirRootWordStoreErr(ins, nth(1n, ins), 8n, vk) : ((pairp(tcbp) &&
+    al_eq(head(tcbp), sym("tcb")) &&
+    numberp(tail(tcbp)) &&
+    numberp(disp) &&
+    (disp >= -1000000000n) &&
+    (disp <= 1000000000n)) ? xavAmirRootWordStoreErr(ins, al_wrap((tail(tcbp) + disp)), width, vk) : ""));
   const gcLo = al_wrap((-8n * al_wrap((nslots + 1n))));
   const nhi = ((xavHi(flags) > nslots) ? xavHi(flags) : nslots);
   const gcHi = al_wrap((-8n * al_wrap((nhi + 1n))));
@@ -8390,23 +13572,16 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
       )
       : null
   );
-  if (((op === 142n) && al_eq(nth(1n, ins), 5n) && al_eq(nth(2n, ins), -8n))) {
+  if (((op === 46n) || (op === 47n) || (op === 48n) || (op === 49n) || (op === 50n))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": data pseudo-op " + al_str(op) + " reached by control flow")];
+  } else if (((op === 142n) && al_eq(nth(1n, ins), 5n) && al_eq(nth(2n, ins), -8n))) {
     return xavAmirCountStore(ins, st, fnName, idx);
   } else if ((al_truthy(xavFlagP(flags, 1024n)) &&
     al_truthy(framed) &&
     ((mkind === 1n) || (mkind === 2n) || (op === 72n) || (op === 73n) || (op === 74n)) &&
-    al_truthy((() => {
-      const be = xavFpBaseEa(base, rsp, framed, fpm);
-      return (
-        numberp(be)
-          ? (
-            (metaNgc > 0n)
-              ? xavAmirUninitGcReadP(rslots, al_wrap((al_wrap((be + disp)) + 8n)), width, metaNgc)
-              : null
-          )
-          : null
-      );
-    })()))) {
+    al_truthy(fb) &&
+    (metaNgc > 0n) &&
+    al_truthy(xavAmirUninitGcReadP(rslots, rbpOff, width, metaNgc)))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": read of a GC slot never written or left unscanned across a GC call")];
   } else if ((al_truthy(xavFlagP(flags, 1024n)) &&
     al_truthy(framed) &&
@@ -8416,56 +13591,46 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
     return [null, st, (fnName + "@" + al_str(idx) + ": read of a GC slot never written or left unscanned across a GC call")];
   } else if ((al_truthy(xavFlagP(flags, 1024n)) &&
     al_truthy(framed) &&
-    (op === 14n) &&
     (metaNgc > 0n) &&
-    al_truthy((() => {
-      const be = xavFpBaseEa(nth(2n, ins), rsp, framed, fpm);
-      return (
-        numberp(be)
-          ? (() => {
-            const loff = al_wrap((al_wrap((be + nth(3n, ins))) + 8n));
-            return (
-              al_bool((loff <= -16n)) &&
-              (al_bool((loff >= al_wrap((-8n * al_wrap((metaNgc + 1n)))))) && al_bool((loff < gcLo)))
-            );
-          })()
-          : null
-      );
-    })()))) {
-    const be = xavFpBaseEa(nth(2n, ins), rsp, framed, fpm);
-    const loff = al_wrap((al_wrap((be + nth(3n, ins))) + 8n));
+    (!(xavAmirUncountedGcAddrOff(ins, rsp, framed, fpm, metaNgc, gcLo) === null)))) {
+    const loff = xavAmirUncountedGcAddrOff(ins, rsp, framed, fpm, metaNgc, gcLo);
     return [null, st, (fnName + "@" + al_str(idx) + ": address of GC slot [rbp" + al_str(loff) + "] escapes outside the counted window (nslots=" + al_str(nslots) + ")")];
-  } else if ((al_truthy(isSibWr) && ((base === 5n) || (base === 4n)))) {
+  } else if (((mkind === 2n) && al_truthy(xavFpmTcStackLoadP(fpm, base, disp, width)))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": frame-derived address escapes into an XMM register")];
+  } else if (((mkind === 2n) && al_truthy(xavFpmTcPtrLoadP(fpm, base, disp, width)))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": thread-context address escapes into an XMM register")];
+  } else if (((mkind === 2n) &&
+    (al_truthy(xavAmirLlblRegP(fpm, base)) ||
+      al_truthy(xavTcHandlerLoadP(xavFpmTcProv(fpm, base), disp, width))))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": local code label escapes into an XMM register")];
+  } else if ((al_truthy(isSibWr) && (!(be === null)))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": forbidden SIB store via " + xavRegName(base))];
-  } else if ((al_truthy(isBd) && (!al_truthy(framed)) && (base === 4n) && (disp < 0n))) {
-    return [null, st, (fnName + "@" + al_str(idx) + ": unframed access [rsp+" + al_str(disp) + "] below rsp")];
+  } else if ((al_truthy(isSibWr) && (!(xavFpBaseEa(nth(2n, ins), rsp, framed, fpm) === null)))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": forbidden SIB store with frame-derived index")];
+  } else if ((al_truthy(isBd) && (!al_truthy(framed)) && al_truthy(fb) && (fea < rsp))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": unframed access [" + xavRegName(base) + "+" + al_str(disp) + "] below rsp")];
   } else if ((al_truthy(isBd) &&
     (!al_truthy(framed)) &&
     al_truthy(isWr) &&
-    (base === 4n) &&
+    al_truthy(fb) &&
     al_truthy((
       al_truthy(rbpSaved)
-        ? al_bool((al_wrap((al_wrap((rsp + disp)) + width)) > -8n))
-        : al_bool((al_wrap((al_wrap((rsp + disp)) + width)) > 0n))
+        ? al_bool((al_wrap((fea + width)) > -8n))
+        : al_bool((al_wrap((fea + width)) > 0n))
     )))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": unframed write overlaps saved rbp/caller frame")];
   } else if ((al_truthy(isBd) && (!al_truthy(framed)) && al_truthy(isWr) && (base === 5n))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": unframed write through caller [rbp+" + al_str(disp) + "]")];
-  } else if ((al_truthy(isBd) &&
-    al_truthy(framed) &&
-    ((base === 5n) || (base === 4n)) &&
-    (rbpOff < al_wrap((rsp + 8n))))) {
+  } else if ((al_truthy(isWr) && al_eq(be, sym("raw")))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": store through frame-derived address of unknown offset")];
+  } else if ((al_truthy(isBd) && al_truthy(framed) && al_truthy(fb) && (fea < rsp))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": frame access below current rsp")];
-  } else if ((al_truthy(isBd) &&
-    al_truthy(framed) &&
-    al_truthy(isWr) &&
-    ((base === 5n) || (base === 4n)) &&
-    (rbpEnd > -8n))) {
+  } else if ((al_truthy(isBd) && al_truthy(framed) && al_truthy(isWr) && al_truthy(fb) && (rbpEnd > -8n))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": R3/R4 write overlaps protected frame header/retaddr [rbp-8..+inf)")];
   } else if ((al_truthy(isBd) &&
     al_truthy(framed) &&
     al_truthy(isWr) &&
-    ((base === 5n) || (base === 4n)) &&
+    al_truthy(fb) &&
     (!al_truthy(isUncountedCsSave)) &&
     al_truthy(xavAmirSoffsOverlapP(mapKeys(soffs), soffs, rbpOff, rbpEnd)))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": R3/R4 write overwrites saved callee-saved register slot")];
@@ -8473,11 +13638,41 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
     al_truthy(framed) &&
     al_truthy(hasPushi) &&
     al_truthy(isFlt) &&
-    ((base === 5n) || (base === 4n)) &&
+    al_truthy(fb) &&
     (nhi > 0n) &&
     (rbpOff < -8n) &&
     (rbpEnd > gcHi))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": R2 violation: unboxed float/SIMD write overlaps GC-root slots")];
+  } else if ((!(al_equal(escErr, "")))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": " + escErr)];
+  } else if ((!(al_equal(tcEscErr, "")))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": " + tcEscErr)];
+  } else if ((!(al_equal(tcWrErr, "")))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": " + tcWrErr)];
+  } else if ((al_truthy(isSibWr) &&
+    ((!(xavFpmTcProv(fpm, base) === null)) || (!(xavFpmTcProv(fpm, nth(2n, ins)) === null))))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": forbidden SIB store into the thread context")];
+  } else if ((!(al_equal(impErr, "")))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": " + impErr)];
+  } else if (((al_truthy(isWr) && al_truthy(xavAmirLlblRegP(fpm, base))) ||
+    (al_truthy(isSibWr) &&
+      (al_truthy(xavAmirLlblRegP(fpm, base)) || al_truthy(xavAmirLlblRegP(fpm, nth(2n, ins))))) ||
+    ((op === 17n) && al_truthy(xavAmirCodeRefP(nth(1n, ins), l2b))))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": store through a local code label or jump-table address")];
+  } else if (((al_truthy(isWr) && al_truthy(xavAmirElblRegP(fpm, base))) ||
+    (al_truthy(isSibWr) &&
+      (al_truthy(xavAmirElblRegP(fpm, base)) || al_truthy(xavAmirElblRegP(fpm, nth(2n, ins))))))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": store through a rip-relative label address")];
+  } else if (((((mkind === 1n) || (mkind === 2n)) && al_truthy(xavAmirElblRegP(fpm, base))) ||
+    ((mkind === 6n) &&
+      (al_truthy(xavAmirElblRegP(fpm, base)) || al_truthy(xavAmirElblRegP(fpm, nth(3n, ins))))))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": load through a rip-relative label address")];
+  } else if ((!(al_equal(llblEscErr, "")))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": " + llblEscErr)];
+  } else if ((!(al_equal(elblEscErr, "")))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": " + elblEscErr)];
+  } else if ((!(al_equal(mvrErr, "")))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": " + mvrErr)];
   } else if ((!((wmask & 8192n) === 0n))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": forbidden write to nursery limit reg r13")];
   } else if (((!((wmask & 4096n) === 0n)) &&
@@ -8538,7 +13733,18 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
       const f1 = (al_truthy(isRest3) ? xavFlagClr(flags, 64n) : ((!((wmask & 8n) === 0n)) ? xavFlagSet(flags, 64n) : flags));
       const f2 = (al_truthy(isRest14) ? xavFlagClr(f1, 128n) : ((!((wmask & 16384n) === 0n)) ? xavFlagSet(f1, 128n) : f1));
       const f3 = (al_truthy(isRest15) ? xavFlagClr(f2, 256n) : ((!((wmask & 32768n) === 0n)) ? xavFlagSet(f2, 256n) : f2));
-      const f3b = ((!((wmask & 512n) === 0n)) ? xavFlagClr(f3, 2048n) : f3);
+      const f3b = (
+        ((!((wmask & 512n) === 0n)) ||
+          (op === 53n) ||
+          (((op === 71n) || (op === 150n)) &&
+            al_truthy((() => {
+              const off = nth(1n, ins);
+              return (al_bool((!numberp(off))) || (al_bool((off > 200n)) && al_bool((off < 216n))));
+            })())) ||
+          (al_truthy(isBd) && al_truthy(isWr) && al_truthy(xavAmirTcbMvWriteP(fpm, base, disp, width))))
+          ? xavFlagClr(f3, 2048n)
+          : f3
+      );
       const mvCmovP = xavAmirMvCmovOkP(prevIns, ins, (
         al_truthy(xavFlagP(f3b, 4096n))
           ? (al_truthy(xavFlagP(f3b, 8192n)) ? xavFlagP(f3b, 16384n) : null)
@@ -8548,7 +13754,12 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
         (op === 19n) ||
         (op === 20n) ||
         (!((wmask & 16n) === 0n)) ||
-        (((op === 71n) || (op === 150n)) && ((nth(1n, ins) === 224n) || (nth(1n, ins) === 216n)))) ? xavFlagClr(f3b, 28672n) : (((op === 70n) &&
+        (((op === 71n) || (op === 150n)) &&
+          al_truthy((() => {
+            const off = nth(1n, ins);
+            return (numberp(off) && (al_bool((off > 208n)) && al_bool((off < 232n))));
+          })())) ||
+        (al_truthy(isBd) && al_truthy(isWr) && al_truthy(xavAmirTcbMvWriteP(fpm, base, disp, width)))) ? xavFlagClr(f3b, 28672n) : (((op === 70n) &&
         (nth(1n, ins) === 11n) &&
         (nth(2n, ins) === 216n) &&
         al_truthy(xavFlagP(f3b, 4096n))) ? xavFlagSet(f3b, 8192n) : (() => {
@@ -8597,7 +13808,7 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
           })()
       );
       const aux1 = xavAmirFxSlotLoad(xavAmirStepAux(ins, prevIns, prevAux, aux, vk, amask, wmask), ins, rsp, framed, rslots, fpm);
-      const fpm1 = xavStepFpm(ins, rsp, framed, fpm, wmask);
+      const fpm1 = xavAmirLlblStep(ins, prevIns, fpm, xavAmirCstackStep(ins, fpm, xavAmirCslotFillStep(ins, prevIns, rsp, fpm, xavStepFpm(ins, rsp, framed, xavAmirPairFpm(ins, prevIns, fpm), rmask, wmask))), l2b, rmask, wmask, codeLbls);
       if ((op === 18n)) {
         const r = nth(1n, ins);
         const nrsp = al_wrap((rsp - 8n));
@@ -8691,7 +13902,15 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
         } else if ((al_truthy(framed) &&
           al_truthy((
             al_truthy(hasPushi)
-              ? ((nrsp > -16n) ? true : xavAmirSoffsPoppedP(mapKeys(soffs1), soffs1, al_wrap((nrsp + 8n))))
+              ? (
+                (nrsp > -16n)
+                  ? true
+                  : (
+                    ((nhi > 0n) && (nrsp > al_wrap((-8n * al_wrap((nhi + 2n))))))
+                      ? true
+                      : xavAmirSoffsPoppedP(mapKeys(soffs1), soffs1, al_wrap((nrsp + 8n)))
+                  )
+              )
               : al_bool((nrsp > -8n))
           )))) {
           return [null, st, (fnName + "@" + al_str(idx) + ": R3/R4 violation: pop rises into protected frame slot")];
@@ -8754,7 +13973,15 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
           (al_truthy(framed) &&
             al_truthy((
               al_truthy(hasPushi)
-                ? ((nrsp > -16n) ? true : xavAmirSoffsPoppedP(mapKeys(soffs1), soffs1, al_wrap((nrsp + 8n))))
+                ? (
+                  (nrsp > -16n)
+                    ? true
+                    : (
+                      ((nhi > 0n) && (nrsp > al_wrap((-8n * al_wrap((nhi + 2n))))))
+                        ? true
+                        : xavAmirSoffsPoppedP(mapKeys(soffs1), soffs1, al_wrap((nrsp + 8n)))
+                    )
+                )
                 : al_bool((nrsp > -8n))
             ))))) {
           return [null, st, (fnName + "@" + al_str(idx) + ": invalid add rsp, " + al_str(k))];
@@ -8770,6 +13997,14 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
         );
         if (((rsp > 0n) || (!((rsp & 7n) === 0n)))) {
           return [null, st, (fnName + "@" + al_str(idx) + ": unaligned/positive rsp=" + al_str(rsp) + " at call")];
+        } else if (((op === 59n) && (!((al_map_get_or(fpm, 36n, 0n) & xavBit(nth(1n, ins))) === 0n)))) {
+          return [null, st, (fnName + "@" + al_str(idx) + ": forbidden indirect call-r to local code label")];
+        } else if (((op === 9n) && al_truthy(xavAmirLlblRegP(fpm, xavAmirTrampTargetReg(tgt))))) {
+          return [null, st, (fnName + "@" + al_str(idx) + ": forbidden indirect transfer through " + tgt + " to local code label in " + xavRegName(xavAmirTrampTargetReg(tgt)))];
+        } else if ((al_truthy(isTrap) &&
+          al_equal(tgt, "rt_unwind_return") &&
+          (!(al_equal(xavAmirDeliverErr(st, 1n), ""))))) {
+          return [null, st, (fnName + "@" + al_str(idx) + ": " + xavAmirDeliverErr(st, 1n))];
         } else if (al_truthy(isTrap)) {
           return [true, st, null];
         } else if ((al_truthy(isGcCall) && (!(al_truthy(framed) && al_truthy(hasPushi))))) {
@@ -8779,18 +14014,24 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
           (nslots < metaNgc) &&
           (!(al_truthy(xavFlagP(f4, 1024n)))))) {
           return [null, st, (fnName + "@" + al_str(idx) + ": R4 violation: push-i nslots=" + al_str(nslots) + " smaller than required GC slots " + al_str(metaNgc))];
-        } else if ((al_truthy(isGcCall) && (nslots > 0n) && (rsp > al_wrap((-8n * al_wrap((nslots + 2n))))))) {
-          return [null, st, (fnName + "@" + al_str(idx) + ": R4 violation: nslots=" + al_str(nslots) + " exceeds allocated stack rsp=" + al_str(rsp))];
+        } else if ((al_truthy(isGcCall) && (nhi > 0n) && (rsp > al_wrap((-8n * al_wrap((nhi + 2n))))))) {
+          return [null, st, (fnName + "@" + al_str(idx) + ": R4 violation: nslots=" + al_str(nhi) + " exceeds allocated stack rsp=" + al_str(rsp))];
         } else if ((al_truthy(isGcCall) &&
           (nhi > 0n) &&
           al_truthy(xavAmirRslotsBadP(rslots, framed, hasPushi, nslots, nhi)))) {
           return [null, st, (fnName + "@" + al_str(idx) + ": R1 violation: raw/uninit value live in GC-root slot at call " + ((tgt === null) ? "<indirect>" : tgt))];
         } else if ((al_truthy(isGcCall) &&
-          (nslots > 0n) &&
+          (nhi > 0n) &&
           ((al_truthy(xavFlagP(f4, 8n)) && (xavVkGet(vk, 3n) === 2n)) ||
             (al_truthy(xavFlagP(f4, 16n)) && (xavVkGet(vk, 14n) === 2n)) ||
             (al_truthy(xavFlagP(f4, 32n)) && (xavVkGet(vk, 15n) === 2n))))) {
           return [null, st, (fnName + "@" + al_str(idx) + ": R1 violation: raw unboxed value in callee-saved GC root reg at call " + ((tgt === null) ? "<indirect>" : tgt))];
+        } else if ((al_truthy(isGcCall) &&
+          al_truthy(xavFlagP(f4, 1024n)) &&
+          al_truthy(framed) &&
+          (metaNgc > 0n) &&
+          (!(al_equal(xavAmirFpmUncountedGcErr(fpm, 0n, nslots, metaNgc, gcLo), ""))))) {
+          return [null, st, (fnName + "@" + al_str(idx) + ": " + xavAmirFpmUncountedGcErr(fpm, 0n, nslots, metaNgc, gcLo))];
         } else {
           const [gset, _gclr, _xset, _xclr] = xavCallClobberMasks(tgt, rtTbls, new Map());
           const isAllocCall = (al_equal(tgt, "rt_alloc") || al_equal(tgt, "rt_alloc_slow"));
@@ -8817,7 +14058,7 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
           const naux = xavAmirPackAux(0n, nauxFx, 0n);
           const nnfx0 = (nfx & ((gset ^ 65535n) & 65535n));
           const nnfx = xavNfxPut(nnfx0, 0n, xavRtNonfxRetP(tgt));
-          const nfpm = xavFpmDelMask(fpm, (gset | 1n));
+          const nfpm = xavAmirLlblClr(xavFpmCatchChanged(xavFpmDelMask(fpm, (gset | 1n))), (al_equal(tgt, "rt_tail_guard_chk") ? 0n : 1n));
           const nflCall = (() => {
             const fc = xavFlagClr(f4, 31232n);
             if (al_truthy(isUserCall)) {
@@ -8833,10 +14074,18 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
           ), soffs1, naux, nnfx, nfpm), null];
         }
       } else if ((((op === 5n) || (op === 6n)) &&
+        al_equal(nth(2n, ins), "rt_unwind_return") &&
+        (!(al_equal(xavAmirDeliverErr(st, 1n), ""))))) {
+        return [null, st, (fnName + "@" + al_str(idx) + ": " + xavAmirDeliverErr(st, 1n))];
+      } else if ((((op === 5n) || (op === 6n)) &&
         (!(l2b.has(xavLblKey(nth(2n, ins))))) &&
         (!(al_truthy(xavTrapLabelP(nth(2n, ins))))) &&
-        ((!(rsp === 0n)) || al_truthy(framed) || al_truthy(rbpSaved) || (!((f4 & 448n) === 0n))))) {
-        return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: conditional tail jcc to " + al_str(nth(2n, ins)) + ((!(rsp === 0n)) ? (" with rsp=" + al_str(rsp)) : ((al_truthy(framed) || al_truthy(rbpSaved)) ? " with unpopped frame" : " with dirty callee-saved reg")))];
+        ((!(rsp === 0n)) ||
+          al_truthy(framed) ||
+          al_truthy(rbpSaved) ||
+          (!((f4 & 448n) === 0n)) ||
+          pairp(al_map_get_or(fpm, 35n, null))))) {
+        return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: conditional tail jcc to " + al_str(nth(2n, ins)) + ((!(rsp === 0n)) ? (" with rsp=" + al_str(rsp)) : ((al_truthy(framed) || al_truthy(rbpSaved)) ? " with unpopped frame" : ((!((f4 & 448n) === 0n)) ? " with dirty callee-saved reg" : " with a catch record still installed"))))];
       } else if ((op === 21n)) {
         if ((!(rsp === 0n))) {
           return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: ret with non-zero rsp=" + al_str(rsp))];
@@ -8844,12 +14093,18 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
           return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: ret with unpopped frame")];
         } else if ((!((f4 & 448n) === 0n))) {
           return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: ret with unrestored callee-saved reg")];
+        } else if (pairp(al_map_get_or(fpm, 35n, null))) {
+          return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: ret with a catch record still installed")];
         } else {
           return [true, xavAmirMkSt(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1), null];
         }
       } else if (((op === 7n) || (op === 8n))) {
         const tgt = nth(1n, ins);
-        if ((l2b.has(xavLblKey(tgt)) || al_truthy(xavTrapLabelP(tgt)))) {
+        if ((al_equal(tgt, "rt_unwind_return") && (!(al_equal(xavAmirDeliverErr(st, 1n), ""))))) {
+          return [null, st, (fnName + "@" + al_str(idx) + ": " + xavAmirDeliverErr(st, 1n))];
+        } else if (al_truthy(xavAmirLlblRegP(fpm, xavAmirTrampTargetReg(tgt)))) {
+          return [null, st, (fnName + "@" + al_str(idx) + ": forbidden indirect transfer through " + tgt + " to local code label in " + xavRegName(xavAmirTrampTargetReg(tgt)))];
+        } else if ((l2b.has(xavLblKey(tgt)) || al_truthy(xavTrapLabelP(tgt)))) {
           return [true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512n), am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1), null];
         } else if ((!(rsp === 0n))) {
           return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: tail jmp to " + al_str(tgt) + " with rsp=" + al_str(rsp))];
@@ -8857,18 +14112,24 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
           return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: tail jmp to " + al_str(tgt) + " with unpopped frame")];
         } else if ((!((f4 & 448n) === 0n))) {
           return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: tail jmp to " + al_str(tgt) + " with dirty callee-saved reg")];
+        } else if (pairp(al_map_get_or(fpm, 35n, null))) {
+          return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: tail jmp to " + al_str(tgt) + " with a catch record still installed")];
         } else {
           return [true, xavAmirMkSt(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1), null];
         }
       } else if ((op === 60n)) {
         if (al_truthy(isJtblLast)) {
           return [true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512n), am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1), null];
+        } else if ((!((al_map_get_or(fpm, 36n, 0n) & xavBit(nth(1n, ins))) === 0n))) {
+          return [null, st, (fnName + "@" + al_str(idx) + ": forbidden indirect jmp-r to local code label")];
         } else if ((!(rsp === 0n))) {
           return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: indirect tail jmp-r with rsp=" + al_str(rsp))];
         } else if ((al_truthy(framed) || al_truthy(rbpSaved))) {
           return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: indirect tail jmp-r with unpopped frame")];
         } else if ((!((f4 & 448n) === 0n))) {
           return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: indirect tail jmp-r with dirty callee-saved reg")];
+        } else if (pairp(al_map_get_or(fpm, 35n, null))) {
+          return [null, st, (fnName + "@" + al_str(idx) + ": R3 violation: indirect tail jmp-r with a catch record still installed")];
         } else {
           return [true, xavAmirMkSt(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1), null];
         }
@@ -8880,7 +14141,10 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
           const s = nth(3n, ins);
           const nvk = xavVkSet(vk, d, 1n);
           const nnfx = xavNfxPut(nfx, d, al_or(xavNfxP(nfx, d), () => xavNfxP(nfx, s)));
-          return [true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512n), am1, b1, nvk, rslots, soffs1, aux1, nnfx, fpm1), null];
+          const cf0 = xavFpmDelMask(fpm1, xavBit(d));
+          const cf1 = (fpm.has(s) ? mapPut(cf0, d, sym("raw")) : cf0);
+          const cf2 = (fpm.has(al_wrap((s + 16n))) ? mapPut(cf1, al_wrap((d + 16n)), sym("raw")) : cf1);
+          return [true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512n), am1, b1, nvk, rslots, soffs1, aux1, nnfx, cf2), null];
         } else {
           const [nvk0, nrslots, nnfx0] = xavAmirUpdateVkind(ins, prevIns, prevVk, prevAux, prevNfx, rsp, framed, hasPushi, nhi, amask, aux, vk, rslots, nfx, codeLbls, fpm);
           const rawLd = xavAmirRawLoadP(ins, rsp, framed, xavFlagP(f4, 1024n), rslots, aux1, fpm);
@@ -8909,13 +14173,15 @@ function xavVkFxMaskLoop(vk, mask, r) {
 
 /**
  * Drop from a fixnum-guard mask the registers R2-03 keeps raw even when their low bits are clear: rsp, rbp, r12, r13,
- * frame-derived copies (`fpm`, field 10), allocation-pointer copies (`amask`, field 3), and untagged heap-object
- * pointers (`aux >> 32`, field 8) of state `st`.
+ * frame-derived copies (`fpm`, field 10), allocation-pointer copies (`amask`, field 3), untagged heap-object
+ * pointers (`aux >> 32`, field 8) and local code labels or exact label addresses (fpm keys 36, 37: a 16-byte aligned
+ * label passes the guard yet is never a value) of state `st`.
  */
 /** @param {bigint} mask @param {readonly unknown[]} st @returns {bigint} */
 function xavFxVkMask(mask, st) {
-  const deny = (12336n | ((nth(3n, st) & 65535n) | ((nth(8n, st) >> 32n) & 65535n)));
-  return xavFxVkMaskLoop((mask & (deny ^ 65535n)), nth(10n, st), 0n);
+  const fpm = nth(10n, st);
+  const deny = (12336n | ((nth(3n, st) & 65535n) | (((nth(8n, st) >> 32n) & 65535n) | (al_map_get_or(fpm, 36n, 0n) | al_map_get_or(fpm, 37n, 0n)))));
+  return xavFxVkMaskLoop((mask & (deny ^ 65535n)), fpm, 0n);
 }
 
 /** Clear the bits of `mask` whose register has a frame-pointer provenance entry in `fpm`. */
@@ -9143,10 +14409,16 @@ function xavAmirCatchRetTailP(imap, idx, end) {
             (
               al_bool((xavListLen(i0) === 3n)) &&
               (
-                al_bool((head(i0) === 4n)) &&
+                al_equal(head(i0), 4n) &&
                 (
-                  al_bool((nth(1n, i0) === 11n)) &&
-                  (numberp(nth(2n, i0)) && (al_bool((nth(2n, i0) >= 2n)) && al_bool((nth(2n, i0) <= 8n))))
+                  al_equal(nth(1n, i0), 11n) &&
+                  (
+                    numberp(nth(2n, i0)) &&
+                    (
+                      al_bool((!(f64p(nth(2n, i0))))) &&
+                      (al_bool((nth(2n, i0) >= 2n)) && al_bool((nth(2n, i0) <= 8n)))
+                    )
+                  )
                 )
               )
             )
@@ -9187,8 +14459,8 @@ function xavAmirCatchRetTailP(imap, idx, end) {
 }
 
 /**
- * Raw-slot map without its 'fx proofs (they become clean, i.e. tagged): a catch handler sees the frame as it is at the
- * throw, not at the lea that registered it, so it gets no fixnum proof a later store in the region could have voided.
+ * Raw-slot map without its 'fx proofs (they become clean, i.e. tagged), for the registration edge of a handler
+ * (xav-amir-exec-blk): no fixnum proof from where its address was materialized may outlive a later store.
  */
 /** @param {XaiRslotsMap} rslots @returns {XaiRslotsMap} */
 function xavRslotsDropFx(rslots) {
@@ -9211,15 +14483,18 @@ function xavRslotsDropFxLoop(ks, rslots) {
   }
 }
 
-/** Static data label whose raw address register `r` still holds from an earlier same-block `lea-rip`, or nil. */
+/**
+ * Lea-rip entry `(r L rsp)` of register `r` in `lrip`: `r` still holds label L's raw address from an earlier same-block
+ * `lea-rip` executed at entry_rsp-relative `rsp`, or nil.
+ */
 /** @param {readonly unknown[]} lrip @param {bigint} r */
-function xavAmirLripGet(lrip, r) {
+function xavAmirLripEnt(lrip, r) {
   if ((lrip === null)) {
     return null;
   } else if ((head(head(lrip)) === r)) {
-    return tail(head(lrip));
+    return head(lrip);
   } else {
-    return xavAmirLripGet(tail(lrip), r);
+    return xavAmirLripEnt(tail(lrip), r);
   }
 }
 
@@ -9236,24 +14511,29 @@ function xavAmirLripKill(lrip, wm, acc) {
 }
 
 /**
- * Advance same-block lea-rip provenance across `ins`: drop every register `ins` may write (fail-closed superset, all
- * registers on calls and unknown ops), then record `(15 r L)` as `r` holding label L's raw address.
+ * Advance same-block lea-rip provenance across `ins`, executed at entry_rsp-relative `rsp`: drop every register `ins`
+ * may write (fail-closed superset, all registers on calls and unknown ops), then record `(15 r L)` as `(r L rsp)`: `r`
+ * holds label L's raw address (a named label or a numbered local code label), materialized where rsp was `rsp`.
  */
-/** @param {readonly unknown[]} ins @param {readonly unknown[]} lrip @returns {readonly unknown[]} */
-function xavAmirLripStep(ins, lrip) {
+/** @param {readonly unknown[]} ins @param {readonly unknown[]} lrip @param {bigint} rsp @returns {readonly unknown[]} */
+function xavAmirLripStep(ins, lrip, rsp) {
   const wm = xavGprWriteSuperset(ins);
   const kept = (((lrip === null) || (wm === 0n)) ? lrip : xavAmirLripKill(lrip, wm, null));
-  if (((head(ins) === 15n) && numberp(nth(1n, ins)) && stringp(nth(2n, ins)))) {
-    return cons(cons(nth(1n, ins), nth(2n, ins)), kept);
+  if (((head(ins) === 15n) &&
+    numberp(nth(1n, ins)) &&
+    (stringp(nth(2n, ins)) || numberp(nth(2n, ins))))) {
+    return cons([nth(1n, ins), nth(2n, ins), rsp], kept);
   } else {
     return kept;
   }
 }
 
 /**
- * Previous instruction handed to the static-object tagging rules: when `ins` tags (lea-rm 14 / add-ri 11) a register
- * that still holds a lea-rip raw address from earlier in the block (a scheduler or the Rule-5d move commute may slot
- * independent instructions in between), the synthetic adjacent `(15 r L)`; otherwise the real previous instruction.
+ * Previous instruction handed to the static-object tagging rules and the catch-record handler check: when `ins` tags
+ * (lea-rm 14 / add-ri 11) or stores (mov-mr 3) a register that still holds a lea-rip raw address from earlier in the
+ * block (a scheduler or the Rule-5d move commute may slot independent instructions in between), the synthetic adjacent
+ * `(15 r L rsp)`, whose 4th element is the rsp at that lea-rip (the rsp of the catch edge it emitted); otherwise the
+ * real previous instruction.
  */
 /** @param {readonly unknown[]} ins @param {readonly unknown[]} lrip */
 function xavAmirLripPrev(ins, prevIns, lrip) {
@@ -9261,22 +14541,36 @@ function xavAmirLripPrev(ins, prevIns, lrip) {
     return prevIns;
   } else {
     const op = head(ins);
-    const r = ((op === 14n) ? nth(2n, ins) : ((op === 11n) ? nth(1n, ins) : -1n));
-    const lbl = ((r < 0n) ? null : xavAmirLripGet(lrip, r));
-    if ((lbl === null)) {
+    const r = ((op === 14n) ? nth(2n, ins) : ((op === 11n) ? nth(1n, ins) : ((op === 3n) ? nth(3n, ins) : -1n)));
+    const ent = ((r < 0n) ? null : xavAmirLripEnt(lrip, r));
+    if ((ent === null)) {
       return prevIns;
     } else {
-      return [15n, r, lbl];
+      return [15n, r, nth(1n, ent), nth(2n, ent)];
     }
   }
 }
 
+/** Advance `idx` past any leading `(0 lbl)` label pseudo-instructions inside `[idx, end)`. */
+// local
+/** @param {XaiInstVec} imap @param {bigint} idx @param {bigint} end @returns {bigint} */
+function xavAmirSkipLbls(imap, idx, end) {
+  if (((idx < end) && (head(al_at(imap, idx)) === 0n))) {
+    return xavAmirSkipLbls(imap, al_wrap((idx + 1n)), end);
+  } else {
+    return idx;
+  }
+}
+
 /**
- * Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting conservative exception-catch edges whenever a local handler address is loaded via `lea`.
+ * Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting the catch edges of its throw points
+ * into the handler of the innermost catch record this function installed (xav-amir-throw-edge).
+ * `next-tail-k` is the MV count (`2..8`) of the block's sole fallthrough `xav-amir-catch-ret-tail-p` successor (or `0`
+ * when the successor is not an immediate catch-ret unwind tail, rejecting non-tail `xav-amir-catch-arena-unwind-p`).
  * `lrip` tracks registers still holding a same-block lea-rip address (see xav-amir-lrip-step); it starts empty per block.
  */
-/** @param {bigint} idx @param {bigint} end @param {XaiInstVec} imap @param {readonly unknown[]} st @param {string} fnName @param {boolean} isJtbl @param {XaiStrIntMap} l2b @param {readonly unknown[]} rtTbls @param {XaiStrSet} codeLbls @param {XaiEdgeList} catchEdges @param {bigint} prevVk @param {bigint} prevAux @param {bigint} prevNfx @param {readonly unknown[]} lrip */
-function xavAmirExecBlk(idx, end, imap, st, fnName, metaNgc, isJtbl, l2b, rtTbls, codeLbls, catchEdges, prevIns, prevVk, prevAux, prevNfx, lrip) {
+/** @param {bigint} idx @param {bigint} end @param {XaiInstVec} imap @param {readonly unknown[]} st @param {string} fnName @param {boolean} isJtbl @param {bigint} nextTailK @param {XaiStrIntMap} l2b @param {readonly unknown[]} rtTbls @param {XaiStrSet} codeLbls @param {XaiEdgeList} catchEdges @param {bigint} prevVk @param {bigint} prevAux @param {bigint} prevNfx @param {readonly unknown[]} lrip */
+function xavAmirExecBlk(idx, end, imap, st, fnName, metaNgc, isJtbl, nextTailK, l2b, rtTbls, codeLbls, catchEdges, prevIns, prevVk, prevAux, prevNfx, lrip) {
   if ((idx >= end)) {
     return [true, st, catchEdges, null];
   } else if ((al_truthy(xavAmirCatchArenaUnwindP(imap, idx, end)) &&
@@ -9307,8 +14601,23 @@ function xavAmirExecBlk(idx, end, imap, st, fnName, metaNgc, isJtbl, l2b, rtTbls
           : null
       );
     })()))) {
-    const nst = xavAmirMkSt(nth(0n, st), nth(1n, st), xavFlagClr(nth(2n, st), 29184n), ((nth(3n, st) & 53256n) | 4096n), (nth(4n, st) & 53256n), xavVkClobberMaskLoop(nth(5n, st), 3137n, 0n), nth(6n, st), nth(7n, st), xavAmirPackAux(0n, ((nth(8n, st) >> 16n) & 49160n), 0n), (nth(9n, st) & 62398n), xavFpmDelMask(nth(10n, st), 3137n));
-    return [true, nst, catchEdges, null];
+    if ((nextTailK <= 0n)) {
+      return [null, st, catchEdges, (fnName + "@" + al_str(idx) + ": h.catch-ret arena-unwind block must fall through directly to a catch-ret unwind tail")];
+    } else {
+      const derr = xavAmirDeliverErr(st, nextTailK);
+      const fpm = nth(10n, st);
+      const f0 = xavFpmCallClobber(fpm, 2049n, 0n);
+      const f1 = xavFpmDelMask(f0, 1088n);
+      const f2 = (fpm.has(9n) ? mapPut(f1, 6n, fpm.get(9n)) : f1);
+      const f3 = (fpm.has(25n) ? mapPut(f2, 22n, fpm.get(25n)) : f2);
+      const f4 = mapPut(f3, 10n, xavFpmAddOff(nth(0n, st), -40n));
+      const nst = xavAmirMkSt(nth(0n, st), nth(1n, st), xavFlagClr(nth(2n, st), 29184n), ((nth(3n, st) & 53256n) | 4096n), (nth(4n, st) & 53256n), xavVkClobberMaskLoop(nth(5n, st), 3137n, 0n), nth(6n, st), nth(7n, st), xavAmirPackAux(0n, ((nth(8n, st) >> 16n) & 49160n), 0n), (nth(9n, st) & 62398n), xavFpmCatchChanged(f4));
+      if (al_equal(derr, "")) {
+        return [true, nst, catchEdges, null];
+      } else {
+        return [null, st, catchEdges, (fnName + "@" + al_str(idx) + ": " + derr)];
+      }
+    }
   } else if ((al_truthy(xavAmirCatchRetTailP(imap, idx, end)) &&
     al_truthy((() => {
       const rsp = nth(0n, st);
@@ -9330,28 +14639,47 @@ function xavAmirExecBlk(idx, end, imap, st, fnName, metaNgc, isJtbl, l2b, rtTbls
           : null
       );
     })()))) {
-    return [true, st, catchEdges, null];
+    const derr = xavAmirDeliverErr(st, nth(2n, al_at(imap, idx)));
+    if ((!(al_equal(derr, "")))) {
+      return [null, st, catchEdges, (fnName + "@" + al_str(idx) + ": " + derr)];
+    } else {
+      const [tok, tedges, terr] = xavAmirThrowEdge(al_at(imap, idx), st, st, true, l2b, fnName, idx, catchEdges);
+      if ((tok === null)) {
+        return [null, st, catchEdges, terr];
+      } else {
+        return [true, st, tedges, null];
+      }
+    }
   } else {
     const ins = al_at(imap, idx);
     const isLast = al_bool((idx === al_wrap((end - 1n))));
     const curVk = nth(5n, st);
     const curAux = nth(8n, st);
     const curNfx = nth(9n, st);
-    const [ok, nst, err] = xavAmirStepInst(ins, xavAmirLripPrev(ins, prevIns, lrip), prevVk, prevAux, prevNfx, st, fnName, idx, metaNgc, (al_truthy(isLast) ? isJtbl : null), l2b, rtTbls, codeLbls);
+    const [ok, nst0, err] = xavAmirStepInst(ins, xavAmirLripPrev(ins, prevIns, lrip), prevVk, prevAux, prevNfx, st, fnName, idx, metaNgc, (al_truthy(isLast) ? isJtbl : null), l2b, rtTbls, codeLbls);
     if ((ok === null)) {
       return [null, st, catchEdges, err];
     } else {
-      const ce2 = (
-        ((head(ins) === 15n) && l2b.has(xavLblKey(nth(2n, ins))))
-          ? (() => {
-            const hblk = l2b.get(xavLblKey(nth(2n, ins)));
-            const hvk = xavVkSet(xavVkClobberMaskLoop(nth(5n, nst), 4038n, 0n), 0n, 1n);
-            const hst = xavAmirMkSt(nth(0n, nst), nth(1n, nst), xavFlagSet(xavFlagClr(nth(2n, nst), 14848n), 16384n), 4096n, 0n, hvk, xavRslotsDropFx(nth(6n, nst)), nth(7n, nst), xavAmirPackAux(0n, ((nth(8n, nst) >> 16n) & 49160n), 0n), (nth(9n, nst) & 53256n), xavFpmDelMask(nth(10n, nst), 4039n));
-            return cons(cons(hblk, hst), catchEdges);
-          })()
-          : catchEdges
-      );
-      return xavAmirExecBlk(al_wrap((idx + 1n)), end, imap, nst, fnName, metaNgc, isJtbl, l2b, rtTbls, codeLbls, ce2, ins, curVk, curAux, curNfx, xavAmirLripStep(ins, lrip));
+      const nst = xavAmirLlblRawSt(nst0);
+      const [tok, ce1, terr] = xavAmirThrowEdge(ins, st, nst, null, l2b, fnName, idx, catchEdges);
+      if ((tok === null)) {
+        return [null, st, catchEdges, terr];
+      } else {
+        const ce2 = (
+          ((head(ins) === 15n) &&
+            l2b.has(xavLblKey(nth(2n, ins))) &&
+            (l2b.get(xavLblKey(nth(2n, ins))) > 0n))
+            ? cons(
+              cons(
+                l2b.get(xavLblKey(nth(2n, ins))),
+                xavAmirHandlerSt(xavAmirMkSt(nth(0n, nst), nth(1n, nst), nth(2n, nst), nth(3n, nst), nth(4n, nst), nth(5n, nst), xavRslotsDropFx(nth(6n, nst)), nth(7n, nst), nth(8n, nst), nth(9n, nst), nth(10n, nst)), nth(0n, st), al_map_get_or(nth(10n, st), 35n, null))
+              ),
+              ce1
+            )
+            : ce1
+        );
+        return xavAmirExecBlk(al_wrap((idx + 1n)), end, imap, nst, fnName, metaNgc, isJtbl, nextTailK, l2b, rtTbls, codeLbls, ce2, ins, curVk, curAux, curNfx, xavAmirLripStep(ins, lrip, nth(0n, st)));
+      }
     }
   }
 }
@@ -9383,7 +14711,13 @@ function xavAmirPropEdges(edges, inStates, wl, fnName) {
 /**
  * Recognize AIR switch jump-table dispatch:
  *   (15 base "xjtbl_<id>") (44 dst base idx) [<=3 non-dst-writing reloads] (60 dst)
- * Collects local "xjta_*" and "xjtd_*" blocks defined in THIS function (never cross-function!).
+ * The table may also sit behind an XAO object prefix (`std_xjtbl_1`, xav-amir-user-ns-p), which xav-amir-block-succs
+ * then rejects as another unit's table.
+ * Collects local "xjta_*" and "xjtd_*" blocks defined in THIS function (never cross-function!). The table load must
+ * be the plain 4-operand form (a displacement would read past the table), and no instruction between it and the
+ * `jmp dst` may write dst: xav-gpr-write-superset fails closed on calls, call-r and unknown ops (whose GPR write mask
+ * is 0 in the rw tables), and a syscall or `rep movs` aborts the match outright, so the jump goes through the table
+ * word the load produced.
  */
 /** @param {XaiInstVec} imap @param {bigint} startIdx @param {bigint} curIdx @param {bigint} dstReg @param {bigint} rem */
 function xavAmirJtblFindMov(imap, startIdx, curIdx, dstReg, rem) {
@@ -9391,13 +14725,14 @@ function xavAmirJtblFindMov(imap, startIdx, curIdx, dstReg, rem) {
     return null;
   } else {
     const ins = al_at(imap, curIdx);
-    if (((head(ins) === 44n) && (nth(1n, ins) === dstReg))) {
-      if ((curIdx > startIdx)) {
+    const op = head(ins);
+    if (((op === 44n) && (nth(1n, ins) === dstReg))) {
+      if (((curIdx > startIdx) && (xavListLen(ins) === 4n))) {
         const i2 = al_at(imap, al_wrap((curIdx - 1n)));
         if (((head(i2) === 15n) &&
           (nth(1n, i2) === nth(2n, ins)) &&
           stringp(nth(2n, i2)) &&
-          al_truthy(xavStrStartsWithP(nth(2n, i2), "xjtbl_")))) {
+          al_truthy(xavAmirUserNsP(nth(2n, i2), "xjtbl_")))) {
           return nth(2n, i2);
         } else {
           return null;
@@ -9405,13 +14740,12 @@ function xavAmirJtblFindMov(imap, startIdx, curIdx, dstReg, rem) {
       } else {
         return null;
       }
+    } else if (((op === 9n) || (op === 59n) || (op === 53n) || (op === 54n) || (op === 55n))) {
+      return null;
+    } else if ((!((xavGprWriteSuperset(ins) & xavBit(dstReg)) === 0n))) {
+      return null;
     } else {
-      const [_r, wm, _xr, _xw] = xavAmirRwMasks(ins);
-      if ((!((wm & xavBit(dstReg)) === 0n))) {
-        return null;
-      } else {
-        return xavAmirJtblFindMov(imap, startIdx, al_wrap((curIdx - 1n)), dstReg, al_wrap((rem - 1n)));
-      }
+      return xavAmirJtblFindMov(imap, startIdx, al_wrap((curIdx - 1n)), dstReg, al_wrap((rem - 1n)));
     }
   }
 }
@@ -9525,7 +14859,9 @@ function xavAmirBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, j
   const op = head(ins);
   if ((op === 60n)) {
     const tlbl = xavAmirJtblFindMov(imap, s, al_wrap((lastIdx - 1n)), nth(1n, ins), 3n);
-    if ((!(tlbl === null))) {
+    if (((!(tlbl === null)) && (!(al_truthy(xavStrStartsWithP(tlbl, "xjtbl_")))))) {
+      return [null, null, (fnName + "@" + al_str(lastIdx) + ": jump-table dispatch through another unit's table " + tlbl), null];
+    } else if ((!(tlbl === null))) {
       if (al_truthy(hasJtblMeta)) {
         if ((!jtblMap.has(tlbl))) {
           return [null, null, (fnName + "@" + al_str(lastIdx) + ": jump-table dispatch " + tlbl + " missing from jump-table metadata"), null];
@@ -9546,8 +14882,7 @@ function xavAmirBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, j
         }
       }
     } else {
-      const [succs, isJtbl, fallErr] = xavBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName);
-      return [succs, isJtbl, fallErr, null];
+      return [null, null, null, null];
     }
   } else {
     const [succs, isJtbl, fallErr] = xavBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName);
@@ -9610,6 +14945,140 @@ function xavAmirMakeEdgesFx(succs, st, fallBlk, fxBlk, fxMask, fxSlot, zBlk, zMa
   }
 }
 
+/**
+ * Target block of the zero edge of a catch-chain emptiness test ending block `[s, e)` (`cmp r, 0` or `test r, r`,
+ * then `je`/`jne` between two local blocks) when `r` holds exactly gs:[208] ('ctop) in `st`, else -1. Never accepts
+ * non-zero fixnum constants like `cmp r, 64` that `xav-zero-guard-edge` generalizes for fixnum-constant guards.
+ */
+/** @param {XaiInstVec} imap @param {bigint} s @param {bigint} e @param {XaiStrIntMap} l2b @param {bigint} fallBlk @param {readonly unknown[]} st @returns {bigint} */
+function xavAmirCemptyBlk(imap, s, e, l2b, fallBlk, st) {
+  const i0 = al_wrap((e - 1n));
+  if ((i0 < al_wrap((s + 1n)))) {
+    return -1n;
+  } else {
+    const ins0 = al_at(imap, i0);
+    const ins1 = al_at(imap, al_wrap((i0 - 1n)));
+    const op0 = head(ins0);
+    const op1 = head(ins1);
+    const r = (((op1 === 28n) && numberp(nth(1n, ins1)) && al_equal(nth(1n, ins1), nth(2n, ins1))) ? nth(1n, ins1) : (((op1 === 10n) && numberp(nth(1n, ins1)) && al_equal(nth(2n, ins1), 0n)) ? nth(1n, ins1) : -1n));
+    if (((r < 0n) ||
+      (r >= 16n) ||
+      (!((op0 === 5n) || (op0 === 6n))) ||
+      (!(al_eq(xavFpmTcKind(nth(10n, st), r), sym("ctop")))))) {
+      return -1n;
+    } else {
+      const cc = nth(1n, ins0);
+      const tgt = nth(2n, ins0);
+      const tk = xavLblKey(tgt);
+      if (al_equal(cc, "ne")) {
+        if ((al_truthy(xavTrapLabelP(tgt)) || (l2b.has(tk) && (!(l2b.get(tk) === fallBlk))))) {
+          return fallBlk;
+        } else {
+          return -1n;
+        }
+      } else if ((al_equal(cc, "e") && l2b.has(tk) && (!(l2b.get(tk) === fallBlk)))) {
+        return l2b.get(tk);
+      } else {
+        return -1n;
+      }
+    }
+  }
+}
+
+/**
+ * Target block of the non-zero edge of the catch-chain emptiness test that xav-amir-cempty-blk recognizes (the fall
+ * edge of `je`, the local target of `jne`), where gs:[208] is a record and `ctop + 32` the free slot, else -1.
+ */
+/** @param {XaiInstVec} imap @param {bigint} s @param {bigint} e @param {XaiStrIntMap} l2b @param {bigint} fallBlk @param {readonly unknown[]} st @returns {bigint} */
+function xavAmirCnonemptyBlk(imap, s, e, l2b, fallBlk, st) {
+  if ((xavAmirCemptyBlk(imap, s, e, l2b, fallBlk, st) < 0n)) {
+    return -1n;
+  } else {
+    const i0 = al_at(imap, al_wrap((e - 1n)));
+    const tk = xavLblKey(nth(2n, i0));
+    if (al_equal(nth(1n, i0), "e")) {
+      return fallBlk;
+    } else if (l2b.has(tk)) {
+      return l2b.get(tk);
+    } else {
+      return -1n;
+    }
+  }
+}
+
+/**
+ * Target block of the in-bounds edge of the h.catch.enter depth check ending block `[s, e)` (`cmp slot, lim` with
+ * `slot` exactly the free 'cslot and `lim` exactly `tcb + 63392`, the end of the primary catch-record stack, in `st`,
+ * then `jae`, whose fall edge is in bounds, or `jb`, whose taken edge is, between two distinct blocks), else -1.
+ * Records are 32-byte aligned from gs:[0] + 8704, so `slot < tcb + 63392` keeps all 32 bytes of the free record
+ * inside the stack.
+ */
+/** @param {XaiInstVec} imap @param {bigint} s @param {bigint} e @param {XaiStrIntMap} l2b @param {bigint} fallBlk @param {readonly unknown[]} st @returns {bigint} */
+function xavAmirCboundBlk(imap, s, e, l2b, fallBlk, st) {
+  if ((al_wrap((e - s)) < 2n)) {
+    return -1n;
+  } else {
+    const i1 = al_at(imap, al_wrap((e - 2n)));
+    const i0 = al_at(imap, al_wrap((e - 1n)));
+    const fpm = nth(10n, st);
+    if ((!(al_equal(head(i1), 22n) &&
+      (al_equal(head(i0), 5n) || al_equal(head(i0), 6n)) &&
+      al_eq(xavFpmTcKind(fpm, nth(1n, i1)), sym("cslot")) &&
+      al_equal(xavFpmTcProv(fpm, nth(2n, i1)), cons(sym("tcb"), 63392n))))) {
+      return -1n;
+    } else {
+      const cc = nth(1n, i0);
+      const tk = xavLblKey(nth(2n, i0));
+      const tb = (l2b.has(tk) ? l2b.get(tk) : -1n);
+      if ((tb === fallBlk)) {
+        return -1n;
+      } else if (al_equal(cc, "ae")) {
+        return fallBlk;
+      } else if ((al_equal(cc, "b") && (tb >= 0n))) {
+        return tb;
+      } else {
+        return -1n;
+      }
+    }
+  }
+}
+
+/** `fpm` with each catch-chain fact `(key . value)` of `facts` set (see xav-fpm-drop-catch-facts). */
+/** @param {XaiFpMap} fpm @param {readonly unknown[]} facts @returns {XaiFpMap} */
+function xavFpmPutFacts(fpm, facts) {
+  if ((facts === null)) {
+    return fpm;
+  } else {
+    return xavFpmPutFacts(mapPut(fpm, head(head(facts)), tail(head(facts))), tail(facts));
+  }
+}
+
+/**
+ * Mark the edges of `edges` that enter block `cb` with the catch-chain facts `facts`: on the zero edge of a gs:[208]
+ * test (xav-amir-cempty-blk) the proven-empty chain (key 32 'cempty), whose free slot gs:[0] + 8704 is inside the
+ * catch-record stack (key 34 'cbound), on its non-zero edge (xav-amir-cnonempty-blk) the non-empty chain (key 32
+ * 'cnonempty), and on the in-bounds edge of the depth check (xav-amir-cbound-blk) 'cbound alone; the edge order is
+ * kept.
+ */
+/** @param {XaiEdgeList} edges @param {bigint} cb @param {readonly unknown[]} facts @param {XaiEdgeList} acc @returns {XaiEdgeList} */
+function xavAmirMarkFacts(edges, cb, facts, acc) {
+  if ((edges === null)) {
+    return reverse(acc);
+  } else {
+    const ed = head(edges);
+    const st = tail(ed);
+    const ned = (
+      (head(ed) === cb)
+        ? cons(
+          head(ed),
+          xavAmirMkSt(nth(0n, st), nth(1n, st), nth(2n, st), nth(3n, st), nth(4n, st), nth(5n, st), nth(6n, st), nth(7n, st), nth(8n, st), nth(9n, st), xavFpmPutFacts(nth(10n, st), facts))
+        )
+        : ed
+    );
+    return xavAmirMarkFacts(tail(edges), cb, facts, cons(ned, acc));
+  }
+}
+
 /** Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum edges, catch-ret unwinds, and catch edges. */
 /** @param {XaiIntList} wl @param {bigint} nb @param {XaiIntListMap} bmap @param {XaiInstVec} imap @param {readonly unknown[]} llist @param {XaiStrIntMap} l2b @param {XaiStateMap} inStates @param {string} fnName @param {readonly unknown[]} rtTbls @param {XaiStrSet} codeLbls @param {boolean} hasJtblMeta @param {XaiJtblMap} jtblMap @param {XaiStrSet} seenJtbls @param {bigint} steps @param {ReadonlyMap<unknown, unknown>} eqM */
 function xavAmirWlLoop(wl, nb, bmap, imap, llist, l2b, inStates, fnName, metaNgc, rtTbls, codeLbls, hasJtblMeta, jtblMap, seenJtbls, steps, eqM) {
@@ -9637,7 +15106,21 @@ function xavAmirWlLoop(wl, nb, bmap, imap, llist, l2b, inStates, fnName, metaNgc
       return [null, fallErr];
     } else {
       const seen2 = ((dispTlbl === null) ? seenJtbls : mapPut(seenJtbls, dispTlbl, true));
-      const [okB, outSt, cedges, errB] = xavAmirExecBlk(s, e, imap, inStates.get(b), fnName, metaNgc, isJtbl, l2b, rtTbls, codeLbls, null, null, 0n, 0n, 0n, null);
+      const nb1 = al_wrap((b + 1n));
+      const nextTailK = (
+        ((nb1 < nb) && al_equal(succs, [nb1]))
+          ? (() => {
+            const nbr = bmap.get(nb1);
+            const ns = xavAmirSkipLbls(imap, nth(0n, nbr), nth(1n, nbr));
+            if (al_truthy(xavAmirCatchRetTailP(imap, ns, nth(1n, nbr)))) {
+              return nth(2n, al_at(imap, ns));
+            } else {
+              return 0n;
+            }
+          })()
+          : 0n
+      );
+      const [okB, outSt, cedges, errB] = xavAmirExecBlk(s, e, imap, inStates.get(b), fnName, metaNgc, isJtbl, nextTailK, l2b, rtTbls, codeLbls, null, null, 0n, 0n, 0n, null);
       if ((okB === null)) {
         return [null, errB];
       } else {
@@ -9659,7 +15142,21 @@ function xavAmirWlLoop(wl, nb, bmap, imap, llist, l2b, inStates, fnName, metaNgc
         const catchFallP = xavAmirFallthroughCatchPtrP(imap, s, e);
         const mvFallP = xavAmirFallthroughMvMarkerP(imap, s, e, l2b, al_wrap((b + 1n)));
         const fxSlot = ((fxBlk < 0n) ? null : xavFxGuardSlot(imap, s, e));
-        const allEdges = xavAppendFast(xavAmirMakeEdgesFx(succs, outSt, al_wrap((b + 1n)), fxBlk, fxMask, fxSlot, zBlk, zMask, catchFallP, mvFallP, null), cedges);
+        const ceBlk = xavAmirCemptyBlk(imap, s, e, l2b, al_wrap((b + 1n)), outSt);
+        const cnBlk = xavAmirCnonemptyBlk(imap, s, e, l2b, al_wrap((b + 1n)), outSt);
+        const cbBlk = xavAmirCboundBlk(imap, s, e, l2b, al_wrap((b + 1n)), outSt);
+        const fxEdges = xavAmirMakeEdgesFx(succs, outSt, al_wrap((b + 1n)), fxBlk, fxMask, fxSlot, zBlk, zMask, catchFallP, mvFallP, null);
+        const ceEdges0 = (
+          (ceBlk < 0n)
+            ? fxEdges
+            : xavAmirMarkFacts(fxEdges, ceBlk, [cons(32n, sym("cempty")), cons(34n, sym("cbound"))], null)
+        );
+        const ceEdges = (
+          (cnBlk < 0n)
+            ? ceEdges0
+            : xavAmirMarkFacts(ceEdges0, cnBlk, [cons(32n, sym("cnonempty"))], null)
+        );
+        const allEdges = xavAppendFast(((cbBlk < 0n) ? ceEdges : xavAmirMarkFacts(ceEdges, cbBlk, [cons(34n, sym("cbound"))], null)), cedges);
         const [okP, is2, wl2, errP] = xavAmirPropEdges(allEdges, inStates, rem, fnName);
         if ((okP === null)) {
           return [null, errP];
@@ -9768,13 +15265,15 @@ function xavAmirVerifyFn(fent, fnEntries, rtTbls, codeLbls) {
     if (((insts === null) ||
       (xavListLen(insts) < 1n) ||
       (!pairp(head(insts))) ||
-      (!(al_equal(head(head(insts)), 0n))))) {
+      (!(al_equal(head(head(insts)), 0n))) ||
+      (!pairp(tail(head(insts)))) ||
+      (!(al_equal(xavLblKey(nth(1n, head(insts))), xavLblKey(fnName)))))) {
       return [null, (fnName + ": AIR MIR function must start with (0 fn-lbl)"), 0n];
     } else if (((noguardP === null) && (!(al_truthy(xavAmirHasGuardP(insts, reqFrame)))))) {
       return [null, (fnName + ": missing entry stack guard (gs:[504])"), 0n];
     } else {
       const localLbls = xavCollectLabelsLoop(insts, new Map());
-      const berr = xavAmirCheckBoundsLoop(insts, 0n, fnName, localLbls, fnEntries);
+      const berr = xavAmirCheckBoundsLoop(insts, 0n, fnName, localLbls, fnEntries, codeLbls);
       if ((!(berr === null))) {
         return [null, berr, 0n];
       } else {
@@ -9817,6 +15316,110 @@ function xavAmirVerifyFn(fent, fnEntries, rtTbls, codeLbls) {
         }
       }
     }
+  }
+}
+
+/**
+ * Record the jump-table metadata names of `jtbls` (function `fname`) in `owners`: (values owners err), err the first
+ * table name already defined by any function.
+ */
+/** @param {string} fname @param {XaiStrStrMap} owners */
+function xavAmirDupJtblNames(jtbls, fname, owners) {
+  if ((!pairp(jtbls))) {
+    return [owners, null];
+  } else if ((!(pairp(head(jtbls)) && stringp(head(head(jtbls)))))) {
+    return xavAmirDupJtblNames(tail(jtbls), fname, owners);
+  } else {
+    const k = head(head(jtbls));
+    if (owners.has(k)) {
+      return [owners, (fname + ": jump table " + k + " already defined by " + owners.get(k))];
+    } else {
+      return xavAmirDupJtblNames(tail(jtbls), fname, mapPut(owners, k, ("table of " + fname)));
+    }
+  }
+}
+
+/**
+ * Record every label `(0 lbl)` of instruction stream `insts` (function `fname`) in `owners`: (values owners err), err
+ * the first label whose key some function already defines (in its stream or as a metadata jump table).
+ */
+/** @param {string} fname @param {XaiStrStrMap} owners */
+function xavAmirDupLblInsts(insts, fname, owners) {
+  if ((!pairp(insts))) {
+    return [owners, null];
+  } else {
+    const ins = head(insts);
+    if ((pairp(ins) &&
+      al_equal(head(ins), 0n) &&
+      pairp(tail(ins)) &&
+      (stringp(nth(1n, ins)) || numberp(nth(1n, ins))))) {
+      const k = xavLblKey(nth(1n, ins));
+      if (owners.has(k)) {
+        return [owners, (fname + ": duplicate label definition " + al_str(nth(1n, ins)) + " (already defined by " + owners.get(k) + ")")];
+      } else {
+        return xavAmirDupLblInsts(tail(insts), fname, mapPut(owners, k, fname));
+      }
+    } else {
+      return xavAmirDupLblInsts(tail(insts), fname, owners);
+    }
+  }
+}
+
+/** Fold xav-amir-dup-jtbl-names over every function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`. */
+/** @param {readonly unknown[]} fents @param {XaiStrStrMap} owners */
+function xavAmirDupJtblFns(fents, owners) {
+  if ((!pairp(fents))) {
+    return [owners, null];
+  } else {
+    const fe = head(fents);
+    if ((pairp(fe) && (xavListLen(fe) === 6n))) {
+      const [o1, err] = xavAmirDupJtblNames(nth(5n, fe), al_str(nth(0n, fe)), owners);
+      if ((err === null)) {
+        return xavAmirDupJtblFns(tail(fents), o1);
+      } else {
+        return [o1, err];
+      }
+    } else {
+      return xavAmirDupJtblFns(tail(fents), owners);
+    }
+  }
+}
+
+/** Fold xav-amir-dup-lbl-insts over every function entry. */
+/** @param {readonly unknown[]} fents @param {XaiStrStrMap} owners */
+function xavAmirDupLblFns(fents, owners) {
+  if ((!pairp(fents))) {
+    return [owners, null];
+  } else {
+    const fe = head(fents);
+    if ((pairp(fe) && ((xavListLen(fe) === 5n) || (xavListLen(fe) === 6n)))) {
+      const [o1, err] = xavAmirDupLblInsts(nth(4n, fe), al_str(nth(0n, fe)), owners);
+      if ((err === null)) {
+        return xavAmirDupLblFns(tail(fents), o1);
+      } else {
+        return [o1, err];
+      }
+    } else {
+      return xavAmirDupLblFns(tail(fents), owners);
+    }
+  }
+}
+
+/**
+ * Every label of a dump must name exactly one place: the direct ELF assembler keeps one label table for the whole
+ * program and lets a later definition silently overwrite an earlier one (xa-lbl-put), so a label defined twice (in one
+ * function, in two, as another function's entry, or as a code label named like a metadata jump table) would send
+ * direct calls, jumps and table words to code this verifier only checked elsewhere or never. nil, or the diagnostic
+ * for the first such label.
+ */
+/** @param {readonly unknown[]} fents @returns {(string | null)} */
+function xavAmirDupLblErr(fents) {
+  const [o1, err1] = xavAmirDupJtblFns(fents, new Map());
+  if ((!(err1 === null))) {
+    return err1;
+  } else {
+    const [_o2, err2] = xavAmirDupLblFns(fents, o1);
+    return err2;
   }
 }
 
@@ -9989,11 +15592,8 @@ function xavVerifyAirFormRt(form, rtTbls) {
         } else {
           const fnEntries = xavAmirCollectEntries(mirFns, new Map());
           const codeLbls = xavAmirCollectCodeLbls(mirFns, new Map());
-          const [okM, msgM, mFns, mInsts] = (
-  (mirFns === null)
-    ? [true, "OK", 0n, 0n]
-    : xavAmirVerifyFnsLoop(mirFns, fnEntries, rtTbls, codeLbls, 0n, 0n)
-);
+          const dupErr = xavAmirDupLblErr(mirFns);
+          const [okM, msgM, mFns, mInsts] = ((mirFns === null) ? [true, "OK", 0n, 0n] : ((!(dupErr === null)) ? [null, dupErr, 0n, 0n] : xavAmirVerifyFnsLoop(mirFns, fnEntries, rtTbls, codeLbls, 0n, 0n)));
           if ((okM === null)) {
             return [null, ("[" + al_str(mode) + " MIR] " + msgM), al_wrap((nfH + nfL)), mFns, mInsts];
           } else {
@@ -10004,6 +15604,18 @@ function xavVerifyAirFormRt(form, rtTbls) {
     }
   } else {
     return [null, ("unknown AIR dump head: " + al_str(head(form))), 0n, 0n, 0n];
+  }
+}
+
+/** Verify the parsed forms of one dump file: exactly one dump form, since a trailing form would never be verified. */
+/** @param {readonly unknown[]} forms @param {readonly unknown[]} rtTbls @param {string} what @returns {[boolean, string, bigint, bigint, bigint]} */
+function xavVerifyAirFormsRt(forms, rtTbls, what) {
+  if ((forms === null)) {
+    return [null, ("empty AIR file: " + what), 0n, 0n, 0n];
+  } else if ((!(tail(forms) === null))) {
+    return [null, ("unexpected top-level forms after the AIR dump in " + what), 0n, 0n, 0n];
+  } else {
+    return xavVerifyAirFormRt(head(forms), rtTbls);
   }
 }
 
@@ -10032,14 +15644,7 @@ function xavVerifyAirFileRt(airPath, rtTbls) {
       if ((!(vecp(pr) && al_eq(al_at(pr, 0n), sym("ok"))))) {
         return [null, ("AIR parse error in " + airPath + ": " + al_str(al_at(pr, 1n))), 0n, 0n, 0n];
       } else {
-        const forms = al_at(pr, 1n);
-        if ((forms === null)) {
-          return [null, ("empty AIR file: " + airPath), 0n, 0n, 0n];
-        } else if ((!(tail(forms) === null))) {
-          return [null, ("unexpected top-level forms after the AIR dump in " + airPath), 0n, 0n, 0n];
-        } else {
-          return xavVerifyAirFormRt(head(forms), rtTbls);
-        }
+        return xavVerifyAirFormsRt(al_at(pr, 1n), rtTbls, airPath);
       }
     }
   }
@@ -10089,6 +15694,106 @@ function xavAmirNeg(name, fnLbl, metaNgc, noguard, ...insts) {
 // macro
 function xavAmirNegJtbl(name, fnLbl, metaNgc, noguard, jtbls, ...insts) {
   return [sym("cons"), name, [sym("list"), [sym("quote"), sym("xa-air-mir-dump")], "neg", null, null, [sym("list"), [sym("list"), fnLbl, metaNgc, 80n, noguard, [sym("list"), ...insts], jtbls]]]];
+}
+
+/**
+ * Helper for AIR negative MIR cases assembled from instruction segments (lists of instructions, such as
+ * xav-amir-catch-enter-seq), concatenated in order into one function like xav-amir-neg.
+ */
+// macro
+function xavAmirNegSegs(name, fnLbl, metaNgc, noguard, ...segs) {
+  return [sym("cons"), name, [sym("list"), [sym("quote"), sym("xa-air-mir-dump")], "neg", null, null, [sym("list"), [sym("list"), fnLbl, metaNgc, 80n, noguard, [sym("xav-amir-cat-segs"), [sym("list"), ...segs], null]]]]];
+}
+
+/** Concatenate the instruction lists `segs` in order (onto the reversed prefix `acc`). */
+/** @param {readonly unknown[]} segs @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xavAmirCatSegs(segs, acc) {
+  if ((segs === null)) {
+    return reverse(acc);
+  } else {
+    return xavAmirCatSegs(tail(segs), xavRevAppend(head(segs), acc));
+  }
+}
+
+/**
+ * The compiled h.catch.enter sequence through rax/rcx/rdx: test gs:[208], take `ctop + 32` on a non-empty chain
+ * (depth-checked against gs:[0] + 63392) or gs:[0] + 8704 on an empty one, fill the record with the handler local
+ * label `h` and install it; `l1` and `l2` name its two internal local labels.
+ */
+/** @returns {readonly unknown[]} */
+function xavAmirCatchEnterSeq(h, l1, l2) {
+  return [
+    [70n, 1n, 208n],
+    [10n, 1n, 0n],
+    [5n, "e", l1],
+    [14n, 2n, 1n, 32n],
+    [70n, 0n, 0n],
+    [11n, 0n, 63392n],
+    [22n, 2n, 0n],
+    [5n, "ae", "rt_err_catch_depth"],
+    [7n, l2],
+    [0n, l1],
+    [70n, 2n, 0n],
+    [11n, 2n, 8704n],
+    [0n, l2],
+    [3n, 2n, 0n, 1n],
+    [3n, 2n, 8n, 5n],
+    [3n, 2n, 16n, 4n],
+    [15n, 0n, h],
+    [3n, 2n, 24n, 0n],
+    [71n, 208n, 2n]
+  ];
+}
+
+/** The compiled h.catch.exit sequence: gs:[208] := the innermost record's prev link. */
+/** @returns {readonly unknown[]} */
+function xavAmirCatchExitSeq() {
+  return [[70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n]];
+}
+
+/** The compiled multi-value h.catch-ret unwind tail delivering `k` values (xav-amir-catch-ret-tail-p). */
+/** @returns {readonly unknown[]} */
+function xavAmirCatchRetTailSeq(k) {
+  return [
+    [4n, 11n, k],
+    [71n, 216n, 11n],
+    [2n, 10n, 9n, 16n],
+    [71n, 224n, 10n],
+    [2n, 10n, 9n, 0n],
+    [71n, 208n, 10n],
+    [2n, 5n, 9n, 8n],
+    [2n, 4n, 9n, 16n],
+    [2n, 11n, 9n, 24n],
+    [1n, 0n, 7n],
+    [60n, 11n]
+  ];
+}
+
+/** The compiled multi-value h.catch-ret arena-unwind block (xav-amir-catch-arena-unwind-p). */
+/** @returns {readonly unknown[]} */
+function xavAmirCatchArenaSeq() {
+  return [
+    [18n, 7n],
+    [18n, 2n],
+    [18n, 1n],
+    [18n, 8n],
+    [18n, 9n],
+    [1n, 10n, 4n],
+    [31n, 4n, -16n],
+    [18n, 10n],
+    [12n, 4n, 8n],
+    [2n, 7n, 9n, 8n],
+    [1n, 6n, 9n],
+    [9n, "rt_arena_unwind_to"],
+    [11n, 4n, 8n],
+    [19n, 10n],
+    [1n, 4n, 10n],
+    [19n, 9n],
+    [19n, 8n],
+    [19n, 1n],
+    [19n, 2n],
+    [19n, 7n]
+  ];
 }
 
 /** Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases. */
@@ -10522,8 +16227,8 @@ function xavAirNegativeTests() {
     xavAmirNeg("air-mir-neg-n22-tail-missing-jmp", "xfn_aneg64", 3n, true, [0n, "xfn_aneg64"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"], [4n, 11n, 2n], [71n, 216n, 11n], [2n, 10n, 9n, 16n], [71n, 224n, 10n], [2n, 10n, 9n, 0n], [71n, 208n, 10n], [2n, 5n, 9n, 8n], [2n, 4n, 9n, 16n], [2n, 11n, 9n, 24n], [1n, 0n, 7n], [21n]),
     xavAmirNeg("air-mir-neg-n22-arena-and-rsp-no-prov", "xfn_aneg65", 3n, true, [0n, "xfn_aneg65"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 9n, 0n], [18n, 7n], [18n, 2n], [18n, 1n], [18n, 8n], [18n, 9n], [1n, 10n, 4n], [31n, 4n, -16n], [18n, 10n], [12n, 4n, 8n], [2n, 7n, 9n, 8n], [1n, 6n, 9n], [9n, "rt_arena_unwind_to"], [11n, 4n, 8n], [19n, 10n], [1n, 4n, 10n], [19n, 9n], [19n, 8n], [19n, 1n], [19n, 2n], [19n, 7n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNeg("air-mir-neg-n22-arena-wrong-callee", "xfn_aneg66", 3n, true, [0n, "xfn_aneg66"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"], [18n, 7n], [18n, 2n], [18n, 1n], [18n, 8n], [18n, 9n], [1n, 10n, 4n], [31n, 4n, -16n], [18n, 10n], [12n, 4n, 8n], [2n, 7n, 9n, 8n], [1n, 6n, 9n], [9n, "rt_b_cons"], [11n, 4n, 8n], [19n, 10n], [1n, 4n, 10n], [19n, 9n], [19n, 8n], [19n, 1n], [19n, 2n], [19n, 7n], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-n22-mv-recv-unguarded-rdx", "xfn_aneg67", 3n, true, [0n, "xfn_aneg67"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [15n, 0n, ".Lh58"], [7n, ".Lend58"], [0n, ".Lh58"], [1n, 3n, 2n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [0n, ".Lend58"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-n22-mv-cmov-raw-launder", "xfn_aneg68", 3n, true, [0n, "xfn_aneg68"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [15n, 0n, ".Lh59"], [7n, ".Lend59"], [0n, ".Lh59"], [70n, 11n, 224n], [22n, 11n, 4n], [5n, "ne", ".Lend59"], [70n, 11n, 216n], [4n, 2n, 1n], [4n, 0n, 7n], [10n, 11n, 1n], [76n, "le", 2n, 0n], [1n, 3n, 2n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [0n, ".Lend59"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-n22-mv-recv-unguarded-rdx", "xfn_aneg67", 3n, true, [0n, "xfn_aneg67"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", ".Lc58"], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, ".Ld58"], [0n, ".Lc58"], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, ".Ld58"], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, ".Lh58"], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [9n, "rt_b_cons"], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [7n, ".Lend58"], [0n, ".Lh58"], [1n, 3n, 2n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [0n, ".Lend58"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-n22-mv-cmov-raw-launder", "xfn_aneg68", 3n, true, [0n, "xfn_aneg68"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", ".Lc59"], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, ".Ld59"], [0n, ".Lc59"], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, ".Ld59"], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, ".Lh59"], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [9n, "rt_b_cons"], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [7n, ".Lend59"], [0n, ".Lh59"], [70n, 11n, 224n], [22n, 11n, 4n], [5n, "ne", ".Lend59"], [70n, 11n, 216n], [4n, 2n, 1n], [4n, 0n, 7n], [10n, 11n, 1n], [76n, "le", 2n, 0n], [1n, 3n, 2n], [4n, 7n, 8n], [4n, 6n, 7n], [9n, "rt_b_cons"], [0n, ".Lend59"], [2n, 15n, 5n, -32n], [2n, 14n, 5n, -24n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNegJtbl("air-mir-neg-jtbl-own-arm-raw", "xfn_aneg69", 2n, true, [["xjtbl_3", "xjtd_1", "xjta_2"], ["xjtbl_6", "xjtd_4", "xjta_5"]], [0n, "xfn_aneg69"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 0n], [15n, 11n, "xjtbl_3"], [44n, 11n, 11n, 0n], [60n, 11n], [0n, "xjtd_1"], [7n, ".Lj69"], [0n, "xjta_2"], [7n, ".Lj69"], [0n, ".Lj69"], [4n, 0n, 13n], [15n, 11n, "xjtbl_6"], [44n, 11n, 11n, 0n], [60n, 11n], [0n, "xjtd_4"], [7n, ".Le69"], [0n, "xjta_5"], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [7n, ".Le69"], [0n, ".Le69"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNegJtbl("air-mir-neg-jtbl-alias-raw", "xfn_aneg70", 2n, true, [["xjtbl_4", "xjtd_2", "xjta_3", "xjta_b_1"]], [0n, "xfn_aneg70"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 0n], [15n, 11n, "xjtbl_4"], [44n, 11n, 11n, 0n], [4n, 0n, 13n], [60n, 11n], [0n, "xjtd_2"], [7n, ".Le70"], [0n, "xjta_3"], [7n, ".Le70"], [0n, "xjta_b_1"], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [7n, ".Le70"], [0n, ".Le70"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     cons(
@@ -10683,13 +16388,13 @@ function xavAirNegativeTests() {
     xavAmirNeg("air-mir-neg-fx-guard-vk-other-reg", "xfn_aneg123", 2n, true, [0n, "xfn_aneg123"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 7n], [4n, 11n, 3n], [37n, 0n, 11n], [13n, 1n, 7n], [5n, "ne", 9n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNeg("air-mir-neg-lea-rip-base-overwritten", "xfn_aneg124", 2n, true, [0n, "xfn_aneg124"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [15n, 1n, "xstr_pos2"], [4n, 1n, 328n], [14n, 6n, 1n, 2n], [3n, 5n, -24n, 6n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNeg("air-mir-neg-copy-eq-one-pred", "xfn_aneg125", 2n, true, [0n, "xfn_aneg125"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 2n, 7n], [4n, 11n, 3n], [37n, 2n, 11n], [10n, 6n, 0n], [5n, "e", 1n], [1n, 0n, 2n], [7n, 2n], [0n, 1n], [1n, 0n, 1n], [0n, 2n], [13n, 2n, 7n], [5n, "ne", 9n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-fx-slot-overwritten-raw", "xfn_aneg126", 2n, true, [0n, "xfn_aneg126"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 2n, 7n], [4n, 11n, 3n], [37n, 2n, 11n], [13n, 2n, 7n], [5n, "ne", 9n], [3n, 5n, -56n, 2n], [1n, 1n, 7n], [4n, 11n, 3n], [37n, 1n, 11n], [3n, 5n, -56n, 1n], [9n, "rt_b_cons"], [2n, 0n, 5n, -56n], [4n, 11n, 4n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-fx-slot-merge-tagged", "xfn_aneg127", 2n, true, [0n, "xfn_aneg127"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 2n, 7n], [4n, 11n, 3n], [37n, 2n, 11n], [13n, 2n, 7n], [5n, "ne", 9n], [10n, 6n, 0n], [5n, "e", 1n], [3n, 5n, -56n, 2n], [7n, 2n], [0n, 1n], [3n, 5n, -56n, 7n], [0n, 2n], [2n, 0n, 5n, -56n], [4n, 11n, 4n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-fx-guard-slot-other-slot", "xfn_aneg128", 2n, true, [0n, "xfn_aneg128"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [3n, 5n, -56n, 7n], [2n, 1n, 5n, -64n], [13n, 1n, 7n], [5n, "ne", 9n], [2n, 0n, 5n, -56n], [4n, 11n, 4n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-fx-flag-polarity", "xfn_aneg129", 2n, true, [0n, "xfn_aneg129"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 7n], [1n, 1n, 0n], [31n, 1n, 7n], [140n, "e", 2n], [141n, 2n], [10n, 6n, 0n], [5n, "e", 1n], [4n, 1n, 5n], [7n, 2n], [0n, 1n], [4n, 8n, 9n], [0n, 2n], [28n, 2n, 2n], [5n, "ne", 9n], [4n, 11n, 3n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-fx-flag-witness-killed", "xfn_aneg130", 2n, true, [0n, "xfn_aneg130"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 7n], [1n, 1n, 0n], [31n, 1n, 7n], [140n, "e", 2n], [141n, 2n], [10n, 6n, 0n], [5n, "e", 1n], [4n, 1n, 5n], [7n, 2n], [0n, 1n], [1n, 0n, 6n], [0n, 2n], [28n, 2n, 2n], [5n, "e", 9n], [4n, 11n, 3n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-fx-flag-sete-ne", "xfn_aneg131", 2n, true, [0n, "xfn_aneg131"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 7n], [1n, 1n, 0n], [31n, 1n, 7n], [140n, "ne", 2n], [141n, 2n], [10n, 6n, 0n], [5n, "e", 1n], [4n, 1n, 5n], [7n, 2n], [0n, 1n], [4n, 8n, 9n], [0n, 2n], [28n, 2n, 2n], [5n, "e", 9n], [4n, 11n, 3n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-fx-flag-redefined", "xfn_aneg132", 2n, true, [0n, "xfn_aneg132"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 7n], [1n, 1n, 0n], [31n, 1n, 7n], [140n, "e", 2n], [141n, 2n], [10n, 6n, 0n], [5n, "e", 1n], [4n, 1n, 5n], [7n, 2n], [0n, 1n], [4n, 2n, 1n], [0n, 2n], [28n, 2n, 2n], [5n, "e", 9n], [4n, 11n, 3n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fx-slot-overwritten-raw", "xfn_aneg136", 2n, true, [0n, "xfn_aneg136"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 2n, 7n], [4n, 11n, 3n], [37n, 2n, 11n], [13n, 2n, 7n], [5n, "ne", 9n], [3n, 5n, -56n, 2n], [1n, 1n, 7n], [4n, 11n, 3n], [37n, 1n, 11n], [3n, 5n, -56n, 1n], [9n, "rt_b_cons"], [2n, 0n, 5n, -56n], [4n, 11n, 4n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fx-slot-merge-tagged", "xfn_aneg137", 2n, true, [0n, "xfn_aneg137"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 2n, 7n], [4n, 11n, 3n], [37n, 2n, 11n], [13n, 2n, 7n], [5n, "ne", 9n], [10n, 6n, 0n], [5n, "e", 1n], [3n, 5n, -56n, 2n], [7n, 2n], [0n, 1n], [3n, 5n, -56n, 7n], [0n, 2n], [2n, 0n, 5n, -56n], [4n, 11n, 4n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fx-guard-slot-other-slot", "xfn_aneg138", 2n, true, [0n, "xfn_aneg138"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [3n, 5n, -56n, 7n], [2n, 1n, 5n, -64n], [13n, 1n, 7n], [5n, "ne", 9n], [2n, 0n, 5n, -56n], [4n, 11n, 4n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fx-flag-polarity", "xfn_aneg139", 2n, true, [0n, "xfn_aneg139"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 7n], [1n, 1n, 0n], [31n, 1n, 7n], [140n, "e", 2n], [141n, 2n], [10n, 6n, 0n], [5n, "e", 1n], [4n, 1n, 5n], [7n, 2n], [0n, 1n], [4n, 8n, 9n], [0n, 2n], [28n, 2n, 2n], [5n, "ne", 9n], [4n, 11n, 3n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fx-flag-witness-killed", "xfn_aneg140", 2n, true, [0n, "xfn_aneg140"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 7n], [1n, 1n, 0n], [31n, 1n, 7n], [140n, "e", 2n], [141n, 2n], [10n, 6n, 0n], [5n, "e", 1n], [4n, 1n, 5n], [7n, 2n], [0n, 1n], [1n, 0n, 6n], [0n, 2n], [28n, 2n, 2n], [5n, "e", 9n], [4n, 11n, 3n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fx-flag-sete-ne", "xfn_aneg141", 2n, true, [0n, "xfn_aneg141"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 7n], [1n, 1n, 0n], [31n, 1n, 7n], [140n, "ne", 2n], [141n, 2n], [10n, 6n, 0n], [5n, "e", 1n], [4n, 1n, 5n], [7n, 2n], [0n, 1n], [4n, 8n, 9n], [0n, 2n], [28n, 2n, 2n], [5n, "e", 9n], [4n, 11n, 3n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fx-flag-redefined", "xfn_aneg142", 2n, true, [0n, "xfn_aneg142"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 7n], [1n, 1n, 0n], [31n, 1n, 7n], [140n, "e", 2n], [141n, 2n], [10n, 6n, 0n], [5n, "e", 1n], [4n, 1n, 5n], [7n, 2n], [0n, 1n], [4n, 2n, 1n], [0n, 2n], [28n, 2n, 2n], [5n, "e", 9n], [4n, 11n, 3n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     cons(
       "air-mir-neg-empty-air-with-mir",
       [
@@ -10699,12 +16404,12 @@ function xavAirNegativeTests() {
         null,
         [
           [
-            "xfn_aneg133",
+            "xfn_aneg143",
             2n,
             80n,
             true,
             [
-              [0n, "xfn_aneg133"],
+              [0n, "xfn_aneg143"],
               [18n, 5n],
               [1n, 5n, 4n],
               [20n, 2n],
@@ -10721,25 +16426,3230 @@ function xavAirNegativeTests() {
         ]
       ]
     ),
-    xavAmirNeg("air-mir-neg-fx-guard-rbp-copy", "xfn_aneg134", 2n, true, [0n, "xfn_aneg134"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 5n], [13n, 0n, 7n], [5n, "ne", 9n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-fx-guard-alloc-copy", "xfn_aneg135", 2n, true, [0n, "xfn_aneg135"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 12n], [13n, 0n, 7n], [5n, "ne", 9n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-fx-slot-rbp-copy", "xfn_aneg136", 2n, true, [0n, "xfn_aneg136"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 5n], [13n, 0n, 7n], [5n, "ne", 9n], [3n, 5n, -56n, 0n], [2n, 1n, 5n, -56n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-fx-guard-slot-raw-slot", "xfn_aneg137", 2n, true, [0n, "xfn_aneg137"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 1n, 7n], [4n, 11n, 3n], [37n, 1n, 11n], [3n, 5n, -56n, 1n], [2n, 1n, 5n, -56n], [13n, 1n, 7n], [5n, "ne", 9n], [2n, 0n, 5n, -56n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-copy-eq-handler-path", "xfn_aneg138", 2n, true, [0n, "xfn_aneg138"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 2n, 7n], [4n, 11n, 3n], [37n, 2n, 11n], [15n, 1n, 77n], [1n, 0n, 2n], [7n, 2n], [0n, 77n], [4n, 11n, 3n], [37n, 0n, 11n], [7n, 2n], [0n, 2n], [13n, 2n, 7n], [5n, "ne", 9n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-fx-flag-handler-path", "xfn_aneg139", 2n, true, [0n, "xfn_aneg139"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 7n], [1n, 1n, 0n], [31n, 1n, 7n], [140n, "e", 2n], [141n, 2n], [15n, 1n, 77n], [7n, 2n], [0n, 77n], [4n, 11n, 3n], [37n, 0n, 11n], [7n, 2n], [0n, 2n], [28n, 2n, 2n], [5n, "e", 9n], [4n, 11n, 3n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-fx-slot-stale-at-handler", "xfn_aneg140", 2n, true, [0n, "xfn_aneg140"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 2n, 7n], [4n, 11n, 3n], [37n, 2n, 11n], [13n, 2n, 7n], [5n, "ne", 9n], [3n, 5n, -56n, 2n], [15n, 1n, 77n], [3n, 5n, -56n, 7n], [9n, "rt_b_cons"], [7n, 9n], [0n, 77n], [2n, 0n, 5n, -56n], [4n, 11n, 4n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-fx-guard-rbp-imul-launder", "xfn_aneg141", 2n, true, [0n, "xfn_aneg141"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 5n], [13n, 0n, 7n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-fx-guard-alloc-imul-launder", "xfn_aneg142", 2n, true, [0n, "xfn_aneg142"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 12n], [13n, 0n, 7n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-fx-slot-rbp-imul-launder", "xfn_aneg143", 2n, true, [0n, "xfn_aneg143"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 5n], [13n, 0n, 7n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 0n, 11n], [3n, 5n, -56n, 0n], [2n, 1n, 5n, -56n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-zero-guard-polarity", "xfn_aneg144", 2n, true, [0n, "xfn_aneg144"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [10n, 7n, 7n], [140n, "e", 0n], [141n, 0n], [28n, 0n, 0n], [5n, "e", 9n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-zero-guard-rbp-copy", "xfn_aneg145", 2n, true, [0n, "xfn_aneg145"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 5n], [28n, 0n, 0n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fx-guard-rbp-copy", "xfn_aneg144", 2n, true, [0n, "xfn_aneg144"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 5n], [13n, 0n, 7n], [5n, "ne", 9n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fx-guard-alloc-copy", "xfn_aneg145", 2n, true, [0n, "xfn_aneg145"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 12n], [13n, 0n, 7n], [5n, "ne", 9n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fx-slot-rbp-copy", "xfn_aneg146", 2n, true, [0n, "xfn_aneg146"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 5n], [13n, 0n, 7n], [5n, "ne", 9n], [3n, 5n, -56n, 0n], [2n, 1n, 5n, -56n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fx-guard-slot-raw-slot", "xfn_aneg147", 2n, true, [0n, "xfn_aneg147"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 1n, 7n], [4n, 11n, 3n], [37n, 1n, 11n], [3n, 5n, -56n, 1n], [2n, 1n, 5n, -56n], [13n, 1n, 7n], [5n, "ne", 9n], [2n, 0n, 5n, -56n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-copy-eq-handler-path", "xfn_aneg148", 2n, true, [0n, "xfn_aneg148"], [18n, 5n], [1n, 5n, 4n], [20n, 4n], [18n, 3n], [18n, 14n], [18n, 15n], [20n, 7n], [12n, 4n, 48n], [1n, 2n, 7n], [4n, 11n, 3n], [37n, 2n, 11n], [70n, 8n, 208n], [10n, 8n, 0n], [5n, "e", 9001n], [14n, 9n, 8n, 32n], [70n, 10n, 0n], [11n, 10n, 63392n], [22n, 9n, 10n], [5n, "ae", "rt_err_catch_depth"], [7n, 9002n], [0n, 9001n], [70n, 9n, 0n], [11n, 9n, 8704n], [0n, 9002n], [3n, 9n, 0n, 8n], [3n, 9n, 8n, 5n], [3n, 9n, 16n, 4n], [15n, 10n, 77n], [3n, 9n, 24n, 10n], [71n, 208n, 9n], [5n, "o", "rt_fx_ovf"], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [1n, 0n, 2n], [7n, 2n], [0n, 77n], [4n, 11n, 3n], [37n, 0n, 11n], [7n, 2n], [0n, 2n], [13n, 2n, 7n], [5n, "ne", 9n], [3n, 5n, -40n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fx-flag-handler-path", "xfn_aneg149", 2n, true, [0n, "xfn_aneg149"], [18n, 5n], [1n, 5n, 4n], [20n, 4n], [18n, 3n], [18n, 14n], [18n, 15n], [20n, 7n], [12n, 4n, 48n], [1n, 0n, 7n], [1n, 1n, 0n], [31n, 1n, 7n], [140n, "e", 2n], [141n, 2n], [70n, 8n, 208n], [10n, 8n, 0n], [5n, "e", 9001n], [14n, 9n, 8n, 32n], [70n, 10n, 0n], [11n, 10n, 63392n], [22n, 9n, 10n], [5n, "ae", "rt_err_catch_depth"], [7n, 9002n], [0n, 9001n], [70n, 9n, 0n], [11n, 9n, 8704n], [0n, 9002n], [3n, 9n, 0n, 8n], [3n, 9n, 8n, 5n], [3n, 9n, 16n, 4n], [15n, 10n, 77n], [3n, 9n, 24n, 10n], [71n, 208n, 9n], [5n, "o", "rt_fx_ovf"], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [7n, 2n], [0n, 77n], [4n, 11n, 3n], [37n, 0n, 11n], [7n, 2n], [0n, 2n], [28n, 2n, 2n], [5n, "e", 9n], [4n, 11n, 3n], [37n, 0n, 11n], [3n, 5n, -40n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fx-slot-stale-at-handler", "xfn_aneg150", 2n, true, [0n, "xfn_aneg150"], [18n, 5n], [1n, 5n, 4n], [20n, 4n], [18n, 3n], [18n, 14n], [18n, 15n], [20n, 7n], [12n, 4n, 48n], [1n, 2n, 7n], [4n, 11n, 3n], [37n, 2n, 11n], [13n, 2n, 7n], [5n, "ne", 9n], [3n, 5n, -56n, 2n], [70n, 8n, 208n], [10n, 8n, 0n], [5n, "e", 9001n], [14n, 9n, 8n, 32n], [70n, 10n, 0n], [11n, 10n, 63392n], [22n, 9n, 10n], [5n, "ae", "rt_err_catch_depth"], [7n, 9002n], [0n, 9001n], [70n, 9n, 0n], [11n, 9n, 8704n], [0n, 9002n], [3n, 9n, 0n, 8n], [3n, 9n, 8n, 5n], [3n, 9n, 16n, 4n], [15n, 10n, 77n], [3n, 9n, 24n, 10n], [71n, 208n, 9n], [3n, 5n, -56n, 7n], [9n, "rt_b_cons"], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [7n, 9n], [0n, 77n], [2n, 0n, 5n, -56n], [4n, 11n, 4n], [37n, 0n, 11n], [3n, 5n, -40n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fx-guard-rbp-imul-launder", "xfn_aneg151", 2n, true, [0n, "xfn_aneg151"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 5n], [13n, 0n, 7n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fx-guard-alloc-imul-launder", "xfn_aneg152", 2n, true, [0n, "xfn_aneg152"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 12n], [13n, 0n, 7n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-fx-slot-rbp-imul-launder", "xfn_aneg153", 2n, true, [0n, "xfn_aneg153"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 5n], [13n, 0n, 7n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 0n, 11n], [3n, 5n, -56n, 0n], [2n, 1n, 5n, -56n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-zero-guard-polarity", "xfn_aneg154", 2n, true, [0n, "xfn_aneg154"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [10n, 7n, 7n], [140n, "e", 0n], [141n, 0n], [28n, 0n, 0n], [5n, "e", 9n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-zero-guard-rbp-copy", "xfn_aneg155", 2n, true, [0n, "xfn_aneg155"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 5n], [28n, 0n, 0n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 0n, 11n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNeg("air-mir-neg-fixconst-guard-nontag0", "xfn_aneg146", 2n, true, [0n, "xfn_aneg146"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [10n, 0n, 7n], [5n, "ne", 9n], [148n, 1n, 0n, 0n, 0n, 0n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNeg("air-mir-neg-fixconst-guard-polarity", "xfn_aneg147", 2n, true, [0n, "xfn_aneg147"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [10n, 0n, 64n], [5n, "e", 9n], [148n, 1n, 0n, 0n, 0n, 0n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNeg("air-mir-neg-zero-guard-copy-clobbered", "xfn_aneg148", 2n, true, [0n, "xfn_aneg148"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 0n, 7n], [4n, 0n, 7n], [28n, 7n, 7n], [5n, "ne", 9n], [148n, 1n, 0n, 7n, 0n, 0n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNeg("air-mir-neg-fx-guard-untag-ptr", "xfn_aneg149", 2n, true, [0n, "xfn_aneg149"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [2n, 0n, 5n, -24n], [14n, 1n, 0n, -1n], [13n, 1n, 7n], [5n, "ne", 9n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [2n, 1n, 5n, -24n], [2n, 2n, 1n, 8n], [3n, 5n, -24n, 2n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNeg("air-mir-neg-fx-guard-untag-imul-launder", "xfn_aneg150", 2n, true, [0n, "xfn_aneg150"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [2n, 0n, 5n, -24n], [14n, 1n, 0n, -1n], [13n, 1n, 7n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 1n, 11n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirNeg("air-mir-neg-rdgsbase-launder", "xfn_aneg151", 2n, true, [0n, "xfn_aneg151"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 0n], [177n, 0n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirNeg("air-mir-neg-wrgsbase-bad-reg", "xfn_aneg152", 2n, true, [0n, "xfn_aneg152"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [178n, 99n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n])
+    xavAmirNeg("air-mir-neg-wrgsbase-bad-reg", "xfn_aneg152", 2n, true, [0n, "xfn_aneg152"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [178n, 99n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    cons(
+      "air-neg-r16-addr-dst-i64",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("i64")], [sym("l.addr"), sym("x")]],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [
+              sym("="),
+              [sym("w"), sym("i64")],
+              [sym("l.load"), [sym("type"), sym("i64")], sym("p"), [sym("i"), 0n]]
+            ],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r16-addr-dst-val",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("val")], [sym("l.addr"), sym("x")]],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [
+              sym("="),
+              [sym("w"), sym("i64")],
+              [sym("l.load"), [sym("type"), sym("i64")], sym("p"), [sym("i"), 0n]]
+            ],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r16-unknown-op",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [sym("="), [sym("r"), sym("val")], [sym("h.bogus.alloc"), sym("x"), sym("x")]],
+            [
+              sym("="),
+              [sym("w"), sym("i64")],
+              [sym("l.load"), [sym("type"), sym("i64")], sym("p"), [sym("i"), 0n]]
+            ],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r16-priv-ptr-launder",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [sym("="), [sym("q"), sym("i64")], [sym("l.ptr.to.i64"), sym("p")]],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [sym("="), [sym("p2"), sym("ptr")], [sym("l.i64.to.ptr"), sym("q")]],
+            [
+              sym("="),
+              [sym("w"), sym("i64")],
+              [sym("l.load"), [sym("type"), sym("i64")], sym("p2"), [sym("i"), 0n]]
+            ],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r16-priv-val-from-bits",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("q"), sym("i64")], [sym("l.val.bits"), sym("x")]],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [sym("="), [sym("x2"), sym("val")], [sym("l.val.from.i64"), sym("q")]],
+            [sym("ret"), sym("x2")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r16-edge-ptr-to-i64",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [sym("jump"), sym("nxt"), sym("p")]
+          ],
+          [
+            sym("block"),
+            sym("nxt"),
+            [[sym("p2"), sym("i64")]],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [
+              sym("="),
+              [sym("w"), sym("i64")],
+              [sym("l.load"), [sym("type"), sym("i64")], sym("p2"), [sym("i"), 0n]]
+            ],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r16-ret-raw-bits",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("q"), sym("i64")], [sym("l.val.bits"), sym("x")]],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [sym("ret"), sym("q")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r16-call-arg-type",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("g"),
+          [[sym("y"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [sym("block"), sym("entry"), [[sym("y"), sym("val")]], [sym("ret"), sym("y")]]
+        ],
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("q"), sym("i64")], [sym("l.val.bits"), sym("x")]],
+            [sym("="), [sym("r"), sym("val")], [sym("call"), [sym("sym"), sym("g")], sym("q")]],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r16-br-val-cond",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("br"), sym("x"), sym("yes"), sym("no")]],
+          [sym("block"), sym("yes"), null, [sym("ret"), sym("x")]],
+          [sym("block"), sym("no"), null, [sym("ret"), sym("x")]]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r16-entry-extra-param",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")], [sym("y"), sym("val")]],
+            [sym("ret"), sym("y")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r16-tag-non-ptr",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("q"), sym("i64")], [sym("l.val.bits"), sym("x")]],
+            [sym("="), [sym("v"), sym("val")], [sym("l.tag"), sym("q"), [sym("i"), 1n]]],
+            [sym("ret"), sym("v")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r16-const-ptr-dst",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("h.const"), [sym("i"), 8n]]],
+            [sym("="), [sym("v"), sym("val")], [sym("l.tag"), sym("p"), [sym("i"), 1n]]],
+            [sym("ret"), sym("v")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r16-op-arity",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("s"), sym("val")], [sym("h.add"), sym("x"), sym("x"), sym("x")]],
+            [sym("ret"), sym("s")]
+          ]
+        ]
+      ]
+    ),
+    cons("air-neg-r16-empty-dump", [sym("xa-air-mir-dump"), "neg", null, null, null]),
+    cons(
+      "air-neg-r16-unknown-item",
+      [
+        sym("air-module"),
+        sym("m"),
+        [sym("junk"), 1n],
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("ret"), sym("x")]]
+        ]
+      ]
+    ),
+    xavAmirNeg("air-mir-neg-r16-bigint-imm64", "xfn_aneg171", 0n, true, [0n, "xfn_aneg171"], [4n, 11n, -9223372036854775808n], [18n, 3n], [4n, 0n, 8n], [4n, 0n, 8n], [4n, 0n, 8n], [4n, 0n, 8n], [4n, 0n, 8n], [4n, 0n, 8n], [4n, 0n, 8n], [4n, 0n, 8n], [21n]),
+    cons(
+      "air-neg-r16-ptr-through-memory",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [sym("l.store"), [sym("type"), sym("ptr")], sym("x"), [sym("i"), 8n], sym("p")],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [
+              sym("="),
+              [sym("p2"), sym("ptr")],
+              [sym("l.load"), [sym("type"), sym("ptr")], sym("x"), [sym("i"), 8n]]
+            ],
+            [
+              sym("="),
+              [sym("w"), sym("i64")],
+              [sym("l.load"), [sym("type"), sym("i64")], sym("p2"), [sym("i"), 0n]]
+            ],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-h1-ptr-via-i64-memory",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [sym("l.store"), [sym("type"), sym("i64")], sym("x"), [sym("i"), 8n], sym("p")],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [
+              sym("="),
+              [sym("p2"), sym("ptr")],
+              [sym("l.load"), [sym("type"), sym("i64")], sym("x"), [sym("i"), 8n]]
+            ],
+            [
+              sym("="),
+              [sym("w"), sym("i64")],
+              [sym("l.load"), [sym("type"), sym("i64")], sym("p2"), [sym("i"), 0n]]
+            ],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-h1-load-ptr-dst",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [
+              sym("="),
+              [sym("p2"), sym("ptr")],
+              [sym("l.load"), [sym("type"), sym("i64")], sym("x"), [sym("i"), 8n]]
+            ],
+            [sym("="), [sym("v"), sym("val")], [sym("l.tag"), sym("p2"), [sym("i"), 1n]]],
+            [sym("ret"), sym("v")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-h1-xchg-ptr",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [
+              sym("="),
+              [sym("o"), sym("i64")],
+              [sym("l.xchg"), [sym("type"), sym("i64")], sym("x"), [sym("i"), 8n], sym("p")],
+              [sym("ord"), sym("sc")]
+            ],
+            [sym("ret"), sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-h2-tc-ptr-launder",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [sym("l.tc.store"), [sym("i"), 0n], sym("p")],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [sym("="), [sym("p2"), sym("ptr")], [sym("l.tc.load"), [sym("i"), 0n]]],
+            [
+              sym("="),
+              [sym("w"), sym("i64")],
+              [sym("l.load"), [sym("type"), sym("i64")], sym("p2"), [sym("i"), 0n]]
+            ],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-h2-tc-public-slot-ptr",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [sym("l.tc.store"), [sym("sym"), sym("mv-count")], sym("p")],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [sym("="), [sym("p2"), sym("ptr")], [sym("l.tc.load"), [sym("sym"), sym("mv-count")]]],
+            [
+              sym("="),
+              [sym("w"), sym("i64")],
+              [sym("l.load"), [sym("type"), sym("i64")], sym("p2"), [sym("i"), 0n]]
+            ],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-h2-tc-ptr-dst",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p2"), sym("ptr")], [sym("l.tc.load"), [sym("sym"), sym("mv-count")]]],
+            [sym("="), [sym("v"), sym("val")], [sym("l.tag"), sym("p2"), [sym("i"), 1n]]],
+            [sym("ret"), sym("v")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-h2-tc-scanned-raw",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("q"), sym("i64")], [sym("l.val.bits"), sym("x")]],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [sym("l.tc.store"), [sym("sym"), sym("extra-args")], [sym("i"), 0n], sym("q")],
+            [
+              sym("="),
+              [sym("x2"), sym("val")],
+              [sym("l.tc.load"), [sym("sym"), sym("extra-args")], [sym("i"), 0n]]
+            ],
+            [sym("ret"), sym("x2")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-h2-tc-privileged-slot",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("h"), sym("i64")], [sym("l.tc.load"), [sym("sym"), sym("nursery-start")]]],
+            [sym("ret"), sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-h3-bitcast-val",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("q"), sym("i64")], [sym("l.val.bits"), sym("x")]],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [sym("="), [sym("x2"), sym("val")], [sym("l.bitcast"), sym("q")]],
+            [sym("ret"), sym("x2")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-h3-raw-int-ptr",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [sym("="), [sym("q"), sym("i64")], [sym("l.add"), sym("p"), [sym("i"), 0n]]],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [sym("="), [sym("x2"), sym("val")], [sym("l.add"), sym("q"), [sym("i"), 0n]]],
+            [sym("ret"), sym("x2")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-h3-raw-int-val-dst",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("q"), sym("i64")], [sym("l.val.bits"), sym("x")]],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [sym("="), [sym("x2"), sym("val")], [sym("l.add"), sym("q"), [sym("i"), 0n]]],
+            [sym("ret"), sym("x2")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-h3-select-val",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("q"), sym("i64")], [sym("l.val.bits"), sym("x")]],
+            [sym("="), [sym("c"), sym("b1")], [sym("l.eq"), sym("q"), sym("q")]],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [sym("="), [sym("x2"), sym("val")], [sym("l.select"), sym("c"), sym("q"), sym("q")]],
+            [sym("ret"), sym("x2")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-m1-tailcall-ret-type",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("g"),
+          [[sym("y"), sym("val")]],
+          sym("->"),
+          [sym("i64")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("y"), sym("val")]],
+            [sym("="), [sym("q"), sym("i64")], [sym("l.val.bits"), sym("y")]],
+            [sym("ret"), sym("q")]
+          ]
+        ],
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("tailcall"), [sym("sym"), sym("g")], sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-l1-call-rt-ptr-dst",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("call.rt"), [sym("sym"), sym("rt_b_car")], sym("x")]],
+            [sym("="), [sym("v"), sym("val")], [sym("l.tag"), sym("p"), [sym("i"), 1n]]],
+            [sym("ret"), sym("v")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-l1-call-clo-ptr-dst",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("call.clo"), sym("x"), sym("x")]],
+            [sym("="), [sym("v"), sym("val")], [sym("l.tag"), sym("p"), [sym("i"), 1n]]],
+            [sym("ret"), sym("v")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-nogc-call-rt",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")],
+              [sym("attr"), sym("nogc"), true]
+            ],
+            [
+              sym("="),
+              [sym("w"), sym("i64")],
+              [sym("l.load"), [sym("type"), sym("i64")], sym("p"), [sym("i"), 0n]]
+            ],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-nogc-tailcall-rt",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [
+              sym("tailcall.rt"),
+              [sym("sym"), sym("rt_b_cons")],
+              sym("x"),
+              sym("p"),
+              [sym("attr"), sym("nogc"), true]
+            ]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-privileged-module",
+      [
+        sym("air-module"),
+        sym("m"),
+        [sym("attrs"), sym("privileged")],
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [sym("="), [sym("q"), sym("i64")], [sym("l.ptr.to.i64"), sym("p")]],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [sym("="), [sym("p2"), sym("ptr")], [sym("l.i64.to.ptr"), sym("q")]],
+            [
+              sym("="),
+              [sym("w"), sym("i64")],
+              [sym("l.load"), [sym("type"), sym("i64")], sym("p2"), [sym("i"), 0n]]
+            ],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-catch-ret-ptr",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [sym("h.catch-ret"), sym("p")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-switch-ptr",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [sym("switch"), sym("p"), [[1n, sym("a")]], [sym("default"), sym("b")]]
+          ],
+          [sym("block"), sym("a"), null, [sym("ret"), sym("x")]],
+          [sym("block"), sym("b"), null, [sym("ret"), sym("x")]]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-zext-val-dst",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("q"), sym("i64")], [sym("l.val.bits"), sym("x")]],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [sym("="), [sym("x2"), sym("val")], [sym("l.zext"), sym("q")]],
+            [sym("ret"), sym("x2")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-fadd-val-dst",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("q"), sym("i64")], [sym("l.val.bits"), sym("x")]],
+            [sym("="), [sym("d"), sym("f64")], [sym("l.bitcast"), sym("q")]],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [sym("="), [sym("x2"), sym("val")], [sym("l.fadd"), sym("d"), sym("d")]],
+            [sym("ret"), sym("x2")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-closure-capture-ptr",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("g"),
+          [[sym("y"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [sym("block"), sym("entry"), [[sym("y"), sym("val")]], [sym("ret"), sym("y")]]
+        ],
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [sym("="), [sym("c"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("g")], sym("p")]],
+            [sym("ret"), sym("c")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-closure-raw-sig",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("g"),
+          [[sym("y"), sym("val")]],
+          sym("->"),
+          [sym("i64")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("y"), sym("val")]],
+            [sym("="), [sym("q"), sym("i64")], [sym("l.val.bits"), sym("y")]],
+            [sym("ret"), sym("q")]
+          ]
+        ],
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("c"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("g")]]],
+            [sym("="), [sym("r"), sym("val")], [sym("call.clo"), sym("c"), sym("x")]],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-ptr-result-sig",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("ptr")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [sym("ret"), sym("p")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-call-unknown-fn",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("call"), [sym("sym"), sym("ext_fn")], sym("x")]],
+            [sym("="), [sym("v"), sym("val")], [sym("l.tag"), sym("p"), [sym("i"), 1n]]],
+            [sym("ret"), sym("v")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-tailcall-unknown-fn",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("tailcall"), [sym("sym"), sym("ext_fn")], sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-cycles-val-dst",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("v"), sym("val")], [sym("l.cycles")]],
+            [sym("ret"), sym("v")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-term-as-inst",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("v"), sym("val")], [sym("unreachable")]],
+            [sym("ret"), sym("v")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-invalid-dst-type",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("pointer")], [sym("call.rt"), [sym("sym"), sym("rt_b_car")], sym("x")]],
+            [sym("ret"), sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-var-results-raw",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("i64")],
+          [sym("attrs"), sym("var-results")],
+          [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("ret")]]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-ret-guard-raw-target",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [
+              sym("tailcall.rt"),
+              [sym("sym"), sym("rt_raw_word")],
+              sym("x"),
+              [sym("attr"), sym("ret-guard"), "any"]
+            ]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-catch-enter-non-blk",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("h.catch.enter"), sym("x")],
+            [sym("ret"), sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-cas-ptr",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [
+              sym("="),
+              [sym("o"), sym("i64")],
+              [sym("l.cas"), [sym("type"), sym("i64")], sym("x"), [sym("i"), 8n], [sym("i"), 0n], sym("p")],
+              [sym("ord"), sym("sc")]
+            ],
+            [sym("ret"), sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-store-wb-raw",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("q"), sym("i64")], [sym("l.val.bits"), sym("x")]],
+            [sym("l.store.wb"), sym("x"), [sym("i"), 8n], sym("q")],
+            [sym("ret"), sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-h-op-ptr-arg",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [sym("="), [sym("c"), sym("val")], [sym("h.cons"), sym("p"), sym("x")]],
+            [sym("ret"), sym("c")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r26-handler-ptr-param",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+            [sym("h.catch.enter"), [sym("blk"), sym("hnd"), sym("p")]],
+            [
+              sym("="),
+              [sym("r"), sym("val")],
+              [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+            ],
+            [sym("h.catch.exit")],
+            [sym("ret"), sym("r")]
+          ],
+          [
+            sym("block"),
+            sym("hnd"),
+            [[sym("q"), sym("ptr")]],
+            [sym("attrs"), sym("handler")],
+            [
+              sym("="),
+              [sym("w"), sym("i64")],
+              [sym("l.load"), [sym("type"), sym("i64")], sym("q"), [sym("i"), 0n]]
+            ],
+            [sym("ret"), sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r29-h1-dead-priv-op",
+      [
+        sym("air-module"),
+        sym("test"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("i64")]],
+          sym("->"),
+          [sym("i64")],
+          [sym("attrs"), [sym("effects"), 127n]],
+          [sym("block"), sym("entry"), [[sym("x"), sym("i64")]], [sym("ret"), sym("x")]],
+          [sym("block"), sym("dead"), null, [sym("l.hp.set"), sym("x")], [sym("ret"), sym("x")]]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r29-h1-dead-type-err",
+      [
+        sym("air-module"),
+        sym("test"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("i64")]],
+          sym("->"),
+          [sym("i64")],
+          [sym("block"), sym("entry"), [[sym("x"), sym("i64")]], [sym("ret"), sym("x")]],
+          [
+            sym("block"),
+            sym("dead"),
+            null,
+            [sym("="), [sym("v"), sym("val")], [sym("l.add"), sym("x"), [sym("i"), 1n]]],
+            [sym("ret"), sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r29-h1-dead-unknown-op",
+      [
+        sym("air-module"),
+        sym("test"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("i64")]],
+          sym("->"),
+          [sym("i64")],
+          [sym("block"), sym("entry"), [[sym("x"), sym("i64")]], [sym("ret"), sym("x")]],
+          [
+            sym("block"),
+            sym("dead"),
+            null,
+            [sym("="), [sym("y"), sym("i64")], [sym("l.bogus.dead"), sym("x")]],
+            [sym("ret"), sym("y")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r29-h2-clo-new-raw-cap",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("target"),
+          [[sym("y"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [sym("block"), sym("entry"), [[sym("y"), sym("val")]], [sym("ret"), sym("y")]]
+        ],
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("raw"), sym("i64")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("raw"), sym("i64")]],
+            [sym("="), [sym("c"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("target")], sym("raw")]],
+            [sym("ret"), sym("c")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r29-h2-clo-new-unknown-fn",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          null,
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            null,
+            [sym("="), [sym("c"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("nonexistent_rt_fn")]]],
+            [sym("ret"), sym("c")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r29-h2-clo-new-builtin-cap",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("c"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("car")], sym("x")]],
+            [sym("ret"), sym("c")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r29-h2-call-clo-raw-dst",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("c"), sym("val")]],
+          sym("->"),
+          [sym("i64")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("c"), sym("val")]],
+            [sym("="), [sym("r"), sym("i64")], [sym("call.clo"), sym("c")]],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r29-h2-call-clo-raw-arg",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("c"), sym("val")], [sym("x"), sym("i64")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("c"), sym("val")], [sym("x"), sym("i64")]],
+            [sym("="), [sym("r"), sym("val")], [sym("call.clo"), sym("c"), sym("x")]],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r29-h2-call-clo-raw-callee",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("c"), sym("i64")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("c"), sym("i64")]],
+            [sym("="), [sym("r"), sym("val")], [sym("call.clo"), sym("c")]],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r29-h2-tailcall-clo-raw-ret",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("c"), sym("val")]],
+          sym("->"),
+          [sym("i64")],
+          [sym("block"), sym("entry"), [[sym("c"), sym("val")]], [sym("tailcall.clo"), sym("c")]]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r29-h2-tailcall-clo-raw-arg",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("c"), sym("val")], [sym("x"), sym("i64")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("c"), sym("val")], [sym("x"), sym("i64")]],
+            [sym("tailcall.clo"), sym("c"), sym("x")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r29-h2-mv-call-raw-dst",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("c"), sym("val")]],
+          sym("->"),
+          [sym("i64")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("c"), sym("val")]],
+            [sym("="), [sym("r"), sym("i64")], [sym("h.mv.call"), sym("c")]],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r29-h2-mv-call-raw-arg",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("c"), sym("val")], [sym("x"), sym("i64")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("c"), sym("val")], [sym("x"), sym("i64")]],
+            [sym("="), [sym("r"), sym("val")], [sym("h.mv.call"), sym("c"), sym("x")]],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r29-h2-arena-exit-raw-dst",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("v"), sym("val")]],
+          sym("->"),
+          [sym("i64")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("v"), sym("val")]],
+            [sym("="), [sym("r"), sym("i64")], [sym("h.arena.exit"), sym("v")]],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r29-l1-struct-get-raw-dst",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("i64")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [sym("="), [sym("r"), sym("i64")], [sym("h.struct.get"), sym("x"), [sym("i"), 0n]]],
+            [sym("ret"), sym("r")]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r29-l1-case-raw-scrut",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")], [sym("q"), sym("i64")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")], [sym("q"), sym("i64")]],
+            [sym("h.case"), sym("q"), [[1n, [sym("b1")]]], [sym("default"), [sym("b2")]]],
+            [sym("ret"), sym("x")]
+          ],
+          [sym("block"), sym("b1"), null, [sym("ret"), sym("x")]],
+          [sym("block"), sym("b2"), null, [sym("ret"), sym("x")]]
+        ]
+      ]
+    ),
+    cons(
+      "air-neg-r29-l1-case-raw-dst",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          [[sym("x"), sym("val")]],
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("val")]],
+            [
+              sym("="),
+              [sym("r"), sym("i64")],
+              [sym("h.case"), sym("x"), [[1n, [sym("b1")]]], [sym("default"), [sym("b2")]]]
+            ],
+            [sym("ret"), sym("x")]
+          ],
+          [sym("block"), sym("b1"), null, [sym("ret"), sym("x")]],
+          [sym("block"), sym("b2"), null, [sym("ret"), sym("x")]]
+        ]
+      ]
+    ),
+    xavAmirNeg("air-mir-neg-frame-copy-sib-base", "xfn_frame_sib_base", 0n, true, [0n, "xfn_frame_sib_base"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [12n, 4n, 56n], [1n, 1n, 5n], [45n, 1n, 2n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-copy-sib-index", "xfn_frame_sib_index", 0n, true, [0n, "xfn_frame_sib_index"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [12n, 4n, 56n], [1n, 2n, 5n], [41n, 1n, 2n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-address-spill", "xfn_frame_addr_spill", 0n, true, [0n, "xfn_frame_addr_spill"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [12n, 4n, 56n], [14n, 1n, 5n, -56n], [3n, 5n, -64n, 1n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-address-push", "xfn_frame_addr_push", 0n, true, [0n, "xfn_frame_addr_push"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [14n, 1n, 4n, 0n], [18n, 1n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-copy-ambiguous-base", "xfn_frame_ambiguous", 0n, true, [0n, "xfn_frame_ambiguous"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [12n, 4n, 56n], [28n, 7n, 7n], [5n, "e", ".Lalt"], [14n, 1n, 5n, -56n], [7n, ".Ljoin"], [0n, ".Lalt"], [14n, 1n, 5n, -64n], [0n, ".Ljoin"], [3n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-copy-retaddr", "xfn_frame_retaddr_copy", 0n, true, [0n, "xfn_frame_retaddr_copy"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [1n, 1n, 5n], [3n, 1n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-copy-saved-cs", "xfn_frame_saved_cs_copy", 0n, true, [0n, "xfn_frame_saved_cs_copy"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [1n, 1n, 5n], [3n, 1n, -16n, 7n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-copy-r2-float", "xfn_frame_r2_float_copy", 0n, true, [0n, "xfn_frame_r2_float_copy"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [1n, 1n, 5n], [96n, 1n, -16n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-copy-unframed-retaddr", "xfn_frame_unframed_retaddr", 0n, true, [0n, "xfn_frame_unframed_retaddr"], [1n, 1n, 4n], [3n, 1n, 0n, 7n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-copy-count-hdr", "xfn_frame_count_hdr_copy", 2n, true, [0n, "xfn_frame_count_hdr_copy"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [12n, 4n, 16n], [1n, 1n, 5n], [142n, 1n, -8n, 9999n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-spill-heap", "xfn_frame_spill_heap", 2n, true, [0n, "xfn_frame_spill_heap"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [14n, 1n, 5n, -16n], [3n, 7n, 0n, 1n], [2n, 2n, 7n, 0n], [4n, 11n, 1n], [3n, 2n, 0n, 11n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-spill-gs", "xfn_frame_spill_gs", 2n, true, [0n, "xfn_frame_spill_gs"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [14n, 1n, 5n, -16n], [71n, 0n, 1n], [70n, 2n, 0n], [4n, 11n, 1n], [3n, 2n, 0n, 11n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-spill-partial", "xfn_frame_spill_partial", 2n, true, [0n, "xfn_frame_spill_partial"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [12n, 4n, 16n], [14n, 1n, 5n, -16n], [136n, 5n, -32n, 1n], [35n, 1n, 32n], [136n, 5n, -28n, 1n], [2n, 2n, 5n, -32n], [4n, 11n, 1n], [3n, 2n, 0n, 11n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-xmm-cvt", "xfn_frame_xmm_cvt", 2n, true, [0n, "xfn_frame_xmm_cvt"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [14n, 1n, 5n, -16n], [92n, 0n, 1n], [93n, 2n, 0n], [4n, 11n, 1n], [3n, 2n, 0n, 11n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-xmm-movq", "xfn_frame_xmm_movq", 2n, true, [0n, "xfn_frame_xmm_movq"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [14n, 1n, 5n, -16n], [79n, 0n, 1n], [80n, 2n, 0n], [4n, 11n, 1n], [3n, 2n, 0n, 11n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-xor-sib", "xfn_frame_xor_sib", 0n, true, [0n, "xfn_frame_xor_sib"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [27n, 1n, 1n], [27n, 1n, 5n], [45n, 1n, 2n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-xor-gc", "xfn_frame_xor_gc", 2n, true, [0n, "xfn_frame_xor_gc"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [27n, 1n, 1n], [27n, 1n, 5n], [4n, 11n, 1n], [3n, 1n, -16n, 11n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-or-sib", "xfn_frame_or_sib", 0n, true, [0n, "xfn_frame_or_sib"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [27n, 1n, 1n], [25n, 1n, 5n], [45n, 1n, 2n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-imul-gc", "xfn_frame_imul_gc", 2n, true, [0n, "xfn_frame_imul_gc"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [1n, 1n, 5n], [4n, 11n, 1n], [37n, 1n, 11n], [3n, 1n, -16n, 11n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-shift-sib", "xfn_frame_shift_sib", 0n, true, [0n, "xfn_frame_shift_sib"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [1n, 1n, 5n], [34n, 1n, 0n], [45n, 1n, 2n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-halves-sib", "xfn_frame_halves_sib", 0n, true, [0n, "xfn_frame_halves_sib"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [1n, 2n, 5n], [35n, 2n, 32n], [34n, 2n, 32n], [56n, 1n, 5n], [25n, 1n, 2n], [45n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-neg-sib", "xfn_frame_neg_sib", 0n, true, [0n, "xfn_frame_neg_sib"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [1n, 1n, 5n], [61n, 1n], [61n, 1n], [45n, 1n, 2n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-lea-raw-base", "xfn_frame_lea_raw_base", 0n, true, [0n, "xfn_frame_lea_raw_base"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [27n, 1n, 1n], [27n, 1n, 5n], [14n, 2n, 1n, 0n], [3n, 2n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-spill-rip", "xfn_frame_spill_rip", 0n, true, [0n, "xfn_frame_spill_rip"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [14n, 1n, 5n, -16n], [17n, "xpc_frame_spill", 1n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-spill-word", "xfn_frame_spill_word", 0n, true, [0n, "xfn_frame_spill_word"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [14n, 1n, 5n, -16n], [144n, 7n, 0n, 1n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-spill-byte", "xfn_frame_spill_byte", 0n, true, [0n, "xfn_frame_spill_byte"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [14n, 1n, 5n, -16n], [39n, 7n, 0n, 1n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-spill-sib-data", "xfn_frame_spill_sib_data", 0n, true, [0n, "xfn_frame_spill_sib_data"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [14n, 1n, 5n, -16n], [45n, 7n, 2n, 1n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-spill-xchg", "xfn_frame_spill_xchg", 0n, true, [0n, "xfn_frame_spill_xchg"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [14n, 1n, 5n, -16n], [73n, 7n, 0n, 1n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-push-rsp", "xfn_frame_push_rsp", 0n, true, [0n, "xfn_frame_push_rsp"], [18n, 4n], [19n, 1n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-catch-save-other-base", "xfn_frame_catch_other", 0n, true, [0n, "xfn_frame_catch_other"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [3n, 7n, 8n, 5n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-catch-save-wrong-off", "xfn_frame_catch_wrong_off", 0n, true, [0n, "xfn_frame_catch_wrong_off"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 24n, 5n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-catch-save-copy", "xfn_frame_catch_copy", 0n, true, [0n, "xfn_frame_catch_copy"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [70n, 2n, 0n], [11n, 2n, 8704n], [1n, 1n, 5n], [3n, 2n, 8n, 1n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-catch-save-fake-slot", "xfn_frame_catch_fake", 0n, true, [0n, "xfn_frame_catch_fake"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [70n, 2n, 8n], [11n, 2n, 8704n], [3n, 2n, 8n, 5n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-mv-marker-wrong-off", "xfn_frame_mv_wrong_off", 0n, true, [0n, "xfn_frame_mv_wrong_off"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [14n, 11n, 5n, 8n], [71n, 224n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-mv-marker-wrong-slot", "xfn_frame_mv_wrong_slot", 0n, true, [0n, "xfn_frame_mv_wrong_slot"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [14n, 11n, 5n, 16n], [71n, 216n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-rep-movs", "xfn_frame_rep_movs", 0n, true, [0n, "xfn_frame_rep_movs"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [14n, 7n, 5n, -16n], [4n, 1n, 2n], [55n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-syscall-arg", "xfn_frame_syscall_arg", 0n, true, [0n, "xfn_frame_syscall_arg"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [4n, 0n, 0n], [4n, 7n, 0n], [14n, 6n, 5n, -16n], [4n, 2n, 8n], [53n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-tc-stack-word", "xfn_frame_tc_stack_word", 0n, true, [0n, "xfn_frame_tc_stack_word"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [70n, 1n, 224n], [3n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-stale-copy", "xfn_frame_stale_copy", 0n, true, [0n, "xfn_frame_stale_copy"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [1n, 1n, 5n], [1n, 4n, 5n], [19n, 5n], [3n, 1n, 8n, 7n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-pop-rbp-rbx", "xfn_frame_pop_rbp_rbx", 2n, true, [0n, "xfn_frame_pop_rbp_rbx"], [18n, 5n], [1n, 5n, 4n], [1n, 4n, 5n], [19n, 5n], [1n, 10n, 5n], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 3n, 10n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-guard-rbx", "xfn_frame_guard_rbx", 2n, true, [0n, "xfn_frame_guard_rbx"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 3n, 5n], [13n, 3n, 7n], [5n, "ne", 9n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-guard-imul-rbx", "xfn_frame_guard_imul_rbx", 2n, true, [0n, "xfn_frame_guard_imul_rbx"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 3n, 5n], [13n, 3n, 7n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 3n, 11n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-zero-guard-rbx", "xfn_frame_zero_guard_rbx", 2n, true, [0n, "xfn_frame_zero_guard_rbx"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [1n, 3n, 5n], [28n, 3n, 3n], [5n, "ne", 9n], [4n, 11n, 1n], [37n, 3n, 11n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-catch-chain-forged", "xfn_frame_chain_forged", 0n, true, [0n, "xfn_frame_chain_forged"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [71n, 208n, 7n], [70n, 1n, 208n], [14n, 2n, 1n, 32n], [3n, 2n, 8n, 5n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-catch-chain-imm", "xfn_frame_chain_imm", 0n, true, [0n, "xfn_frame_chain_imm"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [20n, 7n], [20n, 7n], [150n, 208n, 64n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-frame-n22-no-prov-rbp", "xfn_frame_n22_no_prov", 3n, true, [0n, "xfn_frame_n22_no_prov"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [4n, 9n, 0n], [4n, 11n, 2n], [71n, 216n, 11n], [2n, 10n, 9n, 16n], [71n, 224n, 10n], [2n, 5n, 9n, 8n], [2n, 4n, 9n, 16n], [2n, 11n, 9n, 24n], [1n, 0n, 7n], [60n, 11n]),
+    xavAmirNeg("air-mir-neg-frame-n22-r9-clobbered-rbp", "xfn_frame_n22_r9_clobbered", 3n, true, [0n, "xfn_frame_n22_r9_clobbered"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"], [4n, 9n, 123n], [4n, 11n, 2n], [71n, 216n, 11n], [2n, 10n, 9n, 16n], [71n, 224n, 10n], [2n, 5n, 9n, 8n], [2n, 4n, 9n, 16n], [2n, 11n, 9n, 24n], [1n, 0n, 7n], [60n, 11n]),
+    xavAmirNeg("air-mir-neg-frame-n22-bad-merge-rbp", "xfn_frame_n22_bad_merge", 3n, true, [0n, "xfn_frame_n22_bad_merge"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [10n, 7n, 0n], [5n, "e", ".Ln22_bad"], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"], [7n, ".Ln22_join"], [0n, ".Ln22_bad"], [4n, 9n, 0n], [0n, ".Ln22_join"], [4n, 11n, 2n], [71n, 216n, 11n], [2n, 10n, 9n, 16n], [71n, 224n, 10n], [2n, 5n, 9n, 8n], [2n, 4n, 9n, 16n], [2n, 11n, 9n, 24n], [1n, 0n, 7n], [60n, 11n]),
+    xavAmirNeg("air-mir-neg-r30-h1-cmpxchg-retaddr", "xfn_r30_h1_retaddr", 0n, true, [0n, "xfn_r30_h1_retaddr"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 0n, 5n], [74n, 7n, 0n, 6n], [3n, 0n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-h1-cmpxchg-sib", "xfn_r30_h1_sib", 0n, true, [0n, "xfn_r30_h1_sib"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 0n, 5n], [74n, 7n, 0n, 6n], [45n, 0n, 2n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-h1-cmpxchg-gc-rbp", "xfn_r30_h1_gc_rbp", 1n, true, [0n, "xfn_r30_h1_gc_rbp"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [20n, 7n], [1n, 0n, 5n], [74n, 7n, 0n, 6n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-h1-cmpxchg-raw-r1", "xfn_r30_h1_raw_r1", 1n, true, [0n, "xfn_r30_h1_raw_r1"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [20n, 7n], [4n, 0n, 1n], [74n, 7n, 0n, 6n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-h2-forge-gs0-reg", "xfn_r30_h2_gs0_reg", 0n, true, [0n, "xfn_r30_h2_gs0_reg"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [71n, 0n, 7n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 8n, 5n], [2n, 1n, 7n, 8712n], [3n, 1n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-h2-forge-gs0-imm150", "xfn_r30_h2_gs0_imm", 0n, true, [0n, "xfn_r30_h2_gs0_imm"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [150n, 0n, 12345n], [70n, 2n, 0n], [11n, 2n, 8704n], [71n, 208n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-h2-unaligned-gs0", "xfn_r30_h2_gs0_unaligned", 0n, true, [0n, "xfn_r30_h2_gs0_unaligned"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [71n, 4n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-h2-unaligned-gs208", "xfn_r30_h2_gs208_unaligned", 0n, true, [0n, "xfn_r30_h2_gs208_unaligned"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [71n, 204n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-m1-gcd-mov-sub", "xfn_r30_m1_mov_sub", 2n, true, [0n, "xfn_r30_m1_mov_sub"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [12n, 4n, 32n], [142n, 5n, -24n, 7n], [1n, 6n, 5n], [12n, 6n, 24n], [4n, 7n, 1n], [9n, "rt_b_list"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-m1-gcd-mov-add", "xfn_r30_m1_mov_add", 2n, true, [0n, "xfn_r30_m1_mov_add"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [12n, 4n, 32n], [142n, 5n, -24n, 7n], [1n, 6n, 5n], [12n, 6n, 32n], [11n, 6n, 8n], [4n, 7n, 1n], [9n, "rt_b_list"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-m1-gcd-mov-rsp", "xfn_r30_m1_mov_rsp", 2n, true, [0n, "xfn_r30_m1_mov_rsp"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [12n, 4n, 16n], [142n, 5n, -24n, 7n], [1n, 6n, 4n], [4n, 7n, 1n], [9n, "rt_b_list"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-m1-gcd-lower-count", "xfn_r30_m1_lower_cnt", 2n, true, [0n, "xfn_r30_m1_lower_cnt"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [12n, 4n, 32n], [142n, 5n, -16n, 7n], [142n, 5n, -24n, 7n], [142n, 5n, -8n, 2n], [14n, 6n, 5n, -24n], [142n, 5n, -8n, 0n], [4n, 7n, 1n], [9n, "rt_b_list"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-l1-cslot-rbp-roundtrip", "xfn_r30_l1_cslot_rbp", 0n, true, [0n, "xfn_r30_l1_cslot_rbp"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 8n, 5n], [2n, 1n, 2n, 8n], [3n, 1n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-l1-cslot-rsp-roundtrip", "xfn_r30_l1_cslot_rsp", 0n, true, [0n, "xfn_r30_l1_cslot_rsp"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 16n, 4n], [2n, 1n, 2n, 16n], [3n, 1n, 16n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-l1-tcb-gs224-roundtrip", "xfn_r30_l1_tcb_224", 0n, true, [0n, "xfn_r30_l1_tcb_224"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [14n, 11n, 5n, 16n], [71n, 224n, 11n], [70n, 2n, 0n], [2n, 1n, 2n, 224n], [3n, 1n, -8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-l1-tcb-catch-slot-roundtrip", "xfn_r30_l1_tcb_8712", 0n, true, [0n, "xfn_r30_l1_tcb_8712"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 0n, 0n], [1n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 8n, 5n], [2n, 1n, 0n, 8712n], [3n, 1n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-l1-cslot-xmm-roundtrip", "xfn_r30_l1_cslot_xmm", 0n, true, [0n, "xfn_r30_l1_cslot_xmm"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 8n, 5n], [95n, 0n, 2n, 8n], [80n, 1n, 0n], [3n, 1n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-m1-gcd-alu-sub", "xfn_r30_m1_alu_sub", 2n, true, [0n, "xfn_r30_m1_alu_sub"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [12n, 4n, 32n], [142n, 5n, -24n, 7n], [1n, 6n, 5n], [4n, 1n, 24n], [24n, 6n, 1n], [4n, 7n, 1n], [9n, "rt_b_list"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-m1-gcd-lea-sib", "xfn_r30_m1_lea_sib", 2n, true, [0n, "xfn_r30_m1_lea_sib"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [12n, 4n, 32n], [142n, 5n, -24n, 7n], [4n, 1n, 0n], [148n, 6n, 5n, 1n, 1n, -24n], [4n, 7n, 1n], [9n, "rt_b_list"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h1-add-gs0-retaddr", "xfn_r33_294", 0n, true, [0n, "xfn_r33_294"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [11n, 2n, 8n], [3n, 2n, -8n, 7n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 8n, 5n], [2n, 1n, 7n, 8712n], [3n, 1n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h1-add-gs208-chain", "xfn_r33_295", 0n, true, [0n, "xfn_r33_295"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [11n, 2n, 8n], [3n, 2n, -8n, 7n], [70n, 2n, 0n], [11n, 2n, 8704n], [71n, 208n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h1-add-gs208-direct", "xfn_r33_296", 0n, true, [0n, "xfn_r33_296"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [11n, 2n, 208n], [3n, 2n, 0n, 7n], [70n, 2n, 208n], [14n, 1n, 2n, 32n], [3n, 1n, 8n, 5n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h1-sub-gs0", "xfn_r33_297", 0n, true, [0n, "xfn_r33_297"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [12n, 2n, 16n], [3n, 2n, 16n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h1-cmov-gs0", "xfn_r33_298", 0n, true, [0n, "xfn_r33_298"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [76n, "e", 1n, 2n], [3n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h1-lea-gs0", "xfn_r33_299", 0n, true, [0n, "xfn_r33_299"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [14n, 1n, 2n, 8n], [3n, 1n, -8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-l1-cslot-laundered-reload", "xfn_r33_300", 0n, true, [0n, "xfn_r33_300"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 8n, 5n], [11n, 2n, 8n], [2n, 1n, 2n, 0n], [3n, 1n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-tc-join-launder", "xfn_r33_301", 0n, true, [0n, "xfn_r33_301"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 2n, 6n], [10n, 7n, 0n], [5n, "e", 9n], [70n, 2n, 0n], [0n, 9n], [3n, 2n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-tc-self-ptr-reload", "xfn_r33_302", 0n, true, [0n, "xfn_r33_302"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [2n, 1n, 2n, 0n], [3n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-tc-gs208-reload-via-tcb", "xfn_r33_303", 0n, true, [0n, "xfn_r33_303"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [2n, 1n, 2n, 208n], [3n, 1n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-tc-alu-rr", "xfn_r33_304", 0n, true, [0n, "xfn_r33_304"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [4n, 1n, 8n], [23n, 2n, 1n], [3n, 2n, -8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-tc-xmm-roundtrip", "xfn_r33_305", 0n, true, [0n, "xfn_r33_305"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [79n, 0n, 2n], [80n, 1n, 0n], [3n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-tc-xmm-load-gs0", "xfn_r33_306", 0n, true, [0n, "xfn_r33_306"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [95n, 0n, 2n, 0n], [80n, 1n, 0n], [3n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-tc-unaligned-gs-load", "xfn_r33_307", 0n, true, [0n, "xfn_r33_307"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 1n], [31n, 1n, 8n], [3n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-tc-partial-load", "xfn_r33_308", 0n, true, [0n, "xfn_r33_308"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [135n, 1n, 2n, 0n], [3n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-tc-spill-roundtrip", "xfn_r33_309", 0n, true, [0n, "xfn_r33_309"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [20n, 7n], [70n, 2n, 0n], [3n, 5n, -16n, 2n], [2n, 1n, 5n, -16n], [3n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-tc-push-roundtrip", "xfn_r33_310", 0n, true, [0n, "xfn_r33_310"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [18n, 2n], [19n, 1n], [3n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-tc-sib-store", "xfn_r33_311", 0n, true, [0n, "xfn_r33_311"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [4n, 1n, 0n], [45n, 2n, 1n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-tc-syscall-arg", "xfn_r33_312", 0n, true, [0n, "xfn_r33_312"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 6n, 0n], [4n, 0n, 0n], [4n, 7n, 0n], [4n, 2n, 8n], [53n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-tc-rep-movs", "xfn_r33_313", 0n, true, [0n, "xfn_r33_313"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 6n, 0n], [4n, 7n, 4096n], [4n, 1n, 1n], [54n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-tc-cmpxchg-rax", "xfn_r33_314", 0n, true, [0n, "xfn_r33_314"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 0n, 0n], [74n, 7n, 0n, 6n], [3n, 0n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-cslot-forged-rbp", "xfn_r33_315", 0n, true, [0n, "xfn_r33_315"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 8n, 7n], [71n, 208n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-cslot-forged-rsp", "xfn_r33_316", 0n, true, [0n, "xfn_r33_316"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 7n], [71n, 208n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-cslot-forged-prev", "xfn_r33_317", 0n, true, [0n, "xfn_r33_317"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 0n, 7n], [71n, 208n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-cslot-active-record", "xfn_r33_318", 0n, true, [0n, "xfn_r33_318"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [14n, 2n, 1n, 32n], [3n, 2n, -24n, 7n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-ctop-write", "xfn_r33_319", 0n, true, [0n, "xfn_r33_319"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [3n, 1n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-tcb-catch-stack-write", "xfn_r33_320", 0n, true, [0n, "xfn_r33_320"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [3n, 2n, 8712n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-unproven-slot-install", "xfn_r33_321", 0n, true, [0n, "xfn_r33_321"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [11n, 2n, 8704n], [71n, 208n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-ctop-saved-rbp-reload", "xfn_r33_322", 0n, true, [0n, "xfn_r33_322"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [2n, 2n, 1n, 8n], [3n, 2n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-stale-ctop-slot", "xfn_r33_323", 0n, true, [0n, "xfn_r33_323"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [14n, 8n, 1n, 32n], [71n, 208n, 8n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r33-stale-cempty-proof", "xfn_r33_324", 0n, true, [0n, "xfn_r33_324"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [10n, 1n, 0n], [5n, "e", 10n], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 10n], [70n, 2n, 0n], [11n, 2n, 8704n], [71n, 208n, 2n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r33-cslot-forged-handler", "xfn_r33_325", 0n, true, [0n, "xfn_r33_325"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 24n, 7n], [71n, 208n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-cslot-handler-not-local", "xfn_r33_326", 0n, true, [0n, "xfn_r33_326"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [15n, 0n, "xfn_other"], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h1-setcc-tc-retaddr", "xfn_r48_327", 0n, true, [0n, "xfn_r48_327"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [28n, 2n, 2n], [140n, "e", 2n], [3n, 2n, 0n, 7n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 8n, 5n], [2n, 1n, 7n, 8712n], [3n, 1n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h1-setcc-frame-bits", "xfn_r48_328", 0n, true, [0n, "xfn_r48_328"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 2n, 5n], [28n, 2n, 2n], [140n, "e", 2n], [13n, 5n, 16n], [5n, "e", 10n], [11n, 2n, 16n], [0n, 10n], [13n, 5n, 32n], [5n, "e", 11n], [11n, 2n, 32n], [0n, 11n], [13n, 5n, 64n], [5n, "e", 12n], [11n, 2n, 64n], [0n, 12n], [13n, 5n, 128n], [5n, "e", 13n], [11n, 2n, 128n], [0n, 13n], [3n, 2n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h1-setcc-cslot-reload", "xfn_r48_329", 0n, true, [0n, "xfn_r48_329"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 8n, 5n], [2n, 1n, 2n, 8n], [28n, 1n, 1n], [140n, "e", 1n], [3n, 1n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h1-setcc-tc-spill", "xfn_r48_330", 0n, true, [0n, "xfn_r48_330"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [20n, 7n], [70n, 2n, 0n], [10n, 7n, 0n], [140n, "e", 2n], [3n, 5n, -16n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h1-setcc-movzx-split", "xfn_r48_331", 0n, true, [0n, "xfn_r48_331"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [20n, 7n], [70n, 2n, 0n], [10n, 7n, 0n], [140n, "e", 2n], [0n, 10n], [141n, 2n], [3n, 5n, -16n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h1-bsf-zero-keeps-tc", "xfn_r48_332", 0n, true, [0n, "xfn_r48_332"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [163n, 1n, 1n], [78n, 2n, 1n], [3n, 2n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h1-bsr-zero-keeps-rbp", "xfn_r48_333", 0n, true, [0n, "xfn_r48_333"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 2n, 5n], [163n, 1n, 1n], [139n, 2n, 1n], [3n, 2n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h1-bsr-cmove-self", "xfn_r48_334", 0n, true, [0n, "xfn_r48_334"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [163n, 1n, 1n], [139n, 2n, 1n], [76n, "e", 2n, 2n], [3n, 2n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h1-bsr-cmovne", "xfn_r48_335", 0n, true, [0n, "xfn_r48_335"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [163n, 1n, 1n], [4n, 11n, 1n], [139n, 2n, 1n], [76n, "ne", 2n, 11n], [3n, 2n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h2-gs-catch-stack-chain", "xfn_r48_336", 0n, true, [0n, "xfn_r48_336"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [71n, 8704n, 7n], [71n, 208n, 2n], [70n, 1n, 208n], [2n, 1n, 1n, 0n], [71n, 208n, 1n], [70n, 1n, 208n], [14n, 2n, 1n, 32n], [3n, 2n, 8n, 5n], [2n, 0n, 7n, 40n], [3n, 0n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h2-gs-catch-frame-hijack", "xfn_r48_337", 0n, true, [0n, "xfn_r48_337"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [71n, 8712n, 7n], [71n, 8720n, 7n], [71n, 8728n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h2-gs-below-tc", "xfn_r48_338", 0n, true, [0n, "xfn_r48_338"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [71n, -16n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h2-gsi-above-tc", "xfn_r48_339", 0n, true, [0n, "xfn_r48_339"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [150n, 200000n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h2-gs-overflow-records", "xfn_r48_340", 0n, true, [0n, "xfn_r48_340"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [71n, 66632n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h3-catch-rsp-desync", "xfn_r48_341", 0n, true, [0n, "xfn_r48_341"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [12n, 4n, 64n], [15n, 0n, 12n], [11n, 4n, 64n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [9n, "rt_error"], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [3n, 4n, 16n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h3-catch-rsp-desync-adj", "xfn_r48_342", 0n, true, [0n, "xfn_r48_342"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [12n, 4n, 64n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [9n, "rt_error"], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [3n, 4n, 16n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h3-uninit-record-install", "xfn_r48_343", 0n, true, [0n, "xfn_r48_343"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [71n, 208n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h3-record-no-handler", "xfn_r48_344", 0n, true, [0n, "xfn_r48_344"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [71n, 208n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h3-catch-depth-loop", "xfn_r48_345", 0n, true, [0n, "xfn_r48_345"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [0n, 10n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 11n], [14n, 2n, 1n, 32n], [7n, 12n], [0n, 11n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 12n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 13n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [7n, 10n], [0n, 13n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r48-h3-catch-depth-single", "xfn_r48_346", 0n, true, [0n, "xfn_r48_346"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 14n], [14n, 2n, 1n, 32n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 13n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [9n, "rt_type_err"], [0n, 13n], [9n, "rt_type_err"], [0n, 14n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r48-h3-ctop32-empty-chain", "xfn_r48_347", 0n, true, [0n, "xfn_r48_347"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "ne", 9n], [14n, 2n, 1n, 32n], [3n, 2n, 0n, 1n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h3-handler-rbx-tc", "xfn_r48_348", 1n, true, [0n, "xfn_r48_348"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [18n, 3n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [70n, 3n, 0n], [9n, "rt_type_err"], [0n, 12n], [3n, 3n, 0n, 7n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h3-handler-rbx-rbp", "xfn_r48_349", 1n, true, [0n, "xfn_r48_349"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [18n, 3n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [1n, 3n, 5n], [9n, "rt_type_err"], [0n, 12n], [3n, 3n, 8n, 7n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h3-handler-rbx-root", "xfn_r48_350", 3n, true, [0n, "xfn_r48_350"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [9n, "rt_b_cons"], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [9n, "rt_b_cons"], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h3-handler-ret-dirty", "xfn_r48_351", 3n, true, [0n, "xfn_r48_351"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [9n, "rt_b_cons"], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h4-tcb-mv-count", "xfn_r48_352", 2n, true, [0n, "xfn_r48_352"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [9n, "rt_b_funcall"], [4n, 6n, 7n], [70n, 10n, 0n], [142n, 10n, 216n, 4n], [70n, 10n, 224n], [22n, 10n, 4n], [5n, "ne", 9n], [70n, 11n, 216n], [10n, 11n, 1n], [76n, "le", 2n, 6n], [1n, 3n, 2n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h4-tcb-mv-xchg", "xfn_r48_353", 2n, true, [0n, "xfn_r48_353"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [9n, "rt_b_funcall"], [4n, 6n, 7n], [70n, 10n, 0n], [4n, 9n, 4n], [73n, 10n, 216n, 9n], [70n, 10n, 224n], [22n, 10n, 4n], [5n, "ne", 9n], [70n, 11n, 216n], [10n, 11n, 1n], [76n, "le", 2n, 6n], [1n, 3n, 2n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-load-sb-rbp", "xfn_r48_354", 0n, true, [0n, "xfn_r48_354"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 344n], [3n, 1n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-load-sb-rsp-tcb", "xfn_r48_355", 0n, true, [0n, "xfn_r48_355"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [2n, 1n, 2n, 352n], [3n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-tcb-sb-record", "xfn_r48_356", 0n, true, [0n, "xfn_r48_356"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [3n, 2n, 344n, 7n], [3n, 2n, 352n, 7n], [3n, 2n, 360n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-gs-sb-handler", "xfn_r48_357", 0n, true, [0n, "xfn_r48_357"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [71n, 360n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-load-sb-rbx", "xfn_r48_358", 0n, true, [0n, "xfn_r48_358"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 376n], [3n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-tcb-xmm-sb", "xfn_r48_359", 0n, true, [0n, "xfn_r48_359"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [96n, 2n, 344n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-gs-caps-mask", "xfn_r48_360", 0n, true, [0n, "xfn_r48_360"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [150n, 496n, -1n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-gs-stack-limit", "xfn_r48_361", 0n, true, [0n, "xfn_r48_361"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [150n, 504n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-tcb-sandbox-mode", "xfn_r48_362", 0n, true, [0n, "xfn_r48_362"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [142n, 2n, 320n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-tcb-nursery-start", "xfn_r48_363", 0n, true, [0n, "xfn_r48_363"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [3n, 2n, 16n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-gs-actor-hook", "xfn_r48_364", 0n, true, [0n, "xfn_r48_364"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [71n, 63392n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-gs-past-mv-roots", "xfn_r48_365", 0n, true, [0n, "xfn_r48_365"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [71n, 264n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-gs-ffi-hp", "xfn_r48_366", 0n, true, [0n, "xfn_r48_366"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [71n, 70016n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-tcb-ffi-hp", "xfn_r48_367", 0n, true, [0n, "xfn_r48_367"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [3n, 2n, 70016n, 12n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-load-overflow-prev", "xfn_r48_368", 0n, true, [0n, "xfn_r48_368"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 66624n], [3n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-load-overflow-rbp", "xfn_r48_369", 0n, true, [0n, "xfn_r48_369"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 66632n], [3n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-load-past-tc", "xfn_r48_370", 0n, true, [0n, "xfn_r48_370"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 140000n], [3n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-gs-argc-too-big", "xfn_r48_371", 0n, true, [0n, "xfn_r48_371"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [150n, 200n, 1025n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-gs-argc-register", "xfn_r48_372", 0n, true, [0n, "xfn_r48_372"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 7n, 100000n], [71n, 200n, 7n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-tcb-argc-register", "xfn_r48_373", 0n, true, [0n, "xfn_r48_373"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [4n, 7n, 100000n], [3n, 2n, 200n, 7n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r48-h5-tcb-argc-negative", "xfn_r48_374", 0n, true, [0n, "xfn_r48_374"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [142n, 2n, 200n, -1n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r34-h1-arena-stack-rbp", "xfn_r34_375", 0n, true, [0n, "xfn_r34_375"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_arena_enter"], [70n, 1n, 63448n], [3n, 1n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r34-h1-arena-stack-rbp-tcb", "xfn_r34_376", 0n, true, [0n, "xfn_r34_376"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_arena_enter"], [70n, 2n, 0n], [2n, 1n, 2n, 63448n], [3n, 1n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r34-h1-arena-stack-ctop", "xfn_r34_377", 0n, true, [0n, "xfn_r34_377"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_arena_enter"], [70n, 1n, 63440n], [35n, 1n, 1n], [3n, 1n, 8n, 7n], [3n, 1n, 24n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r34-h1-arena-stack-xmm", "xfn_r34_378", 0n, true, [0n, "xfn_r34_378"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_arena_enter"], [70n, 2n, 0n], [95n, 0n, 2n, 63448n], [80n, 1n, 0n], [3n, 1n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r34-h1-acr-saved-try", "xfn_r34_379", 0n, true, [0n, "xfn_r34_379"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 122920n], [3n, 1n, 16n, 7n], [2n, 2n, 1n, 0n], [3n, 2n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r34-h1-acr-saved-try-xmm", "xfn_r34_380", 0n, true, [0n, "xfn_r34_380"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [95n, 0n, 2n, 122920n], [80n, 1n, 0n], [3n, 1n, 16n, 7n], [2n, 2n, 1n, 0n], [3n, 2n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r34-h1-acr-stack-base", "xfn_r34_381", 0n, true, [0n, "xfn_r34_381"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 122952n], [3n, 1n, 4096n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r34-h1-acr-tc-freelist", "xfn_r34_382", 0n, true, [0n, "xfn_r34_382"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 122944n], [3n, 1n, 208n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r34-h1-acr-dirty-io-job", "xfn_r34_383", 0n, true, [0n, "xfn_r34_383"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 122984n], [3n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r34-h1-jit-root-range", "xfn_r34_384", 0n, true, [0n, "xfn_r34_384"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 280n], [3n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r34-h1-ffi-host-gs", "xfn_r34_385", 0n, true, [0n, "xfn_r34_385"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 70032n], [3n, 1n, 208n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r34-h1-acr-actor-two-hop", "xfn_r34_386", 0n, true, [0n, "xfn_r34_386"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 122888n], [2n, 2n, 1n, 32n], [3n, 2n, 208n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r34-h1-unaligned-past-clean", "xfn_r34_387", 0n, true, [0n, "xfn_r34_387"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 332n], [3n, 1n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNegSegs("air-mir-neg-r34-h2-tail-rbp", "xfn_r34_388", 0n, true, [[0n, "xfn_r34_388"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[1n, 7n, 5n], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"]], xavAmirCatchRetTailSeq(2n), [[0n, 12n], [3n, 0n, 8n, 7n], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r34-h2-tail-tcb", "xfn_r34_389", 0n, true, [[0n, "xfn_r34_389"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[70n, 7n, 0n], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"]], xavAmirCatchRetTailSeq(2n), [[0n, 12n], [3n, 0n, 0n, 7n], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r34-h2-tail-raw", "xfn_r34_390", 4n, true, [
+      [0n, "xfn_r34_390"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 4n],
+      [12n, 4n, 32n],
+      [142n, 5n, -16n, 7n],
+      [142n, 5n, -24n, 7n],
+      [142n, 5n, -32n, 7n],
+      [142n, 5n, -40n, 7n]
+    ], xavAmirCatchEnterSeq(12n, 9n, 11n), [[4n, 7n, 1094795585n], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"]], xavAmirCatchRetTailSeq(2n), [[0n, 12n], [3n, 5n, -40n, 0n], [9n, "rt_b_cons"], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r34-h2-tail-mv-raw", "xfn_r34_391", 4n, true, [
+      [0n, "xfn_r34_391"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 4n],
+      [12n, 4n, 32n],
+      [142n, 5n, -16n, 7n],
+      [142n, 5n, -24n, 7n],
+      [142n, 5n, -32n, 7n],
+      [142n, 5n, -40n, 7n]
+    ], xavAmirCatchEnterSeq(12n, 9n, 11n), [[4n, 7n, 7n], [4n, 2n, 1094795585n], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"]], xavAmirCatchRetTailSeq(4n), [
+      [0n, 12n],
+      [4n, 6n, 7n],
+      [70n, 10n, 224n],
+      [22n, 10n, 4n],
+      [5n, "ne", 13n],
+      [70n, 11n, 216n],
+      [10n, 11n, 1n],
+      [76n, "le", 2n, 6n],
+      [3n, 5n, -40n, 2n],
+      [9n, "rt_b_cons"],
+      [9n, "rt_type_err"],
+      [0n, 13n],
+      [9n, "rt_type_err"]
+    ]),
+    xavAmirNegSegs("air-mir-neg-r34-h2-unwind-rbp", "xfn_r34_392", 0n, true, [[0n, "xfn_r34_392"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[1n, 7n, 5n], [9n, "rt_unwind_return"], [0n, 12n], [3n, 0n, 8n, 7n], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r34-h2-unwind-tcb", "xfn_r34_393", 0n, true, [[0n, "xfn_r34_393"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[70n, 7n, 0n], [9n, "rt_unwind_return"], [0n, 12n], [3n, 0n, 0n, 7n], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r34-h2-unwind-raw", "xfn_r34_394", 4n, true, [
+      [0n, "xfn_r34_394"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 4n],
+      [12n, 4n, 32n],
+      [142n, 5n, -16n, 7n],
+      [142n, 5n, -24n, 7n],
+      [142n, 5n, -32n, 7n],
+      [142n, 5n, -40n, 7n]
+    ], xavAmirCatchEnterSeq(12n, 9n, 11n), [
+      [4n, 7n, 1094795585n],
+      [9n, "rt_unwind_return"],
+      [0n, 12n],
+      [3n, 5n, -40n, 0n],
+      [9n, "rt_b_cons"],
+      [9n, "rt_type_err"]
+    ]),
+    xavAmirNegSegs("air-mir-neg-r34-h2-unwind-jmp", "xfn_r34_395", 0n, true, [[0n, "xfn_r34_395"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[1n, 7n, 5n], [7n, "rt_unwind_return"], [0n, 12n], [3n, 0n, 8n, 7n], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r34-h2-unwind-jcc", "xfn_r34_396", 0n, true, [[0n, "xfn_r34_396"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [
+      [4n, 7n, 1094795585n],
+      [10n, 1n, 0n],
+      [5n, "e", "rt_unwind_return"],
+      [9n, "rt_type_err"],
+      [0n, 12n],
+      [9n, "rt_type_err"]
+    ]),
+    xavAmirNegSegs("air-mir-neg-r34-h2-arena-block-rdx", "xfn_r34_397", 1n, true, [
+      [0n, "xfn_r34_397"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 1n],
+      [4n, 7n, 7n],
+      [70n, 2n, 0n],
+      [70n, 9n, 208n],
+      [10n, 9n, 0n],
+      [5n, "e", "rt_unwind_return"],
+      [70n, 0n, 65496n],
+      [10n, 0n, 0n],
+      [0n, 19n]
+    ], xavAmirCatchArenaSeq(), [[0n, 20n]], xavAmirCatchRetTailSeq(2n)),
+    xavAmirNeg("air-mir-neg-r34-h2-mv-root-raw", "xfn_r34_398", 0n, true, [0n, "xfn_r34_398"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 7n, 1094795585n], [71n, 232n, 7n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r34-h2-mv-root-xmm", "xfn_r34_399", 0n, true, [0n, "xfn_r34_399"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [96n, 2n, 240n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNegSegs("air-mir-neg-r34-h2-handler-r9", "xfn_r34_400", 0n, true, [[0n, "xfn_r34_400"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[4n, 7n, 7n], [9n, "rt_unwind_return"], [0n, 12n], [3n, 9n, -8496n, 7n], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r34-h2-handler-r10", "xfn_r34_401", 0n, true, [[0n, "xfn_r34_401"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[4n, 7n, 7n], [9n, "rt_unwind_return"], [0n, 12n], [3n, 10n, 8n, 7n], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r34-h2-handler-rcx", "xfn_r34_402", 0n, true, [[0n, "xfn_r34_402"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [
+      [1n, 1n, 5n],
+      [4n, 7n, 7n],
+      [9n, "rt_unwind_return"],
+      [0n, 12n],
+      [3n, 1n, 8n, 7n],
+      [9n, "rt_type_err"]
+    ]),
+    xavAmirNegSegs("air-mir-neg-r34-h2-arena-block-r10", "xfn_r34_403", 1n, true, [
+      [0n, "xfn_r34_403"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 1n],
+      [4n, 7n, 7n],
+      [4n, 2n, 7n],
+      [70n, 9n, 208n],
+      [10n, 9n, 0n],
+      [5n, "e", "rt_unwind_return"],
+      [70n, 0n, 65496n],
+      [10n, 0n, 0n],
+      [0n, 19n]
+    ], xavAmirCatchArenaSeq(), [[0n, 20n], [3n, 10n, 56n, 7n], [0n, 21n]], xavAmirCatchRetTailSeq(2n)),
+    xavAmirNegSegs("air-mir-neg-r34-h3-stale-nfx-slot", "xfn_r34_404", 4n, true, [
+      [0n, "xfn_r34_404"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 4n],
+      [12n, 4n, 48n],
+      [142n, 5n, -16n, 7n],
+      [142n, 5n, -24n, 7n],
+      [142n, 5n, -32n, 7n],
+      [142n, 5n, -40n, 7n],
+      [142n, 5n, -48n, 7n]
+    ], xavAmirCatchEnterSeq(12n, 9n, 11n), [
+      [4n, 1n, 1094795585n],
+      [3n, 5n, -48n, 1n],
+      [9n, "rt_b_error"],
+      [0n, 12n],
+      [2n, 0n, 5n, -48n],
+      [3n, 5n, -40n, 0n],
+      [9n, "rt_b_cons"],
+      [9n, "rt_type_err"]
+    ]),
+    xavAmirNegSegs("air-mir-neg-r34-h3-stale-float-slot", "xfn_r34_405", 4n, true, [
+      [0n, "xfn_r34_405"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 4n],
+      [12n, 4n, 48n],
+      [142n, 5n, -16n, 7n],
+      [142n, 5n, -24n, 7n],
+      [142n, 5n, -32n, 7n],
+      [142n, 5n, -40n, 7n],
+      [142n, 5n, -48n, 7n]
+    ], xavAmirCatchEnterSeq(12n, 9n, 11n), [
+      [96n, 5n, -48n, 0n],
+      [4n, 7n, 7n],
+      [9n, "rt_unwind_return"],
+      [0n, 12n],
+      [2n, 0n, 5n, -48n],
+      [3n, 5n, -40n, 0n],
+      [9n, "rt_b_cons"],
+      [9n, "rt_type_err"]
+    ]),
+    xavAmirNegSegs("air-mir-neg-r34-h3-add-rsp-throw", "xfn_r34_406", 4n, true, [
+      [0n, "xfn_r34_406"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 4n],
+      [12n, 4n, 32n],
+      [142n, 5n, -16n, 7n],
+      [142n, 5n, -24n, 7n],
+      [142n, 5n, -32n, 7n],
+      [142n, 5n, -40n, 7n],
+      [12n, 4n, 64n],
+      [142n, 5n, -56n, 7n],
+      [142n, 5n, -64n, 7n]
+    ], xavAmirCatchEnterSeq(12n, 9n, 11n), [
+      [11n, 4n, 56n],
+      [4n, 7n, 7n],
+      [9n, "rt_unwind_return"],
+      [0n, 12n],
+      [2n, 0n, 5n, -64n],
+      [3n, 0n, 8n, 7n],
+      [9n, "rt_type_err"]
+    ]),
+    xavAmirNegSegs("air-mir-neg-r34-h3-running-count-desync", "xfn_r34_407", 6n, true, [
+      [0n, "xfn_r34_407"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 0n],
+      [12n, 4n, 48n],
+      [142n, 5n, -16n, 7n],
+      [142n, 5n, -24n, 7n],
+      [142n, 5n, -32n, 7n],
+      [142n, 5n, -40n, 7n],
+      [142n, 5n, -48n, 7n],
+      [142n, 5n, -56n, 7n],
+      [142n, 5n, -8n, 6n]
+    ], xavAmirCatchEnterSeq(12n, 9n, 11n), [
+      [142n, 5n, -8n, 4n],
+      [4n, 1n, 1094795585n],
+      [3n, 5n, -48n, 1n],
+      [4n, 7n, 7n],
+      [9n, "rt_unwind_return"],
+      [0n, 12n],
+      [2n, 0n, 5n, -48n],
+      [3n, 5n, -16n, 0n],
+      [9n, "rt_b_cons"],
+      [9n, "rt_type_err"]
+    ]),
+    xavAmirNegSegs("air-mir-neg-r34-h3-running-count-uaf", "xfn_r34_408", 6n, true, [
+      [0n, "xfn_r34_408"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 0n],
+      [12n, 4n, 48n],
+      [142n, 5n, -16n, 7n],
+      [142n, 5n, -24n, 7n],
+      [142n, 5n, -32n, 7n],
+      [142n, 5n, -40n, 7n],
+      [142n, 5n, -48n, 7n],
+      [142n, 5n, -56n, 7n],
+      [142n, 5n, -8n, 6n]
+    ], xavAmirCatchEnterSeq(12n, 9n, 11n), [
+      [142n, 5n, -8n, 4n],
+      [9n, "rt_b_error"],
+      [0n, 12n],
+      [9n, "rt_b_cons"],
+      [3n, 5n, -48n, 0n],
+      [9n, "rt_b_cons"],
+      [2n, 7n, 5n, -48n],
+      [9n, "rt_b_car"],
+      [9n, "rt_type_err"]
+    ]),
+    xavAmirNegSegs("air-mir-neg-r34-h3-ret-record-installed", "xfn_r34_409", 0n, true, [[0n, "xfn_r34_409"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [9n, "rt_type_err"]]),
+    cons(
+      "air-mir-neg-r34-h3-tail-record-installed",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_r34_410",
+            0n,
+            80n,
+            true,
+            xavAmirCatSegs([
+              [[0n, "xfn_r34_410"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]],
+              xavAmirCatchEnterSeq(12n, 9n, 11n),
+              [[1n, 4n, 5n], [19n, 5n], [7n, "xfn_r34_410b"], [0n, 12n], [9n, "rt_type_err"]]
+            ], null)
+          ],
+          ["xfn_r34_410b", 0n, 80n, true, [[0n, "xfn_r34_410b"], [21n]]]
+        ]
+      ]
+    ),
+    xavAmirNeg("air-mir-neg-r34-h3-pop-below-entry", "xfn_r34_411", 0n, true, [0n, "xfn_r34_411"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r34-h3-chain-cleared", "xfn_r34_412", 0n, true, [0n, "xfn_r34_412"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [150n, 208n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNegSegs("air-mir-neg-r34-h3-nesting-mismatch", "xfn_r34_413", 0n, true, [
+      [0n, "xfn_r34_413"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 0n],
+      [4n, 7n, 7n],
+      [10n, 7n, 7n],
+      [5n, "e", 20n]
+    ], xavAmirCatchEnterSeq(12n, 9n, 11n), [[0n, 20n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r34-h3-trap-throw-raw-root", "xfn_r34_414", 1n, true, [[0n, "xfn_r34_414"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[4n, 1n, 1094795585n], [3n, 5n, -16n, 1n], [5n, "o", "rt_fx_ovf"]], xavAmirCatchExitSeq(), [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [9n, "rt_b_cons"], [9n, "rt_type_err"]]),
+    xavAmirNeg("air-mir-neg-r34-h4-ctop32-null-record", "xfn_r34_415", 0n, true, [0n, "xfn_r34_415"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [14n, 2n, 1n, 32n], [70n, 8n, 0n], [11n, 8n, 63392n], [22n, 2n, 8n], [5n, "ae", "rt_type_err"], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [9n, "rt_type_err"], [0n, 12n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r34-h4-ctop32-add-null-record", "xfn_r34_416", 0n, true, [0n, "xfn_r34_416"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [70n, 2n, 208n], [11n, 2n, 32n], [70n, 8n, 0n], [11n, 8n, 63392n], [22n, 2n, 8n], [5n, "ae", "rt_type_err"], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [9n, "rt_type_err"], [0n, 12n], [9n, "rt_type_err"]),
+    cons(
+      "air-mir-neg-r34-h3-call-throw-r8-rbp",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_r34_417",
+            0n,
+            80n,
+            true,
+            xavAmirCatSegs([
+              [[0n, "xfn_r34_417"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 8n, 5n]],
+              xavAmirCatchEnterSeq(12n, 9n, 11n),
+              [[9n, "xfn_r34_417b"]],
+              xavAmirCatchExitSeq(),
+              [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [3n, 8n, 8n, 7n], [9n, "rt_type_err"]]
+            ], null)
+          ],
+          [
+            "xfn_r34_417b",
+            0n,
+            80n,
+            true,
+            [[0n, "xfn_r34_417b"], [150n, 224n, 0n], [4n, 7n, 7n], [7n, "rt_unwind_return"]]
+          ]
+        ]
+      ]
+    ),
+    xavAmirNeg("air-mir-neg-r34-h3-uninstalled-handler-checked", "xfn_r34_418", 0n, true, [0n, "xfn_r34_418"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 0n, 12n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [3n, 5n, 8n, 7n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r34-extra-arg-raw", "xfn_r34_419", 0n, true, [0n, "xfn_r34_419"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [150n, 200n, 1n], [4n, 7n, 1094795585n], [71n, 512n, 7n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r34-extra-arg-tcb-raw", "xfn_r34_420", 0n, true, [0n, "xfn_r34_420"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [150n, 200n, 1n], [70n, 2n, 0n], [4n, 7n, 1094795585n], [3n, 2n, 512n, 7n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r34-extra-arg-xmm", "xfn_r34_421", 0n, true, [0n, "xfn_r34_421"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [150n, 200n, 1n], [70n, 2n, 0n], [96n, 2n, 512n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNegSegs("air-mir-neg-r35-h1-pop-rbp-retaddr", "xfn_r35_422", 0n, true, [[0n, "xfn_r35_422"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[4n, 7n, 7n], [4n, 2n, 7n], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"]], xavAmirCatchExitSeq(), [[1n, 8n, 5n], [4n, 6n, 7n], [0n, 20n]], xavAmirCatchRetTailSeq(2n), [[0n, 12n], [3n, 8n, 8n, 6n], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r35-h1-pop-tcb-overwrite", "xfn_r35_423", 0n, true, [[0n, "xfn_r35_423"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[4n, 7n, 7n], [4n, 2n, 7n], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"]], xavAmirCatchExitSeq(), [[70n, 8n, 0n], [4n, 6n, 7n], [0n, 20n]], xavAmirCatchRetTailSeq(2n), [[0n, 12n], [3n, 8n, 0n, 6n], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r35-h1-pop-stale-rslots", "xfn_r35_424", 4n, true, [
+      [0n, "xfn_r35_424"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 4n],
+      [12n, 4n, 48n],
+      [142n, 5n, -16n, 7n],
+      [142n, 5n, -24n, 7n],
+      [142n, 5n, -32n, 7n],
+      [142n, 5n, -40n, 7n],
+      [142n, 5n, -48n, 7n]
+    ], xavAmirCatchEnterSeq(12n, 9n, 11n), [[4n, 7n, 7n], [4n, 2n, 7n], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"]], xavAmirCatchExitSeq(), [[4n, 1n, 1094795585n], [3n, 5n, -48n, 1n], [0n, 20n]], xavAmirCatchRetTailSeq(2n), [[0n, 12n], [2n, 0n, 5n, -48n], [3n, 5n, -40n, 0n], [9n, "rt_b_cons"], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r35-h1-pop-rc-nslots", "xfn_r35_425", 6n, true, [
+      [0n, "xfn_r35_425"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 0n],
+      [12n, 4n, 48n],
+      [142n, 5n, -16n, 7n],
+      [142n, 5n, -24n, 7n],
+      [142n, 5n, -32n, 7n],
+      [142n, 5n, -40n, 7n],
+      [142n, 5n, -48n, 7n],
+      [142n, 5n, -56n, 7n],
+      [142n, 5n, -8n, 6n]
+    ], xavAmirCatchEnterSeq(12n, 9n, 11n), [[4n, 7n, 7n], [4n, 2n, 7n], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"]], xavAmirCatchExitSeq(), [[142n, 5n, -8n, 4n], [4n, 1n, 1094795585n], [3n, 5n, -48n, 1n], [0n, 20n]], xavAmirCatchRetTailSeq(2n), [[0n, 12n], [2n, 0n, 5n, -48n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r35-h1-nested-wrong-handler", "xfn_r35_426", 0n, true, [[0n, "xfn_r35_426"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[4n, 7n, 7n], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"]], xavAmirCatchEnterSeq(13n, 14n, 15n), [[4n, 2n, 7n], [1n, 8n, 5n], [4n, 6n, 7n], [0n, 20n]], xavAmirCatchRetTailSeq(2n), [[0n, 13n], [4n, 8n, 7n], [9n, "rt_type_err"], [0n, 12n], [3n, 8n, 8n, 6n], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r35-h1-pop-add-rsp", "xfn_r35_427", 4n, true, [
+      [0n, "xfn_r35_427"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 4n],
+      [12n, 4n, 32n],
+      [142n, 5n, -16n, 7n],
+      [142n, 5n, -24n, 7n],
+      [142n, 5n, -32n, 7n],
+      [142n, 5n, -40n, 7n],
+      [12n, 4n, 64n],
+      [142n, 5n, -56n, 7n],
+      [142n, 5n, -64n, 7n]
+    ], xavAmirCatchEnterSeq(12n, 9n, 11n), [[4n, 7n, 7n], [4n, 2n, 7n], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"]], xavAmirCatchExitSeq(), [[11n, 4n, 56n], [0n, 20n]], xavAmirCatchRetTailSeq(2n), [[0n, 12n], [2n, 0n, 5n, -64n], [3n, 0n, 8n, 7n], [9n, "rt_type_err"]]),
+    xavAmirNeg("air-mir-neg-r35-h2-tcb-328-raw", "xfn_r35_428", 1n, true, [0n, "xfn_r35_428"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [4n, 1n, 1094795585n], [71n, 328n, 1n], [70n, 2n, 0n], [2n, 0n, 2n, 328n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r35-h2-tcb-320-plus-8-raw", "xfn_r35_429", 1n, true, [0n, "xfn_r35_429"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [4n, 1n, 1094795585n], [71n, 328n, 1n], [70n, 2n, 0n], [14n, 2n, 2n, 320n], [2n, 0n, 2n, 8n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r35-h2-tcb-216-raw", "xfn_r35_430", 1n, true, [0n, "xfn_r35_430"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [4n, 1n, 1094795585n], [71n, 216n, 1n], [70n, 2n, 0n], [2n, 0n, 2n, 216n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r35-h2-tcb-233-unaligned", "xfn_r35_431", 1n, true, [0n, "xfn_r35_431"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [70n, 2n, 0n], [2n, 0n, 2n, 233n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r35-h2-tcb-513-unaligned", "xfn_r35_432", 1n, true, [0n, "xfn_r35_432"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [70n, 2n, 0n], [2n, 0n, 2n, 513n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r35-h2-tcb-16-nursery", "xfn_r35_433", 1n, true, [0n, "xfn_r35_433"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [70n, 2n, 0n], [2n, 0n, 2n, 16n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r35-h2-tcb-70016-ffi-hp", "xfn_r35_434", 1n, true, [0n, "xfn_r35_434"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [70n, 2n, 0n], [2n, 0n, 2n, 70016n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r35-h2-tcb-328-xchg", "xfn_r35_435", 1n, true, [0n, "xfn_r35_435"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [4n, 1n, 1094795585n], [71n, 328n, 1n], [70n, 2n, 0n], [4n, 0n, 7n], [73n, 2n, 328n, 0n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r35-h2-tcb-328-cmpxchg", "xfn_r35_436", 1n, true, [0n, "xfn_r35_436"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [4n, 1n, 1094795585n], [71n, 328n, 1n], [70n, 2n, 0n], [4n, 0n, 7n], [4n, 1n, 7n], [74n, 2n, 328n, 1n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r35-h2-tcb-328-untag", "xfn_r35_437", 1n, true, [0n, "xfn_r35_437"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [4n, 1n, 1094795585n], [71n, 328n, 1n], [70n, 2n, 0n], [2n, 0n, 2n, 328n], [14n, 0n, 0n, -1n], [2n, 0n, 0n, 0n], [35n, 0n, 8n], [12n, 0n, 8n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r35-h2-ctop24-handler-r1", "xfn_r35_438", 1n, true, [0n, "xfn_r35_438"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [70n, 1n, 208n], [2n, 0n, 1n, 24n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r35-h2-tcb-328-xadd", "xfn_r35_439", 1n, true, [0n, "xfn_r35_439"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [4n, 1n, 1094795585n], [71n, 328n, 1n], [70n, 2n, 0n], [4n, 0n, 0n], [72n, 2n, 328n, 0n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r35-h2-sib-fp-idx-r1", "xfn_r35_440", 1n, true, [0n, "xfn_r35_440"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [4n, 1n, 0n], [1n, 2n, 5n], [44n, 0n, 1n, 2n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNegSegs("air-mir-neg-r35-h3-callr-unwind-rbp", "xfn_r35_441", 0n, true, [[0n, "xfn_r35_441"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[4n, 6n, 7n], [1n, 7n, 5n], [15n, 11n, "rt_unwind_return"], [59n, 11n]], xavAmirCatchExitSeq(), [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r35-h3-callr-unwind-tcb", "xfn_r35_442", 0n, true, [[0n, "xfn_r35_442"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[4n, 6n, 7n], [70n, 7n, 0n], [15n, 11n, "rt_unwind_return"], [59n, 11n]], xavAmirCatchExitSeq(), [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [3n, 0n, 0n, 6n], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r35-h3-callr-unwind-raw", "xfn_r35_443", 4n, true, [
+      [0n, "xfn_r35_443"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 4n],
+      [12n, 4n, 32n],
+      [142n, 5n, -16n, 7n],
+      [142n, 5n, -24n, 7n],
+      [142n, 5n, -32n, 7n],
+      [142n, 5n, -40n, 7n]
+    ], xavAmirCatchEnterSeq(12n, 9n, 11n), [[4n, 7n, 1094795585n], [15n, 11n, "rt_unwind_return"], [59n, 11n]], xavAmirCatchExitSeq(), [
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n],
+      [0n, 12n],
+      [3n, 5n, -40n, 0n],
+      [9n, "rt_b_cons"],
+      [9n, "rt_type_err"]
+    ]),
+    cons(
+      "air-mir-neg-r35-h3-jmpr-unwind-rbp",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_r35_444",
+            0n,
+            80n,
+            true,
+            xavAmirCatSegs([
+              [[0n, "xfn_r35_444"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]],
+              xavAmirCatchEnterSeq(12n, 9n, 11n),
+              [[1n, 7n, 5n], [9n, "xfn_r35_444b"]],
+              xavAmirCatchExitSeq(),
+              [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]]
+            ], null)
+          ],
+          ["xfn_r35_444b", 0n, 80n, true, [[0n, "xfn_r35_444b"], [15n, 11n, "rt_unwind_return"], [60n, 11n]]]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-r35-h3-jmpr-unwind-raw",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_r35_445",
+            4n,
+            80n,
+            true,
+            xavAmirCatSegs([
+              [
+                [0n, "xfn_r35_445"],
+                [18n, 5n],
+                [1n, 5n, 4n],
+                [20n, 4n],
+                [12n, 4n, 32n],
+                [142n, 5n, -16n, 7n],
+                [142n, 5n, -24n, 7n],
+                [142n, 5n, -32n, 7n],
+                [142n, 5n, -40n, 7n]
+              ],
+              xavAmirCatchEnterSeq(12n, 9n, 11n),
+              [[9n, "xfn_r35_445b"]],
+              xavAmirCatchExitSeq(),
+              [
+                [1n, 4n, 5n],
+                [19n, 5n],
+                [21n],
+                [0n, 12n],
+                [3n, 5n, -40n, 0n],
+                [9n, "rt_b_cons"],
+                [9n, "rt_type_err"]
+              ]
+            ], null)
+          ],
+          [
+            "xfn_r35_445b",
+            0n,
+            80n,
+            true,
+            [[0n, "xfn_r35_445b"], [4n, 7n, 1094795585n], [15n, 11n, "rt_unwind_return"], [60n, 11n]]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-r35-h3-2fn-callr-unwind-raw",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_r35_446",
+            4n,
+            80n,
+            true,
+            xavAmirCatSegs([
+              [
+                [0n, "xfn_r35_446"],
+                [18n, 5n],
+                [1n, 5n, 4n],
+                [20n, 4n],
+                [12n, 4n, 32n],
+                [142n, 5n, -16n, 7n],
+                [142n, 5n, -24n, 7n],
+                [142n, 5n, -32n, 7n],
+                [142n, 5n, -40n, 7n]
+              ],
+              xavAmirCatchEnterSeq(12n, 9n, 11n),
+              [[9n, "xfn_r35_446b"]],
+              xavAmirCatchExitSeq(),
+              [
+                [1n, 4n, 5n],
+                [19n, 5n],
+                [21n],
+                [0n, 12n],
+                [3n, 5n, -40n, 0n],
+                [9n, "rt_b_cons"],
+                [9n, "rt_type_err"]
+              ]
+            ], null)
+          ],
+          [
+            "xfn_r35_446b",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r35_446b"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [4n, 7n, 1094795585n],
+              [15n, 11n, "rt_unwind_return"],
+              [59n, 11n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ]
+    ),
+    xavAmirNegSegs("air-mir-neg-r35-h3-lrip-dot-ur-noar", "xfn_r35_447", 0n, true, [[0n, "xfn_r35_447"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[4n, 6n, 7n], [1n, 7n, 5n], [15n, 11n, ".Lm4b_ur_noar"], [59n, 11n]], xavAmirCatchExitSeq(), [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]]),
+    xavAmirNeg("air-mir-neg-r35-h3-call-sb-longjmp", "xfn_r35_448", 0n, true, [0n, "xfn_r35_448"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 7n, 5n], [9n, "rt_sb_longjmp"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r35-h3-call-catch-barrier", "xfn_r35_449", 0n, true, [0n, "xfn_r35_449"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_catch_barrier"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r35-h3-local-lbl-callr", "xfn_r35_450", 0n, true, [0n, "xfn_r35_450"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, 12n], [1n, 0n, 5n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r35-h3-local-lbl-jmpr", "xfn_r35_451", 0n, true, [0n, "xfn_r35_451"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, 12n], [1n, 0n, 5n], [1n, 4n, 5n], [19n, 5n], [60n, 11n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNegSegs("air-mir-neg-r35-h3-ctop24-reload-callr", "xfn_r35_452", 0n, true, [[0n, "xfn_r35_452"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[70n, 9n, 208n], [2n, 11n, 9n, 24n], [1n, 0n, 5n], [59n, 11n]], xavAmirCatchExitSeq(), [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r35-h4-arena-push-rcx-rbp", "xfn_r35_453", 0n, true, [
+      [0n, "xfn_r35_453"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 0n],
+      [4n, 7n, 7n],
+      [4n, 2n, 7n],
+      [1n, 1n, 5n],
+      [4n, 8n, 7n],
+      [70n, 9n, 208n],
+      [10n, 9n, 0n],
+      [5n, "e", "rt_unwind_return"],
+      [0n, 19n]
+    ], xavAmirCatchArenaSeq(), [[0n, 20n], [12n, 4n, 64n], [2n, 0n, 5n, -32n], [3n, 0n, 8n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]]),
+    xavAmirNegSegs("air-mir-neg-r35-h4-arena-push-r9-ctop", "xfn_r35_454", 0n, true, [
+      [0n, "xfn_r35_454"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 0n],
+      [4n, 7n, 7n],
+      [4n, 2n, 7n],
+      [4n, 1n, 7n],
+      [4n, 8n, 7n],
+      [70n, 9n, 208n],
+      [10n, 9n, 0n],
+      [5n, "e", "rt_unwind_return"],
+      [0n, 19n]
+    ], xavAmirCatchArenaSeq(), [[0n, 20n], [12n, 4n, 64n], [2n, 0n, 5n, -48n], [3n, 0n, 24n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]]),
+    xavAmirNegSegs("air-mir-neg-r35-h4-arena-push-r10-rsp", "xfn_r35_455", 0n, true, [
+      [0n, "xfn_r35_455"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 0n],
+      [4n, 7n, 7n],
+      [4n, 2n, 7n],
+      [4n, 1n, 7n],
+      [4n, 8n, 7n],
+      [70n, 9n, 208n],
+      [10n, 9n, 0n],
+      [5n, "e", "rt_unwind_return"],
+      [0n, 19n]
+    ], xavAmirCatchArenaSeq(), [[0n, 20n], [12n, 4n, 64n], [2n, 0n, 5n, -64n], [3n, 0n, 64n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]]),
+    xavAmirNegSegs("air-mir-neg-r35-h5-rc-catch-hi-above-rsp", "xfn_r35_456", 6n, true, [
+      [0n, "xfn_r35_456"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 0n],
+      [12n, 4n, 32n],
+      [142n, 5n, -16n, 7n],
+      [142n, 5n, -24n, 7n],
+      [142n, 5n, -32n, 7n],
+      [142n, 5n, -40n, 7n],
+      [142n, 5n, -8n, 4n]
+    ], xavAmirCatchEnterSeq(12n, 9n, 11n), [
+      [12n, 4n, 32n],
+      [142n, 5n, -48n, 7n],
+      [142n, 5n, -56n, 7n],
+      [142n, 5n, -8n, 6n],
+      [4n, 7n, 7n],
+      [9n, "rt_unwind_return"],
+      [0n, 12n],
+      [9n, "rt_b_cons"],
+      [9n, "rt_type_err"]
+    ]),
+    xavAmirNeg("air-mir-neg-r35-h5-rc-add-rsp-hi-above-rsp", "xfn_r35_457", 6n, true, [0n, "xfn_r35_457"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [12n, 4n, 32n], [142n, 5n, -16n, 7n], [142n, 5n, -24n, 7n], [142n, 5n, -32n, 7n], [142n, 5n, -40n, 7n], [142n, 5n, -8n, 4n], [10n, 7n, 7n], [5n, "e", 20n], [12n, 4n, 32n], [142n, 5n, -48n, 7n], [142n, 5n, -56n, 7n], [142n, 5n, -8n, 6n], [11n, 4n, 32n], [0n, 20n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r35-h5-rc-pop-hi-above-rsp", "xfn_r35_458", 6n, true, [0n, "xfn_r35_458"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [12n, 4n, 32n], [142n, 5n, -16n, 7n], [142n, 5n, -24n, 7n], [142n, 5n, -32n, 7n], [142n, 5n, -40n, 7n], [142n, 5n, -8n, 4n], [10n, 7n, 7n], [5n, "e", 20n], [12n, 4n, 32n], [142n, 5n, -48n, 7n], [142n, 5n, -56n, 7n], [142n, 5n, -8n, 6n], [19n, 0n], [19n, 0n], [19n, 0n], [19n, 0n], [0n, 20n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r35-cempty-nonzero-fixconst", "xfn_r35_459", 0n, true, [0n, "xfn_r35_459"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 64n], [5n, "e", 9n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 0n, 1n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r28-h1-handler-recurse-retaddr", "xfn_r28_460", 0n, true, [0n, "xfn_r28_460"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [4n, 7n, 7n], [9n, "rt_b_cons"], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [1n, 0n, 5n], [59n, 11n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h1-handler-recurse-after-call", "xfn_r28_461", 1n, true, [0n, "xfn_r28_461"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [4n, 7n, 7n], [9n, "rt_b_cons"], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [4n, 0n, 1094795585n], [59n, 11n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h1-handler-r11-callr", "xfn_r28_462", 0n, true, [0n, "xfn_r28_462"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [4n, 7n, 7n], [9n, "rt_b_cons"], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [1n, 0n, 5n], [59n, 11n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h1-handler-r11-copy-callr", "xfn_r28_463", 0n, true, [0n, "xfn_r28_463"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [4n, 7n, 7n], [9n, "rt_b_cons"], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [1n, 10n, 11n], [1n, 0n, 5n], [59n, 10n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h2-xmm-handler-retaddr", "xfn_r28_464", 0n, true, [0n, "xfn_r28_464"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [70n, 1n, 208n], [95n, 15n, 1n, 24n], [80n, 11n, 15n], [1n, 0n, 5n], [59n, 11n], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h2-xmm-handler-r1", "xfn_r28_465", 1n, true, [0n, "xfn_r28_465"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [70n, 1n, 208n], [95n, 15n, 1n, 24n], [80n, 11n, 15n], [4n, 0n, 1094795585n], [59n, 11n], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h2-movsd-ctop24-callr", "xfn_r28_466", 0n, true, [0n, "xfn_r28_466"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [70n, 1n, 208n], [95n, 15n, 1n, 24n], [80n, 11n, 15n], [1n, 0n, 5n], [59n, 11n], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h2-vbroadcastsd-ctop24", "xfn_r28_467", 0n, true, [0n, "xfn_r28_467"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [70n, 1n, 208n], [111n, 15n, 1n, 24n], [80n, 11n, 15n], [1n, 0n, 5n], [59n, 11n], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h2-movss-ctop24", "xfn_r28_468", 0n, true, [0n, "xfn_r28_468"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [70n, 1n, 208n], [114n, 15n, 1n, 24n], [80n, 11n, 15n], [1n, 0n, 5n], [59n, 11n], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h3-quad-label-callr", "xfn_r28_469", 0n, true, [0n, "xfn_r28_469"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [7n, 30n], [0n, ".Ldat_d"], [47n, 12n], [9n, "rt_type_err"], [0n, 30n], [15n, 11n, ".Ldat_d"], [2n, 11n, 11n, 0n], [1n, 0n, 5n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h3-inline-jtbl-callr", "xfn_r28_470", 0n, true, [0n, "xfn_r28_470"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [7n, 33n], [0n, "xjtbl_6"], [47n, 12n], [9n, "rt_type_err"], [0n, 33n], [4n, 1n, 0n], [15n, 10n, "xjtbl_6"], [44n, 11n, 10n, 1n], [1n, 0n, 5n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h4-tailguard-local", "xfn_r28_471", 0n, true, [0n, "xfn_r28_471"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 4n, 5n], [19n, 5n], [15n, 11n, 12n], [4n, 0n, 8n], [7n, "rt_tail_guard"], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h4-tailguard-state-mismatch", "xfn_r28_472", 0n, true, [0n, "xfn_r28_472"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 0n, 7n], [15n, 11n, 12n], [1n, 4n, 5n], [19n, 5n], [1n, 0n, 5n], [7n, "rt_tail_guard"], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h4-quad-tailguard", "xfn_r28_473", 0n, true, [0n, "xfn_r28_473"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [7n, 30n], [0n, ".Ldat_f"], [47n, 12n], [9n, "rt_type_err"], [0n, 30n], [15n, 11n, ".Ldat_f"], [2n, 11n, 11n, 0n], [1n, 4n, 5n], [19n, 5n], [1n, 0n, 5n], [7n, "rt_tail_guard"], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h1-registration-edge-r11", "xfn_r28_474", 0n, true, [0n, "xfn_r28_474"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 10n, 12n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [1n, 0n, 5n], [59n, 11n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h2-movsd-cprev24", "xfn_r28_475", 0n, true, [0n, "xfn_r28_475"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [70n, 1n, 208n], [2n, 1n, 1n, 0n], [95n, 15n, 1n, 24n], [80n, 11n, 15n], [1n, 0n, 5n], [59n, 11n], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNegJtbl("air-mir-neg-r28-h3-jtbl-word-callr", "xfn_r28_476", 0n, true, [["xjtbl_9", "xjta_9"]], [0n, "xfn_r28_476"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 1n, 0n], [15n, 10n, "xjtbl_9"], [44n, 11n, 10n, 1n], [1n, 0n, 5n], [59n, 11n], [4n, 1n, 0n], [15n, 10n, "xjtbl_9"], [44n, 11n, 10n, 1n], [60n, 11n], [0n, "xjta_9"], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNegJtbl("air-mir-neg-r28-h3-jtbl-rrip-callr", "xfn_r28_477", 0n, true, [["xjtbl_10", "xjta_10"]], [0n, "xfn_r28_477"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [16n, 11n, "xjtbl_10"], [1n, 0n, 5n], [59n, 11n], [4n, 1n, 0n], [15n, 10n, "xjtbl_10"], [44n, 11n, 10n, 1n], [60n, 11n], [0n, "xjta_10"], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNegJtbl("air-mir-neg-r28-h3-jtbl-xmm", "xfn_r28_478", 0n, true, [["xjtbl_12", "xjta_12"]], [0n, "xfn_r28_478"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 10n, "xjtbl_12"], [95n, 15n, 10n, 0n], [80n, 11n, 15n], [1n, 0n, 5n], [59n, 11n], [4n, 1n, 0n], [15n, 10n, "xjtbl_12"], [44n, 11n, 10n, 1n], [60n, 11n], [0n, "xjta_12"], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNegJtbl("air-mir-neg-r28-h3-jtbl-store", "xfn_r28_479", 0n, true, [["xjtbl_11", "xjta_11"]], [0n, "xfn_r28_479"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 10n, "xjtbl_11"], [4n, 2n, 4198400n], [3n, 10n, 0n, 2n], [4n, 1n, 0n], [15n, 10n, "xjtbl_11"], [44n, 11n, 10n, 1n], [60n, 11n], [0n, "xjta_11"], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNegJtbl("air-mir-neg-r28-h3-jtbl-rep-movs", "xfn_r28_480", 0n, true, [["xjtbl_13", "xjta_13"]], [0n, "xfn_r28_480"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 6n, "xjtbl_13"], [1n, 7n, 12n], [4n, 1n, 1n], [55n], [4n, 1n, 0n], [15n, 10n, "xjtbl_13"], [44n, 11n, 10n, 1n], [60n, 11n], [0n, "xjta_13"], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    cons(
+      "air-mir-neg-r28-h3-foreign-label-lrip",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_r28_481",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r28_481"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [15n, 11n, 112n],
+              [1n, 0n, 5n],
+              [59n, 11n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_r28_481b",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r28_481b"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n],
+              [0n, 112n],
+              [4n, 6n, 7n],
+              [3n, 0n, 8n, 6n],
+              [9n, "rt_type_err"]
+            ]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-r28-h3-foreign-label-quad",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_r28_482",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r28_482"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [7n, 30n],
+              [0n, ".Ldat_k"],
+              [47n, 113n],
+              [9n, "rt_type_err"],
+              [0n, 30n],
+              [15n, 1n, ".Ldat_k"],
+              [2n, 11n, 1n, 0n],
+              [1n, 0n, 5n],
+              [59n, 11n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_r28_482b",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r28_482b"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n],
+              [0n, 113n],
+              [4n, 6n, 7n],
+              [3n, 0n, 8n, 6n],
+              [9n, "rt_type_err"]
+            ]
+          ]
+        ]
+      ]
+    ),
+    xavAmirNeg("air-mir-neg-r28-h3-reachable-data", "xfn_r28_483", 0n, true, [0n, "xfn_r28_483"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [46n, 609544269334614160n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r28-h3-syscall-rcx-callr", "xfn_r28_484", 0n, true, [0n, "xfn_r28_484"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 0n, 39n], [53n], [59n, 1n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r28-h3-syscall-label-arg", "xfn_r28_485", 0n, true, [0n, "xfn_r28_485"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 6n, 12n], [4n, 0n, 1n], [4n, 7n, 1n], [4n, 2n, 8n], [53n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h4-call-tailguard", "xfn_r28_486", 0n, true, [0n, "xfn_r28_486"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, 12n], [4n, 0n, 8n], [9n, "rt_tail_guard"], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h4-jmps-tailguard", "xfn_r28_487", 0n, true, [0n, "xfn_r28_487"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 4n, 5n], [19n, 5n], [15n, 11n, 12n], [4n, 0n, 8n], [8n, "rt_tail_guard"], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h4-clone-thread-local", "xfn_r28_488", 0n, true, [0n, "xfn_r28_488"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 7n, 12n], [4n, 6n, 0n], [4n, 2n, 0n], [4n, 1n, 0n], [9n, "rt_clone_thread"], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h4-lrip-clone-thread", "xfn_r28_489", 0n, true, [0n, "xfn_r28_489"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "rt_clone_thread"], [15n, 7n, 12n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r28-h4-jit-tramp-local", "xfn_r28_490", 0n, true, [0n, "xfn_r28_490"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 7n, 12n], [4n, 6n, 0n], [4n, 1n, 0n], [9n, "rt_jit_invoke_tramp"], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    cons(
+      "air-mir-neg-r28-entry-label-mismatch",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_r28_491",
+            0n,
+            80n,
+            true,
+            [[0n, "xfn_s5a_x"], [4n, 0n, 7n], [21n], [0n, "xfn_r28_491"], [4n, 6n, 7n], [3n, 4n, 0n, 6n], [21n]]
+          ],
+          [
+            "xfn_r28_491b",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r28_491b"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [9n, "xfn_r28_491"],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ]
+    ),
+    xavAmirNegSegs("air-mir-neg-r30-h1-cslot-m8-retaddr", "xfn_r30_492", 0n, true, [[0n, "xfn_r30_492"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [
+      [70n, 1n, 208n],
+      [10n, 1n, 0n],
+      [5n, "e", 20n],
+      [14n, 2n, 1n, 32n],
+      [2n, 11n, 2n, -8n],
+      [1n, 0n, 5n],
+      [59n, 11n],
+      [0n, 20n]
+    ], xavAmirCatchExitSeq(), [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r30-h1-cprev-p56-retaddr", "xfn_r30_493", 0n, true, [[0n, "xfn_r30_493"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[70n, 1n, 208n], [2n, 1n, 1n, 0n], [2n, 11n, 1n, 56n], [1n, 0n, 5n], [59n, 11n]], xavAmirCatchExitSeq(), [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r30-h1-ctop-m8-retaddr", "xfn_r30_494", 0n, true, [[0n, "xfn_r30_494"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[70n, 1n, 208n], [2n, 11n, 1n, -8n], [1n, 0n, 5n], [59n, 11n]], xavAmirCatchExitSeq(), [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]]),
+    xavAmirNeg("air-mir-neg-r30-h1-lea-ctop-m8-tailguard", "xfn_r30_495", 0n, true, [0n, "xfn_r30_495"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [14n, 10n, 1n, -8n], [2n, 11n, 10n, 0n], [1n, 4n, 5n], [19n, 5n], [7n, "rt_tail_guard"]),
+    xavAmirNegSegs("air-mir-neg-r30-h1-cslot-m8-r1-gc", "xfn_r30_496", 1n, true, [[0n, "xfn_r30_496"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [
+      [70n, 1n, 208n],
+      [10n, 1n, 0n],
+      [5n, "e", 20n],
+      [14n, 2n, 1n, 32n],
+      [2n, 11n, 2n, -8n],
+      [4n, 0n, 1094795585n],
+      [59n, 11n],
+      [0n, 20n]
+    ], xavAmirCatchExitSeq(), [
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n],
+      [0n, 12n],
+      [3n, 5n, -16n, 0n],
+      [9n, "rt_b_cons"],
+      [9n, "rt_type_err"]
+    ]),
+    xavAmirNegJtbl("air-mir-neg-r30-h2-jtbl-rrip-deliver", "xfn_r30_497", 0n, true, [["xjtbl_r30_1", "xjta_r30_1"]], [0n, "xfn_r30_497"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [4n, 0n, 7n], [10n, 7n, 0n], [5n, "e", 30n], [16n, 7n, "xjtbl_r30_1"], [7n, "rt_unwind_return"], [0n, 30n], [4n, 1n, 0n], [15n, 10n, "xjtbl_r30_1"], [44n, 11n, 10n, 1n], [60n, 11n], [0n, "xjta_r30_1"], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"], [0n, 12n], [1n, 11n, 0n], [1n, 0n, 5n], [59n, 11n], [9n, "rt_type_err"]),
+    xavAmirNegJtbl("air-mir-neg-r30-h2-jtbl-sib-deliver", "xfn_r30_498", 0n, true, [["xjtbl_r30_2", "xjta_r30_2"]], [0n, "xfn_r30_498"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [4n, 0n, 7n], [10n, 7n, 0n], [5n, "e", 30n], [4n, 1n, 0n], [15n, 10n, "xjtbl_r30_2"], [44n, 7n, 10n, 1n], [7n, "rt_unwind_return"], [0n, 30n], [4n, 1n, 0n], [15n, 10n, "xjtbl_r30_2"], [44n, 11n, 10n, 1n], [60n, 11n], [0n, "xjta_r30_2"], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"], [0n, 12n], [1n, 11n, 0n], [1n, 0n, 5n], [59n, 11n], [9n, "rt_type_err"]),
+    xavAmirNegSegs("air-mir-neg-r30-h2-aligned-llbl-fxguard", "xfn_r30_499", 0n, true, [[0n, "xfn_r30_499"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[15n, 7n, 13n], [13n, 7n, 7n], [5n, "ne", 20n], [7n, "rt_unwind_return"], [0n, 20n]], xavAmirCatchExitSeq(), [
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n],
+      [0n, 12n],
+      [1n, 11n, 0n],
+      [1n, 0n, 5n],
+      [59n, 11n],
+      [9n, "rt_type_err"],
+      [51n],
+      [0n, 13n],
+      [4n, 6n, 7n],
+      [3n, 0n, 8n, 6n],
+      [9n, "rt_type_err"]
+    ]),
+    xavAmirNegSegs("air-mir-neg-r30-h2-aligned-llbl-inline-tail", "xfn_r30_500", 0n, true, [[0n, "xfn_r30_500"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [
+      [15n, 7n, 13n],
+      [13n, 7n, 7n],
+      [5n, "ne", 20n],
+      [4n, 2n, 7n],
+      [70n, 9n, 208n],
+      [10n, 9n, 0n],
+      [5n, "e", "rt_unwind_return"],
+      [4n, 11n, 2n],
+      [71n, 216n, 11n],
+      [2n, 10n, 9n, 16n],
+      [71n, 224n, 10n],
+      [2n, 10n, 9n, 0n],
+      [71n, 208n, 10n],
+      [2n, 5n, 9n, 8n],
+      [2n, 4n, 9n, 16n],
+      [2n, 11n, 9n, 24n],
+      [1n, 0n, 7n],
+      [60n, 11n],
+      [0n, 20n]
+    ], xavAmirCatchExitSeq(), [
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n],
+      [0n, 12n],
+      [1n, 11n, 0n],
+      [1n, 0n, 5n],
+      [59n, 11n],
+      [9n, "rt_type_err"],
+      [51n],
+      [0n, 13n],
+      [4n, 6n, 7n],
+      [3n, 0n, 8n, 6n],
+      [9n, "rt_type_err"]
+    ]),
+    xavAmirNegJtbl("air-mir-neg-r30-h2-jtbl-rrip-deliver-r1", "xfn_r30_501", 1n, true, [["xjtbl_r30_6", "xjta_r30_6"]], [0n, "xfn_r30_501"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [10n, 7n, 0n], [5n, "e", 30n], [16n, 7n, "xjtbl_r30_6"], [7n, "rt_unwind_return"], [0n, 30n], [4n, 1n, 0n], [15n, 10n, "xjtbl_r30_6"], [44n, 11n, 10n, 1n], [60n, 11n], [0n, "xjta_r30_6"], [4n, 6n, 7n], [9n, "rt_type_err"], [0n, 12n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r30-h3-gs360-callr", "xfn_r30_502", 0n, true, [0n, "xfn_r30_502"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 11n, 360n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-h3-tcb360-callr", "xfn_r30_503", 0n, true, [0n, "xfn_r30_503"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 0n], [2n, 11n, 1n, 360n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-h3-gs63392-callr", "xfn_r30_504", 0n, true, [0n, "xfn_r30_504"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 11n, 63392n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-h3-tcb360-tailguard", "xfn_r30_505", 0n, true, [0n, "xfn_r30_505"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 0n], [2n, 11n, 1n, 360n], [1n, 4n, 5n], [19n, 5n], [7n, "rt_tail_guard"]),
+    xavAmirNegJtbl("air-mir-neg-r30-h4-jtbl-call-clobber", "xfn_r30_506", 0n, true, [["xjtbl_r30_d1", "xjta_r30_d1"]], [0n, "xfn_r30_506"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 1n, 0n], [15n, 10n, "xjtbl_r30_d1"], [44n, 0n, 10n, 1n], [9n, "rt_val_to_raw_i64"], [60n, 0n], [0n, "xjta_r30_d1"], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNegJtbl("air-mir-neg-r30-h4-jtbl-callr-clobber", "xfn_r30_507", 0n, true, [["xjtbl_r30_d2", "xjta_r30_d2"]], [0n, "xfn_r30_507"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 1n, 0n], [15n, 10n, "xjtbl_r30_d2"], [44n, 0n, 10n, 1n], [59n, 7n], [60n, 0n], [0n, "xjta_r30_d2"], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNegJtbl("air-mir-neg-r30-h4-jtbl-disp32", "xfn_r30_508", 0n, true, [["xjtbl_r30_d3", "xjta_r30_d3"]], [0n, "xfn_r30_508"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 1n, 0n], [15n, 10n, "xjtbl_r30_d3"], [44n, 11n, 10n, 1n, 16384n], [60n, 11n], [0n, "xjta_r30_d3"], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNegJtbl("air-mir-neg-r30-h4-lctbl-bypass-meta", "xfn_r30_509", 0n, true, null, [0n, "xfn_r30_509"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 1n, 0n], [15n, 10n, "foo.Lctbl_1"], [44n, 11n, 10n, 1n], [60n, 11n], [0n, ".Lctd_1"], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-h4-lctbl-callr", "xfn_r30_510", 0n, true, [0n, "xfn_r30_510"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 1n, 0n], [15n, 10n, "foo.Lctbl_1"], [44n, 11n, 10n, 1n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-h5-alloc-clo-call-clo", "xfn_r30_511", 0n, true, [0n, "xfn_r30_511"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 7n, 12n], [4n, 6n, 0n], [4n, 2n, 0n], [4n, 1n, 7n], [9n, "rt_alloc_clo"], [1n, 7n, 0n], [4n, 6n, 0n], [9n, "rt_call_clo"], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r30-h5-alloc-clo-reload", "xfn_r30_512", 0n, true, [0n, "xfn_r30_512"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 7n, 12n], [4n, 6n, 0n], [4n, 2n, 0n], [4n, 1n, 7n], [9n, "rt_alloc_clo"], [2n, 11n, 0n, 4n], [1n, 0n, 5n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r30-h5-pal-spawn-thread", "xfn_r30_513", 0n, true, [0n, "xfn_r30_513"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 7n, 12n], [4n, 6n, 0n], [4n, 2n, 0n], [4n, 1n, 0n], [4n, 8n, 0n], [4n, 9n, 0n], [9n, "rt_pal_spawn_thread"], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r30-h5-pal-thread-spawn", "xfn_r30_514", 0n, true, [0n, "xfn_r30_514"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 7n, 12n], [4n, 6n, 0n], [4n, 2n, 0n], [4n, 1n, 0n], [9n, "rt_pal_thread_spawn"], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r30-h5-pal-thread-spawn-tc", "xfn_r30_515", 0n, true, [0n, "xfn_r30_515"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 7n, 12n], [4n, 6n, 0n], [4n, 2n, 0n], [4n, 1n, 0n], [4n, 8n, 0n], [9n, "rt_pal_thread_spawn_tc"], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r30-h5-lrip-pal-spawn-thread", "xfn_r30_516", 0n, true, [0n, "xfn_r30_516"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "rt_pal_spawn_thread"], [15n, 7n, 12n], [4n, 6n, 0n], [4n, 2n, 0n], [4n, 1n, 0n], [4n, 8n, 0n], [4n, 9n, 0n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r30-h6-dup-fn-lbl", "xfn_r30_517", 0n, true, [0n, "xfn_r30_517"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, "xfn_r30_517"], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [21n]),
+    cons(
+      "air-mir-neg-r30-h6-cross-fn-dup-entry",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          ["xfn_r30_518b", 0n, 80n, true, [[0n, "xfn_r30_518b"], [4n, 0n, 7n], [21n]]],
+          [
+            "xfn_r30_518c",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r30_518c"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [9n, "xfn_r30_518b"],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_r30_518a",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r30_518a"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n],
+              [0n, "xfn_r30_518b"],
+              [4n, 6n, 7n],
+              [3n, 0n, 8n, 6n],
+              [21n]
+            ]
+          ]
+        ]
+      ]
+    ),
+    xavAmirNeg("air-mir-neg-r30-h6-dup-local-lbl", "xfn_r30_519", 0n, true, [0n, "xfn_r30_519"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [7n, 13n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [21n], [0n, 13n], [10n, 7n, 7n], [5n, "e", 12n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r30-m1-entry-add-off", "xfn_r30_520", 0n, true, [0n, "xfn_r30_520"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xfn_r30_520"], [11n, 11n, 40n], [1n, 0n, 5n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    cons(
+      "air-mir-neg-r31-m1-other-entry-add",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_r31_521",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r31_521"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [15n, 11n, "xfn_r31_521b"],
+              [11n, 11n, 40n],
+              [59n, 11n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_r31_521b",
+            0n,
+            80n,
+            true,
+            [[0n, "xfn_r31_521b"], [4n, 0n, 7n], [21n], [0n, 31n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [21n]]
+          ]
+        ]
+      ]
+    ),
+    xavAmirNeg("air-mir-neg-r31-m1-rt-routine-add", "xfn_r31_522", 0n, true, [0n, "xfn_r31_522"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "rt_b_cons"], [11n, 11n, 40n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r31-m1-data-label-add", "xfn_r31_523", 0n, true, [0n, "xfn_r31_523"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xstr_r31_523"], [11n, 11n, 4096n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r31-m1-entry-lea-disp", "xfn_r31_524", 0n, true, [0n, "xfn_r31_524"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xfn_r31_524"], [14n, 10n, 11n, 40n], [59n, 10n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r31-m1-entry-add-rr", "xfn_r31_525", 0n, true, [0n, "xfn_r31_525"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xfn_r31_525"], [4n, 10n, 40n], [23n, 11n, 10n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r31-m1-entry-copy-add", "xfn_r31_526", 0n, true, [0n, "xfn_r31_526"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xfn_r31_526"], [1n, 10n, 11n], [11n, 10n, 40n], [59n, 10n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r31-m1-entry-frame-spill", "xfn_r31_527", 0n, true, [0n, "xfn_r31_527"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [12n, 4n, 8n], [15n, 11n, "xfn_r31_527"], [3n, 4n, 0n, 11n], [2n, 11n, 4n, 0n], [11n, 11n, 40n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r31-m1-entry-xmm-roundtrip", "xfn_r31_528", 0n, true, [0n, "xfn_r31_528"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xfn_r31_528"], [79n, 1n, 11n], [80n, 11n, 1n], [11n, 11n, 40n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r31-m1-entry-push-pop", "xfn_r31_529", 0n, true, [0n, "xfn_r31_529"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xfn_r31_529"], [18n, 11n], [19n, 11n], [11n, 11n, 40n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r31-m1-entry-add-tailguard", "xfn_r31_530", 0n, true, [0n, "xfn_r31_530"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xfn_r31_530"], [11n, 11n, 40n], [1n, 4n, 5n], [19n, 5n], [7n, "rt_tail_guard"], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r31-m1-entry-cmov-add", "xfn_r31_531", 0n, true, [0n, "xfn_r31_531"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xfn_r31_531"], [4n, 10n, 0n], [10n, 7n, 0n], [76n, "e", 10n, 11n], [11n, 10n, 40n], [59n, 10n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r31-m1-entry-join-add", "xfn_r31_532", 0n, true, [0n, "xfn_r31_532"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [10n, 7n, 0n], [5n, "e", 20n], [15n, 11n, "xfn_r31_532"], [7n, 21n], [0n, 20n], [4n, 11n, 0n], [0n, 21n], [11n, 11n, 40n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r31-m1-static-wrong-tag", "xfn_r31_533", 0n, true, [0n, "xfn_r31_533"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xstr_r31_533"], [11n, 11n, 4n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r31-h3-tcb-lea360-load", "xfn_r31_534", 0n, true, [0n, "xfn_r31_534"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 0n], [14n, 1n, 1n, 360n], [2n, 11n, 1n, 0n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r31-h3-tcb360-partial", "xfn_r31_535", 0n, true, [0n, "xfn_r31_535"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 0n], [135n, 11n, 1n, 360n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r31-h3-gs368-callr", "xfn_r31_536", 0n, true, [0n, "xfn_r31_536"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 11n, 368n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r31-h3-tcb63392-add", "xfn_r31_537", 0n, true, [0n, "xfn_r31_537"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 1n, 0n], [11n, 1n, 63392n], [2n, 11n, 1n, 0n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNegSegs("air-mir-neg-r31-h1-ctop-m8-partial", "xfn_r31_538", 0n, true, [[0n, "xfn_r31_538"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[70n, 1n, 208n], [135n, 11n, 1n, -8n], [59n, 11n]], xavAmirCatchExitSeq(), [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]]),
+    xavAmirNegSegs("air-mir-neg-r31-h1-cslot-lea-m8", "xfn_r31_539", 0n, true, [[0n, "xfn_r31_539"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [
+      [70n, 1n, 208n],
+      [10n, 1n, 0n],
+      [5n, "e", 20n],
+      [14n, 2n, 1n, 32n],
+      [14n, 8n, 2n, -8n],
+      [2n, 11n, 8n, 0n],
+      [59n, 11n],
+      [0n, 20n]
+    ], xavAmirCatchExitSeq(), [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]]),
+    xavAmirNeg("air-mir-neg-r31-h2-rrip-entry-root", "xfn_r31_540", 1n, true, [0n, "xfn_r31_540"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [16n, 0n, "xfn_r31_540"], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    cons(
+      "air-mir-neg-r31-h6-dup-numeric-cross-fn",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_r31_541a",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r31_541a"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [10n, 7n, 0n],
+              [5n, "e", 12n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n],
+              [0n, 12n],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_r31_541b",
+            0n,
+            80n,
+            true,
+            [[0n, "xfn_r31_541b"], [4n, 0n, 7n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [21n]]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-r31-h6-label-names-jtbl",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_r31_542a",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r31_542a"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [4n, 1n, 0n],
+              [15n, 10n, "xjtbl_r31_542"],
+              [44n, 11n, 10n, 1n],
+              [60n, 11n],
+              [0n, "xjta_r31_542"],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ],
+            [["xjtbl_r31_542", "xjta_r31_542"]]
+          ],
+          [
+            "xfn_r31_542b",
+            0n,
+            80n,
+            true,
+            [[0n, "xfn_r31_542b"], [4n, 0n, 7n], [21n], [0n, "xjtbl_r31_542"], [47n, "xfn_r31_542b"]]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-r31-h6-dup-jtbl-meta",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_r31_543a",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r31_543a"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [4n, 1n, 0n],
+              [15n, 10n, "xjtbl_r31_543"],
+              [44n, 11n, 10n, 1n],
+              [60n, 11n],
+              [0n, "xjta_r31_543a"],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ],
+            [["xjtbl_r31_543", "xjta_r31_543a"]]
+          ],
+          [
+            "xfn_r31_543b",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r31_543b"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [4n, 1n, 0n],
+              [15n, 10n, "xjtbl_r31_543"],
+              [44n, 11n, 10n, 1n],
+              [60n, 11n],
+              [0n, "xjta_r31_543b"],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ],
+            [["xjtbl_r31_543", "xjta_r31_543b"]]
+          ]
+        ]
+      ]
+    ),
+    xavAmirNeg("air-mir-neg-r31-h3-lrip-thr-start", "xfn_r31_544", 0n, true, [0n, "xfn_r31_544"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "rt_thr_pthread_start"], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r31-h3-call-actor-catch", "xfn_r31_545", 0n, true, [0n, "xfn_r31_545"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_acr_actor_catch"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r31-m1-entry-gs-fuel", "xfn_r31_546", 0n, true, [0n, "xfn_r31_546"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xfn_r31_546"], [71n, 328n, 11n], [70n, 11n, 328n], [11n, 11n, 40n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r31-m1-entry-tcb-mv-marker", "xfn_r31_547", 0n, true, [0n, "xfn_r31_547"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xfn_r31_547"], [70n, 1n, 0n], [3n, 1n, 224n, 11n], [70n, 11n, 224n], [11n, 11n, 40n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r31-h6-define-rt-dot-label", "xfn_r31_548", 0n, true, [0n, "xfn_r31_548"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, ".Lm4b_ur_noar"], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [21n]),
+    xavAmirNeg("air-mir-neg-r31-h6-define-start", "xfn_r31_549", 0n, true, [0n, "xfn_r31_549"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, "_start"], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [21n]),
+    xavAmirNeg("air-mir-neg-r31-h5-lrip-start", "xfn_r31_550", 0n, true, [0n, "xfn_r31_550"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "_start"], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h1-repmovsb-rcx0-retaddr", "xfn_r33_551", 0n, true, [0n, "xfn_r33_551"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 6n, "xfn_r33_551"], [4n, 1n, 0n], [54n], [11n, 6n, 40n], [1n, 0n, 5n], [59n, 6n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r33-h1-repmovsb-rcx40-add", "xfn_r33_552", 0n, true, [0n, "xfn_r33_552"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 6n, "xfn_r33_552"], [4n, 1n, 40n], [54n], [1n, 0n, 5n], [59n, 6n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r33-h1-repmovsq-tailguard", "xfn_r33_553", 0n, true, [0n, "xfn_r33_553"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 6n, "xfn_r33_553"], [4n, 1n, 0n], [55n], [11n, 6n, 40n], [1n, 11n, 6n], [1n, 4n, 5n], [19n, 5n], [7n, "rt_tail_guard"], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r33-h1-repmovsb-alloc-clo", "xfn_r33_554", 0n, true, [0n, "xfn_r33_554"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 7n, "xfn_r33_554"], [4n, 1n, 0n], [54n], [11n, 7n, 40n], [4n, 6n, 0n], [4n, 2n, 0n], [4n, 1n, 7n], [9n, "rt_alloc_clo"], [1n, 7n, 0n], [4n, 6n, 0n], [9n, "rt_call_clo"], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r33-h1-repmovsb-fxguard-r1", "xfn_r33_555", 1n, true, [0n, "xfn_r33_555"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [15n, 7n, "xfn_r33_555"], [4n, 1n, 0n], [54n], [13n, 7n, 7n], [5n, "ne", 20n], [3n, 5n, -16n, 7n], [9n, "rt_b_cons"], [0n, 20n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNegSegs("air-mir-neg-r33-h1-repmovsb-fxguard-deliver", "xfn_r33_556", 0n, true, [[0n, "xfn_r33_556"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [
+      [15n, 7n, "xfn_r33_556"],
+      [4n, 1n, 0n],
+      [54n],
+      [13n, 7n, 7n],
+      [5n, "ne", 20n],
+      [7n, "rt_unwind_return"],
+      [0n, 20n]
+    ], xavAmirCatchExitSeq(), [
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n],
+      [0n, 12n],
+      [1n, 11n, 0n],
+      [11n, 11n, 40n],
+      [1n, 0n, 5n],
+      [59n, 11n],
+      [9n, "rt_type_err"]
+    ]),
+    xavAmirNeg("air-mir-neg-r33-h1-cmpxchg-keeps-rax-mark", "xfn_r33_557", 0n, true, [0n, "xfn_r33_557"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 0n, "xfn_r33_557"], [74n, 10n, 0n, 11n], [11n, 0n, 40n], [1n, 11n, 0n], [1n, 0n, 5n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r33-h1-repmovsb-frame-spill", "xfn_r33_558", 0n, true, [0n, "xfn_r33_558"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [12n, 4n, 8n], [15n, 7n, "xfn_r33_558"], [4n, 1n, 0n], [54n], [3n, 4n, 0n, 7n], [2n, 11n, 4n, 0n], [11n, 11n, 40n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r33-h1-repmovsb-rcx-mark", "xfn_r33_559", 0n, true, [0n, "xfn_r33_559"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 6n, 0n], [4n, 7n, 0n], [15n, 1n, "xfn_r33_559"], [54n], [11n, 6n, 40n], [1n, 0n, 5n], [59n, 6n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r33-h2-call-acr-ctx-switch", "xfn_r33_560", 0n, true, [0n, "xfn_r33_560"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_acr_ctx_switch"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h2-call-acr-ctx-init-frame", "xfn_r33_561", 0n, true, [0n, "xfn_r33_561"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 6n, 12n], [9n, "rt_acr_ctx_init_frame"], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r33-h2-call-acr-ctx-trampoline", "xfn_r33_562", 0n, true, [0n, "xfn_r33_562"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_acr_ctx_trampoline"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h2-call-acr-ctx-switch-sublabel", "xfn_r33_563", 0n, true, [0n, "xfn_r33_563"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_acr_ctx_switch.gs_done"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h2-call-lib-run-init-on-tc", "xfn_r33_564", 0n, true, [0n, "xfn_r33_564"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_lib_run_init_on_tc"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h2-call-lib-enter", "xfn_r33_565", 0n, true, [0n, "xfn_r33_565"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_lib_enter"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h2-call-m4b-ur-arena-r15", "xfn_r33_566", 0n, true, [0n, "xfn_r33_566"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_m4b_ur_arena_r15"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h2-lrip-acr-ctx-switch", "xfn_r33_567", 0n, true, [0n, "xfn_r33_567"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "rt_acr_ctx_switch"], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h2-lrip-main", "xfn_r33_568", 0n, true, [0n, "xfn_r33_568"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "main"], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h2-jmp-acr-ctx-init-frame", "xfn_r33_569", 0n, true, [0n, "xfn_r33_569"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 6n, 12n], [1n, 4n, 5n], [19n, 5n], [7n, "rt_acr_ctx_init_frame"], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r33-h3-rrip-rt-code", "xfn_r33_570", 1n, true, [0n, "xfn_r33_570"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [16n, 0n, "rt_b_cons"], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h3-rrip-start", "xfn_r33_571", 1n, true, [0n, "xfn_r33_571"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [16n, 0n, "_start"], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h3-rrip-sa-main-tc", "xfn_r33_572", 0n, true, [0n, "xfn_r33_572"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [16n, 11n, "rt_sa_main_tc"], [4n, 0n, 0n], [3n, 11n, 320n, 0n], [2n, 10n, 11n, 360n], [59n, 10n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h3-rrip-sa-main-sp-hi", "xfn_r33_573", 0n, true, [0n, "xfn_r33_573"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [16n, 11n, "rt_sa_main_sp_hi"], [4n, 0n, 0n], [3n, 11n, -8n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h3-ripr-rt-globals", "xfn_r33_574", 0n, true, [0n, "xfn_r33_574"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 0n, 0n], [17n, "rt_opt_sbworker", 0n], [17n, "rt_perm_ptr", 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h3-rrip-xstr-header", "xfn_r33_575", 1n, true, [0n, "xfn_r33_575"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [16n, 0n, "xstr_0"], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNegSegs("air-mir-neg-r33-h3-rrip-rt-code-deliver", "xfn_r33_576", 0n, true, [[0n, "xfn_r33_576"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[16n, 7n, "rt_b_cons"], [7n, "rt_unwind_return"]], xavAmirCatchExitSeq(), [
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n],
+      [0n, 12n],
+      [1n, 11n, 0n],
+      [1n, 0n, 5n],
+      [59n, 11n],
+      [9n, "rt_type_err"]
+    ]),
+    xavAmirNeg("air-mir-neg-r33-h3-rrip-rt-clo-header", "xfn_r33_577", 1n, true, [0n, "xfn_r33_577"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [16n, 0n, "rt_clo_car"], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h3-rrip-feature-flag-raw", "xfn_r33_578", 1n, true, [0n, "xfn_r33_578"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [16n, 0n, "rt_has_fsgsbase"], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h3-rrip-rt-dot-label", "xfn_r33_579", 1n, true, [0n, "xfn_r33_579"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [16n, 0n, ".Lm4b_ur_noar"], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h3-ripr-sa-main-tc", "xfn_r33_580", 0n, true, [0n, "xfn_r33_580"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 0n, 64n], [17n, "rt_sa_main_tc", 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h4-define-main", "xfn_r33_581", 0n, true, [0n, "xfn_r33_581"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, "main"], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h4-define-x64-cmain", "xfn_r33_582", 0n, true, [0n, "xfn_r33_582"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, ".Lx64_cmain_done"], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h4-define-jit-veneer", "xfn_r33_583", 0n, true, [0n, "xfn_r33_583"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, ".Ljit_ven_0"], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h4-define-alien-lib-init", "xfn_r33_584", 0n, true, [0n, "xfn_r33_584"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, "alien_lib_init"], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h4-define-jtbl-in-text", "xfn_r33_585", 0n, true, [0n, "xfn_r33_585"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 1n, 0n], [15n, 10n, "xjtbl_r33_585"], [44n, 11n, 10n, 1n], [60n, 11n], [0n, "xjta_r33_585"], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, "xjtbl_r33_585"], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-r33-h4-define-xclo", "xfn_r33_586", 0n, true, [0n, "xfn_r33_586"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, "xclo_1"], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h4-define-xstr", "xfn_r33_587", 0n, true, [0n, "xfn_r33_587"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, "xstr_0"], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h3-store-lrip-rt-global", "xfn_r33_588", 0n, true, [0n, "xfn_r33_588"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "rt_opt_sbworker"], [142n, 11n, 0n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h3-sib-store-lrip-rt-global", "xfn_r33_589", 0n, true, [0n, "xfn_r33_589"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 10n, "rt_sa_main_tc"], [4n, 1n, 0n], [45n, 10n, 1n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h1-syscall-label-arg", "xfn_r33_590", 0n, true, [0n, "xfn_r33_590"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 7n, "xfn_r33_590"], [4n, 0n, 9n], [4n, 6n, 4096n], [4n, 2n, 7n], [4n, 10n, 50n], [4n, 8n, -1n], [4n, 9n, 0n], [53n], [11n, 0n, 40n], [59n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-r33-h3-ripr-label-into-counter", "xfn_r33_591", 0n, true, [0n, "xfn_r33_591"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xfn_r33_591"], [17n, "xpc_1_c", 11n], [16n, 10n, "xpc_1_c"], [11n, 10n, 40n], [59n, 10n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-lrip-sa-main-tc-load", "xfn_o2r35_592", 0n, true, [0n, "xfn_o2r35_592"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "rt_sa_main_tc"], [2n, 11n, 11n, 0n], [4n, 0n, 0n], [3n, 11n, 320n, 0n], [2n, 10n, 11n, 360n], [59n, 10n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-lrip-sa-main-sp-hi-load", "xfn_o2r35_593", 0n, true, [0n, "xfn_o2r35_593"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "rt_sa_main_sp_hi"], [2n, 11n, 11n, 0n], [4n, 0n, 0n], [3n, 11n, -8n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-lrip-rt-code-load", "xfn_o2r35_594", 1n, true, [0n, "xfn_o2r35_594"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [15n, 0n, "rt_b_cons"], [2n, 0n, 0n, 0n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-load-fn-entry", "xfn_o2r35_595", 1n, true, [0n, "xfn_o2r35_595"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [15n, 0n, "xfn_o2r35_595"], [2n, 0n, 0n, 0n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-load-xstr-header-root", "xfn_o2r35_596", 1n, true, [0n, "xfn_o2r35_596"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [15n, 0n, "xstr_0"], [2n, 0n, 0n, 0n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-lrip-feature-flag", "xfn_o2r35_597", 1n, true, [0n, "xfn_o2r35_597"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [15n, 0n, "rt_has_fsgsbase"], [2n, 0n, 0n, 0n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-lrip-prof-counter", "xfn_o2r35_598", 1n, true, [0n, "xfn_o2r35_598"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [15n, 0n, "xpc_0_c"], [2n, 0n, 0n, 0n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNegSegs("air-mir-neg-o2r35-h1-load-fn-entry-deliver", "xfn_o2r35_599", 0n, true, [[0n, "xfn_o2r35_599"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]], xavAmirCatchEnterSeq(12n, 9n, 11n), [[15n, 7n, "xfn_o2r35_599"], [2n, 7n, 7n, 0n], [7n, "rt_unwind_return"]], xavAmirCatchExitSeq(), [
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n],
+      [0n, 12n],
+      [1n, 11n, 0n],
+      [1n, 0n, 5n],
+      [59n, 11n],
+      [9n, "rt_type_err"]
+    ]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-load-rt-clo-code-callr", "xfn_o2r35_600", 0n, true, [0n, "xfn_o2r35_600"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "rt_clo_car"], [2n, 11n, 11n, 8n], [11n, 11n, 40n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-lrip-val-slot-disp", "xfn_o2r35_601", 0n, true, [0n, "xfn_o2r35_601"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "rt_val_t"], [2n, 11n, 11n, 64n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-xmm-load-fn-entry", "xfn_o2r35_602", 0n, true, [0n, "xfn_o2r35_602"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xfn_o2r35_602"], [81n, 0n, 11n, 0n], [80n, 10n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-sib-load-fn-entry-base", "xfn_o2r35_603", 0n, true, [0n, "xfn_o2r35_603"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xfn_o2r35_603"], [4n, 1n, 0n], [44n, 10n, 11n, 1n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-sib-load-fn-entry-index", "xfn_o2r35_604", 0n, true, [0n, "xfn_o2r35_604"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 11n, 0n], [15n, 1n, "xfn_o2r35_604"], [44n, 10n, 11n, 1n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-load32-fn-entry", "xfn_o2r35_605", 0n, true, [0n, "xfn_o2r35_605"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xfn_o2r35_605"], [135n, 10n, 11n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-lrip-acr-global", "xfn_o2r35_606", 0n, true, [0n, "xfn_o2r35_606"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "acr_use_fsgsbase"], [2n, 10n, 11n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-lrip-xa-table", "xfn_o2r35_607", 0n, true, [0n, "xfn_o2r35_607"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xa_exports_table"], [2n, 10n, 11n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-callr-sa-main-tc", "xfn_o2r35_608", 0n, true, [0n, "xfn_o2r35_608"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "rt_sa_main_tc"], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-callr-xstr", "xfn_o2r35_609", 0n, true, [0n, "xfn_o2r35_609"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xstr_0"], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-repmovs-rsi-fn-entry", "xfn_o2r35_610", 0n, true, [0n, "xfn_o2r35_610"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 7n, 7n], [4n, 6n, 7n], [9n, "rt_b_cons"], [1n, 7n, 0n], [15n, 6n, "xfn_o2r35_610"], [4n, 1n, 2n], [55n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-call-sa-main-tc", "xfn_o2r35_611", 0n, true, [0n, "xfn_o2r35_611"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_sa_main_tc"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-jmp-rt-clo-object", "xfn_o2r35_612", 0n, true, [0n, "xfn_o2r35_612"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 4n, 5n], [19n, 5n], [7n, "rt_clo_car"]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-call-data-table", "xfn_o2r35_613", 0n, true, [0n, "xfn_o2r35_613"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_d_bit32"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-lrip-rt-clo-name-code", "xfn_o2r35_614", 1n, true, [0n, "xfn_o2r35_614"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [15n, 0n, "rt_clo_name"], [11n, 0n, 4n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-store-xstr-raw-heap", "xfn_o2r35_615", 0n, true, [0n, "xfn_o2r35_615"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 7n, 7n], [4n, 6n, 7n], [9n, "rt_b_cons"], [15n, 11n, "xstr_0"], [3n, 0n, 7n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-alloc-clo-xstr", "xfn_o2r35_616", 0n, true, [0n, "xfn_o2r35_616"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 7n, "xstr_0"], [4n, 6n, 8n], [4n, 2n, 0n], [4n, 1n, 7n], [9n, "rt_alloc_clo"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-xstr-wrong-tag", "xfn_o2r35_617", 1n, true, [0n, "xfn_o2r35_617"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [15n, 0n, "xstr_0"], [11n, 0n, 4n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-lrip-undefined-numeric", "xfn_o2r35_618", 0n, true, [0n, "xfn_o2r35_618"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, 99999n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-lrip-value-slot", "xfn_o2r35_619", 0n, true, [0n, "xfn_o2r35_619"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xsym_0"], [2n, 0n, 11n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-store-fn-entry", "xfn_o2r35_620", 0n, true, [0n, "xfn_o2r35_620"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xfn_o2r35_620"], [142n, 11n, 0n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h1-xclo-copy-callr", "xfn_o2r35_621", 0n, true, [0n, "xfn_o2r35_621"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 1n, "xclo_1"], [1n, 11n, 1n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-spawn-tc-opts-local", "xfn_o2r35_622", 0n, true, [0n, "xfn_o2r35_622"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 7n, 12n], [9n, "rt_pal_thread_spawn_tc_opts"], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-spawn-tc-lib-local", "xfn_o2r35_623", 0n, true, [0n, "xfn_o2r35_623"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 7n, 12n], [9n, "rt_pal_thread_spawn_tc_lib"], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-lrip-spawn-tc-opts", "xfn_o2r35_624", 0n, true, [0n, "xfn_o2r35_624"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "rt_pal_thread_spawn_tc_opts"], [15n, 7n, 12n], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-jmp-spawn-tc-lib-local", "xfn_o2r35_625", 0n, true, [0n, "xfn_o2r35_625"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 7n, 12n], [1n, 4n, 5n], [19n, 5n], [7n, "rt_pal_thread_spawn_tc_lib"], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-acr-node-conn-loop", "xfn_o2r35_626", 0n, true, [0n, "xfn_o2r35_626"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_acr_node_conn_loop"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-acr-node-accept-loop", "xfn_o2r35_627", 0n, true, [0n, "xfn_o2r35_627"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_acr_node_accept_loop"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-acr-peer-watch-loop", "xfn_o2r35_628", 0n, true, [0n, "xfn_o2r35_628"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_acr_peer_watch_loop"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-w2p-tcp-conn-loop", "xfn_o2r35_629", 0n, true, [0n, "xfn_o2r35_629"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_w2p_tcp_conn_loop"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-w2p-tcp-accept-loop", "xfn_o2r35_630", 0n, true, [0n, "xfn_o2r35_630"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_w2p_tcp_accept_loop"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-acr-dio-worker-loop", "xfn_o2r35_631", 0n, true, [0n, "xfn_o2r35_631"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_acr_dio_worker_loop"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-gc-scan-loop", "xfn_o2r35_632", 0n, true, [0n, "xfn_o2r35_632"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_w1s_gc_scan_minor_loop"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-acr-par-fut-worker", "xfn_o2r35_633", 0n, true, [0n, "xfn_o2r35_633"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_acr_par_fut_worker"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-acr-clear-tc-tcb", "xfn_o2r35_634", 0n, true, [0n, "xfn_o2r35_634"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 7n, 0n], [9n, "rt_acr_clear_tc"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-acr-clear-tc-rsp", "xfn_o2r35_635", 0n, true, [0n, "xfn_o2r35_635"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 7n, 4n], [9n, "rt_acr_clear_tc"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-acr-scrub-tc", "xfn_o2r35_636", 0n, true, [0n, "xfn_o2r35_636"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 7n, 0n], [9n, "rt_acr_scrub_tc"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-acr-tc-snapshot", "xfn_o2r35_637", 0n, true, [0n, "xfn_o2r35_637"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 7n, 0n], [9n, "rt_acr_tc_snapshot"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-acr-park-evac", "xfn_o2r35_638", 0n, true, [0n, "xfn_o2r35_638"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_acr_park_evac"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-jmp-acr-park-restore", "xfn_o2r35_639", 0n, true, [0n, "xfn_o2r35_639"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 4n, 5n], [19n, 5n], [7n, "rt_acr_park_restore"]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-acr-actor-finish", "xfn_o2r35_640", 0n, true, [0n, "xfn_o2r35_640"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_acr_actor_finish"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-w2s-jit-cli-exec", "xfn_o2r35_641", 0n, true, [0n, "xfn_o2r35_641"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_w2s_jit_cli_exec"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-w2s-jit-cli-cleanup", "xfn_o2r35_642", 0n, true, [0n, "xfn_o2r35_642"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [9n, "rt_w2s_jit_cli_cleanup"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-acr-clear-desc-rsp", "xfn_o2r35_643", 0n, true, [0n, "xfn_o2r35_643"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 7n, 4n], [9n, "rt_acr_clear_desc"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-acr-scrub-qwords-rsp", "xfn_o2r35_644", 0n, true, [0n, "xfn_o2r35_644"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 7n, 4n], [4n, 6n, 16n], [9n, "rt_acr_scrub_qwords"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-lrip-acr-clear-tc", "xfn_o2r35_645", 0n, true, [0n, "xfn_o2r35_645"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "rt_acr_clear_tc"], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-h2-call-acr-signal-worker", "xfn_o2r35_646", 0n, true, [0n, "xfn_o2r35_646"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 7n, 4n], [9n, "rt_acr_signal_worker"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-l2-define-lswdr", "xfn_o2r35_647", 0n, true, [0n, "xfn_o2r35_647"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, ".Lswdr_0"], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-l2-define-lctbl", "xfn_o2r35_648", 0n, true, [0n, "xfn_o2r35_648"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, ".Lctbl_0"], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-fs-rdgsbase-tc-launder", "xfn_o2r35_649", 0n, true, [0n, "xfn_o2r35_649"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [177n, 11n], [4n, 0n, 0n], [3n, 11n, 320n, 0n], [2n, 10n, 11n, 360n], [59n, 10n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-fs-wrgsbase-any", "xfn_o2r35_650", 0n, true, [0n, "xfn_o2r35_650"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 10n, 4096n], [178n, 10n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-fs-wrgsbase-forged-tc", "xfn_o2r35_651", 0n, true, [0n, "xfn_o2r35_651"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 10n, 0n], [11n, 10n, 8704n], [178n, 10n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r35-fs-wrgsbase-same-tc", "xfn_o2r35_652", 0n, true, [0n, "xfn_o2r35_652"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 10n, 0n], [178n, 10n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r37-h1-std-xjtbl-callr", "xfn_o2r37_653", 0n, true, [0n, "xfn_o2r37_653"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "std_xjtbl_1"], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r37-h1-std-xjtbl-jmpr", "xfn_o2r37_654", 0n, true, [0n, "xfn_o2r37_654"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "std_xjtbl_1"], [1n, 4n, 5n], [19n, 5n], [60n, 11n]),
+    xavAmirNeg("air-mir-neg-o2r37-h1-std-xjtbl-alloc-clo", "xfn_o2r37_655", 0n, true, [0n, "xfn_o2r37_655"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 7n, "std_xjtbl_1"], [4n, 6n, 8n], [4n, 2n, 0n], [4n, 1n, 7n], [9n, "rt_alloc_clo"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r37-h1-std-xjtbl-spawn-tc-opts", "xfn_o2r37_656", 0n, true, [0n, "xfn_o2r37_656"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 7n, "std_xjtbl_1"], [9n, "rt_pal_thread_spawn_tc_opts"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r37-h1-std-xjtbl-heap-store", "xfn_o2r37_657", 0n, true, [0n, "xfn_o2r37_657"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 7n, 7n], [4n, 6n, 7n], [9n, "rt_b_cons"], [15n, 11n, "std_xjtbl_1"], [3n, 0n, 7n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r37-h1-unit-xjtbl-callr", "xfn_o2r37_658", 0n, true, [0n, "xfn_o2r37_658"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "o1a2b3c4d_2_xjtbl_2"], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r37-l2-std-xjtbl-dispatch", "xfn_o2r37_659", 0n, true, [0n, "xfn_o2r37_659"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 1n, 0n], [15n, 10n, "std_xjtbl_1"], [44n, 11n, 10n, 1n], [60n, 11n], [0n, "xjta_o2r37_659"], [4n, 0n, 7n], [7n, 50n], [0n, "xjtd_o2r37_659"], [4n, 0n, 15n], [0n, 50n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNegJtbl("air-mir-neg-o2r37-l2-std-xjtbl-dispatch-meta", "xfn_o2r37_660", 0n, true, [["xjtbl_o2r37_660", "xjta_o2r37_660", "xjtd_o2r37_660"]], [0n, "xfn_o2r37_660"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 1n, 0n], [15n, 10n, "std_xjtbl_1"], [44n, 11n, 10n, 1n], [60n, 11n], [0n, "xjta_o2r37_660"], [4n, 0n, 7n], [7n, 50n], [0n, "xjtd_o2r37_660"], [4n, 0n, 15n], [0n, 50n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r37-h2-xclo-xfn-name-callr", "xfn_o2r37_661", 0n, true, [0n, "xfn_o2r37_661"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xclo:foo_xfn_1"], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r37-h2-std-xclo-xfn-name-callr", "xfn_o2r37_662", 0n, true, [0n, "xfn_o2r37_662"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "std_xclo:foo_xfn_1"], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r37-h2-xclo-xstr-name-tag2", "xfn_o2r37_663", 1n, true, [0n, "xfn_o2r37_663"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [15n, 0n, "xclo:foo_xstr_1"], [11n, 0n, 2n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r37-h2-rrip-xfn-colon-xsym", "xfn_o2r37_664", 1n, true, [0n, "xfn_o2r37_664"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [16n, 0n, "xfn:foo_xsym_1"], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r37-h2-rrip-xfn-xbig", "xfn_o2r37_665", 1n, true, [0n, "xfn_o2r37_665"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [16n, 0n, "xfn_foo_xbig_1"], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r37-h2-rrip-alien-xq", "xfn_o2r37_666", 1n, true, [0n, "xfn_o2r37_666"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [16n, 0n, "alien_foo_xq_1"], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r37-h2-rrip-alien-bare-xq", "xfn_o2r37_667", 1n, true, [0n, "xfn_o2r37_667"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [16n, 0n, "alien_xq_1"], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r37-h2-rrip-std-xclo-xsym", "xfn_o2r37_668", 1n, true, [0n, "xfn_o2r37_668"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [16n, 0n, "std_xclo:foo_xsym_1"], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r37-l2-quad-sa-main-tc", "xfn_o2r37_669", 0n, true, [0n, "xfn_o2r37_669"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [7n, 30n], [0n, ".Ldat_o2r37_669"], [47n, "rt_sa_main_tc"], [0n, 30n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r37-l2-quad-value-slot", "xfn_o2r37_670", 0n, true, [0n, "xfn_o2r37_670"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [7n, 30n], [0n, ".Ldat_o2r37_670"], [47n, "xsym_0"], [0n, 30n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r37-l2-quad-acr-global", "xfn_o2r37_671", 0n, true, [0n, "xfn_o2r37_671"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [7n, 30n], [0n, ".Ldat_o2r37_671"], [47n, "acr_o2r37_global"], [0n, 30n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirNeg("air-mir-neg-o2r37-l2-quad-undefined-numeric", "xfn_o2r37_672", 0n, true, [0n, "xfn_o2r37_672"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [7n, 30n], [0n, ".Ldat_o2r37_672"], [47n, 99999n], [0n, 30n], [1n, 4n, 5n], [19n, 5n], [21n])
+  ];
+}
+
+/** Two dump forms in one file: the first verifies, the second (never checked before) violates Rule P1. */
+/** @returns {readonly unknown[]} */
+function xavAirTrailingFormCase() {
+  return [
+    [
+      sym("air-module"),
+      sym("ok"),
+      [
+        sym("func"),
+        sym("f"),
+        [[sym("x"), sym("val")]],
+        sym("->"),
+        [sym("val")],
+        [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("ret"), sym("x")]]
+      ]
+    ],
+    [
+      sym("air-module"),
+      sym("bad"),
+      [
+        sym("func"),
+        sym("g"),
+        [[sym("x"), sym("val")]],
+        sym("->"),
+        [sym("val")],
+        [
+          sym("block"),
+          sym("entry"),
+          [[sym("x"), sym("val")]],
+          [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]],
+          [
+            sym("="),
+            [sym("r"), sym("val")],
+            [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]
+          ],
+          [
+            sym("="),
+            [sym("w"), sym("i64")],
+            [sym("l.load"), [sym("type"), sym("i64")], sym("p"), [sym("i"), 0n]]
+          ],
+          [sym("ret"), sym("r")]
+        ]
+      ]
+    ]
   ];
 }
 
@@ -10767,7 +19677,540 @@ function xavAirMirPositiveTests() {
     ),
     xavAmirPos("air-mir-pos-zero-guard-reuse", "xfn_apos8", 2n, true, [0n, "xfn_apos8"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [10n, 7n, 7n], [140n, "e", 0n], [141n, 0n], [28n, 0n, 0n], [5n, "e", 1n], [7n, 9n], [0n, 1n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-fixconst-guard", "xfn_apos9", 2n, true, [0n, "xfn_apos9"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 7n], [10n, 0n, 64n], [5n, "ne", 9n], [148n, 1n, 0n, 0n, 0n, 0n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirPos("air-mir-pos-zero-guard-copy", "xfn_apos10", 2n, true, [0n, "xfn_apos10"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 2n, 7n], [1n, 0n, 2n], [28n, 2n, 2n], [5n, "ne", 9n], [148n, 1n, 0n, 2n, 0n, 0n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n])
+    xavAmirPos("air-mir-pos-zero-guard-copy", "xfn_apos10", 2n, true, [0n, "xfn_apos10"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 2n, 7n], [1n, 0n, 2n], [28n, 2n, 2n], [5n, "ne", 9n], [148n, 1n, 0n, 2n, 0n, 0n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-frame-copy-fixed", "xfn_frame_fixed", 1n, true, [0n, "xfn_frame_fixed"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [14n, 1n, 5n, -16n], [4n, 7n, 7n], [3n, 1n, 0n, 7n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-frame-copy-overwritten", "xfn_frame_overwritten", 0n, true, [0n, "xfn_frame_overwritten"], [1n, 1n, 4n], [1n, 1n, 7n], [45n, 1n, 2n, 6n], [21n]),
+    xavAmirPos("air-mir-pos-frame-catch-enter", "xfn_frame_catch_enter", 0n, true, [0n, "xfn_frame_catch_enter"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 10n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 10n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [7n, 13n], [0n, 12n], [7n, 13n], [0n, 13n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-tc-extra-args", "xfn_tc_extra_args", 0n, true, [0n, "xfn_tc_extra_args"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 11n, 0n], [3n, 11n, 520n, 7n], [97n, 2n, 11n, 520n], [70n, 11n, 0n], [14n, 1n, 11n, 512n], [3n, 1n, 16n, 7n], [2n, 6n, 11n, 528n], [1n, 8n, 11n], [76n, "e", 8n, 11n], [3n, 8n, 536n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-catch-enter-sched", "xfn_catch_enter_sched", 0n, true, [0n, "xfn_catch_enter_sched"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 10n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 10n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [15n, 0n, 12n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [7n, 13n], [0n, 12n], [7n, 13n], [0n, 13n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-frame-mv-marker", "xfn_frame_mv_marker", 0n, true, [0n, "xfn_frame_mv_marker"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 11n, 2n], [71n, 216n, 11n], [14n, 11n, 5n, 16n], [71n, 224n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-frame-mv-marker-unframed", "xfn_frame_mv_marker_unframed", 0n, true, [0n, "xfn_frame_mv_marker_unframed"], [4n, 11n, 2n], [71n, 216n, 11n], [14n, 11n, 4n, 8n], [71n, 224n, 11n], [21n]),
+    xavAmirPos("air-mir-pos-r48-setcc-movzx-tc", "xfn_r48_pos_setcc_movzx_tc", 0n, true, [0n, "xfn_r48_pos_setcc_movzx_tc"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [20n, 7n], [70n, 2n, 0n], [10n, 7n, 0n], [140n, "e", 2n], [141n, 2n], [3n, 5n, -16n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r48-setcc-movzx-rbp", "xfn_r48_pos_setcc_movzx_rbp", 0n, true, [0n, "xfn_r48_pos_setcc_movzx_rbp"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [20n, 7n], [1n, 2n, 5n], [10n, 7n, 0n], [140n, "e", 2n], [141n, 2n], [3n, 5n, -16n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r48-bsf-cmove", "xfn_r48_pos_bsf_cmove", 0n, true, [0n, "xfn_r48_pos_bsf_cmove"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [20n, 7n], [70n, 2n, 0n], [163n, 1n, 1n], [4n, 11n, 64n], [78n, 2n, 1n], [76n, "e", 2n, 11n], [3n, 5n, -16n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r48-sandbox-fuel", "xfn_r48_pos_sandbox_fuel", 0n, true, [0n, "xfn_r48_pos_sandbox_fuel"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 11n, 328n], [12n, 11n, 1n], [71n, 328n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r48-ffi-hp-hl", "xfn_r48_pos_ffi_hp_hl", 0n, true, [0n, "xfn_r48_pos_ffi_hp_hl"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [71n, 70016n, 12n], [71n, 70024n, 13n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r48-tcb-public-slots", "xfn_r48_pos_tcb_public_slots", 0n, true, [0n, "xfn_r48_pos_tcb_public_slots"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 2n, 0n], [142n, 2n, 520n, 8n], [3n, 2n, 8696n, 7n], [142n, 2n, 200n, 3n], [3n, 2n, 232n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r48-extra-argc-counts", "xfn_r48_pos_extra_argc_counts", 0n, true, [0n, "xfn_r48_pos_extra_argc_counts"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [150n, 200n, 1024n], [70n, 2n, 0n], [142n, 2n, 200n, 5n], [150n, 200n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r48-handler-reload", "xfn_r48_pos_handler_reload", 3n, true, [0n, "xfn_r48_pos_handler_reload"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [9n, "rt_b_cons"], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r48-handler-rsp-scheduled", "xfn_r48_pos_handler_rsp_scheduled", 3n, true, [0n, "xfn_r48_pos_handler_rsp_scheduled"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [12n, 4n, 16n], [3n, 2n, 24n, 0n], [11n, 4n, 16n], [71n, 208n, 2n], [9n, "rt_b_cons"], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    cons(
+      "air-mir-pos-r34-mv-catch-return",
+      [
+        sym("xa-air-mir-dump"),
+        "pos",
+        null,
+        null,
+        [
+          [
+            "xfn_r34_pos_mv_thrower",
+            3n,
+            96n,
+            null,
+            [
+              [0n, "xfn_r34_pos_mv_thrower"],
+              [70n, 11n, 504n],
+              [22n, 4n, 11n],
+              [5n, "be", "rt_sb_stack_err"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 3n],
+              [18n, 3n],
+              [18n, 14n],
+              [18n, 15n],
+              [4n, 0n, 80n],
+              [4n, 7n, 80n],
+              [4n, 11n, 240n],
+              [4n, 2n, 160n],
+              [4n, 1n, 240n],
+              [70n, 9n, 208n],
+              [10n, 9n, 0n],
+              [5n, "e", "rt_unwind_return"],
+              [70n, 0n, 65496n],
+              [10n, 0n, 0n],
+              [5n, "e", 2228n],
+              [18n, 7n],
+              [18n, 2n],
+              [18n, 1n],
+              [18n, 8n],
+              [18n, 9n],
+              [1n, 10n, 4n],
+              [31n, 4n, -16n],
+              [18n, 10n],
+              [12n, 4n, 8n],
+              [2n, 7n, 9n, 8n],
+              [1n, 6n, 9n],
+              [9n, "rt_arena_unwind_to"],
+              [11n, 4n, 8n],
+              [19n, 10n],
+              [1n, 4n, 10n],
+              [19n, 9n],
+              [19n, 8n],
+              [19n, 1n],
+              [19n, 2n],
+              [19n, 7n],
+              [0n, 2228n],
+              [4n, 11n, 3n],
+              [71n, 216n, 11n],
+              [2n, 10n, 9n, 16n],
+              [71n, 224n, 10n],
+              [2n, 10n, 9n, 0n],
+              [71n, 208n, 10n],
+              [2n, 5n, 9n, 8n],
+              [2n, 4n, 9n, 16n],
+              [2n, 11n, 9n, 24n],
+              [1n, 0n, 7n],
+              [60n, 11n]
+            ]
+          ],
+          [
+            "xfn_r34_pos_mv_catcher",
+            5n,
+            112n,
+            null,
+            [
+              [0n, "xfn_r34_pos_mv_catcher"],
+              [70n, 11n, 504n],
+              [22n, 4n, 11n],
+              [5n, "be", "rt_sb_stack_err"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 5n],
+              [18n, 3n],
+              [18n, 14n],
+              [18n, 15n],
+              [20n, 7n],
+              [20n, 7n],
+              [12n, 4n, 64n],
+              [9n, "rt_arena_enter"],
+              [70n, 1n, 208n],
+              [10n, 1n, 0n],
+              [5n, "e", 2232n],
+              [14n, 2n, 1n, 32n],
+              [70n, 0n, 0n],
+              [11n, 0n, 63392n],
+              [22n, 2n, 0n],
+              [5n, "ae", 2234n],
+              [7n, 2233n],
+              [0n, 2232n],
+              [70n, 2n, 0n],
+              [11n, 2n, 8704n],
+              [0n, 2233n],
+              [3n, 2n, 0n, 1n],
+              [3n, 2n, 8n, 5n],
+              [3n, 2n, 16n, 4n],
+              [15n, 0n, 2230n],
+              [3n, 2n, 24n, 0n],
+              [71n, 208n, 2n],
+              [9n, "xfn_r34_pos_mv_thrower"],
+              [163n, 3n, 3n],
+              [163n, 14n, 14n],
+              [163n, 15n, 15n],
+              [70n, 11n, 208n],
+              [2n, 11n, 11n, 0n],
+              [71n, 208n, 11n],
+              [163n, 2n, 2n],
+              [7n, 2231n],
+              [0n, 2230n],
+              [2n, 15n, 5n, -32n],
+              [70n, 11n, 224n],
+              [22n, 11n, 4n],
+              [5n, "ne", 2235n],
+              [3n, 5n, -64n, 0n],
+              [70n, 11n, 216n],
+              [4n, 0n, 7n],
+              [10n, 11n, 1n],
+              [76n, "le", 2n, 0n],
+              [10n, 11n, 2n],
+              [76n, "le", 1n, 0n],
+              [1n, 11n, 1n],
+              [1n, 1n, 2n],
+              [1n, 2n, 11n],
+              [2n, 0n, 5n, -64n],
+              [7n, 2236n],
+              [0n, 2235n],
+              [4n, 1n, 7n],
+              [4n, 2n, 7n],
+              [0n, 2236n],
+              [163n, 11n, 11n],
+              [71n, 224n, 11n],
+              [1n, 3n, 0n],
+              [1n, 14n, 1n],
+              [0n, 2231n],
+              [4n, 6n, 7n],
+              [14n, 11n, 12n, 72n],
+              [22n, 11n, 13n],
+              [5n, "a", 2237n],
+              [1n, 0n, 12n],
+              [11n, 12n, 24n],
+              [0n, 2238n],
+              [142n, 0n, 0n, 6152n],
+              [3n, 0n, 8n, 2n],
+              [3n, 0n, 16n, 6n],
+              [14n, 2n, 0n, 1n],
+              [1n, 0n, 12n],
+              [11n, 12n, 24n],
+              [142n, 0n, 0n, 6152n],
+              [3n, 0n, 8n, 14n],
+              [3n, 0n, 16n, 2n],
+              [14n, 2n, 0n, 1n],
+              [1n, 0n, 12n],
+              [11n, 12n, 24n],
+              [142n, 0n, 0n, 6152n],
+              [3n, 0n, 8n, 3n],
+              [3n, 0n, 16n, 2n],
+              [14n, 7n, 0n, 1n],
+              [4n, 3n, 7n],
+              [4n, 14n, 7n],
+              [4n, 15n, 7n],
+              [163n, 11n, 11n],
+              [71n, 224n, 11n],
+              [9n, "rt_arena_exit"],
+              [150n, 224n, 0n],
+              [2n, 3n, 5n, -16n],
+              [2n, 14n, 5n, -24n],
+              [2n, 15n, 5n, -32n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n],
+              [0n, 2234n],
+              [9n, "rt_err_catch_depth"],
+              [75n],
+              [0n, 2237n],
+              [3n, 5n, -40n, 2n],
+              [3n, 5n, -48n, 6n],
+              [4n, 7n, 72n],
+              [9n, "rt_alloc"],
+              [2n, 2n, 5n, -40n],
+              [142n, 5n, -40n, 7n],
+              [2n, 6n, 5n, -48n],
+              [142n, 5n, -48n, 7n],
+              [14n, 12n, 0n, 24n],
+              [7n, 2238n]
+            ]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-pos-r34-sv-catch-return",
+      [
+        sym("xa-air-mir-dump"),
+        "pos",
+        null,
+        null,
+        [
+          [
+            "xfn_r34_pos_sv_thrower",
+            3n,
+            96n,
+            null,
+            [
+              [0n, "xfn_r34_pos_sv_thrower"],
+              [70n, 11n, 504n],
+              [22n, 4n, 11n],
+              [5n, "be", "rt_sb_stack_err"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 3n],
+              [18n, 3n],
+              [18n, 14n],
+              [18n, 15n],
+              [1n, 3n, 7n],
+              [13n, 7n, 7n],
+              [5n, "ne", 2245n],
+              [10n, 7n, 16n],
+              [5n, "e", 2246n],
+              [0n, 2247n],
+              [1n, 0n, 3n],
+              [150n, 224n, 0n],
+              [2n, 3n, 5n, -16n],
+              [2n, 14n, 5n, -24n],
+              [2n, 15n, 5n, -32n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n],
+              [0n, 2246n],
+              [150n, 224n, 0n],
+              [1n, 7n, 3n],
+              [7n, "rt_unwind_return"],
+              [0n, 2245n],
+              [4n, 6n, 16n],
+              [9n, "rt_b_num_eq"],
+              [10n, 0n, 7n],
+              [5n, "ne", 2246n],
+              [7n, 2247n]
+            ]
+          ],
+          [
+            "xfn_r34_pos_sv_catcher",
+            5n,
+            112n,
+            null,
+            [
+              [0n, "xfn_r34_pos_sv_catcher"],
+              [70n, 11n, 504n],
+              [22n, 4n, 11n],
+              [5n, "be", "rt_sb_stack_err"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 5n],
+              [18n, 3n],
+              [18n, 14n],
+              [18n, 15n],
+              [20n, 7n],
+              [20n, 7n],
+              [1n, 3n, 7n],
+              [70n, 1n, 208n],
+              [10n, 1n, 0n],
+              [5n, "e", 2233n],
+              [14n, 2n, 1n, 32n],
+              [70n, 0n, 0n],
+              [11n, 0n, 63392n],
+              [22n, 2n, 0n],
+              [5n, "ae", 2235n],
+              [7n, 2234n],
+              [0n, 2233n],
+              [70n, 2n, 0n],
+              [11n, 2n, 8704n],
+              [0n, 2234n],
+              [3n, 2n, 0n, 1n],
+              [3n, 2n, 8n, 5n],
+              [3n, 2n, 16n, 4n],
+              [15n, 0n, 2231n],
+              [3n, 2n, 24n, 0n],
+              [71n, 208n, 2n],
+              [9n, "rt_b_make_map"],
+              [1n, 14n, 0n],
+              [15n, 6n, "xclo_lam_f192_0"],
+              [11n, 6n, 4n],
+              [1n, 7n, 0n],
+              [1n, 2n, 3n],
+              [9n, "rt_fbip_map_put"],
+              [1n, 2n, 0n],
+              [4n, 6n, 7n],
+              [14n, 11n, 12n, 24n],
+              [22n, 11n, 13n],
+              [5n, "a", 2236n],
+              [1n, 0n, 12n],
+              [1n, 12n, 11n],
+              [0n, 2237n],
+              [142n, 0n, 0n, 6152n],
+              [3n, 0n, 8n, 2n],
+              [3n, 0n, 16n, 6n],
+              [14n, 3n, 0n, 1n],
+              [70n, 11n, 208n],
+              [2n, 11n, 11n, 0n],
+              [71n, 208n, 11n],
+              [1n, 0n, 3n],
+              [7n, 2232n],
+              [0n, 2231n],
+              [150n, 224n, 0n],
+              [0n, 2232n],
+              [150n, 224n, 0n],
+              [2n, 3n, 5n, -16n],
+              [2n, 14n, 5n, -24n],
+              [2n, 15n, 5n, -32n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n],
+              [0n, 2235n],
+              [9n, "rt_err_catch_depth"],
+              [75n],
+              [0n, 2236n],
+              [3n, 5n, -40n, 2n],
+              [3n, 5n, -48n, 6n],
+              [4n, 7n, 24n],
+              [9n, "rt_alloc"],
+              [2n, 2n, 5n, -40n],
+              [142n, 5n, -40n, 7n],
+              [2n, 6n, 5n, -48n],
+              [142n, 5n, -48n, 7n],
+              [7n, 2237n]
+            ]
+          ]
+        ]
+      ]
+    ),
+    xavAmirPos("air-mir-pos-r34-tc-clean-loads", "xfn_r34_pos_tc_clean", 0n, true, [0n, "xfn_r34_pos_tc_clean"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [12n, 4n, 40n], [70n, 0n, 320n], [3n, 5n, -16n, 0n], [70n, 10n, 16n], [3n, 5n, -24n, 10n], [70n, 10n, 32n], [3n, 5n, -32n, 10n], [70n, 11n, 65496n], [3n, 5n, -40n, 11n], [70n, 2n, 0n], [2n, 1n, 2n, 328n], [3n, 5n, -48n, 1n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    cons(
+      "air-pos-r48-builtin-clo-shm-ffi",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          null,
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            null,
+            [sym("="), [sym("a"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("shm-ring-attach")]]],
+            [sym("="), [sym("b"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("shm-ring-call")]]],
+            [sym("="), [sym("c"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("shm-ring-close")]]],
+            [sym("="), [sym("d"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("ffi-read-i64")]]],
+            [sym("="), [sym("e"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("ffi-write-bytes")]]],
+            [sym("="), [sym("g"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("ffi-ptr-null?")]]],
+            [sym("ret"), sym("a")]
+          ]
+        ]
+      ]
+    ),
+    xavAmirPos("air-mir-pos-r28-self-tailguard", "xfn_r28_pos_1", 0n, true, [0n, "xfn_r28_pos_1"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 4n, 5n], [19n, 5n], [15n, 11n, "xfn_r28_pos_1"], [4n, 0n, 8n], [7n, "rt_tail_guard"]),
+    xavAmirPos("air-mir-pos-r28-handler-r11-rewritten", "xfn_r28_pos_2", 1n, true, [0n, "xfn_r28_pos_2"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [4n, 7n, 7n], [9n, "rt_b_cons"], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 11n, 7n], [3n, 5n, -16n, 11n], [1n, 7n, 0n], [9n, "rt_b_cons"], [9n, "rt_type_err"]),
+    cons(
+      "air-mir-pos-r28-jtbl-dispatch-arms",
+      [
+        sym("xa-air-mir-dump"),
+        "pos",
+        null,
+        null,
+        [
+          [
+            "xfn_r28_pos_3",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r28_pos_3"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [4n, 1n, 0n],
+              [15n, 10n, "xjtbl_14"],
+              [44n, 11n, 10n, 1n],
+              [60n, 11n],
+              [0n, "xjta_14"],
+              [4n, 0n, 7n],
+              [7n, 50n],
+              [0n, "xjtd_14"],
+              [4n, 0n, 15n],
+              [0n, 50n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-pos-r31-alloc-clo-entry",
+      [
+        sym("xa-air-mir-dump"),
+        "pos",
+        null,
+        null,
+        [
+          [
+            "xfn_r31_pos_1",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r31_pos_1"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [15n, 7n, "xfn_r31_pos_1b"],
+              [4n, 6n, 8n],
+              [4n, 2n, 0n],
+              [4n, 1n, 7n],
+              [9n, "rt_alloc_clo"],
+              [15n, 11n, "xfn_r31_pos_1b"],
+              [1n, 10n, 11n],
+              [14n, 9n, 10n, 0n],
+              [59n, 9n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          ["xfn_r31_pos_1b", 0n, 80n, true, [[0n, "xfn_r31_pos_1b"], [4n, 0n, 7n], [21n]]]
+        ]
+      ]
+    ),
+    xavAmirPos("air-mir-pos-r31-static-tags-and-heap-entry", "xfn_r31_pos_2", 2n, true, [0n, "xfn_r31_pos_2"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [15n, 1n, "xstr_r31_pos_2"], [4n, 2n, 328n], [14n, 6n, 1n, 2n], [3n, 5n, -24n, 6n], [15n, 0n, "xclo_r31_pos_2"], [11n, 0n, 4n], [3n, 5n, -32n, 0n], [9n, "rt_b_cons"], [15n, 11n, "xfn_r31_pos_2"], [3n, 0n, 8n, 11n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r31-code-free-tc-loads", "xfn_r31_pos_3", 0n, true, [0n, "xfn_r31_pos_3"], [70n, 11n, 504n], [22n, 4n, 11n], [5n, "be", "rt_sb_stack_err"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 10n, 224n], [22n, 10n, 4n], [70n, 11n, 216n], [70n, 9n, 0n], [70n, 8n, 208n], [2n, 7n, 9n, 16n], [2n, 6n, 9n, 504n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    cons(
+      "air-mir-pos-r31-jtbl-restore-gap",
+      [
+        sym("xa-air-mir-dump"),
+        "pos",
+        null,
+        null,
+        [
+          [
+            "xfn_r31_pos_4",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r31_pos_4"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 1n],
+              [12n, 4n, 8n],
+              [142n, 5n, -16n, 7n],
+              [3n, 5n, -16n, 0n],
+              [4n, 0n, 1n],
+              [10n, 0n, 2n],
+              [5n, "ae", "xjtd_r31_pos_4"],
+              [15n, 11n, "xjtbl_r31_pos_4"],
+              [44n, 11n, 11n, 0n],
+              [2n, 0n, 5n, -16n],
+              [60n, 11n],
+              [0n, "xjta_r31_pos_4"],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n],
+              [0n, "xjtd_r31_pos_4"],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ],
+            [["xjtbl_r31_pos_4", "xjta_r31_pos_4", "xjtd_r31_pos_4"]]
+          ]
+        ]
+      ]
+    ),
+    xavAmirPos("air-mir-pos-r33-rip-data-allowlist", "xfn_r33_pos_1", 0n, true, [0n, "xfn_r33_pos_1"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [16n, 0n, "xsym_r33_pos_1"], [16n, 11n, "rt_has_avx2_fma"], [28n, 11n, 11n], [16n, 11n, "xpc_33_c"], [11n, 11n, 1n], [17n, "xpc_33_c", 11n], [15n, 10n, "xstr_r33_pos_1"], [11n, 10n, 2n], [2n, 11n, 10n, -2n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r33-local-dot-label", "xfn_r33_pos_2", 0n, true, [0n, "xfn_r33_pos_2"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [10n, 7n, 7n], [5n, "e", ".Lr33_skip"], [4n, 0n, 7n], [7n, "xjtd_r33_pos_2"], [0n, ".Lr33_skip"], [1n, 0n, 7n], [0n, "xjtd_r33_pos_2"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-o2r37-xclo-xfn-name-tag", "xfn_o2r37_pos_1", 1n, true, [0n, "xfn_o2r37_pos_1"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [15n, 0n, "xclo:foo_xfn_1"], [11n, 0n, 4n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-o2r37-std-static-tags", "xfn_o2r37_pos_2", 2n, true, [0n, "xfn_o2r37_pos_2"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [12n, 4n, 16n], [142n, 5n, -16n, 7n], [142n, 5n, -24n, 7n], [15n, 0n, "std_xclo:foo_xfn_1"], [11n, 0n, 4n], [3n, 5n, -16n, 0n], [15n, 0n, "std_xstr_1"], [11n, 0n, 2n], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-o2r37-prefixed-value-slots", "xfn_o2r37_pos_3", 2n, true, [0n, "xfn_o2r37_pos_3"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [12n, 4n, 16n], [142n, 5n, -16n, 7n], [142n, 5n, -24n, 7n], [16n, 0n, "std_xsym_1"], [3n, 5n, -16n, 0n], [16n, 0n, "o1a2b3c4d_2_xq_3"], [3n, 5n, -24n, 0n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-o2r37-entries-named-like-data", "xfn_o2r37_pos_4", 0n, true, [0n, "xfn_o2r37_pos_4"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [15n, 11n, "xfn:foo_xjtbl_1"], [59n, 11n], [15n, 11n, "std_xfn:foo_xclo_1"], [59n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-o2r37-quad-label-lrip-classes", "xfn_o2r37_pos_5", 0n, true, [0n, "xfn_o2r37_pos_5"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [7n, 30n], [0n, ".Ldat_o2r37_pos_5"], [47n, "xstr_0"], [47n, "xfn_o2r37_pos_5"], [47n, "std_xclo:foo_xfn_1"], [0n, 30n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    cons(
+      "air-pos-r28-builtin-clo-strbuf-fd",
+      [
+        sym("air-module"),
+        sym("m"),
+        [
+          sym("func"),
+          sym("f"),
+          null,
+          sym("->"),
+          [sym("val")],
+          [
+            sym("block"),
+            sym("entry"),
+            null,
+            [sym("="), [sym("a"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("strbuf-new")]]],
+            [sym("="), [sym("b"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("bytes-find-non-ascii")]]],
+            [sym("="), [sym("c"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("sys-fd-read-ptr")]]],
+            [sym("="), [sym("d"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-copy-str")]]],
+            [sym("="), [sym("e"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("ffi-memcpy")]]],
+            [sym("ret"), sym("a")]
+          ]
+        ]
+      ]
+    )
   ];
 }
 
@@ -10891,7 +20334,7 @@ function xavAirNegExpected() {
     ),
     cons(
       "air-mir-neg-r5-9-codeptr-gc",
-      "xfn_aneg35@9: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg35@8: rip-relative label address escapes into a frame slot"
     ),
     cons("air-mir-neg-rev-h1-epilogue-add-rsp-rbp", "xfn_aneg36@8: invalid add rsp, 8"),
     cons(
@@ -10916,7 +20359,7 @@ function xavAirNegExpected() {
     ),
     cons(
       "air-mir-neg-rev-m2-xstr-code-lbl",
-      "xfn_aneg42@11: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg42@7: forbidden label definition outside the user code namespaces: xstr_mir_code"
     ),
     cons(
       "air-mir-neg-gcd-count-covers-uninit",
@@ -10990,26 +20433,32 @@ function xavAirNegExpected() {
     ),
     cons(
       "air-mir-neg-n22-rbp-write-no-catch-prov",
-      "xfn_aneg61@14: unauthorized write to frame pointer rbp"
+      "xfn_aneg61@13: catch chain gs:[208] set to a value that is not a catch record"
     ),
     cons(
       "air-mir-neg-n22-rbp-write-r9-clobbered",
-      "xfn_aneg62@17: unauthorized write to frame pointer rbp"
+      "xfn_aneg62@16: catch chain gs:[208] set to a value that is not a catch record"
     ),
     cons(
       "air-mir-neg-n22-rbp-write-bad-merge",
-      "xfn_aneg63@22: unauthorized write to frame pointer rbp"
+      "xfn_aneg63@21: catch chain gs:[208] set to a value that is not a catch record"
     ),
-    cons("air-mir-neg-n22-tail-missing-jmp", "xfn_aneg64@16: unauthorized write to frame pointer rbp"),
+    cons(
+      "air-mir-neg-n22-tail-missing-jmp",
+      "xfn_aneg64@13: frame-derived address escapes through a memory store"
+    ),
     cons("air-mir-neg-n22-arena-and-rsp-no-prov", "xfn_aneg65@14: unauthorized write to rsp"),
-    cons("air-mir-neg-n22-arena-wrong-callee", "xfn_aneg66@16: unauthorized write to rsp"),
+    cons(
+      "air-mir-neg-n22-arena-wrong-callee",
+      "xfn_aneg66@14: thread-context address escapes through push"
+    ),
     cons(
       "air-mir-neg-n22-mv-recv-unguarded-rdx",
-      "xfn_aneg67@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+      "xfn_aneg67@35: R1 violation: raw unboxed value in callee-saved GC root reg"
     ),
     cons(
       "air-mir-neg-n22-mv-cmov-raw-launder",
-      "xfn_aneg68@21: R1 violation: raw unboxed value in callee-saved GC root reg"
+      "xfn_aneg68@43: R1 violation: raw unboxed value in callee-saved GC root reg"
     ),
     cons("air-mir-neg-jtbl-own-arm-raw", "R1 violation: raw/uninit value live in GC-root slot"),
     cons("air-mir-neg-jtbl-alias-raw", "R1 violation: raw/uninit value live in GC-root slot"),
@@ -11043,7 +20492,7 @@ function xavAirNegExpected() {
     cons("air-mir-neg-r203-tc-unaligned-233", "R1 violation: raw/uninit value live in GC-root slot"),
     cons(
       "air-mir-neg-r203-tc-unaligned-260-launder",
-      "R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg95@12: frame-derived address escapes through a memory store"
     ),
     cons(
       "air-mir-neg-r203-unframed-rsp-overlap-launder",
@@ -11150,7 +20599,7 @@ function xavAirNegExpected() {
     ),
     cons(
       "air-mir-neg-pop-rbp-launder",
-      "xfn_aneg134@13: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg134@12: frame-derived address escapes through a memory store"
     ),
     cons(
       "air-mir-neg-unframed-caller-arg-launder",
@@ -11170,80 +20619,80 @@ function xavAirNegExpected() {
     ),
     cons(
       "air-mir-neg-fx-slot-overwritten-raw",
-      "xfn_aneg126@22: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg136@22: R1 violation: raw/uninit value live in GC-root slot"
     ),
     cons(
       "air-mir-neg-fx-slot-merge-tagged",
-      "xfn_aneg127@23: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg137@23: R1 violation: raw/uninit value live in GC-root slot"
     ),
     cons(
       "air-mir-neg-fx-guard-slot-other-slot",
-      "xfn_aneg128@15: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg138@15: R1 violation: raw/uninit value live in GC-root slot"
     ),
     cons(
       "air-mir-neg-fx-flag-polarity",
-      "xfn_aneg129@24: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg139@24: R1 violation: raw/uninit value live in GC-root slot"
     ),
     cons(
       "air-mir-neg-fx-flag-witness-killed",
-      "xfn_aneg130@24: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg140@24: R1 violation: raw/uninit value live in GC-root slot"
     ),
     cons(
       "air-mir-neg-fx-flag-sete-ne",
-      "xfn_aneg131@24: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg141@24: R1 violation: raw/uninit value live in GC-root slot"
     ),
     cons(
       "air-mir-neg-fx-flag-redefined",
-      "xfn_aneg132@24: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg142@24: R1 violation: raw/uninit value live in GC-root slot"
     ),
     cons("air-mir-neg-empty-air-with-mir", "[neg AIR-H] air-module contains zero functions"),
     cons(
       "air-mir-neg-fx-guard-rbp-copy",
-      "xfn_aneg134@11: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg144@10: frame-derived address escapes through a memory store"
     ),
     cons(
       "air-mir-neg-fx-guard-alloc-copy",
-      "xfn_aneg135@11: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg145@11: R1 violation: raw/uninit value live in GC-root slot"
     ),
     cons(
       "air-mir-neg-fx-slot-rbp-copy",
-      "xfn_aneg136@13: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg146@10: frame-derived address escapes through a memory store"
     ),
     cons(
       "air-mir-neg-fx-guard-slot-raw-slot",
-      "xfn_aneg137@16: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg147@16: R1 violation: raw/uninit value live in GC-root slot"
     ),
     cons(
       "air-mir-neg-copy-eq-handler-path",
-      "xfn_aneg138@21: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg148@45: R1 violation: raw/uninit value live in GC-root slot"
     ),
     cons(
       "air-mir-neg-fx-flag-handler-path",
-      "xfn_aneg139@24: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg149@48: R1 violation: raw/uninit value live in GC-root slot"
     ),
     cons(
       "air-mir-neg-fx-slot-stale-at-handler",
-      "xfn_aneg140@22: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg150@45: R1 violation: raw/uninit value live in GC-root slot"
     ),
     cons(
       "air-mir-neg-fx-guard-rbp-imul-launder",
-      "xfn_aneg141@13: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg151@12: frame-derived address escapes through a memory store"
     ),
     cons(
       "air-mir-neg-fx-guard-alloc-imul-launder",
-      "xfn_aneg142@13: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg152@13: R1 violation: raw/uninit value live in GC-root slot"
     ),
     cons(
       "air-mir-neg-fx-slot-rbp-imul-launder",
-      "xfn_aneg143@15: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg153@12: frame-derived address escapes through a memory store"
     ),
     cons(
       "air-mir-neg-zero-guard-polarity",
-      "xfn_aneg144@13: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg154@13: R1 violation: raw/uninit value live in GC-root slot"
     ),
     cons(
       "air-mir-neg-zero-guard-rbp-copy",
-      "xfn_aneg145@13: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg155@12: frame-derived address escapes through a memory store"
     ),
     cons(
       "air-mir-neg-fixconst-guard-nontag0",
@@ -11267,9 +20716,1890 @@ function xavAirNegExpected() {
     ),
     cons(
       "air-mir-neg-rdgsbase-launder",
-      "xfn_aneg151@10: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg151@8: forbidden rdgsbase: the GS base is the thread-context pointer"
     ),
-    cons("air-mir-neg-wrgsbase-bad-reg", "xfn_aneg152@7: invalid FSGSBASE reg operand in op 178")
+    cons("air-mir-neg-wrgsbase-bad-reg", "xfn_aneg152@7: invalid FSGSBASE reg operand in op 178"),
+    cons("air-neg-r16-addr-dst-i64", "f/entry: l.addr must produce exactly 1 ptr destination"),
+    cons("air-neg-r16-addr-dst-val", "f/entry: l.addr must produce exactly 1 ptr destination"),
+    cons("air-neg-r16-unknown-op", "f/entry: unknown AIR op 'h.bogus.alloc'"),
+    cons(
+      "air-neg-r16-priv-ptr-launder",
+      "f/entry: privileged AIR op 'l.ptr.to.i64' requires a privileged module"
+    ),
+    cons(
+      "air-neg-r16-priv-val-from-bits",
+      "f/entry: privileged AIR op 'l.val.from.i64' requires a privileged module"
+    ),
+    cons("air-neg-r16-edge-ptr-to-i64", "f/entry: edge to 'nxt' operand 0 must be i64 (got ptr)"),
+    cons("air-neg-r16-ret-raw-bits", "f/entry: ret operand 0 must be val (got i64)"),
+    cons("air-neg-r16-call-arg-type", "f/entry: call argument operand 0 must be val (got i64)"),
+    cons("air-neg-r16-br-val-cond", "f/entry: br condition must be b1 (got val)"),
+    cons(
+      "air-neg-r16-entry-extra-param",
+      "f: entry block parameters must be empty or mirror the function parameters"
+    ),
+    cons("air-neg-r16-tag-non-ptr", "f/entry: l.tag operand must be ptr (got i64)"),
+    cons("air-neg-r16-const-ptr-dst", "f/entry: h.const must produce exactly 1 val destination"),
+    cons("air-neg-r16-op-arity", "f/entry: AIR op 'h.add' arity mismatch (got 3 operands)"),
+    cons("air-neg-r16-empty-dump", "empty xa-air-mir-dump (no AIR or MIR input)"),
+    cons("air-neg-r16-unknown-item", "unknown air-module item: (junk 1)"),
+    cons("air-mir-neg-r16-bigint-imm64", "xfn_aneg171@11: R3 violation: ret with non-zero rsp=-8"),
+    cons(
+      "air-neg-r16-ptr-through-memory",
+      "f/entry: l.store moves a raw ptr through memory or the TC block, which Rule P1 cannot track"
+    ),
+    cons("air-neg-r16-trailing-form", "unexpected top-level forms after the AIR dump in self-test"),
+    cons("air-neg-r26-h1-ptr-via-i64-memory", "f/entry: l.store stored value must be i64 (got ptr)"),
+    cons("air-neg-r26-h1-load-ptr-dst", "f/entry: l.load destination type ptr mismatches (type i64)"),
+    cons("air-neg-r26-h1-xchg-ptr", "f/entry: l.xchg value must be i64 (got ptr)"),
+    cons("air-neg-r26-h2-tc-ptr-launder", "f/entry: Unknown or invalid TC slot in l.tc.store"),
+    cons(
+      "air-neg-r26-h2-tc-public-slot-ptr",
+      "f/entry: l.tc.store cannot store a raw ptr (it would leave SSA and escape Rule P1)"
+    ),
+    cons(
+      "air-neg-r26-h2-tc-ptr-dst",
+      "f/entry: l.tc.load cannot define a ptr destination (a raw ptr never crosses the TC block)"
+    ),
+    cons(
+      "air-neg-r26-h2-tc-scanned-raw",
+      "f/entry: Cannot store non-val type i64 into GC-scanned TC slot extra-args"
+    ),
+    cons(
+      "air-neg-r26-h2-tc-privileged-slot",
+      "f/entry: l.tc.load on privileged TC slot requires privileged module: nursery-start"
+    ),
+    cons("air-neg-r26-h3-bitcast-val", "f/entry: Illegal l.bitcast between i64 and val"),
+    cons("air-neg-r26-h3-raw-int-ptr", "f/entry: l.add operand 0 must be raw-int (got ptr)"),
+    cons("air-neg-r26-h3-raw-int-val-dst", "f/entry: l.add must produce exactly 1 raw-int destination"),
+    cons("air-neg-r26-h3-select-val", "f/entry: l.select arm types must match its destination type"),
+    cons(
+      "air-neg-r26-m1-tailcall-ret-type",
+      "f/entry: tailcall to g return types do not match the caller's result types"
+    ),
+    cons(
+      "air-neg-r26-l1-call-rt-ptr-dst",
+      "f/entry: call.rt cannot define a ptr destination (its result types are unchecked)"
+    ),
+    cons("air-neg-r26-l1-call-clo-ptr-dst", "f/entry: call.clo destination 'p' must be val (got ptr)"),
+    cons(
+      "air-neg-r26-l1-handler-omit-unit",
+      "hnd/entry: handler edge to 'hnd' omits its arguments but the target has non-val parameters"
+    ),
+    cons("air-neg-r26-nogc-call-rt", "f/entry: Rule P1 violation: derived ptr 'p' used after safepoint"),
+    cons(
+      "air-neg-r26-nogc-tailcall-rt",
+      "f/entry: Rule P1 violation: live heap ptr 'p' passed to safepointing tailcall.rt"
+    ),
+    cons(
+      "air-neg-r26-privileged-module",
+      "air-module declares the privileged attr: alien-ir-verify checks unprivileged modules only"
+    ),
+    cons("air-neg-r26-catch-ret-ptr", "f/entry: h.catch-ret operand 0 must be val (got ptr)"),
+    cons("air-neg-r26-switch-ptr", "f/entry: switch scrutinee must be val-or-raw-int (got ptr)"),
+    cons("air-neg-r26-zext-val-dst", "f/entry: l.zext must produce exactly 1 raw-int destination"),
+    cons("air-neg-r26-fadd-val-dst", "f/entry: l.fadd must produce exactly 1 float destination"),
+    cons("air-neg-r26-closure-capture-ptr", "f/entry: h.clo.new operand 1 must be val (got ptr)"),
+    cons(
+      "air-neg-r26-closure-raw-sig",
+      "f/entry: h.clo.new target g must have an all-val signature (closure calls are untyped)"
+    ),
+    cons(
+      "air-neg-r26-ptr-result-sig",
+      "f: function result cannot be a raw ptr (Rule P1 tracks ptrs within one function only)"
+    ),
+    cons(
+      "air-neg-r26-call-unknown-fn",
+      "f/entry: call target must be a function of this module (got ext_fn)"
+    ),
+    cons(
+      "air-neg-r26-tailcall-unknown-fn",
+      "f/entry: tailcall target must be a function of this module (got ext_fn)"
+    ),
+    cons("air-neg-r26-cycles-val-dst", "f/entry: l.cycles must produce exactly 1 i64 destination"),
+    cons("air-neg-r26-term-as-inst", "f/entry: terminator 'unreachable' used as an instruction"),
+    cons(
+      "air-neg-r26-invalid-dst-type",
+      "f/entry: call.rt destination 'p' has invalid AIR type pointer"
+    ),
+    cons("air-neg-r26-var-results-raw", "f: var-results requires eight val result slots"),
+    cons(
+      "air-neg-r26-ret-guard-raw-target",
+      "f/entry: tailcall.rt ret-guard target must return tagged val: rt_raw_word"
+    ),
+    cons(
+      "air-neg-r26-catch-enter-non-blk",
+      "f/entry: h.catch.enter requires exactly 1 (blk HANDLER) argument"
+    ),
+    cons("air-neg-r26-cas-ptr", "f/entry: l.cas new value must be i64 (got ptr)"),
+    cons("air-neg-r26-store-wb-raw", "f/entry: l.store.wb value must be val (got i64)"),
+    cons("air-neg-r26-h-op-ptr-arg", "f/entry: h.cons operand 0 must be val (got ptr)"),
+    cons(
+      "air-neg-r26-handler-ptr-param",
+      "f/entry: handler block 'hnd' cannot take a raw ptr parameter (it is entered after a safepoint)"
+    ),
+    cons(
+      "air-neg-r29-h1-dead-priv-op",
+      "f/dead: privileged AIR op 'l.hp.set' requires a privileged module"
+    ),
+    cons("air-neg-r29-h1-dead-type-err", "f/dead: l.add must produce exactly 1 raw-int destination"),
+    cons("air-neg-r29-h1-dead-unknown-op", "f/dead: unknown AIR op 'l.bogus.dead'"),
+    cons("air-neg-r29-h2-clo-new-raw-cap", "f/entry: h.clo.new operand 1 must be val (got i64)"),
+    cons(
+      "air-neg-r29-h2-clo-new-unknown-fn",
+      "f/entry: h.clo.new target must be a module function or 0-capture builtin closure (got nonexistent_rt_fn)"
+    ),
+    cons(
+      "air-neg-r29-h2-clo-new-builtin-cap",
+      "f/entry: h.clo.new target must be a module function or 0-capture builtin closure (got car)"
+    ),
+    cons("air-neg-r29-h2-call-clo-raw-dst", "f/entry: call.clo destination 'r' must be val (got i64)"),
+    cons("air-neg-r29-h2-call-clo-raw-arg", "f/entry: call.clo operand 1 must be val (got i64)"),
+    cons("air-neg-r29-h2-call-clo-raw-callee", "f/entry: call.clo operand 0 must be val (got i64)"),
+    cons(
+      "air-neg-r29-h2-tailcall-clo-raw-ret",
+      "f/entry: tailcall.clo requires an all-val caller return signature"
+    ),
+    cons("air-neg-r29-h2-tailcall-clo-raw-arg", "f/entry: tailcall.clo operand 1 must be val (got i64)"),
+    cons("air-neg-r29-h2-mv-call-raw-dst", "f/entry: h.mv.call destination 'r' must be val (got i64)"),
+    cons("air-neg-r29-h2-mv-call-raw-arg", "f/entry: h.mv.call operand 1 must be val (got i64)"),
+    cons(
+      "air-neg-r29-h2-arena-exit-raw-dst",
+      "f/entry: h.arena.exit destination 'r' must be val (got i64)"
+    ),
+    cons(
+      "air-neg-r29-l1-struct-get-raw-dst",
+      "f/entry: h.struct.get must produce exactly 1 val destination"
+    ),
+    cons("air-neg-r29-l1-case-raw-scrut", "f/entry: h.case scrutinee must be val (got i64)"),
+    cons("air-neg-r29-l1-case-raw-dst", "f/entry: h.case destination 'r' must be val (got i64)"),
+    cons("air-mir-neg-frame-copy-sib-base", "xfn_frame_sib_base@6: forbidden SIB store via rcx"),
+    cons(
+      "air-mir-neg-frame-copy-sib-index",
+      "xfn_frame_sib_index@6: forbidden SIB store with frame-derived index"
+    ),
+    cons(
+      "air-mir-neg-frame-address-spill",
+      "xfn_frame_addr_spill@6: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-frame-address-push",
+      "xfn_frame_addr_push@5: frame-derived address escapes through push"
+    ),
+    cons(
+      "air-mir-neg-frame-copy-ambiguous-base",
+      "xfn_frame_ambiguous@12: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-frame-copy-retaddr",
+      "xfn_frame_retaddr_copy@7: R3/R4 write overlaps protected frame header/retaddr"
+    ),
+    cons(
+      "air-mir-neg-frame-copy-saved-cs",
+      "xfn_frame_saved_cs_copy@7: R3/R4 write overwrites saved callee-saved register slot"
+    ),
+    cons(
+      "air-mir-neg-frame-copy-r2-float",
+      "xfn_frame_r2_float_copy@7: R2 violation: unboxed float/SIMD write overlaps GC-root slots"
+    ),
+    cons(
+      "air-mir-neg-frame-copy-unframed-retaddr",
+      "xfn_frame_unframed_retaddr@2: unframed write overlaps saved rbp/caller frame"
+    ),
+    cons(
+      "air-mir-neg-frame-copy-count-hdr",
+      "xfn_frame_count_hdr_copy@6: R3/R4 write overlaps protected frame header/retaddr"
+    ),
+    cons(
+      "air-mir-neg-frame-spill-heap",
+      "xfn_frame_spill_heap@7: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-frame-spill-gs",
+      "xfn_frame_spill_gs@7: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-frame-spill-partial",
+      "xfn_frame_spill_partial@8: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-frame-xmm-cvt",
+      "xfn_frame_xmm_cvt@7: frame-derived address escapes into an XMM register"
+    ),
+    cons(
+      "air-mir-neg-frame-xmm-movq",
+      "xfn_frame_xmm_movq@7: frame-derived address escapes into an XMM register"
+    ),
+    cons("air-mir-neg-frame-xor-sib", "xfn_frame_xor_sib@8: forbidden SIB store via rcx"),
+    cons(
+      "air-mir-neg-frame-xor-gc",
+      "xfn_frame_xor_gc@9: store through frame-derived address of unknown offset"
+    ),
+    cons("air-mir-neg-frame-or-sib", "xfn_frame_or_sib@8: forbidden SIB store via rcx"),
+    cons(
+      "air-mir-neg-frame-imul-gc",
+      "xfn_frame_imul_gc@9: store through frame-derived address of unknown offset"
+    ),
+    cons("air-mir-neg-frame-shift-sib", "xfn_frame_shift_sib@8: forbidden SIB store via rcx"),
+    cons("air-mir-neg-frame-halves-sib", "xfn_frame_halves_sib@11: forbidden SIB store via rcx"),
+    cons("air-mir-neg-frame-neg-sib", "xfn_frame_neg_sib@9: forbidden SIB store via rcx"),
+    cons(
+      "air-mir-neg-frame-lea-raw-base",
+      "xfn_frame_lea_raw_base@9: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-frame-spill-rip",
+      "xfn_frame_spill_rip@7: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-frame-spill-word",
+      "xfn_frame_spill_word@7: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-frame-spill-byte",
+      "xfn_frame_spill_byte@7: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-frame-spill-sib-data",
+      "xfn_frame_spill_sib_data@7: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-frame-spill-xchg",
+      "xfn_frame_spill_xchg@7: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-frame-push-rsp",
+      "xfn_frame_push_rsp@1: frame-derived address escapes through push"
+    ),
+    cons(
+      "air-mir-neg-frame-catch-save-other-base",
+      "xfn_frame_catch_other@6: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-frame-catch-save-wrong-off",
+      "xfn_frame_catch_wrong_off@8: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-frame-catch-save-copy",
+      "xfn_frame_catch_copy@9: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-frame-catch-save-fake-slot",
+      "xfn_frame_catch_fake@8: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-frame-mv-marker-wrong-off",
+      "xfn_frame_mv_wrong_off@7: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-frame-mv-marker-wrong-slot",
+      "xfn_frame_mv_wrong_slot@7: frame-derived address escapes through a memory store"
+    ),
+    cons("air-mir-neg-frame-rep-movs", "xfn_frame_rep_movs@8: rep movs through a frame-derived rsi/rdi"),
+    cons(
+      "air-mir-neg-frame-syscall-arg",
+      "xfn_frame_syscall_arg@10: frame-derived address passed to syscall"
+    ),
+    cons(
+      "air-mir-neg-frame-tc-stack-word",
+      "xfn_frame_tc_stack_word@7: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-frame-stale-copy",
+      "xfn_frame_stale_copy@9: unframed write overlaps saved rbp/caller frame"
+    ),
+    cons(
+      "air-mir-neg-frame-pop-rbp-rbx",
+      "xfn_frame_pop_rbp_rbx@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+    ),
+    cons(
+      "air-mir-neg-frame-guard-rbx",
+      "xfn_frame_guard_rbx@10: R1 violation: raw unboxed value in callee-saved GC root reg"
+    ),
+    cons(
+      "air-mir-neg-frame-guard-imul-rbx",
+      "xfn_frame_guard_imul_rbx@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+    ),
+    cons(
+      "air-mir-neg-frame-zero-guard-rbx",
+      "xfn_frame_zero_guard_rbx@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+    ),
+    cons(
+      "air-mir-neg-frame-catch-chain-forged",
+      "xfn_frame_chain_forged@6: catch chain gs:[208] set to a value that is not a catch record"
+    ),
+    cons(
+      "air-mir-neg-frame-catch-chain-imm",
+      "xfn_frame_chain_imm@6: catch chain gs:[208] cleared or set to a value that is not a catch record"
+    ),
+    cons(
+      "air-mir-neg-frame-n22-no-prov-rbp",
+      "xfn_frame_n22_no_prov@12: unauthorized write to frame pointer rbp"
+    ),
+    cons(
+      "air-mir-neg-frame-n22-r9-clobbered-rbp",
+      "xfn_frame_n22_r9_clobbered@15: unauthorized write to frame pointer rbp"
+    ),
+    cons(
+      "air-mir-neg-frame-n22-bad-merge-rbp",
+      "xfn_frame_n22_bad_merge@20: unauthorized write to frame pointer rbp"
+    ),
+    cons(
+      "air-mir-neg-r30-h1-cmpxchg-retaddr",
+      "xfn_r30_h1_retaddr@6: store through frame-derived address of unknown offset"
+    ),
+    cons("air-mir-neg-r30-h1-cmpxchg-sib", "xfn_r30_h1_sib@6: forbidden SIB store via rax"),
+    cons(
+      "air-mir-neg-r30-h1-cmpxchg-gc-rbp",
+      "xfn_r30_h1_gc_rbp@7: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-r30-h1-cmpxchg-raw-r1",
+      "xfn_r30_h1_raw_r1@8: R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    cons(
+      "air-mir-neg-r30-h2-forge-gs0-reg",
+      "xfn_r30_h2_gs0_reg@4: forbidden write to thread-context base gs:[0]"
+    ),
+    cons(
+      "air-mir-neg-r30-h2-forge-gs0-imm150",
+      "xfn_r30_h2_gs0_imm@4: forbidden write to thread-context base gs:[0]"
+    ),
+    cons(
+      "air-mir-neg-r30-h2-unaligned-gs0",
+      "xfn_r30_h2_gs0_unaligned@4: forbidden write to thread-context base gs:[0]"
+    ),
+    cons(
+      "air-mir-neg-r30-h2-unaligned-gs208",
+      "xfn_r30_h2_gs208_unaligned@4: catch chain gs:[208] set to a value that is not a catch record"
+    ),
+    cons(
+      "air-mir-neg-r30-m1-gcd-mov-sub",
+      "xfn_r30_m1_mov_sub@7: address of GC slot [rbp-24] escapes outside the counted window (nslots=0)"
+    ),
+    cons(
+      "air-mir-neg-r30-m1-gcd-mov-add",
+      "xfn_r30_m1_mov_add@8: address of GC slot [rbp-24] escapes outside the counted window (nslots=0)"
+    ),
+    cons(
+      "air-mir-neg-r30-m1-gcd-mov-rsp",
+      "xfn_r30_m1_mov_rsp@6: address of GC slot [rbp-24] escapes outside the counted window (nslots=0)"
+    ),
+    cons(
+      "air-mir-neg-r30-m1-gcd-lower-count",
+      "xfn_r30_m1_lower_cnt@11: address of GC slot [rbp-24] escapes outside the counted window (nslots=0)"
+    ),
+    cons(
+      "air-mir-neg-r30-l1-cslot-rbp-roundtrip",
+      "xfn_r30_l1_cslot_rbp@15: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r30-l1-cslot-rsp-roundtrip",
+      "xfn_r30_l1_cslot_rsp@15: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r30-l1-tcb-gs224-roundtrip",
+      "xfn_r30_l1_tcb_224@8: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r30-l1-tcb-catch-slot-roundtrip",
+      "xfn_r30_l1_tcb_8712@16: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r30-l1-cslot-xmm-roundtrip",
+      "xfn_r30_l1_cslot_xmm@14: frame-derived address escapes into an XMM register"
+    ),
+    cons(
+      "air-mir-neg-r30-m1-gcd-alu-sub",
+      "xfn_r30_m1_alu_sub@10: frame-derived address of unknown offset in rsi escapes at GC call outside the counted window (nslots=0)"
+    ),
+    cons(
+      "air-mir-neg-r30-m1-gcd-lea-sib",
+      "xfn_r30_m1_lea_sib@9: frame-derived address of unknown offset in rsi escapes at GC call outside the counted window (nslots=0)"
+    ),
+    cons(
+      "air-mir-neg-r33-h1-add-gs0-retaddr",
+      "xfn_r33_294@6: forbidden write to thread-context base gs:[0]"
+    ),
+    cons(
+      "air-mir-neg-r33-h1-add-gs208-chain",
+      "xfn_r33_295@6: forbidden write to thread-context base gs:[0]"
+    ),
+    cons(
+      "air-mir-neg-r33-h1-add-gs208-direct",
+      "xfn_r33_296@6: catch chain gs:[208] set to a value that is not a catch record"
+    ),
+    cons("air-mir-neg-r33-h1-sub-gs0", "xfn_r33_297@6: forbidden write to thread-context base gs:[0]"),
+    cons(
+      "air-mir-neg-r33-h1-cmov-gs0",
+      "xfn_r33_298@6: store through thread-context address of unknown offset"
+    ),
+    cons("air-mir-neg-r33-h1-lea-gs0", "xfn_r33_299@6: forbidden write to thread-context base gs:[0]"),
+    cons(
+      "air-mir-neg-r33-l1-cslot-laundered-reload",
+      "xfn_r33_300@16: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r33-tc-join-launder",
+      "xfn_r33_301@9: store through thread-context address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r33-tc-self-ptr-reload",
+      "xfn_r33_302@6: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r33-tc-gs208-reload-via-tcb",
+      "xfn_r33_303@6: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r33-tc-alu-rr",
+      "xfn_r33_304@7: store through thread-context address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r33-tc-xmm-roundtrip",
+      "xfn_r33_305@5: thread-context address escapes into an XMM register"
+    ),
+    cons(
+      "air-mir-neg-r33-tc-xmm-load-gs0",
+      "xfn_r33_306@5: frame-derived address escapes into an XMM register"
+    ),
+    cons(
+      "air-mir-neg-r33-tc-unaligned-gs-load",
+      "xfn_r33_307@6: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r33-tc-partial-load",
+      "xfn_r33_308@6: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r33-tc-spill-roundtrip",
+      "xfn_r33_309@6: thread-context address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-r33-tc-push-roundtrip",
+      "xfn_r33_310@5: thread-context address escapes through push"
+    ),
+    cons("air-mir-neg-r33-tc-sib-store", "xfn_r33_311@6: forbidden SIB store into the thread context"),
+    cons("air-mir-neg-r33-tc-syscall-arg", "xfn_r33_312@8: thread-context address passed to syscall"),
+    cons("air-mir-neg-r33-tc-rep-movs", "xfn_r33_313@7: rep movs through a thread-context rsi/rdi"),
+    cons(
+      "air-mir-neg-r33-tc-cmpxchg-rax",
+      "xfn_r33_314@6: store through thread-context address of unknown offset"
+    ),
+    cons("air-mir-neg-r33-cslot-forged-rbp", "xfn_r33_315@13: catch record saved rbp is not rbp"),
+    cons("air-mir-neg-r33-cslot-forged-rsp", "xfn_r33_316@14: catch record saved rsp is not rsp"),
+    cons(
+      "air-mir-neg-r33-cslot-forged-prev",
+      "xfn_r33_317@13: catch record prev link is not the catch chain top"
+    ),
+    cons(
+      "air-mir-neg-r33-cslot-active-record",
+      "xfn_r33_318@8: malformed write into the free catch record"
+    ),
+    cons("air-mir-neg-r33-ctop-write", "xfn_r33_319@5: forbidden write into an active catch record"),
+    cons(
+      "air-mir-neg-r33-tcb-catch-stack-write",
+      "xfn_r33_320@5: forbidden write into the catch-record stack through gs:[0]"
+    ),
+    cons(
+      "air-mir-neg-r33-unproven-slot-install",
+      "xfn_r33_321@6: catch chain gs:[208] set to a value that is not a catch record"
+    ),
+    cons(
+      "air-mir-neg-r33-ctop-saved-rbp-reload",
+      "xfn_r33_322@6: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r33-stale-ctop-slot",
+      "xfn_r33_323@20: catch chain gs:[208] set to a value that is not a catch record"
+    ),
+    cons(
+      "air-mir-neg-r33-stale-cempty-proof",
+      "xfn_r33_324@30: catch chain gs:[208] set to a value that is not a catch record"
+    ),
+    cons(
+      "air-mir-neg-r33-cslot-forged-handler",
+      "xfn_r33_325@13: catch record handler is not a local code label"
+    ),
+    cons(
+      "air-mir-neg-r33-cslot-handler-not-local",
+      "xfn_r33_326@14: catch record handler is not a local code label"
+    ),
+    cons(
+      "air-mir-neg-r48-h1-setcc-tc-retaddr",
+      "xfn_r48_327@7: store through thread-context address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r48-h1-setcc-frame-bits",
+      "xfn_r48_328@23: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r48-h1-setcc-cslot-reload",
+      "xfn_r48_329@17: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r48-h1-setcc-tc-spill",
+      "xfn_r48_330@8: thread-context address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-r48-h1-setcc-movzx-split",
+      "xfn_r48_331@10: thread-context address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-r48-h1-bsf-zero-keeps-tc",
+      "xfn_r48_332@7: store through thread-context address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r48-h1-bsr-zero-keeps-rbp",
+      "xfn_r48_333@7: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r48-h1-bsr-cmove-self",
+      "xfn_r48_334@8: store through thread-context address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r48-h1-bsr-cmovne",
+      "xfn_r48_335@9: store through thread-context address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r48-h2-gs-catch-stack-chain",
+      "xfn_r48_336@13: forbidden direct gs: write into the catch-record stack"
+    ),
+    cons(
+      "air-mir-neg-r48-h2-gs-catch-frame-hijack",
+      "xfn_r48_337@4: forbidden direct gs: write into the catch-record stack"
+    ),
+    cons(
+      "air-mir-neg-r48-h2-gs-below-tc",
+      "xfn_r48_338@4: direct gs: write outside the 128 KiB thread-context block"
+    ),
+    cons(
+      "air-mir-neg-r48-h2-gsi-above-tc",
+      "xfn_r48_339@4: direct gs: write outside the 128 KiB thread-context block"
+    ),
+    cons(
+      "air-mir-neg-r48-h2-gs-overflow-records",
+      "xfn_r48_340@4: forbidden direct gs: write into the catch-record stack"
+    ),
+    cons(
+      "air-mir-neg-r48-h3-catch-rsp-desync",
+      "xfn_r48_341@20: catch record saved rsp differs from the rsp of its handler's catch edge"
+    ),
+    cons(
+      "air-mir-neg-r48-h3-catch-rsp-desync-adj",
+      "xfn_r48_342@19: catch record saved rsp differs from the rsp of its handler's catch edge"
+    ),
+    cons(
+      "air-mir-neg-r48-h3-uninit-record-install",
+      "xfn_r48_343@13: catch record installed before its four h.catch.enter fields were written"
+    ),
+    cons(
+      "air-mir-neg-r48-h3-record-no-handler",
+      "xfn_r48_344@16: catch record installed before its four h.catch.enter fields were written"
+    ),
+    cons(
+      "air-mir-neg-r48-h3-catch-depth-loop",
+      "xfn_r48_345 blk#1: MIR catch record nesting mismatch at merge"
+    ),
+    cons(
+      "air-mir-neg-r48-h3-catch-depth-single",
+      "xfn_r48_346@8: catch record slot not proven inside the catch-record stack (missing catch depth check)"
+    ),
+    cons(
+      "air-mir-neg-r48-h3-ctop32-empty-chain",
+      "xfn_r48_347@8: thread-context address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-r48-h3-handler-rbx-tc",
+      "xfn_r48_348@24: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r48-h3-handler-rbx-rbp",
+      "xfn_r48_349@24: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r48-h3-handler-rbx-root",
+      "xfn_r48_350@36: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r48-h3-handler-ret-dirty",
+      "xfn_r48_351@38: R3 violation: ret with unrestored callee-saved reg"
+    ),
+    cons(
+      "air-mir-neg-r48-h4-tcb-mv-count",
+      "xfn_r48_352@18: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r48-h4-tcb-mv-xchg",
+      "xfn_r48_353@19: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-load-sb-rbp",
+      "xfn_r48_354@5: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-load-sb-rsp-tcb",
+      "xfn_r48_355@6: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-tcb-sb-record",
+      "xfn_r48_356@5: forbidden write to private thread-context slot gs:[344] through gs:[0]"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-gs-sb-handler",
+      "xfn_r48_357@4: forbidden direct gs: write to private thread-context slot gs:[360]"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-load-sb-rbx",
+      "xfn_r48_358@5: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-tcb-xmm-sb",
+      "xfn_r48_359@5: forbidden write to private thread-context slot gs:[344] through gs:[0]"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-gs-caps-mask",
+      "xfn_r48_360@4: forbidden direct gs: write to private thread-context slot gs:[496]"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-gs-stack-limit",
+      "xfn_r48_361@4: forbidden direct gs: write to private thread-context slot gs:[504]"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-tcb-sandbox-mode",
+      "xfn_r48_362@5: forbidden write to private thread-context slot gs:[320] through gs:[0]"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-tcb-nursery-start",
+      "xfn_r48_363@5: forbidden write to private thread-context slot gs:[16] through gs:[0]"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-gs-actor-hook",
+      "xfn_r48_364@4: forbidden direct gs: write to private thread-context slot gs:[63392]"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-gs-past-mv-roots",
+      "xfn_r48_365@4: forbidden direct gs: write to private thread-context slot gs:[264]"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-gs-ffi-hp",
+      "xfn_r48_366@4: forbidden direct gs: write to private thread-context slot gs:[70016]"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-tcb-ffi-hp",
+      "xfn_r48_367@5: forbidden write to private thread-context slot gs:[70016] through gs:[0]"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-load-overflow-prev",
+      "xfn_r48_368@5: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-load-overflow-rbp",
+      "xfn_r48_369@5: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-load-past-tc",
+      "xfn_r48_370@5: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-gs-argc-too-big",
+      "xfn_r48_371@4: extra-argc gs:[200] set to anything but an immediate count in 0..1024"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-gs-argc-register",
+      "xfn_r48_372@5: extra-argc gs:[200] set to anything but an immediate count in 0..1024"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-tcb-argc-register",
+      "xfn_r48_373@6: extra-argc gs:[200] set to anything but an immediate count in 0..1024"
+    ),
+    cons(
+      "air-mir-neg-r48-h5-tcb-argc-negative",
+      "xfn_r48_374@5: extra-argc gs:[200] set to anything but an immediate count in 0..1024"
+    ),
+    cons(
+      "air-mir-neg-r34-h1-arena-stack-rbp",
+      "xfn_r34_375@6: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r34-h1-arena-stack-rbp-tcb",
+      "xfn_r34_376@7: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r34-h1-arena-stack-ctop",
+      "xfn_r34_377@7: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r34-h1-arena-stack-xmm",
+      "xfn_r34_378@6: frame-derived address escapes into an XMM register"
+    ),
+    cons(
+      "air-mir-neg-r34-h1-acr-saved-try",
+      "xfn_r34_379@5: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r34-h1-acr-saved-try-xmm",
+      "xfn_r34_380@5: frame-derived address escapes into an XMM register"
+    ),
+    cons(
+      "air-mir-neg-r34-h1-acr-stack-base",
+      "xfn_r34_381@5: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r34-h1-acr-tc-freelist",
+      "xfn_r34_382@5: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r34-h1-acr-dirty-io-job",
+      "xfn_r34_383@5: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r34-h1-jit-root-range",
+      "xfn_r34_384@5: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r34-h1-ffi-host-gs",
+      "xfn_r34_385@5: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r34-h1-acr-actor-two-hop",
+      "xfn_r34_386@6: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r34-h1-unaligned-past-clean",
+      "xfn_r34_387@5: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r34-h2-tail-rbp",
+      "xfn_r34_388@26: catch-return value rdi is a frame or thread-context pointer or a raw word"
+    ),
+    cons(
+      "air-mir-neg-r34-h2-tail-tcb",
+      "xfn_r34_389@26: catch-return value rdi is a frame or thread-context pointer or a raw word"
+    ),
+    cons(
+      "air-mir-neg-r34-h2-tail-raw",
+      "xfn_r34_390@31: catch-return value rdi is a frame or thread-context pointer or a raw word"
+    ),
+    cons(
+      "air-mir-neg-r34-h2-tail-mv-raw",
+      "xfn_r34_391@33: catch-return value rdx is a frame or thread-context pointer or a raw word"
+    ),
+    cons(
+      "air-mir-neg-r34-h2-unwind-rbp",
+      "xfn_r34_392@24: catch-return value rdi is a frame or thread-context pointer or a raw word"
+    ),
+    cons(
+      "air-mir-neg-r34-h2-unwind-tcb",
+      "xfn_r34_393@24: catch-return value rdi is a frame or thread-context pointer or a raw word"
+    ),
+    cons(
+      "air-mir-neg-r34-h2-unwind-raw",
+      "xfn_r34_394@29: catch-return value rdi is a frame or thread-context pointer or a raw word"
+    ),
+    cons(
+      "air-mir-neg-r34-h2-unwind-jmp",
+      "xfn_r34_395@24: catch-return value rdi is a frame or thread-context pointer or a raw word"
+    ),
+    cons(
+      "air-mir-neg-r34-h2-unwind-jcc",
+      "xfn_r34_396@25: catch-return value rdi is a frame or thread-context pointer or a raw word"
+    ),
+    cons(
+      "air-mir-neg-r34-h2-arena-block-rdx",
+      "xfn_r34_397@12: catch-return value rdx is a frame or thread-context pointer or a raw word"
+    ),
+    cons(
+      "air-mir-neg-r34-h2-mv-root-raw",
+      "xfn_r34_398@5: raw word stored into the GC-scanned mv-roots gs:[232..264)"
+    ),
+    cons(
+      "air-mir-neg-r34-h2-mv-root-xmm",
+      "xfn_r34_399@5: XMM or atomic store into the GC-scanned mv-roots gs:[232..264)"
+    ),
+    cons(
+      "air-mir-neg-r34-h2-handler-r9",
+      "xfn_r34_400@26: store through thread-context address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r34-h2-handler-r10",
+      "xfn_r34_401@26: store through thread-context address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r34-h2-handler-rcx",
+      "xfn_r34_402@27: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r34-h2-arena-block-r10",
+      "xfn_r34_403@12: h.catch-ret arena-unwind block must fall through directly to a catch-ret unwind tail"
+    ),
+    cons(
+      "air-mir-neg-r34-h3-stale-nfx-slot",
+      "xfn_r34_404@35: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r34-h3-stale-float-slot",
+      "xfn_r34_405@35: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r34-h3-add-rsp-throw",
+      "xfn_r34_406@33: unwind from rsp=-56 above the saved rsp=-112 of the catch record it targets"
+    ),
+    cons(
+      "air-mir-neg-r34-h3-running-count-desync",
+      "xfn_r34_407@39: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r34-h3-running-count-uaf",
+      "xfn_r34_408@37: read of a GC slot never written or left unscanned across a GC call"
+    ),
+    cons(
+      "air-mir-neg-r34-h3-ret-record-installed",
+      "xfn_r34_409@25: R3 violation: ret with a catch record still installed"
+    ),
+    cons(
+      "air-mir-neg-r34-h3-tail-record-installed",
+      "xfn_r34_410@25: R3 violation: tail jmp to xfn_r34_410b with a catch record still installed"
+    ),
+    cons(
+      "air-mir-neg-r34-h3-pop-below-entry",
+      "xfn_r34_411@6: catch chain gs:[208] popped below the catch records this function installed"
+    ),
+    cons(
+      "air-mir-neg-r34-h3-chain-cleared",
+      "xfn_r34_412@4: catch chain gs:[208] cleared or set to a value that is not a catch record"
+    ),
+    cons(
+      "air-mir-neg-r34-h3-nesting-mismatch",
+      "xfn_r34_413 blk#6: MIR catch record nesting mismatch at merge"
+    ),
+    cons(
+      "air-mir-neg-r34-h3-trap-throw-raw-root",
+      "xfn_r34_414@35: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r34-h4-ctop32-null-record",
+      "xfn_r34_415@10: thread-context address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-r34-h4-ctop32-add-null-record",
+      "xfn_r34_416@11: thread-context address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-r34-h3-call-throw-r8-rbp",
+      "xfn_r34_417@32: store through frame-derived address of unknown offset"
+    ),
+    cons(
+      "air-mir-neg-r34-h3-uninstalled-handler-checked",
+      "xfn_r34_418@9: R3/R4 write overlaps protected frame header/retaddr [rbp-8..+inf)"
+    ),
+    cons(
+      "air-mir-neg-r34-extra-arg-raw",
+      "xfn_r34_419@6: raw word stored into the GC-scanned extra-args gs:[512..8704)"
+    ),
+    cons(
+      "air-mir-neg-r34-extra-arg-tcb-raw",
+      "xfn_r34_420@7: raw word stored into the GC-scanned extra-args gs:[512..8704)"
+    ),
+    cons(
+      "air-mir-neg-r34-extra-arg-xmm",
+      "xfn_r34_421@6: XMM or atomic store into the GC-scanned extra-args gs:[512..8704)"
+    ),
+    cons(
+      "air-mir-neg-r35-h1-pop-rbp-retaddr",
+      "xfn_r35_422@37: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-r35-h1-pop-tcb-overwrite",
+      "xfn_r35_423@37: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-r35-h1-pop-stale-rslots",
+      "xfn_r35_424@43: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-r35-h1-pop-rc-nslots",
+      "xfn_r35_425@46: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-r35-h1-nested-wrong-handler",
+      "xfn_r35_426@53: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-r35-h1-pop-add-rsp",
+      "xfn_r35_427@44: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-r35-h2-tcb-328-raw",
+      "xfn_r35_428@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r35-h2-tcb-320-plus-8-raw",
+      "xfn_r35_429@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r35-h2-tcb-216-raw",
+      "xfn_r35_430@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r35-h2-tcb-233-unaligned",
+      "xfn_r35_431@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r35-h2-tcb-513-unaligned",
+      "xfn_r35_432@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r35-h2-tcb-16-nursery",
+      "xfn_r35_433@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r35-h2-tcb-70016-ffi-hp",
+      "xfn_r35_434@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r35-h2-tcb-328-xchg",
+      "xfn_r35_435@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r35-h2-tcb-328-cmpxchg",
+      "xfn_r35_436@13: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r35-h2-tcb-328-untag",
+      "xfn_r35_437@15: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r35-h2-ctop24-handler-r1",
+      "xfn_r35_438@8: local code label escapes register file outside h.catch.enter handler slot"
+    ),
+    cons(
+      "air-mir-neg-r35-h2-tcb-328-xadd",
+      "xfn_r35_439@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r35-h2-sib-fp-idx-r1",
+      "xfn_r35_440@10: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r35-h3-callr-unwind-rbp",
+      "xfn_r35_441@25: forbidden lea-rip of trap/unwind/non-local label: rt_unwind_return"
+    ),
+    cons(
+      "air-mir-neg-r35-h3-callr-unwind-tcb",
+      "xfn_r35_442@25: forbidden lea-rip of trap/unwind/non-local label: rt_unwind_return"
+    ),
+    cons(
+      "air-mir-neg-r35-h3-callr-unwind-raw",
+      "xfn_r35_443@29: forbidden lea-rip of trap/unwind/non-local label: rt_unwind_return"
+    ),
+    cons(
+      "air-mir-neg-r35-h3-jmpr-unwind-rbp",
+      "xfn_r35_444b@1: forbidden lea-rip of trap/unwind/non-local label: rt_unwind_return"
+    ),
+    cons(
+      "air-mir-neg-r35-h3-jmpr-unwind-raw",
+      "xfn_r35_445b@2: forbidden lea-rip of trap/unwind/non-local label: rt_unwind_return"
+    ),
+    cons(
+      "air-mir-neg-r35-h3-2fn-callr-unwind-raw",
+      "xfn_r35_446b@5: forbidden lea-rip of trap/unwind/non-local label: rt_unwind_return"
+    ),
+    cons(
+      "air-mir-neg-r35-h3-lrip-dot-ur-noar",
+      "xfn_r35_447@25: forbidden lea-rip of trap/unwind/non-local label: .Lm4b_ur_noar"
+    ),
+    cons(
+      "air-mir-neg-r35-h3-call-sb-longjmp",
+      "xfn_r35_448@5: forbidden branch/call to internal runtime unwind trampoline: rt_sb_longjmp"
+    ),
+    cons(
+      "air-mir-neg-r35-h3-call-catch-barrier",
+      "xfn_r35_449@4: forbidden branch/call to internal runtime unwind trampoline: rt_catch_barrier"
+    ),
+    cons(
+      "air-mir-neg-r35-h3-local-lbl-callr",
+      "xfn_r35_450@6: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r35-h3-local-lbl-jmpr",
+      "xfn_r35_451@8: forbidden indirect jmp-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r35-h3-ctop24-reload-callr",
+      "xfn_r35_452@26: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r35-h4-arena-push-rcx-rbp",
+      "xfn_r35_453@12: h.catch-ret arena-unwind block must fall through directly to a catch-ret unwind tail"
+    ),
+    cons(
+      "air-mir-neg-r35-h4-arena-push-r9-ctop",
+      "xfn_r35_454@12: h.catch-ret arena-unwind block must fall through directly to a catch-ret unwind tail"
+    ),
+    cons(
+      "air-mir-neg-r35-h4-arena-push-r10-rsp",
+      "xfn_r35_455@12: h.catch-ret arena-unwind block must fall through directly to a catch-ret unwind tail"
+    ),
+    cons(
+      "air-mir-neg-r35-h5-rc-catch-hi-above-rsp",
+      "xfn_r35_456@34: unwind to saved rsp=-48 above active GC root slots (nhi=6)"
+    ),
+    cons("air-mir-neg-r35-h5-rc-add-rsp-hi-above-rsp", "xfn_r35_457@16: invalid add rsp, 32"),
+    cons(
+      "air-mir-neg-r35-h5-rc-pop-hi-above-rsp",
+      "xfn_r35_458@18: R3/R4 violation: pop rises into protected frame slot"
+    ),
+    cons(
+      "air-mir-neg-r35-cempty-nonzero-fixconst",
+      "xfn_r35_459@13: thread-context address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-r28-h1-handler-recurse-retaddr",
+      "xfn_r28_460@35: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r28-h1-handler-recurse-after-call",
+      "xfn_r28_461@37: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r28-h1-handler-r11-callr",
+      "xfn_r28_462@33: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r28-h1-handler-r11-copy-callr",
+      "xfn_r28_463@34: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r28-h2-xmm-handler-retaddr",
+      "xfn_r28_464@24: local code label escapes into an XMM register"
+    ),
+    cons(
+      "air-mir-neg-r28-h2-xmm-handler-r1",
+      "xfn_r28_465@26: local code label escapes into an XMM register"
+    ),
+    cons(
+      "air-mir-neg-r28-h2-movsd-ctop24-callr",
+      "xfn_r28_466@24: local code label escapes into an XMM register"
+    ),
+    cons(
+      "air-mir-neg-r28-h2-vbroadcastsd-ctop24",
+      "xfn_r28_467@24: local code label escapes into an XMM register"
+    ),
+    cons(
+      "air-mir-neg-r28-h2-movss-ctop24",
+      "xfn_r28_468@24: local code label escapes into an XMM register"
+    ),
+    cons(
+      "air-mir-neg-r28-h3-quad-label-callr",
+      "xfn_r28_469@6: quad-label data word names a non-entry code label or forbidden runtime label: 12"
+    ),
+    cons(
+      "air-mir-neg-r28-h3-inline-jtbl-callr",
+      "xfn_r28_470@5: forbidden label definition outside the user code namespaces: xjtbl_6"
+    ),
+    cons(
+      "air-mir-neg-r28-h4-tailguard-local",
+      "xfn_r28_471@8: forbidden indirect transfer through rt_tail_guard to local code label in r11"
+    ),
+    cons(
+      "air-mir-neg-r28-h4-tailguard-state-mismatch",
+      "xfn_r28_472@9: forbidden indirect transfer through rt_tail_guard to local code label in r11"
+    ),
+    cons(
+      "air-mir-neg-r28-h4-quad-tailguard",
+      "xfn_r28_473@6: quad-label data word names a non-entry code label or forbidden runtime label: 12"
+    ),
+    cons(
+      "air-mir-neg-r28-h1-registration-edge-r11",
+      "xfn_r28_474@10: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r28-h2-movsd-cprev24",
+      "xfn_r28_475@25: local code label escapes into an XMM register"
+    ),
+    cons(
+      "air-mir-neg-r28-h3-jtbl-word-callr",
+      "xfn_r28_476@8: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r28-h3-jtbl-rrip-callr",
+      "xfn_r28_477@4: forbidden mov-rrip of a label that is no value slot, flag or counter: xjtbl_10"
+    ),
+    cons("air-mir-neg-r28-h3-jtbl-xmm", "xfn_r28_478@5: local code label escapes into an XMM register"),
+    cons(
+      "air-mir-neg-r28-h3-jtbl-store",
+      "xfn_r28_479@6: store through a local code label or jump-table address"
+    ),
+    cons(
+      "air-mir-neg-r28-h3-jtbl-rep-movs",
+      "xfn_r28_480@7: rep movs through a local code label or jump-table rsi/rdi"
+    ),
+    cons(
+      "air-mir-neg-r28-h3-foreign-label-lrip",
+      "xfn_r28_481@4: rip-relative reference to another function's internal code label: 112"
+    ),
+    cons(
+      "air-mir-neg-r28-h3-foreign-label-quad",
+      "xfn_r28_482@6: quad-label data word names a non-entry code label or forbidden runtime label: 113"
+    ),
+    cons(
+      "air-mir-neg-r28-h3-reachable-data",
+      "xfn_r28_483@4: data pseudo-op 46 reached by control flow"
+    ),
+    cons(
+      "air-mir-neg-r28-h3-syscall-rcx-callr",
+      "xfn_r28_484@6: forbidden indirect call-r to local code label"
+    ),
+    cons("air-mir-neg-r28-h3-syscall-label-arg", "xfn_r28_485@8: local code label passed to syscall"),
+    cons(
+      "air-mir-neg-r28-h4-call-tailguard",
+      "xfn_r28_486@6: forbidden indirect transfer through rt_tail_guard to local code label in r11"
+    ),
+    cons(
+      "air-mir-neg-r28-h4-jmps-tailguard",
+      "xfn_r28_487@8: forbidden indirect transfer through rt_tail_guard to local code label in r11"
+    ),
+    cons(
+      "air-mir-neg-r28-h4-clone-thread-local",
+      "xfn_r28_488@8: forbidden indirect transfer through rt_clone_thread to local code label in rdi"
+    ),
+    cons(
+      "air-mir-neg-r28-h4-lrip-clone-thread",
+      "xfn_r28_489@4: forbidden lea-rip of trap/unwind/non-local label: rt_clone_thread"
+    ),
+    cons(
+      "air-mir-neg-r28-h4-jit-tramp-local",
+      "xfn_r28_490@7: forbidden indirect transfer through rt_jit_invoke_tramp to local code label in rdi"
+    ),
+    cons(
+      "air-mir-neg-r28-entry-label-mismatch",
+      "xfn_r28_491: AIR MIR function must start with (0 fn-lbl)"
+    ),
+    cons(
+      "air-mir-neg-r30-h1-cslot-m8-retaddr",
+      "xfn_r30_492@29: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r30-h1-cprev-p56-retaddr",
+      "xfn_r30_493@27: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r30-h1-ctop-m8-retaddr",
+      "xfn_r30_494@26: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r30-h1-lea-ctop-m8-tailguard",
+      "xfn_r30_495@9: forbidden indirect transfer through rt_tail_guard to local code label in r11"
+    ),
+    cons(
+      "air-mir-neg-r30-h1-cslot-m8-r1-gc",
+      "xfn_r30_496@31: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r30-h2-jtbl-rrip-deliver",
+      "xfn_r30_497@26: forbidden mov-rrip of a label that is no value slot, flag or counter: xjtbl_r30_1"
+    ),
+    cons(
+      "air-mir-neg-r30-h2-jtbl-sib-deliver",
+      "xfn_r30_498@29: catch-return value rdi is a local code label or label address"
+    ),
+    cons(
+      "air-mir-neg-r30-h2-aligned-llbl-fxguard",
+      "xfn_r30_499@26: catch-return value rdi is a local code label or label address"
+    ),
+    cons(
+      "air-mir-neg-r30-h2-aligned-llbl-inline-tail",
+      "xfn_r30_500@29: catch-return value rdi is a local code label or label address"
+    ),
+    cons(
+      "air-mir-neg-r30-h2-jtbl-rrip-deliver-r1",
+      "xfn_r30_501@27: forbidden mov-rrip of a label that is no value slot, flag or counter: xjtbl_r30_6"
+    ),
+    cons(
+      "air-mir-neg-r30-h3-gs360-callr",
+      "xfn_r30_502@5: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r30-h3-tcb360-callr",
+      "xfn_r30_503@6: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r30-h3-gs63392-callr",
+      "xfn_r30_504@5: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r30-h3-tcb360-tailguard",
+      "xfn_r30_505@8: forbidden indirect transfer through rt_tail_guard to local code label in r11"
+    ),
+    cons(
+      "air-mir-neg-r30-h4-jtbl-call-clobber",
+      "xfn_r30_506@8: R3 violation: indirect tail jmp-r with rsp=-16"
+    ),
+    cons(
+      "air-mir-neg-r30-h4-jtbl-callr-clobber",
+      "xfn_r30_507@8: R3 violation: indirect tail jmp-r with rsp=-16"
+    ),
+    cons(
+      "air-mir-neg-r30-h4-jtbl-disp32",
+      "xfn_r30_508@7: forbidden indirect jmp-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r30-h4-lctbl-bypass-meta",
+      "xfn_r30_509@5: forbidden lea-rip of a label outside the user code and static data namespaces: foo.Lctbl_1"
+    ),
+    cons(
+      "air-mir-neg-r30-h4-lctbl-callr",
+      "xfn_r30_510@5: forbidden lea-rip of a label outside the user code and static data namespaces: foo.Lctbl_1"
+    ),
+    cons(
+      "air-mir-neg-r30-h5-alloc-clo-call-clo",
+      "xfn_r30_511@8: forbidden indirect transfer through rt_alloc_clo to local code label in rdi"
+    ),
+    cons(
+      "air-mir-neg-r30-h5-alloc-clo-reload",
+      "xfn_r30_512@8: forbidden indirect transfer through rt_alloc_clo to local code label in rdi"
+    ),
+    cons(
+      "air-mir-neg-r30-h5-pal-spawn-thread",
+      "xfn_r30_513@10: forbidden indirect transfer through rt_pal_spawn_thread to local code label in rdi"
+    ),
+    cons(
+      "air-mir-neg-r30-h5-pal-thread-spawn",
+      "xfn_r30_514@8: forbidden indirect transfer through rt_pal_thread_spawn to local code label in rdi"
+    ),
+    cons(
+      "air-mir-neg-r30-h5-pal-thread-spawn-tc",
+      "xfn_r30_515@9: forbidden indirect transfer through rt_pal_thread_spawn_tc to local code label in rdi"
+    ),
+    cons(
+      "air-mir-neg-r30-h5-lrip-pal-spawn-thread",
+      "xfn_r30_516@4: forbidden lea-rip of trap/unwind/non-local label: rt_pal_spawn_thread"
+    ),
+    cons(
+      "air-mir-neg-r30-h6-dup-fn-lbl",
+      "xfn_r30_517: duplicate label definition xfn_r30_517 (already defined by xfn_r30_517)"
+    ),
+    cons(
+      "air-mir-neg-r30-h6-cross-fn-dup-entry",
+      "xfn_r30_518a: duplicate label definition xfn_r30_518b (already defined by xfn_r30_518b)"
+    ),
+    cons(
+      "air-mir-neg-r30-h6-dup-local-lbl",
+      "xfn_r30_519: duplicate label definition 12 (already defined by xfn_r30_519)"
+    ),
+    cons(
+      "air-mir-neg-r30-m1-entry-add-off",
+      "xfn_r30_520@7: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r31-m1-other-entry-add",
+      "xfn_r31_521@6: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r31-m1-rt-routine-add",
+      "xfn_r31_522@4: forbidden lea-rip of a label outside the user code and static data namespaces: rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r31-m1-data-label-add",
+      "xfn_r31_523@6: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r31-m1-entry-lea-disp",
+      "xfn_r31_524@6: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r31-m1-entry-add-rr",
+      "xfn_r31_525@7: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r31-m1-entry-copy-add",
+      "xfn_r31_526@7: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r31-m1-entry-frame-spill",
+      "xfn_r31_527@6: rip-relative label address escapes into a frame slot"
+    ),
+    cons(
+      "air-mir-neg-r31-m1-entry-xmm-roundtrip",
+      "xfn_r31_528@5: rip-relative label address escapes into an XMM register"
+    ),
+    cons(
+      "air-mir-neg-r31-m1-entry-push-pop",
+      "xfn_r31_529@5: rip-relative label address escapes into a frame slot"
+    ),
+    cons(
+      "air-mir-neg-r31-m1-entry-add-tailguard",
+      "xfn_r31_530@8: forbidden indirect transfer through rt_tail_guard to local code label in r11"
+    ),
+    cons(
+      "air-mir-neg-r31-m1-entry-cmov-add",
+      "xfn_r31_531@9: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r31-m1-entry-join-add",
+      "xfn_r31_532@12: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r31-m1-static-wrong-tag",
+      "xfn_r31_533@6: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r31-h3-tcb-lea360-load",
+      "xfn_r31_534@7: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r31-h3-tcb360-partial",
+      "xfn_r31_535@6: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r31-h3-gs368-callr",
+      "xfn_r31_536@5: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r31-h3-tcb63392-add",
+      "xfn_r31_537@7: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r31-h1-ctop-m8-partial",
+      "xfn_r31_538@25: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r31-h1-cslot-lea-m8",
+      "xfn_r31_539@29: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r31-h2-rrip-entry-root",
+      "xfn_r31_540@6: forbidden mov-rrip of a label that is no value slot, flag or counter: xfn_r31_540"
+    ),
+    cons(
+      "air-mir-neg-r31-h6-dup-numeric-cross-fn",
+      "xfn_r31_541b: duplicate label definition 12 (already defined by xfn_r31_541a)"
+    ),
+    cons(
+      "air-mir-neg-r31-h6-label-names-jtbl",
+      "xfn_r31_542b: duplicate label definition xjtbl_r31_542 (already defined by table of xfn_r31_542a)"
+    ),
+    cons(
+      "air-mir-neg-r31-h6-dup-jtbl-meta",
+      "xfn_r31_543b: jump table xjtbl_r31_543 already defined by table of xfn_r31_543a"
+    ),
+    cons(
+      "air-mir-neg-r31-h3-lrip-thr-start",
+      "xfn_r31_544@4: forbidden lea-rip of trap/unwind/non-local label: rt_thr_pthread_start"
+    ),
+    cons(
+      "air-mir-neg-r31-h3-call-actor-catch",
+      "xfn_r31_545@4: forbidden branch/call to internal runtime unwind trampoline: rt_acr_actor_catch"
+    ),
+    cons(
+      "air-mir-neg-r31-m1-entry-gs-fuel",
+      "xfn_r31_546@5: rip-relative label address escapes into the thread context"
+    ),
+    cons(
+      "air-mir-neg-r31-m1-entry-tcb-mv-marker",
+      "xfn_r31_547@6: rip-relative label address escapes into the thread context"
+    ),
+    cons(
+      "air-mir-neg-r31-h6-define-rt-dot-label",
+      "xfn_r31_548@8: forbidden label definition in a runtime-reserved namespace: .Lm4b_ur_noar"
+    ),
+    cons(
+      "air-mir-neg-r31-h6-define-start",
+      "xfn_r31_549@8: forbidden label definition in a runtime-reserved namespace: _start"
+    ),
+    cons(
+      "air-mir-neg-r31-h5-lrip-start",
+      "xfn_r31_550@4: forbidden lea-rip of trap/unwind/non-local label: _start"
+    ),
+    cons(
+      "air-mir-neg-r33-h1-repmovsb-rcx0-retaddr",
+      "xfn_r33_551@6: rep movs reads through a rip-relative label address in rsi"
+    ),
+    cons(
+      "air-mir-neg-r33-h1-repmovsb-rcx40-add",
+      "xfn_r33_552@6: rep movs reads through a rip-relative label address in rsi"
+    ),
+    cons(
+      "air-mir-neg-r33-h1-repmovsq-tailguard",
+      "xfn_r33_553@6: rep movs reads through a rip-relative label address in rsi"
+    ),
+    cons(
+      "air-mir-neg-r33-h1-repmovsb-alloc-clo",
+      "xfn_r33_554@6: rep movs writes through a rip-relative label address in rdi"
+    ),
+    cons(
+      "air-mir-neg-r33-h1-repmovsb-fxguard-r1",
+      "xfn_r33_555@8: rep movs writes through a rip-relative label address in rdi"
+    ),
+    cons(
+      "air-mir-neg-r33-h1-repmovsb-fxguard-deliver",
+      "xfn_r33_556@25: rep movs writes through a rip-relative label address in rdi"
+    ),
+    cons(
+      "air-mir-neg-r33-h1-cmpxchg-keeps-rax-mark",
+      "xfn_r33_557@9: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r33-h1-repmovsb-frame-spill",
+      "xfn_r33_558@7: rep movs writes through a rip-relative label address in rdi"
+    ),
+    cons(
+      "air-mir-neg-r33-h1-repmovsb-rcx-mark",
+      "xfn_r33_559@10: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-r33-h2-call-acr-ctx-switch",
+      "xfn_r33_560@4: forbidden branch/call to internal runtime unwind trampoline: rt_acr_ctx_switch"
+    ),
+    cons(
+      "air-mir-neg-r33-h2-call-acr-ctx-init-frame",
+      "xfn_r33_561@5: forbidden branch/call to internal runtime unwind trampoline: rt_acr_ctx_init_frame"
+    ),
+    cons(
+      "air-mir-neg-r33-h2-call-acr-ctx-trampoline",
+      "xfn_r33_562@4: forbidden branch/call to internal runtime unwind trampoline: rt_acr_ctx_trampoline"
+    ),
+    cons(
+      "air-mir-neg-r33-h2-call-acr-ctx-switch-sublabel",
+      "xfn_r33_563@4: forbidden branch/call to internal runtime unwind trampoline: rt_acr_ctx_switch.gs_done"
+    ),
+    cons(
+      "air-mir-neg-r33-h2-call-lib-run-init-on-tc",
+      "xfn_r33_564@4: forbidden branch/call to internal runtime unwind trampoline: rt_lib_run_init_on_tc"
+    ),
+    cons(
+      "air-mir-neg-r33-h2-call-lib-enter",
+      "xfn_r33_565@4: forbidden branch/call to internal runtime unwind trampoline: rt_lib_enter"
+    ),
+    cons(
+      "air-mir-neg-r33-h2-call-m4b-ur-arena-r15",
+      "xfn_r33_566@4: forbidden branch/call to internal runtime unwind trampoline: rt_m4b_ur_arena_r15"
+    ),
+    cons(
+      "air-mir-neg-r33-h2-lrip-acr-ctx-switch",
+      "xfn_r33_567@4: forbidden lea-rip of trap/unwind/non-local label: rt_acr_ctx_switch"
+    ),
+    cons(
+      "air-mir-neg-r33-h2-lrip-main",
+      "xfn_r33_568@4: forbidden lea-rip of trap/unwind/non-local label: main"
+    ),
+    cons(
+      "air-mir-neg-r33-h2-jmp-acr-ctx-init-frame",
+      "xfn_r33_569@7: forbidden branch/call to internal runtime unwind trampoline: rt_acr_ctx_init_frame"
+    ),
+    cons(
+      "air-mir-neg-r33-h3-rrip-rt-code",
+      "xfn_r33_570@6: forbidden mov-rrip of a label that is no value slot, flag or counter: rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r33-h3-rrip-start",
+      "xfn_r33_571@6: forbidden mov-rrip of a label that is no value slot, flag or counter: _start"
+    ),
+    cons(
+      "air-mir-neg-r33-h3-rrip-sa-main-tc",
+      "xfn_r33_572@4: forbidden mov-rrip of a label that is no value slot, flag or counter: rt_sa_main_tc"
+    ),
+    cons(
+      "air-mir-neg-r33-h3-rrip-sa-main-sp-hi",
+      "xfn_r33_573@4: forbidden mov-rrip of a label that is no value slot, flag or counter: rt_sa_main_sp_hi"
+    ),
+    cons(
+      "air-mir-neg-r33-h3-ripr-rt-globals",
+      "xfn_r33_574@5: forbidden mov-ripr to a label that is no profiling counter: rt_opt_sbworker"
+    ),
+    cons(
+      "air-mir-neg-r33-h3-rrip-xstr-header",
+      "xfn_r33_575@6: forbidden mov-rrip of a label that is no value slot, flag or counter: xstr_0"
+    ),
+    cons(
+      "air-mir-neg-r33-h3-rrip-rt-code-deliver",
+      "xfn_r33_576@23: forbidden mov-rrip of a label that is no value slot, flag or counter: rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r33-h3-rrip-rt-clo-header",
+      "xfn_r33_577@6: forbidden mov-rrip of a label that is no value slot, flag or counter: rt_clo_car"
+    ),
+    cons(
+      "air-mir-neg-r33-h3-rrip-feature-flag-raw",
+      "xfn_r33_578@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-r33-h3-rrip-rt-dot-label",
+      "xfn_r33_579@6: forbidden mov-rrip of a label that is no value slot, flag or counter: .Lm4b_ur_noar"
+    ),
+    cons(
+      "air-mir-neg-r33-h3-ripr-sa-main-tc",
+      "xfn_r33_580@5: forbidden mov-ripr to a label that is no profiling counter: rt_sa_main_tc"
+    ),
+    cons(
+      "air-mir-neg-r33-h4-define-main",
+      "xfn_r33_581@8: forbidden label definition outside the user code namespaces: main"
+    ),
+    cons(
+      "air-mir-neg-r33-h4-define-x64-cmain",
+      "xfn_r33_582@8: forbidden label definition in a runtime-reserved namespace: .Lx64_cmain_done"
+    ),
+    cons(
+      "air-mir-neg-r33-h4-define-jit-veneer",
+      "xfn_r33_583@8: forbidden label definition in a runtime-reserved namespace: .Ljit_ven_0"
+    ),
+    cons(
+      "air-mir-neg-r33-h4-define-alien-lib-init",
+      "xfn_r33_584@8: forbidden label definition outside the user code namespaces: alien_lib_init"
+    ),
+    cons(
+      "air-mir-neg-r33-h4-define-jtbl-in-text",
+      "xfn_r33_585@13: forbidden label definition outside the user code namespaces: xjtbl_r33_585"
+    ),
+    cons(
+      "air-mir-neg-r33-h4-define-xclo",
+      "xfn_r33_586@8: forbidden label definition outside the user code namespaces: xclo_1"
+    ),
+    cons(
+      "air-mir-neg-r33-h4-define-xstr",
+      "xfn_r33_587@8: forbidden label definition outside the user code namespaces: xstr_0"
+    ),
+    cons(
+      "air-mir-neg-r33-h3-store-lrip-rt-global",
+      "xfn_r33_588@4: forbidden lea-rip of a label outside the user code and static data namespaces: rt_opt_sbworker"
+    ),
+    cons(
+      "air-mir-neg-r33-h3-sib-store-lrip-rt-global",
+      "xfn_r33_589@4: forbidden lea-rip of a label outside the user code and static data namespaces: rt_sa_main_tc"
+    ),
+    cons(
+      "air-mir-neg-r33-h1-syscall-label-arg",
+      "xfn_r33_590@11: rip-relative label address passed to syscall"
+    ),
+    cons(
+      "air-mir-neg-r33-h3-ripr-label-into-counter",
+      "xfn_r33_591@5: rip-relative label address escapes into a global"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-lrip-sa-main-tc-load",
+      "xfn_o2r35_592@4: forbidden lea-rip of a label outside the user code and static data namespaces: rt_sa_main_tc"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-lrip-sa-main-sp-hi-load",
+      "xfn_o2r35_593@4: forbidden lea-rip of a label outside the user code and static data namespaces: rt_sa_main_sp_hi"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-lrip-rt-code-load",
+      "xfn_o2r35_594@6: forbidden lea-rip of a label outside the user code and static data namespaces: rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-load-fn-entry",
+      "xfn_o2r35_595@7: load through a rip-relative label address"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-load-xstr-header-root",
+      "xfn_o2r35_596@8: local code label escapes register file outside h.catch.enter handler slot"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-lrip-feature-flag",
+      "xfn_o2r35_597@6: forbidden lea-rip of a label outside the user code and static data namespaces: rt_has_fsgsbase"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-lrip-prof-counter",
+      "xfn_o2r35_598@6: forbidden lea-rip of a label outside the user code and static data namespaces: xpc_0_c"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-load-fn-entry-deliver",
+      "xfn_o2r35_599@24: load through a rip-relative label address"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-load-rt-clo-code-callr",
+      "xfn_o2r35_600@7: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-lrip-val-slot-disp",
+      "xfn_o2r35_601@4: forbidden lea-rip of a label outside the user code and static data namespaces: rt_val_t"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-xmm-load-fn-entry",
+      "xfn_o2r35_602@5: load through a rip-relative label address"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-sib-load-fn-entry-base",
+      "xfn_o2r35_603@6: load through a rip-relative label address"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-sib-load-fn-entry-index",
+      "xfn_o2r35_604@6: load through a rip-relative label address"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-load32-fn-entry",
+      "xfn_o2r35_605@5: load through a rip-relative label address"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-lrip-acr-global",
+      "xfn_o2r35_606@4: forbidden lea-rip of a label outside the user code and static data namespaces: acr_use_fsgsbase"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-lrip-xa-table",
+      "xfn_o2r35_607@4: forbidden lea-rip of a label outside the user code and static data namespaces: xa_exports_table"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-callr-sa-main-tc",
+      "xfn_o2r35_608@4: forbidden lea-rip of a label outside the user code and static data namespaces: rt_sa_main_tc"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-callr-xstr",
+      "xfn_o2r35_609@5: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-repmovs-rsi-fn-entry",
+      "xfn_o2r35_610@10: rep movs reads through a rip-relative label address in rsi"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-call-sa-main-tc",
+      "xfn_o2r35_611@4: forbidden branch/call to a runtime data label: rt_sa_main_tc"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-jmp-rt-clo-object",
+      "xfn_o2r35_612@6: forbidden branch/call to a runtime data label: rt_clo_car"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-call-data-table",
+      "xfn_o2r35_613@4: forbidden branch/call to a runtime data label: rt_d_bit32"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-lrip-rt-clo-name-code",
+      "xfn_o2r35_614@6: forbidden lea-rip of a label outside the user code and static data namespaces: rt_clo_name"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-store-xstr-raw-heap",
+      "xfn_o2r35_615@8: local code label escapes register file outside h.catch.enter handler slot"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-alloc-clo-xstr",
+      "xfn_o2r35_616@8: forbidden indirect transfer through rt_alloc_clo to local code label in rdi"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-xstr-wrong-tag",
+      "xfn_o2r35_617@8: local code label escapes register file outside h.catch.enter handler slot"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-lrip-undefined-numeric",
+      "xfn_o2r35_618@4: forbidden lea-rip of a label outside the user code and static data namespaces: 99999"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-lrip-value-slot",
+      "xfn_o2r35_619@4: forbidden lea-rip of a label outside the user code and static data namespaces: xsym_0"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-store-fn-entry",
+      "xfn_o2r35_620@5: store through a rip-relative label address"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h1-xclo-copy-callr",
+      "xfn_o2r35_621@6: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-spawn-tc-opts-local",
+      "xfn_o2r35_622@5: forbidden indirect transfer through rt_pal_thread_spawn_tc_opts to local code label in rdi"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-spawn-tc-lib-local",
+      "xfn_o2r35_623@5: forbidden indirect transfer through rt_pal_thread_spawn_tc_lib to local code label in rdi"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-lrip-spawn-tc-opts",
+      "xfn_o2r35_624@4: forbidden lea-rip of trap/unwind/non-local label: rt_pal_thread_spawn_tc_opts"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-jmp-spawn-tc-lib-local",
+      "xfn_o2r35_625@7: forbidden indirect transfer through rt_pal_thread_spawn_tc_lib to local code label in rdi"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-acr-node-conn-loop",
+      "xfn_o2r35_626@4: forbidden branch/call to internal runtime unwind trampoline: rt_acr_node_conn_loop"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-acr-node-accept-loop",
+      "xfn_o2r35_627@4: forbidden branch/call to internal runtime unwind trampoline: rt_acr_node_accept_loop"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-acr-peer-watch-loop",
+      "xfn_o2r35_628@4: forbidden branch/call to internal runtime unwind trampoline: rt_acr_peer_watch_loop"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-w2p-tcp-conn-loop",
+      "xfn_o2r35_629@4: forbidden branch/call to internal runtime unwind trampoline: rt_w2p_tcp_conn_loop"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-w2p-tcp-accept-loop",
+      "xfn_o2r35_630@4: forbidden branch/call to internal runtime unwind trampoline: rt_w2p_tcp_accept_loop"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-acr-dio-worker-loop",
+      "xfn_o2r35_631@4: forbidden branch/call to internal runtime unwind trampoline: rt_acr_dio_worker_loop"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-gc-scan-loop",
+      "xfn_o2r35_632@4: forbidden branch/call to internal runtime unwind trampoline: rt_w1s_gc_scan_minor_loop"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-acr-par-fut-worker",
+      "xfn_o2r35_633@4: forbidden branch/call to internal runtime unwind trampoline: rt_acr_par_fut_worker"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-acr-clear-tc-tcb",
+      "xfn_o2r35_634@5: forbidden branch/call to internal runtime unwind trampoline: rt_acr_clear_tc"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-acr-clear-tc-rsp",
+      "xfn_o2r35_635@5: forbidden branch/call to internal runtime unwind trampoline: rt_acr_clear_tc"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-acr-scrub-tc",
+      "xfn_o2r35_636@5: forbidden branch/call to internal runtime unwind trampoline: rt_acr_scrub_tc"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-acr-tc-snapshot",
+      "xfn_o2r35_637@5: forbidden branch/call to internal runtime unwind trampoline: rt_acr_tc_snapshot"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-acr-park-evac",
+      "xfn_o2r35_638@4: forbidden branch/call to internal runtime unwind trampoline: rt_acr_park_evac"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-jmp-acr-park-restore",
+      "xfn_o2r35_639@6: forbidden branch/call to internal runtime unwind trampoline: rt_acr_park_restore"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-acr-actor-finish",
+      "xfn_o2r35_640@4: forbidden branch/call to internal runtime unwind trampoline: rt_acr_actor_finish"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-w2s-jit-cli-exec",
+      "xfn_o2r35_641@4: forbidden branch/call to internal runtime unwind trampoline: rt_w2s_jit_cli_exec"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-w2s-jit-cli-cleanup",
+      "xfn_o2r35_642@4: forbidden branch/call to internal runtime unwind trampoline: rt_w2s_jit_cli_cleanup"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-acr-clear-desc-rsp",
+      "xfn_o2r35_643@5: forbidden branch/call to internal runtime unwind trampoline: rt_acr_clear_desc"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-acr-scrub-qwords-rsp",
+      "xfn_o2r35_644@6: forbidden branch/call to internal runtime unwind trampoline: rt_acr_scrub_qwords"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-lrip-acr-clear-tc",
+      "xfn_o2r35_645@4: forbidden lea-rip of trap/unwind/non-local label: rt_acr_clear_tc"
+    ),
+    cons(
+      "air-mir-neg-o2r35-h2-call-acr-signal-worker",
+      "xfn_o2r35_646@5: forbidden branch/call to internal runtime unwind trampoline: rt_acr_signal_worker"
+    ),
+    cons(
+      "air-mir-neg-o2r35-l2-define-lswdr",
+      "xfn_o2r35_647@8: forbidden label definition in a runtime-reserved namespace: .Lswdr_0"
+    ),
+    cons(
+      "air-mir-neg-o2r35-l2-define-lctbl",
+      "xfn_o2r35_648@8: forbidden label definition in a runtime-reserved namespace: .Lctbl_0"
+    ),
+    cons(
+      "air-mir-neg-o2r35-fs-rdgsbase-tc-launder",
+      "xfn_o2r35_649@4: forbidden rdgsbase: the GS base is the thread-context pointer"
+    ),
+    cons(
+      "air-mir-neg-o2r35-fs-wrgsbase-any",
+      "xfn_o2r35_650@5: forbidden wrgsbase: the GS base is the thread-context pointer"
+    ),
+    cons(
+      "air-mir-neg-o2r35-fs-wrgsbase-forged-tc",
+      "xfn_o2r35_651@6: forbidden wrgsbase: the GS base is the thread-context pointer"
+    ),
+    cons(
+      "air-mir-neg-o2r35-fs-wrgsbase-same-tc",
+      "xfn_o2r35_652@5: forbidden wrgsbase: the GS base is the thread-context pointer"
+    ),
+    cons(
+      "air-mir-neg-o2r37-h1-std-xjtbl-callr",
+      "xfn_o2r37_653@5: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-o2r37-h1-std-xjtbl-jmpr",
+      "xfn_o2r37_654@7: forbidden indirect jmp-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-o2r37-h1-std-xjtbl-alloc-clo",
+      "xfn_o2r37_655@8: forbidden indirect transfer through rt_alloc_clo to local code label in rdi"
+    ),
+    cons(
+      "air-mir-neg-o2r37-h1-std-xjtbl-spawn-tc-opts",
+      "xfn_o2r37_656@5: forbidden indirect transfer through rt_pal_thread_spawn_tc_opts to local code label in rdi"
+    ),
+    cons(
+      "air-mir-neg-o2r37-h1-std-xjtbl-heap-store",
+      "xfn_o2r37_657@8: local code label escapes register file outside h.catch.enter handler slot"
+    ),
+    cons(
+      "air-mir-neg-o2r37-h1-unit-xjtbl-callr",
+      "xfn_o2r37_658@5: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-o2r37-l2-std-xjtbl-dispatch",
+      "xfn_o2r37_659@7: jump-table dispatch through another unit's table std_xjtbl_1"
+    ),
+    cons(
+      "air-mir-neg-o2r37-l2-std-xjtbl-dispatch-meta",
+      "xfn_o2r37_660@7: jump-table dispatch through another unit's table std_xjtbl_1"
+    ),
+    cons(
+      "air-mir-neg-o2r37-h2-xclo-xfn-name-callr",
+      "xfn_o2r37_661@5: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-o2r37-h2-std-xclo-xfn-name-callr",
+      "xfn_o2r37_662@5: forbidden indirect call-r to local code label"
+    ),
+    cons(
+      "air-mir-neg-o2r37-h2-xclo-xstr-name-tag2",
+      "xfn_o2r37_663@8: local code label escapes register file outside h.catch.enter handler slot"
+    ),
+    cons(
+      "air-mir-neg-o2r37-h2-rrip-xfn-colon-xsym",
+      "xfn_o2r37_664@6: forbidden mov-rrip of a label that is no value slot, flag or counter: xfn:foo_xsym_1"
+    ),
+    cons(
+      "air-mir-neg-o2r37-h2-rrip-xfn-xbig",
+      "xfn_o2r37_665@6: forbidden mov-rrip of a label that is no value slot, flag or counter: xfn_foo_xbig_1"
+    ),
+    cons(
+      "air-mir-neg-o2r37-h2-rrip-alien-xq",
+      "xfn_o2r37_666@6: forbidden mov-rrip of a label that is no value slot, flag or counter: alien_foo_xq_1"
+    ),
+    cons(
+      "air-mir-neg-o2r37-h2-rrip-alien-bare-xq",
+      "xfn_o2r37_667@6: forbidden mov-rrip of a label that is no value slot, flag or counter: alien_xq_1"
+    ),
+    cons(
+      "air-mir-neg-o2r37-h2-rrip-std-xclo-xsym",
+      "xfn_o2r37_668@6: forbidden mov-rrip of a label that is no value slot, flag or counter: std_xclo:foo_xsym_1"
+    ),
+    cons(
+      "air-mir-neg-o2r37-l2-quad-sa-main-tc",
+      "xfn_o2r37_669@6: quad-label data word names a non-entry code label or forbidden runtime label: rt_sa_main_tc"
+    ),
+    cons(
+      "air-mir-neg-o2r37-l2-quad-value-slot",
+      "xfn_o2r37_670@6: quad-label data word names a non-entry code label or forbidden runtime label: xsym_0"
+    ),
+    cons(
+      "air-mir-neg-o2r37-l2-quad-acr-global",
+      "xfn_o2r37_671@6: quad-label data word names a non-entry code label or forbidden runtime label: acr_o2r37_global"
+    ),
+    cons(
+      "air-mir-neg-o2r37-l2-quad-undefined-numeric",
+      "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999"
+    )
   ];
 }
 
@@ -11286,6 +22616,24 @@ function xavAlistStrGet(xs, k) {
 }
 
 /**
+ * Judge one negative case: nil when it was rejected for its expected reason (a substring of the verifier message),
+ * else the failure to report (accepted, no expected reason on record, or rejected for some other reason).
+ */
+/** @param {string} name @param {string} msg @returns {(string | null)} */
+function xavAirNegJudge(name, ok, msg) {
+  const want = xavAlistStrGet(xavAirNegExpected(), name);
+  if (al_truthy(ok)) {
+    return ("AIR negative test FAILED to reject: " + name);
+  } else if ((want === null)) {
+    return ("AIR negative test has no expected rejection reason: " + name);
+  } else if ((stringFind(msg, want, 0n) < 0n)) {
+    return ("AIR negative test rejected for the wrong reason: " + name + " (want \"" + want + "\", got \"" + msg + "\")");
+  } else {
+    return null;
+  }
+}
+
+/**
  * Run every AIR/MIR negative fault-injection test via the shared checked negative-case runner.
  * Run AIR-H/AIR-L/MIR negative fault-injection tests using shared runtime tables, buffering verbose lines for worker safety.
  */
@@ -11298,16 +22646,47 @@ function xavRunAirNegRtLoop(tests, rtTbls, cnt, verbose, logsRev) {
     const name = head(tc);
     const form = tail(tc);
     const [ok, msg, _af, _mf, _mi] = xavVerifyAirFormRt(form, rtTbls);
-    const want = xavAlistStrGet(xavAirNegExpected(), name);
-    if (al_truthy(ok)) {
-      return [null, cnt, reverse(logsRev), ("AIR negative test FAILED to reject: " + name)];
-    } else if ((want === null)) {
-      return [null, cnt, reverse(logsRev), ("AIR negative test has no expected rejection reason: " + name)];
-    } else if ((stringFind(msg, want, 0n) < 0n)) {
-      return [null, cnt, reverse(logsRev), ("AIR negative test rejected for the wrong reason: " + name + " (want \"" + want + "\", got \"" + msg + "\")")];
+    const bad = xavAirNegJudge(name, ok, msg);
+    if ((!(bad === null))) {
+      return [null, cnt, reverse(logsRev), bad];
     } else {
       const nlogs = (al_truthy(verbose) ? cons(("  [REJECT OK] " + name + ": " + msg), logsRev) : logsRev);
       return xavRunAirNegRtLoop(tail(tests), rtTbls, al_wrap((cnt + 1n)), verbose, nlogs);
+    }
+  }
+}
+
+/**
+ * Negative checks that are not a single dump form, each `(name accepted-p msg)`: a file holding a trailing second
+ * dump form, and a handler edge omitting its arguments into a non-val parameter (the CFG arity check on h.catch.enter
+ * targets rejects that first in any whole module, so the type rule behind it is exercised directly).
+ */
+/** @param {readonly unknown[]} rtTbls @returns {readonly unknown[]} */
+function xavAirExtraNegResults(rtTbls) {
+  const [tok, tmsg, _tm, _ta, _tf] = xavVerifyAirFormsRt(xavAirTrailingFormCase(), rtTbls, "self-test");
+  const hmsg = xavAirEdgesTypesErr([cons("hnd", null)], mapPut(new Map(), "hnd", ["i64"]), true, new Map(), "hnd/entry: ");
+  return [
+    ["air-neg-r16-trailing-form", tok, tmsg],
+    ["air-neg-r26-l1-handler-omit-unit", al_bool((hmsg === null)), ((hmsg === null) ? "" : hmsg)]
+  ];
+}
+
+/** Judge the extra negative checks in order, returning (values ok count logs err) like xav-run-air-neg-rt-loop. */
+/** @param {readonly unknown[]} rs @param {bigint} cnt @param {XaiStrList} logsRev */
+function xavRunAirExtraNegs(rs, cnt, verbose, logsRev) {
+  if ((rs === null)) {
+    return [true, cnt, reverse(logsRev), null];
+  } else {
+    const r = head(rs);
+    const bad = xavAirNegJudge(nth(0n, r), nth(1n, r), nth(2n, r));
+    if ((!(bad === null))) {
+      return [null, cnt, reverse(logsRev), bad];
+    } else {
+      return xavRunAirExtraNegs(tail(rs), al_wrap((cnt + 1n)), verbose, (
+        al_truthy(verbose)
+          ? cons(("  [REJECT OK] " + nth(0n, r) + ": " + nth(2n, r)), logsRev)
+          : logsRev
+      ));
     }
   }
 }
@@ -11432,16 +22811,23 @@ function xavStRunOneRaw(job, comp, td, rtTbls, verbose) {
     return [ok, msg, skipMsg];
   } else if (al_eq(kind, sym("neg-air"))) {
     const negs = xavAirNegativeTests();
+    const extras = xavAirExtraNegResults(rtTbls);
+    const total = al_wrap((xavListLen(negs) + xavListLen(extras)));
     const [ok, ncnt, logs, err] = xavRunAirNegRtLoop(negs, rtTbls, 0n, verbose, null);
     if ((ok === null)) {
-      return [ok, ncnt, xavListLen(negs), logs, err];
+      return [null, ncnt, total, logs, err];
     } else {
-      const shapeError = xavStShapeErrors(rtTbls);
-      if ((!(shapeError === null))) {
-        return [null, ncnt, xavListLen(negs), logs, shapeError];
+      const [ok2, ncnt2, logs2, err2] = xavRunAirExtraNegs(extras, ncnt, verbose, reverse(logs));
+      if ((ok2 === null)) {
+        return [null, ncnt2, total, logs2, err2];
       } else {
-        const [pok, plogs, perr] = xavRunAirPosRtLoop(xavAirMirPositiveTests(), rtTbls, verbose, null);
-        return [pok, ncnt, xavListLen(negs), xavAppendFast(logs, plogs), perr];
+        const shapeError = xavStShapeErrors(rtTbls);
+        if ((!(shapeError === null))) {
+          return [null, ncnt2, total, logs2, shapeError];
+        } else {
+          const [pok, plogs, perr] = xavRunAirPosRtLoop(xavAirMirPositiveTests(), rtTbls, verbose, null);
+          return [pok, ncnt2, total, xavAppendFast(logs2, plogs), perr];
+        }
       }
     }
   } else {
@@ -11635,16 +23021,14 @@ function xavCollectAirPos(targets, rmap, totAf, totMf, totMi, verbose) {
   }
 }
 
-/**
- * The positive AIR targets whose `-O2` MIR (running GC slot counts) is within the verifier's model
- * (bench/mini_alien.aln's `-O2` MIR has cross-function conditional tail jumps the MIR verifier does not model).
- */
+/** The positive AIR targets whose `-O2` MIR (running GC slot counts) is verified in `--self-test`. */
 /** @returns {XaiStrPairList} */
 function xavAirO2SelfTestTargets() {
   return [
     cons("hello_pure", "examples/hello_pure.aln"),
     cons("multicore_actors", "examples/multicore_actors.aln"),
     cons("verif_targets", "bench/verify/verif_targets.aln"),
+    cons("mini_alien", "bench/mini_alien.aln"),
     cons("funcall_mv", xavAirFuncallMvPath())
   ];
 }
@@ -12176,7 +23560,7 @@ function xavRunShUnitsRtLoop(cases, comp, rtTbls, cnt, verbose, logsRev) {
 }
 
 /**
- * Self-test driver: run the AIR/MIR positive targets (5x2 + 4x `-O2` + the N-22/R3/mul-fx/tailfall regressions), the
+ * Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/tailfall regressions), the
  * AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units, and the encoder
  * cross-check in parallel LPT order.
  */
@@ -12216,6 +23600,7 @@ function xavRunSelfTest(comp, td, verbose, jobs) {
       "multicore_actors_air_o2"
     ],
     [sym("air-o2"), "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"],
+    [sym("air-o2"), "air:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_air_o2"],
     [sym("air"), "air:reg_n22:air", n22Lp, "reg_n22_air", null],
     [sym("air"), "air:reg_n22:m4b", n22Lp, "reg_n22_m4b", true],
     [sym("air-o2"), "air:reg_n22:o2", n22Lp, "reg_n22_air_o2"],
@@ -12263,7 +23648,7 @@ function xavRunSelfTest(comp, td, verbose, jobs) {
             if ((al_at(renc, 0n) === null)) {
               return [null, ("encoder cross-check failed: " + al_at(renc, 1n))];
             } else {
-              return xavStGcdSummary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+4xO2 air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi) + " neg_rejected=" + al_str(al_at(rnAir, 1n)) + "/" + al_str(al_at(rnAir, 2n))), al_at(renc, 1n));
+              return xavStGcdSummary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+5xO2 air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi) + " neg_rejected=" + al_str(al_at(rnAir, 1n)) + "/" + al_str(al_at(rnAir, 2n))), al_at(renc, 1n));
             }
           }
         }
@@ -12274,12 +23659,12 @@ function xavRunSelfTest(comp, td, verbose, jobs) {
 
 /**
  * The --self-test usage line, counted from the live suites so it cannot drift: AIR/M4b targets, -O2 AIR targets,
- * the AIR regress jobs (reg_n22, reg_r3 and reg_mulfx air/m4b/-O2, reg_tailfall air/m4b), AIR negatives, gcd units
- * and stub-hoist pass units.
+ * the AIR regress jobs (reg_n22, reg_r3 and reg_mulfx air/m4b/-O2, reg_tailfall air/m4b), AIR negatives (including
+ * the 2 extra trailing-form and handler-omit checks), gcd units and stub-hoist pass units.
  */
 /** @returns {string} */
 function xavSelfTestUsage() {
-  return ("  --self-test         Run AIR/MIR (" + al_str(xavListLen(xavAirSelfTestTargets())) + "x2+" + al_str(xavListLen(xavAirO2SelfTestTargets())) + "xO2 + 11 regress + " + al_str(xavListLen(xavAirNegativeTests())) + " neg), " + al_str(xavListLen(xavGcdUnitCases())) + " gcd + " + al_str(xavListLen(xavShUnitCases())) + " stub-hoist units & encoder cross-check");
+  return ("  --self-test         Run AIR/MIR (" + al_str(xavListLen(xavAirSelfTestTargets())) + "x2+" + al_str(xavListLen(xavAirO2SelfTestTargets())) + "xO2 + 11 regress + " + al_str(al_wrap((xavListLen(xavAirNegativeTests()) + 2n))) + " neg), " + al_str(xavListLen(xavGcdUnitCases())) + " gcd + " + al_str(xavListLen(xavShUnitCases())) + " stub-hoist units & encoder cross-check");
 }
 
 /** Print CLI usage and option descriptions for alien-ir-verify. */

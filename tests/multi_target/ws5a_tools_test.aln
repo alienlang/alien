@@ -168,7 +168,8 @@
                         (cat "rc=" (str rc3) " out=" out3 " err=" err3))))
               (fx+ f1 (fx+ f2 (fx+ f2b f3))))))))))
 
-;; Verify alien-air-eval and alien-ir-verify handle call.ext, call.ext.raw, and FFI TC slots 70016..70072.
+;; Verify alien-air-eval and alien-ir-verify handle call.ext, call.ext.raw, and FFI TC slots 70016..70072 (privileged
+;; runtime state: alien-ir-verify, which checks unprivileged modules only, rejects them as the compiler's verifier does).
 (def ws5a-test-air ((td str)) -> i64 (!io !fs !exec)
   (let* ((tc-mod (cat "(air-module ffi_tc_test\n"
                       "  (func main () -> (val)\n"
@@ -195,7 +196,7 @@
          (bad-p1 (cat "(air-module ffi_p1_bad\n"
                       "  (func bad ((x val)) -> (val)\n"
                       "    (block entry ()\n"
-                      "      (= (p ptr) (l.untag x))\n"
+                      "      (= (p ptr) (l.addr x))\n"
                       "      (= (r i64) (call.ext (sym \"c_noop\") (i 0)))\n"
                       "      (= (v val) (l.load (type val) p (i 0)))\n"
                       "      (ret v))))\n"))
@@ -216,9 +217,10 @@
                     (f2 (ws5a-check "alien-air-eval returns unsupported diagnostic on live call.ext"
                           (and (not (fx= rc-ae-ext 0)) (ws5a-has (cat out-ae-ext err-ae-ext) "not supported"))
                           (cat "rc=" (str rc-ae-ext) " out=" out-ae-ext " err=" err-ae-ext)))
-                    (f3 (ws5a-check "alien-ir-verify accepts FFI TC slots + call.ext + call.ext.raw"
-                          (and (fx= rc-iv-tc 0) (fx= rc-iv-ext 0))
-                          (cat "tc=" (str rc-iv-tc) " " err-iv-tc " ext=" (str rc-iv-ext) " " err-iv-ext)))
+                    (f3 (ws5a-check "alien-ir-verify accepts call.ext + call.ext.raw and rejects unprivileged FFI TC slots"
+                          (and (not (fx= rc-iv-tc 0)) (ws5a-has (cat out-iv-tc err-iv-tc) "privileged TC slot")
+                               (fx= rc-iv-ext 0))
+                          (cat "tc=" (str rc-iv-tc) " " out-iv-tc err-iv-tc " ext=" (str rc-iv-ext) " " err-iv-ext)))
                     (f4 (ws5a-check "alien-ir-verify rejects Rule P1 ptr live across safepointing call.ext"
                           (and (not (fx= rc-iv-bad 0)) (ws5a-has (cat out-iv-bad err-iv-bad) "Rule P1"))
                           (cat "rc=" (str rc-iv-bad) " out=" out-iv-bad " err=" err-iv-bad))))

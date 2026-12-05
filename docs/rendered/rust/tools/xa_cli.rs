@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 600 fns, 0 structs | 236 effectful]
+// [Alien pure view (rust) | 597 fns, 0 structs | 236 effectful]
 // effects: sys-exec=65, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9913,9 +9913,11 @@ pub fn xac_prune_def_name(f: Val) -> Val {
     }
 }
 
-/// Check whether a def carries a parameter/return refinement or requires/ensures/decreases clause under tmap.
-/// Uses xac-ret-has-refinement-p so compound return types like (? (list i64)) remain prunable.
-pub fn xac_prune_maybe_contract_with(f: Val, tmap: XacStrIntMap) -> bool {
+/// Conservative test: could a def carry any contract (parameter refinement, return refinement, or a
+/// requires/ensures/decreases clause)? Such defs are never pruned. The return check deliberately consults no user
+/// type map: the compiler's splitter treats a `(type ...)` alias head, or a type its scope cannot see, as a
+/// refinement head, so only builtin heads like `(? (list i64))` or `(tuple ...)` are ever judged contract-free.
+pub fn xac_prune_maybe_contract_p(f: Val) -> bool {
     let after = tail(tail(tail(f)));
     let res_tp = xac_hdr_result_tparam_p(head(tail(f)));
     al_or(
@@ -9924,7 +9926,7 @@ pub fn xac_prune_maybe_contract_with(f: Val, tmap: XacStrIntMap) -> bool {
             if pairp(after) {
                 if al_truthy(xac_arrow_sym_p(head(after))) {
                     if pairp(tail(after)) {
-                        xac_ret_has_refinement_p(head(tail(after)), tmap, res_tp)
+                        xac_ret_has_refinement_p(head(tail(after)), HashMap::new(), res_tp)
                     } else {
                         None
                     }
@@ -9943,62 +9945,37 @@ pub fn xac_prune_maybe_contract_with(f: Val, tmap: XacStrIntMap) -> bool {
     )
 }
 
-/// Check whether a def may carry any contract using no extra user type map.
-pub fn xac_prune_maybe_contract_p(f: Val) -> bool {
-    xac_prune_maybe_contract_with(f, HashMap::new())
-}
-
-/// Is a module-body form a prunable candidate (a contract-free def under the module's active type map)?
-pub fn xac_prune_candidate_with(f: Val, tmap: XacStrIntMap) -> bool {
-    ((!xac_prune_def_name(f).is_none()) && (!(al_truthy(xac_prune_maybe_contract_with(f, tmap)))))
-}
-
 /// Is a module-body form a prunable candidate (a contract-free def)?
 pub fn xac_prune_candidate_p(f: Val) -> bool {
-    xac_prune_candidate_with(f, HashMap::new())
-}
-
-/// Build the initial type map for a module body by binding the module's own declared types unqualified.
-pub fn xac_prune_mod_tmap(mname: String, base_tmap: XacStrIntMap, mtyps: XacModTypeMap) -> XacStrIntMap {
-    let mt = mtyps.get(mname);
-    if mt.is_none() {
-        base_tmap
-    } else {
-        xac_bind_imported_tkeys(map_keys(mt), mname, None, true, base_tmap)
-    }
+    ((!xac_prune_def_name(f).is_none()) && (!al_truthy(xac_prune_maybe_contract_p(f))))
 }
 
 /// Split top-level forms into (candidates . roots): candidates are contract-free defs directly inside
 /// (module ...) forms; roots are every other form (module export lists excluded).
-pub fn xac_prune_split_loop(forms: Vec<Val>, cands: Vec<Val>, roots: Vec<Val>, base_tmap: XacStrIntMap, mtyps: XacModTypeMap) -> (Vec<Val>, Vec<Val>) {
+pub fn xac_prune_split_loop(forms: Vec<Val>, cands: Vec<Val>, roots: Vec<Val>) -> (Vec<Val>, Vec<Val>) {
     if forms.is_none() {
         cons(cands, roots)
     } else {
         let f = head(forms);
-        if (pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f)) && symbolp(head(tail(f)))) {
-            let mname = string_downcase(head(tail(f)).to_string());
-            let mod_t = xac_prune_mod_tmap(mname, base_tmap, mtyps);
-            let sub = xac_prune_split_body(tail(tail(f)), cands, roots, mname, mod_t, mtyps);
-            xac_prune_split_loop(tail(forms), head(sub), tail(sub), base_tmap, mtyps)
+        if (pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f))) {
+            let sub = xac_prune_split_body(tail(tail(f)), cands, roots);
+            xac_prune_split_loop(tail(forms), head(sub), tail(sub))
         } else {
-            xac_prune_split_loop(tail(forms), cands, cons(f, roots), base_tmap, mtyps)
+            xac_prune_split_loop(tail(forms), cands, cons(f, roots))
         }
     }
 }
 
-/// Classify the forms of one module body for xac-prune-split-loop, tracking module-local imports in tmap.
-pub fn xac_prune_split_body(body: Val, cands: Vec<Val>, roots: Vec<Val>, mname: String, tmap: XacStrIntMap, mtyps: XacModTypeMap) -> (Vec<Val>, Vec<Val>) {
+/// Classify the forms of one module body for xac-prune-split-loop.
+pub fn xac_prune_split_body(body: Val, cands: Vec<Val>, roots: Vec<Val>) -> (Vec<Val>, Vec<Val>) {
     if (!pairp(body)) {
         cons(cands, roots)
-    } else if (pairp(head(body)) && al_eq(head(head(body)), sym("import"))) {
-        let nt = xac_apply_imp_types(head(body), mname, tmap, HashMap::new(), mtyps);
-        xac_prune_split_body(tail(body), cands, cons(head(body), roots), mname, nt, mtyps)
-    } else if al_truthy(xac_prune_candidate_with(head(body), tmap)) {
-        xac_prune_split_body(tail(body), cons(head(body), cands), roots, mname, tmap, mtyps)
+    } else if al_truthy(xac_prune_candidate_p(head(body))) {
+        xac_prune_split_body(tail(body), cons(head(body), cands), roots)
     } else if (pairp(head(body)) && al_eq(head(head(body)), sym("export"))) {
-        xac_prune_split_body(tail(body), cands, roots, mname, tmap, mtyps)
+        xac_prune_split_body(tail(body), cands, roots)
     } else {
-        xac_prune_split_body(tail(body), cands, cons(head(body), roots), mname, tmap, mtyps)
+        xac_prune_split_body(tail(body), cands, cons(head(body), roots))
     }
 }
 
@@ -10050,43 +10027,33 @@ pub fn xac_prune_export_syms(xs: Val, dropped: XacStrSet, acc: Vec<Val>) -> Vec<
 }
 
 /// Rewrite one module body, dropping pruned candidate defs and their export entries.
-pub fn xac_prune_body(body: Val, kept: XacStrSet, dropped: XacStrSet, acc: Vec<Val>, mname: String, tmap: XacStrIntMap, mtyps: XacModTypeMap) -> Vec<Val> {
+pub fn xac_prune_body(body: Val, kept: XacStrSet, dropped: XacStrSet, acc: Vec<Val>) -> Vec<Val> {
     if (!pairp(body)) {
         reverse(acc)
-    } else if (pairp(head(body)) && al_eq(head(head(body)), sym("import"))) {
-        let nt = xac_apply_imp_types(head(body), mname, tmap, HashMap::new(), mtyps);
-        xac_prune_body(tail(body), kept, dropped, cons(head(body), acc), mname, nt, mtyps)
-    } else if (al_truthy(xac_prune_candidate_with(head(body), tmap)) &&
+    } else if (al_truthy(xac_prune_candidate_p(head(body))) &&
         (!kept.contains_key(xac_prune_def_name(head(body))))) {
-        xac_prune_body(tail(body), kept, dropped, acc, mname, tmap, mtyps)
+        xac_prune_body(tail(body), kept, dropped, acc)
     } else if (pairp(head(body)) && al_eq(head(head(body)), sym("export"))) {
-        xac_prune_body(tail(body), kept, dropped, cons(cons(sym("export"), xac_prune_export_syms(tail(head(body)), dropped, None)), acc), mname, tmap, mtyps)
+        xac_prune_body(tail(body), kept, dropped, cons(cons(sym("export"), xac_prune_export_syms(tail(head(body)), dropped, None)), acc))
     } else {
-        xac_prune_body(tail(body), kept, dropped, cons(head(body), acc), mname, tmap, mtyps)
+        xac_prune_body(tail(body), kept, dropped, cons(head(body), acc))
     }
 }
 
 /// Rewrite top-level forms with every module body pruned.
-pub fn xac_prune_forms_loop(forms: Vec<Val>, kept: XacStrSet, dropped: XacStrSet, acc: Vec<Val>, base_tmap: XacStrIntMap, mtyps: XacModTypeMap) -> Vec<Val> {
+pub fn xac_prune_forms_loop(forms: Vec<Val>, kept: XacStrSet, dropped: XacStrSet, acc: Vec<Val>) -> Vec<Val> {
     if forms.is_none() {
         reverse(acc)
     } else {
         let f = head(forms);
         xac_prune_forms_loop(tail(forms), kept, dropped, cons(
-            if (pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f)) && symbolp(head(tail(f)))) {
-                {
-                    let mname = string_downcase(head(tail(f)).to_string());
-                    let mod_t = xac_prune_mod_tmap(mname, base_tmap, mtyps);
-                    cons(
-                        sym("module"),
-                        cons(head(tail(f)), xac_prune_body(tail(tail(f)), kept, dropped, None, mname, mod_t, mtyps))
-                    )
-                }
+            if (pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f))) {
+                cons(sym("module"), cons(head(tail(f)), xac_prune_body(tail(tail(f)), kept, dropped, None)))
             } else {
                 f
             },
             acc
-        ), base_tmap, mtyps)
+        ))
     }
 }
 
@@ -10103,10 +10070,7 @@ pub fn xac_prune_dropped(names: Vec<String>, kept: XacStrSet, acc: XacStrSet) ->
 
 /// Prune a parsed program: returns (cons pruned-forms dropped-count).
 pub fn xac_prune_verify_forms(forms: Vec<Val>) -> (Vec<Val>, i64) {
-    let st = xac_collect_mod_tdecls_state(forms, None, HashMap::new(), HashMap::new());
-    let base_t = head(st);
-    let mtyps = tail(st);
-    let sp = xac_prune_split_loop(forms, None, None, base_t, mtyps);
+    let sp = xac_prune_split_loop(forms, None, None);
     let cands = head(sp);
     let names0 = xac_prune_scan_syms(tail(sp), HashMap::new());
     let kept = xac_prune_fix(cands, HashMap::new(), names0);
@@ -10114,7 +10078,7 @@ pub fn xac_prune_verify_forms(forms: Vec<Val>) -> (Vec<Val>, i64) {
     if map_keys(dropped).is_none() {
         cons(forms, 0)
     } else {
-        cons(xac_prune_forms_loop(forms, kept, dropped, None, base_t, mtyps), map_keys(dropped).len())
+        cons(xac_prune_forms_loop(forms, kept, dropped, None), map_keys(dropped).len())
     }
 }
 

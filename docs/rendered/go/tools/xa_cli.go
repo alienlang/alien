@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 600 fns, 0 structs | 236 effectful]
+// [Alien pure view (go) | 597 fns, 0 structs | 236 effectful]
 // effects: sys-exec=65, io=3
 package alien
 
@@ -10328,9 +10328,11 @@ func xacPruneDefName(f any) any {
 	}
 }
 
-// Check whether a def carries a parameter/return refinement or requires/ensures/decreases clause under tmap.
-// Uses xac-ret-has-refinement-p so compound return types like (? (list i64)) remain prunable.
-func xacPruneMaybeContractWith(f any, tmap XacStrIntMap) bool {
+// Conservative test: could a def carry any contract (parameter refinement, return refinement, or a
+// requires/ensures/decreases clause)? Such defs are never pruned. The return check deliberately consults no user
+// type map: the compiler's splitter treats a `(type ...)` alias head, or a type its scope cannot see, as a
+// refinement head, so only builtin heads like `(? (list i64))` or `(tuple ...)` are ever judged contract-free.
+func xacPruneMaybeContractP(f any) bool {
 	after := alTail(alTail(alTail(f)))
 	resTp := xacHdrResultTparamP(alHead(alTail(f)))
 	return alOr(
@@ -10346,7 +10348,7 @@ func xacPruneMaybeContractWith(f any, tmap XacStrIntMap) bool {
 								return alAnd(
 									pairp(alTail(after)),
 									func() any {
-										return xacRetHasRefinementP(alHead(alTail(after)), tmap, resTp)
+										return xacRetHasRefinementP(alHead(alTail(after)), map[any]any{}, resTp)
 									},
 								)
 							},
@@ -10364,62 +10366,37 @@ func xacPruneMaybeContractWith(f any, tmap XacStrIntMap) bool {
 	)
 }
 
-// Check whether a def may carry any contract using no extra user type map.
-func xacPruneMaybeContractP(f any) bool {
-	return xacPruneMaybeContractWith(f, map[any]any{})
-}
-
-// Is a module-body form a prunable candidate (a contract-free def under the module's active type map)?
-func xacPruneCandidateWith(f any, tmap XacStrIntMap) bool {
-	return ((!(xacPruneDefName(f) == nil)) && (!(alTruthy(xacPruneMaybeContractWith(f, tmap)))))
-}
-
 // Is a module-body form a prunable candidate (a contract-free def)?
 func xacPruneCandidateP(f any) bool {
-	return xacPruneCandidateWith(f, map[any]any{})
-}
-
-// Build the initial type map for a module body by binding the module's own declared types unqualified.
-func xacPruneModTmap(mname string, baseTmap XacStrIntMap, mtyps XacModTypeMap) XacStrIntMap {
-	mt := alGet(mtyps, mname)
-	if (mt == nil) {
-		return baseTmap
-	} else {
-		return xacBindImportedTkeys(mapKeys(mt), mname, nil, true, baseTmap)
-	}
+	return ((!(xacPruneDefName(f) == nil)) && (!alTruthy(xacPruneMaybeContractP(f))))
 }
 
 // Split top-level forms into (candidates . roots): candidates are contract-free defs directly inside
 // (module ...) forms; roots are every other form (module export lists excluded).
-func xacPruneSplitLoop(forms []any, cands []any, roots []any, baseTmap XacStrIntMap, mtyps XacModTypeMap) struct{ Head []any; Tail []any } {
+func xacPruneSplitLoop(forms []any, cands []any, roots []any) struct{ Head []any; Tail []any } {
 	if (forms == nil) {
 		return alCons(cands, roots)
 	} else {
 		f := alHead(forms)
-		if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f)) && symbolp(alHead(alTail(f)))) {
-			mname := stringDowncase(alStr(alHead(alTail(f))))
-			modT := xacPruneModTmap(mname, baseTmap, mtyps)
-			sub := xacPruneSplitBody(alTail(alTail(f)), cands, roots, mname, modT, mtyps)
-			return xacPruneSplitLoop(alTail(forms), alHead(sub), alTail(sub), baseTmap, mtyps)
+		if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f))) {
+			sub := xacPruneSplitBody(alTail(alTail(f)), cands, roots)
+			return xacPruneSplitLoop(alTail(forms), alHead(sub), alTail(sub))
 		} else {
-			return xacPruneSplitLoop(alTail(forms), cands, alCons(f, roots), baseTmap, mtyps)
+			return xacPruneSplitLoop(alTail(forms), cands, alCons(f, roots))
 		}
 	}
 }
 
-// Classify the forms of one module body for xac-prune-split-loop, tracking module-local imports in tmap.
-func xacPruneSplitBody(body any, cands []any, roots []any, mname string, tmap XacStrIntMap, mtyps XacModTypeMap) struct{ Head []any; Tail []any } {
+// Classify the forms of one module body for xac-prune-split-loop.
+func xacPruneSplitBody(body any, cands []any, roots []any) struct{ Head []any; Tail []any } {
 	if (!pairp(body)) {
 		return alCons(cands, roots)
-	} else if (pairp(alHead(body)) && alEq(alHead(alHead(body)), alSym("import"))) {
-		nt := xacApplyImpTypes(alHead(body), mname, tmap, map[any]any{}, mtyps)
-		return xacPruneSplitBody(alTail(body), cands, alCons(alHead(body), roots), mname, nt, mtyps)
-	} else if alTruthy(xacPruneCandidateWith(alHead(body), tmap)) {
-		return xacPruneSplitBody(alTail(body), alCons(alHead(body), cands), roots, mname, tmap, mtyps)
+	} else if alTruthy(xacPruneCandidateP(alHead(body))) {
+		return xacPruneSplitBody(alTail(body), alCons(alHead(body), cands), roots)
 	} else if (pairp(alHead(body)) && alEq(alHead(alHead(body)), alSym("export"))) {
-		return xacPruneSplitBody(alTail(body), cands, roots, mname, tmap, mtyps)
+		return xacPruneSplitBody(alTail(body), cands, roots)
 	} else {
-		return xacPruneSplitBody(alTail(body), cands, alCons(alHead(body), roots), mname, tmap, mtyps)
+		return xacPruneSplitBody(alTail(body), cands, alCons(alHead(body), roots))
 	}
 }
 
@@ -10477,32 +10454,25 @@ func xacPruneExportSyms(xs any, dropped XacStrSet, acc []any) []any {
 }
 
 // Rewrite one module body, dropping pruned candidate defs and their export entries.
-func xacPruneBody(body any, kept XacStrSet, dropped XacStrSet, acc []any, mname string, tmap XacStrIntMap, mtyps XacModTypeMap) []any {
+func xacPruneBody(body any, kept XacStrSet, dropped XacStrSet, acc []any) []any {
 	if (!pairp(body)) {
 		return reverse(acc)
-	} else if (pairp(alHead(body)) && alEq(alHead(alHead(body)), alSym("import"))) {
-		nt := xacApplyImpTypes(alHead(body), mname, tmap, map[any]any{}, mtyps)
-		return xacPruneBody(alTail(body), kept, dropped, alCons(alHead(body), acc), mname, nt, mtyps)
-	} else if (alTruthy(xacPruneCandidateWith(alHead(body), tmap)) &&
-		(!(alHas(kept, xacPruneDefName(alHead(body)))))) {
-		return xacPruneBody(alTail(body), kept, dropped, acc, mname, tmap, mtyps)
+	} else if (alTruthy(xacPruneCandidateP(alHead(body))) && (!(alHas(kept, xacPruneDefName(alHead(body)))))) {
+		return xacPruneBody(alTail(body), kept, dropped, acc)
 	} else if (pairp(alHead(body)) && alEq(alHead(alHead(body)), alSym("export"))) {
 		return xacPruneBody(
 			alTail(body),
 			kept,
 			dropped,
 			alCons(alCons(alSym("export"), xacPruneExportSyms(alTail(alHead(body)), dropped, nil)), acc),
-			mname,
-			tmap,
-			mtyps,
 		)
 	} else {
-		return xacPruneBody(alTail(body), kept, dropped, alCons(alHead(body), acc), mname, tmap, mtyps)
+		return xacPruneBody(alTail(body), kept, dropped, alCons(alHead(body), acc))
 	}
 }
 
 // Rewrite top-level forms with every module body pruned.
-func xacPruneFormsLoop(forms []any, kept XacStrSet, dropped XacStrSet, acc []any, baseTmap XacStrIntMap, mtyps XacModTypeMap) []any {
+func xacPruneFormsLoop(forms []any, kept XacStrSet, dropped XacStrSet, acc []any) []any {
 	if (forms == nil) {
 		return reverse(acc)
 	} else {
@@ -10511,17 +10481,7 @@ func xacPruneFormsLoop(forms []any, kept XacStrSet, dropped XacStrSet, acc []any
 			alTail(forms),
 			kept,
 			dropped,
-			alCons(func() any {
-				if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f)) && symbolp(alHead(alTail(f)))) {
-					mname := stringDowncase(alStr(alHead(alTail(f))))
-					modT := xacPruneModTmap(mname, baseTmap, mtyps)
-					return alCons(alSym("module"), alCons(alHead(alTail(f)), xacPruneBody(alTail(alTail(f)), kept, dropped, nil, mname, modT, mtyps)))
-				} else {
-					return f
-				}
-			}(), acc),
-			baseTmap,
-			mtyps,
+			alCons(func() any { if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f))) { return alCons(alSym("module"), alCons(alHead(alTail(f)), xacPruneBody(alTail(alTail(f)), kept, dropped, nil))) }; return f }(), acc),
 		)
 	}
 }
@@ -10539,10 +10499,7 @@ func xacPruneDropped(names []string, kept XacStrSet, acc XacStrSet) XacStrSet {
 
 // Prune a parsed program: returns (cons pruned-forms dropped-count).
 func xacPruneVerifyForms(forms []any) struct{ Head []any; Tail int64 } {
-	st := xacCollectModTdeclsState(forms, nil, map[any]any{}, map[any]any{})
-	baseT := alHead(st)
-	mtyps := alTail(st)
-	sp := xacPruneSplitLoop(forms, nil, nil, baseT, mtyps)
+	sp := xacPruneSplitLoop(forms, nil, nil)
 	cands := alHead(sp)
 	names0 := xacPruneScanSyms(alTail(sp), map[any]any{})
 	kept := xacPruneFix(cands, map[any]any{}, names0)
@@ -10550,7 +10507,7 @@ func xacPruneVerifyForms(forms []any) struct{ Head []any; Tail int64 } {
 	if (mapKeys(dropped) == nil) {
 		return alCons(forms, 0)
 	} else {
-		return alCons(xacPruneFormsLoop(forms, kept, dropped, nil, baseT, mtyps), alLen(mapKeys(dropped)))
+		return alCons(xacPruneFormsLoop(forms, kept, dropped, nil), alLen(mapKeys(dropped)))
 	}
 }
 
