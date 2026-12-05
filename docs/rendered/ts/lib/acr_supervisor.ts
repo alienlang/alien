@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 34 fns, 1 structs | 25 effectful]
+// [Alien pure view (ts) | 37 fns, 1 structs | 25 effectful]
 // effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -564,6 +564,38 @@ export namespace acr_supervisor {
   }
 
   /**
+   * Verify that a dynamically supplied typed child spec is a ChildSpec built by acr-child-spec.
+   * make-ChildSpec is module-private and acr-child-spec guards its start thunk as a function.
+   */
+  // local
+  function supTypedSpecP<A>(spec0: A): boolean {
+    const spec = ((0n === 1n) ? sym("spec") : spec0);
+    return childspecP(spec);
+  }
+
+  /** Walk a typed child-spec list dynamically so malformed elements or dotted tails fail synchronously. */
+  // local
+  function supCheckTypedSpecsLoop<A>(specs0: A): boolean {
+    const specs = ((0n === 1n) ? sym("specs") : specs0);
+    if ((specs === null)) {
+      return true;
+    } else if ((!pairp(specs))) {
+      throw new Error("supervisor: typed child specs must be a proper list");
+    } else if (al_truthy(supTypedSpecP(head(specs)))) {
+      return supCheckTypedSpecsLoop(tail(specs));
+    } else {
+      throw new Error("supervisor: typed child spec must be a ChildSpec created by acr-child-spec");
+    }
+  }
+
+  /** Reject a malformed typed child-spec list in the caller before spawning the supervisor or children. */
+  // local
+  /** @caps !e */
+  function supCheckTypedSpecs<I, R>(specs: readonly ChildSpec<I, R>[]): boolean {
+    return supCheckTypedSpecsLoop(specs);
+  }
+
+  /**
    * Build a typed child spec for start-supervisor-typed from an id and a nullary entry thunk.
    * Taking !e here is what stops a pure caller from smuggling in an effectful child.
    */
@@ -579,6 +611,7 @@ export namespace acr_supervisor {
   /** @caps (!io !actors !e) */
   export function startSupervisorTypedOpts<I, R>(strategy: string, childSpecs: readonly ChildSpec<I, R>[], maxRestarts: bigint, maxSeconds: bigint): Pid<SupCtl> {
     supCheckIntensity(maxRestarts, maxSeconds);
+    supCheckTypedSpecs(childSpecs);
     supCheckTypedIds(childSpecs, null);
     return supStart(self(), supCheckStrategy(strategy), childSpecs, maxRestarts, maxSeconds);
   }
