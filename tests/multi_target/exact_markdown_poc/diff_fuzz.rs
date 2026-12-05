@@ -355,6 +355,53 @@ fn contract_checks() -> usize {
     bad
 }
 
+fn median_ms<F: FnMut()>(mut f: F) -> f64 {
+    let mut v = vec![];
+    for _ in 0..3 {
+        let t = Instant::now();
+        f();
+        v.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[1]
+}
+
+// Super-linear regression guard (R3 #11): Alien time at 256 KiB over 64 KiB must stay below 10x (linear is ~4x,
+// quadratic ~16x; the lazy-quote case was 25x before the fix). Outputs are also checked byte for byte.
+fn scaling_checks() -> usize {
+    let mut bad = 0;
+    let pats: [(&str, &str); 6] = [
+        ("lazy quote", "> a\n"),
+        ("heading+list blocks", "# h\n- a\n"),
+        ("emphasis pairs", "*a* "),
+        ("one-line openers", "*a"),
+        ("list continuation", "- a\n  b\n"),
+        ("paragraph lines", "a *b*\n"),
+    ];
+    for (name, unit) in pats {
+        let small = unit.repeat(64 * 1024 / unit.len());
+        let big = unit.repeat(256 * 1024 / unit.len());
+        if check(&big, None).is_some() {
+            println!("[SCALING] {name}: 256 KiB output mismatch");
+            bad += 1;
+            continue;
+        }
+        let ts = median_ms(|| {
+            let _ = std::hint::black_box(call_alien(&small, None));
+        });
+        let tb = median_ms(|| {
+            let _ = std::hint::black_box(call_alien(&big, None));
+        });
+        let ratio = tb / ts.max(0.001);
+        println!("SCALING {name}: 64 KiB {ts:.1} ms, 256 KiB {tb:.1} ms, x{ratio:.1}");
+        if ratio > 10.0 {
+            println!("[SCALING] {name}: super-linear growth x{ratio:.1} > 10 for 4x input");
+            bad += 1;
+        }
+    }
+    bad
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut seed: u64 = 42;
@@ -447,9 +494,9 @@ fn main() {
         st.run("random", &src, rev);
     }
 
-    let bad = contract_checks();
+    let bad = contract_checks() + scaling_checks();
     println!(
-        "FUZZ seed={seed} cases={} (triggers={} ascii={} unicode-boundary={} ({} points) category={} random={}) mismatches={} contract_violations={bad} elapsed={:.1}s{}",
+        "FUZZ seed={seed} cases={} (triggers={} ascii={} unicode-boundary={} ({} points) category={} random={}) mismatches={} contract_or_scaling_violations={bad} elapsed={:.1}s{}",
         st.cases,
         c1,
         c2 - c1,
