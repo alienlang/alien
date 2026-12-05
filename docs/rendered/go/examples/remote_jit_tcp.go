@@ -118,8 +118,9 @@ type AstWorkStack = []AstWorkItem
 type PayloadMap = map[AlSym]any
 
 // Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes.
-// The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs, arbitrary-precision
-// integers, and sandbox results that no closed union over the typed scalars could describe.
+// The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs and sandbox results that
+// no type describes, so this file is deliberately not `--strict-types` clean. The arbitrary-precision
+// integers it also carries would now fit the exact `int` type, but the AST and result fields would not.
 type JitMsg interface {
 	isJitMsg()
 }
@@ -212,11 +213,13 @@ func astBoundedP(form any, maxNodes int64, maxDepth int64) bool {
 }
 
 // Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
-// so malformed requests are dropped before reaching the JIT sandbox.
+// so malformed requests are dropped before reaching the JIT sandbox. Parameters stay gradual on purpose:
+// a peer can put any value on the wire (field guards run at construction, not on receive), so an annotation
+// here would trap where this returns nil. `fixnump` proves the 61-bit range before the `fx` port comparisons.
 // local
 func validReqFieldsP(replyPid any, replyPort any, code any, fnName any) bool {
 	return (alTruthy(pidp(replyPid)) &&
-		numberp(replyPort) &&
+		alTruthy(fixnump(replyPort)) &&
 		(replyPort >= 1024) &&
 		(replyPort <= 65535) &&
 		pairp(code) &&

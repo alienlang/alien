@@ -8,7 +8,7 @@
 ;;;      ALIEN_NODE_COOKIE="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" \
 ;;;        build/alien-eval --eval-file examples/tcp_actors.aln --call demo-with-server \
 ;;;        --args '(("build/alien-eval" "--eval-file" "examples/tcp_actors.aln"))'
-;;; The wire payload uses arbitrary-precision integers beyond i64; use gradual type checking.
+;;; The wire payload uses arbitrary-precision integers beyond i64, carried by the exact `int` type.
 
 ;; TCP port number used for local loopback actor node communication.
 (type Port i64)
@@ -16,15 +16,19 @@
 ;; Integer vector payload transmitted inside TCP actor request messages.
 (type PayloadVec (vec i64))
 
-;; Reply fields keep the doubled arbitrary-precision integer unconstrained by an i64 guard.
-(type TcpReplyTuple (tuple sym any i64))
+;; Reply fields carry the doubled value as an exact `int`, which no 61-bit `i64` guard would admit.
+(type TcpReplyTuple (tuple sym int i64))
+
+;; Demo result list of the TcpOk fields. `(or sym int)` closes the union only because `int` is exact at
+;; every width: the same union over `i64` would reject the BigInt this exchange carries.
+(type TcpReplyList (list (or sym int)))
 
 ;; Message protocol ADT exchanged between the TCP server and client actor nodes.
-;; The n/doubled payloads stay gradual any: the wire carries arbitrary-precision integers that an
+;; The n/doubled payloads are exact `int`: the wire carries arbitrary-precision integers that an
 ;; i64 guard, and therefore any closed union over i64, would reject.
 (data TcpMsg
-  (TcpReq (n any) (values PayloadVec))
-  (TcpOk (tag sym) (doubled any) (count i64)))
+  (TcpReq (n int) (values PayloadVec))
+  (TcpOk (tag sym) (doubled int) (count i64)))
 
 ;; Handle to a peer actor node speaking the TcpMsg protocol, making every send statically checked.
 (type TcpPid (pid TcpMsg))
@@ -36,12 +40,8 @@
 (type ExecPid (pid ExecResult))
 
 ;; Pure 0-tag helpers
-;; Guards server handling by accepting only exact integers (rejecting f64) paired with a vector payload.
-(def- valid-tcp-req-p (n vals) -> bool
-  (and (numberp n) (not (f64p n)) (vecp vals)))
-
 ;; Builds the TcpOk reply carrying twice the received integer and the vector's element count.
-(def- build-tcp-reply (n (vals PayloadVec)) -> TcpMsg
+(def- build-tcp-reply ((n int) (vals PayloadVec)) -> TcpMsg
   (TcpOk 'tcp-actors-ok (* n 2) (len vals)))
 
 ;; Derives an adjacent (server-port, client-port) pair from a monotonic nanosecond timestamp.
@@ -51,13 +51,16 @@
 
 ;; TCP / Actor shell functions
 ;; Listens as node 1, validates one TcpReq within 2 seconds, connects to node 2, and replies with TcpOk.
-(def run-server ((server-port Port) (client-port Port)) (!actors !net)
+;; The shape test is inline rather than a typed helper: a peer can put any value on the wire (field guards
+;; run at construction, not on receive), so a helper's `int` parameter guard would trap where this drops.
+(def run-server ((server-port Port) (client-port Port)) -> bool (!actors !net)
   (node-listen 1 server-port)
   (recv-match
-    ((TcpReq n vals) :when (valid-tcp-req-p n vals)
+    ((TcpReq n vals) :when (and (numberp n) (not (f64p n)) (vecp vals))
      (node-connect 2 "127.0.0.1" client-port)
      (let (((peer TcpPid) (make-pid 2 1)))
-       (send peer (build-tcp-reply n vals))))
+       (send peer (build-tcp-reply n vals))
+       t))
     (_ (error "Invalid actor request"))
     ((:after 2000) (error "Actor server timed out"))))
 
@@ -84,15 +87,16 @@
   (f server-port))
 
 ;; Background actor that launches a server command and forwards its exit tuple.
-(def spawn-server ((parent ExecPid) (argv (list str)) (server-port Port) (client-port Port)) (!actors !exec)
+(def spawn-server ((parent ExecPid) (argv (list str)) (server-port Port) (client-port Port)) -> bool (!actors !exec)
   (send parent
     (sys-exec
       (append argv (list "--call" "run-server" "--args"
                      (cat "(" (str server-port) " " (str client-port) ")")))
-      "")))
+      ""))
+  t)
 
 ;; Runs the loopback exchange with either a compiled server or an evaluator command prefix.
-(def demo-with-server ((argv (list str))) -> (list any) (!io !net !exec !actors)
+(def demo-with-server ((argv (list str))) -> TcpReplyList (!io !net !exec !actors)
   (bind ((server-port Port) (client-port Port)) (choose-ports (sys-time-ns))
     (let* ((_ (node-listen 2 client-port))
            ((parent ExecPid) (self))
@@ -107,5 +111,5 @@
             (error "Actor exchange did not complete")))))))
 
 ;; Re-executes the current native program as the server, preserving the default demo entry point.
-(def demo () -> (list any) (!io !net !exec !actors)
+(def demo () -> TcpReplyList (!io !net !exec !actors)
   (demo-with-server (list (list-head-or (sys-argv) ""))))
