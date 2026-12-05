@@ -2539,8 +2539,8 @@ export function xaBeWasmEmitTcStore(ins: unknown, fx_2: unknown, mc: unknown, ac
 }
 
 /**
- * Lower l.memcpy dst src n / l.memset dst byte n: a zero count is a no-op, and a count or range outside linear memory
- * raises the recoverable memory-fault error before memory.copy/fill could trap uncatchably.
+ * Lower l.memcpy dst src n / l.memset dst byte n: a non-positive count is a no-op (as on x86-64 and AArch64), and a
+ * positive count or range outside linear memory raises the recoverable memory fault before memory.copy/fill can trap.
  */
 export function xaBeWasmEmitMemBulk(ins: unknown, copyP: unknown, fx_2: unknown, mc: unknown, acc: unknown): unknown {
   const args = xaAirInstArgs(ins);
@@ -2549,16 +2549,16 @@ export function xaBeWasmEmitMemBulk(ins: unknown, copyP: unknown, fx_2: unknown,
   const a0 = (() => {
     const __th_1 = head(r0);
     const __th_2 = xaObjWasmLocalTee(tc, __th_1);
-    const __th_3 = xaObjWasmGlobalGet(xaBeWasmGMemlim(), __th_2);
-    const __th_4 = xaObjWasmOp(86n, __th_3);
+    const __th_3 = xaObjWasmI64Const(0n, __th_2);
+    const __th_4 = xaObjWasmOp(85n, __th_3);
     const __th_5 = xaObjWasmIf(64n, __th_4);
-    const __th_6 = xaObjWasmCall(xaBeWasmFidx("rt_wasm_oob_trap", mc), __th_5);
-    const __th_7 = xaObjWasmUnreachable(__th_6);
-    const __th_8 = xaObjWasmEnd(__th_7);
-    const __th_9 = xaObjWasmLocalGet(tc, __th_8);
-    const __th_10 = xaObjWasmOp(80n, __th_9);
-    const __th_11 = xaObjWasmOp(69n, __th_10);
-    return xaObjWasmIf(64n, __th_11);
+    const __th_6 = xaObjWasmLocalGet(tc, __th_5);
+    const __th_7 = xaObjWasmGlobalGet(xaBeWasmGMemlim(), __th_6);
+    const __th_8 = xaObjWasmOp(86n, __th_7);
+    const __th_9 = xaObjWasmIf(64n, __th_8);
+    const __th_10 = xaObjWasmCall(xaBeWasmFidx("rt_wasm_oob_trap", mc), __th_9);
+    const __th_11 = xaObjWasmUnreachable(__th_10);
+    return xaObjWasmEnd(__th_11);
   })();
   const r1 = xaBeWasmOp(nth(0n, args), 126n, null, fx_2, tail(r0), a0);
   const a1 = xaBeWasmChkRange(tc, fx_2, tail(r1), xaBeWasmChkAddr(1n, fx_2, tail(r1), head(r1)));
@@ -2597,7 +2597,7 @@ export function xaBeWasmEmitAtomic(ins: unknown, kind: unknown, fx_2: unknown, m
   if (al_equal(kind, "cas")) {
     const r1 = xaBeWasmOp(nth(2n, rem), 126n, null, fx_2, tail(r0), xaObjWasmLocalGet(tb, a1));
     const a2 = (() => {
-      const __th_1 = head(r1);
+      const __th_1 = xaBeWasmWrap(mty, head(r1));
       const __th_2 = xaObjWasmOp(81n, __th_1);
       const __th_3 = xaObjWasmLocalTee(fx_2.get("ti2"), __th_2);
       const __th_4 = xaObjWasmIf(64n, __th_3);

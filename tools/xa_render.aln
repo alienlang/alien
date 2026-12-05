@@ -1788,12 +1788,16 @@
     ((not (pairp (cdr xs))) (car xs))
     (t (xar-list-last (cdr xs)))))
 
-;; Best-effort inference of a call argument's raw Alien type expression from tracked parameter/local
-;; types, container indexing, and simple conditionals.
+;; Best-effort inference of a call argument's raw Alien type expression from literals, tracked
+;; parameter/local types, container indexing, primitive ops, and simple conditionals.
 (def xar-infer-arg-ty (arg stbl)
   (cond
     ((null stbl) nil)
-    ((and (symbolp arg) (not (null arg)) (not (eq arg t)))
+    ((f64p arg) 'f64)
+    ((numberp arg) 'i64)
+    ((stringp arg) 'str)
+    ((eq arg t) 'bool)
+    ((and (symbolp arg) (not (null arg)))
      (let ((vt (get stbl "__cur_var_tys")))
        (if (null vt) nil (get vt (string-downcase (str arg))))))
     ((and (pairp arg) (symbolp (car arg)))
@@ -1819,6 +1823,22 @@
               (t nil))))
          ((and (equal hn "progn") (pairp args))
           (xar-infer-arg-ty (xar-list-last args) stbl))
+         ((or (equal hn "fx+") (equal hn "fx-") (equal hn "fx*") (equal hn "fx/") (equal hn "fxmod")
+              (equal hn "fxand") (equal hn "fxor") (equal hn "fxxor") (equal hn "fxshl") (equal hn "fxshr")
+              (equal hn "+") (equal hn "-") (equal hn "*") (equal hn "/") (equal hn "mod")
+              (equal hn "len") (equal hn "str-len") (equal hn "vec-len") (equal hn "pvec-len") (equal hn "int"))
+          'i64)
+         ((or (equal hn "f64+") (equal hn "f64-") (equal hn "f64*") (equal hn "f64/")
+              (equal hn "f64-sqrt") (equal hn "f64"))
+          'f64)
+         ((or (equal hn "cat") (equal hn "str") (equal hn "sub")
+              (equal hn "string-append") (equal hn "substring"))
+          'str)
+         ((or (equal hn "not") (equal hn "=") (equal hn "<") (equal hn ">") (equal hn "<=") (equal hn ">=")
+              (equal hn "fx=") (equal hn "fx<") (equal hn "fx>") (equal hn "fx<=") (equal hn "fx>=")
+              (equal hn "f64=") (equal hn "f64<") (equal hn "f64>") (equal hn "equal") (equal hn "eq")
+              (equal hn "null"))
+          'bool)
          (t nil))))
     (t nil)))
 
@@ -1848,20 +1868,104 @@
                (st2 (put stbl "__cur_var_tys" (put vt (string-downcase (str sym)) ity))))
           (xar-stbl-letstar-tys-loop (cdr bnds) st2))))))
 
-;; Return an updated `stbl` carrying `let`/`par-let`/`let*` binding types when Rust trait bounds are
-;; active, leaving `stbl` untouched otherwise.
+;; Return an updated `stbl` carrying `let`/`par-let`/`let*` binding types when Rust trait bounds or
+;; trait declarations are active, leaving `stbl` untouched otherwise.
 (def xar-stbl-let-tys (stbl bnds (is-star bool) (lang str))
-  (if (and (equal lang "rust") (not (null stbl)) (has stbl "__cur_bounds"))
+  (if (and (equal lang "rust") (not (null stbl)) (or (has stbl "__cur_bounds") (has stbl "__has_traits")))
     (if is-star
       (xar-stbl-letstar-tys-loop bnds stbl)
       (let ((vt (map-get-or stbl "__cur_var_tys" (map))))
         (put stbl "__cur_var_tys" (xar-stbl-let-tys-loop bnds stbl vt))))
     stbl))
 
-;; Return an updated `stbl` recording lambda parameter types when Rust trait bounds are active.
+;; Return an updated `stbl` recording lambda parameter types when Rust trait bounds or traits are active.
 (def xar-stbl-lambda-tys (stbl params (lang str))
-  (if (and (equal lang "rust") (not (null stbl)) (has stbl "__cur_bounds"))
+  (if (and (equal lang "rust") (not (null stbl)) (or (has stbl "__cur_bounds") (has stbl "__has_traits")))
     (xar-stbl-with-param-tys stbl params)
+    stbl))
+
+;; Update `__cur_var_tys` for `mv-let`/`bind` binders: declared binder types win, then element types
+;; inferred from a direct `(values ...)` (or single-value) producer, else `nil` to clear shadowed outer types.
+(def xar-stbl-mvlet-tys-loop (vars vals outer-stbl acc)
+  (if (not (pairp vars))
+    acc
+    (bind (sym has-ty ty) (xar-split-let-lhs (car vars))
+      (let* ((has-v (pairp vals))
+             (ity (cond
+                    (has-ty ty)
+                    (has-v (xar-infer-arg-ty (car vals) outer-stbl))
+                    (t nil)))
+             (acc2 (if (and (symbolp sym) (not (equal (str sym) "_")))
+                     (put acc (string-downcase (str sym)) ity)
+                     acc)))
+        (xar-stbl-mvlet-tys-loop (cdr vars) (if has-v (cdr vals) nil) outer-stbl acc2)))))
+
+;; Return an updated `stbl` recording `mv-let`/`bind` binder types when Rust trait bounds or traits are active.
+(def xar-stbl-mvlet-tys (stbl vars prod (lang str))
+  (if (and (equal lang "rust") (not (null stbl))
+           (or (has stbl "__cur_bounds") (has stbl "__has_traits"))
+           (xar-proper-list-p vars))
+    (let* ((vals (cond
+                   ((and (pairp prod) (symbolp (car prod)) (equal (string-downcase (str (car prod))) "values"))
+                    (cdr prod))
+                   ((and (pairp vars) (null (cdr vars))) (list prod))
+                   (t nil)))
+           (vt (map-get-or stbl "__cur_var_tys" (map))))
+      (put stbl "__cur_var_tys" (xar-stbl-mvlet-tys-loop vars vals stbl vt)))
+    stbl))
+
+;; Propagate struct/ADT field types into constructor sub-patterns and clear/retype shadowed match binders.
+(def xar-stbl-pat-tys-fields (args ftys env stbl vt)
+  (if (not (pairp args))
+    vt
+    (let ((ft (if (pairp ftys) (car ftys) nil))
+          (frem (if (pairp ftys) (cdr ftys) nil)))
+      (xar-stbl-pat-tys-fields (cdr args) frem env stbl
+        (xar-stbl-pat-tys-loop (car args) ft env stbl vt)))))
+
+;; Apply `xar-stbl-pat-tys-loop` across every branch of an `(or ...)` pattern.
+(def xar-stbl-pat-tys-or (alts hint env stbl vt)
+  (if (not (pairp alts))
+    vt
+    (xar-stbl-pat-tys-or (cdr alts) hint env stbl
+      (xar-stbl-pat-tys-loop (car alts) hint env stbl vt))))
+
+;; Record every symbol bound by `pat` in `vt`, using `hint` or resolved struct/ADT field types so shadowed
+;; names never retain an outer type-parameter binding inside match guards or bodies.
+(def xar-stbl-pat-tys-loop (pat hint env stbl vt)
+  (cond
+    ((or (null pat) (eq pat t) (numberp pat) (f64p pat) (stringp pat)) vt)
+    ((symbolp pat)
+     (let ((nm (str pat)))
+       (if (or (equal nm "_") (equal nm "nil") (equal nm "t")
+               (xar-adt-zero-field-in-p pat env stbl))
+         vt
+         (put vt (string-downcase nm) hint))))
+    ((not (pairp pat)) vt)
+    ((and (symbolp (car pat)) (or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit))) vt)
+    ((symbolp (car pat))
+     (let* ((hn (str (car pat)))
+            (args (cdr pat)))
+       (if (equal hn "or")
+         (xar-stbl-pat-tys-or args hint env stbl vt)
+         (let ((ftys (xar-stbl-get-field-tys-in hn env stbl)))
+           (xar-stbl-pat-tys-fields args ftys env stbl vt)))))
+    (t vt)))
+
+;; Clear the transient match-scrutinee type hint on `stbl` before descending into an inner arm or `recv-match`.
+(def xar-stbl-clear-match-scrut (stbl)
+  (if (and (not (null stbl)) (has stbl "__cur_match_scrut_ty"))
+    (put stbl "__cur_match_scrut_ty" nil)
+    stbl))
+
+;; Return an updated `stbl` carrying pattern binder types for a `match`/`recv-match` arm when Rust trait
+;; bounds or traits are active.
+(def xar-stbl-pat-tys (stbl pat env (lang str))
+  (if (and (equal lang "rust") (not (null stbl)) (or (has stbl "__cur_bounds") (has stbl "__has_traits")))
+    (let* ((hint (get stbl "__cur_match_scrut_ty"))
+           (vt (map-get-or stbl "__cur_var_tys" (map)))
+           (st2 (put stbl "__cur_var_tys" (xar-stbl-pat-tys-loop pat hint env stbl vt))))
+      (xar-stbl-clear-match-scrut st2))
     stbl))
 
 ;; Collect all parameter indices of a trait method whose declared type is the trait's type variable.
@@ -1927,6 +2031,15 @@
             (or (null tpset) (not (has tpset nm)))))
          (t t))))))
 
+;; True when any trait-dispatch argument at indices `idxs` is concrete rather than a type parameter.
+(def xar-rust-any-idx-concrete-p (idxs args (nargs i64) tpset stbl) -> bool
+  (if (null idxs)
+    nil
+    (let ((idx (car idxs)))
+      (if (and (fx>= idx 0) (fx< idx nargs) (xar-rust-arg-is-concrete-p (nth idx args) tpset stbl))
+        t
+        (xar-rust-any-idx-concrete-p (cdr idxs) args nargs tpset stbl)))))
+
 ;; Pick the Rust type parameter (`A`, `B`, ...) that qualifies a trait-method call site from its
 ;; actual dispatch arguments, or `nil` when the call should stay unqualified.
 (def xar-rust-call-bound-tv ((raw str) args stbl)
@@ -1943,8 +2056,7 @@
         (cond
           ((not (null hit)) hit)
           ((null (cdr tvs))
-           (if (and (pairp idxs) (fx>= (car idxs) 0) (fx< (car idxs) nargs)
-                    (xar-rust-arg-is-concrete-p (nth (car idxs) args) tpset stbl))
+           (if (xar-rust-any-idx-concrete-p idxs args nargs tpset stbl)
              nil
              (car tvs)))
           (t (xar-rust-pick-tv-from-args args tpset tvs stbl)))))))
@@ -1964,6 +2076,20 @@
                     (cat v ".clone()"))
                   v)))
       (xar-rust-clone-bound-args-typed rrem (cdr vals) stbl (cons out acc)))))
+
+;; Convert concrete `str` arguments to owned `String` (`.to_string()`) on unqualified Rust trait-method
+;; forwarder calls, matching `impl Trait for String` when Alien string literals or locals render as `&str`.
+(def xar-rust-coerce-trait-str-args (raw-args vals stbl (acc xar-StrList)) -> xar-StrList
+  (if (null vals)
+    (reverse acc)
+    (let* ((v (car vals))
+           (has-raw (pairp raw-args))
+           (r (if has-raw (car raw-args) nil))
+           (rrem (if has-raw (cdr raw-args) nil))
+           (out (if (and has-raw (eq (xar-infer-arg-ty r stbl) 'str))
+                  (cat (xar-wrap-recv v) ".to_string()")
+                  v)))
+      (xar-rust-coerce-trait-str-args rrem (cdr vals) stbl (cons out acc)))))
 
 ;; Attach the enclosing function's declared `!e` effect-variable set to an immutable symbol table copy, so a type
 ;; application on an imported or otherwise unresolved constructor (`(ExtRouter !e)`) still erases its effect
@@ -2934,6 +3060,17 @@
     (bind (fnm _has _ty) (xar-split-typed-item (car fields))
       (xar-field-names-loop (cdr fields) (cons fnm acc)))))
 
+;; Extract raw field type expressions (`nil` for untyped or type-parameterized fields) from struct/variant specs.
+(def xar-field-tys-loop (fields tpset acc)
+  (if (null fields)
+    (reverse acc)
+    (bind (_fnm has-ty ty) (xar-split-typed-item (car fields))
+      (let ((keep (and has-ty
+                       (or (not (symbolp ty)) (null tpset)
+                           (bind (_isb nm) (xar-strip-bang (string-downcase (str ty)))
+                             (not (has tpset nm)))))))
+        (xar-field-tys-loop (cdr fields) tpset (cons (if keep ty nil) acc))))))
+
 ;; Peel leading `(requires ...)`, `(ensures ...)`, and `(decreases ...)` contract clauses off a
 ;; function body.
 (def xar-split-contracts-loop (forms reqs-rev ens-rev decs-rev)
@@ -3568,9 +3705,14 @@
                 (vlow (string-downcase vraw))
                 (pbase (xar-pascal-base-for vraw cases))
                 (fnames (xar-field-names-loop (cdr v) nil))
+                (tkey (if (null mod-pfx) tlow (cat mod-pfx "/" tlow)))
+                (ttps (get stbl (cat "__type_tparams_" tkey)))
+                (ttpset (if (null ttps) nil (xar-tparam-strs-to-set ttps (map))))
+                (ftys (xar-field-tys-loop (cdr v) ttpset nil))
                 (sflags (xar-data-self-flags (cdr v) tlow nil))
                 (key (if (null mod-pfx) vlow (cat mod-pfx "/" vlow)))
-                (st00 (put (put (put (put stbl key fnames)
+                (st00 (put (put (put (put (put stbl key fnames)
+                                          (cat "__ftys_" key) ftys)
                                      (cat "__adt_" key) tlow)
                                 (cat "__adt_self_" key) sflags)
                            (cat "__pascal_" key) pbase))
@@ -3796,12 +3938,14 @@
                       (tpset (xar-tparam-strs-to-set tps (map)))
                       (fields (xar-struct-fields-ctx f stbl tpset mod-ctx))
                       (fnames (xar-field-names-loop fields nil))
+                      (ftys (xar-field-tys-loop fields tpset nil))
                       (st0
                         (if (null mod-pfx)
-                          (put (put stbl sname fnames) slow fnames)
+                          (put (put (put stbl sname fnames) slow fnames) (cat "__ftys_" slow) ftys)
                           (let* ((qlow (cat mod-pfx "/" slow))
                                  (md0 (map-get-or stbl (cat "__mod_defs_" mod-pfx) (map))))
-                            (put (put (put stbl (cat mod-pfx "/" sname) fnames) qlow fnames)
+                            (put (put (put (put stbl (cat mod-pfx "/" sname) fnames) qlow fnames)
+                                      (cat "__ftys_" qlow) ftys)
                                  (cat "__mod_defs_" mod-pfx)
                                  (xar-mod-add-struct-def-names md0 slow fnames))))))
                  (xar-prescan-type-fields-loop rem st0 mod-ctx mod-pfx))))
@@ -5634,9 +5778,16 @@
               (vals1 (if (equal lang "rust")
                        (xar-rust-pack-args vals0 (xar-varfn-call-k raw-hd env stbl lang))
                        vals0))
-              (vals (if (not (null btv))
-                      (xar-rust-clone-bound-args-typed args vals1 stbl nil)
-                      vals1)))
+              (vals (cond
+                      ((not (null btv))
+                       (xar-rust-clone-bound-args-typed args vals1 stbl nil))
+                      ((and (equal lang "rust") (not (null stbl)) (has stbl "__has_traits")
+                            (null (get (xar-env-rmap env) raw-hd))
+                            (let* ((mlow (string-downcase raw-hd))
+                                   (tl (xar-method-trait mlow stbl)))
+                              (and (not (null tl)) (xar-trait-owns-method-p tl mlow stbl))))
+                       (xar-rust-coerce-trait-str-args args vals1 stbl nil))
+                      (t vals1))))
          (xar-fmt-delim (cat fn "(") ")" vals (xar-lang-unit lang) nil 100))))))
 
 ;; Resolve a call head to the fixed leading parameter count of a variadic `&rest` function in scope
@@ -5792,6 +5943,11 @@
 (def xar-stbl-get-fields-in (hn env stbl)
   (let ((k (xar-stbl-resolve-key hn env stbl)))
     (if (null k) nil (get stbl k))))
+
+;; Fetch the ordered raw field-type list (`nil` entries for untyped fields) for a resolved struct or ADT variant.
+(def xar-stbl-get-field-tys-in (hn env stbl)
+  (let ((k (xar-stbl-resolve-key hn env stbl)))
+    (if (null k) nil (get stbl (cat "__ftys_" (string-downcase k))))))
 
 ;; Top-level convenience check testing whether a struct or variant name exists in the symbol table.
 (def xar-stbl-has-p (hn stbl)
@@ -6826,13 +6982,14 @@
            (pad (xar-lang-indent lang lvl))
            (bnds (if is-wild nil (reverse (xar-pat-collect-binds-in pat scrut env stbl lang nil)))))
       (bind (env2 bnd-s) (xar-emit-pat-binds bnds (fx+ lvl 1) env lang nil)
-        (let* ((gstr (xar-render-guard-with-binds guard bnds env2 stbl lang))
+        (let* ((stbl2 (if is-wild (xar-stbl-clear-match-scrut stbl) (xar-stbl-pat-tys stbl pat env lang)))
+               (gstr (xar-render-guard-with-binds guard bnds env2 stbl2 lang))
                (c1 (cond
                      (base-true gstr)
                      ((equal lang "py") (cat cond-base " and " gstr))
                      (t (cat cond-base " && " gstr))))
                (cond-s (xar-prepend-prev-negs prev-conds c1 lang))
-               (bstr (xar-render-stmts body mode (fx+ lvl 1) env2 stbl lang nil))
+               (bstr (xar-render-stmts body mode (fx+ lvl 1) env2 stbl2 lang nil))
                (hdr
                  (xar-fmt-if-hdr pad
                    (cond
@@ -6957,7 +7114,8 @@
                       (pad (xar-lang-indent lang lvl))
                       (bnds (if is-wild nil (reverse (xar-pat-collect-binds-in pat scrut env stbl lang nil)))))
                  (bind (env2 bnd-s) (xar-emit-pat-binds bnds (fx+ lvl 1) env lang nil)
-                   (let* ((gstr (if has-g (xar-render-guard-with-binds guard bnds env2 stbl lang) nil))
+                   (let* ((stbl2 (if is-wild (xar-stbl-clear-match-scrut stbl) (xar-stbl-pat-tys stbl pat env lang)))
+                          (gstr (if has-g (xar-render-guard-with-binds guard bnds env2 stbl2 lang) nil))
                           (cond-s
                             (cond
                               ((not has-g) cond-base)
@@ -6966,7 +7124,7 @@
                                (xar-fmt-bin-chain (list cond-base gstr) "and" "    " 96))
                               (t
                                (xar-fmt-bin-chain (list cond-base gstr) "&&" (xar-lang-unit lang) 96))))
-                          (bstr (xar-render-stmts body mode (fx+ lvl 1) env2 stbl lang nil)))
+                          (bstr (xar-render-stmts body mode (fx+ lvl 1) env2 stbl2 lang nil)))
                      (cond
                        ((equal lang "py")
                         (let ((hdr
@@ -6977,7 +7135,7 @@
                                   (t (xar-fmt-if-hdr pad "elif" cond-s "py")))))
                           (cond
                             ((null hdr)
-                             (let ((b0 (xar-render-stmts body mode lvl env2 stbl lang nil)))
+                             (let ((b0 (xar-render-stmts body mode lvl env2 stbl2 lang nil)))
                                (bind (_e bs0) (xar-emit-pat-binds bnds lvl env lang nil)
                                  (bytes-concat (reverse (cons b0 (cons bs0 acc)))))))
                             (is-else
@@ -6987,7 +7145,7 @@
                                (cons bstr (cons bnd-s (cons hdr acc))))))))
                        ((and first is-else)
                         (bind (_e bs0) (xar-emit-pat-binds bnds lvl env lang nil)
-                          (let ((b0 (xar-render-stmts body mode lvl env2 stbl lang nil)))
+                          (let ((b0 (xar-render-stmts body mode lvl env2 stbl2 lang nil)))
                             (bytes-concat (reverse (cons b0 (cons bs0 acc)))))))
                        (t
                         (let ((hdr
@@ -7154,11 +7312,12 @@
             (bind (pstr env2) (if is-wild
                                 (values "_" env)
                                 (xar-rust-compile-pat pat env stbl))
-              (let* ((pad (xar-indent lvl))
-                     (gpart (if has-g (cat " if " (xar-render-cond guard env2 stbl "rust")) ""))
+              (let* ((stbl2 (if is-wild (xar-stbl-clear-match-scrut stbl) (xar-stbl-pat-tys stbl pat env "rust")))
+                     (pad (xar-indent lvl))
+                     (gpart (if has-g (cat " if " (xar-render-cond guard env2 stbl2 "rust")) ""))
                      (hdr (cat pad pstr gpart " => {\n"))
                      (b1 (if (null raw-body) (list nil) raw-body))
-                     (bstr (xar-render-stmts b1 mode (fx+ lvl 1) env2 stbl "rust" nil))
+                     (bstr (xar-render-stmts b1 mode (fx+ lvl 1) env2 stbl2 "rust" nil))
                      (endb (cat pad "}\n")))
                 (xar-render-rust-match-clauses rem mode lvl env stbl is-adt has-g
                   (cons endb (cons bstr (cons hdr acc))))))))))))
@@ -7236,7 +7395,8 @@
             (let* ((pstr (xar-fmt-rust-closure-params ps rptys nil))
                    (rstr (if r-is-fn "" (cat " -> " (xar-render-type-in fn-rty "rust" kw env stbl-dyn))))
                    (b1 (if (null body) (list nil) body))
-                   (bstr (xar-render-stmts b1 "ret" 1 env2 stbl "rust" nil)))
+                   (stbl-b (xar-stbl-lambda-tys stbl params "rust"))
+                   (bstr (xar-render-stmts b1 "ret" 1 env2 stbl-b "rust" nil)))
               (cat "(|" pstr "|" rstr " {\n" bstr "})")))
           (xar-render-lambda-expr params rest env stbl "rust"))))))
 
@@ -7345,8 +7505,9 @@
               (is-u (and has-ty (xar-ty-is-unique-p ty))))
           (bind (nm env2) (xar-env-alloc-wild sym env lang t)
             (let* ((pad (xar-lang-indent lang lvl))
-                   (line (xar-emit-let-line nm rstr ty-s is-u pad lang)))
-              (xar-letstar-emit-loop (cdr bnds) lvl env2 stbl lang (cons line acc)))))))))
+                   (line (xar-emit-let-line nm rstr ty-s is-u pad lang))
+                   (stbl2 (xar-stbl-let-tys stbl (list b) nil lang)))
+              (xar-letstar-emit-loop (cdr bnds) lvl env2 stbl2 lang (cons line acc)))))))))
 
 ;; Replace nil entries in a list of optional type strings with a target fallback (e.g. `unknown` in TS, `_` in Rust).
 (def xar-fill-default-tys (tys dflt acc)
@@ -7814,20 +7975,27 @@
          (cat pad "const " mv " = " sstr ";\n"
            (xar-render-if-match-clauses mv clauses mode lvl env2 stbl lang t is-adt nil))))
       ((xar-rust-match-all-ok-in-p clauses env stbl)
-       (cat pad "match " sstr " {\n"
-         (xar-render-rust-match-clauses clauses mode (fx+ lvl 1) env stbl is-adt nil nil)
-         pad "}\n"))
+       (let ((stbl-m (if (and (not (null stbl)) (or (has stbl "__cur_bounds") (has stbl "__has_traits")))
+                       (put stbl "__cur_match_scrut_ty" (xar-infer-arg-ty scrut stbl))
+                       stbl)))
+         (cat pad "match " sstr " {\n"
+           (xar-render-rust-match-clauses clauses mode (fx+ lvl 1) env stbl-m is-adt nil nil)
+           pad "}\n")))
       (t
        (bind (mv env2) (xar-env-alloc '__xar_m env "rust" t)
-         (cat pad "let " mv " = " sstr ";\n"
-           (xar-render-if-match-clauses mv clauses mode lvl env2 stbl "rust" t is-adt nil)))))))
+         (let ((stbl-m (if (and (not (null stbl)) (or (has stbl "__cur_bounds") (has stbl "__has_traits")))
+                         (put stbl "__cur_match_scrut_ty" (xar-infer-arg-ty scrut stbl))
+                         stbl)))
+           (cat pad "let " mv " = " sstr ";\n"
+             (xar-render-if-match-clauses mv clauses mode lvl env2 stbl-m "rust" t is-adt nil))))))))
 
 ;; Render an actor `(recv-match ...)` statement using `recv()` or `recv_timeout(...)` with optional
 ;; `:after` timeout handling.
 (def xar-render-recv-match-stmt (clauses mode lvl env stbl lang)
   (bind (pcls has-after to-e abody) (xar-split-recv-clauses clauses nil)
     (let* ((pad (xar-lang-indent lang lvl))
-           (is-adt (xar-match-adt-in-p pcls env stbl)))
+           (is-adt (xar-match-adt-in-p pcls env stbl))
+           (stbl-r (if (equal lang "rust") (xar-stbl-clear-match-scrut stbl) stbl)))
       (if (not has-after)
         (bind (mv env2) (xar-env-alloc '__xar_msg env lang t)
           (cond
@@ -7845,7 +8013,7 @@
              (cat pad "let " mv " = recv(); // recv-match\n"
                (if (null pcls)
                  (xar-emit-pass mode lvl lang)
-                 (xar-render-match-clauses-on-var mv pcls mode lvl env2 stbl lang is-adt))))))
+                 (xar-render-match-clauses-on-var mv pcls mode lvl env2 stbl-r lang is-adt))))))
         (bind (msgv env1) (xar-env-alloc '__xar_msg env lang t)
           (bind (mv env2) (xar-env-alloc '__xar_m env1 lang t)
             (let* ((tstr (xar-render-expr to-e env stbl lang))
@@ -7853,7 +8021,7 @@
                    (astr (xar-render-stmts abody mode (fx+ lvl 1) env1 stbl lang nil))
                    (mstr (if (null pcls)
                            (xar-emit-pass mode (fx+ lvl 1) lang)
-                           (xar-render-match-clauses-on-var mv pcls mode (fx+ lvl 1) env2 stbl lang is-adt))))
+                           (xar-render-match-clauses-on-var mv pcls mode (fx+ lvl 1) env2 stbl-r lang is-adt))))
               (cond
                 ((equal lang "py")
                  (cat pad msgv " = recv_timeout(" tstr ")  # recv-match\n"
@@ -7874,7 +8042,7 @@
                  (let* ((astr2 (xar-render-stmts abody mode (fx+ lvl 2) env1 stbl "rust" nil))
                         (mstr2 (if (null pcls)
                                  (xar-emit-pass mode (fx+ lvl 2) lang)
-                                 (xar-render-match-clauses-on-var mv pcls mode (fx+ lvl 2) env2 stbl "rust" is-adt)))
+                                 (xar-render-match-clauses-on-var mv pcls mode (fx+ lvl 2) env2 stbl-r "rust" is-adt)))
                         (pad2 (xar-lang-indent lang (fx+ lvl 2))))
                    (cat pad "let " msgv " = recv_timeout(" tstr "); // recv-match\n"
                      pad "match " msgv " {\n"
@@ -7976,7 +8144,8 @@
                     (prod (cadr args))
                     (body (if (null (cddr args)) (list nil) (cddr args))))
                 (bind (env2 bstr) (xar-emit-mvlet vars prod lvl env stbl lang)
-                  (xar-render-stmts body mode lvl env2 stbl lang (cons bstr acc)))))
+                  (let ((stbl2 (xar-stbl-mvlet-tys stbl vars prod lang)))
+                    (xar-render-stmts body mode lvl env2 stbl2 lang (cons bstr acc))))))
              ((equal hn "if")
               (let ((n (xar-proper-list-len args)))
                 (if (fx< n 2)
@@ -30773,10 +30942,14 @@
   (cat
     "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n"
     "(trait (Tag a) (tag-it ((k i64) (v a)) -> i64))\n"
+    "(trait (Size a) (size ((x a)) -> i64))\n"
     "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n"
     "(impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if (equal x y) 0 1)))\n"
+    "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 (if (equal x y) 0 1)))\n"
     "(impl (Tag i64) (def tag-it ((k i64) (v i64)) -> i64 (fx+ k v)))\n"
     "(impl (Tag bool) (def tag-it ((k i64) (v bool)) -> i64 (if (equal v t) k 0)))\n"
+    "(impl (Size i64) (def size ((x i64)) -> i64 x))\n"
+    "(data OptI64 (OptNone) (OptSome (v i64)))\n"
     "(def (both (a Ord) (b Ord)) ((x a) (y b)) -> i64\n"
     "  (let ((z y))\n"
     "    (fx+ (cmp x x) (fx+ (cmp y y) (fx+ (cmp z y) (cmp 5 2))))))\n"
@@ -30786,10 +30959,14 @@
     "  (let ((x y)) (cmp x x)))\n"
     "(def (shadow-method (a Ord)) ((x a)) -> i64\n"
     "  (let ((cmp (lambda ((u i64)) -> i64 (fx+ u 1)))) (cmp 5)))\n"
+    "(def (concrete-let (a Ord)) ((x a)) -> i64\n"
+    "  (let ((k 5) (s \"a\")) (fx+ (cmp x x) (fx+ (cmp k 2) (fx+ (cmp (fx+ 1 2) 3) (cmp s \"b\"))))))\n"
+    "(def (shadow-bind-match (a Size)) ((x a) (o OptI64)) -> i64\n"
+    "  (fx+ (size x) (fx+ (bind (x y) (values 5 6) (fx+ (size x) y)) (match o ((OptSome x) (size x)) (OptNone 0)))))\n"
     "(def (three-eff (a Ord) (b Ord) (c Ord) !e) ((x a) (y b) (z c)) -> i64 !e\n"
     "  (fx+ (cmp x x) (fx+ (cmp y y) (cmp z z))))\n"
     "(def main () -> i64\n"
-    "  (fx+ (both 10 t) (fx+ (both-tag 5 t) (fx+ (shadow-var 1 t) (fx+ (shadow-method 2) (three-eff 1 t 2))))))\n"))
+    "  (fx+ (both 10 t) (fx+ (both-tag 5 t) (fx+ (shadow-var 1 t) (fx+ (shadow-method 2) (fx+ (concrete-let 3) (fx+ (shadow-bind-match 4 (OptSome 7)) (three-eff 1 t 2))))))))\n"))
 
 ;; Alien fixture for W10-Render gap (b1): impl for an undeclared trait must never invent `impl Ghost`.
 (def xar-st-w10-b1-src ()
@@ -30915,6 +31092,11 @@
                                                   "B::tag_it(2, y.clone())"
                                                   "B::cmp(x_2.clone(), x_2.clone())"
                                                   "cmp(5)"
+                                                  "cmp(k, 2)"
+                                                  "cmp(al_wrap((1 + 2)), 3)"
+                                                  "cmp(s.to_string(), \"b\".to_string())"
+                                                  "A::size(x.clone())"
+                                                  "size(x_2)"
                                                   "C::cmp(z.clone(), z.clone())"))
                                          (b1-txt (and (not (xar-str-contains-p rsb1 "impl Ghost"))
                                                       (not (xar-str-contains-p rsb1 "as Ghost"))
