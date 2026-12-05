@@ -3501,6 +3501,16 @@ def xa_air_rt_pal_sync_net_routines():
                                 ]
                             ],
                             [
+                                sym("dlen"),
+                                sym("i64"),
+                                [
+                                    sym("if"),
+                                    [sym("!="), sym("p"), 0],
+                                    [sym("call"), "rt_pal_sockaddr_len_darwin", sym("p"), sym("addrlen")],
+                                    0
+                                ]
+                            ],
+                            [
                                 sym("rc"),
                                 sym("i64"),
                                 [
@@ -3512,7 +3522,7 @@ def xa_air_rt_pal_sync_net_routines():
                                     sym("n"),
                                     sym("dfl"),
                                     sym("p"),
-                                    sym("addrlen")
+                                    sym("dlen")
                                 ]
                             ]
                         ],
@@ -4265,10 +4275,68 @@ def xa_air_rt_pal_compat_routines():
                 sym("impl"),
                 [
                     sym("apple"),
-                    [sym("if"), [sym("=="), sym("cmd"), 2], [sym("tailcall"), "rt_pal_fcntl_cloexec", sym("fd")]],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("dcmd"),
+                                sym("i64"),
+                                [
+                                    sym("if"),
+                                    [sym("=="), sym("cmd"), 1030],
+                                    67,
+                                    [sym("if"), [sym("or"), [sym("=="), sym("cmd"), 0], [sym("=="), sym("cmd"), 1]], sym("cmd"), -1]
+                                ]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym(">="), sym("dcmd"), 0],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("rc"),
+                                        sym("i64"),
+                                        [
+                                            sym("sext"),
+                                            sym("i64"),
+                                            [sym("trunc"), sym("i32"), [sym("call-ext-raw"), "fcntl", 2, sym("fd"), sym("dcmd"), sym("arg")]]
+                                        ]
+                                    ]
+                                ],
+                                [sym("if"), [sym("<"), sym("rc"), 0], [sym("tailcall"), "rt_pal_neg_errno"]],
+                                [sym("ret"), sym("rc")]
+                            ]
+                        ]
+                    ],
                     [
                         sym("if"),
-                        [sym("=="), sym("cmd"), 3],
+                        [sym("=="), sym("cmd"), 2],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("rc"),
+                                    sym("i64"),
+                                    [
+                                        sym("sext"),
+                                        sym("i64"),
+                                        [
+                                            sym("trunc"),
+                                            sym("i32"),
+                                            [sym("call-ext-raw"), "fcntl", 2, sym("fd"), 2, [sym("and"), sym("arg"), 1]]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [sym("if"), [sym("<"), sym("rc"), 0], [sym("tailcall"), "rt_pal_neg_errno"]],
+                            [sym("ret"), 0]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("or"), [sym("=="), sym("cmd"), 3], [sym("=="), sym("cmd"), 4]],
                         [
                             sym("let"),
                             [
@@ -4283,35 +4351,54 @@ def xa_air_rt_pal_compat_routines():
                                 ]
                             ],
                             [sym("if"), [sym("<"), sym("fl"), 0], [sym("tailcall"), "rt_pal_neg_errno"]],
-                            [sym("ret"), [sym("if"), [sym("!="), [sym("and"), sym("fl"), 4], 0], 2048, 0]]
-                        ]
-                    ],
-                    [
-                        sym("if"),
-                        [sym("=="), sym("cmd"), 4],
-                        [
-                            sym("tailcall"),
-                            "rt_pal_fcntl_nonblock",
-                            sym("fd"),
-                            [sym("if"), [sym("!="), [sym("and"), sym("arg"), 2048], 0], 1, 0]
-                        ]
-                    ],
-                    [
-                        sym("let"),
-                        [
                             [
-                                sym("rc"),
-                                sym("i64"),
+                                sym("if"),
+                                [sym("=="), sym("cmd"), 3],
                                 [
-                                    sym("sext"),
-                                    sym("i64"),
-                                    [sym("trunc"), sym("i32"), [sym("call-ext-raw"), "fcntl", 2, sym("fd"), sym("cmd"), sym("arg")]]
+                                    sym("ret"),
+                                    [
+                                        sym("or"),
+                                        [sym("and"), sym("fl"), 3],
+                                        [
+                                            sym("or"),
+                                            [sym("if"), [sym("!="), [sym("and"), sym("fl"), 4], 0], 2048, 0],
+                                            [sym("if"), [sym("!="), [sym("and"), sym("fl"), 8], 0], 1024, 0]
+                                        ]
+                                    ]
                                 ]
+                            ],
+                            [
+                                sym("let*"),
+                                [
+                                    [
+                                        sym("nfl"),
+                                        sym("i64"),
+                                        [
+                                            sym("or"),
+                                            [sym("and"), sym("fl"), -13],
+                                            [
+                                                sym("or"),
+                                                [sym("if"), [sym("!="), [sym("and"), sym("arg"), 2048], 0], 4, 0],
+                                                [sym("if"), [sym("!="), [sym("and"), sym("arg"), 1024], 0], 8, 0]
+                                            ]
+                                        ]
+                                    ],
+                                    [
+                                        sym("rc"),
+                                        sym("i64"),
+                                        [
+                                            sym("sext"),
+                                            sym("i64"),
+                                            [sym("trunc"), sym("i32"), [sym("call-ext-raw"), "fcntl", 2, sym("fd"), 4, sym("nfl")]]
+                                        ]
+                                    ]
+                                ],
+                                [sym("if"), [sym("<"), sym("rc"), 0], [sym("tailcall"), "rt_pal_neg_errno"]],
+                                [sym("ret"), 0]
                             ]
-                        ],
-                        [sym("if"), [sym("<"), sym("rc"), 0], [sym("tailcall"), "rt_pal_neg_errno"]],
-                        [sym("ret"), sym("rc")]
-                    ]
+                        ]
+                    ],
+                    [sym("ret"), -22]
                 ],
                 [sym("portable"), [sym("ret"), [sym("sys"), sym("fcntl"), sym("fd"), sym("cmd"), sym("arg")]]]
             ]

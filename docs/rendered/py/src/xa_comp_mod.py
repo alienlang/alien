@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1030 fns, 0 structs | 115 effectful]
+# [Alien pure view (python) | 1033 fns, 0 structs | 115 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -17882,6 +17882,54 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     else:
         return xa_obj_elf_emit(bundle)
 
+# Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
+# every builtin closure (all `rt_clo_*` are emitted), so JIT-compiled units, which link against the host runtime by
+# name, find the full runtime, matching the `--out-elf` JIT build.
+def xa_obj_a64_jit_roots(uses_jit_p, roots):
+    if al_truthy(uses_jit_p):
+        bclo_tbl = xa_air_rt_bclo_table()
+        return cons(
+            "rt_sandbox_worker_main",
+            cons(
+                "rt_w2s_jit_cli_exec",
+                cons(
+                    "rt_w2s_jit_cli_cleanup",
+                    xa_be_a64_collect_bclo_flbls(
+                        map_keys(bclo_tbl),
+                        bclo_tbl,
+                        xa_rev_prepend(xa_air_rt_jit_syms(), roots)
+                    )
+                )
+            )
+        )
+    else:
+        return roots
+
+# Add the labels of every IR list in `irs` to a membership map.
+def xa_obj_a64_irs_label_set(irs, m):
+    if (irs is None):
+        return m
+    else:
+        return xa_obj_a64_irs_label_set(tail(irs), xa_obj_a64_label_set(head(irs), m))
+
+# `rt_jit_symtab` entries for a JIT host object: every JIT candidate symbol defined by the runtime trampolines, runtime
+# code, runtime data or .bss (the `--out-elf` rule), or nil for non-JIT objects, which keep the empty `(0, 0)` table.
+def xa_obj_a64_jit_syms(uses_jit_p, rt_lbl_map, tramp_ir, rt_irs, rt_data0):
+    if al_truthy(uses_jit_p):
+        def_lbls = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                xa_obj_a64_label_set(rt_data0, __th_3)
+                        )(xa_obj_a64_irs_label_set(rt_irs, __th_2))
+                )(xa_obj_a64_label_set(tramp_ir, __th_1))
+        )(map_put({}, "xa_bss_base", True))
+        return xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_from(rt_lbl_map), def_lbls, None)
+    else:
+        return None
+
 # Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, sdk, exps, exts, tgt_desc, nursery_bytes):
     apple_p = xa_tgt_apple_p(tgt_desc)
@@ -17893,7 +17941,8 @@ def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         al_bool((not (exps is None))) or
         (al_bool((not (exts is None))) or al_bool((not (cbs is None))))
     )
-    extra_roots = xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for(cmod0, lib_p, has_ffi, bclo_flbls))
+    uses_jit_p = xa_air_rt_mod_uses_jit_p(lmod)
+    extra_roots = xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for(cmod0, lib_p, has_ffi, bclo_flbls)))
     rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(tgt_desc, lmod, extra_roots, None)
     rt_mod = head(rt_pr)
     rt_lbl_map = tail(rt_pr)
@@ -17912,7 +17961,11 @@ def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     ipr = xa_be_a64_init_program_ir(cmod3, top_fn, fn_lbl_map)
     modf = head(ipr)
     init_ir = tail(ipr)
-    bclo_refs = xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf))
+    bclo_refs = (
+        map_keys(bclo_tbl)
+        if al_truthy(uses_jit_p)
+        else xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf))
+    )
     tramp_ir = xa_append_fast(
         xa_obj_a64_rt_tramps((apple_p if al_truthy(apple_p) else xa_tgt_android_p(tgt_desc)), (lib_p if al_truthy(lib_p) else has_ffi)),
         tail(pswap)
@@ -17934,8 +17987,10 @@ def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     ], None)
     udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None)
     udata = (xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) if al_truthy(sa_p) else udata0)
+    rt_data_pal = xa_be_a64_rt_data_pal(apple_p)
+    jit_syms = xa_obj_a64_jit_syms(uses_jit_p, rt_lbl_map, tramp_ir, rt_irs, xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, None), rt_data_pal))
     rt_split = xa_rt_bss_split(
-        xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, None), xa_be_a64_rt_data_pal(apple_p)),
+        xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, jit_syms), rt_data_pal),
         sym("lbl"),
         sym("zeros")
     )
