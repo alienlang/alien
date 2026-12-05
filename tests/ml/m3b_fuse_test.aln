@@ -542,7 +542,7 @@
                            (sim/sim-arg-slice 'f32 rms-bo)
                            (sim/sim-arg-scalar 'i32 2)
                            (sim/sim-arg-scalar 'i32 17)
-                           (sim/sim-arg-scalar 'f32 1e-5))
+                           (sim/sim-arg-scalar 'f64 1e-5))
                      "out"))
          ;; Softmax (D=13)
          (sm-fn (lambda (ins) (ops/t-softmax (nth 0 ins) -1)))

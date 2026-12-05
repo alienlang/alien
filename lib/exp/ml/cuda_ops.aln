@@ -45,7 +45,10 @@
           cuda-op-gemm-kernel
           cuda-op-bmm-kernel
           cuda-op-bf16-round-kernel
-          cuda-op-f16-round-kernel)
+          cuda-op-f16-round-kernel
+          unary-body-expr
+          binary-body-expr
+          cast-body-expr)
 
   ;; ---------------------------------------------------------------------------
   ;; Block size constants, grid launch helpers, and dtype/op predicates
@@ -519,7 +522,7 @@
             'tr_out)))
 
   ;; Builds an Alien-S-GPU expression computing unary op on variable symbol x of type dt.
-  (def- unary-body-expr ((op sym) (dt sym) (x sym)) -> any
+  (def unary-body-expr ((op sym) (dt sym) (x sym)) -> any
     (cond
       ((eq op 'neg) (list 'neg x))
       ((eq op 'abs) (list 'abs x))
@@ -705,7 +708,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Maps a binary op symbol to its Alien-S-GPU expression on operands a and b.
-  (def- binary-body-expr ((op sym) (dt sym) (a sym) (b sym)) -> any
+  (def binary-body-expr ((op sym) (dt sym) (a sym) (b sym)) -> any
     (cond
       ((eq op 'add) (list '+ a b))
       ((eq op 'sub) (list '- a b))
@@ -772,7 +775,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Builds a verified Alien-S-GPU conversion expression from src-dt to dst-dt (handling bool<->float safely).
-  (def- cast-body-expr ((src-dt sym) (dst-dt sym) (v sym)) -> any
+  (def cast-body-expr ((src-dt sym) (dst-dt sym) (v sym)) -> any
     (cond
       ((eq src-dt dst-dt) v)
       ((and (eq src-dt 'bool) (float-dt-p dst-dt))

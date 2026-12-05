@@ -461,9 +461,9 @@
                (xm (t-sub a m)))
           (t-cast (t-sub xm (t-log (reduce-axis 'sum (t-exp xm) info t))) dt)))))
 
-  ;; Computes half-precision normalization statistics in f64 to retain epsilon and avoid squaring overflow.
+  ;; Keeps statistics and their derivatives wide enough for finite f32 and half inputs.
   (def- norm-accum-dtype ((dt sym)) -> sym
-    (if (or (eq dt 'f16) (eq dt 'bf16)) 'f64 dt))
+    (if (float-dtype-p dt) 'f64 dt))
 
   ;; Widens a matching affine parameter without silently accepting mismatched tensor dtypes.
   (def- norm-param ((p ten/Tensor) (dt sym) (acc-dt sym)) -> ten/Tensor

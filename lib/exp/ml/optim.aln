@@ -217,16 +217,17 @@
                 (new-v (ag/tree-map2
                          (lambda ((v ten/Tensor) (g ten/Tensor)) -> ten/Tensor
                            (let* ((dt (ten/tensor-dtype g))
-                                  (v0 (cast-if-needed v dt)))
+                                  (v0 (cast-if-needed v dt))
+                                  (scaled-g (ops/t-mul (scalar-for-dtype dt t-1mb2-f32 one-m-b2) g)))
                              (ops/t-add (ops/t-mul (scalar-for-dtype dt t-b2-f32 beta2) v0)
-                                        (ops/t-mul (scalar-for-dtype dt t-1mb2-f32 one-m-b2) (ops/t-mul g g)))))
+                                        (ops/t-mul scaled-g g))))
                          (adamstate-v state) aligned-grads))
                 (step-delta (ag/tree-map2
                               (lambda ((m1 ten/Tensor) (v1 ten/Tensor)) -> ten/Tensor
                                 (let* ((dt (ten/tensor-dtype m1))
                                        (m-hat (ops/t-div m1 (scalar-for-dtype dt t-bc1-f32 bc1)))
-                                       (v-hat (ops/t-div v1 (scalar-for-dtype dt t-bc2-f32 bc2)))
-                                       (denom (ops/t-add (ops/t-sqrt v-hat) (scalar-for-dtype dt t-eps-f32 eps))))
+                                       (sqrt-v-hat (ops/t-div (ops/t-sqrt v1) (ops/t-sqrt (scalar-for-dtype dt t-bc2-f32 bc2))))
+                                       (denom (ops/t-add sqrt-v-hat (scalar-for-dtype dt t-eps-f32 eps))))
                                   (ops/t-mul (scalar-for-dtype dt t-lr-f32 lr) (ops/t-div m-hat denom))))
                               new-m new-v))
                 (new-params (ag/tree-map2

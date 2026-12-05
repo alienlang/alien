@@ -142,6 +142,8 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     rt_cuda_load_opt_sym(h, "cuGraphLaunch", &cu.cuGraphLaunch);
     rt_cuda_load_opt_sym(h, "cuGraphExecDestroy", &cu.cuGraphExecDestroy);
     rt_cuda_load_opt_sym(h, "cuGraphDestroy", &cu.cuGraphDestroy);
+    rt_cuda_load_opt_sym(h, "cuThreadExchangeStreamCaptureMode", &cu.cuThreadExchangeStreamCaptureMode);
+    rt_cuda_load_opt_sym(h, "cuMemGetInfo_v2", &cu.cuMemGetInfo_v2);
 
     if (!ok) {
         dlclose(h);
@@ -260,16 +262,34 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     return true;
 }
 
+static void rt_cuda_paged_attn_teardown(RtState *st); /* rt_cuda_paged_attn.h */
+
+static void rt_cgraph_shutdown_all(RtState *st); /* rt_cuda_graph.h */
+static void rt_cgraph_shutdown_all_prepare(RtState *st); /* rt_cuda_graph.h */
+
 static void rt_cuda_shutdown(RtState *st) {
     if (!st->cu.loaded && !st->cu.dl_handle) return;
 
     if (st->cu.loaded) {
+        rt_cgraph_shutdown_all_prepare(st);
         if (st->cu.stream) (void)rt_cuda_sync(st);
+        /* 1. Destroy every CUDA Graph (and release its pinned/deferred blocks) BEFORE unloading
+         *    any PTX module, cuBLAS/cuBLASLt state or side stream that its nodes reference. */
+        rt_cgraph_shutdown_all(st);
+        /* 2. Side streams (S11 streams_state): drain, restore the default stream. */
+        rt_cuda_streams_shutdown(st);
+        if (st->cu.stream) (void)rt_cuda_sync(st);
+        /* 3. Libraries: cuBLAS (+ its persistent workspace) and cuBLASLt. */
         rt_cublas_shutdown(st);
-
+        rt_cublaslt_shutdown(st);
+        /* 4. Built-in PTX modules and engine state. */
         if (st->cu.half_mod) {
             st->cu.cuModuleUnload(st->cu.half_mod);
             st->cu.half_mod = NULL;
+        }
+        if (st->cu.vec_mod) {
+            st->cu.cuModuleUnload(st->cu.vec_mod);
+            st->cu.vec_mod = NULL;
         }
         if (st->cu.recsys_mod) {
             st->cu.cuModuleUnload(st->cu.recsys_mod);
@@ -279,23 +299,31 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.cuModuleUnload(st->cu.plan_ops_mod);
             st->cu.plan_ops_mod = NULL;
         }
-        for (int g = 1; g < RT_MAX_CGRAPHS; ++g) {
-            if (st->cgraphs[g].in_use) {
-                if (st->cgraphs[g].exec && st->cu.cuGraphExecDestroy) {
-                    st->cu.cuGraphExecDestroy(st->cgraphs[g].exec);
-                }
-                for (int p = 0; p < st->cgraphs[g].n_pinned_pool; ++p) {
-                    if (st->cgraphs[g].pinned_pool[p].dev_ptr && st->cu.cuMemFree_v2) {
-                        st->cu.cuMemFree_v2(st->cgraphs[g].pinned_pool[p].dev_ptr);
-                    }
-                }
-                free(st->cgraphs[g].pinned_pool);
-                st->cgraphs[g].pinned_pool = NULL;
-                st->cgraphs[g].n_pinned_pool = 0;
-                st->cgraphs[g].exec = NULL;
-                st->cgraphs[g].in_use = false;
-            }
+        if (st->cu.recsys_v2_mod) {
+            st->cu.cuModuleUnload(st->cu.recsys_v2_mod);
+            st->cu.recsys_v2_mod = NULL;
         }
+        if (st->cu.xform_mod) {
+            st->cu.cuModuleUnload(st->cu.xform_mod);
+            st->cu.xform_mod = NULL;
+        }
+        if (st->cu.flash.mod) {
+            st->cu.cuModuleUnload(st->cu.flash.mod);
+            st->cu.flash.mod = NULL;
+        }
+        if (st->cu.optim_mod) st->cu.cuModuleUnload(st->cu.optim_mod);
+        if (st->cu.optim_ctx && st->cu.optim_ctx_free) st->cu.optim_ctx_free(st->cu.optim_ctx);
+        st->cu.optim_mod = NULL; st->cu.optim_ctx = NULL;
+        if (st->cu.quant_mod) {
+            st->cu.cuModuleUnload(st->cu.quant_mod);
+            st->cu.quant_mod = NULL;
+        }
+        if (st->cu.w4t_mod) {
+            st->cu.cuModuleUnload(st->cu.w4t_mod);
+            st->cu.w4t_mod = NULL;
+        }
+        rt_cuda_paged_attn_teardown(st);
+        if (st->cu.sampling_teardown) st->cu.sampling_teardown(st);
         if (st->cu.ev_start) {
             st->cu.cuEventDestroy_v2(st->cu.ev_start);
             st->cu.ev_start = NULL;
@@ -343,8 +371,15 @@ static void rt_cuda_shutdown(RtState *st) {
     st->is_cuda = false;
 }
 
+/* CUDA Graph capture hooks for the device pool (defined in rt_cuda_graph.h). */
+static bool rt_cgraph_reserve_owned(RtState *st);
+static void rt_cgraph_note_alloc(RtState *st, CUdeviceptr p);
+static bool rt_cgraph_park_free(RtState *st, CUdeviceptr p, size_t alloc_bytes);
+static CUresult rt_cuda_mem_alloc_cap_safe(RtState *st, CUdeviceptr *p, size_t bytes);
+
 static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, size_t *out_alloc) {
     size_t alloc = rt_cuda_align_alloc(nbytes);
+    if (!rt_cgraph_reserve_owned(st)) return false;
     for (int i = 0; i < st->cu_pool_len; ++i) {
         if (st->cu_pool[i].alloc_bytes == alloc) {
             CUdeviceptr p = st->cu_pool[i].dev_ptr;
@@ -352,14 +387,16 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
             st->cu_pool_len--;
             st->cu_pool_bytes -= alloc;
             st->cuda_reuses++;
+            rt_cgraph_note_alloc(st, p);
             *out_ptr = p;
             *out_alloc = alloc;
             return true;
         }
     }
     CUdeviceptr p = 0;
-    if (st->cu.cuMemAlloc_v2(&p, alloc) != CUDA_SUCCESS) {
-        if (st->cu_pool_len > 0) {
+    if (rt_cuda_mem_alloc_cap_safe(st, &p, alloc) != CUDA_SUCCESS) {
+        /* Never drain the pool mid-capture: its blocks may back captured work. */
+        if (st->cu_pool_len > 0 && !st->cu.is_capturing) {
             if (rt_cuda_sync(st) != CUDA_SUCCESS) return false;
             for (int i = 0; i < st->cu_pool_len; ++i) {
                 if (st->cu_pool[i].dev_ptr) {
@@ -374,6 +411,7 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
         }
     }
     st->cuda_allocs++;
+    rt_cgraph_note_alloc(st, p);
     *out_ptr = p;
     *out_alloc = alloc;
     return true;
@@ -381,6 +419,7 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
 
 static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes) {
     if (ptr == 0) return;
+    if (rt_cgraph_park_free(st, ptr, alloc_bytes)) return;
     if (st->cu_pool_len < RT_MAX_POOL) {
         st->cu_pool[st->cu_pool_len].alloc_bytes = alloc_bytes;
         st->cu_pool[st->cu_pool_len].dev_ptr = ptr;
@@ -634,7 +673,9 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
     } else {
         if (code_len > 0 &&
             (memmem(code, code_len, "#include", 8) != NULL ||
-             memmem(code, code_len, "__asm__", 7) != NULL ||
+             memmem(code, code_len, "%:", 2) != NULL ||   /* digraph for '#' */
+             memmem(code, code_len, "?\?=", 3) != NULL || /* trigraph for '#' under -std=c11 */
+             memmem(code, code_len, "__asm", 5) != NULL ||
              memmem(code, code_len, "asm(", 4) != NULL)) {
             if (errcode) strcpy(errcode, "ERR_COMPILE");
             if (errbuf && errsz > 0) snprintf(errbuf, errsz, "forbidden token in C11 kernel source");
@@ -1105,8 +1146,16 @@ static void rt_kernels_cleanup(RtState *st) {
 }
 
 /* -------------------------------------------------------------------------
- * Built-in PTX 7.0 Half-Precision (bf16/f16) Cast & Strided-Copy Kernels
+ * Built-in PTX 7.0 Half-Precision (bf16/f16) Vectorized 64-bit Cast & Copy
  * ------------------------------------------------------------------------- */
+
+static inline unsigned int rt_cuda_grid_1d_capped(uint64_t work_items, unsigned int bx) {
+    if (work_items == 0) return 1u;
+    uint64_t blocks = (work_items + (uint64_t)bx - 1ULL) / (uint64_t)bx;
+    if (blocks == 0) blocks = 1ULL;
+    if (blocks > 131072ULL) blocks = 131072ULL;
+    return (unsigned int)blocks;
+}
 
 static const char RT_CUDA_HALF_PTX[] =
     ".version 7.0\n"
@@ -1114,123 +1163,206 @@ static const char RT_CUDA_HALF_PTX[] =
     ".address_size 64\n"
     "\n"
     ".visible .entry alien_f32_to_bf16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .b32 %b<4>; .reg .u64 %rd<14>; .reg .f32 %f<9>; .reg .b16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
-    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
-    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
-    "  shl.b64 %rd4, %rd3, 2; add.u64 %rd5, %rd0, %rd4; ld.global.f32 %f0, [%rd5];\n"
-    "  cvt.rn.bf16.f32 %h0, %f0;\n"
-    "  shl.b64 %rd6, %rd3, 1; add.u64 %rd7, %rd1, %rd6; st.global.u16 [%rd7], %h0;\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
+    "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
+    "  shr.b64 %rd9, %rd2, 3; mov.u64 %rd10, %rd7;\n"
+    "L_VEC:\n"
+    "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_TAIL;\n"
+    "  shl.b64 %rd11, %rd10, 5; add.u64 %rd12, %rd0, %rd11;\n"
+    "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd12];\n"
+    "  ld.global.v4.f32 {%f4, %f5, %f6, %f7}, [%rd12 + 16];\n"
+    "  cvt.rn.bf16x2.f32 %b0, %f1, %f0; cvt.rn.bf16x2.f32 %b1, %f3, %f2;\n"
+    "  cvt.rn.bf16x2.f32 %b2, %f5, %f4; cvt.rn.bf16x2.f32 %b3, %f7, %f6;\n"
+    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd13, %rd1, %rd11;\n"
+    "  st.global.v4.b32 [%rd13], {%b0, %b1, %b2, %b3};\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_VEC;\n"
+    "L_TAIL:\n"
+    "  shl.b64 %rd11, %rd9, 3; add.u64 %rd10, %rd11, %rd7;\n"
+    "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_END;\n"
+    "  shl.b64 %rd11, %rd10, 2; add.u64 %rd12, %rd0, %rd11; ld.global.f32 %f8, [%rd12];\n"
+    "  cvt.rn.bf16.f32 %h0, %f8;\n"
+    "  shl.b64 %rd11, %rd10, 1; add.u64 %rd13, %rd1, %rd11; st.global.u16 [%rd13], %h0;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_bf16_to_f32(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<2>; .reg .u32 %r<6>; .reg .u64 %rd<8>; .reg .u16 %h<2>;\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<10>; .reg .u64 %rd<14>; .reg .u16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
-    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
-    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
-    "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
+    "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
+    "  shr.b64 %rd9, %rd2, 2; mov.u64 %rd10, %rd7;\n"
+    "L_VEC:\n"
+    "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_TAIL;\n"
+    "  shl.b64 %rd11, %rd10, 3; add.u64 %rd12, %rd0, %rd11;\n"
+    "  ld.global.v2.u32 {%r4, %r5}, [%rd12];\n"
+    "  shl.b32 %r6, %r4, 16; and.b32 %r7, %r4, 0xffff0000;\n"
+    "  shl.b32 %r8, %r5, 16; and.b32 %r9, %r5, 0xffff0000;\n"
+    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd13, %rd1, %rd11;\n"
+    "  st.global.v4.u32 [%rd13], {%r6, %r7, %r8, %r9};\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_VEC;\n"
+    "L_TAIL:\n"
+    "  shl.b64 %rd11, %rd9, 2; add.u64 %rd10, %rd11, %rd7;\n"
+    "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_END;\n"
+    "  shl.b64 %rd11, %rd10, 1; add.u64 %rd12, %rd0, %rd11; ld.global.u16 %h0, [%rd12];\n"
     "  cvt.u32.u16 %r4, %h0; shl.b32 %r5, %r4, 16;\n"
-    "  shl.b64 %rd6, %rd3, 2; add.u64 %rd7, %rd1, %rd6; st.global.u32 [%rd7], %r5;\n"
+    "  shl.b64 %rd11, %rd10, 2; add.u64 %rd13, %rd1, %rd11; st.global.u32 [%rd13], %r5;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_f32_to_f16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .b32 %b<4>; .reg .u64 %rd<14>; .reg .f32 %f<9>; .reg .b16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
-    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
-    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
-    "  shl.b64 %rd4, %rd3, 2; add.u64 %rd5, %rd0, %rd4; ld.global.f32 %f0, [%rd5];\n"
-    "  cvt.rn.f16.f32 %h0, %f0;\n"
-    "  shl.b64 %rd6, %rd3, 1; add.u64 %rd7, %rd1, %rd6; st.global.u16 [%rd7], %h0;\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
+    "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
+    "  shr.b64 %rd9, %rd2, 3; mov.u64 %rd10, %rd7;\n"
+    "L_VEC:\n"
+    "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_TAIL;\n"
+    "  shl.b64 %rd11, %rd10, 5; add.u64 %rd12, %rd0, %rd11;\n"
+    "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd12];\n"
+    "  ld.global.v4.f32 {%f4, %f5, %f6, %f7}, [%rd12 + 16];\n"
+    "  cvt.rn.f16x2.f32 %b0, %f1, %f0; cvt.rn.f16x2.f32 %b1, %f3, %f2;\n"
+    "  cvt.rn.f16x2.f32 %b2, %f5, %f4; cvt.rn.f16x2.f32 %b3, %f7, %f6;\n"
+    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd13, %rd1, %rd11;\n"
+    "  st.global.v4.b32 [%rd13], {%b0, %b1, %b2, %b3};\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_VEC;\n"
+    "L_TAIL:\n"
+    "  shl.b64 %rd11, %rd9, 3; add.u64 %rd10, %rd11, %rd7;\n"
+    "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_END;\n"
+    "  shl.b64 %rd11, %rd10, 2; add.u64 %rd12, %rd0, %rd11; ld.global.f32 %f8, [%rd12];\n"
+    "  cvt.rn.f16.f32 %h0, %f8;\n"
+    "  shl.b64 %rd11, %rd10, 1; add.u64 %rd13, %rd1, %rd11; st.global.u16 [%rd13], %h0;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_f16_to_f32(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .b32 %b<2>; .reg .u64 %rd<14>; .reg .f32 %f<5>; .reg .b16 %h<5>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
-    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
-    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
-    "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
-    "  cvt.f32.f16 %f0, %h0;\n"
-    "  shl.b64 %rd6, %rd3, 2; add.u64 %rd7, %rd1, %rd6; st.global.f32 [%rd7], %f0;\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
+    "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
+    "  shr.b64 %rd9, %rd2, 2; mov.u64 %rd10, %rd7;\n"
+    "L_VEC:\n"
+    "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_TAIL;\n"
+    "  shl.b64 %rd11, %rd10, 3; add.u64 %rd12, %rd0, %rd11;\n"
+    "  ld.global.v2.b32 {%b0, %b1}, [%rd12];\n"
+    "  mov.b32 {%h0, %h1}, %b0; cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1;\n"
+    "  mov.b32 {%h2, %h3}, %b1; cvt.f32.f16 %f2, %h2; cvt.f32.f16 %f3, %h3;\n"
+    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd13, %rd1, %rd11;\n"
+    "  st.global.v4.f32 [%rd13], {%f0, %f1, %f2, %f3};\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_VEC;\n"
+    "L_TAIL:\n"
+    "  shl.b64 %rd11, %rd9, 2; add.u64 %rd10, %rd11, %rd7;\n"
+    "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_END;\n"
+    "  shl.b64 %rd11, %rd10, 1; add.u64 %rd12, %rd0, %rd11; ld.global.u16 %h4, [%rd12];\n"
+    "  cvt.f32.f16 %f4, %h4;\n"
+    "  shl.b64 %rd11, %rd10, 2; add.u64 %rd13, %rd1, %rd11; st.global.f32 [%rd13], %f4;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_f64_to_bf16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f64 %fd<2>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<13>; .reg .f64 %fd<2>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
-    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
-    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
-    "  shl.b64 %rd4, %rd3, 3; add.u64 %rd5, %rd0, %rd4; ld.global.f64 %fd0, [%rd5];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
+    "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
+    "L_L:\n"
+    "  setp.ge.u64 %p0, %rd7, %rd2; @%p0 bra L_END;\n"
+    "  shl.b64 %rd9, %rd7, 3; add.u64 %rd10, %rd0, %rd9; ld.global.f64 %fd0, [%rd10];\n"
     "  cvt.rn.f32.f64 %f0, %fd0; cvt.rn.bf16.f32 %h0, %f0;\n"
-    "  shl.b64 %rd6, %rd3, 1; add.u64 %rd7, %rd1, %rd6; st.global.u16 [%rd7], %h0;\n"
+    "  shl.b64 %rd11, %rd7, 1; add.u64 %rd12, %rd1, %rd11; st.global.u16 [%rd12], %h0;\n"
+    "  add.u64 %rd7, %rd7, %rd8; bra L_L;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_bf16_to_f64(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<2>; .reg .u32 %r<6>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .f64 %fd<2>; .reg .u16 %h<2>;\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<6>; .reg .u64 %rd<13>; .reg .f32 %f<2>; .reg .f64 %fd<2>; .reg .u16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
-    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
-    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
-    "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
+    "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
+    "L_L:\n"
+    "  setp.ge.u64 %p0, %rd7, %rd2; @%p0 bra L_END;\n"
+    "  shl.b64 %rd9, %rd7, 1; add.u64 %rd10, %rd0, %rd9; ld.global.u16 %h0, [%rd10];\n"
     "  cvt.u32.u16 %r4, %h0; shl.b32 %r5, %r4, 16; mov.b32 %f0, %r5; cvt.f64.f32 %fd0, %f0;\n"
-    "  shl.b64 %rd6, %rd3, 3; add.u64 %rd7, %rd1, %rd6; st.global.f64 [%rd7], %fd0;\n"
+    "  shl.b64 %rd11, %rd7, 3; add.u64 %rd12, %rd1, %rd11; st.global.f64 [%rd12], %fd0;\n"
+    "  add.u64 %rd7, %rd7, %rd8; bra L_L;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_f64_to_f16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f64 %fd<2>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<13>; .reg .f64 %fd<2>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
-    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
-    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
-    "  shl.b64 %rd4, %rd3, 3; add.u64 %rd5, %rd0, %rd4; ld.global.f64 %fd0, [%rd5];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
+    "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
+    "L_L:\n"
+    "  setp.ge.u64 %p0, %rd7, %rd2; @%p0 bra L_END;\n"
+    "  shl.b64 %rd9, %rd7, 3; add.u64 %rd10, %rd0, %rd9; ld.global.f64 %fd0, [%rd10];\n"
     "  cvt.rn.f32.f64 %f0, %fd0; cvt.rn.f16.f32 %h0, %f0;\n"
-    "  shl.b64 %rd6, %rd3, 1; add.u64 %rd7, %rd1, %rd6; st.global.u16 [%rd7], %h0;\n"
+    "  shl.b64 %rd11, %rd7, 1; add.u64 %rd12, %rd1, %rd11; st.global.u16 [%rd12], %h0;\n"
+    "  add.u64 %rd7, %rd7, %rd8; bra L_L;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_f16_to_f64(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .f64 %fd<2>; .reg .b16 %h<2>;\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<13>; .reg .f32 %f<2>; .reg .f64 %fd<2>; .reg .b16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
-    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
-    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
-    "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
+    "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
+    "L_L:\n"
+    "  setp.ge.u64 %p0, %rd7, %rd2; @%p0 bra L_END;\n"
+    "  shl.b64 %rd9, %rd7, 1; add.u64 %rd10, %rd0, %rd9; ld.global.u16 %h0, [%rd10];\n"
     "  cvt.f32.f16 %f0, %h0; cvt.f64.f32 %fd0, %f0;\n"
-    "  shl.b64 %rd6, %rd3, 3; add.u64 %rd7, %rd1, %rd6; st.global.f64 [%rd7], %fd0;\n"
+    "  shl.b64 %rd11, %rd7, 3; add.u64 %rd12, %rd1, %rd11; st.global.f64 [%rd12], %fd0;\n"
+    "  add.u64 %rd7, %rd7, %rd8; bra L_L;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_bf16_to_f16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<2>; .reg .u32 %r<6>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .u16 %h<2>; .reg .b16 %hb<2>;\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<6>; .reg .u64 %rd<13>; .reg .f32 %f<2>; .reg .u16 %h<2>; .reg .b16 %hb<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
-    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
-    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
-    "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
+    "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
+    "L_L:\n"
+    "  setp.ge.u64 %p0, %rd7, %rd2; @%p0 bra L_END;\n"
+    "  shl.b64 %rd9, %rd7, 1; add.u64 %rd10, %rd0, %rd9; ld.global.u16 %h0, [%rd10];\n"
     "  cvt.u32.u16 %r4, %h0; shl.b32 %r5, %r4, 16; mov.b32 %f0, %r5; cvt.rn.f16.f32 %hb0, %f0;\n"
-    "  add.u64 %rd7, %rd1, %rd4; st.global.u16 [%rd7], %hb0;\n"
+    "  add.u64 %rd12, %rd1, %rd9; st.global.u16 [%rd12], %hb0;\n"
+    "  add.u64 %rd7, %rd7, %rd8; bra L_L;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_f16_to_bf16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
+    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<13>; .reg .f32 %f<2>; .reg .b16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
-    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
-    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
-    "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
+    "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
+    "L_L:\n"
+    "  setp.ge.u64 %p0, %rd7, %rd2; @%p0 bra L_END;\n"
+    "  shl.b64 %rd9, %rd7, 1; add.u64 %rd10, %rd0, %rd9; ld.global.u16 %h0, [%rd10];\n"
     "  cvt.f32.f16 %f0, %h0; cvt.rn.bf16.f32 %h1, %f0;\n"
-    "  add.u64 %rd7, %rd1, %rd4; st.global.u16 [%rd7], %h1;\n"
+    "  add.u64 %rd12, %rd1, %rd9; st.global.u16 [%rd12], %h1;\n"
+    "  add.u64 %rd7, %rd7, %rd8; bra L_L;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_copy_u16(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
-    "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .u16 %h<2>;\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .b32 %b<4>; .reg .u64 %rd<14>; .reg .u16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
-    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
-    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
-    "  shl.b64 %rd4, %rd3, 1; add.u64 %rd5, %rd0, %rd4; ld.global.u16 %h0, [%rd5];\n"
-    "  add.u64 %rd7, %rd1, %rd4; st.global.u16 [%rd7], %h0;\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
+    "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
+    "  shr.b64 %rd9, %rd2, 3; mov.u64 %rd10, %rd7;\n"
+    "L_VEC:\n"
+    "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_TAIL;\n"
+    "  shl.b64 %rd11, %rd10, 4;\n"
+    "  add.u64 %rd12, %rd0, %rd11; ld.global.v4.b32 {%b0, %b1, %b2, %b3}, [%rd12];\n"
+    "  add.u64 %rd13, %rd1, %rd11; st.global.v4.b32 [%rd13], {%b0, %b1, %b2, %b3};\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_VEC;\n"
+    "L_TAIL:\n"
+    "  shl.b64 %rd11, %rd9, 3; add.u64 %rd10, %rd11, %rd7;\n"
+    "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_END;\n"
+    "  shl.b64 %rd11, %rd10, 1;\n"
+    "  add.u64 %rd12, %rd0, %rd11; ld.global.u16 %h0, [%rd12];\n"
+    "  add.u64 %rd13, %rd1, %rd11; st.global.u16 [%rd13], %h0;\n"
     "L_END: ret;\n"
     "}\n"
     ".visible .entry alien_copy_strided_u16(\n"
@@ -1238,25 +1370,28 @@ static const char RT_CUDA_HALF_PTX[] =
     "  .param .s64 p_in_off, .param .s64 p_out_off, .param .s32 p_rank,\n"
     "  .param .align 8 .b8 p_dims[64], .param .align 8 .b8 p_ist[64], .param .align 8 .b8 p_ost[64]\n"
     ") {\n"
-    "  .reg .pred %p<3>; .reg .u32 %r<5>; .reg .s32 %rs<4>; .reg .s64 %sd<12>; .reg .u64 %rd<10>; .reg .u16 %h<2>;\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .s32 %rs<4>; .reg .s64 %sd<12>; .reg .u64 %rd<15>; .reg .u16 %h<2>;\n"
     "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
     "  ld.param.s64 %sd0, [p_in_off]; ld.param.s64 %sd1, [p_out_off]; ld.param.s32 %rs0, [p_rank];\n"
-    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n"
-    "  mad.lo.u32 %r3, %r0, %r1, %r2; cvt.u64.u32 %rd3, %r3;\n"
-    "  setp.ge.u64 %p0, %rd3, %rd2; @%p0 bra L_END;\n"
-    "  mov.s64 %sd2, %rd3; mov.s64 %sd3, %sd0; mov.s64 %sd4, %sd1; sub.s32 %rs1, %rs0, 1;\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
+    "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
+    "L_OUTER:\n"
+    "  setp.ge.u64 %p0, %rd7, %rd2; @%p0 bra L_END;\n"
+    "  mov.s64 %sd2, %rd7; mov.s64 %sd3, %sd0; mov.s64 %sd4, %sd1; sub.s32 %rs1, %rs0, 1;\n"
     "L_LOOP:\n"
     "  setp.lt.s32 %p1, %rs1, 0; @%p1 bra L_DONE;\n"
-    "  cvt.s64.s32 %sd5, %rs1; shl.b64 %rd4, %sd5, 3;\n"
-    "  mov.u64 %rd5, p_dims; add.u64 %rd5, %rd5, %rd4; ld.param.s64 %sd6, [%rd5];\n"
-    "  mov.u64 %rd5, p_ist;  add.u64 %rd5, %rd5, %rd4; ld.param.s64 %sd7, [%rd5];\n"
-    "  mov.u64 %rd5, p_ost;  add.u64 %rd5, %rd5, %rd4; ld.param.s64 %sd8, [%rd5];\n"
+    "  cvt.s64.s32 %sd5, %rs1; shl.b64 %rd9, %sd5, 3;\n"
+    "  mov.u64 %rd10, p_dims; add.u64 %rd10, %rd10, %rd9; ld.param.s64 %sd6, [%rd10];\n"
+    "  mov.u64 %rd10, p_ist;  add.u64 %rd10, %rd10, %rd9; ld.param.s64 %sd7, [%rd10];\n"
+    "  mov.u64 %rd10, p_ost;  add.u64 %rd10, %rd10, %rd9; ld.param.s64 %sd8, [%rd10];\n"
     "  rem.s64 %sd9, %sd2, %sd6; div.s64 %sd2, %sd2, %sd6;\n"
     "  mad.lo.s64 %sd3, %sd9, %sd7, %sd3; mad.lo.s64 %sd4, %sd9, %sd8, %sd4;\n"
     "  sub.s32 %rs1, %rs1, 1; bra L_LOOP;\n"
     "L_DONE:\n"
-    "  shl.b64 %rd5, %sd3, 1; add.u64 %rd6, %rd0, %rd5; ld.global.u16 %h0, [%rd6];\n"
-    "  shl.b64 %rd7, %sd4, 1; add.u64 %rd8, %rd1, %rd7; st.global.u16 [%rd8], %h0;\n"
+    "  shl.b64 %rd11, %sd3, 1; add.u64 %rd12, %rd0, %rd11; ld.global.u16 %h0, [%rd12];\n"
+    "  shl.b64 %rd13, %sd4, 1; add.u64 %rd14, %rd1, %rd13; st.global.u16 [%rd14], %h0;\n"
+    "  add.u64 %rd7, %rd7, %rd8; bra L_OUTER;\n"
     "L_END: ret;\n"
     "}\n";
 
@@ -1306,10 +1441,11 @@ static bool rt_cuda_half_cast(RtState *st, RtDtype dst_dt, RtSlot *src,
     }
     if (!rt_cuda_ensure_half_mod(st, errcode, errbuf, errsz)) return false;
     CUfunction fn = NULL;
-    if (src->dtype == DT_F32 && dst_dt == DT_BF16) fn = st->cu.fn_f32_to_bf16;
-    else if (src->dtype == DT_BF16 && dst_dt == DT_F32) fn = st->cu.fn_bf16_to_f32;
-    else if (src->dtype == DT_F32 && dst_dt == DT_F16)  fn = st->cu.fn_f32_to_f16;
-    else if (src->dtype == DT_F16 && dst_dt == DT_F32)  fn = st->cu.fn_f16_to_f32;
+    unsigned int vec_shift = 0u;
+    if (src->dtype == DT_F32 && dst_dt == DT_BF16)      { fn = st->cu.fn_f32_to_bf16; vec_shift = 3u; }
+    else if (src->dtype == DT_BF16 && dst_dt == DT_F32) { fn = st->cu.fn_bf16_to_f32; vec_shift = 2u; }
+    else if (src->dtype == DT_F32 && dst_dt == DT_F16)  { fn = st->cu.fn_f32_to_f16;  vec_shift = 3u; }
+    else if (src->dtype == DT_F16 && dst_dt == DT_F32)  { fn = st->cu.fn_f16_to_f32;  vec_shift = 2u; }
     else if (src->dtype == DT_F64 && dst_dt == DT_BF16) fn = st->cu.fn_f64_to_bf16;
     else if (src->dtype == DT_BF16 && dst_dt == DT_F64) fn = st->cu.fn_bf16_to_f64;
     else if (src->dtype == DT_F64 && dst_dt == DT_F16)  fn = st->cu.fn_f64_to_f16;
@@ -1317,7 +1453,7 @@ static bool rt_cuda_half_cast(RtState *st, RtDtype dst_dt, RtSlot *src,
     else if (src->dtype == DT_BF16 && dst_dt == DT_F16) fn = st->cu.fn_bf16_to_f16;
     else if (src->dtype == DT_F16 && dst_dt == DT_BF16) fn = st->cu.fn_f16_to_bf16;
     else if ((src->dtype == DT_BF16 && dst_dt == DT_BF16) ||
-             (src->dtype == DT_F16  && dst_dt == DT_F16)) fn = st->cu.fn_copy_u16;
+             (src->dtype == DT_F16  && dst_dt == DT_F16)) { fn = st->cu.fn_copy_u16; vec_shift = 3u; }
     else {
         if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "unsupported CUDA half cast dtypes");
@@ -1334,7 +1470,8 @@ static bool rt_cuda_half_cast(RtState *st, RtDtype dst_dt, RtSlot *src,
     CUdeviceptr out_p = st->slots[out_slot].dev_ptr;
     void *params[3] = { &in_p, &out_p, &n };
     unsigned int bx = 256u;
-    unsigned int gx = (unsigned int)((n + bx - 1u) / bx);
+    uint64_t work = (vec_shift > 0u) ? ((n >> vec_shift) > 0 ? (n >> vec_shift) : 1ULL) : n;
+    unsigned int gx = rt_cuda_grid_1d_capped(work, bx);
     CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         rt_free_slot_idx(st, out_slot);
@@ -1345,6 +1482,27 @@ static bool rt_cuda_half_cast(RtState *st, RtDtype dst_dt, RtSlot *src,
     }
     st->cuda_launches++;
     return true;
+}
+
+/* True when the strided output positions are exactly [0, out_numel): extent>1 dims sorted by
+ * output stride form the dense chain 1, d0, d0*d1, ... starting at offset 0. */
+static bool rt_strided_dense_cover(int rank, const int64_t *dims, const int64_t *ost,
+                                   int64_t out_off, int64_t out_numel, int64_t iter_n) {
+    if (out_off != 0 || iter_n != out_numel) return false;
+    int idx[8];
+    int n = 0;
+    for (int d = 0; d < rank; ++d) {
+        if (dims[d] <= 1) continue;
+        int k = n++;
+        while (k > 0 && ost[idx[k - 1]] > ost[d]) { idx[k] = idx[k - 1]; --k; }
+        idx[k] = d;
+    }
+    int64_t expect = 1;
+    for (int k = 0; k < n; ++k) {
+        if (ost[idx[k]] != expect) return false;
+        expect *= dims[idx[k]];
+    }
+    return expect == out_numel;
 }
 
 static bool rt_cuda_half_copy_strided(RtState *st, RtSlot *src, int rank, int64_t in_off,
@@ -1384,6 +1542,18 @@ static bool rt_cuda_half_copy_strided(RtState *st, RtSlot *src, int rank, int64_
         if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
         return false;
     }
+    /* Device slots are not zeroed and the kernel writes only the strided positions: clear any
+     * gaps (as the CPU path does) so recycled cu_pool blocks never leak a freed tensor. */
+    if (st->slots[out_slot].nbytes > 0 && !rt_strided_dense_cover(rank, dims, ost, out_off, out_numel, iter_n)) {
+        CUresult zr = st->cu.cuMemsetD8Async(st->slots[out_slot].dev_ptr, 0, st->slots[out_slot].nbytes, st->cu.stream);
+        if (zr != CUDA_SUCCESS) {
+            rt_free_slot_idx(st, out_slot);
+            *out_h = 0;
+            if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "zeroing copy_strided output failed: %d", zr);
+            return false;
+        }
+    }
     if (iter_n == 0) return true;
     /* Validate min/max index bounds against src->numel and out_numel before launching. */
     int64_t in_min = in_off, in_max = in_off, out_min = out_off, out_max = out_off;
@@ -1392,15 +1562,17 @@ static bool rt_cuda_half_copy_strided(RtState *st, RtSlot *src, int rank, int64_
         if (span > 0) {
             int64_t di = 0, do_ = 0;
             if (__builtin_mul_overflow(span, ist[d], &di) ||
-                __builtin_mul_overflow(span, ost[d], &do_)) {
+                __builtin_mul_overflow(span, ost[d], &do_) ||
+                (di < 0 ? __builtin_add_overflow(in_min, di, &in_min)
+                        : __builtin_add_overflow(in_max, di, &in_max)) ||
+                (do_ < 0 ? __builtin_add_overflow(out_min, do_, &out_min)
+                         : __builtin_add_overflow(out_max, do_, &out_max))) {
                 rt_free_slot_idx(st, out_slot);
                 *out_h = 0;
                 if (errcode) strcpy(errcode, "ERR_BOUNDS");
                 if (errbuf && errsz > 0) snprintf(errbuf, errsz, "copy_strided stride overflow");
                 return false;
             }
-            if (di < 0) in_min += di; else in_max += di;
-            if (do_ < 0) out_min += do_; else out_max += do_;
         }
     }
     if (in_min < 0 || in_max >= src->numel || out_min < 0 || out_max >= out_numel) {
@@ -1416,13 +1588,1106 @@ static bool rt_cuda_half_copy_strided(RtState *st, RtSlot *src, int rank, int64_
     int32_t rk32 = (int32_t)rank;
     void *params[9] = { &in_p, &out_p, &n, &in_off, &out_off, &rk32, dims, ist, ost };
     unsigned int bx = 256u;
-    unsigned int gx = (unsigned int)((n + bx - 1u) / bx);
+    unsigned int gx = rt_cuda_grid_1d_capped(n, bx);
     CUresult r = st->cu.cuLaunchKernel(st->cu.fn_copy_strided_u16, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         rt_free_slot_idx(st, out_slot);
         *out_h = 0;
         if (errcode) strcpy(errcode, "ERR_CUDA");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA half copy_strided launch failed: %d", r);
+        return false;
+    }
+    st->cuda_launches++;
+    return true;
+}
+
+/* -------------------------------------------------------------------------
+ * Built-in PTX 7.0 Vectorized 64-bit f32 Elementwise, Broadcast & Mask Kernels
+ * ------------------------------------------------------------------------- */
+
+static const char RT_CUDA_VEC_PTX[] =
+    ".version 7.0\n"
+    ".target sm_80\n"
+    ".address_size 64\n"
+    "\n"
+    ".visible .entry alien_vec_add_f32(.param .u64 p_a, .param .u64 p_b, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .u64 %rd<16>; .reg .f32 %fa<5>; .reg .f32 %fb<5>; .reg .f32 %fc<5>;\n"
+    "  ld.param.u64 %rd0, [p_a]; ld.param.u64 %rd1, [p_b]; ld.param.u64 %rd2, [p_out]; ld.param.u64 %rd3, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd4, %r0; cvt.u64.u32 %rd5, %r1; cvt.u64.u32 %rd6, %r2; cvt.u64.u32 %rd7, %r3;\n"
+    "  mad.lo.u64 %rd8, %rd4, %rd5, %rd6; mul.lo.u64 %rd9, %rd7, %rd5;\n"
+    "  shr.b64 %rd10, %rd3, 2; mov.u64 %rd11, %rd8;\n"
+    "L_V:\n"
+    "  setp.ge.u64 %p0, %rd11, %rd10; @%p0 bra L_T;\n"
+    "  shl.b64 %rd12, %rd11, 4;\n"
+    "  add.u64 %rd13, %rd0, %rd12; ld.global.v4.f32 {%fa0, %fa1, %fa2, %fa3}, [%rd13];\n"
+    "  add.u64 %rd14, %rd1, %rd12; ld.global.v4.f32 {%fb0, %fb1, %fb2, %fb3}, [%rd14];\n"
+    "  add.rn.f32 %fc0, %fa0, %fb0; add.rn.f32 %fc1, %fa1, %fb1;\n"
+    "  add.rn.f32 %fc2, %fa2, %fb2; add.rn.f32 %fc3, %fa3, %fb3;\n"
+    "  add.u64 %rd15, %rd2, %rd12; st.global.v4.f32 [%rd15], {%fc0, %fc1, %fc2, %fc3};\n"
+    "  add.u64 %rd11, %rd11, %rd9; bra L_V;\n"
+    "L_T:\n"
+    "  shl.b64 %rd12, %rd10, 2; add.u64 %rd11, %rd12, %rd8;\n"
+    "  setp.ge.u64 %p1, %rd11, %rd3; @%p1 bra L_E;\n"
+    "  shl.b64 %rd12, %rd11, 2;\n"
+    "  add.u64 %rd13, %rd0, %rd12; ld.global.f32 %fa4, [%rd13];\n"
+    "  add.u64 %rd14, %rd1, %rd12; ld.global.f32 %fb4, [%rd14];\n"
+    "  add.rn.f32 %fc4, %fa4, %fb4;\n"
+    "  add.u64 %rd15, %rd2, %rd12; st.global.f32 [%rd15], %fc4;\n"
+    "L_E: ret;\n"
+    "}\n"
+    ".visible .entry alien_vec_sub_f32(.param .u64 p_a, .param .u64 p_b, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .u64 %rd<16>; .reg .f32 %fa<5>; .reg .f32 %fb<5>; .reg .f32 %fc<5>;\n"
+    "  ld.param.u64 %rd0, [p_a]; ld.param.u64 %rd1, [p_b]; ld.param.u64 %rd2, [p_out]; ld.param.u64 %rd3, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd4, %r0; cvt.u64.u32 %rd5, %r1; cvt.u64.u32 %rd6, %r2; cvt.u64.u32 %rd7, %r3;\n"
+    "  mad.lo.u64 %rd8, %rd4, %rd5, %rd6; mul.lo.u64 %rd9, %rd7, %rd5;\n"
+    "  shr.b64 %rd10, %rd3, 2; mov.u64 %rd11, %rd8;\n"
+    "L_V:\n"
+    "  setp.ge.u64 %p0, %rd11, %rd10; @%p0 bra L_T;\n"
+    "  shl.b64 %rd12, %rd11, 4;\n"
+    "  add.u64 %rd13, %rd0, %rd12; ld.global.v4.f32 {%fa0, %fa1, %fa2, %fa3}, [%rd13];\n"
+    "  add.u64 %rd14, %rd1, %rd12; ld.global.v4.f32 {%fb0, %fb1, %fb2, %fb3}, [%rd14];\n"
+    "  sub.rn.f32 %fc0, %fa0, %fb0; sub.rn.f32 %fc1, %fa1, %fb1;\n"
+    "  sub.rn.f32 %fc2, %fa2, %fb2; sub.rn.f32 %fc3, %fa3, %fb3;\n"
+    "  add.u64 %rd15, %rd2, %rd12; st.global.v4.f32 [%rd15], {%fc0, %fc1, %fc2, %fc3};\n"
+    "  add.u64 %rd11, %rd11, %rd9; bra L_V;\n"
+    "L_T:\n"
+    "  shl.b64 %rd12, %rd10, 2; add.u64 %rd11, %rd12, %rd8;\n"
+    "  setp.ge.u64 %p1, %rd11, %rd3; @%p1 bra L_E;\n"
+    "  shl.b64 %rd12, %rd11, 2;\n"
+    "  add.u64 %rd13, %rd0, %rd12; ld.global.f32 %fa4, [%rd13];\n"
+    "  add.u64 %rd14, %rd1, %rd12; ld.global.f32 %fb4, [%rd14];\n"
+    "  sub.rn.f32 %fc4, %fa4, %fb4;\n"
+    "  add.u64 %rd15, %rd2, %rd12; st.global.f32 [%rd15], %fc4;\n"
+    "L_E: ret;\n"
+    "}\n"
+    ".visible .entry alien_vec_mul_f32(.param .u64 p_a, .param .u64 p_b, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .u64 %rd<16>; .reg .f32 %fa<5>; .reg .f32 %fb<5>; .reg .f32 %fc<5>;\n"
+    "  ld.param.u64 %rd0, [p_a]; ld.param.u64 %rd1, [p_b]; ld.param.u64 %rd2, [p_out]; ld.param.u64 %rd3, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd4, %r0; cvt.u64.u32 %rd5, %r1; cvt.u64.u32 %rd6, %r2; cvt.u64.u32 %rd7, %r3;\n"
+    "  mad.lo.u64 %rd8, %rd4, %rd5, %rd6; mul.lo.u64 %rd9, %rd7, %rd5;\n"
+    "  shr.b64 %rd10, %rd3, 2; mov.u64 %rd11, %rd8;\n"
+    "L_V:\n"
+    "  setp.ge.u64 %p0, %rd11, %rd10; @%p0 bra L_T;\n"
+    "  shl.b64 %rd12, %rd11, 4;\n"
+    "  add.u64 %rd13, %rd0, %rd12; ld.global.v4.f32 {%fa0, %fa1, %fa2, %fa3}, [%rd13];\n"
+    "  add.u64 %rd14, %rd1, %rd12; ld.global.v4.f32 {%fb0, %fb1, %fb2, %fb3}, [%rd14];\n"
+    "  mul.rn.f32 %fc0, %fa0, %fb0; mul.rn.f32 %fc1, %fa1, %fb1;\n"
+    "  mul.rn.f32 %fc2, %fa2, %fb2; mul.rn.f32 %fc3, %fa3, %fb3;\n"
+    "  add.u64 %rd15, %rd2, %rd12; st.global.v4.f32 [%rd15], {%fc0, %fc1, %fc2, %fc3};\n"
+    "  add.u64 %rd11, %rd11, %rd9; bra L_V;\n"
+    "L_T:\n"
+    "  shl.b64 %rd12, %rd10, 2; add.u64 %rd11, %rd12, %rd8;\n"
+    "  setp.ge.u64 %p1, %rd11, %rd3; @%p1 bra L_E;\n"
+    "  shl.b64 %rd12, %rd11, 2;\n"
+    "  add.u64 %rd13, %rd0, %rd12; ld.global.f32 %fa4, [%rd13];\n"
+    "  add.u64 %rd14, %rd1, %rd12; ld.global.f32 %fb4, [%rd14];\n"
+    "  mul.rn.f32 %fc4, %fa4, %fb4;\n"
+    "  add.u64 %rd15, %rd2, %rd12; st.global.f32 [%rd15], %fc4;\n"
+    "L_E: ret;\n"
+    "}\n"
+    ".visible .entry alien_vec_div_f32(.param .u64 p_a, .param .u64 p_b, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .u64 %rd<16>; .reg .f32 %fa<5>; .reg .f32 %fb<5>; .reg .f32 %fc<5>;\n"
+    "  ld.param.u64 %rd0, [p_a]; ld.param.u64 %rd1, [p_b]; ld.param.u64 %rd2, [p_out]; ld.param.u64 %rd3, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd4, %r0; cvt.u64.u32 %rd5, %r1; cvt.u64.u32 %rd6, %r2; cvt.u64.u32 %rd7, %r3;\n"
+    "  mad.lo.u64 %rd8, %rd4, %rd5, %rd6; mul.lo.u64 %rd9, %rd7, %rd5;\n"
+    "  shr.b64 %rd10, %rd3, 2; mov.u64 %rd11, %rd8;\n"
+    "L_V:\n"
+    "  setp.ge.u64 %p0, %rd11, %rd10; @%p0 bra L_T;\n"
+    "  shl.b64 %rd12, %rd11, 4;\n"
+    "  add.u64 %rd13, %rd0, %rd12; ld.global.v4.f32 {%fa0, %fa1, %fa2, %fa3}, [%rd13];\n"
+    "  add.u64 %rd14, %rd1, %rd12; ld.global.v4.f32 {%fb0, %fb1, %fb2, %fb3}, [%rd14];\n"
+    "  div.rn.f32 %fc0, %fa0, %fb0; div.rn.f32 %fc1, %fa1, %fb1;\n"
+    "  div.rn.f32 %fc2, %fa2, %fb2; div.rn.f32 %fc3, %fa3, %fb3;\n"
+    "  add.u64 %rd15, %rd2, %rd12; st.global.v4.f32 [%rd15], {%fc0, %fc1, %fc2, %fc3};\n"
+    "  add.u64 %rd11, %rd11, %rd9; bra L_V;\n"
+    "L_T:\n"
+    "  shl.b64 %rd12, %rd10, 2; add.u64 %rd11, %rd12, %rd8;\n"
+    "  setp.ge.u64 %p1, %rd11, %rd3; @%p1 bra L_E;\n"
+    "  shl.b64 %rd12, %rd11, 2;\n"
+    "  add.u64 %rd13, %rd0, %rd12; ld.global.f32 %fa4, [%rd13];\n"
+    "  add.u64 %rd14, %rd1, %rd12; ld.global.f32 %fb4, [%rd14];\n"
+    "  div.rn.f32 %fc4, %fa4, %fb4;\n"
+    "  add.u64 %rd15, %rd2, %rd12; st.global.f32 [%rd15], %fc4;\n"
+    "L_E: ret;\n"
+    "}\n"
+    ".visible .entry alien_vec_bcast_f32(\n"
+    "  .param .u64 p_a, .param .u64 p_b, .param .u64 p_out,\n"
+    "  .param .u64 p_rows, .param .u64 p_cols,\n"
+    "  .param .s32 p_mode, .param .s32 p_op, .param .s32 p_swap\n"
+    ") {\n"
+    "  .reg .pred %p<10>; .reg .u32 %r<8>; .reg .s32 %rs<4>; .reg .u64 %rd<22>;\n"
+    "  .reg .f32 %fa<4>; .reg .f32 %fb<4>; .reg .f32 %fc<4>; .reg .f32 %fs0;\n"
+    "  ld.param.u64 %rd0, [p_a]; ld.param.u64 %rd1, [p_b]; ld.param.u64 %rd2, [p_out];\n"
+    "  ld.param.u64 %rd3, [p_rows]; ld.param.u64 %rd4, [p_cols];\n"
+    "  ld.param.s32 %rs0, [p_mode]; ld.param.s32 %rs1, [p_op]; ld.param.s32 %rs2, [p_swap];\n"
+    "  mov.u32 %r0, %ctaid.y; mov.u32 %r1, %nctaid.y;\n"
+    "  mov.u32 %r2, %ctaid.x; mov.u32 %r3, %ntid.x; mov.u32 %r4, %tid.x; mov.u32 %r5, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd5, %r0; cvt.u64.u32 %rd6, %r1;\n"
+    "  cvt.u64.u32 %rd7, %r2; cvt.u64.u32 %rd8, %r3; cvt.u64.u32 %rd9, %r4; cvt.u64.u32 %rd10, %r5;\n"
+    "  mad.lo.u64 %rd11, %rd7, %rd8, %rd9; mul.lo.u64 %rd12, %rd10, %rd8;\n"
+    "  setp.eq.s32 %p6, %rs0, 0; setp.eq.s32 %p7, %rs0, 1; setp.ne.s32 %p8, %rs2, 0;\n"
+    "  mov.f32 %fs0, 0f00000000; @%p6 ld.global.f32 %fs0, [%rd1];\n"
+    "  and.b64 %rd13, %rd4, 3; setp.eq.u64 %p9, %rd13, 0; @!%p9 bra L_SCAL_ROW;\n"
+    "  shr.b64 %rd14, %rd4, 2;\n"
+    "L_VROW:\n"
+    "  setp.ge.u64 %p0, %rd5, %rd3; @%p0 bra L_END;\n"
+    "  @%p7 shl.b64 %rd15, %rd5, 2; @%p7 add.u64 %rd15, %rd1, %rd15; @%p7 ld.global.f32 %fs0, [%rd15];\n"
+    "  mul.lo.u64 %rd16, %rd5, %rd4; shl.b64 %rd16, %rd16, 2;\n"
+    "  add.u64 %rd17, %rd0, %rd16; add.u64 %rd18, %rd2, %rd16; mov.u64 %rd19, %rd11;\n"
+    "L_VCOL:\n"
+    "  setp.ge.u64 %p1, %rd19, %rd14; @%p1 bra L_VNEXT_ROW;\n"
+    "  shl.b64 %rd20, %rd19, 4; add.u64 %rd21, %rd17, %rd20;\n"
+    "  ld.global.v4.f32 {%fa0, %fa1, %fa2, %fa3}, [%rd21];\n"
+    "  setp.eq.s32 %p2, %rs0, 2; @%p2 bra L_VLOAD_SUF;\n"
+    "  mov.f32 %fb0, %fs0; mov.f32 %fb1, %fs0; mov.f32 %fb2, %fs0; mov.f32 %fb3, %fs0; bra L_VCOMPUTE;\n"
+    "L_VLOAD_SUF:\n"
+    "  add.u64 %rd21, %rd1, %rd20; ld.global.v4.f32 {%fb0, %fb1, %fb2, %fb3}, [%rd21];\n"
+    "L_VCOMPUTE:\n"
+    "  @!%p8 bra L_VOP;\n"
+    "  mov.f32 %fc0, %fa0; mov.f32 %fa0, %fb0; mov.f32 %fb0, %fc0;\n"
+    "  mov.f32 %fc1, %fa1; mov.f32 %fa1, %fb1; mov.f32 %fb1, %fc1;\n"
+    "  mov.f32 %fc2, %fa2; mov.f32 %fa2, %fb2; mov.f32 %fb2, %fc2;\n"
+    "  mov.f32 %fc3, %fa3; mov.f32 %fa3, %fb3; mov.f32 %fb3, %fc3;\n"
+    "L_VOP:\n"
+    "  setp.eq.s32 %p3, %rs1, 0; @%p3 bra L_VADD;\n"
+    "  setp.eq.s32 %p3, %rs1, 1; @%p3 bra L_VSUB;\n"
+    "  setp.eq.s32 %p3, %rs1, 2; @%p3 bra L_VMUL;\n"
+    "  div.rn.f32 %fc0, %fa0, %fb0; div.rn.f32 %fc1, %fa1, %fb1;\n"
+    "  div.rn.f32 %fc2, %fa2, %fb2; div.rn.f32 %fc3, %fa3, %fb3; bra L_VSTORE;\n"
+    "L_VADD:\n"
+    "  add.rn.f32 %fc0, %fa0, %fb0; add.rn.f32 %fc1, %fa1, %fb1;\n"
+    "  add.rn.f32 %fc2, %fa2, %fb2; add.rn.f32 %fc3, %fa3, %fb3; bra L_VSTORE;\n"
+    "L_VSUB:\n"
+    "  sub.rn.f32 %fc0, %fa0, %fb0; sub.rn.f32 %fc1, %fa1, %fb1;\n"
+    "  sub.rn.f32 %fc2, %fa2, %fb2; sub.rn.f32 %fc3, %fa3, %fb3; bra L_VSTORE;\n"
+    "L_VMUL:\n"
+    "  mul.rn.f32 %fc0, %fa0, %fb0; mul.rn.f32 %fc1, %fa1, %fb1;\n"
+    "  mul.rn.f32 %fc2, %fa2, %fb2; mul.rn.f32 %fc3, %fa3, %fb3;\n"
+    "L_VSTORE:\n"
+    "  add.u64 %rd21, %rd18, %rd20; st.global.v4.f32 [%rd21], {%fc0, %fc1, %fc2, %fc3};\n"
+    "  add.u64 %rd19, %rd19, %rd12; bra L_VCOL;\n"
+    "L_VNEXT_ROW:\n"
+    "  add.u64 %rd5, %rd5, %rd6; bra L_VROW;\n"
+    "L_SCAL_ROW:\n"
+    "  setp.ge.u64 %p0, %rd5, %rd3; @%p0 bra L_END;\n"
+    "  @%p7 shl.b64 %rd15, %rd5, 2; @%p7 add.u64 %rd15, %rd1, %rd15; @%p7 ld.global.f32 %fs0, [%rd15];\n"
+    "  mul.lo.u64 %rd16, %rd5, %rd4; shl.b64 %rd16, %rd16, 2;\n"
+    "  add.u64 %rd17, %rd0, %rd16; add.u64 %rd18, %rd2, %rd16; mov.u64 %rd19, %rd11;\n"
+    "L_SCOL:\n"
+    "  setp.ge.u64 %p1, %rd19, %rd4; @%p1 bra L_SNEXT_ROW;\n"
+    "  shl.b64 %rd20, %rd19, 2; add.u64 %rd21, %rd17, %rd20; ld.global.f32 %fa0, [%rd21];\n"
+    "  setp.eq.s32 %p2, %rs0, 2; @%p2 bra L_SLOAD_SUF;\n"
+    "  mov.f32 %fb0, %fs0; bra L_SCOMP;\n"
+    "L_SLOAD_SUF:\n"
+    "  add.u64 %rd21, %rd1, %rd20; ld.global.f32 %fb0, [%rd21];\n"
+    "L_SCOMP:\n"
+    "  @!%p8 bra L_SOP;\n"
+    "  mov.f32 %fc0, %fa0; mov.f32 %fa0, %fb0; mov.f32 %fb0, %fc0;\n"
+    "L_SOP:\n"
+    "  setp.eq.s32 %p3, %rs1, 0; @%p3 bra L_SADD;\n"
+    "  setp.eq.s32 %p3, %rs1, 1; @%p3 bra L_SSUB;\n"
+    "  setp.eq.s32 %p3, %rs1, 2; @%p3 bra L_SMUL;\n"
+    "  div.rn.f32 %fc0, %fa0, %fb0; bra L_SSTORE;\n"
+    "L_SADD: add.rn.f32 %fc0, %fa0, %fb0; bra L_SSTORE;\n"
+    "L_SSUB: sub.rn.f32 %fc0, %fa0, %fb0; bra L_SSTORE;\n"
+    "L_SMUL: mul.rn.f32 %fc0, %fa0, %fb0;\n"
+    "L_SSTORE:\n"
+    "  add.u64 %rd21, %rd18, %rd20; st.global.f32 [%rd21], %fc0;\n"
+    "  add.u64 %rd19, %rd19, %rd12; bra L_SCOL;\n"
+    "L_SNEXT_ROW:\n"
+    "  add.u64 %rd5, %rd5, %rd6; bra L_SCAL_ROW;\n"
+    "L_END: ret;\n"
+    "}\n"
+    ".visible .entry alien_vec_exp_f32(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .u64 %rd<15>; .reg .f32 %f<10>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
+    "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
+    "  shr.b64 %rd9, %rd2, 2; mov.u64 %rd10, %rd7; mov.f32 %f9, 0f3fb8aa3b;\n"
+    "L_V:\n"
+    "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_T;\n"
+    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd12, %rd0, %rd11;\n"
+    "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd12];\n"
+    "  mul.rn.f32 %f4, %f0, %f9; ex2.approx.f32 %f4, %f4;\n"
+    "  mul.rn.f32 %f5, %f1, %f9; ex2.approx.f32 %f5, %f5;\n"
+    "  mul.rn.f32 %f6, %f2, %f9; ex2.approx.f32 %f6, %f6;\n"
+    "  mul.rn.f32 %f7, %f3, %f9; ex2.approx.f32 %f7, %f7;\n"
+    "  add.u64 %rd13, %rd1, %rd11; st.global.v4.f32 [%rd13], {%f4, %f5, %f6, %f7};\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_V;\n"
+    "L_T:\n"
+    "  shl.b64 %rd11, %rd9, 2; add.u64 %rd10, %rd11, %rd7;\n"
+    "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_E;\n"
+    "  shl.b64 %rd11, %rd10, 2; add.u64 %rd12, %rd0, %rd11; ld.global.f32 %f8, [%rd12];\n"
+    "  mul.rn.f32 %f8, %f8, %f9; ex2.approx.f32 %f8, %f8;\n"
+    "  add.u64 %rd13, %rd1, %rd11; st.global.f32 [%rd13], %f8;\n"
+    "L_E: ret;\n"
+    "}\n"
+    ".visible .entry alien_vec_rsqrt_f32(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<3>; .reg .u32 %r<4>; .reg .u64 %rd<15>; .reg .f32 %f<10>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
+    "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
+    "  shr.b64 %rd9, %rd2, 2; mov.u64 %rd10, %rd7; mov.f32 %f9, 0f3f800000;\n"
+    "L_V:\n"
+    "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_T;\n"
+    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd12, %rd0, %rd11;\n"
+    "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd12];\n"
+    "  sqrt.rn.f32 %f4, %f0; div.rn.f32 %f4, %f9, %f4;\n"
+    "  sqrt.rn.f32 %f5, %f1; div.rn.f32 %f5, %f9, %f5;\n"
+    "  sqrt.rn.f32 %f6, %f2; div.rn.f32 %f6, %f9, %f6;\n"
+    "  sqrt.rn.f32 %f7, %f3; div.rn.f32 %f7, %f9, %f7;\n"
+    "  add.u64 %rd13, %rd1, %rd11; st.global.v4.f32 [%rd13], {%f4, %f5, %f6, %f7};\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_V;\n"
+    "L_T:\n"
+    "  shl.b64 %rd11, %rd9, 2; add.u64 %rd10, %rd11, %rd7;\n"
+    "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_E;\n"
+    "  shl.b64 %rd11, %rd10, 2; add.u64 %rd12, %rd0, %rd11; ld.global.f32 %f8, [%rd12];\n"
+    "  sqrt.rn.f32 %f8, %f8; div.rn.f32 %f8, %f9, %f8;\n"
+    "  add.u64 %rd13, %rd1, %rd11; st.global.f32 [%rd13], %f8;\n"
+    "L_E: ret;\n"
+    "}\n"
+    ".visible .entry alien_vec_silu_f32(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
+    "  .reg .pred %p<6>; .reg .u32 %r<4>; .reg .u64 %rd<15>; .reg .f32 %f<16>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u64 %rd2, [p_n];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
+    "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
+    "  shr.b64 %rd9, %rd2, 2; mov.u64 %rd10, %rd7; mov.f32 %f14, 0f3fb8aa3b; mov.f32 %f15, 0f3f800000;\n"
+    "L_V:\n"
+    "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_T;\n"
+    "  shl.b64 %rd11, %rd10, 4; add.u64 %rd12, %rd0, %rd11;\n"
+    "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd12];\n"
+    "  abs.f32 %f8, %f0; neg.f32 %f8, %f8; mul.rn.f32 %f8, %f8, %f14; ex2.approx.f32 %f8, %f8;\n"
+    "  add.rn.f32 %f9, %f15, %f8; setp.ge.f32 %p2, %f0, 0f00000000; selp.f32 %f10, %f15, %f8, %p2;\n"
+    "  div.rn.f32 %f10, %f10, %f9; mul.rn.f32 %f4, %f0, %f10;\n"
+    "  abs.f32 %f8, %f1; neg.f32 %f8, %f8; mul.rn.f32 %f8, %f8, %f14; ex2.approx.f32 %f8, %f8;\n"
+    "  add.rn.f32 %f9, %f15, %f8; setp.ge.f32 %p2, %f1, 0f00000000; selp.f32 %f10, %f15, %f8, %p2;\n"
+    "  div.rn.f32 %f10, %f10, %f9; mul.rn.f32 %f5, %f1, %f10;\n"
+    "  abs.f32 %f8, %f2; neg.f32 %f8, %f8; mul.rn.f32 %f8, %f8, %f14; ex2.approx.f32 %f8, %f8;\n"
+    "  add.rn.f32 %f9, %f15, %f8; setp.ge.f32 %p2, %f2, 0f00000000; selp.f32 %f10, %f15, %f8, %p2;\n"
+    "  div.rn.f32 %f10, %f10, %f9; mul.rn.f32 %f6, %f2, %f10;\n"
+    "  abs.f32 %f8, %f3; neg.f32 %f8, %f8; mul.rn.f32 %f8, %f8, %f14; ex2.approx.f32 %f8, %f8;\n"
+    "  add.rn.f32 %f9, %f15, %f8; setp.ge.f32 %p2, %f3, 0f00000000; selp.f32 %f10, %f15, %f8, %p2;\n"
+    "  div.rn.f32 %f10, %f10, %f9; mul.rn.f32 %f7, %f3, %f10;\n"
+    "  add.u64 %rd13, %rd1, %rd11; st.global.v4.f32 [%rd13], {%f4, %f5, %f6, %f7};\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_V;\n"
+    "L_T:\n"
+    "  shl.b64 %rd11, %rd9, 2; add.u64 %rd10, %rd11, %rd7;\n"
+    "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_E;\n"
+    "  shl.b64 %rd11, %rd10, 2; add.u64 %rd12, %rd0, %rd11; ld.global.f32 %f0, [%rd12];\n"
+    "  abs.f32 %f8, %f0; neg.f32 %f8, %f8; mul.rn.f32 %f8, %f8, %f14; ex2.approx.f32 %f8, %f8;\n"
+    "  add.rn.f32 %f9, %f15, %f8; setp.ge.f32 %p2, %f0, 0f00000000; selp.f32 %f10, %f15, %f8, %p2;\n"
+    "  div.rn.f32 %f10, %f10, %f9; mul.rn.f32 %f4, %f0, %f10;\n"
+    "  add.u64 %rd13, %rd1, %rd11; st.global.f32 [%rd13], %f4;\n"
+    "L_E: ret;\n"
+    "}\n"
+    ".visible .entry alien_vec_tril_mask_f32(.param .u64 p_out, .param .u64 p_s) {\n"
+    "  .reg .pred %p<4>; .reg .u32 %r<6>; .reg .u64 %rd<14>; .reg .f32 %f<3>;\n"
+    "  ld.param.u64 %rd0, [p_out]; ld.param.u64 %rd1, [p_s];\n"
+    "  mov.u32 %r0, %ctaid.y; mov.u32 %r1, %nctaid.y;\n"
+    "  mov.u32 %r2, %ctaid.x; mov.u32 %r3, %ntid.x; mov.u32 %r4, %tid.x; mov.u32 %r5, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd2, %r0; cvt.u64.u32 %rd3, %r1;\n"
+    "  cvt.u64.u32 %rd4, %r2; cvt.u64.u32 %rd5, %r3; cvt.u64.u32 %rd6, %r4; cvt.u64.u32 %rd7, %r5;\n"
+    "  mad.lo.u64 %rd8, %rd4, %rd5, %rd6; mul.lo.u64 %rd9, %rd7, %rd5;\n"
+    "  mov.f32 %f0, 0f00000000; mov.f32 %f1, 0fff800000;\n"
+    "L_R:\n"
+    "  setp.ge.u64 %p0, %rd2, %rd1; @%p0 bra L_E;\n"
+    "  mul.lo.u64 %rd10, %rd2, %rd1; mov.u64 %rd11, %rd8;\n"
+    "L_C:\n"
+    "  setp.ge.u64 %p1, %rd11, %rd1; @%p1 bra L_NR;\n"
+    "  setp.gt.u64 %p2, %rd11, %rd2; selp.f32 %f2, %f1, %f0, %p2;\n"
+    "  add.u64 %rd12, %rd10, %rd11; shl.b64 %rd12, %rd12, 2;\n"
+    "  add.u64 %rd13, %rd0, %rd12; st.global.f32 [%rd13], %f2;\n"
+    "  add.u64 %rd11, %rd11, %rd9; bra L_C;\n"
+    "L_NR:\n"
+    "  add.u64 %rd2, %rd2, %rd3; bra L_R;\n"
+    "L_E: ret;\n"
+    "}\n"
+    ".visible .entry alien_vec_copy_row_strided_f32(\n"
+    "  .param .u64 p_in, .param .u64 p_out,\n"
+    "  .param .u64 p_outer_rows, .param .u64 p_inner,\n"
+    "  .param .s64 p_in_off, .param .s64 p_out_off, .param .s32 p_rank_out,\n"
+    "  .param .align 8 .b8 p_dims[64], .param .align 8 .b8 p_ist[64], .param .align 8 .b8 p_ost[64]\n"
+    ") {\n"
+    "  .reg .pred %p<6>; .reg .u32 %r<6>; .reg .s32 %rs<4>; .reg .s64 %sd<12>; .reg .u64 %rd<22>; .reg .f32 %f<5>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out];\n"
+    "  ld.param.u64 %rd2, [p_outer_rows]; ld.param.u64 %rd3, [p_inner];\n"
+    "  ld.param.s64 %sd0, [p_in_off]; ld.param.s64 %sd1, [p_out_off]; ld.param.s32 %rs0, [p_rank_out];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.y; mov.u32 %r2, %tid.y; mov.u32 %r3, %nctaid.x; mov.u32 %r4, %tid.x;\n"
+    "  cvt.u64.u32 %rd4, %r0; cvt.u64.u32 %rd5, %r1; cvt.u64.u32 %rd6, %r2; cvt.u64.u32 %rd7, %r3; cvt.u64.u32 %rd8, %r4;\n"
+    "  mad.lo.u64 %rd9, %rd4, %rd5, %rd6; mul.lo.u64 %rd10, %rd7, %rd5;\n"
+    "  and.b64 %rd11, %rd3, 3; setp.eq.u64 %p4, %rd11, 0; setp.ge.u64 %p5, %rd3, 128; and.pred %p4, %p4, %p5;\n"
+    "  shr.b64 %rd12, %rd3, 2;\n"
+    "L_ROW:\n"
+    "  setp.ge.u64 %p0, %rd9, %rd2; @%p0 bra L_END;\n"
+    "  mov.s64 %sd2, %rd9; mov.s64 %sd3, %sd0; mov.s64 %sd4, %sd1; sub.s32 %rs1, %rs0, 1;\n"
+    "L_DEC:\n"
+    "  setp.lt.s32 %p1, %rs1, 0; @%p1 bra L_COPY;\n"
+    "  cvt.s64.s32 %sd5, %rs1; shl.b64 %rd13, %sd5, 3;\n"
+    "  mov.u64 %rd14, p_dims; add.u64 %rd14, %rd14, %rd13; ld.param.s64 %sd6, [%rd14];\n"
+    "  mov.u64 %rd14, p_ist;  add.u64 %rd14, %rd14, %rd13; ld.param.s64 %sd7, [%rd14];\n"
+    "  mov.u64 %rd14, p_ost;  add.u64 %rd14, %rd14, %rd13; ld.param.s64 %sd8, [%rd14];\n"
+    "  rem.s64 %sd9, %sd2, %sd6; div.s64 %sd2, %sd2, %sd6;\n"
+    "  mad.lo.s64 %sd3, %sd9, %sd7, %sd3; mad.lo.s64 %sd4, %sd9, %sd8, %sd4;\n"
+    "  sub.s32 %rs1, %rs1, 1; bra L_DEC;\n"
+    "L_COPY:\n"
+    "  shl.b64 %rd15, %sd3, 2; add.u64 %rd16, %rd0, %rd15;\n"
+    "  shl.b64 %rd15, %sd4, 2; add.u64 %rd17, %rd1, %rd15;\n"
+    "  @!%p4 bra L_SCAL;\n"
+    "  or.b64 %rd18, %rd16, %rd17; and.b64 %rd18, %rd18, 15; setp.ne.u64 %p2, %rd18, 0; @%p2 bra L_SCAL;\n"
+    "  mov.u64 %rd19, %rd8;\n"
+    "L_V4:\n"
+    "  setp.ge.u64 %p3, %rd19, %rd12; @%p3 bra L_NEXT;\n"
+    "  shl.b64 %rd20, %rd19, 4;\n"
+    "  add.u64 %rd21, %rd16, %rd20; ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd21];\n"
+    "  add.u64 %rd21, %rd17, %rd20; st.global.v4.f32 [%rd21], {%f0, %f1, %f2, %f3};\n"
+    "  add.u64 %rd19, %rd19, 32; bra L_V4;\n"
+    "L_SCAL:\n"
+    "  mov.u64 %rd19, %rd8;\n"
+    "L_S1:\n"
+    "  setp.ge.u64 %p3, %rd19, %rd3; @%p3 bra L_NEXT;\n"
+    "  shl.b64 %rd20, %rd19, 2;\n"
+    "  add.u64 %rd21, %rd16, %rd20; ld.global.f32 %f4, [%rd21];\n"
+    "  add.u64 %rd21, %rd17, %rd20; st.global.f32 [%rd21], %f4;\n"
+    "  add.u64 %rd19, %rd19, 32; bra L_S1;\n"
+    "L_NEXT:\n"
+    "  add.u64 %rd9, %rd9, %rd10; bra L_ROW;\n"
+    "L_END: ret;\n"
+    "}\n"
+    ".visible .entry alien_vec_reduce_row_f32(\n"
+    "  .param .u64 p_in, .param .u64 p_out,\n"
+    "  .param .u64 p_rows, .param .u64 p_cols, .param .s32 p_is_max\n"
+    ") {\n"
+    "  .shared .align 4 .f32 smem[4];\n"
+    "  .reg .pred %p<6>; .reg .u32 %r<8>; .reg .s32 %rs<2>; .reg .u64 %rd<16>; .reg .f32 %f<10>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out];\n"
+    "  ld.param.u64 %rd2, [p_rows]; ld.param.u64 %rd3, [p_cols]; ld.param.s32 %rs0, [p_is_max];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %nctaid.x; mov.u32 %r2, %tid.x;\n"
+    "  cvt.u64.u32 %rd4, %r0; cvt.u64.u32 %rd5, %r1; cvt.u64.u32 %rd6, %r2;\n"
+    "  setp.ne.s32 %p4, %rs0, 0;\n"
+    "  and.b64 %rd7, %rd3, 3; setp.eq.u64 %p5, %rd7, 0;\n"
+    "  shr.b64 %rd8, %rd3, 2; setp.ge.u64 %p3, %rd8, 128; and.pred %p5, %p5, %p3;\n"
+    "L_ROW:\n"
+    "  setp.ge.u64 %p0, %rd4, %rd2; @%p0 bra L_END;\n"
+    "  mul.lo.u64 %rd9, %rd4, %rd3; shl.b64 %rd9, %rd9, 2; add.u64 %rd10, %rd0, %rd9;\n"
+    "  @!%p5 bra L_SCAL_INIT;\n"
+    "  and.b64 %rd11, %rd10, 15; setp.ne.u64 %p1, %rd11, 0; @%p1 bra L_SCAL_INIT;\n"
+    "  shl.b64 %rd12, %rd6, 4; add.u64 %rd13, %rd10, %rd12;\n"
+    "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd13];\n"
+    "  @%p4 bra L_V4_MAX0;\n"
+    "  add.rn.f32 %f0, %f0, %f1; add.rn.f32 %f2, %f2, %f3; add.rn.f32 %f4, %f0, %f2;\n"
+    "  add.u64 %rd14, %rd6, 128;\n"
+    "L_V4_SUM:\n"
+    "  setp.ge.u64 %p2, %rd14, %rd8; @%p2 bra L_REDUCE;\n"
+    "  shl.b64 %rd12, %rd14, 4; add.u64 %rd13, %rd10, %rd12;\n"
+    "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd13];\n"
+    "  add.rn.f32 %f0, %f0, %f1; add.rn.f32 %f2, %f2, %f3; add.rn.f32 %f0, %f0, %f2;\n"
+    "  add.rn.f32 %f4, %f4, %f0; add.u64 %rd14, %rd14, 128; bra L_V4_SUM;\n"
+    "L_V4_MAX0:\n"
+    "  max.NaN.f32 %f0, %f0, %f1; max.NaN.f32 %f2, %f2, %f3; max.NaN.f32 %f4, %f0, %f2;\n"
+    "  add.u64 %rd14, %rd6, 128;\n"
+    "L_V4_MAX:\n"
+    "  setp.ge.u64 %p2, %rd14, %rd8; @%p2 bra L_REDUCE;\n"
+    "  shl.b64 %rd12, %rd14, 4; add.u64 %rd13, %rd10, %rd12;\n"
+    "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd13];\n"
+    "  max.NaN.f32 %f0, %f0, %f1; max.NaN.f32 %f2, %f2, %f3; max.NaN.f32 %f0, %f0, %f2;\n"
+    "  max.NaN.f32 %f4, %f4, %f0; add.u64 %rd14, %rd14, 128; bra L_V4_MAX;\n"
+    "L_SCAL_INIT:\n"
+    "  shl.b64 %rd12, %rd6, 2; add.u64 %rd13, %rd10, %rd12; ld.global.f32 %f4, [%rd13];\n"
+    "  add.u64 %rd14, %rd6, 128; @%p4 bra L_S_MAX;\n"
+    "L_S_SUM:\n"
+    "  setp.ge.u64 %p2, %rd14, %rd3; @%p2 bra L_REDUCE;\n"
+    "  shl.b64 %rd12, %rd14, 2; add.u64 %rd13, %rd10, %rd12;\n"
+    "  ld.global.f32 %f0, [%rd13]; add.rn.f32 %f4, %f4, %f0; add.u64 %rd14, %rd14, 128; bra L_S_SUM;\n"
+    "L_S_MAX:\n"
+    "  setp.ge.u64 %p2, %rd14, %rd3; @%p2 bra L_REDUCE;\n"
+    "  shl.b64 %rd12, %rd14, 2; add.u64 %rd13, %rd10, %rd12;\n"
+    "  ld.global.f32 %f0, [%rd13]; max.NaN.f32 %f4, %f4, %f0; add.u64 %rd14, %rd14, 128; bra L_S_MAX;\n"
+    "L_REDUCE:\n"
+    "  shfl.sync.down.b32 %f5, %f4, 16, 31, 0xffffffff;\n"
+    "  @!%p4 add.rn.f32 %f4, %f4, %f5; @%p4 max.NaN.f32 %f4, %f4, %f5;\n"
+    "  shfl.sync.down.b32 %f5, %f4, 8, 31, 0xffffffff;\n"
+    "  @!%p4 add.rn.f32 %f4, %f4, %f5; @%p4 max.NaN.f32 %f4, %f4, %f5;\n"
+    "  shfl.sync.down.b32 %f5, %f4, 4, 31, 0xffffffff;\n"
+    "  @!%p4 add.rn.f32 %f4, %f4, %f5; @%p4 max.NaN.f32 %f4, %f4, %f5;\n"
+    "  shfl.sync.down.b32 %f5, %f4, 2, 31, 0xffffffff;\n"
+    "  @!%p4 add.rn.f32 %f4, %f4, %f5; @%p4 max.NaN.f32 %f4, %f4, %f5;\n"
+    "  shfl.sync.down.b32 %f5, %f4, 1, 31, 0xffffffff;\n"
+    "  @!%p4 add.rn.f32 %f4, %f4, %f5; @%p4 max.NaN.f32 %f4, %f4, %f5;\n"
+    "  and.b32 %r3, %r2, 31; setp.eq.u32 %p1, %r3, 0;\n"
+    "  shr.b32 %r4, %r2, 5; shl.b32 %r5, %r4, 2;\n"
+    "  mov.u64 %rd15, smem; cvt.u64.u32 %rd14, %r5; add.u64 %rd15, %rd15, %rd14;\n"
+    "  @%p1 st.shared.f32 [%rd15], %f4;\n"
+    "  bar.sync 0;\n"
+    "  setp.eq.u32 %p2, %r2, 0; @!%p2 bra L_NEXT_ROW;\n"
+    "  ld.shared.f32 %f6, [smem]; ld.shared.f32 %f7, [smem + 4];\n"
+    "  ld.shared.f32 %f8, [smem + 8]; ld.shared.f32 %f9, [smem + 12];\n"
+    "  @%p4 bra L_FIN_MAX;\n"
+    "  add.rn.f32 %f6, %f6, %f7; add.rn.f32 %f8, %f8, %f9; add.rn.f32 %f6, %f6, %f8; bra L_STORE_OUT;\n"
+    "L_FIN_MAX:\n"
+    "  max.NaN.f32 %f6, %f6, %f7; max.NaN.f32 %f8, %f8, %f9; max.NaN.f32 %f6, %f6, %f8;\n"
+    "L_STORE_OUT:\n"
+    "  shl.b64 %rd15, %rd4, 2; add.u64 %rd15, %rd1, %rd15; st.global.f32 [%rd15], %f6;\n"
+    "L_NEXT_ROW:\n"
+    "  bar.sync 0; add.u64 %rd4, %rd4, %rd5; bra L_ROW;\n"
+    "L_END: ret;\n"
+    "}\n"
+    ".visible .entry alien_vec_copy_row_strided_u32_f32(\n"
+    "  .param .u64 p_in, .param .u64 p_out,\n"
+    "  .param .u32 p_outer_rows, .param .u64 p_inner,\n"
+    "  .param .s64 p_in_off, .param .s64 p_out_off, .param .s32 p_rank_out,\n"
+    "  .param .align 4 .b8 p_dims[32], .param .align 4 .b8 p_mult[32], .param .align 4 .b8 p_sh2[32],\n"
+    "  .param .align 8 .b8 p_ist[64], .param .align 8 .b8 p_ost[64]\n"
+    ") {\n"
+    "  .reg .pred %p<6>; .reg .u32 %r<16>; .reg .s32 %rs<4>; .reg .s64 %sd<8>; .reg .u64 %rd<22>; .reg .f32 %f<5>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out];\n"
+    "  ld.param.u32 %r5, [p_outer_rows]; ld.param.u64 %rd3, [p_inner];\n"
+    "  ld.param.s64 %sd0, [p_in_off]; ld.param.s64 %sd1, [p_out_off]; ld.param.s32 %rs0, [p_rank_out];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.y; mov.u32 %r2, %tid.y; mov.u32 %r3, %nctaid.x; mov.u32 %r4, %tid.x;\n"
+    "  mad.lo.u32 %r6, %r0, %r1, %r2; mul.lo.u32 %r7, %r3, %r1; cvt.u64.u32 %rd8, %r4;\n"
+    "  and.b64 %rd11, %rd3, 3; setp.eq.u64 %p4, %rd11, 0; setp.ge.u64 %p5, %rd3, 64; and.pred %p4, %p4, %p5;\n"
+    "  shr.b64 %rd12, %rd3, 2;\n"
+    "L_ROW:\n"
+    "  setp.ge.u32 %p0, %r6, %r5; @%p0 bra L_END;\n"
+    "  mov.u32 %r8, %r6; mov.s64 %sd3, %sd0; mov.s64 %sd4, %sd1; sub.s32 %rs1, %rs0, 1;\n"
+    "L_DEC:\n"
+    "  setp.lt.s32 %p1, %rs1, 0; @%p1 bra L_COPY;\n"
+    "  cvt.u64.s32 %rd13, %rs1; shl.b64 %rd14, %rd13, 2; shl.b64 %rd15, %rd13, 3;\n"
+    "  mov.u64 %rd16, p_dims; add.u64 %rd16, %rd16, %rd14; ld.param.u32 %r9,  [%rd16];\n"
+    "  mov.u64 %rd16, p_mult; add.u64 %rd16, %rd16, %rd14; ld.param.u32 %r10, [%rd16];\n"
+    "  mov.u64 %rd16, p_sh2;  add.u64 %rd16, %rd16, %rd14; ld.param.u32 %r11, [%rd16];\n"
+    "  mov.u64 %rd16, p_ist;  add.u64 %rd16, %rd16, %rd15; ld.param.s64 %sd5, [%rd16];\n"
+    "  mov.u64 %rd16, p_ost;  add.u64 %rd16, %rd16, %rd15; ld.param.s64 %sd6, [%rd16];\n"
+    "  mul.hi.u32 %r12, %r8, %r10; sub.u32 %r13, %r8, %r12; shr.b32 %r13, %r13, 1;\n"
+    "  add.u32 %r13, %r13, %r12; shr.b32 %r14, %r13, %r11;\n"
+    "  mul.lo.u32 %r15, %r14, %r9; sub.u32 %r15, %r8, %r15; mov.u32 %r8, %r14;\n"
+    "  cvt.s64.u32 %sd7, %r15; mad.lo.s64 %sd3, %sd7, %sd5, %sd3; mad.lo.s64 %sd4, %sd7, %sd6, %sd4;\n"
+    "  sub.s32 %rs1, %rs1, 1; bra L_DEC;\n"
+    "L_COPY:\n"
+    "  shl.b64 %rd15, %sd3, 2; add.u64 %rd16, %rd0, %rd15;\n"
+    "  shl.b64 %rd15, %sd4, 2; add.u64 %rd17, %rd1, %rd15;\n"
+    "  @!%p4 bra L_SCAL;\n"
+    "  or.b64 %rd18, %rd16, %rd17; and.b64 %rd18, %rd18, 15; setp.ne.u64 %p2, %rd18, 0; @%p2 bra L_SCAL;\n"
+    "  mov.u64 %rd19, %rd8;\n"
+    "L_V4:\n"
+    "  setp.ge.u64 %p3, %rd19, %rd12; @%p3 bra L_NEXT;\n"
+    "  shl.b64 %rd20, %rd19, 4;\n"
+    "  add.u64 %rd21, %rd16, %rd20; ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd21];\n"
+    "  add.u64 %rd21, %rd17, %rd20; st.global.v4.f32 [%rd21], {%f0, %f1, %f2, %f3};\n"
+    "  add.u64 %rd19, %rd19, 32; bra L_V4;\n"
+    "L_SCAL:\n"
+    "  mov.u64 %rd19, %rd8;\n"
+    "L_S1:\n"
+    "  setp.ge.u64 %p3, %rd19, %rd3; @%p3 bra L_NEXT;\n"
+    "  shl.b64 %rd20, %rd19, 2;\n"
+    "  add.u64 %rd21, %rd16, %rd20; ld.global.f32 %f4, [%rd21];\n"
+    "  add.u64 %rd21, %rd17, %rd20; st.global.f32 [%rd21], %f4;\n"
+    "  add.u64 %rd19, %rd19, 32; bra L_S1;\n"
+    "L_NEXT:\n"
+    "  add.u32 %r6, %r6, %r7; setp.lt.u32 %p0, %r6, %r7; @%p0 bra L_END; bra L_ROW;\n"
+    "L_END: ret;\n"
+    "}\n"
+    ".visible .entry alien_vec_softmax_row_f32(\n"
+    "  .param .u64 p_in, .param .u64 p_out, .param .u64 p_rows, .param .u64 p_cols\n"
+    ") {\n"
+    "  .shared .align 4 .f32 smem_m[4]; .shared .align 4 .f32 smem_d[4];\n"
+    "  .reg .pred %p<8>; .reg .u32 %r<8>; .reg .u64 %rd<18>; .reg .f32 %f<20>;\n"
+    "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out];\n"
+    "  ld.param.u64 %rd2, [p_rows]; ld.param.u64 %rd3, [p_cols];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %nctaid.x; mov.u32 %r2, %tid.x;\n"
+    "  cvt.u64.u32 %rd4, %r0; cvt.u64.u32 %rd5, %r1; cvt.u64.u32 %rd6, %r2;\n"
+    "  mov.f32 %f18, 0f3fb8aa3b; mov.f32 %f19, 0fff800000;\n"
+    "  and.b64 %rd7, %rd3, 3; setp.eq.u64 %p5, %rd7, 0; shr.b64 %rd8, %rd3, 2;\n"
+    "  setp.eq.u64 %p6, %rd3, 512; setp.ge.u64 %p7, %rd8, 128; and.pred %p5, %p5, %p7;\n"
+    "L_ROW:\n"
+    "  setp.ge.u64 %p0, %rd4, %rd2; @%p0 bra L_END;\n"
+    "  mul.lo.u64 %rd9, %rd4, %rd3; shl.b64 %rd9, %rd9, 2;\n"
+    "  add.u64 %rd10, %rd0, %rd9; add.u64 %rd11, %rd1, %rd9;\n"
+    "  @!%p6 bra L_CHECK_V4;\n"
+    "  or.b64 %rd12, %rd10, %rd11; and.b64 %rd12, %rd12, 15; setp.ne.u64 %p1, %rd12, 0; @%p1 bra L_SCAL;\n"
+    "  shl.b64 %rd13, %rd6, 4; add.u64 %rd14, %rd10, %rd13;\n"
+    "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd14];\n"
+    "  max.NaN.f32 %f4, %f0, %f1; max.NaN.f32 %f5, %f2, %f3; max.NaN.f32 %f6, %f4, %f5;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 16, 31, 0xffffffff; max.NaN.f32 %f6, %f6, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 8,  31, 0xffffffff; max.NaN.f32 %f6, %f6, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 4,  31, 0xffffffff; max.NaN.f32 %f6, %f6, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 2,  31, 0xffffffff; max.NaN.f32 %f6, %f6, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 1,  31, 0xffffffff; max.NaN.f32 %f6, %f6, %f7;\n"
+    "  and.b32 %r3, %r2, 31; setp.eq.u32 %p1, %r3, 0; shr.b32 %r4, %r2, 5; shl.b32 %r5, %r4, 2;\n"
+    "  mov.u64 %rd15, smem_m; cvt.u64.u32 %rd16, %r5; add.u64 %rd15, %rd15, %rd16;\n"
+    "  @%p1 st.shared.f32 [%rd15], %f6; bar.sync 0;\n"
+    "  ld.shared.f32 %f8, [smem_m]; ld.shared.f32 %f9, [smem_m + 4];\n"
+    "  ld.shared.f32 %f10, [smem_m + 8]; ld.shared.f32 %f11, [smem_m + 12];\n"
+    "  max.NaN.f32 %f8, %f8, %f9; max.NaN.f32 %f10, %f10, %f11; max.NaN.f32 %f12, %f8, %f10;\n"
+    "  sub.rn.f32 %f0, %f0, %f12; mul.rn.f32 %f0, %f0, %f18; ex2.approx.f32 %f0, %f0;\n"
+    "  sub.rn.f32 %f1, %f1, %f12; mul.rn.f32 %f1, %f1, %f18; ex2.approx.f32 %f1, %f1;\n"
+    "  sub.rn.f32 %f2, %f2, %f12; mul.rn.f32 %f2, %f2, %f18; ex2.approx.f32 %f2, %f2;\n"
+    "  sub.rn.f32 %f3, %f3, %f12; mul.rn.f32 %f3, %f3, %f18; ex2.approx.f32 %f3, %f3;\n"
+    "  add.rn.f32 %f4, %f0, %f1; add.rn.f32 %f5, %f2, %f3; add.rn.f32 %f6, %f4, %f5;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 16, 31, 0xffffffff; add.rn.f32 %f6, %f6, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 8,  31, 0xffffffff; add.rn.f32 %f6, %f6, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 4,  31, 0xffffffff; add.rn.f32 %f6, %f6, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 2,  31, 0xffffffff; add.rn.f32 %f6, %f6, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 1,  31, 0xffffffff; add.rn.f32 %f6, %f6, %f7;\n"
+    "  mov.u64 %rd15, smem_d; add.u64 %rd15, %rd15, %rd16;\n"
+    "  @%p1 st.shared.f32 [%rd15], %f6; bar.sync 0;\n"
+    "  ld.shared.f32 %f8, [smem_d]; ld.shared.f32 %f9, [smem_d + 4];\n"
+    "  ld.shared.f32 %f10, [smem_d + 8]; ld.shared.f32 %f11, [smem_d + 12];\n"
+    "  add.rn.f32 %f8, %f8, %f9; add.rn.f32 %f10, %f10, %f11; add.rn.f32 %f13, %f8, %f10;\n"
+    "  div.rn.f32 %f0, %f0, %f13; div.rn.f32 %f1, %f1, %f13;\n"
+    "  div.rn.f32 %f2, %f2, %f13; div.rn.f32 %f3, %f3, %f13;\n"
+    "  add.u64 %rd14, %rd11, %rd13; st.global.v4.f32 [%rd14], {%f0, %f1, %f2, %f3};\n"
+    "  bar.sync 0; add.u64 %rd4, %rd4, %rd5; bra L_ROW;\n"
+    "L_CHECK_V4:\n"
+    "  @!%p5 bra L_SCAL;\n"
+    "  or.b64 %rd12, %rd10, %rd11; and.b64 %rd12, %rd12, 15; setp.ne.u64 %p1, %rd12, 0; @%p1 bra L_SCAL;\n"
+    "  mov.f32 %f6, %f19; mov.f32 %f14, 0f00000000; mov.u64 %rd13, %rd6;\n"
+    "L_V4_P1:\n"
+    "  setp.ge.u64 %p2, %rd13, %rd8; @%p2 bra L_V4_REDUCE;\n"
+    "  shl.b64 %rd14, %rd13, 4; add.u64 %rd15, %rd10, %rd14;\n"
+    "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd15];\n"
+    "  max.NaN.f32 %f4, %f0, %f1; max.NaN.f32 %f5, %f2, %f3; max.NaN.f32 %f4, %f4, %f5;\n"
+    "  max.NaN.f32 %f5, %f6, %f4;\n"
+    "  setp.eq.f32 %p3, %f5, %f19; @%p3 bra L_V4_P1_NEXT;\n"
+    "  setp.eq.f32 %p3, %f6, %f5;\n"
+    "  sub.rn.f32 %f7, %f6, %f5; mul.rn.f32 %f7, %f7, %f18; ex2.approx.f32 %f7, %f7;\n"
+    "  selp.f32 %f7, 0f3f800000, %f7, %p3; mul.rn.f32 %f14, %f14, %f7; mov.f32 %f6, %f5;\n"
+    "  sub.rn.f32 %f0, %f0, %f6; mul.rn.f32 %f0, %f0, %f18; ex2.approx.f32 %f0, %f0;\n"
+    "  sub.rn.f32 %f1, %f1, %f6; mul.rn.f32 %f1, %f1, %f18; ex2.approx.f32 %f1, %f1;\n"
+    "  sub.rn.f32 %f2, %f2, %f6; mul.rn.f32 %f2, %f2, %f18; ex2.approx.f32 %f2, %f2;\n"
+    "  sub.rn.f32 %f3, %f3, %f6; mul.rn.f32 %f3, %f3, %f18; ex2.approx.f32 %f3, %f3;\n"
+    "  add.rn.f32 %f0, %f0, %f1; add.rn.f32 %f2, %f2, %f3; add.rn.f32 %f0, %f0, %f2;\n"
+    "  add.rn.f32 %f14, %f14, %f0;\n"
+    "L_V4_P1_NEXT:\n"
+    "  add.u64 %rd13, %rd13, 128; bra L_V4_P1;\n"
+    "L_V4_REDUCE:\n"
+    "  mov.f32 %f15, %f6;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 16, 31, 0xffffffff; max.NaN.f32 %f6, %f6, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 8,  31, 0xffffffff; max.NaN.f32 %f6, %f6, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 4,  31, 0xffffffff; max.NaN.f32 %f6, %f6, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 2,  31, 0xffffffff; max.NaN.f32 %f6, %f6, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 1,  31, 0xffffffff; max.NaN.f32 %f6, %f6, %f7;\n"
+    "  and.b32 %r3, %r2, 31; setp.eq.u32 %p1, %r3, 0; shr.b32 %r4, %r2, 5; shl.b32 %r5, %r4, 2;\n"
+    "  mov.u64 %rd15, smem_m; cvt.u64.u32 %rd16, %r5; add.u64 %rd15, %rd15, %rd16;\n"
+    "  @%p1 st.shared.f32 [%rd15], %f6; bar.sync 0;\n"
+    "  ld.shared.f32 %f8, [smem_m]; ld.shared.f32 %f9, [smem_m + 4];\n"
+    "  ld.shared.f32 %f10, [smem_m + 8]; ld.shared.f32 %f11, [smem_m + 12];\n"
+    "  max.NaN.f32 %f8, %f8, %f9; max.NaN.f32 %f10, %f10, %f11; max.NaN.f32 %f12, %f8, %f10;\n"
+    "  setp.eq.f32 %p3, %f15, %f12;\n"
+    "  sub.rn.f32 %f7, %f15, %f12; mul.rn.f32 %f7, %f7, %f18; ex2.approx.f32 %f7, %f7;\n"
+    "  selp.f32 %f7, 0f3f800000, %f7, %p3; mul.rn.f32 %f14, %f14, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f14, 16, 31, 0xffffffff; add.rn.f32 %f14, %f14, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f14, 8,  31, 0xffffffff; add.rn.f32 %f14, %f14, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f14, 4,  31, 0xffffffff; add.rn.f32 %f14, %f14, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f14, 2,  31, 0xffffffff; add.rn.f32 %f14, %f14, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f14, 1,  31, 0xffffffff; add.rn.f32 %f14, %f14, %f7;\n"
+    "  mov.u64 %rd15, smem_d; add.u64 %rd15, %rd15, %rd16;\n"
+    "  @%p1 st.shared.f32 [%rd15], %f14; bar.sync 0;\n"
+    "  ld.shared.f32 %f8, [smem_d]; ld.shared.f32 %f9, [smem_d + 4];\n"
+    "  ld.shared.f32 %f10, [smem_d + 8]; ld.shared.f32 %f11, [smem_d + 12];\n"
+    "  add.rn.f32 %f8, %f8, %f9; add.rn.f32 %f10, %f10, %f11; add.rn.f32 %f13, %f8, %f10;\n"
+    "  div.rn.f32 %f16, 0f3f800000, %f13; mov.u64 %rd13, %rd6;\n"
+    "L_V4_P2:\n"
+    "  setp.ge.u64 %p2, %rd13, %rd8; @%p2 bra L_V4_DONE;\n"
+    "  shl.b64 %rd14, %rd13, 4; add.u64 %rd15, %rd10, %rd14;\n"
+    "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd15];\n"
+    "  sub.rn.f32 %f0, %f0, %f12; mul.rn.f32 %f0, %f0, %f18; ex2.approx.f32 %f0, %f0; mul.rn.f32 %f0, %f0, %f16;\n"
+    "  sub.rn.f32 %f1, %f1, %f12; mul.rn.f32 %f1, %f1, %f18; ex2.approx.f32 %f1, %f1; mul.rn.f32 %f1, %f1, %f16;\n"
+    "  sub.rn.f32 %f2, %f2, %f12; mul.rn.f32 %f2, %f2, %f18; ex2.approx.f32 %f2, %f2; mul.rn.f32 %f2, %f2, %f16;\n"
+    "  sub.rn.f32 %f3, %f3, %f12; mul.rn.f32 %f3, %f3, %f18; ex2.approx.f32 %f3, %f3; mul.rn.f32 %f3, %f3, %f16;\n"
+    "  add.u64 %rd17, %rd11, %rd14; st.global.v4.f32 [%rd17], {%f0, %f1, %f2, %f3};\n"
+    "  add.u64 %rd13, %rd13, 128; bra L_V4_P2;\n"
+    "L_V4_DONE:\n"
+    "  bar.sync 0; add.u64 %rd4, %rd4, %rd5; bra L_ROW;\n"
+    "L_SCAL:\n"
+    "  mov.f32 %f6, %f19; mov.f32 %f14, 0f00000000; mov.u64 %rd13, %rd6;\n"
+    "L_S_P1:\n"
+    "  setp.ge.u64 %p2, %rd13, %rd3; @%p2 bra L_S_REDUCE;\n"
+    "  shl.b64 %rd14, %rd13, 2; add.u64 %rd15, %rd10, %rd14; ld.global.f32 %f0, [%rd15];\n"
+    "  max.NaN.f32 %f5, %f6, %f0;\n"
+    "  setp.eq.f32 %p3, %f5, %f19; @%p3 bra L_S_P1_NEXT;\n"
+    "  setp.eq.f32 %p3, %f6, %f5;\n"
+    "  sub.rn.f32 %f7, %f6, %f5; mul.rn.f32 %f7, %f7, %f18; ex2.approx.f32 %f7, %f7;\n"
+    "  selp.f32 %f7, 0f3f800000, %f7, %p3; mul.rn.f32 %f14, %f14, %f7; mov.f32 %f6, %f5;\n"
+    "  sub.rn.f32 %f0, %f0, %f6; mul.rn.f32 %f0, %f0, %f18; ex2.approx.f32 %f0, %f0;\n"
+    "  add.rn.f32 %f14, %f14, %f0;\n"
+    "L_S_P1_NEXT:\n"
+    "  add.u64 %rd13, %rd13, 128; bra L_S_P1;\n"
+    "L_S_REDUCE:\n"
+    "  mov.f32 %f15, %f6;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 16, 31, 0xffffffff; max.NaN.f32 %f6, %f6, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 8,  31, 0xffffffff; max.NaN.f32 %f6, %f6, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 4,  31, 0xffffffff; max.NaN.f32 %f6, %f6, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 2,  31, 0xffffffff; max.NaN.f32 %f6, %f6, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f6, 1,  31, 0xffffffff; max.NaN.f32 %f6, %f6, %f7;\n"
+    "  and.b32 %r3, %r2, 31; setp.eq.u32 %p1, %r3, 0; shr.b32 %r4, %r2, 5; shl.b32 %r5, %r4, 2;\n"
+    "  mov.u64 %rd15, smem_m; cvt.u64.u32 %rd16, %r5; add.u64 %rd15, %rd15, %rd16;\n"
+    "  @%p1 st.shared.f32 [%rd15], %f6; bar.sync 0;\n"
+    "  ld.shared.f32 %f8, [smem_m]; ld.shared.f32 %f9, [smem_m + 4];\n"
+    "  ld.shared.f32 %f10, [smem_m + 8]; ld.shared.f32 %f11, [smem_m + 12];\n"
+    "  max.NaN.f32 %f8, %f8, %f9; max.NaN.f32 %f10, %f10, %f11; max.NaN.f32 %f12, %f8, %f10;\n"
+    "  setp.eq.f32 %p3, %f15, %f12;\n"
+    "  sub.rn.f32 %f7, %f15, %f12; mul.rn.f32 %f7, %f7, %f18; ex2.approx.f32 %f7, %f7;\n"
+    "  selp.f32 %f7, 0f3f800000, %f7, %p3; mul.rn.f32 %f14, %f14, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f14, 16, 31, 0xffffffff; add.rn.f32 %f14, %f14, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f14, 8,  31, 0xffffffff; add.rn.f32 %f14, %f14, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f14, 4,  31, 0xffffffff; add.rn.f32 %f14, %f14, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f14, 2,  31, 0xffffffff; add.rn.f32 %f14, %f14, %f7;\n"
+    "  shfl.sync.down.b32 %f7, %f14, 1,  31, 0xffffffff; add.rn.f32 %f14, %f14, %f7;\n"
+    "  mov.u64 %rd15, smem_d; add.u64 %rd15, %rd15, %rd16;\n"
+    "  @%p1 st.shared.f32 [%rd15], %f14; bar.sync 0;\n"
+    "  ld.shared.f32 %f8, [smem_d]; ld.shared.f32 %f9, [smem_d + 4];\n"
+    "  ld.shared.f32 %f10, [smem_d + 8]; ld.shared.f32 %f11, [smem_d + 12];\n"
+    "  add.rn.f32 %f8, %f8, %f9; add.rn.f32 %f10, %f10, %f11; add.rn.f32 %f13, %f8, %f10;\n"
+    "  mov.u64 %rd13, %rd6;\n"
+    "L_S_P2:\n"
+    "  setp.ge.u64 %p2, %rd13, %rd3; @%p2 bra L_S_DONE;\n"
+    "  shl.b64 %rd14, %rd13, 2; add.u64 %rd15, %rd10, %rd14; ld.global.f32 %f0, [%rd15];\n"
+    "  sub.rn.f32 %f0, %f0, %f12; mul.rn.f32 %f0, %f0, %f18; ex2.approx.f32 %f0, %f0;\n"
+    "  div.rn.f32 %f0, %f0, %f13;\n"
+    "  add.u64 %rd17, %rd11, %rd14; st.global.f32 [%rd17], %f0;\n"
+    "  add.u64 %rd13, %rd13, 128; bra L_S_P2;\n"
+    "L_S_DONE:\n"
+    "  bar.sync 0; add.u64 %rd4, %rd4, %rd5; bra L_ROW;\n"
+    "L_END: ret;\n"
+    "}\n";
+
+static bool rt_cuda_ensure_vec_mod(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+    if (st->cu.vec_mod) return true;
+    if (!st->is_cuda || !st->cu.loaded) {
+        if (errcode) strcpy(errcode, "ERR_NO_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA not initialized");
+        return false;
+    }
+    CUmodule mod = NULL;
+    CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_VEC_PTX, 0, NULL, NULL);
+    if (r != CUDA_SUCCESS || !mod) {
+        if (errcode) strcpy(errcode, "ERR_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleLoadDataEx(vec_ops) failed: %d", r);
+        return false;
+    }
+    bool ok = true;
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_add_f32,       mod, "alien_vec_add_f32") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_sub_f32,       mod, "alien_vec_sub_f32") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_mul_f32,       mod, "alien_vec_mul_f32") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_div_f32,       mod, "alien_vec_div_f32") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_bcast_f32,     mod, "alien_vec_bcast_f32") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_exp_f32,       mod, "alien_vec_exp_f32") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_silu_f32,      mod, "alien_vec_silu_f32") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_rsqrt_f32,     mod, "alien_vec_rsqrt_f32") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_tril_mask_f32, mod, "alien_vec_tril_mask_f32") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_copy_row_strided_f32, mod, "alien_vec_copy_row_strided_f32") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_copy_row_strided_u32_f32, mod, "alien_vec_copy_row_strided_u32_f32") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_reduce_row_f32, mod, "alien_vec_reduce_row_f32") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_softmax_row_f32, mod, "alien_vec_softmax_row_f32") == CUDA_SUCCESS);
+    if (!ok) {
+        st->cu.cuModuleUnload(mod);
+        if (errcode) strcpy(errcode, "ERR_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleGetFunction(vec_ops) failed");
+        return false;
+    }
+    st->cu.vec_mod = mod;
+    return true;
+}
+
+static bool rt_cuda_vec_bin(RtState *st, const char *op, RtSlot *a, RtSlot *b,
+                            uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (!st->is_cuda || !a || !b || !a->is_cuda || !b->is_cuda ||
+        a->dtype != DT_F32 || b->dtype != DT_F32 || a->numel != b->numel) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_VEC_BIN requires matching f32 CUDA slots");
+        return false;
+    }
+    if (!rt_cuda_ensure_vec_mod(st, errcode, errbuf, errsz)) return false;
+    CUfunction fn = NULL;
+    if (strcmp(op, "add") == 0) fn = st->cu.fn_vec_add_f32;
+    else if (strcmp(op, "sub") == 0) fn = st->cu.fn_vec_sub_f32;
+    else if (strcmp(op, "mul") == 0) fn = st->cu.fn_vec_mul_f32;
+    else if (strcmp(op, "div") == 0) fn = st->cu.fn_vec_div_f32;
+    else {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "unsupported CUDA_VEC_BIN op");
+        return false;
+    }
+    int out_slot = rt_alloc_slot_ex(st, DT_F32, a->numel, false, out_h, errbuf, errsz);
+    if (out_slot < 0) {
+        if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+        return false;
+    }
+    if (a->numel == 0) return true;
+    uint64_t n = (uint64_t)a->numel;
+    CUdeviceptr pa = a->dev_ptr, pb = b->dev_ptr, po = st->slots[out_slot].dev_ptr;
+    void *params[4] = { &pa, &pb, &po, &n };
+    unsigned int bx = 256u;
+    uint64_t work = (n >> 2) > 0 ? (n >> 2) : 1ULL;
+    unsigned int gx = rt_cuda_grid_1d_capped(work, bx);
+    CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        rt_free_slot_idx(st, out_slot);
+        *out_h = 0;
+        if (errcode) strcpy(errcode, "ERR_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_VEC_BIN launch failed: %d", r);
+        return false;
+    }
+    st->cuda_launches++;
+    return true;
+}
+
+static bool rt_cuda_vec_bcast(RtState *st, const char *op, int32_t mode, int32_t swap,
+                              int64_t rows, int64_t cols, RtSlot *a, RtSlot *b,
+                              uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (!st->is_cuda || !a || !b || !a->is_cuda || !b->is_cuda ||
+        a->dtype != DT_F32 || b->dtype != DT_F32 ||
+        mode < 0 || mode > 2 || (swap != 0 && swap != 1) || rows < 0 || cols < 0) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "bad CUDA_VEC_BCAST args");
+        return false;
+    }
+    int32_t op_code = -1;
+    if (strcmp(op, "add") == 0) op_code = 0;
+    else if (strcmp(op, "sub") == 0) op_code = 1;
+    else if (strcmp(op, "mul") == 0) op_code = 2;
+    else if (strcmp(op, "div") == 0) op_code = 3;
+    else {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "unsupported CUDA_VEC_BCAST op");
+        return false;
+    }
+    int64_t total = 0;
+    if (__builtin_mul_overflow(rows, cols, &total) || a->numel != total ||
+        (mode == 0 && b->numel != 1) ||
+        (mode == 1 && b->numel != rows) ||
+        (mode == 2 && b->numel != cols)) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_VEC_BCAST shape mismatch");
+        return false;
+    }
+    if (!rt_cuda_ensure_vec_mod(st, errcode, errbuf, errsz)) return false;
+    int out_slot = rt_alloc_slot_ex(st, DT_F32, total, false, out_h, errbuf, errsz);
+    if (out_slot < 0) {
+        if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+        return false;
+    }
+    if (total == 0) return true;
+    uint64_t ur = (uint64_t)rows, uc = (uint64_t)cols;
+    CUdeviceptr pa = a->dev_ptr, pb = b->dev_ptr, po = st->slots[out_slot].dev_ptr;
+    void *params[8] = { &pa, &pb, &po, &ur, &uc, &mode, &op_code, &swap };
+    unsigned int bx = 256u;
+    uint64_t col_work = ((uc & 3ULL) == 0) ? (uc >> 2) : uc;
+    unsigned int gx = rt_cuda_grid_1d_capped(col_work, bx);
+    if (gx > 4096u) gx = 4096u;
+    unsigned int gy = (ur > 65535ULL) ? 65535u : (unsigned int)ur;
+    if (gy == 0u) gy = 1u;
+    CUresult r = st->cu.cuLaunchKernel(st->cu.fn_vec_bcast_f32, gx, gy, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        rt_free_slot_idx(st, out_slot);
+        *out_h = 0;
+        if (errcode) strcpy(errcode, "ERR_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_VEC_BCAST launch failed: %d", r);
+        return false;
+    }
+    st->cuda_launches++;
+    return true;
+}
+
+static bool rt_cuda_vec_unary(RtState *st, const char *op, RtSlot *in,
+                              uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (!st->is_cuda || !in || !in->is_cuda || in->dtype != DT_F32) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_VEC_UNARY requires f32 CUDA slot");
+        return false;
+    }
+    if (!rt_cuda_ensure_vec_mod(st, errcode, errbuf, errsz)) return false;
+    CUfunction fn = NULL;
+    if (strcmp(op, "exp") == 0) fn = st->cu.fn_vec_exp_f32;
+    else if (strcmp(op, "silu") == 0) fn = st->cu.fn_vec_silu_f32;
+    else if (strcmp(op, "rsqrt") == 0) fn = st->cu.fn_vec_rsqrt_f32;
+    else {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "unsupported CUDA_VEC_UNARY op");
+        return false;
+    }
+    int out_slot = rt_alloc_slot_ex(st, DT_F32, in->numel, false, out_h, errbuf, errsz);
+    if (out_slot < 0) {
+        if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+        return false;
+    }
+    if (in->numel == 0) return true;
+    uint64_t n = (uint64_t)in->numel;
+    CUdeviceptr pi = in->dev_ptr, po = st->slots[out_slot].dev_ptr;
+    void *params[3] = { &pi, &po, &n };
+    unsigned int bx = 256u;
+    uint64_t work = (n >> 2) > 0 ? (n >> 2) : 1ULL;
+    unsigned int gx = rt_cuda_grid_1d_capped(work, bx);
+    CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        rt_free_slot_idx(st, out_slot);
+        *out_h = 0;
+        if (errcode) strcpy(errcode, "ERR_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_VEC_UNARY launch failed: %d", r);
+        return false;
+    }
+    st->cuda_launches++;
+    return true;
+}
+
+static bool rt_cuda_vec_tril_mask(RtState *st, int64_t s,
+                                  uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (!st->is_cuda || s < 0) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "bad CUDA_TRIL_MASK args");
+        return false;
+    }
+    int64_t n2 = 0;
+    if (__builtin_mul_overflow(s, s, &n2)) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_TRIL_MASK overflow");
+        return false;
+    }
+    if (!rt_cuda_ensure_vec_mod(st, errcode, errbuf, errsz)) return false;
+    int out_slot = rt_alloc_slot_ex(st, DT_F32, n2, false, out_h, errbuf, errsz);
+    if (out_slot < 0) {
+        if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+        return false;
+    }
+    if (n2 == 0) return true;
+    uint64_t us = (uint64_t)s;
+    CUdeviceptr po = st->slots[out_slot].dev_ptr;
+    void *params[2] = { &po, &us };
+    unsigned int bx = 256u;
+    unsigned int gx = rt_cuda_grid_1d_capped(us, bx);
+    if (gx > 1024u) gx = 1024u;
+    unsigned int gy = (us > 65535ULL) ? 65535u : (unsigned int)us;
+    if (gy == 0u) gy = 1u;
+    CUresult r = st->cu.cuLaunchKernel(st->cu.fn_vec_tril_mask_f32, gx, gy, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        rt_free_slot_idx(st, out_slot);
+        *out_h = 0;
+        if (errcode) strcpy(errcode, "ERR_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_TRIL_MASK launch failed: %d", r);
+        return false;
+    }
+    st->cuda_launches++;
+    return true;
+}
+
+static bool rt_cuda_vec_copy_row_strided_into(RtState *st, RtSlot *src, RtSlot *dst,
+                                              int rank, int64_t in_off,
+                                              const int64_t *shape, const int64_t *in_st,
+                                              int64_t out_off, const int64_t *out_st,
+                                              char *errcode, char *errbuf, size_t errsz) {
+    if (!st->is_cuda || !src || !dst || !src->is_cuda || !dst->is_cuda ||
+        src->dtype != DT_F32 || dst->dtype != DT_F32 ||
+        rank < 1 || rank > 8 || in_st[rank - 1] != 1 || out_st[rank - 1] != 1) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "bad CUDA_COPY_STRIDED_F32 args");
+        return false;
+    }
+    int64_t iter_n = 1;
+    int64_t dims[8] = {0}, ist[8] = {0}, ost[8] = {0};
+    for (int d = 0; d < rank; ++d) {
+        if (shape[d] < 0) {
+            if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "negative dim in CUDA_COPY_STRIDED_F32");
+            return false;
+        }
+        dims[d] = shape[d];
+        ist[d] = in_st[d];
+        ost[d] = out_st[d];
+        if (__builtin_mul_overflow(iter_n, shape[d], &iter_n)) {
+            if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_COPY_STRIDED_F32 overflow");
+            return false;
+        }
+    }
+    if (iter_n == 0) return true;
+    int64_t in_min = in_off, in_max = in_off, out_min = out_off, out_max = out_off;
+    for (int d = 0; d < rank; ++d) {
+        int64_t span = dims[d] - 1;
+        if (span > 0) {
+            int64_t di = 0, do_ = 0;
+            if (__builtin_mul_overflow(span, ist[d], &di) ||
+                __builtin_mul_overflow(span, ost[d], &do_)) {
+                if (errcode) strcpy(errcode, "ERR_BOUNDS");
+                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_COPY_STRIDED_F32 stride overflow");
+                return false;
+            }
+            if (di < 0) in_min += di; else in_max += di;
+            if (do_ < 0) out_min += do_; else out_max += do_;
+        }
+    }
+    if (in_min < 0 || in_max >= src->numel || out_min < 0 || out_max >= dst->numel) {
+        if (errcode) strcpy(errcode, "ERR_BOUNDS");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_COPY_STRIDED_F32 index out of bounds");
+        return false;
+    }
+
+    int64_t inner = dims[rank - 1];
+    int64_t outer_rows = iter_n / inner;
+    int r_out = rank - 1;
+    while (r_out > 0 && ist[r_out - 1] == inner && ost[r_out - 1] == inner) {
+        int64_t next_outer = outer_rows / dims[r_out - 1];
+        if (next_outer == 1 && r_out == 1) {
+            /* Fully contiguous D2D copy! */
+            inner *= dims[0];
+            outer_rows = 1;
+            r_out = 0;
+            break;
+        }
+        if (next_outer < 512) break;
+        inner *= dims[r_out - 1];
+        outer_rows = next_outer;
+        r_out--;
+    }
+
+    if (r_out == 0 && st->cu.cuMemcpyDtoDAsync_v2) {
+        CUresult cr = st->cu.cuMemcpyDtoDAsync_v2(
+            dst->dev_ptr + (CUdeviceptr)((size_t)out_off * 4u),
+            src->dev_ptr + (CUdeviceptr)((size_t)in_off * 4u),
+            (size_t)inner * 4u, st->cu.stream);
+        if (cr != CUDA_SUCCESS) {
+            if (errcode) strcpy(errcode, "ERR_CUDA");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_COPY_STRIDED_F32 D2D failed: %d", cr);
+            return false;
+        }
+        return true;
+    }
+
+    if (!rt_cuda_ensure_vec_mod(st, errcode, errbuf, errsz)) return false;
+    /* Strip unit outer dims (dim == 1 contributes 0 * stride) and check u32 magic-div eligibility */
+    int r_clean = 0;
+    int64_t c_dims[8] = {0}, c_ist[8] = {0}, c_ost[8] = {0};
+    bool can_u32 = (outer_rows <= (int64_t)UINT32_MAX);
+    for (int d = 0; d < r_out; ++d) {
+        if (dims[d] == 1) continue;
+        c_dims[r_clean] = dims[d];
+        c_ist[r_clean] = ist[d];
+        c_ost[r_clean] = ost[d];
+        if (dims[d] < 2 || dims[d] > (int64_t)(1ULL << 31)) can_u32 = false;
+        r_clean++;
+    }
+    uint64_t u_outer = (uint64_t)outer_rows;
+    uint64_t u_inner = (uint64_t)inner;
+    int32_t rk32 = (int32_t)r_clean;
+    CUdeviceptr in_p = src->dev_ptr;
+    CUdeviceptr out_p = dst->dev_ptr;
+    unsigned int gx = rt_cuda_grid_1d_capped(u_outer, 8u);
+    CUresult r;
+    if (can_u32) {
+        uint32_t u_outer32 = (uint32_t)outer_rows;
+        uint32_t d32[8] = {0}, mult32[8] = {0}, sh2_32[8] = {0};
+        for (int d = 0; d < r_clean; ++d) {
+            uint32_t dv = (uint32_t)c_dims[d];
+            unsigned int l = 32u - (unsigned int)__builtin_clz(dv - 1u);
+            uint64_t num = ((UINT64_C(1) << l) - (uint64_t)dv) << 32;
+            d32[d] = dv;
+            mult32[d] = (uint32_t)(num / (uint64_t)dv + 1ULL);
+            sh2_32[d] = l - 1u;
+        }
+        void *params[12] = { &in_p, &out_p, &u_outer32, &u_inner, &in_off, &out_off, &rk32,
+                             d32, mult32, sh2_32, c_ist, c_ost };
+        r = st->cu.cuLaunchKernel(st->cu.fn_vec_copy_row_strided_u32_f32, gx, 1u, 1u,
+                                  32u, 8u, 1u, 0, st->cu.stream, params, NULL);
+    } else {
+        void *params[10] = { &in_p, &out_p, &u_outer, &u_inner, &in_off, &out_off, &rk32,
+                             c_dims, c_ist, c_ost };
+        r = st->cu.cuLaunchKernel(st->cu.fn_vec_copy_row_strided_f32, gx, 1u, 1u,
+                                  32u, 8u, 1u, 0, st->cu.stream, params, NULL);
+    }
+    if (r != CUDA_SUCCESS) {
+        if (errcode) strcpy(errcode, "ERR_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_COPY_STRIDED_F32 launch failed: %d", r);
+        return false;
+    }
+    st->cuda_launches++;
+    return true;
+}
+
+static bool rt_cuda_vec_softmax_row(RtState *st, RtSlot *in, int64_t rows, int64_t cols,
+                                    uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (!st->is_cuda || !in || !in->is_cuda || in->dtype != DT_F32 || rows < 0 || cols <= 0) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "bad CUDA_SOFTMAX_ROW_F32 args");
+        return false;
+    }
+    int64_t total = 0;
+    if (__builtin_mul_overflow(rows, cols, &total) || in->numel != total) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_SOFTMAX_ROW_F32 shape mismatch");
+        return false;
+    }
+    if (!rt_cuda_ensure_vec_mod(st, errcode, errbuf, errsz)) return false;
+    int out_slot = rt_alloc_slot_ex(st, DT_F32, total, false, out_h, errbuf, errsz);
+    if (out_slot < 0) {
+        if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+        return false;
+    }
+    if (total == 0) return true;
+    uint64_t ur = (uint64_t)rows, uc = (uint64_t)cols;
+    CUdeviceptr pi = in->dev_ptr, po = st->slots[out_slot].dev_ptr;
+    void *params[4] = { &pi, &po, &ur, &uc };
+    unsigned int gx = (ur > 131072ULL) ? 131072u : (unsigned int)ur;
+    if (gx == 0u) gx = 1u;
+    CUresult r = st->cu.cuLaunchKernel(st->cu.fn_vec_softmax_row_f32, gx, 1u, 1u,
+                                       128u, 1u, 1u, 0, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        rt_free_slot_idx(st, out_slot);
+        *out_h = 0;
+        if (errcode) strcpy(errcode, "ERR_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_SOFTMAX_ROW_F32 launch failed: %d", r);
+        return false;
+    }
+    st->cuda_launches++;
+    return true;
+}
+
+static bool rt_cuda_vec_reduce_row(RtState *st, const char *op, RtSlot *in,
+                                   int64_t rows, int64_t cols,
+                                   uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (!st->is_cuda || !in || !in->is_cuda || in->dtype != DT_F32 || rows < 0 || cols < 128) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "bad CUDA_REDUCE_ROW_F32 args");
+        return false;
+    }
+    int32_t is_max = -1;
+    if (strcmp(op, "sum") == 0) is_max = 0;
+    else if (strcmp(op, "max") == 0) is_max = 1;
+    else {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_REDUCE_ROW_F32 expects sum or max");
+        return false;
+    }
+    int64_t total = 0;
+    if (__builtin_mul_overflow(rows, cols, &total) || in->numel < total) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_REDUCE_ROW_F32 shape mismatch");
+        return false;
+    }
+    if (!rt_cuda_ensure_vec_mod(st, errcode, errbuf, errsz)) return false;
+    int out_slot = rt_alloc_slot_ex(st, DT_F32, rows, false, out_h, errbuf, errsz);
+    if (out_slot < 0) {
+        if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+        return false;
+    }
+    if (rows == 0) return true;
+    uint64_t ur = (uint64_t)rows, uc = (uint64_t)cols;
+    CUdeviceptr pi = in->dev_ptr, po = st->slots[out_slot].dev_ptr;
+    void *params[5] = { &pi, &po, &ur, &uc, &is_max };
+    unsigned int gx = (ur > 131072ULL) ? 131072u : (unsigned int)ur;
+    if (gx == 0u) gx = 1u;
+    CUresult r = st->cu.cuLaunchKernel(st->cu.fn_vec_reduce_row_f32, gx, 1u, 1u,
+                                       128u, 1u, 1u, 0, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        rt_free_slot_idx(st, out_slot);
+        *out_h = 0;
+        if (errcode) strcpy(errcode, "ERR_CUDA");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_REDUCE_ROW_F32 launch failed: %d", r);
         return false;
     }
     st->cuda_launches++;

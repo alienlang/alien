@@ -209,64 +209,67 @@
   ;; Row-wise RMSNorm and Softmax kernel synthesizers
   ;; ---------------------------------------------------------------------------
 
-  ;; Synthesizes a 1-pass strided row RMSNorm Alien-S-GPU kernel AST.
-  (def- make-rmsnorm-ast ((kname sym) (has-w bool) (w-is-1d bool)) -> any
-    (let* ((params
-             (if has-w
-               '((x (slice f32 global))
-                 (w (slice f32 global))
-                 (out (slice f32 global mut))
-                 (rows i32)
-                 (cols i32)
-                 (eps f32))
-               '((x (slice f32 global))
-                 (out (slice f32 global mut))
-                 (rows i32)
-                 (cols i32)
-                 (eps f32))))
-           (store-expr
-             (cond
-               ((and has-w w-is-1d)
-                '(put! out gidx (* (* v inv-rms) (at w c2))))
-               (has-w
-                '(put! out gidx (* (* v inv-rms) (at w gidx))))
-               (t
-                '(put! out gidx (* v inv-rms))))))
+  ;; Reduces the 32 f64 partial sums in shared memory, where f64 warp shuffles are unavailable.
+  (def- wide-rms-sum-steps ((stride i64)) -> (list any)
+    (if (fx= stride 0)
+      nil
+      (cons (list 'if (list '< 'tid stride)
+                  (list 'shared-put! 'ssum 'tid
+                        (list '+ '(shared-at ssum tid) (list 'shared-at 'ssum (list '+ 'tid stride)))))
+            (cons '(sync-threads) (wide-rms-sum-steps (fx/ stride 2))))))
+
+  ;; Synthesizes one strided RMSNorm kernel, optionally widening f32 inputs throughout the computation.
+  (def- make-rmsnorm-ast ((kname sym) (has-w bool) (w-is-1d bool) (wide bool)) -> any
+    (let* ((dt (if wide 'f64 'f32))
+           (params (append-any
+                     (if has-w
+                       '((x (slice f32 global)) (w (slice f32 global)))
+                       '((x (slice f32 global))))
+                     (list '(out (slice f32 global mut)) '(rows i32) '(cols i32) (list 'eps dt))))
+           (normed '(* v inv-rms))
+           (weight-expr (list 'at 'w (if w-is-1d 'c2 'gidx)))
+           (result (if has-w (list '* normed (if wide (list 'cast 'f64 weight-expr) weight-expr)) normed))
+           (store-expr (list 'put! 'out 'gidx (if wide (list 'cast 'f32 result) result)))
+           (load-sq '(at x (+ row-base c1)))
+           (load-x '(at x gidx))
+           (sum-stmts (if wide
+                        (cons '(shared-put! ssum tid local-sq)
+                              (cons '(sync-threads) (wide-rms-sum-steps 16)))
+                        '((set! local-sq (+ local-sq (warp-shfl-down local-sq 16)))
+                          (set! local-sq (+ local-sq (warp-shfl-down local-sq 8)))
+                          (set! local-sq (+ local-sq (warp-shfl-down local-sq 4)))
+                          (set! local-sq (+ local-sq (warp-shfl-down local-sq 2)))
+                          (set! local-sq (+ local-sq (warp-shfl-down local-sq 1)))
+                          (shared-put! ssum tid local-sq)
+                          (sync-threads))))
+           (out-loop (list 'let*
+                       (list (list 'mean-sq dt (list '/ '(shared-at ssum 0) (list 'cast dt 'cols)))
+                             (list 'inv-rms dt '(/ 1.0 (sqrt (+ mean-sq eps))))
+                             '(c2 i64 tid64))
+                       (list 'while '(< c2 cols64)
+                         (list 'let* (list '(gidx i64 (+ row-base c2))
+                                           (list 'v dt (if wide (list 'cast 'f64 load-x) load-x)))
+                               store-expr)
+                         '(set! c2 (+ c2 stride)))))
+           (square-loop (list 'while '(< c1 cols64)
+                          (list 'let (list (list 'v dt (if wide (list 'cast 'f64 load-sq) load-sq)))
+                                '(set! local-sq (+ local-sq (* v v))))
+                          '(set! c1 (+ c1 stride)))))
       (list 'def-kernel kname
             params
-            '(:block (32 1 1)
-              :smem ((ssum f32 32)))
+            (list ':block '(32 1 1) ':smem (list (list 'ssum dt 32)))
             (list 'let '((row i32 (bid-x)))
               (list 'if '(< row rows)
                 (list 'if '(> cols 0)
-                  (list 'let*
-                    '((tid i32 (tid-x))
-                      (tid64 i64 (cast i64 tid))
-                      (stride i64 (cast i64 (bdim-x)))
-                      (cols64 i64 (cast i64 cols))
-                      (row-base i64 (* (cast i64 row) cols64))
-                      (local-sq f32 0.0)
-                      (c1 i64 tid64))
-                    '(while (< c1 cols64)
-                       (let ((v f32 (at x (+ row-base c1))))
-                         (set! local-sq (+ local-sq (* v v))))
-                       (set! c1 (+ c1 stride)))
-                    '(set! local-sq (+ local-sq (warp-shfl-down local-sq 16)))
-                    '(set! local-sq (+ local-sq (warp-shfl-down local-sq 8)))
-                    '(set! local-sq (+ local-sq (warp-shfl-down local-sq 4)))
-                    '(set! local-sq (+ local-sq (warp-shfl-down local-sq 2)))
-                    '(set! local-sq (+ local-sq (warp-shfl-down local-sq 1)))
-                    '(shared-put! ssum tid local-sq)
-                    '(sync-threads)
-                    (list 'let*
-                      '((mean-sq f32 (/ (shared-at ssum 0) (cast f32 cols)))
-                        (inv-rms f32 (/ 1.0 (sqrt (+ mean-sq eps))))
-                        (c2 i64 tid64))
-                      (list 'while '(< c2 cols64)
-                        (list 'let* '((gidx i64 (+ row-base c2))
-                                      (v f32 (at x gidx)))
-                          store-expr)
-                        '(set! c2 (+ c2 stride)))))))))))
+                  (cons 'let*
+                        (cons (list '(tid i32 (tid-x))
+                                    '(tid64 i64 (cast i64 tid))
+                                    '(stride i64 (cast i64 (bdim-x)))
+                                    '(cols64 i64 (cast i64 cols))
+                                    '(row-base i64 (* (cast i64 row) cols64))
+                                    (list 'local-sq dt 0.0)
+                                    '(c1 i64 tid64))
+                              (cons square-loop (append-any sum-stmts (list out-loop)))))))))))
 
   ;; Synthesizes a 3-pass numerically stable strided row Softmax Alien-S-GPU kernel AST.
   (def- make-softmax-ast ((kname sym)) -> any
@@ -359,10 +362,10 @@
             (t nil))))))
 
   ;; Returns true when node idx is an innermost-axis keepdim reduction of op-sym.
-  (def- is-inner-reduce-p ((n gr/MlNode) (op-sym sym) (in-rank i64)) -> bool
+  (def- is-inner-reduce-p ((n gr/MlNode) (op-sym sym) (in-rank i64) (dt sym)) -> bool
     (if (and (eq (gr/mlnode-kind n) 'op)
              (eq (gr/mlnode-op n) op-sym)
-             (eq (gr/mlnode-dtype n) 'f32))
+             (eq (gr/mlnode-dtype n) dt))
       (let ((attrs (gr/mlnode-attrs n)))
         (if (and (pairp attrs) (pairp (cdr attrs)))
           (let ((axis (car attrs))
@@ -386,13 +389,13 @@
 
   ;; Checks whether node idx is an unweighted RMSNorm core: mul(x, expand?(rsqrt(add(div(sum(mul(x, x), -1, t), D), eps)))).
   ;; Returns nil or (list x-idx eps-val internal-idxs).
-  (def- match-rmsnorm-core ((nmap any) (idx i64) (counts any) (out-set any) (claimed any)) -> any
+  (def- match-rmsnorm-core ((nmap any) (idx i64) (counts any) (out-set any) (claimed any) (dt sym)) -> any
     (if (or (not (has nmap idx)) (has claimed idx))
       nil
       (let ((n (get nmap idx)))
         (if (not (and (eq (gr/mlnode-kind n) 'op)
                       (eq (gr/mlnode-op n) 'mul)
-                      (eq (gr/mlnode-dtype n) 'f32)
+                      (eq (gr/mlnode-dtype n) dt)
                       (fx= (length (gr/mlnode-input-idxs n)) 2)))
           nil
           (let* ((a-idx (car (gr/mlnode-input-idxs n)))
@@ -433,7 +436,7 @@
       (if (or (null mul-node)
               (null x-node)
               (null inv-node)
-              (not (eq (gr/mlnode-dtype x-node) 'f32))
+              (not (eq (gr/mlnode-dtype x-node) (gr/mlnode-dtype mul-node)))
               (null (gr/mlnode-shape x-node))
               (not (list-i64-eq (gr/mlnode-shape mul-node) (gr/mlnode-shape x-node)))
               (not (and (eq (gr/mlnode-kind inv-node) 'op)
@@ -483,7 +486,7 @@
                       (if (or (null denom-val)
                               (null s-node)
                               (not (num/f64-le (num/f64-abs (f64- denom-val (f64 d-dim))) 1.0e-5))
-                              (not (is-inner-reduce-p s-node 'sum x-rank)))
+                              (not (is-inner-reduce-p s-node 'sum x-rank (gr/mlnode-dtype x-node))))
                         nil
                         (let* ((sq-idx (car (gr/mlnode-input-idxs s-node)))
                                (sq-node (if (has nmap sq-idx) (get nmap sq-idx) nil)))
@@ -522,23 +525,23 @@
 
   ;; Tries to match a weighted or unweighted RMSNorm rooted at node idx.
   ;; Returns nil or (list root-idx x-idx w-idx w-is-1d eps-val all-claimed-idxs).
-  (def- match-rmsnorm ((nmap any) (idx i64) (counts any) (out-set any) (claimed any)) -> any
+  (def- match-rmsnorm-mul ((nmap any) (idx i64) (counts any) (out-set any) (claimed any) (dt sym)) -> any
     (if (or (not (has nmap idx)) (has claimed idx))
       nil
       (let ((n (get nmap idx)))
         (if (and (eq (gr/mlnode-kind n) 'op)
                  (eq (gr/mlnode-op n) 'mul)
-                 (eq (gr/mlnode-dtype n) 'f32)
+                 (eq (gr/mlnode-dtype n) dt)
                  (fx= (length (gr/mlnode-input-idxs n)) 2))
           (let* ((a-idx (car (gr/mlnode-input-idxs n)))
                  (b-idx (car (cdr (gr/mlnode-input-idxs n))))
-                 (c1 (match-rmsnorm-weighted-ordered nmap idx a-idx b-idx counts out-set claimed)))
+                 (c1 (match-rmsnorm-weighted-ordered nmap idx a-idx b-idx counts out-set claimed dt)))
             (if (not (null c1))
               c1
-              (let ((c2 (match-rmsnorm-weighted-ordered nmap idx b-idx a-idx counts out-set claimed)))
+              (let ((c2 (match-rmsnorm-weighted-ordered nmap idx b-idx a-idx counts out-set claimed dt)))
                 (if (not (null c2))
                   c2
-                  (let ((core (match-rmsnorm-core nmap idx counts out-set claimed)))
+                  (let ((core (match-rmsnorm-core nmap idx counts out-set claimed dt)))
                     (if (null core)
                       nil
                       (list idx (car core) -1 nil (nth 1 core) (cons idx (nth 2 core)))))))))
@@ -551,10 +554,11 @@
                                         (w-maybe-exp i64)
                                         (counts any)
                                         (out-set any)
-                                        (claimed any)) -> any
+                                        (claimed any)
+                                        (dt sym)) -> any
     (if (not (internals-exclusive-p (list core-idx) counts out-set claimed))
       nil
-      (let ((core (match-rmsnorm-core nmap core-idx counts out-set claimed)))
+      (let ((core (match-rmsnorm-core nmap core-idx counts out-set claimed dt)))
         (if (null core)
           nil
           (let* ((x-idx (car core))
@@ -564,7 +568,7 @@
                  (d-dim (last-i64 x-sh))
                  (w-idx (unwrap-expand nmap w-maybe-exp))
                  (w-node (if (has nmap w-idx) (get nmap w-idx) nil)))
-            (if (or (null w-node) (not (eq (gr/mlnode-dtype w-node) 'f32)))
+            (if (or (null w-node) (not (eq (gr/mlnode-dtype w-node) dt)))
               nil
               (let* ((w-sh (gr/mlnode-shape w-node))
                      (w-is-1d (and (fx= (length w-sh) 1) (fx= (car w-sh) d-dim)))
@@ -581,6 +585,60 @@
                              (cons root-idx (cons core-idx core-internals)))))
                     (list root-idx x-idx w-idx w-is-1d eps-val all-ids))
                   nil))))))))
+
+  ;; Returns the original f32 input index for an f64 widening cast, or -1.
+  (def- rmsnorm-f32-source ((nmap any) (idx i64)) -> i64
+    (let ((node (get nmap idx)))
+      (if (and (eq (gr/mlnode-kind node) 'op)
+               (eq (gr/mlnode-op node) 'cast)
+               (eq (gr/mlnode-dtype node) 'f64))
+        (let ((src (car (gr/mlnode-input-idxs node))))
+          (if (eq (gr/mlnode-dtype (get nmap src)) 'f32) src -1))
+        -1)))
+
+  ;; Matches normalization widened between input and output casts without materializing f64 tensors.
+  (def- match-wide-rmsnorm ((nmap any) (idx i64) (counts any) (out-set any) (claimed any)) -> any
+    (let ((inner (car (gr/mlnode-input-idxs (get nmap idx)))))
+      (if (not (internals-exclusive-p (list inner) counts out-set claimed))
+        nil
+        (let ((pat (match-rmsnorm-mul nmap inner counts out-set claimed 'f64)))
+          (if (null pat)
+            nil
+            (let* ((x-cast (nth 1 pat))
+                   (w-cast (nth 2 pat))
+                   (has-w (fx>= w-cast 0))
+                   (x (rmsnorm-f32-source nmap x-cast))
+                   (w (if has-w (rmsnorm-f32-source nmap w-cast) -1)))
+              (if (or (fx< x 0) (and has-w (fx< w 0)))
+                nil
+                (let* ((internal-ids (nth 5 pat))
+                       (inner-ins (gr/mlnode-input-idxs (get nmap inner)))
+                       (w-use (if (fx= (unwrap-expand nmap (car inner-ins)) w-cast)
+                                (car inner-ins)
+                                (cadr inner-ins)))
+                       (with-x
+                         (if (and (not (has claimed x-cast))
+                                  (not (has out-set x-cast))
+                                  (fx= (get counts x-cast) 3))
+                           (cons x-cast internal-ids)
+                           internal-ids))
+                       (with-w
+                         (if (and has-w
+                                  (internals-exclusive-p (list w-cast) counts out-set claimed)
+                                  (or (fx= w-use w-cast) (mem-i64 w-use internal-ids)))
+                           (cons w-cast with-x)
+                           with-x)))
+                  (list idx x w (nth 3 pat) (nth 4 pat) (cons idx with-w) t)))))))))
+
+  ;; Accepts both explicitly f32 RMSNorm expressions and the wider public operation.
+  (def- match-rmsnorm ((nmap any) (idx i64) (counts any) (out-set any) (claimed any)) -> any
+    (let ((n (get nmap idx)))
+      (if (and (eq (gr/mlnode-kind n) 'op) (eq (gr/mlnode-dtype n) 'f32))
+        (if (eq (gr/mlnode-op n) 'cast)
+          (match-wide-rmsnorm nmap idx counts out-set claimed)
+          (let ((pat (match-rmsnorm-mul nmap idx counts out-set claimed 'f32)))
+            (if (null pat) nil (append-any pat (list nil)))))
+        nil)))
 
   ;; Tries to match an innermost-row Softmax rooted at node idx:
   ;; div(exp(sub(x, expand?(reduce-max(x, -1, t)))), expand?(sum(exp(...), -1, t))).
@@ -628,9 +686,9 @@
                              (d-dim (last-i64 x-sh)))
                         (if (or (fx<= d-dim 0)
                                 (fx<= (fx/ (prod-i64 x-sh) d-dim) 0)
-                                (not (is-inner-reduce-p m-node 'reduce-max x-rank))
+                                (not (is-inner-reduce-p m-node 'reduce-max x-rank 'f32))
                                 (not (fx= (car (gr/mlnode-input-idxs m-node)) x-idx))
-                                (not (is-inner-reduce-p s-node 'sum x-rank))
+                                (not (is-inner-reduce-p s-node 'sum x-rank 'f32))
                                 (not (fx= (car (gr/mlnode-input-idxs s-node)) e-idx)))
                           nil
                           (let* ((e-cnt (if (has counts e-idx) (get counts e-idx) 0))
@@ -1245,7 +1303,8 @@
                       (cols (last-i64 x-sh))
                       (rows (fx/ (prod-i64 x-sh) cols))
                       (kname (sym-idx "fused_rmsnorm_" k-idx))
-                      (ast (make-rmsnorm-ast kname has-w w-is-1d))
+                      (wide (nth 7 pat))
+                      (ast (make-rmsnorm-ast kname has-w w-is-1d wide))
                       (vr (parse-and-verify ast)))
                  (if (not (ok-p vr))
                    vr

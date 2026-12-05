@@ -16,8 +16,9 @@
   (export RtSession rtsession-p rtsession-backend rtsession-dir
           rtsession-shm-handle rtsession-shm-cap
           rt-build-daemon rt-start rt-start-device rt-stop rt-raw-rpc
+          rt-enable-fast-ipc! rt-fast-raw-rpc!
           rt-ping rt-info rt-session-arch rt-session-has-cublas rt-session-has-cublas-gemm-ex
-          rt-reset-peak rt-sync rt-epoch-push rt-epoch-pop rt-free
+          rt-reset-peak rt-sync rt-set-deterministic rt-epoch-push rt-epoch-pop rt-free
           rt-dist-init rt-dist-allreduce rt-dist-allgather rt-dist-reducescatter
           rt-dist-broadcast rt-dist-all-to-all rt-dist-all-to-all-v
           rt-dist-barrier rt-dist-destroy
@@ -627,11 +628,11 @@
   (def rt-start ((rt-bin str) (backend str)) -> (pair sym any) (!net !exec !try)
     (rt-start-args rt-bin backend nil))
 
-  ;; Sends one raw ASCII protocol line over SHM (when active) or AF_UNIX and reads one response line.
-  (def rt-raw-rpc ((sess RtSession) (line str)) -> (pair sym any) (!net !try)
+  ;; Sends one raw ASCII protocol line over SHM (when active) or AF_UNIX with an explicit timeout in ms.
+  (def- rt-raw-rpc-timeout ((sess RtSession) (line str) (timeout-ms i64)) -> (pair sym any) (!net !try)
     (let ((shm-h (rtsession-shm-handle sess)))
       (if (fx> shm-h 0)
-        (let ((rr (xa-try (lambda () (shm-ring-call shm-h line 30000)))))
+        (let ((rr (xa-try (lambda () (shm-ring-call shm-h line timeout-ms)))))
           (if (or (not (eq (at rr 0) 'ok)) (null (at rr 1)) (not (stringp (at rr 1))))
             (cons 'err (cat "rt-raw-rpc: shm call failed: "
                             (if (eq (at rr 0) 'ok) "timeout/closed" (str (at rr 1)))))
@@ -639,15 +640,31 @@
         (let* ((n (len line))
                (wire (if (and (fx> n 0) (fx= (byte line (fx- n 1)) 10)) line (cat line "\n")))
                (fd (rtsession-sock sess))
-               (wr (xa-try (lambda () (unix-write-bounded fd wire 30000)))))
+               (wr (xa-try (lambda () (unix-write-bounded fd wire timeout-ms)))))
           (if (or (not (eq (at wr 0) 'ok)) (null (at wr 1)))
             (cons 'err (cat "rt-raw-rpc: write failed: "
                             (if (eq (at wr 0) 'ok) "timeout/closed" (str (at wr 1)))))
-            (let ((rd (xa-try (lambda () (unix-read-line-bounded fd 8388608 30000)))))
+            (let ((rd (xa-try (lambda () (unix-read-line-bounded fd 16777216 timeout-ms)))))
               (if (or (not (eq (at rd 0) 'ok)) (null (at rd 1)))
                 (cons 'err (cat "rt-raw-rpc: read failed: "
                                 (if (eq (at rd 0) 'ok) "EOF/timeout" (str (at rd 1)))))
                 (cons 'ok (s/rstrip-nl (at rd 1))))))))))
+
+  ;; Sends one raw ASCII protocol line over SHM (when active) or AF_UNIX and reads one response line.
+  (def rt-raw-rpc ((sess RtSession) (line str)) -> (pair sym any) (!net !try)
+    (rt-raw-rpc-timeout sess line 60000))
+
+  ;; Compatibility helper for sessions opting into shared-memory RPC (already active via POSIX SHM ring).
+  (def rt-enable-fast-ipc! ((sess RtSession)) -> (pair sym any) (!io !net !fs !try)
+    (if (fx> (rtsession-shm-handle sess) 0)
+      (cons 'ok t)
+      (rt-ping sess)))
+
+  ;; Exchanges one V1 frame via the active SHM ring or socket transport.
+  (def rt-fast-raw-rpc! ((sess RtSession) (line str)) -> (pair sym any) (!net !try)
+    (if (or (fx= (len line) 0) (has-ctl-char-p line))
+      (cons 'err "rt-fast-raw-rpc!: expected one clean V1 line")
+      (rt-raw-rpc sess line)))
 
   ;; Sends a pre-validated V1 framed command (caller guarantees no NUL/LF/CR) and returns payload.
   (def- rt-rpc-checked ((sess RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
@@ -685,9 +702,10 @@
         r
         (parse-i64-res (cdr r) ctx))))
 
-  ;; Sends SHUTDOWN, detaches SHM if active, closes the AF_UNIX socket, and reaps the daemon via proc-wait.
+  ;; Sends SHUTDOWN with a bounded timeout (so SIGKILLed daemons reap promptly), closes SHM/socket, and waits.
   (def rt-stop ((sess RtSession)) -> (pair sym any) (!io !net !exec !try)
-    (let* ((_sd (rt-rpc sess "SHUTDOWN"))
+    (let* ((req-id (next-req-id))
+           (_sd (rt-raw-rpc-timeout sess (cat "V1 " (str req-id) " SHUTDOWN") 500))
            (shm-h (rtsession-shm-handle sess))
            (_sh (if (fx> shm-h 0) (xa-try (lambda () (shm-ring-close shm-h))) nil))
            (_cl (xa-try (lambda () (unix-close (rtsession-sock sess)))))
@@ -736,6 +754,11 @@
   (def rt-sync ((sess RtSession)) -> (pair sym any) (!io !net !try)
     (let ((r (rt-rpc sess "SYNC")))
       (if (eq (car r) 'err) r (cons 'ok t))))
+
+  ;; Opts this session into (or out of) fixed-order deterministic RecSys kernels.
+  (def rt-set-deterministic ((sess RtSession) (on bool)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess (if on "SET_DETERMINISTIC 1" "SET_DETERMINISTIC 0"))))
+      (if (eq (car r) 'err) r (cons 'ok on))))
 
   ;; Pushes a new lifetime epoch and returns the resulting epoch depth.
   (def rt-epoch-push ((sess RtSession)) -> (pair sym any) (!io !net !try)
@@ -1288,11 +1311,16 @@
            (l3 (cat "NOPS " (str nops)))
            (all-lines (cons l1 (cons l2 (cons l3 op-lines)))))
       (if (not has-semi)
-        (let ((joined (string-join all-lines ";")))
+        (let* ((joined (string-join all-lines ";"))
+               (shm-h (rtsession-shm-handle sess))
+               (max-inline (if (fx> shm-h 0)
+                             (let ((avail (fx- (rtsession-shm-cap sess) 256)))
+                               (if (fx< avail 8388608) avail 8388608))
+                             8388608)))
           (cond
             ((has-ctl-char-p joined)
              (cons 'err "rt-batch-run: invalid control character in op line"))
-            ((fx<= (len joined) 2097152)
+            ((and (fx> max-inline 0) (fx<= (len joined) max-inline))
              (parse-batch-handles (rt-rpc-checked sess (cat "BATCH_INLINE " joined))))
             (t
              (let* ((body (cat (string-join all-lines "\n") "\n"))
