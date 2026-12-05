@@ -90,7 +90,7 @@ Audit every `-PAL_ENOSYS` / Apple branch in `src/xa_air_rt*.aln` and replace wit
    - Migrates **100% of thread launches** across the runtime: `src/xa_air_rt_w2_par.aln` AND **all 7 ACR `rt_clone_thread` call sites**:
      - `src/xa_acr_reactor.aln`: lines **628** (reactor entry), **2673** (second reactor/worker), **3051** (node connect loop), **3149** (node accept loop), **3256** (`rt_acr_peer_watch_loop`).
      - `src/xa_acr_runtime.aln`: line **1278** (`rt_acr_worker_entry` scheduler workers).
-     - `src/xa_acr_dirty_io.aln`: line **1515** (`rt_acr_dio_worker_entry` dirty-I/O worker pool).
+     - `src/xa_acr_dirty_io_pool.aln`: `rt_acr_dio_spawn_worker` (dirty I/O worker creation).
 6. **macOS-Only Subprocess (`rt_pal_spawn_exec`) & JIT (`rt_pal_jit_alloc`, `rt_pal_jit_write_protect`)**:
    - **Emission-level iOS isolation**: placed strictly inside `(impl (darwin ...) (ios (ret -38)) (ios-sim (ret -38)))` — target impl pruning runs BEFORE reachability/object emission, guaranteeing `_posix_spawn`, `_posix_spawnattr_*`, `_posix_spawn_file_actions_*`, `MAP_JIT`, `_pthread_jit_write_protect_np`, and `_sys_icache_invalidate` **never appear in iOS / iOS-sim `.o` files** (enforced by `llvm-nm -u` test gate!).
    - `rt_pal_spawn_exec` configures `posix_spawnattr_t` with `POSIX_SPAWN_SETSIGDEF` (resetting `SIGPIPE` to `SIG_DFL` so spawned children do not inherit Alien's ignored `SIGPIPE`!) + `POSIX_SPAWN_CLOEXEC_DEFAULT` (preventing fd leaks), wires stdin/stdout/stderr via `posix_spawn_file_actions_adddup2`, passes explicit `argv`/`envp`, calls `_posix_spawn`, destroys attr/actions, and returns child PID or `-PAL_errno`.
@@ -105,7 +105,7 @@ Audit every `-PAL_ENOSYS` / Apple branch in `src/xa_air_rt*.aln` and replace wit
      - Non-persistent fd (`persist == 0`): `flags = EV_ADD | EV_ONESHOT (0x0011)`, `udata = fd + 1`.
      - `EVFILT_READ (-1)` for read interest, `EVFILT_WRITE (-2)` for write interest.
    - Poll loop: `_kevent(kqfd, 0, 0, ev_buf, 64, &ts)` decoding 32-byte Darwin `struct kevent` (`ident@0:u64`, `filter@8:i16`, `flags@10:u16`, `fflags@12:u32`, `data@16:i64`, `udata@24:u64`).
-   - All **7** ACR `rt_clone_thread` calls (`src/xa_acr_reactor.aln:{628,2673,3051,3149,3256}`, `src/xa_acr_runtime.aln:1278`, `src/xa_acr_dirty_io.aln:1515`) dispatch through `rt_pal_thread_spawn_tc` on Apple targets (skipping Linux manual `mmap` stack allocation so pthreads owns and reclaims the 8 MiB stack cleanly).
+   - All **7** ACR `rt_clone_thread` calls (`src/xa_acr_reactor.aln:{628,2673,3051,3149,3256}`, `src/xa_acr_runtime.aln:1278`, `src/xa_acr_dirty_io_pool.aln:1989`) dispatch through `rt_pal_thread_spawn_tc` on Apple targets (skipping Linux manual `mmap` stack allocation so pthreads owns and reclaims the 8 MiB stack cleanly).
    - Socket constants (`F_SETFL`, `O_NONBLOCK=0x0004`, `SOL_SOCKET=0xffff`, `SO_REUSEADDR=0x0004`, `SO_ERROR=0x1007`) and Darwin `sockaddr_in`/`sockaddr_un` (`sin_len`/`sun_len` byte 0, family byte 1) dispatched via `(impl (apple ...) (linux-kernel ...))`.
 
 ### 2.3 GitHub Actions Multi-Target CI Workflow (`.github/workflows/multi-target.yml`)
