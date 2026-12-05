@@ -6357,6 +6357,22 @@ pub fn xaire_call_byte_op(spec: XaaeAnyList, args: XaaeAnyList, st: XaaeState) -
         } else {
             (true, vec![xaire_wrap_arena(text, astk)])
         }
+    } else if al_eq(op, sym("find-in")) {
+        let (ok_byte, n) = xaire_deref_mem(nth(3, args), dgen, mem);
+        if ok_byte.is_none() {
+            (None, n)
+        } else if (!al_truthy(xaire_fixnum_p(n))) {
+            (None, vec![sym("trap"), "bounds", "Index out of bounds"])
+        } else {
+            let (ok, v) = xaire_deref_mem(head(args), dgen, mem);
+            if ok.is_none() {
+                (None, v)
+            } else if (!stringp(v)) {
+                (None, vec![sym("trap"), "type", "Expected string"])
+            } else {
+                xaire_byte_indexed(op, nth(3, spec), v, tail(args), dgen, astk, mem)
+            }
+        }
     } else {
         let (ok, v) = xaire_deref_mem(head(args), dgen, mem);
         if ok.is_none() {

@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 561 fns, 0 structs | 209 effectful]
-// effects: sys-exec=64, io=3
+// [Alien pure view (go) | 598 fns, 0 structs | 236 effectful]
+// effects: sys-exec=65, io=3
 package alien
 
 // Alien semantics helpers used below
@@ -1577,11 +1577,10 @@ func xacStagingDirSafeForFileP(dir string) bool {
 	}
 }
 
-// Pre-create a private mode-0600 staging file in dir using 122-bit kernel CSPRNG entropy before spawning the compiler.
-// Returns ('file . path) on success, or nil to fall back to mktemp -d staging (unlinking any partial file created on failure).
+// Write a private mode-0600 staging file with a kernel CSPRNG name, or return nil for directory staging.
 // local
 // !caps: (!fs !try)
-func xacAllocStagingFile(dir string) any {
+func xacAllocStagingFile(dir string, body string) any {
 	if ((alLen(dir) == 0) || (!alTruthy(xacStagingDirSafeForFileP(dir)))) {
 		return nil
 	} else {
@@ -1595,7 +1594,7 @@ func xacAllocStagingFile(dir string) any {
 			} else {
 				w := xaTry(
 					func() any {
-						return bytesWriteFile("", path, 384)
+						return bytesWriteFile(body, path, 384)
 					},
 				)
 				if (!(alEq(alAt(w, 0), alSym("ok")))) {
@@ -1615,7 +1614,7 @@ func xacAllocStagingFile(dir string) any {
 					if ((!(st == nil)) &&
 						(nth(3, st) == nil) &&
 						((nth(2, st) & 61440) == 32768) &&
-						(nth(0, st) == 0) &&
+						(nth(0, st) == alLen(body)) &&
 						((nth(2, st) & 511) == 384)) {
 						return alCons(alSym("file"), path)
 					} else {
@@ -1811,6 +1810,7 @@ func xacPrintHelp() int64 {
 	print("  --file <path>             Input .aln source file to compile or extract")
 	print("  --aln-manifest <path>     Manifest file listing .aln sources to compile")
 	print("  --jit-aln <path>          Run in-process W^X JIT directly via native compiler")
+	print("  --no-macro-cache          Bypass the private macro expansion cache")
 	print("  --sandbox                 Run --jit-aln in Tier 1 hardened in-process sandbox")
 	print("  --safe-jit                Run --jit-aln in Tier 2 OS-isolated seccomp-bpf sandbox (--caps none)")
 	print("  --compile-daemon          Invoke native compiler --compile-daemon")
@@ -2483,6 +2483,8 @@ func xacParseArgsLoop(args XacStrList, opts XacOpts) XacResult[any] {
 			return xacTakeStr(a, rest, opts, "manifest")
 		} else if alEqual(a, "--jit-aln") {
 			return xacTakeStr(a, rest, opts, "jit-aln")
+		} else if alEqual(a, "--no-macro-cache") {
+			return xacParseArgsLoop(rest, alPut(opts, "no-macro-cache", true))
 		} else if alEqual(a, "--reader-self-test") {
 			return xacParseArgsLoop(rest, alPut(opts, "reader-self-test", true))
 		} else if alEqual(a, "--sandbox") {
@@ -4321,21 +4323,19 @@ func xacDoJit(opts XacOpts, selfDir string, t0 int64) int64 {
 			if (!alTruthy(xacRegularFileP(jitPath))) {
 				return xacErrOpts(opts, "jit", alCat("JIT input file not found: ", jitPath), 1, t0)
 			} else {
-				return xacLetTagged(
+				return xacLetOkWith(
 					e(xacErrOpts(opts, "jit", e, 1, t0)),
-					alSym("bundled"),
-					workPath,
-					bpair,
-					xacPrepareBundledFile(opts, jitPath),
-					xacLetOkWith(
-						e(
-							func() any {
-								xacCleanupBundle(bpair)
-								return xacErrOpts(opts, "jit", e, 1, t0)
-							}(),
-						),
-						(runner(xacJitResolveRunner(opts, selfDir)))(),
+					(runner(xacJitResolveRunner(opts, selfDir)))(),
+					xacLetTagged(
+						e(xacErrOpts(opts, "jit", e, 1, t0)),
+						alSym("bundled"),
+						bundledPath,
+						bpair,
+						xacPrepareBundledFileEx(opts, jitPath, nil, selfDir, runner),
 						func() any {
+							mac := xacMacroCompileInput(opts, runner, bundledPath, bpair)
+							mpair := func() any { if alEq(alHead(mac), alSym("expanded")) { return alTail(mac) }; return nil }()
+							workPath := func() any { if alTruthy(mpair) { return alTail(mpair) }; return bundledPath }()
 							compiler := alTail(runner)
 							runFn := alGet(opts, "run")
 							base0 := append(
@@ -4357,6 +4357,7 @@ func xacDoJit(opts XacOpts, selfDir string, t0 int64) int64 {
 							out := nth(1, ex)
 							err := nth(2, ex)
 							nrc := xacNormRc(rc)
+							xacCleanupMac(mpair)
 							xacCleanupBundle(bpair)
 							if alTruthy(alGet(opts, "json")) {
 								if (rc == 0) {
@@ -5380,7 +5381,7 @@ func xacAllocBuildStage(opts XacOpts, destination any, xaoDestination any) XacRe
 		(alGet(opts, "xao-cache") == nil) &&
 		(!alTruthy(xacFastEligibleP(opts)))) {
 		stageDir := xacDirname(destination)
-		sf := xacAllocStagingFile(stageDir)
+		sf := xacAllocStagingFile(stageDir, "")
 		if (pairp(sf) && alEq(alHead(sf), alSym("file"))) {
 			return alCons(true, []any{nil, alTail(sf)})
 		} else {
@@ -5602,7 +5603,7 @@ func xacDoLean(opts XacOpts, selfDir string, t0 int64) int64 {
 			alSym("bundled"),
 			workPath0,
 			bpair,
-			xacPrepareBundledFile(opts, fileP),
+			xacPrepareBundledFile(opts, fileP, selfDir),
 			xacLetTagged(
 				e(
 					func() any {
@@ -5613,7 +5614,7 @@ func xacDoLean(opts XacOpts, selfDir string, t0 int64) int64 {
 				alSym("expanded"),
 				workPath,
 				mpair,
-				xacMaybeExpandMacros(opts, selfDir, workPath0),
+				xacMaybeExpandMacros(opts, selfDir, workPath0, bpair),
 				func() any {
 					if alTruthy(alGet(opts, "opt")) {
 						return xacLetOkWith(
@@ -5719,7 +5720,7 @@ func xacDoRender(opts XacOpts, selfDir string, t0 int64) int64 {
 			alSym("bundled"),
 			workPath0,
 			bpair,
-			xacPrepareBundledFile(opts, fileP),
+			xacPrepareBundledFile(opts, fileP, selfDir),
 			xacLetTagged(
 				e(
 					func() any {
@@ -5730,7 +5731,7 @@ func xacDoRender(opts XacOpts, selfDir string, t0 int64) int64 {
 				alSym("expanded"),
 				workPath,
 				mpair,
-				xacMaybeExpandMacros(opts, selfDir, workPath0),
+				xacMaybeExpandMacros(opts, selfDir, workPath0, bpair),
 				func() any {
 					if alTruthy(alGet(opts, "opt")) {
 						return xacLetOkWith(
@@ -6037,9 +6038,9 @@ func xacDoCompileFileEx(opts XacOpts, fileP string, compiler string, selfDir str
 			alSym("bundled"),
 			workPath,
 			bpair,
-			xacPrepareBundledFileEx(effOpts, fileP, libOk),
+			xacPrepareBundledFileEx(effOpts, fileP, libOk, selfDir, alCons(nil, compiler)),
 			func() any {
-				optsW := alPut(effOpts, "file", workPath)
+				optsW := alPut(alPut(effOpts, "orig-file", xacOrigLabel(effOpts, "file")), "file", workPath)
 				if alTruthy(alGet(optsW, "opt")) {
 					return xacLetTagged(
 						e(
@@ -6051,7 +6052,7 @@ func xacDoCompileFileEx(opts XacOpts, fileP string, compiler string, selfDir str
 						alSym("expanded"),
 						macPath,
 						mpair,
-						xacMaybeExpandMacros(optsW, selfDir, workPath),
+						xacMacroSourceInput(optsW, alCons(nil, compiler), workPath, bpair, true),
 						xacLetOkWith(
 							e(
 								func() any {
@@ -6071,7 +6072,11 @@ func xacDoCompileFileEx(opts XacOpts, fileP string, compiler string, selfDir str
 						),
 					)
 				} else {
-					rc := xacDoCompileWith(optsW, compiler, selfDir, t0)
+					mac := xacMacroCompileInput(optsW, alCons(nil, compiler), workPath, bpair)
+					mpair := func() any { if alEq(alHead(mac), alSym("expanded")) { return alTail(mac) }; return nil }()
+					runOpts := func() any { if alTruthy(mpair) { return alPut(optsW, "file", alTail(mpair)) }; return optsW }()
+					rc := xacDoCompileWith(runOpts, compiler, selfDir, t0)
+					xacCleanupMac(mpair)
 					xacCleanupBundle(bpair)
 					return rc
 				}
@@ -7195,58 +7200,663 @@ func xacMayHaveDefmacroP(s any) bool {
 	}
 }
 
-// Remove the temporary directory created for macro-expanded source.
-// !caps: !exec
-func xacCleanupMac(mpair any) any {
-	if (mpair == nil) {
-		return nil
+// Check the CLI and environment bypasses before looking at the cache filesystem.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacMacroCacheEnabledP(opts XacOpts) bool {
+	return ((!(alTruthy(alGet(opts, "no-macro-cache")))) &&
+		(!(alEqual(xacGetenv("ALIEN_NO_MACRO_CACHE"), "1"))) &&
+		(!(alEqual(xacGetenv("ALIEN_NO_DERIVED_CACHE"), "1"))) &&
+		(!(alEqual(xacGetenv("ALIEN_SCRIPT_NO_CACHE"), "1"))))
+}
+
+// Treat an empty override as unset so cache directory precedence is unambiguous.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacMacroCacheEnv(name string) any {
+	value := xacGetenv(name)
+	if (alTruthy(value) && (alLen(value) > 0)) {
+		return value
 	} else {
-		return xacRmTempDir(alHead(mpair))
+		return nil
 	}
 }
 
-// If src-path contains (defmacro ...), expand macros via alien-compiler into a
-// private 0700 temp file. Returns:
-//   ('direct . src-path) | ('expanded . (tmpdir . expanded-path)) | ('err . msg)
+// Select an absolute cache path and whether its managed immediate parent may be created.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacMacroCacheRoot() any {
+	direct := xacMacroCacheEnv("ALIEN_MACRO_CACHE")
+	if alTruthy(direct) {
+		if alTruthy(xacAbsPathP(direct)) {
+			return alCons(direct, nil)
+		} else {
+			return nil
+		}
+	} else {
+		derived := xacMacroCacheEnv("ALIEN_DERIVED_CACHE")
+		if alTruthy(derived) {
+			if alTruthy(xacAbsPathP(derived)) {
+				return alCons(xacPathJoin(derived, "macros"), true)
+			} else {
+				return nil
+			}
+		} else {
+			xdg := xacMacroCacheEnv("XDG_CACHE_HOME")
+			if alTruthy(xacAbsPathP(xdg)) {
+				return alCons(xacPathJoin(xdg, "alien-macros"), nil)
+			} else {
+				home := xacMacroCacheEnv("HOME")
+				if alTruthy(xacAbsPathP(home)) {
+					return alCons(xacPathJoin(home, ".cache/alien-macros"), true)
+				} else {
+					return nil
+				}
+			}
+		}
+	}
+}
+
+// Linux only exposes mode through sys-lstat. Without DAC bypass, successful search of
+// a mode-0700 directory proves ownership (POSIX ACL masks also exclude group/named users).
+// local
+// !caps: (!fs-ro !try)
+func xacMacroCacheDacP() bool {
+	r := xaTry(
+		func() any {
+			return readFile("/proc/self/status")
+		},
+	)
+	if alEq(alAt(r, 0), alSym("ok")) {
+		s := alAt(r, 1)
+		i := stringFind(s, "\nCapEff:\t", 0)
+		end := func() any { if (i < 0) { return -1 }; return bytesFindByte(s, alWrap((i + 9)), 10) }()
+		return alAnd(
+			(end == alWrap((i + 25))),
+			func() any {
+				return alAnd(
+					(i >= 0),
+					func() any {
+						return func() any {
+							c := alAt(s, alWrap((end - 1)))
+							return ((c == 48) || (c == 49) || (c == 56) || (c == 57))
+						}()
+					},
+				)
+			},
+		)
+	} else {
+		panic("non-exhaustive")
+	}
+}
+
+// Verify every directory component, returning the first missing path if safe to create.
+// A standard sticky temp directory must be followed by a private, searchable directory.
+// local
+// !caps: (!fs-ro !try)
+func xacMacroDirState(parent string, segs XacStrList, sticky bool) any {
+	dir := xacPathJoin(parent, alHead(segs))
+	st := xacTryLstat(dir)
+	if (st == nil) {
+		return dir
+	} else {
+		mode := nth(2, st)
+		if (!(alTruthy(nth(3, st)))) {
+			return alSym("unsafe")
+		} else if ((alTruthy(sticky) || (alTail(segs) == nil)) &&
+			(!(((mode & 4095) == 448) && alTruthy(xacTryLstat(alCat(dir, "/.")))))) {
+			return alSym("unsafe")
+		} else if (alTail(segs) == nil) {
+			return alSym("ready")
+		} else if ((mode & 18) == 0) {
+			return xacMacroDirState(dir, alTail(segs), nil)
+		} else if ((alEqual(dir, "/tmp") || alEqual(dir, "/var/tmp") || alEqual(dir, "/dev/shm")) &&
+			(!((mode & 512) == 0)) &&
+			alTruthy(xacProtectedSymlinksP())) {
+			return xacMacroDirState(dir, alTail(segs), true)
+		} else {
+			return alSym("unsafe")
+		}
+	}
+}
+
+// Create one component at a time; never chmod or mark an existing user directory.
+// local
+// !caps: !exec
+func xacMacroCreateDir(dir string, leaf bool) any {
+	return sysExec(
+		[]any{
+			"/bin/sh",
+			"-c",
+			"PATH=/usr/bin:/bin:/usr/local/bin; unset -f mkdir chmod printf 2>/dev/null; umask 077; if mkdir -- \"$1\"; then chmod 00700 -- \"$1\" || exit; if [ \"$2\" = yes ]; then printf '%s\\n' 'Alien macro cache' > \"$1/.alien-cache-marker\"; fi; fi",
+			"_",
+			dir,
+			func() any { if alTruthy(leaf) { return "yes" }; return "no" }(),
+		},
+		"",
+	)
+}
+
+// Only create the leaf and, for a managed path, its immediate parent. Recheck after each creation.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacMacroEnsureDir(dir string, segs XacStrList, makeParent bool) any {
+	state := xacMacroDirState("/", segs, nil)
+	if alEq(state, alSym("ready")) {
+		return dir
+	} else if alEqual(state, dir) {
+		xaTry(
+			func() any {
+				return xacMacroCreateDir(dir, true)
+			},
+		)
+		if alEq(xacMacroDirState("/", segs, nil), alSym("ready")) {
+			return dir
+		} else {
+			return nil
+		}
+	} else if (alTruthy(makeParent) && alEqual(state, xacPathParent(dir))) {
+		xaTry(
+			func() any {
+				return xacMacroCreateDir(state, nil)
+			},
+		)
+		return xacMacroEnsureDir(dir, segs, nil)
+	} else {
+		return nil
+	}
+}
+
+// Return a private, searchable cache directory or nil. Unsafe and unsupported hosts miss silently.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacMacroCacheDir(opts XacOpts) any {
+	if (!alTruthy(xacMacroCacheEnabledP(opts))) {
+		return nil
+	} else {
+		root := xacMacroCacheRoot()
+		abs := func() any { if alTruthy(root) { return alHead(root) }; return nil }()
+		segs := func() any { if alTruthy(abs) { return xacSplitPathSegs(abs) }; return nil }()
+		if (alTruthy(segs) &&
+			(!alTruthy(xacHasBadPathCtrlP(abs))) &&
+			(!alTruthy(xacHasDotSegP(segs))) &&
+			alTruthy(xacMacroCacheDacP())) {
+			return xacMacroEnsureDir(alCat("/", stringJoin(segs, "/")), segs, alTail(root))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Encode a raw SHA-256 digest as 64 lowercase hexadecimal bytes for filenames and sidecars.
+// local
+func xacMacroHexLoop(raw string, i int64, acc XacStrList) string {
+	if (i == 32) {
+		return bytesConcat(reverse(acc))
+	} else {
+		b := alAt(raw, i)
+		return xacMacroHexLoop(
+			raw,
+			alWrap((i + 1)),
+			alCons(xacHexNibble((b & 15)), alCons(xacHexNibble(alShr(b, 4)), acc)),
+		)
+	}
+}
+
+// Format the SHA-256 of source bytes without delegating to a subprocess.
+// local
+func xacMacroDigest(src string) string {
+	return xacMacroHexLoop(sha256(src), 0, nil)
+}
+
+// Read a bounded span without copying the entire compiler (Alien's mmap-file is a copied snapshot).
+// local
+// !caps: !exec
+func xacMacroCompilerSpan(path string, offset int64) any {
+	r := sysExec(
+		[]any{
+			"dd",
+			alCat("if=", path),
+			"bs=4096",
+			"iflag=skip_bytes,fullblock",
+			alCat("skip=", alStr(offset)),
+			"count=1",
+			"status=none",
+		},
+		"",
+	)
+	if ((alHead(r) == 0) && (alLen(nth(1, r)) == 4096)) {
+		return nth(1, r)
+	} else {
+		return nil
+	}
+}
+
+// Hash small compilers and wrappers in full; sample only three 4 KiB spans of larger binaries.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacMacroCompilerDigest(path string, size int64) any {
+	r := xaTry(
+		func() any {
+			if (size <= 65536) {
+				body := readFile(path)
+				if (alLen(body) == size) {
+					return xacMacroDigest(body)
+				} else {
+					return nil
+				}
+			} else {
+				head := xacMacroCompilerSpan(path, 0)
+				mid := func() any { if alTruthy(head) { return xacMacroCompilerSpan(path, alWrap((alShr(size, 1) - 2048))) }; return nil }()
+				tail := func() any { if alTruthy(mid) { return xacMacroCompilerSpan(path, alWrap((size - 4096))) }; return nil }()
+				if alTruthy(tail) {
+					return xacMacroDigest(bytesConcat([]any{head, mid, tail}))
+				} else {
+					return nil
+				}
+			}
+		},
+	)
+	if alEq(alAt(r, 0), alSym("ok")) {
+		return alAt(r, 1)
+	} else {
+		return nil
+	}
+}
+
+// Bind both tiers to the resolved compiler's stat tuple and content fingerprint. Failed probes bypass caching.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacMacroContext(opts XacOpts, compiler string) any {
+	dir := xacMacroCacheDir(opts)
+	path := func() any { if alTruthy(dir) { return xacRealpath(compiler) }; return nil }()
+	st := func() any { if alTruthy(path) { return xacTryStat(path) }; return nil }()
+	digest := func() any { if alTruthy(xacStatRegularP(st)) { return xacMacroCompilerDigest(path, alHead(st)) }; return nil }()
+	if (alTruthy(digest) && alEqual(st, xacTryStat(path))) {
+		return alCons(dir, formatSexp([]any{path, st, digest}))
+	} else {
+		return nil
+	}
+}
+
+// Invalidate old module decisions without evicting compatible whole-program expansions.
+// local
+func xacMacroKey(ctx any, kind string, src string) string {
+	return xacMacroDigest(alCat(func() any { if alEqual(kind, "prog") { return "alien-macro-cache-v2\n" }; return "alien-macro-cache-v3\n" }(), kind, "\n", alTail(ctx), "\n", src))
+}
+
+// Give an entry's payload and sidecar the same basename.
+// local
+func xacMacroEntry(ctx any, kind string, key string) string {
+	return xacPathJoin(alHead(ctx), alCat(kind, "_", key))
+}
+
+// Verify a private regular payload and its exact digest; return bytes, never an unchecked path.
+// local
+// !caps: (!fs-ro !try)
+func xacMacroRead(entry string) any {
+	src := alCat(entry, ".aln")
+	sum := alCat(entry, ".sha256")
+	ss := xacTryLstat(sum)
+	ps := func() any { if (alTruthy(ss) && (nth(2, ss) == 33152) && (alHead(ss) == 64)) { return xacTryLstat(src) }; return nil }()
+	if (alTruthy(ps) && (nth(2, ps) == 33152) && (alHead(ps) <= 33554432)) {
+		r := xaTry(
+			func() any {
+				body := readFile(src)
+				if alEqual(readFile(sum), xacMacroDigest(body)) {
+					return body
+				} else {
+					return nil
+				}
+			},
+		)
+		if alEq(alAt(r, 0), alSym("ok")) {
+			return alAt(r, 1)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Identify only entries in this cache's namespace for best-effort bounded pruning.
+// local
+func xacMacroPruneStems(names XacStrList, acc XacStrList) XacStrList {
+	if (names == nil) {
+		return acc
+	} else {
+		name := alHead(names)
+		n := alLen(name)
+		suffix := func() any {
+			if alTruthy(xacStrEndsWithP(name, ".aln")) {
+				return 4
+			} else if alTruthy(xacStrEndsWithP(name, ".sha256")) {
+				return 7
+			} else {
+				return 0
+			}
+		}()
+		stem := alSub(name, 0, alWrap((n - suffix)))
+		valid := alAnd(
+			(suffix > 0),
+			func() any {
+				return alAnd(
+					alOr(
+						alAnd((alLen(stem) == 68), func() any { return xacStartsWithP(stem, "mod_") }),
+						func() any {
+							return alAnd(
+								(alLen(stem) == 69),
+								func() any {
+									return alOr(xacStartsWithP(stem, "skip_"), func() any { return xacStartsWithP(stem, "prog_") })
+								},
+							)
+						},
+					),
+					func() any {
+						return xacUuidCharsP(stem, alWrap((alLen(stem) - 64)), alLen(stem))
+					},
+				)
+			},
+		)
+		return xacMacroPruneStems(
+			alTail(names),
+			func() any { if alTruthy(valid) { return alCons(stem, acc) }; return acc }(),
+		)
+	}
+}
+
+// Remove cache pairs when the number of artifact files exceeds twice the entry budget.
+// local
+// !caps: !fs
+func xacMacroPruneLoop(dir string, stems XacStrList, keep string, excess int64) any {
+	if ((stems == nil) || (excess <= 0)) {
+		return nil
+	} else {
+		entry := xacPathJoin(dir, alHead(stems))
+		removed := func() any { if alEqual(entry, keep) { return 0 }; return alWrap((func() any { if alTruthy(sysUnlink(alCat(entry, ".aln"))) { return 1 }; return 0 }() + func() any { if alTruthy(sysUnlink(alCat(entry, ".sha256"))) { return 1 }; return 0 }())) }()
+		return xacMacroPruneLoop(dir, alTail(stems), keep, alWrap((excess - removed)))
+	}
+}
+
+// Reap only regular staging files in our namespace that predate this publication by at least a day.
+// local
+// !caps: (!fs !try)
+func xacMacroPruneTemps(dir string, names XacStrList, cutoff int64) any {
+	if (names == nil) {
+		return nil
+	} else {
+		name := alHead(names)
+		n := alLen(name)
+		end := func() any {
+			if alTruthy(xacStrEndsWithP(name, ".aln")) {
+				return alWrap((n - 4))
+			} else if alTruthy(xacStrEndsWithP(name, ".sha256")) {
+				return alWrap((n - 7))
+			} else {
+				return 0
+			}
+		}()
+		if ((end >= 41) &&
+			(end <= 69) &&
+			alTruthy(xacStartsWithP(name, ".tmp.")) &&
+			alTruthy(xacUuidCharsP(name, 5, end))) {
+			path := xacPathJoin(dir, name)
+			st := xacTryLstat(path)
+			if (alTruthy(xacStatRegularP(st)) && (nth(1, st) < cutoff)) {
+				sysUnlink(path)
+			}
+		}
+		return xacMacroPruneTemps(dir, alTail(names), cutoff)
+	}
+}
+
+// Publish checked pairs atomically. A corrupt pair is replaced, not unlinked by racing readers.
+// local
+// !caps: (!fs !try)
+func xacMacroPublish(ctx any, entry string, body string) any {
+	id := func() any { if (alLen(body) <= 33554432) { return xacReadProcUuid() }; return nil }()
+	if alTruthy(id) {
+		dir := alHead(ctx)
+		tmp := xacPathJoin(dir, alCat(".tmp.", id))
+		s := alCat(tmp, ".sha256")
+		p := alCat(tmp, ".aln")
+		_ = xaTry(
+			func() any {
+				if (alTruthy(bytesWriteFile(xacMacroDigest(body), s, 384)) &&
+					alTruthy(bytesWriteFile(body, p, 384)) &&
+					alTruthy(sysRename(s, alCat(entry, ".sha256"))) &&
+					alTruthy(sysRename(p, alCat(entry, ".aln")))) {
+					names := sysReaddir(dir)
+					published := xacTryLstat(alCat(entry, ".aln"))
+					stems := xacMacroPruneStems(names, nil)
+					n := alLen(stems)
+					if alTruthy(published) {
+						xacMacroPruneTemps(dir, names, (nth(1, published) - 86400))
+					}
+					if (n > 1024) {
+						return xacMacroPruneLoop(dir, stems, entry, alWrap((n - 1024)))
+					} else {
+						return nil
+					}
+				} else {
+					return nil
+				}
+			},
+		)
+		sysUnlink(s)
+		sysUnlink(p)
+		return nil
+	} else {
+		return nil
+	}
+}
+
+// Delete only private staging files or directories. Cache entries are never passed to cleanup.
+// local
 // !caps: (!fs !exec !try)
-func xacMaybeExpandMacros(opts XacOpts, selfDir string, srcPath string) XacTagged[any] {
-	src := readFile(srcPath)
-	if (xacMayHaveDefmacroP(src) == nil) {
+func xacCleanupSourceStage(pair any) any {
+	if alTruthy(pair) {
+		tok := alHead(pair)
+		if alEq(tok, alSym("file")) {
+			_ = xaTry(
+				func() any {
+					return sysUnlink(alTail(pair))
+				},
+			)
+			return nil
+		} else {
+			return xacRmTempDir(tok)
+		}
+	} else {
+		return nil
+	}
+}
+
+// Snapshot source in private staging so a later cache replacement or prune cannot change compiler input.
+// local
+// !caps: (!fs !exec !try)
+func xacStageSource(src string) XacResult[any] {
+	sf := xacAllocStagingFile(xacTmpBase(), src)
+	if alTruthy(sf) {
+		return alCons(true, sf)
+	} else {
+		return xacLetOkWith(
+			e(alCons(nil, e)),
+			dir(xacMktempDir("xa_cli_src"))(),
+			func() any {
+				path := xacPathJoin(dir, "source.aln")
+				r := xaTry(
+					func() any {
+						return bytesWriteFile(src, path, 384)
+					},
+				)
+				if alEq(alAt(r, 0), alSym("ok")) {
+					return alCons(true, alCons(dir, path))
+				} else {
+					xacRmTempDir(dir)
+					return alCons(nil, "cannot write temporary source")
+				}
+			}(),
+		)
+	}
+}
+
+// Run the native pure macro expander, preserving the subprocess's status and diagnostics.
+// local
+// !caps: !exec
+func xacMacroRun(runner any, entry string, path string) any {
+	return sysExec(
+		append(alHead(runner), []any{alTail(runner), "--call", entry, "--aln-file-arg", path, "--raw"}),
+		"",
+	)
+}
+
+// Expand the exact bytes used as the cache key, not an input path that may have changed.
+// local
+// !caps: (!fs !exec !try)
+func xacMacroRunSnapshot(runner any, entry string, src string) any {
+	st := xacStageSource(src)
+	if alTruthy(alHead(st)) {
+		pair := alTail(st)
+		r := xaTry(
+			func() any {
+				return xacMacroRun(runner, entry, alTail(pair))
+			},
+		)
+		xacCleanupSourceStage(pair)
+		if alEq(alAt(r, 0), alSym("ok")) {
+			return alAt(r, 1)
+		} else {
+			return []any{1, "", formatSexp(alAt(r, 1))}
+		}
+	} else {
+		return []any{1, "", alTail(st)}
+	}
+}
+
+// Return the cached whole-program expansion or expand/publish an exact snapshot on a miss.
+// local
+// !caps: (!fs !exec !try)
+func xacMacroProgram(runner any, ctx any, path string, src string) any {
+	if (ctx == nil) {
+		return xacMacroRun(runner, "xa-expand-program-source", path)
+	} else {
+		entry := xacMacroEntry(ctx, "prog", xacMacroKey(ctx, "prog", src))
+		hit := xacMacroRead(entry)
+		if stringp(hit) {
+			return []any{0, hit, ""}
+		} else {
+			r := xacMacroRunSnapshot(runner, "xa-expand-program-source", src)
+			if (nth(0, r) == 0) {
+				xacMacroPublish(ctx, entry, nth(1, r))
+			}
+			return r
+		}
+	}
+}
+
+// Release the staging snapshot of an expansion. It never points at a cache entry.
+// !caps: (!fs !exec !try)
+func xacCleanupMac(mpair any) any {
+	return xacCleanupSourceStage(mpair)
+}
+
+// For compile/JIT, only split out expansion when caching is available. Tooling must expand even without it.
+// local
+// !caps: (!fs !exec !try)
+func xacExpandMacroInput(opts XacOpts, runner any, srcPath string, src string, bundle any, required bool) XacTagged[any] {
+	ctx := func() any { if alTruthy(bundle) { return alAt(alHead(bundle), 1) }; return xacMacroContext(opts, alTail(runner)) }()
+	if (alTruthy(ctx) || alTruthy(required)) {
+		r := xacMacroProgram(runner, ctx, srcPath, src)
+		if (nth(0, r) == 0) {
+			return xacLetOkWith(
+				e(func() any { if alTruthy(required) { return alCons(alSym("err"), e) }; return alCons(alSym("direct"), srcPath) }()),
+				(stage(xacStageSource(nth(1, r))))(),
+				alCons(alSym("expanded"), stage),
+			)
+		} else if alTruthy(required) {
+			return alCons(alSym("err"), xacPickErrMsg(nth(1, r), nth(2, r), "macro expansion failed"))
+		} else {
+			return alCons(alSym("direct"), srcPath)
+		}
+	} else {
+		return alCons(alSym("direct"), srcPath)
+	}
+}
+
+// Reuse the validated compiler when the bundler already resolved it for Tier 1.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacBundleCompiler(opts XacOpts, selfDir string, bundle any) XacResult[string] {
+	runner := func() any { if alTruthy(bundle) { return alAt(alHead(bundle), 2) }; return nil }()
+	if alTruthy(runner) {
+		return alCons(true, alTail(runner))
+	} else {
+		return xacResolveCompiler(opts, selfDir)
+	}
+}
+
+// Expand likely macro sources for tooling; return tagged read failures for the caller's bundle cleanup.
+// !caps: (!fs !exec !try)
+func xacMaybeExpandMacros(opts XacOpts, selfDir string, srcPath string, bundle any) XacTagged[any] {
+	r := xaTry(
+		func() any {
+			return readFile(srcPath)
+		},
+	)
+	if (!(alEq(alAt(r, 0), alSym("ok")))) {
+		return alCons(alSym("err"), formatSexp(alAt(r, 1)))
+	} else if (!(alTruthy(xacMayHaveDefmacroP(alAt(r, 1))))) {
 		return alCons(alSym("direct"), srcPath)
 	} else {
 		return xacLetOkWith(
 			e(alCons(alSym("err"), e)),
-			(compiler(xacResolveCompiler(opts, selfDir)))(),
-			xacLetOkWith(
-				e(alCons(alSym("err"), e)),
-				dir(xacMktempDir("xa_mac"))(),
-				func() any {
-					dest := xacPathJoin(dir, "expanded.aln")
-					ex := sysExec(
-						[]any{
-							compiler,
-							"--call",
-							"xa-expand-program-source",
-							"--aln-file-arg",
-							srcPath,
-							"--raw",
-							"--out",
-							dest,
-						},
-						"",
-					)
-					rc := nth(0, ex)
-					out := nth(1, ex)
-					err := nth(2, ex)
-					if (!(rc == 0)) {
-						xacRmTempDir(dir)
-						return alCons(alSym("err"), xacPickErrMsg(out, err, "macro expansion failed"))
-					} else {
-						return alCons(alSym("expanded"), alCons(dir, dest))
-					}
-				}(),
-			),
+			(compiler(xacBundleCompiler(opts, selfDir, bundle)))(),
+			xacExpandMacroInput(opts, alCons(nil, compiler), srcPath, alAt(r, 1), bundle, true),
 		)
+	}
+}
+
+// Skip expansion when the source has no macro token. Report required reads as tagged errors so callers can clean up.
+// local
+// !caps: (!fs !exec !try)
+func xacMacroSourceInput(opts XacOpts, runner any, srcPath string, bundle any, required bool) XacTagged[any] {
+	r := xaTry(
+		func() any {
+			return readFile(srcPath)
+		},
+	)
+	if (!(alEq(alAt(r, 0), alSym("ok")))) {
+		if alTruthy(required) {
+			return alCons(alSym("err"), formatSexp(alAt(r, 1)))
+		} else {
+			return alCons(alSym("direct"), srcPath)
+		}
+	} else if alTruthy(xacMayHaveDefmacroP(alAt(r, 1))) {
+		return xacExpandMacroInput(opts, runner, srcPath, alAt(r, 1), bundle, required)
+	} else {
+		return alCons(alSym("direct"), srcPath)
+	}
+}
+
+// Opportunistically expand for compile/JIT, falling back to the original compiler path after a failed cache probe.
+// local
+// !caps: (!fs !exec !try)
+func xacMacroCompileInput(opts XacOpts, runner any, srcPath string, bundle any) XacTagged[any] {
+	if alTruthy(xacMacroCacheEnabledP(opts)) {
+		r := xaTry(
+			func() any {
+				return xacMacroSourceInput(opts, runner, srcPath, bundle, nil)
+			},
+		)
+		if alEq(alAt(r, 0), alSym("ok")) {
+			return alAt(r, 1)
+		} else {
+			return alCons(alSym("direct"), srcPath)
+		}
+	} else {
+		return alCons(alSym("direct"), srcPath)
 	}
 }
 
@@ -7273,6 +7883,7 @@ func xacExpandMacrosAllowedKeyP(k string) bool {
 		alEqual(k, "lean-out") ||
 		alEqual(k, "compiler") ||
 		alEqual(k, "lib-dir") ||
+		alEqual(k, "no-macro-cache") ||
 		alEqual(k, "json") ||
 		alEqual(k, "assemble"))
 }
@@ -7333,7 +7944,7 @@ func xacDoExpandMacros(opts XacOpts, selfDir string, t0 int64) int64 {
 			alSym("bundled"),
 			workPath,
 			bpair,
-			xacPrepareBundledFile(opts, fileP),
+			xacPrepareBundledFile(opts, fileP, selfDir),
 			xacLetOkWith(
 				e(
 					func() any {
@@ -7341,7 +7952,7 @@ func xacDoExpandMacros(opts XacOpts, selfDir string, t0 int64) int64 {
 						return xacErrOpts(opts, "expand-macros", e, 1, t0)
 					}(),
 				),
-				(compiler(xacResolveCompiler(opts, selfDir)))(),
+				(compiler(xacBundleCompiler(opts, selfDir, bpair)))(),
 				func() any {
 					outP := alGet(opts, "lean-out")
 					oerr := xacValidateExpandOut(opts, outP, compiler)
@@ -7349,10 +7960,14 @@ func xacDoExpandMacros(opts XacOpts, selfDir string, t0 int64) int64 {
 						xacCleanupBundle(bpair)
 						return xacErrOpts(opts, "expand-macros", oerr, 1, t0)
 					} else {
-						ex := sysExec(
-							[]any{compiler, "--call", "xa-expand-program-source", "--aln-file-arg", workPath, "--raw"},
-							"",
+						probe := xaTry(
+							func() any {
+								src := readFile(workPath)
+								ctx := func() any { if alTruthy(bpair) { return alAt(alHead(bpair), 1) }; return func() any { if alTruthy(xacMayHaveDefmacroP(src)) { return xacMacroContext(opts, compiler) }; return nil }() }()
+								return xacMacroProgram(alCons(nil, compiler), ctx, workPath, src)
+							},
 						)
+						ex := func() any { if alEq(alAt(probe, 0), alSym("ok")) { return alAt(probe, 1) }; return []any{1, "", formatSexp(alAt(probe, 1))} }()
 						rc := nth(0, ex)
 						out := nth(1, ex)
 						err := nth(2, ex)
@@ -7420,6 +8035,7 @@ func xacEmitAirAllowedKeyP(k string) bool {
 		alEqual(k, "lean-out") ||
 		alEqual(k, "emit-air") ||
 		alEqual(k, "emit-air-l") ||
+		alEqual(k, "no-macro-cache") ||
 		alEqual(k, "file") ||
 		alEqual(k, "orig-file") ||
 		alEqual(k, "compiler") ||
@@ -7482,7 +8098,7 @@ func xacDoEmitAir(opts XacOpts, selfDir string, t0 int64) int64 {
 			alSym("bundled"),
 			workPath,
 			bpair,
-			xacPrepareBundledFile(opts, fileP),
+			xacPrepareBundledFile(opts, fileP, selfDir),
 			xacLetOkWith(
 				e(
 					func() any {
@@ -7490,7 +8106,7 @@ func xacDoEmitAir(opts XacOpts, selfDir string, t0 int64) int64 {
 						return xacErrOpts(opts, stage, e, 1, t0)
 					}(),
 				),
-				(compiler(xacResolveCompiler(opts, selfDir)))(),
+				(compiler(xacBundleCompiler(opts, selfDir, bpair)))(),
 				func() any {
 					outP := alGet(opts, "lean-out")
 					oerr := xacValidateExpandOut(opts, outP, compiler)
@@ -8217,13 +8833,23 @@ func xacScanFileImports(path string, txt string) XacResult[any] {
 	return xacLetOkWith(
 		e(alCons(nil, alCat("parse error in ", path, ": ", e))),
 		forms(xacParseLisp(txt))(),
-		xacScanAstModsImports(forms),
+		xacLetOk(
+			info(xacScanAstModsImports(forms))(),
+			alCons(true, []any{
+				alAt(info, 0),
+				alAt(info, 1),
+				(pairp(forms) &&
+					(alTail(forms) == nil) &&
+					pairp(alHead(forms)) &&
+					alEq(alHead(alHead(forms)), alSym("module"))),
+			}),
+		),
 	)
 }
 
-// Iteratively resolve transitive external (import ...) dependencies in topological order with cycle/depth/count guards.
+// Resolve dependencies in topological order, retaining each file's name, imports and single-module flag for Tier 1.
 // !caps: (!fs-ro !exec !try)
-func xacResolveDfsLoop(stack []any, visiting XacStrSet, active XacStrList, visited XacStrSet, cnt int64, orderedRev []XacStrPair, entryDir string, libDir any) XacResult[any] {
+func xacResolveDfsLoop(stack []any, visiting XacStrSet, active XacStrList, visited XacStrSet, cnt int64, orderedRev []any, entryDir string, libDir any) XacResult[any] {
 	if (stack == nil) {
 		return alCons(true, reverse(orderedRev))
 	} else {
@@ -8232,15 +8858,13 @@ func xacResolveDfsLoop(stack []any, visiting XacStrSet, active XacStrList, visit
 		tag := alHead(fr)
 		mname := nth(1, fr)
 		if alEq(tag, alSym("finish")) {
-			mpath := nth(2, fr)
-			mtxt := nth(3, fr)
 			return xacResolveDfsLoop(
 				rem,
 				alDel(visiting, mname),
 				alTail(active),
 				alPut(visited, mname, true),
 				cnt,
-				alCons(alCons(mpath, mtxt), orderedRev),
+				alCons(nth(2, fr), orderedRev),
 				entryDir,
 				libDir,
 			)
@@ -8271,7 +8895,8 @@ func xacResolveDfsLoop(stack []any, visiting XacStrSet, active XacStrList, visit
 									return alCons(nil, alCat("Module error: circular import detected: ", mname, " -> ", mname))
 								} else {
 									extImps := xacFilterExtImportsLoop(imps, inlines, nil)
-									st1 := alCons([]any{alSym("finish"), mname, mpath, mtxt}, rem)
+									part := []any{alCons(mpath, mtxt), mname, extImps, alAt(info, 2)}
+									st1 := alCons([]any{alSym("finish"), mname, part}, rem)
 									st2 := xacPushVisitFrames(reverse(extImps), alWrap((depth + 1)), st1)
 									return xacResolveDfsLoop(
 										st2,
@@ -8323,10 +8948,20 @@ func xacModuleOutputAliasP(output any, modules []XacStrPair) bool {
 	}
 }
 
-// Resolve transitive external imports for an entry file, skipping --lib-dir re-validation when lib-ok is true.
+// Project resolved records back to source pairs for bundling and output-alias checks.
+// local
+func xacDepSourcePairs(parts []any, acc []XacStrPair) []XacStrPair {
+	if (parts == nil) {
+		return reverse(acc)
+	} else {
+		return xacDepSourcePairs(alTail(parts), alCons(alAt(alHead(parts), 0), acc))
+	}
+}
+
+// Resolve transitive imports and retain their metadata for macro expansion, with the entry record last.
 // local
 // !caps: (!fs-ro !exec !try)
-func xacResolveEntryDepsEx(opts XacOpts, entryPath string, libOk bool) XacTagged[any] {
+func xacResolveEntryDepsInfo(opts XacOpts, entryPath string, libOk bool) XacTagged[any] {
 	libErr := func() any { if alTruthy(libOk) { return nil }; return xacValidateLibDir(opts) }()
 	if (!(libErr == nil)) {
 		return alCons(alSym("err"), libErr)
@@ -8352,12 +8987,13 @@ func xacResolveEntryDepsEx(opts XacOpts, entryPath string, libOk bool) XacTagged
 							e(alCons(alSym("err"), e)),
 							(mods(xacResolveDfsLoop(initSt, map[any]any{}, nil, map[any]any{}, 0, nil, entryDir, libDir)))(),
 							func() any {
-								if (alTruthy(xacModuleOutputAliasP(alGet(opts, "bin"), mods)) ||
+								pairs := xacDepSourcePairs(mods, nil)
+								if (alTruthy(xacModuleOutputAliasP(alGet(opts, "bin"), pairs)) ||
 									(alTruthy(alGet(opts, "expand-macros")) &&
-										alTruthy(xacModuleOutputAliasP(alGet(opts, "lean-out"), mods)))) {
+										alTruthy(xacModuleOutputAliasP(alGet(opts, "lean-out"), pairs)))) {
 									return alCons(alSym("err"), "output aliases an imported source")
 								} else {
-									return alCons(alSym("mods"), append(mods, []any{alCons(entryPath, src)}))
+									return alCons(alSym("mods"), append(mods, []any{[]any{alCons(entryPath, src), nil, nil, nil}}))
 								}
 							}(),
 						)
@@ -8365,6 +9001,18 @@ func xacResolveEntryDepsEx(opts XacOpts, entryPath string, libOk bool) XacTagged
 				}(),
 			)
 		}
+	}
+}
+
+// Return the original source pairs to callers that do not need Tier 1 dependency metadata.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacResolveEntryDepsEx(opts XacOpts, entryPath string, libOk bool) XacTagged[any] {
+	r := xacResolveEntryDepsInfo(opts, entryPath, libOk)
+	if alEq(alHead(r), alSym("mods")) {
+		return alCons(alSym("mods"), xacDepSourcePairs(alTail(r), nil))
+	} else {
+		return r
 	}
 }
 
@@ -8391,117 +9039,202 @@ func xacConcatPairContentsLoop(pairs []XacStrPair, acc XacStrList) string {
 	}
 }
 
-// Return the entry file directly when self-contained, or materialize a private bundle combining all resolved imports.
+// Check raw bundle parts so macro-free builds never resolve or hash a compiler for the cache.
+// local
+func xacMacroPairsP(pairs []XacStrPair) bool {
+	return alAnd(
+		pairs,
+		func() any {
+			return alOr(
+				xacMayHaveDefmacroP(alTail(alHead(pairs))),
+				func() any {
+					return xacMacroPairsP(alTail(pairs))
+				},
+			)
+		},
+	)
+}
+
+// Order a target's clean dependency closure by its own imports, independent of the caller's DFS order.
+// Pending names visit dependencies; pending source pairs finish visits. A missing name fails closed.
+// local
+func xacMacroDepsLoop(pending []any, cleanDeps map[string]any, seen XacStrSet, acc []XacStrPair) XacResult[[]XacStrPair] {
+	if (pending == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		item := alHead(pending)
+		rest := alTail(pending)
+		if pairp(item) {
+			return xacMacroDepsLoop(rest, cleanDeps, seen, alCons(item, acc))
+		} else if alHas(seen, item) {
+			return xacMacroDepsLoop(rest, cleanDeps, seen, acc)
+		} else if alHas(cleanDeps, item) {
+			dep := alGet(cleanDeps, item)
+			return xacMacroDepsLoop(
+				append(alAt(dep, 1), alCons(alAt(dep, 0), rest)),
+				cleanDeps,
+				alPut(seen, item, true),
+				acc,
+			)
+		} else {
+			return alCons(nil, nil)
+		}
+	}
+}
+
+// Build the exact compiler input, or decline if a dependency cannot be supplied as a macro-free module.
+// local
+func xacMacroModuleInput(part any, cleanDeps map[string]any) any {
+	if alTruthy(alAt(part, 3)) {
+		imports := alAt(part, 2)
+		pair := alAt(part, 0)
+		if (imports == nil) {
+			return alTail(pair)
+		} else {
+			deps := xacMacroDepsLoop(imports, cleanDeps, map[any]any{}, nil)
+			if alTruthy(alHead(deps)) {
+				return xacConcatPairContentsLoop(append(alTail(deps), []any{pair}), nil)
+			} else {
+				return nil
+			}
+		}
+	} else {
+		return nil
+	}
+}
+
+// Only a single macro-free module with the target name can replace one source pair in the bundle.
+// local
+func xacMacroModuleOutputP(out string, name string) bool {
+	return alAnd(
+		(!alTruthy(xacMayHaveDefmacroP(out))),
+		func() any {
+			return func() any {
+				r := xacParseLisp(out)
+				forms := alTail(r)
+				form := func() any { if pairp(forms) { return alHead(forms) }; return nil }()
+				return alAnd(
+					alHead(r),
+					func() any {
+						return (pairp(form) &&
+							(alTail(forms) == nil) &&
+							alEq(alHead(form), alSym("module")) &&
+							pairp(alTail(form)) &&
+							symbolp(alHead(alTail(form))) &&
+							alEqual(alStr(alHead(alTail(form))), name) &&
+							(xacProperListLenLoop(form, 0) >= 2))
+					},
+				)
+			}()
+		},
+	)
+}
+
+// Cache only the expanded target. Keep its raw text when the closure is incomplete or expansion is rejected.
 // local
 // !caps: (!fs !exec !try)
-func xacPrepareBundledFileEx(opts XacOpts, entryPath string, libOk bool) XacTagged[any] {
-	dres := xacResolveEntryDepsEx(opts, entryPath, libOk)
+func xacMacroModule(runner any, ctx any, src string, input any, name string) string {
+	entry := func() any { if alTruthy(input) { return xacMacroEntry(ctx, "mod", xacMacroKey(ctx, "mod", input)) }; return nil }()
+	hit := func() any { if alTruthy(entry) { return xacMacroRead(entry) }; return nil }()
+	if stringp(hit) {
+		return hit
+	} else {
+		skip := xacMacroEntry(
+			ctx,
+			"skip",
+			xacMacroKey(ctx, "skip", func() any { if alTruthy(input) { return input }; return src }()),
+		)
+		if alEqual(xacMacroRead(skip), "skip") {
+			return src
+		} else if (input == nil) {
+			xacMacroPublish(ctx, skip, "skip")
+			return src
+		} else {
+			r := xacMacroRunSnapshot(runner, "xa-expand-module-private-macros-source", input)
+			rc := nth(0, r)
+			out := nth(1, r)
+			if ((rc == 0) && alTruthy(xacMacroModuleOutputP(out, name))) {
+				xacMacroPublish(ctx, entry, out)
+				return out
+			} else {
+				msg := alCat(out, nth(2, r))
+				if ((rc == 0) ||
+					(stringFind(msg, "NOT_PRIVATE_MODULE:", 0) >= 0) ||
+					(stringFind(msg, "Unknown exported function", 0) >= 0)) {
+					xacMacroPublish(ctx, skip, "skip")
+				}
+				return src
+			}
+		}
+	}
+}
+
+// Preserve bundle order and index preceding macro-free modules, including Tier 1 hits and expansions.
+// local
+// !caps: (!fs !exec !try)
+func xacMacroModulesLoop(runner any, ctx any, parts []any, cleanDeps map[string]any, acc []XacStrPair) []XacStrPair {
+	part := alHead(parts)
+	item := alAt(part, 0)
+	if (alTail(parts) == nil) {
+		return reverse(alCons(item, acc))
+	} else {
+		src := alTail(item)
+		next := func() any { if alTruthy(xacMayHaveDefmacroP(src)) { return alCons(alHead(item), xacMacroModule(runner, ctx, src, xacMacroModuleInput(part, cleanDeps), alAt(part, 1))) }; return item }()
+		clean := func() any { if (alTruthy(alAt(part, 3)) && (xacMayHaveDefmacroP(alTail(next)) == nil)) { return alPut(cleanDeps, alAt(part, 1), []any{next, alAt(part, 2)}) }; return cleanDeps }()
+		return xacMacroModulesLoop(runner, ctx, alTail(parts), clean, alCons(next, acc))
+	}
+}
+
+// Materialize imports and carry one cache context through both expansion tiers.
+// local
+// !caps: (!fs !exec !try)
+func xacPrepareBundledFileEx(opts XacOpts, entryPath string, libOk bool, selfDir string, runner any) XacTagged[any] {
+	dres := xacResolveEntryDepsInfo(opts, entryPath, libOk)
 	if alEq(alHead(dres), alSym("err")) {
 		return dres
 	} else if alEq(alHead(dres), alSym("direct")) {
 		return alCons(alSym("direct"), entryPath)
 	} else {
-		bundleSrc := xacConcatPairContentsLoop(alTail(dres), nil)
-		tbase := xacTmpBase()
-		sf := func() any {
-			if alTruthy(xacStagingDirSafeForFileP(tbase)) {
-				uuid := xacReadProcUuid()
-				if (uuid == nil) {
-					return nil
+		resolved := alTail(dres)
+		pairs := xacDepSourcePairs(resolved, nil)
+		macRunner := func() any {
+			if (alTruthy(xacMacroCacheEnabledP(opts)) && alTruthy(xacMacroPairsP(pairs))) {
+				if alTruthy(runner) {
+					return runner
 				} else {
-					bpath := xacPathJoin(tbase, alCat(".alien-bundle.", uuid, ".aln"))
-					if (!(xacTryLstat(bpath) == nil)) {
-						return nil
+					r := xacResolveCompiler(opts, selfDir)
+					if alTruthy(alHead(r)) {
+						return alCons(nil, alTail(r))
 					} else {
-						w := xaTry(
-							func() any {
-								return bytesWriteFile(bundleSrc, bpath, 384)
-							},
-						)
-						if (!(alEq(alAt(w, 0), alSym("ok")))) {
-							stFail := xacTryLstat(bpath)
-							if ((!(stFail == nil)) && (nth(3, stFail) == nil) && ((nth(2, stFail) & 61440) == 32768)) {
-								_ = xaTry(
-									func() any {
-										return sysUnlink(bpath)
-									},
-								)
-								return nil
-							} else {
-								return nil
-							}
-						} else {
-							st := xacTryLstat(bpath)
-							if ((!(st == nil)) &&
-								(nth(3, st) == nil) &&
-								((nth(2, st) & 61440) == 32768) &&
-								(nth(0, st) == alLen(bundleSrc)) &&
-								((nth(2, st) & 511) == 384)) {
-								return bpath
-							} else {
-								if ((!(st == nil)) && (nth(3, st) == nil) && ((nth(2, st) & 61440) == 32768)) {
-									_ = xaTry(
-										func() any {
-											return sysUnlink(bpath)
-										},
-									)
-									_ = nil
-								}
-								return nil
-							}
-						}
+						return nil
 					}
 				}
 			} else {
 				return nil
 			}
 		}()
-		if (!(sf == nil)) {
-			return alCons(alSym("bundled"), alCons(alCons(alSym("file"), sf), sf))
-		} else {
-			return xacLetOkWith(
-				e(alCons(alSym("err"), e)),
-				tmpDir(xacMktempDir("xa_cli_mod"))(),
-				func() any {
-					bundlePath := xacPathJoin(tmpDir, "bundle.aln")
-					w := xaTry(
-						func() any {
-							return bytesWriteFile(bundleSrc, bundlePath, 384)
-						},
-					)
-					if alEq(alAt(w, 0), alSym("ok")) {
-						return alCons(alSym("bundled"), alCons(tmpDir, bundlePath))
-					} else {
-						xacRmTempDir(tmpDir)
-						return alCons(alSym("err"), "cannot write temporary module bundle")
-					}
-				}(),
-			)
-		}
+		ctx := func() any { if alTruthy(macRunner) { return xacMacroContext(opts, alTail(macRunner)) }; return nil }()
+		parts := func() any { if alTruthy(ctx) { return xacMacroModulesLoop(macRunner, ctx, resolved, map[any]any{}, nil) }; return pairs }()
+		src := xacConcatPairContentsLoop(parts, nil)
+		return xacLetOkWith(
+			e(alCons(alSym("err"), e)),
+			stage(xacStageSource(src))(),
+			alCons(alSym("bundled"), alCons([]any{stage, ctx, macRunner}, alTail(stage))),
+		)
 	}
 }
 
-// Return the entry file directly when self-contained, or materialize a private bundle combining all resolved imports.
+// Return a self-contained entry directly or snapshot resolved imports for source tooling.
 // !caps: (!fs !exec !try)
-func xacPrepareBundledFile(opts XacOpts, entryPath string) XacTagged[any] {
-	return xacPrepareBundledFileEx(opts, entryPath, nil)
+func xacPrepareBundledFile(opts XacOpts, entryPath string, selfDir string) XacTagged[any] {
+	return xacPrepareBundledFileEx(opts, entryPath, nil, selfDir, nil)
 }
 
-// Remove the temporary bundle file or directory created by xac-prepare-bundled-file.
+// Release only the staging snapshot, not the cache context or any of its entries.
 // !caps: (!fs !exec !try)
 func xacCleanupBundle(bpair any) any {
-	if (!(bpair == nil)) {
-		tok := alHead(bpair)
-		if (pairp(tok) && alEq(alHead(tok), alSym("file"))) {
-			_ = xaTry(
-				func() any {
-					return sysUnlink(alTail(tok))
-				},
-			)
-			return nil
-		} else {
-			return xacRmTempDir(tok)
-		}
+	if alTruthy(bpair) {
+		return xacCleanupSourceStage(alAt(alHead(bpair), 0))
 	} else {
 		return nil
 	}
@@ -11268,6 +12001,7 @@ func xacVerifyNativeAllowedKeyP(k string) bool {
 		alEqual(k, "verify-bin") ||
 		alEqual(k, "compiler") ||
 		alEqual(k, "lib-dir") ||
+		alEqual(k, "no-macro-cache") ||
 		alEqual(k, "json") ||
 		alEqual(k, "o2") ||
 		alEqual(k, "o1-set") ||
@@ -11319,7 +12053,7 @@ func xacDoVerifyNative(opts XacOpts, selfDir string, t0 int64) int64 {
 			alSym("bundled"),
 			workSrc0,
 			bpair,
-			xacPrepareBundledFile(opts, fileP),
+			xacPrepareBundledFile(opts, fileP, selfDir),
 			xacLetTagged(
 				e(
 					func() any {
@@ -11330,7 +12064,7 @@ func xacDoVerifyNative(opts XacOpts, selfDir string, t0 int64) int64 {
 				alSym("expanded"),
 				workSrc,
 				mpair,
-				xacMaybeExpandMacros(opts, selfDir, workSrc0),
+				xacMaybeExpandMacros(opts, selfDir, workSrc0, bpair),
 				xacLetOkWith(
 					e(
 						func() any {
@@ -11412,7 +12146,7 @@ func xacDoVerify(opts XacOpts, selfDir string, t0 int64) int64 {
 				alSym("bundled"),
 				workSrc0,
 				bpair,
-				xacPrepareBundledFile(opts, fileP),
+				xacPrepareBundledFile(opts, fileP, selfDir),
 				xacLetTagged(
 					e(
 						func() any {
@@ -11423,7 +12157,7 @@ func xacDoVerify(opts XacOpts, selfDir string, t0 int64) int64 {
 					alSym("expanded"),
 					workSrc,
 					mpair,
-					xacMaybeExpandMacros(opts, selfDir, workSrc0),
+					xacMaybeExpandMacros(opts, selfDir, workSrc0, bpair),
 					xacLetOkWith(
 						e(
 							func() any {

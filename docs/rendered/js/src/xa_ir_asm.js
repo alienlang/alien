@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 401 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 405 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -952,8 +952,12 @@ function xaRtProSlots(extra, acc) {
   }
 }
 
-/** Emit the standard Alien runtime GC-scannable frame prologue: push rbp, nslots tag, rbx/r14/r15, nil slots, and raw scratch. */
+/**
+ * Emit the standard Alien runtime GC-scannable frame prologue: push rbp, nslots tag, rbx/r14/r15, nil slots, and raw scratch.
+ * A frame needing more GC slots than the walkers scan fails the compile (`xa-frame-slots-check`).
+ */
 function xaRtProWith(nslots, rawb, acc) {
+  const _n = xaFrameSlotsCheck(nslots);
   const buf = xaAsm(acc, push(5n));
   const buf_2 = xaAsm(buf, movRr(5n, 4n));
   const buf_3 = xaAsm(buf_2, pushI(nslots));
@@ -996,6 +1000,49 @@ function xaRtDataQ(lbl, val, acc) {
 function xaSlotOff(slot) {
   const s8 = (slot * 8n);
   return (-40n - s8);
+}
+
+/**
+ * Largest GC slot count a counted frame may declare in its `[fp-8]` header: the runtime GC stack walkers scan a frame
+ * only while that header is below 65536, so the slots of a larger frame would never be traced or updated.
+ */
+/** @returns {bigint} */
+function xaFrameMaxSlots() {
+  return 65535n;
+}
+
+/**
+ * Return `nslots` when a counted frame of that many GC slots stays within `xa-frame-max-slots`; otherwise fail the
+ * compile, since the GC would silently skip the whole frame and leave its objects stale after the first collection.
+ */
+/** @param {bigint} nslots @returns {bigint} */
+function xaFrameSlotsCheck(nslots) {
+  if ((nslots > xaFrameMaxSlots())) {
+    throw new Error(("Frame error: a counted GC frame needs " + (al_str(nslots) + " slots, above the 65535 the GC stack walkers scan (nest quoted literals less deeply or split the function)")));
+  } else {
+    return nslots;
+  }
+}
+
+/**
+ * Highest init-frame GC slot a quoted `#(...)` literal may stage its elements in for one `rt_b_vec` call (16 KiB of
+ * slots, half the 4096-slot sandbox frame cap). A literal whose `n` staging slots would end past it is built in place in
+ * a heap vector instead (one slot), which keeps every startup init frame small and far below `xa-frame-max-slots`
+ * however wide its quoted vectors are.
+ */
+/** @returns {bigint} */
+function xaInitQvecSlotBudget() {
+  return 2048n;
+}
+
+/**
+ * True when a quoted vector literal of `n` elements whose staging slots start at init-frame slot `slot` evaluates its
+ * elements into consecutive GC slots for `rt_b_vec`; nil selects the in-place build (`rt_w2p_alloc_vec_nil`, then one
+ * `rt_rem_slot` barrier store per element). Every x86-64 and AArch64 quote emitter and slot counter uses this test.
+ */
+/** @param {bigint} slot @param {bigint} n @returns {boolean} */
+function xaInitQvecStagedP(slot, n) {
+  return al_bool((al_wrap((slot + n)) <= xaInitQvecSlotBudget()));
 }
 
 /**
@@ -9792,7 +9839,7 @@ function xaEncMovR15i64Raw(off, imm, acc) {
   return cons(xaPkU32(i32), __th_2);
 }
 
-/** Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150. */
+/** Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150 and Win64 probe op 180. */
 function xaInstSizeOpts(ins, pos, tcR15P) {
   if (al_truthy(tcR15P)) {
     const op = head(ins);
@@ -9800,7 +9847,7 @@ function xaInstSizeOpts(ins, pos, tcR15P) {
       return 7n;
     } else if ((op === 150n)) {
       return 11n;
-    } else if ((op === 179n)) {
+    } else if ((op === 180n)) {
       return 8n;
     } else {
       return xaInstSize(ins, pos);
@@ -9823,7 +9870,7 @@ function xaEncInstRawOpts(ins, vaddr, lbls, acc, tcR15P, win64P) {
     return xaEncR15opRaw(137n, nth(2n, ins), nth(1n, ins), acc);
   } else if ((al_truthy(tcR15P) && (op === 150n))) {
     return xaEncMovR15i64Raw(nth(1n, ins), nth(2n, ins), acc);
-  } else if ((al_truthy(win64P) && (op === 179n))) {
+  } else if ((al_truthy(win64P) && (op === 180n))) {
     return cons(xaPkU32(xaChkI32(nth(1n, ins), "win64-probe")), cons(xaPk4(72n, 133n, 164n, 36n), acc));
   } else {
     return xaEncInstRaw(ins, vaddr, lbls, acc);
@@ -10254,7 +10301,7 @@ function xaObjX64CollectUnwind(insts, pos, tcR15P, fn, start, mode, pro, ops, nk
           return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("nofp"), rel, cons(xaObjX64UnwPushOp(nth(1n, ins), rel), ops), nk, acc);
         } else if ((op === 20n)) {
           return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("nofp"), rel, cons([sym("alloc"), rel, 8n], ops), nk, acc);
-        } else if ((op === 179n)) {
+        } else if ((op === 180n)) {
           return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("nofp"), pro, ops, nk, acc);
         } else if (((op === 1n) && (nth(1n, ins) === 5n) && (nth(2n, ins) === 4n))) {
           return xaObjX64CollectUnwind(tail(insts), npos, tcR15P, fn, start, sym("done"), rel, cons([sym("set-fpreg"), rel, 5n, 0n], ops), 0n, acc);
@@ -10281,16 +10328,16 @@ function xaObjX64CollectUnwind(insts, pos, tcR15P, fn, start, mode, pro, ops, nk
   }
 }
 
-/** Emit Win64 page probes (op 179 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n. */
+/** Emit Win64 page probes (op 180 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n. */
 function xaObjX64Win64Probes(k, n, acc) {
   if ((k > n)) {
     if (((n & 4095n) === 0n)) {
       return acc;
     } else {
-      return cons([179n, al_wrap((0n - n))], acc);
+      return cons([180n, al_wrap((0n - n))], acc);
     }
   } else {
-    return xaObjX64Win64Probes(al_wrap((k + 4096n)), n, cons([179n, al_wrap((0n - k))], acc));
+    return xaObjX64Win64Probes(al_wrap((k + 4096n)), n, cons([180n, al_wrap((0n - k))], acc));
   }
 }
 

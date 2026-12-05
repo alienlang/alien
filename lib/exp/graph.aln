@@ -1,0 +1,733 @@
+;;; Zero-capability graph algorithms over packed compressed sparse rows.
+(module exp.graph
+  (import result :as res)
+  (export Graph graph-n graph-offsets graph-to graph-weights graph-undirected-p
+    Paths paths-source paths-distances paths-parents graph-infinity
+    Scc scc-components scc-component-id Mst mst-weight mst-edges mst-component-count
+    Matching matching-size matching-pairs Flow flow-value flow-source-side flow-edge-flows
+    graph-directed graph-undirected graph-bfs graph-dijkstra graph-bellman-ford graph-reconstruct-path
+    graph-topo-sort graph-tarjan-scc graph-kruskal-mst graph-bipartite-matching graph-dinic-max-flow)
+
+  ;; Only the builders construct CSR. Rows preserve the original edge order.
+  (struct Graph (n i64) (offsets i64-vec) (to i64-vec) (weights i64-vec) (undirected-p bool) (negative-p bool))
+
+  ;; Unreachable distances are graph-infinity; absent predecessors are -1.
+  (struct Paths (source i64) (distances i64-vec) (parents i64-vec))
+
+  ;; IDs index a source-to-sink topological ordering of the condensation DAG.
+  (struct Scc (components (list (list i64))) (component-id i64-vec))
+
+  ;; The minimum spanning forest includes isolated vertices in its component count.
+  (struct Mst (weight i64) (edges (list (tuple i64 i64 i64))) (component-count i64))
+
+  ;; Pairs are (left, right), ordered by left vertex.
+  (struct Matching (size i64) (pairs (list (tuple i64 i64))))
+
+  ;; The singleton value lane and input-order flow lanes can hold full signed 64-bit integers.
+  (struct Flow (value i64-vec) (source-side (list i64)) (edge-flows i64-vec))
+
+  ;; The canonic unreachable sentinel is outside the weight of any bounded simple path.
+  (def graph-infinity () -> i64 576460752303423488)
+
+  ;; A relaxation can extend a path to at most n edges, still inside the fixnum sentinel.
+  (def- weight-limit () -> i64
+    (ensures (and (> result 0) (< (* 200000 result) (graph-infinity))))
+    1099511627776)
+
+  ;; Checks integer tags and compares exactly before the value enters fixnum arithmetic.
+  (def- (in-range a upper) ((value a) (lo i64) (hi upper)) -> bool
+    (and (numberp value) (<= lo (int value)) (<= (int value) (int hi))))
+
+  ;; The exclusive upper bound makes every validated vertex safe for packed indexing.
+  (def- (valid-vertex a) ((v a) (n i64)) -> bool
+    (in-range v 0 (fx- n 1)))
+
+  ;; Normalized edges retain full 64-bit capacities in raw struct storage.
+  (struct Edge (u i64) (v i64) (w i64))
+
+  ;; Reversed input is useful for filling each CSR row from its end without reversing that row.
+  (struct Input (edges (list Edge)) (count i64) (negative-p bool))
+
+  ;; Validates endpoints and the mode-specific weight before creating a raw edge.
+  (def- (checked-edge a b c) ((u a) (v b) (w c) (nl i64) (nr i64) (kind sym)) -> (res/Result Edge str)
+    (cond
+      ((not (and (valid-vertex u nl) (valid-vertex v nr))) (res/Err "graph: edge vertex out of range"))
+      ((eq kind 'capacity)
+       (if (in-range w 0 9223372036854775807)
+         (res/Ok (make-edge (int u) (int v) (int w)))
+         (res/Err "graph: capacity must be a nonnegative signed 64-bit integer")))
+      ((in-range w (fx- 0 (weight-limit)) (weight-limit))
+       (res/Ok (make-edge (int u) (int v) (int w))))
+      (t (res/Err "graph: edge weight out of range"))))
+
+  ;; Arity is checked before accessing fields; lists and boxed tuple vectors are interchangeable.
+  (def- (parse-row a) ((row a) (nl i64) (nr i64) (kind sym)) -> (res/Result Edge str)
+    (let ((row (vec-ref (vec "edge" row) 1)) (k (if (eq kind 'matching) 2 3)))
+      (cond
+        ((and (vecp row) (fx= (len row) k))
+         (checked-edge (at row 0) (at row 1) (if (fx= k 2) 0 (at row 2)) nl nr kind))
+        ((pairp row)
+         (let ((tail (cdr row)))
+           (cond
+             ((not (pairp tail)) (res/Err "graph: malformed edge row"))
+             ((fx= k 2)
+              (if (null (cdr tail)) (checked-edge (car row) (car tail) 0 nl nr kind)
+                (res/Err "graph: malformed edge row")))
+             ((and (pairp (cdr tail)) (null (cdr (cdr tail))))
+              (checked-edge (car row) (car tail) (car (cdr tail)) nl nr kind))
+             (t (res/Err "graph: malformed edge row")))))
+        (t (res/Err "graph: malformed edge row")))))
+
+  ;; List validation counts before each read and rejects improper tails without calling length.
+  (def- (parse-list a) ((input a) (nl i64) (nr i64) (kind sym) (k i64)
+                        (acc (list Edge)) (neg bool)) -> (res/Result Input str)
+    (let ((xs (vec-ref (vec "edges" input) 1)))
+      (cond
+        ((null xs) (res/Ok (make-input acc k neg)))
+        ((not (pairp xs)) (res/Err "graph: expected a proper list or vector of edges"))
+        ((fx>= k 1000000) (res/Err "graph: too many edges (limit 1000000)"))
+        (t (match (parse-row (car xs) nl nr kind)
+             ((res/Err msg) (res/Err msg))
+             ((res/Ok e) (parse-list (cdr xs) nl nr kind (fx+ k 1) (cons e acc)
+                           (or neg (and (eq kind 'weight) (fx< (edge-w e) 0))))))))))
+
+  ;; Boxed edge vectors produce the same reversed staging order as lists.
+  (def- (parse-vector a) ((xs (vec a)) (nl i64) (nr i64) (kind sym) (i i64) (end i64)
+                          (acc (list Edge)) (neg bool)) -> (res/Result Input str)
+    (if (fx= i end)
+      (res/Ok (make-input acc end neg))
+      (match (parse-row (at xs i) nl nr kind)
+        ((res/Err msg) (res/Err msg))
+        ((res/Ok e) (parse-vector xs nl nr kind (fx+ i 1) end (cons e acc)
+                      (or neg (and (eq kind 'weight) (fx< (edge-w e) 0))))))))
+
+  ;; Both input containers share the same row contract and maximum edge count.
+  (def- (parse-input a) ((input a) (nl i64) (nr i64) (kind sym)) -> (res/Result Input str)
+    (let ((xs (vec-ref (vec "edges" input) 1)))
+      (if (vecp xs)
+        (if (fx> (len xs) 1000000) (res/Err "graph: too many edges (limit 1000000)")
+          (parse-vector xs nl nr kind 0 (len xs) nil nil))
+        (parse-list xs nl nr kind 0 nil nil))))
+
+  ;; Count both endpoint incidences for undirected and residual CSR, including self-loops.
+  (def- degrees ((es (list Edge)) (ends !i64-vec) (both bool)) -> !i64-vec
+    (if (null es)
+      ends
+      (let* ((e (car es)) (u (edge-u e)) (v (edge-v e))
+             ((ends !i64-vec) (put ends u (fx+ (at ends u) 1))))
+        (degrees (cdr es) (if both (put ends v (fx+ (at ends v) 1)) ends) both))))
+
+  ;; Turns degrees into inclusive row ends for the reverse scatter.
+  (def- prefix-ends ((ends !i64-vec) (i i64) (end i64) (sum i64)) -> !i64-vec
+    (if (fx= i end)
+      ends
+      (let ((next (fx+ sum (at ends i))))
+        (prefix-ends (put ends i next) (fx+ i 1) end next))))
+
+  ;; Reverse scatter simultaneously builds stable CSR rows and converts ends into starts.
+  (def- csr-fill ((es (list Edge)) (n i64) (both bool) (neg bool)
+                   (off !i64-vec) (to !i64-vec) (weights !i64-vec)) -> Graph
+    (if (null es)
+      (make-graph n (put off n (len to)) to weights both neg)
+      (let* ((e (car es)) (u (edge-u e)) (v (edge-v e)) (w (edge-w e))
+             (i (fx- (at off u) 1))
+             ((off !i64-vec) (put off u i))
+             ((to !i64-vec) (put to i v))
+             ((weights !i64-vec) (put weights i w)))
+        (if both
+          (let ((j (fx- (at off v) 1)))
+            (csr-fill (cdr es) n both neg (put off v j) (put to j u) (put weights j w)))
+          (csr-fill (cdr es) n both neg off to weights)))))
+
+  ;; Allocates exact CSR storage after all input validation has succeeded.
+  (def- build-csr ((input Input) (n i64) (both bool)) -> Graph
+    (let* ((es (input-edges input)) (m (fx* (input-count input) (if both 2 1)))
+           ((off !i64-vec) (prefix-ends (degrees es (i64-vec-make (fx+ n 1) 0) both) 0 n 0)))
+      (csr-fill es n both (input-negative-p input) off (i64-vec-make m 0) (i64-vec-make m 0))))
+
+  ;; Keep the validation boundary generic so malformed or wide values reach Result, not a type guard.
+  (def- (build-graph a b) ((n a) (edges b) (both bool)) -> (res/Result Graph str)
+    (if (not (in-range n 0 200000))
+      (res/Err "graph: vertex count out of range (0..200000)")
+      (let ((n (int n)))
+        (match (parse-input edges n n 'weight)
+          ((res/Err msg) (res/Err msg))
+          ((res/Ok input) (res/Ok (build-csr input n both)))))))
+
+  ;; Builds a weighted CSR digraph without coalescing parallel arcs.
+  (def (graph-directed a b) ((n a) (edges b)) -> (res/Result Graph str)
+    (build-graph n edges nil))
+
+  ;; Stores two arcs per input edge so every incidence is accessible by row.
+  (def (graph-undirected a b) ((n a) (edges b)) -> (res/Result Graph str)
+    (build-graph n edges t))
+
+  ;; Extracts one contiguous fixnum slice from private scratch into a result vector.
+  (def- copy-slice ((src i64-vec) (base i64) (dst !i64-vec) (i i64) (end i64)) -> !i64-vec
+    (if (fx= i end) dst
+      (copy-slice src base (put dst i (at src (fx+ base i))) (fx+ i 1) end)))
+
+  ;; Every ordinary path search uses the same distance and predecessor layout.
+  (def- path-result ((m i64-vec) (n i64) (src i64)) -> Paths
+    (make-paths src (copy-slice m 0 (i64-vec-make n 0) 0 n) (copy-slice m n (i64-vec-make n 0) 0 n)))
+
+  ;; Initialize only the distance segment; the parent and index sentinels stay at -1.
+  (def- init-dist ((m !i64-vec) (i i64) (end i64)) -> !i64-vec
+    (if (fx= i end) m (init-dist (put m i (graph-infinity)) (fx+ i 1) end)))
+
+  ;; BFS discovers each vertex once and uses an append-only queue of at most n entries.
+  (def- bfs-edges ((to i64-vec) (m !i64-vec) (n i64) (u i64) (i i64) (end i64) (tail i64)) -> !i64-vec
+    (if (fx= i end)
+      (put m (fx* 3 n) tail)
+      (let ((v (at to i)))
+        (if (fx= (at m v) (graph-infinity))
+          (bfs-edges to (put (put (put m v (fx+ (at m u) 1)) (fx+ n v) u) (fx+ (fx* 2 n) tail) v)
+            n u (fx+ i 1) end (fx+ tail 1))
+          (bfs-edges to m n u (fx+ i 1) end tail)))))
+
+  ;; Dequeue order fixes the predecessor tree for a particular CSR input order.
+  (def- bfs-queue ((g Graph) (m !i64-vec) (head i64) (tail i64)) -> !i64-vec
+    (if (fx= head tail) m
+      (let* ((n (graph-n g)) (off (graph-offsets g)) (u (at m (fx+ (fx* 2 n) head)))
+             ((m !i64-vec) (bfs-edges (graph-to g) m n u (at off u) (at off (fx+ u 1)) tail))
+             (next (at m (fx* 3 n))))
+        (bfs-queue g m (fx+ head 1) next))))
+
+  ;; Finds minimum hop counts, ignoring edge weights, with a predecessor for each discovered vertex.
+  (def (graph-bfs a) ((g Graph) (source a)) -> (res/Result Paths str)
+    (let ((n (graph-n g)))
+      (if (not (valid-vertex source n)) (res/Err "graph: source vertex out of range")
+        (let* ((src (int source)) ((m !i64-vec) (init-dist (i64-vec-make (fx+ (fx* 3 n) 1) -1) 0 n))
+               ((m !i64-vec) (put (put m src 0) (fx* 2 n) src)))
+          (res/Ok (path-result (bfs-queue g m 0 1) n src))))))
+
+  ;; Shared min-heap ordering: by (distance, vertex) for Dijkstra, or vertex for Kahn.
+  (def- heap-less ((pos i64) (a i64) (b i64) (x i64) (y i64)) -> bool
+    (if (fx< pos 0) (fx< a b) (or (fx< x y) (and (fx= x y) (fx< a b)))))
+
+  ;; A moved heap entry also updates its inverse position for decrease-key.
+  (def- heap-slot ((m !i64-vec) (hp i64) (pos i64) (i i64) (v i64)) -> !i64-vec
+    (let (((m !i64-vec) (put m (fx+ hp i) v)))
+      (if (fx< pos 0) m (put m (fx+ pos v) i))))
+
+  ;; Sifts one entry into an insertion/decrease-key hole.
+  (def- heap-up ((m !i64-vec) (hp i64) (pos i64) (i i64) (v i64)) -> !i64-vec
+    (if (fx= i 0) (heap-slot m hp pos i v)
+      (let* ((p (fxshr (fx- i 1) 1)) (u (at m (fx+ hp p))))
+        (if (heap-less pos v u (at m v) (at m u))
+          (heap-up (heap-slot m hp pos i u) hp pos p v)
+          (heap-slot m hp pos i v)))))
+
+  ;; Moves the smaller child up until the replacement fits below its parent.
+  (def- heap-down ((m !i64-vec) (hp i64) (pos i64) (i i64) (size i64) (v i64)) -> !i64-vec
+    (let ((l (fx+ (fx* 2 i) 1)))
+      (if (fx>= l size) (heap-slot m hp pos i v)
+        (let* ((r (fx+ l 1)) (a (at m (fx+ hp l)))
+               (j (if (and (fx< r size) (let ((b (at m (fx+ hp r))))
+                                          (heap-less pos b a (at m b) (at m a)))) r l))
+               (u (at m (fx+ hp j))))
+          (if (heap-less pos u v (at m u) (at m v))
+            (heap-down (heap-slot m hp pos i u) hp pos j size v)
+            (heap-slot m hp pos i v))))))
+
+  ;; Replaces the minimum with the last entry, leaving its inverse position absent.
+  (def- heap-remove ((m !i64-vec) (hp i64) (pos i64) (size i64)) -> !i64-vec
+    (let* ((v (at m hp)) (last (fx- size 1))
+           ((m !i64-vec) (if (fx< pos 0) m (put m (fx+ pos v) -1))))
+      (if (fx= last 0) m
+        (let ((replacement (at m (fx+ hp last)))) (heap-down m hp pos 0 last replacement)))))
+
+  ;; Strict improvements insert or decrease-key, keeping at most one heap entry per vertex.
+  (def- dijkstra-edges ((g Graph) (m !i64-vec) (u i64) (i i64) (end i64) (size i64)) -> !i64-vec
+    (let* ((n (graph-n g)) (hp (fx* 2 n)) (pos (fx* 3 n)))
+      (if (fx= i end) (put m (fx* 4 n) size)
+        (let* ((v (at (graph-to g) i)) (d (fx+ (at m u) (at (graph-weights g) i))))
+          (if (fx>= d (at m v)) (dijkstra-edges g m u (fx+ i 1) end size)
+            (let* ((old (at m (fx+ pos v)))
+                   ((m !i64-vec) (put (put m v d) (fx+ n v) u))
+                   ((m !i64-vec) (heap-up m hp pos (if (fx< old 0) size old) v)))
+              (dijkstra-edges g m u (fx+ i 1) end (if (fx< old 0) (fx+ size 1) size))))))))
+
+  ;; A popped shortest-path label is final because all stored weights are nonnegative.
+  (def- dijkstra-loop ((g Graph) (m !i64-vec) (size i64)) -> !i64-vec
+    (if (fx= size 0) m
+      (let* ((n (graph-n g)) (hp (fx* 2 n)) (off (graph-offsets g)) (u (at m hp))
+             ((m !i64-vec) (heap-remove m hp (fx* 3 n) size))
+             ((m !i64-vec) (dijkstra-edges g m u (at off u) (at off (fx+ u 1)) (fx- size 1)))
+             (next-size (at m (fx* 4 n))))
+        (dijkstra-loop g m next-size))))
+
+  ;; Rejects even a negative edge outside the source component, then runs indexed-heap Dijkstra.
+  (def (graph-dijkstra a) ((g Graph) (source a)) -> (res/Result Paths str)
+    (let ((n (graph-n g)))
+      (cond
+        ((not (valid-vertex source n)) (res/Err "graph: source vertex out of range"))
+        ((graph-negative-p g) (res/Err "graph: Dijkstra requires nonnegative weights"))
+        (t (let* ((src (int source)) ((m !i64-vec) (init-dist (i64-vec-make (fx+ (fx* 4 n) 1) -1) 0 n))
+                  ((m !i64-vec) (heap-slot (put m src 0) (fx* 2 n) (fx* 3 n) 0 src)))
+             (res/Ok (path-result (dijkstra-loop g m 1) n src)))))))
+
+  ;; Snapshot only the active frontier so each round extends paths by at most one edge.
+  (def- bf-snapshot ((m !i64-vec) (base i64) (snapshot i64) (i i64) (end i64)) -> !i64-vec
+    (if (fx= i end) m
+      (let ((u (at m (fx+ base i))))
+        (bf-snapshot (put m (fx+ snapshot u) (at m u)) base snapshot (fx+ i 1) end))))
+
+  ;; Stamps each improved vertex once per round, without clearing n entries between rounds.
+  (def- bf-relax ((g Graph) (m !i64-vec) (u i64) (du i64) (i i64) (end i64)
+                  (next i64) (size i64) (round i64)) -> !i64-vec
+    (let ((n (graph-n g)))
+      (if (fx= i end) (put m (fx* 6 n) size)
+        (let* ((v (at (graph-to g) i)) (d (fx+ du (at (graph-weights g) i))))
+          (if (fx>= d (at m v)) (bf-relax g m u du (fx+ i 1) end next size round)
+            (let* ((stamp (fx+ (fx* 5 n) v))
+                   ((m !i64-vec) (put (put m v d) (fx+ n v) u)))
+              (if (fx= (at m stamp) round) (bf-relax g m u du (fx+ i 1) end next size round)
+                (bf-relax g (put (put m stamp round) (fx+ next size) v) u du (fx+ i 1) end next (fx+ size 1) round))))))))
+
+  ;; Only neighbors of vertices that improved last round can improve now.
+  (def- bf-frontier ((g Graph) (m !i64-vec) (base i64) (next i64) (i i64) (end i64) (round i64)) -> !i64-vec
+    (if (fx= i end) m
+      (let* ((n (graph-n g)) (off (graph-offsets g)) (u (at m (fx+ base i)))
+             (du (at m (fx+ (fx* 4 n) u))) (size (at m (fx* 6 n)))
+             ((m !i64-vec) (bf-relax g m u du (at off u) (at off (fx+ u 1)) next size round)))
+        (bf-frontier g m base next (fx+ i 1) end round))))
+
+  ;; A strict relaxation in round n certifies a reachable negative-weight cycle.
+  (def- bf-rounds ((g Graph) (m !i64-vec) (src i64) (base i64) (next i64) (size i64) (round i64)) -> (res/Result Paths str)
+    (let* ((n (graph-n g)) ((m !i64-vec) (bf-snapshot m base (fx* 4 n) 0 size))
+           ((m !i64-vec) (bf-frontier g (put m (fx* 6 n) 0) base next 0 size round))
+           (size (at m (fx* 6 n))))
+      (cond
+        ((fx= size 0) (res/Ok (path-result m n src)))
+        ((fx= round n) (res/Err "graph: reachable negative cycle"))
+        (t (bf-rounds g m src next base size (fx+ round 1))))))
+
+  ;; Frontier Bellman-Ford handles signed weights and ignores cycles unreachable from the source.
+  (def (graph-bellman-ford a) ((g Graph) (source a)) -> (res/Result Paths str)
+    (let ((n (graph-n g)))
+      (if (not (valid-vertex source n)) (res/Err "graph: source vertex out of range")
+        (let* ((src (int source)) (base (fx* 2 n))
+               ((m !i64-vec) (init-dist (i64-vec-make (fx+ (fx* 6 n) 1) -1) 0 n)))
+          (bf-rounds g (put (put m src 0) base src) src base (fx* 3 n) 1 1)))))
+
+  ;; Walks backward and prepends to produce source-to-target order without a stack or reversal.
+  (def- path-walk ((parents i64-vec) (src i64) (v i64) (acc (list i64))) -> (list i64)
+    (if (fx= v src) (cons v acc) (path-walk parents src (at parents v) (cons v acc))))
+
+  ;; An unreachable target yields Ok nil; invalid targets remain distinct as Err.
+  (def (graph-reconstruct-path a) ((p Paths) (target a)) -> (res/Result (list i64) str)
+    (let ((dist (paths-distances p)))
+      (if (not (valid-vertex target (len dist))) (res/Err "graph: target vertex out of range")
+        (let ((v (int target)))
+          (res/Ok (if (fx= (at dist v) (graph-infinity)) nil (path-walk (paths-parents p) (paths-source p) v nil)))))))
+
+  ;; Counts each arc separately, preserving Kahn's invariant for parallel edges.
+  (def- topo-count ((to i64-vec) (m !i64-vec) (i i64) (end i64)) -> !i64-vec
+    (if (fx= i end) m
+      (let ((v (at to i)))
+        (topo-count to (put m v (fx+ 1 (at m v))) (fx+ i 1) end))))
+
+  ;; Sorted initial insertions already satisfy the min-heap property.
+  (def- topo-seed ((m !i64-vec) (n i64) (i i64) (size i64)) -> !i64-vec
+    (cond
+      ((fx= i n) (put m (fx* 2 n) size))
+      ((fx= 0 (at m i)) (topo-seed (put m (fx+ n size) i) n (fx+ i 1) (fx+ size 1)))
+      (t (topo-seed m n (fx+ i 1) size))))
+
+  ;; An endpoint enters the ready heap exactly when its last incoming arc is removed.
+  (def- topo-edges ((to i64-vec) (m !i64-vec) (n i64) (i i64) (end i64) (size i64)) -> !i64-vec
+    (if (fx= i end) (put m (fx* 2 n) size)
+      (let* ((v (at to i)) (d (fx- (at m v) 1)) ((m !i64-vec) (put m v d)))
+        (if (fx= d 0) (topo-edges to (heap-up m n -1 size v) n (fx+ i 1) end (fx+ size 1))
+          (topo-edges to m n (fx+ i 1) end size)))))
+
+  ;; Records any incoming residual arc for each blocked vertex in the now-empty heap segment.
+  (def- topo-parents ((g Graph) (m !i64-vec) (u i64) (i i64)) -> !i64-vec
+    (let ((n (graph-n g)) (off (graph-offsets g)))
+      (cond
+        ((fx= u n) m)
+        ((or (fx= 0 (at m u)) (fx= i (at off (fx+ u 1))))
+         (topo-parents g m (fx+ u 1) (at off (fx+ u 1))))
+        (t (let ((v (at (graph-to g) i)))
+             (topo-parents g (if (fx> (at m v) 0) (put m (fx+ n v) u) m) u (fx+ i 1)))))))
+
+  ;; Every blocked vertex has an incoming residual arc, so n backsteps land on a cycle.
+  (def- topo-backtrack ((m i64-vec) (n i64) (v i64) (left i64)) -> i64
+    (if (fx= left 0) v (topo-backtrack m n (at m (fx+ n v)) (fx- left 1))))
+
+  ;; Prepending predecessor steps returns a closed cycle in forward edge order.
+  (def- topo-cycle ((m i64-vec) (n i64) (v i64) (start i64) (acc (list i64))) -> (list i64)
+    (if (fx= v start) (cons v acc)
+      (topo-cycle m n (at m (fx+ n v)) start (cons v acc))))
+
+  ;; On failure at least one positive indegree remains.
+  (def- topo-blocked ((m i64-vec) (i i64)) -> i64
+    (if (fx> (at m i) 0) i (topo-blocked m (fx+ i 1))))
+
+  ;; Stops with either every vertex emitted or a concrete cycle in the residual graph.
+  (def- topo-loop ((g Graph) (m !i64-vec) (size i64) (emitted i64) (rev (list i64))) -> (res/Result (list i64) str)
+    (let ((n (graph-n g)))
+      (cond
+        ((fx= emitted n) (res/Ok (reverse rev)))
+        ((fx= size 0)
+         (let* ((m (topo-parents g m 0 0)) (blocked (topo-blocked m 0))
+                (v (topo-backtrack m n blocked n))
+                (cycle (topo-cycle m n (at m (fx+ n v)) v (list v))))
+           (res/Err (cat "graph: cycle " (format-sexp cycle)))))
+        (t (let* ((u (at m n)) (off (graph-offsets g))
+                  ((m !i64-vec) (heap-remove m n -1 size))
+                  ((m !i64-vec) (topo-edges (graph-to g) m n (at off u) (at off (fx+ u 1)) (fx- size 1)))
+                  (next-size (at m (fx* 2 n))))
+             (topo-loop g m next-size (fx+ emitted 1) (cons u rev)))))))
+
+  ;; Returns the lexicographically smallest topological order or a closed directed cycle witness.
+  (def graph-topo-sort ((g Graph)) -> (res/Result (list i64) str)
+    (let* ((n (graph-n g)) (to (graph-to g))
+           ((m !i64-vec) (topo-count to (i64-vec-make (fx+ (fx* 2 n) 1) 0) 0 (len to)))
+           ((m !i64-vec) (topo-seed m n 0 0)) (size (at m (fx* 2 n))))
+      (topo-loop g m size 0 nil)))
+
+  ;; Discovery/low/ID, active stack, frame vertices/edges, and active positions occupy seven segments.
+  (def- scc-enter ((g Graph) (m !i64-vec) (v i64) (time i64) (active i64) (depth i64)) -> !i64-vec
+    (let* ((n (graph-n g)) ((m !i64-vec) (put (put m v time) (fx+ n v) time))
+           ((m !i64-vec) (put (put m (fx+ (fx* 3 n) active) v) (fx+ (fx* 6 n) v) active)))
+      (put (put m (fx+ (fx* 4 n) depth) v) (fx+ (fx* 5 n) depth) (at (graph-offsets g) v))))
+
+  ;; Propagates a child lowlink or the discovery number of a live back/cross-edge target.
+  (def- scc-lower ((m !i64-vec) (i i64) (d i64)) -> !i64-vec
+    (if (fx< d (at m i)) (put m i d) m))
+
+  ;; Translate the sink-first pop numbers into source-first condensation IDs.
+  (def- scc-ids ((m i64-vec) (dst !i64-vec) (base i64) (i i64) (n i64) (last i64)) -> !i64-vec
+    (if (fx= i n) dst
+      (scc-ids m (put dst i (fx- last (at m (fx+ base i)))) base (fx+ i 1) n last)))
+
+  ;; A resumed frame starts at its saved arc; both DFS depth and Tarjan's stack live on the heap.
+  (def- scc-walk ((g Graph) (m !i64-vec) (root i64) (time i64) (active i64) (depth i64)
+                  (k i64) (groups (list (list i64)))) -> Scc
+    (let ((n (graph-n g)))
+      (cond
+        ((fx< depth 0)
+         (cond
+           ((fx= root n) (make-scc groups (scc-ids m (i64-vec-make n 0) (fx* 2 n) 0 n (fx- k 1))))
+           ((fx>= (at m root) 0) (scc-walk g m (fx+ root 1) time active -1 k groups))
+           (t (scc-walk g (scc-enter g m root time active 0) (fx+ root 1) (fx+ time 1) (fx+ active 1) 0 k groups))))
+        (t (let* ((frame (fx+ (fx* 4 n) depth)) (cursor (fx+ (fx* 5 n) depth))
+                  (u (at m frame)) (i (at m cursor)) (du (at m u)) (low (at m (fx+ n u))))
+             (if (fx= i (at (graph-offsets g) (fx+ u 1)))
+               (let* ((parent (if (fx= depth 0) -1 (at m (fx- frame 1))))
+                      (start (at m (fx+ (fx* 6 n) u)))
+                      ((m !i64-vec) (if (fx< parent 0) m (scc-lower m (fx+ n parent) low))))
+                 (if (fx= du low)
+                   (scc-close g m root time (fx- depth 1) k groups (fx- active 1) start nil)
+                   (scc-walk g m root time active (fx- depth 1) k groups)))
+               (let* ((v (at (graph-to g) i)) (dv (at m v)) ((m !i64-vec) (put m cursor (fx+ i 1))))
+                 (cond
+                   ((fx< dv 0) (scc-walk g (scc-enter g m v time active (fx+ depth 1))
+                                 root (fx+ time 1) (fx+ active 1) (fx+ depth 1) k groups))
+                   ((fx< (at m (fx+ (fx* 2 n) v)) 0)
+                    (scc-walk g (scc-lower m (fx+ n u) dv) root time active depth k groups))
+                   (t (scc-walk g m root time active depth k groups))))))))))
+
+  ;; A lowlink root owns the active stack suffix starting at its saved position.
+  (def- scc-close ((g Graph) (m !i64-vec) (root i64) (time i64) (depth i64) (k i64)
+                   (groups (list (list i64))) (i i64) (start i64) (acc (list i64))) -> Scc
+    (if (fx< i start) (scc-walk g m root time start depth (fx+ k 1) (cons acc groups))
+      (let* ((n (graph-n g)) (v (at m (fx+ (fx* 3 n) i))))
+        (scc-close g (put m (fx+ (fx* 2 n) v) k) root time depth k groups (fx- i 1) start (cons v acc)))))
+
+  ;; Iterative Tarjan visits every incidence once and emits topologically ordered components.
+  (def graph-tarjan-scc ((g Graph)) -> (res/Result Scc str)
+    (res/Ok (scc-walk g (i64-vec-make (fx* 7 (graph-n g)) -1) 0 0 0 -1 0 nil)))
+
+  ;; Enumerate only one orientation of each undirected non-loop edge, in CSR order.
+  (def- mst-index ((g Graph) (m !i64-vec) (u i64) (i i64) (count i64)) -> !i64-vec
+    (let* ((to (graph-to g)) (arcs (len to)) (off (graph-offsets g)))
+      (cond
+        ((fx= u (graph-n g)) (put m (fx* 2 arcs) count))
+        ((fx= i (at off (fx+ u 1))) (mst-index g m (fx+ u 1) i count))
+        ((fx< u (at to i)) (mst-index g (put (put m count i) (fx+ arcs i) u) u (fx+ i 1) (fx+ count 1)))
+        (t (mst-index g m u (fx+ i 1) count)))))
+
+  ;; Stable merge compares weights only; equal weights retain input CSR order.
+  (def- mst-merge ((w i64-vec) (m !i64-vec) (src i64) (dst i64)
+                   (l i64) (mid i64) (r i64) (end i64) (out i64)) -> !i64-vec
+    (cond
+      ((and (fx= l mid) (fx= r end)) m)
+      ((or (fx= r end) (and (fx< l mid) (fx<= (at w (at m (fx+ src l))) (at w (at m (fx+ src r))))))
+       (mst-merge w (put m (fx+ dst out) (at m (fx+ src l))) src dst (fx+ l 1) mid r end (fx+ out 1)))
+      (t (mst-merge w (put m (fx+ dst out) (at m (fx+ src r))) src dst l mid (fx+ r 1) end (fx+ out 1)))))
+
+  ;; Bounded run ends avoid reading the empty right run of a truncated merge.
+  (def- small-min ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Alternating packed buffers give bottom-up mergesort O(E log E) time with no call stack.
+  (def- mst-sort ((w i64-vec) (m !i64-vec) (src i64) (dst i64) (width i64) (i i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx>= width n) (put m (fx* 2 (len w)) src))
+      ((fx= i n) (mst-sort w m dst src (fx* 2 width) 0 n))
+      (t (let* ((mid (small-min (fx+ i width) n)) (end (small-min (fx+ mid width) n)))
+           (mst-sort w (mst-merge w m src dst i mid mid end i) src dst width end n)))))
+
+  ;; Rewrite every traversed parent to the representative after finding it.
+  (def- dsu-compress ((p !i64-vec) (v i64) (root i64)) -> !i64-vec
+    (let ((u (at p v)))
+      (if (or (fx= v root) (fx= u root)) p (dsu-compress (put p v root) u root))))
+
+  ;; Negative parent entries encode minus one minus rank; the extra lane returns the representative.
+  (def- dsu-find ((p !i64-vec) (v i64) (from i64) (slot i64)) -> !i64-vec
+    (let ((u (at p v)))
+      (if (fx< u 0)
+        (let (((p !i64-vec) (dsu-compress p from v))) (put p slot v))
+        (dsu-find p u from slot))))
+
+  ;; Rank only increases when two roots of equal rank are joined.
+  (def- dsu-link ((p !i64-vec) (a i64) (b i64)) -> !i64-vec
+    (let ((ra (at p a)) (rb (at p b)))
+      (cond
+        ((fx< ra rb) (put p b a))
+        ((fx> ra rb) (put p a b))
+        (t (put (put p b a) a (fx- ra 1))))))
+
+  ;; The next lightest cross-component edge is safe by the cut property.
+  (def- mst-select ((g Graph) (m i64-vec) (p !i64-vec) (i i64) (end i64) (count i64)
+                    (weight i64) (rev (list (tuple i64 i64 i64)))) -> Mst
+    (if (or (fx= i end) (fx<= count 1)) (make-mst weight (reverse rev) count)
+      (let* ((to (graph-to g)) (e (at m i)) (u (at m (fx+ (len to) e))) (v (at to e))
+             (slot (graph-n g)) ((p !i64-vec) (dsu-find p u u slot)) (a (at p slot))
+             ((p !i64-vec) (dsu-find p v v slot)) (b (at p slot)))
+        (if (fx= a b) (mst-select g m p (fx+ i 1) end count weight rev)
+          (let ((w (at (graph-weights g) e)))
+            (mst-select g m (dsu-link p a b) (fx+ i 1) end (fx- count 1) (fx+ weight w) (cons (vec u v w) rev)))))))
+
+  ;; Rejects directed input rather than silently projecting it to an undirected graph.
+  (def graph-kruskal-mst ((g Graph)) -> (res/Result Mst str)
+    (if (not (graph-undirected-p g)) (res/Err "graph: Kruskal requires an undirected graph")
+      (let* ((arcs (len (graph-to g))) (n (graph-n g))
+             ((m !i64-vec) (mst-index g (i64-vec-make (fx+ (fx* 2 arcs) 1) 0) 0 0 0))
+             (count (at m (fx* 2 arcs)))
+             (m (mst-sort (graph-weights g) m 0 (fxshr arcs 1) 1 0 count)) (base (at m (fx* 2 arcs))))
+        (res/Ok (mst-select g m (i64-vec-make (fx+ n 1) -1) base (fx+ base count) n 0 nil)))))
+
+  ;; Offsets for Hopcroft-Karp's left/right mates, layers, cursors, queue and DFS arcs.
+  (struct Hk (graph Graph) (right i64) (layer i64) (cursor i64) (queue i64) (path i64) (meta i64))
+
+  ;; The queue is reused for the DFS vertex stack after the level graph is ready.
+  (def- hk-layout ((g Graph) (nr i64)) -> Hk
+    (let* ((n (graph-n g)) (layer (fx+ n nr)) (cursor (fx+ layer n))
+           (queue (fx+ cursor n)) (path (fx+ queue n)))
+      (make-hk g n layer cursor queue path (fx+ path n))))
+
+  ;; Starts a multi-source BFS with every unmatched left vertex at layer zero.
+  (def- hk-seed ((h Hk) (m !i64-vec) (u i64) (tail i64)) -> !i64-vec
+    (if (fx= u (hk-right h)) (put m (hk-meta h) tail)
+      (let* ((free (fx< (at m u) 0))
+             ((m !i64-vec) (put (put m (fx+ (hk-layer h) u) (if free 0 -1)) (fx+ (hk-cursor h) u)
+                               (at (graph-offsets (hk-graph h)) u))))
+        (if free (hk-seed h (put m (fx+ (hk-queue h) tail) u) (fx+ u 1) (fx+ tail 1))
+          (hk-seed h m (fx+ u 1) tail)))))
+
+  ;; A right vertex either ends a shortest augmenting path or leads to its current left mate.
+  (def- hk-bfs-edges ((h Hk) (m !i64-vec) (i i64) (end i64) (next i64) (tail i64) (limit i64)) -> !i64-vec
+    (if (fx= i end) (put (put m (hk-meta h) tail) (fx+ (hk-meta h) 1) limit)
+      (let* ((v (at (graph-to (hk-graph h)) i)) (u (at m (fx+ (hk-right h) v))))
+        (cond
+          ((fx< u 0) (hk-bfs-edges h m (fx+ i 1) end next tail next))
+          ((or (fx>= next limit) (fx>= (at m (fx+ (hk-layer h) u)) 0))
+           (hk-bfs-edges h m (fx+ i 1) end next tail limit))
+          (t (hk-bfs-edges h (put (put m (fx+ (hk-layer h) u) next) (fx+ (hk-queue h) tail) u)
+               (fx+ i 1) end next (fx+ tail 1) limit))))))
+
+  ;; Stops exploration at the first free-right layer, retaining all shortest augmenting paths.
+  (def- hk-bfs ((h Hk) (m !i64-vec) (head i64)) -> !i64-vec
+    (if (fx= head (at m (hk-meta h))) m
+      (let* ((u (at m (fx+ (hk-queue h) head))) (next (fx+ 1 (at m (fx+ (hk-layer h) u))))
+             (limit (at m (fx+ (hk-meta h) 1))) (off (graph-offsets (hk-graph h)))
+             (tail (at m (hk-meta h))))
+        (if (fx> next limit) m
+          (hk-bfs h (hk-bfs-edges h m (at off u) (at off (fx+ u 1)) next tail limit)
+            (fx+ head 1))))))
+
+  ;; Flip each alternating pair on the explicit DFS stack in place.
+  (def- hk-flip ((h Hk) (m !i64-vec) (depth i64)) -> !i64-vec
+    (if (fx< depth 0) m
+      (let* ((u (at m (fx+ (hk-queue h) depth))) (v (at m (fx+ (hk-path h) depth))))
+        (hk-flip h (put (put m u v) (fx+ (hk-right h) v) u) (fx- depth 1)))))
+
+  ;; A failed frame is pruned for the whole phase; every neighbor is examined at most once.
+  (def- hk-dfs ((h Hk) (m !i64-vec) (depth i64) (limit i64)) -> !i64-vec
+    (if (fx< depth 0) m
+      (let* ((u (at m (fx+ (hk-queue h) depth))) (ci (fx+ (hk-cursor h) u)) (i (at m ci))
+             (li (fx+ (hk-layer h) u)) (g (hk-graph h)))
+        (if (fx= i (at (graph-offsets g) (fx+ u 1)))
+          (hk-dfs h (put m li -1) (fx- depth 1) limit)
+          (let* ((v (at (graph-to g) i)) (mate (at m (fx+ (hk-right h) v))) (next (fx+ 1 (at m li)))
+                 ((m !i64-vec) (put m ci (fx+ i 1))))
+            (cond
+              ((and (fx< mate 0) (fx= next limit)) (hk-flip h (put m (fx+ (hk-path h) depth) v) depth))
+              ((and (fx>= mate 0) (fx< next limit) (fx= next (at m (fx+ (hk-layer h) mate))))
+               (hk-dfs h (put (put m (fx+ (hk-path h) depth) v) (fx+ (hk-queue h) (fx+ depth 1)) mate)
+                 (fx+ depth 1) limit))
+              (t (hk-dfs h m depth limit))))))))
+
+  ;; One phase finds a maximal set of shortest augmenting paths from the unmatched roots.
+  (def- hk-roots ((h Hk) (m !i64-vec) (u i64) (limit i64)) -> !i64-vec
+    (cond
+      ((fx= u (hk-right h)) m)
+      ((and (fx< (at m u) 0) (fx= 0 (at m (fx+ (hk-layer h) u))))
+       (hk-roots h (hk-dfs h (put m (hk-queue h) u) 0 limit) (fx+ u 1) limit))
+      (t (hk-roots h m (fx+ u 1) limit))))
+
+  ;; No reachable free right vertex is the stopping certificate for maximum cardinality.
+  (def- hk-phases ((h Hk) (m !i64-vec)) -> !i64-vec
+    (let* ((stop (fx+ (hk-right h) 1)) (slot (fx+ (hk-meta h) 1))
+           ((m !i64-vec) (hk-bfs h (hk-seed h (put m slot stop) 0 0) 0)) (limit (at m slot)))
+      (if (fx= limit stop) m (hk-phases h (hk-roots h m 0 limit)))))
+
+  ;; Materializes sorted pairs once, after all augmentations.
+  (def- hk-result ((m i64-vec) (u i64) (count i64) (acc (list (tuple i64 i64)))) -> Matching
+    (if (fx< u 0) (make-matching count acc)
+      (let ((v (at m u)))
+        (if (fx< v 0) (hk-result m (fx- u 1) count acc)
+          (hk-result m (fx- u 1) (fx+ count 1) (cons (vec u v) acc))))))
+
+  ;; Hopcroft-Karp matches pairs across two independently numbered vertex spaces.
+  (def (graph-bipartite-matching a b c) ((n-left a) (n-right b) (edges c)) -> (res/Result Matching str)
+    (if (not (and (in-range n-left 0 200000) (in-range n-right 0 200000)
+                  (fx<= (fx+ (int n-left) (int n-right)) 200000)))
+      (res/Err "graph: bipartite vertex count out of range (total 0..200000)")
+      (let ((nl (int n-left)) (nr (int n-right)))
+        (match (parse-input edges nl nr 'matching)
+          ((res/Err msg) (res/Err msg))
+          ((res/Ok input)
+           (let* ((h (hk-layout (build-csr input nl nil) nr))
+                  (m (hk-phases h (i64-vec-make (fx+ (hk-meta h) 2) -1))))
+             (res/Ok (hk-result m (fx- nl 1) 0 nil))))))))
+
+  ;; Residual CSR rows index stable arc IDs. Each pair (2e, 2e+1) shares one input edge.
+  (struct Residual (n i64) (offsets i64-vec) (arcs i64-vec) (to i64-vec))
+
+  ;; Capacity slots follow six vertex segments: level, queue/frame, cursor, path arc, min low/high.
+  (def- flow-cap ((n i64) (arc i64)) -> i64
+    (requires (and (<= 0 n) (<= n 200000) (<= 0 arc) (<= arc 2000000)))
+    (ensures (and (<= 0 result) (<= result 5200000)))
+    (fx+ (fx* 6 n) (fx* 2 arc)))
+
+  ;; Low limbs are base 2^32, so even a carry fits comfortably in a fixnum.
+  (def- limb-mask () -> i64 4294967295)
+
+  ;; Packs the full integer only at the API boundary, where packed vectors accept BigInts.
+  (def- store-wide ((v !i64-vec) (i i64) (lo i64) (hi i64)) -> !i64-vec
+    (put v i (+ (* hi 4294967296) lo)))
+
+  ;; Reports the source-reachable residual vertices in ascending order.
+  (def- flow-side ((m i64-vec) (u i64) (acc (list i64))) -> (list i64)
+    (if (fx< u 0) acc
+      (flow-side m (fx- u 1) (if (fx< (at m u) 0) acc (cons u acc)))))
+
+  ;; Reverse residual capacity equals the flow on its own original edge, even for antiparallel edges.
+  (def- flow-output ((m i64-vec) (out !i64-vec) (n i64) (i i64) (end i64)) -> !i64-vec
+    (if (fx= i end) out
+      (let ((slot (flow-cap n (fx+ (fx* 2 i) 1))))
+        (flow-output m (store-wide out i (at m slot) (at m (fx+ slot 1))) n (fx+ i 1) end))))
+
+  ;; Copies untouched CSR starts into current arcs and clears levels for the next BFS.
+  (def- flow-reset ((net Residual) (m !i64-vec) (u i64)) -> !i64-vec
+    (let ((n (residual-n net)))
+      (if (fx= u n) m
+        (flow-reset net (put (put m u -1) (fx+ (fx* 2 n) u) (at (residual-offsets net) u)) (fx+ u 1)))))
+
+  ;; Only positive-capacity residual arcs can discover a vertex in the level graph.
+  (def- flow-bfs-edges ((net Residual) (m !i64-vec) (i i64) (end i64) (level i64) (tail i64)) -> !i64-vec
+    (let ((n (residual-n net)))
+      (if (fx= i end) (put m (fx- (len m) 1) tail)
+        (let* ((a (at (residual-arcs net) i)) (v (at (residual-to net) a)) (c (flow-cap n a)))
+          (if (and (fx< (at m v) 0) (fx> (fxor (at m c) (at m (fx+ c 1))) 0))
+            (flow-bfs-edges net (put (put m v level) (fx+ n tail) v) (fx+ i 1) end level (fx+ tail 1))
+            (flow-bfs-edges net m (fx+ i 1) end level tail))))))
+
+  ;; Full BFS also gives the min-cut certificate when the sink is unreachable.
+  (def- flow-bfs ((net Residual) (m !i64-vec) (head i64) (tail i64)) -> !i64-vec
+    (if (fx= head tail) m
+      (let* ((u (at m (fx+ (residual-n net) head))) (off (residual-offsets net))
+             (next-level (fx+ (at m u) 1))
+             ((m !i64-vec) (flow-bfs-edges net m (at off u) (at off (fx+ u 1)) next-level tail))
+             (next-tail (at m (fx- (len m) 1))))
+        (flow-bfs net m (fx+ head 1) next-tail))))
+
+  ;; Subtracts the bottleneck from each path arc and adds it to its opposite residual arc.
+  (def- flow-push ((n i64) (m !i64-vec) (d i64) (lo i64) (hi i64)) -> !i64-vec
+    (if (fx< d 0) m
+      (let* ((arc (at m (fx+ (fx* 3 n) d))) (a (flow-cap n arc)) (b (flow-cap n (fxxor arc 1)))
+             (f (fx- (at m a) lo)) (r (fx+ (at m b) lo))
+             (fh (fx+ (fx- (at m (fx+ a 1)) hi) (fxshr f 32)))
+             (rh (fx+ (fx+ (at m (fx+ b 1)) hi) (fxshr r 32)))
+             ((m !i64-vec) (put (put m a (fxand f (limb-mask))) (fx+ a 1) fh))
+             ((m !i64-vec) (put (put m b (fxand r (limb-mask))) (fx+ b 1) rh)))
+        (flow-push n m (fx- d 1) lo hi))))
+
+  ;; Explicit current-arc DFS finds blocking flow without recursion on the host call stack.
+  (def- flow-walk ((net Residual) (m !i64-vec) (src i64) (sink i64) (d i64) (sum-lo i64) (sum-hi i64)) -> (res/Result Flow str)
+    (let* ((n (residual-n net)) (u (at m (fx+ n d)))
+           (bi (fx+ (fx* 4 n) d)) (lo (at m bi)) (hi (at m (fx+ bi n))))
+      (if (fx= u sink)
+        (let* ((low (fx+ sum-lo lo)) (high (fx+ (fx+ sum-hi hi) (fxshr low 32))))
+          (if (fx> high 2147483647) (res/Err "graph: maximum flow exceeds signed 64-bit range")
+            (flow-walk net (flow-push n m (fx- d 1) lo hi) src sink 0 (fxand low (limb-mask)) high)))
+        (let* ((ci (fx+ (fx* 2 n) u)) (i (at m ci)))
+          (cond
+            ((fx= i (at (residual-offsets net) (fx+ u 1)))
+             (if (fx= d 0) (flow-phase net m src sink sum-lo sum-hi)
+               (flow-walk net (put m u -1) src sink (fx- d 1) sum-lo sum-hi)))
+            (t (let* ((arc (at (residual-arcs net) i)) (v (at (residual-to net) arc)) (c (flow-cap n arc))
+                      (cl (at m c)) (ch (at m (fx+ c 1))))
+                 (if (and (fx> (fxor cl ch) 0) (fx= (at m v) (fx+ 1 (at m u))))
+                   (let* ((smaller (or (fx< ch hi) (and (fx= ch hi) (fx< cl lo)))) (next (fx+ d 1))
+                          ((m !i64-vec) (put (put m (fx+ (fx* 3 n) d) arc) (fx+ n next) v))
+                          ((m !i64-vec) (put (put m (fx+ bi 1) (if smaller cl lo)) (fx+ (fx+ bi n) 1) (if smaller ch hi))))
+                     (flow-walk net m src sink next sum-lo sum-hi))
+                   (flow-walk net (put m ci (fx+ i 1)) src sink d sum-lo sum-hi)))))))))
+
+  ;; The terminal BFS and reverse arc capacities supply both optimality certificates.
+  (def- flow-result ((net Residual) (m i64-vec) (lo i64) (hi i64)) -> Flow
+    (let ((n (residual-n net)) (edges (fxshr (len (residual-arcs net)) 1)))
+      (make-flow (store-wide (i64-vec-make 1 0) 0 lo hi) (flow-side m (fx- n 1) nil)
+        (flow-output m (i64-vec-make edges 0) n 0 edges))))
+
+  ;; Each successful blocking phase strictly increases the shortest residual source-to-sink distance.
+  (def- flow-phase ((net Residual) (m !i64-vec) (src i64) (sink i64) (lo i64) (hi i64)) -> (res/Result Flow str)
+    (let* ((n (residual-n net)) ((m !i64-vec) (flow-reset net m 0))
+           ((m !i64-vec) (flow-bfs net (put (put m src 0) n src) 0 1)))
+      (if (fx< (at m sink) 0)
+        (res/Ok (flow-result net m lo hi))
+        (flow-walk net (put (put (put m n src) (fx* 4 n) (limb-mask)) (fx* 5 n) 2147483647) src sink 0 lo hi))))
+
+  ;; Scatters forward and reverse arcs by row, retaining the input-order residual pair IDs.
+  (def- residual-fill ((es (list Edge)) (n i64) (src i64) (sink i64) (a i64) (off !i64-vec)
+                        (arcs !i64-vec) (to !i64-vec) (m !i64-vec)) -> (res/Result Flow str)
+    (if (null es) (flow-phase (make-residual n (put off n (len arcs)) arcs to) m src sink 0 0)
+      (let* ((e (car es)) (u (edge-u e)) (v (edge-v e)) (w (edge-w e)) (rev (fx+ a 1))
+             (i (fx- (at off u) 1)) ((off !i64-vec) (put off u i)) (j (fx- (at off v) 1))
+             (c (flow-cap n a)))
+        (residual-fill (cdr es) n src sink (fx- a 2) (put off v j)
+          (put (put arcs i a) j rev) (put (put to a v) rev u)
+          (put (put m c (mod w 4294967296)) (fx+ c 1) (/ w 4294967296))))))
+
+  ;; Solves a directed network with exact signed 64-bit capacities, returning flow and cut certificates.
+  (def (graph-dinic-max-flow a b c d) ((n a) (edges b) (source c) (sink d)) -> (res/Result Flow str)
+    (cond
+      ((not (in-range n 0 200000)) (res/Err "graph: vertex count out of range (0..200000)"))
+      ((not (valid-vertex source (int n))) (res/Err "graph: source vertex out of range"))
+      ((not (valid-vertex sink (int n))) (res/Err "graph: sink vertex out of range"))
+      ((fx= (int source) (int sink)) (res/Err "graph: source and sink must differ"))
+      (t (let ((n (int n)))
+           (match (parse-input edges n n 'capacity)
+             ((res/Err msg) (res/Err msg))
+             ((res/Ok input)
+              (let* ((es (input-edges input)) (arcs (fx* 2 (input-count input)))
+                     ((off !i64-vec) (prefix-ends (degrees es (i64-vec-make (fx+ n 1) 0) t) 0 n 0))
+                     ((m !i64-vec) (i64-vec-make (fx+ (flow-cap n arcs) 1) 0)))
+                (residual-fill es n (int source) (int sink) (fx- arcs 2) off
+                  (i64-vec-make arcs 0) (i64-vec-make arcs 0) m))))))))
+)

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1035 fns, 0 structs | 115 effectful]
+# [Alien pure view (python) | 1085 fns, 0 structs | 117 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -601,7 +601,9 @@ def xa_init_preintern_qelems(xs, slot, maxs, w, mod):
 def xa_init_preintern_qmap(pairs, slot, maxs, w, mod):
     return xa_init_preintern_qval(pairs, slot, maxs, al_wrap((w + 2)), mod)
 
-# Pre-intern a quoted vector literal's elements and compute exact stack-slot watermark.
+# Pre-intern a quoted vector literal's elements and compute exact stack-slot watermark: a staged literal
+# (`xa-init-qvec-staged-p`) holds its `n` elements in slots `slot..slot+n-1`, an in-place one only its heap vector in
+# `slot`, and its elements build above those slots.
 def xa_init_preintern_qvec(elems, slot, maxs, w, mod):
     if (xa_chk_plen(elems, 0) < 0):
         raise RuntimeError("Malformed vector literal: improper argument list")
@@ -610,7 +612,7 @@ def xa_init_preintern_qvec(elems, slot, maxs, w, mod):
         if al_num_eq(n, 0):
             return [maxs, al_wrap((w + 3)), mod]
         else:
-            slot1 = al_wrap((slot + n))
+            slot1 = (al_wrap((slot + n)) if al_truthy(xa_init_qvec_staged_p(slot, n)) else al_wrap((slot + 1)))
             max1 = (slot1 if (slot1 > maxs) else maxs)
             return xa_init_preintern_qelems(elems, slot1, max1, al_wrap((w + 3)), mod)
 
@@ -693,16 +695,46 @@ def xa_init_emit_qvec_loop_buf(elems, sl, slot1, qenv, acc):
         __th_3 = cons([3, 5, xa_slot_off(sl), 0], __th_2)
         return xa_init_emit_qvec_loop_buf(tail(elems), al_wrap((sl - 1)), slot1, qenv, __th_3)
 
-# Emit a quoted vector literal `#(...)` into rax as pre-normalized numeric IR onto a reverse accumulator.
+# Emit a quoted vector literal `#(...)` into rax as pre-normalized numeric IR onto a reverse accumulator. A literal too
+# wide for init-frame staging (`xa-init-qvec-staged-p`) is built in place by `xa-init-emit-qvec-heap-buf`.
 def xa_init_emit_qvec_buf(elems, slot, qenv, acc):
     n = xa_list_len(elems)
     if al_num_eq(n, 0):
         return cons([9, "rt_b_vec"], cons([4, 6, 0], cons([4, 7, 0], acc)))
-    else:
+    elif al_truthy(xa_init_qvec_staged_p(slot, n)):
         slot1 = al_wrap((slot + n))
         topsl = al_wrap((slot1 - 1))
         a1 = xa_init_emit_qvec_loop_buf(elems, topsl, slot1, qenv, acc)
         return cons([9, "rt_b_vec"], cons([14, 6, 5, xa_slot_off(topsl)], cons([4, 7, n], a1)))
+    else:
+        return xa_init_emit_qvec_heap_buf(elems, n, slot, qenv, acc)
+
+# Emit an in-place quoted vector build as pre-normalized numeric IR: `rt_w2p_alloc_vec_nil` allocates the nil-filled
+# `n`-element vector (from the old generation when it outgrows the nursery) into GC slot `slot`, then every element,
+# built above that slot, is stored through the `rt_rem_slot` write barrier at the vector's current address, reloaded
+# from the slot after each build since a collection may move it. Leaves the vector in rax.
+def xa_init_emit_qvec_heap_buf(elems, n, slot, qenv, acc):
+    voff = xa_slot_off(slot)
+    __th_1 = acc
+    __th_2 = cons([4, 7, n], __th_1)
+    __th_3 = cons([9, "rt_w2p_alloc_vec_nil"], __th_2)
+    __th_4 = cons([3, 5, voff, 0], __th_3)
+    __th_5 = xa_init_emit_qvec_heap_loop_buf(elems, 0, voff, al_wrap((slot + 1)), qenv, __th_4)
+    return cons([2, 0, 5, voff], __th_5)
+
+# Store quoted vector elements `i..` into the heap vector rooted at `[rbp+voff]`: build the element into rsi (nested
+# data uses slots from `slot1`), load the vector, point rdi at its element `i` (tagged address + 16 - 5 + 8i) and
+# call `rt_rem_slot`, which stores and records the slot when an old-generation vector receives a nursery object.
+def xa_init_emit_qvec_heap_loop_buf(elems, i, voff, slot1, qenv, acc):
+    if (elems is None):
+        return acc
+    else:
+        __th_1 = acc
+        __th_2 = xa_init_emit_qval_dst(head(elems), 6, slot1, qenv, __th_1)
+        __th_3 = cons([2, 7, 5, voff], __th_2)
+        __th_4 = cons([11, 7, al_wrap((11 + al_wrap((8 * i))))], __th_3)
+        __th_5 = cons([9, "rt_rem_slot"], __th_4)
+        return xa_init_emit_qvec_heap_loop_buf(tail(elems), al_wrap((i + 1)), voff, slot1, qenv, __th_5)
 
 # Emit a quoted list's right-to-left `rt_b_cons` loop directly as pre-normalized numeric IR, keeping atom-car
 # steps in registers (`mov rsi, rax`) and spilling to GC-rooted `[rbp+toff]` only before compound-car calls.
@@ -923,7 +955,8 @@ def xa_init_build_qvec_loop(elems, sl, ctx, mod):
         m1 = xa_emit(tail(rr), mov_mr(5, xa_slot_off(sl), 0))
         return xa_init_build_qvec_loop(tail(elems), (sl - 1), ctx1, m1)
 
-# Emit startup code constructing a quoted `#(...)` vector literal via `rt_b_vec`.
+# Emit startup code constructing a quoted `#(...)` vector literal via `rt_b_vec`, or in place
+# (`xa-init-build-qvec-heap`) when its elements would overrun the init-frame staging budget.
 def xa_init_build_qvec(elems, ctx, mod):
     if (xa_chk_plen(elems, 0) < 0):
         raise RuntimeError("Malformed vector literal: improper argument list")
@@ -931,6 +964,8 @@ def xa_init_build_qvec(elems, ctx, mod):
         n = xa_list_len(elems)
         if al_equal(n, 0):
             return xa_init_build_qvec0_in(ctx, mod)
+        elif (not al_truthy(xa_init_qvec_staged_p(xa_fnctx_xfcslot(ctx), n))):
+            return xa_init_build_qvec_heap(elems, n, ctx, mod)
         else:
             saved = xa_fnctx_xfcslot(ctx)
             sp = xa_ctx_alloc_slots(n, ctx)
@@ -943,6 +978,37 @@ def xa_init_build_qvec(elems, ctx, mod):
                 ctx2,
                 xa_emit(xa_emit(tail(ev), mov_ri(7, n)), lea_rm(6, 5, xa_slot_off(topsl)), call("rt_b_vec"))
             )
+
+# Emit startup code building a quoted vector literal too wide for init-frame staging (`xa-init-qvec-staged-p`) in
+# place: `rt_w2p_alloc_vec_nil` allocates it nil-filled into one reserved GC slot, then each element, built above that
+# slot, is stored through the `rt_rem_slot` barrier at the vector's current (reloaded) address. Leaves it in rax.
+def xa_init_build_qvec_heap(elems, n, ctx, mod):
+    saved = xa_fnctx_xfcslot(ctx)
+    sp = xa_ctx_alloc_slot(ctx)
+    voff = xa_slot_off(head(sp))
+    m1 = xa_emit(mod, mov_ri(7, n), call("rt_w2p_alloc_vec_nil"), mov_mr(5, voff, 0))
+    ev = xa_init_build_qvec_heap_loop(elems, 0, voff, tail(sp), m1)
+    ctx2 = xa_ctx_restore_slot(saved, head(ev))
+    return cons(ctx2, xa_emit(tail(ev), mov_rm(0, 5, voff)))
+
+# Emit startup code storing quoted vector elements `i..` into the heap vector rooted at `[rbp+voff]`: build the
+# element into rax, move it to rsi, point rdi at element `i` of the reloaded vector (tagged address + 16 - 5 + 8i)
+# and call `rt_rem_slot`, which stores it and records the slot when an old-generation vector gets a nursery object.
+def xa_init_build_qvec_heap_loop(elems, i, voff, ctx, mod):
+    if (elems is None):
+        return cons(ctx, mod)
+    else:
+        saved = xa_fnctx_xfcslot(ctx)
+        rr = xa_init_build_qval(head(elems), ctx, mod)
+        ctx1 = xa_ctx_restore_slot(saved, head(rr))
+        m1 = xa_emit(
+            tail(rr),
+            mov_rr(6, 0),
+            mov_rm(7, 5, voff),
+            add_ri(7, al_wrap((11 + al_wrap((8 * i))))),
+            call("rt_rem_slot")
+        )
+        return xa_init_build_qvec_heap_loop(tail(elems), al_wrap((i + 1)), voff, ctx1, m1)
 
 # Fast path emitting startup construction of an empty quoted vector `#()`.
 def xa_init_build_qvec0_in(ctx, mod):
@@ -1287,8 +1353,82 @@ def xa_emit_data_prof_table(mod, acc):
     else:
         return xa_emit_data_prof_loop(xa_cmod_xcmfunord(mod), mod, b1)
 
-# Assemble the entire user `.data` IR section: GC-root global ranges, strings, jump tables, closures, exports, and prof table.
-def xa_build_user_data(mod):
+# Read whole literal qword records; a relocation or any other directive ends the run.
+def xa_air_pool_qwords(xs, words):
+    if (pairp(xs) and al_eq(caar(xs), 46) and numberp(head(tail(head(xs))))):
+        return xa_air_pool_qwords(tail(xs), cons(head(tail(head(xs))), words))
+    else:
+        return cons(words, xs)
+
+# Compare full payloads after the first-word lookup: distinct tables can share the same first word.
+def xa_air_pool_qwords_find(words, bucket):
+    if (bucket is None):
+        return None
+    elif al_equal(words, caar(bucket)):
+        return cdar(bucket)
+    else:
+        return xa_air_pool_qwords_find(words, tail(bucket))
+
+# Move one already-validated literal run onto the reversed output.
+def xa_air_pool_qwords_copy(xs, end, acc):
+    if al_eq(xs, end):
+        return acc
+    else:
+        return xa_air_pool_qwords_copy(tail(xs), end, cons(head(xs), acc))
+
+# Pool large backend-generated numeric constants, leaving addresses, strings, boxed data and mutable globals alone.
+# Both native backends emit an align8/xb*_dr_ label/qword run for an address of an immutable raw data literal.
+def xa_air_pool_raw_data_loop(xs, table, aliases, acc):
+    if (xs is None):
+        return cons(aliases, acc)
+    else:
+        f = head(xs)
+        lab = head(tail(xs))
+        nm = (head(tail(lab)) if al_eq(head(lab), 0) else None)
+        body = tail(tail(xs))
+        if (al_eq(head(f), 50) and
+            stringp(nm) and
+            (al_truthy(string_eq_at(nm, 0, "xbx_dr_")) or al_truthy(string_eq_at(nm, 0, "xba_dr_"))) and
+            al_eq(caar(body), 46)):
+            run = xa_air_pool_qwords(body, None)
+            words = head(run)
+            rest = tail(run)
+            acc1 = cons(lab, cons(f, acc))
+            if ((xa_list_len(words) >= 16) and
+                ((rest is None) or al_eq(caar(rest), 50) or al_eq(caar(rest), 0))):
+                key = head(tail(head(body)))
+                bucket = table.get(key)
+                canon = xa_air_pool_qwords_find(words, bucket)
+                if (canon is None):
+                    return xa_air_pool_raw_data_loop(rest, map_put(table, key, cons(cons(words, nm), bucket)), aliases, xa_air_pool_qwords_copy(body, rest, acc1))
+                else:
+                    return xa_air_pool_raw_data_loop(rest, table, map_put(aliases, canon, cons(lab, aliases.get(canon))), cons(f, acc))
+            else:
+                return xa_air_pool_raw_data_loop(rest, table, aliases, xa_air_pool_qwords_copy(body, rest, acc1))
+        else:
+            return xa_air_pool_raw_data_loop(tail(xs), table, aliases, cons(f, acc))
+
+# Bind every original relocation target at its canonical payload. Put aliases before the canonical label so the
+# canonical symbol still spans the full record in object symbol tables.
+def xa_air_pool_raw_data_aliases(xs, aliases, acc):
+    if (xs is None):
+        return acc
+    else:
+        f = head(xs)
+        more = (aliases.get(head(tail(f))) if al_eq(head(f), 0) else None)
+        return xa_air_pool_raw_data_aliases(tail(xs), aliases, xa_rev_prepend(more, cons(f, acc)))
+
+# Convert reversed data IR to forward order, sharing raw runtime constants without changing code or relocations.
+def xa_air_pool_raw_data(xs):
+    r = xa_air_pool_raw_data_loop(reverse(xs), {}, {}, None)
+    aliases = head(r)
+    if al_num_eq(al_len(aliases), 0):
+        return reverse(xs)
+    else:
+        return xa_air_pool_raw_data_aliases(tail(r), aliases, None)
+
+# Assemble user data, optionally pooling native AOT runtime constants before relocation layout.
+def xa_build_user_data_opts(mod, pool_p):
     rbigs = reverse(xa_cmod_xcmbigord(mod))
     rsyms = reverse(xa_cmod_xcmsymord(mod))
     d0 = xa_asm(None, label("xa_user_globals_start"))
@@ -1304,7 +1444,14 @@ def xa_build_user_data(mod):
     d6 = xa_emit_data_symstrs(rsyms, mod, d5)
     d7 = xa_emit_data_bigstrs(rbigs, mod, d6)
     d8 = xa_emit_data_strs(reverse(xa_cmod_xcmstrord(mod)), mod, d7)
-    d8b = xa_rev_prepend(reverse(xa_cmod_xcmdata(mod)), d8)
+    d8b = xa_rev_prepend(
+        (
+            xa_air_pool_raw_data(xa_cmod_xcmdata(mod))
+            if al_truthy(pool_p)
+            else reverse(xa_cmod_xcmdata(mod))
+        ),
+        d8
+    )
     d9 = xa_emit_data_fnclos(xa_cmod_xcmfunord(mod), mod, d8b)
     d10 = xa_asm(d9, label("xa_exports_table"))
     expnames = xa_export_names_for(mod)
@@ -1316,6 +1463,14 @@ def xa_build_user_data(mod):
     __th_6 = xa_emit_exports_term_onto(__th_5)
     __th_7 = xa_emit_data_prof_table(mod, __th_6)
     return reverse(__th_7)
+
+# Preserve the original data layout for JIT and other emitters not using the portable AOT constant pool.
+def xa_build_user_data(mod):
+    return xa_build_user_data_opts(mod, None)
+
+# Select pooling only for native AOT finalization; code and labels have all been collected at this point.
+def xa_build_user_data_pooled(mod):
+    return xa_build_user_data_opts(mod, True)
 
 # Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.
 def xa_peephole_for_mod(insts, mod):
@@ -10384,6 +10539,28 @@ def xa_air_shake_all_std(mod):
         v = tail(tail(tail(mod)))
         return xa_cmod_with_v(mod, map_put(v, 1, kept))
 
+# Root user exports and implicit trait dispatch, but not compiler-injected stdlib helpers merely because
+# their definitions are public. A user override of a public stdlib name remains a normal export.
+def xa_air_shake_pub_roots(names, locals, st, acc):
+    if (names is None):
+        return reverse(acc)
+    else:
+        nm = head(names)
+        local_p = xa_sb_get_val(nm, locals)
+        keep = al_or(
+            xa_trm_impl_fn_p(nm),
+            lambda: (
+                (
+                    True
+                    if (not al_truthy(xa_air_embedded_std_fn_p(nm, locals)))
+                    else (xa_sb_get_val((" ?user_std:" + nm), st) if al_truthy(xa_pub_std_name_p(nm)) else None)
+                )
+                if (local_p is None)
+                else None
+            )
+        )
+        return xa_air_shake_pub_roots(tail(names), locals, st, (cons(nm, acc) if al_truthy(keep) else acc))
+
 # Tree-shake a scanned module for AIR compilation, retaining user roots (or explicit exports) plus required
 # stdlib hook roots, and every lowered Wave-T9C impl method the unit defines.
 def xa_air_shake_mod(mod, force_2, std_roots, keep_all_std_p):
@@ -10406,21 +10583,25 @@ def xa_air_shake_mod(mod, force_2, std_roots, keep_all_std_p):
                 r0
             )
         elif (exps is None):
-            return xa_shake_mod_finish(mod1, xa_trm_pub_impl_roots(mod1), r0)
+            tt = xa_cmod_typtbl(mod1)
+            st = (None if (tt is None) else head(tail(tt)))
+            pubs = xa_air_shake_pub_roots(xa_cmod_xcmfunord(mod1), xa_cmod_xcmlocals(mod1), st, None)
+            return xa_shake_mod_finish(mod1, pubs, r0)
         else:
             return xa_shake_mod_finish(mod1, exps, r0)
 
-# Collect, in source order, the user (non-embedded-stdlib) functions of `names` missing from `kept`, the
-# order-preserving subsequence of `names` that tree-shaking retained.
-def xa_air_dropped_user_fns(names, kept, locals, acc):
+# Collect, in source order, user functions missing from the retained subsequence. A user override of a
+# prelude name is still user code and must go through the same dead-definition checking.
+def xa_air_dropped_user_fns(names, kept, locals, st, acc):
     if (names is None):
         return reverse(acc)
     elif (pairp(kept) and al_equal(head(names), head(kept))):
-        return xa_air_dropped_user_fns(tail(names), tail(kept), locals, acc)
-    elif al_truthy(xa_air_embedded_std_fn_p(head(names), locals)):
-        return xa_air_dropped_user_fns(tail(names), kept, locals, acc)
+        return xa_air_dropped_user_fns(tail(names), tail(kept), locals, st, acc)
+    elif (al_truthy(xa_air_embedded_std_fn_p(head(names), locals)) and
+        (not al_truthy(xa_sb_get_val((" ?user_std:" + head(names)), st)))):
+        return xa_air_dropped_user_fns(tail(names), kept, locals, st, acc)
     else:
-        return xa_air_dropped_user_fns(tail(names), kept, locals, cons(head(names), acc))
+        return xa_air_dropped_user_fns(tail(names), kept, locals, st, cons(head(names), acc))
 
 # Check user defs the reachability shake dropped (`-O1` name/arity checks, static types, `--strict-types`) like
 # `--no-shake` and `--jit-aln`; an explicit `(export ...)` list drops unexported defs in every mode, so it is skipped.
@@ -10430,7 +10611,9 @@ def xa_air_check_dropped_user_fns(mod1u, mod1s):
     if (al_eq(names, kept) or (not (xa_cmod_xcmexports(mod1u) is None))):
         return True
     else:
-        dead = xa_air_dropped_user_fns(names, kept, xa_cmod_xcmlocals(mod1u), None)
+        tt = xa_cmod_typtbl(mod1u)
+        st = (None if (tt is None) else head(tail(tt)))
+        dead = xa_air_dropped_user_fns(names, kept, xa_cmod_xcmlocals(mod1u), st, None)
         if (dead is None):
             return True
         else:
@@ -10514,7 +10697,7 @@ def xa_air_prep_cmod_head(forms, caps_str, shk, prof, pure, o2, contracts, trace
         )
     )
     pforms = xa_prep_forms_opts(uforms, need_embed, allow_stash)
-    std_roots0 = xa_air_std_roots(no_std_hooks_p, hmask, tfn)
+    std_roots0 = xa_air_std_roots(no_std_hooks_p, (0 if (al_truthy(shk) and al_truthy(no_std_hooks_p)) else hmask), tfn)
     std_roots = (cons("xa-std-proper-list-p", std_roots0) if al_truthy(needs_plp) else std_roots0)
     mod0a = xa_cmod_new()
     xcmo2 = ([o2, None, None, cflags] if (al_truthy(o2) or (not (cflags is None))) else None)
@@ -12249,8 +12432,8 @@ def xa_air_m4b_rt_data_pal_for(td):
     else:
         return xa_air_m4b_rt_data_pal()
 
-# Emit the M4b `_start` entry: pre-scan GC/worker flags, mmap TC+nursery, detect CPU features, run init, dispatch `xa-cli-main` or `--call`.
-def xa_air_m4b_tramp_start_ir(acc):
+# Set up the native thread/heap and find xa-cli-main in the finished export table.
+def xa_air_m4b_tramp_start_prefix_ir(acc):
     return xa_asm(
         acc,
         label("_start"),
@@ -12419,8 +12602,13 @@ def xa_air_m4b_tramp_start_ir(acc):
         lea_rip(7, "xa_exports_table"),
         lea_rip(6, "m4b_cstr_xa_cli_main"),
         call("rt_find_export"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_nocli"),
+        cmp_ri(0, 0)
+    )
+
+# Call the custom CLI and preserve its exit status, profiling and GC-stat epilogue.
+def xa_air_m4b_tramp_start_custom_ir(acc):
+    return xa_asm(
+        acc,
         mov_rr(7, 0),
         mov_ri(6, 0),
         mov_rr(2, 4),
@@ -12444,7 +12632,13 @@ def xa_air_m4b_tramp_start_ir(acc):
         jcc("ne", ".Lm4b_do_exit"),
         mov_rr(7, 14),
         sar_ri(7, 3),
-        jmp(".Lm4b_do_exit"),
+        jmp(".Lm4b_do_exit")
+    )
+
+# Validate generic runtime flags and dispatch --call, --jit-aln, the REPL or compile daemon.
+def xa_air_m4b_tramp_start_generic_ir(acc):
+    return xa_asm(
+        acc,
         label(".Lm4b_nocli"),
         call("rt_cli_validate_flags"),
         call("m4b_run_cli_call"),
@@ -12459,7 +12653,13 @@ def xa_air_m4b_tramp_start_ir(acc):
         mov_rrip(0, "m4b_opt_gcstats"),
         cmp_ri(0, 0),
         jcc("e", ".Lm4b_exit0"),
-        call("m4b_print_gc_stats"),
+        call("m4b_print_gc_stats")
+    )
+
+# Terminate with the selected status, or report startup heap mapping failure.
+def xa_air_m4b_tramp_start_exit_ir(acc):
+    return xa_asm(
+        acc,
         label(".Lm4b_exit0"),
         mov_ri(7, 0),
         label(".Lm4b_do_exit"),
@@ -14318,8 +14518,14 @@ def xa_air_m4b_tramp_shani_ir(acc):
         ret()
     )
 
-# Concatenate all seven M4b x86-64 assembly trampoline blocks into a single forward IR list.
-def xa_air_m4b_trampoline_ir():
+# Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
+def xa_air_m4b_trampoline_ir_opts(cli_main_p):
+    a0 = xa_air_m4b_tramp_start_prefix_ir(None)
+    a1 = xa_asm(a0, jcc("e", (".Lm4b_exit0" if al_truthy(cli_main_p) else ".Lm4b_nocli")))
+    a2 = xa_air_m4b_tramp_start_custom_ir(a1)
+    a3 = (a2 if al_truthy(cli_main_p) else xa_air_m4b_tramp_start_generic_ir(a2))
+    a4 = xa_air_m4b_tramp_cli_helpers_ir(xa_air_m4b_tramp_start_exit_ir(a3))
+    a5 = (a4 if al_truthy(cli_main_p) else xa_air_m4b_tramp_cli_call_ir(a4))
     return reverse(
         (
             lambda __th_1:
@@ -14327,20 +14533,15 @@ def xa_air_m4b_trampoline_ir():
                     lambda __th_2:
                         (
                             lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        (
-                                            lambda __th_5:
-                                                (
-                                                    lambda __th_6:
-                                                        (lambda __th_7: xa_air_m4b_tramp_shani_ir(__th_7))(xa_air_m4b_tramp_par_sb_ir(__th_6))
-                                                )(xa_air_m4b_tramp_try_unwind_ir(__th_5))
-                                        )(xa_air_m4b_tramp_clo_ir(__th_4))
-                                )(xa_air_m4b_tramp_cli_call_ir(__th_3))
-                        )(xa_air_m4b_tramp_cli_helpers_ir(__th_2))
-                )(xa_air_m4b_tramp_start_ir(__th_1))
-        )(None)
+                                (lambda __th_4: xa_air_m4b_tramp_shani_ir(__th_4))(xa_air_m4b_tramp_par_sb_ir(__th_3))
+                        )(xa_air_m4b_tramp_try_unwind_ir(__th_2))
+                )(xa_air_m4b_tramp_clo_ir(__th_1))
+        )(a5)
     )
+
+# General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.
+def xa_air_m4b_trampoline_ir():
+    return xa_air_m4b_trampoline_ir_opts(None)
 
 # Smallest cons-cell count for which a quoted datum skips startup construction and ships as a lazily fixed static
 # image; it is far above every quote of the tools and benchmarks, so only compiler-sized runtime ASTs qualify.
@@ -14802,12 +15003,13 @@ def xa_air_m4b_compile_init_program_qs(cmod, top_fn, sst):
         sst2 = xa_stream_add_ir(xa_qs_routines_ir(), 4194304, tail(ipr))
         return cons(cons(head(ipr), sst2), xa_qs_data(al_at(ir, 0), reverse(al_at(st1, 2)), qmod1))
 
-# `xa-build-user-data` followed by the static image records `qsd` (nil when the module has none).
+# Build pooled AOT data, then append the separately laid-out static quote images when present.
 def xa_air_m4b_user_data_qs(mod, qsd):
+    data = xa_build_user_data_pooled(mod)
     if (qsd is None):
-        return xa_build_user_data(mod)
+        return data
     else:
-        return xa_append_fast(xa_build_user_data(mod), qsd)
+        return xa_append_fast(data, qsd)
 
 # Compile `xa_init_program` for M4b ELF binaries, honoring `rt_opt_sbworker` skip and 16-byte stack alignment.
 def xa_air_m4b_compile_init_program(cmod, top_fn, sst):
@@ -14892,7 +15094,8 @@ def xa_air_m4b_merge_bclos_loop(xs, seen, acc):
 def xa_air_m4b_merge_bclos(a, b):
     return xa_air_m4b_merge_bclos_loop(xa_append_fast(a, b), {}, None)
 
-# Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program.
+# Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program
+# (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
 def xa_air_m4b_static_rt_roots():
     return [
         "rt_gc_run",
@@ -14912,39 +15115,71 @@ def xa_air_m4b_static_rt_roots():
         "rt_w1s_init_heap",
         "rt_freeze_const_globals",
         "rt_find_export",
-        "rt_b_format_sexp",
         "rt_write_cstr",
         "rt_write_all",
-        "rt_b_string_to_number",
-        "rt_b_number_to_string",
         "rt_w1s_str_from_cstr",
         "rt_b_cons",
         "rt_b_reverse",
-        "rt_b_parse_lisp",
-        "rt_cli_args_list",
-        "rt_b_car",
-        "rt_apply_list",
         "rt_cstr_to_num",
-        "rt_w2s_cstr_len",
+        "rt_b_f64",
         "rt_prim_oob",
         "rt_sb_stack_err",
         "rt_alloc",
         "rt_alloc_slow",
         "rt_rem_slot",
-        "rt_cli_file_arg",
-        "rt_cli_aln_file_arg",
-        "rt_cli_aln_manifest",
+        "rt_w2p_alloc_vec_nil",
         "rt_cli_env_telemetry",
-        "rt_cli_validate_flags",
-        "rt_cli_run_repl",
-        "rt_cli_run_comp_daemon",
-        "rt_cli_emit_result",
         "rt_print_profile"
     ]
 
+# Runtime calls only the generic startup dispatcher emits; an exported xa-cli-main already owns argument handling.
+def xa_air_m4b_generic_cli_roots():
+    return [
+        "rt_b_format_sexp",
+        "rt_b_string_to_number",
+        "rt_b_number_to_string",
+        "rt_b_parse_lisp",
+        "rt_cli_args_list",
+        "rt_b_car",
+        "rt_apply_list",
+        "rt_w2s_cstr_len",
+        "rt_cli_file_arg",
+        "rt_cli_aln_file_arg",
+        "rt_cli_aln_manifest",
+        "rt_cli_validate_flags",
+        "rt_cli_run_repl",
+        "rt_cli_run_comp_daemon",
+        "rt_cli_emit_result"
+    ]
+
+# Prove the startup lookup succeeds using the same export rules as xa-build-user-data, not mere name presence.
+def xa_air_m4b_main_export_p(cmod):
+    nm = "xa-cli-main"
+    return (
+        (
+            (
+                lambda exps:
+                    (
+                        al_bool((xa_sb_get_val(nm, xa_cmod_xcmlocals(cmod)) is None))
+                        if (exps is None)
+                        else xa_str_in_list_p(nm, exps)
+                    )
+            )(xa_cmod_xcmexports(cmod))
+            if al_truthy(xa_str_in_list_p(nm, xa_cmod_xcmfunord(cmod)))
+            else None
+        )
+        if al_truthy(xa_sb_has_p(nm, xa_cmod_xcmfuns(cmod)))
+        else None
+    )
+
 # Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking.
 def xa_air_m4b_extra_roots_opts(cmod, bclo_refs, bclo_tbl, uses_jit_p):
-    r0a = xa_air_m4b_static_rt_roots()
+    base = xa_air_m4b_static_rt_roots()
+    r0a = (
+        base
+        if al_truthy(xa_air_m4b_main_export_p(cmod))
+        else xa_rev_prepend(xa_air_m4b_generic_cli_roots(), base)
+    )
     r0 = (
         cons("rt_sandbox_worker_main", cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", r0a)))
         if al_truthy(uses_jit_p)
@@ -15845,7 +16080,11 @@ def xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_qu
             if al_truthy(has_quos_p)
             else er0
         )
-        roots = xa_air_m4b_unbacked_jit_roots(u_refs, bclo_refs0, extra_roots)
+        roots = (
+            extra_roots
+            if al_truthy(xa_air_m4b_main_export_p(cmod0b))
+            else xa_air_m4b_unbacked_jit_roots(u_refs, bclo_refs0, extra_roots)
+        )
         fast = (
             None
             if ((index is None) or al_truthy(xa_cmod_sandbox_p(cmod0b)))
@@ -15940,11 +16179,12 @@ def xa_air_m4b_stage2_rt_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p
     rt_data = nth(0, raw)
     rt_rforms = nth(1, raw)
     rt_fn_lbl_map = nth(3, raw)
+    cli_main_p = (xa_air_m4b_main_export_p(cmod0b) if (not al_truthy(uses_jit_p)) else None)
     sst1a = (
         al_at(prep, 0)
-        if ((not (prep is None)) and (not al_truthy(jit_note_p)))
+        if ((not (prep is None)) and (not al_truthy(jit_note_p)) and al_equal(cli_main_p, al_at(prep, 6)))
         else xa_stream_add_ir(
-            xa_air_m4b_trampoline_ir(),
+            xa_air_m4b_trampoline_ir_opts(cli_main_p),
             4194304,
             xa_stream_new((xa_elf_air_jit_code_off() if al_truthy(jit_note_p) else 176), None)
         )
@@ -16594,8 +16834,8 @@ def xa_air_m4b_chk_wave_worker(task):
 # after the wave: the trampoline stream at the static code offset, the parsed non-PAL portable data records with their
 # builtin closures, the builtin closures of a module's data and quotes and of AIR data, the template index and the
 # template reachability closure of the roots every static ELF keeps (nil without complete templates). Transferring
-# them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil).
-# Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index).
+# them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil cli-main-p).
+# Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index cli-main-p).
 def xa_air_m4b_rt_prep(task):
     return xa_air_m4b_rt_prep_index(task, xa_comp_tmpl_index(xa_air_m4b_tmpl_texts()))
 
@@ -16603,11 +16843,12 @@ def xa_air_m4b_rt_prep(task):
 def xa_air_m4b_rt_prep_index(task, index):
     cmodp = nth(0, task)
     md = nth(1, task)
+    cli_main_p = nth(2, task)
     bclo_tbl = xa_air_rt_bclo_table()
     pal = xa_air_rt_pal_data()
     li = xa_air_m4b_tmpl_link_info(index, 0, None, {})
     return [
-        xa_stream_add_ir(xa_air_m4b_trampoline_ir(), 4194304, xa_stream_new(176, None)),
+        xa_stream_add_ir(xa_air_m4b_trampoline_ir_opts(cli_main_p), 4194304, xa_stream_new(176, None)),
         xa_air_rt_static_data_items(
             xa_air_rt_full_data_forms_pal(pal),
             xa_air_m4b_static_pal_labels(pal),
@@ -16631,7 +16872,8 @@ def xa_air_m4b_rt_prep_index(task, index):
                 index
             )
         ),
-        index
+        index,
+        cli_main_p
     ]
 
 # The PAL-only data labels a static x86-64 ELF drops unconditionally (keeping `rt_d_ffi_*` gated by `rt_ffi_trap_msg`).
@@ -16794,7 +17036,7 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
                 else u_tasks
             )
         )
-        wave = xa_air_m4b_pmap_fused(all_tasks, sym("hfn"), chk, [None, mod_data])
+        wave = xa_air_m4b_pmap_fused(all_tasks, sym("hfn"), chk, [None, mod_data, xa_air_m4b_main_export_p(cmodp)])
         raw_vec = head(wave)
         prep = tail(wave)
         top_raw = (al_at(raw_vec, k_user) if al_truthy(has_top) else None)
@@ -17027,7 +17269,7 @@ def xa_compile_air_m4b_cmod_elf_plan(cmod0, prof, chk):
                         else u_tasks
                     )
                 )
-                wave = xa_air_m4b_pmap_fused(all_tasks, sym("def"), chk, [cmodp, None])
+                wave = xa_air_m4b_pmap_fused(all_tasks, sym("def"), chk, [cmodp, None, xa_air_m4b_main_export_p(cmodp)])
                 raw_vec = head(wave)
                 prep = tail(wave)
                 top_raw = (al_at(raw_vec, k_user) if al_truthy(has_top) else None)
@@ -17144,7 +17386,7 @@ def xa_air_m4b_finish_hmod(cmod0, top_fn, prof, inline_p, no_inl, hmod):
         else xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf))
     )
     rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms)
-    udata = xa_build_user_data(modf)
+    udata = xa_build_user_data_pooled(modf)
     return xa_stream_finish_elf_opts(
         sstf,
         rtdata,
@@ -17272,7 +17514,7 @@ def xa_air_prep_cmod_mt(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts):
         else (needs_plp if al_truthy(needs_plp) else al_bool((not al_num_eq((hmask & 96), 0))))
     )
     pforms = xa_prep_forms_opts(uforms, need_embed, None)
-    std_roots0a = xa_air_std_roots(True, hmask, None)
+    std_roots0a = xa_air_std_roots(True, (0 if al_truthy(shk) else hmask), None)
     std_roots0 = (cons("xa-std-proper-list-p", std_roots0a) if al_truthy(needs_plp) else std_roots0a)
     mod0a = xa_cmod_new()
     xcmo2 = [o2, None, None, cflags]
@@ -17311,7 +17553,7 @@ def xa_air_prep_cmod_mt(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts):
 
 # Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
 # BigInt literals and quoted constants (xa_init_program decodes them with rt_cstr_to_num) add that root in
-# xa-obj-rt-roots-for.
+# xa-obj-rt-roots-for; `rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging.
 def xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls):
     base = [
         "rt_gc_run",
@@ -17327,6 +17569,8 @@ def xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls):
         "rt_intern_buf",
         "rt_b_vec",
         "rt_b_f64",
+        "rt_rem_slot",
+        "rt_w2p_alloc_vec_nil",
         "rt_pal_init_fsgsbase",
         "rt_pal_mmap_anon_raw",
         "rt_pal_munmap_raw",
@@ -17353,9 +17597,10 @@ def xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls):
             "rt_ffi_cleanup_unwind",
             "rt_ffi_cleanup_pop_one",
             "rt_ffi_set_last_err",
+            "rt_ffi_clear_last_err",
             "rt_ffi_set_last_err_val"
         ]
-        if (al_truthy(lib_p) or al_truthy(has_ffi_p))
+        if al_truthy(has_ffi_p)
         else None
     )
     mode_roots = (
@@ -17366,7 +17611,9 @@ def xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls):
             "rt_lib_shutdown",
             "rt_lib_last_error",
             "rt_lib_init_globals_on_tc",
-            "rt_lib_tc_destroy"
+            "rt_lib_tc_destroy",
+            "rt_ffi_cleanup_unwind",
+            "rt_ffi_set_last_err_val"
         ]
         if al_truthy(lib_p)
         else ["rt_init_main_tc"]
@@ -17543,7 +17790,9 @@ def xa_obj_x64_emit_tramps(exps, lib_pfx, fn_lbl_map, acc):
     return xa_obj_x64_emit_tramps_td(exps, lib_pfx, None, fn_lbl_map, acc)
 
 # Emit a GC-scannable 2-root prologue for tc-r15 mode (pushing tagged nil in slot -32 to preserve -40-slot*8 offsets).
+# A frame needing more GC slots than the walkers scan fails the compile (`xa-frame-slots-check`).
 def xa_obj_x64_pro_r15(nslots, acc):
+    _n = xa_frame_slots_check(nslots)
     buf = xa_asm(acc, push(5))
     buf_2 = xa_asm(buf, mov_rr(5, 4))
     buf_3 = xa_asm(buf_2, push_i(nslots))
@@ -17802,7 +18051,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     bclo_refs1 = xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0))
     rt_mod_data = xa_air_mod_data(rt_mod)
     rt_dm = xa_air_build_data_map_loop(rt_mod_data, {})
-    cmod1 = xa_air_preintern_data_loop(rt_mod_data, cmod0)
+    cmod1 = cmod0
     ur = xa_obj_x64_compile_fns_td(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, tgt_desc, None)
     cmod2 = head(ur)
     u_irs = tail(ur)
@@ -17858,7 +18107,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         49
     )
     rt_bss_labels = tail(tail(rt_split))
-    udata0 = xa_build_user_data(modf)
+    udata0 = xa_build_user_data_pooled(modf)
     udata = (xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) if al_truthy(sa_slots_p) else udata0)
     ncode = xa_norm_insts(code_all)
     ndata = xa_norm_insts(xa_append_fast(head(rt_split), udata))
@@ -17953,7 +18202,7 @@ def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         al_bool((not (exps is None))) or
         (al_bool((not (exts is None))) or al_bool((not (cbs is None))))
     )
-    uses_jit_p = xa_air_rt_mod_uses_jit_p(lmod)
+    uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0)
     extra_roots = xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for(cmod0, lib_p, has_ffi, bclo_flbls)))
     rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(tgt_desc, lmod, extra_roots, None)
     rt_mod = head(rt_pr)
@@ -17961,7 +18210,7 @@ def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     bclo_refs1 = xa_be_a64_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0))
     rt_mod_data = xa_air_mod_data(rt_mod)
     rt_dm = xa_be_a64_build_data_map_loop(rt_mod_data, {})
-    cmod1 = xa_air_preintern_data_loop(rt_mod_data, cmod0)
+    cmod1 = cmod0
     ra_tgt = xa_air_ra_target_a64()
     ur = xa_obj_a64_compile_fns(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, None)
     cmod2 = head(ur)
@@ -18002,7 +18251,7 @@ def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         xa_obj_flatten_irs_rev(u_irs, None),
         init_ir
     ], None)
-    udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None)
+    udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_pooled(modf), None)
     udata = (xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) if al_truthy(sa_p) else udata0)
     rt_data_pal = xa_be_a64_rt_data_pal(apple_p)
     jit_syms = xa_obj_a64_jit_syms(uses_jit_p, rt_lbl_map, tramp_ir, rt_irs, xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, None), rt_data_pal))
@@ -18735,4 +18984,383 @@ def xa_jit_aln_overlap(uforms, embed, symalist, jitvbase, entry):
             return xa_jit_x64_from_cmod(full, symalist, jitvbase)
         else:
             return tail(r)
+
+# Lowercase names of the functions an embedded-stdlib form list defines (the `(__xa_std_begin)` region that
+# `xa-prep-std-forms` prepends), so the macro scratch shake can tell stdlib definitions from user roots.
+def xa_umac_std_def_names(forms, acc):
+    if (pairp(forms) is None):
+        return acc
+    else:
+        f = head(forms)
+        nm = (
+            xa_def_hdr_name(nth(1, f))
+            if (pairp(f) and
+                symbolp(head(f)) and
+                pairp(tail(f)) and
+                al_truthy((
+                    lambda hn:
+                        (
+                            al_equal(hn, "def") or
+                            (al_equal(hn, "defun") or (al_equal(hn, "def-") or al_equal(hn, "defun-local")))
+                        )
+                )(string_downcase(str(head(f))))))
+            else None
+        )
+        return xa_umac_std_def_names(tail(forms), (xa_sb_put(str(nm), True, acc) if ((not (nm is None)) and symbolp(nm)) else acc))
+
+# Reachability roots of a macro scratch module: every function not defined by the embedded stdlib, in order.
+def xa_umac_scratch_roots(names, stdset, acc):
+    if (names is None):
+        return reverse(acc)
+    else:
+        return xa_umac_scratch_roots(tail(names), stdset, (acc if al_truthy(xa_sb_has_p(head(names), stdset)) else cons(head(names), acc)))
+
+# The defmacro expander's one-shot scratch sandbox (`xa-macro-scratch-caps`) compiles only what the walker and the
+# user macros reach: every non-stdlib function stays a root, plus the variadic `apply` guard and the AIR hook-mask
+# roots. The host runtime serves the runtime-to-stdlib hooks (`format-sexp`, `parse-lisp`, ...) from its own copies,
+# so unreferenced embedded-stdlib functions skip lowering, verification and codegen.
+def xa_umac_scratch_shake(mod, uforms, stdforms):
+    stdset = xa_umac_std_def_names(stdforms, None)
+    hooks = cons(
+        "xa-std-proper-list-p",
+        xa_air_std_roots(True, xa_air_needed_hook_mask(uforms, None, None), xa_cmod_trace_fn(mod))
+    )
+    r0 = xa_shake_seed_names(hooks, xa_cmod_xcmfuns(mod), None, None)
+    return xa_shake_mod_finish(mod, xa_umac_scratch_roots(xa_cmod_xcmfunord(mod), stdset, None), r0)
+
+# Fail-closed rejection for `xa-expand-module-private-macros-source`: callers treat any error (a non-zero exit) as
+# "fall back to whole-bundle expansion", so every unsupported or unprovable shape raises this one prefixed error.
+def xa_mpm_reject(why):
+    raise RuntimeError(("NOT_PRIVATE_MODULE: " + why))
+
+# Lowercase head name of a list form, or "" for anything that is not a pair headed by a non-nil symbol.
+def xa_mpm_head(f):
+    if (pairp(f) and symbolp(head(f)) and (not (head(f) is None))):
+        return string_downcase(str(head(f)))
+    else:
+        return ""
+
+# Split a module body into `(headers . rest)`: `(import ...)` / `(export ...)` clauses and every other form, both in
+# source order; a nested `(module ...)` is rejected.
+def xa_mpm_split_body(body, hdrs, rest):
+    if (body is None):
+        return cons(reverse(hdrs), reverse(rest))
+    elif (pairp(body) is None):
+        return xa_mpm_reject("module body is not a proper list")
+    else:
+        f = head(body)
+        hn = xa_mpm_head(f)
+        if al_equal(hn, "module"):
+            return xa_mpm_reject("nested (module ...) form")
+        elif (al_equal(hn, "import") or al_equal(hn, "export")):
+            return xa_mpm_split_body(tail(body), cons(f, hdrs), rest)
+        else:
+            return xa_mpm_split_body(tail(body), hdrs, cons(f, rest))
+
+# AVL set of the lowercase names of the top-level `(defmacro name ...)` forms of a module body.
+def xa_mpm_macro_names(forms, acc):
+    if (forms is None):
+        return acc
+    else:
+        f = head(forms)
+        if (al_equal(xa_mpm_head(f), "defmacro") and
+            pairp(tail(f)) and
+            symbolp(nth(1, f)) and
+            (not (nth(1, f) is None))):
+            return xa_mpm_macro_names(tail(forms), xa_avl_put(string_downcase(str(nth(1, f))), True, acc))
+        else:
+            return xa_mpm_macro_names(tail(forms), acc)
+
+# Check the symbols of one `(export ...)` clause: `*` or a defined macro name would export a macro (rejected).
+def xa_mpm_chk_export_syms(syms, mset):
+    if (syms is None):
+        return True
+    elif (pairp(syms) is None):
+        return xa_mpm_reject("malformed (export ...) clause")
+    else:
+        s = head(syms)
+        if (symbolp(s) and (not (s is None)) and al_equal(str(s), "*")):
+            return xa_mpm_reject("(export *) may export a macro")
+        elif (symbolp(s) and (not (s is None)) and (not (xa_avl_get(string_downcase(str(s)), mset) is None))):
+            return xa_mpm_reject(("exported defmacro " + string_downcase(str(s))))
+        else:
+            return xa_mpm_chk_export_syms(tail(syms), mset)
+
+# Validate the header clauses: no export may name a macro and every clause is a proper list naming its target;
+# imports are resolved (non-partially) against the supplied macro-free dependency modules.
+def xa_mpm_chk_headers(hdrs, mset):
+    if (hdrs is None):
+        return True
+    else:
+        f = head(hdrs)
+        hn = xa_mpm_head(f)
+        if (xa_proper_list_p(f) is None):
+            return xa_mpm_reject(("malformed (" + (hn + " ...) clause")))
+        elif al_equal(hn, "export"):
+            _c = xa_mpm_chk_export_syms(tail(f), mset)
+            return xa_mpm_chk_headers(tail(hdrs), mset)
+        elif (pairp(tail(f)) is None):
+            return xa_mpm_reject("malformed (import ...) clause")
+        else:
+            return xa_mpm_chk_headers(tail(hdrs), mset)
+
+# Exported names of the header `(export ...)` clauses, as an AVL set of lowercase strings.
+def xa_mpm_export_set(hdrs, acc):
+    if (hdrs is None):
+        return acc
+    else:
+        f = head(hdrs)
+        if al_equal(xa_mpm_head(f), "export"):
+            return xa_mpm_export_set(tail(hdrs), xa_mpm_put_syms(tail(f), acc))
+        else:
+            return xa_mpm_export_set(tail(hdrs), acc)
+
+# Add every non-nil symbol of a proper list to an AVL set of lowercase names.
+def xa_mpm_put_syms(syms, acc):
+    if (pairp(syms) is None):
+        return acc
+    else:
+        return xa_mpm_put_syms(tail(syms), (
+            xa_avl_put(string_downcase(str(head(syms))), True, acc)
+            if (symbolp(head(syms)) and (not (head(syms) is None)))
+            else acc
+        ))
+
+# AVL set of the lowercase names every top-level def form of `forms` defines.
+def xa_mpm_def_names(forms, acc):
+    if (forms is None):
+        return acc
+    else:
+        nm = xa_umac_any_def_name(head(forms))
+        return xa_mpm_def_names(tail(forms), (acc if (nm is None) else xa_avl_put(nm, True, acc)))
+
+# Exported names defined before expansion that are missing afterwards (an exported helper must never be pruned).
+def xa_mpm_chk_exports_kept(names, before, after):
+    if (names is None):
+        return True
+    elif ((not (xa_avl_get(head(names), before) is None)) and (xa_avl_get(head(names), after) is None)):
+        return xa_mpm_reject(("expansion dropped exported definition " + head(names)))
+    else:
+        return xa_mpm_chk_exports_kept(tail(names), before, after)
+
+# Reject any `(module ...)`, `(import ...)` or `(export ...)` form a macro expansion spliced into the module body.
+def xa_mpm_chk_no_decls(forms):
+    if (forms is None):
+        return True
+    else:
+        hn = xa_mpm_head(head(forms))
+        if (al_equal(hn, "module") or al_equal(hn, "import") or al_equal(hn, "export")):
+            return xa_mpm_reject(("macro expansion emitted (" + (hn + " ...)")))
+        else:
+            return xa_mpm_chk_no_decls(tail(forms))
+
+# Pre-expansion checks of an unflattened module body (the `xa-umac-prep-opts` checks minus flattening); returns
+# the first free gensym id.
+def xa_mpm_body_prep(body):
+    _chk = xa_check_no_internal_syms_only_opts(body, None)
+    _chkx = xa_umac_chk_no_xam_defs(body)
+    _clash = xa_umac_chk_fn_macro_clash(body, xa_umac_top_macro_names(body, None))
+    _tmc = xa_tr_chk_macro_collide(body, None)
+    return (xa_umac_max_mg_loop([body], 0) + 1)
+
+# Post-expansion checks of the expanded module body (no spliced declarations, no internal ops), then dead private
+# macro-helper pruning.
+def xa_mpm_body_post(out0, hset):
+    _dchk = xa_mpm_chk_no_decls(out0)
+    _ichk = xa_check_no_internal_ops_opts(out0, None)
+    return xa_umac_prune_dead_helpers(out0, hset)
+
+# Reference prep: the standard frontend's checks and full (non-partial) module flattening, so every import must
+# resolve to a supplied module; returns `(start-id . flattened-forms)`.
+def xa_mpm_flat_prep(forms):
+    _chk = xa_check_no_internal_syms_only_opts(forms, None)
+    _chkx = xa_umac_chk_no_xam_defs(forms)
+    _nchk = xa_mod_chk_nested_modimp(forms)
+    mforms = xa_expand_modules_if_opt(forms, None, None)
+    _pchk = xa_mod_enforce_privs(mforms)
+    _clash = xa_umac_chk_fn_macro_clash(mforms, xa_umac_top_macro_names(mforms, None))
+    _tmc = xa_tr_chk_macro_collide(mforms, None)
+    return cons((xa_umac_max_mg_loop([mforms], 0) + 1), mforms)
+
+# Reference post: strip macro-time helper copies, enforce module privacy, check internal ops, prune dead helpers.
+def xa_mpm_flat_post(out0, hset):
+    out1 = xa_mod_enforce_privs(xa_mh_strip(out0))
+    _ichk = xa_check_no_internal_ops_opts(out1, None)
+    return xa_umac_prune_dead_helpers(out1, hset)
+
+# Run the sandboxed macro waves over `forms` (sandbox batches cannot nest in `xa-try`, so the daemon-safe
+# `xa-umac-run-pass-try-h` guards only the host-side steps); returns `(forms . hset)` or rejects.
+# !caps: (!try !jit)
+def xa_mpm_run_waves(what, forms, start_id):
+    res = xa_umac_run_pass_try_h(forms, start_id, 0, None, xa_umac_total_fuel())
+    if al_truthy(head(res)):
+        return tail(res)
+    else:
+        return xa_mpm_reject((what + (": " + (tail(res) if stringp(tail(res)) else format_sexp(tail(res))))))
+
+# Flatten an already macro-free program exactly as a downstream build would (full non-partial flattening).
+def xa_mpm_flatten(forms):
+    _chk = xa_check_no_internal_ops(forms)
+    _nchk = xa_mod_chk_nested_modimp(forms)
+    return xa_mod_enforce_privs(xa_expand_modules_if_opt(forms, None, None))
+
+# Gensym id span of a (lowercased) symbol name: `(start . end)` of `__mg_<digits>` (end at the `_` after the digits),
+# or nil when the name carries no gensym.
+def xa_mpm_mg_span(s):
+    i = string_find(s, "__mg_", 0)
+    if (i < 0):
+        return None
+    else:
+        j = xa_mpm_digits_end(s, (i + 5), al_len(s))
+        if ((j > (i + 5)) and (j < al_len(s)) and al_equal(al_at(s, j), 95)):
+            return cons(i, j)
+        else:
+            return None
+
+# Index of the first non-digit byte of `s` at or after `i`.
+def xa_mpm_digits_end(s, i, n):
+    if ((i < n) and (al_at(s, i) >= 48) and (al_at(s, i) <= 57)):
+        return xa_mpm_digits_end(s, (i + 1), n)
+    else:
+        return i
+
+# Flatten an S-expression into canonical tokens (reversed), renumbering gensym ids by first occurrence so two
+# expansions that differ only in gensym numbering compare equal; `nid` counts the ids seen so far. Plain symbols
+# keep their exact case (tag "s") and renumbered gensyms use their own tag "g" so they never alias a literal name.
+def xa_mpm_canon_loop(stk, acc, idmap, nid):
+    if (stk is None):
+        return acc
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if (x is None):
+            return xa_mpm_canon_loop(rem, cons(cons("n", None), acc), idmap, nid)
+        elif symbolp(x):
+            s = str(x)
+            sp = xa_mpm_mg_span(string_downcase(s))
+            if (sp is None):
+                return xa_mpm_canon_loop(rem, cons(cons("s", s), acc), idmap, nid)
+            else:
+                id = al_sub(s, (head(sp) + 5), tail(sp))
+                hit = xa_avl_get(id, idmap)
+                k = (nid if (hit is None) else tail(hit))
+                cs = (al_sub(s, 0, head(sp)) + ("__mg_c" + (str(k) + al_sub(s, tail(sp), al_len(s)))))
+                return xa_mpm_canon_loop(rem, cons(cons("g", cs), acc), (xa_avl_put(id, k, idmap) if (hit is None) else idmap), ((nid + 1) if (hit is None) else nid))
+        elif pairp(x):
+            return xa_mpm_canon_loop(cons(head(x), cons(tail(x), rem)), cons(cons("p", None), acc), idmap, nid)
+        elif vecp(x):
+            return xa_mpm_canon_loop(xa_umac_push_vec(x, 0, al_len(x), rem), cons(cons("v", al_len(x)), acc), idmap, nid)
+        else:
+            return xa_mpm_canon_loop(rem, cons(cons("a", x), acc), idmap, nid)
+
+# Compare two canonical token lists element by element (tag and payload `equal`).
+def xa_mpm_tokens_eq(as_, bs):
+    if ((as_ is None) and (bs is None)):
+        return True
+    elif ((as_ is None) or (bs is None)):
+        return None
+    elif (al_equal(head(head(as_)), head(head(bs))) and al_equal(tail(head(as_)), tail(head(bs)))):
+        return xa_mpm_tokens_eq(tail(as_), tail(bs))
+    else:
+        return None
+
+# True when two form lists are identical up to a consistent renumbering of gensym ids.
+def xa_mpm_alpha_eq(a, b):
+    return xa_mpm_tokens_eq(xa_mpm_canon_loop([a], None, None, 0), xa_mpm_canon_loop([b], None, None, 0))
+
+# Unwrap an `xa-try` result vector, turning any failure into a fail-closed `NOT_PRIVATE_MODULE:` rejection.
+def xa_mpm_unwrap(what, r):
+    if al_equal(al_at(r, 0), sym("ok")):
+        return al_at(r, 1)
+    else:
+        return xa_mpm_reject((what + (": " + (al_at(r, 1) if stringp(al_at(r, 1)) else format_sexp(al_at(r, 1))))))
+
+# Validate one module form's shape (proper list, valid module name); `what` names it in the rejection.
+def xa_mpm_chk_mod_shape(f, what):
+    if ((not al_equal(xa_mpm_head(f), "module")) or (xa_proper_list_p(f) is None)):
+        return xa_mpm_reject((what + " must be a (module ...) form"))
+    elif ((pairp(tail(f)) is None) or
+        (symbolp(nth(1, f)) is None) or
+        (nth(1, f) is None) or
+        (xa_mod_valid_name_p(string_downcase(str(nth(1, f)))) is None)):
+        return xa_mpm_reject(("invalid module name in " + what))
+    else:
+        return True
+
+# Validate the dependency modules preceding the target: each is a well-formed `(module ...)` with no `defmacro`
+# and no nested module, so it expands identically in the reference and the module-preserving pipelines.
+def xa_mpm_chk_deps(deps):
+    if (tail(deps) is None):
+        return True
+    else:
+        d = head(deps)
+        _s = xa_mpm_chk_mod_shape(d, "dependency")
+        _m = (
+            xa_mpm_reject(("dependency module " + (string_downcase(str(nth(1, d))) + " defines a defmacro")))
+            if al_truthy(xa_umac_has_defmacro_p([d]))
+            else True
+        )
+        _n = xa_mpm_split_body(tail(tail(d)), None, None)
+        return xa_mpm_chk_deps(tail(deps))
+
+# All but the last element of a non-empty proper list, in order.
+def xa_mpm_butlast(xs, acc):
+    if (tail(xs) is None):
+        return reverse(acc)
+    else:
+        return xa_mpm_butlast(tail(xs), cons(head(xs), acc))
+
+# Last element of a non-empty proper list.
+def xa_mpm_last(xs):
+    if (tail(xs) is None):
+        return head(xs)
+    else:
+        return xa_mpm_last(tail(xs))
+
+# Expand only the private `defmacro`s of the last module of `(dep_1 ... dep_k target)` while keeping its
+# `(module M (import ...) (export ...) ...)` wrapper, so a library module can be pre-expanded and cached
+# independently of its importers. The `dep_i` are macro-free modules the target may import; every import must
+# resolve against them (full non-partial flattening). Fails closed with `NOT_PRIVATE_MODULE: <reason>` unless the
+# target exports no macro and the printed target, read back, prefixed with the deps and flattened, matches the
+# standard flatten-then-expand frontend over the whole program up to gensym numbering. Returns only the target text.
+# !caps: (!try !jit)
+def xa_expand_module_private_macros_source(forms0):
+    if ((pairp(forms0) is None) or (xa_proper_list_p(forms0) is None)):
+        return xa_mpm_reject("input must be a non-empty list of (module ...) forms ending in exactly one target module")
+    else:
+        _d = xa_mpm_chk_deps(forms0)
+        _t = xa_mpm_chk_mod_shape(xa_mpm_last(forms0), "target")
+        forms = xa_mpm_unwrap("reader", xa_try((lambda : xa_norm_vec_lits(forms0))))
+        deps = xa_mpm_butlast(forms, None)
+        mf = xa_mpm_last(forms)
+        mname = nth(1, mf)
+        sp = xa_mpm_split_body(tail(tail(mf)), None, None)
+        hdrs = head(sp)
+        body = tail(sp)
+        mset = xa_mpm_macro_names(body, None)
+        if (mset is None):
+            return xa_mpm_reject("module defines no defmacro")
+        else:
+            _h = xa_mpm_chk_headers(hdrs, mset)
+            rprep = xa_mpm_unwrap("reference expansion", xa_try((lambda : xa_mpm_flat_prep(forms))))
+            rres = xa_mpm_run_waves("reference expansion", tail(rprep), head(rprep))
+            ref = xa_mpm_unwrap("reference expansion", xa_try((lambda : xa_mpm_flat_post(head(rres), tail(rres)))))
+            bstart = xa_mpm_unwrap("private expansion", xa_try((lambda : xa_mpm_body_prep(body))))
+            bres = xa_mpm_run_waves("private expansion", body, bstart)
+            ebody = xa_mpm_unwrap("private expansion", xa_try((lambda : xa_mpm_body_post(head(bres), tail(bres)))))
+            exps = xa_mpm_export_set(hdrs, None)
+            _k = xa_mpm_chk_exports_kept(xa_avl_keys_stk([exps], None), xa_mpm_def_names(body, None), xa_mpm_def_names(ebody, None))
+            out = cons(sym("module"), cons(mname, xa_append_fast(hdrs, ebody)))
+            txt = xa_fmt_src_prog_loop([out], None, xa_std_lparen(), xa_std_rparen())
+            back = xa_mpm_unwrap("re-read", xa_try((lambda : xa_norm_vec_lits(xa_std_parse_lisp(txt)))))
+            _one = (
+                True
+                if (pairp(back) and (tail(back) is None))
+                else xa_mpm_reject("re-read yielded more than one form")
+            )
+            chk = xa_mpm_unwrap("re-flatten", xa_try((lambda : xa_mpm_flatten(xa_append_fast(deps, back)))))
+            if al_truthy(xa_mpm_alpha_eq(xa_norm_vec_lits(ref), xa_norm_vec_lits(chk))):
+                return txt
+            else:
+                return xa_mpm_reject("module-preserving expansion differs from the flattened reference expansion")
 

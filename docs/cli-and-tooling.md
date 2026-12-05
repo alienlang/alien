@@ -209,6 +209,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 | `--fmt-in-place`, `-i` | Format `--file` in place (implies `--fmt`; requires a regular file). |
 | `--fmt-check` | Check if `--file` needs formatting (implies `--fmt`; exits non-zero on diff). |
 | `--expand-macros`, `--macroexpand` | Expand pure `defmacro` forms in `--file` via native sandbox (stdout or `--out <path>`). |
+| `--no-macro-cache` | Bypass both tiers of the [macro expansion cache](#macro-expansion-cache). |
 | `--emit-air` | Emit verified AIR-H IR for `--file` (stdout or `--out <path>`). |
 | `--emit-air-l` | Emit verified AIR-L IR for `--file` (stdout or `--out <path>`). |
 | `--setup-git-diff <py\|js\|ts\|rust\|go\|erl>` | Configure Git `diff.alien.textconv` + `.gitattributes` atomically. |
@@ -373,7 +374,7 @@ Across all CLI modes, `--json` emits a single-line JSON object containing:
 
 ## 4. Runtime Flags & Telemetry of Compiled Binaries
 
-Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod.aln#L9651)) accept the following runtime flags directly:
+Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod.aln#L9804)) accept the following runtime flags directly:
 
 | Runtime Flag | Value / Range | Description |
 |---|---|---|
@@ -424,6 +425,21 @@ PATH="$PWD/build:$PATH" ./tools/scripts/alien-flamegraph.aln --check flame.svg -
 - **Diffs**: `--diff BEFORE AFTER` subtracts self weights of two hierarchical profiles (inclusive weights otherwise) and `--normalize` scales BEFORE to the AFTER total. Two profiles whose weight units differ (`cycles`, `ns` or `samples`, for example a `--profile-json` capture against folded stacks) are refused with exit status `1`.
 - **Untrusted names**: each frame name is cleaned once (C0, DEL and C1 control characters become `?`, invalid UTF-8 becomes U+FFFD, names longer than 1024 bytes are cut, a leading UTF-8 byte order mark is ignored) and all SVG text is XML-escaped, so symbol names cannot inject markup or terminal escape sequences. Inputs never raise: counters are capped at 2^59, stacks deeper than 256 frames fold into one `[+N frames]` frame, and the ELF symbolizer bounds every table walk and name scan.
 - **I/O and exit codes**: `--in -` reads stdin, but `alien-run` gives its scripts an empty stdin, so pipe into the binary that `build/alien-run --build-only tools/scripts/alien-flamegraph.aln` prints. With `--out -` the SVG is the only stdout output (tables and the profiled program's stdout move to stderr), so it cannot be combined with `--json`. SVG and `--save` files are written atomically and a symlinked destination is refused. Exit status is `0` on success, `1` for unreadable, malformed or mismatched input or a failed build or run, and `2` for usage errors.
+
+---
+
+### Macro Expansion Cache
+
+On Linux, `alien --file` and direct `--jit-aln` can reuse native sandbox expansions. The source-tooling modes `--opt`, `--lean`, `--render`, `--verify`, and `--expand-macros` share the cache. The compiler still applies the requested optimization, type checking, and capability checks to the compiled program. XAO builds and sandboxed JIT keep their own expansion paths.
+
+1. **Imported module tier.** The CLI caches eligible private-macro modules with no imports or whose transitive imports each resolve to a single macro-free module, including dependencies already expanded by this tier. The key includes only the target and those dependencies; the compiler returns just the expanded target, or the CLI leaves it intact for whole-program expansion.
+2. **Whole-program tier.** If macros remain, the CLI caches the expansion of the complete source or ordered import bundle. A hit uses native SHA-256 verification and does not launch an expansion subprocess. The compiler or JIT still has to build the expanded program.
+
+The cache key includes the source bytes, entry kind, cache format version, and a compiler fingerprint. The fingerprint combines the compiler's resolved path, size, modification time and mode with a SHA-256 digest. Files up to 64 KiB (including typical compiler wrappers) are hashed in full. For larger files, GNU-compatible `dd` reads 4 KiB each from the start, middle and end; if sampling fails, caching is bypassed. A change outside those spans can go undetected if the stat attributes are preserved. Use `--no-macro-cache` or `ALIEN_NO_MACRO_CACHE=1` when testing such replacements or modifying a wrapper's dependencies.
+
+Each payload and SHA-256 sidecar uses mode `0600` inside a private mode-`0700` directory. Unsafe or symlinked paths are bypassed. Use a cache location whose ancestors you trust. Missing or corrupt entries are rebuilt, and successful writes prune the cache to about 512 entries and remove abandoned staging files older than a day.
+
+The directory is `ALIEN_MACRO_CACHE` if set, then `ALIEN_DERIVED_CACHE/macros` (the default for Makefile recipes), then `XDG_CACHE_HOME/alien-macros` or `$HOME/.cache/alien-macros`. A relative `ALIEN_MACRO_CACHE` or `ALIEN_DERIVED_CACHE` disables the cache; a relative `XDG_CACHE_HOME` is ignored. The CLI creates only the leaf, plus the immediate parent for the derived cache and `$HOME/.cache` defaults if needed. Use `--no-macro-cache`, `ALIEN_NO_MACRO_CACHE=1`, `ALIEN_NO_DERIVED_CACHE=1`, or `ALIEN_SCRIPT_NO_CACHE=1` to bypass reads and writes. Make also bypasses the macro cache whenever `NO_CACHE` is not `0`. `make clean-cache` removes marked macro entries in its shared derived cache; it does not remove a standalone override or the user-cache default.
 
 ---
 
@@ -512,6 +528,8 @@ build/alien --file app.aln --xao-cache .xao_cache --workers 4 --bin build/app
 
 Alien keeps repositories 100% pure S-expression AST while projecting code on demand into familiar languages for human review, or into canonical 1-token Alien.
 
+The renderer is built from the [`tools/render/`](../tools/render/) source shards, concatenated in order with the [`tools/xa_render.aln`](../tools/xa_render.aln) CLI driver (last, so every macro is defined before use) into the gitignored `build/xa_render_all.aln` that `make build/alien-render` compiles: `xa_render_core.aln` (macros, I/O, parser, identifier mangling, type hints), `xa_render_py_js_ts_rust_expr.aln` and `xa_render_py_js_ts_rust_forms.aln` (the four targets that share one renderer), `xa_render_compact.aln`, `xa_render_go.aln`, `xa_render_erl.aln`, `xa_render_cpp.aln`, and `xa_render_selftest.aln` (`--self-test`).
+
 ```bash
 # Render via the alien CLI
 build/alien --file bench/mini_alien.aln --render py --annotate
@@ -541,20 +559,20 @@ build/alien-render --file app.aln --lang cpp --out app_review.cpp   # C++20 is s
 
 Rendered Python/JS/TS/Rust/Go/Erlang/C++20 (plus `compact`, all 8 targets) preserves Alien's exact evaluation semantics and complete typing syntax for code review, including generic `data`/`struct`, `(pvec T)`, `(!vec T)`, `(!map K V)`, nullable `(? T)` (`T | null` in TS, `Option<T>` in Rust), fixed-arity `(tuple T1 T2 ...)`, parameterized `(future T)`, multi-value `(values T1 T2 ...)` and typed `bind`/`mv-let`, typed `lambda` parameters and `-> RetType`, explicit function-level type and effect parameters `(def (name a b !e) ... !e)`, 3-arg `(fn (A ...) R eff)` function types, `(type ...)` aliases, inline modules, `par-let`/`future`/`pmap-vec`/`pfold`, `!caps`/`!dyn`/`!unique`, inline refinements, and contracts:
 
-- **Safe stdlib lookup helpers ([`al_map_get_or`](../tools/xa_render.aln#L4644), [`al_vec_get_or`](../tools/xa_render.aln#L4648), [`al_list_head_or`](../tools/xa_render.aln#L4654))**: Emitted for the 6 pure stdlib helpers ([`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)) with runtime container/index type guards matching Alien's strict error semantics (preserving `nil` values when a map key is present and supporting negative vector indices).
+- **Safe stdlib lookup helpers ([`al_map_get_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L470), [`al_vec_get_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L475), [`al_list_head_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L482))**: Emitted for the 6 pure stdlib helpers ([`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)) with runtime container/index type guards matching Alien's strict error semantics (preserving `nil` values when a map key is present and supporting negative vector indices).
 
-- **Truthiness ([`al_truthy`](../tools/xa_render.aln#L4580) / [`alTruthy`](../tools/xa_render.aln#L15266))**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
-- **Floored integer division ([`al_div`](../tools/xa_render.aln#L4608), [`al_mod`](../tools/xa_render.aln#L4764))**: `/` and `mod` match Alien's floored division semantics rather than host truncation.
-- **Structural equality ([`al_equal`](../tools/xa_render.aln#L4593))**: Preserves structural [`equal`](api-reference.md#predicates--equality-9) comparisons.
+- **Truthiness ([`al_truthy`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L320) / [`alTruthy`](../tools/render/xa_render_go.aln#L2819))**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
+- **Floored integer division ([`al_div`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L495), [`al_mod`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L504))**: `/` and `mod` match Alien's floored division semantics rather than host truncation.
+- **Structural equality ([`al_equal`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L420))**: Preserves structural [`equal`](api-reference.md#predicates--equality-9) comparisons.
 - **Negative indexing**: [`at`](api-reference.md#1-1-token-type-directed-polymorphic-operations) preserves negative-index access.
-- **61-bit fixnum wrap ([`al_wrap`](../tools/xa_render.aln#L4659))**: [`fx+`](api-reference.md#7-unchecked-61-bit-fixnum--bitwise-operations-15), `fx-`, `fx*`, and `fxshl` wrap at 61 bits.
+- **61-bit fixnum wrap ([`al_wrap`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L399))**: [`fx+`](api-reference.md#7-unchecked-61-bit-fixnum--bitwise-operations-15), `fx-`, `fx*`, and `fxshl` wrap at 61 bits.
 - **Closed unions, typed actors, and typed `&rest`**: `(or T1 T2 ...)` renders as PEP 604 `T1 | T2` in Python, parenthesized JSDoc alternatives, a TypeScript union, Rust `AlienVal<(T1, T2)>`, an Erlang `-type`, and `any`/`AlVal` plus a `/* T1 | T2 */` alternatives comment in Go and C++20 (nested unions flatten, because block comments do not nest). `(pid M)` keeps its message type as `Pid[M]`/`Pid<M>`/`AlPid[M]`/`AlPid<M>` and erases to `pid()` in Erlang. A typed `&rest (xs (list T))` becomes the target's own variadic (`*xs: T`, `...xs`, `xs ...T`) and collapses into one tail argument where the target has none (`Vec<T>` in Rust, `const std::vector<T>&` in C++20, a single list in Erlang), with call sites packing the trailing arguments to match.
 - **Collision-free identifiers**: Distinct Alien identifiers never collapse under sanitization (e.g. `foo-bar` and `foo_bar` render as `foo_bar` and `foo_bar_2`).
 - **Float literals**: Rendered as native host float literals in `py`/`js`/`ts`/`rust`/`go`/`erl` (with helper constants for non-finite values where required) and preserved verbatim in `compact`.
 
 ### Incremental `docs/rendered/` Multi-Language Views (`make render-src`)
 
-[`./tools/scripts/render-src.aln`](../tools/scripts/render-src.aln) (executable pure-Alien script, invoked automatically by `make all` unless `NO_RENDER=1`, or directly via `make render-src`) keeps [`docs/rendered/`](rendered/)`{py,js,ts,rust,go,erlang}/` synchronized with every modular `.aln` source file (`src/xa_*.aln` excluding assembled [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln), `tools/xa_*.aln`, `lib/*.aln`, and `examples/*.aln`):
+[`./tools/scripts/render-src.aln`](../tools/scripts/render-src.aln) (executable pure-Alien script, invoked automatically by `make all` unless `NO_RENDER=1`, or directly via `make render-src`) keeps [`docs/rendered/`](rendered/)`{py,js,ts,rust,go,erlang}/` synchronized with every modular `.aln` source file (`src/xa_*.aln` excluding assembled [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln), `tools/xa_*.aln`, `tools/render/xa_*.aln`, `lib/*.aln`, and `examples/*.aln`):
 
 ```bash
 make render-src                                            # incremental rerender (RENDER_JOBS=4)
