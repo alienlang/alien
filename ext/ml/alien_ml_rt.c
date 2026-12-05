@@ -2,6 +2,9 @@
 #include "rt_cublas.h"
 #include "rt_cublaslt.h"
 #include "rt_cuda_kernels.h"
+/* CR1-W1 begin */
+#include "rt_cpu_bf16.h"
+/* CR1-W1 end */
 #include "rt_ops.h"
 #include "rt_tbe_ops.h"
 /* CR1-W2 begin */
