@@ -800,8 +800,12 @@ static bool rt_cuda_op_padded_to_jagged(RtState *st, const RtSlot *dense, const 
     if (!dense || !offsets || dense->dtype != DT_F32 ||
         (offsets->dtype != DT_I32 && offsets->dtype != DT_I64) ||
         !RT_CUDA_PLAN_S32_OK(B) || !RT_CUDA_PLAN_S32_OK(max_len) || D <= 0 || L < 0 || B >= offsets->numel ||
+        /* The output must fit a slot, which also bounds the host batch_id[L] buffer below:
+         * L = 2^62 made (size_t)L * 4 wrap to 0 and the -1 prefill smash the heap. */
+        L > (int64_t)(RT_MAX_SLOT_BYTES / sizeof(float)) ||
         __builtin_mul_overflow(B, max_len, &bm) || __builtin_mul_overflow(bm, D, &bmd) ||
-        __builtin_mul_overflow(L, D, &ld) || dense->numel < bmd)
+        __builtin_mul_overflow(L, D, &ld) || ld > (int64_t)(RT_MAX_SLOT_BYTES / sizeof(float)) ||
+        dense->numel < bmd)
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid CUDA padded_to_jagged args");
     if (st->cu.is_capturing)
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "padded_to_jagged not cgraph-safe");
@@ -936,12 +940,25 @@ static CUresult rt_cuda_plan_copy_d2d(RtState *st, CUdeviceptr dst, CUdeviceptr 
     if (nbytes == 0) return CUDA_SUCCESS;
     if (st->cu.cuMemcpyDtoDAsync_v2) return st->cu.cuMemcpyDtoDAsync_v2(dst, src, nbytes, st->cu.stream);
     if (st->cu.is_capturing) return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
-    if (st->cu.cuMemcpyDtoD_v2) return st->cu.cuMemcpyDtoD_v2(dst, src, nbytes);
-    void *bounce = malloc(nbytes);
-    if (!bounce) return 2; /* CUDA_ERROR_OUT_OF_MEMORY */
+    /* The legacy-stream copies below do not order against a CU_STREAM_NON_BLOCKING st->cu.stream
+     * (user STREAM_SET streams): drain it first, and drain the legacy stream after the copy so
+     * neither buffer goes back to the stream-ordered pool while the copy may still run. */
     CUresult r = rt_cuda_sync(st);
-    if (r == CUDA_SUCCESS) r = st->cu.cuMemcpyDtoH_v2(bounce, src, nbytes);
-    if (r == CUDA_SUCCESS) r = st->cu.cuMemcpyHtoD_v2(dst, bounce, nbytes);
+    if (r != CUDA_SUCCESS) return r;
+    void *bounce = NULL;
+    if (st->cu.cuMemcpyDtoD_v2) {
+        r = st->cu.cuMemcpyDtoD_v2(dst, src, nbytes);
+    } else {
+        bounce = malloc(nbytes);
+        if (!bounce) return 2; /* CUDA_ERROR_OUT_OF_MEMORY */
+        r = st->cu.cuMemcpyDtoH_v2(bounce, src, nbytes);
+        if (r == CUDA_SUCCESS) r = st->cu.cuMemcpyHtoD_v2(dst, bounce, nbytes);
+    }
+    /* Pageable HtoD and DtoD may return before the copy lands; bounce stays alive until then. */
+    if (r == CUDA_SUCCESS) {
+        r = st->cu.cuStreamSynchronize(NULL);
+        if (r != CUDA_SUCCESS) st->poisoned = true;
+    }
     free(bounce);
     return r;
 }
