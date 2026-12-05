@@ -381,7 +381,7 @@
     (if (null entries)
       acc
       (let ((e (car entries)))
-        (if (or (s/ends-with e ".c") (s/ends-with e ".h"))
+        (if (or (s/ends-with e ".c") (s/ends-with e ".h") (s/ends-with e ".m"))
           (filter-c-h-files (cdr entries) (cons e acc))
           (filter-c-h-files (cdr entries) acc)))))
 
@@ -446,14 +446,15 @@
   ;; Non-ASan builds prefer -O3 -march=native -ffp-contract=off -fno-fast-math and fall back to -O2;
   ;; ASan builds make UBSan reports fatal so a sanitizer gate cannot pass with a printed report, and
   ;; also prefer -march=native so the sanitized daemon exercises the same AVX2/AVX-512 kernels.
-  (def- try-compile-daemon ((ccs (list str)) (src-path str) (out-path str) (asan-p bool) (last-err str)) -> (pair sym any) (!exec)
+  (def- try-compile-daemon ((ccs (list str)) (src-path str) (out-path str) (asan-p bool) (last-err str)) -> (pair sym any) (!fs-ro !exec)
     (if (null ccs)
       (cons 'err (cat "rt-build-daemon failed: " last-err))
-      (let ((cc (car ccs)))
+      (let* ((cc (car ccs))
+             (mtl (darwin-metal-link-args cc src-path out-path)))
         (if asan-p
-          (let* ((asan-flags (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
-                                   "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                                   src-path "-o" out-path "-pthread" "-ldl" "-lm"))
+          (let* ((asan-flags (append (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                                           "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" src-path)
+                                     mtl (list "-o" out-path "-pthread" "-ldl" "-lm")))
                  (res (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-g" "-march=native") asan-flags) "")))
             (if (fx= (at res 0) 0)
               (cons 'ok out-path)
@@ -461,20 +462,31 @@
                 (if (fx= (at res-fb 0) 0)
                   (cons 'ok out-path)
                   (try-compile-daemon (cdr ccs) src-path out-path asan-p (at res-fb 2))))))
-          (let* ((argv-opt (list cc "-std=c11" "-O3" "-march=native"
-                                 "-ffp-contract=off" "-fno-fast-math"
-                                 "-Wall" "-Wextra" "-Werror"
-                                 src-path "-o" out-path "-pthread" "-ldl" "-lm"))
+          (let* ((argv-opt (append (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                         "-Wall" "-Wextra" "-Werror" src-path)
+                                   mtl (list "-o" out-path "-pthread" "-ldl" "-lm")))
                  (res-opt (sh/exec-cmd argv-opt "")))
             (if (fx= (at res-opt 0) 0)
               (cons 'ok out-path)
-              (let* ((argv-fb (list cc "-std=c11" "-O2"
-                                    "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                                    src-path "-o" out-path "-pthread" "-ldl" "-lm"))
+              (let* ((argv-fb (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                            "-Wall" "-Wextra" "-Werror" src-path)
+                                      mtl (list "-o" out-path "-pthread" "-ldl" "-lm")))
                      (res-fb (sh/exec-cmd argv-fb "")))
                 (if (fx= (at res-fb 0) 0)
                   (cons 'ok out-path)
                   (try-compile-daemon (cdr ccs) src-path out-path asan-p (at res-fb 2))))))))))
+
+  ;; On Darwin, compiles ext/ml/rt_metal_ops.m (ARC) next to the daemon and returns the extra link
+  ;; arguments (object, -framework Metal, -framework Foundation); nil on other hosts.
+  (def- darwin-metal-link-args ((cc str) (src-path str) (out-path str)) -> (list str) (!fs-ro !exec)
+    (let ((u (sh/which "uname"))
+          (m-src (cat (sub src-path 0 (fx- (len src-path) (len "alien_ml_rt.c"))) "rt_metal_ops.m")))
+      (if (or (null u) (not (s/contains (at (sh/exec-cmd (list (str u) "-s") "") 1) "Darwin")) (not (sh/file-p m-src)))
+        nil
+        (let* ((obj (cat out-path ".rt_metal_ops.o"))
+               (res (sh/exec-cmd (list cc "-fobjc-arc" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra"
+                                       "-Werror" "-c" m-src "-o" obj) "")))
+          (if (fx= (at res 0) 0) (list obj "-framework" "Metal" "-framework" "Foundation") nil)))))
 
   ;; Collects available C11 compilers (preferring fbcode clang.par for ASan/UBSan if present).
   (def- find-c-compilers ((asan-p bool)) -> (list str) (!fs-ro !exec)

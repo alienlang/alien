@@ -521,6 +521,8 @@ typedef struct {
     KvPoolMeta kv_meta;
     void *host_ptr;
     CUdeviceptr dev_ptr;
+    bool is_metal;         /* host_ptr is the CPU view of a shared MTLBuffer (rt_metal_dispatch.h) */
+    uint64_t metal_handle;
 } RtSlot;
 
 typedef struct {
@@ -576,6 +578,8 @@ typedef struct {
 
 typedef struct {
     bool is_cuda;
+    bool is_metal;              /* --device metal session (rt_metal_dispatch.h) */
+    struct RtMetalCtx *metal;
     bool poisoned;
     /* ALIEN_ML_DETERMINISTIC=1 or SET_DETERMINISTIC 1: fixed-order (atomic-free) TBE backward and
      * bias-grad reductions, so identical CUDA Graph replays are bitwise identical. */
