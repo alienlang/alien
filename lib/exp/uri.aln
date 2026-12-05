@@ -151,20 +151,30 @@
   (def- digits? ((s str) (i i64) (end i64)) -> bool
     (or (fx= i end) (and (digit? (byte s i)) (digits? s (fx+ i 1) end))))
 
-  ;; A final numeric label can trigger alternate IPv4 parsing in downstream clients.
+  ;; UTS46 maps fullwidth and mathematical digits, ideographic full stops and ignorable code points to ASCII digits,
+  ;; dots or nothing, so a decoded non-ASCII byte may be a digit when the rest of the label is hex digits and x.
+  (def- mapped-number? ((s str) (i i64) (end i64) (wide bool)) -> bool
+    (if (fx= i end) wide
+      (let ((b (byte s i)))
+        (and (or (fx>= b 128) (fx>= (hex b) 0) (fx= (lower b) 120))
+          (mapped-number? s (fx+ i 1) end (or wide (fx>= b 128)))))))
+
+  ;; A final numeric label can trigger alternate IPv4 parsing in downstream clients, including after UTS46 mapping.
   (def- numeric-host? ((s str)) -> bool
     (let* ((n (len s)) (hi (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 46)) (fx- n 1) n))
            (lo (after-last s 46 (fx- hi 1))))
       (and (fx< lo hi)
         (or (digits? s lo hi)
           (and (fx>= (fx- hi lo) 2) (fx= (byte s lo) 48) (fx= (lower (byte s (fx+ lo 1))) 120)
-            (hexadecimal? s (fx+ lo 2) hi))))))
+            (hexadecimal? s (fx+ lo 2) hi))
+          (and (fx< (bytes-find-non-ascii s lo) hi) (mapped-number? s lo hi nil))))))
 
-  ;; Inspect escaped unreserved bytes before checking for ambiguous numeric host spellings.
+  ;; Decode every escape before checking for ambiguous numeric host spellings: WHATWG percent-decodes the host and
+  ;; maps it through UTS46, so %EF%BC%91 (a fullwidth 1) can become an IPv4 digit.
   (def- host-safe? ((host str)) -> bool
-    (let ((normalized (if (fx< (bytes-find-byte host 0 37) 0) host (normalize-span host 0 0 nil nil))))
-      (or (not (numeric-host? normalized))
-        (and (equal host normalized) (fx<= (len host) 15) (quad? host 0 (len host) 4)))))
+    (let ((decoded (if (fx< (bytes-find-byte host 0 37) 0) host (or (pct-read host 0 (len host) 0 nil nil) ""))))
+      (or (not (numeric-host? decoded))
+        (and (equal host decoded) (fx<= (len host) 15) (quad? host 0 (len host) 4)))))
 
   ;; Read the authority at its original offsets; any stray delimiter fails component or port grammar.
   (def- authority ((s str) (lo i64) (hi i64) (scheme (? str)) (path str) (query (? str)) (fragment (? str)))
@@ -699,11 +709,12 @@
         (or (fx< cp 917504) (fx>= cp 921600)))))
 
   ;; Find the next expression boundary while checking raw literal characters and escape syntax.
+  ;; Verified RFC 6570 Errata 6937 restores the apostrophe, a sub-delimiter, to the literal grammar.
   (def- template-literal-end ((s str) (i i64) (n i64)) -> i64
     (if (fx= i n) n
       (let ((b (byte s i)))
         (cond ((fx= b 123) i)
-              ((or (unreserved? b) (and (reserved? b) (not (fx= b 39)))) (template-literal-end s (fx+ i 1) n))
+              ((or (unreserved? b) (reserved? b)) (template-literal-end s (fx+ i 1) n))
               ((and (fx= b 37) (fx> (escaped s i n) 0)) (template-literal-end s (fx+ i 3) n))
               ((fx>= b 128)
                (let* ((k (utf-width s i n b)) (end (fx+ i k)))
@@ -887,20 +898,21 @@
                                 (map-var (cdr ks) m name before sep named eq-empty mode explode nil rest parts emit next)))))))))))))
 
   ;; Type-check dynamic values; charge composite work even when no characters are emitted.
+  ;; A prefix rejects only a defined composite: an empty or all-undefined one is undefined (RFC 6570 section 2.3).
   (def- (template-var a) ((raw-value a) (name str) (mod i64) (before str) (sep str) (named bool) (eq-empty bool)
                          (mode i64) (first bool) (left i64) (rev (list str)) (emit bool) (fuel i64))
     -> (values i64 (list str) bool i64)
     (let ((value (vec-ref (vec 0 raw-value) 1)) (prefix (if first before sep)))
       (cond ((null value) (values left rev first fuel))
             ((stringp value) (scalar-var value name mod prefix named eq-empty mode left rev emit fuel))
-            ((fx> mod 0) (values -1 rev first fuel))
             (t (bind ((rest i64) (out (list str)) (empty bool) (next i64))
                  (cond ((pairp value) (list-var value name prefix sep named eq-empty mode (fx< mod 0) t left rev emit fuel))
                        ((and (mapp value) (fx<= (map-len value) 4096) (fx<= (map-len value) fuel))
                         (map-var (map-keys value) value name prefix sep named eq-empty mode (fx< mod 0)
                           t left rev emit fuel))
                        (t (values -1 rev t fuel)))
-                 (values rest out (and first empty) next))))))
+                 (if (and (fx> mod 0) (not empty)) (values -1 rev first fuel)
+                   (values rest out (and first empty) next)))))))
 
   ;; Even a forged spec must pass safe integer comparisons before narrowing to a fixnum.
   (def- (template-mod a) ((raw a)) -> i64
