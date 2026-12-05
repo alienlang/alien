@@ -12436,7 +12436,8 @@ pub fn xa_air_rt_pal_lib_routines() -> Val {
                     ]
                 ],
                 vec![sym("tc-store"), sym("ffi-saved-hp"), vec![sym("hp-get")]],
-                vec![sym("tc-store"), sym("ffi-saved-hl"), vec![sym("hl-get")]]
+                vec![sym("tc-store"), sym("ffi-saved-hl"), vec![sym("hl-get")]],
+                vec![sym("tc-store"), sym("ffi-tramp-prev"), 1]
             ]
         ],
         vec![
