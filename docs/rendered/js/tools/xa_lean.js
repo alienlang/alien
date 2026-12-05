@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1145 fns, 0 structs | 79 effectful]
+// [Alien pure view (js) | 1146 fns, 0 structs | 79 effectful]
 // effects: sys-exec=5, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -21822,9 +21822,34 @@ function xalTranslateEmit(modName, defuns, tdeclsOrd, laws, defMap, tenv) {
   return xalTranslateEmitOpts(modName, defuns, tdeclsOrd, laws, defMap, tenv, null);
 }
 
+/**
+ * Test for a possible normalizer target before rebuilding ordinary programs. Dotted and quoted data can
+ * trigger the slow path, but no match/recv-match head that the rewriter could visit is missed.
+ */
+// local
+/** @param {unknown} e @param {readonly unknown[]} pending @returns {boolean} */
+function xalMnormNeededP(e, pending) {
+  if (pairp(e)) {
+    const hd = head(e);
+    return (
+      al_eq(hd, sym("match"))
+        ? true
+        : (
+          al_eq(hd, sym("recv-match"))
+            ? true
+            : (pairp(hd) ? xalMnormNeededP(hd, cons(tail(e), pending)) : xalMnormNeededP(tail(e), pending))
+        )
+    );
+  } else if ((pending === null)) {
+    return null;
+  } else {
+    return xalMnormNeededP(head(pending), tail(pending));
+  }
+}
+
 /** End-to-end AST-to-Lean 4 pipeline with optional precompiled AlienPrelude import (for --self-test). */
 function xalTranslateProgramOpts(forms0, modName, usePre) {
-  return xalLetOkOr(xalFailMv4, (nforms(xalMnormEval(forms0, null)))(
+  return xalLetOkOr(xalFailMv4, (nforms((al_truthy(xalMnormNeededP(forms0, null)) ? xalMnormEval(forms0, null) : cons(true, forms0))))(
     tforms(xalT9cDesugar(nforms)),
     mforms(xalExpandModules(tforms)),
     forms(xalExpandThreadForms(mforms)),
