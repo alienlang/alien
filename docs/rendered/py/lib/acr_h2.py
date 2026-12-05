@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 205 fns, 40 structs | 80 effectful]
+# [Alien pure view (python) | 225 fns, 41 structs | 95 effectful]
 # effects: spawn=12
 from __future__ import annotations
 from dataclasses import dataclass
@@ -46,7 +46,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_h2
 
-# export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-await, acr-h2-reset-stream, acr-h2-ping, acr-h2-close
+# export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-max-conn-buffer, acr-h2-max-pending-ctl, acr-h2-max-ctl-frames, acr-h2-reader-window, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-await, acr-h2-reset-stream, acr-h2-ping, acr-h2-close
 
 import acr_net as net
 
@@ -231,6 +231,10 @@ class AcrH2__H2WSendRaw:
     wire: str
 
 @dataclass(frozen=True)
+class AcrH2__H2WSendCtl:
+    wire: str
+
+@dataclass(frozen=True)
 class AcrH2__H2WOpenStream:
     sid: int
 
@@ -277,6 +281,12 @@ class AcrH2__H2WResetIfOpen:
     err_code: int
 
 @dataclass(frozen=True)
+class AcrH2__H2WGoAway:
+    last_sid: int
+    err_code: int
+    debug: str
+
+@dataclass(frozen=True)
 class AcrH2__H2WGoAwayAndClose:
     last_sid: int
     err_code: int
@@ -287,7 +297,7 @@ class AcrH2__H2WGoAwayAndClose:
 class AcrH2__H2WStop:
     reply_to: Pid[AcrH2__H2WriterAck] | None
 
-AcrH2__H2WriterCmd = AcrH2__H2WSendRaw | AcrH2__H2WOpenStream | AcrH2__H2WSendReq | AcrH2__H2WSendResp | AcrH2__H2WWindowUpdate | AcrH2__H2WPeerSettings | AcrH2__H2WCancelStream | AcrH2__H2WCancelAndReset | AcrH2__H2WResetIfOpen | AcrH2__H2WGoAwayAndClose | AcrH2__H2WStop
+AcrH2__H2WriterCmd = AcrH2__H2WSendRaw | AcrH2__H2WSendCtl | AcrH2__H2WOpenStream | AcrH2__H2WSendReq | AcrH2__H2WSendResp | AcrH2__H2WWindowUpdate | AcrH2__H2WPeerSettings | AcrH2__H2WCancelStream | AcrH2__H2WCancelAndReset | AcrH2__H2WResetIfOpen | AcrH2__H2WGoAway | AcrH2__H2WGoAwayAndClose | AcrH2__H2WStop
 
 # Synchronous completion acknowledgement from the writer actor on shutdown.
 @dataclass(frozen=True)
@@ -369,6 +379,10 @@ class AcrH2__H2CliWriterEv:
     kind: int
 
 @dataclass(frozen=True)
+class AcrH2__H2CliCtlAck:
+    pass
+
+@dataclass(frozen=True)
 class AcrH2__H2CliInFrame:
     frame: AcrH2__H2Frame
 
@@ -381,7 +395,7 @@ class AcrH2__H2CliInErr:
 class AcrH2__H2CliInEof:
     pass
 
-AcrH2__H2ClientCmd = AcrH2__H2CliReq | AcrH2__H2CliPing | AcrH2__H2CliPingCancel | AcrH2__H2CliReset | AcrH2__H2CliCancel | AcrH2__H2CliClose | AcrH2__H2CliWriterEv | AcrH2__H2CliInFrame | AcrH2__H2CliInErr | AcrH2__H2CliInEof
+AcrH2__H2ClientCmd = AcrH2__H2CliReq | AcrH2__H2CliPing | AcrH2__H2CliPingCancel | AcrH2__H2CliReset | AcrH2__H2CliCancel | AcrH2__H2CliClose | AcrH2__H2CliWriterEv | AcrH2__H2CliCtlAck | AcrH2__H2CliInFrame | AcrH2__H2CliInErr | AcrH2__H2CliInEof
 
 # Per-stream client receive assembly state (clen is -1 when no content-length was received).
 @dataclass(frozen=True)
@@ -413,10 +427,13 @@ class AcrH2__H2PingWait:
     token: int
     reply_to: Pid[AcrH2__H2ClientReply] | None
 
-# Complete client coordinator state threaded through its actor loop.
+# Complete client coordinator state threaded through its actor loop; ctl-pending counts control
+# replies handed to the writer but not yet flushed, ctl-recv counts PING/SETTINGS frames received,
+# and rd-consumed counts frames awaiting a reader credit refill.
 @dataclass(frozen=True)
 class AcrH2__H2CliState:
     writer: Pid[AcrH2__H2WriterCmd]
+    reader: Pid[AcrH2__H2ReaderMsg]
     authority: str
     scheme: str
     next_sid: int
@@ -438,6 +455,9 @@ class AcrH2__H2CliState:
     got_settings: bool
     goaway_recvd: bool
     max_body: int
+    ctl_pending: int
+    ctl_recv: int
+    rd_consumed: int
 
 # Handle to a multiplexed HTTP/2 client connection.
 @dataclass(frozen=True)
@@ -486,6 +506,10 @@ class AcrH2__H2SrvWriterEv:
     kind: int
 
 @dataclass(frozen=True)
+class AcrH2__H2SrvCtlAck:
+    pass
+
+@dataclass(frozen=True)
 class AcrH2__H2SrvHandlerDone:
     sid: int
 
@@ -493,13 +517,29 @@ class AcrH2__H2SrvHandlerDone:
 class AcrH2__H2SrvStopConn:
     pass
 
-AcrH2__H2SrvCoordMsg = AcrH2__H2SrvInFrame | AcrH2__H2SrvInErr | AcrH2__H2SrvInEof | AcrH2__H2SrvWriterEv | AcrH2__H2SrvHandlerDone | AcrH2__H2SrvStopConn
+AcrH2__H2SrvCoordMsg = AcrH2__H2SrvInFrame | AcrH2__H2SrvInErr | AcrH2__H2SrvInEof | AcrH2__H2SrvWriterEv | AcrH2__H2SrvCtlAck | AcrH2__H2SrvHandlerDone | AcrH2__H2SrvStopConn
+
+# Receive credit a coordinator grants its frame reader actor, bounding frames in flight between them
+# so a flood cannot grow the coordinator mailbox without limit.
+@dataclass(frozen=True)
+class AcrH2__H2RdCredit:
+    n: int
+
+@dataclass(frozen=True)
+class AcrH2__H2RdStop:
+    pass
+
+AcrH2__H2ReaderMsg = AcrH2__H2RdCredit | AcrH2__H2RdStop
 
 # Complete server connection coordinator state; active maps a stream ID to a bit set
-# (1 = stream open until its response ends or it is reset, 2 = handler still running).
+# (1 = stream open until its response ends or it is reset, 2 = handler still running). buffered is
+# the total request-body bytes held across live streams (bounded by buf-max), ctl-pending counts
+# control replies handed to the writer but not yet flushed, ctl-recv counts PING/SETTINGS frames
+# received on this connection, and rd-consumed counts frames awaiting a reader credit refill.
 @dataclass(frozen=True)
 class AcrH2__H2SrvState:
     writer: Pid[AcrH2__H2WriterCmd]
+    reader: Pid[AcrH2__H2ReaderMsg]
     hpack: AcrH2__HpackCtx
     streams: dict[int, AcrH2__H2SrvStream]
     active: dict[int, int]
@@ -515,6 +555,11 @@ class AcrH2__H2SrvState:
     got_settings: bool
     max_body: int
     max_streams: int
+    buffered: int
+    buf_max: int
+    ctl_pending: int
+    ctl_recv: int
+    rd_consumed: int
 
 # Signal from a handler actor to its watcher that the response was handed to the writer.
 @dataclass(frozen=True)
@@ -1852,7 +1897,8 @@ def acr_h2__hpack_decode_emit(ctx: AcrH2__HpackCtx, block: str, pos: int, blen: 
     else:
         return acr_h2__hpack_decode_loop(ctx, block, pos, blen, None, cons(cons(name, val), acc), used1)
 
-# Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules and size update placement.
+# Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, and
+# the acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
 # local
 def acr_h2__hpack_decode_loop(ctx: AcrH2__HpackCtx, block: str, pos: int, blen: int, allow_size_upd: bool, acc: list[tuple[str, str]], used: int) -> AcrH2__HpackDecodeRes:
     if (pos >= blen):
@@ -2139,6 +2185,32 @@ def acr_h2__make_req_map(method: str, path: str, scheme: str, authority: str, he
 def acr_h2__acr_h2_default_max_body() -> int:
     return 16777216
 
+# Aggregate request-body bytes one connection may buffer across all of its streams before the server
+# withholds connection-level WINDOW_UPDATE credit (16 MiB), so unread uploads cannot grow unbounded.
+def acr_h2__acr_h2_max_conn_buffer() -> int:
+    return 16777216
+
+# Control replies (PING ACK / SETTINGS ACK) a coordinator may hand to its writer before the writer
+# has flushed them. Past this the peer is flooding faster than the socket drains: GOAWAY
+# ENHANCE_YOUR_CALM (0x0b) and close instead of queueing without bound.
+def acr_h2__acr_h2_max_pending_ctl() -> int:
+    return 128
+
+# PING and SETTINGS frames one connection may send in total; a keep-alive peer needs a handful, so a
+# flood past this earns GOAWAY ENHANCE_YOUR_CALM even when it drains every answer.
+def acr_h2__acr_h2_max_ctl_frames() -> int:
+    return 1024
+
+# Frames a reader actor may push to its coordinator before waiting for credit, and the batch size the
+# coordinator refills after consuming. The window bounds the coordinator's mailbox under any flood.
+def acr_h2__acr_h2_reader_window() -> int:
+    return 64
+
+# Frames a coordinator consumes before granting the reader another batch of credit.
+# local
+def acr_h2__reader_refill() -> int:
+    return 32
+
 # Check field-name bytes from i: no control/space/DEL/non-ASCII, uppercase, or colon.
 # local
 def acr_h2__hdr_name_ok_loop(s: str, i: int, n: int) -> bool:
@@ -2321,7 +2393,8 @@ def acr_h2__parse_hdr_loop(pairs: list[tuple[str, str]], mode: int, seen_reg: bo
         else:
             return acr_h2__parse_hdr_loop(rest, mode, True, seen, ph, acr_h2__hdr_frag_add(frags, k, v))
 
-# Apply the required pseudo-header rules once all fields of a block were validated.
+# Apply the required pseudo-header rules once all fields of a block were validated, joining any
+# repeated field exactly once.
 # local
 def acr_h2__finish_parsed_headers(ph: AcrH2__H2ParsedHeaders, mode: int, seen: dict[str, bool]) -> AcrH2__H2ParsedHeaders:
     method = acr_h2__h2parsedheaders_method(ph)
@@ -2454,6 +2527,18 @@ def acr_h2__writer_notify(ws: AcrH2__H2WState, sid: int, kind: int) -> bool:
         send(so, AcrH2__H2SrvWriterEv(sid, kind))
     if (not (co is None)):
         send(co, AcrH2__H2CliWriterEv(sid, kind))
+    return True
+
+# Tell the owning coordinator that one control reply left the writer, returning its credit.
+# local
+# !caps: !actors
+def acr_h2__writer_ctl_ack(ws: AcrH2__H2WState) -> bool:
+    so = acr_h2__h2wstate_srv_owner(ws)
+    co = acr_h2__h2wstate_cli_owner(ws)
+    if (not (so is None)):
+        send(so, AcrH2__H2SrvCtlAck())
+    if (not (co is None)):
+        send(co, AcrH2__H2CliCtlAck())
     return True
 
 # Close the transport exactly once (waking the reader) and drop all send state.
@@ -2645,6 +2730,10 @@ def acr_h2__h2_writer_loop(ws: AcrH2__H2WState) -> str:
     match __xar_msg:
         case AcrH2__H2WSendRaw(wire):
             return acr_h2__h2_writer_loop(acr_h2__writer_write(ws, wire, 15000))
+        case AcrH2__H2WSendCtl(wire):
+            ws1 = acr_h2__writer_write(ws, wire, 15000)
+            acr_h2__writer_ctl_ack(ws1)
+            return acr_h2__h2_writer_loop(ws1)
         case AcrH2__H2WOpenStream(sid):
             if al_truthy(acr_h2__h2wstate_closed(ws)):
                 return acr_h2__h2_writer_loop(ws)
@@ -2686,6 +2775,8 @@ def acr_h2__h2_writer_loop(ws: AcrH2__H2WState) -> str:
                 return acr_h2__h2_writer_loop(acr_h2__writer_drop_stream(acr_h2__writer_write(ws, acr_h2__acr_h2_frame_rst_stream(sid, err_code), 5000), sid))
             else:
                 return acr_h2__h2_writer_loop(ws)
+        case AcrH2__H2WGoAway(last_sid, err_code, debug):
+            return acr_h2__h2_writer_loop(acr_h2__writer_write(ws, acr_h2__acr_h2_frame_goaway(last_sid, err_code, debug), 3000))
         case AcrH2__H2WGoAwayAndClose(last_sid, err_code, debug, reply_to):
             ws1 = acr_h2__writer_write(ws, acr_h2__acr_h2_frame_goaway(last_sid, err_code, debug), 3000)
             acr_h2__writer_fail(ws1)
@@ -2722,39 +2813,69 @@ def acr_h2__read_frame_from_transport(tr: AcrH2__H2Transport, buf: str, max_fram
                         else:
                             return acr_h2__make_readframeres(sym("err"), None, head(verr), tail(verr), "")
 
-# Reader actor for a client connection: pushes decoded frames to the client coordinator.
+# Block until the coordinator grants more read credit, returning -1 once it tells this reader to
+# stop. Every coordinator exit path sends that stop, so a parked reader never outlives its
+# connection; the timeout is only a last resort for a coordinator that died without one.
 # local
-# !caps: (!io !actors)
-def acr_h2__h2_cli_reader_loop(tr: AcrH2__H2Transport, buf: str, max_frame: int, coord: Pid[AcrH2__H2ClientCmd]) -> str:
-    r = acr_h2__read_frame_from_transport(tr, buf, max_frame)
-    tag = acr_h2__readframeres_tag(r)
-    mframe = acr_h2__readframeres_frame(r)
-    if (al_eq(tag, sym("ok")) and (not (mframe is None))):
-        send(coord, AcrH2__H2CliInFrame(mframe))
-        return acr_h2__h2_cli_reader_loop(tr, acr_h2__readframeres_rest(r), max_frame, coord)
-    elif al_eq(tag, sym("err")):
-        send(coord, AcrH2__H2CliInErr(acr_h2__readframeres_err_code(r), acr_h2__readframeres_err_detail(r)))
-        return sym("err")
+# !caps: !actors
+def acr_h2__reader_await_credit(credits: int) -> int:
+    if (credits > 0):
+        return credits
     else:
-        send(coord, AcrH2__H2CliInEof())
-        return sym("eof")
+        __xar_msg = recv_timeout(30000)  # recv-match
+        if __xar_msg is None:
+            return 1
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrH2__H2RdCredit(n):
+                    return al_wrap((credits + n))
+                case AcrH2__H2RdStop():
+                    return -1
 
-# Reader actor for a server connection: pushes decoded frames to the server coordinator.
+# Reader actor for a client connection: pushes decoded frames to the client coordinator, never more
+# than acr-h2-reader-window ahead of it.
 # local
 # !caps: (!io !actors)
-def acr_h2__h2_srv_reader_loop(tr: AcrH2__H2Transport, buf: str, max_frame: int, coord: Pid[AcrH2__H2SrvCoordMsg]) -> str:
-    r = acr_h2__read_frame_from_transport(tr, buf, max_frame)
-    tag = acr_h2__readframeres_tag(r)
-    mframe = acr_h2__readframeres_frame(r)
-    if (al_eq(tag, sym("ok")) and (not (mframe is None))):
-        send(coord, AcrH2__H2SrvInFrame(mframe))
-        return acr_h2__h2_srv_reader_loop(tr, acr_h2__readframeres_rest(r), max_frame, coord)
-    elif al_eq(tag, sym("err")):
-        send(coord, AcrH2__H2SrvInErr(acr_h2__readframeres_err_code(r), acr_h2__readframeres_err_detail(r)))
-        return sym("err")
+def acr_h2__h2_cli_reader_loop(tr: AcrH2__H2Transport, buf: str, max_frame: int, coord: Pid[AcrH2__H2ClientCmd], credits: int) -> str:
+    cr = acr_h2__reader_await_credit(credits)
+    if (cr < 0):
+        return sym("stopped")
     else:
-        send(coord, AcrH2__H2SrvInEof())
-        return sym("eof")
+        r = acr_h2__read_frame_from_transport(tr, buf, max_frame)
+        tag = acr_h2__readframeres_tag(r)
+        mframe = acr_h2__readframeres_frame(r)
+        if (al_eq(tag, sym("ok")) and (not (mframe is None))):
+            send(coord, AcrH2__H2CliInFrame(mframe))
+            return acr_h2__h2_cli_reader_loop(tr, acr_h2__readframeres_rest(r), max_frame, coord, al_wrap((cr - 1)))
+        elif al_eq(tag, sym("err")):
+            send(coord, AcrH2__H2CliInErr(acr_h2__readframeres_err_code(r), acr_h2__readframeres_err_detail(r)))
+            return sym("err")
+        else:
+            send(coord, AcrH2__H2CliInEof())
+            return sym("eof")
+
+# Reader actor for a server connection: pushes decoded frames to the server coordinator, never more
+# than acr-h2-reader-window ahead of it.
+# local
+# !caps: (!io !actors)
+def acr_h2__h2_srv_reader_loop(tr: AcrH2__H2Transport, buf: str, max_frame: int, coord: Pid[AcrH2__H2SrvCoordMsg], credits: int) -> str:
+    cr = acr_h2__reader_await_credit(credits)
+    if (cr < 0):
+        return sym("stopped")
+    else:
+        r = acr_h2__read_frame_from_transport(tr, buf, max_frame)
+        tag = acr_h2__readframeres_tag(r)
+        mframe = acr_h2__readframeres_frame(r)
+        if (al_eq(tag, sym("ok")) and (not (mframe is None))):
+            send(coord, AcrH2__H2SrvInFrame(mframe))
+            return acr_h2__h2_srv_reader_loop(tr, acr_h2__readframeres_rest(r), max_frame, coord, al_wrap((cr - 1)))
+        elif al_eq(tag, sym("err")):
+            send(coord, AcrH2__H2SrvInErr(acr_h2__readframeres_err_code(r), acr_h2__readframeres_err_detail(r)))
+            return sym("err")
+        else:
+            send(coord, AcrH2__H2SrvInEof())
+            return sym("eof")
 
 # Sum the byte lengths of a list of header block fragments.
 # local
@@ -2792,6 +2913,14 @@ def acr_h2__active_clear(act: dict[int, int], sid: int, bit: int) -> dict[int, i
 def acr_h2__srv_idle_p(ss: AcrH2__H2SrvState, sid: int) -> bool:
     return (al_bool(al_num_eq((sid & 1), 0)) or al_bool((sid > acr_h2__h2srvstate_last_sid(ss))))
 
+# Tell this connection's reader to exit, so a reader parked on credit never outlives its
+# coordinator. Harmless when the reader already exited: a send to a dead actor is dropped.
+# local
+# !caps: !actors
+def acr_h2__srv_wake_reader(ss: AcrH2__H2SrvState) -> bool:
+    send(acr_h2__h2srvstate_reader(ss), AcrH2__H2RdStop())
+    return True
+
 # Send a connection error GOAWAY and end the coordinator (nil result).
 # local
 # !caps: !actors
@@ -2800,7 +2929,104 @@ def acr_h2__srv_goaway(ss: AcrH2__H2SrvState, code: int, detail: str) -> AcrH2__
         acr_h2__h2srvstate_writer(ss),
         AcrH2__H2WGoAwayAndClose(acr_h2__h2srvstate_last_sid(ss), code, detail, None)
     )
+    acr_h2__srv_wake_reader(ss)
     return None
+
+# Drop stream sid's receive state, returning its buffered request-body bytes to the connection budget.
+# local
+def acr_h2__srv_drop_stream(ss: AcrH2__H2SrvState, sid: int) -> AcrH2__H2SrvState:
+    streams = acr_h2__h2srvstate_streams(ss)
+    if (not (sid in streams)):
+        return ss
+    else:
+        return acr_h2__h2srvstate_with_streams(
+            acr_h2__h2srvstate_with_buffered(
+                ss,
+                acr_h2__fx_max(0, al_wrap((acr_h2__h2srvstate_buffered(ss) - acr_h2__h2srvstream_recv_bytes(streams.get(sid)))))
+            ),
+            map_del(streams, sid)
+        )
+
+# Discard incoming frames, keeping the reader credited, until deadline-ns. A socket closed while the
+# peer still has frames in flight is reset, which would discard the GOAWAY the peer must read, so a
+# flooding peer is drained briefly (and its frames thrown away) before the connection goes down.
+# local
+# !caps: (!io !actors)
+def acr_h2__srv_linger_drain(ss: AcrH2__H2SrvState, deadline_ns: int) -> bool:
+    rem = al_wrap((al_wrap((deadline_ns - sys_time_ns())) // 1000000))
+    if (rem <= 0):
+        return True
+    else:
+        __xar_msg = recv_timeout(rem)  # recv-match
+        if __xar_msg is None:
+            return True
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrH2__H2SrvInFrame(_f):
+                    send(acr_h2__h2srvstate_reader(ss), AcrH2__H2RdCredit(1))
+                    return acr_h2__srv_linger_drain(ss, deadline_ns)
+                case AcrH2__H2SrvInEof():
+                    return True
+                case AcrH2__H2SrvInErr(_code, _detail):
+                    return True
+
+# Answer an excessive-load peer with GOAWAY ENHANCE_YOUR_CALM, let it drain for a grace period so it
+# actually receives that frame, then close. Ends the coordinator (nil result).
+# local
+# !caps: (!io !actors)
+def acr_h2__srv_goaway_calm(ss: AcrH2__H2SrvState, detail: str) -> AcrH2__H2SrvState | None:
+    send(acr_h2__h2srvstate_writer(ss), AcrH2__H2WGoAway(acr_h2__h2srvstate_last_sid(ss), 11, detail))
+    acr_h2__srv_linger_drain(ss, al_wrap((sys_time_ns() + 300000000)))
+    send(acr_h2__h2srvstate_writer(ss), AcrH2__H2WStop(None))
+    acr_h2__srv_wake_reader(ss)
+    return None
+
+# Reserve credit for one control reply (PING ACK / SETTINGS ACK): past acr-h2-max-pending-ctl
+# replies the writer has not flushed, or acr-h2-max-ctl-frames control frames on this connection,
+# the peer is generating excessive load, so answer GOAWAY ENHANCE_YOUR_CALM (0x0b) and end the
+# connection instead of queueing replies without bound.
+# local
+# !caps: (!io !actors)
+def acr_h2__srv_ctl_reserve(ss: AcrH2__H2SrvState) -> AcrH2__H2SrvState | None:
+    nrecv = al_wrap((acr_h2__h2srvstate_ctl_recv(ss) + 1))
+    if ((acr_h2__h2srvstate_ctl_pending(ss) >= acr_h2__acr_h2_max_pending_ctl()) or
+        (nrecv > acr_h2__acr_h2_max_ctl_frames())):
+        return acr_h2__srv_goaway_calm(ss, "control frame flood")
+    else:
+        return acr_h2__h2srvstate_with_ctl_recv(
+            acr_h2__h2srvstate_with_ctl_pending(ss, al_wrap((acr_h2__h2srvstate_ctl_pending(ss) + 1))),
+            nrecv
+        )
+
+# Queue one reserved control reply for the writer.
+# local
+# !caps: !actors
+def acr_h2__srv_ctl_emit(ss: AcrH2__H2SrvState, wire: str) -> AcrH2__H2SrvState:
+    send(acr_h2__h2srvstate_writer(ss), AcrH2__H2WSendCtl(wire))
+    return ss
+
+# Reserve credit for one control reply and queue it.
+# local
+# !caps: (!io !actors)
+def acr_h2__srv_send_ctl(ss: AcrH2__H2SrvState, wire: str) -> AcrH2__H2SrvState | None:
+    res = acr_h2__srv_ctl_reserve(ss)
+    if (res is None):
+        return None
+    else:
+        return acr_h2__srv_ctl_emit(res, wire)
+
+# Count one consumed frame and refill the reader's credit window in batches, bounding how far the
+# reader may run ahead of this coordinator.
+# local
+# !caps: !actors
+def acr_h2__srv_grant_credit(ss: AcrH2__H2SrvState) -> AcrH2__H2SrvState:
+    n = al_wrap((acr_h2__h2srvstate_rd_consumed(ss) + 1))
+    if (n < acr_h2__reader_refill()):
+        return acr_h2__h2srvstate_with_rd_consumed(ss, n)
+    else:
+        send(acr_h2__h2srvstate_reader(ss), AcrH2__H2RdCredit(n))
+        return acr_h2__h2srvstate_with_rd_consumed(ss, 0)
 
 # Reset stream sid with err-code and drop its receive state and open bit.
 # local
@@ -2808,7 +3034,7 @@ def acr_h2__srv_goaway(ss: AcrH2__H2SrvState, code: int, detail: str) -> AcrH2__
 def acr_h2__srv_reset_stream(ss: AcrH2__H2SrvState, sid: int, err_code: int) -> AcrH2__H2SrvState:
     send(acr_h2__h2srvstate_writer(ss), AcrH2__H2WCancelAndReset(sid, err_code))
     return acr_h2__h2srvstate_with_active(
-        acr_h2__h2srvstate_with_streams(ss, map_del(acr_h2__h2srvstate_streams(ss), sid)),
+        acr_h2__srv_drop_stream(ss, sid),
         acr_h2__active_clear(acr_h2__h2srvstate_active(ss), sid, 1)
     )
 
@@ -2862,16 +3088,17 @@ def acr_h2__srv_dispatch(ss: AcrH2__H2SrvState, sid: int, method: str, path: str
     req = acr_h2__make_req_map(method, path, scheme, authority, headers, trailers, body)
     acr_h2__spawn_srv_handler(sid, req, handler, acr_h2__h2srvstate_writer(ss), self())
     return acr_h2__h2srvstate_with_active(
-        acr_h2__h2srvstate_with_streams(ss, map_del(acr_h2__h2srvstate_streams(ss), sid)),
+        acr_h2__srv_drop_stream(ss, sid),
         acr_h2__active_set(acr_h2__h2srvstate_active(ss), sid, 2)
     )
 
 # Apply a writer lifecycle event: the stream is no longer open (kind 1 also drops receive state).
 # local
+# !caps: !actors
 def acr_h2__srv_apply_writer_ev(ss: AcrH2__H2SrvState, sid: int, kind: int) -> AcrH2__H2SrvState:
     ss1 = acr_h2__h2srvstate_with_active(ss, acr_h2__active_clear(acr_h2__h2srvstate_active(ss), sid, 1))
     if al_num_eq(kind, 1):
-        return acr_h2__h2srvstate_with_streams(ss1, map_del(acr_h2__h2srvstate_streams(ss1), sid))
+        return acr_h2__srv_drop_stream(ss1, sid)
     else:
         return ss1
 
@@ -3012,8 +3239,8 @@ def acr_h2__srv_on_headers(ss: AcrH2__H2SrvState, frame: AcrH2__H2Frame, handler
         else:
             return acr_h2__srv_finish_headers(ss1, sid, frag, es, handler)
 
-# Handle a DATA frame: connection flow control, idle/closed checks, stream window, max-body and
-# content-length enforcement, and dispatch on END_STREAM.
+# Handle a DATA frame: connection flow control, idle/closed checks, stream window, max-body,
+# content-length enforcement, the per-connection buffered-body budget, and dispatch on END_STREAM.
 # local
 # !caps: (!io !actors !e)
 def acr_h2__srv_on_data(ss: AcrH2__H2SrvState, frame: AcrH2__H2Frame, handler: Callable[[AcrH2__H2ReqMap], AcrH2__H2RespMap]) -> AcrH2__H2SrvState | None:
@@ -3042,12 +3269,14 @@ def acr_h2__srv_on_data(ss: AcrH2__H2SrvState, frame: AcrH2__H2Frame, handler: C
         else:
             st = acr_h2__h2srvstate_streams(ss1).get(sid)
             data = acr_h2__strip_data_padding(flags, payload)
-            nbytes = al_wrap((acr_h2__h2srvstream_recv_bytes(st) + al_len(data)))
+            dlen = al_len(data)
+            nbytes = al_wrap((acr_h2__h2srvstream_recv_bytes(st) + dlen))
+            nbuffered = al_wrap((acr_h2__h2srvstate_buffered(ss1) + dlen))
             clen = acr_h2__h2srvstream_clen(st)
             es = al_bool((not al_num_eq((flags & 1), 0)))
             chunks1 = (
                 acr_h2__h2srvstream_body_chunks(st)
-                if al_num_eq(al_len(data), 0)
+                if al_num_eq(dlen, 0)
                 else cons(data, acr_h2__h2srvstream_body_chunks(st))
             )
             if (flen > acr_h2__h2srvstream_recv_win(st)):
@@ -3060,6 +3289,8 @@ def acr_h2__srv_on_data(ss: AcrH2__H2SrvState, frame: AcrH2__H2Frame, handler: C
                 return acr_h2__srv_reset_stream(ss1, sid, 1)
             elif al_truthy(es):
                 return acr_h2__srv_dispatch(ss1, sid, acr_h2__h2srvstream_method(st), acr_h2__h2srvstream_path(st), acr_h2__h2srvstream_scheme(st), acr_h2__h2srvstream_authority(st), acr_h2__h2srvstream_headers(st), {}, bytes_concat(reverse(chunks1)), handler)
+            elif (nbuffered > acr_h2__h2srvstate_buf_max(ss1)):
+                return acr_h2__srv_reset_stream(ss1, sid, 11)
             else:
                 swin1 = al_wrap((acr_h2__h2srvstream_recv_win(st) - flen))
                 scons1 = al_wrap((acr_h2__h2srvstream_recv_consumed(st) + flen))
@@ -3078,11 +3309,14 @@ def acr_h2__srv_on_data(ss: AcrH2__H2SrvState, frame: AcrH2__H2Frame, handler: C
                 )
                 if al_truthy(upd_s):
                     send(writer, AcrH2__H2WSendRaw(acr_h2__acr_h2_frame_window_update(sid, scons1)))
-                return acr_h2__h2srvstate_with_streams(ss1, map_put(acr_h2__h2srvstate_streams(ss1), sid, st1))
+                return acr_h2__h2srvstate_with_buffered(
+                    acr_h2__h2srvstate_with_streams(ss1, map_put(acr_h2__h2srvstate_streams(ss1), sid, st1)),
+                    nbuffered
+                )
 
 # Handle a non-ACK SETTINGS frame from the client.
 # local
-# !caps: !actors
+# !caps: (!io !actors)
 def acr_h2__srv_on_settings(ss: AcrH2__H2SrvState, payload: str) -> AcrH2__H2SrvState | None:
     sv = acr_h2__parse_settings_loop(payload, 0, al_len(payload), acr_h2__make_h2settingsvals(
         True,
@@ -3095,26 +3329,30 @@ def acr_h2__srv_on_settings(ss: AcrH2__H2SrvState, payload: str) -> AcrH2__H2Srv
     if (not al_truthy(acr_h2__h2settingsvals_ok(sv))):
         return acr_h2__srv_goaway(ss, acr_h2__h2settingsvals_err_code(sv), "invalid SETTINGS")
     else:
-        writer = acr_h2__h2srvstate_writer(ss)
-        send(
-            writer,
-            AcrH2__H2WPeerSettings(
-                acr_h2__h2settingsvals_max_frame(sv),
-                acr_h2__h2settingsvals_init_win(sv),
-                acr_h2__h2settingsvals_hdr_tbl(sv)
+        acked = acr_h2__srv_ctl_reserve(ss)
+        if (acked is None):
+            return None
+        else:
+            writer = acr_h2__h2srvstate_writer(acked)
+            send(
+                writer,
+                AcrH2__H2WPeerSettings(
+                    acr_h2__h2settingsvals_max_frame(sv),
+                    acr_h2__h2settingsvals_init_win(sv),
+                    acr_h2__h2settingsvals_hdr_tbl(sv)
+                )
             )
-        )
-        send(writer, AcrH2__H2WSendRaw(acr_h2__acr_h2_frame_settings_ack()))
-        return acr_h2__h2srvstate_with_got_settings(
-            acr_h2__h2srvstate_with_peer_hdr_tbl(
-                acr_h2__h2srvstate_with_peer_init_win(
-                    acr_h2__h2srvstate_with_peer_max_frame(ss, acr_h2__h2settingsvals_max_frame(sv)),
-                    acr_h2__h2settingsvals_init_win(sv)
+            acr_h2__srv_ctl_emit(acked, acr_h2__acr_h2_frame_settings_ack())
+            return acr_h2__h2srvstate_with_got_settings(
+                acr_h2__h2srvstate_with_peer_hdr_tbl(
+                    acr_h2__h2srvstate_with_peer_init_win(
+                        acr_h2__h2srvstate_with_peer_max_frame(acked, acr_h2__h2settingsvals_max_frame(sv)),
+                        acr_h2__h2settingsvals_init_win(sv)
+                    ),
+                    acr_h2__h2settingsvals_hdr_tbl(sv)
                 ),
-                acr_h2__h2settingsvals_hdr_tbl(sv)
-            ),
-            True
-        )
+                True
+            )
 
 # Dispatch one validated incoming frame on a server connection; nil ends the connection.
 # local
@@ -3139,8 +3377,9 @@ def acr_h2__srv_on_frame(ss: AcrH2__H2SrvState, frame: AcrH2__H2Frame, handler: 
             return acr_h2__srv_on_settings(ss, payload)
     elif al_num_eq(ftype, 6):
         if al_num_eq((flags & 1), 0):
-            send(writer, AcrH2__H2WSendRaw(acr_h2__acr_h2_frame_ping(payload, True)))
-        return ss
+            return acr_h2__srv_send_ctl(ss, acr_h2__acr_h2_frame_ping(payload, True))
+        else:
+            return ss
     elif al_num_eq(ftype, 8):
         if al_num_eq(sid, 0):
             send(writer, AcrH2__H2WWindowUpdate(0, acr_h2__read_u31_be(payload, 0)))
@@ -3158,11 +3397,12 @@ def acr_h2__srv_on_frame(ss: AcrH2__H2SrvState, frame: AcrH2__H2Frame, handler: 
         else:
             send(writer, AcrH2__H2WCancelStream(sid))
             return acr_h2__h2srvstate_with_active(
-                acr_h2__h2srvstate_with_streams(ss, map_del(acr_h2__h2srvstate_streams(ss), sid)),
+                acr_h2__srv_drop_stream(ss, sid),
                 acr_h2__active_clear(acr_h2__h2srvstate_active(ss), sid, 1)
             )
     elif al_num_eq(ftype, 7):
         send(writer, AcrH2__H2WStop(None))
+        acr_h2__srv_wake_reader(ss)
         return None
     elif al_num_eq(ftype, 5):
         return acr_h2__srv_goaway(ss, 1, "PUSH_PROMISE from client")
@@ -3184,18 +3424,26 @@ def acr_h2__h2_srv_coord_loop(ss: AcrH2__H2SrvState, handler: Callable[[AcrH2__H
                 acr_h2__h2srvstate_writer(ss),
                 AcrH2__H2WGoAwayAndClose(acr_h2__h2srvstate_last_sid(ss), 0, "server stopping", None)
             )
+            acr_h2__srv_wake_reader(ss)
             return sym("stopped")
         case AcrH2__H2SrvInEof():
             send(acr_h2__h2srvstate_writer(ss), AcrH2__H2WStop(None))
+            acr_h2__srv_wake_reader(ss)
             return sym("eof")
         case AcrH2__H2SrvInErr(code, detail):
             send(
                 acr_h2__h2srvstate_writer(ss),
                 AcrH2__H2WGoAwayAndClose(acr_h2__h2srvstate_last_sid(ss), code, detail, None)
             )
+            acr_h2__srv_wake_reader(ss)
             return sym("proto-err")
         case AcrH2__H2SrvWriterEv(sid, kind):
             return acr_h2__h2_srv_coord_loop(acr_h2__srv_apply_writer_ev(ss, sid, kind), handler)
+        case AcrH2__H2SrvCtlAck():
+            return acr_h2__h2_srv_coord_loop(acr_h2__h2srvstate_with_ctl_pending(
+                ss,
+                acr_h2__fx_max(0, al_wrap((acr_h2__h2srvstate_ctl_pending(ss) - 1)))
+            ), handler)
         case AcrH2__H2SrvHandlerDone(sid):
             return acr_h2__h2_srv_coord_loop(acr_h2__h2srvstate_with_active(ss, acr_h2__active_clear(acr_h2__h2srvstate_active(ss), sid, 2)), handler)
         case AcrH2__H2SrvInFrame(frame):
@@ -3203,7 +3451,7 @@ def acr_h2__h2_srv_coord_loop(ss: AcrH2__H2SrvState, handler: Callable[[AcrH2__H
             if (r is None):
                 return sym("closed")
             else:
-                return acr_h2__h2_srv_coord_loop(r, handler)
+                return acr_h2__h2_srv_coord_loop(acr_h2__srv_grant_credit(r), handler)
 
 # Run the HTTP/2 server protocol over a connected transport with explicit receive body and
 # concurrent-stream bounds (advertised as SETTINGS_MAX_CONCURRENT_STREAMS).
@@ -3218,7 +3466,7 @@ def acr_h2__acr_h2_serve_transport_opts(tr: AcrH2__H2Transport, handler: Callabl
                 acr_h2__transport_close(tr)
                 return sym("bad-preface")
             else:
-                init_settings = acr_h2__acr_h2_frame_settings([cons(3, max_streams), cons(4, 65535), cons(5, 16384)])
+                init_settings = acr_h2__acr_h2_frame_settings([cons(3, max_streams), cons(4, 65535), cons(5, 16384), cons(6, acr_h2__acr_h2_max_header_list())])
                 ok_w = acr_h2__transport_write_all(tr, init_settings, 10000)
                 if (not al_truthy(ok_w)):
                     acr_h2__transport_close(tr)
@@ -3240,12 +3488,13 @@ def acr_h2__acr_h2_serve_transport_opts(tr: AcrH2__H2Transport, handler: Callabl
                         ))),
                         None
                     )
-                    _reader = spawn(
-                        (lambda : (acr_h2__transport_watch(tr), acr_h2__h2_srv_reader_loop(tr, rest, 16384, coord))[-1]),
+                    reader: Pid[AcrH2__H2ReaderMsg] = spawn(
+                        (lambda : (acr_h2__transport_watch(tr), acr_h2__h2_srv_reader_loop(tr, rest, 16384, coord, acr_h2__acr_h2_reader_window()))[-1]),
                         None
                     )
                     return acr_h2__h2_srv_coord_loop(acr_h2__make_h2srvstate(
                         writer,
+                        reader,
                         acr_h2__acr_h2_hpack_new(4096),
                         {},
                         {},
@@ -3260,7 +3509,12 @@ def acr_h2__acr_h2_serve_transport_opts(tr: AcrH2__H2Transport, handler: Callabl
                         4096,
                         None,
                         max_body,
-                        max_streams
+                        max_streams,
+                        0,
+                        acr_h2__fx_max(acr_h2__acr_h2_max_conn_buffer(), max_body),
+                        0,
+                        0,
+                        0
                     ), handler)
 
 # Run the HTTP/2 server protocol over an already-connected pluggable H2Transport (h2c or TLS ALPN h2).
@@ -3439,13 +3693,66 @@ def acr_h2__cli_fail_everything(cs: AcrH2__H2CliState, res: AcrH2__H2Result) -> 
     acr_h2__fail_cli_queue(acr_h2__h2clistate_queue(cs), cself, res)
     return acr_h2__fail_all_ping_waiters(pings, map_keys(pings), cself)
 
+# Tell this connection's reader to exit, so a reader parked on credit never outlives its
+# coordinator. Harmless when the reader already exited: a send to a dead actor is dropped.
+# local
+# !caps: !actors
+def acr_h2__cli_wake_reader(cs: AcrH2__H2CliState) -> bool:
+    send(acr_h2__h2clistate_reader(cs), AcrH2__H2RdStop())
+    return True
+
 # Send a connection error GOAWAY, fail everything, and end the coordinator (nil result).
 # local
 # !caps: !actors
 def acr_h2__cli_fatal(cs: AcrH2__H2CliState, code: int, detail: str) -> AcrH2__H2CliState | None:
     send(acr_h2__h2clistate_writer(cs), AcrH2__H2WGoAwayAndClose(0, code, detail, None))
+    acr_h2__cli_wake_reader(cs)
     acr_h2__cli_fail_everything(cs, AcrH2__H2Err(detail))
     return None
+
+# Hand one control reply (PING ACK / SETTINGS ACK) to the writer under bounded credit; past
+# acr-h2-max-pending-ctl unflushed replies or acr-h2-max-ctl-frames control frames from this server,
+# answer GOAWAY ENHANCE_YOUR_CALM (0x0b) and end the connection rather than queueing without bound.
+# local
+# !caps: !actors
+def acr_h2__cli_ctl_reserve(cs: AcrH2__H2CliState) -> AcrH2__H2CliState | None:
+    nrecv = al_wrap((acr_h2__h2clistate_ctl_recv(cs) + 1))
+    if ((acr_h2__h2clistate_ctl_pending(cs) >= acr_h2__acr_h2_max_pending_ctl()) or
+        (nrecv > acr_h2__acr_h2_max_ctl_frames())):
+        return acr_h2__cli_fatal(cs, 11, "control frame flood")
+    else:
+        return acr_h2__h2clistate_with_ctl_recv(
+            acr_h2__h2clistate_with_ctl_pending(cs, al_wrap((acr_h2__h2clistate_ctl_pending(cs) + 1))),
+            nrecv
+        )
+
+# Queue one reserved control reply for the writer.
+# local
+# !caps: !actors
+def acr_h2__cli_ctl_emit(cs: AcrH2__H2CliState, wire: str) -> AcrH2__H2CliState:
+    send(acr_h2__h2clistate_writer(cs), AcrH2__H2WSendCtl(wire))
+    return cs
+
+# Reserve credit for one control reply and queue it.
+# local
+# !caps: !actors
+def acr_h2__cli_send_ctl(cs: AcrH2__H2CliState, wire: str) -> AcrH2__H2CliState | None:
+    res = acr_h2__cli_ctl_reserve(cs)
+    if (res is None):
+        return None
+    else:
+        return acr_h2__cli_ctl_emit(res, wire)
+
+# Count one consumed frame and refill the reader's credit window in batches.
+# local
+# !caps: !actors
+def acr_h2__cli_grant_credit(cs: AcrH2__H2CliState) -> AcrH2__H2CliState:
+    n = al_wrap((acr_h2__h2clistate_rd_consumed(cs) + 1))
+    if (n < acr_h2__reader_refill()):
+        return acr_h2__h2clistate_with_rd_consumed(cs, n)
+    else:
+        send(acr_h2__h2clistate_reader(cs), AcrH2__H2RdCredit(n))
+        return acr_h2__h2clistate_with_rd_consumed(cs, 0)
 
 # Send queued requests while the peer's MAX_CONCURRENT_STREAMS allows more open streams.
 # local
@@ -3714,29 +4021,33 @@ def acr_h2__cli_on_settings(cs: AcrH2__H2CliState, payload: str) -> AcrH2__H2Cli
     if (not al_truthy(acr_h2__h2settingsvals_ok(sv))):
         return acr_h2__cli_fatal(cs, acr_h2__h2settingsvals_err_code(sv), "invalid peer SETTINGS")
     else:
-        writer = acr_h2__h2clistate_writer(cs)
-        send(
-            writer,
-            AcrH2__H2WPeerSettings(
-                acr_h2__h2settingsvals_max_frame(sv),
-                acr_h2__h2settingsvals_init_win(sv),
-                acr_h2__h2settingsvals_hdr_tbl(sv)
-            )
-        )
-        send(writer, AcrH2__H2WSendRaw(acr_h2__acr_h2_frame_settings_ack()))
-        return acr_h2__cli_dispatch(acr_h2__h2clistate_with_got_settings(
-            acr_h2__h2clistate_with_peer_max_streams(
-                acr_h2__h2clistate_with_peer_hdr_tbl(
-                    acr_h2__h2clistate_with_peer_init_win(
-                        acr_h2__h2clistate_with_peer_max_frame(cs, acr_h2__h2settingsvals_max_frame(sv)),
-                        acr_h2__h2settingsvals_init_win(sv)
-                    ),
+        acked = acr_h2__cli_ctl_reserve(cs)
+        if (acked is None):
+            return None
+        else:
+            writer = acr_h2__h2clistate_writer(acked)
+            send(
+                writer,
+                AcrH2__H2WPeerSettings(
+                    acr_h2__h2settingsvals_max_frame(sv),
+                    acr_h2__h2settingsvals_init_win(sv),
                     acr_h2__h2settingsvals_hdr_tbl(sv)
+                )
+            )
+            acr_h2__cli_ctl_emit(acked, acr_h2__acr_h2_frame_settings_ack())
+            return acr_h2__cli_dispatch(acr_h2__h2clistate_with_got_settings(
+                acr_h2__h2clistate_with_peer_max_streams(
+                    acr_h2__h2clistate_with_peer_hdr_tbl(
+                        acr_h2__h2clistate_with_peer_init_win(
+                            acr_h2__h2clistate_with_peer_max_frame(acked, acr_h2__h2settingsvals_max_frame(sv)),
+                            acr_h2__h2settingsvals_init_win(sv)
+                        ),
+                        acr_h2__h2settingsvals_hdr_tbl(sv)
+                    ),
+                    acr_h2__h2settingsvals_max_streams(sv)
                 ),
-                acr_h2__h2settingsvals_max_streams(sv)
-            ),
-            True
-        ))
+                True
+            ))
 
 # Fail streams above last-sid on GOAWAY, cancelling their outbound uploads in the writer.
 # local
@@ -3766,14 +4077,14 @@ def acr_h2__cli_on_goaway(cs: AcrH2__H2CliState, payload: str) -> AcrH2__H2CliSt
     acr_h2__fail_cli_queue(acr_h2__h2clistate_queue(cs1), self(), res)
     return acr_h2__h2clistate_with_goaway_recvd(acr_h2__h2clistate_with_queue(cs1, None), True)
 
-# Handle a PING frame: answer pings and resolve the matching waiter of a PING ACK.
+# Handle a PING frame: answer pings under bounded control credit and resolve the matching waiter of
+# a PING ACK.
 # local
 # !caps: !actors
-def acr_h2__cli_on_ping(cs: AcrH2__H2CliState, flags: int, payload: str) -> AcrH2__H2CliState:
+def acr_h2__cli_on_ping(cs: AcrH2__H2CliState, flags: int, payload: str) -> AcrH2__H2CliState | None:
     pings = acr_h2__h2clistate_pings(cs)
     if al_num_eq((flags & 1), 0):
-        send(acr_h2__h2clistate_writer(cs), AcrH2__H2WSendRaw(acr_h2__acr_h2_frame_ping(payload, True)))
-        return cs
+        return acr_h2__cli_send_ctl(cs, acr_h2__acr_h2_frame_ping(payload, True))
     elif (not (payload in pings)):
         return cs
     else:
@@ -3958,6 +4269,11 @@ def acr_h2__h2_cli_coord_loop(cs: AcrH2__H2CliState) -> str:
                 return acr_h2__h2_cli_coord_loop(acr_h2__cli_stream_done(cs, sid, AcrH2__H2StreamReset(sid, 3)))
             else:
                 return acr_h2__h2_cli_coord_loop(cs)
+        case AcrH2__H2CliCtlAck():
+            return acr_h2__h2_cli_coord_loop(acr_h2__h2clistate_with_ctl_pending(
+                cs,
+                acr_h2__fx_max(0, al_wrap((acr_h2__h2clistate_ctl_pending(cs) - 1)))
+            ))
         case AcrH2__H2CliClose(reply_to):
             monitor(writer)
             send(writer, AcrH2__H2WGoAwayAndClose(0, 0, "client close", None))
@@ -3969,15 +4285,18 @@ def acr_h2__h2_cli_coord_loop(cs: AcrH2__H2CliState) -> str:
                 match __xar_m:
                     case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, writer)):
                         True
+            acr_h2__cli_wake_reader(cs)
             acr_h2__cli_fail_everything(cs, AcrH2__H2Err("client closed"))
             send(reply_to, AcrH2__H2CloseAns(cself, True))
             return sym("closed")
         case AcrH2__H2CliInEof():
             send(writer, AcrH2__H2WStop(None))
+            acr_h2__cli_wake_reader(cs)
             acr_h2__cli_fail_everything(cs, AcrH2__H2Err("connection closed"))
             return sym("eof")
         case AcrH2__H2CliInErr(code, detail):
             send(writer, AcrH2__H2WGoAwayAndClose(0, code, detail, None))
+            acr_h2__cli_wake_reader(cs)
             acr_h2__cli_fail_everything(cs, AcrH2__H2Err(detail))
             return sym("proto-err")
         case AcrH2__H2CliInFrame(frame):
@@ -3985,13 +4304,13 @@ def acr_h2__h2_cli_coord_loop(cs: AcrH2__H2CliState) -> str:
             if (r is None):
                 return sym("closed")
             else:
-                return acr_h2__h2_cli_coord_loop(r)
+                return acr_h2__h2_cli_coord_loop(acr_h2__cli_grant_credit(r))
 
 # Establish an HTTP/2 client connection over a transport with an explicit response body bound;
 # the coordinator owns its writer (to receive stream lifecycle events) and reader.
 # !caps: (!io !actors)
 def acr_h2__acr_h2_connect_transport_opts(tr: AcrH2__H2Transport, authority: str, scheme: str, max_body: int) -> AcrH2__H2Client | None:
-    init_wire = (acr_h2__acr_h2_preface() + acr_h2__acr_h2_frame_settings([cons(2, 0), cons(4, 65535), cons(5, 16384)]))
+    init_wire = (acr_h2__acr_h2_preface() + acr_h2__acr_h2_frame_settings([cons(2, 0), cons(4, 65535), cons(5, 16384), cons(6, acr_h2__acr_h2_max_header_list())]))
     ok = acr_h2__transport_write_all(tr, init_wire, 10000)
     if (not al_truthy(ok)):
         acr_h2__transport_close(tr)
@@ -4003,9 +4322,10 @@ def acr_h2__acr_h2_connect_transport_opts(tr: AcrH2__H2Transport, authority: str
                     (
                         lambda writer:
                             (
-                                lambda _reader:
+                                lambda reader:
                                     acr_h2__h2_cli_coord_loop(acr_h2__make_h2clistate(
                                         writer,
+                                        reader,
                                         authority,
                                         scheme,
                                         1,
@@ -4026,10 +4346,13 @@ def acr_h2__acr_h2_connect_transport_opts(tr: AcrH2__H2Transport, authority: str
                                         2147483647,
                                         None,
                                         None,
-                                        max_body
+                                        max_body,
+                                        0,
+                                        0,
+                                        0
                                     ))
                             )(spawn(
-                                    (lambda : (acr_h2__transport_watch(tr), acr_h2__h2_cli_reader_loop(tr, "", 16384, cself))[-1]),
+                                    (lambda : (acr_h2__transport_watch(tr), acr_h2__h2_cli_reader_loop(tr, "", 16384, cself, acr_h2__acr_h2_reader_window()))[-1]),
                                     None
                                 ))
                     )(spawn(

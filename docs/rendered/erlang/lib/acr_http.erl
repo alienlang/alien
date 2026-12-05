@@ -1,8 +1,8 @@
-% [Alien pure view (erlang) | 153 fns, 9 structs | 83 effectful]
+% [Alien pure view (erlang) | 157 fns, 9 structs | 87 effectful]
 % effects: spawn=7
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_send_file/4, acr_http_route/3, acr_http_route_prefix/3, acr_http_router_typed/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
--export_type([rdres/0, reqline/0, statusline/0, hdrstate/0, httpreapermsg/0, httpresponsevalue/0, httppoolidle/0, httppoolpending/0]).
+-export_type([rdres/0, reqline/0, statusline/0, hdrstate/0, httpsreapermsg/0, httpreapermsg/0, httpresponsevalue/0, httppoolidle/0, httppoolpending/0]).
 
 %% Persistent keep-alive pinned HTTPS client session (thread latest returned value per request).
 -record(httpssession, {conn, host, port, buf}).
@@ -33,8 +33,11 @@
 %% Messages sent to the per-stream TLS writer actor backing chunked/SSE responses over HTTPS.
 %% -type tlsstreamcmd() :: {tlsstreamwrite, pid(), string()} | {tlsstreamfinish, pid(), string()} | {tlsstreamfinishack} | {tlsstreamcancel}.
 
-%% Replies from the per-stream TLS writer actor.
-%% -type tlsstreamans() :: {tlsstreamwriteres, pid(), boolean()} | {tlsstreamfinishres, pid(), boolean(), acr_tls:tlsconnection() | nil}.
+%% Replies from the per-stream TLS writer actor, plus the marker acr-http-stream-start leaves in its
+%% caller's mailbox the moment it hands that connection's TLSConnection to a stream writer actor.
+%% From then on the caller's own copy of the TLS state is stale: encrypting with it would reuse an
+%% AEAD sequence number, so https-conn-serve-loop checks for this marker before writing a response.
+%% -type tlsstreamans() :: {tlsstreamwriteres, pid(), boolean()} | {tlsstreamfinishres, pid(), boolean(), acr_tls:tlsconnection() | nil} | {tlsstreamtaken, pid()}.
 
 %% Mailbox protocol of a per-connection HTTP/HTTPS actor: the reaper only monitors and kills it, so no
 %% module message is ever sent to the handle. The marker names that empty protocol and closes the reaper
@@ -45,14 +48,15 @@
 %% writers registered by 'track-writer, which it likewise only monitors and kills.
 %% -type httpstracked() :: httpconnmsg() | tlsstreamcmd().
 
+%% Messages accepted by the HTTPS reaper: (list 'accept-fd client-fd), (list 'track-writer wpid),
+%% (list 'closed conn-pid) and (list 'stop reply-to). The accept loop hands over a raw accepted
+%% socket; its TLS handshake runs inside the per-connection actor the reaper spawns.
+-type httpsreapermsg() :: list(atom() | integer() | pid()).
+
 %% Messages accepted by the plain-HTTP connection reaper: a bare accepted client fd, or one of the
 %% list commands (list 'accept fd), (list 'closed conn-pid) and (list 'stop reply-to). Typed senders
 %% build those commands with cons so the wire list keeps one closed-union element type.
 -type httpreapermsg() :: integer() | list(atom() | integer() | pid()).
-
-%% Messages accepted by the HTTPS connection reaper: (list 'accept-tls conn), (list 'track-writer wpid),
-%% (list 'closed conn-pid) and (list 'stop reply-to).
-%% -type httpsreapermsg() :: list(atom() | acr_tls:tlsconnection() | pid()).
 
 %% The manager transfers idle sockets; callers perform all connect/write/read operations.
 %% -type httppoolcmd() :: {httppoolcheckout, pid(), integer(), string(), integer()} | {httppoolclaim, pid()} | {httppoolcheckin, pid(), integer(), string(), integer() | nil, boolean(), boolean()} | {httppoolstats, pid(), integer()} | {httppoolstop, pid(), integer()}.
@@ -1164,24 +1168,72 @@ read_until_eof_loop(Fd, MaxBody, TimeoutMs, Total, Chunks) ->
             end
     end.
 
-%% Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where "" means EOF.
+%% Absolute monotonic deadline for a timeout in milliseconds (a negative timeout waits indefinitely).
 % local
 % !caps: !io
-% -spec tls_read_chunk(acr_tls:tlsconnection(), integer()) -> a__p().
-tls_read_chunk(Conn, TimeoutMs) ->
+% -spec tls_chunk_deadline(integer()) -> integer().
+tls_chunk_deadline(TimeoutMs) ->
+    case (TimeoutMs < 0) of
+        true -> -1;
+        false ->
+            al_wrap((sys_time_ns() + al_wrap((case (TimeoutMs > 86400000) of
+    true -> 86400000;
+    false -> TimeoutMs
+end * 1000000))))
+    end.
+
+%% Milliseconds left before deadline-ns: -1 waits forever, 0 once it has expired.
+% local
+% !caps: !io
+% -spec tls_chunk_ms_left(integer()) -> integer().
+tls_chunk_ms_left(DeadlineNs) ->
+    case (DeadlineNs < 0) of
+        true -> -1;
+        false ->
+            Left = al_wrap((DeadlineNs - sys_time_ns())),
+            case (Left =< 0) of
+                true -> 0;
+                false -> al_wrap((al_wrap(al_div(Left, 1000000)) + 1))
+            end
+    end.
+
+%% Reads decrypted TLS application data, skipping up to rem-empty zero-length application-data records
+%% inside one deadline. RFC 8446 5.1 permits an empty fragment: it carries no data and is NOT end of
+%% stream, so it must keep the reader going rather than close the request like an authenticated
+%% close_notify would.
+% local
+% !caps: !io
+% -spec tls_read_chunk_loop(acr_tls:tlsconnection(), integer(), integer()) -> a__p().
+tls_read_chunk_loop(Conn, DeadlineNs, RemEmpty) ->
     Result_1 = begin
-        Rd = acr_tls:acr_tls_read(Conn, TimeoutMs),
+        Rd = acr_tls:acr_tls_read(Conn, tls_chunk_ms_left(DeadlineNs)),
         case (Rd =:= nil orelse Rd =:= []) of
             true -> nil;
             false -> case (al_cdr(Rd) =:= eof) of
                 true -> al_cons(al_car(Rd), "");
-                false -> case is_list(al_cdr(Rd)) of
-                    true -> al_cons(al_car(Rd), al_cdr(Rd));
-                    false -> nil
+                false -> case (not is_list(al_cdr(Rd))) of
+                    true -> nil;
+                    false -> case (al_len(al_cdr(Rd)) =:= 0) of
+                        true -> case (RemEmpty =< 0) of
+                            true -> nil;
+                            false -> tls_read_chunk_loop(al_car(Rd), DeadlineNs, al_wrap((RemEmpty - 1)))
+                        end;
+                        false -> al_cons(al_car(Rd), al_cdr(Rd))
+                    end
                 end
             end
         end
     end,
+    al_assert(al_truthy(pair('tls/tlsconnection', str)), "ensures"),
+    Result_1.
+
+%% Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where ""
+%% means authenticated close_notify EOF (never an empty record).
+% local
+% !caps: !io
+% -spec tls_read_chunk(acr_tls:tlsconnection(), integer()) -> a__p().
+tls_read_chunk(Conn, TimeoutMs) ->
+    Result_1 = tls_read_chunk_loop(Conn, tls_chunk_deadline(TimeoutMs), 16),
     al_assert(al_truthy(pair('tls/tlsconnection', str)), "ensures"),
     Result_1.
 
@@ -1830,6 +1882,7 @@ end, H2)
                 false -> nil
             end,
             _M = erlang:monitor(process, Wpid),
+            _Taken = (Me ! {tlsstreamtaken, Wpid}),
             _S = (Wpid ! {tlsstreamwrite, Me, Wire}),
             Ok = receive
                 {tlsstreamwriteres, From, Wok} when (From =:= Wpid) -> case al_truthy(Wok) of
@@ -2799,6 +2852,23 @@ tls_read_http_request(Conn, Buf, Cfg) ->
         _ -> nil
     end.
 
+%% Drain every TlsStreamTaken marker acr-http-stream-start left in this actor's mailbox, returning the
+%% most recent stream writer that took over the connection's TLS state (nil when none did). The serve
+%% loop's own TLSConnection is stale from that moment on: reusing it would repeat an AES-GCM nonce.
+% local
+% !caps: !actors
+% -spec tls_drain_taken(pid() | nil) -> pid() | nil.
+tls_drain_taken(Last) ->
+    W = receive
+        {tlsstreamtaken, Wpid} -> Wpid
+    after 0 ->
+        nil
+    end,
+    case (W =:= nil orelse W =:= []) of
+        true -> Last;
+        false -> tls_drain_taken(W)
+    end.
+
 %% Serves sequential HTTP/1.1 keep-alive requests over one accepted TLS 1.3 connection.
 %% Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
 % local
@@ -2841,6 +2911,7 @@ https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Reaper) ->
                         true -> resp;
                         false -> Handler(Req)
                     end,
+                    Taken = tls_drain_taken(nil),
                     case (is_map(Resp) andalso al_truthy(maps:get(':streamed', Resp, nil))) of
                         true -> C2 = case maps:is_key(':tls-conn', Resp) of
                             true -> maps:get(':tls-conn', Resp, nil);
@@ -2852,48 +2923,61 @@ https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Reaper) ->
                             true -> https_conn_serve_loop(C2, NextBuf, Handler, Cfg, al_wrap((RemReqs - 1)), Reaper);
                             false -> C2
                         end;
-                        false -> case is_map(Resp) of
-                            true -> Ka2 = case al_truthy(Ka) of
-                                true ->
-                                    ((not al_truthy(status_interim_p(maps:get(':status', Resp, nil)))) andalso
-                                        (not al_truthy(resp_closes_conn_p(Resp))));
-                                false -> nil
-                            end,
-                            C2_1 = tls_write_http_response(C1, Resp, Ka2, HeadP),
-                            case (C2_1 =:= nil orelse C2_1 =:= []) of
-                                true -> nil;
-                                false -> case al_truthy(Ka2) of
-                                    true -> https_conn_serve_loop(C2_1, NextBuf, Handler, Cfg, al_wrap((RemReqs - 1)), Reaper);
-                                    false -> C2_1
-                                end
-                            end;
-                            false -> tls_write_http_response(C1, acr_http_text(500, "Invalid Handler Response"), nil, nil)
+                        false -> case (not (Taken =:= nil orelse Taken =:= [])) of
+                            true -> (Taken ! {tlsstreamcancel}),
+                            nil;
+                            false -> case is_map(Resp) of
+                                true -> Ka2 = case al_truthy(Ka) of
+                                    true ->
+                                        ((not al_truthy(status_interim_p(maps:get(':status', Resp, nil)))) andalso
+                                            (not al_truthy(resp_closes_conn_p(Resp))));
+                                    false -> nil
+                                end,
+                                C2_1 = tls_write_http_response(C1, Resp, Ka2, HeadP),
+                                case (C2_1 =:= nil orelse C2_1 =:= []) of
+                                    true -> nil;
+                                    false -> case al_truthy(Ka2) of
+                                        true -> https_conn_serve_loop(C2_1, NextBuf, Handler, Cfg, al_wrap((RemReqs - 1)), Reaper);
+                                        false -> C2_1
+                                    end
+                                end;
+                                false -> tls_write_http_response(C1, acr_http_text(500, "Invalid Handler Response"), nil, nil)
+                            end
                         end
                     end
             end
     end.
 
-%% Per-connection green actor for HTTPS: serves keep-alive requests, sends close_notify, and notifies reaper.
+%% Per-connection green actor for HTTPS: runs the TLS 1.3 handshake on the raw socket the reaper
+%% already tracks (so one slow or idle client blocks only itself, never the accept loop), then serves
+%% keep-alive requests, sends close_notify, and notifies the reaper.
 % local
-% !caps: (!io !actors !e)
-% -spec https_conn_actor(acr_tls:tlsconnection(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid()) -> atom().
-https_conn_actor(Conn, Handler, Cfg, Reaper) ->
-    FinalConn = https_conn_serve_loop(
-        Conn,
-        "",
-        Handler,
-        Cfg,
-        maps:get(':max-keep-alive-requests', Cfg, nil),
-        Reaper
-    ),
-    case (not (FinalConn =:= nil orelse FinalConn =:= [])) of
-        true -> acr_tls:acr_tls_close(FinalConn);
-        false -> nil
-    end,
-    (Reaper ! [closed | [self()]]),
-    ok.
+% !caps: (!io !fs-ro !actors !e)
+% -spec https_conn_actor(integer(), string(), string(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid()) -> atom().
+https_conn_actor(Cfd, CertDer, PrivSeed, Handler, Cfg, Reaper) ->
+    Conn = acr_tls:acr_tls_accept_fd(Cfd, CertDer, PrivSeed, maps:get(':handshake-timeout-ms', Cfg, nil)),
+    case (Conn =:= nil orelse Conn =:= []) of
+        true ->
+            (Reaper ! [closed | [self()]]),
+            'bad-handshake';
+        false ->
+            FinalConn = https_conn_serve_loop(
+                Conn,
+                "",
+                Handler,
+                Cfg,
+                maps:get(':max-keep-alive-requests', Cfg, nil),
+                Reaper
+            ),
+            case (not (FinalConn =:= nil orelse FinalConn =:= [])) of
+                true -> acr_tls:acr_tls_close(FinalConn);
+                false -> nil
+            end,
+            (Reaper ! [closed | [self()]]),
+            ok
+    end.
 
-%% Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late TLS sockets raw.
+%% Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late accepted sockets.
 % local
 % !caps: (!io !actors)
 % -spec https_reaper_await_downs(#{pid() => integer()}, integer()) -> boolean().
@@ -2919,8 +3003,8 @@ https_reaper_await_downs(Active, DeadlineNs) ->
                                     end,
                                     DeadlineNs
                                 );
-                                false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= 'accept-tls')) of
-                                    true -> acr_net:acr_tcp_close(tls_conn_fd(al_nth(1, Msg))),
+                                false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= 'accept-fd')) of
+                                    true -> acr_net:acr_tcp_close(al_nth(1, Msg)),
                                     https_reaper_await_downs(Active, DeadlineNs);
                                     false -> https_reaper_await_downs(Active, DeadlineNs)
                                 end
@@ -2932,27 +3016,26 @@ https_reaper_await_downs(Active, DeadlineNs) ->
 %% Connection spawner & crash-cleanup reaper for HTTPS connections.
 %% Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
 % local
-% !caps: (!io !actors !e)
-% -spec https_reaper_loop(fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid(), #{pid() => integer()}) -> atom().
-https_reaper_loop(Handler, Cfg, ReaperSelf, Active) ->
+% !caps: (!io !fs-ro !actors !e)
+% -spec https_reaper_loop(string(), string(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid(), #{pid() => integer()}) -> atom().
+https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, Active) ->
     Msg = receive AlMsg_1 -> AlMsg_1 end,
-    case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= 'accept-tls')) of
-        true -> Conn = al_nth(1, Msg),
-        Cfd = tls_conn_fd(Conn),
-        Cpid = spawn(fun() -> al_apply(fun() -> https_conn_actor(Conn, Handler, Cfg, ReaperSelf) end, nil) end),
+    case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= 'accept-fd')) of
+        true -> Cfd = al_nth(1, Msg),
+        Cpid = spawn(fun() -> al_apply(fun() -> https_conn_actor(Cfd, CertDer, PrivSeed, Handler, Cfg, ReaperSelf) end, nil) end),
         erlang:monitor(process, Cpid),
-        https_reaper_loop(Handler, Cfg, ReaperSelf, al_put(Active, Cpid, Cfd));
+        https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, al_put(Active, Cpid, Cfd));
         false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= 'track-writer')) of
             true -> Wpid = al_nth(1, Msg),
             erlang:monitor(process, Wpid),
-            https_reaper_loop(Handler, Cfg, ReaperSelf, al_put(Active, Wpid, -1));
+            https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, al_put(Active, Wpid, -1));
             false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= closed)) of
                 true -> Cpid_1 = al_nth(1, Msg),
                 NextActive = case maps:is_key(Cpid_1, Active) of
                     true -> maps:remove(Cpid_1, Active);
                     false -> Active
                 end,
-                https_reaper_loop(Handler, Cfg, ReaperSelf, NextActive);
+                https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, NextActive);
                 false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= down)) of
                     true -> Cpid_2 = al_nth(1, Msg),
                     Reason = al_nth(2, Msg),
@@ -2963,32 +3046,34 @@ https_reaper_loop(Handler, Cfg, ReaperSelf, Active) ->
                                 true -> acr_net:acr_tcp_close(Cfd_1);
                                 false -> nil
                             end,
-                            https_reaper_loop(Handler, Cfg, ReaperSelf, maps:remove(Cpid_2, Active));
-                        false -> https_reaper_loop(Handler, Cfg, ReaperSelf, Active)
+                            https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, maps:remove(Cpid_2, Active));
+                        false -> https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, Active)
                     end;
                     false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= stop)) of
                         true -> reaper_kill_all(Active, maps:keys(Active)),
                         https_reaper_await_downs(Active, (sys_time_ns() + 2000000000)),
                         (al_nth(1, Msg) ! ['reaper-stopped', ReaperSelf]),
                         stopped;
-                        false -> https_reaper_loop(Handler, Cfg, ReaperSelf, Active)
+                        false -> https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, Active)
                     end
                 end
             end
         end
     end.
 
-%% Supervised TLS 1.3 accept loop forwarding each authenticated TLSConnection to the HTTPS reaper.
+%% Supervised TCP accept loop handing each accepted socket to the HTTPS reaper. Only the raw accept
+%% happens here: the TLS handshake runs in the per-connection actor, so an idle or stalled client
+%% cannot hold up every other connection for the handshake timeout.
 % local
-% !caps: (!io !fs-ro !actors)
-% -spec https_accept_loop_actor(integer(), string(), string(), pid(), integer()) -> atom().
-https_accept_loop_actor(Lfd, CertDer, PrivSeed, Reaper, HsTmo) ->
-    Conn = acr_tls:acr_tls_accept(Lfd, CertDer, PrivSeed, HsTmo),
-    case (not (Conn =:= nil orelse Conn =:= [])) of
-        true -> (Reaper ! ['accept-tls' | [Conn]]);
+% !caps: (!io !actors)
+% -spec https_accept_loop_actor(integer(), pid(), integer()) -> atom().
+https_accept_loop_actor(Lfd, Reaper, PollMs) ->
+    Cfd = acr_net:acr_tcp_accept_opt(Lfd, PollMs),
+    case (not (Cfd =:= nil orelse Cfd =:= [])) of
+        true -> (Reaper ! ['accept-fd' | [Cfd]]);
         false -> nil
     end,
-    https_accept_loop_actor(Lfd, CertDer, PrivSeed, Reaper, HsTmo).
+    https_accept_loop_actor(Lfd, Reaper, PollMs).
 
 %% Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
 % local
@@ -3002,13 +3087,13 @@ https_start_impl(Port, Handler, CertDer, PrivSeed, Opts) ->
             Lfd = al_car(Lp),
             BoundPort = al_cdr(Lp),
             RdTmo = opt_i64(Opts, ':read-timeout-ms', 15000),
-            Cfg = #{':read-timeout-ms' => RdTmo, ':write-timeout-ms' => opt_i64(Opts, ':write-timeout-ms', 15000), ':max-header-bytes' => opt_i64(Opts, ':max-header-bytes', 65536), ':max-body-bytes' => opt_i64(Opts, ':max-body-bytes', 16777216), ':max-keep-alive-requests' => opt_i64(Opts, ':max-keep-alive-requests', 1000)},
-            HsTmo = opt_i64(Opts, ':handshake-timeout-ms', RdTmo),
-            Reaper = spawn(fun() -> al_apply(fun() -> https_reaper_loop(Handler, Cfg, self(), #{}) end, nil) end),
+            Cfg = #{':read-timeout-ms' => RdTmo, ':write-timeout-ms' => opt_i64(Opts, ':write-timeout-ms', 15000), ':max-header-bytes' => opt_i64(Opts, ':max-header-bytes', 65536), ':max-body-bytes' => opt_i64(Opts, ':max-body-bytes', 16777216), ':max-keep-alive-requests' => opt_i64(Opts, ':max-keep-alive-requests', 1000), ':handshake-timeout-ms' => opt_i64(Opts, ':handshake-timeout-ms', RdTmo)},
+            PollMs = opt_i64(Opts, ':accept-poll-ms', 200),
+            Reaper = spawn(fun() -> al_apply(fun() -> https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, self(), #{}) end, nil) end),
             Specs = [
                 acr_supervisor:acr_child_spec(
                     'https-listener',
-                    fun() -> https_accept_loop_actor(Lfd, CertDer, PrivSeed, Reaper, HsTmo) end
+                    fun() -> https_accept_loop_actor(Lfd, Reaper, PollMs) end
                 )
             ],
             SupPid = acr_supervisor:start_supervisor_typed_opts('one-for-one', Specs, 100, 60),

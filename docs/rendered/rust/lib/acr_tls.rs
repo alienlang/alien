@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 413 fns, 11 structs | 61 effectful]
+// [Alien pure view (rust) | 415 fns, 12 structs | 61 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -5471,16 +5471,30 @@ pub mod acr_tls {
         }
     }
 
-    /// Return t if issuer is a valid CA within pathLenConstraint that verifies cert's signature.
+    /// Outcome of one path search: ok when a trusted path was found, budget the signature-verification
+    /// allowance left, so an exhaustive search can never cost more checks than it started with.
+    pub struct X509PathRes {
+        pub ok: bool,
+        pub budget: i64,
+    }
+
+    pub fn make_x509pathres(ok: bool, budget: i64) -> X509PathRes {
+        X509PathRes { ok, budget }
+    }
+
+    /// Signature verifications one chain validation may spend in total (matching Go's crypto/x509 budget).
+    /// Colliding CA candidates would otherwise make path building factorial in the chain length.
     // local
-    fn x509_issuer_signs_cert(cert: X509Certificate, issuer: X509Certificate, now: i64, ca_below: i64) -> bool {
+    fn x509_max_sig_checks() -> i64 {
+        100
+    }
+
+    /// Signature-free issuer preconditions: name chaining, validity, CA role and pathLenConstraint.
+    // local
+    fn x509_issuer_eligible(cert: X509Certificate, issuer: X509Certificate, now: i64, ca_below: i64) -> bool {
         if (x509certificate_issuer(cert) == x509certificate_subject(issuer)) {
             if al_truthy(x509_issuer_valid(issuer, now)) {
-                if ((x509certificate_path_len(issuer) < 0) || (ca_below <= x509certificate_path_len(issuer))) {
-                    x509_verify_signature(cert, issuer)
-                } else {
-                    None
-                }
+                ((x509certificate_path_len(issuer) < 0) || (ca_below <= x509certificate_path_len(issuer)))
             } else {
                 None
             }
@@ -5489,15 +5503,20 @@ pub mod acr_tls {
         }
     }
 
-    /// Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed.
+    /// Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed,
+    /// charging each signature check against budget.
     // local
-    fn x509_try_roots(cert: X509Certificate, roots: Vec<X509Certificate>, now: i64, ca_below: i64) -> bool {
+    fn x509_try_roots(cert: X509Certificate, roots: Vec<X509Certificate>, now: i64, ca_below: i64, budget: i64) -> X509PathRes {
         if roots.is_none() {
-            None
-        } else if al_truthy(x509_issuer_signs_cert(cert, head(roots), now, ca_below)) {
-            true
+            make_x509pathres(None, budget)
+        } else if (budget <= 0) {
+            make_x509pathres(None, 0)
+        } else if (!(al_truthy(x509_issuer_eligible(cert, head(roots), now, ca_below)))) {
+            x509_try_roots(cert, tail(roots), now, ca_below, budget)
+        } else if al_truthy(x509_verify_signature(cert, head(roots))) {
+            make_x509pathres(true, al_wrap((budget - 1)))
         } else {
-            x509_try_roots(cert, tail(roots), now, ca_below)
+            x509_try_roots(cert, tail(roots), now, ca_below, al_wrap((budget - 1)))
         }
     }
 
@@ -5525,31 +5544,47 @@ pub mod acr_tls {
 
     /// Try every matching intermediate candidate in cands and continue path building toward roots; each
     /// intermediate's EKU, when present, must permit the leaf's purpose. A used intermediate is removed
-    /// from the remaining pool, so cross-signing peer-supplied CAs cannot loop and the search is bounded by
-    /// the pool size (which mTLS servers cap via tls-max-client-chain).
+    /// from the remaining pool, so cross-signing peer-supplied CAs cannot loop, and every signature check
+    /// is charged against budget: a pool of interchangeable CAs costs at most budget checks in total
+    /// rather than exploring its orderings. Candidates are never skipped on identity, so a cross-signed
+    /// or renewed intermediate sharing a subject and key with a rejected one is still tried.
     // local
-    fn x509_try_intermediates(cert: X509Certificate, cands: Vec<X509Certificate>, all_inter: Vec<X509Certificate>, roots: Vec<X509Certificate>, now: i64, ca_below: i64, depth: i64, client_auth: bool) -> bool {
+    fn x509_try_intermediates(cert: X509Certificate, cands: Vec<X509Certificate>, all_inter: Vec<X509Certificate>, roots: Vec<X509Certificate>, now: i64, ca_below: i64, depth: i64, client_auth: bool, budget: i64) -> X509PathRes {
         if cands.is_none() {
-            None
-        } else if (al_truthy(x509_eku_permits(head(cands), client_auth)) &&
-            al_truthy(x509_issuer_signs_cert(cert, head(cands), now, ca_below)) &&
-            al_truthy(x509_validate_path_loop(head(cands), x509_without(all_inter, head(cands), None), roots, now, al_wrap((ca_below + 1)), al_wrap((depth + 1)), client_auth))) {
-            true
+            make_x509pathres(None, budget)
+        } else if (budget <= 0) {
+            make_x509pathres(None, 0)
         } else {
-            x509_try_intermediates(cert, tail(cands), all_inter, roots, now, ca_below, depth, client_auth)
+            let cand = head(cands);
+            if ((!(al_truthy(x509_eku_permits(cand, client_auth)))) ||
+                (!(al_truthy(x509_issuer_eligible(cert, cand, now, ca_below))))) {
+                x509_try_intermediates(cert, tail(cands), all_inter, roots, now, ca_below, depth, client_auth, budget)
+            } else if (!(al_truthy(x509_verify_signature(cert, cand)))) {
+                x509_try_intermediates(cert, tail(cands), all_inter, roots, now, ca_below, depth, client_auth, al_wrap((budget - 1)))
+            } else {
+                let deeper = x509_validate_path_loop(cand, x509_without(all_inter, cand, None), roots, now, al_wrap((ca_below + 1)), al_wrap((depth + 1)), client_auth, al_wrap((budget - 1)));
+                if al_truthy(x509pathres_ok(deeper)) {
+                    deeper
+                } else {
+                    x509_try_intermediates(cert, tail(cands), all_inter, roots, now, ca_below, depth, client_auth, x509pathres_budget(deeper))
+                }
+            }
         }
     }
 
-    /// Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen constraints.
+    /// Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen
+    /// constraints, bounded by the depth limit and the shared signature-verification budget.
     // local
-    fn x509_validate_path_loop(cert: X509Certificate, intermediates: Vec<X509Certificate>, roots: Vec<X509Certificate>, now: i64, ca_below: i64, depth: i64, client_auth: bool) -> bool {
-        if (depth > 16) {
-            None
+    fn x509_validate_path_loop(cert: X509Certificate, intermediates: Vec<X509Certificate>, roots: Vec<X509Certificate>, now: i64, ca_below: i64, depth: i64, client_auth: bool, budget: i64) -> X509PathRes {
+        if ((depth > 16) || (budget <= 0)) {
+            make_x509pathres(None, (if (budget <= 0) { 0 } else { budget }))
         } else {
-            al_or(
-                x509_try_roots(cert, roots, now, ca_below),
-                || x509_try_intermediates(cert, intermediates, intermediates, roots, now, ca_below, depth, client_auth)
-            )
+            let r = x509_try_roots(cert, roots, now, ca_below, budget);
+            if al_truthy(x509pathres_ok(r)) {
+                r
+            } else {
+                x509_try_intermediates(cert, intermediates, intermediates, roots, now, ca_below, depth, client_auth, x509pathres_budget(r))
+            }
         }
     }
 
@@ -5567,19 +5602,24 @@ pub mod acr_tls {
         }
     }
 
-    /// Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor.
+    /// Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor,
+    /// spending at most x509-max-sig-checks signature verifications on the whole search.
     // local
     fn x509_validate_chain(chain: Vec<X509Certificate>, roots: Vec<X509Certificate>, hostname: String, now: i64) -> bool {
         if (!chain.is_none()) {
             if (!roots.is_none()) {
                 if (now >= 0) {
-                    {
-                        let leaf = head(chain);
-                        if (now >= x509certificate_not_before(leaf)) {
-                            if (now <= x509certificate_not_after(leaf)) {
-                                if al_truthy(x509_leaf_usage_ok(leaf, None)) {
-                                    if al_truthy(x509_endpoint_match(hostname, x509certificate_san_dns_names(leaf), x509certificate_san_ip_names(leaf), x509certificate_common_name(leaf), x509certificate_san_present(leaf))) {
-                                        x509_validate_path_loop(leaf, tail(chain), roots, now, 0, 0, None)
+                    if (chain.len() <= tls_max_peer_chain()) {
+                        {
+                            let leaf = head(chain);
+                            if (now >= x509certificate_not_before(leaf)) {
+                                if (now <= x509certificate_not_after(leaf)) {
+                                    if al_truthy(x509_leaf_usage_ok(leaf, None)) {
+                                        if al_truthy(x509_endpoint_match(hostname, x509certificate_san_dns_names(leaf), x509certificate_san_ip_names(leaf), x509certificate_common_name(leaf), x509certificate_san_present(leaf))) {
+                                            x509pathres_ok(x509_validate_path_loop(leaf, tail(chain), roots, now, 0, 0, None, x509_max_sig_checks()))
+                                        } else {
+                                            None
+                                        }
                                     } else {
                                         None
                                     }
@@ -5589,9 +5629,9 @@ pub mod acr_tls {
                             } else {
                                 None
                             }
-                        } else {
-                            None
                         }
+                    } else {
+                        None
                     }
                 } else {
                     None
@@ -5611,21 +5651,25 @@ pub mod acr_tls {
         if (!chain.is_none()) {
             if (!roots.is_none()) {
                 if (now >= 0) {
-                    {
-                        let leaf = head(chain);
-                        if (now >= x509certificate_not_before(leaf)) {
-                            if (now <= x509certificate_not_after(leaf)) {
-                                if al_truthy(x509_leaf_usage_ok(leaf, true)) {
-                                    x509_validate_path_loop(leaf, tail(chain), roots, now, 0, 0, true)
+                    if (chain.len() <= tls_max_peer_chain()) {
+                        {
+                            let leaf = head(chain);
+                            if (now >= x509certificate_not_before(leaf)) {
+                                if (now <= x509certificate_not_after(leaf)) {
+                                    if al_truthy(x509_leaf_usage_ok(leaf, true)) {
+                                        x509pathres_ok(x509_validate_path_loop(leaf, tail(chain), roots, now, 0, 0, true, x509_max_sig_checks()))
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     None
                                 }
                             } else {
                                 None
                             }
-                        } else {
-                            None
                         }
+                    } else {
+                        None
                     }
                 } else {
                     None
@@ -5822,7 +5866,8 @@ pub mod acr_tls {
             } else if (al_at(msg, 0) == 11) {
                 let require_ca = tlsclientcfg_require_ca(cfg);
                 let pin = tlsclientcfg_pin(cfg);
-                let ders = tls_extract_cert_chain(msg);
+                let ders0 = tls_extract_cert_chain(msg);
+                let ders = (if (ders0.is_none() || (ders0.len() > tls_max_peer_chain())) { None } else { ders0 });
                 let ed_key = (if ders.is_none() { None } else { tls_extract_cert_ed25519_pub(head(ders)) });
                 let fast_key = (if ed_key.is_none() { None } else { make_x509publickey(sym("ed25519"), ed_key, 0) });
                 let chain = if (al_truthy(require_ca) || fast_key.is_none()) {
@@ -6254,6 +6299,13 @@ pub mod acr_tls {
     // local
     fn tls_max_client_chain() -> i64 {
         5
+    }
+
+    /// Most certificates any peer chain (server or client) may carry before it is rejected unparsed, so a
+    /// chain of colliding CA candidates cannot drive path building at all.
+    // local
+    fn tls_max_peer_chain() -> i64 {
+        16
     }
 
     /// Authenticate a client Certificate: the chain must validate to a client root for clientAuth, then its
