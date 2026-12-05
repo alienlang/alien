@@ -1120,6 +1120,13 @@
                                  (sys-rename last-bak last)
                                  r4))))))))))))))))))
 
+;; Return the final element of a non-empty list, or nil if empty.
+(def- xrt-last-item (xs)
+  (cond
+    ((null xs) nil)
+    ((null (cdr xs)) (car xs))
+    (t (xrt-last-item (cdr xs)))))
+
 ;; Port of assemble_atomicity_check: test build/alien --assemble atomicity + optional make assemble checks.
 (def xrt-assemble-atomicity-check ((repo-root str) make-cmd (aug-path str)) -> xrt-cmd-res (!fs !exec)
   (let ((d (sh/mktemp-dir "alien-asm")))
@@ -1129,7 +1136,9 @@
              (alien-bin (sh/path-join repo-root "build/alien"))
              (out (sh/path-join d "src/xa_compiler_all.aln"))
              (expected (sh/path-join d "expected"))
-             (last (sh/path-join d "src/xa_acr_compile_a64.aln"))
+             (mods (xrt-compiler-modules))
+             (last-mod (xrt-last-item mods))
+             (last (sh/path-join d last-mod))
              (last-bak (sh/path-join d "last-module"))
              (old-link (sh/path-join d "old")))
         (if (not (sys-mkdir src-dir))
@@ -1137,7 +1146,7 @@
             (sh/rm-rf d)
             (vec 1 "" "assemble-atomicity: failed to create src dir\n"))
           (progn
-            (xrt-write-stub-modules d (xrt-compiler-modules))
+            (xrt-write-stub-modules d mods)
             (let ((r0 (xrt-as-cmd-res (sh/exec-cmd (list alien-bin "--assemble" src-dir) ""))))
               (cond
                 ((not (fx= (at r0 0) 0))
@@ -1372,6 +1381,32 @@
 (def xrt-cmd-job ((label str) (log-save str) (argv xrt-str-list) env-pairs cwd timeout-secs) -> xrt-job
   (xrt-mk-job 'cmd label log-save (vec argv env-pairs cwd timeout-secs)))
 
+;; Return the first n elements of xs in order.
+(def- xrt-take-n (xs (n i64) acc)
+  (if (or (null xs) (fx<= n 0))
+    (reverse acc)
+    (xrt-take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Drop the first n elements of xs and return the remaining tail.
+(def- xrt-drop-n (xs (n i64))
+  (if (or (null xs) (fx<= n 0))
+    xs
+    (xrt-drop-n (cdr xs) (fx- n 1))))
+
+;; Run build/alien-fmt --check in bounded argv batches so large shard counts never overflow sys-exec argv limits.
+(def- xrt-fmt-check-batched (files envp dir (out-acc str) (err-acc str) (rc-acc i64)) -> xrt-cmd-res !exec
+  (if (null files)
+    (vec rc-acc out-acc err-acc)
+    (let* ((batch (xrt-take-n files 100 nil))
+           (rest (xrt-drop-n files 100))
+           (argv (cons "build/alien-fmt" (cons "--check" batch)))
+           (r (xrt-as-cmd-res (if (null dir) (sh/exec-env envp argv "") (sh/exec-in-dir dir envp argv ""))))
+           (rc2 (if (not (fx= (at r 0) 0)) (at r 0) rc-acc)))
+      (xrt-fmt-check-batched rest envp dir
+        (xrt-combine-output out-acc (at r 1))
+        (xrt-combine-output err-acc (at r 2))
+        rc2))))
+
 ;; Execute one tagged job; the caller owns the outer error boundary for reporting unhandled failures.
 (def xrt-exec-job ((job xrt-job)) -> xrt-job-res (!io !fs !exec !try)
   (let* ((kind (at job 0))
@@ -1404,6 +1439,8 @@
                  (xrt-stage0-vm-selftest (at pay 0) (at pay 1) (at pay 2)))
                 ((eq kind 'assemble-atomicity)
                  (xrt-assemble-atomicity-check (at pay 0) (at pay 1) (at pay 2)))
+                ((eq kind 'fmt-check)
+                 (xrt-fmt-check-batched (at pay 0) (at pay 1) (at pay 2) "" "" 0))
                 ((eq kind 'verify-selftest)
                  (xrt-verify-summary-selftest (at pay 0) (at pay 1) (at pay 2)))
                 ((eq kind 'verify-cmd)
@@ -1658,22 +1695,41 @@
 ;;; Section 8: Suite Construction & Command Runners (test, examples, verify, all, fuzz)
 ;;; ============================================================================
 
+;; Collect xa_*.aln files from tool shard subdirectories under tools/ (excluding cli, scripts, bootstrap, ci).
+(def- xrt-tool-shard-files-loop (repo-root tools-abs entries acc) !fs-ro
+  (if (null entries)
+    acc
+    (let ((e (car entries)))
+      (if (or (equal e ".")
+              (equal e "..")
+              (s/starts-with e ".")
+              (equal e "cli")
+              (equal e "scripts")
+              (equal e "bootstrap")
+              (equal e "ci"))
+        (xrt-tool-shard-files-loop repo-root tools-abs (cdr entries) acc)
+        (let ((sub-abs (sh/path-join tools-abs e)))
+          (if (sh/dir-p sub-abs)
+            (let ((rel-dir (cat "tools/" e)))
+              (xrt-tool-shard-files-loop repo-root tools-abs (cdr entries)
+                (append acc (xrt-list-matching-files repo-root rel-dir "xa_" ".aln" nil))))
+            (xrt-tool-shard-files-loop repo-root tools-abs (cdr entries) acc)))))))
+
+;; Discover all xa_*.aln tool shard files across tools/<subdir>/ (excluding tools/cli/).
+(def- xrt-tool-shard-files (repo-root) !fs-ro
+  (let ((tools-abs (sh/path-join repo-root "tools")))
+    (if (not (sh/dir-p tools-abs))
+      nil
+      (xrt-tool-shard-files-loop repo-root tools-abs (s/sort-strings (sys-readdir tools-abs)) nil))))
+
 ;; Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
 (def xrt-fmt-check-files (repo-root) !fs-ro
   (let* ((src-fs (xrt-list-matching-files repo-root "src" "xa_" ".aln" "xa_compiler_all.aln"))
          (tool-fs (xrt-list-matching-files repo-root "tools" "xa_" ".aln" nil))
+         (tool-shard-fs (xrt-tool-shard-files repo-root))
          (lib-fs (xrt-list-matching-files repo-root "lib" "" ".aln" nil))
-         (exp-fs (list "lib/exp/str.aln" "lib/exp/sjson.aln" "lib/exp/cli.aln"
-                       "lib/exp/sh.aln" "lib/exp/bench.aln" "lib/exp/testkit.aln"
-                       "lib/exp/json.aln" "lib/exp/jsonl.aln"
-                       "lib/exp/sse.aln" "lib/exp/jsonrpc.aln"
-                       "lib/exp/fs_safe.aln" "lib/exp/path.aln" "lib/exp/lsp.aln"
-                       "lib/exp/prop.aln" "lib/exp/prop_json.aln" "lib/exp/prop_try.aln" "lib/exp/regex.aln"
-                       "lib/exp/deflate.aln" "lib/exp/crypto.aln" "lib/exp/webauth.aln" "lib/exp/wasm.aln" "lib/exp/archive.aln"
-                       "lib/exp/sat.aln"
-                       "lib/exp/sql.aln"
-                       "lib/exp/toml.aln" "lib/exp/graph.aln" "lib/exp/diff.aln" "lib/exp/datetime.aln" "lib/exp/markdown.aln" "lib/exp/semver.aln" "lib/exp/http1.aln" "lib/exp/csv.aln" "lib/exp/template.aln" "lib/exp/glob.aln" "lib/exp/cbor.aln" "lib/exp/xml.aln" "lib/exp/cidr.aln"
-                       "lib/exp/jsonpath.aln" "lib/exp/yaml.aln" "lib/exp/uri.aln" "lib/exp/protobuf.aln" "lib/exp/dns.aln" "lib/exp/graphql.aln"))
+         (exp-fs (xrt-list-matching-files repo-root "lib/exp" "" ".aln" nil))
+         (ml-fs (xrt-list-matching-files repo-root "lib/exp/ml" "" ".aln" nil))
          (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
          (bench-fs (list "bench/mini_alien.aln" "bench/workload_eval.aln"
                          "bench/f64_bench_run.aln" "bench/hmac_bench_run.aln"
@@ -1682,9 +1738,7 @@
                          "bench/verify/opt_law_obligations.aln"
                          "bench/verify/audit_verif.aln"
                          "bench/verify/run_verify.aln"))
-         (script-fs (list "tools/scripts/render-src.aln" "tools/scripts/update-bench-docs.aln" "tools/scripts/sync-doc-links.aln"
-                          "tools/scripts/alien-flamegraph.aln" "tools/scripts/alien-lsp.aln"
-                          "tools/scripts/alien-prop.aln"))
+         (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
          (test-fs (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln"
                         "tests/run_alien_s_selftest.aln" "tests/run_alien_s_num_selftest.aln"
@@ -1719,11 +1773,13 @@
                         "tests/exp_graphql_test.aln" "tests/exp_graphql_dos_time.aln")))
     (append src-fs
       (append tool-fs
-        (append lib-fs
-          (append exp-fs
-            (append ex-fs
-              (append bench-fs
-                (append script-fs test-fs)))))))))
+        (append tool-shard-fs
+          (append lib-fs
+            (append exp-fs
+              (append ml-fs
+                (append ex-fs
+                  (append bench-fs
+                    (append script-fs test-fs)))))))))))
 
 ;; Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites.
 (def xrt-wave1-jobs (cfg irv-log) !fs-ro
@@ -1888,8 +1944,7 @@
       (xrt-cmd-job "alien-ir-verify --self-test" irv-log (list "build/alien-ir-verify" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-verify --self-test" "" (list "build/alien-verify" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-fmt --self-test" "" (list "build/alien-fmt" "--self-test") env-s wd nil)
-      (xrt-cmd-job "alien-fmt --check" ""
-        (cons "build/alien-fmt" (cons "--check" fmt-files)) env-s wd nil)
+      (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec fmt-files env-s wd))
       (xrt-cmd-job "sync-doc-links --check" ""
         (xrt-aln-script repo "tools/scripts/sync-doc-links.aln" (list "--check")) env-s wd nil))))
 

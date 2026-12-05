@@ -744,7 +744,22 @@
         r
         (rs-ensure-subdirs-loop ldir (cdr subs))))))
 
-;; Pre-creates and symlink-validates <out-dir>/<lang> and its {src,tools,tools/render,lib,examples} tree for all langs.
+;; Registered tool shard subdirectories rendered alongside tools/ (excludes tools/cli/).
+(def- rs-tool-shard-dirs ()
+  (list "tools/render"))
+
+;; Returns the ordered output subdirectories created and pruned under each <out-dir>/<lang>.
+(def- rs-output-subdirs ()
+  (append (list "src" "tools")
+          (append (rs-tool-shard-dirs) (list "lib" "examples"))))
+
+;; Builds source-discovery specs for each registered tool shard subdirectory.
+(def- rs-tool-shard-specs (dirs)
+  (if (null dirs)
+    nil
+    (cons (vec (car dirs) "xa_" nil) (rs-tool-shard-specs (cdr dirs)))))
+
+;; Pre-creates and symlink-validates <out-dir>/<lang> and its output subdir tree for all langs.
 (def rs-ensure-lang-dirs-loop (out-dir langs) (!fs !try)
   (if (null langs)
     (cli/ok t)
@@ -752,7 +767,7 @@
            (r1 (rs-ensure-child-dir ldir "language directory")))
       (if (not (cli/ok-p r1))
         r1
-        (let ((r2 (rs-ensure-subdirs-loop ldir (list "src" "tools" "tools/render" "lib" "examples"))))
+        (let ((r2 (rs-ensure-subdirs-loop ldir (rs-output-subdirs))))
           (if (not (cli/ok-p r2))
             r2
             (rs-ensure-lang-dirs-loop out-dir (cdr langs))))))))
@@ -788,11 +803,11 @@
 
 ;; Discovers and deterministically sorts all regular non-symlink modular Alien .aln sources.
 (def rs-discover-sources () !fs-ro
-  (let* ((specs (list (vec "src" "xa_" "xa_compiler_all.aln")
-                      (vec "tools" "xa_" nil)
-                      (vec "tools/render" "xa_" nil)
-                      (vec "lib" "" nil)
-                      (vec "examples" "" nil)))
+  (let* ((specs (append (list (vec "src" "xa_" "xa_compiler_all.aln")
+                              (vec "tools" "xa_" nil))
+                        (append (rs-tool-shard-specs (rs-tool-shard-dirs))
+                                (list (vec "lib" "" nil)
+                                      (vec "examples" "" nil)))))
          (raw (rs-discover-specs-loop specs nil)))
     (s/uniq-sorted (s/sort-strings raw))))
 
@@ -1398,7 +1413,7 @@
            (ldir (sh/path-join out-dir lang)))
       (progn
         (if (rs-lstat-dir-p ldir)
-          (rs-prune-lang-subdirs-loop ldir suffix (len suffix) (list "src" "tools" "tools/render" "lib" "examples") sources-set)
+          (rs-prune-lang-subdirs-loop ldir suffix (len suffix) (rs-output-subdirs) sources-set)
           nil)
         (rs-prune-langs-loop out-dir (cdr langs) sources-set)))))
 
