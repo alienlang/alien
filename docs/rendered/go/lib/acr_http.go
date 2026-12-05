@@ -2987,21 +2987,22 @@ func httpSharedListeners(fd int64, n int64) []int64 {
 	}
 }
 
-// Builds supervisor specs for all listeners so shutdown covers the entire group.
+// Builds supervisor specs for all listeners so shutdown covers the entire group; each listener child gets a
+// distinct id (http-listener-<i>) because the supervisor rejects duplicate child ids.
 // Each spec carries the listener's accept-actor thunk, so the supervisor starts it statically.
 // local
 // !caps: (!io !actors !e)
-func httpListenerSpecs(listeners []int64, reaper AlPid[HttpReaperMsg], pollMs int64) []any {
+func httpListenerSpecs(listeners []int64, reaper AlPid[HttpReaperMsg], pollMs int64, idx int64) []any {
 	result := func() []any {
 		if (listeners == nil) {
 			return nil
 		} else {
 			return alCons(sup.acrChildSpec(
-				alSym("http-listener"),
+				alSym(alCat("http-listener-", alStr(idx))),
 				func() any {
 					return acceptLoopActor(alHead(listeners), reaper, pollMs)
 				},
-			), httpListenerSpecs(alTail(listeners), reaper, pollMs))
+			), httpListenerSpecs(alTail(listeners), reaper, pollMs, alWrap((idx + 1))))
 		}
 	}()
 	alAssert(alTruthy(sup.childspec(sym, sym, Bange)), "ensures")
@@ -3047,7 +3048,7 @@ func httpStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlSy
 				},
 				nil,
 			)
-			specs := httpListenerSpecs(acceptListeners, reaper, pollMs)
+			specs := httpListenerSpecs(acceptListeners, reaper, pollMs, 0)
 			supPid := sup.startSupervisorTypedOpts(alSym("one-for-one"), specs, 100, 60)
 			handle := hrec(
 				map[any]any{

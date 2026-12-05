@@ -225,13 +225,14 @@ xa_cmod_trace_fn(Mod) ->
         false -> nil
     end.
 
-%% Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"`
-%% (preventing recursive tracing when the tracer calls `xa-std-json-str` -> `xa-json-plain-*`).
+%% Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"` (preventing recursive
+%% tracing when the tracer calls `xa-std-json-str` -> `xa-json-*` escapers, or traced key sorts reach `xa-u32-cmp`).
 % -spec xa_trace_std_helper_p(string()) -> boolean().
 xa_trace_std_helper_p(Fname) ->
     N = al_len(Fname),
     (((N >= 7) andalso (al_sub(Fname, 0, 7) =:= "xa-std-")) orelse
-        ((N >= 14) andalso (al_sub(Fname, 0, 14) =:= "xa-json-plain-")) orelse
+        ((N >= 8) andalso (al_sub(Fname, 0, 8) =:= "xa-json-")) orelse
+        ((N >= 7) andalso (al_sub(Fname, 0, 7) =:= "xa-u32-")) orelse
         ((N >= 8) andalso (al_sub(Fname, 0, 8) =:= "xa-kcmp-")) orelse
         ((N >= 8) andalso (al_sub(Fname, 0, 8) =:= "xa-pvec-"))).
 

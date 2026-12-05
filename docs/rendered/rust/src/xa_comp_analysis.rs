@@ -272,8 +272,8 @@ pub fn xa_cmod_trace_fn(mod_: Val) -> Val {
     }
 }
 
-/// Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"`
-/// (preventing recursive tracing when the tracer calls `xa-std-json-str` -> `xa-json-plain-*`).
+/// Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"` (preventing recursive
+/// tracing when the tracer calls `xa-std-json-str` -> `xa-json-*` escapers, or traced key sorts reach `xa-u32-cmp`).
 pub fn xa_trace_std_helper_p(fname: String) -> bool {
     let n = fname.len();
     (
@@ -283,17 +283,23 @@ pub fn xa_trace_std_helper_p(fname: String) -> bool {
         ) ||
         (
             (
-                (n >= 14) &&
-                ((&fname[0..14] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-json-plain-")
+                (n >= 8) &&
+                ((&fname[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-json-")
             ) ||
             (
                 (
-                    (n >= 8) &&
-                    ((&fname[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-kcmp-")
+                    (n >= 7) &&
+                    ((&fname[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-u32-")
                 ) ||
                 (
-                    (n >= 8) &&
-                    ((&fname[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-pvec-")
+                    (
+                        (n >= 8) &&
+                        ((&fname[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-kcmp-")
+                    ) ||
+                    (
+                        (n >= 8) &&
+                        ((&fname[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-pvec-")
+                    )
                 )
             )
         )

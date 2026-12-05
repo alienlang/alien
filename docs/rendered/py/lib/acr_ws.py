@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 146 fns, 21 structs | 72 effectful]
+# [Alien pure view (python) | 151 fns, 21 structs | 73 effectful]
 # effects: spawn=9
 from __future__ import annotations
 from dataclasses import dataclass
@@ -847,48 +847,73 @@ def acr_ws__tcp_write_all(fd: int, data: str, timeout_ms: int) -> bool:
     nw = net.acr_tcp_write_opt(fd, data, timeout_ms)
     return (al_bool((not (nw is None))) and al_bool(al_num_eq(nw, al_len(data))))
 
-# Prepend the last few non-word-aligned bytes so bulk chunks can be built in wire order.
+# Prepend the last few non-word-aligned payload bytes (payload byte i at data[base + i]) in wire order.
 # local
-def acr_ws__xor_mask_tail(data: str, end: int, stop: int, mask4: str, acc: list[str]) -> list[str]:
+def acr_ws__xor_mask_tail(data: str, base: int, end: int, stop: int, mask4: str, acc: list[str]) -> list[str]:
     if al_num_eq(end, stop):
         return acc
     else:
         i = al_wrap((end - 1))
-        return acr_ws__xor_mask_tail(data, i, stop, mask4, cons(bytes_byte((al_at(data, i) ^ al_at(mask4, (i & 3)))), acc))
+        return acr_ws__xor_mask_tail(data, base, i, stop, mask4, cons(bytes_byte((al_at(data, al_wrap((base + i))) ^ al_at(mask4, (i & 3)))), acc))
 
-# XOR eight bytes per iteration using two fixnum-safe words; prepend in wire order without a reversal.
+# XOR eight payload bytes per iteration using two fixnum-safe words, prepending the chunks in wire order
+# without a reversal; returns the chunk list.
 # local
-def acr_ws__xor_mask_words(data: str, end: int, mask_u32: int, acc: list[str]) -> str:
+def acr_ws__xor_mask_words(data: str, base: int, end: int, mask_u32: int, acc: list[str]) -> list[str]:
     if al_num_eq(end, 0):
-        return bytes_concat(acc)
+        return acc
     else:
         i = al_wrap((end - 8))
-        lo = bytes_u32((bytes_u32_at(data, i) ^ mask_u32))
-        hi = bytes_u32((bytes_u32_at(data, al_wrap((i + 4))) ^ mask_u32))
-        return acr_ws__xor_mask_words(data, i, mask_u32, cons(lo, cons(hi, acc)))
+        lo = bytes_u32((bytes_u32_at(data, al_wrap((base + i))) ^ mask_u32))
+        hi = bytes_u32((bytes_u32_at(data, al_wrap((base + al_wrap((i + 4))))) ^ mask_u32))
+        return acr_ws__xor_mask_words(data, base, i, mask_u32, cons(lo, cons(hi, acc)))
+
+# RFC 6455 XOR masking/unmasking of the n bytes data[base..base+n) with a 4-byte key, as a wire-order chunk
+# list (masking is relative to the payload start, so base only selects where the payload lies).
+# local
+def acr_ws__ws_xor_mask_chunks(data: str, base: int, n: int, mask4: str) -> list[str]:
+    aligned = (n & -8)
+    if al_num_eq(n, 0):
+        return None
+    else:
+        return acr_ws__xor_mask_words(data, base, aligned, bytes_u32_at(mask4, 0), acr_ws__xor_mask_tail(data, base, n, aligned, mask4, None))
 
 # Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values.
 # local
 def acr_ws__ws_xor_mask(data: str, mask4: str) -> str:
-    n = al_len(data)
-    aligned = (n & -8)
-    if al_num_eq(n, 0):
+    if al_num_eq(al_len(data), 0):
         return ""
     else:
-        return acr_ws__xor_mask_words(data, aligned, bytes_u32_at(mask4, 0), acr_ws__xor_mask_tail(data, n, aligned, mask4, None))
+        return bytes_concat(acr_ws__ws_xor_mask_chunks(data, 0, al_len(data), mask4))
 
-# Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true).
+# Encode the RFC 6455 payload-length field (7-bit, 16-bit or 64-bit form) with the mask bit mbit.
+# local
+def acr_ws__ws_len_hdr(plen: int, mbit: int) -> str:
+    if (plen <= 125):
+        return bytes_byte((mbit | plen))
+    elif (plen <= 65535):
+        return (bytes_byte((mbit | 126)) + acr_ws__bytes_u16_be(plen))
+    else:
+        return (bytes_byte((mbit | 127)) + acr_ws__bytes_u32_be((plen >> 32)) + acr_ws__bytes_u32_be((plen & 4294967295)))
+
+# Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true); a masked frame is
+# assembled in one concatenation of the header and the masked payload chunks.
 # local
 def acr_ws__encode_ws_frame(opcode: int, fin: bool, masked_p: bool, mask4: str, payload: str) -> str:
     b0 = ((128 if al_truthy(fin) else 0) | (opcode & 15))
     plen = al_len(payload)
-    mbit = (128 if al_truthy(masked_p) else 0)
-    len_hdr = (bytes_byte((mbit | plen)) if (plen <= 125) else ((bytes_byte((mbit | 126)) + acr_ws__bytes_u16_be(plen)) if (plen <= 65535) else (bytes_byte((mbit | 127)) + acr_ws__bytes_u32_be((plen >> 32)) + acr_ws__bytes_u32_be((plen & 4294967295)))))
-    body = (acr_ws__ws_xor_mask(payload, mask4) if al_truthy(masked_p) else payload)
     if al_truthy(masked_p):
-        return (bytes_byte(b0) + len_hdr + mask4 + body)
+        return bytes_concat(
+            cons(
+                bytes_byte(b0),
+                cons(
+                    acr_ws__ws_len_hdr(plen, 128),
+                    cons(mask4, acr_ws__ws_xor_mask_chunks(payload, 0, plen, mask4))
+                )
+            )
+        )
     else:
-        return (bytes_byte(b0) + len_hdr + body)
+        return (bytes_byte(b0) + acr_ws__ws_len_hdr(plen, 0) + payload)
 
 # Return t if byte b is a valid RFC 3629 UTF-8 continuation byte (0x80..0xBF).
 # local
@@ -1002,19 +1027,16 @@ def acr_ws__ws_valid_opcode_p(op: int) -> bool:
         )
     )
 
-# Return t iff code is a legal RFC 6455 Section 7.4.1/7.4.2 on-the-wire close status code.
-# Accepts 1000-1003, 1007-1011, 1012-2999 (IANA-assigned/reserved), and 3000-4999 (private use).
-# Rejects 0-999, 1004-1006 (reserved, MUST NOT appear on wire), 1015, and 5000+.
+# Return t iff code is a legal RFC 6455 Section 7.4.1/7.4.2 on-the-wire close status code under the IANA
+# WebSocket Close Code registry: 1000-1003, 1007-1014 (assigned), and 3000-4999 (registered/private use).
+# Rejects 0-999, 1004-1006 and 1015 (reserved, MUST NOT appear on the wire), unassigned 1016-2999, and 5000+.
 # local
 def acr_ws__ws_valid_close_code_p(code: int) -> bool:
     return (
         (al_bool((code >= 1000)) and al_bool((code <= 1003))) or
         (
-            (al_bool((code >= 1007)) and al_bool((code <= 1011))) or
-            (
-                (al_bool((code >= 1012)) and (al_bool((code <= 2999)) and al_bool((not al_num_eq(code, 1015))))) or
-                (al_bool((code >= 3000)) and al_bool((code <= 4999)))
-            )
+            (al_bool((code >= 1007)) and al_bool((code <= 1014))) or
+            (al_bool((code >= 3000)) and al_bool((code <= 4999)))
         )
     )
 
@@ -1039,12 +1061,95 @@ def acr_ws__read_frame_payload(fd: int, buf: str, fin: bool, rsv: int, opcode: i
             case _:
                 return AcrWs__WsFrameEof()
 
+# Payload length of a frame whose header starts buf when it passes every check read-one-frame applies (the
+# 7/16/64-bit forms, minimal encoding, 64-bit MSB clear, max-frame-bytes), else -1; ext is the extended-length
+# byte count (0, 2 or 8) and buf holds at least 2 + ext bytes.
+# local
+def acr_ws__ws_fast_plen(buf: str, len7: int, ext: int, max_frame_bytes: int) -> int:
+    if al_num_eq(ext, 0):
+        if (len7 > max_frame_bytes):
+            return -1
+        else:
+            return len7
+    elif al_num_eq(ext, 2):
+        plen = acr_ws__u16_be_at(buf, 2)
+        if ((plen < 126) or (plen > max_frame_bytes)):
+            return -1
+        else:
+            return plen
+    else:
+        hi = acr_ws__u32_be_at(buf, 2)
+        lo = acr_ws__u32_be_at(buf, 6)
+        max_hi = (max_frame_bytes >> 32)
+        max_lo = (max_frame_bytes & 4294967295)
+        if ((not al_num_eq((hi & 2147483648), 0)) or
+            (al_num_eq(hi, 0) and (lo < 65536)) or
+            (hi > max_hi) or
+            (al_num_eq(hi, max_hi) and (lo > max_lo))):
+            return -1
+        else:
+            return (al_wrap((hi << 32)) | lo)
+
+# Decode a valid frame lying entirely in buf in place: the header fields, mask and payload are read at their
+# offsets, so only the payload and the leftover bytes are copied (the incremental path copies the remaining
+# buffer once per header field). Returns nil when a check fails or bytes are missing; read-one-frame then runs
+# the incremental path, which yields the canonical result (the same WsFrameOk for every frame accepted here).
+# local
+def acr_ws__read_frame_fast(buf: str, is_client: bool, max_frame_bytes: int) -> AcrWs__WsFrameRes | None:
+    blen = al_len(buf)
+    if (blen < 2):
+        return None
+    else:
+        b0 = al_at(buf, 0)
+        b1 = al_at(buf, 1)
+        fin = al_bool((not al_num_eq((b0 & 128), 0)))
+        opcode = (b0 & 15)
+        masked = al_bool((not al_num_eq((b1 & 128), 0)))
+        len7 = (b1 & 127)
+        is_ctrl = al_bool((opcode >= 8))
+        ext = (0 if (len7 <= 125) else (2 if al_num_eq(len7, 126) else 8))
+        hdr = al_wrap((2 + ext))
+        if ((not al_num_eq((b0 & 112), 0)) or
+            (not al_truthy(acr_ws__ws_valid_opcode_p(opcode))) or
+            (al_truthy(is_ctrl) and (not al_truthy(fin))) or
+            (al_truthy(is_ctrl) and (len7 > 125)) or
+            (not al_eq(masked, al_bool((not al_truthy(is_client))))) or
+            (blen < hdr)):
+            return None
+        else:
+            plen = acr_ws__ws_fast_plen(buf, len7, ext, max_frame_bytes)
+            start = (al_wrap((hdr + 4)) if al_truthy(masked) else hdr)
+            if ((plen < 0) or (blen < start) or (plen > al_wrap((blen - start)))):
+                return None
+            else:
+                end = al_wrap((start + plen))
+                return AcrWs__WsFrameOk(
+                    fin,
+                    0,
+                    opcode,
+                    masked,
+                    ("" if al_num_eq(plen, 0) else (bytes_concat(acr_ws__ws_xor_mask_chunks(buf, start, plen, al_sub(buf, hdr, start))) if al_truthy(masked) else al_sub(buf, start, end))),
+                    ("" if al_num_eq(end, blen) else al_sub(buf, end, blen))
+                )
+
 # Read and strictly validate one RFC 6455 frame from buffered TCP stream (fd + buf).
 # Enforces RSV==0, valid opcodes, control frame <=125 & FIN==1, client/server masking rules,
 # minimal length encoding, 64-bit MSB==0, and max-frame-bytes fail-closed before reading payload bytes.
+# A complete valid frame already buffered is decoded in place by read-frame-fast.
 # local
 # !caps: !io
 def acr_ws__read_one_frame(fd: int, buf: str, is_client: bool, max_frame_bytes: int, timeout_ms: int) -> AcrWs__WsFrameRes:
+    fast = acr_ws__read_frame_fast(buf, is_client, max_frame_bytes)
+    if (not (fast is None)):
+        return fast
+    else:
+        return acr_ws__read_one_frame_slow(fd, buf, is_client, max_frame_bytes, timeout_ms)
+
+# Incremental frame reader behind read-one-frame: consumes the header fields one read-exact-buf at a time,
+# reading more bytes from fd as needed, and reports every protocol violation with its leftover buffer.
+# local
+# !caps: !io
+def acr_ws__read_one_frame_slow(fd: int, buf: str, is_client: bool, max_frame_bytes: int, timeout_ms: int) -> AcrWs__WsFrameRes:
     match acr_ws__read_exact_buf(fd, buf, 2, timeout_ms):
         case AcrWs__WsExactTimeout():
             return AcrWs__WsFrameTimeout()
