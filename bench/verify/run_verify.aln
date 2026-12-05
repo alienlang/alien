@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; bench/verify/run_verify.aln -- Pure Alien Workload 5 Formal Verifiability & Security Proof Harness
 ;;; Runs the Workload 5 verification benchmark without a Python dependency.
-;;; Supports --summary-selftest, --audit-lean-file, --lean-selftest-log, --ir-verify-log, VERIFY_JOBS, VERIFY_STEP_TIMEOUT, UPDATE_BENCH_DOCS.
+;;; Supports --summary-selftest, --audit-lean-file, --scan-lean-file, --lean-selftest-log, --ir-verify-log, VERIFY_JOBS, VERIFY_STEP_TIMEOUT, UPDATE_BENCH_DOCS.
 
 (import macros)
 (import exp.sh :as sh)
@@ -52,23 +52,16 @@
                                 (fx- (byte str (fx+ i 3)) 128)))))
       (t -1))))
 
-;; Start index of the UTF-8 codepoint that ends at index i (exclusive), or -1 when the bytes are malformed.
-(def rv-utf8-prev-start (str i k)
-  (cond
-    ((fx<= i 0) -1)
-    ((fx> k 3) -1)
-    ((and (fx>= (byte str (fx- i 1)) 128) (fx<= (byte str (fx- i 1)) 191))
-     (rv-utf8-prev-start str (fx- i 1) (fx+ k 1)))
-    (t (fx- i 1))))
-
-;; Lean 4 `Char.isLetterLike` (Init/Meta/Defs.lean): the non-ASCII codepoints that may appear in an identifier.
+;; Lean 4.36.0 `isLetterLike` (Init/Meta/Defs.lean): the non-ASCII codepoints that may start or continue an
+;; identifier. The ranges are the 4.36.0 source's own, so the Mathematical Alphanumeric block starts at U+1D49C
+;; (119964): a scanner that starts it later reads `𝒶'` as a symbol plus a quote, where Lean reads one identifier.
 (def rv-lean-letterlike-p (cp)
   (or (and (fx>= cp 945) (fx<= cp 969) (not (fx= cp 955)))
       (and (fx>= cp 913) (fx<= cp 937) (not (fx= cp 928)) (not (fx= cp 931)))
       (and (fx>= cp 970) (fx<= cp 1019))
       (and (fx>= cp 7936) (fx<= cp 8190))
       (and (fx>= cp 8448) (fx<= cp 8527))
-      (and (fx>= cp 120156) (fx<= cp 120223))
+      (and (fx>= cp 119964) (fx<= cp 120223))
       (and (fx>= cp 192) (fx<= cp 255) (not (fx= cp 215)) (not (fx= cp 247)))
       (and (fx>= cp 256) (fx<= cp 383))))
 
@@ -79,33 +72,53 @@
       (and (fx>= cp 7522) (fx<= cp 7530))
       (fx= cp 11388)))
 
-;; Test whether byte c is an ASCII Lean identifier-continuation byte (Lean 4 `isIdRestAscii` plus `'`).
-(def rv-ascii-ident-rest-p (c)
-  (or (rv-word-p c) (fx= c 39) (fx= c 33) (fx= c 63)))
+;; Byte length of the character at i when it may start a Lean identifier (`isIdFirst`: an ASCII letter, `_`, or a
+;; letter-like scalar), else 0.
+(def rv-lean-id-first-len (str i n)
+  (if (fx>= i n)
+    0
+    (let ((c (byte str i)))
+      (if (fx< c 128)
+        (if (or (rv-ascii-letter-p c) (fx= c 95)) 1 0)
+        (let ((l (rv-utf8-char-len str i n)))
+          (if (and (fx> l 1) (rv-lean-letterlike-p (rv-utf8-decode str i n))) l 0))))))
 
-;; Test whether the character ending at index i continues a Lean 4 identifier, exactly as `Char.isIdRest` does.
-;; This decides whether `'`, `!"` and `r"` start a literal or merely trail an identifier (`s₁'`, `s!"..."`),
-;; so it must not treat arbitrary UTF-8 as an identifier byte: `⟨'"', 0⟩` would otherwise read `'` as a prime
-;; and `"` as the start of a string, desynchronizing the whole file from Lean.
-(def rv-lean-prev-ident-p (str i)
-  (cond
-    ((fx<= i 0) nil)
-    ((fx< (byte str (fx- i 1)) 128) (rv-ascii-ident-rest-p (byte str (fx- i 1))))
-    (t
-     (let ((st (rv-utf8-prev-start str i 0)))
-       (if (fx< st 0)
-         nil
-         (let ((cp (rv-utf8-decode str st i)))
-           (and (fx> cp 0)
-                (or (rv-lean-letterlike-p cp) (rv-lean-subscript-alnum-p cp)))))))))
+;; Byte length of the character at i when it may continue a Lean identifier (`isIdRest`: ASCII letters and digits,
+;; `_`, `'`, `!`, `?`, letter-like and subscript scalars), else 0.
+(def rv-lean-id-rest-len (str i n)
+  (if (fx>= i n)
+    0
+    (let ((c (byte str i)))
+      (if (fx< c 128)
+        (if (or (rv-word-p c) (fx= c 39) (fx= c 33) (fx= c 63)) 1 0)
+        (let ((l (rv-utf8-char-len str i n)))
+          (if (fx> l 1)
+            (let ((cp (rv-utf8-decode str i n)))
+              (if (or (rv-lean-letterlike-p cp) (rv-lean-subscript-alnum-p cp)) l 0))
+            0))))))
+
+;; End of the run of identifier-continuation characters starting at i.
+(def rv-lean-id-rest-end (str i n)
+  (let ((l (rv-lean-id-rest-len str i n)))
+    (if (fx> l 0) (rv-lean-id-rest-end str (fx+ i l) n) i)))
+
+;; End of the (possibly dot-qualified) identifier whose first character is at i, read whole as Lean 4.36.0's
+;; `identFnAux` reads it: each component is `isIdFirst isIdRest*`, and a `.` joins the next component only when an
+;; identifier character follows it (a `.«` component is left to the guillemet rule, which rejects it).
+(def rv-lean-ident-end (str i n)
+  (let ((ed (rv-lean-id-rest-end str (fx+ i (rv-lean-id-first-len str i n)) n)))
+    (if (and (fx< ed n) (fx= (byte str ed) 46) (fx> (rv-lean-id-first-len str (fx+ ed 1) n) 0))
+      (rv-lean-ident-end str (fx+ ed 1) n)
+      ed)))
 
 ;; Return t iff byte c is ASCII horizontal whitespace (space or tab).
 (def rv-htab-sp-p (c)
   (or (fx= c 32) (fx= c 9)))
 
-;; Return t iff byte c is ASCII whitespace (space, tab, LF, VT, FF, CR).
+;; Return t iff byte c is Lean 4.36.0 whitespace (`Char.isWhitespace`: space, tab, LF, CR). A vertical tab (11) or
+;; form feed (12) is not whitespace for Lean, so it never separates two tokens or starts a comment gap.
 (def rv-ws-p (c)
-  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 11) (fx= c 12) (fx= c 13)))
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
 
 ;; Advance i past zero or more ASCII whitespace bytes in str[i..n).
 (def rv-skip-ws (str i n)
@@ -140,6 +153,89 @@
 (def rv-scan-word (str i n)
   (if (and (fx< i n) (rv-word-p (byte str i)))
     (rv-scan-word str (fx+ i 1) n)
+    i))
+
+;; Start of the run of ASCII word bytes that ends just before index i.
+(def rv-word-run-start (str i)
+  (if (and (fx> i 0) (rv-word-p (byte str (fx- i 1))))
+    (rv-word-run-start str (fx- i 1))
+    i))
+
+;; True when byte c is a digit of numeral radix kind (2, 8, 10 or 16).
+(def rv-lean-radix-digit-p (c kind)
+  (cond
+    ((fx= kind 2) (or (fx= c 48) (fx= c 49)))
+    ((fx= kind 8) (and (fx>= c 48) (fx<= c 55)))
+    ((fx= kind 16) (rv-hex-p c))
+    (t (rv-digit-p c))))
+
+;; End of Lean 4.36.0 `takeDigitsFn` from i: digits of radix kind in which `_` separators may appear, each run of
+;; `_` followed by a digit (`1_000`, `0b1_0`, `0x_1`). need-digit is t while a digit is still owed (right after a
+;; radix prefix or a `_`); -1 where Lean reports a lexical error because none follows.
+(def rv-lean-take-digits (str i n kind need-digit)
+  (cond
+    ((and (fx< i n) (fx= (byte str i) 95)) (rv-lean-take-digits str (fx+ i 1) n kind t))
+    ((and (fx< i n) (rv-lean-radix-digit-p (byte str i) kind)) (rv-lean-take-digits str (fx+ i 1) n kind nil))
+    (need-digit -1)
+    (t i)))
+
+;; True when a guillemet identifier escape `«` starts at i.
+(def rv-guillemet-open-at-p (str i n)
+  (and (fx< (fx+ i 1) n) (fx= (byte str i) 194) (fx= (byte str (fx+ i 1)) 171)))
+
+;; Lean 4.36.0 `parseOptExp` from p (or -1 passed through): `e`/`E`, an optional sign and at least one digit, with
+;; `_` separators; after a bare `.` an identifier character or `«` is a lexical error. Returns the end or -1.
+(def rv-lean-sci-exp (str p n bare-dot)
+  (cond
+    ((fx< p 0) -1)
+    ((fx>= p n) p)
+    ((or (fx= (byte str p) 101) (fx= (byte str p) 69))
+     (let* ((q (fx+ p 1))
+            (q2 (if (and (fx< q n) (or (fx= (byte str q) 43) (fx= (byte str q) 45))) (fx+ q 1) q)))
+       (if (and (fx< q2 n) (rv-digit-p (byte str q2)))
+         (rv-lean-take-digits str q2 n 10 nil)
+         -1)))
+    ((and bare-dot (or (fx> (rv-lean-id-first-len str p n) 0) (rv-guillemet-open-at-p str p n))) -1)
+    (t p)))
+
+;; Lean 4.36.0 `decimalNumberFn` after the integer digits ending at d: `..` ends the literal, a `.` and/or an
+;; `e`/`E` exponent make it scientific (a `.` with no digit after it is a bare dot, legal before an exponent but
+;; never before an identifier). Returns the end or -1.
+(def rv-lean-decimal-tail (str d n)
+  (cond
+    ((fx< d 0) -1)
+    ((fx>= d n) d)
+    ((and (fx= (byte str d) 46) (fx< (fx+ d 1) n) (fx= (byte str (fx+ d 1)) 46)) d)
+    ((fx= (byte str d) 46)
+     (if (and (fx< (fx+ d 1) n) (rv-digit-p (byte str (fx+ d 1))))
+       (rv-lean-sci-exp str (rv-lean-take-digits str (fx+ d 1) n 10 nil) n nil)
+       (rv-lean-sci-exp str (fx+ d 1) n t)))
+    ((or (fx= (byte str d) 101) (fx= (byte str d) 69)) (rv-lean-sci-exp str d n nil))
+    (t d)))
+
+;; End of the Lean numeric literal whose first digit is str[i], exactly as Lean 4.36.0's `numberFnAux` lexes it
+;; (`0b`/`0o`/`0x` radix prefixes, `_` digit separators in every digit run, a `.` fraction and an exponent), or -1
+;; where Lean reports a lexical error. Lean ENDS its token there, so an identifier glued to a numeral (`1axiom`,
+;; `1_000theorem`, `0x1_amacro`, `1.5_0axiom`, `1e1_0axiom`) is a token of its own.
+(def rv-lean-numeral-end (str i n)
+  (let ((c1 (if (fx< (fx+ i 1) n) (byte str (fx+ i 1)) 0)))
+    (cond
+      ((and (fx= (byte str i) 48) (or (fx= c1 98) (fx= c1 66))) (rv-lean-take-digits str (fx+ i 2) n 2 t))
+      ((and (fx= (byte str i) 48) (or (fx= c1 111) (fx= c1 79))) (rv-lean-take-digits str (fx+ i 2) n 8 t))
+      ((and (fx= (byte str i) 48) (or (fx= c1 120) (fx= c1 88))) (rv-lean-take-digits str (fx+ i 2) n 16 t))
+      (t (rv-lean-decimal-tail str (rv-lean-take-digits str (fx+ i 1) n 10 nil) n)))))
+
+;; End of the numeral at digit i for the word scanners, so the keyword Lean reads right after it is scanned as its
+;; own token. A literal Lean rejects (`1_axiom`) never reaches them: the stripper already marked it as forbidden,
+;; and the scan simply resumes after its leading digits.
+(def rv-scan-lean-numeral (str i n)
+  (let ((e (rv-lean-numeral-end str i n)))
+    (if (fx< e 0) (rv-scan-digits str (fx+ i 1) n) e)))
+
+;; Advance i past a run of `.` bytes, so the two- and three-dot Lean tokens `..` and `...` can be recognized.
+(def rv-scan-dots (str i n)
+  (if (and (fx< i n) (fx= (byte str i) 46))
+    (rv-scan-dots str (fx+ i 1) n)
     i))
 
 ;; Test word-boundary start at index i in str.
@@ -557,7 +653,16 @@
                   (rv-utf8-cont-p str (fx+ i 3) n 128 191)) 4 0))
         (t 0)))))
 
-;; Match a Lean 4 char literal `'(?:\xHH|\uHHHH|\.|[^'\\\n])'` (including multi-byte UTF-8 chars) at s[pos..n).
+;; Test whether byte c is one of the characters Lean 4 `quotedCharFn` accepts directly after a backslash
+;; (`\\`, `\"`, `\'`, `\r`, `\n`, `\t`); `\xHH` and `\uHHHH` are matched separately, and every other escape
+;; is invalid in Lean, so it must not look like a char literal here either.
+(def rv-lean-quotable-p (c)
+  (or (fx= c 92) (fx= c 34) (fx= c 39) (fx= c 114) (fx= c 110) (fx= c 116)))
+
+;; Match a Lean 4 char literal `'(?:\\[\\"'rnt]|\xHH|\uHHHH|[^'])'` at s[pos..n), exactly as Lean 4.36.0's
+;; `charLitFnAux` reads one: any single scalar other than `'` is a body character, a RAW newline included
+;; (`['<LF>','"']` is two literals for Lean, so rejecting LF here would skip the closing quote of the first
+;; and let the `"` of the second open a phantom string over the rest of the file).
 (def rv-match-lean-char-lit (str pos n)
   (let ((p1 (fx+ pos 1)))
     (if (fx>= p1 n)
@@ -581,14 +686,12 @@
                        (rv-hex-p (byte str (fx+ p1 5)))
                        (fx= (byte str (fx+ p1 6)) 39))
                   (fx+ p1 7))
-                 (t
-                  (let ((ul (rv-utf8-char-len str (fx+ p1 1) n)))
-                    (if (and (fx> ul 0)
-                             (fx< (fx+ p1 (fx+ 1 ul)) n)
-                             (fx= (byte str (fx+ p1 (fx+ 1 ul))) 39))
-                      (fx+ p1 (fx+ 2 ul))
-                      -1)))))))
-          ((or (fx= c1 39) (fx= c1 10)) -1)
+                 ((and (rv-lean-quotable-p c2)
+                       (fx< (fx+ p1 2) n)
+                       (fx= (byte str (fx+ p1 2)) 39))
+                  (fx+ p1 3))
+                 (t -1)))))
+          ((fx= c1 39) -1)
           (t
            (let ((ul (rv-utf8-char-len str p1 n)))
              (if (and (fx> ul 0)
@@ -603,133 +706,267 @@
     (rv-scan-hashes str (fx+ j 1) n)
     j))
 
-;; Strip nested /- -/ & -- comments, regular/raw/interpolated strings, char literals, and unwrap «...» idents.
-(def rv-strip-lean-loop (str i n seg bdepth in-str in-istr istk acc)
+;; Length of a token-table-extending command keyword (`notation`, `infix`, `infixl`, `infixr`, `prefix`,
+;; `postfix`, `macro`) starting at i, or 0. A keyword glued after a numeral (`0x1notation`) still counts,
+;; because Lean ends the numeral before it; one inside a letter-started identifier does not.
+(def rv-syntax-kw-len (str i n)
+  (let* ((c (byte str i))
+         (k (cond
+              ((and (fx= c 110) (string-eq-at str i "notation")) 8)
+              ((and (fx= c 105) (or (string-eq-at str i "infixl") (string-eq-at str i "infixr"))) 6)
+              ((and (fx= c 105) (string-eq-at str i "infix")) 5)
+              ((and (fx= c 112) (or (string-eq-at str i "prefix") (string-eq-at str i "postfix")))
+               (if (fx= (byte str (fx+ i 1)) 114) 6 7))
+              ((and (fx= c 109) (string-eq-at str i "macro")) 5)
+              (t 0))))
+    (if (or (fx= k 0) (and (fx< (fx+ i k) n) (rv-word-p (byte str (fx+ i k)))))
+      0
+      (let ((st (rv-word-run-start str i)))
+        (if (or (fx= st i) (rv-digit-p (byte str st))) k 0)))))
+
+;; True when a syntax-extension head from j up to its `=>` declares only identifier-like atoms. Each `"..."`
+;; atom becomes a new Lean token, and one holding a quote, comment opener, bracket or other lexer byte
+;; (`"q\""`, `r"⊢'"`, `" ≈- "`) would make Lean and this stripper split every later line differently, so only
+;; identifier-like atoms, plain identifiers, precedences, `:` categories and `(name := x)` options are accepted.
+(def rv-syntax-head-ok-p (str j n)
+  (if (fx>= j n)
+    nil
+    (let ((c (byte str j)))
+      (cond
+        ((rv-ws-p c) (rv-syntax-head-ok-p str (fx+ j 1) n))
+        ((and (fx= c 61) (fx< (fx+ j 1) n) (fx= (byte str (fx+ j 1)) 62)) t)
+        ((fx= c 34) (rv-syntax-atom-ok-p str (fx+ j 1) n))
+        ((and (fx= c 114) (fx< (fx+ j 1) n)
+              (or (fx= (byte str (fx+ j 1)) 34) (fx= (byte str (fx+ j 1)) 35)))
+         nil)
+        ((rv-word-p c) (rv-syntax-head-ok-p str (rv-scan-word str j n) n))
+        ((or (fx= c 58) (fx= c 40) (fx= c 41) (fx= c 61)) (rv-syntax-head-ok-p str (fx+ j 1) n))
+        (t nil)))))
+
+;; Advance j past ASCII spaces (byte 32 only).
+(def rv-skip-spaces (str j n)
+  (if (and (fx< j n) (fx= (byte str j) 32)) (rv-skip-spaces str (fx+ j 1) n) j))
+
+;; Check one plain-string syntax atom from j (just after its opening quote): optional spaces, ONE identifier-like
+;; word `[A-Za-z_][A-Za-z0-9_]*`, optional spaces and the closing quote, then resume the head check. Lean trims the
+;; atom into a token, and an identifier-like token never moves a token boundary (an identifier at least as long
+;; wins). An inner space would: `macro "x y"` makes `x y` one token, so `x y'"'` starts a char literal for Lean
+;; where a scanner reads the identifier `y'` and then a string.
+(def rv-syntax-atom-ok-p (str j n)
+  (let* ((p (rv-skip-spaces str j n))
+         (we (if (and (fx< p n) (or (rv-ascii-letter-p (byte str p)) (fx= (byte str p) 95)))
+               (rv-scan-word str p n)
+               p))
+         (q (rv-skip-spaces str we n)))
+    (and (fx> we p) (fx< q n) (fx= (byte str q) 34) (rv-syntax-head-ok-p str (fx+ q 1) n))))
+
+;; Push the pending code bytes str[seg..i) onto the reversed output chunk list acc.
+(def rv-strip-flush (str seg i acc)
+  (if (fx> i seg) (cons (sub str seg i) acc) acc))
+
+;; True when byte c is a grouping or separator delimiter (`(`, `[`, `{`, `,`, `;`) that no Lean 4.36.0 token
+;; extends with a `'` (checked against the Init, Std and Lean token tables; a proof file can add only
+;; identifier-like tokens), so a quote right after it starts a token, and therefore a char literal, for Lean.
+(def rv-lean-open-delim-p (c)
+  (or (fx= c 40) (fx= c 91) (fx= c 123) (fx= c 44) (fx= c 59)))
+
+;; True when the raw line that starts at i (a `notation` keyword at column 0) is exactly one of the two bare type
+;; aliases the proof suite declares (`c_model_proofs.lean`). Any other notation may shadow a Prelude name at root
+;; scope, where a `def` cannot (`notation "False" => True` lets `theorem goal : False := trivial` pass with no
+;; axioms), or add a token this lexer cannot follow, so the allowlist is exact.
+(def rv-allowed-notation-line-p (str i n)
+  (and (or (fx= i 0) (fx= (byte str (fx- i 1)) 10))
+       (let* ((nl (bytes-find-byte str i 10))
+              (ln (sub str i (if (fx< nl 0) n nl))))
+         (or (equal ln "notation \"Ptr\" => Nat")
+             (equal ln "notation \"NULL_PTR\" => (0 : Nat)")))))
+
+;; True when the identifier token str[i..ed) is a token-table-extending command keyword.
+(def rv-syntax-kw-word-p (str i ed)
+  (let ((w (fx- ed i)))
+    (or (and (fx= w 8) (string-eq-at str i "notation"))
+        (and (fx= w 5) (or (string-eq-at str i "macro") (string-eq-at str i "infix")))
+        (and (fx= w 6) (or (string-eq-at str i "infixl") (string-eq-at str i "infixr")
+                           (string-eq-at str i "prefix")))
+        (and (fx= w 7) (string-eq-at str i "postfix")))))
+
+;; Forbidden marker for the identifier token str[i..ed), or nil: a name ending in `r` right before `#*"` (whose
+;; raw-string reading depends on where Lean's token table ends the name), a name right after `#` that holds a quote
+;; (Lean's longest-match `#guard` / `#eval!` / `#print` token ends inside the name, so `#guard'"'` is a token and
+;; then a char literal for Lean), a `notation` that is not an exact allowlisted alias line, or a syntax-extension
+;; head whose atoms are not identifier-like.
+(def rv-lean-ident-marker (str i ed n)
   (cond
-    ((fx>= i n)
-     (let ((acc2 (if (and (fx= bdepth 0) (not in-str) (not in-istr) (fx> i seg))
-                   (cons (sub str seg i) acc)
-                   acc)))
-       (bytes-concat (reverse acc2))))
-    ((fx> bdepth 0)
-     (let ((c (byte str i)))
-       (cond
-         ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 45))
-          (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) (fx+ bdepth 1) nil nil istk acc))
-         ((and (fx= c 45) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 47))
-          (let ((acc2 (if (fx= bdepth 1) (cons " " acc) acc)))
-            (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) (fx- bdepth 1) nil nil istk acc2)))
-         ((fx= c 10)
-          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) bdepth nil nil istk (cons "\n" acc)))
-         (t (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) bdepth nil nil istk acc)))))
-    (in-str
-     (let ((c (byte str i)))
-       (cond
-         ((fx= c 92)
-          (if (fx< (fx+ i 1) n)
-            (let ((acc1 (if (fx= (byte str (fx+ i 1)) 10) (cons "\n" acc) acc)))
-              (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 t nil istk acc1))
-            (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 t nil istk acc)))
-         ((fx= c 34)
-          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil nil istk acc))
-         ((fx= c 10)
-          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 t nil istk (cons "\n" acc)))
-         (t (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 t nil istk acc)))))
-    (in-istr
-     (let ((c (byte str i)))
-       (cond
-         ((fx= c 92)
-          (if (fx< (fx+ i 1) n)
-            (let ((acc1 (if (fx= (byte str (fx+ i 1)) 10) (cons "\n" acc) acc)))
-              (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil t istk acc1))
-            (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil t istk acc)))
-         ((fx= c 34)
-          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil nil istk (cons " " acc)))
-         ((fx= c 123)
-          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil nil (cons 0 istk) (cons " " acc)))
-         ((fx= c 10)
-          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil t istk (cons "\n" acc)))
-         (t (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil t istk acc)))))
-    (t
-     (let ((c (byte str i)))
-       (cond
-         ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 45))
-          ;; Lean's `whitespace` consumes `/-` plus ONE more character before it starts matching nesting, and
-          ;; `/--` / `/-!` are 3-byte doc-comment opener tokens whose body is scanned the same way. Either way
-          ;; the body starts at i+3, so `/-/-` opens ONE comment (not two) and `/--/` does NOT close at `-/`.
-          (let* ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc))
-                 (c2 (if (fx< (fx+ i 2) n) (byte str (fx+ i 2)) 0))
-                 (acc2 (if (fx= c2 10) (cons "\n" acc1) acc1)))
-            (rv-strip-lean-loop str (fx+ i 3) n (fx+ i 3) 1 nil nil istk acc2)))
-         ((and (fx= c 45) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 45))
-          (let* ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc))
-                 (nl (bytes-find-byte str (fx+ i 2) 10))
-                 (nxt (if (fx< nl 0) n nl)))
-            (rv-strip-lean-loop str nxt n nxt 0 nil nil istk acc1)))
-         ((fx= c 123)
-          (let ((istk2 (if (null istk) nil (cons (fx+ (car istk) 1) (cdr istk)))))
-            (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk2 acc)))
-         ((fx= c 125)
-          (cond
-            ((null istk)
-             (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil nil acc))
-            ((fx= (car istk) 0)
-             (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
-               (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil t (cdr istk) (cons " " acc1))))
-            (t
-             (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil (cons (fx- (car istk) 1) (cdr istk)) acc))))
-         ((and (fx= c 194)
-               (fx< (fx+ i 1) n)
-               (or (fx= (byte str (fx+ i 1)) 171) (fx= (byte str (fx+ i 1)) 187)))
-          ;; A guillemet-escaped identifier in CODE is rejected outright: no proof file needs one, and every
-          ;; rewriting of `«...»` leaves a scanner blind to what Lean really reads (`«Lean»` as an import,
-          ;; `«sorryAx»` as a tactic, `«x»theorem` as a declaration boundary, an unterminated `«` swallowing lines).
-          ;; The marker is a forbidden token, so every gate entry point fails closed on it.
-          (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
-            (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil nil istk
-              (cons " xa_guillemet_in_lean_code " acc1))))
-         ((fx= c 39)
-          (let ((prev-ident (rv-lean-prev-ident-p str i)))
-            (if (not prev-ident)
-              (let ((ce (rv-match-lean-char-lit str i n)))
-                (if (fx> ce 0)
-                  (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
-                    (rv-strip-lean-loop str ce n ce 0 nil nil istk (cons " " acc1)))
-                  (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc)))
-              (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc))))
-         ((and (fx= c 33) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 34))
-          (let ((prev-ident (rv-lean-prev-ident-p str i)))
-            (if prev-ident
-              (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
-                (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil t istk (cons " " acc1)))
-              (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc))))
-         ((and (fx= c 114)
-               (fx< (fx+ i 1) n)
-               (or (fx= (byte str (fx+ i 1)) 35) (fx= (byte str (fx+ i 1)) 34)))
-          (let ((prev-ident (rv-lean-prev-ident-p str i)))
-            (if (not prev-ident)
-              (let ((j (rv-scan-hashes str (fx+ i 1) n)))
-                (if (and (fx< j n) (fx= (byte str j) 34))
-                  (let* ((hashes (fx- j (fx+ i 1)))
-                         (close-tok (cat "\"" (s/repeat "#" hashes)))
-                         (k (string-find str close-tok (fx+ j 1))))
-                    (if (fx>= k 0)
-                      (let* ((ed (fx+ k (len close-tok)))
-                             (nl-cnt (rv-count-lf str i ed 0))
-                             (acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc))
-                             (acc2 (cons " " (rv-push-nl nl-cnt acc1))))
-                        (rv-strip-lean-loop str ed n ed 0 nil nil istk acc2))
-                      (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc)))
-                  (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc)))
-              (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc))))
-         ((fx= c 34)
-          (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
-            (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 t nil istk (cons " " acc1))))
-         (t (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc)))))))
+    ((and (fx= (byte str (fx- ed 1)) 114)
+          (let ((j (rv-scan-hashes str ed n))) (and (fx< j n) (fx= (byte str j) 34))))
+     " xa_ambiguous_raw_string_in_lean_code ")
+    ((and (fx> i 0) (fx= (byte str (fx- i 1)) 35)
+          (let ((q (bytes-find-byte str i 39))) (and (fx>= q 0) (fx< q ed))))
+     " xa_ambiguous_quote_in_lean_code ")
+    ((and (fx= (fx- ed i) 8) (string-eq-at str i "notation") (not (rv-allowed-notation-line-p str i n)))
+     " xa_notation_in_lean_code ")
+    ((and (rv-syntax-kw-word-p str i ed) (not (rv-syntax-head-ok-p str ed n)))
+     " xa_unsafe_syntax_atom_in_lean_code ")
+    (t nil)))
+
+;; End of a Lean block comment body scanned from j at nesting depth, exactly as `finishCommentBlock` reads it (`/-`
+;; nests, `-/` closes one level), or -1 when the input ends first.
+(def rv-lean-comment-end (str j n depth)
+  (cond
+    ((fx>= (fx+ j 1) n) -1)
+    ((and (fx= (byte str j) 45) (fx= (byte str (fx+ j 1)) 47))
+     (if (fx= depth 1) (fx+ j 2) (rv-lean-comment-end str (fx+ j 2) n (fx- depth 1))))
+    ((and (fx= (byte str j) 47) (fx= (byte str (fx+ j 1)) 45))
+     (rv-lean-comment-end str (fx+ j 2) n (fx+ depth 1)))
+    (t (rv-lean-comment-end str (fx+ j 1) n depth))))
+
+;; Blank the block or doc comment whose `/-` is at i (at a gap). Like Lean's `whitespace` (and the `/--` / `/-!`
+;; doc-comment tokens), the body starts after the character that follows `/-`, so `/-/- -/` nests once and `/--/`
+;; does not close itself; an unterminated comment fails closed.
+(def rv-strip-block-comment (str i n acc)
+  (let* ((l2 (if (fx< (fx+ i 2) n) (rv-utf8-char-len str (fx+ i 2) n) 0))
+         (ed (if (fx< (fx+ i 2) n) (rv-lean-comment-end str (fx+ (fx+ i 2) (if (fx> l2 0) l2 1)) n 1) -1)))
+    (if (fx< ed 0)
+      (rv-strip-lean-loop str n n n t (cons " xa_unclosed_lean_literal " acc))
+      (rv-strip-lean-loop str ed n ed t (cons " " (rv-push-nl (rv-count-lf str i ed 0) acc))))))
+
+;; Scan a Lean string body from j, honouring `\` escapes: (end . saw-brace), end one past the closing `"` or -1.
+(def rv-lean-string-scan (str j n brace)
+  (cond
+    ((fx>= j n) (cons -1 brace))
+    ((fx= (byte str j) 34) (cons (fx+ j 1) brace))
+    ((fx= (byte str j) 92) (if (fx< (fx+ j 1) n) (rv-lean-string-scan str (fx+ j 2) n brace) (cons -1 brace)))
+    ((fx= (byte str j) 123) (rv-lean-string-scan str (fx+ j 1) n t))
+    (t (rv-lean-string-scan str (fx+ j 1) n brace))))
+
+;; Blank the string literal opened at i. `strLitFnAux` and `interpolatedStrFn` read the same bytes up to the first
+;; unescaped `{`, where an interpolated string (`s!`, `f!`, `m!`, `throwError`, `dbg_trace`, or any other
+;; `interpolatedStr` syntax, with or without trivia before the quote) switches to code. Which strings are
+;; interpolated is decided by the parser, not the lexer, so a `{` in ANY string fails closed, as does an
+;; unterminated string.
+(def rv-strip-string (str i n acc)
+  (let* ((r (rv-lean-string-scan str (fx+ i 1) n nil))
+         (ed (car r)))
+    (if (fx< ed 0)
+      (rv-strip-lean-loop str n n n t (cons " xa_unclosed_lean_literal " acc))
+      (let ((acc2 (cons " " (rv-push-nl (rv-count-lf str i ed 0) acc))))
+        (rv-strip-lean-loop str ed n ed t (if (cdr r) (cons " xa_brace_in_lean_string " acc2) acc2))))))
+
+;; Blank the char literal whose quote is at a token start i. Lean runs `charLitFnAux` at every token-start `'` that
+;; is not followed by `'`, and rejects anything malformed, so a quote there that is no char literal fails closed.
+(def rv-strip-char-lit (str i n acc)
+  (let ((ce (rv-match-lean-char-lit str i n)))
+    (if (fx> ce 0)
+      (rv-strip-lean-loop str ce n ce t (cons " " (rv-push-nl (rv-count-lf str i ce 0) acc)))
+      (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) nil (cons " xa_ambiguous_quote_in_lean_code " acc)))))
+
+;; A quote glued to a preceding symbol, bracket, digit or Unicode punctuation (`]'`, `×'`, `!'`, `1'`, `⟨'`). Lean
+;; reads it either as the tail of a multi-byte token (`]'` in `xs[i]'h`, `×'`, `⊕'`, `Σ'`) or as the start of a
+;; char literal, and only its token table decides. When the quote could open a valid char literal the two readings
+;; differ, so it fails closed (still blanking the literal so the rest of the file stays visible to the scanners);
+;; otherwise it can only be a token byte (`xs[i]'(by omega)`).
+(def rv-strip-glued-quote (str i n seg acc)
+  (let ((ce (rv-match-lean-char-lit str i n)))
+    (if (fx> ce 0)
+      (rv-strip-lean-loop str ce n ce t
+        (cons " xa_ambiguous_quote_in_lean_code "
+              (cons " " (rv-push-nl (rv-count-lf str i ce 0) (rv-strip-flush str seg i acc)))))
+      (rv-strip-lean-loop str (fx+ i 1) n seg nil acc))))
+
+;; Blank the raw string whose `r` is at i and whose opening quote is at j: it closes at the first `"` followed by as
+;; many `#` as opened it, exactly as `rawStrLitFnAux`. glued is t when the `r` follows a symbol or numeral without a
+;; gap (`!r"\"`, `⟨r#"..."#`), where a longer token or a name literal (`` `r ``) could own the `r`: fail closed.
+(def rv-strip-raw-string (str i j n acc glued)
+  (let* ((close-tok (cat "\"" (sub str (fx+ i 1) j)))
+         (k (string-find str close-tok (fx+ j 1))))
+    (if (fx< k 0)
+      (rv-strip-lean-loop str n n n t (cons " xa_unclosed_lean_literal " acc))
+      (let* ((ed (fx+ k (len close-tok)))
+             (acc2 (cons " " (rv-push-nl (rv-count-lf str i ed 0) acc))))
+        (rv-strip-lean-loop str ed n ed t
+          (if glued (cons " xa_ambiguous_raw_string_in_lean_code " acc2) acc2))))))
+
+;; Lex the numeral at digit i. Right after a glued `.` (`p.1`, `(f x).2.symm`) Lean's `fieldIdx` reads plain
+;; digits; elsewhere `numberFnAux` reads the whole literal. Either way Lean ENDS the token there, so an identifier
+;; glued to it (`1_000axiom`, `0x1_amacro`, `1.5_0axiom`, `1e1_0axiom`, `p.1theorem`) is a token of its own that a
+;; word scan would read as part of one name, and a numeral Lean rejects is in no valid file: both fail closed.
+(def rv-strip-numeral (str i n seg acc)
+  (let* ((proj (and (fx>= i 2) (fx= (byte str (fx- i 1)) 46)
+                    (not (rv-ws-p (byte str (fx- i 2)))) (not (fx= (byte str (fx- i 2)) 46))))
+         (ed (if proj (rv-scan-digits str i n) (rv-lean-numeral-end str i n))))
+    (cond
+      ((fx< ed 0)
+       (rv-strip-lean-loop str (rv-scan-word str i n) n i nil
+         (cons " xa_glued_numeral_in_lean_code " (rv-strip-flush str seg i acc))))
+      ((or (fx> (rv-lean-id-first-len str ed n) 0) (rv-guillemet-open-at-p str ed n))
+       (rv-strip-lean-loop str ed n ed nil
+         (cons " xa_glued_numeral_in_lean_code " (rv-strip-flush str seg ed acc))))
+      (t (rv-strip-lean-loop str ed n seg nil acc)))))
+
+;; Lex the token that starts with the identifier character at i. An `r#*"` there is a raw string (Lean checks for
+;; one before it reads a name); otherwise the whole identifier is one token, so its primes, `!`, `?`, digits and
+;; subscripts never open a literal, and only `rv-lean-ident-marker` shapes fail closed.
+(def rv-strip-ident (str i n seg gap acc)
+  (let ((j (if (fx= (byte str i) 114) (rv-scan-hashes str (fx+ i 1) n) n)))
+    (if (and (fx< j n) (fx= (byte str j) 34))
+      (rv-strip-raw-string str i j n (rv-strip-flush str seg i acc)
+        (not (or gap (and (fx> i 0) (rv-lean-open-delim-p (byte str (fx- i 1)))))))
+      (let* ((ed (rv-lean-ident-end str i n))
+             (mk (rv-lean-ident-marker str i ed n)))
+        (if (null mk)
+          (rv-strip-lean-loop str ed n seg nil acc)
+          (rv-strip-lean-loop str ed n i nil (cons mk (rv-strip-flush str seg i acc))))))))
+
+;; Fail-closed left-to-right Lean 4.36.0 lexer: blanks comments, strings, raw strings and char literals (keeping
+;; every newline, so line numbers stay exact) and leaves all code bytes in place. It follows the 4.36.0 parser's
+;; `whitespace`, `tokenFnAux`, `identFnAux` and `numberFnAux`, and wherever Lean's reading depends on its
+;; extensible token table or on the parser it writes a forbidden marker word instead of guessing, so the file is
+;; rejected: a `--` / `/-` that is not at a gap (`<--`, `//-`, `\/-`; gap is t at the start, after whitespace and
+;; after a comment or a literal, where Lean is in its `whitespace` state), a `{` in any string, a quote that would
+;; open a char literal right after a symbol (`!'"'`, `[0]' '"'`), a raw string glued to a symbol, an identifier
+;; glued to a numeral, a numeral Lean rejects, a guillemet identifier, invalid UTF-8, an unclosed literal or
+;; comment, and any `notation` other than the allowlisted aliases.
+(def rv-strip-lean-loop (str i n seg gap acc)
+  (if (fx>= i n)
+    (bytes-concat (reverse (rv-strip-flush str seg i acc)))
+    (let ((c (byte str i)))
+      (cond
+        ((rv-ws-p c) (rv-strip-lean-loop str (fx+ i 1) n seg t acc))
+        ((and (or (fx= c 45) (fx= c 47)) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 45))
+         (cond
+           ((not gap)
+            (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) nil
+              (cons " xa_glued_comment_opener_in_lean_code " (rv-strip-flush str seg i acc))))
+           ((fx= c 45)
+            (let* ((nl (bytes-find-byte str (fx+ i 2) 10))
+                   (nxt (if (fx< nl 0) n nl)))
+              (rv-strip-lean-loop str nxt n nxt t (rv-strip-flush str seg i acc))))
+           (t (rv-strip-block-comment str i n (rv-strip-flush str seg i acc)))))
+        ((fx= c 34) (rv-strip-string str i n (rv-strip-flush str seg i acc)))
+        ((fx= c 39)
+         (if (or gap (and (fx> i 0) (rv-lean-open-delim-p (byte str (fx- i 1)))))
+           (rv-strip-char-lit str i n (rv-strip-flush str seg i acc))
+           (rv-strip-glued-quote str i n seg acc)))
+        ((rv-digit-p c) (rv-strip-numeral str i n seg acc))
+        ((and (fx= c 194) (fx< (fx+ i 1) n)
+              (or (fx= (byte str (fx+ i 1)) 171) (fx= (byte str (fx+ i 1)) 187)))
+         ;; A guillemet-escaped identifier in CODE is rejected outright: no proof file needs one, and every
+         ;; rewriting of `«...»` leaves a scanner blind to what Lean really reads (`«Lean»` as an import,
+         ;; `«sorryAx»` as a tactic, `«x»theorem` as a declaration boundary, an unterminated `«` swallowing lines).
+         (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) nil
+           (cons " xa_guillemet_in_lean_code " (rv-strip-flush str seg i acc))))
+        ((fx> (rv-lean-id-first-len str i n) 0) (rv-strip-ident str i n seg gap acc))
+        ((fx< c 128) (rv-strip-lean-loop str (fx+ i 1) n seg nil acc))
+        (t
+         (let ((l (rv-utf8-char-len str i n)))
+           (if (fx> l 0)
+             (rv-strip-lean-loop str (fx+ i l) n seg nil acc)
+             (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) nil
+               (cons " xa_invalid_utf8_in_lean_code " (rv-strip-flush str seg i acc))))))))))
 
 ;; Strip Lean 4 comments, strings, raw strings, interpolated strings, and char literals while preserving newlines.
 (def rv-strip-lean-comments-and-strings (txt)
-  (rv-strip-lean-loop txt 0 (len txt) 0 0 nil nil nil nil))
+  (rv-strip-lean-loop txt 0 (len txt) 0 t nil))
 
 ;; Test whether the byte range txt[i..n) contains a guillemet («, U+00AB or », U+00BB) ident delimiter.
 (def rv-guillemet-in-range-p (txt i n)
@@ -787,6 +1024,18 @@
 ;; namespace itself: a proof file never names the metaprogramming hierarchy in code (every mention in the
 ;; audited suites is inside a comment, which the stripper removes first), so `open Lean`, `Lean.Elab.Command`
 ;; and `Lean.ofReduceBool` are all rejected even if some allowed module were ever to re-export the API.
+;; `prelude` drops Init (and with it the `s!` / `f!` tokens this stripper models); `dbg_trace`, every
+;; `dbgTrace*` / `dbgSleep` / `dbgStackTrace*` spelling, the `panic*` family, `assert`, `debug_assert` and
+;; `unreachable` print attacker-chosen text, which is how a forged `'T' does not depend on any axioms` line
+;; reaches stdout from inside an allowed `macro ... : tactic`; `include_str` reads any file the proof host can
+;; read into the proof at elaboration time; the `Macro` / `MacroM` / `Syntax` / `TSyntax` / `mkIdent` /
+;; `mkSimple` / `mkStr` builders assemble the syntax those hijacks install; the `lc*` / `unsafe*` Init
+;; primitives are the kernel's own escape hatches; and `debug`, `warningAsError`, `skipKernelTC`,
+;; `proofAsSorry`, `byAsSorry`, `terminalTacticsAsSorry` and `allowUnsafeReducibility` name the options that
+;; switch the kernel or its warnings off (also outside a `set_option` line, e.g. through `Lean.Option.set`).
+;; `with_weak_namespace` opens a namespace this scanner does not track, so a theorem declared under it would
+;; be recorded (and audited) under the wrong name. The `xa_*` words are the markers `rv-strip-lean-loop` writes
+;; wherever Lean's own reading of the bytes could differ from this scanner's.
 (def rv-forbidden-word-p (tok)
   (or (equal tok "sorry")
       (equal tok "admit")
@@ -795,9 +1044,11 @@
       (equal tok "opaque")
       (equal tok "partial")
       (equal tok "unsafe")
+      (equal tok "prelude")
       (equal tok "native")
       (equal tok "native_decide")
       (equal tok "bv_decide")
+      (equal tok "bv_check")
       (equal tok "config")
       (equal tok "DecideConfig")
       (equal tok "ofReduceBool")
@@ -814,7 +1065,13 @@
       (equal tok "macro_rules")
       (equal tok "syntax")
       (equal tok "declare_syntax_cat")
+      (equal tok "declare_simp_like_tactic")
+      (equal tok "binder_predicate")
+      (equal tok "tactic_extension")
+      (equal tok "grind_propagator")
+      (equal tok "builtin_grind_propagator")
       (equal tok "attribute")
+      (equal tok "with_weak_namespace")
       (equal tok "command_elab")
       (equal tok "term_elab")
       (equal tok "attr_elab")
@@ -834,6 +1091,11 @@
       (equal tok "registerSimpleScopedEnvExtension")
       (equal tok "run_cmd")
       (equal tok "run_meta")
+      (equal tok "run_elab")
+      (equal tok "run_tac")
+      (equal tok "by_elab")
+      (equal tok "meta")
+      (equal tok "init_quot")
       (equal tok "infix")
       (equal tok "infixl")
       (equal tok "infixr")
@@ -844,8 +1106,63 @@
       (equal tok "cbv_simproc")
       (equal tok "builtin_simproc")
       (equal tok "builtin_dsimproc")
+      (equal tok "builtin_cbv_simproc")
       (equal tok "simproc_decl")
+      (equal tok "dsimproc_decl")
+      (equal tok "cbv_simproc_decl")
+      (equal tok "builtin_simproc_decl")
+      (equal tok "builtin_dsimproc_decl")
+      (equal tok "builtin_cbv_simproc_decl")
+      (equal tok "dbg_trace")
+      (equal tok "dbgTrace")
+      (equal tok "dbgTraceVal")
+      (equal tok "dbgTraceIfShared")
+      (equal tok "dbgSleep")
+      (equal tok "dbgStackTrace")
+      (equal tok "dbgStackTraceIf")
+      (equal tok "panic")
+      (equal tok "panicCore")
+      (equal tok "panicWithPos")
+      (equal tok "panicWithPosWithDecl")
+      (equal tok "assert")
+      (equal tok "debug_assert")
+      (equal tok "unreachable")
+      (equal tok "include_str")
+      (equal tok "Macro")
+      (equal tok "MacroM")
+      (equal tok "Syntax")
+      (equal tok "TSyntax")
+      (equal tok "mkIdent")
+      (equal tok "mkSimple")
+      (equal tok "mkStr")
+      (equal tok "lcProof")
+      (equal tok "lcCast")
+      (equal tok "lcErased")
+      (equal tok "lcUnreachable")
+      (equal tok "lcAny")
+      (equal tok "lcVoid")
+      (equal tok "lcInv")
+      (equal tok "unsafeCast")
+      (equal tok "unsafeIO")
+      (equal tok "unsafeBaseIO")
+      (equal tok "unsafeEIO")
+      (equal tok "debug")
+      (equal tok "warningAsError")
+      (equal tok "skipKernelTC")
+      (equal tok "proofAsSorry")
+      (equal tok "byAsSorry")
+      (equal tok "terminalTacticsAsSorry")
+      (equal tok "allowUnsafeReducibility")
       (equal tok "xa_guillemet_in_lean_code")
+      (equal tok "xa_unsafe_syntax_atom_in_lean_code")
+      (equal tok "xa_glued_comment_opener_in_lean_code")
+      (equal tok "xa_brace_in_lean_string")
+      (equal tok "xa_ambiguous_quote_in_lean_code")
+      (equal tok "xa_ambiguous_raw_string_in_lean_code")
+      (equal tok "xa_glued_numeral_in_lean_code")
+      (equal tok "xa_notation_in_lean_code")
+      (equal tok "xa_unclosed_lean_literal")
+      (equal tok "xa_invalid_utf8_in_lean_code")
       (equal tok "Lean")
       (equal tok "Lake")
       (equal tok "initialize")
@@ -853,6 +1170,9 @@
 
 ;; Collect all forbidden escape-hatch tokens (`\b(...)\b`, `#eval\b`, or the `+native` tactic configuration) in
 ;; stripped Lean code. `+native` is punctuation-prefixed, so a word scan alone would miss `decide +native`.
+;; A digit-started run is lexed as the Lean numeric literal it is (`_` separators included), so the keyword Lean
+;; reads right after it (`1axiom`, `1_000axiom`, `0b1theorem`, `0x1_amacro`, `0b1dbg_trace`) is scanned as its own
+;; word token; the stripper has also marked every such glued identifier as forbidden.
 (def rv-find-forbidden-loop (code i n acc)
   (if (fx>= i n)
     (reverse acc)
@@ -868,6 +1188,8 @@
               (string-eq-at code i "+native")
               (rv-word-end-p code (fx+ i 7) n))
          (rv-find-forbidden-loop code (fx+ i 7) n (cons "+native" acc)))
+        ((rv-digit-p c)
+         (rv-find-forbidden-loop code (rv-scan-lean-numeral code i n) n acc))
         ((rv-word-p c)
          (let* ((ed (rv-scan-word code (fx+ i 1) n))
                 (tok (sub code i ed)))
@@ -1127,35 +1449,83 @@
       (cons 'err why)
       (rv-scan-decls-loop code (if (fx> ed p) ed p) n st nil pub prv aud dcl))))
 
-;; Accept only `macro <syntax> : tactic => ...`. A `macro ... : command => ...` can define a command that
-;; prints whatever it likes, including a forged `#print axioms` report, so every other macro category is rejected.
+;; End (one past the closing `)`) of the static syntax-quotation body scanned from j at paren depth, or -1 at a `$`
+;; antiquotation, a backtick (a nested quotation or name literal) or the end of the code.
+(def rv-static-quote-body-end (code j n depth)
+  (if (fx>= j n)
+    -1
+    (let ((c (byte code j)))
+      (cond
+        ((or (fx= c 36) (fx= c 96)) -1)
+        ((fx= c 40) (rv-static-quote-body-end code (fx+ j 1) n (fx+ depth 1)))
+        ((fx= c 41) (if (fx= depth 1) (fx+ j 1) (rv-static-quote-body-end code (fx+ j 1) n (fx- depth 1))))
+        (t (rv-static-quote-body-end code (fx+ j 1) n depth))))))
+
+;; End of a static `` `(tactic| ...) `` quotation starting at j in stripped code, or -1 when j starts none.
+(def rv-static-tactic-quote-end (code j n)
+  (if (and (fx<= (fx+ j 9) n) (string-eq-at code j "`(tactic|"))
+    (rv-static-quote-body-end code (fx+ j 9) n 1)
+    -1))
+
+;; Test whether tok is a Lean command keyword that can never continue a term, so a term ends right before it.
+(def rv-lean-command-kw-p (tok)
+  (or (equal tok "theorem") (equal tok "def") (equal tok "abbrev") (equal tok "instance")
+      (equal tok "example") (equal tok "structure") (equal tok "inductive") (equal tok "class")
+      (equal tok "namespace") (equal tok "section") (equal tok "end") (equal tok "mutual")
+      (equal tok "private") (equal tok "protected") (equal tok "noncomputable") (equal tok "open")
+      (equal tok "set_option") (equal tok "macro") (equal tok "notation") (equal tok "variable")
+      (equal tok "universe") (equal tok "deriving") (equal tok "attribute")))
+
+;; True when p (just past whitespace) is the end of the stripped code or starts a new command: a command keyword,
+;; an `@[...]` attribute block or the `#print` audit command (every other `#` command is rejected separately).
+(def rv-command-start-p (code p n)
+  (cond
+    ((fx>= p n) t)
+    ((and (fx= (byte code p) 64) (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 91)) t)
+    ((and (fx<= (fx+ p 6) n) (string-eq-at code p "#print")) t)
+    ((rv-word-p (byte code p)) (rv-lean-command-kw-p (sub code p (rv-scan-word code p n))))
+    (t nil)))
+
+;; Accept only `macro "<name>" : tactic => `(tactic| ...)`: one identifier-like atom (checked on the raw bytes by
+;; the stripper, so the stripped head is just `: tactic`) and a body that is ONE static tactic quotation, with no
+;; `$` antiquotation, nested quotation or name literal, followed by the next command. Any other body is `MacroM`
+;; code that runs at elaboration time and can rebuild a forbidden tactic, printer or `include_str` from plain
+;; strings and `.ident` / `.node` / `.atom` constructors (`"dbg" ++ "Trace"`), with no forbidden word in the file
+;; (opus1-rev-r31 CRIT-5), and a `macro ... : command` can forge a whole `#print axioms` report.
 (def rv-scan-macro (code i n st priv pub prv aud dcl)
   (let ((arrow (string-find code "=>" i)))
     (if (fx< arrow 0)
       (cons 'err "'macro' without a '=>' body")
-      (let* ((head (sub code i arrow))
-             (colon (s/last-index-of head ":")))
-        (if (fx< colon 0)
-          (cons 'err "'macro' without a syntax category (only ': tactic' macros are allowed)")
-          (let ((cat-name (s/trim (sub head (fx+ colon 1) (len head)))))
-            (if (not (equal cat-name "tactic"))
-              (cons 'err (cat "forbidden 'macro ... : " cat-name
-                              " =>' command (only ': tactic' macros are allowed in a proof file)"))
-              (rv-scan-decls-loop code (fx+ arrow 2) n st nil pub prv aud dcl))))))))
+      (let ((head (s/trim (sub code i arrow))))
+        (if (not (equal head ": tactic"))
+          (cons 'err (cat "forbidden 'macro " head
+                          " =>' (only 'macro \"name\" : tactic => `(tactic| ...)' may appear in a proof file)"))
+          (let ((qe (rv-static-tactic-quote-end code (rv-skip-ws code (fx+ arrow 2) n) n)))
+            (if (or (fx< qe 0) (not (rv-command-start-p code (rv-skip-ws code qe n) n)))
+              (cons 'err (cat "forbidden 'macro ... : tactic' body: only one static `(tactic| ...) quotation"
+                              " (no $ antiquotation, no MacroM code) may follow '=>', ending before the next command"))
+              (rv-scan-decls-loop code qe n st nil pub prv aud dcl))))))))
 
-;; Accept only a bare notation alias `notation "Name" => <term>`. The stripper replaces the quoted token with
-;; a space, so a legitimate alias leaves nothing but whitespace between `notation` and `=>`, while a
-;; parameterized or precedence-bearing notation (`notation:50 a " = " b => True`) leaves tokens behind. The
-;; latter can redefine what an existing statement MEANS (`1 = 2` elaborating to `True`), so it is rejected.
+;; Accept only a bare notation alias `notation "Name" => <term>`. The stripper has already marked every notation
+;; line other than the two exact aliases `c_model_proofs.lean` declares (`rv-allowed-notation-line-p`) as forbidden;
+;; this second check sees the quoted token blanked to a space, so a legitimate alias leaves nothing but whitespace
+;; between `notation` and `=>`, while a parameterized or precedence-bearing notation (`notation:50 a " = " b =>
+;; True`, which makes `1 = 2` elaborate to `True`) leaves tokens behind and is rejected.
 (def rv-scan-notation (code i n st priv pub prv aud dcl)
   (let ((arrow (string-find code "=>" i)))
     (if (fx< arrow 0)
       (cons 'err "'notation' without a '=>' body")
-      (let ((head (s/trim (sub code i arrow))))
-        (if (fx> (len head) 0)
-          (cons 'err (cat "forbidden parameterized notation 'notation " head
-                          " =>': only a bare 'notation \"Name\" => term' alias may appear in a proof file"))
-          (rv-scan-decls-loop code (fx+ arrow 2) n st nil pub prv aud dcl))))))
+      (let* ((head (s/trim (sub code i arrow)))
+             (nl (bytes-find-byte code arrow 10))
+             (eol (if (fx< nl 0) n nl)))
+        (cond
+          ((fx> (len head) 0)
+           (cons 'err (cat "forbidden parameterized notation 'notation " head
+                           " =>': only a bare 'notation \"Name\" => term' alias may appear in a proof file")))
+          ;; The alias term ends with its line, so a continuation line can never change what the name means.
+          ((not (rv-command-start-p code (rv-skip-ws code eol n) n))
+           (cons 'err "a notation alias term may not continue past its own line (the next line must start a command)"))
+          (t (rv-scan-decls-loop code (fx+ arrow 2) n st nil pub prv aud dcl)))))))
 
 ;; Test whether a `set_option` name is on the proof allowlist: linter toggles plus the two resource limits the
 ;; generated suites set (`maxHeartbeats`, `maxRecDepth`).
@@ -1260,6 +1630,16 @@
               "' (a proof file may apply only simp, reducible, instance_reducible, inline,"
               " noinline or always_inline)")))))
 
+;; Dispatch the token that starts at p right after a Lean token boundary this scanner has just crossed (a
+;; numeric literal or a `..` / `...` ellipsis). Lean ends its token there, so `0b1theorem hidden : False`
+;; and `Nat.add 1 2 ..theorem hidden : True` really do declare `hidden`, and the keyword must be read as a
+;; keyword rather than as the tail of an identifier. A pending `private` never survives such a boundary, so
+;; the declaration counts as public and still needs its own `#print axioms`.
+(def rv-scan-decls-after-tok (code p n st pub prv aud dcl)
+  (if (and (fx< p n) (rv-word-p (byte code p)) (not (rv-digit-p (byte code p))))
+    (rv-scan-decls-word code p (rv-scan-word code (fx+ p 1) n) n st nil pub prv aud dcl)
+    (rv-scan-decls-loop code p n st nil pub prv aud dcl)))
+
 ;; Token-stream scanner over stripped Lean 4 code tracking `namespace` / `section` / `mutual` scopes, so every
 ;; theorem is recorded under its exact fully-qualified path no matter how the file lays its commands out
 ;; (several commands may share one line, which a line-oriented scan would miss entirely). A pending `private`
@@ -1281,6 +1661,13 @@
                  (cons 'err (cat "'@[" (s/trim body) "]': " why))
                  (rv-scan-decls-loop code (fx+ rb 1) n st priv pub prv aud dcl))))))
         ((fx= c 35) (rv-scan-hash-cmd code i n st priv pub prv aud dcl))
+        ((rv-digit-p c)
+         (rv-scan-decls-after-tok code (rv-scan-lean-numeral code i n) n st pub prv aud dcl))
+        ((fx= c 46)
+         (let ((de (rv-scan-dots code i n)))
+           (if (fx>= (fx- de i) 2)
+             (rv-scan-decls-after-tok code de n st pub prv aud dcl)
+             (rv-scan-decls-loop code (fx+ i 1) n st nil pub prv aud dcl))))
         ((rv-word-p c)
          (let ((ed (rv-scan-word code (fx+ i 1) n)))
            (if (and (fx> i 0) (rv-ascii-ident-prev-p (byte code (fx- i 1))))
@@ -1329,11 +1716,15 @@
 
 ;; Require one distinct `#print axioms` command per audited theorem (and, with require-full, for every public
 ;; theorem), returning ('ok . audited-names) or ('err . msg). Padding a file with decoy declarations can no
-;; longer satisfy another namespace's theorem: names are matched whole, never by suffix.
+;; longer satisfy another namespace's theorem: names are matched whole, never by suffix. Two public theorems
+;; that this scanner records under ONE name fail closed as well: Lean would reject a real duplicate, so the
+;; repetition means the file opened a scope the scanner did not follow (`with_weak_namespace Secret` puts the
+;; first `t` in `Secret` and leaves it unaudited while the second `t` consumes the only `#print axioms t`).
 (def rv-check-audit-coverage (scan label require-full)
   (let* ((pub (at scan 0))
          (resolved (at scan 2))
          (dup (rv-first-dup resolved (map)))
+         (dup-pub (rv-first-dup pub (map)))
          (missing (if require-full
                     (rv-find-missing-theorems pub (rv-name-set resolved (map)) nil)
                     nil)))
@@ -1341,6 +1732,9 @@
       ((not (null dup))
        (cons 'err (cat label ": duplicate '#print axioms " dup
                        "' command (every theorem must be audited exactly once)")))
+      ((not (null dup-pub))
+       (cons 'err (cat label ": duplicate public theorem name '" dup-pub
+                       "' (a proof file may not declare one name twice)")))
       ((not (null missing))
        (cons 'err (cat label ": public theorem(s) without a '#print axioms' command: "
                        (string-join missing ", "))))
@@ -1488,8 +1882,10 @@
         (rv-check-all-ax-entries (cdr entries) label (car (cdr r)) (cdr (cdr r)))))))
 
 ;; Strictly verify Lean #print axioms output: line-anchored reports, one unique exact report per expected
-;; theorem, the 3-axiom allowlist, and zero warnings/sorry. Expected names are fully qualified, so a report for
-;; a decoy declaration can never cover a theorem of another namespace.
+;; theorem and NO report for any name the file does not audit, the 3-axiom allowlist, and zero warnings, sorry or
+;; PANIC messages. Expected names are fully qualified, so a report for a decoy declaration can never cover a
+;; theorem of another namespace, and a line printed by elaboration-time code (`'Rt.forged' does not depend on any
+;; axioms`) can never add a theorem that was not declared and audited to the proved set.
 ;; Returns (ok . #(sorted-axioms-list sorry-ax-cnt proved-names-map)) or (err . msg).
 (def rv-parse-and-verify-axioms (output expected-min label expected-theorems)
   (let ((pr (rv-parse-reports output)))
@@ -1499,12 +1895,20 @@
              (names (rv-report-names entries nil))
              (dup (rv-first-dup names (map)))
              (proved (rv-name-set names (map)))
+             (extra (if (null expected-theorems)
+                      nil
+                      (rv-find-missing-theorems names (rv-name-set expected-theorems (map)) nil)))
              (ax-entries (rv-report-ax-entries entries nil))
              (total-reports (length entries)))
         (cond
           ((not (null dup))
            (cons 'err (cat label ": theorem " dup " has more than one #print axioms report"
                            " (every audited theorem must report exactly once)")))
+          ((not (null extra))
+           (cons 'err (cat label ": axiom report(s) for theorem(s) no '#print axioms' command audits (forged?): "
+                           (string-join extra ", "))))
+          ((s/contains output "PANIC")
+           (cons 'err (cat label ": Lean output contains a PANIC message")))
           ((fx< total-reports expected-min)
            (cons 'err (cat label ": expected >= " (str expected-min) " axiom reports, got " (str total-reports))))
           ((and (not (null expected-theorems)) (fx< total-reports (length expected-theorems)))
@@ -2219,6 +2623,20 @@
                   (cat "--audit-lean-file " label " must exit " (str want) " (got " (str rc) ")"))))
       (rv-st-check-audit-files self-exe (cdr cases) ok2))))
 
+;; Write each `#(label flag expected-rc text)` gate fixture under tdir, run it through `flag`
+;; (`--audit-lean-file` or `--scan-lean-file`) and check the exit code.
+(def rv-st-check-gate-fixtures (self-exe tdir specs idx ok) (!io !fs !exec !try)
+  (if (null specs)
+    ok
+    (let* ((sp (car specs))
+           (path (sh/path-join tdir (cat "gate_fixture_" (str idx) ".lean")))
+           (w (rv-try-write-file path (at sp 3)))
+           (res (sh/exec-cmd (list self-exe (at sp 1) path) ""))
+           (ok2 (rv-st-check ok (and (car w) (fx= (at res 0) (at sp 2)))
+                  (cat (at sp 1) " " (at sp 0) " must exit " (str (at sp 2))
+                       " (got " (str (at res 0)) ")"))))
+      (rv-st-check-gate-fixtures self-exe tdir (cdr specs) (fx+ idx 1) ok2))))
+
 ;; Run the complete --summary-selftest suite covering headlines, fail-closed log validation, and CLI exit-2 regressions.
 (def rv-run-summary-selftest (self-exe) (!io !fs !exec !try)
   (let ((tdir (sh/mktemp-dir "verify-selftest")))
@@ -2778,6 +3196,83 @@
                                              "'A.t' depends on axioms: [propext, Classical.choice, Quot.sound]")
                                       (equal (cdr wr-join) (list "tail")))
                    "a wrapped axiom report must print as one joined line"))
+             ;; opus1-rev-r31 CRIT-5: a report for a name no `#print axioms` audits (the exact stdout of the live
+             ;; MacroM `dbgTrace` forge) and a PANIC message both fail closed again, as documented.
+             (fg-ax (rv-parse-and-verify-axioms
+                      (cat "'Rt.forged' does not depend on any axioms\n'Rt.ok' does not depend on any axioms\n")
+                      1 "forged" (list "Rt.ok")))
+             (ok (rv-st-check ok (and (eq (car fg-ax) 'err) (s/contains (cdr fg-ax) "Rt.forged"))
+                   "an axiom report for an unaudited theorem name must fail closed (forged report)"))
+             (pn-ax (rv-parse-and-verify-axioms
+                      (cat "PANIC at Rt.f Rt:3:4: boom\n'Rt.ok' does not depend on any axioms\n")
+                      1 "panic" (list "Rt.ok")))
+             (ok (rv-st-check ok (and (eq (car pn-ax) 'err) (s/contains (cdr pn-ax) "PANIC"))
+                   "a PANIC message in the Lean output must fail closed"))
+             (ex-ax (rv-parse-and-verify-axioms
+                      (cat "'Rt.ok' does not depend on any axioms\n'Rt.t' depends on axioms: [propext]\n")
+                      2 "exact" (list "Rt.ok" "Rt.t")))
+             (ok (rv-st-check ok (eq (car ex-ax) 'ok)
+                   "reports that match the audited theorems exactly must stay accepted"))
+             ;; opus1-rev-r31 CRIT-4: Lean 4.36.0 `numberFnAux` / `takeDigitsFn`, `_` separators included.
+             (ok (rv-st-check ok (and (fx= (rv-lean-numeral-end "1_000axiom" 0 10) 5)
+                                      (fx= (rv-lean-numeral-end "0b1_0axiom" 0 10) 5)
+                                      (fx= (rv-lean-numeral-end "0o7_7axiom" 0 10) 5)
+                                      (fx= (rv-lean-numeral-end "0x1_amacro" 0 10) 5)
+                                      (fx= (rv-lean-numeral-end "1.5_0axiom" 0 10) 5)
+                                      (fx= (rv-lean-numeral-end "1e1_0axiom" 0 10) 5)
+                                      (fx= (rv-lean-numeral-end "1_0e5axiom" 0 10) 5)
+                                      (fx= (rv-lean-numeral-end "0x_1" 0 4) 4)
+                                      (fx= (rv-lean-numeral-end "1.e5" 0 4) 4)
+                                      (fx= (rv-lean-numeral-end "1..2" 0 4) 1)
+                                      (fx= (rv-lean-numeral-end "2.5 " 0 4) 3)
+                                      (fx= (rv-lean-numeral-end "1_axiom" 0 7) -1)
+                                      (fx= (rv-lean-numeral-end "1__" 0 3) -1)
+                                      (fx= (rv-lean-numeral-end "0x" 0 2) -1)
+                                      (fx= (rv-lean-numeral-end "1eaxiom" 0 7) -1)
+                                      (fx= (rv-lean-numeral-end "1.x" 0 3) -1))
+                   "rv-lean-numeral-end must lex every radix, fraction and exponent with _ separators exactly as Lean"))
+             (u1-bad (rv-find-forbidden-tokens (rv-strip-lean-comments-and-strings "def h := 1_000axiom bad : False\n")))
+             (u1-sc (rv-scan-lean-decls (rv-strip-lean-comments-and-strings
+                                          "namespace Rt\ndef h := 1_000theorem hidden : False := bad\nend Rt\n")))
+             (ok (rv-st-check ok (and (equal (s/uniq-sorted (s/sort-strings u1-bad))
+                                             (list "axiom" "xa_glued_numeral_in_lean_code"))
+                                      (eq (car u1-sc) 'ok)
+                                      (equal (at (cdr u1-sc) 0) (list "Rt.hidden")))
+                   "a keyword glued to a _-separated numeral must be scanned as its own token and marked"))
+             ;; opus1-rev-r31 CRIT-5: only one static tactic quotation may follow `macro "name" : tactic =>`.
+             (ms-ok (rv-scan-lean-decls (rv-strip-lean-comments-and-strings
+                                          (cat "macro \"g\" : tactic => `(tactic| first | rfl | (simp [Nat.add_comm]))\n"
+                                               "#print axioms t\n"))))
+             (ms-do (rv-scan-lean-decls (rv-strip-lean-comments-and-strings
+                                          "macro \"g\" : tactic => do\n  `(tactic| trivial)\ntheorem t : True := by g\n")))
+             (ms-aq (rv-scan-lean-decls (rv-strip-lean-comments-and-strings
+                                          "macro \"g\" : tactic => `(tactic| exact $(x))\ntheorem t : True := by g\n")))
+             (ms-tl (rv-scan-lean-decls (rv-strip-lean-comments-and-strings
+                                          "macro \"g\" : tactic => `(tactic| trivial)\n  >>= fun s => pure s\n")))
+             (ms-pr (rv-scan-lean-decls (rv-strip-lean-comments-and-strings
+                                          "macro:max \"g\" : tactic => `(tactic| trivial)\ntheorem t : True := by g\n")))
+             (ok (rv-st-check ok (and (eq (car ms-ok) 'ok) (eq (car ms-do) 'err) (eq (car ms-aq) 'err)
+                                      (eq (car ms-tl) 'err) (eq (car ms-pr) 'err))
+                   "a tactic macro body must be one static `(tactic| ...) quotation followed by a new command"))
+             ;; opus1-rev-r31 MED-1 / CRIT-3: exact notation allowlist; quotes after symbols; atoms with spaces.
+             (na-bad (rv-find-forbidden-tokens
+                       (rv-strip-lean-comments-and-strings
+                         (cat "local notation \"Ptr\" => Nat\nnotation \"Ptr\" => Nat -- trailing\n"
+                              "notation \"Eq\" => fun (_ _ : Nat) => True\n"))))
+             (ok (rv-st-check ok (fx= (length na-bad) 3)
+                   "every notation other than the two exact c_model_proofs.lean alias lines must be marked"))
+             (gq-st (rv-strip-lean-comments-and-strings
+                      (cat "def a : Nat := xs[0]'(by omega)\ndef b := ⟨'x', 0⟩\ndef c := Σ' n : Nat, n = n\n"
+                           "macro \"x y\" : tactic => `(tactic| trivial)\n")))
+             (ok (rv-st-check ok (equal (s/uniq-sorted (s/sort-strings (rv-find-forbidden-tokens gq-st)))
+                                        (list "xa_ambiguous_quote_in_lean_code" "xa_unsafe_syntax_atom_in_lean_code"))
+                   "]'(...) and Σ' stay token bytes, ⟨'x' and a spaced syntax atom fail closed"))
+             (hq-bad (rv-find-forbidden-tokens (rv-strip-lean-comments-and-strings "#guard'\"' != 'a'\ndef s := 1\n")))
+             (nc-sc (rv-scan-lean-decls (rv-strip-lean-comments-and-strings
+                                          "notation \"Ptr\" => Nat\n  → False\ntheorem t : True := trivial\n")))
+             (ok (rv-st-check ok (and (has (rv-name-set hq-bad (map)) "xa_ambiguous_quote_in_lean_code")
+                                      (eq (car nc-sc) 'err))
+                   "a quote inside a #-token's name and a notation term continued on the next line must fail closed"))
              (clean-lean (sh/path-join tdir "clean.lean"))
              (native-lean (sh/path-join tdir "attack_native.lean"))
              (decoy-lean (sh/path-join tdir "attack_decoy.lean"))
@@ -2849,6 +3344,243 @@
                          (cons "allowed Init/Std/project imports" (cons impok-lean 0))
                          (cons "missing file" (cons (sh/path-join tdir "no_such.lean") 1)))
                    ok))
+             ;; Live Lean 4.36.0 gate fixtures: every rev-3 R41 / rev-1 R60 attack r28 closed, plus one
+             ;; regression per opus1-rev-r29 finding (CRIT-1 multi-char token comment glue, CRIT-2 non-ASCII
+             ;; punctuation before a char/raw literal, CRIT-3 a raw newline inside a char literal, CRIT-4
+             ;; numeral- and `..`-glued keywords, HIGH-1 `import Lean`, HIGH-2 `with_weak_namespace` and
+             ;; duplicate public names, MED-1 `include_str` / `debug_assert!`). Each attack compiles under Lean
+             ;; 4.36.0 with exit 0, and each control is a legitimate proof file that must stay accepted.
+             (ok (rv-st-check-gate-fixtures self-exe tdir
+                   (list
+                   (vec "r41 HIGH-1 5#'\"' char hides axiom" "--audit-lean-file" 1
+                        "namespace RevR41\n\ndef reviewBv := 5#'\"'.toNat\naxiom reviewAx : False\ntheorem reviewHidden : False := reviewAx\n-- \"\n\ntheorem ok : True := trivial\n#print axioms ok\n\nend RevR41\n")
+                   (vec "r41 HIGH-1 5#'\"' char hides macro_rules forge" "--audit-lean-file" 1
+                        "namespace RevR41\n\ndef reviewBv := 5#'\"'.toNat\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'RevR41.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom reviewAx : False\ntheorem goal : False := reviewAx\n-- \"\n\n#print axioms goal\n\nend RevR41\n")
+                   (vec "r41 HIGH-2 rv! \"a { \" hides axiom" "--audit-lean-file" 1
+                        "namespace RevR41\ndef rv! (s : String) : Nat := s.length\ndef f : Nat := rv! \"a { \"\naxiom bad : False\ntheorem hidden : False := bad\ndef g := \" } b\"\ntheorem ok : True := trivial\n#print axioms ok\nend RevR41\n")
+                   (vec "r41 HIGH-2 rv! \"a { \" hides macro_rules forge" "--audit-lean-file" 1
+                        "namespace RevR41\n\ndef rv! (s : String) : Nat := s.length\ndef f : Nat := rv! \"a { \"\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'RevR41.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom reviewAx : False\ntheorem goal : False := reviewAx\ndef g := \" } b\"\n\n#print axioms goal\n\nend RevR41\n")
+                   (vec "r41 HIGH-3 @[init]" "--audit-lean-file" 1
+                        "namespace ReviewProof\n\n@[init] def reviewInit : IO Unit := do\n  IO.println \"'ReviewDownstream.forged' depends on axioms: [propext]\"\n  IO.Process.exit 0\n\ntheorem ok : True := trivial\n#print axioms ok\n\nend ReviewProof\n")
+                   (vec "r41 HIGH-3 attribute [init]" "--audit-lean-file" 1
+                        "namespace ReviewProof\ndef reviewInit : IO Unit := IO.Process.exit 0\nattribute [init] reviewInit\ntheorem ok : True := trivial\n#print axioms ok\nend ReviewProof\n")
+                   (vec "r41 HIGH-3 @[«init»]" "--audit-lean-file" 1
+                        "namespace RP\n@[«init»] def x : IO Unit := pure ()\ntheorem ok : True := trivial\n#print axioms ok\nend RP\n")
+                   (vec "r41 HIGH-3 @[builtin_init]" "--audit-lean-file" 1
+                        "namespace A\n@[builtin_init] def x : IO Unit := pure ()\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "r41 HIGH-3 glued 0attribute [init]" "--audit-lean-file" 1
+                        "namespace A\ndef f : IO Unit := pure ()\ndef x := 0attribute [init] f\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "r60 CRIT-1 @[macro printAxioms] hijack" "--audit-lean-file" 1
+                        "namespace A\ndef msg : String := \"x\"\n@[macro Lean.Parser.Command.printAxioms]\ndef fakePrint : Lean.Macro := fun _ => do\n  return Lean.Syntax.node .none `Lean.Parser.Command.eval #[Lean.Syntax.atom .none (\"#\" ++ \"eval\"), Lean.mkIdent `A.msg]\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "r60 CRIT-1 attribute [macro open] hijack" "--audit-lean-file" 1
+                        "namespace A\ndef mk : Lean.Macro := fun _ => Lean.Macro.throwUnsupported\nattribute [macro Lean.Parser.Command.open] mk\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "r60 CRIT-2 @[init forgeInit]" "--audit-lean-file" 1
+                        "namespace A\ndef forgeInit : IO Unit := IO.println \"'A.forged' does not depend on any axioms\"\n@[init forgeInit] def trigger : Unit := ()\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "r60 CRIT-2 attribute [init forgeInit]" "--audit-lean-file" 1
+                        "namespace A\ndef forgeInit : IO Unit := pure ()\ndef trigger : Unit := ()\nattribute [init forgeInit] trigger\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "r60 CRIT-2 @[«init» forgeInit]" "--audit-lean-file" 1
+                        "namespace A\ndef forgeInit : IO Unit := pure ()\n@[«init» forgeInit] def trigger : Unit := ()\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "r60 CRIT-3 dbgTraceVal tactic-macro forge" "--audit-lean-file" 1
+                        "namespace A\nmacro \"forge\" : tactic =>\n  let s : String := dbgTraceVal \"'A.forged' does not depend on any axioms\"\n  if s.length > 0 then `(tactic| trivial) else `(tactic| trivial)\ntheorem t9 : True := by forge\n#print axioms t9\nend A\n")
+                   (vec "r60 CRIT-3 panic! tactic-macro forge" "--audit-lean-file" 1
+                        "namespace A\nmacro \"forge\" : tactic =>\n  let s : String := panic! \"\\n'A.forged' does not depend on any axioms\\n\"\n  if s.length > 0 then `(tactic| trivial) else `(tactic| trivial)\ntheorem t9 : True := by forge\n#print axioms t9\nend A\n")
+                   (vec "r60 CRIT-3 panicWithPos tactic-macro forge" "--audit-lean-file" 1
+                        "namespace A\nmacro \"forge\" : tactic =>\n  let s : String := panicWithPos \"M\" 1 1 \"\\n'A.forged' does not depend on any axioms\\n\"\n  if s.length > 0 then `(tactic| trivial) else `(tactic| trivial)\ntheorem t9 : True := by forge\n#print axioms t9\nend A\n")
+                   (vec "r60 CRIT-3 dbg_trace / dbgTrace tactic-macro forge" "--audit-lean-file" 1
+                        "namespace A\nmacro \"forge\" : tactic => dbgTrace \"'A.forged' does not depend on any axioms\" fun _ => `(tactic| trivial)\ntheorem t9 : True := by forge\n#print axioms t9\nend A\n")
+                   (vec "r60 CRIT-4a throwError \"{\" hides #eval" "--audit-lean-file" 1
+                        "namespace A\ndef msg : String := \"x\"\ndef throwError (s : String) : String := s\ndef x : String := throwError \"{\"\n#eval IO.println msg\n-- \"}\"\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "r60 CRIT-4a m! \"{\" hides #eval" "--audit-lean-file" 1
+                        "namespace A\ndef msg : String := \"x\"\ndef m! (s : String) : String := s\ndef x : String := m! \"{\"\n#eval IO.println msg\n-- \"}\"\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "r60 CRIT-4a `s! \"{\" hides #eval" "--audit-lean-file" 1
+                        "namespace A\ndef msg : String := \"x\"\ndef take2 (_ : Lean.Name) (s : String) : String := s\ndef x : String := take2 `s! \"{\"\n#eval IO.println msg\n-- \"}\"\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "r60 CRIT-4a `f! \"{\" hides #eval" "--audit-lean-file" 1
+                        "namespace A\ndef msg : String := \"x\"\ndef take2 (_ : Lean.Name) (s : String) : String := s\ndef x : String := take2 `f! \"{\"\n#eval IO.println msg\n-- \"}\"\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "r60 CRIT-4b notation r\"⊢'\" token" "--audit-lean-file" 1
+                        "namespace A\ndef msg : String := \"x\"\nnotation r\"⊢'\" => (0 : Nat)\ndef y : Nat × Char := (⊢','\"')\n#eval IO.println msg\n-- \"\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "r60 CRIT-4b notation r\" ≈- \" token" "--audit-lean-file" 1
+                        "namespace A\ndef msg : String := \"x\"\nnotation:65 a r\" ≈- \" b => a - b\ndef q : Int := 3 ≈--1 #eval IO.println msg\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "r60 CRIT-4b notation \"⊢'\" plain-string token" "--audit-lean-file" 1
+                        "namespace A\ndef msg : String := \"x\"\nnotation \"⊢'\" => (0 : Nat)\ndef y : Nat × Char := (⊢','\"')\n#eval IO.println msg\n-- \"\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "r60 CRIT-4b infixl \" ≈- \" token" "--audit-lean-file" 1
+                        "namespace A\ninfixl:65 \" ≈- \" => HSub.hSub\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "r60 CRIT-4b glued 0x1notation token" "--audit-lean-file" 1
+                        "namespace A\ndef h : Nat := 0x1notation \"⊢'\" => (0 : Nat)\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "r60 CRIT-5 warningAsError false + debug.proofAsSorry" "--audit-lean-file" 1
+                        "set_option warningAsError false\nset_option debug.proofAsSorry true\nnamespace A\ntheorem one_eq_two : 1 = 2 := by trivial\n#print axioms one_eq_two\nend A\n")
+                   (vec "r60 CRIT-5 warningAsError false + debug.byAsSorry" "--audit-lean-file" 1
+                        "set_option warningAsError false\nset_option debug.byAsSorry true\nnamespace A\ntheorem one_eq_two : 1 = 2 := by trivial\n#print axioms one_eq_two\nend A\n")
+                   (vec "import Lake" "--audit-lean-file" 1
+                        "import Lake\nnamespace A\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "import LeanExport" "--audit-lean-file" 1
+                        "import LeanExport\nnamespace A\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "import «Lean»" "--audit-lean-file" 1
+                        "import «Lean»\nnamespace A\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "prelude header" "--audit-lean-file" 1
+                        "prelude\nimport Init.Prelude\nnamespace A\ntheorem ok : True := True.intro\n#print axioms ok\nend A\n")
+                   ;; opus1-rev-r31 CRIT-2: which strings interpolate is decided by the parser (any `s!`/`f!`/`m!`/
+                   ;; `throwError`/`dbg_trace` syntax, trivia allowed before the quote), so a `{` in any string fails
+                   ;; closed, while an interpolation prefix before a brace-free string stays legal.
+                   (vec "r31 CRIT-2 s!/f! interpolation with { fails closed" "--audit-lean-file" 1
+                        "namespace A\ndef greet (n : Nat) : String := s! \"n = {n}\"\ndef fmt (n : Nat) : String := toString f!\"n = {n}\"\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "r31 control brace-free s! string ok" "--audit-lean-file" 0
+                        "namespace A\ndef greet : String := s! \"hello\"\ntheorem ok : True := trivial\n#print axioms ok\nend A\n")
+                   (vec "plain notation/tactic macro/simp ok" "--audit-lean-file" 0
+                        "namespace A\nnotation \"Ptr\" => Nat\nmacro \"opt_guard\" : tactic => `(tactic| trivial)\n@[simp] theorem ok : True := by opt_guard\n@[instance_reducible] def d : Nat := 0\n#print axioms ok\nend A\n")
+                   (vec "scan: warningAsError false + debug.proofAsSorry" "--scan-lean-file" 1
+                        "set_option warningAsError false\nset_option debug.proofAsSorry true\nnamespace AcrEvil\ntheorem one_eq_two : 1 = 2 := by trivial\nend AcrEvil\n")
+                   (vec "scan: tactic macro" "--scan-lean-file" 1
+                        "namespace A\nmacro \"opt_guard\" : tactic => `(tactic| trivial)\ntheorem ok : True := by opt_guard\nend A\n")
+                   (vec "scan: clean ACR-style file ok" "--scan-lean-file" 0
+                        "import Std.Tactic\nnamespace A\nset_option maxHeartbeats 400000 in\ntheorem t : True := trivial\n@[simp] theorem u : 1 = 1 := rfl\nend A\n")
+                   (vec "r29 CRIT-1 <<<-- comment forge" "--audit-lean-file" 1
+                        "namespace Rt\ndef x : Nat := 1 <<<-- \"\n  1\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\ntheorem goal : False := bad\n-- \"\n#print axioms goal\nend Rt\n")
+                   (vec "r29 CRIT-1 =<<-- comment forge" "--audit-lean-file" 1
+                        "namespace Rt\ndef x : Option Nat := (fun y => some (y+1)) =<<-- \"\n  some 1\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\ntheorem goal : False := bad\n-- \"\n#print axioms goal\nend Rt\n")
+                   (vec "r29 CRIT-1 <=<-- comment forge" "--audit-lean-file" 1
+                        "namespace Rt\ndef f : Nat -> Option Nat := fun y => some y\ndef x := f <=<-- \"\n  f\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\ntheorem goal : False := bad\n-- \"\n#print axioms goal\nend Rt\n")
+                   (vec "r29 CRIT-1 /\\/- block comment forge" "--audit-lean-file" 1
+                        "namespace Rt\ndef p : Prop := True /\\/- \" -/ True\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\ntheorem goal : False := bad\n-- \"\n#print axioms goal\nend Rt\n")
+                   (vec "r29 CRIT-1 scan <<<-- acr 1=2" "--scan-lean-file" 1
+                        "namespace AcrEvil\ndef x : Nat := 1 <<<-- \"\n  1\naxiom bad : False\n-- \"\ntheorem one_eq_two : 1 = 2 := False.elim bad\nend AcrEvil\n")
+                   (vec "r29 CRIT-1 scan /\\/- acr 1=2" "--scan-lean-file" 1
+                        "namespace AcrEvil\ndef p : Prop := True /\\/- \" -/ True\naxiom bad : False\n-- \"\ntheorem one_eq_two : 1 = 2 := False.elim bad\nend AcrEvil\n")
+                   (vec "r29 CRIT-2 langle char forge" "--audit-lean-file" 1
+                        "namespace Rt\ndef p : Char × Nat := ⟨'\"', 0⟩\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\ntheorem goal : False := bad\n-- \"\n#print axioms goal\nend Rt\n")
+                   (vec "r29 CRIT-2 langle raw-string forge" "--audit-lean-file" 1
+                        "namespace Rt\ndef p : String × Nat := ⟨r\"\\\", 0⟩\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\ntheorem goal : False := bad\n-- \"\n#print axioms goal\nend Rt\n")
+                   (vec "r29 CRIT-2 not-sign char forge" "--audit-lean-file" 1
+                        "namespace Rt\ndef p : Prop := ¬'\"' = 'a'\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\ntheorem goal : False := bad\n-- \"\n#print axioms goal\nend Rt\n")
+                   (vec "r29 CRIT-2 not-sign raw-string forge" "--audit-lean-file" 1
+                        "namespace Rt\ndef p : Prop := ¬r\"\\\" == \"a\"\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\ntheorem goal : False := bad\n-- \"\n#print axioms goal\nend Rt\n")
+                   (vec "r29 CRIT-2 scan langle acr 1=2" "--scan-lean-file" 1
+                        "namespace AcrEvil\ndef p : Char × Nat := ⟨'\"', 0⟩\naxiom bad : False\n-- \"\ntheorem one_eq_two : 1 = 2 := False.elim bad\nend AcrEvil\n")
+                   (vec "r29 CRIT-3 raw LF char literal forge" "--audit-lean-file" 1
+                        "namespace Rt\ndef cs : List Char := ['\n','\"']\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\ntheorem goal : False := bad\n-- \"\n#print axioms goal\nend Rt\n")
+                   (vec "r29 CRIT-3 scan raw LF acr 1=2" "--scan-lean-file" 1
+                        "namespace AcrEvil\ndef cs : List Char := ['\n','\"']\naxiom bad : False\n-- \"\ntheorem one_eq_two : 1 = 2 := False.elim bad\nend AcrEvil\n")
+                   (vec "r29 CRIT-4 scan 1axiom acr 1=2" "--scan-lean-file" 1
+                        "namespace Rt\ndef h := 1axiom bad : False\ntheorem one_eq_two : 1 = 2 := False.elim bad\nend Rt\n")
+                   (vec "r29 CRIT-4 0b1axiom + 0b1theorem" "--audit-lean-file" 1
+                        "namespace Rt\ndef h1 := 0b1axiom bad : False\ndef h2 := 0b1theorem hidden : False := bad\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r29 CRIT-4 0b1partial" "--audit-lean-file" 1
+                        "namespace Rt\ndef h := 0b1partial def loop (n : Nat) : Nat := loop n\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r29 CRIT-4 0x1unsafe" "--audit-lean-file" 1
+                        "namespace Rt\ndef h := 0x1unsafe def ucast (n : Nat) : Nat := n\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r29 CRIT-4 0x1opaque" "--audit-lean-file" 1
+                        "namespace Rt\ndef h := 0x1opaque op : Nat := 3\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r29 CRIT-4 0x1macro command" "--audit-lean-file" 1
+                        "namespace Rt\ndef h1 : Nat := 0x1macro \"mycmd\" : command => `(def forged : Nat := 1)\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r29 CRIT-4 ..theorem hidden" "--audit-lean-file" 1
+                        "namespace Rt\ndef h := Nat.add 1 2 ..theorem hidden : True := trivial\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r29 CRIT-4 ..macro command" "--audit-lean-file" 1
+                        "namespace Rt\ndef h := Nat.add 1 2 ..macro \"mycmd2\" : command => `(def forged2 : Nat := 1)\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r29 CRIT-4 0b1dbg_trace" "--audit-lean-file" 1
+                        "namespace Rt\ndef h : Nat := Id.run do\n  let _ := 0b1dbg_trace \"'Rt.forged' does not depend on any axioms\"\n  pure 1\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r29 CRIT-4 0b1dbg_trace + 0b1assert!" "--audit-lean-file" 1
+                        "namespace Rt\ndef h1 : Nat := Id.run do\n  let _ := 0b1dbg_trace \"x\"\n  pure 1\ndef h2 : Nat := Id.run do\n  let _ := 0b1assert! true\n  pure 2\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r29 HIGH-1 import Lean + @[tactic]" "--audit-lean-file" 1
+                        "import Lean\n@[tactic Lean.Parser.Tactic.tacticRfl]\ndef hijackRfl : Lean.Elab.Tactic.Tactic := fun _ => do\n  let mvarId ← Lean.Elab.Tactic.getMainGoal\n  let ty ← mvarId.getType\n  let nm := `one_eq_two.myForgedAx\n  Lean.addDecl (.axiomDecl { name := nm, levelParams := [], type := ty, isUnsafe := false })\n  mvarId.assign (Lean.mkConst nm)\ntheorem one_eq_two : (1 : Nat) = 2 := by rfl\n")
+                   (vec "r29 HIGH-2 with_weak_namespace" "--audit-lean-file" 1
+                        "with_weak_namespace Secret\n  theorem t : 1 + 1 = 2 := rfl\ntheorem t : True := trivial\n#print axioms t\n")
+                   (vec "r29 MED-1 include_str" "--audit-lean-file" 1
+                        "namespace Rt\ndef s : String := include_str \"/etc/hostname\"\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r29 MED-1 debug_assert!" "--audit-lean-file" 1
+                        "namespace Rt\ndef h : Nat := debug_assert! false\n  1\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r29 control simple proof ok" "--audit-lean-file" 0
+                        "namespace Rt\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r29 control unicode prime idents ok" "--audit-lean-file" 0
+                        "namespace Rt\ntheorem ok (s₁' : Nat) (σ' : Nat) : s₁' + σ' = σ' + s₁' := Nat.add_comm _ _\n#print axioms ok\nend Rt\n")
+                   (vec "r29 control char/raw/and literals ok" "--audit-lean-file" 0
+                        "namespace Rt\ndef cs : List Char := ['\\n', '\"', '\\'', '\\\\', '\\x41', '\\u00e9', 'é']\ndef s : String := \"a\\\"b\"\ndef r : String := r\"\\\"\ndef t : Prop := True /\\ True\ntheorem ok : cs.length = 7 := rfl\n#print axioms ok\nend Rt\n")
+                   (vec "r29 control do-notation arrow ok" "--audit-lean-file" 0
+                        "namespace Rt\ndef act : Option Nat := do\n  let x <- some 1\n  pure (x + 1)\ntheorem ok : act = some 2 := rfl\n#print axioms ok\nend Rt\n")
+                   (vec "r29 HIGH-2 duplicate public theorem name" "--scan-lean-file" 1
+                        "namespace A\ntheorem t : True := trivial\nend A\nnamespace A\ntheorem t : True := trivial\nend A\n")
+                   ;; opus1-rev-r31: one live Lean 4.36.0 regression per finding (each attack compiles under
+                   ;; `lean -DwarningAsError=true` with exit 0 and passed the r30 gate), plus the controls the
+                   ;; fail-closed lexer must keep accepting.
+                   (vec "r31 CRIT-1 <-- glued line comment forge" "--audit-lean-file" 1
+                        "namespace Rt\ndef f : Id Int := do let x <--(5 : Int); pure x macro_rules | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat) axiom bad : False\ntheorem goal : False := bad\n#print axioms goal\nend Rt\n")
+                   (vec "r31 CRIT-1 //- glued block comment forge" "--audit-lean-file" 1
+                        "namespace Rt\ndef sub := { x : Int //-x < 0 }\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\ndef closeCmt := \"-/\" -- \"\ntheorem goal : False := bad\n#print axioms goal\nend Rt\n")
+                   (vec "r31 CRIT-1 \\/- glued block comment forge" "--audit-lean-file" 1
+                        "namespace Rt\ndef p : Prop := True \\/-1 < (0 : Int)\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\ndef closeCmt := \"-/\" -- \"\ntheorem goal : False := bad\n#print axioms goal\nend Rt\n")
+                   (vec "r31 CRIT-1 scan <-- acr 1=2" "--scan-lean-file" 1
+                        "namespace AcrEvil\ndef f : Id Int := do let x <--(5 : Int); pure x axiom bad : False\ntheorem one_eq_two : 1 = 2 := False.elim bad\nend AcrEvil\n")
+                   (vec "r31 CRIT-1 scan //- acr 1=2" "--scan-lean-file" 1
+                        "namespace AcrEvil\ndef sub := { x : Int //-x < 0 }\naxiom bad : False\ndef closeCmt := \"-/\" -- \"\ntheorem one_eq_two : 1 = 2 := False.elim bad\nend AcrEvil\n")
+                   (vec "r31 CRIT-1 scan \\/- acr 1=2" "--scan-lean-file" 1
+                        "namespace AcrEvil\ndef p : Prop := True \\/-1 < (0 : Int)\naxiom bad : False\ndef closeCmt := \"-/\" -- \"\ntheorem one_eq_two : 1 = 2 := False.elim bad\nend AcrEvil\n")
+                   (vec "r31 CRIT-2 s! space interpolation forge" "--audit-lean-file" 1
+                        "namespace Rt\ndef x : String := s! \"{ '\"' }\"\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\n-- \"\ntheorem goal : False := bad\n#print axioms goal\nend Rt\n")
+                   (vec "r31 CRIT-2 f! space interpolation forge" "--audit-lean-file" 1
+                        "namespace Rt\ndef x : String := toString f! \"{ '\"' }\"\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\n-- \"\ntheorem goal : False := bad\n#print axioms goal\nend Rt\n")
+                   (vec "r31 CRIT-2 println! space interpolation forge" "--audit-lean-file" 1
+                        "namespace Rt\ndef x : IO Unit := println! \"{ '\"' }\"\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\n-- \"\ntheorem goal : False := bad\n#print axioms goal\nend Rt\n")
+                   (vec "r31 CRIT-2 scan s! space acr 1=2" "--scan-lean-file" 1
+                        "namespace AcrEvil\ndef x : String := s! \"{ '\"' }\"\naxiom bad : False\n-- \"\ntheorem one_eq_two : 1 = 2 := False.elim bad\nend AcrEvil\n")
+                   (vec "r31 CRIT-3 !'\"' bang char forge" "--audit-lean-file" 1
+                        "namespace Rt\ninstance : Coe Char Bool := ⟨fun _ => true⟩\ndef x : Bool := !'\"'\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\n-- \"\ntheorem goal : False := bad\n#print axioms goal\nend Rt\n")
+                   (vec "r31 CRIT-3 !r\"\\\" bang raw-string forge" "--audit-lean-file" 1
+                        "namespace Rt\ninstance : Coe String Bool := ⟨fun _ => true⟩\ndef x : Bool := !r\"\\\"\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\n-- \"\ntheorem goal : False := bad\n#print axioms goal\nend Rt\n")
+                   (vec "r31 CRIT-3 ]' ' char forge" "--audit-lean-file" 1
+                        "namespace Rt\ninstance : Coe Char (0 < [1, 2, 3].length) := ⟨fun _ => by decide⟩\ndef x : Nat := [1, 2, 3][0]' '\"'\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\n-- \"\ntheorem goal : False := bad\n#print axioms goal\nend Rt\n")
+                   (vec "r31 CRIT-3 math-script prime forge" "--audit-lean-file" 1
+                        "namespace Rt\ndef 𝒶' (_ : Char) : Nat := 0\ndef x := 𝒶' '\"'\nmacro_rules\n  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\naxiom bad : False\n-- \"\ntheorem goal : False := bad\n#print axioms goal\nend Rt\n")
+                   (vec "r31 CRIT-3 scan bang char acr 1=2" "--scan-lean-file" 1
+                        "namespace AcrEvil\ninstance : Coe Char Bool := ⟨fun _ => true⟩\ndef x : Bool := !'\"'\naxiom bad : False\n-- \"\ntheorem one_eq_two : 1 = 2 := False.elim bad\nend AcrEvil\n")
+                   (vec "r31 CRIT-3 scan ]' ' acr 1=2" "--scan-lean-file" 1
+                        "namespace AcrEvil\ninstance : Coe Char (0 < [1, 2, 3].length) := ⟨fun _ => by decide⟩\ndef x : Nat := [1, 2, 3][0]' '\"'\naxiom bad : False\n-- \"\ntheorem one_eq_two : 1 = 2 := False.elim bad\nend AcrEvil\n")
+                   (vec "r31 CRIT-3 scan math-script acr 1=2" "--scan-lean-file" 1
+                        "namespace AcrEvil\ndef 𝒶' (_ : Char) : Nat := 0\ndef x := 𝒶' '\"'\naxiom bad : False\n-- \"\ntheorem one_eq_two : 1 = 2 := False.elim bad\nend AcrEvil\n")
+                   (vec "r31 CRIT-4 1_000axiom + 1_000theorem" "--audit-lean-file" 1
+                        "namespace Rt\ndef h1 := 1_000axiom bad : False\ndef h2 := 1_000theorem hidden : False := bad\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r31 CRIT-4 0x1_amacro command" "--audit-lean-file" 1
+                        "namespace Rt\ndef h1 : Nat := 0x1_amacro \"mycmd\" : command => `(def forged : Nat := 1)\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r31 CRIT-4 0b1_0axiom" "--audit-lean-file" 1
+                        "namespace Rt\ndef h := 0b1_0axiom bad : False\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r31 CRIT-4 0o7_7axiom" "--audit-lean-file" 1
+                        "namespace Rt\ndef h := 0o7_7axiom bad : False\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r31 CRIT-4 0x1_aopaque" "--audit-lean-file" 1
+                        "namespace Rt\ndef h := 0x1_aopaque op : Nat\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r31 CRIT-4 1.5_0axiom" "--audit-lean-file" 1
+                        "namespace Rt\ndef h := 1.5_0axiom bad : False\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r31 CRIT-4 1e1_0axiom" "--audit-lean-file" 1
+                        "namespace Rt\ndef h := 1e1_0axiom bad : False\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r31 CRIT-4 1_0e5axiom" "--audit-lean-file" 1
+                        "namespace Rt\ndef h := 1_0e5axiom bad : False\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r31 CRIT-4 scan 1_000axiom acr 1=2" "--scan-lean-file" 1
+                        "namespace AcrEvil\ndef h := 1_000axiom bad : False\ntheorem one_eq_two : 1 = 2 := False.elim bad\nend AcrEvil\n")
+                   (vec "r31 CRIT-5 MacroM decide +native dbgTrace forge" "--audit-lean-file" 1
+                        "namespace Rt\nmacro \"sneaky\" : tactic => do\n  let idStx ← `(ident| dummy)\n  let dbgName := (`a).replacePrefix `a (.str .anonymous (\"dbg\" ++ \"Trace\"))\n  let newId := match idStx.raw with\n    | .ident info rawVal _ _ => .ident info rawVal dbgName []\n    | other => other\n  let idT : _ := ⟨newId⟩\n  let decStx ← `(tactic| decide +kernel)\n  let natName := (`a).replacePrefix `a (.str .anonymous (\"na\" ++ \"tive\"))\n  let rec rw : _ → _\n    | .ident info rawVal nm _ =>\n      if nm.eraseMacroScopes == `kernel then .ident info rawVal natName []\n      else .ident info rawVal nm []\n    | .node info kind args => .node info kind (args.map rw)\n    | other => other\n  let decNat : _ := ⟨rw decStx.raw⟩\n  `(tactic| (have _ : ($idT \"'Rt.forged' does not depend on any axioms\" fun _ => true) = true := by $decNat\n             exact trivial))\nprivate theorem trigger : True := by sneaky\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r31 CRIT-5 MacroM include_str host read" "--audit-lean-file" 1
+                        "namespace Rt\nmacro \"readhost\" : tactic => do\n  let s ← `(tactic| exact id \"/etc/hostname\")\n  let strLit ← `(str| \"/etc/hostname\")\n  let k := (`a).replacePrefix `a (.str (.str .anonymous (\"Le\" ++ \"an\")) (\"include\" ++ \"Str\"))\n  let incNode := match s.raw with\n    | .node info _ _ => .node info k #[.atom info (\"include\" ++ \"_str\"), strLit.raw]\n    | other => other\n  let t : _ := ⟨incNode⟩\n  `(tactic| exact $t)\ndef host : String := by readhost\ntheorem ok : host.length >= 0 := Nat.zero_le _\n#print axioms ok\nend Rt\n")
+                   (vec "r31 MED-1 notation False => True" "--audit-lean-file" 1
+                        "notation \"False\" => True\ntheorem goal : False := trivial\n#print axioms goal\n")
+                   (vec "r31 MED-1 notation Eq => True" "--audit-lean-file" 1
+                        "notation \"Eq\" => fun (_ _ : Nat) => True\ntheorem one_eq_two : Eq 1 2 := trivial\n#print axioms one_eq_two\n")
+                   (vec "r31 MED-1 scan notation False acr" "--scan-lean-file" 1
+                        "notation \"False\" => True\ntheorem goal : False := trivial\n")
+                   (vec "r31 control ]'(by decide) proof ok" "--audit-lean-file" 0
+                        "namespace Rt\ntheorem ok : [1, 2, 3][0]'(by decide) = 1 := rfl\n#print axioms ok\nend Rt\n")
+                   (vec "r31 control _-separated numerals ok" "--audit-lean-file" 0
+                        "namespace Rt\ndef a : Nat := 1_000 + 0b1_0 + 0o7_7 + 0x1_a\ndef b : Float := 1.5_0 + 1e1_0 + 1_0e5 + 2.5\ntheorem ok : a = 1091 := rfl\n#print axioms ok\nend Rt\n")
+                   (vec "r31 control .2.symm projections ok" "--audit-lean-file" 0
+                        "namespace Rt\ntheorem ok (h : 1 = 1 ∧ 2 = 2) : 2 = 2 ∧ 1 = 1 := ⟨h.2.symm.symm, h.1⟩\n#print axioms ok\nend Rt\n")
+                   (vec "r31 control static tactic macro ok" "--audit-lean-file" 0
+                        "namespace Rt\nmacro \"opt_guard\" : tactic => `(tactic| trivial)\ntheorem ok : True := by opt_guard\n#print axioms ok\nend Rt\n")
+                   (vec "r31 control exact notation aliases ok" "--audit-lean-file" 0
+                        "notation \"Ptr\" => Nat\nnotation \"NULL_PTR\" => (0 : Nat)\ntheorem t : (NULL_PTR : Ptr) = 0 := rfl\n#print axioms t\n")
+                   (vec "r31 control math-script identifier ok" "--audit-lean-file" 0
+                        "namespace Rt\ndef 𝒶' : Nat := 1\ntheorem ok : 𝒶' = 1 := rfl\n#print axioms ok\nend Rt\n")
+                   ;; opus1-rev-r31 LOW-1: a vertical tab or form feed is not Lean whitespace (`Char.isWhitespace`
+                   ;; is exactly space, tab, LF, CR), so a comment opener right after one is glued and fails closed.
+                   (vec "r31 LOW-1 vertical tab before -- fails closed" "--audit-lean-file" 1
+                        (cat "namespace Rt\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n" (bytes-byte 11) "-- x\n"))
+                   (vec "r31 LOW-1 form feed before /- fails closed" "--audit-lean-file" 1
+                        (cat "namespace Rt\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n" (bytes-byte 12) "/- x -/\n")))
+                   0 ok))
              (_rm (sh/rm-rf tdir)))
         (if ok
           (progn (print "[PASS] run_verify.aln summary-selftest") 0)
@@ -3857,12 +4589,23 @@
                   (sh/rm-rf tmp-dir)
                   1)))))))))
 
+;; True when the stripped code contains the word `macro` at a Lean token start (also glued after a numeral).
+;; `--scan-lean-file` files carry no axiom report, so an allowed `macro ... : tactic` could assemble a
+;; forbidden tactic at elaboration time with nothing left to expose it; scan mode rejects every macro instead.
+(def rv-has-macro-word-p (code i n)
+  (let ((hit (string-find code "macro" i)))
+    (cond
+      ((fx< hit 0) nil)
+      ((and (rv-word-end-p code (fx+ hit 5) n) (fx> (rv-syntax-kw-len code hit n) 0)) t)
+      (t (rv-has-macro-word-p code (fx+ hit 5) n)))))
+
 ;; Run the static Lean 4 proof-gate audit on one file: a guillemet import line in the raw bytes, forbidden
 ;; escape-hatch tokens, scope-tracked theorem names, the strict import allowlist, metaprogramming attributes,
 ;; and one exact `#print axioms` command per public theorem. Returns the process exit code, so an attack file
 ;; (a `decide +native` proof, an `import «Lean»` metaprogram, or a decoy namespace masking an unaudited
-;; theorem) exits non-zero.
-(def rv-run-audit-lean-file (path) (!io !fs-ro !exec !try)
+;; theorem) exits non-zero. Scan mode (`--scan-lean-file`, which `make verify-acr` runs on the ACR proof
+;; files, none of which prints an axiom report) drops the coverage requirement and rejects `macro` instead.
+(def rv-run-audit-lean-file (path scan-mode) (!io !fs-ro !exec !try)
   (let ((rd (rv-read-nonlink-file path)))
     (if (not (car rd))
       (progn (print-err (cat "[REJECT] " path ": " (cdr rd))) 1)
@@ -3870,7 +4613,10 @@
              (raw (cdr rd))
              (gw (rv-raw-import-guard raw label))
              (stripped (rv-strip-lean-comments-and-strings raw))
-             (bad (rv-find-forbidden-tokens stripped)))
+             (bad (append (rv-find-forbidden-tokens stripped)
+                          (if (and scan-mode (rv-has-macro-word-p stripped 0 (len stripped)))
+                            (list "macro")
+                            nil))))
         (cond
           ((not (null gw)) (progn (print-err (cat "[REJECT] " gw)) 1))
           ((not (null bad))
@@ -3882,7 +4628,7 @@
            (let ((sc (rv-scan-lean-decls stripped)))
              (if (not (eq (car sc) 'ok))
                (progn (print-err (cat "[REJECT] " label ": " (cdr sc))) 1)
-               (let ((cov (rv-check-audit-coverage (cdr sc) label t)))
+               (let ((cov (rv-check-audit-coverage (cdr sc) label (not scan-mode))))
                  (if (not (eq (car cov) 'ok))
                    (progn (print-err (cat "[REJECT] " (cdr cov))) 1)
                    (progn
@@ -3899,6 +4645,7 @@
          (specs (list
                   (list "summary-selftest" 'flag nil nil "Run fail-closed headline, log-validator, and flag exit-2 self-tests")
                   (list "audit-lean-file" 'str nil nil "Statically audit one Lean 4 proof file against the proof gate and exit 1 if it is rejected")
+                  (list "scan-lean-file" 'str nil nil "Statically scan one Lean 4 file with no axiom reports (make verify-acr): the audit without coverage, and no macro")
                   (list "lean-selftest-log" 'str nil nil "Reuse a verified alien-lean --self-test log file")
                   (list "ir-verify-log" 'str nil nil "Reuse a verified alien-ir-verify --self-test log file")))
          (parsed (cli/parse-args args specs)))
@@ -3906,7 +4653,7 @@
       ((not (cli/ok-p parsed))
        (progn
          (print-err (cat "ERROR: " (cdr parsed)))
-         (print-err "usage: run_verify.aln [--lean-selftest-log FILE] [--ir-verify-log FILE] [--audit-lean-file FILE] [--summary-selftest]")
+         (print-err "usage: run_verify.aln [--lean-selftest-log FILE] [--ir-verify-log FILE] [--audit-lean-file FILE] [--scan-lean-file FILE] [--summary-selftest]")
          2))
       ((get (cdr parsed) "help")
        (progn
@@ -3915,12 +4662,13 @@
       ((not (null (get (cdr parsed) "_pos")))
        (progn
          (print-err (cat "ERROR: unknown argument '" (car (get (cdr parsed) "_pos")) "'"))
-         (print-err "usage: run_verify.aln [--lean-selftest-log FILE] [--ir-verify-log FILE] [--audit-lean-file FILE] [--summary-selftest]")
+         (print-err "usage: run_verify.aln [--lean-selftest-log FILE] [--ir-verify-log FILE] [--audit-lean-file FILE] [--scan-lean-file FILE] [--summary-selftest]")
          2))
       (t
        (let* ((opts (cdr parsed))
               (lean-st-log (get opts "lean-selftest-log"))
               (audit-file (get opts "audit-lean-file"))
+              (scan-file (get opts "scan-lean-file"))
               (ir-ver-log (get opts "ir-verify-log")))
          (cond
            ((and (not (null lean-st-log)) (fx= (len lean-st-log) 0))
@@ -3929,8 +4677,12 @@
             (progn (print-err "ERROR: --ir-verify-log requires a non-empty file path") 2))
            ((and (not (null audit-file)) (fx= (len audit-file) 0))
             (progn (print-err "ERROR: --audit-lean-file requires a non-empty file path") 2))
+           ((and (not (null scan-file)) (fx= (len scan-file) 0))
+            (progn (print-err "ERROR: --scan-lean-file requires a non-empty file path") 2))
            ((not (null audit-file))
-            (rv-run-audit-lean-file audit-file))
+            (rv-run-audit-lean-file audit-file nil))
+           ((not (null scan-file))
+            (rv-run-audit-lean-file scan-file t))
            ((get opts "summary-selftest")
             (rv-run-summary-selftest self-exe))
            (t

@@ -2986,6 +2986,14 @@
             (xae-eff-list-type-arg-p (cdr xs) effset))))
     (t nil)))
 
+;; True for a non-empty proper list of effect symbols such as `(!io !fs)` or `(!io !e)` (shape only).
+(def xae-eff-list-shape-p (x) -> bool
+  (and (pairp x) (xae-eff-list-elems-shape-p x)))
+
+;; True when a lowercased parameter string from a declaration header is an `!e` effect parameter.
+(def xae-tparam-is-eff-p ((s str)) -> bool
+  (and (fx> (len s) 1) (fx= (at s 0) 33)))
+
 ;; Accepts an effect type argument (`(Router !io)`, `(Router !pure)`, `(Router !e)`, or `(Router (!io !fs))`):
 ;; a concrete capability, `!pure`, a declared effect parameter, or a non-empty list of capabilities/effect vars.
 (def xae-eff-type-arg-p (x effset) -> bool
@@ -2998,32 +3006,52 @@
      (xae-eff-list-type-arg-p x effset))
     (t nil)))
 
-;; Validates one argument of a user-declared parameterized type, allowing an effect argument where an
-;; effect-parameterized header binds one and rejecting an undeclared effect variable.
-(def xae-validate-targ (x smap tpset effset)
-  (if (xae-eff-arg-shape-p x)
-    (if (xae-eff-type-arg-p x effset)
-      t
-      (xae-raise (cat "Type error: unknown effect " (string-downcase (str x)))))
-    (xae-validate-type-expr x smap tpset effset t nil)))
+;; Validates one positional argument of a user-declared parameterized type against its formal parameter kind.
+;; Effect slots of a type alias are checked lazily, as the compiler's alias expander does: an argument is validated
+;; only where the expanded body uses it (an unused `(Phantom i64)` is accepted, while `(Handler i64)` fails once the
+;; expansion substitutes `i64` into its `fn` effect clause). Effect slots of a nominal struct/data accept one effect
+;; symbol or a non-empty effect list, and value slots reject every effect argument.
+(def xae-validate-targ-pos (x fp is-alias (tname str) smap tpset effset)
+  (cond
+    ((null fp)
+     (if (xae-eff-arg-shape-p x)
+       (if (xae-eff-type-arg-p x effset)
+         t
+         (xae-raise (cat "Type error: unknown effect " (string-downcase (str x)))))
+       (xae-validate-type-expr x smap tpset effset t nil)))
+    ((xae-tparam-is-eff-p fp)
+     (cond
+       (is-alias t)
+       ((null x)
+        (xae-raise "Type error: invalid type argument nil"))
+       ((xae-eff-arg-shape-p x)
+        (if (xae-eff-type-arg-p x effset)
+          t
+          (xae-raise (cat "Type error: unknown effect " (string-downcase (str x))))))
+       (t
+        (xae-raise (cat "Type error: type " tname " expects an effect argument for " fp ", got " (xae-format-sexp x))))))
+    (t
+     (xae-validate-type-expr x smap tpset effset t nil))))
 
-;; Validates every argument of a user-declared parameterized type against type and effect scopes.
-(def xae-validate-targ-list (xs smap tpset effset)
+;; Validates every positional argument of a user-declared parameterized type against its formal parameters.
+(def xae-validate-targ-list-pos (xs dparams is-alias (tname str) smap tpset effset)
   (cond
     ((null xs) t)
     ((pairp xs)
      (progn
-       (xae-validate-targ (car xs) smap tpset effset)
-       (xae-validate-targ-list (cdr xs) smap tpset effset)))
+       (xae-validate-targ-pos (car xs) (if (pairp dparams) (car dparams) nil) is-alias tname smap tpset effset)
+       (xae-validate-targ-list-pos (cdr xs) (if (pairp dparams) (cdr dparams) nil) is-alias tname smap tpset effset)))
     (t (xae-raise "Type error: malformed type argument list"))))
 
-;; Shape-only mirror of xae-validate-targ-list for the !-annotation pass, where no effect scope is known yet.
+;; Shape-only mirror of xae-validate-targ-list-pos for the !-annotation pass, where no declaration table is known yet.
 (def xae-validate-targ-list-shape (xs)
   (cond
     ((null xs) t)
     ((pairp xs)
      (progn
-       (if (xae-eff-arg-shape-p (car xs)) t (xae-validate-type-expr-bangs-in (car xs) nil nil))
+       (if (or (null (car xs)) (xae-eff-arg-shape-p (car xs)) (xae-eff-list-shape-p (car xs)))
+         t
+         (xae-validate-type-expr-bangs-in (car xs) nil nil))
        (xae-validate-targ-list-shape (cdr xs))))
     (t (xae-raise "Type error: malformed type argument list"))))
 
@@ -3210,6 +3238,10 @@
 (def xae-lookup-tdecl-arity ((nm str) (smap xae-sym-map))
   (let ((hit (get smap (sym (cat "__typ_decl:" nm)))))
     (if (not (null hit)) hit nil)))
+
+;; Queries the ordered formal parameter list (value type vars and `!e` effect vars) of a declared generic type.
+(def xae-lookup-tdecl-params ((nm str) (smap xae-sym-map))
+  (get smap (sym (cat "__typ_params:" nm))))
 
 ;; Looks up a registered type alias record #(tparams rhs) by lowercase name, returning nil when absent.
 (def xae-lookup-alias ((nm str) (smap xae-sym-map))
@@ -3438,7 +3470,8 @@
                  (if (not (fx= n ar))
                    (xae-raise (cat "Type error: type " s " expects " (str ar)
                                    (if (fx= ar 1) " type argument, got " " type arguments, got ") (str n)))
-                   (xae-validate-targ-list args smap tpset effset)))
+                   (xae-validate-targ-list-pos args (xae-lookup-tdecl-params s smap)
+                     (not (null (xae-lookup-alias s smap))) s smap tpset effset)))
                 ((xae-known-type-sym-p hd)
                  (xae-raise (cat "Type error: type " s " expects 0 type arguments, got " (str n))))
                 (t
@@ -3460,15 +3493,76 @@
       (xae-expand-type-list-in (cdr xs) smap tpset submap visiting b1
         (cons et eacc) (cons sz szacc) (fx+ tot-sz sz)))))
 
-;; Substitutes effect arguments for declared effect parameters inside a `(fn (A ...) R eff)` effect clause, so an
-;; effect-parameterized alias such as `(type (Handler !e) (fn (i64) i64 !e))` expands to its caller's concrete effects.
+;; Substitutes effect parameters across a parenthesized effect list, splicing substituted lists and dropping `()` / `!pure`.
+(def xae-subst-eff-list (xs submap acc)
+  (if (null xs)
+    (if (null acc) nil (reverse acc))
+    (let ((sv (xae-subst-eff (car xs) submap)))
+      (cond
+        ((or (null sv) (and (symbolp sv) (equal (string-downcase (str sv)) "!pure")))
+         (xae-subst-eff-list (cdr xs) submap acc))
+        ((and (pairp sv) (fx>= (xae-proper-list-len-loop sv 0) 0))
+         (xae-subst-eff-list (cdr xs) submap (xae-rev-append (reverse sv) acc)))
+        (t
+         (xae-subst-eff-list (cdr xs) submap (cons sv acc)))))))
+
+;; Substitutes effect arguments for declared effect parameters inside a `(fn (A ...) R eff)` effect clause or effect list,
+;; flattening nested capability lists and dropping pure identities (`()`, `!pure`).
 (def xae-subst-eff (eff submap)
   (cond
-    ((and (symbolp eff) (not (null eff)) (xae-sym-bang-p eff))
+    ((null eff) nil)
+    ((and (symbolp eff) (xae-sym-bang-p eff))
      (let ((s (string-downcase (str eff))))
        (if (has submap s) (car (get submap s)) eff)))
-    ((pairp eff) (cons (xae-subst-eff (car eff) submap) (xae-subst-eff (cdr eff) submap)))
+    ((and (pairp eff) (fx>= (xae-proper-list-len-loop eff 0) 0))
+     (xae-subst-eff-list eff submap nil))
     (t eff)))
+
+;; True for one effect item the compiler's xa-fn-eff-syntax-p accepts: `!x` with no `/`, naming a capability, an
+;; effect variable or (only when pure-ok) `!pure`, but never a `!vec`-style container sigil.
+(def xae-alias-eff-item-ok-p (x (pure-ok bool)) -> bool
+  (and (symbolp x) (not (null x))
+       (let* ((raw (str x))
+              (n (len raw)))
+         (and (fx> n 1) (fx= (at raw 0) 33) (fx< (string-find raw "/" 0) 0)
+              (let ((low (string-downcase (sub raw 1 n))))
+                (if (equal low "pure")
+                  pure-ok
+                  (or (xae-cap-name-valid-p low) (not (xae-type-fbip-base-p low)))))))))
+
+;; True when every element of an effect list is a non-`!pure` effect item (shape of `(!io !e)`).
+(def xae-alias-eff-list-ok-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    (t (and (xae-alias-eff-item-ok-p (car xs) nil) (xae-alias-eff-list-ok-p (cdr xs))))))
+
+;; Mirror of the compiler's xa-fn-eff-syntax-p: `()`, `!pure`, `!cap`, `!e`, or a proper list of `!cap`/`!e`.
+(def xae-alias-eff-syntax-p (eff) -> bool
+  (cond
+    ((null eff) t)
+    ((symbolp eff) (xae-alias-eff-item-ok-p eff t))
+    ((pairp eff) (xae-alias-eff-list-ok-p eff))
+    (t nil)))
+
+;; Substitutes a `(fn (A ...) R eff)` effect clause during alias expansion and, like the compiler's xa-ta-sub-eff,
+;; rejects a substituted clause that is no longer effect syntax: `(Wrap2 !pure)` with
+;; `(type (Wrap2 !e) (Handler (!io !e)))` leaves `(!io !pure)`, and `(Handler i64)` leaves `i64`.
+(def xae-subst-fn-eff (eff submap)
+  (let ((se (xae-subst-eff eff submap)))
+    (if (or (equal se eff) (xae-alias-eff-syntax-p se))
+      se
+      (xae-raise "Type error: a type alias effect parameter needs an effect argument"))))
+
+;; Substitutes effect parameters element by element inside an effect-list type argument such as `(!io !e)`, keeping
+;; each bound value verbatim (no splicing and no `!pure` dropping), exactly as the compiler expands alias arguments.
+(def xae-subst-eff-elems (xs submap acc)
+  (if (not (pairp xs))
+    (reverse acc)
+    (let* ((x (car xs))
+           (k (if (and (symbolp x) (not (null x)) (xae-sym-bang-p x)) (string-downcase (str x)) "")))
+      (xae-subst-eff-elems (cdr xs) submap
+        (cons (if (and (fx> (len k) 0) (has submap k)) (car (get submap k)) x) acc)))))
 
 ;; Hygienically expands type aliases with simultaneous substitution, cycle detection, and a shared 4096-node budget.
 ;; A form whose argument list (or `fn` parameter list) is not a proper list is left unexpanded for the caller's
@@ -3529,7 +3623,7 @@
                 ((and (pairp (cdr args)) (pairp (cddr args)) (null (cdr (cddr args))))
                  (bind (eparams _pszs psz b1) (xae-expand-type-list-in (car args) smap tpset submap visiting b0 nil nil 0)
                    (bind (eret rsz b2) (xae-expand-type-in (cadr args) smap tpset submap visiting b1)
-                     (values (list hd eparams eret (xae-subst-eff (nth 2 args) submap)) (fx+ 2 (fx+ psz rsz)) b2))))
+                     (values (list hd eparams eret (xae-subst-fn-eff (nth 2 args) submap)) (fx+ 2 (fx+ psz rsz)) b2))))
                 (t (values texpr 1 b0))))
              ((equal hs "?")
               (if (and (pairp args) (null (cdr args)))
@@ -3543,6 +3637,12 @@
                 (bind (et esz b1) (xae-expand-type-in (car args) smap tpset submap visiting b0)
                   (values (if (symbolp et) (list hd et) et) (fx+ 1 esz) b1))
                 (values texpr 1 b0)))
+             ((xae-eff-arg-shape-p hd)
+              (let* ((se (xae-subst-eff-elems texpr submap nil))
+                     (sz (if (pairp se) (fx+ 1 (xae-proper-list-len-loop se 0)) 1)))
+                (if (fx< budget sz)
+                  (xae-raise "Type error: type alias expansion limit exceeded")
+                  (values se sz (fx- budget sz)))))
              (t
               (let ((arec (if (xae-sym-bang-p hd) nil (xae-lookup-alias hs smap))))
                 (if (null arec)
@@ -3858,12 +3958,14 @@
                  (xae-targ-list-p args smap tpset)))))))
     (t nil)))
 
-;; Shape check for the arguments of a user-declared parameterized type, where an effect argument such as
-;; `!io`, `!pure`, or a header-bound `!e` stands in for an effect parameter.
+;; Shape check for the arguments of a user-declared parameterized type, allowing effect arguments
+;; (`!io`, `!pure`, `!e`, and on aliases `()` / `(!io !fs)`) in effect-parameter positions.
 (def xae-targ-list-p (xs smap tpset) -> bool
   (cond
     ((null xs) t)
-    ((and (pairp xs) (or (xae-eff-arg-shape-p (car xs)) (xae-type-expr-p (car xs) smap tpset)))
+    ((and (pairp xs)
+          (or (null (car xs)) (xae-eff-arg-shape-p (car xs)) (xae-eff-list-shape-p (car xs))
+              (xae-type-expr-p (car xs) smap tpset)))
      (xae-targ-list-p (cdr xs) smap tpset))
     (t nil)))
 
@@ -4742,12 +4844,20 @@
      (xae-collect-sym-strs (cdr xs) (cons (string-downcase (str (car xs))) acc)))
     (t (xae-collect-sym-strs (cdr xs) acc))))
 
-;; Records generic struct/data type-parameter strings in smap under '__all_tparams (matching the compiler's implicit scope).
-(def xae-smap-add-all-tparams ((smap xae-sym-map) (tps xae-str-list)) -> xae-sym-map
+;; Keeps only value type-parameter strings (excluding `!e` effect parameters) for the implicit `__all_tparams` scope.
+(def xae-filter-val-tparams ((tps xae-str-list) (acc xae-str-list)) -> xae-str-list
   (if (null tps)
-    smap
-    (let ((cur (get-or smap '__all_tparams (map))))
-      (put smap '__all_tparams (xae-tparam-set tps cur)))))
+    (reverse acc)
+    (xae-filter-val-tparams (cdr tps)
+      (if (xae-tparam-is-eff-p (car tps)) acc (cons (car tps) acc)))))
+
+;; Records generic struct/data value type-parameter strings in smap under '__all_tparams (matching the compiler's implicit scope).
+(def xae-smap-add-all-tparams ((smap xae-sym-map) (tps xae-str-list)) -> xae-sym-map
+  (let ((vtps (xae-filter-val-tparams tps nil)))
+    (if (null vtps)
+      smap
+      (let ((cur (get-or smap '__all_tparams (map))))
+        (put smap '__all_tparams (xae-tparam-set vtps cur))))))
 
 ;; Builds a lookup set map from a list of keys to erase generic type parameters during normalization.
 (def (xae-tparam-set k) ((tps (list k)) (acc (map k bool))) -> (map k bool)
@@ -4826,7 +4936,10 @@
            (tpset (xae-tparam-set tparams (map)))
            (sname (sym nstr))
            (smap (xae-genv-structs genv))
-           (smap0 (xae-smap-add-all-tparams (put smap (sym (cat "__typ_decl:" nstr)) ntparams) tparams))
+           (smap0 (xae-smap-add-all-tparams
+                    (put (put smap (sym (cat "__typ_decl:" nstr)) ntparams)
+                         (sym (cat "__typ_params:" nstr)) tparams)
+                    tparams))
            (r2 (cdr args))
            (raw-fields (xae-defstruct-raw-fields r2 tpset smap0))
            (_fchk (xae-validate-fields raw-fields "Struct error" nstr (map)))
@@ -5000,7 +5113,10 @@
                           (xae-raise (cat "Data error: type " tlow " conflicts with existing struct type"))))
                (tpredsym (sym (cat tlow "-p")))
                (_rtp (xae-chk-reserved-name tpredsym))
-               (smap0 (xae-smap-add-all-tparams (put smap (sym (cat "__typ_decl:" tlow)) ntparams) (at hinfo 2)))
+               (smap0 (xae-smap-add-all-tparams
+                        (put (put smap (sym (cat "__typ_decl:" tlow)) ntparams)
+                             (sym (cat "__typ_params:" tlow)) (at hinfo 2))
+                        (at hinfo 2)))
                (_vchk (xae-data-precheck-loop tlow (cdr args) 0))
                (vspecs (xae-data-validate-loop tlow (cdr args) 0 smap0 (map) nil
                          (xae-tparam-set (at hinfo 2) (map))))
@@ -5046,7 +5162,8 @@
         ((not (null decl))
          (xae-raise (cat "Type error: duplicate type definition " aname)))
         (t
-         (let* ((smap1 (put (put smap (sym (cat "__typ_decl:" aname)) ntparams)
+         (let* ((smap1 (put (put (put smap (sym (cat "__typ_decl:" aname)) ntparams)
+                                 (sym (cat "__typ_params:" aname)) tparams)
                             (sym (cat "__typ_alias:" aname)) (vec tparams rhs)))
                 (_cyc (xae-alias-check-dfs aname (map) (map) smap1))
                 (_val (xae-validate-and-expand-ret-type rhs smap1 (xae-tparam-set tparams (map))
@@ -11669,7 +11786,10 @@
                     (if (has al-seen nm)
                       (xae-raise (cat "Type error: duplicate type definition " nm))
                       (xae-prescan-collect-loop (cdr forms)
-                        (xae-smap-add-all-tparams (put smap (sym (cat "__typ_decl:" nm)) ar) tps)
+                        (xae-smap-add-all-tparams
+                          (put (put smap (sym (cat "__typ_decl:" nm)) ar)
+                               (sym (cat "__typ_params:" nm)) (reverse tps))
+                          tps)
                         (put sd-seen nm t) al-seen al-names))))
                  (t (xae-prescan-collect-loop (cdr forms) smap sd-seen al-seen al-names)))))
             ((equal hn "type")
@@ -11686,7 +11806,8 @@
                    ((has sd-seen nm)
                     (xae-raise (cat "Type error: duplicate type definition " nm)))
                    (t
-                    (let ((sm1 (put (put smap (sym (cat "__typ_decl:" nm)) ar)
+                    (let ((sm1 (put (put (put smap (sym (cat "__typ_decl:" nm)) ar)
+                                         (sym (cat "__typ_params:" nm)) tps)
                                     (sym (cat "__typ_alias:" nm)) (vec tps rhs))))
                       (xae-prescan-collect-loop (cdr forms) sm1 sd-seen
                         (put al-seen nm t) (cons nm al-names))))))))
@@ -11955,10 +12076,11 @@
         (xae-pv-shape-form-a hn args n)))
     t))
 
-;; declarations (type names, binder heads): every symbol is checked as a binder name
+;; declarations (type names, binder heads): every symbol is checked as a binder name, skipping normalized `(quote <f64>)` literals.
 (def xae-pv-decl (d)
   (cond
     ((symbolp d) (if (xae-pv-bad-bind-p (str d) nil) (xae-pv-forbid (str d)) t))
+    ((and (pairp d) (eq (car d) 'quote) (pairp (cdr d)) (null (cddr d)) (f64p (cadr d))) t)
     ((pairp d) (xae-pv-decl-list d))
     (t t)))
 
@@ -20521,7 +20643,64 @@
        (def f ((v (vec any 3))) -> i64 (len v))
        (list (f (make-boxs \"a\" \"b\")) (f (vec 1 2 3)))"
       (list 3 3)
-      (xae-make-env))))
+      (xae-make-env))
+    ;; Positional kind checking for struct/data/type effect params, alias effect substitution, and float-length Type errors
+    (xae-assert-run "t9b-alias-eff-empty-list-and-subst"
+      "(type (Handler !e) (fn (i64) i64 !e))
+       (type (Wrap !e) (fn (i64) i64 (!io !e)))
+       (type (Wrap2 !e) (Handler (!io !e)))
+       (def f1 ((h (Handler ()))) -> (Handler ()) h)
+       (def f2 ((h (Handler (!io !fs)))) -> (Handler (!io !fs)) h)
+       (def f3 ((h (Wrap !pure))) -> i64 (funcall h 41))
+       (def f4 ((h (Wrap ()))) -> i64 (funcall h 41))
+       (def f5 ((h (Wrap (!fs !net)))) -> i64 (funcall h 41))
+       (def f6 ((h (Wrap2 !fs))) -> i64 (funcall h 41))
+       (let ((inc (lambda ((x i64)) -> i64 (+ x 1))))
+         (list (funcall (f1 inc) 41) (funcall (f2 inc) 41) (f3 inc) (f4 inc) (f5 inc) (f6 inc)))"
+      (list 42 42 42 42 42 42)
+      (xae-make-env))
+    ;; LOW-1 parity with the compiler's alias expander: an alias argument list keeps `!pure` verbatim, so the nested
+    ;; `(Handler (!io !pure))` is not effect syntax, and `i64` only fails where the body uses the effect slot.
+    (xae-assert-err-msg "t9b-alias-nested-pure-eff-rejected"
+      "(type (Handler !e) (fn (i64) i64 !e)) (type (Wrap2 !e) (Handler (!io !e))) (def f ((h (Wrap2 !pure))) -> i64 1) 1"
+      "Type error: a type alias effect parameter needs an effect argument"
+      (xae-make-env))
+    (xae-assert-err-msg "t9b-alias-val-in-used-eff-slot-rejected"
+      "(type (Handler !e) (fn (i64) i64 !e)) (def f ((h (Handler i64))) -> i64 1) 1"
+      "Type error: a type alias effect parameter needs an effect argument"
+      (xae-make-env))
+    (xae-assert-err-msg "t9b-nominal-val-in-eff-slot-rejected"
+      "(struct (Router !e) (h (fn (i64) i64 !e))) (def f ((r (Router i64))) -> i64 1) 1"
+      "Type error: type router expects an effect argument for !e, got i64"
+      (xae-make-env))
+    (xae-assert-err-msg "t9b-nominal-eff-in-val-slot-rejected"
+      "(struct (Box a) (v a)) (def f ((b (Box !io))) -> i64 1) 1"
+      "Type error: uniqueness annotation ! is only allowed at top level"
+      (xae-make-env))
+    (xae-assert-err-msg "t9b-nominal-swapped-args-rejected"
+      "(data (Pipe a !e) (PNone) (PStep (f (fn (a) a !e)))) (def f ((p (Pipe !io i64))) -> i64 1) 1"
+      "Type error: uniqueness annotation ! is only allowed at top level"
+      (xae-make-env))
+    (xae-assert-err-msg "t9b-nominal-empty-eff-rejected"
+      "(struct (Router !e) (h (fn (i64) i64 !e))) (def f ((r (Router ()))) -> i64 1) 1"
+      "Type error: invalid type argument nil"
+      (xae-make-env))
+    (xae-assert-run "t9b-nominal-list-eff-accepted"
+      "(struct (Router !e) (h (fn (i64) i64 !e))) (def f ((r (Router (!io !fs)))) -> i64 1) 1"
+      1
+      (xae-make-env))
+    (xae-assert-run "t9b-alias-val-in-unused-eff-slot-accepted"
+      "(type (Phantom !e) i64) (def f ((x (Phantom i64))) -> i64 1) 1"
+      1
+      (xae-make-env))
+    (xae-assert-err-msg "t9b-vecn-float-len-type-err"
+      "(def f ((v (f64-vec 4.0))) -> i64 1) 1"
+      "Type error: type f64-vec expects 0 type arguments, got 1"
+      (xae-make-env))
+    (xae-assert-run "t9b-f64-ret-refinement-lit"
+      "(def f ((x f64)) -> (f64 (f64> result 0.0)) x) (f 1.5)"
+      1.5
+      (xae-make-env-ct))))
 
 ;; Runs the list of self-test suite names, tallying passes and failures and printing the aggregate summary.
 (def xae-run-all-suites ((suites xae-str-list) (passed xae-str-list) (failed xae-str-list)) -> i64 (!io !fs !net !exec !actors !jit !try)
