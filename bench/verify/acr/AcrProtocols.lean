@@ -506,35 +506,44 @@ abbrev Worker := Bool
 
 def peer (w : Worker) : Worker := !w
 
+/-- `w+176` sleep mode: 0 = active (`none`), 1 = futex (`futex_wait` on `w+32`), 2 = epoll (`epoll_pwait` + eventfd). -/
+inductive SleepMode where
+  | none
+  | futex
+  | epoll
+  deriving DecidableEq
+
 inductive Phase where
   /-- Running actors or scanning queues. -/
   | active
-  /-- Read `w+32` into `wseq_s` and won `cas(w+176, 0, 1)`; rechecking queues. -/
+  /-- Read `w+32` into `wseq_s` and won `cas(w+176, 0, mode)` (`mode ∈ {futex, epoll}`); rechecking queues. -/
   | published
   /-- Recheck found no local work and `rt_acr_try_steal` found nothing. -/
   | checked
-  /-- Blocked in `futex_wait(w+32, wseq_s)` with no delivered wake. -/
+  /-- Blocked in `futex_wait(w+32, wseq_s)` or `epoll_pwait(sh.epfd)` with no delivered wake. -/
   | sleeping
   deriving DecidableEq
 
 structure Local where
   phase : Phase := .active
-  /-- `w+176` sleeping flag. -/
-  flag : Bool := false
-  /-- `w+32` wake sequence. -/
+  /-- `w+176` sleeping mode (`none` = 0, `futex` = 1, `epoll` = 2). -/
+  mode : SleepMode := .none
+  /-- `w+32` wake sequence (incremented on both `1 -> 0` and `2 -> 0` claims). -/
   seq : Nat := 0
-  /-- `wseq_s`, the sequence value passed to `futex_wait`. -/
+  /-- `wseq_s`, the sequence value captured before `cas(w+176, 0, mode)`. -/
   saved : Nat := 0
-  /-- Ghost: successful `rt_acr_claim_worker_wake` calls in the current sleep epoch. -/
+  /-- Ghost: successful `rt_acr_claim_worker_wake_ex` calls in the current sleep epoch. -/
   claims : Nat := 0
   /-- Runnable entries in this worker's run queue (`w+8` list plus `w+80`). -/
   queued : Nat := 0
   /-- A `rt_acr_wake_sleeping_peer(w)` call is owed by some enqueuer onto this worker. -/
   notifyPeer : Bool := false
+  /-- Level-triggered eventfd wake pending (`write(evfd, 1)` by `rt_acr_signal_worker(w, 2)`). -/
+  evfdPending : Bool := false
 
 structure State where
   workers : Worker → Local
-  /-- `acr_steal_enabled`; fixed after startup (`runtime.aln:1236`). -/
+  /-- `acr_steal_enabled`; fixed after startup (`runtime.aln`). -/
   steal : Bool
 
 def upd (f : Worker → Local) (w : Worker) (l : Local) : Worker → Local :=
@@ -543,13 +552,19 @@ def upd (f : Worker → Local) (w : Worker) (l : Local) : Worker → Local :=
 def update (s : State) (w : Worker) (l : Local) : State :=
   { s with workers := upd s.workers w l }
 
-/-- `rt_acr_claim_worker_wake` (`runtime.aln:504-512`) followed by its `futex_wake`:
-    `cas(w+176, 1, 0)` then `xadd(w+32, 1)`. -/
+/-- `rt_acr_claim_worker_wake_ex` followed by `rt_acr_signal_worker(w, kind)`:
+    `cas(w+176, 1, 0)` + `xadd(w+32, 1)` + `futex_wake`, or
+    `cas(w+176, 2, 0)` + `xadd(w+32, 1)` + `write(evfd, 1)` (wakes `epoll_pwait` immediately). -/
 def claim (l : Local) : Local :=
-  if l.flag then
-    { l with flag := false, seq := l.seq + 1, claims := l.claims + 1,
+  match l.mode with
+  | .none => l
+  | .futex =>
+    { l with mode := .none, seq := l.seq + 1, claims := l.claims + 1,
              phase := if l.phase = .sleeping then .active else l.phase }
-  else l
+  | .epoll =>
+    { l with mode := .none, seq := l.seq + 1, claims := l.claims + 1,
+             evfdPending := if l.phase = .sleeping then false else true,
+             phase := if l.phase = .sleeping then .active else l.phase }
 
 /-- One run-queue push; `notifyPeer` coalesces owed `rt_acr_wake_sleeping_peer` calls. -/
 def push (steal : Bool) (l : Local) : Local :=
@@ -561,11 +576,12 @@ def canSeeWork (s : State) (w : Worker) : Prop :=
   0 < (s.workers w).queued ∨ (s.steal = true ∧ 0 < (s.workers (peer w)).queued)
 
 inductive Step : State → State → Prop where
-  /-- `runtime.aln:963-965`: read `wseq_s`, then `cas(w+176, 0, 1)` (a full barrier). -/
-  | publishIdle (s : State) (w : Worker) (active : (s.workers w).phase = .active) :
+  /-- Read `wseq_s`, then `cas(w+176, 0, mode)` (`mode ∈ {futex, epoll}`, full SeqCst barrier). -/
+  | publishIdle (s : State) (w : Worker) (m : SleepMode) (active : (s.workers w).phase = .active)
+      (valid : m ≠ .none) :
       Step s (let l := s.workers w
-        update s w { l with phase := .published, flag := true, saved := l.seq, claims := 0 })
-  /-- Any thread pushes onto `w`'s queue under `w.lock` and claims `w`'s own wake. A peer
+        update s w { l with phase := .published, mode := m, saved := l.seq, claims := 0 })
+  /-- Any thread pushes onto `w`'s queue under `w.lock` and claims `w`'s own wake (futex or epoll). A peer
       wake is owed when the queue now holds at least two entries (`head != tail`). -/
   | enqueue (s : State) (w : Worker) :
       Step s (update s w (claim (push s.steal (s.workers w))))
@@ -583,22 +599,41 @@ inductive Step : State → State → Prop where
       Step s (update s w { s.workers w with phase := .checked })
   | recheckFoundWork (s : State) (w : Worker) (pub : (s.workers w).phase = .published)
       (work : canSeeWork s w) :
-      Step s (update s w { s.workers w with phase := .active, flag := false })
+      Step s (update s w { s.workers w with phase := .active, mode := .none })
+  /-- Futex mode (`w+176 == 1`): enters kernel `futex_wait(w+32, wseq_s)` when sequence matches. -/
   | futexSleep (s : State) (w : Worker) (checked : (s.workers w).phase = .checked)
-      (same : (s.workers w).seq = (s.workers w).saved) :
+      (isFutex : (s.workers w).mode = .futex) (same : (s.workers w).seq = (s.workers w).saved) :
       Step s (update s w { s.workers w with phase := .sleeping })
+  /-- Futex mode: `futex_wait` returns `EAGAIN` immediately because a producer bumped `w+32`. -/
   | futexEagain (s : State) (w : Worker) (checked : (s.workers w).phase = .checked)
       (changed : (s.workers w).seq ≠ (s.workers w).saved) :
-      Step s (update s w { s.workers w with phase := .active, flag := false })
+      Step s (update s w { s.workers w with phase := .active, mode := .none })
   /-- Timed or spurious futex return; `w+176` is cleared either way. -/
-  | futexReturn (s : State) (w : Worker) (sleeping : (s.workers w).phase = .sleeping) :
-      Step s (update s w { s.workers w with phase := .active, flag := false })
+  | futexReturn (s : State) (w : Worker) (sleeping : (s.workers w).phase = .sleeping)
+      (isFutex : (s.workers w).mode = .futex) :
+      Step s (update s w { s.workers w with phase := .active, mode := .none })
+  /-- Epoll mode (`w+176 == 2`): pre-`epoll_pwait` recheck sees `w+176 == 2` and no pending eventfd kick. -/
+  | epollSleep (s : State) (w : Worker) (checked : (s.workers w).phase = .checked)
+      (isEpoll : (s.workers w).mode = .epoll) (noKick : (s.workers w).evfdPending = false) :
+      Step s (update s w { s.workers w with phase := .sleeping })
+  /-- Epoll mode: pre-`epoll_pwait` recheck sees `w+176 != 2` (claimed by producer); skips sleep. -/
+  | epollSkip (s : State) (w : Worker) (checked : (s.workers w).phase = .checked)
+      (cleared : (s.workers w).mode = .none) :
+      Step s (update s w { s.workers w with phase := .active, mode := .none })
+  /-- Epoll mode: level-triggered `evfd` already pending -> `epoll_pwait` returns immediately and drains. -/
+  | epollEvfdImmediate (s : State) (w : Worker) (checked : (s.workers w).phase = .checked)
+      (pending : (s.workers w).evfdPending = true) :
+      Step s (update s w { s.workers w with phase := .active, mode := .none, evfdPending := false })
+  /-- Timed, I/O-ready, or spurious `epoll_pwait` return; `w+176` is cleared either way. -/
+  | epollReturn (s : State) (w : Worker) (sleeping : (s.workers w).phase = .sleeping)
+      (isEpoll : (s.workers w).mode = .epoll) :
+      Step s (update s w { s.workers w with phase := .active, mode := .none })
 
 def LocalInv (steal : Bool) (l remote : Local) : Prop :=
   l.claims ≤ 1 ∧ l.saved ≤ l.seq ∧
-  (l.flag = true → l.claims = 0) ∧
-  (l.phase = .published ∨ l.phase = .checked → (l.flag = true ↔ l.seq = l.saved)) ∧
-  (l.phase = .sleeping → l.seq = l.saved ∧ l.flag = true) ∧
+  (l.mode ≠ .none → l.claims = 0) ∧
+  (l.phase = .published ∨ l.phase = .checked → (l.mode ≠ .none ↔ l.seq = l.saved)) ∧
+  (l.phase = .sleeping → l.seq = l.saved ∧ l.mode ≠ .none) ∧
   ((l.phase = .sleeping ∨ l.phase = .checked) → l.seq = l.saved →
     l.queued = 0 ∧ (steal = true → 2 ≤ remote.queued → remote.notifyPeer = true))
 
@@ -608,7 +643,7 @@ inductive Reachable (steal : Bool) : State → Prop where
   | init : Reachable steal ⟨fun _ => {}, steal⟩
   | next {s t} : Reachable steal s → Step s t → Reachable steal t
 
-set_option maxHeartbeats 1000000 in
+set_option maxHeartbeats 1500000 in
 private theorem step_inv {s t} (hi : Inv s) (st : Step s t) : Inv t := by
   rcases s with ⟨f, steal⟩
   have h0 := hi false
@@ -621,14 +656,15 @@ private theorem step_inv {s t} (hi : Inv s) (st : Step s t) : Inv t := by
   all_goals cases steal <;> simp at * <;> grind
 
 /-- Sequence, claim, and owed-peer-wake obligations survive any number of empty and
-    non-empty queue cycles on both workers. -/
+    non-empty queue cycles across both futex (`w+176 = 1`) and epoll (`w+176 = 2`) sleep modes. -/
 theorem reachable_inv {steal s} (hs : Reachable steal s) : Inv s := by
   induction hs with
   | init => intro w; simp [LocalInv]
   | next _ st ih => exact step_inv ih st
 
 /-- Dekker no-lost-wake: queued local work never coexists with its owner blocked in
-    `futex_wait`, whichever thread enqueued it and however many sleep epochs preceded it. -/
+    either `futex_wait` or `epoll_pwait`, whichever thread enqueued it and however many
+    sleep epochs preceded it. -/
 theorem local_work_not_asleep {steal s} (hs : Reachable steal s) (w : Worker)
     (work : 0 < (s.workers w).queued) : (s.workers w).phase ≠ .sleeping := by
   have ⟨_, _, _, _, slp, obligation⟩ := reachable_inv hs w
@@ -636,13 +672,14 @@ theorem local_work_not_asleep {steal s} (hs : Reachable steal s) (w : Worker)
   have := (obligation (Or.inl asleep) (slp asleep).1).1
   omega
 
-/-- At most one producer wins `rt_acr_claim_worker_wake` per published sleep epoch. -/
+/-- At most one producer wins `rt_acr_claim_worker_wake_ex` per published sleep epoch. -/
 theorem single_claim_per_sleep_epoch {steal s} (hs : Reachable steal s) (w : Worker) :
     (s.workers w).claims ≤ 1 :=
   (reachable_inv hs w).1
 
-/-- With stealing enabled, a sleeping peer and stealable remote work (two or more entries)
-    imply an owed `rt_acr_wake_sleeping_peer` call whose claim moves the peer to active. -/
+/-- With stealing enabled, a sleeping peer (in either futex or epoll mode) and stealable remote
+    work (two or more entries) imply an owed `rt_acr_wake_sleeping_peer` call whose claim moves
+    the peer to active. -/
 theorem remote_work_can_wake {steal s} (hs : Reachable steal s) (w : Worker)
     (enabled : s.steal = true) (work : 2 ≤ (s.workers w).queued)
     (asleep : (s.workers (peer w)).phase = .sleeping) :
@@ -651,24 +688,46 @@ theorem remote_work_can_wake {steal s} (hs : Reachable steal s) (w : Worker)
   have ⟨_, _, _, _, slp, obligation⟩ := reachable_inv hs (peer w)
   have pending := (obligation (Or.inl asleep) (slp asleep).1).2 enabled
   rw [pp] at pending
-  exact ⟨_, .wakeSleepingPeer s w (pending work),
-    by simp [update, upd, claim, enabled, (slp asleep).2, asleep]⟩
+  refine ⟨_, .wakeSleepingPeer s w (pending work), ?_⟩
+  have hne := (slp asleep).2
+  cases hm : (s.workers (peer w)).mode with
+  | none => exact False.elim (hne hm)
+  | futex => simp [update, upd, claim, enabled, hm, asleep]
+  | epoll => simp [update, upd, claim, enabled, hm, asleep]
 
-/-- Non-vacuity: a worker sleeps, is woken by an enqueue, drains its queue, and sleeps again. -/
+/-- Non-vacuity (futex): a worker sleeps in `futex_wait`, is woken by an enqueue, drains its queue, and sleeps again. -/
 theorem sleep_wake_sleep_reachable :
     ∃ s, Reachable false s ∧ (s.workers false).phase = .sleeping ∧ (s.workers false).seq = 1 := by
-  have r1 := Reachable.next (Reachable.init (steal := false)) (.publishIdle _ false rfl)
+  have r1 := Reachable.next (Reachable.init (steal := false)) (.publishIdle _ false .futex rfl (by decide))
   have r2 := Reachable.next r1 (.recheckEmpty _ false rfl (by simp [canSeeWork, update, upd]))
-  have r3 := Reachable.next r2 (.futexSleep _ false rfl rfl)
+  have r3 := Reachable.next r2 (.futexSleep _ false rfl rfl rfl)
   have r4 := Reachable.next r3 (.enqueue _ false)
   have r5 := Reachable.next r4 (.dequeue _ false false
     (by simp [update, upd, claim, push]) (.inl rfl) (by simp [update, upd, claim, push]))
-  have r6 := Reachable.next r5 (.publishIdle _ false (by simp [update, upd, claim, push]))
+  have r6 := Reachable.next r5 (.publishIdle _ false .futex (by simp [update, upd, claim, push]) (by decide))
   have r7 := Reachable.next r6 (.recheckEmpty _ false (by simp [update, upd])
     (by simp [canSeeWork, update, upd, claim, push, peer]))
-  have r8 := Reachable.next r7 (.futexSleep _ false (by simp [update, upd])
+  have r8 := Reachable.next r7 (.futexSleep _ false (by simp [update, upd]) (by simp [update, upd])
     (by simp [update, upd, claim, push]))
   exact ⟨_, r8, by simp [update, upd], by simp [update, upd, claim, push]⟩
+
+/-- Non-vacuity (epoll): a worker sleeps in `epoll_pwait` (`w+176 = 2`), is woken via eventfd kick by an enqueue,
+    drains its queue, and re-enters `epoll_pwait`. -/
+theorem epoll_sleep_wake_reachable :
+    ∃ s, Reachable false s ∧ (s.workers false).phase = .sleeping ∧
+      (s.workers false).mode = .epoll ∧ (s.workers false).seq = 1 := by
+  have r1 := Reachable.next (Reachable.init (steal := false)) (.publishIdle _ false .epoll rfl (by decide))
+  have r2 := Reachable.next r1 (.recheckEmpty _ false rfl (by simp [canSeeWork, update, upd]))
+  have r3 := Reachable.next r2 (.epollSleep _ false rfl rfl rfl)
+  have r4 := Reachable.next r3 (.enqueue _ false)
+  have r5 := Reachable.next r4 (.dequeue _ false false
+    (by simp [update, upd, claim, push]) (.inl rfl) (by simp [update, upd, claim, push]))
+  have r6 := Reachable.next r5 (.publishIdle _ false .epoll (by simp [update, upd, claim, push]) (by decide))
+  have r7 := Reachable.next r6 (.recheckEmpty _ false (by simp [update, upd])
+    (by simp [canSeeWork, update, upd, claim, push, peer]))
+  have r8 := Reachable.next r7 (.epollSleep _ false (by simp [update, upd]) (by simp [update, upd])
+    (by simp [update, upd, claim, push]))
+  exact ⟨_, r8, by simp [update, upd], by simp [update, upd], by simp [update, upd, claim, push]⟩
 
 end Dekker
 

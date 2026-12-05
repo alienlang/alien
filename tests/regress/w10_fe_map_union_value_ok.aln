@@ -1,0 +1,44 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T10 fix: a persistent `(map K V)` value position and a `(pvec T)` element widen into a closed union
+;; the way an immutable `(list T)` / `(vec T)` element already did, so a map built with `put` reaches `get`,
+;; `get-or`, `map-get` and `map-get-or` declared over `(map K (or T1 T2))`, under default and `--strict-types`.
+(type Val (or i64 str))
+
+;; Size of one union value, narrowed by an unshadowed builtin predicate.
+(def sz ((x Val)) -> i64 (if (stringp x) (string-length x) x))
+
+;; `get` over a union-valued map returns the nullable union.
+(def lookup ((m (map str Val)) (k str)) -> (? Val) (get m k))
+
+;; `get-or` over a union-valued map returns the union itself, with a member default.
+(def lookup-or ((m (map str Val)) (k str)) -> Val (get-or m k 0))
+
+;; The long-form spelling resolves the same instantiation as `get`.
+(def lookup2 ((m (map str Val)) (k str)) -> (? Val) (map-get m k))
+
+;; The long-form spelling of `get-or`, defaulting to the other union arm.
+(def lookup2-or ((m (map str Val)) (k str)) -> Val (map-get-or m k "d"))
+
+;; Flow narrowing on the returned `(? (or i64 str))`: a null test leaves the bare union.
+(def size-at ((m (map str Val)) (k str)) -> i64
+  (let ((v (lookup m k))) (if (null v) -1 (sz v))))
+
+;; A `(map str i64)` actual flows covariantly into the union-valued parameter.
+(def keys-of ((m (map str Val))) -> i64 (len (map-keys m)))
+
+;; A `(pvec i64)` actual flows covariantly into a union-element pvec.
+(def pv-first ((p (pvec Val))) -> i64 (sz (pvec-get-or p 0 0)))
+
+(def main () -> (list i64)
+  (let ((mi (put (make-map) "a" 7))
+        (ms (put (make-map) "a" "abcd")))
+    (list (size-at mi "a")
+          (size-at ms "a")
+          (size-at mi "z")
+          (sz (lookup-or mi "a"))
+          (sz (lookup-or mi "z"))
+          (sz (lookup2-or ms "a"))
+          (sz (lookup2-or ms "z"))
+          (if (null (lookup2 mi "a")) 0 1)
+          (keys-of mi)
+          (pv-first (pvec-push (pvec-empty) 5)))))

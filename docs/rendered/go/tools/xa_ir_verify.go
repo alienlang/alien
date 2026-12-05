@@ -3781,10 +3781,11 @@ func xavFxGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk
 	}
 }
 
-// Identify a 64-bit zero-equality branch ending block `[s, e)`: `(28 r r)` (`testq r, r`) or `(10 r 0)` (`cmpq r, 0`)
-// followed by `(5|6 "e"|"ne" tgt)`. On the ZF=1 successor edge (`z-blk`), `r` is provably 64-bit 0 (Alien tagged
-// fixnum 0), returning `(values z-blk (xav-bit r))` (still subject to `xav-fx-vk-mask` R2-03 filtering).
-func xavZeroGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64) (any, any) {
+// Identify a 64-bit fixnum-constant equality branch ending block `[s, e)`: `(28 r r)` (`testq r, r`, proving `r == 0`)
+// or `(10 r imm)` (`cmpq r, imm32` with `(imm & 7) == 0`, proving `r == sign_ext(imm32)`), followed by `(5|6 "e"|"ne" tgt)`.
+// On the ZF=1 successor edge (`z-blk`), `r` and every register proven equal to `r` (via `eq0` and intra-block copies)
+// hold a valid tagged fixnum, returning `(values z-blk mask)` (still subject to `xav-fx-vk-mask` R2-03 filtering).
+func xavZeroGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64, eq0 any) (any, any) {
 	i0 := alWrap((e - 1))
 	if (i0 < alWrap((s + 1))) {
 		return -1, 0
@@ -3796,7 +3797,12 @@ func xavZeroGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallB
 		r := func() any {
 			if ((op1 == 28) && numberp(nth(1, ins1)) && alEqual(nth(1, ins1), nth(2, ins1))) {
 				return nth(1, ins1)
-			} else if ((op1 == 10) && numberp(nth(1, ins1)) && alEqual(nth(2, ins1), 0)) {
+			} else if ((op1 == 10) &&
+				numberp(nth(1, ins1)) &&
+				numberp(nth(2, ins1)) &&
+				(!(f64p(nth(2, ins1)))) &&
+				alTruthy(xavI32OkP(nth(2, ins1))) &&
+				((nth(2, ins1) & 7) == 0)) {
 				return nth(1, ins1)
 			} else {
 				return -1
@@ -3828,7 +3834,9 @@ func xavZeroGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallB
 			if (zBlk < 0) {
 				return -1, 0
 			} else {
-				return zBlk, xavBit(r)
+				vids := xavVidSimLoop(imap, s, alWrap((i0 - 1)), xavEqToVids(eq0, 0, map[any]any{}), 16)
+				v1 := alMapGetOr(vids, r, r)
+				return zBlk, xavVidMatchMaskLoop(vids, v1, v1, 0, 0)
 			}
 		}
 	}
@@ -9113,7 +9121,14 @@ func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiIntListMap, imap XaiInstVec,
 	alWrap((b + 1)),
 	func() any { if pairp(pre) { return alTail(pre) }; return nil }(),
 )
-		zb, zm := xavZeroGuardEdge(imap, s, e, l2b, alWrap((b + 1)))
+		zb, zm := xavZeroGuardEdge(
+	imap,
+	s,
+	e,
+	l2b,
+	alWrap((b + 1)),
+	func() any { if pairp(pre) { return alHead(pre) }; return nil }(),
+)
 		if (ib >= 0) {
 			return alValues(ib, im, zb, zm)
 		} else {
@@ -13460,6 +13475,79 @@ func xavAirNegativeTests() any {
 			[]any{19, 5},
 			[]any{21},
 		),
+		xavAmirNeg(
+			"air-mir-neg-fixconst-guard-nontag0",
+			"xfn_aneg146",
+			2,
+			true,
+			[]any{0, "xfn_aneg146"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 0, 7},
+			[]any{10, 0, 7},
+			[]any{5, "ne", 9},
+			[]any{148, 1, 0, 0, 0, 0},
+			[]any{3, 5, -24, 1},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fixconst-guard-polarity",
+			"xfn_aneg147",
+			2,
+			true,
+			[]any{0, "xfn_aneg147"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 0, 7},
+			[]any{10, 0, 64},
+			[]any{5, "e", 9},
+			[]any{148, 1, 0, 0, 0, 0},
+			[]any{3, 5, -24, 1},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-zero-guard-copy-clobbered",
+			"xfn_aneg148",
+			2,
+			true,
+			[]any{0, "xfn_aneg148"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 7},
+			[]any{4, 0, 7},
+			[]any{28, 7, 7},
+			[]any{5, "ne", 9},
+			[]any{148, 1, 0, 7, 0, 0},
+			[]any{3, 5, -24, 1},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
 	}
 }
 
@@ -13680,6 +13768,55 @@ func xavAirMirPositiveTests() any {
 			[]any{19, 5},
 			[]any{21},
 		),
+		xavAmirPos(
+			"air-mir-pos-fixconst-guard",
+			"xfn_apos9",
+			2,
+			true,
+			[]any{0, "xfn_apos9"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 0, 7},
+			[]any{10, 0, 64},
+			[]any{5, "ne", 9},
+			[]any{148, 1, 0, 0, 0, 0},
+			[]any{3, 5, -24, 1},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirPos(
+			"air-mir-pos-zero-guard-copy",
+			"xfn_apos10",
+			2,
+			true,
+			[]any{0, "xfn_apos10"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 2, 7},
+			[]any{1, 0, 2},
+			[]any{28, 2, 2},
+			[]any{5, "ne", 9},
+			[]any{148, 1, 0, 2, 0, 0},
+			[]any{3, 5, -24, 1},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
 	}
 }
 
@@ -13867,6 +14004,9 @@ func xavAirNegExpected() XaiStrPairList {
 		alCons("air-mir-neg-fx-slot-rbp-imul-launder", "xfn_aneg143@15: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-zero-guard-polarity", "xfn_aneg144@13: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-zero-guard-rbp-copy", "xfn_aneg145@13: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fixconst-guard-nontag0", "xfn_aneg146@12: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fixconst-guard-polarity", "xfn_aneg147@12: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-zero-guard-copy-clobbered", "xfn_aneg148@13: R1 violation: raw/uninit value live in GC-root slot"),
 	}
 }
 

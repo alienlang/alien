@@ -752,7 +752,7 @@ A declaration header may end with one or more `!`-prefixed **effect parameters**
 (def io-route ((r (Route str i64 !io))) -> str !io (Route-k r))
 ```
 
-- **Application**: An effect parameter is filled positionally by one capability symbol (`!io`, `!fs`, `!fs-ro`, `!net`, `!exec`, `!actors`, `!try`, `!dyn`, or `!pure` for the pure set) or by another declared effect variable (`(Route a i64 !e)` inside an `!e`-parameterized alias). A capability list (`(Router (!io !fs))`) and the empty spec (`(Router ())`) are not effect arguments and are rejected.
+- **Application**: An effect parameter is filled positionally by a capability symbol (`!io`, `!fs`, `!fs-ro`, `!net`, `!exec`, `!actors`, `!try`, `!dyn`, or `!pure` for the pure set), a declared effect variable (`(Route a i64 !e)` inside an `!e`-parameterized alias), or a non-empty capability/effect-variable list (`(Router (!io !fs))`, `(ChildSpec (!io !actors))`). The empty spec `(Router ())` is rejected (use `!pure`).
 - **Effects propagate through accessors**: A field read on an effect-parameterized value inherits that instantiation, so `(Route-k r)` on a `(Route str i64 !io)` needs `!io` on its caller. Instantiate with `!pure` for a pure accessor.
 - **Erasure**: Effect arguments carry no value representation. `(Router !io)` and `(Router !pure)` share one runtime layout, one set of runtime guards, and one rendered target type (`Router`), so adding `!e` to a declaration never changes its data.
 - **Value type parameters are unaffected**: `(Route v w !e)` still has exactly two value type parameters, so `(Route str i64 !io)` renders as `Route<String, i64>`.

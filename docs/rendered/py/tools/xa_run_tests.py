@@ -2122,7 +2122,8 @@ def xrt_fmt_check_files(repo_root):
         "lib/exp/prop.aln",
         "lib/exp/prop_json.aln",
         "lib/exp/prop_try.aln",
-        "lib/exp/regex.aln"
+        "lib/exp/regex.aln",
+        "lib/exp/deflate.aln"
     ]
     ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None)
     bench_fs = [
@@ -2180,7 +2181,9 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_prop_test.aln",
         "tests/exp_prop_cli_test.aln",
         "tests/exp_regex_test.aln",
-        "tests/exp_regex_redos_test.aln"
+        "tests/exp_regex_redos_test.aln",
+        "tests/exp_deflate_test.aln",
+        "tests/exp_deflate_bomb_time.aln"
     ]
     return append(
         src_fs,
@@ -2252,6 +2255,7 @@ def xrt_wave1_jobs(cfg, irv_log):
         xrt_cmd_job("exp-lsp-e2e-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["lsp"]), env_s, wd, None),
         xrt_cmd_job("exp-prop-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["prop"]), env_s, wd, None),
         xrt_cmd_job("exp-regex-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["regex"]), env_s, wd, None),
+        xrt_cmd_job("exp-deflate-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["deflate"]), env_s, wd, None),
         xrt_cmd_job("alien-run --self-test", "", ["build/alien-run", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], env_s, wd, None),
         xrt_cmd_job("tooling-harness-check", "", xrt_aln_script(repo, "tests/tooling_harness_check.aln", None), env_s, wd, None),
