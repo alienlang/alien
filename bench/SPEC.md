@@ -6,7 +6,7 @@ All 7 implementations (`mini_alien.aln`, `mini_alien.py`, `mini_alien.js`, `mini
 ```
 <bin> parse-audit <aln-file>
 <bin> eval-symbolic <bench/workload_eval.aln>
-<bin> parallel-batch <repo-root> <workers>
+<bin> parallel-batch <corpus-root> <workers>
 <bin> live-codegen <n-funcs> <iters-per-func>
 ```
 
@@ -44,9 +44,10 @@ build/alien-compiler --jit-aln bench/mini_alien.aln --call bm-live-codegen --arg
 - Print exact line:
   `EVAL <sexp-formatted-result>`
 
-### 3. `parallel-batch <repo-root> <workers>`
+### 3. `parallel-batch <corpus-root> <workers>`
 - Fixed 18-file list repeated 4 times (`72` jobs total):
   `src/xa_ir_asm.aln`, `src/xa_stdlib.aln`, `src/xa_stdlib_embed.aln`, `src/xa_air.aln`, `src/xa_air_lower.aln`, `src/xa_air_rt_w1_data.aln`, `src/xa_be_x64.aln`, `src/xa_be_a64.aln`, `src/xa_comp_mac.aln`, `src/xa_comp_traits.aln`, `src/xa_comp_types.aln`, `src/xa_comp_o2.aln`, `src/xa_comp_caps.aln`, `src/xa_comp_mod.aln`, `tools/xa_cli.aln`, `tools/xa_xao_linker.aln`, `tools/xa_eval_ext.aln`, `tools/xa_self_test.aln`.
+- **Frozen corpus (`bench/corpus.tar.gz`, `bench/corpus.sha256`)**: These exact 18 files are frozen at commit `dc287ba6eed759bb53c734840b1c56c1e591eaeb` into the reproducible archive [`corpus.tar.gz`](corpus.tar.gz) with per-file SHA-256 digests in [`corpus.sha256`](corpus.sha256), so `parallel-batch` timings and counts stay invariant across repository refactors and file splits. [`run_bench.aln`](run_bench.aln) extracts `bench/corpus.tar.gz` into the gitignored directory `build/bench_corpus/` (cached on a `.stamp` matching `bench/corpus.sha256`), verifies every file's SHA-256 digest and rejects symlinks or path traversal fail-closed, and passes `build/bench_corpus` as `<corpus-root>` to all 7 implementations. (`tar` and `gzip` are preflighted only when extraction is needed; core build/test gates never depend on them.)
 - Dispatch all 72 jobs across parallel workers (Alien's persistent work-stealing `pmap` pool, Python `ProcessPoolExecutor`, Node.js `worker_threads` with `SharedArrayBuffer` + `Atomics.add`, C `pthreads`, Rust scoped threads, Go goroutines with `sync.WaitGroup` + `atomic.Int64`, Erlang BEAM `spawn_link` process pool). For Alien, `<workers>` selects the serial path at `1` or below and the runtime-managed pool otherwise; it does not set that pool's size.
 - **Erlang scheduler fairness (`+S 4:4`)**: The harness compiles (`ERL_AFLAGS="+S 4:4" erlc ...`) and runs (`erl +S 4:4 -noshell ...`) Erlang with 4 BEAM schedulers online so BEAM does not pay an artificial startup/coordination tax spawning 100+ idle schedulers on high-vCPU hosts, while matching the 4-worker concurrency of `parallel-batch`.
 - Each worker reads the file, parses all S-expressions, counts `(defuns, forms, nodes)` using the exact `count_nodes` rule above.
