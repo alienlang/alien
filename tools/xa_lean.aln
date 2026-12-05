@@ -13716,13 +13716,38 @@
     ((string-eq-at src i "-/") (xal-st-lean-comment-end src (fx+ i 2) n (fx- depth 1)))
     (t (xal-st-lean-comment-end src (fx+ i 1) n depth))))
 
-;; Skip a generated Lean string or character literal, honoring escaped delimiters.
-(def- xal-st-lean-quote-end ((src str) (i i64) (n i64) (quote-byte i64)) -> i64
+;; Skip a Lean string literal, honoring escapes; -1 when it is unterminated. A `{` rejects it too: any
+;; interpolatedStr syntax (s!, f!, or Macro.trace[...] with no bang) lexes `{...}` as code this scanner cannot see.
+(def- xal-st-lean-str-end ((src str) (i i64) (n i64)) -> i64
   (cond
     ((fx>= i n) -1)
-    ((fx= (byte src i) quote-byte) (fx+ i 1))
-    ((fx= (byte src i) 92) (xal-st-lean-quote-end src (fx+ i 2) n quote-byte))
-    (t (xal-st-lean-quote-end src (fx+ i 1) n quote-byte))))
+    ((fx= (byte src i) 34) (fx+ i 1))
+    ((fx= (byte src i) 92) (xal-st-lean-str-end src (fx+ i 2) n))
+    ((fx= (byte src i) 123) -1)
+    (t (xal-st-lean-str-end src (fx+ i 1) n))))
+
+;; True when k hexadecimal digits start at i, as Lean's \x (2) and \u (4) character escapes require.
+(def- xal-st-lean-hex-run-p ((src str) (i i64) (k i64) (n i64)) -> bool
+  (or (fx= k 0)
+      (and (fx< i n)
+           (let ((b (byte src i)))
+             (or (xal-st-digit-p b) (and (fx>= b 97) (fx<= b 102)) (and (fx>= b 65) (fx<= b 70))))
+           (xal-st-lean-hex-run-p src (fx+ i 1) (fx- k 1) n))))
+
+;; End of a character literal whose body starts at i, exactly as Lean's charLitFnAux reads it: one scalar or one
+;; escape (\\ \" \' \r \n \t, \x with 2 hex digits, \u with 4), then the closing quote; -1 for anything Lean rejects.
+(def- xal-st-lean-char-end ((src str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let* ((b (byte src i))
+           (e (if (fx< (fx+ i 1) n) (byte src (fx+ i 1)) -1))
+           (body (cond
+                   ((not (fx= b 92)) (cdr (xal-st-lean-scalar src i n)))
+                   ((or (fx= e 92) (fx= e 34) (fx= e 39) (fx= e 114) (fx= e 110) (fx= e 116)) (fx+ i 2))
+                   ((and (fx= e 120) (xal-st-lean-hex-run-p src (fx+ i 2) 2 n)) (fx+ i 4))
+                   ((and (fx= e 117) (xal-st-lean-hex-run-p src (fx+ i 2) 4 n)) (fx+ i 6))
+                   (t -1))))
+      (if (and (fx>= body 0) (fx< body n) (fx= (byte src body) 39)) (fx+ body 1) -1))))
 
 ;; Find the opening quote of a raw string after its optional hashes, or the first non-hash byte.
 (def- xal-st-lean-raw-start ((src str) (i i64) (n i64)) -> i64
@@ -13838,8 +13863,54 @@
     (and (string-eq-at src i signature)
          (or (string-eq-at src ed "\n") (string-eq-at src ed "\r\n")))))
 
+;; Count the dots of a `.`, `..` or `...` token starting at i.
+(def- xal-st-lean-dot-run ((src str) (i i64) (n i64) (k i64)) -> i64
+  (if (and (fx< i n) (fx= (byte src i) 46)) (xal-st-lean-dot-run src (fx+ i 1) n (fx+ k 1)) k))
+
+;; Skip the decimal digits of a projection index such as the 1 in p.1.
+(def- xal-st-lean-digits-end ((src str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (xal-st-digit-p (byte src i))) (xal-st-lean-digits-end src (fx+ i 1) n) i))
+
+;; True at the start of the source or right after whitespace, where Lean starts a token exactly where this scanner does.
+(def- xal-st-lean-gap-p ((src str) (i i64)) -> bool
+  (or (fx= i 0)
+      (let ((c (byte src (fx- i 1))))
+        (or (fx= c 32) (and (fx>= c 9) (fx<= c 13))))))
+
+;; Classify the name token [i, ed): 1 for `opaque`; 2 for a keyword that adds an unsound or kernel-opaque constant
+;; without that keyword (axiom; partial, whose def the kernel sees as an opaque) or trusts compiled code
+;; (native_decide, via Lean.ofReduceBool); else 0.
+(def- xal-st-lean-guard-kw ((src str) (i i64) (ed i64)) -> i64
+  (let ((w (fx- ed i)))
+    (cond
+      ((and (fx= w 6) (string-eq-at src i "opaque")) 1)
+      ((or (and (fx= w 5) (string-eq-at src i "axiom"))
+           (and (fx= w 7) (string-eq-at src i "partial"))
+           (and (fx= w 13) (string-eq-at src i "native_decide")))
+       2)
+      (t 0))))
+
+;; Count the `opaque` keywords Lean may start inside a name this scanner reads glued to a symbol or numeral, and give
+;; -1 for a forbidden keyword there: Lean's #version, 0x1, 1e5 and 1_000 tokens end inside that name, so
+;; `#versionopaque x : T := v` declares x.
+(def- xal-st-lean-inner-opaques ((src str) (q i64) (ed i64) (n i64) (count i64) (allowed bool)) -> (pair i64 bool)
+  (if (fx>= q ed)
+    (cons count allowed)
+    (let ((kw (if (or (string-eq-at src q "opaque") (string-eq-at src q "axiom") (string-eq-at src q "partial")
+                      (string-eq-at src q "native_decide"))
+                (xal-st-lean-guard-kw src q (xal-st-lean-name-end src q n))
+                0)))
+      (cond
+        ((fx= kw 2) (cons -1 nil))
+        ((fx= kw 1)
+         (xal-st-lean-inner-opaques src (fx+ q 1) ed n (fx+ count 1) (or allowed (xal-st-lean-aunmodelled-p src q))))
+        (t (xal-st-lean-inner-opaques src (fx+ q 1) ed n count allowed))))))
+
 ;; Count real `opaque` keyword tokens in the generated prelude, recording the exact allowed declaration.
-;; This scanner is for generated Lean, not arbitrary Lean macro syntax. Reject interpolation rather than hide its code.
+;; This scanner is for generated Lean, not arbitrary Lean macro syntax. It follows Lean's tokenizer for comments,
+;; strings, characters and dots, rejects interpolation rather than hide its code, counts every `opaque` that a symbol
+;; or numeral token glued in front of a name (#version, 0x1, 1e5) could leave standing as a keyword, and gives -1 for
+;; the forbidden keywords of xal-st-lean-guard-kw.
 (def- xal-st-lean-opaques ((src str) (i i64) (n i64) (count i64) (allowed bool)) -> (pair i64 bool)
   (cond
     ((fx< i 0) (cons -1 nil))
@@ -13849,15 +13920,25 @@
     (t
      (let* ((c (byte src i))
             (next (fx+ i 1))
-            (raw (if (fx= c 114) (xal-st-lean-raw-start src next n) n)))
+            (raw (if (fx= c 114) (xal-st-lean-raw-start src next n) n))
+            (dots (if (fx= c 46) (xal-st-lean-dot-run src i n 0) 0)))
        (cond
-         ((or (fx= c 34) (fx= c 39))
-          (xal-st-lean-opaques src (xal-st-lean-quote-end src next n c) n count allowed))
+         ((fx= c 34)
+          (xal-st-lean-opaques src (xal-st-lean-str-end src next n) n count allowed))
+         ;; Lean reads '' as two symbols, never as a character literal.
+         ((and (fx= c 39) (not (and (fx< next n) (fx= (byte src next) 39))))
+          (xal-st-lean-opaques src (xal-st-lean-char-end src next n) n count allowed))
          ((and (fx< raw n) (fx= (byte src raw) 34))
           (let* ((close (cat "\"" (sub src next raw)))
                  (ed (string-find src close (fx+ raw 1))))
             (xal-st-lean-opaques src (if (fx< ed 0) -1 (fx+ ed (len close))) n count allowed)))
+         ;; `..` and `...` are tokens of their own: a keyword right after them stays a keyword (Eq.refl ..opaque).
+         ((fx>= dots 2)
+          (xal-st-lean-opaques src (fx+ i dots) n count allowed))
+         ((and (fx= dots 1) (fx< next n) (xal-st-digit-p (byte src next)))
+          (xal-st-lean-opaques src (xal-st-lean-digits-end src next n) n count allowed))
          (t
+          ;; A name right after a single dot or a backquote is a projection, dot-name or name literal, never a keyword.
           (let* ((base (if (or (fx= c 46) (fx= c 96)) next i))
                  (ed (xal-st-lean-name-end src base n)))
             (cond
@@ -13865,20 +13946,83 @@
               ((fx= ed base)
                (xal-st-lean-opaques src (if (fx< c 128) next (cdr (xal-st-lean-scalar src i n))) n count allowed))
               ((xal-st-lean-bang-string-p src ed n) (cons -1 nil))
-              ((and (fx= base i) (fx= ed (fx+ i 6)) (string-eq-at src i "opaque"))
-               (xal-st-lean-opaques src ed n (fx+ count 1) (or allowed (xal-st-lean-aunmodelled-p src i))))
-              (t (xal-st-lean-opaques src ed n count allowed))))))))))
+              (t
+               (let* ((kw (if (fx= base i) (xal-st-lean-guard-kw src i ed) 0))
+                      (count1 (if (fx= kw 1) (fx+ count 1) count))
+                      (allowed1 (or allowed (and (fx= kw 1) (xal-st-lean-aunmodelled-p src i))))
+                      (inner (if (xal-st-lean-gap-p src i)
+                               (cons count1 allowed1)
+                               (xal-st-lean-inner-opaques src (fx+ base 1) ed n count1 allowed1))))
+                 (if (or (fx= kw 2) (fx< (car inner) 0))
+                   (cons -1 nil)
+                   (xal-st-lean-opaques src ed n (car inner) (cdr inner)))))))))))))
 
-;; Allow exactly the one kernel-opaque result marker, even if no Lean binary is installed.
+;; Allow exactly the one kernel-opaque result marker and no axiom, partial def or native_decide, even if no Lean
+;; binary is installed.
 (def- xal-st-prelude-opaque-ok-p ((src str)) -> bool
   (let ((tokens (xal-st-lean-opaques src 0 (len src) 0 nil)))
     (and (fx= (car tokens) 1) (cdr tokens))))
+
+;; Module source of one private prelude stage, exactly as xal-st-prelude-job writes it for Lean.
+(def- xal-st-prelude-module-src ((imports (list str)) (body str)) -> str
+  (cat (bytes-concat (xal-list-map (lambda ((dep str)) -> str (cat "import AlienPrelude" dep "\n")) imports))
+       "\nnamespace AlienPrelude\nset_option linter.unusedVariables false\n\n" body "end AlienPrelude\n"))
+
+;; Sibling modules of the staged self-test prelude; each imports only the core AVal definitions.
+(def- xal-st-prelude-sibling-names () -> (list str)
+  (list "Equality" "Text" "Vectors" "Shape" "Numbers" "Dec"))
+
+;; Add the opaque tokens of the sibling module sources to count, or give -1 once any module is rejected.
+(def- xal-st-prelude-sibling-opaques ((parts (list (pair str str))) (names (list str)) (count i64) (allowed bool)) -> (pair i64 bool)
+  (if (or (null names) (fx< count 0))
+    (cons count allowed)
+    (let* ((src (xal-st-prelude-module-src (list "Core") (xal-st-prelude-module-body parts (car names) nil)))
+           (r (xal-st-lean-opaques src 0 (len src) 0 nil)))
+      (xal-st-prelude-sibling-opaques parts (cdr names)
+        (if (fx< (car r) 0) -1 (fx+ count (car r))) (or allowed (cdr r))))))
+
+;; Allow exactly the one aUnmodelled opaque in the single module of standalone extraction and serial self-tests and
+;; across the staged modules of the parallel self-test, whose regrouped parts meet at different seams (a comment
+;; opened at the end of one core part and closed at the start of the next hides the parts between them only in the
+;; source-order text).
+(def- xal-st-prelude-parts-opaque-ok-p ((parts (list (pair str str)))) -> bool
+  (let* ((body (bytes-concat (xal-list-map (lambda ((p (pair str str))) -> str (cdr p)) parts)))
+         (names (xal-st-prelude-sibling-names))
+         (core (xal-st-prelude-module-src nil (xal-st-prelude-module-body parts "Core" nil)))
+         (final (xal-st-prelude-module-src names (xal-st-prelude-module-body parts "" nil)))
+         (c1 (xal-st-lean-opaques core 0 (len core) 0 nil))
+         (c2 (xal-st-prelude-sibling-opaques parts names (car c1) (cdr c1)))
+         (c3 (xal-st-lean-opaques final 0 (len final) 0 nil)))
+    (and (xal-st-prelude-opaque-ok-p (xal-st-prelude-module-src nil body))
+         (fx>= (car c2) 0)
+         (fx>= (car c3) 0)
+         (fx= (fx+ (car c2) (car c3)) 1)
+         (or (cdr c2) (cdr c3)))))
+
+;; Self-test mutant of the prelude parts: open a comment at the end of the first core part, close it at the start of
+;; the next core part, and declare an extra opaque in the Dec part between them.
+(def- xal-st-prelude-seam-mutant ((parts (list (pair str str))) (stage i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null parts)
+    (reverse acc)
+    (let* ((name (car (car parts)))
+           (body (cdr (car parts)))
+           (core-p (equal name "Core")))
+      (cond
+        ((and core-p (fx= stage 0))
+         (xal-st-prelude-seam-mutant (cdr parts) 1 (cons (cons name (cat body "\n/- seam\n")) acc)))
+        ((and (equal name "Dec") (fx= stage 1))
+         (xal-st-prelude-seam-mutant (cdr parts) 1
+           (cons (cons name (cat body "\nopaque reviewExtra : Bool := false\n")) acc)))
+        ((and core-p (fx= stage 1))
+         (xal-st-prelude-seam-mutant (cdr parts) 2 (cons (cons name (cat "-/\n" body)) acc)))
+        (t (xal-st-prelude-seam-mutant (cdr parts) stage (cons (car parts) acc)))))))
 
 ;; Check how many tokens a fragment contributes; -1 means the scanner rejects the syntax.
 (def- xal-st-lean-opaque-count ((src str)) -> i64
   (car (xal-st-lean-opaques src 0 (len src) 0 nil)))
 
-;; Exercise the real prelude, lexical boundaries, and the extra declaration Lean itself would accept.
+;; Exercise the real prelude in source order and as staged modules, lexical boundaries, and the extra declarations
+;; Lean itself would accept.
 (def- xal-st-prelude-opaque () -> bool !io
   (let* ((src (xal-emit-prelude-body))
          (decoys (cat "\n-- opaque\n/- opaque /- opaque -/ -/\n"
@@ -13886,17 +14030,38 @@
                       "def opaque' := r#\"\"opaque\"#\ndef «opaque» := 'o'\n"
                       "def opaque? := Prefix.opaque\n"
                       "def βopaque := true\ndef opaque₁ := false\n"
-                      "«Prefix».opaque A.«x».opaque .opaque (s).opaque p.1.opaque\n"))
+                      "«Prefix».opaque A.«x».opaque .opaque (s).opaque p.1.opaque\n"
+                      "def axiomFree := \"axiom partial native_decide\"\ndef «partial» := 'p'\n"))
          (extra (list "\nprivate opaque reviewExtra : Bool := false\n"
                       "\np.1opaque reviewExtra : Bool := false\n"
                       "\n1.0opaque reviewExtra : Bool := false\n"
                       "\nA.«x»opaque reviewExtra : Bool := false\n"
-                      "\n«x»opaque reviewExtra : Bool := false\n"))
+                      "\n«x»opaque reviewExtra : Bool := false\n"
+                      ;; Lean 4 ends a numeral, a `..` token or a #-command right before a glued keyword.
+                      "\ndef reviewHex : Nat := 0x1opaque reviewExtra : Bool := false\n"
+                      "\ndef reviewSci : Float := 1e5opaque reviewExtra : Bool := false\n"
+                      "\ndef reviewSep : Nat := 1_000opaque reviewExtra : Bool := false\n"
+                      "\ntheorem reviewDots : (3 : Nat) = 3 := Eq.refl ..opaque reviewExtra : Bool := false\n"
+                      "\n#versionopaque reviewExtra : Bool := false\n"))
          (interpolated (list "s!\"{ '\"' }\""
                              "s! \t\"{ '\"' }\""
                              "s! /- outer /- nested -/ -/ \"{ '\"' }\""
-                             "s! -- comment\r\n\"{ '\"' }\""))
-         (ok (and (xal-st-prelude-opaque-ok-p src)
+                             "s! -- comment\r\n\"{ '\"' }\""
+                             ;; Interpolation with no bang, and a character literal Lean rejects.
+                             "Macro.trace[Meta.debug] \"{'\"'}\"\nopaque reviewExtra : Bool := false\n"
+                             "def c := 'ab'\nopaque reviewExtra : Bool := false\n"))
+         ;; An axiom, a partial def (an opaque to the kernel) or native_decide (trusting compiled code) never passes.
+         (forbidden (list "\naxiom reviewAxiom : False\n"
+                          "\npartial def reviewLoop (n : Nat) : Nat := reviewLoop n\n"
+                          "\ntheorem reviewNative : 2 + 2 = 4 := by native_decide\n"
+                          "\n#versionaxiom reviewAxiom : False\n"))
+         (parts (xal-emit-prelude-parts))
+         (seam (xal-st-prelude-seam-mutant parts 0 nil))
+         (ok (and (xal-st-prelude-parts-opaque-ok-p parts)
+                  (xal-st-prelude-opaque-ok-p src)
+                  ;; The seam mutant passes the source-order scan; only the staged modules show its extra opaque.
+                  (xal-st-prelude-opaque-ok-p (bytes-concat (xal-list-map (lambda ((p (pair str str))) -> str (cdr p)) seam)))
+                  (not (xal-st-prelude-parts-opaque-ok-p seam))
                   (xal-st-prelude-opaque-ok-p (cat src decoys))
                   (fx= (xal-st-lean-opaque-count decoys) 0)
                   (xal-st-prelude-opaque-ok-p "opaque aUnmodelled (tag : String) (v : AVal) : AVal\r\n")
@@ -13906,9 +14071,12 @@
                                       (and (fx= (xal-st-lean-opaque-count mutant) 2)
                                            (not (xal-st-prelude-opaque-ok-p mutant))))) extra)
                   (xal-list-all-p (lambda ((term str)) -> bool
-                                    (fx= (xal-st-lean-opaque-count term) -1)) interpolated))))
+                                    (fx= (xal-st-lean-opaque-count term) -1)) interpolated)
+                  (xal-list-all-p (lambda ((suffix str)) -> bool
+                                    (fx= (xal-st-lean-opaque-count (cat src suffix)) -1)) forbidden))))
     (xal-st-report "prelude-single-opaque" ok
-      (if ok "only aUnmodelled; extra opaque and lexer edge cases checked" "expected one opaque keyword for aUnmodelled and rejection of extra declarations and interpolation"))))
+      (if ok "only aUnmodelled in source order and staged modules; extra opaque, axiom and lexer edge cases checked"
+        "expected one opaque keyword for aUnmodelled and rejection of extra declarations, axioms and interpolation"))))
 
 ;; Run Lean with bounded threads and no caller-supplied package search path.
 ;; An output path requests an .olean for a prelude module, never for a verification-job result.
@@ -13925,8 +14093,7 @@
   (let* ((mod-name (cat "AlienPrelude" suffix))
          (pre-lean (cat tmp-dir "/" mod-name ".lean"))
          (pre-olean (cat tmp-dir "/" mod-name ".olean"))
-         (src (cat (bytes-concat (xal-list-map (lambda ((dep str)) -> str (cat "import AlienPrelude" dep "\n")) imports))
-                   "\nnamespace AlienPrelude\nset_option linter.unusedVariables false\n\n" body "end AlienPrelude\n")))
+         (src (xal-st-prelude-module-src imports body)))
     (if (xal-str-contains-p src "sorry")
       (error (cat mod-name ": forbidden sorry/sorryAx in prelude source"))
       nil)
@@ -13979,7 +14146,7 @@
     (xal-st-run-prelude-job lean-bin tmp-dir
       (xal-st-prelude-job tmp-dir "" nil (xal-emit-prelude-body)) threads nil)
     (let* ((parts (xal-emit-prelude-parts))
-           (names (list "Equality" "Text" "Vectors" "Shape" "Numbers" "Dec"))
+           (names (xal-st-prelude-sibling-names))
            (core (xal-st-prelude-job tmp-dir "Core" nil (xal-st-prelude-module-body parts "Core" nil))))
       (and (xal-st-run-prelude-job lean-bin tmp-dir core threads nil)
            (let* ((siblings (xal-st-prelude-sibling-jobs tmp-dir parts names nil))
