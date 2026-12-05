@@ -347,13 +347,13 @@
             (_c (test-close-wakeup rt-bin)))
        t))))
 
-;; Builds tests/ml/fixtures/m10_shm_ring_stress.c with ThreadSanitizer (fbcode clang.par, else clang) and runs it:
+;; Builds tests/ml/fixtures/m10_shm_ring_stress.c with ThreadSanitizer (ALIEN_ML_SAN_CC, else clang) and runs it:
 ;; the real daemon serve loop against a C model of the client protocol over one shared mapping, through spin-only
 ;; and tiny timeouts, late responses, embedded LF/NUL/CR, binary upload/download, SHUTDOWN and closes landing on a
 ;; parked client. Any TSan report fails the run (halt_on_error); a host without clang reports [SKIP].
 (def- test-ring-tsan-stress () -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((fbcl "/usr/local/fbcode/platform010/bin/clang.par")
-         (cc (if (sh/file-p fbcl) fbcl (sh/which "clang"))))
+  (let* ((san-env (sh/getenv-or "ALIEN_ML_SAN_CC" ""))
+         (cc (if (and (fx> (len san-env) 0) (sh/file-p san-env)) san-env (sh/which "clang"))))
     (if (null cc)
       (progn (print "[SKIP] m10 SHM ring TSan stress: clang not found") t)
       (let* ((tmp (sh/mktemp-dir "m10-shm-tsan"))
