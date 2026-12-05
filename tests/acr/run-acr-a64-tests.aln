@@ -571,10 +571,13 @@
                       (record-skip t99 "t_r15_acr_readfile_pipe_fifo [aarch64]: build/alien CLI not found")))
               (t101 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case t100 acr-comp alien-cli "t49_acr_reactor_inline_timers" "4" 180 verbose)
-                      (record-skip t100 "t49_acr_reactor_inline_timers [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t101 0))
-                     " FAIL=" (str (at t101 1)) " SKIP=" (str (at t101 2)) " ==="))
-         (if (fx= (at t101 1) 0) 0 1))))))
+                      (record-skip t100 "t49_acr_reactor_inline_timers [aarch64]: build/alien CLI not found")))
+              (t102 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case t101 acr-comp alien-cli "t58_acr_http_crown" "4" 180 verbose)
+                      (record-skip t101 "t58_acr_http_crown [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t102 0))
+                     " FAIL=" (str (at t102 1)) " SKIP=" (str (at t102 2)) " ==="))
+         (if (fx= (at t102 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)

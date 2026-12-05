@@ -4226,13 +4226,17 @@ def xa_mac_top_needs_p(forms):
                 al_equal(hn, "type") or
                 al_equal(hn, "trait") or
                 al_equal(hn, "impl") or
-                al_equal(hn, "__xa_type_meta") or
                 al_equal(hn, "def") or
                 al_equal(hn, "def-") or
                 al_equal(hn, "__xa_mod_priv_meta") or
                 al_equal(hn, "__xa_mod_top")):
                 return True
-            elif (al_equal(hn, "export") or al_equal(hn, "extern-c") or al_equal(hn, "export-c")):
+            elif (al_equal(hn, "export") or
+                al_equal(hn, "extern-c") or
+                al_equal(hn, "export-c") or
+                al_equal(hn, "__xa_type_meta") or
+                al_equal(hn, "__xa_struct_meta") or
+                al_equal(hn, "__xa_data_meta")):
                 return xa_mac_top_needs_p(tail(forms))
             elif (al_equal(hn, "defun") or al_equal(hn, "defun-local")):
                 sig = xa_split_defun_sig(tail(tail(tail(f))))
@@ -14211,12 +14215,7 @@ def xa_def_hdr_name(hdr):
 def xa_ta_has_alias_p(forms, ifm):
     if pairp(forms):
         f = head(forms)
-        if (pairp(f) and
-            symbolp(head(f)) and
-            al_truthy((
-                lambda hn:
-                    (al_equal(hn, "type") or al_equal(hn, "__xa_type_meta"))
-            )(string_downcase(str(head(f)))))):
+        if (pairp(f) and symbolp(head(f)) and al_equal(string_downcase(str(head(f))), "type")):
             return True
         else:
             return xa_ta_has_alias_p(tail(forms), ifm)
@@ -15012,14 +15011,15 @@ def xa_ta_rw_top_loop(forms, sdmap, declstbl, tamap, tlim, acc):
         f = head(forms)
         if (pairp(f) and symbolp(head(f))):
             hn = string_downcase(str(head(f)))
-            if (al_equal(hn, "type") or al_equal(hn, "__xa_type_meta")):
+            if al_equal(hn, "type"):
                 return xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, acc)
             elif (al_equal(hn, "export") or
                 al_equal(hn, "extern-c") or
                 al_equal(hn, "export-c") or
                 al_equal(hn, "__xa_mod_priv_meta") or
                 al_equal(hn, "__xa_struct_meta") or
-                al_equal(hn, "__xa_data_meta")):
+                al_equal(hn, "__xa_data_meta") or
+                al_equal(hn, "__xa_type_meta")):
                 return xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, cons(f, acc))
             elif al_equal(hn, "__xa_mod_top"):
                 ni = xa_ta_rw_expr_eval(nth(2, f), None, sdmap, tamap, tlim, None)

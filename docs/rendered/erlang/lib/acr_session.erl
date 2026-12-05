@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 29 fns, 12 structs | 20 effectful]
+% [Alien pure view (erlang) | 34 fns, 13 structs | 24 effectful]
 % effects: spawn=4
 -module(acr_session).
 -export([session_spawn_bounded/2, session_spawn/1, session_call/2, session_send/2, session_recv/1, session_select/2, session_offer/1, session_close/1, bounded_chan_new/2, bounded_chan_send/2, bounded_chan_recv/1, bounded_chan_close/1, protocol_dual/1, protocol_compatible_p/2, protocol_deadlock_free_p/3]).
@@ -15,10 +15,10 @@
 
 %% The two wire types are fixed together so data receives infer the payload
 %% from the endpoint, not from an unrelated caller-chosen return annotation.
--record(sessionpeer, {local, remote}).
+-record(sessionpeer, {local, remote, remote_id, capacity}).
 
-%% An actor-local SPSC writer backed by a monitored credit coordinator.
--record(boundedchan, {owner, peer, ctrl, capacity}).
+%% An actor-local SPSC writer backed by a monitored credit and handoff coordinator.
+-record(boundedchan, {owner, ctrl, capacity}).
 
 %% The read capability belongs to the private consumer worker.
 -record(boundedreceiver, {reader, ctrl, batch}).
@@ -33,16 +33,19 @@
 -type replychan(_A) :: pid().
 
 %% Wire protocol for a credited binary conversation (excluding runtime DOWN notices).
-%% -type sessionwire(A) :: {sessiondata, pid(), A} | {select, pid(), boolean()} | {sessionack, pid(), integer()} | {sessionpeerdown, pid(), atom()}.
+%% -type sessionwire(A) :: {sessiondata, pid(), A} | {select, pid(), boolean()} | {sessionack, pid(), integer()} | {sessionpending, pid(), integer()} | {sessionpeerdown, pid(), atom()}.
 
-%% The private consumer inbox holds only credited data, EOF, and local batch count.
-%% -type boundedframe(A) :: {boundeditem, A} | {boundedend} | {boundedpending, integer()}.
+%% The private consumer inbox holds only credited data, EOF, producer abort, and local batch count.
+%% -type boundedframe(A) :: {boundeditem, A} | {boundedend} | {boundedabort, atom()} | {boundedpending, integer()}.
 
 %% Single-shot acknowledgement from the coordinator to the producer.
 %% -type chanreply() :: {chanack, pid(), boolean() | sessionclosed()}.
 
-%% Messages delivered to the per-channel credit and lifecycle coordinator.
-%% -type chanctrlmsg() :: {chanbind, pid()} | {chansendreq, pid()} | {chanclosereq, pid()} | {chanjoinreq, pid()} | {chancredit, pid(), integer()} | {chandrained, pid()}.
+%% Pending producer payload parked at the coordinator while credits == 0 (supports nil payloads).
+%% -type pendingsend(A) :: {nopendingsend} | {haspendingsend, A}.
+
+%% Messages delivered to the per-channel credit and atomic handoff coordinator.
+%% -type chanctrlmsg(A) :: {chanbind, pid()} | {chansendreq, pid(), A} | {chanclosereq, pid()} | {chancredit, pid(), integer()} | {chandrained, pid()}.
 
 %% Finite graph node. Payload labels are application-level type names;
 %% choice edge order is significant (left then right).
@@ -68,12 +71,16 @@ offer_p(X) -> is_record(X, offer).
 offer_right(#offer{right = Val}) -> Val.
 offer_with_right(Rec, Val) -> Rec#offer{right = Val}.
 
-make_sessionpeer(Local, Remote) -> #sessionpeer{local = Local, remote = Remote}.
+make_sessionpeer(Local, Remote, RemoteId, Capacity) -> #sessionpeer{local = Local, remote = Remote, remote_id = RemoteId, capacity = Capacity}.
 sessionpeer_p(X) -> is_record(X, sessionpeer).
 sessionpeer_local(#sessionpeer{local = Val}) -> Val.
 sessionpeer_with_local(Rec, Val) -> Rec#sessionpeer{local = Val}.
 sessionpeer_remote(#sessionpeer{remote = Val}) -> Val.
 sessionpeer_with_remote(Rec, Val) -> Rec#sessionpeer{remote = Val}.
+sessionpeer_remote_id(#sessionpeer{remote_id = Val}) -> Val.
+sessionpeer_with_remote_id(Rec, Val) -> Rec#sessionpeer{remote_id = Val}.
+sessionpeer_capacity(#sessionpeer{capacity = Val}) -> Val.
+sessionpeer_with_capacity(Rec, Val) -> Rec#sessionpeer{capacity = Val}.
 
 %% Start a local typed worker with an explicit per-lane credit window.
 %% Each endpoint monitors its peer; call session-close or receive DOWN to finish cleanly.
@@ -88,12 +95,12 @@ session_spawn_bounded(Capacity, Worker) ->
             RawPeer = spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Owner),
     Local = self(),
     (Local ! {sessionack, OwnerId, Capacity}),
-    Worker(make_sessionpeer(Local, Owner)) end, nil) end),
+    Worker(make_sessionpeer(Local, Owner, OwnerId, Capacity)) end, nil) end),
             PeerId = RawPeer,
             Peer = RawPeer,
             erlang:monitor(process, Peer),
             (Owner ! {sessionack, PeerId, Capacity}),
-            make_sessionpeer(Owner, Peer)
+            make_sessionpeer(Owner, Peer, PeerId, Capacity)
     end.
 
 %% Start a local typed worker with a default credit window of 2 per lane
@@ -136,15 +143,49 @@ session_call(Handler, Request) ->
         [down, From_2, Reason] when (From_2 =:= Worker) -> make_sessionclosed(Reason)
     end.
 
-%% Drain any queued credit acks from peer without blocking.
+%% Drain any queued credit acks and local pending credit counters from peer without blocking.
 % local
 % !caps: !actors
 % -spec session_drain_acks(pid()) -> boolean().
 session_drain_acks(Peer) ->
     receive
-        {sessionack, From, _} when (From =:= Peer) -> session_drain_acks(Peer)
+        {sessionack, From, _} when (From =:= Peer) -> session_drain_acks(Peer);
+        {sessionpending, From_1, _} when (From_1 =:= Peer) -> session_drain_acks(Peer)
     after 0 ->
         true
+    end.
+
+%% Pop any local unacknowledged receive count for peer without blocking.
+% local
+% !caps: !actors
+% -spec session_pop_pending(pid()) -> integer().
+session_pop_pending(Peer) ->
+    receive
+        {sessionpending, From, Count} when (From =:= Peer) -> Count
+    after 0 ->
+        0
+    end.
+
+%% Batch returned credits by the lane capacity so at most one SessionAck is ever in flight per lane
+%% and endpoint mailbox occupancy never exceeds capacity + 2 (so capacity 2 fits ALIEN_ACR_MAX_MBOX=4).
+% local
+% !caps: !actors
+% -spec session_return_credit(pid(), pid(), pid(), integer()) -> boolean().
+session_return_credit(Owner, Peer, PeerId, Cap) ->
+    case (Cap =< 1) of
+        true ->
+            (Peer ! {sessionack, self(), 1}),
+            true;
+        false ->
+            N = al_wrap((session_pop_pending(Peer) + 1)),
+            case (N >= Cap) of
+                true ->
+                    (Peer ! {sessionack, self(), N}),
+                    true;
+                false ->
+                    (Owner ! {sessionpending, PeerId, N}),
+                    true
+            end
     end.
 
 %% Spend one outgoing credit before sending a frame; record peer DOWN if observed.
@@ -195,19 +236,22 @@ session_send(Endpoint, Value) ->
         false -> nil
     end.
 
-%% Receive the next frame from a monitored peer, returning one credit. A choice
+%% Receive the next frame from a monitored peer, returning batched credit. A choice
 %% in a data step is an error, rather than a message to skip past.
 % !caps: !actors
 % -spec session_recv(sessionpeer(A, B)) -> sessionresult(A).
 session_recv(Endpoint) ->
+    Owner = sessionpeer_local(Endpoint),
     Peer = sessionpeer_remote(Endpoint),
-    case (not (self() =:= sessionpeer_local(Endpoint))) of
+    PeerId = sessionpeer_remote_id(Endpoint),
+    Cap = sessionpeer_capacity(Endpoint),
+    case (not (self() =:= Owner)) of
         true -> make_sessionclosed('not-owner');
         false ->
             receive
-                {sessiondata, From, Value} when (From =:= Peer) -> (Peer ! {sessionack, self(), 1}),
+                {sessiondata, From, Value} when (From =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
                 make_sessionreply(Value);
-                {select, From_1, _} when (From_1 =:= Peer) -> (Peer ! {sessionack, self(), 1}),
+                {select, From_1, _} when (From_1 =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
                 make_sessionclosed(protocol);
                 {sessionpeerdown, From_2, Reason} when (From_2 =:= Peer) -> session_drain_acks(Peer),
                 make_sessionclosed(Reason);
@@ -227,18 +271,21 @@ session_select(Endpoint, Right) ->
         false -> nil
     end.
 
-%% Accept the peer's choice, returning one credit, or report a wrong step or peer exit.
+%% Accept the peer's choice, returning batched credit, or report a wrong step or peer exit.
 % !caps: !actors
 % -spec session_offer(sessionpeer(A, B)) -> offer() | sessionclosed().
 session_offer(Endpoint) ->
+    Owner = sessionpeer_local(Endpoint),
     Peer = sessionpeer_remote(Endpoint),
-    case (not (self() =:= sessionpeer_local(Endpoint))) of
+    PeerId = sessionpeer_remote_id(Endpoint),
+    Cap = sessionpeer_capacity(Endpoint),
+    case (not (self() =:= Owner)) of
         true -> make_sessionclosed('not-owner');
         false ->
             receive
-                {select, From, Right} when (From =:= Peer) -> (Peer ! {sessionack, self(), 1}),
+                {select, From, Right} when (From =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
                 make_offer(Right);
-                {sessiondata, From_1, _} when (From_1 =:= Peer) -> (Peer ! {sessionack, self(), 1}),
+                {sessiondata, From_1, _} when (From_1 =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
                 make_sessionclosed(protocol);
                 {sessionpeerdown, From_2, Reason} when (From_2 =:= Peer) -> session_drain_acks(Peer),
                 make_sessionclosed(Reason);
@@ -264,8 +311,9 @@ session_join_peer(Peer) ->
             false -> make_sessionclosed(Reason_1)
         end;
         {sessionack, From_2, _} when (From_2 =:= Peer) -> session_join_peer(Peer);
-        {sessiondata, From_3, _} when (From_3 =:= Peer) -> session_join_peer(Peer);
-        {select, From_4, _} when (From_4 =:= Peer) -> session_join_peer(Peer)
+        {sessionpending, From_3, _} when (From_3 =:= Peer) -> session_join_peer(Peer);
+        {sessiondata, From_4, _} when (From_4 =:= Peer) -> session_join_peer(Peer);
+        {select, From_5, _} when (From_5 =:= Peer) -> session_join_peer(Peer)
     end.
 
 %% Finish a local session cleanly when the owner ends on send/select, draining
@@ -279,12 +327,10 @@ session_close(Endpoint) ->
         false -> session_join_peer(Peer)
     end.
 
-make_boundedchan(Owner, Peer, Ctrl, Capacity) -> #boundedchan{owner = Owner, peer = Peer, ctrl = Ctrl, capacity = Capacity}.
+make_boundedchan(Owner, Ctrl, Capacity) -> #boundedchan{owner = Owner, ctrl = Ctrl, capacity = Capacity}.
 boundedchan_p(X) -> is_record(X, boundedchan).
 boundedchan_owner(#boundedchan{owner = Val}) -> Val.
 boundedchan_with_owner(Rec, Val) -> Rec#boundedchan{owner = Val}.
-boundedchan_peer(#boundedchan{peer = Val}) -> Val.
-boundedchan_with_peer(Rec, Val) -> Rec#boundedchan{peer = Val}.
 boundedchan_ctrl(#boundedchan{ctrl = Val}) -> Val.
 boundedchan_with_ctrl(Rec, Val) -> Rec#boundedchan{ctrl = Val}.
 boundedchan_capacity(#boundedchan{capacity = Val}) -> Val.
@@ -299,6 +345,33 @@ boundedreceiver_with_ctrl(Rec, Val) -> Rec#boundedreceiver{ctrl = Val}.
 boundedreceiver_batch(#boundedreceiver{batch = Val}) -> Val.
 boundedreceiver_with_batch(Rec, Val) -> Rec#boundedreceiver{batch = Val}.
 
+%% Return t iff the coordinator holds an unacknowledged producer send waiting for credit.
+% local
+% -spec pending_send_p(pendingsend(A)) -> boolean().
+pending_send_p(Ps) ->
+    case Ps of
+        {haspendingsend, _} -> true;
+        {nopendingsend} -> nil;
+        _ -> nil
+    end.
+
+%% After the producer exits without completing EOF, wait until a free slot is guaranteed (via credit
+%% return if sent is nil), deliver BoundedAbort once, and exit once the consumer exits.
+% local
+% !caps: !actors
+% -spec chan_ctrl_owner_dead(pid(), atom(), boolean()) -> boolean().
+chan_ctrl_owner_dead(Worker, Reason, Sent) ->
+    receive
+        {chancredit, From, _} when (From =:= Worker) -> case al_truthy(Sent) of
+            true -> chan_ctrl_owner_dead(Worker, Reason, true);
+            false ->
+                (Worker ! {boundedabort, Reason}),
+                chan_ctrl_owner_dead(Worker, Reason, true)
+        end;
+        {chandrained, From_1} when (From_1 =:= Worker) -> chan_ctrl_owner_dead(Worker, Reason, true);
+        [down, From_2, _] when (From_2 =:= Worker) -> true
+    end.
+
 %% After the consumer dies, immediately answer further sends with SessionClosed
 %% and exit once the producer closes or terminates.
 % local
@@ -306,7 +379,7 @@ boundedreceiver_with_batch(Rec, Val) -> Rec#boundedreceiver{batch = Val}.
 % -spec chan_ctrl_dead(pid(), atom()) -> boolean().
 chan_ctrl_dead(Owner, Reason) ->
     receive
-        {chansendreq, Reply} -> (Reply ! {chanack, self(), make_sessionclosed(Reason)}),
+        {chansendreq, Reply, _} -> (Reply ! {chanack, self(), make_sessionclosed(Reason)}),
         chan_ctrl_dead(Owner, Reason);
         {chanclosereq, Reply_1} -> (Reply_1 ! {chanack, self(), make_sessionclosed(Reason)}),
         true;
@@ -315,66 +388,81 @@ chan_ctrl_dead(Owner, Reason) ->
         [down, From, _] when (From =:= Owner) -> true
     end.
 
-%% Wait for both consumer EOF acknowledgement and exit before answering close.
+%% Wait for consumer exit after BoundedEnd has already been delivered atomically by the coordinator.
+%% If the producer dies first, the consumer already has BoundedEnd in its mailbox and exits cleanly.
 % local
 % !caps: !actors
-% -spec chan_ctrl_joining(pid(), pid(), boolean(), atom() | nil, boolean()) -> boolean().
-chan_ctrl_joining(Owner, Worker, Drained, DownReason, JoinWaiting) ->
-    case (al_truthy(JoinWaiting) andalso (not (DownReason =:= nil orelse DownReason =:= []))) of
-        true ->
-            case (al_truthy(Drained) andalso (DownReason =:= normal)) of
-                true -> (Owner ! {chanack, self(), true});
-                false -> (Owner ! {chanack, self(), make_sessionclosed(DownReason)})
-            end,
-            true;
-        false ->
-            receive
-                {chanjoinreq, _} -> chan_ctrl_joining(Owner, Worker, Drained, DownReason, true);
-                {chancredit, From, _} when (From =:= Worker) -> chan_ctrl_joining(Owner, Worker, Drained, DownReason, JoinWaiting);
-                {chandrained, From_1} when (From_1 =:= Worker) -> chan_ctrl_joining(Owner, Worker, true, DownReason, JoinWaiting);
-                [down, From_2, Reason] when (From_2 =:= Worker) -> chan_ctrl_joining(Owner, Worker, Drained, Reason, JoinWaiting);
-                [down, From_3, _] when (From_3 =:= Owner) -> true
-            end
+% -spec chan_ctrl_joining(pid(), pid(), boolean()) -> boolean().
+chan_ctrl_joining(Owner, Worker, Drained) ->
+    receive
+        {chancredit, From, _} when (From =:= Worker) -> chan_ctrl_joining(Owner, Worker, Drained);
+        {chandrained, From_1} when (From_1 =:= Worker) -> chan_ctrl_joining(Owner, Worker, true);
+        [down, From_2, Reason] when (From_2 =:= Worker) -> case (al_truthy(Drained) andalso (Reason =:= normal)) of
+            true -> (Owner ! {chanack, self(), true});
+            false -> (Owner ! {chanack, self(), make_sessionclosed(Reason)})
+        end,
+        true;
+        [down, From_3, _] when (From_3 =:= Owner) -> true
     end.
 
-%% Coordinate bounded channel credits and consumer failure notifications so the
-%% producer mailbox never fills with credit messages and never loses DOWN.
+%% Receive the next control or lifecycle event for the bounded channel coordinator.
 % local
 % !caps: !actors
-% -spec chan_ctrl_loop(pid(), pid(), integer(), boolean(), boolean()) -> boolean().
-chan_ctrl_loop(Owner, Worker, Credits, WaitingSend, WaitingClose) ->
-    case (al_truthy(WaitingSend) andalso (Credits > 0)) of
-        true -> (Owner ! {chanack, self(), true}),
-        chan_ctrl_loop(Owner, Worker, al_wrap((Credits - 1)), nil, nil);
-        false -> case (al_truthy(WaitingClose) andalso (Credits > 0)) of
-            true -> (Owner ! {chanack, self(), true}),
-            chan_ctrl_joining(Owner, Worker, nil, nil, nil);
-            false -> receive
-                {chansendreq, Reply} -> case (Credits > 0) of
-                    true ->
-                        (Reply ! {chanack, self(), true}),
-                        chan_ctrl_loop(Owner, Worker, al_wrap((Credits - 1)), nil, nil);
-                    false -> chan_ctrl_loop(Owner, Worker, Credits, true, nil)
-                end;
-                {chanclosereq, Reply_1} -> case (Credits > 0) of
-                    true ->
-                        (Reply_1 ! {chanack, self(), true}),
-                        chan_ctrl_joining(Owner, Worker, nil, nil, nil);
-                    false -> chan_ctrl_loop(Owner, Worker, Credits, nil, true)
-                end;
-                {chancredit, From, Count} when (From =:= Worker) -> chan_ctrl_loop(Owner, Worker, al_wrap((Credits + Count)), WaitingSend, WaitingClose);
-                [down, From_1, Reason] when (From_1 =:= Worker) -> case al_truthy(WaitingClose) of
-                    true -> (Owner ! {chanack, self(), make_sessionclosed(Reason)}),
-                    true;
-                    false -> case al_truthy(WaitingSend) of
-                        true -> (Owner ! {chanack, self(), make_sessionclosed(Reason)}),
-                        chan_ctrl_dead(Owner, Reason);
-                        false -> chan_ctrl_dead(Owner, Reason)
-                    end
-                end;
-                [down, From_2, _] when (From_2 =:= Owner) -> true
+% -spec chan_ctrl_recv(pid(), pid(), integer(), pendingsend(A), boolean()) -> boolean().
+chan_ctrl_recv(Owner, Worker, Credits, PendingSend, WaitingClose) ->
+    receive
+        {chansendreq, Reply, Value} -> case (Credits > 0) of
+            true ->
+                (Worker ! {boundeditem, Value}),
+                (Reply ! {chanack, self(), true}),
+                chan_ctrl_loop(Owner, Worker, al_wrap((Credits - 1)), {nopendingsend}, nil);
+            false -> chan_ctrl_loop(Owner, Worker, Credits, {haspendingsend, Value}, nil)
+        end;
+        {chanclosereq, _Reply} -> case (Credits > 0) of
+            true ->
+                (Worker ! {boundedend}),
+                chan_ctrl_joining(Owner, Worker, nil);
+            false -> chan_ctrl_loop(Owner, Worker, Credits, {nopendingsend}, true)
+        end;
+        {chancredit, From, Count} when (From =:= Worker) -> chan_ctrl_loop(Owner, Worker, al_wrap((Credits + Count)), PendingSend, WaitingClose);
+        [down, From_1, Reason] when (From_1 =:= Worker) -> case al_truthy(WaitingClose) of
+            true -> (Owner ! {chanack, self(), make_sessionclosed(Reason)}),
+            true;
+            false -> case al_truthy(pending_send_p(PendingSend)) of
+                true -> (Owner ! {chanack, self(), make_sessionclosed(Reason)}),
+                chan_ctrl_dead(Owner, Reason);
+                false -> chan_ctrl_dead(Owner, Reason)
             end
+        end;
+        [down, From_2, Reason_1] when (From_2 =:= Owner) -> case (Credits > 0) of
+            true ->
+                (Worker ! {boundedabort, Reason_1}),
+                chan_ctrl_owner_dead(Worker, Reason_1, true);
+            false -> chan_ctrl_owner_dead(Worker, Reason_1, nil)
         end
+    end.
+
+%% Coordinate bounded channel credits and atomic frame/EOF handoff so credits never leak when a
+%% producer raises or dies, consumer mailboxes never exceed capacity, and neither side is orphaned.
+% local
+% !caps: !actors
+% -spec chan_ctrl_loop(pid(), pid(), integer(), pendingsend(A), boolean()) -> boolean().
+chan_ctrl_loop(Owner, Worker, Credits, PendingSend, WaitingClose) ->
+    case PendingSend of
+        {haspendingsend, Value} -> case (Credits > 0) of
+            true ->
+                (Worker ! {boundeditem, Value}),
+                (Owner ! {chanack, self(), true}),
+                chan_ctrl_loop(Owner, Worker, al_wrap((Credits - 1)), {nopendingsend}, nil);
+            false -> chan_ctrl_recv(Owner, Worker, Credits, PendingSend, nil)
+        end;
+        {nopendingsend} -> case (al_truthy(WaitingClose) andalso (Credits > 0)) of
+            true ->
+                (Worker ! {boundedend}),
+                chan_ctrl_joining(Owner, Worker, nil);
+            false -> chan_ctrl_recv(Owner, Worker, Credits, PendingSend, WaitingClose)
+        end;
+        _ -> nil
     end.
 
 %% Start a private consumer and credit coordinator. Consumer credit returns are
@@ -391,19 +479,19 @@ bounded_chan_new(Capacity, Consume) ->
             Ctrl = spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Owner),
     receive
         {chanbind, Worker} -> erlang:monitor(process, Worker),
-        chan_ctrl_loop(Owner, Worker, Capacity, nil, nil);
+        chan_ctrl_loop(Owner, Worker, Capacity, {nopendingsend}, nil);
         [down, From, _] when (From =:= Owner) -> true
     end end, nil) end),
             Worker_1 = spawn(fun() -> al_apply(fun() -> Reader = self(),
     Consume(make_boundedreceiver(Reader, Ctrl, Batch)) end, nil) end),
             Peer = Worker_1,
             erlang:monitor(process, Ctrl),
-            (Ctrl ! {chanbind, Worker_1}),
-            make_boundedchan(Owner, Peer, Ctrl, Capacity)
+            (Ctrl ! {chanbind, Peer}),
+            make_boundedchan(Owner, Ctrl, Capacity)
     end.
 
-%% Enqueue an item, blocking only when no credit is available. Repeated sends
-%% after SessionClosed return SessionClosed immediately without blocking.
+%% Atomically enqueue an item through the coordinator, blocking only when no credit is available.
+%% Repeated sends after SessionClosed return SessionClosed immediately without blocking.
 % !caps: !actors
 % -spec bounded_chan_send(boundedchan(A), A) -> boolean() | sessionclosed().
 bounded_chan_send(Ch, Value) ->
@@ -412,16 +500,10 @@ bounded_chan_send(Ch, Value) ->
     case (not (self() =:= Owner)) of
         true -> make_sessionclosed('not-owner');
         false ->
-            (Ctrl ! {chansendreq, Owner}),
-            Res = receive
+            (Ctrl ! {chansendreq, Owner, Value}),
+            receive
                 {chanack, From, Result} when (From =:= Ctrl) -> Result;
                 [down, From_1, Reason] when (From_1 =:= Ctrl) -> make_sessionclosed(Reason)
-            end,
-            case al_truthy(sessionclosed_p(Res)) of
-                true -> Res;
-                false ->
-                    (boundedchan_peer(Ch) ! {boundeditem, Value}),
-                    true
             end
     end.
 
@@ -437,7 +519,7 @@ bounded_pop_pending() ->
     end.
 
 %% Consume the next item in FIFO order, batching credit returns so at most
-%% two credit messages can be in flight at once. EOF is final.
+%% two credit messages can be in flight at once. EOF and producer abort are final.
 % !caps: !actors
 % -spec bounded_chan_recv(boundedreceiver(A)) -> sessionresult(A).
 bounded_chan_recv(Receiver) ->
@@ -460,12 +542,14 @@ bounded_chan_recv(Receiver) ->
                 make_sessionreply(Value);
                 {boundedend} -> bounded_pop_pending(),
                 (Ctrl ! {chandrained, self()}),
-                make_sessionclosed(closed)
+                make_sessionclosed(closed);
+                {boundedabort, Reason} -> bounded_pop_pending(),
+                make_sessionclosed(Reason)
             end
     end.
 
-%% Send credited EOF and join the consumer. Closing after SessionClosed
-%% returns SessionClosed immediately without blocking and cleans up the coordinator.
+%% Atomically send credited EOF through the coordinator and join the consumer. Closing after
+%% SessionClosed returns SessionClosed immediately without blocking and cleans up the coordinator.
 % !caps: !actors
 % -spec bounded_chan_close(boundedchan(A)) -> boolean() | sessionclosed().
 bounded_chan_close(Ch) ->
@@ -476,20 +560,9 @@ bounded_chan_close(Ch) ->
         false ->
             (Ctrl ! {chanclosereq, Owner}),
             receive
-                {chanack, From, Res} when (From =:= Ctrl) -> case al_truthy(sessionclosed_p(Res)) of
-                    true ->
-                        await_down(Ctrl),
-                        Res;
-                    false ->
-                        (boundedchan_peer(Ch) ! {boundedend}),
-                        (Ctrl ! {chanjoinreq, Owner}),
-                        receive
-                            {chanack, Jfrom, Done} when (Jfrom =:= Ctrl) -> await_down(Ctrl),
-                            Done;
-                            [down, Jfrom_1, Reason] when (Jfrom_1 =:= Ctrl) -> make_sessionclosed(Reason)
-                        end
-                end;
-                [down, From_1, Reason_1] when (From_1 =:= Ctrl) -> make_sessionclosed(Reason_1)
+                {chanack, From, Res} when (From =:= Ctrl) -> await_down(Ctrl),
+                Res;
+                [down, From_1, Reason] when (From_1 =:= Ctrl) -> make_sessionclosed(Reason)
             end
     end.
 

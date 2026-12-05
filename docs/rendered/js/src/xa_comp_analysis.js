@@ -5058,13 +5058,17 @@ function xaMacTopNeedsP(forms) {
         al_equal(hn, "type") ||
         al_equal(hn, "trait") ||
         al_equal(hn, "impl") ||
-        al_equal(hn, "__xa_type_meta") ||
         al_equal(hn, "def") ||
         al_equal(hn, "def-") ||
         al_equal(hn, "__xa_mod_priv_meta") ||
         al_equal(hn, "__xa_mod_top"))) {
         return true;
-      } else if ((al_equal(hn, "export") || al_equal(hn, "extern-c") || al_equal(hn, "export-c"))) {
+      } else if ((al_equal(hn, "export") ||
+        al_equal(hn, "extern-c") ||
+        al_equal(hn, "export-c") ||
+        al_equal(hn, "__xa_type_meta") ||
+        al_equal(hn, "__xa_struct_meta") ||
+        al_equal(hn, "__xa_data_meta"))) {
         return xaMacTopNeedsP(tail(forms));
       } else if ((al_equal(hn, "defun") || al_equal(hn, "defun-local"))) {
         const sig = xaSplitDefunSig(tail(tail(tail(f))));
@@ -16762,12 +16766,7 @@ function xaDefHdrName(hdr) {
 function xaTaHasAliasP(forms, ifm) {
   if (pairp(forms)) {
     const f = head(forms);
-    if ((pairp(f) &&
-      symbolp(head(f)) &&
-      al_truthy((() => {
-        const hn = stringDowncase(al_str(head(f)));
-        return (al_equal(hn, "type") || al_equal(hn, "__xa_type_meta"));
-      })()))) {
+    if ((pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "type"))) {
       return true;
     } else {
       return xaTaHasAliasP(tail(forms), ifm);
@@ -17740,14 +17739,15 @@ function xaTaRwTopLoop(forms, sdmap, declstbl, tamap, tlim, acc) {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)))) {
       const hn = stringDowncase(al_str(head(f)));
-      if ((al_equal(hn, "type") || al_equal(hn, "__xa_type_meta"))) {
+      if (al_equal(hn, "type")) {
         return xaTaRwTopLoop(tail(forms), sdmap, declstbl, tamap, tlim, acc);
       } else if ((al_equal(hn, "export") ||
         al_equal(hn, "extern-c") ||
         al_equal(hn, "export-c") ||
         al_equal(hn, "__xa_mod_priv_meta") ||
         al_equal(hn, "__xa_struct_meta") ||
-        al_equal(hn, "__xa_data_meta"))) {
+        al_equal(hn, "__xa_data_meta") ||
+        al_equal(hn, "__xa_type_meta"))) {
         return xaTaRwTopLoop(tail(forms), sdmap, declstbl, tamap, tlim, cons(f, acc));
       } else if (al_equal(hn, "__xa_mod_top")) {
         const ni = xaTaRwExprEval(nth(2n, f), null, sdmap, tamap, tlim, null);
