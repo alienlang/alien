@@ -174,6 +174,10 @@
                  ((equal name "t42_acr_sessions") (cons (cons "ALIEN_ACR_MAX_LIVE" "256") env0))
                  (t env0)))
          (t56-p (equal name "t56_acr_io_uring_reactor"))
+         ;; t_r16_iouring_shutwr_udp_rebind runs its O1/O2 cells on io_uring (DEFER_TASKRUN when available), its
+         ;; O2 uring coop cells on cooperative rings, and its O2 epoll cells on epoll.
+         (r16-p (equal name "t_r16_iouring_shutwr_udp_rebind"))
+         (coop-p (equal tier "O2 uring coop"))
          (dedicated-p (equal tier "O2 dedicated migrate"))
          (inline-migrate-p (equal tier "O2 inline migrate"))
          (migration-p (or dedicated-p inline-migrate-p))
@@ -184,18 +188,21 @@
                   (run-fixture-bin bin nil (list (cons "T56_PROBE_ONLY" (if dedicated-p "1" "multi"))) 10)
                   nil))
          (ring-p (and probe-p (fx= (at probe 0) 0) (equal (s/trim (at probe 1)) "1")))
-         (env (if t56-p
-                (append (list (cons "ALIEN_ACR_IO_URING" (if epoll-p "0" "1"))
-                              (cons "ALIEN_ACR_REACTORS" (if dedicated-p "1" ""))
-                              (cons "T56_PROBE_ONLY" "0")
-                              (cons "T56_REQUIRE_URING" (if migration-p "1" "0"))
-                              (cons "T56_REQUIRE_MULTI" (if (and ring-p (not dedicated-p)) "1" "0"))
-                              (cons "T56_MIGRATE" (if migration-p "1" "0"))
-                              (cons "ALIEN_ACR_TEST_URING_GEN" "2147483645")
-                              (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER"
-                                (cond (dedicated-p "3") (inline-migrate-p "2") (t "0"))))
-                        base-env)
-                base-env))
+         (env (cond
+                (t56-p
+                 (append (list (cons "ALIEN_ACR_IO_URING" (if epoll-p "0" "1"))
+                               (cons "ALIEN_ACR_REACTORS" (if dedicated-p "1" ""))
+                               (cons "T56_PROBE_ONLY" "0")
+                               (cons "T56_REQUIRE_URING" (if migration-p "1" "0"))
+                               (cons "T56_REQUIRE_MULTI" (if (and ring-p (not dedicated-p)) "1" "0"))
+                               (cons "T56_MIGRATE" (if migration-p "1" "0"))
+                               (cons "ALIEN_ACR_TEST_URING_GEN" "2147483645")
+                               (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER"
+                                 (cond (dedicated-p "3") (inline-migrate-p "2") (t "0"))))
+                         base-env))
+                (r16-p (cons (cons "ALIEN_ACR_IO_URING" (if epoll-p "0" "1"))
+                             (if coop-p (cons (cons "ALIEN_ACR_IO_URING_DEFER" "0") base-env) base-env)))
+                (t base-env)))
          (args (if (or budget1-p t56-p) (list "--gc-size" "65536") nil))
          (tag (cat name " [" tier " W=" (str workers) (if budget1-p " B=1 GC64K" "") (if small-stack-p " STACK=64K" "") "]"))
          (key (cat name ":" tier ":" (str workers)))
@@ -284,12 +291,18 @@
        (if (fx= (at c2 0) 0)
          (let* ((b (run-acr-matrix-cell t1 name tier2 bin-o2 1 stress-p verbose (make-map)))
                 (r (run-acr-matrix-cell (car b) name tier2 bin-o2 4 stress-p verbose (cdr b))))
-           (if (equal name "t56_acr_io_uring_reactor")
-             (let* ((e1 (run-acr-matrix-cell (car r) name "O2 epoll" bin-o2 1 nil verbose (cdr r)))
-                    (e4 (run-acr-matrix-cell (car e1) name "O2 epoll" bin-o2 4 nil verbose (cdr e1)))
-                    (d (run-acr-matrix-cell (car e4) name "O2 dedicated migrate" bin-o2 1 nil verbose (cdr e4))))
-               (car (run-acr-matrix-cell (car d) name "O2 inline migrate" bin-o2 1 nil verbose (cdr d))))
-             (car r)))
+           (cond
+             ((equal name "t56_acr_io_uring_reactor")
+              (let* ((e1 (run-acr-matrix-cell (car r) name "O2 epoll" bin-o2 1 nil verbose (cdr r)))
+                     (e4 (run-acr-matrix-cell (car e1) name "O2 epoll" bin-o2 4 nil verbose (cdr e1)))
+                     (d (run-acr-matrix-cell (car e4) name "O2 dedicated migrate" bin-o2 1 nil verbose (cdr e4))))
+                (car (run-acr-matrix-cell (car d) name "O2 inline migrate" bin-o2 1 nil verbose (cdr d)))))
+             ((equal name "t_r16_iouring_shutwr_udp_rebind")
+              (let* ((c1 (run-acr-matrix-cell (car r) name "O2 uring coop" bin-o2 1 nil verbose (cdr r)))
+                     (c4 (run-acr-matrix-cell (car c1) name "O2 uring coop" bin-o2 4 nil verbose (cdr c1)))
+                     (e1 (run-acr-matrix-cell (car c4) name "O2 epoll" bin-o2 1 nil verbose (cdr c4))))
+                (car (run-acr-matrix-cell (car e1) name "O2 epoll" bin-o2 4 nil verbose (cdr e1)))))
+             (t (car r))))
          (record-fail t1 (cat "compile " name " [" tier2 "]")
            (cat "rc=" (str (at c2 0)) " " (short-diag (at c2 1) (at c2 2)))))))))
 
@@ -667,6 +680,7 @@
                                  "t59_acr_ring_handoff"
                                  "t54_acr_dio_hol_isolation"
                                  "t56_acr_io_uring_reactor"
+                                 "t_r16_iouring_shutwr_udp_rebind"
                                  "t19_acr_bugs_regress"
                                  "t_bug_m4_acr_concurrency"
                                  "t20_acr_hardening_regress"
