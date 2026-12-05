@@ -850,7 +850,7 @@
     (let ((pfx (if (and (stringp prefix) (fx> (len prefix) 0)) prefix "alien")))
       (if (not (valid-prefix-p pfx))
         nil
-        (let* ((script "IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 700 -- \"$d\" && printf '%s' \"$d\"")
+        (let* ((script "IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod -- 700 \"$d\" && printf '%s' \"$d\"")
                (ex (sys-exec (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c" script "_" pfx) ""))
                (out (chomp-nl (cadr ex))))
           (if (and (fx= (car ex) 0) (fx> (len out) 0)) out nil)))))
@@ -878,7 +878,7 @@
         (error "with-temp-dir: failed to create temporary directory")
         (let* ((tdir (if (stringp dir) dir ""))
                (tr (xa-try (lambda () (funcall thunk tdir))))
-               (_ch (sys-exec (list "chmod" "-R" "u+rwx" "--" tdir) ""))
+               (_ch (sys-exec (list "chmod" "-R" "--" "u+rwx" tdir) ""))
                (_rm (rm-rf tdir))
                (left (not (null (sys-lstat tdir)))))
           (cond
