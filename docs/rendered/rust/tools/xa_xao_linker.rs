@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 697 fns, 0 structs | 195 effectful]
-// effects: sys-exec=37, spawn=7, pmap=2
+// [Alien pure view (rust) | 699 fns, 0 structs | 197 effectful]
+// effects: sys-exec=37, spawn=8, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -8060,9 +8060,8 @@ fn xal_valid_plan_path_p(p: String, cache_dir: String) -> bool {
     }
 }
 
-/// Decode and validate each object path, reporting a cache miss if any path lies outside cache-dir
-/// (e.g. after moving or copying a cache directory) or is absent/inaccessible. Reuses the stat size
-/// to estimate authentication work; the reader still authenticates the bytes it reads.
+/// Decode and validate each object path, rejecting plans copied outside their original cache directory.
+/// Stat only while estimating parallel work; the authenticated reader handles absence on either path.
 // local
 // !caps: (!fs-ro !try)
 fn xal_dec_plan_paths(buf: String, pos: i64, n: i64, rem: i64, cache_dir: String, acc: XalStrList, bytes_left: i64) -> Val {
@@ -8078,6 +8077,8 @@ fn xal_dec_plan_paths(buf: String, pos: i64, n: i64, rem: i64, cache_dir: String
         let (p, np) = xal_read_str_at(buf, pos);
         if (!(al_truthy(xal_valid_plan_path_p(p, cache_dir)))) {
             (None, None, None)
+        } else if (bytes_left == 0) {
+            xal_dec_plan_paths(buf, np, n, al_wrap((rem - 1)), cache_dir, cons(p, acc), 0)
         } else {
             let st = xal_stat_quiet(p);
             if st.is_none() {
@@ -8110,7 +8111,7 @@ pub fn xal_try_load_plan_par(key: Val, plan_path: Val, mkey: Val, cache_dir: Val
             if ((cnt < 0) || (cnt > 1000000)) {
                 panic!("{}", "Invalid _plan_v2.bin entry count");
             } else {
-                let (paths, ok, parallel_work) = xal_dec_plan_paths(buf, 76, buf.len(), cnt, cache_dir, None, 4194304);
+                let (paths, ok, parallel_work) = xal_dec_plan_paths(buf, 76, buf.len(), cnt, cache_dir, None, (if ((workers > 1) && (cnt >= 16)) { 4194304 } else { 0 }));
                 if (!al_truthy(ok)) {
                     (None, None, None, None)
                 } else {
@@ -12044,7 +12045,7 @@ pub fn xal_preflight_build(cache_dir: Val, out_elf: Val) -> Val {
                 (sym("fallback"), None, None, None, None)
             } else {
                 let (need_tmp, need_old) = xal_cache_reap_needs(cdir_r);
-                let script = concat("set -eu; umask 077; LC_ALL=C; export LC_ALL; ", "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; ", "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "[ ! -L \"$cur\" ] || return 1; done; return 0; }; ", xal_sh_me_script(), xal_pgsafe_defs_script(), "chk_pfx \"$rc\" && chk_pfx \"$cdir\" || exit 11; ", "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; ", "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; ", "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; ", "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; ", "_n_c=0; _p=$cdir; while :; do set -- \"$@\" \"$_p\"; _n_c=$((_n_c+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_k=0; _p=$kdir; while :; do set -- \"$@\" \"$_p\"; _n_k=$((_n_k+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_e=0; _over=0; ", "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do ", "[ -e \"$_e\" ] || [ -L \"$_e\" ] || continue; ", "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; ", "set -- \"$@\" \"$_e\"; done; ", "if [ \"$_over\" -eq 1 ]; then exit 10; fi; ", "_st=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null) || exit 10; ", "_nl=$(printf '\\n_'); _nl=${_nl%_}; ", "_k=0; _e1=$((4+_n_c)); _e2=$((_e1+_n_k)); _e3=$((_e2+_n_o)); _ou=; _oa=; ", "chk_anc() { [ \"$_f\" = directory ] || exit $2; ", "[ \"$_u\" = \"$me\" ] || [ \"$_u\" = 0 ] || exit $2; ", "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; ", "set -f; IFS=$_nl; for _ln in $_st; do _k=$((_k+1)); [ $# -gt 0 ] || exit 10; ", "_u=${_ln%% *}; _r=${_ln#* }; _a=${_r%% *}; _r=${_r#* }; _h=${_r%% *}; _f=${_r#* }; ", "if [ \"$_k\" -eq 1 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && { [ \"$_a\" = 700 ] || [ \"$_a\" = 2700 ]; } || exit 11; ", "elif [ \"$_k\" -eq 2 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] || exit 12; ", "elif [ \"$_k\" -eq 3 ]; then [ \"$_u\" = \"$me\" ] && [ $((0$_a & 077)) -eq 0 ] && [ \"$_h\" = 1 ] && ", "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 12; ", "elif [ \"$_k\" -eq 4 ]; then [ \"$_f\" = directory ] || exit 13; _ou=$_u; _oa=$_a; ", "elif [ \"$_k\" -le \"$_e1\" ]; then chk_anc \"$1\" 11; ", "elif [ \"$_k\" -le \"$_e2\" ]; then chk_anc \"$1\" 12; ", "elif [ \"$_k\" -le \"$_e3\" ]; then chk_anc \"$1\" 13; ", "else [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] && [ \"$_h\" = 1 ] && ", "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 11; fi; ", "shift; done; unset IFS; set +f; ", "[ \"$_k\" -eq $((_e3+_n_e)) ] && [ $# -eq 0 ] || exit 10; ", "directory=$cdir; ", (if al_truthy(need_tmp) { xal_reap_stale_tmps_script() } else { "" }), (if al_truthy(need_old) { xal_reap_old_format_script() } else { "" }), "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then ", "printf 'P%s' \"$odir\"; ", "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi");
+                let script = concat("set -eu; umask 077; LC_ALL=C; export LC_ALL; ", "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; ", "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "[ ! -L \"$cur\" ] || return 1; done; return 0; }; ", xal_sh_me_script(), xal_pgsafe_defs_script(), "chk_pfx \"$rc\" && { [ \"$rc\" = \"$cdir\" ] || chk_pfx \"$cdir\"; } || exit 11; ", "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; ", "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; ", "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; ", "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; ", "_n_c=0; _p=$cdir; while :; do set -- \"$@\" \"$_p\"; _n_c=$((_n_c+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_k=0; _p=$kdir; while :; do set -- \"$@\" \"$_p\"; _n_k=$((_n_k+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_e=0; _over=0; ", "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do ", "case \"${_e##*/}\" in '*'|'.[!.]*'|'..?*') [ -e \"$_e\" ] || [ -L \"$_e\" ] || continue;; esac; ", "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; ", "set -- \"$@\" \"$_e\"; done; ", "if [ \"$_over\" -eq 1 ]; then exit 10; fi; ", "_st=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null) || exit 10; ", "_nl=$(printf '\\n_'); _nl=${_nl%_}; ", "_k=0; _e1=$((4+_n_c)); _e2=$((_e1+_n_k)); _e3=$((_e2+_n_o)); _ou=; _oa=; ", "chk_anc() { [ \"$_f\" = directory ] || exit $2; ", "[ \"$_u\" = \"$me\" ] || [ \"$_u\" = 0 ] || exit $2; ", "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; ", "set -f; IFS=$_nl; for _ln in $_st; do _k=$((_k+1)); [ $# -gt 0 ] || exit 10; ", "_u=${_ln%% *}; _r=${_ln#* }; _a=${_r%% *}; _r=${_r#* }; _h=${_r%% *}; _f=${_r#* }; ", "if [ \"$_k\" -eq 1 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && { [ \"$_a\" = 700 ] || [ \"$_a\" = 2700 ]; } || exit 11; ", "elif [ \"$_k\" -eq 2 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] || exit 12; ", "elif [ \"$_k\" -eq 3 ]; then [ \"$_u\" = \"$me\" ] && [ $((0$_a & 077)) -eq 0 ] && [ \"$_h\" = 1 ] && ", "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 12; ", "elif [ \"$_k\" -eq 4 ]; then [ \"$_f\" = directory ] || exit 13; _ou=$_u; _oa=$_a; ", "elif [ \"$_k\" -le \"$_e1\" ]; then chk_anc \"$1\" 11; ", "elif [ \"$_k\" -le \"$_e2\" ]; then chk_anc \"$1\" 12; ", "elif [ \"$_k\" -le \"$_e3\" ]; then chk_anc \"$1\" 13; ", "else [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] && [ \"$_h\" = 1 ] && ", "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 11; fi; ", "shift; done; unset IFS; set +f; ", "[ \"$_k\" -eq $((_e3+_n_e)) ] && [ $# -eq 0 ] || exit 10; ", "directory=$cdir; ", (if al_truthy(need_tmp) { xal_reap_stale_tmps_script() } else { "" }), (if al_truthy(need_old) { xal_reap_old_format_script() } else { "" }), "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then ", "printf 'P%s' \"$odir\"; ", "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi");
                 let res = sys_exec(vec!["/bin/sh", "-c", script, "_", cdir_clean, cdir_r, raw_kd, kdir_r, kf_r, od_r], "");
                 let rc = head(res);
                 let out = head(tail(res));
@@ -12091,6 +12092,50 @@ pub fn xal_cache_dir_access_err(cache_dir: String) -> Val {
     }
 }
 
+/// Run the independent filesystem preflight while the coordinator hashes compiler bytes.
+// local
+// !caps: (!fs-ro !exec !actors !try)
+fn xal_preflight_worker(parent: Pid, cache_dir: String, out_elf: String) -> Val {
+    let res = xa_try(
+        (|| {
+            let (status, dir, key, secret, stage) = xal_preflight_build(cache_dir, out_elf);
+            vec![status, dir, key, secret, stage]
+        })
+    );
+    send(parent, vec![sym("xal-preflight"), self_(), res])
+}
+
+/// Keep the compiler snapshot local; only the small preflight result crosses an actor boundary.
+/// Serial/one-worker builds and small compiler files keep the cheaper sequential path.
+// local
+// !caps: (!fs-ro !exec !actors !try)
+fn xal_preflight_and_key(cache_dir: String, out_elf: String, target: String, tc_mode: String, bytes: String, workers: i64) -> Val {
+    if ((!(workers == 1)) && (bytes.len() >= 4194304)) {
+        let worker = spawn(xal_preflight_worker, vec![self_(), cache_dir, out_elf]);
+        let comp_key = xal_compiler_cache_key_tc(target, tc_mode, bytes);
+        let r = {
+            let __xar_msg = recv(); // recv-match
+            if ((is_vec(__xar_msg) && __xar_msg.len() == 3 && (__xar_msg[0] == sym("xal-preflight"))) &&
+                (|pid, result| (pid == worker))(__xar_msg[1], __xar_msg[2])) {
+                let pid = __xar_msg[1];
+                let result = __xar_msg[2];
+                result
+            } else {
+                None
+            }
+        };
+        if al_eq(al_at(r, 0), sym("ok")) {
+            let p = al_at(r, 1);
+            (al_at(p, 0), al_at(p, 1), al_at(p, 2), al_at(p, 3), al_at(p, 4), comp_key)
+        } else {
+            panic!("{}", al_at(r, 1));
+        }
+    } else {
+        let (pstat, pdir, kp, sec, sinfo) = xal_preflight_build(cache_dir, out_elf);
+        (pstat, pdir, kp, sec, sinfo, None)
+    }
+}
+
 /// Top-level incremental manifest builder with explicit typecheck mode (`""`, `"strict"`, or `"notc"`).
 // !caps: (!io !fs !exec !actors !try)
 pub fn xal_build_manifest_target_tc(manifest_path: Val, out_elf: Val, compiler_bin: Val, cache_dir: Val, wb_pair: Val, target: Val, tc_mode: Val) -> Val {
@@ -12130,7 +12175,7 @@ pub fn xal_build_manifest_target_tc(manifest_path: Val, out_elf: Val, compiler_b
                 } else if al_truthy(ialias) {
                     (None, concat("XAO output aliases a build input: ", ialias))
                 } else {
-                    let (pstat, pdir, kp, sec, sinfo) = xal_preflight_build(cache_dir, out_elf);
+                    let (pstat, pdir, kp, sec, sinfo, pre_key) = xal_preflight_and_key(cache_dir, out_elf, ntgt, tcm, bytes, head(wb_pair));
                     if al_eq(pstat, sym("bad-cache")) {
                         (None, "XAO cache must be a private, user-owned directory containing regular cache files")
                     } else if al_eq(pstat, sym("bad-key")) {
@@ -12138,7 +12183,7 @@ pub fn xal_build_manifest_target_tc(manifest_path: Val, out_elf: Val, compiler_b
                     } else if al_eq(pstat, sym("bad-out")) {
                         (None, "Cannot stage XAO output under an untrusted or inaccessible directory")
                     } else if al_eq(pstat, sym("ok")) {
-                        let key = xal_compiler_cache_key_tc(ntgt, tcm, bytes);
+                        let key = (if al_truthy(pre_key) { pre_key } else { xal_compiler_cache_key_tc(ntgt, tcm, bytes) });
                         let sdir = if (al_truthy(sinfo) && al_eq(al_at(sinfo, 0), sym("stage"))) {
                             al_at(sinfo, 1)
                         } else {
@@ -12154,7 +12199,7 @@ pub fn xal_build_manifest_target_tc(manifest_path: Val, out_elf: Val, compiler_b
                             if al_truthy(serr) {
                                 (None, serr)
                             } else {
-                                let key = xal_compiler_cache_key_tc(ntgt, tcm, bytes);
+                                let key = (if al_truthy(pre_key) { pre_key } else { xal_compiler_cache_key_tc(ntgt, tcm, bytes) });
                                 xal_build_manifest_private(manifest_path, out_elf, vec![None, key, compiler_bin, secret, ntgt, key_path, None, bytes, None, upaths, tcm], private_dir, wb_pair)
                             }
                         }

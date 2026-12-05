@@ -895,8 +895,8 @@
           s
           nil)))))
 
-;; Parse effective UID from /proc/self/status without forking, returning true only when proven non-root.
-(def- xac-proc-euid-nonzero-p () -> bool (!fs-ro !try)
+;; Read the effective UID from procfs, or return nil if it cannot be established without a fork.
+(def- xac-proc-euid () -> any (!fs-ro !try)
   (let ((r (xa-try (lambda () (read-file "/proc/self/status")))))
     (if (not (eq (at r 0) 'ok))
       nil
@@ -912,7 +912,12 @@
               (let* ((p1 (fx+ t1 1))
                      (t2 (bytes-find-byte txt p1 9))
                      (euid (if (fx> t2 p1) (sub txt p1 t2) "")))
-                (and (fx> (len euid) 0) (xac-all-digits-p euid) (not (equal euid "0")))))))))))
+                (if (and (fx> (len euid) 0) (xac-all-digits-p euid)) euid nil)))))))))
+
+;; Restrict the pre-created staging-file path to callers proven not to be root.
+(def- xac-proc-euid-nonzero-p () -> bool (!fs-ro !try)
+  (let ((euid (xac-proc-euid)))
+    (and euid (not (equal euid "0")))))
 
 ;; Check whether Linux kernel fs.protected_symlinks is enabled ("1") via /proc without forking.
 (def- xac-protected-symlinks-p () -> bool (!fs-ro !try)
@@ -1907,6 +1912,66 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
       ((fx= rc 1) "missing")
       (t "untrusted"))))
 
+;; Resolve the client endpoint without a shell, keeping the managed start/stop path separate.
+(def- xac-daemon-client-dir ((opts xac-Opts) (uid str)) -> (xac-Result str) (!fs-ro !exec !try)
+  (let* ((explicit (get opts "daemon-dir"))
+         (xdg (if explicit nil (xac-getenv "XDG_RUNTIME_DIR")))
+         (runtime (if (and xdg (fx> (len xdg) 0)) xdg nil))
+         (raw (or explicit (xac-path-join (or runtime "/tmp") (cat "alien_daemon_" uid)))))
+    (cond
+      ((and explicit (or (fx= (len explicit) 0) (xac-has-bad-path-ctrl-p explicit)))
+       (cons nil "invalid --daemon-dir path"))
+      ((and runtime (xac-has-bad-path-ctrl-p runtime))
+       (cons nil "invalid XDG_RUNTIME_DIR path"))
+      (t
+       (let* ((xdg-link (if runtime (xac-path-symlink-hit runtime) nil))
+              (link (if xdg-link nil (xac-path-symlink-hit raw)))
+              (cwd (if (xac-abs-path-p raw) nil (xac-current-dir))))
+         (cond
+           (xdg-link (cons nil (cat "Security error: refusing symlinked daemon runtime directory: " xdg-link)))
+           (link (cons nil (if explicit
+                            (cat "Security error: refusing symlinked --daemon-dir path: " link)
+                            "untrusted or inaccessible daemon directory")))
+           ((or cwd (xac-abs-path-p raw))
+            (cons t (xac-caller-path cwd (xac-strip-trailing-slashes raw))))
+           (t (cons nil "could not resolve daemon directory"))))))))
+
+;; Fetch ownership, socket mode and the compiler identity in one no-follow stat batch.
+;; sys-lstat lacks uid/dev/ino; canonicalize only the compiler, never the endpoint entries.
+(def- xac-daemon-client-endpoint ((opts xac-Opts) (compiler any)) -> (xac-Result any) (!fs-ro !exec !try)
+  (let* ((uid (or (xac-proc-euid)
+                  (let ((r (sys-exec (list "/usr/bin/id" "-u") "")))
+                    (if (fx= (car r) 0) (xac-trim (cadr r)) nil))))
+         (comp (if compiler (xac-realpath compiler) nil)))
+    (if (or (null uid) (and compiler (null comp)))
+      (cons nil "could not determine daemon client identity")
+      (xac-let-ok ((dir (xac-daemon-client-dir opts uid)))
+        (let* ((sock (xac-path-join dir "alien.sock"))
+               (paths (if comp (list dir sock comp) (list dir sock)))
+               (res (sys-exec (append (list "/usr/bin/stat" "-c" "%u:%f:%d:%i:%s:%Y" "--") paths) ""))
+               (out (cadr res))
+               (nl1 (bytes-find-byte out 0 10))
+               (nl2 (if (fx< nl1 0) -1 (bytes-find-byte out (fx+ nl1 1) 10))))
+          (cond
+            ((or (fx< nl1 0) (not (string-eq-at out 0 (cat uid ":41c0:"))))
+             (if (and (fx< nl1 0) (null (xac-try-lstat dir)))
+               (cons nil "daemon not running")
+               (cons nil "untrusted or inaccessible daemon directory")))
+            ((fx< nl2 0)
+             (cons nil (if (null (xac-try-lstat sock)) "daemon not running" "untrusted daemon socket ownership or symlink")))
+            ((not (string-eq-at out (fx+ nl1 1) (cat uid ":c180:")))
+             (cons nil "untrusted daemon socket ownership or symlink"))
+            ((not (fx= (car res) 0)) (cons nil "could not fingerprint compiler"))
+            ((null comp) (cons t (cons sock nil)))
+            (t
+             (let* ((owner-end (bytes-find-byte out (fx+ nl2 1) 58))
+                    (mode-end (if (fx< owner-end 0) -1 (bytes-find-byte out (fx+ owner-end 1) 58)))
+                    (end (fx- (len out) 1)))
+               (if (and (fx>= owner-end 0) (fx>= mode-end 0) (fx< (fx+ mode-end 1) end)
+                        (fx= (at out end) 10))
+                 (cons t (cons sock (sub out (fx+ mode-end 1) end)))
+                 (cons nil "could not fingerprint compiler"))))))))))
+
 ;; Read a numeric daemon PID only from a regular, non-symlink, user-owned pidfile.
 (def xac-read-trusted-pid ((pidfile str)) -> str !exec
   (let* ((sh-cmd "PATH=/usr/bin:/bin; [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u' \"$1\" 2>/dev/null)\" = \"$(id -u)\" ] && cat \"$1\"")
@@ -1959,14 +2024,27 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                 nil)
               nrc)))))))
 
+;; Read the private pipe in chunks, avoiding one syscall per byte of RPC frame.
+(def- xac-ux-rpc-read-request ((pipe-p bool)) -> any (!io !fs-ro !try)
+  (if pipe-p
+    (let ((r (xa-try (lambda () (read-file "/proc/self/fd/0")))))
+      (if (eq (at r 0) 'ok)
+        (let* ((frame (at r 1))
+               (n (len frame)))
+          (if (and (fx> n 0) (fx<= n 65536) (fx= (bytes-find-byte frame 0 10) (fx- n 1)))
+            frame
+            nil))
+        nil))
+    (cat (read-line) "\n")))
+
 ;; The watchdog covers connect, send and receive together. A full accept queue
 ;; can block unix-connect even before the bounded read and write operations.
-(def xac-ux-rpc-worker ((sock str) (wait-ms i64)) -> i64 (!io !net)
-  (let* ((req (read-line))
-         (fd (unix-connect sock)))
+(def xac-ux-rpc-worker ((sock str) (wait-ms i64) (pipe-p bool)) -> i64 (!io !fs-ro !net !try)
+  (let* ((frame (xac-ux-rpc-read-request pipe-p))
+         (fd (if frame (unix-connect sock) nil)))
     (if (null fd)
       2
-      (let* ((sent (unix-write-bounded fd (cat req "\n") wait-ms))
+      (let* ((sent (unix-write-bounded fd frame wait-ms))
              (reply (if sent (unix-read-line-bounded fd 262144 wait-ms) nil)))
         (unix-close fd)
         (if (null reply)
@@ -1987,7 +2065,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
               (ex (sys-exec
                     (if (and self (xac-pos-uint-str self))
                       (list "/usr/bin/timeout" "--kill-after=0.1s" deadline
-                            (cat "/proc/" self "/exe") "--internal-daemon-rpc" sock wait-ms)
+                            (cat "/proc/" self "/exe") "--internal-daemon-rpc" sock wait-ms "pipe")
                       (list "/bin/sh" "-c"
                         "exec /usr/bin/timeout --kill-after=0.1s \"$1\" \"/proc/$PPID/exe\" --internal-daemon-rpc \"$2\" \"$3\""
                         "_" deadline sock wait-ms))
@@ -3093,15 +3171,12 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
             (xac-has-bad-ctrl-p caps)
             (xac-has-bad-ctrl-p trace))
       nil
-      (let ((dres (xac-resolve-daemon-dir opts nil)))
-        (if (null (car dres))
+      (let ((endpoint (xac-daemon-client-endpoint opts compiler)))
+        (if (null (car endpoint))
           nil
-          (let* ((ddir (cdr dres))
-                 (sock (xac-path-join ddir "alien.sock"))
-                 (fingerprint (xac-compiler-fingerprint compiler)))
-            (if (or (null fingerprint)
-                    (not (equal (xac-check-daemon-sock ddir sock) "ok"))
-                    (not (xac-daemon-matches-p sock fingerprint)))
+          (let* ((sock (car (cdr endpoint)))
+                 (fingerprint (cdr (cdr endpoint))))
+            (if (not (xac-daemon-matches-p sock fingerprint))
               nil
               (let* ((no-tc-part (cond
                                    ((get opts "no-typecheck") " t")
@@ -4039,6 +4114,11 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def xac-eval-limit-ok-p ((s any)) -> bool
   (and (xac-pos-uint-str s) (fx<= (len s) 18)))
 
+;; Resolve and authenticate the local endpoint before sending an eval request to the existing sandbox worker.
+(def- xac-eval-rpc ((opts xac-Opts) (req str)) -> (xac-Result str) (!fs-ro !exec !try)
+  (xac-let-ok ((endpoint (xac-daemon-client-endpoint opts nil)))
+    (xac-ux-rpc (car endpoint) req "7s" "7000")))
+
 ;; Handle --eval-fast: validate limits/syntax, check daemon socket trust, and run a sandboxed eval RPC over AF_UNIX.
 (def xac-do-eval-fast ((opts xac-Opts) (t0 i64)) -> i64 (!io !fs !net !exec !try)
   (let ((fn-name (get opts "run")))
@@ -4064,60 +4144,50 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
           (t
            (xac-let-ok-with (e (xac-err-opts opts "eval-fast" (cat "parse error: " e) 1 t0))
              ((_pchk (xac-parse-lisp code-str)))
-             (xac-let-ok-with (e (xac-err-opts opts "eval-fast" e 1 t0))
-               ((ddir (xac-resolve-daemon-dir opts nil)))
-               (let* ((sock (xac-path-join ddir "alien.sock"))
-                      (sock-st (xac-check-daemon-sock ddir sock)))
+             (let* ((no-tc-part (cond
+                                  ((get opts "no-typecheck") " t")
+                                  ((get opts "strict-types") " strict")
+                                  (t "")))
+                    (req (bytes-concat
+                           (list "(eval "
+                                 (xac-lisp-str code-str) " "
+                                 (xac-lisp-str fn-name) " "
+                                 (xac-lisp-str args-str) " "
+                                 (xac-lisp-str caps-str) " "
+                                 max-bytes " "
+                                 max-steps
+                                 no-tc-part ")"))))
+               (xac-let-ok-with (e (xac-err-opts opts "eval-fast"
+                                     (if (equal e "daemon not running")
+                                       "eval-fast requires a running daemon (run --daemon-start first)"
+                                       e)
+                                     1 t0))
+                 ((rep (xac-eval-rpc opts req)))
                  (cond
-                   ((equal sock-st "untrusted")
-                    (xac-err-opts opts "eval-fast" "untrusted daemon socket ownership or symlink" 1 t0))
-                   ((equal sock-st "missing")
-                    (xac-err-opts opts "eval-fast" "eval-fast requires a running daemon (run --daemon-start first)" 1 t0))
+                   ((xac-starts-with-p rep "OK ")
+                    (let* ((val-s (sub rep 3 (len rep)))
+                           (ms (xac-format-ms (- (sys-time-ns) t0))))
+                      (progn
+                        (if (get opts "json")
+                          (print
+                            (bytes-concat
+                              (list
+                                "{\"ok\":true,\"stage\":\"eval-fast\",\"fn\":"
+                                (xac-json-str fn-name)
+                                ",\"result\":" (xac-json-str val-s)
+                                ",\"ms\":" ms
+                                "}")))
+                          (print val-s))
+                        0)))
+                   ((xac-starts-with-p rep "ERR ")
+                    (let ((emsg (sub rep 4 (len rep))))
+                      (if (get opts "json")
+                        (xac-emit-json-err-fn "eval-fast" emsg fn-name 1 t0)
+                        (progn
+                          (xac-write-stderr (cat "xa_cli: error: " emsg "\n"))
+                          1))))
                    (t
-                    (let* ((no-tc-part (cond
-                                         ((get opts "no-typecheck") " t")
-                                         ((get opts "strict-types") " strict")
-                                         (t "")))
-                           (req (bytes-concat
-                                  (list "(eval "
-                                        (xac-lisp-str code-str) " "
-                                        (xac-lisp-str fn-name) " "
-                                        (xac-lisp-str args-str) " "
-                                        (xac-lisp-str caps-str) " "
-                                        max-bytes " "
-                                        max-steps
-                                        no-tc-part ")"))))
-                      (xac-let-ok-with (e (xac-err-opts opts "eval-fast"
-                                            (if (equal e "daemon not running")
-                                              "eval-fast requires a running daemon (run --daemon-start first)"
-                                              e)
-                                            1 t0))
-                        ((rep (xac-ux-rpc sock req "7s" "7000")))
-                        (cond
-                          ((xac-starts-with-p rep "OK ")
-                           (let* ((val-s (sub rep 3 (len rep)))
-                                  (ms (xac-format-ms (- (sys-time-ns) t0))))
-                             (progn
-                               (if (get opts "json")
-                                 (print
-                                   (bytes-concat
-                                     (list
-                                       "{\"ok\":true,\"stage\":\"eval-fast\",\"fn\":"
-                                       (xac-json-str fn-name)
-                                       ",\"result\":" (xac-json-str val-s)
-                                       ",\"ms\":" ms
-                                       "}")))
-                                 (print val-s))
-                               0)))
-                          ((xac-starts-with-p rep "ERR ")
-                           (let ((emsg (sub rep 4 (len rep))))
-                             (if (get opts "json")
-                               (xac-emit-json-err-fn "eval-fast" emsg fn-name 1 t0)
-                               (progn
-                                 (xac-write-stderr (cat "xa_cli: error: " emsg "\n"))
-                                 1))))
-                          (t
-                           (xac-err-opts opts "eval-fast" (cat "unexpected daemon reply: " rep) 1 t0))))))))))))))))
+                    (xac-err-opts opts "eval-fast" (cat "unexpected daemon reply: " rep) 1 t0))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Mode 5: --verify --file <path> [--opt] [--lean-bin <p>] [--json]
@@ -7625,7 +7695,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
       ((equal (car args) "--internal-daemon-rpc")
        (let ((ms (xac-parse-uint (nth 2 args))))
          (if (and (not (null (cadr args))) ms (>= ms 1) (<= ms 60000))
-           (xac-ux-rpc-worker (cadr args) ms)
+           (xac-ux-rpc-worker (cadr args) ms (equal (list-head-or (cdr (cdr (cdr args))) nil) "pipe"))
            1)))
       ((null args) (xac-err "no arguments given (use --help for usage)"))
       (t

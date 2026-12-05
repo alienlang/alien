@@ -8259,7 +8259,7 @@ export function xaAirRtW1dMapRoutines(): unknown {
               ],
               [
                 sym("if"),
-                [sym("=="), sym("bm"), 4294967295n],
+                [sym("=="), [sym("trunc"), sym("i32"), sym("bm")], -1n],
                 [
                   sym("progn"),
                   [
@@ -8278,14 +8278,20 @@ export function xaAirRtW1dMapRoutines(): unknown {
                       sym("if"),
                       [sym("=="), [sym("and"), sym("ew"), 4n], 0n],
                       [
-                        sym("if"),
+                        sym("let"),
                         [
-                          sym("=="),
-                          [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7n]],
-                          sym("kw")
+                          [
+                            sym("hit"),
+                            sym("b1"),
+                            [
+                              sym("=="),
+                              [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7n]],
+                              sym("kw")
+                            ]
+                          ],
+                          [sym("v"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15n]]
                         ],
-                        [sym("ret"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15n]],
-                        [sym("ret"), [null]]
+                        [sym("ret"), [sym("select"), sym("hit"), sym("v"), [null]]]
                       ]
                     ],
                     [sym("set!"), sym("cur_w"), sym("ew")],
@@ -8294,7 +8300,7 @@ export function xaAirRtW1dMapRoutines(): unknown {
                   ],
                   [
                     sym("while"),
-                    [sym("=="), sym("bm"), 4294967295n],
+                    [sym("=="), [sym("trunc"), sym("i32"), sym("bm")], -1n],
                     [
                       sym("let"),
                       [
@@ -8311,14 +8317,20 @@ export function xaAirRtW1dMapRoutines(): unknown {
                         sym("if"),
                         [sym("=="), [sym("and"), sym("ew"), 4n], 0n],
                         [
-                          sym("if"),
+                          sym("let"),
                           [
-                            sym("=="),
-                            [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7n]],
-                            sym("kw")
+                            [
+                              sym("hit"),
+                              sym("b1"),
+                              [
+                                sym("=="),
+                                [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7n]],
+                                sym("kw")
+                              ]
+                            ],
+                            [sym("v"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15n]]
                           ],
-                          [sym("ret"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15n]],
-                          [sym("ret"), [null]]
+                          [sym("ret"), [sym("select"), sym("hit"), sym("v"), [null]]]
                         ]
                       ],
                       [sym("set!"), sym("cur_w"), sym("ew")],
@@ -8329,22 +8341,11 @@ export function xaAirRtW1dMapRoutines(): unknown {
                 ]
               ],
               [
-                sym("let*"),
-                [
-                  [sym("bt"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_bit32"]]]],
-                  [
-                    sym("bit"),
-                    sym("i64"),
-                    [
-                      sym("zext"),
-                      sym("i64"),
-                      [sym("loadx"), sym("i32"), sym("bt"), [sym("and"), sym("h"), 31n], 4n, 0n]
-                    ]
-                  ]
-                ],
+                sym("let"),
+                [[sym("prefix"), sym("i64"), [sym("shl"), sym("bm"), [sym("xor"), [sym("and"), sym("h"), 31n], 63n]]]],
                 [
                   sym("if"),
-                  [sym("=="), [sym("and"), sym("bm"), sym("bit")], 0n],
+                  [sym(">="), sym("prefix"), 0n],
                   [
                     sym("if"),
                     [sym("!="), [sym("shr"), sym("bm"), 32n], 0n],
@@ -8355,7 +8356,7 @@ export function xaAirRtW1dMapRoutines(): unknown {
                 [
                   sym("let*"),
                   [
-                    [sym("slot_idx"), sym("i64"), [sym("popcnt"), [sym("and"), sym("bm"), [sym("-"), sym("bit"), 1n]]]],
+                    [sym("slot_idx"), sym("i64"), [sym("popcnt"), [sym("shl"), sym("prefix"), 1n]]],
                     [
                       sym("ew"),
                       sym("i64"),
@@ -8369,14 +8370,20 @@ export function xaAirRtW1dMapRoutines(): unknown {
                     sym("if"),
                     [sym("=="), [sym("and"), sym("ew"), 4n], 0n],
                     [
-                      sym("if"),
+                      sym("let"),
                       [
-                        sym("=="),
-                        [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7n]],
-                        sym("kw")
+                        [
+                          sym("hit"),
+                          sym("b1"),
+                          [
+                            sym("=="),
+                            [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7n]],
+                            sym("kw")
+                          ]
+                        ],
+                        [sym("v"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15n]]
                       ],
-                      [sym("ret"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15n]],
-                      [sym("ret"), [null]]
+                      [sym("ret"), [sym("select"), sym("hit"), sym("v"), [null]]]
                     ]
                   ],
                   [sym("set!"), sym("cur_w"), sym("ew")],
@@ -8390,19 +8397,11 @@ export function xaAirRtW1dMapRoutines(): unknown {
                     sym("let*"),
                     [
                       [sym("cp"), sym("ptr"), [sym("i64->ptr"), sym("cur_w")]],
-                      [
-                        sym("bit"),
-                        sym("i64"),
-                        [
-                          sym("zext"),
-                          sym("i64"),
-                          [sym("loadx"), sym("i32"), sym("bt"), [sym("and"), sym("h"), 31n], 4n, 0n]
-                        ]
-                      ]
+                      [sym("prefix"), sym("i64"), [sym("shl"), sym("bm"), [sym("xor"), [sym("and"), sym("h"), 31n], 63n]]]
                     ],
                     [
                       sym("if"),
-                      [sym("=="), [sym("and"), sym("bm"), sym("bit")], 0n],
+                      [sym(">="), sym("prefix"), 0n],
                       [
                         sym("if"),
                         [sym("!="), [sym("shr"), sym("bm"), 32n], 0n],
@@ -8413,7 +8412,7 @@ export function xaAirRtW1dMapRoutines(): unknown {
                     [
                       sym("let*"),
                       [
-                        [sym("slot_idx"), sym("i64"), [sym("popcnt"), [sym("and"), sym("bm"), [sym("-"), sym("bit"), 1n]]]],
+                        [sym("slot_idx"), sym("i64"), [sym("popcnt"), [sym("shl"), sym("prefix"), 1n]]],
                         [
                           sym("ew"),
                           sym("i64"),
@@ -8424,14 +8423,20 @@ export function xaAirRtW1dMapRoutines(): unknown {
                         sym("if"),
                         [sym("=="), [sym("and"), sym("ew"), 4n], 0n],
                         [
-                          sym("if"),
+                          sym("let"),
                           [
-                            sym("=="),
-                            [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7n]],
-                            sym("kw")
+                            [
+                              sym("hit"),
+                              sym("b1"),
+                              [
+                                sym("=="),
+                                [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 7n]],
+                                sym("kw")
+                              ]
+                            ],
+                            [sym("v"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15n]]
                           ],
-                          [sym("ret"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("ew")], 15n]],
-                          [sym("ret"), [null]]
+                          [sym("ret"), [sym("select"), sym("hit"), sym("v"), [null]]]
                         ]
                       ],
                       [sym("set!"), sym("cur_w"), sym("ew")],
@@ -26289,7 +26294,7 @@ export function xaAirRtW1dBytesRoutines(): unknown {
             sym("or"),
             [
               sym("!="),
-              [sym("and"), [sym("or"), [sym("xor"), sym("ws"), 2n], [sym("or"), sym("wstart"), sym("wb")]], 7n],
+              [sym("and"), [sym("or"), [sym("+"), sym("ws"), 6n], [sym("or"), sym("wstart"), sym("wb")]], 7n],
               0n
             ],
             [sym("=="), [sym("tc-load"), sym("sandbox")], 2n]
@@ -26352,7 +26357,7 @@ export function xaAirRtW1dBytesRoutines(): unknown {
           sym("if"),
           [
             sym("or"),
-            [sym("!="), [sym("and"), [sym("or"), [sym("xor"), sym("ws"), 2n], sym("wstart")], 7n], 0n],
+            [sym("!="), [sym("and"), [sym("or"), [sym("+"), sym("ws"), 6n], sym("wstart")], 7n], 0n],
             [sym("=="), [sym("tc-load"), sym("sandbox")], 2n]
           ],
           [
@@ -26760,7 +26765,7 @@ export function xaAirRtW1dBytesRoutines(): unknown {
           sym("if"),
           [
             sym("or"),
-            [sym("!="), [sym("and"), [sym("or"), [sym("xor"), sym("ws"), 2n], sym("wstart")], 7n], 0n],
+            [sym("!="), [sym("and"), [sym("or"), [sym("+"), sym("ws"), 6n], sym("wstart")], 7n], 0n],
             [sym("=="), [sym("tc-load"), sym("sandbox")], 2n]
           ],
           [

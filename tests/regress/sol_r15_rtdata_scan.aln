@@ -1,0 +1,38 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Check all 256 byte values in every lane of the initial word and across word and scalar tails.
+
+;; The language's atom scan stops at these bytes, not at all control or high-bit bytes.
+(def- sol-r15-delimiter? ((b i64)) -> bool
+  (or (= b 9) (= b 10) (= b 13) (= b 32) (= b 34) (= b 39)
+      (= b 40) (= b 41) (= b 44) (= b 59) (= b 96)))
+
+;; Place a candidate byte between non-delimiters and a final actual delimiter.
+(def- sol-r15-check-lane ((b i64) (lane i64)) -> bool
+  (let* ((pad "0123456789abcde")
+         (src (cat ":=" (sub pad 0 lane) (bytes-byte b) "+-*abc)"))
+         (stop (if (sol-r15-delimiter? b) (+ lane 2) (- (len src) 1)))
+         (at-end (cat "!" (sub pad 0 lane) (bytes-byte b)))
+         (end (if (sol-r15-delimiter? b) (+ lane 1) (len at-end))))
+    (and (= (bytes-scan-atom src 2) stop)
+         (= (bytes-scan-atom at-end 1) end)
+         (= (bytes-scan-atom at-end (len at-end)) (len at-end)))))
+
+;; Sweep the byte alphabet independently at each position.
+(def- sol-r15-check-bytes ((b i64) (lane i64)) -> bool
+  (if (= b 256)
+    t
+    (and (sol-r15-check-lane b lane) (sol-r15-check-bytes (+ b 1) lane))))
+
+;; Cover the eight lanes, the first long-scan byte, and a later block edge.
+(def- sol-r15-check-lanes ((lane i64)) -> bool
+  (if (= lane 16)
+    t
+    (and (sol-r15-check-bytes 0 lane) (sol-r15-check-lanes (+ lane 1)))))
+
+;; Exercise fallback clamping and repeated non-delimiter candidates as well as the sweep.
+(def main () -> bool
+  (and (= (bytes-scan-atom "" 0) 0)
+       (= (bytes-scan-atom "!#%&*+!?123456789" -12) 17)
+       (= (bytes-scan-atom "!#%&*+!?123456789`" 0) 17)
+       (= (bytes-scan-atom "abcdefg" 99) 7)
+       (sol-r15-check-lanes 0)))

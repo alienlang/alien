@@ -5622,9 +5622,8 @@
               (fx< (bytes-find-byte p start 47) 0)
               (not (xal-bad-plan-segment-p p start pn))))))))
 
-;; Decode and validate each object path, reporting a cache miss if any path lies outside cache-dir
-;; (e.g. after moving or copying a cache directory) or is absent/inaccessible. Reuses the stat size
-;; to estimate authentication work; the reader still authenticates the bytes it reads.
+;; Decode and validate each object path, rejecting plans copied outside their original cache directory.
+;; Stat only while estimating parallel work; the authenticated reader handles absence on either path.
 (def- xal-dec-plan-paths ((buf str) (pos i64) (n i64) (rem i64) (cache-dir str) (acc xal-StrList) (bytes-left i64)) (!fs-ro !try)
   (cond
     ((fx<= rem 0)
@@ -5632,14 +5631,17 @@
     ((fx>= pos n) (values nil nil nil))
     (t
      (bind (p np) (xal-read-str-at buf pos)
-       (if (not (xal-valid-plan-path-p p cache-dir))
-         (values nil nil nil)
-         (let ((st (xal-stat-quiet p)))
-           (if (null st)
-             (values nil nil nil)
-             (let* ((size (car st))
-                    (left (if (>= size bytes-left) 0 (fx- bytes-left size))))
-               (xal-dec-plan-paths buf np n (fx- rem 1) cache-dir (cons p acc) left)))))))))
+       (cond
+         ((not (xal-valid-plan-path-p p cache-dir)) (values nil nil nil))
+         ((fx= bytes-left 0)
+          (xal-dec-plan-paths buf np n (fx- rem 1) cache-dir (cons p acc) 0))
+         (t
+          (let ((st (xal-stat-quiet p)))
+            (if (null st)
+              (values nil nil nil)
+              (let* ((size (car st))
+                     (left (if (>= size bytes-left) 0 (fx- bytes-left size))))
+                (xal-dec-plan-paths buf np n (fx- rem 1) cache-dir (cons p acc) left))))))))))
 
 ;; Authenticate _plan_v2.bin, match its manifest key, and verify every referenced .xao2 artifact passes HMAC verification in parallel.
 (def xal-try-load-plan-par (key plan-path mkey cache-dir workers) (!fs-ro !actors !try)
@@ -5658,7 +5660,8 @@
             (if (or (fx< cnt 0) (fx> cnt 1000000))
               (error "Invalid _plan_v2.bin entry count")
               (bind (paths ok parallel-work)
-                  (xal-dec-plan-paths buf 76 (len buf) cnt cache-dir nil 4194304)
+                  (xal-dec-plan-paths buf 76 (len buf) cnt cache-dir nil
+                    (if (and (fx> workers 1) (fx>= cnt 16)) 4194304 0))
                 (if (not ok)
                   (values nil nil nil nil)
                   (bind (raws authentic) (xal-read-plan-objects-par key paths workers parallel-work)
@@ -8251,7 +8254,7 @@
                             "[ ! -L \"$cur\" ] || return 1; done; return 0; }; "
                             (xal-sh-me-script)
                             (xal-pgsafe-defs-script)
-                            "chk_pfx \"$rc\" && chk_pfx \"$cdir\" || exit 11; "
+                            "chk_pfx \"$rc\" && { [ \"$rc\" = \"$cdir\" ] || chk_pfx \"$cdir\"; } || exit 11; "
                             "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; "
                           "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; "
                           "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; "
@@ -8262,7 +8265,9 @@
                           "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; "
                           "_n_e=0; _over=0; "
                           "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do "
-                          "[ -e \"$_e\" ] || [ -L \"$_e\" ] || continue; "
+                          ;; Only an unmatched glob (or a real entry with the literal pattern name) needs an existence probe.
+                          ;; A concurrently removed expanded entry makes the metadata batch fall back to the existing race path.
+                          "case \"${_e##*/}\" in '*'|'.[!.]*'|'..?*') [ -e \"$_e\" ] || [ -L \"$_e\" ] || continue;; esac; "
                           "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; "
                           "set -- \"$@\" \"$_e\"; done; "
                           "if [ \"$_over\" -eq 1 ]; then exit 10; fi; "
@@ -8330,6 +8335,27 @@
        (cat "Cannot access XAO cache directory (permission denied): " cache-dir))
       (t nil))))
 
+;; Run the independent filesystem preflight while the coordinator hashes compiler bytes.
+(def- xal-preflight-worker ((parent pid) (cache-dir str) (out-elf str)) (!fs-ro !exec !actors !try)
+  (let ((res (xa-try (lambda ()
+                       (bind (status dir key secret stage) (xal-preflight-build cache-dir out-elf)
+                         (vec status dir key secret stage))))))
+    (send parent (vec 'xal-preflight (self) res))))
+
+;; Keep the compiler snapshot local; only the small preflight result crosses an actor boundary.
+;; Serial/one-worker builds and small compiler files keep the cheaper sequential path.
+(def- xal-preflight-and-key ((cache-dir str) (out-elf str) (target str) (tc-mode str) (bytes str) (workers i64)) (!fs-ro !exec !actors !try)
+  (if (and (not (fx= workers 1)) (fx>= (len bytes) 4194304))
+    (let* ((worker (spawn xal-preflight-worker (list (self) cache-dir out-elf)))
+           (comp-key (xal-compiler-cache-key-tc target tc-mode bytes))
+           (r (recv-match ((vec 'xal-preflight pid result) :when (equal pid worker) result))))
+      (if (eq (at r 0) 'ok)
+        (let ((p (at r 1)))
+          (values (at p 0) (at p 1) (at p 2) (at p 3) (at p 4) comp-key))
+        (error (at r 1))))
+    (bind (pstat pdir kp sec sinfo) (xal-preflight-build cache-dir out-elf)
+      (values pstat pdir kp sec sinfo nil))))
+
 ;; Top-level incremental manifest builder with explicit typecheck mode (`""`, `"strict"`, or `"notc"`).
 (def xal-build-manifest-target-tc (manifest-path out-elf compiler-bin cache-dir wb-pair target tc-mode) (!io !fs !exec !actors !try)
   (let ((ntgt (xal-norm-target (if (or (null target) (equal target "")) "x86_64-linux" target)))
@@ -8359,7 +8385,8 @@
                         (ierr (values nil ierr))
                         (ialias (values nil (cat "XAO output aliases a build input: " ialias)))
                         (t
-                         (bind (pstat pdir kp sec sinfo) (xal-preflight-build cache-dir out-elf)
+                         (bind (pstat pdir kp sec sinfo pre-key)
+                             (xal-preflight-and-key cache-dir out-elf ntgt tcm bytes (car wb-pair))
                            (cond
                              ((eq pstat 'bad-cache)
                               (values nil "XAO cache must be a private, user-owned directory containing regular cache files"))
@@ -8368,7 +8395,7 @@
                              ((eq pstat 'bad-out)
                               (values nil "Cannot stage XAO output under an untrusted or inaccessible directory"))
                              ((eq pstat 'ok)
-                              (let ((key (xal-compiler-cache-key-tc ntgt tcm bytes))
+                              (let ((key (or pre-key (xal-compiler-cache-key-tc ntgt tcm bytes)))
                                     (sdir (if (and sinfo (eq (at sinfo 0) 'stage)) (at sinfo 1) nil)))
                                 (xal-build-manifest-private
                                   manifest-path out-elf
@@ -8381,7 +8408,7 @@
                                   (bind (secret key-path serr) (xal-resolve-cache-secret-with-path)
                                     (if serr
                                       (values nil serr)
-                                      (let ((key (xal-compiler-cache-key-tc ntgt tcm bytes)))
+                                      (let ((key (or pre-key (xal-compiler-cache-key-tc ntgt tcm bytes))))
                                         (xal-build-manifest-private
                                           manifest-path out-elf
                                           (vec nil key compiler-bin secret ntgt key-path nil bytes nil upaths tcm)

@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 521 fns, 0 structs | 199 effectful]
-# effects: sys-exec=62, io=3
+# [Alien pure view (python) | 526 fns, 0 structs | 204 effectful]
+# effects: sys-exec=64, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1143,10 +1143,10 @@ def xac_read_proc_uuid() -> Any:
         else:
             return None
 
-# Parse effective UID from /proc/self/status without forking, returning true only when proven non-root.
+# Read the effective UID from procfs, or return nil if it cannot be established without a fork.
 # local
 # !caps: (!fs-ro !try)
-def xac_proc_euid_nonzero_p() -> bool:
+def xac_proc_euid() -> Any:
     r = xa_try((lambda : read_file("/proc/self/status")))
     if (not al_eq(al_at(r, 0), sym("ok"))):
         return None
@@ -1165,11 +1165,17 @@ def xac_proc_euid_nonzero_p() -> bool:
                 p1 = al_wrap((t1 + 1))
                 t2 = bytes_find_byte(txt, p1, 9)
                 euid = (al_sub(txt, p1, t2) if (t2 > p1) else "")
-                return (
-                    (al_bool((not al_equal(euid, "0"))) if al_truthy(xac_all_digits_p(euid)) else None)
-                    if (al_len(euid) > 0)
-                    else None
-                )
+                if ((al_len(euid) > 0) and al_truthy(xac_all_digits_p(euid))):
+                    return euid
+                else:
+                    return None
+
+# Restrict the pre-created staging-file path to callers proven not to be root.
+# local
+# !caps: (!fs-ro !try)
+def xac_proc_euid_nonzero_p() -> bool:
+    euid = xac_proc_euid()
+    return (al_bool((not al_equal(euid, "0"))) if al_truthy(euid) else None)
 
 # Check whether Linux kernel fs.protected_symlinks is enabled ("1") via /proc without forking.
 # local
@@ -2355,6 +2361,106 @@ def xac_check_daemon_sock(ddir: str, sock: str) -> str:
     else:
         return "untrusted"
 
+# Resolve the client endpoint without a shell, keeping the managed start/stop path separate.
+# local
+# !caps: (!fs-ro !exec !try)
+def xac_daemon_client_dir(opts: XacOpts, uid: str) -> XacResult[str]:
+    explicit = opts.get("daemon-dir")
+    xdg = (None if al_truthy(explicit) else xac_getenv("XDG_RUNTIME_DIR"))
+    runtime = (xdg if (al_truthy(xdg) and (al_len(xdg) > 0)) else None)
+    raw = (
+        explicit
+        if al_truthy(explicit)
+        else xac_path_join((runtime if al_truthy(runtime) else "/tmp"), ("alien_daemon_" + uid))
+    )
+    if (al_truthy(explicit) and
+        (al_num_eq(al_len(explicit), 0) or al_truthy(xac_has_bad_path_ctrl_p(explicit)))):
+        return cons(None, "invalid --daemon-dir path")
+    elif (al_truthy(runtime) and al_truthy(xac_has_bad_path_ctrl_p(runtime))):
+        return cons(None, "invalid XDG_RUNTIME_DIR path")
+    else:
+        xdg_link = (xac_path_symlink_hit(runtime) if al_truthy(runtime) else None)
+        link = (None if al_truthy(xdg_link) else xac_path_symlink_hit(raw))
+        cwd = (None if al_truthy(xac_abs_path_p(raw)) else xac_current_dir())
+        if al_truthy(xdg_link):
+            return cons(None, ("Security error: refusing symlinked daemon runtime directory: " + xdg_link))
+        elif al_truthy(link):
+            return cons(
+                None,
+                (
+                    ("Security error: refusing symlinked --daemon-dir path: " + link)
+                    if al_truthy(explicit)
+                    else "untrusted or inaccessible daemon directory"
+                )
+            )
+        elif (al_truthy(cwd) or al_truthy(xac_abs_path_p(raw))):
+            return cons(True, xac_caller_path(cwd, xac_strip_trailing_slashes(raw)))
+        else:
+            return cons(None, "could not resolve daemon directory")
+
+# Fetch ownership, socket mode and the compiler identity in one no-follow stat batch.
+# sys-lstat lacks uid/dev/ino; canonicalize only the compiler, never the endpoint entries.
+# local
+# !caps: (!fs-ro !exec !try)
+def xac_daemon_client_endpoint(opts: XacOpts, compiler: Any) -> XacResult[Any]:
+    uid = al_or(
+        xac_proc_euid(),
+        lambda: (
+            lambda r:
+                (xac_trim(head(tail(r))) if al_num_eq(head(r), 0) else None)
+        )(sys_exec(["/usr/bin/id", "-u"], ""))
+    )
+    comp = (xac_realpath(compiler) if al_truthy(compiler) else None)
+    if ((uid is None) or (al_truthy(compiler) and (comp is None))):
+        return cons(None, "could not determine daemon client identity")
+    else:
+        return xac_let_ok((dir(xac_daemon_client_dir(opts, uid)))(), (
+            lambda sock:
+                (
+                    lambda paths:
+                        (
+                            lambda res:
+                                (
+                                    lambda out:
+                                        (
+                                            lambda nl1:
+                                                (
+                                                    lambda nl2:
+                                                        ((
+                                                            cons(None, "daemon not running")
+                                                            if ((nl1 < 0) and (xac_try_lstat(dir) is None))
+                                                            else cons(None, "untrusted or inaccessible daemon directory")
+                                                        ) if ((nl1 < 0) or (not al_truthy(string_eq_at(out, 0, (uid + ":41c0:"))))) else (cons(
+                                                            None,
+                                                            (
+                                                                "daemon not running"
+                                                                if (xac_try_lstat(sock) is None)
+                                                                else "untrusted daemon socket ownership or symlink"
+                                                            )
+                                                        ) if (nl2 < 0) else (cons(None, "untrusted daemon socket ownership or symlink") if (not al_truthy(string_eq_at(out, al_wrap((nl1 + 1)), (uid + ":c180:")))) else (cons(None, "could not fingerprint compiler") if (not al_num_eq(head(res), 0)) else (cons(True, cons(sock, None)) if (comp is None) else (
+                                                            lambda owner_end:
+                                                                (
+                                                                    lambda mode_end:
+                                                                        (
+                                                                            lambda end:
+                                                                                (
+                                                                                    cons(True, cons(sock, al_sub(out, al_wrap((mode_end + 1)), end)))
+                                                                                    if ((owner_end >= 0) and
+                                                                                        (mode_end >= 0) and
+                                                                                        (al_wrap((mode_end + 1)) < end) and
+                                                                                        al_num_eq(al_at(out, end), 10))
+                                                                                    else cons(None, "could not fingerprint compiler")
+                                                                                )
+                                                                        )(al_wrap((al_len(out) - 1)))
+                                                                )((-1 if (owner_end < 0) else bytes_find_byte(out, al_wrap((owner_end + 1)), 58)))
+                                                        )(bytes_find_byte(out, al_wrap((nl2 + 1)), 58)))))))
+                                                )((-1 if (nl1 < 0) else bytes_find_byte(out, al_wrap((nl1 + 1)), 10)))
+                                        )(bytes_find_byte(out, 0, 10))
+                                )(head(tail(res)))
+                        )(sys_exec(append(["/usr/bin/stat", "-c", "%u:%f:%d:%i:%s:%Y", "--"], paths), ""))
+                )(([dir, sock, comp] if al_truthy(comp) else [dir, sock]))
+        )(xac_path_join(dir, "alien.sock")))
+
 # Read a numeric daemon PID only from a regular, non-symlink, user-owned pidfile.
 # !caps: !exec
 def xac_read_trusted_pid(pidfile: str) -> str:
@@ -2443,16 +2549,34 @@ def xac_do_daemon(opts: XacOpts, self_dir: str, t0: int) -> int:
             )
     )(opts.get("daemon-input")))
 
+# Read the private pipe in chunks, avoiding one syscall per byte of RPC frame.
+# local
+# !caps: (!io !fs-ro !try)
+def xac_ux_rpc_read_request(pipe_p: bool) -> Any:
+    if al_truthy(pipe_p):
+        r = xa_try((lambda : read_file("/proc/self/fd/0")))
+        if al_eq(al_at(r, 0), sym("ok")):
+            frame = al_at(r, 1)
+            n = al_len(frame)
+            if ((n > 0) and (n <= 65536) and al_num_eq(bytes_find_byte(frame, 0, 10), al_wrap((n - 1)))):
+                return frame
+            else:
+                return None
+        else:
+            return None
+    else:
+        return (read_line() + "\n")
+
 # The watchdog covers connect, send and receive together. A full accept queue
 # can block unix-connect even before the bounded read and write operations.
-# !caps: (!io !net)
-def xac_ux_rpc_worker(sock: str, wait_ms: int) -> int:
-    req = read_line()
-    fd = unix_connect(sock)
+# !caps: (!io !fs-ro !net !try)
+def xac_ux_rpc_worker(sock: str, wait_ms: int, pipe_p: bool) -> int:
+    frame = xac_ux_rpc_read_request(pipe_p)
+    fd = (unix_connect(sock) if al_truthy(frame) else None)
     if (fd is None):
         return 2
     else:
-        sent = unix_write_bounded(fd, (req + "\n"), wait_ms)
+        sent = unix_write_bounded(fd, frame, wait_ms)
         reply = (unix_read_line_bounded(fd, 262144, wait_ms) if al_truthy(sent) else None)
         unix_close(fd)
         if (reply is None):
@@ -2481,7 +2605,8 @@ def xac_ux_rpc(sock: str, req_str: str, deadline: str, wait_ms: str) -> XacResul
                     ("/proc/" + self + "/exe"),
                     "--internal-daemon-rpc",
                     sock,
-                    wait_ms
+                    wait_ms,
+                    "pipe"
                 ]
                 if (al_truthy(self) and al_truthy(xac_pos_uint_str(self)))
                 else [
@@ -3923,16 +4048,13 @@ def xac_try_build_fast(opts: XacOpts, compiler: str, bin_path: str) -> bool:
         al_truthy(xac_has_bad_ctrl_p(trace))):
         return None
     else:
-        dres = xac_resolve_daemon_dir(opts, None)
-        if (head(dres) is None):
+        endpoint = xac_daemon_client_endpoint(opts, compiler)
+        if (head(endpoint) is None):
             return None
         else:
-            ddir = tail(dres)
-            sock = xac_path_join(ddir, "alien.sock")
-            fingerprint = xac_compiler_fingerprint(compiler)
-            if ((fingerprint is None) or
-                (not al_equal(xac_check_daemon_sock(ddir, sock), "ok")) or
-                (not al_truthy(xac_daemon_matches_p(sock, fingerprint)))):
+            sock = head(tail(endpoint))
+            fingerprint = tail(tail(endpoint))
+            if (not al_truthy(xac_daemon_matches_p(sock, fingerprint))):
                 return None
             else:
                 no_tc_part = (" t" if al_truthy(opts.get("no-typecheck")) else (" strict" if al_truthy(opts.get("strict-types")) else " nil"))
@@ -5151,6 +5273,12 @@ def xac_do_compile(opts: XacOpts, self_dir: str, t0: int) -> int:
 def xac_eval_limit_ok_p(s: Any) -> bool:
     return (al_bool((al_len(s) <= 18)) if al_truthy(xac_pos_uint_str(s)) else None)
 
+# Resolve and authenticate the local endpoint before sending an eval request to the existing sandbox worker.
+# local
+# !caps: (!fs-ro !exec !try)
+def xac_eval_rpc(opts: XacOpts, req: str) -> XacResult[str]:
+    return xac_let_ok((endpoint(xac_daemon_client_endpoint(opts, None)))(), xac_ux_rpc(head(endpoint), req, "7s", "7000"))
+
 # Handle --eval-fast: validate limits/syntax, check daemon socket trust, and run a sandboxed eval RPC over AF_UNIX.
 # !caps: (!io !fs !net !exec !try)
 def xac_do_eval_fast(opts: XacOpts, t0: int) -> int:
@@ -5175,71 +5303,65 @@ def xac_do_eval_fast(opts: XacOpts, t0: int) -> int:
             al_truthy(xac_has_bad_ctrl_p(caps_str))):
             return xac_err_opts(opts, "eval-fast", "unsafe control character in eval-fast input", 1, t0)
         else:
-            return xac_let_ok_with(e(xac_err_opts(opts, "eval-fast", ("parse error: " + e), 1, t0)), _pchk(xac_parse_lisp(code_str))(), xac_let_ok_with(e(xac_err_opts(opts, "eval-fast", e, 1, t0)), (ddir(xac_resolve_daemon_dir(opts, None)))(), (
-                lambda sock:
+            return xac_let_ok_with(e(xac_err_opts(opts, "eval-fast", ("parse error: " + e), 1, t0)), _pchk(xac_parse_lisp(code_str))(), (
+                lambda no_tc_part:
                     (
-                        lambda sock_st:
-                            (xac_err_opts(opts, "eval-fast", "untrusted daemon socket ownership or symlink", 1, t0) if al_equal(sock_st, "untrusted") else (xac_err_opts(opts, "eval-fast", "eval-fast requires a running daemon (run --daemon-start first)", 1, t0) if al_equal(sock_st, "missing") else (
-                                lambda no_tc_part:
+                        lambda req:
+                            xac_let_ok_with(e(
+                                xac_err_opts(opts, "eval-fast", (
+                                    "eval-fast requires a running daemon (run --daemon-start first)"
+                                    if al_equal(e, "daemon not running")
+                                    else e
+                                ), 1, t0)
+                            ), (rep(xac_eval_rpc(opts, req)))(), ((
+                                lambda val_s:
                                     (
-                                        lambda req:
-                                            xac_let_ok_with(e(
-                                                xac_err_opts(opts, "eval-fast", (
-                                                    "eval-fast requires a running daemon (run --daemon-start first)"
-                                                    if al_equal(e, "daemon not running")
-                                                    else e
-                                                ), 1, t0)
-                                            ), (rep(xac_ux_rpc(sock, req, "7s", "7000")))(), ((
-                                                lambda val_s:
-                                                    (
-                                                        lambda ms:
-                                                            ((
-                                                                print(
-                                                                    bytes_concat(
-                                                                        [
-                                                                            "{\"ok\":true,\"stage\":\"eval-fast\",\"fn\":",
-                                                                            xac_json_str(fn_name),
-                                                                            ",\"result\":",
-                                                                            xac_json_str(val_s),
-                                                                            ",\"ms\":",
-                                                                            ms,
-                                                                            "}"
-                                                                        ]
-                                                                    )
-                                                                )
-                                                                if al_truthy(opts.get("json"))
-                                                                else print(val_s)
-                                                            ), 0)[-1]
-                                                    )(xac_format_ms((sys_time_ns() - t0)))
-                                            )(al_sub(rep, 3, al_len(rep))) if al_truthy(xac_starts_with_p(rep, "OK ")) else ((
-                                                lambda emsg:
-                                                    (
-                                                        xac_emit_json_err_fn("eval-fast", emsg, fn_name, 1, t0)
-                                                        if al_truthy(opts.get("json"))
-                                                        else (xac_write_stderr(("xa_cli: error: " + emsg + "\n")), 1)[-1]
+                                        lambda ms:
+                                            ((
+                                                print(
+                                                    bytes_concat(
+                                                        [
+                                                            "{\"ok\":true,\"stage\":\"eval-fast\",\"fn\":",
+                                                            xac_json_str(fn_name),
+                                                            ",\"result\":",
+                                                            xac_json_str(val_s),
+                                                            ",\"ms\":",
+                                                            ms,
+                                                            "}"
+                                                        ]
                                                     )
-                                            )(al_sub(rep, 4, al_len(rep))) if al_truthy(xac_starts_with_p(rep, "ERR ")) else xac_err_opts(opts, "eval-fast", ("unexpected daemon reply: " + rep), 1, t0))))
-                                    )(bytes_concat(
-                                            [
-                                                "(eval ",
-                                                xac_lisp_str(code_str),
-                                                " ",
-                                                xac_lisp_str(fn_name),
-                                                " ",
-                                                xac_lisp_str(args_str),
-                                                " ",
-                                                xac_lisp_str(caps_str),
-                                                " ",
-                                                max_bytes,
-                                                " ",
-                                                max_steps,
-                                                no_tc_part,
-                                                ")"
-                                            ]
-                                        ))
-                            )((" t" if al_truthy(opts.get("no-typecheck")) else (" strict" if al_truthy(opts.get("strict-types")) else "")))))
-                    )(xac_check_daemon_sock(ddir, sock))
-            )(xac_path_join(ddir, "alien.sock"))))
+                                                )
+                                                if al_truthy(opts.get("json"))
+                                                else print(val_s)
+                                            ), 0)[-1]
+                                    )(xac_format_ms((sys_time_ns() - t0)))
+                            )(al_sub(rep, 3, al_len(rep))) if al_truthy(xac_starts_with_p(rep, "OK ")) else ((
+                                lambda emsg:
+                                    (
+                                        xac_emit_json_err_fn("eval-fast", emsg, fn_name, 1, t0)
+                                        if al_truthy(opts.get("json"))
+                                        else (xac_write_stderr(("xa_cli: error: " + emsg + "\n")), 1)[-1]
+                                    )
+                            )(al_sub(rep, 4, al_len(rep))) if al_truthy(xac_starts_with_p(rep, "ERR ")) else xac_err_opts(opts, "eval-fast", ("unexpected daemon reply: " + rep), 1, t0))))
+                    )(bytes_concat(
+                            [
+                                "(eval ",
+                                xac_lisp_str(code_str),
+                                " ",
+                                xac_lisp_str(fn_name),
+                                " ",
+                                xac_lisp_str(args_str),
+                                " ",
+                                xac_lisp_str(caps_str),
+                                " ",
+                                max_bytes,
+                                " ",
+                                max_steps,
+                                no_tc_part,
+                                ")"
+                            ]
+                        ))
+            )((" t" if al_truthy(opts.get("no-typecheck")) else (" strict" if al_truthy(opts.get("strict-types")) else ""))))
 
 # Locate a trusted Lean 4 executable in PATH or owner-verified ~/.local/~/.elan directories.
 # !caps: (!fs-ro !exec !try)
@@ -10061,7 +10183,7 @@ def xa_cli_main() -> int:
     if al_equal(head(args), "--internal-daemon-rpc"):
         ms = xac_parse_uint(nth(2, args))
         if ((not (head(tail(args)) is None)) and al_truthy(ms) and (ms >= 1) and (ms <= 60000)):
-            return xac_ux_rpc_worker(head(tail(args)), ms)
+            return xac_ux_rpc_worker(head(tail(args)), ms, al_equal(al_list_head_or(tail(tail(tail(args))), None), "pipe"))
         else:
             return 1
     elif (args is None):

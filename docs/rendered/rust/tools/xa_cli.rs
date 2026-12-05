@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 521 fns, 0 structs | 199 effectful]
-// effects: sys-exec=62, io=3
+// [Alien pure view (rust) | 526 fns, 0 structs | 204 effectful]
+// effects: sys-exec=64, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1332,10 +1332,10 @@ fn xac_read_proc_uuid() -> Val {
     }
 }
 
-/// Parse effective UID from /proc/self/status without forking, returning true only when proven non-root.
+/// Read the effective UID from procfs, or return nil if it cannot be established without a fork.
 // local
 // !caps: (!fs-ro !try)
-fn xac_proc_euid_nonzero_p() -> bool {
+fn xac_proc_euid() -> Val {
     let r = xa_try(
         (|| {
             read_file("/proc/self/status")
@@ -1362,14 +1362,22 @@ fn xac_proc_euid_nonzero_p() -> bool {
                 } else {
                     ""
                 };
-                if (euid.len() > 0) {
-                    (if al_truthy(xac_all_digits_p(euid)) { (!(euid == "0")) } else { None })
+                if ((euid.len() > 0) && al_truthy(xac_all_digits_p(euid))) {
+                    euid
                 } else {
                     None
                 }
             }
         }
     }
+}
+
+/// Restrict the pre-created staging-file path to callers proven not to be root.
+// local
+// !caps: (!fs-ro !try)
+fn xac_proc_euid_nonzero_p() -> bool {
+    let euid = xac_proc_euid();
+    (if al_truthy(euid) { (!(euid == "0")) } else { None })
 }
 
 /// Check whether Linux kernel fs.protected_symlinks is enabled ("1") via /proc without forking.
@@ -2688,6 +2696,116 @@ pub fn xac_check_daemon_sock(ddir: String, sock: String) -> String {
     }
 }
 
+/// Resolve the client endpoint without a shell, keeping the managed start/stop path separate.
+// local
+// !caps: (!fs-ro !exec !try)
+fn xac_daemon_client_dir(opts: XacOpts, uid: String) -> XacResult<String> {
+    let explicit = opts.get("daemon-dir");
+    let xdg = (if al_truthy(explicit) { None } else { xac_getenv("XDG_RUNTIME_DIR") });
+    let runtime = (if (al_truthy(xdg) && (xdg.len() > 0)) { xdg } else { None });
+    let raw = if al_truthy(explicit) {
+        explicit
+    } else {
+        xac_path_join((if al_truthy(runtime) { runtime } else { "/tmp" }), concat("alien_daemon_", uid))
+    };
+    if (al_truthy(explicit) && ((explicit.len() == 0) || al_truthy(xac_has_bad_path_ctrl_p(explicit)))) {
+        cons(None, "invalid --daemon-dir path")
+    } else if (al_truthy(runtime) && al_truthy(xac_has_bad_path_ctrl_p(runtime))) {
+        cons(None, "invalid XDG_RUNTIME_DIR path")
+    } else {
+        let xdg_link = (if al_truthy(runtime) { xac_path_symlink_hit(runtime) } else { None });
+        let link = (if al_truthy(xdg_link) { None } else { xac_path_symlink_hit(raw) });
+        let cwd = (if al_truthy(xac_abs_path_p(raw)) { None } else { xac_current_dir() });
+        if al_truthy(xdg_link) {
+            cons(None, concat("Security error: refusing symlinked daemon runtime directory: ", xdg_link))
+        } else if al_truthy(link) {
+            cons(
+                None,
+                if al_truthy(explicit) {
+                    concat("Security error: refusing symlinked --daemon-dir path: ", link)
+                } else {
+                    "untrusted or inaccessible daemon directory"
+                }
+            )
+        } else if (al_truthy(cwd) || al_truthy(xac_abs_path_p(raw))) {
+            cons(true, xac_caller_path(cwd, xac_strip_trailing_slashes(raw)))
+        } else {
+            cons(None, "could not resolve daemon directory")
+        }
+    }
+}
+
+/// Fetch ownership, socket mode and the compiler identity in one no-follow stat batch.
+/// sys-lstat lacks uid/dev/ino; canonicalize only the compiler, never the endpoint entries.
+// local
+// !caps: (!fs-ro !exec !try)
+fn xac_daemon_client_endpoint(opts: XacOpts, compiler: Val) -> XacResult<Val> {
+    let uid = al_or(
+        xac_proc_euid(),
+        || {
+            let r = sys_exec(vec!["/usr/bin/id", "-u"], "");
+            if (head(r) == 0) {
+                xac_trim(head(tail(r)))
+            } else {
+                None
+            }
+        }
+    );
+    let comp = (if al_truthy(compiler) { xac_realpath(compiler) } else { None });
+    if (uid.is_none() || (al_truthy(compiler) && comp.is_none())) {
+        cons(None, "could not determine daemon client identity")
+    } else {
+        xac_let_ok((dir(xac_daemon_client_dir(opts, uid)))(), {
+            let sock = xac_path_join(dir, "alien.sock");
+            let paths = (if al_truthy(comp) { vec![dir, sock, comp] } else { vec![dir, sock] });
+            let res = sys_exec(append(vec!["/usr/bin/stat", "-c", "%u:%f:%d:%i:%s:%Y", "--"], paths), "");
+            let out = head(tail(res));
+            let nl1 = bytes_find_byte(out, 0, 10);
+            let nl2 = (if (nl1 < 0) { -1 } else { bytes_find_byte(out, al_wrap((nl1 + 1)), 10) });
+            if ((nl1 < 0) || (!(al_truthy(string_eq_at(out, 0, concat(uid, ":41c0:")))))) {
+                if ((nl1 < 0) && xac_try_lstat(dir).is_none()) {
+                    cons(None, "daemon not running")
+                } else {
+                    cons(None, "untrusted or inaccessible daemon directory")
+                }
+            } else if (nl2 < 0) {
+                cons(
+                    None,
+                    if xac_try_lstat(sock).is_none() {
+                        "daemon not running"
+                    } else {
+                        "untrusted daemon socket ownership or symlink"
+                    }
+                )
+            } else if (!(al_truthy(string_eq_at(out, al_wrap((nl1 + 1)), concat(uid, ":c180:"))))) {
+                cons(None, "untrusted daemon socket ownership or symlink")
+            } else if (!(head(res) == 0)) {
+                cons(None, "could not fingerprint compiler")
+            } else if comp.is_none() {
+                cons(true, cons(sock, None))
+            } else {
+                let owner_end = bytes_find_byte(out, al_wrap((nl2 + 1)), 58);
+                let mode_end = (if (owner_end < 0) { -1 } else { bytes_find_byte(out, al_wrap((owner_end + 1)), 58) });
+                let end = al_wrap((out.len() - 1));
+                if ((owner_end >= 0) &&
+                    (mode_end >= 0) &&
+                    (al_wrap((mode_end + 1)) < end) &&
+                    (al_at(out, end) == 10)) {
+                    cons(
+                        true,
+                        cons(
+                            sock,
+                            (&out[al_wrap((mode_end + 1))..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                        )
+                    )
+                } else {
+                    cons(None, "could not fingerprint compiler")
+                }
+            }
+        })
+    }
+}
+
 /// Read a numeric daemon PID only from a regular, non-symlink, user-owned pidfile.
 // !caps: !exec
 pub fn xac_read_trusted_pid(pidfile: String) -> String {
@@ -2758,16 +2876,42 @@ pub fn xac_do_daemon(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
     })
 }
 
+/// Read the private pipe in chunks, avoiding one syscall per byte of RPC frame.
+// local
+// !caps: (!io !fs-ro !try)
+fn xac_ux_rpc_read_request(pipe_p: bool) -> Val {
+    if al_truthy(pipe_p) {
+        let r = xa_try(
+            (|| {
+                read_file("/proc/self/fd/0")
+            })
+        );
+        if al_eq(al_at(r, 0), sym("ok")) {
+            let frame = al_at(r, 1);
+            let n = frame.len();
+            if ((n > 0) && (n <= 65536) && (bytes_find_byte(frame, 0, 10) == al_wrap((n - 1)))) {
+                frame
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        concat(read_line(), "\n")
+    }
+}
+
 /// The watchdog covers connect, send and receive together. A full accept queue
 /// can block unix-connect even before the bounded read and write operations.
-// !caps: (!io !net)
-pub fn xac_ux_rpc_worker(sock: String, wait_ms: i64) -> i64 {
-    let req = read_line();
-    let fd = unix_connect(sock);
+// !caps: (!io !fs-ro !net !try)
+pub fn xac_ux_rpc_worker(sock: String, wait_ms: i64, pipe_p: bool) -> i64 {
+    let frame = xac_ux_rpc_read_request(pipe_p);
+    let fd = (if al_truthy(frame) { unix_connect(sock) } else { None });
     if fd.is_none() {
         2
     } else {
-        let sent = unix_write_bounded(fd, concat(req, "\n"), wait_ms);
+        let sent = unix_write_bounded(fd, frame, wait_ms);
         let reply = (if al_truthy(sent) { unix_read_line_bounded(fd, 262144, wait_ms) } else { None });
         unix_close(fd);
         if reply.is_none() {
@@ -2799,7 +2943,8 @@ pub fn xac_ux_rpc(sock: String, req_str: String, deadline: String, wait_ms: Stri
                     concat("/proc/", self_, "/exe"),
                     "--internal-daemon-rpc",
                     sock,
-                    wait_ms
+                    wait_ms,
+                    "pipe"
                 ]
             } else {
                 vec![
@@ -4307,16 +4452,13 @@ pub fn xac_try_build_fast(opts: XacOpts, compiler: String, bin_path: String) -> 
         al_truthy(xac_has_bad_ctrl_p(trace))) {
         None
     } else {
-        let dres = xac_resolve_daemon_dir(opts, None);
-        if head(dres).is_none() {
+        let endpoint = xac_daemon_client_endpoint(opts, compiler);
+        if head(endpoint).is_none() {
             None
         } else {
-            let ddir = tail(dres);
-            let sock = xac_path_join(ddir, "alien.sock");
-            let fingerprint = xac_compiler_fingerprint(compiler);
-            if (fingerprint.is_none() ||
-                (!(xac_check_daemon_sock(ddir, sock) == "ok")) ||
-                (!(al_truthy(xac_daemon_matches_p(sock, fingerprint))))) {
+            let sock = head(tail(endpoint));
+            let fingerprint = tail(tail(endpoint));
+            if (!(al_truthy(xac_daemon_matches_p(sock, fingerprint)))) {
                 None
             } else {
                 let no_tc_part = (if al_truthy(opts.get("no-typecheck")) { " t" } else { (if al_truthy(opts.get("strict-types")) { " strict" } else { " nil" }) });
@@ -5655,6 +5797,13 @@ pub fn xac_eval_limit_ok_p(s: Val) -> bool {
     (if al_truthy(xac_pos_uint_str(s)) { (s.len() <= 18) } else { None })
 }
 
+/// Resolve and authenticate the local endpoint before sending an eval request to the existing sandbox worker.
+// local
+// !caps: (!fs-ro !exec !try)
+fn xac_eval_rpc(opts: XacOpts, req: String) -> XacResult<String> {
+    xac_let_ok((endpoint(xac_daemon_client_endpoint(opts, None)))(), xac_ux_rpc(head(endpoint), req, "7s", "7000"))
+}
+
 /// Handle --eval-fast: validate limits/syntax, check daemon socket trust, and run a sandboxed eval RPC over AF_UNIX.
 // !caps: (!io !fs !net !exec !try)
 pub fn xac_do_eval_fast(opts: XacOpts, t0: i64) -> i64 {
@@ -5679,71 +5828,63 @@ pub fn xac_do_eval_fast(opts: XacOpts, t0: i64) -> i64 {
             al_truthy(xac_has_bad_ctrl_p(caps_str))) {
             xac_err_opts(opts, "eval-fast", "unsafe control character in eval-fast input", 1, t0)
         } else {
-            xac_let_ok_with(e(xac_err_opts(opts, "eval-fast", concat("parse error: ", e), 1, t0)), _pchk(xac_parse_lisp(code_str))(), xac_let_ok_with(e(xac_err_opts(opts, "eval-fast", e, 1, t0)), (ddir(xac_resolve_daemon_dir(opts, None)))(), {
-                let sock = xac_path_join(ddir, "alien.sock");
-                let sock_st = xac_check_daemon_sock(ddir, sock);
-                if (sock_st == "untrusted") {
-                    xac_err_opts(opts, "eval-fast", "untrusted daemon socket ownership or symlink", 1, t0)
-                } else if (sock_st == "missing") {
-                    xac_err_opts(opts, "eval-fast", "eval-fast requires a running daemon (run --daemon-start first)", 1, t0)
-                } else {
-                    let no_tc_part = (if al_truthy(opts.get("no-typecheck")) { " t" } else { (if al_truthy(opts.get("strict-types")) { " strict" } else { "" }) });
-                    let req = bytes_concat(
-                        vec![
-                            "(eval ",
-                            xac_lisp_str(code_str),
-                            " ",
-                            xac_lisp_str(fn_name),
-                            " ",
-                            xac_lisp_str(args_str),
-                            " ",
-                            xac_lisp_str(caps_str),
-                            " ",
-                            max_bytes,
-                            " ",
-                            max_steps,
-                            no_tc_part,
-                            ")"
-                        ]
-                    );
-                    xac_let_ok_with(e(
-                        xac_err_opts(opts, "eval-fast", if (e == "daemon not running") {
-                            "eval-fast requires a running daemon (run --daemon-start first)"
-                        } else {
-                            e
-                        }, 1, t0)
-                    ), (rep(xac_ux_rpc(sock, req, "7s", "7000")))(), (if al_truthy(xac_starts_with_p(rep, "OK ")) { {
-                        let val_s = (&rep[3..rep.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                        let ms = xac_format_ms((sys_time_ns() - t0));
-                        if al_truthy(opts.get("json")) {
-                            print(
-                                bytes_concat(
-                                    vec![
-                                        "{\"ok\":true,\"stage\":\"eval-fast\",\"fn\":",
-                                        xac_json_str(fn_name),
-                                        ",\"result\":",
-                                        xac_json_str(val_s),
-                                        ",\"ms\":",
-                                        ms,
-                                        "}"
-                                    ]
-                                )
-                            );
-                        } else {
-                            print(val_s);
-                        }
-                        0
-                    } } else { (if al_truthy(xac_starts_with_p(rep, "ERR ")) { {
-                        let emsg = (&rep[4..rep.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                        if al_truthy(opts.get("json")) {
-                            xac_emit_json_err_fn("eval-fast", emsg, fn_name, 1, t0)
-                        } else {
-                            xac_write_stderr(concat("xa_cli: error: ", emsg, "\n"));
-                            1
-                        }
-                    } } else { xac_err_opts(opts, "eval-fast", concat("unexpected daemon reply: ", rep), 1, t0) }) }))
-                }
-            }))
+            xac_let_ok_with(e(xac_err_opts(opts, "eval-fast", concat("parse error: ", e), 1, t0)), _pchk(xac_parse_lisp(code_str))(), {
+                let no_tc_part = (if al_truthy(opts.get("no-typecheck")) { " t" } else { (if al_truthy(opts.get("strict-types")) { " strict" } else { "" }) });
+                let req = bytes_concat(
+                    vec![
+                        "(eval ",
+                        xac_lisp_str(code_str),
+                        " ",
+                        xac_lisp_str(fn_name),
+                        " ",
+                        xac_lisp_str(args_str),
+                        " ",
+                        xac_lisp_str(caps_str),
+                        " ",
+                        max_bytes,
+                        " ",
+                        max_steps,
+                        no_tc_part,
+                        ")"
+                    ]
+                );
+                xac_let_ok_with(e(
+                    xac_err_opts(opts, "eval-fast", if (e == "daemon not running") {
+                        "eval-fast requires a running daemon (run --daemon-start first)"
+                    } else {
+                        e
+                    }, 1, t0)
+                ), (rep(xac_eval_rpc(opts, req)))(), (if al_truthy(xac_starts_with_p(rep, "OK ")) { {
+                    let val_s = (&rep[3..rep.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                    let ms = xac_format_ms((sys_time_ns() - t0));
+                    if al_truthy(opts.get("json")) {
+                        print(
+                            bytes_concat(
+                                vec![
+                                    "{\"ok\":true,\"stage\":\"eval-fast\",\"fn\":",
+                                    xac_json_str(fn_name),
+                                    ",\"result\":",
+                                    xac_json_str(val_s),
+                                    ",\"ms\":",
+                                    ms,
+                                    "}"
+                                ]
+                            )
+                        );
+                    } else {
+                        print(val_s);
+                    }
+                    0
+                } } else { (if al_truthy(xac_starts_with_p(rep, "ERR ")) { {
+                    let emsg = (&rep[4..rep.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                    if al_truthy(opts.get("json")) {
+                        xac_emit_json_err_fn("eval-fast", emsg, fn_name, 1, t0)
+                    } else {
+                        xac_write_stderr(concat("xa_cli: error: ", emsg, "\n"));
+                        1
+                    }
+                } } else { xac_err_opts(opts, "eval-fast", concat("unexpected daemon reply: ", rep), 1, t0) }) }))
+            })
         }
     }
 }
@@ -11122,7 +11263,7 @@ pub fn xa_cli_main() -> i64 {
     if (head(args) == "--internal-daemon-rpc") {
         let ms = xac_parse_uint(nth(2, args));
         if ((!head(tail(args)).is_none()) && al_truthy(ms) && (ms >= 1) && (ms <= 60000)) {
-            xac_ux_rpc_worker(head(tail(args)), ms)
+            xac_ux_rpc_worker(head(tail(args)), ms, (al_list_head_or(tail(tail(tail(args))), None) == "pipe"))
         } else {
             1
         }

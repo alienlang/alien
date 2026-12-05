@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 199 fns, 0 structs | 81 effectful]
+// [Alien pure view (rust) | 200 fns, 0 structs | 82 effectful]
 // effects: sys-exec=34, io=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3184,6 +3184,18 @@ pub fn xar_cache_compile_store(cache_dir: String, key: String, hint_key: Val, cl
     })
 }
 
+/// Shield an executable path containing '=' from env's NAME=VALUE argument parser.
+// local
+// !caps: (!fs-ro !try)
+fn xar_equals_safe_argv(exe: String, args: XarStrList) -> XarStrList {
+    let nice_bin = (if (al_truthy(xar_regular_file_p("/usr/bin/nice")) && al_truthy(xar_executable_p("/usr/bin/nice"))) { "/usr/bin/nice" } else { (if (al_truthy(xar_regular_file_p("/bin/nice")) && al_truthy(xar_executable_p("/bin/nice"))) { "/bin/nice" } else { None }) });
+    if al_truthy(nice_bin) {
+        cons(nice_bin, cons("-n", cons("0", cons("--", cons(exe, args)))))
+    } else {
+        cons("/bin/sh", cons("-c", cons("exec -- \"$@\"", cons("_", cons(exe, args)))))
+    }
+}
+
 /// Resolve the source label and launch the compiled script without interpreting its path or modifying its options.
 // !caps: (!fs-ro !try)
 pub fn xar_build_exec_argv(bin_path: String, script_path: String, script_args: XarStrList) -> XarStrList {
@@ -3191,20 +3203,13 @@ pub fn xar_build_exec_argv(bin_path: String, script_path: String, script_args: X
     let have_script = ((!abs_script.is_none()) && (!al_truthy(xar_has_bad_ctrl_p(abs_script))));
     let safe_bin = (if al_truthy(xar_abs_path_p(bin_path)) { bin_path } else { concat("./", bin_path) });
     let env_bin = (if al_truthy(xar_regular_file_p("/usr/bin/env")) { "/usr/bin/env" } else { (if al_truthy(xar_regular_file_p("/bin/env")) { "/bin/env" } else { None }) });
-    let nice_bin = (if (al_truthy(xar_regular_file_p("/usr/bin/nice")) && al_truthy(xar_executable_p("/usr/bin/nice"))) { "/usr/bin/nice" } else { (if (al_truthy(xar_regular_file_p("/bin/nice")) && al_truthy(xar_executable_p("/bin/nice"))) { "/bin/nice" } else { None }) });
-    let has_eq = xar_str_contains_p(safe_bin, "=");
-    let eq_cmd = if (!nice_bin.is_none()) {
-        cons(nice_bin, cons("-n", cons("0", cons("--", cons(safe_bin, script_args)))))
+    let env_cmd = if (al_truthy(env_bin) && (string_find(safe_bin, "=", 0) >= 0)) {
+        xar_equals_safe_argv(safe_bin, script_args)
     } else {
-        cons("/bin/sh", cons("-c", cons("exec -- \"$@\"", cons("_", cons(safe_bin, script_args)))))
+        cons(safe_bin, script_args)
     };
-    if (al_truthy(have_script) && (!env_bin.is_none())) {
-        let env_assign = concat("ALIEN_SCRIPT_PATH=", abs_script);
-        if al_truthy(has_eq) {
-            cons(env_bin, cons("--", cons(env_assign, eq_cmd)))
-        } else {
-            cons(env_bin, cons("--", cons(env_assign, cons(safe_bin, script_args))))
-        }
+    if (al_truthy(have_script) && al_truthy(env_bin)) {
+        cons(env_bin, cons("--", cons(concat("ALIEN_SCRIPT_PATH=", abs_script), env_cmd)))
     } else if al_truthy(have_script) {
         cons(
             "/bin/sh",
@@ -3216,12 +3221,8 @@ pub fn xar_build_exec_argv(bin_path: String, script_path: String, script_args: X
                 )
             )
         )
-    } else if (!env_bin.is_none()) {
-        if al_truthy(has_eq) {
-            cons(env_bin, cons("-u", cons("ALIEN_SCRIPT_PATH", cons("--", eq_cmd))))
-        } else {
-            cons(env_bin, cons("-u", cons("ALIEN_SCRIPT_PATH", cons("--", cons(safe_bin, script_args)))))
-        }
+    } else if al_truthy(env_bin) {
+        cons(env_bin, cons("-u", cons("ALIEN_SCRIPT_PATH", cons("--", env_cmd))))
     } else {
         cons(
             "/bin/sh",
