@@ -1103,7 +1103,13 @@ xa_builtin_info_ffi(Name) ->
                                                                                         true -> [2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"];
                                                                                         false -> case (Name =:= "ffi-write-i64-vec") of
                                                                                             true -> [3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"];
-                                                                                            false -> nil
+                                                                                            false -> case (Name =:= "ffi-f64-dot-ptr") of
+                                                                                                true -> [3, "rt_ffi_f64_dot_ptr", "rt_clo_ffi_f64_dot_ptr"];
+                                                                                                false -> case (Name =:= "ffi-f64-dot-norm-ptr") of
+                                                                                                    true -> [3, "rt_ffi_f64_dot_norm_ptr", "rt_clo_ffi_f64_dot_norm_ptr"];
+                                                                                                    false -> nil
+                                                                                                end
+                                                                                            end
                                                                                         end
                                                                                     end
                                                                                 end
@@ -3857,7 +3863,8 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                     al_truthy(xa_str_in(
                                         Hname,
                                         ["f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64"]
-                                    )))) of
+                                    ))) orelse
+                                ((Argc =:= 3) andalso (Hname =:= "ffi-f64-dot-ptr"))) of
                                 true -> "f64";
                                 false -> case (((Argc =:= 1) andalso (Hname =:= "f64-vec-from-list")) orelse
                                     ((Argc =:= 2) andalso
@@ -26820,7 +26827,9 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "ffi-read-f64-vec-into!") orelse
                     (Nm =:= "ffi-write-f64-vec") orelse
                     (Nm =:= "ffi-read-i64-vec") orelse
-                    (Nm =:= "ffi-write-i64-vec")) of
+                    (Nm =:= "ffi-write-i64-vec") orelse
+                    (Nm =:= "ffi-f64-dot-ptr") orelse
+                    (Nm =:= "ffi-f64-dot-norm-ptr")) of
                     true -> "ffi";
                     false -> nil
                 end;
