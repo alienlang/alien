@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 373 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 378 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -7450,6 +7450,91 @@ pub fn xa_stream_resolve_loop(revacc: Val, tbl: Val, out: Val) -> Val {
     }
 }
 
+/// Only standalone runtime buffers may move. Other zero runs can be string padding, parts of
+/// initialized records, or members of a range traversed through start/end labels.
+// local
+fn xa_rt_bss_buffer_p(lbl: Val) -> Val {
+    (
+        (lbl == "rt_actor_buckets") ||
+        (
+            (lbl == "rt_pool_l0_inline_job") ||
+            (
+                (lbl == "rt_pool_l1_inline_job") ||
+                (
+                    (lbl == "rt_peer_buckets") ||
+                    (
+                        (lbl == "rt_conn_pend") ||
+                        (
+                            (lbl == "rt_hs_slots") ||
+                            (
+                                (lbl == "rt_unix_fd_tab") ||
+                                (
+                                    (lbl == "rt_shm_tab") ||
+                                    ((lbl == "rt_proc_tab") || ((lbl == "rt_pal_futex_table") || (lbl == "rt_lib_init_errbuf")))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Recognize an optional alignment before the next object in either target's data IR.
+// local
+fn xa_rt_bss_next_label_p(forms: Val, label_op: Val) -> Val {
+    let op = caar(forms);
+    (
+        forms.is_none() ||
+        (
+            al_eq(op, label_op) ||
+            (
+                (al_eq(op, 50) || (al_eq(op, 51) || (al_eq(op, sym("align8")) || al_eq(op, sym("align16"))))) &&
+                al_eq(head(head(tail(forms))), label_op)
+            )
+        )
+    )
+}
+
+/// Collect NOBITS offsets without encoding zero bytes. Only remove whole aligned-size runs,
+/// so every remaining directive sees the same offset modulo the strongest data alignment (16).
+// local
+fn xa_rt_bss_split_loop(forms: Val, label_op: Val, zero_op: Val, acc: Val, size: Val, labels: Val) -> Val {
+    if forms.is_none() {
+        cons(reverse(acc), cons(size, reverse(labels)))
+    } else {
+        let f = head(forms);
+        let rem = tail(forms);
+        let z = head(rem);
+        let n = (if (al_eq(head(f), label_op) && al_eq(head(z), zero_op)) { nth(1, z) } else { 0 });
+        if ((n > 0) &&
+            ((n & 15) == 0) &&
+            al_truthy(xa_rt_bss_buffer_p(nth(1, f))) &&
+            (!(al_eq(caar(acc), label_op))) &&
+            al_truthy(xa_rt_bss_next_label_p(tail(rem), label_op))) {
+            xa_rt_bss_split_loop(tail(rem), label_op, zero_op, acc, al_wrap((size + n)), cons(cons(nth(1, f), size), labels))
+        } else {
+            xa_rt_bss_split_loop(rem, label_op, zero_op, cons(f, acc), size, labels)
+        }
+    }
+}
+
+/// Partition the runtime data IR before layout, returning (file-forms bss-size . bss-label-offsets).
+pub fn xa_rt_bss_split(forms: Val, label_op: Val, zero_op: Val) -> Val {
+    xa_rt_bss_split_loop(forms, label_op, zero_op, None, 0, None)
+}
+
+/// Bind the relocated zero-buffer labels in a static address table or an object offset map.
+pub fn xa_rt_bss_bind_labels(labels: Val, base: Val, tbl: Val) -> Val {
+    if labels.is_none() {
+        tbl
+    } else {
+        let lbl_off = head(labels);
+        xa_rt_bss_bind_labels(tail(labels), base, xa_lbl_put(head(lbl_off), al_wrap((base + tail(lbl_off))), tbl))
+    }
+}
+
 /// Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching; a non-nil
 /// `note-desc` adds the AIR JIT capability PT_NOTE (the stream must then start at `xa-elf-air-jit-code-off`).
 pub fn xa_stream_finish_elf_opts(sst: Val, rtdata: Val, udata: Val, bsssize: Val, note_desc: Val) -> Val {
@@ -7459,18 +7544,21 @@ pub fn xa_stream_finish_elf_opts(sst: Val, rtdata: Val, udata: Val, bsssize: Val
     let codeacc = nth(2, sst);
     let dataoff = xa_page_align(codeend);
     let datavaddr = (vbase + dataoff);
-    let prd = xa_pass1_data(rtdata, 0, datavaddr, tbl1);
+    let rt_split = xa_rt_bss_split(rtdata, 0, 49);
+    let prd = xa_pass1_data(head(rt_split), 0, datavaddr, tbl1);
     let rtnorm = head(prd);
     let rtdsz = head(tail(prd));
     let pud = xa_pass1_data(udata, rtdsz, datavaddr, tail(tail(prd)));
     let unorm = head(pud);
     let datasz = head(tail(pud));
     let tbl2 = tail(tail(pud));
-    let bsspad = xa_align8_pad(datasz);
-    let bssvaddr = ((datavaddr + datasz) + bsspad);
-    let tbl3 = xa_lbl_put("xa_bss_base", bssvaddr, tbl2);
+    let bssbase = al_wrap((datasz + xa_align8_pad(datasz)));
+    let bssend = al_wrap((bssbase + bsssize));
+    let rt_bss_size = head(tail(rt_split));
+    let rt_bss_base = (if (rt_bss_size == 0) { bssend } else { al_wrap((bssend + xa_align16_pad(bssend))) });
+    let tbl3 = xa_rt_bss_bind_labels(tail(tail(rt_split)), al_wrap((datavaddr + rt_bss_base)), xa_lbl_put("xa_bss_base", al_wrap((datavaddr + bssbase)), tbl2));
     let entry = xa_lookup_label("_start", tbl3);
-    let dmemsz = ((datasz + bsspad) + bsssize);
+    let dmemsz = al_wrap((rt_bss_base + rt_bss_size));
     let padlen = (dataoff - codeend);
     let r5a = xa_pass2_raw_loop(rtnorm, 0, datavaddr, tbl3, None);
     let r5 = xa_pass2_raw_loop(unorm, rtdsz, datavaddr, tbl3, r5a);
@@ -7856,8 +7944,9 @@ pub fn xa_emit_x64_obj_bundle(code_insts: Val, data_insts: Val, bss_size: Val, g
         bss_pairs0
     };
     let bss_r = xa_obj_x64_index_bss(bss_pairs, HashMap::new(), None);
-    let bss_m = head(bss_r);
-    let bss_syms = tail(bss_r);
+    let rt_bss_labels = xa_obj_x64_opt_get(opts, sym("rt-bss-labels"), None);
+    let bss_m = xa_rt_bss_bind_labels(rt_bss_labels, 0, head(bss_r));
+    let bss_syms = xa_append_fast(tail(bss_r), xa_obj_x64_mk_sec_syms(rt_bss_labels, sym("bss"), bss_size, sym("obj"), None));
     let ext_m = xa_obj_x64_str_set(ext_syms, HashMap::new());
     let text_syms = xa_obj_x64_mk_sec_syms(text_ord, sym("text"), text_sz, sym("func"), None);
     let data_syms = xa_obj_x64_mk_sec_syms(data_ord, sym("data"), data_sz, sym("obj"), None);

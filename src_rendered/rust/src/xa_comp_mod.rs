@@ -18330,12 +18330,17 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         xa_obj_flatten_irs_rev(u_irs, None),
         init_ir
     ], None);
-    let rtdata = xa_air_m4b_rt_data_opts(bclo_refs, None);
+    let rt_split = xa_rt_bss_split(xa_air_m4b_rt_data_opts(bclo_refs, None), 0, 49);
+    let rt_bss_labels = tail(tail(rt_split));
     let udata = xa_build_user_data(modf);
-    let data_all = xa_append_fast(rtdata, udata);
     let ncode = xa_norm_insts(code_all);
-    let ndata = xa_norm_insts(data_all);
-    let def_m = xa_obj_x64_collect_defs(ndata, xa_obj_x64_collect_defs(ncode, map_put(HashMap::new(), "xa_bss_base", true)));
+    let ndata = xa_norm_insts(xa_append_fast(head(rt_split), udata));
+    let def_m = {
+        let __th_1 = map_put(HashMap::new(), "xa_bss_base", true);
+        let __th_2 = xa_rt_bss_bind_labels(rt_bss_labels, 0, __th_1);
+        let __th_3 = xa_obj_x64_collect_defs(ncode, __th_2);
+        xa_obj_x64_collect_defs(ndata, __th_3)
+    };
     let ext_syms = xa_obj_x64_collect_exts(ncode, def_m, HashMap::new(), None);
     let exp_csyms = xa_obj_export_c_syms(exps, None);
     let gdefs = if al_truthy(lib_p) {
@@ -18343,8 +18348,12 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     } else {
         cons("main", exp_csyms)
     };
-    let __th_1 = vec![cons(sym("lib-p"), lib_p), cons(sym("lib-pfx"), (if stringp(lib_pfx) { lib_pfx } else { "" }))];
-    let __th_2 = xa_emit_x64_obj_bundle(ncode, ndata, 0, gdefs, ext_syms, __th_1);
+    let __th_1 = vec![
+        cons(sym("lib-p"), lib_p),
+        cons(sym("lib-pfx"), (if stringp(lib_pfx) { lib_pfx } else { "" })),
+        cons(sym("rt-bss-labels"), rt_bss_labels)
+    ];
+    let __th_2 = xa_emit_x64_obj_bundle(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, __th_1);
     xa_obj_elf_emit(__th_2)
 }
 
@@ -18386,7 +18395,8 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         init_ir
     ], None);
     let udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None);
-    let data_all = xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, None), udata);
+    let rt_split = xa_rt_bss_split(xa_be_a64_rt_data_for_opts(bclo_refs, None), sym("lbl"), sym("zeros"));
+    let data_all = xa_append_fast(head(rt_split), udata);
     let exp_csyms = xa_obj_export_c_syms(exps, None);
     let gdefs = if al_truthy(lib_p) {
         xa_append_fast(xa_ffi_lifecycle_names(lib_pfx), exp_csyms)
@@ -18397,9 +18407,10 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         cons(sym("lib-p"), lib_p),
         cons(sym("lib-pfx"), (if stringp(lib_pfx) { lib_pfx } else { "" })),
         cons(sym("minos"), xa_obj_parse_ver(minos)),
-        cons(sym("sdk"), xa_obj_parse_ver(sdk))
+        cons(sym("sdk"), xa_obj_parse_ver(sdk)),
+        cons(sym("bss-lbls"), tail(tail(rt_split)))
     ];
-    let bundle = xa_be_a64_emit_obj_bundle(code_all, data_all, 0, gdefs, None, tgt_desc, opts);
+    let bundle = xa_be_a64_emit_obj_bundle(code_all, data_all, head(tail(rt_split)), gdefs, None, tgt_desc, opts);
     if al_truthy(apple_p) {
         xa_obj_macho_emit(bundle)
     } else {

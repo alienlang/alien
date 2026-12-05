@@ -18395,17 +18395,26 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
       : xaBeX64EmitX64CMain(xaObjPickEntryLbl(fnLblMap))
   );
   const codeAll = xaObjFlattenIrsRev([entryIr, expIr, trampIr, xaObjFlattenIrsRev(rtIrs, null), xaObjFlattenIrsRev(uIrs, null), initIr], null);
-  const rtdata = xaAirM4bRtDataOpts(bcloRefs, null);
+  const rtSplit = xaRtBssSplit(xaAirM4bRtDataOpts(bcloRefs, null), 0n, 49n);
+  const rtBssLabels = tail(tail(rtSplit));
   const udata = xaBuildUserData(modf);
-  const dataAll = xaAppendFast(rtdata, udata);
   const ncode = xaNormInsts(codeAll);
-  const ndata = xaNormInsts(dataAll);
-  const defM = xaObjX64CollectDefs(ndata, xaObjX64CollectDefs(ncode, mapPut(new Map(), "xa_bss_base", true)));
+  const ndata = xaNormInsts(xaAppendFast(head(rtSplit), udata));
+  const defM = (() => {
+    const __th_1 = mapPut(new Map(), "xa_bss_base", true);
+    const __th_2 = xaRtBssBindLabels(rtBssLabels, 0n, __th_1);
+    const __th_3 = xaObjX64CollectDefs(ncode, __th_2);
+    return xaObjX64CollectDefs(ndata, __th_3);
+  })();
   const extSyms = xaObjX64CollectExts(ncode, defM, new Map(), null);
   const expCsyms = xaObjExportCSyms(exps, null);
   const gdefs = (al_truthy(libP) ? xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) : cons("main", expCsyms));
-  const __th_1 = [cons(sym("lib-p"), libP), cons(sym("lib-pfx"), (stringp(libPfx) ? libPfx : ""))];
-  const __th_2 = xaEmitX64ObjBundle(ncode, ndata, 0n, gdefs, extSyms, __th_1);
+  const __th_1 = [
+    cons(sym("lib-p"), libP),
+    cons(sym("lib-pfx"), (stringp(libPfx) ? libPfx : "")),
+    cons(sym("rt-bss-labels"), rtBssLabels)
+  ];
+  const __th_2 = xaEmitX64ObjBundle(ncode, ndata, head(tail(rtSplit)), gdefs, extSyms, __th_1);
   return xaObjElfEmit(__th_2);
 }
 
@@ -18440,16 +18449,18 @@ function xaObjFinishA64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, min
   const entryIr = (al_truthy(libP) ? xaBeA64EmitLibLifecycleWrappers(libPfx) : (al_truthy(appleP) ? xaBeA64EmitDarwinMain(xaObjPickEntryLbl(fnLblMap), tgtDesc) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap))));
   const codeAll = xaObjFlattenIrsRev([entryIr, expIr, trampIr, xaObjFlattenIrsRev(rtIrs, null), xaObjFlattenIrsRev(uIrs, null), initIr], null);
   const udata = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
-  const dataAll = xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, null), udata);
+  const rtSplit = xaRtBssSplit(xaBeA64RtDataForOpts(bcloRefs, null), sym("lbl"), sym("zeros"));
+  const dataAll = xaAppendFast(head(rtSplit), udata);
   const expCsyms = xaObjExportCSyms(exps, null);
   const gdefs = (al_truthy(libP) ? xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) : cons("main", expCsyms));
   const opts = [
     cons(sym("lib-p"), libP),
     cons(sym("lib-pfx"), (stringp(libPfx) ? libPfx : "")),
     cons(sym("minos"), xaObjParseVer(minos)),
-    cons(sym("sdk"), xaObjParseVer(sdk))
+    cons(sym("sdk"), xaObjParseVer(sdk)),
+    cons(sym("bss-lbls"), tail(tail(rtSplit)))
   ];
-  const bundle = xaBeA64EmitObjBundle(codeAll, dataAll, 0n, gdefs, null, tgtDesc, opts);
+  const bundle = xaBeA64EmitObjBundle(codeAll, dataAll, head(tail(rtSplit)), gdefs, null, tgtDesc, opts);
   if (al_truthy(appleP)) {
     return xaObjMachoEmit(bundle);
   } else {

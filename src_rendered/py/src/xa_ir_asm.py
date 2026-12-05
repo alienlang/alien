@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 373 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 378 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5933,6 +5933,86 @@ def xa_stream_resolve_loop(revacc, tbl, out):
         else:
             return xa_stream_resolve_loop(tail(revacc), tbl, cons(el, out))
 
+# Only standalone runtime buffers may move. Other zero runs can be string padding, parts of
+# initialized records, or members of a range traversed through start/end labels.
+# local
+def xa_rt_bss_buffer_p(lbl):
+    return (
+        al_equal(lbl, "rt_actor_buckets") or
+        (
+            al_equal(lbl, "rt_pool_l0_inline_job") or
+            (
+                al_equal(lbl, "rt_pool_l1_inline_job") or
+                (
+                    al_equal(lbl, "rt_peer_buckets") or
+                    (
+                        al_equal(lbl, "rt_conn_pend") or
+                        (
+                            al_equal(lbl, "rt_hs_slots") or
+                            (
+                                al_equal(lbl, "rt_unix_fd_tab") or
+                                (
+                                    al_equal(lbl, "rt_shm_tab") or
+                                    (
+                                        al_equal(lbl, "rt_proc_tab") or
+                                        (al_equal(lbl, "rt_pal_futex_table") or al_equal(lbl, "rt_lib_init_errbuf"))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Recognize an optional alignment before the next object in either target's data IR.
+# local
+def xa_rt_bss_next_label_p(forms, label_op):
+    op = caar(forms)
+    return (
+        al_bool((forms is None)) or
+        (
+            al_eq(op, label_op) or
+            (
+                (al_eq(op, 50) or (al_eq(op, 51) or (al_eq(op, sym("align8")) or al_eq(op, sym("align16"))))) and
+                al_eq(head(head(tail(forms))), label_op)
+            )
+        )
+    )
+
+# Collect NOBITS offsets without encoding zero bytes. Only remove whole aligned-size runs,
+# so every remaining directive sees the same offset modulo the strongest data alignment (16).
+# local
+def xa_rt_bss_split_loop(forms, label_op, zero_op, acc, size, labels):
+    if (forms is None):
+        return cons(reverse(acc), cons(size, reverse(labels)))
+    else:
+        f = head(forms)
+        rem = tail(forms)
+        z = head(rem)
+        n = (nth(1, z) if (al_eq(head(f), label_op) and al_eq(head(z), zero_op)) else 0)
+        if ((n > 0) and
+            al_num_eq((n & 15), 0) and
+            al_truthy(xa_rt_bss_buffer_p(nth(1, f))) and
+            (not al_eq(caar(acc), label_op)) and
+            al_truthy(xa_rt_bss_next_label_p(tail(rem), label_op))):
+            return xa_rt_bss_split_loop(tail(rem), label_op, zero_op, acc, al_wrap((size + n)), cons(cons(nth(1, f), size), labels))
+        else:
+            return xa_rt_bss_split_loop(rem, label_op, zero_op, cons(f, acc), size, labels)
+
+# Partition the runtime data IR before layout, returning (file-forms bss-size . bss-label-offsets).
+def xa_rt_bss_split(forms, label_op, zero_op):
+    return xa_rt_bss_split_loop(forms, label_op, zero_op, None, 0, None)
+
+# Bind the relocated zero-buffer labels in a static address table or an object offset map.
+def xa_rt_bss_bind_labels(labels, base, tbl):
+    if (labels is None):
+        return tbl
+    else:
+        lbl_off = head(labels)
+        return xa_rt_bss_bind_labels(tail(labels), base, xa_lbl_put(head(lbl_off), al_wrap((base + tail(lbl_off))), tbl))
+
 # Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching; a non-nil
 # `note-desc` adds the AIR JIT capability PT_NOTE (the stream must then start at `xa-elf-air-jit-code-off`).
 def xa_stream_finish_elf_opts(sst, rtdata, udata, bsssize, note_desc):
@@ -5942,18 +6022,21 @@ def xa_stream_finish_elf_opts(sst, rtdata, udata, bsssize, note_desc):
     codeacc = nth(2, sst)
     dataoff = xa_page_align(codeend)
     datavaddr = (vbase + dataoff)
-    prd = xa_pass1_data(rtdata, 0, datavaddr, tbl1)
+    rt_split = xa_rt_bss_split(rtdata, 0, 49)
+    prd = xa_pass1_data(head(rt_split), 0, datavaddr, tbl1)
     rtnorm = head(prd)
     rtdsz = head(tail(prd))
     pud = xa_pass1_data(udata, rtdsz, datavaddr, tail(tail(prd)))
     unorm = head(pud)
     datasz = head(tail(pud))
     tbl2 = tail(tail(pud))
-    bsspad = xa_align8_pad(datasz)
-    bssvaddr = ((datavaddr + datasz) + bsspad)
-    tbl3 = xa_lbl_put("xa_bss_base", bssvaddr, tbl2)
+    bssbase = al_wrap((datasz + xa_align8_pad(datasz)))
+    bssend = al_wrap((bssbase + bsssize))
+    rt_bss_size = head(tail(rt_split))
+    rt_bss_base = (bssend if al_num_eq(rt_bss_size, 0) else al_wrap((bssend + xa_align16_pad(bssend))))
+    tbl3 = xa_rt_bss_bind_labels(tail(tail(rt_split)), al_wrap((datavaddr + rt_bss_base)), xa_lbl_put("xa_bss_base", al_wrap((datavaddr + bssbase)), tbl2))
     entry = xa_lookup_label("_start", tbl3)
-    dmemsz = ((datasz + bsspad) + bsssize)
+    dmemsz = al_wrap((rt_bss_base + rt_bss_size))
     padlen = (dataoff - codeend)
     r5a = xa_pass2_raw_loop(rtnorm, 0, datavaddr, tbl3, None)
     r5 = xa_pass2_raw_loop(unorm, rtdsz, datavaddr, tbl3, r5a)
@@ -6252,8 +6335,9 @@ def xa_emit_x64_obj_bundle(code_insts, data_insts, bss_size, global_defs, ext_sy
         else bss_pairs0
     )
     bss_r = xa_obj_x64_index_bss(bss_pairs, {}, None)
-    bss_m = head(bss_r)
-    bss_syms = tail(bss_r)
+    rt_bss_labels = xa_obj_x64_opt_get(opts, sym("rt-bss-labels"), None)
+    bss_m = xa_rt_bss_bind_labels(rt_bss_labels, 0, head(bss_r))
+    bss_syms = xa_append_fast(tail(bss_r), xa_obj_x64_mk_sec_syms(rt_bss_labels, sym("bss"), bss_size, sym("obj"), None))
     ext_m = xa_obj_x64_str_set(ext_syms, {})
     text_syms = xa_obj_x64_mk_sec_syms(text_ord, sym("text"), text_sz, sym("func"), None)
     data_syms = xa_obj_x64_mk_sec_syms(data_ord, sym("data"), data_sz, sym("obj"), None)

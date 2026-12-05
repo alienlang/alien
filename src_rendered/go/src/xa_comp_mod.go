@@ -19334,23 +19334,26 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		},
 		nil,
 	)
-	rtdata := xaAirM4bRtDataOpts(bcloRefs, nil)
+	rtSplit := xaRtBssSplit(xaAirM4bRtDataOpts(bcloRefs, nil), 0, 49)
+	rtBssLabels := alTail(alTail(rtSplit))
 	udata := xaBuildUserData(modf)
-	dataAll := xaAppendFast(rtdata, udata)
 	ncode := xaNormInsts(codeAll)
-	ndata := xaNormInsts(dataAll)
-	defM := xaObjX64CollectDefs(
-		ndata,
-		xaObjX64CollectDefs(ncode, alPut(map[any]any{}, "xa_bss_base", true)),
-	)
+	ndata := xaNormInsts(xaAppendFast(alHead(rtSplit), udata))
+	defM := func() any {
+		__th_1 := alPut(map[any]any{}, "xa_bss_base", true)
+		__th_2 := xaRtBssBindLabels(rtBssLabels, 0, __th_1)
+		__th_3 := xaObjX64CollectDefs(ncode, __th_2)
+		return xaObjX64CollectDefs(ndata, __th_3)
+	}()
 	extSyms := xaObjX64CollectExts(ncode, defM, map[any]any{}, nil)
 	expCsyms := xaObjExportCSyms(exps, nil)
 	gdefs := func() any { if alTruthy(libP) { return xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) }; return alCons("main", expCsyms) }()
 	__th_1 := []any{
 		alCons(alSym("lib-p"), libP),
 		alCons(alSym("lib-pfx"), func() any { if stringp(libPfx) { return libPfx }; return "" }()),
+		alCons(alSym("rt-bss-labels"), rtBssLabels),
 	}
-	__th_2 := xaEmitX64ObjBundle(ncode, ndata, 0, gdefs, extSyms, __th_1)
+	__th_2 := xaEmitX64ObjBundle(ncode, ndata, alHead(alTail(rtSplit)), gdefs, extSyms, __th_1)
 	return xaObjElfEmit(__th_2)
 }
 
@@ -19403,7 +19406,8 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		nil,
 	)
 	udata := xaBeA64X86dataToA64Loop(xaBuildUserData(modf), nil)
-	dataAll := xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, nil), udata)
+	rtSplit := xaRtBssSplit(xaBeA64RtDataForOpts(bcloRefs, nil), alSym("lbl"), alSym("zeros"))
+	dataAll := xaAppendFast(alHead(rtSplit), udata)
 	expCsyms := xaObjExportCSyms(exps, nil)
 	gdefs := func() any { if alTruthy(libP) { return xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) }; return alCons("main", expCsyms) }()
 	opts := []any{
@@ -19411,8 +19415,9 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		alCons(alSym("lib-pfx"), func() any { if stringp(libPfx) { return libPfx }; return "" }()),
 		alCons(alSym("minos"), xaObjParseVer(minos)),
 		alCons(alSym("sdk"), xaObjParseVer(sdk)),
+		alCons(alSym("bss-lbls"), alTail(alTail(rtSplit))),
 	}
-	bundle := xaBeA64EmitObjBundle(codeAll, dataAll, 0, gdefs, nil, tgtDesc, opts)
+	bundle := xaBeA64EmitObjBundle(codeAll, dataAll, alHead(alTail(rtSplit)), gdefs, nil, tgtDesc, opts)
 	if alTruthy(appleP) {
 		return xaObjMachoEmit(bundle)
 	} else {
