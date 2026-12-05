@@ -5,7 +5,6 @@
     ("lib/acr_http.aln" 2944)
     ("lib/acr_quic.aln" 2830)
     ("lib/exp/graphql.aln" 2174)
-    ("lib/exp/ml/dist.aln" 2604)
     ("lib/exp/ml/exec_rt.aln" 3221)
     ("lib/exp/mobile/fe.aln" 2679)
     ("lib/exp/sql.aln" 4528)
