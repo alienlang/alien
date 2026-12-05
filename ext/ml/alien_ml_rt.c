@@ -21,6 +21,9 @@
 #include "rt_cuda_sampling.h"
 #include "rt_cuda_quant_w4_turbo.h"
 #include "rt_shm.h"
+/* CR1-W4 begin */
+#include "rt_ann_ops.h"
+/* CR1-W4 end */
 
 /* Forward decl for 64-bit async stream fill */
 static bool rt_cuda_fill_u64_async(RtState *st, CUdeviceptr dst, uint64_t val, uint64_t numel,
@@ -3528,6 +3531,22 @@ static bool handle_line(RtState *st, int fd, char *line) {
         send_err(fd, req_id, 0, "ERR_INVALID_ARG", "CUDA TBE_FWD requires CUDA backend");
         return true;
     }
+    /* CR1-W4 begin */
+    {
+        char ann_payload[512] = {0}, errcode[64] = {0}, errbuf[256] = {0};
+        int ar = rt_ann_try_dispatch(st, verb, toks, ntoks, ann_payload, sizeof(ann_payload),
+                                     errcode, errbuf, sizeof(errbuf));
+        if (ar != 0) {
+            if (ar > 0) {
+                send_ok(fd, req_id, ann_payload[0] ? ann_payload : NULL);
+            } else {
+                const char *code = st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_INTERNAL");
+                send_err(fd, req_id, 0, code, errbuf);
+            }
+            return true;
+        }
+    }
+    /* CR1-W4 end */
     if (is_compute_verb(verb) && !(strcmp(verb, "TBE_FWD") == 0 && ntoks == 14)) {
         uint64_t out_h = 0;
         char errcode[64] = {0}, errbuf[256] = {0};
