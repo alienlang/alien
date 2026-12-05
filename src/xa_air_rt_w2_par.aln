@@ -551,14 +551,17 @@
     (routine "rt_w2p_enter_multicore" () -> ()
       (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0)
         (ret))
-      (let ((slk i64 (sym-addr "rt_sym_lock")))
+      ;; The whole window (symbol walk, chain freeze, forced major GC) runs with the sandbox mode cleared
+      ;; (rt_w2s_freeze_enter): a trap inside it ends the process instead of unwinding past half-forwarded objects.
+      (let ((slk i64 (sym-addr "rt_sym_lock"))
+            (sb_mc i64 (call "rt_w2s_freeze_enter")))
         (call-void "rt_spin_lock" slk)
         (call-void "rt_w2p_tc_lock_set" 2)
         (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0)
           (progn
             (call-void "rt_w2p_tc_lock_clr" 2)
             (call-void "rt_spin_unlock" slk)
-            (ret)))
+            (tailcall "rt_w2s_freeze_leave" sb_mc 0)))
         ;; Fast path (no heap symbols): skip the bucket walk; rt_w2s_freeze_chain_gc still freezes JIT unit constants.
         (if (and (== (tc-load weak-sym-dirty) 0) (== (tc-load weak-sym-head) 0))
           (progn
@@ -572,17 +575,14 @@
             (store-rel i64 (i64->ptr (sym-addr "rt_multicore_active")) 0 1)
             (call-void "rt_w2p_tc_lock_clr" 2)
             (call-void "rt_spin_unlock" slk)
-            (tailcall "rt_w2s_freeze_chain_gc")))
+            (tailcall "rt_w2s_freeze_leave" sb_mc (call "rt_w2s_freeze_chain_gc"))))
         (let ((bkts i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
               (ns i64 (tc-load nursery-start))
               (ne i64 (tc-load nursery-end))
               (os i64 (tc-load old-start))
               (oe i64 (tc-load old-end))
-              (sb_mc i64 (tc-load sandbox))
               (need_gc i64 0)
               (bkt i64 0))
-          (if (== sb_mc 3)
-            (tc-store sandbox 0))
           (while (< bkt 16384)
             (let* ((pa i64 (+ bkts (shl bkt 3)))
                    (cur i64 (load i64 (i64->ptr pa) 0)))
@@ -657,12 +657,12 @@
           (store-rel i64 (i64->ptr (sym-addr "rt_multicore_active")) 0 1)
           (call-void "rt_w2p_tc_lock_clr" 2)
           (call-void "rt_spin_unlock" slk)
-          (if (!= (or (call "rt_w2s_freeze_chain_roots") need_gc) 0)
-            (progn
-              (tc-store is-major 1)
-              (call-void "rt_gc_entry")))
-          (if (== sb_mc 3)
-            (tc-store sandbox 3)))))
+          (let ((gc_mc i64 (or (call "rt_w2s_freeze_chain_roots") need_gc)))
+            (if (!= gc_mc 0)
+              (progn
+                (tc-store is-major 1)
+                (call-void "rt_gc_entry")))
+            (tailcall "rt_w2s_freeze_leave" sb_mc gc_mc)))))
 
     ;; Allocate & initialize a 131072-byte TC block for a spawned thread
     (routine "rt_w2p_alloc_thread_tc" ((local_id i64) (kind i64) (nursery_sz i64)

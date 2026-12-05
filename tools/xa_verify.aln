@@ -13570,6 +13570,15 @@
     ((and (symbolp pat) (not (null pat))) (del env (xan-t9c-lc pat)))
     (t env)))
 
+;; Give every symbol a match pattern may bind the scrutinee's type-variable tags (or forget it when the scrutinee
+;; carries none), so a value destructured out of a tagged scrutinee keeps every constraint the scrutinee carries.
+(def xan-t9c-tag-pat (pat tags env)
+  (cond
+    ((null tags) (xan-t9c-drop-pat pat env))
+    ((pairp pat) (xan-t9c-tag-pat (cdr pat) tags (xan-t9c-tag-pat (car pat) tags env)))
+    ((and (symbolp pat) (not (null pat)) (not (eq pat t))) (put env (xan-t9c-lc pat) tags))
+    (t env)))
+
 ;; A local binder may never shadow a trait method or constrained generic name: the call head would then be
 ;; rewritten to a monomorphic target the binder was meant to hide.
 (def xan-t9c-check-shadow (names gt ctx)
@@ -13692,15 +13701,25 @@
     acc
     (xan-t9c-tvs-items (cdr es) tvenv gt (xan-t9c-tvs-union (xan-t9c-tvs-of (car es) tvenv gt) acc))))
 
-;; Union of type-variable tags produced across every clause body of a `cond` expression.
+;; Union of the tags of every element of a form that is not a proper list with a symbol head (a call through a
+;; computed head such as `((lambda (w) w) x)`, or an improper list), walked to its final cdr.
+(def xan-t9c-tvs-tree (e tvenv gt acc)
+  (cond
+    ((pairp e) (xan-t9c-tvs-tree (cdr e) tvenv gt (xan-t9c-tvs-union (xan-t9c-tvs-of (car e) tvenv gt) acc)))
+    ((null e) acc)
+    (t (xan-t9c-tvs-union (xan-t9c-tvs-of e tvenv gt) acc))))
+
+;; Union of type-variable tags produced across every clause of a `cond` expression: a clause's final body form, or
+;; the test itself for a body-less clause, which returns the test's own value.
 (def xan-t9c-tvs-cond (cls tvenv gt acc)
   (if (null cls)
     acc
     (let ((c (car cls)))
       (xan-t9c-tvs-cond (cdr cls) tvenv gt
-        (if (and (pairp c) (xan-proper-list-p c) (pairp (cdr c)))
-          (xan-t9c-tvs-union (xan-t9c-tvs-of (xan-t9c-last-expr (cdr c)) tvenv gt) acc)
-          acc)))))
+        (cond
+          ((not (and (pairp c) (xan-proper-list-p c))) acc)
+          ((null (cdr c)) (xan-t9c-tvs-union (xan-t9c-tvs-of (car c) tvenv gt) acc))
+          (t (xan-t9c-tvs-union (xan-t9c-tvs-of (xan-t9c-last-expr (cdr c)) tvenv gt) acc)))))))
 
 ;; Union of type-variable tags produced across every clause body of a `case` expression.
 (def xan-t9c-tvs-case (cls tvenv gt acc)
@@ -13712,14 +13731,15 @@
           (xan-t9c-tvs-union (xan-t9c-tvs-of (xan-t9c-last-expr (cdr c)) tvenv gt) acc)
           acc)))))
 
-;; Union of type-variable tags produced across every arm body of a `match` expression.
-(def xan-t9c-tvs-match (cls tvenv gt acc)
+;; Union of type-variable tags produced across every arm body of a `match` (or `recv-match`) expression, each arm read
+;; with its pattern binders carrying the scrutinee's tags `stags` (none for a received message).
+(def xan-t9c-tvs-match (cls stags tvenv gt acc)
   (if (null cls)
     acc
     (let ((c (car cls)))
-      (xan-t9c-tvs-match (cdr cls) tvenv gt
+      (xan-t9c-tvs-match (cdr cls) stags tvenv gt
         (if (and (pairp c) (xan-proper-list-p c) (pairp (cdr c)))
-          (let ((ntv (xan-t9c-drop-pat (car c) tvenv)))
+          (let ((ntv (xan-t9c-tag-pat (car c) stags tvenv)))
             (xan-t9c-tvs-union (xan-t9c-tvs-of (xan-t9c-last-expr (cdr c)) ntv gt) acc))
           acc)))))
 
@@ -13734,13 +13754,20 @@
           acc
           (xan-t9c-tvs-union (xan-t9c-tvs-of (car args) tvenv gt) acc))))))
 
-;; Compute all caller type variables an expression can evaluate to, closing constraint-laundering through
-;; `if`/`cond`/`let`/`par-let`/`bind`/trait-call/generic-call wrappers.
+;; Compute all caller type variables an expression can evaluate to, closing constraint laundering. Binding forms carry
+;; tags into their binders (`let`/`let*`/`par-let`, `bind`/`mv-let` over any producer, nested non-literal ones
+;; included, `match` binders destructured out of a tagged scrutinee, `lambda` bodies), branching forms union their
+;; arms, and a trait method or generic whose declared result is concrete carries none, nor does a total builtin of any
+;; argument type with a fixed scalar result (`xan-t9c-poly-scalar-builtin-p`). Every other call or form
+;; (containers such as `list`, `vec`, `pvec`, `vec-make`, `vec-set`, `append`, `reverse`, `pvec-push`, `pvec-set`,
+;; accessors, helpers, closures and calls through a computed head) conservatively keeps the union of the tags of all
+;; its subexpressions, so no wrapper can silently drop a constraint.
 (def xan-t9c-tvs-of (e tvenv gt)
   (cond
     ((or (null tvenv) (fx= (len tvenv) 0)) nil)
     ((and (symbolp e) (not (null e))) (get-or tvenv (xan-t9c-lc e) nil))
-    ((not (and (pairp e) (xan-proper-list-p e) (symbolp (car e)))) nil)
+    ((not (pairp e)) nil)
+    ((not (and (xan-proper-list-p e) (symbolp (car e)))) (xan-t9c-tvs-tree e tvenv gt nil))
     (t
      (let ((hd (car e))
            (hlc (xan-t9c-lc (car e))))
@@ -13752,8 +13779,9 @@
          ((eq hd 'cond) (xan-t9c-tvs-cond (cdr e) tvenv gt nil))
          ((and (eq hd 'case) (fx>= (xan-proper-list-len e) 2))
           (xan-t9c-tvs-case (cddr e) tvenv gt nil))
-         ((and (or (eq hd 'match) (eq hd 'recv-match)) (fx>= (xan-proper-list-len e) 2))
-          (xan-t9c-tvs-match (cddr e) tvenv gt nil))
+         ((and (eq hd 'match) (fx>= (xan-proper-list-len e) 2))
+          (xan-t9c-tvs-match (cddr e) (xan-t9c-tvs-of (cadr e) tvenv gt) tvenv gt nil))
+         ((eq hd 'recv-match) (xan-t9c-tvs-match (cdr e) nil tvenv gt nil))
          ((and (or (eq hd 'progn) (eq hd 'with-arena)) (pairp (cdr e)))
           (xan-t9c-tvs-of (xan-t9c-last-expr (cdr e)) tvenv gt))
          ;; A `(values ...)` tuple carries the tags of every component, so a `bind` over a producer this
@@ -13763,25 +13791,37 @@
                (fx>= (xan-proper-list-len e) 3) (xan-proper-list-p (cadr e)))
           (xan-t9c-tvs-of (xan-t9c-last-expr (cddr e))
             (xan-t9c-tvs-binds (cadr e) (eq hd 'let*) tvenv tvenv gt) gt))
+         ;; Only a literal `(values ...)` producer pairs binders with its components; any other producer hands every
+         ;; binder the producer's whole tag set, exactly as `xan-t9c-rw-bind` does at statement level.
          ((and (or (eq hd 'bind) (eq hd 'mv-let))
                (fx>= (xan-proper-list-len e) 4) (xan-proper-list-p (cadr e)))
           (let* ((prod (nth 2 e))
                  (vs (if (and (pairp prod) (xan-proper-list-p prod) (eq (car prod) 'values)) (cdr prod) nil))
-                 (ntv (xan-t9c-tvs-bind-vals (cadr e) vs tvenv (xan-t9c-drop-params (cadr e) tvenv) gt)))
+                 (base (xan-t9c-drop-params (cadr e) tvenv))
+                 (ntv (if (null vs)
+                        (xan-t9c-tvs-bind-all (cadr e) (xan-t9c-tvs-of prod tvenv gt) base)
+                        (xan-t9c-tvs-bind-vals (cadr e) vs tvenv base gt))))
             (xan-t9c-tvs-of (xan-t9c-last-expr (cdr (cddr e))) ntv gt)))
+         ;; A closure carries whatever its body can return, so calling it later cannot drop a captured constraint.
+         ((and (eq hd 'lambda) (fx>= (xan-proper-list-len e) 3) (xan-proper-list-p (cadr e)))
+          (xan-t9c-tvs-of (xan-t9c-last-expr (cddr e)) (xan-t9c-drop-params (cadr e) tvenv) gt))
+         ;; A trait method declared at a concrete result type returns a value of that type; one returning the trait's
+         ;; own type variable may return any of its arguments.
          ((has (xan-t9c-gt-mmap gt) hlc)
           (let* ((trec (get (xan-t9c-gt-traits gt) (get (xan-t9c-gt-mmap gt) hlc)))
                  (mrec (xan-t9c-find-method (at trec 2) hlc)))
-            (if (and (not (null mrec)) (pairp (cdr e))
-                     (equal (xan-t9c-lc (at mrec 2)) (xan-t9c-lc (at trec 1))))
-              (xan-t9c-tvs-of (cadr e) tvenv gt)
-              nil)))
+            (if (and (not (null mrec)) (null (xan-t9c-ty-tvs (at mrec 2) (list (at trec 1)) nil)))
+              nil
+              (xan-t9c-tvs-items (cdr e) tvenv gt nil))))
+         ;; A generic without a declared return type may return any argument, so it keeps every argument's tags.
          ((has (xan-t9c-gt-gmap gt) hlc)
           (let* ((g (get (xan-t9c-gt-gmap gt) hlc))
-                 (rtvs (xan-t9c-ty-tvs (xan-t9c-gret g (xan-t9c-gt-mts gt)) (at g 2) nil)))
-            (if (null rtvs)
-              nil
-              (xan-t9c-tvs-gen-ret (at g 5) (cdr e) rtvs tvenv gt nil))))
+                 (gr (xan-t9c-gret g (xan-t9c-gt-mts gt)))
+                 (rtvs (xan-t9c-ty-tvs gr (at g 2) nil)))
+            (cond
+              ((null gr) (xan-t9c-tvs-items (cdr e) tvenv gt nil))
+              ((null rtvs) nil)
+              (t (xan-t9c-tvs-gen-ret (at g 5) (cdr e) rtvs tvenv gt nil)))))
          ;; A plain parametric def is transparent to constraints exactly as a generic is: a result built
          ;; from its own type variables carries the tags of the arguments those variables were solved from,
          ;; so a bound cannot be dropped by passing a value through `(id x)`.
@@ -13791,14 +13831,17 @@
             (if (null rtvs)
               nil
               (xan-t9c-tvs-gen-ret (at sig 1) (cdr e) rtvs tvenv gt nil))))
-         ((and (fx= (xan-proper-list-len e) 2) (or (equal hlc "car") (equal hlc "cdr")))
-          (xan-t9c-tvs-of (cadr e) tvenv gt))
-         ((and (fx= (xan-proper-list-len e) 3) (or (equal hlc "at") (equal hlc "vec-ref")))
-          (xan-t9c-tvs-of (cadr e) tvenv gt))
-         ((and (fx= (xan-proper-list-len e) 3) (equal hlc "cons"))
-          (xan-t9c-tvs-union (xan-t9c-tvs-of (nth 1 e) tvenv gt)
-                             (xan-t9c-tvs-of (nth 2 e) tvenv gt)))
-         (t nil))))))
+         ;; A total builtin that takes a value of any type and returns a fixed scalar (`len`, `null`, `not`,
+         ;; `equal`, `eq`, `str`) carries no tag unless a local binding or a user def of that name shadows it.
+         ;; Operand-typed builtins (`fx+`, `+`, `<`, `string-length`, `char-code`, ...) keep their operands' tags.
+         ((and (xan-t9c-poly-scalar-builtin-p hlc) (not (has tvenv hlc)) (not (has (xan-t9c-gt-rmap gt) hlc))) nil)
+         (t (xan-t9c-tvs-items e tvenv gt nil)))))))
+
+;; Total builtins that accept a value of any type and return a fixed scalar type, so their result never carries a
+;; caller type variable.
+(def xan-t9c-poly-scalar-builtin-p (hlc)
+  (or (equal hlc "len") (equal hlc "null") (equal hlc "not") (equal hlc "equal") (equal hlc "eq")
+      (equal hlc "str")))
 
 ;; True when every caller type variable in `tvs` declares trait `trlc` in `cmap`.
 (def xan-t9c-tvs-have-trait-p (tvs trlc cmap)
@@ -13910,17 +13953,18 @@
                      (xan-t9c-drop-params (cadr e) tvenv) cmap gt ctx nil)))
     (cons t (cons (car e) (cons (cadr e) tl)))))
 
-;; Rewrite each match clause body under an environment with the clause's pattern binders removed.
-(def xan-t9c-rw-clauses (cs env tvenv cmap gt ctx acc)
+;; Rewrite each match clause body under an environment with the clause's pattern binders removed from the type
+;; environment and given the scrutinee's type-variable tags `stags` (`xan-t9c-tag-pat`).
+(def xan-t9c-rw-clauses (cs stags env tvenv cmap gt ctx acc)
   (if (null cs)
     (cons t (reverse acc))
     (let ((c (car cs)))
       (if (not (and (pairp c) (xan-proper-list-p c)))
-        (xan-t9c-rw-clauses (cdr cs) env tvenv cmap gt ctx (cons c acc))
+        (xan-t9c-rw-clauses (cdr cs) stags env tvenv cmap gt ctx (cons c acc))
         (xan-let-ok ((_s (xan-t9c-check-shadow (xan-t9c-pat-syms (car c) nil) gt ctx))
                      (bod (xan-t9c-rw-items (cdr c) (xan-t9c-drop-pat (car c) env)
-                            (xan-t9c-drop-pat (car c) tvenv) cmap gt ctx nil)))
-          (xan-t9c-rw-clauses (cdr cs) env tvenv cmap gt ctx (cons (cons (car c) bod) acc)))))))
+                            (xan-t9c-tag-pat (car c) stags tvenv) cmap gt ctx nil)))
+          (xan-t9c-rw-clauses (cdr cs) stags env tvenv cmap gt ctx (cons (cons (car c) bod) acc)))))))
 
 ;; Rewrite each case clause body, leaving every clause key untouched: a key is matched literally, never called.
 (def xan-t9c-rw-case-clauses (cs env tvenv cmap gt ctx acc)
@@ -13938,10 +13982,11 @@
                (cs (xan-t9c-rw-case-clauses (cddr e) env tvenv cmap gt ctx nil)))
     (cons t (cons (car e) (cons sc cs)))))
 
-;; Rewrite a match form, keeping its patterns verbatim.
+;; Rewrite a match form, keeping its patterns verbatim; a `match` arm's binders carry the scrutinee's tags.
 (def xan-t9c-rw-match (e env tvenv cmap gt ctx)
   (xan-let-ok ((sc (xan-t9c-rw (cadr e) env tvenv cmap gt ctx))
-               (cs (xan-t9c-rw-clauses (cddr e) env tvenv cmap gt ctx nil)))
+               (cs (xan-t9c-rw-clauses (cddr e) (if (eq (car e) 'match) (xan-t9c-tvs-of (cadr e) tvenv gt) nil)
+                     env tvenv cmap gt ctx nil)))
     (cons t (cons (car e) (cons sc cs)))))
 
 ;; Resolve a trait method call to its lowered impl function, failing closed on arity, constraint, and impl gaps.
@@ -13985,7 +14030,9 @@
     ((not (xan-t9c-tvs-have-trait-p (xan-t9c-tvs-of (car args) tvenv gt) trlc cmap))
      (xan-err-cat "Unconstrained trait method call: " what))
     ((not (let ((aty (xan-t9c-typeof (car args) env gt)))
-            (and (not (null aty)) (equal (xan-t9c-lc aty) (xan-t9c-lc rty)))))
+            (or (and (not (null aty)) (equal (xan-t9c-lc aty) (xan-t9c-lc rty)))
+                ;; A `nil` literal is the false value of a bool receiver, exactly as the compiler types it.
+                (and (null (car args)) (equal (xan-t9c-lc rty) "bool")))))
      (xan-err-cat "Inconsistent receiver types in trait method call " what))
     (t (xan-t9c-check-recv-args (cdr ps) (cdr args) tvlc rty trlc env tvenv cmap gt what))))
 
@@ -17326,7 +17373,67 @@
                         " (impl (Tag str) (def tg ((x str)) -> i64 7))"
                         " (def h ((p i64)) -> i64 (tg p))"))))
          (eq-fail (xan-st-equiv-suite-fail eq-good eq-bad "eq" "an invalid T9C equivalence was unexpectedly accepted" 1))
-         (ok (and (car ok-r) (car str-r) (car bad-r) (null eq-fail))))
+         ;; H. Opus r16 HIGH-1 (Neon 63a31239): no container, helper, nested non-literal `bind`, unmodelled control
+         ;; form or `match` binder may launder a missing bound into a constrained generic. `b` carries Sh only, Ord and
+         ;; Sh are implemented at i64 only, so every i64 instance is otherwise well typed and the T9C check itself must
+         ;; refuse each program; the same shapes with the bound declared keep verifying.
+         (sink (cat ord-plain sh-plain
+                    " (def (fl (a Ord)) ((xs (list a)) (n a)) -> i64 (cmp n n))"
+                    " (def (fv (a Ord)) ((xs (vec a)) (n a)) -> i64 (cmp n n))"
+                    " (def (fp (a Ord)) ((xs (pvec a)) (n a)) -> i64 (cmp n n))"))
+         (lst-top " (def top ((w (list i64))) -> i64 (bad w))")
+         ;; Ord over i64 and bool and Sh over i64, for receivers a scalar builtin returns.
+         (ordb2 (cat ord-plain " (impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if x 1 0)))" sh-plain))
+         (launder-srcs
+           (list
+             (cat sink " (def (bad (b Sh)) ((x b)) -> i64 (ensures (= result 0))"
+                  " (let (((u b) (bind ((y b)) (if t (values x) (values x)) y))) (cmp u u))) (def top () -> i64 (bad 5))")
+             (cat sink " (def (bad (b Sh)) ((v (list b))) -> i64"
+                  " (fl (bind ((y (list b))) (if t (values v) (values v)) y) 5))" lst-top)
+             (cat sink " (def (bad (b Sh)) ((x b)) -> i64 (fl (list x) 5)) (def top () -> i64 (bad 5))")
+             (cat sink " (def (bad (b Sh)) ((x b)) -> i64 (fv (vec x x) 5)) (def top () -> i64 (bad 5))")
+             (cat sink " (def (bad (b Sh)) ((x b)) -> i64 (let ((l (list x))) (fl l 5))) (def top () -> i64 (bad 5))")
+             (cat sink " (def (bad (b Sh)) ((x b)) -> i64 (fp (pvec x) 5)) (def top () -> i64 (bad 5))")
+             (cat sink " (def (bad (b Sh)) ((x b)) -> i64 (fv (vec-make 2 x) 5)) (def top () -> i64 (bad 5))")
+             (cat sink " (def (bad (b Sh)) ((x b) (v (vec b))) -> i64 (fv (vec-set v 0 x) 5))"
+                  " (def top ((w (vec i64))) -> i64 (bad 5 w))")
+             (cat sink " (def (bad (b Sh)) ((v (list b))) -> i64 (fl (append v v) 5))" lst-top)
+             (cat sink " (def (bad (b Sh)) ((v (list b))) -> i64 (fl (reverse v) 5))" lst-top)
+             (cat sink " (def (bad (b Sh)) ((x b) (pv (pvec b))) -> i64 (fp (pvec-push pv x) 5))"
+                  " (def top ((w (pvec i64))) -> i64 (bad 5 w))")
+             (cat sink " (def (bad (b Sh)) ((x b) (pv (pvec b))) -> i64 (fp (pvec-set pv 0 x) 5))"
+                  " (def top ((w (pvec i64))) -> i64 (bad 5 w))")
+             (cat sink " (def (bad (b Sh)) ((v (list b))) -> i64 (fl (if t v) 5))" lst-top)
+             (cat sink " (def (bad (b Sh)) ((v (list b))) -> i64 (fl (and t v) 5))" lst-top)
+             (cat sink " (def (bad (b Sh)) ((v (list b))) -> i64 (match v (z (fl z 5))))" lst-top)
+             ;; Round 2 (Neon c75de1c8): operand-typed builtins keep their operands' tags, and a user def or local
+             ;; binding named like an exempt builtin (`len`) is never exempt.
+             (cat sink " (def (bad (b Sh)) ((x b)) -> i64 (cmp (fx+ x 1) 0)) (def top () -> i64 (bad 5))")
+             (cat sink " (def (bad (b Sh)) ((x b)) -> i64 (cmp (string-length x) 0)) (def top () -> i64 (bad 5))")
+             (cat sink " (def (bad (b Sh)) ((x b)) -> i64 (cmp (char-code x) 0)) (def top () -> i64 (bad 5))")
+             (cat sink " (def len ((x any)) -> any x) (def (bad (b Sh)) ((x b)) -> i64 (cmp (len x) 0))"
+                  " (def top () -> i64 (bad 5))")
+             (cat sink " (def (bad (b Sh)) ((x b)) -> i64 (let ((len (lambda (q) x))) (cmp (len 1) 0)))"
+                  " (def top () -> i64 (bad 5))")))
+         (launder-r (xan-st-all-rejected-with launder-srcs "Unconstrained" 0))
+         (launder-ok-r
+           (xan-st-all-rejected-not
+             (list
+               (cat sink " (def (good (b Ord)) ((x b)) -> i64 (fl (list x) x)) (def top () -> i64 (good 5))")
+               (cat sink " (def (good (b Ord Sh)) ((x b) (v (list b))) -> i64 (+ (fl (cons x v) x) (shw x)))"
+                    " (def top ((w (list i64))) -> i64 (good 5 w))")
+               (cat sink " (def (good (b Ord)) ((x b)) -> i64"
+                    " (let (((u b) (bind ((y b)) (if t (values x) (values x)) y))) (cmp u u))) (def top () -> i64 (good 5))")
+               ;; Round 2 (Neon c75de1c8) MEDIUM-1: a total builtin of any argument type with a fixed scalar result
+               ;; (`len`, `equal`, `eq`, `null`) carries no tag, and `nil` is a bool receiver's false value.
+               (cat ordb2 " (def (good (b Sh)) ((xs (list b))) -> i64 (cmp (len xs) 0))"
+                    " (def top ((w (list i64))) -> i64 (good w))")
+               (cat ordb2 " (def (good (b Sh)) ((x b) (y b)) -> i64 (+ (cmp (equal x y) t) (cmp (eq x y) t)))"
+                    " (def top () -> i64 (good 1 2))")
+               (cat ordb2 " (def (good (b Sh)) ((xs (list b))) -> i64 (cmp (null xs) nil))"
+                    " (def top ((w (list i64))) -> i64 (good w))"))
+             0))
+         (ok (and (car ok-r) (car str-r) (car bad-r) (null eq-fail) (car launder-r) (car launder-ok-r))))
     (xan-st-report "t9c-traits-constrained-generics" ok
       (cond
         (ok (cat "positive=ok defuns=" (str (at (cdr ok-r) 0))
@@ -17334,11 +17441,27 @@
                  " struct_adt_container_positive=ok defuns=" (str (at (cdr str-r) 0))
                  " kernel_certs=" (str (at (cdr str-r) 4))
                  " " (xan-st-rej-count bad-r bad-srcs)
-                 (xan-st-equiv-counts eq-good eq-bad)))
+                 (xan-st-equiv-counts eq-good eq-bad)
+                 " launder_rejected=" (str (cdr launder-r)) "/" (str (xan-proper-list-len launder-srcs))
+                 " launder_controls_ok=" (str (cdr launder-ok-r)) "/6"))
         ((null (car ok-r)) (cat "positive suite failed: " (str (cdr ok-r))))
         ((null (car str-r)) (cat "struct/ADT/container suite failed: " (str (cdr str-r))))
         ((null (car bad-r)) (cdr bad-r))
+        ((null (car launder-r)) (cdr launder-r))
+        ((null (car launder-ok-r)) (cdr launder-ok-r))
         (t eq-fail)))))
+
+;; Assert that every source is rejected by the verifier with an error message containing `token`, so a case refused
+;; for an unrelated reason (an unmodelled op checked later, say) cannot pass for the property under test.
+(def xan-st-all-rejected-with ((srcs xan-StrList) (token str) (idx i64)) -> xan-ResPair
+  (if (null srcs)
+    (cons t idx)
+    (let ((r (xan-verify-source (car srcs))))
+      (cond
+        ((car r) (cons nil (cat "case #" (str idx) " unexpectedly PASSED: " (car srcs))))
+        ((fx< (string-find (str (cdr r)) token 0) 0)
+         (cons nil (cat "case #" (str idx) " was rejected without '" token "' (" (str (cdr r)) "): " (car srcs))))
+        (t (xan-st-all-rejected-with (cdr srcs) token (fx+ idx 1)))))))
 
 
 ;; Run --equiv-orig on each (orig-f . opt-f) pair over shared declarations and count the rejected pairs.

@@ -1453,7 +1453,10 @@ pub fn xa_air_rt_w2p_lock_codec_routines() -> Val {
             ],
             vec![
                 sym("let"),
-                vec![vec![sym("slk"), sym("i64"), vec![sym("sym-addr"), "rt_sym_lock"]]],
+                vec![
+                    vec![sym("slk"), sym("i64"), vec![sym("sym-addr"), "rt_sym_lock"]],
+                    vec![sym("sb_mc"), sym("i64"), vec![sym("call"), "rt_w2s_freeze_enter"]]
+                ],
                 vec![sym("call-void"), "rt_spin_lock", sym("slk")],
                 vec![sym("call-void"), "rt_w2p_tc_lock_set", 2],
                 vec![
@@ -1472,7 +1475,7 @@ pub fn xa_air_rt_w2p_lock_codec_routines() -> Val {
                         sym("progn"),
                         vec![sym("call-void"), "rt_w2p_tc_lock_clr", 2],
                         vec![sym("call-void"), "rt_spin_unlock", sym("slk")],
-                        vec![sym("ret")]
+                        vec![sym("tailcall"), "rt_w2s_freeze_leave", sym("sb_mc"), 0]
                     ]
                 ],
                 vec![
@@ -1514,7 +1517,12 @@ pub fn xa_air_rt_w2p_lock_codec_routines() -> Val {
                         ],
                         vec![sym("call-void"), "rt_w2p_tc_lock_clr", 2],
                         vec![sym("call-void"), "rt_spin_unlock", sym("slk")],
-                        vec![sym("tailcall"), "rt_w2s_freeze_chain_gc"]
+                        vec![
+                            sym("tailcall"),
+                            "rt_w2s_freeze_leave",
+                            sym("sb_mc"),
+                            vec![sym("call"), "rt_w2s_freeze_chain_gc"]
+                        ]
                     ]
                 ],
                 vec![
@@ -1529,11 +1537,9 @@ pub fn xa_air_rt_w2p_lock_codec_routines() -> Val {
                         vec![sym("ne"), sym("i64"), vec![sym("tc-load"), sym("nursery-end")]],
                         vec![sym("os"), sym("i64"), vec![sym("tc-load"), sym("old-start")]],
                         vec![sym("oe"), sym("i64"), vec![sym("tc-load"), sym("old-end")]],
-                        vec![sym("sb_mc"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]],
                         vec![sym("need_gc"), sym("i64"), 0],
                         vec![sym("bkt"), sym("i64"), 0]
                     ],
-                    vec![sym("if"), vec![sym("=="), sym("sb_mc"), 3], vec![sym("tc-store"), sym("sandbox"), 0]],
                     vec![
                         sym("while"),
                         vec![sym("<"), sym("bkt"), 16384],
@@ -1732,11 +1738,21 @@ pub fn xa_air_rt_w2p_lock_codec_routines() -> Val {
                     vec![sym("call-void"), "rt_w2p_tc_lock_clr", 2],
                     vec![sym("call-void"), "rt_spin_unlock", sym("slk")],
                     vec![
-                        sym("if"),
-                        vec![sym("!="), vec![sym("or"), vec![sym("call"), "rt_w2s_freeze_chain_roots"], sym("need_gc")], 0],
-                        vec![sym("progn"), vec![sym("tc-store"), sym("is-major"), 1], vec![sym("call-void"), "rt_gc_entry"]]
-                    ],
-                    vec![sym("if"), vec![sym("=="), sym("sb_mc"), 3], vec![sym("tc-store"), sym("sandbox"), 3]]
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("gc_mc"),
+                                sym("i64"),
+                                vec![sym("or"), vec![sym("call"), "rt_w2s_freeze_chain_roots"], sym("need_gc")]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), sym("gc_mc"), 0],
+                            vec![sym("progn"), vec![sym("tc-store"), sym("is-major"), 1], vec![sym("call-void"), "rt_gc_entry"]]
+                        ],
+                        vec![sym("tailcall"), "rt_w2s_freeze_leave", sym("sb_mc"), sym("gc_mc")]
+                    ]
                 ]
             ]
         ],
