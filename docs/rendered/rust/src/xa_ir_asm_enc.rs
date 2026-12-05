@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 222 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -115,7 +115,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
             5
         }
         10 | 11 | 12 | 31 | 32 | 33 => {
-            xa_aluri_size(nth(2, ins))
+            xa_aluri_size(nth(1, ins), nth(2, ins))
         }
         13 => {
             xa_testri_size(nth(1, ins), nth(2, ins))
@@ -132,7 +132,10 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         21 => {
             1
         }
-        34 | 35 | 36 | 37 | 76 | 78 | 139 => {
+        34 | 35 | 36 => {
+            xa_shiftri_size(nth(2, ins))
+        }
+        37 | 76 | 78 | 139 => {
             4
         }
         38 => {
@@ -175,7 +178,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
             al_wrap((3 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
         }
         77 => {
-            xa_aluri_size(nth(3, ins))
+            xa_imm8_or32_size(nth(3, ins))
         }
         81 => {
             let tl = xa_mem_tail_len(nth(2, ins), nth(3, ins));
@@ -374,12 +377,32 @@ pub fn xa_testri8_size(dst: Val) -> Val {
     }
 }
 
-/// Return exact byte size of REX.W ALU r64, imm (4 bytes for sign-extended i8, else 7 for i32).
-pub fn xa_aluri_size(imm: Val) -> Val {
+/// Size immediate encodings with ModR/M and either a sign-extended byte or a full imm32.
+pub fn xa_imm8_or32_size(imm: Val) -> Val {
     if al_truthy(&(xa_i8_fits(imm))) {
         4
     } else {
         7
+    }
+}
+
+/// Wide immediates targeting RAX can use the accumulator opcode without a ModR/M byte.
+pub fn xa_aluri_size(dst: Val, imm: Val) -> Val {
+    if al_truthy(&(xa_i8_fits(imm))) {
+        4
+    } else if (dst == 0) {
+        6
+    } else {
+        7
+    }
+}
+
+/// x86 has an implicit-one immediate shift encoding that omits the count byte.
+pub fn xa_shiftri_size(cnt: Val) -> Val {
+    if (cnt == 1) {
+        3
+    } else {
+        4
     }
 }
 
@@ -1850,11 +1873,15 @@ pub fn xa_enc_imulrr_raw(dst: Val, src: Val, acc: Val) -> Val {
     cons(xa_pk4(rex, 15, 175, mrm), acc)
 }
 
-/// Encode 64-bit immediate shift (REX.W 0xC1 /ext imm8).
+/// Encode 64-bit immediate shift, using 0xD1 with an implicit count of one.
 pub fn xa_enc_shiftr_raw(op: Val, dst: Val, cnt: Val, acc: Val) -> Val {
     let rex = xa_rex(1, 0, 0, xa_reg_hi(dst));
     let mrm = xa_modrm(3, xa_shift_ext(op), xa_reg_lo(dst));
-    cons(xa_pk4(rex, 193, mrm, cnt), acc)
+    if (cnt == 1) {
+        cons(xa_pk3(rex, 209, mrm), acc)
+    } else {
+        cons(xa_pk4(rex, 193, mrm, cnt), acc)
+    }
 }
 
 /// Encode 64-bit 0xF7 unary/wide-mul/div ops (not, neg, mul, imul, div, idiv).
@@ -1888,12 +1915,15 @@ pub fn xa_enc_testri8_raw(dst: Val, imm: Val, acc: Val) -> Val {
     }
 }
 
-/// Encode 64-bit ALU/cmp r64, imm using 0x83 (sign-extended i8) or 0x81 (i32).
+/// Prefer the sign-extended imm8 form, then the shorter accumulator imm32 form when available.
 pub fn xa_enc_aluri_raw(op: Val, dst: Val, imm: Val, acc: Val) -> Val {
     let rex = xa_rex(1, 0, 0, xa_reg_hi(dst));
-    let mrm = xa_modrm(3, xa_alu_ri_ext(op), xa_reg_lo(dst));
+    let ext = xa_alu_ri_ext(op);
+    let mrm = xa_modrm(3, ext, xa_reg_lo(dst));
     if al_truthy(&(xa_i8_fits(imm))) {
         cons(xa_pk4(rex, 131, mrm, imm), acc)
+    } else if (dst == 0) {
+        cons(xa_pk2_u32(rex, al_wrap((5 + al_wrap((ext << 3)))), xa_chk_i32(imm, "alu-ri")), acc)
     } else {
         cons(xa_pk3_u32(rex, 129, mrm, xa_chk_i32(imm, "alu-ri")), acc)
     }
@@ -2106,20 +2136,26 @@ pub fn xa_pass1_align_loop(insts: Val, pos: Val, vbase: Val, acnt: Val, tbl: Val
     }
 }
 
-/// Conservatively prove a branch fits in rel8 even if intervening align directives add up to 15 bytes each.
-pub fn xa_can_short_br_p(lbl: Val, va: Val, acnt: Val, tbl: Val) -> Val {
-    let info = xa_sb_get_val(lbl, tbl);
-    if info.is_none() {
-        None
+/// Bound rel8 using the full signed range, accounting for the branch's own shrink on forward edges.
+/// Intervening instructions never grow; each alignment directive can add at most 15 bytes.
+// local
+fn xa_rel8_span_p(dst: Val, pos: Val, aligns: Val, near_size: Val) -> Val {
+    let gap = al_wrap((dst - pos));
+    let pad = al_wrap((xa_abs_val(aligns) * 15));
+    if (gap > 0) {
+        (al_wrap((al_wrap((gap - near_size)) + pad)) <= 127)
     } else {
-        let dstva = head(info);
-        let dstac = tail(info);
-        let delta = al_wrap((al_wrap((dstva - va)) - 2));
-        let dist = xa_abs_val(delta);
-        let ddelta = al_wrap((dstac - acnt));
-        let dac = xa_abs_val(ddelta);
-        let pad = al_wrap((dac * 15));
-        (al_wrap((dist + pad)) <= 120)
+        (al_wrap((al_wrap((2 - gap)) + pad)) <= 128)
+    }
+}
+
+/// Test a branch's short displacement against the pre-relaxation label table.
+pub fn xa_can_short_br_p(lbl: Val, va: Val, acnt: Val, tbl: Val, near_size: Val) -> Val {
+    let info = xa_sb_get_val(lbl, tbl);
+    if (!info.is_none()) {
+        xa_rel8_span_p(head(info), va, al_wrap((tail(info) - acnt)), near_size)
+    } else {
+        None
     }
 }
 
@@ -2138,9 +2174,9 @@ pub fn xa_relax_pass1_loop(insts: Val, oldp: Val, newp: Val, vbase: Val, acnt: V
             xa_relax_p1_align8(ins, tail(insts), oldp, newp, vbase, acnt, tbla, tbl1, acc)
         } else {
             let va = al_wrap((vbase + oldp));
-            if ((op == 5) && al_truthy(&(xa_can_short_br_p(nth(2, ins), va, acnt, tbla)))) {
+            if ((op == 5) && al_truthy(&(xa_can_short_br_p(nth(2, ins), va, acnt, tbla, 6)))) {
                 xa_relax_pass1_loop(tail(insts), al_wrap((oldp + 6)), al_wrap((newp + 2)), vbase, acnt, tbla, tbl1, cons(vec![6, nth(1, ins), nth(2, ins)], acc))
-            } else if ((op == 7) && al_truthy(&(xa_can_short_br_p(nth(1, ins), va, acnt, tbla)))) {
+            } else if ((op == 7) && al_truthy(&(xa_can_short_br_p(nth(1, ins), va, acnt, tbla, 5)))) {
                 xa_relax_pass1_loop(tail(insts), al_wrap((oldp + 5)), al_wrap((newp + 2)), vbase, acnt, tbla, tbl1, cons(vec![8, nth(1, ins)], acc))
             } else {
                 let sz = xa_inst_size(ins, oldp);
@@ -2164,9 +2200,56 @@ pub fn xa_relax_p1_align8(ins: Val, rem: Val, oldp: Val, newp: Val, vbase: Val, 
     xa_relax_pass1_loop(rem, al_wrap((oldp + osz)), al_wrap((newp + nsz)), vbase, al_wrap((acnt + 1)), tbla, tbl1, cons(ins, acc))
 }
 
+/// A straight-line immediate load or self-XOR already supplies the exact qword for a TC store.
+/// Never look past a label (alternate entry), nor change an out-of-range immediate diagnostic.
+// local
+fn xa_x64_tc_store_src(prev: Val, ins: Val) -> Val {
+    let imm = nth(2, ins);
+    let op = head(prev);
+    if (al_eq(op, 4) && (nth(2, prev) == imm) && al_truthy(&(xa_i32_fits(imm)))) {
+        head(tail(prev))
+    } else if ((al_eq(op, 27) || al_eq(op, 163)) && al_eq(imm, 0) && al_eq(head(tail(prev)), nth(2, prev))) {
+        head(tail(prev))
+    } else {
+        None
+    }
+}
+
+/// Copy just the prefix leading up to a rewrite. The unchanged tail can be shared with the original IR.
+// local
+fn xa_x64_compact_tc_prefix(xs: Val, end: Val, acc: Val) -> Val {
+    if al_eq(xs, end) {
+        acc
+    } else {
+        xa_x64_compact_tc_prefix(tail(xs), end, cons(head(xs), acc))
+    }
+}
+
+/// Replace immediate TC stores after existing producers, saving four bytes without new instructions or clobbers.
+// local
+fn xa_x64_compact_tc_loop(xs: Val, prev: Val, start: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        xa_rev_prepend(acc, start)
+    } else if al_eq(caar(xs), 150) {
+        let reg = xa_x64_tc_store_src(prev, head(xs));
+        if reg.is_none() {
+            xa_x64_compact_tc_loop(tail(xs), head(xs), start, acc)
+        } else {
+            xa_x64_compact_tc_loop(tail(xs), head(xs), tail(xs), cons(vec![71, head(tail(head(xs))), reg], xa_x64_compact_tc_prefix(start, xs, acc)))
+        }
+    } else {
+        xa_x64_compact_tc_loop(tail(xs), head(xs), start, acc)
+    }
+}
+
+/// Compact numeric x86 code after the IR optimizers and ABI checks, before sizing and relocations.
+pub fn xa_x64_compact_tc_stores(insts: Val) -> Val {
+    xa_x64_compact_tc_loop(insts, None, insts, None)
+}
+
 /// Normalize, pre-measure, and relax a code IR chunk into final size, label table, and shrunk IR.
 pub fn xa_relax_code_chunk(insts: Val, startpos: Val, vbase: Val, seedtbl: Val) -> Val {
-    let ninsts = xa_norm_insts(insts);
+    let ninsts = xa_x64_compact_tc_stores(xa_norm_insts(insts));
     let p1a = xa_pass1_align_loop(ninsts, startpos, vbase, 0, None);
     xa_relax_pass1_loop(ninsts, startpos, startpos, vbase, 0, tail(p1a), seedtbl, None)
 }
@@ -2285,21 +2368,15 @@ pub fn xa_pack_pos_acnt(pos: Val, acnt: Val) -> Val {
     }
 }
 
-/// Conservatively tests whether a branch can relax to a 2-byte `rel8` encoding, adding 15 bytes per
-/// intervening align directive and requiring total distance <= 120.
-pub fn xa_can_short_br_pos_p(lbl: Val, pos: Val, acnt: Val, tbl: Val) -> Val {
+/// Apply the same rel8 bound to the compact streaming label table.
+pub fn xa_can_short_br_pos_p(lbl: Val, pos: Val, acnt: Val, tbl: Val, near_size: Val) -> Val {
     let info = xa_lbl_get_val(lbl, tbl);
     if info.is_none() {
         None
     } else {
         let dstp = (if pairp(info) { head(info) } else { (info >> 20) });
         let dstac = (if pairp(info) { tail(info) } else { (info & 1048575) });
-        let delta = al_wrap((al_wrap((dstp - pos)) - 2));
-        let dist = (if (delta < 0) { al_wrap((0 - delta)) } else { delta });
-        let ddelta = al_wrap((dstac - acnt));
-        let dac = (if (ddelta < 0) { al_wrap((0 - ddelta)) } else { ddelta });
-        let pad = al_wrap((dac * 15));
-        (al_wrap((dist + pad)) <= 120)
+        xa_rel8_span_p(dstp, pos, al_wrap((dstac - acnt)), near_size)
     }
 }
 
@@ -2369,8 +2446,8 @@ fn xa_stream_pass1_align_cursor(insts: Val, pos: Val, origin: Val, evts: Val, me
                 xa_stream_pass1_align_cursor(rest, al_wrap((pos + 5)), origin, evts, meta)
             }
             10 | 11 | 12 | 31 | 32 | 33 => {
-                let imm = head(tail(tail(ins)));
-                let sz = (if ((imm >= -128) && (imm <= 127)) { 4 } else { 7 });
+                let args = tail(ins);
+                let sz = xa_aluri_size(head(args), head(tail(args)));
                 xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta)
             }
             13 => {
@@ -2388,7 +2465,10 @@ fn xa_stream_pass1_align_cursor(insts: Val, pos: Val, origin: Val, evts: Val, me
             21 => {
                 xa_stream_pass1_align_cursor(rest, al_wrap((pos + 1)), origin, evts, meta)
             }
-            34 | 35 | 36 | 37 => {
+            34 | 35 | 36 => {
+                xa_stream_pass1_align_cursor(rest, al_wrap((pos + xa_shiftri_size(nth(2, ins)))), origin, evts, meta)
+            }
+            37 => {
                 xa_stream_pass1_align_cursor(rest, al_wrap((pos + 4)), origin, evts, meta)
             }
             50 | 51 => {
@@ -2491,7 +2571,7 @@ pub fn xa_relax_fn_events(evts: Val, newp: Val, vbase: Val, tbla: Val, usemap: V
                 5 => {
                     let oldp = (if pairp(pa) { head(pa) } else { (pa >> 20) });
                     let acnt = (if pairp(pa) { tail(pa) } else { (pa & 1048575) });
-                    if al_truthy(&(xa_can_short_br_pos_p(lbl, oldp, acnt, tbla))) {
+                    if al_truthy(&(xa_can_short_br_pos_p(lbl, oldp, acnt, tbla, 6))) {
                         xa_relax_fn_events(rest, al_wrap((p0 + 2)), vbase, tbla, usemap, gtbl, ltbl, cons(true, brflags))
                     } else {
                         xa_relax_fn_events(rest, al_wrap((p0 + 6)), vbase, tbla, usemap, gtbl, ltbl, cons(None, brflags))
@@ -2500,7 +2580,7 @@ pub fn xa_relax_fn_events(evts: Val, newp: Val, vbase: Val, tbla: Val, usemap: V
                 _ => {
                     let oldp = (if pairp(pa) { head(pa) } else { (pa >> 20) });
                     let acnt = (if pairp(pa) { tail(pa) } else { (pa & 1048575) });
-                    if al_truthy(&(xa_can_short_br_pos_p(lbl, oldp, acnt, tbla))) {
+                    if al_truthy(&(xa_can_short_br_pos_p(lbl, oldp, acnt, tbla, 5))) {
                         xa_relax_fn_events(rest, al_wrap((p0 + 2)), vbase, tbla, usemap, gtbl, ltbl, cons(true, brflags))
                     } else {
                         xa_relax_fn_events(rest, al_wrap((p0 + 5)), vbase, tbla, usemap, gtbl, ltbl, cons(None, brflags))
@@ -2713,19 +2793,10 @@ pub fn xa_stream_fn_pass2_loop(insts: Val, va: Val, gtbl: Val, ltbl: Val, brflag
                 xa_stream_fn_pass2_loop(rest, al_wrap((va + 5)), gtbl, ltbl, brflags, xa_stream_enc_rel5(232, lbl, va, (if numberp(lbl) { ltbl } else { gtbl }), acc))
             }
             10 | 11 | 12 | 31 | 32 | 33 => {
-                let t1 = tail(ins);
-                let dst = head(t1);
-                let imm = head(tail(t1));
-                let rex = xa_rex_b(xa_reg_hi(dst));
-                let mrm = xa_modrm(3, xa_alu_ri_ext(op), xa_reg_lo(dst));
-                if ((imm >= -128) && (imm <= 127)) {
-                    xa_stream_fn_pass2_loop(rest, al_wrap((va + 4)), gtbl, ltbl, brflags, cons((288230376151745280 | (rex | (al_wrap((mrm << 16)) | al_wrap(((imm & 255) << 24))))), acc))
-                } else {
-                    xa_stream_fn_pass2_loop(rest, al_wrap((va + 7)), gtbl, ltbl, brflags, cons(
-                        (504403158265528576 | (rex | (al_wrap((mrm << 16)) | al_wrap(((xa_chk_i32(imm, "alu-ri") & 4294967295) << 24))))),
-                        acc
-                    ))
-                }
+                let args = tail(ins);
+                let dst = head(args);
+                let imm = head(tail(args));
+                xa_stream_fn_pass2_loop(rest, al_wrap((va + xa_aluri_size(dst, imm))), gtbl, ltbl, brflags, xa_enc_aluri_raw(op, dst, imm, acc))
             }
             13 => {
                 let t1 = tail(ins);
@@ -2799,25 +2870,10 @@ pub fn xa_stream_fn_pass2_loop(insts: Val, va: Val, gtbl: Val, ltbl: Val, brflag
                 xa_stream_fn_pass2_loop(rest, al_wrap((va + 3)), gtbl, ltbl, brflags, cons(xa_enc_rr_word(xa_alu_rr_opcode(op), head(fields), head(tail(fields))), acc))
             }
             34 | 35 | 36 => {
-                let t1 = tail(ins);
-                let dst = head(t1);
-                let cnt = head(tail(t1));
-                let ext = {
-                    match op {
-                        34 => {
-                            4
-                        }
-                        35 => {
-                            5
-                        }
-                        _ => {
-                            7
-                        }
-                    }
-                };
-                let rex = xa_rex_b(xa_reg_hi(dst));
-                let mrm = xa_modrm(3, ext, xa_reg_lo(dst));
-                xa_stream_fn_pass2_loop(rest, al_wrap((va + 4)), gtbl, ltbl, brflags, cons((288230376151761152 | (rex | (al_wrap((mrm << 16)) | al_wrap(((cnt & 255) << 24))))), acc))
+                let args = tail(ins);
+                let dst = head(args);
+                let cnt = head(tail(args));
+                xa_stream_fn_pass2_loop(rest, al_wrap((va + xa_shiftri_size(cnt))), gtbl, ltbl, brflags, xa_enc_shiftr_raw(op, dst, cnt, acc))
             }
             37 => {
                 let t1 = tail(ins);
@@ -2925,7 +2981,7 @@ pub fn xa_stream_add_fn_ir_norm(ninsts: Val, pos: Val, vbase: Val, gtbl: Val, ac
 
 /// Relax and stream-encode one function's IR without polluting the global label table with numeric local labels.
 pub fn xa_stream_add_fn_ir(insts: Val, vbase: Val, sst: Val) -> Val {
-    xa_stream_add_fn_ir_norm(insts, head(sst), vbase, nth(1, sst), nth(2, sst))
+    xa_stream_add_fn_ir_norm(xa_x64_compact_tc_stores(xa_norm_insts(insts)), head(sst), vbase, nth(1, sst), nth(2, sst))
 }
 
 /// Resolves reversed XAO chunk relocations against the final label table into an `i64-vec` of
@@ -3640,7 +3696,8 @@ fn xa_obj_x64_section_payload(chunks: Val, flat_p: Val) -> Val {
 /// Assemble x86-64 code/data IR, selecting the payload representation after encoding the packed chunks.
 // local
 fn xa_emit_x64_obj_bundle_format(code_insts: Val, data_insts: Val, bss_size: Val, global_defs: Val, ext_syms: Val, opts: Val, flat_p: Val) -> Val {
-    let ncode = xa_norm_insts(code_insts);
+    let ncode0 = xa_norm_insts(code_insts);
+    let ncode = (if al_truthy(&(flat_p)) { nth(2, xa_relax_code_chunk(ncode0, 0, 0, None)) } else { ncode0 });
     let ndata = xa_norm_insts(data_insts);
     let cp1 = xa_obj_x64_pass1(ncode, 0, HashMap::new(), None);
     let text_sz = nth(0, cp1);

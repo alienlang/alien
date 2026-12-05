@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 222 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -189,7 +189,7 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 32n:
     case 33n:
     {
-      return xaAluriSize(nth(2n, ins));
+      return xaAluriSize(nth(1n, ins), nth(2n, ins));
     }
     case 13n:
     {
@@ -217,6 +217,9 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 34n:
     case 35n:
     case 36n:
+    {
+      return xaShiftriSize(nth(2n, ins));
+    }
     case 37n:
     case 76n:
     case 78n:
@@ -285,7 +288,7 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     }
     case 77n:
     {
-      return xaAluriSize(nth(3n, ins));
+      return xaImm8Or32Size(nth(3n, ins));
     }
     case 81n:
     {
@@ -574,12 +577,32 @@ export function xaTestri8Size(dst: unknown): unknown {
   }
 }
 
-/** Return exact byte size of REX.W ALU r64, imm (4 bytes for sign-extended i8, else 7 for i32). */
-export function xaAluriSize(imm: unknown): unknown {
+/** Size immediate encodings with ModR/M and either a sign-extended byte or a full imm32. */
+export function xaImm8Or32Size(imm: unknown): unknown {
   if (al_truthy(xaI8Fits(imm))) {
     return 4n;
   } else {
     return 7n;
+  }
+}
+
+/** Wide immediates targeting RAX can use the accumulator opcode without a ModR/M byte. */
+export function xaAluriSize(dst: unknown, imm: unknown): unknown {
+  if (al_truthy(xaI8Fits(imm))) {
+    return 4n;
+  } else if ((dst === 0n)) {
+    return 6n;
+  } else {
+    return 7n;
+  }
+}
+
+/** x86 has an implicit-one immediate shift encoding that omits the count byte. */
+export function xaShiftriSize(cnt: unknown): unknown {
+  if ((cnt === 1n)) {
+    return 3n;
+  } else {
+    return 4n;
   }
 }
 
@@ -2255,11 +2278,15 @@ export function xaEncImulrrRaw(dst: unknown, src: unknown, acc: unknown): unknow
   return cons(xaPk4(rex, 15n, 175n, mrm), acc);
 }
 
-/** Encode 64-bit immediate shift (REX.W 0xC1 /ext imm8). */
+/** Encode 64-bit immediate shift, using 0xD1 with an implicit count of one. */
 export function xaEncShiftrRaw(op: unknown, dst: unknown, cnt: unknown, acc: unknown): unknown {
   const rex = xaRex(1n, 0n, 0n, xaRegHi(dst));
   const mrm = xaModrm(3n, xaShiftExt(op), xaRegLo(dst));
-  return cons(xaPk4(rex, 193n, mrm, cnt), acc);
+  if ((cnt === 1n)) {
+    return cons(xaPk3(rex, 209n, mrm), acc);
+  } else {
+    return cons(xaPk4(rex, 193n, mrm, cnt), acc);
+  }
 }
 
 /** Encode 64-bit 0xF7 unary/wide-mul/div ops (not, neg, mul, imul, div, idiv). */
@@ -2293,12 +2320,15 @@ export function xaEncTestri8Raw(dst: unknown, imm: unknown, acc: unknown): unkno
   }
 }
 
-/** Encode 64-bit ALU/cmp r64, imm using 0x83 (sign-extended i8) or 0x81 (i32). */
+/** Prefer the sign-extended imm8 form, then the shorter accumulator imm32 form when available. */
 export function xaEncAluriRaw(op: unknown, dst: unknown, imm: unknown, acc: unknown): unknown {
   const rex = xaRex(1n, 0n, 0n, xaRegHi(dst));
-  const mrm = xaModrm(3n, xaAluRiExt(op), xaRegLo(dst));
+  const ext = xaAluRiExt(op);
+  const mrm = xaModrm(3n, ext, xaRegLo(dst));
   if (al_truthy(xaI8Fits(imm))) {
     return cons(xaPk4(rex, 131n, mrm, imm), acc);
+  } else if ((dst === 0n)) {
+    return cons(xaPk2U32(rex, al_wrap((5n + al_wrap((ext << 3n)))), xaChkI32(imm, "alu-ri")), acc);
   } else {
     return cons(xaPk3U32(rex, 129n, mrm, xaChkI32(imm, "alu-ri")), acc);
   }
@@ -2531,21 +2561,29 @@ export function xaPass1AlignLoop(insts: unknown, pos: unknown, vbase: unknown, a
   }
 }
 
-/** Conservatively prove a branch fits in rel8 even if intervening align directives add up to 15 bytes each. */
-export function xaCanShortBrP(lbl: unknown, va: unknown, acnt: unknown, tbl: unknown): unknown {
-  const info = xaSbGetVal(lbl, tbl);
-  if ((info === null)) {
-    return null;
+/**
+ * Bound rel8 using the full signed range, accounting for the branch's own shrink on forward edges.
+ * Intervening instructions never grow; each alignment directive can add at most 15 bytes.
+ */
+// local
+function xaRel8SpanP(dst: unknown, pos: unknown, aligns: unknown, nearSize: unknown): unknown {
+  const gap = al_wrap((dst - pos));
+  const pad = al_wrap((xaAbsVal(aligns) * 15n));
+  if ((gap > 0n)) {
+    return al_bool((al_wrap((al_wrap((gap - nearSize)) + pad)) <= 127n));
   } else {
-    const dstva = head(info);
-    const dstac = tail(info);
-    const delta = al_wrap((al_wrap((dstva - va)) - 2n));
-    const dist = xaAbsVal(delta);
-    const ddelta = al_wrap((dstac - acnt));
-    const dac = xaAbsVal(ddelta);
-    const pad = al_wrap((dac * 15n));
-    return al_bool((al_wrap((dist + pad)) <= 120n));
+    return al_bool((al_wrap((al_wrap((2n - gap)) + pad)) <= 128n));
   }
+}
+
+/** Test a branch's short displacement against the pre-relaxation label table. */
+export function xaCanShortBrP(lbl: unknown, va: unknown, acnt: unknown, tbl: unknown, nearSize: unknown): unknown {
+  const info = xaSbGetVal(lbl, tbl);
+  return (
+    (!(info === null))
+      ? xaRel8SpanP(head(info), va, al_wrap((tail(info) - acnt)), nearSize)
+      : null
+  );
 }
 
 /** Single-pass branch relaxation: shrink qualifying jmp/jcc to 2-byte short forms while recording final label vaddrs. */
@@ -2563,9 +2601,9 @@ export function xaRelaxPass1Loop(insts: unknown, oldp: unknown, newp: unknown, v
       return xaRelaxP1Align8(ins, tail(insts), oldp, newp, vbase, acnt, tbla, tbl1, acc);
     } else {
       const va = al_wrap((vbase + oldp));
-      if (((op === 5n) && al_truthy(xaCanShortBrP(nth(2n, ins), va, acnt, tbla)))) {
+      if (((op === 5n) && al_truthy(xaCanShortBrP(nth(2n, ins), va, acnt, tbla, 6n)))) {
         return xaRelaxPass1Loop(tail(insts), al_wrap((oldp + 6n)), al_wrap((newp + 2n)), vbase, acnt, tbla, tbl1, cons([6n, nth(1n, ins), nth(2n, ins)], acc));
-      } else if (((op === 7n) && al_truthy(xaCanShortBrP(nth(1n, ins), va, acnt, tbla)))) {
+      } else if (((op === 7n) && al_truthy(xaCanShortBrP(nth(1n, ins), va, acnt, tbla, 5n)))) {
         return xaRelaxPass1Loop(tail(insts), al_wrap((oldp + 5n)), al_wrap((newp + 2n)), vbase, acnt, tbla, tbl1, cons([8n, nth(1n, ins)], acc));
       } else {
         const sz = xaInstSize(ins, oldp);
@@ -2589,9 +2627,60 @@ export function xaRelaxP1Align8(ins: unknown, rem: unknown, oldp: unknown, newp:
   return xaRelaxPass1Loop(rem, al_wrap((oldp + osz)), al_wrap((newp + nsz)), vbase, al_wrap((acnt + 1n)), tbla, tbl1, cons(ins, acc));
 }
 
+/**
+ * A straight-line immediate load or self-XOR already supplies the exact qword for a TC store.
+ * Never look past a label (alternate entry), nor change an out-of-range immediate diagnostic.
+ */
+// local
+function xaX64TcStoreSrc(prev: unknown, ins: unknown): unknown {
+  const imm = nth(2n, ins);
+  const op = head(prev);
+  if ((al_eq(op, 4n) && al_equal(nth(2n, prev), imm) && al_truthy(xaI32Fits(imm)))) {
+    return head(tail(prev));
+  } else if (((al_eq(op, 27n) || al_eq(op, 163n)) &&
+    al_eq(imm, 0n) &&
+    al_eq(head(tail(prev)), nth(2n, prev)))) {
+    return head(tail(prev));
+  } else {
+    return null;
+  }
+}
+
+/** Copy just the prefix leading up to a rewrite. The unchanged tail can be shared with the original IR. */
+// local
+function xaX64CompactTcPrefix(xs: unknown, end: unknown, acc: unknown): unknown {
+  if (al_eq(xs, end)) {
+    return acc;
+  } else {
+    return xaX64CompactTcPrefix(tail(xs), end, cons(head(xs), acc));
+  }
+}
+
+/** Replace immediate TC stores after existing producers, saving four bytes without new instructions or clobbers. */
+// local
+function xaX64CompactTcLoop(xs: unknown, prev: unknown, start: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return xaRevPrepend(acc, start);
+  } else if (al_eq(caar(xs), 150n)) {
+    const reg = xaX64TcStoreSrc(prev, head(xs));
+    if ((reg === null)) {
+      return xaX64CompactTcLoop(tail(xs), head(xs), start, acc);
+    } else {
+      return xaX64CompactTcLoop(tail(xs), head(xs), tail(xs), cons([71n, head(tail(head(xs))), reg], xaX64CompactTcPrefix(start, xs, acc)));
+    }
+  } else {
+    return xaX64CompactTcLoop(tail(xs), head(xs), start, acc);
+  }
+}
+
+/** Compact numeric x86 code after the IR optimizers and ABI checks, before sizing and relocations. */
+export function xaX64CompactTcStores(insts: unknown): unknown {
+  return xaX64CompactTcLoop(insts, null, insts, null);
+}
+
 /** Normalize, pre-measure, and relax a code IR chunk into final size, label table, and shrunk IR. */
 export function xaRelaxCodeChunk(insts: unknown, startpos: unknown, vbase: unknown, seedtbl: unknown): unknown {
-  const ninsts = xaNormInsts(insts);
+  const ninsts = xaX64CompactTcStores(xaNormInsts(insts));
   const p1a = xaPass1AlignLoop(ninsts, startpos, vbase, 0n, null);
   return xaRelaxPass1Loop(ninsts, startpos, startpos, vbase, 0n, tail(p1a), seedtbl, null);
 }
@@ -2712,23 +2801,15 @@ export function xaPackPosAcnt(pos: unknown, acnt: unknown): unknown {
   }
 }
 
-/**
- * Conservatively tests whether a branch can relax to a 2-byte `rel8` encoding, adding 15 bytes per
- * intervening align directive and requiring total distance <= 120.
- */
-export function xaCanShortBrPosP(lbl: unknown, pos: unknown, acnt: unknown, tbl: unknown): unknown {
+/** Apply the same rel8 bound to the compact streaming label table. */
+export function xaCanShortBrPosP(lbl: unknown, pos: unknown, acnt: unknown, tbl: unknown, nearSize: unknown): unknown {
   const info = xaLblGetVal(lbl, tbl);
   if ((info === null)) {
     return null;
   } else {
     const dstp = (pairp(info) ? head(info) : (info >> 20n));
     const dstac = (pairp(info) ? tail(info) : (info & 1048575n));
-    const delta = al_wrap((al_wrap((dstp - pos)) - 2n));
-    const dist = ((delta < 0n) ? al_wrap((0n - delta)) : delta);
-    const ddelta = al_wrap((dstac - acnt));
-    const dac = ((ddelta < 0n) ? al_wrap((0n - ddelta)) : ddelta);
-    const pad = al_wrap((dac * 15n));
-    return al_bool((al_wrap((dist + pad)) <= 120n));
+    return xaRel8SpanP(dstp, pos, al_wrap((dstac - acnt)), nearSize);
   }
 }
 
@@ -2829,8 +2910,8 @@ function xaStreamPass1AlignCursor(insts: unknown, pos: unknown, origin: unknown,
       case 32n:
       case 33n:
       {
-        const imm = head(tail(tail(ins)));
-        const sz = (((imm >= -128n) && (imm <= 127n)) ? 4n : 7n);
+        const args = tail(ins);
+        const sz = xaAluriSize(head(args), head(tail(args)));
         return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta);
       }
       case 13n:
@@ -2858,6 +2939,9 @@ function xaStreamPass1AlignCursor(insts: unknown, pos: unknown, origin: unknown,
       case 34n:
       case 35n:
       case 36n:
+      {
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + xaShiftriSize(nth(2n, ins)))), origin, evts, meta);
+      }
       case 37n:
       {
         return xaStreamPass1AlignCursor(rest, al_wrap((pos + 4n)), origin, evts, meta);
@@ -2969,7 +3053,7 @@ export function xaRelaxFnEvents(evts: unknown, newp: unknown, vbase: unknown, tb
         {
           const oldp = (pairp(pa) ? head(pa) : (pa >> 20n));
           const acnt = (pairp(pa) ? tail(pa) : (pa & 1048575n));
-          if (al_truthy(xaCanShortBrPosP(lbl, oldp, acnt, tbla))) {
+          if (al_truthy(xaCanShortBrPosP(lbl, oldp, acnt, tbla, 6n))) {
             return xaRelaxFnEvents(rest, al_wrap((p0 + 2n)), vbase, tbla, usemap, gtbl, ltbl, cons(true, brflags));
           } else {
             return xaRelaxFnEvents(rest, al_wrap((p0 + 6n)), vbase, tbla, usemap, gtbl, ltbl, cons(null, brflags));
@@ -2979,7 +3063,7 @@ export function xaRelaxFnEvents(evts: unknown, newp: unknown, vbase: unknown, tb
         {
           const oldp = (pairp(pa) ? head(pa) : (pa >> 20n));
           const acnt = (pairp(pa) ? tail(pa) : (pa & 1048575n));
-          if (al_truthy(xaCanShortBrPosP(lbl, oldp, acnt, tbla))) {
+          if (al_truthy(xaCanShortBrPosP(lbl, oldp, acnt, tbla, 5n))) {
             return xaRelaxFnEvents(rest, al_wrap((p0 + 2n)), vbase, tbla, usemap, gtbl, ltbl, cons(true, brflags));
           } else {
             return xaRelaxFnEvents(rest, al_wrap((p0 + 5n)), vbase, tbla, usemap, gtbl, ltbl, cons(null, brflags));
@@ -3222,19 +3306,10 @@ export function xaStreamFnPass2Loop(insts: unknown, va: unknown, gtbl: unknown, 
       case 32n:
       case 33n:
       {
-        const t1 = tail(ins);
-        const dst = head(t1);
-        const imm = head(tail(t1));
-        const rex = xaRexB(xaRegHi(dst));
-        const mrm = xaModrm(3n, xaAluRiExt(op), xaRegLo(dst));
-        if (((imm >= -128n) && (imm <= 127n))) {
-          return xaStreamFnPass2Loop(rest, al_wrap((va + 4n)), gtbl, ltbl, brflags, cons((288230376151745280n | (rex | (al_wrap((mrm << 16n)) | al_wrap(((imm & 255n) << 24n))))), acc));
-        } else {
-          return xaStreamFnPass2Loop(rest, al_wrap((va + 7n)), gtbl, ltbl, brflags, cons(
-            (504403158265528576n | (rex | (al_wrap((mrm << 16n)) | al_wrap(((xaChkI32(imm, "alu-ri") & 4294967295n) << 24n))))),
-            acc
-          ));
-        }
+        const args = tail(ins);
+        const dst = head(args);
+        const imm = head(tail(args));
+        return xaStreamFnPass2Loop(rest, al_wrap((va + xaAluriSize(dst, imm))), gtbl, ltbl, brflags, xaEncAluriRaw(op, dst, imm, acc));
       }
       case 13n:
       {
@@ -3327,28 +3402,10 @@ export function xaStreamFnPass2Loop(insts: unknown, va: unknown, gtbl: unknown, 
       case 35n:
       case 36n:
       {
-        const t1 = tail(ins);
-        const dst = head(t1);
-        const cnt = head(tail(t1));
-        const ext = (() => {
-          switch (op) {
-            case 34n:
-            {
-              return 4n;
-            }
-            case 35n:
-            {
-              return 5n;
-            }
-            default:
-            {
-              return 7n;
-            }
-          }
-        })();
-        const rex = xaRexB(xaRegHi(dst));
-        const mrm = xaModrm(3n, ext, xaRegLo(dst));
-        return xaStreamFnPass2Loop(rest, al_wrap((va + 4n)), gtbl, ltbl, brflags, cons((288230376151761152n | (rex | (al_wrap((mrm << 16n)) | al_wrap(((cnt & 255n) << 24n))))), acc));
+        const args = tail(ins);
+        const dst = head(args);
+        const cnt = head(tail(args));
+        return xaStreamFnPass2Loop(rest, al_wrap((va + xaShiftriSize(cnt))), gtbl, ltbl, brflags, xaEncShiftrRaw(op, dst, cnt, acc));
       }
       case 37n:
       {
@@ -3459,7 +3516,7 @@ export function xaStreamAddFnIrNorm(ninsts: unknown, pos: unknown, vbase: unknow
 
 /** Relax and stream-encode one function's IR without polluting the global label table with numeric local labels. */
 export function xaStreamAddFnIr(insts: unknown, vbase: unknown, sst: unknown): unknown {
-  return xaStreamAddFnIrNorm(insts, head(sst), vbase, nth(1n, sst), nth(2n, sst));
+  return xaStreamAddFnIrNorm(xaX64CompactTcStores(xaNormInsts(insts)), head(sst), vbase, nth(1n, sst), nth(2n, sst));
 }
 
 /**
@@ -4214,7 +4271,8 @@ function xaObjX64SectionPayload(chunks: unknown, flatP: unknown): unknown {
 /** Assemble x86-64 code/data IR, selecting the payload representation after encoding the packed chunks. */
 // local
 function xaEmitX64ObjBundleFormat(codeInsts: unknown, dataInsts: unknown, bssSize: unknown, globalDefs: unknown, extSyms: unknown, opts: unknown, flatP: unknown): unknown {
-  const ncode = xaNormInsts(codeInsts);
+  const ncode0 = xaNormInsts(codeInsts);
+  const ncode = (al_truthy(flatP) ? nth(2n, xaRelaxCodeChunk(ncode0, 0n, 0n, null)) : ncode0);
   const ndata = xaNormInsts(dataInsts);
   const cp1 = xaObjX64Pass1(ncode, 0n, new Map(), null);
   const textSz = nth(0n, cp1);
