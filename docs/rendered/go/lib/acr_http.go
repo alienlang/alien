@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 184 fns, 9 structs | 100 effectful]
+// [Alien pure view (go) | 188 fns, 9 structs | 104 effectful]
 // effects: spawn=10
 package acr_http
 
@@ -323,13 +323,15 @@ func (HttpConnUnmodelled) isHttpConnMsg() {}
 type HttpsTracked = any /* HttpConnMsg | TlsStreamCmd */
 
 // Messages accepted by the HTTPS reaper: (list 'accept-fd client-fd), (list 'track-writer wpid),
-// (list 'closed conn-pid) and (list 'stop reply-to). The accept loop hands over a raw accepted
-// socket; its TLS handshake runs inside the per-connection actor the reaper spawns.
-type HttpsReaperMsg = []any /* AlSym | int64 | AlPid[HttpsTracked] | AlPid[TlsStreamCmd] | AlPid[sup.Supnotice] */
+// (list 'closed conn-pid), (list 'drained acceptor), (list 'drain n reply-to) and (list 'stop reply-to).
+// The accept loop hands over a raw accepted socket; its TLS handshake runs inside the per-connection actor
+// the reaper spawns.
+type HttpsReaperMsg = []any /* AlSym | int64 | AlPid[HttpsTracked] | AlPid[TlsStreamCmd] | AlPid[sup.Supnotice] | sup.Suppid */
 
 // Messages accepted by the plain-HTTP connection reaper: a bare accepted client fd, or one of the
-// list commands (list 'accept fd), (list 'closed conn-pid) and (list 'stop reply-to). Typed senders
-// build those commands with cons so the wire list keeps one closed-union element type.
+// list commands (list 'accept fd), (list 'closed conn-pid), (list 'drained acceptor), (list 'drain n reply-to)
+// and (list 'stop reply-to). Typed senders build those commands with cons so the wire list keeps one
+// closed-union element type.
 type HttpReaperMsg = any /* int64 | []any */
 
 // The manager transfers idle sockets; callers perform all connect/write/read operations.
@@ -3417,9 +3419,10 @@ func acrHttpRouterTyped[V any, W any](routes []Route[V, W]) func(map[AlSym]V) ma
 		method := routeMethod(r)
 		path := routePath(r)
 		action := routeHandler(r)
+		anyMethod := alEqual(method, "*")
 		return func(req map[AlSym]V) map[AlSym]W {
 			rq := func() any { if (0 == 1) { return alSym("req") }; return req }()
-			if (alTruthy(routeMethodOkP(method, alGet(rq, alSym(":method")))) &&
+			if ((alTruthy(anyMethod) || alEqual(method, alGet(rq, alSym(":method")))) &&
 				alEqual(path, alGet(rq, alSym(":path")))) {
 				return action(req)
 			} else {
@@ -3919,6 +3922,87 @@ func reaperAwaitDowns(active map[AlPid[HttpConnMsg]]int64, deadlineNs int64) boo
 	}
 }
 
+// Ends a reaper drain: in their original order, every request set aside while draining is re-queued, except
+// that a concurrent stop's own drain request is answered at once (this drain has just covered it).
+// local
+// !caps: !actors
+func reaperDrainFinish[H any](held []H) bool {
+	if (held == nil) {
+		return true
+	} else {
+		msg := func() any { if (0 == 1) { return alSym("held") }; return alHead(held) }()
+		if (pairp(msg) && alEq(alHead(msg), alSym("drain"))) {
+			send(nth(2, msg), []any{alSym("reaper-drained"), self()})
+		} else {
+			send(self(), msg)
+		}
+		return reaperDrainFinish(alTail(held))
+	}
+}
+
+// Stop-time drain of a plain or HTTPS reaper (acr-http-stop): until pending distinct acceptors have reported
+// 'drained (each after handing over its last accepted fd; acked lists them, so a repeated report never counts
+// twice) or deadline-ns passes, every accepted socket still arriving is closed instead of served, and connection
+// exits and stream writers are tracked as usual. Other requests are set aside for reaper-drain-finish.
+// Returns the updated active map.
+// local
+// !caps: (!io !actors)
+func reaperDrain[M any, A any, H any](active map[AlPid[M]]int64, pending int64, acked []A, deadlineNs int64, held []H) map[AlPid[M]]int64 {
+	remMs := alDiv((deadlineNs - sysTimeNs()), 1000000)
+	if ((pending <= 0) || (remMs <= 0)) {
+		reaperDrainFinish(reverse(held))
+		return active
+	} else {
+		got := recvTimeout(remMs)
+		if (got == nil) {
+			reaperDrainFinish(reverse(held))
+			return active
+		} else {
+			msg := alTail(got)
+			if (numberp(msg) && (!f64p(msg))) {
+				net.acrTcpClose(msg)
+				return reaperDrain(active, pending, acked, deadlineNs, held)
+			} else if (pairp(msg) && (alEq(alHead(msg), alSym("accept")) || alEq(alHead(msg), alSym("accept-fd")))) {
+				net.acrTcpClose(nth(1, msg))
+				return reaperDrain(active, pending, acked, deadlineNs, held)
+			} else if (pairp(msg) && alEq(alHead(msg), alSym("drained"))) {
+				from := nth(1, msg)
+				if alTruthy(member(from, acked)) {
+					return reaperDrain(active, pending, acked, deadlineNs, held)
+				} else {
+					return reaperDrain(active, alWrap((pending - 1)), alCons(from, acked), deadlineNs, held)
+				}
+			} else if (pairp(msg) && alEq(alHead(msg), alSym("closed"))) {
+				cpid := nth(1, msg)
+				return reaperDrain(
+					func() any { if alHas(active, cpid) { return alDel(active, cpid) }; return active }(),
+					pending,
+					acked,
+					deadlineNs,
+					held,
+				)
+			} else if (pairp(msg) && alEq(alHead(msg), alSym("down"))) {
+				cpid := nth(1, msg)
+				if alHas(active, cpid) {
+					cfd := alGet(active, cpid)
+					if ((!(alEq(nth(2, msg), alSym("normal")))) && (cfd >= 0)) {
+						net.acrTcpClose(cfd)
+					}
+					return reaperDrain(alDel(active, cpid), pending, acked, deadlineNs, held)
+				} else {
+					return reaperDrain(active, pending, acked, deadlineNs, held)
+				}
+			} else if (pairp(msg) && alEq(alHead(msg), alSym("track-writer"))) {
+				wpid := nth(1, msg)
+				monitor(wpid)
+				return reaperDrain(alPut(active, wpid, -1), pending, acked, deadlineNs, held)
+			} else {
+				return reaperDrain(active, pending, acked, deadlineNs, alCons(msg, held))
+			}
+		}
+	}
+}
+
 // Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
 // and immediately closes any client fd whose connection actor crashed before normal cleanup.
 // local
@@ -3960,6 +4044,10 @@ func connReaperLoop[V any, W any](handler func(map[AlSym]V) map[AlSym]W, cfg map
 		} else {
 			return connReaperLoop(handler, cfg, reaperSelf, active)
 		}
+	} else if (pairp(msg) && alEq(alHead(msg), alSym("drain"))) {
+		nextActive := reaperDrain(active, nth(1, msg), nil, (sysTimeNs() + 3000000000), nil)
+		send(nth(2, msg), []any{alSym("reaper-drained"), reaperSelf})
+		return connReaperLoop(handler, cfg, reaperSelf, nextActive)
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("stop"))) {
 		reaperKillAll(active, mapKeys(active))
 		reaperAwaitDowns(active, (sysTimeNs() + 2000000000))
@@ -3970,15 +4058,38 @@ func connReaperLoop[V any, W any](handler func(map[AlSym]V) map[AlSym]W, cfg map
 	}
 }
 
-// Supervised TCP accept loop forwarding each accepted client fd to the connection reaper.
+// True once listener handle lfd has been closed (acr-http-stop closes every listener before its acceptors drain).
+// A zero-byte read only borrows the handle, never touching the socket: "" while it is open, nil once closed.
+// local
+// !caps: !io
+func listenerClosedP(lfd int64) bool {
+	return (net.acrTcpReadOpt(lfd, 0, 0) == nil)
+}
+
+// A drained acceptor holds no socket and only waits for the supervisor to terminate it.
+// local
+// !caps: !actors
+func acceptorPark() AlSym {
+	_m := recv()
+	return acceptorPark()
+}
+
+// Supervised TCP accept loop forwarding each accepted client fd to the connection reaper. It drains on its own
+// once its listener is closed: every fd it accepted has then been handed over, so it reports (drained self) to
+// the reaper behind its last fd and parks, and the supervisor's stop never kills it while it holds a socket.
 // local
 // !caps: (!io !actors)
 func acceptLoopActor(lfd int64, reaper AlPid[HttpReaperMsg], pollMs int64) AlSym {
 	cfd := net.acrTcpAcceptOpt(lfd, pollMs)
 	if (!(cfd == nil)) {
 		send(reaper, cfd)
+		return acceptLoopActor(lfd, reaper, pollMs)
+	} else if alTruthy(listenerClosedP(lfd)) {
+		send(reaper, alCons(alSym("drained"), alCons(self(), nil)))
+		return acceptorPark()
+	} else {
+		return acceptLoopActor(lfd, reaper, pollMs)
 	}
-	return acceptLoopActor(lfd, reaper, pollMs)
 }
 
 // Closes every listener acquired by this server, including partial groups on bind failure.
@@ -4090,6 +4201,7 @@ func httpStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlSy
 					alSym(":port"): boundPort,
 					alSym(":sup"): supPid,
 					alSym(":reaper"): reaper,
+					alSym(":acceptors"): alLen(acceptListeners),
 				},
 			)
 			__xar_msg := alRecvTimeout(5000) // recv-match
@@ -4154,7 +4266,10 @@ func acrHttpPort[V any](handle map[AlSym]V) int64 {
 	return alGet(h, alSym(":port"))
 }
 
-// Closes listeners and requests supervisor/reaper shutdown, returning t after bounded acknowledgement waits.
+// Drains the acceptors, then requests supervisor/reaper shutdown, returning t after bounded acknowledgement waits.
+// Every accepted socket reaches the reaper (which closes the late ones) before any acceptor is killed: the reaper
+// learns how many 'drained reports to await before the listeners close, closing them wakes acceptors parked in
+// accept and makes each drain (accept-loop-actor), and the supervisor's kill follows the reaper's acknowledgement.
 // !caps: (!io !actors)
 func acrHttpStop[V any](handle0 map[AlSym]V) bool {
 	handle := func() any { if (0 == 1) { return alSym("handle") }; return handle0 }()
@@ -4162,12 +4277,36 @@ func acrHttpStop[V any](handle0 map[AlSym]V) bool {
 	lfd := alGet(handle, alSym(":lfd"))
 	reaper := alGet(handle, alSym(":reaper"))
 	me := self()
-	send(supPid, []any{alSym("stop"), me})
+	send(
+		reaper,
+		[]any{
+			alSym("drain"),
+			func() any { if alHas(handle, alSym(":acceptors")) { return alGet(handle, alSym(":acceptors")) }; return 1 }(),
+			me,
+		},
+	)
 	if alHas(handle, alSym(":listeners")) {
 		closeHttpListeners(alGet(handle, alSym(":listeners")))
 	} else {
 		net.acrTcpClose(lfd)
 	}
+	{
+		__xar_msg := alRecvTimeout(5000) // recv-match
+		if __xar_msg == nil {
+			_ = nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if ((alIsPair(__xar_m) &&
+					(alHead(__xar_m) == alSym("reaper-drained")) &&
+					(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) &&
+				func() bool { p := alHead(alTail(__xar_m)); _ = p; return alEqual(p, reaper) }()) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				_ = true
+			}
+		}
+	}
+	send(supPid, []any{alSym("stop"), me})
 	acceptorsStopped := func() any {
 		__xar_msg := alRecvTimeout(5000) // recv-match
 		if __xar_msg == nil {
@@ -4584,6 +4723,10 @@ func httpsReaperLoop[V any, W any](certDer string, privSeed string, handler func
 		} else {
 			return httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, active)
 		}
+	} else if (pairp(msg) && alEq(alHead(msg), alSym("drain"))) {
+		nextActive := reaperDrain(active, nth(1, msg), nil, (sysTimeNs() + 3000000000), nil)
+		send(nth(2, msg), []any{alSym("reaper-drained"), reaperSelf})
+		return httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, nextActive)
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("stop"))) {
 		reaperKillAll(active, mapKeys(active))
 		httpsReaperAwaitDowns(active, (sysTimeNs() + 2000000000))
@@ -4596,15 +4739,20 @@ func httpsReaperLoop[V any, W any](certDer string, privSeed string, handler func
 
 // Supervised TCP accept loop handing each accepted socket to the HTTPS reaper. Only the raw accept
 // happens here: the TLS handshake runs in the per-connection actor, so an idle or stalled client
-// cannot hold up every other connection for the handshake timeout.
+// cannot hold up every other connection for the handshake timeout. Drains like accept-loop-actor.
 // local
 // !caps: (!io !actors)
 func httpsAcceptLoopActor(lfd int64, reaper AlPid[HttpsReaperMsg], pollMs int64) AlSym {
 	cfd := net.acrTcpAcceptOpt(lfd, pollMs)
 	if (!(cfd == nil)) {
 		send(reaper, alCons(alSym("accept-fd"), alCons(cfd, nil)))
+		return httpsAcceptLoopActor(lfd, reaper, pollMs)
+	} else if alTruthy(listenerClosedP(lfd)) {
+		send(reaper, alCons(alSym("drained"), alCons(self(), nil)))
+		return acceptorPark()
+	} else {
+		return httpsAcceptLoopActor(lfd, reaper, pollMs)
 	}
-	return httpsAcceptLoopActor(lfd, reaper, pollMs)
 }
 
 // Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
@@ -4667,6 +4815,7 @@ func httpsStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlS
 				alSym(":port"): boundPort,
 				alSym(":sup"): supPid,
 				alSym(":reaper"): reaper,
+				alSym(":acceptors"): 1,
 			},
 		)
 	}
