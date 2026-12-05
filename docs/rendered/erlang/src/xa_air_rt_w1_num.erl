@@ -4007,7 +4007,7 @@ xa_air_rt_w1n_routines() ->
         [
             'let',
             [[w, i64, ['val->i64', x]]],
-            ['if', ['!=', ['and', w, 7], 6], [progn, ['call-void', "rt_err_not_num"], [ret, [f, 0.0]]]],
+            ['if', ['!=', ['and', w, 7], 6], [progn, ['call-void', "rt_err_not_num"], [ret, ['bits->f64', 0]]]],
             [
                 'let*',
                 [
@@ -5067,7 +5067,7 @@ xa_air_rt_w1n_routines() ->
                 [x, f64, x_in],
                 [k, i64, k_in],
                 [two64, f64, ['bits->f64', 4895412794951729152]],
-                [two, f64, [f, 2.0]]
+                [two, f64, ['bits->f64', 4611686018427387904]]
             ],
             [while, ['>=', k, 64], ['set!', x, [fdiv, x, two64]], ['set!', k, ['-', k, 64]]],
             [while, ['>=', k, 1], ['set!', x, [fdiv, x, two]], ['set!', k, ['-', k, 1]]],
