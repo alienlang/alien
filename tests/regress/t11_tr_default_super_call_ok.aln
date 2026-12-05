@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T11 traits v2: a default method body may call a supertrait method; the inherited copy resolves it to
+;; the target type's own supertrait impl with no runtime dispatch.
+(trait (Eq a) (eqv ((x a) (y a)) -> bool))
+(trait (Ord a) :super (Eq a)
+  (cmp ((x a) (y a)) -> i64)
+  (def ne ((x a) (y a)) -> bool (not (eqv x y)))
+  (def le ((x a) (y a)) -> bool (or (eqv x y) (< (cmp x y) 0))))
+
+(impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (equal x y)))
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+
+(def main () -> (list bool)
+  (list (ne 1 1) (ne 1 2) (le 1 1) (le 2 1)))

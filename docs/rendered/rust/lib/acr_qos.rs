@@ -5,6 +5,15 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -40,9 +49,9 @@ pub mod acr_qos {
     /// knobs are ignored unless rt-qos is enabled, so stray variables never change a non-QoS build.
     pub fn qos_config_from_environ(env: String, build_flag: bool) -> QosConfig {
         let on_env = (qa::qos_environ_get(env, "ALIEN_ACR_RT_QOS") == "1");
-        let enabled = (if al_truthy(build_flag) { build_flag } else { on_env });
-        let src = (if al_truthy(build_flag) { sym(":flag") } else { (if al_truthy(on_env) { sym(":env") } else { sym(":off") }) });
-        let pin = if al_truthy(enabled) {
+        let enabled = (if al_truthy(&(build_flag)) { build_flag } else { on_env });
+        let src = (if al_truthy(&(build_flag)) { sym(":flag") } else { (if al_truthy(&(on_env)) { sym(":env") } else { sym(":off") }) });
+        let pin = if al_truthy(&(enabled)) {
             (qa::qos_environ_get(env, "ALIEN_ACR_PIN_WORKERS") == "1")
         } else {
             None
@@ -53,8 +62,8 @@ pub mod acr_qos {
             enabled,
             src,
             pin,
-            (if (al_truthy(enabled) && (qkb > 0)) { qkb } else { 0 }),
-            (if (al_truthy(enabled) && (wm > 0)) { wm } else { 0 })
+            (if (al_truthy(&(enabled)) && (qkb > 0)) { qkb } else { 0 }),
+            (if (al_truthy(&(enabled)) && (wm > 0)) { wm } else { 0 })
         )
     }
 
@@ -636,7 +645,7 @@ pub mod acr_qos {
         let share = (qosst_streak(st) >= qosst_burst(st));
         let lower = (if ((wl >= 0) && (wl >= wn)) { sym(":low") } else { (if (wn >= 0) { sym(":normal") } else { None }) });
         if (wh >= 0) {
-            if (al_truthy(share) && (!lower.is_none())) {
+            if (al_truthy(&(share)) && (!lower.is_none())) {
                 cons(lower, sym(":burst"))
             } else {
                 cons(sym(":high"), sym(":strict"))
@@ -644,7 +653,7 @@ pub mod acr_qos {
         } else if ((wn >= 0) && (wl >= 0)) {
             if ((wl >= qosst_aging_ns(st)) && (qosst_streak(st) >= 1)) {
                 cons(sym(":low"), sym(":aged"))
-            } else if al_truthy(share) {
+            } else if al_truthy(&(share)) {
                 cons(sym(":low"), sym(":burst"))
             } else {
                 cons(sym(":normal"), sym(":strict"))
@@ -664,7 +673,7 @@ pub mod acr_qos {
     // local
     // !caps: (!io !actors !try)
     fn qos_dispatch<A, R>(st: QosSt<A, R>, w: Pid<QosWorkerCmd<A, R>>, task: QosTask<A, R>, now: i64) -> QosSt<A, R> {
-        if (!(al_truthy(qos_send(w, acr_qos::QosWorkerCmd::QosRun(task))))) {
+        if (!(al_truthy(&(qos_send(w, acr_qos::QosWorkerCmd::QosRun(task)))))) {
             qos_send_failed(task);
             qos_assign(qos_st_bump(st, "undeliverable"), w, al_map_get_or(qosst_classes(st), w, sym(":any")))
         } else {
@@ -909,10 +918,10 @@ pub mod acr_qos {
     fn qos_busy_id_for_p<A, R>(ws: Vec<Pid<QosWorkerCmd<A, R>>>, busy: HashMap<Pid<QosWorkerCmd<A, R>>, QosTask<A, R>>, id: i64, owner: Pid<QosReply<R>>) -> bool {
         if ws.is_none() {
             None
-        } else if al_truthy({
+        } else if al_truthy(&({
             let tsk = busy.get(head(ws));
             ((qostask_id(tsk) == id) && (qostask_reply_to(tsk) == owner))
-        }) {
+        })) {
             true
         } else {
             qos_busy_id_for_p(tail(ws), busy, id, owner)
@@ -1049,7 +1058,7 @@ pub mod acr_qos {
         if (!head(rm).is_none()) {
             qos_send(from, acr_qos::QosReply::QosCancelAck(ref_, sym(":removed")));
             qos_st_bump(tail(rm), "canceled")
-        } else if al_truthy(qos_busy_id_for_p(map_keys(qosst_busy(st)), qosst_busy(st), id, from)) {
+        } else if al_truthy(&(qos_busy_id_for_p(map_keys(qosst_busy(st)), qosst_busy(st), id, from))) {
             qos_send(from, acr_qos::QosReply::QosCancelAck(ref_, sym(":abandoned")));
             qos_st_set_ids(st, qosst_seq(st), map_put(qosst_abandoned(st), id, true))
         } else {
@@ -1141,7 +1150,7 @@ pub mod acr_qos {
                         let run = __xar_m.run_ns;
                         qos_stop_wait(tail(qos_complete(st, w, id, v, wait, run)), deadline, stoppers)
                     } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("exit")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                        (|dead| (al_truthy(pidp(dead)) && qosst_classes(st).contains_key(dead)))(head(tail(__xar_m)))) {
+                        (|dead| (al_truthy(&(pidp(dead))) && qosst_classes(st).contains_key(dead)))(head(tail(__xar_m)))) {
                         let dead = head(tail(__xar_m));
                         qos_stop_wait(qos_forget_worker(qos_fail_busy(st, dead), dead), deadline, stoppers)
                     } else if matches!(__xar_m, acr_qos::QosCmd::QosSchedStop(..)) {
@@ -1188,7 +1197,7 @@ pub mod acr_qos {
             let wait = __xar_msg.wait_ns;
             let run = __xar_msg.run_ns;
             let c = qos_complete(st, w, id, v, wait, run);
-            qos_sched_loop(me, worker_fn, if al_truthy(head(c)) {
+            qos_sched_loop(me, worker_fn, if al_truthy(&(head(c))) {
                 qos_assign(tail(c), w, al_map_get_or(qosst_classes(st), w, sym(":any")))
             } else {
                 tail(c)
@@ -1227,7 +1236,7 @@ pub mod acr_qos {
             qos_stop_begin(st, ref_, from)
         } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("exit")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
             let dead = head(tail(__xar_msg));
-            if (al_truthy(pidp(dead)) && qosst_classes(st).contains_key(dead)) {
+            if (al_truthy(&(pidp(dead))) && qosst_classes(st).contains_key(dead)) {
                 let cls = qosst_classes(st).get(dead);
                 let st1 = qos_forget_worker(qos_fail_busy(st, dead), dead);
                 qos_sched_loop(me, worker_fn, qos_add_workers(st1, me, worker_fn, cls, 1))
@@ -1256,7 +1265,7 @@ pub mod acr_qos {
             (|| {
                 sup::trap_exit(true);
                 let me: Pid<QosCmd<A, R>> = self_();
-                let pinned = if al_truthy(qosconfig_pin_workers(cfg)) {
+                let pinned = if al_truthy(&(qosconfig_pin_workers(cfg))) {
                     {
                         let __xar_m = qos_pin_workers();
                         if false {
@@ -1400,7 +1409,7 @@ pub mod acr_qos {
     // local
     // !caps: (!io !actors)
     fn qos_ctl_wait<A, R>(sched: Pid<QosCmd<A, R>>, ref_: i64, slice: i64) -> Option<QosReply<R>> {
-        qos_recv_ctl(ref_, slice, if al_truthy(qos_alive_p(sched)) {
+        qos_recv_ctl(ref_, slice, if al_truthy(&(qos_alive_p(sched))) {
             qos_ctl_wait(sched, ref_, qos_next_slice(slice))
         } else {
             qos_ctl_drain(ref_)
@@ -1429,7 +1438,7 @@ pub mod acr_qos {
     // local
     // !caps: (!io !actors)
     fn qos_await_loop<A, R>(sched: Pid<QosCmd<A, R>>, id: i64, slice: i64, deadline: i64) -> (Symbol, Option<QosReply<R>>) {
-        qos_recv_term(sched, id, qos_slice_wait(slice, deadline), (if ((deadline >= 0) && (sys_time_ns() >= deadline)) { cons(sym(":timeout"), None) } else { (if al_truthy(qos_alive_p(sched)) { qos_await_loop(sched, id, qos_next_slice(slice), deadline) } else { qos_await_drain(sched, id) }) }))
+        qos_recv_term(sched, id, qos_slice_wait(slice, deadline), (if ((deadline >= 0) && (sys_time_ns() >= deadline)) { cons(sym(":timeout"), None) } else { (if al_truthy(&(qos_alive_p(sched))) { qos_await_loop(sched, id, qos_next_slice(slice), deadline) } else { qos_await_drain(sched, id) }) }))
     }
 
     /// Wait for sched's reply to one submitted id (any id when id < 0); nil on timeout or once the
@@ -1595,7 +1604,7 @@ pub mod acr_qos {
     // local
     // !caps: (!actors !try)
     fn qos_report(g: Pid<QosGuardMsg>, used: i64, peak: i64, over: bool, tries: i64) -> bool {
-        if al_truthy(qos_send(g, acr_qos::QosGuardMsg::QosUsage(used, peak, over))) {
+        if al_truthy(&(qos_send(g, acr_qos::QosGuardMsg::QosUsage(used, peak, over)))) {
             true
         } else if (tries <= 0) {
             None
@@ -1673,7 +1682,7 @@ pub mod acr_qos {
     /// Map a local exit reason onto the notice reason vocabulary.
     // local
     fn qos_down_reason(why: Symbol, over: bool) -> Symbol {
-        if al_truthy(over) {
+        if al_truthy(&(over)) {
             sym(":heap_quota_exceeded")
         } else if al_eq(why, sym("normal")) {
             sym(":normal")
@@ -1691,7 +1700,7 @@ pub mod acr_qos {
         match __xar_msg {
             None => {
                 qos_send(nt, acr_qos::QosNotifyMsg::QosFinal(
-                    (if al_truthy(over) { sym(":heap_quota_exceeded") } else { why }),
+                    (if al_truthy(&(over)) { sym(":heap_quota_exceeded") } else { why }),
                     used,
                     peak
                 ));
@@ -1700,7 +1709,7 @@ pub mod acr_qos {
             Some(__xar_m) => {
                 match __xar_m {
                     acr_qos::QosGuardMsg::QosUsage(u, p, o) => {
-                        qos_guard_final(w, quota, nt, u, qos_max3(peak, p, u), (if al_truthy(over) { over } else { (if al_truthy(o) { o } else { (u > quota) }) }), why)
+                        qos_guard_final(w, quota, nt, u, qos_max3(peak, p, u), (if al_truthy(&(over)) { over } else { (if al_truthy(&(o)) { o } else { (u > quota) }) }), why)
                     }
                 }
             }
@@ -1716,7 +1725,7 @@ pub mod acr_qos {
         let __xar_msg = recv_timeout(5000); // recv-match
         match __xar_msg {
             None => {
-                if al_truthy(qos_alive_p(w)) {
+                if al_truthy(&(qos_alive_p(w))) {
                     qos_guard_loop(w, quota, nt, used, peak, over)
                 } else {
                     qos_guard_final(w, quota, nt, used, peak, over, sym(":unknown"))
@@ -1727,15 +1736,15 @@ pub mod acr_qos {
                     let u = __xar_m.used;
                     let p = __xar_m.peak;
                     let o = __xar_m.over;
-                    let now_over = (if al_truthy(over) { over } else { (if al_truthy(o) { o } else { (u > quota) }) });
+                    let now_over = (if al_truthy(&(over)) { over } else { (if al_truthy(&(o)) { o } else { (u > quota) }) });
                     let pk = qos_max3(peak, p, u);
-                    if (al_truthy(now_over) && (!al_truthy(over))) {
+                    if (al_truthy(&(now_over)) && (!al_truthy(&(over)))) {
                         sup::exit_actor(w, sym("kill"));
                     }
                     qos_send(nt, acr_qos::QosNotifyMsg::QosShadow(u, pk));
                     qos_guard_loop(w, quota, nt, u, pk, now_over)
                 } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("exit")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                    (|p, why| (al_truthy(pidp(p)) && (p == w)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+                    (|p, why| (al_truthy(&(pidp(p))) && (p == w)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
                     let p = head(tail(__xar_m));
                     let why = head(tail(tail(__xar_m)));
                     qos_guard_final(w, quota, nt, used, peak, over, qos_down_reason((if symbolp(why) { why } else { sym("error") }), None))
@@ -1764,14 +1773,14 @@ pub mod acr_qos {
             qos_send(sup_pid, acr_qos::QosNotice::QosDown(id, why, u, p, quota));
             sym("done")
         } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
-            (|q| (al_truthy(pidp(q)) && (q == w)))(head(tail(__xar_msg)))) {
+            (|q| (al_truthy(&(pidp(q))) && (q == w)))(head(tail(__xar_msg)))) {
             let q = head(tail(__xar_msg));
             qos_notify_loop(id, w, g, quota, sup_pid, used, peak, true)
         } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("exit")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
-            (|q| (al_truthy(pidp(q)) && (q == g)))(head(tail(__xar_msg)))) {
+            (|q| (al_truthy(&(pidp(q))) && (q == g)))(head(tail(__xar_msg)))) {
             let q = head(tail(__xar_msg));
             sup::exit_actor(w, sym("kill"));
-            if al_truthy(w_dead) {
+            if al_truthy(&(w_dead)) {
                 true;
             } else {
                 let __xar_msg_2 = recv_timeout(5000); // recv-match
@@ -1781,7 +1790,7 @@ pub mod acr_qos {
                     }
                     Some(__xar_m) => {
                         if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                            (|q2| (al_truthy(pidp(q2)) && (q2 == w)))(head(tail(__xar_m)))) {
+                            (|q2| (al_truthy(&(pidp(q2))) && (q2 == w)))(head(tail(__xar_m)))) {
                             let q2 = head(tail(__xar_m));
                             true;
                         }
@@ -2062,8 +2071,8 @@ pub mod acr_qos {
     fn qos_cs_enqueue<V>(st: QosChanSt<V>, x: V) -> QosChanSt<V> {
         let d = al_wrap((qoschanst_depth(st) + 1));
         let st1 = qos_cs_items(st, qoschanst_front(st), cons(x, qoschanst_back(st)), d);
-        let engage = ((!al_truthy(qoschanst_bp(st1))) && (d >= qoschanst_high(st1)));
-        qos_cs_flow(st1, al_or(qoschanst_bp(st1), || engage), qos_bump(if al_truthy(engage) {
+        let engage = ((!al_truthy(&(qoschanst_bp(st1)))) && (d >= qoschanst_high(st1)));
+        qos_cs_flow(st1, al_or(qoschanst_bp(st1), || engage), qos_bump(if al_truthy(&(engage)) {
             qos_bump(qoschanst_ctr(st1), "bp_episodes", 1)
         } else {
             qoschanst_ctr(st1)
@@ -2078,7 +2087,7 @@ pub mod acr_qos {
         let w = qoschanst_waiter(st);
         if w.is_none() {
             qos_cs_enqueue(st, x)
-        } else if al_truthy(qos_send(qoswaiter_reply_to(w), acr_qos::QosChanReply::QosRGot(qoswaiter_ref(w), x))) {
+        } else if al_truthy(&(qos_send(qoswaiter_reply_to(w), acr_qos::QosChanReply::QosRGot(qoswaiter_ref(w), x)))) {
             qos_cs_bump(qos_cs_bump(qos_cs_wait(st, None), "sent", 1), "received", 1)
         } else {
             qos_cs_enqueue(qos_cs_wait(st, None), x)
@@ -2092,7 +2101,7 @@ pub mod acr_qos {
         let pf0 = qoschanst_pfront(st);
         let pf = (if pf0.is_none() { reverse(qoschanst_pback(st)) } else { pf0 });
         let pb = (if pf0.is_none() { None } else { qoschanst_pback(st) });
-        if (pf.is_none() || al_truthy(qoschanst_bp(st))) {
+        if (pf.is_none() || al_truthy(&(qoschanst_bp(st)))) {
             st
         } else {
             let p = head(pf);
@@ -2129,9 +2138,9 @@ pub mod acr_qos {
         } else {
             let d = al_wrap((qoschanst_depth(st) - 1));
             let st1 = qos_cs_items(st, tail(front), back, d);
-            let release = (if al_truthy(qoschanst_bp(st1)) { (d <= qoschanst_low(st1)) } else { None });
-            let st2 = qos_cs_flow(st1, (if al_truthy(qoschanst_bp(st1)) { (!al_truthy(release)) } else { None }), qos_bump(qoschanst_ctr(st1), "received", 1));
-            cons(vec![head(front)], (if al_truthy(release) { qos_cs_admit(st2) } else { st2 }))
+            let release = (if al_truthy(&(qoschanst_bp(st1))) { (d <= qoschanst_low(st1)) } else { None });
+            let st2 = qos_cs_flow(st1, (if al_truthy(&(qoschanst_bp(st1))) { (!al_truthy(&(release))) } else { None }), qos_bump(qoschanst_ctr(st1), "received", 1));
+            cons(vec![head(front)], (if al_truthy(&(release)) { qos_cs_admit(st2) } else { st2 }))
         }
     }
 
@@ -2195,7 +2204,7 @@ pub mod acr_qos {
     /// Telemetry snapshot of a broker.
     // local
     fn qos_cs_snapshot<V>(st: QosChanSt<V>) -> QosChanStats {
-        map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(qoschanst_ctr(st), "depth", qoschanst_depth(st)), "high", qoschanst_high(st)), "low", qoschanst_low(st)), "backpressure", (if al_truthy(qoschanst_bp(st)) { 1 } else { 0 })), "blocked", qoschanst_npark(st)), "waiting", (if qoschanst_waiter(st).is_none() { 0 } else { 1 })), "dead", (if al_truthy(qoschanst_dead(st)) { 1 } else { 0 })), "closed", (if al_truthy(qoschanst_closed(st)) { 1 } else { 0 }))
+        map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(qoschanst_ctr(st), "depth", qoschanst_depth(st)), "high", qoschanst_high(st)), "low", qoschanst_low(st)), "backpressure", (if al_truthy(&(qoschanst_bp(st))) { 1 } else { 0 })), "blocked", qoschanst_npark(st)), "waiting", (if qoschanst_waiter(st).is_none() { 0 } else { 1 })), "dead", (if al_truthy(&(qoschanst_dead(st))) { 1 } else { 0 })), "closed", (if al_truthy(&(qoschanst_closed(st))) { 1 } else { 0 }))
     }
 
     /// Answer one put request according to the channel state; a blocking put that must wait is parked
@@ -2203,17 +2212,17 @@ pub mod acr_qos {
     // local
     // !caps: (!actors !try)
     fn qos_cs_put<V>(st: QosChanSt<V>, ref_: i64, x: V, block: bool, from: Pid<QosChanReply<V>>) -> QosChanSt<V> {
-        if al_truthy(qoschanst_closed(st)) {
+        if al_truthy(&(qoschanst_closed(st))) {
             qos_send(from, acr_qos::QosChanReply::QosRSent(ref_, acr_qos::QosSendResult::QosClosed));
             st
-        } else if al_truthy(qoschanst_dead(st)) {
+        } else if al_truthy(&(qoschanst_dead(st))) {
             qos_send(from, acr_qos::QosChanReply::QosRSent(ref_, acr_qos::QosSendResult::QosDeadConsumer));
             st
-        } else if (!al_truthy(qoschanst_bp(st))) {
+        } else if (!al_truthy(&(qoschanst_bp(st)))) {
             let st1 = qos_cs_offer(st, x);
             qos_send(from, acr_qos::QosChanReply::QosRSent(ref_, acr_qos::QosSendResult::QosAccepted(qoschanst_depth(st1))));
             st1
-        } else if al_truthy(block) {
+        } else if al_truthy(&(block)) {
             qos_send(qoschanst_watcher(st), acr_qos::QosWatchCmd::QosWatch(from));
             qos_cs_park(st, qoschanst_pfront(st), cons(make_qosparked(ref_, x, from), qoschanst_pback(st)), al_wrap((qoschanst_npark(st) + 1)))
         } else {
@@ -2229,29 +2238,29 @@ pub mod acr_qos {
     // !caps: (!actors !try)
     fn qos_cs_take<V>(st0: QosChanSt<V>, ref_: i64, block: bool, from: Pid<QosChanReply<V>>) -> QosChanSt<V> {
         let c = qoschanst_consumer(st0);
-        if al_truthy(qoschanst_dead(st0)) {
+        if al_truthy(&(qoschanst_dead(st0))) {
             qos_send(from, acr_qos::QosChanReply::QosRItem(ref_, acr_qos::QosRecvResult::QosRecvClosed));
             st0
         } else if ((!c.is_none()) && (!(c == from))) {
             qos_send(from, acr_qos::QosChanReply::QosRItem(ref_, acr_qos::QosRecvResult::QosRecvDenied));
             qos_cs_bump(st0, "denied", 1)
         } else {
-            let st = qos_cs_norm(if (c.is_none() && (!al_truthy(qoschanst_closed(st0)))) {
+            let st = qos_cs_norm(if (c.is_none() && (!al_truthy(&(qoschanst_closed(st0))))) {
                 qos_cs_bind(st0, from)
             } else {
                 st0
             });
             let front = qoschanst_front(st);
             if (!front.is_none()) {
-                if al_truthy(qos_send(from, acr_qos::QosChanReply::QosRGot(ref_, head(front)))) {
+                if al_truthy(&(qos_send(from, acr_qos::QosChanReply::QosRGot(ref_, head(front))))) {
                     tail(qos_cs_pop(st))
                 } else {
                     st
                 }
-            } else if al_truthy(qoschanst_closed(st)) {
+            } else if al_truthy(&(qoschanst_closed(st))) {
                 qos_send(from, acr_qos::QosChanReply::QosRItem(ref_, acr_qos::QosRecvResult::QosRecvClosed));
                 st
-            } else if al_truthy(block) {
+            } else if al_truthy(&(block)) {
                 qos_cs_wait(st, make_qoswaiter(ref_, from))
             } else {
                 qos_send(from, acr_qos::QosChanReply::QosRItem(ref_, acr_qos::QosRecvResult::QosEmpty));
@@ -2266,7 +2275,7 @@ pub mod acr_qos {
     // !caps: (!actors !try)
     fn qos_cs_down<V>(st: QosChanSt<V>, who: Pid<QosChanReply<V>>) -> QosChanSt<V> {
         let c = qoschanst_consumer(st);
-        if ((!c.is_none()) && (c == who) && (!al_truthy(qoschanst_dead(st)))) {
+        if ((!c.is_none()) && (c == who) && (!al_truthy(&(qoschanst_dead(st))))) {
             let n = qos_wake_parked(qos_cs_parked(st), acr_qos::QosSendResult::QosDeadConsumer, qoschanst_watcher(st), 0);
             let ctr = qos_bump(qos_bump(qoschanst_ctr(st), "dead_wakes", n), "dropped", qoschanst_depth(st));
             let st1 = qos_cs_wait(qos_cs_park(qos_cs_items(st, None, None, 0), None, None, 0), None);
@@ -2296,7 +2305,7 @@ pub mod acr_qos {
     // local
     // !caps: (!actors !try)
     fn qos_chan_next<V>(st: QosChanSt<V>) -> Symbol {
-        if (al_truthy(qoschanst_closed(st)) && (qoschanst_depth(st) == 0)) {
+        if (al_truthy(&(qoschanst_closed(st))) && (qoschanst_depth(st) == 0)) {
             sym("closed")
         } else {
             qos_chan_loop(st)
@@ -2315,7 +2324,7 @@ pub mod acr_qos {
             acr_qos::QosChanCmd::QosPutCancel(ref_, from) => {
                 let hit = qos_unpark(qos_cs_parked(st), ref_, from, None);
                 qos_send(from, acr_qos::QosChanReply::QosRCancelAck(ref_, head(hit)));
-                if al_truthy(head(hit)) {
+                if al_truthy(&(head(hit))) {
                     qos_send(qoschanst_watcher(st), acr_qos::QosWatchCmd::QosUnwatch(from));
                     qos_chan_next(qos_cs_bump(qos_cs_park(st, tail(hit), None, al_wrap((qoschanst_npark(st) - 1))), "timeouts", 1))
                 } else {
@@ -2329,11 +2338,11 @@ pub mod acr_qos {
                 let w = qoschanst_waiter(st);
                 let hit = ((!w.is_none()) && ((qoswaiter_ref(w) == ref_) && (qoswaiter_reply_to(w) == from)));
                 qos_send(from, acr_qos::QosChanReply::QosRCancelAck(ref_, hit));
-                qos_chan_next((if al_truthy(hit) { qos_cs_bump(qos_cs_wait(st, None), "timeouts", 1) } else { st }))
+                qos_chan_next((if al_truthy(&(hit)) { qos_cs_bump(qos_cs_wait(st, None), "timeouts", 1) } else { st }))
             }
             acr_qos::QosChanCmd::QosBind(ref_, c) => {
                 let cur = qoschanst_consumer(st);
-                if (al_truthy(qoschanst_dead(st)) || al_truthy(qoschanst_closed(st))) {
+                if (al_truthy(&(qoschanst_dead(st))) || al_truthy(&(qoschanst_closed(st)))) {
                     qos_send(c, acr_qos::QosChanReply::QosRBind(ref_, None));
                     qos_chan_next(st)
                 } else if cur.is_none() {
@@ -2403,7 +2412,7 @@ pub mod acr_qos {
                 qos_watch_loop(broker, map_put(cnt, p, al_wrap((c - 1))))
             }
         } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("exit")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
-            (|q| al_truthy(pidp(q)))(head(tail(__xar_msg)))) {
+            (|q| al_truthy(&(pidp(q))))(head(tail(__xar_msg)))) {
             let q = head(tail(__xar_msg));
             if (q == broker) {
                 qos_unlink_all(map_keys(cnt));
@@ -2517,7 +2526,7 @@ pub mod acr_qos {
     // local
     // !caps: (!io !actors)
     fn qos_cw_wait<V>(ch: Pid<QosChanCmd<V>>, ref_: i64, slice: i64, deadline: i64) -> (Symbol, Option<QosChanReply<V>>) {
-        qos_recv_chan(ref_, qos_slice_wait(slice, deadline), (if ((deadline >= 0) && (sys_time_ns() >= deadline)) { (if al_truthy(qos_alive_p(ch)) { cons(sym(":timeout"), None) } else { qos_cw_drain(ref_) }) } else { (if al_truthy(qos_alive_p(ch)) { qos_cw_wait(ch, ref_, qos_next_slice(slice), deadline) } else { qos_cw_drain(ref_) }) }))
+        qos_recv_chan(ref_, qos_slice_wait(slice, deadline), (if ((deadline >= 0) && (sys_time_ns() >= deadline)) { (if al_truthy(&(qos_alive_p(ch))) { cons(sym(":timeout"), None) } else { qos_cw_drain(ref_) }) } else { (if al_truthy(&(qos_alive_p(ch))) { qos_cw_wait(ch, ref_, qos_next_slice(slice), deadline) } else { qos_cw_drain(ref_) }) }))
     }
 
     /// Absolute deadline timeout-ms from now (clamped against i64 overflow), or -1 to wait without one.
@@ -2586,14 +2595,14 @@ pub mod acr_qos {
         } else {
             match rep {
                 acr_qos::QosChanReply::QosRSent(_, x) => {
-                    if al_truthy(acked) {
+                    if al_truthy(&(acked)) {
                         x
                     } else {
                         qos_send_settle(ch, ref_, x, None)
                     }
                 }
                 acr_qos::QosChanReply::QosRCancelAck(_, canceled) => {
-                    if al_truthy(canceled) {
+                    if al_truthy(&(canceled)) {
                         acr_qos::QosSendResult::QosTimedOut
                     } else if (!got.is_none()) {
                         got
@@ -2624,21 +2633,21 @@ pub mod acr_qos {
         } else {
             match rep {
                 acr_qos::QosChanReply::QosRGot(_, x) => {
-                    if al_truthy(acked) {
+                    if al_truthy(&(acked)) {
                         acr_qos::QosRecvResult::QosGot(x)
                     } else {
                         qos_recv_settle(ch, ref_, acr_qos::QosRecvResult::QosGot(x), None)
                     }
                 }
                 acr_qos::QosChanReply::QosRItem(_, x) => {
-                    if al_truthy(acked) {
+                    if al_truthy(&(acked)) {
                         x
                     } else {
                         qos_recv_settle(ch, ref_, x, None)
                     }
                 }
                 acr_qos::QosChanReply::QosRCancelAck(_, canceled) => {
-                    if al_truthy(canceled) {
+                    if al_truthy(&(canceled)) {
                         acr_qos::QosRecvResult::QosRecvTimedOut
                     } else if (!got.is_none()) {
                         got

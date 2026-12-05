@@ -3202,14 +3202,18 @@
                  ((<= n -64) (sql-int (if (< x 0) -1 0)))
                  (t (SqlInt (shr64 xi (- 0 n)))))))))))
 
-  ;; x shifted left by n bits, wrapping in 64 bits.
+  ;; x shifted left by n bits, wrapping in 64 bits. The 2^63 / 2^64 wrap boundaries are spelled through the
+  ;; signed 64-bit limits so every intermediate stays `i64`: a bare 2^63 or 2^64 literal is typed `int` under
+  ;; Wave-T11 and would widen `w` out of the `i64` the Int64 field declares.
   (def- shl64 ((x Int64) (n i64)) -> Int64
     (if (fx<= n 0)
       x
       (let* ((v (* (int64-v x) 2))
              (w (cond
-                  ((>= v 9223372036854775808) (- v 18446744073709551616))
-                  ((< v -9223372036854775808) (+ v 18446744073709551616))
+                  ((> v 9223372036854775807)
+                   (- (- (- v 9223372036854775807) 9223372036854775807) 2))
+                  ((< v -9223372036854775808)
+                   (+ (+ (+ v 9223372036854775807) 9223372036854775807) 2))
                   (t v))))
         (shl64 (make-int64 w) (fx- n 1)))))
 

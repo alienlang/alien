@@ -5,6 +5,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -245,14 +253,14 @@ pub mod acr_redis {
         } else {
             match v {
                 acr_redis::RespVal::RespSimple(s) => {
-                    if al_truthy(line_safe_p(s)) {
+                    if al_truthy(&(line_safe_p(s))) {
                         ok(cons("\r\n", cons(s, cons("+", acc))))
                     } else {
                         err("protocol: CR/LF in RESP simple string")
                     }
                 }
                 acr_redis::RespVal::RespError(s) => {
-                    if al_truthy(line_safe_p(s)) {
+                    if al_truthy(&(line_safe_p(s))) {
                         ok(cons("\r\n", cons(s, cons("-", acc))))
                     } else {
                         err("protocol: CR/LF in RESP simple error")
@@ -268,7 +276,7 @@ pub mod acr_redis {
                     ok(cons("_\r\n", acc))
                 }
                 acr_redis::RespVal::RespBool(b) => {
-                    ok(cons((if al_truthy(b) { "#t\r\n" } else { "#f\r\n" }), acc))
+                    ok(cons((if al_truthy(&(b)) { "#t\r\n" } else { "#f\r\n" }), acc))
                 }
                 acr_redis::RespVal::RespDouble(d) => {
                     let s = f64_to_str(d);
@@ -282,7 +290,7 @@ pub mod acr_redis {
                     }
                 }
                 acr_redis::RespVal::RespBigNum(s) => {
-                    if (al_truthy(line_safe_p(s)) && al_truthy(valid_bignum_p(s))) {
+                    if (al_truthy(&(line_safe_p(s))) && al_truthy(&(valid_bignum_p(s)))) {
                         ok(cons("\r\n", cons(s, cons("(", acc))))
                     } else {
                         err("protocol: invalid RESP3 bignum")
@@ -328,14 +336,14 @@ pub mod acr_redis {
     pub fn resp_encode(v: RespVal) -> Result<String, String> {
         match v {
             acr_redis::RespVal::RespSimple(s) => {
-                if al_truthy(line_safe_p(s)) {
+                if al_truthy(&(line_safe_p(s))) {
                     ok(concat("+", s, "\r\n"))
                 } else {
                     err("protocol: CR/LF in RESP simple string")
                 }
             }
             acr_redis::RespVal::RespError(s) => {
-                if al_truthy(line_safe_p(s)) {
+                if al_truthy(&(line_safe_p(s))) {
                     ok(concat("-", s, "\r\n"))
                 } else {
                     err("protocol: CR/LF in RESP simple error")
@@ -356,7 +364,7 @@ pub mod acr_redis {
                 ok("_\r\n")
             }
             acr_redis::RespVal::RespBool(b) => {
-                ok((if al_truthy(b) { "#t\r\n" } else { "#f\r\n" }))
+                ok((if al_truthy(&(b)) { "#t\r\n" } else { "#f\r\n" }))
             }
             _ => {
                 let __xar_m = encode_depth_acc(v, 0, None);
@@ -449,14 +457,14 @@ pub mod acr_redis {
     // local
     fn parse_strict_int_loop(s: String, pos: i64, end: i64, neg: bool, acc: i64) -> Result<i64, String> {
         if (pos == end) {
-            ok((if al_truthy(neg) { acc } else { al_wrap((0 - acc)) }))
+            ok((if al_truthy(&(neg)) { acc } else { al_wrap((0 - acc)) }))
         } else {
             let c = al_at(s, pos);
             if ((c < 48) || (c > 57)) {
                 err("protocol: invalid integer digit in RESP frame")
             } else {
                 let d = al_wrap((c - 48));
-                let max_last = (if al_truthy(neg) { 6 } else { 5 });
+                let max_last = (if al_truthy(&(neg)) { 6 } else { 5 });
                 if ((acc < -115292150460684697) || ((acc == -115292150460684697) && (d > max_last))) {
                     err("limit: RESP integer overflows 61-bit i64")
                 } else {
@@ -495,7 +503,7 @@ pub mod acr_redis {
     fn parse_resp_len_range(s: String, start: i64, end: i64, allow_neg1: bool) -> Result<i64, String> {
         if (start >= end) {
             err("protocol: empty length in RESP frame")
-        } else if (al_truthy(allow_neg1) &&
+        } else if (al_truthy(&(allow_neg1)) &&
             (al_wrap((end - start)) == 2) &&
             (al_at(s, start) == 45) &&
             (al_at(s, al_wrap((start + 1))) == 49)) {
@@ -591,7 +599,7 @@ pub mod acr_redis {
             ok(f64("-inf"))
         } else if (s == "nan") {
             ok(f64("nan"))
-        } else if al_truthy(valid_double_p(s)) {
+        } else if al_truthy(&(valid_double_p(s))) {
             ok(f64(s))
         } else {
             err("protocol: invalid RESP3 double literal")
@@ -831,7 +839,7 @@ pub mod acr_redis {
                         let_ok((d(parse_resp_double((&buf[lstart..cr] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))(), ok(cons(acr_redis::RespVal::RespDouble(d), next)))
                     } else if (prefix == 40) {
                         let line = (&buf[lstart..cr] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                        if al_truthy(valid_bignum_p(line)) {
+                        if al_truthy(&(valid_bignum_p(line))) {
                             ok(cons(acr_redis::RespVal::RespBigNum(line), next))
                         } else {
                             err("protocol: invalid RESP3 bignum")
@@ -982,14 +990,15 @@ pub mod acr_redis {
     // local
     // !caps: !io
     fn resp_attempt(fd: i64, chunks: Vec<String>, total: i64, last: i64, need: i64, exact: bool, deadline: i64, drained: bool) -> Result<(RespVal, (String, i64)), String> {
-        if (((total >= need) && (al_truthy(exact) || al_truthy(drained) || (total >= al_wrap((2 * last))))) ||
+        if (((total >= need) &&
+                (al_truthy(&(exact)) || al_truthy(&(drained)) || (total >= al_wrap((2 * last))))) ||
             (total >= 16842768)) {
             let joined = join_chunks(chunks);
             let __xar_m = resp_decode_at(joined, 0);
             if false {
                 ok(cons(head(p), cons(joined, tail(p))))
             } else if false {
-                if al_truthy(err_incomplete_p(e)) {
+                if al_truthy(&(err_incomplete_p(e))) {
                     if (total >= 16842768) {
                         err("limit: RESP frame buffer exceeded 16 MiB")
                     } else {
@@ -1012,17 +1021,17 @@ pub mod acr_redis {
     // local
     // !caps: !io
     fn resp_fill(fd: i64, chunks: Vec<String>, total: i64, last: i64, need: i64, exact: bool, deadline: i64, blocking: bool) -> Result<(RespVal, (String, i64)), String> {
-        let tmo = (if al_truthy(blocking) { remaining_ms(deadline) } else { 0 });
+        let tmo = (if al_truthy(&(blocking)) { remaining_ms(deadline) } else { 0 });
         let rem_cap = al_wrap((16842768 - total));
-        let rem_exact = (if (al_truthy(exact) && (need > total)) { al_wrap((need - total)) } else { rem_cap });
+        let rem_exact = (if (al_truthy(&(exact)) && (need > total)) { al_wrap((need - total)) } else { rem_cap });
         let want0 = (if (rem_exact < rem_cap) { rem_exact } else { rem_cap });
         let want = (if (want0 > 65536) { 65536 } else { (if (want0 < 1) { 1 } else { want0 }) });
-        if (al_truthy(blocking) && (tmo <= 0)) {
+        if (al_truthy(&(blocking)) && (tmo <= 0)) {
             err("io: Redis request deadline exceeded")
         } else {
             let chunk = net::acr_tcp_read_opt(fd, want, tmo);
             if chunk.is_none() {
-                if al_truthy(blocking) {
+                if al_truthy(&(blocking)) {
                     err("io: TCP read timeout or error")
                 } else {
                     resp_attempt(fd, chunks, total, last, need, exact, deadline, true)
@@ -1033,7 +1042,7 @@ pub mod acr_redis {
                 if false {
                     ok(cons(head(p), cons(joined, tail(p))))
                 } else if false {
-                    if al_truthy(err_incomplete_p(e)) {
+                    if al_truthy(&(err_incomplete_p(e))) {
                         err("io: unexpected EOF from Redis server")
                     } else {
                         err(e)
@@ -1059,7 +1068,7 @@ pub mod acr_redis {
         if false {
             ok(cons(head(p), cons(buf, tail(p))))
         } else if false {
-            if al_truthy(err_incomplete_p(e)) {
+            if al_truthy(&(err_incomplete_p(e))) {
                 let rest = if (pos == 0) {
                     buf
                 } else {
@@ -1176,7 +1185,7 @@ pub mod acr_redis {
         match __xar_msg {
             acr_redis::RedisConnMsg::RConnCmd(reply, ref_, args) => {
                 let verr = validate_cmd_args(args);
-                if al_truthy(closed) {
+                if al_truthy(&(closed)) {
                     send(reply, acr_redis::RedisConnReply::RConnValReply(ref_, err("io: connection closed")));
                     redis_conn_loop(fd, buf, timeout_ms, true)
                 } else if (!verr.is_none()) {
@@ -1185,7 +1194,7 @@ pub mod acr_redis {
                 } else {
                     let wire = resp_encode_cmd(args);
                     let deadline = deadline_after(timeout_ms);
-                    if (!(al_truthy(tcp_write_all(fd, wire, deadline)))) {
+                    if (!(al_truthy(&(tcp_write_all(fd, wire, deadline))))) {
                         net::acr_tcp_close(fd);
                         send(reply, acr_redis::RedisConnReply::RConnValReply(ref_, err("io: TCP write failed")));
                         redis_conn_loop(fd, "", timeout_ms, true)
@@ -1206,7 +1215,7 @@ pub mod acr_redis {
             }
             acr_redis::RedisConnMsg::RConnPipeline(reply, ref_, cmds) => {
                 let verr = (if cmds.is_none() { None } else { validate_pipeline_cmds(cmds) });
-                if al_truthy(closed) {
+                if al_truthy(&(closed)) {
                     send(reply, acr_redis::RedisConnReply::RConnPipeReply(ref_, err("io: connection closed")));
                     redis_conn_loop(fd, buf, timeout_ms, true)
                 } else if cmds.is_none() {
@@ -1218,7 +1227,7 @@ pub mod acr_redis {
                 } else {
                     let wire = encode_pipeline(cmds, None);
                     let deadline = deadline_after(timeout_ms);
-                    if (!(al_truthy(tcp_write_all(fd, wire, deadline)))) {
+                    if (!(al_truthy(&(tcp_write_all(fd, wire, deadline))))) {
                         net::acr_tcp_close(fd);
                         send(reply, acr_redis::RedisConnReply::RConnPipeReply(ref_, err("io: TCP pipeline write failed")));
                         redis_conn_loop(fd, "", timeout_ms, true)
@@ -1238,14 +1247,14 @@ pub mod acr_redis {
                 }
             }
             acr_redis::RedisConnMsg::RConnClose(reply, ref_) => {
-                if (!al_truthy(closed)) {
+                if (!al_truthy(&(closed))) {
                     net::acr_tcp_close(fd);
                 }
                 send(reply, acr_redis::RedisConnReply::RConnCloseReply(ref_, true));
                 sym("closed")
             }
             acr_redis::RedisConnMsg::RConnShutdown => {
-                if (!al_truthy(closed)) {
+                if (!al_truthy(&(closed))) {
                     net::acr_tcp_close(fd);
                 }
                 sym("closed")
@@ -1306,7 +1315,7 @@ pub mod acr_redis {
                 }
             }
         };
-        if al_truthy(got) {
+        if al_truthy(&(got)) {
             drain_conn_replies()
         } else {
             true
@@ -1529,7 +1538,7 @@ pub mod acr_redis {
     fn find_lease_conn(ls: Vec<PoolLease>, conn: RedisConn) -> Option<PoolLease> {
         if ls.is_none() {
             None
-        } else if al_truthy(same_conn_p(poollease_conn(head(ls)), conn)) {
+        } else if al_truthy(&(same_conn_p(poollease_conn(head(ls)), conn))) {
             head(ls)
         } else {
             find_lease_conn(tail(ls), conn)
@@ -1541,7 +1550,7 @@ pub mod acr_redis {
     fn remove_lease_conn(ls: Vec<PoolLease>, conn: RedisConn, acc: Vec<PoolLease>) -> Vec<PoolLease> {
         if ls.is_none() {
             reverse(acc)
-        } else if al_truthy(same_conn_p(poollease_conn(head(ls)), conn)) {
+        } else if al_truthy(&(same_conn_p(poollease_conn(head(ls)), conn))) {
             remove_lease_conn(tail(ls), conn, acc)
         } else {
             remove_lease_conn(tail(ls), conn, cons(head(ls), acc))
@@ -1639,7 +1648,7 @@ pub mod acr_redis {
     // local
     // !caps: !actors
     fn pool_release(st: PoolSt, conn: RedisConn) -> PoolSt {
-        if al_truthy(poolst_stopping(st)) {
+        if al_truthy(&(poolst_stopping(st))) {
             shutdown_conn(conn);
             poolst_with_open(st, al_wrap((poolst_open(st) - 1)))
         } else if (!poolst_waiters(st).is_none()) {
@@ -1655,7 +1664,7 @@ pub mod acr_redis {
     // local
     // !caps: (!io !actors)
     fn pool_ensure_connects(cfg: PoolCfg, st: PoolSt, pself: Pid<RedisPoolMsg>) -> PoolSt {
-        if ((!al_truthy(poolst_stopping(st))) &&
+        if ((!al_truthy(&(poolst_stopping(st)))) &&
             (poolst_pending(st) < poolst_waiters(st).len()) &&
             (poolst_open(st) < poolcfg_size(cfg))) {
             let host = poolcfg_host(cfg);
@@ -1680,7 +1689,7 @@ pub mod acr_redis {
     // local
     // !caps: !actors
     fn pool_monitor(st: PoolSt, p: Pid<RedisPoolReply>) -> PoolSt {
-        if al_truthy(pid_member_p(poolst_mons(st), p)) {
+        if al_truthy(&(pid_member_p(poolst_mons(st), p))) {
             st
         } else {
             monitor(p);
@@ -1705,7 +1714,7 @@ pub mod acr_redis {
     // local
     // !caps: (!io !actors)
     fn pool_on_checkout(cfg: PoolCfg, st: PoolSt, pself: Pid<RedisPoolMsg>, reply: Pid<RedisPoolReply>, ref_: i64) -> PoolSt {
-        if al_truthy(poolst_stopping(st)) {
+        if al_truthy(&(poolst_stopping(st))) {
             send(reply, acr_redis::RedisPoolReply::RPoolConnReply(ref_, err("pool: stopped")));
             st
         } else {
@@ -1761,7 +1770,7 @@ pub mod acr_redis {
     // local
     // !caps: !actors
     fn pool_on_cancel(st: PoolSt, reply: Pid<RedisPoolReply>, ref_: i64) -> PoolSt {
-        let st1 = if al_truthy(waiter_member_p(poolst_waiters(st), reply, ref_)) {
+        let st1 = if al_truthy(&(waiter_member_p(poolst_waiters(st), reply, ref_))) {
             poolst_with_waiters(st, waiter_remove(poolst_waiters(st), reply, ref_, None))
         } else {
             {
@@ -1846,7 +1855,7 @@ pub mod acr_redis {
     // !caps: (!io !actors)
     fn redis_pool_loop(cfg: PoolCfg, st: PoolSt) -> Symbol {
         let st2 = pool_step(cfg, st, self_());
-        if (al_truthy(poolst_stopping(st2)) && (poolst_open(st2) <= 0)) {
+        if (al_truthy(&(poolst_stopping(st2))) && (poolst_open(st2) <= 0)) {
             sym("stopped")
         } else {
             redis_pool_loop(cfg, st2)
@@ -1907,7 +1916,7 @@ pub mod acr_redis {
                 }
             }
         };
-        if al_truthy(got) {
+        if al_truthy(&(got)) {
             drain_pool_replies()
         } else {
             true

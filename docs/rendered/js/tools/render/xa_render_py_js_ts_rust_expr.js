@@ -173,14 +173,18 @@ function xarLitFalse(lang) {
 
 /**
  * Integer literal: exact in every target.  In JS/TS every Alien integer is a BigInt (`123n`) so arithmetic
- * never silently loses precision; beyond i64 (Rust) it is rendered as a bigint(...) call.
+ * never silently loses precision; in Rust a literal beyond i64 is an `i128` literal and one beyond i128 is a
+ * `compile_error!`, so a too-wide literal never compiles to a wrong value.
  */
 function xarRenderIntLit(q, lang) {
   if (al_truthy(xarStrEq2(lang, "js", "ts"))) {
     return (al_str(q) + "n");
   } else if (al_equal(lang, "rust")) {
-    if (((q > 9223372036854775807n) || (q < -9223372036854775808n))) {
-      return ("bigint(\"" + al_str(q) + "\")");
+    if (((q > 170141183460469231731687303715884105727n) ||
+      (q < -170141183460469231731687303715884105728n))) {
+      return ("compile_error!(\"Alien integer literal " + al_str(q) + " exceeds the Rust view's i128 range\")");
+    } else if (((q > 9223372036854775807n) || (q < -9223372036854775808n))) {
+      return (al_str(q) + "i128");
     } else {
       return al_str(q);
     }
@@ -216,10 +220,14 @@ function xarStaticBoolP(expr, env) {
 
 /**
  * Wrap a rendered expression in `al_truthy(...)` to enforce Alien truthiness (only `nil` is false;
- * `0`, `""`, `[]` are truthy).
+ * `0`, `""`, `[]` are truthy). Rust takes it by reference so the operand stays usable afterwards.
  */
 function xarTruthyCall(s, lang) {
-  return ("al_truthy(" + s + ")");
+  if (al_equal(lang, "rust")) {
+    return ("al_truthy(&(" + s + "))");
+  } else {
+    return ("al_truthy(" + s + ")");
+  }
 }
 
 /** Negate a rendered boolean condition using Python `not` or JS/TS/Rust `!`. */
@@ -673,8 +681,8 @@ function xarPreludeJs(used, ts) {
 }
 
 /**
- * Emit Rust semantics comments and `al_div`/`al_mod`/`al_wrap` helpers for any `al_*` calls present
- * in the view.
+ * Emit Rust semantics comments, the `AlienTruthy` truthiness rule behind `al_truthy`/`al_or`, and the
+ * `al_div`/`al_mod`/`al_wrap` helpers for any `al_*` calls present in the view.
  */
 function xarPreludeRust(used) {
   return ((
@@ -688,6 +696,14 @@ function xarPreludeRust(used) {
       used.has("al_vec_get_or") ||
       used.has("al_list_head_or"))
       ? ("// al_truthy(v): false only for nil (0, \"\", empty vec are true); al_or(a, f): first non-nil\n" + "// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end\n" + "// al_vec_ref(v, i): negative i counts from the end, out of range is an error\n" + "// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default\n")
+      : ""
+  ) + (
+    used.has("al_truthy")
+      ? ("pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n" + "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n" + "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n" + "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n" + "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n" + "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n" + "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n" + "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n")
+      : ""
+  ) + (
+    used.has("al_or")
+      ? "fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand\n"
       : ""
   ) + (
     used.has("al_div")

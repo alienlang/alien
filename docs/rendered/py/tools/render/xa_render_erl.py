@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 184 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 187 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -718,9 +718,12 @@ def xar_erl_num_lit(x):
 
 # Render a compacted single-line `% Alien: (...)` source annotation comment for `--annotate` mode.
 def xar_erl_annotate_line(form):
-    raw = format_sexp(form)
-    cmp = xar_compact_str_loop(raw, 0, al_len(raw), 0, None, None)
-    return ("% Alien: " + cmp + "\n")
+    if al_truthy(xar_t11_synth_def_p(form)):
+        return ""
+    else:
+        raw = format_sexp(xar_t11_src_view(form))
+        cmp = xar_compact_str_loop(raw, 0, al_len(raw), 0, None, None)
+        return ("% Alien: " + cmp + "\n")
 
 # Verify whether a file contains exactly one top-level `(module ...)` form and no sibling top-level forms.
 def xar_erl_detect_single_mod_loop(forms, found):
@@ -887,6 +890,8 @@ def xar_erl_render_type(ty0, env, stbl, tpset):
             return xar_erl_tvar_name(nm)
         elif (al_equal(nm, "i64") or al_equal(nm, "int") or al_equal(nm, "fixnum")):
             return "integer()"
+        elif al_truthy(xar_str_eq2(nm, "num", "number")):
+            return "number()"
         elif al_truthy(xar_str_eq2(nm, "f64", "float")):
             return "float()"
         elif al_truthy(xar_str_eq2(nm, "bool", "boolean")):
@@ -3147,52 +3152,55 @@ def xar_erl_prim_type_p(nm):
             (
                 al_equal(nm, "fixnum") or
                 (
-                    al_equal(nm, "f64") or
+                    al_equal(nm, "num") or
                     (
-                        al_equal(nm, "float") or
+                        al_equal(nm, "f64") or
                         (
-                            al_equal(nm, "bool") or
+                            al_equal(nm, "float") or
                             (
-                                al_equal(nm, "boolean") or
+                                al_equal(nm, "bool") or
                                 (
-                                    al_equal(nm, "str") or
+                                    al_equal(nm, "boolean") or
                                     (
-                                        al_equal(nm, "string") or
+                                        al_equal(nm, "str") or
                                         (
-                                            al_equal(nm, "slice") or
+                                            al_equal(nm, "string") or
                                             (
-                                                al_equal(nm, "sym") or
+                                                al_equal(nm, "slice") or
                                                 (
-                                                    al_equal(nm, "symbol") or
+                                                    al_equal(nm, "sym") or
                                                     (
-                                                        al_equal(nm, "pid") or
+                                                        al_equal(nm, "symbol") or
                                                         (
-                                                            al_equal(nm, "any") or
+                                                            al_equal(nm, "pid") or
                                                             (
-                                                                al_equal(nm, "val") or
+                                                                al_equal(nm, "any") or
                                                                 (
-                                                                    al_equal(nm, "t") or
+                                                                    al_equal(nm, "val") or
                                                                     (
-                                                                        al_equal(nm, "f64-vec") or
+                                                                        al_equal(nm, "t") or
                                                                         (
-                                                                            al_equal(nm, "f32-vec") or
+                                                                            al_equal(nm, "f64-vec") or
                                                                             (
-                                                                                al_equal(nm, "i64-vec") or
+                                                                                al_equal(nm, "f32-vec") or
                                                                                 (
-                                                                                    al_equal(nm, "i32-vec") or
+                                                                                    al_equal(nm, "i64-vec") or
                                                                                     (
-                                                                                        al_equal(nm, "u8-vec") or
+                                                                                        al_equal(nm, "i32-vec") or
                                                                                         (
-                                                                                            al_equal(nm, "list") or
+                                                                                            al_equal(nm, "u8-vec") or
                                                                                             (
-                                                                                                al_equal(nm, "vec") or
+                                                                                                al_equal(nm, "list") or
                                                                                                 (
-                                                                                                    al_equal(nm, "vector") or
+                                                                                                    al_equal(nm, "vec") or
                                                                                                     (
-                                                                                                        al_equal(nm, "pvec") or
+                                                                                                        al_equal(nm, "vector") or
                                                                                                         (
-                                                                                                            al_equal(nm, "map") or
-                                                                                                            (al_equal(nm, "pair") or (al_equal(nm, "tuple") or al_equal(nm, "future")))
+                                                                                                            al_equal(nm, "pvec") or
+                                                                                                            (
+                                                                                                                al_equal(nm, "map") or
+                                                                                                                (al_equal(nm, "pair") or (al_equal(nm, "tuple") or al_equal(nm, "future")))
+                                                                                                            )
                                                                                                         )
                                                                                                     )
                                                                                                 )
@@ -3867,8 +3875,8 @@ def xar_erl_trait_callbacks(ms, env, stbl, kw, tpset, acc: XarStrlist) -> str:
             acc
         ))
 
-# Render a Wave-T9C trait in Erlang: a commented callback block, since the dispatch itself is
-# resolved before any Erlang code exists.
+# Render a Wave-T9C trait in Erlang: a commented callback block with supertrait and default notes,
+# since the dispatch itself is resolved before any Erlang code exists.
 def xar_erl_render_trait(f, env, stbl, doc, annotate):
     traw, tyvar = xar_trait_hdr(f)
     kw = xar_erl_env_kw(env)
@@ -3883,7 +3891,38 @@ def xar_erl_render_trait(f, env, stbl, doc, annotate):
     tpset = (None if al_equal(tyvar, "") else xar_tparam_strs_to_set([tyvar], {}))
     stbl_tp = xar_stbl_with_tpset(stbl, tpset)
     ann = (xar_erl_annotate_line(f) if al_truthy(annotate) else "")
-    return (doc + ann + "% " + xar_sanitize_comment(xar_trait_note(tname), None) + "\n" + xar_erl_trait_callbacks(xar_trait_methods(f), env, stbl_tp, kw, tpset, None) + "\n")
+    return (doc + ann + "% " + xar_sanitize_comment(xar_trait_note(tname), None) + "\n" + xar_erl_trait_supers_note(f, tname, stbl) + xar_erl_trait_callbacks(xar_trait_methods(f), env, stbl_tp, kw, tpset, None) + xar_erl_trait_defaults_note(f, kw, stbl) + "\n")
+
+# Comment recording a trait's supertraits: every impl of the trait also implements each of them.
+def xar_erl_trait_supers_note(f, tname: str, stbl) -> str:
+    sups = xar_map_list(
+        xar_trait_super_raws(f),
+        (lambda r: al_map_get_or(stbl, ("__trait_pascal_" + string_downcase(r)), r))
+    )
+    if (sups is None):
+        return ""
+    else:
+        return ("% Supertraits: " + string_join(sups, ", ") + " (every " + tname + " impl also implements each).\n")
+
+# Comment marking a trait's default methods as optional callbacks and naming the shared default
+# function an impl that omits one falls back to.
+def xar_erl_trait_defaults_note(f, kw, stbl) -> str:
+    ds = xar_trait_defaults(f)
+    if (ds is None):
+        return ""
+    else:
+        traw, _tv = xar_trait_hdr(f)
+        tlow = string_downcase(traw)
+        arity = (lambda d: str(xar_proper_list_len(xar_strip_rest_marker(head(tail(tail(d))), None))))
+        opts = xar_map_list(
+            ds,
+            (lambda d: (xar_erl_flat_fn_name(str(head(tail(d))), None, kw, stbl) + "/" + arity(d)))
+        )
+        dfl = xar_map_list(
+            ds,
+            (lambda d: (xar_erl_flat_fn_name(str(xar_trait_default_ref(f, string_downcase(str(head(tail(d)))))), None, kw, stbl) + "/" + arity(d)))
+        )
+        return ("% -optional_callbacks([" + string_join(opts, ", ") + "]).\n" + "% Defaults: an impl omitting a method falls back to " + string_join(dfl, ", ") + ".\n")
 
 # Append an Erlang first-element guard on `{al_vec, L}` containers so `(vec i64 4)` and
 # `(f64-vec 4)` stay disjoint regardless of impl declaration order.
@@ -3961,8 +4000,10 @@ def xar_erl_type_guard(ty, vn: str, env, stbl) -> str:
     tkey = xar_erl_impl_resolve_tkey(tlab, env, stbl)
     vraws = (None if (tkey is None) else stbl.get(("__adt_vraws_" + tkey)))
     is_struct = (al_bool((not (tkey is None))) and al_bool((("__is_struct_" + tkey) in stbl)))
-    if al_equal(tlab, "i64"):
+    if al_truthy(xar_str_eq2(tlab, "i64", "int")):
         return ("is_integer(" + vn + ")")
+    elif al_truthy(xar_str_eq2(tlab, "num", "number")):
+        return ("is_number(" + vn + ")")
     elif al_equal(tlab, "f64"):
         return ("is_float(" + vn + ")")
     elif al_equal(tlab, "bool"):
@@ -4013,13 +4054,18 @@ def xar_erl_split_guarded(recs, vn: str, env, stbl, acc_g, acc_u):
         else:
             return xar_erl_split_guarded(tail(recs), vn, env, stbl, cons(rec, acc_g), acc_u)
 
-# Order Erlang dispatch impl records: every guarded clause first, then the single catch-all clause.
+# Order Erlang dispatch impl records: every guarded clause first (a `num` impl after the `int`/`i64`/`f64`
+# impls it subsumes), then the single catch-all clause.
 def xar_erl_order_impls(recs, vn: str, env, stbl):
     g, u = xar_erl_split_guarded(recs, vn, env, stbl, None, None)
+    g2 = xar_num_impls_last(
+        g,
+        (lambda r: (lambda _tr, ty: xar_ty_head_label(ty))(*(xar_impl_hdr(xar_impl_rec_form(r)))))
+    )
     if (u is None):
-        return g
+        return g2
     else:
-        return xar_append_fast(g, [head(u)])
+        return xar_append_fast(g2, [head(u)])
 
 # Erlang variable names of a parameter list, the arguments a dispatch clause threads through.
 def xar_erl_param_vars(params, acc: XarStrlist) -> XarStrlist:
@@ -4095,7 +4141,16 @@ def xar_erl_render_impl_defs(ds, env, stbl, annotate, acc: XarStrlist) -> str:
     if (ds is None):
         return bytes_concat(reverse(acc))
     else:
-        return xar_erl_render_impl_defs(tail(ds), env, stbl, annotate, cons(xar_erl_render_defun(head(ds), None, None, env, stbl, "", annotate), acc))
+        return xar_erl_render_impl_defs(tail(ds), env, stbl, annotate, cons(
+            xar_erl_render_defun(head(ds), None, None, env, stbl, "", (al_bool((not al_truthy(xar_erl_stub_def_p(head(ds), stbl)))) if al_truthy(annotate) else None)),
+            acc
+        ))
+
+# True when an expanded impl member is a synthesized default stub (named after one of its impl's
+# inherited defaults), which `--annotate` must not present as user source.
+def xar_erl_stub_def_p(d, stbl) -> bool:
+    nm = string_downcase(xar_impl_member_name(d))
+    return al_map_get_or(({} if (stbl is None) else stbl), ("__stub_def_" + nm), None)
 
 # Render a Wave-T9C impl in Erlang: the per-impl functions in their own module plus, at the trait's
 # last impl, the monomorphic forwarders under the trait's declaring module.
@@ -4125,105 +4180,108 @@ def xar_erl_render_impl(f, env, stbl, doc, annotate):
     )
     return (doc + ann + "% " + xar_sanitize_comment(("Alien impl (" + tname + " " + xar_ty_expr_label(ty) + ")"), None) + "\n" + xar_erl_render_impl_defs(mems, env, stbl, annotate, None) + xar_erl_render_impl_defs(fwds, fwd_env, stbl, annotate, None) + disp)
 
-# Full Erlang rendering pipeline combining prescan, injective mangling, single-module naming,
-# records, functions, `al_toplevel/0`, and selective helpers.
-def xar_render_erl_program_docs(forms, annotate, cases, docs):
+# Full Erlang rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling,
+# single-module naming, records, functions, `al_toplevel/0`, and selective (and checked `num`) helpers.
+def xar_render_erl_program_docs(forms0, annotate, cases, docs):
     r = (
-        lambda stats:
+        lambda forms, info:
             (
-                lambda df:
+                lambda stats:
                     (
-                        lambda st:
+                        lambda df:
                             (
-                                lambda ef:
+                                lambda st:
                                     (
-                                        lambda kw:
+                                        lambda ef:
                                             (
-                                                lambda smod:
+                                                lambda kw:
                                                     (
-                                                        lambda stbl0:
+                                                        lambda smod:
                                                             (
-                                                                lambda stbl:
+                                                                lambda stbl0:
                                                                     (
-                                                                        lambda mod_name:
+                                                                        lambda stbl:
                                                                             (
-                                                                                lambda eff:
+                                                                                lambda mod_name:
                                                                                     (
-                                                                                        lambda banner:
+                                                                                        lambda eff:
                                                                                             (
-                                                                                                lambda funs, vars, exps:
+                                                                                                lambda banner:
                                                                                                     (
-                                                                                                        lambda env0:
+                                                                                                        lambda funs, vars, exps:
                                                                                                             (
-                                                                                                                lambda ta_entries, ta_seen:
+                                                                                                                lambda env0:
                                                                                                                     (
-                                                                                                                        lambda safe_keys:
+                                                                                                                        lambda ta_entries, ta_seen:
                                                                                                                             (
-                                                                                                                                lambda safe_pos, exp_types:
+                                                                                                                                lambda safe_keys:
                                                                                                                                     (
-                                                                                                                                        lambda stbl2:
+                                                                                                                                        lambda safe_pos, exp_types:
                                                                                                                                             (
-                                                                                                                                                lambda rec_acc, type_acc, fn_acc, top_acc:
+                                                                                                                                                lambda stbl2:
                                                                                                                                                     (
-                                                                                                                                                        lambda top_exprs:
+                                                                                                                                                        lambda rec_acc, type_acc, fn_acc, top_acc:
                                                                                                                                                             (
-                                                                                                                                                                lambda top_fn:
+                                                                                                                                                                lambda top_exprs:
                                                                                                                                                                     (
-                                                                                                                                                                        lambda exps_all:
+                                                                                                                                                                        lambda top_fn:
                                                                                                                                                                             (
-                                                                                                                                                                                lambda exp_type_line:
+                                                                                                                                                                                lambda exps_all:
                                                                                                                                                                                     (
-                                                                                                                                                                                        lambda mod_hdr:
+                                                                                                                                                                                        lambda exp_type_line:
                                                                                                                                                                                             (
-                                                                                                                                                                                                lambda rec_str:
+                                                                                                                                                                                                lambda mod_hdr:
                                                                                                                                                                                                     (
-                                                                                                                                                                                                        lambda type_str:
+                                                                                                                                                                                                        lambda rec_str:
                                                                                                                                                                                                             (
-                                                                                                                                                                                                                lambda fn_str:
+                                                                                                                                                                                                                lambda type_str:
                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                        lambda helper_str:
+                                                                                                                                                                                                                        lambda fn_str:
                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                lambda out:
-                                                                                                                                                                                                                                    [out, df, st, ef, xar_count_lines(out)]
-                                                                                                                                                                                                                            )(xar_go_fix_utf8((banner + mod_hdr + rec_str + type_str + fn_str + helper_str)))
-                                                                                                                                                                                                                    )(xar_erl_render_helpers(fn_str))
-                                                                                                                                                                                                            )((bytes_concat(reverse(fn_acc)) + top_fn))
-                                                                                                                                                                                                    )(bytes_concat(reverse(type_acc)))
-                                                                                                                                                                                            )(bytes_concat(reverse(rec_acc)))
-                                                                                                                                                                                    )(("-module(" + mod_name + ").\n" + (
-                                                                                                                                                                                            "-export([]).\n"
-                                                                                                                                                                                            if (exps_all is None)
-                                                                                                                                                                                            else ("-export([" + string_join(exps_all, ", ") + "]).\n")
-                                                                                                                                                                                        ) + exp_type_line + "\n"))
-                                                                                                                                                                            )(("" if (exp_types is None) else ("-export_type([" + string_join(exp_types, ", ") + "]).\n")))
-                                                                                                                                                                    )((exps if (top_exprs is None) else xar_append_fast(exps, ["al_toplevel/0"])))
-                                                                                                                                                            )((
-                                                                                                                                                                    ""
-                                                                                                                                                                    if (top_exprs is None)
-                                                                                                                                                                    else (
-                                                                                                                                                                        lambda tb, _u:
-                                                                                                                                                                            ("al_toplevel() ->\n    " + tb + ".\n\n")
-                                                                                                                                                                    )(*(xar_erl_render_body(top_exprs, env0, stbl2, True, 1)))
-                                                                                                                                                                ))
-                                                                                                                                                    )(reverse(top_acc))
-                                                                                                                                            )(*(xar_erl_render_forms_loop(forms, env0, stbl2, docs, "t:", "t:", 0, annotate, None, None, None, None)))
-                                                                                                                                    )(map_put(stbl, "__erl_safe_pos", safe_pos))
-                                                                                                                            )(*(xar_erl_finalize_safe_types(ta_entries, safe_keys, {}, None)))
-                                                                                                                    )(xar_erl_compute_safe_types(ta_entries, stbl, ta_seen))
-                                                                                                            )(*(xar_erl_collect_type_aliases_loop(forms, env0, stbl, "t:", 0, xar_erl_builtin_type_set(), {}, None)))
-                                                                                                    )(xar_erl_env_make({}, {}, kw, None, {}, {}, funs, vars))
-                                                                                            )(*(xar_erl_collect_funs_loop(forms, None, xar_mod_ctx_empty(None), kw, stbl, {}, {}, None, {})))
-                                                                                    )(("% [Alien pure view (erlang) | " + str(df) + " fns, " + str(st) + " structs | " + str(ef) + " effectful]\n" + ("" if (eff is None) else ("% effects: " + eff + "\n"))))
-                                                                            )(xar_format_effects(stats))
-                                                                    )(("alien_mod" if (smod is None) else xar_erl_mod_atom(smod, kw)))
-                                                            )((stbl0 if (smod is None) else map_put(stbl0, "__erl_single_mod", smod)))
-                                                    )(map_put(al_at(stats, 7), "__kw_erl", kw))
-                                            )(xar_erl_single_mod(forms))
-                                    )(xar_erl_build_mangle(forms, al_at(stats, 7)))
-                            )(al_at(stats, 2))
-                    )(al_at(stats, 1))
-            )(al_at(stats, 0))
-    )(xar_prescan_with_cases(forms, cases))
+                                                                                                                                                                                                                                lambda helper_str:
+                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                        lambda out:
+                                                                                                                                                                                                                                            [out, df, st, ef, xar_count_lines(out)]
+                                                                                                                                                                                                                                    )(xar_go_fix_utf8((banner + mod_hdr + rec_str + type_str + fn_str + helper_str)))
+                                                                                                                                                                                                                            )((xar_erl_render_helpers(fn_str) + xar_t11_erl_num_helpers(info)))
+                                                                                                                                                                                                                    )((bytes_concat(reverse(fn_acc)) + top_fn))
+                                                                                                                                                                                                            )(bytes_concat(reverse(type_acc)))
+                                                                                                                                                                                                    )(bytes_concat(reverse(rec_acc)))
+                                                                                                                                                                                            )(("-module(" + mod_name + ").\n" + (
+                                                                                                                                                                                                    "-export([]).\n"
+                                                                                                                                                                                                    if (exps_all is None)
+                                                                                                                                                                                                    else ("-export([" + string_join(exps_all, ", ") + "]).\n")
+                                                                                                                                                                                                ) + exp_type_line + "\n"))
+                                                                                                                                                                                    )(("" if (exp_types is None) else ("-export_type([" + string_join(exp_types, ", ") + "]).\n")))
+                                                                                                                                                                            )((exps if (top_exprs is None) else xar_append_fast(exps, ["al_toplevel/0"])))
+                                                                                                                                                                    )((
+                                                                                                                                                                            ""
+                                                                                                                                                                            if (top_exprs is None)
+                                                                                                                                                                            else (
+                                                                                                                                                                                lambda tb, _u:
+                                                                                                                                                                                    ("al_toplevel() ->\n    " + tb + ".\n\n")
+                                                                                                                                                                            )(*(xar_erl_render_body(top_exprs, env0, stbl2, True, 1)))
+                                                                                                                                                                        ))
+                                                                                                                                                            )(reverse(top_acc))
+                                                                                                                                                    )(*(xar_erl_render_forms_loop(forms, env0, stbl2, docs, "t:", "t:", 0, annotate, None, None, None, None)))
+                                                                                                                                            )(map_put(stbl, "__erl_safe_pos", safe_pos))
+                                                                                                                                    )(*(xar_erl_finalize_safe_types(ta_entries, safe_keys, {}, None)))
+                                                                                                                            )(xar_erl_compute_safe_types(ta_entries, stbl, ta_seen))
+                                                                                                                    )(*(xar_erl_collect_type_aliases_loop(forms, env0, stbl, "t:", 0, xar_erl_builtin_type_set(), {}, None)))
+                                                                                                            )(xar_erl_env_make({}, {}, kw, None, {}, {}, funs, vars))
+                                                                                                    )(*(xar_erl_collect_funs_loop(forms, None, xar_mod_ctx_empty(None), kw, stbl, {}, {}, None, {})))
+                                                                                            )(("% [Alien pure view (erlang) | " + str(df) + " fns, " + str(st) + " structs | " + str(ef) + " effectful]\n" + ("" if (eff is None) else ("% effects: " + eff + "\n"))))
+                                                                                    )(xar_format_effects(stats))
+                                                                            )(("alien_mod" if (smod is None) else xar_erl_mod_atom(smod, kw)))
+                                                                    )((stbl0 if (smod is None) else map_put(stbl0, "__erl_single_mod", smod)))
+                                                            )(map_put(al_at(stats, 7), "__kw_erl", kw))
+                                                    )(xar_erl_single_mod(forms))
+                                            )(xar_erl_build_mangle(forms, al_at(stats, 7)))
+                                    )(al_at(stats, 2))
+                            )(al_at(stats, 1))
+                    )(al_at(stats, 0))
+            )(xar_prescan_with_cases(forms, cases))
+    )(*(xar_t11_prepare(forms0, "erl")))
     return (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3), al_at(r, 4))
 
 # Render parsed Alien forms to Erlang without raw-source docblocks.

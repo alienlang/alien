@@ -560,14 +560,60 @@
 ;; Format a single-line source annotation comment showing the original Alien S-expression for
 ;; `--annotate`.
 (def xar-annotate-line (form lang)
-  (let* ((pfx (cond
-                ((equal lang "py") "# Alien: ")
-                ((equal lang "erl") "% Alien: ")
-                ((equal lang "compact") "; Alien: ")
-                (t "// Alien: ")))
-         (raw (format-sexp form))
-         (cmp (xar-compact-str-loop raw 0 (len raw) 0 nil nil)))
-    (cat pfx cmp "\n")))
+  (if (xar-t11-synth-def-p form)
+    ""
+    (let* ((pfx (cond
+                  ((equal lang "py") "# Alien: ")
+                  ((equal lang "erl") "% Alien: ")
+                  ((equal lang "compact") "; Alien: ")
+                  (t "// Alien: ")))
+           (raw (format-sexp (xar-t11-src-view form)))
+           (cmp (xar-compact-str-loop raw 0 (len raw) 0 nil nil)))
+      (cat pfx cmp "\n"))))
+
+;; True for a shared default function the Wave-T11 desugaring synthesized (a `def-` whose name has the
+;; `-default-` stem), which `--annotate` must never present as user source.
+(def xar-t11-synth-def-p (form) -> bool
+  (and (pairp form) (symbolp (car form)) (equal (str (car form)) "def-") (pairp (cdr form))
+       (let ((h (cadr form)))
+         (fx>= (string-find (string-downcase (str (if (pairp h) (car h) h))) "-default-" 0) 0))))
+
+;; Source view of a prepared form for `--annotate`: drop internal markers and synthesized default
+;; stubs, and spell checked numeric helper calls back as the arithmetic they stand for.
+(def xar-t11-src-view (form)
+  (cond
+    ((not (pairp form)) form)
+    ((and (xar-impl-form-p form) (not (null (xar-impl-default-stub-lows form))))
+     (xar-t11-src-view-list
+       (xar-filter form (lambda (d) (not (or (xar-t11-marker-p d) (and (pairp d) (xar-np-def-p d) (xar-impl-member-stub-p form d))))))
+       nil))
+    ((and (symbolp (car form)) (xar-t11-helper-op (str (car form))))
+     (let ((op (xar-t11-helper-op (str (car form))))
+           (args (xar-t11-src-view-list (cdr form) nil)))
+       (cond
+         ((equal op "from") (car args))
+         ((and (pairp args) (pairp (car args)) (symbolp (car (car args))) (equal (str (car (car args))) op)
+               (xar-str-in-list-p op (list "+" "-" "*")))
+          (cons (car (car args)) (xar-append-fast (cdr (car args)) (cdr args))))
+         (t (cons (sym op) args)))))
+    (t (xar-t11-src-view-list (xar-filter form (lambda (d) (not (xar-t11-marker-p d)))) nil))))
+
+;; Map `xar-t11-src-view` over a proper list.
+(def- xar-t11-src-view-list (xs acc)
+  (if (not (pairp xs)) (xar-rev-append acc xs) (xar-t11-src-view-list (cdr xs) (cons (xar-t11-src-view (car xs)) acc))))
+
+;; Source operator of a checked numeric helper name (`al-int-add` -> `+`), or `nil`.
+(def- xar-t11-helper-op ((nm str))
+  (cond
+    ((xar-str-eq2 nm "al-int-add" "al-num-add") "+")
+    ((xar-str-eq2 nm "al-int-sub" "al-num-sub") "-")
+    ((xar-str-eq2 nm "al-int-mul" "al-num-mul") "*")
+    ((equal nm "al-num-from") "from")
+    ((equal nm "al-num-lt") "<")
+    ((equal nm "al-num-gt") ">")
+    ((equal nm "al-num-le") "<=")
+    ((equal nm "al-num-ge") ">=")
+    (t nil)))
 
 ;;; ============================================================================
 ;;; Section 2: Fast SSE2 Pure Tail-Recursive S-Expression Parser
@@ -1303,7 +1349,8 @@
           "str" "int" "list" "sum" "max" "min" "abs" "len" "isinstance" "float" "bool" "range" "dict" "set" "tuple"
           "String" "Number" "BigInt" "Math" "Array" "Map" "Error" "Object" "TextEncoder" "TextDecoder"
           "Float32Array" "Float64Array" "Int32Array" "Uint8Array" "Infinity" "NaN" "undefined"
-          "vec" "Vec" "Some" "None" "Ok" "Err" "Box" "Val" "Option" "Result" "String" "f64" "i64")))
+          "vec" "Vec" "Some" "None" "Ok" "Err" "Box" "Val" "Option" "Result" "String" "f64" "i64"
+          "AlienTruthy" "is_alien_truthy" "alien_truthy_always")))
 
 ;; Record every final program-wide mangled identifier under `out: <name>` so local fresh-name
 ;; allocation avoids them.
@@ -2178,11 +2225,113 @@
       (values (str (car h))
         (if (pairp (cdr h)) (string-downcase (str (cadr h))) "")))))
 
-;; Method declaration headers of a trait, keeping only well-formed `(name (params) ...)` entries so a
-;; malformed member can never derail a rendering.
+;; Recognize a Wave-T11 default method `(def m (params) [-> R] body...)` inside a trait body (also
+;; spelled `def-`, `defun` or `defun-local`), the shape whose body every impl omitting `m` reaches;
+;; a header with no body after its `-> R` marker is a declaration, not a default.
+(def xar-trait-default-def-p (d) -> bool
+  (and (pairp d) (symbolp (car d))
+       (or (xar-str-eq2 (str (car d)) "def" "def-") (xar-str-eq2 (str (car d)) "defun" "defun-local"))
+       (xar-proper-list-p d) (fx>= (xar-proper-list-len d) 4)
+       (symbolp (cadr d)) (xar-proper-list-p (car (cddr d)))
+       (let ((rest (cdr (cddr d))))
+         (if (and (symbolp (car rest)) (xar-str-eq2 (str (car rest)) "->" "|->|"))
+           (fx>= (xar-proper-list-len rest) 3)
+           t))))
+
+;; Recognize a bodyless `(def m (params) -> R)` inside a trait: a required method declaration spelled
+;; with a definition head, never a default.
+(def xar-trait-bodyless-def-p (d) -> bool
+  (and (pairp d) (symbolp (car d))
+       (or (xar-str-eq2 (str (car d)) "def" "def-") (xar-str-eq2 (str (car d)) "defun" "defun-local"))
+       (xar-proper-list-p d) (fx>= (xar-proper-list-len d) 3)
+       (symbolp (cadr d)) (xar-proper-list-p (car (cddr d)))
+       (not (xar-trait-default-def-p d))))
+
+;; Recognize the `:super` keyword that introduces a trait's supertrait header or header list.
+(def- xar-super-kw-p (x) -> bool
+  (and (symbolp x) (equal (string-downcase (str x)) ":super")))
+
+;; Recognize a renderer-internal `(:alien-... ...)` marker entry, which is never a trait method.
+(def xar-t11-marker-p (d) -> bool
+  (and (pairp d) (symbolp (car d))
+       (let ((s (str (car d)))) (and (fx> (len s) 7) (equal (sub s 0 7) ":alien-")))))
+
+;; Declaration-shaped view `(m (params) -> R)` of a default method, so signature consumers treat
+;; defaulted and required methods alike.
+(def xar-default-as-decl (d)
+  (let ((rest (cdr (cddr d))))
+    (if (and (pairp rest) (symbolp (car rest)) (xar-str-eq2 (str (car rest)) "->" "|->|") (pairp (cdr rest)))
+      (list (cadr d) (car (cddr d)) (car rest) (cadr rest))
+      (list (cadr d) (car (cddr d))))))
+
+;; Walk a trait body collecting method headers: skip `:super` and its operand and internal markers,
+;; turn default definitions into declaration headers, and drop malformed entries.
+(def- xar-trait-items-loop (xs acc)
+  (cond
+    ((not (pairp xs)) (reverse acc))
+    ((xar-super-kw-p (car xs)) (xar-trait-items-loop (if (pairp (cdr xs)) (cddr xs) nil) acc))
+    ((xar-trait-default-def-p (car xs)) (xar-trait-items-loop (cdr xs) (cons (xar-default-as-decl (car xs)) acc)))
+    ((xar-t11-marker-p (car xs)) (xar-trait-items-loop (cdr xs) acc))
+    ((xar-trait-bodyless-def-p (car xs)) (xar-trait-items-loop (cdr xs) (cons (xar-default-as-decl (car xs)) acc)))
+    (t
+     (let ((d (car xs)))
+       (xar-trait-items-loop (cdr xs)
+         (if (and (pairp d) (symbolp (car d)) (xar-proper-list-p d) (fx>= (xar-proper-list-len d) 2)
+                  (not (xar-str-eq2 (str (car d)) "def" "def-"))
+                  (not (xar-str-eq2 (str (car d)) "defun" "defun-local")))
+           (cons d acc)
+           acc))))))
+
+;; Method declaration headers of a trait (required and defaulted alike), in source order.
 (def xar-trait-methods (f)
-  (xar-filter (cddr f)
-    (lambda (d) (and (pairp d) (symbolp (car d)) (xar-proper-list-p d) (fx>= (xar-proper-list-len d) 2)))))
+  (xar-trait-items-loop (cddr f) nil))
+
+;; Default method definitions of a trait (`(def m ...)` entries with real bodies), in source order.
+(def xar-trait-defaults (f)
+  (xar-filter (cddr f) (lambda (d) (xar-trait-default-def-p d))))
+
+;; Lowercased names of a trait's default methods.
+(def xar-trait-default-lows (f)
+  (xar-map-list (xar-trait-defaults f) (lambda (d) (string-downcase (str (cadr d))))))
+
+;; Find the operand following `:super` in a trait body, or `nil` when the trait has no supertraits.
+(def- xar-trait-super-arg (xs)
+  (cond
+    ((not (pairp xs)) nil)
+    ((and (xar-super-kw-p (car xs)) (pairp (cdr xs))) (cadr xs))
+    (t (xar-trait-super-arg (cdr xs)))))
+
+;; Supertrait headers of a trait: `:super (Eq a)` yields one header and `:super ((Eq a) (Show a))`
+;; a list of them; anything else yields none.
+(def xar-trait-supers (f)
+  (let ((x (xar-trait-super-arg (cddr f))))
+    (cond
+      ((and (pairp x) (symbolp (car x))) (list x))
+      ((and (pairp x) (xar-proper-list-p x)
+            (xar-all-p x (lambda (h) (and (pairp h) (symbolp (car h))))))
+       x)
+      (t nil))))
+
+;; Raw supertrait names of a trait (`Eq`, `Show`), the spellings bounds and extends clauses use.
+(def xar-trait-super-raws (f)
+  (xar-map-list (xar-trait-supers f) (lambda (h) (str (car h)))))
+
+;; Transitive supertrait closure of a trait, breadth first and deduplicated, resolving each
+;; supertrait through `lookup` (a `tlow -> trait-form` function); a cycle cannot loop.
+(def xar-trait-super-closure (f lookup)
+  (xar-super-closure-loop (xar-trait-super-raws f) lookup (map) nil))
+
+;; Worklist step of `xar-trait-super-closure`.
+(def- xar-super-closure-loop (todo lookup seen acc)
+  (cond
+    ((null todo) (reverse acc))
+    ((has seen (string-downcase (car todo))) (xar-super-closure-loop (cdr todo) lookup seen acc))
+    (t
+     (let* ((r (car todo))
+            (tf (funcall lookup (string-downcase r)))
+            (more (if (null tf) nil (xar-trait-super-raws tf))))
+       (xar-super-closure-loop (xar-append-fast (cdr todo) more) lookup
+         (put seen (string-downcase r) t) (cons r acc))))))
 
 ;; Drop the `&rest` marker from a parameter list, keeping the typed tail parameter itself, so trait
 ;; signatures and generated forwarders never declare a phantom parameter for the marker.
@@ -2204,21 +2353,44 @@
                        (pairp (cdr rest)))))
     (values raw params has-ret (if has-ret (cadr rest) nil))))
 
-;; Recognize an `(impl (Ord i64) (def m ...) ...)` declaration, the Wave-T9C form binding one trait
-;; to one concrete type.
+;; Recognize an `(impl (Ord i64) (def m ...) ...)` declaration (Wave-T9C) or its parameterized
+;; Wave-T11 form `(impl ((a Ord)) (Ord (list a)) ...)` binding one trait to a generic type.
 (def xar-impl-form-p (f) -> bool
   (and (pairp f) (symbolp (car f)) (equal (str (car f)) "impl")
        (fx>= (xar-proper-list-len f) 2)
        (pairp (cadr f)) (xar-proper-list-p (cadr f))
-       (symbolp (car (cadr f))) (pairp (cdr (cadr f)))))
+       (if (symbolp (car (cadr f)))
+         (pairp (cdr (cadr f)))
+         (and (xar-impl-cons-shape-p (cadr f))
+              (pairp (cddr f)) (pairp (car (cddr f))) (xar-proper-list-p (car (cddr f)))
+              (symbolp (car (car (cddr f)))) (pairp (cdr (car (cddr f))))))))
+
+;; Recognize the Wave-T11 constraint list `((a Ord) (b))` that opens a parameterized impl.
+(def xar-impl-cons-shape-p (x) -> bool
+  (and (pairp x) (xar-proper-list-p x)
+       (xar-all-p x (lambda (c) (and (pairp c) (symbolp (car c)) (xar-proper-list-p c)
+                                     (xar-all-p (cdr c) (lambda (s) (symbolp s))))))))
+
+;; True for a parameterized impl `(impl ((a Ord)) (Ord (list a)) ...)`.
+(def xar-impl-param-p (f) -> bool
+  (pairp (car (cadr f))))
+
+;; Header `(Trait Type)` of an impl, skipping the constraint list of a parameterized impl.
+(def- xar-impl-hdr-form (f)
+  (if (xar-impl-param-p f) (car (cddr f)) (cadr f)))
+
+;; Constraint list `((a Ord) ...)` of a parameterized impl, or `nil` for a concrete one.
+(def xar-impl-cons (f)
+  (if (xar-impl-param-p f) (cadr f) nil))
 
 ;; Split an impl header into `(values trait-raw type-expr)`.
 (def xar-impl-hdr (f)
-  (values (str (car (cadr f))) (cadr (cadr f))))
+  (let ((h (xar-impl-hdr-form f)))
+    (values (str (car h)) (cadr h))))
 
 ;; Member `def` forms of an impl, ignoring anything that is not a well-formed definition.
 (def xar-impl-members (f)
-  (xar-filter (cddr f)
+  (xar-filter (if (xar-impl-param-p f) (cdr (cddr f)) (cddr f))
     (lambda (d) (and (pairp d) (symbolp (car d))
                      (or (xar-str-eq2 (str (car d)) "def" "def-")
                          (xar-str-eq2 (str (car d)) "defun" "defun-local"))
@@ -2310,12 +2482,25 @@
 
 ;; Rewrite one impl member into a uniquely named top-level `def` (`cmp` -> `ord-i64-cmp`) so the
 ;; ordinary function renderers emit its body and targets without overloading keep distinct names.
-(def xar-impl-member-rename (base d)
+;; A parameterized impl's constraints become the member's constrained generic header.
+(def xar-impl-member-rename (base d cs)
   (let* ((hdr (cadr d))
          (mraw (if (symbolp hdr) (str hdr) (str (car hdr))))
          (nsym (sym (cat base "-" (string-downcase mraw))))
-         (nhdr (if (symbolp hdr) nsym (cons nsym (cdr hdr)))))
+         (own (if (symbolp hdr) nil (cdr hdr)))
+         (tps (xar-append-fast cs own))
+         (nhdr (if (null tps) nsym (cons nsym tps))))
     (cons (car d) (cons nhdr (cddr d)))))
+
+;; Give an impl member the impl's constrained generic header while keeping its source name, the shape
+;; overloading targets (C++20) and Rust impl items render a parameterized impl member from.
+(def xar-impl-member-generic (d cs)
+  (if (null cs)
+    d
+    (let* ((hdr (cadr d))
+           (own (if (symbolp hdr) nil (cdr hdr)))
+           (nm (if (symbolp hdr) hdr (car hdr))))
+      (cons (car d) (cons (cons nm (xar-append-fast cs own)) (cddr d))))))
 
 ;; Method name of an impl member as written in the source.
 (def xar-impl-member-name (d) -> str
@@ -2325,14 +2510,15 @@
 ;; All renamed member definitions of an impl using canonical trait key `tkey` and enclosing module `impl-mod`.
 (def xar-impl-renamed-members-in (f (tkey str) impl-mod)
   (bind (_traw ty) (xar-impl-hdr f)
-    (let ((base (xar-impl-base-raw-in tkey impl-mod ty)))
-      (xar-map-list (xar-impl-members f) (lambda (d) (xar-impl-member-rename base d))))))
+    (let ((base (xar-impl-base-raw-in tkey impl-mod ty))
+          (cs (xar-impl-cons f)))
+      (xar-map-list (xar-impl-members f) (lambda (d) (xar-impl-member-rename base d cs))))))
 
 ;; All renamed member definitions of an impl without module context.
 (def xar-impl-renamed-members (f)
   (bind (traw ty) (xar-impl-hdr f)
     (let ((base (xar-impl-base-raw traw ty)))
-      (xar-map-list (xar-impl-members f) (lambda (d) (xar-impl-member-rename base d))))))
+      (xar-map-list (xar-impl-members f) (lambda (d) (xar-impl-member-rename base d (xar-impl-cons f)))))))
 
 ;; Parameter symbols of a definition's parameter list, the argument names a synthesized forwarder
 ;; passes straight through.
@@ -2442,6 +2628,873 @@
 ;; Replace every `impl` block by the per-impl definitions it expands to without module context.
 (def xar-expand-impl-forms (forms acc)
   (xar-expand-impl-forms-in forms nil nil acc))
+
+;; ---- Wave-T11 default trait methods: shared desugaring ----
+
+;; Replace the trait's type variable by `ty` throughout a type expression, so a default method's
+;; signature can be restated for one impl's concrete (or parameterized) type.
+(def xar-subst-tyvar (x (tv str) ty)
+  (cond
+    ((and (symbolp x) (equal (string-downcase (str x)) tv)) ty)
+    ((pairp x) (cons (xar-subst-tyvar (car x) tv ty) (xar-subst-tyvar (cdr x) tv ty)))
+    (t x)))
+
+;; Restate a parameter list with the trait's type variable replaced by `ty` in every annotation.
+(def- xar-subst-params (params (tv str) ty acc)
+  (if (not (pairp params))
+    (reverse acc)
+    (let ((p (car params)))
+      (xar-subst-params (cdr params) tv ty
+        (cons (if (and (pairp p) (symbolp (car p)) (pairp (cdr p)))
+                (cons (car p) (xar-subst-tyvar (cdr p) tv ty))
+                p)
+          acc)))))
+
+;; Normalized spelling of a name for cross-target collision checks: lowercase with `-` and `_`
+;; removed, so `Ord_list_a`, `ord-list-a` and `OrdListA` all compare equal.
+(def xar-name-norm ((s str)) -> str
+  (xar-name-norm-loop (string-downcase s) 0 nil))
+
+;; Byte loop of `xar-name-norm`.
+(def- xar-name-norm-loop ((s str) (i i64) (acc xar-StrList)) -> str
+  (if (fx>= i (len s))
+    (bytes-concat (reverse acc))
+    (let ((c (at s i)))
+      (xar-name-norm-loop s (fx+ i 1) (if (or (fx= c 45) (fx= c 95)) acc (cons (sub s i (fx+ i 1)) acc))))))
+
+;; Add the normalized names a declaration introduces (definition, struct, type, ADT and variant,
+;; trait, module members) to `acc`, the set synthesized names must never collide with.
+(def- xar-user-norms-loop (forms acc)
+  (cond
+    ((not (pairp forms)) acc)
+    (t
+     (let ((f (car forms)))
+       (xar-user-norms-loop (cdr forms)
+         (if (not (and (pairp f) (symbolp (car f)) (pairp (cdr f))))
+           acc
+           (let ((hn (str (car f)))
+                 (h (cadr f)))
+             (cond
+               ((equal hn "module") (xar-user-norms-loop (cddr f) acc))
+               ((equal hn "data")
+                (xar-user-norms-variants (cddr f)
+                  (put acc (xar-name-norm (str (if (pairp h) (car h) h))) t)))
+               ((or (symbolp h) (and (pairp h) (symbolp (car h))))
+                (put acc (xar-name-norm (str (if (pairp h) (car h) h))) t))
+               ((and (symbolp (car f)) (null (cdr f))) acc)
+               (t acc)))))))))
+
+;; Add the normalized name of every ADT variant (bare symbol or `(Variant fields...)`).
+(def- xar-user-norms-variants (vs acc)
+  (cond
+    ((not (pairp vs)) acc)
+    ((symbolp (car vs)) (xar-user-norms-variants (cdr vs) (put acc (xar-name-norm (str (car vs))) t)))
+    ((and (pairp (car vs)) (symbolp (car (car vs))))
+     (xar-user-norms-variants (cdr vs) (put acc (xar-name-norm (str (car (car vs)))) t)))
+    (t (xar-user-norms-variants (cdr vs) acc))))
+
+;; Normalized names a program declares, including bare ADT variant symbols.
+(def xar-user-norms (forms)
+  (xar-user-norms-loop forms (map)))
+
+;; First of `base`, `base2`, `base3`, ... whose normalized spelling is not in `taken`.
+(def xar-fresh-name ((base str) taken) -> str
+  (if (or (null taken) (not (has taken (xar-name-norm base))))
+    base
+    (xar-fresh-name-loop base 2 taken)))
+
+;; Suffix search of `xar-fresh-name`.
+(def- xar-fresh-name-loop ((base str) (k i64) taken) -> str
+  (let ((cand (cat base (str k))))
+    (if (has taken (xar-name-norm cand)) (xar-fresh-name-loop base (fx+ k 1) taken) cand)))
+
+;; Name of the shared function holding a trait default's real body: the `(:alien-default-fn m name)`
+;; marker the desugaring left in the trait, else the canonical `ord-default-le` spelling.
+(def xar-trait-default-fn-sym (tf (mlow str))
+  (let ((hit (car (xar-filter (cddr tf)
+                    (lambda (x) (and (xar-t11-marker-p x) (equal (str (car x)) ":alien-default-fn")
+                                     (pairp (cdr x)) (equal (string-downcase (str (cadr x))) mlow)))))))
+    (if (and (pairp hit) (pairp (cddr hit)))
+      (car (cddr hit))
+      (bind (traw _tv) (xar-trait-hdr tf)
+        (sym (cat (string-downcase traw) "-default-" mlow))))))
+
+;; Symbol the trait's own scope names a default's shared function by: the `(:alien-default-ref m sym)`
+;; marker (module-qualified when the function lives beside impls in another module), else its name.
+(def xar-trait-default-ref (tf (mlow str))
+  (let ((hit (car (xar-filter (cddr tf)
+                    (lambda (x) (and (xar-t11-marker-p x) (equal (str (car x)) ":alien-default-ref")
+                                     (pairp (cdr x)) (equal (string-downcase (str (cadr x))) mlow)))))))
+    (if (and (pairp hit) (pairp (cddr hit))) (car (cddr hit)) (xar-trait-default-fn-sym tf mlow))))
+
+;; Reference to a shared default function homed in scope `home` from code in scope `from`: the bare
+;; name within the same scope or towards the top level, else `module/name`.
+(def- xar-t11-scoped-ref (nm (home str) (from str))
+  (if (or (equal home from) (equal home ""))
+    nm
+    (sym (cat (sub home 1 (len home)) "/" (str nm)))))
+
+;; Pieces of a default method `(def m params [-> R] body...)` as `(values params has-ret ret body)`.
+(def xar-default-parts (d)
+  (let* ((params (car (cddr d)))
+         (rest (cdr (cddr d)))
+         (has-ret (and (pairp rest) (symbolp (car rest)) (xar-str-eq2 (str (car rest)) "->" "|->|") (pairp (cdr rest)))))
+    (values params has-ret (if has-ret (cadr rest) nil) (if has-ret (cddr rest) rest))))
+
+;; Constraint entry `(a Ord Eq Base ...)` naming the trait and its transitive supertraits, the bound a
+;; Rust default body needs so every inherited method resolves through `Self::`.
+(def xar-trait-self-bound (f tvsym lookup)
+  (cons tvsym (cons (car (cadr f)) (xar-map-list (xar-trait-super-closure f lookup) (lambda (r) (sym r))))))
+
+;; True when a default method's signature mentions the trait's type variable (a parameter or the
+;; return type), the case its shared function must be generic over.
+(def- xar-default-mentions-tyvar-p (params has-ret ret (tyvar str)) -> bool
+  (and (not (equal tyvar ""))
+       (or (not (equal (xar-subst-params params tyvar 'xar-no-tyvar nil) (xar-strip-nonlist params)))
+           (and has-ret (not (equal (xar-subst-tyvar ret tyvar 'xar-no-tyvar) ret))))))
+
+;; Normalize a parameter list to a proper list for comparisons (a dotted or atom tail is dropped).
+(def- xar-strip-nonlist (xs)
+  (if (pairp xs) (cons (car xs) (xar-strip-nonlist (cdr xs))) nil))
+
+;; Shared module-private function carrying one default's real body: `(def- (ord-default-le (a Ord)) ...)`
+;; (the trait bound implies its supertraits). Go leaves the parameter unconstrained because its trait
+;; dictionaries live on impl structs, never on the type itself; a default whose signature never
+;; mentions the type variable stays a plain function, since no call could infer it.
+(def xar-trait-default-fn-def (f d (lang str))
+  (bind (_traw tyvar) (xar-trait-hdr f)
+    (bind (params has-ret ret body) (xar-default-parts d)
+      (let* ((nm (xar-trait-default-fn-sym f (string-downcase (str (cadr d)))))
+             (generic (xar-default-mentions-tyvar-p params has-ret ret tyvar))
+             (tp (if (equal lang "go") (cadr (cadr f)) (list (cadr (cadr f)) (car (cadr f)))))
+             (hdr (if generic (list nm tp) nm)))
+        (if has-ret
+          (cons 'def- (cons hdr (cons params (cons (sym "->") (cons ret body)))))
+          (cons 'def- (cons hdr (cons params body))))))))
+
+;; True for a default whose type variable appears in its return type but in no parameter: no call can
+;; infer a shared generic function's type parameter, so each impl gets the body monomorphized instead.
+(def xar-default-mono-p (f d) -> bool
+  (bind (_traw tyvar) (xar-trait-hdr f)
+    (bind (params has-ret ret _body) (xar-default-parts d)
+      (and (not (equal tyvar ""))
+           (equal (xar-subst-params params tyvar 'xar-no-tyvar nil) (xar-strip-nonlist params))
+           has-ret (not (equal (xar-subst-tyvar ret tyvar 'xar-no-tyvar) ret))))))
+
+;; Per-impl stub for an omitted default method: the default's signature restated for the impl type,
+;; forwarding to the shared default function (or, for a return-only type variable, carrying the
+;; monomorphized body itself), so every target's impl machinery sees a full method set.
+(def xar-trait-default-stub (f d ty (scope str))
+  (bind (_traw tyvar) (xar-trait-hdr f)
+    (bind (params has-ret ret body) (xar-default-parts d)
+      (let* ((fn (xar-t11-scoped-ref (xar-trait-default-fn-sym f (string-downcase (str (cadr d)))) (xar-trait-default-home f) scope))
+             (ps (if (equal tyvar "") params (xar-subst-params params tyvar ty nil)))
+             (tail (if (xar-default-mono-p f d)
+                     body
+                     (list (cons fn (xar-param-syms (xar-strip-rest-marker params nil) nil))))))
+        (if has-ret
+          (cons 'def (cons (cadr d) (cons ps (cons (sym "->") (cons (if (equal tyvar "") ret (xar-subst-tyvar ret tyvar ty)) tail)))))
+          (cons 'def (cons (cadr d) (cons ps tail))))))))
+
+;; Lowercased names of the monomorphized (return-only type variable) defaults an impl inherits.
+(def xar-impl-mono-stub-lows (f)
+  (let ((hit (car (xar-filter (cddr f)
+                    (lambda (x) (and (pairp x) (symbolp (car x)) (equal (str (car x)) ":alien-default-mono")))))))
+    (if (null hit) nil (cdr hit))))
+
+;; Marker an impl carries naming the default methods it inherits, so targets with native defaults
+;; (Rust trait defaults, Go embedding) skip the stub and reach the trait's own default instead.
+(def xar-impl-default-stub-lows (f)
+  (let ((hit (car (xar-filter (cddr f)
+                    (lambda (x) (and (pairp x) (symbolp (car x)) (equal (str (car x)) ":alien-default-stubs")))))))
+    (if (null hit) nil (cdr hit))))
+
+;; True when an impl member is a synthesized default stub rather than a user override.
+(def xar-impl-member-stub-p (f d) -> bool
+  (xar-str-in-list-p (string-downcase (xar-impl-member-name d)) (xar-impl-default-stub-lows f)))
+
+;; True when a top-level form is a shared default function the desugaring synthesized (its name is
+;; registered under `__synth_defs`), which annotations must never present as user source.
+(def xar-synth-def-p (f stbl) -> bool
+  (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (not (null stbl)) (has stbl "__synth_defs")
+       (let ((h (cadr f)))
+         (has (get stbl "__synth_defs") (string-downcase (str (if (pairp h) (car h) h)))))))
+
+;; Lowercased shared default-function names a marked trait records.
+(def xar-trait-synth-names (tf)
+  (xar-map-list (xar-filter (cddr tf) (lambda (x) (and (xar-t11-marker-p x) (equal (str (car x)) ":alien-default-fn") (pairp (cddr x)))))
+    (lambda (x) (string-downcase (str (car (cddr x)))))))
+
+;; Canonical Wave-T11 key of a trait declared in `scope`: the scope path and the lowercased trait
+;; name (`Ord` at the top level is `"/ord"`, `Ord` inside `ma` is `"/ma/ord"`), so two modules
+;; declaring same-name traits never share one table entry, home scope or default-function name.
+(def- xar-t11-decl-key ((raw str) (scope str)) -> str
+  (cat scope "/" (string-downcase raw)))
+
+;; Enclosing scope of a Wave-T11 scope path (`"/ma/mb"` -> `"/ma"`, `"/ma"` and `""` -> `""`).
+(def- xar-t11-scope-up ((scope str)) -> str
+  (let ((sl (xar-last-slash-loop scope 0 (len scope) -1)))
+    (if (fx> sl 0) (sub scope 0 sl) "")))
+
+;; Nearest key of `keys` naming `low` as seen from `scope`: that scope first, then each enclosing
+;; scope out to the top level, `nil` when no enclosing scope declares it.
+(def- xar-t11-key-up ((low str) (scope str) keys)
+  (let ((k (cat scope "/" low)))
+    (cond
+      ((has keys k) k)
+      ((equal scope "") nil)
+      (t (xar-t11-key-up low (xar-t11-scope-up scope) keys)))))
+
+;; The one key of `ks` whose base segment is `base`, or `nil` when none or several match: the
+;; last-resort fallback that keeps an aliased or re-exported trait spelling resolving while a
+;; genuinely ambiguous same-name pair stays scope-resolved.
+(def- xar-t11-key-by-base (ks (base str) hit)
+  (cond
+    ((null ks) hit)
+    ((not (equal (xar-key-base (car ks)) base)) (xar-t11-key-by-base (cdr ks) base hit))
+    ((null hit) (xar-t11-key-by-base (cdr ks) base (car ks)))
+    (t nil)))
+
+;; Canonical key the trait reference `traw` names from `scope`: a module-qualified spelling as an
+;; absolute path first, then the nearest enclosing scope, then the sole trait of that base name.
+(def- xar-t11-resolve-key ((traw str) (scope str) keys)
+  (let* ((low (string-downcase traw))
+         (abs (if (fx>= (bytes-find-byte low 0 47) 0) (cat "/" low) ""))
+         (hit (if (and (fx> (len abs) 0) (has keys abs)) abs (xar-t11-key-up low scope keys))))
+    (if (null hit) (xar-t11-key-by-base (map-keys keys) (xar-key-base low) nil) hit)))
+
+;; True when a shared default-function name is already claimed: by user source anywhere, or by
+;; another defaulting trait whose shared functions are homed in the same scope.
+(def- xar-t11-name-claimed-p ((nm str) (home str) taken claims) -> bool
+  (let ((norm (xar-name-norm nm)))
+    (or (has taken norm) (has claims (cat home "|" norm)))))
+
+;; Suffix search of `xar-t11-fresh-in-home`.
+(def- xar-t11-fresh-in-home-loop ((base str) (k i64) (home str) taken claims) -> str
+  (let ((cand (cat base (str k))))
+    (if (xar-t11-name-claimed-p cand home taken claims)
+      (xar-t11-fresh-in-home-loop base (fx+ k 1) home taken claims)
+      cand)))
+
+;; `base`, or the first numbered variant of it that no user definition and no trait homed in `home`
+;; has claimed.
+(def- xar-t11-fresh-in-home ((base str) (home str) taken claims) -> str
+  (if (xar-t11-name-claimed-p base home taken claims)
+    (xar-t11-fresh-in-home-loop base 2 home taken claims)
+    base))
+
+;; Fresh shared-function names for a trait's defaults, threading the per-home claim set so two
+;; same-name traits whose functions land in one scope never claim the same name.
+(def- xar-t11-fresh-names ((base str) (home str) ms taken claims acc)
+  (if (null ms)
+    (values (reverse acc) claims)
+    (let ((nm (xar-t11-fresh-in-home (cat base "-default-" (car ms)) home taken claims)))
+      (xar-t11-fresh-names base home (cdr ms) taken
+        (put claims (cat home "|" (xar-name-norm nm)) t) (cons (sym nm) acc)))))
+
+;; Give each default of a trait a collision-free shared function name, recorded as
+;; `(:alien-default-fn m name)` markers appended to the trait form; returns the marked trait and the
+;; per-home claim set extended with the names it minted.
+(def- xar-t11-name-defaults (f taken claims (scope str) (tkey str) homes)
+  (bind (traw _tv) (xar-trait-hdr f)
+    (let ((ms (xar-trait-default-lows f))
+          (home (map-get-or homes tkey scope)))
+      (bind (names claims2) (xar-t11-fresh-names (string-downcase traw) home ms taken claims nil)
+        (values
+          (xar-append-fast f
+            (xar-append-fast
+              (xar-map-list (xar-zip-pairs ms names nil) (lambda (p) (list (sym ":alien-default-fn") (sym (car p)) (cdr p))))
+              (cons (list (sym ":alien-default-home") home)
+                (xar-map-list (xar-zip-pairs ms names nil)
+                  (lambda (p) (list (sym ":alien-default-ref") (sym (car p)) (xar-t11-scoped-ref (cdr p) home scope)))))))
+          claims2)))))
+
+;; Pair two lists element-wise into `(a . b)` conses.
+(def- xar-zip-pairs (xs ys acc)
+  (if (or (not (pairp xs)) (not (pairp ys))) (reverse acc) (xar-zip-pairs (cdr xs) (cdr ys) (cons (cons (car xs) (car ys)) acc))))
+
+;; Home scope a marked trait recorded for its shared default functions.
+(def- xar-trait-default-home (tf) -> str
+  (let ((hit (car (xar-filter (cddr tf) (lambda (x) (and (xar-t11-marker-p x) (equal (str (car x)) ":alien-default-home")))))))
+    (if (and (pairp hit) (pairp (cdr hit))) (cadr hit) "")))
+
+;; Rewrite every defaulting trait (top level and inside inline modules) with its default-name
+;; markers, and collect the rewritten traits into a `canonical-key -> trait-form` table; the claimed
+;; name set is threaded so names minted in one scope stay distinct from those minted in another.
+(def- xar-t11-mark-traits (forms taken (scope str) homes tbl claims acc)
+  (if (not (pairp forms))
+    (values (reverse acc) tbl claims)
+    (let ((f (car forms)))
+      (cond
+        ((and (xar-trait-form-p f) (not (null (xar-trait-defaults f))))
+         (bind (traw _tv) (xar-trait-hdr f)
+           (let ((tkey (xar-t11-decl-key traw scope)))
+             (bind (nf claims2) (xar-t11-name-defaults f taken claims scope tkey homes)
+               (xar-t11-mark-traits (cdr forms) taken scope homes (put tbl tkey nf) claims2 (cons nf acc))))))
+        ((and (pairp f) (symbolp (car f)) (equal (str (car f)) "module") (pairp (cdr f)))
+         (bind (body tbl2 claims2) (xar-t11-mark-traits (cddr f) taken (cat scope "/" (string-downcase (str (cadr f)))) homes tbl claims nil)
+           (xar-t11-mark-traits (cdr forms) taken scope homes tbl2 claims2 (cons (cons (car f) (cons (cadr f) body)) acc))))
+        (t (xar-t11-mark-traits (cdr forms) taken scope homes tbl claims (cons f acc)))))))
+
+;; Set of the canonical keys of every defaulting trait (top level and in modules).
+(def- xar-t11-dflt-keys (forms (scope str) acc)
+  (cond
+    ((not (pairp forms)) acc)
+    ((and (xar-trait-form-p (car forms)) (not (null (xar-trait-defaults (car forms)))))
+     (xar-t11-dflt-keys (cdr forms) scope (bind (traw _tv) (xar-trait-hdr (car forms)) (put acc (xar-t11-decl-key traw scope) t))))
+    ((and (pairp (car forms)) (symbolp (car (car forms))) (equal (str (car (car forms))) "module") (pairp (cdr (car forms))))
+     (xar-t11-dflt-keys (cdr forms) scope
+       (xar-t11-dflt-keys (cddr (car forms)) (cat scope "/" (string-downcase (str (cadr (car forms)))))  acc)))
+    (t (xar-t11-dflt-keys (cdr forms) scope acc))))
+
+;; Complete one impl with stubs for the defaults it omits plus the marker naming them.
+(def- xar-t11-fill-impl (f tbl (scope str))
+  (bind (traw ty) (xar-impl-hdr f)
+    (let* ((tkey (xar-t11-resolve-key traw scope tbl))
+           (tf (if (null tkey) nil (get tbl tkey))))
+      (if (null tf)
+        f
+        (let* ((have (xar-map-list (xar-impl-members f) (lambda (d) (string-downcase (xar-impl-member-name d)))))
+               (miss (xar-filter (xar-trait-defaults tf)
+                       (lambda (d) (not (xar-str-in-list-p (string-downcase (str (cadr d))) have))))))
+          (if (null miss)
+            f
+            (xar-append-fast f
+              (cons (cons (sym ":alien-default-stubs")
+                      (xar-map-list miss (lambda (d) (string-downcase (str (cadr d))))))
+                (cons (cons (sym ":alien-default-mono")
+                        (xar-map-list (xar-filter miss (lambda (d) (xar-default-mono-p tf d))) (lambda (d) (string-downcase (str (cadr d))))))
+                  (xar-map-list miss (lambda (d) (xar-trait-default-stub tf d ty scope))))))))))))
+
+;; Shared default functions of the defaulting traits homed in one scope (a return-only type variable
+;; default has no callable shared generic in C++20 or Go, whose impls carry its body instead).
+(def- xar-t11-scope-default-fns (tlows tbl (lang str) acc)
+  (if (null tlows)
+    (reverse acc)
+    (let ((tf (get tbl (car tlows))))
+      (xar-t11-scope-default-fns (cdr tlows) tbl lang
+        (xar-rev-append
+          (xar-map-list (xar-filter (xar-trait-defaults tf)
+                          (lambda (d) (not (and (xar-str-eq2 lang "cpp" "go") (xar-default-mono-p tf d)))))
+            (lambda (d) (xar-trait-default-fn-def tf d lang)))
+          acc)))))
+
+;; Scope (`""` for the top level, else the module path) where each defaulting trait's shared functions
+;; live: beside its last impl, where its forwarders are emitted, else beside the trait itself.
+(def- xar-t11-home-scopes (forms (scope str) tbl acc)
+  (if (not (pairp forms))
+    acc
+    (let ((f (car forms)))
+      (xar-t11-home-scopes (cdr forms) scope tbl
+        (cond
+          ((and (xar-trait-form-p f) (not (null (xar-trait-defaults f))))
+           (bind (traw _tv) (xar-trait-hdr f)
+             (let ((k (xar-t11-decl-key traw scope)))
+               (if (has acc (cat "i:" k)) acc (put acc k scope)))))
+          ((xar-impl-form-p f)
+           (bind (traw _ty) (xar-impl-hdr f)
+             (let ((k (xar-t11-resolve-key traw scope tbl)))
+               (if (null k) acc (put (put acc k scope) (cat "i:" k) t)))))
+          ((and (pairp f) (symbolp (car f)) (equal (str (car f)) "module") (pairp (cdr f)))
+           (xar-t11-home-scopes (cddr f) (cat scope "/" (string-downcase (str (cadr f)))) tbl acc))
+          (t acc))))))
+
+;; Traits whose shared default functions are homed in `scope`.
+(def- xar-t11-scope-traits (homes (scope str) tbl)
+  (xar-filter (map-keys tbl) (lambda (k) (equal (map-get-or homes k "") scope))))
+
+;; Fill impls and append each scope's shared default functions at the end of that scope (the top
+;; level or an inline module body), keeping positional docblock indices aligned. Rust renders
+;; defaults inside the trait and gets stubs only.
+(def- xar-t11-fill-scope (forms tbl (lang str) (scope str) homes)
+  (let ((filled (xar-map-list forms
+                  (lambda (f)
+                    (cond
+                      ((xar-impl-form-p f) (xar-t11-fill-impl f tbl scope))
+                      ((and (pairp f) (symbolp (car f)) (equal (str (car f)) "module") (pairp (cdr f)))
+                       (cons (car f) (cons (cadr f) (xar-t11-fill-scope (cddr f) tbl lang
+                                                      (cat scope "/" (string-downcase (str (cadr f)))) homes))))
+                      (t f))))))
+    (if (equal lang "rust")
+      filled
+      (xar-append-fast filled (xar-t11-scope-default-fns (xar-t11-scope-traits homes scope tbl) tbl lang nil)))))
+
+;; Wave-T11 pre-pass: name each default's shared function collision-free, stub omitted default
+;; methods into every impl (descending into inline modules) and home the shared functions.
+(def xar-t11-desugar (forms (lang str))
+  (let* ((taken (xar-user-norms forms))
+         (homes (xar-t11-home-scopes forms "" (xar-t11-dflt-keys forms "" (map)) (map))))
+    (bind (marked tbl _claims) (xar-t11-mark-traits forms taken "" homes (map) (map) nil)
+      (if (fx= (len (map-keys tbl)) 0)
+        forms
+        (xar-t11-fill-scope marked tbl lang "" homes)))))
+
+;; ---- Wave-T11 exact numerics: `int` / `num` checked arithmetic (shared AST pass) ----
+
+;; Numeric kind of a type annotation: `int` for the exact integer, `num` for any number (`number` is
+;; its alias), else `nil`.
+(def xar-num-kind-of-type (ty)
+  (if (symbolp ty)
+    (let ((s (string-downcase (str ty))))
+      (cond
+        ((equal s "int") 'int)
+        ((xar-str-eq2 s "num" "number") 'num)
+        (t nil)))
+    nil))
+
+;; Walk every form for an `int`, `num` or `number` symbol outside call-head and quoted positions,
+;; returning `(values uses-int uses-num)` straight from the AST (comments and strings never count).
+(def xar-num-type-uses (forms)
+  (xar-num-uses-loop forms nil nil))
+
+;; Worklist walk of `xar-num-type-uses`.
+(def- xar-num-uses-loop (todo ui un)
+  (cond
+    ((null todo) (values ui un))
+    ((not (pairp todo)) (values ui un))
+    (t
+     (let ((x (car todo)))
+       (cond
+         ((symbolp x)
+          (let ((k (xar-num-kind-of-type x)))
+            (xar-num-uses-loop (cdr todo) (or ui (eq k 'int)) (or un (eq k 'num)))))
+         ((and (pairp x) (symbolp (car x)) (xar-str-eq2 (str (car x)) "quote" "quasiquote"))
+          (xar-num-uses-loop (cdr todo) ui un))
+         ((and (pairp x) (symbolp (car x)))
+          (xar-num-uses-loop (xar-append-fast (xar-strip-nonlist0 (cdr x)) (cdr todo)) ui un))
+         ((pairp x) (xar-num-uses-loop (xar-append-fast (xar-strip-nonlist0 x) (cdr todo)) ui un))
+         (t (xar-num-uses-loop (cdr todo) ui un)))))))
+
+;; Proper-list prefix of a possibly dotted list.
+(def- xar-strip-nonlist0 (xs)
+  (if (pairp xs) (cons (car xs) (xar-strip-nonlist0 (cdr xs))) nil))
+
+;; Header name of a definition form, lowercased, or `""`.
+(def- xar-np-def-name (f) -> str
+  (let ((h (cadr f)))
+    (cond
+      ((symbolp h) (string-downcase (str h)))
+      ((and (pairp h) (symbolp (car h))) (string-downcase (str (car h))))
+      (t ""))))
+
+;; True for a `def`/`def-`/`defun`/`defun-local` form with a parameter list.
+(def- xar-np-def-p (f) -> bool
+  (and (pairp f) (symbolp (car f))
+       (or (xar-str-eq2 (str (car f)) "def" "def-") (xar-str-eq2 (str (car f)) "defun" "defun-local"))
+       (pairp (cdr f)) (pairp (cddr f))))
+
+;; Return kind and per-parameter kinds of a definition, the call-site facts the pass needs.
+(def- xar-np-sig (f)
+  (let* ((params (car (cddr f)))
+         (rest (cdr (cddr f)))
+         (rk (if (and (pairp rest) (symbolp (car rest)) (xar-str-eq2 (str (car rest)) "->" "|->|") (pairp (cdr rest)))
+               (xar-num-kind-of-type (cadr rest))
+               nil)))
+    (vec rk (xar-np-param-kinds params nil))))
+
+;; Kinds of a parameter list (stopping at `&rest`, whose collected list is never numeric).
+(def- xar-np-param-kinds (params acc)
+  (cond
+    ((not (pairp params)) (reverse acc))
+    ((and (symbolp (car params)) (equal (string-downcase (str (car params))) "&rest")) (reverse acc))
+    ((and (pairp (car params)) (pairp (cdr (car params))))
+     (xar-np-param-kinds (cdr params) (cons (xar-num-kind-of-type (cadr (car params))) acc)))
+    (t (xar-np-param-kinds (cdr params) (cons nil acc)))))
+
+;; Collect `fn-low -> #(ret-kind param-kinds)` for every definition (top level and in modules).
+(def- xar-np-ftbl (forms tbl)
+  (cond
+    ((not (pairp forms)) tbl)
+    ((xar-np-def-p (car forms))
+     (xar-np-ftbl (cdr forms) (put tbl (xar-np-def-name (car forms)) (xar-np-sig (car forms)))))
+    ((and (pairp (car forms)) (symbolp (car (car forms))) (equal (str (car (car forms))) "module"))
+     (xar-np-ftbl (cdr forms) (xar-np-ftbl (cddr (car forms)) tbl)))
+    (t (xar-np-ftbl (cdr forms) tbl))))
+
+;; Bind typed parameters to their numeric kinds and shadow untyped ones.
+(def- xar-np-bind-params (params env)
+  (cond
+    ((not (pairp params)) env)
+    ((symbolp (car params)) (xar-np-bind-params (cdr params) (del env (string-downcase (str (car params))))))
+    ((and (pairp (car params)) (symbolp (car (car params))) (pairp (cdr (car params))))
+     (let ((k (xar-num-kind-of-type (cadr (car params))))
+           (nm (string-downcase (str (car (car params))))))
+       (xar-np-bind-params (cdr params) (if (null k) (del env nm) (put env nm k)))))
+    (t (xar-np-bind-params (cdr params) env))))
+
+;; Helper symbol for one checked operation (`al-int-add`, `al-num-mul`, ...).
+(def- xar-np-op-sym ((kind str) (op str))
+  (sym (cat "al-" kind "-" (xar-np-op-name op))))
+
+;; Name of an arithmetic operator inside a helper symbol.
+(def- xar-np-op-name ((op str)) -> str
+  (cond ((equal op "+") "add") ((equal op "-") "sub") (t "mul")))
+
+;; Fold operands left-associatively into nested binary helper calls.
+(def- xar-np-fold (hs args)
+  (if (null (cdr args))
+    (car args)
+    (xar-np-fold hs (cons (list hs (car args) (cadr args)) (cddr args)))))
+
+;; Wrap a Rust value bound for a `num` slot in `al-num-from` unless it is already a `num`.
+(def- xar-np-num-arg (e k (lang str))
+  (if (and (equal lang "rust") (not (eq k 'num))) (list (sym "al-num-from") e) e))
+
+;; Rewrite a list of expressions, returning `(values exprs kinds)`.
+(def- xar-np-list (xs env ftbl (lang str) acc-e acc-k)
+  (if (not (pairp xs))
+    (values (reverse acc-e) (reverse acc-k))
+    (bind (e k) (xar-np-expr (car xs) env ftbl lang)
+      (xar-np-list (cdr xs) env ftbl lang (cons e acc-e) (cons k acc-k)))))
+
+;; Rewrite call arguments for a callee whose parameters have numeric kinds (Rust `num` slots).
+(def- xar-np-call-args (es ks pks (lang str) acc)
+  (cond
+    ((null es) (reverse acc))
+    (t (xar-np-call-args (cdr es) (cdr ks) (if (pairp pks) (cdr pks) nil) lang
+         (cons (if (and (pairp pks) (eq (car pks) 'num)) (xar-np-num-arg (car es) (car ks) lang) (car es)) acc)))))
+
+;; Rewrite `let`/`let*`/`par-let` bindings, threading numeric kinds into the body environment.
+(def- xar-np-bindings (bs env0 env ftbl (lang str) (seq bool) acc)
+  (if (not (pairp bs))
+    (values (reverse acc) env)
+    (let ((b (car bs)))
+      (if (not (and (pairp b) (pairp (cdr b))))
+        (xar-np-bindings (cdr bs) env0 env ftbl lang seq (cons b acc))
+        (let* ((lhs (car b))
+               (typed (and (pairp lhs) (symbolp (car lhs)) (pairp (cdr lhs))))
+               (nm (cond (typed (string-downcase (str (car lhs)))) ((symbolp lhs) (string-downcase (str lhs))) (t "")))
+               (dk (if typed (xar-num-kind-of-type (cadr lhs)) nil)))
+          (bind (ie ik) (xar-np-expr (cadr b) (if seq env env0) ftbl lang)
+            (let* ((k (if typed dk ik))
+                   (ie2 (if (eq dk 'num) (xar-np-num-arg ie ik lang) ie))
+                   (env2
+                     (cond
+                       ((equal nm "") env)
+                       ((null k) (del env nm))
+                       (t (put env nm k)))))
+              (xar-np-bindings (cdr bs) env0 env2 ftbl lang seq (cons (cons lhs (cons ie2 (cddr b))) acc)))))))))
+
+;; Rewrite one expression, returning `(values expr kind)`: arithmetic touching a `num` operand calls
+;; the checked `al-num-*` helpers in every non-JS target, arithmetic touching an `int` operand calls the
+;; checked `al-int-*` helpers in the fixed-width targets (Rust, Go, C++20), and Rust `num` slots get
+;; explicit conversions. JavaScript and TypeScript need none: BigInt and Number already behave so.
+(def xar-np-expr (e env ftbl (lang str))
+  (cond
+    ((and (symbolp e) (not (null e)) (not (eq e t)))
+     (values e (map-get-or env (string-downcase (str e)) nil)))
+    ((not (pairp e)) (values e nil))
+    ((not (symbolp (car e)))
+     (bind (es _ks) (xar-np-list e env ftbl lang nil nil) (values es nil)))
+    (t
+     (let ((hn (string-downcase (str (car e)))))
+       (cond
+         ((xar-str-eq2 hn "quote" "quasiquote") (values e nil))
+         ((and (or (equal hn "+") (equal hn "-") (equal hn "*")) (pairp (cdr e)) (xar-proper-list-p e))
+          (bind (es ks) (xar-np-list (cdr e) env ftbl lang nil nil)
+            (let* ((has-num (xar-str-in-list-p "num" (xar-map-list ks (lambda (k) (if (null k) "" (str k))))))
+                   (has-int (xar-str-in-list-p "int" (xar-map-list ks (lambda (k) (if (null k) "" (str k))))))
+                   (fixed (xar-str-eq2 lang "rust" "go") )
+                   (int-ok (or fixed (equal lang "cpp")))
+                   (args (if (and (equal hn "-") (null (cdr es))) (cons 0 es) es)))
+              (cond
+                (has-num (values (xar-np-fold (xar-np-op-sym "num" hn) args) 'num))
+                ((and has-int int-ok) (values (xar-np-fold (xar-np-op-sym "int" hn) args) 'int))
+                (has-int (values (cons (car e) es) 'int))
+                (t (values (cons (car e) es) nil))))))
+         ((and (equal lang "go") (or (xar-str-eq2 hn "<" ">") (xar-str-eq2 hn "<=" ">=")) (pairp (cdr e)) (pairp (cddr e)) (null (cdr (cddr e))))
+          (bind (es ks) (xar-np-list (cdr e) env ftbl lang nil nil)
+            (if (or (eq (car ks) 'num) (eq (cadr ks) 'num))
+              (values (cons (sym (cat "al-num-" (cond ((equal hn "<") "lt") ((equal hn ">") "gt") ((equal hn "<=") "le") (t "ge")))) es) nil)
+              (values (cons (car e) es) nil))))
+         ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (pairp (cdr e)) (xar-proper-list-p (cadr e)))
+          (bind (bs env2) (xar-np-bindings (cadr e) env env ftbl lang (equal hn "let*") nil)
+            (bind (body ks) (xar-np-list (cddr e) env2 ftbl lang nil nil)
+              (values (cons (car e) (cons bs body)) (if (null ks) nil (xar-list-last ks))))))
+         ((and (equal hn "lambda") (pairp (cdr e)))
+          (bind (body _ks) (xar-np-list (cddr e) (xar-np-bind-params (cadr e) env) ftbl lang nil nil)
+            (values (cons (car e) (cons (cadr e) body)) nil)))
+         ((xar-np-def-p e) (values (xar-np-def e env ftbl lang) nil))
+         ((and (equal hn "if") (pairp (cdr e)))
+          (bind (es ks) (xar-np-list (cdr e) env ftbl lang nil nil)
+            (values (cons (car e) es) (if (pairp (cdr ks)) (or (cadr ks) (if (pairp (cddr ks)) (car (cddr ks)) nil)) nil))))
+         ((equal hn "progn")
+          (bind (es ks) (xar-np-list (cdr e) env ftbl lang nil nil)
+            (values (cons (car e) es) (if (null ks) nil (xar-list-last ks)))))
+         ((has ftbl hn)
+          (bind (es ks) (xar-np-list (cdr e) env ftbl lang nil nil)
+            (let ((sig (get ftbl hn)))
+              (values (cons (car e) (xar-np-call-args es ks (at sig 1) lang nil)) (at sig 0)))))
+         ((xar-proper-list-p e)
+          (bind (es _ks) (xar-np-list (cdr e) env ftbl lang nil nil) (values (cons (car e) es) nil)))
+         (t (values e nil)))))))
+
+;; Rewrite one definition's body under its typed parameters, converting a Rust `num` function's
+;; non-`num` tail value with `al-num-from`.
+(def xar-np-def (f env ftbl (lang str))
+  (let* ((params (car (cddr f)))
+         (rest (cdr (cddr f)))
+         (has-ret (and (pairp rest) (symbolp (car rest)) (xar-str-eq2 (str (car rest)) "->" "|->|") (pairp (cdr rest))))
+         (rk (if has-ret (xar-num-kind-of-type (cadr rest)) nil))
+         (pre (if has-ret (list (car rest) (cadr rest)) nil))
+         (tail (if has-ret (cddr rest) rest))
+         (env2 (xar-np-bind-params params env)))
+    (bind (es ks) (xar-np-list tail env2 ftbl lang nil nil)
+      (let ((es2 (if (and (eq rk 'num) (equal lang "rust") (pairp es) (not (eq (xar-list-last ks) 'num)))
+                   (xar-append-fast (xar-np-butlast es nil) (list (list (sym "al-num-from") (xar-list-last es))))
+                   es)))
+        (cons (car f) (cons (cadr f) (cons params (xar-append-fast pre es2))))))))
+
+;; All elements of a proper list except its last.
+(def- xar-np-butlast (xs acc)
+  (if (or (null xs) (null (cdr xs))) (reverse acc) (xar-np-butlast (cdr xs) (cons (car xs) acc))))
+
+;; Rewrite the definitions of one scope: top-level and module definitions, impl members and trait
+;; default bodies.
+(def- xar-np-forms (forms ftbl (lang str))
+  (xar-map-list forms
+    (lambda (f)
+      (cond
+        ((xar-np-def-p f) (xar-np-def f (map) ftbl lang))
+        ((and (pairp f) (symbolp (car f)) (xar-str-eq2 (str (car f)) "impl" "trait") (pairp (cdr f)))
+         (cons (car f) (cons (cadr f) (xar-map-list (cddr f) (lambda (d) (if (xar-np-def-p d) (xar-np-def d (map) ftbl lang) d))))))
+        ((and (pairp f) (symbolp (car f)) (equal (str (car f)) "module") (pairp (cdr f)))
+         (cons (car f) (cons (cadr f) (xar-np-forms (cddr f) ftbl lang))))
+        (t f)))))
+
+;; Wave-T11 numeric pass: route arithmetic on `int` / `num` values through checked helpers so no
+;; target silently wraps or mixes an exact integer with an f64 (only when the program uses them).
+(def xar-t11-num-pass (forms (lang str))
+  (if (xar-str-eq2 lang "js" "ts")
+    forms
+    (bind (ui un) (xar-num-type-uses forms)
+      (if (not (or ui un))
+        forms
+        (xar-np-forms forms (xar-np-ftbl forms (map)) lang)))))
+
+;; Stable reorder moving dispatch entries whose head label (read by `label-of`) is `num`/`number`
+;; after all others, so the any-number impl never shadows an `int`, `i64` or `f64` impl.
+(def xar-num-impls-last (xs label-of)
+  (xar-append-fast (xar-filter xs (lambda (x) (not (xar-str-eq2 (funcall label-of x) "num" "number"))))
+    (xar-filter xs (lambda (x) (xar-str-eq2 (funcall label-of x) "num" "number")))))
+
+;; ---- Wave-T11 pipeline glue: desugaring, numeric pass, collision-free synthesized names ----
+
+;; Prepare a program for one target: desugar default methods, route `int`/`num` arithmetic through
+;; checked helpers, and return `(values forms info)`, where `info` maps `norms` (user names), `ui` /
+;; `un` (whether `int` / `num` types appear) and `helpers` (checked helpers called) read off the AST.
+(def xar-t11-prepare (forms (lang str))
+  (let ((norms (xar-user-norms forms)))
+    (bind (ui un) (xar-num-type-uses forms)
+      (let ((out (xar-t11-num-pass (xar-t11-desugar forms lang) lang)))
+        (values out (put (put (put (put (map) "norms" norms) "ui" ui) "un" un) "helpers" (xar-t11-helper-uses out (map))))))))
+
+;; Set of checked-helper stems (`int_add`, `num_from`, ...) called anywhere in the prepared forms,
+;; read from call heads only, so a string or comment naming a helper never emits it.
+(def- xar-t11-helper-uses (todo acc)
+  (cond
+    ((not (pairp todo)) acc)
+    ((not (pairp (car todo))) (xar-t11-helper-uses (cdr todo) acc))
+    (t
+     (let* ((x (car todo))
+            (hd (car x))
+            (acc2 (if (and (symbolp hd) (not (null (xar-t11-helper-op (str hd)))))
+                    (put acc (xar-t11-helper-stem (str hd)) t)
+                    acc)))
+       (if (and (symbolp hd) (xar-str-eq2 (str hd) "quote" "quasiquote"))
+         (xar-t11-helper-uses (cdr todo) acc2)
+         (xar-t11-helper-uses (xar-append-fast (xar-strip-nonlist0 x) (cdr todo)) acc2))))))
+
+;; Helper stem of a checked helper symbol (`al-int-add` -> `int_add`).
+(def- xar-t11-helper-stem ((nm str)) -> str
+  (let* ((rest (sub nm 3 (len nm)))
+         (d (string-find rest "-" 0)))
+    (cat (sub rest 0 d) "_" (sub rest (fx+ d 1) (len rest)))))
+
+;; Record the user-name set, the AST facts and the collision-free numeric type names of one target.
+(def xar-t11-stbl (stbl info (lang str))
+  (let* ((norms (get info "norms"))
+         (s0 (put (put (put (put (if (null stbl) (map) stbl) "__user_norms" norms) "__t11_uses_int" (get info "ui"))
+                         "__t11_uses_num" (get info "un"))
+               "__t11_helpers" (get info "helpers")))
+         (int-base (if (equal lang "rust") "AlienInt" "AlInt")))
+    (put (put s0 "__t11_int_name" (xar-fresh-name int-base norms))
+      "__t11_num_name" (xar-fresh-name "AlienNum" norms))))
+
+;; Collision-free spelling of a synthesized top-level name in the target (`OrdDefaults`, `Ord_i64`).
+(def xar-t11-fresh ((base str) stbl) -> str
+  (xar-fresh-name base (if (null stbl) nil (get stbl "__user_norms"))))
+
+;; Rendered name of the exact-integer type alias in Rust, Go and C++20.
+(def xar-t11-int-name (stbl (lang str)) -> str
+  (map-get-or (if (null stbl) (map) stbl) "__t11_int_name" (if (equal lang "rust") "AlienInt" "AlInt")))
+
+;; Rendered name of the Rust any-number type.
+(def xar-t11-num-name (stbl) -> str
+  (map-get-or (if (null stbl) (map) stbl) "__t11_num_name" "AlienNum"))
+
+;; Exact-numeric preamble of one target: the `int`/`num` type aliases the program's types use and the
+;; checked helpers the prepared AST calls, each stating the target's limit so no answer is silently wrong.
+(def xar-t11-num-prelude ((lang str) stbl) -> str
+  (let* ((used (map-get-or (if (null stbl) (map) stbl) "__t11_helpers" (map)))
+         (any-num (or (has used "num_add") (has used "num_sub") (has used "num_mul") (has used "num_from")
+                      (has used "num_lt") (has used "num_gt") (has used "num_le") (has used "num_ge")))
+         (any-int (or (has used "int_add") (has used "int_sub") (has used "int_mul")))
+         (ui (or any-int any-num (and (not (null stbl)) (get stbl "__t11_uses_int"))))
+         (un (or any-num (and (not (null stbl)) (get stbl "__t11_uses_num")))))
+    (cond
+      ((equal lang "rust") (xar-t11-rust-prelude stbl ui un any-int any-num))
+      ((equal lang "cpp") (xar-t11-cpp-prelude stbl ui any-int any-num))
+      ((equal lang "go") (xar-t11-go-prelude stbl ui any-int any-num used))
+      ((equal lang "py") (if any-num (xar-t11-py-num-helpers) ""))
+      (t ""))))
+
+;; Rust `int`/`num` aliases and checked helpers: `int` is `i128`, `num` an enum of exact integer or f64.
+(def- xar-t11-rust-prelude (stbl ui un any-int any-num) -> str
+  (let ((iname (xar-t11-int-name stbl "rust"))
+        (nname (xar-t11-num-name stbl)))
+    (cat
+      (if (or ui un)
+        (cat "// Alien `int` is an exact integer; this Rust view spells it i128 (" iname "): int arithmetic is checked and\n"
+          "// panics past the i128 range, and an integer literal outside it is a compile error.\n"
+          "pub type " iname " = i128;\n")
+        "")
+      (if (or any-int any-num un)
+        (cat (xar-t11-rust-int-fn "add" "checked_add" iname) (xar-t11-rust-int-fn "sub" "checked_sub" iname)
+          (xar-t11-rust-int-fn "mul" "checked_mul" iname))
+        "")
+      (if un
+        (cat "// Alien `num` is any number: an exact integer or an f64; mixing the two in arithmetic or a comparison panics,\n"
+          "// as Alien raises a type error.\n"
+          "#[derive(Debug, Clone, Copy, PartialEq)]\n"
+          "pub enum " nname " {\n    Int(" iname "),\n    F64(f64),\n}\n"
+          (xar-t11-rust-from nname "i32" (cat "Int(x as " iname ")")) (xar-t11-rust-from nname "i64" (cat "Int(x as " iname ")"))
+          (xar-t11-rust-from nname "i128" "Int(x)") (xar-t11-rust-from nname "f64" "F64(x)")
+          "impl PartialOrd for " nname " {\n"
+          "    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {\n"
+          "        match (self, o) {\n"
+          "            (" nname "::Int(a), " nname "::Int(b)) => a.partial_cmp(b),\n"
+          "            (" nname "::F64(a), " nname "::F64(b)) => a.partial_cmp(b),\n"
+          "            _ => panic!(\"Alien num comparison: cannot mix int and f64\"),\n"
+          "        }\n    }\n}\n"
+          "impl std::fmt::Display for " nname " {\n"
+          "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n"
+          "        match self {\n            " nname "::Int(v) => write!(f, \"{}\", v),\n            " nname "::F64(v) => write!(f, \"{:?}\", v),\n        }\n    }\n}\n"
+          "pub fn al_num_from<T: Into<" nname ">>(x: T) -> " nname " {\n    x.into()\n}\n"
+          "pub fn al_num_arith(a: " nname ", b: " nname ", op: char) -> " nname " {\n"
+          "    match (a, b) {\n"
+          "        (" nname "::Int(x), " nname "::Int(y)) => " nname "::Int(match op { '+' => al_int_add(x, y), '-' => al_int_sub(x, y), _ => al_int_mul(x, y) }),\n"
+          "        (" nname "::F64(x), " nname "::F64(y)) => " nname "::F64(match op { '+' => x + y, '-' => x - y, _ => x * y }),\n"
+          "        _ => panic!(\"Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)\"),\n"
+          "    }\n}\n"
+          (xar-t11-rust-num-fn "add" "+" "Add" nname) (xar-t11-rust-num-fn "sub" "-" "Sub" nname) (xar-t11-rust-num-fn "mul" "*" "Mul" nname))
+        "")
+      (if (or ui un) "\n" ""))))
+
+;; One checked Rust `int` helper.
+(def- xar-t11-rust-int-fn ((op str) (chk str) (iname str)) -> str
+  (cat "pub fn al_int_" op "(a: impl Into<" iname ">, b: impl Into<" iname ">) -> " iname " {\n"
+    "    a.into()." chk "(b.into()).expect(\"Alien int overflow: exceeds the Rust view's i128 range\")\n}\n"))
+
+;; One `From` conversion into the Rust `num` enum.
+(def- xar-t11-rust-from ((nname str) (src str) (a str)) -> str
+  (cat "impl From<" src "> for " nname " {\n    fn from(x: " src ") -> Self {\n        " nname "::" a "\n    }\n}\n"))
+
+;; One Rust `num` helper plus its operator impl.
+(def- xar-t11-rust-num-fn ((op str) (sym-op str) (tr str) (nname str)) -> str
+  (cat "pub fn al_num_" op "(a: impl Into<" nname ">, b: impl Into<" nname ">) -> " nname " {\n"
+    "    al_num_arith(a.into(), b.into(), '" sym-op "')\n}\n"
+    "impl std::ops::" tr " for " nname " {\n    type Output = " nname ";\n"
+    "    fn " op "(self, o: " nname ") -> " nname " {\n        al_num_arith(self, o, '" sym-op "')\n    }\n}\n"))
+
+;; C++20 `int` alias and checked helpers: `int` is a 64-bit `AlInt`, `num` an `AlVal`.
+(def- xar-t11-cpp-prelude (stbl ui any-int any-num) -> str
+  (let ((iname (xar-t11-int-name stbl "cpp")))
+    (cat
+      (if ui
+        (cat "// Alien `int` is an exact integer; this C++20 view spells it as 64-bit " iname ": int arithmetic is checked and\n"
+          "// throws std::overflow_error past the int64_t range, as does evaluating an integer literal beyond it.\n"
+          "using " iname " = int64_t;\n")
+        "")
+      (if (or any-int any-num)
+        (cat (xar-t11-cpp-int-fn "add" iname) (xar-t11-cpp-int-fn "sub" iname) (xar-t11-cpp-int-fn "mul" iname))
+        "")
+      (if any-num
+        (cat "// Alien `num` (any number) is an AlVal holding an int64_t or a double; mixing the two in arithmetic\n"
+          "// throws std::domain_error, as Alien raises a type error.\n"
+          "[[nodiscard]] inline AlVal al_num_arith(const AlVal& a, const AlVal& b, char op) {\n"
+          "  if (a.is_int() && b.is_int()) return AlVal(op == '+' ? al_int_add(a.iv, b.iv) : op == '-' ? al_int_sub(a.iv, b.iv) : al_int_mul(a.iv, b.iv));\n"
+          "  if (a.is_f64() && b.is_f64()) return AlVal(op == '+' ? a.fv + b.fv : op == '-' ? a.fv - b.fv : a.fv * b.fv);\n"
+          "  throw std::domain_error(\"Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)\");\n"
+          "}\n"
+          "[[nodiscard]] inline AlVal al_num_add(const AlVal& a, const AlVal& b) { return al_num_arith(a, b, '+'); }\n"
+          "[[nodiscard]] inline AlVal al_num_sub(const AlVal& a, const AlVal& b) { return al_num_arith(a, b, '-'); }\n"
+          "[[nodiscard]] inline AlVal al_num_mul(const AlVal& a, const AlVal& b) { return al_num_arith(a, b, '*'); }\n")
+        "")
+      (if ui "\n" ""))))
+
+;; One checked C++20 `int` helper.
+(def- xar-t11-cpp-int-fn ((op str) (iname str)) -> str
+  (cat "[[nodiscard]] inline " iname " al_int_" op "(" iname " a, " iname " b) {\n"
+    "  " iname " r;\n"
+    "  if (__builtin_" op "_overflow(a, b, &r)) throw std::overflow_error(\"Alien int overflow: exceeds the C++20 view's 64-bit range\");\n"
+    "  return r;\n}\n"))
+
+;; Go `int` alias and checked helpers: `int` is a 64-bit `AlInt`, `num` an `any`.
+(def- xar-t11-go-prelude (stbl ui any-int any-num used) -> str
+  (let ((iname (xar-t11-int-name stbl "go")))
+    (cat
+      (if ui
+        (cat "// Alien `int` is an exact integer; this Go view spells it as 64-bit " iname ": int arithmetic is checked and\n"
+          "// panics past the int64 range, and an integer literal beyond it is a compile error.\n"
+          "type " iname " = int64\n\n")
+        "")
+      (if (or any-int any-num)
+        (cat "func alIntAdd(a, b " iname ") " iname " {\n\tr := a + b\n\tif (b > 0 && r < a) || (b < 0 && r > a) {\n\t\tpanic(\"Alien int overflow: exceeds the Go view's 64-bit range\")\n\t}\n\treturn r\n}\n\n"
+          "func alIntSub(a, b " iname ") " iname " {\n\tr := a - b\n\tif (b < 0 && r < a) || (b > 0 && r > a) {\n\t\tpanic(\"Alien int overflow: exceeds the Go view's 64-bit range\")\n\t}\n\treturn r\n}\n\n"
+          "func alIntMul(a, b " iname ") " iname " {\n\tif a == 0 || b == 0 {\n\t\treturn 0\n\t}\n\tr := a * b\n"
+          "\tif r/b != a || (a == -1 && b == -1<<63) || (b == -1 && a == -1<<63) {\n\t\tpanic(\"Alien int overflow: exceeds the Go view's 64-bit range\")\n\t}\n\treturn r\n}\n\n")
+        "")
+      (if any-num
+        (cat "// Alien `num` (any number) is an any holding an int64 or a float64; mixing the two panics, as Alien raises a type error.\n"
+          "func alNumInt(x any) (" iname ", bool) {\n\tswitch v := x.(type) {\n\tcase int64:\n\t\treturn v, true\n\tcase int:\n\t\treturn " iname "(v), true\n\t}\n\treturn 0, false\n}\n\n"
+          "func alNumArith(a, b any, op byte) any {\n\tai, aok := alNumInt(a)\n\tbi, bok := alNumInt(b)\n\tif aok && bok {\n\t\tswitch op {\n\t\tcase '+':\n\t\t\treturn alIntAdd(ai, bi)\n\t\tcase '-':\n\t\t\treturn alIntSub(ai, bi)\n\t\t}\n\t\treturn alIntMul(ai, bi)\n\t}\n"
+          "\taf, afok := a.(float64)\n\tbf, bfok := b.(float64)\n\tif afok && bfok {\n\t\tswitch op {\n\t\tcase '+':\n\t\t\treturn af + bf\n\t\tcase '-':\n\t\t\treturn af - bf\n\t\t}\n\t\treturn af * bf\n\t}\n"
+          "\tpanic(\"Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)\")\n}\n\n"
+          "func alNumAdd(a, b any) any { return alNumArith(a, b, '+') }\n\n"
+          "func alNumSub(a, b any) any { return alNumArith(a, b, '-') }\n\n"
+          "func alNumMul(a, b any) any { return alNumArith(a, b, '*') }\n\n")
+        "")
+      (if (or (has used "num_lt") (has used "num_gt") (has used "num_le") (has used "num_ge"))
+        (cat "func alNumCmp(a, b any) int {\n\tai, aok := alNumInt(a)\n\tbi, bok := alNumInt(b)\n\tif aok && bok {\n\t\tif ai < bi {\n\t\t\treturn -1\n\t\t} else if ai > bi {\n\t\t\treturn 1\n\t\t}\n\t\treturn 0\n\t}\n"
+          "\taf, afok := a.(float64)\n\tbf, bfok := b.(float64)\n\tif afok && bfok {\n\t\tif af < bf {\n\t\t\treturn -1\n\t\t} else if af > bf {\n\t\t\treturn 1\n\t\t}\n\t\treturn 0\n\t}\n"
+          "\tpanic(\"Alien num comparison: cannot mix int and f64\")\n}\n\n"
+          "func alNumLt(a, b any) bool { return alNumCmp(a, b) < 0 }\n\n"
+          "func alNumGt(a, b any) bool { return alNumCmp(a, b) > 0 }\n\n"
+          "func alNumLe(a, b any) bool { return alNumCmp(a, b) <= 0 }\n\n"
+          "func alNumGe(a, b any) bool { return alNumCmp(a, b) >= 0 }\n\n")
+        ""))))
+
+;; Python checked `num` helpers: mixing an int with a float raises TypeError, as Alien does.
+(def- xar-t11-py-num-helpers () -> str
+  (cat "def _al_num_chk(a, b):  # Alien `num`: an exact int or a float; mixing the two is a type error as in Alien\n"
+    "    if isinstance(a, bool) or isinstance(b, bool) or (type(a) is float) != (type(b) is float):\n"
+    "        raise TypeError(\"Alien num arithmetic: cannot mix int and f64\")\n"
+    "def al_num_add(a, b): _al_num_chk(a, b); return a + b\n"
+    "def al_num_sub(a, b): _al_num_chk(a, b); return a - b\n"
+    "def al_num_mul(a, b): _al_num_chk(a, b); return a * b\n"))
+
+;; Erlang checked `num` helpers appended after the module's functions when the prepared AST calls them.
+(def xar-t11-erl-num-helpers (info) -> str
+  (if (not (let ((h (get info "helpers"))) (or (has h "num_add") (has h "num_sub") (has h "num_mul"))))
+    ""
+    (cat "%% Alien `num`: an exact integer or a float; mixing the two is a type error as in Alien\n"
+      "al_num_add(A, B) when is_integer(A), is_integer(B); is_float(A), is_float(B) -> A + B;\n"
+      "al_num_add(A, B) -> erlang:error({badarith, {cannot_mix_int_and_f64, A, B}}).\n\n"
+      "al_num_sub(A, B) when is_integer(A), is_integer(B); is_float(A), is_float(B) -> A - B;\n"
+      "al_num_sub(A, B) -> erlang:error({badarith, {cannot_mix_int_and_f64, A, B}}).\n\n"
+      "al_num_mul(A, B) when is_integer(A), is_integer(B); is_float(A), is_float(B) -> A * B;\n"
+      "al_num_mul(A, B) -> erlang:error({badarith, {cannot_mix_int_and_f64, A, B}}).\n\n")))
 
 ;; Parameter list, return marker and return type of a definition, the pieces a generated forwarder or
 ;; interface method reuses verbatim.
@@ -2596,7 +3649,7 @@
 ;; sigil).
 (def xar-known-prim-type-p (nm0)
   (bind (_ub nm) (xar-strip-bang nm0)
-    (or (equal nm "i64") (equal nm "int") (equal nm "fixnum")
+    (or (equal nm "i64") (equal nm "int") (equal nm "fixnum") (equal nm "num") (equal nm "number")
         (equal nm "f64") (equal nm "float")
         (equal nm "bool") (equal nm "boolean")
         (equal nm "str") (equal nm "string")
@@ -2942,8 +3995,12 @@
              ((and (not (null eff-tp)) (has eff-tp nm))
               (let ((hit (get eff-tp nm)))
                 (if (stringp hit) hit (xar-pascal-ident nm kw))))
-             ((or (equal nm "i64") (equal nm "int") (equal nm "fixnum"))
+             ((xar-str-eq2 nm "i64" "fixnum")
               (xar-lang-case lang "int" "bigint" "i64"))
+             ((equal nm "int")
+              (xar-lang-case lang "int" "bigint" (xar-t11-int-name stbl "rust")))
+             ((xar-str-eq2 nm "num" "number")
+              (xar-lang-case lang "int | float" "(bigint | number)" (xar-t11-num-name stbl)))
              ((xar-str-eq2 nm "f64" "float")
               (xar-lang-case lang "float" "number" "f64"))
              ((xar-str-eq2 nm "bool" "boolean") (if is-js "boolean" "bool"))
@@ -3973,8 +5030,16 @@
                                    (cat "__trait_" tkey) f)
                               (cat "__trait_pascal_" tkey) (xar-pascal-base-for traw cases))
                          "__has_traits" t)
-                    "__has_trait_decl" t)))
-      (xar-prescan-trait-methods tkey mod-pfx (xar-trait-methods f) s0 nil))))
+                    "__has_trait_decl" t))
+           (syn (xar-trait-synth-names f))
+           (s1 (if (null syn)
+                 s0
+                 (put s0 "__synth_defs" (xar-rev-set-add syn (map-get-or s0 "__synth_defs" (map)))))))
+      (xar-prescan-trait-methods tkey mod-pfx (xar-trait-methods f) s1 nil))))
+
+;; Add every string of a list to a set map, the shape `__synth_defs` keeps its names in.
+(def- xar-rev-set-add (xs m)
+  (if (null xs) m (xar-rev-set-add (cdr xs) (put m (car xs) t))))
 
 ;; Add a list of lowercased method names into an inline module's export map `exps`.
 (def xar-put-exp-list (ms exps)
@@ -4007,15 +5072,23 @@
         (xar-mod-put-def stbl mod-pfx (string-downcase fraw)) mod-pfx))))
 
 ;; Append one `impl` record (carrying its source module and import context) to its canonical trait's
-;; implementation list and register its expanded member names in `mod-pfx`.
+;; implementation list, mark the synthesized default stubs it inherits, and register its expanded
+;; member names in `mod-pfx`.
 (def xar-prescan-impl-ctx (f stbl mod-ctx mod-pfx)
-  (bind (traw _ty) (xar-impl-hdr f)
+  (bind (traw ty) (xar-impl-hdr f)
     (let* ((tkey (xar-resolve-trait-key-ctx traw mod-ctx stbl))
            (k (cat "__impls_" tkey))
            (prev (map-get-or stbl k nil))
            (rec (vec f mod-pfx (xar-ctx-aliases mod-ctx) (xar-ctx-unqual mod-ctx)))
-           (s0 (put (put stbl k (xar-append-fast prev (list rec))) "__has_traits" t)))
-      (xar-prescan-impl-names (xar-impl-renamed-members-in f tkey mod-pfx) s0 mod-pfx))))
+           (s0 (put (put stbl k (xar-append-fast prev (list rec))) "__has_traits" t))
+           (s1 (xar-mark-stub-defs (xar-impl-default-stub-lows f)
+                 (xar-impl-base-raw-in tkey mod-pfx ty) s0)))
+      (xar-prescan-impl-names (xar-impl-renamed-members-in f tkey mod-pfx) s1 mod-pfx))))
+
+;; Record the expanded names of an impl's synthesized default stubs (`ord-i64-le`) under
+;; `__stub_def_<name>`, so annotations can leave them out.
+(def- xar-mark-stub-defs (lows (base str) stbl)
+  (if (null lows) stbl (xar-mark-stub-defs (cdr lows) base (put stbl (cat "__stub_def_" base "-" (car lows)) t))))
 
 ;; Trait declaration form registered under a canonical trait key (`"ord"` or `"m/ord"`), or `nil`.
 (def xar-trait-form-of (tkey stbl)

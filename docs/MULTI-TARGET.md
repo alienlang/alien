@@ -220,8 +220,10 @@ On a Mac with Apple Silicon (`uname -sm` is `Darwin arm64`), the `Makefile` buil
 # (or link one cross-built on Linux: make bootstrap BOOTSTRAP_OBJ=stage1_macos.o), then make compiler and make tools run
 make bootstrap
 
-# Stage-1 -> Stage-2 -> Stage-3 self-host; the fixed point is exact Mach-O object identity (stage2.o == stage3.o)
+# Reuse a SHA-256-verified build, or build through the Mach-O fixed point on a cache miss
 make compiler
+# Require exact stage2.o == stage3.o now, without using or populating the cache
+make compiler NO_CACHE=1
 
 # All native tools (build/alien, alien-fmt, alien-run, alien-test, alien-eval, alien-link, ...) as arm64 executables
 make -j8 all
@@ -237,7 +239,7 @@ make test-mt
 
 - **`--call` on the Mach-O compiler**: the Linux `build/alien-compiler` dispatches `--call <fn>` in its ELF runtime. The macOS build appends [`tools/cli/xa_compiler_main.aln`](../tools/cli/xa_compiler_main.aln) to the compiler sources. It is the object's `xa-cli-main` entry and accepts the same `--call`, `--aln-file-arg`, `--aln-manifest`, `--arg`, `--int-arg`, `--args`, `--file-arg`, `--out`, `--out-elf` and `--raw` arguments for every compiler entry point the `Makefile`, `build/alien`, `alien-link`, and `alien-run` invoke.
 - **Linking**: `build/alien` uses `$CC` (when it names a vetted executable) or `cc`, and `SDKROOT` reaches `clang` through the environment. `--minos` sets both `LC_BUILD_VERSION.minos` and `-mmacosx-version-min` (default `14.0`). A build with no output flag links a temporary executable, which is run under `--run` or `--acr` and then deleted.
-- **Make variables**: `MACOS_MINOS` (default `14.0`), `DARWIN_CC` (default `$(CC)`), `DARWIN_LDFLAGS` (default `-lpthread -lm`), `DARWIN_COMPILER_OPT` (default `-O2`), and `DARWIN_TOOL_OPT` (default `-O1`). macOS builds always run uncached (`NO_CACHE=1`), because the build caches need GNU `stat`/`sha256sum`, and `make all` skips the rendered source views (`NO_RENDER=1`).
+- **Make variables**: `MACOS_MINOS` (default `14.0`), `DARWIN_CC` (default `$(CC)`), `DARWIN_LDFLAGS` (default `-lpthread -lm`), `DARWIN_COMPILER_OPT` (default `-O2`), and `DARWIN_TOOL_OPT` (default `-O1`). The compiler, native tools and Makefile-managed derived artifacts support `NO_CACHE=0` (the default) with BSD `stat`, `shasum -a 256` and a path check that does not need `realpath -m`. A compiler `[CACHE HIT]` reuses an artifact from an earlier fixed-point check; it does not rerun that check. Cold `make bootstrap` is uncached. `make all` still skips the rendered source views by default (`NO_RENDER=1`).
 - **BSD userland**: without `/proc`, `build/alien` and `build/alien-run` locate their sibling tools from an absolute `argv[0]` or a relative one containing `/` (`build/alien`). The symlink guards for output and cache paths accept only the two root-owned Apple OS links `/tmp -> private/tmp` and `/var -> private/var` and keep refusing every other symlink. The `alien`, `alien-run` and `alien-fmt` shell helpers pick GNU `stat -c` / `mv -T` / `chmod --reference` on Linux and BSD `stat -f` / `mv -h` / `shasum -a 256` on macOS. On Linux, `tests/multi_target/macos_host_test.aln` checks these paths in a `bwrap` sandbox with a macOS layout and the BSD tool stubs in `tests/multi_target/bsd_userland/`. XAO incremental builds (`--xao-cache`, `--auto-xao`, `alien-link`) still need GNU `realpath -m` and `stat -c`.
 - **Apple disassembly tools**: `phase2b_apple_test.aln` prefers Homebrew or distro `llvm-nm` / `llvm-objdump` / `llvm-readobj`. If they are missing on macOS, it uses the Xcode LLVM `nm` / `objdump` from `xcrun --find`, and counts `__data` relocations with `objdump -r` when `llvm-readobj` is absent.
 

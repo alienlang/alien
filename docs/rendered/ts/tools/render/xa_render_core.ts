@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 423 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 531 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -943,10 +943,108 @@ export function xarSanitizeComment(s: unknown, isBlock: unknown): unknown {
  * `--annotate`.
  */
 export function xarAnnotateLine(form: unknown, lang: unknown): unknown {
-  const pfx = (al_equal(lang, "py") ? "# Alien: " : (al_equal(lang, "erl") ? "% Alien: " : (al_equal(lang, "compact") ? "; Alien: " : "// Alien: ")));
-  const raw = formatSexp(form);
-  const cmp = xarCompactStrLoop(raw, 0n, al_len(raw), 0n, null, null);
-  return (pfx + cmp + "\n");
+  if (al_truthy(xarT11SynthDefP(form))) {
+    return "";
+  } else {
+    const pfx = (al_equal(lang, "py") ? "# Alien: " : (al_equal(lang, "erl") ? "% Alien: " : (al_equal(lang, "compact") ? "; Alien: " : "// Alien: ")));
+    const raw = formatSexp(xarT11SrcView(form));
+    const cmp = xarCompactStrLoop(raw, 0n, al_len(raw), 0n, null, null);
+    return (pfx + cmp + "\n");
+  }
+}
+
+/**
+ * True for a shared default function the Wave-T11 desugaring synthesized (a `def-` whose name has the
+ * `-default-` stem), which `--annotate` must never present as user source.
+ */
+export function xarT11SynthDefP(form: unknown): boolean {
+  return (
+    pairp(form)
+      ? (
+        symbolp(head(form))
+          ? (
+            al_equal(al_str(head(form)), "def-")
+              ? (
+                pairp(tail(form))
+                  ? (() => {
+                    const h = head(tail(form));
+                    return al_bool((stringFind(stringDowncase(al_str((pairp(h) ? head(h) : h))), "-default-", 0n) >= 0n));
+                  })()
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Source view of a prepared form for `--annotate`: drop internal markers and synthesized default
+ * stubs, and spell checked numeric helper calls back as the arithmetic they stand for.
+ */
+export function xarT11SrcView(form: unknown): unknown {
+  if ((!pairp(form))) {
+    return form;
+  } else if ((al_truthy(xarImplFormP(form)) && (!(xarImplDefaultStubLows(form) === null)))) {
+    return xarT11SrcViewList(xarFilter(form, ((d) => {
+      return al_bool((!(al_truthy(xarT11MarkerP(d)) ||
+        (pairp(d) && al_truthy(xarNpDefP(d)) && al_truthy(xarImplMemberStubP(form, d))))));
+    })), null);
+  } else if ((symbolp(head(form)) && al_truthy(xarT11HelperOp(al_str(head(form)))))) {
+    const op = xarT11HelperOp(al_str(head(form)));
+    const args = xarT11SrcViewList(tail(form), null);
+    if (al_equal(op, "from")) {
+      return head(args);
+    } else if ((pairp(args) &&
+      pairp(head(args)) &&
+      symbolp(head(head(args))) &&
+      al_equal(al_str(head(head(args))), op) &&
+      al_truthy(xarStrInListP(op, ["+", "-", "*"])))) {
+      return cons(head(head(args)), xarAppendFast(tail(head(args)), tail(args)));
+    } else {
+      return cons(stringToSymbol(op), args);
+    }
+  } else {
+    return xarT11SrcViewList(xarFilter(form, ((d) => {
+      return al_bool((!al_truthy(xarT11MarkerP(d))));
+    })), null);
+  }
+}
+
+/** Map `xar-t11-src-view` over a proper list. */
+// local
+function xarT11SrcViewList(xs: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return xarRevAppend(acc, xs);
+  } else {
+    return xarT11SrcViewList(tail(xs), cons(xarT11SrcView(head(xs)), acc));
+  }
+}
+
+/** Source operator of a checked numeric helper name (`al-int-add` -> `+`), or `nil`. */
+// local
+function xarT11HelperOp(nm: string): unknown {
+  if (al_truthy(xarStrEq2(nm, "al-int-add", "al-num-add"))) {
+    return "+";
+  } else if (al_truthy(xarStrEq2(nm, "al-int-sub", "al-num-sub"))) {
+    return "-";
+  } else if (al_truthy(xarStrEq2(nm, "al-int-mul", "al-num-mul"))) {
+    return "*";
+  } else if (al_equal(nm, "al-num-from")) {
+    return "from";
+  } else if (al_equal(nm, "al-num-lt")) {
+    return "<";
+  } else if (al_equal(nm, "al-num-gt")) {
+    return ">";
+  } else if (al_equal(nm, "al-num-le")) {
+    return "<=";
+  } else if (al_equal(nm, "al-num-ge")) {
+    return ">=";
+  } else {
+    return null;
+  }
 }
 
 /** Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent). */
@@ -2273,7 +2371,10 @@ export function xarInternalNames(): XarStrSet {
     "Result",
     "String",
     "f64",
-    "i64"
+    "i64",
+    "AlienTruthy",
+    "is_alien_truthy",
+    "alien_truthy_always"
   ]);
 }
 
@@ -3674,21 +3775,238 @@ export function xarTraitHdr(f: unknown): unknown {
 }
 
 /**
- * Method declaration headers of a trait, keeping only well-formed `(name (params) ...)` entries so a
- * malformed member can never derail a rendering.
+ * Recognize a Wave-T11 default method `(def m (params) [-> R] body...)` inside a trait body (also
+ * spelled `def-`, `defun` or `defun-local`), the shape whose body every impl omitting `m` reaches;
+ * a header with no body after its `-> R` marker is a declaration, not a default.
  */
+export function xarTraitDefaultDefP(d: unknown): boolean {
+  return (
+    pairp(d)
+      ? (
+        symbolp(head(d))
+          ? (
+            al_truthy(al_or(
+              xarStrEq2(al_str(head(d)), "def", "def-"),
+              () => xarStrEq2(al_str(head(d)), "defun", "defun-local")
+            ))
+              ? (
+                al_truthy(xarProperListP(d))
+                  ? (
+                    (xarProperListLen(d) >= 4n)
+                      ? (
+                        symbolp(head(tail(d)))
+                          ? (
+                            al_truthy(xarProperListP(head(tail(tail(d)))))
+                              ? (() => {
+                                const rest = tail(tail(tail(d)));
+                                if ((symbolp(head(rest)) && al_truthy(xarStrEq2(al_str(head(rest)), "->", "|->|")))) {
+                                  return al_bool((xarProperListLen(rest) >= 3n));
+                                } else {
+                                  return true;
+                                }
+                              })()
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Recognize a bodyless `(def m (params) -> R)` inside a trait: a required method declaration spelled
+ * with a definition head, never a default.
+ */
+export function xarTraitBodylessDefP(d: unknown): boolean {
+  return (
+    pairp(d)
+      ? (
+        symbolp(head(d))
+          ? (
+            al_truthy(al_or(
+              xarStrEq2(al_str(head(d)), "def", "def-"),
+              () => xarStrEq2(al_str(head(d)), "defun", "defun-local")
+            ))
+              ? (
+                al_truthy(xarProperListP(d))
+                  ? (
+                    (xarProperListLen(d) >= 3n)
+                      ? (
+                        symbolp(head(tail(d)))
+                          ? (
+                            al_truthy(xarProperListP(head(tail(tail(d)))))
+                              ? al_bool((!al_truthy(xarTraitDefaultDefP(d))))
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Recognize the `:super` keyword that introduces a trait's supertrait header or header list. */
+// local
+function xarSuperKwP(x: unknown): boolean {
+  return (symbolp(x) && al_equal(stringDowncase(al_str(x)), ":super"));
+}
+
+/** Recognize a renderer-internal `(:alien-... ...)` marker entry, which is never a trait method. */
+export function xarT11MarkerP(d: unknown): boolean {
+  return (
+    pairp(d)
+      ? (
+        symbolp(head(d))
+          ? (() => {
+            const s = al_str(head(d));
+            return (al_bool((al_len(s) > 7n)) && al_equal(al_sub(s, 0n, 7n), ":alien-"));
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Declaration-shaped view `(m (params) -> R)` of a default method, so signature consumers treat
+ * defaulted and required methods alike.
+ */
+export function xarDefaultAsDecl(d: unknown): unknown {
+  const rest = tail(tail(tail(d)));
+  if ((pairp(rest) &&
+    symbolp(head(rest)) &&
+    al_truthy(xarStrEq2(al_str(head(rest)), "->", "|->|")) &&
+    pairp(tail(rest)))) {
+    return [head(tail(d)), head(tail(tail(d))), head(rest), head(tail(rest))];
+  } else {
+    return [head(tail(d)), head(tail(tail(d)))];
+  }
+}
+
+/**
+ * Walk a trait body collecting method headers: skip `:super` and its operand and internal markers,
+ * turn default definitions into declaration headers, and drop malformed entries.
+ */
+// local
+function xarTraitItemsLoop(xs: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return reverse(acc);
+  } else if (al_truthy(xarSuperKwP(head(xs)))) {
+    return xarTraitItemsLoop((pairp(tail(xs)) ? tail(tail(xs)) : null), acc);
+  } else if (al_truthy(xarTraitDefaultDefP(head(xs)))) {
+    return xarTraitItemsLoop(tail(xs), cons(xarDefaultAsDecl(head(xs)), acc));
+  } else if (al_truthy(xarT11MarkerP(head(xs)))) {
+    return xarTraitItemsLoop(tail(xs), acc);
+  } else if (al_truthy(xarTraitBodylessDefP(head(xs)))) {
+    return xarTraitItemsLoop(tail(xs), cons(xarDefaultAsDecl(head(xs)), acc));
+  } else {
+    const d = head(xs);
+    return xarTraitItemsLoop(tail(xs), (
+      (pairp(d) &&
+        symbolp(head(d)) &&
+        al_truthy(xarProperListP(d)) &&
+        (xarProperListLen(d) >= 2n) &&
+        (!(al_truthy(xarStrEq2(al_str(head(d)), "def", "def-")))) &&
+        (!(al_truthy(xarStrEq2(al_str(head(d)), "defun", "defun-local")))))
+        ? cons(d, acc)
+        : acc
+    ));
+  }
+}
+
+/** Method declaration headers of a trait (required and defaulted alike), in source order. */
 export function xarTraitMethods(f: unknown): unknown {
+  return xarTraitItemsLoop(tail(tail(f)), null);
+}
+
+/** Default method definitions of a trait (`(def m ...)` entries with real bodies), in source order. */
+export function xarTraitDefaults(f: unknown): unknown {
   return xarFilter(tail(tail(f)), ((d) => {
-    return (
-      pairp(d)
-        ? (
-          symbolp(head(d))
-            ? (al_truthy(xarProperListP(d)) ? al_bool((xarProperListLen(d) >= 2n)) : null)
-            : null
-        )
-        : null
-    );
+    return xarTraitDefaultDefP(d);
   }));
+}
+
+/** Lowercased names of a trait's default methods. */
+export function xarTraitDefaultLows(f: unknown): unknown {
+  return xarMapList(xarTraitDefaults(f), ((d) => {
+    return stringDowncase(al_str(head(tail(d))));
+  }));
+}
+
+/** Find the operand following `:super` in a trait body, or `nil` when the trait has no supertraits. */
+// local
+function xarTraitSuperArg(xs: unknown): unknown {
+  if ((!pairp(xs))) {
+    return null;
+  } else if ((al_truthy(xarSuperKwP(head(xs))) && pairp(tail(xs)))) {
+    return head(tail(xs));
+  } else {
+    return xarTraitSuperArg(tail(xs));
+  }
+}
+
+/**
+ * Supertrait headers of a trait: `:super (Eq a)` yields one header and `:super ((Eq a) (Show a))`
+ * a list of them; anything else yields none.
+ */
+export function xarTraitSupers(f: unknown): unknown {
+  const x = xarTraitSuperArg(tail(tail(f)));
+  if ((pairp(x) && symbolp(head(x)))) {
+    return [x];
+  } else if ((pairp(x) &&
+    al_truthy(xarProperListP(x)) &&
+    al_truthy(xarAllP(x, ((h) => {
+      return (pairp(h) && symbolp(head(h)));
+    }))))) {
+    return x;
+  } else {
+    return null;
+  }
+}
+
+/** Raw supertrait names of a trait (`Eq`, `Show`), the spellings bounds and extends clauses use. */
+export function xarTraitSuperRaws(f: unknown): unknown {
+  return xarMapList(xarTraitSupers(f), ((h) => {
+    return al_str(head(h));
+  }));
+}
+
+/**
+ * Transitive supertrait closure of a trait, breadth first and deduplicated, resolving each
+ * supertrait through `lookup` (a `tlow -> trait-form` function); a cycle cannot loop.
+ */
+export function xarTraitSuperClosure(f: unknown, lookup: unknown): unknown {
+  return xarSuperClosureLoop(xarTraitSuperRaws(f), lookup, new Map(), null);
+}
+
+/** Worklist step of `xar-trait-super-closure`. */
+// local
+function xarSuperClosureLoop(todo: unknown, lookup: unknown, seen: unknown, acc: unknown): unknown {
+  if ((todo === null)) {
+    return reverse(acc);
+  } else if (seen.has(stringDowncase(head(todo)))) {
+    return xarSuperClosureLoop(tail(todo), lookup, seen, acc);
+  } else {
+    const r = head(todo);
+    const tf = lookup(stringDowncase(r));
+    const more = ((tf === null) ? null : xarTraitSuperRaws(tf));
+    return xarSuperClosureLoop(xarAppendFast(tail(todo), more), lookup, mapPut(seen, stringDowncase(r), true), cons(r, acc));
+  }
 }
 
 /**
@@ -3726,8 +4044,8 @@ export function xarTraitMethodParts(d: unknown): unknown {
 }
 
 /**
- * Recognize an `(impl (Ord i64) (def m ...) ...)` declaration, the Wave-T9C form binding one trait
- * to one concrete type.
+ * Recognize an `(impl (Ord i64) (def m ...) ...)` declaration (Wave-T9C) or its parameterized
+ * Wave-T11 form `(impl ((a Ord)) (Ord (list a)) ...)` binding one trait to a generic type.
  */
 export function xarImplFormP(f: unknown): boolean {
   return (
@@ -3742,7 +4060,27 @@ export function xarImplFormP(f: unknown): boolean {
                     pairp(head(tail(f)))
                       ? (
                         al_truthy(xarProperListP(head(tail(f))))
-                          ? (symbolp(head(head(tail(f)))) && pairp(tail(head(tail(f)))))
+                          ? (
+                            symbolp(head(head(tail(f))))
+                              ? pairp(tail(head(tail(f))))
+                              : (
+                                al_truthy(xarImplConsShapeP(head(tail(f))))
+                                  ? (
+                                    pairp(tail(tail(f)))
+                                      ? (
+                                        pairp(head(tail(tail(f))))
+                                          ? (
+                                            al_truthy(xarProperListP(head(tail(tail(f)))))
+                                              ? (symbolp(head(head(tail(tail(f))))) && pairp(tail(head(tail(tail(f))))))
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                          )
                           : null
                       )
                       : null
@@ -3757,14 +4095,68 @@ export function xarImplFormP(f: unknown): boolean {
   );
 }
 
+/** Recognize the Wave-T11 constraint list `((a Ord) (b))` that opens a parameterized impl. */
+export function xarImplConsShapeP(x: unknown): boolean {
+  return (
+    pairp(x)
+      ? (
+        al_truthy(xarProperListP(x))
+          ? xarAllP(x, ((c) => {
+            return (
+              pairp(c)
+                ? (
+                  symbolp(head(c))
+                    ? (
+                      al_truthy(xarProperListP(c))
+                        ? xarAllP(tail(c), ((s) => {
+                          return symbolp(s);
+                        }))
+                        : null
+                    )
+                    : null
+                )
+                : null
+            );
+          }))
+          : null
+      )
+      : null
+  );
+}
+
+/** True for a parameterized impl `(impl ((a Ord)) (Ord (list a)) ...)`. */
+export function xarImplParamP(f: unknown): boolean {
+  return pairp(head(head(tail(f))));
+}
+
+/** Header `(Trait Type)` of an impl, skipping the constraint list of a parameterized impl. */
+// local
+function xarImplHdrForm(f: unknown): unknown {
+  if (al_truthy(xarImplParamP(f))) {
+    return head(tail(tail(f)));
+  } else {
+    return head(tail(f));
+  }
+}
+
+/** Constraint list `((a Ord) ...)` of a parameterized impl, or `nil` for a concrete one. */
+export function xarImplCons(f: unknown): unknown {
+  if (al_truthy(xarImplParamP(f))) {
+    return head(tail(f));
+  } else {
+    return null;
+  }
+}
+
 /** Split an impl header into `(values trait-raw type-expr)`. */
 export function xarImplHdr(f: unknown): unknown {
-  return [al_str(head(head(tail(f)))), head(tail(head(tail(f))))];
+  const h = xarImplHdrForm(f);
+  return [al_str(head(h)), head(tail(h))];
 }
 
 /** Member `def` forms of an impl, ignoring anything that is not a well-formed definition. */
 export function xarImplMembers(f: unknown): unknown {
-  return xarFilter(tail(tail(f)), ((d) => {
+  return xarFilter((al_truthy(xarImplParamP(f)) ? tail(tail(tail(f))) : tail(tail(f))), ((d) => {
     return (
       pairp(d)
         ? (
@@ -3917,13 +4309,31 @@ export function xarImplBaseRaw(traitRaw: unknown, ty: unknown): string {
 /**
  * Rewrite one impl member into a uniquely named top-level `def` (`cmp` -> `ord-i64-cmp`) so the
  * ordinary function renderers emit its body and targets without overloading keep distinct names.
+ * A parameterized impl's constraints become the member's constrained generic header.
  */
-export function xarImplMemberRename(base: unknown, d: unknown): unknown {
+export function xarImplMemberRename(base: unknown, d: unknown, cs: unknown): unknown {
   const hdr = head(tail(d));
   const mraw = (symbolp(hdr) ? al_str(hdr) : al_str(head(hdr)));
   const nsym = stringToSymbol((base + "-" + stringDowncase(mraw)));
-  const nhdr = (symbolp(hdr) ? nsym : cons(nsym, tail(hdr)));
+  const own = (symbolp(hdr) ? null : tail(hdr));
+  const tps = xarAppendFast(cs, own);
+  const nhdr = ((tps === null) ? nsym : cons(nsym, tps));
   return cons(head(d), cons(nhdr, tail(tail(d))));
+}
+
+/**
+ * Give an impl member the impl's constrained generic header while keeping its source name, the shape
+ * overloading targets (C++20) and Rust impl items render a parameterized impl member from.
+ */
+export function xarImplMemberGeneric(d: unknown, cs: unknown): unknown {
+  if ((cs === null)) {
+    return d;
+  } else {
+    const hdr = head(tail(d));
+    const own = (symbolp(hdr) ? null : tail(hdr));
+    const nm = (symbolp(hdr) ? hdr : head(hdr));
+    return cons(head(d), cons(cons(nm, xarAppendFast(cs, own)), tail(tail(d))));
+  }
 }
 
 /** Method name of an impl member as written in the source. */
@@ -3940,8 +4350,9 @@ export function xarImplMemberName(d: unknown): string {
 export function xarImplRenamedMembersIn(f: unknown, tkey: string, implMod: unknown): unknown {
   const [_traw, ty] = xarImplHdr(f);
   const base = xarImplBaseRawIn(tkey, implMod, ty);
+  const cs = xarImplCons(f);
   return xarMapList(xarImplMembers(f), ((d) => {
-    return xarImplMemberRename(base, d);
+    return xarImplMemberRename(base, d, cs);
   }));
 }
 
@@ -3950,7 +4361,7 @@ export function xarImplRenamedMembers(f: unknown): unknown {
   const [traw, ty] = xarImplHdr(f);
   const base = xarImplBaseRaw(traw, ty);
   return xarMapList(xarImplMembers(f), ((d) => {
-    return xarImplMemberRename(base, d);
+    return xarImplMemberRename(base, d, xarImplCons(f));
   }));
 }
 
@@ -4109,6 +4520,1426 @@ export function xarExpandImplFormsIn(forms: unknown, env: unknown, stbl: unknown
 /** Replace every `impl` block by the per-impl definitions it expands to without module context. */
 export function xarExpandImplForms(forms: unknown, acc: unknown): unknown {
   return xarExpandImplFormsIn(forms, null, null, acc);
+}
+
+/**
+ * Replace the trait's type variable by `ty` throughout a type expression, so a default method's
+ * signature can be restated for one impl's concrete (or parameterized) type.
+ */
+export function xarSubstTyvar(x: unknown, tv: string, ty: unknown): unknown {
+  if ((symbolp(x) && al_equal(stringDowncase(al_str(x)), tv))) {
+    return ty;
+  } else if (pairp(x)) {
+    return cons(xarSubstTyvar(head(x), tv, ty), xarSubstTyvar(tail(x), tv, ty));
+  } else {
+    return x;
+  }
+}
+
+/** Restate a parameter list with the trait's type variable replaced by `ty` in every annotation. */
+// local
+function xarSubstParams(params: unknown, tv: string, ty: unknown, acc: unknown): unknown {
+  if ((!pairp(params))) {
+    return reverse(acc);
+  } else {
+    const p = head(params);
+    return xarSubstParams(tail(params), tv, ty, cons(
+      (
+        (pairp(p) && symbolp(head(p)) && pairp(tail(p)))
+          ? cons(head(p), xarSubstTyvar(tail(p), tv, ty))
+          : p
+      ),
+      acc
+    ));
+  }
+}
+
+/**
+ * Normalized spelling of a name for cross-target collision checks: lowercase with `-` and `_`
+ * removed, so `Ord_list_a`, `ord-list-a` and `OrdListA` all compare equal.
+ */
+export function xarNameNorm(s: string): string {
+  return xarNameNormLoop(stringDowncase(s), 0n, null);
+}
+
+/** Byte loop of `xar-name-norm`. */
+// local
+function xarNameNormLoop(s: string, i: bigint, acc: XarStrList): string {
+  if ((i >= al_len(s))) {
+    return bytesConcat(reverse(acc));
+  } else {
+    const c = al_at(s, i);
+    return xarNameNormLoop(s, al_wrap((i + 1n)), (((c === 45n) || (c === 95n)) ? acc : cons(al_sub(s, i, al_wrap((i + 1n))), acc)));
+  }
+}
+
+/**
+ * Add the normalized names a declaration introduces (definition, struct, type, ADT and variant,
+ * trait, module members) to `acc`, the set synthesized names must never collide with.
+ */
+// local
+function xarUserNormsLoop(forms: unknown, acc: unknown): unknown {
+  if ((!pairp(forms))) {
+    return acc;
+  } else {
+    const f = head(forms);
+    return xarUserNormsLoop(tail(forms), (
+      (!(pairp(f) && symbolp(head(f)) && pairp(tail(f))))
+        ? acc
+        : (() => {
+          const hn = al_str(head(f));
+          const h = head(tail(f));
+          if (al_equal(hn, "module")) {
+            return xarUserNormsLoop(tail(tail(f)), acc);
+          } else if (al_equal(hn, "data")) {
+            return xarUserNormsVariants(tail(tail(f)), mapPut(acc, xarNameNorm(al_str((pairp(h) ? head(h) : h))), true));
+          } else if ((symbolp(h) || (pairp(h) && symbolp(head(h))))) {
+            return mapPut(acc, xarNameNorm(al_str((pairp(h) ? head(h) : h))), true);
+          } else if ((symbolp(head(f)) && (tail(f) === null))) {
+            return acc;
+          } else {
+            return acc;
+          }
+        })()
+    ));
+  }
+}
+
+/** Add the normalized name of every ADT variant (bare symbol or `(Variant fields...)`). */
+// local
+function xarUserNormsVariants(vs: unknown, acc: unknown): unknown {
+  if ((!pairp(vs))) {
+    return acc;
+  } else if (symbolp(head(vs))) {
+    return xarUserNormsVariants(tail(vs), mapPut(acc, xarNameNorm(al_str(head(vs))), true));
+  } else if ((pairp(head(vs)) && symbolp(head(head(vs))))) {
+    return xarUserNormsVariants(tail(vs), mapPut(acc, xarNameNorm(al_str(head(head(vs)))), true));
+  } else {
+    return xarUserNormsVariants(tail(vs), acc);
+  }
+}
+
+/** Normalized names a program declares, including bare ADT variant symbols. */
+export function xarUserNorms(forms: unknown): unknown {
+  return xarUserNormsLoop(forms, new Map());
+}
+
+/** First of `base`, `base2`, `base3`, ... whose normalized spelling is not in `taken`. */
+export function xarFreshName(base: string, taken: unknown): string {
+  if (((taken === null) || (!taken.has(xarNameNorm(base))))) {
+    return base;
+  } else {
+    return xarFreshNameLoop(base, 2n, taken);
+  }
+}
+
+/** Suffix search of `xar-fresh-name`. */
+// local
+function xarFreshNameLoop(base: string, k: bigint, taken: unknown): string {
+  const cand = (base + al_str(k));
+  if (taken.has(xarNameNorm(cand))) {
+    return xarFreshNameLoop(base, al_wrap((k + 1n)), taken);
+  } else {
+    return cand;
+  }
+}
+
+/**
+ * Name of the shared function holding a trait default's real body: the `(:alien-default-fn m name)`
+ * marker the desugaring left in the trait, else the canonical `ord-default-le` spelling.
+ */
+export function xarTraitDefaultFnSym(tf: unknown, mlow: string): unknown {
+  const hit = head(xarFilter(tail(tail(tf)), ((x) => {
+    return (
+      al_truthy(xarT11MarkerP(x))
+        ? (
+          al_equal(al_str(head(x)), ":alien-default-fn") &&
+          (pairp(tail(x)) && al_equal(stringDowncase(al_str(head(tail(x)))), mlow))
+        )
+        : null
+    );
+  })));
+  if ((pairp(hit) && pairp(tail(tail(hit))))) {
+    return head(tail(tail(hit)));
+  } else {
+    const [traw, _tv] = xarTraitHdr(tf);
+    return stringToSymbol((stringDowncase(traw) + "-default-" + mlow));
+  }
+}
+
+/**
+ * Symbol the trait's own scope names a default's shared function by: the `(:alien-default-ref m sym)`
+ * marker (module-qualified when the function lives beside impls in another module), else its name.
+ */
+export function xarTraitDefaultRef(tf: unknown, mlow: string): unknown {
+  const hit = head(xarFilter(tail(tail(tf)), ((x) => {
+    return (
+      al_truthy(xarT11MarkerP(x))
+        ? (
+          al_equal(al_str(head(x)), ":alien-default-ref") &&
+          (pairp(tail(x)) && al_equal(stringDowncase(al_str(head(tail(x)))), mlow))
+        )
+        : null
+    );
+  })));
+  if ((pairp(hit) && pairp(tail(tail(hit))))) {
+    return head(tail(tail(hit)));
+  } else {
+    return xarTraitDefaultFnSym(tf, mlow);
+  }
+}
+
+/**
+ * Reference to a shared default function homed in scope `home` from code in scope `from`: the bare
+ * name within the same scope or towards the top level, else `module/name`.
+ */
+// local
+function xarT11ScopedRef(nm: unknown, home: string, from: string): unknown {
+  if ((al_equal(home, from) || al_equal(home, ""))) {
+    return nm;
+  } else {
+    return stringToSymbol((al_sub(home, 1n, al_len(home)) + "/" + al_str(nm)));
+  }
+}
+
+/** Pieces of a default method `(def m params [-> R] body...)` as `(values params has-ret ret body)`. */
+export function xarDefaultParts(d: unknown): unknown {
+  const params = head(tail(tail(d)));
+  const rest = tail(tail(tail(d)));
+  const hasRet = (
+    pairp(rest)
+      ? (
+        symbolp(head(rest))
+          ? (al_truthy(xarStrEq2(al_str(head(rest)), "->", "|->|")) ? pairp(tail(rest)) : null)
+          : null
+      )
+      : null
+  );
+  return [params, hasRet, (al_truthy(hasRet) ? head(tail(rest)) : null), (al_truthy(hasRet) ? tail(tail(rest)) : rest)];
+}
+
+/**
+ * Constraint entry `(a Ord Eq Base ...)` naming the trait and its transitive supertraits, the bound a
+ * Rust default body needs so every inherited method resolves through `Self::`.
+ */
+export function xarTraitSelfBound(f: unknown, tvsym: unknown, lookup: unknown): unknown {
+  return cons(
+    tvsym,
+    cons(
+      head(head(tail(f))),
+      xarMapList(xarTraitSuperClosure(f, lookup), ((r) => {
+        return stringToSymbol(r);
+      }))
+    )
+  );
+}
+
+/**
+ * True when a default method's signature mentions the trait's type variable (a parameter or the
+ * return type), the case its shared function must be generic over.
+ */
+// local
+function xarDefaultMentionsTyvarP(params: unknown, hasRet: unknown, ret: unknown, tyvar: string): boolean {
+  return (
+    (!(al_equal(tyvar, "")))
+      ? (
+        (!(al_equal(xarSubstParams(params, tyvar, sym("xar-no-tyvar"), null), xarStripNonlist(params))))
+          ? true
+          : (
+            al_truthy(hasRet)
+              ? al_bool((!(al_equal(xarSubstTyvar(ret, tyvar, sym("xar-no-tyvar")), ret))))
+              : null
+          )
+      )
+      : null
+  );
+}
+
+/** Normalize a parameter list to a proper list for comparisons (a dotted or atom tail is dropped). */
+// local
+function xarStripNonlist(xs: unknown): unknown {
+  if (pairp(xs)) {
+    return cons(head(xs), xarStripNonlist(tail(xs)));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Shared module-private function carrying one default's real body: `(def- (ord-default-le (a Ord)) ...)`
+ * (the trait bound implies its supertraits). Go leaves the parameter unconstrained because its trait
+ * dictionaries live on impl structs, never on the type itself; a default whose signature never
+ * mentions the type variable stays a plain function, since no call could infer it.
+ */
+export function xarTraitDefaultFnDef(f: unknown, d: unknown, lang: string): unknown {
+  const [_traw, tyvar] = xarTraitHdr(f);
+  const [params, hasRet, ret, body] = xarDefaultParts(d);
+  const nm = xarTraitDefaultFnSym(f, stringDowncase(al_str(head(tail(d)))));
+  const generic = xarDefaultMentionsTyvarP(params, hasRet, ret, tyvar);
+  const tp = (
+    al_equal(lang, "go")
+      ? head(tail(head(tail(f))))
+      : [head(tail(head(tail(f)))), head(head(tail(f)))]
+  );
+  const hdr = (al_truthy(generic) ? [nm, tp] : nm);
+  if (al_truthy(hasRet)) {
+    return cons(sym("def-"), cons(hdr, cons(params, cons(stringToSymbol("->"), cons(ret, body)))));
+  } else {
+    return cons(sym("def-"), cons(hdr, cons(params, body)));
+  }
+}
+
+/**
+ * True for a default whose type variable appears in its return type but in no parameter: no call can
+ * infer a shared generic function's type parameter, so each impl gets the body monomorphized instead.
+ */
+export function xarDefaultMonoP(f: unknown, d: unknown): boolean {
+  const [_traw, tyvar] = xarTraitHdr(f);
+  const [params, hasRet, ret, _body] = xarDefaultParts(d);
+  return (
+    (!(al_equal(tyvar, "")))
+      ? (
+        al_equal(xarSubstParams(params, tyvar, sym("xar-no-tyvar"), null), xarStripNonlist(params))
+          ? (
+            al_truthy(hasRet)
+              ? al_bool((!(al_equal(xarSubstTyvar(ret, tyvar, sym("xar-no-tyvar")), ret))))
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Per-impl stub for an omitted default method: the default's signature restated for the impl type,
+ * forwarding to the shared default function (or, for a return-only type variable, carrying the
+ * monomorphized body itself), so every target's impl machinery sees a full method set.
+ */
+export function xarTraitDefaultStub(f: unknown, d: unknown, ty: unknown, scope: string): unknown {
+  const [_traw, tyvar] = xarTraitHdr(f);
+  const [params, hasRet, ret, body] = xarDefaultParts(d);
+  const fn = xarT11ScopedRef(xarTraitDefaultFnSym(f, stringDowncase(al_str(head(tail(d))))), xarTraitDefaultHome(f), scope);
+  const ps = (al_equal(tyvar, "") ? params : xarSubstParams(params, tyvar, ty, null));
+  const tail_2 = (
+    al_truthy(xarDefaultMonoP(f, d))
+      ? body
+      : [cons(fn, xarParamSyms(xarStripRestMarker(params, null), null))]
+  );
+  if (al_truthy(hasRet)) {
+    return cons(
+      sym("def"),
+      cons(
+        head(tail(d)),
+        cons(
+          ps,
+          cons(
+            stringToSymbol("->"),
+            cons((al_equal(tyvar, "") ? ret : xarSubstTyvar(ret, tyvar, ty)), tail_2)
+          )
+        )
+      )
+    );
+  } else {
+    return cons(sym("def"), cons(head(tail(d)), cons(ps, tail_2)));
+  }
+}
+
+/** Lowercased names of the monomorphized (return-only type variable) defaults an impl inherits. */
+export function xarImplMonoStubLows(f: unknown): unknown {
+  const hit = head(xarFilter(tail(tail(f)), ((x) => {
+    return (pairp(x) && (symbolp(head(x)) && al_equal(al_str(head(x)), ":alien-default-mono")));
+  })));
+  if ((hit === null)) {
+    return null;
+  } else {
+    return tail(hit);
+  }
+}
+
+/**
+ * Marker an impl carries naming the default methods it inherits, so targets with native defaults
+ * (Rust trait defaults, Go embedding) skip the stub and reach the trait's own default instead.
+ */
+export function xarImplDefaultStubLows(f: unknown): unknown {
+  const hit = head(xarFilter(tail(tail(f)), ((x) => {
+    return (pairp(x) && (symbolp(head(x)) && al_equal(al_str(head(x)), ":alien-default-stubs")));
+  })));
+  if ((hit === null)) {
+    return null;
+  } else {
+    return tail(hit);
+  }
+}
+
+/** True when an impl member is a synthesized default stub rather than a user override. */
+export function xarImplMemberStubP(f: unknown, d: unknown): boolean {
+  return xarStrInListP(stringDowncase(xarImplMemberName(d)), xarImplDefaultStubLows(f));
+}
+
+/**
+ * True when a top-level form is a shared default function the desugaring synthesized (its name is
+ * registered under `__synth_defs`), which annotations must never present as user source.
+ */
+export function xarSynthDefP(f: unknown, stbl: unknown): boolean {
+  return (
+    pairp(f)
+      ? (
+        symbolp(head(f))
+          ? (
+            pairp(tail(f))
+              ? (
+                (!(stbl === null))
+                  ? (
+                    stbl.has("__synth_defs")
+                      ? (() => {
+                        const h = head(tail(f));
+                        return al_bool(stbl.get("__synth_defs").has(stringDowncase(al_str((pairp(h) ? head(h) : h)))));
+                      })()
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Lowercased shared default-function names a marked trait records. */
+export function xarTraitSynthNames(tf: unknown): unknown {
+  return xarMapList(xarFilter(tail(tail(tf)), ((x) => {
+    return (
+      al_truthy(xarT11MarkerP(x))
+        ? (al_equal(al_str(head(x)), ":alien-default-fn") && pairp(tail(tail(x))))
+        : null
+    );
+  })), ((x) => {
+    return stringDowncase(al_str(head(tail(tail(x)))));
+  }));
+}
+
+/**
+ * Canonical Wave-T11 key of a trait declared in `scope`: the scope path and the lowercased trait
+ * name (`Ord` at the top level is `"/ord"`, `Ord` inside `ma` is `"/ma/ord"`), so two modules
+ * declaring same-name traits never share one table entry, home scope or default-function name.
+ */
+// local
+function xarT11DeclKey(raw: string, scope: string): string {
+  return (scope + "/" + stringDowncase(raw));
+}
+
+/** Enclosing scope of a Wave-T11 scope path (`"/ma/mb"` -> `"/ma"`, `"/ma"` and `""` -> `""`). */
+// local
+function xarT11ScopeUp(scope: string): string {
+  const sl = xarLastSlashLoop(scope, 0n, al_len(scope), -1n);
+  if ((sl > 0n)) {
+    return al_sub(scope, 0n, sl);
+  } else {
+    return "";
+  }
+}
+
+/**
+ * Nearest key of `keys` naming `low` as seen from `scope`: that scope first, then each enclosing
+ * scope out to the top level, `nil` when no enclosing scope declares it.
+ */
+// local
+function xarT11KeyUp(low: string, scope: string, keys: unknown): unknown {
+  const k = (scope + "/" + low);
+  if (keys.has(k)) {
+    return k;
+  } else if (al_equal(scope, "")) {
+    return null;
+  } else {
+    return xarT11KeyUp(low, xarT11ScopeUp(scope), keys);
+  }
+}
+
+/**
+ * The one key of `ks` whose base segment is `base`, or `nil` when none or several match: the
+ * last-resort fallback that keeps an aliased or re-exported trait spelling resolving while a
+ * genuinely ambiguous same-name pair stays scope-resolved.
+ */
+// local
+function xarT11KeyByBase(ks: unknown, base: string, hit: unknown): unknown {
+  if ((ks === null)) {
+    return hit;
+  } else if ((!(al_equal(xarKeyBase(head(ks)), base)))) {
+    return xarT11KeyByBase(tail(ks), base, hit);
+  } else if ((hit === null)) {
+    return xarT11KeyByBase(tail(ks), base, head(ks));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Canonical key the trait reference `traw` names from `scope`: a module-qualified spelling as an
+ * absolute path first, then the nearest enclosing scope, then the sole trait of that base name.
+ */
+// local
+function xarT11ResolveKey(traw: string, scope: string, keys: unknown): unknown {
+  const low = stringDowncase(traw);
+  const abs_2 = ((bytesFindByte(low, 0n, 47n) >= 0n) ? ("/" + low) : "");
+  const hit = (((al_len(abs_2) > 0n) && keys.has(abs_2)) ? abs_2 : xarT11KeyUp(low, scope, keys));
+  if ((hit === null)) {
+    return xarT11KeyByBase(mapKeys(keys), xarKeyBase(low), null);
+  } else {
+    return hit;
+  }
+}
+
+/**
+ * True when a shared default-function name is already claimed: by user source anywhere, or by
+ * another defaulting trait whose shared functions are homed in the same scope.
+ */
+// local
+function xarT11NameClaimedP(nm: string, home: string, taken: unknown, claims: unknown): boolean {
+  const norm = xarNameNorm(nm);
+  return (al_bool(taken.has(norm)) || al_bool(claims.has((home + "|" + norm))));
+}
+
+/** Suffix search of `xar-t11-fresh-in-home`. */
+// local
+function xarT11FreshInHomeLoop(base: string, k: bigint, home: string, taken: unknown, claims: unknown): string {
+  const cand = (base + al_str(k));
+  if (al_truthy(xarT11NameClaimedP(cand, home, taken, claims))) {
+    return xarT11FreshInHomeLoop(base, al_wrap((k + 1n)), home, taken, claims);
+  } else {
+    return cand;
+  }
+}
+
+/**
+ * `base`, or the first numbered variant of it that no user definition and no trait homed in `home`
+ * has claimed.
+ */
+// local
+function xarT11FreshInHome(base: string, home: string, taken: unknown, claims: unknown): string {
+  if (al_truthy(xarT11NameClaimedP(base, home, taken, claims))) {
+    return xarT11FreshInHomeLoop(base, 2n, home, taken, claims);
+  } else {
+    return base;
+  }
+}
+
+/**
+ * Fresh shared-function names for a trait's defaults, threading the per-home claim set so two
+ * same-name traits whose functions land in one scope never claim the same name.
+ */
+// local
+function xarT11FreshNames(base: string, home: string, ms: unknown, taken: unknown, claims: unknown, acc: unknown): unknown {
+  if ((ms === null)) {
+    return [reverse(acc), claims];
+  } else {
+    const nm = xarT11FreshInHome((base + "-default-" + head(ms)), home, taken, claims);
+    return xarT11FreshNames(base, home, tail(ms), taken, mapPut(claims, (home + "|" + xarNameNorm(nm)), true), cons(stringToSymbol(nm), acc));
+  }
+}
+
+/**
+ * Give each default of a trait a collision-free shared function name, recorded as
+ * `(:alien-default-fn m name)` markers appended to the trait form; returns the marked trait and the
+ * per-home claim set extended with the names it minted.
+ */
+// local
+function xarT11NameDefaults(f: unknown, taken: unknown, claims: unknown, scope: string, tkey: string, homes: unknown): unknown {
+  const [traw, _tv] = xarTraitHdr(f);
+  const ms = xarTraitDefaultLows(f);
+  const home = al_map_get_or(homes, tkey, scope);
+  const [names, claims2] = xarT11FreshNames(stringDowncase(traw), home, ms, taken, claims, null);
+  return [xarAppendFast(f, xarAppendFast(xarMapList(xarZipPairs(ms, names, null), ((p) => {
+    return [stringToSymbol(":alien-default-fn"), stringToSymbol(head(p)), tail(p)];
+  })), cons(
+    [stringToSymbol(":alien-default-home"), home],
+    xarMapList(xarZipPairs(ms, names, null), ((p) => {
+      return [
+        stringToSymbol(":alien-default-ref"),
+        stringToSymbol(head(p)),
+        xarT11ScopedRef(tail(p), home, scope)
+      ];
+    }))
+  ))), claims2];
+}
+
+/** Pair two lists element-wise into `(a . b)` conses. */
+// local
+function xarZipPairs(xs: unknown, ys: unknown, acc: unknown): unknown {
+  if (((!pairp(xs)) || (!pairp(ys)))) {
+    return reverse(acc);
+  } else {
+    return xarZipPairs(tail(xs), tail(ys), cons(cons(head(xs), head(ys)), acc));
+  }
+}
+
+/** Home scope a marked trait recorded for its shared default functions. */
+// local
+function xarTraitDefaultHome(tf: unknown): string {
+  const hit = head(xarFilter(tail(tail(tf)), ((x) => {
+    return (al_truthy(xarT11MarkerP(x)) ? al_equal(al_str(head(x)), ":alien-default-home") : null);
+  })));
+  if ((pairp(hit) && pairp(tail(hit)))) {
+    return head(tail(hit));
+  } else {
+    return "";
+  }
+}
+
+/**
+ * Rewrite every defaulting trait (top level and inside inline modules) with its default-name
+ * markers, and collect the rewritten traits into a `canonical-key -> trait-form` table; the claimed
+ * name set is threaded so names minted in one scope stay distinct from those minted in another.
+ */
+// local
+function xarT11MarkTraits(forms: unknown, taken: unknown, scope: string, homes: unknown, tbl: unknown, claims: unknown, acc: unknown): unknown {
+  if ((!pairp(forms))) {
+    return [reverse(acc), tbl, claims];
+  } else {
+    const f = head(forms);
+    if ((al_truthy(xarTraitFormP(f)) && (!(xarTraitDefaults(f) === null)))) {
+      const [traw, _tv] = xarTraitHdr(f);
+      const tkey = xarT11DeclKey(traw, scope);
+      const [nf, claims2] = xarT11NameDefaults(f, taken, claims, scope, tkey, homes);
+      return xarT11MarkTraits(tail(forms), taken, scope, homes, mapPut(tbl, tkey, nf), claims2, cons(nf, acc));
+    } else if ((pairp(f) && symbolp(head(f)) && al_equal(al_str(head(f)), "module") && pairp(tail(f)))) {
+      const [body, tbl2, claims2] = xarT11MarkTraits(tail(tail(f)), taken, (scope + "/" + stringDowncase(al_str(head(tail(f))))), homes, tbl, claims, null);
+      return xarT11MarkTraits(tail(forms), taken, scope, homes, tbl2, claims2, cons(cons(head(f), cons(head(tail(f)), body)), acc));
+    } else {
+      return xarT11MarkTraits(tail(forms), taken, scope, homes, tbl, claims, cons(f, acc));
+    }
+  }
+}
+
+/** Set of the canonical keys of every defaulting trait (top level and in modules). */
+// local
+function xarT11DfltKeys(forms: unknown, scope: string, acc: unknown): unknown {
+  if ((!pairp(forms))) {
+    return acc;
+  } else if ((al_truthy(xarTraitFormP(head(forms))) && (!(xarTraitDefaults(head(forms)) === null)))) {
+    return xarT11DfltKeys(tail(forms), scope, (() => {
+      const [traw, _tv] = xarTraitHdr(head(forms));
+      return mapPut(acc, xarT11DeclKey(traw, scope), true);
+    })());
+  } else if ((pairp(head(forms)) &&
+    symbolp(head(head(forms))) &&
+    al_equal(al_str(head(head(forms))), "module") &&
+    pairp(tail(head(forms))))) {
+    return xarT11DfltKeys(tail(forms), scope, xarT11DfltKeys(tail(tail(head(forms))), (scope + "/" + stringDowncase(al_str(head(tail(head(forms)))))), acc));
+  } else {
+    return xarT11DfltKeys(tail(forms), scope, acc);
+  }
+}
+
+/** Complete one impl with stubs for the defaults it omits plus the marker naming them. */
+// local
+function xarT11FillImpl(f: unknown, tbl: unknown, scope: string): unknown {
+  const [traw, ty] = xarImplHdr(f);
+  const tkey = xarT11ResolveKey(traw, scope, tbl);
+  const tf = ((tkey === null) ? null : tbl.get(tkey));
+  if ((tf === null)) {
+    return f;
+  } else {
+    const have = xarMapList(xarImplMembers(f), ((d) => {
+      return stringDowncase(xarImplMemberName(d));
+    }));
+    const miss = xarFilter(xarTraitDefaults(tf), ((d) => {
+      return al_bool((!(al_truthy(xarStrInListP(stringDowncase(al_str(head(tail(d)))), have)))));
+    }));
+    if ((miss === null)) {
+      return f;
+    } else {
+      return xarAppendFast(f, cons(
+        cons(
+          stringToSymbol(":alien-default-stubs"),
+          xarMapList(miss, ((d) => {
+            return stringDowncase(al_str(head(tail(d))));
+          }))
+        ),
+        cons(
+          cons(
+            stringToSymbol(":alien-default-mono"),
+            xarMapList(xarFilter(miss, ((d) => {
+              return xarDefaultMonoP(tf, d);
+            })), ((d) => {
+              return stringDowncase(al_str(head(tail(d))));
+            }))
+          ),
+          xarMapList(miss, ((d) => {
+            return xarTraitDefaultStub(tf, d, ty, scope);
+          }))
+        )
+      ));
+    }
+  }
+}
+
+/**
+ * Shared default functions of the defaulting traits homed in one scope (a return-only type variable
+ * default has no callable shared generic in C++20 or Go, whose impls carry its body instead).
+ */
+// local
+function xarT11ScopeDefaultFns(tlows: unknown, tbl: unknown, lang: string, acc: unknown): unknown {
+  if ((tlows === null)) {
+    return reverse(acc);
+  } else {
+    const tf = tbl.get(head(tlows));
+    return xarT11ScopeDefaultFns(tail(tlows), tbl, lang, xarRevAppend(xarMapList(xarFilter(xarTraitDefaults(tf), ((d) => {
+      return al_bool((!(al_truthy(xarStrEq2(lang, "cpp", "go")) && al_truthy(xarDefaultMonoP(tf, d)))));
+    })), ((d) => {
+      return xarTraitDefaultFnDef(tf, d, lang);
+    })), acc));
+  }
+}
+
+/**
+ * Scope (`""` for the top level, else the module path) where each defaulting trait's shared functions
+ * live: beside its last impl, where its forwarders are emitted, else beside the trait itself.
+ */
+// local
+function xarT11HomeScopes(forms: unknown, scope: string, tbl: unknown, acc: unknown): unknown {
+  if ((!pairp(forms))) {
+    return acc;
+  } else {
+    const f = head(forms);
+    return xarT11HomeScopes(tail(forms), scope, tbl, ((al_truthy(xarTraitFormP(f)) && (!(xarTraitDefaults(f) === null))) ? (() => {
+      const [traw, _tv] = xarTraitHdr(f);
+      const k = xarT11DeclKey(traw, scope);
+      if (acc.has(("i:" + k))) {
+        return acc;
+      } else {
+        return mapPut(acc, k, scope);
+      }
+    })() : (al_truthy(xarImplFormP(f)) ? (() => {
+      const [traw, _ty] = xarImplHdr(f);
+      const k = xarT11ResolveKey(traw, scope, tbl);
+      if ((k === null)) {
+        return acc;
+      } else {
+        return mapPut(mapPut(acc, k, scope), ("i:" + k), true);
+      }
+    })() : ((pairp(f) && symbolp(head(f)) && al_equal(al_str(head(f)), "module") && pairp(tail(f))) ? xarT11HomeScopes(tail(tail(f)), (scope + "/" + stringDowncase(al_str(head(tail(f))))), tbl, acc) : acc))));
+  }
+}
+
+/** Traits whose shared default functions are homed in `scope`. */
+// local
+function xarT11ScopeTraits(homes: unknown, scope: string, tbl: unknown): unknown {
+  return xarFilter(mapKeys(tbl), ((k) => {
+    return al_equal(al_map_get_or(homes, k, ""), scope);
+  }));
+}
+
+/**
+ * Fill impls and append each scope's shared default functions at the end of that scope (the top
+ * level or an inline module body), keeping positional docblock indices aligned. Rust renders
+ * defaults inside the trait and gets stubs only.
+ */
+// local
+function xarT11FillScope(forms: unknown, tbl: unknown, lang: string, scope: string, homes: unknown): unknown {
+  const filled = xarMapList(forms, ((f) => {
+    if (al_truthy(xarImplFormP(f))) {
+      return xarT11FillImpl(f, tbl, scope);
+    } else if ((pairp(f) && symbolp(head(f)) && al_equal(al_str(head(f)), "module") && pairp(tail(f)))) {
+      return cons(
+        head(f),
+        cons(
+          head(tail(f)),
+          xarT11FillScope(tail(tail(f)), tbl, lang, (scope + "/" + stringDowncase(al_str(head(tail(f))))), homes)
+        )
+      );
+    } else {
+      return f;
+    }
+  }));
+  if (al_equal(lang, "rust")) {
+    return filled;
+  } else {
+    return xarAppendFast(filled, xarT11ScopeDefaultFns(xarT11ScopeTraits(homes, scope, tbl), tbl, lang, null));
+  }
+}
+
+/**
+ * Wave-T11 pre-pass: name each default's shared function collision-free, stub omitted default
+ * methods into every impl (descending into inline modules) and home the shared functions.
+ */
+export function xarT11Desugar(forms: unknown, lang: string): unknown {
+  const taken = xarUserNorms(forms);
+  const homes = xarT11HomeScopes(forms, "", xarT11DfltKeys(forms, "", new Map()), new Map());
+  const [marked, tbl, _claims] = xarT11MarkTraits(forms, taken, "", homes, new Map(), new Map(), null);
+  if ((al_len(mapKeys(tbl)) === 0n)) {
+    return forms;
+  } else {
+    return xarT11FillScope(marked, tbl, lang, "", homes);
+  }
+}
+
+/**
+ * Numeric kind of a type annotation: `int` for the exact integer, `num` for any number (`number` is
+ * its alias), else `nil`.
+ */
+export function xarNumKindOfType(ty: unknown): unknown {
+  if (symbolp(ty)) {
+    const s = stringDowncase(al_str(ty));
+    if (al_equal(s, "int")) {
+      return sym("int");
+    } else if (al_truthy(xarStrEq2(s, "num", "number"))) {
+      return sym("num");
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Walk every form for an `int`, `num` or `number` symbol outside call-head and quoted positions,
+ * returning `(values uses-int uses-num)` straight from the AST (comments and strings never count).
+ */
+export function xarNumTypeUses(forms: unknown): unknown {
+  return xarNumUsesLoop(forms, null, null);
+}
+
+/** Worklist walk of `xar-num-type-uses`. */
+// local
+function xarNumUsesLoop(todo: unknown, ui: unknown, un: unknown): unknown {
+  if ((todo === null)) {
+    return [ui, un];
+  } else if ((!pairp(todo))) {
+    return [ui, un];
+  } else {
+    const x = head(todo);
+    if (symbolp(x)) {
+      const k = xarNumKindOfType(x);
+      return xarNumUsesLoop(tail(todo), (al_truthy(ui) ? ui : al_eq(k, sym("int"))), (al_truthy(un) ? un : al_eq(k, sym("num"))));
+    } else if ((pairp(x) && symbolp(head(x)) && al_truthy(xarStrEq2(al_str(head(x)), "quote", "quasiquote")))) {
+      return xarNumUsesLoop(tail(todo), ui, un);
+    } else if ((pairp(x) && symbolp(head(x)))) {
+      return xarNumUsesLoop(xarAppendFast(xarStripNonlist0(tail(x)), tail(todo)), ui, un);
+    } else if (pairp(x)) {
+      return xarNumUsesLoop(xarAppendFast(xarStripNonlist0(x), tail(todo)), ui, un);
+    } else {
+      return xarNumUsesLoop(tail(todo), ui, un);
+    }
+  }
+}
+
+/** Proper-list prefix of a possibly dotted list. */
+// local
+function xarStripNonlist0(xs: unknown): unknown {
+  if (pairp(xs)) {
+    return cons(head(xs), xarStripNonlist0(tail(xs)));
+  } else {
+    return null;
+  }
+}
+
+/** Header name of a definition form, lowercased, or `""`. */
+// local
+function xarNpDefName(f: unknown): string {
+  const h = head(tail(f));
+  if (symbolp(h)) {
+    return stringDowncase(al_str(h));
+  } else if ((pairp(h) && symbolp(head(h)))) {
+    return stringDowncase(al_str(head(h)));
+  } else {
+    return "";
+  }
+}
+
+/** True for a `def`/`def-`/`defun`/`defun-local` form with a parameter list. */
+// local
+function xarNpDefP(f: unknown): boolean {
+  return (
+    pairp(f)
+      ? (
+        symbolp(head(f))
+          ? (
+            al_truthy(al_or(
+              xarStrEq2(al_str(head(f)), "def", "def-"),
+              () => xarStrEq2(al_str(head(f)), "defun", "defun-local")
+            ))
+              ? (pairp(tail(f)) && pairp(tail(tail(f))))
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Return kind and per-parameter kinds of a definition, the call-site facts the pass needs. */
+// local
+function xarNpSig(f: unknown): unknown {
+  const params = head(tail(tail(f)));
+  const rest = tail(tail(tail(f)));
+  const rk = (
+    (pairp(rest) &&
+      symbolp(head(rest)) &&
+      al_truthy(xarStrEq2(al_str(head(rest)), "->", "|->|")) &&
+      pairp(tail(rest)))
+      ? xarNumKindOfType(head(tail(rest)))
+      : null
+  );
+  return [rk, xarNpParamKinds(params, null)];
+}
+
+/** Kinds of a parameter list (stopping at `&rest`, whose collected list is never numeric). */
+// local
+function xarNpParamKinds(params: unknown, acc: unknown): unknown {
+  if ((!pairp(params))) {
+    return reverse(acc);
+  } else if ((symbolp(head(params)) && al_equal(stringDowncase(al_str(head(params))), "&rest"))) {
+    return reverse(acc);
+  } else if ((pairp(head(params)) && pairp(tail(head(params))))) {
+    return xarNpParamKinds(tail(params), cons(xarNumKindOfType(head(tail(head(params)))), acc));
+  } else {
+    return xarNpParamKinds(tail(params), cons(null, acc));
+  }
+}
+
+/** Collect `fn-low -> #(ret-kind param-kinds)` for every definition (top level and in modules). */
+// local
+function xarNpFtbl(forms: unknown, tbl: unknown): unknown {
+  if ((!pairp(forms))) {
+    return tbl;
+  } else if (al_truthy(xarNpDefP(head(forms)))) {
+    return xarNpFtbl(tail(forms), mapPut(tbl, xarNpDefName(head(forms)), xarNpSig(head(forms))));
+  } else if ((pairp(head(forms)) &&
+    symbolp(head(head(forms))) &&
+    al_equal(al_str(head(head(forms))), "module"))) {
+    return xarNpFtbl(tail(forms), xarNpFtbl(tail(tail(head(forms))), tbl));
+  } else {
+    return xarNpFtbl(tail(forms), tbl);
+  }
+}
+
+/** Bind typed parameters to their numeric kinds and shadow untyped ones. */
+// local
+function xarNpBindParams(params: unknown, env: unknown): unknown {
+  if ((!pairp(params))) {
+    return env;
+  } else if (symbolp(head(params))) {
+    return xarNpBindParams(tail(params), mapDel(env, stringDowncase(al_str(head(params)))));
+  } else if ((pairp(head(params)) && symbolp(head(head(params))) && pairp(tail(head(params))))) {
+    const k = xarNumKindOfType(head(tail(head(params))));
+    const nm = stringDowncase(al_str(head(head(params))));
+    return xarNpBindParams(tail(params), ((k === null) ? mapDel(env, nm) : mapPut(env, nm, k)));
+  } else {
+    return xarNpBindParams(tail(params), env);
+  }
+}
+
+/** Helper symbol for one checked operation (`al-int-add`, `al-num-mul`, ...). */
+// local
+function xarNpOpSym(kind: string, op: string): unknown {
+  return stringToSymbol(("al-" + kind + "-" + xarNpOpName(op)));
+}
+
+/** Name of an arithmetic operator inside a helper symbol. */
+// local
+function xarNpOpName(op: string): string {
+  if (al_equal(op, "+")) {
+    return "add";
+  } else if (al_equal(op, "-")) {
+    return "sub";
+  } else {
+    return "mul";
+  }
+}
+
+/** Fold operands left-associatively into nested binary helper calls. */
+// local
+function xarNpFold(hs: unknown, args: unknown): unknown {
+  if ((tail(args) === null)) {
+    return head(args);
+  } else {
+    return xarNpFold(hs, cons([hs, head(args), head(tail(args))], tail(tail(args))));
+  }
+}
+
+/** Wrap a Rust value bound for a `num` slot in `al-num-from` unless it is already a `num`. */
+// local
+function xarNpNumArg(e: unknown, k: unknown, lang: string): unknown {
+  if ((al_equal(lang, "rust") && (!(al_eq(k, sym("num")))))) {
+    return [stringToSymbol("al-num-from"), e];
+  } else {
+    return e;
+  }
+}
+
+/** Rewrite a list of expressions, returning `(values exprs kinds)`. */
+// local
+function xarNpList(xs: unknown, env: unknown, ftbl: unknown, lang: string, accE: unknown, accK: unknown): unknown {
+  if ((!pairp(xs))) {
+    return [reverse(accE), reverse(accK)];
+  } else {
+    const [e, k] = xarNpExpr(head(xs), env, ftbl, lang);
+    return xarNpList(tail(xs), env, ftbl, lang, cons(e, accE), cons(k, accK));
+  }
+}
+
+/** Rewrite call arguments for a callee whose parameters have numeric kinds (Rust `num` slots). */
+// local
+function xarNpCallArgs(es: unknown, ks: unknown, pks: unknown, lang: string, acc: unknown): unknown {
+  if ((es === null)) {
+    return reverse(acc);
+  } else {
+    return xarNpCallArgs(tail(es), tail(ks), (pairp(pks) ? tail(pks) : null), lang, cons(
+      (
+        (pairp(pks) && al_eq(head(pks), sym("num")))
+          ? xarNpNumArg(head(es), head(ks), lang)
+          : head(es)
+      ),
+      acc
+    ));
+  }
+}
+
+/** Rewrite `let`/`let*`/`par-let` bindings, threading numeric kinds into the body environment. */
+// local
+function xarNpBindings(bs: unknown, env0: unknown, env: unknown, ftbl: unknown, lang: string, seq: boolean, acc: unknown): unknown {
+  if ((!pairp(bs))) {
+    return [reverse(acc), env];
+  } else {
+    const b = head(bs);
+    if ((!(pairp(b) && pairp(tail(b))))) {
+      return xarNpBindings(tail(bs), env0, env, ftbl, lang, seq, cons(b, acc));
+    } else {
+      const lhs = head(b);
+      const typed = (pairp(lhs) && (symbolp(head(lhs)) && pairp(tail(lhs))));
+      const nm = (al_truthy(typed) ? stringDowncase(al_str(head(lhs))) : (symbolp(lhs) ? stringDowncase(al_str(lhs)) : ""));
+      const dk = (al_truthy(typed) ? xarNumKindOfType(head(tail(lhs))) : null);
+      const [ie, ik] = xarNpExpr(head(tail(b)), (al_truthy(seq) ? env : env0), ftbl, lang);
+      const k = (al_truthy(typed) ? dk : ik);
+      const ie2 = (al_eq(dk, sym("num")) ? xarNpNumArg(ie, ik, lang) : ie);
+      const env2 = (al_equal(nm, "") ? env : ((k === null) ? mapDel(env, nm) : mapPut(env, nm, k)));
+      return xarNpBindings(tail(bs), env0, env2, ftbl, lang, seq, cons(cons(lhs, cons(ie2, tail(tail(b)))), acc));
+    }
+  }
+}
+
+/**
+ * Rewrite one expression, returning `(values expr kind)`: arithmetic touching a `num` operand calls
+ * the checked `al-num-*` helpers in every non-JS target, arithmetic touching an `int` operand calls the
+ * checked `al-int-*` helpers in the fixed-width targets (Rust, Go, C++20), and Rust `num` slots get
+ * explicit conversions. JavaScript and TypeScript need none: BigInt and Number already behave so.
+ */
+export function xarNpExpr(e: unknown, env: unknown, ftbl: unknown, lang: string): unknown {
+  if ((symbolp(e) && (!(e === null)) && (!(al_eq(e, true))))) {
+    return [e, al_map_get_or(env, stringDowncase(al_str(e)), null)];
+  } else if ((!pairp(e))) {
+    return [e, null];
+  } else if ((!symbolp(head(e)))) {
+    const [es, _ks] = xarNpList(e, env, ftbl, lang, null, null);
+    return [es, null];
+  } else {
+    const hn = stringDowncase(al_str(head(e)));
+    if (al_truthy(xarStrEq2(hn, "quote", "quasiquote"))) {
+      return [e, null];
+    } else if (((al_equal(hn, "+") || al_equal(hn, "-") || al_equal(hn, "*")) &&
+      pairp(tail(e)) &&
+      al_truthy(xarProperListP(e)))) {
+      const [es, ks] = xarNpList(tail(e), env, ftbl, lang, null, null);
+      const hasNum = xarStrInListP("num", xarMapList(ks, ((k) => {
+        if ((k === null)) {
+          return "";
+        } else {
+          return al_str(k);
+        }
+      })));
+      const hasInt = xarStrInListP("int", xarMapList(ks, ((k) => {
+        if ((k === null)) {
+          return "";
+        } else {
+          return al_str(k);
+        }
+      })));
+      const fixed = xarStrEq2(lang, "rust", "go");
+      const intOk = (al_truthy(fixed) ? fixed : al_equal(lang, "cpp"));
+      const args = ((al_equal(hn, "-") && (tail(es) === null)) ? cons(0n, es) : es);
+      if (al_truthy(hasNum)) {
+        return [xarNpFold(xarNpOpSym("num", hn), args), sym("num")];
+      } else if ((al_truthy(hasInt) && al_truthy(intOk))) {
+        return [xarNpFold(xarNpOpSym("int", hn), args), sym("int")];
+      } else if (al_truthy(hasInt)) {
+        return [cons(head(e), es), sym("int")];
+      } else {
+        return [cons(head(e), es), null];
+      }
+    } else if ((al_equal(lang, "go") &&
+      (al_truthy(xarStrEq2(hn, "<", ">")) || al_truthy(xarStrEq2(hn, "<=", ">="))) &&
+      pairp(tail(e)) &&
+      pairp(tail(tail(e))) &&
+      (tail(tail(tail(e))) === null))) {
+      const [es, ks] = xarNpList(tail(e), env, ftbl, lang, null, null);
+      if ((al_eq(head(ks), sym("num")) || al_eq(head(tail(ks)), sym("num")))) {
+        return [cons(
+          stringToSymbol(("al-num-" + (al_equal(hn, "<") ? "lt" : (al_equal(hn, ">") ? "gt" : (al_equal(hn, "<=") ? "le" : "ge"))))),
+          es
+        ), null];
+      } else {
+        return [cons(head(e), es), null];
+      }
+    } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) &&
+      pairp(tail(e)) &&
+      al_truthy(xarProperListP(head(tail(e)))))) {
+      const [bs, env2] = xarNpBindings(head(tail(e)), env, env, ftbl, lang, al_equal(hn, "let*"), null);
+      const [body, ks] = xarNpList(tail(tail(e)), env2, ftbl, lang, null, null);
+      return [cons(head(e), cons(bs, body)), ((ks === null) ? null : xarListLast(ks))];
+    } else if ((al_equal(hn, "lambda") && pairp(tail(e)))) {
+      const [body, _ks] = xarNpList(tail(tail(e)), xarNpBindParams(head(tail(e)), env), ftbl, lang, null, null);
+      return [cons(head(e), cons(head(tail(e)), body)), null];
+    } else if (al_truthy(xarNpDefP(e))) {
+      return [xarNpDef(e, env, ftbl, lang), null];
+    } else if ((al_equal(hn, "if") && pairp(tail(e)))) {
+      const [es, ks] = xarNpList(tail(e), env, ftbl, lang, null, null);
+      return [cons(head(e), es), (
+        pairp(tail(ks))
+          ? al_or(head(tail(ks)), () => (pairp(tail(tail(ks))) ? head(tail(tail(ks))) : null))
+          : null
+      )];
+    } else if (al_equal(hn, "progn")) {
+      const [es, ks] = xarNpList(tail(e), env, ftbl, lang, null, null);
+      return [cons(head(e), es), ((ks === null) ? null : xarListLast(ks))];
+    } else if (ftbl.has(hn)) {
+      const [es, ks] = xarNpList(tail(e), env, ftbl, lang, null, null);
+      const sig = ftbl.get(hn);
+      return [cons(head(e), xarNpCallArgs(es, ks, al_at(sig, 1n), lang, null)), al_at(sig, 0n)];
+    } else if (al_truthy(xarProperListP(e))) {
+      const [es, _ks] = xarNpList(tail(e), env, ftbl, lang, null, null);
+      return [cons(head(e), es), null];
+    } else {
+      return [e, null];
+    }
+  }
+}
+
+/**
+ * Rewrite one definition's body under its typed parameters, converting a Rust `num` function's
+ * non-`num` tail value with `al-num-from`.
+ */
+export function xarNpDef(f: unknown, env: unknown, ftbl: unknown, lang: string): unknown {
+  const params = head(tail(tail(f)));
+  const rest = tail(tail(tail(f)));
+  const hasRet = (
+    pairp(rest)
+      ? (
+        symbolp(head(rest))
+          ? (al_truthy(xarStrEq2(al_str(head(rest)), "->", "|->|")) ? pairp(tail(rest)) : null)
+          : null
+      )
+      : null
+  );
+  const rk = (al_truthy(hasRet) ? xarNumKindOfType(head(tail(rest))) : null);
+  const pre = (al_truthy(hasRet) ? [head(rest), head(tail(rest))] : null);
+  const tail_2 = (al_truthy(hasRet) ? tail(tail(rest)) : rest);
+  const env2 = xarNpBindParams(params, env);
+  const [es, ks] = xarNpList(tail_2, env2, ftbl, lang, null, null);
+  const es2 = (
+    (al_eq(rk, sym("num")) &&
+      al_equal(lang, "rust") &&
+      pairp(es) &&
+      (!(al_eq(xarListLast(ks), sym("num")))))
+      ? xarAppendFast(xarNpButlast(es, null), [[stringToSymbol("al-num-from"), xarListLast(es)]])
+      : es
+  );
+  return cons(head(f), cons(head(tail(f)), cons(params, xarAppendFast(pre, es2))));
+}
+
+/** All elements of a proper list except its last. */
+// local
+function xarNpButlast(xs: unknown, acc: unknown): unknown {
+  if (((xs === null) || (tail(xs) === null))) {
+    return reverse(acc);
+  } else {
+    return xarNpButlast(tail(xs), cons(head(xs), acc));
+  }
+}
+
+/**
+ * Rewrite the definitions of one scope: top-level and module definitions, impl members and trait
+ * default bodies.
+ */
+// local
+function xarNpForms(forms: unknown, ftbl: unknown, lang: string): unknown {
+  return xarMapList(forms, ((f) => {
+    if (al_truthy(xarNpDefP(f))) {
+      return xarNpDef(f, new Map(), ftbl, lang);
+    } else if ((pairp(f) &&
+      symbolp(head(f)) &&
+      al_truthy(xarStrEq2(al_str(head(f)), "impl", "trait")) &&
+      pairp(tail(f)))) {
+      return cons(
+        head(f),
+        cons(
+          head(tail(f)),
+          xarMapList(tail(tail(f)), ((d) => {
+            if (al_truthy(xarNpDefP(d))) {
+              return xarNpDef(d, new Map(), ftbl, lang);
+            } else {
+              return d;
+            }
+          }))
+        )
+      );
+    } else if ((pairp(f) && symbolp(head(f)) && al_equal(al_str(head(f)), "module") && pairp(tail(f)))) {
+      return cons(head(f), cons(head(tail(f)), xarNpForms(tail(tail(f)), ftbl, lang)));
+    } else {
+      return f;
+    }
+  }));
+}
+
+/**
+ * Wave-T11 numeric pass: route arithmetic on `int` / `num` values through checked helpers so no
+ * target silently wraps or mixes an exact integer with an f64 (only when the program uses them).
+ */
+export function xarT11NumPass(forms: unknown, lang: string): unknown {
+  if (al_truthy(xarStrEq2(lang, "js", "ts"))) {
+    return forms;
+  } else {
+    const [ui, un] = xarNumTypeUses(forms);
+    if ((!(al_truthy(ui) || al_truthy(un)))) {
+      return forms;
+    } else {
+      return xarNpForms(forms, xarNpFtbl(forms, new Map()), lang);
+    }
+  }
+}
+
+/**
+ * Stable reorder moving dispatch entries whose head label (read by `label-of`) is `num`/`number`
+ * after all others, so the any-number impl never shadows an `int`, `i64` or `f64` impl.
+ */
+export function xarNumImplsLast(xs: unknown, labelOf: unknown): unknown {
+  return xarAppendFast(xarFilter(xs, ((x) => {
+    return al_bool((!(al_truthy(xarStrEq2(labelOf(x), "num", "number")))));
+  })), xarFilter(xs, ((x) => {
+    return xarStrEq2(labelOf(x), "num", "number");
+  })));
+}
+
+/**
+ * Prepare a program for one target: desugar default methods, route `int`/`num` arithmetic through
+ * checked helpers, and return `(values forms info)`, where `info` maps `norms` (user names), `ui` /
+ * `un` (whether `int` / `num` types appear) and `helpers` (checked helpers called) read off the AST.
+ */
+export function xarT11Prepare(forms: unknown, lang: string): unknown {
+  const norms = xarUserNorms(forms);
+  const [ui, un] = xarNumTypeUses(forms);
+  const out = xarT11NumPass(xarT11Desugar(forms, lang), lang);
+  return [out, mapPut(mapPut(mapPut(mapPut(new Map(), "norms", norms), "ui", ui), "un", un), "helpers", xarT11HelperUses(out, new Map()))];
+}
+
+/**
+ * Set of checked-helper stems (`int_add`, `num_from`, ...) called anywhere in the prepared forms,
+ * read from call heads only, so a string or comment naming a helper never emits it.
+ */
+// local
+function xarT11HelperUses(todo: unknown, acc: unknown): unknown {
+  if ((!pairp(todo))) {
+    return acc;
+  } else if ((!pairp(head(todo)))) {
+    return xarT11HelperUses(tail(todo), acc);
+  } else {
+    const x = head(todo);
+    const hd = head(x);
+    const acc2 = (
+      (symbolp(hd) && (!(xarT11HelperOp(al_str(hd)) === null)))
+        ? mapPut(acc, xarT11HelperStem(al_str(hd)), true)
+        : acc
+    );
+    if ((symbolp(hd) && al_truthy(xarStrEq2(al_str(hd), "quote", "quasiquote")))) {
+      return xarT11HelperUses(tail(todo), acc2);
+    } else {
+      return xarT11HelperUses(xarAppendFast(xarStripNonlist0(x), tail(todo)), acc2);
+    }
+  }
+}
+
+/** Helper stem of a checked helper symbol (`al-int-add` -> `int_add`). */
+// local
+function xarT11HelperStem(nm: string): string {
+  const rest = al_sub(nm, 3n, al_len(nm));
+  const d = stringFind(rest, "-", 0n);
+  return (al_sub(rest, 0n, d) + "_" + al_sub(rest, al_wrap((d + 1n)), al_len(rest)));
+}
+
+/** Record the user-name set, the AST facts and the collision-free numeric type names of one target. */
+export function xarT11Stbl(stbl: unknown, info: unknown, lang: string): unknown {
+  const norms = info.get("norms");
+  const s0 = mapPut(mapPut(mapPut(mapPut(((stbl === null) ? new Map() : stbl), "__user_norms", norms), "__t11_uses_int", info.get("ui")), "__t11_uses_num", info.get("un")), "__t11_helpers", info.get("helpers"));
+  const intBase = (al_equal(lang, "rust") ? "AlienInt" : "AlInt");
+  return mapPut(mapPut(s0, "__t11_int_name", xarFreshName(intBase, norms)), "__t11_num_name", xarFreshName("AlienNum", norms));
+}
+
+/** Collision-free spelling of a synthesized top-level name in the target (`OrdDefaults`, `Ord_i64`). */
+export function xarT11Fresh(base: string, stbl: unknown): string {
+  return xarFreshName(base, ((stbl === null) ? null : stbl.get("__user_norms")));
+}
+
+/** Rendered name of the exact-integer type alias in Rust, Go and C++20. */
+export function xarT11IntName(stbl: unknown, lang: string): string {
+  return al_map_get_or(((stbl === null) ? new Map() : stbl), "__t11_int_name", (al_equal(lang, "rust") ? "AlienInt" : "AlInt"));
+}
+
+/** Rendered name of the Rust any-number type. */
+export function xarT11NumName(stbl: unknown): string {
+  return al_map_get_or(((stbl === null) ? new Map() : stbl), "__t11_num_name", "AlienNum");
+}
+
+/**
+ * Exact-numeric preamble of one target: the `int`/`num` type aliases the program's types use and the
+ * checked helpers the prepared AST calls, each stating the target's limit so no answer is silently wrong.
+ */
+export function xarT11NumPrelude(lang: string, stbl: unknown): string {
+  const used = al_map_get_or(((stbl === null) ? new Map() : stbl), "__t11_helpers", new Map());
+  const anyNum = (
+    al_bool(used.has("num_add")) ||
+    (
+      al_bool(used.has("num_sub")) ||
+      (
+        al_bool(used.has("num_mul")) ||
+        (
+          al_bool(used.has("num_from")) ||
+          (
+            al_bool(used.has("num_lt")) ||
+            (al_bool(used.has("num_gt")) || (al_bool(used.has("num_le")) || al_bool(used.has("num_ge"))))
+          )
+        )
+      )
+    )
+  );
+  const anyInt = (al_bool(used.has("int_add")) || (al_bool(used.has("int_sub")) || al_bool(used.has("int_mul"))));
+  const ui = (
+    al_truthy(anyInt)
+      ? anyInt
+      : (al_truthy(anyNum) ? anyNum : ((!(stbl === null)) ? stbl.get("__t11_uses_int") : null))
+  );
+  const un = (al_truthy(anyNum) ? anyNum : ((!(stbl === null)) ? stbl.get("__t11_uses_num") : null));
+  if (al_equal(lang, "rust")) {
+    return xarT11RustPrelude(stbl, ui, un, anyInt, anyNum);
+  } else if (al_equal(lang, "cpp")) {
+    return xarT11CppPrelude(stbl, ui, anyInt, anyNum);
+  } else if (al_equal(lang, "go")) {
+    return xarT11GoPrelude(stbl, ui, anyInt, anyNum, used);
+  } else if (al_equal(lang, "py")) {
+    if (al_truthy(anyNum)) {
+      return xarT11PyNumHelpers();
+    } else {
+      return "";
+    }
+  } else {
+    return "";
+  }
+}
+
+/** Rust `int`/`num` aliases and checked helpers: `int` is `i128`, `num` an enum of exact integer or f64. */
+// local
+function xarT11RustPrelude(stbl: unknown, ui: unknown, un: unknown, anyInt: unknown, anyNum: unknown): string {
+  const iname = xarT11IntName(stbl, "rust");
+  const nname = xarT11NumName(stbl);
+  return ((
+    (al_truthy(ui) || al_truthy(un))
+      ? ("// Alien `int` is an exact integer; this Rust view spells it i128 (" + iname + "): int arithmetic is checked and\n" + "// panics past the i128 range, and an integer literal outside it is a compile error.\n" + "pub type " + iname + " = i128;\n")
+      : ""
+  ) + (
+    (al_truthy(anyInt) || al_truthy(anyNum) || al_truthy(un))
+      ? (xarT11RustIntFn("add", "checked_add", iname) + xarT11RustIntFn("sub", "checked_sub", iname) + xarT11RustIntFn("mul", "checked_mul", iname))
+      : ""
+  ) + (
+    al_truthy(un)
+      ? ("// Alien `num` is any number: an exact integer or an f64; mixing the two in arithmetic or a comparison panics,\n" + "// as Alien raises a type error.\n" + "#[derive(Debug, Clone, Copy, PartialEq)]\n" + "pub enum " + nname + " {\n    Int(" + iname + "),\n    F64(f64),\n}\n" + xarT11RustFrom(nname, "i32", ("Int(x as " + iname + ")")) + xarT11RustFrom(nname, "i64", ("Int(x as " + iname + ")")) + xarT11RustFrom(nname, "i128", "Int(x)") + xarT11RustFrom(nname, "f64", "F64(x)") + "impl PartialOrd for " + nname + " {\n" + "    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {\n" + "        match (self, o) {\n" + "            (" + nname + "::Int(a), " + nname + "::Int(b)) => a.partial_cmp(b),\n" + "            (" + nname + "::F64(a), " + nname + "::F64(b)) => a.partial_cmp(b),\n" + "            _ => panic!(\"Alien num comparison: cannot mix int and f64\"),\n" + "        }\n    }\n}\n" + "impl std::fmt::Display for " + nname + " {\n" + "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n" + "        match self {\n            " + nname + "::Int(v) => write!(f, \"{}\", v),\n            " + nname + "::F64(v) => write!(f, \"{:?}\", v),\n        }\n    }\n}\n" + "pub fn al_num_from<T: Into<" + nname + ">>(x: T) -> " + nname + " {\n    x.into()\n}\n" + "pub fn al_num_arith(a: " + nname + ", b: " + nname + ", op: char) -> " + nname + " {\n" + "    match (a, b) {\n" + "        (" + nname + "::Int(x), " + nname + "::Int(y)) => " + nname + "::Int(match op { '+' => al_int_add(x, y), '-' => al_int_sub(x, y), _ => al_int_mul(x, y) }),\n" + "        (" + nname + "::F64(x), " + nname + "::F64(y)) => " + nname + "::F64(match op { '+' => x + y, '-' => x - y, _ => x * y }),\n" + "        _ => panic!(\"Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)\"),\n" + "    }\n}\n" + xarT11RustNumFn("add", "+", "Add", nname) + xarT11RustNumFn("sub", "-", "Sub", nname) + xarT11RustNumFn("mul", "*", "Mul", nname))
+      : ""
+  ) + ((al_truthy(ui) || al_truthy(un)) ? "\n" : ""));
+}
+
+/** One checked Rust `int` helper. */
+// local
+function xarT11RustIntFn(op: string, chk: string, iname: string): string {
+  return ("pub fn al_int_" + op + "(a: impl Into<" + iname + ">, b: impl Into<" + iname + ">) -> " + iname + " {\n" + "    a.into()." + chk + "(b.into()).expect(\"Alien int overflow: exceeds the Rust view's i128 range\")\n}\n");
+}
+
+/** One `From` conversion into the Rust `num` enum. */
+// local
+function xarT11RustFrom(nname: string, src: string, a: string): string {
+  return ("impl From<" + src + "> for " + nname + " {\n    fn from(x: " + src + ") -> Self {\n        " + nname + "::" + a + "\n    }\n}\n");
+}
+
+/** One Rust `num` helper plus its operator impl. */
+// local
+function xarT11RustNumFn(op: string, symOp: string, tr: string, nname: string): string {
+  return ("pub fn al_num_" + op + "(a: impl Into<" + nname + ">, b: impl Into<" + nname + ">) -> " + nname + " {\n" + "    al_num_arith(a.into(), b.into(), '" + symOp + "')\n}\n" + "impl std::ops::" + tr + " for " + nname + " {\n    type Output = " + nname + ";\n" + "    fn " + op + "(self, o: " + nname + ") -> " + nname + " {\n        al_num_arith(self, o, '" + symOp + "')\n    }\n}\n");
+}
+
+/** C++20 `int` alias and checked helpers: `int` is a 64-bit `AlInt`, `num` an `AlVal`. */
+// local
+function xarT11CppPrelude(stbl: unknown, ui: unknown, anyInt: unknown, anyNum: unknown): string {
+  const iname = xarT11IntName(stbl, "cpp");
+  return ((
+    al_truthy(ui)
+      ? ("// Alien `int` is an exact integer; this C++20 view spells it as 64-bit " + iname + ": int arithmetic is checked and\n" + "// throws std::overflow_error past the int64_t range, as does evaluating an integer literal beyond it.\n" + "using " + iname + " = int64_t;\n")
+      : ""
+  ) + (
+    (al_truthy(anyInt) || al_truthy(anyNum))
+      ? (xarT11CppIntFn("add", iname) + xarT11CppIntFn("sub", iname) + xarT11CppIntFn("mul", iname))
+      : ""
+  ) + (
+    al_truthy(anyNum)
+      ? ("// Alien `num` (any number) is an AlVal holding an int64_t or a double; mixing the two in arithmetic\n" + "// throws std::domain_error, as Alien raises a type error.\n" + "[[nodiscard]] inline AlVal al_num_arith(const AlVal& a, const AlVal& b, char op) {\n" + "  if (a.is_int() && b.is_int()) return AlVal(op == '+' ? al_int_add(a.iv, b.iv) : op == '-' ? al_int_sub(a.iv, b.iv) : al_int_mul(a.iv, b.iv));\n" + "  if (a.is_f64() && b.is_f64()) return AlVal(op == '+' ? a.fv + b.fv : op == '-' ? a.fv - b.fv : a.fv * b.fv);\n" + "  throw std::domain_error(\"Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)\");\n" + "}\n" + "[[nodiscard]] inline AlVal al_num_add(const AlVal& a, const AlVal& b) { return al_num_arith(a, b, '+'); }\n" + "[[nodiscard]] inline AlVal al_num_sub(const AlVal& a, const AlVal& b) { return al_num_arith(a, b, '-'); }\n" + "[[nodiscard]] inline AlVal al_num_mul(const AlVal& a, const AlVal& b) { return al_num_arith(a, b, '*'); }\n")
+      : ""
+  ) + (al_truthy(ui) ? "\n" : ""));
+}
+
+/** One checked C++20 `int` helper. */
+// local
+function xarT11CppIntFn(op: string, iname: string): string {
+  return ("[[nodiscard]] inline " + iname + " al_int_" + op + "(" + iname + " a, " + iname + " b) {\n" + "  " + iname + " r;\n" + "  if (__builtin_" + op + "_overflow(a, b, &r)) throw std::overflow_error(\"Alien int overflow: exceeds the C++20 view's 64-bit range\");\n" + "  return r;\n}\n");
+}
+
+/** Go `int` alias and checked helpers: `int` is a 64-bit `AlInt`, `num` an `any`. */
+// local
+function xarT11GoPrelude(stbl: unknown, ui: unknown, anyInt: unknown, anyNum: unknown, used: unknown): string {
+  const iname = xarT11IntName(stbl, "go");
+  return ((
+    al_truthy(ui)
+      ? ("// Alien `int` is an exact integer; this Go view spells it as 64-bit " + iname + ": int arithmetic is checked and\n" + "// panics past the int64 range, and an integer literal beyond it is a compile error.\n" + "type " + iname + " = int64\n\n")
+      : ""
+  ) + (
+    (al_truthy(anyInt) || al_truthy(anyNum))
+      ? ("func alIntAdd(a, b " + iname + ") " + iname + " {\n\tr := a + b\n\tif (b > 0 && r < a) || (b < 0 && r > a) {\n\t\tpanic(\"Alien int overflow: exceeds the Go view's 64-bit range\")\n\t}\n\treturn r\n}\n\n" + "func alIntSub(a, b " + iname + ") " + iname + " {\n\tr := a - b\n\tif (b < 0 && r < a) || (b > 0 && r > a) {\n\t\tpanic(\"Alien int overflow: exceeds the Go view's 64-bit range\")\n\t}\n\treturn r\n}\n\n" + "func alIntMul(a, b " + iname + ") " + iname + " {\n\tif a == 0 || b == 0 {\n\t\treturn 0\n\t}\n\tr := a * b\n" + "\tif r/b != a || (a == -1 && b == -1<<63) || (b == -1 && a == -1<<63) {\n\t\tpanic(\"Alien int overflow: exceeds the Go view's 64-bit range\")\n\t}\n\treturn r\n}\n\n")
+      : ""
+  ) + (
+    al_truthy(anyNum)
+      ? ("// Alien `num` (any number) is an any holding an int64 or a float64; mixing the two panics, as Alien raises a type error.\n" + "func alNumInt(x any) (" + iname + ", bool) {\n\tswitch v := x.(type) {\n\tcase int64:\n\t\treturn v, true\n\tcase int:\n\t\treturn " + iname + "(v), true\n\t}\n\treturn 0, false\n}\n\n" + "func alNumArith(a, b any, op byte) any {\n\tai, aok := alNumInt(a)\n\tbi, bok := alNumInt(b)\n\tif aok && bok {\n\t\tswitch op {\n\t\tcase '+':\n\t\t\treturn alIntAdd(ai, bi)\n\t\tcase '-':\n\t\t\treturn alIntSub(ai, bi)\n\t\t}\n\t\treturn alIntMul(ai, bi)\n\t}\n" + "\taf, afok := a.(float64)\n\tbf, bfok := b.(float64)\n\tif afok && bfok {\n\t\tswitch op {\n\t\tcase '+':\n\t\t\treturn af + bf\n\t\tcase '-':\n\t\t\treturn af - bf\n\t\t}\n\t\treturn af * bf\n\t}\n" + "\tpanic(\"Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)\")\n}\n\n" + "func alNumAdd(a, b any) any { return alNumArith(a, b, '+') }\n\n" + "func alNumSub(a, b any) any { return alNumArith(a, b, '-') }\n\n" + "func alNumMul(a, b any) any { return alNumArith(a, b, '*') }\n\n")
+      : ""
+  ) + (
+    (used.has("num_lt") || used.has("num_gt") || used.has("num_le") || used.has("num_ge"))
+      ? ("func alNumCmp(a, b any) int {\n\tai, aok := alNumInt(a)\n\tbi, bok := alNumInt(b)\n\tif aok && bok {\n\t\tif ai < bi {\n\t\t\treturn -1\n\t\t} else if ai > bi {\n\t\t\treturn 1\n\t\t}\n\t\treturn 0\n\t}\n" + "\taf, afok := a.(float64)\n\tbf, bfok := b.(float64)\n\tif afok && bfok {\n\t\tif af < bf {\n\t\t\treturn -1\n\t\t} else if af > bf {\n\t\t\treturn 1\n\t\t}\n\t\treturn 0\n\t}\n" + "\tpanic(\"Alien num comparison: cannot mix int and f64\")\n}\n\n" + "func alNumLt(a, b any) bool { return alNumCmp(a, b) < 0 }\n\n" + "func alNumGt(a, b any) bool { return alNumCmp(a, b) > 0 }\n\n" + "func alNumLe(a, b any) bool { return alNumCmp(a, b) <= 0 }\n\n" + "func alNumGe(a, b any) bool { return alNumCmp(a, b) >= 0 }\n\n")
+      : ""
+  ));
+}
+
+/** Python checked `num` helpers: mixing an int with a float raises TypeError, as Alien does. */
+// local
+function xarT11PyNumHelpers(): string {
+  return ("def _al_num_chk(a, b):  # Alien `num`: an exact int or a float; mixing the two is a type error as in Alien\n" + "    if isinstance(a, bool) or isinstance(b, bool) or (type(a) is float) != (type(b) is float):\n" + "        raise TypeError(\"Alien num arithmetic: cannot mix int and f64\")\n" + "def al_num_add(a, b): _al_num_chk(a, b); return a + b\n" + "def al_num_sub(a, b): _al_num_chk(a, b); return a - b\n" + "def al_num_mul(a, b): _al_num_chk(a, b); return a * b\n");
+}
+
+/** Erlang checked `num` helpers appended after the module's functions when the prepared AST calls them. */
+export function xarT11ErlNumHelpers(info: unknown): string {
+  if ((!(al_truthy((() => {
+    const h = info.get("helpers");
+    return (al_bool(h.has("num_add")) || (al_bool(h.has("num_sub")) || al_bool(h.has("num_mul"))));
+  })())))) {
+    return "";
+  } else {
+    return ("%% Alien `num`: an exact integer or a float; mixing the two is a type error as in Alien\n" + "al_num_add(A, B) when is_integer(A), is_integer(B); is_float(A), is_float(B) -> A + B;\n" + "al_num_add(A, B) -> erlang:error({badarith, {cannot_mix_int_and_f64, A, B}}).\n\n" + "al_num_sub(A, B) when is_integer(A), is_integer(B); is_float(A), is_float(B) -> A - B;\n" + "al_num_sub(A, B) -> erlang:error({badarith, {cannot_mix_int_and_f64, A, B}}).\n\n" + "al_num_mul(A, B) when is_integer(A), is_integer(B); is_float(A), is_float(B) -> A * B;\n" + "al_num_mul(A, B) -> erlang:error({badarith, {cannot_mix_int_and_f64, A, B}}).\n\n");
+  }
 }
 
 /**
@@ -4413,58 +6244,64 @@ export function xarKnownPrimTypeP(nm0: unknown): unknown {
       (
         al_equal(nm, "fixnum") ||
         (
-          al_equal(nm, "f64") ||
+          al_equal(nm, "num") ||
           (
-            al_equal(nm, "float") ||
+            al_equal(nm, "number") ||
             (
-              al_equal(nm, "bool") ||
+              al_equal(nm, "f64") ||
               (
-                al_equal(nm, "boolean") ||
+                al_equal(nm, "float") ||
                 (
-                  al_equal(nm, "str") ||
+                  al_equal(nm, "bool") ||
                   (
-                    al_equal(nm, "string") ||
+                    al_equal(nm, "boolean") ||
                     (
-                      al_equal(nm, "sym") ||
+                      al_equal(nm, "str") ||
                       (
-                        al_equal(nm, "symbol") ||
+                        al_equal(nm, "string") ||
                         (
-                          al_equal(nm, "slice") ||
+                          al_equal(nm, "sym") ||
                           (
-                            al_equal(nm, "f64-vec") ||
+                            al_equal(nm, "symbol") ||
                             (
-                              al_equal(nm, "i64-vec") ||
+                              al_equal(nm, "slice") ||
                               (
-                                al_equal(nm, "f32-vec") ||
+                                al_equal(nm, "f64-vec") ||
                                 (
-                                  al_equal(nm, "i32-vec") ||
+                                  al_equal(nm, "i64-vec") ||
                                   (
-                                    al_equal(nm, "u8-vec") ||
+                                    al_equal(nm, "f32-vec") ||
                                     (
-                                      al_equal(nm, "vec") ||
+                                      al_equal(nm, "i32-vec") ||
                                       (
-                                        al_equal(nm, "vector") ||
+                                        al_equal(nm, "u8-vec") ||
                                         (
-                                          al_equal(nm, "pvec") ||
+                                          al_equal(nm, "vec") ||
                                           (
-                                            al_equal(nm, "map") ||
+                                            al_equal(nm, "vector") ||
                                             (
-                                              al_equal(nm, "pid") ||
+                                              al_equal(nm, "pvec") ||
                                               (
-                                                al_equal(nm, "any") ||
+                                                al_equal(nm, "map") ||
                                                 (
-                                                  al_equal(nm, "val") ||
+                                                  al_equal(nm, "pid") ||
                                                   (
-                                                    al_equal(nm, "list") ||
+                                                    al_equal(nm, "any") ||
                                                     (
-                                                      al_equal(nm, "pair") ||
+                                                      al_equal(nm, "val") ||
                                                       (
-                                                        al_equal(nm, "tuple") ||
+                                                        al_equal(nm, "list") ||
                                                         (
-                                                          al_equal(nm, "future") ||
+                                                          al_equal(nm, "pair") ||
                                                           (
-                                                            al_equal(nm, "fn") ||
-                                                            (al_equal(nm, "function") || (al_equal(nm, "values") || al_equal(nm, "struct")))
+                                                            al_equal(nm, "tuple") ||
+                                                            (
+                                                              al_equal(nm, "future") ||
+                                                              (
+                                                                al_equal(nm, "fn") ||
+                                                                (al_equal(nm, "function") || (al_equal(nm, "values") || al_equal(nm, "struct")))
+                                                              )
+                                                            )
                                                           )
                                                         )
                                                       )
@@ -5027,8 +6864,12 @@ export function xarRenderTypeIn(ty0: unknown, lang: unknown, kw: unknown, env: u
       } else {
         return xarPascalIdent(nm, kw);
       }
-    } else if ((al_equal(nm, "i64") || al_equal(nm, "int") || al_equal(nm, "fixnum"))) {
+    } else if (al_truthy(xarStrEq2(nm, "i64", "fixnum"))) {
       return xarLangCase(lang, "int", "bigint", "i64");
+    } else if (al_equal(nm, "int")) {
+      return xarLangCase(lang, "int", "bigint", xarT11IntName(stbl, "rust"));
+    } else if (al_truthy(xarStrEq2(nm, "num", "number"))) {
+      return xarLangCase(lang, "int | float", "(bigint | number)", xarT11NumName(stbl));
     } else if (al_truthy(xarStrEq2(nm, "f64", "float"))) {
       return xarLangCase(lang, "float", "number", "f64");
     } else if (al_truthy(xarStrEq2(nm, "bool", "boolean"))) {
@@ -6500,7 +8341,23 @@ export function xarPrescanTrait(f: unknown, stbl: unknown, cases: unknown, modPf
   const tlow = stringDowncase(traw);
   const tkey = ((modPfx === null) ? tlow : (modPfx + "/" + tlow));
   const s0 = mapPut(mapPut(mapPut(mapPut(xarModPutDef(stbl, modPfx, tlow), ("__trait_" + tkey), f), ("__trait_pascal_" + tkey), xarPascalBaseFor(traw, cases)), "__has_traits", true), "__has_trait_decl", true);
-  return xarPrescanTraitMethods(tkey, modPfx, xarTraitMethods(f), s0, null);
+  const syn = xarTraitSynthNames(f);
+  const s1 = (
+    (syn === null)
+      ? s0
+      : mapPut(s0, "__synth_defs", xarRevSetAdd(syn, al_map_get_or(s0, "__synth_defs", new Map())))
+  );
+  return xarPrescanTraitMethods(tkey, modPfx, xarTraitMethods(f), s1, null);
+}
+
+/** Add every string of a list to a set map, the shape `__synth_defs` keeps its names in. */
+// local
+function xarRevSetAdd(xs: unknown, m: unknown): unknown {
+  if ((xs === null)) {
+    return m;
+  } else {
+    return xarRevSetAdd(tail(xs), mapPut(m, head(xs), true));
+  }
 }
 
 /** Add a list of lowercased method names into an inline module's export map `exps`. */
@@ -6550,16 +8407,31 @@ export function xarPrescanImplNames(ds: unknown, stbl: unknown, modPfx: unknown)
 
 /**
  * Append one `impl` record (carrying its source module and import context) to its canonical trait's
- * implementation list and register its expanded member names in `mod-pfx`.
+ * implementation list, mark the synthesized default stubs it inherits, and register its expanded
+ * member names in `mod-pfx`.
  */
 export function xarPrescanImplCtx(f: unknown, stbl: unknown, modCtx: unknown, modPfx: unknown): unknown {
-  const [traw, _ty] = xarImplHdr(f);
+  const [traw, ty] = xarImplHdr(f);
   const tkey = xarResolveTraitKeyCtx(traw, modCtx, stbl);
   const k = ("__impls_" + tkey);
   const prev = al_map_get_or(stbl, k, null);
   const rec = [f, modPfx, xarCtxAliases(modCtx), xarCtxUnqual(modCtx)];
   const s0 = mapPut(mapPut(stbl, k, xarAppendFast(prev, [rec])), "__has_traits", true);
-  return xarPrescanImplNames(xarImplRenamedMembersIn(f, tkey, modPfx), s0, modPfx);
+  const s1 = xarMarkStubDefs(xarImplDefaultStubLows(f), xarImplBaseRawIn(tkey, modPfx, ty), s0);
+  return xarPrescanImplNames(xarImplRenamedMembersIn(f, tkey, modPfx), s1, modPfx);
+}
+
+/**
+ * Record the expanded names of an impl's synthesized default stubs (`ord-i64-le`) under
+ * `__stub_def_<name>`, so annotations can leave them out.
+ */
+// local
+function xarMarkStubDefs(lows: unknown, base: string, stbl: unknown): unknown {
+  if ((lows === null)) {
+    return stbl;
+  } else {
+    return xarMarkStubDefs(tail(lows), base, mapPut(stbl, ("__stub_def_" + base + "-" + head(lows)), true));
+  }
 }
 
 /** Trait declaration form registered under a canonical trait key (`"ord"` or `"m/ord"`), or `nil`. */

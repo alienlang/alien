@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Tools-H4: `fixnump` compiles to one inline tag test and owns no runtime routine, so it has no
+;; first-class closure. Naming it as a value is refused with a message that says so, rather than reaching the
+;; backend as an undefined `rt_clo_` label.
+(def main () -> bool (funcall fixnump 1))

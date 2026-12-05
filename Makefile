@@ -13,9 +13,7 @@ ifeq ($(HOST_OS)-$(HOST_ARCH),Darwin-arm64)
 DARWIN_HOST := 1
 # The cold bootstrap writes build/alien-bootstrap; later builds self-host from build/alien-compiler.
 BOOTSTRAP_BIN ?= $(if $(wildcard build/alien-compiler),build/alien-compiler,build/alien-bootstrap)
-# The build/XAO/derived caches rely on GNU stat/realpath/sha256sum; macOS builds always run uncached.
-NO_CACHE ?= 1
-# Rendered source views are derived docs; refresh them on Linux (make render-src still works on demand).
+# Keep rendered source views opt-in until native regeneration is verified on macOS.
 NO_RENDER ?= 1
 MACOS_MINOS ?= 14.0
 DARWIN_CC ?= $(CC)
@@ -51,10 +49,12 @@ ifneq ($(strip $(ALIEN_DERIVED_CACHE)),)
 ifeq ($(origin DERIVED_CACHE_DIR),undefined)
 DERIVED_CACHE_DIR := $(ALIEN_DERIVED_CACHE)
 endif
-else ifneq ($(strip $(GIT_COMMON_DIR)),)
+else
+ifneq ($(strip $(GIT_COMMON_DIR)),)
 DERIVED_CACHE_DIR ?= $(GIT_COMMON_DIR)/alien-derived-cache
 else
 DERIVED_CACHE_DIR ?= $(BUILD_CACHE_DIR)/derived
+endif
 endif
 export DERIVED_CACHE_DIR
 # abspath splits words, so prefix rather than normalize when the directory contains spaces.
@@ -77,6 +77,67 @@ RENDER_MODULES := $(addprefix tools/render/xa_render_,core.aln py_js_ts_rust_exp
 # runtime-call/SIMD evaluation, instruction dispatch and step loop, the self-test suite, then the tools/xa_air_eval.aln
 # CLI driver.
 AIR_EVAL_MODULES := $(addprefix tools/air_eval/xa_air_eval_,core.aln mem.aln exec.aln builtins.aln selftest.aln) tools/xa_air_eval.aln
+# alien-run source shards, in concatenation order: utilities/portability/discovery/cache-keys core, binary cache +
+# compile/exec + CLI parsing + self-test suite, then the tools/xa_run.aln CLI driver.
+RUN_MODULES := $(addprefix tools/run/xa_run_,core.aln exec.aln) tools/xa_run.aln
+
+# Cache primitives. Test the host once in Make, rather than probing GNU/BSD options on every cache access.
+ifeq ($(HOST_OS),Darwin)
+define CACHE_OS_SH
+_st_ua() { _ua=$$(stat -f '%u:%Mp%Lp' -- "$$1") && printf '%s\n' "$$_ua" | sed 's/:0*\([0-7]\)/:\1/'; }; \
+_st_u() { stat -f %u -- "$$1"; }; \
+_st_sz() { stat -f %z -- "$$1"; }; \
+_sha_raw() { shasum -a 256 -- "$$@"; }; \
+_comp_id() { :; }; \
+_apple_link() { \
+	case "$$1" in /tmp|/var) ;; *) return 1;; esac; \
+	[ "$$(_st_u "$$1")" = 0 ] || return 1; \
+	case "$$(readlink "$$1")" in "private$$1"|"/private$$1") ;; *) return 1;; esac; \
+	for _priv in /private "/private$$1"; do \
+		[ -d "$$_priv" ] && [ ! -L "$$_priv" ] && [ "$$(_st_u "$$_priv")" = 0 ] || return 1; \
+	done; }; \
+_rp_finish() { printf '%s\n' "$$1"; }
+endef
+else
+define CACHE_OS_SH
+_st_ua() { stat -c '%u:%a' -- "$$1"; }; \
+_st_u() { stat -c %u -- "$$1"; }; \
+_st_sz() { stat -c %s -- "$$1"; }; \
+_sha_raw() { sha256sum -- "$$@"; }; \
+_comp_id() { stat -Lc '%d.%i.%s.%y.%z' -- "$$1"; }; \
+_apple_link() { return 1; }; \
+_rp_finish() { realpath -m -- "$$1"; }
+endef
+endif
+
+# Walk even components later canceled by '..', and lstat dangling links too. The walk also handles missing
+# parents on BSD, whose realpath has no -m. On Linux retain GNU realpath for the final canonicalization.
+define CACHE_PORTABLE_SH
+$(CACHE_OS_SH); \
+_cm_d() { chmod -- 0700 "$$1"; }; \
+_sha256() { \
+	if [ "$$#" = 0 ]; then _raw=$$(_sha_raw); else _raw=$$(_sha_raw < "$$1"); fi || return 1; \
+	_sum=$${_raw%% *}; \
+	case "$$_sum" in ''|*[!0-9a-f]*) return 1;; esac; \
+	[ "$${#_sum}" = 64 ] && printf '%s\n' "$$_sum"; }; \
+_hash_files() { for _hf do _sha256 "$$_hf" || return 1; done; }; \
+_rp_m() ( \
+	[ -n "$$1" ] || exit 1; \
+	case "$$1" in /*) _rest=$$1;; *) _cwd=$$(pwd -P) || exit 1; _rest=$$_cwd/$$1;; esac; \
+	_p=; while [ -n "$$_rest" ]; do \
+		_piece=$${_rest%%/*}; case "$$_rest" in */*) _rest=$${_rest#*/};; *) _rest=;; esac; \
+		case "$$_piece" in ''|.) continue;; ..) _p=$${_p%/*}; continue;; esac; \
+		_nx=$$_p/$$_piece; \
+		if [ -L "$$_nx" ]; then _apple_link "$$_nx" || exit 1; _nx=/private$$_nx; fi; \
+		if [ -n "$$_rest" ] && [ -e "$$_nx" ] && [ ! -d "$$_nx" ]; then exit 1; fi; \
+		_p=$$_nx; \
+	done; _rp_finish "$${_p:-/}" ); \
+_cache_dir_ready() { [ -d "$$1" ] && [ ! -L "$$1" ] && [ "$$(_st_ua "$$1" 2>/dev/null)" = "$$2:700" ]; }; \
+_cache_dir_create() { \
+	[ ! -L "$$1" ] || return 1; \
+	if [ ! -e "$$1" ]; then (umask 077; mkdir -p -- "$$1") || return 1; fi; \
+	_cache_dir_ready "$$1" "$$2"; }
+endef
 
 # Shell helpers for the build/XAO caches (expanded at the top of each cache recipe).
 #  cache_mark DIR FRESH: atomically drop the ownership marker .alien-cache-marker (mode 600 whatever the caller's umask,
@@ -84,12 +145,51 @@ AIR_EVAL_MODULES := $(addprefix tools/air_eval/xa_air_eval_,core.aln mem.aln exe
 #     (FRESH=1) or DIR is empty / holds nothing but cache-shaped entries.
 #  cache_store SRC DEST: atomically publish DEST.sha256 BEFORE DEST (mode 755) so concurrent `make -j` readers never see
 #     an entry without its verified sidecar.
-#  cache_fetch ENTRY DEST TMPL: copy ENTRY out of the cache only if its content matches ENTRY.sha256.
-#  comp_sha COMPILER CACHE_DIR: compute sha256 of COMPILER once per (dev,inode,size,ns-mtime,ns-ctime) across `make -j`.
-CACHE_SH = cache_mark() { _d="$$1"; [ -f "$$_d/.alien-cache-marker" ] && return 0; if [ "$$2" != 1 ]; then for _e in "$$_d"/* "$$_d"/.[!.]*; do [ -e "$$_e" ] || continue; case "$${_e\#\#*/}" in compiler-*|tool-*|render-stamps|scripts|derived|.comp-sha*|.tmp.*) ;; *) return 0;; esac; done; fi; _mt=$$(mktemp "$$_d/.tmp.mark.XXXXXX") || return 0; if ( umask 077; printf 'alien cache directory created by the Makefile; make clean-cache may delete it\n' > "$$_mt" ) && chmod 600 -- "$$_mt" && mv -f -- "$$_mt" "$$_d/.alien-cache-marker"; then _mt=""; else rm -f -- "$$_mt"; _mt=""; fi; return 0; }; \
-cache_store() { ctmp=$$(mktemp "$$cache_dir/.tmp.XXXXXX") || return 1; stmp=$$(mktemp "$$cache_dir/.tmp.XXXXXX") || { rm -f -- "$$ctmp"; ctmp=""; return 1; }; if cp -p -- "$$1" "$$ctmp" && chmod 755 -- "$$ctmp" && sha256sum -- "$$ctmp" | cut -d' ' -f1 > "$$stmp" && mv -f -- "$$stmp" "$$2.sha256"; then stmp=""; if mv -f -- "$$ctmp" "$$2"; then ctmp=""; return 0; fi; rm -f -- "$$2.sha256"; fi; [ -z "$$ctmp" ] || rm -f -- "$$ctmp"; [ -z "$$stmp" ] || rm -f -- "$$stmp"; ctmp=""; stmp=""; return 1; }; \
-cache_fetch() { tmp=$$(mktemp "$$3"); if cp -P -- "$$1" "$$tmp" 2>/dev/null && [ -f "$$1.sha256" ] && [ ! -L "$$1.sha256" ] && [ "$$(cat -- "$$1.sha256" 2>/dev/null)" = "$$(sha256sum -- "$$tmp" | cut -d' ' -f1)" ] && chmod 755 -- "$$tmp" && mv -f -- "$$tmp" "$$2"; then tmp=""; return 0; fi; rm -f -- "$$tmp"; tmp=""; echo "[CACHE] entry $$1 failed its sha256 check (missing/corrupt sidecar); rebuilding" >&2; return 1; }; \
-comp_sha() { _cid=$$(stat -Lc '%d.%i.%s.%y.%z' -- "$$1" 2>/dev/null | tr ' :+/' '____'); _cf="$$2/.comp-sha.$$_cid"; if [ -n "$$_cid" ] && [ -f "$$_cf" ] && [ ! -L "$$_cf" ]; then _cs=$$(cat -- "$$_cf" 2>/dev/null || true); case "$$_cs" in *[!0-9a-f]*) ;; *) if [ "$${\#_cs}" = 64 ]; then printf '%s' "$$_cs"; return 0; fi ;; esac; fi; _cs=$$(sha256sum -- "$$1" | cut -d' ' -f1); if [ -n "$$_cid" ]; then _ct=$$(mktemp "$$2/.tmp.cs.XXXXXX" 2>/dev/null || true); if [ -n "$$_ct" ]; then if printf '%s\n' "$$_cs" > "$$_ct" && chmod 600 -- "$$_ct" && mv -f -- "$$_ct" "$$_cf" 2>/dev/null; then _ct=""; else rm -f -- "$$_ct"; _ct=""; fi; fi; fi; printf '%s' "$$_cs"; }
+#  cache_fetch ENTRY DEST TMPL [refresh]: install only verified bytes; refresh an identical leaf target's mtime
+#     only when requested, so an unchanged compiler (or CLI used by the runner) never invalidates dependents.
+#  comp_sha COMPILER CACHE_DIR: memoize only where stat exposes nanosecond mtime and ctime (GNU).
+define CACHE_SH
+$(CACHE_PORTABLE_SH); \
+cache_init() { \
+	[ "$(NO_CACHE)" = 0 ] && cache_dir=$$(_rp_m "$$cache_dir") && [ "$$cache_dir" != / ] || return 1; \
+	uid=$$(id -u) || return 1; fresh=0; [ -e "$$cache_dir" ] || fresh=1; \
+	_cache_dir_create "$$cache_dir" "$$uid" || return 1; cache_mark "$$cache_dir" "$$fresh"; }; \
+cache_mark() { _d="$$1"; { [ -e "$$_d/.alien-cache-marker" ] || [ -L "$$_d/.alien-cache-marker" ]; } && return 0; if [ "$$2" != 1 ]; then for _e in "$$_d"/* "$$_d"/.[!.]*; do [ -e "$$_e" ] || [ -L "$$_e" ] || continue; case "$${_e##*/}" in compiler-*|tool-*|render-stamps|scripts|derived|.comp-sha*|.tmp.*) ;; *) return 0;; esac; done; fi; _mt=$$(mktemp "$$_d/.tmp.mark.XXXXXX") || return 0; if ( umask 077; printf 'alien cache directory created by the Makefile; make clean-cache may delete it\n' > "$$_mt" ) && chmod -- 0600 "$$_mt" && mv -f -- "$$_mt" "$$_d/.alien-cache-marker"; then _mt=""; else rm -f -- "$$_mt"; _mt=""; fi; return 0; }; \
+cache_store() { \
+	_cache_dir_ready "$$cache_dir" "$$uid" || return 1; \
+	[ ! -d "$$2" ] && [ ! -d "$$2.sha256" ] || return 1; \
+	ctmp=$$(mktemp "$$cache_dir/.tmp.XXXXXX") || return 1; \
+	stmp=$$(mktemp "$$cache_dir/.tmp.XXXXXX") || { rm -f -- "$$ctmp"; ctmp=""; return 1; }; \
+	if cp -p -- "$$1" "$$ctmp" && chmod -- 0755 "$$ctmp" && stored_sha=$$(_sha256 "$$ctmp") && \
+	   printf '%s\n' "$$stored_sha" > "$$stmp" && mv -f -- "$$stmp" "$$2.sha256"; then \
+		stmp=""; if mv -f -- "$$ctmp" "$$2"; then ctmp=""; return 0; fi; rm -f -- "$$2.sha256"; \
+	fi; [ -z "$$ctmp" ] || rm -f -- "$$ctmp"; [ -z "$$stmp" ] || rm -f -- "$$stmp"; ctmp=""; stmp=""; return 1; }; \
+cache_fetch() { \
+	[ -f "$$1" ] && [ ! -L "$$1" ] && [ -x "$$1" ] && [ "$$(_st_u "$$1" 2>/dev/null)" = "$$uid" ] || return 1; \
+	_error="failed to install cache entry $$1 at $$2"; \
+	if tmp=$$(mktemp "$$3") && cp -P -- "$$1" "$$tmp" 2>/dev/null && [ ! -L "$$tmp" ]; then \
+		if [ ! -f "$$1.sha256" ] || [ -L "$$1.sha256" ] || \
+		   ! _got=$$(_sha256 "$$tmp") || [ "$$(cat -- "$$1.sha256" 2>/dev/null)" != "$$_got" ]; then \
+			_error="entry $$1 failed its sha256 check (missing/corrupt sidecar)"; \
+		elif [ -f "$$2" ] && [ ! -L "$$2" ] && [ "$$(_st_ua "$$2" 2>/dev/null)" = "$$uid:755" ] && cmp -s "$$tmp" "$$2"; then \
+			if { [ "$${4:-}" != refresh ] || touch -c -- "$$2"; } && rm -f -- "$$tmp"; then tmp=""; return 0; fi; \
+		elif [ ! -d "$$2" ] && chmod -- 0755 "$$tmp" && mv -f -- "$$tmp" "$$2"; then tmp=""; return 0; fi; \
+	fi; \
+	if [ -n "$$tmp" ] && rm -f -- "$$tmp"; then tmp=""; fi; \
+	printf '[CACHE] %s; rebuilding\n' "$$_error" >&2; return 1; }; \
+comp_sha() { \
+	_cid=$$(_comp_id "$$1" 2>/dev/null | tr ' :+/' '____'); \
+	[ -n "$$_cid" ] || { _sha256 "$$1"; return; }; _cf="$$2/.comp-sha.$$_cid"; \
+	if [ -f "$$_cf" ] && [ ! -L "$$_cf" ]; then \
+		_cs=$$(cat -- "$$_cf" 2>/dev/null || true); case "$$_cs" in *[!0-9a-f]*) ;; *) \
+			if [ "$${#_cs}" = 64 ]; then printf '%s\n' "$$_cs"; return 0; fi;; esac; \
+	fi; \
+	_cs=$$(_sha256 "$$1") || return 1; _ct=$$(mktemp "$$2/.tmp.cs.XXXXXX" 2>/dev/null || true); \
+	if [ -n "$$_ct" ]; then \
+		if ! { printf '%s\n' "$$_cs" > "$$_ct" && chmod -- 0600 "$$_ct" && mv -f -- "$$_ct" "$$_cf"; }; then rm -f -- "$$_ct"; fi; \
+		_ct=""; \
+	fi; printf '%s\n' "$$_cs"; }
+endef
 
 TOOL_PATH := $(CURDIR)/build:$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$HOME/.cargo/bin:$$PATH
 
@@ -103,44 +203,34 @@ TOOL_PATH := $(CURDIR)/build:$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.e
 #  derived_store SRC ENTRY: copy first, then hash the copy, and publish ENTRY.sha256 BEFORE ENTRY, so a concurrent
 #     reader never sees an entry whose sidecar is missing, stale or unverifiable.
 #  derived_trim DIR KEEP: drop the least recently modified entries of DIR beyond KEEP, each with its sidecar.
-DERIVED_SH = derived_dir() { _dc="$${DERIVED_CACHE_DIR:-}"; \
+define DERIVED_SH
+$(CACHE_PORTABLE_SH); \
+derived_dir() { \
 	if [ "$(NO_CACHE)" != 0 ] || [ "$${ALIEN_NO_DERIVED_CACHE:-0}" = 1 ] || [ "$${ALIEN_SCRIPT_NO_CACHE:-0}" = 1 ]; then return 0; fi; \
-	while [ -n "$$_dc" ] && [ "$$_dc" != / ] && [ "$$_dc" != "$${_dc%/}" ]; do _dc="$${_dc%/}"; done; \
-	{ [ -n "$$_dc" ] && [ "$$_dc" != / ] && [ ! -L "$$_dc" ]; } || return 0; \
-	case "$$_dc" in \
-		/*) [ "$$(realpath -m -- "$$_dc" 2>/dev/null)" = "$$_dc" ] || return 0 ;; \
-		*) _rel="$${_dc\#./}"; case "$$_rel" in ""|.|..|*/..|../*|*/../*) return 0 ;; esac; \
-		   _cp=$$(pwd -P 2>/dev/null) || return 0; \
-		   [ "$$(realpath -m -- "$$_dc" 2>/dev/null)" = "$$_cp/$$_rel" ] || return 0 ;; \
-	esac; \
-	_fresh=0; [ -e "$$_dc" ] || _fresh=1; \
-	( umask 077; mkdir -p -- "$$_dc/$$1" ) 2>/dev/null || return 0; \
-	{ [ -d "$$_dc" ] && [ ! -L "$$_dc" ] && [ -d "$$_dc/$$1" ] && [ ! -L "$$_dc/$$1" ]; } || return 0; \
-	{ [ "$$(stat -c '%u:%a' -- "$$_dc" 2>/dev/null)" = "$$(id -u):700" ] && [ "$$(stat -c %u -- "$$_dc/$$1" 2>/dev/null)" = "$$(id -u)" ]; } || { chmod 700 -- "$$_dc" "$$_dc/$$1" 2>/dev/null || return 0; }; \
-	[ "$$(stat -c '%u:%a' -- "$$_dc" 2>/dev/null)" = "$$(id -u):700" ] || return 0; \
-	derived_mark "$$_dc" "$$_fresh"; \
-	printf '%s' "$$_dc/$$1"; }; \
+	_dc=$$(_rp_m "$${DERIVED_CACHE_DIR:-}" 2>/dev/null) && [ "$$_dc" != / ] || return 0; \
+	_du=$$(id -u) || return 0; _fresh=0; [ -e "$$_dc" ] || _fresh=1; \
+	_cache_dir_create "$$_dc" "$$_du" && _cache_dir_create "$$_dc/$$1" "$$_du" || return 0; \
+	derived_mark "$$_dc" "$$_fresh"; printf '%s' "$$_dc/$$1"; }; \
 derived_mark() { { [ -e "$$1/.alien-cache-marker" ] || [ -L "$$1/.alien-cache-marker" ]; } && return 0; \
 	if [ "$$2" != 1 ]; then \
 		for _e in "$$1"/* "$$1"/.[!.]*; do [ -e "$$_e" ] || [ -L "$$_e" ] || continue; \
-			case "$${_e\#\#*/}" in assemble|templates|render|doclinks|.tmp.*) ;; macros) [ ! -L "$$_e" ] && [ -f "$$_e/.alien-cache-marker" ] && [ ! -L "$$_e/.alien-cache-marker" ] || return 0 ;; *) return 0;; esac; \
+			case "$${_e##*/}" in assemble|templates|render|doclinks|.tmp.*) ;; macros) [ ! -L "$$_e" ] && [ -f "$$_e/.alien-cache-marker" ] && [ ! -L "$$_e/.alien-cache-marker" ] || return 0 ;; *) return 0;; esac; \
 		done; \
 	fi; \
 	_mt=$$(mktemp "$$1/.tmp.mark.XXXXXX" 2>/dev/null) || return 0; \
-	if ( umask 077; printf 'alien cache directory created by the Makefile; make clean-cache may delete it\n' > "$$_mt" ) && chmod 600 -- "$$_mt" && mv -f -- "$$_mt" "$$1/.alien-cache-marker"; then _mt=""; else rm -f -- "$$_mt"; _mt=""; fi; \
+	if ( umask 077; printf 'alien cache directory created by the Makefile; make clean-cache may delete it\n' > "$$_mt" ) && chmod -- 0600 "$$_mt" && mv -f -- "$$_mt" "$$1/.alien-cache-marker"; then _mt=""; else rm -f -- "$$_mt"; _mt=""; fi; \
 	return 0; }; \
 derived_fetch() { { [ -n "$$1" ] && [ -f "$$1" ] && [ ! -L "$$1" ] && [ -f "$$1.sha256" ] && [ ! -L "$$1.sha256" ] && [ ! -L "$$2" ]; } || return 1; \
 	_want=$$(cat -- "$$1.sha256" 2>/dev/null) || _want=""; \
 	case "$$_want" in *[!0-9a-f]*|"") return 1 ;; esac; \
-	[ "$${\#_want}" = 64 ] || return 1; \
+	[ "$${#_want}" = 64 ] || return 1; \
 	dtmp=$$(mktemp "$$3") || return 1; \
-	if cp -- "$$1" "$$dtmp" && _got=$$(sha256sum -- "$$dtmp" | cut -d' ' -f1) && [ "$$_want" = "$$_got" ] && chmod 644 -- "$$dtmp" && mv -f -- "$$dtmp" "$$2"; then dtmp=""; return 0; fi; \
+	if cp -P -- "$$1" "$$dtmp" && [ ! -L "$$dtmp" ] && _got=$$(_sha256 "$$dtmp") && [ "$$_want" = "$$_got" ] && chmod -- 0644 "$$dtmp" && mv -f -- "$$dtmp" "$$2"; then dtmp=""; return 0; fi; \
 	rm -f -- "$$dtmp"; dtmp=""; echo "[CACHE] derived entry $$1 failed its sha256 check; regenerating" >&2; return 1; }; \
 derived_store() { { [ -n "$$2" ] && [ -f "$$1" ] && [ ! -L "$$1" ]; } || return 1; _sd=$$(dirname -- "$$2"); \
 	s1=$$(mktemp "$$_sd/.tmp.XXXXXX") || return 1; \
 	s2=$$(mktemp "$$_sd/.tmp.XXXXXX") || { rm -f -- "$$s1"; s1=""; return 1; }; \
-	if cp -- "$$1" "$$s2" && _sum=$$(sha256sum -- "$$s2" | cut -d' ' -f1) && [ -n "$$_sum" ] && \
-	   printf '%s\n' "$$_sum" > "$$s1" && chmod 600 -- "$$s1" "$$s2" && mv -f -- "$$s1" "$$2.sha256"; then \
+	if cp -- "$$1" "$$s2" && chmod -- 0600 "$$s1" "$$s2" && _sha256 "$$s2" > "$$s1" && mv -f -- "$$s1" "$$2.sha256"; then \
 		s1=""; if mv -f -- "$$s2" "$$2"; then s2=""; return 0; fi; rm -f -- "$$2.sha256"; \
 	fi; \
 	[ -z "$$s1" ] || rm -f -- "$$s1"; [ -z "$$s2" ] || rm -f -- "$$s2"; s1=""; s2=""; return 1; }; \
@@ -150,32 +240,18 @@ derived_trim() { { [ -n "$$1" ] && [ -d "$$1" ] && [ ! -L "$$1" ]; } || return 0
 	ls -1t -- "$$1" 2>/dev/null | grep '\.aln$$' | tail -n +$$(($$2 + 1)) | while IFS= read -r _f; do \
 		case "$$_f" in ''|.*) continue;; esac; rm -f -- "$$1/$$_f" "$$1/$$_f.sha256"; \
 	done; return 0; }
+endef
 
-SCRIPT_CACHE_SH = cache_dir="$(BUILD_CACHE_DIR)"; \
-if [ "$(NO_CACHE)" = "1" ]; then \
-	export ALIEN_SCRIPT_NO_CACHE=1; \
-elif [ "$(NO_CACHE)" = "0" ] && [ -n "$$cache_dir" ] && [ ! -L "$$cache_dir" ]; then \
-	$(CACHE_SH); \
-	uid=$$(id -u); fresh=0; [ -e "$$cache_dir" ] || fresh=1; \
-	if mkdir -p -m 700 -- "$$cache_dir" 2>/dev/null && \
-	   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
-	   [ "$$(stat -c '%u:%a' -- "$$cache_dir" 2>/dev/null)" = "$$uid:700" ]; then \
-		cache_mark "$$cache_dir" "$$fresh"; \
-		case "$$cache_dir" in /*) ALIEN_SCRIPT_CACHE="$$cache_dir/scripts" ;; *) ALIEN_SCRIPT_CACHE="$(CURDIR)/$$cache_dir/scripts" ;; esac; \
-		export ALIEN_SCRIPT_CACHE; \
-	else \
-		export ALIEN_SCRIPT_NO_CACHE=1; \
-	fi; \
-else \
-	export ALIEN_SCRIPT_NO_CACHE=1; \
-fi
+SCRIPT_CACHE_SH = $(CACHE_SH); cache_dir="$(BUILD_CACHE_DIR)"; \
+if cache_init; then export ALIEN_SCRIPT_CACHE="$$cache_dir/scripts"; \
+else export ALIEN_SCRIPT_NO_CACHE=1; fi
 
 define run-render-src
 set -eu; $(SCRIPT_CACHE_SH); \
 if [ "$(NO_CACHE)" = "0" ]; then \
 	PATH="$(TOOL_PATH)" RENDER_BIN=build/alien-render STAMP_DIR="$(BUILD_CACHE_DIR)/render-stamps" ./tools/scripts/render-src.aln -j "$(RENDER_JOBS)"; \
 else \
-	rst=$$(mktemp -d); trap 'rm -rf -- "$$rst"' EXIT; trap 'exit 1' HUP INT TERM; chmod 700 -- "$$rst"; \
+	rst=$$(mktemp -d); trap 'rm -rf -- "$$rst"' EXIT; trap 'exit 1' HUP INT TERM; _cm_d "$$rst"; \
 	PATH="$(TOOL_PATH)" RENDER_BIN=build/alien-render STAMP_DIR="$$rst" ./tools/scripts/render-src.aln --force -j "$(RENDER_JOBS)"; \
 fi
 endef
@@ -194,8 +270,12 @@ render-src: build/alien-compiler build/alien build/alien-render build/alien-run
 build:
 	@mkdir -p build
 
-# Build Stage-2 self-hosted compiler (verifying exact Stage-2 == Stage-3 fixed point)
+# An explicit compiler goal checks the cache even when the target is up to date; NO_CACHE=1 re-verifies the fixed point.
 compiler: build/alien-compiler
+ifneq ($(filter compiler,$(MAKECMDGOALS)),)
+.PHONY: force-compiler
+COMPILER_FORCE := force-compiler
+endif
 
 # Incremental per-module .xao dev build of the 48-module compiler (cross-file macros + .xao cache)
 compiler-fast: build/alien-compiler-fast
@@ -209,145 +289,115 @@ build/alien-compiler-fast: $(COMPILER_MODULES) | build build/alien-link
 	stage=""; tmp=""; \
 	trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"; [ -z "$$stage" ] || rm -rf -- "$$stage"' EXIT; \
 	trap 'exit 1' HUP INT TERM; \
-	stage=$$(mktemp -d); \
-	chmod 700 -- "$$stage"; \
-	if [ "$(NO_CACHE)" = 0 ]; then \
+	$(CACHE_SH); stage=$$(mktemp -d); _cm_d "$$stage"; \
+	if [ "$(NO_CACHE)" = 0 ] && [ "$(HOST_OS)" != Darwin ]; then \
 		xao_dir="$(XAO_CACHE_DIR)"; \
 		if [ -L "$$xao_dir" ]; then echo "Refusing symlinked XAO_CACHE_DIR: $$xao_dir" >&2; exit 1; fi; \
-		$(CACHE_SH); \
 		xfresh=0; [ -e "$$xao_dir" ] || xfresh=1; \
-		mkdir -p -m 700 -- "$$xao_dir"; chmod 700 -- "$$xao_dir"; cache_mark "$$xao_dir" "$$xfresh"; \
+		mkdir -p -m 700 -- "$$xao_dir"; _cm_d "$$xao_dir"; cache_mark "$$xao_dir" "$$xfresh"; \
 	else \
 		xao_dir="$$stage/.xao_cache"; \
 	fi; \
 	for m in $(COMPILER_MODULES); do printf '%s/%s\n' "$(CURDIR)" "$$m"; done > "$$stage/compiler.manifest"; \
 	build/alien-link --manifest "$$stage/compiler.manifest" --out-elf "$$stage/alien-compiler-fast" --compiler "$(BOOTSTRAP_BIN)" --cache-dir "$$xao_dir" --workers "$(XAO_WORKERS)"; \
 	tmp=$$(mktemp build/.cfast.XXXXXX); \
-	cp -p -- "$$stage/alien-compiler-fast" "$$tmp" && chmod 755 -- "$$tmp" && mv -f -- "$$tmp" "$@"; \
+	cp -p -- "$$stage/alien-compiler-fast" "$$tmp" && chmod -- 0755 "$$tmp" && mv -f -- "$$tmp" "$@"; \
 	tmp=""
 
 ifdef DARWIN_HOST
 # Native macOS Apple Silicon Stage-1 -> Stage-2 -> Stage-3: each stage compiles src/xa_compiler_all.aln plus the
 # `--call` dispatcher (COMPILER_MAIN) to an arm64 Mach-O object with xa-compile-air-obj-cli and links it with clang;
 # the fixed point is exact Mach-O object identity, stage2.o == stage3.o.
-build/alien-compiler: src/xa_compiler_all.aln $(COMPILER_MAIN) | build
-	@if [ ! -x "$(BOOTSTRAP_BIN)" ]; then \
-		echo "No native bootstrap compiler found; run 'make bootstrap' once on a fresh machine."; \
-		exit 1; \
-	fi
-	@set -eu; stages=""; \
-	trap '[ -z "$$stages" ] || rm -rf -- "$$stages"' EXIT; \
-	trap 'exit 1' HUP INT TERM; \
-	stages=$$(mktemp -d build/.bootstrap.XXXXXX); \
-	printf '%s\n' "$<" "$(COMPILER_MAIN)" > "$$stages/compiler.manifest"; \
-	comp="$(BOOTSTRAP_BIN)"; \
-	for s in 1 2 3; do \
-		"$$comp" $(DARWIN_OBJ_CLI) $(DARWIN_COMPILER_OPT) --aln-manifest "$$stages/compiler.manifest" \
-			--out-obj "$$stages/stage$$s.o" > /dev/null; \
-		echo "[Stage-$$s] $$stages/stage$$s.o ($$(wc -c < "$$stages/stage$$s.o" | tr -d ' ') B, built by $$comp)"; \
-		if [ "$$s" != 3 ]; then \
-			$(DARWIN_LINK) "$$stages/stage$$s.o" -o "$$stages/stage$$s" $(DARWIN_LDFLAGS); \
-			comp="$$stages/stage$$s"; \
-		fi; \
-	done; \
-	cmp "$$stages/stage2.o" "$$stages/stage3.o"; \
-	if cmp -s "$$stages/stage1.o" "$$stages/stage2.o"; then s12="Stage-1 == Stage-2 == Stage-3"; else s12="Stage-2 == Stage-3"; fi; \
-	mv -f -- "$$stages/stage2" "$@"; \
-	echo "[OK] Native macOS arm64 fixed point verified ($$s12 Mach-O objects): build/alien-compiler ($$(wc -c < "$@" | tr -d ' ') B)"
+define compiler-stages
+printf '%s\n' "$<" "$(COMPILER_MAIN)" > "$$stages/compiler.manifest"; \
+comp="$(BOOTSTRAP_BIN)"; \
+for s in 1 2 3; do \
+	"$$comp" $(DARWIN_OBJ_CLI) $(DARWIN_COMPILER_OPT) --aln-manifest "$$stages/compiler.manifest" \
+		--out-obj "$$stages/stage$$s.o" > /dev/null; \
+	echo "[Stage-$$s] $$stages/stage$$s.o ($$(_st_sz "$$stages/stage$$s.o") B, built by $$comp)"; \
+	if [ "$$s" != 3 ]; then \
+		$(DARWIN_LINK) "$$stages/stage$$s.o" -o "$$stages/stage$$s" $(DARWIN_LDFLAGS); \
+		comp="$$stages/stage$$s"; \
+	fi; \
+done; \
+cmp "$$stages/stage2.o" "$$stages/stage3.o"; \
+if cmp -s "$$stages/stage1.o" "$$stages/stage2.o"; then s12="Stage-1 == Stage-2 == Stage-3"; else s12="Stage-2 == Stage-3"; fi; \
+fixed_point="Native macOS arm64 fixed point verified ($$s12 Mach-O objects)"
+endef
+
+# Include the effective compile and link commands in Mach-O keys, separate from packed ELF keys.
+sh-quote = '$(subst ','"'"',$(1))'
+cache-platform = _cc_ver=$$("$(DARWIN_CC)" --version 2>/dev/null) && \
+	platform=$$(printf '%s\n' Darwin-arm64 "$$_cc_ver" $(call sh-quote,$(DARWIN_OBJ_CLI) $(1)) \
+		$(call sh-quote,$(DARWIN_LINK) $(DARWIN_LDFLAGS)) "$${SDKROOT:-}" "$${DEVELOPER_DIR:-}" | _sha256)
 else
-build/alien-compiler: src/xa_compiler_all.aln | build
+define compiler-stages
+"$(BOOTSTRAP_BIN)" --call xa-compile-air-m4b-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage1"; \
+"$$stages/stage1" --call xa-compile-air-m4b-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage2"; \
+"$$stages/stage2" --call xa-compile-air-m4b-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage3"; \
+cmp "$$stages/stage2" "$$stages/stage3"; fixed_point="Fixed point verified"
+endef
+cache-platform = platform="$(HOST_OS)-$(HOST_ARCH)"
+endif
+
+build/alien-compiler: src/xa_compiler_all.aln $(COMPILER_MAIN) $(COMPILER_FORCE) | build
 	@if [ ! -x "$(BOOTSTRAP_BIN)" ]; then \
 		echo "No native bootstrap compiler found; run 'make bootstrap' once on a fresh machine."; \
 		exit 1; \
 	fi
-	@set -eu; cache_dir="$(BUILD_CACHE_DIR)"; hit=0; cpath=""; cache_ok=0; src_sha=""; \
-	tmp=""; ctmp=""; stmp=""; _mt=""; _ct=""; stages=""; uid=""; $(CACHE_SH); \
-	trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"; [ -z "$$ctmp" ] || rm -f -- "$$ctmp"; [ -z "$$stmp" ] || rm -f -- "$$stmp"; [ -z "$$_mt" ] || rm -f -- "$$_mt"; [ -z "$$_ct" ] || rm -f -- "$$_ct"; [ -z "$$stages" ] || rm -rf -- "$$stages"' EXIT; \
-	trap 'exit 1' HUP INT TERM; \
-	if [ "$(NO_CACHE)" = "0" ] && [ -n "$$cache_dir" ] && [ ! -L "$$cache_dir" ]; then \
-		uid=$$(id -u); fresh=0; [ -e "$$cache_dir" ] || fresh=1; \
-		if mkdir -p -m 700 -- "$$cache_dir" 2>/dev/null && \
-		   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
-		   [ "$$(stat -c '%u:%a' -- "$$cache_dir" 2>/dev/null)" = "$$uid:700" ]; then \
-			cache_ok=1; cache_mark "$$cache_dir" "$$fresh"; \
-			src_sha=$$(sha256sum -- "$<" | cut -d' ' -f1); \
-			b_sha=$$(comp_sha "$(BOOTSTRAP_BIN)" "$$cache_dir"); \
-			ckey=$$(printf 'compiler-v2\n%s\n%s\n' "$$b_sha" "$$src_sha" | sha256sum | cut -d' ' -f1); \
-			cpath="$$cache_dir/compiler-$$ckey"; \
-			if [ -f "$$cpath" ] && [ ! -L "$$cpath" ] && [ -x "$$cpath" ] && [ "$$(stat -c %u -- "$$cpath" 2>/dev/null)" = "$$uid" ]; then \
-				if cache_fetch "$$cpath" "$@" build/.cached.XXXXXX; then hit=1; fi; \
-			fi; \
+	@set -eu; cache_dir="$(BUILD_CACHE_DIR)"; cpath=""; staging=""; $(CACHE_SH); $(CACHE_TRAPS); \
+	compiler_key() { printf 'compiler-v3\n%s\n%s\n%s\n' "$$platform" "$$1" "$$src_sha" | _sha256; }; \
+	if cache_init && $(call cache-platform,$(DARWIN_COMPILER_OPT)) && \
+	   src_sha=$$(_hash_files "$<" $(COMPILER_MAIN)) && b_sha=$$(comp_sha "$(BOOTSTRAP_BIN)" "$$cache_dir") && \
+	   ckey=$$(compiler_key "$$b_sha"); then \
+		cpath="$$cache_dir/compiler-$$ckey"; \
+		if cache_fetch "$$cpath" "$@" build/.cached.XXXXXX; then \
+			echo "[CACHE HIT] $@ from $$cache_dir (SHA-256 checked; use NO_CACHE=1 to re-verify the fixed point)"; exit 0; \
 		fi; \
 	fi; \
-	if [ "$$hit" = "1" ]; then \
-		echo "[CACHE HIT] build/alien-compiler from $$cache_dir (sha256-checked cache entry; fixed point was verified when it was cached; NOT re-verified now; use NO_CACHE=1 to re-verify) ($$(stat -c%s build/alien-compiler) B, sha256=$$(sha256sum build/alien-compiler | cut -c1-16))"; \
+	staging=$$(mktemp -d build/.bootstrap.XXXXXX); stages="$$staging"; $(compiler-stages); \
+	if [ -n "$$cpath" ] && cache_store "$$stages/stage2" "$$cpath" && \
+	   ckey2=$$(compiler_key "$$stored_sha") && [ "$$ckey2" != "$$ckey" ]; then \
+		cache_store "$$stages/stage2" "$$cache_dir/compiler-$$ckey2" || true; \
+	fi; \
+	if [ -f "$@" ] && [ ! -L "$@" ] && [ -x "$@" ] && cmp -s "$$stages/stage2" "$@"; then \
+		rm -f -- "$$stages/stage2"; \
 	else \
-		stages=$$(mktemp -d build/.bootstrap.XXXXXX); \
-		"$(BOOTSTRAP_BIN)" --call xa-compile-air-m4b-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage1"; \
-		"$$stages/stage1" --call xa-compile-air-m4b-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage2"; \
-		"$$stages/stage2" --call xa-compile-air-m4b-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage3"; \
-		cmp "$$stages/stage2" "$$stages/stage3"; \
-		if [ "$$cache_ok" = "1" ] && [ -n "$$cpath" ] && \
-		   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
-		   [ "$$(stat -c '%u:%a' -- "$$cache_dir" 2>/dev/null)" = "$$uid:700" ]; then \
-			if cache_store "$$stages/stage2" "$$cpath" && [ -f "$$cpath.sha256" ] && [ ! -L "$$cpath.sha256" ]; then \
-				ckey2=$$(printf 'compiler-v2\n%s\n%s\n' "$$(cat -- "$$cpath.sha256")" "$$src_sha" | sha256sum | cut -d' ' -f1); \
-				cpath2="$$cache_dir/compiler-$$ckey2"; \
-				if [ "$$cpath2" != "$$cpath" ]; then \
-					cache_store "$$stages/stage2" "$$cpath2" || true; \
-				fi; \
-			fi; \
-		fi; \
-		mv -- "$$stages/stage2" "$@"; \
-		echo "[OK] Fixed point verified: build/alien-compiler ($$(stat -c%s build/alien-compiler) B, sha256=$$(sha256sum build/alien-compiler | cut -c1-16))"; \
-	fi
-endif
+		[ ! -d "$@" ] && chmod -- 0755 "$$stages/stage2" && mv -f -- "$$stages/stage2" "$@" || exit 1; \
+	fi; \
+	echo "[OK] $$fixed_point: $@ ($$(_st_sz "$@") B)"
 
 ifdef DARWIN_HOST
 # Native macOS tool build: an arm64 Mach-O object from the live compiler, linked with clang. The ELF entry argument
 # picks only the eval variant: xa-compile-air-m4b-elf-eval maps to --eval-host (the host actor stash ops).
-define compile-native-tool
-set -eu; staging=""; \
-trap '[ -z "$$staging" ] || rm -rf -- "$$staging"' EXIT; \
-trap 'exit 1' HUP INT TERM; \
-staging=$$(mktemp -d build/.tool.XXXXXX); \
+define build-native-tool
 "$(COMPILER)" $(DARWIN_OBJ_CLI) $(DARWIN_TOOL_OPT) $(if $(filter xa-compile-air-m4b-elf-eval,$(1)),--eval-host) \
 	--file "$<" --out-obj "$$staging/tool.o" > /dev/null; \
-$(DARWIN_LINK) "$$staging/tool.o" -o "$$staging/tool" $(DARWIN_LDFLAGS); \
-mv -f -- "$$staging/tool" "$@"
+$(DARWIN_LINK) "$$staging/tool.o" -o "$$staging/tool" $(DARWIN_LDFLAGS)
 endef
 else
-define compile-native-tool
-set -eu; cache_dir="$(BUILD_CACHE_DIR)"; cpath=""; hit=0; cache_ok=0; \
-tmp=""; ctmp=""; stmp=""; _mt=""; _ct=""; staging=""; uid=""; $(CACHE_SH); \
-trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"; [ -z "$$ctmp" ] || rm -f -- "$$ctmp"; [ -z "$$stmp" ] || rm -f -- "$$stmp"; [ -z "$$_mt" ] || rm -f -- "$$_mt"; [ -z "$$_ct" ] || rm -f -- "$$_ct"; [ -z "$$staging" ] || rm -rf -- "$$staging"' EXIT; \
-trap 'exit 1' HUP INT TERM; \
-if [ "$(NO_CACHE)" = "0" ] && [ -n "$$cache_dir" ] && [ ! -L "$$cache_dir" ]; then \
-	uid=$$(id -u); fresh=0; [ -e "$$cache_dir" ] || fresh=1; \
-	if mkdir -p -m 700 -- "$$cache_dir" 2>/dev/null && \
-	   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
-	   [ "$$(stat -c '%u:%a' -- "$$cache_dir" 2>/dev/null)" = "$$uid:700" ]; then \
-		cache_ok=1; cache_mark "$$cache_dir" "$$fresh"; \
-		c_sha=$$(comp_sha "$(COMPILER)" "$$cache_dir"); \
-		ckey=$$(printf 'tool-v2\n%s\n%s\n%s\n' "$$c_sha" "$(1)" "$$(sha256sum -- "$<" | cut -d' ' -f1)" | sha256sum | cut -d' ' -f1); \
-		cpath="$$cache_dir/tool-$$ckey"; \
-		if [ -f "$$cpath" ] && [ ! -L "$$cpath" ] && [ -x "$$cpath" ] && [ "$$(stat -c %u -- "$$cpath" 2>/dev/null)" = "$$uid" ]; then \
-			if cache_fetch "$$cpath" "$@" build/.toolc.XXXXXX; then hit=1; fi; \
-		fi; \
-	fi; \
-fi; \
-if [ "$$hit" = "0" ]; then \
-	staging=$$(mktemp -d build/.tool.XXXXXX); \
-	"$(COMPILER)" --call "$(1)" --aln-file-arg "$<" --out-elf "$$staging/tool"; \
-	if [ "$$cache_ok" = "1" ] && [ -n "$$cpath" ] && \
-	   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
-	   [ "$$(stat -c '%u:%a' -- "$$cache_dir" 2>/dev/null)" = "$$uid:700" ]; then \
-		cache_store "$$staging/tool" "$$cpath" || true; \
-	fi; \
-	mv -- "$$staging/tool" "$@"; \
-fi
-endef
+build-native-tool = "$(COMPILER)" --call "$(1)" --aln-file-arg "$<" --out-elf "$$staging/tool"
 endif
+
+CACHE_TRAPS = tmp=""; ctmp=""; stmp=""; _mt=""; _ct=""; \
+trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"; [ -z "$$ctmp" ] || rm -f -- "$$ctmp"; [ -z "$$stmp" ] || rm -f -- "$$stmp"; [ -z "$$_mt" ] || rm -f -- "$$_mt"; [ -z "$$_ct" ] || rm -f -- "$$_ct"; [ -z "$$staging" ] || rm -rf -- "$$staging"' EXIT; \
+trap 'exit 1' HUP INT TERM
+
+# Arguments: cache identity, ordered source inputs, build command (writes staging/tool).
+define cached-tool
+set -eu; cache_dir="$(BUILD_CACHE_DIR)"; cpath=""; staging=""; $(CACHE_SH); $(CACHE_TRAPS); \
+if cache_init && $(call cache-platform,$(DARWIN_TOOL_OPT)) && \
+   c_sha=$$(comp_sha "$(COMPILER)" "$$cache_dir") && src_sha=$$(_hash_files $(2)) && \
+   ckey=$$(printf 'tool-v3\n%s\n%s\n%s\n%s\n' "$$platform" "$$c_sha" "$(1)" "$$src_sha" | _sha256); then \
+	cpath="$$cache_dir/tool-$$ckey"; \
+	if cache_fetch "$$cpath" "$@" build/.toolc.XXXXXX $(if $(filter build/alien,$@),,refresh); then exit 0; fi; \
+fi; \
+staging=$$(mktemp -d build/.tool.XXXXXX); $(3); \
+if [ -n "$$cpath" ]; then cache_store "$$staging/tool" "$$cpath" || true; fi; \
+mv -f -- "$$staging/tool" "$@"
+endef
+
+compile-native-tool = $(call cached-tool,$(1),"$<",$(call build-native-tool,$(1)))
 
 # Build all 14 native Alien tools (self-hosted: no gcc/as/ld/libc/Python; ordered LPT for optimal `make -j` scheduling)
 tools: build/alien-test build/alien build/alien-lean build/alien-air-eval build/alien-verify build/alien-eval build/alien-render build/alien-link build/alien-opt build/alien-fmt build/alien-ir-verify build/alien-fuzz build/alien-run build/alien-runner
@@ -415,41 +465,28 @@ build/alien-ir-verify: tools/xa_ir_verify.aln $(compiler-prereq) | build
 build/alien-fmt: tools/xa_fmt.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-build/alien-run: tools/xa_run.aln $(compiler-prereq) | build
+# alien-run is split across tools/run/*.aln shards plus the tools/xa_run.aln driver (last: every macro a shard uses is
+# defined above it). They are concatenated in RUN_MODULES order, with one newline between shards, into the gitignored
+# build/xa_run_all.aln, which is the first prerequisite so the tool cache key covers all shards.
+build/xa_run_all.aln: $(RUN_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_run_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	first=1; for module in $(RUN_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
+
+build/alien-run: build/xa_run_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 RUNNER_SRCS := tools/xa_run_tests.aln lib/exp/str.aln lib/exp/cli.aln lib/exp/sh.aln lib/exp/testkit.aln
 build/alien-runner: $(RUNNER_SRCS) build/alien $(compiler-prereq) | build
-	@set -eu; cache_dir="$(BUILD_CACHE_DIR)"; cpath=""; hit=0; cache_ok=0; \
-	tmp=""; ctmp=""; stmp=""; _mt=""; _ct=""; staging=""; uid=""; $(CACHE_SH); \
-	trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"; [ -z "$$ctmp" ] || rm -f -- "$$ctmp"; [ -z "$$stmp" ] || rm -f -- "$$stmp"; [ -z "$$_mt" ] || rm -f -- "$$_mt"; [ -z "$$_ct" ] || rm -f -- "$$_ct"; [ -z "$$staging" ] || rm -rf -- "$$staging"' EXIT; \
-	trap 'exit 1' HUP INT TERM; \
-	if [ "$(NO_CACHE)" = "0" ] && [ -n "$$cache_dir" ] && [ ! -L "$$cache_dir" ]; then \
-		uid=$$(id -u); fresh=0; [ -e "$$cache_dir" ] || fresh=1; \
-		if mkdir -p -m 700 -- "$$cache_dir" 2>/dev/null && \
-		   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
-		   [ "$$(stat -c '%u:%a' -- "$$cache_dir" 2>/dev/null)" = "$$uid:700" ]; then \
-			cache_ok=1; cache_mark "$$cache_dir" "$$fresh"; \
-			c_sha=$$(comp_sha "$(COMPILER)" "$$cache_dir"); \
-			a_sha=$$(comp_sha "build/alien" "$$cache_dir"); \
-			s_sha=$$(sha256sum -- $(RUNNER_SRCS) | sha256sum | cut -d' ' -f1); \
-			ckey=$$(printf 'tool-v2\n%s\n%s\nalien-runner\n%s\n' "$$c_sha" "$$a_sha" "$$s_sha" | sha256sum | cut -d' ' -f1); \
-			cpath="$$cache_dir/tool-$$ckey"; \
-			if [ -f "$$cpath" ] && [ ! -L "$$cpath" ] && [ -x "$$cpath" ] && [ "$$(stat -c %u -- "$$cpath" 2>/dev/null)" = "$$uid" ]; then \
-				if cache_fetch "$$cpath" "$@" build/.toolc.XXXXXX; then hit=1; fi; \
-			fi; \
-		fi; \
-	fi; \
-	if [ "$$hit" = "0" ]; then \
-		staging=$$(mktemp -d build/.tool.XXXXXX); \
-		build/alien --lib-dir lib --compiler "$(COMPILER)" --file tools/xa_run_tests.aln --bin "$$staging/tool"; \
-		if [ "$$cache_ok" = "1" ] && [ -n "$$cpath" ] && \
-		   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
-		   [ "$$(stat -c '%u:%a' -- "$$cache_dir" 2>/dev/null)" = "$$uid:700" ]; then \
-			cache_store "$$staging/tool" "$$cpath" || true; \
-		fi; \
-		mv -- "$$staging/tool" "$@"; \
-	fi
+	@$(call cached-tool,alien-runner,$(RUNNER_SRCS) build/alien,\
+		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --lib-dir lib --compiler "$(COMPILER)" --file tools/xa_run_tests.aln --bin "$$staging/tool")
 
 # Keep the generation rule available to native and cold bootstrap builds.
 # An explicit assembly request also checks a newer, independently edited aggregate.
@@ -496,14 +533,13 @@ templates: assemble | build/alien-run
 			return 1; }; \
 	done; }; \
 	if [ -n "$$cdir" ] && [ -x "$(COMPILER)" ] && [ -x build/alien ] && [ -x build/alien-run ] && tmpl_markers_ok && \
-	   keysrc=$$(sha256sum -- Makefile "$(COMPILER)" build/alien build/alien-run $(TMPL_GEN_SRCS) $(TMPL_NON_SHARD_MODULES) 2>/dev/null) && \
+	   keysrc=$$(_hash_files Makefile "$(COMPILER)" build/alien build/alien-run $(TMPL_GEN_SRCS) $(TMPL_NON_SHARD_MODULES) 2>/dev/null) && \
 	   shard_key=$$(for m in $(TMPL_SHARDS); do \
 	       name=$${m#src/xa_air_rt_x64_tmpl_}; name=$${name%.aln}; \
 	       awk -v b=";; BEGIN GENERATED AIR-M4B RUNTIME $$name" -v e=";; END GENERATED AIR-M4B RUNTIME $$name" \
 	           '$$0 == b { inside = 1; print; next } $$0 == e { inside = 0; print; next } !inside { print }' "$$m"; \
 	       printf '\0%s\0\n' "$$m"; \
-	   done | sha256sum | cut -d' ' -f1); then \
-		key=$$(printf 'templates-v4\n%s\n%s\n' "$$keysrc" "$$shard_key" | sha256sum | cut -d' ' -f1); \
+	   done | _sha256) && key=$$(printf 'templates-v5\n%s\n%s\n' "$$keysrc" "$$shard_key" | _sha256); then \
 		stage=$$(mktemp -d src/.tmplstage.XXXXXX); \
 		hit=1; \
 		for m in $(TMPL_SHARDS); do \
@@ -580,12 +616,12 @@ test-acr: build/alien-compiler build/alien build/alien-run
 # `run_verify.aln --verify-acr-file` runs the static proof gate on each ACR proof file (forbidden tokens,
 # import/attribute/set_option allowlists, no macros), then `lean -DwarningAsError=true`, which must exit 0. A file with
 # no `#print axioms` command must make Lean print nothing (a warning a file-level `set_option warningAsError false`
-# demoted, or any other message, fails the gate); a file with one (SessionSafety, DirectHandoff) must audit every public theorem,
+# demoted, or any other message, fails the gate); a file with one (SessionSafety, DirectHandoff, QuicH2Safety) must audit every public theorem,
 # and Lean must print exactly those axiom reports, with only propext/Classical.choice/Quot.sound and no other line.
 verify-acr: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	for req in AcrProtocols CrdtSec DirectHandoff RaftSafety SessionSafety SlabDetachment; do \
+	for req in AcrProtocols CrdtSec DirectHandoff QuicH2Safety RaftSafety SessionSafety SlabDetachment; do \
 		[ -f "bench/verify/acr/$$req.lean" ] || { echo "ERROR: missing bench/verify/acr/$$req.lean" >&2; exit 1; }; \
 	done; \
 	found=0; \
@@ -709,15 +745,15 @@ bootstrap: build src/xa_compiler_all.aln $(COMPILER_MAIN)
 	$(DARWIN_LINK) "$$s0d/stage1.o" -o build/alien-bootstrap $(DARWIN_LDFLAGS); \
 	echo "[OK] build/alien-bootstrap ($$(wc -c < build/alien-bootstrap | tr -d ' ') B)"; \
 	rm -f build/alien-compiler
-	$(MAKE) BOOTSTRAP_BIN=build/alien-bootstrap build/alien-compiler
-	$(MAKE) COMPILER=build/alien-compiler tools
+	$(MAKE) NO_CACHE=1 BOOTSTRAP_BIN=build/alien-bootstrap build/alien-compiler
+	$(MAKE) NO_CACHE=1 COMPILER=build/alien-compiler tools
 else
 bootstrap: build src/xa_compiler_all.aln
 	@set -eu; s0d=$$(mktemp -d build/.stage0.XXXXXX); \
 	trap 'rm -rf -- "$$s0d"' EXIT; trap 'exit 1' HUP INT TERM; \
 	PATH="$$HOME/.local/bin:$$PATH" $(CC) -O2 -std=c11 -Wall -Wextra -o "$$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm; \
 	"$$s0d/stage0_vm" --bootstrap src/xa_compiler_all.aln build/alien-compiler
-	$(MAKE) COMPILER=build/alien-compiler tools
+	$(MAKE) NO_CACHE=1 COMPILER=build/alien-compiler tools
 endif
 
 # Check or install optional dev/test/verify/bench host dependencies (supports rootless ~/.local)
@@ -748,20 +784,18 @@ clean:
 # tree and any directory containing it are refused after resolving symlinks. The quoted case pattern compares the
 # resolved paths literally (no glob or backslash-escape processing).
 clean-cache:
-	@set -u; macros=; derived="$${DERIVED_CACHE_DIR%/}"; \
-	if [ -n "$$derived" ]; then \
-		case "$$derived" in /*) abs="$$derived" ;; *) abs="$$PWD/$$derived" ;; esac; \
-		if [ "$$(realpath -m -- "$$abs" 2>/dev/null)" = "$$abs" ]; then macros="$$derived/macros"; fi; \
-	fi; \
+	@set -u; $(CACHE_PORTABLE_SH); macros=; \
+	if derived=$$(_rp_m "$$DERIVED_CACHE_DIR" 2>/dev/null) && [ "$$derived" != / ]; then macros="$$derived/macros"; fi; \
+	cur=$$(pwd -P) || exit 1; home=; \
+	if [ -n "$${HOME:-}" ] && [ -d "$$HOME" ]; then home=$$(CDPATH= cd -P -- "$$HOME" && pwd -P) || exit 1; fi; \
 	for raw in "$$macros" "$(BUILD_CACHE_DIR)" "$(XAO_CACHE_DIR)" "$$DERIVED_CACHE_DIR"; do \
 		[ -n "$$raw" ] || continue; \
 		while [ "$$raw" != "/" ] && [ "$$raw" != "$${raw%/}" ]; do raw="$${raw%/}"; done; \
 		if [ -L "$$raw" ]; then echo "[clean-cache] refusing '$$raw': it is a symlink, not a plain directory" >&2; continue; fi; \
 		[ -e "$$raw" ] || continue; \
 		if [ ! -d "$$raw" ]; then echo "[clean-cache] refusing '$$raw': not a plain directory" >&2; continue; fi; \
-		d=$$(realpath -m -- "$$raw" 2>/dev/null || printf '%s' "$$raw"); \
-		cur=$$(realpath -m -- "$(CURDIR)" 2>/dev/null || printf '%s' "$(CURDIR)"); \
-		home=$$(realpath -m -- "$$HOME" 2>/dev/null || printf '%s' "$$HOME"); \
+		case "$$raw" in /*) abs="$$raw";; *) abs="$$cur/$$raw";; esac; \
+		d=$$(CDPATH= cd -P "$$abs" && pwd -P) || continue; \
 		case "$$cur/" in "$$d"/*) echo "[clean-cache] refusing '$$raw': it contains the working tree" >&2; continue;; esac; \
 		if [ "$$d" = "/" ] || [ "$$d" = "$$home" ] || [ "$$d" = "$$cur" ]; then echo "[clean-cache] refusing unsafe cache dir '$$raw'" >&2; continue; fi; \
 		if [ -f "$$raw/.alien-cache-marker" ] && [ ! -L "$$raw/.alien-cache-marker" ]; then \
