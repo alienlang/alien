@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus r15 audit C1: `pos?` and `pos-` (and `to-s` / `to_s`) are distinct methods of one trait. The old mangling
+;; folded every byte outside [a-z0-9] to `_`, so both impl helpers were named `__xat_impl_p_i64_pos_` and the binary
+;; ran the wrong one while --verify and --verify-native proved the right one; z-encoding keeps every name distinct.
+(trait (P a)
+  (pos? ((x a)) -> i64)
+  (pos- ((x a)) -> i64)
+  (to-s ((x a)) -> i64)
+  (to_s ((x a)) -> i64))
+
+(impl (P i64)
+  (def pos? ((x i64)) -> i64 1)
+  (def pos- ((x i64)) -> i64 2)
+  (def to-s ((x i64)) -> i64 3)
+  (def to_s ((x i64)) -> i64 4))
+
+(def main () -> (list i64)
+  (list (pos? 5) (pos- 5) (to-s 5) (to_s 5)))
