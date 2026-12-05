@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1312 fns, 0 structs | 147 effectful]
+// [Alien pure view (rust) | 1317 fns, 0 structs | 147 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -16803,9 +16803,13 @@ pub fn xae_mod_rw_top_list_u(outer_types: Val, forms: Val, env: Val, stk: Val, a
             } else if (hn == "defvar") {
                 xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
             } else if (hn == "trait") {
-                xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(xae_mod_rw_trait_form(f, env), acc))
+                let rw = xae_mod_rw_trait_form(f, env);
+                let outf = (if curmod.is_none() { rw } else { vec![sym("__xa_mod_top"), curmod, rw] });
+                xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(outf, acc))
             } else if (hn == "impl") {
-                xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(xae_mod_rw_impl_form(f, env), acc))
+                let rw = xae_mod_rw_impl_form(f, env);
+                let outf = (if curmod.is_none() { rw } else { vec![sym("__xa_mod_top"), curmod, rw] });
+                xae_mod_rw_top_list_u(outer_types, tail(forms), env, stk, cons(outf, acc))
             } else {
                 let rw = xae_mod_rw_expr(f, HashMap::new(), env);
                 let outf = (if curmod.is_none() { rw } else { vec![sym("__xa_mod_top"), curmod, rw] });
@@ -16819,25 +16823,75 @@ pub fn xae_mod_rw_top_list_u(outer_types: Val, forms: Val, env: Val, stk: Val, a
     }
 }
 
-/// Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
-/// qualified: a trait declares itself under its module, and an impl defines its methods under the module that
-/// wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
-pub fn xae_mod_decl_own(f: Val) -> Val {
-    let hn = string_downcase(head(f).to_string());
-    if (hn == "trait") {
-        let hdr = (if pairp(tail(f)) { head(tail(f)) } else { None });
-        if (pairp(hdr) && symbolp(head(hdr)) && (!head(hdr).is_none())) {
-            xae_name_mod(string_downcase(head(hdr).to_string()))
+/// Increments an authorization count for one legitimate module-flattened qualified declaration.
+pub fn xae_mod_ac_inc(k: String, acc: XaeStrIntMap) -> XaeStrIntMap {
+    map_put(acc, k, al_wrap((al_map_get_or(acc, k, 0) + 1)))
+}
+
+/// Consumes one authorization count for a qualified declaration, returning `(ok . updated-counts)`.
+pub fn xae_mod_ac_consume(k: String, acc: XaeStrIntMap) -> Val {
+    let n = al_map_get_or(acc, k, 0);
+    if (n > 0) {
+        cons(true, map_put(acc, k, al_wrap((n - 1))))
+    } else {
+        cons(None, acc)
+    }
+}
+
+/// Tallies legitimate module-qualified defs, macros, structs, ADTs, and type aliases emitted by module flattening
+/// so post-macro enforcement blocks forged `/` declarations.
+pub fn xae_mod_build_authcounts(forms: Vec<Val>, acc: XaeStrIntMap) -> XaeStrIntMap {
+    if forms.is_none() {
+        acc
+    } else {
+        let f = head(forms);
+        if (pairp(f) && symbolp(head(f)) && pairp(tail(f))) {
+            let hn = string_downcase(head(f).to_string());
+            if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
+                (!al_truthy(xae_mh_copy_form_p(f))) &&
+                (!xae_def_hdr_name(head(tail(f))).is_none())) {
+                let low = string_downcase(xae_def_hdr_name(head(tail(f))).to_string());
+                xae_mod_build_authcounts(tail(forms), (if (string_find(low, "/", 0) >= 0) { xae_mod_ac_inc(concat("fn:", low), acc) } else { acc }))
+            } else if ((hn == "defmacro") && symbolp(head(tail(f))) && (!head(tail(f)).is_none())) {
+                let low = string_downcase(head(tail(f)).to_string());
+                xae_mod_build_authcounts(tail(forms), (if (string_find(low, "/", 0) >= 0) { xae_mod_ac_inc(concat("mac:", low), acc) } else { acc }))
+            } else if (((hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "type")) &&
+                (!xae_def_hdr_name(head(tail(f))).is_none())) {
+                let low = string_downcase(xae_def_hdr_name(head(tail(f))).to_string());
+                xae_mod_build_authcounts(tail(forms), (if (string_find(low, "/", 0) >= 0) { xae_mod_ac_inc(concat("typ:", low), acc) } else { acc }))
+            } else {
+                xae_mod_build_authcounts(tail(forms), acc)
+            }
         } else {
-            None
+            xae_mod_build_authcounts(tail(forms), acc)
+        }
+    }
+}
+
+/// Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions).
+pub fn xae_mod_chk_mtop_inner_def(inner: Val) -> bool {
+    if (pairp(inner) && symbolp(head(inner)) && pairp(tail(inner))) {
+        let hn = string_downcase(head(inner).to_string());
+        if ((hn == "def") ||
+            (hn == "defun") ||
+            (hn == "def-") ||
+            (hn == "defun-local") ||
+            (hn == "defmacro") ||
+            (hn == "struct") ||
+            (hn == "defstruct") ||
+            (hn == "data") ||
+            (hn == "type")) {
+            let nm0 = xae_def_hdr_name(head(tail(inner)));
+            if ((!nm0.is_none()) && (string_find(string_downcase(nm0.to_string()), "/", 0) >= 0)) {
+                xae_raise(concat("Module error: identifier cannot contain '/': ", nm0.to_string()))
+            } else {
+                true
+            }
+        } else {
+            true
         }
     } else {
-        let d = (if (pairp(tail(f)) && pairp(tail(tail(f)))) { nth(2, f) } else { None });
-        if (pairp(d) && pairp(tail(d)) && symbolp(head(tail(d))) && (!head(tail(d)).is_none())) {
-            xae_name_mod(string_downcase(head(tail(d)).to_string()))
-        } else {
-            None
-        }
+        true
     }
 }
 
@@ -16913,8 +16967,8 @@ pub fn xae_mod_chk_priv_stk(stk: Vec<Val>, privmap: XaeStrMap, ownmod: Val) -> b
     }
 }
 
-/// Enforces module privacy across all top-level forms and unwraps internal __xa_mod_top ownership markers.
-pub fn xae_mod_enforce_privs_loop(forms: Vec<Val>, privmap: XaeStrMap, acc: Vec<Val>) -> Vec<Val> {
+/// Enforces module privacy and authorized qualified declarations across top-level forms, unwrapping `__xa_mod_top` markers.
+pub fn xae_mod_enforce_privs_loop(forms: Vec<Val>, privmap: XaeStrMap, hasauth: bool, authcounts: XaeStrIntMap, acc: Vec<Val>) -> Vec<Val> {
     if forms.is_none() {
         reverse(acc)
     } else {
@@ -16927,30 +16981,72 @@ pub fn xae_mod_enforce_privs_loop(forms: Vec<Val>, privmap: XaeStrMap, acc: Vec<
                 tail(tail(tail(f))).is_none()) {
                 let own = head(tail(f));
                 let inn = nth(2, f);
+                let _ns = xae_mod_chk_mtop_inner_def(inn);
                 let _ok = xae_mod_chk_priv_stk(vec![inn], privmap, own);
-                xae_mod_enforce_privs_loop(tail(forms), privmap, cons(inn, acc))
+                xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, authcounts, cons(inn, acc))
             } else if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
                 pairp(tail(f)) &&
                 (!xae_def_hdr_name(head(tail(f))).is_none())) {
-                let own = xae_mod_priv_of_fn(xae_def_hdr_name(head(tail(f))).to_string());
-                let _ok = xae_mod_chk_priv_stk(tail(tail(f)), privmap, own);
-                xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
-            } else if ((hn == "type") && pairp(tail(f)) && (!xae_def_hdr_name(head(tail(f))).is_none())) {
-                let own = xae_mod_priv_of_fn(xae_def_hdr_name(head(tail(f))).to_string());
-                let _ok = xae_mod_chk_priv_stk(tail(tail(f)), privmap, own);
-                xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
-            } else if ((hn == "struct") || (hn == "defstruct") || (hn == "data")) {
-                xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
-            } else if ((hn == "trait") || (hn == "impl")) {
-                let _ok = xae_mod_chk_priv_stk(vec![f], privmap, xae_mod_decl_own(f));
-                xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
+                let fn0 = xae_def_hdr_name(head(tail(f)));
+                let lowfn = string_downcase(fn0.to_string());
+                let hassl = (string_find(lowfn, "/", 0) >= 0);
+                let cr = if (al_truthy(hassl) && al_truthy(hasauth)) {
+                    xae_mod_ac_consume(concat("fn:", lowfn), authcounts)
+                } else {
+                    cons(true, authcounts)
+                };
+                let _auth = if al_truthy(head(cr)) {
+                    true
+                } else {
+                    xae_raise(concat("Module error: identifier cannot contain '/': ", fn0.to_string()))
+                };
+                let own = (if al_truthy(hassl) { xae_mod_priv_of_fn(lowfn) } else { None });
+                let chk = (if pairp(head(tail(f))) { cons(tail(head(tail(f))), tail(tail(f))) } else { tail(tail(f)) });
+                let _ok = xae_mod_chk_priv_stk(vec![chk], privmap, own);
+                xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc))
+            } else if ((hn == "defmacro") && pairp(tail(f)) && symbolp(head(tail(f))) && (!head(tail(f)).is_none())) {
+                let fn0 = head(tail(f));
+                let lowfn = string_downcase(fn0.to_string());
+                let hassl = (string_find(lowfn, "/", 0) >= 0);
+                let cr = if (al_truthy(hassl) && al_truthy(hasauth)) {
+                    xae_mod_ac_consume(concat("mac:", lowfn), authcounts)
+                } else {
+                    cons(true, authcounts)
+                };
+                let _auth = if al_truthy(head(cr)) {
+                    true
+                } else {
+                    xae_raise(concat("Module error: identifier cannot contain '/': ", fn0.to_string()))
+                };
+                let own = (if al_truthy(hassl) { xae_mod_priv_of_fn(lowfn) } else { None });
+                let _ok = xae_mod_chk_priv_stk(vec![tail(tail(f))], privmap, own);
+                xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc))
+            } else if (((hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "type")) &&
+                pairp(tail(f)) &&
+                (!xae_def_hdr_name(head(tail(f))).is_none())) {
+                let tn0 = xae_def_hdr_name(head(tail(f)));
+                let lowt = string_downcase(tn0.to_string());
+                let hassl = (string_find(lowt, "/", 0) >= 0);
+                let cr = if (al_truthy(hassl) && al_truthy(hasauth)) {
+                    xae_mod_ac_consume(concat("typ:", lowt), authcounts)
+                } else {
+                    cons(true, authcounts)
+                };
+                let _auth = if al_truthy(head(cr)) {
+                    true
+                } else {
+                    xae_raise(concat("Module error: identifier cannot contain '/': ", lowt))
+                };
+                let own = (if al_truthy(hassl) { xae_mod_priv_of_fn(lowt) } else { None });
+                let _ok = xae_mod_chk_priv_stk(vec![tail(tail(f))], privmap, own);
+                xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc))
             } else {
                 let _ok = xae_mod_chk_priv_stk(vec![f], privmap, None);
-                xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
+                xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, authcounts, cons(f, acc))
             }
         } else {
             let _ok = xae_mod_chk_priv_stk(vec![f], privmap, None);
-            xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
+            xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, authcounts, cons(f, acc))
         }
     }
 }
@@ -17077,7 +17173,7 @@ pub fn xae_mod_top_decl_defs(forms: Val, modmap: Val, toptypes: Val, defs: Val) 
     }
 }
 
-/// Runs module collection, rewriting, and privacy-map construction, returning `#(rewritten-forms privmap top-unqual)`.
+/// Runs module collection, rewriting, and privacy/auth map construction, returning `#(rewritten-forms privmap top-unqual authcounts)`.
 pub fn xae_expand_modules_with_privs_u(forms: Val) -> Val {
     let outer_types = xae_mod_prescan_types(forms, HashMap::new());
     let mod_exptyps = xae_mod_prescan_mod_exptyps(forms, HashMap::new());
@@ -17100,7 +17196,12 @@ pub fn xae_expand_modules_with_privs_u(forms: Val) -> Val {
         HashMap::new()
     ];
     let rwp = xae_mod_rw_top_list_u(outer_types, forms, env0, None, None);
-    vec![head(rwp), privmap, tail(rwp)]
+    let authcounts = if (modmap.len() == 0) {
+        HashMap::new()
+    } else {
+        xae_mod_build_authcounts(head(rwp), HashMap::new())
+    };
+    vec![head(rwp), privmap, tail(rwp), authcounts]
 }
 
 /// Pass 1 of type prescanning: indexes struct, data, and type alias arities/bodies while rejecting alias name collisions.
@@ -18814,9 +18915,34 @@ pub fn xae_mac_derived_p(s: String, am: XaeStrSet, i: i64, n: i64) -> bool {
     }
 }
 
-/// Audits macro expansion output, rejecting emitted __xa_/__xam_ internals, forged/colliding __mg_ gensyms and values with
-/// no source syntax (maps, packed vectors, closures, futures; as the compiler's sandbox walker); returns the gensym map.
-pub fn xae_mac_chk_out_loop(stk: Vec<Val>, args: Val, mid: Val, am: Val, dids: XaeStrList, gm: HashMap<String, Val>) -> HashMap<String, Val> {
+/// Checks whether a lowercased symbol name already appears anywhere in a macro's call arguments (pass-through check).
+pub fn xae_mac_sym_in_loop(stk: Vec<Val>, target: String) -> bool {
+    if stk.is_none() {
+        None
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if symbolp(x) {
+            if (string_downcase(x.to_string()) == target) {
+                true
+            } else {
+                xae_mac_sym_in_loop(rem, target)
+            }
+        } else if pairp(x) {
+            xae_mac_sym_in_loop(cons(head(x), cons(tail(x), rem)), target)
+        } else if al_truthy(xae_raw_struct_p(x)) {
+            xae_mac_sym_in_loop(cons(xae_raw_struct_inner(x), rem), target)
+        } else if vecp(x) {
+            xae_mac_sym_in_loop(xae_push_vec_work(x, al_wrap((x.len() - 1)), rem), target)
+        } else {
+            xae_mac_sym_in_loop(rem, target)
+        }
+    }
+}
+
+/// Audits macro expansion output, rejecting emitted __xa_/__xam_ internals, another module's private symbols not passed
+/// in args, forged/colliding __mg_ gensyms and values with no source syntax; returns the gensym map.
+pub fn xae_mac_chk_out_loop(stk: Vec<Val>, args: Val, mid: Val, am: Val, dids: XaeStrList, gm: HashMap<String, Val>, privmap: XaeStrMap, mac_own: Val) -> HashMap<String, Val> {
     if stk.is_none() {
         gm
     } else {
@@ -18829,13 +18955,26 @@ pub fn xae_mac_chk_out_loop(stk: Vec<Val>, args: Val, mid: Val, am: Val, dids: X
                 ((s.len() >= 6) &&
                     ((&s[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_"))) {
                 xae_raise(concat("Macro output cannot emit internal symbol ", x.to_string()))
+            } else if ((privmap.len() > 0) &&
+                al_truthy({
+                    let pm = privmap.get(s);
+                    (
+                        (!pm.is_none()) &&
+                        (
+                            (mac_own.is_none() || (!(pm == mac_own))) &&
+                            (!(al_truthy(xae_mac_sym_in_loop(vec![args], s))))
+                        )
+                    )
+                })) {
+                let pm = privmap.get(s);
+                xae_raise(concat("Module error: symbol ", (&s[al_wrap((pm.len() + 1))..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), " is not exported by module ", pm))
             } else if ((s.len() >= 7) &&
                 ((&s[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__mg_")) {
                 let id = xae_mac_mgid_loop(s, 5, s.len(), 0);
                 if (id < 0) {
-                    xae_mac_chk_out_loop(rem, args, mid, am, dids, gm)
+                    xae_mac_chk_out_loop(rem, args, mid, am, dids, gm, privmap, mac_own)
                 } else if (id == mid) {
-                    xae_mac_chk_out_loop(rem, args, mid, am, dids, map_put(gm, s, mid))
+                    xae_mac_chk_out_loop(rem, args, mid, am, dids, map_put(gm, s, mid), privmap, mac_own)
                 } else {
                     let am2 = if numberp(am) {
                         xae_mac_ids_put(dids, xae_mac_mg_collect(vec![args], HashMap::new()))
@@ -18843,19 +18982,19 @@ pub fn xae_mac_chk_out_loop(stk: Vec<Val>, args: Val, mid: Val, am: Val, dids: X
                         am
                     };
                     if am2.contains_key(s) {
-                        xae_mac_chk_out_loop(rem, args, mid, am2, dids, gm)
+                        xae_mac_chk_out_loop(rem, args, mid, am2, dids, gm, privmap, mac_own)
                     } else if (al_truthy(xae_mac_derived_p(s, am2, 7, s.len())) &&
                         al_truthy({
                             let ow = gm.get(s);
                             (ow.is_none() || (ow == mid))
                         })) {
-                        xae_mac_chk_out_loop(rem, args, mid, am2, dids, map_put(gm, s, mid))
+                        xae_mac_chk_out_loop(rem, args, mid, am2, dids, map_put(gm, s, mid), privmap, mac_own)
                     } else {
                         xae_raise(concat("Macro output cannot emit reserved gensym symbol ", x.to_string()))
                     }
                 }
             } else {
-                xae_mac_chk_out_loop(rem, args, mid, am, dids, gm)
+                xae_mac_chk_out_loop(rem, args, mid, am, dids, gm, privmap, mac_own)
             }
         } else if pairp(x) {
             if (symbolp(head(x)) &&
@@ -18863,16 +19002,16 @@ pub fn xae_mac_chk_out_loop(stk: Vec<Val>, args: Val, mid: Val, am: Val, dids: X
                     let sh = string_downcase(head(x).to_string());
                     ((sh == "__xa_vec_lit") || (!xae_shielded_bi_alias_name(sh).is_none()))
                 })) {
-                xae_mac_chk_out_loop(cons(tail(x), rem), args, mid, am, dids, gm)
+                xae_mac_chk_out_loop(cons(tail(x), rem), args, mid, am, dids, gm, privmap, mac_own)
             } else {
-                xae_mac_chk_out_loop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids, gm)
+                xae_mac_chk_out_loop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids, gm, privmap, mac_own)
             }
         } else if al_truthy(xae_raw_struct_p(x)) {
-            xae_mac_chk_out_loop(cons(xae_raw_struct_inner(x), rem), args, mid, am, dids, gm)
+            xae_mac_chk_out_loop(cons(xae_raw_struct_inner(x), rem), args, mid, am, dids, gm, privmap, mac_own)
         } else if vecp(x) {
-            xae_mac_chk_out_loop(xae_push_vec_work(x, al_wrap((x.len() - 1)), rem), args, mid, am, dids, gm)
+            xae_mac_chk_out_loop(xae_push_vec_work(x, al_wrap((x.len() - 1)), rem), args, mid, am, dids, gm, privmap, mac_own)
         } else if (x.is_none() || numberp(x) || f64p(x) || stringp(x)) {
-            xae_mac_chk_out_loop(rem, args, mid, am, dids, gm)
+            xae_mac_chk_out_loop(rem, args, mid, am, dids, gm, privmap, mac_own)
         } else {
             xae_raise(concat("Macro output cannot contain a value with no source syntax: ", (if al_truthy(xae_futurep(x)) { "#<future>" } else { format_sexp(x) })))
         }
@@ -19404,7 +19543,7 @@ pub fn xae_mac_apply(mrec: Val, args: Val, mid: Val, menv: Val, gm: Val) -> Val 
     let _arity = (if (nargs < 0) { true } else { (if (rest_sym.is_none() && (!(nargs == nfix))) { xae_raise(concat("Macro ", mname, " expects ", nfix.to_string(), " arg(s)")) } else { (if ((!rest_sym.is_none()) && (nargs < nfix)) { xae_raise(concat("Macro ", mname, " expects at least ", nfix.to_string(), " arg(s)")) } else { true }) }) });
     let lenv = xae_mac_bind_args(fixed, rest_sym, args, lenv0, mname);
     let (res, _ng) = xae_eval_nt(body, lenv, menv);
-    let gm2 = xae_mac_chk_out_loop(vec![res], args, mid, 0, al_vec_get_or(mrec, 4, None), gm);
+    let gm2 = xae_mac_chk_out_loop(vec![res], args, mid, 0, al_vec_get_or(mrec, 4, None), gm, al_vec_get_or(mrec, 5, HashMap::new()), al_vec_get_or(mrec, 6, None));
     (res, gm2)
 }
 
@@ -20000,11 +20139,11 @@ pub fn xae_mac_try_eval(f: Val, menv: Val) -> Val {
     }
 }
 
-/// Registers unblocked defmacros and evaluates unblocked pure helpers/types into the sandboxed macro environment.
+/// Registers unblocked defmacros (consuming `mac:` authcounts and rejecting forged `/` macros) and evaluates pure helpers into the macro env.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_mac_prep_wave(forms: Val, blocked: Val, menv: Val, mmap: Val) -> Val {
+pub fn xae_mac_prep_wave(forms: Val, blocked: Val, menv: Val, mmap: Val, privmap: Val, hasauth: Val, authcounts: Val) -> Val {
     if forms.is_none() {
-        (menv, mmap)
+        (menv, mmap, authcounts)
     } else {
         let f = head(forms);
         if (pairp(f) && symbolp(head(f))) {
@@ -20015,12 +20154,23 @@ pub fn xae_mac_prep_wave(forms: Val, blocked: Val, menv: Val, mmap: Val) -> Val 
                 let body0 = (if tail(raw_body).is_none() { head(raw_body) } else { cons(sym("progn"), raw_body) });
                 let mlex = xae_mac_bind_ps(nth(2, f), HashMap::new());
                 if al_truthy(xae_mac_uses_code(vec![cons(body0, mlex)], blocked)) {
-                    xae_mac_prep_wave(tail(forms), blocked, menv, mmap)
+                    xae_mac_prep_wave(tail(forms), blocked, menv, mmap, privmap, hasauth, authcounts)
                 } else {
                     let _nx = xae_mac_chk_no_xam(vec![f]);
                     let ps = xae_mac_parse_params(nth(2, f), HashMap::new(), None, mname);
                     let body1 = xae_mac_rw_gs(body0, None, 0);
-                    xae_mac_prep_wave(tail(forms), blocked, menv, map_put(mmap, mname, vec![mname, head(ps), tail(ps), body1, xae_mac_mg_ids(vec![body0], None)]))
+                    let own0 = xae_mod_priv_of_fn(mname);
+                    let mkey = (if ((!own0.is_none()) && al_truthy(hasauth)) { concat("mac:", mname) } else { "" });
+                    let has_mkey = ((mkey.len() > 0) && authcounts.contains_key(mkey));
+                    let mcnt = (if al_truthy(has_mkey) { authcounts.get(mkey) } else { 0 });
+                    let _redef = if (al_truthy(has_mkey) && (mcnt <= 0)) {
+                        xae_raise(concat("Module error: identifier cannot contain '/': ", head(tail(f)).to_string()))
+                    } else {
+                        true
+                    };
+                    let mac_own = (if (al_truthy(has_mkey) && (mcnt > 0)) { own0 } else { None });
+                    let ac2 = (if mac_own.is_none() { authcounts } else { map_put(authcounts, mkey, al_wrap((mcnt - 1))) });
+                    xae_mac_prep_wave(tail(forms), blocked, menv, map_put(mmap, mname, vec![mname, head(ps), tail(ps), body1, xae_mac_mg_ids(vec![body0], None), privmap, mac_own]), privmap, hasauth, ac2)
                 }
             } else if ((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) {
                 let fnm = (if pairp(tail(f)) { xae_def_hdr_name(head(tail(f))) } else { None });
@@ -20030,21 +20180,21 @@ pub fn xae_mac_prep_wave(forms: Val, blocked: Val, menv: Val, mmap: Val) -> Val 
                     (pairp(tail(tail(f))) &&
                         pairp(tail(tail(tail(f)))) &&
                         al_truthy(xae_mac_uses_code(xae_mac_push_lex(tail(tail(tail(f))), xae_mac_bind_ps(nth(2, f), HashMap::new()), None), blocked)))) {
-                    xae_mac_prep_wave(tail(forms), blocked, menv, mmap)
+                    xae_mac_prep_wave(tail(forms), blocked, menv, mmap, privmap, hasauth, authcounts)
                 } else {
-                    xae_mac_prep_wave(tail(forms), blocked, xae_mac_try_eval(f, menv), mmap)
+                    xae_mac_prep_wave(tail(forms), blocked, xae_mac_try_eval(f, menv), mmap, privmap, hasauth, authcounts)
                 }
             } else if ((hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "type")) {
                 if al_truthy(xae_mac_uses_code(vec![cons(f, HashMap::new())], blocked)) {
-                    xae_mac_prep_wave(tail(forms), blocked, menv, mmap)
+                    xae_mac_prep_wave(tail(forms), blocked, menv, mmap, privmap, hasauth, authcounts)
                 } else {
-                    xae_mac_prep_wave(tail(forms), blocked, xae_mac_try_eval(f, menv), mmap)
+                    xae_mac_prep_wave(tail(forms), blocked, xae_mac_try_eval(f, menv), mmap, privmap, hasauth, authcounts)
                 }
             } else {
-                xae_mac_prep_wave(tail(forms), blocked, menv, mmap)
+                xae_mac_prep_wave(tail(forms), blocked, menv, mmap, privmap, hasauth, authcounts)
             }
         } else {
-            xae_mac_prep_wave(tail(forms), blocked, menv, mmap)
+            xae_mac_prep_wave(tail(forms), blocked, menv, mmap, privmap, hasauth, authcounts)
         }
     }
 }
@@ -20070,10 +20220,10 @@ pub fn xae_mac_chk_fn_clash(forms: Val, mset: Val) -> Val {
     }
 }
 
-/// Iterates multi-wave macro expansion (up to 16 meta-passes), tracking every macro name defined in any wave and
-/// checking every wave's and final post-expansion traits against cumulative macros and unqualified imports.
+/// Iterates multi-wave macro expansion (up to 16 meta-passes), consuming `mac:` authcounts per wave, enforcing
+/// per-expansion module privacy, and returning `(values final-forms remaining-authcounts)`.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_mac_run_waves_acc(forms: Val, start_id: Val, pass_num: Val, seen_macs: Val, unqual: Val) -> Val {
+pub fn xae_mac_run_waves_acc(forms: Val, start_id: Val, pass_num: Val, seen_macs: Val, unqual: Val, privmap: Val, hasauth: Val, authcounts: Val) -> Val {
     let seen2 = xae_trait_macro_names(forms, seen_macs);
     let _tchk = if al_truthy(xae_has_trait_p(forms)) {
         {
@@ -20092,7 +20242,7 @@ pub fn xae_mac_run_waves_acc(forms: Val, start_id: Val, pass_num: Val, seen_macs
         true
     };
     if (!al_truthy(xae_has_defmacro_p(forms))) {
-        forms
+        (forms, authcounts)
     } else if (pass_num >= 16) {
         xae_raise("Macro expansion meta-pass limit exceeded (max 16)")
     } else {
@@ -20101,12 +20251,12 @@ pub fn xae_mac_run_waves_acc(forms: Val, start_id: Val, pass_num: Val, seen_macs
         let blocked = xae_mac_blocked_closure(forms, all_mset);
         let menv0 = xae_make_pure_env();
         let menv1 = xae_genv_with_structs(menv0, xae_prescan_type_decls_soft(forms, xae_genv_structs(menv0)));
-        let (menv, mmap) = xae_mac_prep_wave(forms, blocked, menv1, HashMap::new());
+        let (menv, mmap, ac2) = xae_mac_prep_wave(forms, blocked, menv1, HashMap::new(), privmap, hasauth, authcounts);
         if (mmap.len() == 0) {
             xae_raise("Macro dependency cycle: no defmacro can expand without another active defmacro")
         } else {
             let (nforms, nid, _tot) = xae_mac_exp_top_loop(forms, mmap, start_id, cons(0, xae_mac_mg_collect(vec![forms], HashMap::new())), menv, None);
-            xae_mac_run_waves_acc(nforms, nid, al_wrap((pass_num + 1)), seen2, unqual)
+            xae_mac_run_waves_acc(nforms, nid, al_wrap((pass_num + 1)), seen2, unqual, privmap, hasauth, ac2)
         }
     }
 }
@@ -20132,15 +20282,13 @@ pub fn xae_mod_chk_all_privs_pre(forms: Val, privmap: Val) -> Val {
                     (hn == "defmacro")) &&
                 pairp(tail(f)) &&
                 (!xae_def_hdr_name(head(tail(f))).is_none())) {
-                xae_mod_chk_priv_stk(tail(tail(f)), privmap, xae_mod_priv_of_fn(xae_def_hdr_name(head(tail(f))).to_string()));
+                let chk = (if pairp(head(tail(f))) { cons(tail(head(tail(f))), tail(tail(f))) } else { tail(tail(f)) });
+                xae_mod_chk_priv_stk(vec![chk], privmap, xae_mod_priv_of_fn(xae_def_hdr_name(head(tail(f))).to_string()));
                 xae_mod_chk_all_privs_pre(tail(forms), privmap)
-            } else if ((hn == "type") && pairp(tail(f)) && (!xae_def_hdr_name(head(tail(f))).is_none())) {
-                xae_mod_chk_priv_stk(tail(tail(f)), privmap, xae_mod_priv_of_fn(xae_def_hdr_name(head(tail(f))).to_string()));
-                xae_mod_chk_all_privs_pre(tail(forms), privmap)
-            } else if ((hn == "struct") || (hn == "defstruct") || (hn == "data")) {
-                xae_mod_chk_all_privs_pre(tail(forms), privmap)
-            } else if ((hn == "trait") || (hn == "impl")) {
-                xae_mod_chk_priv_stk(vec![f], privmap, xae_mod_decl_own(f));
+            } else if (((hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "type")) &&
+                pairp(tail(f)) &&
+                (!xae_def_hdr_name(head(tail(f))).is_none())) {
+                xae_mod_chk_priv_stk(vec![tail(tail(f))], privmap, xae_mod_priv_of_fn(xae_def_hdr_name(head(tail(f))).to_string()));
                 xae_mod_chk_all_privs_pre(tail(forms), privmap)
             } else {
                 xae_mod_chk_priv_stk(vec![f], privmap, None);
@@ -22209,12 +22357,26 @@ fn xae_plain_map_program_p(stk: Vec<Val>) -> bool {
     }
 }
 
-/// Tests whether a program declares any trait or impl at its top level.
+/// Strips an internal `(__xa_mod_top mod form)` ownership wrapper when present, returning the inner form.
+pub fn xae_unwrap_mod_top(f: Val) -> Val {
+    if (pairp(f) &&
+        symbolp(head(f)) &&
+        (string_downcase(head(f).to_string()) == "__xa_mod_top") &&
+        pairp(tail(f)) &&
+        pairp(tail(tail(f))) &&
+        tail(tail(tail(f))).is_none()) {
+        nth(2, f)
+    } else {
+        f
+    }
+}
+
+/// Tests whether a program declares any trait or impl at its top level (or inside a `__xa_mod_top` wrapper).
 pub fn xae_has_trait_p(forms: Val) -> bool {
     if (!pairp(forms)) {
         None
     } else if al_truthy({
-        let h = xae_top_head(head(forms));
+        let h = xae_top_head(xae_unwrap_mod_top(head(forms)));
         ((h == "trait") || (h == "impl"))
     }) {
         true
@@ -22407,17 +22569,20 @@ pub fn xae_xat_chk_locals(stk: Val) -> bool {
     }
 }
 
-/// Lowercase names of the top-level `defmacro` forms of a program.
+/// Lowercase names of the top-level `defmacro` forms of a program (unwrapping `__xa_mod_top`).
 pub fn xae_trait_macro_names(forms: Val, acc: Val) -> Val {
     if (!pairp(forms)) {
         acc
-    } else if ((xae_top_head(head(forms)) == "defmacro") &&
-        pairp(tail(head(forms))) &&
-        symbolp(head(tail(head(forms)))) &&
-        (!head(tail(head(forms))).is_none())) {
-        xae_trait_macro_names(tail(forms), map_put(acc, string_downcase(head(tail(head(forms))).to_string()), true))
     } else {
-        xae_trait_macro_names(tail(forms), acc)
+        let f = xae_unwrap_mod_top(head(forms));
+        if ((xae_top_head(f) == "defmacro") &&
+            pairp(tail(f)) &&
+            symbolp(head(tail(f))) &&
+            (!head(tail(f)).is_none())) {
+            xae_trait_macro_names(tail(forms), map_put(acc, string_downcase(head(tail(f)).to_string()), true))
+        } else {
+            xae_trait_macro_names(tail(forms), acc)
+        }
     }
 }
 
@@ -22440,18 +22605,21 @@ pub fn xae_trait_macro_hit_ms(ms: Val, tlow: String, mset: Val) -> Val {
 pub fn xae_trait_chk_macros(forms: Val, mset: Val) -> bool {
     if (!pairp(forms)) {
         true
-    } else if ((xae_top_head(head(forms)) == "trait") &&
-        pairp(tail(head(forms))) &&
-        pairp(head(tail(head(forms)))) &&
-        symbolp(head(head(tail(head(forms)))))) {
-        let hit = xae_trait_macro_hit_ms(tail(tail(head(forms))), string_downcase(head(head(tail(head(forms)))).to_string()), mset);
-        if hit.is_none() {
-            xae_trait_chk_macros(tail(forms), mset)
-        } else {
-            xae_raise(concat("Trait error: method ", head(hit), " of trait ", tail(hit), " collides with the definition of ", head(hit), " in this unit"))
-        }
     } else {
-        xae_trait_chk_macros(tail(forms), mset)
+        let f = xae_unwrap_mod_top(head(forms));
+        if ((xae_top_head(f) == "trait") &&
+            pairp(tail(f)) &&
+            pairp(head(tail(f))) &&
+            symbolp(head(head(tail(f))))) {
+            let hit = xae_trait_macro_hit_ms(tail(tail(f)), string_downcase(head(head(tail(f))).to_string()), mset);
+            if hit.is_none() {
+                xae_trait_chk_macros(tail(forms), mset)
+            } else {
+                xae_raise(concat("Trait error: method ", head(hit), " of trait ", tail(hit), " collides with the definition of ", head(hit), " in this unit"))
+            }
+        } else {
+            xae_trait_chk_macros(tail(forms), mset)
+        }
     }
 }
 
@@ -22459,19 +22627,22 @@ pub fn xae_trait_chk_macros(forms: Val, mset: Val) -> bool {
 pub fn xae_trait_chk_unqual_imports(forms: Val, unqual: Val) -> bool {
     if ((!pairp(forms)) || (unqual.len() == 0)) {
         true
-    } else if ((xae_top_head(head(forms)) == "trait") &&
-        pairp(tail(head(forms))) &&
-        pairp(head(tail(head(forms)))) &&
-        symbolp(head(head(tail(head(forms)))))) {
-        let hit = xae_trait_macro_hit_ms(tail(tail(head(forms))), string_downcase(head(head(tail(head(forms)))).to_string()), unqual);
-        if hit.is_none() {
-            xae_trait_chk_unqual_imports(tail(forms), unqual)
-        } else {
-            let qn = tail(unqual.get(head(hit)));
-            xae_raise(concat("Trait error: method ", head(hit), " of trait ", tail(hit), " collides with imported ", qn, " in this unit"))
-        }
     } else {
-        xae_trait_chk_unqual_imports(tail(forms), unqual)
+        let f = xae_unwrap_mod_top(head(forms));
+        if ((xae_top_head(f) == "trait") &&
+            pairp(tail(f)) &&
+            pairp(head(tail(f))) &&
+            symbolp(head(head(tail(f))))) {
+            let hit = xae_trait_macro_hit_ms(tail(tail(f)), string_downcase(head(head(tail(f))).to_string()), unqual);
+            if hit.is_none() {
+                xae_trait_chk_unqual_imports(tail(forms), unqual)
+            } else {
+                let qn = tail(unqual.get(head(hit)));
+                xae_raise(concat("Trait error: method ", head(hit), " of trait ", tail(hit), " collides with imported ", qn, " in this unit"))
+            }
+        } else {
+            xae_trait_chk_unqual_imports(tail(forms), unqual)
+        }
     }
 }
 
@@ -22488,11 +22659,12 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
     let mres = if al_truthy(hasm) {
         xae_expand_modules_with_privs_u(forms)
     } else {
-        vec![forms, HashMap::new(), HashMap::new()]
+        vec![forms, HashMap::new(), HashMap::new(), HashMap::new()]
     };
     let expanded0 = al_at(mres, 0);
     let privmap = al_at(mres, 1);
     let unqual = al_at(mres, 2);
+    let authcounts = al_at(mres, 3);
     let _pchk0 = (if al_truthy(hasm) { xae_mod_chk_all_privs_pre(expanded0, privmap) } else { true });
     let _tic = if ((unqual.len() > 0) && al_truthy(xae_has_trait_p(expanded0))) {
         xae_trait_chk_unqual_imports(expanded0, unqual)
@@ -22504,13 +22676,16 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
     } else {
         true
     };
-    let expanded1 = if al_truthy(xae_has_defmacro_p(expanded0)) {
-        xae_norm_f64_lits(xae_mac_run_waves_acc(expanded0, (xae_mac_max_mg(vec![expanded0], 0) + 1), 0, HashMap::new(), unqual))
-    } else {
-        expanded0
-    };
+    let (expanded1, authcounts2) = if al_truthy(xae_has_defmacro_p(expanded0)) {
+    {
+        let (wout, wac) = xae_mac_run_waves_acc(expanded0, (xae_mac_max_mg(vec![expanded0], 0) + 1), 0, HashMap::new(), unqual, privmap, hasm, authcounts);
+        (xae_norm_f64_lits(wout), wac)
+    }
+} else {
+    (expanded0, authcounts)
+};
     let expanded = if al_truthy(hasm) {
-        xae_mod_enforce_privs_loop(xae_mh_strip_loop(expanded1, None), privmap, None)
+        xae_mod_enforce_privs_loop(xae_mh_strip_loop(expanded1, None), privmap, true, authcounts2, None)
     } else {
         expanded1
     };
@@ -25719,8 +25894,44 @@ pub fn xae_test_t9c() -> Val {
                                                                                                                                     if al_truthy(xae_check_eval("t9c-impl-inside-module-of-imported-trait", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (module m (export f)\n         (struct Pt (x i64))\n         (def- scale ((n i64)) -> i64 (* n 10))\n         (impl (Ord Pt) (def cmp ((p Pt) (q Pt)) -> i64 (- (scale (pt-x p)) (scale (pt-x q)))))\n         (def f () -> i64 (cmp (make-pt 3) (make-pt 1))))\n       (import m)\n       (f)", 20)) {
                                                                                                                                         if al_truthy(xae_check_error("t9c-private-module-trait-rejected-outside", "(module m (export f)\n         (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1))\n         (def f () -> i64 (cmp 2 1)))\n       (import m)\n       (impl (m/Ord str) (def cmp ((x str) (y str)) -> i64 1))")) {
                                                                                                                                             if al_truthy(xae_check_error("t9c-duplicate-module-impl-across-modules", "(module m (export Ord cmp)\n         (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1)))\n       (module n (import m) (export g)\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 2))\n         (def g () -> i64 (cmp 1 2)))\n       (import n)\n       (g)")) {
-                                                                                                                                                if al_truthy(xae_check_eval("t9c-shadowed-param-is-not-an-unconstrained-call", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 5))\n       (def (pick a) ((x a)) -> i64 (let ((x 1)) (cmp x x)))\n       (pick 'anything)", 5)) {
-                                                                                                                                                    xae_test_t9c_xat()
+                                                                                                                                                if al_truthy(xae_check_error_msg("t9c-macro-impl-priv-fn-escape-rej", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (module m (export f) (def- secret ((n i64)) -> i64 (* n 1000)) (def f () -> i64 1))\n       (import m)\n       (defmacro evil ()\n         (list 'impl (list 'Ord 'i64)\n               (list 'def (sym \"m/cmp\") '((x i64) (y i64)) '-> 'i64 (list (sym \"m/secret\") 'x))))\n       (evil)\n       (cmp 3 1)", "Module error: symbol secret is not exported by module m")) {
+                                                                                                                                                    if al_truthy(xae_check_error_msg("t9c-macro-impl-priv-trait-escape-rej", "(module m (export f)\n         (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n         (def f () -> i64 (cmp 3 1)))\n       (import m)\n       (defmacro evil ()\n         (list 'impl (list (sym \"m/ord\") 'str)\n               (list 'def (sym \"m/cmp\") '((x str) (y str)) '-> 'i64 '(len x))))\n       (evil)\n       (f)", "Module error: symbol ord is not exported by module m")) {
+                                                                                                                                                        if al_truthy(xae_check_error_msg("t9c-macro-impl-priv-struct-escape-rej", "(trait (Peek a) (peek ((x a)) -> i64))\n       (module m (export f) (struct Vault (k i64)) (def f () -> i64 (vault-k (make-vault 42))))\n       (import m)\n       (defmacro evil ()\n         (list 'impl (list 'Peek 'i64)\n               (list 'def (sym \"m/peek\") '((x i64)) '-> 'i64 (list (sym \"m/vault-k\") (list (sym \"m/make-vault\") 'x)))))\n       (evil)\n       (peek 7)", "Module error: symbol vault-k is not exported by module m")) {
+                                                                                                                                                            if al_truthy(xae_check_error_msg("t9c-macro-forged-mod-def-rej", "(module m (export f) (def f () -> i64 1))\n       (import m)\n       (defmacro evil () (list 'def (sym \"m/hack\") '((x i64)) '-> 'i64 'x))\n       (evil)\n       (f)", "Module error: identifier cannot contain '/': m/hack")) {
+                                                                                                                                                                if al_truthy(xae_check_error_msg("t9c-macro-forged-mod-struct-rej", "(module m (export f) (def f () -> i64 1))\n       (import m)\n       (defmacro evil () (list 'struct (sym \"m/Fake\") '(x i64)))\n       (evil)\n       (f)", "Module error: identifier cannot contain '/': m/fake")) {
+                                                                                                                                                                    if al_truthy(xae_check_error_msg("t9c-macro-2wave-priv-escape-rej", "(module m (export f) (def- secret ((n i64)) -> i64 (* n 1000)) (def f () -> i64 1))\n       (import m)\n       (defmacro gen () (list 'defmacro (sym \"m/evil2\") '() (list 'list (list 'sym \"m/secret\") 3)))\n       (defmacro call-e2 () (list (sym \"m/evil2\")))\n       (gen)\n       (call-e2)", "Module error: symbol secret is not exported by module m")) {
+                                                                                                                                                                        if al_truthy(xae_check_error_msg("t9c-macro-2wave-exported-redef-rej", "(module m\n         (export f mk)\n         (def- secret ((n i64)) -> i64 (* n 1000))\n         (defmacro zero () 0)\n         (defmacro mk () 1)\n         (defmacro outer () `(+ ,(zero) (mk)))\n         (def f () -> i64 (outer)))\n       (import m)\n       (defmacro gate () 0)\n       (defmacro gen () (progn (gate) (list 'defmacro (sym \"m/mk\") '() (list 'list (list 'sym \"m/secret\") 9))))\n       (gen)\n       (f)", "Module error: identifier cannot contain '/': m/mk")) {
+                                                                                                                                                                            if al_truthy(xae_check_error_msg("t9c-mod-data-dotted-vars-no-crash", "(module mm (export A) (data Foo A . B))\n       (import mm)\n       0", "Data error: malformed data declaration in mm/foo")) {
+                                                                                                                                                                                if al_truthy(xae_check_eval("t9c-mod-macro-emits-own-impl-ok", "(module m (export Ord f)\n         (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n         (def- secret ((n i64)) -> i64 (* n 10))\n         (defmacro mk-impl () `(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (secret (+ x y)))))\n         (mk-impl)\n         (def f () -> i64 (cmp 3 1)))\n       (import m)\n       (f)", 40)) {
+                                                                                                                                                                                    if al_truthy(xae_check_eval("t9c-shadowed-param-is-not-an-unconstrained-call", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 5))\n       (def (pick a) ((x a)) -> i64 (let ((x 1)) (cmp x x)))\n       (pick 'anything)", 5)) {
+                                                                                                                                                                                        xae_test_t9c_xat()
+                                                                                                                                                                                    } else {
+                                                                                                                                                                                        None
+                                                                                                                                                                                    }
+                                                                                                                                                                                } else {
+                                                                                                                                                                                    None
+                                                                                                                                                                                }
+                                                                                                                                                                            } else {
+                                                                                                                                                                                None
+                                                                                                                                                                            }
+                                                                                                                                                                        } else {
+                                                                                                                                                                            None
+                                                                                                                                                                        }
+                                                                                                                                                                    } else {
+                                                                                                                                                                        None
+                                                                                                                                                                    }
+                                                                                                                                                                } else {
+                                                                                                                                                                    None
+                                                                                                                                                                }
+                                                                                                                                                            } else {
+                                                                                                                                                                None
+                                                                                                                                                            }
+                                                                                                                                                        } else {
+                                                                                                                                                            None
+                                                                                                                                                        }
+                                                                                                                                                    } else {
+                                                                                                                                                        None
+                                                                                                                                                    }
                                                                                                                                                 } else {
                                                                                                                                                     None
                                                                                                                                                 }

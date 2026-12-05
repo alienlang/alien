@@ -1277,27 +1277,22 @@ func xarErlRenderType(ty0 any, env any, stbl any, tpset any) any {
 }
 
 // Prescan all top-level and module declarations to build function arity tables, `defvar` thunk tables, and the deduplicated `-export([...])` list.
-func xarErlCollectFunsLoop(forms any, curmod any, kw any, stbl any, funs any, vars any, exps any, expSeen any) (any, any, any) {
+func xarErlCollectFunsLoop(forms any, curmod any, modCtx any, kw any, stbl any, funs any, vars any, exps any, expSeen any) (any, any, any) {
 	if (forms == nil) {
 		return funs, vars, reverse(exps)
 	} else {
 		f := alHead(forms)
 		rem := alTail(forms)
 		if (!(pairp(f) && symbolp(alHead(f)))) {
-			return xarErlCollectFunsLoop(rem, curmod, kw, stbl, funs, vars, exps, expSeen)
+			return xarErlCollectFunsLoop(rem, curmod, modCtx, kw, stbl, funs, vars, exps, expSeen)
 		} else {
 			hn := alStr(alHead(f))
 			flen := xarProperListLen(f)
-			if (alEqual(hn, "module") && (flen >= 2) && symbolp(alHead(alTail(f)))) {
-				mlow := stringDowncase(alStr(alHead(alTail(f))))
-				f1, v1, e1 := xarErlCollectFunsLoop(alTail(alTail(f)), mlow, kw, stbl, funs, vars, nil, expSeen)
-				exps2 := xarRevAppend(e1, exps)
-				seen2 := xarErlAddSeenList(e1, expSeen)
-				return xarErlCollectFunsLoop(rem, curmod, kw, stbl, f1, v1, exps2, seen2)
-			} else if alTruthy(xarImplFormP(f)) {
+			if alEqual(hn, "import") {
 				return xarErlCollectFunsLoop(
-					xarAppendFast(xarImplExpansionDefs(f, stbl), rem),
+					rem,
 					curmod,
+					xarModCtxApplyImport(modCtx, f, stbl),
 					kw,
 					stbl,
 					funs,
@@ -1305,6 +1300,46 @@ func xarErlCollectFunsLoop(forms any, curmod any, kw any, stbl any, funs any, va
 					exps,
 					expSeen,
 				)
+			} else if (alEqual(hn, "module") && (flen >= 2) && symbolp(alHead(alTail(f)))) {
+				mlow := stringDowncase(alStr(alHead(alTail(f))))
+				f1, v1, e1 := xarErlCollectFunsLoop(
+	alTail(alTail(f)),
+	mlow,
+	xarModCtxEmpty(mlow),
+	kw,
+	stbl,
+	funs,
+	vars,
+	nil,
+	expSeen,
+)
+				exps2 := xarRevAppend(e1, exps)
+				seen2 := xarErlAddSeenList(e1, expSeen)
+				return xarErlCollectFunsLoop(rem, curmod, modCtx, kw, stbl, f1, v1, exps2, seen2)
+			} else if alTruthy(xarImplFormP(f)) {
+				traw, _ty := xarImplHdr(f)
+				tkey := xarResolveTraitKeyCtx(traw, modCtx, stbl)
+				tmod := xarKeyMod(tkey)
+				mems, fwds := xarImplExpansionPartsIn(f, tkey, curmod, stbl)
+				f1, v1, e1 := xarErlCollectFunsLoop(mems, curmod, modCtx, kw, stbl, funs, vars, nil, expSeen)
+				exps1 := xarRevAppend(e1, exps)
+				seen1 := xarErlAddSeenList(e1, expSeen)
+				if (fwds == nil) {
+					return xarErlCollectFunsLoop(rem, curmod, modCtx, kw, stbl, f1, v1, exps1, seen1)
+				} else {
+					f2, v2, e2 := xarErlCollectFunsLoop(fwds, tmod, xarModCtxEmpty(tmod), kw, stbl, f1, v1, nil, seen1)
+					return xarErlCollectFunsLoop(
+						rem,
+						curmod,
+						modCtx,
+						kw,
+						stbl,
+						f2,
+						v2,
+						xarRevAppend(e2, exps1),
+						xarErlAddSeenList(e2, seen1),
+					)
+				}
 			} else if ((flen >= 3) &&
 				(((alEqual(hn, "def") ||
 							alEqual(hn, "defun") ||
@@ -1328,6 +1363,7 @@ func xarErlCollectFunsLoop(forms any, curmod any, kw any, stbl any, funs any, va
 				return xarErlCollectFunsLoop(
 					rem,
 					curmod,
+					modCtx,
 					kw,
 					stbl,
 					funs1,
@@ -1343,9 +1379,9 @@ func xarErlCollectFunsLoop(forms any, curmod any, kw any, stbl any, funs any, va
 				eaKey := alCat(ename, "/0")
 				funs1 := alPut(funs, alCat("__def_", eaKey), true)
 				vars1 := alPut(vars, key, ename)
-				return xarErlCollectFunsLoop(rem, curmod, kw, stbl, funs1, vars1, exps, expSeen)
+				return xarErlCollectFunsLoop(rem, curmod, modCtx, kw, stbl, funs1, vars1, exps, expSeen)
 			} else {
-				return xarErlCollectFunsLoop(rem, curmod, kw, stbl, funs, vars, exps, expSeen)
+				return xarErlCollectFunsLoop(rem, curmod, modCtx, kw, stbl, funs, vars, exps, expSeen)
 			}
 		}
 	}
@@ -3539,10 +3575,11 @@ func xarErlRenderDefun(form any, isLocal any, isMacro any, env0 any, stbl any, d
 	uniqAll := func() any { if (alTruthy(hasRet) && alTruthy(xarTyIsUniqueP(retTyExpr))) { return xarAppendFast(uniqPs, []any{alCat("-> ", alStr(retTyExpr))}) }; return uniqPs }()
 	specCmt := func() any { if (alTruthy(hasRet) || alTruthy(xarErlHasAnyTypeP(ptypes))) { return alCat("% -spec ", fnName, "(", xarErlFmtSpecParams(ptypes, nil), ") -> ", func() any { if alTruthy(hasRet) { return retTy }; return "any()" }(), ".\n") }; return "" }()
 	bounds := xarTparamBounds(tparams, xarHdrConstraints(alHead(alTail(form))), nil)
+	benv := []any{map[any]any{}, map[any]any{}, kw, cm, xarErlEnvAliases(env0), xarErlEnvUnqual(env0)}
 	reqCmt := func() any {
 		if alTruthy(xarAnyBoundsP(bounds)) {
 			return alCat("% requires: ", xarSanitizeComment(
-				xarBoundsNote(xarPascalTparams(tparams, kw, nil), bounds, stbl, kw, nil),
+				xarBoundsNoteIn(xarPascalTparams(tparams, kw, nil), bounds, benv, stbl, kw, "py", nil),
 				nil,
 			), "\n")
 		} else {
@@ -4740,7 +4777,7 @@ func xarErlTraitCallbacks(ms any, env any, stbl any, kw any, tpset any, acc XarS
 			stbl,
 			kw,
 			tpset,
-			alCons(alCat("% -callback ", xarErlFlatFnName(mraw, nil, kw, stbl), "(", xarErlTraitPtys(params, env, stbl, tpset, nil), ") -> ", func() any { if alTruthy(hasRet) { return xarErlRenderType(ret, env, stbl, tpset) }; return "any()" }(), ".\n"), acc),
+			alCons(alCat("% -callback ", xarErlFlatFnName(mraw, xarErlEnvCurmod(env), kw, stbl), "(", xarErlTraitPtys(params, env, stbl, tpset, nil), ") -> ", func() any { if alTruthy(hasRet) { return xarErlRenderType(ret, env, stbl, tpset) }; return "any()" }(), ".\n"), acc),
 		)
 	}
 }
@@ -4750,7 +4787,10 @@ func xarErlTraitCallbacks(ms any, env any, stbl any, kw any, tpset any, acc XarS
 func xarErlRenderTrait(f any, env any, stbl any, doc any, annotate any) any {
 	traw, tyvar := xarTraitHdr(f)
 	kw := xarErlEnvKw(env)
-	tname := alMapGetOr(stbl, alCat("__trait_pascal_", stringDowncase(traw)), traw)
+	cm := xarErlEnvCurmod(env)
+	tkey := xarResolveTraitKeyRaw(traw, cm, xarErlEnvAliases(env), xarErlEnvUnqual(env), stbl)
+	tbase := alMapGetOr(stbl, alCat("__trait_pascal_", tkey), xarKeyBase(tkey))
+	tname := func() any { if ((!(cm == nil)) && (!(alTruthy(xarErlIsSingleModP(cm, stbl))))) { return alCat(xarErlModAtom(cm, kw), "__", tbase) }; return tbase }()
 	tpset := func() any { if alEqual(tyvar, "") { return nil }; return xarTparamStrsToSet([]any{tyvar}, map[any]any{}) }()
 	stblTp := xarStblWithTpset(stbl, tpset)
 	ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(f) }; return "" }()
@@ -4887,23 +4927,26 @@ func xarErlTypeGuard(ty any, vn string, env any, stbl any) string {
 	}
 }
 
-// Split Erlang impls into those with a guard and those without, so the unguarded one lands last.
-func xarErlSplitGuarded(impls any, vn string, env any, stbl any, accG any, accU any) (any, any) {
-	if (impls == nil) {
+// Split Erlang impl records into those with a guard and those without, resolving each impl's target
+// type in its own module scope so the unguarded catch-all lands last.
+func xarErlSplitGuarded(recs any, vn string, env any, stbl any, accG any, accU any) (any, any) {
+	if (recs == nil) {
 		return reverse(accG), reverse(accU)
 	} else {
-		_tr, ty := xarImplHdr(alHead(impls))
-		if (alLen(xarErlTypeGuard(ty, vn, env, stbl)) == 0) {
-			return xarErlSplitGuarded(alTail(impls), vn, env, stbl, accG, alCons(alHead(impls), accU))
+		rec := alHead(recs)
+		ienv := xarErlEnvWithMod(env, xarImplRecMod(rec), xarImplRecAl(rec), xarImplRecUq(rec))
+		_tr, ty := xarImplHdr(xarImplRecForm(rec))
+		if (alLen(xarErlTypeGuard(ty, vn, ienv, stbl)) == 0) {
+			return xarErlSplitGuarded(alTail(recs), vn, env, stbl, accG, alCons(rec, accU))
 		} else {
-			return xarErlSplitGuarded(alTail(impls), vn, env, stbl, alCons(alHead(impls), accG), accU)
+			return xarErlSplitGuarded(alTail(recs), vn, env, stbl, alCons(rec, accG), accU)
 		}
 	}
 }
 
-// Order Erlang dispatch impls: every guarded clause first, then the single catch-all clause.
-func xarErlOrderImpls(impls any, vn string, env any, stbl any) any {
-	g, u := xarErlSplitGuarded(impls, vn, env, stbl, nil, nil)
+// Order Erlang dispatch impl records: every guarded clause first, then the single catch-all clause.
+func xarErlOrderImpls(recs any, vn string, env any, stbl any) any {
+	g, u := xarErlSplitGuarded(recs, vn, env, stbl, nil, nil)
 	if (u == nil) {
 		return g
 	} else {
@@ -4921,66 +4964,66 @@ func xarErlParamVars(params any, acc XarStrlist) XarStrlist {
 	}
 }
 
-// Emit the guarded clauses of an Erlang trait-method dispatcher, the last impl staying unguarded so
-// the function is total.
-func xarErlDispatchClauses(nm string, mlow string, impls any, vars XarStrlist, vn string, env any, kw any, stbl any, acc XarStrlist) string {
-	if (impls == nil) {
+// Emit the guarded clauses of an Erlang trait-method dispatcher, resolving each impl record's guard
+// and helper function in that impl's own module scope.
+func xarErlDispatchClauses(nm string, tkey string, mlow string, recs any, vars XarStrlist, vn string, env any, kw any, stbl any, acc XarStrlist) string {
+	if (recs == nil) {
 		return bytesConcat(reverse(acc))
 	} else {
-		traw, ty := xarImplHdr(alHead(impls))
-		last := (alTail(impls) == nil)
-		g := func() any { if alTruthy(last) { return "" }; return xarErlTypeGuard(ty, vn, env, stbl) }()
-		call := alCat(xarErlFlatFnName(
-			alCat(xarImplBaseRaw(traw, ty), "-", mlow),
-			alGet(stbl, "__erl_disp_mod"),
-			kw,
-			stbl,
-		), "(", stringJoin(vars, ", "), ")")
+		rec := alHead(recs)
+		f := xarImplRecForm(rec)
+		imod := xarImplRecMod(rec)
+		ienv := xarErlEnvWithMod(env, imod, xarImplRecAl(rec), xarImplRecUq(rec))
+		_traw, ty := xarImplHdr(f)
+		last := (alTail(recs) == nil)
+		g := func() any { if alTruthy(last) { return "" }; return xarErlTypeGuard(ty, vn, ienv, stbl) }()
+		call := alCat(xarErlFlatFnName(alCat(xarImplBaseRawIn(tkey, imod, ty), "-", mlow), imod, kw, stbl), "(", stringJoin(vars, ", "), ")")
 		head := alCat(nm, "(", stringJoin(vars, ", "), ")", func() any { if (alLen(g) == 0) { return "" }; return alCat(" when ", g) }(), " ->\n    ", call, func() any { if alTruthy(last) { return ".\n\n" }; return ";\n" }())
-		return xarErlDispatchClauses(nm, mlow, alTail(impls), vars, vn, env, kw, stbl, alCons(head, acc))
+		return xarErlDispatchClauses(nm, tkey, mlow, alTail(recs), vars, vn, env, kw, stbl, alCons(head, acc))
 	}
 }
 
-// Render the Erlang dispatchers of a trait's multi-impl methods as one guarded multi-clause
-// function each, the idiomatic Erlang stand-in for a dispatch Alien already resolved.
-func xarErlTraitDispatchers(mlows any, tlow any, impls any, env any, stbl any, acc XarStrlist) string {
+// Render the Erlang dispatchers of a trait's multi-impl methods under the trait's declaring module.
+func xarErlTraitDispatchers(mlows any, tkey string, recs any, env any, stbl any, acc XarStrlist) string {
 	if (mlows == nil) {
 		return bytesConcat(reverse(acc))
 	} else {
 		mlow := alHead(mlows)
+		tmod := xarKeyMod(tkey)
 		kw := xarErlEnvKw(env)
 		defs := xarFilter(
-			impls,
-			func(i any) any {
-				return xarImplHasMemberP(i, mlow)
+			recs,
+			func(r any) any {
+				return xarImplHasMemberP(xarImplRecForm(r), mlow)
 			},
 		)
 		return xarErlTraitDispatchers(
 			alTail(mlows),
-			tlow,
-			impls,
+			tkey,
+			recs,
 			env,
 			stbl,
 			func() any {
-				if ((defs == nil) || (alTail(defs) == nil) || (!(alTruthy(xarTraitOwnsMethodP(tlow, mlow, stbl))))) {
+				if ((defs == nil) || (alTail(defs) == nil) || (!(alTruthy(xarTraitOwnsMethodP(tkey, mlow, stbl))))) {
 					return acc
 				} else {
 					d := alHead(xarFilter(
-						xarImplMembers(alHead(defs)),
+						xarImplMembers(xarImplRecForm(alHead(defs))),
 						func(m any) any {
 							return alEqual(stringDowncase(xarImplMemberName(m)), mlow)
 						},
 					))
 					params, _hr, _rt := xarDefSigParts(d)
 					vars := xarErlParamVars(params, nil)
-					didx := xarTraitDispatchIdx(mlow, xarTraitFormOf(tlow, stbl))
+					didx := xarTraitDispatchIdx(mlow, xarTraitFormOf(tkey, stbl))
 					vn := func() any { if ((didx < 0) || (didx >= xarProperListLen(vars))) { return "" }; return nth(didx, vars) }()
 					ordered := func() any { if alEqual(vn, "") { return []any{alHead(defs)} }; return xarErlOrderImpls(defs, vn, env, stbl) }()
 					return alCons(alCat("% ", xarSanitizeComment(
 						alCat("Alien resolves trait method ", mlow, " statically; this view dispatches on the implementing argument."),
 						nil,
 					), "\n", xarErlDispatchClauses(
-						xarErlFlatFnName(mlow, xarErlEnvCurmod(env), kw, stbl),
+						xarErlFlatFnName(mlow, tmod, kw, stbl),
+						tkey,
 						mlow,
 						ordered,
 						vars,
@@ -5011,34 +5054,38 @@ func xarErlRenderImplDefs(ds any, env any, stbl any, annotate any, acc XarStrlis
 	}
 }
 
-// Render a Wave-T9C impl in Erlang: the per-impl functions plus, at the trait's last impl, the
-// monomorphic forwarders a bare trait-method call resolves through.
+// Render a Wave-T9C impl in Erlang: the per-impl functions in their own module plus, at the trait's
+// last impl, the monomorphic forwarders under the trait's declaring module.
 func xarErlRenderImpl(f any, env any, stbl any, doc any, annotate any) any {
 	traw, ty := xarImplHdr(f)
-	tlow := stringDowncase(traw)
-	tname := alMapGetOr(stbl, alCat("__trait_pascal_", tlow), traw)
-	impls := xarTraitImpls(tlow, stbl)
-	isLast := xarImplIsLastP(f, impls)
+	cm := xarErlEnvCurmod(env)
+	kw := xarErlEnvKw(env)
+	tkey := xarResolveTraitKeyRaw(traw, cm, xarErlEnvAliases(env), xarErlEnvUnqual(env), stbl)
+	tmod := xarKeyMod(tkey)
+	tbase := alMapGetOr(stbl, alCat("__trait_pascal_", tkey), xarKeyBase(tkey))
+	tname := func() any { if ((!(tmod == nil)) && (!(alTruthy(xarErlIsSingleModP(tmod, stbl))))) { return alCat(xarErlModAtom(tmod, kw), "__", tbase) }; return tbase }()
+	recs := xarTraitImplRecs(tkey, stbl)
+	impls := xarTraitImpls(tkey, stbl)
+	isLast := xarImplIsLastRecP(f, cm, recs)
 	ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(f) }; return "" }()
-	defs := xarAppendFast(
-		xarImplRenamedMembers(f),
-		func() any { if alTruthy(isLast) { return xarTraitForwarderDefs(tlow, stbl) }; return nil }(),
-	)
+	mems := xarImplRenamedMembersIn(f, tkey, cm)
+	fwds := func() any { if alTruthy(isLast) { return xarTraitForwarderDefs(tkey, stbl) }; return nil }()
+	fwdEnv := xarErlEnvWithMod(env, tmod, xarErlEnvAliases(env), xarErlEnvUnqual(env))
 	disp := func() any {
 		if alTruthy(isLast) {
 			return xarErlTraitDispatchers(
-				xarTraitMethodLows(xarTraitFormOf(tlow, stbl), impls),
-				tlow,
-				impls,
+				xarTraitMethodLows(xarTraitFormOf(tkey, stbl), impls),
+				tkey,
+				recs,
 				env,
-				alPut(stbl, "__erl_disp_mod", xarErlEnvCurmod(env)),
+				stbl,
 				nil,
 			)
 		} else {
 			return ""
 		}
 	}()
-	return alCat(doc, ann, "% ", xarSanitizeComment(alCat("Alien impl (", tname, " ", xarTyExprLabel(ty), ")"), nil), "\n", xarErlRenderImplDefs(defs, env, stbl, annotate, nil), disp)
+	return alCat(doc, ann, "% ", xarSanitizeComment(alCat("Alien impl (", tname, " ", xarTyExprLabel(ty), ")"), nil), "\n", xarErlRenderImplDefs(mems, env, stbl, annotate, nil), xarErlRenderImplDefs(fwds, fwdEnv, stbl, annotate, nil), disp)
 }
 
 // Full Erlang rendering pipeline combining prescan, injective mangling, single-module naming,
@@ -5057,7 +5104,17 @@ func xarRenderErlProgramDocs(forms any, annotate any, cases any, docs any) (any,
 		modName := func() any { if (smod == nil) { return "alien_mod" }; return xarErlModAtom(smod, kw) }()
 		eff := xarFormatEffects(stats)
 		banner := alCat("% [Alien pure view (erlang) | ", alStr(df), " fns, ", alStr(st), " structs | ", alStr(ef), " effectful]\n", func() any { if (eff == nil) { return "" }; return alCat("% effects: ", eff, "\n") }())
-		funs, vars, exps := xarErlCollectFunsLoop(forms, nil, kw, stbl, map[any]any{}, map[any]any{}, nil, map[any]any{})
+		funs, vars, exps := xarErlCollectFunsLoop(
+		forms,
+		nil,
+		xarModCtxEmpty(nil),
+		kw,
+		stbl,
+		map[any]any{},
+		map[any]any{},
+		nil,
+		map[any]any{},
+	)
 		env0 := xarErlEnvMake(map[any]any{}, map[any]any{}, kw, nil, map[any]any{}, map[any]any{}, funs, vars)
 		taEntries, taSeen := xarErlCollectTypeAliasesLoop(
 		forms,

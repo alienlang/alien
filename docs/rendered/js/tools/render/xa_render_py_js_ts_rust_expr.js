@@ -2064,10 +2064,10 @@ function xarRenderBuiltinExpr(expr, env, stbl, lang) {
     }
   } else {
     const rawHd = al_str(hd);
-    const btv = (al_equal(lang, "rust") ? xarRustCallBoundTv(rawHd, args, stbl) : null);
+    const btv = (al_equal(lang, "rust") ? xarRustCallBoundTvIn(rawHd, args, env, stbl) : null);
     const fn = (
       (!(btv === null))
-        ? (btv + "::" + xarSanitizeIdent(rawHd, "rust", xarEnvKw(env)))
+        ? (btv + "::" + xarSanitizeIdent(xarKeyBase(rawHd), "rust", xarEnvKw(env)))
         : xarEnvLookupInOpt(rawHd, env, stbl, lang, null)
     );
     const vals0 = xarRenderExprList(args, env, stbl, lang, null);
@@ -2077,8 +2077,7 @@ function xarRenderBuiltinExpr(expr, env, stbl, lang) {
       stbl.has("__has_traits") &&
       (xarEnvRmap(env).get(rawHd) === null) &&
       al_truthy((() => {
-        const mlow = stringDowncase(rawHd);
-        const tl = xarMethodTrait(mlow, stbl);
+        const [tl, mlow] = xarMethodTraitIn(rawHd, env, stbl);
         return ((!(tl === null)) ? xarTraitOwnsMethodP(tl, mlow, stbl) : null);
       })())) ? xarRustCoerceTraitStrArgs(args, vals1, stbl, null) : vals1));
     return xarFmtDelim((fn + "("), ")", vals, xarLangUnit(lang), null, 100n);
