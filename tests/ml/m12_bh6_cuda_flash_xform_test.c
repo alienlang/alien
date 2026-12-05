@@ -4,6 +4,7 @@
  *   cc -std=c11 -O2 -Werror -Iext/ml tests/ml/m12_bh6_cuda_flash_xform_test.c \
  *      -o "$TMPDIR/bh6" -ldl -lm -pthread
  *   "$TMPDIR/bh6" "$TMPDIR/libcuda-bh6.so"
+ *   "$TMPDIR/bh6" --gpu  # run numerical witnesses on an SM80+ device
  */
 #define main bh6_daemon_main
 #include "alien_ml_rt.c"
@@ -284,6 +285,35 @@ static CUresult fail_memset(CUdeviceptr dst, unsigned int word, size_t count, CU
     return (CUresult)1;
 }
 
+/* An earlier successful node must not replay after a direct single-op error. */
+static void captured_initial_failure(RtState *st, const char *cmd) {
+    CHECK(rt_cgraph_begin(st, code, message, sizeof(message)));
+    CHECK(dispatch(st, cmd) == 1);
+    fail_on = launches + 1;
+    CHECK(dispatch(st, cmd) == -1 && strcmp(code, "ERR_CUDA") == 0);
+    CHECK(st->cu.is_capturing && !st->poisoned);
+    fail_on = 0;
+    int id = rt_cgraph_end(st, code, message, sizeof(message));
+    CHECK(id == -1 && !st->cu.is_capturing && !st->poisoned);
+    if (id > 0) CHECK(rt_cgraph_discard(st, rt_cgraph_lookup_slot(st, id)));
+}
+
+static void single_capture_cases(RtState *st, const uint64_t *h) {
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "XFORM_SOFTMAX_FWD %llu %llu 2 2 1 0 1 0 0", H(0), H(1));
+    captured_initial_failure(st, cmd);
+    CHECK(rt_cgraph_begin(st, code, message, sizeof(message)));
+    CHECK(dispatch(st, cmd) == 1);
+    snprintf(cmd, sizeof(cmd), "XFORM_ZERO %llu 4", H(1));
+    CUresult (*saved)(CUdeviceptr, unsigned int, size_t, CUstream) = st->cu.cuMemsetD32Async;
+    st->cu.cuMemsetD32Async = fail_memset;
+    CHECK(dispatch(st, cmd) == -1 && strcmp(code, "ERR_CUDA") == 0);
+    st->cu.cuMemsetD32Async = saved;
+    int id = rt_cgraph_end(st, code, message, sizeof(message));
+    CHECK(id == -1 && !st->cu.is_capturing && !st->poisoned);
+    if (id > 0) CHECK(rt_cgraph_discard(st, rt_cgraph_lookup_slot(st, id)));
+}
+
 /* Exercise the eager/captured failure transitions for memset and multi-kernel verbs. */
 static void partial_cases(RtState *st, const uint64_t *h) {
     char cmd[384];
@@ -326,6 +356,7 @@ static void partial_cases(RtState *st, const uint64_t *h) {
     partial_case(st, cmd, 2);
     partial_case(st, cmd, 3);
     initial_failure(st, cmd);
+    captured_initial_failure(st, cmd);
     CHECK(setenv("ALIEN_ML_MOCK_CUDA_FAIL_CAPTURE_NODE", "1", 1) == 0);
     CHECK(rt_cgraph_begin(st, code, message, sizeof(message)));
     CHECK(dispatch(st, cmd) == -1 && !st->poisoned);
@@ -336,6 +367,10 @@ static void partial_cases(RtState *st, const uint64_t *h) {
              (unsigned long long)d, (unsigned long long)d, (unsigned long long)norm, (unsigned long long)delta,
              (unsigned long long)a, (unsigned long long)dk, (unsigned long long)dv);
     reject(st, "ERR_INVALID_ARG", cmd);
+    snprintf(cmd, sizeof(cmd), "FLASH_ATTN_FWD %llu %llu %llu %llu %llu 0 1 1 1 1 1 32 1 0",
+             (unsigned long long)a, (unsigned long long)b, (unsigned long long)c,
+             (unsigned long long)d, (unsigned long long)delta);
+    captured_initial_failure(st, cmd);
     const uint64_t temps[] = {a, b, c, d, norm, delta, dq, dk, dv};
     for (unsigned i = 0; i < sizeof(temps) / sizeof(temps[0]); ++i)
         rt_free_slot_idx(st, rt_handle_slot(temps[i]));
@@ -367,17 +402,323 @@ static void gemm_restore_case(RtState *st, const uint64_t *h) {
     st->poisoned = false;
     st->cublas = saved;
 }
+
+/* Model two lanes of the online-softmax reduction with the actual PTX max
+ * opcode. A NaN with no finite score in its lane used to look like an empty
+ * lane, discarding even the NaN denominator in the empty-state merge. */
+static bool entry_has(const char *ptx, const char *name, const char *op, const char *operand) {
+    char signature[112];
+    int n = snprintf(signature, sizeof(signature), ".entry %s(", name);
+    if (n < 0 || (size_t)n >= sizeof(signature)) return false;
+    const char *begin = strstr(ptx, signature);
+    if (!begin) return false;
+    const char *end = strstr(begin + strlen(signature), ".entry ");
+    size_t n_op = strlen(op);
+    for (const char *hit = strstr(begin, op); hit && (!end || hit < end);
+         hit = strstr(hit + n_op, op)) {
+        if (!operand) return true;
+        const char *arg = strstr(hit + n_op, operand);
+        const char *line_end = strchr(hit, '\n');
+        if (arg && (!line_end || arg < line_end)) return true;
+    }
+    return false;
+}
+
+static void ptx_oracles(void) {
+    const char *xf[] = {"alien_xf_softmax_fwd", "alien_xf_xent_fwd_bwd"};
+    for (size_t i = 0; i < sizeof(xf) / sizeof(xf[0]); ++i) {
+        bool propagates = entry_has(RT_CUDA_XFORM_PTX, xf[i], "max.NaN.f32", NULL);
+        /* For logits [NaN, 1] and target 1, NaN must reach both merged statistics. */
+        float m0 = propagates ? NAN : -INFINITY;
+        float m1 = 1.0f;
+        float m = propagates ? NAN : fmaxf(m0, m1);
+        float s = (m0 == -INFINITY ? 0.0f : NAN * expf(m0 - m)) + expf(m1 - m);
+        CHECK(isnan(m + logf(s) - 1.0f));
+        CHECK(isnan(expf(1.0f - m) / s));
+    }
+    /* Weight zero has two meanings. The exceptional contraction skips a
+     * structural -0, but must not confuse it with a valid exp underflow. */
+    const char *kinds[] = {"fwd", "decode"};
+    const char *types[] = {"f32", "bf16"};
+    const int dims[] = {32, 64, 128};
+    for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); ++k) {
+        for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); ++t) {
+            for (size_t d = 0; d < sizeof(dims) / sizeof(dims[0]); ++d) {
+                char name[96];
+                snprintf(name, sizeof(name), "flash_%s_%s_d%d", kinds[k], types[t], dims[d]);
+                float p = entry_has(RT_CUDA_FLASH_PTX, name, "0f80000000", NULL) ? -0.0f : 0.0f;
+                CHECK(entry_has(RT_CUDA_FLASH_PTX, name, "max.NaN.f32", NULL));
+                CHECK((signbit(p) ? 2.0f : fmaf(p, NAN, 2.0f)) == 2.0f);
+                CHECK((signbit(p) ? 3.0f : fmaf(p, INFINITY, 3.0f)) == 3.0f);
+            }
+        }
+    }
+    const char *grad[] = {"dq", "dkv"};
+    for (size_t g = 0; g < sizeof(grad) / sizeof(grad[0]); ++g) {
+        for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); ++t) {
+            for (size_t d = 0; d < sizeof(dims) / sizeof(dims[0]); ++d) {
+                char name[96];
+                snprintf(name, sizeof(name), "s3_flash_%s_%s_%d", grad[g], types[t], dims[d]);
+                CHECK(entry_has(RT_CUDA_FLASH_PTX, name, "0f80000000", NULL));
+                CHECK(entry_has(RT_CUDA_FLASH_PTX, name, "add.rn.f32", NULL));
+                CHECK(!entry_has(RT_CUDA_FLASH_PTX, name, "fma.rn.f32", ", 0f00000000;"));
+            }
+        }
+    }
+    CHECK(isnan(fmaf(0.0f, NAN, 0.0f)));
+    /* Fusing the two operations would round a negative underflow to the
+     * excluded -0 sentinel. An independently rounded add must yield +0. */
+    volatile float rounded = -0x1p-149f * 0.125f;
+    CHECK(signbit(rounded) && !signbit(rounded + 0.0f));
+}
+
+/* BF16 witnesses use values whose high half is exactly representable. */
+static void put_floats(RtState *st, uint64_t h, const float *x, size_t n) {
+    RtSlot *s = rt_lookup_handle(st, h);
+    uint16_t bf[256];
+    if (s->dtype == DT_BF16) {
+        if (n > sizeof(bf) / sizeof(bf[0])) { CHECK(false); return; }
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t bits;
+            memcpy(&bits, &x[i], sizeof(bits));
+            bf[i] = (uint16_t)(bits >> 16);
+        }
+    }
+    CHECK(st->cu.cuMemcpyHtoD_v2(s->dev_ptr, s->dtype == DT_BF16 ? (void *)bf : (const void *)x,
+                                  n * rt_dtype_size(s->dtype)) == CUDA_SUCCESS);
+}
+
+static void read_floats(RtState *st, uint64_t h, float *x, size_t n) {
+    RtSlot *s = rt_lookup_handle(st, h);
+    uint16_t bf[256] = {0};
+    if (s->dtype == DT_BF16 && n > sizeof(bf) / sizeof(bf[0])) { CHECK(false); return; }
+    CHECK(st->cu.cuStreamSynchronize(st->cu.stream) == CUDA_SUCCESS);
+    CHECK(st->cu.cuMemcpyDtoH_v2(s->dtype == DT_BF16 ? (void *)bf : (void *)x, s->dev_ptr,
+                                  n * rt_dtype_size(s->dtype)) == CUDA_SUCCESS);
+    if (s->dtype == DT_BF16) {
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t bits = (uint32_t)bf[i] << 16;
+            memcpy(&x[i], &bits, sizeof(bits));
+        }
+    }
+}
+
+static void live_xform(RtState *st) {
+    enum { width = 257 };
+    uint64_t h[] = {allocate(st, DT_F32, width), allocate(st, DT_F32, width),
+                    allocate(st, DT_F32, 1), allocate(st, DT_I32, 1)};
+    float logits[width], out[width], loss = 0.0f;
+    int32_t target = 1;
+    CHECK(st->cu.cuMemcpyHtoD_v2(rt_lookup_handle(st, h[3])->dev_ptr, &target, sizeof(target)) == CUDA_SUCCESS);
+    for (int i = 0; i < width; ++i) logits[i] = -INFINITY;
+    logits[0] = NAN;
+    logits[1] = 1.0f;
+    put_floats(st, h[0], logits, width);
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "XFORM_SOFTMAX_FWD %llu %llu 1 %d 1 0 1 0 0", H(0), H(1), width);
+    CHECK(dispatch(st, cmd) == 1);
+    read_floats(st, h[1], out, width);
+    CHECK(isnan(out[0]) && isnan(out[1]));
+    snprintf(cmd, sizeof(cmd), "XFORM_XENT_FWD_BWD %llu %llu %llu %llu 1 %d -100 1", H(0), H(3), H(2), H(1), width);
+    CHECK(dispatch(st, cmd) == 1);
+    read_floats(st, h[2], &loss, 1);
+    read_floats(st, h[1], out, width);
+    CHECK(isnan(loss) && isnan(out[0]) && isnan(out[1]) && isnan(out[width - 1]));
+    for (size_t i = 0; i < sizeof(h) / sizeof(h[0]); ++i) rt_free_slot_idx(st, rt_handle_slot(h[i]));
+}
+
+/* An excluded XForm attention row must contribute nothing, even with nonfinite V/dO. */
+static void live_xform_attention(RtState *st) {
+    uint64_t h[11];
+    for (int i = 0; i < 10; ++i) h[i] = allocate(st, DT_F32,
+                                                (i == 5 || i == 6) ? 1 : (i == 1 || i == 2) ? 64 : 32);
+    h[10] = allocate(st, DT_I32, 1);
+    float q[32], k[32], other[32], out[32], lse = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        q[i] = 0x1p70f;
+        k[i] = -0x1p70f;
+        other[i] = INFINITY;
+    }
+    put_floats(st, h[0], q, 32);
+    put_floats(st, h[1], k, 32);
+    put_floats(st, h[2], other, 32);
+    put_floats(st, h[4], other, 32);
+    char cmd[384];
+    snprintf(cmd, sizeof(cmd), "XFORM_POS_SET %llu 0", H(10));
+    CHECK(dispatch(st, cmd) == 1);
+    snprintf(cmd, sizeof(cmd), "XFORM_DECODE_ATTN %llu %llu %llu %llu %llu 1 1 1 1 32 1 1",
+             H(0), H(1), H(2), H(3), H(10));
+    CHECK(dispatch(st, cmd) == 1);
+    read_floats(st, h[3], out, 32);
+    for (int i = 0; i < 32; ++i) CHECK(out[i] == 0.0f);
+    snprintf(cmd, sizeof(cmd), "XFORM_ATTN_FWD %llu %llu %llu %llu %llu 1 1 1 32 1 0",
+             H(0), H(1), H(2), H(3), H(5));
+    CHECK(dispatch(st, cmd) == 1);
+    read_floats(st, h[3], out, 32);
+    read_floats(st, h[5], &lse, 1);
+    CHECK(lse == -INFINITY);
+    for (int i = 0; i < 32; ++i) CHECK(out[i] == 0.0f);
+    snprintf(cmd, sizeof(cmd), "XFORM_ATTN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 1 1 32 1 0",
+             H(0), H(1), H(2), H(3), H(4), H(5), H(6), H(7), H(8), H(9));
+    CHECK(dispatch(st, cmd) == 1);
+    for (int i = 7; i < 10; ++i) {
+        read_floats(st, h[i], out, 32);
+        for (int j = 0; j < 32; ++j) CHECK(out[j] == 0.0f);
+    }
+    float keys[64] = {0}, vals[64];
+    for (int i = 0; i < 32; ++i) {
+        keys[i] = k[i];
+        vals[i] = INFINITY;
+        vals[i + 32] = 2.0f;
+    }
+    put_floats(st, h[1], keys, 64);
+    put_floats(st, h[2], vals, 64);
+    snprintf(cmd, sizeof(cmd), "XFORM_POS_SET %llu 1", H(10));
+    CHECK(dispatch(st, cmd) == 1);
+    snprintf(cmd, sizeof(cmd), "XFORM_DECODE_ATTN %llu %llu %llu %llu %llu 1 1 1 1 32 2 1",
+             H(0), H(1), H(2), H(3), H(10));
+    CHECK(dispatch(st, cmd) == 1);
+    read_floats(st, h[3], out, 32);
+    for (int i = 0; i < 32; ++i) CHECK(out[i] == 2.0f);
+    /* A finite score of -1024 underflows, but must not masquerade as exclusion. */
+    memset(keys, 0, sizeof(keys));
+    keys[0] = -0x1p-60f;
+    put_floats(st, h[1], keys, 64);
+    CHECK(dispatch(st, cmd) == 1);
+    read_floats(st, h[3], out, 32);
+    for (int i = 0; i < 32; ++i) CHECK(isnan(out[i]));
+    for (int i = 0; i < 11; ++i) rt_free_slot_idx(st, rt_handle_slot(h[i]));
+}
+
+static void live_flash(RtState *st, RtDtype dtype, int d) {
+    uint64_t h[RT_FLASH_NSLOTS];
+    for (int i = 0; i < RT_FLASH_NSLOTS; ++i) {
+        bool tape = i == RT_FLASH_LSE || i == RT_FLASH_DELTA || i == RT_FLASH_NORM;
+        int n = i == RT_FLASH_NORM ? 4 : (tape ? 2 : 2 * d);
+        h[i] = allocate(st, tape || i >= RT_FLASH_DQ ? DT_F32 : dtype, n);
+    }
+    float q[256], k[256], v[256], dout[256], out[256], norm[4], lse[2];
+    char fwd[384], bwd[384], decode[384];
+    snprintf(fwd, sizeof(fwd), "FLASH_ATTN_FWD %llu %llu %llu %llu %llu %llu 1 1 1 2 2 %d 1 1",
+             H(RT_FLASH_Q), H(RT_FLASH_K), H(RT_FLASH_V), H(RT_FLASH_O), H(RT_FLASH_LSE), H(RT_FLASH_NORM), d);
+    snprintf(bwd, sizeof(bwd), "FLASH_ATTN_BWD %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 1 1 1 2 2 %d 1 1",
+             H(RT_FLASH_Q), H(RT_FLASH_K), H(RT_FLASH_V), H(RT_FLASH_O), H(RT_FLASH_DO), H(RT_FLASH_NORM),
+             H(RT_FLASH_DELTA), H(RT_FLASH_DQ), H(RT_FLASH_DK), H(RT_FLASH_DV), d);
+
+    for (int i = 0; i < 2 * d; ++i) {
+        q[i] = 1.0f;
+        k[i] = i < d ? 0.0f : (i == d ? NAN : INFINITY);
+        v[i] = i < d ? 2.0f : (i == d ? INFINITY : NAN);
+        dout[i] = 1.0f;
+    }
+    put_floats(st, h[RT_FLASH_Q], q, 2 * d);
+    put_floats(st, h[RT_FLASH_K], k, 2 * d);
+    put_floats(st, h[RT_FLASH_V], v, 2 * d);
+    put_floats(st, h[RT_FLASH_DO], dout, 2 * d);
+    CHECK(dispatch(st, fwd) == 1);
+    read_floats(st, h[RT_FLASH_O], out, 2 * d);
+    read_floats(st, h[RT_FLASH_LSE], lse, 2);
+    CHECK(lse[0] == 0.0f && isnan(lse[1]));
+    for (int i = 0; i < d; ++i) CHECK(out[i] == 2.0f && isnan(out[d + i]));
+    CHECK(dispatch(st, bwd) == 1);
+    read_floats(st, h[RT_FLASH_DQ], out, 2 * d);
+    for (int i = 0; i < d; ++i) CHECK(out[i] == 0.0f);
+
+    /* Unmasked V remains observable, even at an underflowed probability. */
+    for (int i = d; i < 2 * d; ++i) k[i] = -100.0f;
+    put_floats(st, h[RT_FLASH_K], k, 2 * d);
+    CHECK(dispatch(st, fwd) == 1);
+    read_floats(st, h[RT_FLASH_O], out, 2 * d);
+    for (int i = 0; i < d; ++i) CHECK(out[i] == 2.0f && isnan(out[d + i]));
+
+    /* In the transposed gradient, key 1 must exclude nonfinite Q/dO of row 0. */
+    for (int i = 0; i < 2 * d; ++i) {
+        q[i] = i < d ? NAN : 1.0f;
+        k[i] = 0.0f;
+        v[i] = i < d ? 2.0f : 4.0f;
+        dout[i] = i < d ? INFINITY : 1.0f;
+    }
+    put_floats(st, h[RT_FLASH_Q], q, 2 * d);
+    put_floats(st, h[RT_FLASH_K], k, 2 * d);
+    put_floats(st, h[RT_FLASH_V], v, 2 * d);
+    put_floats(st, h[RT_FLASH_DO], dout, 2 * d);
+    CHECK(dispatch(st, fwd) == 1);
+    CHECK(dispatch(st, bwd) == 1);
+    read_floats(st, h[RT_FLASH_DK], out, 2 * d);
+    for (int i = d; i < 2 * d; ++i) CHECK(fabsf(out[i] - d * 0.5f) < 0.01f);
+    read_floats(st, h[RT_FLASH_DV], out, 2 * d);
+    for (int i = d; i < 2 * d; ++i) CHECK(fabsf(out[i] - 0.5f) < 0.001f);
+
+    /* Finite, exactly representable Q/K overflow to -Inf scores in both
+     * Tensor Core and decode reductions. The empty row ignores nonfinite V. */
+    for (int i = 0; i < 2 * d; ++i) {
+        q[i] = 0x1p70f; k[i] = -0x1p70f;
+        v[i] = i < d ? INFINITY : NAN;
+    }
+    put_floats(st, h[RT_FLASH_Q], q, 2 * d);
+    put_floats(st, h[RT_FLASH_K], k, 2 * d);
+    put_floats(st, h[RT_FLASH_V], v, 2 * d);
+    CHECK(dispatch(st, fwd) == 1);
+    read_floats(st, h[RT_FLASH_O], out, 2 * d);
+    read_floats(st, h[RT_FLASH_LSE], lse, 2);
+    read_floats(st, h[RT_FLASH_NORM], norm, 4);
+    CHECK(lse[0] == -INFINITY && lse[1] == -INFINITY);
+    CHECK(norm[0] == -INFINITY && norm[1] == 0.0f && norm[2] == -INFINITY && norm[3] == 0.0f);
+    for (int i = 0; i < 2 * d; ++i) CHECK(out[i] == 0.0f);
+    CHECK(dispatch(st, bwd) == 1);
+    for (int idx = RT_FLASH_DQ; idx <= RT_FLASH_DV; ++idx) {
+        read_floats(st, h[idx], out, 2 * d);
+        for (int i = 0; i < 2 * d; ++i) CHECK(out[i] == 0.0f);
+    }
+
+    /* Decode requires exact-sized slots and omits the training tape. */
+    uint64_t q1 = allocate(st, dtype, d), o1 = allocate(st, dtype, d), lse1 = allocate(st, DT_F32, 1);
+    put_floats(st, q1, q, d);
+    snprintf(decode, sizeof(decode), "FLASH_ATTN_FWD %llu %llu %llu %llu %llu 0 1 1 1 1 2 %d 1 1",
+             (unsigned long long)q1, H(RT_FLASH_K), H(RT_FLASH_V), (unsigned long long)o1, (unsigned long long)lse1, d);
+    CHECK(dispatch(st, decode) == 1);
+    read_floats(st, o1, out, d);
+    read_floats(st, lse1, lse, 1);
+    CHECK(lse[0] == -INFINITY);
+    for (int i = 0; i < d; ++i) CHECK(out[i] == 0.0f);
+    rt_free_slot_idx(st, rt_handle_slot(q1));
+    rt_free_slot_idx(st, rt_handle_slot(o1));
+    rt_free_slot_idx(st, rt_handle_slot(lse1));
+    for (int i = 0; i < RT_FLASH_NSLOTS; ++i) rt_free_slot_idx(st, rt_handle_slot(h[i]));
+}
+
+/* Exercise an interior finite tile followed by a causal tile with infinities.
+ * Previously masked V became NaN even in rows before its causal position. */
+static void live_flash_interior(RtState *st) {
+    enum { seq = 64, d = 32, elems = seq * d };
+    uint64_t h[] = {allocate(st, DT_F32, elems), allocate(st, DT_F32, elems),
+                    allocate(st, DT_F32, elems), allocate(st, DT_F32, seq)};
+    float values[elems] = {0};
+    put_floats(st, h[0], values, elems); /* Q and K share the same zero-score matrix. */
+    for (int i = 0; i < elems; ++i) values[i] = 2.0f;
+    values[d * 40] = INFINITY;
+    values[d * 40 + 1] = -INFINITY;
+    values[d * 40 + 2] = NAN;
+    put_floats(st, h[1], values, elems);
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "FLASH_ATTN_FWD %llu %llu %llu %llu %llu 0 1 1 1 %d %d %d 1 1",
+             H(0), H(0), H(1), H(2), H(3), seq, seq, d);
+    CHECK(dispatch(st, cmd) == 1);
+    read_floats(st, h[2], values, elems);
+    for (int i = 0; i < elems; i += d) {
+        int ordinary = 0;
+        if (i / d >= 40) {
+            CHECK(values[i] == INFINITY && values[i + 1] == -INFINITY && isnan(values[i + 2]));
+            ordinary = 3;
+        }
+        for (int j = ordinary; j < d; ++j) CHECK(fabsf(values[i + j] - 2.0f) < 1e-6f);
+    }
+    for (size_t i = 0; i < sizeof(h) / sizeof(h[0]); ++i) rt_free_slot_idx(st, rt_handle_slot(h[i]));
+}
 #undef H
 
-int main(int argc, char **argv) {
-    if (argc != 2 || setenv("ALIEN_ML_ALLOW_MOCK", "1", 1) != 0 ||
-        setenv("ALIEN_ML_CUDA_LIB", argv[1], 1) != 0) return 2;
-    RtState *st = calloc(1, sizeof(*st));
-    if (!st || !rt_cuda_init(st, true, 0, message, sizeof(message))) {
-        fprintf(stderr, "mock CUDA init: %s\n", message);
-        free(st);
-        return 2;
-    }
+static void mock_cases(RtState *st) {
+    ptx_oracles();
     launch_saved = st->cu.cuLaunchKernel;
     st->cu.cuLaunchKernel = launch_probe;
     uint64_t h[] = {allocate(st, DT_F32, 16), allocate(st, DT_F32, 16), allocate(st, DT_F32, 16),
@@ -386,11 +727,37 @@ int main(int argc, char **argv) {
     xform_more_aliases(st, h);
     flash_cases(st);
     partial_cases(st, h);
+    single_capture_cases(st, h);
     gemm_restore_case(st, h);
     for (unsigned i = 0; i < sizeof(h) / sizeof(h[0]); ++i) rt_free_slot_idx(st, rt_handle_slot(h[i]));
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    bool live = strcmp(argv[1], "--gpu") == 0;
+    if (!live && (setenv("ALIEN_ML_ALLOW_MOCK", "1", 1) != 0 ||
+                  setenv("ALIEN_ML_CUDA_LIB", argv[1], 1) != 0)) return 2;
+    RtState *st = calloc(1, sizeof(*st));
+    if (!st || !rt_cuda_init(st, true, 0, message, sizeof(message))) {
+        fprintf(stderr, "CUDA init: %s\n", message);
+        free(st);
+        return 2;
+    }
+    if (live) {
+        CHECK(!st->cu.is_mock);
+        live_xform(st);
+        live_xform_attention(st);
+        live_flash_interior(st);
+        for (int d = 32; d <= 128; d *= 2) {
+            live_flash(st, DT_F32, d);
+            live_flash(st, DT_BF16, d);
+        }
+    } else {
+        mock_cases(st);
+    }
     CHECK(st->active_handles == 0 && st->active_bytes == 0);
     rt_cuda_shutdown(st);
     free(st);
-    if (!failures) puts("PASS: FlashAttention/XForm mock validation and rollback; active_handles=0");
+    if (!failures) printf("PASS: FlashAttention/XForm %s; active_handles=0\n", live ? "live numerics" : "mock and PTX oracles");
     return failures != 0;
 }
