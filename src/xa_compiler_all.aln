@@ -132834,75 +132834,81 @@ WE U2 ^ !WE0 xA8w
        (or (equal (nth 2 mid) r) (equal (nth 3 mid) r) (equal (nth 4 mid) r)))
       (else (or (equal (nth 2 mid) r) (equal (nth 3 mid) r))))))
 
-;; Zero-alloc prescan testing whether `xs` contains any adjacent or 1-insn-apart pairable load/store.
-(def- xa-be-a64-peep-has-pair-p (xs)
-  (cond
-    ((or (null xs) (null (cdr xs))) nil)
-    (t
-     (let* ((i0 (car xs))
-            (r1 (cdr xs))
-            (m0 (xa-be-a64-peep-mem-info i0)))
-       (if (null m0)
-         (xa-be-a64-peep-has-pair-p r1)
-         (let ((i1 (car r1)))
-           (cond
-             ((not (null (xa-be-a64-peep-try-pair-ldst i0 i1))) t)
-             ((and (pairp (cdr r1))
-                   (xa-be-a64-peep-pure-reg-mid-p i1)
-                   (not (null (xa-be-a64-peep-try-pair-ldst i0 (cadr r1)))))
-              t)
-             (t (xa-be-a64-peep-has-pair-p r1)))))))))
+;; A pure register instruction can cross a load/store only if it preserves the base and transferred value.
+(def- xa-be-a64-peep-mem-cross-p (mem mid)
+  (let ((d (cadr mid))
+        (r (nth 2 mem)))
+    (and (not (equal d (nth 3 mem)))
+         (or (not (eq (car mem) 'x))
+             (and (not (equal d r))
+                  (or (not (nth 1 mem)) (not (xa-be-a64-peep-mid-reads-p mid r))))))))
 
-;; Linear post-peephole pass pairing adjacent or 1-insn-apart same-base loads/stores into `ldp`/`stp` (`X`, `D`, `Q`).
+;; Pair across one pure instruction, sinking the first op if possible. Return (suffix . replacement).
+(def- xa-be-a64-peep-pair-over-one (i0 m0 r1)
+  (let* ((mid (car r1))
+         (i2 (cadr r1))
+         (p (xa-be-a64-peep-try-pair-ldst i0 i2)))
+    (cond
+      ((null p) nil)
+      ((xa-be-a64-peep-mem-cross-p m0 mid) (cons (cddr r1) (list mid p)))
+      ((xa-be-a64-peep-mem-cross-p (xa-be-a64-peep-mem-info i2) mid) (cons (cddr r1) (list p mid)))
+      (t nil))))
+
+;; Pair across two pure instructions without swapping the two middle instructions.
+(def- xa-be-a64-peep-pair-over-two (i0 m0 mid0 r2)
+  (let* ((mid1 (car r2))
+         (i3 (cadr r2))
+         (p (xa-be-a64-peep-try-pair-ldst i0 i3)))
+    (if (null p)
+      nil
+      (let* ((sink0 (xa-be-a64-peep-mem-cross-p m0 mid0))
+             (m3 (xa-be-a64-peep-mem-info i3)))
+        (cond
+          ((and sink0 (xa-be-a64-peep-mem-cross-p m0 mid1))
+           (cons (cddr r2) (list mid0 mid1 p)))
+          ((and sink0 (xa-be-a64-peep-mem-cross-p m3 mid1))
+           (cons (cddr r2) (list mid0 p mid1)))
+          ((and (xa-be-a64-peep-mem-cross-p m3 mid0) (xa-be-a64-peep-mem-cross-p m3 mid1))
+           (cons (cddr r2) (list p mid0 mid1)))
+          (t nil))))))
+
+;; Prefer the nearest pair; never cross a label, branch, flag op, or other memory access.
+(def- xa-be-a64-peep-pair-at (xs)
+  (let* ((i0 (car xs))
+         (m0 (xa-be-a64-peep-mem-info i0))
+         (r1 (cdr xs)))
+    (if (or (null m0) (null r1))
+      nil
+      (let* ((i1 (car r1))
+             (r2 (cdr r1))
+             (p (xa-be-a64-peep-try-pair-ldst i0 i1)))
+        (cond
+          (p (cons r2 (list p)))
+          ((and (pairp r2) (xa-be-a64-peep-pure-reg-mid-p i1))
+           (or (xa-be-a64-peep-pair-over-one i0 m0 r1)
+               (and (pairp (cdr r2)) (xa-be-a64-peep-pure-reg-mid-p (car r2))
+                    (xa-be-a64-peep-pair-over-two i0 m0 i1 r2))))
+          (t nil))))))
+
+;; Scan for the first pair so pair-free functions can retain their original list.
+(def- xa-be-a64-peep-has-pair-p (xs)
+  (and (pairp xs) (pairp (cdr xs))
+       (or (xa-be-a64-peep-pair-at xs) (xa-be-a64-peep-has-pair-p (cdr xs)))))
+
+;; Linear post-peephole X/D/Q pairing across up to two pure register ops.
 (def xa-be-a64-peep-pair-ldst (xs acc)
   (if (and (null acc) (not (xa-be-a64-peep-has-pair-p xs)))
     xs
     (xa-be-a64-peep-pair-ldst-loop xs acc)))
 
-;; Rewriting loop for `xa-be-a64-peep-pair-ldst` invoked only when at least one pairable load/store exists.
+;; Emit each replacement in order and advance past its consumed instructions.
 (def- xa-be-a64-peep-pair-ldst-loop (xs acc)
-  (cond
-    ((null xs) (reverse acc))
-    ((null (cdr xs)) (reverse (cons (car xs) acc)))
-    (t
-     (let* ((i0 (car xs))
-            (r1 (cdr xs))
-            (m0 (xa-be-a64-peep-mem-info i0)))
-       (if (null m0)
-         (xa-be-a64-peep-pair-ldst-loop r1 (cons i0 acc))
-         (let* ((i1 (car r1))
-                (p (xa-be-a64-peep-try-pair-ldst i0 i1)))
-           (cond
-             ((not (null p)) (xa-be-a64-peep-pair-ldst-loop (cdr r1) (cons p acc)))
-             ((and (pairp (cdr r1)) (xa-be-a64-peep-pure-reg-mid-p i1))
-              (let* ((i2 (car (cdr r1)))
-                     (p2 (xa-be-a64-peep-try-pair-ldst i0 i2)))
-                (if (null p2)
-                  (xa-be-a64-peep-pair-ldst-loop r1 (cons i0 acc))
-                  (let* ((m2 (xa-be-a64-peep-mem-info i2))
-                         (k0 (nth 0 m0))
-                         (ld0 (nth 1 m0))
-                         (rt0 (nth 2 m0))
-                         (rn0 (nth 3 m0))
-                         (rt2 (nth 2 m2))
-                         (md (cadr i1)))
-                    (cond
-                      ((equal md rn0)
-                       (xa-be-a64-peep-pair-ldst-loop r1 (cons i0 acc)))
-                      ;; Sink i0 past i1: emit `i1; p2`
-                      ((if ld0
-                         (or (not (eq k0 'x))
-                             (and (not (equal md rt0)) (not (xa-be-a64-peep-mid-reads-p i1 rt0))))
-                         (or (not (eq k0 'x)) (not (equal md rt0))))
-                       (xa-be-a64-peep-pair-ldst-loop (cdr (cdr r1)) (cons p2 (cons i1 acc))))
-                      ;; Hoist i2 before i1: emit `p2; i1`
-                      ((if ld0
-                         (or (not (eq k0 'x))
-                             (and (not (equal md rt2)) (not (xa-be-a64-peep-mid-reads-p i1 rt2))))
-                         (or (not (eq k0 'x)) (not (equal md rt2))))
-                       (xa-be-a64-peep-pair-ldst-loop (cdr (cdr r1)) (cons i1 (cons p2 acc))))
-                      (t (xa-be-a64-peep-pair-ldst-loop r1 (cons i0 acc))))))))
-             (t (xa-be-a64-peep-pair-ldst-loop r1 (cons i0 acc))))))))))
+  (if (null xs)
+    (reverse acc)
+    (let ((paired (xa-be-a64-peep-pair-at xs)))
+      (if (null paired)
+        (xa-be-a64-peep-pair-ldst-loop (cdr xs) (cons (car xs) acc))
+        (xa-be-a64-peep-pair-ldst-loop (car paired) (xa-rev-prepend (cdr paired) acc))))))
 
 ;; Return true when opcode `op` defines a single GPR in operand slot 1.
 (def xa-be-a64-peep-single-gpr-def-p (op)
@@ -137234,11 +137240,15 @@ WE U2 ^ !WE0 xA8w
 (def xa-be-a64-par-merge-packed-opts (code-chunks data-forms bss-size jit-note-p)
   (xa-be-a64-par-merge-packed-bss code-chunks data-forms bss-size jit-note-p 0 nil))
 
-;; Move only allowlisted standalone zero buffers out of file-backed runtime data, reusing the object policy.
-(def xa-be-a64-link-acr-packed (code-chunks rt-data acr-and-user-data)
+;; Link initialized runtime and user data, moving only allowlisted zero buffers into the RW segment's NOBITS tail.
+(def- xa-be-a64-link-runtime-packed (code-chunks rt-data user-data jit-note-p)
   (let ((split (xa-rt-bss-split rt-data 'lbl 'zeros)))
-    (xa-be-a64-par-merge-packed-bss code-chunks (xa-append-fast (car split) acr-and-user-data)
-      0 nil (cadr split) (cddr split))))
+    (xa-be-a64-par-merge-packed-bss code-chunks (xa-append-fast (car split) user-data)
+      0 jit-note-p (cadr split) (cddr split))))
+
+;; Apply the same runtime-buffer layout to ACR, leaving its extra data untouched.
+(def xa-be-a64-link-acr-packed (code-chunks rt-data acr-and-user-data)
+  (xa-be-a64-link-runtime-packed code-chunks rt-data acr-and-user-data nil))
 
 ;; Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a plain 2-PHDR static ELF64 image.
 (def xa-be-a64-par-merge-packed (code-chunks data-forms bss-size)
@@ -150927,17 +150937,12 @@ WE U2 ^ !WE0 xA8w
     (list 'lbl "a64_cstr_eq")
     (list 'movz 2 0 0)
     (list 'lbl ".La_ceq_lp")
-    (list 'add-r 16 0 2)
-    (list 'ldr-b 3 16 0)
-    (list 'add-r 16 1 2)
-    (list 'ldr-b 4 16 0)
+    (list 'ldr-rb 3 0 2 0)
+    (list 'ldr-rb 4 1 2 0)
     (list 'cmp-r 3 4)
     (list 'bcond "ne" ".La_ceq_no")
-    (list 'cmp-i 3 0)
-    (list 'bcond "eq" ".La_ceq_yes")
     (list 'add-i 2 2 1)
-    (list 'b ".La_ceq_lp")
-    (list 'lbl ".La_ceq_yes")
+    (list 'cbnz 3 ".La_ceq_lp")
     (list 'movz 0 1 0)
     (list 'ret)
     (list 'lbl ".La_ceq_no")
@@ -150945,15 +150950,11 @@ WE U2 ^ !WE0 xA8w
     (list 'ret)
     ;; Helper: a64_write_cstr_raw(x0=fd, x1=cstr)
     (list 'lbl "a64_write_cstr_raw")
-    (list 'movz 2 0 0)
+    (list 'movn 2 0 0)
     (list 'lbl ".La_wcr_lp")
-    (list 'add-r 16 1 2)
-    (list 'ldr-b 3 16 0)
-    (list 'cmp-i 3 0)
-    (list 'bcond "eq" ".La_wcr_go")
     (list 'add-i 2 2 1)
-    (list 'b ".La_wcr_lp")
-    (list 'lbl ".La_wcr_go")
+    (list 'ldr-rb 3 1 2 0)
+    (list 'cbnz 3 ".La_wcr_lp")
     (list 'movz 8 64 0)
     (list 'svc 0)
     (list 'ret)
@@ -150974,8 +150975,7 @@ WE U2 ^ !WE0 xA8w
     (list 'str-b 7 3 0)
     (list 'add-i 5 5 1)
     (list 'mov-rr 1 6)
-    (list 'cmp-i 1 0)
-    (list 'bcond "ne" ".La_wu_lp")
+    (list 'cbnz 1 ".La_wu_lp")
     (list 'lbl ".La_wu_pad")
     (list 'cmp-r 5 2)
     (list 'bcond "ge" ".La_wu_wr")
@@ -153710,9 +153710,9 @@ WE U2 ^ !WE0 xA8w
                      nil))
          (code-chunks (cons pfx-chunk (xa-append-fast rt-chunks (xa-append-fast u-chunks (cons init-chunk top-chunks)))))
          (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
-         (data-forms (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs-f jit-syms) udata))
+         (rt-data (xa-be-a64-rt-data-for-opts bclo-refs-f jit-syms))
          (jit-note-p (and uses-jit-p (xa-str-in-list-p "xa-jit-compile" (xa-export-names-for modf)))))
-    (xa-be-a64-par-merge-packed-opts code-chunks data-forms 0 jit-note-p)))
+    (xa-be-a64-link-runtime-packed code-chunks rt-data udata jit-note-p)))
 
 ;; Link compiled user chunks into an AArch64 ELF64 binary with no separate post-init top chunks.
 (def xa-be-a64-finish-elf-from-user (u-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map0)
@@ -157553,10 +157553,57 @@ WE U2 ^ !WE0 xA8w
          (fx= (len s) (fx+ data-off 8))
          (fx= (xa-be-a64-test-read-u32 s data-off) (fx+ data-va 16)))))
 
+;; Exercise a split pair, both GPR dependencies, and the signed scaled offset limits.
+(def- xa-be-a64-r16-pair-selftest ()
+  (let ((split '((ldur-x 1 29 -16) (add-i 5 2 1) (add-i 6 1 2) (ldur-x 2 29 -8)))
+        (blocked '((ldur-x 1 29 -16) (add-i 5 1 1) (add-i 6 2 2) (ldur-x 2 29 -8)))
+        (out-of-range '((ldr-x 1 0 512) (movz 4 1 0) (movz 5 1 0) (ldr-x 2 0 520)))
+        (base-changed '((str-x 1 3 0) (add-i 3 3 8) (movz 4 1 0) (str-x 2 3 8))))
+    (and (equal (xa-be-a64-peep-pair-ldst split nil)
+                '((add-i 5 2 1) (ldp-off 1 2 29 -2) (add-i 6 1 2)))
+         (equal (xa-be-a64-peep-pair-ldst blocked nil) blocked)
+         (equal (xa-be-a64-peep-pair-ldst base-changed nil) base-changed)
+         (equal (xa-be-a64-peep-pair-ldst out-of-range nil) out-of-range)
+         (equal (xa-be-a64-peep-pair-ldst '((ldr-x 1 0 512) (movz 4 1 0) (movz 5 1 0) (ldr-x 2 0 504)) nil)
+                '((movz 4 1 0) (movz 5 1 0) (ldp-off 2 1 0 63))))))
+
+;; Place one branch at an exact signed displacement and check both streaming and non-streaming layout.
+(def- xa-be-a64-r16-branch-limit (op far-op limit delta)
+  (let* ((bit-p (eq op 'tbz))
+         (br (if bit-p (list op 0 63 2) (list op 0 2)))
+         (forms (if (fx< delta 0)
+                  (list (list 'lbl 2) (list 'ret) (list 'zeros (fx- (fx- 0 delta) 4)) br (list 'ret))
+                  (list br (list 'zeros (fx- delta 4)) (list 'lbl 2) (list 'ret))))
+         (layout (xa-be-a64-fn-layout-fixpoint forms 0 4194304 (map) nil))
+         (raw (xa-be-a64-layout-code-fixpoint forms 0 4194304))
+         (expected (if (and (fx>= delta (fx- 0 limit)) (fx< delta limit)) op far-op))
+         (pos (if (fx< delta 0) 3 0)))
+    (and (eq (car (nth pos (nth 4 layout))) expected)
+         (eq (car (nth pos (nth 2 raw))) expected))))
+
+;; Check both endpoints, and require a second layout round when a long CBZ pushes TBZ out of range.
+(def- xa-be-a64-r16-branch-selftest ()
+  (let* ((cascade '((tbz 0 63 1) (cbnz 1 2) (zeros 32756) (lbl 1) (ret) (zeros 1048576) (lbl 2) (ret)))
+         (wide (nth 4 (xa-be-a64-fn-layout-fixpoint cascade 0 4194304 (map) nil)))
+         (wide-raw (nth 2 (xa-be-a64-layout-code-fixpoint cascade 0 4194304))))
+    (and (xa-be-a64-r16-branch-limit 'tbz 'tbz-far 32768 32764)
+         (xa-be-a64-r16-branch-limit 'tbz 'tbz-far 32768 32768)
+         (xa-be-a64-r16-branch-limit 'tbz 'tbz-far 32768 -32768)
+         (xa-be-a64-r16-branch-limit 'tbz 'tbz-far 32768 -32772)
+         (xa-be-a64-r16-branch-limit 'cbnz 'cbnz-far 1048576 1048572)
+         (xa-be-a64-r16-branch-limit 'cbnz 'cbnz-far 1048576 1048576)
+         (xa-be-a64-r16-branch-limit 'cbnz 'cbnz-far 1048576 -1048576)
+         (xa-be-a64-r16-branch-limit 'cbnz 'cbnz-far 1048576 -1048580)
+         (equal (car wide) (list 'tbz-far 0 63 1))
+         (equal (cadr wide) (list 'cbnz-far 1 2))
+         (equal wide-raw wide))))
+
 ;; Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 ;; full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 (def xa-be-a64-selftest ()
-  (let* ((_acr-bss-check (if (xa-be-a64-acr-bss-selftest) t (error "a64 ACR BSS layout selftest failed")))
+  (let* ((_r16-pair (if (xa-be-a64-r16-pair-selftest) t (error "a64 R16 pairing selftest failed")))
+         (_r16-branch (if (xa-be-a64-r16-branch-selftest) t (error "a64 R16 branch range selftest failed")))
+         (_acr-bss-check (if (xa-be-a64-acr-bss-selftest) t (error "a64 ACR BSS layout selftest failed")))
          (_tail-frame-check (xa-be-x64-tail-frame-selftest t))
          (_local-peep-check (if (xa-be-a64-r5-local-peep-selftest) t (error "a64 R5 local peephole selftest failed")))
          (_pc-mixed-check (if (xa-be-a64-parcopy-mixed-selftest) t (error "a64 mixed GPR/FP parcopy selftest failed")))
