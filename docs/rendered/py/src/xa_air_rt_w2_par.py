@@ -1737,6 +1737,15 @@ def xa_air_rt_w2p_lock_codec_routines():
                     ],
                     [sym("ret")]
                 ],
+                [
+                    sym("android"),
+                    [
+                        sym("if"),
+                        [sym("<"), sym("tid"), 0],
+                        [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_thr_live"]], 0, -1]
+                    ],
+                    [sym("ret")]
+                ],
                 [sym("portable"), [sym("ret")]]
             ]
         ],
@@ -1925,6 +1934,7 @@ def xa_air_rt_w2p_lock_codec_routines():
                                                     [sym("ssz"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8]],
                                                     [sym("tc"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 16]]
                                                 ],
+                                                [sym("if"), [sym("<"), sym("tid"), 0], [sym("call-void"), "rt_pal_thread_join", sym("tid")]],
                                                 [
                                                     sym("if"),
                                                     [sym("and"), [sym("!="), sym("sb"), 0], [sym(">"), sym("ssz"), 0]],
@@ -17765,7 +17775,8 @@ def xa_air_rt_w2p_actor_routines():
                     [sym("call-void"), "rt_ffi_cleanup_unwind", 0],
                     [sym("call-void"), "rt_lib_thr_key_clear", [sym("tc-load"), sym("base")]]
                 ],
-                [sym("apple"), [sym("call-void"), "rt_ffi_cleanup_unwind", 0]]
+                [sym("apple"), [sym("call-void"), "rt_ffi_cleanup_unwind", 0]],
+                [sym("android"), [sym("call-void"), "rt_ffi_cleanup_unwind", 0]]
             ],
             [
                 sym("let"),
@@ -17834,7 +17845,8 @@ def xa_air_rt_w2p_actor_routines():
                 sym("impl"),
                 [sym("static"), [sym("progn")]],
                 [sym("linux"), [sym("call-void"), "rt_lib_stop_check"]],
-                [sym("apple"), [sym("call-void"), "rt_lib_stop_check"]]
+                [sym("apple"), [sym("call-void"), "rt_lib_stop_check"]],
+                [sym("android"), [sym("call-void"), "rt_lib_stop_check"]]
             ],
             [sym("call-void"), "rt_w2p_reap_dead_threads"],
             [sym("call-void"), "rt_w2p_enter_multicore"],
@@ -18701,6 +18713,23 @@ def xa_air_rt_w2p_actor_routines():
                                                     ],
                                                     [
                                                         sym("apple"),
+                                                        [
+                                                            sym("if"),
+                                                            [
+                                                                sym("!="),
+                                                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_stopping"]], 0],
+                                                                0
+                                                            ],
+                                                            [
+                                                                sym("progn"),
+                                                                [sym("xadd"), sym("i64"), sym("ap"), 32, -1],
+                                                                [sym("call-void"), "rt_lib_stop_check"],
+                                                                [sym("ret"), [None], 0]
+                                                            ]
+                                                        ]
+                                                    ],
+                                                    [
+                                                        sym("android"),
                                                         [
                                                             sym("if"),
                                                             [
@@ -19878,6 +19907,34 @@ def xa_air_rt_w2p_tcp_routines():
                         [sym("static"), [sym("progn")]],
                         [
                             sym("linux"),
+                            [
+                                sym("if"),
+                                [
+                                    sym("!="),
+                                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_stopping"]], 0],
+                                    0
+                                ],
+                                [sym("ret"), 0]
+                            ],
+                            [sym("store"), sym("i32"), sym("pfd"), 0, [sym("trunc"), sym("i32"), sym("fd")]],
+                            [sym("store"), sym("i16"), sym("pfd"), 4, [sym("trunc"), sym("i16"), 1]],
+                            [sym("store"), sym("i16"), sym("pfd"), 6, [sym("trunc"), sym("i16"), 0]],
+                            [sym("store"), sym("i64"), sym("ts"), 0, 0],
+                            [sym("store"), sym("i64"), sym("ts"), 8, 100000000],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("prc"),
+                                        sym("i64"),
+                                        [sym("sys"), sym("ppoll"), [sym("ptr->i64"), sym("pfd")], 1, [sym("ptr->i64"), sym("ts")], 0, 8]
+                                    ]
+                                ],
+                                [sym("if"), [sym("or"), [sym("=="), sym("prc"), 0], [sym("=="), sym("prc"), -4]], [sym("continue")]]
+                            ]
+                        ],
+                        [
+                            sym("android"),
                             [
                                 sym("if"),
                                 [

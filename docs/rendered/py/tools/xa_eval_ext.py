@@ -8035,7 +8035,7 @@ def xae_xat_dvar_owner(s: str, smap) -> str:
         else:
             return ""
 
-# Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_analysis.aln.
+# Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_traits.aln.
 def xae_xat_quote_ty(args) -> str:
     if (not pairp(args)):
         return ""
@@ -8577,7 +8577,7 @@ def xae_xat_audit_def_parts(body, reqs, ens, decs, sh, rty: str, smap, chk_impls
         ""
     return True
 
-# The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_analysis.aln.
+# The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_traits.aln.
 def xae_xat_depth_cap():
     return 16
 

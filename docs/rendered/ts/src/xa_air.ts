@@ -867,9 +867,12 @@ export function xaTgtCapDenyWin64(): bigint {
   return xaAirCapBit("jit");
 }
 
-/** Return the Android NDK denied capability bitmask (!exec | !actors | !jit). */
+/**
+ * Return the Android NDK denied capability bitmask (!exec | !jit): app sandboxes forbid exec and W^X JIT pages, while
+ * actors run on Bionic pthreads (stock OS-thread actors and the --acr epoll green-actor runtime).
+ */
 export function xaTgtCapDenyAndroid(): bigint {
-  return (xaAirCapBit("exec") | (xaAirCapBit("actors") | xaAirCapBit("jit")));
+  return (xaAirCapBit("exec") | xaAirCapBit("jit"));
 }
 
 /** Reject capabilities without a runtime implementation on browser wasm32. */

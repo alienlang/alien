@@ -1676,7 +1676,11 @@ function xrtCompilerModules() {
     "src/xa_be_x64.aln",
     "src/xa_be_a64.aln",
     "src/xa_be_wasm.aln",
-    "src/xa_comp_analysis.aln",
+    "src/xa_comp_mac.aln",
+    "src/xa_comp_traits.aln",
+    "src/xa_comp_types.aln",
+    "src/xa_comp_o2.aln",
+    "src/xa_comp_caps.aln",
     "src/xa_comp_mod.aln",
     "src/xa_acr_driver.aln",
     "src/xa_acr_x64_switch.aln",
@@ -2509,7 +2513,8 @@ function xrtFmtCheckFiles(repoRoot) {
     "lib/exp/datetime.aln",
     "lib/exp/markdown.aln",
     "lib/exp/semver.aln",
-    "lib/exp/http1.aln"
+    "lib/exp/http1.aln",
+    "lib/exp/csv.aln"
   ];
   const exFs = xrtListMatchingFiles(repoRoot, "examples", "", ".aln", null);
   const benchFs = [
@@ -2589,7 +2594,9 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_markdown_test.aln",
     "tests/exp_markdown_redos_test.aln",
     "tests/exp_semver_test.aln",
-    "tests/exp_http1_test.aln"
+    "tests/exp_http1_test.aln",
+    "tests/exp_csv_test.aln",
+    "tests/exp_csv_scale_test.aln"
   ];
   return append(
     srcFs,
@@ -2670,6 +2677,7 @@ function xrtWave1Jobs(cfg, irvLog) {
     xrtCmdJob("exp-markdown-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["markdown"]), envS, wd, null),
     xrtCmdJob("exp-semver-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["semver"]), envS, wd, null),
     xrtCmdJob("exp-http1-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["http1"]), envS, wd, null),
+    xrtCmdJob("exp-csv-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["csv"]), envS, wd, null),
     xrtCmdJob("alien-run --self-test", "", ["build/alien-run", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], envS, wd, null),
     xrtCmdJob("tooling-harness-check", "", xrtAlnScript(repo, "tests/tooling_harness_check.aln", null), envS, wd, null),

@@ -9316,7 +9316,7 @@ pub fn xae_xat_dvar_owner(s: Symbol, smap: Val) -> String {
     }
 }
 
-/// Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_analysis.aln.
+/// Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_traits.aln.
 pub fn xae_xat_quote_ty(args: Val) -> String {
     if (!pairp(args)) {
         ""
@@ -9939,7 +9939,7 @@ pub fn xae_xat_audit_def_parts(body: Val, reqs: Val, ens: Val, decs: Val, sh: Va
     true
 }
 
-/// The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_analysis.aln.
+/// The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_traits.aln.
 pub fn xae_xat_depth_cap() -> Val {
     16
 }

@@ -9804,7 +9804,7 @@ func xaeXatDvarOwner(s AlSym, smap any) string {
 	}
 }
 
-// Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_analysis.aln.
+// Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_traits.aln.
 func xaeXatQuoteTy(args any) string {
 	if (!pairp(args)) {
 		return ""
@@ -10454,7 +10454,7 @@ func xaeXatAuditDefParts(body any, reqs any, ens any, decs any, sh any, rty stri
 	return true
 }
 
-// The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_analysis.aln.
+// The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_traits.aln.
 func xaeXatDepthCap() any {
 	return 16
 }

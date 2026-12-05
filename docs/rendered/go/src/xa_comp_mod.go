@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1093 fns, 0 structs | 124 effectful]
+// [Alien pure view (go) | 1092 fns, 0 structs | 122 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -17069,6 +17069,41 @@ func xaAirM4bTrampTryUnwindIrTd(acc any, tcR15P any, ffiP any) any {
 	}
 }
 
+// Emit M4b concurrency and sandbox trampolines for target flags: x86-64 Android (android-p, tc-r15) gets a raw-mode
+// `rt_jit_invoke_tramp` that tail-jumps to the entry with its arguments unpacked (the actor error hook runs through
+// it, so a trapping actor unwinds to its catch point instead of exiting the process) and returns nil for every
+// sandboxed (!jit) mode; Win64 and SysV keep xa-air-m4b-tramp-par-sb-ir-opts.
+func xaAirM4bTrampParSbIrTd(acc any, tcR15P any, androidP any) any {
+	if (alTruthy(tcR15P) && alTruthy(androidP)) {
+		return xaAsm(
+			acc,
+			label("rt_clone_thread"),
+			movRi(0, -38),
+			ret(),
+			label("rt_sb_longjmp"),
+			movRr(0, 7),
+			movRgs(5, 344),
+			movRgs(4, 352),
+			movRgs(3, 376),
+			movRgs(14, 384),
+			movRgs(11, 360),
+			jmpR(11),
+			label("rt_jit_invoke_tramp"),
+			cmpRi(1, 0),
+			jcc("ne", ".Lm4b_jit_r15_deny"),
+			movRi(0, 0),
+			movGsr(200, 0),
+			movRr(11, 7),
+			jmp(".Lm4b_cclo_unpack"),
+			label(".Lm4b_jit_r15_deny"),
+			movRi(0, 7),
+			ret(),
+		)
+	} else {
+		return xaAirM4bTrampParSbIrOpts(acc, tcR15P)
+	}
+}
+
 // Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber).
 func xaAirM4bTrampParSbIrOpts(acc any, tcR15P any) any {
 	if alTruthy(tcR15P) {
@@ -20967,20 +21002,13 @@ func xaObjCbFnNames(cbs any, acc any) any {
 // `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
 // !caps: (!jit !try)
 func xaAirPrepCmodMt(forms any, capsStr any, shk any, o2 any, contracts any, tcMode any, mtOpts any) any {
-	return xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, nil)
-}
-
-// `xa-air-prep-cmod-mt` with `allow-stash` admitting the host actor stash ops (`__xa_recv_stash_take` /
-// `__xa_recv_stash_put`) like `xa-compile-air-m4b-elf-eval`, for the trusted `tools/xa_eval_ext.aln` evaluator object.
-// !caps: (!jit !try)
-func xaAirPrepCmodMtStash(forms any, capsStr any, shk any, o2 any, contracts any, tcMode any, mtOpts any, allowStash any) any {
 	cspec := xaParseCapsSpec(capsStr)
 	cflags0 := func() any { if (alTruthy(contracts) || (!(cspec == nil))) { return []any{contracts, cspec, nil, nil} }; return nil }()
 	strictTc := alEq(tcMode, alSym("strict"))
 	noTc := ((!alTruthy(strictTc)) && (!(tcMode == nil)))
 	cflags1 := xaCflagsWithTc(cflags0, noTc, strictTc)
 	cflags := xaCflagsWithMt(cflags1, mtOpts)
-	uforms := xaExpandUserMacrosOpts(forms, allowStash)
+	uforms := xaExpandUserMacrosOpts(forms, nil)
 	hasUserStd := (!(xaPrepUserStdDefs(uforms, nil) == nil))
 	hmask := xaAirNeededHookMask(uforms, true, hasUserStd)
 	needsPlp := xaAirRestApplyPlpP(uforms)
@@ -20990,7 +21018,7 @@ func xaAirPrepCmodMtStash(forms any, capsStr any, shk any, o2 any, contracts any
 			return alOr(needsPlp, func() any { return (!((hmask & 96) == 0)) })
 		},
 	)
-	pforms := xaPrepFormsOpts(uforms, needEmbed, allowStash)
+	pforms := xaPrepFormsOpts(uforms, needEmbed, nil)
 	stdRoots0a := xaAirStdRoots(true, func() any { if alTruthy(shk) { return 0 }; return hmask }(), nil)
 	stdRoots0 := func() any { if alTruthy(needsPlp) { return alCons("xa-std-proper-list-p", stdRoots0a) }; return stdRoots0a }()
 	mod0a := xaCmodNew()
@@ -21659,7 +21687,11 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	bcloRefs := xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(nil, modf))
 	t0 := xaAirM4bTrampCloIrOpts(nil, tcR15P)
 	t1 := xaAirM4bTrampTryUnwindIrTd(t0, tcR15P, alOr(libP, func() any { return hasFfi }))
-	t2 := xaAirM4bTrampParSbIrOpts(t1, tcR15P)
+	t2 := xaAirM4bTrampParSbIrTd(
+		t1,
+		tcR15P,
+		alAnd((!(tgtDesc == nil)), func() any { return xaTgtAndroidP(tgtDesc) }),
+	)
 	trampIr := xaAppendFast(reverse(xaAirM4bTrampShaniIr(t2)), alTail(pswap))
 	expIr := xaBeX64EmitExportCTrampsTd(exps, libPfx, tgtDesc, fnLblMap, libP, xaAirModFuncs(lmod), uIrs)
 	cbIr := xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), tgtDesc, fnLblMap)
@@ -22067,30 +22099,6 @@ func xaObjModmapName(libPfx any, hdrPath any) any {
 // End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
 // !caps: (!io !fs !try !jit)
 func xaCompileAirObjOpts(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, nurseryBytes any) any {
-	return xaCompileAirObjOptsStash(
-		forms,
-		tgtDesc,
-		outObjPath,
-		libP,
-		libPfx,
-		hdrPath,
-		modmapPath,
-		minos,
-		sdk,
-		capsStr,
-		shk,
-		o2,
-		contracts,
-		tcMode,
-		nurseryBytes,
-		nil,
-	)
-}
-
-// `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
-// evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
-// !caps: (!io !fs !try !jit)
-func xaCompileAirObjOptsStash(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, nurseryBytes any, allowStash any) any {
 	td := func() any { if stringp(tgtDesc) { return xaTgtLookup(tgtDesc) }; return tgtDesc }()
 	_tchk := func() any { if (td == nil) { return func() any { panic(alCat("Target error: unknown target: ", alStr(tgtDesc))) }() }; return true }()
 	_ichk := func() any { if (alTruthy(xaTgtIosP(td)) && (!alTruthy(libP))) { return func() any { panic(alCat("Target error: ", alCat(xaTgtName(td), " requires --lib (iOS targets are library-only)"))) }() }; return true }()
@@ -22099,7 +22107,7 @@ func xaCompileAirObjOptsStash(forms any, tgtDesc any, outObjPath any, libP any, 
 	_mchk := func() any { if (alTruthy(hasMm) && (!alTruthy(hasHdr))) { return func() any { panic("Target error: --emit-modulemap requires --emit-header <path>") }() }; return true }()
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
 	mtOpts := xaMtOptsMk(td, true, libP, pfx, minos, sdk)
-	cmod0 := xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash)
+	cmod0 := xaAirPrepCmodMt(forms, capsStr, shk, o2, contracts, tcMode, mtOpts)
 	ffi := xaCmodFfi(cmod0)
 	exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
 	exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
@@ -22281,8 +22289,6 @@ func xaObjCliParse(av any, opts any) any {
 			return xaObjCliParse(rest, alPut(opts, "shake", nil))
 		} else if alEqual(a, "--check-contracts") {
 			return xaObjCliParse(rest, alPut(opts, "contracts", true))
-		} else if alEqual(a, "--eval-host") {
-			return xaObjCliParse(rest, alPut(opts, "eval-host", true))
 		} else if alEqual(a, "--file") {
 			return xaObjCliParse(alTail(rest), alPut(opts, "file", alHead(rest)))
 		} else if alEqual(a, "--aln-manifest") {
@@ -22363,7 +22369,7 @@ func xaCompileAirObjCli() any {
 	contracts := (!(alGet(opts, "contracts") == nil))
 	tcMode := alGet(opts, "tc")
 	nurseryBytes := xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), td)
-	xaCompileAirObjOptsStash(
+	xaCompileAirObjOpts(
 		forms,
 		td,
 		outObj,
@@ -22379,7 +22385,6 @@ func xaCompileAirObjCli() any {
 		contracts,
 		tcMode,
 		nurseryBytes,
-		(!(alGet(opts, "eval-host") == nil)),
 	)
 	return 0
 }

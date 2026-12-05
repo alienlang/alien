@@ -1861,7 +1861,7 @@
                          (list "(def xal-sha256-multi-hex "
                                "\"alien-xao-cache-v1\\n\""
                                "\"xmac2\""
-                               "\"xme2\""))))
+                               "\"xme3\""))))
          (cond
            ((not (and (has cmap "MAX_MACRO_WAVES") (= (get cmap "MAX_MACRO_WAVES") 16)))
             (cons 'err "Live macro parity gate: MAX_MACRO_WAVES != 16 in alien_macro_proofs.lean!"))

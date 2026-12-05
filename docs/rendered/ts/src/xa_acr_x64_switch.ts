@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 18 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 19 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 
@@ -127,6 +127,54 @@ export function xaAcrX64SwitchIr(): unknown {
       jcc("ne", "rt_acr_ctx_switch.fail"),
       movRr(6n, 9n),
       jmp("rt_acr_ctx_switch.gs_done"),
+      label("rt_acr_ctx_switch.fail"),
+      movRi(0n, 231n),
+      movRi(7n, 125n),
+      syscall(),
+      jmp("rt_acr_ctx_switch.fail")
+    )
+  );
+}
+
+/**
+ * Emit forward normalized x86-64 IR for the tc-r15 rt_acr_ctx_switch (x86-64 Android): the same contract checks and
+ * saved frame, but the incoming TC is installed by `mov r15, rdx` after the callee-save restore instead of a GS base
+ * write, so it never executes wrgsbase, arch_prctl or any %gs access (Bionic owns the thread's TLS).
+ */
+export function xaAcrX64SwitchIrR15(): unknown {
+  return reverse(
+    xaAsm(
+      null,
+      label("rt_acr_ctx_switch"),
+      testRr(7n, 7n),
+      jcc("e", "rt_acr_ctx_switch.fail"),
+      testRr(2n, 2n),
+      jcc("e", "rt_acr_ctx_switch.fail"),
+      movRr(0n, 7n),
+      orRr(0n, 2n),
+      testRi(0n, 7n),
+      jcc("ne", "rt_acr_ctx_switch.fail"),
+      leaRm(0n, 6n, -8n),
+      leaRm(8n, 4n, -8n),
+      orRr(0n, 8n),
+      testRi(0n, 15n),
+      jcc("ne", "rt_acr_ctx_switch.fail"),
+      push(5n),
+      push(3n),
+      push(12n),
+      push(13n),
+      push(14n),
+      push(15n),
+      movMr(7n, 0n, 4n),
+      movRr(4n, 6n),
+      pop(15n),
+      pop(14n),
+      pop(13n),
+      pop(12n),
+      pop(3n),
+      pop(5n),
+      movRr(15n, 2n),
+      ret(),
       label("rt_acr_ctx_switch.fail"),
       movRi(0n, 231n),
       movRi(7n, 125n),

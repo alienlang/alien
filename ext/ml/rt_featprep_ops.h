@@ -24,10 +24,30 @@ typedef enum { FP_MUR32, FP_MUR128, FP_XXH64 } FpHash;
 static inline uint32_t fp_rot32(uint32_t x, unsigned n) { return (x << n) | (x >> (32 - n)); }
 static inline uint64_t fp_rot64(uint64_t x, unsigned n) { return (x << n) | (x >> (64 - n)); }
 
-static uint64_t fp_le(const uint8_t *p, size_t n) {
+static inline uint64_t fp_le(const uint8_t *p, size_t n) {
     uint64_t x = 0;
     for (size_t i = 0; i < n; ++i) x |= (uint64_t)p[i] << (8 * i);
     return x;
+}
+
+static inline uint32_t fp_le32(const uint8_t *p) {
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint32_t x;
+    memcpy(&x, p, sizeof(x));
+    return x;
+#else
+    return (uint32_t)fp_le(p, 4);
+#endif
+}
+
+static inline uint64_t fp_le64(const uint8_t *p) {
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint64_t x;
+    memcpy(&x, p, sizeof(x));
+    return x;
+#else
+    return fp_le(p, 8);
+#endif
 }
 
 static uint32_t fp_m32_key(uint32_t x) {
@@ -74,34 +94,37 @@ static uint64_t fp_hash_bytes(FpHash alg, const uint8_t *p, size_t n, uint64_t s
     size_t i = 0;
     if (alg == FP_MUR32) {
         uint32_t h = (uint32_t)seed;
-        for (; n - i >= 4; i += 4) h = fp_m32_block(h, (uint32_t)fp_le(p + i, 4));
-        return fp_m32_final(h ^ fp_m32_key((uint32_t)fp_le(p + i, n - i)) ^ (uint32_t)n);
+        for (; n - i >= 4; i += 4) h = fp_m32_block(h, fp_le32(p + i));
+        uint32_t tail = (i < n) ? (uint32_t)fp_le(p + i, n - i) : 0u;
+        return fp_m32_final(h ^ fp_m32_key(tail) ^ (uint32_t)n);
     }
     if (alg == FP_MUR128) {
         uint64_t a = seed, b = seed;
         for (; n - i >= 16; i += 16) {
-            a ^= fp_rot64(fp_le(p + i, 8) * FP_M1, 31) * FP_M2;
+            a ^= fp_rot64(fp_le64(p + i) * FP_M1, 31) * FP_M2;
             a = (fp_rot64(a, 27) + b) * 5 + UINT32_C(0x52dce729);
-            b ^= fp_rot64(fp_le(p + i + 8, 8) * FP_M2, 33) * FP_M1;
+            b ^= fp_rot64(fp_le64(p + i + 8) * FP_M2, 33) * FP_M1;
             b = (fp_rot64(b, 31) + a) * 5 + UINT32_C(0x38495ab5);
         }
         size_t tail = n - i;
-        a ^= fp_rot64(fp_le(p + i, tail < 8 ? tail : 8) * FP_M1, 31) * FP_M2;
-        if (tail > 8) b ^= fp_rot64(fp_le(p + i + 8, tail - 8) * FP_M2, 33) * FP_M1;
+        if (tail) {
+            a ^= fp_rot64(fp_le(p + i, tail < 8 ? tail : 8) * FP_M1, 31) * FP_M2;
+            if (tail > 8) b ^= fp_rot64(fp_le(p + i + 8, tail - 8) * FP_M2, 33) * FP_M1;
+        }
         return fp_m128_final(a, b, n);
     }
     uint64_t h = seed + FP_P5;
     if (n >= 32) {
         uint64_t v[4] = {seed + FP_P1 + FP_P2, seed + FP_P2, seed, seed - FP_P1};
         for (; n - i >= 32; i += 32)
-            for (size_t j = 0; j < 4; ++j) v[j] = fp_xround(v[j], fp_le(p + i + 8 * j, 8));
+            for (size_t j = 0; j < 4; ++j) v[j] = fp_xround(v[j], fp_le64(p + i + 8 * j));
         h = fp_rot64(v[0], 1) + fp_rot64(v[1], 7) + fp_rot64(v[2], 12) + fp_rot64(v[3], 18);
         for (size_t j = 0; j < 4; ++j) h = (h ^ fp_xround(0, v[j])) * FP_P1 + FP_P4;
     }
     h += n;
-    for (; n - i >= 8; i += 8) h = fp_xword(h, fp_le(p + i, 8));
+    for (; n - i >= 8; i += 8) h = fp_xword(h, fp_le64(p + i));
     if (n - i >= 4) {
-        h = fp_rot64(h ^ (fp_le(p + i, 4) * FP_P1), 23) * FP_P2 + FP_P3;
+        h = fp_rot64(h ^ ((uint64_t)fp_le32(p + i) * FP_P1), 23) * FP_P2 + FP_P3;
         i += 4;
     }
     for (; i < n; ++i) h = fp_rot64(h ^ ((uint64_t)p[i] * FP_P5), 11) * FP_P1;
@@ -185,6 +208,79 @@ static __m512i fp_hash8(FpHash alg, const uint64_t *in, uint64_t seed) {
     h = fp_vmul64(_mm512_xor_si512(h, _mm512_srli_epi64(h, 29)), FP_P3);
     return _mm512_xor_si512(h, _mm512_srli_epi64(h, 32));
 }
+
+static inline __m512i fp_vxword(__m512i h, __m512i key) {
+    __m512i k = fp_vmul64(_mm512_rol_epi64(fp_vmul64(key, FP_P2), 31), FP_P1);
+    return _mm512_add_epi64(fp_vmul64(_mm512_rol_epi64(_mm512_xor_si512(h, k), 27), FP_P1), fp_v64(FP_P4));
+}
+
+static inline __m512i fp_vxfinal(__m512i h) {
+    h = fp_vmul64(_mm512_xor_si512(h, _mm512_srli_epi64(h, 33)), FP_P2);
+    h = fp_vmul64(_mm512_xor_si512(h, _mm512_srli_epi64(h, 29)), FP_P3);
+    return _mm512_xor_si512(h, _mm512_srli_epi64(h, 32));
+}
+
+/* Vectorized AVX-512 f64 log1p(x) for finite x >= 0 (max_rel ~1.1e-15, low ZMM pressure). */
+static inline __m512d fp_vlog1p_pd(__m512d x) {
+    const __m512d one = _mm512_set1_pd(1.0);
+    __m512d u = _mm512_add_pd(one, x);
+    __mmask8 small = _mm512_cmp_pd_mask(x, one, _CMP_LT_OQ);
+    __m512d c = _mm512_mask_mov_pd(_mm512_sub_pd(one, _mm512_sub_pd(u, x)),
+                                   small, _mm512_sub_pd(x, _mm512_sub_pd(u, one)));
+
+    /* Range reduction: u = 2^k * m with m in [sqrt(0.5), sqrt(2)], |t| <= 0.171573. */
+    __m512i ui = _mm512_castpd_si512(u);
+    __m512i adj = _mm512_add_epi64(ui, _mm512_set1_epi64(INT64_C(0x00095f619980c433)));
+    __m512i k64 = _mm512_sub_epi64(_mm512_srli_epi64(adj, 52), _mm512_set1_epi64(1023));
+    __m512d m = _mm512_castsi512_pd(_mm512_sub_epi64(ui, _mm512_slli_epi64(k64, 52)));
+    __m512d kd = _mm512_cvtepi32_pd(_mm512_cvtepi64_epi32(k64));
+
+    __m512d t = _mm512_div_pd(_mm512_sub_pd(m, one), _mm512_add_pd(m, one));
+    __m512d s = _mm512_mul_pd(t, t);
+    __m512d p = _mm512_set1_pd(1.0 / 17.0);
+    p = _mm512_add_pd(_mm512_mul_pd(p, s), _mm512_set1_pd(1.0 / 15.0));
+    p = _mm512_add_pd(_mm512_mul_pd(p, s), _mm512_set1_pd(1.0 / 13.0));
+    p = _mm512_add_pd(_mm512_mul_pd(p, s), _mm512_set1_pd(1.0 / 11.0));
+    p = _mm512_add_pd(_mm512_mul_pd(p, s), _mm512_set1_pd(1.0 / 9.0));
+    p = _mm512_add_pd(_mm512_mul_pd(p, s), _mm512_set1_pd(1.0 / 7.0));
+    p = _mm512_add_pd(_mm512_mul_pd(p, s), _mm512_set1_pd(1.0 / 5.0));
+    p = _mm512_add_pd(_mm512_mul_pd(p, s), _mm512_set1_pd(1.0 / 3.0));
+    p = _mm512_add_pd(_mm512_mul_pd(p, s), one);
+    __m512d logm = _mm512_mul_pd(_mm512_add_pd(t, t), p);
+
+    __m512d corr = _mm512_div_pd(c, u);
+    const __m512d ln2_hi = _mm512_set1_pd(0x1.62e42fefa3800p-1);
+    const __m512d ln2_lo = _mm512_set1_pd(0x1.ef35793c76730p-45);
+    __m512d lo = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(kd, ln2_lo), logm), corr);
+    __m512d res = _mm512_add_pd(_mm512_mul_pd(kd, ln2_hi), lo);
+    __mmask8 tiny = _mm512_cmp_pd_mask(u, one, _CMP_EQ_OQ);
+    return _mm512_mask_mov_pd(res, tiny, x);
+}
+
+/* Vectorized AVX-512 exact 64-bit unsigned modulo (8 lanes at once) for non-pow2 d <= INT64_MAX. */
+static inline __m512i fp_vfastdiv_rem8(__m512i h, __m512i vd, __m512i vm, __m512i vm_hi, unsigned shift) {
+    __m512i lo_mask = _mm512_set1_epi64(INT64_C(0xffffffff));
+    __m512i vh_hi = _mm512_srli_epi64(h, 32);
+    __m512i p0 = _mm512_mul_epu32(h, vm);
+    __m512i p1 = _mm512_mul_epu32(vh_hi, vm);
+    __m512i p2 = _mm512_mul_epu32(h, vm_hi);
+    __m512i p3 = _mm512_mul_epu32(vh_hi, vm_hi);
+    __m512i mid = _mm512_add_epi64(_mm512_srli_epi64(p0, 32),
+                  _mm512_add_epi64(_mm512_and_si512(p1, lo_mask), _mm512_and_si512(p2, lo_mask)));
+    __m512i hi64 = _mm512_add_epi64(p3,
+                   _mm512_add_epi64(_mm512_srli_epi64(p1, 32),
+                   _mm512_add_epi64(_mm512_srli_epi64(p2, 32), _mm512_srli_epi64(mid, 32))));
+    __m512i q = _mm512_srli_epi64(hi64, shift);
+#if defined(__AVX512DQ__)
+    __m512i qd = _mm512_mullo_epi64(q, vd);
+#else
+    __m512i cr = _mm512_add_epi64(_mm512_mul_epu32(_mm512_srli_epi64(q, 32), vd),
+                                  _mm512_mul_epu32(q, _mm512_srli_epi64(vd, 32)));
+    __m512i qd = _mm512_add_epi64(_mm512_mul_epu32(q, vd), _mm512_slli_epi64(cr, 32));
+#endif
+    __m512i r = _mm512_sub_epi64(h, qd);
+    return _mm512_mask_sub_epi64(r, _mm512_cmp_epu64_mask(r, vd, _MM_CMPINT_GE), r, vd);
+}
 #elif defined(__AVX2__)
 static inline __m256i fp_v32(uint32_t x) {
     int32_t bits;
@@ -231,6 +327,41 @@ static inline uint64_t fp_bucket(uint64_t h, uint64_t n) {
     return !n ? h : fp_pow2(n) ? h & (n - 1) : h % n;
 }
 
+/* Exact invariant unsigned 64-bit modulo via 128-bit Barrett reciprocal for d in [1, INT64_MAX].
+ * For non-pow2 d: 2^p < d < 2^(p+1) (p <= 62), m = floor(2^(64+p)/d) < 2^64.
+ * Error h/d - h*m/2^(64+p) < 1/2^p <= 1/2, so q = floor(h*m/2^(64+p)) is at most 1 below floor(h/d). */
+typedef struct {
+    uint64_t d;
+    uint64_t m;
+    unsigned shift;
+    bool pow2;
+} FpFastDiv;
+
+static inline FpFastDiv fp_fastdiv_init(uint64_t d) {
+    FpFastDiv fd = {d, 0, 0, d == 0 || fp_pow2(d)};
+#if defined(__SIZEOF_INT128__)
+    if (!fd.pow2) {
+        unsigned p = (unsigned)(63 - __builtin_clzll(d));
+        fd.shift = p;
+        fd.m = (uint64_t)((((unsigned __int128)1) << (64u + p)) / d);
+    }
+#endif
+    return fd;
+}
+
+static inline uint64_t fp_fastdiv_rem(uint64_t h, FpFastDiv fd) {
+    if (!fd.d) return h;
+    if (fd.pow2) return h & (fd.d - 1);
+#if defined(__SIZEOF_INT128__)
+    uint64_t q = (uint64_t)(((unsigned __int128)h * fd.m) >> 64) >> fd.shift;
+    uint64_t r = h - q * fd.d;
+    if (r >= fd.d) r -= fd.d;
+    return r;
+#else
+    return h % fd.d;
+#endif
+}
+
 /* Divide work without a potentially overflowing n * tid. */
 static inline size_t fp_split(size_t n, int tid, int nt) {
     size_t t = (size_t)tid, d = (size_t)nt;
@@ -266,16 +397,38 @@ typedef struct {
 static void fp_hash_worker(void *ctx, int tid, int nt) {
     const FpHashTask *t = ctx;
     size_t i = fp_split(t->n, tid, nt), end = fp_split(t->n, tid + 1, nt);
-    if (t->bytes) {
+    FpFastDiv fd = fp_fastdiv_init(t->buckets);
+    if (t->off) {
         for (; i < end; ++i) {
             size_t start = (size_t)t->off[i], len = (size_t)t->off[i + 1] - start;
-            t->out[i] = fp_bucket(fp_hash_bytes(t->alg, t->bytes + start, len, t->seed), t->buckets);
+            const uint8_t *ptr = (len && t->bytes) ? (t->bytes + start) : NULL;
+            t->out[i] = fp_fastdiv_rem(fp_hash_bytes(t->alg, ptr, len, t->seed), fd);
         }
     } else if (t->arity > 1) {
+#if defined(__AVX512F__)
+        __m512i vinit = fp_v64(t->seed + FP_P5 + (uint64_t)t->arity * 8);
+        if (fd.pow2) {
+            __m512i mask = fp_v64(t->buckets - 1);
+            for (; end - i >= 8; i += 8) {
+                __m512i h = fp_vxword(vinit, _mm512_loadu_si512(t->ids[0] + i));
+                h = fp_vxword(h, _mm512_loadu_si512(t->ids[1] + i));
+                if (t->arity == 3) h = fp_vxword(h, _mm512_loadu_si512(t->ids[2] + i));
+                _mm512_storeu_si512(t->out + i, _mm512_and_si512(fp_vxfinal(h), mask));
+            }
+        } else {
+            __m512i vd = fp_v64(fd.d), vm = fp_v64(fd.m), vm_hi = _mm512_srli_epi64(vm, 32);
+            for (; end - i >= 8; i += 8) {
+                __m512i h = fp_vxword(vinit, _mm512_loadu_si512(t->ids[0] + i));
+                h = fp_vxword(h, _mm512_loadu_si512(t->ids[1] + i));
+                if (t->arity == 3) h = fp_vxword(h, _mm512_loadu_si512(t->ids[2] + i));
+                _mm512_storeu_si512(t->out + i, fp_vfastdiv_rem8(fp_vxfinal(h), vd, vm, vm_hi, fd.shift));
+            }
+        }
+#endif
         for (; i < end; ++i) {
             uint64_t h = t->seed + FP_P5 + (uint64_t)t->arity * 8;
             for (int j = 0; j < t->arity; ++j) h = fp_xword(h, t->ids[j][i]);
-            t->out[i] = fp_bucket(fp_xfinal(h), t->buckets);
+            t->out[i] = fp_fastdiv_rem(fp_xfinal(h), fd);
         }
     } else {
 #if defined(__AVX512F__) || defined(__AVX2__)
@@ -310,21 +463,21 @@ static void fp_hash_worker(void *ctx, int tid, int nt) {
         }
 #endif
 #if defined(__AVX512F__)
-        else if (t->buckets == 0 || fp_pow2(t->buckets)) {
+        else if (fd.pow2) {
             __m512i mask = fp_v64(t->buckets - 1);
             for (; end - i >= 8; i += 8) {
                 __m512i h = fp_hash8(t->alg, t->ids[0] + i, t->seed);
                 _mm512_storeu_si512(t->out + i, _mm512_and_si512(h, mask));
             }
         } else {
+            __m512i vd = fp_v64(fd.d), vm = fp_v64(fd.m), vm_hi = _mm512_srli_epi64(vm, 32);
             for (; end - i >= 8; i += 8) {
-                uint64_t lanes[8];
-                _mm512_storeu_si512(lanes, fp_hash8(t->alg, t->ids[0] + i, t->seed));
-                for (size_t j = 0; j < 8; ++j) t->out[i + j] = lanes[j] % t->buckets;
+                __m512i h = fp_hash8(t->alg, t->ids[0] + i, t->seed);
+                _mm512_storeu_si512(t->out + i, fp_vfastdiv_rem8(h, vd, vm, vm_hi, fd.shift));
             }
         }
 #endif
-        for (; i < end; ++i) t->out[i] = fp_bucket(fp_hash_id(t->alg, t->ids[0][i], t->seed), t->buckets);
+        for (; i < end; ++i) t->out[i] = fp_fastdiv_rem(fp_hash_id(t->alg, t->ids[0][i], t->seed), fd);
     }
 }
 
@@ -388,21 +541,67 @@ typedef struct {
 
 static void fp_vocab_worker(void *ctx, int tid, int nt) {
     FpVocabTask *t = ctx;
-    size_t end = fp_split(t->n, tid + 1, nt);
-    for (size_t i = fp_split(t->n, tid, nt); i < end; ++i) {
+    size_t i = fp_split(t->n, tid, nt), end = fp_split(t->n, tid + 1, nt);
+    const size_t mask = t->cap - 1;
+    FpFastDiv fd = fp_fastdiv_init(t->oov);
+#if defined(__AVX512F__)
+    const __m512i vmask = fp_v64((uint64_t)mask);
+    if (end - i >= 16) {
+        uint64_t cur_pos[8], nxt_pos[8];
+        _mm512_storeu_si512(cur_pos, _mm512_and_si512(fp_vmix64(_mm512_loadu_si512(t->ids + i)), vmask));
+        for (int k = 0; k < 8; ++k) _mm_prefetch((const char *)(t->table + 2 * (size_t)cur_pos[k]), _MM_HINT_T0);
+        for (; i + 16 <= end; i += 8) {
+            _mm512_storeu_si512(nxt_pos, _mm512_and_si512(fp_vmix64(_mm512_loadu_si512(t->ids + i + 8)), vmask));
+            for (int k = 0; k < 8; ++k) _mm_prefetch((const char *)(t->table + 2 * (size_t)nxt_pos[k]), _MM_HINT_T0);
+            for (int k = 0; k < 8; ++k) {
+                uint64_t x = t->ids[i + (size_t)k], y = 0;
+                size_t p = (size_t)cur_pos[k], probes = 0;
+                do {
+                    y = t->table[2 * p + 1];
+                    if (y > t->count) break;
+                    if (!y || t->table[2 * p] == x) break;
+                    p = (p + 1) & mask;
+                } while (++probes < t->cap);
+                if (y > t->count || probes == t->cap) {
+                    atomic_store_explicit(&t->invalid, true, memory_order_relaxed);
+                    return;
+                }
+                t->out[i + (size_t)k] = y ? y - 1 : t->count + fp_fastdiv_rem(fp_hash_id(FP_XXH64, x, t->seed), fd);
+            }
+            memcpy(cur_pos, nxt_pos, sizeof(cur_pos));
+        }
+        for (int k = 0; k < 8; ++k) {
+            uint64_t x = t->ids[i + (size_t)k], y = 0;
+            size_t p = (size_t)cur_pos[k], probes = 0;
+            do {
+                y = t->table[2 * p + 1];
+                if (y > t->count) break;
+                if (!y || t->table[2 * p] == x) break;
+                p = (p + 1) & mask;
+            } while (++probes < t->cap);
+            if (y > t->count || probes == t->cap) {
+                atomic_store_explicit(&t->invalid, true, memory_order_relaxed);
+                return;
+            }
+            t->out[i + (size_t)k] = y ? y - 1 : t->count + fp_fastdiv_rem(fp_hash_id(FP_XXH64, x, t->seed), fd);
+        }
+        i += 8;
+    }
+#endif
+    for (; i < end; ++i) {
         uint64_t x = t->ids[i], y = 0;
-        size_t p = (size_t)fp_mix64(x) & (t->cap - 1), probes = 0;
+        size_t p = (size_t)fp_mix64(x) & mask, probes = 0;
         do {
             y = t->table[2 * p + 1];
             if (y > t->count) break;
             if (!y || t->table[2 * p] == x) break;
-            p = (p + 1) & (t->cap - 1);
+            p = (p + 1) & mask;
         } while (++probes < t->cap);
         if (y > t->count || probes == t->cap) {
             atomic_store_explicit(&t->invalid, true, memory_order_relaxed);
             return;
         }
-        t->out[i] = y ? y - 1 : t->count + fp_bucket(fp_hash_id(FP_XXH64, x, t->seed), t->oov);
+        t->out[i] = y ? y - 1 : t->count + fp_fastdiv_rem(fp_hash_id(FP_XXH64, x, t->seed), fd);
     }
 }
 
@@ -489,8 +688,98 @@ typedef struct {
 static void fp_dense_worker(void *ctx, int tid, int nt) {
     FpDenseTask *t = ctx;
     size_t begin = fp_split(t->n, tid, nt), end = fp_split(t->n, tid + 1, nt);
+    const size_t cols = t->cols;
+#if defined(__AVX512F__)
+    enum { DBLK = 64 };
+    _Alignas(64) float colbuf[FP_DENSE_MAX_COLS][DBLK];
+    const __m512d vzero = _mm512_setzero_pd();
+    const __m512d vflt_max = _mm512_set1_pd((double)FLT_MAX);
+    const __m512d vflt_neg = _mm512_set1_pd(-(double)FLT_MAX);
+    for (size_t i0 = begin; i0 < end; i0 += DBLK) {
+        size_t cnt = end - i0;
+        if (cnt > DBLK) cnt = DBLK;
+        size_t full8 = cnt & ~(size_t)7;
+        for (size_t j = 0; j < cols; ++j) {
+            const FpDenseCol c = t->cfg[j];
+            const float *src = t->in[j] + i0;
+            float *dst = colbuf[j];
+            const __m512d vfill = _mm512_set1_pd(c.fill);
+            const __m512d vlo = _mm512_set1_pd(c.lo);
+            const __m512d vhi = _mm512_set1_pd(c.hi);
+            const __m512d vcen = _mm512_set1_pd(c.center);
+            const __m512d vden = _mm512_set1_pd(c.denom);
+            for (size_t r = 0; r < full8; r += 8) {
+                __m512d x = _mm512_cvtps_pd(_mm256_loadu_ps(src + r));
+                __mmask8 fin = _mm512_cmp_pd_mask(_mm512_sub_pd(x, x), vzero, _CMP_EQ_OQ);
+                x = _mm512_mask_mov_pd(vfill, fin, x);
+                x = _mm512_mask_mov_pd(x, _mm512_cmp_pd_mask(x, vlo, _CMP_LT_OQ), vlo);
+                x = _mm512_mask_mov_pd(x, _mm512_cmp_pd_mask(x, vhi, _CMP_GT_OQ), vhi);
+                if (c.log) {
+                    __m512d xpos = _mm512_mask_mov_pd(vzero, _mm512_cmp_pd_mask(x, vzero, _CMP_GT_OQ), x);
+                    x = fp_vlog1p_pd(xpos);
+                }
+                if (c.norm) {
+                    x = _mm512_div_pd(_mm512_sub_pd(x, vcen), vden);
+                }
+                __mmask8 ok = (__mmask8)(_mm512_cmp_pd_mask(x, vflt_neg, _CMP_GE_OQ) &
+                                         _mm512_cmp_pd_mask(x, vflt_max, _CMP_LE_OQ));
+                if (__builtin_expect(ok != 0xFFu, 0)) {
+                    atomic_store_explicit(&t->invalid, true, memory_order_relaxed);
+                    return;
+                }
+                _mm256_store_ps(dst + r, _mm512_cvtpd_ps(x));
+            }
+            for (size_t r = full8; r < cnt; ++r) {
+                double x = src[r];
+                if (!isfinite(x)) x = c.fill;
+                if (x < c.lo) x = c.lo;
+                if (x > c.hi) x = c.hi;
+                if (c.log) x = log1p(x > 0 ? x : 0);
+                if (c.norm) x = (x - c.center) / c.denom;
+                if (!isfinite(x) || x > FLT_MAX || x < -FLT_MAX) {
+                    atomic_store_explicit(&t->invalid, true, memory_order_relaxed);
+                    return;
+                }
+                dst[r] = (float)x;
+            }
+        }
+        /* Transpose colbuf[cols][cnt] -> t->out[(i0+r)*cols + j]. */
+        float *out_base = t->out + i0 * cols;
+        if (cols == 1) {
+            memcpy(out_base, colbuf[0], cnt * sizeof(float));
+        } else {
+            size_t r = 0;
+            for (; r + 4 <= cnt; r += 4) {
+                float *o0 = out_base + r * cols;
+                float *o1 = o0 + cols, *o2 = o1 + cols, *o3 = o2 + cols;
+                size_t j = 0;
+                for (; j + 4 <= cols; j += 4) {
+                    __m128 a = _mm_load_ps(colbuf[j + 0] + r);
+                    __m128 b = _mm_load_ps(colbuf[j + 1] + r);
+                    __m128 c = _mm_load_ps(colbuf[j + 2] + r);
+                    __m128 d = _mm_load_ps(colbuf[j + 3] + r);
+                    _MM_TRANSPOSE4_PS(a, b, c, d);
+                    _mm_storeu_ps(o0 + j, a);
+                    _mm_storeu_ps(o1 + j, b);
+                    _mm_storeu_ps(o2 + j, c);
+                    _mm_storeu_ps(o3 + j, d);
+                }
+                for (; j < cols; ++j) {
+                    o0[j] = colbuf[j][r + 0];
+                    o1[j] = colbuf[j][r + 1];
+                    o2[j] = colbuf[j][r + 2];
+                    o3[j] = colbuf[j][r + 3];
+                }
+            }
+            for (; r < cnt; ++r) {
+                float *orow = out_base + r * cols;
+                for (size_t j = 0; j < cols; ++j) orow[j] = colbuf[j][r];
+            }
+        }
+    }
+#else
     for (size_t i = begin; i < end; ++i) {
-        for (size_t j = 0; j < t->cols; ++j) {
+        for (size_t j = 0; j < cols; ++j) {
             FpDenseCol c = t->cfg[j];
             double x = t->in[j][i];
             if (!isfinite(x)) x = c.fill;
@@ -502,9 +791,10 @@ static void fp_dense_worker(void *ctx, int tid, int nt) {
                 atomic_store_explicit(&t->invalid, true, memory_order_relaxed);
                 return;
             }
-            t->out[i * t->cols + j] = (float)x;
+            t->out[i * cols + j] = (float)x;
         }
     }
+#endif
 }
 
 static int fp_cmp_float(const void *a, const void *b) {
@@ -545,6 +835,156 @@ static bool fp_quantiles(RtState *st, const RtSlot *in, uint64_t k, uint64_t *ou
  * LIST_SLICE returns one packed i64 tensor, [offsets (B+1), values]. */
 typedef struct { uint64_t key; size_t stamp; } FpSeen;
 
+static inline size_t fp_slice_dedup_small(const uint64_t *src, size_t len, uint64_t *dst) {
+    size_t u = 0;
+    for (size_t j = 0; j < len; ++j) {
+        uint64_t x = src[j];
+        bool dup = false;
+        for (size_t k = 0; k < u; ++k) {
+            if (dst[k] == x) { dup = true; break; }
+        }
+        if (!dup) dst[u++] = x;
+    }
+    return u;
+}
+
+typedef struct {
+    const int64_t *o;
+    const uint64_t *v;
+    uint64_t *packed;
+    size_t rows, limit;
+    bool last;
+} FpSliceCopyTask;
+
+static void fp_slice_copy_worker(void *ctx, int tid, int nt) {
+    const FpSliceCopyTask *t = ctx;
+    size_t begin = fp_split(t->rows, tid, nt), end = fp_split(t->rows, tid + 1, nt);
+    uint64_t *dst = t->packed + t->rows + 1;
+    for (size_t i = begin; i < end; ++i) {
+        size_t s = (size_t)t->o[i], e = (size_t)t->o[i + 1], len = e - s;
+        if (len > t->limit) { len = t->limit; if (t->last) s = e - len; }
+        if (len) memcpy(dst + t->packed[i], t->v + s, len * sizeof(uint64_t));
+    }
+}
+
+typedef struct {
+    const int64_t *o;
+    const uint64_t *v;
+    uint8_t *small_lens;
+    uint64_t *out_packed;
+    size_t rows, limit;
+    size_t chunk_used[RT_POOL_MAX_THREADS];
+    size_t chunk_dst[RT_POOL_MAX_THREADS];
+    bool last;
+} FpSliceSmallTask;
+
+static void fp_slice_small_count_worker(void *ctx, int tid, int nt) {
+    FpSliceSmallTask *t = ctx;
+    size_t begin = fp_split(t->rows, tid, nt), end = fp_split(t->rows, tid + 1, nt);
+    uint64_t tmp[16];
+    size_t used = 0;
+    for (size_t i = begin; i < end; ++i) {
+        size_t s = (size_t)t->o[i], e = (size_t)t->o[i + 1], len = e - s;
+        if (len > t->limit) { len = t->limit; if (t->last) s = e - len; }
+        size_t u = (len <= 1) ? len : fp_slice_dedup_small(t->v + s, len, tmp);
+        t->small_lens[i] = (uint8_t)u;
+        used += u;
+    }
+    t->chunk_used[tid] = used;
+}
+
+static void fp_slice_small_write_worker(void *ctx, int tid, int nt) {
+    const FpSliceSmallTask *t = ctx;
+    size_t begin = fp_split(t->rows, tid, nt), end = fp_split(t->rows, tid + 1, nt);
+    size_t off = t->chunk_dst[tid];
+    uint64_t *out_off = t->out_packed;
+    uint64_t *out_vals = t->out_packed + t->rows + 1;
+    for (size_t i = begin; i < end; ++i) {
+        size_t s = (size_t)t->o[i], e = (size_t)t->o[i + 1], len = e - s;
+        if (len > t->limit) { len = t->limit; if (t->last) s = e - len; }
+        size_t u = t->small_lens[i];
+        if (u == len) {
+            for (size_t j = 0; j < len; ++j) out_vals[off + j] = t->v[s + j];
+        } else {
+            fp_slice_dedup_small(t->v + s, len, out_vals + off);
+        }
+        off += u;
+        out_off[i + 1] = off;
+    }
+}
+
+typedef struct {
+    const int64_t *o;
+    const uint64_t *v;
+    uint64_t *scratch_vals;
+    uint64_t *row_lens;
+    uint64_t *out_packed;
+    size_t rows, limit, cap, maxspan;
+    size_t up_off[RT_POOL_MAX_THREADS + 1];
+    size_t chunk_used[RT_POOL_MAX_THREADS];
+    size_t chunk_dst[RT_POOL_MAX_THREADS];
+    bool last;
+    atomic_bool oom;
+} FpSliceDedupTask;
+
+static void fp_slice_dedup_worker(void *ctx, int tid, int nt) {
+    FpSliceDedupTask *t = ctx;
+    size_t begin = fp_split(t->rows, tid, nt), end = fp_split(t->rows, tid + 1, nt);
+    FpSeen *seen = NULL;
+    if (t->maxspan > 16) {
+        seen = calloc(t->cap, sizeof(*seen));
+        if (!seen) {
+            atomic_store_explicit(&t->oom, true, memory_order_relaxed);
+            return;
+        }
+    }
+    uint64_t *dst = t->scratch_vals + t->up_off[tid];
+    size_t used = 0;
+    const size_t mask = t->cap ? (t->cap - 1) : 0;
+    for (size_t i = begin; i < end; ++i) {
+        size_t s = (size_t)t->o[i], e = (size_t)t->o[i + 1], len = e - s;
+        if (len > t->limit) { len = t->limit; if (t->last) s = e - len; }
+        size_t u = 0;
+        if (len <= 1) {
+            if (len) dst[used] = t->v[s];
+            u = len;
+        } else if (len <= 16) {
+            u = fp_slice_dedup_small(t->v + s, len, dst + used);
+        } else {
+            size_t stamp = (i - begin) + 1;
+            for (size_t j = 0; j < len; ++j) {
+                uint64_t x = t->v[s + j];
+                size_t p = (size_t)fp_mix64(x) & mask;
+                while (seen[p].stamp == stamp && seen[p].key != x) p = (p + 1) & mask;
+                if (seen[p].stamp == stamp) continue;
+                seen[p] = (FpSeen){x, stamp};
+                dst[used + u++] = x;
+            }
+        }
+        used += u;
+        t->row_lens[i] = u;
+    }
+    t->chunk_used[tid] = used;
+    free(seen);
+}
+
+static void fp_slice_pack_worker(void *ctx, int tid, int nt) {
+    const FpSliceDedupTask *t = ctx;
+    size_t begin = fp_split(t->rows, tid, nt), end = fp_split(t->rows, tid + 1, nt);
+    size_t off = t->chunk_dst[tid];
+    uint64_t *out_off = t->out_packed;
+    for (size_t i = begin; i < end; ++i) {
+        off += (size_t)t->row_lens[i];
+        out_off[i + 1] = off;
+    }
+    size_t nvals = t->chunk_used[tid];
+    if (nvals) {
+        memcpy(t->out_packed + t->rows + 1 + t->chunk_dst[tid],
+               t->scratch_vals + t->up_off[tid],
+               nvals * sizeof(uint64_t));
+    }
+}
+
 static bool fp_list_slice(RtState *st, const RtSlot *vals, const RtSlot *off, size_t limit,
                            bool last, bool unique, uint64_t *out, char *code, char *err, size_t errsz) {
     const int64_t *o = off->host_ptr;
@@ -558,34 +998,142 @@ static bool fp_list_slice(RtState *st, const RtSlot *vals, const RtSlot *off, si
     }
     size_t cells = rows + 1 + total, bytes;
     if (__builtin_mul_overflow(cells, sizeof(uint64_t), &bytes) || bytes > RT_MAX_SLOT_BYTES ||
-        (unique && !fp_table_capacity(maxspan, sizeof(FpSeen), &cap)))
+        (unique && maxspan > 16 && !fp_table_capacity(maxspan, sizeof(FpSeen), &cap)))
         return rt_op_err(code, err, errsz, "ERR_INVALID_ARG", "slice exceeds slot limit");
-    FpSeen *seen = unique && maxspan > 1 ? calloc(cap, sizeof(*seen)) : NULL;
-    if (unique && maxspan > 1 && !seen) return rt_op_err(code, err, errsz, "ERR_ALLOC", "slice set allocation failed");
-    /* The non-dedup path writes the final slot directly. Dedup uses a bounded
-     * scratch buffer to discover the exact output length without probing twice. */
-    int slot = -1;
-    uint64_t *packed;
-    if (seen) packed = malloc(bytes);
-    else {
-        slot = rt_alloc_slot_ex(st, DT_I64, (int64_t)cells, false, out, err, errsz);
-        packed = slot < 0 ? NULL : st->slots[slot].host_ptr;
+
+    bool need_dedup = unique && maxspan > 1;
+    if (!need_dedup) {
+        int slot = rt_alloc_slot_ex(st, DT_I64, (int64_t)cells, false, out, err, errsz);
+        if (slot < 0) return rt_op_err(code, NULL, 0, "ERR_ALLOC", "");
+        uint64_t *packed = st->slots[slot].host_ptr;
+        packed[0] = 0;
+        size_t acc = 0;
+        for (size_t i = 0; i < rows; ++i) {
+            size_t len = (size_t)(o[i + 1] - o[i]);
+            if (len > limit) len = limit;
+            acc += len;
+            packed[i + 1] = acc;
+        }
+        if (total > 0) {
+            FpSliceCopyTask task = {o, v, packed, rows, limit, last};
+            if (rows >= 4096) fp_run(st, rows, 4096, fp_slice_copy_worker, &task);
+            else fp_slice_copy_worker(&task, 0, 1);
+        }
+        return true;
     }
+
+    /* Fast zero-scratch-values two-pass path when maxspan <= 16: avoids allocating
+     * and faulting a huge value scratch buffer (only 1 byte/row for row lengths). */
+    if (maxspan <= 16 && rows >= 1024) {
+        uint8_t *small_lens = malloc(rows);
+        if (!small_lens) return rt_op_err(code, err, errsz, "ERR_ALLOC", "slice scratch allocation failed");
+        int snt = 1;
+        if (rows >= 4096) {
+            if (!st->pool.initialized) rt_pool_init(&st->pool);
+            size_t want = rows / 4096 + (rows % 4096 != 0);
+            if (want > (size_t)st->pool.nthreads) want = (size_t)st->pool.nthreads;
+            if (want > RT_POOL_MAX_THREADS) want = RT_POOL_MAX_THREADS;
+            snt = (int)want;
+        }
+        FpSliceSmallTask stask = {0};
+        stask.o = o; stask.v = v; stask.small_lens = small_lens;
+        stask.rows = rows; stask.limit = limit; stask.last = last;
+        if (snt > 1) rt_pool_run(&st->pool, snt, fp_slice_small_count_worker, &stask);
+        else fp_slice_small_count_worker(&stask, 0, 1);
+        size_t total_used = 0;
+        for (int t = 0; t < snt; ++t) {
+            stask.chunk_dst[t] = total_used;
+            total_used += stask.chunk_used[t];
+        }
+        int slot = rt_alloc_slot_ex(st, DT_I64, (int64_t)(rows + 1 + total_used), false, out, err, errsz);
+        if (slot >= 0) {
+            stask.out_packed = st->slots[slot].host_ptr;
+            stask.out_packed[0] = 0;
+            if (snt > 1) rt_pool_run(&st->pool, snt, fp_slice_small_write_worker, &stask);
+            else fp_slice_small_write_worker(&stask, 0, 1);
+        }
+        free(small_lens);
+        return slot >= 0 || rt_op_err(code, NULL, 0, "ERR_ALLOC", "");
+    }
+
+    /* Determine thread count for parallel dedup (cap memory if large hash tables needed). */
+    int nt = 1;
+    if (rows >= 4096) {
+        if (!st->pool.initialized) rt_pool_init(&st->pool);
+        size_t want = rows / 4096 + (rows % 4096 != 0);
+        if (want > (size_t)st->pool.nthreads) want = (size_t)st->pool.nthreads;
+        if (want > RT_POOL_MAX_THREADS) want = RT_POOL_MAX_THREADS;
+        if (maxspan > 16 && want * cap * sizeof(FpSeen) > 16u * 1024u * 1024u) want = 1;
+        nt = (int)want;
+    }
+
+    if (nt > 1) {
+        uint64_t *scratch_vals = total ? malloc(total * sizeof(uint64_t)) : NULL;
+        uint64_t *row_lens = malloc(rows * sizeof(uint64_t));
+        if ((total && !scratch_vals) || !row_lens) {
+            free(scratch_vals);
+            free(row_lens);
+            return rt_op_err(code, err, errsz, "ERR_ALLOC", "slice scratch allocation failed");
+        }
+        FpSliceDedupTask task = {0};
+        task.o = o; task.v = v;
+        task.scratch_vals = scratch_vals;
+        task.row_lens = row_lens;
+        task.rows = rows; task.limit = limit; task.cap = cap; task.maxspan = maxspan;
+        task.last = last;
+        atomic_init(&task.oom, false);
+        size_t acc = 0;
+        for (int t = 0; t < nt; ++t) {
+            task.up_off[t] = acc;
+            size_t r0 = fp_split(rows, t, nt), r1 = fp_split(rows, t + 1, nt);
+            for (size_t i = r0; i < r1; ++i) {
+                size_t len = (size_t)(o[i + 1] - o[i]);
+                if (len > limit) len = limit;
+                acc += len;
+            }
+        }
+        task.up_off[nt] = acc;
+        rt_pool_run(&st->pool, nt, fp_slice_dedup_worker, &task);
+        if (atomic_load_explicit(&task.oom, memory_order_relaxed)) {
+            free(scratch_vals);
+            free(row_lens);
+            return rt_op_err(code, err, errsz, "ERR_ALLOC", "slice set allocation failed");
+        }
+        size_t total_used = 0;
+        for (int t = 0; t < nt; ++t) {
+            task.chunk_dst[t] = total_used;
+            total_used += task.chunk_used[t];
+        }
+        int slot = rt_alloc_slot_ex(st, DT_I64, (int64_t)(rows + 1 + total_used), false, out, err, errsz);
+        if (slot >= 0) {
+            task.out_packed = st->slots[slot].host_ptr;
+            task.out_packed[0] = 0;
+            rt_pool_run(&st->pool, nt, fp_slice_pack_worker, &task);
+        }
+        free(scratch_vals);
+        free(row_lens);
+        return slot >= 0 || rt_op_err(code, NULL, 0, "ERR_ALLOC", "");
+    }
+
+    FpSeen *seen = maxspan > 16 ? calloc(cap, sizeof(*seen)) : NULL;
+    if (maxspan > 16 && !seen) return rt_op_err(code, err, errsz, "ERR_ALLOC", "slice set allocation failed");
+    uint64_t *packed = malloc(bytes);
     if (!packed) {
-        if (seen) snprintf(err, errsz, "slice scratch allocation failed");
+        snprintf(err, errsz, "slice scratch allocation failed");
         free(seen);
         return rt_op_err(code, NULL, 0, "ERR_ALLOC", "");
     }
     size_t used = 0;
     packed[0] = 0;
+    uint64_t *dst = packed + rows + 1;
     for (size_t i = 0; i < rows; ++i) {
         size_t begin = (size_t)o[i], end = (size_t)o[i + 1];
         size_t len = end - begin;
         if (len > limit) { len = limit; if (last) begin = end - len; }
-        uint64_t *dst = packed + rows + 1;
-        if (!seen || len <= 1) {
-            if (len) memcpy(dst + used, v + begin, len * sizeof(*v));
-            used += len;
+        if (len <= 1) {
+            if (len) dst[used++] = v[begin];
+        } else if (len <= 16) {
+            used += fp_slice_dedup_small(v + begin, len, dst + used);
         } else {
             for (size_t j = 0; j < len; ++j) {
                 uint64_t x = v[begin + j];
@@ -598,13 +1146,11 @@ static bool fp_list_slice(RtState *st, const RtSlot *vals, const RtSlot *off, si
         }
         packed[i + 1] = used;
     }
-    if (seen) {
-        cells = rows + 1 + used;
-        slot = rt_alloc_slot_ex(st, DT_I64, (int64_t)cells, false, out, err, errsz);
-        if (slot >= 0) memcpy(st->slots[slot].host_ptr, packed, cells * sizeof(*packed));
-        free(packed);
-        free(seen);
-    }
+    cells = rows + 1 + used;
+    int slot = rt_alloc_slot_ex(st, DT_I64, (int64_t)cells, false, out, err, errsz);
+    if (slot >= 0) memcpy(st->slots[slot].host_ptr, packed, cells * sizeof(*packed));
+    free(packed);
+    free(seen);
     return slot >= 0 || rt_op_err(code, NULL, 0, "ERR_ALLOC", "");
 }
 

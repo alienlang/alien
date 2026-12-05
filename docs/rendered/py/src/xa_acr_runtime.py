@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 23 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 26 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -437,6 +437,28 @@ def xa_acr_x64_decrement_reds(acc):
 def xa_acr_x64_poll_ir():
     return reverse(xa_asm(None, label("rt_acr_poll"), xa_acr_x64_decrement_reds, jcc("le", "rt_acr_poll_slow"), ret()))
 
+# Subtract one reduction from the r15-pinned TC (tc-r15 x86-64 Android) without touching %gs or a register.
+# local
+def xa_acr_x64_decrement_reds_r15(acc):
+    return xa_op1(
+        "ascii",
+        bytes_concat([bytes_byte(73), bytes_byte(131), bytes_byte(175), bytes_u32(122880), bytes_byte(1)]),
+        acc
+    )
+
+# Emit the tc-r15 poll fast path (x86-64 Android), with the same signed <= 0 slow-path check.
+# local
+def xa_acr_x64_poll_ir_r15():
+    return reverse(
+        xa_asm(
+            None,
+            label("rt_acr_poll"),
+            xa_acr_x64_decrement_reds_r15,
+            jcc("le", "rt_acr_poll_slow"),
+            ret()
+        )
+    )
+
 # Drop a lookup/owner reference; only the last reference takes the freelist lock.
 # local
 def xa_acr_x64_desc_release_ir():
@@ -514,6 +536,19 @@ def xa_acr_rt_asm_ir():
         xa_acr_x64_trampoline_ir(),
         xa_acr_x64_init_frame_ir(),
         xa_acr_x64_poll_ir(),
+        xa_acr_x64_desc_release_ir(),
+        xa_acr_x64_clear_ir(),
+        xa_acr_x64_mremap_ir()
+    ])
+
+# Combine the tc-r15 (x86-64 Android) context switch and poll with the shared x86-64 ACR stubs: zero %gs access,
+# FSGSBASE or arch_prctl.
+def xa_acr_rt_asm_ir_r15():
+    return xa_acr_rt_concat([
+        xa_acr_x64_switch_ir_r15(),
+        xa_acr_x64_trampoline_ir(),
+        xa_acr_x64_init_frame_ir(),
+        xa_acr_x64_poll_ir_r15(),
         xa_acr_x64_desc_release_ir(),
         xa_acr_x64_clear_ir(),
         xa_acr_x64_mremap_ir()
@@ -8818,6 +8853,85 @@ def xa_acr_rt_sched_routines():
                                         ]
                                     ],
                                     [
+                                        sym("android"),
+                                        [
+                                            sym("let"),
+                                            [
+                                                [sym("w"), sym("i64"), [sym("+"), sym("warr"), [sym("*"), sym("i"), 192]]],
+                                                [sym("tc"), sym("i64"), [sym("call"), "rt_w2p_alloc_thread_tc", 0, 3, 0, 0, 0, 0, 0]],
+                                                [sym("tid_out"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8]]]
+                                            ],
+                                            [
+                                                sym("if"),
+                                                [sym("=="), sym("tc"), 0],
+                                                [
+                                                    sym("progn"),
+                                                    [sym("call-void"), "rt_spin_unlock", sym("slk")],
+                                                    [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_sched_err"]],
+                                                    [sym("ret")]
+                                                ]
+                                            ],
+                                            [
+                                                sym("if"),
+                                                [sym("!="), sym("slab_en"), 0],
+                                                [
+                                                    sym("let"),
+                                                    [[sym("etc"), sym("i64"), [sym("sys"), sym("mmap"), 0, 131072, 3, 34, -1, 0]]],
+                                                    [
+                                                        sym("if"),
+                                                        [sym("or"), [sym("<="), sym("etc"), 0], [sym("u>"), sym("etc"), -4096]],
+                                                        [
+                                                            sym("progn"),
+                                                            [sym("sys-void"), sym("munmap"), sym("tc"), 131072],
+                                                            [sym("call-void"), "rt_spin_unlock", sym("slk")],
+                                                            [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_sched_err"]],
+                                                            [sym("ret")]
+                                                        ]
+                                                    ],
+                                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tc")], 124104, sym("etc")]
+                                                ]
+                                            ],
+                                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 72, sym("i")],
+                                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 184, sym("sim_seed")],
+                                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 48, sym("tc")],
+                                            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122880]], 0, 1125899906842624],
+                                            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122888]], 0, 0],
+                                            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122896]], 0, sym("w")],
+                                            [
+                                                sym("if"),
+                                                [
+                                                    sym("<"),
+                                                    [
+                                                        sym("call"),
+                                                        "rt_pal_thread_spawn_tc",
+                                                        [sym("sym-addr"), "rt_acr_worker_entry"],
+                                                        sym("w"),
+                                                        sym("tc"),
+                                                        sym("tid_out")
+                                                    ],
+                                                    0
+                                                ],
+                                                [
+                                                    sym("progn"),
+                                                    [
+                                                        sym("if"),
+                                                        [sym("!="), sym("slab_en"), 0],
+                                                        [
+                                                            sym("sys-void"),
+                                                            sym("munmap"),
+                                                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 124104],
+                                                            131072
+                                                        ]
+                                                    ],
+                                                    [sym("sys-void"), sym("munmap"), sym("tc"), 131072],
+                                                    [sym("call-void"), "rt_spin_unlock", sym("slk")],
+                                                    [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_sched_err"]],
+                                                    [sym("ret")]
+                                                ]
+                                            ]
+                                        ]
+                                    ],
+                                    [
                                         sym("portable"),
                                         [
                                             sym("let*"),
@@ -12715,6 +12829,88 @@ def xa_acr_rt_abi_routines():
                     ]
                 ]
             ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_lib_shutdown",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [
+                sym("if"),
+                [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_inited"]], 0], 0],
+                [sym("ret"), -1]
+            ],
+            [
+                sym("if"),
+                [
+                    sym("!="),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_inited"]], 0],
+                    0
+                ],
+                [sym("ret"), -1]
+            ],
+            [
+                sym("if"),
+                [
+                    sym("!="),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_ctrl_inited"]], 0],
+                    0
+                ],
+                [sym("ret"), -1]
+            ],
+            [
+                sym("if"),
+                [
+                    sym("!="),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_dio_inited"]], 0],
+                    0
+                ],
+                [sym("ret"), -1]
+            ],
+            [
+                sym("if"),
+                [
+                    sym("!="),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_dio_fast_inited"]], 0],
+                    0
+                ],
+                [sym("ret"), -1]
+            ],
+            [
+                sym("if"),
+                [
+                    sym("!="),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_node_listen_claimed"]], 0],
+                    0
+                ],
+                [sym("ret"), -1]
+            ],
+            [
+                sym("let"),
+                [[sym("bk"), sym("i64"), [sym("sym-addr"), "rt_peer_buckets"]], [sym("b"), sym("i64"), 0]],
+                [
+                    sym("while"),
+                    [sym("<"), sym("b"), 256],
+                    [
+                        sym("if"),
+                        [
+                            sym("!="),
+                            [
+                                sym("load-acq"),
+                                sym("i64"),
+                                [sym("i64->ptr"), [sym("+"), sym("bk"), [sym("shl"), sym("b"), 3]]],
+                                0
+                            ],
+                            0
+                        ],
+                        [sym("ret"), -1]
+                    ],
+                    [sym("set!"), sym("b"), [sym("+"), sym("b"), 1]]
+                ]
+            ],
+            [sym("tailcall"), "rt_lib_shutdown"]
         ]
     ]
 
@@ -12841,7 +13037,8 @@ def xa_acr_rt_expected_sigs():
             ["rt_acr_recv", None, ["val"]],
             ["rt_acr_recv_timeout", ["val"], ["val"]],
             ["rt_acr_recv_mbox_raw", ["val"], ["val"]],
-            ["rt_acr_monitor", ["val"], ["val"]]
+            ["rt_acr_monitor", ["val"], ["val"]],
+            ["rt_acr_lib_shutdown", None, ["i64"]]
         ],
         xa_acr_links_expected_sigs()
     )

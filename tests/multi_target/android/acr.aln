@@ -1,0 +1,227 @@
+;;; tests/multi_target/android/acr.aln -- Android --acr green-actor fixture (android_acr_arm64 / android_acr_x64)
+;;; Exercises the ACR M:N scheduler on Bionic pthreads: a 256-actor spawn/send/recv fanout, a 2000-round ping-pong
+;;; with list payloads, t01-style closure capture copying under a child GC, recv-timeout timers on the epoll reactor,
+;;; TCP echo on 127.0.0.1 (ephemeral port) and AF_UNIX echo between green actors, and several scheduler OS threads
+;;; proven through /proc. Prints one OK/BAD line per check and ACR:PASS or ACR:FAIL.
+
+(import acr_net)
+
+;; Print one check line and return the updated failure count.
+(def- acr-ok ((bad i64) (name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "OK " "BAD ") name))
+    (if ok bad (fx+ bad 1))))
+
+;; Scratch directory: argv[1] when given, else /data/local/tmp on Android, else /tmp.
+(def- acr-tmp-dir () -> str (!io !fs-ro)
+  (let ((av (sys-argv)))
+    (cond
+      ((fx> (len av) 1) (nth 1 av))
+      ((not (null (sys-stat "/data/local/tmp"))) "/data/local/tmp")
+      (t "/tmp"))))
+
+;; Fanout child: reply (i . i*i+1) to the parent.
+(def- acr-sq-actor ((parent pid) (i i64)) !actors
+  (send parent (cons i (fx+ (fx* i i) 1))))
+
+;; Spawn n fanout children.
+(def- acr-spawn-n ((me pid) (i i64) (n i64)) -> i64 !actors
+  (if (fx>= i n)
+    n
+    (progn
+      (spawn acr-sq-actor (list me i))
+      (acr-spawn-n me (fx+ i 1) n))))
+
+;; Collect n fanout replies, summing their values.
+(def- acr-collect ((n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0)
+    acc
+    (let ((r (recv-timeout 20000)))
+      (if (pairp r)
+        (acr-collect (fx- n 1) (fx+ acc (cdr (cdr r))))
+        -1))))
+
+;; Expected fanout sum: sum over i < n of i*i + 1.
+(def- acr-expect ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (acr-expect (fx+ i 1) n (fx+ acc (fx+ (fx* i i) 1)))))
+
+;; Echo n messages back to parent verbatim.
+(def- acr-echo ((parent pid) (n i64)) !actors
+  (if (fx<= n 0)
+    nil
+    (progn
+      (send parent (recv))
+      (acr-echo parent (fx- n 1)))))
+
+;; Run ping-pong rounds against peer; returns the number of matching round trips.
+(def- acr-rounds ((peer pid) (i i64) (n i64) (good i64)) -> i64 !actors
+  (if (fx>= i n)
+    good
+    (let* ((payload (list 'round i (fx* i i) (cat "r-" (str i))))
+           (_s (send peer payload))
+           (reply (recv)))
+      (acr-rounds peer (fx+ i 1) n (if (equal reply payload) (fx+ good 1) good)))))
+
+;; Transient nursery garbage so the child actor runs a minor GC before reading its captures.
+(def- acr-churn ((n i64) acc)
+  (if (fx<= n 0)
+    (length acc)
+    (acr-churn (fx- n 1) (cons (list n n n n) (if (fx= (fxand n 63) 0) nil acc)))))
+
+;; t01-style capture copy: the child reads and updates copies of captured heap values after a GC.
+(def- acr-capture ((me pid)) -> bool !actors
+  (let* ((cap-num 777)
+         (cap-str "captured-text")
+         (cap-list '(10 20 30))
+         (cap-vec (vec 1 2 3))
+         (_c (spawn (lambda (parent)
+                      (let* ((_gc (acr-churn 4000 nil))
+                             (v2 (vec-set cap-vec 1 999)))
+                        (send parent (list cap-num (cat cap-str "!") (cons 0 cap-list) v2))))
+                    (list me)))
+         (r (recv)))
+    (and (equal r (list 777 "captured-text!" '(0 10 20 30) (vec 1 999 3)))
+         (equal cap-vec (vec 1 2 3)) (equal cap-list '(10 20 30)))))
+
+;; Timer child: wait 30 ms on an empty mailbox (reactor timer), then report 'late.
+(def- acr-late ((parent pid)) !actors
+  (let ((r (recv-timeout 30)))
+    (send parent (if (null r) 'late 'early))))
+
+;; recv-timeout contract: nil on an empty mailbox, (ok . msg) once a timed sender fires after >= 25 ms.
+(def- acr-timers ((me pid)) -> bool (!io !actors)
+  (let* ((t0 (acr_net/acr-monotonic-ns))
+         (e0 (null (recv-timeout 0)))
+         (e1 (null (recv-timeout 15)))
+         (_c (spawn acr-late (list me)))
+         (r (recv-timeout 5000))
+         (dt (fx- (acr_net/acr-monotonic-ns) t0)))
+    (and e0 e1 (pairp r) (eq (cdr r) 'late) (fx>= dt 25000000))))
+
+;; TCP echo server: accept n connections, echo one message each.
+(def- acr-tcp-server ((lfd i64) (n i64) (parent pid)) (!io !actors)
+  (if (fx<= n 0)
+    (send parent 'tcp-srv-done)
+    (let ((cfd (acr_net/acr-tcp-accept lfd 15000)))
+      (if (null cfd)
+        (send parent 'tcp-srv-fail)
+        (let ((m (acr_net/acr-tcp-read cfd 4096 10000)))
+          (if (stringp m) (acr_net/acr-tcp-write cfd (cat "echo:" m) 10000) nil)
+          (acr_net/acr-tcp-close cfd)
+          (acr-tcp-server lfd (fx- n 1) parent))))))
+
+;; TCP client: connect to 127.0.0.1:port, send one message, report whether the echo matched.
+(def- acr-tcp-client ((port i64) (cid i64) (parent pid)) (!io !actors)
+  (let ((fd (acr_net/acr-tcp-connect "127.0.0.1" port 10000)))
+    (if (null fd)
+      (send parent (cons 'tcp nil))
+      (let* ((msg (cat "hello-" (str cid)))
+             (_w (acr_net/acr-tcp-write fd msg 10000))
+             (r (acr_net/acr-tcp-read fd 4096 10000)))
+        (acr_net/acr-tcp-close fd)
+        (send parent (cons 'tcp (equal r (cat "echo:" msg))))))))
+
+;; Collect n (tag . ok) replies; returns the number that succeeded.
+(def- acr-tally ((n i64) (good i64)) -> i64 !actors
+  (if (fx<= n 0)
+    good
+    (let ((r (recv-timeout 20000)))
+      (cond
+        ((not (pairp r)) good)
+        ((and (pairp (cdr r)) (eq (cdr (cdr r)) t)) (acr-tally (fx- n 1) (fx+ good 1)))
+        ((symbolp (cdr r)) (acr-tally n good))
+        (t (acr-tally (fx- n 1) good))))))
+
+;; 8 TCP clients against an epoll-reactor server on an ephemeral 127.0.0.1 port.
+(def- acr-tcp ((me pid)) -> bool (!io !actors)
+  (let ((lp (acr_net/acr-tcp-listen 0)))
+    (if (not (pairp lp))
+      nil
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (_s (spawn acr-tcp-server (list lfd 8 me)))
+             (_c (acr-spawn-tcp port 0 8 me))
+             (good (acr-tally 8 0)))
+        (acr_net/acr-tcp-close lfd)
+        (fx= good 8)))))
+
+;; Spawn n TCP clients.
+(def- acr-spawn-tcp ((port i64) (i i64) (n i64) (me pid)) (!io !actors)
+  (if (fx>= i n)
+    t
+    (progn
+      (spawn acr-tcp-client (list port i me))
+      (acr-spawn-tcp port (fx+ i 1) n me))))
+
+;; AF_UNIX echo handler for one accepted connection.
+(def- acr-ux-handler ((ch i64)) (!net !actors)
+  (let ((line (unix-read-line ch)))
+    (if (stringp line) (unix-write ch (cat "ECHO:" line "\n")) nil)
+    (unix-close ch)))
+
+;; AF_UNIX accept loop for n connections.
+(def- acr-ux-server ((lh i64) (n i64)) (!net !actors)
+  (if (fx<= n 0)
+    t
+    (let ((ch (unix-accept lh)))
+      (if (null ch) nil (spawn acr-ux-handler (list ch)))
+      (acr-ux-server lh (fx- n 1)))))
+
+;; AF_UNIX client actor.
+(def- acr-ux-client ((path str) (cid i64) (parent pid)) (!net !actors)
+  (let ((ch (unix-connect path)))
+    (if (null ch)
+      (send parent (cons 'ux nil))
+      (let* ((msg (cat "ux-" (str cid)))
+             (_w (unix-write ch (cat msg "\n")))
+             (r (unix-read-line-bounded ch 4096 5000)))
+        (unix-close ch)
+        (send parent (cons 'ux (equal r (cat "ECHO:" msg))))))))
+
+;; Spawn n AF_UNIX clients.
+(def- acr-spawn-ux ((path str) (i i64) (n i64) (me pid)) (!net !actors)
+  (if (fx>= i n)
+    t
+    (progn
+      (spawn acr-ux-client (list path i me))
+      (acr-spawn-ux path (fx+ i 1) n me))))
+
+;; 8 AF_UNIX green-actor clients against a green-actor server under tmp.
+(def- acr-ux ((me pid) (tmp str)) -> bool (!net !fs !fs-ro !actors)
+  (let* ((path (cat tmp "/alien_acr.sock"))
+         (_u (if (null (sys-stat path)) t (sys-unlink path)))
+         (lh (unix-listen path)))
+    (if (null lh)
+      nil
+      (let* ((_s (spawn acr-ux-server (list lh 8)))
+             (_c (acr-spawn-ux path 0 8 me))
+             (good (acr-tally 8 0)))
+        (unix-close lh)
+        (sys-unlink path)
+        (fx= good 8)))))
+
+;; Decimal value after "Threads:" in /proc/self/status (0 when unreadable).
+(def- acr-status-threads () -> i64 !fs-ro
+  (let* ((s (if (null (sys-stat "/proc/self/status")) "" (read-file "/proc/self/status")))
+         (i (string-find s "Threads:" 0)))
+    (if (fx< i 0) 0 (int (sub s (fx+ i 9) (fx+ i 14))))))
+
+;; Entry point: run every check and exit 0 only when all pass.
+(def xa-cli-main () (!io !fs !fs-ro !net !actors)
+  (let* ((me (self))
+         (tmp (acr-tmp-dir))
+         (_n (acr-spawn-n me 0 256))
+         (fan (acr-collect 256 0))
+         (b0 (acr-ok 0 "256 green actors spawn/send/recv fanout" (fx= fan (acr-expect 0 256 0))))
+         (peer (spawn acr-echo (list me 2000)))
+         (good (acr-rounds peer 0 2000 0))
+         (b1 (acr-ok b0 "2000-round ping-pong with list payloads" (fx= good 2000)))
+         (b2 (acr-ok b1 "closure capture copy under a child GC" (acr-capture me)))
+         (b3 (acr-ok b2 "recv-timeout timers (epoll reactor)" (acr-timers me)))
+         (b4 (acr-ok b3 "TCP 127.0.0.1 ephemeral-port echo, 8 green clients" (acr-tcp me)))
+         (b5 (acr-ok b4 "AF_UNIX echo, 8 green clients" (acr-ux me tmp)))
+         (nthr (acr-status-threads))
+         (_p (print (cat "THREADS:" (str nthr))))
+         (b6 (acr-ok b5 "ACR scheduler + reactor run on several Bionic pthreads" (fx>= nthr 3))))
+    (print (if (fx= b6 0) "ACR:PASS" "ACR:FAIL"))
+    (if (fx= b6 0) 0 1)))

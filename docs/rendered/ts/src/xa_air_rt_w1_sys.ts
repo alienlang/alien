@@ -7876,6 +7876,7 @@ export function xaAirRtW1sGcArenaRoutines(): unknown {
           [sym("alt_e"), sym("i64"), [sym("tc-load"), sym("old-alt-end")]],
           [sym("maj_req"), sym("i64"), [sym("tc-load"), sym("is-major")]]
         ],
+        [sym("tc-store"), sym("is-major"), 0n],
         [
           sym("if"),
           [
@@ -8052,7 +8053,6 @@ export function xaAirRtW1sGcArenaRoutines(): unknown {
                 [sym("tc-store"), sym("old-alt-start"), sym("ns")],
                 [sym("tc-store"), sym("old-alt-end"), sym("ne")],
                 [sym("tc-store"), sym("old-bump"), 0n],
-                [sym("tc-store"), sym("is-major"), 0n],
                 [sym("tc-store"), sym("remset-count"), 0n],
                 [sym("tc-store"), sym("gc-minor-cnt"), [sym("+"), [sym("tc-load"), sym("gc-minor-cnt")], 1n]],
                 [sym("tc-store"), sym("gc-bytes-live"), [sym("-"), sym("new_hp"), sym("to_s")]],
@@ -8425,7 +8425,6 @@ export function xaAirRtW1sGcArenaRoutines(): unknown {
                   [sym("tc-store"), sym("gc-bytes-live"), sym("live_o")]
                 ],
                 [sym("tc-store"), sym("remset-count"), 0n],
-                [sym("tc-store"), sym("is-major"), 0n],
                 [sym("tc-store"), sym("gc-major-cnt"), [sym("+"), [sym("tc-load"), sym("gc-major-cnt")], 1n]],
                 [
                   sym("if"),
