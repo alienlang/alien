@@ -3,12 +3,13 @@
 ;;; Live x86-64 Linux C hosts (gcc -O2 -pthread) for C1 (runtime threads are real pthreads: per-thread TLS, errno and
 ;;; malloc tcache; concurrent host threads each own an actor mailbox; actor C calls see the host gs:), H1
 ;;; (alien_lib_shutdown joins library threads across dlopen/dlclose cycles; a failed alien_lib_init stops the threads
-;;; its init code started before releasing anything they use), H3 (BigInt runtime roots, export-c needs --lib, no
-;;; unresolved internal symbols), H4 (catch-return in .o objects), M2 (1023-byte error clamp), M3 (catch records survive
-;;; nested C->Alien callbacks), M4 (re-entrant init fails closed, never deadlocks), M5 (ARCH_GET_GS), M6 (bool returns
-;;; use the low byte), M7 (c-str scratch arena; buffers released when an xa-try catches a trap mid-marshaling and at
-;;; actor exit), M11 (target-denied builtins are refused even when passed as values to callees that never invoke them),
-;;; plus H2 symbol and --lib-prefix rejects and compile-only AArch64 ELF64 / Mach-O checks.
+;;; its init code started before releasing anything they use), H3 (BigInt runtime roots, standalone export-c
+;;; defines rt_lib_enter, no unresolved internal symbols), H4 (catch-return in .o objects), M2 (1023-byte error clamp),
+;;; M3 (catch records survive nested C->Alien callbacks), M4 (re-entrant init fails closed, never deadlocks), M5
+;;; (ARCH_GET_GS), M6 (bool returns use the low byte), M7 (c-str scratch arena; buffers released when an xa-try catches
+;;; a trap mid-marshaling and at actor exit), M11 (target-denied builtins are refused even when passed as values to
+;;; callees that never invoke them), plus H2 symbol and --lib-prefix rejects and compile-only AArch64 ELF64 / Mach-O
+;;; checks.
 ;;; Usage: [ALIEN_MT_TMPDIR=dir] ./tests/multi_target/e2e_mt_harden_r15_test.aln
 
 (import exp.str :as s)
@@ -965,11 +966,12 @@
            (_wp (write-file pos-src "(def f ((x i64)) -> i64 x)\n(export-c \"my_malloc_stats\" f ((x i64)) -> i64)\n"))
            (rpos (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/h2_pos.o") "--lib" "--file" pos-src) ""))
            (st2 (h-check st1 "H2-non-reserved-export-compiles" (fx= (nth 0 rpos) 0)))
-           ;; H3: export-c without --lib is rejected at compile time (no undefined rt_lib_enter import).
+           ;; H3: a standalone (non --lib) export-c object leaves no undefined rt_lib_enter import: it defines its own
+           ;; main-thread rt_lib_enter stub, and the compile-time undefined-internal-symbol check would reject it otherwise.
            (nl-src (cat tmp "/h3_nolib.aln"))
            (_wn (write-file nl-src "(def f ((x i64)) -> i64 x)\n(export-c \"nolib_f\" f ((x i64)) -> i64)\n"))
            (rnl (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/h3_nolib.o") "--file" nl-src) ""))
-           (st3 (h-check st2 "H3-export-c-requires-lib" (h-fail-with-p rnl "export-c requires --lib")))
+           (st3 (h-check st2 "H3-standalone-export-c-defines-rt-lib-enter" (fx= (nth 0 rnl) 0)))
            ;; M11: functions are pure by default, so declaring !ffi in a static ELF build is rejected up front.
            (sf-src (cat tmp "/m11_static_ffi.aln"))
            (_wsf (write-file sf-src "(def f ((x i64)) -> i64 !ffi x)\n(def main () -> i64 (f 1))\n"))
