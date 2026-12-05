@@ -198,6 +198,11 @@ static uint32_t rt_shm_handle_bin_upload(RtState *st, const uint8_t *req, uint32
     if ((size_t)(req_len - 12u) != expected) {
         return rt_shm_write_text(resp, resp_cap, "ERR 0 0 ERR_INVALID_ARG binary upload byte size mismatch\n");
     }
+    /* This frame bypasses handle_line, so it repeats the UPLOAD_INLINE/UPLOAD capture check
+     * before allocating anything: memset nodes cannot record a larger upload. */
+    if (st->is_cuda && st->cu.is_capturing && !rt_cuda_upload_capturable(expected)) {
+        return rt_shm_write_text(resp, resp_cap, "ERR 0 0 ERR_CAPTURE " RT_CGRAPH_NO_UPLOAD "\n");
+    }
     uint64_t h = 0;
     char errbuf[256] = {0};
     int slot = rt_alloc_slot_ex(st, dt, (int64_t)numel_u64, false, &h, errbuf, sizeof(errbuf));
@@ -236,6 +241,9 @@ static uint32_t rt_shm_handle_bin_download(RtState *st, const uint8_t *req, uint
     const char *err_msg = NULL;
     if (st->poisoned) {
         err_msg = "ERR_SESSION_POISONED session is poisoned";
+    } else if (st->cu.is_capturing) {
+        /* As handle_line refuses DOWNLOAD*: the readback would sync the capturing stream. */
+        err_msg = "ERR_CAPTURE " RT_CGRAPH_NO_DOWNLOAD;
     } else if (req_len != 12u) {
         err_msg = "ERR_PARSE binary download expects 12-byte request";
     } else {
@@ -273,6 +281,20 @@ static uint32_t rt_shm_handle_bin_download(RtState *st, const uint8_t *req, uint
     if (elen > (size_t)resp_cap - 1u) elen = (size_t)resp_cap - 1u;
     if (elen > 0) memcpy(resp + 1, err_msg, elen);
     return (uint32_t)(1u + elen);
+}
+
+/* A failed binary frame ends an open capture, as send_err does for a failed text request (the
+ * graph would silently lack the frame's work), and its error text (a "\n"-terminated line when
+ * text is set) gets the same note when it fits. Returns the response length. */
+static uint32_t rt_shm_note_capture_abort(RtState *st, uint8_t *resp, uint32_t n, uint32_t cap, bool text) {
+    if (!rt_cgraph_abort_capture(st)) return n;
+    static const char note[] = " (CUDA Graph capture aborted)";
+    uint32_t body = (text && n > 0u && resp[n - 1u] == '\n') ? n - 1u : n;
+    if ((uint64_t)body + (sizeof(note) - 1u) + (text ? 1u : 0u) > (uint64_t)cap) return n;
+    memcpy(resp + body, note, sizeof(note) - 1u);
+    body += (uint32_t)(sizeof(note) - 1u);
+    if (text) resp[body++] = '\n';
+    return body;
 }
 
 /* Checks whether the paired AF_UNIX client socket has closed or errored. */
@@ -368,11 +390,17 @@ static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *st
 
         if (rlen > 0 && req_buf[0] == RT_SHM_BIN_UPLOAD) {
             uint32_t n = rt_shm_handle_bin_upload(st, req_buf, rlen, resp_buf, st->shm_resp_cap);
+            if (n >= 4u && memcmp(resp_buf, "ERR ", 4) == 0) {
+                n = rt_shm_note_capture_abort(st, resp_buf, n, st->shm_resp_cap, true);
+            }
             rt_shm_publish_resp(hdr, n);
             continue;
         }
         if (rlen > 0 && req_buf[0] == RT_SHM_BIN_DOWNLOAD) {
             uint32_t n = rt_shm_handle_bin_download(st, req_buf, rlen, resp_buf, st->shm_resp_cap);
+            if (n >= 1u && resp_buf[0] == RT_SHM_BIN_ERR) {
+                n = rt_shm_note_capture_abort(st, resp_buf, n, st->shm_resp_cap, false);
+            }
             rt_shm_publish_resp(hdr, n);
             continue;
         }

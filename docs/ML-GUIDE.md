@@ -792,6 +792,18 @@ GUIDE_06_OK
 
 Notice `active_handles=0`: no handles existed before the example entered the epoch, and it exports none. `rt/with-ml-epoch` retires non-exported handles created by its body; it does not retire handles from outer epochs. On CUDA, reusable buffers go back to the session's stream-ordered pool.
 
+### 2.5 CUDA Graph Capture and Replay (`exp.ml.cuda_graph`)
+
+`cg-begin!` / `cg-end!` / `cg-run!` / `cg-free!` wrap the daemon's `CGRAPH_*` verbs: work issued between `cg-begin!` and `cg-end!` is recorded (not executed) and replayed by each `cg-run!`. The capture contract:
+
+- An allocation that misses the session pool may `cuMemAlloc` mid-capture: the daemon switches its thread to relaxed capture mode for the call. `cg-end!` returns an opaque graph ID (never reused) and hands the session's scratch pool, plus every buffer freed mid-capture, to the graph until `cg-free!`.
+- Keep every tensor that is live at `cg-end!` alive until the last replay. Once one of them is freed, `cg-run!` refuses with `ERR_STALE_HANDLE`, so a replay can never write into memory a later tensor reuses.
+- Any request that fails mid-capture aborts the capture and leaves the session usable: its error ends with `(CUDA Graph capture aborted)` and the next `cg-end!` reports `no active CUDA Graph capture`. Requests CUDA cannot capture fail this way: `SYNC` and `DIST_*` with `ERR_INVALID_ARG`; checked kernel launches, `DOWNLOAD` / `DOWNLOAD_INLINE`, uploads too large to record as memset nodes (over 1 KiB, or over 256 bytes when the size is not a multiple of 4), `FILL` patterns that would need a host copy, and `PLAN_FREE` of a plan that owns its own CUDA Graph with `ERR_CAPTURE`; `PADDED_TO_JAGGED` and `UNIQUE_CONSECUTIVE`, which read device data back to the host, with `ERR_UNSUPPORTED`. The binary upload and download frames of the default shared-memory transport follow the same rules. Upload such data before `cg-begin!`. `CGRAPH_FREE` of another graph is allowed mid-capture.
+- `BATCH_RUN` and `PLAN_RUN` are recorded without their commit synchronization.
+- With `ALIEN_ML_PLAN_CGRAPH=1`, `PLAN_RUN` also captures a static plan into its own graph on first use and replays it afterwards. Inside a `cg-begin!` capture it does neither, because both synchronize: the plan runs eagerly and is recorded into the caller's graph. If a plan's own capture fails, that request reruns eagerly and the plan stays eager.
+
+The mock driver in `ext/ml/mock_libcuda.c` models these rules (recorded nodes, replay, capture modes, and capture invalidation on forbidden calls), and `tests/ml/m9_cgraph_ptx_audit_test.aln` exercises them.
+
 ---
 
 ## Track 3: For Distributed Systems Engineers

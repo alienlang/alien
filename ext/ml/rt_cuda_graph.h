@@ -29,6 +29,19 @@ static void rt_cgraph_mark_failed(RtState *st) {
     }
 }
 
+/* True iff rt_cuda_upload_bytes_cap_safe below can record an nbytes upload as memset nodes
+ * (aligned words up to 1 KiB, or bytes up to 256), so a larger upload is refused up front
+ * during capture instead of allocating a slot and then failing. */
+static bool rt_cuda_upload_capturable(size_t nbytes) {
+    return nbytes == 0 || ((nbytes % 4) == 0 && nbytes <= 1024) || nbytes <= 256;
+}
+
+/* Capture refusals shared by the text verbs and the SHM binary frames (code ERR_CAPTURE; the
+ * failed request then aborts the capture). A readback synchronizes the stream, which CUDA
+ * forbids mid-capture, so it is refused instead of being reported as a poisoned session. */
+#define RT_CGRAPH_NO_DOWNLOAD "download is not allowed during CUDA Graph capture"
+#define RT_CGRAPH_NO_UPLOAD "upload too large to capture in a CUDA Graph (upload before CGRAPH_BEGIN)"
+
 /* Capture constants by value. A synchronous host copy during capture can
  * invalidate the stream; an async copy would retain the caller's temporary. */
 static CUresult rt_cuda_upload_bytes_cap_safe(RtState *st, CUdeviceptr dst,

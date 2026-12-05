@@ -895,8 +895,17 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
         return true;
     }
 
-    /* Nonzero 64-bit patterns: fast stream-ordered PTX fill on real CUDA (100% CUDA-Graph-capturable!). */
+    /* Nonzero 64-bit patterns: fast stream-ordered PTX fill on real CUDA (100% CUDA-Graph-capturable!).
+     * The built-in module targets sm_80; when it cannot load, fall back to the paths below. */
+    bool fill_kernel = false;
     if (es == 8 && !st->cu.is_mock) {
+        fill_kernel = rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz);
+        if (!fill_kernel) {
+            errcode[0] = '\0';
+            if (errsz > 0) errbuf[0] = '\0';
+        }
+    }
+    if (fill_kernel) {
         uint64_t u64 = 0;
         memcpy(&u64, elem, 8);
         if (!rt_cuda_fill_u64_async(st, out->dev_ptr, u64, (uint64_t)numel, errcode, errbuf, errsz)) {
@@ -925,6 +934,14 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
             }
         }
         return true;
+    }
+    if (st->cu.is_capturing) {
+        /* The legacy-stream HtoD fallback below would invalidate the capture. */
+        rt_free_slot_idx(st, slot);
+        *out_h = 0;
+        strcpy(errcode, "ERR_CAPTURE");
+        snprintf(errbuf, errsz, "this FILL pattern cannot be captured in a CUDA Graph");
+        return false;
     }
     uint8_t chunk[8192];
     size_t chunk_elems = sizeof(chunk) / es;
@@ -2225,6 +2242,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
         send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "session is poisoned");
         return true;
     }
+    if (st->cu.is_capturing && (strcmp(verb, "DOWNLOAD") == 0 || strcmp(verb, "DOWNLOAD_INLINE") == 0)) {
+        send_err(fd, req_id, 0, "ERR_CAPTURE", RT_CGRAPH_NO_DOWNLOAD);
+        return true;
+    }
 
     if (strcmp(verb, "BATCH_INLINE") == 0) {
         size_t rlen = strlen(rest);
@@ -2639,6 +2660,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
             }
             tmp[i] = (uint8_t)((hi << 4) | lo);
         }
+        if (st->is_cuda && st->cu.is_capturing && !rt_cuda_upload_capturable(expected)) {
+            send_err(fd, req_id, 0, "ERR_CAPTURE", RT_CGRAPH_NO_UPLOAD);
+            return true;
+        }
         uint64_t h = 0;
         char errbuf[256];
         int slot = rt_alloc_slot_ex(st, dt, numel, false, &h, errbuf, sizeof(errbuf));
@@ -2767,6 +2792,11 @@ static bool handle_line(RtState *st, int fd, char *line) {
         if (__builtin_mul_overflow((size_t)numel, rt_dtype_size(dt), &expected) || len != expected) {
             close(ufd);
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "upload byte size mismatch");
+            return true;
+        }
+        if (st->is_cuda && st->cu.is_capturing && !rt_cuda_upload_capturable(len)) {
+            close(ufd);
+            send_err(fd, req_id, 0, "ERR_CAPTURE", RT_CGRAPH_NO_UPLOAD);
             return true;
         }
         uint64_t h = 0;
@@ -3065,6 +3095,12 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown plan_id");
             return true;
         }
+        if (st->cu.is_capturing && rt_plan_owns_cg(pl)) {
+            /* Releasing the plan's own CUDA Graph buffers would cuMemFree mid-capture. */
+            send_err(fd, req_id, 0, "ERR_CAPTURE",
+                     "PLAN_FREE of a plan that owns a CUDA Graph is not allowed during CUDA Graph capture");
+            return true;
+        }
         st->plans[plan_id & (RT_MAX_PLANS - 1)] = NULL;
         rt_plan_free_with_cg(st, pl);
         send_ok(fd, req_id, NULL);
@@ -3263,7 +3299,11 @@ static bool handle_line(RtState *st, int fd, char *line) {
         send_ok(fd, req_id, NULL);
         return true;
     }
-    if (strcmp(verb, "TBE_BWD_ADAGRAD") == 0 && !(st->is_cuda && ntoks == 25)) {
+    /* TBE_BWD_ADAGRAD and TBE_FWD have two wire forms: the CPU op (18 and 12 tokens) and the
+     * fused CUDA verb (25 and 14 tokens, rt_cuda_ext_dispatch). Route by arity, not session
+     * type, so a CUDA-form call on a CPU session gets ERR_INVALID_ARG (its slots are not CUDA)
+     * and only a malformed argument count gets ERR_PARSE. */
+    if (strcmp(verb, "TBE_BWD_ADAGRAD") == 0 && ntoks != 25) {
         if (ntoks != 18) {
             send_err(fd, req_id, 0, "ERR_PARSE", "TBE_BWD_ADAGRAD expects 15 args");
             return true;
@@ -3352,7 +3392,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         send_ok(fd, req_id, payload);
         return true;
     }
-    if (is_compute_verb(verb) && !(st->is_cuda && strcmp(verb, "TBE_FWD") == 0 && ntoks == 14)) {
+    if (is_compute_verb(verb) && !(strcmp(verb, "TBE_FWD") == 0 && ntoks == 14)) {
         uint64_t out_h = 0;
         char errcode[64] = {0}, errbuf[256] = {0};
         if (!exec_compute_op(st, toks + 2, ntoks - 2, false, NULL, 0, &out_h, errcode, errbuf, sizeof(errbuf))) {

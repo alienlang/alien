@@ -23,9 +23,11 @@
        "struct CUstream_st { int unused; };\n"
        "struct CUgraph_st { int unused; };\n"
        "struct CUgraphExec_st { int unused; };\n"
+       "struct CUmod_st { int unused; };\n"
        "static struct CUstream_st stream;\n"
        "static struct CUgraph_st graph;\n"
        "static struct CUgraphExec_st exec;\n"
+       "static struct CUmod_st recsys;\n"
        "static int destroys, launches, fail_at;\n"
        "static bool capture_invalid, fail_instantiate, fail_sync;\n"
        "static CUresult sync_mock(CUstream s) { assert(s == &stream); return fail_sync ? 1 : 0; }\n"
@@ -61,6 +63,7 @@
        "  st->cu.cuGraphDestroy = destroy_graph_mock; st->cu.cuGraphExecDestroy = destroy_exec_mock;\n"
        "  st->cu.cuGraphLaunch = launch_mock; st->cu.cuMemcpyHtoD_v2 = upload_mock;\n"
        "  st->cu.cuMemsetD32Async = memset_mock;\n"
+       "  st->cu.recsys_mod = &recsys; /* operand validation runs after the module is ensured */\n"
        "  st->active_handles = st->last_new_slot = 1;\n"
        "  st->slots[1] = (RtSlot){ .in_use = true, .is_cuda = true, .gen = 2, .dev_ptr = 256,\n"
        "                           .dtype = DT_F32, .numel = 4, .nbytes = 16 };\n"
@@ -70,16 +73,16 @@
        "  const uint8_t src[] = {0, 0x12, 0x34, 0x8a};\n"
        "  assert(rt_cuda_upload_bytes_cap_safe(st, 256, src, sizeof(src)) == CUDA_SUCCESS);\n"
        "  int id = rt_cgraph_end(st, code, msg, sizeof(msg)); assert(id > 0 && st->cu_pool_len == 0);\n"
-       "  assert(rt_cgraph_run(st, id, false, 8, code, msg, sizeof(msg)));\n"
+       "  assert(rt_cgraph_run(st, id, false, 8, false, code, msg, sizeof(msg)));\n"
        "  assert(launches == 8 && st->cuda_launches == 8);\n"
-       "  assert(!rt_cgraph_run(st, id, false, 0, code, msg, sizeof(msg)));\n"
+       "  assert(!rt_cgraph_run(st, id, false, 0, false, code, msg, sizeof(msg)));\n"
        "  assert(rt_cgraph_begin(st, code, msg, sizeof(msg)));\n"
        "  assert(!rt_cgraph_free(st, id, code, msg, sizeof(msg)) && destroys == 0);\n"
        "  capture_invalid = true;\n"
        "  assert(rt_cgraph_end(st, code, msg, sizeof(msg)) == -1 && !st->poisoned);\n"
        "  capture_invalid = false;\n"
        "  st->slots[1].gen = 3; ++st->cuda_reuses;\n"
-       "  assert(!rt_cgraph_run(st, id, false, 1, code, msg, sizeof(msg)));\n"
+       "  assert(!rt_cgraph_run(st, id, false, 1, false, code, msg, sizeof(msg)));\n"
        "  assert(strcmp(code, \"ERR_STALE_HANDLE\") == 0 && launches == 8);\n"
        "  assert(rt_cgraph_free(st, id, code, msg, sizeof(msg)));\n"
        "  assert(destroys == 1 && st->cu_pool_len == 1);\n"
@@ -100,10 +103,11 @@
        "  assert(!rt_recsys_copy_slice(st, true, &a, &a, 1, 2, 2, 0, code, msg, sizeof(msg)));\n"
        "  assert(!rt_recsys_adam_advance(st, &b, 0.9f, 0.99f, code, msg, sizeof(msg)));\n"
        "  fail_at = launches + 2;\n"
-       "  assert(!rt_cgraph_run(st, id2, false, 3, code, msg, sizeof(msg)) && st->poisoned);\n"
+       "  assert(!rt_cgraph_run(st, id2, false, 3, false, code, msg, sizeof(msg)) && st->poisoned);\n"
        "  assert(st->cuda_launches == 9 && st->cu_pool_len == 0);\n"
        "  assert(!rt_cgraph_free(st, id2, code, msg, sizeof(msg)) && destroys == 1);\n"
-       "  free(rt_cgraph_lookup(st, id2)->pinned_pool); free(st);\n"
+       "  RtCudaGraph *g2 = &st->cgraphs[rt_cgraph_lookup_slot(st, id2)];\n"
+       "  free(g2->pinned_pool); free(g2->ref_handles); free(g2->owned); free(st);\n"
        "  return 0;\n"
        "}\n"))
 
@@ -119,6 +123,9 @@
   (check "scatter product cannot wrap" (eq 'err (at (xa-try (lambda () (ops/cuda-op-scatter-add-grid 'f32 4294967296 1 4294967296 2))) 0))))
 
 ;; Runs the production RPC parser on a CPU session, so there is no GPU dependency.
+;; TBE_BWD_ADAGRAD and TBE_FWD are routed by wire arity: the fused CUDA forms (25 and 14 tokens)
+;; reach the CUDA verbs, which report ERR_NO_CUDA on a CPU session, the CPU forms (18 and 12 tokens)
+;; reach the CPU ops, and any other arity is a parse error (rev-4 R28 MED-1).
 (def- rpc! ((bin str)) -> bool (!io !net !exec !try)
   (let* ((sess (expect-ok "CPU daemon" (rt/rt-start bin "cpu")))
          (r (xa-try
@@ -128,15 +135,27 @@
                        (capture (cg/cg-begin! sess))
                        (run (cg/cg-run! sess 1 nil 0))
                        (copy (cg/cg-copy-into! sess h h))
-                       (tbe (cg/cg-tbe-bwd-adagrad! sess h h h h h h h h h h h h 1 1 4 1 0 nil 2 2 0.1 0.01)))
+                       (tbe (cg/cg-tbe-bwd-adagrad! sess h h h h h h h h h h h h 1 1 4 1 0 nil 2 2 0.1 0.01))
+                       (tbe-fwd (cg/cg-tbe-fwd! sess h h h h h 1 1 4 1 0 nil))
+                       (cpu-bwd (rt/rt-raw-rpc sess "V1 31 TBE_BWD_ADAGRAD 0 0 0 0 0 0 none 1 1 4 0.1 0.01 0.0 0 0"))
+                       (cpu-fwd (rt/rt-raw-rpc sess "V1 32 TBE_FWD 0 0 0 0 none 1 1 4 0"))
+                       (bad-bwd (rt/rt-raw-rpc sess "V1 33 TBE_BWD_ADAGRAD 0 0 0"))
+                       (bad-fwd (rt/rt-raw-rpc sess "V1 34 TBE_FWD 0 0 0")))
                   (check "no raw dtype framing" (eq 'err (car malformed)))
                   (check "CUDA unsupported on CPU" (s/contains (cdr capture) "ERR_UNSUPPORTED"))
                   (check "repeat zero rejected by client" (eq 'err (car run)))
                   (check "CPU tensors rejected for COPY_INTO" (eq 'err (car copy)))
-                  (check "long TBE RPC preserves wire arity" (s/contains (cdr tbe) "ERR_INVALID_ARG"))
+                  (check "long TBE RPC preserves wire arity" (s/contains (cdr tbe) "ERR_NO_CUDA"))
+                  (check "long TBE_FWD RPC preserves wire arity" (s/contains (cdr tbe-fwd) "ERR_NO_CUDA"))
+                  (check "18-token TBE_BWD_ADAGRAD reaches the CPU op"
+                         (s/contains (cdr cpu-bwd) "ERR_STALE_HANDLE stale TBE_BWD_ADAGRAD handle"))
+                  (check "12-token TBE_FWD reaches the CPU op" (s/contains (cdr cpu-fwd) "ERR_STALE_HANDLE"))
+                  (check "malformed TBE_BWD_ADAGRAD arity"
+                         (s/contains (cdr bad-bwd) "ERR_PARSE TBE_BWD_ADAGRAD expects 15 args"))
+                  (check "malformed TBE_FWD arity" (s/contains (cdr bad-fwd) "ERR_PARSE TBE_FWD expects 9 args"))
                   (expect-ok "session remains usable" (rt/rt-ping sess)))))))
     (expect-ok "stop CPU daemon" (rt/rt-stop sess))
-    (check "CPU RPC checks" (eq 'ok (at r 0)))))
+    (check (cat "CPU RPC checks: " (format-sexp r)) (eq 'ok (at r 0)))))
 
 ;; Builds the test fixture in a private directory and runs both execution layers.
 (def- run-host! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !net !exec !try)

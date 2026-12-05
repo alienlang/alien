@@ -1411,6 +1411,8 @@ static bool rt_recsys_copy_slice(RtState *st, bool to_3d, RtSlot *src, RtSlot *d
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
     const char *op = to_3d ? "COPY_2D_TO_3D" : "COPY_3D_TO_2D";
     if (B <= 0 || F <= 0 || D <= 0 || fidx < 0 || fidx >= F) return rt_rs_fail("bad COPY_SLICE args", errcode, errbuf, errsz);
+    /* The 2D and 3D views of one buffer overlap, so an in-place copy would race. */
+    if (src == dst) return rt_rs_fail("COPY_SLICE src and dst must be distinct slots", errcode, errbuf, errsz);
     int64_t n2 = rt_rs_mul3(B, D, 1), n3 = rt_rs_mul3(B, F, D);
     if (!rt_rs_slot_ok(src, DT_F32, to_3d ? n2 : n3, op, "src", errcode, errbuf, errsz) ||
         !rt_rs_slot_ok(dst, DT_F32, to_3d ? n3 : n2, op, "dst", errcode, errbuf, errsz)) {

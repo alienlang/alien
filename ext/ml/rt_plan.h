@@ -175,6 +175,11 @@ static void rt_plan_free_struct(RtCompiledPlan *pl) {
     free(pl);
 }
 
+/* True iff pl owns a CUDA Graph exec or device buffers, which freeing would cuMemFree. */
+static bool rt_plan_owns_cg(const RtCompiledPlan *pl) {
+    return pl->cg_exec || pl->cg_n_in > 0 || pl->cg_n_out > 0 || pl->cg_n_scratch > 0;
+}
+
 /* State-aware plan free (destroys any persistent CUDA Graph resources first). */
 static void rt_plan_free_with_cg(RtState *st, RtCompiledPlan *pl) {
     if (!pl) return;
@@ -1372,8 +1377,12 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
 
     /* ------------------------------------------------------------------
      * Fast path: CUDA Graph replay when a valid capture already matches.
+     * Inside a caller's CGRAPH_BEGIN capture (st->cu.is_capturing here) neither
+     * the replay nor the auto-capture below may run: both synchronize and the
+     * capture path also frees and allocates. The plan then runs eagerly and is
+     * recorded into the caller's graph, like BATCH_RUN.
      * ------------------------------------------------------------------ */
-    if (st->is_cuda && st->cu.loaded && pl->cgraph_enable && !pl->cg_disabled &&
+    if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable && !pl->cg_disabled &&
         rt_plan_cg_sig_match(pl, in_slots, (int)ni) &&
         rt_plan_ref_handles_live(st, pl)) {
         uint64_t fresh_out_h[RT_PLAN_MAX_IO] = {0};
@@ -1432,9 +1441,11 @@ cg_replay_fail:
     memset(reg_h, 0, (size_t)pl->n_ops * sizeof(uint64_t));
     bool mutated_ext = false;
     int failed_at = 0, n_written = 0;
-    bool do_capture = (st->is_cuda && st->cu.loaded && pl->cgraph_enable && !pl->cg_disabled &&
-                       rt_cgraph_supported(st) && pl->n_ops <= RT_MAX_POOL);
+    bool do_capture = (st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
+                       !pl->cg_disabled && rt_cgraph_supported(st) && pl->n_ops <= RT_MAX_POOL);
     bool capture_active = false;
+    /* Set once this run begins its own capture; the warm-up has then already run every op. */
+    bool capture_attempted = false;
     /* Synthetic input slots (CRITICAL-2 fix): during capture we never mutate caller
      * slots. Each cg_in_slot_ptrs[i] points at its own cg_in_slots_storage[i] so
      * aliasing caller inputs (e.g. in_h[0] == in_h[1] for mul(x, x)) still resolve
@@ -1550,6 +1561,7 @@ cg_replay_fail:
         if (prep_ok && st->cu.cuStreamBeginCapture_v2(st->cu.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) == CUDA_SUCCESS) {
             st->cu.is_capturing = true;
             capture_active = true;
+            capture_attempted = true;
         } else {
             prep_ok = false;
         }
@@ -1564,6 +1576,7 @@ cg_replay_fail:
     /* Execute every op. In capture mode we skip the usual expiry so that no slot
      * dev_ptr captured inside the graph gets recycled; we detach and retain them
      * as cg_scratch/cg_out buffers right after cuStreamEndCapture. */
+plan_exec:
     for (int i = 0; i < pl->n_ops; ++i) {
         failed_at = i;
         uint64_t out_h = 0;
@@ -1731,7 +1744,10 @@ cg_replay_fail:
 
     /* Eager CUDA / CPU path (no capture). Original expiry + output return flow. */
     if (st->is_cuda && st->cu.loaded) {
-        if (rt_cuda_sync(st) != CUDA_SUCCESS) {
+        /* Mid-capture nothing executes and a sync would fail, so (like handle_batch_run_buf)
+         * skip it: expired intermediates go to cu_pool, which CGRAPH_END pins to the graph,
+         * so no later allocation can alias them. */
+        if (!st->cu.is_capturing && rt_cuda_sync(st) != CUDA_SUCCESS) {
             failed_at = pl->n_ops;
             strcpy(errcode, "ERR_CUDA");
             strcpy(errbuf, "CUDA plan commit sync failed");
@@ -1789,9 +1805,21 @@ plan_failed:
         pl->cg_disabled = true;
     }
     cg_in_slot_ptrs_for_exec = NULL;
-    if (st->is_cuda && st->cu.loaded && !st->poisoned) (void)rt_cuda_sync(st);
+    /* The plan's own capture has ended above, so is_capturing now means a caller's
+     * CGRAPH_BEGIN capture: never sync it (the error reply below aborts it). */
+    if (st->is_cuda && st->cu.loaded && !st->poisoned && !st->cu.is_capturing) (void)rt_cuda_sync(st);
     for (int j = 0; j < n_written; ++j) {
         if (reg_h[j]) rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
+    }
+    if (capture_attempted && !mutated_ext && !st->poisoned) {
+        /* Every op already ran in the warm-up, so this failure is specific to the capture
+         * (e.g. an op that refuses to be recorded): rerun the request eagerly instead of
+         * failing it. The inputs are untouched and nothing was donated yet. */
+        capture_attempted = false;
+        memset(reg_h, 0, (size_t)pl->n_ops * sizeof(uint64_t));
+        n_written = 0;
+        failed_at = 0;
+        goto plan_exec;
     }
     if (mutated_ext || st->poisoned) {
         st->poisoned = true;

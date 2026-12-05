@@ -945,6 +945,13 @@
       ((eq family 'fused)        (fz/fzplan-name arg1))
       (t "")))
 
+  ;; Returns ml-run!'s load and cache name for an op kernel: the entry name plus a reserved "_xrtk"
+  ;; suffix, so KERNEL_LIST reuse never picks up a user-loaded (e.g. checked, extra-param) catalog
+  ;; kernel with the same entry name, while the family prefixes the memory planner matches remain.
+  (def- cuda-op-cache-name ((family sym) (arg1 any) (arg2 any)) -> str
+    (let ((base (cuda-op-entry-name family arg1 arg2)))
+      (if (fx> (len base) 0) (cat base "_xrtk") "")))
+
   ;; Looks up a CUDA op kernel in LowerState kcache (syncing loaded daemon kernels once per batch).
   (def- cuda-ensure-kernel! ((sess rt/RtSession)
                              (st LowerState)
@@ -952,7 +959,7 @@
                              (family sym)
                              (arg1 any)
                              (arg2 any)) -> (pair sym any) (!io !fs !net !try)
-    (let* ((entry (cuda-op-entry-name family arg1 arg2))
+    (let* ((entry (cuda-op-cache-name family arg1 arg2))
            (planned (lowerstate-plan-memory st))
            (ename (if planned (mem/alias-ready-entry family entry) entry))
            (fallback-key (if (equal entry ename) ename (cat "unaliased:" ename)))
@@ -969,7 +976,8 @@
         (let ((rk (build-cuda-op-kernel family arg1 arg2)))
           (if (eq (car rk) 'err)
             (cons 'err (cons (cdr rk) st0))
-            (let* ((gir (ir/gir-with-checked (cdr rk) nil))
+            (let* ((gir0 (ir/gir-with-checked (cdr rk) nil))
+                   (gir (if (fx> (len entry) 0) (ir/girkernel-with-name gir0 entry) gir0))
                    (specialized (if planned (mem/alias-ready-kernel family ename gir) (cons 'ok gir)))
                    (aliased (eq (car specialized) 'ok))
                    (load-name (if aliased ename entry))
