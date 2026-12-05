@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 868 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 871 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -8819,6 +8819,8 @@ func xaAirLEvalCall(expr any, env any, inTail any, wantMv any, kstk any, st any)
 			} else if ((c0 == 95) && alEqual(hn, "__xa_vec_lit")) {
 				r := xaAirLEmitVecData(xaAirListToVec(args), st)
 				return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
+			} else if ((c0 == 95) && alEqual(hn, "__xa_ffi_cb")) {
+				return xaAirLLowerFfiCb(expr, inTail, wantMv, kstk, st)
 			} else if ((c0 == 95) && alEqual(hn, "__xa_uniq")) {
 				if (argc < 2) {
 					return xaAirLCont([]any{alSym("err"), "air-lower: malformed __xa_uniq"}, kstk, st)
@@ -12318,6 +12320,14 @@ func xaAirLExtMarshalOne(v any, ty any, st any) any {
 			[]any{[]any{alSym("imm-sym"), "rt_ffi_val_to_cstr_buf"}, []any{alSym("var"), v}},
 			st,
 		)
+	} else if alTruthy(xaFfiCFnTyP(ty)) {
+		return xaAirLEmit1(
+			"fa",
+			"i64",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_ffi_val_to_u64"}, []any{alSym("var"), v}},
+			st,
+		)
 	} else {
 		return xaAirLEmit1(
 			"fa",
@@ -12326,6 +12336,60 @@ func xaAirLExtMarshalOne(v any, ty any, st any) any {
 			[]any{[]any{alSym("imm-sym"), "rt_ffi_val_to_i64"}, []any{alSym("var"), v}},
 			st,
 		)
+	}
+}
+
+// Lower a canonical `(__xa_ffi_cb "afn" "names" "sig")` form to the address of its static C-ABI trampoline label
+// (`l.sym.addr`, privileged) boxed as a `c-ptr` value; the label comes from the module callback table seeded in data-tbl.
+func xaAirLLowerFfiCb(expr any, inTail any, wantMv any, kstk any, st any) any {
+	if (!alTruthy(xaFfiCbCanonP(expr))) {
+		return xaAirLCont([]any{alSym("err"), "air-lower: malformed internal ffi-callback form"}, kstk, st)
+	} else {
+		cb := xaFfiCbDecode(expr)
+		lbl := alGet(xaAirLStDatatbl(st), alCat("CB:", xaFfiCbSigKey(nth(1, cb), nth(2, cb), nth(3, cb))))
+		if (!stringp(lbl)) {
+			return xaAirLCont(
+				[]any{
+					alSym("err"),
+					alCat("air-lower: ffi-callback trampoline label not registered for ", nth(1, cb)),
+				},
+				kstk,
+				st,
+			)
+		} else {
+			st0 := xaAirLStAddCap(st, 512)
+			ra := xaAirLEmit1("cba", "i64", "l.sym.addr", []any{[]any{alSym("imm-sym"), lbl}}, st0)
+			rv := xaAirLEmit1(
+				"cbv",
+				"val",
+				"call.rt",
+				[]any{[]any{alSym("imm-sym"), "rt_ffi_u64_to_val"}, []any{alSym("var"), alHead(ra)}},
+				alTail(ra),
+			)
+			return xaAirLReturn([]any{alSym("ok"), alHead(rv)}, inTail, wantMv, kstk, alTail(rv))
+		}
+	}
+}
+
+// Seed a lowering data table with `"CB:<sig-key>" -> "__alien_cb_<N>_<fn>"` entries from a callback key map.
+func xaAirLSeedCbTbl(ks any, cbMap any, tbl any) any {
+	if (ks == nil) {
+		return tbl
+	} else {
+		return xaAirLSeedCbTbl(
+			alTail(ks),
+			cbMap,
+			alPut(tbl, alCat("CB:", alHead(ks)), alGet(cbMap, alHead(ks))),
+		)
+	}
+}
+
+// Build the initial lowering data table holding the module's callback labels (empty map when there are none).
+func xaAirLCbDataTbl(cbMap any) any {
+	if ((cbMap == nil) || (alLen(cbMap) == 0)) {
+		return map[any]any{}
+	} else {
+		return xaAirLSeedCbTbl(mapKeys(cbMap), cbMap, map[any]any{})
 	}
 }
 
@@ -12505,7 +12569,7 @@ func xaAirLCmodAddExterns(exts any, fnSigs any) any {
 
 // Lower a module's top-level S-expression forms into an AIR-H module, supporting custom entry name,
 // pure-closure flag, and external function signatures.
-func xaAirLowerModFormsExt(modName any, forms any, topFnName any, pureCloVerified any, extSigs any) any {
+func xaAirLowerModFormsExt(modName any, forms0 any, topFnName any, pureCloVerified any, extSigs any) any {
 	mn := func() any {
 		s := xaAirIdentStr(modName)
 		if stringp(s) {
@@ -12528,9 +12592,11 @@ func xaAirLowerModFormsExt(modName any, forms any, topFnName any, pureCloVerifie
 			}
 		}
 	}()
-	if (!alTruthy(xaAirProperListP(forms))) {
+	if (!alTruthy(xaAirProperListP(forms0))) {
 		return xaAirErr("air-lower: forms must be a proper list")
 	} else {
+		forms := alHead(xaFfiCbRewriteBody(forms0))
+		cbMap := alTail(xaFfiCollectCallbacksForms(forms))
 		sr := xaAirLScanTopLoop(
 			forms,
 			func() any { if (extSigs == nil) { return map[any]any{} }; return extSigs }(),
@@ -12543,8 +12609,8 @@ func xaAirLowerModFormsExt(modName any, forms any, topFnName any, pureCloVerifie
 		} else {
 			fnSigs := nth(0, alTail(sr))
 			defs := nth(1, alTail(sr))
-			hasExt := xaAirLHasExternCSigsP(fnSigs)
-			st0 := xaAirLMkSt(fnSigs, map[any]any{}, nil, 0)
+			hasExt := alOr(xaAirLHasExternCSigsP(fnSigs), func() any { return (alLen(cbMap) > 0) })
+			st0 := xaAirLMkSt(fnSigs, xaAirLCbDataTbl(cbMap), nil, 0)
 			st0a := xaAirLStSetOpts(st0, pureCloVerified, nil, nil, tfn)
 			lr := xaAirLLowerDefsLoop(defs, st0a, nil)
 			if alTruthy(xaAirErrP(lr)) {
@@ -16663,8 +16729,10 @@ func xaAirLLowerModCmodOpts(cmod any, topFn any, opts any) any {
 	} else {
 		fnSigs := nth(0, alTail(sr))
 		defs := nth(1, alTail(sr))
-		hasExt := xaAirLHasExternCSigsP(fnSigs)
-		st0 := xaAirLMkSt(fnSigs, map[any]any{}, nil, 0)
+		cbMap := xaFfiCollectCallbackMap(cmod)
+		hasCb := ((!(cbMap == nil)) && (alLen(cbMap) > 0))
+		hasExt := alOr(xaAirLHasExternCSigsP(fnSigs), func() any { return hasCb })
+		st0 := xaAirLMkSt(fnSigs, xaAirLCbDataTbl(cbMap), nil, 0)
 		st0a := xaAirLStSetOpts(st0, pureCloVerified, nil, nil, tfn)
 		lr := xaAirLLowerDefsLoop(defs, st0a, nil)
 		if alTruthy(xaAirErrP(lr)) {
