@@ -446,6 +446,9 @@ typedef struct {
     size_t alloc_bytes;
     bool is_cuda;
     bool is_kv_pool;
+    /* CR1-W3 begin */
+    bool arena_owned;
+    /* CR1-W3 end */
     KvPoolMeta kv_meta;
     void *host_ptr;
     CUdeviceptr dev_ptr;
@@ -569,6 +572,14 @@ typedef struct {
     /* CR1-W2 begin */
     void *tbe_scratch;
     /* CR1-W2 end */
+    /* CR1-W3 begin */
+    void *arena_bind_ptr;
+    size_t arena_bind_nbytes;
+    int arena_live_slots;
+    uint64_t host_allocs;
+    uint64_t arena_slot_reuses;
+    size_t arena_total_bytes;
+    /* CR1-W3 end */
 } RtState;
 
 static inline size_t rt_dtype_size(RtDtype dt) {
@@ -1182,6 +1193,19 @@ static int rt_pool_default_threads(RtPool *p) {
 #if defined(__SANITIZE_THREAD__) && !defined(RT_HAS_TSAN)
 #define RT_HAS_TSAN 1
 #endif
+
+/* CR1-W3 begin */
+#if defined(RT_HAS_ASAN)
+#include <sanitizer/asan_interface.h>
+#define RT_ASAN_POISON(addr, size)   __asan_poison_memory_region((addr), (size))
+#define RT_ASAN_UNPOISON(addr, size) __asan_unpoison_memory_region((addr), (size))
+#define RT_ARENA_REDZONE ((size_t)64u)
+#else
+#define RT_ASAN_POISON(addr, size)   ((void)(addr), (void)(size))
+#define RT_ASAN_UNPOISON(addr, size) ((void)(addr), (void)(size))
+#define RT_ARENA_REDZONE ((size_t)0u)
+#endif
+/* CR1-W3 end */
 
 #if defined(RT_HAS_TSAN)
 #define RT_POOL_WORKER_SPIN_ITERS 0
