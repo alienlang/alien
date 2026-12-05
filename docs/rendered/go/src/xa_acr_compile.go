@@ -653,11 +653,20 @@ func xaAcrCFullManifestR15(r15P any) any {
 	)
 	allData := xaAppendFast(
 		xaAcrRtDataIr(),
-		xaAppendFast(xaAcrDioDataIr(), xaAppendFast(xaAcrReactorDataIr(), xaAcrParDataIr())),
+		xaAppendFast(
+			xaAcrDioDataIr(),
+			xaAppendFast(xaAcrReactorDataIr(), xaAppendFast(xaAcrParDataIr(), xaAcrUringDataIr())),
+		),
 	)
 	allDlbls := xaAppendFast(
 		xaAcrRtDataLabels(),
-		xaAppendFast(xaAcrDioDataLabels(), xaAppendFast(xaAcrReactorDataLabels(), xaAcrParDataLabels())),
+		xaAppendFast(
+			xaAcrDioDataLabels(),
+			xaAppendFast(
+				xaAcrReactorDataLabels(),
+				xaAppendFast(xaAcrParDataLabels(), xaAcrUringDataLabels()),
+			),
+		),
 	)
 	allRelocs := xaAppendFast(
 		xaAcrRtRelocTargets(),
@@ -775,8 +784,12 @@ func xaAcrCompileUserForms(forms any, o2P any, preemptP any) any {
 			bcloRefsF := xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(nil, modf))
 			rtdata0 := xaAirM4bRtDataOpts(bcloRefsF, nil)
 			mf := nth(2, tpr)
-			rtdata := func() any { if (dataNorm == nil) { return rtdata0 }; return xaAppendFast(rtdata0, alCons([]any{xaOpId("align8")}, xaAcrCPatchMaxFrame(dataNorm, mf, nil))) }()
-			udata := xaBuildUserData(modf)
+			dataSplit := xaAcrUringSplitData(dataNorm)
+			rtdata := xaAppendFast(
+				rtdata0,
+				alCons([]any{xaOpId("align8")}, xaAcrCPatchMaxFrame(alHead(dataSplit), mf, nil)),
+			)
+			udata := xaAppendFast(xaBuildUserData(modf), alTail(dataSplit))
 			return xaStreamFinishElfOpts(sstf, rtdata, udata, 0, nil)
 		}
 	}
@@ -958,9 +971,17 @@ func xaAcrCompileX64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			)
 			rtSplit := xaRtBssSplit(xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, nil), xaAirM4bRtDataPalFor(td1)), 0, 49)
 			rtBssLabels := alTail(alTail(rtSplit))
-			acrData := alCons([]any{xaOpId("align8")}, xaAcrCPatchMaxFrame(dataNorm, func() any { if (mf > 4096) { return mf }; return 4096 }(), nil))
+			dataSplit := xaAcrUringSplitData(dataNorm)
+			acrData := alCons([]any{xaOpId("align8")}, xaAcrCPatchMaxFrame(
+				alHead(dataSplit),
+				func() any { if (mf > 4096) { return mf }; return 4096 }(),
+				nil,
+			))
 			udata0 := xaBuildUserData(modf)
-			udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjX64SaAnchorData()) }; return udata0 }()
+			udata := xaAppendFast(
+				func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjX64SaAnchorData()) }; return udata0 }(),
+				alTail(dataSplit),
+			)
 			ncode := xaNormInsts(codeAll)
 			ndata := xaNormInsts(xaAppendFast(alHead(rtSplit), xaAppendFast(acrData, udata)))
 			watch := xaObjStrSetLoop(

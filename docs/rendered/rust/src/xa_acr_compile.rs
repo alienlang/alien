@@ -488,13 +488,22 @@ fn xa_acr_c_full_manifest_r15(r15_p: Val) -> Val {
     );
     let all_data = xa_append_fast(
         xa_acr_rt_data_ir(),
-        xa_append_fast(xa_acr_dio_data_ir(), xa_append_fast(xa_acr_reactor_data_ir(), xa_acr_par_data_ir()))
+        xa_append_fast(
+            xa_acr_dio_data_ir(),
+            xa_append_fast(
+                xa_acr_reactor_data_ir(),
+                xa_append_fast(xa_acr_par_data_ir(), xa_acr_uring_data_ir())
+            )
+        )
     );
     let all_dlbls = xa_append_fast(
         xa_acr_rt_data_labels(),
         xa_append_fast(
             xa_acr_dio_data_labels(),
-            xa_append_fast(xa_acr_reactor_data_labels(), xa_acr_par_data_labels())
+            xa_append_fast(
+                xa_acr_reactor_data_labels(),
+                xa_append_fast(xa_acr_par_data_labels(), xa_acr_uring_data_labels())
+            )
         )
     );
     let all_relocs = xa_append_fast(
@@ -593,15 +602,12 @@ fn xa_acr_compile_user_forms(forms: Val, o2_p: Val, preempt_p: Val) -> Val {
             let bclo_refs_f = xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf));
             let rtdata0 = xa_air_m4b_rt_data_opts(bclo_refs_f, None);
             let mf = nth(2, tpr);
-            let rtdata = if data_norm.is_none() {
-                rtdata0
-            } else {
-                xa_append_fast(
-                    rtdata0,
-                    cons(vec![xa_op_id("align8")], xa_acr_c_patch_max_frame(data_norm, mf, None))
-                )
-            };
-            let udata = xa_build_user_data(modf);
+            let data_split = xa_acr_uring_split_data(data_norm);
+            let rtdata = xa_append_fast(
+                rtdata0,
+                cons(vec![xa_op_id("align8")], xa_acr_c_patch_max_frame(head(data_split), mf, None))
+            );
+            let udata = xa_append_fast(xa_build_user_data(modf), tail(data_split));
             xa_stream_finish_elf_opts(sstf, rtdata, udata, 0, None)
         }
     }
@@ -796,12 +802,16 @@ pub fn xa_acr_compile_x64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
                 49
             );
             let rt_bss_labels = tail(tail(rt_split));
+            let data_split = xa_acr_uring_split_data(data_norm);
             let acr_data = cons(
                 vec![xa_op_id("align8")],
-                xa_acr_c_patch_max_frame(data_norm, (if (mf > 4096) { mf } else { 4096 }), None)
+                xa_acr_c_patch_max_frame(head(data_split), (if (mf > 4096) { mf } else { 4096 }), None)
             );
             let udata0 = xa_build_user_data(modf);
-            let udata = (if al_truthy(sa_p) { xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) } else { udata0 });
+            let udata = xa_append_fast(
+                (if al_truthy(sa_p) { xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) } else { udata0 }),
+                tail(data_split)
+            );
             let ncode = xa_norm_insts(code_all);
             let ndata = xa_norm_insts(xa_append_fast(head(rt_split), xa_append_fast(acr_data, udata)));
             let watch = xa_obj_str_set_loop(
