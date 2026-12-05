@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 integration wire B: an integer literal wider than the signed 64-bit `allowbig` window infers the
+;; exact `int` in Pass A, so passing it where an `i64` is declared is a static type error rather than a value
+;; that only trips the runtime guard.
+(def h ((x i64)) -> i64 x)
+(def main () (h 9223372036854775808))

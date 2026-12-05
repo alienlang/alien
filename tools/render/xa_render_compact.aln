@@ -335,6 +335,10 @@
                     (rest2 (xar-compact-ret-rest-tp-ev rest bound stbl tpset evset mod-ctx)))
                (cons nhd (cons fname (cons params2 rest2)))))))
         ((xar-trait-form-p f) f)
+        ((and (xar-impl-form-p f) (xar-impl-param-p f))
+         (cons (car f) (cons (cadr f) (cons (car (cddr f))
+           (xar-map-list (cdr (cddr f))
+             (lambda (d) (xar-compact-top-form-ctx-b d top-bound stbl mod-ctx)))))))
         ((xar-impl-form-p f)
          (cons (car f) (cons (cadr f)
            (xar-map-list (cddr f)
@@ -629,6 +633,31 @@
                   (cat sep (xar-fmt-compact-node (car els-rest) bcol)))))
     (cat "(if " tst-s thn-s els-s ")")))
 
+;; Break a `trait` or `impl` across lines while keeping its header flat on the first line: the trait
+;; header with any `:super` operand, or the impl header with a parameterized impl's constraint list.
+(def xar-fmt-compact-trait-impl (node col) -> str
+  (let* ((is-trait (equal (str (car node)) "trait"))
+         (nhead (cond
+                  ((and is-trait (pairp (cddr node)) (symbolp (car (cddr node)))
+                        (equal (string-downcase (str (car (cddr node)))) ":super") (pairp (cdr (cddr node))))
+                   4)
+                  ((and (not is-trait) (xar-impl-param-p node)) 3)
+                  (t 2)))
+         (bcol (fx+ col 2))
+         (sep (cat "\n" (xar-spaces-loop bcol nil))))
+    (cat "(" (string-join (xar-map-list (xar-take-n node nhead nil) (lambda (x) (xar-fmt-compact-flat x))) " ")
+      (xar-fmt-compact-items (xar-drop-n node nhead) bcol sep nil) ")")))
+
+;; List remaining after dropping the first `n` elements.
+(def- xar-drop-n (xs (n i64))
+  (if (or (fx<= n 0) (not (pairp xs))) xs (xar-drop-n (cdr xs) (fx- n 1))))
+
+;; First `n` elements of a list, in order.
+(def- xar-take-n (xs (n i64) acc)
+  (if (or (fx<= n 0) (not (pairp xs)))
+    (reverse acc)
+    (xar-take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
 ;; Pretty-print any compact S-expression node, keeping forms under 72 chars (and column 96) flat and
 ;; breaking special forms idiomatically.
 (def xar-fmt-compact-node (node col)
@@ -661,6 +690,8 @@
                          (sep (cat "\n" (xar-spaces-loop bcol nil))))
                     (cat "(" hn " " (xar-fmt-compact-flat (cadr node))
                       (xar-fmt-compact-items (cddr node) bcol sep nil) ")")))
+                 ((or (and (equal hn "trait") (xar-trait-form-p node)) (and (equal hn "impl") (xar-impl-form-p node)))
+                  (xar-fmt-compact-trait-impl node col))
                  ((and (xar-str-eq2 hn "fn" "function")
                        (or (and (fx= len 3) (null (cadr node)))
                            (and (fx= len 4)
@@ -1592,8 +1623,9 @@
       (xar-str-contains-p body ") -> ")
       (xar-py-has-param-ann-loop body 0 (len body))))
 
-;; Full rendering pipeline: match normalization, pre-scan, injective mangling, PascalCase collision
-;; fix, TS import disambiguation, banner, body, minimal `al_*` prelude, and UTF-8 byte escaping.
+;; Full rendering pipeline: match normalization, then per target the Wave-T11 preparation, pre-scan,
+;; injective mangling, PascalCase collision fix, TS import disambiguation, banner, body, minimal
+;; `al_*` prelude, and UTF-8 byte escaping.
 (def xar-render-program-with-cases (forms0 lang annotate cases docmap)
   (let ((forms (if (equal lang "compact") forms0 (xar-mnorm-forms (xar-ffi-cb-norm-forms forms0) lang))))
     (xar-render-program-dispatch forms lang annotate cases docmap)))
@@ -1611,9 +1643,11 @@
      (xar-render-cpp-program-full forms annotate cases docmap))
     (t
      (let ((r (with-arena
+                (bind (forms info) (xar-t11-prepare forms lang)
                 (let* ((stats (xar-prescan-with-cases forms cases))
-                       (stbl0 (xar-fix-pascal-collisions
-                                (put (at stats 7) (cat "__kw_" lang) (xar-build-mangle forms lang (at stats 7)))))
+                       (stbl00 (xar-fix-pascal-collisions
+                                 (put (at stats 7) (cat "__kw_" lang) (xar-build-mangle forms lang (at stats 7)))))
+                       (stbl0 (xar-t11-stbl stbl00 info lang))
                        (stbl (if (equal lang "ts") (xar-ts-prescan-imports forms stbl0) stbl0))
                        (banner0 (xar-render-banner stats lang))
                        (body (xar-render-top-loop-env forms stbl lang annotate
@@ -1624,12 +1658,12 @@
                                         (xar-py-needs-future-ann-p body stbl))
                                  (cat banner0 "from __future__ import annotations\n")
                                  banner0))
-                       (prelude (xar-render-prelude body lang))
+                       (prelude (cat (xar-t11-num-prelude lang stbl) (xar-render-prelude body lang)))
                        (out (xar-fix-bytes (if (fx= (len body) 0)
                                              banner
                                              (cat banner prelude "\n" body))
                               lang)))
-                  (vec out (at stats 0) (at stats 1) (at stats 2) (xar-count-lines out))))))
+                  (vec out (at stats 0) (at stats 1) (at stats 2) (xar-count-lines out)))))))
        (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))))
 
 ;; Render a parsed program while scanning raw source text first to preserve original type/variant

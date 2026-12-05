@@ -38,7 +38,7 @@
 ;;;      same tag), while every read of the slot (`vec-ref`/`at` index 0 -> aUnmodelled) and every printed form
 ;;;      (`str` -> aUnmodelled) is model-dependent.  A bare nullary constructor (`None`, without parens) is a FUNCTION
 ;;;      value at runtime ((str None) = "#<fn>") and is rejected at extraction; write `(None)`.
-;;;   6. Typed i64 range.  A typed `i64` (`int`, `fixnum`) parameter and a `-> i64` return outside the 61-bit fixnum range
+;;;   6. Typed i64 range.  A typed `i64` (`fixnum`) parameter and a `-> i64` return outside the 61-bit fixnum range
 ;;;      [-2^60, 2^60-1] trap at runtime ("i64 overflow"), as does a non-integer; the AVal model returns `AVal.err
 ;;;      "i64-range"` (aIn61 / aRet61 / aGuard).  Typed struct fields: an all-i64 ("raw") struct accepts the full signed
 ;;;      64-bit range (aIn64); a mixed struct and every data-variant i64 field use the 61-bit range, in the constructor
@@ -46,6 +46,20 @@
 ;;;      runtime.  The Int-valued `_int` / `_typed` companions are mathematical abstractions over Int (an Int cannot
 ;;;      carry a trap): their theorems are partial-correctness statements, valid for the inputs/results that do not trap.
 ;;;      `match` on an err scrutinee and struct accessors on an err value propagate the err.
+;;;   8. Exact `int` and numeric `num` (Wave-T11).  `int` / `integer` is an EXACT arbitrary-precision integer, not
+;;;      `i64`: it carries no 61-bit range, its guard is `aIsInt`, and `+ - * / mod` over it are exact ring
+;;;      operations on Z.  An integer literal outside the signed 64-bit range is an `int`, never an `i64`, so a
+;;;      trait call on one dispatches to the `int` impl.  Every `fx`-prefixed op over a statically `int` value is
+;;;      REJECTED at extraction (the unboxed companion would model a wrap where the runtime traps), as is every
+;;;      arithmetic or comparison op over the numeric union `num` / `number` (guard `aIsNum`), whose arithmetic is
+;;;      unmodelled float arithmetic.  The one exception is the true branch of a `(fixnump x)` test (guard
+;;;      `aIsFix61`), which proves `x` is an exact integer in [-2^60, 2^60-1] and so narrows `int` or `num` to the
+;;;      `i64` domain; the false branch, an unrelated guard and a shadowed `fixnump` learn nothing.  Widening
+;;;      `i64 <: int` is sound: a widening signature carries each `i64` parameter's fix61 range into its `_spec`
+;;;      theorem, so the bounds survive; narrowing `int -> i64` keeps the ordinary guard.  `num` and `number` are
+;;;      builtin type names that an explicit user `struct`, `data`, `type` or `trait` declaration may shadow, and
+;;;      the shadowed declaration keeps its own guard; neither name may be a generic or trait type PARAMETER.
+;;;      Module-scoped `(trait ...)` and `(impl ...)` are fully modelled, never failed closed.
 ;;;   7. Reader.  The extractor reads source with the builtin `parse-lisp` -- the compiler's own reader -- never a
 ;;;      private re-implementation (`|...|` escaped symbols, string escapes, case folding all agree by construction).
 
@@ -519,7 +533,6 @@
           (equal s "ffi-read-f64-vec") (equal s "ffi-read-f64-vec-into!")
           (equal s "ffi-write-f64-vec")
           (equal s "ffi-read-i64-vec") (equal s "ffi-write-i64-vec")
-          (equal s "ffi-f64-dot-ptr") (equal s "ffi-f64-dot-norm-ptr")
           (equal s "ffi-alloc-buf") (equal s "ffi-free-buf")
           (equal s "sys-fd-read-ptr") (equal s "sys-fd-read-exact-ptr")
           (equal s "sys-fd-write-ptr")
@@ -538,7 +551,7 @@
 (def xal-builtin-arity-range (op)
   (case op
     ((/ mod fx+ fx* fx/ fxmod fxand fxor fxxor fxshl fxshr < > <= >= = fx< fx> fx<= fx>= fx= eq equal cons nth assoc member vec-ref i64-vec-make i64-vec-ref f32-vec-make f32-vec-ref f32-vec-add f32-vec-scale i32-vec-make i32-vec-ref i32-vec-add i32-vec-dot u8-vec-make u8-vec-ref map-get map-has map-del get has del char-code-at byte at list-head-or) (cons 2 2))
-    ((car cdr cadr cddr caar cdar reverse length null not pairp numberp symbolp stringp vecp mapp pidp i64-vecp f64-vecp f32-vecp i32-vecp u8-vecp vec-len i64-vec-from-list i64-vec-len i64-vec-sum f32-vec-from-list f32-vec-len i32-vec-from-list i32-vec-len i32-vec-sum u8-vec-from-list u8-vec-len u8-vec-sum map-len string-length symbol-to-string string-to-symbol sym number-to-string str string-to-number int len) (cons 1 1))
+    ((car cdr cadr cddr caar cdar reverse length null not pairp numberp fixnump symbolp stringp vecp mapp pidp i64-vecp f64-vecp f32-vecp i32-vecp u8-vecp vec-len i64-vec-from-list i64-vec-len i64-vec-sum f32-vec-from-list f32-vec-len i32-vec-from-list i32-vec-len i32-vec-sum u8-vec-from-list u8-vec-len u8-vec-sum map-len string-length symbol-to-string string-to-symbol sym number-to-string str string-to-number int len) (cons 1 1))
     ((vec-set i64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-find map-put put substring sub map-get-or get-or vec-get-or) (cons 3 3))
     (make-map (cons 0 0))
     (- (cons 1 -1))
@@ -581,7 +594,7 @@
     (eq t) (equal t)
     (cons t) (car t) (cdr t) (cadr t) (cddr t) (caar t) (cdar t)
     (list t) (append t) (reverse t) (length t) (nth t) (assoc t) (member t) (list-head-or t)
-    (null t) (not t) (pairp t) (numberp t) (symbolp t) (stringp t)
+    (null t) (not t) (pairp t) (numberp t) (fixnump t) (symbolp t) (stringp t)
     (vecp t) (mapp t) (pidp t) (i64-vecp t) (f64-vecp t)
     (f32-vecp t) (i32-vecp t) (u8-vecp t)
     (vec t) (vec-ref t) (vec-set t) (vec-len t) (vec-get-or t)
@@ -1165,7 +1178,8 @@
   (if (not (symbolp sym))
     nil
     (let ((s (xal-unbang-type-str sym)))
-      (or (equal s "i64") (equal s "int") (equal s "fixnum")
+      (or (equal s "i64") (equal s "int") (equal s "integer") (equal s "fixnum")
+          (equal s "num") (equal s "number")
           (equal s "f64") (equal s "float") (equal s "bool")
           (equal s "boolean") (equal s "str") (equal s "string")
           (equal s "sym") (equal s "symbol") (equal s "slice")
@@ -1179,12 +1193,27 @@
 ;; Typed runtime guards of the AVal model (see the SOUNDNESS POLICY): AOT enforces runtime parameter, return,
 ;; and struct/data constructor field guards across i64 (61-bit fixnum, 64-bit for raw all-i64 structs), nullable
 ;; `(? T)`, length-only `(tuple ...)`, `pvec`, primitives, structs, and ADTs.
-;; Tests whether a type annotation denotes a 61-bit fixnum-checked integer (i64, int, or fixnum).
+;; Tests whether a type annotation denotes a 61-bit fixnum-checked integer (Wave-T11: `i64`/`fixnum` only, never
+;; the exact arbitrary-precision `int`, which carries no fix61 range).
 (def xal-i64-type-p (ty)
   (if (or (null ty) (not (symbolp ty)))
     nil
     (let ((s (xal-unbang-type-str ty)))
-      (or (equal s "i64") (equal s "int") (equal s "fixnum")))))
+      (or (equal s "i64") (equal s "fixnum")))))
+
+;; Tests whether a type annotation denotes the exact arbitrary-precision integer type `int` (alias `integer`).
+(def xal-int-exact-type-p (ty)
+  (if (or (null ty) (not (symbolp ty)))
+    nil
+    (let ((s (xal-unbang-type-str ty)))
+      (or (equal s "int") (equal s "integer")))))
+
+;; Tests whether a type annotation denotes the numeric union `num` (alias `number`), which widens i64, int and f64.
+(def xal-num-type-p (ty)
+  (if (or (null ty) (not (symbolp ty)))
+    nil
+    (let ((s (xal-unbang-type-str ty)))
+      (or (equal s "num") (equal s "number")))))
 
 ;; Tests whether a type annotation denotes an IEEE-754 float (f64 or float).
 (def xal-f64-type-p (ty)
@@ -1806,6 +1835,16 @@
           (equal s "values") (equal s "struct") (equal s "data")
           (equal s "type") (equal s "module") (equal s "import")))))
 
+;; Reserved names a DECLARATION may not take. The Wave-T11 numeric names `num` and `number` are not among
+;; them: an explicit user `(struct Num ...)`, `(data Num ...)`, `(type Num i64)` or `(trait (Num a) ...)`
+;; shadows the builtin cleanly, exactly as the compiler, `alien-eval`, `alien-verify` and
+;; `lib/exp/semver.aln` expect. Generic type PARAMETER positions keep using `xal-reserved-type-name-p`
+;; and so keep rejecting both names outright.
+(def xal-decl-reserved-type-name-p (sym)
+  (and (xal-reserved-type-name-p sym)
+       (let ((s (xal-unbang-type-str sym)))
+         (not (or (equal s "num") (equal s "number"))))))
+
 ;; Validates a generic type parameter symbol, rejecting constants, wildcards, capabilities, slashes, and builtin types.
 (def xal-tparam-sym-valid-p (tp)
   (and (symbolp tp) (not (null tp)) (not (eq tp t)) (not (eq tp '_))
@@ -1877,7 +1916,7 @@
   (cond
     ((and (symbolp hdr) (not (null hdr)) (not (eq hdr t)) (not (eq hdr '_)))
      (let ((s (string-downcase (str hdr))))
-       (if (or (fx= (len s) 0) (fx= (at s 0) 33) (xal-reserved-type-name-p hdr))
+       (if (or (fx= (len s) 0) (fx= (at s 0) 33) (xal-decl-reserved-type-name-p hdr))
          (cons nil (cat "Type error: invalid type alias name " (str hdr)))
          (cons t (vec hdr nil nil nil)))))
     ((pairp hdr)
@@ -1887,7 +1926,7 @@
          (cond
            ((or (not (symbolp nm)) (null nm) (eq nm t) (eq nm '_)
                 (let ((s (string-downcase (str nm))))
-                  (or (fx= (len s) 0) (fx= (at s 0) 33) (xal-reserved-type-name-p nm))))
+                  (or (fx= (len s) 0) (fx= (at s 0) 33) (xal-decl-reserved-type-name-p nm))))
             (cons nil (cat "Type error: invalid type alias name " (format-sexp nm))))
            ((null (cdr hdr))
             (cons nil (cat "Type error: generic type alias " (str nm) " expects at least 1 type parameter")))
@@ -1975,7 +2014,7 @@
        (let ((s (string-downcase (str nm))))
          (and (fx> (len s) 0)
               (not (fx= (at s 0) 33))
-              (not (xal-reserved-type-name-p nm))))))
+              (not (xal-decl-reserved-type-name-p nm))))))
 
 ;; Parses a struct or data header (`Name` or `(Name T1 !e ...)`) into `(vec name all-params tparams eparams)` or nil.
 (def xal-parse-type-header (hdr)
@@ -2321,7 +2360,9 @@
 (def xal-canon-prim-sym (s)
   (let ((low (string-downcase (str s))))
     (cond
-      ((or (equal low "i64") (equal low "int") (equal low "fixnum")) 'i64)
+      ((or (equal low "i64") (equal low "fixnum")) 'i64)
+      ((or (equal low "int") (equal low "integer")) 'int)
+      ((or (equal low "num") (equal low "number")) 'num)
       ((or (equal low "f64") (equal low "float")) 'f64)
       ((or (equal low "bool") (equal low "boolean")) 'bool)
       ((or (equal low "str") (equal low "string")) 'str)
@@ -3766,6 +3807,15 @@
   (let ((ps (xal-decaval-fragments (xal-aval-ctor-pats) nil)))
     (xal-decaval-offdiag-loop ps ps nil)))
 
+;; Wave-T11 `fixnump` prelude chunk: `t` exactly for an exact integer inside Alien's 61-bit tagged-fixnum range
+;; [-2^60, 2^60 - 1], so a wider BigInt, a float and every non-number are nil and a true `fixnump` test soundly
+;; narrows an `int` or `num` value into the `i64` domain.
+(def- xal-emit-prelude-fix61 () -> str
+  (bytes-concat (list
+    "@[simp] def aIsFix61 : AVal -> AVal\n"
+    "  | AVal.int n => if decide (-1152921504606846976 ≤ n ∧ n ≤ 1152921504606846975) then aTrue else AVal.nil\n"
+    "  | _ => AVal.nil\n")))
+
 ;; Generate one source of truth for standalone extraction and the self-test module build.
 ;; Chunks carry their self-test module suffix, but standalone extraction concatenates them in source order.
 (def- xal-emit-prelude-parts () -> (list (pair str str))
@@ -4075,6 +4125,7 @@
       "@[simp] def aNot (x : AVal) : AVal := aBool (!aTruth x)\n"
       "@[simp] def aPairp : AVal -> AVal | AVal.pair _ _ => aTrue | _ => AVal.nil\n"
       "@[simp] def aNumP : AVal -> AVal | AVal.int _ => aTrue | _ => AVal.nil\n"
+      (xal-emit-prelude-fix61)
       "@[simp] def aSymP : AVal -> AVal | AVal.sym _ => aTrue | _ => AVal.nil\n"
       "@[simp] def aStrP : AVal -> AVal | AVal.str _ => aTrue | _ => AVal.nil\n"
       "@[simp] def aVecP : AVal -> AVal | AVal.vec _ => aTrue | AVal.rawStruct _ _ _ => aTrue | _ => AVal.nil\n"
@@ -4218,6 +4269,13 @@
       "@[simp] def aIn64 : AVal -> Bool\n"
       "  | AVal.int n => decide (-9223372036854775808 <= n ∧ n <= 9223372036854775807)\n"
       "  | _ => false\n"
+      "-- Wave-T11 exact `int` and numeric `num`: an `int` is an arbitrary-precision mathematical integer with NO\n"
+      "-- fix61 range (a typed `int` parameter / return / field only has to BE an integer at runtime), and a `num`\n"
+      "-- is the numeric union i64 | int | f64.  Neither carries a 61-bit assumption, so no fx wrap/trap fact is\n"
+      "-- ever available from them; the extractor fails closed on every fx op over `int` and on all arithmetic\n"
+      "-- over `num` instead of modelling it.\n"
+      "@[simp] def aIsInt : AVal -> Bool | AVal.int _ => true | _ => false\n"
+      "@[simp] def aIsNum : AVal -> Bool | AVal.int _ => true | AVal.float _ => true | _ => false\n"
       "@[simp] def aGuard (ok : Bool) (v : AVal) : AVal := if ok then v else AVal.err \"i64-range\"\n"
       "@[simp] def aRet61 (v : AVal) : AVal := if aIn61 v then v else AVal.err \"i64-range\"\n"
       "@[simp] def aGuardTy (ok : Bool) (x v : AVal) : AVal := if ok then v else aUnmodelled \"type\" (AVal.pair x v)\n"
@@ -4771,10 +4829,10 @@
       "aFxEq aEq aPairListAny aPairListAll aF64ListEq aF32ListEq aValEq aValListEq aMapFwdEq aMapMemEq "
       "aF64IsNaN aF32IsNaN aF64ListHasNaN aF32ListHasNaN aHasNaN aHasNaNList aHasNaNPairs aIsDataTagStr aHasDataTagIntCmp aHasDataTagIntCmpList aHasDataTagIntCmpMap aEqual aCaseHit aPatEq aPatAnd aPatOr aPatTake aPatDataTag aCons "
       "aCar aListHeadOr aCdr aCadr aCddr aCaar aCdar aList aNull aNot "
-      "aPairp aNumP aSymP aStrP aVecP aI64VecP aF64VecP aF32VecP aI32VecP aU8VecP "
+      "aPairp aNumP aIsFix61 aSymP aStrP aVecP aI64VecP aF64VecP aF32VecP aI32VecP aU8VecP "
       "aMapP aKeyEq aMapEmpty aMapAnyDataTagCmp aMapAnyDataTagCmp_sym aMapAnyDataTagCmp_str aMapAnyDataTagCmp_nil aMapGetList aMapGet aMapGetOrList aMapGetOr aMapRemoveList aMapPut aMapHasList "
       "aMapHas aMapDel aMapLen aKeysDisjoint aMapGetList_remove_ne aMapGetOrList_remove_ne aMapHasList_remove_ne aVecRaw aVecRef aVecGetOr "
-      "aVecSet aVecLen aIn61 aIn64 aGuard aRet61 aGuardTy aGuardUnion aGuardUnmodelled aGuardOptUnmodelled aIsPid aTruth_if_true_nil aIsUnmodelledTag aIsBoolMember aIsUnion aIsFloat aIsStr aIsSym aIsPair aIsList aIsVec aIsPvec aIsMap aIsI64Vec aIsF64Vec aIsF32Vec aIsI32Vec aIsU8Vec aIsOpt aIsTuple aIsVecLen aIsI64VecLen aIsI32VecLen aIsU8VecLen aIsF64VecLen aIsF32VecLen aIsRawStruct aIsBoxedStruct aIsDataTag aI64VecMake aPairListToInts aI64VecFromList aI64VecLen "
+      "aVecSet aVecLen aIn61 aIn64 aIsInt aIsNum aGuard aRet61 aGuardTy aGuardUnion aGuardUnmodelled aGuardOptUnmodelled aIsPid aTruth_if_true_nil aIsUnmodelledTag aIsBoolMember aIsUnion aIsFloat aIsStr aIsSym aIsPair aIsList aIsVec aIsPvec aIsMap aIsI64Vec aIsF64Vec aIsF32Vec aIsI32Vec aIsU8Vec aIsOpt aIsTuple aIsVecLen aIsI64VecLen aIsI32VecLen aIsU8VecLen aIsF64VecLen aIsF32VecLen aIsRawStruct aIsBoxedStruct aIsDataTag aI64VecMake aPairListToInts aI64VecFromList aI64VecLen "
       "aI64VecRef aI64VecSet aSumInts aI64VecSum aI64VecLenTyped aI64VecMakeTyped aI64VecRefTyped aI64VecSetTyped aI64VecLenTyped_set aValToFloat "
       "aValToF64Bits aF64VecRef aF64VecSet aIntToF32Bits aIntToF32Float aValToF32Bits aI32Wrap aU8Wrap aF32VecMake aPairListToF32Bits "
       "aF32VecFromList aF32VecLen aF32VecRef aF32VecSet aF32VecAdd aF32VecScale aF32VecDot aF32VecSum aI32VecMake aPairListToI32s "
@@ -5482,7 +5540,19 @@
          nil
          (let ((s (xal-unbang-type-str ty)))
            (cond
-             ((or (equal s "i64") (equal s "int") (equal s "fixnum")) "aIn61")
+             ;; An explicit user declaration of `num` or `number` shadows the Wave-T11 numeric builtin,
+             ;; so the declared struct or data guard is chosen instead of the numeric-union one: the
+             ;; model must never admit a bare number where the runtime demands the declared type.
+             ((and (or (equal s "num") (equal s "number"))
+                   (not (null smap)) (has smap ty))
+              (xal-struct-guard-pred ty (get smap ty)))
+             ((and (or (equal s "num") (equal s "number"))
+                   (not (null dmap)) (has dmap ty))
+              (let ((disjs (xal-aval-data-tag-preds ty (at (get dmap ty) 1) nil)))
+                (if (null disjs) "(fun _ => false)" (cat "(fun __xal_v => " (xal-join disjs " || ") ")"))))
+             ((or (equal s "i64") (equal s "fixnum")) "aIn61")
+             ((or (equal s "int") (equal s "integer")) "aIsInt")
+             ((or (equal s "num") (equal s "number")) "aIsNum")
              ((or (equal s "f64") (equal s "float")) "aIsFloat")
              ((or (equal s "str") (equal s "string")) "aIsStr")
              ((or (equal s "sym") (equal s "symbol")) "aIsSym")
@@ -5579,7 +5649,7 @@
          body-expr
          (let ((s (xal-unbang-type-str inner)))
            (cond
-             ((or (equal s "i64") (equal s "int") (equal s "fixnum"))
+             ((or (equal s "i64") (equal s "fixnum"))
               (if is-opt
                 (cat "(aGuardTy (aIsOpt aIn61 " val-expr ") " val-expr " " body-expr ")")
                 (cat "(aGuard (" (if allow-big "aIn64" "aIn61") " " val-expr ") " body-expr ")")))
@@ -5679,7 +5749,7 @@
 (def xal-builtin-unary (op)
   (case op
     (car "aCar") (cdr "aCdr") (cadr "aCadr") (cddr "aCddr") (caar "aCaar") (cdar "aCdar")
-    (null "aNull") (not "aNot") (pairp "aPairp") (numberp "aNumP")
+    (null "aNull") (not "aNot") (pairp "aPairp") (numberp "aNumP") (fixnump "aIsFix61")
     (symbolp "aSymP") (stringp "aStrP") (vecp "aVecP") (mapp "aMapP")
     (reverse "aReverse") (length "aLength") (vec-len "aVecLen") (map-len "aMapLen") (len "aLen")
     (string-length "aStrLen") (symbol-to-string "aSymToStr")
@@ -6120,7 +6190,7 @@
     nil
     (let ((s (string-downcase (str ty))))
       (cond
-        ((or (equal s "i64") (equal s "int") (equal s "fixnum")) 'int)
+        ((or (equal s "i64") (equal s "int") (equal s "integer") (equal s "fixnum")) 'int)
         ((or (equal s "f64") (equal s "float")) 'float)
         ((equal s "bool") 'bool)
         ((or (equal s "str") (equal s "string")) 'str)
@@ -6305,7 +6375,7 @@
        (xal-lean-ident ty)
        (let ((s (xal-unbang-type-str ty)))
          (cond
-           ((or (equal s "i64") (equal s "int") (equal s "fixnum")) "Int")
+           ((or (equal s "i64") (equal s "int") (equal s "integer") (equal s "fixnum")) "Int")
            ((equal s "bool") "Bool")
            ((or (equal s "str") (equal s "string")) "String")
            ((or (equal s "f64") (equal s "float")) "Float")
@@ -6737,6 +6807,15 @@
 ;; Records that a variable is proven to be within the 61-bit signed fixnum range.
 (def xal-vt-mark-fix ((vt (map any any)) (sym any)) -> (map any any)
   (put vt 2 (put (xal-vt-get-fix-map vt) sym t)))
+
+;; Records that a variable's declared type is the exact arbitrary-precision `int`, which carries NO fix61
+;; range: such a variable may hold a bigint at runtime, so no wrap/trap assumption is available for it.
+(def xal-vt-mark-exact-int ((vt (map any any)) (sym any)) -> (map any any)
+  (put vt 16 (put (get-or vt 16 (map)) sym t)))
+
+;; Tests whether a variable was declared with the exact arbitrary-precision `int` type.
+(def xal-vt-is-exact-int-p ((vt (map any any)) (sym any)) -> bool
+  (and (symbolp sym) (has (get-or vt 16 (map)) sym)))
 
 ;; Vector bounds & integer interval tracking inside vt (integer keys:
 ;; 3=nonneg, 4=cap-ok(i64vec), 5=lt-vlen/lt-sym alist, 6=vlen-min map,
@@ -7556,7 +7635,9 @@
     ((numberp vexpr) t)
     ((symbolp vexpr)
      (let ((k (get vt vexpr)))
-       (or (eq k 'float) (eq k 'int) (xal-vt-is-fix-p vt vexpr)
+       (or (eq k 'float)
+           (and (eq k 'int) (not (xal-vt-is-exact-int-p vt vexpr)))
+           (xal-vt-is-fix-p vt vexpr)
            (not (null (car (xal-vt-get-ibound vt vexpr))))
            (not (null (cdr (xal-vt-get-ibound vt vexpr)))))))
     ((and (pairp vexpr) (xal-proper-list-p vexpr) (symbolp (car vexpr)))
@@ -7974,17 +8055,22 @@
         (xal-contract-bool-operands (cdr args) vt tsigs tenv (cons (car r) ks))
         (cons nil nil)))))
 
-;; Populates the initial `vt` map with parameter kinds (tainting `bool` -> `tbool` and marking `int` params fix61).
-(def xal-typed-bind-vars (params kinds vt allow-big)
+;; Seeds the typed companion's value tracker with parameter kinds (tainting `bool` -> `tbool`), marking a
+;; 61-bit fixnum fact only for `i64`/`fixnum` parameters: an exact `int` parameter may hold a bigint, so it
+;; is marked exact-int instead and never gains a wrap/trap assumption.
+(def xal-typed-bind-vars (params kinds ptypes vt allow-big)
   (if (or (null params) (null kinds))
     vt
     (let* ((p (car params))
+           (pt (list-head-or ptypes nil))
            (k (xal-taint-kind (car kinds)))
            (vt1 (put vt p k))
-           (vt2 (if (and (eq k 'int) (null allow-big))
-                  (xal-vt-mark-fix vt1 p)
-                  vt1)))
-      (xal-typed-bind-vars (cdr params) (cdr kinds) vt2 allow-big))))
+           (vt2 (cond
+                  ((and (eq k 'int) (xal-int-exact-type-p pt)) (xal-vt-mark-exact-int vt1 p))
+                  ((and (eq k 'int) (null allow-big) (not (xal-int-exact-type-p pt)))
+                   (xal-vt-mark-fix vt1 p))
+                  (t vt1))))
+      (xal-typed-bind-vars (cdr params) (cdr kinds) (if (pairp ptypes) (cdr ptypes) nil) vt2 allow-big))))
 
 ;; Formats typed companion parameters as Lean `(__xal_var_x : LeanType)` binders.
 (def xal-fmt-typed-params-loop (params kinds acc)
@@ -8214,11 +8300,14 @@
                       (and (not (null req-vl)) (not (equal rhs-vl req-vl))))
                 (cons nil nil)
                 (let* ((vt1 (xal-vt-put-var vt-cur vsym (car r)))
+                       (vt1x (if (and has-ty (xal-int-exact-type-p vty))
+                               (xal-vt-mark-exact-int vt1 vsym)
+                               vt1))
                        (vt2a
                          (if (and (xaln-tag-p r 'int)
                                (xal-fix61-expr-p (cadr b) ev-vt))
-                           (xal-vt-mark-fix vt1 vsym)
-                           vt1))
+                           (xal-vt-mark-fix vt1x vsym)
+                           vt1x))
                        (vt2b (xal-vt-bind-i64vec-info-in vt2a vsym (cadr b) ev-vt bound-set))
                        (vt2 (if (null rhs-vl) vt2b (xal-vt-mark-vlen-exact vt2b vsym rhs-vl))))
                   (xal-typed-let-binds-in (cdr binds) vt tsigs tenv seq-p bound-set
@@ -9897,7 +9986,7 @@
        nil
        (let ((s (xal-unbang-type-str ty)))
          (cond
-           ((or (equal s "i64") (equal s "int") (equal s "fixnum") (equal s "bool")
+           ((or (equal s "i64") (equal s "int") (equal s "integer") (equal s "fixnum") (equal s "bool")
                 (equal s "str") (equal s "string")
                 (equal s "i64-vec") (equal s "i32-vec") (equal s "u8-vec")) t)
            ((and (not (null smap)) (has smap ty) (at (get smap ty) 3) (null (at (get smap ty) 4)))
@@ -10877,8 +10966,44 @@
     (xal-fmt-try-unfolds (cdr callees)
       (cat acc "(try unfold " (car callees) " at *); "))))
 
+;; Wave-T11 `i64 <: int` widening: reports whether any type in a list is the fix61-ranged `i64`/`fixnum`.
+(def xal-any-i64-type-p (tys)
+  (cond
+    ((not (pairp tys)) nil)
+    ((xal-i64-type-p (car tys)) t)
+    (t (xal-any-i64-type-p (cdr tys)))))
+
+;; Reports whether any type in a list is the exact arbitrary-precision `int`.
+(def xal-any-int-exact-type-p (tys)
+  (cond
+    ((not (pairp tys)) nil)
+    ((xal-int-exact-type-p (car tys)) t)
+    (t (xal-any-int-exact-type-p (cdr tys)))))
+
+;; True exactly where a function widens `i64` into an exact `int` position (an `i64` parameter together with
+;; an exact `int` parameter or return type), the only signatures that need the widened fix61 range facts.
+(def xal-widens-i64-to-int-p (ptypes ret-ty)
+  (and (xal-any-i64-type-p ptypes)
+       (or (xal-int-exact-type-p ret-ty) (xal-any-int-exact-type-p ptypes))))
+
+;; Emits `(_h_fix61_N : -2^60 <= x /\ x <= 2^60-1)` hypothesis binders carrying each `i64` parameter's runtime
+;; range into a `_spec` theorem, so a value widened to the exact `int` keeps its fix61 bounds.  The runtime
+;; `aIn61` parameter guard rejects every out-of-range argument before the body runs, so the hypothesis holds
+;; on exactly the runs the partial-correctness statement is about.
+(def xal-fix61-spec-binders (params ptypes idx acc)
+  (if (or (null params) (not (pairp ptypes)))
+    (reverse acc)
+    (let ((p (car params))
+          (ty (car ptypes)))
+      (xal-fix61-spec-binders (cdr params) (cdr ptypes) (fx+ idx 1)
+        (if (xal-i64-type-p ty)
+          (cons (cat "(_h_fix61_" (str idx) " : -1152921504606846976 ≤ " (xal-lean-var p)
+                     " ∧ " (xal-lean-var p) " ≤ 1152921504606846975)")
+                acc)
+          acc)))))
+
 ;; Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length and `requires` hypotheses.
-(def xal-try-emit-spec-theorem (lname nm params pkinds vfacts reqs ens ret-k vt0 tsigs tenv cg nf is-rec has-reqs)
+(def xal-try-emit-spec-theorem (lname nm params pkinds ptypes ret-ty vfacts reqs ens ret-k vt0 tsigs tenv cg nf is-rec has-reqs)
   (if (null ens)
     ""
     (let ((rparams (xal-contract-req-params reqs 0 vt0 tsigs tenv nil)))
@@ -10897,7 +11022,10 @@
                                (xal-fold-infix "∧" (cdr eprops) (car eprops))))
                    (tpstr (xal-fmt-typed-params-loop params pkinds nil))
                    (vlstrs (xal-vlen-spec-binders vfacts 0 nil))
-                   (rstrs (xal-append-fast vlstrs (cdr rparams)))
+                   (fixstrs (if (xal-widens-i64-to-int-p ptypes ret-ty)
+                              (xal-fix61-spec-binders params ptypes 0 nil)
+                              nil))
+                   (rstrs (xal-append-fast vlstrs (xal-append-fast (cdr rparams) fixstrs)))
                    (all-binders
                      (cond
                        ((null rstrs) tpstr)
@@ -11055,13 +11183,20 @@
       (xal-tsigs-ret-vlens-loop (cdr ks) tsigs (if (null vl) acc (put acc k (cons vl (at sig 2))))))))
 
 ;; Extracts the set of `tsigs` functions declared to return `i64` for `vt` key 15: their results are runtime
-;; range-guarded fixnums, so an `fx*` operand may be a call to one.
+;; range-guarded fixnums, so an `fx*` operand may be a call to one.  A function declared `-> int` shares the
+;; `'int` KIND but returns an EXACT integer with no 61-bit guard, so entry 4 of its signature marks it exact
+;; and it is excluded here.
 (def- xal-tsigs-fix61-fns-loop (ks tsigs acc)
   (if (null ks)
     acc
-    (let ((k (car ks)))
+    (let* ((k (car ks))
+           (sig (get tsigs k)))
       (xal-tsigs-fix61-fns-loop (cdr ks) tsigs
-        (if (eq (at (get tsigs k) 0) 'int) (put acc k t) acc)))))
+        (if (and (eq (at sig 0) 'int) (not (xal-tsig-ret-exact-p sig))) (put acc k t) acc)))))
+
+;; True when a `tsigs` entry records an exact arbitrary-precision `int` return type.
+(def- xal-tsig-ret-exact-p (sig)
+  (and (fx>= (len sig) 5) (not (null (at sig 4)))))
 
 ;; Emits a native `<name>_typed` companion (and optional `<name>_spec` theorem); fails closed if a contracted fn cannot lower.
 (def xal-try-emit-typed-defun (d tsigs tenv cg nf is-rec in-mutual)
@@ -11105,7 +11240,7 @@
                      (fn-fix61 (if (or (null tsigs) (not (null allow-big)))
                                  (map)
                                  (xal-tsigs-fix61-fns-loop (map-keys tsigs) tsigs (map))))
-                     (vt0a (xal-vt-mark-vlen-params vfacts (xal-typed-bind-vars params pkinds (map) allow-big)))
+                     (vt0a (xal-vt-mark-vlen-params vfacts (xal-typed-bind-vars params pkinds ptypes (map) allow-big)))
                      (vt0b (if (null (map-keys fn-vlens)) vt0a (put vt0a 14 fn-vlens)))
                      (vt0 (if (null (map-keys fn-fix61)) vt0b (put vt0b 15 fn-fix61)))
                      (has-reqs (not (null reqs)))
@@ -11115,7 +11250,8 @@
                 (if (null (car rr-res))
                   (if has-contract (vec nil fail-msg tsigs) (vec t "" tsigs))
                   (let* ((vt (xal-vt-add-nz-from-preds reqs vt0))
-                         (tsigs-body (put tsigs nm (vec ret-k pkinds param-vlens ret-vlen)))
+                         (tsigs-body (put tsigs nm (vec ret-k pkinds param-vlens ret-vlen
+                                                        (xal-int-exact-type-p ret-ty))))
                          (bres (xal-typed-progn body vt tsigs-body tenv1 ret-k)))
                     ;; The return guard re-validates the declared top-level type, so an unvalidated result of that
                     ;; kind is admissible; `bool` results are never checked and must be canonical.
@@ -11155,7 +11291,7 @@
                                  ;; entry, so the spec theorem also proves that (recursive or not) under the requires.
                                  (mens (xal-dec-nonneg-obligations decs vt0 tsigs-body tenv1 nil))
                                  (spec-ens (xal-append-fast ens mens))
-                                 (spec-thm (xal-try-emit-spec-theorem lname nm params pkinds vfacts reqs spec-ens ret-k vt0 tsigs-body tenv1 cg nf is-rec has-reqs))
+                                 (spec-thm (xal-try-emit-spec-theorem lname nm params pkinds ptypes ret-ty vfacts reqs spec-ens ret-k vt0 tsigs-body tenv1 cg nf is-rec has-reqs))
                                  (tsigs-out (if (and (not (null ret-vlen)) (fx= (len vlen-thm) 0))
                                               (put tsigs nm (vec ret-k pkinds param-vlens nil))
                                               tsigs-body)))
@@ -12136,9 +12272,10 @@
            (pt (list-head-or ptypes nil))
            (k (if (null pt) nil (xal-type-kind pt smap dmap)))
            (vt0 (if (null k) vt (put vt p k)))
-           (vt1 (if (and (eq k 'int) (null allow-big))
-                  (xal-vt-mark-fix vt0 p)
-                  vt0))
+           (vt1 (cond
+                  ((and (eq k 'int) (xal-int-exact-type-p pt)) (xal-vt-mark-exact-int vt0 p))
+                  ((and (eq k 'int) (null allow-big)) (xal-vt-mark-fix vt0 p))
+                  (t vt0)))
            (vlen (if (null pt) nil (xal-packed-vec-type-len pt)))
            (vt2 (if (null vlen) vt1 (xal-vt-mark-vlen-exact vt1 p vlen))))
       (xal-bind-i64-params-only (cdr params) (if (pairp ptypes) (cdr ptypes) nil) vt2 smap dmap allow-big))))
@@ -12495,6 +12632,565 @@
     (xal-let-ok ((rd (xal-check-i64vec-defuns defuns smap dmap vmap)))
       (xal-check-i64vec-top-nondefuns forms tmap vmap))))
 
+;;; Wave-T11 exact `int` / numeric `num` fail-closed audit.
+;;; An `int` is an exact arbitrary-precision integer, so it carries NO fix61 range: the unboxed Int companion
+;;; models an `fx` op as an unconditional `aFxWrap` and crosses an `i64` boundary with no range check, while
+;;; the runtime TRAPS on a bigint there.  A `num` is the numeric union (i64 | int | f64), whose arithmetic is
+;;; unmodelled float arithmetic.  This pass therefore rejects, at extraction:
+;;;   * every `fx`-prefixed operator applied to a value whose static type is `int` or `num`;
+;;;   * every arithmetic or comparison operator applied to a `num`;
+;;;   * every flow of an `int` or `num` value into a position the runtime range-checks as `i64`: a callee's
+;;;     `i64` parameter, an `i64` return, an `i64`-annotated binder, a struct or data-variant `i64` field, and
+;;;     the element argument of a packed-vector op.
+;;; Static types are computed compositionally, so no `if`, `cond`, `case`, `match`, `let`, `progn`, `bind`,
+;;; applied lambda, arithmetic chain, option or union type, container element read, struct field read or
+;;; callee result can launder the type away.  Anything the pass cannot type stays nil and is never rejected,
+;;; which is the only direction that is safe: an unknown value is already modelled through the AVal path.
+
+;; Classifies a type annotation as the exact `int` ('intx), the numeric union `num` ('num), or neither,
+;; looking through `(? T)` and `(or ...)` so an optional or union-typed value keeps its tag.
+(def xal-in-tag-of-type (ty)
+  (cond
+    ((xal-int-exact-type-p ty) 'intx)
+    ((xal-num-type-p ty) 'num)
+    ((not (and (pairp ty) (xal-proper-list-p ty) (symbolp (car ty)) (not (null (car ty))))) nil)
+    (t
+     (let ((h (xal-unbang-type-str (car ty))))
+       (cond
+         ((and (equal h "?") (fx= (xal-proper-list-len (cdr ty)) 1))
+          (xal-in-tag-of-type (cadr ty)))
+         ((equal h "or") (xal-in-tag-of-list (cdr ty) nil))
+         (t nil))))))
+
+;; Joins the tags of a union's members: `num` dominates, then `intx`.
+(def xal-in-tag-of-list (tys acc)
+  (if (not (pairp tys))
+    acc
+    (let ((tg (xal-in-tag-of-type (car tys))))
+      (xal-in-tag-of-list (cdr tys)
+        (cond
+          ((eq acc 'num) acc)
+          ((null tg) acc)
+          (t tg))))))
+
+;; Element type of a container type, the type a `car`, `at`, `nth` or `vec-ref` read yields.
+(def xal-in-elem-ty (ty)
+  (if (not (and (pairp ty) (xal-proper-list-p ty) (symbolp (car ty)) (not (null (car ty)))))
+    nil
+    (let ((h (xal-unbang-type-str (car ty)))
+          (n (xal-proper-list-len (cdr ty))))
+      (cond
+        ((and (or (equal h "list") (equal h "pvec")) (fx= n 1)) (cadr ty))
+        ((and (equal h "vec") (fx>= n 1)) (cadr ty))
+        ((and (equal h "pair") (fx= n 2)) (cadr ty))
+        ((and (equal h "?") (fx= n 1)) (xal-in-elem-ty (cadr ty)))
+        (t nil)))))
+
+;; Recognizes every fixnum-only (`fx`-prefixed) operator, whose wrap/trap semantics need a proved fix61 range.
+(def xal-in-fx-op-p (op)
+  (and (symbolp op) (not (null op)) (not (eq op t))
+       (let ((s (string-downcase (str op))))
+         (and (fx>= (len s) 3) (fx= (at s 0) 102) (fx= (at s 1) 120)))))
+
+;; Recognizes the arithmetic and comparison operators that have no faithful model over the `num` union.
+(def xal-in-arith-op-p (op)
+  (case op
+    (+ t) (- t) (* t) (/ t) (mod t) (rem t)
+    (< t) (> t) (<= t) (>= t) (= t)
+    ;; `eq` and `equal` over a `num` compare a possibly-float value, where the runtime and the model part
+    ;; company on NaN and on int-vs-float keys, so they fail closed exactly as arithmetic does.
+    (eq t) (equal t)
+    (else (xal-in-fx-op-p op))))
+
+;; Recognizes the integer arithmetic heads whose result type is the join of their operand types.
+(def xal-in-arith-head-p (op)
+  (case op
+    (+ t) (- t) (* t) (/ t) (mod t) (rem t)
+    (else nil)))
+
+;; Recognizes the reads that yield a container's element type.
+(def xal-in-elem-read-p (op)
+  (case op
+    (car t) (cadr t) (at t) (nth t) (vec-ref t) (pvec-ref t) (list-head-or t)
+    (vec-get-or t) (pvec-get-or t)
+    (else nil)))
+
+;; Recognizes the packed-vector operations whose element argument the runtime range-checks as `i64` or `f32`.
+(def xal-in-packed-op-p (op)
+  (case op
+    (i64-vec-make t) (i64-vec-set t) (i32-vec-make t) (i32-vec-set t)
+    (u8-vec-make t) (u8-vec-set t) (f32-vec-make t) (f32-vec-set t) (f32-vec-scale t)
+    (f64-vec-make t) (f64-vec-set t)
+    (else nil)))
+
+;; Joins two static types at a control-flow merge for tag purposes: the more dangerous tag wins.
+(def xal-in-join-ty (a b)
+  (let ((ta (xal-in-tag-of-type a))
+        (tb (xal-in-tag-of-type b)))
+    (cond
+      ((or (eq ta 'num) (eq tb 'num)) 'num)
+      ((eq ta 'intx) a)
+      ((eq tb 'intx) b)
+      (t nil))))
+
+;; Joins the static types of a list of alternatives.
+(def xal-in-join-list (es env acc)
+  (if (not (pairp es))
+    acc
+    (xal-in-join-list (cdr es) env (xal-in-join-ty acc (xal-in-ty-of (car es) env)))))
+
+;; Static type of the last expression of a body, the value a `let`, `progn` or clause produces.
+(def xal-in-last-ty (es env)
+  (cond
+    ((not (pairp es)) nil)
+    ((not (pairp (cdr es))) (xal-in-ty-of (car es) env))
+    (t (xal-in-last-ty (cdr es) env))))
+
+;; Static types of the bodies of `cond`, `case` or `match` clauses, joined.
+(def xal-in-clauses-ty (cls env skip acc)
+  (if (not (pairp cls))
+    acc
+    (let ((cl (car cls)))
+      (xal-in-clauses-ty (cdr cls) env skip
+        (if (and (pairp cl) (xal-proper-list-p cl))
+          (xal-in-join-ty acc (xal-in-last-ty (if skip (cdr cl) cl) env))
+          acc)))))
+
+;; Extends the variable-type environment with one `let`/`let*` binding list.
+(def xal-in-bind-env (binds env cur seq-p)
+  (if (not (pairp binds))
+    cur
+    (let ((b (car binds)))
+      (if (not (and (pairp b) (fx= (xal-proper-list-len b) 2)))
+        (xal-in-bind-env (cdr binds) env cur seq-p)
+        (let ((lp (xal-let-lhs-parts (car b))))
+          (xal-in-bind-env (cdr binds) env
+            (if (null lp)
+              cur
+              (xal-in-env-put cur (at lp 0)
+                (if (at lp 1)
+                  (at lp 2)
+                  (xal-in-ty-of (cadr b) (if seq-p cur env)))))
+            seq-p))))))
+
+;; Records one variable's static type (nil clears a shadowed outer binding).
+(def xal-in-env-put (env nm ty)
+  (if (and (symbolp nm) (not (null nm)) (not (eq nm t)))
+    (vec (put (at env 0) nm ty) (at env 1) (at env 2) (at env 3) (at env 4))
+    env))
+
+;; Clears a list of binder names so an inner binder never inherits an outer type.
+(def xal-in-env-clear (env names)
+  (if (null names)
+    env
+    (xal-in-env-clear (xal-in-env-put env (car names) nil) (cdr names))))
+
+;; Extends the environment with a typed parameter list (`(x int)` annotations; bare names clear).
+(def xal-in-env-params (ps env)
+  (if (not (pairp ps))
+    env
+    (let* ((p (car ps))
+           (nm (if (pairp p) (car p) p))
+           (ty (if (and (pairp p) (fx>= (xal-proper-list-len p) 2)) (cadr p) nil)))
+      (xal-in-env-params (cdr ps) (xal-in-env-put env nm ty)))))
+
+;; Binds a `match` pattern: a bare variable takes the scrutinee's type, a data-variant pattern binds each
+;; field to its declared field type, and every other binder is cleared.
+(def xal-in-bind-pat (pat sty env)
+  (let* ((vmap (at env 2))
+         (env0 (xal-in-env-clear env (xal-collect-pat-vars pat vmap nil))))
+    (cond
+      ((and (symbolp pat) (not (null pat)) (not (eq pat t)) (not (has vmap pat)))
+       (xal-in-env-put env0 pat sty))
+      (t (xal-in-bind-pat-fields pat env0 vmap)))))
+
+;; Binds the positional fields of a data-variant pattern to their declared field types, at any depth.
+(def xal-in-bind-pat-fields (pat env vmap)
+  (cond
+    ((not (and (pairp pat) (xal-proper-list-p pat))) env)
+    ((and (symbolp (car pat)) (not (null (car pat))) (has vmap (car pat)))
+     (xal-in-bind-pat-args (cdr pat) (at (get vmap (car pat)) 3) env vmap))
+    (t (xal-in-bind-pat-list pat env vmap))))
+
+;; Binds one data-variant pattern's arguments to the variant's declared field types.
+(def xal-in-bind-pat-args (args ftypes env vmap)
+  (if (not (pairp args))
+    env
+    (let* ((a (car args))
+           (ft (list-head-or ftypes nil))
+           (env1 (if (and (symbolp a) (not (null a)) (not (eq a t)))
+                   (xal-in-env-put env a ft)
+                   (xal-in-bind-pat-fields a env vmap))))
+      (xal-in-bind-pat-args (cdr args) (if (pairp ftypes) (cdr ftypes) nil) env1 vmap))))
+
+;; Walks a sub-pattern list rebinding every nested data-variant pattern it contains.
+(def xal-in-bind-pat-list (xs env vmap)
+  (if (not (pairp xs))
+    env
+    (xal-in-bind-pat-list (cdr xs) (xal-in-bind-pat-fields (car xs) env vmap) vmap)))
+
+;; Static types of a `match`/`recv-match` arm body list, joined, with pattern binders bound.
+(def xal-in-match-ty (cls sty env acc)
+  (if (not (pairp cls))
+    acc
+    (let ((cl (car cls)))
+      (if (not (and (pairp cl) (xal-proper-list-p cl)))
+        (xal-in-match-ty (cdr cls) sty env acc)
+        (let ((sr (xal-split-match-clause cl)))
+          (if (null (at sr 0))
+            (xal-in-match-ty (cdr cls) sty env acc)
+            (xal-in-match-ty (cdr cls) sty env
+              (xal-in-join-ty acc
+                (xal-in-last-ty (at sr 4) (xal-in-bind-pat (at sr 1) sty env))))))))))
+
+;; Binds the targets of a `bind`/`mv-let` to the component types of a direct `(values ...)` producer.
+(def xal-in-bind-mv (vars prod env)
+  (let ((vs (xal-mv-binder-syms vars nil)))
+    (if (and (pairp prod) (xaln-tag-p prod 'values) (xal-proper-list-p prod))
+      (xal-in-bind-mv-loop vs (cdr prod) env)
+      (xal-in-env-clear env vs))))
+
+;; Binds each `bind` target to the static type of the matching `(values ...)` component.
+(def xal-in-bind-mv-loop (vs es env)
+  (if (null vs)
+    env
+    (xal-in-bind-mv-loop (cdr vs) (if (pairp es) (cdr es) nil)
+      (xal-in-env-put env (car vs) (if (pairp es) (xal-in-ty-of (car es) env) nil)))))
+
+;; Static type of an applied lambda `((lambda (p ...) body) arg ...)`, with its parameters bound to the
+;; argument types so a value passed into an untyped lambda keeps its type.
+(def xal-in-lambda-app-ty (hd args env)
+  (if (not (and (xal-proper-list-p hd) (fx>= (xal-proper-list-len hd) 3) (xal-proper-list-p (cadr hd))))
+    nil
+    (xal-in-last-ty (cddr hd) (xal-in-lambda-env (cadr hd) args env))))
+
+;; Binds an applied lambda's parameters to the static types of the arguments at the call.
+(def xal-in-lambda-env (ps args env)
+  (if (not (pairp ps))
+    env
+    (let* ((p (car ps))
+           (nm (if (pairp p) (car p) p))
+           (dty (if (and (pairp p) (fx>= (xal-proper-list-len p) 2)) (cadr p) nil))
+           (aty (if (pairp args) (xal-in-ty-of (car args) env) nil)))
+      (xal-in-lambda-env (cdr ps) (if (pairp args) (cdr args) nil)
+        (xal-in-env-put env nm (if (null dty) aty dty))))))
+
+;; Static type of an expression: tracked variables, callee results, struct and variant field reads, element
+;; reads, arithmetic joins and every control-flow merge.  nil means "not tracked", never "safe to wrap".
+(def xal-in-ty-of (e env)
+  (cond
+    ((numberp e) nil)
+    ((and (symbolp e) (not (null e)) (not (eq e t))) (get-or (at env 0) e nil))
+    ((not (and (pairp e) (xal-proper-list-p e))) nil)
+    ((and (pairp (car e)) (eq (car (car e)) 'lambda)) (xal-in-lambda-app-ty (car e) (cdr e) env))
+    ((not (and (symbolp (car e)) (not (null (car e))))) nil)
+    ((has (at env 0) (car e)) nil)
+    (t
+     (let ((hd (car e))
+           (args (cdr e))
+           (n (xal-proper-list-len (cdr e))))
+       (cond
+         ((or (eq hd 'quote) (eq hd 'quasiquote)) nil)
+         ((and (eq hd 'if) (fx>= n 3)) (xal-in-join-ty (xal-in-ty-of (nth 2 e) env)
+                                                       (xal-in-ty-of (nth 3 e) env)))
+         ((and (eq hd 'if) (fx= n 2)) (xal-in-ty-of (nth 2 e) env))
+         ((eq hd 'progn) (xal-in-last-ty args env))
+         ((and (or (eq hd 'let) (eq hd 'let*) (eq hd 'par-let)) (fx>= n 1) (xal-proper-list-p (car args)))
+          (xal-in-last-ty (cdr args) (xal-in-bind-env (car args) env env (not (eq hd 'let)))))
+         ((eq hd 'cond) (xal-in-clauses-ty args env t nil))
+         ((and (eq hd 'case) (fx>= n 1)) (xal-in-clauses-ty (cdr args) env t nil))
+         ((and (or (eq hd 'match) (eq hd 'recv-match)) (fx>= n 1))
+          (xal-in-match-ty (cdr args) (xal-in-ty-of (car args) env) env nil))
+         ((and (or (eq hd 'bind) (eq hd 'mv-let)) (fx>= n 2) (xal-proper-list-p (car args)))
+          (xal-in-last-ty (cddr args) (xal-in-bind-mv (car args) (nth 1 args) env)))
+         ((and (eq hd 'with-arena) (fx>= n 1)) (xal-in-last-ty args env))
+         ((and (eq hd 'catch-return) (fx>= n 1)) (xal-in-last-ty args env))
+         ((xal-in-arith-head-p hd) (xal-in-join-list args env nil))
+         ((and (xal-in-elem-read-p hd) (fx>= n 1))
+          (xal-in-elem-ty (xal-in-ty-of (if (eq hd 'nth) (nth 2 e) (car args)) env)))
+         ((has (at env 3) hd)
+          (let ((rec (get (at env 3) hd)))
+            (cond
+              ((eq (at rec 0) 'get) (at rec 3))
+              ((eq (at rec 0) 'make) (at rec 1))
+              (t nil))))
+         ((has (at env 1) hd) (get (at env 1) hd))
+         (t nil))))))
+
+;; The static tag of an expression: the only two tags this pass acts on.
+(def xal-in-tag (e env)
+  (xal-in-tag-of-type (xal-in-ty-of e env)))
+
+;; Reports the first argument carrying a rejected tag, or nil when every argument is acceptable.
+(def xal-in-bad-arg (args env want-num-only)
+  (if (not (pairp args))
+    nil
+    (let ((tg (xal-in-tag (car args) env)))
+      (if (or (eq tg 'num) (and (not want-num-only) (eq tg 'intx)))
+        (cons tg (car args))
+        (xal-in-bad-arg (cdr args) env want-num-only)))))
+
+;; Rejects an operator application whose operand is statically `int` (fx ops) or `num` (all arithmetic).
+(def xal-in-check-op (hd args env where)
+  (let ((is-fx (xal-in-fx-op-p hd))
+        (is-ar (xal-in-arith-op-p hd)))
+    (if (not (or is-fx is-ar))
+      (cons t nil)
+      (let ((bad (xal-in-bad-arg args env (not is-fx))))
+        (cond
+          ((null bad) (cons t nil))
+          ((eq (car bad) 'intx)
+           (cons nil (cat "Type error: fixnum-only operator " (str hd)
+                          " applied to the exact integer " (format-sexp (cdr bad))
+                          " in " where ": an int carries no 61-bit fixnum range")))
+          (t
+           (cons nil (cat "Type error: operator " (str hd) " applied to the num value "
+                          (format-sexp (cdr bad)) " in " where
+                          ": arithmetic over num is unmodelled float arithmetic"))))))))
+
+;; Rejects an `int` or `num` value flowing into a position the runtime range-checks as `i64`: narrowing is
+;; never free, so it fails closed instead of extracting an unchecked boundary.
+(def xal-in-check-narrow (ty e env where what)
+  (let ((tg (xal-in-tag e env)))
+    (if (or (null tg) (not (or (xal-i64-type-p ty) (xal-f64-type-p ty))))
+      (cons t nil)
+      (cons nil (cat "Type error: " (if (eq tg 'intx) "exact integer " "num value ")
+                     (format-sexp e) " flows into the " (xal-unbang-type-str ty) " " what
+                     " in " where ": narrowing needs a proved 61-bit fixnum range")))))
+
+;; Checks every argument of a call against the callee's declared parameter types.
+(def xal-in-check-args (args ptypes env where callee)
+  (if (or (not (pairp args)) (not (pairp ptypes)))
+    (cons t nil)
+    (xal-let-ok ((r (xal-in-check-narrow (car ptypes) (car args) env where
+                      (cat "parameter of " callee))))
+      (xal-in-check-args (cdr args) (cdr ptypes) env where callee))))
+
+;; Checks the element arguments of a packed-vector operation, whose values the runtime range-checks.
+(def xal-in-check-packed (args env where op)
+  (if (not (pairp args))
+    (cons t nil)
+    (let ((tg (xal-in-tag (car args) env)))
+      (if (null tg)
+        (xal-in-check-packed (cdr args) env where op)
+        (cons nil (cat "Type error: " (if (eq tg 'intx) "exact integer " "num value ")
+                       (format-sexp (car args)) " passed to " (str op) " in " where
+                       ": a packed vector element needs a proved 61-bit fixnum range"))))))
+
+;; Threads the audit across a list of expressions, stopping at the first rejection.
+(def xal-in-check-list (es env where)
+  (if (not (pairp es))
+    (cons t nil)
+    (xal-let-ok ((r (xal-in-check-expr (car es) env where)))
+      (xal-in-check-list (cdr es) env where))))
+
+;; Checks one `let`/`let*` binding list and returns the extended environment.
+(def xal-in-check-binds (binds env cur seq-p where)
+  (if (not (pairp binds))
+    (cons t cur)
+    (let ((b (car binds)))
+      (if (not (and (pairp b) (fx= (xal-proper-list-len b) 2)))
+        (xal-in-check-binds (cdr binds) env cur seq-p where)
+        (let ((ev (if seq-p cur env))
+              (lp (xal-let-lhs-parts (car b))))
+          (xal-let-ok ((r (xal-in-check-expr (cadr b) ev where))
+                       (_n (if (and (not (null lp)) (at lp 1))
+                             (xal-in-check-narrow (at lp 2) (cadr b) ev where "binder")
+                             (cons t nil))))
+            (xal-in-check-binds (cdr binds) env
+              (if (null lp)
+                cur
+                (xal-in-env-put cur (at lp 0)
+                  (if (at lp 1) (at lp 2) (xal-in-ty-of (cadr b) ev))))
+              seq-p where)))))))
+
+;; Audits every arm of a `match`/`recv-match` with its pattern binders bound.
+(def xal-in-check-match (cls sty env where)
+  (if (not (pairp cls))
+    (cons t nil)
+    (let ((cl (car cls)))
+      (if (not (and (pairp cl) (xal-proper-list-p cl)))
+        (xal-in-check-match (cdr cls) sty env where)
+        (let ((sr (xal-split-match-clause cl)))
+          (if (null (at sr 0))
+            (xal-in-check-match (cdr cls) sty env where)
+            (let ((env2 (xal-in-bind-pat (at sr 1) sty env)))
+              (xal-let-ok ((rg (if (at sr 2) (xal-in-check-expr (at sr 3) env2 where) (cons t nil)))
+                           (rb (xal-in-check-list (at sr 4) env2 where)))
+                (xal-in-check-match (cdr cls) sty env where)))))))))
+
+;; Audits `case` clause bodies only: a clause head holds literal keys, never an applied operator.
+(def xal-in-check-case (cls env where)
+  (if (not (pairp cls))
+    (cons t nil)
+    (let ((cl (car cls)))
+      (if (not (and (pairp cl) (xal-proper-list-p cl)))
+        (xal-in-check-case (cdr cls) env where)
+        (xal-let-ok ((rb (xal-in-check-list (cdr cl) env where)))
+          (xal-in-check-case (cdr cls) env where))))))
+
+;; Collects the binder names of a parameter list so they shadow any outer binding.
+(def xal-in-param-syms (ps acc)
+  (if (not (pairp ps))
+    (reverse acc)
+    (let ((nm (if (pairp (car ps)) (car (car ps)) (car ps))))
+      (xal-in-param-syms (cdr ps)
+        (if (and (symbolp nm) (not (null nm)) (not (eq nm t))) (cons nm acc) acc)))))
+
+;; Recognizes `(fixnump x)` on a tracked variable: the Wave-T11 test whose true branch proves the value
+;; is an exact integer inside the 61-bit fixnum range, so an `int` or `num` receiver narrows to `i64` there.
+(def xal-in-fixnump-test-p (e env) -> bool
+  (and (pairp e) (xal-proper-list-p e) (fx= (xal-proper-list-len e) 2)
+       (eq (car e) 'fixnump) (not (has (at env 0) 'fixnump))
+       (symbolp (cadr e)) (not (null (cadr e))) (not (eq (cadr e) t))))
+
+;; Recursively audits one expression for every Wave-T11 fail-closed rule.
+(def xal-in-check-expr (e env where)
+  (cond
+    ((not (and (pairp e) (xal-proper-list-p e))) (cons t nil))
+    ((and (pairp (car e)) (eq (car (car e)) 'lambda))
+     (xal-let-ok ((ra (xal-in-check-list (cdr e) env where)))
+       (xal-in-check-list (cddr (car e)) (xal-in-lambda-env (cadr (car e)) (cdr e) env) where)))
+    (t
+     (let ((hd (car e))
+           (args (cdr e))
+           (n (xal-proper-list-len (cdr e))))
+       (cond
+         ((or (eq hd 'quote) (eq hd 'quasiquote)) (cons t nil))
+         ((and (or (eq hd 'let) (eq hd 'let*) (eq hd 'par-let)) (fx>= n 1) (xal-proper-list-p (car args)))
+          (xal-let-ok ((env2 (xal-in-check-binds (car args) env env (not (eq hd 'let)) where)))
+            (xal-in-check-list (cdr args) env2 where)))
+         ((and (eq hd 'lambda) (fx>= n 1) (xal-proper-list-p (car args)))
+          (xal-in-check-list (cdr args)
+            (xal-in-env-params (car args) (xal-in-env-clear env (xal-in-param-syms (car args) nil)))
+            where))
+         ((and (eq hd 'if) (fx>= n 2) (xal-in-fixnump-test-p (car args) env))
+          (xal-let-ok ((rc (xal-in-check-expr (car args) env where))
+                       (rt (xal-in-check-expr (nth 1 args)
+                             (xal-in-env-put env (cadr (car args)) 'i64) where)))
+            (xal-in-check-list (cddr args) env where)))
+         ((and (or (eq hd 'match) (eq hd 'recv-match)) (fx>= n 1))
+          (xal-let-ok ((rs (xal-in-check-expr (car args) env where))
+                       (rn (if (xal-in-pats-all-var-p (cdr args))
+                             (cons t nil)
+                             (xal-in-check-no-num (car args) env where "match"))))
+            (xal-in-check-match (cdr args) (xal-in-ty-of (car args) env) env where)))
+         ((and (eq hd 'case) (fx>= n 1))
+          (xal-let-ok ((rs (xal-in-check-expr (car args) env where))
+                       (rn (xal-in-check-no-num (car args) env where "case")))
+            (xal-in-check-case (cdr args) env where)))
+         ((and (or (eq hd 'bind) (eq hd 'mv-let)) (fx>= n 2) (xal-proper-list-p (car args)))
+          (xal-let-ok ((rp (xal-in-check-expr (nth 1 args) env where)))
+            (xal-in-check-list (cddr args) (xal-in-bind-mv (car args) (nth 1 args) env) where)))
+         ((not (and (symbolp hd) (not (null hd)) (not (eq hd t)))) (xal-in-check-list e env where))
+         ((has (at env 0) hd) (xal-in-check-list args env where))
+         (t
+          (xal-let-ok ((ro (xal-in-check-op hd args env where))
+                       (rp (if (xal-in-packed-op-p hd)
+                             (xal-in-check-packed (cdr args) env where hd)
+                             (cons t nil)))
+                       (rc (if (has (at env 4) hd)
+                             (xal-in-check-args args (get (at env 4) hd) env where (str hd))
+                             (cons t nil)))
+                       (rs (if (has (at env 3) hd)
+                             (xal-in-check-sop (get (at env 3) hd) args env where hd)
+                             (cons t nil)))
+                       (rv (if (has (at env 2) hd)
+                             (xal-in-check-args args (at (get (at env 2) hd) 3) env where (str hd))
+                             (cons t nil))))
+            (xal-in-check-list args env where))))))))
+
+;; Rejects dispatching on a `num` scrutinee: a literal key is compared with the runtime's `equal`, which
+;; parts company with the model on a float value.
+(def xal-in-check-no-num (e env where what)
+  (if (not (eq (xal-in-tag e env) 'num))
+    (cons t nil)
+    (cons nil (cat "Type error: " what " dispatches on the num value " (format-sexp e)
+                   " in " where ": a num key comparison is unmodelled float equality"))))
+
+;; True when every pattern of a `match` is a plain binder, which never compares the scrutinee.
+(def xal-in-pats-all-var-p (cls)
+  (cond
+    ((not (pairp cls)) t)
+    ((not (and (pairp (car cls)) (xal-proper-list-p (car cls)))) t)
+    (t
+     (let ((sr (xal-split-match-clause (car cls))))
+       (and (or (null (at sr 0))
+                (let ((pat (at sr 1)))
+                  (and (symbolp pat) (not (null pat)))))
+            (xal-in-pats-all-var-p (cdr cls)))))))
+
+;; Checks a struct constructor or `-with-` updater argument against the declared field type.
+(def xal-in-check-sop (rec args env where op)
+  (cond
+    ((eq (at rec 0) 'make) (xal-in-check-args args (at rec 3) env where (str op)))
+    ((eq (at rec 0) 'set)
+     (if (and (pairp args) (pairp (cdr args)))
+       (xal-in-check-narrow (at rec 3) (nth 1 args) env where (cat "field of " (str op)))
+       (cons t nil)))
+    (t (cons t nil))))
+
+;; Indexes every pure function's declared return type and parameter types, so a callee result keeps its tag
+;; and an argument is checked against the parameter the runtime range-checks.
+(def xal-in-collect-sigs (defuns rets ptys)
+  (if (null defuns)
+    (cons rets ptys)
+    (xal-in-collect-sigs (cdr defuns)
+      (let ((rt (at (car defuns) 4)))
+        (if (null rt) rets (put rets (at (car defuns) 0) rt)))
+      (put ptys (at (car defuns) 0) (at (car defuns) 3)))))
+
+;; Rebuilds `(name type)` pairs from a parsed defun's parallel parameter and parameter-type lists.
+(def xal-in-zip-params (names types acc)
+  (if (not (pairp names))
+    (reverse acc)
+    (xal-in-zip-params (cdr names) (if (pairp types) (cdr types) nil)
+      (cons (list (car names) (list-head-or types nil)) acc))))
+
+;; Audits one function: its body, its contracts (where `result` carries the declared return type), its
+;; termination measures, and the narrowing its own return position performs.
+(def xal-in-check-defuns (defuns env)
+  (if (null defuns)
+    (cons t nil)
+    (let* ((d (car defuns))
+           (nm (cat "function " (str (at d 0))))
+           (ret (at d 4))
+           (env1 (xal-in-env-params (xal-in-zip-params (at d 1) (at d 3) nil) env))
+           (env2 (xal-in-env-put env1 'result ret)))
+      (xal-let-ok ((rb (xal-in-check-list (at d 2) env1 nm))
+                   (rr (if (null ret)
+                         (cons t nil)
+                         (xal-in-check-narrow ret (xal-in-body-expr (at d 2)) env1 nm "return")))
+                   (rq (xal-in-check-list (at d 6) env2 nm))
+                   (re (xal-in-check-list (at d 7) env2 nm))
+                   (rd (xal-in-check-list (at d 8) env2 nm)))
+        (xal-in-check-defuns (cdr defuns) env)))))
+
+;; The expression a function's body returns, the one its declared return type range-checks.
+(def xal-in-body-expr (body)
+  (cond
+    ((not (pairp body)) nil)
+    ((not (pairp (cdr body))) (car body))
+    (t (xal-in-body-expr (cdr body)))))
+
+;; Audits both sides of every law under its quantified binders.
+(def xal-in-check-laws (laws env)
+  (if (null laws)
+    (cons t nil)
+    (let* ((f (car laws))
+           (env2 (xal-in-env-params (nth 2 f) (xal-in-env-clear env (xal-in-param-syms (nth 2 f) nil)))))
+      (xal-let-ok ((r (xal-in-check-list (list (nth 3 f) (nth 4 f)) env2
+                        (cat "law " (str (cadr f))))))
+        (xal-in-check-laws (cdr laws) env)))))
+
+;; Entry point of the Wave-T11 exact-int / num audit over all parsed defuns, laws and top-level forms.
+(def xal-check-intnum-parsed (defuns laws top-other tenv)
+  (let* ((sigs (xal-in-collect-sigs defuns (map) (map)))
+         (env (vec (map) (car sigs) (xal-tenv-vmap tenv) (xal-tenv-sop tenv) (cdr sigs))))
+    (xal-let-ok ((rd (xal-in-check-defuns defuns env))
+                 (rl (xal-in-check-laws laws env)))
+      (xal-in-check-list top-other env "top-level"))))
+
 ;;; ============================================================================
 ;;; Section 6b: Pure Module & Import Validation + Flattener (Sprint 4 Parity)
 ;;; ============================================================================
@@ -12653,6 +13349,28 @@
     (xal-let-ok ((sr (xal-mod-check-no-slash-sym (car syms) (cat "export in module " mname))))
       (xal-mod-add-exports-loop (cdr syms) mname (cons sr exps)))))
 
+;; Registers every trait method name of a module-scoped trait (bodyless specs and default `def` methods) in
+;; the module defmap, so calls to them qualify to `m/cmp` and `(export cmp)` can name them.
+(def xal-mod-scan-trait-methods (xs mname defmap)
+  (cond
+    ((null xs) (cons t defmap))
+    ((not (pairp xs)) (cons nil (cat "Trait error: malformed trait body in module " mname)))
+    ((xal-mod-super-kw-p (car xs))
+     (if (not (pairp (cdr xs)))
+       (cons nil (cat "Trait error: :super needs a supertrait list in module " mname))
+       (xal-mod-scan-trait-methods (cddr xs) mname defmap)))
+    ((not (and (pairp (car xs)) (xal-proper-list-p (car xs)) (pairp (cdr (car xs)))))
+     (cons nil (cat "Trait error: malformed method spec in module " mname)))
+    (t
+     (let* ((m (car xs))
+            (h (if (symbolp (car m)) (string-downcase (str (car m))) ""))
+            (is-def (or (equal h "def") (equal h "defun")))
+            (nm (if is-def (cadr m) (car m))))
+       (xal-let-ok ((hr (if is-def (xal-parse-defun-header-checked nm) (cons t (vec nm nil))))
+                    (nr (xal-mod-check-no-slash-sym (if is-def (at hr 0) nm)
+                          (cat "trait method in module " mname))))
+         (xal-mod-scan-trait-methods (cdr xs) mname (put defmap nr t)))))))
+
 ;; Returns (cons t (vec (reverse exps) defmap typmap adtset (reverse imps))) or (cons nil err)
 (def xal-mod-scan-body (body mname body-tmap exps defmap typmap adtset imps)
   (if (null body)
@@ -12676,11 +13394,18 @@
                  (xal-mod-scan-body (cdr body) mname body-tmap er defmap typmap adtset imps))))
             ((or (equal hn "def") (equal hn "def-") (equal hn "defun")
                  (equal hn "defun-local"))
-             (if (not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 2)))
-               (cons nil (cat "Module error: malformed " hn " in module " mname))
-               (xal-let-ok ((hr (xal-parse-defun-header-checked (cadr f)))
-                            (nr (xal-mod-check-no-slash-sym (at hr 0) (cat hn " in module " mname))))
-                 (xal-mod-scan-body (cdr body) mname body-tmap exps (put defmap nr t) typmap adtset imps))))
+             (cond
+               ((not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 2)))
+                (cons nil (cat "Module error: malformed " hn " in module " mname)))
+               ((xal-mod-constrained-def-p f)
+                (xal-let-ok ((nr (xal-mod-check-no-slash-sym (car (cadr f))
+                                   (cat hn " in module " mname))))
+                  (xal-mod-scan-body (cdr body) mname body-tmap exps (put defmap nr t)
+                    typmap adtset imps)))
+               (t
+                (xal-let-ok ((hr (xal-parse-defun-header-checked (cadr f)))
+                             (nr (xal-mod-check-no-slash-sym (at hr 0) (cat hn " in module " mname))))
+                  (xal-mod-scan-body (cdr body) mname body-tmap exps (put defmap nr t) typmap adtset imps)))))
             ((equal hn "defvar")
              (if (not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 2)))
                (cons nil (cat "Module error: malformed " hn " in module " mname))
@@ -12700,6 +13425,16 @@
                (xal-let-ok ((nr (xal-mod-check-no-slash-sym (cadr f) (cat hn " in module " mname))))
                  (xal-mod-scan-body (cdr body) mname body-tmap exps defmap typmap adtset imps))
                (xal-mod-scan-body (cdr body) mname body-tmap exps defmap typmap adtset imps)))
+            ((equal hn "trait")
+             (if (not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 3)
+                           (pairp (cadr f)) (xal-proper-list-p (cadr f))))
+               (cons nil (cat "Trait error: malformed trait in module " mname))
+               (xal-let-ok ((tn (xal-mod-check-no-slash-sym (car (cadr f))
+                                  (cat "trait in module " mname)))
+                            (dr (xal-mod-scan-trait-methods (cddr f) mname (put defmap tn t))))
+                 (xal-mod-scan-body (cdr body) mname body-tmap exps dr typmap adtset imps))))
+            ((equal hn "impl")
+             (xal-mod-scan-body (cdr body) mname body-tmap exps defmap typmap adtset imps))
             ((or (equal hn "struct") (equal hn "defstruct"))
              (if (not (and (xal-proper-list-p f) (pairp (cdr f))))
                (cons nil (cat "Module error: invalid struct in module " mname))
@@ -12730,6 +13465,46 @@
             (t
              (xal-mod-scan-body (cdr body) mname body-tmap exps defmap typmap adtset imps))))
         (xal-mod-scan-body (cdr body) mname body-tmap exps defmap typmap adtset imps)))))
+
+;; Collects each module-scoped trait's method names, so exporting the trait exports its methods too (a trait
+;; is useless to an importer without them, and the compiler exports them with it).
+(def xal-mod-trait-methods-map (body acc)
+  (if (not (pairp body))
+    acc
+    (let ((f (car body)))
+      (if (and (pairp f) (xal-proper-list-p f) (symbolp (car f)) (not (null (car f)))
+               (equal (string-downcase (str (car f))) "trait")
+               (pairp (cdr f)) (pairp (cadr f)) (symbolp (car (cadr f))))
+        (xal-mod-trait-methods-map (cdr body)
+          (put acc (string-downcase (str (car (cadr f))))
+               (xal-mod-trait-method-names (cddr f) nil)))
+        (xal-mod-trait-methods-map (cdr body) acc)))))
+
+;; Method names declared by one trait body, bodyless specs and default `def` methods alike.
+(def xal-mod-trait-method-names (xs acc)
+  (cond
+    ((not (pairp xs)) (reverse acc))
+    ((xal-mod-super-kw-p (car xs))
+     (if (pairp (cdr xs)) (xal-mod-trait-method-names (cddr xs) acc) (reverse acc)))
+    ((and (pairp (car xs)) (xal-proper-list-p (car xs)) (pairp (cdr (car xs)))
+          (symbolp (car (car xs))) (not (null (car (car xs)))))
+     (let* ((m (car xs))
+            (h (string-downcase (str (car m))))
+            (nm (if (or (equal h "def") (equal h "defun"))
+                  (if (pairp (cadr m)) (car (cadr m)) (cadr m))
+                  (car m))))
+       (xal-mod-trait-method-names (cdr xs)
+         (if (and (symbolp nm) (not (null nm))) (cons (string-downcase (str nm)) acc) acc))))
+    (t (xal-mod-trait-method-names (cdr xs) acc))))
+
+;; Adds the method names of every exported trait to a module's export map.
+(def xal-mod-add-trait-exports (keys tmeths exps)
+  (if (null keys)
+    exps
+    (xal-mod-add-trait-exports (cdr keys) tmeths
+      (if (has tmeths (car keys))
+        (xal-mod-str-list-to-map (get tmeths (car keys)) exps)
+        exps))))
 
 ;; Verifies that every symbol listed in a module's `(export ...)` clauses is actually defined in that module.
 (def xal-mod-verify-exports (exps defmap mname acc)
@@ -12767,19 +13542,27 @@
                                (typmap (at sc 2))
                                (adtset (at sc 3))
                                (imps (at sc 4)))
-                          (xal-let-ok ((vr (xal-mod-verify-exports exps defmap mname (map))))
-                            (let ((mrec (vec vr defmap typmap adtset imps)))
+                          (xal-let-ok ((vr0 (xal-mod-verify-exports exps defmap mname (map))))
+                            (let* ((tmeths (xal-mod-trait-methods-map body (map)))
+                                   (vr (xal-mod-add-trait-exports (map-keys vr0) tmeths vr0))
+                                   (mrec (vec vr defmap typmap adtset imps)))
                               (xal-mod-collect-loop (cdr forms) top-sym-tmap
                                 (put modmap mname mrec) (cons mname mod-order)
                                 topdefs toptypes topadt)))))))))))
             ((or (equal hn "def") (equal hn "def-") (equal hn "defun")
                  (equal hn "defun-local"))
-             (if (not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 2)))
-               (xal-mod-collect-loop (cdr forms) top-sym-tmap modmap mod-order topdefs toptypes topadt)
-               (xal-let-ok ((hr (xal-parse-defun-header-checked (cadr f)))
-                            (nr (xal-mod-check-no-slash-sym (at hr 0) hn)))
-                 (xal-mod-collect-loop (cdr forms) top-sym-tmap modmap mod-order
-                   (put topdefs nr t) toptypes topadt))))
+             (cond
+               ((not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 2)))
+                (xal-mod-collect-loop (cdr forms) top-sym-tmap modmap mod-order topdefs toptypes topadt))
+               ((xal-mod-constrained-def-p f)
+                (xal-let-ok ((nr (xal-mod-check-no-slash-sym (car (cadr f)) hn)))
+                  (xal-mod-collect-loop (cdr forms) top-sym-tmap modmap mod-order
+                    (put topdefs nr t) toptypes topadt)))
+               (t
+                (xal-let-ok ((hr (xal-parse-defun-header-checked (cadr f)))
+                             (nr (xal-mod-check-no-slash-sym (at hr 0) hn)))
+                  (xal-mod-collect-loop (cdr forms) top-sym-tmap modmap mod-order
+                    (put topdefs nr t) toptypes topadt)))))
             ((equal hn "defvar")
              (if (not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 2)))
                (xal-mod-collect-loop (cdr forms) top-sym-tmap modmap mod-order topdefs toptypes topadt)
@@ -13734,6 +14517,235 @@
                    (rr (xal-mod-rw-expr (nth 4 f) lex env)))
         (cons t (list (car f) nlnm vars lr rr))))))
 
+;;; Wave-T11 module-scoped `(trait ...)` and `(impl ...)`.
+;;; A trait declared inside `(module m ...)` flattens to the qualified trait name `m/ord` whose methods are
+;;; `m/cmp`, exactly the compiler's naming contract, and `(impl (Ord T) ...)` flattens to `(impl (m/ord T') ...)`
+;;; with every member renamed to the resolved trait method.  Visibility is enforced by the ordinary symbol
+;;; rewriter: a trait, method or impl that the module does not export stays module-private, and `:as` / `:only`
+;;; imports select exactly the exported names.
+
+;; Qualifies a module-scoped trait or trait-method name with `curmod/`, leaving a top-level name untouched.
+(def xal-mod-qual-name (nm curmod)
+  (if (null curmod) nm (sym (cat curmod "/" (string-downcase (str nm))))))
+
+;; Builds the module rewriting env with one trait or impl type-variable set in scope.
+(def xal-mod-env-with-tpset (env tpset)
+  (vec (at env 0) (at env 1) (at env 2) (at env 3) (at env 4) (at env 5) (at env 6) tpset (at env 8)))
+
+;; Recognizes the `:super` trait-header keyword in any ASCII case.
+(def xal-mod-super-kw-p (x)
+  (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) ":super")))
+
+;; Resolves one supertrait reference `(Eq a)` or `Eq` to its qualified trait name under import visibility.
+(def xal-mod-rw-super-one (s env)
+  (cond
+    ((and (pairp s) (xal-proper-list-p s) (symbolp (car s)) (not (null (car s))))
+     (xal-let-ok ((tr (xal-mod-rw-sym (car s) nil nil env)))
+       (cons t (cons tr (cdr s)))))
+    ((and (symbolp s) (not (null s))) (xal-mod-rw-sym s nil nil env))
+    (t (cons nil "Trait error: malformed supertrait reference"))))
+
+;; Resolves every supertrait of a `:super ((Eq a) (Show a))` list.
+(def xal-mod-rw-super-many (ss env acc)
+  (if (null ss)
+    (cons t (reverse acc))
+    (xal-let-ok ((sr (xal-mod-rw-super-one (car ss) env)))
+      (xal-mod-rw-super-many (cdr ss) env (cons sr acc)))))
+
+;; Resolves a `:super` argument, accepting one supertrait application or a list of them.
+(def xal-mod-rw-super-list (ss env)
+  (cond
+    ((and (pairp ss) (xal-proper-list-p ss) (symbolp (car ss)) (not (null (car ss))))
+     (xal-mod-rw-super-one ss env))
+    ((and (pairp ss) (xal-proper-list-p ss)) (xal-mod-rw-super-many ss env nil))
+    (t (cons nil "Trait error: malformed :super supertrait list"))))
+
+;; Rejects a trait or trait-method name that another name already owns in this scope: the flattener rewrites
+;; call sites by name, so a trait method shadowed by an unqualified import would be silently uncallable.
+(def xal-mod-check-trait-name (nm curmod env what)
+  (let ((want (xal-mod-qual-name nm curmod)))
+    (xal-let-ok ((got (xal-mod-rw-sym nm nil nil env)))
+      (if (eq got want)
+        (cons t want)
+        (cons nil (cat "Trait error: " what " " (string-downcase (str nm))
+                       " collides with the imported name " (string-downcase (str got))))))))
+
+;; Rewrites one bodyless trait method spec, qualifying its name and rewriting its types and contracts.
+(def xal-mod-rw-trait-spec (m curmod env2)
+  (if (not (and (pairp m) (xal-proper-list-p m) (fx>= (xal-proper-list-len m) 4)
+                (symbolp (car m)) (not (null (car m))) (eq (nth 2 m) '->)))
+    (cons nil "Trait error: malformed method spec in a module trait")
+    (xal-let-ok ((_n (xal-mod-check-no-slash-sym (car m) "trait method"))
+                 (nnm (xal-mod-check-trait-name (car m) curmod env2 "trait method"))
+                 (pr (xal-mod-rw-params (cadr m) nil env2)))
+      (let ((lex0 (cdr pr)))
+        (xal-let-ok ((rr (xal-mod-rw-ret-sig (nth 3 m) lex0 env2))
+                     (cr (xal-mod-rw-contracts-body (cdr (cddr (cdr m))) lex0 env2 nil)))
+          (cons t (cons nnm (cons (car pr) (cons '-> (cons rr cr))))))))))
+
+;; Rewrites a trait body: `:super` options, bodyless method specs and full default-method `def` forms.
+(def xal-mod-rw-trait-body (xs curmod env2 acc)
+  (cond
+    ((null xs) (cons t (reverse acc)))
+    ((not (pairp xs)) (cons nil "Trait error: malformed trait body"))
+    ((xal-mod-super-kw-p (car xs))
+     (if (not (pairp (cdr xs)))
+       (cons nil "Trait error: :super needs a supertrait list")
+       (xal-let-ok ((sr (xal-mod-rw-super-list (cadr xs) env2)))
+         (xal-mod-rw-trait-body (cddr xs) curmod env2 (cons sr (cons (car xs) acc))))))
+    ((and (pairp (car xs)) (xal-proper-list-p (car xs)) (symbolp (car (car xs)))
+          (not (null (car (car xs))))
+          (let ((h (string-downcase (str (car (car xs))))))
+            (or (equal h "def") (equal h "defun"))))
+     (xal-let-ok ((hr (xal-parse-defun-header-checked (cadr (car xs))))
+                  (_c (xal-mod-check-trait-name (at hr 0) curmod env2 "trait default method"))
+                  (dr (xal-mod-rw-def-form (car xs) env2)))
+       (xal-mod-rw-trait-body (cdr xs) curmod env2 (cons dr acc))))
+    (t
+     (xal-let-ok ((mr (xal-mod-rw-trait-spec (car xs) curmod env2)))
+       (xal-mod-rw-trait-body (cdr xs) curmod env2 (cons mr acc))))))
+
+;; Flattens one `(trait (Ord a) ...)` declaration, qualifying the trait and all of its method names.
+(def xal-mod-rw-trait-form (f env)
+  (let ((curmod (at env 0))
+        (hdr (if (and (xal-proper-list-p f) (pairp (cdr f))) (cadr f) nil)))
+    (if (not (and (pairp hdr) (xal-proper-list-p hdr) (fx= (xal-proper-list-len hdr) 2)
+                  (symbolp (car hdr)) (not (null (car hdr))) (not (eq (car hdr) t))))
+      (cons nil "Trait error: malformed trait header, expected (TraitName tyvar)")
+      (xal-let-ok ((_n (xal-mod-check-no-slash-sym (car hdr) "trait name"))
+                   (ntn (xal-mod-check-trait-name (car hdr) curmod env "trait")))
+        (let* ((tv (cadr hdr))
+               (tpset (xal-mod-str-list-to-map (list tv) (map)))
+               (env2 (xal-mod-env-with-tpset env tpset))
+               (nhdr (list ntn tv)))
+          (xal-let-ok ((mr (xal-mod-rw-trait-body (cddr f) curmod env2 nil)))
+            (cons t (cons (car f) (cons nhdr mr)))))))))
+
+;; Rewrites one impl member `def`, renaming it to the trait method it implements (resolved through imports).
+(def xal-mod-rw-impl-member (f env tpfx)
+  (if (not (and (pairp f) (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 4)
+                (symbolp (car f)) (not (null (car f)))))
+    (cons nil "Trait error: an impl member must be a (def name params -> type body) form")
+    (let ((hn (string-downcase (str (car f)))))
+      (if (not (or (equal hn "def") (equal hn "defun")))
+        (cons nil (cat "Trait error: unsupported form (" hn ") inside an impl block"))
+        (xal-let-ok ((hr (xal-parse-defun-header-checked (cadr f)))
+                     (mn (xal-mod-check-no-slash-sym (at hr 0) "impl member"))
+                     (dr (xal-mod-rw-def-form f env)))
+          ;; The member implements a method OF THE TRAIT, so it carries the trait's own module prefix,
+          ;; never the implementer's: an impl of `m/ord` written in module n defines `m/cmp`, not `n/cmp`.
+          (cons t (cons (car dr) (cons (xal-sym-perm (cat tpfx mn)) (cddr dr)))))))))
+
+;; Rewrites every member of an impl block in source order under the trait's own module prefix.
+(def xal-mod-rw-impl-members (ms env tpfx acc)
+  (if (null ms)
+    (cons t (reverse acc))
+    (xal-let-ok ((mr (xal-mod-rw-impl-member (car ms) env tpfx)))
+      (xal-mod-rw-impl-members (cdr ms) env tpfx (cons mr acc)))))
+
+;; Module prefix (`m/` or the empty string) of a resolved trait symbol, the prefix its methods carry.
+(def xal-mod-trait-prefix (tr)
+  (car (xal-mod-split-prefix tr)))
+
+;; Rewrites an `(Ord T)` impl head: the trait name through import visibility, the type as a type expression.
+(def xal-mod-rw-impl-head (hdr env tpset)
+  (if (not (and (pairp hdr) (xal-proper-list-p hdr) (fx= (xal-proper-list-len hdr) 2)
+                (symbolp (car hdr)) (not (null (car hdr))) (not (eq (car hdr) t))))
+    (cons nil "Trait error: malformed impl header, expected (TraitName ConcreteType)")
+    (xal-let-ok ((tr (xal-mod-rw-sym (car hdr) nil nil env))
+                 (ty (xal-mod-rw-type (cadr hdr) tpset env)))
+      (cons t (list tr ty)))))
+
+;; Collects the type variables of a parameterized impl's `((a Ord) (b Ord))` constraint list.
+(def xal-mod-impl-cstr-tvs (cs acc)
+  (if (not (pairp cs))
+    acc
+    (xal-mod-impl-cstr-tvs (cdr cs)
+      (if (and (pairp (car cs)) (symbolp (car (car cs))))
+        (put acc (string-downcase (str (car (car cs)))) t)
+        acc))))
+
+;; Resolves the trait names inside a parameterized impl's constraint list `((a Ord) (b Ord))`.
+(def xal-mod-rw-impl-cstrs (cs env acc)
+  (cond
+    ((null cs) (cons t (reverse acc)))
+    ((not (and (pairp (car cs)) (xal-proper-list-p (car cs))
+               (fx>= (xal-proper-list-len (car cs)) 2)))
+     (cons nil "Trait error: malformed impl constraint, expected (tyvar Trait ...)"))
+    (t
+     (xal-let-ok ((br (xal-mod-rw-super-many (cdr (car cs)) env nil)))
+       (xal-mod-rw-impl-cstrs (cdr cs) env (cons (cons (car (car cs)) br) acc))))))
+
+;; Flattens one `(impl ...)` block, plain or parameterized, qualifying its trait, type and member names.
+(def xal-mod-rw-impl-form (f env)
+  (if (not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 2)))
+    (cons nil "Trait error: malformed impl block")
+    (let ((a1 (cadr f)))
+      (if (and (pairp a1) (pairp (car a1)))
+        ;; Parameterized: (impl ((a Ord)) (Ord (list a)) member ...)
+        (if (not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 3)))
+          (cons nil "Trait error: a parameterized impl needs a trait head after its constraints")
+          (let* ((tpset (xal-mod-impl-cstr-tvs a1 (map)))
+                 (env2 (xal-mod-env-with-tpset env tpset)))
+            (xal-let-ok ((cr (xal-mod-rw-impl-cstrs a1 env2 nil))
+                         (hr (xal-mod-rw-impl-head (nth 2 f) env2 tpset)))
+              (xal-let-ok ((mr (xal-mod-rw-impl-members (cdr (cddr f)) env2
+                                 (xal-mod-trait-prefix (car hr)) nil)))
+                (cons t (cons (car f) (cons cr (cons hr mr))))))))
+        (xal-let-ok ((hr (xal-mod-rw-impl-head a1 env (map))))
+          (xal-let-ok ((mr (xal-mod-rw-impl-members (cddr f) env
+                             (xal-mod-trait-prefix (car hr)) nil)))
+            (cons t (cons (car f) (cons hr mr)))))))))
+
+;; Rewrites one `(tyvar Trait ...)` constraint of a module-scoped constrained generic, resolving every trait
+;; name through import visibility; `!e` effect binders are carried through unchanged.
+(def xal-mod-rw-gen-hdr (xs env acc)
+  (cond
+    ((null xs) (cons t (reverse acc)))
+    ((not (pairp xs)) (cons nil "Trait error: malformed constrained generic header"))
+    ((xal-sym-bang-p (car xs)) (xal-mod-rw-gen-hdr (cdr xs) env (cons (car xs) acc)))
+    ((not (and (pairp (car xs)) (xal-proper-list-p (car xs))
+               (fx>= (xal-proper-list-len (car xs)) 2) (symbolp (car (car xs)))))
+     (cons nil "Trait error: every type parameter of a constrained generic must be a (tyvar Trait ...) constraint"))
+    (t
+     (xal-let-ok ((br (xal-mod-rw-super-many (cdr (car xs)) env nil)))
+       (xal-mod-rw-gen-hdr (cdr xs) env (cons (cons (car (car xs)) br) acc))))))
+
+;; Collects the type variables bound by a constrained generic header so its parameter types resolve locally.
+(def xal-mod-gen-tvs (xs acc)
+  (if (not (pairp xs))
+    acc
+    (xal-mod-gen-tvs (cdr xs)
+      (if (and (pairp (car xs)) (symbolp (car (car xs))))
+        (put acc (string-downcase (str (car (car xs)))) t)
+        acc))))
+
+;; Flattens a module-scoped constrained generic `(def (f (a Ord)) ...)`: the function name is qualified and
+;; every trait bound is resolved, so the trait pass sees an ordinary top-level generic over `m/ord`.
+(def xal-mod-rw-generic-def (f env)
+  (let* ((curmod (at env 0))
+         (hdr (cadr f))
+         (fnm (car hdr)))
+    (xal-let-ok ((_n (xal-mod-check-no-slash-sym fnm "constrained generic"))
+                 (nf (xal-mod-check-trait-name fnm curmod env "constrained generic"))
+                 (cr (xal-mod-rw-gen-hdr (cdr hdr) env nil)))
+      (let ((env2 (xal-mod-env-with-tpset env (xal-mod-gen-tvs (cdr hdr) (map)))))
+        (xal-let-ok ((pr (xal-mod-rw-params (nth 2 f) nil env2)))
+          (let* ((lex0 (cdr pr))
+                 (sig (xal-mod-split-defun-sig (cddr (cdr f))))
+                 (hasret (at sig 0)))
+            (xal-let-ok ((rr (if hasret (xal-mod-rw-ret-sig (at sig 1) lex0 env2) (cons t nil)))
+                         (br (xal-mod-rw-contracts-body (at sig 4) lex0 env2 nil)))
+              (let* ((withcap (if (at sig 2) (cons (at sig 3) br) br))
+                     (nrest (if hasret (cons '-> (cons rr withcap)) withcap)))
+                (cons t (cons (car f) (cons (cons nf cr) (cons (car pr) nrest))))))))))))
+
+;; True for a `def` whose header carries a `(tyvar Trait ...)` trait constraint.
+(def xal-mod-constrained-def-p (f)
+  (and (xal-proper-list-p f) (pairp (cdr f)) (pairp (cadr f)) (xal-proper-list-p (cadr f))
+       (symbolp (car (cadr f))) (not (null (car (cadr f))))
+       (xal-t9c-has-constraint-p (cdr (cadr f)))))
+
 ;; Flattens `(module ...)` blocks and `(import ...)` forms into qualified top-level forms matching compiler semantics.
 (def xal-mod-rw-top-list (forms env stk acc)
   (if (null forms)
@@ -13770,11 +14782,20 @@
                      (xal-mod-rw-top-list (cdr forms) env stk
                        (cons (list 'type nhdr tr) acc)))))))
             ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
-             (xal-let-ok ((dr (xal-mod-rw-def-form f env)))
-               (xal-mod-rw-top-list (cdr forms) env stk (cons dr acc))))
+             (if (xal-mod-constrained-def-p f)
+               (xal-let-ok ((gr (xal-mod-rw-generic-def f env)))
+                 (xal-mod-rw-top-list (cdr forms) env stk (cons gr acc)))
+               (xal-let-ok ((dr (xal-mod-rw-def-form f env)))
+                 (xal-mod-rw-top-list (cdr forms) env stk (cons dr acc)))))
             ((or (equal hn "law") (equal hn "bidi-law") (equal hn "verify-theorem"))
              (xal-let-ok ((lr (xal-mod-rw-law-form f env)))
                (xal-mod-rw-top-list (cdr forms) env stk (cons lr acc))))
+            ((equal hn "trait")
+             (xal-let-ok ((tr (xal-mod-rw-trait-form f env)))
+               (xal-mod-rw-top-list (cdr forms) env stk (cons tr acc))))
+            ((equal hn "impl")
+             (xal-let-ok ((ir (xal-mod-rw-impl-form f env)))
+               (xal-mod-rw-top-list (cdr forms) env stk (cons ir acc))))
             ((or (equal hn "struct") (equal hn "defstruct"))
              (let ((hdr (if (pairp (cdr f)) (xal-parse-type-header (cadr f)) nil)))
                (if (null hdr)
@@ -14327,7 +15348,8 @@
          (_col (xal-check-lean-collisions tdecls defuns laws tenv))
          (_mat (xal-check-match-dups-loop stk2 tenv))
          (_dz (xal-check-div0-loop stk2))
-         (_iv (xal-check-i64vec-parsed defuns laws top-other tenv)))
+         (_iv (xal-check-i64vec-parsed defuns laws top-other tenv))
+         (_in (xal-check-intnum-parsed defuns laws top-other tenv)))
       (xal-topo-sort-tdecls tdecls))))
 
 ;; PROOF-2: a function with `requires` carries a proof obligation at every call site, which only the
@@ -14448,9 +15470,13 @@
 (def xal-translate-program-opts (forms0 mod-name use-pre)
   (xal-let-ok-or xal-fail-mv4
       ((nforms (if (xal-mnorm-needed-p forms0 nil) (xal-mnorm-eval forms0 nil) (cons t forms0)))
-       (tforms (xal-t9c-desugar nforms))
-       (mforms (xal-expand-modules tforms))
-       (forms (xal-expand-thread-forms mforms))
+       ;; Wave-T11: modules are flattened FIRST, so a module-scoped trait or impl reaches the trait pass as
+       ;; an ordinary top-level `m/ord` declaration.  The raw pre-check keeps a hand-written qualified trait
+       ;; or method name rejected, since only the flattener may introduce a `/`.
+       (_pc (xal-t9c-precheck-raw nforms))
+       (mforms (xal-expand-modules nforms))
+       (tforms (xal-t9c-desugar mforms))
+       (forms (xal-expand-thread-forms tforms))
        (pinfo (xal-verify-purity-and-parse forms)))
     (let ((parsed (cdr pinfo)))
       (bind (defuns tdecls laws def-map tenv top-other)
@@ -14537,8 +15563,9 @@
     ((not (null (xal-t9c-kind (car forms)))) t)
     (t (xal-t9c-any-p (cdr forms)))))
 
-;; Lean 4 extraction models top-level traits, impls and constrained generics only: fail closed on module-scoped
-;; trait/impl forms so the module flattener never rewrites them into unmodelled expressions.
+;; Residual guard against an UNFLATTENED module form reaching the trait pass. Module-scoped `(trait ...)` and
+;; `(impl ...)` are fully modelled: the module flattener runs first and hands this pass the qualified `m/Name`
+;; declarations, so this check can only fire on a module body the flattener did not rewrite.
 (def- xal-t9c-check-modules ((forms any) (inmod bool)) -> xal-ResPair
   (if (not (pairp forms))
     (cons t nil)
@@ -14646,26 +15673,38 @@
 ;; A trait method or constrained generic name becomes a call head during resolution, so a name that shadows a
 ;; builtin, special form, declaration keyword, contract clause or type name would redirect unrelated calls
 ;; into an impl and model a program the compiler never produces; such names are refused.
+;; Rejects a name that would capture an unrelated call: a builtin, special form, declaration keyword, type
+;; name, punctuation-only or `__` name.  A module-qualified `m/cmp` produced by the flattener is exempt from
+;; the builtin and type-name checks (qualification already prevents capture) but keeps the `__` and
+;; has-a-letter rules.
 (def- xal-t9c-reserved-name-p ((nm any)) -> bool
   (if (not (and (symbolp nm) (not (null nm)) (not (eq nm t))))
     t
     (let ((low (string-downcase (str nm))))
-      (or (xal-impure-op-p nm)
-          (xal-pure-builtin-p (sym low))
-          (xal-thread-bad-head-p low)
-          (xal-known-type-sym-p nm)
-          (xal-reserved-type-name-p nm)
-          (xal-rest-sym-p nm)
-          (equal low "type") (equal low "trait") (equal low "impl")
-          (equal low "result") (equal low "->") (equal low "_")
-          (equal low "law") (equal low "bidi-law") (equal low "verify-theorem")
-          (equal low "requires") (equal low "ensures") (equal low "decreases")
-          (equal low "extern-c") (equal low "export-c") (equal low "recv-match")
-          (equal low "when") (equal low "unless") (equal low "assert")
-          (equal low "unquote") (equal low "unquote-splicing") (equal low "quasiquote")
-          (xal-str-starts-with-p low "__")
-          (not (xal-t9c-has-letter-p low 0))
-          (fx>= (xal-last-slash-loop low 0 -1) 0)))))
+      (if (xal-t9c-qual-name-p low)
+        (xal-t9c-reserved-base-p (xal-t9c-base-name low))
+        (or (xal-t9c-reserved-base-p low)
+            (fx>= (xal-last-slash-loop low 0 -1) 0))))))
+
+;; The reserved-name test on one unqualified name, applied to the BASE component of a flattened `m/cmp`
+;; exactly as the compiler's own trait-method check does, so a module trait may not name a method `len`.
+(def- xal-t9c-reserved-base-p ((low str)) -> bool
+  (let ((nm (sym low)))
+    (or (xal-impure-op-p nm)
+        (xal-pure-builtin-p nm)
+        (xal-thread-bad-head-p low)
+        (xal-known-type-sym-p nm)
+        (xal-reserved-type-name-p nm)
+        (xal-rest-sym-p nm)
+        (equal low "type") (equal low "trait") (equal low "impl")
+        (equal low "result") (equal low "->") (equal low "_")
+        (equal low "law") (equal low "bidi-law") (equal low "verify-theorem")
+        (equal low "requires") (equal low "ensures") (equal low "decreases")
+        (equal low "extern-c") (equal low "export-c") (equal low "recv-match")
+        (equal low "when") (equal low "unless") (equal low "assert")
+        (equal low "unquote") (equal low "unquote-splicing") (equal low "quasiquote")
+        (xal-str-starts-with-p low "__")
+        (not (xal-t9c-has-letter-p low 0)))))
 
 ;; Registers one struct field's generated accessor and `-with-` updater names.
 (def- xal-t9c-put-field ((sn any) (fn any) (acc (map str bool))) -> (map str bool)
@@ -14789,7 +15828,80 @@
      t)
     (t (xal-t9c-params-have-tv-p (cdr ps) tvlow))))
 
-;; Validates one bodyless trait method spec and records its name, parameters, return type and contracts.
+;; True when a lowercased name is a module-qualified `mod/base` produced by the flattener: exactly one `/`,
+;; with a non-empty module prefix and a non-empty base component.
+(def- xal-t9c-qual-name-p ((low str)) -> bool
+  (let ((sl (xal-last-slash-loop low 0 -1)))
+    (and (fx> sl 0) (fx< (fx+ sl 1) (len low))
+         (fx= sl (xal-t9c-first-slash low 0)))))
+
+;; Index of the first `/` byte of a name, or -1 when it has none.
+(def- xal-t9c-first-slash ((s str) (i i64)) -> i64
+  (cond
+    ((fx>= i (len s)) -1)
+    ((fx= (at s i) 47) i)
+    (t (xal-t9c-first-slash s (fx+ i 1)))))
+
+;; The unqualified base component of a flattened `mod/name`, the spelling the compiler's naming contract
+;; uses for the METHOD component of an `__xat_impl_...` helper.
+(def- xal-t9c-base-name ((low str)) -> str
+  (let ((sl (xal-last-slash-loop low 0 -1)))
+    (if (fx< sl 0) low (sub low (fx+ sl 1) (len low)))))
+
+;; Tests whether a symbol carries a `/`, the marker of a module-qualified name.
+(def- xal-t9c-slash-sym-p ((s any)) -> bool
+  (and (symbolp s) (not (null s)) (not (eq s t))
+       (fx>= (xal-last-slash-loop (string-downcase (str s)) 0 -1) 0)))
+
+;; Rejects a hand-written `/` in a trait or trait-method declaration name before module flattening: only the
+;; flattener may introduce the qualified `m/ord` spelling, so `(trait (Ord/x a) ...)` stays rejected.
+(def- xal-t9c-precheck-trait-body ((xs any)) -> xal-ResPair
+  (cond
+    ((not (pairp xs)) (cons t nil))
+    ((xal-mod-super-kw-p (car xs))
+     (if (pairp (cdr xs)) (xal-t9c-precheck-trait-body (cddr xs)) (cons t nil)))
+    ((and (pairp (car xs)) (xal-proper-list-p (car xs)) (pairp (cdr (car xs)))
+          (symbolp (car (car xs))) (not (null (car (car xs)))))
+     (let* ((m (car xs))
+            (h (string-downcase (str (car m))))
+            (nm (if (or (equal h "def") (equal h "defun"))
+                  (if (pairp (cadr m)) (car (cadr m)) (cadr m))
+                  (car m))))
+       (if (xal-t9c-slash-sym-p nm)
+         (cons nil (cat "Trait error: invalid trait method name " (str nm)))
+         (xal-t9c-precheck-trait-body (cdr xs)))))
+    (t (xal-t9c-precheck-trait-body (cdr xs)))))
+
+;; Pre-flattening scan of one form (recursing into module bodies) for hand-written qualified trait names.
+(def- xal-t9c-precheck-form ((f any)) -> xal-ResPair
+  (let ((hn (xal-t9c-head f)))
+    (cond
+      ((equal hn "module")
+       (if (xal-proper-list-p f) (xal-t9c-precheck-list (cddr f)) (cons t nil)))
+      ((equal hn "trait")
+       (let ((hdr (if (and (xal-proper-list-p f) (pairp (cdr f))) (cadr f) nil)))
+         (cond
+           ((xal-t9c-slash-sym-p (if (pairp hdr) (car hdr) hdr))
+            (cons nil (cat "Trait error: invalid trait name "
+                           (str (if (pairp hdr) (car hdr) hdr)))))
+           ((xal-proper-list-p f) (xal-t9c-precheck-trait-body (cddr f)))
+           (t (cons t nil)))))
+      (t (cons t nil)))))
+
+;; Threads the pre-flattening trait-name scan across a list of forms.
+(def- xal-t9c-precheck-list ((forms any)) -> xal-ResPair
+  (if (not (pairp forms))
+    (cons t nil)
+    (xal-let-ok ((r (xal-t9c-precheck-form (car forms))))
+      (xal-t9c-precheck-list (cdr forms)))))
+
+;; Wave-T11 entry point: refuses hand-written module-qualified trait and trait-method declaration names
+;; before `xal-expand-modules` introduces the flattener's own `m/ord` and `m/cmp` spellings.
+(def xal-t9c-precheck-raw ((forms any)) -> xal-ResPair
+  (xal-t9c-precheck-list forms))
+
+;; Validates one bodyless trait method spec and records its name, parameters, return type, contracts and an
+;; empty default body.
 (def- xal-t9c-parse-method ((m any) (tname sym) (tvlow str) (decls (map str bool))) -> xal-ResPair
   (cond
     ((not (and (pairp m) (xal-proper-list-p m) (fx>= (xal-proper-list-len m) 4)))
@@ -14815,23 +15927,119 @@
                     (_c (xal-t9c-only-contracts cs what)))
          (if (not (xal-t9c-params-have-tv-p ps tvlow))
            (cons nil (cat "Trait error: " what " has no receiver parameter of type " tvlow))
-           (cons t (vec (car m) ps (nth 3 m) cs))))))))
+           (cons t (vec (car m) ps (nth 3 m) cs nil))))))))
 
-;; Collects a trait's method specs, enforcing name uniqueness inside the trait and across every declared trait.
+;; Validates a trait DEFAULT method `(def m ((x a) ...) -> R contracts... body...)`: an impl that omits the
+;; method inherits this body, instantiated and verified at the impl's concrete type.
+(def- xal-t9c-parse-default-method ((d any) (tname sym) (tvlow str) (decls (map str bool))) -> xal-ResPair
+  (cond
+    ((not (and (pairp d) (xal-proper-list-p d) (fx>= (xal-proper-list-len d) 5)))
+     (cons nil (cat "Trait error: malformed default method in trait " (str tname))))
+    ((not (and (symbolp (cadr d)) (not (null (cadr d))) (not (eq (cadr d) t))))
+     (cons nil (cat "Trait error: a default method of trait " (str tname)
+                    " needs a plain symbol name (no type parameters)")))
+    ((xal-t9c-has-bang d)
+     (cons nil (cat "Trait error: default method " (str (cadr d)) " of trait " (str tname)
+                    " may not carry an effect tag")))
+    (t
+     (let* ((nm (cadr d))
+            (rest (cdr (cdr (cdr (cdr (cdr d))))))
+            (sp (xal-t9c-split-contracts rest nil))
+            (cs (car sp))
+            (body (cdr sp))
+            (hdr (cons nm (cons (nth 2 d) (cons '-> (cons (nth 4 d) cs))))))
+       (cond
+         ((not (eq (nth 3 d) '->))
+          (cons nil (cat "Trait error: default method " (str nm) " of trait " (str tname)
+                         " needs an explicit -> return type")))
+         ((null body)
+          (cons nil (cat "Trait error: default method " (str nm) " of trait " (str tname)
+                         " has no body")))
+         (t
+          (xal-let-ok ((mr (xal-t9c-parse-method hdr tname tvlow decls)))
+            (cons t (vec (at mr 0) (at mr 1) (at mr 2) (at mr 3) body)))))))))
+
+;; Collects a trait's method specs and default methods, enforcing name uniqueness inside the trait and across
+;; every declared trait.
 (def- xal-t9c-parse-methods ((ms any) (tname sym) (tvlow str) (owners (map str str)) (decls (map str bool))
                              (acc (list any))) -> xal-ResPair
   (cond
     ((null ms) (cons t (cons (reverse acc) owners)))
     ((not (pairp ms)) (cons nil (cat "Trait error: malformed method list in trait " (str tname))))
     (t
-     (xal-let-ok ((mr (xal-t9c-parse-method (car ms) tname tvlow decls)))
+     (xal-let-ok ((mr (if (xal-t9c-dflt-method-p (car ms))
+                        (xal-t9c-parse-default-method (car ms) tname tvlow decls)
+                        (xal-t9c-parse-method (car ms) tname tvlow decls))))
        (let ((low (string-downcase (str (at mr 0)))))
          (if (has owners low)
            (cons nil (cat "Trait error: duplicate trait method name " low))
            (xal-t9c-parse-methods (cdr ms) tname tvlow
              (put owners low (string-downcase (str tname))) decls (cons mr acc))))))))
 
-;; Validates a `(trait (Name tyvar) spec ...)` declaration and returns its record with the updated owner map.
+;; Recognizes a trait body element written as a full `(def ...)`, which declares a DEFAULT method.
+(def- xal-t9c-dflt-method-p ((m any)) -> bool
+  (let ((h (xal-t9c-head m)))
+    (or (equal h "def") (equal h "defun"))))
+
+;; Splits an optional leading `:super <supertraits>` option off a trait body, returning the lowercased
+;; supertrait names and the remaining method list.
+(def- xal-t9c-split-super ((xs any) (tname sym) (tvlow str)) -> xal-ResPair
+  (cond
+    ((not (and (pairp xs) (xal-mod-super-kw-p (car xs))))
+     (cons t (cons nil xs)))
+    ((not (pairp (cdr xs)))
+     (cons nil (cat "Trait error: :super of trait " (str tname) " needs a supertrait list")))
+    (t
+     (xal-let-ok ((_a (xal-t9c-super-args-ok-p (cadr xs) tname tvlow))
+                  (ss (xal-t9c-super-names (cadr xs) tname nil)))
+       (cons t (cons ss (cddr xs)))))))
+
+;; A supertrait must be applied to the trait's OWN type variable: `:super (Eq a)` on `(trait (Ord a) ...)`,
+;; never `(Eq i64)` or `(Eq b)`, which would name an unrelated instance.
+(def- xal-t9c-super-args-ok-p ((ss any) (tname sym) (tvlow str)) -> xal-ResPair
+  (cond
+    ((not (pairp ss)) (cons t nil))
+    ((and (symbolp (car ss)) (not (null (car ss))) (not (eq (car ss) t)))
+     (if (and (fx= (xal-proper-list-len ss) 2) (symbolp (nth 1 ss))
+              (equal (string-downcase (str (nth 1 ss))) tvlow))
+       (cons t nil)
+       (cons nil (cat "Trait error: supertrait " (format-sexp ss) " of trait " (str tname)
+                      " must be applied to the trait type parameter " tvlow))))
+    (t (xal-t9c-super-args-list-ok-p ss tname tvlow))))
+
+;; Checks every element of a `:super ((Eq a) (Show a))` list.
+(def- xal-t9c-super-args-list-ok-p ((ss any) (tname sym) (tvlow str)) -> xal-ResPair
+  (if (not (pairp ss))
+    (cons t nil)
+    (xal-let-ok ((_r (xal-t9c-super-args-ok-p (car ss) tname tvlow)))
+      (xal-t9c-super-args-list-ok-p (cdr ss) tname tvlow))))
+
+;; Reads one `:super` argument, accepting a single `(Eq a)` application or a list of them, and returning the
+;; lowercased supertrait names.
+(def- xal-t9c-super-names ((ss any) (tname sym) (acc (list str))) -> xal-ResPair
+  (cond
+    ((and (pairp ss) (xal-proper-list-p ss) (symbolp (car ss)) (not (null (car ss))) (not (eq (car ss) t)))
+     (cons t (list (string-downcase (str (car ss))))))
+    ((null ss) (cons nil (cat "Trait error: empty :super list on trait " (str tname))))
+    ((pairp ss) (xal-t9c-super-names-loop ss tname nil))
+    ((and (symbolp ss) (not (null ss))) (cons t (list (string-downcase (str ss)))))
+    (t (cons nil (cat "Trait error: malformed :super list on trait " (str tname))))))
+
+;; Reads every element of a `:super ((Eq a) (Show a))` list.
+(def- xal-t9c-super-names-loop ((ss any) (tname sym) (acc (list str))) -> xal-ResPair
+  (cond
+    ((null ss) (cons t (reverse acc)))
+    ((not (pairp ss)) (cons nil (cat "Trait error: malformed :super list on trait " (str tname))))
+    (t
+     (let ((s (car ss)))
+       (cond
+         ((and (pairp s) (xal-proper-list-p s) (symbolp (car s)) (not (null (car s))))
+          (xal-t9c-super-names-loop (cdr ss) tname (cons (string-downcase (str (car s))) acc)))
+         ((and (symbolp s) (not (null s)) (not (eq s t)))
+          (xal-t9c-super-names-loop (cdr ss) tname (cons (string-downcase (str s)) acc)))
+         (t (cons nil (cat "Trait error: malformed supertrait in :super of trait " (str tname)))))))))
+
+;; Validates a `(trait (Name tyvar) [:super ...] spec ...)` declaration and returns its record with the updated owner map.
 (def- xal-t9c-parse-trait ((f any) (owners (map str str)) (decls (map str bool))) -> xal-ResPair
   (let ((hdr (if (and (xal-proper-list-p f) (pairp (cdr f))) (cadr f) nil)))
     (cond
@@ -14840,14 +16048,20 @@
       ((not (and (pairp hdr) (xal-proper-list-p hdr) (fx= (xal-proper-list-len hdr) 2)
                  (symbolp (car hdr)) (not (null (car hdr))) (not (eq (car hdr) t))))
        (cons nil "Trait error: malformed trait header, expected (TraitName tyvar)"))
-      ((or (xal-known-type-sym-p (car hdr)) (xal-reserved-type-name-p (car hdr))
-           (fx>= (xal-last-slash-loop (string-downcase (str (car hdr))) 0 -1) 0))
+      ((or (xal-decl-reserved-type-name-p (car hdr))
+           (and (xal-known-type-sym-p (car hdr)) (not (xal-num-type-p (car hdr))))
+           (let ((low (string-downcase (str (car hdr)))))
+             (and (fx>= (xal-last-slash-loop low 0 -1) 0)
+                  (not (xal-t9c-qual-name-p low)))))
        (cons nil (cat "Trait error: invalid trait name " (str (car hdr)))))
       ((not (xal-tparam-sym-valid-p (cadr hdr)))
        (cons nil (cat "Trait error: invalid trait type parameter " (str (cadr hdr)))))
       (t
-       (xal-let-ok ((mr (xal-t9c-parse-methods (cddr f) (car hdr) (string-downcase (str (cadr hdr))) owners decls nil)))
-         (cons t (cons (vec (car hdr) (cadr hdr) (car mr)) (cdr mr))))))))
+       (xal-let-ok ((sr (xal-t9c-split-super (cddr f) (car hdr) (string-downcase (str (cadr hdr))))))
+         (if (null (cdr sr))
+           (cons nil (cat "Trait error: trait " (str (car hdr)) " declares no method"))
+           (xal-let-ok ((mr (xal-t9c-parse-methods (cdr sr) (car hdr) (string-downcase (str (cadr hdr))) owners decls nil)))
+             (cons t (cons (vec (car hdr) (cadr hdr) (car mr) (car sr)) (cdr mr))))))))))
 
 ;; First T9C pass: builds the trait table and the global method-to-trait owner map.
 (def- xal-t9c-collect-traits ((forms any) (traits (map str any)) (owners (map str str))
@@ -15099,13 +16313,15 @@
 (def- xal-t9c-zenc ((s str)) -> str (xal-t9c-zenc-loop s 0 (len s) ""))
 
 ;; The compiler's impl helper name `__xat_impl_<trait>_<type>_<method>`, so an extracted theorem names the very
-;; function the compiled binary calls.
+;; function the compiled binary calls.  The trait component carries the qualified `m/ord`, while the method
+;; component uses the unqualified BASE name `cmp`, matching `xa-tr-base-name`.
 (def- xal-t9c-impl-name ((tlow str) (ty str) (mlow str)) -> sym
-  (sym (cat "__xat_impl_" (xal-t9c-zenc tlow) "_" (xal-t9c-zenc ty) "_" (xal-t9c-zenc mlow))))
+  (sym (cat "__xat_impl_" (xal-t9c-zenc tlow) "_" (xal-t9c-zenc ty) "_"
+            (xal-t9c-zenc (xal-t9c-base-name mlow)))))
 
 ;; Checks one impl member against its trait method and lowers it to a concrete `__xat_impl_...` defun whose
 ;; trait contracts, renamed positionally without variable capture, precede the impl's own contracts and body.
-(def- xal-t9c-lower-member ((mem any) (trec (vec any)) (tlow str) (ctys str) (what str)) -> xal-ResPair
+(def- xal-t9c-lower-member ((mem any) (trec (vec any)) (tlow str) (ctys str) (hty any) (what str)) -> xal-ResPair
   (xal-let-ok ((mr (xal-t9c-parse-member mem what)))
     (let* ((mlow (string-downcase (str (at mr 0))))
            (tm (xal-t9c-find-method (at trec 2) mlow)))
@@ -15114,7 +16330,7 @@
         ((not (fx= (xal-proper-list-len (at mr 1)) (xal-proper-list-len (at tm 1))))
          (cons nil (cat "Trait error: " what " method " mlow " has the wrong parameter count")))
         (t
-         (let* ((tsub (put (map) (string-downcase (str (at trec 1))) (sym ctys)))
+         (let* ((tsub (put (map) (string-downcase (str (at trec 1))) hty))
                 (wantp (xal-t9c-subst (at tm 1) tsub))
                 (wantr (xal-t9c-subst (at tm 2) tsub)))
            (cond
@@ -15135,50 +16351,170 @@
                       (xal-append-fast (at mr 3) (at mr 4)))))))))))))))))))
 
 ;; Lowers every member of one impl block in source order, rejecting duplicate members.
-(def- xal-t9c-lower-members ((ms any) (trec (vec any)) (tlow str) (ctys str) (what str)
+(def- xal-t9c-lower-members ((ms any) (trec (vec any)) (tlow str) (ctys str) (hty any) (what str)
                              (got (map str bool)) (acc (list any))) -> xal-ResPair
   (cond
     ((null ms) (cons t (cons (reverse acc) got)))
     ((not (pairp ms)) (cons nil (cat "Trait error: malformed member list in " what)))
     (t
-     (xal-let-ok ((lr (xal-t9c-lower-member (car ms) trec tlow ctys what)))
+     (xal-let-ok ((lr (xal-t9c-lower-member (car ms) trec tlow ctys hty what)))
        (if (has got (car lr))
          (cons nil (cat "Trait error: duplicate member " (car lr) " in " what))
-         (xal-t9c-lower-members (cdr ms) trec tlow ctys what
+         (xal-t9c-lower-members (cdr ms) trec tlow ctys hty what
            (put got (car lr) t) (cons (cdr lr) acc)))))))
 
+;; The lowercased supertrait names of a parsed trait record (empty for a trait with no `:super`).
+(def- xal-t9c-trait-supers ((trec (vec any))) -> (list str)
+  (if (fx>= (len trec) 4) (at trec 3) nil))
+
+;; The default body of a trait method record, or nil for a bodyless spec.
+(def- xal-t9c-method-body ((m (vec any))) -> any
+  (if (fx>= (len m) 5) (at m 4) nil))
+
+;; Worklist closure over the supertrait relation: every name must be a declared trait, and the bounded fuel
+;; makes the walk total even on a malformed table.
+(def- xal-t9c-closure-loop ((work (list str)) (traits (map str any)) (fuel i64)
+                            (seen (map str bool)) (acc (list str))) -> xal-ResPair
+  (cond
+    ((null work) (cons t (reverse acc)))
+    ((fx<= fuel 0) (cons nil "Trait error: supertrait chain is too deep"))
+    ((not (has traits (car work)))
+     (cons nil (cat "Trait error: undeclared supertrait " (car work))))
+    ((has seen (car work))
+     (xal-t9c-closure-loop (cdr work) traits (fx- fuel 1) seen acc))
+    (t
+     (xal-t9c-closure-loop
+       (xal-append-fast (xal-t9c-trait-supers (get traits (car work))) (cdr work))
+       traits (fx- fuel 1) (put seen (car work) t) (cons (car work) acc)))))
+
+;; Transitive supertrait closure of one trait's direct supertraits.
+(def- xal-t9c-supers-of ((tlow str) (traits (map str any))) -> xal-ResPair
+  (xal-t9c-closure-loop (xal-t9c-trait-supers (get traits tlow)) traits 512 (map) nil))
+
+;; Rejects an undeclared supertrait and any supertrait cycle (a trait that is its own supertrait).
+(def- xal-t9c-check-supers ((keys (list str)) (traits (map str any))) -> xal-ResPair
+  (if (null keys)
+    (cons t nil)
+    (xal-let-ok ((cl (xal-t9c-supers-of (car keys) traits)))
+      (if (xal-t9c-str-mem-p (car keys) cl)
+        (cons nil (cat "Trait error: supertrait cycle involving trait " (car keys)))
+        (xal-t9c-check-supers (cdr keys) traits)))))
+
+;; Collects every `(impl (Trait Ty) ...)` pair of the program, so an impl's supertrait obligations can be
+;; checked against impls declared later in the file.
+(def- xal-t9c-impl-pairs ((forms any) (mts (map str bool)) (acc (list any))) -> (list any)
+  (if (not (pairp forms))
+    (reverse acc)
+    (let ((f (car forms)))
+      (if (or (not (eq (xal-t9c-kind f) 'impl)) (xal-t9c-param-impl-p f))
+        (xal-t9c-impl-pairs (cdr forms) mts acc)
+        (let ((hdr (if (and (xal-proper-list-p f) (pairp (cdr f))) (cadr f) nil)))
+          (xal-t9c-impl-pairs (cdr forms) mts
+            (cond
+              ((not (and (pairp hdr) (xal-proper-list-p hdr) (fx= (xal-proper-list-len hdr) 2)
+                         (symbolp (car hdr)) (not (null (car hdr)))))
+               acc)
+              ((and (symbolp (nth 1 hdr)) (not (null (nth 1 hdr))))
+               (cons (cons (string-downcase (str (car hdr))) (string-downcase (str (nth 1 hdr)))) acc))
+              ((pairp (nth 1 hdr))
+               (cons (cons (string-downcase (str (car hdr)))
+                           (xal-t9c-ty-key (xal-t9c-ty-of (nth 1 hdr) (map) mts))) acc))
+              (t acc))))))))
+
+;; Tests membership of a `(trait . type)` impl pair in the program's collected impl list.
+(def- xal-t9c-pair-mem-p ((tlow str) (ty str) (ps (list any))) -> bool
+  (cond
+    ((null ps) nil)
+    ((and (equal (car (car ps)) tlow) (equal (cdr (car ps)) ty)) t)
+    (t (xal-t9c-pair-mem-p tlow ty (cdr ps)))))
+
+;; Every supertrait of an implemented trait must itself be implemented for the same concrete type.
+(def- xal-t9c-check-super-impls-1 ((sups (list str)) (ty str) (tlow str) (ps (list any))) -> xal-ResPair
+  (cond
+    ((null sups) (cons t nil))
+    ((xal-t9c-pair-mem-p (car sups) ty ps)
+     (xal-t9c-check-super-impls-1 (cdr sups) ty tlow ps))
+    (t (cons nil (cat "Trait error: impl of trait " tlow " for " ty
+                      " needs an impl of its supertrait " (car sups) " for " ty)))))
+
+;; Checks the supertrait obligation of every impl in the program.
+(def- xal-t9c-check-super-impls ((ps (list any)) (all (list any)) (traits (map str any))) -> xal-ResPair
+  (if (null ps)
+    (cons t nil)
+    (let ((tlow (car (car ps))))
+      (if (not (has traits tlow))
+        (xal-t9c-check-super-impls (cdr ps) all traits)
+        (xal-let-ok ((sups (xal-t9c-supers-of tlow traits))
+                     (_r (xal-t9c-check-super-impls-1 sups (cdr (car ps)) tlow all)))
+          (xal-t9c-check-super-impls (cdr ps) all traits))))))
+
+;; Instantiates every trait default method an impl omitted, at the impl's concrete type, and lowers it like an
+;; ordinary member so the trait's contracts are verified at that type; a bodyless method stays mandatory.
+(def- xal-t9c-add-defaults ((ms (list any)) (trec (vec any)) (tlow str) (ctys str) (hty any) (what str)
+                            (got (map str bool)) (acc (list any))) -> xal-ResPair
+  (cond
+    ((null ms) (cons t (reverse acc)))
+    ((has got (string-downcase (str (at (car ms) 0))))
+     (xal-t9c-add-defaults (cdr ms) trec tlow ctys hty what got acc))
+    ((null (xal-t9c-method-body (car ms)))
+     (cons nil (cat "Trait error: " what " is missing method "
+                    (string-downcase (str (at (car ms) 0))))))
+    (t
+     (let* ((m (car ms))
+            (tvlow (string-downcase (str (at trec 1))))
+            (tsub (put (map) tvlow hty))
+            (tvset (put (map) tvlow t))
+            ;; Capture-avoiding instantiation: the type variable is replaced inside TYPE annotations only,
+            ;; so a value binder or value reference that happens to share the concrete type's name is never
+            ;; rewritten, and a type variable in a value position fails closed.
+            (nps (xal-t9c-subst-binders (at m 1) tsub nil))
+            (nret (xal-t9c-subst (at m 2) tsub)))
+       (xal-let-ok ((nbody (xal-t9c-inst-list (xal-t9c-method-body m) tsub tvset nil)))
+         (let ((synth (cons 'def (cons (at m 0) (cons nps (cons '-> (cons nret nbody)))))))
+           (xal-let-ok ((lr (xal-t9c-lower-member synth trec tlow ctys hty what)))
+             (xal-t9c-add-defaults (cdr ms) trec tlow ctys hty what got (cons (cdr lr) acc)))))))))
+
 ;; Validates an `(impl (Trait Ty) def ...)` block and returns its key together with the generated defuns.
+;; `Ty` is a type NAME or, for a monomorphized parameterized impl, a concrete container type expression
+;; whose canonical key (`(list i64)`) becomes the type component of the lowered helper names.
 (def- xal-t9c-lower-impl ((f any) (traits (map str any)) (impls (map str bool))
-                          (mts (map str bool))) -> xal-ResPair
+                          (mts (map str bool)) (gen bool)) -> xal-ResPair
   (let ((hdr (if (and (xal-proper-list-p f) (pairp (cdr f))) (cadr f) nil)))
     (cond
       ((not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 2)))
        (cons nil "Trait error: malformed impl block"))
       ((not (and (pairp hdr) (xal-proper-list-p hdr) (fx= (xal-proper-list-len hdr) 2)
                  (symbolp (car hdr)) (not (null (car hdr)))
-                 (symbolp (nth 1 hdr)) (not (null (nth 1 hdr)))))
+                 (or (and (symbolp (nth 1 hdr)) (not (null (nth 1 hdr))))
+                     (and (pairp (nth 1 hdr)) (xal-proper-list-p (nth 1 hdr))))))
        (cons nil "Trait error: malformed impl header, expected (TraitName ConcreteType)"))
       (t
        (let* ((tlow (string-downcase (str (car hdr))))
-              (ctys (string-downcase (str (nth 1 hdr))))
+              (hty (nth 1 hdr))
+              (cty (xal-t9c-ty-of hty (map) mts))
+              (ctys
+                (cond
+                  ((symbolp hty) (string-downcase (str hty)))
+                  ((null cty) (format-sexp hty))
+                  (t (xal-t9c-ty-key cty))))
               (what (cat "impl (" tlow " " ctys ")"))
               (key (cat tlow "/" ctys)))
          (cond
            ((not (has traits tlow))
             (cons nil (cat "Trait error: impl of undeclared trait " tlow)))
-           ((not (xal-t9c-concrete-ty-p ctys mts))
+           ((not (or (xal-t9c-concrete-ty-p cty mts)
+                     (and gen (xal-t9c-container-ty-p cty mts))))
             (cons nil (cat "Trait error: unmodeled trait type " ctys
                            "; only i64, bool, str and declared pure struct or data types whose fields are"
-                           " themselves modelled may carry an impl")))
+                           " themselves modelled may carry an impl, and a container type only through a"
+                           " parameterized impl")))
            ((has impls key)
             (cons nil (cat "Trait error: duplicate impl of trait " tlow " for " ctys)))
            (t
             (let ((trec (get traits tlow)))
-              (xal-let-ok ((lr (xal-t9c-lower-members (cddr f) trec tlow ctys what (map) nil)))
-                (let ((miss (xal-t9c-missing-method (at trec 2) (cdr lr))))
-                  (if (not (null miss))
-                    (cons nil (cat "Trait error: " what " is missing method " miss))
-                    (cons t (cons key (car lr))))))))))))))
+              (xal-let-ok ((lr (xal-t9c-lower-members (cddr f) trec tlow ctys hty what (map) nil)))
+                (xal-let-ok ((dr (xal-t9c-add-defaults (at trec 2) trec tlow ctys hty what (cdr lr) nil)))
+                  (cons t (cons key (xal-append-fast (car lr) dr)))))))))))))
 
 ;; Validates one type variable's list of trait bounds `(Trait1 Trait2 ...)`, rejecting undeclared or duplicate bounds.
 (def- xal-t9c-parse-bounds ((ts any) (fname sym) (tv any) (traits (map str any))
@@ -15195,6 +16531,13 @@
          (cons nil (cat "Trait error: duplicate trait constraint " tlow " on " (str tv)
                         " in generic " (str fname))))
         (t (xal-t9c-parse-bounds (cdr ts) fname tv traits (put seen tlow t) (cons tlow acc)))))))
+
+;; Closes a type variable's declared trait bounds under the supertrait relation: a bound `Ord` whose
+;; `:super` names `Eq` grants `Eq` on that variable inside the constrained generic.
+(def- xal-t9c-close-bounds ((bs (list str)) (traits (map str any))) -> xal-ResPair
+  (if (null bs)
+    (cons t bs)
+    (xal-t9c-closure-loop bs traits 512 (map) nil)))
 
 ;; Parses a constrained generic header, partitioning `(tyvar Trait ...)` constraints from preserved `!e` binders
 ;; and rejecting a bare value type parameter or a constraint naming an undeclared or duplicate trait.
@@ -15220,7 +16563,8 @@
          ((has seen (string-downcase (str tv)))
           (cons nil (cat "Trait error: duplicate type parameter " (str tv) " in generic " (str fname))))
          (t
-          (xal-let-ok ((bnds (xal-t9c-parse-bounds (cdr (car xs)) fname tv traits (map) nil)))
+          (xal-let-ok ((bnds0 (xal-t9c-parse-bounds (cdr (car xs)) fname tv traits (map) nil))
+                       (bnds (xal-t9c-close-bounds bnds0 traits)))
             (xal-t9c-parse-hdr (cdr xs) fname traits (put seen (string-downcase (str tv)) t)
               (cons (cons tv bnds) cacc) eacc))))))))
 
@@ -15476,7 +16820,7 @@
 
 ;; The scalars this extractor models exactly, the base case of every modelled type.
 (def- xal-t9c-scalar-ty-p ((s any)) -> bool
-  (and (stringp s) (or (equal s "i64") (equal s "bool") (equal s "str"))))
+  (and (stringp s) (or (equal s "i64") (equal s "int") (equal s "bool") (equal s "str"))))
 
 ;; Canonical name of a declared type, type variable or scalar, or nil when the extractor does not model it.
 (def- xal-t9c-named-ty ((ty any) (tvmap (map str any)) (mts (map str bool))) -> (? str)
@@ -15712,7 +17056,8 @@
              (xal-t9c-sops (cdr forms) mts acc)
              (xal-t9c-sops (cdr forms) mts
                (xal-t9c-sop-fields nstr nm (xal-t9c-flat-fields (cddr f) nil) (map) mts
-                 (put (put acc (cat "make-" nstr) nstr) (cat nstr "-p") "bool"))))))
+                 (put (put acc (string-downcase (str (xal-struct-op-sym-make nm))) nstr)
+                      (cat nstr "-p") "bool"))))))
         ((equal hn "data")
          (let ((r (xal-t9c-mts-dfields (cddr f) nil)))
            (if (null (car r))
@@ -16259,11 +17604,12 @@
          (xal-t9c-find-receiver-ty (cdr tps) (cdr atys) tvlow cur hn)
          (let ((aty (car atys)))
            (cond
-             ;; A container type is never a receiver: only a named type can select an impl.
-             ((or (null aty) (not (stringp aty)))
+             ;; A receiver is a named type or, for a monomorphized parameterized impl, a modelled
+             ;; container type; anything else cannot select an impl.
+             ((or (null aty) (and (not (stringp aty)) (not (pairp aty))))
               (cons nil (cat "Trait error: unconstrained trait method call " hn
                              ": the receiver type cannot be inferred")))
-             ((and (not (null cur)) (not (equal cur aty)))
+             ((and (not (null cur)) (not (equal (xal-t9c-ty-key cur) (xal-t9c-ty-key aty))))
               (cons nil (cat "Trait error: inconsistent receiver types in trait method call " hn)))
              (t (xal-t9c-find-receiver-ty (cdr tps) (cdr atys) tvlow aty hn)))))))))
 
@@ -16285,21 +17631,488 @@
        (xal-let-ok ((ar (xal-t9c-rw-args (cdr e) env ctx nil nil))
                     (rty (xal-t9c-find-receiver-ty (at tm 1) (at ar 1)
                            (string-downcase (str (at trec 1))) nil hn)))
-         (let* ((rsub (put (map) (string-downcase (str (at trec 1))) (sym rty)))
+         (let* ((rkey (xal-t9c-ty-key rty))
+                (rsub (put (map) (string-downcase (str (at trec 1))) (xal-t9c-ty-expr rty)))
                 (rt (xal-t9c-ty-of (xal-t9c-subst (at tm 2) rsub) (at ctx 5) (at ctx 7))))
            (cond
-             ((has (at ctx 5) rty)
+             ((and (stringp rty) (has (at ctx 5) rty))
               (if (not (xal-t9c-str-mem-p tlow (get (at ctx 5) rty)))
                 (cons nil (cat "Trait error: unconstrained trait method call " hn
                                ": type variable " rty " is not constrained by trait " tlow))
                 (cons t (vec (cons (car e) (at ar 0)) rt))))
-             ((not (xal-t9c-concrete-ty-p rty (at ctx 7)))
+             ((not (or (xal-t9c-concrete-ty-p rty (at ctx 7))
+                       (xal-t9c-container-ty-p rty (at ctx 7))))
               (cons nil (cat "Trait error: unconstrained trait method call " hn)))
-             ((not (has (at ctx 2) (cat tlow "/" rty)))
-              (cons nil (cat "Trait error: missing impl of trait " tlow " for " rty)))
+             ((not (has (at ctx 2) (cat tlow "/" rkey)))
+              (cons nil (cat "Trait error: missing impl of trait " tlow " for " rkey)))
              (t
-              (cons t (vec (cons (xal-t9c-impl-name tlow rty hn) (at ar 0))
+              (cons t (vec (cons (xal-t9c-impl-name tlow rkey hn) (at ar 0))
                            rt))))))))))
+
+;; Canonical lowercase s-expression rendering of a `xal-t9c-ty-of` type value, the key a parameterized
+;; impl's type component is z-encoded from: `("list" "i64")` renders as `(list i64)`, exactly as
+;; `xa-tr-ty-key` keys it, so the mangled components stay injective and contain no bare `_`.
+(def- xal-t9c-ty-key ((cty any)) -> str
+  (cond
+    ((stringp cty) cty)
+    ((and (pairp cty) (xal-proper-list-p cty))
+     (cat "(" (xal-join (xal-t9c-ty-key-list cty nil) " ") ")"))
+    (t "")))
+
+;; Renders every component of a container type value for `xal-t9c-ty-key`.
+(def- xal-t9c-ty-key-list ((xs any) (acc (list str))) -> (list str)
+  (if (not (pairp xs))
+    (reverse acc)
+    (xal-t9c-ty-key-list (cdr xs) (cons (xal-t9c-ty-key (car xs)) acc))))
+
+;; Rebuilds the Alien type EXPRESSION of a type value, so an instantiated impl's parameters and return type
+;; are written in the source language again (`("list" "i64")` -> `(list i64)`).
+(def- xal-t9c-ty-expr ((cty any)) -> any
+  (cond
+    ((stringp cty) (sym cty))
+    ((and (pairp cty) (xal-proper-list-p cty))
+     (cons (sym (car cty)) (xal-t9c-ty-expr-list (cdr cty) nil)))
+    (t nil)))
+
+;; Rebuilds the type-expression arguments of a container type value.
+(def- xal-t9c-ty-expr-list ((xs any) (acc (list any))) -> (list any)
+  (if (not (pairp xs))
+    (reverse acc)
+    (xal-t9c-ty-expr-list (cdr xs) (cons (xal-t9c-ty-expr (car xs)) acc))))
+
+;; True for a container type value a parameterized impl may be attached to: a `list`, `pair`, `vec` or
+;; `pvec` whose component types are themselves modelled.
+(def- xal-t9c-container-ty-p ((cty any) (mts (map str bool))) -> bool
+  (and (pairp cty) (xal-proper-list-p cty) (stringp (car cty))
+       ;; `xal-t9c-ty-of` erases a `(vec T N)` length, so `(vec i64 2)` and `(vec i64 5)` would share one
+       ;; impl key and one helper name: a vector is never an impl target.
+       (let ((h (car cty)))
+         (or (equal h "list") (equal h "pair") (equal h "pvec")))
+       (xal-t9c-container-args-ok-p (cdr cty) mts)))
+
+;; Component check of `xal-t9c-container-ty-p`.
+(def- xal-t9c-container-args-ok-p ((xs any) (mts (map str bool))) -> bool
+  (cond
+    ((not (pairp xs)) t)
+    ((or (xal-t9c-concrete-ty-p (car xs) mts) (xal-t9c-container-ty-p (car xs) mts))
+     (xal-t9c-container-args-ok-p (cdr xs) mts))
+    (t nil)))
+
+;; Nesting depth of a type value, the measure the parameterized-impl recursion cap of 16 bounds.
+(def- xal-t9c-ty-depth ((cty any)) -> i64
+  (if (not (and (pairp cty) (xal-proper-list-p cty)))
+    0
+    (fx+ 1 (xal-t9c-ty-depth-list (cdr cty) 0))))
+
+;; Deepest component of a container type value.
+(def- xal-t9c-ty-depth-list ((xs any) (best i64)) -> i64
+  (if (not (pairp xs))
+    best
+    (xal-t9c-ty-depth-list (cdr xs)
+      (let ((d (xal-t9c-ty-depth (car xs)))) (if (fx> d best) d best)))))
+
+;; Parses one parameterized `(impl ((a Ord) ...) (Trait <pattern>) member ...)` block into the record
+;; (vec trait-low constraints pattern members what), failing closed on every malformed shape.
+(def- xal-t9c-parse-param-impl ((f any) (traits (map str any))) -> xal-ResPair
+  (let* ((cs (cadr f))
+         (hdr (nth 2 f)))
+    (cond
+      ((not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 3)))
+       (cons nil "Trait error: malformed parameterized impl block"))
+      ((not (and (pairp cs) (xal-proper-list-p cs)))
+       (cons nil "Trait error: malformed constraint list of a parameterized impl"))
+      ((not (and (pairp hdr) (xal-proper-list-p hdr) (fx= (xal-proper-list-len hdr) 2)
+                 (symbolp (car hdr)) (not (null (car hdr)))))
+       (cons nil "Trait error: malformed parameterized impl header, expected (TraitName Pattern)"))
+      (t
+       (let ((tlow (string-downcase (str (car hdr)))))
+         (if (not (has traits tlow))
+           (cons nil (cat "Trait error: impl of undeclared trait " tlow))
+           (xal-let-ok ((bs (xal-t9c-parse-impl-cstrs cs (car hdr) traits (map) nil)))
+             (cons t (vec tlow bs (nth 1 hdr) (cdr (cddr f))
+                          (cat "impl (" tlow " " (format-sexp (nth 1 hdr)) ")"))))))))))
+
+;; Validates a parameterized impl's `((a Ord) (b Ord))` constraint list, closing each variable's bounds
+;; under the supertrait relation and rejecting undeclared traits and duplicate variables.
+(def- xal-t9c-parse-impl-cstrs ((cs any) (tname any) (traits (map str any)) (seen (map str bool))
+                                (acc (list any))) -> xal-ResPair
+  (cond
+    ((null cs) (cons t (reverse acc)))
+    ((not (and (pairp cs) (pairp (car cs)) (xal-proper-list-p (car cs))
+               (fx>= (xal-proper-list-len (car cs)) 2) (xal-tparam-sym-valid-p (car (car cs)))))
+     (cons nil (cat "Trait error: every constraint of impl " (str tname)
+                    " must be a (tyvar Trait ...) pair")))
+    ((has seen (string-downcase (str (car (car cs)))))
+     (cons nil (cat "Trait error: duplicate type variable " (str (car (car cs)))
+                    " in impl " (str tname))))
+    (t
+     (let ((tv (car (car cs))))
+       (xal-let-ok ((bs0 (xal-t9c-parse-bounds (cdr (car cs)) tname tv traits (map) nil))
+                    (bs (xal-t9c-close-bounds bs0 traits)))
+         (xal-t9c-parse-impl-cstrs (cdr cs) tname traits
+           (put seen (string-downcase (str tv)) t) (cons (cons (string-downcase (str tv)) bs) acc)))))))
+
+;; Matches a parameterized impl's type pattern against a concrete type value, binding each constraint type
+;; variable; returns (cons t solution) or (cons nil nil) when the pattern does not apply.
+(def- xal-t9c-match-pat ((pat any) (cty any) (tvs (map str any)) (sol (map str any))) -> (pair bool any)
+  (cond
+    ((and (symbolp pat) (not (null pat)) (has tvs (string-downcase (str pat))))
+     (let ((k (string-downcase (str pat))))
+       (cond
+         ((not (has sol k)) (cons t (put sol k cty)))
+         ((equal (xal-t9c-ty-key (get sol k)) (xal-t9c-ty-key cty)) (cons t sol))
+         (t (cons nil nil)))))
+    ((and (symbolp pat) (not (null pat)))
+     (if (and (stringp cty) (equal (string-downcase (str pat)) cty)) (cons t sol) (cons nil nil)))
+    ((and (pairp pat) (xal-proper-list-p pat) (symbolp (car pat))
+          (pairp cty) (xal-proper-list-p cty) (stringp (car cty))
+          (equal (string-downcase (str (car pat))) (car cty))
+          (fx= (xal-proper-list-len (cdr pat)) (xal-proper-list-len (cdr cty))))
+     (xal-t9c-match-pat-list (cdr pat) (cdr cty) tvs sol))
+    (t (cons nil nil))))
+
+;; Matches the arguments of a container pattern componentwise.
+(def- xal-t9c-match-pat-list ((ps any) (cs any) (tvs (map str any)) (sol (map str any))) -> (pair bool any)
+  (cond
+    ((and (not (pairp ps)) (not (pairp cs))) (cons t sol))
+    ((or (not (pairp ps)) (not (pairp cs))) (cons nil nil))
+    (t
+     (let ((r (xal-t9c-match-pat (car ps) (car cs) tvs sol)))
+       (if (null (car r)) (cons nil nil) (xal-t9c-match-pat-list (cdr ps) (cdr cs) tvs (cdr r)))))))
+
+;; The type-variable set of a parameterized impl's constraint list.
+(def- xal-t9c-pimpl-tvs ((bs (list any)) (acc (map str any))) -> (map str any)
+  (if (null bs)
+    acc
+    (xal-t9c-pimpl-tvs (cdr bs) (put acc (car (car bs)) (cdr (car bs))))))
+
+;; True for an `(impl ((a Ord)) (Trait pattern) ...)` block, whose first argument is a constraint list.
+(def- xal-t9c-param-impl-p ((f any)) -> bool
+  (and (eq (xal-t9c-kind f) 'impl) (xal-proper-list-p f) (pairp (cdr f))
+       (pairp (cadr f)) (pairp (car (cadr f)))))
+
+;; Collects and validates every parameterized impl of the program.
+(def- xal-t9c-collect-param-impls ((forms any) (traits (map str any)) (acc (list any))) -> xal-ResPair
+  (cond
+    ((not (pairp forms)) (cons t (reverse acc)))
+    ((xal-t9c-param-impl-p (car forms))
+     (xal-let-ok ((pr (xal-t9c-parse-param-impl (car forms) traits)))
+       (xal-t9c-collect-param-impls (cdr forms) traits (cons pr acc))))
+    (t (xal-t9c-collect-param-impls (cdr forms) traits acc))))
+
+;; Structural membership of a type value in a demand list, compared by canonical key.
+(def- xal-t9c-ty-mem-p ((cty any) (xs (list any))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (xal-t9c-ty-key (car xs)) (xal-t9c-ty-key cty)) t)
+    (t (xal-t9c-ty-mem-p cty (cdr xs)))))
+
+;; Adds one type value and every sub-component of it to the demand set a parameterized impl is
+;; monomorphized against: a program that reads an element back out of `(list (list i64))` demands the
+;; inner `(list i64)` too.
+(def- xal-t9c-add-demand ((cty any) (acc (list any))) -> (list any)
+  (if (null cty)
+    acc
+    (let ((acc1 (if (xal-t9c-ty-mem-p cty acc) acc (cons cty acc))))
+      (if (and (pairp cty) (xal-proper-list-p cty))
+        (xal-t9c-add-demand-list (cdr cty) acc1)
+        acc1))))
+
+;; Adds every component of a container type value to the demand set.
+(def- xal-t9c-add-demand-list ((xs any) (acc (list any))) -> (list any)
+  (if (not (pairp xs))
+    acc
+    (xal-t9c-add-demand-list (cdr xs) (xal-t9c-add-demand (car xs) acc))))
+
+;; Walks the elements of a form for `xal-t9c-demand-walk`.
+(def- xal-t9c-demand-walk-list ((xs any) (mts (map str bool)) (acc (list any))) -> (list any)
+  (if (not (pairp xs))
+    acc
+    (xal-t9c-demand-walk-list (cdr xs) mts (xal-t9c-demand-walk (car xs) mts acc))))
+
+;; Walks a form collecting every sub-expression that reads as a modelled container type.
+(def- xal-t9c-demand-walk ((e any) (mts (map str bool)) (acc (list any))) -> (list any)
+  (cond
+    ((not (and (pairp e) (xal-proper-list-p e))) acc)
+    (t
+     (let ((cty (xal-t9c-ty-of e (map) mts)))
+       (if (xal-t9c-container-ty-p cty mts)
+         (xal-t9c-add-demand cty acc)
+         (xal-t9c-demand-walk-list e mts acc))))))
+
+;; The demand set of the whole program: every modelled container type its forms mention, which is what
+;; drives on-demand monomorphization of the parameterized impls.
+(def- xal-t9c-demand-types ((forms any) (mts (map str bool)) (acc (list any))) -> (list any)
+  (if (not (pairp forms))
+    (reverse acc)
+    (xal-t9c-demand-types (cdr forms) mts (xal-t9c-demand-walk (car forms) mts acc))))
+
+;; Substitution mapping each solved impl type variable to the concrete type EXPRESSION it stands for.
+(def- xal-t9c-pimpl-sub ((keys (list str)) (sol (map str any)) (acc (map str any))) -> (map str any)
+  (if (null keys)
+    acc
+    (xal-t9c-pimpl-sub (cdr keys) sol
+      (put acc (car keys) (xal-t9c-ty-expr (get sol (car keys)))))))
+
+;; Component check of `xal-t9c-check-elem-impls` over one type variable's trait bounds.
+(def- xal-t9c-check-elem-bounds ((tr-list (list str)) (ty str) (impls (map str bool))
+                                 (what str)) -> xal-ResPair
+  (cond
+    ((null tr-list) (cons t nil))
+    ((has impls (cat (car tr-list) "/" ty))
+     (xal-t9c-check-elem-bounds (cdr tr-list) ty impls what))
+    (t (cons nil (cat "Trait error: " what " needs an impl of trait " (car tr-list) " for " ty)))))
+
+;; True when every element impl a parameterized instance needs already exists. A container whose elements do
+;; not implement the bounds is not an instance of the impl at all, so it is skipped rather than generated.
+(def- xal-t9c-elem-impls-ok-p ((bs (list any)) (sol (map str any)) (impls (map str bool))) -> (pair bool any)
+  (if (null bs)
+    (cons t nil)
+    (let* ((tv (car (car bs)))
+           (ty (xal-t9c-ty-key (get sol tv))))
+      (if (null (car (xal-t9c-check-elem-bounds (cdr (car bs)) ty impls "")))
+        (cons nil nil)
+        (xal-t9c-elem-impls-ok-p (cdr bs) sol impls)))))
+
+;; Instantiates one parameterized impl at one demanded concrete type, producing an ordinary concrete
+;; `(impl (Trait <type>) member ...)` form the normal lowering then verifies with full kernel certificates.
+(def- xal-t9c-inst-param-impl ((p (vec any)) (cty any) (sol (map str any))) -> xal-ResPair
+  (let* ((tvs (xal-t9c-pimpl-tvs (at p 1) (map)))
+         (sub (xal-t9c-pimpl-sub (map-keys tvs) sol (map)))
+         (tvset (xal-t9c-tvset-of-keys (map-keys tvs) (map))))
+    (xal-let-ok ((members (xal-t9c-inst-members (at p 3) sub tvset nil)))
+      (cons t (cons 'impl (cons (list (sym (at p 0)) (xal-t9c-ty-expr cty)) members))))))
+
+;; Marks every impl type variable so one used in a value position fails closed during instantiation.
+(def- xal-t9c-tvset-of-keys ((ks (list str)) (acc (map str any))) -> (map str any)
+  (if (null ks) acc (xal-t9c-tvset-of-keys (cdr ks) (put acc (car ks) t))))
+
+;; Capture-avoiding instantiation of one parameterized impl member: the impl type variables are replaced
+;; inside TYPE annotations only, never in value binders or value references.
+(def- xal-t9c-inst-member ((d any) (sub (map str any)) (tvset (map str any))) -> xal-ResPair
+  (if (not (and (pairp d) (xal-proper-list-p d) (fx>= (xal-proper-list-len d) 5)
+                (eq (nth 3 d) '->)))
+    (cons nil "Trait error: malformed member def in a parameterized impl")
+    (let ((nps (xal-t9c-subst-binders (nth 2 d) sub nil))
+          (nret (xal-t9c-subst (nth 4 d) sub)))
+      (xal-let-ok ((tail (xal-t9c-inst-list (cdr (cdr (cdr (cdr (cdr d))))) sub tvset nil)))
+        (cons t (cons (car d) (cons (cadr d) (cons nps (cons '-> (cons nret tail))))))))))
+
+;; Instantiates every member of a parameterized impl in source order.
+(def- xal-t9c-inst-members ((ms any) (sub (map str any)) (tvset (map str any))
+                            (acc (list any))) -> xal-ResPair
+  (if (not (pairp ms))
+    (cons t (reverse acc))
+    (xal-let-ok ((mr (xal-t9c-inst-member (car ms) sub tvset)))
+      (xal-t9c-inst-members (cdr ms) sub tvset (cons mr acc)))))
+
+;; Structural unifiability of two impl type patterns: a constraint type variable on either side unifies
+;; with anything, so `(list a)` and `(list b)` overlap and `(list a)` and `(pair a b)` do not.
+(def- xal-t9c-pats-unify-p ((a any) (b any) (atvs (map str any)) (btvs (map str any))) -> bool
+  (cond
+    ((and (symbolp a) (not (null a)) (has atvs (string-downcase (str a)))) t)
+    ((and (symbolp b) (not (null b)) (has btvs (string-downcase (str b)))) t)
+    ((and (symbolp a) (symbolp b))
+     (equal (string-downcase (str a)) (string-downcase (str b))))
+    ((and (pairp a) (xal-proper-list-p a) (pairp b) (xal-proper-list-p b)
+          (fx= (xal-proper-list-len a) (xal-proper-list-len b)))
+     (xal-t9c-pats-unify-list-p a b atvs btvs))
+    (t nil)))
+
+;; Componentwise unifiability of two impl type patterns.
+(def- xal-t9c-pats-unify-list-p ((as any) (bs any) (atvs (map str any)) (btvs (map str any))) -> bool
+  (cond
+    ((and (not (pairp as)) (not (pairp bs))) t)
+    ((or (not (pairp as)) (not (pairp bs))) nil)
+    ((not (xal-t9c-pats-unify-p (car as) (car bs) atvs btvs)) nil)
+    (t (xal-t9c-pats-unify-list-p (cdr as) (cdr bs) atvs btvs))))
+
+;; True when some parameterized impl of trait `tlow` has a pattern that unifies with `pat`.
+(def- xal-t9c-pimpl-covers-p ((ps (list any)) (tlow str) (pat any) (tvs (map str any))) -> bool
+  (cond
+    ((null ps) nil)
+    ((and (equal (at (car ps) 0) tlow)
+          (xal-t9c-pats-unify-p pat (at (car ps) 2) tvs
+            (xal-t9c-pimpl-tvs (at (car ps) 1) (map))))
+     t)
+    (t (xal-t9c-pimpl-covers-p (cdr ps) tlow pat tvs))))
+
+;; Every supertrait of a parameterized impl's trait needs a parameterized impl of its own that covers the
+;; same shape, or the generated instance would call a supertrait method with no impl behind it.
+(def- xal-t9c-check-pimpl-supers ((sups (list str)) (ps (list any)) (p (vec any))
+                                  (tvs (map str any))) -> xal-ResPair
+  (cond
+    ((null sups) (cons t nil))
+    ((xal-t9c-pimpl-covers-p ps (car sups) (at p 2) tvs)
+     (xal-t9c-check-pimpl-supers (cdr sups) ps p tvs))
+    (t (cons nil (cat "Trait error: " (at p 4) " needs a parameterized impl of its supertrait "
+                      (car sups) " for the same type")))))
+
+;; Rejects two parameterized impls of one trait whose patterns can both match a single concrete type.
+(def- xal-t9c-check-pimpl-overlap ((rest (list any)) (p (vec any)) (tvs (map str any))) -> xal-ResPair
+  (cond
+    ((null rest) (cons t nil))
+    ((and (equal (at (car rest) 0) (at p 0))
+          (xal-t9c-pats-unify-p (at p 2) (at (car rest) 2) tvs
+            (xal-t9c-pimpl-tvs (at (car rest) 1) (map))))
+     (cons nil (cat "Trait error: overlapping impls: " (at p 4) " and " (at (car rest) 4)
+                    " both match one concrete type")))
+    (t (xal-t9c-check-pimpl-overlap (cdr rest) p tvs))))
+
+;; Rejects a parameterized impl that also matches a concrete impl of the same trait already in the program.
+(def- xal-t9c-check-pimpl-concrete ((cs (list any)) (p (vec any)) (tvs (map str any))) -> xal-ResPair
+  (cond
+    ((null cs) (cons t nil))
+    ((and (equal (car (car cs)) (at p 0))
+          (car (xal-t9c-match-pat (at p 2) (cdr (car cs)) tvs (map))))
+     (cons nil (cat "Trait error: overlapping impls: " (at p 4) " also matches the concrete impl of "
+                    (at p 0) " for " (xal-t9c-ty-key (cdr (car cs))))))
+    (t (xal-t9c-check-pimpl-concrete (cdr cs) p tvs))))
+
+;; Validates one parameterized impl on its DEFINITION, whether or not the program ever demands an instance:
+;; its members are checked against the trait signature at the pattern type (shape, purity, duplicates,
+;; unknown and missing methods), its supertraits must be covered, and it may not overlap another impl.
+(def- xal-t9c-validate-pimpl ((p (vec any)) (rest (list any)) (all (list any)) (cs (list any))
+                              (traits (map str any))) -> xal-ResPair
+  (let* ((tlow (at p 0))
+         (tvs (xal-t9c-pimpl-tvs (at p 1) (map)))
+         (trec (get traits tlow))
+         (pkey (xal-t9c-ty-key-pat (at p 2))))
+    (xal-let-ok ((_o (xal-t9c-check-pimpl-overlap rest p tvs))
+                 (_c (xal-t9c-check-pimpl-concrete cs p tvs))
+                 (sups (xal-t9c-supers-of tlow traits))
+                 (_s (xal-t9c-check-pimpl-supers sups all p tvs))
+                 (lr (xal-t9c-lower-members (at p 3) trec tlow pkey (at p 2) (at p 4) (map) nil)))
+      (xal-let-ok ((_d (xal-t9c-add-defaults (at trec 2) trec tlow pkey (at p 2) (at p 4) (cdr lr) nil)))
+        (cons t nil)))))
+
+;; Canonical rendering of an impl type PATTERN, used only in messages and as a placeholder impl key.
+(def- xal-t9c-ty-key-pat ((pat any)) -> str
+  (cond
+    ((and (symbolp pat) (not (null pat))) (string-downcase (str pat)))
+    ((and (pairp pat) (xal-proper-list-p pat))
+     (cat "(" (xal-join (xal-t9c-ty-key-pat-list pat nil) " ") ")"))
+    (t "")))
+
+;; Renders every component of an impl type pattern.
+(def- xal-t9c-ty-key-pat-list ((xs any) (acc (list str))) -> (list str)
+  (if (not (pairp xs))
+    (reverse acc)
+    (xal-t9c-ty-key-pat-list (cdr xs) (cons (xal-t9c-ty-key-pat (car xs)) acc))))
+
+;; Validates every parameterized impl of the program in source order.
+(def- xal-t9c-validate-pimpls ((ps (list any)) (all (list any)) (cs (list any))
+                               (traits (map str any))) -> xal-ResPair
+  (if (null ps)
+    (cons t nil)
+    (xal-let-ok ((_r (xal-t9c-validate-pimpl (car ps) (cdr ps) all cs traits)))
+      (xal-t9c-validate-pimpls (cdr ps) all cs traits))))
+
+;; The `(trait . type-value)` pairs of the program's concrete impls at CONTAINER types, which a
+;; parameterized impl may not overlap.
+(def- xal-t9c-concrete-ctys ((forms any) (mts (map str bool)) (acc (list any))) -> (list any)
+  (if (not (pairp forms))
+    (reverse acc)
+    (let ((f (car forms)))
+      (if (or (not (eq (xal-t9c-kind f) 'impl)) (xal-t9c-param-impl-p f))
+        (xal-t9c-concrete-ctys (cdr forms) mts acc)
+        (let ((hdr (if (and (xal-proper-list-p f) (pairp (cdr f))) (cadr f) nil)))
+          (xal-t9c-concrete-ctys (cdr forms) mts
+            (if (and (pairp hdr) (xal-proper-list-p hdr) (fx= (xal-proper-list-len hdr) 2)
+                     (symbolp (car hdr)) (not (null (car hdr))) (pairp (nth 1 hdr)))
+              (cons (cons (string-downcase (str (car hdr)))
+                          (xal-t9c-ty-of (nth 1 hdr) (map) mts)) acc)
+              acc)))))))
+
+;; Tries every parameterized impl against one demanded type: a match that is not implemented yet becomes a
+;; monomorphized instance, while a match on a type that already has an impl of that trait is an overlap.
+(def- xal-t9c-gen-for-ty ((ps (list any)) (cty any) (impls (map str bool)) (mts (map str bool))
+                          (news (list any))) -> xal-ResPair
+  (if (null ps)
+    (cons t (cons news impls))
+    (let* ((p (car ps))
+           (tvs (xal-t9c-pimpl-tvs (at p 1) (map)))
+           (m (xal-t9c-match-pat (at p 2) cty tvs (map))))
+      (if (null (car m))
+        (xal-t9c-gen-for-ty (cdr ps) cty impls mts news)
+        (let ((key (cat (at p 0) "/" (xal-t9c-ty-key cty)))
+              (what (cat "impl (" (at p 0) " " (xal-t9c-ty-key cty) ")")))
+          (cond
+            ((has impls key)
+             (cons nil (cat "Trait error: overlapping impls: " what
+                            " is already implemented by another impl")))
+            ((fx> (xal-t9c-ty-depth cty) 16)
+             (cons nil (cat "Trait error: " what
+                            " exceeds the parameterized impl recursion depth cap of 16")))
+            ((not (xal-t9c-container-ty-p cty mts))
+             (cons nil (cat "Trait error: unmodeled trait type " (xal-t9c-ty-key cty))))
+            ;; A demanded container whose element types do not implement the required bounds is simply not
+            ;; an instance of this impl: nothing is generated, and a real call site on it still fails closed
+            ;; with "missing impl". Erroring here would reject unrelated containers the program merely names.
+            ((not (car (xal-t9c-elem-impls-ok-p (at p 1) (cdr m) impls)))
+             (xal-t9c-gen-for-ty (cdr ps) cty impls mts news))
+            (t
+             (xal-let-ok ((inst (xal-t9c-inst-param-impl p cty (cdr m))))
+               (xal-t9c-gen-for-ty (cdr ps) cty (put impls key t) mts (cons inst news))))))))))
+
+;; Monomorphizes the program's parameterized impls against its demanded types, shallowest type first so an
+;; element instance always exists before the container instance that needs it, under a 64-instance budget.
+(def- xal-t9c-gen-param-impls ((work (list any)) (ps (list any)) (impls (map str bool))
+                               (mts (map str bool)) (n i64) (acc (list any))) -> xal-ResPair
+  (cond
+    ((null work) (cons t (reverse acc)))
+    ((fx> n 64)
+     (cons nil "Trait error: too many monomorphized parameterized impl instances (cap 64)"))
+    (t
+     (xal-let-ok ((r (xal-t9c-gen-for-ty ps (car work) impls mts nil)))
+       (xal-t9c-gen-param-impls (cdr work) ps (cdr r) mts
+         (fx+ n (xal-proper-list-len (car r))) (xal-rev-append (car r) acc))))))
+
+;; Orders a demand set shallowest type first, the order parameterized monomorphization needs, and fails
+;; closed when a demanded type nests deeper than the recursion cap of 16.
+(def- xal-t9c-sort-demands ((xs (list any)) (d i64) (acc (list any))) -> xal-ResPair
+  (let ((deep (xal-t9c-too-deep xs)))
+    (if (not (null deep))
+      (cons nil (cat "Trait error: type " deep
+                     " exceeds the parameterized impl recursion depth cap of 16"))
+      (cons t (xal-t9c-sort-loop xs 0 nil)))))
+
+;; Reports the first demanded type nested deeper than the cap of 16.
+(def- xal-t9c-too-deep ((xs (list any))) -> (? str)
+  (cond
+    ((null xs) nil)
+    ((fx> (xal-t9c-ty-depth (car xs)) 16) (xal-t9c-ty-key (car xs)))
+    (t (xal-t9c-too-deep (cdr xs)))))
+
+;; Bucket pass of `xal-t9c-sort-demands`, collecting one nesting depth at a time.
+(def- xal-t9c-sort-loop ((xs (list any)) (d i64) (acc (list any))) -> (list any)
+  (if (fx> d 16)
+    (reverse acc)
+    (xal-t9c-sort-loop xs (fx+ d 1) (xal-t9c-take-depth xs d acc))))
+
+;; Collects every demanded type of exactly one nesting depth.
+(def- xal-t9c-take-depth ((xs (list any)) (d i64) (acc (list any))) -> (list any)
+  (cond
+    ((null xs) acc)
+    ((fx= (xal-t9c-ty-depth (car xs)) d) (xal-t9c-take-depth (cdr xs) d (cons (car xs) acc)))
+    (t (xal-t9c-take-depth (cdr xs) d acc))))
+
+;; The `(trait . type-key)` pairs of the generated concrete instances, for the supertrait obligation check.
+(def- xal-t9c-inst-pairs ((forms (list any)) (mts (map str bool)) (acc (list any))) -> (list any)
+  (if (null forms)
+    (reverse acc)
+    (let ((hdr (cadr (car forms))))
+      (xal-t9c-inst-pairs (cdr forms) mts
+        (cons (cons (string-downcase (str (car hdr)))
+                    (xal-t9c-ty-key (xal-t9c-ty-of (nth 1 hdr) (map) mts)))
+              acc)))))
+
+;; Seeds the impl table with every plain `(impl (Trait Ty) ...)` key, so overlap and element-impl checks see
+;; the impls the program writes by hand.
+(def- xal-t9c-seed-impls ((pairs (list any)) (acc (map str bool))) -> (map str bool)
+  (if (null pairs)
+    acc
+    (xal-t9c-seed-impls (cdr pairs) (put acc (cat (car (car pairs)) "/" (cdr (car pairs))) t))))
 
 ;; Solves a constrained generic's type variables by matching declared parameter types against argument types,
 ;; accepting caller type variables in `caller-tvs` when pre-checking a generic body.
@@ -16502,12 +18315,22 @@
       ((and (has (at ctx 3) hn) (eq (at ctx 6) 'check)) (xal-t9c-check-gen-call e hn env ctx))
       (t (xal-t9c-rw-plain e hn env ctx)))))
 
+;; True for an exact integer literal outside the signed 64-bit range: its only source type is the
+;; arbitrary-precision `int`, never `i64`, so a trait call on it must dispatch to the `int` impl.
+(def- xal-t9c-bigint-lit-p ((v any)) -> bool
+  (and (numberp v) (xal-is-int-str (str v))
+       (or (> v (xal-i64-max-val)) (< v (xal-i64-min-val)))))
+
 ;; Rewrites one expression, returning the rewritten form and its inferred static type (nil when unknown).
 (def- xal-t9c-rw ((e any) (env (map str any)) (ctx (vec any))) -> xal-ResPair
   (cond
     ((null e) (cons t (vec e (list "list-lit"))))
     ((eq e t) (cons t (vec e "bool")))
-    ((numberp e) (cons t (vec e (if (xal-is-int-str (str e)) "i64" nil))))
+    ((numberp e)
+     (cons t (vec e (cond
+                      ((xal-t9c-bigint-lit-p e) "int")
+                      ((xal-is-int-str (str e)) "i64")
+                      (t nil)))))
     ((stringp e) (cons t (vec e "str")))
     ((symbolp e) (cons t (vec e (get-or env (string-downcase (str e)) nil))))
     ((not (and (pairp e) (xal-proper-list-p e))) (cons t (vec e nil)))
@@ -16656,15 +18479,18 @@
 (def- xal-t9c-collect-defs ((forms any) (traits (map str any)) (impls (map str bool))
                             (owners (map str str)) (decls (map str bool))
                             (ilow (list any)) (gens (map str any)) (glist (list any))
-                            (mts (map str bool))) -> xal-ResPair
+                            (mts (map str bool)) (insts (list any))) -> xal-ResPair
   (if (not (pairp forms))
     (cons t (vec impls (reverse ilow) gens (reverse glist)))
     (let ((k (xal-t9c-kind (car forms))))
       (cond
+        ((xal-t9c-param-impl-p (car forms))
+         (xal-t9c-collect-defs (cdr forms) traits impls owners decls ilow gens glist mts insts))
         ((eq k 'impl)
-         (xal-let-ok ((lr (xal-t9c-lower-impl (car forms) traits impls mts)))
+         (xal-let-ok ((lr (xal-t9c-lower-impl (car forms) traits impls mts
+                            (xal-t9c-form-mem-p (car forms) insts))))
            (xal-t9c-collect-defs (cdr forms) traits (put impls (car lr) t) owners decls
-             (cons (cdr lr) ilow) gens glist mts)))
+             (cons (cdr lr) ilow) gens glist mts insts)))
         ((eq k 'generic)
          (xal-let-ok ((g (xal-t9c-parse-generic (car forms) traits decls)))
            (let ((low (string-downcase (str (at g 1)))))
@@ -16675,8 +18501,16 @@
                 (cons nil (cat "Trait error: reserved name: constrained generic " low
                                " collides with trait method " low)))
                (t (xal-t9c-collect-defs (cdr forms) traits impls owners decls ilow
-                    (put gens low g) (cons g glist) mts))))))
-        (t (xal-t9c-collect-defs (cdr forms) traits impls owners decls ilow gens glist mts))))))
+                    (put gens low g) (cons g glist) mts insts))))))
+        (t (xal-t9c-collect-defs (cdr forms) traits impls owners decls ilow gens glist mts insts))))))
+
+;; Object-identity membership: the forms the monomorphizer generated, which alone may carry a container
+;; impl target.
+(def- xal-t9c-form-mem-p ((f any) (xs (list any))) -> bool
+  (cond
+    ((null xs) nil)
+    ((eq (car xs) f) t)
+    (t (xal-t9c-form-mem-p f (cdr xs)))))
 
 ;; Expands every constrained generic in order, sharing one 64-instance per-program budget.
 (def- xal-t9c-expand-all ((gs (list any)) (impls (map str bool)) (cands (list str)) (budget i64)
@@ -16694,6 +18528,7 @@
     (let ((k (xal-t9c-kind (car forms))))
       (cond
         ((eq k 'trait) (xal-t9c-rebuild (cdr forms) ilow ginst acc))
+        ((xal-t9c-param-impl-p (car forms)) (xal-t9c-rebuild (cdr forms) ilow ginst acc))
         ((eq k 'impl)
          (xal-t9c-rebuild (cdr forms) (cdr ilow) ginst (xal-rev-append (car ilow) acc)))
         ((eq k 'generic)
@@ -16701,23 +18536,40 @@
         (t (xal-t9c-rebuild (cdr forms) ilow ginst (cons (car forms) acc)))))))
 
 ;; Drives the whole lowering once a trait construct is present in the program.
-(def- xal-t9c-run ((forms any)) -> xal-ResPair
-  (xal-let-ok ((decls (xal-t9c-decl-names forms (map))))
-   (xal-let-ok ((tr (xal-t9c-collect-traits forms (map) (map) decls)))
+(def- xal-t9c-run ((forms0 any)) -> xal-ResPair
+  (xal-let-ok ((decls (xal-t9c-decl-names forms0 (map))))
+   (xal-let-ok ((tr (xal-t9c-collect-traits forms0 (map) (map) decls)))
     (let ((traits (car tr))
           (owners (cdr tr)))
-      (let* ((mr (xal-t9c-mts forms))
-             (mts (car mr))
-             (cands (xal-append-fast (list "i64" "bool" "str") (cdr mr)))
-             (sops (xal-t9c-sops forms mts (map))))
-      (xal-let-ok ((cr (xal-t9c-collect-defs forms traits (map) owners decls nil (map) nil mts)))
-        (xal-let-ok ((ginst (xal-t9c-expand-all (at cr 3) (at cr 0) cands 64 nil)))
-          (let* ((out (xal-t9c-rebuild forms (at cr 1) ginst nil))
-                 (ctx (vec owners traits (at cr 0) (at cr 2)
-                           (xal-t9c-defret-sops (map-keys sops) sops (xal-t9c-defret out mts (map)))
-                           (map) 'rw mts (xal-t9c-psigs forms mts (map)))))
-            (xal-let-ok ((_c (xal-t9c-check-generics (at cr 3) ctx)))
-              (xal-t9c-resolve-forms out ctx nil))))))))))
+     (xal-let-ok ((_sup (xal-t9c-check-supers (map-keys traits) traits)))
+      (let* ((mr0 (xal-t9c-mts forms0))
+             (mts0 (car mr0))
+             (pairs0 (xal-t9c-impl-pairs forms0 mts0 nil)))
+       (xal-let-ok ((pimpls (xal-t9c-collect-param-impls forms0 traits nil)))
+        (xal-let-ok ((_vp (xal-t9c-validate-pimpls pimpls pimpls
+                            (xal-t9c-concrete-ctys forms0 mts0 nil) traits)))
+        (xal-let-ok ((work (if (null pimpls)
+                             (cons t nil)
+                             (xal-t9c-sort-demands (xal-t9c-demand-types forms0 mts0 nil) 0 nil))))
+         (xal-let-ok ((insts (if (null pimpls)
+                               (cons t nil)
+                               (xal-t9c-gen-param-impls work pimpls
+                                 (xal-t9c-seed-impls pairs0 (map)) mts0 0 nil))))
+         (let* ((forms (if (null insts) forms0 (xal-append-fast forms0 insts)))
+                (pairs (xal-append-fast pairs0 (xal-t9c-inst-pairs insts mts0 nil))))
+          (xal-let-ok ((_si (xal-t9c-check-super-impls pairs pairs traits)))
+           (let* ((mr (xal-t9c-mts forms))
+                  (mts (car mr))
+                  (cands (xal-append-fast (list "i64" "bool" "str") (cdr mr)))
+                  (sops (xal-t9c-sops forms mts (map))))
+            (xal-let-ok ((cr (xal-t9c-collect-defs forms traits (map) owners decls nil (map) nil mts insts)))
+              (xal-let-ok ((ginst (xal-t9c-expand-all (at cr 3) (at cr 0) cands 64 nil)))
+                (let* ((out (xal-t9c-rebuild forms (at cr 1) ginst nil))
+                       (ctx (vec owners traits (at cr 0) (at cr 2)
+                                 (xal-t9c-defret-sops (map-keys sops) sops (xal-t9c-defret out mts (map)))
+                                 (map) 'rw mts (xal-t9c-psigs forms mts (map)))))
+                  (xal-let-ok ((_c (xal-t9c-check-generics (at cr 3) ctx)))
+                    (xal-t9c-resolve-forms out ctx nil))))))))))))))))))
 
 ;; True when the program declares a module, where thread pre-expansion must not run before flattening.
 (def- xal-t9c-has-module-p ((forms any)) -> bool
@@ -16726,8 +18578,9 @@
     ((equal (xal-t9c-head (car forms)) "module") t)
     (t (xal-t9c-has-module-p (cdr forms)))))
 
-;; Wave-T9C pipeline entry point: guards the reserved `__xat_` namespace, refuses trait constructs inside a
-;; module, and monomorphizes traits, impls and constrained generics into ordinary concrete defuns.
+;; Wave-T9C pipeline entry point: guards the reserved `__xat_` namespace, rejects any unflattened module form
+;; still carrying trait constructs, and monomorphizes traits, impls and constrained generics (module-scoped ones
+;; included, through the flattener) into ordinary concrete defuns.
 (def xal-t9c-desugar ((forms any)) -> xal-ResPair
   (let ((hit (xal-t9c-reserved-hit (list forms))))
     (if (not (null hit))
@@ -21181,8 +23034,8 @@
     "(def list-or-ref3 ((xs list)) -> (list (or t)) xs)\n"
     "(def pidp-check ((x (or (pid i64) i64))) -> i64 (if (pidp x) 1 0))\n"
     "(def u-dedup-same ((x (or i64 i64))) -> i64 (ensures (= result x)) x)\n"
-    "(def u-dedup-syn ((x (or i64 int fixnum))) -> i64 (ensures (= result (+ x 1))) (+ x 1))\n"
-    "(def u-dedup-opt ((x (or (? i64) int))) -> (? i64) x)\n"
+    "(def u-dedup-syn ((x (or i64 fixnum))) -> i64 (ensures (= result (+ x 1))) (+ x 1))\n"
+    "(def u-dedup-opt ((x (or (? i64) i64))) -> (? i64) x)\n"
     "(def eff-rest-typed (a &rest (xs (list i64))) -> i64 !io (print xs) a)\n"
     "(def eff-rest-union (&rest (xs (list (or i64 str)))) -> i64 !io (print xs) 0)\n"
     "(def eff-rest-bare-list (&rest (xs list)) -> i64 !io (print xs) 0)\n"
@@ -21909,7 +23762,7 @@
     "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> str \"\"))"
     ;; Unmodeled trait types
     "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord f64) (def cmp ((x f64) (y f64)) -> i64 0))"
-    "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord (vec i64)) (def cmp ((x (vec i64)) (y (vec i64))) -> i64 0))"
+    "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord (map i64 i64)) (def cmp ((x (map i64 i64)) (y (map i64 i64))) -> i64 0))"
     "(struct Pt (tag str) (v f64)) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord Pt) (def cmp ((x Pt) (y Pt)) -> i64 0))"
     "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord Nope) (def cmp ((x Nope) (y Nope)) -> i64 0))"
     "(struct Box (tag str) (v (list i64))) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord Box) (def cmp ((x Box) (y Box)) -> i64 0))"
@@ -22008,10 +23861,15 @@
     "(def __xat_sneaky () -> i64 0)"
     "(def f () -> i64 (__xat_impl_ord_i64_cmp 1 2))"
     "(def f__xat_i64 () -> i64 0)"
-    ;; Trait constructs inside a module body are rejected, never silently ignored
-    "(module M (trait (Ord a) (cmp ((x a)) -> i64)))"
-    "(trait (Ord a) (cmp ((x a)) -> i64)) (module M (impl (Ord i64) (def cmp ((x i64)) -> i64 0)))"
-    "(trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0)) (module M (def (g (a Ord)) ((x a)) -> i64 (cmp x)))"
+    ;; Wave-T11: trait constructs inside a module body are now flattened, so what stays rejected is the
+    ;; VISIBILITY and coherence of the flattened names, never a silently ignored declaration
+    "(module M (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0))) (import M) (def f ((x i64)) -> i64 (cmp x))"
+    "(module M (export cmp) (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0))) (import M :only (cmp)) (impl (Ord i64) (def cmp ((x i64)) -> i64 1))"
+    "(module M (export Ord cmp) (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0))) (import M) (impl (Ord i64) (def cmp ((x i64)) -> i64 1))"
+    "(module M (export Ord cmp) (trait (Ord a) (cmp ((x a)) -> i64))) (import M :only (cmp)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0))"
+    "(module M (trait (Ord a) (cmp ((x a)) -> i64)) (def cmp ((x i64)) -> i64 0))"
+    "(module M (trait (Ord/x a) (cmp ((x a)) -> i64)))"
+    "(module M (trait (Ord a) (cmp/q ((x a)) -> i64)))"
     ;; W10: local binder shadowing trait method/generic, nested generic constraint bypass, no-receiver method, dup/empty multi-bounds
     "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (def bad ((cmp i64) (x i64)) -> i64 (ensures (= result 0)) (cmp x x))"
     "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (def bad ((x i64)) -> i64 (ensures (= result 0)) (let ((cmp 42)) (cmp x x)))"
@@ -22342,6 +24200,388 @@
            (if pass
              (cat (str cnt) "/" (str cnt) " live Lean 4.36.0 bypasses compile cleanly (rc=0, 0 warnings) and are rejected by scanner")
              (cat "rc=" (str rc) " warn_ok=" (if no-warn "t" "nil") " err=" err " out=" out))))))))
+;;; ----------------------------------------------------------------------------
+;;; Wave-T11 suite: exact `int`, numeric `num`, module-scoped traits and traits v2
+;;; ----------------------------------------------------------------------------
+
+;; Positive Wave-T11 source for live Lean 4.36.0: exact `int` extracts to an unbounded Lean `Int` with no
+;; fix61 guard anywhere, `i64 <: int` widening keeps the fix61 bounds, `num` is carried without arithmetic,
+;; and module-scoped traits, supertraits and default methods monomorphize into concrete proved impls.
+(def- xal-st-t11-pos-src ()
+  (cat
+    ;; 1. Exact int: unbounded arithmetic, no fix61 obligation, exact bigint results
+    "(def i-add ((x int) (y int)) -> int (ensures (= result (+ x y))) (+ x y))\n"
+    "(def i-big ((x int)) -> int (ensures (= result (* x 4611686018427387904))) (* x 4611686018427387904))\n"
+    "(def i-cmp ((x int) (y int)) -> i64 (ensures (and (>= result -1) (<= result 1)))\n"
+    "  (cond ((< x y) -1) ((> x y) 1) (t 0)))\n"
+    "(def i-div ((x int) (y int)) -> int (requires (> y 0)) (/ x y))\n"
+    "(def i-let ((x int)) -> int (ensures (= result (+ x 2))) (let (((y int) (+ x 1))) (+ y 1)))\n"
+    ;; 2. i64 <: int widening keeps the fix61 range facts; int -> i64 narrowing keeps its own guard
+    "(def widen-i64 ((x i64)) -> int\n"
+    "  (ensures (and (>= result -1152921504606846976) (<= result 1152921504606846975)))\n"
+    "  x)\n"
+    "(def widen-call ((x i64) (y i64)) -> int (ensures (= result (+ x y))) (i-add x y))\n"
+    "(def widen-let ((x i64)) -> int (ensures (= result (+ x 1))) (let (((y int) x)) (+ y 1)))\n"
+    ;; 3. num is bound, passed, stored and tested, never computed with
+    "(def num-bind ((n num)) -> bool (numberp n))\n"
+    "(def num-pass ((n num)) -> num n)\n"
+    "(def num-from-i64 ((x i64)) -> num x)\n"
+    "(def num-from-int ((x int)) -> num x)\n"
+    ;; 4. Exact int in struct fields and data variants
+    "(struct IBox (tag str) (n int))\n"
+    "(def ibox-get ((b IBox)) -> int (IBox-n b))\n"
+    "(data INum (Small (v i64)) (Large (v int)))\n"
+    "(def inum-rank ((v INum)) -> i64 (ensures (<= result 1)) (match v ((Small n) 0) ((Large n) 1)))\n"
+    "(law law-t11-add () (i-add 2 3) 5)\n"
+    "(law law-t11-big () (i-big 2) 9223372036854775808)\n"
+    "(law law-t11-cmp () (i-cmp 1 2) -1)\n"
+    "(law law-t11-let () (i-let 5) 7)\n"
+    ;; 5. Module-scoped traits and impls, supertraits, default methods (inherited and overridden),
+    ;;    module-private helpers, `:only` and `:as` imports and a module-scoped constrained generic
+    "(module m11\n"
+    ;; Exporting a trait exports its methods, so the importer may call them unqualified.
+    "  (export Ord11 Eq11 rank11)\n"
+    "  (trait (Eq11 a)\n"
+    "    (eq11 ((x a) (y a)) -> i64 (ensures (and (>= result 0) (<= result 1)))))\n"
+    "  (trait (Ord11 a) :super (Eq11 a)\n"
+    "    (cmp11 ((x a) (y a)) -> i64 (ensures (and (>= result -1) (<= result 1))))\n"
+    "    (def ne11 ((x a) (y a)) -> i64 (ensures (and (>= result 0) (<= result 1))) (- 1 (eq11 x y))))\n"
+    "  (impl (Eq11 i64) (def eq11 ((x i64) (y i64)) -> i64 (if (= x y) 1 0)))\n"
+    "  (impl (Ord11 i64) (def cmp11 ((x i64) (y i64)) -> i64 (cond ((< x y) -1) ((> x y) 1) (t 0))))\n"
+    "  (impl (Eq11 str) (def eq11 ((x str) (y str)) -> i64 (if (equal x y) 1 0)))\n"
+    "  (impl (Ord11 str)\n"
+    "    (def cmp11 ((x str) (y str)) -> i64 (if (equal x y) 0 1))\n"
+    "    (def ne11 ((x str) (y str)) -> i64 (- 1 (eq11 x y))))\n"
+    "  (def- priv11 ((x i64)) -> i64 (ensures (>= result 0)) (if (< x 0) 0 x))\n"
+    "  (def rank11 ((x i64)) -> i64 (ensures (>= result 0)) (priv11 x)))\n"
+    "(module n11\n"
+    "  (export use-super11)\n"
+    "  (import m11 :only (Ord11 cmp11 Eq11 eq11))\n"
+    "  (def (use-super11 (a Ord11)) ((x a) (y a)) -> i64\n"
+    "    (ensures (and (>= result 0) (<= result 1))) (eq11 x y)))\n"
+    "(import m11 :as a11)\n"
+    "(import n11)\n"
+    "(def top-cmp ((x i64) (y i64)) -> i64 (ensures (<= result 1)) (a11/cmp11 x y))\n"
+    "(def top-ne ((x str)) -> i64 (ensures (<= result 1)) (a11/ne11 x \"q\"))\n"
+    "(def top-super ((x i64)) -> i64 (ensures (<= result 1)) (use-super11 x 7))\n"
+    "(def top-rank ((x i64)) -> i64 (ensures (>= result 0)) (a11/rank11 x))\n"
+    ;; 6. Parameterized impls, monomorphized on demand from the types the program uses
+    "(trait (Ord4 a) (cmp4 ((x a) (y a)) -> i64 (ensures (and (>= result -1) (<= result 1)))))\n"
+    "(impl (Ord4 i64) (def cmp4 ((x i64) (y i64)) -> i64 (cond ((< x y) -1) ((> x y) 1) (t 0))))\n"
+    "(impl (Ord4 str) (def cmp4 ((x str) (y str)) -> i64 (if (equal x y) 0 1)))\n"
+    "(impl ((b Ord4)) (Ord4 (list b))\n"
+    "  (def cmp4 ((x (list b)) (y (list b))) -> i64 (if (null x) 0 (if (null y) 1 0))))\n"
+    "(def use-lst ((xs (list i64)) (ys (list i64))) -> i64\n"
+    "  (ensures (and (>= result -1) (<= result 1))) (cmp4 xs ys))\n"
+    "(def use-nested ((xs (list (list str))) (ys (list (list str)))) -> i64\n"
+    "  (ensures (<= result 1)) (cmp4 xs ys))\n"
+    "(law law-t11-plst () (use-lst nil nil) 0)\n"
+    ;; A container the program merely names, whose element has no impl, is not an instance of the
+    ;; parameterized impl: it is skipped, never speculatively generated and never a false rejection.
+    "(struct Bar11 (tag str) (v i64))\n"
+    "(def unrelated11 ((bs (list Bar11))) -> i64 (if (null bs) 0 1))\n"
+    "(law law-t11-modcmp () (top-cmp 1 2) -1)\n"
+    "(law law-t11-modne () (top-ne \"q\") 0)\n"
+    "(law law-t11-modsuper () (top-super 7) 1)\n"
+    ;; 9. Review finding Tools-H4: the real `fixnump` builtin. Its true branch proves the value is an
+    ;;    exact integer inside the 61-bit range, so a fixnum-only operator becomes modellable there;
+    ;;    outside that branch nothing is learned (see the matching extract-negs entries).
+    "(def fix-narrow ((x int)) -> int (if (fixnump x) (fx+ x 1) 0))\n"
+    "(def fix-narrow-num ((n num)) -> int (if (fixnump n) (fx* n 2) 0))\n"
+    "(def fix-test ((x int)) -> bool (fixnump x))\n"
+    "(def fix-test-i64 ((x i64)) -> bool (fixnump x))\n"
+    ;; 10. Review finding Tools-H2: an integer literal wider than signed 64 bits is an `int`, never an
+    ;;     `i64`, so a trait call on one dispatches to the `int` impl and extracts cleanly.
+    "(trait (Dbl a) (sq ((x a)) -> a))\n"
+    "(impl (Dbl int) (def sq ((x int)) -> int (* x x)))\n"
+    "(def big-sq () -> int (sq 1000000000000000000000000))\n"
+    "(law law-t11-bigsq () (big-sq) 1000000000000000000000000000000000000000000000000)\n"))
+
+;; Wave-T11 extraction-time rejections: the catalogued categories followed by the adversarial-review
+;; counterexamples, joined in their original order so the extractor sees the exact same list of cases.
+(def- xal-st-t11-extract-negs ()
+  (append (xal-st-t11-extract-negs-cat) (xal-st-t11-extract-negs-red)))
+
+;; Catalogued Wave-T11 rejections: every `fx` op over an exact `int` (however the value is laundered), every
+;; arithmetic or comparison op over `num`, module trait visibility and coherence violations, supertrait and
+;; default-method errors, the parameterized impl forms this extractor does not model, and the `fixnump`
+;; narrowing shapes that stay fail-closed.
+(def- xal-st-t11-extract-negs-cat ()
+  (list
+    ;; fx ops over an exact int: the unboxed Int companion would model a WRAP where the runtime traps
+    "(def f ((x int)) -> int (fx+ x 1))"
+    "(def f ((x int) (y int)) -> int (fx* x y))"
+    "(def f ((x int)) -> i64 (fxand x 7))"
+    "(def f ((x int)) -> i64 (fxshl x 2))"
+    "(def f ((x int) (y int)) -> bool (fx= x y))"
+    "(def f ((x int) (y int)) -> bool (fx< x y))"
+    "(def f ((x int)) -> int (fx- x 1))"
+    "(def f ((x int)) -> int (let ((y x)) (fx+ y 1)))"
+    "(def f ((x int)) -> int (let* ((y x) (z y)) (fx+ z 1)))"
+    "(def g ((x i64)) -> int x) (def f ((x i64)) -> int (fx+ (g x) 1))"
+    "(struct IB (tag str) (n int)) (def f ((b IB)) -> int (fx+ (IB-n b) 1))"
+    "(data IN (Big (v int))) (def f ((v IN)) -> i64 (match v ((Big n) (fx+ n 1))))"
+    "(def f ((x int)) -> int (let (((y int) 1)) (fxor y x)))"
+    "(lambda ((x int)) (fx+ x 1))"
+    ;; arithmetic and comparison over the num union is unmodelled float arithmetic
+    "(def f ((n num)) -> num (+ n 1))"
+    "(def f ((n num)) -> num (* n 2))"
+    "(def f ((n num) (m num)) -> bool (< n m))"
+    "(def f ((n num) (m num)) -> bool (= n m))"
+    "(def f ((n num)) -> num (fx+ n 1))"
+    "(def g ((x i64)) -> num x) (def f ((x i64)) -> num (- (g x) 1))"
+    "(def f ((n num)) -> num (let ((m n)) (/ m 2)))"
+    ;; module trait visibility, coherence and naming
+    "(module M11 (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0))) (import M11) (def f ((x i64)) -> i64 (cmp x))"
+    "(module M11 (export cmp) (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0))) (import M11 :only (cmp)) (impl (Ord i64) (def cmp ((x i64)) -> i64 1))"
+    "(module M11 (export Ord cmp) (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0))) (import M11) (impl (Ord i64) (def cmp ((x i64)) -> i64 1))"
+    "(module M11 (export Ord cmp) (trait (Ord a) (cmp ((x a)) -> i64))) (import M11 :only (cmp)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0))"
+    "(module M11 (trait (Ord a) (cmp ((x a)) -> i64)) (def cmp ((x i64)) -> i64 0))"
+    "(module M11 (trait (Ord/x a) (cmp ((x a)) -> i64)))"
+    "(module M11 (trait (Ord a) (cmp/q ((x a)) -> i64)))"
+    "(module M11 (trait (Ord a) (cmp ((x a)) -> i64 !io)))"
+    "(module M11 (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord f64) (def cmp ((x f64)) -> i64 0)))"
+    ;; supertraits: undeclared, cyclic, self-super, missing supertrait impl, no backwards bound
+    "(trait (Ord11 a) :super (Nope11 a) (cmp11 ((x a)) -> i64))"
+    "(trait (A11 a) :super (B11 a) (am ((x a)) -> i64)) (trait (B11 a) :super (A11 a) (bm ((x a)) -> i64))"
+    "(trait (T11 a) :super (T11 a) (m11 ((x a)) -> i64))"
+    "(trait (T11 a) :super () (m11 ((x a)) -> i64))"
+    "(trait (T11 a) :super (Eq11 a))"
+    "(trait (Eq11 a) (eq11 ((x a)) -> i64)) (trait (Ord11 a) :super (Eq11 a) (cmp11 ((x a)) -> i64)) (impl (Ord11 i64) (def cmp11 ((x i64)) -> i64 0))"
+    "(trait (Eq11 a) (eq11 ((x a)) -> i64)) (trait (Ord11 a) :super (Eq11 a) (cmp11 ((x a)) -> i64)) (impl (Eq11 i64) (def eq11 ((x i64)) -> i64 0)) (impl (Ord11 i64) (def cmp11 ((x i64)) -> i64 0)) (def (g (a Eq11)) ((x a)) -> i64 (cmp11 x))"
+    ;; default methods: duplicates, no body, effects, type parameters, signature mismatch
+    "(trait (T11 a) (def m11 ((x a)) -> i64 0) (def m11 ((x a)) -> i64 1))"
+    "(trait (T11 a) (def m11 ((x a)) -> i64))"
+    "(trait (T11 a) (def m11 ((x a)) -> i64 !io 0))"
+    "(trait (T11 a) (def (m11 b) ((x a)) -> i64 0))"
+    "(trait (T11 a) (def m11 ((x a)) -> i64 0)) (impl (T11 i64) (def m11 ((x i64)) -> str \"\"))"
+    ;; parameterized impls: missing element impl, overlaps, depth cap and unmodelled element types
+    "(struct Foo11 (tag str) (v i64)) (trait (T11 a) (m11 ((x a) (y a)) -> i64)) (impl ((b T11)) (T11 (list b)) (def m11 ((x (list b)) (y (list b))) -> i64 0)) (def f ((p (list Foo11)) (q (list Foo11))) -> i64 (m11 p q))"
+    "(trait (T11 a) (m11 ((x a) (y a)) -> i64)) (impl (T11 i64) (def m11 ((x i64) (y i64)) -> i64 0)) (impl (T11 (list i64)) (def m11 ((x (list i64)) (y (list i64))) -> i64 1)) (impl ((b T11)) (T11 (list b)) (def m11 ((x (list b)) (y (list b))) -> i64 0)) (def f ((p (list i64)) (q (list i64))) -> i64 (m11 p q))"
+    "(trait (T11 a) (m11 ((x a) (y a)) -> i64)) (impl (T11 i64) (def m11 ((x i64) (y i64)) -> i64 0)) (impl ((b T11)) (T11 (list b)) (def m11 ((x (list b)) (y (list b))) -> i64 0)) (impl ((b T11)) (T11 (list b)) (def m11 ((x (list b)) (y (list b))) -> i64 1)) (def f ((p (list i64)) (q (list i64))) -> i64 (m11 p q))"
+    "(trait (T11 a) (m11 ((x a) (y a)) -> i64)) (impl (T11 i64) (def m11 ((x i64) (y i64)) -> i64 0)) (impl ((b T11)) (T11 (list b)) (def m11 ((x (list b)) (y (list b))) -> i64 0)) (def f ((p (list (list (list (list (list (list (list (list (list (list (list (list (list (list (list (list (list i64))))))))))))))))))) -> i64 (m11 p p))"
+    "(trait (T11 a) (m11 ((x a)) -> i64)) (impl (T11 (map i64 i64)) (def m11 ((x (map i64 i64))) -> i64 0))"
+    "(trait (T11 a) (m11 ((x a)) -> i64)) (impl (T11 (list f64)) (def m11 ((x (list f64))) -> i64 0))"
+    "(trait (T11 a) (m11 ((x a) (y a)) -> i64)) (impl ((b T11)) (T11 (list b)) (def m11 ((x (list b)) (y (list b))) -> i64 0)) (def f ((p (list i64)) (q (list i64))) -> i64 (m11 p q))"
+    "(trait (T11 a) (m11 ((x a) (y a)) -> i64)) (impl ((b Nope11)) (T11 (list b)) (def m11 ((x (list b)) (y (list b))) -> i64 0))"
+    "(trait (T11 a) (m11 ((x a) (y a)) -> i64)) (impl ((b T11) (b T11)) (T11 (list b)) (def m11 ((x (list b)) (y (list b))) -> i64 0))"
+    ;; A parameterized impl over a GENERIC struct or ADT is not modelled by this extractor: fail closed
+    "(struct (Box11 a) (tag str) (v a)) (trait (T11 a) (m11 ((x a) (y a)) -> i64)) (impl (T11 i64) (def m11 ((x i64) (y i64)) -> i64 0)) (impl ((b T11)) (T11 (Box11 b)) (def m11 ((x (Box11 b)) (y (Box11 b))) -> i64 0)) (def f ((p (Box11 i64)) (q (Box11 i64))) -> i64 (m11 p q))"
+    "(data (Opt11 a) (Non11) (Som11 (v a))) (trait (T11 a) (m11 ((x a) (y a)) -> i64)) (impl (T11 i64) (def m11 ((x i64) (y i64)) -> i64 0)) (impl ((b T11)) (T11 (Opt11 b)) (def m11 ((x (Opt11 b)) (y (Opt11 b))) -> i64 0)) (def f ((p (Opt11 i64)) (q (Opt11 i64))) -> i64 (m11 p q))"
+    ;; Narrowing an exact int to i64 is never free, so the masked positive is a negative
+    "(def narrow-int ((x int)) -> i64 (ensures (= result x)) x)"
+    ;; Review finding Tools-H4: `fixnump` narrows in its TRUE branch only. The false branch, an
+    ;; unguarded body, an unrelated boolean guard and a shadowed `fixnump` all stay fail-closed.
+    "(def fixneg1 ((x int)) -> int (if (fixnump x) 0 (fx+ x 1)))"
+    "(def fixneg2 ((x int)) -> int (if (not (fixnump x)) (fx+ x 1) 0))"
+    "(def fixneg3 ((x int) (b bool)) -> int (if b (fx+ x 1) 0))"
+    "(def fixneg4 ((x int) (fixnump bool)) -> int (if fixnump (fx+ x 1) 0))"
+    "(def fixneg5 ((x int) (y int)) -> int (if (fixnump x) (fx+ x y) 0))"))
+
+;; Adversarial-review counterexamples (red team on this wave): every one of these reached the live Lean kernel
+;; before the fix, and each name is the reviewer's label for the shape it pins.
+(def- xal-st-t11-extract-negs-red ()
+  (list
+    ;; E1_fn_fix61_fx
+    "(def g ((x int)) -> int (* x x)) (def f ((x int)) -> i64 (ensures (= result 0)) (let ((y (if t (g x) 0))) (fx- y y)))"
+    ;; E3_int_to_i64_ret
+    "(def f ((x int)) -> i64 (ensures (= result x)) x)"
+    ;; E4_pure_int_fx_wrap
+    "(def f ((x int)) -> int (fx+ (+ x 0) 1))"
+    ;; E9_int_to_i64_call_ret_int
+    "(def g ((y i64)) -> int (fx- y y)) (def f ((x int)) -> int (ensures (= result 0)) (g x))"
+    ;; E10a_int_to_struct_i64
+    "(struct IBox (tag str) (v i64)) (def f ((x int)) -> i64 (ensures (= result x)) (IBox-v (make-IBox \"a\" x)))"
+    ;; E10b_int_to_data_i64
+    "(data Wrap (Mk (v i64))) (def f ((x int)) -> i64 (ensures (= result x)) (match (Mk x) ((Mk y) y)))"
+    ;; E11_int_to_let_i64
+    "(def f ((x int)) -> i64 (ensures (= result x)) (let (((y i64) x)) y))"
+    ;; E12_int_to_f32vec
+    "(def f ((x int)) -> (f32-vec 1) (let ((y (+ x 0))) (f32-vec-make 1 y)))"
+    ;; E13a_num_case
+    "(def f ((n num)) -> i64 (case n (1 10) (else 20)))"
+    ;; E13b_num_match_lit
+    "(def f ((n num)) -> i64 (match n (1 10) (_ 20)))"
+    ;; E13c_num_eq
+    "(def f ((n num)) -> bool (eq n 1))"
+    ;; E13d_num_equal
+    "(def f ((n num) (m num)) -> bool (equal n m))"
+    ;; E13f_int_ensures_fx_result
+    "(def f ((x int)) -> int (ensures (= (fx+ result 0) result)) x)"
+    ;; E13g_int_law_fx
+    "(def f ((x int)) -> int (+ x 1)) (law l ((x int)) (fx+ x 1) (f x))"
+    ;; E14b_forge_slash_impl
+    "(module M (export Ord) (trait (Ord a) (cmp ((x a)) -> i64))) (import M) (impl (Ord i64) (def M/cmp ((x i64)) -> i64 0))"
+    ;; E14e_mod_as_impl
+    "(module M1 (export Ord cmp) (trait (Ord a) (cmp ((x a)) -> i64))) (module M2 (import M1 :as m) (impl (m/Ord i64) (def m/cmp ((x i64)) -> i64 7))) (import M1 :as q) (def f ((x i64)) -> i64 (ensures (= result 7)) (q/cmp x))"
+    ;; E15a_super_wrong_tv
+    "(trait (Eq a) (eq1 ((x a)) -> i64)) (trait (Ord a) :super (Eq i64) (cmp ((x a)) -> i64)) (impl (Eq i64) (def eq1 ((x i64)) -> i64 0)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0))"
+    ;; E15d2_pimpl_missing_super_unused
+    "(trait (Eq a) (eq1 ((x a)) -> i64)) (trait (Ord a) :super (Eq a) (cmp ((x a)) -> i64)) (impl (Eq i64) (def eq1 ((x i64)) -> i64 0)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0)) (impl ((a Ord)) (Ord (list a)) (def cmp ((x (list a))) -> i64 0))"
+    ;; E15e_pimpl_overlap_unused
+    "(trait (Tr a) (m ((x a)) -> i64)) (impl (Tr i64) (def m ((x i64)) -> i64 0)) (impl ((a Tr)) (Tr (list a)) (def m ((x (list a))) -> i64 1)) (impl ((a Tr)) (Tr (list (list a))) (def m ((x (list (list a)))) -> i64 2)) (def f ((xs (list i64))) -> i64 (m xs))"
+    ;; E15f_pimpl_unchecked_dead
+    "(trait (Tr a) (m ((x a)) -> i64)) (impl ((a Tr)) (Tr (list a)) (def m ((x (list a))) -> str !io (print x) \"oops\")) (def f ((x i64)) -> i64 x)"
+    ;; E15g_pimpl_unbound_tv
+    "(trait (Tr a) (m ((x a)) -> i64)) (impl (Tr i64) (def m ((x i64)) -> i64 0)) (impl ((a Tr) (b Tr)) (Tr (list a)) (def m ((x (list a))) -> i64 0)) (def f ((xs (list i64))) -> i64 (m xs))"
+    ;; E15h_pimpl_blanket
+    "(trait (Eq a) (eq1 ((x a)) -> i64)) (trait (Show a) (sh ((x a)) -> i64)) (impl (Eq i64) (def eq1 ((x i64)) -> i64 0)) (impl ((a Eq)) (Eq (list a)) (def eq1 ((x (list a))) -> i64 0)) (impl ((a Eq)) (Show a) (def sh ((x a)) -> i64 (eq1 x))) (def f ((xs (list i64))) -> i64 (sh xs))"
+    ;; E15i_depth17_alias
+    "(trait (Tr a) (m ((x a)) -> i64)) (impl (Tr i64) (def m ((x i64)) -> i64 0)) (impl ((a Tr)) (Tr (list a)) (def m ((x (list a))) -> i64 0)) (type L1 (list i64)) (type L2 (list L1)) (type L3 (list L2)) (type L4 (list L3)) (type L5 (list L4)) (type L6 (list L5)) (type L7 (list L6)) (type L8 (list L7)) (type L9 (list L8)) (type L10 (list L9)) (type L11 (list L10)) (type L12 (list L11)) (type L13 (list L12)) (type L14 (list L13)) (type L15 (list L14)) (type L16 (list L15)) (type L17 (list L16)) (def f ((xs L17)) -> i64 (m xs))"
+    ;; E15n_vec_len_collision
+    "(trait (Tr a) (m ((x a)) -> i64)) (impl (Tr (vec i64 2)) (def m ((x (vec i64 2))) -> i64 2)) (impl (Tr (vec i64 3)) (def m ((x (vec i64 3))) -> i64 3))"
+    ;; E16a_aval_law_default_capture
+    "(struct b (tag str) (v i64)) (trait (Tr a) (def m ((x a) (b i64)) -> i64 (let ((a 0)) (+ a b)))) (impl (Tr b)) (law bogus-default () (m (make-b \"x\" 1) 42) 0)"
+    ;; E16b_aval_law_pimpl_capture
+    "(struct b (tag str) (v i64)) (trait (Tr a) (m ((x a) (b i64)) -> i64)) (impl (Tr b) (def m ((x b) (b i64)) -> i64 b)) (impl ((a Tr)) (Tr (list a)) (def m ((x (list a)) (b i64)) -> i64 (let ((a 0)) (+ a b)))) (def use-it ((xs (list b)) (k i64)) -> i64 (m xs k)) (law bogus-pimpl () (use-it nil 42) 0)"
+    ;; E17_int_let_i64_fx
+    "(def f ((x int)) -> int (let (((y i64) x)) (fx+ y 1)))"
+    ;; E18a_int_opt_fx
+    "(def f ((x (? int))) -> int (if (null x) 0 (fx+ x 1)))"
+    ;; E18b_int_union_fx
+    "(def f ((x (or int str))) -> int (if (numberp x) (fx+ x 1) 0))"
+    ;; E18c_int_list_fx
+    "(def f ((xs (list int))) -> int (fx+ (car xs) 1))"
+    ;; E18d_int_lambda_fx
+    "(def f ((x int)) -> int ((lambda (y) (fx+ y 1)) x))"
+    ;; E18e_int_match_fx
+    "(def f ((x int)) -> int (match x (y (fx+ y 1))))"
+    ;; E18f_int_bind_fx
+    "(def f ((x int)) -> int (bind (y) (values x) (fx+ y 1)))"
+    ;; E19a_num_opt_arith
+    "(def f ((n (? num))) -> num (if (null n) 0 (+ n 1)))"
+    ;; E19b_num_union_arith
+    "(def f ((n (or num str))) -> num (if (numberp n) (+ n 1) 0))"
+    ;; E19c_num_lambda_arith
+    "(def f ((n num)) -> num ((lambda (m) (+ m 1)) n))"
+    ;; E19d_num_pure_int_companion
+    "(def f ((n num)) -> num (+ (if (< 0 1) n 0) 1))"
+    ;; E21b2
+    "(module M (export Tr if) (trait (Tr a) (if ((x a)) -> i64)) (impl (Tr i64) (def if ((x i64)) -> i64 42))) (import M) (def f ((x i64)) -> i64 (if (= x 0) 1 2))"
+    ;; E22b_law
+    "(trait (Tr a) (m ((x a)) -> i64)) (impl (Tr (vec i64 2)) (def m ((x (vec i64 2))) -> i64 2)) (def f ((v (vec i64 5))) -> i64 (m v)) (law l-vec-len () (f (vec 1 2 3 4 5)) 2)"
+    ;; E22d_pimpl_pair_overlap_disjoint_calls
+    "(trait (Tr a) (m ((x a)) -> i64)) (impl (Tr i64) (def m ((x i64)) -> i64 0)) (impl (Tr str) (def m ((x str)) -> i64 0)) (impl ((a Tr)) (Tr (pair a i64)) (def m ((x (pair a i64))) -> i64 1)) (impl ((b Tr)) (Tr (pair i64 b)) (def m ((x (pair i64 b))) -> i64 2)) (def f1 ((p (pair str i64))) -> i64 (m p)) (def f2 ((p (pair i64 str))) -> i64 (m p))"))
+
+;; Wave-T11 programs that MUST extract cleanly and then be REFUTED by the live Lean 4.36.0 kernel.  The first
+;; two are the heart of the wave: an exact `int` carries NO fix61 range, so neither bound is provable.
+(def- xal-st-t11-kernel-negs ()
+  (list
+    "(def f ((x int)) -> int (ensures (<= result 1152921504606846975)) x)"
+    "(def f ((x int)) -> int (ensures (>= result -1152921504606846976)) x)"
+    "(def f ((x int) (y int)) -> int (ensures (= result 5)) (+ x y))"
+    "(def f ((x int)) -> int (ensures (< result x)) (+ x 1))"
+    "(def f ((x int)) -> int (ensures (= result (* x 2))) (* x 3))"
+    "(def f ((x i64)) -> int (ensures (<= result 10)) x)"
+    "(def f ((x i64)) -> int (ensures (= result (+ x 1))) x)"
+    "(def g ((x int)) -> int (+ x 1)) (def f ((x int)) -> int (ensures (= result x)) (g x))"
+    "(def f ((x int)) -> int (ensures (= result (* x 4611686018427387904))) x)"
+    "(def f ((x int)) -> int x) (law bogus-t11-int () (f 9223372036854775808) 0)"
+    "(def f ((x int)) -> int (* x x)) (law bogus-t11-sq () (f 4611686018427387904) 0)"
+    "(module M11 (export cmp) (trait (Ord a) (cmp ((x a)) -> i64 (ensures (>= result 0)))) (impl (Ord i64) (def cmp ((x i64)) -> i64 -1)))"
+    "(module M11 (export cmp) (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 (ensures (= result 1)) 2)))"
+    "(module M11 (export cmp) (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 x))) (import M11) (def u ((x i64)) -> i64 (ensures (= result 5)) (cmp x))"
+    "(module M11 (export cmp) (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 x))) (import M11 :as a) (law bogus-t11-mod () (a/cmp 3) 99)"
+    "(module M11 (export Ord cmp g) (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 x)) (def (g (a Ord)) ((x a)) -> i64 (ensures (= result 7)) (cmp x))) (import M11) (def u ((x i64)) -> i64 (g x))"
+    "(trait (Eq11 a) (eq11 ((x a)) -> i64)) (trait (Ord11 a) :super (Eq11 a) (cmp11 ((x a)) -> i64 (ensures (= result (eq11 x))))) (impl (Eq11 i64) (def eq11 ((x i64)) -> i64 1)) (impl (Ord11 i64) (def cmp11 ((x i64)) -> i64 0))"
+    "(trait (T11 a) (def m11 ((x a)) -> i64 (ensures (>= result 0)) -1) (base11 ((x a)) -> i64)) (impl (T11 i64) (def base11 ((x i64)) -> i64 0))"
+    "(trait (T11 a) (base11 ((x a)) -> i64) (def m11 ((x a)) -> i64 (ensures (= result 0)) (base11 x))) (impl (T11 i64) (def base11 ((x i64)) -> i64 1))"
+    "(trait (T11 a) (base11 ((x a)) -> i64) (def m11 ((x a)) -> i64 (base11 x))) (impl (T11 i64) (def base11 ((x i64)) -> i64 1)) (def u ((x i64)) -> i64 (ensures (= result 2)) (m11 x))"
+    "(trait (O4 a) (c4 ((x a) (y a)) -> i64 (ensures (>= result 0)))) (impl (O4 i64) (def c4 ((x i64) (y i64)) -> i64 0)) (impl ((b O4)) (O4 (list b)) (def c4 ((x (list b)) (y (list b))) -> i64 -1)) (def f ((p (list i64)) (q (list i64))) -> i64 (c4 p q))"
+    "(trait (O4 a) (c4 ((x a) (y a)) -> i64)) (impl (O4 i64) (def c4 ((x i64) (y i64)) -> i64 0)) (impl ((b O4)) (O4 (list b)) (def c4 ((x (list b)) (y (list b))) -> i64 (if (null x) 0 1))) (def f ((p (list i64)) (q (list i64))) -> i64 (ensures (= result 7)) (c4 p q))"))
+
+;; Prepares the Wave-T11 suite: the positive file, the fail-closed rejections, and the buggy programs the
+;; live kernel must refute.
+(def- xal-st-prep-t11-intnum (lean-bin tmp-dir use-pre) !fs
+  (let* ((negs (xal-st-t11-extract-negs))
+         (all-rej (xal-st-all-rejected-p negs))
+         (rej-cnt (xal-proper-list-len negs))
+         (pres (xal-parse-lisp (xal-st-t11-pos-src))))
+    (cond
+      ((null all-rej)
+       (vec 'done nil "T11 negative extraction case was not rejected"))
+      ((null (car pres)) (vec 'done nil (cdr pres)))
+      ((null lean-bin) (vec 'skip))
+      (t
+       (bind (ok lean-code dcnt _lcnt) (xal-translate-program-opts (cdr pres) "T11ParityTest" use-pre)
+         (if (null ok)
+           (vec 'done nil (cat "T11 positive suite failed to extract: " lean-code))
+           (let* ((p (cat tmp-dir "/t11_intnum.lean"))
+                  (thms (xal-st-count-occ lean-code "\ntheorem " 0 0))
+                  (has-model (and (xal-str-contains-p lean-code "(aGuardTy (aIsInt ")
+                                  (xal-str-contains-p lean-code "(aGuardTy (aIsNum ")
+                                  (xal-str-contains-p lean-code "theorem i_add_spec")
+                                  (xal-str-contains-p lean-code "theorem i_big_spec")
+                                  (xal-str-contains-p lean-code "theorem widen_i64_spec")
+                                  (xal-str-contains-p lean-code "_h_fix61_0 : -1152921504606846976")
+                                  (xal-str-contains-p lean-code "theorem widen_call_spec")
+                                  (xal-str-contains-p lean-code "theorem widen_let_spec")
+                                  (xal-str-contains-p lean-code "theorem law_law_t11_big")
+                                  (xal-str-contains-p lean-code "def __xat_impl_m11z2feq11_i64_eq11")
+                                  (xal-str-contains-p lean-code "def __xat_impl_m11z2ford11_i64_cmp11")
+                                  (xal-str-contains-p lean-code "def __xat_impl_m11z2ford11_i64_ne11")
+                                  (xal-str-contains-p lean-code "def __xat_impl_m11z2ford11_str_ne11")
+                                  (xal-str-contains-p lean-code "theorem __xat_impl_m11z2ford11_i64_ne11_spec")
+                                  (xal-str-contains-p lean-code "def n11_use_super11__xat_i64")
+                                  (xal-str-contains-p lean-code "theorem m11_priv11_spec")
+                                  (xal-str-contains-p lean-code "theorem law_law_t11_modsuper")
+                                  (xal-str-contains-p lean-code "def __xat_impl_ord4_z28listz20i64z29_cmp4")
+                                  (xal-str-contains-p lean-code "def __xat_impl_ord4_z28listz20strz29_cmp4")
+                                  (xal-str-contains-p lean-code "def __xat_impl_ord4_z28listz20z28listz20strz29z29_cmp4")
+                                  (xal-str-contains-p lean-code "theorem use_nested_spec")))
+                  ;; An exact `int` never gains a 61-bit guard, and no polymorphic trait method survives.
+                  (no-fix61-int (and (not (xal-str-contains-p lean-code "def i_add (__xal_var_x : AVal) (__xal_var_y : AVal) : AVal :=\n  (aGuard (aIn61"))
+                                     (not (xal-str-contains-p lean-code "def ibox_get (__xal_var_b : AVal) : AVal :=\n  (aGuard (aIn61"))))
+                  (no-poly (and (not (xal-str-contains-p lean-code "def cmp11 "))
+                                (not (xal-str-contains-p lean-code "def eq11 "))
+                                (not (xal-str-contains-p lean-code "def ne11 "))
+                                (not (xal-str-contains-p lean-code "def use_super11 "))
+                (not (xal-str-contains-p lean-code "def cmp4 "))))
+                  (no-sorry-src (not (xal-str-contains-p lean-code "sorry")))
+                  (nr (progn
+                        (write-file p lean-code)
+                        (xal-st-prep-neg-batches (xal-st-t11-kernel-negs) tmp-dir "T11Neg" 0 nil nil))))
+             (vec 'run (cons (list "t11_intnum" p) (car nr))
+                  (vec p dcnt rej-cnt no-sorry-src has-model no-poly thms (cdr nr) no-fix61-int)))))))))
+
+;; Checks live Lean 4.36.0 kernel results for the Wave-T11 suite: exact `int`, widening, module traits,
+;; supertraits and default methods proved with 0 sorry and 0 warnings, every fail-closed case rejected, and
+;; every deliberately false contract refuted by the kernel.
+(def- xal-st-finish-t11-intnum (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
+  (let ((tag (at prep 0)))
+    (cond
+      ((eq tag 'skip) (xal-st-skip "t11-int-num-modtraits-lean4"))
+      ((eq tag 'done) (xal-st-report "t11-int-num-modtraits-lean4" (at prep 1) (at prep 2)))
+      (t
+       (let* ((st (at prep 2))
+              (p (at st 0))
+              (dcnt (at st 1))
+              (rej-cnt (at st 2))
+              (no-sorry-src (at st 3))
+              (has-model (at st 4))
+              (no-poly (at st 5))
+              (thms (at st 6))
+              (nkeys (at st 7))
+              (no-fix61-int (at st 8))
+              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "t11_intnum" p use-pre))
+              (rc (nth 0 ex))
+              (out (nth 1 ex))
+              (err (nth 2 ex))
+              (no-sorry-ax (xal-st-no-sorry-ax-p out err))
+              (no-warn (xal-st-no-warn-p out err))
+              (kern-ok (xal-st-ta-negs-refuted-p lean-bin tmp-dir res-map nkeys use-pre))
+              (pass (and (fx= rc 0) no-sorry-src no-sorry-ax no-warn has-model no-poly
+                         no-fix61-int kern-ok)))
+         (xal-st-report "t11-int-num-modtraits-lean4" pass
+           (if pass
+             (cat "exit=0 sorry=0 warnings=0 theorems=" (str thms) " defuns=" (str dcnt)
+                  " rejected=" (str rej-cnt)
+                  " kernel_refuted=" (str (xal-proper-list-len (xal-st-t11-kernel-negs))))
+             (cat "rc=" (str rc) " warn_ok=" (if no-warn "t" "nil")
+                  " has_model=" (if has-model "t" "nil") " no_poly=" (if no-poly "t" "nil")
+                  " no_fix61_int=" (if no-fix61-int "t" "nil")
+                  " kernel_refuted=" (if kern-ok "t" "nil")
+                  " err=" err " out=" out))))))))
 
 ;; Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
 (def xal-run-self-test-serial (lean-bin tmp-dir) (!io !fs !exec !actors !try)
@@ -22373,8 +24613,10 @@
              (k22 (xal-st-finish-t9c-traits lean-bin tmp-dir (xal-st-prep-t9c-traits lean-bin tmp-dir use-pre) nil use-pre))
              (k23 (xal-st-kernel-trust-reject))
              (k24 (xal-st-finish-dep-if-req lean-bin tmp-dir (xal-st-prep-dep-if-req lean-bin tmp-dir use-pre) nil use-pre))
-             (k25 (xal-st-finish-scanner-live-bypasses lean-bin tmp-dir (xal-st-prep-scanner-live-bypasses lean-bin tmp-dir use-pre) nil use-pre)))
-        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25)))))
+             (k25 (xal-st-finish-scanner-live-bypasses lean-bin tmp-dir (xal-st-prep-scanner-live-bypasses lean-bin tmp-dir use-pre) nil use-pre))
+             (k26 (xal-st-finish-t11-intnum lean-bin tmp-dir (xal-st-prep-t11-intnum lean-bin tmp-dir use-pre) nil use-pre)))
+        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25
+             k26)))))
 
 ;; Put the slowest positive suites first, leaving the remaining proof and negative batches in their original order.
 (def- xal-st-prioritize-jobs ((jobs (list (list str))) (heavy (list (list str))) (rest (list (list str)))) -> (list (list str))
@@ -22412,8 +24654,9 @@
              (p22 (xal-st-prep-t9c-traits lean-bin tmp-dir t))
              (p24 (xal-st-prep-dep-if-req lean-bin tmp-dir t))
              (p25 (xal-st-prep-scanner-live-bypasses lean-bin tmp-dir t))
+             (p26 (xal-st-prep-t11-intnum lean-bin tmp-dir t))
              ;; Schedule largest Lean suites first (LPT) so worker pool finishes with minimal tail latency.
-             (jobs (xal-st-collect-jobs (list p9 p8 p3 p12 p16 p19 p20 p21 p22 p15 p4 p7 p17 p6 p2 p5 p13 p18 p24 p25) nil))
+             (jobs (xal-st-collect-jobs (list p9 p8 p3 p12 p16 p19 p20 p21 p22 p26 p15 p4 p7 p17 p6 p2 p5 p13 p18 p24 p25) nil))
              (all-jobs (xal-st-prioritize-jobs jobs nil nil))
              (res-map (xal-st-run-lean-pool lean-bin tmp-dir all-jobs njobs threads t))
              (k2 (xal-st-finish-live lean-bin tmp-dir p2 res-map t))
@@ -22439,8 +24682,10 @@
              (k22 (xal-st-finish-t9c-traits lean-bin tmp-dir p22 res-map t))
              (k23 (xal-st-kernel-trust-reject))
              (k24 (xal-st-finish-dep-if-req lean-bin tmp-dir p24 res-map t))
-             (k25 (xal-st-finish-scanner-live-bypasses lean-bin tmp-dir p25 res-map t)))
-        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25)))))
+             (k25 (xal-st-finish-scanner-live-bypasses lean-bin tmp-dir p25 res-map t))
+             (k26 (xal-st-finish-t11-intnum lean-bin tmp-dir p26 res-map t)))
+        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25
+             k26)))))
 
 ;; Count CPUs visible to this process, not the caller's OpenMP thread request. Fall back to serial if unknown.
 (def- xal-st-cpus () -> i64 (!fs-ro !exec)

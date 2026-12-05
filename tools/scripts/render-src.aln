@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/render-src.aln -- Incremental native source renderer for Alien
 ;;; Renders modular Alien sources (src/xa_*.aln except src/xa_compiler_all.aln,
-;;; tools/xa_*.aln, tools/{render,air_eval}/xa_*.aln, lib/*.aln, examples/*.aln) into
+;;; tools/xa_*.aln, tools/{render,air_eval,run}/xa_*.aln, lib/*.aln, examples/*.aln) into
 ;;; <out-dir>/<lang>/<rel>.<ext> using pure Alien SHA-256 and a bounded LPT worker pool.
 ;;; Rendered outputs are also published to a shared content-addressed derived cache keyed
 ;;; by renderer fingerprint, source content and language, so a fresh worktree, branch
@@ -746,7 +746,7 @@
 
 ;; Registered tool shard subdirectories rendered alongside tools/ (excludes tools/cli/).
 (def- rs-tool-shard-dirs ()
-  (list "tools/render" "tools/air_eval"))
+  (list "tools/render" "tools/air_eval" "tools/run"))
 
 ;; Returns the ordered output subdirectories created and pruned under each <out-dir>/<lang>.
 (def- rs-output-subdirs ()

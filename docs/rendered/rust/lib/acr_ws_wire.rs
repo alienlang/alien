@@ -4,6 +4,15 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -192,7 +201,7 @@ pub mod acr_ws_wire {
     fn b64_chars_ok_loop(s: String, i: i64, end: i64) -> bool {
         if (i >= end) {
             true
-        } else if al_truthy(b64_data_char_p(al_at(s, i))) {
+        } else if al_truthy(&(b64_data_char_p(al_at(s, i)))) {
             b64_chars_ok_loop(s, al_wrap((i + 1)), end)
         } else {
             None
@@ -210,7 +219,11 @@ pub mod acr_ws_wire {
         if (key.len() == 24) {
             if (al_at(key, 22) == 61) {
                 if (al_at(key, 23) == 61) {
-                    (if al_truthy(b64_pad4_char_p(al_at(key, 21))) { b64_chars_ok_loop(key, 0, 21) } else { None })
+                    if al_truthy(&(b64_pad4_char_p(al_at(key, 21)))) {
+                        b64_chars_ok_loop(key, 0, 21)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -293,7 +306,7 @@ pub mod acr_ws_wire {
     /// Advance index past leading HTTP optional whitespace.
     // local
     fn trim_left(s: String, i: i64, n: i64) -> i64 {
-        if ((i >= n) || (!(al_truthy(ows_byte_p(al_at(s, i)))))) {
+        if ((i >= n) || (!(al_truthy(&(ows_byte_p(al_at(s, i))))))) {
             i
         } else {
             trim_left(s, al_wrap((i + 1)), n)
@@ -303,7 +316,7 @@ pub mod acr_ws_wire {
     /// Retreat index past trailing HTTP optional whitespace.
     // local
     fn trim_right(s: String, lo: i64, hi: i64) -> i64 {
-        if ((hi <= lo) || (!(al_truthy(ows_byte_p(al_at(s, al_wrap((hi - 1)))))))) {
+        if ((hi <= lo) || (!(al_truthy(&(ows_byte_p(al_at(s, al_wrap((hi - 1))))))))) {
             hi
         } else {
             trim_right(s, lo, al_wrap((hi - 1)))
@@ -335,7 +348,7 @@ pub mod acr_ws_wire {
             bytes_concat(reverse(acc))
         } else {
             let b = al_at(s, i);
-            ascii_lower_loop(s, al_wrap((i + 1)), n, cons(bytes_byte((if al_truthy(ascii_upper_p(b)) { al_wrap((b + 32)) } else { b })), acc))
+            ascii_lower_loop(s, al_wrap((i + 1)), n, cons(bytes_byte((if al_truthy(&(ascii_upper_p(b))) { al_wrap((b + 32)) } else { b })), acc))
         }
     }
 
@@ -350,10 +363,10 @@ pub mod acr_ws_wire {
     fn wire_atom_loop(s: String, i: i64, n: i64) -> bool {
         if (i >= n) {
             true
-        } else if al_truthy({
+        } else if al_truthy(&({
             let b = al_at(s, i);
             ((b <= 32) || (b == 127))
-        }) {
+        })) {
             None
         } else {
             wire_atom_loop(s, al_wrap((i + 1)), n)
@@ -400,7 +413,7 @@ pub mod acr_ws_wire {
     fn no_ctl_loop(s: String, i: i64, n: i64) -> bool {
         if (i >= n) {
             true
-        } else if al_truthy(ctl_byte_p(al_at(s, i))) {
+        } else if al_truthy(&(ctl_byte_p(al_at(s, i)))) {
             None
         } else {
             no_ctl_loop(s, al_wrap((i + 1)), n)
@@ -436,7 +449,7 @@ pub mod acr_ws_wire {
     /// Return t if an HTTP Upgrade header block has no NUL byte and no bare CR or bare LF.
     pub fn head_framing_ok_p(blk: String) -> bool {
         if (bytes_find_byte(blk, 0, 0) < 0) {
-            (if al_truthy(cr_paired_loop(blk, 0, blk.len())) { lf_paired_loop(blk, 0) } else { None })
+            (if al_truthy(&(cr_paired_loop(blk, 0, blk.len()))) { lf_paired_loop(blk, 0) } else { None })
         } else {
             None
         }
@@ -449,7 +462,7 @@ pub mod acr_ws_wire {
             true
         } else {
             let b = al_at(s, i);
-            if al_truthy(if ((b >= 48) && (b <= 57)) {
+            if al_truthy(&(if ((b >= 48) && (b <= 57)) {
                     true
                 } else {
                     al_or(
@@ -474,7 +487,7 @@ pub mod acr_ws_wire {
                             )
                         )
                     )
-                }) {
+                })) {
                 header_name_loop(s, al_wrap((i + 1)), end)
             } else {
                 None
@@ -494,8 +507,8 @@ pub mod acr_ws_wire {
             let colon = bytes_find_byte(raw, pos, 58);
             if ((colon <= pos) ||
                 (colon >= eol) ||
-                (!(al_truthy(header_name_loop(raw, pos, colon)))) ||
-                (!(al_truthy(no_ctl_loop(raw, al_wrap((colon + 1)), eol))))) {
+                (!(al_truthy(&(header_name_loop(raw, pos, colon))))) ||
+                (!(al_truthy(&(no_ctl_loop(raw, al_wrap((colon + 1)), eol)))))) {
                 None
             } else {
                 let k = ascii_lower((&raw[pos..colon] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
@@ -563,9 +576,9 @@ pub mod acr_ws_wire {
     /// Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true); a masked frame is
     /// assembled in one concatenation of the header and the masked payload chunks.
     pub fn encode_ws_frame(opcode: i64, fin: bool, masked_p: bool, mask4: String, payload: String) -> String {
-        let b0 = ((if al_truthy(fin) { 128 } else { 0 }) | (opcode & 15));
+        let b0 = ((if al_truthy(&(fin)) { 128 } else { 0 }) | (opcode & 15));
         let plen = payload.len();
-        if al_truthy(masked_p) {
+        if al_truthy(&(masked_p)) {
             bytes_concat(
                 cons(
                     bytes_byte(b0),
@@ -598,70 +611,70 @@ pub mod acr_ws_wire {
             if (b0 <= 127) {
                 ws_valid_utf8_loop(s, al_wrap((i + 1)), n)
             } else if ((b0 >= 194) && (b0 <= 223)) {
-                if ((al_wrap((i + 1)) < n) && al_truthy(utf8_cont_p(al_at(s, al_wrap((i + 1)))))) {
+                if ((al_wrap((i + 1)) < n) && al_truthy(&(utf8_cont_p(al_at(s, al_wrap((i + 1))))))) {
                     ws_valid_utf8_loop(s, al_wrap((i + 2)), n)
                 } else {
                     None
                 }
             } else if (b0 == 224) {
                 if ((al_wrap((i + 2)) < n) &&
-                    al_truthy({
+                    al_truthy(&({
                         let b1 = al_at(s, al_wrap((i + 1)));
                         ((b1 >= 160) && (b1 <= 191))
-                    }) &&
-                    al_truthy(utf8_cont_p(al_at(s, al_wrap((i + 2)))))) {
+                    })) &&
+                    al_truthy(&(utf8_cont_p(al_at(s, al_wrap((i + 2))))))) {
                     ws_valid_utf8_loop(s, al_wrap((i + 3)), n)
                 } else {
                     None
                 }
             } else if (((b0 >= 225) && (b0 <= 236)) || ((b0 >= 238) && (b0 <= 239))) {
                 if ((al_wrap((i + 2)) < n) &&
-                    al_truthy(utf8_cont_p(al_at(s, al_wrap((i + 1))))) &&
-                    al_truthy(utf8_cont_p(al_at(s, al_wrap((i + 2)))))) {
+                    al_truthy(&(utf8_cont_p(al_at(s, al_wrap((i + 1)))))) &&
+                    al_truthy(&(utf8_cont_p(al_at(s, al_wrap((i + 2))))))) {
                     ws_valid_utf8_loop(s, al_wrap((i + 3)), n)
                 } else {
                     None
                 }
             } else if (b0 == 237) {
                 if ((al_wrap((i + 2)) < n) &&
-                    al_truthy({
+                    al_truthy(&({
                         let b1 = al_at(s, al_wrap((i + 1)));
                         ((b1 >= 128) && (b1 <= 159))
-                    }) &&
-                    al_truthy(utf8_cont_p(al_at(s, al_wrap((i + 2)))))) {
+                    })) &&
+                    al_truthy(&(utf8_cont_p(al_at(s, al_wrap((i + 2))))))) {
                     ws_valid_utf8_loop(s, al_wrap((i + 3)), n)
                 } else {
                     None
                 }
             } else if (b0 == 240) {
                 if ((al_wrap((i + 3)) < n) &&
-                    al_truthy({
+                    al_truthy(&({
                         let b1 = al_at(s, al_wrap((i + 1)));
                         ((b1 >= 144) && (b1 <= 191))
-                    }) &&
-                    al_truthy(utf8_cont_p(al_at(s, al_wrap((i + 2))))) &&
-                    al_truthy(utf8_cont_p(al_at(s, al_wrap((i + 3)))))) {
+                    })) &&
+                    al_truthy(&(utf8_cont_p(al_at(s, al_wrap((i + 2)))))) &&
+                    al_truthy(&(utf8_cont_p(al_at(s, al_wrap((i + 3))))))) {
                     ws_valid_utf8_loop(s, al_wrap((i + 4)), n)
                 } else {
                     None
                 }
             } else if ((b0 >= 241) && (b0 <= 243)) {
                 if ((al_wrap((i + 3)) < n) &&
-                    al_truthy(utf8_cont_p(al_at(s, al_wrap((i + 1))))) &&
-                    al_truthy(utf8_cont_p(al_at(s, al_wrap((i + 2))))) &&
-                    al_truthy(utf8_cont_p(al_at(s, al_wrap((i + 3)))))) {
+                    al_truthy(&(utf8_cont_p(al_at(s, al_wrap((i + 1)))))) &&
+                    al_truthy(&(utf8_cont_p(al_at(s, al_wrap((i + 2)))))) &&
+                    al_truthy(&(utf8_cont_p(al_at(s, al_wrap((i + 3))))))) {
                     ws_valid_utf8_loop(s, al_wrap((i + 4)), n)
                 } else {
                     None
                 }
             } else if (b0 == 244) {
                 if ((al_wrap((i + 3)) < n) &&
-                    al_truthy({
+                    al_truthy(&({
                         let b1 = al_at(s, al_wrap((i + 1)));
                         ((b1 >= 128) && (b1 <= 143))
-                    }) &&
-                    al_truthy(utf8_cont_p(al_at(s, al_wrap((i + 2))))) &&
-                    al_truthy(utf8_cont_p(al_at(s, al_wrap((i + 3)))))) {
+                    })) &&
+                    al_truthy(&(utf8_cont_p(al_at(s, al_wrap((i + 2)))))) &&
+                    al_truthy(&(utf8_cont_p(al_at(s, al_wrap((i + 3))))))) {
                     ws_valid_utf8_loop(s, al_wrap((i + 4)), n)
                 } else {
                     None
@@ -682,7 +695,7 @@ pub mod acr_ws_wire {
     fn utf8_truncate_loop(s: String, cut: i64) -> i64 {
         if (cut <= 0) {
             0
-        } else if al_truthy(utf8_cont_p(al_at(s, cut))) {
+        } else if al_truthy(&(utf8_cont_p(al_at(s, cut)))) {
             utf8_truncate_loop(s, al_wrap((cut - 1)))
         } else {
             cut

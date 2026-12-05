@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 202 fns, 0 structs | 112 effectful]
-# effects: sys-exec=60, spawn=1
+# [Alien pure view (python) | 229 fns, 0 structs | 121 effectful]
+# effects: sys-exec=64, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -499,16 +499,18 @@ def xar_okstr(ok, err):
     else:
         return "nil"
 
-# Run dependency preflight for optional `python3`/`node`/`gofmt`/`erlc`/`rustc`/`g++` tools, print availability, and cache resolved paths in `td` for parallel workers.
+# Run dependency preflight for optional `python3`/`node`/`gofmt`/`erlc`/`rustc`/`g++`/`go` tools, print availability, and cache resolved paths in `td` for parallel workers.
 # !caps: (!io !fs !exec)
 def xar_preflight_td(td):
-    print("--- dependency preflight (python3/node/gofmt/erlc/rustc/g++ are optional; checks needing them [SKIP] when missing) ---")
+    print("--- dependency preflight (python3/node/gofmt/erlc/rustc/g++/go are optional; checks needing them [SKIP] when missing) ---")
     py = xar_which("python3")
     nd = xar_which("node")
     gf = xar_which("gofmt")
     el = xar_which("erlc")
     rs = xar_which("rustc")
     gp = xar_which("g++")
+    go = xar_which("go")
+    xar_write_tool_cache(td, "go", go)
     xar_write_tool_cache(td, "python3", py)
     xar_write_tool_cache(td, "node", nd)
     xar_write_tool_cache(td, "gofmt", gf)
@@ -521,6 +523,7 @@ def xar_preflight_td(td):
     print(("  erlc: " + ("MISSING" if al_equal(el, "") else el)))
     print(("  rustc: " + ("MISSING" if al_equal(rs, "") else rs)))
     print(("  g++: " + ("MISSING" if al_equal(gp, "") else gp)))
+    print(("  go: " + ("MISSING" if al_equal(go, "") else go)))
     return print("--- end preflight ---")
 
 # Print the startup dependency preflight banner reporting whether optional host validator tools
@@ -1686,7 +1689,7 @@ def xar_st_fidelity(td):
                                                                                                                                                         ))
                                                                                                                                             )((
                                                                                                                                                     (
-                                                                                                                                                        xar_str_contains_p(rs, "bigint(\"100000000000000000000\")")
+                                                                                                                                                        xar_str_contains_p(rs, "100000000000000000000i128")
                                                                                                                                                         if al_truthy(xar_str_contains_p(py, "return 100000000000000000000"))
                                                                                                                                                         else None
                                                                                                                                                     )
@@ -7458,10 +7461,10 @@ def xar_st_t9c_go_ok(go):
         "\treturn ordI64Cmp(x, y)",
         "var _ Ord[int64] = OrdI64{}",
         "var _ Ord[string] = OrdStr{}",
-        "func maxOf[A Ord[A]](x A, y A) A {",
-        "func rank[A interface { Eq[A]; Ord[A] }](x A, y A) int64 {",
-        "func tagged[A Ord[A], B Show[B]](x A, y A, tag B) int64 {",
-        "func show(x int64) string {"
+        "// requires: A: Ord (checked by Alien; Go reaches impls through the trait forwarders)\nfunc maxOf[A any](x A, y A) A {",
+        "func rank[A any](x A, y A) int64 {",
+        "func tagged[A any, B any](x A, y A, tag B) int64 {",
+        "func show(x any) string {"
     ), _no("func init() {\n\ttrait"))
 
 # Assert the Erlang view documents the trait as callbacks, emits per-impl functions, dispatches a
@@ -7535,11 +7538,7 @@ def xar_st_t9c_edge_ok(py, rs, go_out, cpp):
     return (
         (
             (
-                xar_st_m_chk(go_out, _has(
-                    "type Empty[A any] interface {",
-                    "var _ Empty[int64] = EmptyI64{}",
-                    "func tick(x int64) int64 {"
-                ), _no("func cmp(x int64, y int64) int64 {"))
+                xar_st_m_chk(go_out, _has("type Empty[A any] interface {", "var _ Empty[int64] = EmptyI64{}", "func tick(x any) int64 {"), _no("func cmp(x int64, y int64) int64 {"))
                 if al_truthy(xar_st_m_chk(py, _has(
                     "class Empty[A](Protocol):",
                     "    pass",
@@ -8392,7 +8391,721 @@ def xar_st_t9c_mod_traits(td):
             else (al_at(r1, 1) + " " + al_at(r2, 1) + " " + al_at(r3, 1) + " " + al_at(r4, 1) + " " + al_at(r5, 1) + " rs=" + xar_okstr(ok_rs, e_rs) + " gofmt=" + xar_okstr(ok_gf, e_gf) + " go-run=" + ("t" if al_truthy(ok_go_run) else "nil") + " rs-txt=" + ("t" if al_truthy(ok_rs_txt) else "nil") + " go-txt=" + ("t" if al_truthy(ok_go_txt) else "nil"))
         ))
 
-# Dispatch one numbered self-test case (1..45) in an isolated temp directory for `--st-case` worker subprocesses.
+# Executable Wave-T11 fixture: `int`/`number`/`num` signatures, single, multiple and 3-deep
+# supertraits, defaults inherited and overridden (one written with `defun`, one returning the type
+# variable from no argument), and parameterized impls over `(list a)`, nested lists and `(pair a b)`.
+def xar_st_t11_run_src():
+    return ("(struct Point (px i64) (py i64))\n" + "(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n" + "(trait (Show a) (shw ((x a)) -> str))\n" + "(trait (Ord a) :super (Eq a)\n" + "  (lt ((x a) (y a)) -> bool)\n" + "  (def le ((x a) (y a)) -> bool (if (eqv x y) t (lt x y))))\n" + "(trait (Pretty a) :super ((Eq a) (Show a))\n" + "  (def pretty ((x a)) -> str (cat \"<\" (shw x) \">\"))\n" + "  (defun twice ((x a)) -> str (cat (shw x) (shw x))))\n" + "(trait (Top a) :super (Pretty a)\n" + "  (def top ((x a)) -> str (cat (pretty x) (twice x))))\n" + "(trait (Zero a)\n" + "  (zero () -> a)\n" + "  (def dup-zero () -> a (zero)))\n" + "(impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n" + "(impl (Eq Point) (def eqv ((x Point) (y Point)) -> bool (and (= (Point-px x) (Point-px y)) (= (Point-py x) (Point-py y)))))\n" + "(impl ((a Eq)) (Eq (list a)) (def eqv ((x (list a)) (y (list a))) -> bool (and (= (len x) (len y)) (eqv (list-head-or x 0) (list-head-or y 0)))))\n" + "(impl ((a Eq) (b Eq)) (Eq (pair a b)) (def eqv ((x (pair a b)) (y (pair a b))) -> bool t))\n" + "(impl (Show i64) (def shw ((x i64)) -> str (str x)))\n" + "(impl (Show Point) (def shw ((x Point)) -> str (cat \"P\" (str (Point-px x)))))\n" + "(impl ((a Show)) (Show (list a)) (def shw ((x (list a))) -> str (cat \"L\" (str (len x)))))\n" + "(impl (Ord i64) (def lt ((x i64) (y i64)) -> bool (< x y)))\n" + "(impl (Ord Point)\n" + "  (def lt ((x Point) (y Point)) -> bool (< (Point-px x) (Point-px y)))\n" + "  (def le ((x Point) (y Point)) -> bool (<= (Point-py x) (Point-py y))))\n" + "(impl (Pretty i64))\n" + "(impl (Pretty Point) (def pretty ((x Point)) -> str (cat \"[\" (shw x) \"]\")))\n" + "(impl (Top i64))\n" + "(trait (Tag a) (tag ((x a)) -> str))\n" + "(impl (Tag num) (def tag ((x num)) -> str \"num\"))\n" + "(impl (Tag f64) (def tag ((x f64)) -> str \"f64\"))\n" + "(impl (Tag int) (def tag ((x int)) -> str \"int\"))\n" + "(impl (Zero i64) (def zero () -> i64 0))\n" + "(def (le3 (a Ord)) ((x a) (y a) (z a)) -> bool (and (le x y) (le y z)))\n" + "(def bump ((n int)) -> int (+ n 1))\n" + "(def keep ((k number)) -> number k)\n" + "(def add-num ((a num) (b num)) -> num (+ a b))\n" + "(def sq ((n int)) -> int (* n n))\n" + "(def b2i ((b bool)) -> i64 (if b 1 0))\n" + "(def main () -> (list i64)\n" + "  (let* ((p1 (make-Point 5 1)) (p2 (make-Point 1 2)) (p3 (make-Point 1 9)) (p4 (make-Point 5 2))\n" + "         ((l12 (list i64)) (list 1 2)) ((l15 (list i64)) (list 1 5)) ((l22 (list i64)) (list 2 2))\n" + "         ((n1 (list (list i64))) (list (list 1 2) (list 3))) ((n2 (list (list i64))) (list (list 9 9) (list 4))))\n" + "    (list (b2i (le 1 2)) (b2i (le 2 1)) (b2i (le 2 2)) (b2i (le p1 p2)) (b2i (le p3 p4))\n" + "          (b2i (le3 1 2 3)) (b2i (eqv l12 l15)) (b2i (eqv l12 l22)) (bump 41) (keep 7) (b2i (eqv n1 n2)) (dup-zero) (add-num 30 12))))\n" + "(def strs () -> (list str)\n" + "  (let (((l3 (list i64)) (list 1 2 3)))\n" + "    (list (pretty 7) (pretty (make-Point 3 4)) (twice 7) (twice (make-Point 3 4)) (shw l3) (top 5) (tag 42) (tag 3.5) (str (sq 3037000500)))))\n")
+
+# Typed Wave-T11 fixture whose Rust, Go and C++20 views are complete programs: every rendered
+# signature (defaults, parameterized impls, `int`, `num`, `number`) is called, and `big` / `bad`
+# must fail loudly (int overflow, int mixed with f64) instead of answering wrongly.
+def xar_st_t11_typed_src():
+    return ("(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n" + "(trait (Show a) (shw ((x a)) -> i64))\n" + "(trait (Ord a) :super (Eq a)\n" + "  (lt ((x a) (y a)) -> bool)\n" + "  (def le ((x a) (y a)) -> bool (if (eqv x y) t (lt x y))))\n" + "(trait (Pretty a) :super ((Eq a) (Show a))\n" + "  (def pretty ((x a)) -> i64 (+ 1 (shw x)))\n" + "  (defun twice ((x a)) -> i64 (* 2 (shw x))))\n" + "(trait (Top a) :super (Pretty a)\n" + "  (def top ((x a)) -> i64 (+ (shw x) (pretty x))))\n" + "(trait (Zero a)\n" + "  (zero () -> a)\n" + "  (def unit () -> a)\n" + "  (def dup-zero () -> a (zero)))\n" + "(impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n" + "(impl (Show i64) (def shw ((x i64)) -> i64 x))\n" + "(impl (Ord i64) (def lt ((x i64) (y i64)) -> bool (< x y)))\n" + "(impl (Pretty i64) (def twice ((x i64)) -> i64 (* 3 x)))\n" + "(impl (Top i64))\n" + "(impl (Zero i64) (def zero () -> i64 0) (def unit () -> i64 1))\n" + "(impl ((a Eq)) (Eq (list a)) (def eqv ((x (list a)) (y (list a))) -> bool (= (len x) (len y))))\n" + "(impl ((a Ord)) (Ord (list a)) (def lt ((x (list a)) (y (list a))) -> bool (< (len x) (len y))))\n" + "(impl ((a Eq) (b Eq)) (Eq (pair a b)) (def eqv ((x (pair a b)) (y (pair a b))) -> bool t))\n" + "(def (ge (a Ord)) ((x a) (y a)) -> bool (le y x))\n" + "(def sq ((n int)) -> int (* n n))\n" + "(def bump ((n int)) -> int (+ n 1))\n" + "(def add-num ((a num) (b number)) -> num (+ a b))\n" + "(def keep ((k number)) -> number k)\n" + "(def b2i ((b bool)) -> i64 (if b 1 0))\n" + "(def drive ((l1 (list i64)) (l2 (list i64)) (l3 (list i64)) (l4 (list i64))) -> i64\n" + "  (+ (b2i (le 1 2)) (* 10 (b2i (le 2 1))) (* 100 (b2i (eqv l1 l2))) (* 1000 (b2i (le l3 l4)))\n" + "     (pretty 7) (twice 7) (top 7) (b2i (ge 2 1)) (dup-zero) (unit)))\n" + "(def dint () -> int (bump (sq 1000)))\n" + "(def dnum () -> num (add-num (keep 30) 12))\n" + "(def big () -> int (sq (sq (sq 3037000500))))\n" + "(def bad () -> num (add-num 1 2.5))\n")
+
+# Module-scoped Wave-T11 fixture: a top-level defaulting trait implemented inside one module, and a
+# defaulting trait declared, implemented and called inside another.
+def xar_st_t11_mod_src():
+    return ("(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n" + "(trait (Ord a) :super (Eq a)\n" + "  (lt ((x a) (y a)) -> bool)\n" + "  (def le ((x a) (y a)) -> bool (if (eqv x y) t (lt x y))))\n" + "(module m1\n" + "  (impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n" + "  (impl (Ord i64) (def lt ((x i64) (y i64)) -> bool (< x y)))\n" + "  (def run1 () -> bool (le 1 2)))\n" + "(module m2\n" + "  (trait (Area a)\n" + "    (area ((x a)) -> i64)\n" + "    (def dbl-area ((x a)) -> i64 (* 2 (area x))))\n" + "  (impl (Area i64) (def area ((x i64)) -> i64 (* x x)))\n" + "  (def run2 () -> i64 (dbl-area 3)))\n" + "(def main () -> i64 (if (m1/run1) (m2/run2) 0))\n")
+
+# Name-collision Wave-T11 fixture: user declarations already named like every synthesized name
+# (`AlienInt`, `AlienNum`, `AlInt`, `OrdDefaults`, `Ord_i64`, `ord-default-le`).
+def xar_st_t11_col_src():
+    return ("(struct AlienInt (v i64))\n" + "(struct AlienNum (v i64))\n" + "(struct AlInt (v i64))\n" + "(struct OrdDefaults (v i64))\n" + "(struct Ord_i64 (v i64))\n" + "(def ord-default-le ((x i64) (y i64)) -> bool (= x y))\n" + "(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n" + "(trait (Ord a) :super (Eq a)\n" + "  (lt ((x a) (y a)) -> bool)\n" + "  (def le ((x a) (y a)) -> bool (if (eqv x y) t (lt x y))))\n" + "(impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n" + "(impl (Ord i64) (def lt ((x i64) (y i64)) -> bool (< x y)))\n" + "(trait (Tag a) (def tag ((x a)) -> str (str \"AlienSelfTy fn foo<T>(x)\")))\n" + "(impl (Tag i64))\n" + "(impl ((a Tag)) (Tag (list a)) (def tag ((x (list a))) -> str (str \"fn bar<U>(y)\")))\n" + "(trait (Fmt a) (fmt ((x a)) -> i64))\n" + "(impl (Fmt int) (def fmt ((x int)) -> i64 1))\n" + "(impl (Fmt i64) (def fmt ((x i64)) -> i64 2))\n" + "(def bump ((n int)) -> int (+ n 1))\n" + "(def fmt1 () -> i64 (fmt (bump 0)))\n" + "(def keep ((k num)) -> num k)\n" + "(def main () -> i64 (if (le 1 2) (if (ord-default-le 5 5) 2 1) 0))\n")
+
+# Rust driver for the typed fixture: a `main` printing every result and catching the two expected
+# panics (the view defines `al_truthy` itself).
+def xar_st_t11_rs_tail():
+    return ("fn main() {\n" + "    println!(\"{}|{}|{}\", drive(vec![1, 2], vec![3, 4], vec![1, 2], vec![5, 6, 7]), dint(), dnum());\n" + "    std::panic::set_hook(Box::new(|_| {}));\n" + "    println!(\"{}|{}\", if std::panic::catch_unwind(|| big()).is_err() { \"overflow\" } else { \"wrapped\" },\n" + "             if std::panic::catch_unwind(|| bad()).is_err() { \"mixed\" } else { \"silent\" });\n" + "}\n")
+
+# C++20 driver for the typed fixture, catching the two expected exceptions.
+def xar_st_t11_cpp_tail():
+    return ("#include <iostream>\n" + "int main() {\n" + "  std::cout << drive({1, 2}, {3, 4}, {1, 2}, {5, 6, 7}) << \"|\" << dint() << \"|\" << dnum().iv << \"\\n\";\n" + "  const char* a = \"wrapped\"; const char* b = \"silent\";\n" + "  try { (void)big(); } catch (const std::overflow_error&) { a = \"overflow\"; }\n" + "  try { (void)bad(); } catch (const std::domain_error&) { b = \"mixed\"; }\n" + "  std::cout << a << \"|\" << b << \"\\n\";\n" + "  return 0;\n" + "}\n")
+
+# Compile a rendered Rust program plus `tail` into a binary with `rustc` and compare its stdout with
+# `want` (reporting `[SKIP]` when `rustc` is absent).
+# !caps: (!io !fs !exec)
+def xar_st_run_rust(td, stem, rs, tail_2, want):
+    rc = xar_which_cached("rustc", td)
+    if al_equal(rc, ""):
+        xar_skip("rustc", (stem + " rust run"), (td + "/x"))
+        return True
+    else:
+        src = xar_path_join(td, (stem + ".rs"))
+        exe = xar_path_join(td, (stem + "_bin"))
+        _w = write_file(src, (rs + "\n" + tail_2))
+        cr = sys_exec([rc, "--edition=2021", "-o", exe, src], "")
+        xar_safe_unlink(src)
+        if (not al_num_eq(head(cr), 0)):
+            print(("  " + stem + " rustc: " + xar_trim(nth(2, cr))))
+            return None
+        else:
+            rr = sys_exec([exe], "")
+            xar_safe_unlink(exe)
+            return (al_bool(al_num_eq(head(rr), 0)) and al_equal(xar_trim(head(tail(rr))), want))
+
+# Type-check a rendered Go file as a real module with `go build` and `go vet` (offline, local
+# toolchain), reporting `[SKIP]` when `go` is absent.
+# !caps: (!io !fs !exec)
+def xar_st_go_build(td, stem, go_src):
+    gob = xar_which_cached("go", td)
+    if al_equal(gob, ""):
+        xar_skip("go", (stem + " go build"), (td + "/x"))
+        return True
+    else:
+        dir = xar_path_join(td, (stem + "_go"))
+        _m = sys_mkdir(dir)
+        _a = write_file(xar_path_join(dir, "go.mod"), ("module " + stem + "\n\ngo 1.21\n"))
+        _b = write_file(xar_path_join(dir, "view.go"), go_src)
+        sh = "cd \"$2\" && export GOFLAGS=-mod=mod GOTOOLCHAIN=local GOPROXY=off && \"$1\" build ./... && \"$1\" vet ./..."
+        r = sys_exec(["/bin/sh", "-c", sh, "_", gob, dir], "")
+        sys_exec(["/bin/rm", "-rf", "--", dir], "")
+        if al_num_eq(head(r), 0):
+            return True
+        else:
+            print(("  " + stem + " go build/vet: " + xar_trim((nth(1, r) + nth(2, r)))))
+            return None
+
+# Assert the Python view: `Protocol` supertrait bases, concrete default methods, inherited-default
+# stubs, a monomorphized return-only default, PEP 695 constrained impl classes, checked `num` math.
+def xar_st_t11_py_ok(py):
+    return xar_st_m_chk(py, _has(
+        "class Ord[A](Eq[A], Protocol):",
+        "    def le(self, x: A, y: A) -> bool:\n        return ord_default_le(x, y)",
+        "class Pretty[A](Eq[A], Show[A], Protocol):",
+        "class Top[A](Pretty[A], Protocol):",
+        "    def twice(self, x: A) -> str:\n        return pretty_default_twice(x)",
+        "def ord_i64_le(x: int, y: int) -> bool:\n    return ord_default_le(x, y)",
+        "def zero_i64_dup_zero() -> int:\n    return zero()",
+        "def ord_default_le[A: Ord](x: A, y: A) -> bool:",
+        "class Eq_list_a[A: Eq]:",
+        "class Eq_pair_a_b[A: Eq, B: Eq]:",
+        "def bump(n: int) -> int:",
+        "def keep(k: int | float) -> int | float:",
+        "    return al_num_add(a, b)",
+        "raise TypeError(\"Alien num arithmetic: cannot mix int and f64\")"
+    ), _no(":super", ":alien"))
+
+# Assert the JavaScript view: JSDoc `@see` supertrait links, frozen defaults companions and stubs.
+def xar_st_t11_js_ok(js):
+    return xar_st_m_chk(js, _has(
+        " * @see Eq supertrait: every Ord impl also implements Eq<A>",
+        " * @see Show supertrait: every Pretty impl also implements Show<A>",
+        "const OrdDefaults = Object.freeze({ le: ordDefaultLe });",
+        "const PrettyDefaults = Object.freeze({ pretty: prettyDefaultPretty, twice: prettyDefaultTwice });",
+        "function ordI64Le(x, y) {\n  return ordDefaultLe(x, y);",
+        "@template A @type {Eq<readonly A[]>} */",
+        "/** @param {(bigint | number)} k @returns {(bigint | number)} */"
+    ), _no(":super", ":alien"))
+
+# Assert the TypeScript view: `extends` interfaces, impl objects that also expose their supertrait
+# methods through lazy getters (plain and in generic factories), defaults companions, exact types.
+def xar_st_t11_ts_ok(ts):
+    return xar_st_m_chk(ts, _has(
+        "export interface Ord<A = unknown> extends Eq<A> {",
+        "export interface Pretty<A = unknown> extends Eq<A>, Show<A> {",
+        "export interface Top<A = unknown> extends Pretty<A> {",
+        "export const OrdDefaults = { le: ordDefaultLe } as const;",
+        "const Ord_i64: Ord<bigint> = { get eqv() { return Eq_i64.eqv; }, lt: ordI64Lt, le: ordI64Le };",
+        "const Pretty_i64: Pretty<bigint> = { get eqv() { return Eq_i64.eqv; }, get shw() { return Show_i64.shw; }, ",
+        "const Top_i64: Top<bigint> = { get pretty() { return Pretty_i64.pretty; }, ",
+        "const Eq_list_a = <A extends Eq>(): Eq<readonly A[]> => ({ eqv: eqListAEqv });",
+        "export function bump(n: bigint): bigint {",
+        "export function keep(k: (bigint | number)): (bigint | number) {"
+    ), _no(":super", ":alien"))
+
+# Assert the Rust typed view: checked `int` / `num` preamble stating the i128 limit, transitive
+# supertrait calls through `Self::`, a concrete forwarder for a non-dispatching method, and
+# `impl<...>` blocks that never strip a method's own generics or touch string literals.
+def xar_st_t11_rs_ok(rs):
+    return xar_st_m_chk(rs, _has(
+        "// Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and",
+        "pub type AlienInt = i128;",
+        "pub enum AlienNum {\n    Int(AlienInt),\n    F64(f64),\n}",
+        "    a.into().checked_mul(b.into()).expect(\"Alien int overflow: exceeds the Rust view's i128 range\")",
+        "pub trait Ord: Eq {",
+        "pub trait Pretty: Eq + Show {",
+        "pub trait Top: Pretty {",
+        "    fn top(x: Self) -> i64 where Self: Sized + Clone {\n        (Self::shw(x.clone()) + Self::pretty(x.clone()))",
+        "impl Pretty for i64 {\n    fn twice(x: i64) -> i64 {",
+        "impl<A: Eq + Clone> Eq for Vec<A> {\n    fn eqv(x: Vec<A>, y: Vec<A>) -> bool {",
+        "impl<A: Eq + Clone, B: Eq + Clone> Eq for (A, B) {",
+        "pub fn dup_zero() -> i64 {\n    <i64 as Zero>::dup_zero()",
+        "    fn unit() -> Self;",
+        "pub fn sq(n: AlienInt) -> AlienInt {\n    al_int_mul(n, n)",
+        "pub fn add_num(a: AlienNum, b: AlienNum) -> AlienNum {\n    al_num_add(a, b)",
+        "    add_num(keep(al_num_from(30)), al_num_from(12))"
+    ), _no("AlienSelfTy", "default_", "bigint("))
+
+# Assert the Go typed view: checked 64-bit `AlInt`, embedded supertrait interfaces, the embeddable
+# defaults struct, impl structs embedding supertrait impls (with type arguments) and defaults,
+# `any` forwarders and unconstrained generics with a requires note.
+def xar_st_t11_go_ok(go):
+    return xar_st_m_chk(go, _has(
+        "type AlInt = int64",
+        "func alIntMul(a, b AlInt) AlInt {",
+        "func sq(n AlInt) AlInt {\n\treturn alIntMul(n, n)",
+        "func addNum(a any, b any) any {\n\treturn alNumAdd(a, b)",
+        "type Ord[A any] interface {\n\tEq[A]\n\tlt(x A, y A) bool\n\tle(x A, y A) bool\n}",
+        "type Top[A any] interface {\n\tPretty[A]\n",
+        "type OrdDefaults[A any] struct{}",
+        "func (OrdDefaults[A]) le(x A, y A) bool {\n\treturn ordDefaultLe(x, y)",
+        "type OrdI64 struct {\n\tEqI64\n\tOrdDefaults[int64]\n}",
+        "type TopI64 struct {\n\tPrettyI64\n\tTopDefaults[int64]\n}",
+        "type OrdListA[A any] struct {\n\tEqListA[A]\n\tOrdDefaults[[]A]\n}",
+        "func (ZeroI64) dupZero() int64 {",
+        "func ordDefaultLe[A any](x A, y A) bool {",
+        "func ge[A any](x A, y A) bool {"
+    ), _no("math/big", "*big.Int", "func (OrdI64) le("))
+
+# Assert the Erlang view: supertrait and optional-callback notes, stub forwarding, `number()` specs.
+def xar_st_t11_erl_ok(erl):
+    return xar_st_m_chk(erl, _has(
+        "% Supertraits: Eq (every Ord impl also implements each).",
+        "% Supertraits: Eq, Show (every Pretty impl also implements each).",
+        "% -optional_callbacks([le/2]).",
+        "% Defaults: an impl omitting a method falls back to ord_default_le/2.",
+        "ord_i64_le(X, Y) ->\n    ord_default_le(X, Y).",
+        "% -spec keep(number()) -> number().",
+        "al_num_add(A, B) -> erlang:error({badarith, {cannot_mix_int_and_f64, A, B}})."
+    ), _no(":super", ":alien"))
+
+# Assert the C++20 typed view: the checked `AlInt` preamble, supertrait-conjoined concepts, and
+# parameterized impl overloads declared unconstrained above the concept that must see them.
+def xar_st_t11_cpp_ok(cpp):
+    return (
+        al_bool((string_find(cpp, "[[nodiscard]] bool eqv(std::vector<A> x, std::vector<A> y);", 0) < string_find(cpp, "concept Eq = ", 0)))
+        if al_truthy(xar_st_m_chk(cpp, _has(
+            "using AlInt = int64_t;",
+            "throw std::overflow_error(\"Alien int overflow: exceeds the C++20 view's 64-bit range\");",
+            "throw std::domain_error(\"Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)\");",
+            "[[nodiscard]] AlInt sq(AlInt n) {\n  return al_int_mul(n, n);",
+            "concept Ord = Eq<A> && requires(A lt_x, A lt_y, A le_x, A le_y) {",
+            "concept Top = Pretty<A> && requires(A top_x) {",
+            "template <typename A = AlVal>\n[[nodiscard]] bool eqv(std::vector<A> x, std::vector<A> y);\n",
+            "// requires: Eq<A> (checked by Alien; these overloads are declared unconstrained above the concept so it can see them)",
+            "[[nodiscard]] bool le(int64_t x, int64_t y) {\n  return ord_default_le(x, y);",
+            "[[nodiscard]] int64_t dup_zero() {\n  return zero();",
+            "[[nodiscard]] int64_t unit();"
+        ), _no(":super")))
+        else None
+    )
+
+# Assert both compact paths keep `:super`, `defun` defaults and parameterized impl headers verbatim.
+def xar_st_t11_cmp_ok(cmp_src, cmp_ast):
+    return (
+        xar_has_all(
+            cmp_ast,
+            "(trait (ord a) :super (eq a)",
+            "(trait (pretty a) :super ((eq a) (show a))",
+            "(impl ((a eq)) (eq (list a))",
+            "(def bump ((n int)) -> int"
+        )
+        if al_truthy(xar_has_all(
+            cmp_src,
+            "(trait (Ord a) :super (Eq a)",
+            "(trait (Pretty a) :super ((Eq a) (Show a))",
+            "  (def le ((x a) (y a)) -> bool (if (eqv x y) t (lt x y))))",
+            "twice ((x a)) -> str (cat (shw x) (shw x))))",
+            "(impl ((a Eq)) (Eq (list a))",
+            "(impl ((a Eq) (b Eq)) (Eq (pair a b))",
+            "(def keep ((k number)) -> number k)"
+        ))
+        else None
+    )
+
+# Render one source to a target, returning only the output text.
+# local
+def xar_st_t11_r(src, lang: str):
+    pres = xar_parse_lisp(src)
+    if (head(pres) is None):
+        return ""
+    else:
+        return xar_st_m_rs(src, tail(pres), lang, None)
+
+# Run the executable fixture on Python, JavaScript, TypeScript, Erlang and C++20 (C++20's 64-bit
+# view must throw on the exact 2^63-scale square that the other targets print).
+# !caps: (!io !fs !exec)
+def xar_st_t11_run_check(td):
+    src = xar_st_t11_run_src()
+    want = "1,0,1,1,0,1,1,0,42,7,0,0,42|<7>,[P3],77,P3P3,L3,<5>55,int,f64,9223372037000250000"
+    py = xar_st_t11_r(src, "py")
+    js = xar_st_t11_r(src, "js")
+    ts = xar_st_t11_r(src, "ts")
+    erl = xar_st_t11_r(src, "erl")
+    cpp = xar_st_t11_r(src, "cpp")
+    ok_py = xar_st_run_py(td, "t11v2-py", py, "make_point = Point\npoint_px = lambda p: p.px\npoint_py = lambda p: p.py\nprint(','.join(map(str, main())) + '|' + ','.join(strs()))", want)
+    ok_js = xar_st_run_js(td, "t11v2-js", js, "const makePoint=(px,py)=>new Point(px,py), pointPx=p=>p.px, pointPy=p=>p.py; console.log(main().map(String).join(',') + '|' + strs().join(','));", want)
+    ok_ts = xar_st_run_ts(td, "t11v2-ts", ts, "const makePoint=(px:bigint,py:bigint):Point=>({px,py}), pointPx=(p:Point)=>p.px, pointPy=(p:Point)=>p.py; console.log(main().map(String).join(',') + '|' + strs().join(','));", want)
+    ok_erl1 = xar_st_run_erl(td, "t11v2-erl1", erl, "alien_mod:main()", "[1,0,1,1,0,1,1,0,42,7,0,0,42]")
+    ok_erl2 = xar_st_run_erl(td, "t11v2-erl2", erl, "alien_mod:strs()", "[\"<7>\",\"[P3]\",\"77\",\"P3P3\",\"L3\",\"<5>55\",\"int\",\"f64\",\"9223372037000250000\"]")
+    ok_cpp = xar_st_run_cpp_one(td, "t11v2_run", cpp, ("#include <iostream>\n" + "int main() { auto v = main_(); for (size_t i = 0; i < v.size(); ++i) std::cout << (i ? \",\" : \"\") << v[i]; std::cout << \"|\"; try { (void)strs(); std::cout << \"wrapped\"; } catch (const std::overflow_error&) { std::cout << \"overflow\"; } std::cout << \"\\n\"; return 0; }"), "1,0,1,1,0,1,1,0,42,7,0,0,42|overflow")
+    txt = (
+        (
+            (xar_st_t11_erl_ok(erl) if al_truthy(xar_st_t11_ts_ok(ts)) else None)
+            if al_truthy(xar_st_t11_js_ok(js))
+            else None
+        )
+        if al_truthy(xar_st_t11_py_ok(py))
+        else None
+    )
+    ok = (
+        (
+            (
+                (
+                    ((txt if al_truthy(ok_cpp) else None) if al_truthy(ok_erl2) else None)
+                    if al_truthy(ok_erl1)
+                    else None
+                )
+                if al_truthy(ok_ts)
+                else None
+            )
+            if al_truthy(ok_js)
+            else None
+        )
+        if al_truthy(ok_py)
+        else None
+    )
+    return [
+        ok,
+        ("run:" + xar_st_m_flags("py"(ok_py), "js"(ok_js), "ts"(ok_ts), "erl"((ok_erl2 if al_truthy(ok_erl1) else None)), "cpp"(ok_cpp), "txt"(txt)))
+    ]
+
+# Compile and run the typed fixture's Rust and C++20 views (every signature called; overflow and
+# mixed arithmetic caught) and `go build` + `go vet` its Go view.
+# !caps: (!io !fs !exec)
+def xar_st_t11_typed_check(td):
+    src = xar_st_t11_typed_src()
+    want = "1147|1000001|42\noverflow|mixed"
+    rs = xar_st_t11_r(src, "rust")
+    go = xar_st_t11_r(src, "go")
+    cpp = xar_st_t11_r(src, "cpp")
+    ok_rs = xar_st_run_rust(td, "t11v2_typed", rs, xar_st_t11_rs_tail(), want)
+    ok_go = xar_st_go_build(td, "t11v2typed", go)
+    ok_cpp = xar_st_run_cpp_one(td, "t11v2_typed_cpp", cpp, xar_st_t11_cpp_tail(), want)
+    txt = (
+        (xar_st_t11_cpp_ok(cpp) if al_truthy(xar_st_t11_go_ok(go)) else None)
+        if al_truthy(xar_st_t11_rs_ok(rs))
+        else None
+    )
+    ok = (
+        ((txt if al_truthy(ok_cpp) else None) if al_truthy(ok_go) else None)
+        if al_truthy(ok_rs)
+        else None
+    )
+    return [
+        ok,
+        (" typed:" + xar_st_m_flags("rs"(ok_rs), "go"(ok_go), "cpp"(ok_cpp), "rs-c"(xar_st_t11_rs_ok(rs)), "go-c"(xar_st_t11_go_ok(go)), "cpp-c"(xar_st_t11_cpp_ok(cpp))))
+    ]
+
+# Run the module-scoped fixture on Python, JavaScript, Erlang and C++20 (`18`), `go build` its Go
+# view, and check that the TypeScript view homes the shared default beside the module's impls.
+# !caps: (!io !fs !exec)
+def xar_st_t11_mod_check(td):
+    src = xar_st_t11_mod_src()
+    py = xar_st_t11_r(src, "py")
+    js = xar_st_t11_r(src, "js")
+    ts = xar_st_t11_r(src, "ts")
+    erl = xar_st_t11_r(src, "erl")
+    cpp = xar_st_t11_r(src, "cpp")
+    go = xar_st_t11_r(src, "go")
+    ok_py = xar_st_run_py(td, "t11v2-mod-py", py, "print(main())", "18")
+    ok_js = xar_st_run_js(td, "t11v2-mod-js", js, "console.log(String(main()));", "18")
+    ok_erl = xar_st_run_erl(td, "t11v2-mod-erl", erl, "alien_mod:main()", "18")
+    ok_cpp = xar_st_run_cpp_one(td, "t11v2_mod_cpp", cpp, "#include <iostream>\nint main() { std::cout << main_() << \"\\n\"; return 0; }", "18")
+    ok_go = xar_st_go_build(td, "t11v2mod", go)
+    ok_ts = xar_st_m_chk(ts, _has(
+        "export namespace m1 {",
+        "    return ordDefaultLe(x, y);",
+        "  function ordDefaultLe<A extends Ord>(x: A, y: A): boolean {",
+        "export namespace m2 {",
+        "  export const AreaDefaults = { dblArea: areaDefaultDblArea } as const;"
+    ), _no("m1.ordDefaultLe"))
+    ok = (
+        (
+            (
+                ((ok_ts if al_truthy(ok_go) else None) if al_truthy(ok_cpp) else None)
+                if al_truthy(ok_erl)
+                else None
+            )
+            if al_truthy(ok_js)
+            else None
+        )
+        if al_truthy(ok_py)
+        else None
+    )
+    return [
+        ok,
+        (" mod:" + xar_st_m_flags("py"(ok_py), "js"(ok_js), "erl"(ok_erl), "cpp"(ok_cpp), "go"(ok_go), "ts-c"(ok_ts)))
+    ]
+
+# Check that every synthesized name steps around the user's declarations in all 7 targets (fresh
+# `AlienInt2`, `AlInt2`, `OrdDefaults2`, `Ord_i642`, `ord-default-le2`), running or compiling each
+# view, that `--annotate` shows user source only, and that names merely mentioned in a string or
+# comment emit no alias, helper or import.
+# !caps: (!io !fs !exec)
+def xar_st_t11_col_check(td):
+    src = xar_st_t11_col_src()
+    forms = tail(xar_parse_lisp(src))
+    py = xar_st_t11_r(src, "py")
+    js = xar_st_t11_r(src, "js")
+    ts = xar_st_t11_r(src, "ts")
+    erl = xar_st_t11_r(src, "erl")
+    cpp = xar_st_t11_r(src, "cpp")
+    go = xar_st_t11_r(src, "go")
+    rs = xar_st_t11_r(src, "rust")
+    py_ann = xar_st_m_rs(src, forms, "py", True)
+    ok_py = xar_st_run_py(td, "t11v2-col-py", py, "print(str(main()) + ' ' + str(fmt1()))", "2 1")
+    ok_js = xar_st_run_js(td, "t11v2-col-js", js, "console.log(String(main()) + ' ' + String(fmt1()));", "2 1")
+    ok_ts = xar_st_run_ts(td, "t11v2-col-ts", ts, "console.log(String(main()) + ' ' + String(fmt1()));", "2 1")
+    ok_erl = xar_st_run_erl(td, "t11v2-col-erl", erl, "{alien_mod:main(), alien_mod:fmt1()}", "{2,1}")
+    ok_cpp = xar_st_run_cpp_one(td, "t11v2_col_cpp", cpp, "#include <iostream>\nint main() { std::cout << main_() << \" \" << fmt1() << \"\\n\"; return 0; }", "2 1")
+    ok_go = xar_st_go_build(td, "t11v2col", go)
+    ok_rs = (lambda ok, _e: ok)(*(xar_st_m_val(td, "t11v2_col.rs", rs, "rust")))
+    txt = (
+        (
+            (
+                (
+                    (
+                        xar_has_all(erl, "ord_default_le2(X, Y) ->", "ord_default_le(X, Y) ->")
+                        if al_truthy(xar_has_all(
+                            py,
+                            "class Ord_i642:",
+                            "def ord_default_le2[A: Ord](x: A, y: A) -> bool:",
+                            "def ord_default_le(x: int, y: int) -> bool:"
+                        ))
+                        else None
+                    )
+                    if al_truthy(xar_has_all(
+                        ts,
+                        "export const OrdDefaults2 = { le: ordDefaultLe2 } as const;",
+                        "const Ord_i642: Ord<bigint> = {"
+                    ))
+                    else None
+                )
+                if al_truthy(xar_has_all(cpp, "using AlInt2 = int64_t;", "struct AlInt {"))
+                else None
+            )
+            if al_truthy(xar_has_all(
+                go,
+                "type AlInt2 = int64",
+                "type OrdDefaults2[A any] struct{}",
+                "func bump(n AlInt2) AlInt2 {"
+            ))
+            else None
+        )
+        if al_truthy(xar_has_all(
+            rs,
+            "pub type AlienInt2 = i128;",
+            "pub enum AlienNum2 {",
+            "pub struct AlienInt {",
+            "        (\"AlienSelfTy fn foo<T>(x)\").to_string()",
+            "        (\"fn bar<U>(y)\").to_string()",
+            "impl Fmt for AlienInt2 {"
+        ))
+        else None
+    )
+    m1src = (";; *big.Int AlienInt AlienNum AlInt\n" + "(def s () -> str \"*big.Int AlienInt AlienNum AlInt al_int_add( alIntAdd( al_num_add(\")\n")
+    m1 = (
+        (
+            (
+                xar_st_m_has_none(xar_st_t11_r(m1src, "py"), "def al_num_add")
+                if al_truthy(xar_st_m_has_none(xar_st_t11_r(m1src, "go"), "type AlInt", "math/big", "func alIntAdd"))
+                else None
+            )
+            if al_truthy(xar_st_m_has_none(xar_st_t11_r(m1src, "cpp"), "using AlInt", "inline AlInt al_int_add"))
+            else None
+        )
+        if al_truthy(xar_st_m_has_none(xar_st_t11_r(m1src, "rust"), "pub type AlienInt", "pub enum AlienNum", "pub fn al_int_add"))
+        else None
+    )
+    ann = xar_st_m_chk(py_ann, _has(
+        "# Alien: (def bump ((n int)) -> int (+ n 1))",
+        "# Alien: (impl (ord i64) (def lt ((x i64) (y i64)) -> bool (< x y)))"
+    ), _no("Alien: (def- ", ":alien", "al-int"))
+    ok = (
+        (
+            (
+                (
+                    (
+                        (
+                            (((m1 if al_truthy(ann) else None) if al_truthy(txt) else None) if al_truthy(ok_rs) else None)
+                            if al_truthy(ok_go)
+                            else None
+                        )
+                        if al_truthy(ok_cpp)
+                        else None
+                    )
+                    if al_truthy(ok_erl)
+                    else None
+                )
+                if al_truthy(ok_ts)
+                else None
+            )
+            if al_truthy(ok_js)
+            else None
+        )
+        if al_truthy(ok_py)
+        else None
+    )
+    return [
+        ok,
+        (" col:" + xar_st_m_flags("py"(ok_py), "js"(ok_js), "ts"(ok_ts), "erl"(ok_erl), "cpp"(ok_cpp), "go"(ok_go), "rs"(ok_rs), "txt"(txt), "ann"(ann), "ast-only"(m1)))
+    ]
+
+# Self-test case 46 (check 50): Wave-T11 exact numerics (`int`, `num`, `number`), `:super`
+# supertraits (single, multiple, 3-deep), default trait methods inherited and overridden (`def` and
+# `defun`), and parameterized impls (list, nested list, pair) across all 8 targets. Executable
+# views run to identical values under python3, node, Node TS stripping, erl and g++ -std=c++20;
+# the typed Rust view is compiled and run with every signature called, the Go views pass `go build`
+# and `go vet`, int overflow and int/f64 mixing fail loudly, module-scoped traits and name collisions
+# are rendered correctly, and both compact paths round-trip.
+# !caps: (!io !fs !exec)
+def xar_st_t11_int_num_traits_v2(td):
+    r1 = xar_st_t11_run_check(td)
+    r2 = xar_st_t11_typed_check(td)
+    r3 = xar_st_t11_mod_check(td)
+    r4 = xar_st_t11_col_check(td)
+    src = xar_st_t11_run_src()
+    forms = tail(xar_parse_lisp(src))
+    cmp_ok = xar_st_m_render_src(src, forms, cmp_src(_cmp_src)(cmp_ast(_cmp)), xar_st_t11_cmp_ok(cmp_src, cmp_ast))
+    ok = (
+        (
+            ((cmp_ok if al_truthy(al_at(r4, 0)) else None) if al_truthy(al_at(r3, 0)) else None)
+            if al_truthy(al_at(r2, 0))
+            else None
+        )
+        if al_truthy(al_at(r1, 0))
+        else None
+    )
+    return xar_st_report("t11-int-num-traits-v2", ok, (
+        "int/num/number, :super (single, multiple, 3-deep), def+defun defaults inherited/overridden, list/nested/pair parameterized impls: py/js/ts/erl/c++20 run=1,0,1,1,0,1,1,0,42,7,0,0,42|..., rust+c++20 typed run=1147|1000001|42 with overflow|mixed caught, go build+vet, modules, name collisions, annotate and compact ok"
+        if al_truthy(ok)
+        else (al_at(r1, 1) + al_at(r2, 1) + al_at(r3, 1) + al_at(r4, 1) + " cmp=" + ("t" if al_truthy(cmp_ok) else "nil"))
+    ))
+
+# Wave-T11 review fixture [Tools-C1]: two modules each declaring a same-name defaulting trait
+# (`Ord`, whose `le` default returns a different constant) and a same-labelled impl target
+# (`Point`, whose `Shape` impls carry different method sets), the two shapes a trait table keyed by
+# bare trait name bound to the wrong module.
+def xar_st_t11_fix_scope_src():
+    return ("(module ma\n" + "  (struct Point (px i64))\n" + "  (trait (Ord a)\n" + "    (cmp ((x a) (y a)) -> i64)\n" + "    (def le ((x a) (y a)) -> i64 111))\n" + "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n" + "  (trait (Shape a)\n" + "    (area ((x a)) -> i64)\n" + "    (def dbl ((x a)) -> i64 (* 2 (area x))))\n" + "  (impl (Shape Point) (def area ((x Point)) -> i64 7))\n" + "  (def run () -> i64 (le 1 2)))\n" + "(module mb\n" + "  (struct Point (px i64))\n" + "  (trait (Ord a)\n" + "    (cmp ((x a) (y a)) -> i64)\n" + "    (def le ((x a) (y a)) -> i64 999))\n" + "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n" + "  (trait (Shape a)\n" + "    (area ((x a)) -> i64)\n" + "    (def dbl ((x a)) -> i64 (* 3 (area x)))\n" + "    (def trip ((x a)) -> i64 (* 30 (area x))))\n" + "  (impl (Shape Point) (def area ((x Point)) -> i64 5))\n" + "  (def run () -> i64 (le 1 2)))\n" + "(def main () -> i64 (ma/run))\n" + "(def main2 () -> i64 (mb/run))\n")
+
+# Assert every code target binds each module's impl to that module's own default and leaves `ma`'s
+# same-labelled `Point` impl without `mb`'s extra `trip` method.
+# local
+def xar_st_t11_fix_scope_text(py, js, ts, go, rs, erl, cpp) -> bool:
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            xar_st_m_chk(cpp, _has(
+                                "namespace ma {",
+                                "namespace mb {",
+                                "[[nodiscard]] int64_t ord_default_le([[maybe_unused]] A x, [[maybe_unused]] A y) {\n  return int64_t{111};",
+                                "[[nodiscard]] int64_t ord_default_le([[maybe_unused]] A x, [[maybe_unused]] A y) {\n  return int64_t{999};",
+                                "[[nodiscard]] int64_t shape_default_trip(A x);"
+                            ), _no("}  // namespace ma\n\nnamespace mb {\n\n[[nodiscard]] int64_t trip(Point x);\n[[nodiscard]] int64_t quad("))
+                            if al_truthy(xar_st_m_chk(erl, _has(
+                                "ma__ord_default_le(X, Y) ->\n    111.",
+                                "mb__ord_default_le(X, Y) ->\n    999.",
+                                "ma__ord_i64_le(X, Y) ->\n    ma__ord_default_le(X, Y).",
+                                "mb__ord_i64_le(X, Y) ->\n    mb__ord_default_le(X, Y)."
+                            ), _no("ma__shape_default_trip", "ma__shape_point_trip")))
+                            else None
+                        )
+                        if al_truthy(xar_st_m_chk(rs, _has(
+                            "pub mod ma {",
+                            "pub mod mb {",
+                            "        fn le(x: Self, y: Self) -> i64 where Self: Sized + Clone {\n            111",
+                            "        fn le(x: Self, y: Self) -> i64 where Self: Sized + Clone {\n            999",
+                            "            (2 * Self::area(x.clone()))",
+                            "            (3 * Self::area(x.clone()))"
+                        ), _no("ma::ord_default_le")))
+                        else None
+                    )
+                    if al_truthy(xar_st_m_chk(go, _has(
+                        "func ma__ordDefaultLe[A any](x A, y A) int64 {\n\treturn 111",
+                        "func mb__ordDefaultLe[A any](x A, y A) int64 {\n\treturn 999",
+                        "func (Ma__OrdDefaults[A]) le(x A, y A) int64 {\n\treturn ma__ordDefaultLe(x, y)",
+                        "func (Mb__OrdDefaults[A]) le(x A, y A) int64 {\n\treturn mb__ordDefaultLe(x, y)",
+                        "\tMa__ShapeDefaults[Ma__Point]",
+                        "\tMb__ShapeDefaults[Mb__Point]"
+                    ), _no("func (Ma__ShapeDefaults[A]) trip(", "ma__shapeDefaultTrip")))
+                    else None
+                )
+                if al_truthy(xar_st_m_chk(ts, _has(
+                    "export namespace ma {",
+                    "export namespace mb {",
+                    "  function ordDefaultLe<A extends Ord>(x: A, y: A): bigint {\n    return 111n;",
+                    "  function ordDefaultLe<A extends Ord>(x: A, y: A): bigint {\n    return 999n;",
+                    "  export const ShapeDefaults = { dbl: shapeDefaultDbl } as const;",
+                    "  export const ShapeDefaults = { dbl: shapeDefaultDbl, trip: shapeDefaultTrip } as const;"
+                ), _no("ma.ordDefaultLe", "mb.ordDefaultLe")))
+                else None
+            )
+            if al_truthy(xar_st_m_chk(js, _has(
+                "function ma__ordDefaultLe(x, y) {\n  return 111n;",
+                "function mb__ordDefaultLe(x, y) {\n  return 999n;",
+                "const Ma__ShapeDefaults = Object.freeze({ dbl: ma__shapeDefaultDbl });",
+                "const Mb__ShapeDefaults = Object.freeze({ dbl: mb__shapeDefaultDbl, trip: mb__shapeDefaultTrip });"
+            ), _no("ma__shapeDefaultTrip", "ma__shapePointTrip")))
+            else None
+        )
+        if al_truthy(xar_st_m_chk(py, _has(
+            "def ma__ord_default_le[A: Ma__Ord](x: A, y: A) -> int:\n    return 111",
+            "def mb__ord_default_le[A: Mb__Ord](x: A, y: A) -> int:\n    return 999",
+            "def ma__ord_i64_le(x: int, y: int) -> int:\n    return ma__ord_default_le(x, y)",
+            "def mb__ord_i64_le(x: int, y: int) -> int:\n    return mb__ord_default_le(x, y)"
+        ), _no("ma__shape_default_trip", "ma__shape_point_trip", "ma__ord_default_le2")))
+        else None
+    )
+
+# Self-test case 47 (check 50): Wave-T11 adversarial review finding Tools-C1. Two modules declaring
+# same-name traits and same-labelled impl targets must bind each module to its own default and its
+# own method set across all 7 code targets; Python, JavaScript, Erlang and C++20 run `111,999` and
+# the Go and Rust views build.
+# !caps: (!io !fs !exec)
+def xar_st_t11_fix_mod_trait_scope(td):
+    src = xar_st_t11_fix_scope_src()
+    py = xar_st_t11_r(src, "py")
+    js = xar_st_t11_r(src, "js")
+    ts = xar_st_t11_r(src, "ts")
+    go = xar_st_t11_r(src, "go")
+    rs = xar_st_t11_r(src, "rust")
+    erl = xar_st_t11_r(src, "erl")
+    cpp = xar_st_t11_r(src, "cpp")
+    ok_py = xar_st_run_py(td, "t11fix-scope-py", py, "print(str(main()) + ',' + str(main2()))", "111,999")
+    ok_js = xar_st_run_js(td, "t11fix-scope-js", js, "console.log(String(main()) + ',' + String(main2()));", "111,999")
+    ok_erl = xar_st_run_erl(td, "t11fix-scope-erl", erl, "{alien_mod:main(), alien_mod:main2()}", "{111,999}")
+    ok_cpp = xar_st_run_cpp_one(td, "t11fix_scope_cpp", cpp, "#include <iostream>\nint main() { std::cout << main_() << \",\" << main2() << \"\\n\"; return 0; }", "111,999")
+    ok_go = xar_st_go_build(td, "t11fixscope", go)
+    ok_rs = (lambda ok, _e: ok)(*(xar_st_m_val(td, "t11fix_scope.rs", rs, "rust")))
+    txt = xar_st_t11_fix_scope_text(py, js, ts, go, rs, erl, cpp)
+    ok = (
+        (
+            (
+                (
+                    ((txt if al_truthy(ok_rs) else None) if al_truthy(ok_go) else None)
+                    if al_truthy(ok_cpp)
+                    else None
+                )
+                if al_truthy(ok_erl)
+                else None
+            )
+            if al_truthy(ok_js)
+            else None
+        )
+        if al_truthy(ok_py)
+        else None
+    )
+    return xar_st_report("t11-fix-mod-trait-scope", ok, (
+        "same-name module traits and same-labelled impl targets bind per module across py/js/ts/go/rust/erl/c++20: py/js/erl/c++20 run=111,999, go build+vet, rustc ok"
+        if al_truthy(ok)
+        else ("scope:" + xar_st_m_flags("py"(ok_py), "js"(ok_js), "erl"(ok_erl), "cpp"(ok_cpp), "go"(ok_go), "rs"(ok_rs), "txt"(txt)))
+    ))
+
+# Wave-T11 review fixture [Tools-H6]: a trait default method whose body is an `(or ...)` over
+# non-boolean-headed calls, plus a parameterized impl body doing the same, the shapes whose Go view
+# returned the `any`-typed `alOr` thunk from a `bool` function and whose Rust view called `al_or`
+# with no helper defined.
+def xar_st_t11_fix_or_src():
+    return ("(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n" + "(trait (Ord a) :super (Eq a)\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (def le ((x a) (y a)) -> bool (or (eqv x y) (< (cmp x y) 0))))\n" + "(impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n" + "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n" + "(def same ((p i64) (q i64)) -> bool (= p q))\n" + "(impl ((a Eq)) (Eq (list a)) (def eqv ((x (list a)) (y (list a))) -> bool (or (same 7 7) (same 1 2))))\n" + "(def b2i ((b bool)) -> i64 (if b 1 0))\n" + "(def drive () -> i64 (+ (b2i (le 1 2)) (* 10 (b2i (le 2 2))) (* 100 (b2i (le 3 2)))))\n")
+
+# Self-test case 48 (check 51): Wave-T11 adversarial review finding Tools-H6. A trait default and a
+# parameterized impl whose bodies are `(or ...)` over non-boolean-headed calls must compile on every
+# target: Go returns a native `bool` (never the `any`-typed `alOr` thunk) and the Rust preamble
+# defines the `al_or` its default-method and parameterized-impl bodies call.
+# !caps: (!io !fs !exec)
+def xar_st_t11_fix_or_defaults(td):
+    src = xar_st_t11_fix_or_src()
+    py = xar_st_t11_r(src, "py")
+    js = xar_st_t11_r(src, "js")
+    ts = xar_st_t11_r(src, "ts")
+    go = xar_st_t11_r(src, "go")
+    rs = xar_st_t11_r(src, "rust")
+    erl = xar_st_t11_r(src, "erl")
+    cpp = xar_st_t11_r(src, "cpp")
+    ok_py = xar_st_run_py(td, "t11fix-or-py", py, "print(drive())", "11")
+    ok_js = xar_st_run_js(td, "t11fix-or-js", js, "console.log(String(drive()));", "11")
+    ok_ts = xar_st_run_ts(td, "t11fix-or-ts", ts, "console.log(String(drive()));", "11")
+    ok_erl = xar_st_run_erl(td, "t11fix-or-erl", erl, "alien_mod:drive()", "11")
+    ok_cpp = xar_st_run_cpp_one(td, "t11fix_or_cpp", cpp, "#include <iostream>\nint main() { std::cout << drive() << \"\\n\"; return 0; }", "11")
+    ok_go = xar_st_go_build(td, "t11fixor", go)
+    ok_rs = xar_st_run_rust(td, "t11fix_or", rs, "fn main() { println!(\"{}\", drive()); }\n", "11")
+    txt = (
+        (
+            (
+                (
+                    (
+                        (
+                            xar_st_m_chk(cpp, _has("[[nodiscard]] bool ord_default_le(A x, A y) {\n  return (al_truthy(eqv(x, y)) || (cmp(x, y) < int64_t{0}));"), _no(":alien"))
+                            if al_truthy(xar_st_m_chk(erl, _has("ord_default_le(X, Y) ->\n    case eqv(X, Y) of"), _no(":alien")))
+                            else None
+                        )
+                        if al_truthy(xar_st_m_chk(ts, _has(
+                            "const al_or = (a: any, b: any) => (al_truthy(a) ? a : b());",
+                            "  return al_or(same(7n, 7n), () => same(1n, 2n));"
+                        ), _no(":alien")))
+                        else None
+                    )
+                    if al_truthy(xar_st_m_chk(js, _has(
+                        "const al_or = (a, b) => (al_truthy(a) ? a : b());",
+                        "  return al_or(same(7n, 7n), () => same(1n, 2n));"
+                    ), _no(":alien")))
+                    else None
+                )
+                if al_truthy(xar_st_m_chk(py, _has(
+                    "def al_or(a, b): return a if al_truthy(a) else b()",
+                    "    return al_or(eqv(x, y), lambda: al_bool((cmp(x, y) < 0)))",
+                    "    return al_or(same(7, 7), lambda: same(1, 2))"
+                ), _no(":alien")))
+                else None
+            )
+            if al_truthy(xar_st_m_chk(rs, _has(
+                "fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } }",
+                "pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; }",
+                "        al_or(Self::eqv(x.clone(), y.clone()), || (Self::cmp(x.clone(), y.clone()) < 0))",
+                "        al_or(same(7, 7), || same(1, 2))"
+            ), _no("pub fn al_or")))
+            else None
+        )
+        if al_truthy(xar_st_m_chk(go, _has(
+            "func ordDefaultLe[A any](x A, y A) bool {\n\treturn (alTruthy(eqv(x, y)) || (cmp(x, y) < 0))",
+            "func eqListAEqv[A any](x []A, y []A) bool {\n\treturn (alTruthy(same(7, 7)) || alTruthy(same(1, 2)))"
+        ), _no("alOr(", "alAnd(")))
+        else None
+    )
+    ok = (
+        (
+            (
+                (
+                    (
+                        ((txt if al_truthy(ok_rs) else None) if al_truthy(ok_go) else None)
+                        if al_truthy(ok_cpp)
+                        else None
+                    )
+                    if al_truthy(ok_erl)
+                    else None
+                )
+                if al_truthy(ok_ts)
+                else None
+            )
+            if al_truthy(ok_js)
+            else None
+        )
+        if al_truthy(ok_py)
+        else None
+    )
+    return xar_st_report("t11-fix-or-defaults", ok, (
+        "trait default and parameterized impl bodies using (or ...) compile and run on all 7 targets: py/js/ts/erl/c++20/rust run=11, go build+vet with native bool ||, rust preamble defines al_or"
+        if al_truthy(ok)
+        else ("or:" + xar_st_m_flags("py"(ok_py), "js"(ok_js), "ts"(ok_ts), "erl"(ok_erl), "cpp"(ok_cpp), "go"(ok_go), "rs"(ok_rs), "txt"(txt)))
+    ))
+
+# Dispatch one numbered self-test case (1..48) in an isolated temp directory for `--st-case` worker subprocesses.
 # !caps: (!io !fs !exec !try)
 def xar_st_run_one(idx, td):
     __xar_case_k = idx
@@ -8486,6 +9199,12 @@ def xar_st_run_one(idx, td):
         return xar_st_w10_render_gaps(td)
     elif al_equal(__xar_case_k, 45):
         return xar_st_t10_multi_impl_traits(td)
+    elif al_equal(__xar_case_k, 46):
+        return xar_st_t11_int_num_traits_v2(td)
+    elif al_equal(__xar_case_k, 47):
+        return xar_st_t11_fix_mod_trait_scope(td)
+    elif al_equal(__xar_case_k, 48):
+        return xar_st_t11_fix_or_defaults(td)
     else:
         return None
 
@@ -8590,7 +9309,7 @@ def xar_st_collect(i, n, td, rmap, all_ok, nskip):
                 print(("[FAIL] self-test case " + str(i) + " exited rc=" + str(rc)))
             return xar_st_collect(al_wrap((i + 1)), n, td, rmap, (al_bool(al_num_eq(rc, 0)) if al_truthy(all_ok) else None), al_wrap((nskip + skp)))
 
-# Orchestrate all 45 built-in `--self-test` checks, report optional-tool skip counts and elapsed
+# Orchestrate all 48 built-in `--self-test` cases (51 reported checks), report optional-tool skip counts and elapsed
 # time, clean up the temp dir, and return exit code 0 or 1.
 # !caps: (!io !fs !exec !actors !try)
 def xar_run_self_test():
@@ -8606,6 +9325,7 @@ def xar_run_self_test():
         self_exe = (argv0 if (stringp(argv0) and (string_find(argv0, "/", 0) >= 0)) else "/proc/self/exe")
         order = [
             15,
+            46,
             45,
             41,
             40,
@@ -8617,6 +9337,8 @@ def xar_run_self_test():
             37,
             35,
             36,
+            48,
+            47,
             32,
             33,
             34,
@@ -8654,7 +9376,7 @@ def xar_run_self_test():
         pids = xar_st_spawn_workers(self(), self_exe, td, 6, None)
         rem, pend, active = xar_st_dispatch_init(pids, order, 0, {})
         rmap = xar_st_pool_loop(rem, pend, 6, {}, active)
-        all_ok, nskip = xar_st_collect(1, 45, td, rmap, True, 0)
+        all_ok, nskip = xar_st_collect(1, 48, td, rmap, True, 0)
         ms = xar_format_ms((sys_time_ns() - t0))
         print(("SUMMARY: " + ("all checks PASS" if al_truthy(all_ok) else "FAIL present") + "; SKIP=" + str(nskip) + " optional-tool checks skipped (not counted as PASS)"))
         xar_rm_temp_dir(td)
