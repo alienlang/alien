@@ -2520,7 +2520,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "lib/exp/graph.aln",
         "lib/exp/diff.aln",
         "lib/exp/datetime.aln",
-        "lib/exp/markdown.aln"
+        "lib/exp/markdown.aln",
+        "lib/exp/semver.aln"
     ],
     ExFs = xrt_list_matching_files(RepoRoot, "examples", "", ".aln", nil),
     BenchFs = [
@@ -2598,7 +2599,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_datetime_test.aln",
         "tests/exp_datetime_cron_time.aln",
         "tests/exp_markdown_test.aln",
-        "tests/exp_markdown_redos_test.aln"
+        "tests/exp_markdown_redos_test.aln",
+        "tests/exp_semver_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (LibFs ++ (ExpFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))).
 
@@ -2941,6 +2943,14 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
             "exp-markdown-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["markdown"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-semver-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["semver"]),
             EnvS,
             Wd,
             nil
