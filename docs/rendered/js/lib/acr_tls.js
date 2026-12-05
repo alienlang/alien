@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 413 fns, 11 structs | 61 effectful]
+// [Alien pure view (js) | 415 fns, 12 structs | 61 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -5891,19 +5891,39 @@ function acr_tls__x509IssuerValid(cert, now) {
   );
 }
 
-/** Return t if issuer is a valid CA within pathLenConstraint that verifies cert's signature. */
+/**
+ * Outcome of one path search: ok when a trusted path was found, budget the signature-verification
+ * allowance left, so an exhaustive search can never cost more checks than it started with.
+ */
+class AcrTls__X509PathRes {
+  constructor(ok, budget) {
+    this.ok = ok;
+    this.budget = budget;
+    Object.freeze(this);
+  }
+}
+
+/**
+ * Signature verifications one chain validation may spend in total (matching Go's crypto/x509 budget).
+ * Colliding CA candidates would otherwise make path building factorial in the chain length.
+ */
+// local
+/** @returns {bigint} */
+function acr_tls__x509MaxSigChecks() {
+  return 100n;
+}
+
+/** Signature-free issuer preconditions: name chaining, validity, CA role and pathLenConstraint. */
 // local
 /** @param {AcrTls__X509Certificate} cert @param {AcrTls__X509Certificate} issuer @param {bigint} now @param {bigint} caBelow @returns {boolean} */
-function acr_tls__x509IssuerSignsCert(cert, issuer, now, caBelow) {
+function acr_tls__x509IssuerEligible(cert, issuer, now, caBelow) {
   return (
     al_equal(acr_tls__x509certificateIssuer(cert), acr_tls__x509certificateSubject(issuer))
       ? (
         al_truthy(acr_tls__x509IssuerValid(issuer, now))
           ? (
-            ((acr_tls__x509certificatePathLen(issuer) < 0n) ||
-              (caBelow <= acr_tls__x509certificatePathLen(issuer)))
-              ? acr_tls__x509VerifySignature(cert, issuer)
-              : null
+            al_bool((acr_tls__x509certificatePathLen(issuer) < 0n)) ||
+            al_bool((caBelow <= acr_tls__x509certificatePathLen(issuer)))
           )
           : null
       )
@@ -5911,16 +5931,23 @@ function acr_tls__x509IssuerSignsCert(cert, issuer, now, caBelow) {
   );
 }
 
-/** Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed. */
+/**
+ * Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed,
+ * charging each signature check against budget.
+ */
 // local
-/** @param {AcrTls__X509Certificate} cert @param {readonly AcrTls__X509Certificate[]} roots @param {bigint} now @param {bigint} caBelow @returns {boolean} */
-function acr_tls__x509TryRoots(cert, roots, now, caBelow) {
+/** @param {AcrTls__X509Certificate} cert @param {readonly AcrTls__X509Certificate[]} roots @param {bigint} now @param {bigint} caBelow @param {bigint} budget @returns {AcrTls__X509PathRes} */
+function acr_tls__x509TryRoots(cert, roots, now, caBelow, budget) {
   if ((roots === null)) {
-    return null;
-  } else if (al_truthy(acr_tls__x509IssuerSignsCert(cert, head(roots), now, caBelow))) {
-    return true;
+    return acr_tls__makeX509pathres(null, budget);
+  } else if ((budget <= 0n)) {
+    return acr_tls__makeX509pathres(null, 0n);
+  } else if ((!(al_truthy(acr_tls__x509IssuerEligible(cert, head(roots), now, caBelow))))) {
+    return acr_tls__x509TryRoots(cert, tail(roots), now, caBelow, budget);
+  } else if (al_truthy(acr_tls__x509VerifySignature(cert, head(roots)))) {
+    return acr_tls__makeX509pathres(true, al_wrap((budget - 1n)));
   } else {
-    return acr_tls__x509TryRoots(cert, tail(roots), now, caBelow);
+    return acr_tls__x509TryRoots(cert, tail(roots), now, caBelow, al_wrap((budget - 1n)));
   }
 }
 
@@ -5951,34 +5978,52 @@ function acr_tls__x509Without(certs, used, acc) {
 /**
  * Try every matching intermediate candidate in cands and continue path building toward roots; each
  * intermediate's EKU, when present, must permit the leaf's purpose. A used intermediate is removed
- * from the remaining pool, so cross-signing peer-supplied CAs cannot loop and the search is bounded by
- * the pool size (which mTLS servers cap via tls-max-client-chain).
+ * from the remaining pool, so cross-signing peer-supplied CAs cannot loop, and every signature check
+ * is charged against budget: a pool of interchangeable CAs costs at most budget checks in total
+ * rather than exploring its orderings. Candidates are never skipped on identity, so a cross-signed
+ * or renewed intermediate sharing a subject and key with a rejected one is still tried.
  */
 // local
-/** @param {AcrTls__X509Certificate} cert @param {readonly AcrTls__X509Certificate[]} cands @param {readonly AcrTls__X509Certificate[]} allInter @param {readonly AcrTls__X509Certificate[]} roots @param {bigint} now @param {bigint} caBelow @param {bigint} depth @param {boolean} clientAuth @returns {boolean} */
-function acr_tls__x509TryIntermediates(cert, cands, allInter, roots, now, caBelow, depth, clientAuth) {
+/** @param {AcrTls__X509Certificate} cert @param {readonly AcrTls__X509Certificate[]} cands @param {readonly AcrTls__X509Certificate[]} allInter @param {readonly AcrTls__X509Certificate[]} roots @param {bigint} now @param {bigint} caBelow @param {bigint} depth @param {boolean} clientAuth @param {bigint} budget @returns {AcrTls__X509PathRes} */
+function acr_tls__x509TryIntermediates(cert, cands, allInter, roots, now, caBelow, depth, clientAuth, budget) {
   if ((cands === null)) {
-    return null;
-  } else if ((al_truthy(acr_tls__x509EkuPermits(head(cands), clientAuth)) &&
-    al_truthy(acr_tls__x509IssuerSignsCert(cert, head(cands), now, caBelow)) &&
-    al_truthy(acr_tls__x509ValidatePathLoop(head(cands), acr_tls__x509Without(allInter, head(cands), null), roots, now, al_wrap((caBelow + 1n)), al_wrap((depth + 1n)), clientAuth)))) {
-    return true;
+    return acr_tls__makeX509pathres(null, budget);
+  } else if ((budget <= 0n)) {
+    return acr_tls__makeX509pathres(null, 0n);
   } else {
-    return acr_tls__x509TryIntermediates(cert, tail(cands), allInter, roots, now, caBelow, depth, clientAuth);
+    const cand = head(cands);
+    if (((!(al_truthy(acr_tls__x509EkuPermits(cand, clientAuth)))) ||
+      (!(al_truthy(acr_tls__x509IssuerEligible(cert, cand, now, caBelow)))))) {
+      return acr_tls__x509TryIntermediates(cert, tail(cands), allInter, roots, now, caBelow, depth, clientAuth, budget);
+    } else if ((!(al_truthy(acr_tls__x509VerifySignature(cert, cand))))) {
+      return acr_tls__x509TryIntermediates(cert, tail(cands), allInter, roots, now, caBelow, depth, clientAuth, al_wrap((budget - 1n)));
+    } else {
+      const deeper = acr_tls__x509ValidatePathLoop(cand, acr_tls__x509Without(allInter, cand, null), roots, now, al_wrap((caBelow + 1n)), al_wrap((depth + 1n)), clientAuth, al_wrap((budget - 1n)));
+      if (al_truthy(acr_tls__x509pathresOk(deeper))) {
+        return deeper;
+      } else {
+        return acr_tls__x509TryIntermediates(cert, tail(cands), allInter, roots, now, caBelow, depth, clientAuth, acr_tls__x509pathresBudget(deeper));
+      }
+    }
   }
 }
 
-/** Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen constraints. */
+/**
+ * Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen
+ * constraints, bounded by the depth limit and the shared signature-verification budget.
+ */
 // local
-/** @param {AcrTls__X509Certificate} cert @param {readonly AcrTls__X509Certificate[]} intermediates @param {readonly AcrTls__X509Certificate[]} roots @param {bigint} now @param {bigint} caBelow @param {bigint} depth @param {boolean} clientAuth @returns {boolean} */
-function acr_tls__x509ValidatePathLoop(cert, intermediates, roots, now, caBelow, depth, clientAuth) {
-  if ((depth > 16n)) {
-    return null;
+/** @param {AcrTls__X509Certificate} cert @param {readonly AcrTls__X509Certificate[]} intermediates @param {readonly AcrTls__X509Certificate[]} roots @param {bigint} now @param {bigint} caBelow @param {bigint} depth @param {boolean} clientAuth @param {bigint} budget @returns {AcrTls__X509PathRes} */
+function acr_tls__x509ValidatePathLoop(cert, intermediates, roots, now, caBelow, depth, clientAuth, budget) {
+  if (((depth > 16n) || (budget <= 0n))) {
+    return acr_tls__makeX509pathres(null, ((budget <= 0n) ? 0n : budget));
   } else {
-    return al_or(
-      acr_tls__x509TryRoots(cert, roots, now, caBelow),
-      () => acr_tls__x509TryIntermediates(cert, intermediates, intermediates, roots, now, caBelow, depth, clientAuth)
-    );
+    const r = acr_tls__x509TryRoots(cert, roots, now, caBelow, budget);
+    if (al_truthy(acr_tls__x509pathresOk(r))) {
+      return r;
+    } else {
+      return acr_tls__x509TryIntermediates(cert, intermediates, intermediates, roots, now, caBelow, depth, clientAuth, acr_tls__x509pathresBudget(r));
+    }
   }
 }
 
@@ -5997,7 +6042,10 @@ function acr_tls__x509LeafUsageOk(cert, clientAuth) {
   );
 }
 
-/** Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor. */
+/**
+ * Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor,
+ * spending at most x509-max-sig-checks signature verifications on the whole search.
+ */
 // local
 /** @param {readonly AcrTls__X509Certificate[]} chain @param {readonly AcrTls__X509Certificate[]} roots @param {string} hostname @param {bigint} now @returns {boolean} */
 function acr_tls__x509ValidateChain(chain, roots, hostname, now) {
@@ -6007,26 +6055,30 @@ function acr_tls__x509ValidateChain(chain, roots, hostname, now) {
         (!(roots === null))
           ? (
             (now >= 0n)
-              ? (() => {
-                const leaf = head(chain);
-                return (
-                  (now >= acr_tls__x509certificateNotBefore(leaf))
-                    ? (
-                      (now <= acr_tls__x509certificateNotAfter(leaf))
+              ? (
+                (al_len(chain) <= acr_tls__tlsMaxPeerChain())
+                  ? (() => {
+                    const leaf = head(chain);
+                    return (
+                      (now >= acr_tls__x509certificateNotBefore(leaf))
                         ? (
-                          al_truthy(acr_tls__x509LeafUsageOk(leaf, null))
+                          (now <= acr_tls__x509certificateNotAfter(leaf))
                             ? (
-                              al_truthy(acr_tls__x509EndpointMatch(hostname, acr_tls__x509certificateSanDnsNames(leaf), acr_tls__x509certificateSanIpNames(leaf), acr_tls__x509certificateCommonName(leaf), acr_tls__x509certificateSanPresent(leaf)))
-                                ? acr_tls__x509ValidatePathLoop(leaf, tail(chain), roots, now, 0n, 0n, null)
+                              al_truthy(acr_tls__x509LeafUsageOk(leaf, null))
+                                ? (
+                                  al_truthy(acr_tls__x509EndpointMatch(hostname, acr_tls__x509certificateSanDnsNames(leaf), acr_tls__x509certificateSanIpNames(leaf), acr_tls__x509certificateCommonName(leaf), acr_tls__x509certificateSanPresent(leaf)))
+                                    ? acr_tls__x509pathresOk(acr_tls__x509ValidatePathLoop(leaf, tail(chain), roots, now, 0n, 0n, null, acr_tls__x509MaxSigChecks()))
+                                    : null
+                                )
                                 : null
                             )
                             : null
                         )
                         : null
-                    )
-                    : null
-                );
-              })()
+                    );
+                  })()
+                  : null
+              )
               : null
           )
           : null
@@ -6048,22 +6100,26 @@ function acr_tls__x509ValidateClientChain(chain, roots, now) {
         (!(roots === null))
           ? (
             (now >= 0n)
-              ? (() => {
-                const leaf = head(chain);
-                return (
-                  (now >= acr_tls__x509certificateNotBefore(leaf))
-                    ? (
-                      (now <= acr_tls__x509certificateNotAfter(leaf))
+              ? (
+                (al_len(chain) <= acr_tls__tlsMaxPeerChain())
+                  ? (() => {
+                    const leaf = head(chain);
+                    return (
+                      (now >= acr_tls__x509certificateNotBefore(leaf))
                         ? (
-                          al_truthy(acr_tls__x509LeafUsageOk(leaf, true))
-                            ? acr_tls__x509ValidatePathLoop(leaf, tail(chain), roots, now, 0n, 0n, true)
+                          (now <= acr_tls__x509certificateNotAfter(leaf))
+                            ? (
+                              al_truthy(acr_tls__x509LeafUsageOk(leaf, true))
+                                ? acr_tls__x509pathresOk(acr_tls__x509ValidatePathLoop(leaf, tail(chain), roots, now, 0n, 0n, true, acr_tls__x509MaxSigChecks()))
+                                : null
+                            )
                             : null
                         )
                         : null
-                    )
-                    : null
-                );
-              })()
+                    );
+                  })()
+                  : null
+              )
               : null
           )
           : null
@@ -6271,7 +6327,8 @@ function acr_tls__tlsClientFlight(fd, hk, tr, cfg, deadline, expected, seq, buf,
     } else if ((al_at(msg, 0n) === 11n)) {
       const requireCa = acr_tls__tlsclientcfgRequireCa(cfg);
       const pin = acr_tls__tlsclientcfgPin(cfg);
-      const ders = acr_tls__tlsExtractCertChain(msg);
+      const ders0 = acr_tls__tlsExtractCertChain(msg);
+      const ders = (((ders0 === null) || (al_len(ders0) > acr_tls__tlsMaxPeerChain())) ? null : ders0);
       const edKey = ((ders === null) ? null : acr_tls__tlsExtractCertEd25519Pub(head(ders)));
       const fastKey = ((edKey === null) ? null : acr_tls__makeX509publickey(sym("ed25519"), edKey, 0n));
       const chain = (
@@ -6756,6 +6813,16 @@ function acr_tls__tlsServerReadFin(fd, cfg, hk, tr, deadline, cipher, alpn) {
 /** @returns {bigint} */
 function acr_tls__tlsMaxClientChain() {
   return 5n;
+}
+
+/**
+ * Most certificates any peer chain (server or client) may carry before it is rejected unparsed, so a
+ * chain of colliding CA candidates cannot drive path building at all.
+ */
+// local
+/** @returns {bigint} */
+function acr_tls__tlsMaxPeerChain() {
+  return 16n;
 }
 
 /**
