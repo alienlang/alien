@@ -1185,9 +1185,9 @@
       (values "_" env)
       (xar-env-alloc raw-sym env lang dedup-always))))
 
-;; Resolve a symbol reference through lexical renames first, then inline-module flattening (Py/JS) or
-;; colliding TS namespace alias expansion, then base sanitization.
-(def xar-env-lookup-in (raw env stbl lang)
+;; Resolve a symbol reference through lexical renames and module scoping, optionally qualifying a
+;; bare Rust trait method with an unambiguous bound in scope.
+(def xar-env-lookup-in-opt (raw env stbl lang (qual-bound bool))
   (let ((hit (get (xar-env-rmap env) raw)))
     (cond
       ((and hit (not (and (equal lang "rust") (equal hit "_")))) hit)
@@ -1207,12 +1207,17 @@
            (xar-sanitize-ident raw lang (xar-env-kw env)))))
       ((equal lang "rust")
        (let ((id (xar-sanitize-ident raw lang (xar-env-kw env)))
-             (tv (xar-cur-bound-tv (string-downcase raw) stbl)))
+             (tv (if qual-bound (xar-cur-bound-tv (string-downcase raw) stbl) nil)))
          (cond
            ((not (null tv)) (cat tv "::" id))
            ((equal id "_") "_wild")
            (t id))))
       (t (xar-sanitize-ident raw lang (xar-env-kw env))))))
+
+;; Resolve a symbol reference through lexical renames first, then inline-module flattening (Py/JS) or
+;; colliding TS namespace alias expansion, then base sanitization.
+(def xar-env-lookup-in (raw env stbl lang)
+  (xar-env-lookup-in-opt raw env stbl lang t))
 
 ;; Look up a symbol's rendered identifier in the current lexical environment without inline-module
 ;; resolution.
@@ -1687,16 +1692,27 @@
     stbl
     (put (if (null stbl) (map) stbl) "__cur_tpset" tpset)))
 
-;; Index one parameter's constraints by trait so each trait resolves to the parameter carrying it.
+;; Check whether a string already appears in a string list.
+(def xar-str-in-list-p ((s str) (xs xar-StrList)) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) s) t)
+    (t (xar-str-in-list-p s (cdr xs)))))
+
+;; Index one parameter's constraints by trait, preserving every parameter that carries the same trait
+;; in declaration order so multi-parameter Rust call sites can pick the matching bound.
 (def xar-bounds-add-traits (cs (tvname str) acc)
   (if (null cs)
     acc
     (xar-bounds-add-traits (cdr cs) tvname
-      (let ((k (string-downcase (car cs))))
-        (if (has acc k) acc (put acc k tvname))))))
+      (let* ((k (string-downcase (car cs)))
+             (prev (map-get-or acc k nil)))
+        (if (xar-str-in-list-p tvname prev)
+          acc
+          (put acc k (xar-append-fast prev (list tvname))))))))
 
 ;; Walk a declaration's parameters and constraint lists in lockstep, building `trait -> rendered
-;; parameter`.
+;; parameter list`.
 (def xar-stbl-bounds-map (tps bounds tpset acc)
   (if (null tps)
     acc
@@ -1713,9 +1729,8 @@
       stbl
       (put (if (null stbl) (map) stbl) "__cur_bounds" m))))
 
-;; Rendered type parameter whose bound declares a trait method, or `nil` when the call names an
-;; ordinary function or no bound is in scope.
-(def xar-cur-bound-tv ((mlow str) stbl)
+;; All rendered type parameters in scope whose bound declares a trait method, in declaration order.
+(def xar-cur-bound-tvs ((mlow str) stbl)
   (if (null stbl)
     nil
     (let ((bm (get stbl "__cur_bounds")))
@@ -1723,6 +1738,232 @@
         nil
         (let ((tl (xar-method-trait mlow stbl)))
           (if (null tl) nil (get bm tl)))))))
+
+;; Unambiguous rendered type parameter whose bound declares a trait method, or `nil` when zero or
+;; several type parameters share that trait.
+(def xar-cur-bound-tv ((mlow str) stbl)
+  (let ((tvs (xar-cur-bound-tvs mlow stbl)))
+    (if (and (pairp tvs) (null (cdr tvs))) (car tvs) nil)))
+
+;; Record typed parameter raw type expressions into `acc`, clearing untyped names so shadowing stays
+;; accurate when Rust resolves trait dispatch arguments.
+(def xar-stbl-put-param-tys-loop (params acc)
+  (cond
+    ((not (pairp params)) acc)
+    ((and (symbolp (car params)) (equal (string-downcase (str (car params))) "&rest"))
+     (xar-stbl-put-param-tys-loop (cdr params) acc))
+    (t
+     (bind (psym has-ty ty _hp _pr) (xar-split-typed-param (car params))
+       (let ((k (string-downcase (str psym))))
+         (xar-stbl-put-param-tys-loop (cdr params)
+           (if has-ty (put acc k ty) (put acc k nil))))))))
+
+;; Attach the enclosing function's parameter type expressions to `stbl` for Rust trait-call dispatch
+;; and non-Clone function-argument handling.
+(def xar-stbl-with-param-tys (stbl params)
+  (let ((prev (if (null stbl) (map) (map-get-or stbl "__cur_var_tys" (map)))))
+    (put (if (null stbl) (map) stbl) "__cur_var_tys" (xar-stbl-put-param-tys-loop params prev))))
+
+;; Check whether a raw Alien type expression is a `(fn ...)` / `(function ...)` type (ignoring `!`).
+(def xar-ty-is-fn-p (ty) -> bool
+  (and (pairp ty) (symbolp (car ty))
+       (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
+         (xar-str-eq2 hn "fn" "function"))))
+
+;; Extract the compile-time length of a sized vector type (`(f64-vec N)`, `(vec T N)`, `(pvec T N)`),
+;; or `-1` when the type is not length-indexed.
+(def xar-ty-sized-len (ty) -> i64
+  (if (and (pairp ty) (symbolp (car ty)))
+    (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
+      (cond
+        ((xar-prim-vec-head-p hn) (xar-prim-vec-len (cdr ty)))
+        ((or (equal hn "vec") (equal hn "pvec")) (xar-vec-tail-len (cdr ty)))
+        (t -1)))
+    -1))
+
+;; Last element of a non-empty proper list, used to inspect the tail value of a `progn` expression.
+(def xar-list-last (xs)
+  (cond
+    ((not (pairp xs)) nil)
+    ((not (pairp (cdr xs))) (car xs))
+    (t (xar-list-last (cdr xs)))))
+
+;; Best-effort inference of a call argument's raw Alien type expression from tracked parameter/local
+;; types, container indexing, and simple conditionals.
+(def xar-infer-arg-ty (arg stbl)
+  (cond
+    ((null stbl) nil)
+    ((and (symbolp arg) (not (null arg)) (not (eq arg t)))
+     (let ((vt (get stbl "__cur_var_tys")))
+       (if (null vt) nil (get vt (string-downcase (str arg))))))
+    ((and (pairp arg) (symbolp (car arg)))
+     (let ((hn (string-downcase (str (car arg))))
+           (args (cdr arg)))
+       (cond
+         ((and (or (equal hn "at") (equal hn "vec-ref") (equal hn "pvec-ref")
+                   (equal hn "vec-get-or") (equal hn "pvec-get-or")
+                   (equal hn "car") (equal hn "list-head-or"))
+               (pairp args))
+          (let ((cty (xar-infer-arg-ty (car args) stbl)))
+            (if (and (pairp cty) (symbolp (car cty)) (pairp (cdr cty)))
+              (bind (_isb chn) (xar-strip-bang (string-downcase (str (car cty))))
+                (if (or (equal chn "vec") (equal chn "pvec") (equal chn "list"))
+                  (cadr cty)
+                  nil))
+              nil)))
+         ((and (equal hn "if") (pairp args) (pairp (cdr args)))
+          (let ((t1 (xar-infer-arg-ty (cadr args) stbl)))
+            (cond
+              ((not (null t1)) t1)
+              ((pairp (cddr args)) (xar-infer-arg-ty (car (cddr args)) stbl))
+              (t nil))))
+         ((and (equal hn "progn") (pairp args))
+          (xar-infer-arg-ty (xar-list-last args) stbl))
+         (t nil))))
+    (t nil)))
+
+;; Update `__cur_var_tys` for parallel `let`/`par-let` bindings so local aliases propagate type
+;; parameters and shadowed names never leak outer types.
+(def xar-stbl-let-tys-loop (bnds outer-stbl acc)
+  (if (not (pairp bnds))
+    acc
+    (let* ((b (car bnds))
+           (lhs (if (pairp b) (car b) b))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (cadr b) nil)))
+      (bind (sym has-ty ty) (xar-split-let-lhs lhs)
+        (let ((ity (if has-ty ty (xar-infer-arg-ty rhs outer-stbl))))
+          (xar-stbl-let-tys-loop (cdr bnds) outer-stbl
+            (put acc (string-downcase (str sym)) ity)))))))
+
+;; Update `__cur_var_tys` sequentially for `let*` bindings.
+(def xar-stbl-letstar-tys-loop (bnds stbl)
+  (if (not (pairp bnds))
+    stbl
+    (let* ((b (car bnds))
+           (lhs (if (pairp b) (car b) b))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (cadr b) nil)))
+      (bind (sym has-ty ty) (xar-split-let-lhs lhs)
+        (let* ((ity (if has-ty ty (xar-infer-arg-ty rhs stbl)))
+               (vt (map-get-or stbl "__cur_var_tys" (map)))
+               (st2 (put stbl "__cur_var_tys" (put vt (string-downcase (str sym)) ity))))
+          (xar-stbl-letstar-tys-loop (cdr bnds) st2))))))
+
+;; Return an updated `stbl` carrying `let`/`par-let`/`let*` binding types when Rust trait bounds are
+;; active, leaving `stbl` untouched otherwise.
+(def xar-stbl-let-tys (stbl bnds (is-star bool) (lang str))
+  (if (and (equal lang "rust") (not (null stbl)) (has stbl "__cur_bounds"))
+    (if is-star
+      (xar-stbl-letstar-tys-loop bnds stbl)
+      (let ((vt (map-get-or stbl "__cur_var_tys" (map))))
+        (put stbl "__cur_var_tys" (xar-stbl-let-tys-loop bnds stbl vt))))
+    stbl))
+
+;; Return an updated `stbl` recording lambda parameter types when Rust trait bounds are active.
+(def xar-stbl-lambda-tys (stbl params (lang str))
+  (if (and (equal lang "rust") (not (null stbl)) (has stbl "__cur_bounds"))
+    (xar-stbl-with-param-tys stbl params)
+    stbl))
+
+;; Collect all parameter indices of a trait method whose declared type is the trait's type variable.
+(def xar-trait-dispatch-idxs-loop (params (tyvar str) (i i64) acc)
+  (if (not (pairp params))
+    (reverse acc)
+    (bind (_ps has-ty ty) (xar-split-typed-item (car params))
+      (xar-trait-dispatch-idxs-loop (cdr params) tyvar (fx+ i 1)
+        (if (and has-ty (symbolp ty) (equal (string-downcase (str ty)) tyvar))
+          (cons i acc)
+          acc)))))
+
+;; All parameter indices of trait method `mlow` declared with the trait's implementing type variable.
+(def xar-trait-dispatch-idxs ((mlow str) tf)
+  (if (null tf)
+    (list 0)
+    (bind (_tr tyvar) (xar-trait-hdr tf)
+      (let ((decls (xar-filter (xar-trait-methods tf)
+                     (lambda (d) (equal (string-downcase (str (car d))) mlow)))))
+        (if (or (null decls) (equal tyvar ""))
+          nil
+          (xar-trait-dispatch-idxs-loop (cadr (car decls)) tyvar 0 nil))))))
+
+;; Resolve an inferred raw type expression to a matching rendered type parameter in `tvs`, or `nil`.
+(def xar-ty-match-bound-tv (aty tpset (tvs xar-StrList))
+  (if (and (symbolp aty) (not (null tpset)))
+    (bind (_isb nm) (xar-strip-bang (string-downcase (str aty)))
+      (let ((tv (get tpset nm)))
+        (if (and (stringp tv) (xar-str-in-list-p tv tvs)) tv nil)))
+    nil))
+
+;; Pick the qualifying Rust type parameter by checking the trait method's dispatch argument indices.
+(def xar-rust-pick-tv-from-idxs (idxs args (nargs i64) tpset (tvs xar-StrList) stbl)
+  (if (null idxs)
+    nil
+    (let ((idx (car idxs)))
+      (if (and (fx>= idx 0) (fx< idx nargs))
+        (let ((hit (xar-ty-match-bound-tv (xar-infer-arg-ty (nth idx args) stbl) tpset tvs)))
+          (if (not (null hit))
+            hit
+            (xar-rust-pick-tv-from-idxs (cdr idxs) args nargs tpset tvs stbl)))
+        (xar-rust-pick-tv-from-idxs (cdr idxs) args nargs tpset tvs stbl)))))
+
+;; Fallback scan across all call arguments when no trait dispatch index matched.
+(def xar-rust-pick-tv-from-args (args tpset (tvs xar-StrList) stbl)
+  (if (not (pairp args))
+    nil
+    (let ((hit (xar-ty-match-bound-tv (xar-infer-arg-ty (car args) stbl) tpset tvs)))
+      (if (not (null hit))
+        hit
+        (xar-rust-pick-tv-from-args (cdr args) tpset tvs stbl)))))
+
+;; True when a call argument is a concrete literal or carries a known non-type-parameter type.
+(def xar-rust-arg-is-concrete-p (arg tpset stbl) -> bool
+  (cond
+    ((or (numberp arg) (f64p arg) (stringp arg) (null arg) (eq arg t)) t)
+    (t
+     (let ((aty (xar-infer-arg-ty arg stbl)))
+       (cond
+         ((null aty) nil)
+         ((symbolp aty)
+          (bind (_isb nm) (xar-strip-bang (string-downcase (str aty)))
+            (or (null tpset) (not (has tpset nm)))))
+         (t t))))))
+
+;; Pick the Rust type parameter (`A`, `B`, ...) that qualifies a trait-method call site from its
+;; actual dispatch arguments, or `nil` when the call should stay unqualified.
+(def xar-rust-call-bound-tv ((raw str) args stbl)
+  (let* ((mlow (string-downcase raw))
+         (tvs (xar-cur-bound-tvs mlow stbl)))
+    (if (null tvs)
+      nil
+      (let* ((tpset (xar-eff-tpset nil stbl))
+             (tl (xar-method-trait mlow stbl))
+             (tf (if (null tl) nil (xar-trait-form-of tl stbl)))
+             (idxs (xar-trait-dispatch-idxs mlow tf))
+             (nargs (xar-proper-list-len args))
+             (hit (xar-rust-pick-tv-from-idxs idxs args nargs tpset tvs stbl)))
+        (cond
+          ((not (null hit)) hit)
+          ((null (cdr tvs))
+           (if (and (pairp idxs) (fx>= (car idxs) 0) (fx< (car idxs) nargs)
+                    (xar-rust-arg-is-concrete-p (nth (car idxs) args) tpset stbl))
+             nil
+             (car tvs)))
+          (t (xar-rust-pick-tv-from-args args tpset tvs stbl)))))))
+
+;; Prepare arguments for a Rust bound-qualified trait call: borrow `(fn ...)`-typed identifiers with
+;; `&` (since `impl Fn` is not `Clone` and `&F` implements `Fn`), and `.clone()` other identifiers.
+(def xar-rust-clone-bound-args-typed (raw-args vals stbl (acc xar-StrList)) -> xar-StrList
+  (if (null vals)
+    (reverse acc)
+    (let* ((v (car vals))
+           (has-raw (pairp raw-args))
+           (r (if has-raw (car raw-args) nil))
+           (rrem (if has-raw (cdr raw-args) nil))
+           (out (if (xar-ident-like-p v)
+                  (if (and has-raw (xar-ty-is-fn-p (xar-infer-arg-ty r stbl)))
+                    (cat "&" v)
+                    (cat v ".clone()"))
+                  v)))
+      (xar-rust-clone-bound-args-typed rrem (cdr vals) stbl (cons out acc)))))
 
 ;; Attach the enclosing function's declared `!e` effect-variable set to an immutable symbol table copy, so a type
 ;; application on an imported or otherwise unresolved constructor (`(ExtRouter !e)`) still erases its effect
@@ -3339,9 +3580,10 @@
 (def xar-prescan-trait (f stbl cases)
   (bind (traw _tv) (xar-trait-hdr f)
     (let* ((tlow (string-downcase traw))
-           (s0 (put (put (put stbl (cat "__trait_" tlow) f)
-                         (cat "__trait_pascal_" tlow) (xar-pascal-base-for traw cases))
-                    "__has_traits" t)))
+           (s0 (put (put (put (put stbl (cat "__trait_" tlow) f)
+                              (cat "__trait_pascal_" tlow) (xar-pascal-base-for traw cases))
+                         "__has_traits" t)
+                    "__has_trait_decl" t)))
       (xar-prescan-trait-methods tlow (xar-trait-methods f) s0))))
 
 ;; Register the per-impl function names an impl expands into, so module-scope resolution and name
@@ -3857,7 +4099,7 @@
                    (cat (if (or (fx> st 0) has-gen) "" "from __future__ import annotations\n")
                         "from typing import Annotated\n")
                    ""))
-         (py-tr (if (and (equal lang "py") (not (null stbl)) (has stbl "__has_traits"))
+         (py-tr (if (and (equal lang "py") (not (null stbl)) (has stbl "__has_trait_decl"))
                   (cat (if (or (fx> st 0) has-gen (fx> (len py-ann) 0)) "" "from __future__ import annotations\n")
                        "from typing import Protocol\n")
                   "")))
@@ -4896,8 +5138,9 @@
                     (rstr (if has-ret
                             (cat " -> " (xar-render-type-in ret-ty-expr "rust" (xar-env-kw env) env2 stbl-p))
                             ""))
+                    (stbl-b (xar-stbl-lambda-tys stbl params "rust"))
                     (b1 (if (null body) (list nil) body))
-                    (bstr (xar-render-stmts b1 "ret" 1 env2 stbl lang nil)))
+                    (bstr (xar-render-stmts b1 "ret" 1 env2 stbl-b lang nil)))
                (cat "(|" pstr "|" rstr " {\n" bstr "})")))))))))
 
 ;; Lower compound special forms (`let`, `let*`, `mv-let`, `case`, `match`, `recv-match`, `progn`,
@@ -5113,12 +5356,8 @@
               (vals (if (equal lang "rust")
                       (xar-rust-pack-args vals0 (xar-varfn-call-k hn env stbl lang))
                       vals0))
-              (fn (xar-env-lookup-in hn env stbl lang)))
-         (cat fn "("
-           (string-join (if (and (equal lang "rust") (xar-str-contains-p fn "::")
-                                 (not (null (xar-cur-bound-tv (string-downcase hn) stbl))))
-                          (xar-rust-clone-bound-args vals nil)
-                          vals) ", ") ")")))
+              (fn (xar-env-lookup-in-opt hn env stbl lang nil)))
+         (cat fn "(" (string-join vals ", ") ")")))
       ((equal hn "quote")
        (if (pairp args) (xar-render-quote (car args) lang) (xar-lit-nil lang)))
       ((equal hn "quasiquote")
@@ -5365,14 +5604,17 @@
              ctor
              (xar-fmt-delim (cat ctor "(") ")" vals (xar-lang-unit lang) nil 100)))))
       (t
-       (let* ((fn (xar-env-lookup-in (str hd) env stbl lang))
+       (let* ((raw-hd (str hd))
+              (btv (if (equal lang "rust") (xar-rust-call-bound-tv raw-hd args stbl) nil))
+              (fn (if (not (null btv))
+                    (cat btv "::" (xar-sanitize-ident raw-hd "rust" (xar-env-kw env)))
+                    (xar-env-lookup-in-opt raw-hd env stbl lang nil)))
               (vals0 (xar-render-expr-list args env stbl lang nil))
               (vals1 (if (equal lang "rust")
-                       (xar-rust-pack-args vals0 (xar-varfn-call-k (str hd) env stbl lang))
+                       (xar-rust-pack-args vals0 (xar-varfn-call-k raw-hd env stbl lang))
                        vals0))
-              (vals (if (and (equal lang "rust") (xar-str-contains-p fn "::")
-                             (not (null (xar-cur-bound-tv (string-downcase (str hd)) stbl))))
-                      (xar-rust-clone-bound-args vals1 nil)
+              (vals (if (not (null btv))
+                      (xar-rust-clone-bound-args-typed args vals1 stbl nil)
                       vals1)))
          (xar-fmt-delim (cat fn "(") ")" vals (xar-lang-unit lang) nil 100))))))
 
@@ -6977,17 +7219,42 @@
               (cat "(|" pstr "|" rstr " {\n" bstr "})")))
           (xar-render-lambda-expr params rest env stbl "rust"))))))
 
+;; True when rendered type-parameter name `tv` appears in any trait's bounded-parameter list in `bm`.
+(def xar-bounds-has-tv-loop ((ks (list str)) bm (tv str)) -> bool
+  (cond
+    ((null ks) nil)
+    ((xar-str-in-list-p tv (get bm (car ks))) t)
+    (t (xar-bounds-has-tv-loop (cdr ks) bm tv))))
+
+;; True when `rhs` is a bare symbol bound to an enclosing Rust type parameter carrying a trait
+;; bound (and therefore `+ Clone`), so aliasing it in `let` clones instead of moving.
+(def xar-rust-rhs-bounded-var-p (rhs stbl) -> bool
+  (if (and (not (null stbl)) (has stbl "__cur_bounds")
+           (symbolp rhs) (not (null rhs)) (not (eq rhs t)))
+    (let ((aty (xar-infer-arg-ty rhs stbl))
+          (tpset (xar-eff-tpset nil stbl))
+          (bm (get stbl "__cur_bounds")))
+      (and (symbolp aty) (not (null tpset)) (not (null bm))
+           (bind (_isb nm) (xar-strip-bang (string-downcase (str aty)))
+             (let ((tv (get tpset nm)))
+               (and (not (null tv)) (xar-bounds-has-tv-loop (map-keys bm) bm tv))))))
+    nil))
+
 ;; Render a `let`/`let*`/`par-let` RHS expression, propagating Rust `(fn ...)` binding types onto
-;; direct `(lambda ...)` initializers when the local `: impl Fn(...)` annotation is elided.
+;; direct `(lambda ...)` initializers when the local `: impl Fn(...)` annotation is elided, and
+;; cloning bare bounded-type-parameter aliases in Rust so the source variable stays usable.
 (def xar-render-let-rhs (rhs has-ty ty env stbl lang)
-  (if (and has-ty (equal lang "rust")
-           (pairp rhs) (symbolp (car rhs)) (equal (str (car rhs)) "lambda")
-           (pairp (cdr rhs)))
-    (bind (is-fn ptys rty) (xar-unwrap-fn-type ty)
-      (if is-fn
-        (xar-render-rust-typed-lambda (cadr rhs) (cddr rhs) ptys rty env stbl)
-        (xar-render-expr rhs env stbl lang)))
-    (xar-render-expr rhs env stbl lang)))
+  (cond
+    ((and has-ty (equal lang "rust")
+          (pairp rhs) (symbolp (car rhs)) (equal (str (car rhs)) "lambda")
+          (pairp (cdr rhs)))
+     (bind (is-fn ptys rty) (xar-unwrap-fn-type ty)
+       (if is-fn
+         (xar-render-rust-typed-lambda (cadr rhs) (cddr rhs) ptys rty env stbl)
+         (xar-render-expr rhs env stbl lang))))
+    ((and (equal lang "rust") (xar-rust-rhs-bounded-var-p rhs stbl))
+     (cat (xar-render-expr rhs env stbl lang) ".clone()"))
+    (t (xar-render-expr rhs env stbl lang))))
 
 ;; Render a local `let`/`let*`/`par-let` type annotation, omitting top-level Rust `impl Fn(...)`
 ;; types that `rustc` rejects with E0562 while preserving concrete and container types.
@@ -7670,15 +7937,17 @@
                       (let* ((cmt (if is-par
                                     (cat pad (if (equal lang "py") "# par-let\n" "// par-let\n"))
                                     ""))
-                             (bstr (cat cmt (xar-emit-let-bnds pbnds lvl lang nil))))
-                        (xar-render-stmts body mode lvl env2 stbl lang (cons bstr acc))))))))
+                             (bstr (cat cmt (xar-emit-let-bnds pbnds lvl lang nil)))
+                             (stbl2 (xar-stbl-let-tys stbl bnds nil lang)))
+                        (xar-render-stmts body mode lvl env2 stbl2 lang (cons bstr acc))))))))
              ((and (equal hn "let*") (pairp args))
               (let ((bnds (car args))
                     (body (if (null (cdr args)) (list nil) (cdr args))))
                 (if (not (xar-proper-list-p bnds))
                   (xar-render-stmts body mode lvl env stbl lang acc)
                   (bind (env2 bstr) (xar-letstar-emit-loop bnds lvl env stbl lang nil)
-                    (xar-render-stmts body mode lvl env2 stbl lang (cons bstr acc))))))
+                    (let ((stbl2 (xar-stbl-let-tys stbl bnds t lang)))
+                      (xar-render-stmts body mode lvl env2 stbl2 lang (cons bstr acc)))))))
              ((and (xar-str-eq2 hn "mv-let" "bind")
                 (pairp args)
                 (pairp (cdr args)))
@@ -8131,7 +8400,10 @@
                  (has-bounds (xar-any-bounds-p bounds))
                  (bnote (if has-bounds (xar-bounds-note tvars bounds stbl kw nil) ""))
                  (stbl-tp0 (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset))
-                 (stbl-tp (if has-bounds (xar-stbl-with-bounds stbl-tp0 tparams bounds tpset) stbl-tp0))
+                 (stbl-tp1 (if has-bounds (xar-stbl-with-bounds stbl-tp0 tparams bounds tpset) stbl-tp0))
+                 (stbl-tp (if (and (equal lang "rust") has-bounds)
+                            (xar-stbl-with-param-tys stbl-tp1 params)
+                            stbl-tp1))
                  (tgen-py (xar-py-tgen tvars bounds stbl kw nil))
                  (tgen-ts (xar-br-tgen tvars bounds stbl kw "ts" nil))
                  (tgen-rs (xar-br-tgen tvars bounds stbl kw "rust" nil))
@@ -8321,12 +8593,13 @@
 ;; ---- Wave-T9C lightweight traits, impls & monomorphic forwarders (Python / JS / TS / Rust) ----
 
 ;; Scoped symbol table and rendered spelling of a trait's type variable: inside a Rust trait it is
-;; `Self`, every other target binds it to a PascalCase type parameter.
+;; `Self`, every other target binds it to a PascalCase type parameter. Keep top-level `(fn ...)`
+;; parameters as `impl Fn(...)` in Rust so trait declarations match their `impl` blocks.
 (def xar-trait-tp-stbl (tyvar lang kw stbl)
   (if (equal tyvar "")
-    (values (xar-stbl-rust-dyn stbl lang) "")
+    (values stbl "")
     (let ((tv (if (equal lang "rust") "Self" (xar-pascal-ident tyvar kw))))
-      (values (xar-stbl-rust-dyn (xar-stbl-with-tpset stbl (put (map) tyvar tv)) lang) tv))))
+      (values (xar-stbl-with-tpset stbl (put (map) tyvar tv)) tv))))
 
 ;; Parameter type each target falls back to when a trait method header leaves a parameter untyped.
 (def xar-trait-dflt-ty ((lang str)) -> str
@@ -8379,14 +8652,62 @@
       (xar-trait-ts-methods (cdr ms) env stbl-tp kw
         (cons (cat "  " nm "(" ps "): " (if (null rt) "unknown" rt) ";\n") acc)))))
 
+;; Check whether any expression in a proper list mentions `tyvar` inside a compound type.
+(def xar-ty-list-mentions-sym-p (xs (tyvar str)) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xar-ty-mentions-sym-nested-p (car xs) tyvar nil) t)
+    (t (xar-ty-list-mentions-sym-p (cdr xs) tyvar))))
+
+;; Check whether a raw type expression mentions `tyvar` inside a compound type (not bare at top
+;; level), the case where Rust requires `where Self: Sized` on a trait method item.
+(def xar-ty-mentions-sym-nested-p (ty (tyvar str) (top bool)) -> bool
+  (cond
+    ((equal tyvar "") nil)
+    ((symbolp ty)
+     (if top
+       nil
+       (bind (_isb nm) (xar-strip-bang (string-downcase (str ty)))
+         (equal nm tyvar))))
+    ((and (pairp ty) (symbolp (car ty)))
+     (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
+       (if (xar-str-eq2 hn "fn" "function")
+         (let ((args (cdr ty)))
+           (or (and (pairp args) (xar-ty-list-mentions-sym-p (car args) tyvar))
+               (and (pairp args) (pairp (cdr args))
+                    (xar-ty-mentions-sym-nested-p (cadr args) tyvar nil))))
+         (xar-ty-list-mentions-sym-p (cdr ty) tyvar))))
+    ((pairp ty) (xar-ty-list-mentions-sym-p ty tyvar))
+    (t nil)))
+
+;; Check whether any parameter of a trait method header mentions `tyvar` inside a compound type.
+(def xar-params-mention-sym-nested-p (params (tyvar str)) -> bool
+  (if (not (pairp params))
+    nil
+    (bind (_ps has-ty ty) (xar-split-typed-item (car params))
+      (if (and has-ty (xar-ty-mentions-sym-nested-p ty tyvar t))
+        t
+        (xar-params-mention-sym-nested-p (cdr params) tyvar)))))
+
+;; True when a Rust trait method needs `where Self: Sized` because `Self` appears inside a compound
+;; type such as `[Self; N]` or `impl Fn(Self, ...) -> R`.
+(def xar-trait-method-needs-sized-p (d (tyvar str)) -> bool
+  (if (equal tyvar "")
+    nil
+    (bind (_m params has-ret ret) (xar-trait-method-parts d)
+      (or (xar-params-mention-sym-nested-p params tyvar)
+          (and has-ret (xar-ty-mentions-sym-nested-p ret tyvar t))))))
+
 ;; Emit the Rust trait items as associated functions over `Self`, the shape that keeps each impl
 ;; body's own parameter names intact and makes `A::m(..)` calls type-check under a bound.
-(def xar-trait-rust-methods (ms env stbl-tp kw (acc xar-StrList)) -> str
+(def xar-trait-rust-methods (ms (tyvar str) env stbl-tp kw (acc xar-StrList)) -> str
   (if (null ms)
     (bytes-concat (reverse acc))
-    (bind (nm ps rt) (xar-trait-method-sig (car ms) env stbl-tp "rust" kw)
-      (xar-trait-rust-methods (cdr ms) env stbl-tp kw
-        (cons (cat "    fn " nm "(" ps ") -> " (if (null rt) "Val" rt) ";\n") acc)))))
+    (let ((d (car ms)))
+      (bind (nm ps rt) (xar-trait-method-sig d env stbl-tp "rust" kw)
+        (let ((sized (if (xar-trait-method-needs-sized-p d tyvar) " where Self: Sized" "")))
+          (xar-trait-rust-methods (cdr ms) tyvar env stbl-tp kw
+            (cons (cat "    fn " nm "(" ps ") -> " (if (null rt) "Val" rt) sized ";\n") acc)))))))
 
 ;; One-line note repeated on every rendered trait so a reviewer sees that dispatch is resolved at
 ;; compile time and costs nothing at run time.
@@ -8471,7 +8792,7 @@
              "export interface " tname (if (equal tv "") "" (cat "<" tv " = unknown>")) " {\n"
              (xar-trait-ts-methods ms env stbl-tp kw nil) "}\n\n"))
           (t
-           (let ((body (xar-trait-rust-methods ms env stbl-tp kw nil)))
+           (let ((body (xar-trait-rust-methods ms tyvar env stbl-tp kw nil)))
              (cat "// " note "\n"
                "pub trait " tname " {\n" body "}\n\n"))))))))
 
@@ -8569,10 +8890,39 @@
     ((and (pairp ty) (symbolp (car ty))) (string-downcase (str (car ty))))
     (t "")))
 
-;; Runtime test a dispatching forwarder uses for one impl's concrete type, or `""` when the type has
-;; no cheap test and the impl becomes the fallback clause. TypeScript erases struct interfaces, so
-;; only JavaScript tests a user type with `instanceof`.
-(def xar-impl-type-test ((tlab str) (vn str) (lang str) (tystr str)) -> str
+;; Extract the lowercased element type head of a parameterized container (`(vec i64 3)` -> `"i64"`),
+;; or `""` when untyped or not a sequence container.
+(def xar-ty-elem-head (ty) -> str
+  (if (and (pairp ty) (symbolp (car ty)) (pairp (cdr ty)))
+    (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
+      (if (or (equal hn "vec") (equal hn "pvec") (equal hn "list"))
+        (xar-ty-head-label (cadr ty))
+        ""))
+    ""))
+
+;; Append a Python first-element type check for typed sequence containers so `(vec i64 4)` and
+;; `(f64-vec 4)` stay disjoint regardless of impl declaration order.
+(def xar-py-elem-guard ((base str) (vn str) (elem str)) -> str
+  (cond
+    ((equal elem "f64") (cat base " and (len(" vn ") == 0 or isinstance(" vn "[0], float))"))
+    ((equal elem "i64")
+     (cat base " and (len(" vn ") == 0 or (isinstance(" vn "[0], int) and not isinstance(" vn "[0], bool)))"))
+    ((equal elem "str") (cat base " and (len(" vn ") == 0 or isinstance(" vn "[0], str))"))
+    ((equal elem "bool") (cat base " and (len(" vn ") == 0 or isinstance(" vn "[0], bool))"))
+    (t base)))
+
+;; Append an optional length guard for sized vector types in Python, JS, and TS dispatchers.
+(def xar-impl-len-guard ((base str) (vn str) (vlen i64) (lang str)) -> str
+  (cond
+    ((fx< vlen 0) base)
+    ((equal lang "py") (cat base " and len(" vn ") == " (str vlen)))
+    (t (cat base " && " vn ".length === " (str vlen)))))
+
+;; Runtime test a dispatching forwarder uses for one impl's concrete type (including primitive
+;; vectors, maps, and length-indexed vectors), or `""` when the type has no cheap test and becomes
+;; the fallback clause. TypeScript erases struct interfaces, so only JavaScript tests a user type
+;; with `instanceof`.
+(def xar-impl-type-test-ex ((tlab str) (vlen i64) (elem str) (vn str) (lang str) (tystr str)) -> str
   (cond
     ((equal lang "py")
      (cond
@@ -8580,7 +8930,12 @@
        ((equal tlab "i64") (cat "isinstance(" vn ", int) and not isinstance(" vn ", bool)"))
        ((equal tlab "f64") (cat "isinstance(" vn ", float)"))
        ((equal tlab "str") (cat "isinstance(" vn ", str)"))
-       ((or (equal tlab "list") (equal tlab "vec") (equal tlab "pvec")) (cat "isinstance(" vn ", list)"))
+       ((or (equal tlab "f64-vec") (equal tlab "f32-vec"))
+        (xar-py-elem-guard (xar-impl-len-guard (cat "isinstance(" vn ", list)") vn vlen "py") vn "f64"))
+       ((or (equal tlab "i64-vec") (equal tlab "i32-vec") (equal tlab "u8-vec"))
+        (xar-py-elem-guard (xar-impl-len-guard (cat "isinstance(" vn ", list)") vn vlen "py") vn "i64"))
+       ((or (equal tlab "list") (equal tlab "vec") (equal tlab "pvec"))
+        (xar-py-elem-guard (xar-impl-len-guard (cat "isinstance(" vn ", list)") vn vlen "py") vn elem))
        ((equal tlab "map") (cat "isinstance(" vn ", dict)"))
        ((xar-ident-like-p tystr) (cat "isinstance(" vn ", " tystr ")"))
        (t "")))
@@ -8588,7 +8943,13 @@
     ((equal tlab "i64") (cat "typeof " vn " === \"bigint\""))
     ((equal tlab "f64") (cat "typeof " vn " === \"number\""))
     ((equal tlab "str") (cat "typeof " vn " === \"string\""))
-    ((or (equal tlab "list") (equal tlab "vec") (equal tlab "pvec")) (cat "Array.isArray(" vn ")"))
+    ((equal tlab "f64-vec") (xar-impl-len-guard (cat vn " instanceof Float64Array") vn vlen lang))
+    ((equal tlab "f32-vec") (xar-impl-len-guard (cat vn " instanceof Float32Array") vn vlen lang))
+    ((equal tlab "i32-vec") (xar-impl-len-guard (cat vn " instanceof Int32Array") vn vlen lang))
+    ((equal tlab "u8-vec") (xar-impl-len-guard (cat vn " instanceof Uint8Array") vn vlen lang))
+    ((or (equal tlab "i64-vec") (equal tlab "list") (equal tlab "vec") (equal tlab "pvec"))
+     (xar-impl-len-guard (cat "Array.isArray(" vn ")") vn vlen lang))
+    ((equal tlab "map") (cat vn " instanceof Map"))
     ((and (equal lang "js") (xar-ident-like-p tystr)) (cat vn " instanceof " tystr))
     (t "")))
 
@@ -8597,7 +8958,7 @@
   (if (null entries)
     (values (reverse acc-t) (reverse acc-u))
     (let* ((e (car entries))
-           (tst (xar-impl-type-test (at e 1) vn lang (at e 2))))
+           (tst (xar-impl-type-test-ex (at e 1) (at e 3) (at e 4) vn lang (at e 2))))
       (if (fx= (len tst) 0)
         (xar-split-testable (cdr entries) lang vn acc-t (cons e acc-u))
         (xar-split-testable (cdr entries) lang vn (cons e acc-t) acc-u)))))
@@ -8615,7 +8976,8 @@
   (not (null (xar-filter (xar-impl-members f)
                (lambda (d) (equal (string-downcase (xar-impl-member-name d)) mlow))))))
 
-;; Collect `(function-name type-label rendered-type)` for every impl that defines one trait method.
+;; Collect `(function-name head-label rendered-type sized-len elem-head)` for every impl that defines
+;; one trait method, preserving container heads, element heads, and vector sizes for dispatch.
 (def xar-impl-entries-for ((mlow str) impls lang kw env stbl acc)
   (if (null impls)
     (reverse acc)
@@ -8623,8 +8985,10 @@
       (xar-impl-entries-for mlow (cdr impls) lang kw env stbl
         (if (xar-impl-has-member-p (car impls) mlow)
           (cons (vec (xar-impl-fn-name (cat (xar-impl-base-raw traw ty) "-" mlow) env nil lang kw)
-                  (xar-ty-expr-label ty)
-                  (xar-render-type-in ty lang kw env (xar-stbl-rust-dyn stbl lang)))
+                  (xar-ty-head-label ty)
+                  (xar-render-type-in ty lang kw env (xar-stbl-rust-dyn stbl lang))
+                  (xar-ty-sized-len ty)
+                  (xar-ty-elem-head ty))
             acc)
           acc)))))
 
@@ -8673,7 +9037,7 @@
     (bytes-concat (reverse acc))
     (let* ((e (car entries))
            (last (null (cdr entries)))
-           (test (if last "" (xar-impl-type-test (at e 1) vn lang (at e 2))))
+           (test (if last "" (xar-impl-type-test-ex (at e 1) (at e 3) (at e 4) vn lang (at e 2))))
            (call (cat (at e 0) "(" pstr ")")))
       (xar-forwarder-clauses (cdr entries) pstr vn lang
         (cons (cond
@@ -8774,7 +9138,7 @@
   (bind (_tr tyvar) (xar-trait-hdr tf)
     (let* ((tv (if (equal tyvar "") "A" (xar-pascal-ident tyvar kw)))
            (tvlow (if (equal tyvar "") "a" tyvar))
-           (stbl-tp (xar-stbl-rust-dyn (xar-stbl-with-tpset stbl (put (map) tvlow tv)) "rust"))
+           (stbl-tp (xar-stbl-with-tpset stbl (put (map) tvlow tv)))
            (tname (xar-trait-pascal tlow stbl kw))
            (nm (xar-sanitize-ident mlow "rust" kw)))
       (bind (_m params has-ret ret) (xar-trait-method-parts decl)
@@ -8786,23 +9150,28 @@
             (if has-ret (xar-render-type-in ret "rust" kw env stbl-tp) "Val")
             " {\n    " tv "::" nm "(" (string-join pn ", ") ")\n}\n\n"))))))
 
-;; Emit a concrete Rust forwarder for a method whose trait declaration is not in scope, calling the
-;; single impl through a fully qualified path.
+;; Emit a concrete Rust forwarder for a method whose trait declaration is not in scope: call the
+;; per-impl free function when the trait was never declared, or `<T as Trait>::m` when it was.
 (def xar-rust-concrete-forwarder ((mlow str) impl env stbl kw) -> str
   (bind (traw ty) (xar-impl-hdr impl)
-    (let ((d (car (xar-filter (xar-impl-members impl)
-                    (lambda (m) (equal (string-downcase (xar-impl-member-name m)) mlow)))))
-          (tystr (xar-render-type-in ty "rust" kw env (xar-stbl-rust-dyn stbl "rust")))
-          (tname (xar-trait-pascal traw stbl kw))
-          (nm (xar-sanitize-ident mlow "rust" kw)))
+    (let* ((tlow (string-downcase traw))
+           (has-trait (not (null (xar-trait-form-of tlow stbl))))
+           (d (car (xar-filter (xar-impl-members impl)
+                     (lambda (m) (equal (string-downcase (xar-impl-member-name m)) mlow)))))
+           (tystr (xar-render-type-in ty "rust" kw env (xar-stbl-rust-dyn stbl "rust")))
+           (tname (xar-trait-pascal traw stbl kw))
+           (nm (xar-sanitize-ident mlow "rust" kw))
+           (target (if has-trait
+                     (cat "<" tystr " as " tname ">::" nm)
+                     (xar-impl-fn-name (cat (xar-impl-base-raw traw ty) "-" mlow) env stbl "rust" kw))))
       (bind (params has-ret ret) (xar-def-sig-parts d)
-        (bind (pn pt) (xar-prep-struct-fields-in params env (xar-stbl-rust-dyn stbl "rust") "rust" kw nil nil)
+        (bind (pn pt) (xar-prep-struct-fields-in params env stbl "rust" kw nil nil)
           (cat "// " (xar-sanitize-comment
                        (cat "Alien resolves trait method " mlow
                          " statically; this view forwards to the single impl.") t) "\n"
             "pub fn " nm "(" (xar-trait-params-str pn pt "Val" nil) ") -> "
-            (if has-ret (xar-render-type-in ret "rust" kw env (xar-stbl-rust-dyn stbl "rust")) "Val")
-            " {\n    <" tystr " as " tname ">::" nm "(" (string-join pn ", ") ")\n}\n\n"))))))
+            (if has-ret (xar-render-type-in ret "rust" kw env stbl) "Val")
+            " {\n    " target "(" (string-join pn ", ") ")\n}\n\n"))))))
 
 ;; Monomorphic Rust forwarders for one trait, emitted beside its last impl.
 (def xar-rust-trait-forwarders ((tlow str) env stbl) -> str
@@ -8820,10 +9189,13 @@
 
 ;; Render a Wave-T9C `(impl (Ord i64) ...)` declaration: the member bodies plus the idiomatic impl
 ;; bundle each target uses (Python class, frozen JS object, typed TS dictionary, Rust impl block).
+;; When a trait was never declared in this unit, Rust emits plain functions instead of inventing an
+;; `impl` block and TypeScript omits the undeclared interface annotation.
 (def xar-render-impl-env (f env stbl lang)
   (bind (traw ty) (xar-impl-hdr f)
     (let* ((kw (xar-env-kw env))
            (tlow (string-downcase traw))
+           (has-trait (not (null (xar-trait-form-of tlow stbl))))
            (tname (xar-trait-pascal traw stbl kw))
            (label (xar-impl-label tname ty))
            (ds (xar-impl-members f))
@@ -8847,13 +9219,17 @@
            (cat bodies "/** " note " @type {" tname "<" tystr ">} */\n"
              "const " label " = Object.freeze({" (if (null tbl) "" (cat " " (xar-impl-obj-entries tbl nil) " ")) "});\n\n" fwd)))
         ((equal lang "ts")
-         (let ((bodies (xar-render-impl-bodies renamed env stbl lang nil)))
+         (let ((bodies (xar-render-impl-bodies renamed env stbl lang nil))
+               (tann (if has-trait (cat ": " tname "<" tystr ">") "")))
            (cat bodies "/** " note " */\n"
-             "const " label ": " tname "<" tystr "> = {"
+             "const " label tann " = {"
              (if (null tbl) "" (cat " " (xar-impl-obj-entries tbl nil) " ")) "};\n\n" fwd)))
-        (t
+        (has-trait
          (cat "// " note "\nimpl " tname " for " tystr " {\n"
-           (xar-trim-trailing-blank (xar-render-impl-rust-items ds env stbl nil)) "}\n\n" fwd))))))
+           (xar-trim-trailing-blank (xar-render-impl-rust-items ds env stbl nil)) "}\n\n" fwd))
+        (t
+         (cat "// " note " (trait " tname " not declared in this unit)\n"
+           (xar-render-impl-bodies renamed env stbl "rust" nil) fwd))))))
 
 ;; Format typed Python dataclass field lines, defaulting untyped fields to `object`.
 (def xar-py-struct-fields (fs ts acc)
@@ -14100,6 +14476,15 @@
       (cat "// " (xar-sanitize-comment (xar-trait-note tname) nil) "\n"
         "type " tname (if (equal tv "") "" (cat "[" tv " any]")) " interface {\n" body "}\n\n"))))
 
+;; Resolve a per-impl function name in Go, applying the flattened inline-module prefix when the impl
+;; lives inside a non-sole module so dictionary methods and forwarders match the emitted definition.
+(def xar-go-mod-fn-name ((raw str) env stbl kw) -> str
+  (let ((cm (xar-env-curmod env))
+        (base (xar-go-sanitize-ident raw kw)))
+    (if (and (not (null cm)) (not (xar-go-sole-mod-p cm stbl)))
+      (xar-go-fix-head (cat (xar-go-mod-flat-pfx cm kw) "__" base) kw)
+      base)))
+
 ;; Emit the Go dictionary methods of one impl, each forwarding to the per-impl function that carries
 ;; the rendered body.
 (def xar-go-impl-methods (ds (recv str) (base str) env stbl kw (acc xar-StrList)) -> str
@@ -14107,7 +14492,7 @@
     (bytes-concat (reverse acc))
     (let* ((d (car ds))
            (mlow (string-downcase (xar-impl-member-name d)))
-           (fn (xar-go-sanitize-ident (cat base "-" mlow) kw)))
+           (fn (xar-go-mod-fn-name (cat base "-" mlow) env stbl kw)))
       (bind (params has-ret ret) (xar-def-sig-parts d)
         (xar-go-impl-methods (cdr ds) recv base env stbl kw
           (cons (cat "func (" recv ") " (xar-go-sanitize-ident mlow kw)
@@ -14125,33 +14510,52 @@
       (xar-go-any-params (cdr params) kw
         (cons (cat (xar-go-sanitize-ident (str psym) kw) " any") acc)))))
 
-;; Format one impl clause's arguments, asserting every parameter back to the type that impl declares.
-(def xar-go-assert-args (params env stbl kw (acc xar-StrList)) -> str
-  (if (not (pairp params))
+;; Format one impl clause's arguments using the forwarder's own parameter names `fnames`, asserting
+;; each argument to the type that impl declares so impls with different parameter names stay valid.
+(def xar-go-assert-args ((fnames xar-StrList) params env stbl kw (acc xar-StrList)) -> str
+  (if (or (null fnames) (not (pairp params)))
     (string-join (reverse acc) ", ")
-    (bind (psym has-ty ty) (xar-split-typed-item (car params))
-      (let ((nm (xar-go-sanitize-ident (str psym) kw)))
-        (xar-go-assert-args (cdr params) env stbl kw
+    (bind (_psym has-ty ty) (xar-split-typed-item (car params))
+      (let ((nm (car fnames)))
+        (xar-go-assert-args (cdr fnames) (cdr params) env stbl kw
           (cons (if has-ty (cat nm ".(" (xar-go-render-type ty kw env stbl) ")") nm) acc))))))
 
-;; Emit one `case int64:` clause per impl that a Go forwarder can test, the last impl staying
-;; unguarded so the forwarder always returns.
-(def xar-go-forwarder-clauses (defs (mlow str) (vn str) env stbl kw (acc xar-StrList)) -> str
+;; Emit one type-asserted `if` clause per impl in a Go multi-impl forwarder, adding a `len(...)`
+;; check for length-indexed vector impls and leaving the last impl unguarded.
+(def xar-go-forwarder-clauses (defs (mlow str) (fnames xar-StrList) (vn str) env stbl kw (acc xar-StrList)) -> str
   (if (null defs)
     (bytes-concat (reverse acc))
     (bind (traw ty) (xar-impl-hdr (car defs))
       (let* ((last (null (cdr defs)))
              (d (car (xar-filter (xar-impl-members (car defs))
                        (lambda (m) (equal (string-downcase (xar-impl-member-name m)) mlow)))))
-             (fn (xar-go-sanitize-ident (cat (xar-impl-base-raw traw ty) "-" mlow) kw)))
+             (fn (xar-go-mod-fn-name (cat (xar-impl-base-raw traw ty) "-" mlow) env stbl kw))
+             (gty (xar-go-render-type ty kw env stbl))
+             (vlen (xar-ty-sized-len ty))
+             (lchk (if (fx>= vlen 0) (cat " && len(" vn ".(" gty ")) == " (str vlen)) "")))
         (bind (params _hr _rt) (xar-def-sig-parts d)
-          (let ((call (cat fn "(" (xar-go-assert-args params env stbl kw nil) ")")))
-            (xar-go-forwarder-clauses (cdr defs) mlow vn env stbl kw
+          (let ((call (cat fn "(" (xar-go-assert-args fnames params env stbl kw nil) ")")))
+            (xar-go-forwarder-clauses (cdr defs) mlow fnames vn env stbl kw
               (cons (if last
                       (cat "\treturn " call "\n")
-                      (cat "\tif _, ok := " vn ".(" (xar-go-render-type ty kw env stbl) "); ok {\n"
+                      (cat "\tif _, ok := " vn ".(" gty "); ok" lchk " {\n"
                         "\t\treturn " call "\n\t}\n"))
                 acc))))))))
+
+;; Check whether every impl in `defs` renders the same Go return type for `mlow`; return that common
+;; type, or `"any"` when impls disagree (such as a method returning the trait's type parameter `a`).
+(def xar-go-common-ret-type (defs (mlow str) (cur str) env stbl kw) -> str
+  (if (null defs)
+    cur
+    (let ((d (car (xar-filter (xar-impl-members (car defs))
+                    (lambda (m) (equal (string-downcase (xar-impl-member-name m)) mlow))))))
+      (bind (_p has-ret ret) (xar-def-sig-parts d)
+        (let ((rty (if has-ret (xar-go-render-ret-type ret kw env stbl) "any")))
+          (cond
+            ((equal cur "") (xar-go-common-ret-type (cdr defs) mlow rty env stbl kw))
+            ((equal (xar-strip-blk-cmts cur) (xar-strip-blk-cmts rty))
+             (xar-go-common-ret-type (cdr defs) mlow cur env stbl kw))
+            (t "any")))))))
 
 ;; Emit the Go monomorphic forwarders of a trait: one package-level function per method, forwarding
 ;; to the single impl or asserting the implementing argument's type across several impls.
@@ -14178,24 +14582,28 @@
                                 ((null (cdr defs)) defs)
                                 ((equal vn "") (list (car defs)))
                                 (t defs)))
-                     (single (null (cdr ordered))))
+                     (single (null (cdr ordered)))
+                     (ret-s (if single
+                              (if has-ret (xar-go-render-ret-type ret kw env stbl) "any")
+                              (xar-go-common-ret-type ordered mlow "" env stbl kw))))
                 (cons (cat "// " (xar-sanitize-comment
                                    (cat "Alien resolves trait method " mlow
                                      " statically; this view forwards to the impls.") nil) "\n"
                         "func " (xar-go-sanitize-ident mlow kw) "("
                         (if single (xar-go-sig-params params env stbl kw nil nil) (xar-go-any-params params kw nil))
-                        ") " (if has-ret (xar-go-render-ret-type ret kw env stbl) "any") " {\n"
+                        ") " ret-s " {\n"
                         (if single
                           (cat "\treturn "
                             (bind (traw ty) (xar-impl-hdr (car ordered))
-                              (xar-go-sanitize-ident (cat (xar-impl-base-raw traw ty) "-" mlow) kw))
+                              (xar-go-mod-fn-name (cat (xar-impl-base-raw traw ty) "-" mlow) env stbl kw))
                             "(" vars ")\n")
-                          (xar-go-forwarder-clauses ordered mlow vn env stbl kw nil))
+                          (xar-go-forwarder-clauses ordered mlow names vn env stbl kw nil))
                         "}\n\n")
                   acc)))))))))
 
 ;; Render a Wave-T9C impl in Go: the per-impl functions, an empty dictionary type carrying the trait
-;; methods, a compile-time conformance check and the monomorphic forwarders.
+;; methods, a compile-time conformance check (when the trait is declared in this unit), and the
+;; monomorphic forwarders.
 (def xar-go-render-impl-env (f env stbl)
   (bind (traw ty) (xar-impl-hdr f)
     (let* ((kw (xar-env-kw env))
@@ -14208,7 +14616,9 @@
            (tf (xar-trait-form-of tlow stbl))
            (gen (if (null tf) nil (bind (_tr tyv) (xar-trait-hdr tf) (not (equal tyv "")))))
            (tystr (xar-go-render-type ty kw env stbl))
-           (conf (cat "var _ " tname (if gen (cat "[" tystr "]") "") " = " recv "{}\n\n"))
+           (conf (if (null tf)
+                   ""
+                   (cat "var _ " tname (if gen (cat "[" tystr "]") "") " = " recv "{}\n\n")))
            (fwd (if (xar-impl-is-last-p f (xar-trait-impls tlow stbl))
                   (xar-go-trait-forwarders (xar-trait-method-lows tf (xar-trait-impls tlow stbl))
                     tlow tf (xar-trait-impls tlow stbl) env stbl kw nil)
@@ -15658,7 +16068,9 @@
       (let* ((low (string-downcase raw))
              (cm (xar-erl-env-curmod env)))
         (cond
-          ((and (not (null cm)) (xar-mod-has-def-p cm low stbl))
+          ((and (not (null cm))
+                (or (xar-mod-has-def-p cm low stbl)
+                    (has (xar-erl-env-funs env) (cat cm "/" low))))
            (xar-erl-flat-fn-name raw cm kw stbl))
           ((let ((uq (xar-erl-env-unqual env)))
              (and (not (null uq)) (not (null (get uq low))) (xar-inline-mod-p (get uq low) stbl)))
@@ -17938,25 +18350,50 @@
       (cat doc ann "% " (xar-sanitize-comment (xar-trait-note tname) nil) "\n"
         (xar-erl-trait-callbacks (xar-trait-methods f) env stbl-tp kw tpset nil) "\n"))))
 
-;; Erlang guard testing one impl's concrete type, or `""` when the type has no cheap guard and the
-;; impl becomes the final catch-all clause.
-(def xar-erl-type-guard ((tlab str) (vn str)) -> str
+;; Append an Erlang first-element guard on `{al_vec, L}` containers so `(vec i64 4)` and
+;; `(f64-vec 4)` stay disjoint regardless of impl declaration order.
+(def xar-erl-vec-elem-guard ((base str) (vn str) (elem str)) -> str
   (cond
-    ((equal tlab "i64") (cat "is_integer(" vn ")"))
-    ((equal tlab "f64") (cat "is_float(" vn ")"))
-    ((equal tlab "bool") (cat "is_boolean(" vn ")"))
-    ((or (equal tlab "str") (equal tlab "list") (equal tlab "vec") (equal tlab "pvec"))
-     (cat "is_list(" vn ")"))
-    ((equal tlab "sym") (cat "is_atom(" vn ")"))
-    ((equal tlab "map") (cat "is_map(" vn ")"))
-    (t "")))
+    ((equal elem "f64") (cat base ", (element(2, " vn ") =:= [] orelse is_float(hd(element(2, " vn "))))"))
+    ((equal elem "i64") (cat base ", (element(2, " vn ") =:= [] orelse is_integer(hd(element(2, " vn "))))"))
+    ((equal elem "bool") (cat base ", (element(2, " vn ") =:= [] orelse is_boolean(hd(element(2, " vn "))))"))
+    ((equal elem "str") (cat base ", (element(2, " vn ") =:= [] orelse is_list(hd(element(2, " vn "))))"))
+    (t base)))
+
+;; Erlang guard testing one impl's concrete type (including `{al_vec, L}` vectors and length-indexed
+;; primitive/generic vectors), or `""` when the type has no cheap guard and becomes the catch-all.
+(def xar-erl-type-guard (ty (vn str)) -> str
+  (let ((tlab (xar-ty-head-label ty))
+        (vlen (xar-ty-sized-len ty))
+        (elem (xar-ty-elem-head ty)))
+    (cond
+      ((equal tlab "i64") (cat "is_integer(" vn ")"))
+      ((equal tlab "f64") (cat "is_float(" vn ")"))
+      ((equal tlab "bool") (cat "is_boolean(" vn ")"))
+      ((or (equal tlab "f64-vec") (equal tlab "f32-vec"))
+       (let* ((base (cat "is_tuple(" vn "), tuple_size(" vn ") =:= 2, element(1, " vn ") =:= al_vec, is_list(element(2, " vn "))"))
+              (lchk (if (fx>= vlen 0) (cat ", length(element(2, " vn ")) =:= " (str vlen)) "")))
+         (xar-erl-vec-elem-guard (cat base lchk) vn "f64")))
+      ((or (equal tlab "i64-vec") (equal tlab "i32-vec") (equal tlab "u8-vec"))
+       (let* ((base (cat "is_tuple(" vn "), tuple_size(" vn ") =:= 2, element(1, " vn ") =:= al_vec, is_list(element(2, " vn "))"))
+              (lchk (if (fx>= vlen 0) (cat ", length(element(2, " vn ")) =:= " (str vlen)) "")))
+         (xar-erl-vec-elem-guard (cat base lchk) vn "i64")))
+      ((or (equal tlab "vec") (equal tlab "pvec"))
+       (let* ((base (cat "is_tuple(" vn "), tuple_size(" vn ") =:= 2, element(1, " vn ") =:= al_vec, is_list(element(2, " vn "))"))
+              (lchk (if (fx>= vlen 0) (cat ", length(element(2, " vn ")) =:= " (str vlen)) "")))
+         (xar-erl-vec-elem-guard (cat base lchk) vn elem)))
+      ((or (equal tlab "str") (equal tlab "list"))
+       (cat "is_list(" vn ")"))
+      ((equal tlab "sym") (cat "is_atom(" vn ")"))
+      ((equal tlab "map") (cat "is_map(" vn ")"))
+      (t ""))))
 
 ;; Split Erlang impls into those with a guard and those without, so the unguarded one lands last.
 (def xar-erl-split-guarded (impls (vn str) acc-g acc-u)
   (if (null impls)
     (values (reverse acc-g) (reverse acc-u))
     (bind (_tr ty) (xar-impl-hdr (car impls))
-      (if (fx= (len (xar-erl-type-guard (xar-ty-head-label ty) vn)) 0)
+      (if (fx= (len (xar-erl-type-guard ty vn)) 0)
         (xar-erl-split-guarded (cdr impls) vn acc-g (cons (car impls) acc-u))
         (xar-erl-split-guarded (cdr impls) vn (cons (car impls) acc-g) acc-u)))))
 
@@ -17979,7 +18416,7 @@
     (bytes-concat (reverse acc))
     (bind (traw ty) (xar-impl-hdr (car impls))
       (let* ((last (null (cdr impls)))
-             (g (if last "" (xar-erl-type-guard (xar-ty-head-label ty) vn)))
+             (g (if last "" (xar-erl-type-guard ty vn)))
              (call (cat (xar-erl-flat-fn-name (cat (xar-impl-base-raw traw ty) "-" mlow) (get stbl "__erl_disp_mod") kw stbl)
                      "(" (string-join vars ", ") ")"))
              (head (cat nm "(" (string-join vars ", ") ")"
@@ -18896,17 +19333,55 @@
   (let ((mlow (string-downcase mraw)))
     (if (xar-trait-owns-method-p tlow mlow stbl) mraw (cat tlow "-" mlow))))
 
-;; Rename one impl member when its trait does not own the bare method name, so the C++ overload set
-;; never collides with a same-named ordinary function.
-(def xar-cpp-impl-member (d (tlow str) stbl)
-  (let ((mraw (xar-impl-member-name d)))
-    (if (xar-trait-owns-method-p tlow (string-downcase mraw) stbl)
-      d
-      (cons (car d) (cons (sym (xar-cpp-method-raw tlow mraw stbl)) (cddr d))))))
+;; Render one C++20 impl member's comment-stripped parameter-type list so overloads whose C++ types
+;; collapse (zero-arg methods or different-length `std::vector<T>` impls) can be detected.
+(def xar-cpp-member-ptys-loop (params kw env stbl (acc xar-StrList)) -> str
+  (if (not (pairp params))
+    (string-join (reverse acc) ",")
+    (bind (_ps has-ty ty) (xar-split-typed-item (car params))
+      (let ((ts (if has-ty (xar-strip-blk-cmts (xar-cpp-render-type ty kw env stbl)) "auto")))
+        (xar-cpp-member-ptys-loop (cdr params) kw env stbl (cons ts acc))))))
 
-;; Rename every member of an impl that needs a trait-qualified C++ name.
-(def xar-cpp-impl-members-named (f (tlow str) stbl)
-  (xar-map-list (xar-impl-members f) (lambda (d) (xar-cpp-impl-member d tlow stbl))))
+;; Canonical C++ overload signature key of an impl member (`name(T1,T2)` with `/* len=N */` stripped).
+(def xar-cpp-member-sig-key (d (tlow str) env stbl) -> str
+  (let ((base (xar-cpp-method-raw tlow (xar-impl-member-name d) stbl))
+        (kw (xar-env-kw env)))
+    (bind (params _hr _rt) (xar-def-sig-parts d)
+      (cat (string-downcase base) "(" (xar-cpp-member-ptys-loop params kw env stbl nil) ")"))))
+
+;; Check whether any member of one impl shares the given C++ overload signature key.
+(def xar-cpp-impl-has-sig-p (ds (sig str) (tlow str) env stbl) -> bool
+  (cond
+    ((null ds) nil)
+    ((equal (xar-cpp-member-sig-key (car ds) tlow env stbl) sig) t)
+    (t (xar-cpp-impl-has-sig-p (cdr ds) sig tlow env stbl))))
+
+;; True when an earlier impl of trait `tlow` (before `target`) already defines an overload with the
+;; same C++ parameter signature `sig`.
+(def xar-cpp-earlier-has-sig-p (impls target (sig str) (tlow str) env stbl) -> bool
+  (cond
+    ((null impls) nil)
+    ((equal (car impls) target) nil)
+    ((xar-cpp-impl-has-sig-p (xar-impl-members (car impls)) sig tlow env stbl) t)
+    (t (xar-cpp-earlier-has-sig-p (cdr impls) target sig tlow env stbl))))
+
+;; Rename one C++20 impl member when its trait does not own the bare method name, or when an earlier
+;; impl already claims the exact same C++ overload signature (such as zero-arg methods or sized
+;; vectors of different lengths sharing `std::vector<T>`).
+(def xar-cpp-impl-member-for (f d (tlow str) env stbl)
+  (let* ((mraw (xar-impl-member-name d))
+         (sig (xar-cpp-member-sig-key d tlow env stbl))
+         (collides (xar-cpp-earlier-has-sig-p (xar-trait-impls tlow stbl) f sig tlow env stbl)))
+    (cond
+      (collides
+       (bind (traw ty) (xar-impl-hdr f)
+         (xar-impl-member-rename (xar-impl-base-raw traw ty) d)))
+      ((xar-trait-owns-method-p tlow (string-downcase mraw) stbl) d)
+      (t (cons (car d) (cons (sym (xar-cpp-method-raw tlow mraw stbl)) (cddr d)))))))
+
+;; Rename every member of an impl that needs a trait-qualified or collision-disambiguated C++ name.
+(def xar-cpp-impl-members-named (f (tlow str) env stbl)
+  (xar-map-list (xar-impl-members f) (lambda (d) (xar-cpp-impl-member-for f d tlow env stbl))))
 
 ;; Emit one `{ m(x, y) } -> std::convertible_to<R>;` requirement per trait method.
 (def xar-cpp-concept-reqs (ms (tlow str) env stbl kw tpset (acc xar-StrList)) -> str
@@ -18936,7 +19411,7 @@
   (if (null impls)
     (bytes-concat (reverse acc))
     (xar-cpp-trait-impl-protos (cdr impls) tlow env stbl
-      (cons (xar-cpp-impl-protos (xar-cpp-impl-members-named (car impls) tlow stbl) env stbl nil) acc))))
+      (cons (xar-cpp-impl-protos (xar-cpp-impl-members-named (car impls) tlow env stbl) env stbl nil) acc))))
 
 ;; Prototypes of one impl's members.
 (def xar-cpp-impl-protos (ds env stbl (acc xar-StrList)) -> str
@@ -18976,7 +19451,7 @@
            (tlow (string-downcase traw))
            (cname (xar-cpp-trait-name traw stbl kw)))
       (cat "// " (xar-cpp-sanitize-comment (cat "Alien impl (" cname " " (xar-ty-expr-label ty) ")") nil) "\n"
-        (xar-cpp-render-impl-defs (xar-cpp-impl-members-named f tlow stbl) env stbl nil)))))
+        (xar-cpp-render-impl-defs (xar-cpp-impl-members-named f tlow env stbl) env stbl nil)))))
 
 ;; Render the member definitions of a C++20 impl as overloads of the trait method name.
 (def xar-cpp-render-impl-defs (ds env stbl (acc xar-StrList)) -> str
@@ -21676,6 +22151,42 @@
     ((symbolp ps) (reverse (cons (str ps) acc)))
     (t (reverse acc))))
 
+;; Check whether any type expression in a list mentions a template parameter in `tpset`.
+(def xar-ty-list-mentions-tpset-p (xs tpset) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xar-ty-mentions-tpset-p (car xs) tpset) t)
+    (t (xar-ty-list-mentions-tpset-p (cdr xs) tpset))))
+
+;; Check whether a raw type expression mentions any template type parameter in `tpset`, used by
+;; C++20 to wrap generic `std::function<...>` parameters in `std::type_identity_t<...>` so lambdas
+;; do not block template argument deduction.
+(def xar-ty-mentions-tpset-p (ty tpset) -> bool
+  (cond
+    ((null tpset) nil)
+    ((symbolp ty)
+     (bind (_isb nm) (xar-strip-bang (string-downcase (str ty)))
+       (has tpset nm)))
+    ((and (pairp ty) (symbolp (car ty)))
+     (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
+       (if (xar-str-eq2 hn "fn" "function")
+         (let ((args (cdr ty)))
+           (or (and (pairp args) (xar-ty-list-mentions-tpset-p (car args) tpset))
+               (and (pairp args) (pairp (cdr args))
+                    (xar-ty-mentions-tpset-p (cadr args) tpset))))
+         (xar-ty-list-mentions-tpset-p (cdr ty) tpset))))
+    ((pairp ty) (xar-ty-list-mentions-tpset-p ty tpset))
+    (t nil)))
+
+;; Render a C++20 parameter type, wrapping `std::function<...>` in `std::type_identity_t<...>` when
+;; it references an enclosing template parameter so callers can pass lambdas directly.
+(def xar-cpp-render-param-type (ty kw env stbl) -> str
+  (let* ((base (xar-cpp-render-type ty kw env stbl))
+         (tpset (xar-eff-tpset nil stbl)))
+    (if (and (xar-ty-is-fn-p ty) (not (null tpset)) (xar-ty-mentions-tpset-p ty tpset))
+      (cat "std::type_identity_t<" base ">")
+      base)))
+
 ;; Bind function or lambda parameters into C++20 scope, emitting `auto` for untyped params, typed
 ;; C++20 names when annotated, and the per-element type of a `&rest` tail its `std::vector<T>`
 ;; parameter is built from.
@@ -21697,7 +22208,7 @@
       ((pairp ps)
        (bind (sym has-ty ty has-pred pred) (xar-split-typed-param (car ps))
          (bind (nm env2) (xar-cpp-env-alloc-wild sym env)
-           (let* ((tys (if has-ty (xar-cpp-render-type ty kw env stbl) "auto"))
+           (let* ((tys (if has-ty (xar-cpp-render-param-type ty kw env stbl) "auto"))
                   (nacc-p (if has-pred (cons pred acc-p) acc-p))
                   (nacc-u (if (and has-ty (xar-ty-is-unique-p ty))
                             (cons (cat nm ": " (str ty)) acc-u)
@@ -23992,7 +24503,8 @@
          (need-tuple (or (xar-cpp-has-in-either prelude body "std::tuple")
                          (xar-str-contains-p body "std::make_tuple")))
          (need-tt (or (xar-str-contains-p prelude "std::is_") (xar-str-contains-p prelude "std::decay_t")
-                      (xar-str-contains-p prelude "std::enable_if_t") (xar-str-contains-p prelude "std::conditional_t")))
+                      (xar-str-contains-p prelude "std::enable_if_t") (xar-str-contains-p prelude "std::conditional_t")
+                      (xar-str-contains-p body "std::type_identity_t")))
          (need-concepts (xar-cpp-has-in-either prelude body "std::convertible_to")))
     (cat
       (if need-cmath "#include <cmath>\n" "")
@@ -29853,7 +30365,278 @@
                                                    " cmp=" (if cmp-ok "t" "nil")
                                                    " " (at edge 1)))))))))))))))))))))))))
 
-;; Dispatch one numbered self-test case (1..43) in an isolated temp directory for `--st-case` worker subprocesses.
+;; Alien fixture for W10-Render gap (a): multi-type-param same-trait calls, non-zero dispatch index,
+;; local let aliasing and shadowing, local method shadowing, concrete args, and 3-param + `!e`.
+(def xar-st-w10-a-src ()
+  (cat
+    "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n"
+    "(trait (Tag a) (tag-it ((k i64) (v a)) -> i64))\n"
+    "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n"
+    "(impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if (equal x y) 0 1)))\n"
+    "(impl (Tag i64) (def tag-it ((k i64) (v i64)) -> i64 (fx+ k v)))\n"
+    "(impl (Tag bool) (def tag-it ((k i64) (v bool)) -> i64 (if (equal v t) k 0)))\n"
+    "(def (both (a Ord) (b Ord)) ((x a) (y b)) -> i64\n"
+    "  (let ((z y))\n"
+    "    (fx+ (cmp x x) (fx+ (cmp y y) (fx+ (cmp z y) (cmp 5 2))))))\n"
+    "(def (both-tag (a Tag) (b Tag)) ((x a) (y b)) -> i64\n"
+    "  (fx+ (tag-it 1 x) (tag-it 2 y)))\n"
+    "(def (shadow-var (a Ord) (b Ord)) ((x a) (y b)) -> i64\n"
+    "  (let ((x y)) (cmp x x)))\n"
+    "(def (shadow-method (a Ord)) ((x a)) -> i64\n"
+    "  (let ((cmp (lambda ((u i64)) -> i64 (fx+ u 1)))) (cmp 5)))\n"
+    "(def (three-eff (a Ord) (b Ord) (c Ord) !e) ((x a) (y b) (z c)) -> i64 !e\n"
+    "  (fx+ (cmp x x) (fx+ (cmp y y) (cmp z z))))\n"
+    "(def main () -> i64\n"
+    "  (fx+ (both 10 t) (fx+ (both-tag 5 t) (fx+ (shadow-var 1 t) (fx+ (shadow-method 2) (three-eff 1 t 2))))))\n"))
+
+;; Alien fixture for W10-Render gap (b1): impl for an undeclared trait must never invent `impl Ghost`.
+(def xar-st-w10-b1-src ()
+  (cat
+    "(impl (Ghost i64) (def boo ((x i64)) -> i64 (fx+ x 1)))\n"
+    "(def main () -> i64 (boo 5))\n"))
+
+;; Alien fixture for W10-Render gap (b2): function-typed trait params (including Self-referencing fn
+;; types and repeated calls through a constrained generic) across Rust, C++20, Go, TS, Py, and Erl.
+(def xar-st-w10-b2-src ()
+  (cat
+    "(trait (Fold a)\n"
+    "  (fold1 ((x a) (f (fn (a i64) i64))) -> i64)\n"
+    "  (fold2 ((x a) (g (fn (i64) i64))) -> i64))\n"
+    "(impl (Fold i64)\n"
+    "  (def fold1 ((x i64) (f (fn (i64 i64) i64))) -> i64 (f x 1))\n"
+    "  (def fold2 ((x i64) (g (fn (i64) i64))) -> i64 (g x)))\n"
+    "(def (run-fold (a Fold)) ((x a) (f (fn (a i64) i64)) (g (fn (i64) i64))) -> i64\n"
+    "  (fx+ (fold1 x f) (fx+ (fold1 x f) (fold2 x g))))\n"
+    "(def main () -> i64\n"
+    "  (run-fold 5 (lambda ((a i64) (b i64)) -> i64 (fx+ a b)) (lambda ((n i64)) -> i64 (fx* n 2))))\n"))
+
+;; Alien fixture for W10-Render gap (c1): multi-method trait with different impl parameter names,
+;; polymorphic `-> a` return, and zero-arg method across C++20, Go, TS, Py, and Erl.
+(def xar-st-w10-c1-src ()
+  (cat
+    "(trait (Pick a)\n"
+    "  (choose ((a1 a) (a2 a)) -> a)\n"
+    "  (tag ((k i64) (v a)) -> i64)\n"
+    "  (zero () -> i64))\n"
+    "(impl (Pick i64)\n"
+    "  (def choose ((x i64) (y i64)) -> i64 (if (fx> x y) x y))\n"
+    "  (def tag ((k i64) (n i64)) -> i64 (fx+ k n))\n"
+    "  (def zero () -> i64 0))\n"
+    "(impl (Pick str)\n"
+    "  (def choose ((s1 str) (s2 str)) -> str s1)\n"
+    "  (def tag ((k i64) (s str)) -> i64 (fx+ k (len s)))\n"
+    "  (def zero () -> i64 1))\n"
+    "(def main () -> i64 (fx+ (choose 3 7) (fx+ (tag 1 \"hi\") (zero))))\n"))
+
+;; Alien fixture for W10-Render gap (c2): length-indexed vectors `(vec i64 4)`, `(f64-vec 4)`,
+;; `(f64-vec 8)`, and `i64` (with `(vec i64 4)` declared before `(f64-vec 4)`) plus constrained
+;; generic with `!e` and sized-vector parameters.
+(def xar-st-w10-c2-src ()
+  (cat
+    "(trait (Score a)\n"
+    "  (score ((x a)) -> i64)\n"
+    "  (pair-up ((x a) (v (f64-vec 4))) -> (vec a 2)))\n"
+    "(impl (Score (vec i64 4))\n"
+    "  (def score ((x (vec i64 4))) -> i64 (fx+ (at x 0) 100))\n"
+    "  (def pair-up ((x (vec i64 4)) (v (f64-vec 4))) -> (vec (vec i64 4) 2) (vec x x)))\n"
+    "(impl (Score (f64-vec 4))\n"
+    "  (def score ((x (f64-vec 4))) -> i64 (int (f64-vec-ref x 0)))\n"
+    "  (def pair-up ((x (f64-vec 4)) (v (f64-vec 4))) -> (vec (f64-vec 4) 2) (vec x v)))\n"
+    "(impl (Score (f64-vec 8))\n"
+    "  (def score ((x (f64-vec 8))) -> i64 (fx+ (int (f64-vec-ref x 0)) 10))\n"
+    "  (def pair-up ((x (f64-vec 8)) (v (f64-vec 4))) -> (vec (f64-vec 8) 2) (vec x x)))\n"
+    "(impl (Score i64)\n"
+    "  (def score ((x i64)) -> i64 (fx+ x 1000))\n"
+    "  (def pair-up ((x i64) (v (f64-vec 4))) -> (vec i64 2) (vec x x)))\n"
+    "(def (combo (a Score) !e) ((x a) (ws (f64-vec 4)) (xs (vec a 3))) -> i64 !e\n"
+    "  (fx+ (score x) (int (f64-vec-ref ws 0))))\n"
+    "(def main () -> i64\n"
+    "  (let ((v4 (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))\n"
+    "        (v8 (f64-vec-from-list (list 2.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))\n"
+    "        ((vi (vec i64 4)) (vec 3 4 5 6)))\n"
+    "    (fx+ (score v4) (fx+ (score v8) (fx+ (score vi) (score 4))))))\n"))
+
+;; Alien fixture for W10-Render gap (c3): inline module containing a trait, impl, and constrained def.
+(def xar-st-w10-c3-src ()
+  (cat
+    "(module m\n"
+    "  (export Ord cmp use-cmp)\n"
+    "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n"
+    "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n"
+    "  (def (use-cmp (a Ord)) ((x a) (y a)) -> i64 (cmp x y)))\n"
+    "(def main () -> i64 (m/use-cmp 5 3))\n"))
+
+;; Validate W10-Render gap (a) and (b1)/(b2) in Rust plus cross-backend checks on (b1)/(b2).
+(def xar-st-w10-ab-check (td) (!io !fs !exec)
+  (let* ((sa (xar-st-w10-a-src))
+         (sb1 (xar-st-w10-b1-src))
+         (sb2 (xar-st-w10-b2-src))
+         (pa (xar-parse-lisp sa))
+         (pb1 (xar-parse-lisp sb1))
+         (pb2 (xar-parse-lisp sb2)))
+    (if (or (null (car pa)) (null (car pb1)) (null (car pb2)))
+      (vec nil "parse error in w10 ab fixtures")
+      (bind (rsa _a1 _b1 _c1 _d1) (xar-render-program-src sa (cdr pa) "rust" nil)
+        (bind (rsb1 _a2 _b2 _c2 _d2) (xar-render-program-src sb1 (cdr pb1) "rust" nil)
+          (bind (gob1 _a3 _b3 _c3 _d3) (xar-render-go-program-src sb1 (cdr pb1) nil)
+            (bind (tsb1 _a4 _b4 _c4 _d4) (xar-render-program-src sb1 (cdr pb1) "ts" nil)
+              (bind (pyb1 _a5 _b5 _c5 _d5) (xar-render-program-src sb1 (cdr pb1) "py" nil)
+                (bind (rsb2 _a6 _b6 _c6 _d6) (xar-render-program-src sb2 (cdr pb2) "rust" nil)
+                  (bind (cppb2 _a7 _b7 _c7 _d7) (xar-render-program-src sb2 (cdr pb2) "cpp" nil)
+                    (let ((fa (xar-path-join td "w10_a.rs"))
+                          (fb1 (xar-path-join td "w10_b1.rs"))
+                          (fb2 (xar-path-join td "w10_b2.rs"))
+                          (fgb1 (xar-path-join td "w10_b1.go"))
+                          (ftb1 (xar-path-join td "w10_b1.ts")))
+                      (write-file fa rsa)
+                      (write-file fb1 rsb1)
+                      (write-file fb2 rsb2)
+                      (write-file fgb1 gob1)
+                      (write-file ftb1 tsb1)
+                      (bind (oka ea) (xar-validate-rust fa td)
+                        (bind (okb1 eb1) (xar-validate-rust fb1 td)
+                          (bind (okb2 eb2) (xar-validate-rust fb2 td)
+                            (bind (okcb2 ecb2) (xar-st-cpp-check-one td "w10_b2_cpp" cppb2)
+                              (bind (okgb1 egb1) (xar-validate-go fgb1)
+                                (bind (oktb1 etb1) (xar-validate-ts ftb1)
+                                  (xar-safe-unlink fa)
+                                  (xar-safe-unlink fb1)
+                                  (xar-safe-unlink fb2)
+                                  (xar-safe-unlink fgb1)
+                                  (xar-safe-unlink ftb1)
+                                  (let* ((a-txt (xar-has-all rsa
+                                                  "A::cmp(x.clone(), x.clone())"
+                                                  "B::cmp(y.clone(), y.clone())"
+                                                  "B::cmp(z.clone(), y.clone())"
+                                                  "cmp(5, 2)"
+                                                  "A::tag_it(1, x.clone())"
+                                                  "B::tag_it(2, y.clone())"
+                                                  "B::cmp(x_2.clone(), x_2.clone())"
+                                                  "cmp(5)"
+                                                  "C::cmp(z.clone(), z.clone())"))
+                                         (b1-txt (and (not (xar-str-contains-p rsb1 "impl Ghost"))
+                                                      (not (xar-str-contains-p rsb1 "as Ghost"))
+                                                      (xar-str-contains-p rsb1 "pub fn ghost_i64_boo")
+                                                      (not (xar-str-contains-p gob1 "var _ Ghost"))
+                                                      (not (xar-str-contains-p tsb1 ": Ghost<"))
+                                                      (not (xar-str-contains-p pyb1 "from typing import Protocol"))))
+                                         (b2-txt (and (xar-has-all rsb2
+                                                        "fn fold1(x: Self, f: impl Fn(Self, i64) -> i64) -> i64 where Self: Sized;"
+                                                        "fn fold2(x: Self, g: impl Fn(i64) -> i64) -> i64;"
+                                                        "A::fold1(x.clone(), &f)"
+                                                        "A::fold2(x.clone(), &g)")
+                                                      (not (xar-str-contains-p rsb2 "f.clone()"))
+                                                      (xar-str-contains-p cppb2 "std::type_identity_t<std::function<int64_t(A, int64_t)>>")))
+                                         (ok (and oka okb1 okb2 okcb2 okgb1 oktb1 a-txt b1-txt b2-txt)))
+                                    (vec ok (cat "a-rs=" (xar-okstr oka ea)
+                                                 " b1-rs=" (xar-okstr okb1 eb1)
+                                                 " b2-rs=" (xar-okstr okb2 eb2)
+                                                 " b2-cpp=" (xar-okstr okcb2 ecb2)
+                                                 " b1-go=" (xar-okstr okgb1 egb1)
+                                                 " b1-ts=" (xar-okstr oktb1 etb1)
+                                                 " a-txt=" (if a-txt "t" "nil")
+                                                 " b1-txt=" (if b1-txt "t" "nil")
+                                                 " b2-txt=" (if b2-txt "t" "nil")))))))))))))))))))))
+
+;; Validate W10-Render gap (c) across C++20, Go, TS, Py, JS, and Erlang including live 1120 runs.
+(def xar-st-w10-c-check (td) (!io !fs !exec)
+  (let* ((sc1 (xar-st-w10-c1-src))
+         (sc2 (xar-st-w10-c2-src))
+         (sc3 (xar-st-w10-c3-src))
+         (pc1 (xar-parse-lisp sc1))
+         (pc2 (xar-parse-lisp sc2))
+         (pc3 (xar-parse-lisp sc3)))
+    (if (or (null (car pc1)) (null (car pc2)) (null (car pc3)))
+      (vec nil "parse error in w10 c fixtures")
+      (bind (c1-cpp _a1 _b1 _c1 _d1) (xar-render-program-src sc1 (cdr pc1) "cpp" nil)
+        (bind (c1-go _a2 _b2 _c2 _d2) (xar-render-go-program-src sc1 (cdr pc1) nil)
+          (bind (c2-cpp _a3 _b3 _c3 _d3) (xar-render-program-src sc2 (cdr pc2) "cpp" nil)
+            (bind (c2-go _a4 _b4 _c4 _d4) (xar-render-go-program-src sc2 (cdr pc2) nil)
+              (bind (c2-ts _a5 _b5 _c5 _d5) (xar-render-program-src sc2 (cdr pc2) "ts" nil)
+                (bind (c2-py _a6 _b6 _c6 _d6) (xar-render-program-src sc2 (cdr pc2) "py" nil)
+                  (bind (c2-js _a7 _b7 _c7 _d7) (xar-render-program-src sc2 (cdr pc2) "js" nil)
+                    (bind (c2-erl _a8 _b8 _c8 _d8) (xar-render-program-src sc2 (cdr pc2) "erl" nil)
+                      (bind (c3-erl _a9 _b9 _c9 _d9) (xar-render-program-src sc3 (cdr pc3) "erl" nil)
+                        (bind (c3-go _a10 _b10 _c10 _d10) (xar-render-go-program-src sc3 (cdr pc3) nil)
+                          (let ((fg1 (xar-path-join td "w10_c1.go"))
+                                (fg2 (xar-path-join td "w10_c2.go"))
+                                (fg3 (xar-path-join td "w10_c3.go"))
+                                (ft2 (xar-path-join td "w10_c2.ts"))
+                                (fe2 (xar-path-join td "alien_mod.erl")))
+                            (write-file fg1 c1-go)
+                            (write-file fg2 c2-go)
+                            (write-file fg3 c3-go)
+                            (write-file ft2 c2-ts)
+                            (write-file fe2 c2-erl)
+                            (bind (okc1 ec1) (xar-st-cpp-check-one td "w10_c1_cpp" c1-cpp)
+                              (bind (okc2 ec2) (xar-st-cpp-check-one td "w10_c2_cpp" c2-cpp)
+                                (bind (okg1 eg1) (xar-validate-go fg1)
+                                  (bind (okg2 eg2) (xar-validate-go fg2)
+                                    (bind (okg3 eg3) (xar-validate-go fg3)
+                                      (bind (okt2 et2) (xar-validate-ts ft2)
+                                        (bind (oke2 ee2) (xar-validate-erl fe2 td)
+                                          (xar-safe-unlink fe2)
+                                          (xar-safe-unlink (xar-path-join td "alien_mod.beam"))
+                                          (write-file fe2 c3-erl)
+                                          (bind (oke3 ee3) (xar-validate-erl fe2 td)
+                                            (xar-safe-unlink fg1)
+                                            (xar-safe-unlink fg2)
+                                            (xar-safe-unlink fg3)
+                                            (xar-safe-unlink ft2)
+                                            (xar-safe-unlink fe2)
+                                            (xar-safe-unlink (xar-path-join td "alien_mod.beam"))
+                                            (let* ((nodeb (xar-which-cached "node" td))
+                                                   (jr (if (equal nodeb "")
+                                                         (progn (xar-skip "node" "w10-c2 node" (cat td "/x")) (list 0 "1120" ""))
+                                                         (sys-exec (list nodeb "-") (cat c2-js "\nconsole.log(String(main()));\n"))))
+                                                   (py-run (xar-st-run-py td "w10-c2 python" c2-py "print(main())\n" "1120"))
+                                                   (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) "1120")))
+                                                   (c1-txt (and (xar-has-all c1-go
+                                                                  "func choose(x any, y any) any {"
+                                                                  "return pickStrChoose(x.(string), y.(string))"
+                                                                  "return pickStrTag(k.(int64), n.(string))")
+                                                                (not (xar-str-contains-p c1-go "s1.(string)"))
+                                                                (xar-str-contains-p c1-cpp "pick_str_zero()")))
+                                                   (c2-txt (and (xar-has-all c2-ts
+                                                                  "x instanceof Float64Array && x.length === 4"
+                                                                  "x instanceof Float64Array && x.length === 8"
+                                                                  "Array.isArray(x) && x.length === 4")
+                                                                (xar-has-all c2-go
+                                                                  "len(x.([]float64 /* len=4 */)) == 4"
+                                                                  "len(x.([]float64 /* len=8 */)) == 8"
+                                                                  "func pairUp(x any, v any) any {")
+                                                                (xar-has-all c2-erl
+                                                                  "element(1, X) =:= al_vec"
+                                                                  "length(element(2, X)) =:= 4"
+                                                                  "length(element(2, X)) =:= 8"
+                                                                  "is_float(hd(element(2, X)))")
+                                                                (xar-str-contains-p c2-cpp "score_f64_vec_8_score")))
+                                                   (c3-txt (and (xar-str-contains-p c3-erl "m__cmp(X, Y).")
+                                                                (xar-str-contains-p c3-go "return m__ordI64Cmp(x, y)")))
+                                                   (ok (and okc1 okc2 okg1 okg2 okg3 okt2 oke2 oke3
+                                                            py-run js-run c1-txt c2-txt c3-txt)))
+                                              (vec ok (cat "c1-cpp=" (xar-okstr okc1 ec1)
+                                                           " c2-cpp=" (xar-okstr okc2 ec2)
+                                                           " g=" (xar-okstr okg1 eg1) "/" (xar-okstr okg2 eg2) "/" (xar-okstr okg3 eg3)
+                                                           " ts=" (xar-okstr okt2 et2)
+                                                           " erl=" (xar-okstr oke2 ee2) "/" (xar-okstr oke3 ee3)
+                                                           " py-run=" (if py-run "t" "nil")
+                                                           " js-run=" (if js-run "t" "nil")
+                                                           " txt=" (if c1-txt "t" "nil") "/" (if c2-txt "t" "nil") "/" (if c3-txt "t" "nil"))))))))))))))))))))))))))
+
+;; Self-test case 44: W10-Render gaps (a) Rust multi-type-param same-trait qualification, (b) no
+;; invented Rust impls for undeclared traits and `(fn ...)` trait params, and (c) multi-method,
+;; effect + trait, sized-vector dispatch, and module-scoped trait fixes across all backends.
+(def xar-st-w10-render-gaps (td) (!io !fs !exec)
+  (let* ((ab (xar-st-w10-ab-check td))
+         (cc (xar-st-w10-c-check td))
+         (ok (and (at ab 0) (at cc 0))))
+    (xar-st-report "w10-render-gaps" ok
+      (if ok
+        "Rust multi-tp same-trait + undeclared-trait + fn-param + C++20/Go/TS/Py/Erl multi-method/eff/sized-vec/module ok (py/js run=1120)"
+        (cat (at ab 1) " " (at cc 1))))))
+
+;; Dispatch one numbered self-test case (1..44) in an isolated temp directory for `--st-case` worker subprocesses.
 (def xar-st-run-one (idx td) (!io !fs !exec !try)
   (case idx
     (1 (xar-st-synthetic td))
@@ -29899,6 +30682,7 @@
     (41 (xar-st-cpp-regress td))
     (42 (xar-st-t9b-types-all-langs td))
     (43 (xar-st-t9c-traits-all-langs td))
+    (44 (xar-st-w10-render-gaps td))
     (else nil)))
 
 ;; Actor worker loop that executes assigned self-test case indices in isolated `--st-case` subprocesses and reports exit status and output to the coordinator.
@@ -29985,7 +30769,7 @@
             nil)
           (xar-st-collect (fx+ i 1) n td rmap (and all-ok (fx= rc 0)) (fx+ nskip skp)))))))
 
-;; Orchestrate all 43 built-in `--self-test` checks, report optional-tool skip counts and elapsed
+;; Orchestrate all 44 built-in `--self-test` checks, report optional-tool skip counts and elapsed
 ;; time, clean up the temp dir, and return exit code 0 or 1.
 (def xar-run-self-test () (!io !fs !exec !actors !try)
   (let ((td (xar-make-temp-dir)))
@@ -29999,11 +30783,11 @@
              (argv0 (car (sys-argv)))
              (self-exe (if (and (stringp argv0) (fx>= (string-find argv0 "/" 0) 0)) argv0 "/proc/self/exe"))
              ;; LPT order: float-literals (15) and new multi-tool suites first, then node+py tests, then instant tests
-             (order (list 15 41 40 42 43 38 39 37 35 36 32 33 34 6 10 12 16 21 22 28 29 30 31 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
+             (order (list 15 41 40 42 43 44 38 39 37 35 36 32 33 34 6 10 12 16 21 22 28 29 30 31 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
              (pids (xar-st-spawn-workers (self) self-exe td 6 nil)))
         (bind (rem pend active) (xar-st-dispatch-init pids order 0 (map))
           (let ((rmap (xar-st-pool-loop rem pend 6 (map) active)))
-            (bind (all-ok nskip) (xar-st-collect 1 43 td rmap t 0)
+            (bind (all-ok nskip) (xar-st-collect 1 44 td rmap t 0)
               (let ((ms (xar-format-ms (- (sys-time-ns) t0))))
                 (print (cat "SUMMARY: " (if all-ok "all checks PASS" "FAIL present")
                             "; SKIP=" (str nskip) " optional-tool checks skipped (not counted as PASS)"))
@@ -30175,8 +30959,8 @@
            (xar-err (cat "invalid --st-case index: " sidx))
            (let ((idx (int sidx)))
              (cond
-               ((or (fx< idx 1) (fx> idx 43))
-                (xar-err (cat "invalid --st-case index (expected 1..43): " sidx)))
+               ((or (fx< idx 1) (fx> idx 44))
+                (xar-err (cat "invalid --st-case index (expected 1..44): " sidx)))
                ((xar-st-run-one idx (nth 2 args)) 0)
                (t 1))))))
       (t

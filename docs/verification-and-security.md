@@ -123,7 +123,7 @@ Rust is widely respected for compile-time safety, and its borrow checker genuine
 | Array / vector bounds without runtime panics | Runtime bounds checks panic on out-of-bounds access | Provable in-bounds indexing via `requires` / refinements ([`set_len_spec`](../bench/verify/contracts_demo.lean#L1332), [`ref_set_same_spec`](../bench/verify/contracts_demo.lean#L1346)) with zero runtime panic |
 | Arbitrary postconditions & business invariants | Runtime `assert!` / `debug_assert!` or unit tests only | Automatically proved for **all inputs** via `--verify-native` or Lean 4 (`0 sorry`) |
 | Termination of recursive functions | Not checked (infinite loops compile) | Kernel-checked via `(decreases ...)` ([`countdown_spec`](../bench/verify/contracts_demo.lean#L1379)) |
-| Proof-carrying optimizer rewrites | Trusted LLVM backend (miscompilations are unchecked) | 53/53 E-graph laws kernel-checked + live Lean 4 [`AlienOptCert`](../tools/xa_opt.aln#L8708) certificates |
+| Proof-carrying optimizer rewrites | Trusted LLVM backend (miscompilations are unchecked) | 53/53 E-graph laws kernel-checked + live Lean 4 [`AlienOptCert`](../tools/xa_opt.aln#L8723) certificates |
 | Direct 1-to-1 Lean 4 extraction | Requires heavy external translation pipelines (e.g. Charon/Aeneas) and ownership modeling | Built into the compiler (`~4–6 ms`, zero Mathlib) |
 
 ### Real Extracted Theorems in This Repository
@@ -272,8 +272,8 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 - **512 Lean 4.36.0 kernel-checked security and guarantee theorems** (`0 sorry`, `0 sorryAx`).
 - **`53/53` audited E-graph laws** verified live against [`alien_opt_rules.lean`](../bench/verify/alien_opt_rules.lean) via [`opt_law_obligations.aln`](../bench/verify/opt_law_obligations.aln).
 - **Live IR gate**: Compiles [`bench/verify/verif_targets.aln`](../bench/verify/verif_targets.aln) through the AIR x86-64 pipeline at `-O1` and `-O2` (`xa-dump-air-lean-to` / `xa-dump-air-lean-o2-to`), renders every emitted instruction as a Lean 4 `RawEncCheck` obligation, and kernel-checks `AlienLiveIR.live_ir_encoding_valid` (an opcode the model does not cover becomes `.invalidOp` and fails closed). AIR-H/AIR-L/MIR CFG, SSA, P1 and R1–R4 invariants are machine-checked by [`alien-ir-verify`](../tools/xa_ir_verify.aln) `--file` and the post-RA checker, and AIR lowering and instruction selection are differentially tested.
-- **Live Opt-Cert gate**: Verifies live Lean 4 [`AlienOptCert`](../tools/xa_opt.aln#L8708) optimization certificates emitted by `alien-opt --emit-lean-proof`.
-- **Live `seccomp-bpf` Bytecode Parity gate**: Verifies that the 35-instruction filter built by the portable runtime routine [`rt_build_seccomp_bpf`](../src/xa_air_rt_w2_sb.aln#L2689) (its x86-64 arm in `src/xa_air_rt_w2_sb.aln`) matches Lean 4 **[Invariant 9](../bench/verify/alien_security_invariants.lean#L3221)** instruction for instruction.
+- **Live Opt-Cert gate**: Verifies live Lean 4 [`AlienOptCert`](../tools/xa_opt.aln#L8723) optimization certificates emitted by `alien-opt --emit-lean-proof`.
+- **Live `seccomp-bpf` Bytecode Parity gate**: Verifies that the 35-instruction filter built by the portable runtime routine [`rt_build_seccomp_bpf`](../src/xa_air_rt_w2_sb.aln#L2703) (its x86-64 arm in `src/xa_air_rt_w2_sb.aln`) matches Lean 4 **[Invariant 9](../bench/verify/alien_security_invariants.lean#L3221)** instruction for instruction.
 - **Live CFG/Encoder gates**: Cross-checks the x86-64 encoder's per-opcode sizing and, when GNU `as`/`objdump` are installed, its encodings against them across all opcodes `0..176`.
 
 ---
@@ -332,7 +332,7 @@ build/alien --file app.aln --opt --opt-stats --bin build/app
 - **Inter-procedural side-effect guards**: Prevents hoisting, reordering, or eliminating effectful expressions.
 - **Macro-calling functions untouched**: Because `alien-opt` operates on pre-expansion source, any `def`/`def-` that calls macros is left untouched.
 - **Zero `f64` rewrites**: All arithmetic laws require proven fixnum/integer operands, and the constant folder only folds integers. `0.0` and `-0.0` are kept distinct, and float literals are printed back verbatim as literals.
-- **Live Lean 4 certificates (`--emit-lean-proof`)**: Emits an [`AlienOptCert`](../tools/xa_opt.aln#L8708) Lean 4 proof artifact checkable by the Lean 4 kernel (automatically invoked and checked during `alien --verify --opt`).
+- **Live Lean 4 certificates (`--emit-lean-proof`)**: Emits an [`AlienOptCert`](../tools/xa_opt.aln#L8723) Lean 4 proof artifact checkable by the Lean 4 kernel (automatically invoked and checked during `alien --verify --opt`).
 
 ### Custom Agent Laws (`--opt-laws` / `--laws`)
 

@@ -39,6 +39,7 @@ func xaAirRtW2sData() any {
 		[]any{alSym("data"), "rt_d_w2s_ok", "string", "ok"},
 		[]any{alSym("data"), "rt_d_w2s_err", "string", "err"},
 		[]any{alSym("data"), "rt_d_w2s_jit_comp", "string", "xa-jit-compile"},
+		[]any{alSym("data"), "rt_d_w2s_jit_dem", "string", "xa-jit-compile-demand"},
 		[]any{alSym("data"), "rt_d_w2s_jit_sb", "string", "xa-jit-compile-sandbox"},
 		[]any{alSym("data"), "rt_d_w2s_msg_sb_fuel", "string", "Sandbox fuel limit exceeded"},
 		[]any{alSym("data"), "rt_d_w2s_msg_sb_mem", "string", "Sandbox memory limit exceeded"},
@@ -7309,6 +7310,7 @@ func xaAirRtW2sSbRoutines() any {
 							},
 						},
 					},
+					[]any{alSym("dem_clo"), alSym("val"), []any{alSym("i64->val"), 0}},
 				},
 				[]any{
 					alSym("if"),
@@ -7317,6 +7319,24 @@ func xaAirRtW2sSbRoutines() any {
 						alSym("progn"),
 						[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_w2s_msg_nojit"}},
 						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), alSym("call_name_cstr"), 0},
+					[]any{
+						alSym("set!"),
+						alSym("dem_clo"),
+						[]any{
+							alSym("call"),
+							"rt_find_export",
+							[]any{alSym("sym-addr"), "xa_exports_table"},
+							[]any{
+								alSym("+"),
+								[]any{alSym("-"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_w2s_jit_dem"}}, 2},
+								16,
+							},
+						},
 					},
 				},
 				[]any{
@@ -7485,30 +7505,65 @@ func xaAirRtW2sSbRoutines() any {
 						alSym("let*"),
 						[]any{
 							[]any{alSym("symalist"), alSym("val"), []any{alSym("call"), "rt_build_jit_symalist"}},
+							[]any{alSym("pkg"), alSym("val"), []any{nil}},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("!="), []any{alSym("val->i64"), alSym("dem_clo")}, 0},
 							[]any{
-								alSym("cargs"),
-								alSym("val"),
+								alSym("set!"),
+								alSym("pkg"),
 								[]any{
 									alSym("call"),
-									"rt_b_cons",
-									alSym("forms"),
+									"rt_apply_list",
+									alSym("dem_clo"),
 									[]any{
 										alSym("call"),
 										"rt_b_cons",
-										alSym("symalist"),
+										alSym("forms"),
 										[]any{
 											alSym("call"),
 											"rt_b_cons",
-											[]any{alSym("i64->val"), []any{alSym("shl"), alSym("jit_buf"), 3}},
-											[]any{nil},
+											alSym("symalist"),
+											[]any{
+												alSym("call"),
+												"rt_b_cons",
+												[]any{alSym("i64->val"), []any{alSym("shl"), alSym("jit_buf"), 3}},
+												[]any{
+													alSym("call"),
+													"rt_b_cons",
+													[]any{alSym("call"), "rt_w1s_str_from_cstr", alSym("call_name_cstr")},
+													[]any{nil},
+												},
+											},
 										},
 									},
 								},
 							},
 							[]any{
+								alSym("set!"),
 								alSym("pkg"),
-								alSym("val"),
-								[]any{alSym("call"), "rt_apply_list", alSym("comp_clo"), alSym("cargs")},
+								[]any{
+									alSym("call"),
+									"rt_apply_list",
+									alSym("comp_clo"),
+									[]any{
+										alSym("call"),
+										"rt_b_cons",
+										alSym("forms"),
+										[]any{
+											alSym("call"),
+											"rt_b_cons",
+											alSym("symalist"),
+											[]any{
+												alSym("call"),
+												"rt_b_cons",
+												[]any{alSym("i64->val"), []any{alSym("shl"), alSym("jit_buf"), 3}},
+												[]any{nil},
+											},
+										},
+									},
+								},
 							},
 						},
 						[]any{

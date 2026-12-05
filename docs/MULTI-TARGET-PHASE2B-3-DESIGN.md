@@ -8,7 +8,7 @@
   3. **Alien-First Scripting Rule (`AGENTS.md`)**: Every new repo-tracked orchestration script (`tools/scripts/mt-swarm.aln`, `tools/scripts/build-xcframework.aln`) is an executable Alien script (`#!/usr/bin/env alien-run`), NOT a `.sh` script.
   4. **Optional-Tool Policy**: Every external tool check (`node`, `bun`, `clang`, `llvm-readobj`, `llvm-objdump`, `cargo`) preflights tool availability and prints `[SKIP] <check>: <tool> not found` when absent; never silently omits or misreports a check as passing.
   5. Zero Apple private SPIs and zero raw `svc` instructions in any Apple Mach-O object; strict iOS compile-time rejection of `!jit`, `!exec`, `--out-elf`, and non-`--lib`, verified at emission level via `llvm-nm -u` and `llvm-objdump -d`.
-  6. All parallel workers respect the **16-worker budget (12 core + 4 reviews)**, use session-unique scratch dirs (`/tmp/alien-mt2-2db0613c/`, `/tmp/alien-mt-swarm-2db0613c/`), and push topic branches ONLY via explicit `refs/heads/<topic>:refs/heads/<topic>` refspecs.
+  6. All parallel workers respect the **16-worker budget (12 core + 4 reviews)**, use session-unique scratch dirs (`/tmp/alien-mt2-<session>/`, `/tmp/alien-mt-swarm-<session>/`), and push topic branches ONLY via explicit `refs/heads/<topic>:refs/heads/<topic>` refspecs.
 
 ---
 
@@ -292,7 +292,7 @@ Both `(extern-c ...)` and `(export-c ...)` support **0..16 parameters** via an e
   - Mirrors `exact/markdown/src/{offsets,block,inline,style,wire}.rs` verbatim for the LLP 1045 D2 dialect: UTF-16 code-unit offsets (including surrogate pairs for astral emoji), ATX headings, fenced code, blockquotes by depth, rules, unordered/ordered/task lists, GFM pipe tables, footnotes, code spans, `*`/`_` emphasis flanking rules, `~~` strikethrough, inline links, images, autolinks, bare `http(s)` URLs, backslash escapes, selection reveal (`MARKER`), hidden ranges, replacements, and canonical `wire::style` JSON (`{"p":[...],"s":[...],"h":[...],"r":[...]}`).
   - Exported C-ABI signature: `exact_md_style_wire(src_ptr: c-ptr, src_len: i64, has_reveal: bool, rev_start: i64, rev_end: i64, out_buf: c-ptr, out_cap: i64) -> i64` (returns written bytes, or `-needed_bytes` if `out_cap` insufficient — zero FFI heap ownership leaks!).
   - Compiles cleanly to BOTH `libexact_md_alien.a` + `exact_md_alien.h` (native x86-64 `--out-obj --lib -O2`) AND `exact_md_alien.wasm` (`--target wasm32-unknown-unknown --lib -O2`).
-- **Target-Conditioned Rust FFI Bridge & Benchmark Harness** (built in session-unique `/tmp/alien-mt2-2db0613c/exact-poc-bridge/`):
+- **Target-Conditioned Rust FFI Bridge & Benchmark Harness** (built in session-unique `/tmp/alien-mt2-<session>/exact-poc-bridge/`):
   - `build.rs` emits target-conditioned link directives (`#[cfg(target_os = "linux")]` → `pthread`; `#[cfg(target_os = "macos")]` → none needed beyond `libSystem`; `#[cfg(target_os = "windows")]` → `kernel32`/`ws2_32`/`bcrypt`).
   - Differential test matrix: 100% byte-for-byte JSON equality between Rust `exact_markdown::wire::style`, Alien native `libexact_md_alien.a` via Rust `extern "C"`, and Alien `exact_md_alien.wasm` via Node V8 + Bun JSC across dialect edge cases, malformed markdown, astral UTF-16 surrogates, selection reveals, AND real benchmark documents extracted from `exact/bench/markdown/docs.mjs`.
   - Emits full comparison table: cold/warm compile time, artifact size (`.a` & `.wasm`), and runtime µs/doc.

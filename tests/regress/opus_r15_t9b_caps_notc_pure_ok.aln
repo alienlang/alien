@@ -1,0 +1,29 @@
+;; regress: modes=o1,o2,gc64k,notc
+;; Audit b58437e6 High 3 control: `--no-typecheck` revokes the effect-tracked exemption, but only matters once an
+;; effectful closure escapes. With every stored callback pure, the same router, box and `wrap` dispatch still builds
+;; and runs identically with and without the type checker.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(data (Box !e) (HBox (h (fn (i64) i64 !e))) (NoBox (n i64)))
+
+;; A pure callback.
+(def inc ((x i64)) -> i64 (+ x 1))
+
+;; Hands its callback back.
+(def (wrap !e) ((f (fn (i64) i64 !e))) -> (fn (i64) i64 !e) !e f)
+
+;; Calls the router's handler.
+(def (dispatch !e) ((r (Router !e)) (x i64)) -> i64 !e (funcall (Router-h r) x))
+
+;; Runs a boxed callback through the generated accessor.
+(def (run-box !e) ((b (Box !e)) (x i64)) -> i64 !e (if (HBox-p b) (funcall (HBox-h b) x) (NoBox-n b)))
+
+;; An untyped dynamic call, legal in a pure function while no effectful closure escapes.
+(def apply-any ((h (fn (i64) i64)) (x i64)) -> i64 (funcall h x))
+
+(def main () -> (list i64)
+  (list (dispatch (make-Router inc) 1)
+        (run-box (HBox inc) 2)
+        (run-box (NoBox 7) 0)
+        (funcall (wrap inc) 3)
+        (apply-any (wrap inc) 4)))

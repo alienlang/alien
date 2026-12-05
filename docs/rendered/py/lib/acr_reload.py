@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 125 fns, 22 structs | 76 effectful]
+# [Alien pure view (python) | 125 fns, 22 structs | 77 effectful]
 # effects: spawn=5
 from __future__ import annotations
 from dataclasses import dataclass
@@ -1236,8 +1236,10 @@ def acr_reload____acr_rt_monotonic_ns(unused: int) -> int:
 def acr_reload__acr_monotonic_ns() -> int:
     return acr_reload____acr_rt_monotonic_ns(0)
 
-# Interpret an invocation inside the worker's exception boundary.
+# Interpret an invocation inside the worker's exception boundary. Callbacks are dynamic user code, so this
+# carries !dyn: the module then composes with programs or libraries holding escaping effectful closures.
 # local
+# !caps: !dyn
 def acr_reload__run_work[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K, X], op: AcrReload__WorkOp[S, Q, K, X]) -> res.Result[AcrReload__WorkValue[S, R], str]:
     match op:
         case AcrReload__DoCall(st, req):
@@ -1277,7 +1279,7 @@ def acr_reload__run_work[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K,
 
 # Run the operation once the server sent 'run, unless its exit was already queued, and report back.
 # local
-# !caps: (!io !actors !try)
+# !caps: (!io !actors !try !dyn)
 def acr_reload__work_run[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K, X], op: AcrReload__WorkOp[S, Q, K, X], to: AcrReload__ReloadSrvPid[S, Q, R, K, X], ref: int, deadline: int) -> str:
     __xar_msg = recv_timeout(0)  # recv-match
     if __xar_msg is None:
@@ -1302,7 +1304,7 @@ def acr_reload__work_run[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K,
 # (noproc) or dies before sending 'run ends it at once instead of leaving it parked until the deadline;
 # once running, the untrapped link kills it with its server.
 # local
-# !caps: (!io !actors !try)
+# !caps: (!io !actors !try !dyn)
 def acr_reload__work_loop[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K, X], op: AcrReload__WorkOp[S, Q, K, X], to: AcrReload__ReloadSrvPid[S, Q, R, K, X], ref: int, deadline: int) -> str:
     sup.trap_exit(True)
     sup.link(to)
@@ -1322,7 +1324,7 @@ def acr_reload__work_loop[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K
 # caught by the worker's own link); a failed spawn or send never escapes, since every server of this
 # version shares the dispatcher.
 # local
-# !caps: (!io !actors !try)
+# !caps: (!io !actors !try !dyn)
 def acr_reload__mod_dispatch[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K, X], op: AcrReload__WorkOp[S, Q, K, X], to: AcrReload__ReloadSrvPid[S, Q, R, K, X], ref: int, deadline: int) -> bool:
     r = xa_try(
         (lambda : (
@@ -1338,7 +1340,7 @@ def acr_reload__mod_dispatch[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R
 
 # Dispatch without invoking user code or waiting for another server's worker.
 # local
-# !caps: (!io !actors !try)
+# !caps: (!io !actors !try !dyn)
 def acr_reload__mod_actor_loop[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K, X]) -> str:
     __xar_msg = recv()  # recv-match
     match __xar_msg:
@@ -1355,7 +1357,7 @@ def acr_reload__mod_actor_loop[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q,
 # servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
 # dispatcher (and with it every other server on the version) down; the exit notices are discarded.
 # local
-# !caps: (!io !actors !try)
+# !caps: (!io !actors !try !dyn)
 def acr_reload__spawn_mod_actor[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K, X]) -> AcrReload__ModActorPid[S, Q, R, K, X]:
     return spawn((lambda : (sup.trap_exit(True), acr_reload__mod_actor_loop(spec))[-1]), None)
 
@@ -1591,7 +1593,8 @@ def acr_reload__reg_record_audit[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, 
     return al_bool((not (resp is None)))
 
 # Register an immutable version identity. Reusing a version name would invalidate saved entries.
-# !caps: (!io !actors !try)
+# Installing the spec's callbacks as dynamic code requires !dyn (as with grpc-route-unary).
+# !caps: (!io !actors !try !dyn)
 def acr_reload__reload_register_version[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, Q, R, K, X], spec: AcrReload__VersionSpec[S, Q, R, K, X]) -> res.Result[str, str]:
     vsn = acr_reload__versionspec_version(spec)
     mpid = acr_reload__spawn_mod_actor(spec)
@@ -1618,7 +1621,7 @@ def acr_reload__reload_register_version[S, Q, R, K, X](reg: AcrReload__ReloadReg
 
 # Verify the compiled artifact manifest/checksum alongside the registered in-process behavior.
 # This neither loads the XAO's code nor proves that the behavior was built from the artifact.
-# !caps: (!io !fs-ro !actors !try)
+# !caps: (!io !fs-ro !actors !try !dyn)
 def acr_reload__reload_load_xao_version[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, Q, R, K, X], spec: AcrReload__VersionSpec[S, Q, R, K, X], xao_path: str, expected_sha256: str | None, expected_arch: str | None) -> res.Result[AcrReload__XaoInfo, str]:
     vsn = acr_reload__versionspec_version(spec)
     __xar_m = acr_reload__reload_validate_xao_file(xao_path, expected_sha256, expected_arch)

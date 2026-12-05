@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 832 fns, 0 structs | 75 effectful]
+// [Alien pure view (go) | 833 fns, 0 structs | 75 effectful]
 // effects: sys-exec=25
 package alien
 
@@ -532,13 +532,48 @@ func xaoTraitNameP(x any) bool {
 	)
 }
 
-// Recognize a Wave-T9C constrained generic binder `(tyvar TraitName)` in a def header tail; a 1 or 3+ element list,
-// a non-symbol member, or a builtin type name in trait position is rejected so the whole header stays invalid.
+// Validate every trait name in a constrained generic binder `(tyvar Trait1 Trait2 ...)`, rejecting
+// non-trait names and duplicate trait bounds on the same type variable.
+// local
+func xaoTraitNamesValidLoop(xs any, seen any) bool {
+	if (xs == nil) {
+		return true
+	} else if (!pairp(xs)) {
+		return nil
+	} else if (!alTruthy(xaoTraitNameP(alHead(xs)))) {
+		return nil
+	} else {
+		low := stringDowncase(alStr(alHead(xs)))
+		if alHas(seen, low) {
+			return nil
+		} else {
+			return xaoTraitNamesValidLoop(alTail(xs), alPut(seen, low, true))
+		}
+	}
+}
+
+// Recognize a Wave-T9C constrained generic binder `(tyvar Trait1 ...)` in a def header tail; empty or
+// 1-element lists, non-symbol members, builtin types in trait position, or duplicate trait bounds are rejected.
 func xaoFnHdrConstraintP(x any) bool {
 	return alAnd(
-		xaoListLenEq(x, 2),
+		pairp(x),
 		func() any {
-			return alAnd(xaoNonNilSymP(alHead(x)), func() any { return xaoTraitNameP(alHead(alTail(x))) })
+			return alAnd(
+				xaoProperListP(x),
+				func() any {
+					return alAnd(
+						pairp(alTail(x)),
+						func() any {
+							return alAnd(
+								xaoNonNilSymP(alHead(x)),
+								func() any {
+									return xaoTraitNamesValidLoop(alTail(x), map[any]any{})
+								},
+							)
+						},
+					)
+				},
+			)
 		},
 	)
 }
@@ -26433,31 +26468,49 @@ func xaoStTestT9c(laws any, tmpDir any) any {
 													return alAnd(
 														xaoFnHdrValidP([]any{alSym("mix"), alSym("a"), []any{alSym("b"), alSym("ord")}, alSym("!e")}),
 														func() any {
-															return (alEqual(xaoFnHdrTparams([]any{alSym("mix"), alSym("a"), []any{alSym("b"), alSym("ord")}, alSym("!e")}), []any{alSym("a"), alSym("b")}) &&
-																alEqual(xaoFnHdrEparams([]any{alSym("mix"), alSym("a"), []any{alSym("b"), alSym("ord")}, alSym("!e")}), []any{alSym("!e")}) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("i64")}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("str")}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("bool")}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("vec")}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("map")}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("fn")}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("type")}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a")}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("ord"), alSym("extra")}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), nil}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), "Ord"}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), 7}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{[]any{alSym("a")}, alSym("ord")}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("!e"), alSym("ord")}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("!e")}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{true, alSym("ord")}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("i64"), alSym("ord")}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a/b"), alSym("ord")}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("m/Ord")}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{emptySym, alSym("ord")}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), emptySym}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("ord")}, []any{alSym("a"), alSym("show")}}) == nil) &&
-																(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("ord")}, alSym("a")}) == nil))
+															return alAnd(
+																alEqual(xaoFnHdrTparams([]any{alSym("mix"), alSym("a"), []any{alSym("b"), alSym("ord")}, alSym("!e")}), []any{alSym("a"), alSym("b")}),
+																func() any {
+																	return alAnd(
+																		alEqual(xaoFnHdrEparams([]any{alSym("mix"), alSym("a"), []any{alSym("b"), alSym("ord")}, alSym("!e")}), []any{alSym("!e")}),
+																		func() any {
+																			return alAnd(
+																				xaoFnHdrValidP([]any{alSym("rel"), []any{alSym("a"), alSym("eq"), alSym("ord")}}),
+																				func() any {
+																					return (alEqual(xaoFnHdrName([]any{alSym("rel"), []any{alSym("a"), alSym("eq"), alSym("ord")}, alSym("!e")}), alSym("rel")) &&
+																						alEqual(xaoFnHdrTparams([]any{alSym("rel"), []any{alSym("a"), alSym("eq"), alSym("ord")}, alSym("!e")}), []any{alSym("a")}) &&
+																						alEqual(xaoFnHdrEparams([]any{alSym("rel"), []any{alSym("a"), alSym("eq"), alSym("ord")}, alSym("!e")}), []any{alSym("!e")}) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("ord"), alSym("ord")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("ord"), alSym("i64")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("ord"), 7}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("i64")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("str")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("bool")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("vec")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("map")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("fn")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("type")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), nil}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), "Ord"}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), 7}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{[]any{alSym("a")}, alSym("ord")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("!e"), alSym("ord")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("!e")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{true, alSym("ord")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("i64"), alSym("ord")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a/b"), alSym("ord")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("m/Ord")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{emptySym, alSym("ord")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), emptySym}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("ord")}, []any{alSym("a"), alSym("show")}}) == nil) &&
+																						(xaoFnHdrValidP([]any{alSym("f"), []any{alSym("a"), alSym("ord")}, alSym("a")}) == nil))
+																				},
+																			)
+																		},
+																	)
+																},
+															)
 														},
 													)
 												},
@@ -26618,7 +26671,7 @@ func xaoStTestT9c(laws any, tmpDir any) any {
 	)
 	r6 := xaoStCheckProg(
 		"t9c-malformed-constraint-kept",
-		alCat("(def (bad-ty (a i64)) ((n i64)) -> i64 (fx+ n 0))\n", "(def (bad-arity (a Ord Extra)) ((n i64)) -> i64 (fx+ n 0))\n", "(def (bad-dup (a Ord) (a Show)) ((n i64)) -> i64 (fx+ n 0))\n"),
+		alCat("(def (bad-ty (a i64)) ((n i64)) -> i64 (fx+ n 0))\n", "(def (bad-dup-tr (a Ord Ord)) ((n i64)) -> i64 (fx+ n 0))\n", "(def (bad-dup (a Ord) (a Show)) ((n i64)) -> i64 (fx+ n 0))\n"),
 		[]any{
 			[]any{
 				alSym("def"),
@@ -26630,7 +26683,7 @@ func xaoStTestT9c(laws any, tmpDir any) any {
 			},
 			[]any{
 				alSym("def"),
-				[]any{alSym("bad-arity"), []any{alSym("a"), alSym("ord"), alSym("extra")}},
+				[]any{alSym("bad-dup-tr"), []any{alSym("a"), alSym("ord"), alSym("ord")}},
 				[]any{[]any{alSym("n"), alSym("i64")}},
 				alSym("->"),
 				alSym("i64"),
@@ -26643,6 +26696,78 @@ func xaoStTestT9c(laws any, tmpDir any) any {
 				alSym("->"),
 				alSym("i64"),
 				[]any{alSym("fx+"), alSym("n"), 0},
+			},
+		},
+		laws,
+	)
+	r6b := xaoStCheckProg(
+		"w10-t9c-multi-constraint-shadow-and-opt",
+		alCat("(trait (Eq a) (same ((x a) (y a)) -> bool))\n", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n", "(impl (Eq i64) (def same ((x i64) (y i64)) -> bool (= x y)))\n", "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n", "(def (fx+ (a Eq Ord)) ((x a) (y a)) -> i64 (if (same x y) (fx* 50 2) (cmp x y)))\n", "(def caller ((x i64)) -> i64 (fx+ x 0))\n"),
+		[]any{
+			[]any{
+				alSym("trait"),
+				[]any{alSym("eq"), alSym("a")},
+				[]any{
+					alSym("same"),
+					[]any{[]any{alSym("x"), alSym("a")}, []any{alSym("y"), alSym("a")}},
+					alSym("->"),
+					alSym("bool"),
+				},
+			},
+			[]any{
+				alSym("trait"),
+				[]any{alSym("ord"), alSym("a")},
+				[]any{
+					alSym("cmp"),
+					[]any{[]any{alSym("x"), alSym("a")}, []any{alSym("y"), alSym("a")}},
+					alSym("->"),
+					alSym("i64"),
+				},
+			},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("eq"), alSym("i64")},
+				[]any{
+					alSym("def"),
+					alSym("same"),
+					[]any{[]any{alSym("x"), alSym("i64")}, []any{alSym("y"), alSym("i64")}},
+					alSym("->"),
+					alSym("bool"),
+					[]any{alSym("="), alSym("x"), alSym("y")},
+				},
+			},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("ord"), alSym("i64")},
+				[]any{
+					alSym("def"),
+					alSym("cmp"),
+					[]any{[]any{alSym("x"), alSym("i64")}, []any{alSym("y"), alSym("i64")}},
+					alSym("->"),
+					alSym("i64"),
+					[]any{alSym("-"), alSym("x"), alSym("y")},
+				},
+			},
+			[]any{
+				alSym("def"),
+				[]any{alSym("fx+"), []any{alSym("a"), alSym("eq"), alSym("ord")}},
+				[]any{[]any{alSym("x"), alSym("a")}, []any{alSym("y"), alSym("a")}},
+				alSym("->"),
+				alSym("i64"),
+				[]any{
+					alSym("if"),
+					[]any{alSym("same"), alSym("x"), alSym("y")},
+					100,
+					[]any{alSym("cmp"), alSym("x"), alSym("y")},
+				},
+			},
+			[]any{
+				alSym("def"),
+				alSym("caller"),
+				[]any{[]any{alSym("x"), alSym("i64")}},
+				alSym("->"),
+				alSym("i64"),
+				[]any{alSym("fx+"), alSym("x"), 0},
 			},
 		},
 		laws,
@@ -26824,7 +26949,12 @@ func xaoStTestT9c(laws any, tmpDir any) any {
 									return alAnd(
 										r5,
 										func() any {
-											return alAnd(r6, func() any { return alAnd(r7, func() any { return r8 }) })
+											return alAnd(
+												r6,
+												func() any {
+													return alAnd(r6b, func() any { return alAnd(r7, func() any { return r8 }) })
+												},
+											)
 										},
 									)
 								},
