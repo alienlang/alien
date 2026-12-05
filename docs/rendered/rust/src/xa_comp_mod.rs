@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 877 fns, 0 structs | 107 effectful]
+// [Alien pure view (rust) | 903 fns, 0 structs | 107 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1731,18 +1731,15 @@ pub fn xa_par_preintern_case_cls(cls: Val, mod_: Val, stk: Val) -> Val {
     }
 }
 
-/// Read a pair head only when its length could match a special literal form.
+/// Classify a pair head for pre-interning: 1 for `quote`, 2 for `case`, else 0 (symbols are interned lowercased,
+/// so comparing the head symbol with `eq` matches the downcased-name test without building strings).
 pub fn xa_par_preintern_head(hd: Val) -> Val {
-    if symbolp(hd) {
-        let s = hd.to_string();
-        let n = s.len();
-        if ((n == 4) || (n == 5)) {
-            string_downcase(s)
-        } else {
-            ""
-        }
+    if al_eq(hd, sym("quote")) {
+        1
+    } else if al_eq(hd, sym("case")) {
+        2
     } else {
-        ""
+        0
     }
 }
 
@@ -1760,7 +1757,7 @@ pub fn xa_par_preintern_node(cur: Val, rem: Val, mod_: Val) -> Val {
         let hd = head(cur);
         let tl = tail(cur);
         let name = xa_par_preintern_head(hd);
-        if (name == "quote") {
+        if (name == 1) {
             xa_par_preintern_loop(rem, if pairp(tl) {
                 {
                     let qv = head(tl);
@@ -1781,7 +1778,7 @@ pub fn xa_par_preintern_node(cur: Val, rem: Val, mod_: Val) -> Val {
             } else {
                 mod_
             })
-        } else if ((name == "case") && pairp(tl)) {
+        } else if ((name == 2) && pairp(tl)) {
             let pr = xa_par_preintern_case_cls(tail(tl), mod_, cons(head(tl), rem));
             xa_par_preintern_loop(tail(pr), head(pr))
         } else {
@@ -11459,18 +11456,19 @@ pub fn xa_air_hook_mask_sym(sn0: Val, mask: Val) -> Val {
     }
 }
 
-/// Walk expanded forms only until all requested hooks are found. Keep the active subtree out of the worklist.
-pub fn xa_air_hook_mask_walk(x: Val, stk: Val, mask: Val, want: Val) -> Val {
+/// Walk expanded forms until all requested hooks are found, caching each symbol's name-only bits in `memo`.
+pub fn xa_air_hook_mask_walk(x: Val, stk: Val, mask: Val, want: Val, memo: Val) -> Val {
     if ((mask & want) == want) {
         mask
     } else if pairp(x) {
-        xa_air_hook_mask_walk(head(x), cons(tail(x), stk), mask, want)
+        xa_air_hook_mask_walk(head(x), cons(tail(x), stk), mask, want, memo)
     } else {
-        let next = (if symbolp(x) { xa_air_hook_mask_sym(string_downcase(x.to_string()), mask) } else { mask });
+        let hit = (if (symbolp(x) && (!x.is_none())) { memo.get(x) } else { 0 });
+        let bits = (if hit.is_none() { xa_air_hook_mask_sym(x.to_string(), 0) } else { hit });
         if stk.is_none() {
-            next
+            (mask | bits)
         } else {
-            xa_air_hook_mask_walk(head(stk), tail(stk), next, want)
+            xa_air_hook_mask_walk(head(stk), tail(stk), (mask | bits), want, (if hit.is_none() { map_put(memo, x, bits) } else { memo }))
         }
     }
 }
@@ -11480,7 +11478,7 @@ pub fn xa_air_needed_hook_mask(forms: Val, no_std_hooks_p: Val, has_user_std: Va
     if al_truthy(has_user_std) {
         0
     } else {
-        xa_air_hook_mask_walk(forms, None, 0, (if al_truthy(no_std_hooks_p) { 96 } else { 117 }))
+        xa_air_hook_mask_walk(forms, None, 0, (if al_truthy(no_std_hooks_p) { 96 } else { 117 }), HashMap::new())
     }
 }
 
@@ -11494,7 +11492,7 @@ pub fn xa_air_has_apply_loop(stk: Val) -> Val {
     } else {
         let e = head(stk);
         let rem = tail(stk);
-        if (symbolp(e) && (string_downcase(e.to_string()) == "apply")) {
+        if al_eq(e, sym("apply")) {
             true
         } else if pairp(e) {
             xa_air_has_apply_loop(cons(head(e), cons(tail(e), rem)))
@@ -15614,12 +15612,519 @@ pub fn xa_air_m4b_trampoline_ir() -> Val {
     )
 }
 
+/// Smallest cons-cell count for which a quoted datum skips startup construction and ships as a lazily fixed static
+/// image; it is far above every quote of the tools and benchmarks, so only compiler-sized runtime ASTs qualify.
+pub fn xa_qs_min_cells() -> Val {
+    1024
+}
+
+/// True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
+pub fn xa_qs_marker_p(hd: Val) -> Val {
+    if symbolp(hd) {
+        if (!hd.is_none()) {
+            {
+                let s = hd.to_string();
+                ((s == "__xa_vec_lit") || (s == "__xa_map_lit"))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Count the cons cells of the quoted data on the work stack `stk` while every atom has a static encoding (nil,
+/// numbers, strings, symbols); -1 at the first vector or map literal or other value.
+pub fn xa_qs_cells_loop(stk: Val, n: Val) -> Val {
+    if stk.is_none() {
+        n
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if x.is_none() {
+            xa_qs_cells_loop(rem, n)
+        } else if pairp(x) {
+            if al_truthy(xa_qs_marker_p(head(x))) {
+                -1
+            } else {
+                xa_qs_cells_loop(cons(head(x), cons(tail(x), rem)), al_wrap((n + 1)))
+            }
+        } else if (numberp(x) || f64p(x) || stringp(x) || symbolp(x)) {
+            xa_qs_cells_loop(rem, n)
+        } else {
+            -1
+        }
+    }
+}
+
+/// True when quoted datum `qv` ships as a lazily fixed static image: an encodable pair of at least
+/// `xa-qs-min-cells` cells.
+pub fn xa_qs_static_p(qv: Val) -> Val {
+    (pairp(qv) && (xa_qs_cells_loop(vec![qv], 0) >= xa_qs_min_cells()))
+}
+
+/// `(slot-label . descriptor-label)` pairs for the static quotes one function compile added to the quote list `qs`
+/// (its entries in front of the pre-compile list `old`).
+pub fn xa_qs_new_lbls(qs: Val, old: Val, mod_: Val, acc: Val) -> Val {
+    if (qs.is_none() || al_eq(qs, old)) {
+        acc
+    } else {
+        let ent = head(qs);
+        xa_qs_new_lbls(tail(qs), old, mod_, if al_truthy(xa_qs_static_p(tail(ent))) {
+            cons(cons(xa_obj_sym("xq_", head(ent), mod_), xa_obj_sym("xqd_", head(ent), mod_)), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Descriptor label paired with static quote slot label `s` in `lbls`, else nil.
+pub fn xa_qs_lbl_desc(s: Val, lbls: Val) -> Val {
+    if lbls.is_none() {
+        None
+    } else if (s == head(head(lbls))) {
+        tail(head(lbls))
+    } else {
+        xa_qs_lbl_desc(s, tail(lbls))
+    }
+}
+
+/// Descriptor label of the first static quote slot among an instruction's operands `ops`, else nil.
+pub fn xa_qs_ins_desc(ops: Val, lbls: Val) -> Val {
+    if (!pairp(ops)) {
+        None
+    } else if stringp(head(ops)) {
+        let d = xa_qs_lbl_desc(head(ops), lbls);
+        if d.is_none() {
+            xa_qs_ins_desc(tail(ops), lbls)
+        } else {
+            d
+        }
+    } else {
+        xa_qs_ins_desc(tail(ops), lbls)
+    }
+}
+
+/// Rewrite one function's final IR so every instruction touching a static quote slot first runs
+/// `push rdi; lea rdi, [descriptor]; call xa_qs_chk; pop rdi`, which leaves the flags and all registers intact.
+pub fn xa_qs_rewrite_ir(ir: Val, lbls: Val, acc: Val) -> Val {
+    if ir.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(ir);
+        let d = (if pairp(ins) { xa_qs_ins_desc(tail(ins), lbls) } else { None });
+        xa_qs_rewrite_ir(tail(ir), lbls, cons(
+            ins,
+            if d.is_none() {
+                acc
+            } else {
+                cons(vec![19, 7], cons(vec![9, "xa_qs_chk"], cons(vec![15, 7, d], cons(vec![18, 7], acc))))
+            }
+        ))
+    }
+}
+
+/// Shared source-table index for `lbl`, returning #(word nidx back st) with the field word `(index << 3) | tag`;
+/// `st` is #(mod src-map src-rev nsrc header-word).
+pub fn xa_qs_src_word(lbl: Val, tag: Val, nidx: Val, back: Val, st: Val) -> Val {
+    let hit = xa_sb_get_val(lbl, al_at(st, 1));
+    if hit.is_none() {
+        let idx = al_at(st, 3);
+        vec![
+            (al_wrap((idx << 3)) | tag),
+            nidx,
+            back,
+            vec![
+                al_at(st, 0),
+                xa_sb_put(lbl, idx, al_at(st, 1)),
+                cons(lbl, al_at(st, 2)),
+                al_wrap((idx + 1)),
+                al_at(st, 4)
+            ]
+        ]
+    } else {
+        vec![(al_wrap((hit << 3)) | tag), nidx, back, st]
+    }
+}
+
+/// Encode one image field: a pair takes the next cell index (queued on `back`), nil and fixnums are literal words,
+/// and other atoms become source placeholders (interning symbols, strings and bignums exactly like
+/// `xa-init-preintern-qval`, and adding one eager quote per f64 atom). Returns #(word nidx back st).
+pub fn xa_qs_enc(x: Val, nidx: Val, back: Val, st: Val) -> Val {
+    if x.is_none() {
+        vec![7, nidx, back, st]
+    } else if pairp(x) {
+        vec![al_wrap((al_wrap((nidx * 24)) + 1)), al_wrap((nidx + 1)), cons(x, back), st]
+    } else if f64p(x) {
+        let pr = xa_cmod_add_quote(x, al_at(st, 0));
+        xa_qs_src_word(xa_obj_sym("xq_", head(pr), tail(pr)), 2, nidx, back, map_put(st, 0, tail(pr)))
+    } else if numberp(x) {
+        if al_truthy(xa_fixnum_fits(x)) {
+            vec![(x * 8), nidx, back, st]
+        } else {
+            let pr = xa_cmod_intern_big(x.to_string(), al_at(st, 0));
+            xa_qs_src_word(xa_obj_sym("xbig_", head(pr), tail(pr)), 2, nidx, back, map_put(st, 0, tail(pr)))
+        }
+    } else if stringp(x) {
+        if (x.len() == 0) {
+            xa_qs_src_word("rt_val_empty_str", 2, nidx, back, st)
+        } else {
+            let pr = xa_cmod_intern_str(x, al_at(st, 0));
+            xa_qs_src_word(xa_obj_sym("xstr_", head(pr), tail(pr)), 4, nidx, back, map_put(st, 0, tail(pr)))
+        }
+    } else {
+        let low = string_downcase(x.to_string());
+        if (low == "t") {
+            xa_qs_src_word("rt_val_t", 2, nidx, back, st)
+        } else {
+            let pr = xa_cmod_intern_sym(low, al_at(st, 0));
+            xa_qs_src_word(xa_obj_sym("xsym_", head(pr), tail(pr)), 2, nidx, back, map_put(st, 0, tail(pr)))
+        }
+    }
+}
+
+/// Little-endian 8-byte image word for `w`; a tagged fixnum word may leave the fixnum range, so wide values are
+/// split into two's-complement 32-bit halves exactly like `xa-push-u64-raw`.
+pub fn xa_qs_word_bytes(w: Val) -> Val {
+    if ((w >= -1152921504606846976) && (w <= 1152921504606846975)) {
+        bytes_u64(w)
+    } else {
+        let lo = al_mod(w, 4294967296);
+        let hi = al_mod(al_div((w - lo), 4294967296), 4294967296);
+        bytes_concat(vec![bytes_u32(lo), bytes_u32(hi)])
+    }
+}
+
+/// Emit image cells in index order from the FIFO `front` / `back` (back reversed) of queued pairs, returning
+/// #(reversed-8-byte-words next-cell-index st); each cell is the pair header word, its car and its cdr.
+pub fn xa_qs_img_loop(front: Val, back: Val, nidx: Val, acc: Val, st: Val) -> Val {
+    if pairp(front) {
+        let p = head(front);
+        let rc = xa_qs_enc(head(p), nidx, back, st);
+        let rd = xa_qs_enc(tail(p), al_at(rc, 1), al_at(rc, 2), al_at(rc, 3));
+        let st2 = al_at(rd, 3);
+        xa_qs_img_loop(tail(front), al_at(rd, 2), al_at(rd, 1), cons(xa_qs_word_bytes(al_at(rd, 0)), cons(xa_qs_word_bytes(al_at(rc, 0)), cons(al_at(st2, 4), acc))), st2)
+    } else if pairp(back) {
+        xa_qs_img_loop(reverse(back), None, nidx, acc, st)
+    } else {
+        vec![acc, nidx, st]
+    }
+}
+
+/// Encode every static quote of `sq` (`(qid . datum)` entries in emission order, root pair at cell 0), returning
+/// #(image-records st) with forward `(qid bytes ncells)` records.
+pub fn xa_qs_images_loop(sq: Val, acc: Val, st: Val) -> Val {
+    if sq.is_none() {
+        vec![reverse(acc), st]
+    } else {
+        let ent = head(sq);
+        let r = xa_qs_img_loop(vec![tail(ent)], None, 1, None, st);
+        xa_qs_images_loop(tail(sq), cons(vec![head(ent), bytes_concat(reverse(al_at(r, 0))), al_at(r, 1)], acc), al_at(r, 2))
+    }
+}
+
+/// Static quote entries of the emission-ordered quote list `rquos`, kept in order.
+pub fn xa_qs_static_quos(rquos: Val, acc: Val) -> Val {
+    if rquos.is_none() {
+        reverse(acc)
+    } else if al_truthy(xa_qs_static_p(tail(head(rquos)))) {
+        xa_qs_static_quos(tail(rquos), cons(head(rquos), acc))
+    } else {
+        xa_qs_static_quos(tail(rquos), acc)
+    }
+}
+
+/// True when quote id `qid` belongs to one of the static entries `sq`.
+pub fn xa_qs_qid_in_p(qid: Val, sq: Val) -> Val {
+    if sq.is_none() {
+        None
+    } else if (qid == head(head(sq))) {
+        true
+    } else {
+        xa_qs_qid_in_p(qid, tail(sq))
+    }
+}
+
+/// The emission-ordered quote list `rquos` without the static entries `sq`: the quotes `xa_init_program` builds.
+pub fn xa_qs_eager_quos(rquos: Val, sq: Val, acc: Val) -> Val {
+    if rquos.is_none() {
+        reverse(acc)
+    } else if al_truthy(xa_qs_qid_in_p(head(head(rquos)), sq)) {
+        xa_qs_eager_quos(tail(rquos), sq, acc)
+    } else {
+        xa_qs_eager_quos(tail(rquos), sq, cons(head(rquos), acc))
+    }
+}
+
+/// Prepend the 8-aligned image records of `imgs` onto the reversed data accumulator `acc`.
+pub fn xa_qs_img_items(imgs: Val, mod_: Val, acc: Val) -> Val {
+    if imgs.is_none() {
+        acc
+    } else {
+        let im = head(imgs);
+        xa_qs_img_items(tail(imgs), mod_, cons(vec![48, nth(1, im)], cons(vec![0, xa_obj_sym("xqi_", head(im), mod_)], cons(vec![50], acc))))
+    }
+}
+
+/// Prepend one 40-byte descriptor per image (flag, spin lock, image address, cell count, quote slot address).
+pub fn xa_qs_desc_items(imgs: Val, mod_: Val, acc: Val) -> Val {
+    if imgs.is_none() {
+        acc
+    } else {
+        let qid = head(head(imgs));
+        xa_qs_desc_items(tail(imgs), mod_, {
+            let __th_1 = acc;
+            let __th_2 = cons(vec![0, xa_obj_sym("xqd_", qid, mod_)], __th_1);
+            let __th_3 = cons(vec![46, 0], __th_2);
+            let __th_4 = cons(vec![46, 0], __th_3);
+            let __th_5 = cons(vec![47, xa_obj_sym("xqi_", qid, mod_)], __th_4);
+            let __th_6 = cons(vec![46, nth(2, head(imgs))], __th_5);
+            cons(vec![47, xa_obj_sym("xq_", qid, mod_)], __th_6)
+        })
+    }
+}
+
+/// Prepend the source table entries (labels in index order) onto `acc`.
+pub fn xa_qs_src_items(lbls: Val, acc: Val) -> Val {
+    if lbls.is_none() {
+        acc
+    } else {
+        xa_qs_src_items(tail(lbls), cons(vec![47, head(lbls)], acc))
+    }
+}
+
+/// User-data records of the static images, appended after the ordinary user data: images, descriptors and the
+/// source table, bracketed by the `xa_qs_lo` / `xa_qs_hi` range that the startup pre-COW helper write-faults.
+pub fn xa_qs_data(imgs: Val, srcs: Val, mod_: Val) -> Val {
+    reverse(
+        {
+            let __th_1 = vec![vec![0, "xa_qs_lo"], vec![50]];
+            let __th_2 = xa_qs_img_items(imgs, mod_, __th_1);
+            let __th_3 = cons(vec![50], __th_2);
+            let __th_4 = xa_qs_desc_items(imgs, mod_, __th_3);
+            let __th_5 = cons(vec![0, "xa_qs_src"], __th_4);
+            let __th_6 = xa_qs_src_items(srcs, __th_5);
+            cons(vec![0, "xa_qs_hi"], __th_6)
+        }
+    )
+}
+
+/// Append one field fix of `xa_qs_fix` for the word at `[rdx+off]` (rsi = image base, r8 = source table): tag 1
+/// relocates a cell pointer, tag 2 loads the source slot, tag 4 tags the source string address; other words stay.
+pub fn xa_qs_fix_field_ir(off: Val, sfx: Val, acc: Val) -> Val {
+    let la = concat(".Lxa_qs_fa", sfx);
+    let lb = concat(".Lxa_qs_fb", sfx);
+    let le = concat(".Lxa_qs_fe", sfx);
+    xa_asm(
+        acc,
+        mov_rm(0, 2, off),
+        mov_rr(9, 0),
+        and_ri(9, 7),
+        cmp_ri(9, 1),
+        jcc("ne", la),
+        add_rr(0, 6),
+        mov_mr(2, off, 0),
+        jmp(le),
+        label(la),
+        cmp_ri(9, 2),
+        jcc("ne", lb),
+        shr_ri(0, 3),
+        mov_rx64(0, 8, 0),
+        mov_rm(0, 0, 0),
+        mov_mr(2, off, 0),
+        jmp(le),
+        label(lb),
+        cmp_ri(9, 4),
+        jcc("ne", le),
+        shr_ri(0, 3),
+        mov_rx64(0, 8, 0),
+        add_ri(0, 2),
+        mov_mr(2, off, 0),
+        label(le)
+    )
+}
+
+/// Raw `xa_qs_chk` / `xa_qs_fix` routines (forward IR). `xa_qs_chk` (rdi = descriptor) returns at once when the
+/// descriptor flag is set; otherwise it takes the descriptor's spin lock, runs `xa_qs_fix` unless another thread
+/// already did, publishes the flag and unlocks, saving the flags and every register it touches. `xa_qs_fix` fixes
+/// every car and cdr of the image, then stores the tagged root (image + 1) into the quote slot.
+pub fn xa_qs_routines_ir() -> Val {
+    let pushfq = bytes_byte(156);
+    let popfq = bytes_byte(157);
+    let a0 = xa_asm(
+        None,
+        label("xa_qs_chk"),
+        ascii(pushfq),
+        push(0),
+        mov_rm(0, 7, 0),
+        test_rr(0, 0),
+        jcc("e", ".Lxa_qs_slow"),
+        pop(0),
+        ascii(popfq),
+        ret(),
+        label(".Lxa_qs_slow"),
+        push(1),
+        push(2),
+        push(6),
+        push(8),
+        push(9),
+        push(10),
+        push(11),
+        label(".Lxa_qs_retry"),
+        mov_rm(0, 7, 0),
+        test_rr(0, 0),
+        jcc("ne", ".Lxa_qs_out"),
+        mov_ri(0, 0),
+        mov_ri(1, 1),
+        lock_cmpxchg_mr(7, 8, 1),
+        jcc("ne", ".Lxa_qs_spin"),
+        mov_rm(0, 7, 0),
+        test_rr(0, 0),
+        jcc("ne", ".Lxa_qs_unlock"),
+        call("xa_qs_fix"),
+        mov_ri(0, 1),
+        mov_mr(7, 0, 0),
+        label(".Lxa_qs_unlock"),
+        mov_ri(0, 0),
+        mov_mr(7, 8, 0),
+        jmp(".Lxa_qs_out"),
+        label(".Lxa_qs_spin"),
+        pause(),
+        jmp(".Lxa_qs_retry"),
+        label(".Lxa_qs_out"),
+        pop(11),
+        pop(10),
+        pop(9),
+        pop(8),
+        pop(6),
+        pop(2),
+        pop(1),
+        pop(0),
+        ascii(popfq),
+        ret(),
+        label("xa_qs_fix"),
+        mov_rm(6, 7, 16),
+        mov_rm(1, 7, 24),
+        lea_rm(2, 6, 8),
+        lea_rip(8, "xa_qs_src"),
+        label(".Lxa_qs_cell"),
+        test_rr(1, 1),
+        jcc("e", ".Lxa_qs_done")
+    );
+    let a1 = xa_qs_fix_field_ir(8, "d", xa_qs_fix_field_ir(0, "a", a0));
+    reverse(
+        xa_asm(
+            a1,
+            add_ri(2, 24),
+            sub_ri(1, 1),
+            jmp(".Lxa_qs_cell"),
+            label(".Lxa_qs_done"),
+            mov_rm(0, 7, 32),
+            lea_rm(9, 6, 1),
+            mov_mr(0, 0, 9),
+            ret()
+        )
+    )
+}
+
+/// Startup IR run first in `xa_init_program` when static images exist (skipped for sandbox workers and under
+/// ALIEN_NO_PREFAULT=1): a kind-1 runtime helper write-faults the image range `[xa_qs_lo, xa_qs_hi)` with
+/// value-preserving CAS, and, because the small init program no longer trips the runtime's own init-time prefault
+/// (`rt_w1s_init_code_span` is 0), a second helper prefaults the fresh nursery the compile allocates into
+/// (`rt_nur_rsv_base` + 512 KiB up to nursery size + 1 MiB, capped at the reservation end and 64 MiB).
+pub fn xa_qs_prefault_ir(envlbl: Val) -> Val {
+    reverse(
+        xa_asm(
+            None,
+            mov_rrip(0, "rt_opt_sbworker"),
+            cmp_ri(0, 0),
+            jcc("ne", ".Lxa_qs_pf_done"),
+            lea_rip(7, envlbl),
+            add_ri(7, 2),
+            mov_ri(6, 18),
+            call("rt_w1s_env_flag1"),
+            cmp_ri(0, 0),
+            jcc("ne", ".Lxa_qs_pf_done"),
+            call("rt_w1s_init_code_span"),
+            cmp_ri(0, 0),
+            jcc("ne", ".Lxa_qs_pf_img"),
+            mov_rrip(6, "rt_nur_rsv_base"),
+            cmp_ri(6, 0),
+            jcc("e", ".Lxa_qs_pf_img"),
+            mov_rgs(2, 32),
+            add_rr(2, 6),
+            add_ri(2, 1048576),
+            add_ri(6, 524288),
+            mov_rrip(0, "rt_nur_rsv_end"),
+            cmp_rr(2, 0),
+            jcc("be", ".Lxa_qs_pf_e1"),
+            mov_rr(2, 0),
+            label(".Lxa_qs_pf_e1"),
+            mov_rr(0, 6),
+            add_ri(0, 67108864),
+            cmp_rr(2, 0),
+            jcc("be", ".Lxa_qs_pf_e2"),
+            mov_rr(2, 0),
+            label(".Lxa_qs_pf_e2"),
+            cmp_rr(6, 2),
+            jcc("ae", ".Lxa_qs_pf_img"),
+            mov_ri(7, 1),
+            call("rt_w1s_helper_spawn"),
+            label(".Lxa_qs_pf_img"),
+            mov_ri(7, 1),
+            lea_rip(6, "xa_qs_lo"),
+            lea_rip(2, "xa_qs_hi"),
+            call("rt_w1s_helper_spawn"),
+            label(".Lxa_qs_pf_done")
+        )
+    )
+}
+
+/// `xa-air-m4b-compile-init-program` for the par-fused M4b paths, whose workers rewrote every static quote slot load
+/// (`xa-qs-rewrite-ir`). Returns `((cmod . sst) . qs-data)`: static quotes are left out of `xa_init_program` (their
+/// atoms are interned and each f64 atom gets an eager quote), the startup prefault IR and the `xa_qs_*` routines are
+/// added, and `qs-data` holds the image records for `xa-air-m4b-user-data-qs`. Without static quotes the result is
+/// exactly the plain init program with nil data.
+pub fn xa_air_m4b_compile_init_program_qs(cmod: Val, top_fn: Val, sst: Val) -> Val {
+    let qmod0 = xa_cmod_upd(cmod, _code, None, _cold, None);
+    let sq = xa_qs_static_quos(reverse(xa_cmod_xcmquos(qmod0)), None);
+    if sq.is_none() {
+        cons(xa_air_m4b_init_program_core(qmod0, reverse(xa_cmod_xcmquos(qmod0)), top_fn, sst, None), None)
+    } else {
+        let st0 = vec![qmod0, HashMap::new(), None, 0, bytes_u64(6152)];
+        let ir = xa_qs_images_loop(sq, None, st0);
+        let st1 = al_at(ir, 1);
+        let epr = xa_cmod_intern_str("ALIEN_NO_PREFAULT=", al_at(st1, 0));
+        let qmod1 = tail(epr);
+        let pre_ir = xa_qs_prefault_ir(xa_obj_sym("xstr_", head(epr), qmod1));
+        let eager = xa_qs_eager_quos(reverse(xa_cmod_xcmquos(qmod1)), sq, None);
+        let ipr = xa_air_m4b_init_program_core(qmod1, eager, top_fn, sst, pre_ir);
+        let sst2 = xa_stream_add_ir(xa_qs_routines_ir(), 4194304, tail(ipr));
+        cons(cons(head(ipr), sst2), xa_qs_data(al_at(ir, 0), reverse(al_at(st1, 2)), qmod1))
+    }
+}
+
+/// `xa-build-user-data` followed by the static image records `qsd` (nil when the module has none).
+pub fn xa_air_m4b_user_data_qs(mod_: Val, qsd: Val) -> Val {
+    if qsd.is_none() {
+        xa_build_user_data(mod_)
+    } else {
+        xa_append_fast(xa_build_user_data(mod_), qsd)
+    }
+}
+
 /// Compile `xa_init_program` for M4b ELF binaries, honoring `rt_opt_sbworker` skip and 16-byte stack alignment.
 pub fn xa_air_m4b_compile_init_program(cmod: Val, top_fn: Val, sst: Val) -> Val {
+    let qmod0 = xa_cmod_upd(cmod, _code, None, _cold, None);
+    xa_air_m4b_init_program_core(qmod0, reverse(xa_cmod_xcmquos(qmod0)), top_fn, sst, None)
+}
+
+/// Init program body over the code-reset module `qmod0`, building the emission-ordered quotes `rquos`; the forward
+/// IR `pre-ir` runs right after the prologue, before symbol interning.
+pub fn xa_air_m4b_init_program_core(qmod0: Val, rquos: Val, top_fn: Val, sst: Val, pre_ir: Val) -> Val {
     let initregs = vec![3, 14, 15];
     let ctx0 = make_xa_fnctx("", "", None, None, 0, 0, None, None, None, None, None, initregs, 0, None);
-    let qmod0 = xa_cmod_upd(cmod, _code, None, _cold, None);
-    let rquos = reverse(xa_cmod_xcmquos(qmod0));
     if (xa_list_len(rquos) >= 16) {
         let pi = xa_init_preintern_quotes(rquos, 0, 0, 0, None, qmod0);
         let maxs = nth(0, pi);
@@ -15631,7 +16136,7 @@ pub fn xa_air_m4b_compile_init_program(cmod: Val, top_fn: Val, sst: Val) -> Val 
         let objpfx = xa_cmod_xcmobjpfx(smod2);
         let pbuf0 = xa_asm(None, label("xa_init_program"));
         let pbuf1 = xa_rt_pro_with(nslots, 0, pbuf0);
-        let pbuf2 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, pbuf1);
+        let pbuf2 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, xa_rev_prepend(pre_ir, pbuf1));
         let pbuf3 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, pbuf2);
         let sst1 = xa_stream_add_ir(xa_peephole_for_mod(reverse(pbuf3), smod2), 4194304, sst);
         let sst2 = xa_init_stream_par_quotes(wquos, rquos, totw, 0, xa_cmod_o2_p(smod2), smod2, 4194304, sst1);
@@ -15658,7 +16163,7 @@ pub fn xa_air_m4b_compile_init_program(cmod: Val, top_fn: Val, sst: Val) -> Val 
         let nslots = (if ((nslots0 & 1) == 0) { al_wrap((nslots0 + 1)) } else { nslots0 });
         let buf = xa_asm(None, label("xa_init_program"));
         let buf_2 = xa_rt_pro_with(nslots, 0, buf);
-        let buf_3 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, buf_2);
+        let buf_3 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, xa_rev_prepend(pre_ir, buf_2));
         let buf_4 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, buf_3);
         let buf_5 = xa_rev_prepend(quocode, buf_4);
         let buf_6 = xa_asm(buf_5, call("rt_freeze_const_globals"));
@@ -15886,7 +16391,9 @@ pub fn xa_air_m4b_par_fused_chunk_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map:
             let payload = tail(res);
             let ir_list = nth(0, payload);
             let new_mod = nth(1, payload);
-            let opt = xa_peephole_o2(ir_list);
+            let opt0 = xa_peephole_o2(ir_list);
+            let qsl = xa_qs_new_lbls(xa_cmod_xcmquos(new_mod), xa_cmod_xcmquos(mod_), new_mod, None);
+            let opt = (if qsl.is_none() { opt0 } else { xa_qs_rewrite_ir(opt0, qsl, None) });
             let streamed = xa_par_stream_fn(opt, sst, sdefs);
             let nsst = head(streamed);
             let nsdefs = tail(streamed);
@@ -16297,7 +16804,7 @@ pub fn xa_air_expr_weight_loop(stk: Val, w: Val, lim: Val) -> Val {
         let rem = tail(stk);
         if pairp(x) {
             let hd = head(x);
-            if (symbolp(hd) && (string_downcase(hd.to_string()) == "quote")) {
+            if al_eq(hd, sym("quote")) {
                 xa_air_expr_weight_loop(rem, al_wrap((w + 2)), lim)
             } else {
                 xa_air_expr_weight_loop(cons(hd, cons(tail(x), rem)), al_wrap((w + 1)), lim)
@@ -17010,7 +17517,7 @@ pub fn xa_air_m4b_sexp_has_jit_bi_p(stk: Val) -> Val {
         let x = head(stk);
         let rem = tail(stk);
         if symbolp(x) {
-            if al_truthy(xa_air_m4b_jit_bi_name_p(string_downcase(x.to_string()))) {
+            if al_truthy(xa_air_m4b_jit_bi_name_p(x.to_string())) {
                 true
             } else {
                 xa_air_m4b_sexp_has_jit_bi_p(rem)
@@ -17100,34 +17607,36 @@ pub fn xa_air_m4b_expr_jit_scan(stk: Val, found: Val) -> Val {
             let tl = tail(x);
             if (!symbolp(hd)) {
                 xa_air_m4b_expr_jit_scan(cons(hd, xa_air_m4b_push_elems(tl, rem)), found)
+            } else if al_eq(hd, sym("quote")) {
+                xa_air_m4b_expr_jit_scan(rem, found)
+            } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("let*")) || al_eq(hd, sym("par-let"))) && pairp(tl)) {
+                let br = xa_air_m4b_scan_let_bnds(head(tl), xa_air_m4b_push_elems(tail(tl), rem));
+                if al_truthy(head(br)) {
+                    None
+                } else {
+                    xa_air_m4b_expr_jit_scan(tail(br), found)
+                }
+            } else if ((al_eq(hd, sym("lambda")) || al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) && pairp(tl)) {
+                if al_truthy(xa_air_m4b_sexp_has_jit_bi_p(vec![head(tl)])) {
+                    None
+                } else {
+                    xa_air_m4b_expr_jit_scan(xa_air_m4b_push_elems(tail(tl), rem), found)
+                }
+            } else if (al_eq(hd, sym("match")) && pairp(tl)) {
+                let mr = xa_air_m4b_scan_match_arms(tail(tl), cons(head(tl), rem));
+                if al_truthy(head(mr)) {
+                    None
+                } else {
+                    xa_air_m4b_expr_jit_scan(tail(mr), found)
+                }
+            } else if al_eq(hd, sym("cond")) {
+                xa_air_m4b_expr_jit_scan(xa_air_m4b_push_cond_cls(tl, rem), found)
+            } else if (al_eq(hd, sym("case")) && pairp(tl)) {
+                xa_air_m4b_expr_jit_scan(xa_air_m4b_push_case_cls(tail(tl), cons(head(tl), rem)), found)
             } else {
-                let hn = string_downcase(hd.to_string());
-                if ((hn == "quote") || (hn == "__xa_vec_lit")) {
+                let hn = hd.to_string();
+                if (hn == "__xa_vec_lit") {
                     xa_air_m4b_expr_jit_scan(rem, found)
-                } else if (((hn == "let") || (hn == "let*") || (hn == "par-let")) && pairp(tl)) {
-                    let br = xa_air_m4b_scan_let_bnds(head(tl), xa_air_m4b_push_elems(tail(tl), rem));
-                    if al_truthy(head(br)) {
-                        None
-                    } else {
-                        xa_air_m4b_expr_jit_scan(tail(br), found)
-                    }
-                } else if (((hn == "lambda") || (hn == "mv-let") || (hn == "bind")) && pairp(tl)) {
-                    if al_truthy(xa_air_m4b_sexp_has_jit_bi_p(vec![head(tl)])) {
-                        None
-                    } else {
-                        xa_air_m4b_expr_jit_scan(xa_air_m4b_push_elems(tail(tl), rem), found)
-                    }
-                } else if ((hn == "match") && pairp(tl)) {
-                    let mr = xa_air_m4b_scan_match_arms(tail(tl), cons(head(tl), rem));
-                    if al_truthy(head(mr)) {
-                        None
-                    } else {
-                        xa_air_m4b_expr_jit_scan(tail(mr), found)
-                    }
-                } else if (hn == "cond") {
-                    xa_air_m4b_expr_jit_scan(xa_air_m4b_push_cond_cls(tl, rem), found)
-                } else if ((hn == "case") && pairp(tl)) {
-                    xa_air_m4b_expr_jit_scan(xa_air_m4b_push_case_cls(tail(tl), cons(head(tl), rem)), found)
                 } else if al_truthy(xa_air_m4b_jit_bi_name_p(hn)) {
                     xa_air_m4b_expr_jit_scan(xa_air_m4b_push_elems(tl, rem), true)
                 } else {
@@ -17527,12 +18036,13 @@ pub fn xa_air_m4b_finish_unified_jit(cmodp: Val, top_fn: Val, user_tasks: Val, t
     let cmod1b = (if top_cres.is_none() { cmod1a } else { xa_air_merge_chunk_cmod(top_cres, cmod1a) });
     let cmod1 = xa_cmod_upd(cmod1b, _id, (id_base + ((rt_off + 5) * 10000000)));
     let sst3 = tail(fpr);
-    let ipr = xa_air_m4b_compile_init_program(cmod1, top_fn, sst3);
+    let iq = xa_air_m4b_compile_init_program_qs(cmod1, top_fn, sst3);
+    let ipr = head(iq);
     let modf = head(ipr);
     let sstf0 = tail(ipr);
     let sstf = (if top_cres.is_none() { sstf0 } else { xa_air_append_chunk_code(top_cres, 4194304, sstf0) });
     let rtdata = xa_air_m4b_rt_data_opts(bclo_refs, jit_syms);
-    let udata = xa_build_user_data(modf);
+    let udata = xa_air_m4b_user_data_qs(modf, tail(iq));
     xa_stream_finish_elf_opts(
         sstf,
         rtdata,
@@ -17656,7 +18166,8 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
         let cmod1a = xa_cmod_upd(head(fpr), _code, None);
         let cmod1 = (if top_cres.is_none() { cmod1a } else { xa_air_merge_chunk_cmod(top_cres, cmod1a) });
         let sst3 = tail(fpr);
-        let ipr = xa_air_m4b_compile_init_program(cmod1, top_fn, sst3);
+        let iq = xa_air_m4b_compile_init_program_qs(cmod1, top_fn, sst3);
+        let ipr = head(iq);
         let modf = head(ipr);
         let sstf0 = tail(ipr);
         let sstf = (if top_cres.is_none() { sstf0 } else { xa_air_append_chunk_code(top_cres, 4194304, sstf0) });
@@ -17666,7 +18177,7 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
             xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf))
         };
         let rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms);
-        let udata = xa_build_user_data(modf);
+        let udata = xa_air_m4b_user_data_qs(modf, tail(iq));
         xa_stream_finish_elf_opts(
             sstf,
             rtdata,
@@ -17859,7 +18370,8 @@ pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val 
                 let cmod1a = xa_cmod_upd(head(fpr), _code, None);
                 let cmod1 = (if top_cres.is_none() { cmod1a } else { xa_air_merge_chunk_cmod(top_cres, cmod1a) });
                 let sst3 = tail(fpr);
-                let ipr = xa_air_m4b_compile_init_program(cmod1, top_fn, sst3);
+                let iq = xa_air_m4b_compile_init_program_qs(cmod1, top_fn, sst3);
+                let ipr = head(iq);
                 let modf = head(ipr);
                 let sstf0 = tail(ipr);
                 let sstf = (if top_cres.is_none() { sstf0 } else { xa_air_append_chunk_code(top_cres, 4194304, sstf0) });
@@ -17869,7 +18381,7 @@ pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val 
                     xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf))
                 };
                 let rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms);
-                let udata = xa_build_user_data(modf);
+                let udata = xa_air_m4b_user_data_qs(modf, tail(iq));
                 xa_stream_finish_elf_opts(
                     sstf,
                     rtdata,

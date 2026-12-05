@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 877 fns, 0 structs | 107 effectful]
+% [Alien pure view (erlang) | 903 fns, 0 structs | 107 effectful]
 % effects: sys-exec=2, xa-jit-call=3, io=5
 -module(alien_mod).
--export([xa_json_esc_str/1, xa_trace_fresh_params/3, xa_trace_param_bnds/3, xa_trace_retcnt_defs/4, xa_trace_retcounts/1, xa_cli_val_flag_p/1, xa_cli_no_typecheck_loop/1, xa_cli_no_typecheck_direct_p/0, xa_cli_no_typecheck_p/0, xa_cli_strict_types_loop/1, xa_cli_strict_types_direct_p/0, xa_cli_strict_types_p/0, xa_cflags_with_tc/3, xa_cmod_no_typecheck_p/1, xa_cmod_strict_types_p/1, xa_mt_opts_mk/6, xa_cmod_mt_opts/1, xa_cmod_target_desc/1, xa_cmod_out_obj_p/1, xa_cmod_lib_mode_p/1, xa_cmod_lib_prefix/1, xa_cmod_minos/1, xa_cmod_sdk_ver/1, xa_cflags_with_mt/2, xa_trace_cache_retcounts/1, xa_trace_retcnt/4, xa_trace_result_names/3, xa_wrap_trace_body/5, xa_maybe_trace_fn/4, xa_obj_sym/3, xa_is_local_fn_p/2, xa_fn_lbl_of/3, xa_clo_lbl_of/3, xa_ctx_alloc_slot/1, xa_ctx_alloc_slots/2, xa_ctx_restore_slot/2, xa_cg_int_into/3, xa_cg_int_fix_into/3, xa_cg_int/2, xa_cg_str_into/3, xa_cg_str/2, xa_cg_sym_lit_into/3, xa_cg_sym_lit/2, xa_init_syms_buf/3, xa_init_bigs_buf/3, xa_init_qenv_lbl/3, xa_init_preintern_qelems/5, xa_init_preintern_qmap/5, xa_init_preintern_qvec/5, xa_init_preintern_qlist/5, xa_init_preintern_qval/5, xa_init_preintern_quotes/6, xa_init_emit_str_buf/4, xa_init_qval_atom_p/1, xa_init_emit_qmap_buf/4, xa_init_emit_qvec_loop_buf/5, xa_init_emit_qvec_buf/4, xa_init_emit_qlist_cons_buf/5, xa_init_emit_qlist_buf/4, xa_init_emit_qval_dst/5, xa_init_emit_qval_buf/4, xa_init_par_quotes_loop/5, xa_init_par_quote_chunk/1, xa_init_split_wquos/6, xa_init_mk_qtasks/5, xa_init_merge_qchunks/7, xa_init_stream_seq_quotes/5, xa_init_stream_par_quotes/8, xa_init_build_qval/3, xa_init_build_qmap/3, xa_init_build_qvec_loop/4, xa_init_build_qvec/3, xa_init_build_qvec0_in/2, xa_qpair_split/2, xa_init_qlist_cons_loop/4, xa_init_build_qlist_spine/3, xa_init_quotes_loop/3, xa_emit_init_topcode/4, xa_emit_data_globs/3, xa_emit_data_bigslots/3, xa_emit_data_quoslots/3, xa_emit_data_symslots/3, xa_emit_data_symstrs/3, xa_emit_data_bigstrs/3, xa_emit_data_strs/3, xa_emit_data_fnclos/3, xa_build_name_set/2, xa_filter_export_names/3, xa_export_names_for/1, xa_jit_export_uniq_loop/2, xa_check_jit_export_uniq/1, xa_emit_data_exports_body/3, xa_emit_exports_term_onto/1, xa_emit_exports_btbl_term_onto/1, xa_parse_uint_until/6, xa_parse_lam_btbl_fid/2, xa_emit_data_lam_btbl_loop/3, xa_emit_data_prof_loop/3, xa_emit_data_prof_table/2, xa_build_user_data/1, xa_peephole_for_mod/2, xa_take_drop/3, xa_par_reset_code/1, xa_par_collect_str_defs/3, xa_par_stream_fn/3, xa_par_add_event_defs/3, xa_par_pack_cacc/4, xa_push_nops/2, xa_par_shift_defs/3, xa_par_unpack_pvec/7, xa_par_merge_intern_map/2, xa_par_push_vec/3, xa_par_preintern_case_key/2, xa_par_preintern_case_keys/2, xa_par_preintern_case_cls/3, xa_par_preintern_head/1, xa_par_preintern_node/3, xa_par_preintern_loop/2, xa_par_preintern_defuns/2, xa_par_merge_chunks_range/18, xa_par_merge_chunks_opts/17, xa_o2_precheck_applies_p/1, xa_air_run_deferred_chk/1, xa_o2_precheck_types_with/2, xa_compile_air_a64_to_jit/3, xa_compile_air_a64_to_jit_sandbox/4, xa_compile_air_x64_to_jit/3, xa_compile_air_x64_to_jit_sandbox/4, xa_jit_host_kind/2, xa_jit_compile/3, xa_sbx_push_kids/8, xa_sbx_head_is/2, xa_sbx_arith_head_p/1, xa_sbx_msg_shape/0, xa_sbx_msg_cost/0, xa_sbx_step/7, xa_sbx_depth_loop/5, xa_sbx_check_depth/1, xa_jit_compile_sandbox/4, xa_xao_text_rel5/8, xa_xao_text_jcc/8, xa_xao_text_jcc_ext/8, xa_xao_text_ripop/9, xa_xao_text_ripop_ext/9, xa_xao_text_loop/6, xa_xao_text_lbl/7, xa_xao_enc_text_chs/1, xa_xao_enc_text/1, xa_xao_enc_text_bin/1, xa_xao_data_loop/5, xa_xao_data_lbl/6, xa_xao_enc_data_chs/1, xa_xao_enc_data/1, xa_xao_enc_data_bin/1, xa_xao_esc_rep/1, xa_xao_esc_loop/5, xa_xao_esc/1, xa_xao_fmt_defs/3, xa_xao_fmt_rels/3, xa_xao_fmt_exports/3, xa_xao_extract_user_text_end/3, xa_xao_fmt_btbl_funs/3, xa_xao_fmt_btbl_lams/3, xa_xao_fmt_user_text_end/2, xa_xao_pu_mask/3, xa_xao_fmt_uniq_exports/3, xa_xao_ins_pair_loop/3, xa_xao_sort_pairs/2, xa_xao_collect_checked_uniq/3, xa_xao_emit_uniq_checked/2, xa_xao_fmt_uniq_checked/2, xa_xao_fmt_cap_exports/3, xa_xao_collect_checked_caps_map/3, xa_xao_map_to_pairs/3, xa_xao_collect_checked_caps/3, xa_xao_emit_cap_checked/2, xa_xao_fmt_cap_checked/2, xa_xao_fmt_glob_flag/4, xa_xao_format/9, xa_xao_seed_externs/2, xa_xao_ext_name/1, xa_zero_bytes_loop/2, xa_pk_bytes_loop/3, xa_chunks_to_bytes_loop/2, xa_chunks_to_bytes/1, xa_xao6_str_cmp_loop/4, xa_xao6_str_lt_/2, xa_xao6_merge_str/3, xa_xao6_merge_str_pass/2, xa_xao6_runs_str/3, xa_xao6_msort_str_runs/1, xa_xao6_sort_str_list/1, xa_xao6_merge_fx/3, xa_xao6_merge_fx_pass/2, xa_xao6_runs_fx/3, xa_xao6_msort_fx_runs/1, xa_xao6_sort_by_car_fx/1, xa_xao6_has_start_def/1, xa_xao6_obj_has_local_pfx/1, xa_xao6_is_private_sym/4, xa_xao6_split_defs_loop/7, xa_xao6_split_cdata_defs_loop/8, xa_xao6_a64_rel_kind/1, xa_xao6_pack_a64_trels/2, xa_xao6_intern_rels_loop/6, xa_xao6_pack_rel_pairs_loop/2, xa_xao6_pack_rel_pairs/1, xa_xao6_tag_off29/2, xa_xao6_untag_rel_pairs/2, xa_xao6_pack_rel_pairs_a64/1, xa_xao6_pack_syms_loop/2, xa_xao6_pack_exports_loop/5, xa_xao6_pack_u64_map_loop/3, xa_xao6_pack_u64_map/1, xa_xao6_collect_uexp/3, xa_xao6_pairs_to_map/2, xa_xao6_collect_uchk/1, xa_xao6_collect_cexp/3, xa_xao6_collect_cchk/1, xa_xao6_glob_flag_p/2, xa_xao7_build_cdata_map/2, xa_xao7_pack_btbl_field/5, xa_xao7_pack_btbl_funs/5, xa_xao7_pack_btbl_lams/5, xa_xao7_format/11, xa_xao_mv_bnd_names/2, xa_xao_mk_eta_params/3, xa_xao_effpoly_param_mask/3, xa_xao_fn_cap_mask/2, xa_xao_eff_fn_arity/4, xa_xao_eta_wrap_fn/4, xa_xao_eta_wrap_call_args/6, xa_xao_eta_wrap_apply_args/7, xa_xao_callee_eff_mask/5, xa_xao_eta_eval/6, xa_xao_eta_cond_start/7, xa_xao_eta_case_start/9, xa_xao_eta_cont/5, xa_xao_eta_expr_list/6, xa_xao_eta_funs_loop/5, xa_xao_eta_wrap_effpoly_mod/1, xa_xao_std_conflict/2, xa_xao_chk_reserved_defs/1, xa_xao_has_xa_def_p/1, xa_xao_chk_extalist/1, xa_xao_dbase_pin_ok_p/1, xa_xao_chk_ifitems/1, xa_xao_unpack_extforms/1, xa_xao_fmt_rels_a64/2, xa_xao_format_a64/9, xa_xao_a64_mv_ret_map/3, xa_xao_a64_ext_sigs_loop/4, xa_xao_a64_ext_lbls_loop/3, xa_xao_a64_overlay_map/3, xa_xao_opt_hooks_a64/2, xa_compile_xao_a64_core_fmt/6, xa_compile_xao_a64_core/5, xa_compile_xao7_a64_core/5, xa_compile_rt_xao_a64_fmt/1, xa_compile_rt_xao_a64/0, xa_compile_rt_xao7_a64/0, xa_compile_stdlib_xao_a64/0, xa_compile_stdlib_xao7_a64/0, xa_compile_xao_a64/3, xa_compile_xao7_a64/3, xa_xao_opt_hooks_air_x64/2, xa_air_xao_x64_flatten_irs/3, xa_air_xao_x64_quotes_buf/3, xa_air_xao_x64_init_ir_as/5, xa_air_xao_x64_par_chunk/1, xa_air_xao_x64_par_merge/14, xa_air_xao_x64_compile_par/5, xa_compile_xao_air_x64_core_fmt/6, xa_compile_xao_air_x64_core/5, xa_compile_xao7_air_x64_core/5, xa_compile_rt_xao_air_x64_fmt/1, xa_compile_rt_xao_air_x64/0, xa_compile_rt_xao7_air_x64/0, xa_compile_stdlib_xao_air_x64/0, xa_compile_stdlib_xao7_air_x64/0, xa_compile_xao_air_x64/3, xa_compile_xao7_air_x64/3, xa_xif_head_in_p/2, xa_xif_name_in_p/2, xa_xif_pick/3, xa_xif_strip_params/2, xa_xif_rest_marker_p/1, xa_xif_param_count/2, xa_xif_params_typed_p/1, xa_xif_lenvec_head_p/1, xa_xif_len_index_p/1, xa_xif_strip_ret_ref/2, xa_xif_union_type_arg_p/2, xa_xif_hdr_tpset/2, xa_xif_hdr_has_effvar_p/1, xa_xif_raw_has_fn_eff_p/1, xa_xif_esc_line_rep/1, xa_xif_esc_line_loop/5, xa_xif_esc_line/1, xa_xif_last_form/1, xa_xif_mk_anys/2, xa_xif_body_mv_count_stk/1, xa_xif_body_mv_count/1, xa_xif_sig_line/3, xa_xif_sig_lines/5, xa_xif_def_shape_ok_p/1, xa_xif_variant_names/2, xa_xif_meta_triggers/2, xa_xif_def_triggers/2, xa_xif_mod_triggers/3, xa_xif_slash_mod_triggers/3, xa_xif_meta_lines/2, xa_xif_join_names/2, xa_xif_strip_forms/2, xa_xif_strip_def/1, xa_xao_iface/1, xa_xao_iface_with/2, xa_xif_expand_mod_forms/3, xa_xif_collect_type_syms/2, xa_xif_udefs_sig_types/2, xa_xao_iface_core/4, xa_xif_item_kind_p/2, xa_xif_pick_item_metas/2, xa_xif_dbase_pin_item_p/1, xa_xif_pick_dbase_pins/2, xa_xif_record_xu/3, xa_xif_raw_has_param_p/2, xa_xif_record_gfn/7, xa_xif_type_known_p/3, xa_xif_chk_known_type/4, xa_xif_sanitize_params/5, xa_xif_apply_sig_if/4, xa_xif_record_rest/3, xa_xif_put_extft/5, xa_xif_apply_sigs_loop/3, xa_xif_stub_raw_types/1, xa_xif_param_raw_types/2, xa_xif_sigs_need_gen_p/3, xa_xif_pre_mark_gen/3, xa_xif_scan_unit/6, xa_uxd_ws_p/1, xa_uxd_skip_ws_l/3, xa_uxd_trim_ws_r/3, xa_uxd_join_path/2, xa_uxd_regfile_p/1, xa_uxd_man_loop/5, xa_uxd_read_manifest/2, xa_uxd_one_line_loop/4, xa_uxd_one_line/1, xa_uxd_reply_close/2, xa_uxd_eval_cap_safe_p/1, xa_uxd_eval_caps_list_ok_p/1, xa_uxd_eval_caps_ok_p/1, xa_uxd_absolute_path_p/1, xa_uxd_read_compile_req/2, xa_uxd_handle_compile_air/2, xa_uxd_err_text/1, xa_uxd_err_line/1, xa_uxd_compile_air_reply/2, xa_uxd_eval_parse/1, xa_uxd_run_eval/1, xa_uxd_eval_worker/0, xa_uxd_eval_tc_mode/1, xa_uxd_handle_eval/2, xa_uxd_prep_compile/2, xa_uxd_dispatch_control/3, xa_uxd_dispatch_air/3, xa_uxd_shutdown/2, xa_uxd_loop_air/3, xa_uxd_self_fingerprint/0, xa_unix_daemon_serve_air/1, xa_lean_nat/1, xa_lean_int/1, xa_lean_push_invalid/2, xa_lean_push_br/5, xa_lean_push_br8/5, xa_lean_push_regreg/4, xa_lean_push_regmem/5, xa_lean_push_memimm/5, xa_lean_push_sib/7, xa_lean_push_vex/5, xa_lean_push_veximm/5, xa_lean_push_aluimm/4, xa_lean_push_shiftimm/4, xa_lean_push_movimm/3, xa_lean_inst_checks/4, xa_lean_collect_ir_raw/5, xa_lean_collect_rt_vex_loop/5, xa_lean_fmt_items_loop/3, xa_lean_fmt_checks/1, xa_lean_format_live_ir/1, xa_ir_sexp_esc_loop/5, xa_ir_sexp_esc/1, xa_ir_sexp_arg/1, xa_ir_sexp_args_loop/2, xa_ir_sexp_inst/1, xa_ir_sexp_list_loop/2, xa_ir_sexp_list/1, xa_assemble_raw_ir_elf/1, xa_emit_raw_ir_gas_to/2, xa_enc_chunk_len/1, xa_enc_chunks_len/2, xa_check_enc_sizes_loop/5, xa_check_enc_sizes/1, xa_umac_form_is_defmacro_p/1, xa_umac_has_defmacro_loop/1, xa_umac_has_defmacro_p/1, xa_umac_push_vec/4, xa_umac_xam_pfx_p/1, xa_umac_xam_pre_digits_p/3, xa_umac_xam_pre_p/1, xa_umac_xam_bad_p/2, xa_umac_chk_no_xam_in/2, xa_umac_chk_no_xam_pre_only/1, xa_umac_cap_atom_p/1, xa_umac_cap_spec_p/1, xa_umac_reserved_p/1, xa_umac_parse_params_loop/4, xa_umac_gs_prefix/1, xa_umac_rw_gs_vec/3, xa_umac_rw_gs_eval/4, xa_umac_rw_gs_cont/2, xa_umac_parse_mg_id_loop/4, xa_umac_max_mg_loop/2, xa_umac_mg_uniq_loop/3, xa_umac_list_to_avl/2, xa_umac_mg_ids_loop/2, xa_umac_add_struct_ops/4, xa_umac_add_data_ops/3, xa_umac_index_helpers_in/4, xa_umac_bind_one_avl/2, xa_umac_bind_ps_avl/2, xa_umac_pat_lex_avl/2, xa_umac_clause_pat_lex_avl/2, xa_umac_push_lex_list/3, xa_umac_push_qq_unq/3, xa_umac_scan_let_bnds/5, xa_umac_scan_case_cls/3, xa_umac_push_pat_ctors/3, xa_umac_scan_match_cls/4, xa_umac_scan_eval_syms/2, xa_umac_all_syms_loop/2, xa_umac_tag_type_syms/2, xa_umac_tag_val_syms/2, xa_umac_struct_field_type_syms/2, xa_umac_data_var_type_syms/2, xa_umac_param_type_syms/2, xa_umac_param_ref_evals/3, xa_umac_ret_ref_p/1, xa_umac_ret_type_syms/2, xa_umac_ret_ref_evals/3, xa_umac_filter_data_syms/3, xa_umac_helper_extra_syms/2, xa_umac_reach_loop/7, xa_umac_merge_helpers/3, xa_umac_collect_macros/3, xa_umac_filter_type_syms/3, xa_umac_split_ready/8, xa_umac_build_bnds/4, xa_umac_compile_one/2, xa_umac_priv_pack/3, xa_umac_compile_ready/9, xa_umac_walker_src/0, xa_umac_ready_set/2, xa_umac_mentions_spine/3, xa_umac_mentions_any/2, xa_umac_partition/5, xa_umac_take_n/3, xa_umac_put_batch/2, xa_umac_splice_skel/3, xa_umac_is_oom_err_p/1, xa_umac_batch_fuel/0, xa_umac_total_fuel/0, xa_umac_site_fuel/0, xa_umac_fuel_cap/0, xa_umac_pair_fuel/0, xa_umac_fuel_err_p/1, xa_umac_unq_forms/2, xa_umac_count_sites/4, xa_umac_allow/2, xa_umac_stage0_host_p/0, xa_umac_scratch_caps/0, xa_umac_run_batch/5, xa_umac_res_used/1, xa_umac_depth_err_p/1, xa_umac_unflat_pop/3, xa_umac_unflat_loop/2, xa_umac_exec_batches/10, xa_umac_chk_no_xam_defs_loop/1, xa_umac_chk_no_xam_defs/1, xa_umac_tag_forms/3, xa_umac_chk_progn_defmacro_loop/1, xa_umac_prep_opts/3, xa_umac_prep/1, xa_umac_top_macro_names/2, xa_umac_chk_fn_macro_clash/2, xa_umac_priv_def_name/1, xa_umac_any_def_name/1, xa_umac_mh_orig_name/1, xa_umac_record_priv_helpers/2, xa_umac_params_have_ref_p/1, xa_umac_def_has_spec_p/1, xa_umac_index_prune_cands/4, xa_umac_is_prunable_cand_p/3, xa_umac_all_syms_in_loop/3, xa_umac_collect_noncand_syms/4, xa_umac_live_priv_loop/4, xa_umac_filter_live_privs/5, xa_umac_prune_dead_helpers/2, xa_umac_plan_pass_in/2, xa_umac_plan_pass/1, xa_umac_run_pass_h/6, xa_umac_run_pass_try_h/5, xa_mh_copy_form_p/1, xa_mh_strip_loop/2, xa_mh_strip/1, xa_expand_user_macros_safe_opts/3, xa_expand_user_macros_try/1, xa_expand_user_macros_opts/2, xa_expand_user_macros_if/3, xa_expand_user_macros/1, xa_expand_program/1, xa_expand_program_if/2, xa_fmt_f64_has_dot_exp_p/3, xa_fmt_src_f64/1, xa_fmt_src_is_veclit_p/1, xa_fmt_src_push_rev_elems/3, xa_fmt_src_push_vec_elems/3, xa_fmt_src_pair_tail/3, xa_fmt_src_collect_list/2, xa_fmt_src_pair/6, xa_fmt_src_loop/4, xa_fmt_src_prog_loop/4, xa_expand_program_source/1, xa_xao_add_mod_exps/3, xa_xao_scan_mod_exps/3, xa_xao_unit_mod_exports/2, xa_xao_collect_priv_rmap/3, xa_xao_arw_list/4, xa_xao_arw_qq_vec/5, xa_xao_arw_qq/5, xa_xao_arw_let_step/9, xa_xao_arw_case/4, xa_xao_arw_match_cl/7, xa_xao_arw_ev/4, xa_xao_arw_co/2, xa_xao_append_dotted/2, xa_xao_rev_dotted/2, xa_xao_arw_exprs/4, xa_xao_arw_params_loop/4, xa_xao_arw_ret/3, xa_xao_arw_def_form/2, xa_xao_arw_mac_form/2, xa_xao_mac_exported_p/2, xa_xao_collect_pub_rmap/3, xa_xao_merge_avl_keys/3, xa_xao_merge_avl/2, xa_xao_split_unit_macs/5, xa_xao_pick_mset_macs/3, xa_xao_run_base_waves/6, xa_xao_expand_priv_mod_macs/2, xa_xao_index_unit_helpers/7, xa_xao_collect_unit_macs/6, xa_xao_prescan_types/2, xa_xao_mod_metas_to_entries/2, xa_xao_merge_unit_mods/3, xa_xao_prescan_mods/3, xa_xao_other_mods_for_unit/3, xa_xao_unit_defines_mod_p/2, xa_xao_pass1_units/6, xa_xao_pass2_units/8, xa_xao_index_mac_map/2, xa_xao_sym_in_list_p/2, xa_xao_filter_tagged_data_syms/3, xa_xao_seed_mac_syms/4, xa_xao_tagged_extra_syms/2, xa_xao_reach_all/8, xa_xao_macgen_set/2, xa_xao_pick_top_calls/3, xa_xao_strip_tags/2, xa_xao_pick_gen_macs/6, xa_xao_harvest_macgen_units/7, xa_xao_param_names_only/2, xa_xao_param_args_only/2, xa_xao_alias_call/3, xa_xao_collect_mg_pub_syms/5, xa_xao_collect_mg_pub/6, xa_xao_collect_mg_priv_syms/8, xa_xao_collect_mg_priv/8, xa_xao_collect_mg_aliases/4, xa_xao_wrap_pre_items/2, xa_xao_mac_names_set/2, xa_xao_mangled_orig_name/1, xa_xao_collect_pub_aliases/4, xa_xao_pre_type_entries/3, xa_xao_macro_prelude/1, xa_xao_macro_prelude_with_types/3, xa_xao_check_unit_srcs/2, xa_xao_parse_unit_worker/1, xa_xao_vec_to_list_rev/4, xa_xao_parse_unit_srcs/2, xa_xao_parse_unit_srcs_seq/2, xa_xao_macro_prelude_srcs/1, xa_xao_alias_names_set/2, xa_xao_after_sep/1, xa_xao_unit_fn_names/2, xa_xao_is_mangled_helper_p/1, xa_xao_extract_other_prelude/4, xa_xao_read_pre_types/2, xa_xao_read_pre_mods/2, xa_xao_expand_unit/3, xa_air_drv_join_errs/2, xa_air_pick_top_fn/2, xa_air_pick_top_fn_pfx/4, xa_air_build_fn_lbl_map_loop/3, xa_air_build_fn_lbl_map/2, xa_air_build_data_map_loop/2, xa_air_extra_pub_std_p/1, xa_air_embedded_std_fn_p/2, xa_air_collect_user_roots/3, xa_air_hook_mask_sym/2, xa_air_hook_mask_walk/4, xa_air_needed_hook_mask/3, xa_air_has_apply_loop/1, xa_air_rest_apply_plp_p/1, xa_air_std_roots/3, xa_air_shake_all_loop/4, xa_air_shake_all_std/1, xa_air_shake_mod/4, xa_air_dropped_user_fns/4, xa_air_check_dropped_user_fns/2, xa_air_cli_tc_mode/0, xa_air_prep_cmod_opts/9, xa_air_prep_cmod_tc/11, xa_air_prep_cmod_core/12, xa_air_prep_cmod_canon_tail/3, xa_air_prep_cmod_head/12, xa_air_prep_cmod_tail/5, xa_air_prep_cmod/8, xa_air_opt_hl_fns_loop/3, xa_air_opt_hl_par_chunk/1, xa_air_opt_hl_split_loop/7, xa_air_opt_hl_merge_loop/4, xa_air_opt_hl_fns/2, xa_air_opt_compile_hmod_opts/3, xa_air_opt_compile_hmod/2, xa_air_opt_verify_hmod_opts/3, xa_air_opt_verify_hmod/2, xa_str_last_byte/3, xa_air_lam_owner/1, xa_air_reg_lifted_lams_pfx_loop/4, xa_air_reg_lifted_lams_loop/3, xa_air_emit_lam_clos_loop/5, xa_air_emit_lam_clos/4, xa_air_attach_prof_fid_one/3, xa_air_attach_prof_fids_loop/4, xa_air_preintern_data_loop/2, xa_emit_air_text/4, xa_emit_air_l_text/4, xa_air_h2l_text/1, xa_air_lower_src_h_text/1, xa_air_lower_src_l_text/1, xa_dump_air_mir_extract_jtbls/5, xa_dump_air_mir_jtbl_strs/2, xa_dump_air_mir_jtbls_sexp_loop/2, xa_dump_air_mir_jtbls_sexp/1, xa_dump_air_mir_fns_loop/5, xa_dump_air_mir_sexp_core/3, xa_dump_air_mir_to/2, xa_dump_air_mir_o2_to/2, xa_dump_air_m4b_mir_to/2, xa_air_lean_code_loop/5, xa_air_lean_concat_rev/2, xa_air_lean_label_sets/3, xa_air_lean_str_ops/2, xa_air_lean_seed_ext/4, xa_dump_air_lean_core/2, xa_dump_air_lean_to/2, xa_dump_air_lean_o2_to/2, xa_air_compile_fns_tgt_loop/7, xa_air_compile_fns_loop/6, xa_air_par_compile_chunk_loop/8, xa_air_par_compile_chunk/1, xa_air_rr_deal_loop/4, xa_air_rr_build_chunks_loop/11, xa_air_split_chunks_rr/9, xa_air_strip_cmod_worker/2, xa_air_par_compile_fns/7, xa_air_par_rt_compile_one/7, xa_air_par_rt_lower_compile_loop/12, xa_air_par_rt_lower_compile_chunk/1, xa_air_rr_unchunk_loop/5, xa_air_rr_chunk_vecs_loop/3, xa_comp_tmpl_skip_to_sp/3, xa_comp_tmpl_words/4, xa_comp_tmpl_run_tail/5, xa_comp_tmpl_run_direct/6, xa_comp_tmpl_pieces/5, xa_comp_tmpl_shard/5, xa_comp_tmpl_index_loop/6, xa_comp_tmpl_index/1, xa_comp_tmpl_defs/8, xa_comp_tmpl_code/9, xa_comp_tmpl_link_fast/7, xa_comp_rt_reg_entry_key_names/2, xa_comp_rt_reg_alias_keys/2, xa_comp_rt_full_fast_loop/4, xa_comp_rt_full_fast/0, xa_comp_rt_tmpl_starts/4, xa_comp_rt_tmpl_chunk_loop/9, xa_comp_rt_par_tmpl_chunk/1, xa_comp_rt_build_tmpl_tasks/9, xa_air_par_lower_compile_rt/9, xa_air_par_vhl_list/4, xa_air_split_chunks_loop/13, xa_air_par_lower_chunk/1, xa_air_merge_lower_chunks/4, xa_air_top_fn_p/3, xa_air_split_top_fn/5, xa_air_split_top_defs/4, xa_air_compile_top_irs/6, xa_air_stream_irs/2, xa_air_merge_chunk_cmod/2, xa_air_append_chunk_code/3, xa_compile_air_a64_to_elf_full_prof/8, xa_compile_air_a64_to_elf_full/5, xa_compile_air_a64_to_elf_packed/1, xa_compile_air_a64_to_elf_o2/1, xa_compile_air_a64_to_elf/1, xa_air_m4b_data_tstr/3, xa_air_m4b_data_bclos/3, xa_air_m4b_data_z/3, xa_air_m4b_rt_data_scalars/1, xa_air_m4b_rt_data_cstrs/1, xa_air_m4b_rt_jsym_strs/3, xa_air_m4b_rt_jsym_ents/3, xa_air_m4b_rt_symtab_onto/2, xa_asm_lbl/2, xa_air_m4b_collect_data_lbls/2, xa_air_m4b_rt_data_opts/2, xa_air_m4b_tramp_start_ir/1, xa_air_m4b_tramp_cli_helpers_ir/1, xa_air_m4b_tramp_cli_call_ir/1, xa_air_m4b_tramp_clo_ir/1, xa_air_m4b_tramp_try_unwind_ir/1, xa_air_m4b_tramp_par_sb_ir/1, xa_air_m4b_tramp_shani_ir/1, xa_air_m4b_trampoline_ir/0, xa_air_m4b_compile_init_program/3, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop/15, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/5, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_fns/3, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_min_idx/5, xa_air_lpt_assign/4, xa_air_lpt_collect/5, xa_air_lpt_strip_loads/2, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_select_rt_raw/6, xa_air_m4b_stage2_rt_from_refs/6, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_air_m4b_overlap_elf/4, xa_air_m4b_jit_bi_name_p/1, xa_air_m4b_sexp_has_jit_bi_p/1, xa_air_m4b_push_elems/2, xa_air_m4b_scan_let_bnds/2, xa_air_m4b_scan_match_arms/2, xa_air_m4b_push_cond_cls/2, xa_air_m4b_push_case_cls/2, xa_air_m4b_expr_jit_scan/2, xa_air_m4b_defuns_jit_call_p/2, xa_air_m4b_pre_jit_p/1, xa_air_m4b_ops_jit_p/1, xa_air_m4b_insts_jit_p/3, xa_air_m4b_blks_jit_p/3, xa_air_m4b_hfuncs_jit_p/1, xa_air_m4b_par_fused_hfunc_chunk/1, xa_comp_rt_par_full_worker/1, xa_air_m4b_unified_worker/1, xa_air_m4b_mk_def_tasks/10, xa_air_m4b_mk_hfn_tasks/11, xa_air_m4b_chk_wave_worker/1, xa_air_vec_from_loop/4, xa_air_m4b_pmap_fused/3, xa_air_m4b_tag_tasks_loop/4, xa_air_m4b_finish_unified_jit/7, xa_air_m4b_finish_hmod_par/6, xa_air_m4b_o2_inline_single_pass/3, xa_compile_air_m4b_cmod_elf/2, xa_compile_air_m4b_cmod_elf_chk/3, xa_compile_air_m4b_cmod_elf_plan/3, xa_air_m4b_finish_hmod/6, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf_o2/1, xa_compile_air_m4b_elf_contracts/1, xa_compile_air_m4b_elf_contracts_o2/1, xa_compile_air_m4b_elf_eval/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2, xa_obj_parse_ver_parts/5, xa_obj_parse_ver/1, xa_obj_export_fn_names/2, xa_obj_export_c_syms/2, xa_air_prep_cmod_mt/7, xa_obj_rt_extra_roots/3, xa_obj_resolve_fn_lbl/2, xa_obj_pick_entry_lbl/1, xa_obj_x64_compile_fns/5, xa_obj_flatten_irs_rev/2, xa_obj_x64_emit_tramps/4, xa_obj_x64_init_program_ir/2, xa_obj_x64_collect_defs/2, xa_obj_x64_collect_exts/4, xa_obj_a64_compile_fns/6, xa_obj_a64_emit_tramps/5, xa_obj_a64_strip_clone_loop/2, xa_obj_a64_rt_tramps/1, xa_obj_finish_x64/10, xa_obj_finish_a64/12, xa_compile_air_obj/13, xa_obj_cli_after_dd/1, xa_obj_split_lines_loop/5, xa_obj_read_forms_loop/2, xa_obj_cli_parse/2, xa_compile_air_obj_cli/0]).
+-export([xa_json_esc_str/1, xa_trace_fresh_params/3, xa_trace_param_bnds/3, xa_trace_retcnt_defs/4, xa_trace_retcounts/1, xa_cli_val_flag_p/1, xa_cli_no_typecheck_loop/1, xa_cli_no_typecheck_direct_p/0, xa_cli_no_typecheck_p/0, xa_cli_strict_types_loop/1, xa_cli_strict_types_direct_p/0, xa_cli_strict_types_p/0, xa_cflags_with_tc/3, xa_cmod_no_typecheck_p/1, xa_cmod_strict_types_p/1, xa_mt_opts_mk/6, xa_cmod_mt_opts/1, xa_cmod_target_desc/1, xa_cmod_out_obj_p/1, xa_cmod_lib_mode_p/1, xa_cmod_lib_prefix/1, xa_cmod_minos/1, xa_cmod_sdk_ver/1, xa_cflags_with_mt/2, xa_trace_cache_retcounts/1, xa_trace_retcnt/4, xa_trace_result_names/3, xa_wrap_trace_body/5, xa_maybe_trace_fn/4, xa_obj_sym/3, xa_is_local_fn_p/2, xa_fn_lbl_of/3, xa_clo_lbl_of/3, xa_ctx_alloc_slot/1, xa_ctx_alloc_slots/2, xa_ctx_restore_slot/2, xa_cg_int_into/3, xa_cg_int_fix_into/3, xa_cg_int/2, xa_cg_str_into/3, xa_cg_str/2, xa_cg_sym_lit_into/3, xa_cg_sym_lit/2, xa_init_syms_buf/3, xa_init_bigs_buf/3, xa_init_qenv_lbl/3, xa_init_preintern_qelems/5, xa_init_preintern_qmap/5, xa_init_preintern_qvec/5, xa_init_preintern_qlist/5, xa_init_preintern_qval/5, xa_init_preintern_quotes/6, xa_init_emit_str_buf/4, xa_init_qval_atom_p/1, xa_init_emit_qmap_buf/4, xa_init_emit_qvec_loop_buf/5, xa_init_emit_qvec_buf/4, xa_init_emit_qlist_cons_buf/5, xa_init_emit_qlist_buf/4, xa_init_emit_qval_dst/5, xa_init_emit_qval_buf/4, xa_init_par_quotes_loop/5, xa_init_par_quote_chunk/1, xa_init_split_wquos/6, xa_init_mk_qtasks/5, xa_init_merge_qchunks/7, xa_init_stream_seq_quotes/5, xa_init_stream_par_quotes/8, xa_init_build_qval/3, xa_init_build_qmap/3, xa_init_build_qvec_loop/4, xa_init_build_qvec/3, xa_init_build_qvec0_in/2, xa_qpair_split/2, xa_init_qlist_cons_loop/4, xa_init_build_qlist_spine/3, xa_init_quotes_loop/3, xa_emit_init_topcode/4, xa_emit_data_globs/3, xa_emit_data_bigslots/3, xa_emit_data_quoslots/3, xa_emit_data_symslots/3, xa_emit_data_symstrs/3, xa_emit_data_bigstrs/3, xa_emit_data_strs/3, xa_emit_data_fnclos/3, xa_build_name_set/2, xa_filter_export_names/3, xa_export_names_for/1, xa_jit_export_uniq_loop/2, xa_check_jit_export_uniq/1, xa_emit_data_exports_body/3, xa_emit_exports_term_onto/1, xa_emit_exports_btbl_term_onto/1, xa_parse_uint_until/6, xa_parse_lam_btbl_fid/2, xa_emit_data_lam_btbl_loop/3, xa_emit_data_prof_loop/3, xa_emit_data_prof_table/2, xa_build_user_data/1, xa_peephole_for_mod/2, xa_take_drop/3, xa_par_reset_code/1, xa_par_collect_str_defs/3, xa_par_stream_fn/3, xa_par_add_event_defs/3, xa_par_pack_cacc/4, xa_push_nops/2, xa_par_shift_defs/3, xa_par_unpack_pvec/7, xa_par_merge_intern_map/2, xa_par_push_vec/3, xa_par_preintern_case_key/2, xa_par_preintern_case_keys/2, xa_par_preintern_case_cls/3, xa_par_preintern_head/1, xa_par_preintern_node/3, xa_par_preintern_loop/2, xa_par_preintern_defuns/2, xa_par_merge_chunks_range/18, xa_par_merge_chunks_opts/17, xa_o2_precheck_applies_p/1, xa_air_run_deferred_chk/1, xa_o2_precheck_types_with/2, xa_compile_air_a64_to_jit/3, xa_compile_air_a64_to_jit_sandbox/4, xa_compile_air_x64_to_jit/3, xa_compile_air_x64_to_jit_sandbox/4, xa_jit_host_kind/2, xa_jit_compile/3, xa_sbx_push_kids/8, xa_sbx_head_is/2, xa_sbx_arith_head_p/1, xa_sbx_msg_shape/0, xa_sbx_msg_cost/0, xa_sbx_step/7, xa_sbx_depth_loop/5, xa_sbx_check_depth/1, xa_jit_compile_sandbox/4, xa_xao_text_rel5/8, xa_xao_text_jcc/8, xa_xao_text_jcc_ext/8, xa_xao_text_ripop/9, xa_xao_text_ripop_ext/9, xa_xao_text_loop/6, xa_xao_text_lbl/7, xa_xao_enc_text_chs/1, xa_xao_enc_text/1, xa_xao_enc_text_bin/1, xa_xao_data_loop/5, xa_xao_data_lbl/6, xa_xao_enc_data_chs/1, xa_xao_enc_data/1, xa_xao_enc_data_bin/1, xa_xao_esc_rep/1, xa_xao_esc_loop/5, xa_xao_esc/1, xa_xao_fmt_defs/3, xa_xao_fmt_rels/3, xa_xao_fmt_exports/3, xa_xao_extract_user_text_end/3, xa_xao_fmt_btbl_funs/3, xa_xao_fmt_btbl_lams/3, xa_xao_fmt_user_text_end/2, xa_xao_pu_mask/3, xa_xao_fmt_uniq_exports/3, xa_xao_ins_pair_loop/3, xa_xao_sort_pairs/2, xa_xao_collect_checked_uniq/3, xa_xao_emit_uniq_checked/2, xa_xao_fmt_uniq_checked/2, xa_xao_fmt_cap_exports/3, xa_xao_collect_checked_caps_map/3, xa_xao_map_to_pairs/3, xa_xao_collect_checked_caps/3, xa_xao_emit_cap_checked/2, xa_xao_fmt_cap_checked/2, xa_xao_fmt_glob_flag/4, xa_xao_format/9, xa_xao_seed_externs/2, xa_xao_ext_name/1, xa_zero_bytes_loop/2, xa_pk_bytes_loop/3, xa_chunks_to_bytes_loop/2, xa_chunks_to_bytes/1, xa_xao6_str_cmp_loop/4, xa_xao6_str_lt_/2, xa_xao6_merge_str/3, xa_xao6_merge_str_pass/2, xa_xao6_runs_str/3, xa_xao6_msort_str_runs/1, xa_xao6_sort_str_list/1, xa_xao6_merge_fx/3, xa_xao6_merge_fx_pass/2, xa_xao6_runs_fx/3, xa_xao6_msort_fx_runs/1, xa_xao6_sort_by_car_fx/1, xa_xao6_has_start_def/1, xa_xao6_obj_has_local_pfx/1, xa_xao6_is_private_sym/4, xa_xao6_split_defs_loop/7, xa_xao6_split_cdata_defs_loop/8, xa_xao6_a64_rel_kind/1, xa_xao6_pack_a64_trels/2, xa_xao6_intern_rels_loop/6, xa_xao6_pack_rel_pairs_loop/2, xa_xao6_pack_rel_pairs/1, xa_xao6_tag_off29/2, xa_xao6_untag_rel_pairs/2, xa_xao6_pack_rel_pairs_a64/1, xa_xao6_pack_syms_loop/2, xa_xao6_pack_exports_loop/5, xa_xao6_pack_u64_map_loop/3, xa_xao6_pack_u64_map/1, xa_xao6_collect_uexp/3, xa_xao6_pairs_to_map/2, xa_xao6_collect_uchk/1, xa_xao6_collect_cexp/3, xa_xao6_collect_cchk/1, xa_xao6_glob_flag_p/2, xa_xao7_build_cdata_map/2, xa_xao7_pack_btbl_field/5, xa_xao7_pack_btbl_funs/5, xa_xao7_pack_btbl_lams/5, xa_xao7_format/11, xa_xao_mv_bnd_names/2, xa_xao_mk_eta_params/3, xa_xao_effpoly_param_mask/3, xa_xao_fn_cap_mask/2, xa_xao_eff_fn_arity/4, xa_xao_eta_wrap_fn/4, xa_xao_eta_wrap_call_args/6, xa_xao_eta_wrap_apply_args/7, xa_xao_callee_eff_mask/5, xa_xao_eta_eval/6, xa_xao_eta_cond_start/7, xa_xao_eta_case_start/9, xa_xao_eta_cont/5, xa_xao_eta_expr_list/6, xa_xao_eta_funs_loop/5, xa_xao_eta_wrap_effpoly_mod/1, xa_xao_std_conflict/2, xa_xao_chk_reserved_defs/1, xa_xao_has_xa_def_p/1, xa_xao_chk_extalist/1, xa_xao_dbase_pin_ok_p/1, xa_xao_chk_ifitems/1, xa_xao_unpack_extforms/1, xa_xao_fmt_rels_a64/2, xa_xao_format_a64/9, xa_xao_a64_mv_ret_map/3, xa_xao_a64_ext_sigs_loop/4, xa_xao_a64_ext_lbls_loop/3, xa_xao_a64_overlay_map/3, xa_xao_opt_hooks_a64/2, xa_compile_xao_a64_core_fmt/6, xa_compile_xao_a64_core/5, xa_compile_xao7_a64_core/5, xa_compile_rt_xao_a64_fmt/1, xa_compile_rt_xao_a64/0, xa_compile_rt_xao7_a64/0, xa_compile_stdlib_xao_a64/0, xa_compile_stdlib_xao7_a64/0, xa_compile_xao_a64/3, xa_compile_xao7_a64/3, xa_xao_opt_hooks_air_x64/2, xa_air_xao_x64_flatten_irs/3, xa_air_xao_x64_quotes_buf/3, xa_air_xao_x64_init_ir_as/5, xa_air_xao_x64_par_chunk/1, xa_air_xao_x64_par_merge/14, xa_air_xao_x64_compile_par/5, xa_compile_xao_air_x64_core_fmt/6, xa_compile_xao_air_x64_core/5, xa_compile_xao7_air_x64_core/5, xa_compile_rt_xao_air_x64_fmt/1, xa_compile_rt_xao_air_x64/0, xa_compile_rt_xao7_air_x64/0, xa_compile_stdlib_xao_air_x64/0, xa_compile_stdlib_xao7_air_x64/0, xa_compile_xao_air_x64/3, xa_compile_xao7_air_x64/3, xa_xif_head_in_p/2, xa_xif_name_in_p/2, xa_xif_pick/3, xa_xif_strip_params/2, xa_xif_rest_marker_p/1, xa_xif_param_count/2, xa_xif_params_typed_p/1, xa_xif_lenvec_head_p/1, xa_xif_len_index_p/1, xa_xif_strip_ret_ref/2, xa_xif_union_type_arg_p/2, xa_xif_hdr_tpset/2, xa_xif_hdr_has_effvar_p/1, xa_xif_raw_has_fn_eff_p/1, xa_xif_esc_line_rep/1, xa_xif_esc_line_loop/5, xa_xif_esc_line/1, xa_xif_last_form/1, xa_xif_mk_anys/2, xa_xif_body_mv_count_stk/1, xa_xif_body_mv_count/1, xa_xif_sig_line/3, xa_xif_sig_lines/5, xa_xif_def_shape_ok_p/1, xa_xif_variant_names/2, xa_xif_meta_triggers/2, xa_xif_def_triggers/2, xa_xif_mod_triggers/3, xa_xif_slash_mod_triggers/3, xa_xif_meta_lines/2, xa_xif_join_names/2, xa_xif_strip_forms/2, xa_xif_strip_def/1, xa_xao_iface/1, xa_xao_iface_with/2, xa_xif_expand_mod_forms/3, xa_xif_collect_type_syms/2, xa_xif_udefs_sig_types/2, xa_xao_iface_core/4, xa_xif_item_kind_p/2, xa_xif_pick_item_metas/2, xa_xif_dbase_pin_item_p/1, xa_xif_pick_dbase_pins/2, xa_xif_record_xu/3, xa_xif_raw_has_param_p/2, xa_xif_record_gfn/7, xa_xif_type_known_p/3, xa_xif_chk_known_type/4, xa_xif_sanitize_params/5, xa_xif_apply_sig_if/4, xa_xif_record_rest/3, xa_xif_put_extft/5, xa_xif_apply_sigs_loop/3, xa_xif_stub_raw_types/1, xa_xif_param_raw_types/2, xa_xif_sigs_need_gen_p/3, xa_xif_pre_mark_gen/3, xa_xif_scan_unit/6, xa_uxd_ws_p/1, xa_uxd_skip_ws_l/3, xa_uxd_trim_ws_r/3, xa_uxd_join_path/2, xa_uxd_regfile_p/1, xa_uxd_man_loop/5, xa_uxd_read_manifest/2, xa_uxd_one_line_loop/4, xa_uxd_one_line/1, xa_uxd_reply_close/2, xa_uxd_eval_cap_safe_p/1, xa_uxd_eval_caps_list_ok_p/1, xa_uxd_eval_caps_ok_p/1, xa_uxd_absolute_path_p/1, xa_uxd_read_compile_req/2, xa_uxd_handle_compile_air/2, xa_uxd_err_text/1, xa_uxd_err_line/1, xa_uxd_compile_air_reply/2, xa_uxd_eval_parse/1, xa_uxd_run_eval/1, xa_uxd_eval_worker/0, xa_uxd_eval_tc_mode/1, xa_uxd_handle_eval/2, xa_uxd_prep_compile/2, xa_uxd_dispatch_control/3, xa_uxd_dispatch_air/3, xa_uxd_shutdown/2, xa_uxd_loop_air/3, xa_uxd_self_fingerprint/0, xa_unix_daemon_serve_air/1, xa_lean_nat/1, xa_lean_int/1, xa_lean_push_invalid/2, xa_lean_push_br/5, xa_lean_push_br8/5, xa_lean_push_regreg/4, xa_lean_push_regmem/5, xa_lean_push_memimm/5, xa_lean_push_sib/7, xa_lean_push_vex/5, xa_lean_push_veximm/5, xa_lean_push_aluimm/4, xa_lean_push_shiftimm/4, xa_lean_push_movimm/3, xa_lean_inst_checks/4, xa_lean_collect_ir_raw/5, xa_lean_collect_rt_vex_loop/5, xa_lean_fmt_items_loop/3, xa_lean_fmt_checks/1, xa_lean_format_live_ir/1, xa_ir_sexp_esc_loop/5, xa_ir_sexp_esc/1, xa_ir_sexp_arg/1, xa_ir_sexp_args_loop/2, xa_ir_sexp_inst/1, xa_ir_sexp_list_loop/2, xa_ir_sexp_list/1, xa_assemble_raw_ir_elf/1, xa_emit_raw_ir_gas_to/2, xa_enc_chunk_len/1, xa_enc_chunks_len/2, xa_check_enc_sizes_loop/5, xa_check_enc_sizes/1, xa_umac_form_is_defmacro_p/1, xa_umac_has_defmacro_loop/1, xa_umac_has_defmacro_p/1, xa_umac_push_vec/4, xa_umac_xam_pfx_p/1, xa_umac_xam_pre_digits_p/3, xa_umac_xam_pre_p/1, xa_umac_xam_bad_p/2, xa_umac_chk_no_xam_in/2, xa_umac_chk_no_xam_pre_only/1, xa_umac_cap_atom_p/1, xa_umac_cap_spec_p/1, xa_umac_reserved_p/1, xa_umac_parse_params_loop/4, xa_umac_gs_prefix/1, xa_umac_rw_gs_vec/3, xa_umac_rw_gs_eval/4, xa_umac_rw_gs_cont/2, xa_umac_parse_mg_id_loop/4, xa_umac_max_mg_loop/2, xa_umac_mg_uniq_loop/3, xa_umac_list_to_avl/2, xa_umac_mg_ids_loop/2, xa_umac_add_struct_ops/4, xa_umac_add_data_ops/3, xa_umac_index_helpers_in/4, xa_umac_bind_one_avl/2, xa_umac_bind_ps_avl/2, xa_umac_pat_lex_avl/2, xa_umac_clause_pat_lex_avl/2, xa_umac_push_lex_list/3, xa_umac_push_qq_unq/3, xa_umac_scan_let_bnds/5, xa_umac_scan_case_cls/3, xa_umac_push_pat_ctors/3, xa_umac_scan_match_cls/4, xa_umac_scan_eval_syms/2, xa_umac_all_syms_loop/2, xa_umac_tag_type_syms/2, xa_umac_tag_val_syms/2, xa_umac_struct_field_type_syms/2, xa_umac_data_var_type_syms/2, xa_umac_param_type_syms/2, xa_umac_param_ref_evals/3, xa_umac_ret_ref_p/1, xa_umac_ret_type_syms/2, xa_umac_ret_ref_evals/3, xa_umac_filter_data_syms/3, xa_umac_helper_extra_syms/2, xa_umac_reach_loop/7, xa_umac_merge_helpers/3, xa_umac_collect_macros/3, xa_umac_filter_type_syms/3, xa_umac_split_ready/8, xa_umac_build_bnds/4, xa_umac_compile_one/2, xa_umac_priv_pack/3, xa_umac_compile_ready/9, xa_umac_walker_src/0, xa_umac_ready_set/2, xa_umac_mentions_spine/3, xa_umac_mentions_any/2, xa_umac_partition/5, xa_umac_take_n/3, xa_umac_put_batch/2, xa_umac_splice_skel/3, xa_umac_is_oom_err_p/1, xa_umac_batch_fuel/0, xa_umac_total_fuel/0, xa_umac_site_fuel/0, xa_umac_fuel_cap/0, xa_umac_pair_fuel/0, xa_umac_fuel_err_p/1, xa_umac_unq_forms/2, xa_umac_count_sites/4, xa_umac_allow/2, xa_umac_stage0_host_p/0, xa_umac_scratch_caps/0, xa_umac_run_batch/5, xa_umac_res_used/1, xa_umac_depth_err_p/1, xa_umac_unflat_pop/3, xa_umac_unflat_loop/2, xa_umac_exec_batches/10, xa_umac_chk_no_xam_defs_loop/1, xa_umac_chk_no_xam_defs/1, xa_umac_tag_forms/3, xa_umac_chk_progn_defmacro_loop/1, xa_umac_prep_opts/3, xa_umac_prep/1, xa_umac_top_macro_names/2, xa_umac_chk_fn_macro_clash/2, xa_umac_priv_def_name/1, xa_umac_any_def_name/1, xa_umac_mh_orig_name/1, xa_umac_record_priv_helpers/2, xa_umac_params_have_ref_p/1, xa_umac_def_has_spec_p/1, xa_umac_index_prune_cands/4, xa_umac_is_prunable_cand_p/3, xa_umac_all_syms_in_loop/3, xa_umac_collect_noncand_syms/4, xa_umac_live_priv_loop/4, xa_umac_filter_live_privs/5, xa_umac_prune_dead_helpers/2, xa_umac_plan_pass_in/2, xa_umac_plan_pass/1, xa_umac_run_pass_h/6, xa_umac_run_pass_try_h/5, xa_mh_copy_form_p/1, xa_mh_strip_loop/2, xa_mh_strip/1, xa_expand_user_macros_safe_opts/3, xa_expand_user_macros_try/1, xa_expand_user_macros_opts/2, xa_expand_user_macros_if/3, xa_expand_user_macros/1, xa_expand_program/1, xa_expand_program_if/2, xa_fmt_f64_has_dot_exp_p/3, xa_fmt_src_f64/1, xa_fmt_src_is_veclit_p/1, xa_fmt_src_push_rev_elems/3, xa_fmt_src_push_vec_elems/3, xa_fmt_src_pair_tail/3, xa_fmt_src_collect_list/2, xa_fmt_src_pair/6, xa_fmt_src_loop/4, xa_fmt_src_prog_loop/4, xa_expand_program_source/1, xa_xao_add_mod_exps/3, xa_xao_scan_mod_exps/3, xa_xao_unit_mod_exports/2, xa_xao_collect_priv_rmap/3, xa_xao_arw_list/4, xa_xao_arw_qq_vec/5, xa_xao_arw_qq/5, xa_xao_arw_let_step/9, xa_xao_arw_case/4, xa_xao_arw_match_cl/7, xa_xao_arw_ev/4, xa_xao_arw_co/2, xa_xao_append_dotted/2, xa_xao_rev_dotted/2, xa_xao_arw_exprs/4, xa_xao_arw_params_loop/4, xa_xao_arw_ret/3, xa_xao_arw_def_form/2, xa_xao_arw_mac_form/2, xa_xao_mac_exported_p/2, xa_xao_collect_pub_rmap/3, xa_xao_merge_avl_keys/3, xa_xao_merge_avl/2, xa_xao_split_unit_macs/5, xa_xao_pick_mset_macs/3, xa_xao_run_base_waves/6, xa_xao_expand_priv_mod_macs/2, xa_xao_index_unit_helpers/7, xa_xao_collect_unit_macs/6, xa_xao_prescan_types/2, xa_xao_mod_metas_to_entries/2, xa_xao_merge_unit_mods/3, xa_xao_prescan_mods/3, xa_xao_other_mods_for_unit/3, xa_xao_unit_defines_mod_p/2, xa_xao_pass1_units/6, xa_xao_pass2_units/8, xa_xao_index_mac_map/2, xa_xao_sym_in_list_p/2, xa_xao_filter_tagged_data_syms/3, xa_xao_seed_mac_syms/4, xa_xao_tagged_extra_syms/2, xa_xao_reach_all/8, xa_xao_macgen_set/2, xa_xao_pick_top_calls/3, xa_xao_strip_tags/2, xa_xao_pick_gen_macs/6, xa_xao_harvest_macgen_units/7, xa_xao_param_names_only/2, xa_xao_param_args_only/2, xa_xao_alias_call/3, xa_xao_collect_mg_pub_syms/5, xa_xao_collect_mg_pub/6, xa_xao_collect_mg_priv_syms/8, xa_xao_collect_mg_priv/8, xa_xao_collect_mg_aliases/4, xa_xao_wrap_pre_items/2, xa_xao_mac_names_set/2, xa_xao_mangled_orig_name/1, xa_xao_collect_pub_aliases/4, xa_xao_pre_type_entries/3, xa_xao_macro_prelude/1, xa_xao_macro_prelude_with_types/3, xa_xao_check_unit_srcs/2, xa_xao_parse_unit_worker/1, xa_xao_vec_to_list_rev/4, xa_xao_parse_unit_srcs/2, xa_xao_parse_unit_srcs_seq/2, xa_xao_macro_prelude_srcs/1, xa_xao_alias_names_set/2, xa_xao_after_sep/1, xa_xao_unit_fn_names/2, xa_xao_is_mangled_helper_p/1, xa_xao_extract_other_prelude/4, xa_xao_read_pre_types/2, xa_xao_read_pre_mods/2, xa_xao_expand_unit/3, xa_air_drv_join_errs/2, xa_air_pick_top_fn/2, xa_air_pick_top_fn_pfx/4, xa_air_build_fn_lbl_map_loop/3, xa_air_build_fn_lbl_map/2, xa_air_build_data_map_loop/2, xa_air_extra_pub_std_p/1, xa_air_embedded_std_fn_p/2, xa_air_collect_user_roots/3, xa_air_hook_mask_sym/2, xa_air_hook_mask_walk/5, xa_air_needed_hook_mask/3, xa_air_has_apply_loop/1, xa_air_rest_apply_plp_p/1, xa_air_std_roots/3, xa_air_shake_all_loop/4, xa_air_shake_all_std/1, xa_air_shake_mod/4, xa_air_dropped_user_fns/4, xa_air_check_dropped_user_fns/2, xa_air_cli_tc_mode/0, xa_air_prep_cmod_opts/9, xa_air_prep_cmod_tc/11, xa_air_prep_cmod_core/12, xa_air_prep_cmod_canon_tail/3, xa_air_prep_cmod_head/12, xa_air_prep_cmod_tail/5, xa_air_prep_cmod/8, xa_air_opt_hl_fns_loop/3, xa_air_opt_hl_par_chunk/1, xa_air_opt_hl_split_loop/7, xa_air_opt_hl_merge_loop/4, xa_air_opt_hl_fns/2, xa_air_opt_compile_hmod_opts/3, xa_air_opt_compile_hmod/2, xa_air_opt_verify_hmod_opts/3, xa_air_opt_verify_hmod/2, xa_str_last_byte/3, xa_air_lam_owner/1, xa_air_reg_lifted_lams_pfx_loop/4, xa_air_reg_lifted_lams_loop/3, xa_air_emit_lam_clos_loop/5, xa_air_emit_lam_clos/4, xa_air_attach_prof_fid_one/3, xa_air_attach_prof_fids_loop/4, xa_air_preintern_data_loop/2, xa_emit_air_text/4, xa_emit_air_l_text/4, xa_air_h2l_text/1, xa_air_lower_src_h_text/1, xa_air_lower_src_l_text/1, xa_dump_air_mir_extract_jtbls/5, xa_dump_air_mir_jtbl_strs/2, xa_dump_air_mir_jtbls_sexp_loop/2, xa_dump_air_mir_jtbls_sexp/1, xa_dump_air_mir_fns_loop/5, xa_dump_air_mir_sexp_core/3, xa_dump_air_mir_to/2, xa_dump_air_mir_o2_to/2, xa_dump_air_m4b_mir_to/2, xa_air_lean_code_loop/5, xa_air_lean_concat_rev/2, xa_air_lean_label_sets/3, xa_air_lean_str_ops/2, xa_air_lean_seed_ext/4, xa_dump_air_lean_core/2, xa_dump_air_lean_to/2, xa_dump_air_lean_o2_to/2, xa_air_compile_fns_tgt_loop/7, xa_air_compile_fns_loop/6, xa_air_par_compile_chunk_loop/8, xa_air_par_compile_chunk/1, xa_air_rr_deal_loop/4, xa_air_rr_build_chunks_loop/11, xa_air_split_chunks_rr/9, xa_air_strip_cmod_worker/2, xa_air_par_compile_fns/7, xa_air_par_rt_compile_one/7, xa_air_par_rt_lower_compile_loop/12, xa_air_par_rt_lower_compile_chunk/1, xa_air_rr_unchunk_loop/5, xa_air_rr_chunk_vecs_loop/3, xa_comp_tmpl_skip_to_sp/3, xa_comp_tmpl_words/4, xa_comp_tmpl_run_tail/5, xa_comp_tmpl_run_direct/6, xa_comp_tmpl_pieces/5, xa_comp_tmpl_shard/5, xa_comp_tmpl_index_loop/6, xa_comp_tmpl_index/1, xa_comp_tmpl_defs/8, xa_comp_tmpl_code/9, xa_comp_tmpl_link_fast/7, xa_comp_rt_reg_entry_key_names/2, xa_comp_rt_reg_alias_keys/2, xa_comp_rt_full_fast_loop/4, xa_comp_rt_full_fast/0, xa_comp_rt_tmpl_starts/4, xa_comp_rt_tmpl_chunk_loop/9, xa_comp_rt_par_tmpl_chunk/1, xa_comp_rt_build_tmpl_tasks/9, xa_air_par_lower_compile_rt/9, xa_air_par_vhl_list/4, xa_air_split_chunks_loop/13, xa_air_par_lower_chunk/1, xa_air_merge_lower_chunks/4, xa_air_top_fn_p/3, xa_air_split_top_fn/5, xa_air_split_top_defs/4, xa_air_compile_top_irs/6, xa_air_stream_irs/2, xa_air_merge_chunk_cmod/2, xa_air_append_chunk_code/3, xa_compile_air_a64_to_elf_full_prof/8, xa_compile_air_a64_to_elf_full/5, xa_compile_air_a64_to_elf_packed/1, xa_compile_air_a64_to_elf_o2/1, xa_compile_air_a64_to_elf/1, xa_air_m4b_data_tstr/3, xa_air_m4b_data_bclos/3, xa_air_m4b_data_z/3, xa_air_m4b_rt_data_scalars/1, xa_air_m4b_rt_data_cstrs/1, xa_air_m4b_rt_jsym_strs/3, xa_air_m4b_rt_jsym_ents/3, xa_air_m4b_rt_symtab_onto/2, xa_asm_lbl/2, xa_air_m4b_collect_data_lbls/2, xa_air_m4b_rt_data_opts/2, xa_air_m4b_tramp_start_ir/1, xa_air_m4b_tramp_cli_helpers_ir/1, xa_air_m4b_tramp_cli_call_ir/1, xa_air_m4b_tramp_clo_ir/1, xa_air_m4b_tramp_try_unwind_ir/1, xa_air_m4b_tramp_par_sb_ir/1, xa_air_m4b_tramp_shani_ir/1, xa_air_m4b_trampoline_ir/0, xa_qs_min_cells/0, xa_qs_marker_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_lbl_desc/2, xa_qs_ins_desc/2, xa_qs_rewrite_ir/3, xa_qs_src_word/5, xa_qs_enc/4, xa_qs_word_bytes/1, xa_qs_img_loop/5, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_in_p/2, xa_qs_eager_quos/3, xa_qs_img_items/3, xa_qs_desc_items/3, xa_qs_src_items/2, xa_qs_data/3, xa_qs_fix_field_ir/3, xa_qs_routines_ir/0, xa_qs_prefault_ir/1, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop/15, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/5, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_fns/3, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_min_idx/5, xa_air_lpt_assign/4, xa_air_lpt_collect/5, xa_air_lpt_strip_loads/2, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_select_rt_raw/6, xa_air_m4b_stage2_rt_from_refs/6, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_air_m4b_overlap_elf/4, xa_air_m4b_jit_bi_name_p/1, xa_air_m4b_sexp_has_jit_bi_p/1, xa_air_m4b_push_elems/2, xa_air_m4b_scan_let_bnds/2, xa_air_m4b_scan_match_arms/2, xa_air_m4b_push_cond_cls/2, xa_air_m4b_push_case_cls/2, xa_air_m4b_expr_jit_scan/2, xa_air_m4b_defuns_jit_call_p/2, xa_air_m4b_pre_jit_p/1, xa_air_m4b_ops_jit_p/1, xa_air_m4b_insts_jit_p/3, xa_air_m4b_blks_jit_p/3, xa_air_m4b_hfuncs_jit_p/1, xa_air_m4b_par_fused_hfunc_chunk/1, xa_comp_rt_par_full_worker/1, xa_air_m4b_unified_worker/1, xa_air_m4b_mk_def_tasks/10, xa_air_m4b_mk_hfn_tasks/11, xa_air_m4b_chk_wave_worker/1, xa_air_vec_from_loop/4, xa_air_m4b_pmap_fused/3, xa_air_m4b_tag_tasks_loop/4, xa_air_m4b_finish_unified_jit/7, xa_air_m4b_finish_hmod_par/6, xa_air_m4b_o2_inline_single_pass/3, xa_compile_air_m4b_cmod_elf/2, xa_compile_air_m4b_cmod_elf_chk/3, xa_compile_air_m4b_cmod_elf_plan/3, xa_air_m4b_finish_hmod/6, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf_o2/1, xa_compile_air_m4b_elf_contracts/1, xa_compile_air_m4b_elf_contracts_o2/1, xa_compile_air_m4b_elf_eval/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2, xa_obj_parse_ver_parts/5, xa_obj_parse_ver/1, xa_obj_export_fn_names/2, xa_obj_export_c_syms/2, xa_air_prep_cmod_mt/7, xa_obj_rt_extra_roots/3, xa_obj_resolve_fn_lbl/2, xa_obj_pick_entry_lbl/1, xa_obj_x64_compile_fns/5, xa_obj_flatten_irs_rev/2, xa_obj_x64_emit_tramps/4, xa_obj_x64_init_program_ir/2, xa_obj_x64_collect_defs/2, xa_obj_x64_collect_exts/4, xa_obj_a64_compile_fns/6, xa_obj_a64_emit_tramps/5, xa_obj_a64_strip_clone_loop/2, xa_obj_a64_rt_tramps/1, xa_obj_finish_x64/10, xa_obj_finish_a64/12, xa_compile_air_obj/13, xa_obj_cli_after_dd/1, xa_obj_split_lines_loop/5, xa_obj_read_forms_loop/2, xa_obj_cli_parse/2, xa_compile_air_obj_cli/0]).
 -export_type([xa_comp_str_list/0, xa_comp_str_pair/0, xa_comp_u64_map/0, xa_comp_alist/2, xa_comp_str_alist/1, xa_comp_fx_alist/1, xa_comp_pred/1]).
 
 %% List of strings used across compiler-driver symbol, export, and path tables.
@@ -1699,17 +1699,15 @@ xa_par_preintern_case_cls(Cls, Mod, Stk) ->
             end
     end.
 
-%% Read a pair head only when its length could match a special literal form.
+%% Classify a pair head for pre-interning: 1 for `quote`, 2 for `case`, else 0 (symbols are interned lowercased,
+%% so comparing the head symbol with `eq` matches the downcased-name test without building strings).
 xa_par_preintern_head(Hd) ->
-    case is_atom(Hd) of
-        true ->
-            S = al_str(Hd),
-            N = al_len(S),
-            case ((N =:= 4) orelse (N =:= 5)) of
-                true -> string:lowercase(S);
-                false -> ""
-            end;
-        false -> ""
+    case (Hd =:= quote) of
+        true -> 1;
+        false -> case (Hd =:= 'case') of
+            true -> 2;
+            false -> 0
+        end
     end.
 
 %% Pre-intern one node; descend into its left child without consing it onto the traversal stack.
@@ -1725,7 +1723,7 @@ xa_par_preintern_node(Cur, Rem, Mod) ->
                 true -> Hd = al_car(Cur),
                 Tl = al_cdr(Cur),
                 Name = xa_par_preintern_head(Hd),
-                case (Name =:= "quote") of
+                case (Name =:= 1) of
                     true -> xa_par_preintern_loop(
                         Rem,
                         case (is_list(Tl) andalso Tl =/= []) of
@@ -1747,7 +1745,7 @@ xa_par_preintern_node(Cur, Rem, Mod) ->
                             false -> Mod
                         end
                     );
-                    false -> case ((Name =:= "case") andalso (is_list(Tl) andalso Tl =/= [])) of
+                    false -> case ((Name =:= 2) andalso (is_list(Tl) andalso Tl =/= [])) of
                         true -> Pr = xa_par_preintern_case_cls(al_cdr(Tl), Mod, al_cons(al_car(Tl), Rem)),
                         xa_par_preintern_loop(al_cdr(Pr), al_car(Pr));
                         false -> xa_par_preintern_node(Hd, al_cons(Tl, Rem), Mod)
@@ -12185,19 +12183,33 @@ xa_air_hook_mask_sym(Sn0, Mask) ->
         end
     end.
 
-%% Walk expanded forms only until all requested hooks are found. Keep the active subtree out of the worklist.
-xa_air_hook_mask_walk(X, Stk, Mask, Want) ->
+%% Walk expanded forms until all requested hooks are found, caching each symbol's name-only bits in `memo`.
+xa_air_hook_mask_walk(X, Stk, Mask, Want, Memo) ->
     case ((Mask band Want) =:= Want) of
         true -> Mask;
         false -> case (is_list(X) andalso X =/= []) of
-            true -> xa_air_hook_mask_walk(al_car(X), al_cons(al_cdr(X), Stk), Mask, Want);
-            false -> Next = case is_atom(X) of
-                true -> xa_air_hook_mask_sym(string:lowercase(al_str(X)), Mask);
-                false -> Mask
+            true -> xa_air_hook_mask_walk(al_car(X), al_cons(al_cdr(X), Stk), Mask, Want, Memo);
+            false -> Hit = case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
+                true -> maps:get(X, Memo, nil);
+                false -> 0
+            end,
+            Bits = case (Hit =:= nil orelse Hit =:= []) of
+                true -> xa_air_hook_mask_sym(al_str(X), 0);
+                false -> Hit
             end,
             case (Stk =:= nil orelse Stk =:= []) of
-                true -> Next;
-                false -> xa_air_hook_mask_walk(al_car(Stk), al_cdr(Stk), Next, Want)
+                true -> (Mask bor Bits);
+                false ->
+                    xa_air_hook_mask_walk(
+                        al_car(Stk),
+                        al_cdr(Stk),
+                        (Mask bor Bits),
+                        Want,
+                        case (Hit =:= nil orelse Hit =:= []) of
+                            true -> al_put(Memo, X, Bits);
+                            false -> Memo
+                        end
+                    )
             end
         end
     end.
@@ -12214,7 +12226,8 @@ xa_air_needed_hook_mask(Forms, NoStdHooksP, HasUserStd) ->
                 case al_truthy(NoStdHooksP) of
                     true -> 96;
                     false -> 117
-                end
+                end,
+                #{}
             )
     end.
 
@@ -12228,7 +12241,7 @@ xa_air_has_apply_loop(Stk) ->
         false ->
             E = al_car(Stk),
             Rem = al_cdr(Stk),
-            case (is_atom(E) andalso (string:lowercase(al_str(E)) =:= "apply")) of
+            case (E =:= apply) of
                 true -> true;
                 false -> case (is_list(E) andalso E =/= []) of
                     true -> xa_air_has_apply_loop([al_car(E) | al_cons(al_cdr(E), Rem)]);
@@ -16613,12 +16626,530 @@ xa_air_m4b_trampoline_ir() ->
     xa_air_m4b_tramp_shani_ir(_Th7)
 end).
 
+%% Smallest cons-cell count for which a quoted datum skips startup construction and ships as a lazily fixed static
+%% image; it is far above every quote of the tools and benchmarks, so only compiler-sized runtime ASTs qualify.
+xa_qs_min_cells() ->
+    1024.
+
+%% True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
+xa_qs_marker_p(Hd) ->
+    case is_atom(Hd) of
+        true ->
+            case (not (Hd =:= nil orelse Hd =:= [])) of
+                true ->
+                    begin
+                        S = al_str(Hd),
+                        ((S =:= "__xa_vec_lit") orelse (S =:= "__xa_map_lit"))
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Count the cons cells of the quoted data on the work stack `stk` while every atom has a static encoding (nil,
+%% numbers, strings, symbols); -1 at the first vector or map literal or other value.
+xa_qs_cells_loop(Stk, N) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> N;
+        false ->
+            X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case (X =:= nil orelse X =:= []) of
+                true -> xa_qs_cells_loop(Rem, N);
+                false -> case (is_list(X) andalso X =/= []) of
+                    true -> case al_truthy(xa_qs_marker_p(al_car(X))) of
+                        true -> -1;
+                        false -> xa_qs_cells_loop([al_car(X) | al_cons(al_cdr(X), Rem)], al_wrap((N + 1)))
+                    end;
+                    false -> case (is_number(X) orelse is_float(X) orelse is_list(X) orelse is_atom(X)) of
+                        true -> xa_qs_cells_loop(Rem, N);
+                        false -> -1
+                    end
+                end
+            end
+    end.
+
+%% True when quoted datum `qv` ships as a lazily fixed static image: an encodable pair of at least
+%% `xa-qs-min-cells` cells.
+xa_qs_static_p(Qv) ->
+    ((is_list(Qv) andalso Qv =/= []) andalso (xa_qs_cells_loop([Qv], 0) >= xa_qs_min_cells())).
+
+%% `(slot-label . descriptor-label)` pairs for the static quotes one function compile added to the quote list `qs`
+%% (its entries in front of the pre-compile list `old`).
+xa_qs_new_lbls(Qs, Old, Mod, Acc) ->
+    case ((Qs =:= nil orelse Qs =:= []) orelse (Qs =:= Old)) of
+        true -> Acc;
+        false ->
+            Ent = al_car(Qs),
+            xa_qs_new_lbls(
+                al_cdr(Qs),
+                Old,
+                Mod,
+                case al_truthy(xa_qs_static_p(al_cdr(Ent))) of
+                    true -> al_cons(al_cons(xa_obj_sym("xq_", al_car(Ent), Mod), xa_obj_sym("xqd_", al_car(Ent), Mod)), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Descriptor label paired with static quote slot label `s` in `lbls`, else nil.
+xa_qs_lbl_desc(S, Lbls) ->
+    case (Lbls =:= nil orelse Lbls =:= []) of
+        true -> nil;
+        false -> case (S =:= al_car(al_car(Lbls))) of
+            true -> al_cdr(al_car(Lbls));
+            false -> xa_qs_lbl_desc(S, al_cdr(Lbls))
+        end
+    end.
+
+%% Descriptor label of the first static quote slot among an instruction's operands `ops`, else nil.
+xa_qs_ins_desc(Ops, Lbls) ->
+    case (not (is_list(Ops) andalso Ops =/= [])) of
+        true -> nil;
+        false -> case is_list(al_car(Ops)) of
+            true -> D = xa_qs_lbl_desc(al_car(Ops), Lbls),
+            case (D =:= nil orelse D =:= []) of
+                true -> xa_qs_ins_desc(al_cdr(Ops), Lbls);
+                false -> D
+            end;
+            false -> xa_qs_ins_desc(al_cdr(Ops), Lbls)
+        end
+    end.
+
+%% Rewrite one function's final IR so every instruction touching a static quote slot first runs
+%% `push rdi; lea rdi, [descriptor]; call xa_qs_chk; pop rdi`, which leaves the flags and all registers intact.
+xa_qs_rewrite_ir(Ir, Lbls, Acc) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ins = al_car(Ir),
+            D = case (is_list(Ins) andalso Ins =/= []) of
+                true -> xa_qs_ins_desc(al_cdr(Ins), Lbls);
+                false -> nil
+            end,
+            xa_qs_rewrite_ir(
+                al_cdr(Ir),
+                Lbls,
+                al_cons(Ins, case (D =:= nil orelse D =:= []) of
+                    true -> Acc;
+                    false -> [[19, 7] | [[9, "xa_qs_chk"] | [[15, 7, D] | al_cons([18, 7], Acc)]]]
+                end)
+            )
+    end.
+
+%% Shared source-table index for `lbl`, returning #(word nidx back st) with the field word `(index << 3) | tag`;
+%% `st` is #(mod src-map src-rev nsrc header-word).
+xa_qs_src_word(Lbl, Tag, Nidx, Back, St) ->
+    Hit = xa_sb_get_val(Lbl, al_at(St, 1)),
+    case (Hit =:= nil orelse Hit =:= []) of
+        true ->
+            Idx = al_at(St, 3),
+            al_vec([
+                (al_wrap((Idx bsl 3)) bor Tag),
+                Nidx,
+                Back,
+                al_vec([
+                    al_at(St, 0),
+                    xa_sb_put(Lbl, Idx, al_at(St, 1)),
+                    al_cons(Lbl, al_at(St, 2)),
+                    al_wrap((Idx + 1)),
+                    al_at(St, 4)
+                ])
+            ]);
+        false -> al_vec([(al_wrap((Hit bsl 3)) bor Tag), Nidx, Back, St])
+    end.
+
+%% Encode one image field: a pair takes the next cell index (queued on `back`), nil and fixnums are literal words,
+%% and other atoms become source placeholders (interning symbols, strings and bignums exactly like
+%% `xa-init-preintern-qval`, and adding one eager quote per f64 atom). Returns #(word nidx back st).
+xa_qs_enc(X, Nidx, Back, St) ->
+    case (X =:= nil orelse X =:= []) of
+        true -> al_vec([7, Nidx, Back, St]);
+        false -> case (is_list(X) andalso X =/= []) of
+            true -> al_vec([al_wrap((al_wrap((Nidx * 24)) + 1)), al_wrap((Nidx + 1)), al_cons(X, Back), St]);
+            false -> case is_float(X) of
+                true -> Pr = xa_cmod_add_quote(X, al_at(St, 0)),
+                xa_qs_src_word(xa_obj_sym("xq_", al_car(Pr), al_cdr(Pr)), 2, Nidx, Back, al_put(St, 0, al_cdr(Pr)));
+                false -> case is_number(X) of
+                    true -> case al_truthy(xa_fixnum_fits(X)) of
+                        true -> al_vec([(X * 8), Nidx, Back, St]);
+                        false ->
+                            Pr_1 = xa_cmod_intern_big(al_str(X), al_at(St, 0)),
+                            xa_qs_src_word(
+                                xa_obj_sym("xbig_", al_car(Pr_1), al_cdr(Pr_1)),
+                                2,
+                                Nidx,
+                                Back,
+                                al_put(St, 0, al_cdr(Pr_1))
+                            )
+                    end;
+                    false -> case is_list(X) of
+                        true -> case (al_len(X) =:= 0) of
+                            true -> xa_qs_src_word("rt_val_empty_str", 2, Nidx, Back, St);
+                            false ->
+                                Pr_2 = xa_cmod_intern_str(X, al_at(St, 0)),
+                                xa_qs_src_word(
+                                    xa_obj_sym("xstr_", al_car(Pr_2), al_cdr(Pr_2)),
+                                    4,
+                                    Nidx,
+                                    Back,
+                                    al_put(St, 0, al_cdr(Pr_2))
+                                )
+                        end;
+                        false -> Low = string:lowercase(al_str(X)),
+                        case (Low =:= "t") of
+                            true -> xa_qs_src_word("rt_val_t", 2, Nidx, Back, St);
+                            false ->
+                                Pr_3 = xa_cmod_intern_sym(Low, al_at(St, 0)),
+                                xa_qs_src_word(
+                                    xa_obj_sym("xsym_", al_car(Pr_3), al_cdr(Pr_3)),
+                                    2,
+                                    Nidx,
+                                    Back,
+                                    al_put(St, 0, al_cdr(Pr_3))
+                                )
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Little-endian 8-byte image word for `w`; a tagged fixnum word may leave the fixnum range, so wide values are
+%% split into two's-complement 32-bit halves exactly like `xa-push-u64-raw`.
+xa_qs_word_bytes(W) ->
+    case ((W >= -1152921504606846976) andalso (W =< 1152921504606846975)) of
+        true -> bytes_u64(W);
+        false ->
+            Lo = al_mod(W, 4294967296),
+            Hi = al_mod(al_div((W - Lo), 4294967296), 4294967296),
+            bytes_concat([bytes_u32(Lo), bytes_u32(Hi)])
+    end.
+
+%% Emit image cells in index order from the FIFO `front` / `back` (back reversed) of queued pairs, returning
+%% #(reversed-8-byte-words next-cell-index st); each cell is the pair header word, its car and its cdr.
+xa_qs_img_loop(Front, Back, Nidx, Acc, St) ->
+    case (is_list(Front) andalso Front =/= []) of
+        true -> P = al_car(Front),
+        Rc = xa_qs_enc(al_car(P), Nidx, Back, St),
+        Rd = xa_qs_enc(al_cdr(P), al_at(Rc, 1), al_at(Rc, 2), al_at(Rc, 3)),
+        St2 = al_at(Rd, 3),
+        xa_qs_img_loop(
+            al_cdr(Front),
+            al_at(Rd, 2),
+            al_at(Rd, 1),
+            [xa_qs_word_bytes(al_at(Rd, 0)) | [xa_qs_word_bytes(al_at(Rc, 0)) | al_cons(al_at(St2, 4), Acc)]],
+            St2
+        );
+        false -> case (is_list(Back) andalso Back =/= []) of
+            true -> xa_qs_img_loop(lists:reverse(Back), nil, Nidx, Acc, St);
+            false -> al_vec([Acc, Nidx, St])
+        end
+    end.
+
+%% Encode every static quote of `sq` (`(qid . datum)` entries in emission order, root pair at cell 0), returning
+%% #(image-records st) with forward `(qid bytes ncells)` records.
+xa_qs_images_loop(Sq, Acc, St) ->
+    case (Sq =:= nil orelse Sq =:= []) of
+        true -> al_vec([lists:reverse(Acc), St]);
+        false ->
+            Ent = al_car(Sq),
+            R = xa_qs_img_loop([al_cdr(Ent)], nil, 1, nil, St),
+            xa_qs_images_loop(
+                al_cdr(Sq),
+                al_cons([al_car(Ent), bytes_concat(lists:reverse(al_at(R, 0))), al_at(R, 1)], Acc),
+                al_at(R, 2)
+            )
+    end.
+
+%% Static quote entries of the emission-ordered quote list `rquos`, kept in order.
+xa_qs_static_quos(Rquos, Acc) ->
+    case (Rquos =:= nil orelse Rquos =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(xa_qs_static_p(al_cdr(al_car(Rquos)))) of
+            true -> xa_qs_static_quos(al_cdr(Rquos), al_cons(al_car(Rquos), Acc));
+            false -> xa_qs_static_quos(al_cdr(Rquos), Acc)
+        end
+    end.
+
+%% True when quote id `qid` belongs to one of the static entries `sq`.
+xa_qs_qid_in_p(Qid, Sq) ->
+    case (Sq =:= nil orelse Sq =:= []) of
+        true -> nil;
+        false -> case (Qid =:= al_car(al_car(Sq))) of
+            true -> true;
+            false -> xa_qs_qid_in_p(Qid, al_cdr(Sq))
+        end
+    end.
+
+%% The emission-ordered quote list `rquos` without the static entries `sq`: the quotes `xa_init_program` builds.
+xa_qs_eager_quos(Rquos, Sq, Acc) ->
+    case (Rquos =:= nil orelse Rquos =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(xa_qs_qid_in_p(al_car(al_car(Rquos)), Sq)) of
+            true -> xa_qs_eager_quos(al_cdr(Rquos), Sq, Acc);
+            false -> xa_qs_eager_quos(al_cdr(Rquos), Sq, al_cons(al_car(Rquos), Acc))
+        end
+    end.
+
+%% Prepend the 8-aligned image records of `imgs` onto the reversed data accumulator `acc`.
+xa_qs_img_items(Imgs, Mod, Acc) ->
+    case (Imgs =:= nil orelse Imgs =:= []) of
+        true -> Acc;
+        false ->
+            Im = al_car(Imgs),
+            xa_qs_img_items(
+                al_cdr(Imgs),
+                Mod,
+                [[48, al_nth(1, Im)] | [[0, xa_obj_sym("xqi_", al_car(Im), Mod)] | al_cons([50], Acc)]]
+            )
+    end.
+
+%% Prepend one 40-byte descriptor per image (flag, spin lock, image address, cell count, quote slot address).
+xa_qs_desc_items(Imgs, Mod, Acc) ->
+    case (Imgs =:= nil orelse Imgs =:= []) of
+        true -> Acc;
+        false ->
+            Qid = al_car(al_car(Imgs)),
+            xa_qs_desc_items(
+                al_cdr(Imgs),
+                Mod,
+                begin
+                    _Th1 = Acc,
+                    _Th2 = al_cons([0, xa_obj_sym("xqd_", Qid, Mod)], _Th1),
+                    _Th3 = al_cons([46, 0], _Th2),
+                    _Th4 = al_cons([46, 0], _Th3),
+                    _Th5 = al_cons([47, xa_obj_sym("xqi_", Qid, Mod)], _Th4),
+                    _Th6 = al_cons([46, al_nth(2, al_car(Imgs))], _Th5),
+                    al_cons([47, xa_obj_sym("xq_", Qid, Mod)], _Th6)
+                end
+            )
+    end.
+
+%% Prepend the source table entries (labels in index order) onto `acc`.
+xa_qs_src_items(Lbls, Acc) ->
+    case (Lbls =:= nil orelse Lbls =:= []) of
+        true -> Acc;
+        false -> xa_qs_src_items(al_cdr(Lbls), al_cons([47, al_car(Lbls)], Acc))
+    end.
+
+%% User-data records of the static images, appended after the ordinary user data: images, descriptors and the
+%% source table, bracketed by the `xa_qs_lo` / `xa_qs_hi` range that the startup pre-COW helper write-faults.
+xa_qs_data(Imgs, Srcs, Mod) ->
+    lists:reverse(begin
+    _Th1 = [[0, "xa_qs_lo"], [50]],
+    _Th2 = xa_qs_img_items(Imgs, Mod, _Th1),
+    _Th3 = al_cons([50], _Th2),
+    _Th4 = xa_qs_desc_items(Imgs, Mod, _Th3),
+    _Th5 = al_cons([0, "xa_qs_src"], _Th4),
+    _Th6 = xa_qs_src_items(Srcs, _Th5),
+    al_cons([0, "xa_qs_hi"], _Th6)
+end).
+
+%% Append one field fix of `xa_qs_fix` for the word at `[rdx+off]` (rsi = image base, r8 = source table): tag 1
+%% relocates a cell pointer, tag 2 loads the source slot, tag 4 tags the source string address; other words stay.
+xa_qs_fix_field_ir(Off, Sfx, Acc) ->
+    La = (".Lxa_qs_fa" ++ Sfx),
+    Lb = (".Lxa_qs_fb" ++ Sfx),
+    Le = (".Lxa_qs_fe" ++ Sfx),
+    xa_asm(
+        Acc,
+        mov_rm(0, 2, Off),
+        mov_rr(9, 0),
+        and_ri(9, 7),
+        cmp_ri(9, 1),
+        jcc("ne", La),
+        add_rr(0, 6),
+        mov_mr(2, Off, 0),
+        jmp(Le),
+        label(La),
+        cmp_ri(9, 2),
+        jcc("ne", Lb),
+        shr_ri(0, 3),
+        mov_rx64(0, 8, 0),
+        mov_rm(0, 0, 0),
+        mov_mr(2, Off, 0),
+        jmp(Le),
+        label(Lb),
+        cmp_ri(9, 4),
+        jcc("ne", Le),
+        shr_ri(0, 3),
+        mov_rx64(0, 8, 0),
+        add_ri(0, 2),
+        mov_mr(2, Off, 0),
+        label(Le)
+    ).
+
+%% Raw `xa_qs_chk` / `xa_qs_fix` routines (forward IR). `xa_qs_chk` (rdi = descriptor) returns at once when the
+%% descriptor flag is set; otherwise it takes the descriptor's spin lock, runs `xa_qs_fix` unless another thread
+%% already did, publishes the flag and unlocks, saving the flags and every register it touches. `xa_qs_fix` fixes
+%% every car and cdr of the image, then stores the tagged root (image + 1) into the quote slot.
+xa_qs_routines_ir() ->
+    Pushfq = bytes_byte(156),
+    Popfq = bytes_byte(157),
+    A0 = xa_asm(
+        nil,
+        label("xa_qs_chk"),
+        ascii(Pushfq),
+        push(0),
+        mov_rm(0, 7, 0),
+        test_rr(0, 0),
+        jcc("e", ".Lxa_qs_slow"),
+        pop(0),
+        ascii(Popfq),
+        ret(),
+        label(".Lxa_qs_slow"),
+        push(1),
+        push(2),
+        push(6),
+        push(8),
+        push(9),
+        push(10),
+        push(11),
+        label(".Lxa_qs_retry"),
+        mov_rm(0, 7, 0),
+        test_rr(0, 0),
+        jcc("ne", ".Lxa_qs_out"),
+        mov_ri(0, 0),
+        mov_ri(1, 1),
+        lock_cmpxchg_mr(7, 8, 1),
+        jcc("ne", ".Lxa_qs_spin"),
+        mov_rm(0, 7, 0),
+        test_rr(0, 0),
+        jcc("ne", ".Lxa_qs_unlock"),
+        call("xa_qs_fix"),
+        mov_ri(0, 1),
+        mov_mr(7, 0, 0),
+        label(".Lxa_qs_unlock"),
+        mov_ri(0, 0),
+        mov_mr(7, 8, 0),
+        jmp(".Lxa_qs_out"),
+        label(".Lxa_qs_spin"),
+        pause(),
+        jmp(".Lxa_qs_retry"),
+        label(".Lxa_qs_out"),
+        pop(11),
+        pop(10),
+        pop(9),
+        pop(8),
+        pop(6),
+        pop(2),
+        pop(1),
+        pop(0),
+        ascii(Popfq),
+        ret(),
+        label("xa_qs_fix"),
+        mov_rm(6, 7, 16),
+        mov_rm(1, 7, 24),
+        lea_rm(2, 6, 8),
+        lea_rip(8, "xa_qs_src"),
+        label(".Lxa_qs_cell"),
+        test_rr(1, 1),
+        jcc("e", ".Lxa_qs_done")
+    ),
+    A1 = xa_qs_fix_field_ir(8, "d", xa_qs_fix_field_ir(0, "a", A0)),
+    lists:reverse(xa_asm(
+    A1,
+    add_ri(2, 24),
+    sub_ri(1, 1),
+    jmp(".Lxa_qs_cell"),
+    label(".Lxa_qs_done"),
+    mov_rm(0, 7, 32),
+    lea_rm(9, 6, 1),
+    mov_mr(0, 0, 9),
+    ret()
+)).
+
+%% Startup IR run first in `xa_init_program` when static images exist (skipped for sandbox workers and under
+%% ALIEN_NO_PREFAULT=1): a kind-1 runtime helper write-faults the image range `[xa_qs_lo, xa_qs_hi)` with
+%% value-preserving CAS, and, because the small init program no longer trips the runtime's own init-time prefault
+%% (`rt_w1s_init_code_span` is 0), a second helper prefaults the fresh nursery the compile allocates into
+%% (`rt_nur_rsv_base` + 512 KiB up to nursery size + 1 MiB, capped at the reservation end and 64 MiB).
+xa_qs_prefault_ir(Envlbl) ->
+    lists:reverse(xa_asm(
+    nil,
+    mov_rrip(0, "rt_opt_sbworker"),
+    cmp_ri(0, 0),
+    jcc("ne", ".Lxa_qs_pf_done"),
+    lea_rip(7, Envlbl),
+    add_ri(7, 2),
+    mov_ri(6, 18),
+    call("rt_w1s_env_flag1"),
+    cmp_ri(0, 0),
+    jcc("ne", ".Lxa_qs_pf_done"),
+    call("rt_w1s_init_code_span"),
+    cmp_ri(0, 0),
+    jcc("ne", ".Lxa_qs_pf_img"),
+    mov_rrip(6, "rt_nur_rsv_base"),
+    cmp_ri(6, 0),
+    jcc("e", ".Lxa_qs_pf_img"),
+    mov_rgs(2, 32),
+    add_rr(2, 6),
+    add_ri(2, 1048576),
+    add_ri(6, 524288),
+    mov_rrip(0, "rt_nur_rsv_end"),
+    cmp_rr(2, 0),
+    jcc("be", ".Lxa_qs_pf_e1"),
+    mov_rr(2, 0),
+    label(".Lxa_qs_pf_e1"),
+    mov_rr(0, 6),
+    add_ri(0, 67108864),
+    cmp_rr(2, 0),
+    jcc("be", ".Lxa_qs_pf_e2"),
+    mov_rr(2, 0),
+    label(".Lxa_qs_pf_e2"),
+    cmp_rr(6, 2),
+    jcc("ae", ".Lxa_qs_pf_img"),
+    mov_ri(7, 1),
+    call("rt_w1s_helper_spawn"),
+    label(".Lxa_qs_pf_img"),
+    mov_ri(7, 1),
+    lea_rip(6, "xa_qs_lo"),
+    lea_rip(2, "xa_qs_hi"),
+    call("rt_w1s_helper_spawn"),
+    label(".Lxa_qs_pf_done")
+)).
+
+%% `xa-air-m4b-compile-init-program` for the par-fused M4b paths, whose workers rewrote every static quote slot load
+%% (`xa-qs-rewrite-ir`). Returns `((cmod . sst) . qs-data)`: static quotes are left out of `xa_init_program` (their
+%% atoms are interned and each f64 atom gets an eager quote), the startup prefault IR and the `xa_qs_*` routines are
+%% added, and `qs-data` holds the image records for `xa-air-m4b-user-data-qs`. Without static quotes the result is
+%% exactly the plain init program with nil data.
+xa_air_m4b_compile_init_program_qs(Cmod, TopFn, Sst) ->
+    Qmod0 = xa_cmod_upd(Cmod, ':code', nil, ':cold', nil),
+    Sq = xa_qs_static_quos(lists:reverse(xa_cmod_xcmquos(Qmod0)), nil),
+    case (Sq =:= nil orelse Sq =:= []) of
+        true -> [xa_air_m4b_init_program_core(Qmod0, lists:reverse(xa_cmod_xcmquos(Qmod0)), TopFn, Sst, nil)];
+        false ->
+            St0 = al_vec([Qmod0, #{}, nil, 0, bytes_u64(6152)]),
+            Ir = xa_qs_images_loop(Sq, nil, St0),
+            St1 = al_at(Ir, 1),
+            Epr = xa_cmod_intern_str("ALIEN_NO_PREFAULT=", al_at(St1, 0)),
+            Qmod1 = al_cdr(Epr),
+            PreIr = xa_qs_prefault_ir(xa_obj_sym("xstr_", al_car(Epr), Qmod1)),
+            Eager = xa_qs_eager_quos(lists:reverse(xa_cmod_xcmquos(Qmod1)), Sq, nil),
+            Ipr = xa_air_m4b_init_program_core(Qmod1, Eager, TopFn, Sst, PreIr),
+            Sst2 = xa_stream_add_ir(xa_qs_routines_ir(), 4194304, al_cdr(Ipr)),
+            al_cons(al_cons(al_car(Ipr), Sst2), xa_qs_data(al_at(Ir, 0), lists:reverse(al_at(St1, 2)), Qmod1))
+    end.
+
+%% `xa-build-user-data` followed by the static image records `qsd` (nil when the module has none).
+xa_air_m4b_user_data_qs(Mod, Qsd) ->
+    case (Qsd =:= nil orelse Qsd =:= []) of
+        true -> xa_build_user_data(Mod);
+        false -> xa_append_fast(xa_build_user_data(Mod), Qsd)
+    end.
+
 %% Compile `xa_init_program` for M4b ELF binaries, honoring `rt_opt_sbworker` skip and 16-byte stack alignment.
 xa_air_m4b_compile_init_program(Cmod, TopFn, Sst) ->
+    Qmod0 = xa_cmod_upd(Cmod, ':code', nil, ':cold', nil),
+    xa_air_m4b_init_program_core(Qmod0, lists:reverse(xa_cmod_xcmquos(Qmod0)), TopFn, Sst, nil).
+
+%% Init program body over the code-reset module `qmod0`, building the emission-ordered quotes `rquos`; the forward
+%% IR `pre-ir` runs right after the prologue, before symbol interning.
+xa_air_m4b_init_program_core(Qmod0, Rquos, TopFn, Sst, PreIr) ->
     Initregs = [3, 14, 15],
     Ctx0 = make_xa_fnctx("", "", nil, nil, 0, 0, nil, nil, nil, nil, nil, Initregs, 0, nil),
-    Qmod0 = xa_cmod_upd(Cmod, ':code', nil, ':cold', nil),
-    Rquos = lists:reverse(xa_cmod_xcmquos(Qmod0)),
     case (xa_list_len(Rquos) >= 16) of
         true ->
             Pi = xa_init_preintern_quotes(Rquos, 0, 0, 0, nil, Qmod0),
@@ -16634,7 +17165,7 @@ xa_air_m4b_compile_init_program(Cmod, TopFn, Sst) ->
             Objpfx = xa_cmod_xcmobjpfx(Smod2),
             Pbuf0 = xa_asm(nil, label("xa_init_program")),
             Pbuf1 = xa_rt_pro_with(Nslots, 0, Pbuf0),
-            Pbuf2 = xa_init_syms_buf(lists:reverse(xa_cmod_xcmsymord(Smod2)), Objpfx, Pbuf1),
+            Pbuf2 = xa_init_syms_buf(lists:reverse(xa_cmod_xcmsymord(Smod2)), Objpfx, xa_rev_prepend(PreIr, Pbuf1)),
             Pbuf3 = xa_init_bigs_buf(lists:reverse(xa_cmod_xcmbigord(Smod2)), Objpfx, Pbuf2),
             Sst1 = xa_stream_add_ir(xa_peephole_for_mod(lists:reverse(Pbuf3), Smod2), 4194304, Sst),
             Sst2 = xa_init_stream_par_quotes(Wquos, Rquos, Totw, 0, xa_cmod_o2_p(Smod2), Smod2, 4194304, Sst1),
@@ -16663,7 +17194,7 @@ xa_air_m4b_compile_init_program(Cmod, TopFn, Sst) ->
             end,
             Buf = xa_asm(nil, label("xa_init_program")),
             Buf_1 = xa_rt_pro_with(Nslots_1, 0, Buf),
-            Buf_2 = xa_init_syms_buf(lists:reverse(xa_cmod_xcmsymord(Smod2_1)), Objpfx_1, Buf_1),
+            Buf_2 = xa_init_syms_buf(lists:reverse(xa_cmod_xcmsymord(Smod2_1)), Objpfx_1, xa_rev_prepend(PreIr, Buf_1)),
             Buf_3 = xa_init_bigs_buf(lists:reverse(xa_cmod_xcmbigord(Smod2_1)), Objpfx_1, Buf_2),
             Buf_4 = xa_rev_prepend(Quocode, Buf_3),
             Buf_5 = xa_asm(Buf_4, call("rt_freeze_const_globals")),
@@ -16889,7 +17420,12 @@ xa_air_m4b_par_fused_chunk_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, M
                     Payload = al_cdr(Res),
                     IrList = al_nth(0, Payload),
                     NewMod = al_nth(1, Payload),
-                    Opt = xa_peephole_o2(IrList),
+                    Opt0 = xa_peephole_o2(IrList),
+                    Qsl = xa_qs_new_lbls(xa_cmod_xcmquos(NewMod), xa_cmod_xcmquos(Mod), NewMod, nil),
+                    Opt = case (Qsl =:= nil orelse Qsl =:= []) of
+                        true -> Opt0;
+                        false -> xa_qs_rewrite_ir(Opt0, Qsl, nil)
+                    end,
                     Streamed = xa_par_stream_fn(Opt, Sst, Sdefs),
                     Nsst = al_car(Streamed),
                     Nsdefs = al_cdr(Streamed),
@@ -17401,7 +17937,7 @@ xa_air_expr_weight_loop(Stk, W, Lim) ->
             case (is_list(X) andalso X =/= []) of
                 true ->
                     Hd = al_car(X),
-                    case (is_atom(Hd) andalso (string:lowercase(al_str(Hd)) =:= "quote")) of
+                    case (Hd =:= quote) of
                         true -> xa_air_expr_weight_loop(Rem, al_wrap((W + 2)), Lim);
                         false -> xa_air_expr_weight_loop([Hd | al_cons(al_cdr(X), Rem)], al_wrap((W + 1)), Lim)
                     end;
@@ -18219,7 +18755,7 @@ xa_air_m4b_sexp_has_jit_bi_p(Stk) ->
             X = al_car(Stk),
             Rem = al_cdr(Stk),
             case is_atom(X) of
-                true -> case al_truthy(xa_air_m4b_jit_bi_name_p(string:lowercase(al_str(X)))) of
+                true -> case al_truthy(xa_air_m4b_jit_bi_name_p(al_str(X))) of
                     true -> true;
                     false -> xa_air_m4b_sexp_has_jit_bi_p(Rem)
                 end;
@@ -18299,33 +18835,34 @@ xa_air_m4b_expr_jit_scan(Stk, Found) ->
                     Tl = al_cdr(X),
                     case (not is_atom(Hd)) of
                         true -> xa_air_m4b_expr_jit_scan(al_cons(Hd, xa_air_m4b_push_elems(Tl, Rem)), Found);
-                        false ->
-                            Hn = string:lowercase(al_str(Hd)),
-                            case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
-                                true -> xa_air_m4b_expr_jit_scan(Rem, Found);
-                                false -> case (((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) andalso
+                        false -> case (Hd =:= quote) of
+                            true -> xa_air_m4b_expr_jit_scan(Rem, Found);
+                            false -> case (((Hd =:= 'let') orelse (Hd =:= 'let*') orelse (Hd =:= 'par-let')) andalso
+                                (is_list(Tl) andalso Tl =/= [])) of
+                                true -> Br = xa_air_m4b_scan_let_bnds(al_car(Tl), xa_air_m4b_push_elems(al_cdr(Tl), Rem)),
+                                case al_truthy(al_car(Br)) of
+                                    true -> nil;
+                                    false -> xa_air_m4b_expr_jit_scan(al_cdr(Br), Found)
+                                end;
+                                false -> case (((Hd =:= lambda) orelse (Hd =:= 'mv-let') orelse (Hd =:= bind)) andalso
                                     (is_list(Tl) andalso Tl =/= [])) of
-                                    true -> Br = xa_air_m4b_scan_let_bnds(al_car(Tl), xa_air_m4b_push_elems(al_cdr(Tl), Rem)),
-                                    case al_truthy(al_car(Br)) of
+                                    true -> case al_truthy(xa_air_m4b_sexp_has_jit_bi_p([al_car(Tl)])) of
                                         true -> nil;
-                                        false -> xa_air_m4b_expr_jit_scan(al_cdr(Br), Found)
+                                        false -> xa_air_m4b_expr_jit_scan(xa_air_m4b_push_elems(al_cdr(Tl), Rem), Found)
                                     end;
-                                    false -> case (((Hn =:= "lambda") orelse (Hn =:= "mv-let") orelse (Hn =:= "bind")) andalso
-                                        (is_list(Tl) andalso Tl =/= [])) of
-                                        true -> case al_truthy(xa_air_m4b_sexp_has_jit_bi_p([al_car(Tl)])) of
+                                    false -> case ((Hd =:= match) andalso (is_list(Tl) andalso Tl =/= [])) of
+                                        true -> Mr = xa_air_m4b_scan_match_arms(al_cdr(Tl), al_cons(al_car(Tl), Rem)),
+                                        case al_truthy(al_car(Mr)) of
                                             true -> nil;
-                                            false -> xa_air_m4b_expr_jit_scan(xa_air_m4b_push_elems(al_cdr(Tl), Rem), Found)
+                                            false -> xa_air_m4b_expr_jit_scan(al_cdr(Mr), Found)
                                         end;
-                                        false -> case ((Hn =:= "match") andalso (is_list(Tl) andalso Tl =/= [])) of
-                                            true -> Mr = xa_air_m4b_scan_match_arms(al_cdr(Tl), al_cons(al_car(Tl), Rem)),
-                                            case al_truthy(al_car(Mr)) of
-                                                true -> nil;
-                                                false -> xa_air_m4b_expr_jit_scan(al_cdr(Mr), Found)
-                                            end;
-                                            false -> case (Hn =:= "cond") of
-                                                true -> xa_air_m4b_expr_jit_scan(xa_air_m4b_push_cond_cls(Tl, Rem), Found);
-                                                false -> case ((Hn =:= "case") andalso (is_list(Tl) andalso Tl =/= [])) of
-                                                    true -> xa_air_m4b_expr_jit_scan(xa_air_m4b_push_case_cls(al_cdr(Tl), al_cons(al_car(Tl), Rem)), Found);
+                                        false -> case (Hd =:= 'cond') of
+                                            true -> xa_air_m4b_expr_jit_scan(xa_air_m4b_push_cond_cls(Tl, Rem), Found);
+                                            false -> case ((Hd =:= 'case') andalso (is_list(Tl) andalso Tl =/= [])) of
+                                                true -> xa_air_m4b_expr_jit_scan(xa_air_m4b_push_case_cls(al_cdr(Tl), al_cons(al_car(Tl), Rem)), Found);
+                                                false -> Hn = al_str(Hd),
+                                                case (Hn =:= "__xa_vec_lit") of
+                                                    true -> xa_air_m4b_expr_jit_scan(Rem, Found);
                                                     false -> case al_truthy(xa_air_m4b_jit_bi_name_p(Hn)) of
                                                         true -> xa_air_m4b_expr_jit_scan(xa_air_m4b_push_elems(Tl, Rem), true);
                                                         false -> xa_air_m4b_expr_jit_scan(xa_air_m4b_push_elems(Tl, Rem), Found)
@@ -18336,6 +18873,7 @@ xa_air_m4b_expr_jit_scan(Stk, Found) ->
                                     end
                                 end
                             end
+                        end
                     end
             end
     end.
@@ -18831,7 +19369,8 @@ xa_air_m4b_finish_unified_jit(Cmodp, TopFn, UserTasks, TopTask, KUser, IdBase, C
     end,
     Cmod1 = xa_cmod_upd(Cmod1b, ':id', (IdBase + ((RtOff + 5) * 10000000))),
     Sst3 = al_cdr(Fpr),
-    Ipr = xa_air_m4b_compile_init_program(Cmod1, TopFn, Sst3),
+    Iq = xa_air_m4b_compile_init_program_qs(Cmod1, TopFn, Sst3),
+    Ipr = al_car(Iq),
     Modf = al_car(Ipr),
     Sstf0 = al_cdr(Ipr),
     Sstf = case (TopCres =:= nil orelse TopCres =:= []) of
@@ -18839,7 +19378,7 @@ xa_air_m4b_finish_unified_jit(Cmodp, TopFn, UserTasks, TopTask, KUser, IdBase, C
         false -> xa_air_append_chunk_code(TopCres, 4194304, Sstf0)
     end,
     Rtdata = xa_air_m4b_rt_data_opts(BcloRefs, JitSyms),
-    Udata = xa_build_user_data(Modf),
+    Udata = xa_air_m4b_user_data_qs(Modf, al_cdr(Iq)),
     xa_stream_finish_elf_opts(
         Sstf,
         Rtdata,
@@ -19014,7 +19553,8 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
                 false -> xa_air_merge_chunk_cmod(TopCres, Cmod1a)
             end,
             Sst3 = al_cdr(Fpr),
-            Ipr = xa_air_m4b_compile_init_program(Cmod1, TopFn, Sst3),
+            Iq = xa_air_m4b_compile_init_program_qs(Cmod1, TopFn, Sst3),
+            Ipr = al_car(Iq),
             Modf = al_car(Ipr),
             Sstf0 = al_cdr(Ipr),
             Sstf = case (TopCres =:= nil orelse TopCres =:= []) of
@@ -19026,7 +19566,7 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
                 false -> xa_air_m4b_merge_bclos(BcloRefs, xa_air_rt_collect_bclo_refs(nil, Modf))
             end,
             Rtdata = xa_air_m4b_rt_data_opts(BcloRefsF, JitSyms),
-            Udata = xa_build_user_data(Modf),
+            Udata = xa_air_m4b_user_data_qs(Modf, al_cdr(Iq)),
             xa_stream_finish_elf_opts(
                 Sstf,
                 Rtdata,
@@ -19299,7 +19839,8 @@ xa_compile_air_m4b_cmod_elf_plan(Cmod0, Prof, Chk) ->
                                 false -> xa_air_merge_chunk_cmod(TopCres, Cmod1a)
                             end,
                             Sst3 = al_cdr(Fpr),
-                            Ipr = xa_air_m4b_compile_init_program(Cmod1, TopFn, Sst3),
+                            Iq = xa_air_m4b_compile_init_program_qs(Cmod1, TopFn, Sst3),
+                            Ipr = al_car(Iq),
                             Modf = al_car(Ipr),
                             Sstf0 = al_cdr(Ipr),
                             Sstf = case (TopCres =:= nil orelse TopCres =:= []) of
@@ -19311,7 +19852,7 @@ xa_compile_air_m4b_cmod_elf_plan(Cmod0, Prof, Chk) ->
                                 false -> xa_air_m4b_merge_bclos(BcloRefs, xa_air_rt_collect_bclo_refs(nil, Modf))
                             end,
                             Rtdata = xa_air_m4b_rt_data_opts(BcloRefsF, JitSyms),
-                            Udata = xa_build_user_data(Modf),
+                            Udata = xa_air_m4b_user_data_qs(Modf, al_cdr(Iq)),
                             xa_stream_finish_elf_opts(
                                 Sstf,
                                 Rtdata,
