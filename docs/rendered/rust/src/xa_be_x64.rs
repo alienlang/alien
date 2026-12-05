@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 794 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 795 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -28252,35 +28252,36 @@ pub fn xa_be_x64_emit_export_c_tramp_win64(c_sym: Val, alien_fn: Val, params: Va
     ]);
     let a1 = {
         let __th_1 = a0;
-        let __th_2 = cons(vec![3, 4, 192, 1], __th_1);
-        let __th_3 = cons(vec![3, 4, 200, 2], __th_2);
-        let __th_4 = cons(vec![3, 4, 208, 8], __th_3);
-        let __th_5 = cons(vec![3, 4, 216, 9], __th_4);
-        let __th_6 = cons(vec![96, 4, 224, 0], __th_5);
-        let __th_7 = cons(vec![96, 4, 232, 1], __th_6);
-        let __th_8 = cons(vec![96, 4, 240, 2], __th_7);
-        let __th_9 = cons(vec![96, 4, 248, 3], __th_8);
-        let __th_10 = cons(vec![9, "GetLastError"], __th_9);
-        let __th_11 = cons(vec![3, 4, 256, 0], __th_10);
-        let __th_12 = cons(vec![9, "rt_lib_enter"], __th_11);
-        let __th_13 = cons(vec![1, 15, 0], __th_12);
-        let __th_14 = cons(vec![2, 1, 4, 256], __th_13);
-        let __th_15 = cons(vec![9, "SetLastError"], __th_14);
-        let __th_16 = cons(vec![10, 15, 0], __th_15);
-        let __th_17 = cons(vec![5, "e", l_fail], __th_16);
-        let __th_18 = cons(vec![70, 12, 70016], __th_17);
-        let __th_19 = cons(vec![70, 13, 70024], __th_18);
-        let __th_20 = cons(vec![70, 11, 70040], __th_19);
-        let __th_21 = cons(vec![11, 11, 1], __th_20);
-        let __th_22 = cons(vec![71, 70040, 11], __th_21);
-        let __th_23 = cons(vec![4, 3, 7], __th_22);
-        let __th_24 = cons(vec![4, 14, 7], __th_23);
-        let __th_25 = cons(vec![1, 10, 4], __th_24);
-        let __th_26 = cons(vec![20, 0], __th_25);
-        let __th_27 = cons(vec![1, 5, 4], __th_26);
-        let __th_28 = cons(vec![20, m_slots], __th_27);
-        let __th_29 = cons(vec![12, 4, frame_sz], __th_28);
-        cons(vec![3, 5, outer_off, 10], __th_29)
+        let __th_2 = cons(vec![1, 5, 4], __th_1);
+        let __th_3 = cons(vec![3, 4, 192, 1], __th_2);
+        let __th_4 = cons(vec![3, 4, 200, 2], __th_3);
+        let __th_5 = cons(vec![3, 4, 208, 8], __th_4);
+        let __th_6 = cons(vec![3, 4, 216, 9], __th_5);
+        let __th_7 = cons(vec![96, 4, 224, 0], __th_6);
+        let __th_8 = cons(vec![96, 4, 232, 1], __th_7);
+        let __th_9 = cons(vec![96, 4, 240, 2], __th_8);
+        let __th_10 = cons(vec![96, 4, 248, 3], __th_9);
+        let __th_11 = cons(vec![9, "GetLastError"], __th_10);
+        let __th_12 = cons(vec![3, 4, 256, 0], __th_11);
+        let __th_13 = cons(vec![9, "rt_lib_enter"], __th_12);
+        let __th_14 = cons(vec![1, 15, 0], __th_13);
+        let __th_15 = cons(vec![2, 1, 4, 256], __th_14);
+        let __th_16 = cons(vec![9, "SetLastError"], __th_15);
+        let __th_17 = cons(vec![10, 15, 0], __th_16);
+        let __th_18 = cons(vec![5, "e", l_fail], __th_17);
+        let __th_19 = cons(vec![70, 12, 70016], __th_18);
+        let __th_20 = cons(vec![70, 13, 70024], __th_19);
+        let __th_21 = cons(vec![70, 11, 70040], __th_20);
+        let __th_22 = cons(vec![11, 11, 1], __th_21);
+        let __th_23 = cons(vec![71, 70040, 11], __th_22);
+        let __th_24 = cons(vec![4, 3, 7], __th_23);
+        let __th_25 = cons(vec![4, 14, 7], __th_24);
+        let __th_26 = cons(vec![1, 10, 4], __th_25);
+        let __th_27 = cons(vec![4, 11, 0], __th_26);
+        let __th_28 = cons(vec![3, 4, 0, 11], __th_27);
+        let __th_29 = cons(vec![20, m_slots], __th_28);
+        let __th_30 = cons(vec![12, 4, al_wrap((frame_sz + 8))], __th_29);
+        cons(vec![3, 5, outer_off, 10], __th_30)
     };
     let a2 = xa_be_x64_tramp_nil_slots(0, m_slots, a1);
     let a3 = xa_be_x64_tramp_save_tc(tc_offs, 0, base_off, a2);
@@ -28648,10 +28649,11 @@ pub fn xa_be_x64_emit_export_c_tramp_lbl_td(export_decl: Val, lib_pfx: Val, flbl
     }
 }
 
-/// Emit a Win64 C-ABI 0-arg lifecycle wrapper saving all Win64 nonvol GPRs + xmm6..15 around call target.
+/// Emit a Win64 C-ABI 0-arg lifecycle wrapper saving all Win64 nonvol GPRs + xmm6..15 around call target and
+/// preserving the caller's GetLastError value across the runtime call (design 5.2: every C-callable entrypoint).
 pub fn xa_be_x64_win64_life_wrap0(c_sym: Val, rt_sym: Val) -> Val {
     let a0 = xa_be_x64_win64_save_xmms(6, vec![
-        vec![12, 4, 200],
+        vec![12, 4, 216],
         vec![18, 15],
         vec![18, 14],
         vec![18, 13],
@@ -28662,11 +28664,20 @@ pub fn xa_be_x64_win64_life_wrap0(c_sym: Val, rt_sym: Val) -> Val {
         vec![18, 3],
         vec![0, c_sym]
     ]);
-    let a1 = cons(vec![9, rt_sym], a0);
+    let a1 = {
+        let __th_1 = a0;
+        let __th_2 = cons(vec![9, "GetLastError"], __th_1);
+        let __th_3 = cons(vec![3, 4, 192, 0], __th_2);
+        let __th_4 = cons(vec![9, rt_sym], __th_3);
+        let __th_5 = cons(vec![3, 4, 200, 0], __th_4);
+        let __th_6 = cons(vec![2, 1, 4, 192], __th_5);
+        let __th_7 = cons(vec![9, "SetLastError"], __th_6);
+        cons(vec![2, 0, 4, 200], __th_7)
+    };
     let a2 = xa_be_x64_win64_restore_xmms(6, a1);
     let a3 = {
         let __th_1 = a2;
-        let __th_2 = cons(vec![11, 4, 200], __th_1);
+        let __th_2 = cons(vec![11, 4, 216], __th_1);
         let __th_3 = cons(vec![19, 15], __th_2);
         let __th_4 = cons(vec![19, 14], __th_3);
         let __th_5 = cons(vec![19, 13], __th_4);
@@ -28693,16 +28704,17 @@ pub fn xa_be_x64_emit_tc_r15_lib_helpers() -> Val {
         vec![18, 14],
         vec![18, 15],
         vec![12, 4, 8],
+        vec![1, 5, 4],
         vec![1, 15, 7],
         vec![70, 12, 70016],
         vec![70, 13, 70024],
         vec![4, 3, 7],
         vec![4, 14, 7],
         vec![1, 10, 4],
+        vec![4, 11, 0],
+        vec![3, 4, 0, 11],
         vec![20, 0],
-        vec![1, 5, 4],
-        vec![20, 0],
-        vec![12, 4, 16],
+        vec![12, 4, 24],
         vec![3, 5, -16, 10],
         vec![71, 344, 5],
         vec![71, 352, 4],
@@ -28804,6 +28816,7 @@ pub fn xa_be_x64_emit_x64_c_main_td(entry_fn_lbl: Val, td: Val) -> Val {
         let a0 = xa_append_fast(
             reverse(pro),
             vec![
+                vec![1, 5, 4],
                 vec![3, 4, 192, 1],
                 vec![3, 4, 200, 2],
                 vec![4, 7, 131072],
@@ -28812,8 +28825,7 @@ pub fn xa_be_x64_emit_x64_c_main_td(entry_fn_lbl: Val, td: Val) -> Val {
                 vec![5, "le", ".Lx64_cmain_fail"],
                 vec![1, 15, 0],
                 vec![3, 15, 0, 15],
-                vec![1, 0, 4],
-                vec![12, 0, 6291456],
+                vec![9, "rt_pal_stack_limit_raw"],
                 vec![71, 504, 0],
                 vec![2, 7, 4, 192],
                 vec![2, 6, 4, 200],
@@ -28822,8 +28834,9 @@ pub fn xa_be_x64_emit_x64_c_main_td(entry_fn_lbl: Val, td: Val) -> Val {
                 vec![70, 13, 70024],
                 vec![4, 3, 7],
                 vec![4, 14, 7],
+                vec![4, 11, 0],
+                vec![3, 4, 0, 11],
                 vec![20, 0],
-                vec![1, 5, 4],
                 vec![20, 0],
                 vec![9, "xa_init_program"]
             ]
@@ -28974,6 +28987,16 @@ pub fn xa_be_x64_resolve_cb_lbl(fn_name: Val, fn_lbl_map: Val) -> Val {
     }
 }
 
+/// Normalize frozen ffi-callback params shaped (name ty) or (name . ty) into (name . ty) pairs for every marshaller.
+pub fn xa_be_x64_cb_norm_params(params: Val, acc: Val) -> Val {
+    if params.is_none() {
+        reverse(acc)
+    } else {
+        let p = head(params);
+        xa_be_x64_cb_norm_params(tail(params), cons((if pairp(p) { cons(head(p), string_to_symbol(xa_be_x64_param_fty(p))) } else { p }), acc))
+    }
+}
+
 /// Emit x86-64 static C-ABI callback trampolines for ffi-callback descriptors ((cb-label alien-fn params ret-ty) ...).
 pub fn xa_be_x64_emit_callback_tramps_loop(cbs: Val, tgt_desc: Val, fn_lbl_map: Val, acc: Val) -> Val {
     if cbs.is_none() {
@@ -28982,7 +29005,7 @@ pub fn xa_be_x64_emit_callback_tramps_loop(cbs: Val, tgt_desc: Val, fn_lbl_map: 
         let cb = head(cbs);
         let cb_lbl = (nth(0, cb)).to_string();
         let afn = nth(1, cb);
-        let params = nth(2, cb);
+        let params = xa_be_x64_cb_norm_params(nth(2, cb), None);
         let ret_ty = (nth(3, cb)).to_string();
         let flbl = xa_be_x64_resolve_cb_lbl(afn, fn_lbl_map);
         let decl = vec![sym("export-c"), cb_lbl, afn, params, ret_ty];

@@ -52260,12 +52260,17 @@ xa_o2_pre_check_call(Hn, Args, Argc, Lex, Rem, Funs, Globs, Cspec, Intop) ->
     case ((Hn =:= "__xa_par_vec") orelse
         (Hn =:= "__xa_par_ref") orelse
         (Hn =:= "__xa_par_run") orelse
-        (Hn =:= "__xa_future")) of
+        (Hn =:= "__xa_future") orelse
+        (Hn =:= "__xa_ffi_cb")) of
         true -> _Ac = case (Hn =:= "__xa_par_vec") of
             true -> true;
             false -> case (Hn =:= "__xa_par_ref") of
                 true -> xa_arity_check(Hn, al_cons(2, 2), Argc);
-                false -> xa_arity_check(Hn, al_cons(1, 1), Argc)
+                false -> case (Hn =:= "__xa_ffi_cb") of
+                    true -> xa_o2_pre_cap_guard(Hn, Cspec),
+                    xa_arity_check(Hn, al_cons(3, 3), Argc);
+                    false -> xa_arity_check(Hn, al_cons(1, 1), Argc)
+                end
             end
         end,
         xa_o2_pre_loop(xa_push_exprs_with(Lex, Rem, Args), Funs, Globs, Cspec, Intop);

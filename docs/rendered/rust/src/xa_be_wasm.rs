@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 285 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 287 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2571,6 +2571,32 @@ pub fn xa_be_wasm_sys_const(nm: Val) -> Val {
     }
 }
 
+/// Format a user-facing diagnostic for an unsupported syscall on wasm32.
+pub fn xa_be_wasm_unsup_sys_msg(nm: Val, wasi: Val) -> Val {
+    if ((nm == "openat") ||
+        (nm == "open") ||
+        (nm == "statx") ||
+        (nm == "newfstatat") ||
+        (nm == "fstat") ||
+        (nm == "stat") ||
+        (nm == "lstat") ||
+        (nm == "unlinkat") ||
+        (nm == "unlink") ||
+        (nm == "mkdirat") ||
+        (nm == "mkdir") ||
+        (nm == "renameat") ||
+        (nm == "rename") ||
+        (nm == "getdents64") ||
+        (nm == "readlinkat") ||
+        (nm == "getcwd") ||
+        (nm == "ftruncate") ||
+        (nm == "lseek")) {
+        concat("unsupported on ", (if al_truthy(wasi) { "wasm32-wasi" } else { "wasm32" }), ": filesystem access (", (if (nm == "openat") { "open" } else { (if (nm == "statx") { "stat" } else { nm }) }), ")")
+    } else {
+        concat("unsupported on wasm32: syscall ", nm)
+    }
+}
+
 /// Lower a supported syscall to emulation or a documented probe result.
 pub fn xa_be_wasm_emit_sys(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let args = xa_air_inst_args(ins);
@@ -2594,7 +2620,7 @@ pub fn xa_be_wasm_emit_sys(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, acc: Va
     } else {
         let v = xa_be_wasm_sys_const(nm);
         if v.is_none() {
-            panic!("{}", concat("unsupported on wasm32: syscall ", nm));
+            panic!("{}", xa_be_wasm_unsup_sys_msg(nm, mc.get("wasi")));
         } else {
             cons(
                 if pairp(dsts) {
@@ -3621,6 +3647,15 @@ pub fn xa_be_wasm_unsup_blks(blks: Val, i: Val, n: Val, mc: Val) -> Val {
     }
 }
 
+/// Format a user-facing reason for calling a native-only runtime routine on wasm32.
+pub fn xa_be_wasm_unsup_rt_msg(nm: Val, kind: Val) -> Val {
+    if (nm == "rt_b_xa_try") {
+        "xa-try"
+    } else {
+        concat(kind, " to native-only routine ", nm.to_string())
+    }
+}
+
 /// Scan instructions for unsupported constructs.
 pub fn xa_be_wasm_unsup_insts(insts: Val, i: Val, n: Val, mc: Val) -> Val {
     if (i >= n) {
@@ -3642,7 +3677,7 @@ pub fn xa_be_wasm_unsup_insts(insts: Val, i: Val, n: Val, mc: Val) -> Val {
         } } else { (if ((op == "call") || (op == "call.u") || (op == "call.rt")) { {
             let nm = xa_air_v_callee_name(args);
             if (xa_be_wasm_fn_info(nm, mc)).is_none() {
-                concat("call to native-only routine ", nm.to_string())
+                xa_be_wasm_unsup_rt_msg(nm, "call")
             } else {
                 None
             }
@@ -3684,7 +3719,7 @@ pub fn xa_be_wasm_unsup_term(tm: Val, mc: Val) -> Val {
         } else if ((op == "tailcall") || (op == "tailcall.u") || (op == "tailcall.rt")) {
             let nm = xa_air_v_callee_name(args);
             if (xa_be_wasm_fn_info(nm, mc)).is_none() {
-                concat("tail call to native-only routine ", nm.to_string())
+                xa_be_wasm_unsup_rt_msg(nm, "tail call")
             } else {
                 None
             }
@@ -4860,7 +4895,11 @@ pub fn xa_be_wasm_thunk_body(nm: Val, mc: Val) -> Val {
             xa_obj_wasm_global_set(xa_be_wasm_g_clo(), __th_12)
         };
         let a1 = xa_be_wasm_thunk_args(ptys, 0, a0);
-        xa_be_wasm_thunk_ret(rvt, xa_obj_wasm_call(nth(0, info), a1))
+        if ((!rvt.is_none()) && (rvt == 126)) {
+            xa_obj_wasm_return_call(nth(0, info), a1)
+        } else {
+            xa_be_wasm_thunk_ret(rvt, xa_obj_wasm_call(nth(0, info), a1))
+        }
     }
 }
 
@@ -5516,6 +5555,7 @@ pub fn xa_be_wasm_gen_export(d: Val, mc: Val) -> Val {
         true
     };
     let fx = xa_be_wasm_gen_fx(np, (if (np > 0) { np } else { 1 }));
+    let ad_loc = al_wrap((np + 13));
     let bt = (if rvt.is_none() { 64 } else { rvt });
     let call = {
         let a = xa_obj_wasm_call(nth(0, info), xa_be_wasm_push_slots(0, np, fx, None));
@@ -5531,27 +5571,43 @@ pub fn xa_be_wasm_gen_export(d: Val, mc: Val) -> Val {
         let __th_3 = xa_obj_wasm_local_set(fx.get("tc"), __th_2);
         let __th_4 = xa_obj_wasm_global_get(xa_be_wasm_g_fp(), __th_3);
         let __th_5 = xa_obj_wasm_local_set(fx.get("tb"), __th_4);
-        let __th_6 = xa_obj_wasm_try(bt, __th_5);
-        let __th_7 = xa_obj_wasm_call(xa_be_wasm_fidx("__wasm_rt_init", mc), __th_6);
-        let __th_8 = xa_obj_wasm_i32_const((xa_be_wasm_scratch() + 24), __th_7);
-        let __th_9 = xa_obj_wasm_i32_const(0, __th_8);
-        let __th_10 = xa_obj_wasm_mem(54, 2, 0, __th_9);
-        let __th_11 = xa_obj_wasm_i32_const(xa_be_wasm_lasterr(), __th_10);
+        let __th_6 = xa_obj_wasm_i32_const((xa_be_wasm_tc_base() + 65496), __th_5);
+        let __th_7 = xa_obj_wasm_mem(41, 3, 0, __th_6);
+        let __th_8 = xa_obj_wasm_local_set(ad_loc, __th_7);
+        let __th_9 = xa_obj_wasm_try(bt, __th_8);
+        let __th_10 = xa_obj_wasm_call(xa_be_wasm_fidx("__wasm_rt_init", mc), __th_9);
+        let __th_11 = xa_obj_wasm_i32_const((xa_be_wasm_scratch() + 24), __th_10);
         let __th_12 = xa_obj_wasm_i32_const(0, __th_11);
-        let __th_13 = xa_obj_wasm_mem(58, 0, 0, __th_12);
-        let __th_14 = xa_be_wasm_pro(fx, mc, __th_13);
-        let __th_15 = xa_be_wasm_exp_params(ps, 0, fx, mc, __th_14);
-        let __th_16 = xa_be_wasm_acc_append(call, __th_15);
-        let __th_17 = xa_be_wasm_ffi_out(ret, mc, __th_16);
-        let __th_18 = xa_obj_wasm_catch(xa_be_wasm_exit_tag(), __th_17);
-        let __th_19 = xa_be_wasm_ffi_zero(ret, __th_18);
-        let __th_20 = xa_obj_wasm_end(__th_19);
-        let __th_21 = xa_obj_wasm_local_get(fx.get("tc"), __th_20);
-        let __th_22 = xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), __th_21);
-        let __th_23 = xa_obj_wasm_local_get(fx.get("tb"), __th_22);
-        xa_obj_wasm_global_set(xa_be_wasm_g_fp(), __th_23)
+        let __th_13 = xa_obj_wasm_mem(54, 2, 0, __th_12);
+        let __th_14 = xa_obj_wasm_i32_const(xa_be_wasm_lasterr(), __th_13);
+        let __th_15 = xa_obj_wasm_i32_const(0, __th_14);
+        let __th_16 = xa_obj_wasm_mem(58, 0, 0, __th_15);
+        let __th_17 = xa_be_wasm_pro(fx, mc, __th_16);
+        let __th_18 = xa_be_wasm_exp_params(ps, 0, fx, mc, __th_17);
+        let __th_19 = xa_be_wasm_acc_append(call, __th_18);
+        let __th_20 = xa_be_wasm_ffi_out(ret, mc, __th_19);
+        let __th_21 = xa_obj_wasm_catch(xa_be_wasm_exit_tag(), __th_20);
+        let __th_22 = xa_obj_wasm_local_get(fx.get("tc"), __th_21);
+        let __th_23 = xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), __th_22);
+        let __th_24 = xa_obj_wasm_local_get(fx.get("tb"), __th_23);
+        let __th_25 = xa_obj_wasm_global_set(xa_be_wasm_g_fp(), __th_24);
+        let __th_26 = xa_obj_wasm_local_get(ad_loc, __th_25);
+        let __th_27 = xa_obj_wasm_i64_const(1, __th_26);
+        let __th_28 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_arena_unwind_to_depth", mc), __th_27);
+        let __th_29 = xa_be_wasm_ffi_zero(ret, __th_28);
+        let __th_30 = xa_obj_wasm_end(__th_29);
+        let __th_31 = xa_obj_wasm_local_get(fx.get("tc"), __th_30);
+        let __th_32 = xa_obj_wasm_global_set(xa_be_wasm_g_ssp(), __th_31);
+        let __th_33 = xa_obj_wasm_local_get(fx.get("tb"), __th_32);
+        xa_obj_wasm_global_set(xa_be_wasm_g_fp(), __th_33)
     };
-    vec![csym, pvts, (if rvt.is_none() { None } else { vec![rvt] }), xa_be_wasm_gen_locals(), a0]
+    vec![
+        csym,
+        pvts,
+        (if rvt.is_none() { None } else { vec![rvt] }),
+        xa_append_fast(xa_be_wasm_gen_locals(), vec![126]),
+        a0
+    ]
 }
 
 /// Wasm valtypes of FFI parameters.
@@ -5563,10 +5619,11 @@ pub fn xa_be_wasm_ffi_pvts(ps: Val, acc: Val) -> Val {
     }
 }
 
-/// Generate the host helper exports (allocator, ABI version, last error, output capture, exit code, init).
-pub fn xa_be_wasm_gen_helpers(mc: Val) -> Val {
+/// Generate the host helper exports (allocator, prefixed lifecycle, last error, output capture, exit code).
+pub fn xa_be_wasm_gen_helpers(mc: Val, lib_pfx: Val) -> Val {
     let scr = xa_be_wasm_scratch();
     let init = xa_be_wasm_fidx("__wasm_rt_init", mc);
+    let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
     vec![
         vec![
             "alien_wasm_alloc",
@@ -5604,9 +5661,9 @@ pub fn xa_be_wasm_gen_helpers(mc: Val) -> Val {
                 xa_obj_wasm_end(__th_9)
             }
         ],
-        vec!["alien_abi_version", None, vec![127], None, xa_obj_wasm_i32_const(1, None)],
+        vec![concat(pfx, "alien_abi_version"), None, vec![127], None, xa_obj_wasm_i32_const(1, None)],
         vec![
-            "alien_last_error",
+            concat(pfx, "alien_last_error"),
             None,
             vec![127],
             None,
@@ -5663,7 +5720,7 @@ pub fn xa_be_wasm_gen_helpers(mc: Val) -> Val {
             xa_obj_wasm_mem(40, 2, 0, xa_obj_wasm_i32_const((scr + 8), None))
         ],
         vec![
-            "alien_lib_init",
+            concat(pfx, "alien_lib_init"),
             None,
             vec![127],
             None,
@@ -5676,7 +5733,9 @@ pub fn xa_be_wasm_gen_helpers(mc: Val) -> Val {
                 let __th_6 = xa_obj_wasm_i32_const(-1, __th_5);
                 xa_obj_wasm_end(__th_6)
             }
-        ]
+        ],
+        vec![concat(pfx, "alien_lib_thread_detach"), None, vec![127], None, xa_obj_wasm_i32_const(0, None)],
+        vec![concat(pfx, "alien_lib_shutdown"), None, vec![127], None, xa_obj_wasm_i32_const(0, None)]
     ]
 }
 
@@ -5985,13 +6044,10 @@ pub fn xa_be_wasm_entry_name(mc: Val) -> Val {
 /// Specs (name air-params air-rets) of the generated functions in emission order.
 pub fn xa_be_wasm_gen_specs(lib_p: Val, exps: Val) -> Val {
     let base = vec![vec!["xa_init_program", None, None], vec!["__wasm_rt_init", None, None]];
+    let especs = xa_be_wasm_exp_specs(exps, None);
     xa_append_fast(
         base,
-        if al_truthy(lib_p) {
-            xa_be_wasm_exp_specs(exps, None)
-        } else {
-            vec![vec!["__wasm_main", None, None]]
-        }
+        (if al_truthy(lib_p) { especs } else { cons(vec!["__wasm_main", None, None], especs) })
     )
 }
 
@@ -6045,6 +6101,7 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
             "rt_arena_enter",
             "rt_arena_exit",
             "rt_arena_exit_mv",
+            "rt_arena_unwind_to_depth",
             "rt_div_zero",
             "rt_err_type",
             "rt_b_error",
@@ -6124,7 +6181,7 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
     let r4 = xa_be_wasm_reg_named(stub_specs, tail(r3), head(r3));
     let gspecs = xa_be_wasm_gen_specs(lib_p, exps);
     let r5 = xa_be_wasm_reg_named(gspecs, tail(r4), head(r4));
-    let helpers_n = 11;
+    let helpers_n = 13;
     let gen_base = tail(r4);
     let thunk_base = al_wrap((tail(r5) + helpers_n));
     let lbl2 = xa_be_wasm_rt_lbl_map(rt_lbl_map, map_keys(rt_lbl_map), xa_be_wasm_lbl_map(fn_lbl_map, map_keys(fn_lbl_map), map_put(HashMap::new(), "xa_init_program", "xa_init_program")));
@@ -6150,12 +6207,13 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
     let gi = xa_be_wasm_gen_init_program(top_fn, mc2);
     let mc3 = tail(gi);
     let rti = xa_be_wasm_gen_rt_init(mc3);
+    let exp_recs = xa_be_wasm_gen_exports(exps, mc3, None);
     let gens = if al_truthy(lib_p) {
-        xa_be_wasm_gen_exports(exps, mc3, None)
+        exp_recs
     } else {
-        vec![xa_be_wasm_gen_main(xa_be_wasm_entry_name(mc3), mc3)]
+        cons(xa_be_wasm_gen_main(xa_be_wasm_entry_name(mc3), mc3), exp_recs)
     };
-    let helpers = xa_be_wasm_gen_helpers(mc3);
+    let helpers = xa_be_wasm_gen_helpers(mc3, lib_pfx);
     let cm3 = mc3.get("cmod");
     let udata = xa_norm_insts(xa_build_user_data(cm3));
     let rtdata = xa_norm_insts(xa_air_m4b_rt_data_opts(bclo_refs1, None));

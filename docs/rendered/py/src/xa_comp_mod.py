@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 903 fns, 0 structs | 108 effectful]
+# [Alien pure view (python) | 904 fns, 0 structs | 108 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -13328,15 +13328,30 @@ def xa_air_m4b_tramp_try_unwind_ir(acc):
         jmp("rt_fatal_str")
     )
 
-# Patch reversed M4b try/unwind IR for tc-r15 mode: replace (push 15) with (push-i 7) and drop r15 save/reload.
+# Drop the first n elements of list xs (tail-recursive).
+def xa_air_m4b_drop_n(n, xs):
+    if ((n <= 0) or (xs is None)):
+        return xs
+    else:
+        return xa_air_m4b_drop_n((n - 1), tail(xs))
+
+# Patch forward numeric M4b try/unwind IR for tc-r15: push 15 (18 15) becomes push-i 7 (20 7); r15 save/reload is dropped.
+# The 14-instruction realigned arena-unwind call of rt_unwind_return (push rdi; push r9; ...; pop rdi) becomes a call
+# to rt_m4b_ur_arena_r15, an rbp-framed helper whose Win64 SEH record can describe its dynamic stack alignment.
 def xa_air_m4b_patch_r15_try_loop(ir, acc):
     if (ir is None):
         return reverse(acc)
     else:
         ins = head(ir)
-        if al_equal(ins, [sym("push"), 15]):
-            return xa_air_m4b_patch_r15_try_loop(tail(ir), cons([sym("push-i"), 7], acc))
-        elif (al_equal(ins, [sym("mov-gsr"), 392, 15]) or al_equal(ins, [sym("mov-rm"), 15, 5, -32])):
+        if al_equal(ins, [18, 15]):
+            return xa_air_m4b_patch_r15_try_loop(tail(ir), cons([20, 7], acc))
+        elif (al_equal(ins, [18, 7]) and
+            pairp(tail(ir)) and
+            al_equal(head(tail(ir)), [18, 9]) and
+            al_equal(nth(8, ir), [9, "rt_arena_unwind_to"]) and
+            al_equal(nth(13, ir), [19, 7])):
+            return xa_air_m4b_patch_r15_try_loop(xa_air_m4b_drop_n(14, ir), cons([9, "rt_m4b_ur_arena_r15"], acc))
+        elif (al_equal(ins, [71, 392, 15]) or al_equal(ins, [2, 15, 5, -32])):
             return xa_air_m4b_patch_r15_try_loop(tail(ir), acc)
         else:
             return xa_air_m4b_patch_r15_try_loop(tail(ir), cons(ins, acc))
@@ -13344,9 +13359,25 @@ def xa_air_m4b_patch_r15_try_loop(ir, acc):
 # Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets).
 def xa_air_m4b_tramp_try_unwind_ir_opts(acc, tc_r15_p):
     if al_truthy(tc_r15_p):
-        return xa_rev_prepend(
-            reverse(xa_air_m4b_patch_r15_try_loop(reverse(xa_air_m4b_tramp_try_unwind_ir(None)), None)),
-            acc
+        return xa_asm(
+            xa_rev_prepend(
+                xa_air_m4b_patch_r15_try_loop(reverse(xa_air_m4b_tramp_try_unwind_ir(None)), None),
+                acc
+            ),
+            label("rt_m4b_ur_arena_r15"),
+            push(5),
+            mov_rr(5, 4),
+            push(7),
+            push(9),
+            and_ri(4, -16),
+            mov_rm(7, 9, 8),
+            mov_rr(6, 9),
+            call("rt_arena_unwind_to"),
+            lea_rm(4, 5, -16),
+            pop(9),
+            pop(7),
+            pop(5),
+            ret()
         )
     else:
         return xa_air_m4b_tramp_try_unwind_ir(acc)

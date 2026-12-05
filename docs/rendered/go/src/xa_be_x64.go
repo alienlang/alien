@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 794 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 795 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -32208,35 +32208,36 @@ func xaBeX64EmitExportCTrampWin64(cSym any, alienFn any, params any, retTy any) 
 	)
 	a1 := func() any {
 		__th_1 := a0
-		__th_2 := alCons([]any{3, 4, 192, 1}, __th_1)
-		__th_3 := alCons([]any{3, 4, 200, 2}, __th_2)
-		__th_4 := alCons([]any{3, 4, 208, 8}, __th_3)
-		__th_5 := alCons([]any{3, 4, 216, 9}, __th_4)
-		__th_6 := alCons([]any{96, 4, 224, 0}, __th_5)
-		__th_7 := alCons([]any{96, 4, 232, 1}, __th_6)
-		__th_8 := alCons([]any{96, 4, 240, 2}, __th_7)
-		__th_9 := alCons([]any{96, 4, 248, 3}, __th_8)
-		__th_10 := alCons([]any{9, "GetLastError"}, __th_9)
-		__th_11 := alCons([]any{3, 4, 256, 0}, __th_10)
-		__th_12 := alCons([]any{9, "rt_lib_enter"}, __th_11)
-		__th_13 := alCons([]any{1, 15, 0}, __th_12)
-		__th_14 := alCons([]any{2, 1, 4, 256}, __th_13)
-		__th_15 := alCons([]any{9, "SetLastError"}, __th_14)
-		__th_16 := alCons([]any{10, 15, 0}, __th_15)
-		__th_17 := alCons([]any{5, "e", lFail}, __th_16)
-		__th_18 := alCons([]any{70, 12, 70016}, __th_17)
-		__th_19 := alCons([]any{70, 13, 70024}, __th_18)
-		__th_20 := alCons([]any{70, 11, 70040}, __th_19)
-		__th_21 := alCons([]any{11, 11, 1}, __th_20)
-		__th_22 := alCons([]any{71, 70040, 11}, __th_21)
-		__th_23 := alCons([]any{4, 3, 7}, __th_22)
-		__th_24 := alCons([]any{4, 14, 7}, __th_23)
-		__th_25 := alCons([]any{1, 10, 4}, __th_24)
-		__th_26 := alCons([]any{20, 0}, __th_25)
-		__th_27 := alCons([]any{1, 5, 4}, __th_26)
-		__th_28 := alCons([]any{20, mSlots}, __th_27)
-		__th_29 := alCons([]any{12, 4, frameSz}, __th_28)
-		return alCons([]any{3, 5, outerOff, 10}, __th_29)
+		__th_2 := alCons([]any{1, 5, 4}, __th_1)
+		__th_3 := alCons([]any{3, 4, 192, 1}, __th_2)
+		__th_4 := alCons([]any{3, 4, 200, 2}, __th_3)
+		__th_5 := alCons([]any{3, 4, 208, 8}, __th_4)
+		__th_6 := alCons([]any{3, 4, 216, 9}, __th_5)
+		__th_7 := alCons([]any{96, 4, 224, 0}, __th_6)
+		__th_8 := alCons([]any{96, 4, 232, 1}, __th_7)
+		__th_9 := alCons([]any{96, 4, 240, 2}, __th_8)
+		__th_10 := alCons([]any{96, 4, 248, 3}, __th_9)
+		__th_11 := alCons([]any{9, "GetLastError"}, __th_10)
+		__th_12 := alCons([]any{3, 4, 256, 0}, __th_11)
+		__th_13 := alCons([]any{9, "rt_lib_enter"}, __th_12)
+		__th_14 := alCons([]any{1, 15, 0}, __th_13)
+		__th_15 := alCons([]any{2, 1, 4, 256}, __th_14)
+		__th_16 := alCons([]any{9, "SetLastError"}, __th_15)
+		__th_17 := alCons([]any{10, 15, 0}, __th_16)
+		__th_18 := alCons([]any{5, "e", lFail}, __th_17)
+		__th_19 := alCons([]any{70, 12, 70016}, __th_18)
+		__th_20 := alCons([]any{70, 13, 70024}, __th_19)
+		__th_21 := alCons([]any{70, 11, 70040}, __th_20)
+		__th_22 := alCons([]any{11, 11, 1}, __th_21)
+		__th_23 := alCons([]any{71, 70040, 11}, __th_22)
+		__th_24 := alCons([]any{4, 3, 7}, __th_23)
+		__th_25 := alCons([]any{4, 14, 7}, __th_24)
+		__th_26 := alCons([]any{1, 10, 4}, __th_25)
+		__th_27 := alCons([]any{4, 11, 0}, __th_26)
+		__th_28 := alCons([]any{3, 4, 0, 11}, __th_27)
+		__th_29 := alCons([]any{20, mSlots}, __th_28)
+		__th_30 := alCons([]any{12, 4, alWrap((frameSz + 8))}, __th_29)
+		return alCons([]any{3, 5, outerOff, 10}, __th_30)
 	}()
 	a2 := xaBeX64TrampNilSlots(0, mSlots, a1)
 	a3 := xaBeX64TrampSaveTc(tcOffs, 0, baseOff, a2)
@@ -32622,12 +32623,13 @@ func xaBeX64EmitExportCTrampLblTd(exportDecl any, libPfx any, flbl any, td any) 
 	}
 }
 
-// Emit a Win64 C-ABI 0-arg lifecycle wrapper saving all Win64 nonvol GPRs + xmm6..15 around call target.
+// Emit a Win64 C-ABI 0-arg lifecycle wrapper saving all Win64 nonvol GPRs + xmm6..15 around call target and
+// preserving the caller's GetLastError value across the runtime call (design 5.2: every C-callable entrypoint).
 func xaBeX64Win64LifeWrap0(cSym any, rtSym any) any {
 	a0 := xaBeX64Win64SaveXmms(
 		6,
 		[]any{
-			[]any{12, 4, 200},
+			[]any{12, 4, 216},
 			[]any{18, 15},
 			[]any{18, 14},
 			[]any{18, 13},
@@ -32639,11 +32641,20 @@ func xaBeX64Win64LifeWrap0(cSym any, rtSym any) any {
 			[]any{0, cSym},
 		},
 	)
-	a1 := alCons([]any{9, rtSym}, a0)
+	a1 := func() any {
+		__th_1 := a0
+		__th_2 := alCons([]any{9, "GetLastError"}, __th_1)
+		__th_3 := alCons([]any{3, 4, 192, 0}, __th_2)
+		__th_4 := alCons([]any{9, rtSym}, __th_3)
+		__th_5 := alCons([]any{3, 4, 200, 0}, __th_4)
+		__th_6 := alCons([]any{2, 1, 4, 192}, __th_5)
+		__th_7 := alCons([]any{9, "SetLastError"}, __th_6)
+		return alCons([]any{2, 0, 4, 200}, __th_7)
+	}()
 	a2 := xaBeX64Win64RestoreXmms(6, a1)
 	a3 := func() any {
 		__th_1 := a2
-		__th_2 := alCons([]any{11, 4, 200}, __th_1)
+		__th_2 := alCons([]any{11, 4, 216}, __th_1)
 		__th_3 := alCons([]any{19, 15}, __th_2)
 		__th_4 := alCons([]any{19, 14}, __th_3)
 		__th_5 := alCons([]any{19, 13}, __th_4)
@@ -32670,16 +32681,17 @@ func xaBeX64EmitTcR15LibHelpers() any {
 		[]any{18, 14},
 		[]any{18, 15},
 		[]any{12, 4, 8},
+		[]any{1, 5, 4},
 		[]any{1, 15, 7},
 		[]any{70, 12, 70016},
 		[]any{70, 13, 70024},
 		[]any{4, 3, 7},
 		[]any{4, 14, 7},
 		[]any{1, 10, 4},
+		[]any{4, 11, 0},
+		[]any{3, 4, 0, 11},
 		[]any{20, 0},
-		[]any{1, 5, 4},
-		[]any{20, 0},
-		[]any{12, 4, 16},
+		[]any{12, 4, 24},
 		[]any{3, 5, -16, 10},
 		[]any{71, 344, 5},
 		[]any{71, 352, 4},
@@ -32784,6 +32796,7 @@ func xaBeX64EmitX64CMainTd(entryFnLbl any, td any) any {
 		a0 := xaAppendFast(
 			reverse(pro),
 			[]any{
+				[]any{1, 5, 4},
 				[]any{3, 4, 192, 1},
 				[]any{3, 4, 200, 2},
 				[]any{4, 7, 131072},
@@ -32792,8 +32805,7 @@ func xaBeX64EmitX64CMainTd(entryFnLbl any, td any) any {
 				[]any{5, "le", ".Lx64_cmain_fail"},
 				[]any{1, 15, 0},
 				[]any{3, 15, 0, 15},
-				[]any{1, 0, 4},
-				[]any{12, 0, 6291456},
+				[]any{9, "rt_pal_stack_limit_raw"},
 				[]any{71, 504, 0},
 				[]any{2, 7, 4, 192},
 				[]any{2, 6, 4, 200},
@@ -32802,8 +32814,9 @@ func xaBeX64EmitX64CMainTd(entryFnLbl any, td any) any {
 				[]any{70, 13, 70024},
 				[]any{4, 3, 7},
 				[]any{4, 14, 7},
+				[]any{4, 11, 0},
+				[]any{3, 4, 0, 11},
 				[]any{20, 0},
-				[]any{1, 5, 4},
 				[]any{20, 0},
 				[]any{9, "xa_init_program"},
 			},
@@ -32946,6 +32959,19 @@ func xaBeX64ResolveCbLbl(fnName any, fnLblMap any) any {
 	}
 }
 
+// Normalize frozen ffi-callback params shaped (name ty) or (name . ty) into (name . ty) pairs for every marshaller.
+func xaBeX64CbNormParams(params any, acc any) any {
+	if (params == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(params)
+		return xaBeX64CbNormParams(
+			alTail(params),
+			alCons(func() any { if pairp(p) { return alCons(alHead(p), alSym(xaBeX64ParamFty(p))) }; return p }(), acc),
+		)
+	}
+}
+
 // Emit x86-64 static C-ABI callback trampolines for ffi-callback descriptors ((cb-label alien-fn params ret-ty) ...).
 func xaBeX64EmitCallbackTrampsLoop(cbs any, tgtDesc any, fnLblMap any, acc any) any {
 	if (cbs == nil) {
@@ -32954,7 +32980,7 @@ func xaBeX64EmitCallbackTrampsLoop(cbs any, tgtDesc any, fnLblMap any, acc any) 
 		cb := alHead(cbs)
 		cbLbl := alStr(nth(0, cb))
 		afn := nth(1, cb)
-		params := nth(2, cb)
+		params := xaBeX64CbNormParams(nth(2, cb), nil)
 		retTy := alStr(nth(3, cb))
 		flbl := xaBeX64ResolveCbLbl(afn, fnLblMap)
 		decl := []any{alSym("export-c"), cbLbl, afn, params, retTy}
