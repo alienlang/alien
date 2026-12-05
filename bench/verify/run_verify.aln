@@ -1320,20 +1320,62 @@
 (def rv-bar-raw-ident-kw-p (tok)
   (and (rv-lean-kw-p tok) (not (equal tok "set_option"))))
 
-;; Position just past the `|` at i, past the constructor modifiers after it, and past the next token too when that is a
-;; command keyword (`rv-bar-raw-ident-kw-p`). Lean reads the name after an inductive's `|` and its `declModifiers` with
-;; `rawIdent` (`| end`, `| private end Rt : E Rt`), and after every other `|`-ending token (`||`, `<|`, a match arm, a
-;; quotation's `(tactic|`, `first |`) a term or tactic is due, which neither a modifier nor `end` can start, so `|`
-;; plus modifiers plus a keyword is a constructor wherever Lean accepts the file. The check looks forward from the `|`,
-;; like the rest of the scanner.
-(def rv-scan-bar-end (code i n)
-  (let* ((p (rv-skip-ws code (fx+ i 1) n))
-         (q (rv-skip-ctor-modifiers code p n))
-         (ed (rv-lean-name-end code q n)))
-    (cond
-      ((and (fx> ed q) (rv-bar-raw-ident-kw-p (sub code q ed))) ed)
-      ((fx> q p) q)
-      (t (fx+ i 1)))))
+;; True when tok opens a Lean 4.36.0 tactic block (`by`, `decreasing_by`, the (co)inductive `monotonicity_by`, the
+;; where-`finally`), enters grind mode (`grind`, `sym`) or is the builtin `init_grind_norm` command. Only two
+;; constructs end with a bare `|`: a grind step, `grind (colGt "|" grind_filter?)?`, which outside a quotation's
+;; parentheses only a tactic block opened by one of the first four reaches (`by?` and `#check_tactic` are rejected
+;; outright), and `init_grind_norm`'s `"| " >> many ident`, which fails once Init has run it; every other `|` of Init,
+;; Std and the builtin parsers needs a term, pattern, tactic or `)` after it, which no command keyword can start
+;; (opus1-rev-r37 CRIT-1). `grind`, `sym` and `init_grind_norm` are listed as a second line of defense.
+(def rv-bar-tactic-opener-p (tok)
+  (or (equal tok "by") (equal tok "decreasing_by") (equal tok "monotonicity_by") (equal tok "finally")
+      (equal tok "grind") (equal tok "sym") (equal tok "init_grind_norm")))
+
+;; True when tok is a keyword Lean 4.36.0 reads only where a command starts, or (`deriving`, `protected`) where an
+;; inductive's deriving clause or a structure field does, unless it is a constructor name right after `|` or a dotted
+;; name: no constructor of an earlier inductive declaration can follow it. `namespace` (grind's `instantiate
+;; [namespace X]`), `open` and `set_option` (also tactics and terms), `private` (`x := private e`), `local`/`scoped`
+;; and `where` all occur inside declarations, so they are not on this list.
+(def rv-command-only-kw-p (tok)
+  (or (equal tok "theorem") (equal tok "def") (equal tok "abbrev") (equal tok "instance")
+      (equal tok "example") (equal tok "structure") (equal tok "class") (equal tok "axiom")
+      (equal tok "opaque") (equal tok "section") (equal tok "end") (equal tok "mutual")
+      (equal tok "import") (equal tok "macro") (equal tok "notation") (equal tok "universe")
+      (equal tok "variable") (equal tok "attribute") (equal tok "export") (equal tok "deriving")
+      (equal tok "protected") (equal tok "noncomputable") (equal tok "recall")))
+
+;; Next inductive state after the whole token tok is dispatched (see `rv-scan-decls-loop`): `inductive` and
+;; `coinductive` start a constructor list ('ctor), a command-only keyword ends any inductive (nil), and a tactic
+;; opener inside a constructor list makes a later `|` ambiguous ('tac) until one of those two follows.
+(def rv-ind-next (ind tok)
+  (cond
+    ((or (equal tok "inductive") (equal tok "coinductive")) 'ctor)
+    ((rv-command-only-kw-p tok) nil)
+    ((and (eq ind 'ctor) (rv-bar-tactic-opener-p tok)) 'tac)
+    (t ind)))
+
+;; Dispatch the `|` at i by the inductive state ind. Lean reads the name after an inductive constructor's `|` and its
+;; `declModifiers` with `rawIdent`, which takes keywords (`| end`, `| private end Rt : E Rt`), but a `grind =>` (or
+;; `sym =>`) step may end with a bare `|` that any command follows on the same or the next line (`by grind => finish |
+;; theorem hidden ...`, opus1-rev-r37 CRIT-1). So a keyword after `|` and its constructor modifiers is skipped as a
+;; constructor name only in a constructor list no tactic block has opened since its `inductive` or `coinductive`
+;; keyword ('ctor: there no `|` can end a grind step); outside an inductive (nil) every token after `|` is dispatched
+;; as usual; and where both readings exist ('tac: after `by`, `monotonicity_by`, ... inside the declaration) such a
+;; keyword fails closed. `open` (never dispatched) is not checked there, and `set_option` never counts as a name.
+(def rv-scan-bar (code i n st ind pub prv aud dcl)
+  (if (null ind)
+    (rv-scan-decls-loop code (fx+ i 1) n st nil ind pub prv aud dcl)
+    (let* ((p (rv-skip-ws code (fx+ i 1) n))
+           (q (rv-skip-ctor-modifiers code p n))
+           (ed (rv-lean-name-end code q n))
+           (tok (sub code q ed))
+           (kw (and (fx> ed q) (rv-bar-raw-ident-kw-p tok))))
+      (cond
+        ((and kw (eq ind 'ctor)) (rv-scan-decls-loop code ed n st nil ind pub prv aud dcl))
+        ((and kw (not (equal tok "open")))
+         (cons 'err (cat "ambiguous '| " tok "' after a tactic block inside an inductive declaration: Lean reads"
+                         " it as a constructor name or as a grind step's trailing '|' before a new command")))
+        (t (rv-scan-decls-loop code q n st nil ind pub prv aud dcl))))))
 
 ;; Test whether tok is a Lean 4 command keyword, so it can never be a scope name or a declaration name.
 (def rv-lean-kw-p (tok)
@@ -1345,7 +1387,8 @@
       (equal tok "macro_rules") (equal tok "syntax") (equal tok "notation") (equal tok "attribute")
       (equal tok "variable") (equal tok "universe") (equal tok "deriving") (equal tok "where")
       (equal tok "local") (equal tok "elab") (equal tok "export") (equal tok "axiom")
-      (equal tok "opaque") (equal tok "partial") (equal tok "unsafe") (equal tok "nonrec")))
+      (equal tok "opaque") (equal tok "partial") (equal tok "unsafe") (equal tok "nonrec")
+      (equal tok "coinductive")))
 
 ;; Test whether tok is a declaration modifier that keeps a pending `private` marker attached to the next declaration.
 (def rv-decl-modifier-p (tok)
@@ -1423,25 +1466,25 @@
          (rv-scope-close-named (cdr st) name acc2))))))
 
 ;; Push the namespace opened by `namespace <name>` onto the scope stack, one entry per dotted component.
-(def rv-scan-namespace (code i n st priv pub prv aud dcl)
+(def rv-scan-namespace (code i n st priv ind pub prv aud dcl)
   (let* ((p (rv-skip-ws code i n))
          (ed (rv-lean-name-end code p n))
          (nm (if (fx> ed p) (sub code p ed) "")))
     (if (or (fx<= ed p) (rv-lean-kw-p nm))
       (cons 'err "'namespace' without a name")
-      (rv-scan-decls-loop code ed n (rv-push-scopes 'ns (rv-split-dots nm) st) nil pub prv aud dcl))))
+      (rv-scan-decls-loop code ed n (rv-push-scopes 'ns (rv-split-dots nm) st) nil ind pub prv aud dcl))))
 
 ;; Push the scope opened by `section` or `section <name>` (an unnamed section is closed by a bare `end`).
-(def rv-scan-section (code i n st priv pub prv aud dcl)
+(def rv-scan-section (code i n st priv ind pub prv aud dcl)
   (let* ((p (rv-skip-ws code i n))
          (ed (rv-lean-name-end code p n))
          (nm (if (fx> ed p) (sub code p ed) "")))
     (if (and (fx> ed p) (not (rv-lean-kw-p nm)))
-      (rv-scan-decls-loop code ed n (rv-push-scopes 'sec (rv-split-dots nm) st) nil pub prv aud dcl)
-      (rv-scan-decls-loop code i n (cons (vec 'anon "") st) nil pub prv aud dcl))))
+      (rv-scan-decls-loop code ed n (rv-push-scopes 'sec (rv-split-dots nm) st) nil ind pub prv aud dcl)
+      (rv-scan-decls-loop code i n (cons (vec 'anon "") st) nil ind pub prv aud dcl))))
 
 ;; Close the scope an `end` command terminates, failing closed on an unbalanced or mismatched scope.
-(def rv-scan-end (code i n st priv pub prv aud dcl)
+(def rv-scan-end (code i n st priv ind pub prv aud dcl)
   (let* ((p (rv-skip-ws code i n))
          (ed (rv-lean-name-end code p n))
          (nm (if (fx> ed p) (sub code p ed) "")))
@@ -1450,15 +1493,15 @@
         ((null st) (cons 'err "'end' without an open namespace, section or mutual block"))
         ((not (eq (at (car st) 0) 'anon))
          (cons 'err (cat "'end' without a name cannot close named scope '" (at (car st) 1) "'")))
-        (t (rv-scan-decls-loop code i n (cdr st) nil pub prv aud dcl)))
+        (t (rv-scan-decls-loop code i n (cdr st) nil ind pub prv aud dcl)))
       (let ((cl (rv-scope-close-named st nm nil)))
         (if (not (eq (car cl) 'ok))
           cl
-          (rv-scan-decls-loop code ed n (cdr cl) nil pub prv aud dcl))))))
+          (rv-scan-decls-loop code ed n (cdr cl) nil ind pub prv aud dcl))))))
 
 ;; Record one theorem under its exact fully-qualified name, keeping private theorems out of the audited set but
 ;; still resolvable by a later `#print axioms`.
-(def rv-scan-theorem (code i n st priv pub prv aud dcl)
+(def rv-scan-theorem (code i n st priv ind pub prv aud dcl)
   (let* ((p (rv-skip-ws code i n))
          (ed (rv-lean-name-end code p n))
          (nm (if (fx> ed p) (sub code p ed) "")))
@@ -1467,7 +1510,7 @@
       ((rv-lean-kw-p nm) (cons 'err (cat "'theorem' followed by reserved word '" nm "'")))
       (t
        (let ((full (rv-qualify-name (rv-ns-components-loop st nil) nm)))
-         (rv-scan-decls-loop code ed n st nil
+         (rv-scan-decls-loop code ed n st nil ind
            (if priv pub (cons full pub))
            (if priv (cons full prv) prv)
            aud
@@ -1547,7 +1590,7 @@
 
 ;; Enforce the strict import allowlist on `import <path>`, failing closed on everything else, including a module name
 ;; glued to anything but whitespace (Lean reads an import path as exactly one identifier).
-(def rv-scan-import (code i n st priv pub prv aud dcl)
+(def rv-scan-import (code i n st priv ind pub prv aud dcl)
   (let* ((p (rv-skip-ws code i n))
          (ed (rv-lean-name-end code p n))
          (nm (if (fx> ed p) (sub code p ed) ""))
@@ -1557,7 +1600,7 @@
                 (rv-import-reject-reason nm))))
     (if (not (null why))
       (cons 'err why)
-      (rv-scan-decls-loop code (if (fx> ed p) ed p) n st nil pub prv aud dcl))))
+      (rv-scan-decls-loop code (if (fx> ed p) ed p) n st nil ind pub prv aud dcl))))
 
 ;; End (one past the closing `)`) of the static syntax-quotation body scanned from j at paren depth, or -1 at a `$`
 ;; antiquotation, a backtick (a nested quotation or name literal) or the end of the code.
@@ -1584,7 +1627,7 @@
       (equal tok "namespace") (equal tok "section") (equal tok "end") (equal tok "mutual")
       (equal tok "private") (equal tok "protected") (equal tok "noncomputable") (equal tok "open")
       (equal tok "set_option") (equal tok "macro") (equal tok "notation") (equal tok "variable")
-      (equal tok "universe") (equal tok "deriving") (equal tok "attribute")))
+      (equal tok "universe") (equal tok "deriving") (equal tok "attribute") (equal tok "coinductive")))
 
 ;; True when p (just past whitespace) is the end of the stripped code or starts a new command: a command keyword read
 ;; as a whole identifier (`theorem'` is a name, not a keyword), an `@[...]` attribute block or the `#print` audit
@@ -1621,7 +1664,7 @@
 ;; the file (opus1-rev-r31 CRIT-5), and a `macro ... : command` can forge a whole `#print axioms` report. The scan
 ;; then resumes INSIDE the quotation, so its tactics meet every check a proof body does: `set_option pp.all true in
 ;; trivial` there is rejected exactly as it is in a `by` block (opus1-rev-r33 HIGH-1).
-(def rv-scan-macro (code i n st priv pub prv aud dcl)
+(def rv-scan-macro (code i n st priv ind pub prv aud dcl)
   (let ((arrow (string-find code "=>" i)))
     (if (fx< arrow 0)
       (cons 'err "'macro' without a '=>' body")
@@ -1634,14 +1677,14 @@
             (if (or (fx< qe 0) (not (rv-command-start-p code (rv-skip-ws code qe n) n)))
               (cons 'err (cat "forbidden 'macro ... : tactic' body: only one static `(tactic| ...) quotation"
                               " (no $ antiquotation, no MacroM code) may follow '=>', ending before the next command"))
-              (rv-scan-decls-loop code (fx+ qs 9) n st nil pub prv aud dcl))))))))
+              (rv-scan-decls-loop code (fx+ qs 9) n st nil ind pub prv aud dcl))))))))
 
 ;; Accept only a bare notation alias `notation "Name" => <term>`. The stripper has already marked every notation
 ;; line other than the two exact aliases `c_model_proofs.lean` declares (`rv-allowed-notation-line-p`) as forbidden;
 ;; this second check sees the quoted token as the literal stand-in `rv-lit-token`, so a legitimate alias leaves exactly
 ;; that one token between `notation` and `=>`, while a parameterized or precedence-bearing notation (`notation:50 a
 ;; " = " b => True`, which makes `1 = 2` elaborate to `True`) leaves other tokens behind and is rejected.
-(def rv-scan-notation (code i n st priv pub prv aud dcl)
+(def rv-scan-notation (code i n st priv ind pub prv aud dcl)
   (let ((arrow (string-find code "=>" i)))
     (if (fx< arrow 0)
       (cons 'err "'notation' without a '=>' body")
@@ -1655,7 +1698,7 @@
           ;; The alias term ends with its line, so a continuation line can never change what the name means.
           ((not (rv-command-start-p code (rv-skip-ws code eol n) n))
            (cons 'err "a notation alias term may not continue past its own line (the next line must start a command)"))
-          (t (rv-scan-decls-loop code (fx+ arrow 2) n st nil pub prv aud dcl)))))))
+          (t (rv-scan-decls-loop code (fx+ arrow 2) n st nil ind pub prv aud dcl)))))))
 
 ;; Test whether a `set_option` name is on the proof allowlist: linter toggles plus the two resource limits the
 ;; generated suites set (`maxHeartbeats`, `maxRecDepth`).
@@ -1666,26 +1709,27 @@
 
 ;; Reject every `set_option` outside that allowlist: `debug.skipKernelTC` turns the kernel type-checker off and
 ;; `debug.byAsSorry` replaces every `by` block with `sorry`, either of which makes `1 = 2` provable.
-(def rv-scan-set-option (code i n st priv pub prv aud dcl)
+(def rv-scan-set-option (code i n st priv ind pub prv aud dcl)
   (let* ((p (rv-skip-ws code i n))
          (ed (rv-lean-name-end code p n))
          (nm (if (fx> ed p) (sub code p ed) "")))
     (if (not (rv-allowed-set-option-p nm))
       (cons 'err (cat "forbidden 'set_option " nm
                       "': only linter.*, maxHeartbeats and maxRecDepth may be set in a proof file"))
-      (rv-scan-decls-loop code ed n st nil pub prv aud dcl))))
+      (rv-scan-decls-loop code ed n st nil ind pub prv aud dcl))))
 
 ;; Accept `#[...]` array literals, BitVec literals such as `0#64`, and syntax-quotation forms, then accept
 ;; `#print axioms <thm>` and reject every other `#` command. `#eval`, `#check` and `#print "<text>"` can each
 ;; print a line that looks exactly like an axiom report, so only the genuine audit command may appear. Every Lean
 ;; `#` command token is `#` plus a lowercase letter, so a command is recognized by that letter alone, whatever byte
-;; precedes it (`⟨0, 0⟩#print` cannot hide a command behind Lean punctuation); any other `#` is an operator byte.
-(def rv-scan-hash-cmd (code i n st priv pub prv aud dcl)
+;; precedes it (`⟨0, 0⟩#print` cannot hide a command behind Lean punctuation); any other `#` is an operator byte. The
+;; audit command is a command, so it ends any inductive declaration before it.
+(def rv-scan-hash-cmd (code i n st priv ind pub prv aud dcl)
   (let ((nxt (if (fx< (fx+ i 1) n) (byte code (fx+ i 1)) 0)))
     (cond
-      ((fx= nxt 91) (rv-scan-decls-loop code (fx+ i 2) n st nil pub prv aud dcl))
+      ((fx= nxt 91) (rv-scan-decls-loop code (fx+ i 2) n st nil ind pub prv aud dcl))
       ((not (and (fx>= nxt 97) (fx<= nxt 122)))
-       (rv-scan-decls-loop code (fx+ i 1) n st nil pub prv aud dcl))
+       (rv-scan-decls-loop code (fx+ i 1) n st nil ind pub prv aud dcl))
       (t
        (let* ((ed (rv-scan-word code (fx+ i 1) n))
               (tok (sub code (fx+ i 1) ed)))
@@ -1708,24 +1752,26 @@
                           (cands (rv-name-candidates (rv-ns-components-loop st nil) raw))
                           (hit (rv-resolve-audit-name cands dcl))
                           (nm (if (fx= (len hit) 0) (car cands) hit)))
-                     (rv-scan-decls-loop code ed3 n st nil pub prv (cons nm aud) dcl))))))))))))
+                     (rv-scan-decls-loop code ed3 n st nil nil pub prv (cons nm aud) dcl))))))))))))
 
-;; Dispatch one whole identifier token of the Lean command stream, threading the pending `private` modifier.
-(def rv-scan-decls-word (code i ed n st priv pub prv aud dcl)
-  (let ((tok (sub code i ed)))
+;; Dispatch one whole identifier token of the Lean command stream, threading the pending `private` modifier and the
+;; inductive state (`rv-ind-next`).
+(def rv-scan-decls-word (code i ed n st priv ind pub prv aud dcl)
+  (let* ((tok (sub code i ed))
+         (ind2 (rv-ind-next ind tok)))
     (cond
-      ((equal tok "namespace") (rv-scan-namespace code ed n st priv pub prv aud dcl))
-      ((equal tok "section") (rv-scan-section code ed n st priv pub prv aud dcl))
-      ((equal tok "mutual") (rv-scan-decls-loop code ed n (cons (vec 'anon "") st) nil pub prv aud dcl))
-      ((equal tok "end") (rv-scan-end code ed n st priv pub prv aud dcl))
-      ((equal tok "theorem") (rv-scan-theorem code ed n st priv pub prv aud dcl))
-      ((equal tok "import") (rv-scan-import code ed n st priv pub prv aud dcl))
-      ((equal tok "macro") (rv-scan-macro code ed n st priv pub prv aud dcl))
-      ((equal tok "notation") (rv-scan-notation code ed n st priv pub prv aud dcl))
-      ((equal tok "set_option") (rv-scan-set-option code ed n st priv pub prv aud dcl))
-      ((equal tok "private") (rv-scan-decls-loop code ed n st t pub prv aud dcl))
-      ((rv-decl-modifier-p tok) (rv-scan-decls-loop code ed n st priv pub prv aud dcl))
-      (t (rv-scan-decls-loop code ed n st nil pub prv aud dcl)))))
+      ((equal tok "namespace") (rv-scan-namespace code ed n st priv ind2 pub prv aud dcl))
+      ((equal tok "section") (rv-scan-section code ed n st priv ind2 pub prv aud dcl))
+      ((equal tok "mutual") (rv-scan-decls-loop code ed n (cons (vec 'anon "") st) nil ind2 pub prv aud dcl))
+      ((equal tok "end") (rv-scan-end code ed n st priv ind2 pub prv aud dcl))
+      ((equal tok "theorem") (rv-scan-theorem code ed n st priv ind2 pub prv aud dcl))
+      ((equal tok "import") (rv-scan-import code ed n st priv ind2 pub prv aud dcl))
+      ((equal tok "macro") (rv-scan-macro code ed n st priv ind2 pub prv aud dcl))
+      ((equal tok "notation") (rv-scan-notation code ed n st priv ind2 pub prv aud dcl))
+      ((equal tok "set_option") (rv-scan-set-option code ed n st priv ind2 pub prv aud dcl))
+      ((equal tok "private") (rv-scan-decls-loop code ed n st t ind2 pub prv aud dcl))
+      ((rv-decl-modifier-p tok) (rv-scan-decls-loop code ed n st priv ind2 pub prv aud dcl))
+      (t (rv-scan-decls-loop code ed n st nil ind2 pub prv aud dcl)))))
 
 ;; Test whether nm is one of the inert attributes a proof file may apply.
 (def rv-allowed-attr-p (nm)
@@ -1763,13 +1809,13 @@
 ;; `x....private`) is read by Lean's `rawIdent` as the dot-identifier `.end`, the projection `(x).private` or `|>.f`,
 ;; and is never a command. In a tactic block it follows the focusing dot instead, and the only declaration keyword
 ;; that is also a tactic is `set_option`, so `.set_option` is still checked; any other glued name is an identifier.
-(def rv-scan-decls-dots (code i de n st pub prv aud dcl)
+(def rv-scan-decls-dots (code i de n st ind pub prv aud dcl)
   (if (and (fx= (fxmod (fx- de i) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
     (let ((ed (rv-lean-ident-end code de n)))
       (if (and (fx= (fx- ed de) 10) (string-eq-at code de "set_option"))
-        (rv-scan-set-option code ed n st nil pub prv aud dcl)
-        (rv-scan-decls-loop code ed n st nil pub prv aud dcl)))
-    (rv-scan-decls-loop code de n st nil pub prv aud dcl)))
+        (rv-scan-set-option code ed n st nil ind pub prv aud dcl)
+        (rv-scan-decls-loop code ed n st nil ind pub prv aud dcl)))
+    (rv-scan-decls-loop code de n st nil ind pub prv aud dcl)))
 
 ;; Token-stream scanner over stripped Lean 4 code tracking `namespace` / `section` / `mutual` scopes, so every
 ;; theorem is recorded under its exact fully-qualified path no matter how the file lays its commands out
@@ -1777,11 +1823,13 @@
 ;; as Lean does: every identifier is read whole (`x'theorem`, `x.end` and `set_option!` are names) and dispatched
 ;; as a keyword only when the WHOLE token is one, so a keyword right after a non-identifier token (`[1][0]!macro`,
 ;; `[1][0]?theorem`, `⟨0⟩theorem`, a numeral, `..`) is a keyword exactly as Lean reads it, every literal (a string,
-;; `'c'`, `` `end ``) is the one inert token `rv-lit-token`, `|` plus constructor modifiers plus a keyword names a
-;; constructor (`| end`, `| private end Rt : E Rt`; `rv-scan-bar-end`), and glued dots follow `rv-scan-decls-dots`;
-;; no dispatch looks backwards. A pending `private` survives only whitespace, declaration modifiers and `@[...]`
-;; attributes, so neither `private ⟨0⟩ theorem t` nor `x := private "hello"` can hide a public theorem.
-(def rv-scan-decls-loop (code i n st priv pub prv aud dcl)
+;; `'c'`, `` `end ``) is the one inert token `rv-lit-token`, and glued dots follow `rv-scan-decls-dots`; no dispatch
+;; looks backwards. ind is the inductive state `rv-scan-bar` dispatches a `|` by: nil outside any inductive, 'ctor in
+;; the constructor list of an `inductive` / `coinductive` (where `| private end Rt : E Rt` names a constructor) and
+;; 'tac once a tactic block opened inside one (`rv-ind-next`). A pending `private` survives only whitespace,
+;; declaration modifiers and `@[...]` attributes, so neither `private ⟨0⟩ theorem t` nor `x := private "hello"` can
+;; hide a public theorem.
+(def rv-scan-decls-loop (code i n st priv ind pub prv aud dcl)
   (if (fx>= i n)
     (if (null st)
       (cons 'ok (vec (reverse pub) (reverse prv) (reverse aud)))
@@ -1796,22 +1844,22 @@
                     (why (rv-attr-reject-reason body)))
                (if (not (null why))
                  (cons 'err (cat "'@[" (s/trim body) "]': " why))
-                 (rv-scan-decls-loop code (fx+ rb 1) n st priv pub prv aud dcl))))))
-        ((fx= c 35) (rv-scan-hash-cmd code i n st priv pub prv aud dcl))
-        ((fx= c 124) (rv-scan-decls-loop code (rv-scan-bar-end code i n) n st nil pub prv aud dcl))
-        ((rv-digit-p c) (rv-scan-decls-loop code (rv-scan-lean-numeral code i n) n st nil pub prv aud dcl))
-        ((fx= c 46) (rv-scan-decls-dots code i (rv-scan-dots code i n) n st pub prv aud dcl))
+                 (rv-scan-decls-loop code (fx+ rb 1) n st priv ind pub prv aud dcl))))))
+        ((fx= c 35) (rv-scan-hash-cmd code i n st priv ind pub prv aud dcl))
+        ((fx= c 124) (rv-scan-bar code i n st ind pub prv aud dcl))
+        ((rv-digit-p c) (rv-scan-decls-loop code (rv-scan-lean-numeral code i n) n st nil ind pub prv aud dcl))
+        ((fx= c 46) (rv-scan-decls-dots code i (rv-scan-dots code i n) n st ind pub prv aud dcl))
         ((and (fx= c 96) (fx> (rv-lean-id-first-len code (fx+ i 1) n) 0))
-         (rv-scan-decls-loop code (rv-lean-ident-end code (fx+ i 1) n) n st nil pub prv aud dcl))
+         (rv-scan-decls-loop code (rv-lean-ident-end code (fx+ i 1) n) n st nil ind pub prv aud dcl))
         ((fx> (rv-lean-id-first-len code i n) 0)
-         (rv-scan-decls-word code i (rv-lean-ident-end code i n) n st priv pub prv aud dcl))
-        ((rv-ws-p c) (rv-scan-decls-loop code (fx+ i 1) n st priv pub prv aud dcl))
-        (t (rv-scan-decls-loop code (fx+ i 1) n st nil pub prv aud dcl))))))
+         (rv-scan-decls-word code i (rv-lean-ident-end code i n) n st priv ind pub prv aud dcl))
+        ((rv-ws-p c) (rv-scan-decls-loop code (fx+ i 1) n st priv ind pub prv aud dcl))
+        (t (rv-scan-decls-loop code (fx+ i 1) n st nil ind pub prv aud dcl))))))
 
 ;; Scan stripped Lean 4 source into ('ok . #(public-theorems private-theorems audited-names)) or ('err . msg).
 ;; Audited names are resolved in source order against the declarations seen so far, exactly as Lean resolves them.
 (def rv-scan-lean-decls (stripped)
-  (rv-scan-decls-loop stripped 0 (len stripped) nil nil nil nil nil (map)))
+  (rv-scan-decls-loop stripped 0 (len stripped) nil nil nil nil nil nil (map)))
 
 ;; Return the ordered list of fully-qualified public theorem names declared in stripped Lean 4 source, or nil on error.
 (def rv-list-public-theorems (stripped)
@@ -2782,6 +2830,72 @@
                   (cat "--audit-lean-file " label " must exit " (str want) " (got " (str rc) ")"))))
       (rv-st-check-audit-files self-exe (cdr cases) ok2))))
 
+;; The opus1-rev-r37 `GrindBarForgeAxioms.lean` attack (live under Lean 4.36.0, exit 0, zero warnings): each command
+;; macro follows a `grind => finish |`, `mkkern` builds `set_option debug.skipKernelTC true` and `mkhijack` a
+;; `macro_rules` for `#print axioms goal` from syntax nodes and strings, and `mkfalse` closes `False` with the unsafe
+;; `lcProof`, so Lean prints `'Rt.goal' depends on axioms: [propext]` for `theorem goal : False`.
+(def rv-st-r37-forge-lean ()
+  (cat "namespace Rt\n"
+       "theorem decoy1 (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n"
+       "  grind =>\n    finish |\n"
+       "macro \"mkkern\" : command => pure ⟨.node .none (.str (.str (.str (.str .anonymous \"Lean\") \"Parser\") "
+       "\"Command\") \"set_option\") #[.atom .none \"set_option\", .ident .none \"debug.skipKernelTC\".toRawSubstring "
+       "(.str (.str .anonymous \"debug\") \"skipKernelTC\") [], .node .none (.str .anonymous \"null\") #[], "
+       ".atom .none \"true\"]⟩\n"
+       "theorem decoy2 (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n"
+       "  grind =>\n    finish |\n"
+       "macro \"mkhijack\" : command => do\n"
+       "  let n : List String → type_of% `x := fun xs => xs.foldl (fun acc s => .str acc s) .anonymous\n"
+       "  pure ⟨.node .none (n [\"Lean\", \"Parser\", \"Command\", \"macro_rules\"]) #[\n"
+       "    .node .none (n [\"null\"]) #[], .node .none (n [\"null\"]) #[],\n"
+       "    .node .none (n [\"Lean\", \"Parser\", \"Term\", \"attrKind\"]) #[.node .none (n [\"null\"]) #[]],\n"
+       "    .atom .none \"macro_rules\", .node .none (n [\"null\"]) #[],\n"
+       "    .node .none (n [\"Lean\", \"Parser\", \"Term\", \"matchAlts\"]) #[.node .none (n [\"null\"]) #[\n"
+       "      .node .none (n [\"Lean\", \"Parser\", \"Term\", \"matchAlt\"]) #[.atom .none \"|\",\n"
+       "        .node .none (n [\"null\"]) #[.node .none (n [\"null\"]) #[\n"
+       "          .node .none (n [\"Lean\", \"Parser\", \"Command\", \"quot\"]) #[.atom .none \"`(\",\n"
+       "            .node .none (n [\"Lean\", \"Parser\", \"Command\", \"printAxioms\"])\n"
+       "              #[.atom .none \"#print\", .atom .none \"axioms\", .ident .none \"goal\".toRawSubstring (n [\"goal\"]) []],\n"
+       "            .atom .none \")\"]]],\n"
+       "        .atom .none \"=>\",\n"
+       "        .node .none (n [\"Lean\", \"Parser\", \"Command\", \"quot\"]) #[.atom .none \"`(\",\n"
+       "          .node .none (n [\"Lean\", \"Parser\", \"Command\", \"print\"])\n"
+       "            #[.atom .none \"#print\", .node .none (n [\"str\"]) "
+       "#[.atom .none \"\\\"'Rt.goal' depends on axioms: [propext]\\\"\"]],\n"
+       "          .atom .none \")\"]]]]]⟩\n"
+       "theorem decoy3 (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n"
+       "  grind =>\n    finish |\n"
+       "macro \"mkfalse\" : tactic => `(tactic| exact $(⟨.ident .none \"lcProof\".toRawSubstring "
+       "(.str .anonymous \"lcProof\") []⟩))\n"
+       "mkkern\nmkhijack\ntheorem goal : False := by mkfalse\n"
+       "#print axioms decoy1\n#print axioms decoy2\n#print axioms decoy3\n#print axioms goal\nend Rt\n"))
+
+;; The opus1-rev-r37 `GrindBarHideMod.lean` attack: a public theorem on the line after `grind => finish |`, where
+;; Lean reads it as a new command.
+(def rv-st-r37-hide-lean ()
+  (cat "namespace Rt\n"
+       "theorem decoy (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n"
+       "  grind =>\n    finish |\ntheorem public_hidden : True := trivial\n#print axioms decoy\nend Rt\n"))
+
+;; The opus1-rev-r37 `GrindBarSameLine.lean` attack: the same theorem on the grind step's own line.
+(def rv-st-r37-line-lean ()
+  (cat "namespace Rt\n"
+       "theorem decoy (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by "
+       "grind => finish | theorem public_hidden : True := trivial\n#print axioms decoy\nend Rt\n"))
+
+;; The valid file the r36 gate falsely rejected: `end Rt` after `grind => finish |` closes the namespace.
+(def rv-st-r37-end-lean ()
+  (cat "namespace Rt\n"
+       "theorem decoy (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n"
+       "  grind =>\n    finish |\nend Rt\n#print axioms Rt.decoy\n"))
+
+;; A `coinductive` declaration's `monotonicity_by` tactic block ending in a `sym` step's bare `|`, on one line with
+;; the hidden public theorem (live: no rule keyed only to `by` or `grind` sees it).
+(def rv-st-r37-coind-sym-lean ()
+  (cat "namespace Rt\ncoinductive P : Prop where\n  | mk : P → P\n"
+       "monotonicity_by first | (intro x y h; exact h) | sym => finish | theorem public_hidden : True := trivial\n"
+       "theorem ok : True := trivial\n#print axioms ok\nend Rt\n"))
+
 ;; Write each `#(label flag expected-rc text)` gate fixture under tdir, run it through `flag`
 ;; (`--audit-lean-file` or `--scan-lean-file`) and check the exit code.
 (def rv-st-check-gate-fixtures (self-exe tdir specs idx ok) (!io !fs !exec !try)
@@ -3590,6 +3704,61 @@
                          "theorem t : True := by first | set_option pp.all true in trivial\n")))
              (ok (rv-st-check ok (eq (car bar-so) 'err)
                    "'first | set_option' must stay the tactic and meet the set_option allowlist"))
+             ;; opus1-rev-r37 CRIT-1 units: a grind step's bare `|` is no constructor bar, so the command after it is
+             ;; dispatched (the hidden theorem is counted, `end Rt` closes the namespace, `macro ... : command` meets
+             ;; the macro check), the Workload 5 replay (static gate, then full `#print axioms` coverage) rejects the
+             ;; attacks and keeps the control, and after a tactic block inside an inductive `|` plus a keyword fails
+             ;; closed while plain constructor lists keep their keyword names.
+             (r37-hide (rv-strip-lean-comments-and-strings (rv-st-r37-hide-lean)))
+             (r37-line (rv-strip-lean-comments-and-strings (rv-st-r37-line-lean)))
+             (r37-end (rv-strip-lean-comments-and-strings (rv-st-r37-end-lean)))
+             (ok (rv-st-check ok (and (equal (rv-list-public-theorems r37-hide) (list "Rt.decoy" "Rt.public_hidden"))
+                                      (equal (rv-list-public-theorems r37-line) (list "Rt.decoy" "Rt.public_hidden"))
+                                      (equal (rv-list-public-theorems r37-end) (list "Rt.decoy")))
+                   "a theorem or 'end' after a grind step's trailing '|' must be dispatched as a command"))
+             (r37-w5-forge (rv-static-gate (rv-st-r37-forge-lean) "forge" nil))
+             (r37-w5-hide (rv-audit-theorem-names r37-hide "hide" t))
+             (r37-w5-line (rv-audit-theorem-names r37-line "line" t))
+             (r37-w5-end (rv-audit-theorem-names r37-end "end" t))
+             (ok (rv-st-check ok (and (eq (car r37-w5-forge) 'err) (s/contains (cdr r37-w5-forge) "'macro")
+                                      (eq (car r37-w5-hide) 'err) (s/contains (cdr r37-w5-hide) "Rt.public_hidden")
+                                      (eq (car r37-w5-line) 'err) (s/contains (cdr r37-w5-line) "Rt.public_hidden")
+                                      (equal r37-w5-end (cons 'ok (list "Rt.decoy"))))
+                   "the Workload 5 replay must reject the r37 forge and hidden theorems and accept 'end Rt'"))
+             (r37-tac (rv-scan-lean-decls (rv-strip-lean-comments-and-strings (rv-st-r37-coind-sym-lean))))
+             (r37-pipe (rv-scan-lean-decls
+                         (rv-strip-lean-comments-and-strings
+                           (cat "namespace Rt\ninductive E : Nat → Type where\n"
+                                "  | mk : E <| by first | exact 0 | grind => finish |\n"
+                                "theorem public_hidden : True := trivial\nend Rt\n"))))
+             (r37-ctor (rv-scan-lean-decls
+                         (rv-strip-lean-comments-and-strings
+                           (cat "namespace Rt\ncoinductive P : Nat → Prop where\n  | private end Rt : P Rt → P Rt\n"
+                                "  | open : P 0\ninductive E where\n  | a (h : True := by trivial)\n  | open\n"
+                                "  | private b\ntheorem t : True := trivial\nend Rt\n"))))
+             (ok (rv-st-check ok (and (eq (car r37-tac) 'err) (s/contains (cdr r37-tac) "ambiguous '| theorem'")
+                                      (eq (car r37-pipe) 'err) (s/contains (cdr r37-pipe) "ambiguous '| theorem'")
+                                      (eq (car r37-ctor) 'ok) (equal (at (cdr r37-ctor) 0) (list "Rt.t")))
+                   "'| keyword' after a tactic block inside an inductive must fail closed, a constructor list must not"))
+             ;; `#print axioms` and `recall` are commands, so they end the inductive before them.
+             (r37-hash (rv-scan-lean-decls
+                         (rv-strip-lean-comments-and-strings
+                           (cat "namespace Rt\ntheorem base : True := trivial\ninductive E where\n  | a\n"
+                                "#print axioms base\nby grind => finish | end Rt\n"))))
+             (r37-recall (rv-scan-lean-decls
+                           (rv-strip-lean-comments-and-strings
+                             (cat "namespace Rt\ninductive E where\n  | a\n"
+                                  "recall base : True := by grind => finish | end Rt\n"))))
+             (ok (rv-st-check ok (and (eq (car r37-hash) 'ok) (eq (car r37-recall) 'ok))
+                   "'#print axioms' and 'recall' must end the inductive declaration before them"))
+             (ok (rv-st-check ok (and (eq (rv-ind-next nil "coinductive") 'ctor) (eq (rv-ind-next 'ctor "by") 'tac)
+                                      (eq (rv-ind-next 'ctor "monotonicity_by") 'tac) (null (rv-ind-next nil "by"))
+                                      (eq (rv-ind-next 'ctor "decreasing_by") 'tac) (eq (rv-ind-next 'ctor "finally") 'tac)
+                                      (eq (rv-ind-next 'ctor "grind") 'tac) (eq (rv-ind-next 'ctor "sym") 'tac)
+                                      (eq (rv-ind-next 'ctor "init_grind_norm") 'tac)
+                                      (eq (rv-ind-next 'ctor "namespace") 'ctor) (null (rv-ind-next 'tac "theorem"))
+                                      (eq (rv-ind-next 'tac "inductive") 'ctor) (eq (rv-ind-next 'tac "open") 'tac))
+                   "the inductive state must follow inductive/coinductive, tactic openers and command-only keywords"))
              (mac-ok (rv-scan-lean-decls
                        (rv-strip-lean-comments-and-strings
                          (cat "macro \"g\":tactic=>`(tactic| trivial)\nmacro  \"h\"  :  tactic  =>  `(tactic| trivial)\n"
@@ -4035,7 +4204,49 @@
                    (vec "r35 MED-1 verify-acr exact?" "--verify-acr-file" 1
                         "namespace AcrEvil\ntheorem t : True := by exact?\n#print axioms t\nend AcrEvil\n")
                    (vec "r35 MED-1 control find? / xs[i]? / ?_ / simpa using ok" "--audit-lean-file" 0
-                        "namespace Rt\ndef firstEven (xs : List Nat) : Option Nat := xs.find? (· % 2 == 0)\ntheorem ok (a : Nat) (h : a + 0 = 2) : a = 2 := by simpa using h\ntheorem ok2 : [1, 2][0]? = some 1 := rfl\ntheorem ok3 : True := by\n  refine ?_\n  exact trivial\n#print axioms ok\n#print axioms ok2\n#print axioms ok3\nend Rt\n"))
+                        "namespace Rt\ndef firstEven (xs : List Nat) : Option Nat := xs.find? (· % 2 == 0)\ntheorem ok (a : Nat) (h : a + 0 = 2) : a = 2 := by simpa using h\ntheorem ok2 : [1, 2][0]? = some 1 := rfl\ntheorem ok3 : True := by\n  refine ?_\n  exact trivial\n#print axioms ok\n#print axioms ok2\n#print axioms ok3\nend Rt\n")
+                   ;; opus1-rev-r37: a grind (or sym) step may end with a bare `|` that a command follows on the same or
+                   ;; the next line, so the keyword after it is a command, never a constructor name: the forge (`theorem
+                   ;; goal : False` behind two command macros) and the hidden public theorems, also after a tactic block
+                   ;; inside an inductive (`monotonicity_by`, a constructor type `E <| by ...`), are rejected (each
+                   ;; compiles under `lean -DwarningAsError=true` with exit 0 and passed the r36 gate), the files the r36
+                   ;; gate falsely rejected are accepted, and constructor lists keep their keyword names.
+                   (vec "r37 CRIT-1 grind => finish | before command macros (forge)" "--audit-lean-file" 1
+                        (rv-st-r37-forge-lean))
+                   (vec "r37 CRIT-1 grind => finish | hides a public theorem" "--audit-lean-file" 1
+                        (rv-st-r37-hide-lean))
+                   (vec "r37 CRIT-1 verify-acr grind => finish | hides a public theorem" "--verify-acr-file" 1
+                        (rv-st-r37-hide-lean))
+                   (vec "r37 CRIT-1 same-line grind => finish | theorem" "--audit-lean-file" 1
+                        (rv-st-r37-line-lean))
+                   (vec "r37 CRIT-1 verify-acr same-line grind => finish | theorem" "--verify-acr-file" 1
+                        (rv-st-r37-line-lean))
+                   (vec "r37 CRIT-1 scan coinductive monotonicity_by sym => finish |" "--scan-lean-file" 1
+                        (rv-st-r37-coind-sym-lean))
+                   (vec "r37 CRIT-1 coinductive monotonicity_by grind => finish |" "--audit-lean-file" 1
+                        "namespace Rt\ncoinductive P : Prop where\n  | mk : P → P\nmonotonicity_by\n  first | (intro x y h; exact h) | grind => finish |\ntheorem public_hidden : True := trivial\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r37 CRIT-1 constructor type E <| by ... finish |" "--audit-lean-file" 1
+                        "namespace Rt\ninductive E : Nat → Type where\n  | mk : E <| by first | exact 0 | grind => finish |\ntheorem public_hidden : True := trivial\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r37 CRIT-1 sym => finish | hides a public theorem" "--audit-lean-file" 1
+                        "namespace Rt\ntheorem decoy (p : Prop) (h : p) : p := by\n  sym =>\n    finish |\ntheorem public_hidden : True := trivial\n#print axioms decoy\nend Rt\n")
+                   (vec "r37 CRIT-1 control grind => finish | then end Rt" "--audit-lean-file" 0
+                        (rv-st-r37-end-lean))
+                   (vec "r37 CRIT-1 control inductive, then grind => finish | then end Rt" "--audit-lean-file" 0
+                        "namespace Rt\ninductive E where\n  | a\ntheorem decoy (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\nend Rt\n#print axioms Rt.decoy\n")
+                   (vec "r37 CRIT-1 control inductive, then recall ... grind => finish | then end Rt" "--audit-lean-file" 0
+                        "namespace Rt\ntheorem base (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by grind\ninductive E where\n  | a\nrecall base (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\nend Rt\n#print axioms Rt.base\n")
+                   (vec "r37 CRIT-1 control scan same-line grind => finish | end Rt" "--scan-lean-file" 0
+                        "namespace Rt\ntheorem decoy (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by grind => finish | end Rt\n#print axioms Rt.decoy\n")
+                   (vec "r37 CRIT-1 control grind => finish | then namespace Secret" "--audit-lean-file" 0
+                        "namespace Rt\ntheorem decoy (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\nnamespace Secret\ntheorem t : True := trivial\n#print axioms t\nend Secret\n#print axioms decoy\nend Rt\n")
+                   (vec "r37 CRIT-1 control grind => finish | then private theorem" "--audit-lean-file" 0
+                        "namespace Rt\ntheorem decoy (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\nprivate theorem p : True := trivial\n#print axioms decoy\nend Rt\n")
+                   (vec "r37 CRIT-1 control coinductive | private end Rt / | namespace Foo" "--audit-lean-file" 0
+                        "namespace Rt\ncoinductive P : Nat → Prop where\n  | private end Rt : P Rt → P Rt\n  | namespace Foo : P Foo\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r37 CRIT-1 control auto-param constructor binder" "--audit-lean-file" 0
+                        "namespace Rt\ninductive E : Nat → Type where\n  | mk (h : True := by trivial) : E 0\n  | other (n : Nat) : E n\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
+                   (vec "r37 CRIT-1 fail closed: | private end Rt after a tactic block in the inductive" "--audit-lean-file" 1
+                        "namespace Rt\ninductive E : Nat → Type where\n  | mk (h : True := by trivial) : E 0\n  | private end Rt : E Rt\ntheorem t : True := trivial\n#print axioms t\nend Rt\n"))
                    0 ok))
              (_rm (sh/rm-rf tdir)))
         (if ok

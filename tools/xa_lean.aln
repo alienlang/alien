@@ -17077,6 +17077,9 @@
                       "\ndef reviewSep : Nat := 1_000opaque reviewExtra : Bool := false\n"
                       "\ntheorem reviewDots : (3 : Nat) = 3 := Eq.refl ..opaque reviewExtra : Bool := false\n"
                       "\ntheorem reviewDots3 : (3 : Nat) = 3 := Eq.refl ...opaque reviewExtra : Bool := false\n"
+                      ;; opus1-rev-r37 CRIT-1: the command after a grind step's bare `|` is still a command.
+                      "\ntheorem reviewBarO (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\nopaque reviewExtra : Bool := false\n"
+                      "\ntheorem reviewBarL (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by grind => finish | opaque reviewExtra : Bool := false\n"
                       ;; Lean consumes the character after `/-` before it nests, so `/-/-` opens one level, and `/--/`
                       ;; opens a doc comment that its own `-/` does not close (opus-3 R26 MED-1 (a)).
                       "\n/-/- -/\nopaque reviewExtra : Bool := false\ndef reviewS := \"-/\"\n-- \"\n"
@@ -17318,7 +17321,10 @@
                           "\ndef reviewTermBy : Nat → Nat\n  | 0 => 0\n  | n + 1 => reviewTermBy n\ntermination_by?\n"
                           "\ntheorem reviewGrindShow (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    show_state\n    finish\n"
                           "\ntheorem reviewGrindFinQ (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind => finish?\n"
-                          "\ndef reviewGluedSimpQ : Nat := 0b1simp?\n"))
+                          "\ndef reviewGluedSimpQ : Nat := 0b1simp?\n"
+                          ;; opus1-rev-r37 CRIT-1: a forbidden command after a grind or sym step's bare `|`.
+                          "\ntheorem reviewBarAx (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\naxiom reviewAxiom : False\n"
+                          "\ntheorem reviewBarMac (p : Prop) (h : p) : p := by sym => finish | macro \"mk\" : command => `(def x := 1)\n"))
          (parts (xal-emit-prelude-parts))
          (seam (xal-st-prelude-seam-mutant parts 0 nil))
          (ok (and (xal-st-prelude-parts-opaque-ok-p parts)
@@ -21827,9 +21833,9 @@
                   " err=" err " out=" out))))))))
 
 ;; Live Lean 4.36.0 bypass witnesses (neon2-rev-r35 HIGH-1/MED-1/MED-2/MED-3 plus guillemet/_root_ variants, rev-3
-;; R41 HIGH-3, rev-1 R60 CRIT-1..5, the opus1-rev-r33 MED-1 printers and the opus1-rev-r35 MED-1 suggestion and
-;; grind-state printers): each snippet compiles cleanly under Lean 4.36.0 with zero warnings inside a real module,
-;; proving the scanner guard is non-vacuous.
+;; R41 HIGH-3, rev-1 R60 CRIT-1..5, the opus1-rev-r33 MED-1 printers, the opus1-rev-r35 MED-1 suggestion and
+;; grind-state printers and the opus1-rev-r37 CRIT-1 commands after a grind step's bare `|`): each snippet compiles
+;; cleanly under Lean 4.36.0 with zero warnings inside a real module, proving the scanner guard is non-vacuous.
 (def- xal-st-scanner-live-bypass-cases () -> xal-StrList
   (list
     "set_option debug.skipKernelTC true in\ntheorem bypass_skiptc_lcProof : False := lcProof\n"
@@ -21897,6 +21903,11 @@
     "theorem bypass_grind_q : 1 + 1 = 2 := by grind?\n"
     "def bypass_termination_by : Nat → Nat\n  | 0 => 0\n  | n + 1 => bypass_termination_by n\ntermination_by?\n"
     "theorem bypass_grind_show (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    show_state\n    finish\n"
+    ;; opus1-rev-r37 CRIT-1: a grind (or sym) step may end with a bare `|` that a command follows on the same or the
+    ;; next line; this scanner classifies every token wherever it stands, so the command after it is still checked.
+    "theorem bypass_grind_bar (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by\n  grind =>\n    finish |\naxiom bypass_grind_bar_ax : False\n"
+    "theorem bypass_grind_bar_line (f : Nat → Nat) (h : ∀ x, f (f x) = x) (a : Nat) : f (f (f (f a))) = a := by grind => finish | axiom bypass_grind_bar_line_ax : False\n"
+    "theorem bypass_sym_bar (p : Prop) (h : p) : p := by\n  sym =>\n    finish |\nmacro \"bypass_sym_cmd\" : command => `(def bypassSymForged : Nat := 1)\n"
     ;; Last: this token stays in Lean's table for the rest of the witness module.
     "notation r\"⊢'\" => (0 : Nat)\n"))
 
