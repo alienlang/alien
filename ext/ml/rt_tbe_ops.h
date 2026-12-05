@@ -1423,6 +1423,11 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
         !isfinite(wd) || wd < 0.0 || wd > FLT_MAX) {
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid TBE_BWD_ADAGRAD args");
     }
+    if ((weights->is_mmap && !weights->mmap_writable) ||
+        (row_acc->is_mmap && !row_acc->mmap_writable)) {
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                         "TBE_BWD_ADAGRAD rejected on read-only mmap table");
+    }
     /* Check the values the f32 update will actually use, before even the
      * empty-CSR fast path. A positive f64 epsilon can narrow to zero. */
     float lrf = (float)lr, epsf = (float)eps, wdf = (float)wd;
@@ -2128,6 +2133,101 @@ static bool rt_op_tbe_quant_fwd(RtState *st, const RtSlot *q_data, const RtSlot 
     }
     int nt = rt_tbe_choose_threads(st, work_elems, tb, 8192, 4);
     rt_pool_run(&st->pool, nt, rt_tbe_quant_fwd_worker, &ctx);
+    return true;
+}
+
+/* -------------------------------------------------------------------------
+ * 5. Out-of-Core mmap-Backed TBE Tables (TBE_MMAP_OPEN)
+ *    Maps a regular file directly into an RtSlot with zero heap copy,
+ *    madvise(MADV_RANDOM), strict file-size/S_IFREG/overflow validation,
+ *    and clean munmap on FREE / EPOCH_POP / daemon shutdown.
+ * ------------------------------------------------------------------------- */
+
+static inline bool rt_tbe_is_mmap_dtype(RtDtype dt) {
+    return dt == DT_F32 || dt == DT_BF16 || dt == DT_F16 || dt == DT_U8;
+}
+
+static bool rt_op_tbe_mmap_open(RtState *st, const char *path, RtDtype dt,
+                                int64_t numel, bool writable,
+                                uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda) {
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                         "TBE_MMAP_OPEN not supported on CUDA backend");
+    }
+    if (!path || path[0] == '\0' || !rt_tbe_is_mmap_dtype(dt) || numel <= 0) {
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                         "invalid TBE_MMAP_OPEN args (require non-empty path, f32/bf16/f16/u8, numel > 0)");
+    }
+    for (const unsigned char *p = (const unsigned char *)path; *p; ++p) {
+        if (*p < 0x20 || *p == 0x7f) {
+            return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                             "TBE_MMAP_OPEN path contains control byte");
+        }
+    }
+    size_t es = rt_dtype_size(dt);
+    size_t nbytes = 0;
+    if (es == 0 || __builtin_mul_overflow((size_t)numel, es, &nbytes) ||
+        nbytes == 0 || nbytes > RT_MAX_SLOT_BYTES) {
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                         "TBE_MMAP_OPEN byte size overflow or exceeds limit");
+    }
+
+    int slot = st->free_slot_head ? st->free_slot_head : st->last_new_slot + 1;
+    if (slot >= RT_MAX_SLOTS) {
+        return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "slot table full");
+    }
+
+    int flags = (writable ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
+    int fd = open(path, flags);
+    if (fd < 0) {
+        return rt_op_err(errcode, errbuf, errsz, "ERR_IO", "TBE_MMAP_OPEN failed to open file");
+    }
+
+    struct stat sb;
+    if (fstat(fd, &sb) != 0) {
+        close(fd);
+        return rt_op_err(errcode, errbuf, errsz, "ERR_IO", "TBE_MMAP_OPEN fstat failed");
+    }
+    if (!S_ISREG(sb.st_mode)) {
+        close(fd);
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                         "TBE_MMAP_OPEN path is not a regular file");
+    }
+    if (sb.st_size < 0 || (uint64_t)sb.st_size < (uint64_t)nbytes) {
+        close(fd);
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                         "TBE_MMAP_OPEN file smaller than requested numel * dtype_size");
+    }
+
+    int prot = writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
+    void *ptr = mmap(NULL, nbytes, prot, MAP_SHARED, fd, 0);
+    close(fd);
+    if (ptr == MAP_FAILED) {
+        return rt_op_err(errcode, errbuf, errsz, "ERR_IO", "TBE_MMAP_OPEN mmap failed");
+    }
+    (void)madvise(ptr, nbytes, MADV_RANDOM);
+
+    RtSlot *s = &st->slots[slot];
+    if (st->free_slot_head) st->free_slot_head = s->next_free;
+    else st->last_new_slot = slot;
+    s->gen = rt_advance_gen(s->gen == 0 ? st->handle_seed : s->gen);
+    s->in_use = true;
+    s->epoch = st->epoch_depth;
+    s->dtype = dt;
+    s->numel = numel;
+    s->nbytes = nbytes;
+    s->alloc_bytes = nbytes;
+    s->is_cuda = false;
+    s->is_kv_pool = false;
+    s->arena_owned = false;
+    s->is_mmap = true;
+    s->mmap_writable = writable;
+    s->host_ptr = ptr;
+    s->dev_ptr = 0;
+    st->active_handles++;
+    st->active_bytes += nbytes;
+    if (st->active_bytes > st->peak_bytes) st->peak_bytes = st->active_bytes;
+    if (out_h) *out_h = rt_make_handle(slot, s->gen);
     return true;
 }
 
