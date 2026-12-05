@@ -70,13 +70,24 @@ public final class AlienMobileHost implements AutoCloseable {
     private final AmProtocol.LongObjMap<Boolean> committedCheckedByNode = new AmProtocol.LongObjMap<Boolean>(8);
 
     public AlienMobileHost(int hostPolicyMask, AlienViewBackend backend) {
+        this(hostPolicyMask, backend, AlienJniBridge.SLAB_TIER_MAX);
+    }
+
+    /**
+     * feat-compact-slab: create a host with an explicit AmSlabConfig tier.
+     * {@code slabTier} is one of {@link AlienJniBridge#SLAB_TIER_MAX}
+     * (~114 MiB, backward-compatible default), {@link AlienJniBridge#SLAB_TIER_COMPACT}
+     * (&lt;4 MiB; counter/forms), or {@link AlienJniBridge#SLAB_TIER_FEED}
+     * (&lt;8 MiB; virtualized feeds). Unknown values fall back to SLAB_TIER_MAX.
+     */
+    public AlienMobileHost(int hostPolicyMask, AlienViewBackend backend, int slabTier) {
         if (backend == null) {
             throw new IllegalArgumentException("backend must not be null");
         }
         this.ownerThread = Thread.currentThread();
         this.backend = backend;
         this.reconciler = new AlienViewReconciler();
-        this.handle = AlienJniBridge.nativeCreate(hostPolicyMask);
+        this.handle = AlienJniBridge.nativeCreateWithTier(hostPolicyMask, slabTier);
         if (this.handle == 0L) {
             throw new IllegalStateException("am_app_create failed (handle == 0)");
         }

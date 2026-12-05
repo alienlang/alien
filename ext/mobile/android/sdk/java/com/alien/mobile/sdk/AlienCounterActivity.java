@@ -163,7 +163,7 @@ public final class AlienCounterActivity extends Activity {
 
         AlienJniBridge.loadLibrary();
         backend = new AndroidViewBackend(this, rootContainer);
-        host = new AlienMobileHost(0, backend);
+        host = new AlienMobileHost(0, backend, AlienJniBridge.SLAB_TIER_COMPACT);
 
         Intent intent = getIntent();
         boolean preferAot = intent != null && intent.getBooleanExtra(EXTRA_USE_AOT, false);
