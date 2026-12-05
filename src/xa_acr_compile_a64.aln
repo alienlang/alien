@@ -90,35 +90,82 @@
                (cons (list 0 nm) acc)))))
         (xa-acr-a64-scan-asm-lbls (cdr insts) seen acc)))))
 
-;; Build the combined AArch64 ACR runtime + dirty-I/O + epoll reactor handwritten ASM IR.
-(def- xa-acr-a64-full-asm-ir ()
-  (xa-append-fast (xa-acr-a64-switch-runtime-ir) (xa-acr-reactor-a64-asm-ir)))
+;; Rewrite Linux svc 0 traps/stubs in xa-acr-a64-switch-runtime-ir to public libSystem calls for Apple targets (zero svc).
+(def- xa-acr-a64-strip-svc-apple (ir acc)
+  (cond
+    ((null ir) (reverse acc))
+    ;; Drop dead Linux-only rt_acr_sys_epoll_wait stub completely on Apple.
+    ((equal (car ir) (list 'lbl "rt_acr_sys_epoll_wait"))
+     (xa-acr-a64-strip-svc-apple (xa-acr-a64-skip-to-ret (cdr ir)) acc))
+    ;; Replace Linux SYS_madvise (233) with libSystem madvise(addr, len, MADV_FREE = 5) on Apple (any Linux advice
+    ;; releases the pages lazily); returns the sign-extended int result (0, or -1 on failure).
+    ((equal (car ir) (list 'lbl "rt_acr_madvise"))
+     (xa-acr-a64-strip-svc-apple (xa-acr-a64-skip-to-ret (cdr ir))
+       (xa-rev-prepend
+         (list (list 'lbl "rt_acr_madvise")
+               (list 'stp-pre 29 30 31 -2)
+               (list 'mov-rr 29 31)
+               (list 'movz 2 5 0)
+               (list 'bl "madvise")
+               (list 'sbfm 0 0 0 31)
+               (list 'ldp-post 29 30 31 2)
+               (list 'ret))
+         acc)))
+    ;; Replace Linux SYS_exit_group (94) + svc 0 with public libSystem _exit(x0).
+    ((and (equal (car ir) (list 'movz 8 94 0))
+          (pairp (cdr ir))
+          (equal (car (cdr ir)) (list 'svc 0)))
+     (xa-acr-a64-strip-svc-apple (cdr (cdr ir)) (cons (list 'bl "_exit") acc)))
+    (t (xa-acr-a64-strip-svc-apple (cdr ir) (cons (car ir) acc)))))
 
-;; Build the validated AArch64 ACR runtime + dirty-I/O + epoll reactor manifest record using label
-;; placeholders derived directly from the real AArch64 handwritten ASM IR.
-(def xa-acr-a64-manifest (a64-asm-ir)
+;; Skip instructions up to and including the next (ret) instruction.
+(def- xa-acr-a64-skip-to-ret (ir)
+  (cond
+    ((null ir) nil)
+    ((equal (car ir) (list 'ret)) (cdr ir))
+    (t (xa-acr-a64-skip-to-ret (cdr ir)))))
+
+;; Build the combined AArch64 ACR runtime + dirty-I/O + optional Linux epoll reactor handwritten ASM IR.
+;; Emits the 6 raw Linux svc reactor stubs ONLY when td is nil or a Linux-kernel target (zero svc on Apple).
+(def- xa-acr-a64-full-asm-ir-for (td)
+  (if (or (null td) (xa-tgt-linux-kernel-p td))
+    (xa-append-fast (xa-acr-a64-switch-runtime-ir) (xa-acr-reactor-a64-asm-ir))
+    (xa-acr-a64-strip-svc-apple (xa-acr-a64-switch-runtime-ir) nil)))
+
+;; Build the default Linux AArch64 ACR handwritten ASM IR (context switch + Linux epoll svc stubs).
+(def- xa-acr-a64-full-asm-ir ()
+  (xa-acr-a64-full-asm-ir-for nil))
+
+;; Build the validated AArch64 ACR runtime + dirty-I/O + reactor manifest for target descriptor td (nil = Linux).
+(def xa-acr-a64-manifest-for (a64-asm-ir td)
   (let ((chk (xa-be-a64-check-ir-opts a64-asm-ir nil 0 t)))
     (if (null (car chk))
       (error (cat "acr-compile-a64: AArch64 ASM IR check failed: " (xa-be-a64-join-errs (cdr chk))))
       (let ((lsr (xa-acr-a64-scan-asm-lbls a64-asm-ir (map) nil)))
         (if (not (xa-acr-ok-p lsr))
           (error (cdr lsr))
-          (let* ((dio-forms (xa-acr-c-drop-dio-epoll-forms (xa-acr-dio-forms) nil))
-                 (dio-sigs (xa-acr-c-drop-dio-epoll-sigs (xa-acr-dio-expected-sigs) nil)))
+          (let* ((linux-k (or (null td) (xa-tgt-linux-kernel-p td)))
+                 (dio-forms (xa-acr-c-drop-dio-epoll-forms (xa-acr-dio-forms) nil))
+                 (dio-sigs (xa-acr-c-drop-dio-epoll-sigs (xa-acr-dio-expected-sigs) nil))
+                 (asm-roots (if linux-k
+                              (xa-append-fast (xa-acr-rt-asm-roots)
+                                (xa-append-fast (xa-acr-reactor-asm-roots)
+                                  (list (list "rt_acr_sys_epoll_wait"
+                                          (list "i64" "i64" "i64" "i64") (list "i64")))))
+                              (xa-acr-rt-asm-roots))))
             (xa-acr-mk-manifest
               "xa_acr_runtime_dio_reactor_par_a64"
               (xa-append-fast (xa-acr-rt-forms)
                 (xa-append-fast dio-forms
-                  (xa-append-fast (xa-acr-reactor-forms) (xa-acr-par-forms))))
+                  (xa-append-fast (xa-acr-reactor-forms)
+                    (xa-append-fast (xa-acr-reactor-apple-forms-for td) (xa-acr-par-forms)))))
               (xa-append-fast (xa-acr-rt-expected-sigs)
                 (xa-append-fast dio-sigs
-                  (xa-append-fast (xa-acr-reactor-expected-sigs) (xa-acr-par-expected-sigs))))
+                  (xa-append-fast (xa-acr-reactor-expected-sigs)
+                    (xa-append-fast (xa-acr-reactor-apple-sigs-for td) (xa-acr-par-expected-sigs)))))
               nil
               (cdr lsr)
-              (xa-append-fast (xa-acr-rt-asm-roots)
-                (xa-append-fast (xa-acr-reactor-asm-roots)
-                  (list (list "rt_acr_sys_epoll_wait"
-                          (list "i64" "i64" "i64" "i64") (list "i64")))))
+              asm-roots
               (xa-append-fast (xa-acr-rt-data-ir)
                 (xa-append-fast (xa-acr-dio-data-ir)
                   (xa-append-fast (xa-acr-reactor-data-ir) (xa-acr-par-data-ir))))
@@ -128,6 +175,10 @@
               (xa-append-fast (xa-acr-rt-reloc-targets)
                 (xa-append-fast (xa-acr-dio-reloc-targets)
                   (xa-append-fast (xa-acr-reactor-reloc-targets) (xa-acr-par-reloc-targets)))))))))))
+
+;; Build the validated AArch64 ACR runtime + dirty-I/O + epoll reactor manifest record for Linux AArch64.
+(def xa-acr-a64-manifest (a64-asm-ir)
+  (xa-acr-a64-manifest-for a64-asm-ir nil))
 
 ;;; ============================================================================
 ;;; 3. Post-RA AArch64 Preemption CFG Verifier (Zero Poll-Free Cycles)
@@ -729,10 +780,248 @@
       (error (cat "acr-a64-selftest: expected CFG reject for " label ", but passed"))
       t)))
 
-;; Verify AArch64 ACR manifest, ASM IR legality, "aarch64" Alien-S live-lowering + AIR verification,
+;; Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges.
+(def- xa-acr-a64-lower-and-verify-opt (man opt-data opt-rforms merged-sigs td)
+  (let* ((opt-fns0 (xa-air-rt-lower-routines opt-rforms td merged-sigs))
+         (pal-fns (if (xa-air-rt-target-pal-sys-p td)
+                    (xa-air-rt-lower-routines (xa-air-rt-pal-routines) td merged-sigs)
+                    nil))
+         (all-fns (xa-air-l-fix-effects-opts (xa-append-fast opt-fns0 pal-fns) t))
+         (opt-fns (xa-acr-a64-take-n all-fns (xa-list-len opt-fns0) nil))
+         (_asm-ok (xa-acr-a64-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
+         (vdata (if (xa-air-rt-target-pal-sys-p td)
+                  ;; PAL routines also reference W1 sys strings (e.g. the /usr/bin/ search prefixes).
+                  (xa-append-fast opt-data
+                    (car (xa-air-rt-split-mod-items (xa-append-fast (xa-air-rt-pal-data) (xa-air-rt-w1s-data)) nil nil)))
+                  opt-data))
+         (vmod (xa-air-mk-mod (xa-acr-man-name man) vdata all-fns (list "privileged")))
+         (ver (xa-air-verify-mod-opts vmod t)))
+    (if (null (nth 0 ver))
+      (error (cat "acr-compile-a64: optional AIR verification failed: "
+               (xa-be-a64-join-errs (nth 1 ver))))
+      (cons opt-fns (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged"))))))
+
+;; Return the first n elements of xs tail-recursively.
+(def- xa-acr-a64-take-n (xs n acc)
+  (if (or (fx<= n 0) (null xs))
+    (reverse acc)
+    (xa-acr-a64-take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Compile user AIR-L functions to AArch64 IR lists for an ACR object, verifying the post-RA preemption CFG
+;; when preempt-p is set. Returns (list cmod irs-rev max-frame-bytes).
+(def- xa-acr-a64-obj-compile-user (funcs fn-lbl-map data-map cmod preempt-p ra-tgt sv-m irs mf)
+  (if (null funcs)
+    (list cmod irs mf)
+    (let* ((afn (car funcs))
+           (fname (xa-air-fn-name afn))
+           (old-data (xa-cmod-xcmdata cmod))
+           (res (xa-be-a64-compile-fn-with-tgt-sv afn fn-lbl-map data-map cmod nil nil ra-tgt sv-m)))
+      (if (xa-air-err-p res)
+        (error (cdr res))
+        (let* ((payload (cdr res))
+               (ir-list (nth 0 payload))
+               (new-cmod (nth 1 payload))
+               (jtbl-map (if preempt-p
+                           (xa-acr-a64-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
+                           nil)))
+          (xa-acr-a64-verify-user-ir fname ir-list jtbl-map preempt-p)
+          (xa-acr-a64-obj-compile-user (cdr funcs) fn-lbl-map data-map
+            (xa-be-a64-cmod-reset-code new-cmod) preempt-p ra-tgt sv-m
+            (cons ir-list irs) (xa-acr-a64-max-frame mf ir-list)))))))
+
+;; Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
+;; reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
+;; routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split).
+(def xa-acr-compile-a64-obj-td (forms td o2-p preempt-p lib-p lib-pfx) (!jit !io !try)
+  (let* ((td1 (if (stringp td) (xa-tgt-lookup td) td))
+         (_tchk (if (null td1) (error (cat "acr-compile-a64-obj: unknown target: " (str td))) t))
+         (_achk (if (equal (xa-tgt-isa td1) "aarch64") t
+                  (error (cat "acr-compile-a64-obj: not an AArch64 target: " (str td)))))
+         (apple-p (xa-tgt-apple-p td1))
+         ;; iOS / iOS-sim objects are always libraries (no process entry point), as in the stock CLI.
+         (lib-p1 (or lib-p (xa-tgt-ios-p td1)))
+         (pfx (if (stringp lib-pfx) lib-pfx ""))
+         ;; Object frontend: target capability denials, FFI validation and export-c / ffi-callback shake roots.
+         (s1 (xa-air-m4b-stage1-user-mt forms "all" t t o2-p (xa-mt-opts-mk td1 t lib-p1 pfx nil nil)))
+         (top-fn (nth 0 s1))
+         (fn-lbl-map0 (nth 1 s1))
+         (cmod0b (nth 2 s1))
+         (data-map (nth 3 s1))
+         (lmod0 (nth 4 s1))
+         (uses-jit-p (nth 5 s1))
+         (bclo-refs0 (nth 6 s1)))
+    (if uses-jit-p
+      (error "acr-compile-a64-obj: JIT-host compilation is not supported by the ACR runtime")
+      (let* ((pass-res (xa-acr-audit-and-rewrite-mod lmod0 cmod0b bclo-refs0 preempt-p))
+             (lmod1 (nth 0 pass-res))
+             (bclo-refs1 (nth 1 pass-res))
+             (fn-lbl-map (xa-acr-par-bclo-fn-lbls
+                           (xa-acr-reactor-bclo-fn-lbls
+                             (xa-acr-dio-bclo-fn-lbls (xa-acr-rt-bclo-fn-lbls fn-lbl-map0)))))
+             (a64-asm-ir (xa-acr-a64-full-asm-ir-for td1))
+             (man (xa-acr-a64-manifest-for a64-asm-ir td1))
+             (manifest (xa-acr-prepare-manifest man))
+             (stock-raw (cdr manifest))
+             (vr (car manifest)))
+        (cond
+          ((not (xa-acr-ok-p vr)) (error (cdr vr)))
+          ((not (null (xa-acr-man-bridge-map man)))
+           (error "acr-compile-a64-obj: unexpected bridge-map in bundled AArch64 ACR runtime manifest"))
+          (t
+           (let* ((vv (cdr vr))
+                  (opt-data (nth 0 vv))
+                  (opt-rforms0 (nth 1 vv))
+                  (opt-sigs (nth 2 vv))
+                  (opt-lbls (nth 3 vv))
+                  (data-norm0 (nth 5 vv))
+                  (user-lfuncs (xa-air-mod-funcs lmod1))
+                  (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
+                  (opt-user-refs (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
+                  (asm-opt-refs (xa-acr-scan-a64-asm-refs a64-asm-ir nil))
+                  (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map td1))
+                  (opt-rforms (nth 0 shaken))
+                  (data-norm (nth 1 shaken))
+                  (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
+                  (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
+                  (lv-pr (xa-acr-a64-lower-and-verify-opt man opt-data opt-rforms merged-sigs td1))
+                  (opt-fns (car lv-pr))
+                  (opt-lmod (cdr lv-pr))
+                  (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod1) cmod0b))
+                  (ra-tgt (xa-air-ra-target-a64))
+                  (sv-m (xa-be-a64-compute-sv-lbls user-lfuncs fn-lbl-map))
+                  (ur (xa-acr-a64-obj-compile-user user-lfuncs fn-lbl-map data-map cmod0p preempt-p ra-tgt sv-m nil 0))
+                  (cmod0c (nth 0 ur))
+                  (u-irs (reverse (nth 1 ur)))
+                  (mf (nth 2 ur))
+                  (bclo-tbl (xa-air-rt-bclo-table))
+                  (bclo-refs2 (xa-be-a64-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs opt-lmod cmod0c)))
+                  (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs2 bclo-tbl nil))
+                  (u-refs1 (xa-air-rt-shake-scan-mod-fns opt-fns u-refs0))
+                  (asm-refs (xa-acr-rt-stock-asm-refs))
+                  (u-refs (if (null asm-refs) u-refs1 (xa-append-fast asm-refs u-refs1)))
+                  ;; export-c / extern-c / ffi-callback declarations, exactly as xa-obj-finish-a64 consumes them.
+                  (ffi (xa-cmod-ffi cmod0b))
+                  (exts (if (pairp ffi) (car ffi) nil))
+                  (exps (if (pairp ffi) (cdr ffi) nil))
+                  (cbs (xa-ffi-collect-callbacks cmod0b))
+                  (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
+                  (extra-roots (xa-obj-a64-darwin-main-roots apple-p lib-p1
+                                 (xa-append-fast u-refs (xa-obj-rt-extra-roots lib-p1 has-ffi bclo-flbls))))
+                  (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts td1 nil extra-roots nil))
+                  (rt-mod (car rt-pr))
+                  (rt-fn-lbl-map (cdr rt-pr))
+                  (bclo-refs3 (xa-be-a64-merge-bclos bclo-refs2 (xa-air-rt-collect-bclo-refs rt-mod cmod0c)))
+                  (rt-mod-data (xa-air-mod-data rt-mod))
+                  (rt-dm (xa-be-a64-build-data-map-loop rt-mod-data (map)))
+                  (cmod0r (xa-air-preintern-data-loop rt-mod-data cmod0c))
+                  ;; Apple: the machine-level pthread trampoline replaces the fail-closed AIR placeholder.
+                  (rt-fns (if apple-p
+                            (xa-air-rt-pal-drop-fallback-tramp (xa-air-mod-funcs rt-mod) nil)
+                            (xa-air-mod-funcs rt-mod)))
+                  (rr (xa-obj-a64-compile-fns rt-fns rt-fn-lbl-map rt-dm cmod0r ra-tgt nil))
+                  (cmod1 (car rr))
+                  (rt-irs (cdr rr))
+                  (opt-dm (xa-be-a64-build-data-map-loop opt-data (map)))
+                  (cmod1p (xa-air-preintern-data-loop opt-data cmod1))
+                  (or1 (xa-obj-a64-compile-fns opt-fns merged-lbls opt-dm cmod1p ra-tgt nil))
+                  (cmod2 (car or1))
+                  (opt-irs (cdr or1))
+                  (ipr (xa-be-a64-init-program-ir cmod2 top-fn fn-lbl-map))
+                  (modf (car ipr))
+                  (init-ir (cdr ipr))
+                  (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
+                  ;; Apple objects also carry the machine-level pthread start trampoline (x28/x27/x26 setup).
+                  (tramp-ir (if apple-p
+                              (xa-append-fast (xa-obj-a64-rt-tramps t (or lib-p1 has-ffi))
+                                (xa-air-rt-pal-a64-pthread-tramp-ir))
+                              (xa-obj-a64-rt-tramps nil (or lib-p1 has-ffi))))
+                  ;; export-c entry points and ffi-callback trampolines (R8 #3), as in xa-obj-finish-a64.
+                  (exp-ir (xa-obj-a64-emit-tramps-opts exps pfx td1 fn-lbl-map lib-p1 nil))
+                  (cb-ir (xa-be-a64-emit-callback-tramps cbs lib-p1 td1 fn-lbl-map))
+                  (sa-p (xa-obj-sa-anchor-p lib-p1 exps cbs))
+                  (main-ir0 (cond
+                              (lib-p1 nil)
+                              (apple-p (xa-be-a64-emit-darwin-main (xa-obj-pick-entry-lbl fn-lbl-map) td1))
+                              (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map)))))
+                  (entry-ir (cond
+                              (lib-p1 (xa-be-a64-emit-lib-lifecycle-wrappers pfx))
+                              (sa-p (xa-obj-a64-sa-anchor-main main-ir0))
+                              (t main-ir0)))
+                  (code-all (xa-obj-flatten-irs-rev
+                              (list entry-ir exp-ir cb-ir tramp-ir
+                                    (if apple-p nil (xa-be-a64-emit-pthread-start-tramp))
+                                    a64-asm-ir
+                                    (xa-obj-flatten-irs-rev rt-irs nil)
+                                    (xa-obj-flatten-irs-rev opt-irs nil)
+                                    (xa-obj-flatten-irs-rev u-irs nil)
+                                    init-ir)
+                              nil))
+                  ;; PAL globals (perm slabs, --lib lifecycle, Apple futex table) as in xa-obj-finish-a64.
+                  (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs-f nil)
+                                               (xa-be-a64-rt-data-pal apple-p))
+                              'lbl 'zeros))
+                  (acr-data (cons (list 'align8)
+                              (xa-be-a64-x86data-to-a64-loop
+                                (xa-acr-a64-patch-max-frame data-norm (if (> mf 4096) mf 4096) nil) nil)))
+                  (udata0 (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
+                  (udata (if sa-p (xa-append-fast udata0 (xa-obj-a64-sa-anchor-data)) udata0))
+                  (data-all (xa-append-fast (car rt-split) (xa-append-fast acr-data udata)))
+                  (exp-csyms (xa-obj-export-c-syms exps nil))
+                  (gdefs (if lib-p1
+                           (xa-append-fast (xa-ffi-lifecycle-names pfx) exp-csyms)
+                           (cons "main" exp-csyms)))
+                  (opts (list (cons 'lib-p lib-p1) (cons 'lib-pfx pfx) (cons 'minos nil) (cons 'sdk nil)
+                              (cons 'bss-lbls (cddr rt-split))))
+                  (bundle (xa-be-a64-emit-obj-bundle code-all data-all (cadr rt-split) gdefs nil td1 opts)))
+             (if apple-p
+               (xa-obj-macho-emit bundle)
+               (xa-obj-elf-emit bundle)))))))))
+
+;; CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor).
+(def xa-acr-compile-a64-obj-cli () (!io !fs !try !jit)
+  (let* ((av (xa-obj-cli-after-dd (sys-argv)))
+         (defaults (put (put (map) "target" "aarch64-apple-darwin") "lib-prefix" ""))
+         (opts (xa-obj-cli-parse av defaults))
+         (tgt (get opts "target"))
+         (out-obj (get opts "out-obj"))
+         (file-path (get opts "file"))
+         (lib-p (not (null (get opts "lib"))))
+         (lib-pfx (get opts "lib-prefix"))
+         (o2 (not (null (get opts "o2"))))
+         (_chk1 (if (and (stringp out-obj) (fx> (len out-obj) 0)) t
+                  (error "xa-acr-compile-a64-obj-cli: missing --out-obj <path.o>")))
+         (_chk2 (if (and (stringp file-path) (fx> (len file-path) 0)) t
+                  (error "xa-acr-compile-a64-obj-cli: missing --file <path.aln>")))
+         (forms (xa-obj-read-forms-loop (list file-path) nil))
+         (bytes (xa-acr-compile-a64-obj-td forms tgt o2 t lib-p lib-pfx)))
+    (xa-obj-write-file out-obj bytes)
+    out-obj))
+
+;; Check that an AArch64 ASM IR list contains zero raw svc instructions.
+(def- xa-acr-a64-ir-has-svc-p (ir)
+  (cond
+    ((null ir) nil)
+    ((and (pairp (car ir)) (eq (car (car ir)) 'svc)) t)
+    (t (xa-acr-a64-ir-has-svc-p (cdr ir)))))
+
+;; Verify AArch64 ACR manifest, ASM IR legality, "aarch64" and "aarch64-apple-darwin" Alien-S live-lowering + AIR verification,
 ;; and positive/negative post-RA AArch64 preemption CFG checks.
 (def xa-acr-selftest-a64 () (!jit !io !try)
-  (let* ((a64-asm-ir (xa-acr-a64-full-asm-ir))
+  (let* ((darwin-td (xa-tgt-lookup "aarch64-apple-darwin"))
+         (darwin-asm-ir (xa-acr-a64-full-asm-ir-for darwin-td))
+         (_no-svc (if (xa-acr-a64-ir-has-svc-p darwin-asm-ir)
+                    (error "acr-a64-selftest: Apple ACR ASM IR must contain zero svc instructions")
+                    t))
+         (darwin-man (xa-acr-a64-manifest-for darwin-asm-ir darwin-td))
+         (darwin-vr (xa-acr-validate-manifest darwin-man))
+         (_d-ok (if (not (xa-acr-ok-p darwin-vr))
+                  (error (cat "acr-a64-selftest: Darwin manifest failed: " (cdr darwin-vr)))
+                  (let* ((dvv (cdr darwin-vr))
+                         (stock-raw (xa-air-rt-full-raw-and-lbl-map))
+                         (dsigs (xa-acr-merge-map (nth 2 dvv) (nth 2 stock-raw)))
+                         (_dlv (xa-acr-a64-lower-and-verify-opt darwin-man (nth 0 dvv) (nth 1 dvv) dsigs darwin-td)))
+                    t)))
+         (a64-asm-ir (xa-acr-a64-full-asm-ir))
          (man (xa-acr-a64-manifest a64-asm-ir))
          (vr (xa-acr-validate-manifest man)))
     (if (not (xa-acr-ok-p vr))

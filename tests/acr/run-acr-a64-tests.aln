@@ -48,6 +48,13 @@
     explicit
     (find-first-exec (list (sh/path-join "build" name)))))
 
+;; Resolve qemu-aarch64: an explicit --qemu path wins; otherwise probe /usr/bin, /bin and /usr/local/bin, then PATH
+;; (apt's qemu-user installs /usr/bin/qemu-aarch64). Returns nil when none is found.
+(def- resolve-qemu (explicit) (!fs-ro !exec)
+  (if (and (stringp explicit) (fx> (len explicit) 0))
+    explicit
+    (sh/which "qemu-aarch64")))
+
 ;; Truncate verbose command output for concise failure diagnostics.
 (def- short-diag ((out str) (err str)) -> str
   (let ((joined (s/trim (cat out (if (and (fx> (len out) 0) (fx> (len err) 0)) " | " "") err))))
@@ -216,14 +223,14 @@
 
 ;; Execute all AArch64 ACR QEMU tests inside work-dir and return 0 iff zero failures occurred.
 (def- run-suite ((opts (map str any)) (work-dir str)) -> i64 (!io !fs !exec !try)
-  (let* ((qemu (get opts "qemu"))
+  (let* ((qemu (resolve-qemu (get opts "qemu")))
          (acr-comp (resolve-tool (or (get opts "acr-compiler") (get opts "stock-compiler")) "alien-compiler"))
          (alien-cli (resolve-tool (get opts "cli") "alien"))
          (verbose (get opts "verbose")))
     (cond
-      ((not (sh/exec-p qemu))
+      ((or (null qemu) (not (sh/exec-p qemu)))
        (progn
-         (print-err (cat "ERROR: qemu-aarch64 is missing or not executable: " qemu))
+         (print-err (cat "ERROR: qemu-aarch64 is missing or not executable: " (if (null qemu) "(not on PATH)" qemu)))
          1))
       ((or (null acr-comp) (not (sh/exec-p acr-comp)))
        (progn
@@ -549,7 +556,7 @@
     (list "acr-compiler" 'str nil nil "Override build/alien-compiler ELF path")
     (list "stock-compiler" 'str nil nil "Path to alien-compiler binary (default: build/alien-compiler)")
     (list "cli" 'str nil nil "Path to alien CLI binary (default: build/alien)")
-    (list "qemu" 'str nil "/usr/local/bin/qemu-aarch64" "Path to qemu-aarch64 user-mode emulator")
+    (list "qemu" 'str nil "" "Path to qemu-aarch64 (default: /usr/bin, /bin, /usr/local/bin, then PATH)")
     (list "work-dir" 'str nil nil "Scratch output directory (auto-created temp dir if omitted)")
     (list "keep-tmp" 'flag nil nil "Keep auto-created temporary scratch directory on exit")
     (list "verbose" 'flag "-v" nil "Print extra fixture diagnostics on pass")))
