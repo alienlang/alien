@@ -14726,14 +14726,57 @@
       (if pass (cat "rejected " (str (length bad-srcs)) " impure or unmodeled cases + float literals (fail closed); accepted quoted symbols")
         "FAILED strict purity/validation check"))))
 
-;; Reject any sorryAx dependency or declaration-uses-sorry diagnostic on either stream.
+;; Test whether an axiom name reported by `#print axioms` is one of the 3 standard Lean 4 kernel axioms.
+(def xal-st-allowed-axiom-p ((a str)) -> bool
+  (or (equal a "propext") (equal a "Classical.choice") (equal a "Quot.sound")))
+
+;; Check one comma-separated `#print axioms` list against the allowlist, item by item.
+(def xal-st-ax-items-ok-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx> i n)
+    t
+    (let* ((comma (string-find s "," i))
+           (inside (and (fx>= comma 0) (fx< comma n)))
+           (end (if inside comma n))
+           (item (xal-trim-right (xal-trim-left-ws s i end)))
+           (nxt (if inside (fx+ comma 1) (fx+ n 1))))
+      (if (and (fx> (len item) 0) (not (xal-st-allowed-axiom-p item)))
+        nil
+        (xal-st-ax-items-ok-p s nxt n)))))
+
+;; Drop leading ASCII whitespace from s[i..end) so a wrapped axiom list item compares cleanly.
+(def xal-trim-left-ws ((s str) (i i64) (end i64)) -> str
+  (if (and (fx< i end) (or (fx= (at s i) 32) (fx= (at s i) 10) (fx= (at s i) 13) (fx= (at s i) 9)))
+    (xal-trim-left-ws s (fx+ i 1) end)
+    (sub s i end)))
+
+;; Walk every `depends on axioms: [...]` report in Lean output, enforcing the 3-axiom allowlist on each.
+(def xal-st-axioms-allowed-loop ((s str) (i i64)) -> bool
+  (let ((hit (string-find s "depends on axioms: [" i)))
+    (if (fx< hit 0)
+      t
+      (let* ((lb (fx+ hit 20))
+             (rb (bytes-find-byte s lb 93)))
+        (cond
+          ((fx< rb 0) nil)
+          ((not (xal-st-ax-items-ok-p s lb rb)) nil)
+          (t (xal-st-axioms-allowed-loop s (fx+ rb 1))))))))
+
+;; Reject any sorryAx dependency, declaration-uses-sorry diagnostic, or compiler-trust escape hatch on either
+;; stream, and hold every reported axiom to the same 3-axiom allowlist the proof harness enforces. `decide
+;; +native` / `native_decide` discharge a goal by running compiled code and record it as a `<thm>._native.*`
+;; axiom resting on `Lean.ofReduceBool` / `Lean.ofReduceNat`, and `Lean.trustCompiler` asks the kernel for the
+;; same favour: a check that trusts the compiler is not a proof, so none may reach a PASS.
 (def xal-st-no-sorry-ax-p (out err)
-  (and (not (xal-str-contains-p out "sorryAx"))
-       (not (xal-str-contains-p err "sorryAx"))
-       (not (xal-str-contains-p out "uses 'sorry'"))
-       (not (xal-str-contains-p err "uses 'sorry'"))
-       (not (xal-str-contains-p out "uses `sorry`"))
-       (not (xal-str-contains-p err "uses `sorry`"))))
+  (let ((both (cat out "\n" err)))
+    (and (not (xal-str-contains-p both "sorryAx"))
+         (not (xal-str-contains-p both "uses 'sorry'"))
+         (not (xal-str-contains-p both "uses `sorry`"))
+         (not (xal-str-contains-p both "native_decide"))
+         (not (xal-str-contains-p both "_native."))
+         (not (xal-str-contains-p both "ofReduceBool"))
+         (not (xal-str-contains-p both "ofReduceNat"))
+         (not (xal-str-contains-p both "trustCompiler"))
+         (xal-st-axioms-allowed-loop both 0))))
 
 ;; Confirms Lean kernel compilation produced zero `warning:` diagnostics on stdout or stderr.
 (def xal-st-no-warn-p (out err)
@@ -16299,6 +16342,25 @@
         (cat "corpus=" (str (xal-proper-list-len (xal-st-reader-corpus))) " agrees with builtin parse-lisp; |\"| and |a\\|b| symbols; float literals rejected")
         (cat "agree=" (if agree "t" "nil") " bad_rej=" (if bad-rej "t" "nil") " two_args=" (if two-args "t" "nil")
              " sym=" (if sym-ok "t" "nil") " esc=" (if esc-ok "t" "nil") " lean=" (if lean-ok "t" "nil"))))))
+
+;; Offline self-test confirming the Lean kernel-output gate rejects every compiler-trust escape hatch, not only sorry.
+(def xal-st-kernel-trust-reject () !io
+  (let* ((clean (xal-st-no-sorry-ax-p "'st_ok' does not depend on any axioms\n" ""))
+         (sorry-rej (not (xal-st-no-sorry-ax-p "'st_bad' depends on axioms: [sorryAx]\n" "")))
+         (nat-rej (not (xal-st-no-sorry-ax-p "'st_bad' depends on axioms: [st_bad._native.decide.ax_1_1]\n" "")))
+         (nd-rej (not (xal-st-no-sorry-ax-p "" "'st_bad' depends on axioms: [st_bad._native.native_decide.ax_1_1]\n")))
+         (orb-rej (not (xal-st-no-sorry-ax-p "'st_bad' depends on axioms: [Lean.ofReduceBool]\n" "")))
+         (tc-rej (not (xal-st-no-sorry-ax-p "'st_bad' depends on axioms: [Lean.trustCompiler]\n" "")))
+         (allow-ok (xal-st-no-sorry-ax-p "'st_ok' depends on axioms: [propext,\n Classical.choice,\n Quot.sound]\n" ""))
+         (other-rej (not (xal-st-no-sorry-ax-p "'st_bad' depends on axioms: [propext, Evil.ax]\n" "")))
+         (pass (and clean sorry-rej nat-rej nd-rej orb-rej tc-rej allow-ok other-rej)))
+    (xal-st-report "kernel-trust-axioms-rejected" pass
+      (if pass
+        "sorryAx, _native.decide, native_decide, ofReduceBool and trustCompiler rejected; only propext/Classical.choice/Quot.sound allowed"
+        (cat "clean=" (if clean "t" "nil") " sorry=" (if sorry-rej "t" "nil")
+             " native=" (if nat-rej "t" "nil") " native_decide=" (if nd-rej "t" "nil")
+             " ofReduceBool=" (if orb-rej "t" "nil") " trustCompiler=" (if tc-rej "t" "nil")
+             " allowlist=" (if allow-ok "t" "nil") " other_axiom=" (if other-rej "t" "nil"))))))
 
 ;; Offline self-test confirming bare nullary ADT constructors fail closed in expression position while `(None)` works.
 (def xal-st-bare-ctor-reject () !io
@@ -18464,8 +18526,9 @@
              (k18 (xal-st-finish-r6 lean-bin tmp-dir (xal-st-prep-r6 lean-bin tmp-dir use-pre) nil use-pre))
              (k19 (xal-st-finish-w8 lean-bin tmp-dir (xal-st-prep-w8 lean-bin tmp-dir use-pre) nil use-pre))
              (k20 (xal-st-finish-t9a-types lean-bin tmp-dir (xal-st-prep-t9a-types lean-bin tmp-dir use-pre) nil use-pre))
-             (k21 (xal-st-finish-t9b-types lean-bin tmp-dir (xal-st-prep-t9b-types lean-bin tmp-dir use-pre) nil use-pre)))
-        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21)))))
+             (k21 (xal-st-finish-t9b-types lean-bin tmp-dir (xal-st-prep-t9b-types lean-bin tmp-dir use-pre) nil use-pre))
+             (k22 (xal-st-kernel-trust-reject)))
+        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22)))))
 
 ;; Put the slowest positive suites first, leaving the remaining proof and negative batches in their original order.
 (def- xal-st-prioritize-jobs ((jobs (list (list str))) (heavy (list (list str))) (rest (list (list str)))) -> (list (list str))
@@ -18522,8 +18585,9 @@
              (k18 (xal-st-finish-r6 lean-bin tmp-dir p18 res-map t))
              (k19 (xal-st-finish-w8 lean-bin tmp-dir p19 res-map t))
              (k20 (xal-st-finish-t9a-types lean-bin tmp-dir p20 res-map t))
-             (k21 (xal-st-finish-t9b-types lean-bin tmp-dir p21 res-map t)))
-        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21)))))
+             (k21 (xal-st-finish-t9b-types lean-bin tmp-dir p21 res-map t))
+             (k22 (xal-st-kernel-trust-reject)))
+        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22)))))
 
 ;; Count CPUs visible to this process, not the caller's OpenMP thread request. Fall back to serial if unknown.
 (def- xal-st-cpus () -> i64 (!fs-ro !exec)

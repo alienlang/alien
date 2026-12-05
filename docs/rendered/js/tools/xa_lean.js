@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1010 fns, 0 structs | 74 effectful]
+// [Alien pure view (js) | 1015 fns, 0 structs | 75 effectful]
 // effects: sys-exec=5, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -22421,23 +22421,105 @@ function xalStPurityReject() {
   ));
 }
 
-/** Reject any sorryAx dependency or declaration-uses-sorry diagnostic on either stream. */
+/** Test whether an axiom name reported by `#print axioms` is one of the 3 standard Lean 4 kernel axioms. */
+/** @param {string} a @returns {boolean} */
+function xalStAllowedAxiomP(a) {
+  return (al_equal(a, "propext") || (al_equal(a, "Classical.choice") || al_equal(a, "Quot.sound")));
+}
+
+/** Check one comma-separated `#print axioms` list against the allowlist, item by item. */
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
+function xalStAxItemsOkP(s, i, n) {
+  if ((i > n)) {
+    return true;
+  } else {
+    const comma = stringFind(s, ",", i);
+    const inside = (al_bool((comma >= 0n)) && al_bool((comma < n)));
+    const end = (al_truthy(inside) ? comma : n);
+    const item = xalTrimRight(xalTrimLeftWs(s, i, end));
+    const nxt = (al_truthy(inside) ? al_wrap((comma + 1n)) : al_wrap((n + 1n)));
+    if (((al_len(item) > 0n) && (!al_truthy(xalStAllowedAxiomP(item))))) {
+      return null;
+    } else {
+      return xalStAxItemsOkP(s, nxt, n);
+    }
+  }
+}
+
+/** Drop leading ASCII whitespace from s[i..end) so a wrapped axiom list item compares cleanly. */
+/** @param {string} s @param {bigint} i @param {bigint} end @returns {string} */
+function xalTrimLeftWs(s, i, end) {
+  if (((i < end) &&
+    ((al_at(s, i) === 32n) ||
+      (al_at(s, i) === 10n) ||
+      (al_at(s, i) === 13n) ||
+      (al_at(s, i) === 9n)))) {
+    return xalTrimLeftWs(s, al_wrap((i + 1n)), end);
+  } else {
+    return al_sub(s, i, end);
+  }
+}
+
+/** Walk every `depends on axioms: [...]` report in Lean output, enforcing the 3-axiom allowlist on each. */
+/** @param {string} s @param {bigint} i @returns {boolean} */
+function xalStAxiomsAllowedLoop(s, i) {
+  const hit = stringFind(s, "depends on axioms: [", i);
+  if ((hit < 0n)) {
+    return true;
+  } else {
+    const lb = al_wrap((hit + 20n));
+    const rb = bytesFindByte(s, lb, 93n);
+    if ((rb < 0n)) {
+      return null;
+    } else if ((!(al_truthy(xalStAxItemsOkP(s, lb, rb))))) {
+      return null;
+    } else {
+      return xalStAxiomsAllowedLoop(s, al_wrap((rb + 1n)));
+    }
+  }
+}
+
+/**
+ * Reject any sorryAx dependency, declaration-uses-sorry diagnostic, or compiler-trust escape hatch on either
+ * stream, and hold every reported axiom to the same 3-axiom allowlist the proof harness enforces. `decide
+ * +native` / `native_decide` discharge a goal by running compiled code and record it as a `<thm>._native.*`
+ * axiom resting on `Lean.ofReduceBool` / `Lean.ofReduceNat`, and `Lean.trustCompiler` asks the kernel for the
+ * same favour: a check that trusts the compiler is not a proof, so none may reach a PASS.
+ */
 function xalStNoSorryAxP(out, err) {
+  const both = (out + "\n" + err);
   return (
-    al_bool((!(al_truthy(xalStrContainsP(out, "sorryAx"))))) &&
-    (
-      al_bool((!(al_truthy(xalStrContainsP(err, "sorryAx"))))) &&
-      (
-        al_bool((!(al_truthy(xalStrContainsP(out, "uses 'sorry'"))))) &&
-        (
-          al_bool((!(al_truthy(xalStrContainsP(err, "uses 'sorry'"))))) &&
-          (
-            al_bool((!(al_truthy(xalStrContainsP(out, "uses `sorry`"))))) &&
-            al_bool((!(al_truthy(xalStrContainsP(err, "uses `sorry`")))))
+    (!(al_truthy(xalStrContainsP(both, "sorryAx"))))
+      ? (
+        (!(al_truthy(xalStrContainsP(both, "uses 'sorry'"))))
+          ? (
+            (!(al_truthy(xalStrContainsP(both, "uses `sorry`"))))
+              ? (
+                (!(al_truthy(xalStrContainsP(both, "native_decide"))))
+                  ? (
+                    (!(al_truthy(xalStrContainsP(both, "_native."))))
+                      ? (
+                        (!(al_truthy(xalStrContainsP(both, "ofReduceBool"))))
+                          ? (
+                            (!(al_truthy(xalStrContainsP(both, "ofReduceNat"))))
+                              ? (
+                                (!(al_truthy(xalStrContainsP(both, "trustCompiler"))))
+                                  ? xalStAxiomsAllowedLoop(both, 0n)
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
           )
-        )
+          : null
       )
-    )
+      : null
   );
 }
 
@@ -23963,6 +24045,41 @@ function xalStReaderParity() {
     al_truthy(pass)
       ? ("corpus=" + String(xalProperListLen(xalStReaderCorpus())) + " agrees with builtin parse-lisp; |\"| and |a\\|b| symbols; float literals rejected")
       : ("agree=" + (al_truthy(agree) ? "t" : "nil") + " bad_rej=" + (al_truthy(badRej) ? "t" : "nil") + " two_args=" + (al_truthy(twoArgs) ? "t" : "nil") + " sym=" + (al_truthy(symOk) ? "t" : "nil") + " esc=" + (al_truthy(escOk) ? "t" : "nil") + " lean=" + (al_truthy(leanOk) ? "t" : "nil"))
+  ));
+}
+
+/** Offline self-test confirming the Lean kernel-output gate rejects every compiler-trust escape hatch, not only sorry. */
+/** @caps !io */
+function xalStKernelTrustReject() {
+  const clean = xalStNoSorryAxP("'st_ok' does not depend on any axioms\n", "");
+  const sorryRej = al_bool((!(al_truthy(xalStNoSorryAxP("'st_bad' depends on axioms: [sorryAx]\n", "")))));
+  const natRej = al_bool((!(al_truthy(xalStNoSorryAxP("'st_bad' depends on axioms: [st_bad._native.decide.ax_1_1]\n", "")))));
+  const ndRej = al_bool((!(al_truthy(xalStNoSorryAxP("", "'st_bad' depends on axioms: [st_bad._native.native_decide.ax_1_1]\n")))));
+  const orbRej = al_bool((!(al_truthy(xalStNoSorryAxP("'st_bad' depends on axioms: [Lean.ofReduceBool]\n", "")))));
+  const tcRej = al_bool((!(al_truthy(xalStNoSorryAxP("'st_bad' depends on axioms: [Lean.trustCompiler]\n", "")))));
+  const allowOk = xalStNoSorryAxP("'st_ok' depends on axioms: [propext,\n Classical.choice,\n Quot.sound]\n", "");
+  const otherRej = al_bool((!(al_truthy(xalStNoSorryAxP("'st_bad' depends on axioms: [propext, Evil.ax]\n", "")))));
+  const pass = (
+    al_truthy(clean)
+      ? (
+        al_truthy(sorryRej)
+          ? (
+            al_truthy(natRej)
+              ? (
+                al_truthy(ndRej)
+                  ? (al_truthy(orbRej) ? (al_truthy(tcRej) ? (al_truthy(allowOk) ? otherRej : null) : null) : null)
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  return xalStReport("kernel-trust-axioms-rejected", pass, (
+    al_truthy(pass)
+      ? "sorryAx, _native.decide, native_decide, ofReduceBool and trustCompiler rejected; only propext/Classical.choice/Quot.sound allowed"
+      : ("clean=" + (al_truthy(clean) ? "t" : "nil") + " sorry=" + (al_truthy(sorryRej) ? "t" : "nil") + " native=" + (al_truthy(natRej) ? "t" : "nil") + " native_decide=" + (al_truthy(ndRej) ? "t" : "nil") + " ofReduceBool=" + (al_truthy(orbRej) ? "t" : "nil") + " trustCompiler=" + (al_truthy(tcRej) ? "t" : "nil") + " allowlist=" + (al_truthy(allowOk) ? "t" : "nil") + " other_axiom=" + (al_truthy(otherRej) ? "t" : "nil"))
   ));
 }
 
@@ -26109,6 +26226,7 @@ function xalRunSelfTestSerial(leanBin, tmpDir) {
     const k19 = xalStFinishW8(leanBin, tmpDir, xalStPrepW8(leanBin, tmpDir, usePre), null, usePre);
     const k20 = xalStFinishT9aTypes(leanBin, tmpDir, xalStPrepT9aTypes(leanBin, tmpDir, usePre), null, usePre);
     const k21 = xalStFinishT9bTypes(leanBin, tmpDir, xalStPrepT9bTypes(leanBin, tmpDir, usePre), null, usePre);
+    const k22 = xalStKernelTrustReject();
     return (
       al_truthy(xalStCallgraphCycles())
         ? (
@@ -26145,7 +26263,11 @@ function xalRunSelfTestSerial(leanBin, tmpDir) {
                                                                       al_truthy(k16)
                                                                         ? (
                                                                           al_truthy(k17)
-                                                                            ? (al_truthy(k18) ? (al_truthy(k19) ? (al_truthy(k20) ? k21 : null) : null) : null)
+                                                                            ? (
+                                                                              al_truthy(k18)
+                                                                                ? (al_truthy(k19) ? (al_truthy(k20) ? (al_truthy(k21) ? k22 : null) : null) : null)
+                                                                                : null
+                                                                            )
                                                                             : null
                                                                         )
                                                                         : null
@@ -26253,6 +26375,7 @@ function xalRunSelfTestParallel(leanBin, tmpDir, njobs, threads) {
     const k19 = xalStFinishW8(leanBin, tmpDir, p19, resMap, true);
     const k20 = xalStFinishT9aTypes(leanBin, tmpDir, p20, resMap, true);
     const k21 = xalStFinishT9bTypes(leanBin, tmpDir, p21, resMap, true);
+    const k22 = xalStKernelTrustReject();
     return (
       al_truthy(xalStCallgraphCycles())
         ? (
@@ -26289,7 +26412,11 @@ function xalRunSelfTestParallel(leanBin, tmpDir, njobs, threads) {
                                                                       al_truthy(k16)
                                                                         ? (
                                                                           al_truthy(k17)
-                                                                            ? (al_truthy(k18) ? (al_truthy(k19) ? (al_truthy(k20) ? k21 : null) : null) : null)
+                                                                            ? (
+                                                                              al_truthy(k18)
+                                                                                ? (al_truthy(k19) ? (al_truthy(k20) ? (al_truthy(k21) ? k22 : null) : null) : null)
+                                                                                : null
+                                                                            )
                                                                             : null
                                                                         )
                                                                         : null
