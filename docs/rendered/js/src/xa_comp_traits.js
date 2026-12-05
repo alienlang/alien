@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 450 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 453 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -100,6 +100,62 @@ function xaTrZencLoop(s, i, n, acc) {
 function xaTrZenc(s) {
   const low = stringDowncase(s);
   return xaTrZencLoop(low, 0n, al_len(low), "");
+}
+
+/** Value of one lowercase hex digit of a `z<hh>` escape, or -1 for any other byte. */
+function xaTrHexVal(c) {
+  if (((c >= 48n) && (c <= 57n))) {
+    return (c - 48n);
+  } else if (((c >= 97n) && (c <= 102n))) {
+    return (c - 87n);
+  } else {
+    return -1n;
+  }
+}
+
+/**
+ * Decodes one z-encoded component left to right, the inverse of `xa-tr-zenc-loop` (`zz` is `z`, `z<hh>` the byte
+ * with those hex digits, any other byte itself); nil when the component is not a well-formed encoding.
+ */
+function xaTrZdecLoop(s, i, n, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else if ((!(al_equal(al_at(s, i), 122n)))) {
+    return xaTrZdecLoop(s, (i + 1n), n, (acc + al_sub(s, i, (i + 1n))));
+  } else if ((((i + 1n) < n) && al_equal(al_at(s, (i + 1n)), 122n))) {
+    return xaTrZdecLoop(s, (i + 2n), n, (acc + "z"));
+  } else if (((i + 2n) >= n)) {
+    return null;
+  } else {
+    const hi = xaTrHexVal(al_at(s, (i + 1n)));
+    const lo = xaTrHexVal(al_at(s, (i + 2n)));
+    if (((hi < 0n) || (lo < 0n))) {
+      return null;
+    } else {
+      return xaTrZdecLoop(s, (i + 3n), n, (acc + bytesByte(((hi * 16n) + lo))));
+    }
+  }
+}
+
+/**
+ * Trait an impl helper `__xat_impl_<trait>_<type>_<method>` implements a method of, decoded from the first component
+ * (`mz2ford` -> `m/ord`), or nil for any other name: a z-encoded component never contains `_`, so the first `_` after
+ * the prefix ends it. Module privacy checks a helper reference as this trait (`xa-mod-priv-fail`).
+ */
+function xaTrHelperTrait(nm) {
+  if (((al_len(nm) > 11n) &&
+    al_equal(al_at(nm, 0n), 95n) &&
+    al_equal(al_at(nm, 4n), 116n) &&
+    al_equal(al_sub(nm, 0n, 11n), "__xat_impl_"))) {
+    const e = stringFind(nm, "_", 11n);
+    if ((e < 12n)) {
+      return null;
+    } else {
+      return xaTrZdecLoop(al_sub(nm, 11n, e), 0n, (e - 11n), "");
+    }
+  } else {
+    return null;
+  }
 }
 
 /**

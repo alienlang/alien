@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-Rev3 R51 (8feb546f follow-up): the helper privacy check follows the trait, so the mangled helper of an exported
+;; module trait stays callable from outside (as m/cmp is, and as top-level traits' helpers are), and code inside the
+;; module that owns a private trait may still name its helper directly.
+(module m
+  (export Ord go)
+  (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+  (def go ((n i64)) -> i64 (cmp n 1)))
+(module p
+  (export run)
+  (trait (Hid a) (hid ((x a)) -> i64))
+  (impl (Hid i64) (def hid ((x i64)) -> i64 (* x 3)))
+  (def run ((n i64)) -> (list i64) (list (hid n) (__xat_impl_pz2fhid_i64_hid n))))
+(import m)
+(import p)
+(def main () (list (go 5) (__xat_impl_mz2ford_i64_cmp 9 4) (cmp 2 7) (run 2)))

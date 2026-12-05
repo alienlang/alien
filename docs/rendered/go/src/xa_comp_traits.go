@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 450 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 453 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -182,6 +182,58 @@ func xaTrZencLoop(s any, i any, n any, acc any) any {
 func xaTrZenc(s any) any {
 	low := stringDowncase(s)
 	return xaTrZencLoop(low, 0, alLen(low), "")
+}
+
+// Value of one lowercase hex digit of a `z<hh>` escape, or -1 for any other byte.
+func xaTrHexVal(c any) any {
+	if ((c >= 48) && (c <= 57)) {
+		return (c - 48)
+	} else if ((c >= 97) && (c <= 102)) {
+		return (c - 87)
+	} else {
+		return -1
+	}
+}
+
+// Decodes one z-encoded component left to right, the inverse of `xa-tr-zenc-loop` (`zz` is `z`, `z<hh>` the byte
+// with those hex digits, any other byte itself); nil when the component is not a well-formed encoding.
+func xaTrZdecLoop(s any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else if (!(alEqual(alAt(s, i), 122))) {
+		return xaTrZdecLoop(s, (i + 1), n, alCat(acc, alSub(s, i, (i + 1))))
+	} else if (((i + 1) < n) && alEqual(alAt(s, (i + 1)), 122)) {
+		return xaTrZdecLoop(s, (i + 2), n, alCat(acc, "z"))
+	} else if ((i + 2) >= n) {
+		return nil
+	} else {
+		hi := xaTrHexVal(alAt(s, (i + 1)))
+		lo := xaTrHexVal(alAt(s, (i + 2)))
+		if ((hi < 0) || (lo < 0)) {
+			return nil
+		} else {
+			return xaTrZdecLoop(s, (i + 3), n, alCat(acc, bytesByte(((hi * 16) + lo))))
+		}
+	}
+}
+
+// Trait an impl helper `__xat_impl_<trait>_<type>_<method>` implements a method of, decoded from the first component
+// (`mz2ford` -> `m/ord`), or nil for any other name: a z-encoded component never contains `_`, so the first `_` after
+// the prefix ends it. Module privacy checks a helper reference as this trait (`xa-mod-priv-fail`).
+func xaTrHelperTrait(nm any) any {
+	if ((alLen(nm) > 11) &&
+		alEqual(alAt(nm, 0), 95) &&
+		alEqual(alAt(nm, 4), 116) &&
+		alEqual(alSub(nm, 0, 11), "__xat_impl_")) {
+		e := stringFind(nm, "_", 11)
+		if (e < 12) {
+			return nil
+		} else {
+			return xaTrZdecLoop(alSub(nm, 11, e), 0, (e - 11), "")
+		}
+	} else {
+		return nil
+	}
 }
 
 // Base name of a possibly module-qualified lowercase name: everything after the last `/`, the name itself when

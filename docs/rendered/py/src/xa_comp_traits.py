@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 450 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 453 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -76,6 +76,50 @@ def xa_tr_zenc_loop(s, i, n, acc):
 def xa_tr_zenc(s):
     low = string_downcase(s)
     return xa_tr_zenc_loop(low, 0, al_len(low), "")
+
+# Value of one lowercase hex digit of a `z<hh>` escape, or -1 for any other byte.
+def xa_tr_hex_val(c):
+    if ((c >= 48) and (c <= 57)):
+        return (c - 48)
+    elif ((c >= 97) and (c <= 102)):
+        return (c - 87)
+    else:
+        return -1
+
+# Decodes one z-encoded component left to right, the inverse of `xa-tr-zenc-loop` (`zz` is `z`, `z<hh>` the byte
+# with those hex digits, any other byte itself); nil when the component is not a well-formed encoding.
+def xa_tr_zdec_loop(s, i, n, acc):
+    if (i >= n):
+        return acc
+    elif (not al_equal(al_at(s, i), 122)):
+        return xa_tr_zdec_loop(s, (i + 1), n, (acc + al_sub(s, i, (i + 1))))
+    elif (((i + 1) < n) and al_equal(al_at(s, (i + 1)), 122)):
+        return xa_tr_zdec_loop(s, (i + 2), n, (acc + "z"))
+    elif ((i + 2) >= n):
+        return None
+    else:
+        hi = xa_tr_hex_val(al_at(s, (i + 1)))
+        lo = xa_tr_hex_val(al_at(s, (i + 2)))
+        if ((hi < 0) or (lo < 0)):
+            return None
+        else:
+            return xa_tr_zdec_loop(s, (i + 3), n, (acc + bytes_byte(((hi * 16) + lo))))
+
+# Trait an impl helper `__xat_impl_<trait>_<type>_<method>` implements a method of, decoded from the first component
+# (`mz2ford` -> `m/ord`), or nil for any other name: a z-encoded component never contains `_`, so the first `_` after
+# the prefix ends it. Module privacy checks a helper reference as this trait (`xa-mod-priv-fail`).
+def xa_tr_helper_trait(nm):
+    if ((al_len(nm) > 11) and
+        al_equal(al_at(nm, 0), 95) and
+        al_equal(al_at(nm, 4), 116) and
+        al_equal(al_sub(nm, 0, 11), "__xat_impl_")):
+        e = string_find(nm, "_", 11)
+        if (e < 12):
+            return None
+        else:
+            return xa_tr_zdec_loop(al_sub(nm, 11, e), 0, (e - 11), "")
+    else:
+        return None
 
 # Base name of a possibly module-qualified lowercase name: everything after the last `/`, the name itself when
 # it carries no module prefix.

@@ -17922,11 +17922,18 @@ xa_mod_priv_of_fn(Fnm) ->
         false -> al_sub(Low, 0, Sl)
     end.
 
-%% Checks a symbol against `privmap` and raises a privacy error if referenced from outside its owning module.
+%% Checks a symbol against `privmap` and raises a privacy error if referenced from outside its owning module. A
+%% reference to an impl helper is checked as the trait it implements (`xa-tr-helper-trait`): the helper of a module
+%% trait is one of that trait's methods, so outside the module it is exactly as private as the trait.
 xa_mod_priv_fail(Low, Privmap, Ownmod) ->
     Hit = xa_avl_get(Low, Privmap),
     case (Hit =:= nil orelse Hit =:= []) of
-        true -> true;
+        true ->
+            Tr = xa_tr_helper_trait(Low),
+            case ((Tr =:= nil orelse Tr =:= []) orelse (string_find(Tr, "/", 0) < 0)) of
+                true -> true;
+                false -> xa_mod_priv_fail(Tr, Privmap, Ownmod)
+            end;
         false ->
             Pmod = al_cdr(Hit),
             case ((Ownmod =:= nil orelse Ownmod =:= []) orelse (not (Pmod =:= Ownmod))) of

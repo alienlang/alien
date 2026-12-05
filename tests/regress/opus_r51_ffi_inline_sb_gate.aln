@@ -1,0 +1,137 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-Rev3 R51 (#289 x bbadfc44): bbadfc44 lowered ffi-read-i64, ffi-write-i64, ffi-read-u8 and ffi-write-u8 to inline
+;; AIR-L fast paths that only call rt_ffi_* on edge cases, so the Tier-1 gate #289 put at the top of those runtime
+;; routines no longer ran for a fixnum pointer: a host function handed to a caps "none" (or "all") sandbox read and
+;; wrote host memory again (opus_r16_ismajor_ffisb_host_clo failed in every mode). The inline paths now load TC sandbox
+;; first and take the cold call (whose gate raises "Capability violation") when it is 2. Host defs and lambdas making
+;; direct calls of all four, at fixnum and boxed pointers, are refused inside the sandbox and leave the buffer intact,
+;; ffi-ptr-add still computes there, and outside a sandbox (direct and through xa-jit-call) every fast path still works.
+
+;; Build an x86-64 JIT trampoline package that tail-jumps to a runtime entry point by address.
+(def- mk-x64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr)
+                     (bytes-byte 255) (bytes-byte 224))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Build an AArch64 JIT trampoline package that branches to a runtime entry point by address (x16).
+(def- mk-a64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((w0 (fxand fn-addr 65535))
+         (w1 (fxand (fxshr fn-addr 16) 65535))
+         (w2 (fxand (fxshr fn-addr 32) 65535))
+         (w3 (fxand (fxshr fn-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     (bytes-u32 3596551104)
+                     (bytes-u32 (+ 3531603984 (* w0 32)))
+                     (bytes-u32 (+ 4070572048 (* w1 32)))
+                     (bytes-u32 (+ 4072669200 (* w2 32)))
+                     (bytes-u32 (+ 4074766352 (* w3 32)))
+                     (bytes-u32 3592356352))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Trampoline package for the hooks below: forms `(name arity)` name an exported runtime entry point.
+(def- hc-pkg (forms symalist jitvbase)
+  (let ((hit (assoc (car forms) symalist)))
+    (cond
+      ((null hit) (error (cat "missing sym: " (car forms))))
+      ((not (null (assoc "__xa_arch_a64" symalist))) (mk-a64-tramp-pkg (cdr hit) (cadr forms) jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) (cadr forms) jitvbase)))))
+
+;; JIT compiler hook of xa-jit-sandbox (Tier-1): the trampoline package for `(name arity)`.
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (hc-pkg forms symalist jitvbase))
+
+;; JIT compiler hook of plain xa-jit-call (no sandbox): the same trampoline package.
+(def xa-jit-compile (forms symalist jitvbase)
+  (hc-pkg forms symalist jitvbase))
+
+;; Classify a sandbox result: `cap` for the runtime capability violation, `(ok value)` for a completed call, else the
+;; error text.
+(def- fi-class (r)
+  (cond
+    ((equal (at r 1) "Capability violation") 'cap)
+    ((eq (at r 0) 'ok) (list 'ok (at r 1)))
+    (t (at r 1))))
+
+;; Apply host function `f` to `args` inside a Tier-1 sandbox granted `caps`, through a trampoline to rt_apply_list.
+(def- fi-sb (f args caps) !jit
+  (fi-class (xa-jit-sandbox (list "rt_apply_list" 2) "run" (list f args) caps 1048576 100000)))
+
+;; Direct (inline-lowered) calls of the four foreign-memory scalars from host defs.
+(def- fi-rd64 ((p int)) -> int !ffi (ffi-read-i64 p 0))
+(def- fi-wr64 ((p int)) !ffi (ffi-write-i64 p 8 77))
+(def- fi-rd8 ((p int)) -> int !ffi (ffi-read-u8 p 16))
+(def- fi-wr8 ((p int)) !ffi (ffi-write-u8 p 17 66))
+(def- fi-add ((p int)) -> int !ffi (ffi-ptr-add p 24))
+
+;; The probes as (tag function args): defs and lambdas, a fixnum pointer and the same pointer at a nonzero offset.
+(def- fi-probes ((p int)) (!dyn !ffi)
+  (list
+    (list 'rd64 fi-rd64 (list p))
+    (list 'wr64 fi-wr64 (list p))
+    (list 'rd8 fi-rd8 (list p))
+    (list 'wr8 fi-wr8 (list p))
+    (list 'rd64-lam (lambda (x) (ffi-read-i64 x 0)) (list p))
+    (list 'wr64-lam (lambda (x) (ffi-write-i64 x 32 99)) (list p))
+    (list 'rd8-lam (lambda (x) (ffi-read-u8 (+ x 16) 0)) (list p))
+    (list 'wr8-lam (lambda (x) (ffi-write-u8 x 40 5)) (list p))))
+
+;; Run every probe inside the sandbox with `caps`, collecting the tags of those not refused.
+(def- fi-leaks (probes caps acc) (!jit !dyn)
+  (if (null probes)
+    (reverse acc)
+    (let* ((pr (car probes))
+           (c (fi-sb (nth 1 pr) (nth 2 pr) caps)))
+      (fi-leaks (cdr probes) caps (if (eq c 'cap) acc (cons (list (nth 0 pr) c) acc))))))
+
+;; A fresh 4 KiB buffer: i64 4242 at 0, byte 33 at 16, zero elsewhere.
+(def- fi-fill () !ffi
+  (let ((p (ffi-alloc-buf 4096)))
+    (ffi-write-i64 p 0 4242)
+    (ffi-write-u8 p 16 33)
+    p))
+
+;; Whether the buffer is exactly as fi-fill left it (no sandboxed probe wrote it).
+(def- fi-intact ((p int)) -> bool !ffi
+  (and (= (ffi-read-i64 p 0) 4242) (= (ffi-read-i64 p 8) 0) (= (ffi-read-u8 p 16) 33) (= (ffi-read-u8 p 17) 0)
+       (= (ffi-read-i64 p 32) 0) (= (ffi-read-u8 p 40) 0)))
+
+;; Outside a sandbox the same fast paths still read and write: direct calls, then through a plain xa-jit-call unit.
+(def- fi-outside ((p int)) (!jit !dyn !ffi)
+  (let* ((a (list (fi-rd64 p) (fi-rd8 p) (fi-wr64 p) (fi-wr8 p) (ffi-read-i64 p 8) (ffi-read-u8 p 17)))
+         (b (xa-jit-call (list "rt_apply_list" 2) "run" (list fi-rd8 (list p)))))
+    (list a b)))
+
+;; Entry point: no probe leaks with caps "none" or "all", the buffer is intact, ffi-ptr-add still runs inside the
+;; sandbox, and the fast paths work outside it.
+(def main () (!jit !dyn !ffi)
+  (let* ((p (fi-fill))
+         (none (fi-leaks (fi-probes p) "none" nil))
+         (all (fi-leaks (fi-probes p) "all" nil))
+         (intact (fi-intact p))
+         (add (fi-sb fi-add (list 4096) "none")))
+    (list none all intact add (fi-outside p))))

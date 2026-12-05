@@ -1,0 +1,175 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-Rev3 R51 (#289 follow-up): inside a Tier-1 sandbox that was not granted `io`, every io builtin a host closure
+;; (or the first-class builtin itself) runs traps with "Capability violation" (write-stdout, read-line, cli-args, sys-argv,
+;; sys-time-ns, sys-fd-write-bytes on stdio), except print and print-err: their shared rt_print_fd had no runtime check,
+;; so a caps "none" sandbox handed `print` or any host closure that prints wrote arbitrary text to the host's stdout and
+;; stderr. rt_print_fd now starts with the Tier-1 io gate. The case re-runs itself (this build and heap flags, under
+;; qemu-aarch64 for an AArch64 build) to capture the probe child's stdout and stderr: with caps "none" and with every
+;; other capability ("fs,net,exec,actors"), the first-class print / print-err, host lambdas calling them, apply/funcall
+;; wrappers and a closure capturing `print` are all refused and write nothing, while caps "io" still prints through the
+;; same closures, as do a plain xa-jit-call unit and a direct call outside any sandbox.
+
+;; Build an x86-64 JIT trampoline package that tail-jumps to a runtime entry point by address.
+(def- mk-x64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr)
+                     (bytes-byte 255) (bytes-byte 224))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Build an AArch64 JIT trampoline package that branches to a runtime entry point by address (x16).
+(def- mk-a64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((w0 (fxand fn-addr 65535))
+         (w1 (fxand (fxshr fn-addr 16) 65535))
+         (w2 (fxand (fxshr fn-addr 32) 65535))
+         (w3 (fxand (fxshr fn-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     (bytes-u32 3596551104)
+                     (bytes-u32 (+ 3531603984 (* w0 32)))
+                     (bytes-u32 (+ 4070572048 (* w1 32)))
+                     (bytes-u32 (+ 4072669200 (* w2 32)))
+                     (bytes-u32 (+ 4074766352 (* w3 32)))
+                     (bytes-u32 3592356352))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Trampoline package for the hooks below: forms `(name arity)` name an exported runtime entry point.
+(def- hc-pkg (forms symalist jitvbase)
+  (let ((hit (assoc (car forms) symalist)))
+    (cond
+      ((null hit) (error (cat "missing sym: " (car forms))))
+      ((not (null (assoc "__xa_arch_a64" symalist))) (mk-a64-tramp-pkg (cdr hit) (cadr forms) jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) (cadr forms) jitvbase)))))
+
+;; JIT compiler hook of xa-jit-sandbox (Tier-1): the trampoline package for `(name arity)`.
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (hc-pkg forms symalist jitvbase))
+
+;; JIT compiler hook of plain xa-jit-call (no sandbox): the same trampoline package.
+(def xa-jit-compile (forms symalist jitvbase)
+  (hc-pkg forms symalist jitvbase))
+
+;; Classify a sandbox result: `cap` for the runtime capability violation, `(ok value)` for a completed call, else the
+;; error text.
+(def- sbp-class (r)
+  (cond
+    ((equal (at r 1) "Capability violation") 'cap)
+    ((eq (at r 0) 'ok) (list 'ok (at r 1)))
+    (t (at r 1))))
+
+;; Apply host closure `f` to `args` inside a Tier-1 sandbox granted `caps`, through a trampoline to rt_apply_list.
+(def- sbp-sb (f args caps) !jit
+  (sbp-class (xa-jit-sandbox (list "rt_apply_list" 2) "run" (list f args) caps 1048576 100000)))
+
+;; Host closures that print, each writing a LEAK marker when the sandbox lets it run: the first-class builtins, host
+;; lambdas calling them directly, through apply and funcall, and a closure capturing `print` as a value.
+(def- sbp-leak-probes () (!io !dyn)
+  (let ((p print))
+    (list
+      (list 'print-clo print (list "LEAK-PRINT-CLO"))
+      (list 'print-err-clo print-err (list "LEAK-PRINT-ERR-CLO"))
+      (list 'print-lam (lambda (x) (print "LEAK-PRINT-LAM" x) 1) (list 2))
+      (list 'print-err-lam (lambda (x) (print-err "LEAK-PRINT-ERR-LAM" x) 1) (list 3))
+      (list 'apply-print (lambda (x) (apply print (list "LEAK-APPLY" x))) (list 4))
+      (list 'funcall-print-err (lambda (x) (funcall print-err "LEAK-FUNCALL" x)) (list 5))
+      (list 'captured-print (lambda (x) (funcall p "LEAK-CAPTURED" x)) (list 6)))))
+
+;; The same closures with OK markers, run where printing is allowed.
+(def- sbp-ok-probes () (!io !dyn)
+  (list
+    (list 'print-clo print (list "OK-SB-PRINT-CLO"))
+    (list 'print-err-lam (lambda (x) (print-err "OK-SB-PRINT-ERR-LAM" x) 1) (list 7))))
+
+;; Run every probe inside the sandbox with `caps`, collecting (tag class).
+(def- sbp-run (probes caps acc) (!jit !dyn)
+  (if (null probes)
+    (reverse acc)
+    (let ((pr (car probes)))
+      (sbp-run (cdr probes) caps (cons (list (nth 0 pr) (sbp-sb (nth 1 pr) (nth 2 pr) caps)) acc)))))
+
+;; Tags of every probe whose class is not `cap` (empty when every sandboxed call was refused).
+(def- sbp-not-cap (rs acc)
+  (cond
+    ((null rs) (reverse acc))
+    ((eq (cadr (car rs)) 'cap) (sbp-not-cap (cdr rs) acc))
+    (t (sbp-not-cap (cdr rs) (cons (car (car rs)) acc)))))
+
+;; Probe child: the refused matrix, the granted controls, a plain xa-jit-call unit and a direct call; ends with one
+;; SBP summary line.
+(def sbp-child () (!io !jit !dyn)
+  (let* ((none (sbp-run (sbp-leak-probes) "none" nil))
+         (rest (sbp-run (sbp-leak-probes) "fs,net,exec,actors" nil))
+         (granted (sbp-run (sbp-ok-probes) "io" nil))
+         (jc (xa-jit-call (list "rt_apply_list" 2) "run" (list print (list "OK-JIT-CALL"))))
+         (_d (print "OK-DIRECT")))
+    (print (list 'sbp (len none) (sbp-not-cap none nil) (len rest) (sbp-not-cap rest nil) granted jc))
+    0))
+
+;; First existing qemu-aarch64 among the system dirs, else nil (left to PATH through /usr/bin/env).
+(def- sbp-qemu (dirs) !fs-ro
+  (cond
+    ((null dirs) nil)
+    ((not (null (sys-stat (cat (car dirs) "/qemu-aarch64")))) (cat (car dirs) "/qemu-aarch64"))
+    (t (sbp-qemu (cdr dirs)))))
+
+;; This run's argv with the value after --call replaced by entry `fn`.
+(def- sbp-call (argv fn)
+  (cond
+    ((null argv) (list "--call" fn))
+    ((and (equal (car argv) "--call") (not (null (cdr argv)))) (cons "--call" (cons fn (cddr argv))))
+    (t (cons (car argv) (sbp-call (cdr argv) fn)))))
+
+;; Command prefix re-running this program: qemu-aarch64 for an AArch64 ELF (e_machine 183), else nothing.
+(def- sbp-prefix ((exe str)) (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (read-file exe))))
+         (a64 (and (eq (at r 0) 'ok) (stringp (at r 1)) (>= (len (at r 1)) 20) (= (byte (at r 1) 18) 183)))
+         (q (if a64 (sbp-qemu (list "/usr/bin" "/bin" "/usr/local/bin")) nil)))
+    (cond
+      ((not a64) nil)
+      ((null q) (list "/usr/bin/env" "qemu-aarch64"))
+      (t (list q)))))
+
+;; The line of `s` that starts with `pfx`, without its newline, or "" when there is none.
+(def- sbp-line ((s str) (pfx str))
+  (let ((at (string-find s (cat "\n" pfx) 0)))
+    (cond
+      ((and (>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx))
+       (let ((nl (string-find s "\n" 0))) (if (< nl 0) s (sub s 0 nl))))
+      ((< at 0) "")
+      (t (let* ((b (+ at 1))
+                (nl (string-find s "\n" b)))
+           (if (< nl 0) (sub s b (len s)) (sub s b nl)))))))
+
+;; Entry point: run the probe child and report its exit code, whether any LEAK marker reached its stdout or stderr,
+;; whether every OK marker arrived where it belongs, and its summary line.
+(def main () (!io !fs-ro !exec !try)
+  (let* ((pfx (sbp-prefix (car (sys-argv))))
+         (r (sys-exec (append (list "/usr/bin/timeout" "-k" "5" "120") (append pfx (sbp-call (sys-argv) "sbp-child"))) ""))
+         (out (cadr r))
+         (err (nth 2 r)))
+    (list (car r) (< (string-find out "LEAK" 0) 0) (< (string-find err "LEAK" 0) 0)
+          (>= (string-find out "OK-SB-PRINT-CLO" 0) 0) (>= (string-find err "OK-SB-PRINT-ERR-LAM 7" 0) 0)
+          (>= (string-find out "OK-JIT-CALL" 0) 0) (>= (string-find out "OK-DIRECT" 0) 0)
+          (sbp-line out "(sbp "))))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1309 fns, 0 structs | 147 effectful]
+// [Alien pure view (ts) | 1312 fns, 0 structs | 147 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9283,6 +9283,61 @@ export function xaeXatSanitize(s: string): string {
   return xaeXatSanitizeLoop(low, 0n, al_len(low), "");
 }
 
+/** Value of one lowercase hex digit of a `z<hh>` escape, or -1 for any other byte. */
+export function xaeXatHexVal(c: bigint): bigint {
+  if (((c >= 48n) && (c <= 57n))) {
+    return al_wrap((c - 48n));
+  } else if (((c >= 97n) && (c <= 102n))) {
+    return al_wrap((c - 87n));
+  } else {
+    return -1n;
+  }
+}
+
+/**
+ * Decodes one z-encoded component left to right, the inverse of `xae-xat-sanitize-loop` (the compiler's
+ * `xa-tr-zdec-loop`); nil when the component is not a well-formed encoding.
+ */
+export function xaeXatUnsanitizeLoop(s: string, i: bigint, n: bigint, acc: string): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else if ((!(al_at(s, i) === 122n))) {
+    return xaeXatUnsanitizeLoop(s, al_wrap((i + 1n)), n, (acc + al_sub(s, i, al_wrap((i + 1n)))));
+  } else if (((al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 122n))) {
+    return xaeXatUnsanitizeLoop(s, al_wrap((i + 2n)), n, (acc + "z"));
+  } else if ((al_wrap((i + 2n)) >= n)) {
+    return null;
+  } else {
+    const hi = xaeXatHexVal(al_at(s, al_wrap((i + 1n))));
+    const lo = xaeXatHexVal(al_at(s, al_wrap((i + 2n))));
+    if (((hi < 0n) || (lo < 0n))) {
+      return null;
+    } else {
+      return xaeXatUnsanitizeLoop(s, al_wrap((i + 3n)), n, (acc + bytesByte(al_wrap((al_wrap((hi * 16n)) + lo)))));
+    }
+  }
+}
+
+/**
+ * Trait an impl helper `__xat_impl_<trait>_<type>_<method>` implements a method of (`mz2ford` -> `m/ord`), or nil for
+ * any other name; module privacy checks a helper reference as this trait (the compiler's `xa-tr-helper-trait`).
+ */
+export function xaeXatHelperTrait(nm: string): unknown {
+  if (((al_len(nm) > 11n) &&
+    (al_at(nm, 0n) === 95n) &&
+    (al_at(nm, 4n) === 116n) &&
+    al_equal(al_sub(nm, 0n, 11n), "__xat_impl_"))) {
+    const e = stringFind(nm, "_", 11n);
+    if ((e < 12n)) {
+      return null;
+    } else {
+      return xaeXatUnsanitizeLoop(al_sub(nm, 11n, e), 0n, al_wrap((e - 11n)), "");
+    }
+  } else {
+    return null;
+  }
+}
+
 /**
  * Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` an impl method is also bound to. The method
  * component is the trait's base name: a trait declared inside `(module m ...)` names its methods `m/cmp` and an
@@ -17616,7 +17671,10 @@ export function xaeModPrivOfFn(fnm: string): unknown {
   }
 }
 
-/** Iteratively scans an AST tree and raises a Module error if any private symbol is referenced outside its owning module. */
+/**
+ * Iteratively scans an AST tree and raises a Module error if any private symbol is referenced outside its owning module.
+ * A reference to an impl helper is checked as the trait it implements (`xae-xat-helper-trait`), as the compiler does.
+ */
 export function xaeModChkPrivStk(stk: readonly unknown[], privmap: XaeStrMap, ownmod: unknown): boolean {
   if (((al_len(privmap) === 0n) || (stk === null))) {
     return true;
@@ -17624,7 +17682,9 @@ export function xaeModChkPrivStk(stk: readonly unknown[], privmap: XaeStrMap, ow
     const x = head(stk);
     const rem = tail(stk);
     if (symbolp(x)) {
-      const low = stringDowncase(al_str(x));
+      const low0 = stringDowncase(al_str(x));
+      const tr = ((privmap.get(low0) === null) ? xaeXatHelperTrait(low0) : null);
+      const low = (((!(tr === null)) && (stringFind(tr, "/", 0n) >= 0n)) ? tr : low0);
       const pmod = privmap.get(low);
       if (((!(pmod === null)) && ((ownmod === null) || (!(al_equal(pmod, ownmod)))))) {
         const sl = xaeModLastSlash(low, 0n, -1n);
