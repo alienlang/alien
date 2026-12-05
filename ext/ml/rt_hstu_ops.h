@@ -1548,7 +1548,9 @@ static inline int64_t hstu_dense_slice_index(int64_t b, int64_t h, int64_t Bb, i
     return ((Bb == 1) ? 0 : b) * Hb + ((Hb == 1) ? 0 : h);
 }
 
-/* Executes one forward query tile [q0, q0 + br) for sequence b, head h with a dense bias slice. */
+/* Executes one forward query tile [q0, q0 + br) for sequence b, head h with a dense bias slice. Causally
+ * masked keys never enter the W * V product (hstu_wv_accum_causal_rows), so a non-finite future V row
+ * cannot turn 0 * Inf into NaN in a row that cannot see it (same rule as hstu_fwd_qtile). */
 static void hstu_fwd_qtile_dense(const float *Q, const float *K, const float *V,
                                  const float *bias_bh, float *O,
                                  int64_t start_b, int64_t L_b, int64_t H, int64_t D,
@@ -1607,7 +1609,8 @@ static void hstu_fwd_qtile_dense(const float *Q, const float *K, const float *V,
                 _mm512_store_ps(sw_row + 16, _mm512_setzero_ps());
             }
         }
-        hstu_wv_tile_accum_avx512(SW_tile, V_k0, O_q0, row_st, br, bc, D, k0 == 0);
+        hstu_wv_accum_causal_rows(SW_tile, V_k0, O_q0, row_st, br, bc,
+                                  causal ? (q0 - k0 + 1) : (int64_t)bc, D, k0 == 0);
 #else
         hstu_qk_tile_scalar(Q_q0, K_k0, row_st, br, bc, D, SW_tile);
         for (int r = 0; r < br; ++r) {
@@ -1625,14 +1628,16 @@ static void hstu_fwd_qtile_dense(const float *Q, const float *K, const float *V,
             }
             for (int j = (j_valid > 0 ? j_valid : 0); j < bc; ++j) sw_row[j] = 0.0f;
         }
-        hstu_wv_tile_accum_scalar(SW_tile, V_k0, O_q0, row_st, br, bc, D, k0 == 0);
+        hstu_wv_accum_causal_rows(SW_tile, V_k0, O_q0, row_st, br, bc,
+                                  causal ? (q0 - k0 + 1) : (int64_t)bc, D, k0 == 0);
 #endif
     }
 }
 
 /* Executes the full backward for one (b, h) pair with a dense bias slice. Writes (never accumulates)
  * ds_raw = dW * norm_scale * SiLU'(s) into dbias_bh[hstu_dense_row_off(row_mode, i) + j] for every
- * unmasked (i, j). */
+ * unmasked (i, j). dQ/dK/dV accumulate only causally visible (i, j) pairs (hstu_wv_accum_causal_rows /
+ * hstu_wv_accum_causal_keys), matching hstu_bwd_bh, so masked zeros never multiply non-finite rows. */
 static void hstu_bwd_bh_dense(const float *dO, const float *Q, const float *K, const float *V,
                               const float *bias_bh,
                               float *dQ, float *dK, float *dV, float *dbias_bh, int row_mode,
@@ -1718,11 +1723,14 @@ static void hstu_bwd_bh_dense(const float *dO, const float *Q, const float *K, c
                     _mm512_mask_storeu_ps(dbrow + 16 * c, jm, ds_raw);
                 }
             }
-            hstu_wv_tile_accum_avx512(dS_tile, K_k0, dQ_q0, row_st, br, bc, D, false);
+            hstu_wv_accum_causal_rows(dS_tile, K_k0, dQ_q0, row_st, br, bc,
+                                      causal ? (q0 - k0 + 1) : (int64_t)bc, D, false);
             hstu_transpose_tile32(dS_tile, dS_T, br, bc);
             hstu_transpose_tile32(W_tile, W_T, br, bc);
-            hstu_wv_tile_accum_avx512(dS_T, Q_q0, dK_k0, row_st, bc, br, D, false);
-            hstu_wv_tile_accum_avx512(W_T, dO_q0, dV_k0, row_st, bc, br, D, false);
+            hstu_wv_accum_causal_keys(dS_T, Q_q0, dK_k0, row_st, bc, br,
+                                      causal ? (k0 - q0) : -(int64_t)bc, D);
+            hstu_wv_accum_causal_keys(W_T, dO_q0, dV_k0, row_st, bc, br,
+                                      causal ? (k0 - q0) : -(int64_t)bc, D);
 #else
             hstu_qk_tile_scalar(Q_q0, K_k0, row_st, br, bc, D, S_tile);
             hstu_qk_tile_scalar(dO_q0, V_k0, row_st, br, bc, D, dW_tile);
@@ -1753,11 +1761,14 @@ static void hstu_bwd_bh_dense(const float *dO, const float *Q, const float *K, c
                     ds_row[j] = 0.0f;
                 }
             }
-            hstu_wv_tile_accum_scalar(dS_tile, K_k0, dQ_q0, row_st, br, bc, D, false);
+            hstu_wv_accum_causal_rows(dS_tile, K_k0, dQ_q0, row_st, br, bc,
+                                      causal ? (q0 - k0 + 1) : (int64_t)bc, D, false);
             hstu_transpose_tile32(dS_tile, dS_T, br, bc);
             hstu_transpose_tile32(W_tile, W_T, br, bc);
-            hstu_wv_tile_accum_scalar(dS_T, Q_q0, dK_k0, row_st, bc, br, D, false);
-            hstu_wv_tile_accum_scalar(W_T, dO_q0, dV_k0, row_st, bc, br, D, false);
+            hstu_wv_accum_causal_keys(dS_T, Q_q0, dK_k0, row_st, bc, br,
+                                      causal ? (k0 - q0) : -(int64_t)bc, D);
+            hstu_wv_accum_causal_keys(W_T, dO_q0, dV_k0, row_st, bc, br,
+                                      causal ? (k0 - q0) : -(int64_t)bc, D);
 #endif
         }
     }
