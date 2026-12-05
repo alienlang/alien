@@ -6326,17 +6326,13 @@ xa_air_rt_w2s_pool_routines() ->
             "rt_w2s_freeze_chain_gc",
             nil,
             '->',
-            nil,
+            [i64],
             [
-                'let',
-                [[sb, i64, ['tc-load', sandbox]]],
-                ['if', ['==', sb, 3], ['tc-store', sandbox, 0]],
-                [
-                    'if',
-                    ['!=', [call, "rt_w2s_freeze_chain_roots"], 0],
-                    [progn, ['tc-store', 'is-major', 1], ['call-void', "rt_gc_entry"]]
-                ],
-                ['if', ['==', sb, 3], ['tc-store', sandbox, 3]]
+                'let*',
+                [[sb, i64, [call, "rt_w2s_freeze_enter"]], [gc, i64, [call, "rt_w2s_freeze_chain_roots"]]],
+                ['if', ['!=', gc, 0], [progn, ['tc-store', 'is-major', 1], ['call-void', "rt_gc_entry"]]],
+                ['call-void', "rt_w2s_freeze_leave", sb, gc],
+                [ret, gc]
             ]
         ],
         [
@@ -6351,9 +6347,17 @@ xa_air_rt_w2s_pool_routines() ->
                 [[node, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 400]], 0]]],
                 ['if', ['==', node, 0], [ret]],
                 ['if', ['!=', [load, i64, ['i64->ptr', ['+', node, 33554352]], 0], 2], [ret]],
-                ['if', ['==', [call, "rt_w2s_freeze_chain_roots"], 0], [ret]],
-                ['if', ['!=', late, 0], [progn, ['tc-store', 'is-major', 1], ['call-void', "rt_gc_entry"], [ret]]],
-                ['call-void', "rt_w1s_fwd_all_roots"]
+                [
+                    'let*',
+                    [[sb, i64, [call, "rt_w2s_freeze_enter"]], [moved, i64, [call, "rt_w2s_freeze_chain_roots"]]],
+                    [
+                        'if',
+                        ['and', ['!=', moved, 0], ['!=', late, 0]],
+                        [progn, ['tc-store', 'is-major', 1], ['call-void', "rt_gc_entry"]]
+                    ],
+                    ['if', ['and', ['!=', moved, 0], ['==', late, 0]], ['call-void', "rt_w1s_fwd_all_roots"]],
+                    [tailcall, "rt_w2s_freeze_leave", sb, ['if', ['==', late, 0], 0, moved]]
+                ]
             ]
         ],
         [
@@ -6364,6 +6368,74 @@ xa_air_rt_w2s_pool_routines() ->
             nil,
             [attrs, noguard],
             [tailcall, "rt_w2s_cli_freeze", 0]
+        ],
+        [
+            routine,
+            "rt_w2s_freeze_enter",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[sb, i64, ['tc-load', sandbox]]],
+                ['if', ['==', sb, 0], [ret, 0]],
+                [
+                    'let',
+                    [[slim, i64, ['tc-load', 'stack-limit']]],
+                    [
+                        'if',
+                        ['and', ['!=', slim, 0], ['u<=', ['-', ['fp-get'], 16384], slim]],
+                        ['call-void', "rt_sb_stack_err"]
+                    ]
+                ],
+                [
+                    'if',
+                    ['==', sb, 2],
+                    [
+                        'let*',
+                        [
+                            [tc_p, ptr, ['i64->ptr', ['tc-load', base]]],
+                            [cur_hp, i64, ['hp-get']],
+                            [sbhp, i64, [load, i64, tc_p, 408]],
+                            [used, i64, ['if', ['u>', cur_hp, sbhp], ['-', cur_hp, sbhp], 0]],
+                            [mlft, i64, [load, i64, tc_p, 336]]
+                        ],
+                        [store, i64, tc_p, 336, ['if', ['u>', used, mlft], 0, ['-', mlft, used]]],
+                        [store, i64, tc_p, 408, cur_hp],
+                        [store, i64, tc_p, 416, cur_hp]
+                    ]
+                ],
+                ['tc-store', sandbox, 0],
+                [ret, sb]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2s_freeze_leave",
+            [[sb, i64], [gc, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            ['if', ['==', sb, 0], [ret]],
+            [
+                'if',
+                ['and', ['==', sb, 2], ['!=', gc, 0]],
+                [
+                    'let*',
+                    [
+                        [tc_p, ptr, ['i64->ptr', ['tc-load', base]]],
+                        [cur_hp, i64, ['hp-get']],
+                        [cur_hl, i64, ['hl-get']],
+                        [mlft, i64, [load, i64, tc_p, 336]]
+                    ],
+                    [store, i64, tc_p, 368, cur_hl],
+                    [store, i64, tc_p, 408, cur_hp],
+                    [store, i64, tc_p, 416, cur_hp],
+                    ['if', ['u<', mlft, ['-', cur_hl, cur_hp]], ['hl-set', ['+', cur_hp, mlft]]]
+                ]
+            ],
+            ['tc-store', sandbox, sb]
         ]
     ].
 

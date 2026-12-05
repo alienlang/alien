@@ -11274,17 +11274,20 @@ pub fn xa_air_rt_w2s_pool_routines() -> Val {
             "rt_w2s_freeze_chain_gc",
             None,
             sym("->"),
-            None,
+            vec![sym("i64")],
             vec![
-                sym("let"),
-                vec![vec![sym("sb"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]]],
-                vec![sym("if"), vec![sym("=="), sym("sb"), 3], vec![sym("tc-store"), sym("sandbox"), 0]],
+                sym("let*"),
+                vec![
+                    vec![sym("sb"), sym("i64"), vec![sym("call"), "rt_w2s_freeze_enter"]],
+                    vec![sym("gc"), sym("i64"), vec![sym("call"), "rt_w2s_freeze_chain_roots"]]
+                ],
                 vec![
                     sym("if"),
-                    vec![sym("!="), vec![sym("call"), "rt_w2s_freeze_chain_roots"], 0],
+                    vec![sym("!="), sym("gc"), 0],
                     vec![sym("progn"), vec![sym("tc-store"), sym("is-major"), 1], vec![sym("call-void"), "rt_gc_entry"]]
                 ],
-                vec![sym("if"), vec![sym("=="), sym("sb"), 3], vec![sym("tc-store"), sym("sandbox"), 3]]
+                vec![sym("call-void"), "rt_w2s_freeze_leave", sym("sb"), sym("gc")],
+                vec![sym("ret"), sym("gc")]
             ]
         ],
         vec![
@@ -11332,21 +11335,28 @@ pub fn xa_air_rt_w2s_pool_routines() -> Val {
                     vec![sym("ret")]
                 ],
                 vec![
-                    sym("if"),
-                    vec![sym("=="), vec![sym("call"), "rt_w2s_freeze_chain_roots"], 0],
-                    vec![sym("ret")]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym("!="), sym("late"), 0],
+                    sym("let*"),
                     vec![
-                        sym("progn"),
-                        vec![sym("tc-store"), sym("is-major"), 1],
-                        vec![sym("call-void"), "rt_gc_entry"],
-                        vec![sym("ret")]
+                        vec![sym("sb"), sym("i64"), vec![sym("call"), "rt_w2s_freeze_enter"]],
+                        vec![sym("moved"), sym("i64"), vec![sym("call"), "rt_w2s_freeze_chain_roots"]]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("and"), vec![sym("!="), sym("moved"), 0], vec![sym("!="), sym("late"), 0]],
+                        vec![sym("progn"), vec![sym("tc-store"), sym("is-major"), 1], vec![sym("call-void"), "rt_gc_entry"]]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("and"), vec![sym("!="), sym("moved"), 0], vec![sym("=="), sym("late"), 0]],
+                        vec![sym("call-void"), "rt_w1s_fwd_all_roots"]
+                    ],
+                    vec![
+                        sym("tailcall"),
+                        "rt_w2s_freeze_leave",
+                        sym("sb"),
+                        vec![sym("if"), vec![sym("=="), sym("late"), 0], 0, sym("moved")]
                     ]
-                ],
-                vec![sym("call-void"), "rt_w1s_fwd_all_roots"]
+                ]
             ]
         ],
         vec![
@@ -11357,6 +11367,102 @@ pub fn xa_air_rt_w2s_pool_routines() -> Val {
             None,
             vec![sym("attrs"), sym("noguard")],
             vec![sym("tailcall"), "rt_w2s_cli_freeze", 0]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w2s_freeze_enter",
+            None,
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![vec![sym("sb"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]]],
+                vec![sym("if"), vec![sym("=="), sym("sb"), 0], vec![sym("ret"), 0]],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("slim"), sym("i64"), vec![sym("tc-load"), sym("stack-limit")]]],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("and"),
+                            vec![sym("!="), sym("slim"), 0],
+                            vec![sym("u<="), vec![sym("-"), vec![sym("fp-get")], 16384], sym("slim")]
+                        ],
+                        vec![sym("call-void"), "rt_sb_stack_err"]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("sb"), 2],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![sym("tc_p"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("tc-load"), sym("base")]]],
+                            vec![sym("cur_hp"), sym("i64"), vec![sym("hp-get")]],
+                            vec![sym("sbhp"), sym("i64"), vec![sym("load"), sym("i64"), sym("tc_p"), 408]],
+                            vec![
+                                sym("used"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("u>"), sym("cur_hp"), sym("sbhp")],
+                                    vec![sym("-"), sym("cur_hp"), sym("sbhp")],
+                                    0
+                                ]
+                            ],
+                            vec![sym("mlft"), sym("i64"), vec![sym("load"), sym("i64"), sym("tc_p"), 336]]
+                        ],
+                        vec![
+                            sym("store"),
+                            sym("i64"),
+                            sym("tc_p"),
+                            336,
+                            vec![
+                                sym("if"),
+                                vec![sym("u>"), sym("used"), sym("mlft")],
+                                0,
+                                vec![sym("-"), sym("mlft"), sym("used")]
+                            ]
+                        ],
+                        vec![sym("store"), sym("i64"), sym("tc_p"), 408, sym("cur_hp")],
+                        vec![sym("store"), sym("i64"), sym("tc_p"), 416, sym("cur_hp")]
+                    ]
+                ],
+                vec![sym("tc-store"), sym("sandbox"), 0],
+                vec![sym("ret"), sym("sb")]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w2s_freeze_leave",
+            vec![vec![sym("sb"), sym("i64")], vec![sym("gc"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("if"), vec![sym("=="), sym("sb"), 0], vec![sym("ret")]],
+            vec![
+                sym("if"),
+                vec![sym("and"), vec![sym("=="), sym("sb"), 2], vec![sym("!="), sym("gc"), 0]],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("tc_p"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("tc-load"), sym("base")]]],
+                        vec![sym("cur_hp"), sym("i64"), vec![sym("hp-get")]],
+                        vec![sym("cur_hl"), sym("i64"), vec![sym("hl-get")]],
+                        vec![sym("mlft"), sym("i64"), vec![sym("load"), sym("i64"), sym("tc_p"), 336]]
+                    ],
+                    vec![sym("store"), sym("i64"), sym("tc_p"), 368, sym("cur_hl")],
+                    vec![sym("store"), sym("i64"), sym("tc_p"), 408, sym("cur_hp")],
+                    vec![sym("store"), sym("i64"), sym("tc_p"), 416, sym("cur_hp")],
+                    vec![
+                        sym("if"),
+                        vec![sym("u<"), sym("mlft"), vec![sym("-"), sym("cur_hl"), sym("cur_hp")]],
+                        vec![sym("hl-set"), vec![sym("+"), sym("cur_hp"), sym("mlft")]]
+                    ]
+                ]
+            ],
+            vec![sym("tc-store"), sym("sandbox"), sym("sb")]
         ]
     ]
 }

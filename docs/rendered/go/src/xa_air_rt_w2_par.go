@@ -1764,7 +1764,10 @@ func xaAirRtW2pLockCodecRoutines() any {
 			},
 			[]any{
 				alSym("let"),
-				[]any{[]any{alSym("slk"), alSym("i64"), []any{alSym("sym-addr"), "rt_sym_lock"}}},
+				[]any{
+					[]any{alSym("slk"), alSym("i64"), []any{alSym("sym-addr"), "rt_sym_lock"}},
+					[]any{alSym("sb_mc"), alSym("i64"), []any{alSym("call"), "rt_w2s_freeze_enter"}},
+				},
 				[]any{alSym("call-void"), "rt_spin_lock", alSym("slk")},
 				[]any{alSym("call-void"), "rt_w2p_tc_lock_set", 2},
 				[]any{
@@ -1783,7 +1786,7 @@ func xaAirRtW2pLockCodecRoutines() any {
 						alSym("progn"),
 						[]any{alSym("call-void"), "rt_w2p_tc_lock_clr", 2},
 						[]any{alSym("call-void"), "rt_spin_unlock", alSym("slk")},
-						[]any{alSym("ret")},
+						[]any{alSym("tailcall"), "rt_w2s_freeze_leave", alSym("sb_mc"), 0},
 					},
 				},
 				[]any{
@@ -1842,7 +1845,12 @@ func xaAirRtW2pLockCodecRoutines() any {
 						},
 						[]any{alSym("call-void"), "rt_w2p_tc_lock_clr", 2},
 						[]any{alSym("call-void"), "rt_spin_unlock", alSym("slk")},
-						[]any{alSym("tailcall"), "rt_w2s_freeze_chain_gc"},
+						[]any{
+							alSym("tailcall"),
+							"rt_w2s_freeze_leave",
+							alSym("sb_mc"),
+							[]any{alSym("call"), "rt_w2s_freeze_chain_gc"},
+						},
 					},
 				},
 				[]any{
@@ -1862,14 +1870,8 @@ func xaAirRtW2pLockCodecRoutines() any {
 						[]any{alSym("ne"), alSym("i64"), []any{alSym("tc-load"), alSym("nursery-end")}},
 						[]any{alSym("os"), alSym("i64"), []any{alSym("tc-load"), alSym("old-start")}},
 						[]any{alSym("oe"), alSym("i64"), []any{alSym("tc-load"), alSym("old-end")}},
-						[]any{alSym("sb_mc"), alSym("i64"), []any{alSym("tc-load"), alSym("sandbox")}},
 						[]any{alSym("need_gc"), alSym("i64"), 0},
 						[]any{alSym("bkt"), alSym("i64"), 0},
-					},
-					[]any{
-						alSym("if"),
-						[]any{alSym("=="), alSym("sb_mc"), 3},
-						[]any{alSym("tc-store"), alSym("sandbox"), 0},
 					},
 					[]any{
 						alSym("while"),
@@ -2175,22 +2177,24 @@ func xaAirRtW2pLockCodecRoutines() any {
 					[]any{alSym("call-void"), "rt_w2p_tc_lock_clr", 2},
 					[]any{alSym("call-void"), "rt_spin_unlock", alSym("slk")},
 					[]any{
-						alSym("if"),
+						alSym("let"),
 						[]any{
-							alSym("!="),
-							[]any{alSym("or"), []any{alSym("call"), "rt_w2s_freeze_chain_roots"}, alSym("need_gc")},
-							0,
+							[]any{
+								alSym("gc_mc"),
+								alSym("i64"),
+								[]any{alSym("or"), []any{alSym("call"), "rt_w2s_freeze_chain_roots"}, alSym("need_gc")},
+							},
 						},
 						[]any{
-							alSym("progn"),
-							[]any{alSym("tc-store"), alSym("is-major"), 1},
-							[]any{alSym("call-void"), "rt_gc_entry"},
+							alSym("if"),
+							[]any{alSym("!="), alSym("gc_mc"), 0},
+							[]any{
+								alSym("progn"),
+								[]any{alSym("tc-store"), alSym("is-major"), 1},
+								[]any{alSym("call-void"), "rt_gc_entry"},
+							},
 						},
-					},
-					[]any{
-						alSym("if"),
-						[]any{alSym("=="), alSym("sb_mc"), 3},
-						[]any{alSym("tc-store"), alSym("sandbox"), 3},
+						[]any{alSym("tailcall"), "rt_w2s_freeze_leave", alSym("sb_mc"), alSym("gc_mc")},
 					},
 				},
 			},
