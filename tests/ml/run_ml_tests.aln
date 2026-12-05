@@ -754,7 +754,7 @@
         nil
         "RLVR_LOOP_DEMO_PASSED"))))
 
-;; Return the canonical list of all 7 formal ML modules verified by the turnkey verify target.
+;; Return the canonical list of all 10 formal ML modules verified by the turnkey verify target.
 (def verify-formal-modules () -> (list str)
   (list "lib/exp/ml/shape.aln"
         "lib/exp/ml/verify_num.aln"
@@ -762,7 +762,10 @@
         "lib/exp/ml/verify_gpu.aln"
         "lib/exp/ml/verify_fusion_laws.aln"
         "lib/exp/ml/verify_paged_kv.aln"
-        "lib/exp/ml/verify_infer.aln"))
+        "lib/exp/ml/verify_infer.aln"
+        "lib/exp/ml/verify_mem_plan.aln"
+        "lib/exp/ml/verify_checkpoint.aln"
+        "lib/exp/ml/verify_tbe_hstu.aln"))
 
 ;; Build env-pairs ensuring $HOME/.local/bin (Lean 4 / elan) is on PATH when present.
 (def verify-env-pairs () (!fs-ro !exec)
@@ -993,7 +996,14 @@
          (s-rl (run-verify-suite repo-dir alien env-pairs
                  "m9_rlvr_e2e_test" "tests/ml/m9_rlvr_e2e_test.aln"
                  "M9_RLVR_E2E_ALL_PASSED" (cdr s-se)))
-         (tally (cdr s-rl))
+         (_h4 (print "=== Stage 4: M10 GPU Formal Parity & Built-in PTX/Hygiene Suites (-O1) ==="))
+         (s-fg (run-verify-suite repo-dir alien env-pairs
+                 "m10_formal_gpu_proofs_test" "tests/ml/m10_formal_gpu_proofs_test.aln"
+                 "M10_FORMAL_GPU_PROOFS_ALL_PASSED" (cdr s-rl)))
+         (s-ph (run-verify-suite repo-dir alien env-pairs
+                 "m10_ptx_hygiene_test" "tests/ml/m10_ptx_hygiene_test.aln"
+                 "M10_PTX_HYGIENE_ALL_PASSED" (cdr s-fg)))
+         (tally (cdr s-ph))
          (tot-ms (fx/ (fx- (sys-time-ns) start) 1000000))
          (tot-contracts (sum-map-int mod-recs "contracts" 0))
          (tot-specs (sum-map-int mod-recs "specs" 0))
@@ -1015,6 +1025,8 @@
          (ss-rec (car s-ss))
          (se-rec (car s-se))
          (rl-rec (car s-rl))
+         (fg-rec (car s-fg))
+         (ph-rec (car s-ph))
          (fp-status (j/jget-str fp-rec "status" "FAIL"))
          (dv-status (j/jget-str dv-rec "status" "FAIL"))
          (dv-present (j/jget-bool dv-rec "present" nil))
@@ -1028,6 +1040,12 @@
          (ss-status (j/jget-str ss-rec "status" "FAIL"))
          (se-status (j/jget-str se-rec "status" "FAIL"))
          (rl-status (j/jget-str rl-rec "status" "FAIL"))
+         (fg-status (j/jget-str fg-rec "status" "FAIL"))
+         (ph-status (j/jget-str ph-rec "status" "FAIL"))
+         (ph-layer-status (if (and (equal ph-status "PASS")
+                                   (fx> (j/jget-int ph-rec "skipped_subchecks" 0) 0))
+                            "SKIP"
+                            ph-status))
          (infer-status (if (and (equal fi-status "PASS")
                                 (equal qp-status "PASS")
                                 (equal ss-status "PASS")
@@ -1111,8 +1129,17 @@
                      "rlvr_closed_loop"
                      (map "status" rl-status
                           "suite" "m9_rlvr_e2e_test"
-                          "scope" "Closed-loop GRPO + fork-rollouts + zero-serialization LoRA publish"))
-                "suites" (vec fp-rec dv-rec rt-rec fi-rec qp-rec ss-rec se-rec rl-rec)
+                          "scope" "Closed-loop GRPO + fork-rollouts + zero-serialization LoRA publish")
+                     "gpu_formal_parity"
+                     (map "status" fg-status
+                          "suite" "m10_formal_gpu_proofs_test"
+                          "scope" "Live parity for verify_mem_plan, verify_checkpoint, and verify_tbe_hstu")
+                     "builtin_ptx_and_hygiene"
+                     (map "status" ph-layer-status
+                          "hygiene_status" ph-status
+                          "suite" "m10_ptx_hygiene_test"
+                          "scope" "Zero !dyn/em-dash across lib/exp/ml, Wave-T9A --strict-types --caps none on 12 pure ML modules, and ptxas sm_80/sm_90 0-spill on all built-in RT_CUDA_*_PTX"))
+                "suites" (vec fp-rec dv-rec rt-rec fi-rec qp-rec ss-rec se-rec rl-rec fg-rec ph-rec)
                 "summary"
                 (map "passed" p-cnt
                      "failed" f-cnt
@@ -1130,7 +1157,7 @@
     (print "+--------------------------------+--------+---------------------------------------------------------+")
     (print "| Layer                          | Status | Details                                                 |")
     (print "+--------------------------------+--------+---------------------------------------------------------+")
-    (print (cat "| Formal Proofs & VCs (7 mods)   | " formal-status "   | "
+    (print (cat "| Formal Proofs & VCs (" (str (len mod-recs)) " mods)  | " formal-status "   | "
                 (str tot-theorems) " thms, " (str tot-sorry) " sorry, "
                 (str tot-vcs) " VCs, " (str tot-kcerts) " certs"))
     (print (cat "| Bank-Conflict & OOB Check      | " fp-status "   | m8_formal_proofs_test (32-bank + OOB + f16/bf16 C11)"))
@@ -1141,6 +1168,8 @@
     (print (cat "| Runtime Hardening & DST        | " rt-status "   | TSan + ASan/UBSan + proto/safetensors fuzz + DST"))
     (print (cat "| Inference Verification         | " infer-status "   | paged KV + quant + sampling + spec + serve E2E"))
     (print (cat "| RLVR Closed Loop               | " rl-status "   | GRPO + fork-rollouts + zero-ser LoRA publish"))
+    (print (cat "| GPU/TBE/HSTU Formal Parity     | " fg-status "   | m10_formal_gpu_proofs_test (mem_plan + ckpt + tbe/hstu)"))
+    (print (cat "| Built-in PTX & Hygiene Gate    | " ph-layer-status "   | m10_ptx_hygiene_test (0 !dyn + sm_80/sm_90 0-spill)"))
     (print "+--------------------------------+--------+---------------------------------------------------------+")
     (if wrote-ok
       (print (cat "Certificate written: " cert-path " (status=" overall ", " (str tot-ms) " ms)"))

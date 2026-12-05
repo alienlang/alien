@@ -12,7 +12,8 @@
   (import exp.ml.ops :as ops)
   (import exp.ml.runtime :as rt)
   (import exp.ml.tensor :as ten)
-  (export CheckpointLayer checkpoint-fn checkpoint-layer checkpoint-sequential
+  (export CheckpointLayer checkpointlayer-forward checkpointlayer-params
+          checkpoint-fn checkpoint-layer checkpoint-accum-dtype checkpoint-sequential
           checkpoint-forward! checkpoint-backward! accum-microbatches!)
 
   (struct CheckpointLayer
@@ -158,12 +159,16 @@
           (forward-layers! sess layers (cdr input) t loss-fn nil)))))
 
   ;; Promotes half-precision leaf arithmetic so repeated additions accumulate in f32.
-  (def- accum-dtype ((x ten/Tensor)) -> sym
+  (def checkpoint-accum-dtype ((x ten/Tensor)) -> sym
     (let ((dt (ten/tensor-dtype x)))
       (cond
         ((or (eq dt 'bf16) (eq dt 'f16)) 'f32)
         ((or (eq dt 'f32) (eq dt 'f64)) dt)
         (t (error "accum-microbatches!: expected floating-point gradients and loss")))))
+
+  ;; Internal alias preserving call sites within cuda_checkpoint.
+  (def- accum-dtype ((x ten/Tensor)) -> sym
+    (checkpoint-accum-dtype x))
 
   ;; Scales using the accumulation dtype with a device-materialized scalar.
   (def- scale ((x ten/Tensor) (weight f64)) -> ten/Tensor
