@@ -123,8 +123,8 @@ typedef struct {
     RtAnnHnsw hnsw;
     void *map_base;
     size_t map_len;
-    uint32_t *visited[RT_POOL_MAX_THREADS];
-    uint32_t visit_tag[RT_POOL_MAX_THREADS];
+    uint8_t *visited[RT_POOL_MAX_THREADS];
+    uint8_t visit_tag[RT_POOL_MAX_THREADS];
     int64_t visited_cap[RT_POOL_MAX_THREADS];
 } RtAnnIndex;
 
@@ -247,7 +247,6 @@ static void rt_ann_t16_raw(const float *q, const float *blk, int64_t d, int nb, 
 
 /* L16-order score (HNSW): lane l sums j = l, l+16, ...; then a fixed pairwise tree. */
 static float rt_ann_l16_score(const float *a, const float *b, int64_t d, int metric) {
-    float lanes[16];
 #if defined(__AVX512F__)
     __m512 acc = _mm512_setzero_ps();
     int64_t j = 0;
@@ -270,8 +269,15 @@ static float rt_ann_l16_score(const float *a, const float *b, int64_t d, int met
             acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_maskz_loadu_ps(m, a + j), _mm512_maskz_loadu_ps(m, b + j)));
         }
     }
-    _mm512_storeu_ps(lanes, acc);
+    /* Register-only fixed pairwise tree: exact same additions as the scalar reduction below. */
+    __m256 s8 = _mm256_add_ps(_mm512_castps512_ps256(acc), _mm512_extractf32x8_ps(acc, 1));
+    __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
+    __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    float raw = _mm_cvtss_f32(s1);
+    return rt_ann_raw_to_score(raw, metric);
 #else
+    float lanes[16];
     for (int l = 0; l < 16; ++l) lanes[l] = 0.0f;
     if (metric == RT_ANN_L2) {
         for (int64_t j = 0; j < d; ++j) {
@@ -281,27 +287,140 @@ static float rt_ann_l16_score(const float *a, const float *b, int64_t d, int met
     } else {
         for (int64_t j = 0; j < d; ++j) lanes[j & 15] = lanes[j & 15] + a[j] * b[j];
     }
-#endif
     /* Masked tail lanes add +0, which leaves every partial sum bit-identical to the scalar path. */
     for (int l = 0; l < 8; ++l) lanes[l] = lanes[l] + lanes[l + 8];
     for (int l = 0; l < 4; ++l) lanes[l] = lanes[l] + lanes[l + 4];
     for (int l = 0; l < 2; ++l) lanes[l] = lanes[l] + lanes[l + 2];
     float raw = lanes[0] + lanes[1];
     return rt_ann_raw_to_score(raw, metric);
+#endif
 }
 
+/* 4-way batched L16-order scores for HNSW: shares q loads and overlaps 4 neighbor streams. */
+static inline void rt_ann_l16_score4(const float *q, const float *b0, const float *b1,
+                                     const float *b2, const float *b3, int64_t d, int metric,
+                                     float out[4]) {
+#if defined(__AVX512F__)
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+    int64_t j = 0;
+    if (metric == RT_ANN_L2) {
+        for (; j + 16 <= d; j += 16) {
+            __m512 qv = _mm512_loadu_ps(q + j);
+            __m512 t0 = _mm512_sub_ps(qv, _mm512_loadu_ps(b0 + j));
+            __m512 t1 = _mm512_sub_ps(qv, _mm512_loadu_ps(b1 + j));
+            __m512 t2 = _mm512_sub_ps(qv, _mm512_loadu_ps(b2 + j));
+            __m512 t3 = _mm512_sub_ps(qv, _mm512_loadu_ps(b3 + j));
+            a0 = _mm512_add_ps(a0, _mm512_mul_ps(t0, t0));
+            a1 = _mm512_add_ps(a1, _mm512_mul_ps(t1, t1));
+            a2 = _mm512_add_ps(a2, _mm512_mul_ps(t2, t2));
+            a3 = _mm512_add_ps(a3, _mm512_mul_ps(t3, t3));
+        }
+        if (j < d) {
+            __mmask16 m = (__mmask16)((1u << (unsigned)(d - j)) - 1u);
+            __m512 qv = _mm512_maskz_loadu_ps(m, q + j);
+            __m512 t0 = _mm512_sub_ps(qv, _mm512_maskz_loadu_ps(m, b0 + j));
+            __m512 t1 = _mm512_sub_ps(qv, _mm512_maskz_loadu_ps(m, b1 + j));
+            __m512 t2 = _mm512_sub_ps(qv, _mm512_maskz_loadu_ps(m, b2 + j));
+            __m512 t3 = _mm512_sub_ps(qv, _mm512_maskz_loadu_ps(m, b3 + j));
+            a0 = _mm512_add_ps(a0, _mm512_mul_ps(t0, t0));
+            a1 = _mm512_add_ps(a1, _mm512_mul_ps(t1, t1));
+            a2 = _mm512_add_ps(a2, _mm512_mul_ps(t2, t2));
+            a3 = _mm512_add_ps(a3, _mm512_mul_ps(t3, t3));
+        }
+    } else {
+        for (; j + 16 <= d; j += 16) {
+            __m512 qv = _mm512_loadu_ps(q + j);
+            a0 = _mm512_add_ps(a0, _mm512_mul_ps(qv, _mm512_loadu_ps(b0 + j)));
+            a1 = _mm512_add_ps(a1, _mm512_mul_ps(qv, _mm512_loadu_ps(b1 + j)));
+            a2 = _mm512_add_ps(a2, _mm512_mul_ps(qv, _mm512_loadu_ps(b2 + j)));
+            a3 = _mm512_add_ps(a3, _mm512_mul_ps(qv, _mm512_loadu_ps(b3 + j)));
+        }
+        if (j < d) {
+            __mmask16 m = (__mmask16)((1u << (unsigned)(d - j)) - 1u);
+            __m512 qv = _mm512_maskz_loadu_ps(m, q + j);
+            a0 = _mm512_add_ps(a0, _mm512_mul_ps(qv, _mm512_maskz_loadu_ps(m, b0 + j)));
+            a1 = _mm512_add_ps(a1, _mm512_mul_ps(qv, _mm512_maskz_loadu_ps(m, b1 + j)));
+            a2 = _mm512_add_ps(a2, _mm512_mul_ps(qv, _mm512_maskz_loadu_ps(m, b2 + j)));
+            a3 = _mm512_add_ps(a3, _mm512_mul_ps(qv, _mm512_maskz_loadu_ps(m, b3 + j)));
+        }
+    }
+    __m256 s8_0 = _mm256_add_ps(_mm512_castps512_ps256(a0), _mm512_extractf32x8_ps(a0, 1));
+    __m256 s8_1 = _mm256_add_ps(_mm512_castps512_ps256(a1), _mm512_extractf32x8_ps(a1, 1));
+    __m256 s8_2 = _mm256_add_ps(_mm512_castps512_ps256(a2), _mm512_extractf32x8_ps(a2, 1));
+    __m256 s8_3 = _mm256_add_ps(_mm512_castps512_ps256(a3), _mm512_extractf32x8_ps(a3, 1));
+    __m128 s4_0 = _mm_add_ps(_mm256_castps256_ps128(s8_0), _mm256_extractf128_ps(s8_0, 1));
+    __m128 s4_1 = _mm_add_ps(_mm256_castps256_ps128(s8_1), _mm256_extractf128_ps(s8_1, 1));
+    __m128 s4_2 = _mm_add_ps(_mm256_castps256_ps128(s8_2), _mm256_extractf128_ps(s8_2, 1));
+    __m128 s4_3 = _mm_add_ps(_mm256_castps256_ps128(s8_3), _mm256_extractf128_ps(s8_3, 1));
+    _MM_TRANSPOSE4_PS(s4_0, s4_1, s4_2, s4_3);
+    __m128 raw4 = _mm_add_ps(_mm_add_ps(s4_0, s4_2), _mm_add_ps(s4_1, s4_3));
+    float raw[4];
+    _mm_storeu_ps(raw, raw4);
+    out[0] = rt_ann_raw_to_score(raw[0], metric);
+    out[1] = rt_ann_raw_to_score(raw[1], metric);
+    out[2] = rt_ann_raw_to_score(raw[2], metric);
+    out[3] = rt_ann_raw_to_score(raw[3], metric);
+#else
+    out[0] = rt_ann_l16_score(q, b0, d, metric);
+    out[1] = rt_ann_l16_score(q, b1, d, metric);
+    out[2] = rt_ann_l16_score(q, b2, d, metric);
+    out[3] = rt_ann_l16_score(q, b3, d, metric);
+#endif
+}
+
+/* 2-way batched L16-order scores for HNSW tail pairs. */
+static inline void rt_ann_l16_score2(const float *q, const float *b0, const float *b1,
+                                     int64_t d, int metric, float out[2]) {
+#if defined(__AVX512F__)
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    int64_t j = 0;
+    if (metric == RT_ANN_L2) {
+        for (; j + 16 <= d; j += 16) {
+            __m512 qv = _mm512_loadu_ps(q + j);
+            __m512 t0 = _mm512_sub_ps(qv, _mm512_loadu_ps(b0 + j));
+            __m512 t1 = _mm512_sub_ps(qv, _mm512_loadu_ps(b1 + j));
+            a0 = _mm512_add_ps(a0, _mm512_mul_ps(t0, t0));
+            a1 = _mm512_add_ps(a1, _mm512_mul_ps(t1, t1));
+        }
+        if (j < d) {
+            __mmask16 m = (__mmask16)((1u << (unsigned)(d - j)) - 1u);
+            __m512 qv = _mm512_maskz_loadu_ps(m, q + j);
+            __m512 t0 = _mm512_sub_ps(qv, _mm512_maskz_loadu_ps(m, b0 + j));
+            __m512 t1 = _mm512_sub_ps(qv, _mm512_maskz_loadu_ps(m, b1 + j));
+            a0 = _mm512_add_ps(a0, _mm512_mul_ps(t0, t0));
+            a1 = _mm512_add_ps(a1, _mm512_mul_ps(t1, t1));
+        }
+    } else {
+        for (; j + 16 <= d; j += 16) {
+            __m512 qv = _mm512_loadu_ps(q + j);
+            a0 = _mm512_add_ps(a0, _mm512_mul_ps(qv, _mm512_loadu_ps(b0 + j)));
+            a1 = _mm512_add_ps(a1, _mm512_mul_ps(qv, _mm512_loadu_ps(b1 + j)));
+        }
+        if (j < d) {
+            __mmask16 m = (__mmask16)((1u << (unsigned)(d - j)) - 1u);
+            __m512 qv = _mm512_maskz_loadu_ps(m, q + j);
+            a0 = _mm512_add_ps(a0, _mm512_mul_ps(qv, _mm512_maskz_loadu_ps(m, b0 + j)));
+            a1 = _mm512_add_ps(a1, _mm512_mul_ps(qv, _mm512_maskz_loadu_ps(m, b1 + j)));
+        }
+    }
+    __m256 s8_0 = _mm256_add_ps(_mm512_castps512_ps256(a0), _mm512_extractf32x8_ps(a0, 1));
+    __m256 s8_1 = _mm256_add_ps(_mm512_castps512_ps256(a1), _mm512_extractf32x8_ps(a1, 1));
+    __m128 s4_0 = _mm_add_ps(_mm256_castps256_ps128(s8_0), _mm256_extractf128_ps(s8_0, 1));
+    __m128 s4_1 = _mm_add_ps(_mm256_castps256_ps128(s8_1), _mm256_extractf128_ps(s8_1, 1));
+    __m128 s2_0 = _mm_add_ps(s4_0, _mm_movehl_ps(s4_0, s4_0));
+    __m128 s2_1 = _mm_add_ps(s4_1, _mm_movehl_ps(s4_1, s4_1));
+    out[0] = rt_ann_raw_to_score(_mm_cvtss_f32(_mm_add_ss(s2_0, _mm_shuffle_ps(s2_0, s2_0, 1))), metric);
+    out[1] = rt_ann_raw_to_score(_mm_cvtss_f32(_mm_add_ss(s2_1, _mm_shuffle_ps(s2_1, s2_1, 1))), metric);
+#else
+    out[0] = rt_ann_l16_score(q, b0, d, metric);
+    out[1] = rt_ann_l16_score(q, b1, d, metric);
+#endif
+}
+
+#if !defined(__AVX512F__)
 /* ADC: 16 codes of one T16 code block (layout [m][16]), acc = init + sum_m lut[m][code] in m order. */
 static void rt_ann_adc16(const uint8_t *cblk, const float *lut, int M, float init, float *out) {
-#if defined(__AVX512F__)
-    __m512 acc = _mm512_set1_ps(init);
-    for (int m = 0; m < M; ++m) {
-        __m128i c8 = _mm_loadu_si128((const __m128i *)(const void *)(cblk + (size_t)m * 16));
-        __m512i idx = _mm512_cvtepu8_epi32(c8);
-        __m512 v = _mm512_i32gather_ps(idx, lut + (size_t)m * RT_ANN_PQ_KSUB, 4);
-        acc = _mm512_add_ps(acc, v);
-    }
-    _mm512_storeu_ps(out, acc);
-#else
     float acc[16];
     for (int l = 0; l < 16; ++l) acc[l] = init;
     for (int m = 0; m < M; ++m) {
@@ -310,8 +429,8 @@ static void rt_ann_adc16(const uint8_t *cblk, const float *lut, int M, float ini
         for (int l = 0; l < 16; ++l) acc[l] = acc[l] + t[row[l]];
     }
     for (int l = 0; l < 16; ++l) out[l] = acc[l];
-#endif
 }
+#endif
 
 /* -------------------------------------------------------------------------
  * Bounded top-k max-heap with deterministic (score, id) order
@@ -330,16 +449,21 @@ static inline bool rt_ann_after(float s1, int64_t i1, float s2, int64_t i2) {
 }
 
 static void rt_ann_heap_sift_down(RtAnnHeap *h, int64_t i) {
+    float rs = h->s[i];
+    int64_t ri = h->id[i];
+    int64_t ra = h->aux[i];
+    int64_t n = h->n;
     for (;;) {
-        int64_t l = 2 * i + 1, r = l + 1, w = i;
-        if (l < h->n && rt_ann_after(h->s[l], h->id[l], h->s[w], h->id[w])) w = l;
-        if (r < h->n && rt_ann_after(h->s[r], h->id[r], h->s[w], h->id[w])) w = r;
-        if (w == i) return;
-        float ts = h->s[i]; h->s[i] = h->s[w]; h->s[w] = ts;
-        int64_t ti = h->id[i]; h->id[i] = h->id[w]; h->id[w] = ti;
-        int64_t ta = h->aux[i]; h->aux[i] = h->aux[w]; h->aux[w] = ta;
+        int64_t l = 2 * i + 1;
+        if (l >= n) break;
+        int64_t w = l;
+        int64_t r = l + 1;
+        if (r < n && rt_ann_after(h->s[r], h->id[r], h->s[l], h->id[l])) w = r;
+        if (!rt_ann_after(h->s[w], h->id[w], rs, ri)) break;
+        h->s[i] = h->s[w]; h->id[i] = h->id[w]; h->aux[i] = h->aux[w];
         i = w;
     }
+    h->s[i] = rs; h->id[i] = ri; h->aux[i] = ra;
 }
 
 static inline void rt_ann_heap_push(RtAnnHeap *h, float s, int64_t id, int64_t aux) {
@@ -950,8 +1074,7 @@ static void rt_ann_minq_pop(RtAnnMinQ *q, float *s, int32_t *p) {
 
 /* Per-thread HNSW scratch: visited tags, candidate queue, result heap. */
 typedef struct {
-    uint32_t *visited;
-    uint32_t *tag;
+    uint8_t *visited;
     RtAnnMinQ cand;
     RtAnnHeap res;
     float *sel_s;
@@ -963,7 +1086,7 @@ static bool rt_ann_visited_prepare(RtAnnIndex *ix, int tid, int64_t n) {
     if (ix->visited_cap[tid] < n) {
         free(ix->visited[tid]);
         int64_t nc = n + 1024;
-        ix->visited[tid] = (uint32_t *)calloc((size_t)nc, sizeof(uint32_t));
+        ix->visited[tid] = (uint8_t *)calloc((size_t)nc, sizeof(uint8_t));
         if (!ix->visited[tid]) { ix->visited_cap[tid] = 0; return false; }
         ix->visited_cap[tid] = nc;
         ix->visit_tag[tid] = 0;
@@ -971,26 +1094,52 @@ static bool rt_ann_visited_prepare(RtAnnIndex *ix, int tid, int64_t n) {
     return true;
 }
 
-static inline uint32_t rt_ann_next_tag(RtAnnIndex *ix, int tid) {
+static inline uint8_t rt_ann_next_tag(RtAnnIndex *ix, int tid) {
     ix->visit_tag[tid]++;
     if (ix->visit_tag[tid] == 0) {
-        memset(ix->visited[tid], 0, (size_t)ix->visited_cap[tid] * sizeof(uint32_t));
+        memset(ix->visited[tid], 0, (size_t)ix->visited_cap[tid] * sizeof(uint8_t));
         ix->visit_tag[tid] = 1;
     }
     return ix->visit_tag[tid];
 }
 
+static inline void rt_ann_prefetch_vec(const float *v, int64_t d) {
+    const char *pv = (const char *)v;
+    int64_t bytes = d * (int64_t)sizeof(float);
+    if (bytes > 512) bytes = 512;
+    for (int64_t off = 0; off < bytes; off += 64) __builtin_prefetch(pv + off, 0, 3);
+}
+
 /* Greedy descent at one upper level from *cur (ties: smaller pos). */
 static void rt_ann_hnsw_greedy(RtAnnIndex *ix, const float *q, int level, int32_t *cur, float *cur_s) {
     RtAnnHnsw *g = &ix->hnsw;
+    int64_t d = ix->d;
+    int metric = ix->metric;
     bool changed = true;
     while (changed) {
         changed = false;
         int32_t *lk = rt_ann_hnsw_links(g, *cur, level);
         int32_t cnt = lk[0];
-        for (int32_t i = 1; i <= cnt; ++i) {
+        int32_t i = 1;
+        for (; i + 3 <= cnt; i += 4) {
+            if (i + 7 <= cnt) {
+                rt_ann_prefetch_vec(g->vec + (int64_t)lk[i + 4] * d, d);
+                rt_ann_prefetch_vec(g->vec + (int64_t)lk[i + 5] * d, d);
+                rt_ann_prefetch_vec(g->vec + (int64_t)lk[i + 6] * d, d);
+                rt_ann_prefetch_vec(g->vec + (int64_t)lk[i + 7] * d, d);
+            }
+            int32_t e0 = lk[i], e1 = lk[i + 1], e2 = lk[i + 2], e3 = lk[i + 3];
+            float s4[4];
+            rt_ann_l16_score4(q, g->vec + (int64_t)e0 * d, g->vec + (int64_t)e1 * d,
+                              g->vec + (int64_t)e2 * d, g->vec + (int64_t)e3 * d, d, metric, s4);
+            int32_t es[4] = {e0, e1, e2, e3};
+            for (int u = 0; u < 4; ++u) {
+                if (rt_ann_minq_before(s4[u], es[u], *cur_s, *cur)) { *cur = es[u]; *cur_s = s4[u]; changed = true; }
+            }
+        }
+        for (; i <= cnt; ++i) {
             int32_t e = lk[i];
-            float s = rt_ann_l16_score(q, g->vec + (int64_t)e * ix->d, ix->d, ix->metric);
+            float s = rt_ann_l16_score(q, g->vec + (int64_t)e * d, d, metric);
             if (rt_ann_minq_before(s, e, *cur_s, *cur)) { *cur = e; *cur_s = s; changed = true; }
         }
     }
@@ -1000,11 +1149,13 @@ static void rt_ann_hnsw_greedy(RtAnnIndex *ix, const float *q, int level, int32_
  * (score, pos) during build (live != NULL) and when ids increase with pos (then pos order is id
  * order); otherwise queries key it by (score, user id), so ties at the ef boundary keep the
  * smaller user id like Flat and IVF. */
-static bool rt_ann_hnsw_search_layer(RtAnnIndex *ix, RtAnnHnswScratch *sc, uint32_t tag, const float *q,
+static bool rt_ann_hnsw_search_layer(RtAnnIndex *ix, RtAnnHnswScratch *sc, uint8_t tag, const float *q,
                                      int32_t ep, float ep_s, int level, int64_t ef,
                                      const uint8_t *filter, int64_t fbits, int64_t nlimit,
                                      const uint8_t *live) {
     RtAnnHnsw *g = &ix->hnsw;
+    int64_t d = ix->d;
+    int metric = ix->metric;
     const bool by_id = live == NULL && g->ids_unsorted;
     sc->cand.n = 0;
     sc->res.n = 0;
@@ -1012,33 +1163,81 @@ static bool rt_ann_hnsw_search_layer(RtAnnIndex *ix, RtAnnHnswScratch *sc, uint3
     sc->visited[ep] = tag;
     if (!rt_ann_minq_push(&sc->cand, ep_s, ep)) return false;
     if (!filter || rt_ann_allowed(filter, fbits, g->ids[ep])) rt_ann_heap_push(&sc->res, ep_s, by_id ? g->ids[ep] : ep, ep);
+    int32_t unv[512];
     while (sc->cand.n > 0) {
         float cs; int32_t cp;
         rt_ann_minq_pop(&sc->cand, &cs, &cp);
         /* Queries stop only on a strictly worse score (hnswlib rule): the id key is unrelated to
          * graph position, and the queue only holds candidates that improved the heap. */
         if (sc->res.n >= ef && (by_id ? cs > sc->res.s[0] : rt_ann_after(cs, cp, sc->res.s[0], sc->res.id[0]))) break;
+        if (sc->cand.n > 0) {
+            __builtin_prefetch(rt_ann_hnsw_links(g, sc->cand.p[0], level), 0, 3);
+        }
         int32_t *lk = rt_ann_hnsw_links(g, cp, level);
         int32_t cnt = lk[0];
-        for (int32_t i = 1; i <= cnt; ++i) {
-            int32_t e = lk[i];
-            if (i < cnt) {
-                /* Prefetch the next neighbor's vector and visited tag (hnswlib-style). */
-                int32_t nx = lk[i + 1];
-                if (nx >= 0 && nx < nlimit) {
-                    const char *pv = (const char *)(g->vec + (int64_t)nx * ix->d);
-                    for (int64_t off = 0; off < ix->d * 4 && off < 512; off += 64) __builtin_prefetch(pv + off, 0, 3);
-                    __builtin_prefetch(&sc->visited[nx], 0, 3);
+        int32_t pos = 1;
+        while (pos <= cnt) {
+            int nunv = 0;
+            /* Collect up to 512 unvisited neighbors, marking visited in exact list order and
+             * issuing prefetches for the first batch so memory fetches overlap. */
+            while (pos <= cnt && nunv < 512) {
+                int32_t e = lk[pos++];
+                if (pos + 2 <= cnt) {
+                    int32_t nx = lk[pos + 2];
+                    if (nx >= 0 && nx < nlimit) __builtin_prefetch(&sc->visited[nx], 0, 3);
+                }
+                if (e < 0 || e >= nlimit || sc->visited[e] == tag || (live && !live[e])) continue;
+                sc->visited[e] = tag;
+                unv[nunv++] = e;
+                if (nunv <= 4) rt_ann_prefetch_vec(g->vec + (int64_t)e * d, d);
+            }
+            int u = 0;
+            for (; u + 4 <= nunv; u += 4) {
+                for (int pf = u + 4; pf < u + 8 && pf < nunv; ++pf) {
+                    rt_ann_prefetch_vec(g->vec + (int64_t)unv[pf] * d, d);
+                }
+                int32_t e0 = unv[u], e1 = unv[u + 1], e2 = unv[u + 2], e3 = unv[u + 3];
+                float s4[4];
+                rt_ann_l16_score4(q, g->vec + (int64_t)e0 * d, g->vec + (int64_t)e1 * d,
+                                  g->vec + (int64_t)e2 * d, g->vec + (int64_t)e3 * d, d, metric, s4);
+                float ws = sc->res.n < ef ? INFINITY : sc->res.s[0];
+                for (int r = 0; r < 4; ++r) {
+                    float s = s4[r];
+                    if (s > ws) continue;
+                    int32_t e = unv[u + r];
+                    if (sc->res.n < ef || s < sc->res.s[0] ||
+                        (s == sc->res.s[0] && (by_id ? g->ids[e] : e) < sc->res.id[0])) {
+                        if (!rt_ann_minq_push(&sc->cand, s, e)) return false;
+                        if (!filter || rt_ann_allowed(filter, fbits, g->ids[e])) {
+                            rt_ann_heap_push(&sc->res, s, by_id ? g->ids[e] : e, e);
+                            if (sc->res.n >= ef) ws = sc->res.s[0];
+                        }
+                    }
                 }
             }
-            if (e < 0 || e >= nlimit || sc->visited[e] == tag || (live && !live[e])) continue;
-            sc->visited[e] = tag;
-            float s = rt_ann_l16_score(q, g->vec + (int64_t)e * ix->d, ix->d, ix->metric);
-            /* The id key is only loaded on a score tie or on admission (no extra miss per distance). */
-            if (sc->res.n < ef || s < sc->res.s[0] ||
-                (s == sc->res.s[0] && (by_id ? g->ids[e] : e) < sc->res.id[0])) {
-                if (!rt_ann_minq_push(&sc->cand, s, e)) return false;
-                if (!filter || rt_ann_allowed(filter, fbits, g->ids[e])) rt_ann_heap_push(&sc->res, s, by_id ? g->ids[e] : e, e);
+            if (u + 2 <= nunv) {
+                int32_t e0 = unv[u], e1 = unv[u + 1];
+                float s2[2];
+                rt_ann_l16_score2(q, g->vec + (int64_t)e0 * d, g->vec + (int64_t)e1 * d, d, metric, s2);
+                for (int r = 0; r < 2; ++r) {
+                    int32_t e = unv[u + r];
+                    float s = s2[r];
+                    if (sc->res.n < ef || s < sc->res.s[0] ||
+                        (s == sc->res.s[0] && (by_id ? g->ids[e] : e) < sc->res.id[0])) {
+                        if (!rt_ann_minq_push(&sc->cand, s, e)) return false;
+                        if (!filter || rt_ann_allowed(filter, fbits, g->ids[e])) rt_ann_heap_push(&sc->res, s, by_id ? g->ids[e] : e, e);
+                    }
+                }
+                u += 2;
+            }
+            for (; u < nunv; ++u) {
+                int32_t e = unv[u];
+                float s = rt_ann_l16_score(q, g->vec + (int64_t)e * d, d, metric);
+                if (sc->res.n < ef || s < sc->res.s[0] ||
+                    (s == sc->res.s[0] && (by_id ? g->ids[e] : e) < sc->res.id[0])) {
+                    if (!rt_ann_minq_push(&sc->cand, s, e)) return false;
+                    if (!filter || rt_ann_allowed(filter, fbits, g->ids[e])) rt_ann_heap_push(&sc->res, s, by_id ? g->ids[e] : e, e);
+                }
             }
         }
     }
@@ -1098,7 +1297,7 @@ static void rt_ann_hnsw_insert_one(RtAnnBuildCtx *c, RtAnnHnswScratch *sc, int t
     for (int l = c->max_level; l > L; --l) rt_ann_hnsw_greedy(ix, q, l, &cur, &cur_s);
     int top = L < c->max_level ? L : c->max_level;
     for (int l = top; l >= 0; --l) {
-        uint32_t tag = rt_ann_next_tag(ix, tid);
+        uint8_t tag = rt_ann_next_tag(ix, tid);
         if (!rt_ann_hnsw_search_layer(ix, sc, tag, q, cur, cur_s, l, g->efc, NULL, 0, c->nlimit, c->live)) {
             atomic_store(&c->oom, 1);
             return;
@@ -1490,12 +1689,296 @@ static void rt_ann_emit(RtAnnSearchCtx *c, int64_t qi, RtAnnHeap *h) {
     }
 }
 
+#if defined(__AVX512F__)
+/* SIMD top-K pruning of one 16-lane ZMM of SEQ raw distances against heap h.
+ * Visits any admitting lanes in ascending lane order for exact tie-break parity. */
+static inline void rt_ann_prune_zmm16(RtAnnHeap *h, __m512 raw_v, const int64_t *ids_blk,
+                                      int lim, int metric, const uint8_t *filter, int64_t fbits) {
+    if (h->k <= 0 || lim <= 0) return;
+    unsigned valid = (lim >= 16) ? 0xFFFFu : ((1u << (unsigned)lim) - 1u);
+    unsigned mask;
+    if (h->n == h->k && isfinite(h->s[0])) {
+        if (metric == RT_ANN_L2) {
+            mask = (unsigned)_mm512_cmp_ps_mask(raw_v, _mm512_set1_ps(h->s[0]), _CMP_LE_OQ) & valid;
+        } else {
+            mask = (unsigned)_mm512_cmp_ps_mask(raw_v, _mm512_set1_ps(-h->s[0]), _CMP_GE_OQ) & valid;
+        }
+        if (mask == 0) return;
+    } else {
+        mask = valid;
+    }
+    _Alignas(64) float tmp[16];
+    _mm512_store_ps(tmp, raw_v);
+    while (mask) {
+        int lane = __builtin_ctz(mask);
+        mask &= mask - 1u;
+        int64_t id = ids_blk[lane];
+        float s = rt_ann_raw_to_score(tmp[lane], metric);
+        if (!rt_ann_heap_admits(h, s, id)) continue;
+        if (!rt_ann_allowed(filter, fbits, id)) continue;
+        rt_ann_heap_push(h, s, id, 0);
+    }
+}
+
+/* SIMD top-K pruning for sequential ids [base_id, base_id + lim) with no filter (coarse quantizer). */
+static inline void rt_ann_prune_zmm16_seq(RtAnnHeap *h, __m512 raw_v, int64_t base_id,
+                                          int lim, int metric) {
+    if (h->k <= 0 || lim <= 0) return;
+    unsigned valid = (lim >= 16) ? 0xFFFFu : ((1u << (unsigned)lim) - 1u);
+    unsigned mask;
+    if (h->n == h->k && isfinite(h->s[0])) {
+        if (metric == RT_ANN_L2) {
+            mask = (unsigned)_mm512_cmp_ps_mask(raw_v, _mm512_set1_ps(h->s[0]), _CMP_LE_OQ) & valid;
+        } else {
+            mask = (unsigned)_mm512_cmp_ps_mask(raw_v, _mm512_set1_ps(-h->s[0]), _CMP_GE_OQ) & valid;
+        }
+        if (mask == 0) return;
+    } else {
+        mask = valid;
+    }
+    _Alignas(64) float tmp[16];
+    _mm512_store_ps(tmp, raw_v);
+    while (mask) {
+        int lane = __builtin_ctz(mask);
+        mask &= mask - 1u;
+        int64_t id = base_id + lane;
+        float s = rt_ann_raw_to_score(tmp[lane], metric);
+        if (!rt_ann_heap_admits(h, s, id)) continue;
+        rt_ann_heap_push(h, s, id, 0);
+    }
+}
+
+/* SIMD top-K pruning for IVF-PQ ADC block carrying (list l, pos) aux payload. */
+static inline void rt_ann_prune_zmm16_pq(RtAnnHeap *h, __m512 raw_v, const int64_t *ids_blk,
+                                         int64_t list_id, int64_t base_pos, int lim, int metric,
+                                         const uint8_t *filter, int64_t fbits) {
+    if (h->k <= 0 || lim <= 0) return;
+    unsigned valid = (lim >= 16) ? 0xFFFFu : ((1u << (unsigned)lim) - 1u);
+    unsigned mask;
+    if (h->n == h->k && isfinite(h->s[0])) {
+        if (metric == RT_ANN_L2) {
+            mask = (unsigned)_mm512_cmp_ps_mask(raw_v, _mm512_set1_ps(h->s[0]), _CMP_LE_OQ) & valid;
+        } else {
+            mask = (unsigned)_mm512_cmp_ps_mask(raw_v, _mm512_set1_ps(-h->s[0]), _CMP_GE_OQ) & valid;
+        }
+        if (mask == 0) return;
+    } else {
+        mask = valid;
+    }
+    _Alignas(64) float tmp[16];
+    _mm512_store_ps(tmp, raw_v);
+    while (mask) {
+        int lane = __builtin_ctz(mask);
+        mask &= mask - 1u;
+        int64_t pos = base_pos + lane;
+        int64_t id = ids_blk[lane];
+        float s = rt_ann_raw_to_score(tmp[lane], metric);
+        if (!rt_ann_heap_admits(h, s, id)) continue;
+        if (!rt_ann_allowed(filter, fbits, id)) continue;
+        rt_ann_heap_push(h, s, id, (int64_t)(((uint64_t)list_id << 32) | (uint64_t)pos));
+    }
+}
+
+/* 8-block T16 SEQ-order raw distance kernel returning 8 live ZMMs (zero intermediate memory). */
+static inline void rt_ann_t16_raw8_zmm(const float *q, const float *blk, int64_t d, int metric,
+                                       __m512 out[8]) {
+    const int64_t bs = d * 16;
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+    __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps();
+    __m512 a6 = _mm512_setzero_ps(), a7 = _mm512_setzero_ps();
+    const float *b0 = blk, *b1 = blk + bs, *b2 = blk + 2 * bs, *b3 = blk + 3 * bs;
+    const float *b4 = blk + 4 * bs, *b5 = blk + 5 * bs, *b6 = blk + 6 * bs, *b7 = blk + 7 * bs;
+    if (metric == RT_ANN_L2) {
+        for (int64_t j = 0; j < d; ++j) {
+            __m512 qj = _mm512_set1_ps(q[j]);
+            __m512 t0 = _mm512_sub_ps(qj, _mm512_loadu_ps(b0 + j * 16));
+            __m512 t1 = _mm512_sub_ps(qj, _mm512_loadu_ps(b1 + j * 16));
+            __m512 t2 = _mm512_sub_ps(qj, _mm512_loadu_ps(b2 + j * 16));
+            __m512 t3 = _mm512_sub_ps(qj, _mm512_loadu_ps(b3 + j * 16));
+            a0 = _mm512_add_ps(a0, _mm512_mul_ps(t0, t0));
+            a1 = _mm512_add_ps(a1, _mm512_mul_ps(t1, t1));
+            a2 = _mm512_add_ps(a2, _mm512_mul_ps(t2, t2));
+            a3 = _mm512_add_ps(a3, _mm512_mul_ps(t3, t3));
+            __m512 t4 = _mm512_sub_ps(qj, _mm512_loadu_ps(b4 + j * 16));
+            __m512 t5 = _mm512_sub_ps(qj, _mm512_loadu_ps(b5 + j * 16));
+            __m512 t6 = _mm512_sub_ps(qj, _mm512_loadu_ps(b6 + j * 16));
+            __m512 t7 = _mm512_sub_ps(qj, _mm512_loadu_ps(b7 + j * 16));
+            a4 = _mm512_add_ps(a4, _mm512_mul_ps(t4, t4));
+            a5 = _mm512_add_ps(a5, _mm512_mul_ps(t5, t5));
+            a6 = _mm512_add_ps(a6, _mm512_mul_ps(t6, t6));
+            a7 = _mm512_add_ps(a7, _mm512_mul_ps(t7, t7));
+        }
+    } else {
+        for (int64_t j = 0; j < d; ++j) {
+            __m512 qj = _mm512_set1_ps(q[j]);
+            a0 = _mm512_add_ps(a0, _mm512_mul_ps(qj, _mm512_loadu_ps(b0 + j * 16)));
+            a1 = _mm512_add_ps(a1, _mm512_mul_ps(qj, _mm512_loadu_ps(b1 + j * 16)));
+            a2 = _mm512_add_ps(a2, _mm512_mul_ps(qj, _mm512_loadu_ps(b2 + j * 16)));
+            a3 = _mm512_add_ps(a3, _mm512_mul_ps(qj, _mm512_loadu_ps(b3 + j * 16)));
+            a4 = _mm512_add_ps(a4, _mm512_mul_ps(qj, _mm512_loadu_ps(b4 + j * 16)));
+            a5 = _mm512_add_ps(a5, _mm512_mul_ps(qj, _mm512_loadu_ps(b5 + j * 16)));
+            a6 = _mm512_add_ps(a6, _mm512_mul_ps(qj, _mm512_loadu_ps(b6 + j * 16)));
+            a7 = _mm512_add_ps(a7, _mm512_mul_ps(qj, _mm512_loadu_ps(b7 + j * 16)));
+        }
+    }
+    out[0] = a0; out[1] = a1; out[2] = a2; out[3] = a3;
+    out[4] = a4; out[5] = a5; out[6] = a6; out[7] = a7;
+}
+
+/* 6-query x 4-T16-block register-blocked SEQ-order microkernel with fused SIMD top-K pruning.
+ * Holds 24 ZMM accumulators in registers, shares each DB vector load across 6 queries, and
+ * prunes against each query's heap directly from ZMM without writing rejected scores to memory. */
+static inline void rt_ann_flat_6x4_prune_avx512(const float *qbase, const float *blk,
+                                                const int64_t *ids_base, int64_t rem_vecs,
+                                                int64_t d, int metric, RtAnnHeap *hs,
+                                                const uint8_t *filter, int64_t fbits) {
+    const int64_t bs = d * 16;
+    const float *q0 = qbase, *q1 = qbase + d, *q2 = qbase + 2 * d;
+    const float *q3 = qbase + 3 * d, *q4 = qbase + 4 * d, *q5 = qbase + 5 * d;
+    const float *b0 = blk, *b1 = blk + bs, *b2 = blk + 2 * bs, *b3 = blk + 3 * bs;
+
+    __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps(), a02 = _mm512_setzero_ps(), a03 = _mm512_setzero_ps();
+    __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps(), a12 = _mm512_setzero_ps(), a13 = _mm512_setzero_ps();
+    __m512 a20 = _mm512_setzero_ps(), a21 = _mm512_setzero_ps(), a22 = _mm512_setzero_ps(), a23 = _mm512_setzero_ps();
+    __m512 a30 = _mm512_setzero_ps(), a31 = _mm512_setzero_ps(), a32 = _mm512_setzero_ps(), a33 = _mm512_setzero_ps();
+    __m512 a40 = _mm512_setzero_ps(), a41 = _mm512_setzero_ps(), a42 = _mm512_setzero_ps(), a43 = _mm512_setzero_ps();
+    __m512 a50 = _mm512_setzero_ps(), a51 = _mm512_setzero_ps(), a52 = _mm512_setzero_ps(), a53 = _mm512_setzero_ps();
+
+    if (metric == RT_ANN_L2) {
+        for (int64_t j = 0; j < d; ++j) {
+            __m512 bv0 = _mm512_loadu_ps(b0 + j * 16);
+            __m512 bv1 = _mm512_loadu_ps(b1 + j * 16);
+            __m512 bv2 = _mm512_loadu_ps(b2 + j * 16);
+            __m512 bv3 = _mm512_loadu_ps(b3 + j * 16);
+            __m512 qv, t0, t1;
+
+            qv = _mm512_set1_ps(q0[j]);
+            t0 = _mm512_sub_ps(qv, bv0); t1 = _mm512_sub_ps(qv, bv1);
+            a00 = _mm512_add_ps(a00, _mm512_mul_ps(t0, t0)); a01 = _mm512_add_ps(a01, _mm512_mul_ps(t1, t1));
+            t0 = _mm512_sub_ps(qv, bv2); t1 = _mm512_sub_ps(qv, bv3);
+            a02 = _mm512_add_ps(a02, _mm512_mul_ps(t0, t0)); a03 = _mm512_add_ps(a03, _mm512_mul_ps(t1, t1));
+
+            qv = _mm512_set1_ps(q1[j]);
+            t0 = _mm512_sub_ps(qv, bv0); t1 = _mm512_sub_ps(qv, bv1);
+            a10 = _mm512_add_ps(a10, _mm512_mul_ps(t0, t0)); a11 = _mm512_add_ps(a11, _mm512_mul_ps(t1, t1));
+            t0 = _mm512_sub_ps(qv, bv2); t1 = _mm512_sub_ps(qv, bv3);
+            a12 = _mm512_add_ps(a12, _mm512_mul_ps(t0, t0)); a13 = _mm512_add_ps(a13, _mm512_mul_ps(t1, t1));
+
+            qv = _mm512_set1_ps(q2[j]);
+            t0 = _mm512_sub_ps(qv, bv0); t1 = _mm512_sub_ps(qv, bv1);
+            a20 = _mm512_add_ps(a20, _mm512_mul_ps(t0, t0)); a21 = _mm512_add_ps(a21, _mm512_mul_ps(t1, t1));
+            t0 = _mm512_sub_ps(qv, bv2); t1 = _mm512_sub_ps(qv, bv3);
+            a22 = _mm512_add_ps(a22, _mm512_mul_ps(t0, t0)); a23 = _mm512_add_ps(a23, _mm512_mul_ps(t1, t1));
+
+            qv = _mm512_set1_ps(q3[j]);
+            t0 = _mm512_sub_ps(qv, bv0); t1 = _mm512_sub_ps(qv, bv1);
+            a30 = _mm512_add_ps(a30, _mm512_mul_ps(t0, t0)); a31 = _mm512_add_ps(a31, _mm512_mul_ps(t1, t1));
+            t0 = _mm512_sub_ps(qv, bv2); t1 = _mm512_sub_ps(qv, bv3);
+            a32 = _mm512_add_ps(a32, _mm512_mul_ps(t0, t0)); a33 = _mm512_add_ps(a33, _mm512_mul_ps(t1, t1));
+
+            qv = _mm512_set1_ps(q4[j]);
+            t0 = _mm512_sub_ps(qv, bv0); t1 = _mm512_sub_ps(qv, bv1);
+            a40 = _mm512_add_ps(a40, _mm512_mul_ps(t0, t0)); a41 = _mm512_add_ps(a41, _mm512_mul_ps(t1, t1));
+            t0 = _mm512_sub_ps(qv, bv2); t1 = _mm512_sub_ps(qv, bv3);
+            a42 = _mm512_add_ps(a42, _mm512_mul_ps(t0, t0)); a43 = _mm512_add_ps(a43, _mm512_mul_ps(t1, t1));
+
+            qv = _mm512_set1_ps(q5[j]);
+            t0 = _mm512_sub_ps(qv, bv0); t1 = _mm512_sub_ps(qv, bv1);
+            a50 = _mm512_add_ps(a50, _mm512_mul_ps(t0, t0)); a51 = _mm512_add_ps(a51, _mm512_mul_ps(t1, t1));
+            t0 = _mm512_sub_ps(qv, bv2); t1 = _mm512_sub_ps(qv, bv3);
+            a52 = _mm512_add_ps(a52, _mm512_mul_ps(t0, t0)); a53 = _mm512_add_ps(a53, _mm512_mul_ps(t1, t1));
+        }
+    } else {
+        for (int64_t j = 0; j < d; ++j) {
+            __m512 bv0 = _mm512_loadu_ps(b0 + j * 16);
+            __m512 bv1 = _mm512_loadu_ps(b1 + j * 16);
+            __m512 bv2 = _mm512_loadu_ps(b2 + j * 16);
+            __m512 bv3 = _mm512_loadu_ps(b3 + j * 16);
+            __m512 qv;
+
+            qv = _mm512_set1_ps(q0[j]);
+            a00 = _mm512_add_ps(a00, _mm512_mul_ps(qv, bv0)); a01 = _mm512_add_ps(a01, _mm512_mul_ps(qv, bv1));
+            a02 = _mm512_add_ps(a02, _mm512_mul_ps(qv, bv2)); a03 = _mm512_add_ps(a03, _mm512_mul_ps(qv, bv3));
+
+            qv = _mm512_set1_ps(q1[j]);
+            a10 = _mm512_add_ps(a10, _mm512_mul_ps(qv, bv0)); a11 = _mm512_add_ps(a11, _mm512_mul_ps(qv, bv1));
+            a12 = _mm512_add_ps(a12, _mm512_mul_ps(qv, bv2)); a13 = _mm512_add_ps(a13, _mm512_mul_ps(qv, bv3));
+
+            qv = _mm512_set1_ps(q2[j]);
+            a20 = _mm512_add_ps(a20, _mm512_mul_ps(qv, bv0)); a21 = _mm512_add_ps(a21, _mm512_mul_ps(qv, bv1));
+            a22 = _mm512_add_ps(a22, _mm512_mul_ps(qv, bv2)); a23 = _mm512_add_ps(a23, _mm512_mul_ps(qv, bv3));
+
+            qv = _mm512_set1_ps(q3[j]);
+            a30 = _mm512_add_ps(a30, _mm512_mul_ps(qv, bv0)); a31 = _mm512_add_ps(a31, _mm512_mul_ps(qv, bv1));
+            a32 = _mm512_add_ps(a32, _mm512_mul_ps(qv, bv2)); a33 = _mm512_add_ps(a33, _mm512_mul_ps(qv, bv3));
+
+            qv = _mm512_set1_ps(q4[j]);
+            a40 = _mm512_add_ps(a40, _mm512_mul_ps(qv, bv0)); a41 = _mm512_add_ps(a41, _mm512_mul_ps(qv, bv1));
+            a42 = _mm512_add_ps(a42, _mm512_mul_ps(qv, bv2)); a43 = _mm512_add_ps(a43, _mm512_mul_ps(qv, bv3));
+
+            qv = _mm512_set1_ps(q5[j]);
+            a50 = _mm512_add_ps(a50, _mm512_mul_ps(qv, bv0)); a51 = _mm512_add_ps(a51, _mm512_mul_ps(qv, bv1));
+            a52 = _mm512_add_ps(a52, _mm512_mul_ps(qv, bv2)); a53 = _mm512_add_ps(a53, _mm512_mul_ps(qv, bv3));
+        }
+    }
+
+    int l0 = rem_vecs >= 16 ? 16 : (int)rem_vecs;
+    int l1 = rem_vecs >= 32 ? 16 : (rem_vecs > 16 ? (int)(rem_vecs - 16) : 0);
+    int l2 = rem_vecs >= 48 ? 16 : (rem_vecs > 32 ? (int)(rem_vecs - 32) : 0);
+    int l3 = rem_vecs >= 64 ? 16 : (rem_vecs > 48 ? (int)(rem_vecs - 48) : 0);
+
+    rt_ann_prune_zmm16(&hs[0], a00, ids_base,      l0, metric, filter, fbits);
+    rt_ann_prune_zmm16(&hs[0], a01, ids_base + 16, l1, metric, filter, fbits);
+    rt_ann_prune_zmm16(&hs[0], a02, ids_base + 32, l2, metric, filter, fbits);
+    rt_ann_prune_zmm16(&hs[0], a03, ids_base + 48, l3, metric, filter, fbits);
+
+    rt_ann_prune_zmm16(&hs[1], a10, ids_base,      l0, metric, filter, fbits);
+    rt_ann_prune_zmm16(&hs[1], a11, ids_base + 16, l1, metric, filter, fbits);
+    rt_ann_prune_zmm16(&hs[1], a12, ids_base + 32, l2, metric, filter, fbits);
+    rt_ann_prune_zmm16(&hs[1], a13, ids_base + 48, l3, metric, filter, fbits);
+
+    rt_ann_prune_zmm16(&hs[2], a20, ids_base,      l0, metric, filter, fbits);
+    rt_ann_prune_zmm16(&hs[2], a21, ids_base + 16, l1, metric, filter, fbits);
+    rt_ann_prune_zmm16(&hs[2], a22, ids_base + 32, l2, metric, filter, fbits);
+    rt_ann_prune_zmm16(&hs[2], a23, ids_base + 48, l3, metric, filter, fbits);
+
+    rt_ann_prune_zmm16(&hs[3], a30, ids_base,      l0, metric, filter, fbits);
+    rt_ann_prune_zmm16(&hs[3], a31, ids_base + 16, l1, metric, filter, fbits);
+    rt_ann_prune_zmm16(&hs[3], a32, ids_base + 32, l2, metric, filter, fbits);
+    rt_ann_prune_zmm16(&hs[3], a33, ids_base + 48, l3, metric, filter, fbits);
+
+    rt_ann_prune_zmm16(&hs[4], a40, ids_base,      l0, metric, filter, fbits);
+    rt_ann_prune_zmm16(&hs[4], a41, ids_base + 16, l1, metric, filter, fbits);
+    rt_ann_prune_zmm16(&hs[4], a42, ids_base + 32, l2, metric, filter, fbits);
+    rt_ann_prune_zmm16(&hs[4], a43, ids_base + 48, l3, metric, filter, fbits);
+
+    rt_ann_prune_zmm16(&hs[5], a50, ids_base,      l0, metric, filter, fbits);
+    rt_ann_prune_zmm16(&hs[5], a51, ids_base + 16, l1, metric, filter, fbits);
+    rt_ann_prune_zmm16(&hs[5], a52, ids_base + 32, l2, metric, filter, fbits);
+    rt_ann_prune_zmm16(&hs[5], a53, ids_base + 48, l3, metric, filter, fbits);
+}
+#endif
+
 /* Selects the nprobe best lists for query q into probe_s/probe_l (ascending). */
 static void rt_ann_coarse(RtAnnIndex *ix, const float *q, int64_t nprobe, RtAnnHeap *ph) {
     int64_t nblk = (ix->nlist + 15) / 16;
-    float tmp[64];
     ph->n = 0; ph->k = nprobe;
-    for (int64_t b = 0; b < nblk; b += 4) {
+    int64_t b = 0;
+#if defined(__AVX512F__)
+    for (; b + 8 <= nblk; b += 8) {
+        __m512 z[8];
+        rt_ann_t16_raw8_zmm(q, ix->cent_t16 + b * ix->d * 16, ix->d, ix->metric, z);
+        for (int u = 0; u < 8; ++u) {
+            int64_t base_id = (b + u) * 16;
+            int64_t rem = ix->nlist - base_id;
+            int lim = rem >= 16 ? 16 : (int)rem;
+            rt_ann_prune_zmm16_seq(ph, z[u], base_id, lim, ix->metric);
+        }
+    }
+#endif
+    float tmp[64];
+    for (; b < nblk; b += 4) {
         int nb = (int)((nblk - b) < 4 ? (nblk - b) : 4);
         rt_ann_t16_raw(q, ix->cent_t16 + b * ix->d * 16, ix->d, nb, ix->metric, tmp);
         for (int t = 0; t < nb * 16; ++t) {
@@ -1511,8 +1994,21 @@ static void rt_ann_scan_flat_list(RtAnnSearchCtx *c, const RtAnnList *L, const f
     RtAnnIndex *ix = c->ix;
     int64_t d = ix->d;
     int64_t nblk = (L->n + 15) / 16;
+    int64_t b = 0;
+#if defined(__AVX512F__)
+    for (; b + 8 <= nblk; b += 8) {
+        __m512 z[8];
+        rt_ann_t16_raw8_zmm(q, L->vec + b * d * 16, d, ix->metric, z);
+        for (int u = 0; u < 8; ++u) {
+            int64_t base = (b + u) * 16;
+            int64_t rem = L->n - base;
+            int lim = rem >= 16 ? 16 : (int)rem;
+            rt_ann_prune_zmm16(h, z[u], L->ids + base, lim, ix->metric, c->filter, c->fbits);
+        }
+    }
+#endif
     float tmp[64];
-    for (int64_t b = 0; b < nblk; b += 4) {
+    for (; b < nblk; b += 4) {
         int nb = (int)((nblk - b) < 4 ? (nblk - b) : 4);
         rt_ann_t16_raw(q, L->vec + b * d * 16, d, nb, ix->metric, tmp);
         int64_t lim = L->n - b * 16;
@@ -1557,9 +2053,82 @@ static void rt_ann_pq_lut(RtAnnIndex *ix, const float *v, float *lut) {
     int metric = ix->metric == RT_ANN_L2 ? RT_ANN_L2 : RT_ANN_IP;
     for (int64_t m = 0; m < M; ++m) {
         const float *cbt = ix->cb_t16 + m * RT_ANN_PQ_KSUB * ds;
-        for (int64_t b = 0; b < RT_ANN_PQ_KSUB / 16; b += 4) {
-            rt_ann_t16_raw(v + m * ds, cbt + b * ds * 16, ds, 4, metric, lut + m * RT_ANN_PQ_KSUB + b * 16);
+        const float *vm = v + m * ds;
+        float *lm = lut + m * RT_ANN_PQ_KSUB;
+#if defined(__AVX512F__)
+        const int64_t bs = ds * 16;
+        __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+        __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+        __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps();
+        __m512 a6 = _mm512_setzero_ps(), a7 = _mm512_setzero_ps();
+        __m512 a8 = _mm512_setzero_ps(), a9 = _mm512_setzero_ps();
+        __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps();
+        __m512 a12 = _mm512_setzero_ps(), a13 = _mm512_setzero_ps();
+        __m512 a14 = _mm512_setzero_ps(), a15 = _mm512_setzero_ps();
+        if (metric == RT_ANN_L2) {
+            for (int64_t j = 0; j < ds; ++j) {
+                __m512 qj = _mm512_set1_ps(vm[j]);
+                int64_t off = j * 16;
+                __m512 t0 = _mm512_sub_ps(qj, _mm512_loadu_ps(cbt + 0 * bs + off));
+                __m512 t1 = _mm512_sub_ps(qj, _mm512_loadu_ps(cbt + 1 * bs + off));
+                __m512 t2 = _mm512_sub_ps(qj, _mm512_loadu_ps(cbt + 2 * bs + off));
+                __m512 t3 = _mm512_sub_ps(qj, _mm512_loadu_ps(cbt + 3 * bs + off));
+                a0 = _mm512_add_ps(a0, _mm512_mul_ps(t0, t0)); a1 = _mm512_add_ps(a1, _mm512_mul_ps(t1, t1));
+                a2 = _mm512_add_ps(a2, _mm512_mul_ps(t2, t2)); a3 = _mm512_add_ps(a3, _mm512_mul_ps(t3, t3));
+                t0 = _mm512_sub_ps(qj, _mm512_loadu_ps(cbt + 4 * bs + off));
+                t1 = _mm512_sub_ps(qj, _mm512_loadu_ps(cbt + 5 * bs + off));
+                t2 = _mm512_sub_ps(qj, _mm512_loadu_ps(cbt + 6 * bs + off));
+                t3 = _mm512_sub_ps(qj, _mm512_loadu_ps(cbt + 7 * bs + off));
+                a4 = _mm512_add_ps(a4, _mm512_mul_ps(t0, t0)); a5 = _mm512_add_ps(a5, _mm512_mul_ps(t1, t1));
+                a6 = _mm512_add_ps(a6, _mm512_mul_ps(t2, t2)); a7 = _mm512_add_ps(a7, _mm512_mul_ps(t3, t3));
+                t0 = _mm512_sub_ps(qj, _mm512_loadu_ps(cbt + 8 * bs + off));
+                t1 = _mm512_sub_ps(qj, _mm512_loadu_ps(cbt + 9 * bs + off));
+                t2 = _mm512_sub_ps(qj, _mm512_loadu_ps(cbt + 10 * bs + off));
+                t3 = _mm512_sub_ps(qj, _mm512_loadu_ps(cbt + 11 * bs + off));
+                a8 = _mm512_add_ps(a8, _mm512_mul_ps(t0, t0)); a9 = _mm512_add_ps(a9, _mm512_mul_ps(t1, t1));
+                a10 = _mm512_add_ps(a10, _mm512_mul_ps(t2, t2)); a11 = _mm512_add_ps(a11, _mm512_mul_ps(t3, t3));
+                t0 = _mm512_sub_ps(qj, _mm512_loadu_ps(cbt + 12 * bs + off));
+                t1 = _mm512_sub_ps(qj, _mm512_loadu_ps(cbt + 13 * bs + off));
+                t2 = _mm512_sub_ps(qj, _mm512_loadu_ps(cbt + 14 * bs + off));
+                t3 = _mm512_sub_ps(qj, _mm512_loadu_ps(cbt + 15 * bs + off));
+                a12 = _mm512_add_ps(a12, _mm512_mul_ps(t0, t0)); a13 = _mm512_add_ps(a13, _mm512_mul_ps(t1, t1));
+                a14 = _mm512_add_ps(a14, _mm512_mul_ps(t2, t2)); a15 = _mm512_add_ps(a15, _mm512_mul_ps(t3, t3));
+            }
+        } else {
+            for (int64_t j = 0; j < ds; ++j) {
+                __m512 qj = _mm512_set1_ps(vm[j]);
+                int64_t off = j * 16;
+                a0 = _mm512_add_ps(a0, _mm512_mul_ps(qj, _mm512_loadu_ps(cbt + 0 * bs + off)));
+                a1 = _mm512_add_ps(a1, _mm512_mul_ps(qj, _mm512_loadu_ps(cbt + 1 * bs + off)));
+                a2 = _mm512_add_ps(a2, _mm512_mul_ps(qj, _mm512_loadu_ps(cbt + 2 * bs + off)));
+                a3 = _mm512_add_ps(a3, _mm512_mul_ps(qj, _mm512_loadu_ps(cbt + 3 * bs + off)));
+                a4 = _mm512_add_ps(a4, _mm512_mul_ps(qj, _mm512_loadu_ps(cbt + 4 * bs + off)));
+                a5 = _mm512_add_ps(a5, _mm512_mul_ps(qj, _mm512_loadu_ps(cbt + 5 * bs + off)));
+                a6 = _mm512_add_ps(a6, _mm512_mul_ps(qj, _mm512_loadu_ps(cbt + 6 * bs + off)));
+                a7 = _mm512_add_ps(a7, _mm512_mul_ps(qj, _mm512_loadu_ps(cbt + 7 * bs + off)));
+                a8 = _mm512_add_ps(a8, _mm512_mul_ps(qj, _mm512_loadu_ps(cbt + 8 * bs + off)));
+                a9 = _mm512_add_ps(a9, _mm512_mul_ps(qj, _mm512_loadu_ps(cbt + 9 * bs + off)));
+                a10 = _mm512_add_ps(a10, _mm512_mul_ps(qj, _mm512_loadu_ps(cbt + 10 * bs + off)));
+                a11 = _mm512_add_ps(a11, _mm512_mul_ps(qj, _mm512_loadu_ps(cbt + 11 * bs + off)));
+                a12 = _mm512_add_ps(a12, _mm512_mul_ps(qj, _mm512_loadu_ps(cbt + 12 * bs + off)));
+                a13 = _mm512_add_ps(a13, _mm512_mul_ps(qj, _mm512_loadu_ps(cbt + 13 * bs + off)));
+                a14 = _mm512_add_ps(a14, _mm512_mul_ps(qj, _mm512_loadu_ps(cbt + 14 * bs + off)));
+                a15 = _mm512_add_ps(a15, _mm512_mul_ps(qj, _mm512_loadu_ps(cbt + 15 * bs + off)));
+            }
         }
+        _mm512_storeu_ps(lm + 0 * 16, a0);   _mm512_storeu_ps(lm + 1 * 16, a1);
+        _mm512_storeu_ps(lm + 2 * 16, a2);   _mm512_storeu_ps(lm + 3 * 16, a3);
+        _mm512_storeu_ps(lm + 4 * 16, a4);   _mm512_storeu_ps(lm + 5 * 16, a5);
+        _mm512_storeu_ps(lm + 6 * 16, a6);   _mm512_storeu_ps(lm + 7 * 16, a7);
+        _mm512_storeu_ps(lm + 8 * 16, a8);   _mm512_storeu_ps(lm + 9 * 16, a9);
+        _mm512_storeu_ps(lm + 10 * 16, a10); _mm512_storeu_ps(lm + 11 * 16, a11);
+        _mm512_storeu_ps(lm + 12 * 16, a12); _mm512_storeu_ps(lm + 13 * 16, a13);
+        _mm512_storeu_ps(lm + 14 * 16, a14); _mm512_storeu_ps(lm + 15 * 16, a15);
+#else
+        for (int64_t b = 0; b < RT_ANN_PQ_KSUB / 16; b += 4) {
+            rt_ann_t16_raw(vm, cbt + b * ds * 16, ds, 4, metric, lm + b * 16);
+        }
+#endif
     }
 }
 
@@ -1597,7 +2166,40 @@ static void rt_ann_search_ivf_query(RtAnnSearchCtx *c, RtAnnQScratch *s, int64_t
             init = -s->ph.s[p];
         }
         int64_t nblk = (L->n + 15) / 16;
-        for (int64_t b = 0; b < nblk; ++b) {
+        int64_t b = 0;
+#if defined(__AVX512F__)
+        for (; b + 2 <= nblk; b += 2) {
+            const uint8_t *cb0 = L->codes + b * M * 16;
+            const uint8_t *cb1 = cb0 + M * 16;
+            __m512 acc0 = _mm512_set1_ps(init);
+            __m512 acc1 = _mm512_set1_ps(init);
+            for (int64_t m = 0; m < M; ++m) {
+                const float *lm = s->lut + m * RT_ANN_PQ_KSUB;
+                __m512i i0 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(cb0 + m * 16)));
+                __m512i i1 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(cb1 + m * 16)));
+                acc0 = _mm512_add_ps(acc0, _mm512_i32gather_ps(i0, lm, 4));
+                acc1 = _mm512_add_ps(acc1, _mm512_i32gather_ps(i1, lm, 4));
+            }
+            int64_t base0 = b * 16, base1 = (b + 1) * 16;
+            int lim0 = (L->n - base0 >= 16) ? 16 : (int)(L->n - base0);
+            int lim1 = (L->n - base1 >= 16) ? 16 : (int)(L->n - base1);
+            rt_ann_prune_zmm16_pq(ch, acc0, L->ids + base0, l, base0, lim0, ix->metric, c->filter, c->fbits);
+            rt_ann_prune_zmm16_pq(ch, acc1, L->ids + base1, l, base1, lim1, ix->metric, c->filter, c->fbits);
+        }
+        for (; b < nblk; ++b) {
+            const uint8_t *cb0 = L->codes + b * M * 16;
+            __m512 acc0 = _mm512_set1_ps(init);
+            for (int64_t m = 0; m < M; ++m) {
+                __m512i i0 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(cb0 + m * 16)));
+                acc0 = _mm512_add_ps(acc0, _mm512_i32gather_ps(i0, s->lut + m * RT_ANN_PQ_KSUB, 4));
+            }
+            int64_t base0 = b * 16;
+            int lim0 = (L->n - base0 >= 16) ? 16 : (int)(L->n - base0);
+            rt_ann_prune_zmm16_pq(ch, acc0, L->ids + base0, l, base0, lim0, ix->metric, c->filter, c->fbits);
+        }
+        (void)tmp;
+#else
+        for (; b < nblk; ++b) {
             rt_ann_adc16(L->codes + b * M * 16, s->lut, (int)M, init, tmp);
             int64_t lim = L->n - b * 16;
             if (lim > 16) lim = 16;
@@ -1610,6 +2212,7 @@ static void rt_ann_search_ivf_query(RtAnnSearchCtx *c, RtAnnQScratch *s, int64_t
                 rt_ann_heap_push(ch, sc, id, (int64_t)(((uint64_t)l << 32) | (uint64_t)pos));
             }
         }
+#endif
     }
     if (c->rerank > 0) {
         s->h.n = 0;
@@ -1630,65 +2233,124 @@ static void rt_ann_search_ivf_query(RtAnnSearchCtx *c, RtAnnQScratch *s, int64_t
 }
 
 static void rt_ann_search_ivf_worker(void *vctx, int tid, int nthreads) {
-    (void)tid; (void)nthreads;
+    (void)tid;
     RtAnnSearchCtx *c = (RtAnnSearchCtx *)vctx;
     RtAnnQScratch s;
     if (!rt_ann_qscratch_alloc(&s, c)) { rt_ann_qscratch_free(&s); atomic_store(&c->oom, 1); return; }
+    int64_t chunk = (c->nq >= (int64_t)nthreads * 32) ? 8 : 1;
     for (;;) {
-        int64_t qi = atomic_fetch_add_explicit(&c->next, 1, memory_order_relaxed);
-        if (qi >= c->nq) break;
-        rt_ann_search_ivf_query(c, &s, qi);
+        int64_t q0 = atomic_fetch_add_explicit(&c->next, chunk, memory_order_relaxed);
+        if (q0 >= c->nq) break;
+        int64_t q1 = q0 + chunk < c->nq ? q0 + chunk : c->nq;
+        for (int64_t qi = q0; qi < q1; ++qi) rt_ann_search_ivf_query(c, &s, qi);
     }
     rt_ann_qscratch_free(&s);
 }
 
-/* Flat search tiles 8 queries per pass so each T16 block group is reused from L1/L2. */
-#define RT_ANN_FLAT_QTILE 8
+/* Flat search tiles up to 60 queries per task over L2-resident DB chunks with 6x4 AVX-512
+ * register blocking and fused SIMD top-K pruning. */
+#define RT_ANN_FLAT_QTILE 60
 static void rt_ann_search_flat_worker(void *vctx, int tid, int nthreads) {
-    (void)tid; (void)nthreads;
+    (void)tid;
     RtAnnSearchCtx *c = (RtAnnSearchCtx *)vctx;
     RtAnnIndex *ix = c->ix;
     const RtAnnList *L = &ix->lists[0];
     int64_t d = ix->d;
+    int64_t qtile = RT_ANN_FLAT_QTILE;
+    if (nthreads > 1 && c->nq < (int64_t)nthreads * qtile) {
+        int64_t per = (c->nq + (int64_t)nthreads * 2 - 1) / ((int64_t)nthreads * 2);
+        if (per < 6) per = 6;
+        per = ((per + 5) / 6) * 6;
+        if (per < qtile) qtile = per;
+    }
     RtAnnHeap hs[RT_ANN_FLAT_QTILE];
     bool ok = true;
-    for (int t = 0; t < RT_ANN_FLAT_QTILE; ++t) {
+    for (int64_t t = 0; t < qtile; ++t) {
         memset(&hs[t], 0, sizeof(hs[t]));
         if (ok && !rt_ann_heap_alloc(&hs[t], c->k)) ok = false;
     }
     if (!ok) {
-        for (int t = 0; t < RT_ANN_FLAT_QTILE; ++t) rt_ann_heap_free(&hs[t]);
+        for (int64_t t = 0; t < qtile; ++t) rt_ann_heap_free(&hs[t]);
         atomic_store(&c->oom, 1);
         return;
     }
-    int64_t ntile = (c->nq + RT_ANN_FLAT_QTILE - 1) / RT_ANN_FLAT_QTILE;
+    int64_t ntile = (c->nq + qtile - 1) / qtile;
     int64_t nblk = (L->n + 15) / 16;
+    int64_t blk_bytes = (d > 0 ? d : 1) * 16 * (int64_t)sizeof(float);
+    int64_t b_chunk = (256 * 1024) / blk_bytes;
+    b_chunk = (b_chunk / 4) * 4;
+    if (b_chunk < 4) b_chunk = 4;
     float tmp[64];
     for (;;) {
         int64_t ti = atomic_fetch_add_explicit(&c->next, 1, memory_order_relaxed);
         if (ti >= ntile) break;
-        int64_t q0 = ti * RT_ANN_FLAT_QTILE;
-        int64_t nqt = c->nq - q0 < RT_ANN_FLAT_QTILE ? c->nq - q0 : RT_ANN_FLAT_QTILE;
+        int64_t q0 = ti * qtile;
+        int64_t nqt = c->nq - q0 < qtile ? c->nq - q0 : qtile;
         for (int64_t t = 0; t < nqt; ++t) hs[t].n = 0;
-        for (int64_t b = 0; b < nblk; b += 4) {
-            int nb = (int)((nblk - b) < 4 ? (nblk - b) : 4);
-            int64_t lim = L->n - b * 16;
-            if (lim > nb * 16) lim = nb * 16;
-            for (int64_t t = 0; t < nqt; ++t) {
-                rt_ann_t16_raw(c->q + (q0 + t) * d, L->vec + b * d * 16, d, nb, ix->metric, tmp);
+        for (int64_t b0 = 0; b0 < nblk; b0 += b_chunk) {
+            int64_t b1 = b0 + b_chunk < nblk ? b0 + b_chunk : nblk;
+            int64_t t = 0;
+#if defined(__AVX512F__)
+            for (; t + 6 <= nqt; t += 6) {
+                const float *qgrp = c->q + (q0 + t) * d;
+                int64_t b = b0;
+                for (; b + 4 <= b1; b += 4) {
+                    rt_ann_flat_6x4_prune_avx512(qgrp, L->vec + b * d * 16, L->ids + b * 16,
+                                                 L->n - b * 16, d, ix->metric, &hs[t],
+                                                 c->filter, c->fbits);
+                }
+                if (b < b1) {
+                    int nb = (int)(b1 - b);
+                    int64_t lim = L->n - b * 16;
+                    if (lim > nb * 16) lim = nb * 16;
+                    for (int64_t u = 0; u < 6; ++u) {
+                        rt_ann_t16_raw(qgrp + u * d, L->vec + b * d * 16, d, nb, ix->metric, tmp);
+                        RtAnnHeap *h = &hs[t + u];
+                        for (int64_t v = 0; v < lim; ++v) {
+                            int64_t id = L->ids[b * 16 + v];
+                            float s = rt_ann_raw_to_score(tmp[v], ix->metric);
+                            if (!rt_ann_heap_admits(h, s, id)) continue;
+                            if (!rt_ann_allowed(c->filter, c->fbits, id)) continue;
+                            rt_ann_heap_push(h, s, id, 0);
+                        }
+                    }
+                }
+            }
+#endif
+            for (; t < nqt; ++t) {
+                const float *qt = c->q + (q0 + t) * d;
                 RtAnnHeap *h = &hs[t];
-                for (int64_t u = 0; u < lim; ++u) {
-                    int64_t id = L->ids[b * 16 + u];
-                    float s = rt_ann_raw_to_score(tmp[u], ix->metric);
-                    if (!rt_ann_heap_admits(h, s, id)) continue;
-                    if (!rt_ann_allowed(c->filter, c->fbits, id)) continue;
-                    rt_ann_heap_push(h, s, id, 0);
+                int64_t b = b0;
+#if defined(__AVX512F__)
+                for (; b + 8 <= b1; b += 8) {
+                    __m512 z[8];
+                    rt_ann_t16_raw8_zmm(qt, L->vec + b * d * 16, d, ix->metric, z);
+                    for (int u = 0; u < 8; ++u) {
+                        int64_t base = (b + u) * 16;
+                        int64_t rem = L->n - base;
+                        int lim = rem >= 16 ? 16 : (int)rem;
+                        rt_ann_prune_zmm16(h, z[u], L->ids + base, lim, ix->metric, c->filter, c->fbits);
+                    }
+                }
+#endif
+                for (; b < b1; b += 4) {
+                    int nb = (int)((b1 - b) < 4 ? (b1 - b) : 4);
+                    rt_ann_t16_raw(qt, L->vec + b * d * 16, d, nb, ix->metric, tmp);
+                    int64_t lim = L->n - b * 16;
+                    if (lim > nb * 16) lim = nb * 16;
+                    for (int64_t v = 0; v < lim; ++v) {
+                        int64_t id = L->ids[b * 16 + v];
+                        float s = rt_ann_raw_to_score(tmp[v], ix->metric);
+                        if (!rt_ann_heap_admits(h, s, id)) continue;
+                        if (!rt_ann_allowed(c->filter, c->fbits, id)) continue;
+                        rt_ann_heap_push(h, s, id, 0);
+                    }
                 }
             }
         }
         for (int64_t t = 0; t < nqt; ++t) rt_ann_emit(c, q0 + t, &hs[t]);
     }
-    for (int t = 0; t < RT_ANN_FLAT_QTILE; ++t) rt_ann_heap_free(&hs[t]);
+    for (int64_t t = 0; t < qtile; ++t) rt_ann_heap_free(&hs[t]);
 }
 
 typedef struct {
@@ -1697,36 +2359,48 @@ typedef struct {
 } RtAnnHnswSearchCtx;
 
 static void rt_ann_search_hnsw_worker(void *vctx, int tid, int nthreads) {
-    (void)nthreads;
     RtAnnHnswSearchCtx *hc = (RtAnnHnswSearchCtx *)vctx;
     RtAnnSearchCtx *c = hc->c;
     RtAnnIndex *ix = c->ix;
     RtAnnHnsw *g = &ix->hnsw;
     RtAnnHnswScratch *sc = &hc->sc[tid];
     sc->visited = ix->visited[tid];
+    float fh_s_stk[64];
+    int64_t fh_id_stk[64], fh_aux_stk[64];
     RtAnnHeap fh;
-    if (!rt_ann_heap_alloc(&fh, c->k)) { rt_ann_heap_free(&fh); atomic_store(&c->oom, 1); return; }
-    int64_t ef = c->ef > c->k ? c->ef : c->k;
-    for (;;) {
-        int64_t qi = atomic_fetch_add_explicit(&c->next, 1, memory_order_relaxed);
-        if (qi >= c->nq) break;
-        const float *q = c->q + qi * ix->d;
-        int32_t cur = g->entry;
-        float cur_s = rt_ann_l16_score(q, g->vec + (int64_t)cur * ix->d, ix->d, ix->metric);
-        for (int l = g->max_level; l > 0; --l) rt_ann_hnsw_greedy(ix, q, l, &cur, &cur_s);
-        uint32_t tag = rt_ann_next_tag(ix, tid);
-        if (!rt_ann_hnsw_search_layer(ix, sc, tag, q, cur, cur_s, 0, ef, c->filter, c->fbits, ix->ntotal, NULL)) {
-            atomic_store(&c->oom, 1);
-            break;
-        }
-        fh.n = 0;
-        for (int64_t i = 0; i < sc->res.n; ++i) {
-            int64_t id = g->ids_unsorted ? sc->res.id[i] : g->ids[sc->res.id[i]];
-            rt_ann_heap_push(&fh, sc->res.s[i], id, 0);
-        }
-        rt_ann_emit(c, qi, &fh);
+    bool fh_heap = c->k > 64;
+    if (fh_heap) {
+        if (!rt_ann_heap_alloc(&fh, c->k)) { rt_ann_heap_free(&fh); atomic_store(&c->oom, 1); return; }
+    } else {
+        fh.s = fh_s_stk; fh.id = fh_id_stk; fh.aux = fh_aux_stk;
+        fh.n = 0; fh.k = c->k;
     }
-    rt_ann_heap_free(&fh);
+    int64_t ef = c->ef > c->k ? c->ef : c->k;
+    int64_t chunk = (c->nq >= (int64_t)nthreads * 64) ? 16 : ((c->nq >= (int64_t)nthreads * 32) ? 8 : 1);
+    for (;;) {
+        int64_t q0 = atomic_fetch_add_explicit(&c->next, chunk, memory_order_relaxed);
+        if (q0 >= c->nq) break;
+        int64_t q1 = q0 + chunk < c->nq ? q0 + chunk : c->nq;
+        for (int64_t qi = q0; qi < q1; ++qi) {
+            const float *q = c->q + qi * ix->d;
+            int32_t cur = g->entry;
+            float cur_s = rt_ann_l16_score(q, g->vec + (int64_t)cur * ix->d, ix->d, ix->metric);
+            for (int l = g->max_level; l > 0; --l) rt_ann_hnsw_greedy(ix, q, l, &cur, &cur_s);
+            uint8_t tag = rt_ann_next_tag(ix, tid);
+            if (!rt_ann_hnsw_search_layer(ix, sc, tag, q, cur, cur_s, 0, ef, c->filter, c->fbits, ix->ntotal, NULL)) {
+                atomic_store(&c->oom, 1);
+                if (fh_heap) rt_ann_heap_free(&fh);
+                return;
+            }
+            fh.n = 0;
+            for (int64_t i = 0; i < sc->res.n; ++i) {
+                int64_t id = g->ids_unsorted ? sc->res.id[i] : g->ids[sc->res.id[i]];
+                rt_ann_heap_push(&fh, sc->res.s[i], id, 0);
+            }
+            rt_ann_emit(c, qi, &fh);
+        }
+    }
+    if (fh_heap) rt_ann_heap_free(&fh);
 }
 
 static bool rt_ann_search(RtState *st, RtAnnIndex *ix, RtAnnSearchCtx *c, char *errcode, char *errbuf, size_t errsz) {
