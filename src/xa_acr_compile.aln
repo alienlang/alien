@@ -308,93 +308,87 @@
       all-forms all-sigs nil all-asm all-roots all-data all-dlbls all-relocs)))
 
 ;; Compile user forms with the bundled ACR green-actor runtime into a packed static ELF64 binary.
-;; Rejects JIT-host programs fail-closed, runs audit/rewrite + preemption poll pass, live-lowers the
-;; validated ACR runtime manifest, tree-shakes stock runtime via merged refs, verifies every user
-;; function post-RA CFG when preempt-p is truthy, and emits extended static .data.
+;; Runs the shared ACR front half (stage 1, fail-closed JIT-host rejection, audit/rewrite + preemption poll pass),
+;; live-lowers only the reachable routines of the validated ACR runtime manifest, tree-shakes stock runtime via
+;; merged refs, verifies every user function post-RA CFG when preempt-p is truthy, and emits extended static .data.
 (def- xa-acr-compile-user-forms (forms o2-p preempt-p) (!jit !io !try)
-  (let* ((s1 (xa-air-m4b-stage1-user forms "all" t t o2-p))
-         (top-fn (nth 0 s1))
-         (fn-lbl-map0 (nth 1 s1))
-         (cmod0b (nth 2 s1))
-         (data-map (nth 3 s1))
-         (lmod0 (nth 4 s1))
-         (uses-jit-p (nth 5 s1))
-         (bclo-refs0 (nth 6 s1)))
-    (if uses-jit-p
-      (error "acr-compile: JIT-host compilation is not supported by the ACR runtime")
-      (let* ((pass-res (xa-acr-audit-and-rewrite-mod lmod0 cmod0b bclo-refs0 preempt-p))
-             (lmod1 (nth 0 pass-res))
-             (bclo-refs1 (nth 1 pass-res))
-             (fn-lbl-map (xa-acr-par-bclo-fn-lbls
-                           (xa-acr-reactor-bclo-fn-lbls
-                             (xa-acr-dio-bclo-fn-lbls (xa-acr-rt-bclo-fn-lbls fn-lbl-map0)))))
-             (man (xa-acr-c-full-manifest))
-             (manifest (xa-acr-prepare-manifest man))
-             (stock-raw (cdr manifest))
-             (vr (car manifest)))
-        (cond
-          ((not (xa-acr-ok-p vr))
-           (error (cdr vr)))
-          ((not (null (xa-acr-man-bridge-map man)))
-           (error "acr-compile: unexpected bridge-map in bundled ACR runtime manifest"))
-          (t
-           (let* ((vv (cdr vr))
-                  (opt-data (nth 0 vv))
-                  (opt-rforms0 (nth 1 vv))
-                  (opt-sigs (nth 2 vv))
-                  (opt-lbls (nth 3 vv))
-                  (asm-norm (nth 4 vv))
-                  (data-norm0 (nth 5 vv))
-                  (user-lfuncs (xa-air-mod-funcs lmod1))
-                  (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
-                  (opt-user-refs (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
-                  (asm-opt-refs (xa-acr-scan-x64-asm-refs asm-norm nil))
-                  (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map "x86-64"))
-                  (opt-rforms (nth 0 shaken))
-                  (data-norm (nth 1 shaken))
-                  ;; Live-lower only reachable optional Alien-S v2 runtime routines (never touching x64 templates).
-                  (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
-                  (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
-                  (opt-fns0 (xa-air-rt-lower-routines opt-rforms "x86-64" merged-sigs))
-                  (opt-fns (xa-air-l-fix-effects-opts opt-fns0 t))
-                  (_asm-ok (xa-acr-c-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
-                  (opt-lmod (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged")))
-                  (ver (xa-air-verify-mod-opts opt-lmod t)))
-             (if (null (nth 0 ver))
-               (error (cat "acr-compile: optional AIR verification failed: " (xa-be-x64-join-errs (nth 1 ver))))
-               (let* (;; Stage 2a: untouched stock runtime shaken from merged user + shaken opt-fns + ASM refs.
-                      (u-refs1 (xa-air-rt-shake-scan-mod-fns opt-fns u-refs0))
-                      (asm-refs (xa-acr-rt-stock-asm-refs))
-                      (u-refs (if (null asm-refs) u-refs1 (xa-append-fast asm-refs u-refs1)))
-                      (s2 (xa-air-m4b-stage2-rt-from-refs u-refs cmod0b nil bclo-refs1 nil nil))
-                      (cmod0d (nth 0 s2))
-                      (sst2 (nth 1 s2))
-                      (bclo-refs (nth 2 s2))
-                      ;; Stage 2b: compile shaken optional ACR runtime routines (in parallel) and stream handwritten ASM IR.
-                      (opt-dm (xa-be-x64-build-data-map-loop opt-data (map)))
-                      (opr (xa-acr-c-compile-opt-fns opt-fns opt-data merged-lbls opt-dm cmod0d sst2))
-                      (cmod-opt (xa-cmod-upd (car opr) :code nil))
-                      (sst-opt0 (cdr opr))
-                      (sst-opt (if (null asm-norm) sst-opt0 (xa-stream-add-ir asm-norm 4194304 sst-opt0)))
-                      ;; Stage 3: compile user functions (split top-init, parallel workers), verify post-RA CFG, emit init & ELF.
-                      (f-sp (xa-air-split-top-fn user-lfuncs top-fn (xa-cmod-xcmfuns cmod-opt) nil nil))
-                      (fpr (xa-acr-c-compile-user-fns (car f-sp) (xa-air-mod-data lmod1) fn-lbl-map data-map cmod-opt o2-p preempt-p sst-opt 0))
-                      (cmod1 (xa-cmod-upd (nth 0 fpr) :code nil))
-                      (sst3 (nth 1 fpr))
-                      (tpr (xa-acr-c-compile-top-fns (cdr f-sp) fn-lbl-map data-map cmod1 o2-p preempt-p (xa-air-ra-target-x64) nil (nth 2 fpr)))
-                      (ipr (xa-air-m4b-compile-init-program (nth 0 tpr) top-fn sst3))
-                      (modf (car ipr))
-                      (sstf (xa-air-stream-irs (nth 1 tpr) (cdr ipr)))
-                      (bclo-refs-f (xa-air-m4b-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf)))
-                      (rtdata0 (xa-air-m4b-rt-data-opts bclo-refs-f nil))
-                      ;; The green-stack guard margin covers the largest compiled user frame (top-init included).
-                      (mf (nth 2 tpr))
-                      (rtdata (if (null data-norm)
-                                rtdata0
-                                (xa-append-fast rtdata0
-                                  (cons (list (xa-op-id "align8")) (xa-acr-c-patch-max-frame data-norm mf nil)))))
-                      (udata (xa-build-user-data modf)))
-                 (xa-stream-finish-elf-opts sstf rtdata udata 0 nil))))))))))
+  (let* ((fr (xa-acr-front forms o2-p preempt-p "acr-compile: JIT-host compilation is not supported by the ACR runtime"))
+         (top-fn (nth 0 fr))
+         (fn-lbl-map0 (nth 1 fr))
+         (cmod0b (nth 2 fr))
+         (data-map (nth 3 fr))
+         (lmod1 (nth 4 fr))
+         (bclo-refs1 (nth 5 fr))
+         (fn-lbl-map (xa-acr-par-bclo-fn-lbls
+                       (xa-acr-reactor-bclo-fn-lbls
+                         (xa-acr-dio-bclo-fn-lbls (xa-acr-rt-bclo-fn-lbls fn-lbl-map0)))))
+         (man (xa-acr-c-full-manifest))
+         (manifest (xa-acr-prepare-manifest man))
+         (stock-raw (cdr manifest))
+         (vr (car manifest)))
+    (cond
+      ((not (xa-acr-ok-p vr))
+       (error (cdr vr)))
+      ((not (null (xa-acr-man-bridge-map man)))
+       (error "acr-compile: unexpected bridge-map in bundled ACR runtime manifest"))
+      (t
+       (let* ((vv (cdr vr))
+              (opt-data (nth 0 vv))
+              (opt-rforms0 (nth 1 vv))
+              (opt-sigs (nth 2 vv))
+              (opt-lbls (nth 3 vv))
+              (asm-norm (nth 4 vv))
+              (data-norm0 (nth 5 vv))
+              (user-lfuncs (xa-air-mod-funcs lmod1))
+              (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
+              (opt-user-refs (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
+              (asm-opt-refs (xa-acr-scan-x64-asm-refs asm-norm nil))
+              (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map "x86-64"))
+              (opt-rforms (nth 0 shaken))
+              (data-norm (nth 1 shaken))
+              ;; Live-lower only reachable optional Alien-S v2 runtime routines (never touching x64 templates).
+              (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
+              (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
+              (opt-fns0 (xa-air-rt-lower-routines opt-rforms "x86-64" merged-sigs))
+              (opt-fns (xa-air-l-fix-effects-opts opt-fns0 t))
+              (_asm-ok (xa-acr-c-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
+              (opt-lmod (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged")))
+              (ver (xa-acr-verify-mod-par opt-lmod t)))
+         (if (null (nth 0 ver))
+           (error (cat "acr-compile: optional AIR verification failed: " (xa-be-x64-join-errs (nth 1 ver))))
+           (let* (;; Stage 2a: untouched stock runtime shaken from merged user + shaken opt-fns + ASM refs.
+                  (u-refs1 (xa-air-rt-shake-scan-mod-fns opt-fns u-refs0))
+                  (asm-refs (xa-acr-rt-stock-asm-refs))
+                  (u-refs (if (null asm-refs) u-refs1 (xa-append-fast asm-refs u-refs1)))
+                  (s2 (xa-air-m4b-stage2-rt-from-refs u-refs cmod0b nil bclo-refs1 nil nil))
+                  (cmod0d (nth 0 s2))
+                  (sst2 (nth 1 s2))
+                  (bclo-refs (nth 2 s2))
+                  ;; Stage 2b: compile shaken optional ACR runtime routines (in parallel) and stream handwritten ASM IR.
+                  (opt-dm (xa-be-x64-build-data-map-loop opt-data (map)))
+                  (opr (xa-acr-c-compile-opt-fns opt-fns opt-data merged-lbls opt-dm cmod0d sst2))
+                  (cmod-opt (xa-cmod-upd (car opr) :code nil))
+                  (sst-opt0 (cdr opr))
+                  (sst-opt (if (null asm-norm) sst-opt0 (xa-stream-add-ir asm-norm 4194304 sst-opt0)))
+                  ;; Stage 3: compile user functions (split top-init, parallel workers), verify post-RA CFG, emit init & ELF.
+                  (f-sp (xa-air-split-top-fn user-lfuncs top-fn (xa-cmod-xcmfuns cmod-opt) nil nil))
+                  (fpr (xa-acr-c-compile-user-fns (car f-sp) (xa-air-mod-data lmod1) fn-lbl-map data-map cmod-opt o2-p preempt-p sst-opt 0))
+                  (cmod1 (xa-cmod-upd (nth 0 fpr) :code nil))
+                  (sst3 (nth 1 fpr))
+                  (tpr (xa-acr-c-compile-top-fns (cdr f-sp) fn-lbl-map data-map cmod1 o2-p preempt-p (xa-air-ra-target-x64) nil (nth 2 fpr)))
+                  (ipr (xa-air-m4b-compile-init-program (nth 0 tpr) top-fn sst3))
+                  (modf (car ipr))
+                  (sstf (xa-air-stream-irs (nth 1 tpr) (cdr ipr)))
+                  (bclo-refs-f (xa-air-m4b-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf)))
+                  (rtdata0 (xa-air-m4b-rt-data-opts bclo-refs-f nil))
+                  ;; The green-stack guard margin covers the largest compiled user frame (top-init included).
+                  (mf (nth 2 tpr))
+                  (rtdata (if (null data-norm)
+                            rtdata0
+                            (xa-append-fast rtdata0
+                              (cons (list (xa-op-id "align8")) (xa-acr-c-patch-max-frame data-norm mf nil)))))
+                  (udata (xa-build-user-data modf)))
+             (xa-stream-finish-elf-opts sstf rtdata udata 0 nil))))))))
 
 ;;; ============================================================================
 ;;; 4. Public Compiler Entrypoints & Aggregated Self-Test

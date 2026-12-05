@@ -1662,14 +1662,15 @@
   (def- http-shared-listeners ((fd i64) (n i64)) -> (list i64)
     (if (fx<= n 0) nil (cons fd (http-shared-listeners fd (fx- n 1)))))
 
-  ;; Builds supervisor specs for all listeners so shutdown covers the entire group.
+  ;; Builds supervisor specs for all listeners so shutdown covers the entire group; each listener child gets a
+  ;; distinct id (http-listener-<i>) because the supervisor rejects duplicate child ids.
   ;; Each spec carries the listener's accept-actor thunk, so the supervisor starts it statically.
-  (def- (http-listener-specs !e) ((listeners (list i64)) (reaper (pid HttpReaperMsg)) (poll-ms i64))
+  (def- (http-listener-specs !e) ((listeners (list i64)) (reaper (pid HttpReaperMsg)) (poll-ms i64) (idx i64))
                                  -> (list (sup/ChildSpec sym sym !e)) (!io !actors !e)
     (if (null listeners) nil
-      (cons (sup/acr-child-spec 'http-listener
+      (cons (sup/acr-child-spec (sym (cat "http-listener-" (str idx)))
               (lambda () (accept-loop-actor (car listeners) reaper poll-ms)))
-        (http-listener-specs (cdr listeners) reaper poll-ms))))
+        (http-listener-specs (cdr listeners) reaper poll-ms (fx+ idx 1)))))
 
   ;; Acquires all listeners before starting actors, returning nil if any bind fails.
   (def- (http-start-impl u v w x !e) ((port i64) (handler (fn ((map sym v)) (map sym w) !e))
@@ -1693,7 +1694,7 @@
                          ':max-keep-alive-requests (opt-i64 opts ':max-keep-alive-requests 1000)))
                (poll-ms (opt-i64 opts ':accept-poll-ms 200))
                (reaper (spawn (lambda () (conn-reaper-loop handler cfg (self) (map))) nil))
-                   (specs (http-listener-specs accept-listeners reaper poll-ms))
+                   (specs (http-listener-specs accept-listeners reaper poll-ms 0))
                    (sup-pid (sup/start-supervisor-typed-opts 'one-for-one specs 100 60))
                    (handle (hrec (map ':lfd lfd ':listeners listeners ':port bound-port ':sup sup-pid ':reaper reaper))))
               (recv-match

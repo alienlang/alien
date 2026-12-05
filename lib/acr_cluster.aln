@@ -242,13 +242,13 @@
             ((list 'cmd-register reply-to nm tp) :when (and (pidp reply-to) (stringp nm) (pidp tp))
              (let ((upd (reg-bind-name nm tp my-nid state)))
                (broadcast-peers peers (list 'peer-reg nm tp))
-               (reg-send reply-to (list 'reg-ok t))
+               (reg-send reply-to (list 'reg-ok nm t))
                (reg-loop my-nid my-port upd peers peer-rmons node-rmons pending)))
 
             ;; Local command: (cmd-whereis reply-to name)
             ((list 'cmd-whereis reply-to nm) :when (and (pidp reply-to) (stringp nm))
              (let ((res (get-or names nm nil)))
-               (reg-send reply-to (list 'whereis-reply res))
+               (reg-send reply-to (list 'whereis-reply nm res))
                (reg-loop my-nid my-port state peers peer-rmons node-rmons pending)))
 
             ;; Local command: (cmd-unregister reply-to name)
@@ -256,7 +256,7 @@
              (let* ((old-pid (get-or names nm nil))
                     (upd (reg-unbind-name nm state)))
                (if (pidp old-pid) (broadcast-peers peers (list 'peer-unreg nm old-pid)) nil)
-               (reg-send reply-to (list 'unreg-ok (pidp old-pid)))
+               (reg-send reply-to (list 'unreg-ok nm (pidp old-pid)))
                (reg-loop my-nid my-port upd peers peer-rmons node-rmons pending)))
 
             ;; Local command: (cmd-nodes reply-to)
@@ -419,21 +419,21 @@
   (def (cluster-register m) ((cluster ClusterNode) (name str) (target-pid (pid m))) -> bool (!actors !dyn)
     (send-wire (clusternode-reg-pid cluster) (list 'cmd-register (self) name target-pid))
     (recv-match
-      ((list 'reg-ok ok) (not (null ok)))
+      ((list 'reg-ok nm ok) :when (equal nm name) (not (null ok)))
       ((:after 5000) nil)))
 
   ;; Look up the live pid (local or remote) registered under name across the cluster, or return nil.
   (def (cluster-whereis m) ((cluster ClusterNode) (name str)) -> (? (pid m)) (!actors !dyn)
     (send-wire (clusternode-reg-pid cluster) (list 'cmd-whereis (self) name))
     (recv-match
-      ((list 'whereis-reply res) (if (pidp res) res nil))
+      ((list 'whereis-reply nm res) :when (equal nm name) (if (pidp res) res nil))
       ((:after 5000) nil)))
 
   ;; Remove name from the cluster registry and propagate unregistration to connected peers.
   (def cluster-unregister ((cluster ClusterNode) (name str)) -> bool (!actors !dyn)
     (send-wire (clusternode-reg-pid cluster) (list 'cmd-unregister (self) name))
     (recv-match
-      ((list 'unreg-ok ok) (not (null ok)))
+      ((list 'unreg-ok nm ok) :when (equal nm name) (not (null ok)))
       ((:after 5000) nil)))
 
   ;; Return the list of currently connected live cluster node IDs (including this node).
@@ -535,10 +535,11 @@
     (tls-frame-in-buffer conn (tls-frame-deadline timeout-ms) (car cursor) (cdr cursor) 16))
 
   ;; Write one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
+  ;; Packs header and payload into minimum TLS records so each frame avoids extra record crypto/syscalls.
   ;; Returning nil is always terminal and closes the underlying socket (including >4 MiB errors).
   (def- tls-write-frame ((conn tls/TLSConnection) (payload str)) -> (? tls/TLSConnection) !io
     (let ((plen (len payload)))
-      (if (fx> plen 4194304)
+      (if (or (fx< plen 0) (fx> plen 4194304))
         (progn
           (tls/acr-tls-close conn)
           nil)
@@ -723,24 +724,30 @@
                  (if (fx< elapsed 5000000) (fx+ fast-errs 1) 0) st2)))))))
 
   ;; Start a TLS 1.3 encrypted inter-node RPC listener (port=0 picks an ephemeral port).
-  ;; handler maps each decrypted request payload string to its response payload string.
+  ;; Validates certificate, 32-byte Ed25519 private seed, and listener bind synchronously before spawning.
   (def cluster-tls-listen ((port i64) (cert-der str) (priv-seed str) (handler (fn (str) str))) -> ClusterTlsListener (!io !fs-ro !actors !try !dyn)
     (let ((pub (tls/acr-tls-cert-pubkey cert-der)))
-      (if (or (null pub) (not (fx= (len pub) 32)))
-        (error "cluster-tls-listen: invalid Ed25519 certificate")
-        (let* ((lr (net/acr-tcp-listen port))
-               (lfd (car lr))
-               (actual-port (cdr lr))
-               (sr (xa-try (lambda ()
-                             (spawn (lambda ()
-                                      (tls-accept-loop lfd cert-der priv-seed handler 0
-                                        (make-tlsaccstate nil (map) (map) (map) 0)))
-                               nil)))))
-          (if (eq (at sr 0) 'ok)
-            (make-clustertlslistener lfd actual-port cert-der pub (at sr 1))
-            (progn
-              (net/acr-tcp-close lfd)
-              (error "cluster-tls-listen: could not spawn acceptor")))))))
+      (cond
+        ((or (fx> (len cert-der) 262131) (null pub) (not (fx= (len pub) 32)))
+         (error "cluster-tls-listen: invalid Ed25519 certificate"))
+        ((not (fx= (len priv-seed) 32))
+         (error "cluster-tls-listen: invalid Ed25519 private seed"))
+        (t
+         (let ((lr (net/acr-tcp-listen-opt port)))
+           (if (null lr)
+             (error (cat "cluster-tls-listen: failed to listen on port " (str port)))
+             (let* ((lfd (car lr))
+                    (actual-port (cdr lr))
+                    (sr (xa-try (lambda ()
+                                  (spawn (lambda ()
+                                           (tls-accept-loop lfd cert-der priv-seed handler 0
+                                             (make-tlsaccstate nil (map) (map) (map) 0)))
+                                    nil)))))
+               (if (eq (at sr 0) 'ok)
+                 (make-clustertlslistener lfd actual-port cert-der pub (at sr 1))
+                 (progn
+                   (net/acr-tcp-close lfd)
+                   (error "cluster-tls-listen: could not spawn acceptor"))))))))))
 
   ;; Return the bound TCP port of a running ClusterTlsListener.
   (def cluster-tls-port ((listener ClusterTlsListener)) -> i64
@@ -765,7 +772,7 @@
       (tls/acr-tls-connect-pinned host port expected-pub timeout-ms)))
 
   ;; Send an encrypted length-prefixed payload over a TLS 1.3 tunnel and await its encrypted reply.
-  ;; Returns (cons updated-conn reply-str); nil is terminal and closes the socket cleanly on all errors/timeouts.
+  ;; Rejects unexpected trailing bytes after the reply frame; nil is terminal and closes the socket cleanly.
   (def cluster-tls-send ((conn tls/TLSConnection) (payload str) (timeout-ms i64)) -> (? (pair tls/TLSConnection str)) !io
     (let ((conn1 (tls-write-frame conn payload)))
       (if (null conn1)

@@ -260,17 +260,20 @@ def xa_cmod_trace_fn(mod):
     else:
         return None
 
-# Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"`
-# (preventing recursive tracing when the tracer calls `xa-std-json-str` -> `xa-json-plain-*`).
+# Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"` (preventing recursive
+# tracing when the tracer calls `xa-std-json-str` -> `xa-json-*` escapers, or traced key sorts reach `xa-u32-cmp`).
 def xa_trace_std_helper_p(fname: str) -> bool:
     n = al_len(fname)
     return (
         (al_bool((n >= 7)) and al_equal(al_sub(fname, 0, 7), "xa-std-")) or
         (
-            (al_bool((n >= 14)) and al_equal(al_sub(fname, 0, 14), "xa-json-plain-")) or
+            (al_bool((n >= 8)) and al_equal(al_sub(fname, 0, 8), "xa-json-")) or
             (
-                (al_bool((n >= 8)) and al_equal(al_sub(fname, 0, 8), "xa-kcmp-")) or
-                (al_bool((n >= 8)) and al_equal(al_sub(fname, 0, 8), "xa-pvec-"))
+                (al_bool((n >= 7)) and al_equal(al_sub(fname, 0, 7), "xa-u32-")) or
+                (
+                    (al_bool((n >= 8)) and al_equal(al_sub(fname, 0, 8), "xa-kcmp-")) or
+                    (al_bool((n >= 8)) and al_equal(al_sub(fname, 0, 8), "xa-pvec-"))
+                )
             )
         )
     )

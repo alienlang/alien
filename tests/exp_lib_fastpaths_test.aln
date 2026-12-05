@@ -3,6 +3,7 @@
 (import exp.cli :as cli)
 (import exp.fs_safe :as fs)
 (import exp.json :as json)
+(import exp.json_scan :as scan)
 (import exp.jsonl :as jsonl)
 (import exp.jsonrpc :as rpc)
 (import exp.sh :as sh)
@@ -19,13 +20,13 @@
     t
     (error (cat name ": expected " (format-sexp expected) ", got " (format-sexp actual)))))
 
-;; Tests that every byte receives the same JSON treatment in each position of a scanner word.
+;; Tests that every byte receives the same JSON treatment in each position of an 8-byte scanner window.
 (def- check-json-word-bytes ((offset i64) (b i64)) -> bool
   (cond
-    ((fx= offset 4) t)
+    ((fx= offset 8) t)
     ((fx= b 256) (check-json-word-bytes (fx+ offset 1) 0))
     (t
-     (let* ((raw (cat (sub "abc" 0 offset) (bytes-byte b) "XYZ"))
+     (let* ((raw (cat (sub "abcdefgh" 0 offset) (bytes-byte b) "01234567"))
             (quoted (cat "\"" raw "\""))
             (plain (and (fx>= b 32) (fx< b 128) (not (fx= b 34)) (not (fx= b 92)))))
        (expect "JSON byte lane" plain (car (json/parse quoted)))
@@ -35,9 +36,23 @@
          (expect "SJSON plain encoding" quoted (sj/encode raw)))
        (check-json-word-bytes offset (fx+ b 1))))))
 
+;; Checks 16-byte scan-utf8 across all 16 lane positions for valid ASCII, valid UTF-8, and invalid bytes.
+(def- check-utf8-lanes ((offset i64)) -> bool
+  (if (fx= offset 16)
+    t
+    (let* ((pfx (sub "0123456789abcdef" 0 offset))
+           (good (cat pfx "雪😀0123456789abcdef"))
+           (bad (cat pfx (bytes-byte 255) "0123456789abcdef")))
+      (expect "scan-utf8 valid lane" (len good) (scan/scan-utf8 good 0 (len good)))
+      (expect "valid-utf8-p true" t (scan/valid-utf8-p good))
+      (expect "scan-utf8 invalid lane" offset (scan/scan-utf8 bad 0 (len bad)))
+      (expect "valid-utf8-p false" nil (scan/valid-utf8-p bad))
+      (check-utf8-lanes (fx+ offset 1)))))
+
 ;; Checks short integer boundaries, exact fallback, JSONL recovery and Unicode escape handling.
 (def check-json ()
   (check-json-word-bytes 0 0)
+  (check-utf8-lanes 0)
   (expect "ordinary JSON keeps the last decoded name" 2
           (get (cdr (json/parse "{\"x\":1,\"\\u0078\":2}")) "x"))
   (expect "strict JSON rejects the same decoded name" 'err
@@ -82,15 +97,15 @@
     (expect "a batch item must be exactly one value" nil
             (car (rpc/try-encode-batch (list (cat frame "," frame)))))))
 
-;; Exercises all byte values in each lane of the right trim fast path against the scalar contract.
+;; Exercises all byte values in each lane of the 8-byte right trim fast path against the scalar contract.
 (def- check-trim-word-bytes ((offset i64) (b i64)) -> bool
   (cond
-    ((fx= offset 4) t)
+    ((fx= offset 8) t)
     ((fx= b 256) (check-trim-word-bytes (fx+ offset 1) 0))
     (t
-     (let* ((spaces (cat " \t" (bytes-byte 11) (bytes-byte 12) "\r\n "))
+     (let* ((spaces (cat " \t" (bytes-byte 11) (bytes-byte 12) "\r\n \t\r\n "))
             (prefix (cat "text" (sub spaces 0 offset) (bytes-byte b)))
-            (tail (sub spaces 0 (fx+ 4 offset)))
+            (tail (sub spaces 0 (fx+ 8 offset)))
             (ws (or (fx= b 32) (and (fx>= b 9) (fx<= b 13)))))
        (expect "right trim byte lane" (if ws "text" prefix) (s/trim-right (cat prefix tail)))
        (check-trim-word-bytes offset (fx+ b 1))))))
@@ -129,6 +144,7 @@
           (m/and-let* ((x nil) (y (error "unreachable initializer"))) (error "unreachable body")))
   (expect "shadowed bindings use the preceding value" 5 (m/and-let* ((x 4) (x (+ x 1))) x))
   (expect "a present nil is Some" t (res/some-p (res/map-get-opt (map "k" nil) "k")))
+  (expect "a present non-nil is Some with value" 42 (res/option-unwrap-or (res/map-get-opt (map "k" 42) "k") 0))
   (expect "an absent key is None" t (res/none-p (res/map-get-opt (map "k" nil) "other")))
   (expect "negative vector index returns Some" 8 (res/option-unwrap-or (res/vec-get-opt #(7 8) -1) 0))
   (expect "wide vector index returns None, not overflow" t
@@ -136,18 +152,73 @@
   (expect "wide negative persistent vector index returns None" t
           (res/none-p (res/pvec-get-opt (pvec-push (pvec-empty) 7) -18446744073709551616))))
 
+;; Builds a list of n descending f64 values (n, n-1, ..., 1) for large Introselect tests.
+(def- make-desc-f64 ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0)
+    acc
+    (make-desc-f64 (fx- n 1) (cons (f64 n) acc))))
+
+;; Builds a list of n identical f64 copies to exercise equal-element Hoare partition splitting.
+(def- make-rep-f64 ((n i64) (v f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0)
+    acc
+    (make-rep-f64 (fx- n 1) v (cons v acc))))
+
+;; Builds an interleaved organ-pipe f64 list (1, n, 2, n-1, ...) to stress median-of-3 pivot selection.
+(def- make-pipe-f64 ((lo i64) (hi i64) (acc (list f64))) -> (list f64)
+  (cond
+    ((fx> lo hi) acc)
+    ((fx= lo hi) (cons (f64 lo) acc))
+    (t (make-pipe-f64 (fx+ lo 1) (fx- hi 1) (cons (f64 hi) (cons (f64 lo) acc))))))
+
 ;; Covers helper behavior where the faster path skips a previously required generic operation.
 (def check-tools ()
   (expect "two middle floating samples" 3.5 (bench/median-f64 '(9.0 1.0 4.0 3.0)))
+  (expect "single floating sample" 7.5 (bench/median-f64 '(7.5)))
+  (expect "two floating samples" 2.5 (bench/median-f64 '(1.0 4.0)))
   (expect "mixed integer and float samples still widen" 3.5 (bench/median-f64 '(9.0 1.0 4.0 3)))
-  (expect "non-middle NaN still propagates" nil
+  (expect "large odd Introselect (n=65)" 33.0 (bench/median-f64 (make-desc-f64 65 nil)))
+  (expect "large even Introselect (n=64)" 32.5 (bench/median-f64 (make-desc-f64 64 nil)))
+  (expect "all-equal Introselect (n=64)" 5.0 (bench/median-f64 (make-rep-f64 64 5.0 nil)))
+  (expect "organ-pipe Introselect (n=101)" 51.0 (bench/median-f64 (make-pipe-f64 1 101 nil)))
+  (expect "organ-pipe Introselect (n=100)" 50.5 (bench/median-f64 (make-pipe-f64 1 100 nil)))
+  (expect "+inf and -inf cancel sum without NaN" 5.0
+          (bench/median-f64 (list (f64 "-inf") 2.0 5.0 9.0 (f64 "inf"))))
+  (expect "non-middle NaN still propagates (small)" nil
           (let ((mid (bench/median-f64 (list 1.0 2.0 3.0 (f64/ 0.0 0.0))))) (f64= mid mid)))
+  (expect "non-middle NaN still propagates (large)" nil
+          (let ((mid (bench/median-f64 (cons (f64/ 0.0 0.0) (make-desc-f64 50 nil))))) (f64= mid mid)))
+  (expect "huge finite average does not overflow" 1.0e+308
+          (bench/median-f64 '(1.0e+308 1.0e+308 1.0e+308 1.0e+308)))
+  ;; R12 rev-M1: signed-zero total order (-0.0 < +0.0) across odd/even & small/Introselect sizes
+  (expect "signed zero (0.0 -0.0 1.0) keeps +0.0" t (f64> (f64/ 1.0 (bench/median-f64 (list 0.0 -0.0 1.0))) 0.0))
+  (expect "signed zero (-0.0 0.0 1.0) keeps +0.0" t (f64> (f64/ 1.0 (bench/median-f64 (list -0.0 0.0 1.0))) 0.0))
+  (expect "signed zero (1.0 0.0 -0.0) keeps +0.0" t (f64> (f64/ 1.0 (bench/median-f64 (list 1.0 0.0 -0.0))) 0.0))
+  (expect "signed zero (-0.0 -0.0 1.0) keeps -0.0" t (f64< (f64/ 1.0 (bench/median-f64 (list -0.0 -0.0 1.0))) 0.0))
+  (expect "signed zero (-1.0 -0.0 0.0) keeps -0.0" t (f64< (f64/ 1.0 (bench/median-f64 (list -1.0 -0.0 0.0))) 0.0))
+  (expect "signed zero even (-1.0 -0.0 0.0 1.0) keeps +0.0" t (f64> (f64/ 1.0 (bench/median-f64 (list -1.0 -0.0 0.0 1.0))) 0.0))
+  (expect "signed zero even (-1.0 -0.0 -0.0 1.0) keeps -0.0" t (f64< (f64/ 1.0 (bench/median-f64 (list -1.0 -0.0 -0.0 1.0))) 0.0))
+  (expect "signed zero Introselect odd +0.0" t
+          (f64> (f64/ 1.0 (bench/median-f64 (list 1.0 2.0 3.0 4.0 0.0 -0.0 -1.0 -2.0 -3.0))) 0.0))
+  (expect "signed zero Introselect odd -0.0" t
+          (f64< (f64/ 1.0 (bench/median-f64 (list 1.0 2.0 3.0 0.0 -0.0 -1.0 -2.0 -3.0 -4.0))) 0.0))
+  (expect "signed zero Introselect even +0.0" t
+          (f64> (f64/ 1.0 (bench/median-f64 (list 1.0 2.0 3.0 4.0 0.0 -0.0 -1.0 -2.0 -3.0 -4.0))) 0.0))
+  (expect "signed zero Introselect even -0.0" t
+          (f64< (f64/ 1.0 (bench/median-f64 (list 1.0 2.0 3.0 0.0 -0.0 -0.0 -1.0 -2.0 -3.0 -4.0))) 0.0))
   (expect "long flag presence" t (get (cdr (cli/parse-args '("--ready") '(("ready" flag "r" nil "")))) "ready"))
   (expect "dirname collapses trailing slash runs" "/a" (sh/dirname "/a////b////"))
   (expect "dirname preserves root" "/" (sh/dirname "////"))
   (expect "basename preserves root" "/" (sh/basename "////"))
   (expect "normalized skip deduplication" '("[SKIP] test: bin not found")
           (tk/skip-scan "[SKIP] /tmp/first/test: bin not found\n [SKIP] /tmp/second/test: bin not found\r\n"))
+  (expect "mid-line SKIP ignored while indented SKIPs kept"
+          '("[SKIP] a" "[SKIP] b" "[SKIP] c")
+          (tk/skip-scan "info [SKIP] ignored\n[SKIP] a\n [SKIP] b\n  \t[SKIP] c"))
+  (expect "join-nonempty with leading, middle, trailing holes" "a,b,c"
+          (s/join-nonempty (list "" nil "a" "" "b" nil "c" "") ","))
+  (expect "join-nonempty all empty" "" (s/join-nonempty (list "" nil "") ","))
+  (expect "join-nonempty single item" "only" (s/join-nonempty (list nil "only" "") ","))
   (expect "repeated raw skip preserves a distinct record of the same length"
           '("[SKIP] test: a not found" "[SKIP] test: b not found")
           (tk/skip-scan "[SKIP] test: a not found\nrun completed\n[SKIP] test: a not found\n[SKIP] test: b not found\n")))

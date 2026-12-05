@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 36 fns, 1 structs | 26 effectful]
+// [Alien pure view (go) | 34 fns, 1 structs | 25 effectful]
 // effects: spawn=2
 package acr_supervisor
 
@@ -14,7 +14,6 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
-func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -144,7 +143,7 @@ type ChildEntry[I any, R any] = []any
 // Child summary pair (list id pid) sent in sup-ready, children, and children-restarted notices.
 type ChildSummaryItem = struct{ Head ChildId; Tail []SupPid }
 
-// Split result around a crashed child: #(prefix-entries crashed-entry suffix-entries).
+// Split result around a crashed child: #(reversed-prefix-entries crashed-entry suffix-entries).
 type ChildSplit[I any, R any] = []any
 
 // Parent notice protocol: the (list tag ...) notices a supervisor sends to the actor that started it
@@ -253,32 +252,69 @@ func supProperListP[A any](xs0 A) bool {
 	}
 }
 
-// A child spec is exactly three fields, with a callable and proper argument list.
+// Return t iff child id cid already appears in seen (by structural equality).
 // local
-func supChildSpecP[A any](spec0 A) bool {
-	spec := func() any { if (0 == 1) { return alSym("spec") }; return spec0 }()
-	__xar_m := spec
-	if (alIsPair(__xar_m) &&
-		(alIsPair(alTail(__xar_m)) &&
-			(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-		fn := alHead(alTail(__xar_m))
-		_ = fn
-		args := alHead(alTail(alTail(__xar_m)))
-		_ = args
-		return alAnd(functionp(fn), func() any { return supProperListP(args) })
+func supIdMemP[A any](cid A, seen []A) bool {
+	if (seen == nil) {
+		return nil
+	} else if alEqual(cid, alHead(seen)) {
+		return true
+	} else {
+		return supIdMemP(cid, alTail(seen))
 	}
-	return nil
 }
 
-// Reject a malformed child spec before starting the supervisor or any of its children.
+// Validate every legacy child spec synchronously before spawning: proper spec list, exact
+// (list id fn args) shape, callable fn, proper args list, and unique child ids across the supervisor.
 // local
-func supCheckChildSpecs[E any](specs []E) bool {
+// !caps: !dyn
+func supValidateSpecs[E any](specs []E, seen []E) bool {
 	if (specs == nil) {
 		return true
-	} else if alTruthy(supChildSpecP(alHead(specs))) {
-		return supCheckChildSpecs(alTail(specs))
+	} else if (!pairp(specs)) {
+		panic("supervisor: child-specs must be a proper list")
 	} else {
-		panic("supervisor: child spec must be (list id fn args)")
+		sp0 := alHead(specs)
+		sp := func() any { if (0 == 1) { return alSym("spec") }; return sp0 }()
+		if (!(pairp(sp) &&
+			pairp(alTail(sp)) &&
+			pairp(alTail(alTail(sp))) &&
+			(alTail(alTail(alTail(sp))) == nil))) {
+			panic("supervisor: child spec must be (list id fn args)")
+		} else if (!(alTruthy(functionp(nth(1, sp))))) {
+			panic(alCat("supervisor: child fn must be callable for id: ", alStr(nth(0, sp))))
+		} else if (!(alTruthy(supProperListP(nth(2, sp))))) {
+			panic(alCat("supervisor: child args must be a proper list for id: ", alStr(nth(0, sp))))
+		} else if alTruthy(supIdMemP(nth(0, sp), seen)) {
+			panic(alCat("supervisor: duplicate child id: ", alStr(nth(0, sp))))
+		} else {
+			return supValidateSpecs(alTail(specs), alCons(nth(0, sp), seen))
+		}
+	}
+}
+
+// Reject duplicate child ids among typed child specs (by structural equality) before spawning anything.
+// local
+// !caps: !e
+func supCheckTypedIds[I any, R any](specs []ChildSpec[I, R], seen []I) bool {
+	if (specs == nil) {
+		return true
+	} else if alTruthy(supIdMemP(childspecId(alHead(specs)), seen)) {
+		panic(alCat("supervisor: duplicate child id: ", alStr(childspecId(alHead(specs)))))
+	} else {
+		return supCheckTypedIds(alTail(specs), alCons(childspecId(alHead(specs)), seen))
+	}
+}
+
+// Validate restart-intensity bounds: max-restarts >= 0 and max-seconds >= 1.
+// local
+func supCheckIntensity(maxRestarts int64, maxSeconds int64) bool {
+	if (maxRestarts < 0) {
+		panic(alCat("supervisor: max-restarts must be >= 0, got: ", alStr(maxRestarts)))
+	} else if (maxSeconds < 1) {
+		panic(alCat("supervisor: max-seconds must be >= 1, got: ", alStr(maxSeconds)))
+	} else {
+		return true
 	}
 }
 
@@ -324,77 +360,24 @@ func supChildSummary[I any, R any](children []ChildEntry[I, R], acc []ChildSumma
 	}
 }
 
-// Look up a child entry by pid, or return nil.
+// Reverse child entry list xs onto acc without allocating an intermediate reversed list.
 // local
 // !caps: !e
-func supFindChild[I any, R any](children []ChildEntry[I, R], targetPid SupPid) *ChildEntry[I, R] {
-	if (children == nil) {
-		return nil
-	} else if alEqual(alAt(alHead(children), 0), targetPid) {
-		return alHead(children)
+func supRevAppend[I any, R any](xs []ChildEntry[I, R], acc []ChildEntry[I, R]) []ChildEntry[I, R] {
+	if (xs == nil) {
+		return acc
 	} else {
-		return supFindChild(alTail(children), targetPid)
+		return supRevAppend(alTail(xs), alCons(alHead(xs), acc))
 	}
 }
 
-// Remove the child entry matching dead-pid from children.
-// local
-// !caps: !e
-func supRemoveChild[I any, R any](children []ChildEntry[I, R], deadPid SupPid, acc []ChildEntry[I, R]) []ChildEntry[I, R] {
-	if (children == nil) {
-		return reverse(acc)
-	} else {
-		ent := alHead(children)
-		if alEqual(alAt(ent, 0), deadPid) {
-			return supRemoveChild(alTail(children), deadPid, acc)
-		} else {
-			return supRemoveChild(alTail(children), deadPid, alCons(ent, acc))
-		}
-	}
-}
-
-// Replace the pid of the child entry matching dead-pid with new-pid.
-// local
-// !caps: !e
-func supReplaceChild[I any, R any](children []ChildEntry[I, R], deadPid SupPid, newPid SupPid, acc []ChildEntry[I, R]) []ChildEntry[I, R] {
-	if (children == nil) {
-		return reverse(acc)
-	} else {
-		ent := alHead(children)
-		if alEqual(alAt(ent, 0), deadPid) {
-			return supReplaceChild(
-				alTail(children),
-				deadPid,
-				newPid,
-				alCons([]any{newPid, alAt(ent, 1), alAt(ent, 2)}, acc),
-			)
-		} else {
-			return supReplaceChild(alTail(children), deadPid, newPid, alCons(ent, acc))
-		}
-	}
-}
-
-// Monitor, unlink, and send untrappable 'kill to every child in children order before awaiting exits.
-// local
-// !caps: !actors
-func supSendKills[I any, R any](children []ChildEntry[I, R]) bool {
-	if (children == nil) {
-		return true
-	} else {
-		cpid := alAt(alHead(children), 0)
-		monitor(cpid)
-		unlink(cpid)
-		exitActor(cpid, alSym("kill"))
-		return supSendKills(alTail(children))
-	}
-}
-
-// Block until a 'down notice arrives for cpid, re-sending 'kill every 5s until it terminates.
+// Block until a 'down notice arrives for cpid, re-sending untrappable 'kill every 250ms,
+// then drain any stale (exit cpid _) signal already queued in the supervisor mailbox.
 // local
 // !caps: !actors
 func supAwaitDown(cpid SupPid) bool {
 	done := func() any {
-		__xar_msg := alRecvTimeout(5000) // recv-match
+		__xar_msg := alRecvTimeout(250) // recv-match
 		if __xar_msg == nil {
 			return nil
 		} else {
@@ -413,6 +396,23 @@ func supAwaitDown(cpid SupPid) bool {
 		}
 	}()
 	if alTruthy(done) {
+		{
+			__xar_msg := alRecvTimeout(0) // recv-match
+			if __xar_msg == nil {
+				_ = nil
+			} else {
+				__xar_m := alAt(__xar_msg, 1)
+				if ((alIsPair(__xar_m) &&
+						(alHead(__xar_m) == alSym("exit")) &&
+						(alIsPair(alTail(__xar_m)) &&
+							(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) &&
+					func() bool { p := alHead(alTail(__xar_m)); _ = p; return alEqual(p, cpid) }()) {
+					p := alHead(alTail(__xar_m))
+					_ = p
+					_ = true
+				}
+			}
+		}
 		return true
 	} else {
 		exitActor(cpid, alSym("kill"))
@@ -420,51 +420,49 @@ func supAwaitDown(cpid SupPid) bool {
 	}
 }
 
-// Wait for every child in children to deliver its 'down notice.
-// local
-// !caps: !actors
-func supAwaitAll[I any, R any](children []ChildEntry[I, R]) bool {
-	if (children == nil) {
-		return true
-	} else {
-		supAwaitDown(alAt(alHead(children), 0))
-		return supAwaitAll(alTail(children))
-	}
-}
-
-// Monitor, unlink, and send untrappable 'kill to all children first, then await every 'down
-// notice so old children are dead before replacements spawn or stop confirmation is sent.
+// Terminate children sequentially in list order (callers pass reversed spec order): monitor, unlink,
+// send untrappable 'kill, and await 'down for each child before stopping the next, so old children are
+// dead before replacements spawn or stop confirmation is sent.
 // local
 // !caps: !actors
 func supKillAll[I any, R any](children []ChildEntry[I, R]) bool {
-	supSendKills(children)
-	return supAwaitAll(children)
+	if (children == nil) {
+		return true
+	} else {
+		cpid := alAt(alHead(children), 0)
+		monitor(cpid)
+		unlink(cpid)
+		exitActor(cpid, alSym("kill"))
+		supAwaitDown(cpid)
+		return supKillAll(alTail(children))
+	}
 }
 
-// Split children around target-pid into #(prefix entry suffix) preserving spec order, or nil if absent.
+// Split children around target-pid into #(prefix-rev entry suffix) in a single pass, or nil if absent.
 // local
 // !caps: !e
 func supSplitAt[I any, R any](children []ChildEntry[I, R], targetPid SupPid, prefixRev []ChildEntry[I, R]) *ChildSplit[I, R] {
 	if (children == nil) {
 		return nil
 	} else if alEqual(alAt(alHead(children), 0), targetPid) {
-		return []any{reverse(prefixRev), alHead(children), alTail(children)}
+		return []any{prefixRev, alHead(children), alTail(children)}
 	} else {
 		return supSplitAt(alTail(children), targetPid, alCons(alHead(children), prefixRev))
 	}
 }
 
-// Prune restart timestamps strictly older than cutoff (now - window_ns).
+// Prune newest-first restart timestamps strictly older than window-ns relative to now,
+// using overflow-proof age comparison (now - t0 <= window-ns) and stopping at the first expired entry.
 // local
-func supPruneTs(tsList []int64, cutoff int64, acc []int64) []int64 {
+func supPruneTs(tsList []int64, now int64, windowNs int64, acc []int64) []int64 {
 	if (tsList == nil) {
 		return reverse(acc)
 	} else {
 		t0 := alHead(tsList)
-		if (t0 >= cutoff) {
-			return supPruneTs(alTail(tsList), cutoff, alCons(t0, acc))
+		if (alWrap((now - t0)) <= windowNs) {
+			return supPruneTs(alTail(tsList), now, windowNs, alCons(t0, acc))
 		} else {
-			return supPruneTs(alTail(tsList), cutoff, acc)
+			return reverse(acc)
 		}
 	}
 }
@@ -485,133 +483,131 @@ func supCheckStrategy(strategy AlSym) AlSym {
 // Parent notices are consed so every element checks against the typed SupNotice handle protocol.
 // local
 // !caps: (!io !actors !e)
-func supLoop[I any, R any](parent AlPid[SupNotice], strategy AlSym, children []ChildEntry[I, R], restartTs []int64, maxRestarts int64, maxSeconds int64) AlSym {
+func supLoop[I any, R any](parent AlPid[SupNotice], strategy AlSym, children []ChildEntry[I, R], restartTs []int64, maxRestarts int64, windowNs int64) AlSym {
 	msg := recv()
 	if alEq(msg, alSym("stop")) {
 		supKillAll(reverse(children))
 		send(parent, alCons(alSym("sup-stopped"), alCons(self(), nil)))
 		return alSym("stopped")
-	} else if (pairp(msg) && alEq(alHead(msg), alSym("stop")) && pairp(alTail(msg))) {
-		supKillAll(reverse(children))
-		{
-			replyTo := nth(1, msg)
-			if alTruthy(pidp(replyTo)) {
-				send(replyTo, []any{alSym("sup-stopped"), self()})
-			} else {
-				send(parent, alCons(alSym("sup-stopped"), alCons(self(), nil)))
-			}
-		}
-		return alSym("stopped")
-	} else if (pairp(msg) && alEq(alHead(msg), alSym("which-children")) && pairp(alTail(msg))) {
-		{
-			replyTo := nth(1, msg)
-			if alTruthy(pidp(replyTo)) {
-				send(replyTo, []any{alSym("children"), supChildSummary(children, nil)})
-			}
-		}
-		return supLoop(parent, strategy, children, restartTs, maxRestarts, maxSeconds)
-	} else if (pairp(msg) &&
-		alEq(alHead(msg), alSym("exit")) &&
-		pairp(alTail(msg)) &&
-		pairp(alTail(alTail(msg)))) {
-		deadPid := nth(1, msg)
-		reason := nth(2, msg)
-		entry := func() any { if alTruthy(pidp(deadPid)) { return supFindChild(children, deadPid) }; return nil }()
-		if (alTruthy(pidp(deadPid)) && alEqual(deadPid, parent)) {
-			supKillAll(reverse(children))
-			if alEq(reason, alSym("normal")) {
-				return alSym("parent-exit")
-			} else {
-				panic(alCat("supervisor: parent exited: ", alStr(reason)))
-			}
-		} else if ((entry == nil) || (!alTruthy(pidp(deadPid)))) {
-			return supLoop(parent, strategy, children, restartTs, maxRestarts, maxSeconds)
-		} else if alEq(reason, alSym("normal")) {
-			send(parent, alCons(alSym("child-done"), alCons(alAt(entry, 1), alCons(deadPid, nil))))
-			return supLoop(
-				parent,
-				strategy,
-				supRemoveChild(children, deadPid, nil),
-				restartTs,
-				maxRestarts,
-				maxSeconds,
-			)
-		} else {
-			now := sysTimeNs()
-			winSec := func() any {
-				if (maxSeconds < 1) {
-					return 1
-				} else if (maxSeconds > 1000000000) {
-					return 1000000000
+	} else if (!pairp(msg)) {
+		return supLoop(parent, strategy, children, restartTs, maxRestarts, windowNs)
+	} else {
+		tag := alHead(msg)
+		rest1 := alTail(msg)
+		if (alEq(tag, alSym("exit")) && pairp(rest1) && pairp(alTail(rest1))) {
+			deadPid := alHead(rest1)
+			reason := alHead(alTail(rest1))
+			if (!alTruthy(pidp(deadPid))) {
+				return supLoop(parent, strategy, children, restartTs, maxRestarts, windowNs)
+			} else if alEqual(deadPid, parent) {
+				supKillAll(reverse(children))
+				if alEq(reason, alSym("normal")) {
+					return alSym("parent-exit")
 				} else {
-					return maxSeconds
+					panic(alCat("supervisor: parent exited: ", alStr(reason)))
 				}
-			}()
-			windowNs := (winSec * 1000000000)
-			cutoff := (now - windowNs)
-			recent := alCons(now, supPruneTs(restartTs, cutoff, nil))
-			recentCount := alLen(recent)
-			cid := alAt(entry, 1)
-			if (recentCount > maxRestarts) {
-				supKillAll(reverse(supRemoveChild(children, deadPid, nil)))
-				send(
-					parent,
-					alCons(alSym("sup-max-restarts"), alCons(cid, alCons(deadPid, alCons(alWrap((recentCount - 1)), nil)))),
-				)
-				return alSym("max-restarts")
-			} else if alEq(strategy, alSym("one-for-all")) {
-				others := supRemoveChild(children, deadPid, nil)
-				_kill := supKillAll(reverse(others))
-				nextChildren := supRespawnAll(children, nil)
-				send(
-					parent,
-					alCons(alSym("children-restarted"), alCons(strategy, alCons(cid, alCons(deadPid, alCons(supChildSummary(nextChildren, nil), alCons(recentCount, nil)))))),
-				)
-				return supLoop(parent, strategy, nextChildren, recent, maxRestarts, maxSeconds)
-			} else if alEq(strategy, alSym("rest-for-one")) {
+			} else {
 				sp := supSplitAt(children, deadPid, nil)
 				if (sp == nil) {
-					return supLoop(parent, strategy, children, recent, maxRestarts, maxSeconds)
+					return supLoop(parent, strategy, children, restartTs, maxRestarts, windowNs)
 				} else {
-					prefix := alAt(sp, 0)
-					crashed := alAt(sp, 1)
+					prefixRev := alAt(sp, 0)
+					entry := alAt(sp, 1)
 					suffix := alAt(sp, 2)
-					_kill := supKillAll(reverse(suffix))
-					restarted := supRespawnAll(alCons(crashed, suffix), nil)
-					nextChildren := append(prefix, restarted)
-					send(
-						parent,
-						alCons(alSym("children-restarted"), alCons(strategy, alCons(cid, alCons(deadPid, alCons(supChildSummary(nextChildren, nil), alCons(recentCount, nil)))))),
-					)
-					return supLoop(parent, strategy, nextChildren, recent, maxRestarts, maxSeconds)
+					childPid := alAt(entry, 0)
+					cid := alAt(entry, 1)
+					if alEq(reason, alSym("normal")) {
+						send(parent, alCons(alSym("child-done"), alCons(cid, alCons(childPid, nil))))
+						return supLoop(parent, strategy, supRevAppend(prefixRev, suffix), restartTs, maxRestarts, windowNs)
+					} else {
+						now := sysTimeNs()
+						recent := alCons(now, supPruneTs(restartTs, now, windowNs, nil))
+						recentCount := alLen(recent)
+						if (recentCount > maxRestarts) {
+							supKillAll(supRevAppend(suffix, prefixRev))
+							send(
+								parent,
+								alCons(alSym("sup-max-restarts"), alCons(cid, alCons(childPid, alCons(alWrap((recentCount - 1)), nil)))),
+							)
+							return alSym("max-restarts")
+						} else if alEq(strategy, alSym("one-for-all")) {
+							_kill := supKillAll(supRevAppend(suffix, prefixRev))
+							nextChildren := supRespawnAll(children, nil)
+							send(
+								parent,
+								alCons(alSym("children-restarted"), alCons(strategy, alCons(cid, alCons(childPid, alCons(supChildSummary(nextChildren, nil), alCons(recentCount, nil)))))),
+							)
+							return supLoop(parent, strategy, nextChildren, recent, maxRestarts, windowNs)
+						} else if alEq(strategy, alSym("rest-for-one")) {
+							_kill := supKillAll(reverse(suffix))
+							restarted := supRespawnAll(alCons(entry, suffix), nil)
+							nextChildren := supRevAppend(prefixRev, restarted)
+							send(
+								parent,
+								alCons(alSym("children-restarted"), alCons(strategy, alCons(cid, alCons(childPid, alCons(supChildSummary(nextChildren, nil), alCons(recentCount, nil)))))),
+							)
+							return supLoop(parent, strategy, nextChildren, recent, maxRestarts, windowNs)
+						} else {
+							spec := alAt(entry, 2)
+							newPid := supSpawnChild(spec)
+							newEntry := []any{newPid, cid, spec}
+							nextChildren := supRevAppend(prefixRev, alCons(newEntry, suffix))
+							send(
+								parent,
+								alCons(alSym("child-restarted"), alCons(cid, alCons(childPid, alCons(newPid, alCons(recentCount, nil))))),
+							)
+							return supLoop(parent, strategy, nextChildren, recent, maxRestarts, windowNs)
+						}
+					}
 				}
-			} else {
-				sp := alAt(entry, 2)
-				newPid := supSpawnChild(sp)
-				nextChildren := supReplaceChild(children, deadPid, newPid, nil)
-				send(
-					parent,
-					alCons(alSym("child-restarted"), alCons(cid, alCons(deadPid, alCons(newPid, alCons(recentCount, nil))))),
-				)
-				return supLoop(parent, strategy, nextChildren, recent, maxRestarts, maxSeconds)
 			}
+		} else if (alEq(tag, alSym("which-children")) && pairp(rest1)) {
+			{
+				replyTo := alHead(rest1)
+				if alTruthy(pidp(replyTo)) {
+					send(replyTo, []any{alSym("children"), supChildSummary(children, nil)})
+				}
+			}
+			return supLoop(parent, strategy, children, restartTs, maxRestarts, windowNs)
+		} else if (alEq(tag, alSym("stop")) && pairp(rest1)) {
+			supKillAll(reverse(children))
+			{
+				replyTo := alHead(rest1)
+				if alTruthy(pidp(replyTo)) {
+					send(replyTo, []any{alSym("sup-stopped"), self()})
+				} else {
+					send(parent, alCons(alSym("sup-stopped"), alCons(self(), nil)))
+				}
+			}
+			return alSym("stopped")
+		} else {
+			return supLoop(parent, strategy, children, restartTs, maxRestarts, windowNs)
 		}
-	} else {
-		return supLoop(parent, strategy, children, restartTs, maxRestarts, maxSeconds)
 	}
 }
 
-// Supervisor actor entry: enables trap-exit, spawns/links children, notifies parent, and loops.
+// Supervisor actor entry: enables trap-exit, precomputes the clamped restart window, spawns/links
+// children, notifies parent, and loops.
 // local
 // !caps: (!io !actors !e)
 func supEntry[I any, R any](parent AlPid[SupNotice], strategy AlSym, childSpecs []ChildSpec[I, R], maxRestarts int64, maxSeconds int64) AlSym {
 	trapExit(true)
+	winSec := func() any {
+		if (maxSeconds < 1) {
+			return 1
+		} else if (maxSeconds > 1000000000) {
+			return 1000000000
+		} else {
+			return maxSeconds
+		}
+	}()
+	windowNs := alWrap((winSec * 1000000000))
 	children := supSpawnAll(childSpecs, nil)
 	send(
 		parent,
 		alCons(alSym("sup-ready"), alCons(self(), alCons(supChildSummary(children, nil), nil))),
 	)
-	return supLoop(parent, strategy, children, nil, maxRestarts, maxSeconds)
+	return supLoop(parent, strategy, children, nil, maxRestarts, windowNs)
 }
 
 // Spawn the supervisor actor itself, which owns starting and restarting the given specs.
@@ -637,6 +633,8 @@ func acrChildSpec[I any, R any](id I, start func() R) ChildSpec[I, R] {
 // (max-restarts in max-seconds). Every child start is checked through !e, so nothing here is dynamic.
 // !caps: (!io !actors !e)
 func startSupervisorTypedOpts[I any, R any](strategy AlSym, childSpecs []ChildSpec[I, R], maxRestarts int64, maxSeconds int64) AlPid[SupCtl] {
+	supCheckIntensity(maxRestarts, maxSeconds)
+	supCheckTypedIds(childSpecs, nil)
 	return supStart(self(), supCheckStrategy(strategy), childSpecs, maxRestarts, maxSeconds)
 }
 
@@ -676,11 +674,13 @@ func legacyChildSpecs[E any, I any, R any](specs []E, acc []LegacySpec[I, R]) []
 	}
 }
 
-// Validate the complete legacy child list in the caller, then start the supervisor on typed specs.
+// Validate restart limits and the complete legacy child list in the caller, then start the supervisor on
+// typed specs.
 // local
 // !caps: (!io !actors !dyn)
 func supStartLegacy[E any](parent AlPid[SupNotice], strategy AlSym, childSpecs []E, maxRestarts int64, maxSeconds int64) AlPid[SupCtl] {
-	supCheckChildSpecs(childSpecs)
+	supCheckIntensity(maxRestarts, maxSeconds)
+	supValidateSpecs(childSpecs, nil)
 	return supStart(parent, strategy, legacyChildSpecs(childSpecs, nil), maxRestarts, maxSeconds)
 }
 

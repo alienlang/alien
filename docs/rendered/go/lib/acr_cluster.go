@@ -483,7 +483,7 @@ func regLoop(myNid int64, myPort int64, state RegistryNames, peers map[int64]Reg
 		if (alTruthy(pidp(replyTo)) && stringp(nm) && alTruthy(pidp(tp))) {
 			upd := regBindName(nm, tp, myNid, state)
 			broadcastPeers(peers, []any{alSym("peer-reg"), nm, tp})
-			regSend(replyTo, []any{alSym("reg-ok"), true})
+			regSend(replyTo, []any{alSym("reg-ok"), nm, true})
 			return regLoop(myNid, myPort, upd, peers, peerRmons, nodeRmons, pending)
 		}
 	}
@@ -497,7 +497,7 @@ func regLoop(myNid int64, myPort int64, state RegistryNames, peers map[int64]Reg
 		_ = nm
 		if (alTruthy(pidp(replyTo)) && stringp(nm)) {
 			res := alMapGetOr(names, nm, nil)
-			regSend(replyTo, []any{alSym("whereis-reply"), res})
+			regSend(replyTo, []any{alSym("whereis-reply"), nm, res})
 			return regLoop(myNid, myPort, state, peers, peerRmons, nodeRmons, pending)
 		}
 	}
@@ -515,7 +515,7 @@ func regLoop(myNid int64, myPort int64, state RegistryNames, peers map[int64]Reg
 			if alTruthy(pidp(oldPid)) {
 				broadcastPeers(peers, []any{alSym("peer-unreg"), nm, oldPid})
 			}
-			regSend(replyTo, []any{alSym("unreg-ok"), pidp(oldPid)})
+			regSend(replyTo, []any{alSym("unreg-ok"), nm, pidp(oldPid)})
 			return regLoop(myNid, myPort, upd, peers, peerRmons, nodeRmons, pending)
 		}
 	}
@@ -915,10 +915,15 @@ func clusterRegister[M any](cluster ClusterNode, name string, targetPid AlPid[M]
 		__xar_m := alAt(__xar_msg, 1)
 		if (alIsPair(__xar_m) &&
 			(alHead(__xar_m) == alSym("reg-ok")) &&
-			(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
-			ok := alHead(alTail(__xar_m))
+			(alIsPair(alTail(__xar_m)) &&
+				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+			nm := alHead(alTail(__xar_m))
+			_ = nm
+			ok := alHead(alTail(alTail(__xar_m)))
 			_ = ok
-			return (!(ok == nil))
+			if alEqual(nm, name) {
+				return (!(ok == nil))
+			}
 		}
 		panic("non-exhaustive")
 	}
@@ -935,13 +940,18 @@ func clusterWhereis[M any](cluster ClusterNode, name string) *AlPid[M] {
 		__xar_m := alAt(__xar_msg, 1)
 		if (alIsPair(__xar_m) &&
 			(alHead(__xar_m) == alSym("whereis-reply")) &&
-			(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
-			res := alHead(alTail(__xar_m))
+			(alIsPair(alTail(__xar_m)) &&
+				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+			nm := alHead(alTail(__xar_m))
+			_ = nm
+			res := alHead(alTail(alTail(__xar_m)))
 			_ = res
-			if alTruthy(pidp(res)) {
-				return res
-			} else {
-				panic("non-exhaustive")
+			if alEqual(nm, name) {
+				if alTruthy(pidp(res)) {
+					return res
+				} else {
+					panic("non-exhaustive")
+				}
 			}
 		}
 		panic("non-exhaustive")
@@ -959,10 +969,15 @@ func clusterUnregister(cluster ClusterNode, name string) bool {
 		__xar_m := alAt(__xar_msg, 1)
 		if (alIsPair(__xar_m) &&
 			(alHead(__xar_m) == alSym("unreg-ok")) &&
-			(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
-			ok := alHead(alTail(__xar_m))
+			(alIsPair(alTail(__xar_m)) &&
+				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+			nm := alHead(alTail(__xar_m))
+			_ = nm
+			ok := alHead(alTail(alTail(__xar_m)))
 			_ = ok
-			return (!(ok == nil))
+			if alEqual(nm, name) {
+				return (!(ok == nil))
+			}
 		}
 		panic("non-exhaustive")
 	}
@@ -1161,12 +1176,13 @@ func tlsReadFrame(conn tls.Tlsconnection, timeoutMs int64, cursor TlsCursor) *Tl
 }
 
 // Write one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
+// Packs header and payload into minimum TLS records so each frame avoids extra record crypto/syscalls.
 // Returning nil is always terminal and closes the underlying socket (including >4 MiB errors).
 // local
 // !caps: !io
 func tlsWriteFrame(conn tls.Tlsconnection, payload string) *tls.Tlsconnection {
 	plen := alLen(payload)
-	if (plen > 4194304) {
+	if ((plen < 0) || (plen > 4194304)) {
 		tls.acrTlsClose(conn)
 		return nil
 	} else {
@@ -1491,38 +1507,44 @@ func tlsAcceptLoop(lfd int64, certDer string, privSeed string, handler func(stri
 }
 
 // Start a TLS 1.3 encrypted inter-node RPC listener (port=0 picks an ephemeral port).
-// handler maps each decrypted request payload string to its response payload string.
+// Validates certificate, 32-byte Ed25519 private seed, and listener bind synchronously before spawning.
 // !caps: (!io !fs-ro !actors !try !dyn)
 func clusterTlsListen(port int64, certDer string, privSeed string, handler func(string) string) ClusterTlsListener {
 	pub := tls.acrTlsCertPubkey(certDer)
-	if ((pub == nil) || (!(alLen(pub) == 32))) {
+	if ((alLen(certDer) > 262131) || (pub == nil) || (!(alLen(pub) == 32))) {
 		panic("cluster-tls-listen: invalid Ed25519 certificate")
+	} else if (!(alLen(privSeed) == 32)) {
+		panic("cluster-tls-listen: invalid Ed25519 private seed")
 	} else {
-		lr := net.acrTcpListen(port)
-		lfd := alHead(lr)
-		actualPort := alTail(lr)
-		sr := xaTry(
-			func() any {
-				return spawn(
-					func() any {
-						return tlsAcceptLoop(
-							lfd,
-							certDer,
-							privSeed,
-							handler,
-							0,
-							makeTlsaccstate(nil, map[any]any{}, map[any]any{}, map[any]any{}, 0),
-						)
-					},
-					nil,
-				)
-			},
-		)
-		if alEq(alAt(sr, 0), alSym("ok")) {
-			return makeClustertlslistener(lfd, actualPort, certDer, pub, alAt(sr, 1))
+		lr := net.acrTcpListenOpt(port)
+		if (lr == nil) {
+			panic(alCat("cluster-tls-listen: failed to listen on port ", alStr(port)))
 		} else {
-			net.acrTcpClose(lfd)
-			panic("cluster-tls-listen: could not spawn acceptor")
+			lfd := alHead(lr)
+			actualPort := alTail(lr)
+			sr := xaTry(
+				func() any {
+					return spawn(
+						func() any {
+							return tlsAcceptLoop(
+								lfd,
+								certDer,
+								privSeed,
+								handler,
+								0,
+								makeTlsaccstate(nil, map[any]any{}, map[any]any{}, map[any]any{}, 0),
+							)
+						},
+						nil,
+					)
+				},
+			)
+			if alEq(alAt(sr, 0), alSym("ok")) {
+				return makeClustertlslistener(lfd, actualPort, certDer, pub, alAt(sr, 1))
+			} else {
+				net.acrTcpClose(lfd)
+				panic("cluster-tls-listen: could not spawn acceptor")
+			}
 		}
 	}
 }
@@ -1576,7 +1598,7 @@ func clusterTlsConnectPinned(host string, port int64, expectedPub string, timeou
 }
 
 // Send an encrypted length-prefixed payload over a TLS 1.3 tunnel and await its encrypted reply.
-// Returns (cons updated-conn reply-str); nil is terminal and closes the socket cleanly on all errors/timeouts.
+// Rejects unexpected trailing bytes after the reply frame; nil is terminal and closes the socket cleanly.
 // !caps: !io
 func clusterTlsSend(conn tls.Tlsconnection, payload string, timeoutMs int64) P {
 	result := func() P {

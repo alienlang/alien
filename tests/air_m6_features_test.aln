@@ -228,15 +228,48 @@
          (r2 (if (fx= (at rb2 0) 0) (run-bin ctx a64-p (list b2 "--call" "run")) rb2)))
     (chk (trace-all-ok-p r2) (cat "--trace * incl. escaping and multiple values (" tag ")") (both r2) f1)))
 
+;; Regression source for `--trace '*'` over the embedded stdlib's string escapers and key sort: a long plain string,
+;; tab/quote/backslash/newline escapes, a trailing escaped quote, and a string-keyed map whose keys must be sorted.
+(def- trace-str-src ()
+  (cat "(def shout (s) (cat s \"!\"))\n(def keys-of (m) (map-keys m))\n"
+       "(def run () (list (shout \"plain-ascii-text-longer-than-sixteen-bytes\")"
+       " (shout \"tab\\there \\\"q\\\" back\\\\slash nl\\nend\") (shout \"x\\\"\")"
+       " (keys-of (map \"key-bbbbbbbb\" 2 \"key-aaaaaaaa\" 1 \"key-cccccccc\" 3))))\n"))
+
+;; Check the string regression: the run completes, every user call is traced with exactly JSON-escaped arguments
+;; and results, and no embedded `xa-*` helper is traced (tracing the escaper itself used to recurse without bound).
+(def- trace-str-ok-p (r)
+  (let ((e (at r 2)))
+    (and (fx= (at r 0) 0)
+         (s/contains (at r 1) "\"tab\\there \\\"q\\\" back\\\\slash nl\\nend!\" \"x\\\"!\" (\"key-aaaaaaaa\" \"key-bbbbbbbb\" \"key-cccccccc\"))")
+         (s/contains e "TRACE {\"fn\":\"shout\",\"args\":\"(\\\"plain-ascii-text-longer-than-sixteen-bytes\\\")\"")
+         (s/contains e "TRACE {\"fn\":\"shout\",\"args\":\"(\\\"tab\\\\there \\\\\\\"q\\\\\\\" back\\\\\\\\slash nl\\\\nend\\\")\"")
+         (s/contains e "TRACE {\"fn\":\"shout\",\"args\":\"(\\\"x\\\\\\\"\\\")\",\"ret\":\"\\\"x\\\\\\\"!\\\"\"")
+         (s/contains e "\"fn\":\"keys-of\"")
+         (s/contains e "\"ret\":\"(\\\"key-aaaaaaaa\\\" \\\"key-bbbbbbbb\\\" \\\"key-cccccccc\\\")\"")
+         (s/contains e "\"fn\":\"run\"")
+         (not (s/contains e "\"fn\":\"xa-")))))
+
+;; `--trace '*'` string regression for one target (see trace-str-src).
+(def- trace-str-one (ctx tag src fail) (!io !exec)
+  (let* ((a64-p (equal tag "a64"))
+         (b (wpath ctx (cat "trstr_" tag)))
+         (rb (build ctx (append (target-flags tag) (list "--trace" "*")) src b))
+         (r (if (fx= (at rb 0) 0) (run-bin ctx a64-p (list b "--call" "run")) rb)))
+    (chk (trace-str-ok-p r) (cat "--trace * on escaped strings and string-keyed maps skips stdlib helpers (" tag ")")
+      (both r) fail)))
+
 ;; Run section 2 across x86-64 -O1, -O2, and (with qemu) aarch64-linux.
 (def- section-trace (ctx fail) (!io !fs !exec)
   (let* ((src (wpath ctx "trace_test.aln"))
          (_w (write-file src (trace-src)))
-         (f1 (trace-one ctx "o1" src fail))
-         (f2 (trace-one ctx "o2" src f1)))
+         (ssrc (wpath ctx "trace_str_test.aln"))
+         (_ws (write-file ssrc (trace-str-src)))
+         (f1 (trace-str-one ctx "o1" ssrc (trace-one ctx "o1" src fail)))
+         (f2 (trace-str-one ctx "o2" ssrc (trace-one ctx "o2" src f1))))
     (if (null (ctx-qemu ctx))
       (skip "--trace * (aarch64-linux)" "qemu-aarch64" f2)
-      (trace-one ctx "a64" src f2))))
+      (trace-str-one ctx "a64" ssrc (trace-one ctx "a64" src f2)))))
 
 ;; ============================================================================
 ;; Section 3: --profile, --profile-json, ALIEN_PROFILE_JSON=1
