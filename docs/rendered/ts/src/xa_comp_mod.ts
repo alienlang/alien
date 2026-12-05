@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 970 fns, 0 structs | 107 effectful]
+// [Alien pure view (ts) | 956 fns, 0 structs | 109 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1996,6 +1996,266 @@ export function xaJitHostKind(symalist: unknown, airX64P: unknown): unknown {
 }
 
 /**
+ * Embedded-stdlib functions a demand-compiled `--jit-aln` unit keeps as roots: every hook the whole-program JIT
+ * shake keeps (`xa-shake-mod`), the variadic `apply` proper-list guard, and the AIR builds' hook-mask roots
+ * (`xa-air-std-roots`), since lowering may call them by label; a root the program does not define is ignored.
+ */
+export function xaJitAlnStdRoots(mod: unknown, uforms: unknown): unknown {
+  const aot = xaAirStdRoots(null, xaAirNeededHookMask(uforms, null, null), xaCmodTraceFn(mod));
+  return cons(
+    "xa-std-proper-list-p",
+    cons(
+      "xa-std-parse-lisp",
+      cons(
+        "xa-std-format-sexp",
+        cons("xa-std-format-program", cons("xa-std-sort-keys", cons("xa-std-f64-parse", aot)))
+      )
+    )
+  );
+}
+
+/**
+ * Restrict a fully checked JIT module to the functions reachable from `entry`, the top-level forms and the stdlib
+ * roots (BFS over the call graph, as AIR builds shake); lowering and codegen then see only the kept functions.
+ */
+export function xaJitAlnDemandShake(mod: unknown, uforms: unknown, entry: unknown): unknown {
+  const r0 = xaShakeSeedNames(xaJitAlnStdRoots(mod, uforms), xaCmodXcmfuns(mod), null, null);
+  return xaShakeModFinish(mod, [entry], r0);
+}
+
+/**
+ * True when the module declares an `extern-c` or `export-c` binding. The x86-64 JIT host links no FFI runtime, so such
+ * a unit keeps the whole-program compile and fails exactly as it does, unreachable FFI calls included.
+ */
+export function xaJitAlnFfiP(mod: unknown): unknown {
+  const ffi = xaCmodFfi(mod);
+  return (pairp(ffi) && (al_bool((!(head(ffi) === null))) || al_bool((!(tail(ffi) === null)))));
+}
+
+/**
+ * Scan instructions `i..n-1` of one AIR block: nil on a `call.ext`/`call.ext.raw` (an FFI call the JIT cannot link),
+ * else `need` extended with the name of every `call.rt` runtime target.
+ */
+export function xaJitAlnScanInsts(insts: unknown, i: unknown, n: unknown, need: unknown): unknown {
+  if ((i >= n)) {
+    return need;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = xaAirInstOp(ins);
+    if ((al_equal(op, "call.ext") || al_equal(op, "call.ext.raw"))) {
+      return null;
+    } else if (al_equal(op, "call.rt")) {
+      const a0 = head(xaAirInstArgs(ins));
+      const nm = ((pairp(a0) && al_eq(head(a0), sym("imm-sym"))) ? nth(1n, a0) : null);
+      return xaJitAlnScanInsts(insts, al_wrap((i + 1n)), n, ((stringp(nm) && (!need.has(nm))) ? mapPut(need, nm, true) : need));
+    } else {
+      return xaJitAlnScanInsts(insts, al_wrap((i + 1n)), n, need);
+    }
+  }
+}
+
+/** Scan blocks `i..n-1` of one AIR function with `xa-jit-aln-scan-insts` (nil stays nil). */
+export function xaJitAlnScanBlks(blks: unknown, i: unknown, n: unknown, need: unknown): unknown {
+  if ((need === null)) {
+    return null;
+  } else if ((i >= n)) {
+    return need;
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blks, i));
+    return xaJitAlnScanBlks(blks, al_wrap((i + 1n)), n, xaJitAlnScanInsts(insts, 0n, xaAirVNinsts(insts), need));
+  }
+}
+
+/** Scan every function of a lowered AIR module: the set of `call.rt` target names, or nil on an FFI call. */
+export function xaJitAlnScanFns(fns: unknown, need: unknown): unknown {
+  if ((need === null)) {
+    return null;
+  } else if ((fns === null)) {
+    return need;
+  } else {
+    const blks = xaAirFnBlocks(head(fns));
+    return xaJitAlnScanFns(tail(fns), xaJitAlnScanBlks(blks, 0n, xaAirVNblks(blks), need));
+  }
+}
+
+/**
+ * `vec` or `map` when quoted datum `qv` is a cons headed by the `__xa_vec_lit` / `__xa_map_lit` literal tag that
+ * `xa-init-build-qval` decodes, else nil.
+ */
+export function xaJitAlnQtag(qv: unknown): unknown {
+  if ((pairp(qv) && symbolp(head(qv)))) {
+    const s = String(head(qv));
+    if (al_equal(s, "__xa_vec_lit")) {
+      return sym("vec");
+    } else if (al_equal(s, "__xa_map_lit")) {
+      return sym("map");
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Push the elements of a quoted list spine and its tail onto `stk`, stopping like `xa-qpair-split` at a cell headed
+ * by a literal tag (the init builder decodes that tail as a vector or map literal).
+ */
+export function xaJitAlnQspine(xs: unknown, stk: unknown): unknown {
+  if ((!pairp(xs))) {
+    return cons(xs, stk);
+  } else if ((!(xaJitAlnQtag(xs) === null))) {
+    return cons(xs, stk);
+  } else {
+    return xaJitAlnQspine(tail(xs), cons(head(xs), stk));
+  }
+}
+
+/**
+ * Push the entries of a quoted map literal's pair list onto `stk`, or `bad` unless it is a proper list whose every
+ * entry builds a cons (`rt_b_map_from_pairs` raises "Expected pair" at JIT init on anything else; conservative).
+ */
+export function xaJitAlnQmapEntries(pairs: unknown, stk: unknown): unknown {
+  if ((pairs === null)) {
+    return stk;
+  } else if ((!pairp(pairs))) {
+    return sym("bad");
+  } else if (((!pairp(head(pairs))) || (!(xaJitAlnQtag(head(pairs)) === null)))) {
+    return sym("bad");
+  } else {
+    return xaJitAlnQmapEntries(tail(pairs), cons(head(pairs), stk));
+  }
+}
+
+/**
+ * True when every quoted datum on `stk` (normalized as `xa-cmod-add-quote` receives it) builds at JIT init without
+ * error: the atoms `xa-init-build-qval` accepts, proper `__xa_vec_lit` element lists, list spines and map literals
+ * whose entries are conses. Anything else is reported unsafe.
+ */
+export function xaJitAlnQvOkP(stk: unknown): unknown {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const qv = head(stk);
+    const rest = tail(stk);
+    if (((qv === null) || numberp(qv) || stringp(qv) || symbolp(qv) || f64p(qv))) {
+      return xaJitAlnQvOkP(rest);
+    } else if ((!pairp(qv))) {
+      return null;
+    } else {
+      switch (xaJitAlnQtag(qv)) {
+        case sym("vec"):
+        {
+          if ((xaChkPlen(tail(qv), 0n) < 0n)) {
+            return null;
+          } else {
+            return xaJitAlnQvOkP(xaAppendFast(tail(qv), rest));
+          }
+        }
+        case sym("map"):
+        {
+          const s2 = xaJitAlnQmapEntries(tail(qv), rest);
+          if (al_eq(s2, sym("bad"))) {
+            return null;
+          } else {
+            return xaJitAlnQvOkP(s2);
+          }
+        }
+        default:
+        {
+          return xaJitAlnQvOkP(xaJitAlnQspine(qv, rest));
+        }
+      }
+    }
+  }
+}
+
+/** True when elements `i..n-1` of a typed-vector data payload are all fixnums. */
+export function xaJitAlnTvecLoop(v: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return true;
+  } else if (al_truthy((() => {
+    const x = al_vec_ref(v, i);
+    return (numberp(x) ? xaFixnumFits(x) : null);
+  })())) {
+    return xaJitAlnTvecLoop(v, al_wrap((i + 1n)), n);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when every data item of a lowered module (`(label kind payload)`) is one the x86-64 backend emits and the JIT
+ * init builds without error: quoted pair/vector/map literals pass `xa-jit-aln-qv-ok-p`, typed-vector payloads are nil
+ * or vectors of fixnums, and other kinds never fail.
+ */
+export function xaJitAlnDataOkP(items: unknown): unknown {
+  if ((items === null)) {
+    return true;
+  } else {
+    const it = head(items);
+    const kind = nth(1n, it);
+    const payload = nth(2n, it);
+    const ok = ((al_equal(kind, "pair") || al_equal(kind, "vec") || al_equal(kind, "map")) ? xaJitAlnQvOkP([xaBeX64NormQval(payload)]) : ((al_equal(kind, "u8-vec") || al_equal(kind, "i32-vec") || al_equal(kind, "i64-vec")) ? (
+      (payload === null)
+        ? true
+        : (vecp(payload) ? xaJitAlnTvecLoop(payload, 0n, al_len(payload)) : null)
+    ) : true));
+    if (al_truthy(ok)) {
+      return xaJitAlnDataOkP(tail(items));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * True when the whole module, lowered for diagnostics, holds something whose codegen, linking or init could fail:
+ * an FFI call, a `call.rt` target missing from the host JIT symbol table, or quoted/typed-vector data the init could
+ * reject. Such a unit keeps the whole-program compile, so unreachable code fails exactly as it does there.
+ */
+export function xaJitAlnWholeP(hmod: unknown, symalist: unknown): unknown {
+  const need = xaJitAlnScanFns(xaAirModFuncs(hmod), new Map());
+  if ((need === null)) {
+    return true;
+  } else if ((!al_truthy(xaJitAlnDataOkP(xaAirModData(hmod))))) {
+    return true;
+  } else if ((al_len(need) === 0n)) {
+    return null;
+  } else {
+    return al_bool((!(al_len(xaBeX64JitExtNeed(symalist, need, new Map())) === al_len(need))));
+  }
+}
+
+/**
+ * Demand-driven x86-64 compile of the top-level `--jit-aln <file> --call <entry>` unit. The whole program goes through
+ * the front end and (when the shake drops anything) the same AIR lowering call the whole-program compile makes, so
+ * every front-end and lowering diagnostic fires in code that never runs. A unit with FFI declarations, or whose
+ * lowered module `xa-jit-aln-whole-p` flags (codegen, link or init failures the shaken compile would skip), takes
+ * the whole-program compile; otherwise only the functions that `entry` and the top-level forms reach are lowered for
+ * codegen, optimized, register-allocated and JIT-compiled.
+ */
+/** @caps (!jit !io !try) */
+export function xaJitAlnCompileX64(forms: unknown, symalist: unknown, jitvbase: unknown, entry: unknown): unknown {
+  const fr = xaBeX64JitFrontend(forms);
+  const full = head(fr);
+  const kept = xaJitAlnDemandShake(full, tail(fr), entry);
+  if ((xaListLen(xaCmodXcmfunord(kept)) === xaListLen(xaCmodXcmfunord(full)))) {
+    return xaBeX64CompileJitFromCmod(kept, symalist, jitvbase);
+  } else if (al_truthy(xaJitAlnFfiP(full))) {
+    return xaBeX64CompileJitFromCmod(full, symalist, jitvbase);
+  } else {
+    const lr = xaAirLLowerModCmodOpts(full, xaAirPickTopFn(xaCmodXcmfuns(full), 0n), ["jit", true, null]);
+    const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
+    if (al_truthy(xaJitAlnWholeP(hmod, symalist))) {
+      return xaBeX64CompileJitFromCmod(full, symalist, jitvbase);
+    } else {
+      return xaBeX64CompileJitFromCmod(kept, symalist, jitvbase);
+    }
+  }
+}
+
+/**
  * W^X JIT entry the runtime looks up by name: compile user forms into a relocatable code/data payload at `jitvbase`
  * with the AIR backend matching the host runtime's architecture marker; raises when the host carries no marker.
  */
@@ -2009,6 +2269,34 @@ export function xaJitCompile(forms: unknown, symalist: unknown, jitvbase: unknow
     case sym("air-x64"):
     {
       return xaBeX64CompileJit(forms, symalist, jitvbase);
+    }
+    default:
+    {
+      throw new Error("xa-jit-compile: the JIT host runtime carries no architecture marker");
+    }
+  }
+}
+
+/**
+ * W^X JIT entry `rt_w2s_jit_cli_exec` alone calls (out of band, by export name) for the top-level
+ * `--jit-aln <file> --call <entry>` unit; nested `xa-jit-call` compiles and source forms cannot reach it. The x86-64
+ * backend compiles only what `entry` and the top-level forms reach (`xa-jit-aln-compile-x64`); AArch64 compiles the
+ * whole program.
+ */
+/** @caps (!jit !io !try) */
+export function xaJitCompileDemand(forms: unknown, symalist: unknown, jitvbase: unknown, entry: unknown): unknown {
+  switch (xaJitHostKind(symalist, null)) {
+    case sym("air-a64"):
+    {
+      return xaBeA64CompileJit(forms, symalist, jitvbase);
+    }
+    case sym("air-x64"):
+    {
+      if ((stringp(entry) && (al_len(entry) > 0n))) {
+        return xaJitAlnCompileX64(forms, symalist, jitvbase, entry);
+      } else {
+        return xaBeX64CompileJit(forms, symalist, jitvbase);
+      }
     }
     default:
     {
@@ -6849,7 +7137,6 @@ export function xaLeanInstChecks(ins: unknown, va: unknown, tbl: unknown, acc: u
     case 160n:
     case 163n:
     case 168n:
-    case 179n:
     {
       return xaLeanPushRegreg(op, nth(1n, ins), nth(2n, ins), acc);
     }
@@ -14087,17 +14374,16 @@ export function xaAirM4bRtDataPal(): unknown {
       const __th_2 = xaRtDataQ("rt_perm_chunk_head", 0n, __th_1);
       const __th_3 = xaRtDataQ("rt_lib_lifecycle_lock", 0n, __th_2);
       const __th_4 = xaRtDataQ("rt_lib_init_state", 0n, __th_3);
-      const __th_5 = xaRtDataQ("rt_lib_err_active", 0n, __th_4);
-      const __th_6 = xaRtDataQ("rt_lib_init_owner", 0n, __th_5);
-      const __th_7 = xaRtDataQ("rt_lib_tc_count", 0n, __th_6);
-      const __th_8 = xaRtDataQ("rt_lib_tc_key", 0n, __th_7);
-      const __th_9 = xaRtDataQ("rt_lib_thr_live", 0n, __th_8);
-      const __th_10 = xaRtDataQ("rt_lib_stopping", 0n, __th_9);
-      const __th_11 = xaRtDataQ("rt_pool_stop", 0n, __th_10);
-      const __th_12 = xaRtDataQ("rt_lib_orphan_msgs", 0n, __th_11);
-      const __th_13 = xaRtDataQ("rt_has_fsgsbase", 0n, __th_12);
-      const __th_14 = xaAirM4bDataZ("rt_lib_pool_thr", 128n, __th_13);
-      return xaAirM4bDataZ("rt_lib_init_errbuf", 256n, __th_14);
+      const __th_5 = xaRtDataQ("rt_lib_init_owner", 0n, __th_4);
+      const __th_6 = xaRtDataQ("rt_lib_tc_count", 0n, __th_5);
+      const __th_7 = xaRtDataQ("rt_lib_tc_key", 0n, __th_6);
+      const __th_8 = xaRtDataQ("rt_lib_thr_live", 0n, __th_7);
+      const __th_9 = xaRtDataQ("rt_lib_stopping", 0n, __th_8);
+      const __th_10 = xaRtDataQ("rt_pool_stop", 0n, __th_9);
+      const __th_11 = xaRtDataQ("rt_lib_orphan_msgs", 0n, __th_10);
+      const __th_12 = xaRtDataQ("rt_has_fsgsbase", 0n, __th_11);
+      const __th_13 = xaAirM4bDataZ("rt_lib_pool_thr", 128n, __th_12);
+      return xaAirM4bDataZ("rt_lib_init_errbuf", 256n, __th_13);
     })()
   );
 }
@@ -19126,8 +19412,7 @@ export function xaObjRtExtraRoots(libP: unknown, hasFfiP: unknown, bcloFlbls: un
         "rt_ffi_cleanup_unwind",
         "rt_ffi_cleanup_pop_one",
         "rt_ffi_set_last_err",
-        "rt_ffi_set_last_err_val",
-        "rt_ffi_clear_last_err"
+        "rt_ffi_set_last_err_val"
       ]
       : null
   );
@@ -19325,543 +19610,15 @@ export function xaObjFlattenIrsRev(irs: unknown, acc: unknown): unknown {
   }
 }
 
-/** Check whether string s contains an ASCII slash '/' (char code 47). */
-export function xaObjStrHasSlashLoop(s: unknown, i: unknown, n: unknown): unknown {
-  if ((i >= n)) {
-    return null;
-  } else if ((al_at(s, i) === 47n)) {
-    return true;
-  } else {
-    return xaObjStrHasSlashLoop(s, al_wrap((i + 1n)), n);
-  }
-}
-
-/** Build a label -> human-readable "module/fn" display-name map for .symtab profiling (Strobelight/perf). */
-export function xaObjBuildSymNamesLoop(funcs: unknown, fnLblMap: unknown, modPfx: unknown, acc: unknown): unknown {
-  if ((funcs === null)) {
-    return acc;
-  } else {
-    const fn = head(funcs);
-    const fname = stringDowncase(String(xaAirFnName(fn)));
-    const hit = xaSbGet(fname, fnLblMap);
-    if ((hit === null)) {
-      return xaObjBuildSymNamesLoop(tail(funcs), fnLblMap, modPfx, acc);
-    } else {
-      const flbl = head(tail(hit));
-      const disp = (al_truthy(xaObjStrHasSlashLoop(fname, 0n, al_len(fname))) ? fname : (modPfx + ("/" + fname)));
-      return xaObjBuildSymNamesLoop(tail(funcs), fnLblMap, modPfx, mapPut(acc, flbl, disp));
-    }
-  }
-}
-
-/** Build the .symtab display-name map for all user AIR-L functions in lmod. */
-export function xaObjBuildSymNames(lmod: unknown, fnLblMap: unknown, libPfx: unknown): unknown {
-  const modPfx = ((stringp(libPfx) && (al_len(libPfx) > 0n)) ? libPfx : "aln");
-  return xaObjBuildSymNamesLoop(xaAirModFuncs(lmod), fnLblMap, modPfx, new Map());
-}
-
-/** Return non-nil if FFI parameter type string fty is an integer/pointer scalar eligible for TC-free leaf calls. */
-export function xaObjLeafIntFtyP(fty: unknown): unknown {
-  return (
-    al_equal(fty, "i64") ||
-    (
-      al_equal(fty, "u64") ||
-      (al_equal(fty, "i32") || (al_equal(fty, "u32") || al_equal(fty, "c-ptr")))
-    )
-  );
-}
-
-/** Verify all export-c parameters are leaf-pure scalars (integer/pointer or bool) within max-regs. */
-export function xaObjLeafParamsOkP(params: unknown, cnt: unknown, maxRegs: unknown): unknown {
-  if ((params === null)) {
-    return al_bool((cnt <= maxRegs));
-  } else if ((cnt >= maxRegs)) {
-    return null;
-  } else {
-    const p = head(params);
-    const fty = (pairp(p) ? String(tail(p)) : String(p));
-    if ((al_truthy(xaObjLeafIntFtyP(fty)) || al_equal(fty, "bool"))) {
-      return xaObjLeafParamsOkP(tail(params), al_wrap((cnt + 1n)), maxRegs);
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Map integer FFI entry parameters of an AIR-L function to t in fix-p map. */
-export function xaObjLeafFixParams(airParams: unknown, ffiParams: unknown, acc: unknown): unknown {
-  if (((airParams === null) || (ffiParams === null))) {
-    return acc;
-  } else {
-    const ap = head(airParams);
-    const fp = head(ffiParams);
-    const fty = (pairp(fp) ? String(tail(fp)) : String(fp));
-    const pname = xaAirVParamName(ap);
-    return xaObjLeafFixParams(tail(airParams), tail(ffiParams), (al_truthy(xaObjLeafIntFtyP(fty)) ? mapPut(acc, pname, true) : acc));
-  }
-}
-
-/** Return non-nil if AIR-L opcode op is strictly pure scalar ALU/const (no TC, alloc, memory, calls, or div). */
-export function xaObjLeafOpOkP(op: unknown, args: unknown): unknown {
-  if (al_equal(op, "h.const")) {
-    const a0 = (pairp(args) ? head(args) : null);
-    return (
-      pairp(a0) &&
-      (
-        al_eq(head(a0), sym("imm-i")) ||
-        (al_eq(head(a0), sym("imm-nil")) || al_eq(head(a0), sym("imm-t")))
-      )
-    );
-  } else if ((al_equal(op, "l.val.bits") ||
-    al_equal(op, "l.fix.word") ||
-    al_equal(op, "l.mov") ||
-    al_equal(op, "l.select") ||
-    al_equal(op, "l.add") ||
-    al_equal(op, "l.sub") ||
-    al_equal(op, "l.mul") ||
-    al_equal(op, "l.and") ||
-    al_equal(op, "l.or") ||
-    al_equal(op, "l.xor") ||
-    al_equal(op, "l.shl") ||
-    al_equal(op, "l.shr") ||
-    al_equal(op, "l.sar") ||
-    al_equal(op, "l.neg") ||
-    al_equal(op, "l.not") ||
-    al_equal(op, "l.clz") ||
-    al_equal(op, "l.ctz") ||
-    al_equal(op, "l.popcnt") ||
-    al_equal(op, "l.bswap") ||
-    al_equal(op, "l.rol") ||
-    al_equal(op, "l.ror") ||
-    al_equal(op, "l.add.ovf") ||
-    al_equal(op, "l.sub.ovf") ||
-    al_equal(op, "l.mul.ovf") ||
-    al_equal(op, "l.eq") ||
-    al_equal(op, "l.ne") ||
-    al_equal(op, "l.lt") ||
-    al_equal(op, "l.le") ||
-    al_equal(op, "l.gt") ||
-    al_equal(op, "l.ge") ||
-    al_equal(op, "l.ult") ||
-    al_equal(op, "l.ule") ||
-    al_equal(op, "l.ugt") ||
-    al_equal(op, "l.uge") ||
-    al_equal(op, "l.zext") ||
-    al_equal(op, "l.sext") ||
-    al_equal(op, "l.trunc"))) {
-    return true;
-  } else {
-    return null;
-  }
-}
-
-/**
- * Scan instructions of one AIR-L block for leaf-purity, tracking fixnum-guard patterns and guaranteed-fixnum defs.
- * Returns (bits-m tag-m isfix-m fixval-m) or nil if any impure instruction is found.
- */
-export function xaObjLeafScanInsts(insts: unknown, i: unknown, n: unknown, fixP: unknown, bitsM: unknown, tagM: unknown, isfixM: unknown, fixvalM: unknown): unknown {
-  if ((i >= n)) {
-    return [bitsM, tagM, isfixM, fixvalM];
-  } else {
-    const ins = xaAirVInstAt(insts, i);
-    const op = xaAirInstOp(ins);
-    const args = xaAirInstArgs(ins);
-    const dsts = xaAirInstDsts(ins);
-    if ((!(al_truthy(xaObjLeafOpOkP(op, args))))) {
-      return null;
-    } else {
-      const d0 = (pairp(dsts) ? xaAirVDstName(head(dsts)) : null);
-      const a0 = (pairp(args) ? head(args) : null);
-      const a1 = ((pairp(args) && pairp(tail(args))) ? nth(1n, args) : null);
-      const nbits = (
-        (al_equal(op, "l.val.bits") &&
-          pairp(a0) &&
-          al_eq(head(a0), sym("var")) &&
-          fixP.has(nth(1n, a0)) &&
-          (!(d0 === null)))
-          ? mapPut(bitsM, d0, nth(1n, a0))
-          : bitsM
-      );
-      const ntag = (
-        (al_equal(op, "l.and") &&
-          pairp(a0) &&
-          al_eq(head(a0), sym("var")) &&
-          bitsM.has(nth(1n, a0)) &&
-          pairp(a1) &&
-          al_eq(head(a1), sym("imm-i")) &&
-          (nth(1n, a1) === 7n) &&
-          (!(d0 === null)))
-          ? mapPut(tagM, d0, bitsM.get(nth(1n, a0)))
-          : tagM
-      );
-      const nisfix = (
-        (al_equal(op, "l.eq") &&
-          pairp(a0) &&
-          al_eq(head(a0), sym("var")) &&
-          tagM.has(nth(1n, a0)) &&
-          pairp(a1) &&
-          al_eq(head(a1), sym("imm-i")) &&
-          (nth(1n, a1) === 0n) &&
-          (!(d0 === null)))
-          ? mapPut(isfixM, d0, tagM.get(nth(1n, a0)))
-          : isfixM
-      );
-      const nfixv = (
-        ((!(d0 === null)) &&
-          (al_equal(op, "l.fix.word") ||
-            (al_equal(op, "h.const") && pairp(a0) && al_eq(head(a0), sym("imm-i"))) ||
-            (al_equal(op, "l.mov") && pairp(a0) && al_eq(head(a0), sym("var")) && fixvalM.has(nth(1n, a0)))))
-          ? mapPut(fixvalM, d0, true)
-          : fixvalM
-      );
-      return xaObjLeafScanInsts(insts, al_wrap((i + 1n)), n, fixP, nbits, ntag, nisfix, nfixv);
-    }
-  }
-}
-
-/**
- * Pass 1 over AIR-L blocks: verify all instructions are pure scalar ALU and collect dead fixnum-param trap blocks.
- * Returns (bits-m tag-m isfix-m fixval-m trap-m) or nil.
- */
-export function xaObjLeafPass1(blks: unknown, b: unknown, nb: unknown, fixP: unknown, bitsM: unknown, tagM: unknown, isfixM: unknown, fixvalM: unknown, trapM: unknown): unknown {
-  if ((b >= nb)) {
-    return [bitsM, tagM, isfixM, fixvalM, trapM];
-  } else {
-    const blk = xaAirVBlkAt(blks, b);
-    const insts = xaAirBlkInsts(blk);
-    const ni = xaAirVNinsts(insts);
-    const tm = xaAirBlkTerm(blk);
-    const top = xaAirTermOp(tm);
-    const targs = xaAirTermArgs(tm);
-    const sr = xaObjLeafScanInsts(insts, 0n, ni, fixP, bitsM, tagM, isfixM, fixvalM);
-    if ((sr === null)) {
-      return null;
-    } else if ((al_equal(top, "jump") || al_equal(top, "br") || al_equal(top, "ret"))) {
-      return xaObjLeafPass1(blks, al_wrap((b + 1n)), nb, fixP, nth(0n, sr), nth(1n, sr), nth(2n, sr), nth(3n, sr), trapM);
-    } else if (al_equal(top, "trap")) {
-      const ta0 = (pairp(targs) ? head(targs) : null);
-      const ta1 = ((pairp(targs) && pairp(tail(targs))) ? nth(1n, targs) : null);
-      if (((ni === 0n) &&
-        pairp(ta0) &&
-        al_eq(head(ta0), sym("imm-sym")) &&
-        al_equal(nth(1n, ta0), "i64") &&
-        pairp(ta1) &&
-        al_eq(head(ta1), sym("var")) &&
-        fixP.has(nth(1n, ta1)))) {
-        return xaObjLeafPass1(blks, al_wrap((b + 1n)), nb, fixP, nth(0n, sr), nth(1n, sr), nth(2n, sr), nth(3n, sr), mapPut(trapM, xaAirBlkName(blk), nth(1n, ta1)));
-      } else {
-        return null;
-      }
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Pass 2 over AIR-L blocks: prove every trap block is unreachable on fixnum inputs and every ret matches ret-ty. */
-export function xaObjLeafPass2(blks: unknown, b: unknown, nb: unknown, isfixM: unknown, fixvalM: unknown, trapM: unknown, retTy: unknown): unknown {
-  if ((b >= nb)) {
-    return true;
-  } else {
-    const blk = xaAirVBlkAt(blks, b);
-    const tm = xaAirBlkTerm(blk);
-    const top = xaAirTermOp(tm);
-    const targs = xaAirTermArgs(tm);
-    if (al_equal(top, "jump")) {
-      const tgt = ((pairp(targs) && pairp(head(targs))) ? nth(1n, head(targs)) : null);
-      if (trapM.has(tgt)) {
-        return null;
-      } else {
-        return xaObjLeafPass2(blks, al_wrap((b + 1n)), nb, isfixM, fixvalM, trapM, retTy);
-      }
-    } else if (al_equal(top, "br")) {
-      const ca = (pairp(targs) ? head(targs) : null);
-      const bt = ((pairp(targs) && pairp(tail(targs))) ? nth(1n, nth(1n, targs)) : null);
-      const bf = (
-        (pairp(targs) && pairp(tail(targs)) && pairp(tail(tail(targs))))
-          ? nth(1n, nth(2n, targs))
-          : null
-      );
-      if (trapM.has(bt)) {
-        return null;
-      } else if (trapM.has(bf)) {
-        if ((pairp(ca) && al_eq(head(ca), sym("var")) && al_equal(isfixM.get(nth(1n, ca)), trapM.get(bf)))) {
-          return xaObjLeafPass2(blks, al_wrap((b + 1n)), nb, isfixM, fixvalM, trapM, retTy);
-        } else {
-          return null;
-        }
-      } else {
-        return xaObjLeafPass2(blks, al_wrap((b + 1n)), nb, isfixM, fixvalM, trapM, retTy);
-      }
-    } else if (al_equal(top, "ret")) {
-      if (al_equal(retTy, "i64")) {
-        const rv = (pairp(targs) ? head(targs) : null);
-        if (((xaListLen(targs) === 1n) &&
-          pairp(rv) &&
-          al_eq(head(rv), sym("var")) &&
-          fixvalM.has(nth(1n, rv)))) {
-          return xaObjLeafPass2(blks, al_wrap((b + 1n)), nb, isfixM, fixvalM, trapM, retTy);
-        } else {
-          return null;
-        }
-      } else {
-        return xaObjLeafPass2(blks, al_wrap((b + 1n)), nb, isfixM, fixvalM, trapM, retTy);
-      }
-    } else if (al_equal(top, "trap")) {
-      return xaObjLeafPass2(blks, al_wrap((b + 1n)), nb, isfixM, fixvalM, trapM, retTy);
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Find an AIR-L function in funcs matching downcased name key, or nil if not found. */
-export function xaObjFindAirFn(funcs: unknown, key: unknown): unknown {
-  if ((funcs === null)) {
-    return null;
-  } else if (al_equal(stringDowncase(String(xaAirFnName(head(funcs)))), key)) {
-    return head(funcs);
-  } else {
-    return xaObjFindAirFn(tail(funcs), key);
-  }
-}
-
-/** Prove conservatively at AIR-L level that an export-c target is strictly leaf-pure scalar (zero TC/GC/alloc/calls). */
-export function xaObjAirFnLeafPureP(d: unknown, lmod: unknown, maxRegs: unknown): unknown {
-  const params = xaFfiExpParams(d);
-  const retTy = String(xaFfiExpRet(d));
-  const fname = stringDowncase(String(xaFfiExpAlienFn(d)));
-  if ((!((al_equal(retTy, "i64") || al_equal(retTy, "bool") || al_equal(retTy, "void")) &&
-    al_truthy(xaObjLeafParamsOkP(params, 0n, maxRegs))))) {
-    return null;
-  } else {
-    const fn = xaObjFindAirFn(xaAirModFuncs(lmod), fname);
-    if ((fn === null)) {
-      return null;
-    } else {
-      const airPs = xaAirFnParams(fn);
-      const fixP = xaObjLeafFixParams(airPs, params, new Map());
-      const blks = xaAirFnBlocks(fn);
-      const nb = xaAirVNblks(blks);
-      const p1 = xaObjLeafPass1(blks, 0n, nb, fixP, new Map(), new Map(), new Map(), fixP, new Map());
-      if ((p1 === null)) {
-        return null;
-      } else {
-        return xaObjLeafPass2(blks, 0n, nb, nth(2n, p1), nth(3n, p1), nth(4n, p1), retTy);
-      }
-    }
-  }
-}
-
-/** Index compiled function IR lists by their entry label (first op 0 / 'lbl instruction). */
-export function xaObjIndexFnIrs(irs: unknown, x64P: unknown, acc: unknown): unknown {
-  if ((irs === null)) {
-    return acc;
-  } else {
-    const ir = head(irs);
-    const i0 = (pairp(ir) ? head(ir) : null);
-    const lbl = ((al_truthy(x64P) && pairp(i0) && (head(i0) === 0n)) ? nth(1n, i0) : (((!al_truthy(x64P)) && pairp(i0) && al_eq(head(i0), sym("lbl"))) ? nth(1n, i0) : null));
-    return xaObjIndexFnIrs(tail(irs), x64P, (stringp(lbl) ? mapPut(acc, lbl, ir) : acc));
-  }
-}
-
-/** Split x86-64 IR into a list of basic blocks (each starting with a label op 0). */
-export function xaObjX64SplitBlks(insts: unknown, cur: unknown, acc: unknown): unknown {
-  if ((insts === null)) {
-    return reverse(((cur === null) ? acc : cons(reverse(cur), acc)));
-  } else {
-    const ins = head(insts);
-    if ((pairp(ins) && (head(ins) === 0n) && (!(cur === null)))) {
-      return xaObjX64SplitBlks(tail(insts), [ins], cons(reverse(cur), acc));
-    } else {
-      return xaObjX64SplitBlks(tail(insts), cons(ins, cur), acc);
-    }
-  }
-}
-
-/** Check whether an x86-64 basic block is a dead fixnum-param trap block calling rt_err_i64_val. */
-export function xaObjX64BlkTrapP(blk: unknown): unknown {
-  if ((blk === null)) {
-    return null;
-  } else if (al_equal(head(blk), [9n, "rt_err_i64_val"])) {
-    return true;
-  } else {
-    return xaObjX64BlkTrapP(tail(blk));
-  }
-}
-
-/** Return non-nil if x86-64 register r is callee-saved or rsp (3, 4, 5, 12, 13, 14, 15). */
-export function xaObjX64CsaveRegP(r: unknown): unknown {
-  return (
-    numberp(r) &&
-    (al_bool((r === 3n)) || (al_bool((r === 4n)) || (al_bool((r === 5n)) || al_bool((r >= 12n)))))
-  );
-}
-
-/** Check whether a single non-trap x86-64 instruction is strictly TC-free, call-free, and callee-saved-free. */
-export function xaObjX64LeafInsOkP(ins: unknown, defM: unknown): unknown {
-  if ((!pairp(ins))) {
-    return null;
-  } else {
-    const op = head(ins);
-    if ((op === 0n)) {
-      return true;
-    } else if (al_equal(ins, [150n, 224n, 0n])) {
-      return true;
-    } else if (((op === 70n) ||
-      (op === 71n) ||
-      (op === 150n) ||
-      (op === 9n) ||
-      (op === 53n) ||
-      (op === 18n) ||
-      (op === 19n) ||
-      (op === 20n) ||
-      (op === 3n) ||
-      (op === 96n))) {
-      return null;
-    } else if (((op === 7n) || (op === 8n))) {
-      return al_bool(defM.has(nth(1n, ins)));
-    } else if (((op === 5n) ||
-      (op === 6n) ||
-      (op === 21n) ||
-      (op === 10n) ||
-      (op === 13n) ||
-      (op === 22n) ||
-      (op === 28n))) {
-      return true;
-    } else if (((op === 1n) ||
-      (op === 2n) ||
-      (op === 4n) ||
-      (op === 11n) ||
-      (op === 12n) ||
-      (op === 14n) ||
-      (op === 15n) ||
-      (op === 16n) ||
-      (op === 23n) ||
-      (op === 24n) ||
-      (op === 25n) ||
-      (op === 26n) ||
-      (op === 27n) ||
-      (op === 29n) ||
-      (op === 30n) ||
-      (op === 31n) ||
-      (op === 32n) ||
-      (op === 33n) ||
-      (op === 34n) ||
-      (op === 35n) ||
-      (op === 36n) ||
-      (op === 37n) ||
-      (op === 56n) ||
-      (op === 57n) ||
-      (op === 58n) ||
-      (op === 67n) ||
-      (op === 69n) ||
-      (op === 76n) ||
-      (op === 77n) ||
-      (op === 78n) ||
-      (op === 137n) ||
-      (op === 138n) ||
-      (op === 139n) ||
-      (op === 140n) ||
-      (op === 141n) ||
-      (op === 145n) ||
-      (op === 163n))) {
-      const dst = (((op === 76n) || (op === 140n) || (op === 145n)) ? nth(2n, ins) : nth(1n, ins));
-      return al_bool((!al_truthy(xaObjX64CsaveRegP(dst))));
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Verify all non-trap blocks of an x86-64 IR list are strictly leaf-pure. */
-export function xaObjX64LeafBlksOkP(blks: unknown, defM: unknown): unknown {
-  if ((blks === null)) {
-    return true;
-  } else {
-    const blk = head(blks);
-    if (al_truthy(xaObjX64BlkTrapP(blk))) {
-      return xaObjX64LeafBlksOkP(tail(blks), defM);
-    } else if (al_truthy(xaObjX64LeafInsListOkP(blk, defM))) {
-      return xaObjX64LeafBlksOkP(tail(blks), defM);
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Verify every instruction in one x86-64 non-trap basic block passes xa-obj-x64-leaf-ins-ok-p. */
-export function xaObjX64LeafInsListOkP(insList: unknown, defM: unknown): unknown {
-  if ((insList === null)) {
-    return true;
-  } else if ((!(al_truthy(xaObjX64LeafInsOkP(head(insList), defM))))) {
-    return null;
-  } else {
-    return xaObjX64LeafInsListOkP(tail(insList), defM);
-  }
-}
-
-/** Remap internal label references and strip (150 224 0) to produce a TC-free x86-64 leaf clone. */
-export function xaObjX64CloneLeafIr(insts: unknown, flbl: unknown, leafLbl: unknown, pfx: unknown, defM: unknown, acc: unknown): unknown {
-  if ((insts === null)) {
-    return reverse(acc);
-  } else {
-    const ins = head(insts);
-    if (al_equal(ins, [150n, 224n, 0n])) {
-      return xaObjX64CloneLeafIr(tail(insts), flbl, leafLbl, pfx, defM, acc);
-    } else if ((pairp(ins) && (head(ins) === 0n))) {
-      const lbl = nth(1n, ins);
-      const nlbl = (al_equal(lbl, flbl) ? leafLbl : (pfx + String(lbl)));
-      return xaObjX64CloneLeafIr(tail(insts), flbl, leafLbl, pfx, defM, cons([0n, nlbl], acc));
-    } else if ((pairp(ins) && ((head(ins) === 5n) || (head(ins) === 6n)) && defM.has(nth(2n, ins)))) {
-      const lbl = nth(2n, ins);
-      const nlbl = (al_equal(lbl, flbl) ? leafLbl : (pfx + String(lbl)));
-      return xaObjX64CloneLeafIr(tail(insts), flbl, leafLbl, pfx, defM, cons([head(ins), nth(1n, ins), nlbl], acc));
-    } else if ((pairp(ins) && ((head(ins) === 7n) || (head(ins) === 8n)) && defM.has(nth(1n, ins)))) {
-      const lbl = nth(1n, ins);
-      const nlbl = (al_equal(lbl, flbl) ? leafLbl : (pfx + String(lbl)));
-      return xaObjX64CloneLeafIr(tail(insts), flbl, leafLbl, pfx, defM, cons([head(ins), nlbl], acc));
-    } else {
-      return xaObjX64CloneLeafIr(tail(insts), flbl, leafLbl, pfx, defM, cons(ins, acc));
-    }
-  }
-}
-
-/** Attempt to build a verified TC-free x86-64 leaf clone for export-c decl d; returns (leaf-lbl . clone-ir) or nil. */
-export function xaObjX64TryLeafClone(d: unknown, flbl: unknown, lmod: unknown, irMap: unknown): unknown {
-  if ((!(al_truthy(xaObjAirFnLeafPureP(d, lmod, 6n))))) {
-    return null;
-  } else {
-    const uIr = irMap.get(flbl);
-    if ((uIr === null)) {
-      return null;
-    } else {
-      const defM = xaObjX64CollectDefs(uIr, new Map());
-      const blks = xaObjX64SplitBlks(uIr, null, null);
-      if ((!(al_truthy(xaObjX64LeafBlksOkP(blks, defM))))) {
-        return null;
-      } else {
-        const cSym = xaFfiExpCSym(d);
-        const leafLbl = (".Lleaf_" + cSym);
-        const pfx = (".Llf_" + (cSym + "_"));
-        const cloneIr = xaObjX64CloneLeafIr(uIr, flbl, leafLbl, pfx, defM, null);
-        return cons(leafLbl, cloneIr);
-      }
-    }
-  }
-}
-
-/** Emit x86-64 export-c trampolines (plus any TC-free leaf clones) using resolved AIR function labels. */
-export function xaObjX64EmitTramps(exps: unknown, libPfx: unknown, fnLblMap: unknown, lmod: unknown, irMap: unknown, acc: unknown): unknown {
+/** Emit x86-64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map. */
+export function xaObjX64EmitTramps(exps: unknown, libPfx: unknown, fnLblMap: unknown, acc: unknown): unknown {
   if ((exps === null)) {
     return xaObjFlattenIrsRev(reverse(acc), null);
   } else {
     const d = head(exps);
     const flbl = xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap);
-    const leafPr = xaObjX64TryLeafClone(d, flbl, lmod, irMap);
-    const tir = xaBeX64EmitExportCTrampLblOpts(d, libPfx, flbl, (pairp(leafPr) ? head(leafPr) : null));
-    const nacc = (pairp(leafPr) ? cons(tail(leafPr), cons(tir, acc)) : cons(tir, acc));
-    return xaObjX64EmitTramps(tail(exps), libPfx, fnLblMap, lmod, irMap, nacc);
+    const tir = xaBeX64EmitExportCTrampLbl(d, libPfx, flbl);
+    return xaObjX64EmitTramps(tail(exps), libPfx, fnLblMap, cons(tir, acc));
   }
 }
 
@@ -19940,210 +19697,15 @@ export function xaObjA64CompileFns(funcs: unknown, fnLblMap: unknown, dataMap: u
   }
 }
 
-/** Split AArch64 IR forms into basic blocks starting at each (lbl name). */
-export function xaObjA64SplitBlks(forms: unknown, cur: unknown, acc: unknown): unknown {
-  if ((forms === null)) {
-    return reverse(((cur === null) ? acc : cons(reverse(cur), acc)));
-  } else {
-    const f = head(forms);
-    if ((pairp(f) && al_eq(head(f), sym("lbl")) && (!(cur === null)))) {
-      return xaObjA64SplitBlks(tail(forms), [f], cons(reverse(cur), acc));
-    } else {
-      return xaObjA64SplitBlks(tail(forms), cons(f, cur), acc);
-    }
-  }
-}
-
-/** Check whether an AArch64 basic block is a dead fixnum-param trap block calling rt_err_i64_val. */
-export function xaObjA64BlkTrapP(blk: unknown): unknown {
-  if ((blk === null)) {
-    return null;
-  } else if (al_equal(head(blk), [sym("bl"), "rt_err_i64_val"])) {
-    return true;
-  } else {
-    return xaObjA64BlkTrapP(tail(blk));
-  }
-}
-
-/** Return non-nil if AArch64 register r is callee-saved, TC (x28), fp/lr (x29/x30), or sp (31). */
-export function xaObjA64ProtRegP(r: unknown): unknown {
-  return (numberp(r) && al_bool((r >= 19n)));
-}
-
-/** Check whether a single non-trap AArch64 instruction is strictly TC-free, call-free, and callee-saved-free. */
-export function xaObjA64LeafInsOkP(ins: unknown, defM: unknown): unknown {
-  if ((!pairp(ins))) {
-    return null;
-  } else {
-    const op = head(ins);
-    if ((al_eq(op, sym("lbl")) || al_eq(op, sym("ret")))) {
-      return true;
-    } else if (al_equal(ins, [sym("str-x"), 31n, 28n, 224n])) {
-      return true;
-    } else if ((al_eq(op, sym("bl")) ||
-      al_eq(op, sym("blr")) ||
-      al_eq(op, sym("svc")) ||
-      al_eq(op, sym("str-x")) ||
-      al_eq(op, sym("stur-x")) ||
-      al_eq(op, sym("stp-x")))) {
-      return null;
-    } else if (al_eq(op, sym("b"))) {
-      return al_bool(defM.has(nth(1n, ins)));
-    } else if ((al_eq(op, sym("bcond")) ||
-      al_eq(op, sym("cbz")) ||
-      al_eq(op, sym("cbnz")) ||
-      al_eq(op, sym("tbz")) ||
-      al_eq(op, sym("tbnz")))) {
-      return true;
-    } else if ((al_eq(op, sym("cmp-i")) ||
-      al_eq(op, sym("cmp-r")) ||
-      al_eq(op, sym("tst-i")) ||
-      al_eq(op, sym("tst-r")) ||
-      al_eq(op, sym("tst-bm")) ||
-      al_eq(op, sym("tst-bm0")))) {
-      return (
-        al_bool((!(numberp(nth(1n, ins)) && (nth(1n, ins) === 28n)))) &&
-        al_bool((!((xaListLen(ins) >= 3n) && numberp(nth(2n, ins)) && (nth(2n, ins) === 28n))))
-      );
-    } else if ((al_eq(op, sym("mov-rr")) ||
-      al_eq(op, sym("movz")) ||
-      al_eq(op, sym("movn")) ||
-      al_eq(op, sym("movk")) ||
-      al_eq(op, sym("add-i")) ||
-      al_eq(op, sym("sub-i")) ||
-      al_eq(op, sym("add-r")) ||
-      al_eq(op, sym("sub-r")) ||
-      al_eq(op, sym("adds-r")) ||
-      al_eq(op, sym("subs-r")) ||
-      al_eq(op, sym("adds-i")) ||
-      al_eq(op, sym("subs-i")) ||
-      al_eq(op, sym("mul")) ||
-      al_eq(op, sym("and-r")) ||
-      al_eq(op, sym("orr-r")) ||
-      al_eq(op, sym("eor-r")) ||
-      al_eq(op, sym("and-bm")) ||
-      al_eq(op, sym("orr-bm")) ||
-      al_eq(op, sym("eor-bm")) ||
-      al_eq(op, sym("and-bm0")) ||
-      al_eq(op, sym("orr-bm0")) ||
-      al_eq(op, sym("eor-bm0")) ||
-      al_eq(op, sym("lslv")) ||
-      al_eq(op, sym("lsrv")) ||
-      al_eq(op, sym("asrv")) ||
-      al_eq(op, sym("ubfm")) ||
-      al_eq(op, sym("sbfm")) ||
-      al_eq(op, sym("cset")) ||
-      al_eq(op, sym("csel")) ||
-      al_eq(op, sym("adr-ldr-x")))) {
-      return (
-        al_bool((!(al_truthy(xaObjA64ProtRegP(nth(1n, ins)))))) &&
-        (
-          al_bool((!((xaListLen(ins) >= 3n) && numberp(nth(2n, ins)) && (nth(2n, ins) === 28n)))) &&
-          al_bool((!((xaListLen(ins) >= 4n) && numberp(nth(3n, ins)) && (nth(3n, ins) === 28n))))
-        )
-      );
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Verify every instruction in one AArch64 non-trap basic block passes xa-obj-a64-leaf-ins-ok-p. */
-export function xaObjA64LeafInsListOkP(insList: unknown, defM: unknown): unknown {
-  if ((insList === null)) {
-    return true;
-  } else if ((!(al_truthy(xaObjA64LeafInsOkP(head(insList), defM))))) {
-    return null;
-  } else {
-    return xaObjA64LeafInsListOkP(tail(insList), defM);
-  }
-}
-
-/** Verify all non-trap blocks of an AArch64 IR list are strictly leaf-pure. */
-export function xaObjA64LeafBlksOkP(blks: unknown, defM: unknown): unknown {
-  if ((blks === null)) {
-    return true;
-  } else {
-    const blk = head(blks);
-    if (al_truthy(xaObjA64BlkTrapP(blk))) {
-      return xaObjA64LeafBlksOkP(tail(blks), defM);
-    } else if (al_truthy(xaObjA64LeafInsListOkP(blk, defM))) {
-      return xaObjA64LeafBlksOkP(tail(blks), defM);
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Remap internal AArch64 label references and strip (str-x 31 28 224) to produce a TC-free AArch64 leaf clone. */
-export function xaObjA64CloneLeafIr(forms: unknown, flbl: unknown, leafLbl: unknown, pfx: unknown, defM: unknown, acc: unknown): unknown {
-  if ((forms === null)) {
-    return reverse(acc);
-  } else {
-    const f = head(forms);
-    if (al_equal(f, [sym("str-x"), 31n, 28n, 224n])) {
-      return xaObjA64CloneLeafIr(tail(forms), flbl, leafLbl, pfx, defM, acc);
-    } else if ((pairp(f) && al_eq(head(f), sym("lbl")))) {
-      const lbl = nth(1n, f);
-      const nlbl = (al_equal(lbl, flbl) ? leafLbl : (pfx + String(lbl)));
-      return xaObjA64CloneLeafIr(tail(forms), flbl, leafLbl, pfx, defM, cons([sym("lbl"), nlbl], acc));
-    } else if ((pairp(f) && al_eq(head(f), sym("b")) && defM.has(nth(1n, f)))) {
-      const lbl = nth(1n, f);
-      const nlbl = (al_equal(lbl, flbl) ? leafLbl : (pfx + String(lbl)));
-      return xaObjA64CloneLeafIr(tail(forms), flbl, leafLbl, pfx, defM, cons([sym("b"), nlbl], acc));
-    } else if ((pairp(f) &&
-      (al_eq(head(f), sym("bcond")) || al_eq(head(f), sym("cbz")) || al_eq(head(f), sym("cbnz"))) &&
-      defM.has(nth(2n, f)))) {
-      const lbl = nth(2n, f);
-      const nlbl = (al_equal(lbl, flbl) ? leafLbl : (pfx + String(lbl)));
-      return xaObjA64CloneLeafIr(tail(forms), flbl, leafLbl, pfx, defM, cons([head(f), nth(1n, f), nlbl], acc));
-    } else if ((pairp(f) &&
-      (al_eq(head(f), sym("tbz")) || al_eq(head(f), sym("tbnz"))) &&
-      defM.has(nth(3n, f)))) {
-      const lbl = nth(3n, f);
-      const nlbl = (al_equal(lbl, flbl) ? leafLbl : (pfx + String(lbl)));
-      return xaObjA64CloneLeafIr(tail(forms), flbl, leafLbl, pfx, defM, cons([head(f), nth(1n, f), nth(2n, f), nlbl], acc));
-    } else {
-      return xaObjA64CloneLeafIr(tail(forms), flbl, leafLbl, pfx, defM, cons(f, acc));
-    }
-  }
-}
-
-/** Attempt to build a verified TC-free AArch64 leaf clone for export-c decl d; returns (leaf-lbl . clone-ir) or nil. */
-export function xaObjA64TryLeafClone(d: unknown, flbl: unknown, lmod: unknown, irMap: unknown): unknown {
-  if ((!(al_truthy(xaObjAirFnLeafPureP(d, lmod, 8n))))) {
-    return null;
-  } else {
-    const uIr = irMap.get(flbl);
-    if ((uIr === null)) {
-      return null;
-    } else {
-      const defM = xaObjA64LabelSet(uIr, new Map());
-      const blks = xaObjA64SplitBlks(uIr, null, null);
-      if ((!(al_truthy(xaObjA64LeafBlksOkP(blks, defM))))) {
-        return null;
-      } else {
-        const cSym = xaFfiExpCSym(d);
-        const leafLbl = (".Lleaf_" + cSym);
-        const pfx = (".Llf_" + (cSym + "_"));
-        const cloneIr = xaObjA64CloneLeafIr(uIr, flbl, leafLbl, pfx, defM, null);
-        return cons(leafLbl, cloneIr);
-      }
-    }
-  }
-}
-
-/** Emit AArch64 export-c trampolines (plus any TC-free leaf clones) using resolved AIR function labels. */
-export function xaObjA64EmitTramps(exps: unknown, libPfx: unknown, tgtDesc: unknown, fnLblMap: unknown, lmod: unknown, irMap: unknown, acc: unknown): unknown {
+/** Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map. */
+export function xaObjA64EmitTramps(exps: unknown, libPfx: unknown, tgtDesc: unknown, fnLblMap: unknown, acc: unknown): unknown {
   if ((exps === null)) {
     return xaObjFlattenIrsRev(reverse(acc), null);
   } else {
     const d = head(exps);
     const flbl = xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap);
-    const leafPr = xaObjA64TryLeafClone(d, flbl, lmod, irMap);
-    const tir = xaBeA64EmitExportCTrampLblOpts(d, libPfx, tgtDesc, flbl, (pairp(leafPr) ? head(leafPr) : null));
-    const nacc = (pairp(leafPr) ? cons(tail(leafPr), cons(tir, acc)) : cons(tir, acc));
-    return xaObjA64EmitTramps(tail(exps), libPfx, tgtDesc, fnLblMap, lmod, irMap, nacc);
+    const tir = xaBeA64EmitExportCTrampLbl(d, libPfx, tgtDesc, flbl);
+    return xaObjA64EmitTramps(tail(exps), libPfx, tgtDesc, fnLblMap, cons(tir, acc));
   }
 }
 
@@ -20181,12 +19743,12 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const rtModData = xaAirModData(rtMod);
   const rtDm = xaAirBuildDataMapLoop(rtModData, new Map());
   const cmod1 = xaAirPreinternDataLoop(rtModData, cmod0);
-  const rr = xaObjX64CompileFns(xaAirModFuncs(rtMod), rtLblMap, rtDm, cmod1, null);
-  const cmod2 = head(rr);
-  const rtIrs = tail(rr);
-  const ur = xaObjX64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod2, null);
-  const cmod3 = head(ur);
+  const ur = xaObjX64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, null);
+  const cmod2 = head(ur);
   const uIrs = tail(ur);
+  const rr = xaObjX64CompileFns(xaAirModFuncs(rtMod), rtLblMap, rtDm, cmod2, null);
+  const cmod3 = head(rr);
+  const rtIrs = tail(rr);
   const ipr = xaObjX64InitProgramIr(cmod3, topFn);
   const modf = head(ipr);
   const initIr = tail(ipr);
@@ -20200,9 +19762,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
       return xaAirM4bTrampShaniIr(__th_4);
     })()
   );
-  const uIrMap = xaObjIndexFnIrs(uIrs, true, new Map());
-  const symNames = xaObjBuildSymNames(lmod, fnLblMap, libPfx);
-  const expIr = xaObjX64EmitTramps(exps, libPfx, fnLblMap, lmod, uIrMap, null);
+  const expIr = xaObjX64EmitTramps(exps, libPfx, fnLblMap, null);
   const entryIr = (
     al_truthy(libP)
       ? xaBeX64EmitLibLifecycleWrappers(libPfx)
@@ -20238,8 +19798,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const __th_1 = [
     cons(sym("lib-p"), libP),
     cons(sym("lib-pfx"), (stringp(libPfx) ? libPfx : "")),
-    cons(sym("rt-bss-labels"), rtBssLabels),
-    cons(sym("sym-names"), symNames)
+    cons(sym("rt-bss-labels"), rtBssLabels)
   ];
   const __th_2 = xaEmitX64ObjBundle(ncode, ndata, head(tail(rtSplit)), gdefs, extSyms, __th_1);
   return xaObjElfEmit(__th_2);
@@ -20261,20 +19820,18 @@ export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const rtDm = xaBeA64BuildDataMapLoop(rtModData, new Map());
   const cmod1 = xaAirPreinternDataLoop(rtModData, cmod0);
   const raTgt = xaAirRaTargetA64();
-  const rr = xaObjA64CompileFns(xaAirModFuncs(rtMod), rtLblMap, rtDm, cmod1, raTgt, null);
-  const cmod2 = head(rr);
-  const rtIrs = tail(rr);
-  const ur = xaObjA64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod2, raTgt, null);
-  const cmod3 = head(ur);
+  const ur = xaObjA64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, null);
+  const cmod2 = head(ur);
   const uIrs = tail(ur);
+  const rr = xaObjA64CompileFns(xaAirModFuncs(rtMod), rtLblMap, rtDm, cmod2, raTgt, null);
+  const cmod3 = head(rr);
+  const rtIrs = tail(rr);
   const ipr = xaBeA64InitProgramIr(cmod3, topFn, fnLblMap);
   const modf = head(ipr);
   const initIr = tail(ipr);
   const bcloRefs = xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(null, modf));
   const trampIr = xaObjA64RtTramps(appleP, (al_truthy(libP) ? libP : hasFfi));
-  const uIrMap = xaObjIndexFnIrs(uIrs, null, new Map());
-  const symNames = xaObjBuildSymNames(lmod, fnLblMap, libPfx);
-  const expIr = xaObjA64EmitTramps(exps, libPfx, tgtDesc, fnLblMap, lmod, uIrMap, null);
+  const expIr = xaObjA64EmitTramps(exps, libPfx, tgtDesc, fnLblMap, null);
   const entryIr = (al_truthy(libP) ? xaBeA64EmitLibLifecycleWrappers(libPfx) : (al_truthy(appleP) ? xaBeA64EmitDarwinMain(xaObjPickEntryLbl(fnLblMap), tgtDesc) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap))));
   const codeAll = xaObjFlattenIrsRev([
     entryIr,
@@ -20302,8 +19859,7 @@ export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
     cons(sym("lib-pfx"), (stringp(libPfx) ? libPfx : "")),
     cons(sym("minos"), xaObjParseVer(minos)),
     cons(sym("sdk"), xaObjParseVer(sdk)),
-    cons(sym("bss-lbls"), tail(tail(rtSplit))),
-    cons(sym("sym-names"), symNames)
+    cons(sym("bss-lbls"), tail(tail(rtSplit)))
   ];
   const bundle = xaBeA64EmitObjBundle(codeAll, dataAll, head(tail(rtSplit)), gdefs, null, tgtDesc, opts);
   const _xchk = xaObjCheckExts(xaObjBExts(bundle), xaObjAllowedExts(exts));
