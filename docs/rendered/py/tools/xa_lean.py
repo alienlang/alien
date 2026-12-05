@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1008 fns, 0 structs | 74 effectful]
+# [Alien pure view (python) | 1009 fns, 0 structs | 74 effectful]
 # effects: sys-exec=5, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -22744,6 +22744,22 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
             else None
         )
 
+# Put the slowest positive suites first, leaving the remaining proof and negative batches in their original order.
+# local
+def xal_st_prioritize_jobs(jobs: list[list[str]], heavy: list[list[str]], rest: list[list[str]]) -> list[list[str]]:
+    if (jobs is None):
+        return xal_rev_append(heavy, reverse(rest))
+    else:
+        job = head(jobs)
+        key = head(job)
+        if (al_equal(key, "fid_pos") or
+            al_equal(key, "types_audit") or
+            al_equal(key, "w8_audit") or
+            al_equal(key, "t9b_parity")):
+            return xal_st_prioritize_jobs(tail(jobs), cons(job, heavy), rest)
+        else:
+            return xal_st_prioritize_jobs(tail(jobs), heavy, cons(job, rest))
+
 # Precompile the shared prelude, then verify independent prepared files with a bounded pool and report in suite order.
 # !caps: (!io !fs !exec !actors !try)
 def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
@@ -22769,7 +22785,8 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
         p19 = xal_st_prep_w8(lean_bin, tmp_dir, True)
         p20 = xal_st_prep_t9a_types(lean_bin, tmp_dir, True)
         p21 = xal_st_prep_t9b_types(lean_bin, tmp_dir, True)
-        all_jobs = xal_st_collect_jobs([p9, p8, p3, p12, p16, p19, p20, p21, p15, p4, p7, p17, p6, p2, p5, p13, p18], None)
+        jobs = xal_st_collect_jobs([p9, p8, p3, p12, p16, p19, p20, p21, p15, p4, p7, p17, p6, p2, p5, p13, p18], None)
+        all_jobs = xal_st_prioritize_jobs(jobs, None, None)
         res_map = xal_st_run_lean_pool(lean_bin, tmp_dir, all_jobs, njobs, threads, True)
         k2 = xal_st_finish_live(lean_bin, tmp_dir, p2, res_map, True)
         k3 = xal_st_finish_typed(lean_bin, tmp_dir, p3, res_map, True)
@@ -22893,8 +22910,9 @@ def xal_run_self_test_in(opts: dict[str, Any], tmp_dir: str) -> int:
     t0 = sys_time_ns()
     lean_bin = xal_resolve_lean(al_map_get_or(opts, "lean", None))
     cpus = (1 if (lean_bin is None) else xal_st_cpus())
-    njobs = xal_min2(cpus, xal_min2(8, al_map_get_or(opts, "jobs", 8)))
-    threads = xal_min2(3, al_wrap((cpus // njobs)))
+    cap = (12 if (cpus >= 48) else 8)
+    njobs = xal_min2(cpus, xal_min2(cap, al_map_get_or(opts, "jobs", 12)))
+    threads = xal_min2(3, al_wrap((xal_min2(24, cpus) // njobs)))
     all_ok = (
         (
             xal_run_self_test_serial(lean_bin, tmp_dir)
@@ -22957,15 +22975,15 @@ def xal_print_help():
     print("  --out <out.lean>     Output Lean 4 file path (default: stdout)")
     print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)")
     print("  --lean <path>        Explicit lean4 binary path for --self-test")
-    print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 and CPU affinity)")
+    print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)")
     print("  --stats              Print LEAN stats line")
     print("  --self-test          Extract suite & verify live with Lean 4 kernel (0 sorry)")
     print("  --help, -h           Show this help message")
     return 0
 
-# Build the default CLI options map with an affinity-bounded eight-worker request.
+# Default to a wide-host worker request; execution applies the affinity and thread caps.
 def xal_default_opts() -> dict[str, Any]:
-    return map_put(map_put({}, "module", "AlienExtracted"), "jobs", 8)
+    return map_put(map_put({}, "module", "AlienExtracted"), "jobs", 12)
 
 # Consumes a required string argument following a CLI flag and resumes argument parsing.
 def xal_take_str(flag: str, rest: XalStrList, opts: dict[str, Any], key: str) -> XalResPair:

@@ -6132,18 +6132,32 @@
                     (cons (list 'div idx g) srev) (cons (cons bn nlin) out-act)))))
              (xan-s-gcd-norm-loop (cdr act) bank bn srev (cons item out-act)))))))))
 
-;; Encode a unit singleton direction in one fixnum; other directions retain their exact structural keys.
-;; Term IDs are nonnegative, so v and -1-v distinguish the two signs without fixnum overflow.
+;; Pack two small term IDs and their relative unit sign into a disjoint key range.
+;; The first sign picks k or -1-k, so complementing a packed key still negates the whole vector.
+(def- xan-s-cs-unit-pair-key ((p (pair i64 int)) (q (pair i64 int)) (fallback (list any))) -> any
+  (let ((v (car p)) (w (car q)) (c (cdr p)) (d (cdr q)))
+    (if (and (fx>= v 0) (fx< v w) (fx< w 134217728)
+             (or (eq c 1) (eq c -1)) (or (eq d 1) (eq d -1)))
+      (let ((k (fx+ (if (eq c d) 54043195528445952 36028797018963968)
+                    (fx+ (fx* v 134217728) w))))
+        (if (eq c 1) k (fx- -1 k)))
+      fallback)))
+
+;; Encode common unit directions as fixnums, using exact structural keys outside the packed ranges.
 (def- xan-s-cs-key ((cs (list any))) -> any
-  (if (and (pairp cs) (null (cdr cs)))
-    (let* ((p (car cs))
-           (v (car p))
-           (c (cdr p)))
+  (if (null cs)
+    cs
+    (let ((p (car cs)) (tail (cdr cs)))
       (cond
-        ((= c 1) v)
-        ((= c -1) (fx- -1 v))
-        (t cs)))
-    cs))
+        ((null tail)
+         (let ((v (car p)) (c (cdr p)))
+           (cond
+             ((or (fx< v 0) (fx>= v 36028797018963968)) cs)
+             ((eq c 1) v)
+             ((eq c -1) (fx- -1 v))
+             (t cs))))
+        ((null (cdr tail)) (xan-s-cs-unit-pair-key p (car tail) cs))
+        (t cs)))))
 
 ;; Look up the opposite direction using the fixnum encoding or exact coefficient negation.
 (def- xan-s-cs-opposite-key (key)
@@ -6935,10 +6949,6 @@
       cert
       nil)))
 
-;; Run the LIA refuter and immediately gate its certificate through the zero-trust kernel (for vector/NO lemmas).
-(def xan-s-prove-lia-only (hyps-le hyps-teq all-tids terms)
-  (xan-s-prove-lia-only-ex hyps-le hyps-teq all-tids terms (xan-s-classify-nl all-tids terms)))
-
 ;; Locate an existing 'vlen(v) term ID in the terms table for vector read-over-write axiom instantiation.
 (def xan-s-find-vlen-id (tids terms v)
   (if (null tids)
@@ -6950,8 +6960,8 @@
         tid
         (xan-s-find-vlen-id (cdr tids) terms v)))))
 
-;; Add vector read-over-write / read-over-make edges verified by LIA bounds proofs (exact int vecs only, NEVER f32vec!)
-(def xan-s-cc-add-vec-axioms (tids all-tids hyps-le hyps-teq terms adj)
+;; Add exact integer-vector edges using the same nonlinear inventory for every bound proof in this VC.
+(def xan-s-cc-add-vec-axioms (tids all-tids hyps-le hyps-teq terms nl-info adj)
   (if (null tids)
     adj
     (let* ((tid (car tids))
@@ -6972,29 +6982,29 @@
                     (vlen-id (xan-s-find-vlen-id all-tids terms v0))
                     (eq-ij (if (fx= i j)
                              (list 'refl i)
-                             (let ((clt (xan-s-prove-lia-only (cons (xan-lin-add (xan-lin-sub (xan-lin-var i) (xan-lin-var j)) (xan-lin-const 1)) hyps-le) hyps-teq all-tids terms))
-                                   (cgt (xan-s-prove-lia-only (cons (xan-lin-add (xan-lin-sub (xan-lin-var j) (xan-lin-var i)) (xan-lin-const 1)) hyps-le) hyps-teq all-tids terms)))
+                             (let ((clt (xan-s-prove-lia-only-ex (cons (xan-lin-add (xan-lin-sub (xan-lin-var i) (xan-lin-var j)) (xan-lin-const 1)) hyps-le) hyps-teq all-tids terms nl-info))
+                                   (cgt (xan-s-prove-lia-only-ex (cons (xan-lin-add (xan-lin-sub (xan-lin-var j) (xan-lin-var i)) (xan-lin-const 1)) hyps-le) hyps-teq all-tids terms nl-info)))
                                (if (and (not (null clt)) (not (null cgt))) (list 'lia-eq clt cgt) nil)))))
                (if (and (not (null vlen-id)) (not (null eq-ij)))
-                 (let ((c-ge0 (xan-s-prove-lia-only (cons (xan-lin-add (xan-lin-var i) (xan-lin-const 1)) hyps-le) hyps-teq all-tids terms))
-                       (c-lt (xan-s-prove-lia-only (cons (xan-lin-sub (xan-lin-var vlen-id) (xan-lin-var i)) hyps-le) hyps-teq all-tids terms)))
+                 (let ((c-ge0 (xan-s-prove-lia-only-ex (cons (xan-lin-add (xan-lin-var i) (xan-lin-const 1)) hyps-le) hyps-teq all-tids terms nl-info))
+                       (c-lt (xan-s-prove-lia-only-ex (cons (xan-lin-sub (xan-lin-var vlen-id) (xan-lin-var i)) hyps-le) hyps-teq all-tids terms nl-info)))
                    (if (and (not (null c-ge0)) (not (null c-lt)))
-                     (xan-s-cc-add-vec-axioms (cdr tids) all-tids hyps-le hyps-teq terms
+                     (xan-s-cc-add-vec-axioms (cdr tids) all-tids hyps-le hyps-teq terms nl-info
                        (xan-s-adj-add adj tid x (list 'vec-ref-set-same eq-ij vlen-id c-ge0 c-lt)))
-                     (xan-s-cc-add-vec-axioms (cdr tids) all-tids hyps-le hyps-teq terms adj)))
-                 (xan-s-cc-add-vec-axioms (cdr tids) all-tids hyps-le hyps-teq terms adj))))
+                     (xan-s-cc-add-vec-axioms (cdr tids) all-tids hyps-le hyps-teq terms nl-info adj)))
+                 (xan-s-cc-add-vec-axioms (cdr tids) all-tids hyps-le hyps-teq terms nl-info adj))))
             ((and (eq (at ds 0) 'app) (pairp (at ds 1)) (eq (car (at ds 1)) 'vmake)
                   (eq (cdr (at ds 1)) vt) (fx= (xan-proper-list-len (at ds 2)) 2))
              (let* ((n (nth 0 (at ds 2)))
                     (x (nth 1 (at ds 2)))
-                    (c-ge0 (xan-s-prove-lia-only (cons (xan-lin-add (xan-lin-var j) (xan-lin-const 1)) hyps-le) hyps-teq all-tids terms))
-                    (c-lt (xan-s-prove-lia-only (cons (xan-lin-sub (xan-lin-var n) (xan-lin-var j)) hyps-le) hyps-teq all-tids terms)))
+                    (c-ge0 (xan-s-prove-lia-only-ex (cons (xan-lin-add (xan-lin-var j) (xan-lin-const 1)) hyps-le) hyps-teq all-tids terms nl-info))
+                    (c-lt (xan-s-prove-lia-only-ex (cons (xan-lin-sub (xan-lin-var n) (xan-lin-var j)) hyps-le) hyps-teq all-tids terms nl-info)))
                (if (and (not (null c-ge0)) (not (null c-lt)))
-                 (xan-s-cc-add-vec-axioms (cdr tids) all-tids hyps-le hyps-teq terms
+                 (xan-s-cc-add-vec-axioms (cdr tids) all-tids hyps-le hyps-teq terms nl-info
                    (xan-s-adj-add adj tid x (list 'vec-ref-make c-ge0 c-lt)))
-                 (xan-s-cc-add-vec-axioms (cdr tids) all-tids hyps-le hyps-teq terms adj))))
-            (t (xan-s-cc-add-vec-axioms (cdr tids) all-tids hyps-le hyps-teq terms adj))))
-        (xan-s-cc-add-vec-axioms (cdr tids) all-tids hyps-le hyps-teq terms adj)))))
+                 (xan-s-cc-add-vec-axioms (cdr tids) all-tids hyps-le hyps-teq terms nl-info adj))))
+            (t (xan-s-cc-add-vec-axioms (cdr tids) all-tids hyps-le hyps-teq terms nl-info adj))))
+        (xan-s-cc-add-vec-axioms (cdr tids) all-tids hyps-le hyps-teq terms nl-info adj)))))
 
 ;; Collect CC-relevant int terms (args of repeated-op app terms, hyps-tne int endpoints, or int nodes already in adj).
 ;; Any int term outside this set has degree 0 in adj, no tne, and no repeated-op app parent, so Nelson-Oppen LIA->CC
@@ -7079,7 +7089,7 @@
          (buckets (xan-s-cc-build-buckets all-tids terms))
          (adj0 (xan-s-cc-init-hyps hyps-teq (map)))
          (adj1 (xan-s-cc-add-struct-projs all-tids terms adj0))
-         (adj2 (xan-s-cc-add-vec-axioms all-tids all-tids hyps-le hyps-teq terms adj1))
+         (adj2 (xan-s-cc-add-vec-axioms all-tids all-tids hyps-le hyps-teq terms nl-info adj1))
          (adj3 (xan-s-cc-saturate-buckets buckets terms adj2 5))
          (cc-hit (or (xan-s-cc-check-tne hyps-tne adj3)
                      (xan-s-cc-check-disjoint all-tids terms adj3))))
@@ -12659,15 +12669,22 @@
          (unit (cdr (xan-lin-var vmax)))
          (nonunit (list (cons 0 1152921504606846976)))
          (mixed (list (cons 0 -1) (cons 1 1)))
+         (same (list (cons 0 -1) (cons 1 -1)))
+         (edge (list (cons 134217726 1) (cons 134217727 -1)))
+         (wide (list (cons 134217727 1) (cons 134217728 -1)))
          (hyps (list (xan-lin-var 0) (xan-lin-const 7) (xan-lin-const 8)))
          (first (xan-s-load-hyps hyps 0 (map) nil)))
-    (and (eq (xan-s-cs-key unit) vmax)
-         (eq (xan-s-cs-opposite-key vmax) (xan-fx-min))
-         (eq (xan-s-cs-opposite-key (xan-fx-min)) vmax)
+    (and (equal (xan-s-cs-key unit) unit)
+         (equal (xan-s-cs-opposite-key (xan-s-cs-key unit)) (list (cons vmax -1)))
          (eq (xan-s-cs-key (cdr (xan-lin-var 0))) 0)
          (eq (xan-s-cs-key (cdr (xan-lin-var-c 0 -1))) -1)
          (equal (xan-s-cs-opposite-key (xan-s-cs-key nonunit)) (list (cons 0 -1152921504606846976)))
-         (equal (xan-s-cs-opposite-key (xan-s-cs-key mixed)) (list (cons 0 1) (cons 1 -1)))
+         (eq (xan-s-cs-opposite-key (xan-s-cs-key mixed)) (xan-s-cs-key (list (cons 0 1) (cons 1 -1))))
+         (eq (xan-s-cs-opposite-key (xan-s-cs-key same)) (xan-s-cs-key (list (cons 0 1) (cons 1 1))))
+         (not (eq (xan-s-cs-key same) (xan-s-cs-key mixed)))
+         (numberp (xan-s-cs-key edge))
+         (equal (xan-s-cs-key wide) wide)
+         (equal (xan-s-cs-key (list (cons 36028797018963968 1))) (list (cons 36028797018963968 1)))
          (eq (car first) 1)
          (xan-k-check-refutation hyps nil nil (map) (list 'cg nil (car first)) 0)
          (xan-st-direct-cg))))
