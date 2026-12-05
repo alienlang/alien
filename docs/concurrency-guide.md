@@ -69,7 +69,7 @@ ACR keeps scheduler workers responsive under blocking I/O through two dedicated 
 
 - **`ST_WAITING_IO` (state 5)**: Parks an actor specifically on an in-flight I/O completion rather than a mailbox receive, preventing incoming messages or exit signals from prematurely waking an actor while a kernel or dirty-worker operation owns its request.
 - **Bounded dirty I/O thread pool (`ALIEN_ACR_DIRTY_WORKERS`, default `2`, range `1..16`)**: Runs filesystem and metadata operations, `read-line`, `sys-exec`, and `proc-*` off the scheduler. Arguments cross the I/O boundary off-heap; the parked actor builds the result on its own heap when it wakes.
-- **Single dedicated Linux `epoll` + `eventfd2` reactor OS thread**: Handles TCP/UDP over IPv4 and IPv6 as well as the eight `unix-*` builtins on x86-64 and AArch64. Close retires a socket handle before canceling pending operations and making the slot reusable. Socket I/O does not occupy the dirty pool.
+- **Sharded Linux `epoll` + `eventfd2` reactor OS threads (`ALIEN_ACR_REACTORS`, default `4`, range `1..16`)**: Handle TCP/UDP over IPv4 and IPv6 (including `SO_REUSEPORT` multi-listener sockets) as well as the eight `unix-*` builtins on x86-64 and AArch64, routing each descriptor to shard `fd % nshards`. Close retires a socket handle before canceling pending operations across all shards and making the slot reusable. Socket I/O does not occupy the dirty pool.
 
 ---
 
@@ -595,9 +595,10 @@ ALIEN_ACR_WORKERS=4 ALIEN_ACR_MAX_MBOX=100000 build/tcp_echo --call main
 build/alien --acr --target aarch64-linux -O2 --lib-dir lib \
   --file tcp_echo.aln --out-elf build/tcp_echo_arm64
 
-# Run the full ACR test gates and benchmarks
-make test-acr      # x86-64 strict test suite (217 checks)
-make test-acr-a64  # AArch64 QEMU test suite (51 checks)
+# Run the full ACR test gates, Lean 4 proofs, and benchmarks
+make test-acr      # x86-64 strict test suite + ACR compile perf/shaking suite
+make test-acr-a64  # AArch64 QEMU test suite
+make verify-acr    # Lean 4 proofs for ACR protocols, Raft safety, CRDT/SWIM SEC, and sessions (198 theorems)
 make bench-acr     # head-to-head ACR vs stock benchmark suite
 ./bench/acr/conc_bench/run_conc_bench.sh  # 6-language concurrency & HTTP/1.1 benchmark suite
 ```
@@ -617,6 +618,7 @@ Compiled ACR binaries read these settings when the relevant subsystem starts:
 | `ALIEN_ACR_POOL_CAP` | `0..256` | `256` | Per-worker recycled `(stack, TC, nursery, remset)` freelist capacity (`0` disables pooling) |
 | `ALIEN_ACR_WORK_STEAL` | `0..1` | `1` | Enable non-blocking `cmpxchg` work-stealing with Dekker idle-worker wakeup |
 | `ALIEN_ACR_DIRTY_WORKERS` | `1..16` | `2` | Bounded dirty I/O OS thread pool size for blocking filesystem builtins |
+| `ALIEN_ACR_REACTORS` | `1..16` | `4` | Sharded `epoll` + `eventfd2` reactor OS threads (`fd % nshards`) |
 
 ---
 
@@ -654,10 +656,11 @@ Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, 
 ### Multicore Work-Stealing, `epoll` Reactor & Cross-Arch Gates
 
 - **Work stealing (`t09_work_stealing`)**: Exercises CPU-bound workloads on 4 workers on both x86-64 and AArch64 QEMU.
-- **Single-thread `epoll` reactor (`t13_tcp_epoll_reactor`)**: 64 simultaneous IPv4 TCP clients + 16 concurrent Unix domain socket clients + concurrent CPU ticker + 20 dirty file reads + accept/read timeouts **PASS** on both x86-64 (`W=1`/`W=4`, `-O1`/`-O2`) and AArch64 QEMU (`W=2`, `-O1`).
+- **Sharded `epoll` reactors (`t13_tcp_epoll_reactor`, `t32_acr_sharded_epoll`)**: Concurrent IPv4/IPv6 TCP (`SO_REUSEPORT` multi-listener binding, HTTP/1.1 keep-alive connection pool) + Unix domain sockets + concurrent CPU ticker + dirty file reads + accept/read timeouts and cross-shard cancellation **PASS** on both x86-64 (`W=1`/`W=4`, `-O1`/`-O2`) and AArch64 QEMU.
 - **Verification gates**:
-  - x86-64 `tests/acr/run-acr-tests.aln --strict`: **217/217 passed, 0 failures, 0 skips** (including `recv-match` TCO, Distributed ACR v2 `t30_acr_dist_v2`, Internet-grade TLS 1.3 + X.509 v3 `t28_acr_tls_ca_p256`/`t_hunt4c_x509_usage`, pure-Alien RFC 6455 WebSockets & unified HTTPS `t29_acr_ws_https`, Wave-T7 `--strict-types`, subprocess/reactor kill cancellation, and TC lifetime stress).
-  - AArch64 `tests/acr/run-acr-a64-tests.aln`: **51/51 passed, 0 failures** under QEMU.
+  - x86-64 `tests/acr/run-acr-tests.aln --strict` and [`tests/acr/t_perf_acr_compile.aln`](../tests/acr/t_perf_acr_compile.aln): cover `recv-match` TCO, sharded epoll (`t32_acr_sharded_epoll`), OTP/ETS/WSS (`t33_acr_otp_ets_wss`), TLS 1.3 AES-128-GCM/P-256/ALPN/mTLS (`t28_acr_tls_ca_p256`, `t34_acr_tls_mtls_aesgcm`, `t_hunt4c_x509_usage`), Raft KV (`t35_acr_raft_kv`), CRDTs/SWIM (`t40_acr_crdt_swim`), Distributed ACR v2 (`t30_acr_dist_v2`, `t_hunt_acr_cluster`), subprocess/reactor kill cancellation, and TC lifetime stress.
+  - AArch64 `tests/acr/run-acr-a64-tests.aln`: mirrors the x86-64 fixture matrix under `qemu-aarch64`.
+  - Lean 4 formal proofs (`make verify-acr`, wired into `make verify`): **198 public theorems** across [`bench/verify/acr/AcrProtocols.lean`](../bench/verify/acr/AcrProtocols.lean) (28), [`bench/verify/acr/RaftSafety.lean`](../bench/verify/acr/RaftSafety.lean) (46), [`bench/verify/acr/CrdtSec.lean`](../bench/verify/acr/CrdtSec.lean) (90), and [`bench/verify/acr/SessionSafety.lean`](../bench/verify/acr/SessionSafety.lean) (34) with 0 `sorry`, 0 `sorryAx`, and standard kernel axioms only.
 
 ---
 
@@ -668,7 +671,7 @@ ACR is a specialized server and concurrency runtime, not a blanket replacement f
 ### When ACR Shines
 
 - **Hundreds to 100,000+ concurrent actors**: Connection-per-actor network servers, chat/pub-sub brokers, state machines, and fan-out coordinators where spawning OS threads hits kernel limits or wastes memory (`~31.4 KiB/actor` at 100k live actors on 5 OS threads).
-- **High-fanout TCP and Unix domain socket servers**: Programs using `lib/acr_net.aln` (`acr-tcp-*`) and `unix-*` where many connections sit idle or stream concurrently on one `epoll` reactor thread.
+- **High-fanout TCP and Unix domain socket servers**: Programs using `lib/acr_net.aln` (`acr-tcp-*`, `acr-tcp-listen-reuseport`) and `unix-*` where many connections sit idle or stream concurrently across sharded `epoll` reactor threads (`ALIEN_ACR_REACTORS`).
 - **Fairness under mixed CPU + latency-sensitive actors**: Workloads where long-running compute actors must share a small core budget (`W=1..4`) with low-latency message/socket handlers without starvation (`p99 = 33 us` on `W=1` in the benchmark sample).
 - **Fault-tolerant supervision trees**: Long-lived services that need `link`, `trap-exit`, `one-for-one`, `one-for-all`, `rest-for-one`, and sliding restart-intensity budgets (`lib/acr_supervisor.aln`).
 - **High actor churn & tight message ping-pong**: Request-per-actor architectures spawning thousands of short-lived actors (**41.0x** faster churn and **53.8x** faster hop latency than stock in the sample).

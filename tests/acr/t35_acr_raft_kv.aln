@@ -208,6 +208,17 @@
            (equal (get (raft/raftnodestate-kv f-conf) "k4") "new4")))
     (assert-ok "ae: refuses to truncate already-committed entry" (not (cdr bad)))
     (assert-ok "ae: prev-index beyond log rejected" (not (cdr gap)))
+    ;; Reject malformed entries violating termLe (e.term > rpc-term or <= 0) or sortedLog.
+    (let* ((empty (raft/raft-make-node 1 2 'follower nil nil 0 0 0))
+           (hi-term (raft/raft-append-entries empty 2 0 0 (list (put-entry 99 1 "k" "v")) 1))
+           (zero-term (raft/raft-append-entries empty 2 0 0 (list (put-entry 0 1 "k" "v")) 1))
+           (unsorted (raft/raft-append-entries empty 3 0 0
+                       (list (put-entry 2 1 "a" "1") (put-entry 1 2 "b" "2")) 2))
+           (bad-prev (raft/raft-append-entries empty 2 0 1 nil 0)))
+      (assert-ok "ae: entry term > rpc-term rejected" (not (cdr hi-term)))
+      (assert-ok "ae: entry term <= 0 rejected" (not (cdr zero-term)))
+      (assert-ok "ae: non-monotonic entry terms rejected" (not (cdr unsorted)))
+      (assert-ok "ae: non-zero prev-term at prev-index 0 rejected" (not (cdr bad-prev))))
     t))
 
 ;; Verify InstallSnapshot ignores stale snapshots, rejects invalid bounds, preserves suffix,
@@ -246,6 +257,18 @@
       (fx= (get-or (raft/raftnodestate-match-index failed) 1 0) 0))
     (assert-ok "snapshot-reply: successful install advances match-index"
       (fx= (get-or (raft/raftnodestate-match-index worked) 1 0) 3))
+    ;; Reject snapshots with last-included-term <= 0 or > rpc-term; cap match-index at last-index.
+    (let* ((bad-term-hi (raft/raft-install-snapshot compacted 2 5 99 (make-map)))
+           (bad-term-0 (raft/raft-install-snapshot compacted 2 5 0 (make-map)))
+           (l0 (raft/raft-become-leader (raft/raft-make-node 0 1 'candidate 0 nil 0 0 0) 3))
+           (l1 (raft/raft-handle-snapshot-reply l0 1 1 t 100 3))
+           (l2 (raft/raft-advance-commit (raft/raft-client-append l1 (vec 'put "unrep" "bad" "")) 3)))
+      (assert-ok "snapshot: last-included-term > rpc-term rejected" (not (cdr bad-term-hi)))
+      (assert-ok "snapshot: last-included-term <= 0 rejected" (not (cdr bad-term-0)))
+      (assert-ok "snapshot-reply: match-index capped at last-index"
+        (fx= (get-or (raft/raftnodestate-match-index l1) 1 0) 1))
+      (assert-ok "snapshot-reply: capped match-index prevents committing unreplicated entry"
+        (fx= (raft/raftnodestate-commit-index l2) 1)))
     t))
 
 ;; Verify a new leader appends a current-term no-op and that ReadIndex waits for its commit.

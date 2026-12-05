@@ -40,7 +40,8 @@
     ((not (null (sys-stat "/usr/bin/qemu-aarch64"))) "/usr/bin/qemu-aarch64")
     (t "")))
 
-;; Generate a 24-function actor program to exercise parallel user codegen (>= 16 functions) on x86-64 and AArch64.
+;; Generate a 32-function actor program to exercise 8-way parallel user codegen (>= 32 functions),
+;; shared quoted literals across workers, and large stack frame folding on x86-64 and AArch64.
 (def- gen-par-user-src ((i i64) (n i64) (acc str)) -> str
   (if (fx>= i n)
     (cat acc
@@ -49,35 +50,46 @@
       "(fx+ (f6 x) (fx+ (f7 x) (fx+ (f8 x) (fx+ (f9 x) (fx+ (f10 x) (fx+ (f11 x) "
       "(fx+ (f12 x) (fx+ (f13 x) (fx+ (f14 x) (fx+ (f15 x) (fx+ (f16 x) (fx+ (f17 x) "
       "(fx+ (f18 x) (fx+ (f19 x) (fx+ (f20 x) (fx+ (f21 x) (fx+ (f22 x) (f23 x)))))))))))))))))))))))))"
-      "(def- worker ((p pid) (x i64)) !actors (send p (sum-all x)))"
+      "(def- worker ((p pid) (x i64)) !actors "
+      "(if (and (eq (sym0) (sym17)) (equal (str0) (str17))) (send p (sum-all x)) (send p -1)))"
       "(def xa-cli-main () (!io !actors) "
       "(let* ((me (self)) (c (spawn worker (list me 10))) (r (recv))) "
       "(if (fx= r 516) (print \"PAR-USER-OK\") (error (cat \"bad=\" (str r)))) 0))")
     (gen-par-user-src (fx+ i 1) n
-      (cat acc "(def- f" (str i) " ((x i64)) -> i64 (fx+ x " (str i) "))\n"))))
+      (cat acc
+        "(def- f" (str i) " ((x i64)) -> i64 (fx+ x " (str i) "))\n"
+        (if (or (fx= i 0) (fx= i 17))
+          (cat "(def- sym" (str i) " () 'shared-par-sym)\n"
+               "(def- str" (str i) " () \"shared-par-str\")\n")
+          "")))))
 
-;; Verify post-RA CFG verifier soundness (x86-64 and AArch64 selftests + negative reject fixtures).
-(def- check-cfg-and-rejects () -> bool (!exec)
+;; Verify post-RA CFG verifier soundness, short-branch ASM ref scanning, and negative reject fixtures.
+(def- check-cfg-and-rejects ((tmp-dir str)) -> bool (!exec)
   (let* ((s1 (run-ok "selftest-all" (list "build/alien-compiler" "--call" "xa-acr-selftest-all" "--args" "()")))
-         (s2 (run-ok "selftest-a64" (list "build/alien-compiler" "--call" "xa-acr-selftest-a64" "--args" "()"))))
+         (s2 (run-ok "selftest-a64" (list "build/alien-compiler" "--call" "xa-acr-selftest-a64" "--args" "()")))
+         (s3 (run-ok "scan-x64-short-br"
+               (list "build/alien-compiler" "--call" "xa-acr-scan-x64-asm-refs" "--args"
+                 "(((6 \"e\" \"rt_acr_jccs_tgt\") (8 \"rt_acr_jmps_tgt\") (5 \"e\" \"rt_acr_jcc_tgt\") (7 \"rt_acr_jmp_tgt\")) nil)"))))
     (assert-ok "selftest-all ok" (str-has-p s1 "acr-selftest-all ok"))
     (assert-ok "selftest-a64 ok" (str-has-p s2 "acr-a64-selftest ok"))
+    (assert-ok "scan-x64 keeps jcc-s" (str-has-p s3 "rt_acr_jccs_tgt"))
+    (assert-ok "scan-x64 keeps jmp-s" (str-has-p s3 "rt_acr_jmps_tgt"))
     (run-expect-fail "reject-jit-x64"
-      (list "build/alien" "--acr" "--file" "tests/acr/t08_reject_jit.aln" "--bin" "/tmp/acr-w1-comp-rej-jit-x64"))
+      (list "build/alien" "--acr" "--file" "tests/acr/t08_reject_jit.aln" "--bin" (cat tmp-dir "/rej-jit-x64")))
     (run-expect-fail "reject-jit-a64"
       (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" "tests/acr/t08_reject_jit.aln"
-        "--bin" "/tmp/acr-w1-comp-rej-jit-a64"))
+        "--bin" (cat tmp-dir "/rej-jit-a64")))
     (run-expect-fail "reject-mmap-x64"
-      (list "build/alien" "--acr" "--file" "tests/acr/t08_reject_mmap_file.aln" "--bin" "/tmp/acr-w1-comp-rej-mmap-x64"))
+      (list "build/alien" "--acr" "--file" "tests/acr/t08_reject_mmap_file.aln" "--bin" (cat tmp-dir "/rej-mmap-x64")))
     (run-expect-fail "reject-mmap-a64"
       (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" "tests/acr/t08_reject_mmap_file.aln"
-        "--bin" "/tmp/acr-w1-comp-rej-mmap-a64"))))
+        "--bin" (cat tmp-dir "/rej-mmap-a64")))))
 
 ;; Verify parallel user codegen (>= 24 functions) compiles and runs on both x86-64 and AArch64.
-(def- check-par-user-codegen ((qemu str)) -> bool (!fs !exec)
-  (let ((src-path "/tmp/acr-w1-comp-par24.aln")
-        (bin-x64 "/tmp/acr-w1-comp-par24-x64")
-        (bin-a64 "/tmp/acr-w1-comp-par24-a64"))
+(def- check-par-user-codegen ((tmp-dir str) (qemu str)) -> bool (!fs !exec)
+  (let ((src-path (cat tmp-dir "/par24.aln"))
+        (bin-x64 (cat tmp-dir "/par24-x64"))
+        (bin-a64 (cat tmp-dir "/par24-a64")))
     (write-file src-path (gen-par-user-src 0 24 ""))
     (run-ok "build-par24-x64" (list "build/alien" "--acr" "--file" src-path "--bin" bin-x64))
     (assert-ok "run-par24-x64" (str-has-p (run-ok "exec-par24-x64" (list bin-x64)) "PAR-USER-OK"))
@@ -88,13 +100,13 @@
       t)))
 
 ;; Verify pre-lowering tree-shaking shrinks actor-only binaries while keeping first-class bclos and par routines intact.
-(def- check-tree-shaking ((qemu str)) -> bool (!fs-ro !exec)
-  (let ((t01-x64 "/tmp/acr-w1-comp-shake-t01-x64")
-        (t01-a64 "/tmp/acr-w1-comp-shake-t01-a64")
-        (t06-x64 "/tmp/acr-w1-comp-shake-t06-x64")
-        (t06-a64 "/tmp/acr-w1-comp-shake-t06-a64")
-        (t15-x64 "/tmp/acr-w1-comp-shake-t15-x64")
-        (t15-a64 "/tmp/acr-w1-comp-shake-t15-a64"))
+(def- check-tree-shaking ((tmp-dir str) (qemu str)) -> bool (!fs-ro !exec)
+  (let ((t01-x64 (cat tmp-dir "/shake-t01-x64"))
+        (t01-a64 (cat tmp-dir "/shake-t01-a64"))
+        (t06-x64 (cat tmp-dir "/shake-t06-x64"))
+        (t06-a64 (cat tmp-dir "/shake-t06-a64"))
+        (t15-x64 (cat tmp-dir "/shake-t15-x64"))
+        (t15-a64 (cat tmp-dir "/shake-t15-a64")))
     (run-ok "build-t01-x64" (list "build/alien" "--acr" "--file" "tests/acr/t01_basic_ping_pong.aln" "--bin" t01-x64))
     (run-ok "build-t01-a64"
       (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" "tests/acr/t01_basic_ping_pong.aln" "--bin" t01-a64))
@@ -119,12 +131,12 @@
       t)))
 
 ;; Verify actor-free stock delegation under --acr and case-folded rejection of SPAWN from delegation.
-(def- check-actor-free-delegation () -> bool (!fs !exec)
-  (let ((af-src "/tmp/acr-w1-comp-actorfree.aln")
-        (af-fp "/tmp/acr-w1-comp-actorfree-fp")
-        (af-no "/tmp/acr-w1-comp-actorfree-no")
-        (up-src "/tmp/acr-w1-comp-upperspawn.aln")
-        (up-bin "/tmp/acr-w1-comp-upperspawn-bin"))
+(def- check-actor-free-delegation ((tmp-dir str)) -> bool (!fs !exec)
+  (let ((af-src (cat tmp-dir "/actorfree.aln"))
+        (af-fp (cat tmp-dir "/actorfree-fp"))
+        (af-no (cat tmp-dir "/actorfree-no"))
+        (up-src (cat tmp-dir "/upperspawn.aln"))
+        (up-bin (cat tmp-dir "/upperspawn-bin")))
     (write-file af-src "(def xa-cli-main () (!io) (print (str (fx+ 20 22))) 0)\n")
     (let* ((o1 (run-ok "build-af-fp" (list "build/alien" "--acr" "--file" af-src "--bin" af-fp)))
            (o2 (run-ok "build-af-no" (list "build/alien" "--acr" "--no-actor-fastpath" "--file" af-src "--bin" af-no)))
@@ -140,13 +152,21 @@
       (assert-ok "upper-spawn-not-delegated" (str-has-p o3 "backend=acr"))
       (assert-ok "upper-spawn-runs" (str-has-p r3 "99")))))
 
-;; Run all ACR compile-speed, codegen, tree-shaking, CFG verifier, and delegation checks.
-(def xa-cli-main () (!io !fs !exec)
-  (let ((qemu (find-qemu-a64)))
-    (check-cfg-and-rejects)
-    (check-par-user-codegen qemu)
-    (check-tree-shaking qemu)
-    (check-actor-free-delegation)
-    (print (cat "PASS t_perf_acr_compile: cfg=ok par24=ok shake=ok delegation=ok qemu_a64="
-                (if (fx> (len qemu) 0) "yes" "skip")))
-    0))
+;; Run all ACR compile-speed, codegen, tree-shaking, CFG verifier, and delegation checks in an isolated temp dir.
+(def xa-cli-main () (!io !fs !exec !try)
+  (let* ((qemu (find-qemu-a64))
+         (tmp-dir (cat "/tmp/acr-perf-comp-" (str (sys-time-ns))))
+         (_ (sys-mkdir tmp-dir))
+         (res (xa-try
+                (lambda ()
+                  (check-cfg-and-rejects tmp-dir)
+                  (check-par-user-codegen tmp-dir qemu)
+                  (check-tree-shaking tmp-dir qemu)
+                  (check-actor-free-delegation tmp-dir)))))
+    (sys-exec (list "/bin/rm" "-rf" tmp-dir) "")
+    (if (not (eq (at res 0) 'ok))
+      (error (str (at res 1)))
+      (progn
+        (print (cat "PASS t_perf_acr_compile: cfg=ok par24=ok shake=ok delegation=ok qemu_a64="
+                    (if (fx> (len qemu) 0) "yes" "skip")))
+        0))))

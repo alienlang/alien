@@ -611,17 +611,17 @@
       (xa-acr-add-fnlbl-aliases (cdr ks) fn-lbl-map alias-m0
         (if (null canon) alias-m (xa-sb-put k canon alias-m))))))
 
-;; Collect all string label references from normalized x86-64 handwritten ASM IR (jcc, jmp, call, rip-rel, quad-label).
+;; Collect all string label references from normalized x86-64 handwritten ASM IR (jcc/jcc-s, jmp/jmp-s, call, rip-rel, quad-label).
 (def xa-acr-scan-x64-asm-refs (insts acc)
   (if (null insts)
     acc
     (let* ((ins (car insts))
            (op (if (pairp ins) (car ins) -1)))
       (cond
-        ((or (fx= op 5) (fx= op 15) (fx= op 16))
+        ((or (fx= op 5) (fx= op 6) (fx= op 15) (fx= op 16))
          (let ((t2 (nth 2 ins)))
            (xa-acr-scan-x64-asm-refs (cdr insts) (if (stringp t2) (cons t2 acc) acc))))
-        ((or (fx= op 7) (fx= op 9) (fx= op 17) (fx= op 47))
+        ((or (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 17) (fx= op 47))
          (let ((t1 (nth 1 ins)))
            (xa-acr-scan-x64-asm-refs (cdr insts) (if (stringp t1) (cons t1 acc) acc))))
         (t (xa-acr-scan-x64-asm-refs (cdr insts) acc))))))

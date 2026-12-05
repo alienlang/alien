@@ -227,9 +227,14 @@
   ;; 5. LWW-Register (Last-Write-Wins Register)
   ;; ---------------------------------------------------------------------------
 
-  ;; Create a new LWW-Register with initial value, timestamp, and replica id.
+  ;; Clamp a signed timestamp to the wire-admissible fixnum range [-crdt-fx-cap, crdt-fx-cap].
+  (def- clamp-ts ((ts i64)) -> i64
+    (let ((lo (fx- 0 (crdt-fx-cap))))
+      (if (fx< ts lo) lo ts)))
+
+  ;; Create a new LWW-Register with initial value, clamped timestamp, and replica id.
   (def lww-new ((val str) (ts i64) (replica str)) -> LWWRegister
-    (make-lwwregister val ts replica))
+    (make-lwwregister val (clamp-ts ts) replica))
 
   ;; Strict total order on LWWRegister: (ts, replica, val) lexicographically.
   (def- lww-lt ((a LWWRegister) (b LWWRegister)) -> bool
@@ -252,7 +257,7 @@
 
   ;; Monotonically update an LWW-Register by merging with a candidate (val, ts, replica) write.
   (def lww-set ((reg LWWRegister) (val str) (ts i64) (replica str)) -> LWWRegister
-    (lww-merge reg (make-lwwregister val ts replica)))
+    (lww-merge reg (lww-new val ts replica)))
 
   ;; Read the current string value stored in an LWW-Register.
   (def lww-get ((reg LWWRegister)) -> str
@@ -331,23 +336,43 @@
     (let ((adds (orset-adds s)))
       (sort-strings (collect-live-elems (map-keys adds) adds (orset-tombstones s) nil))))
 
-  ;; Merge per-element dot sets from src into dst over keys ks.
-  (def- merge-adds-keys ((ks (list str)) (src (map str (map str bool)))
-                         (dst (map str (map str bool)))) -> (map str (map str bool))
-    (if (null ks)
-      dst
-      (let* ((k (car ks))
-             (sdots (get src k))
-             (ndots (if (has dst k) (union-bool-maps (get dst k) sdots) (union-bool-maps sdots (map)))))
-        (merge-adds-keys (cdr ks) src (put dst k ndots)))))
+  ;; Record each dot in ds as owned by elem, keeping the lexicographically greater owner on collision.
+  (def- collect-dot-owners-one ((ds (list str)) (elem str) (owners (map str str))) -> (map str str)
+    (if (null ds)
+      owners
+      (let* ((d (car ds))
+             (owners1 (if (has owners d)
+                        (if (str-lt (get owners d) elem) (put owners d elem) owners)
+                        (put owners d elem))))
+        (collect-dot-owners-one (cdr ds) elem owners1))))
 
-  ;; Semilattice join of two OR-Sets: union of adds, union of tombstones, pointwise max of clocks.
+  ;; Fold an element->dots map into a canonical dot->owner map so every dot belongs to at most one element.
+  (def- collect-dot-owners ((ks (list str)) (adds (map str (map str bool)))
+                            (owners (map str str))) -> (map str str)
+    (if (null ks)
+      owners
+      (let ((e (car ks)))
+        (collect-dot-owners (cdr ks) adds (collect-dot-owners-one (map-keys (get adds e)) e owners)))))
+
+  ;; Rebuild an element->dots map from a canonical dot->owner map (every element has a non-empty dot set).
+  (def- rebuild-adds-from-owners ((ds (list str)) (owners (map str str))
+                                  (acc (map str (map str bool)))) -> (map str (map str bool))
+    (if (null ds)
+      acc
+      (let* ((d (car ds))
+             (e (get owners d))
+             (edots (get-or acc e (map))))
+        (rebuild-adds-from-owners (cdr ds) owners (put acc e (put edots d t))))))
+
+  ;; Semilattice join of two OR-Sets: unique-owner dot join (lexicographic tie-break on colliding dots),
+  ;; union of tombstones, and pointwise max of clocks. Preserves orset-decode wire validity.
   (def orset-merge ((a ORSet) (b ORSet)) -> ORSet
-    (let* ((adds1 (merge-adds-keys (map-keys (orset-adds a)) (orset-adds a) (map)))
-           (adds2 (merge-adds-keys (map-keys (orset-adds b)) (orset-adds b) adds1))
+    (let* ((oa (collect-dot-owners (map-keys (orset-adds a)) (orset-adds a) (map)))
+           (oab (collect-dot-owners (map-keys (orset-adds b)) (orset-adds b) oa))
+           (adds (rebuild-adds-from-owners (map-keys oab) oab (map)))
            (tombs (union-bool-maps (orset-tombstones a) (orset-tombstones b)))
            (clocks (merge-i64-maps (orset-clocks a) (orset-clocks b))))
-      (make-orset adds2 tombs clocks)))
+      (make-orset adds tombs clocks)))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. MV-Register (Multi-Value Register with Vector Clocks)

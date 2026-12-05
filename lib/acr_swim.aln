@@ -602,18 +602,18 @@
                    (rng2 (gossip-to-peers st1 rumors wire (swimconfig-gossip-fanout cfg))))
               (with-rng st1 rng2)))))))
 
-  ;; Compute the delay in ms until the next SWIM timer event, clamped to [5, period-ms].
+  ;; Compute the delay in ms until the next SWIM timer event, clamped to [min(5, period-ms), period-ms].
   (def- next-wait-ms ((st SwimState) (now i64)) -> i64
     (let* ((cfg (swimstate-cfg st))
-           (cap (swimconfig-period-ms cfg))
-           (d-probe (fx- (swimstate-next-probe-ns st) now))
+           (cap (if (fx> (swimconfig-period-ms cfg) 0) (swimconfig-period-ms cfg) 5))
+           (floor (fx-min 5 cap))
            (pr (swimstate-probe st))
            (d-ns (if (eq (swimprobe-phase pr) 'idle)
-                   d-probe
-                   (fx-min d-probe (fx- (swimprobe-deadline-ns pr) now))))
-           (ms (fx/ d-ns 1000000)))
+                   (fx- (swimstate-next-probe-ns st) now)
+                   (fx- (swimprobe-deadline-ns pr) now)))
+           (ms (fx/ (fx+ d-ns 999999) 1000000)))
       (cond
-        ((fx<= ms 5) 5)
+        ((fx<= ms floor) floor)
         ((fx> ms cap) cap)
         (t ms))))
 
@@ -660,10 +660,10 @@
         (with-probe st3 (idle-probe))
         st3)))
 
-  ;; Handle a SwimPingReq as a helper: record a bounded relay entry and ping the target on the requester's behalf.
+  ;; Handle a SwimPingReq as a helper: prune expired relays, enforce the relay cap, and ping the target.
   (def- on-ping-req ((st SwimState) (seq i64) (target-id str) (target-pid SwimPid)
                      (requester SwimPid) (rumors (list SwimRumor)) (now i64)) -> SwimState !actors
-    (let ((st1 (apply-rumors st rumors now)))
+    (let ((st1 (expire-relays (apply-rumors st rumors now) now)))
       (if (fx>= (len (swimstate-relays st1)) (swim-relay-cap))
         st1
         (let ((dl (fx+ now (ms-to-ns (swimconfig-indirect-timeout-ms (swimstate-cfg st1))))))

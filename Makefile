@@ -426,7 +426,7 @@ test-acr: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/acr/run-acr-tests.aln --strict
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/acr/t_perf_acr_compile.aln
 
-# Verify all Lean 4 formal proofs for ACR runtime protocols, Raft safety, and CRDT convergence (0 sorry/axiom)
+# Verify all Lean 4 formal proofs for ACR runtime protocols, Raft safety, and CRDT/SWIM convergence (0 sorry/axiom/opaque)
 verify-acr:
 	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
@@ -436,10 +436,22 @@ verify-acr:
 		found=1; \
 		echo "[verify-acr] $$f"; \
 		if awk 'BEGIN{d=0}{s=$$0;out="";while(length(s)>0){if(d>0){i=index(s,"/-");j=index(s,"-/");if(j==0){s=""}else if(i>0&&i<j){d++;s=substr(s,i+2)}else{d--;s=substr(s,j+2)}}else{i=index(s,"/-");k=index(s,"--");if(k>0&&(i==0||k<i)){out=out substr(s,1,k-1);s=""}else if(i>0){out=out substr(s,1,i-1);d++;s=substr(s,i+2)}else{out=out s;s=""}}}print out}' "$$f" \
-		   | grep -Eq '\b(sorry|sorryAx|axiom|admit|native_decide)\b'; then \
-			echo "ERROR: forbidden sorry/axiom/admit/native_decide in $$f" >&2; exit 1; \
+		   | grep -Eq '\b(sorry|sorryAx|axiom|admit|native_decide|opaque|unsafe|extern|implemented_by|Lean\.ofReduceBool|Lean\.trustCompiler)\b'; then \
+			echo "ERROR: forbidden sorry/axiom/admit/native_decide/opaque/unsafe/extern/implemented_by in $$f" >&2; exit 1; \
 		fi; \
 		lean -DwarningAsError=true "$$f"; \
+		tmp=$$(mktemp --tmpdir alien-verify-acr.XXXXXX.lean); \
+		trap 'rm -f "$$tmp"' EXIT; \
+		cp "$$f" "$$tmp"; \
+		nthms=$$(awk 'BEGIN{sp=0;n=0} /^namespace[[:space:]]+/{sp++;ns[sp]=$$2;next} /^end[[:space:]]+/{if(sp>0&&ns[sp]==$$2)sp--;next} /^(@\[[^]]*\][[:space:]]+)?theorem[[:space:]]+/{p="";for(i=1;i<=sp;i++)p=p ns[i] ".";line=$$0;sub(/^(@\[[^]]*\][[:space:]]+)?theorem[[:space:]]+/,"",line);nm=line;sub(/[[:space:]:({].*/,"",nm);print "#print axioms " p nm >> out;n++} END{print n}' out="$$tmp" "$$f"); \
+		[ "$$nthms" -gt 0 ] || { echo "ERROR: no public theorems found in $$f" >&2; rm -f "$$tmp"; exit 1; }; \
+		axout=$$(lean "$$tmp" 2>&1); \
+		rm -f "$$tmp"; \
+		trap - EXIT; \
+		if ! printf '%s\n' "$$axout" | awk -v expected="$$nthms" 'BEGIN{buf="";bad=0;cnt=0} /^'\''/{if(buf!="")check(buf);buf=$$0;next} {if(buf!="")buf=buf " " $$0} END{if(buf!="")check(buf);if(bad||cnt!=expected){print "ERROR: expected " expected " axiom records, audited " cnt > "/dev/stderr";exit 1}} function check(line,a,n,i,tok){cnt++;if(index(line,"does not depend on any axioms")>0)return;if(match(line,/\[[^]]*\]/)){s=substr(line,RSTART+1,RLENGTH-2);gsub(/,/," ",s);n=split(s,a);for(i=1;i<=n;i++){tok=a[i];if(tok!="propext"&&tok!="Classical.choice"&&tok!="Quot.sound"){print "ERROR: non-standard axiom " tok " in: " line > "/dev/stderr";bad=1}}}else{print "ERROR: unexpected axiom output: " line > "/dev/stderr";bad=1}}'; then \
+			echo "ERROR: kernel axiom audit failed for $$f" >&2; exit 1; \
+		fi; \
+		echo "[verify-acr] $$f: $$nthms theorems, 0 sorry/sorryAx, standard kernel axioms only"; \
 	done; \
 	[ "$$found" = "1" ] || { echo "ERROR: no bench/verify/acr/*.lean files found" >&2; exit 1; }
 

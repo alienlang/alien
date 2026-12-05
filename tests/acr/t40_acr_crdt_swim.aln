@@ -378,6 +378,19 @@
     (assert-ok "#4 valid tombstoned state decodes" (not (null os)))
     (assert-ok "#4 decoded x removed" (not (crdt/orset-contains os "x")))
     (assert-ok "#4 local add after decode is live" (crdt/orset-contains (crdt/orset-add os "r" "x") "x")))
+  ;; Colliding-dot merge between two valid ORSets resolves deterministically and preserves wire validity.
+  (let* ((a (crdt/orset-add (crdt/orset-new) "dup" "apple"))
+         (b (crdt/orset-add (crdt/orset-new) "dup" "banana"))
+         (c (crdt/orset-add (crdt/orset-new) "dup" "cherry"))
+         (ab (crdt/orset-merge a b))
+         (ba (crdt/orset-merge b a))
+         (abc1 (crdt/orset-merge ab c))
+         (abc2 (crdt/orset-merge a (crdt/orset-merge b c)))
+         (dec-ab (crdt/orset-decode (crdt/orset-encode ab))))
+    (assert-ok "#4 colliding-dot merge comm" (equal ab ba))
+    (assert-ok "#4 colliding-dot merge assoc" (equal abc1 abc2))
+    (assert-ok "#4 colliding-dot merge idem" (equal (crdt/orset-merge ab ab) ab))
+    (assert-ok "#4 colliding-dot merge stays wire-valid" (and (not (null dec-ab)) (equal dec-ab ab))))
   t)
 
 ;; Every CrdtVal variant sample used for mixed-variant merge laws.
@@ -447,6 +460,14 @@
     (assert-ok "#6 LW max ts accepted" (and (not (null lw)) (fx= (crdt/lww-ts lw) (fx-cap))))
     (assert-ok "#6 LW min ts accepted" (and (not (null ln)) (fx= (crdt/lww-ts ln) (fx- 0 (fx-cap)))))
     (assert-ok "#6 GC max value accepted" (and (not (null gc)) (fx= (crdt/gcounter-value gc) (fx-cap)))))
+  ;; Local lww-new clamps -2^60 to -(2^60 - 1) so wire round-trip always succeeds.
+  (let* ((min-fx (fx- (fx- 0 (fx-cap)) 1))
+         (clamped (crdt/lww-new "v" min-fx "r1"))
+         (dec (crdt/lww-decode (crdt/lww-encode clamped))))
+    (assert-ok "#6 LW local min-fixnum clamps to wire domain"
+      (and (fx= (crdt/lww-ts clamped) (fx- 0 (fx-cap)))
+           (not (null dec))
+           (equal dec clamped))))
   t)
 
 ;; Finding #7: local counters, ORSet sequences and MV clocks saturate at the cap instead of wrapping.
@@ -618,6 +639,13 @@
     (assert-ok "#2 next tick scheduled"
       (and (fx> (swim/swim-state-next-tick-ns s1) (ms 40))
            (fx<= (swim/swim-state-next-tick-ns s1) (ms 80)))))
+  ;; Active probe extending past next-probe-ns schedules at the probe deadline (no 5ms polling spin).
+  (let* ((cfg (swim/make-swimconfig 40 60 80 400 3 3))
+         (s0 (rumor-in (swim/swim-state-new "a" me cfg 0) "b" me 'alive 0 0))
+         (s1 (swim/swim-state-tick s0 (ms 40)))
+         (s2 (swim/swim-state-tick s1 (ms 80))))
+    (assert-ok "#2 active probe schedules at probe deadline without 5ms spin"
+      (fx= (swim/swim-state-next-tick-ns s2) (ms 100))))
   (drain-mailbox 0)
   t)
 
@@ -686,7 +714,11 @@
          (s0 (fill-relays (swim/swim-state-new "h" me cfg 0) me 0 100))
          (_ (drain-mailbox 0)))
     (assert-ok "#9 relay table capped" (fx= (swim/swim-state-relay-count s0) (swim/swim-relay-cap)))
-    (assert-ok "#9 relays expire" (fx= (swim/swim-state-relay-count (swim/swim-state-tick s0 (ms 81))) 0)))
+    (assert-ok "#9 relays expire" (fx= (swim/swim-state-relay-count (swim/swim-state-tick s0 (ms 81))) 0))
+    ;; Expired relays are pruned on incoming SwimPingReq so they never starve fresh helpers before tick.
+    (let ((s-fresh (swim/swim-state-handle s0 (swim/SwimPingReq 999 "c" me me nil) (ms 81))))
+      (assert-ok "#9 expired relays pruned before relay-cap check"
+        (fx= (swim/swim-state-relay-count s-fresh) 1))))
   (drain-mailbox 0)
   t)
 
@@ -1010,6 +1042,14 @@
               (_ nil)))))
 
       (run-mixed-variant-live all5 n1 n2)
+
+      ;; Colliding-dot ORSet updates on distinct nodes must converge across the entire 5-node SWIM cluster.
+      (let ((col1 (crdt/orset-add (crdt/orset-new) "shared-dot" "apple"))
+            (col2 (crdt/orset-add (crdt/orset-new) "shared-dot" "banana")))
+        (assert-ok "gossip colliding orset 1" (swim/swim-gossip-state n1 "os-col" (crdt/CrdtORSet col1)))
+        (assert-ok "gossip colliding orset 2" (swim/swim-gossip-state n2 "os-col" (crdt/CrdtORSet col2)))
+        (assert-ok "colliding orset converges across all 5 nodes"
+          (wait-agree all5 "os-col" (fx+ (sys-time-ns) 10000000000))))
 
       ;; False suspicion refutation: suspect live node n3 at incarnation 0 -> n3 refutes to inc >= 1
       (assert-ok "inject suspect n3" (swim/swim-inject-suspect n1 "n3" 0))

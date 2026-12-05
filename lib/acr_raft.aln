@@ -397,16 +397,22 @@
           ((fx<= i (raftnodestate-commit-index st)) nil)
           (t (merge-entries (st-append (st-truncate-after st (fx- i 1)) e) (cdr entries)))))))
 
-  ;; Verify incoming entries are strictly consecutive starting at expected-index.
-  (def- entries-contiguous ((entries (list RaftLogEntry)) (expected-index i64)) -> bool
-    (cond
-      ((null entries) t)
-      ((fx= (raftlogentry-index (car entries)) expected-index)
-       (entries-contiguous (cdr entries) (fx+ expected-index 1)))
-      (t nil)))
+  ;; Verify incoming entries are contiguous from expected-index with non-decreasing terms in [1, rpc-term].
+  (def- entries-valid ((entries (list RaftLogEntry)) (expected-index i64)
+                       (min-term i64) (rpc-term i64)) -> bool
+    (if (null entries)
+      t
+      (let* ((e (car entries))
+             (et (raftlogentry-term e)))
+        (if (and (fx= (raftlogentry-index e) expected-index)
+                 (fx> et 0)
+                 (fx<= et rpc-term)
+                 (fx>= et min-term))
+          (entries-valid (cdr entries) (fx+ expected-index 1) et rpc-term)
+          nil))))
 
-  ;; Evaluate AppendEntries: term monotonicity, prev-index/prev-term match, conflict-only
-  ;; truncation, and a monotonic commit-index bounded by the last new entry, then apply.
+  ;; Evaluate AppendEntries: term monotonicity, prev-index/prev-term match, entry term bounds,
+  ;; conflict-only truncation, and a monotonic commit-index bounded by the last new entry, then apply.
   (def raft-append-entries ((st RaftNodeState) (term i64) (prev-index i64)
                             (prev-term i64) (entries (list RaftLogEntry))
                             (leader-commit i64)) -> (pair RaftNodeState bool)
@@ -415,7 +421,10 @@
       (let ((st1 (become-follower (step-down-if-higher st term))))
         (cond
           ((or (fx< prev-index 0)
-               (not (entries-contiguous entries (fx+ prev-index 1))))
+               (fx< prev-term 0)
+               (fx> prev-term term)
+               (and (fx= prev-index 0) (not (fx= prev-term 0)))
+               (not (entries-valid entries (fx+ prev-index 1) prev-term term)))
            (cons st1 nil))
           ((and (fx>= prev-index (raftnodestate-snapshot-index st1))
                 (not (fx= (raft-term-at st1 prev-index) prev-term)))
@@ -511,7 +520,8 @@
                               (snap-kv (map str str))) -> (pair RaftNodeState bool)
     (if (or (fx< term (raftnodestate-term st))
             (fx<= last-included-index 0)
-            (fx< last-included-term 0))
+            (fx<= last-included-term 0)
+            (fx> last-included-term term))
       (cons st nil)
       (let ((st1 (become-follower (step-down-if-higher st term))))
         (if (or (fx<= last-included-index (raftnodestate-commit-index st1))
@@ -534,7 +544,7 @@
                   t))))))
 
   ;; InstallSnapshotReply core: step down on higher term; only a successful install advances
-  ;; the peer's match-index and next-index.
+  ;; the peer's match-index (capped at last-index) and next-index.
   (def- snapshot-reply-core ((st RaftNodeState) (peer i64) (reply-term i64)
                              (success bool) (snap-index i64) (n i64)) -> RaftNodeState
     (cond
@@ -542,16 +552,19 @@
        (step-down-if-higher st reply-term))
       ((or (not (eq (raftnodestate-role st) 'leader))
            (fx< reply-term (raftnodestate-term st))
-           (not success))
+           (not success)
+           (fx< snap-index 0))
        st)
       (t
        (let* ((old-match (get-or (raftnodestate-match-index st) peer 0))
-              (new-match (if (fx> snap-index old-match) snap-index old-match)))
+              (new-match (if (fx> snap-index old-match) snap-index old-match))
+              (capped (if (fx> new-match (raftnodestate-last-index st))
+                        (raftnodestate-last-index st) new-match)))
          (advance-commit-index
            (raftnodestate-with-match-index
              (raftnodestate-with-next-index st
-               (put (raftnodestate-next-index st) peer (fx+ new-match 1)))
-             (put (raftnodestate-match-index st) peer new-match))
+               (put (raftnodestate-next-index st) peer (fx+ capped 1)))
+             (put (raftnodestate-match-index st) peer capped))
            n)))))
 
   ;; Handle InstallSnapshotReply on a leader, ignoring failed installs, and apply commits.

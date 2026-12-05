@@ -13,14 +13,14 @@ structure Fd where
   number : Nat
   deriving DecidableEq, Repr
 
-/-- The 48-bit generation mask (`reactor.aln:1242`). -/
+/-- The 48-bit generation mask (`reactor.aln:1259`). -/
 def MAX_GEN : Nat := 281474976710655
-/-- `rt_acr_tcp_fd_get` refuses at `refs >= 2^32 - 2` (`reactor.aln:1300`). -/
+/-- `rt_acr_tcp_fd_get` refuses at `refs >= 2^32 - 2` (`reactor.aln:1317`). -/
 def MAX_REFS : Nat := 4294967294
 /-- The 32-bit packed count field limit. -/
 def MAX_REFS_WITH_CLOSER : Nat := 4294967295
 
-/-- `(g + 1) & MAX`, with 0 remapped to 1 (`reactor.aln:1242-1243`). -/
+/-- `(g + 1) & MAX`, with 0 remapped to 1 (`reactor.aln:1259-1260`). -/
 def nextGen (g : Nat) : Nat := if g < MAX_GEN then g + 1 else 1
 
 /-- Slot `+0` (`gen`) and the packed `+8` word (`fd`, `closing`, `refs`), plus ghost
@@ -51,7 +51,7 @@ inductive Step : Slot → Slot → Prop where
   /-- `rt_acr_tcp_fd_publish` under the stripe lock: only an empty `+8` word is reused. -/
   | publish (s : Slot) (f : Fd) (free : s.fd = none) (fresh : f.token ∉ s.closedFds) :
       Step s { s with gen := nextGen s.gen, fd := some f }
-  /-- Step 1 of `rt_acr_tcp_fd_get` (`reactor.aln:1298-1307`). The `+0` check happened at
+  /-- Step 1 of `rt_acr_tcp_fd_get` (`reactor.aln:1315-1324`). The `+0` check happened at
       some earlier instant, so `want` is arbitrary here: the CAS compares only the `+8`
       word, which an intervening close and republish (`gen = g2`) can restore exactly. -/
   | casBump (s : Slot) (want : Nat) (f : Fd) (live : s.fd = some f)

@@ -189516,17 +189516,17 @@ kC U2 !kC0 xA8w
       (xa-acr-add-fnlbl-aliases (cdr ks) fn-lbl-map alias-m0
         (if (null canon) alias-m (xa-sb-put k canon alias-m))))))
 
-;; Collect all string label references from normalized x86-64 handwritten ASM IR (jcc, jmp, call, rip-rel, quad-label).
+;; Collect all string label references from normalized x86-64 handwritten ASM IR (jcc/jcc-s, jmp/jmp-s, call, rip-rel, quad-label).
 (def xa-acr-scan-x64-asm-refs (insts acc)
   (if (null insts)
     acc
     (let* ((ins (car insts))
            (op (if (pairp ins) (car ins) -1)))
       (cond
-        ((or (fx= op 5) (fx= op 15) (fx= op 16))
+        ((or (fx= op 5) (fx= op 6) (fx= op 15) (fx= op 16))
          (let ((t2 (nth 2 ins)))
            (xa-acr-scan-x64-asm-refs (cdr insts) (if (stringp t2) (cons t2 acc) acc))))
-        ((or (fx= op 7) (fx= op 9) (fx= op 17) (fx= op 47))
+        ((or (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 17) (fx= op 47))
          (let ((t1 (nth 1 ins)))
            (xa-acr-scan-x64-asm-refs (cdr insts) (if (stringp t1) (cons t1 acc) acc))))
         (t (xa-acr-scan-x64-asm-refs (cdr insts) acc))))))
@@ -196407,9 +196407,12 @@ kC U2 !kC0 xA8w
   '(
     ;; Expose CLOCK_MONOTONIC to ACR libraries for deadlines and idle expiry.
     (routine "rt_acr_monotonic_ns" ((unused val)) -> (val)
-      (call-void "rt_w1s_chk_cap" 8)
+      (call-void "rt_w1s_chk_cap" 1)
       (let ((now i64 (call "rt_w1s_now_ns")))
-        (ret (fix-word (shl now 3)))))
+        (if (< now 0) (ret (fix-word 0)))
+        (if (== (sar (shl now 3) 3) now)
+          (ret (fix-word (shl now 3))))
+        (ret (call-rt "rt_u64_to_val" now))))
 
     ;; Return the shard base address for fd (shard = fd % nshards), or 0 if sharding not initialized.
     (routine "rt_acr_reactor_shard_ptr" ((fd i64)) -> (i64)

@@ -1307,6 +1307,112 @@ theorem commit_reachable : ∃ s : ClusterState 1 Nat, Reachable s ∧
     (by simp [s3, s2, s1, s0, initState]) single_majority hrep)
   exact ⟨_, r4, 0, ⟨1, 0⟩, _, Or.inr ⟨rfl, rfl, rfl⟩⟩
 
+/-- In a three-replica cluster, `{0, 1}` is a strict majority. -/
+theorem two_of_three_majority : IsMajority (fun i : Fin 3 => decide (i.val < 2)) := by
+  unfold IsMajority quorumSize
+  decide
+
+/-- Full 3-replica non-vacuity witness exercising all 8 `Step` transitions (`startElection`,
+`vote`, `becomeLeader`, `appendEntry`, `replicate`, `commit`, `compact`, `installSnapshot`). -/
+theorem three_node_full_protocol_reachable : ∃ s : ClusterState 3 Nat, Reachable s ∧
+    (∃ k e Q, s.committed k e Q) ∧ s.snap ⟨0, by decide⟩ = 1 ∧ s.snap ⟨2, by decide⟩ = 1 := by
+  let n0 : Fin 3 := ⟨0, by decide⟩
+  let n1 : Fin 3 := ⟨1, by decide⟩
+  let n2 : Fin 3 := ⟨2, by decide⟩
+  let Q : Fin 3 → Bool := fun i => decide (i.val < 2)
+  let s0 := initState 3 Nat
+  -- 1. startElection on n0 for term 1
+  have r1 := Reachable.step Reachable.init (Step.startElection s0 n0 1 (by decide))
+  let s1 : ClusterState 3 Nat := { s0 with
+    term := upd s0.term n0 1
+    role := upd s0.role n0 .candidate
+    votes := updVote s0.votes n0 1 n0 }
+  -- 2. vote: n1 votes for n0 in term 1
+  have r2 := Reachable.step r1 (Step.vote s1 n1 n0 1
+    (by simp [s1, s0, initState, upd, n0, n1])
+    (by simp [s1, s0, initState, updVote, n0, n1])
+    (by simp [s1, upd, n0])
+    (by simp [s1, upd, n0])
+    (Or.inr ⟨rfl, Nat.le_refl 0⟩))
+  let s2 : ClusterState 3 Nat := { s1 with
+    term := upd s1.term n1 1
+    role := upd s1.role n1 .follower
+    votes := updVote s1.votes n1 1 n0 }
+  -- 3. becomeLeader: n0 wins term 1 with quorum Q = {0, 1}
+  have hv : ∀ v : Fin 3, Q v = true → s2.votes v 1 = some n0 := by
+    intro v hQv
+    rcases v with ⟨k, hk⟩
+    have hlt : k < 2 := by simpa [Q] using hQv
+    match k with
+    | 0 => simp [s2, s1, updVote, n0, n1]
+    | 1 => simp [s2, updVote, n0, n1]
+    | k + 2 => omega
+  have r3 := Reachable.step r2 (Step.becomeLeader s2 n0 1 Q two_of_three_majority
+    (by simp [s2, s1, upd, n0, n1]) (by simp [s2, s1, upd, n0, n1]) hv)
+  let s3 : ClusterState 3 Nat := { s2 with
+    role := upd s2.role n0 .leader
+    isLeader := fun T x => s2.isLeader T x ∨ (T = 1 ∧ x = n0)
+    hist := upd s2.hist 1 (s2.log n0) }
+  -- 4. appendEntry: n0 appends command 42 at index 0
+  have r4 := Reachable.step r3 (Step.appendEntry s3 n0 42 (by simp [s3, upd, n0]))
+  let s4 : ClusterState 3 Nat := { s3 with
+    log := upd s3.log n0 (s3.log n0 ++ [⟨s3.term n0, 42⟩])
+    hist := upd s3.hist (s3.term n0) (s3.hist (s3.term n0) ++ [⟨s3.term n0, 42⟩]) }
+  -- 5. replicate: n0 replicates entry 0 to n1
+  have hmerge4 : Merge (s4.hist 1) (s4.log n1) 1 [⟨1, 42⟩] := by
+    refine Or.inr ⟨?_, ?_⟩
+    · intro h
+      have hlen := List.IsPrefix.length_le h
+      simp [s4, s3, s2, s1, s0, initState, upd, n0, n1] at hlen
+    · simp [s4, s3, s2, s1, s0, initState, upd, n0, n1]
+  have r5 := Reachable.step r4 (Step.replicate s4 1 n0 n1 0 1 [⟨1, 42⟩]
+    (by simp [s4, s3]) (by decide)
+    (by simp [s4, s3, s2, upd, n1])
+    (Nat.zero_le 1) (by simp [s4, s3, s2, s1, s0, initState, upd, n0, n1])
+    (Or.inl rfl) hmerge4)
+  let s5 : ClusterState 3 Nat := { s4 with
+    term := upd s4.term n1 1
+    role := upd s4.role n1 .follower
+    log := upd s4.log n1 [⟨1, 42⟩] }
+  -- 6. commit: n0 commits index 0 with quorum Q = {0, 1}
+  have hrep5 : ∀ v : Fin 3, Q v = true → (s5.log v)[0]? = some ⟨1, 42⟩ ∧ s5.term v = s5.term n0 := by
+    intro v hQv
+    rcases v with ⟨k, hk⟩
+    have hlt : k < 2 := by simpa [Q] using hQv
+    match k with
+    | 0 => simp [s5, s4, s3, s2, s1, s0, initState, upd, n0, n1]
+    | 1 => simp [s5, s4, s3, s2, s1, upd, n0, n1]
+    | k + 2 => omega
+  have r6 := Reachable.step r5 (Step.commit s5 n0 0 ⟨1, 42⟩ Q
+    (by simp [s5, s4, s3, upd, n0, n1])
+    (by simp [s5, s4, s3, s2, s1, s0, initState, upd, n0, n1])
+    (by simp [s5, s4, s3, s2, s1, upd, n0, n1])
+    two_of_three_majority hrep5)
+  let s6 : ClusterState 3 Nat := { s5 with
+    committed := fun k' e' Q' => s5.committed k' e' Q' ∨ (k' = 0 ∧ e' = ⟨1, 42⟩ ∧ Q' = Q) }
+  -- 7. compact: n0 compacts committed entry 0 into snapshot index 1
+  have r7 := Reachable.step r6 (Step.compact s6 n0 1 0 ⟨1, 42⟩ Q
+    (Or.inr ⟨rfl, rfl, rfl⟩)
+    (by simp [s6, s5, s4, s3, s2, s1, s0, initState, upd, n0, n1])
+    (Nat.le_refl 1))
+  let s7 : ClusterState 3 Nat := { s6 with snap := upd s6.snap n0 (max (s6.snap n0) 1) }
+  -- 8. installSnapshot: n0 installs snapshot index 1 on lagging replica n2
+  have hmerge7 : Merge (s7.hist 1) (s7.log n2) 1 [⟨1, 42⟩] := by
+    refine Or.inr ⟨?_, ?_⟩
+    · intro h
+      have hlen := List.IsPrefix.length_le h
+      simp [s7, s6, s5, s4, s3, s2, s1, s0, initState, upd, n0, n1, n2] at hlen
+    · simp [s7, s6, s5, s4, s3, s2, s1, s0, initState, upd, n0, n1]
+  have r8 := Reachable.step r7 (Step.installSnapshot s7 1 n0 n2 1 0 ⟨1, 42⟩ Q [⟨1, 42⟩]
+    (by simp [s7, s6, s5, s4, s3]) (by decide)
+    (by simp [s7, s6, s5, s4, s3, s2, s1, s0, initState, upd, n0, n1, n2])
+    (Or.inr ⟨rfl, rfl, rfl⟩)
+    (by simp [s7, s6, s5, s4, s3, s2, s1, s0, initState, upd, n0, n1])
+    (Nat.le_refl 1) hmerge7)
+  refine ⟨_, r8, ⟨0, ⟨1, 42⟩, Q, Or.inr ⟨rfl, rfl, rfl⟩⟩, ?_, ?_⟩
+  · simp [s7, s6, s5, s4, s3, s2, s1, s0, initState, upd, n0, n2]
+  · simp [s7, s6, s5, s4, s3, s2, s1, s0, initState, upd, n0, n2]
+
 end Witness
 
 end RaftSafety

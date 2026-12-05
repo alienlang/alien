@@ -254,9 +254,12 @@
   '(
     ;; Expose CLOCK_MONOTONIC to ACR libraries for deadlines and idle expiry.
     (routine "rt_acr_monotonic_ns" ((unused val)) -> (val)
-      (call-void "rt_w1s_chk_cap" 8)
+      (call-void "rt_w1s_chk_cap" 1)
       (let ((now i64 (call "rt_w1s_now_ns")))
-        (ret (fix-word (shl now 3)))))
+        (if (< now 0) (ret (fix-word 0)))
+        (if (== (sar (shl now 3) 3) now)
+          (ret (fix-word (shl now 3))))
+        (ret (call-rt "rt_u64_to_val" now))))
 
     ;; Return the shard base address for fd (shard = fd % nshards), or 0 if sharding not initialized.
     (routine "rt_acr_reactor_shard_ptr" ((fd i64)) -> (i64)
