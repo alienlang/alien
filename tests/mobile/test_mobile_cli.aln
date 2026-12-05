@@ -1,0 +1,188 @@
+#!/usr/bin/env alien-run
+(import exp.sh :as sh)
+(import exp.str :as s)
+
+;; Accumulate failures so an APK setup error does not hide a broken watch loop.
+(def- check ((ok bool) (label str)) -> i64 !io
+  (if ok (progn (print (cat "[PASS] CLI " label)) 0)
+    (progn (print-err (cat "[FAIL] CLI " label)) 1)))
+
+;; Capture command diagnostics only when a fixture's expected result differs.
+(def- result ((label str) (actual (tuple i64 str str)) (ok bool)) -> i64 !io
+  (if (not ok)
+    (progn (print (str (at actual 1))) (print-err (str (at actual 2)))) nil)
+  (check ok label))
+
+;; Build through the public command, including space-bearing output paths.
+(def- build ((cli str) (app str) (target str) (out str) (release bool)) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (list cli "build" app "--target" target "--out" out)
+                       (if release (list "--release") nil)) ""))
+
+;; Test checked AMBC, argument validation and a failed rebuild preserving the previous output.
+(def- bytecode ((cli str) (app str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((b (build cli app "ambc" out t))
+         (path (cat out "/app.ambc"))
+         (bad (cat out "/invalid.aln"))
+         (args (sh/exec-cmd (list cli "build" app "--target" "ambc" "--target" "aot-c11" "--out" out) ""))
+         (expected (cat out "/reference.ambc")))
+    (if (not (= (at b 0) 0)) (result "build ambc" b nil)
+      (let* ((r (sh/exec-cmd (list "./build/alien-run" "--no-cache" "examples/mobile/emit_bytecode.aln" app expected) ""))
+             (f1 (check (and (= (at r 0) 0) (equal (read-file path) (read-file expected))) "AMBC byte-for-byte parity with standalone emitter"))
+             (_ (write-file bad "(def invalid ()"))
+             (bad-build (build cli bad "ambc" out nil)))
+        (+ f1 (check (= (at args 0) 2) "duplicate flags rejected")
+           (check (and (not (= (at bad-build 0) 0)) (equal (read-file path) (read-file expected)))
+                  "failed rebuild leaves previous artifact intact"))))))
+
+;; Check both the artifact type and the release audit, not merely the builder exit code.
+(def- native-object ((cli str) (app str) (target str) (out str) (want str) (release bool)) -> i64 (!io !exec)
+  (let* ((b (build cli app target out release))
+         (f (sh/exec-cmd (list "file" "-b" (cat out "/" target ".o")) "")))
+    (result target b (and (= (at b 0) 0) (= (at f 0) 0) (s/contains (at f 1) want)
+                          (or (not release) (s/contains (at b 1) "[PASS] release symbol audit"))))))
+
+;; Verify all portable and cross targets with their actual file formats.
+(def- native-builds ((cli str) (app str) (out str)) -> i64 (!io !fs-ro !exec)
+  (let ((ndk (sh/getenv-or "ANDROID_NDK_HOME" "")))
+    (if (or (null (sh/which "clang")) (null (sh/sys-which "file")) (null (sh/sys-which "nm")))
+      (progn (print "[SKIP] CLI native cross targets: clang/file/nm not found") 0)
+      (let* ((b (build cli app "aot-c11" out t))
+             (macho-release (or (not (null (sh/getenv "MOBILE_LLVM_NM"))) (not (null (sh/which "llvm-nm")))
+                                (sh/exec-p (cat ndk "/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm")))))
+        (if (not macho-release) (print "[SKIP] CLI iOS release symbol audit: llvm-nm not found") nil)
+        (+ (result "aot-c11" b (and (= (at b 0) 0) (sh/file-p (cat out "/app.c"))
+                                   (s/contains (at b 1) "[PASS] release symbol audit")))
+           (native-object cli app "ios-arm64" out "Mach-O 64-bit arm64" macho-release)
+           (native-object cli app "android-arm64" out "ARM aarch64" t))))))
+
+;; Use an isolated fixture keystore, never a developer's release credentials.
+(def- release-apk ((cli str) (app str) (out str) (keytool str) (tools str)) -> i64 (!io !fs-ro !exec)
+  (let* ((ks (cat out "/cli-test.p12"))
+         (_ (if (sh/file-p ks) nil (sh/exec-cmd (list keytool "-genkeypair" "-alias" "test" "-keystore" ks
+                         "-storepass" "android" "-keyalg" "RSA" "-keysize" "2048" "-validity" "1" "-dname" "CN=CLI test") "")))
+         (b (sh/exec-env (list (cons "MOBILE_KEYSTORE" ks) (cons "MOBILE_KEY_ALIAS" "test")
+                               (cons "MOBILE_STORE_PASS" "android") (cons "MOBILE_KEY_PASS" nil))
+                         (list cli "build" app "--target" "android-apk" "--out" out "--release") ""))
+         (apk (cat out "/app.apk"))
+         (v (sh/exec-cmd (list (cat tools "/apksigner") "verify" "--min-sdk-version" "29" apk) ""))
+         (package (sh/exec-cmd (list (cat tools "/aapt2") "dump" "badging" apk) "")))
+    (result "signed release APK with launchable Activity and ARM64 JNI" b
+            (and (= (at b 0) 0) (= (at v 0) 0) (= (at package 0) 0)
+                 (s/contains (at package 1) "launchable-activity: name='com.alien.mobile.sdk.AlienPulseFeedActivity'")
+                 (s/contains (at package 1) "native-code: 'arm64-v8a'")
+                 (not (s/contains (at package 1) "application-debuggable"))
+                 (s/contains (at b 1) "[PASS] release symbol audit")))))
+
+;; Consecutive debug builds must be Android updates, not installs with another signing identity.
+(def- debug-apk ((cli str) (app str) (out str) (tools str)) -> i64 (!io !exec)
+  (let* ((cmd (list cli "build" app "--target" "android-apk" "--out" out))
+         (env (list (cons "MOBILE_DEBUG_KEYSTORE" nil)))
+         (v (list (cat tools "/apksigner") "verify" "--print-certs" (cat out "/app.apk")))
+         (a (sh/exec-env env cmd ""))
+         (first (sh/exec-cmd v ""))
+         (b (sh/exec-env env cmd ""))
+         (second (sh/exec-cmd v "")))
+    (result "successive debug APKs retain their signing identity" b
+            (and (= (at a 0) 0) (= (at b 0) 0) (= (at first 0) 0) (= (at second 0) 0)
+                 (s/contains (at first 1) "certificate SHA-256 digest:")
+                 (equal (at first 1) (at second 1))))))
+
+;; Only the real SDK/NDK can certify APK production; make an absent toolchain explicit.
+(def- apk ((cli str) (app str) (out str)) -> i64 (!io !fs-ro !exec)
+  (let* ((sdk (sh/getenv-or "ANDROID_HOME" ""))
+         (ndk (sh/getenv-or "ANDROID_NDK_HOME" ""))
+         (jdk (sh/getenv-or "JAVA_HOME" ""))
+         (tools (cat sdk "/build-tools/35.0.0"))
+         (keytool (cat jdk "/bin/keytool")))
+    (if (and (sh/exec-p (cat tools "/aapt2")) (sh/exec-p keytool)
+             (sh/exec-p (cat ndk "/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang")))
+      (+ (debug-apk cli app out tools) (release-apk cli app out keytool tools))
+      (progn (print "[SKIP] CLI android-apk: SDK 35/NDK/JDK not configured") 0))))
+
+;; Drive the actual CLI and mock UI host across TCP after an editor-style atomic replacement.
+(def- reload-app ((cli str) (app str) (dir str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (read-file app))
+         (watch (cat dir "/watch app.aln"))
+         (edit (cat dir "/editor.tmp"))
+         (_ (write-file watch src))
+         (p (proc-spawn (list timeout "-k" "2" "30" cli "dev" watch "--port" "0" "--once")))
+         (ready (proc-read-line p)))
+    (if (and (stringp ready) (s/starts-with ready "watching "))
+      (progn
+        (write-file edit (s/replace-all src "Increment" "New label"))
+        (if (not (sys-rename edit watch)) (print-err "CLI fixture rename failed") nil)
+        (let* ((ack (proc-read-line p)) (rc (proc-wait p)))
+          (if (stringp ack) (print ack) nil)
+          (check (and (= rc 0) (stringp ack) (s/starts-with ack "patched seq=1 compile_us=")
+                      (s/contains ack "detect_to_patch_us=") (s/contains ack "mtime_to_patch_us="))
+                 "watcher reemits and authenticates an applied patch after atomic save")))
+      (progn (proc-wait p) (check nil "watcher startup")))))
+
+;; A failed managed host mount must not leave --once waiting for an impossible patch.
+(def- failed-host ((cli str) (app str) (timeout str)) -> i64 (!io !exec !fs-ro)
+  (let ((fails (sh/sys-which "false")))
+    (if (null fails) (progn (print "[SKIP] CLI failed host: false not found") 0)
+      (let ((r (sh/exec-cmd (list timeout "-k" "2" "20" cli "dev" app "--host-bin" fails "--once") "")))
+        (result "unavailable managed host fails startup instead of watching forever" r
+                (and (= (at r 0) 1) (s/contains (at r 2) "managed host did not mount and connect")))))))
+
+;; Run the native reference peer separately to simulate a device coming online after the edit.
+(def- late-peer ((cli str) (app str) (dir str) (ambc str) (tool str) (timeout str)) -> i64 (!io !fs !exec)
+  (let* ((src (read-file app)) (watch (cat dir "/remote.aln")) (key (cat dir "/fixture.key"))
+         (_ (write-file watch src))
+         (_ (write-file key (sha256 "mobile CLI integration fixture, not a deployment key")))
+         (p (proc-spawn (list timeout "-k" "2" "25" cli "dev" watch "--key" key "--once")))
+         (ready (proc-read-line p)))
+    (if (not (and (stringp ready) (s/starts-with ready "watching ")))
+      (progn (proc-wait p) (check nil "external peer listener startup"))
+      (progn
+        (write-file watch (s/replace-all src "Increment" "Remote label"))
+        (let ((pending (proc-read-line p)))
+          (if (not (equal pending "waiting for reload peer"))
+            (progn (proc-wait p) (check nil "edit queued while external peer was offline"))
+            (let* ((port (sub ready (+ 1 (s/last-index-of ready ":")) (len ready)))
+                   (peer (proc-spawn (list timeout "-k" "2" "20" tool "host" port ambc key)))
+                   (ack (proc-read-line p)) (rc (proc-wait p)) (prc (proc-wait peer)))
+              (check (and (= rc 0) (= prc 0) (stringp ack) (s/starts-with ack "patched seq=1 "))
+                     "offline edit applies on external peer connection without a second save"))))))))
+
+;; Build the peer using the same warning settings, independent of the CLI's managed-host launch.
+(def- external-reload ((cli str) (app str) (dir str) (ambc str) (cc str) (timeout str)) -> i64 (!io !fs !exec)
+  (let* ((tool (cat dir "/reference-peer"))
+         (r (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/mobile/core" "-Iext/mobile/ios"
+                    "ext/mobile/core/am_codec.c" "ext/mobile/core/am_layout.c" "ext/mobile/core/am_reconcile.c"
+                    "ext/mobile/core/am_runtime.c" "ext/mobile/core/am_vm.c" "ext/mobile/core/am_reload.c"
+                    "ext/mobile/ios/am_ios_reconciler.c" "ext/mobile/ios/AMUIKitMockRuntime.c"
+                    "examples/mobile/mobile_dev_posix.c" "-o" tool) "")))
+    (if (= (at r 0) 0) (late-peer cli app dir ambc tool timeout)
+      (result "external reference peer compilation" r nil))))
+
+;; Verify the quick subcommand executes the actual smoke and differential replay.
+(def- smoke ((cli str) (out str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list cli "test" "--quick" "--out" out) "")))
+    (result "test --quick runs the smoke and differential replay" r
+            (and (= (at r 0) 0) (s/contains (at r 1) "checked Alien counter")
+                 (s/contains (at r 1) "cases byte-for-byte identical")))))
+
+;; Accept only caller-owned scratch output and bound the live subprocess.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (timeout (sh/sys-which "timeout"))
+         (cc (sh/sys-which "cc")))
+    (cond
+      ((not (= (len args) 1)) (progn (print-err "usage: test_mobile_cli.aln SCRATCH_DIR") 2))
+      ((or (null timeout) (not (sh/exec-p "./build/alien")))
+       (progn (print "[SKIP] CLI integration: timeout or build/alien not found") 77))
+      (t
+       (let* ((out (car args)) (cli (cat out "/mobile-cli")) (app "examples/mobile/counter.aln")
+              (product (cat out "/CLI artifacts"))
+              (_ (sh/mkdir-p product))
+              (built (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "-O2" "--file"
+                                       "examples/mobile/mobile_cli.aln" "--bin" cli) "")))
+         (if (not (= (at built 0) 0)) (result "script compilation" built nil)
+           (let* ((b (bytecode cli app product)) (c (native-builds cli app product)) (k (apk cli app product))
+                  (d (if (null cc) (progn (print "[SKIP] CLI dev and smoke: cc not found") 0)
+                       (+ (reload-app cli app out timeout) (failed-host cli app timeout)
+                          (if (= b 0) (external-reload cli app out (cat product "/reference.ambc") cc timeout) 1)
+                          (smoke cli (cat out "/smoke"))))))
+             (if (= (+ b c k d) 0) 0 1))))))))
