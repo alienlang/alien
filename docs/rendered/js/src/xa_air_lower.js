@@ -2733,9 +2733,10 @@ function xaAirLQuoteEval(qval, st) {
 }
 
 /**
- * Builtins the lowerer only ever expands inline, so they carry no `rt_clo_*` closure to reference as a value.
- * `fixnump` is the whole list: it compiles to one `h.is fix` tag test on x86-64 and on AArch64 alike and
- * deliberately owns no runtime routine, so naming it as a value is rejected with a message that says so.
+ * Builtins the lowerer expands inline rather than via a runtime `rt_clo_*` symbol. `fixnump` is the whole list:
+ * direct calls lower to one `h.is fix` tag test on x86-64 and AArch64, and value-position references synthesize
+ * a zero-capture pure lambda `(lambda (__xa_fp_x) (__xa_b_fixnump __xa_fp_x))` so `(map fixnump xs)` and
+ * Phase 19 builtin parity work without adding a runtime template entry.
  */
 function xaAirLInlineOnlyBuiltinP(bnm) {
   return al_equal(bnm, "fixnump");
@@ -8307,10 +8308,12 @@ function xaAirLEval(expr, env, inTail, wantMv, kstk, st) {
       const r = xaAirLEmit1Attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st0);
       return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
     } else if ((al_truthy(xaAirLBuiltinSymP(bnm)) && al_truthy(xaAirLInlineOnlyBuiltinP(bnm)))) {
-      return xaAirLCont([
-        sym("err"),
-        ("Builtin " + (bnm + (" has no first-class value; call it directly, as (" + (bnm + " x)"))))
-      ], kstk, st);
+      const lr = xaAirLLowerLambda([sym("__xa_fp_x")], [[stringToSymbol(("__xa_b_" + bnm)), sym("__xa_fp_x")]], null, st);
+      if (al_truthy(xaAirErrP(head(lr)))) {
+        return xaAirLCont([sym("err"), tail(head(lr))], kstk, tail(lr));
+      } else {
+        return xaAirLReturn([sym("ok"), tail(head(lr))], inTail, wantMv, kstk, tail(lr));
+      }
     } else if (al_truthy(xaAirLBuiltinSymP(bnm))) {
       const bi = xaAirLRtBuiltin(bnm);
       const cap0 = ((bi === null) ? xaOpRequiredCap(bnm) : nth(3n, bi));

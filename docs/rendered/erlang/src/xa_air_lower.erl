@@ -2989,9 +2989,10 @@ xa_air_l_quote_eval(Qval, St) ->
         end
     end.
 
-%% Builtins the lowerer only ever expands inline, so they carry no `rt_clo_*` closure to reference as a value.
-%% `fixnump` is the whole list: it compiles to one `h.is fix` tag test on x86-64 and on AArch64 alike and
-%% deliberately owns no runtime routine, so naming it as a value is rejected with a message that says so.
+%% Builtins the lowerer expands inline rather than via a runtime `rt_clo_*` symbol. `fixnump` is the whole list:
+%% direct calls lower to one `h.is fix` tag test on x86-64 and AArch64, and value-position references synthesize
+%% a zero-capture pure lambda `(lambda (__xa_fp_x) (__xa_b_fixnump __xa_fp_x))` so `(map fixnump xs)` and
+%% Phase 19 builtin parity work without adding a runtime template entry.
 xa_air_l_inline_only_builtin_p(Bnm) ->
     (Bnm =:= "fixnump").
 
@@ -9865,14 +9866,11 @@ xa_air_l_eval(Expr, Env, InTail, WantMv, Kstk, St) ->
                                         R_6 = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", [['imm-sym', Nm]], Attrs, St0),
                                         xa_air_l_return([ok, al_car(R_6)], InTail, WantMv, Kstk, al_cdr(R_6));
                                         false -> case (al_truthy(xa_air_l_builtin_sym_p(Bnm)) andalso al_truthy(xa_air_l_inline_only_builtin_p(Bnm))) of
-                                            true -> xa_air_l_cont(
-                                                [
-                                                    err,
-                                                    ("Builtin " ++ (Bnm ++ (" has no first-class value; call it directly, as (" ++ (Bnm ++ " x)"))))
-                                                ],
-                                                Kstk,
-                                                St
-                                            );
+                                            true -> Lr = xa_air_l_lower_lambda(['__xa_fp_x'], [[al_sym(("__xa_b_" ++ Bnm)), '__xa_fp_x']], nil, St),
+                                            case al_truthy(xa_air_err_p(al_car(Lr))) of
+                                                true -> xa_air_l_cont([err, al_cdr(al_car(Lr))], Kstk, al_cdr(Lr));
+                                                false -> xa_air_l_return([ok, al_cdr(al_car(Lr))], InTail, WantMv, Kstk, al_cdr(Lr))
+                                            end;
                                             false -> case al_truthy(xa_air_l_builtin_sym_p(Bnm)) of
                                                 true -> Bi = xa_air_l_rt_builtin(Bnm),
                                                 Cap0 = case (Bi =:= nil orelse Bi =:= []) of
