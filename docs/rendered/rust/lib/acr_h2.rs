@@ -1,15 +1,16 @@
-// [Alien pure view (rust) | 205 fns, 40 structs | 80 effectful]
+// [Alien pure view (rust) | 225 fns, 41 structs | 95 effectful]
 // effects: spawn=12
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_h2 {
-    // export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-await, acr-h2-reset-stream, acr-h2-ping, acr-h2-close
+    // export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-max-conn-buffer, acr-h2-max-pending-ctl, acr-h2-max-ctl-frames, acr-h2-reader-window, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-await, acr-h2-reset-stream, acr-h2-ping, acr-h2-close
 
     use acr_net as net;
 
@@ -130,6 +131,7 @@ pub mod acr_h2 {
     #[derive(Debug, Clone, PartialEq)]
     pub enum H2WriterCmd {
         H2WSendRaw(String),
+        H2WSendCtl(String),
         H2WOpenStream(i64),
         H2WSendReq(i64, String, String, String, String, HashMap<String, String>, String),
         H2WSendResp(i64, i64, HashMap<String, String>, String),
@@ -138,6 +140,7 @@ pub mod acr_h2 {
         H2WCancelStream(i64),
         H2WCancelAndReset(i64, i64),
         H2WResetIfOpen(i64, i64),
+        H2WGoAway(i64, i64, String),
         H2WGoAwayAndClose(i64, i64, String, Option<Pid<H2WriterAck>>),
         H2WStop(Option<Pid<H2WriterAck>>),
     }
@@ -169,6 +172,7 @@ pub mod acr_h2 {
         H2CliCancel(i64),
         H2CliClose(Pid<H2ClientReply>),
         H2CliWriterEv(i64, i64),
+        H2CliCtlAck,
         H2CliInFrame(H2Frame),
         H2CliInErr(i64, String),
         H2CliInEof,
@@ -216,9 +220,12 @@ pub mod acr_h2 {
         H2PingWait { token, reply_to }
     }
 
-    /// Complete client coordinator state threaded through its actor loop.
+    /// Complete client coordinator state threaded through its actor loop; ctl-pending counts control
+    /// replies handed to the writer but not yet flushed, ctl-recv counts PING/SETTINGS frames received,
+    /// and rd-consumed counts frames awaiting a reader credit refill.
     pub struct H2CliState {
         pub writer: Pid<H2WriterCmd>,
+        pub reader: Pid<H2ReaderMsg>,
         pub authority: String,
         pub scheme: String,
         pub next_sid: i64,
@@ -240,10 +247,13 @@ pub mod acr_h2 {
         pub got_settings: bool,
         pub goaway_recvd: bool,
         pub max_body: i64,
+        pub ctl_pending: i64,
+        pub ctl_recv: i64,
+        pub rd_consumed: i64,
     }
 
-    pub fn make_h2clistate(writer: Pid<H2WriterCmd>, authority: String, scheme: String, next_sid: i64, last_sent: i64, hpack: HpackCtx, streams: HashMap<i64, H2CliStream>, queue: Vec<H2CliQueued>, pings: HashMap<String, H2PingWait>, ping_seq: i64, cont_sid: i64, cont_chunks: Vec<String>, cont_es: bool, conn_win: i64, conn_consumed: i64, peer_init_win: i64, peer_max_frame: i64, peer_hdr_tbl: i64, peer_max_streams: i64, got_settings: bool, goaway_recvd: bool, max_body: i64) -> H2CliState {
-        H2CliState { writer, authority, scheme, next_sid, last_sent, hpack, streams, queue, pings, ping_seq, cont_sid, cont_chunks, cont_es, conn_win, conn_consumed, peer_init_win, peer_max_frame, peer_hdr_tbl, peer_max_streams, got_settings, goaway_recvd, max_body }
+    pub fn make_h2clistate(writer: Pid<H2WriterCmd>, reader: Pid<H2ReaderMsg>, authority: String, scheme: String, next_sid: i64, last_sent: i64, hpack: HpackCtx, streams: HashMap<i64, H2CliStream>, queue: Vec<H2CliQueued>, pings: HashMap<String, H2PingWait>, ping_seq: i64, cont_sid: i64, cont_chunks: Vec<String>, cont_es: bool, conn_win: i64, conn_consumed: i64, peer_init_win: i64, peer_max_frame: i64, peer_hdr_tbl: i64, peer_max_streams: i64, got_settings: bool, goaway_recvd: bool, max_body: i64, ctl_pending: i64, ctl_recv: i64, rd_consumed: i64) -> H2CliState {
+        H2CliState { writer, reader, authority, scheme, next_sid, last_sent, hpack, streams, queue, pings, ping_seq, cont_sid, cont_chunks, cont_es, conn_win, conn_consumed, peer_init_win, peer_max_frame, peer_hdr_tbl, peer_max_streams, got_settings, goaway_recvd, max_body, ctl_pending, ctl_recv, rd_consumed }
     }
 
     /// Handle to a multiplexed HTTP/2 client connection.
@@ -292,14 +302,27 @@ pub mod acr_h2 {
         H2SrvInErr(i64, String),
         H2SrvInEof,
         H2SrvWriterEv(i64, i64),
+        H2SrvCtlAck,
         H2SrvHandlerDone(i64),
         H2SrvStopConn,
     }
 
+    /// Receive credit a coordinator grants its frame reader actor, bounding frames in flight between them
+    /// so a flood cannot grow the coordinator mailbox without limit.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum H2ReaderMsg {
+        H2RdCredit(i64),
+        H2RdStop,
+    }
+
     /// Complete server connection coordinator state; active maps a stream ID to a bit set
-    /// (1 = stream open until its response ends or it is reset, 2 = handler still running).
+    /// (1 = stream open until its response ends or it is reset, 2 = handler still running). buffered is
+    /// the total request-body bytes held across live streams (bounded by buf-max), ctl-pending counts
+    /// control replies handed to the writer but not yet flushed, ctl-recv counts PING/SETTINGS frames
+    /// received on this connection, and rd-consumed counts frames awaiting a reader credit refill.
     pub struct H2SrvState {
         pub writer: Pid<H2WriterCmd>,
+        pub reader: Pid<H2ReaderMsg>,
         pub hpack: HpackCtx,
         pub streams: HashMap<i64, H2SrvStream>,
         pub active: HashMap<i64, i64>,
@@ -315,10 +338,15 @@ pub mod acr_h2 {
         pub got_settings: bool,
         pub max_body: i64,
         pub max_streams: i64,
+        pub buffered: i64,
+        pub buf_max: i64,
+        pub ctl_pending: i64,
+        pub ctl_recv: i64,
+        pub rd_consumed: i64,
     }
 
-    pub fn make_h2srvstate(writer: Pid<H2WriterCmd>, hpack: HpackCtx, streams: HashMap<i64, H2SrvStream>, active: HashMap<i64, i64>, cont_sid: i64, cont_chunks: Vec<String>, cont_es: bool, conn_win: i64, conn_consumed: i64, last_sid: i64, peer_init_win: i64, peer_max_frame: i64, peer_hdr_tbl: i64, got_settings: bool, max_body: i64, max_streams: i64) -> H2SrvState {
-        H2SrvState { writer, hpack, streams, active, cont_sid, cont_chunks, cont_es, conn_win, conn_consumed, last_sid, peer_init_win, peer_max_frame, peer_hdr_tbl, got_settings, max_body, max_streams }
+    pub fn make_h2srvstate(writer: Pid<H2WriterCmd>, reader: Pid<H2ReaderMsg>, hpack: HpackCtx, streams: HashMap<i64, H2SrvStream>, active: HashMap<i64, i64>, cont_sid: i64, cont_chunks: Vec<String>, cont_es: bool, conn_win: i64, conn_consumed: i64, last_sid: i64, peer_init_win: i64, peer_max_frame: i64, peer_hdr_tbl: i64, got_settings: bool, max_body: i64, max_streams: i64, buffered: i64, buf_max: i64, ctl_pending: i64, ctl_recv: i64, rd_consumed: i64) -> H2SrvState {
+        H2SrvState { writer, reader, hpack, streams, active, cont_sid, cont_chunks, cont_es, conn_win, conn_consumed, last_sid, peer_init_win, peer_max_frame, peer_hdr_tbl, got_settings, max_body, max_streams, buffered, buf_max, ctl_pending, ctl_recv, rd_consumed }
     }
 
     /// Signal from a handler actor to its watcher that the response was handed to the writer.
@@ -1841,7 +1869,8 @@ pub mod acr_h2 {
         }
     }
 
-    /// Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules and size update placement.
+    /// Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, and
+    /// the acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
     // local
     fn hpack_decode_loop(ctx: HpackCtx, block: String, pos: i64, blen: i64, allow_size_upd: bool, acc: Vec<(String, String)>, used: i64) -> HpackDecodeRes {
         if (pos >= blen) {
@@ -2243,6 +2272,37 @@ pub mod acr_h2 {
         16777216
     }
 
+    /// Aggregate request-body bytes one connection may buffer across all of its streams before the server
+    /// withholds connection-level WINDOW_UPDATE credit (16 MiB), so unread uploads cannot grow unbounded.
+    pub fn acr_h2_max_conn_buffer() -> i64 {
+        16777216
+    }
+
+    /// Control replies (PING ACK / SETTINGS ACK) a coordinator may hand to its writer before the writer
+    /// has flushed them. Past this the peer is flooding faster than the socket drains: GOAWAY
+    /// ENHANCE_YOUR_CALM (0x0b) and close instead of queueing without bound.
+    pub fn acr_h2_max_pending_ctl() -> i64 {
+        128
+    }
+
+    /// PING and SETTINGS frames one connection may send in total; a keep-alive peer needs a handful, so a
+    /// flood past this earns GOAWAY ENHANCE_YOUR_CALM even when it drains every answer.
+    pub fn acr_h2_max_ctl_frames() -> i64 {
+        1024
+    }
+
+    /// Frames a reader actor may push to its coordinator before waiting for credit, and the batch size the
+    /// coordinator refills after consuming. The window bounds the coordinator's mailbox under any flood.
+    pub fn acr_h2_reader_window() -> i64 {
+        64
+    }
+
+    /// Frames a coordinator consumes before granting the reader another batch of credit.
+    // local
+    fn reader_refill() -> i64 {
+        32
+    }
+
     /// Check field-name bytes from i: no control/space/DEL/non-ASCII, uppercase, or colon.
     // local
     fn hdr_name_ok_loop(s: String, i: i64, n: i64) -> bool {
@@ -2455,7 +2515,8 @@ pub mod acr_h2 {
         }
     }
 
-    /// Apply the required pseudo-header rules once all fields of a block were validated.
+    /// Apply the required pseudo-header rules once all fields of a block were validated, joining any
+    /// repeated field exactly once.
     // local
     fn finish_parsed_headers(ph: H2ParsedHeaders, mode: i64, seen: HashMap<String, bool>) -> H2ParsedHeaders {
         let method = h2parsedheaders_method(ph);
@@ -2609,6 +2670,21 @@ pub mod acr_h2 {
         }
         if (!co.is_none()) {
             send(co, acr_h2::H2ClientCmd::H2CliWriterEv(sid, kind));
+        }
+        true
+    }
+
+    /// Tell the owning coordinator that one control reply left the writer, returning its credit.
+    // local
+    // !caps: !actors
+    fn writer_ctl_ack(ws: H2WState) -> bool {
+        let so = h2wstate_srv_owner(ws);
+        let co = h2wstate_cli_owner(ws);
+        if (!so.is_none()) {
+            send(so, acr_h2::H2SrvCoordMsg::H2SrvCtlAck);
+        }
+        if (!co.is_none()) {
+            send(co, acr_h2::H2ClientCmd::H2CliCtlAck);
         }
         true
     }
@@ -2832,6 +2908,11 @@ pub mod acr_h2 {
             acr_h2::H2WriterCmd::H2WSendRaw(wire) => {
                 h2_writer_loop(writer_write(ws, wire, 15000))
             }
+            acr_h2::H2WriterCmd::H2WSendCtl(wire) => {
+                let ws1 = writer_write(ws, wire, 15000);
+                writer_ctl_ack(ws1);
+                h2_writer_loop(ws1)
+            }
             acr_h2::H2WriterCmd::H2WOpenStream(sid) => {
                 if al_truthy(h2wstate_closed(ws)) {
                     h2_writer_loop(ws)
@@ -2882,6 +2963,9 @@ pub mod acr_h2 {
                     h2_writer_loop(ws)
                 }
             }
+            acr_h2::H2WriterCmd::H2WGoAway(last_sid, err_code, debug) => {
+                h2_writer_loop(writer_write(ws, acr_h2_frame_goaway(last_sid, err_code, debug), 3000))
+            }
             acr_h2::H2WriterCmd::H2WGoAwayAndClose(last_sid, err_code, debug, reply_to) => {
                 let ws1 = writer_write(ws, acr_h2_frame_goaway(last_sid, err_code, debug), 3000);
                 writer_fail(ws1);
@@ -2931,41 +3015,81 @@ pub mod acr_h2 {
         }
     }
 
-    /// Reader actor for a client connection: pushes decoded frames to the client coordinator.
+    /// Block until the coordinator grants more read credit, returning -1 once it tells this reader to
+    /// stop. Every coordinator exit path sends that stop, so a parked reader never outlives its
+    /// connection; the timeout is only a last resort for a coordinator that died without one.
     // local
-    // !caps: (!io !actors)
-    fn h2_cli_reader_loop(tr: H2Transport, buf: String, max_frame: i64, coord: Pid<H2ClientCmd>) -> Symbol {
-        let r = read_frame_from_transport(tr, buf, max_frame);
-        let tag = readframeres_tag(r);
-        let mframe = readframeres_frame(r);
-        if (al_eq(tag, sym("ok")) && (!mframe.is_none())) {
-            send(coord, acr_h2::H2ClientCmd::H2CliInFrame(mframe));
-            h2_cli_reader_loop(tr, readframeres_rest(r), max_frame, coord)
-        } else if al_eq(tag, sym("err")) {
-            send(coord, acr_h2::H2ClientCmd::H2CliInErr(readframeres_err_code(r), readframeres_err_detail(r)));
-            sym("err")
+    // !caps: !actors
+    fn reader_await_credit(credits: i64) -> i64 {
+        if (credits > 0) {
+            credits
         } else {
-            send(coord, acr_h2::H2ClientCmd::H2CliInEof);
-            sym("eof")
+            let __xar_msg = recv_timeout(30000); // recv-match
+            match __xar_msg {
+                None => {
+                    1
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_h2::H2ReaderMsg::H2RdCredit(n) => {
+                            al_wrap((credits + n))
+                        }
+                        acr_h2::H2ReaderMsg::H2RdStop => {
+                            -1
+                        }
+                    }
+                }
+            }
         }
     }
 
-    /// Reader actor for a server connection: pushes decoded frames to the server coordinator.
+    /// Reader actor for a client connection: pushes decoded frames to the client coordinator, never more
+    /// than acr-h2-reader-window ahead of it.
     // local
     // !caps: (!io !actors)
-    fn h2_srv_reader_loop(tr: H2Transport, buf: String, max_frame: i64, coord: Pid<H2SrvCoordMsg>) -> Symbol {
-        let r = read_frame_from_transport(tr, buf, max_frame);
-        let tag = readframeres_tag(r);
-        let mframe = readframeres_frame(r);
-        if (al_eq(tag, sym("ok")) && (!mframe.is_none())) {
-            send(coord, acr_h2::H2SrvCoordMsg::H2SrvInFrame(mframe));
-            h2_srv_reader_loop(tr, readframeres_rest(r), max_frame, coord)
-        } else if al_eq(tag, sym("err")) {
-            send(coord, acr_h2::H2SrvCoordMsg::H2SrvInErr(readframeres_err_code(r), readframeres_err_detail(r)));
-            sym("err")
+    fn h2_cli_reader_loop(tr: H2Transport, buf: String, max_frame: i64, coord: Pid<H2ClientCmd>, credits: i64) -> Symbol {
+        let cr = reader_await_credit(credits);
+        if (cr < 0) {
+            sym("stopped")
         } else {
-            send(coord, acr_h2::H2SrvCoordMsg::H2SrvInEof);
-            sym("eof")
+            let r = read_frame_from_transport(tr, buf, max_frame);
+            let tag = readframeres_tag(r);
+            let mframe = readframeres_frame(r);
+            if (al_eq(tag, sym("ok")) && (!mframe.is_none())) {
+                send(coord, acr_h2::H2ClientCmd::H2CliInFrame(mframe));
+                h2_cli_reader_loop(tr, readframeres_rest(r), max_frame, coord, al_wrap((cr - 1)))
+            } else if al_eq(tag, sym("err")) {
+                send(coord, acr_h2::H2ClientCmd::H2CliInErr(readframeres_err_code(r), readframeres_err_detail(r)));
+                sym("err")
+            } else {
+                send(coord, acr_h2::H2ClientCmd::H2CliInEof);
+                sym("eof")
+            }
+        }
+    }
+
+    /// Reader actor for a server connection: pushes decoded frames to the server coordinator, never more
+    /// than acr-h2-reader-window ahead of it.
+    // local
+    // !caps: (!io !actors)
+    fn h2_srv_reader_loop(tr: H2Transport, buf: String, max_frame: i64, coord: Pid<H2SrvCoordMsg>, credits: i64) -> Symbol {
+        let cr = reader_await_credit(credits);
+        if (cr < 0) {
+            sym("stopped")
+        } else {
+            let r = read_frame_from_transport(tr, buf, max_frame);
+            let tag = readframeres_tag(r);
+            let mframe = readframeres_frame(r);
+            if (al_eq(tag, sym("ok")) && (!mframe.is_none())) {
+                send(coord, acr_h2::H2SrvCoordMsg::H2SrvInFrame(mframe));
+                h2_srv_reader_loop(tr, readframeres_rest(r), max_frame, coord, al_wrap((cr - 1)))
+            } else if al_eq(tag, sym("err")) {
+                send(coord, acr_h2::H2SrvCoordMsg::H2SrvInErr(readframeres_err_code(r), readframeres_err_detail(r)));
+                sym("err")
+            } else {
+                send(coord, acr_h2::H2SrvCoordMsg::H2SrvInEof);
+                sym("eof")
+            }
         }
     }
 
@@ -3013,6 +3137,15 @@ pub mod acr_h2 {
         (((sid & 1) == 0) || (sid > h2srvstate_last_sid(ss)))
     }
 
+    /// Tell this connection's reader to exit, so a reader parked on credit never outlives its
+    /// coordinator. Harmless when the reader already exited: a send to a dead actor is dropped.
+    // local
+    // !caps: !actors
+    fn srv_wake_reader(ss: H2SrvState) -> bool {
+        send(h2srvstate_reader(ss), acr_h2::H2ReaderMsg::H2RdStop);
+        true
+    }
+
     /// Send a connection error GOAWAY and end the coordinator (nil result).
     // local
     // !caps: !actors
@@ -3021,7 +3154,122 @@ pub mod acr_h2 {
             h2srvstate_writer(ss),
             acr_h2::H2WriterCmd::H2WGoAwayAndClose(h2srvstate_last_sid(ss), code, detail, None)
         );
+        srv_wake_reader(ss);
         None
+    }
+
+    /// Drop stream sid's receive state, returning its buffered request-body bytes to the connection budget.
+    // local
+    fn srv_drop_stream(ss: H2SrvState, sid: i64) -> H2SrvState {
+        let streams = h2srvstate_streams(ss);
+        if (!streams.contains_key(sid)) {
+            ss
+        } else {
+            h2srvstate_with_streams(
+                h2srvstate_with_buffered(
+                    ss,
+                    fx_max(0, al_wrap((h2srvstate_buffered(ss) - h2srvstream_recv_bytes(streams.get(sid)))))
+                ),
+                map_del(streams, sid)
+            )
+        }
+    }
+
+    /// Discard incoming frames, keeping the reader credited, until deadline-ns. A socket closed while the
+    /// peer still has frames in flight is reset, which would discard the GOAWAY the peer must read, so a
+    /// flooding peer is drained briefly (and its frames thrown away) before the connection goes down.
+    // local
+    // !caps: (!io !actors)
+    fn srv_linger_drain(ss: H2SrvState, deadline_ns: i64) -> bool {
+        let rem = al_wrap(al_div(al_wrap((deadline_ns - sys_time_ns())), 1000000));
+        if (rem <= 0) {
+            true
+        } else {
+            let __xar_msg = recv_timeout(rem); // recv-match
+            match __xar_msg {
+                None => {
+                    true
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_h2::H2SrvCoordMsg::H2SrvInFrame(_f) => {
+                            send(h2srvstate_reader(ss), acr_h2::H2ReaderMsg::H2RdCredit(1));
+                            srv_linger_drain(ss, deadline_ns)
+                        }
+                        acr_h2::H2SrvCoordMsg::H2SrvInEof => {
+                            true
+                        }
+                        acr_h2::H2SrvCoordMsg::H2SrvInErr(_code, _detail) => {
+                            true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Answer an excessive-load peer with GOAWAY ENHANCE_YOUR_CALM, let it drain for a grace period so it
+    /// actually receives that frame, then close. Ends the coordinator (nil result).
+    // local
+    // !caps: (!io !actors)
+    fn srv_goaway_calm(ss: H2SrvState, detail: String) -> Option<H2SrvState> {
+        send(h2srvstate_writer(ss), acr_h2::H2WriterCmd::H2WGoAway(h2srvstate_last_sid(ss), 11, detail));
+        srv_linger_drain(ss, al_wrap((sys_time_ns() + 300000000)));
+        send(h2srvstate_writer(ss), acr_h2::H2WriterCmd::H2WStop(None));
+        srv_wake_reader(ss);
+        None
+    }
+
+    /// Reserve credit for one control reply (PING ACK / SETTINGS ACK): past acr-h2-max-pending-ctl
+    /// replies the writer has not flushed, or acr-h2-max-ctl-frames control frames on this connection,
+    /// the peer is generating excessive load, so answer GOAWAY ENHANCE_YOUR_CALM (0x0b) and end the
+    /// connection instead of queueing replies without bound.
+    // local
+    // !caps: (!io !actors)
+    fn srv_ctl_reserve(ss: H2SrvState) -> Option<H2SrvState> {
+        let nrecv = al_wrap((h2srvstate_ctl_recv(ss) + 1));
+        if ((h2srvstate_ctl_pending(ss) >= acr_h2_max_pending_ctl()) || (nrecv > acr_h2_max_ctl_frames())) {
+            srv_goaway_calm(ss, "control frame flood")
+        } else {
+            h2srvstate_with_ctl_recv(
+                h2srvstate_with_ctl_pending(ss, al_wrap((h2srvstate_ctl_pending(ss) + 1))),
+                nrecv
+            )
+        }
+    }
+
+    /// Queue one reserved control reply for the writer.
+    // local
+    // !caps: !actors
+    fn srv_ctl_emit(ss: H2SrvState, wire: String) -> H2SrvState {
+        send(h2srvstate_writer(ss), acr_h2::H2WriterCmd::H2WSendCtl(wire));
+        ss
+    }
+
+    /// Reserve credit for one control reply and queue it.
+    // local
+    // !caps: (!io !actors)
+    fn srv_send_ctl(ss: H2SrvState, wire: String) -> Option<H2SrvState> {
+        let res = srv_ctl_reserve(ss);
+        if res.is_none() {
+            None
+        } else {
+            srv_ctl_emit(res, wire)
+        }
+    }
+
+    /// Count one consumed frame and refill the reader's credit window in batches, bounding how far the
+    /// reader may run ahead of this coordinator.
+    // local
+    // !caps: !actors
+    fn srv_grant_credit(ss: H2SrvState) -> H2SrvState {
+        let n = al_wrap((h2srvstate_rd_consumed(ss) + 1));
+        if (n < reader_refill()) {
+            h2srvstate_with_rd_consumed(ss, n)
+        } else {
+            send(h2srvstate_reader(ss), acr_h2::H2ReaderMsg::H2RdCredit(n));
+            h2srvstate_with_rd_consumed(ss, 0)
+        }
     }
 
     /// Reset stream sid with err-code and drop its receive state and open bit.
@@ -3029,10 +3277,7 @@ pub mod acr_h2 {
     // !caps: !actors
     fn srv_reset_stream(ss: H2SrvState, sid: i64, err_code: i64) -> H2SrvState {
         send(h2srvstate_writer(ss), acr_h2::H2WriterCmd::H2WCancelAndReset(sid, err_code));
-        h2srvstate_with_active(
-            h2srvstate_with_streams(ss, map_del(h2srvstate_streams(ss), sid)),
-            active_clear(h2srvstate_active(ss), sid, 1)
-        )
+        h2srvstate_with_active(srv_drop_stream(ss, sid), active_clear(h2srvstate_active(ss), sid, 1))
     }
 
     /// Spawn a watched green actor running handler on req; the watcher resets the stream if the handler
@@ -3080,18 +3325,16 @@ pub mod acr_h2 {
     fn srv_dispatch(ss: H2SrvState, sid: i64, method: String, path: String, scheme: String, authority: String, headers: HashMap<String, String>, trailers: HashMap<String, String>, body: String, handler: impl Fn(H2ReqMap) -> H2RespMap) -> H2SrvState {
         let req = make_req_map(method, path, scheme, authority, headers, trailers, body);
         spawn_srv_handler(sid, req, handler, h2srvstate_writer(ss), self_());
-        h2srvstate_with_active(
-            h2srvstate_with_streams(ss, map_del(h2srvstate_streams(ss), sid)),
-            active_set(h2srvstate_active(ss), sid, 2)
-        )
+        h2srvstate_with_active(srv_drop_stream(ss, sid), active_set(h2srvstate_active(ss), sid, 2))
     }
 
     /// Apply a writer lifecycle event: the stream is no longer open (kind 1 also drops receive state).
     // local
+    // !caps: !actors
     fn srv_apply_writer_ev(ss: H2SrvState, sid: i64, kind: i64) -> H2SrvState {
         let ss1 = h2srvstate_with_active(ss, active_clear(h2srvstate_active(ss), sid, 1));
         if (kind == 1) {
-            h2srvstate_with_streams(ss1, map_del(h2srvstate_streams(ss1), sid))
+            srv_drop_stream(ss1, sid)
         } else {
             ss1
         }
@@ -3254,8 +3497,8 @@ pub mod acr_h2 {
         }
     }
 
-    /// Handle a DATA frame: connection flow control, idle/closed checks, stream window, max-body and
-    /// content-length enforcement, and dispatch on END_STREAM.
+    /// Handle a DATA frame: connection flow control, idle/closed checks, stream window, max-body,
+    /// content-length enforcement, the per-connection buffered-body budget, and dispatch on END_STREAM.
     // local
     // !caps: (!io !actors !e)
     fn srv_on_data(ss: H2SrvState, frame: H2Frame, handler: impl Fn(H2ReqMap) -> H2RespMap) -> Option<H2SrvState> {
@@ -3285,10 +3528,12 @@ pub mod acr_h2 {
             } else {
                 let st = h2srvstate_streams(ss1).get(sid);
                 let data = strip_data_padding(flags, payload);
-                let nbytes = al_wrap((h2srvstream_recv_bytes(st) + data.len()));
+                let dlen = data.len();
+                let nbytes = al_wrap((h2srvstream_recv_bytes(st) + dlen));
+                let nbuffered = al_wrap((h2srvstate_buffered(ss1) + dlen));
                 let clen = h2srvstream_clen(st);
                 let es = (!((flags & 1) == 0));
-                let chunks1 = if (data.len() == 0) {
+                let chunks1 = if (dlen == 0) {
                     h2srvstream_body_chunks(st)
                 } else {
                     cons(data, h2srvstream_body_chunks(st))
@@ -3303,6 +3548,8 @@ pub mod acr_h2 {
                     srv_reset_stream(ss1, sid, 1)
                 } else if al_truthy(es) {
                     srv_dispatch(ss1, sid, h2srvstream_method(st), h2srvstream_path(st), h2srvstream_scheme(st), h2srvstream_authority(st), h2srvstream_headers(st), HashMap::new(), bytes_concat(reverse(chunks1)), handler)
+                } else if (nbuffered > h2srvstate_buf_max(ss1)) {
+                    srv_reset_stream(ss1, sid, 11)
                 } else {
                     let swin1 = al_wrap((h2srvstream_recv_win(st) - flen));
                     let scons1 = al_wrap((h2srvstream_recv_consumed(st) + flen));
@@ -3322,7 +3569,10 @@ pub mod acr_h2 {
                     if al_truthy(upd_s) {
                         send(writer, acr_h2::H2WriterCmd::H2WSendRaw(acr_h2_frame_window_update(sid, scons1)));
                     }
-                    h2srvstate_with_streams(ss1, map_put(h2srvstate_streams(ss1), sid, st1))
+                    h2srvstate_with_buffered(
+                        h2srvstate_with_streams(ss1, map_put(h2srvstate_streams(ss1), sid, st1)),
+                        nbuffered
+                    )
                 }
             }
         }
@@ -3330,7 +3580,7 @@ pub mod acr_h2 {
 
     /// Handle a non-ACK SETTINGS frame from the client.
     // local
-    // !caps: !actors
+    // !caps: (!io !actors)
     fn srv_on_settings(ss: H2SrvState, payload: String) -> Option<H2SrvState> {
         let sv = parse_settings_loop(payload, 0, payload.len(), make_h2settingsvals(
             true,
@@ -3343,26 +3593,31 @@ pub mod acr_h2 {
         if (!al_truthy(h2settingsvals_ok(sv))) {
             srv_goaway(ss, h2settingsvals_err_code(sv), "invalid SETTINGS")
         } else {
-            let writer = h2srvstate_writer(ss);
-            send(
-                writer,
-                acr_h2::H2WriterCmd::H2WPeerSettings(
-                    h2settingsvals_max_frame(sv),
-                    h2settingsvals_init_win(sv),
-                    h2settingsvals_hdr_tbl(sv)
-                )
-            );
-            send(writer, acr_h2::H2WriterCmd::H2WSendRaw(acr_h2_frame_settings_ack()));
-            h2srvstate_with_got_settings(
-                h2srvstate_with_peer_hdr_tbl(
-                    h2srvstate_with_peer_init_win(
-                        h2srvstate_with_peer_max_frame(ss, h2settingsvals_max_frame(sv)),
-                        h2settingsvals_init_win(sv)
+            let acked = srv_ctl_reserve(ss);
+            if acked.is_none() {
+                None
+            } else {
+                let writer = h2srvstate_writer(acked);
+                send(
+                    writer,
+                    acr_h2::H2WriterCmd::H2WPeerSettings(
+                        h2settingsvals_max_frame(sv),
+                        h2settingsvals_init_win(sv),
+                        h2settingsvals_hdr_tbl(sv)
+                    )
+                );
+                srv_ctl_emit(acked, acr_h2_frame_settings_ack());
+                h2srvstate_with_got_settings(
+                    h2srvstate_with_peer_hdr_tbl(
+                        h2srvstate_with_peer_init_win(
+                            h2srvstate_with_peer_max_frame(acked, h2settingsvals_max_frame(sv)),
+                            h2settingsvals_init_win(sv)
+                        ),
+                        h2settingsvals_hdr_tbl(sv)
                     ),
-                    h2settingsvals_hdr_tbl(sv)
-                ),
-                true
-            )
+                    true
+                )
+            }
         }
     }
 
@@ -3389,9 +3644,10 @@ pub mod acr_h2 {
             }
         } else if (ftype == 6) {
             if ((flags & 1) == 0) {
-                send(writer, acr_h2::H2WriterCmd::H2WSendRaw(acr_h2_frame_ping(payload, true)));
+                srv_send_ctl(ss, acr_h2_frame_ping(payload, true))
+            } else {
+                ss
             }
-            ss
         } else if (ftype == 8) {
             if (sid == 0) {
                 send(writer, acr_h2::H2WriterCmd::H2WWindowUpdate(0, read_u31_be(payload, 0)));
@@ -3409,13 +3665,11 @@ pub mod acr_h2 {
                 srv_goaway(ss, 1, "RST_STREAM on idle stream")
             } else {
                 send(writer, acr_h2::H2WriterCmd::H2WCancelStream(sid));
-                h2srvstate_with_active(
-                    h2srvstate_with_streams(ss, map_del(h2srvstate_streams(ss), sid)),
-                    active_clear(h2srvstate_active(ss), sid, 1)
-                )
+                h2srvstate_with_active(srv_drop_stream(ss, sid), active_clear(h2srvstate_active(ss), sid, 1))
             }
         } else if (ftype == 7) {
             send(writer, acr_h2::H2WriterCmd::H2WStop(None));
+            srv_wake_reader(ss);
             None
         } else if (ftype == 5) {
             srv_goaway(ss, 1, "PUSH_PROMISE from client")
@@ -3439,10 +3693,12 @@ pub mod acr_h2 {
                     h2srvstate_writer(ss),
                     acr_h2::H2WriterCmd::H2WGoAwayAndClose(h2srvstate_last_sid(ss), 0, "server stopping", None)
                 );
+                srv_wake_reader(ss);
                 sym("stopped")
             }
             acr_h2::H2SrvCoordMsg::H2SrvInEof => {
                 send(h2srvstate_writer(ss), acr_h2::H2WriterCmd::H2WStop(None));
+                srv_wake_reader(ss);
                 sym("eof")
             }
             acr_h2::H2SrvCoordMsg::H2SrvInErr(code, detail) => {
@@ -3450,10 +3706,14 @@ pub mod acr_h2 {
                     h2srvstate_writer(ss),
                     acr_h2::H2WriterCmd::H2WGoAwayAndClose(h2srvstate_last_sid(ss), code, detail, None)
                 );
+                srv_wake_reader(ss);
                 sym("proto-err")
             }
             acr_h2::H2SrvCoordMsg::H2SrvWriterEv(sid, kind) => {
                 h2_srv_coord_loop(srv_apply_writer_ev(ss, sid, kind), handler)
+            }
+            acr_h2::H2SrvCoordMsg::H2SrvCtlAck => {
+                h2_srv_coord_loop(h2srvstate_with_ctl_pending(ss, fx_max(0, al_wrap((h2srvstate_ctl_pending(ss) - 1)))), handler)
             }
             acr_h2::H2SrvCoordMsg::H2SrvHandlerDone(sid) => {
                 h2_srv_coord_loop(h2srvstate_with_active(ss, active_clear(h2srvstate_active(ss), sid, 2)), handler)
@@ -3463,7 +3723,7 @@ pub mod acr_h2 {
                 if r.is_none() {
                     sym("closed")
                 } else {
-                    h2_srv_coord_loop(r, handler)
+                    h2_srv_coord_loop(srv_grant_credit(r), handler)
                 }
             }
         }
@@ -3483,7 +3743,7 @@ pub mod acr_h2 {
                     transport_close(tr);
                     sym("bad-preface")
                 } else {
-                    let init_settings = acr_h2_frame_settings(vec![cons(3, max_streams), cons(4, 65535), cons(5, 16384)]);
+                    let init_settings = acr_h2_frame_settings(vec![cons(3, max_streams), cons(4, 65535), cons(5, 16384), cons(6, acr_h2_max_header_list())]);
                     let ok_w = transport_write_all(tr, init_settings, 10000);
                     if (!al_truthy(ok_w)) {
                         transport_close(tr);
@@ -3507,15 +3767,16 @@ pub mod acr_h2 {
                             }),
                             None
                         );
-                        let _reader = spawn(
+                        let reader: Pid<H2ReaderMsg> = spawn(
                             (|| {
                                 transport_watch(tr);
-                                h2_srv_reader_loop(tr, rest, 16384, coord)
+                                h2_srv_reader_loop(tr, rest, 16384, coord, acr_h2_reader_window())
                             }),
                             None
                         );
                         h2_srv_coord_loop(make_h2srvstate(
                             writer,
+                            reader,
                             acr_h2_hpack_new(4096),
                             HashMap::new(),
                             HashMap::new(),
@@ -3530,7 +3791,12 @@ pub mod acr_h2 {
                             4096,
                             None,
                             max_body,
-                            max_streams
+                            max_streams,
+                            0,
+                            fx_max(acr_h2_max_conn_buffer(), max_body),
+                            0,
+                            0,
+                            0
                         ), handler)
                     }
                 }
@@ -3764,13 +4030,73 @@ pub mod acr_h2 {
         fail_all_ping_waiters(pings, map_keys(pings), cself)
     }
 
+    /// Tell this connection's reader to exit, so a reader parked on credit never outlives its
+    /// coordinator. Harmless when the reader already exited: a send to a dead actor is dropped.
+    // local
+    // !caps: !actors
+    fn cli_wake_reader(cs: H2CliState) -> bool {
+        send(h2clistate_reader(cs), acr_h2::H2ReaderMsg::H2RdStop);
+        true
+    }
+
     /// Send a connection error GOAWAY, fail everything, and end the coordinator (nil result).
     // local
     // !caps: !actors
     fn cli_fatal(cs: H2CliState, code: i64, detail: String) -> Option<H2CliState> {
         send(h2clistate_writer(cs), acr_h2::H2WriterCmd::H2WGoAwayAndClose(0, code, detail, None));
+        cli_wake_reader(cs);
         cli_fail_everything(cs, acr_h2::H2Result::H2Err(detail));
         None
+    }
+
+    /// Hand one control reply (PING ACK / SETTINGS ACK) to the writer under bounded credit; past
+    /// acr-h2-max-pending-ctl unflushed replies or acr-h2-max-ctl-frames control frames from this server,
+    /// answer GOAWAY ENHANCE_YOUR_CALM (0x0b) and end the connection rather than queueing without bound.
+    // local
+    // !caps: !actors
+    fn cli_ctl_reserve(cs: H2CliState) -> Option<H2CliState> {
+        let nrecv = al_wrap((h2clistate_ctl_recv(cs) + 1));
+        if ((h2clistate_ctl_pending(cs) >= acr_h2_max_pending_ctl()) || (nrecv > acr_h2_max_ctl_frames())) {
+            cli_fatal(cs, 11, "control frame flood")
+        } else {
+            h2clistate_with_ctl_recv(
+                h2clistate_with_ctl_pending(cs, al_wrap((h2clistate_ctl_pending(cs) + 1))),
+                nrecv
+            )
+        }
+    }
+
+    /// Queue one reserved control reply for the writer.
+    // local
+    // !caps: !actors
+    fn cli_ctl_emit(cs: H2CliState, wire: String) -> H2CliState {
+        send(h2clistate_writer(cs), acr_h2::H2WriterCmd::H2WSendCtl(wire));
+        cs
+    }
+
+    /// Reserve credit for one control reply and queue it.
+    // local
+    // !caps: !actors
+    fn cli_send_ctl(cs: H2CliState, wire: String) -> Option<H2CliState> {
+        let res = cli_ctl_reserve(cs);
+        if res.is_none() {
+            None
+        } else {
+            cli_ctl_emit(res, wire)
+        }
+    }
+
+    /// Count one consumed frame and refill the reader's credit window in batches.
+    // local
+    // !caps: !actors
+    fn cli_grant_credit(cs: H2CliState) -> H2CliState {
+        let n = al_wrap((h2clistate_rd_consumed(cs) + 1));
+        if (n < reader_refill()) {
+            h2clistate_with_rd_consumed(cs, n)
+        } else {
+            send(h2clistate_reader(cs), acr_h2::H2ReaderMsg::H2RdCredit(n));
+            h2clistate_with_rd_consumed(cs, 0)
+        }
     }
 
     /// Send queued requests while the peer's MAX_CONCURRENT_STREAMS allows more open streams.
@@ -4059,29 +4385,34 @@ pub mod acr_h2 {
         if (!al_truthy(h2settingsvals_ok(sv))) {
             cli_fatal(cs, h2settingsvals_err_code(sv), "invalid peer SETTINGS")
         } else {
-            let writer = h2clistate_writer(cs);
-            send(
-                writer,
-                acr_h2::H2WriterCmd::H2WPeerSettings(
-                    h2settingsvals_max_frame(sv),
-                    h2settingsvals_init_win(sv),
-                    h2settingsvals_hdr_tbl(sv)
-                )
-            );
-            send(writer, acr_h2::H2WriterCmd::H2WSendRaw(acr_h2_frame_settings_ack()));
-            cli_dispatch(h2clistate_with_got_settings(
-                h2clistate_with_peer_max_streams(
-                    h2clistate_with_peer_hdr_tbl(
-                        h2clistate_with_peer_init_win(
-                            h2clistate_with_peer_max_frame(cs, h2settingsvals_max_frame(sv)),
-                            h2settingsvals_init_win(sv)
-                        ),
+            let acked = cli_ctl_reserve(cs);
+            if acked.is_none() {
+                None
+            } else {
+                let writer = h2clistate_writer(acked);
+                send(
+                    writer,
+                    acr_h2::H2WriterCmd::H2WPeerSettings(
+                        h2settingsvals_max_frame(sv),
+                        h2settingsvals_init_win(sv),
                         h2settingsvals_hdr_tbl(sv)
+                    )
+                );
+                cli_ctl_emit(acked, acr_h2_frame_settings_ack());
+                cli_dispatch(h2clistate_with_got_settings(
+                    h2clistate_with_peer_max_streams(
+                        h2clistate_with_peer_hdr_tbl(
+                            h2clistate_with_peer_init_win(
+                                h2clistate_with_peer_max_frame(acked, h2settingsvals_max_frame(sv)),
+                                h2settingsvals_init_win(sv)
+                            ),
+                            h2settingsvals_hdr_tbl(sv)
+                        ),
+                        h2settingsvals_max_streams(sv)
                     ),
-                    h2settingsvals_max_streams(sv)
-                ),
-                true
-            ))
+                    true
+                ))
+            }
         }
     }
 
@@ -4121,14 +4452,14 @@ pub mod acr_h2 {
         h2clistate_with_goaway_recvd(h2clistate_with_queue(cs1, None), true)
     }
 
-    /// Handle a PING frame: answer pings and resolve the matching waiter of a PING ACK.
+    /// Handle a PING frame: answer pings under bounded control credit and resolve the matching waiter of
+    /// a PING ACK.
     // local
     // !caps: !actors
-    fn cli_on_ping(cs: H2CliState, flags: i64, payload: String) -> H2CliState {
+    fn cli_on_ping(cs: H2CliState, flags: i64, payload: String) -> Option<H2CliState> {
         let pings = h2clistate_pings(cs);
         if ((flags & 1) == 0) {
-            send(h2clistate_writer(cs), acr_h2::H2WriterCmd::H2WSendRaw(acr_h2_frame_ping(payload, true)));
-            cs
+            cli_send_ctl(cs, acr_h2_frame_ping(payload, true))
         } else if (!pings.contains_key(payload)) {
             cs
         } else {
@@ -4339,6 +4670,9 @@ pub mod acr_h2 {
                     h2_cli_coord_loop(cs)
                 }
             }
+            acr_h2::H2ClientCmd::H2CliCtlAck => {
+                h2_cli_coord_loop(h2clistate_with_ctl_pending(cs, fx_max(0, al_wrap((h2clistate_ctl_pending(cs) - 1)))))
+            }
             acr_h2::H2ClientCmd::H2CliClose(reply_to) => {
                 monitor(writer);
                 send(writer, acr_h2::H2WriterCmd::H2WGoAwayAndClose(0, 0, "client close", None));
@@ -4357,17 +4691,20 @@ pub mod acr_h2 {
                         }
                     }
                 }
+                cli_wake_reader(cs);
                 cli_fail_everything(cs, acr_h2::H2Result::H2Err("client closed"));
                 send(reply_to, acr_h2::H2ClientReply::H2CloseAns(cself, true));
                 sym("closed")
             }
             acr_h2::H2ClientCmd::H2CliInEof => {
                 send(writer, acr_h2::H2WriterCmd::H2WStop(None));
+                cli_wake_reader(cs);
                 cli_fail_everything(cs, acr_h2::H2Result::H2Err("connection closed"));
                 sym("eof")
             }
             acr_h2::H2ClientCmd::H2CliInErr(code, detail) => {
                 send(writer, acr_h2::H2WriterCmd::H2WGoAwayAndClose(0, code, detail, None));
+                cli_wake_reader(cs);
                 cli_fail_everything(cs, acr_h2::H2Result::H2Err(detail));
                 sym("proto-err")
             }
@@ -4376,7 +4713,7 @@ pub mod acr_h2 {
                 if r.is_none() {
                     sym("closed")
                 } else {
-                    h2_cli_coord_loop(r)
+                    h2_cli_coord_loop(cli_grant_credit(r))
                 }
             }
         }
@@ -4386,7 +4723,7 @@ pub mod acr_h2 {
     /// the coordinator owns its writer (to receive stream lifecycle events) and reader.
     // !caps: (!io !actors)
     pub fn acr_h2_connect_transport_opts(tr: H2Transport, authority: String, scheme: String, max_body: i64) -> Option<H2Client> {
-        let init_wire = concat(acr_h2_preface(), acr_h2_frame_settings(vec![cons(2, 0), cons(4, 65535), cons(5, 16384)]));
+        let init_wire = concat(acr_h2_preface(), acr_h2_frame_settings(vec![cons(2, 0), cons(4, 65535), cons(5, 16384), cons(6, acr_h2_max_header_list())]));
         let ok = transport_write_all(tr, init_wire, 10000);
         if (!al_truthy(ok)) {
             transport_close(tr);
@@ -4412,15 +4749,16 @@ pub mod acr_h2 {
                         }),
                         None
                     );
-                    let _reader = spawn(
+                    let reader: Pid<H2ReaderMsg> = spawn(
                         (|| {
                             transport_watch(tr);
-                            h2_cli_reader_loop(tr, "", 16384, cself)
+                            h2_cli_reader_loop(tr, "", 16384, cself, acr_h2_reader_window())
                         }),
                         None
                     );
                     h2_cli_coord_loop(make_h2clistate(
                         writer,
+                        reader,
                         authority,
                         scheme,
                         1,
@@ -4441,7 +4779,10 @@ pub mod acr_h2 {
                         2147483647,
                         None,
                         None,
-                        max_body
+                        max_body,
+                        0,
+                        0,
+                        0
                     ))
                 }),
                 None
