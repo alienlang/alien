@@ -1,5 +1,5 @@
-% [Alien pure view (erlang) | 190 fns, 9 structs | 105 effectful]
-% effects: spawn=7
+% [Alien pure view (erlang) | 189 fns, 9 structs | 105 effectful]
+% effects: spawn=10
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_send_file/4, acr_http_route/3, acr_http_route_prefix/3, acr_http_router_typed/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
 -export_type([rdres/0, reqline/0, statusline/0, hdrstate/0, httpresponsevalue/0, exactroutes/0, tcpreq/1, wirecache/0, httppoolidle/0, httppoolpending/0]).
@@ -30,26 +30,31 @@
 %% Result of reading a body/chunked body/line over TLS 1.3 (threading latest TLSConnection).
 %% -type tlsbufres() :: {tlsbufok, acr_tls:tlsconnection(), string(), string()} | {tlsbuftoolarge, acr_tls:tlsconnection(), string()} | {tlsbuferr, acr_tls:tlsconnection(), string()}.
 
-%% Commands to a connection's TLS stream gate, the only encrypter of streamed HTTPS records: Claim hands over the
-%% request's TLSConnection and head for one epoch, Write sends a chunk (or the terminator) of stream sid, Close
-%% ends the epoch. Claim and Close come only from the connection actor; each command gets one keyed reply.
-%% -type tlsgatecmd() :: {tlsgateclaim, pid(), integer(), integer(), acr_tls:tlsconnection(), string(), boolean()} | {tlsgatewrite, pid(), integer(), integer(), string(), boolean()} | {tlsgateclose, pid(), integer(), integer()}.
+%% Messages sent to the per-stream TLS writer actor backing chunked/SSE responses over HTTPS.
+%% -type tlsstreamcmd() :: {tlsstreamwrite, pid(), string()} | {tlsstreamfinish, pid(), string()} | {tlsstreamfinishack} | {tlsstreamcancel}.
 
-%% Gate replies: 'ok or 'fail for Claim and Write; for Close 'free (no stream, the connection's own state is
-%% current), 'done (finished: continue with conn) or 'abort (close without another record).
-%% -type tlsgateans() :: {tlsgatereply, pid(), integer(), integer(), atom(), acr_tls:tlsconnection() | nil, boolean()}.
+%% Replies from the per-stream TLS writer actor, plus the marker acr-http-stream-start leaves in its
+%% caller's mailbox the moment it hands that connection's TLSConnection to a stream writer actor.
+%% From then on the caller's own copy of the TLS state is stale: encrypting with it would reuse an
+%% AEAD sequence number, so https-conn-serve-loop checks for this marker before writing a response.
+%% TlsStreamGone is the self-addressed stand-in for the stream writer's one down notice (the writer is monitored
+%% once, at stream start), left by whichever stream wait consumed that notice. TlsStreamProxyWrite and
+%% TlsStreamProxyFinish carry replies from the one-shot linked proxy used by non-starter callers.
+%% -type tlsstreamans() :: {tlsstreamwriteres, pid(), boolean()} | {tlsstreamfinishres, pid(), boolean(), acr_tls:tlsconnection() | nil} | {tlsstreamtaken, pid()} | {tlsstreamgone, pid()} | {tlsstreamproxywrite, pid(), boolean()} | {tlsstreamproxyfinish, pid(), boolean(), acr_tls:tlsconnection() | nil}.
 
-%% A waited gate reply #(outcome conn ka); outcome is also 'gone (the gate is dead) or 'timeout.
-%% -type gateres() :: {atom(), acr_tls:tlsconnection() | nil, boolean()}.
-
-%% Mailbox protocol of a per-connection HTTP/HTTPS actor as the reaper sees it: the reaper only monitors and
-%% kills it, so it never sends a module message through this handle. The marker names that empty protocol and
-%% closes the reaper alias chain; no value of it is built or sent.
+%% Mailbox protocol of a per-connection HTTP/HTTPS actor: the reaper only monitors and kills it, so no
+%% module message is ever sent to the handle. The marker names that empty protocol and closes the reaper
+%% alias chain; no value of it is built or sent.
 %% -type httpconnmsg() :: {httpconnunmodelled}.
 
-%% Messages accepted by the HTTPS reaper: (list 'accept-fd client-fd), (list 'closed conn-pid), (list 'drained
-%% acceptor), (list 'drain n reply-to) and (list 'stop reply-to). The accept loop hands over a raw accepted
-%% socket; its TLS handshake runs inside the per-connection actor the reaper spawns.
+%% Handles the HTTPS reaper tracks in its active map: per-connection actors and the per-stream TLS
+%% writers registered by 'track-writer, which it likewise only monitors and kills.
+%% -type httpstracked() :: httpconnmsg() | tlsstreamcmd().
+
+%% Messages accepted by the HTTPS reaper: (list 'accept-fd client-fd), (list 'track-writer wpid),
+%% (list 'closed conn-pid), (list 'drained acceptor), (list 'drain n reply-to) and (list 'stop reply-to).
+%% The accept loop hands over a raw accepted socket; its TLS handshake runs inside the per-connection actor
+%% the reaper spawns.
 %% -type httpsreapermsg() :: list(atom() | integer() | pid() | acr_supervisor:suppid()).
 
 %% Messages accepted by the plain-HTTP connection reaper: a bare accepted client fd, or one of the
@@ -59,13 +64,13 @@
 %% -type httpreapermsg() :: integer() | list(atom() | integer() | pid() | acr_supervisor:suppid()).
 
 %% The manager transfers idle sockets; callers perform all connect/write/read operations.
-%% -type httppoolcmd() :: {httppoolcheckout, pid(), integer(), string(), integer()} | {httppoolclaim, pid()} | {httppoolcheckin, pid(), integer(), string(), integer() | nil, boolean(), boolean()} | {httppoolstats, pid(), integer()} | {httppoolstop, pid(), integer()}.
+%% -type httppoolcmd() :: {httppoolcheckout, pid(), integer(), string(), integer()} | {httppoolclaim, pid(), integer()} | {httppoolrelease, pid(), integer()} | {httppoolcheckin, pid(), integer(), string(), integer() | nil, boolean(), boolean()} | {httppoolstats, pid(), integer()} | {httppoolstop, pid(), integer()}.
 
 %% A client response has textual fields, a numeric status, and normalized response headers.
 -type httpresponsevalue() :: string() | integer() | #{string() => string() | list(string())}.
 
 %% Replies are correlated with the pool PID so independent pools can share a caller mailbox.
-%% -type httppoolreply() :: {httppoolsocket, pid(), integer(), integer() | nil} | {httppoolreturned, pid(), integer()} | {httppoolcounts, pid(), integer(), #{atom() => integer()}} | {httppoolstopped, pid(), integer()}.
+%% -type httppoolreply() :: {httppoolsocket, pid(), integer(), integer(), integer() | nil} | {httppoolreturned, pid(), integer()} | {httppoolcounts, pid(), integer(), #{atom() => integer()}} | {httppoolstopped, pid(), integer()}.
 
 %% The rank lets earlier prefix and wildcard routes retain precedence over an exact hit.
 -type exactroutes() :: #{string() => #{string() => integer()}}.
@@ -84,8 +89,9 @@
 %% Each origin has a bounded list of truly idle sockets with monotonic expiries.
 -type httppoolidle() :: #{string() => list({integer(), integer()})}.
 
-%% Unclaimed checkouts expire so a timed-out or dead caller cannot strand an idle socket.
--type httppoolpending() :: #{pid() => {integer(), integer()}}.
+%% Unclaimed checkouts are retained until reconciliation, release, or sweep expiry.
+%% Each pending entry stores #(fd deadline claim-nonce) keyed by caller PID.
+-type httppoolpending() :: #{pid() => {integer(), integer(), integer()}}.
 
 % module acr_http
 
@@ -2130,253 +2136,182 @@ tls_write_http_response(Conn, Resp0, KeepAlive, HeadP) ->
     Wire = format_http_response_wire(Resp0, KeepAlive, HeadP),
     acr_tls:acr_tls_write(Conn, Wire).
 
-%% Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p): whether a
-%% local pid names a live actor, with no monitor, spawn or allocation. Calls (self) so stock -O2 leaf inlining
-%% never eliminates the direct call site.
+%% Close a TLSConnection's underlying TCP fd directly without emitting a TLS record.
+% local
+% !caps: !io
+% -spec tls_close_raw_fd(acr_tls:tlsconnection() | nil) -> boolean().
+tls_close_raw_fd(Conn) ->
+    case (not (Conn =:= nil orelse Conn =:= [])) of
+        true -> acr_net:acr_tcp_close(tls_conn_fd(Conn));
+        false -> true
+    end.
+
+%% Per-stream TLS writer actor advancing TLSConnection sequence numbers across chunked/SSE writes.
+%% Monitors owner and honors TlsStreamCancel so timeouts or orphaned streams never leak an open TLS socket.
+%% When reaper-owned is nil, closes the raw fd on any owner exit (normal or crash); when reaper-owned is t,
+%% closes on normal exit while the HTTPS reaper owns crash cleanup so the fd is closed exactly once.
+% local
+% !caps: (!io !actors)
+% -spec tls_stream_writer_loop(acr_tls:tlsconnection() | nil, pid(), boolean()) -> atom().
+tls_stream_writer_loop(Conn, Owner, ReaperOwned) ->
+    Wself = self(),
+    receive
+        [down, P, Reason] when (P =:= Owner) -> case ((not al_truthy(ReaperOwned)) orelse (Reason =:= normal)) of
+            true -> tls_close_raw_fd(Conn);
+            false -> nil
+        end,
+        'owner-down';
+        {tlsstreamcancel} -> tls_close_raw_fd(Conn),
+        cancelled;
+        {tlsstreamwrite, ReplyTo, Wire} -> case (Conn =:= nil orelse Conn =:= []) of
+            true ->
+                (ReplyTo ! {tlsstreamwriteres, Wself, nil}),
+                tls_stream_writer_loop(nil, Owner, ReaperOwned);
+            false ->
+                C2 = acr_tls:acr_tls_write(Conn, Wire),
+                (ReplyTo ! {tlsstreamwriteres, Wself, (not (C2 =:= nil orelse C2 =:= []))}),
+                tls_stream_writer_loop(C2, Owner, ReaperOwned)
+        end;
+        {tlsstreamfinish, ReplyTo_1, Wire_1} -> C2_1 = case (Conn =:= nil orelse Conn =:= []) of
+            true -> nil;
+            false -> case (al_len(Wire_1) =:= 0) of
+                true -> Conn;
+                false -> acr_tls:acr_tls_write(Conn, Wire_1)
+            end
+        end,
+        case (C2_1 =:= nil orelse C2_1 =:= []) of
+            true ->
+                (ReplyTo_1 ! {tlsstreamfinishres, Wself, nil, nil}),
+                done;
+            false ->
+                (ReplyTo_1 ! {tlsstreamfinishres, Wself, true, C2_1}),
+                receive
+                    {tlsstreamfinishack} -> done;
+                    {tlsstreamcancel} -> tls_close_raw_fd(C2_1),
+                    cancelled;
+                    [down, P_1, Reason_1] when (P_1 =:= Owner) -> case ((not al_truthy(ReaperOwned)) orelse (Reason_1 =:= normal)) of
+                        true -> tls_close_raw_fd(C2_1);
+                        false -> nil
+                    end,
+                    'owner-down'
+                end
+        end;
+        _ -> tls_stream_writer_loop(Conn, Owner, ReaperOwned)
+    end.
+
+%% A stream wait consumed writer wpid's one down notice: leave a TlsStreamGone marker in its place so every later
+%% wait on this stream fails at once instead of timing out, and fail this one (nil).
 % local
 % !caps: !actors
-% -spec a___acr_rt_pid_alive(pid()) -> boolean().
-a___acr_rt_pid_alive(P) ->
-    _S = self(),
-    case (P =:= _S) of
-        true -> true;
-        false -> is_pid(P)
+% -spec tls_writer_gone(pid(), pid()) -> boolean().
+tls_writer_gone(Me, Wpid) ->
+    (Me ! {tlsstreamgone, Wpid}),
+    nil.
+
+%% Consume writer wpid's down notice (or the TlsStreamGone marker standing in for it) once the writer is exiting,
+%% so a finished or cancelled stream leaves nothing behind in the connection actor's mailbox.
+% local
+% !caps: !actors
+% -spec tls_writer_reap(pid()) -> boolean().
+tls_writer_reap(Wpid) ->
+    receive
+        [down, P, _] when (P =:= Wpid) -> true;
+        {tlsstreamgone, W} when (W =:= Wpid) -> true
+    after 2000 ->
+        nil
     end.
 
-%% Connection-scoped TLS stream gate. Holding the stream's TLSConnection here, not as a marker in the handler's
-%% mailbox, means no drain (recv, recv-timeout, wildcard recv-match) or ALIEN_ACR_MAX_MBOX can hide a hand-off:
-%% one Claim per epoch, and Close tells the connection actor whether its own state is still current.
-%% st: 'idle, 'open (streaming), 'done (conn kept for Close) or 'dead; used: some stream was ever granted.
+%% Consume a one-shot non-starter stream proxy's single down notice once it has replied.
 % local
-% !caps: (!io !actors)
-% -spec tls_gate_loop(pid(), integer(), atom(), acr_tls:tlsconnection() | nil, boolean(), boolean()) -> atom().
-tls_gate_loop(Owner, Epoch, St, Conn, Ka, Used) ->
-    Me = self(),
-    case (not al_truthy(a___acr_rt_pid_alive(Owner))) of
-        true -> tls_gate_owner_down(Me, Used);
-        false ->
-            receive
-                {tlsgateclaim, R, E, N, C, Wire, K} -> case ((St =:= idle) andalso (E =:= Epoch) andalso (R =:= Owner)) of
-                    true ->
-                        C2 = acr_tls:acr_tls_write(C, Wire),
-                        (R ! {tlsgatereply, Me, E, N, case (C2 =:= nil orelse C2 =:= []) of
-    true -> fail;
-    false -> ok
-end, nil, nil}),
-                        tls_gate_loop(
-                            Owner,
-                            Epoch,
-                            case (C2 =:= nil orelse C2 =:= []) of
-                                true -> dead;
-                                false -> open
-                            end,
-                            C2,
-                            K,
-                            true
-                        );
-                    false ->
-                        (R ! {tlsgatereply, Me, E, N, fail, nil, nil}),
-                        tls_gate_loop(Owner, Epoch, St, Conn, Ka, Used)
-                end;
-                {tlsgatewrite, R_1, Sid, N_1, Wire_1, Fin} -> case ((St =:= open) andalso (Sid =:= Epoch) andalso (not (Conn =:= nil orelse Conn =:= []))) of
-                    true ->
-                        C2_1 = case (al_len(Wire_1) =:= 0) of
-                            true -> Conn;
-                            false -> acr_tls:acr_tls_write(Conn, Wire_1)
-                        end,
-                        (R_1 ! {tlsgatereply, Me, Sid, N_1, case (C2_1 =:= nil orelse C2_1 =:= []) of
-    true -> fail;
-    false -> ok
-end, nil, nil}),
-                        tls_gate_loop(
-                            Owner,
-                            Epoch,
-                            case (C2_1 =:= nil orelse C2_1 =:= []) of
-                                true -> dead;
-                                false -> case al_truthy(Fin) of
-                                    true -> done;
-                                    false -> open
-                                end
-                            end,
-                            C2_1,
-                            Ka,
-                            Used
-                        );
-                    false ->
-                        (R_1 ! {tlsgatereply, Me, Sid, N_1, fail, nil, nil}),
-                        tls_gate_loop(Owner, Epoch, St, Conn, Ka, Used)
-                end;
-                {tlsgateclose, R_2, E_1, N_2} -> case (not ((R_2 =:= Owner) andalso (E_1 =:= Epoch))) of
-                    true -> (R_2 ! {tlsgatereply, Me, E_1, N_2, abort, nil, nil}),
-                    tls_gate_loop(Owner, Epoch, St, Conn, Ka, Used);
-                    false -> case (St =:= idle) of
-                        true -> (R_2 ! {tlsgatereply, Me, E_1, N_2, free, nil, nil}),
-                        tls_gate_loop(Owner, al_wrap((Epoch + 1)), idle, nil, nil, Used);
-                        false -> case (St =:= done) of
-                            true -> (R_2 ! {tlsgatereply, Me, E_1, N_2, done, Conn, Ka}),
-                            tls_gate_loop(Owner, al_wrap((Epoch + 1)), idle, nil, nil, Used);
-                            false -> (R_2 ! {tlsgatereply, Me, E_1, N_2, abort, nil, nil}),
-                            tls_gate_loop(Owner, Epoch, dead, nil, nil, Used)
-                        end
-                    end
-                end;
-                [down, P, _] when (P =:= Owner) -> tls_gate_owner_down(Me, Used);
-                _ -> tls_gate_loop(Owner, Epoch, St, Conn, Ka, Used)
-            end
+% !caps: !actors
+% -spec tls_proxy_reap(pid()) -> boolean().
+tls_proxy_reap(Proxy) ->
+    receive
+        [down, P, _] when (P =:= Proxy) -> true
+    after 2000 ->
+        nil
     end.
 
-%% The gate's connection actor exited: a gate that never streamed exits at once (no producer can hold one of
-%% its handles); one that streamed lingers 500 ms first.
+%% Wait for a linked stream writer's exit signal once it has been finished or cancelled.
 % local
-% !caps: (!io !actors)
-% -spec tls_gate_owner_down(pid(), boolean()) -> atom().
-tls_gate_owner_down(Me, Used) ->
-    case al_truthy(Used) of
-        true -> tls_gate_linger(Me, al_wrap((sys_time_ns() + 500000000)));
-        false -> 'owner-down'
+% !caps: !actors
+% -spec tls_proxy_await_exit(pid()) -> boolean().
+tls_proxy_await_exit(Wpid) ->
+    receive
+        [exit, P, _] when (P =:= Wpid) -> true
+    after 2000 ->
+        nil
     end.
 
-%% Linger until deadline-ns, failing every command (queued ones first) so a late producer returns at once; the
-%% deadline is checked before each receive, so continuous producer traffic cannot extend it. Later callers find
-%% the gate dead through the runtime's liveness check.
+%% One-shot proxy for a non-starter actor's HTTPS stream chunk write: links wpid while trapping exits
+%% so writer death wakes immediately, then unlinks before exiting so neither wpid's link/monitor list
+%% nor the caller's mailbox accumulates state across chunks.
 % local
-% !caps: (!io !actors)
-% -spec tls_gate_linger(pid(), integer()) -> atom().
-tls_gate_linger(Me, DeadlineNs) ->
-    LeftMs = al_wrap(al_div(al_wrap((DeadlineNs - sys_time_ns())), 1000000)),
-    case (LeftMs =< 0) of
-        true -> 'owner-down';
-        false ->
-            receive
-                {tlsgatewrite, R, Sid, N, _W, _F} -> (R ! {tlsgatereply, Me, Sid, N, fail, nil, nil}),
-                tls_gate_linger(Me, DeadlineNs);
-                {tlsgateclaim, R_1, E, N_1, _C, _W_1, _K} -> (R_1 ! {tlsgatereply, Me, E, N_1, fail, nil, nil}),
-                tls_gate_linger(Me, DeadlineNs);
-                {tlsgateclose, R_2, E_1, N_2} -> (R_2 ! {tlsgatereply, Me, E_1, N_2, abort, nil, nil}),
-                tls_gate_linger(Me, DeadlineNs);
-                _ -> tls_gate_linger(Me, DeadlineNs)
-            after LeftMs ->
-                'owner-down'
-            end
-    end.
-
-%% Spawn the gate for connection actor owner; it exits with owner (after the grace period if it streamed).
-% local
-% !caps: (!io !actors)
-% -spec tls_gate_spawn(pid()) -> pid().
-tls_gate_spawn(Owner) ->
-    spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Owner),
-    tls_gate_loop(Owner, 1, idle, nil, nil, nil) end, nil) end).
-
-%% Build a GateRes; the typed signature carries the tuple type out of recv-match clauses.
-% local
-% -spec gate_res(atom(), acr_tls:tlsconnection() | nil, boolean()) -> gateres().
-gate_res(Outcome, Conn, Ka) ->
-    al_vec([Outcome, Conn, Ka]).
-
-%% Wait for the gate's reply to (key, nonce) without monitoring it: after each silent slice (doubling to 1 s) ask
-%% the runtime whether the gate still lives. Returns the reply, 'gone (gate dead) or 'timeout at deadline-ns.
-% local
-% !caps: (!io !actors)
-% -spec tls_gate_await(pid(), integer(), integer(), integer(), integer()) -> gateres().
-tls_gate_await(Gate, Key, Nonce, SliceMs, DeadlineNs) ->
-    LeftMs = al_wrap(al_div(al_wrap((DeadlineNs - sys_time_ns())), 1000000)),
-    Last = (LeftMs =< SliceMs),
-    WaitMs = case (not al_truthy(Last)) of
-        true -> SliceMs;
-        false -> case (LeftMs > 0) of
-            true -> LeftMs;
-            false -> 0
-        end
-    end,
-    Res = receive
-        {tlsgatereply, From, K, N, Outcome, Conn, Ka} when ((From =:= Gate) andalso (K =:= Key) andalso (N =:= Nonce)) -> gate_res(Outcome, Conn, Ka)
+% !caps: !actors
+% -spec tls_stream_proxy_write(pid(), pid(), integer()) -> atom().
+tls_stream_proxy_write(Wpid, Caller, WaitMs) ->
+    acr_supervisor:trap_exit(true),
+    acr_supervisor:link(Wpid),
+    Pself = self(),
+    Ok = receive
+        {tlsstreamwriteres, From, Wok} when (From =:= Wpid) -> case al_truthy(Wok) of
+            true -> true;
+            false ->
+                (Wpid ! {tlsstreamcancel}),
+                nil
+        end;
+        [exit, P, _] when (P =:= Wpid) -> nil
     after WaitMs ->
-        gate_res(
-            case al_truthy(Last) of
-                true -> timeout;
-                false -> slow
-            end,
-            nil,
-            nil
-        )
+        (Wpid ! {tlsstreamcancel}),
+        nil
     end,
-    case (not (al_at(Res, 0) =:= slow)) of
-        true -> Res;
-        false -> case al_truthy(a___acr_rt_pid_alive(Gate)) of
-            true -> tls_gate_await(
-                Gate,
-                Key,
-                Nonce,
-                case (SliceMs < 500) of
-                    true -> al_wrap((SliceMs * 2));
-                    false -> 1000
-                end,
-                DeadlineNs
-            );
-            false -> receive
-                {tlsgatereply, From_1, K_1, N_1, Outcome_1, Conn_1, Ka_1} when ((From_1 =:= Gate) andalso (K_1 =:= Key) andalso (N_1 =:= Nonce)) -> gate_res(Outcome_1, Conn_1, Ka_1)
-            after 0 ->
-                gate_res(gone, nil, nil)
-            end
-        end
-    end.
+    acr_supervisor:unlink(Wpid),
+    (Caller ! {tlsstreamproxywrite, Pself, Ok}),
+    done.
 
-%% Send cmd, keyed by key and nonce, to gate and wait up to wait-ms (1 ms to one day) for its reply; a gate that
-%% already exited answers 'gone at once. A timeout aborts the connection by closing raw-fd, which fails any
-%% blocked gate write at once, then collects that late reply.
+%% One-shot proxy for a non-starter actor's HTTPS stream finish (or cancel when cancel-only is set),
+%% waiting for wpid to exit before unlinking and replying so FD cleanup and keep-alive handoff stay prompt.
 % local
-% !caps: (!io !actors)
-% -spec tls_gate_request(pid(), tlsgatecmd(), integer(), integer(), integer(), integer()) -> gateres().
-tls_gate_request(Gate, Cmd, Key, Nonce, WaitMs, RawFd) ->
-    case (not al_truthy(a___acr_rt_pid_alive(Gate))) of
-        true -> gate_res(gone, nil, nil);
+% !caps: !actors
+% -spec tls_stream_proxy_finish(pid(), pid(), integer(), boolean()) -> atom().
+tls_stream_proxy_finish(Wpid, Caller, WaitMs, CancelOnly) ->
+    acr_supervisor:trap_exit(true),
+    acr_supervisor:link(Wpid),
+    Pself = self(),
+    case al_truthy(CancelOnly) of
+        true ->
+            (Wpid ! {tlsstreamcancel}),
+            tls_proxy_await_exit(Wpid),
+            acr_supervisor:unlink(Wpid),
+            (Caller ! {tlsstreamproxyfinish, Pself, nil, nil}),
+            done;
         false ->
-            Ms = case (WaitMs > 86400000) of
-                true -> 86400000;
-                false -> case (WaitMs < 1) of
-                    true -> 1;
-                    false -> WaitMs
-                end
-            end,
-            _S = (Gate ! Cmd),
-            Res = tls_gate_await(Gate, Key, Nonce, 1, al_wrap((sys_time_ns() + al_wrap((Ms * 1000000))))),
-            case (al_at(Res, 0) =:= timeout) of
-                true ->
-                    acr_net:acr_tcp_close(RawFd),
-                    tls_gate_await(Gate, Key, Nonce, 1, al_wrap((sys_time_ns() + 1000000000))),
-                    Res;
-                false -> Res
+            receive
+                {tlsstreamfinishres, From, Ok, FinalConn} when (From =:= Wpid) -> case (not (FinalConn =:= nil orelse FinalConn =:= [])) of
+                    true -> (Wpid ! {tlsstreamfinishack});
+                    false -> nil
+                end,
+                tls_proxy_await_exit(Wpid),
+                acr_supervisor:unlink(Wpid),
+                (Caller ! {tlsstreamproxyfinish, Pself, Ok, FinalConn}),
+                done;
+                [exit, P, _] when (P =:= Wpid) -> acr_supervisor:unlink(Wpid),
+                (Caller ! {tlsstreamproxyfinish, Pself, nil, nil}),
+                done
+            after WaitMs ->
+                (Wpid ! {tlsstreamcancel}),
+                tls_proxy_await_exit(Wpid),
+                acr_supervisor:unlink(Wpid),
+                (Caller ! {tlsstreamproxyfinish, Pself, nil, nil}),
+                done
             end
     end.
-
-%% Write one chunk (finish nil) or the terminator (finish t) of HTTPS stream st through its gate, from the
-%% connection actor or any other actor, returning whether the gate encrypted and sent it.
-% local
-% !caps: (!io !actors)
-% -spec tls_gate_call(#{atom() => V}, string(), boolean()) -> boolean().
-tls_gate_call(St, Wire, Finish) ->
-    Me = self(),
-    Sid = maps:get(':tls-sid', St, nil),
-    Tmo = maps:get(':timeout-ms', St, nil),
-    Nonce = sys_time_ns(),
-    Res = tls_gate_request(
-        maps:get(':tls-gate', St, nil),
-        {tlsgatewrite, Me, Sid, Nonce, Wire, Finish},
-        Sid,
-        Nonce,
-        case (Tmo > 0) of
-            true -> Tmo;
-            false -> 15000
-        end,
-        maps:get(':tls-fd', St, nil)
-    ),
-    (al_at(Res, 0) =:= ok).
 
 %% Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
-%% Handler framing fields are replaced; an informational status never keeps the connection alive. Over HTTPS
-%% only the connection actor may start, with the unmodified current request map (anything else is refused
-%% without writing); its TLS gate grants one stream per request, whose handle any actor may write and end.
+%% Handler framing fields are replaced; an informational status never keeps the connection alive.
+%% For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
+%% map of the current request (missing or mismatched :tls-owner is refused fail-closed without writing);
+%% the returned stream handle may then be written and ended from another actor.
 %% RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
 %% connection closes to delimit it (:raw), while HTTP/1.1 (and any bare fd) keeps chunked framing.
 % !caps: (!io !actors)
@@ -2444,35 +2379,57 @@ end, H2)
     case (al_truthy(IsReq) andalso maps:is_key(':tls-conn', Rq)) of
         true ->
             Me = self(),
-            case ((not maps:is_key(':tls-owner', Rq)) orelse
-                (not (Me =:= maps:get(':tls-owner', Rq, nil))) orelse
-                (not is_pid(maps:get(':tls-gate', Rq, nil))) orelse
-                (not is_number(maps:get(':tls-epoch', Rq, nil))) orelse
-                is_float(maps:get(':tls-epoch', Rq, nil))) of
+            case ((not maps:is_key(':tls-owner', Rq)) orelse (not (Me =:= maps:get(':tls-owner', Rq, nil)))) of
                 true -> hrec(#{':fd' => Fd, ':keep-alive' => nil, ':timeout-ms' => Tmo, ':ok' => nil, ':no-body' => NoBody});
                 false ->
-                    Gate = maps:get(':tls-gate', Rq, nil),
-                    Epoch = maps:get(':tls-epoch', Rq, nil),
-                    TlsConn = maps:get(':tls-conn', Rq, nil),
-                    RawFd = tls_conn_fd(TlsConn),
-                    Nonce = sys_time_ns(),
-                    Res = tls_gate_request(
-                        Gate,
-                        {tlsgateclaim, Me, Epoch, Nonce, TlsConn, Wire, KaEff},
-                        Epoch,
-                        Nonce,
-                        case (Tmo > 0) of
-                            true -> Tmo;
-                            false -> 15000
-                        end,
-                        RawFd
-                    ),
-                    hrec(#{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => (al_at(Res, 0) =:= ok), ':no-body' => NoBody, ':raw' => Raw, ':tls-gate' => Gate, ':tls-sid' => Epoch, ':tls-fd' => RawFd, ':tls-starter' => Me})
+                    Prior = receive
+                        {tlsstreamtaken, W} -> W
+                    after 0 ->
+                        nil
+                    end,
+                    case (not (Prior =:= nil orelse Prior =:= [])) of
+                        true ->
+                            (Me ! {tlsstreamtaken, Prior}),
+                            hrec(#{':fd' => Fd, ':keep-alive' => nil, ':timeout-ms' => Tmo, ':ok' => nil, ':no-body' => NoBody});
+                        false ->
+                            TlsConn = maps:get(':tls-conn', Rq, nil),
+                            ReaperOpt = case (maps:is_key(':tls-reaper', Rq) andalso is_pid(maps:get(':tls-reaper', Rq, nil))) of
+                                true -> maps:get(':tls-reaper', Rq, nil);
+                                false -> nil
+                            end,
+                            ReaperOwned = (not (ReaperOpt =:= nil orelse ReaperOpt =:= [])),
+                            WaitMs = case (Tmo > 0) of
+                                true -> Tmo;
+                                false -> 15000
+                            end,
+                            Wpid = spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Me),
+    tls_stream_writer_loop(TlsConn, Me, ReaperOwned) end, nil) end),
+                            _Reg = case al_truthy(ReaperOwned) of
+                                true -> (ReaperOpt ! ['track-writer', Wpid]);
+                                false -> nil
+                            end,
+                            _M = erlang:monitor(process, Wpid),
+                            _Taken = (Me ! {tlsstreamtaken, Wpid}),
+                            _S = (Wpid ! {tlsstreamwrite, Me, Wire}),
+                            Ok = receive
+                                {tlsstreamwriteres, From, Wok} when (From =:= Wpid) -> case al_truthy(Wok) of
+                                    true -> true;
+                                    false ->
+                                        (Wpid ! {tlsstreamcancel}),
+                                        nil
+                                end;
+                                [down, P, _] when (P =:= Wpid) -> tls_writer_gone(Me, Wpid)
+                            after WaitMs ->
+                                (Wpid ! {tlsstreamcancel}),
+                                nil
+                            end,
+                            hrec(#{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => Ok, ':no-body' => NoBody, ':raw' => Raw, ':tls-writer' => Wpid, ':tls-starter' => Me})
+                    end
             end;
         false ->
             Nw = acr_net:acr_tcp_write_opt(Fd, Wire, Tmo),
-            Ok = ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= al_len(Wire))),
-            hrec(#{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => Ok, ':no-body' => NoBody, ':raw' => Raw})
+            Ok_1 = ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= al_len(Wire))),
+            hrec(#{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => Ok_1, ':no-body' => NoBody, ':raw' => Raw})
     end.
 
 %% Writes one HTTP/1.1 chunked transfer-encoding frame (raw bytes for an HTTP/1.0 :raw stream) to stream
@@ -2496,8 +2453,41 @@ acr_http_stream_chunk(St0, Data) ->
                         true -> Data;
                         false -> (int_to_hex(N) ++ "\r\n" ++ Data ++ "\r\n")
                     end,
-                    case maps:is_key(':tls-gate', St) of
-                        true -> tls_gate_call(St, Frame, nil);
+                    case maps:is_key(':tls-writer', St) of
+                        true ->
+                            Me = self(),
+                            Wpid = maps:get(':tls-writer', St, nil),
+                            Own = (maps:is_key(':tls-starter', St) andalso (Me =:= maps:get(':tls-starter', St, nil))),
+                            WaitMs = case (Tmo > 0) of
+                                true -> Tmo;
+                                false -> 15000
+                            end,
+                            case al_truthy(Own) of
+                                true ->
+                                    (Wpid ! {tlsstreamwrite, Me, Frame}),
+                                    receive
+                                        {tlsstreamwriteres, From, Wok} when (From =:= Wpid) -> case al_truthy(Wok) of
+                                            true -> true;
+                                            false ->
+                                                (Wpid ! {tlsstreamcancel}),
+                                                nil
+                                        end;
+                                        [down, P, _] when (P =:= Wpid) -> tls_writer_gone(Me, Wpid);
+                                        {tlsstreamgone, W} when (W =:= Wpid) -> tls_writer_gone(Me, Wpid)
+                                    after WaitMs ->
+                                        (Wpid ! {tlsstreamcancel}),
+                                        nil
+                                    end;
+                                false ->
+                                    Proxy = spawn(fun() -> al_apply(fun() -> tls_stream_proxy_write(Wpid, Me, WaitMs) end, nil) end),
+                                    _M = erlang:monitor(process, Proxy),
+                                    (Wpid ! {tlsstreamwrite, Proxy, Frame}),
+                                    receive
+                                        {tlsstreamproxywrite, From_1, Wok_1} when (From_1 =:= Proxy) -> tls_proxy_reap(Proxy),
+                                        Wok_1;
+                                        [down, P_1, _] when (P_1 =:= Proxy) -> nil
+                                    end
+                            end;
                         false ->
                             Fd = maps:get(':fd', St, nil),
                             Nw = acr_net:acr_tcp_write_opt(Fd, Frame, Tmo),
@@ -2506,8 +2496,8 @@ acr_http_stream_chunk(St0, Data) ->
             end
     end.
 
-%% Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the body),
-%% returning a streamed completion marker map handlers can return directly; HTTPS final state stays at the gate.
+%% Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the
+%% body) and hand back any TLS state. Returns a streamed completion marker map so handlers can return it directly.
 % !caps: (!io !actors)
 % -spec acr_http_stream_end(#{atom() => U}) -> #{atom() => V}.
 acr_http_stream_end(St0) ->
@@ -2515,25 +2505,73 @@ acr_http_stream_end(St0) ->
         true -> stream;
         false -> St0
     end,
-    case (not al_truthy(maps:get(':ok', St, nil))) of
-        true -> hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil});
-        false -> case maps:is_key(':tls-gate', St) of
-            true -> Ok = tls_gate_call(
-                St,
-                case (al_truthy(maps:get(':no-body', St, nil)) orelse al_truthy(maps:get(':raw', St, nil))) of
-                    true -> "";
-                    false -> "0\r\n\r\n"
+    case maps:is_key(':tls-writer', St) of
+        true -> Me = self(),
+        Wpid = maps:get(':tls-writer', St, nil),
+        Own = (maps:is_key(':tls-starter', St) andalso (Me =:= maps:get(':tls-starter', St, nil))),
+        Tmo = maps:get(':timeout-ms', St, nil),
+        case (al_truthy(Own) andalso (not al_truthy(maps:get(':ok', St, nil)))) of
+            true -> (Wpid ! {tlsstreamcancel}),
+            tls_writer_reap(Wpid),
+            hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil});
+            false -> case al_truthy(Own) of
+                true -> WaitMs = case (Tmo > 0) of
+                    true -> Tmo;
+                    false -> 15000
                 end,
-                true
-            ),
-            hrec(#{':streamed' => true, ':keep-alive' => case al_truthy(Ok) of true -> maps:get(':keep-alive', St, nil); false -> nil end, ':ok' => Ok});
+                (Wpid ! {tlsstreamfinish, Me, case (al_truthy(maps:get(':no-body', St, nil)) orelse al_truthy(maps:get(':raw', St, nil))) of
+    true -> "";
+    false -> "0\r\n\r\n"
+end}),
+                receive
+                    {tlsstreamfinishres, From, Ok, FinalConn} when (From =:= Wpid) -> case (not (FinalConn =:= nil orelse FinalConn =:= [])) of
+                        true -> (Wpid ! {tlsstreamfinishack});
+                        false -> nil
+                    end,
+                    tls_writer_reap(Wpid),
+                    hrec(#{':streamed' => true, ':keep-alive' => case al_truthy(Ok) of true -> maps:get(':keep-alive', St, nil); false -> nil end, ':ok' => Ok, ':tls-conn' => FinalConn, ':tls-reaped' => true});
+                    [down, P, _] when (P =:= Wpid) -> hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil});
+                    {tlsstreamgone, W} when (W =:= Wpid) -> hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil})
+                after WaitMs ->
+                    (Wpid ! {tlsstreamcancel}),
+                    tls_writer_reap(Wpid),
+                    hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil})
+                end;
+                false -> case (not al_truthy(maps:get(':ok', St, nil))) of
+                    true -> Proxy = spawn(fun() -> al_apply(fun() -> tls_stream_proxy_finish(Wpid, Me, 0, true) end, nil) end),
+                    _M = erlang:monitor(process, Proxy),
+                    receive
+                        {tlsstreamproxyfinish, From_1, _Ok, _Fc} when (From_1 =:= Proxy) -> tls_proxy_reap(Proxy),
+                        hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil});
+                        [down, P_1, _] when (P_1 =:= Proxy) -> hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil})
+                    end;
+                    false -> WaitMs_1 = case (Tmo > 0) of
+                        true -> Tmo;
+                        false -> 15000
+                    end,
+                    Proxy_1 = spawn(fun() -> al_apply(fun() -> tls_stream_proxy_finish(Wpid, Me, WaitMs_1, nil) end, nil) end),
+                    _M_1 = erlang:monitor(process, Proxy_1),
+                    (Wpid ! {tlsstreamfinish, Proxy_1, case (al_truthy(maps:get(':no-body', St, nil)) orelse al_truthy(maps:get(':raw', St, nil))) of
+    true -> "";
+    false -> "0\r\n\r\n"
+end}),
+                    receive
+                        {tlsstreamproxyfinish, From_2, Ok_1, FinalConn_1} when (From_2 =:= Proxy_1) -> tls_proxy_reap(Proxy_1),
+                        hrec(#{':streamed' => true, ':keep-alive' => case al_truthy(Ok_1) of true -> maps:get(':keep-alive', St, nil); false -> nil end, ':ok' => Ok_1, ':tls-conn' => FinalConn_1, ':tls-reaped' => nil});
+                        [down, P_2, _] when (P_2 =:= Proxy_1) -> hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil, ':tls-conn' => nil})
+                    end
+                end
+            end
+        end;
+        false -> case (not al_truthy(maps:get(':ok', St, nil))) of
+            true -> hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil});
             false -> case (al_truthy(maps:get(':no-body', St, nil)) orelse al_truthy(maps:get(':raw', St, nil))) of
                 true -> hrec(#{':streamed' => true, ':keep-alive' => maps:get(':keep-alive', St, nil), ':ok' => true});
                 false -> Fd = maps:get(':fd', St, nil),
-                Tmo = maps:get(':timeout-ms', St, nil),
-                Nw = acr_net:acr_tcp_write_opt(Fd, "0\r\n\r\n", Tmo),
-                Ok_1 = ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= 5)),
-                hrec(#{':streamed' => true, ':keep-alive' => case al_truthy(Ok_1) of true -> maps:get(':keep-alive', St, nil); false -> nil end, ':ok' => Ok_1})
+                Tmo_1 = maps:get(':timeout-ms', St, nil),
+                Nw = acr_net:acr_tcp_write_opt(Fd, "0\r\n\r\n", Tmo_1),
+                Ok_2 = ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= 5)),
+                hrec(#{':streamed' => true, ':keep-alive' => case al_truthy(Ok_2) of true -> maps:get(':keep-alive', St, nil); false -> nil end, ':ok' => Ok_2})
             end
         end
     end.
@@ -3283,56 +3321,12 @@ conn_serve_loop(Fd, Buf, Start, Handler, Cfg, RemReqs) ->
             end
     end.
 
-%% RFC 9112 9.6: closing a socket that still holds unread input makes the kernel reset the connection, which drops
-%% response bytes still queued for the client. Wait up to first-ms for input (0 only takes what is pending); once
-%% some arrives, discard input until the client closes or goes quiet for 100 ms (1 s at most) so the caller's close
-%% is graceful. Returns nil only when that budget ran out.
-% local
-% !caps: !io
-% -spec linger_drain(integer(), integer()) -> boolean().
-linger_drain(Fd, FirstMs) ->
-    First = acr_net:acr_tcp_read_opt(Fd, 65536, FirstMs),
-    case ((First =:= nil orelse First =:= []) orelse (al_len(First) =:= 0)) of
-        true -> true;
-        false -> linger_drain_loop(Fd, al_wrap((sys_time_ns() + 1000000000)))
-    end.
-
-%% Discard input in 64 KiB reads until EOF, an error, a 100 ms lull or deadline-ns.
-% local
-% !caps: !io
-% -spec linger_drain_loop(integer(), integer()) -> boolean().
-linger_drain_loop(Fd, DeadlineNs) ->
-    LeftMs = al_wrap(al_div(al_wrap((DeadlineNs - sys_time_ns())), 1000000)),
-    case (LeftMs =< 0) of
-        true -> nil;
-        false ->
-            Chunk = acr_net:acr_tcp_read_opt(
-                Fd,
-                65536,
-                case (LeftMs < 100) of
-                    true -> LeftMs;
-                    false -> 100
-                end
-            ),
-            case ((Chunk =:= nil orelse Chunk =:= []) orelse (al_len(Chunk) =:= 0)) of
-                true -> true;
-                false -> linger_drain_loop(Fd, DeadlineNs)
-            end
-    end.
-
-%% Per-connection green actor: serves requests, closes fd cleanly (draining pipelined input the server will not
-%% answer unless the client already closed), and notifies reaper before exiting.
+%% Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting.
 % local
 % !caps: (!io !actors !e)
 % -spec conn_actor(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid()) -> atom().
 conn_actor(Fd, Handler, Cfg, Reaper) ->
-    begin
-        Tag = conn_serve_loop(Fd, "", 0, Handler, Cfg, maps:get(':max-keep-alive-requests', Cfg, nil)),
-        case ((Tag =:= eof) orelse (Tag =:= 'eof-partial')) of
-            true -> nil;
-            false -> linger_drain(Fd, 0)
-        end
-    end,
+    conn_serve_loop(Fd, "", 0, Handler, Cfg, maps:get(':max-keep-alive-requests', Cfg, nil)),
     acr_net:acr_tcp_close(Fd),
     (Reaper ! [closed | [self()]]),
     ok.
@@ -3418,7 +3412,7 @@ reaper_drain_finish(Held) ->
 %% Stop-time drain of a plain or HTTPS reaper (acr-http-stop): until pending distinct acceptors have reported
 %% 'drained (each after handing over its last accepted fd; acked lists them, so a repeated report never counts
 %% twice) or deadline-ns passes, every accepted socket still arriving is closed instead of served, and connection
-%% exits are tracked as usual. Other requests are set aside for reaper-drain-finish.
+%% exits and stream writers are tracked as usual. Other requests are set aside for reaper-drain-finish.
 %% Returns the updated active map.
 % local
 % !caps: (!io !actors)
@@ -3474,7 +3468,12 @@ reaper_drain(Active, Pending, Acked, DeadlineNs, Held) ->
                                                 reaper_drain(maps:remove(Cpid_1, Active), Pending, Acked, DeadlineNs, Held);
                                             false -> reaper_drain(Active, Pending, Acked, DeadlineNs, Held)
                                         end;
-                                        false -> reaper_drain(Active, Pending, Acked, DeadlineNs, al_cons(Msg, Held))
+                                        false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= 'track-writer')) of
+                                            true -> Wpid = al_nth(1, Msg),
+                                            erlang:monitor(process, Wpid),
+                                            reaper_drain(al_put(Active, Wpid, -1), Pending, Acked, DeadlineNs, Held);
+                                            false -> reaper_drain(Active, Pending, Acked, DeadlineNs, al_cons(Msg, Held))
+                                        end
                                     end
                                 end
                             end
@@ -3882,13 +3881,29 @@ tls_read_http_request(Conn, Buf, Cfg) ->
         _ -> nil
     end.
 
-%% Serves sequential keep-alive requests over one TLS 1.3 connection, closing each request's epoch at the
-%% connection's TLS gate (spawned with the first request) before writing: its own state only on 'free, the
-%% gate's final state on 'done, nothing otherwise. Returns the TLSConnection for close_notify, or nil.
+%% Drain every TlsStreamTaken marker acr-http-stream-start left in this actor's mailbox, returning the
+%% most recent stream writer that took over the connection's TLS state (nil when none did). The serve
+%% loop's own TLSConnection is stale from that moment on: reusing it would repeat an AES-GCM nonce.
+% local
+% !caps: !actors
+% -spec tls_drain_taken(pid() | nil) -> pid() | nil.
+tls_drain_taken(Last) ->
+    W = receive
+        {tlsstreamtaken, Wpid} -> Wpid
+    after 0 ->
+        nil
+    end,
+    case (W =:= nil orelse W =:= []) of
+        true -> Last;
+        false -> tls_drain_taken(W)
+    end.
+
+%% Serves sequential HTTP/1.1 keep-alive requests over one accepted TLS 1.3 connection.
+%% Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
 % local
 % !caps: (!io !actors !e)
-% -spec https_conn_serve_loop(acr_tls:tlsconnection(), string(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, integer(), pid() | nil, integer()) -> acr_tls:tlsconnection() | nil.
-https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Gate0, Epoch) ->
+% -spec https_conn_serve_loop(acr_tls:tlsconnection(), string(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, integer(), pid()) -> acr_tls:tlsconnection() | nil.
+https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Reaper) ->
     case (RemReqs =< 0) of
         true -> Conn;
         false ->
@@ -3909,11 +3924,6 @@ https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Gate0, Epoch) ->
                         end
                     end;
                 false ->
-                    Me = self(),
-                    Gate = case (Gate0 =:= nil orelse Gate0 =:= []) of
-                        true -> tls_gate_spawn(Me);
-                        false -> Gate0
-                    end,
                     Req1 = case (0 =:= 1) of
                         true -> req;
                         false -> Req0
@@ -3924,60 +3934,55 @@ https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Gate0, Epoch) ->
                         true -> Req1;
                         false -> al_put(Req1, ':keep-alive', Ka)
                     end,
-                    Req = al_put(al_put(al_put(Req2, ':tls-owner', Me), ':tls-gate', Gate), ':tls-epoch', Epoch),
+                    Req = al_put(al_put(Req2, ':tls-reaper', Reaper), ':tls-owner', self()),
                     HeadP = (maps:get(':method', Req, nil) =:= "HEAD"),
                     Resp = case (0 =:= 1) of
                         true -> resp;
                         false -> Handler(Req)
                     end,
-                    Tmo = maps:get(':write-timeout-ms', Cfg, nil),
-                    Nonce = sys_time_ns(),
-                    Closed = tls_gate_request(
-                        Gate,
-                        {tlsgateclose, Me, Epoch, Nonce},
-                        Epoch,
-                        Nonce,
-                        case (Tmo > 0) of
-                            true -> Tmo;
-                            false -> 15000
+                    Taken = tls_drain_taken(nil),
+                    case (is_map(Resp) andalso al_truthy(maps:get(':streamed', Resp, nil))) of
+                        true -> C2 = case maps:is_key(':tls-conn', Resp) of
+                            true -> maps:get(':tls-conn', Resp, nil);
+                            false -> nil
                         end,
-                        tls_conn_fd(C1)
-                    ),
-                    Outcome = al_at(Closed, 0),
-                    case (Outcome =:= done) of
-                        true -> Cf = al_at(Closed, 1),
-                        case (Cf =:= nil orelse Cf =:= []) of
-                            true -> nil;
-                            false -> case (al_truthy(Ka) andalso
-                                al_truthy(al_at(Closed, 2)) andalso
-                                is_map(Resp) andalso
-                                al_truthy(maps:get(':streamed', Resp, nil)) andalso
-                                al_truthy(maps:get(':keep-alive', Resp, nil))) of
-                                true -> https_conn_serve_loop(Cf, NextBuf, Handler, Cfg, al_wrap((RemReqs - 1)), Gate, al_wrap((Epoch + 1)));
-                                false -> Cf
+                        case (al_truthy(Ka) andalso
+                            al_truthy(maps:get(':keep-alive', Resp, nil)) andalso
+                            (not (C2 =:= nil orelse C2 =:= []))) of
+                            true -> case ((not (Taken =:= nil orelse Taken =:= [])) andalso
+                                (not (maps:is_key(':tls-reaped', Resp) andalso al_truthy(maps:get(':tls-reaped', Resp, nil))))) of
+                                true -> tls_writer_reap(Taken);
+                                false -> nil
+                            end,
+                            https_conn_serve_loop(C2, NextBuf, Handler, Cfg, al_wrap((RemReqs - 1)), Reaper);
+                            false -> case (not (C2 =:= nil orelse C2 =:= [])) of
+                                true -> C2;
+                                false -> case (not (Taken =:= nil orelse Taken =:= [])) of
+                                    true -> (Taken ! {tlsstreamcancel});
+                                    false -> nil
+                                end,
+                                nil
                             end
                         end;
-                        false -> case (not (Outcome =:= free)) of
-                            true -> nil;
-                            false -> case (is_map(Resp) andalso al_truthy(maps:get(':streamed', Resp, nil))) of
-                                true -> nil;
-                                false -> case is_map(Resp) of
-                                    true -> Ka2 = case al_truthy(Ka) of
-                                        true ->
-                                            ((not al_truthy(status_interim_p(maps:get(':status', Resp, nil)))) andalso
-                                                (not al_truthy(resp_closes_conn_p(Resp))));
-                                        false -> nil
-                                    end,
-                                    C2 = tls_write_http_response(C1, Resp, Ka2, HeadP),
-                                    case (C2 =:= nil orelse C2 =:= []) of
-                                        true -> nil;
-                                        false -> case al_truthy(Ka2) of
-                                            true -> https_conn_serve_loop(C2, NextBuf, Handler, Cfg, al_wrap((RemReqs - 1)), Gate, al_wrap((Epoch + 1)));
-                                            false -> C2
-                                        end
-                                    end;
-                                    false -> tls_write_http_response(C1, acr_http_text(500, "Invalid Handler Response"), nil, nil)
-                                end
+                        false -> case (not (Taken =:= nil orelse Taken =:= [])) of
+                            true -> (Taken ! {tlsstreamcancel}),
+                            nil;
+                            false -> case is_map(Resp) of
+                                true -> Ka2 = case al_truthy(Ka) of
+                                    true ->
+                                        ((not al_truthy(status_interim_p(maps:get(':status', Resp, nil)))) andalso
+                                            (not al_truthy(resp_closes_conn_p(Resp))));
+                                    false -> nil
+                                end,
+                                C2_1 = tls_write_http_response(C1, Resp, Ka2, HeadP),
+                                case (C2_1 =:= nil orelse C2_1 =:= []) of
+                                    true -> nil;
+                                    false -> case al_truthy(Ka2) of
+                                        true -> https_conn_serve_loop(C2_1, NextBuf, Handler, Cfg, al_wrap((RemReqs - 1)), Reaper);
+                                        false -> C2_1
+                                    end
+                                end;
+                                false -> tls_write_http_response(C1, acr_http_text(500, "Invalid Handler Response"), nil, nil)
                             end
                         end
                     end
@@ -3986,7 +3991,7 @@ https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Gate0, Epoch) ->
 
 %% Per-connection green actor for HTTPS: runs the TLS 1.3 handshake on the raw socket the reaper
 %% already tracks (so one slow or idle client blocks only itself, never the accept loop), then serves
-%% keep-alive requests, sends close_notify, lingers over unanswered input, closes, and notifies the reaper.
+%% keep-alive requests, sends close_notify, and notifies the reaper.
 % local
 % !caps: (!io !fs-ro !actors !e)
 % -spec https_conn_actor(integer(), string(), string(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid()) -> atom().
@@ -4004,16 +4009,12 @@ https_conn_actor(Cfd, CertDer, PrivSeed, Handler, Cfg, Reaper) ->
                 Handler,
                 Cfg,
                 maps:get(':max-keep-alive-requests', Cfg, nil),
-                nil,
-                1
+                Reaper
             ),
             case (not (FinalConn =:= nil orelse FinalConn =:= [])) of
-                true ->
-                    acr_tls:acr_tls_close_notify(FinalConn),
-                    linger_drain(Cfd, 20);
-                false -> nil
+                true -> acr_tls:acr_tls_close(FinalConn);
+                false -> acr_net:acr_tcp_close(Cfd)
             end,
-            acr_net:acr_tcp_close(Cfd),
             (Reaper ! [closed | [self()]]),
             ok
     end.
@@ -4054,8 +4055,8 @@ https_reaper_await_downs(Active, DeadlineNs) ->
             end
     end.
 
-%% Connection spawner & crash-cleanup reaper for HTTPS connections. Tracks only raw TCP fds (never TLS seq state),
-%% so cleanup cannot reuse an AEAD nonce; each TLS gate monitors its connection actor and ends with it.
+%% Connection spawner & crash-cleanup reaper for HTTPS connections.
+%% Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
 % local
 % !caps: (!io !fs-ro !actors !e)
 % -spec https_reaper_loop(string(), string(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid(), #{pid() => integer()}) -> atom().
@@ -4066,35 +4067,41 @@ https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, Active) ->
         Cpid = spawn(fun() -> al_apply(fun() -> https_conn_actor(Cfd, CertDer, PrivSeed, Handler, Cfg, ReaperSelf) end, nil) end),
         erlang:monitor(process, Cpid),
         https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, al_put(Active, Cpid, Cfd));
-        false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= closed)) of
-            true -> Cpid_1 = al_nth(1, Msg),
-            NextActive = case maps:is_key(Cpid_1, Active) of
-                true -> maps:remove(Cpid_1, Active);
-                false -> Active
-            end,
-            https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, NextActive);
-            false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= down)) of
-                true -> Cpid_2 = al_nth(1, Msg),
-                Reason = al_nth(2, Msg),
-                case maps:is_key(Cpid_2, Active) of
-                    true ->
-                        case (not (Reason =:= normal)) of
-                            true -> acr_net:acr_tcp_close(maps:get(Cpid_2, Active, nil));
-                            false -> nil
-                        end,
-                        https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, maps:remove(Cpid_2, Active));
-                    false -> https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, Active)
-                end;
-                false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= drain)) of
-                    true -> NextActive_1 = reaper_drain(Active, al_nth(1, Msg), nil, (sys_time_ns() + 3000000000), nil),
-                    (al_nth(2, Msg) ! ['reaper-drained', ReaperSelf]),
-                    https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, NextActive_1);
-                    false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= stop)) of
-                        true -> reaper_kill_all(Active, maps:keys(Active)),
-                        https_reaper_await_downs(Active, (sys_time_ns() + 2000000000)),
-                        (al_nth(1, Msg) ! ['reaper-stopped', ReaperSelf]),
-                        stopped;
+        false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= 'track-writer')) of
+            true -> Wpid = al_nth(1, Msg),
+            erlang:monitor(process, Wpid),
+            https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, al_put(Active, Wpid, -1));
+            false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= closed)) of
+                true -> Cpid_1 = al_nth(1, Msg),
+                NextActive = case maps:is_key(Cpid_1, Active) of
+                    true -> maps:remove(Cpid_1, Active);
+                    false -> Active
+                end,
+                https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, NextActive);
+                false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= down)) of
+                    true -> Cpid_2 = al_nth(1, Msg),
+                    Reason = al_nth(2, Msg),
+                    case maps:is_key(Cpid_2, Active) of
+                        true ->
+                            Cfd_1 = maps:get(Cpid_2, Active, nil),
+                            case ((not (Reason =:= normal)) andalso (Cfd_1 >= 0)) of
+                                true -> acr_net:acr_tcp_close(Cfd_1);
+                                false -> nil
+                            end,
+                            https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, maps:remove(Cpid_2, Active));
                         false -> https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, Active)
+                    end;
+                    false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= drain)) of
+                        true -> NextActive_1 = reaper_drain(Active, al_nth(1, Msg), nil, (sys_time_ns() + 3000000000), nil),
+                        (al_nth(2, Msg) ! ['reaper-drained', ReaperSelf]),
+                        https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, NextActive_1);
+                        false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= stop)) of
+                            true -> reaper_kill_all(Active, maps:keys(Active)),
+                            https_reaper_await_downs(Active, (sys_time_ns() + 2000000000)),
+                            (al_nth(1, Msg) ! ['reaper-stopped', ReaperSelf]),
+                            stopped;
+                            false -> https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, Active)
+                        end
                     end
                 end
             end
@@ -4659,7 +4666,8 @@ pool_expire_entries(Entries, Now, Stop) ->
         end
     end.
 
-%% Reclaims unclaimed checkout replies once their monotonic deadline has passed.
+%% Sweeps unclaimed checkouts 30 s after their deadline so queued claims have time to land.
+%% Checkout reconciliation, explicit release and graceful stop still close immediately.
 % local
 % !caps: !io
 % -spec pool_expire_pending(httppoolpending(), list(pid()), integer(), boolean()) -> httppoolpending().
@@ -4668,9 +4676,9 @@ pool_expire_pending(Pending, Keys, Now, Stop) ->
         true -> Pending;
         false ->
             Entry = maps:get(al_car(Keys), Pending, nil),
-            case (al_truthy(Stop) orelse (al_cdr(Entry) =< Now)) of
+            case (al_truthy(Stop) orelse (al_wrap((al_at(Entry, 1) + 30000000000)) =< Now)) of
                 true ->
-                    acr_net:acr_tcp_close(al_car(Entry)),
+                    acr_net:acr_tcp_close(al_at(Entry, 0)),
                     pool_expire_pending(maps:remove(al_car(Keys), Pending), al_cdr(Keys), Now, Stop);
                 false -> pool_expire_pending(Pending, al_cdr(Keys), Now, Stop)
             end
@@ -4722,58 +4730,125 @@ pool_exchange(Fd, Wire, Method, TimeoutMs) ->
         false -> al_vec([nil, nil, nil])
     end.
 
+%% Pops the first non-expired idle socket for an origin, closing any expired entries found.
+% local
+% !caps: !io
+% -spec pool_pop_live(list({integer(), integer()}), integer()) -> {integer() | nil, list({integer(), integer()})}.
+pool_pop_live(Entries, Now) ->
+    case (Entries =:= nil orelse Entries =:= []) of
+        true -> [nil];
+        false -> case (al_cdr(al_car(Entries)) =< Now) of
+            true -> acr_net:acr_tcp_close(al_car(al_car(Entries))),
+            pool_pop_live(al_cdr(Entries), Now);
+            false -> al_cons(al_car(al_car(Entries)), al_cdr(Entries))
+        end
+    end.
+
 %% Only manages idle ownership and statistics; no connect/read/write can stall other callers.
+%% Full map sweeps run on idle timeout, every 64 messages, or on stats/stop; checkout and
+%% full-origin checkin still enforce exact per-entry expiry and pending reconciliation immediately.
 % local
 % !caps: (!io !actors)
-% -spec pool_actor_loop(integer(), integer(), httppoolidle(), httppoolpending(), integer(), integer()) -> atom().
-pool_actor_loop(Limit, IdleNs, OldIdle, OldPending, Hits, Misses) ->
+% -spec pool_actor_loop(integer(), integer(), httppoolidle(), httppoolpending(), integer(), integer(), integer(), integer()) -> atom().
+pool_actor_loop(Limit, IdleNs, OldIdle, OldPending, Hits, Misses, SweepCnt, Seq) ->
     Got = receive AlMsg_1 -> AlMsg_1 after 1000 -> nil end,
     Now = acr_net:acr_monotonic_ns(),
-    Idle = pool_expire_idle(OldIdle, maps:keys(OldIdle), Now, nil),
-    Pending = pool_expire_pending(OldPending, maps:keys(OldPending), Now, nil),
+    SweepDue = ((Got =:= nil orelse Got =:= []) orelse (SweepCnt >= 63)),
+    NextSweep = case al_truthy(SweepDue) of
+        true -> 0;
+        false -> al_wrap((SweepCnt + 1))
+    end,
+    Idle = case (al_truthy(SweepDue) andalso (al_len(OldIdle) > 0)) of
+        true -> pool_expire_idle(OldIdle, maps:keys(OldIdle), Now, nil);
+        false -> OldIdle
+    end,
+    Pending = case (al_truthy(SweepDue) andalso (al_len(OldPending) > 0)) of
+        true -> pool_expire_pending(OldPending, maps:keys(OldPending), Now, nil);
+        false -> OldPending
+    end,
     case case (Got =:= nil orelse Got =:= []) of
     true -> nil;
     false -> al_cdr(Got)
 end of
         {httppoolcheckout, ReplyTo, Nonce, Key, Deadline} -> Entries = al_map_get_or(Idle, Key, nil),
-        Cached = case ((Entries =:= nil orelse Entries =:= []) orelse (Now >= Deadline)) of
-            true -> nil;
-            false -> al_car(Entries)
+        Popped = case ((Entries =:= nil orelse Entries =:= []) orelse (Now >= Deadline)) of
+            true -> al_cons(nil, Entries);
+            false -> pool_pop_live(Entries, Now)
         end,
-        Rest = case (Cached =:= nil orelse Cached =:= []) of
+        Cached = al_car(Popped),
+        RemEntries = al_cdr(Popped),
+        Rest = case (Entries =:= nil orelse Entries =:= []) of
             true -> Idle;
-            false -> case al_null(al_cdr(Entries)) of
+            false -> case (RemEntries =:= nil orelse RemEntries =:= []) of
                 true -> maps:remove(Key, Idle);
-                false -> al_put(Idle, Key, al_cdr(Entries))
+                false -> case ((Cached =:= nil orelse Cached =:= []) andalso (Now >= Deadline)) of
+                    true -> Idle;
+                    false -> al_put(Idle, Key, RemEntries)
+                end
             end
         end,
+        PrevPend = al_map_get_or(Pending, ReplyTo, nil),
+        Pending1 = case (PrevPend =:= nil orelse PrevPend =:= []) of
+            true -> Pending;
+            false ->
+                acr_net:acr_tcp_close(al_at(PrevPend, 0)),
+                maps:remove(ReplyTo, Pending)
+        end,
+        NextSeq = case (Cached =:= nil orelse Cached =:= []) of
+            true -> Seq;
+            false -> al_wrap((Seq + 1))
+        end,
+        NextPending = case (Cached =:= nil orelse Cached =:= []) of
+            true -> Pending1;
+            false -> al_put(Pending1, ReplyTo, al_vec([Cached, Deadline, NextSeq]))
+        end,
         (ReplyTo ! {httppoolsocket, self(), Nonce, case (Cached =:= nil orelse Cached =:= []) of
-    true -> nil;
-    false -> al_car(Cached)
-end}),
+    true -> 0;
+    false -> NextSeq
+end, Cached}),
+        pool_actor_loop(Limit, IdleNs, Rest, NextPending, Hits, Misses, NextSweep, NextSeq);
+        {httppoolclaim, ReplyTo_1, ClaimNonce} -> Cur = al_map_get_or(Pending, ReplyTo_1, nil),
         pool_actor_loop(
             Limit,
             IdleNs,
-            Rest,
-            case (Cached =:= nil orelse Cached =:= []) of
-                true -> Pending;
-                false -> al_put(Pending, ReplyTo, al_cons(al_car(Cached), Deadline))
+            Idle,
+            case ((not (Cur =:= nil orelse Cur =:= [])) andalso (al_at(Cur, 2) =:= ClaimNonce)) of
+                true -> maps:remove(ReplyTo_1, Pending);
+                false -> Pending
             end,
             Hits,
-            Misses
+            Misses,
+            NextSweep,
+            Seq
         );
-        {httppoolclaim, ReplyTo_1} -> pool_actor_loop(Limit, IdleNs, Idle, maps:remove(ReplyTo_1, Pending), Hits, Misses);
-        {httppoolcheckin, ReplyTo_2, Nonce_1, Key_1, Fd, Hit, Miss} -> Entries_1 = al_map_get_or(Idle, Key_1, nil),
-        Retain = ((not (Fd =:= nil orelse Fd =:= [])) andalso (IdleNs > 0) andalso (al_len(Entries_1) < Limit)),
+        {httppoolrelease, ReplyTo_2, ClaimNonce_1} -> Cur_1 = al_map_get_or(Pending, ReplyTo_2, nil),
+        case ((not (Cur_1 =:= nil orelse Cur_1 =:= [])) andalso (al_at(Cur_1, 2) =:= ClaimNonce_1)) of
+            true ->
+                acr_net:acr_tcp_close(al_at(Cur_1, 0)),
+                pool_actor_loop(Limit, IdleNs, Idle, maps:remove(ReplyTo_2, Pending), Hits, Misses, NextSweep, Seq);
+            false -> pool_actor_loop(Limit, IdleNs, Idle, Pending, Hits, Misses, NextSweep, Seq)
+        end;
+        {httppoolcheckin, ReplyTo_3, Nonce_1, Key_1, Fd, Hit, Miss} -> Entries_1 = al_map_get_or(Idle, Key_1, nil),
+        Live = case ((not (Fd =:= nil orelse Fd =:= [])) andalso (IdleNs > 0) andalso (al_len(Entries_1) >= Limit)) of
+            true -> pool_expire_entries(Entries_1, Now, nil);
+            false -> Entries_1
+        end,
+        Retain = ((not (Fd =:= nil orelse Fd =:= [])) andalso (IdleNs > 0) andalso (al_len(Live) < Limit)),
         NextIdle = case al_truthy(Retain) of
-            true -> al_put(Idle, Key_1, al_cons(al_cons(Fd, al_wrap((Now + IdleNs))), Entries_1));
-            false -> Idle
+            true -> al_put(Idle, Key_1, al_cons(al_cons(Fd, al_wrap((Now + IdleNs))), Live));
+            false -> case ((not (Entries_1 =:= nil orelse Entries_1 =:= [])) andalso (Live =:= nil orelse Live =:= [])) of
+                true -> maps:remove(Key_1, Idle);
+                false -> case ((not (Entries_1 =:= nil orelse Entries_1 =:= [])) andalso (al_len(Live) < al_len(Entries_1))) of
+                    true -> al_put(Idle, Key_1, Live);
+                    false -> Idle
+                end
+            end
         end,
         case ((not (Fd =:= nil orelse Fd =:= [])) andalso (not al_truthy(Retain))) of
             true -> acr_net:acr_tcp_close(Fd);
             false -> nil
         end,
-        (ReplyTo_2 ! {httppoolreturned, self(), Nonce_1}),
+        (ReplyTo_3 ! {httppoolreturned, self(), Nonce_1}),
         pool_actor_loop(
             Limit,
             IdleNs,
@@ -4786,15 +4861,25 @@ end}),
             case al_truthy(Miss) of
                 true -> al_wrap((Misses + 1));
                 false -> Misses
-            end
+            end,
+            NextSweep,
+            Seq
         );
-        {httppoolstats, ReplyTo_3, Nonce_2} -> (ReplyTo_3 ! {httppoolcounts, self(), Nonce_2, #{hits => Hits, misses => Misses, idle => pool_idle_count(Idle, maps:keys(Idle))}}),
-        pool_actor_loop(Limit, IdleNs, Idle, Pending, Hits, Misses);
-        {httppoolstop, ReplyTo_4, Nonce_3} -> pool_expire_idle(Idle, maps:keys(Idle), Now, true),
+        {httppoolstats, ReplyTo_4, Nonce_2} -> SIdle = case ((not al_truthy(SweepDue)) andalso (al_len(Idle) > 0)) of
+            true -> pool_expire_idle(Idle, maps:keys(Idle), Now, nil);
+            false -> Idle
+        end,
+        SPending = case ((not al_truthy(SweepDue)) andalso (al_len(Pending) > 0)) of
+            true -> pool_expire_pending(Pending, maps:keys(Pending), Now, nil);
+            false -> Pending
+        end,
+        (ReplyTo_4 ! {httppoolcounts, self(), Nonce_2, #{hits => Hits, misses => Misses, idle => pool_idle_count(SIdle, maps:keys(SIdle))}}),
+        pool_actor_loop(Limit, IdleNs, SIdle, SPending, Hits, Misses, 0, Seq);
+        {httppoolstop, ReplyTo_5, Nonce_3} -> pool_expire_idle(Idle, maps:keys(Idle), Now, true),
         pool_expire_pending(Pending, maps:keys(Pending), Now, true),
-        (ReplyTo_4 ! {httppoolstopped, self(), Nonce_3}),
+        (ReplyTo_5 ! {httppoolstopped, self(), Nonce_3}),
         stopped;
-        _ -> pool_actor_loop(Limit, IdleNs, Idle, Pending, Hits, Misses)
+        _ -> pool_actor_loop(Limit, IdleNs, Idle, Pending, Hits, Misses, NextSweep, Seq)
     end.
 
 %% Rejects caller-controlled framing and connection headers, including case aliases and lists.
@@ -4900,7 +4985,7 @@ acr_http_pool_start(MaxIdlePerHost, IdleTimeoutMs) ->
             false -> IdleTimeoutMs
         end
     end,
-    spawn(fun() -> al_apply(fun() -> pool_actor_loop(MaxIdlePerHost, al_wrap((IdleMs * 1000000)), #{}, #{}, 0, 0) end, nil) end).
+    spawn(fun() -> al_apply(fun() -> pool_actor_loop(MaxIdlePerHost, al_wrap((IdleMs * 1000000)), #{}, #{}, 0, 0, 0, 0) end, nil) end).
 
 %% Validates framing, checks out an idle socket, then performs TCP I/O in the caller.
 % local
@@ -4931,15 +5016,18 @@ pool_request_impl(Pool, Host, Port, Method, Path, Headers, Body, TimeoutMs) ->
             Deadline = al_wrap((Nonce + 2000000000)),
             (Pool ! {httppoolcheckout, self(), Nonce, Key, Deadline}),
             receive
-                {httppoolsocket, From, Tag, Fd} when ((From =:= Pool) andalso (Tag =:= Nonce)) -> case (acr_net:acr_monotonic_ns() >= Deadline) of
+                {httppoolsocket, From, Tag, ClaimNonce, Fd} when ((From =:= Pool) andalso (Tag =:= Nonce)) -> case (acr_net:acr_monotonic_ns() >= al_wrap((Deadline - 50000000))) of
                     true ->
                         case (not (Fd =:= nil orelse Fd =:= [])) of
-                            true -> acr_net:acr_tcp_close(Fd);
+                            true -> (Pool ! {httppoolrelease, self(), ClaimNonce});
                             false -> nil
                         end,
                         nil;
                     false ->
-                        (Pool ! {httppoolclaim, self()}),
+                        case (not (Fd =:= nil orelse Fd =:= [])) of
+                            true -> (Pool ! {httppoolclaim, self(), ClaimNonce});
+                            false -> nil
+                        end,
                         pool_caller_exchange(Pool, Key, Fd, Host, Port, Method, Wire, IoMs)
                 end
             after 2000 ->

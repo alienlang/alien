@@ -2708,16 +2708,17 @@
          (pool-expire-entries (cdr entries) now stop)))
       (t (cons (car entries) (pool-expire-entries (cdr entries) now stop)))))
 
-  ;; Unclaimed checkouts expire so a timed-out or dead caller cannot strand an idle socket.
+  ;; Unclaimed checkouts are retained until reconciliation, release, or sweep expiry.
   ;; Each pending entry stores #(fd deadline claim-nonce) keyed by caller PID.
   (type HttpPoolPending (map (pid HttpPoolReply) (tuple i64 i64 i64)))
 
-  ;; Reclaims unclaimed checkout replies once their monotonic deadline has passed.
+  ;; Sweeps unclaimed checkouts 30 s after their deadline so queued claims have time to land.
+  ;; Checkout reconciliation, explicit release and graceful stop still close immediately.
   (def- pool-expire-pending ((pending HttpPoolPending) (keys (list (pid HttpPoolReply))) (now i64) (stop bool))
                             -> HttpPoolPending !io
     (if (null keys) pending
       (let ((entry (get pending (car keys))))
-        (if (or stop (fx<= (at entry 1) now))
+        (if (or stop (fx<= (fx+ (at entry 1) 30000000000) now))
           (progn
             (net/acr-tcp-close (at entry 0))
             (pool-expire-pending (del pending (car keys)) (cdr keys) now stop))
