@@ -165,184 +165,80 @@ pub mod acr_swim {
         make_swimprobe(sym("idle"), 0, "", None, 0)
     }
 
-    /// Copy of st with a new membership map.
+    /// Emit one SwimState construction, copying all fields not explicitly replaced by an update.
+    // macro
+    pub fn swim_copy_state(st: Val, updates: Val) -> Val {
+        let field_value = (|self_, field, xs| {
+            if xs.is_none() {
+                tail(field)
+            } else if al_eq(head(field), head(head(xs))) {
+                head(tail(head(xs)))
+            } else {
+                self_(self_, field, tail(xs))
+            }
+        });
+        let fields = (|self_, xs, acc| {
+            if xs.is_none() {
+                reverse(acc)
+            } else {
+                self_(self_, tail(xs), cons(field_value(field_value, head(xs), updates), acc))
+            }
+        });
+        vec![sym("make-swimstate"), unquote_splicing(fields(fields, vec![vec![sym("id"), sym("swimstate-id"), st], vec![sym("me"), sym("swimstate-me"), st], vec![sym("cfg"), sym("swimstate-cfg"), st], vec![sym("incarnation"), sym("swimstate-incarnation"), st], vec![sym("members"), sym("swimstate-members"), st], vec![sym("crdts"), sym("swimstate-crdts"), st], vec![sym("probe"), sym("swimstate-probe"), st], vec![sym("next-seq"), sym("swimstate-next-seq"), st], vec![sym("next-probe-ns"), sym("swimstate-next-probe-ns"), st], vec![sym("rng"), sym("swimstate-rng"), st], vec![sym("relays"), sym("swimstate-relays"), st], vec![sym("next-tick-ns"), sym("swimstate-next-tick-ns"), st], vec![sym("probe-cursor"), sym("swimstate-probe-cursor"), st]], None))]
+    }
+
+    /// Replace the membership map without changing other state.
     // local
     fn with_members(st: SwimState, m: HashMap<String, SwimMember>) -> SwimState {
-        make_swimstate(
-            swimstate_id(st),
-            swimstate_me(st),
-            swimstate_cfg(st),
-            swimstate_incarnation(st),
-            m,
-            swimstate_crdts(st),
-            swimstate_probe(st),
-            swimstate_next_seq(st),
-            swimstate_next_probe_ns(st),
-            swimstate_rng(st),
-            swimstate_relays(st),
-            swimstate_next_tick_ns(st),
-            swimstate_probe_cursor(st)
-        )
+        swim_copy_state(st, members(m))
     }
 
-    /// Copy of st with a new incarnation and membership map (self-refutation).
+    /// Commit the new incarnation and membership map together during self-refutation.
     // local
     fn with_inc_members(st: SwimState, inc: i64, m: HashMap<String, SwimMember>) -> SwimState {
-        make_swimstate(
-            swimstate_id(st),
-            swimstate_me(st),
-            swimstate_cfg(st),
-            inc,
-            m,
-            swimstate_crdts(st),
-            swimstate_probe(st),
-            swimstate_next_seq(st),
-            swimstate_next_probe_ns(st),
-            swimstate_rng(st),
-            swimstate_relays(st),
-            swimstate_next_tick_ns(st),
-            swimstate_probe_cursor(st)
-        )
+        swim_copy_state(st, incarnation(inc), members(m))
     }
 
-    /// Copy of st with a new CRDT map.
+    /// Replace the local CRDT map after a gossip merge or update.
     // local
     fn with_crdts(st: SwimState, cm: HashMap<String, crdt::Crdtval>) -> SwimState {
-        make_swimstate(
-            swimstate_id(st),
-            swimstate_me(st),
-            swimstate_cfg(st),
-            swimstate_incarnation(st),
-            swimstate_members(st),
-            cm,
-            swimstate_probe(st),
-            swimstate_next_seq(st),
-            swimstate_next_probe_ns(st),
-            swimstate_rng(st),
-            swimstate_relays(st),
-            swimstate_next_tick_ns(st),
-            swimstate_probe_cursor(st)
-        )
+        swim_copy_state(st, crdts(cm))
     }
 
-    /// Copy of st with a new probe record.
+    /// Replace the outstanding probe record.
     // local
     fn with_probe(st: SwimState, pr: SwimProbe) -> SwimState {
-        make_swimstate(
-            swimstate_id(st),
-            swimstate_me(st),
-            swimstate_cfg(st),
-            swimstate_incarnation(st),
-            swimstate_members(st),
-            swimstate_crdts(st),
-            pr,
-            swimstate_next_seq(st),
-            swimstate_next_probe_ns(st),
-            swimstate_rng(st),
-            swimstate_relays(st),
-            swimstate_next_tick_ns(st),
-            swimstate_probe_cursor(st)
-        )
+        swim_copy_state(st, probe(pr))
     }
 
-    /// Copy of st with a new PRNG state.
+    /// Advance the stored PRNG state.
     // local
     fn with_rng(st: SwimState, rng: i64) -> SwimState {
-        make_swimstate(
-            swimstate_id(st),
-            swimstate_me(st),
-            swimstate_cfg(st),
-            swimstate_incarnation(st),
-            swimstate_members(st),
-            swimstate_crdts(st),
-            swimstate_probe(st),
-            swimstate_next_seq(st),
-            swimstate_next_probe_ns(st),
-            rng,
-            swimstate_relays(st),
-            swimstate_next_tick_ns(st),
-            swimstate_probe_cursor(st)
-        )
+        swim_copy_state(st, rng(rng))
     }
 
-    /// Copy of st with a new relay table.
+    /// Replace the outstanding ping-req relays.
     // local
     fn with_relays(st: SwimState, rs: Vec<SwimRelay>) -> SwimState {
-        make_swimstate(
-            swimstate_id(st),
-            swimstate_me(st),
-            swimstate_cfg(st),
-            swimstate_incarnation(st),
-            swimstate_members(st),
-            swimstate_crdts(st),
-            swimstate_probe(st),
-            swimstate_next_seq(st),
-            swimstate_next_probe_ns(st),
-            swimstate_rng(st),
-            rs,
-            swimstate_next_tick_ns(st),
-            swimstate_probe_cursor(st)
-        )
+        swim_copy_state(st, relays(rs))
     }
 
-    /// Copy of st with new probe, sequence counter, next-probe deadline and PRNG state.
+    /// Record the probe, next sequence and deadline, and PRNG state for a new round.
     // local
     fn with_probe_round(st: SwimState, pr: SwimProbe, seq: i64, next_p: i64, rng: i64) -> SwimState {
-        make_swimstate(
-            swimstate_id(st),
-            swimstate_me(st),
-            swimstate_cfg(st),
-            swimstate_incarnation(st),
-            swimstate_members(st),
-            swimstate_crdts(st),
-            pr,
-            seq,
-            next_p,
-            rng,
-            swimstate_relays(st),
-            swimstate_next_tick_ns(st),
-            swimstate_probe_cursor(st)
-        )
+        swim_copy_state(st, probe(pr), next_seq(seq), next_probe_ns(next_p), rng(rng))
     }
 
-    /// Copy of st with a new round-robin probe cursor (id of the last probed member).
+    /// Advance the round-robin probe cursor to the last probed member.
     // local
     fn with_cursor(st: SwimState, c: String) -> SwimState {
-        make_swimstate(
-            swimstate_id(st),
-            swimstate_me(st),
-            swimstate_cfg(st),
-            swimstate_incarnation(st),
-            swimstate_members(st),
-            swimstate_crdts(st),
-            swimstate_probe(st),
-            swimstate_next_seq(st),
-            swimstate_next_probe_ns(st),
-            swimstate_rng(st),
-            swimstate_relays(st),
-            swimstate_next_tick_ns(st),
-            c
-        )
+        swim_copy_state(st, probe_cursor(c))
     }
 
-    /// Copy of st with a new monotonic next-tick deadline.
+    /// Set the monotonic deadline for the next tick.
     // local
     fn with_next_tick(st: SwimState, t_ns: i64) -> SwimState {
-        make_swimstate(
-            swimstate_id(st),
-            swimstate_me(st),
-            swimstate_cfg(st),
-            swimstate_incarnation(st),
-            swimstate_members(st),
-            swimstate_crdts(st),
-            swimstate_probe(st),
-            swimstate_next_seq(st),
-            swimstate_next_probe_ns(st),
-            swimstate_rng(st),
-            swimstate_relays(st),
-            t_ns,
-            swimstate_probe_cursor(st)
-        )
+        swim_copy_state(st, next_tick_ns(t_ns))
     }
 
     /// Advance a deterministic 31-bit linear congruential PRNG state (callers use only its high bits,

@@ -5977,7 +5977,7 @@
                       " in this unit")))))
 
 ;;; ---- shared __xat_ naming contract and the monomorphizer's static audits ----
-;;; The compiler lowers traits by monomorphization (src/xa_comp_analysis.aln): an impl method becomes the global
+;;; The compiler lowers traits by monomorphization (src/xa_comp_traits.aln): an impl method becomes the global
 ;;; `__xat_impl_<trait>_<type>_<method>` and each instance of a constrained generic becomes `<fn>__xat_<type>...`,
 ;;; every trait, type and method component lowercased and z-encoded (`[a-y0-9]` kept, `z` doubled, any other byte
 ;;; `z<hh>`), so the mangling is injective. The evaluator dispatches at run time instead, so it publishes the same
@@ -6182,7 +6182,7 @@
              (nm (if (fx>= base 0) (get smap (sym (cat "__data_base:" (str base)))) nil)))
         (if (stringp nm) nm "")))))
 
-;; Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_analysis.aln.
+;; Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_traits.aln.
 (def xae-xat-quote-ty (args) -> str
   (if (not (pairp args))
     ""
@@ -6621,7 +6621,7 @@
       "")
     t))
 
-;; The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_analysis.aln.
+;; The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_traits.aln.
 (def xae-xat-depth-cap () 16)
 
 ;; Adds the still unseen constrained generics one instance calls to the next breadth-first frontier.
@@ -11351,13 +11351,14 @@
     (cons (car hdr) (xae-mod-rw-hdr-tcons (cdr hdr) env nil))
     hdr))
 
-;; Flattens modules and imports into top-level qualified forms, emitting macro-time helper copies and __xa_mod_top wrappers.
-(def xae-mod-rw-top-list (outer-types forms env stk acc)
+;; Flattens modules and imports into top-level qualified forms, returning `(rewritten-forms . top-unqual)` so trait
+;; checks can reject unqualified top-level imports colliding with trait methods (including macro-generated traits).
+(def xae-mod-rw-top-list-u (outer-types forms env stk acc)
   (if (null forms)
     (if (null stk)
-      (reverse acc)
+      (cons (reverse acc) (at env 4))
       (let ((top (car stk)))
-        (xae-mod-rw-top-list outer-types (cdr top) (car top) (cdr stk) acc)))
+        (xae-mod-rw-top-list-u outer-types (cdr top) (car top) (cdr stk) acc)))
     (let ((f (car forms))
           (curmod (at env 0)))
       (if (and (pairp f) (symbolp (car f)))
@@ -11369,18 +11370,18 @@
                     (mfl (xae-mfl-module (cddr f)))
                     (menv (vec mname (at mrec 1) (at mrec 2) (at mrec 3) (map) (map) (at env 6) nil (cdr mfl) (car mfl)
                             (if (fx= (len (car mfl)) 0) (map) (xae-mfl-copyset (cddr f) (car mfl) (map))))))
-               (xae-mod-rw-top-list outer-types (cddr f) menv (cons (cons env (cdr forms)) stk) acc)))
+               (xae-mod-rw-top-list-u outer-types (cddr f) menv (cons (cons env (cdr forms)) stk) acc)))
             ((equal hn "import")
              (let* ((res (xae-mod-process-import f curmod (at env 1) (at env 4) (at env 5) (at env 6)))
                     (nenv (vec curmod (at env 1) (at env 2) (at env 3) (car res) (cdr res) (at env 6) nil (at env 8) (at env 9) (at env 10))))
-               (xae-mod-rw-top-list outer-types (cdr forms) nenv stk acc)))
+               (xae-mod-rw-top-list-u outer-types (cdr forms) nenv stk acc)))
             ((equal hn "export")
              (if (null curmod)
-               (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons f acc))
-               (xae-mod-rw-top-list outer-types (cdr forms) env stk acc)))
+               (xae-mod-rw-top-list-u outer-types (cdr forms) env stk (cons f acc))
+               (xae-mod-rw-top-list-u outer-types (cdr forms) env stk acc)))
             ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
              (let ((cp (xae-mod-rw-def-copy f env)))
-               (xae-mod-rw-top-list outer-types (cdr forms) env stk
+               (xae-mod-rw-top-list-u outer-types (cdr forms) env stk
                  (if (null cp)
                    (cons (xae-mod-rw-def-form f env) acc)
                    (cons cp (cons (xae-mod-rw-def-form f env) acc))))))
@@ -11397,7 +11398,7 @@
                                env
                                (xae-mod-env-mt env)))
                       (nbody (xae-mod-rw-exprs (cdr (cddr f)) mlex menv2)))
-                 (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons (cons 'defmacro (cons nfnm (cons ps nbody))) acc)))))
+                 (xae-mod-rw-top-list-u outer-types (cdr forms) env stk (cons (cons 'defmacro (cons nfnm (cons ps nbody))) acc)))))
             ((or (equal hn "struct") (equal hn "defstruct"))
              (let* ((hinfo (xae-parse-type-hdr (cadr f) "Struct error"))
                     (_pchk (if (xae-proper-list-p f) t (xae-raise "Struct error: malformed struct form")))
@@ -11409,13 +11410,13 @@
                     (_fchk (xae-validate-fields fields "Struct error" qname (map)))
                     (nhdr (xae-mod-rw-top-hdr (cadr f) curmod))
                     (nfs (xae-mod-rw-struct-fields fields tpset env nil)))
-               (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons (cons (car f) (cons nhdr nfs)) acc))))
+               (xae-mod-rw-top-list-u outer-types (cdr forms) env stk (cons (cons (car f) (cons nhdr nfs)) acc))))
             ((equal hn "data")
              (let* ((hinfo (xae-parse-type-hdr (cadr f) "Data error"))
                     (tpset (xae-tparam-set (at hinfo 2) (map)))
                     (nhdr (xae-mod-rw-top-hdr (cadr f) curmod))
                     (nvs (xae-mod-rw-data-vars (cddr f) curmod tpset env nil)))
-               (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons (cons 'data (cons nhdr nvs)) acc))))
+               (xae-mod-rw-top-list-u outer-types (cdr forms) env stk (cons (cons 'data (cons nhdr nvs)) acc))))
             ((equal hn "type")
              (if (not (fx= (xae-proper-list-len-loop f 0) 3))
                (xae-raise "Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
@@ -11423,20 +11424,24 @@
                       (tpset (xae-tparam-set (at hinfo 2) (map)))
                       (nhdr (xae-mod-rw-top-hdr (cadr f) curmod))
                       (nrhs (xae-mod-rw-type (nth 2 f) tpset env)))
-                 (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons (list 'type nhdr nrhs) acc)))))
+                 (xae-mod-rw-top-list-u outer-types (cdr forms) env stk (cons (list 'type nhdr nrhs) acc)))))
             ((equal hn "defvar")
              (xae-raise "Pure error: Alien is strictly pure; defvar is not supported"))
             ((equal hn "trait")
-             (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons (xae-mod-rw-trait-form f env) acc)))
+             (xae-mod-rw-top-list-u outer-types (cdr forms) env stk (cons (xae-mod-rw-trait-form f env) acc)))
             ((equal hn "impl")
-             (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons (xae-mod-rw-impl-form f env) acc)))
+             (xae-mod-rw-top-list-u outer-types (cdr forms) env stk (cons (xae-mod-rw-impl-form f env) acc)))
             (t
              (let* ((rw (xae-mod-rw-expr f (map) env))
                     (outf (if (null curmod) rw (list '__xa_mod_top curmod rw))))
-               (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons outf acc))))))
+               (xae-mod-rw-top-list-u outer-types (cdr forms) env stk (cons outf acc))))))
         (let* ((rw (xae-mod-rw-expr f (map) env))
                (outf (if (null curmod) rw (list '__xa_mod_top curmod rw))))
-          (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons outf acc)))))))
+          (xae-mod-rw-top-list-u outer-types (cdr forms) env stk (cons outf acc)))))))
+
+;; Flattens modules and imports into top-level qualified forms, returning only the rewritten form list.
+(def xae-mod-rw-top-list (outer-types forms env stk acc)
+  (car (xae-mod-rw-top-list-u outer-types forms env stk acc)))
 
 ;; Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
 ;; qualified: a trait declares itself under its module, and an impl defines its methods under the module that
@@ -11613,8 +11618,8 @@
             (t (xae-mod-top-decl-defs (cdr forms) modmap toptypes defs))))
         (xae-mod-top-decl-defs (cdr forms) modmap toptypes defs)))))
 
-;; Runs module collection, rewriting, and privacy-map construction, returning (rewritten-forms . privmap).
-(def xae-expand-modules-with-privs (forms)
+;; Runs module collection, rewriting, and privacy-map construction, returning `#(rewritten-forms privmap top-unqual)`.
+(def xae-expand-modules-with-privs-u (forms)
   (let* ((outer-types (xae-mod-prescan-types forms (map)))
          (mod-exptyps (xae-mod-prescan-mod-exptyps forms (map)))
          (col (xae-mod-collect-loop outer-types mod-exptyps forms (map) (map) (map) (map)))
@@ -11623,8 +11628,13 @@
          (topdefs (xae-mod-top-decl-defs forms modmap (at col 2) (at col 1)))
          (topmfl (if (fx= (len modmap) 0) (cons (map) nil) (xae-mfl-module forms)))
          (env0 (vec nil topdefs (at col 2) (at col 3) (map) (map) modmap nil (cdr topmfl) (car topmfl) (map)))
-         (rewritten (xae-mod-rw-top-list outer-types forms env0 nil nil)))
-    (cons rewritten privmap)))
+         (rwp (xae-mod-rw-top-list-u outer-types forms env0 nil nil)))
+    (vec (car rwp) privmap (cdr rwp))))
+
+;; Runs module collection, rewriting, and privacy-map construction, returning (rewritten-forms . privmap).
+(def xae-expand-modules-with-privs (forms)
+  (let ((r (xae-expand-modules-with-privs-u forms)))
+    (cons (at r 0) (at r 1))))
 
 ;; Expands all module/import forms and immediately enforces module export privacy.
 (def xae-expand-modules (forms)
@@ -12688,8 +12698,8 @@
     ((null xs) stk)
     (t (cons (cons in-pg xs) stk))))
 
-;; Rejects a user `defmacro` inside a top-level or module-level (progn ...), which macro collection never sees, with the
-;; compiler's message (`xa-umac-chk-progn-defmacro-loop`); macro-emitted progns are spliced and collected later.
+;; Rejects a user `defmacro`, `trait`, or `impl` inside a top-level or module-level `(progn ...)` with the compiler's
+;; diagnostic (`xa-umac-chk-progn-defmacro-loop`); macro-emitted progns are spliced and collected later.
 (def xae-mac-chk-progn-defmacro (stk)
   (if (not (pairp stk))
     t
@@ -12701,6 +12711,8 @@
           (cond
             ((and (car it) (equal hn "defmacro"))
              (xae-raise (cat "defmacro must be a top-level form, not inside (progn ...): " (format-sexp (cadr f)))))
+            ((and (car it) (or (equal hn "trait") (equal hn "impl")))
+             (xae-raise (cat "Trait error: " hn " must be a top-level form, not inside (progn ...)")))
             ((and (equal hn "module") (pairp (cddr f)))
              (xae-mac-chk-progn-defmacro (xae-mac-tag-forms (cddr f) (car it) rem)))
             ((equal hn "progn")
@@ -13471,22 +13483,33 @@
             (xae-mac-chk-fn-clash (cdr forms) mset)))
         (xae-mac-chk-fn-clash (cdr forms) mset)))))
 
+;; Iterates multi-wave macro expansion (up to 16 meta-passes), tracking every macro name defined in any wave and
+;; checking every wave's and final post-expansion traits against cumulative macros and unqualified imports.
+(def xae-mac-run-waves-acc (forms start-id pass-num seen-macs unqual) (!io !fs !net !exec !actors !jit !try)
+  (let* ((seen2 (xae-trait-macro-names forms seen-macs))
+         (_tchk (if (xae-has-trait-p forms)
+                  (progn
+                    (if (fx> (len seen2) 0) (xae-trait-chk-macros forms seen2) t)
+                    (if (fx> (len unqual) 0) (xae-trait-chk-unqual-imports forms unqual) t))
+                  t)))
+    (cond
+      ((not (xae-has-defmacro-p forms)) forms)
+      ((fx>= pass-num 16) (xae-raise "Macro expansion meta-pass limit exceeded (max 16)"))
+      (t
+       (let* ((all-mset (xae-mac-collect-set forms (map)))
+              (_clash (xae-mac-chk-fn-clash forms all-mset))
+              (blocked (xae-mac-blocked-closure forms all-mset))
+              (menv0 (xae-make-pure-env))
+              (menv1 (xae-genv-with-structs menv0 (xae-prescan-type-decls-soft forms (xae-genv-structs menv0)))))
+         (bind (menv mmap) (xae-mac-prep-wave forms blocked menv1 (map))
+           (if (fx= (len mmap) 0)
+             (xae-raise "Macro dependency cycle: no defmacro can expand without another active defmacro")
+             (bind (nforms nid _tot) (xae-mac-exp-top-loop forms mmap start-id (cons 0 (xae-mac-mg-collect (list forms) (map))) menv nil)
+               (xae-mac-run-waves-acc nforms nid (fx+ pass-num 1) seen2 unqual)))))))))
+
 ;; Iterates multi-wave macro expansion (up to 16 meta-passes) until no defmacro forms remain or a cycle is detected.
 (def xae-mac-run-waves (forms start-id pass-num) (!io !fs !net !exec !actors !jit !try)
-  (cond
-    ((not (xae-has-defmacro-p forms)) forms)
-    ((fx>= pass-num 16) (xae-raise "Macro expansion meta-pass limit exceeded (max 16)"))
-    (t
-     (let* ((all-mset (xae-mac-collect-set forms (map)))
-            (_clash (xae-mac-chk-fn-clash forms all-mset))
-            (blocked (xae-mac-blocked-closure forms all-mset))
-            (menv0 (xae-make-pure-env))
-            (menv1 (xae-genv-with-structs menv0 (xae-prescan-type-decls-soft forms (xae-genv-structs menv0)))))
-       (bind (menv mmap) (xae-mac-prep-wave forms blocked menv1 (map))
-         (if (fx= (len mmap) 0)
-           (xae-raise "Macro dependency cycle: no defmacro can expand without another active defmacro")
-           (bind (nforms nid _tot) (xae-mac-exp-top-loop forms mmap start-id (cons 0 (xae-mac-mg-collect (list forms) (map))) menv nil)
-             (xae-mac-run-waves nforms nid (fx+ pass-num 1)))))))))
+  (xae-mac-run-waves-acc forms start-id pass-num (map) (map)))
 
 ;; Pre-macro privacy audit checking that no form (including defmacro bodies) references another module's private symbols.
 (def xae-mod-chk-all-privs-pre (forms privmap)
@@ -15107,6 +15130,20 @@
                          (car hit) " in this unit")))))
     (t (xae-trait-chk-macros (cdr forms) mset))))
 
+;; Rejects any top-level `trait` whose method name is bound by an unqualified top-level `(import ...)` in `unqual`.
+(def xae-trait-chk-unqual-imports (forms unqual) -> bool
+  (cond
+    ((or (not (pairp forms)) (fx= (len unqual) 0)) t)
+    ((and (equal (xae-top-head (car forms)) "trait") (pairp (cdr (car forms))) (pairp (cadr (car forms)))
+          (symbolp (car (cadr (car forms)))))
+     (let ((hit (xae-trait-macro-hit-ms (cddr (car forms)) (string-downcase (str (car (cadr (car forms))))) unqual)))
+       (if (null hit)
+         (xae-trait-chk-unqual-imports (cdr forms) unqual)
+         (let ((qn (cdr (get unqual (car hit)))))
+           (xae-raise (cat "Trait error: method " (car hit) " of trait " (cdr hit) " collides with imported "
+                           qn " in this unit"))))))
+    (t (xae-trait-chk-unqual-imports (cdr forms) unqual))))
+
 ;; Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 ;; compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 (def xae-eval-program (forms0 genv) (!io !fs !net !exec !actors !jit !try)
@@ -15116,15 +15153,19 @@
          (hasmac (xae-has-defmacro-p forms))
          (_pv0 (if hasmac (xae-pvi-forms forms) (xae-prevalidate forms)))
          (hasm (xae-mod-has-forms-p forms))
-         (mpr (if hasm (xae-expand-modules-with-privs forms) (cons forms (map))))
-         (expanded0 (car mpr))
-         (privmap (cdr mpr))
+         (mres (if hasm (xae-expand-modules-with-privs-u forms) (vec forms (map) (map))))
+         (expanded0 (at mres 0))
+         (privmap (at mres 1))
+         (unqual (at mres 2))
          (_pchk0 (if hasm (xae-mod-chk-all-privs-pre expanded0 privmap) t))
+         (_tic (if (and (fx> (len unqual) 0) (xae-has-trait-p expanded0))
+                 (xae-trait-chk-unqual-imports expanded0 unqual)
+                 t))
          (_tmac (if (and hasmac (xae-has-trait-p expanded0))
                   (xae-trait-chk-macros expanded0 (xae-trait-macro-names expanded0 (map)))
                   t))
          (expanded1 (if (xae-has-defmacro-p expanded0)
-                      (xae-norm-f64-lits (xae-mac-run-waves expanded0 (+ (xae-mac-max-mg (list expanded0) 0) 1) 0))
+                      (xae-norm-f64-lits (xae-mac-run-waves-acc expanded0 (+ (xae-mac-max-mg (list expanded0) 0) 1) 0 (map) unqual))
                       expanded0))
          (expanded (if hasm (xae-mod-enforce-privs-loop (xae-mh-strip-loop expanded1 nil) privmap nil) expanded1))
          (_pv1 (if hasmac (xae-prevalidate expanded) t))

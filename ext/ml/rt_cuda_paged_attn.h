@@ -1048,12 +1048,13 @@ static CUfunction rt_pa_ensure_decode(RtState *st, RtPagedAttnState *pa, int bf1
  * because previously captured CUDA Graphs may still reference them. */
 static bool rt_pa_ensure_ws(RtState *st, RtPagedAttnState *pa, size_t need,
                             char *errcode, char *errbuf, size_t errsz) {
-    if (need <= pa->ws_bytes) return true;
+    if (pa->ws && need <= pa->ws_bytes) return true;
     if (st->cu.is_capturing) {
         rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz,
                       "paged attention split-KV workspace must be sized before CGRAPH_BEGIN (run one eager step first)");
         return false;
     }
+    size_t old_bytes = pa->ws_bytes;
     bool graphs_live = false;
     for (int g = 1; g < RT_MAX_CGRAPHS; ++g) graphs_live = graphs_live || st->cgraphs[g].in_use;
     if (!graphs_live && (pa->ws || pa->n_retired > 0)) {
@@ -1066,12 +1067,13 @@ static bool rt_pa_ensure_ws(RtState *st, RtPagedAttnState *pa, size_t need,
         pa->n_retired = 0;
         if (pa->ws) st->cu.cuMemFree_v2(pa->ws);
         pa->ws = 0;
+        pa->ws_bytes = 0;
     }
     if (pa->ws && pa->n_retired >= RT_PA_MAX_RETIRED) {
         rt_pa_set_err(errcode, "ERR_OOM", errbuf, errsz, "paged attention workspace retire list full");
         return false;
     }
-    size_t alloc = pa->ws_bytes ? pa->ws_bytes * 2u : (size_t)1 << 20;
+    size_t alloc = old_bytes ? old_bytes * 2u : (size_t)1 << 20;
     while (alloc < need) alloc *= 2u;
     CUdeviceptr p = 0;
     if (st->cu.cuMemAlloc_v2(&p, alloc) != CUDA_SUCCESS || !p) {

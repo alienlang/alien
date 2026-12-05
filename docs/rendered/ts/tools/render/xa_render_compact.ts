@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 106 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 99 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -48,6 +48,19 @@ function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROX
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
+/** Return true when symbol `x` equals any of the listed quoted symbols (evaluating `x` once). */
+// macro
+export function xarCsMSymIn(x: unknown, ...syms: readonly unknown[]): unknown {
+  const go = ((self, v, xs, acc) => {
+    if ((xs === null)) {
+      return reverse(acc);
+    } else {
+      return self(self, v, tail(xs), cons([sym("eq"), v, [sym("quote"), head(xs)]], acc));
+    }
+  });
+  return [sym("let"), [[sym("x#"), x]], [sym("or"), ...(go(go, sym("x#"), syms, null))]];
+}
+
 /**
  * Only aliases whose behaviour is identical for EVERY input (including ill-typed ones and
  * error messages) may be canonicalized: verified against the compiler.  The polymorphic
@@ -57,21 +70,16 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
  * ones silently accept, so rewriting one into the other would change behaviour.
  */
 export function xarCompactRenameBuiltin(hn: unknown): unknown {
-  if (al_equal(hn, "string-append")) {
-    return sym("cat");
-  } else if (al_equal(hn, "substring")) {
-    return sym("sub");
-  } else if (al_equal(hn, "map-get")) {
-    return sym("get");
-  } else if (al_equal(hn, "map-get-or")) {
-    return sym("get-or");
-  } else if (al_equal(hn, "map-has")) {
-    return sym("has");
-  } else if (al_equal(hn, "map-del")) {
-    return sym("del");
-  } else {
-    return null;
-  }
+  return xarPjtrMStrCase(
+    hn,
+    "string-append"(sym("cat")),
+    "substring"(sym("sub")),
+    "map-get"(sym("get")),
+    "map-get-or"(sym("get-or")),
+    "map-has"(sym("has")),
+    "map-del"(sym("del")),
+    else_(null)
+  );
 }
 
 /** Record a non-wildcard bound symbol in the compact rewriter's lexical shadow set. */
@@ -134,14 +142,6 @@ export function xarCompactParamsListCtx(ps: unknown, bound: unknown, stbl: unkno
 }
 
 /**
- * Convenience wrapper compacting parameter refinement predicates without symbol-table or module
- * context.
- */
-export function xarCompactParamsList(ps: unknown, bound: unknown, acc: unknown): unknown {
-  return xarCompactParamsListCtx(ps, bound, null, null, acc);
-}
-
-/**
  * Add all destructured binder variables of an `mv-let`/`bind` form to the compact rewriter's shadow
  * set.
  */
@@ -201,11 +201,6 @@ export function xarCompactExprListCtx(xs: unknown, bound: unknown, stbl: unknown
   } else {
     return xarCompactExprListCtx(tail(xs), bound, stbl, modCtx, cons(xarCompactExprCtx(head(xs), bound, stbl, modCtx), acc));
   }
-}
-
-/** Convenience wrapper compacting a list of expressions without symbol-table or module context. */
-export function xarCompactExprList(xs: unknown, bound: unknown, acc: unknown): unknown {
-  return xarCompactExprListCtx(xs, bound, null, null, acc);
 }
 
 /**
@@ -382,11 +377,6 @@ export function xarCompactRetRestCtx(rest: unknown, bound: unknown, stbl: unknow
   return xarCompactRetRestTp(rest, bound, stbl, null, modCtx);
 }
 
-/** Convenience wrapper compacting a function/lambda tail without symbol-table or module context. */
-export function xarCompactRetRest(rest: unknown, bound: unknown): unknown {
-  return xarCompactRetRestCtx(rest, bound, null, null);
-}
-
 /**
  * Quasiquote depth-aware walker for AST compact rewriting (Sol-5):
  * never rewrites heads or keywords inside quasiquoted data; only rewrites active unquoted code at depth 1.
@@ -500,14 +490,6 @@ export function xarCompactExprCtx(expr: unknown, bound: unknown, stbl: unknown, 
 }
 
 /**
- * Convenience wrapper running AST-level compact canonicalization with no symbol-table or module
- * context.
- */
-export function xarCompactExpr(expr: unknown, bound: unknown): unknown {
-  return xarCompactExprCtx(expr, bound, null, null);
-}
-
-/**
  * Canonicalize top-level declarations (`defun`->`def`, `defun-local`->`def-`, `defstruct`->`struct`)
  * with top-level shadow bindings seeded in `top-bound`.
  */
@@ -592,11 +574,6 @@ export function xarCompactTopFormCtx(f: unknown, stbl: unknown, modCtx: unknown)
   return xarCompactTopFormCtxB(f, new Map(), stbl, modCtx);
 }
 
-/** Convenience wrapper canonicalizing a single top-level form without symbol-table or module context. */
-export function xarCompactTopForm(f: unknown): unknown {
-  return xarCompactTopFormCtx(f, null, null);
-}
-
 /** Inner loop for `xar-compact-forms-ctx` carrying top-level shadow bindings across forms. */
 export function xarCompactFormsCtxLoop(forms: unknown, topBound: unknown, stbl: unknown, modCtx: unknown, acc: unknown): unknown {
   if ((forms === null)) {
@@ -618,11 +595,6 @@ export function xarCompactFormsCtxLoop(forms: unknown, topBound: unknown, stbl: 
  */
 export function xarCompactFormsCtx(forms: unknown, stbl: unknown, modCtx: unknown, acc: unknown): unknown {
   return xarCompactFormsCtxLoop(forms, xarCsCollectTopfns(forms), stbl, modCtx, acc);
-}
-
-/** Convenience wrapper canonicalizing a form list without symbol-table or module context. */
-export function xarCompactForms(forms: unknown, acc: unknown): unknown {
-  return xarCompactFormsCtx(forms, null, null, acc);
 }
 
 /**
@@ -1443,12 +1415,7 @@ export function xarCsCloseFrame(stk: unknown): unknown {
       if ((al_eq(pk, sym("expr")) &&
         (al_at(par, 1n) >= 1n) &&
         (al_at(par, 5n) === null) &&
-        (!(al_eq(fk, sym("params")) ||
-          al_eq(fk, sym("param-pair")) ||
-          al_eq(fk, sym("bnd")) ||
-          al_eq(fk, sym("bnds")) ||
-          al_eq(fk, sym("bnds-star")) ||
-          al_eq(fk, sym("pat")))))) {
+        (!(al_truthy(xarCsMSymIn(fk, params, paramPair, bnd, bnds, bndsStar, pat)))))) {
         return rem;
       } else {
         const fextra = al_at(fr, 4n);
@@ -1458,20 +1425,10 @@ export function xarCsCloseFrame(stk: unknown): unknown {
         const pextra = al_at(par, 4n);
         const pctx = (al_eq(al_at(par, 5n), sym("ret-ty")) ? null : al_at(par, 5n));
         const pqq = al_at(par, 6n);
-        const npar = (al_eq(fk, sym("params")) ? (
-          al_eq(pk, sym("bind"))
-            ? [pk, pidx, pq, pbound, fextra, pctx, pqq]
-            : [pk, pidx, pq, fextra, pextra, pctx, pqq]
-        ) : (al_eq(fk, sym("param-pair")) ? (
-          (al_eq(pk, sym("params")) || al_eq(pk, sym("bnd")))
-            ? [pk, pidx, pq, pbound, fextra, pctx, pqq]
-            : [pk, pidx, pq, pbound, pextra, pctx, pqq]
-        ) : (al_eq(fk, sym("bnd")) ? (al_eq(pk, sym("bnds")) ? [pk, pidx, pq, pbound, fextra, pctx, pqq] : (al_eq(pk, sym("bnds-star")) ? [pk, pidx, pq, fextra, fextra, pctx, pqq] : [pk, pidx, pq, pbound, pextra, pctx, pqq])) : ((al_eq(fk, sym("bnds")) || al_eq(fk, sym("bnds-star"))) ? (
-          (al_eq(pk, sym("let")) || al_eq(pk, sym("par-let")) || al_eq(pk, sym("let*")))
-            ? [pk, pidx, pq, fextra, pextra, pctx, pqq]
-            : [pk, pidx, pq, pbound, pextra, pctx, pqq]
-        ) : (al_eq(fk, sym("pat")) ? (al_eq(pk, sym("match-cl")) ? [pk, pidx, pq, fextra, pextra, pctx, pqq] : (al_eq(pk, sym("pat")) ? [pk, pidx, pq, pbound, fextra, pctx, pqq] : [pk, pidx, pq, pbound, pextra, pctx, pqq])) : [pk, pidx, pq, pbound, pextra, pctx, pqq])))));
-        return cons(npar, tail(rem));
+        const nb = ((al_eq(fk, sym("params")) && (!(al_eq(pk, sym("bind"))))) ? fextra : ((al_eq(fk, sym("bnd")) && al_eq(pk, sym("bnds-star"))) ? fextra : ((al_truthy(xarCsMSymIn(fk, bnds, bndsStar)) &&
+          al_truthy(xarCsMSymIn(pk, let_, parLet, letStar))) ? fextra : ((al_eq(fk, sym("pat")) && al_eq(pk, sym("match-cl"))) ? fextra : pbound))));
+        const ne = ((al_eq(fk, sym("params")) && al_eq(pk, sym("bind"))) ? fextra : ((al_eq(fk, sym("param-pair")) && al_truthy(xarCsMSymIn(pk, params, bnd))) ? fextra : ((al_eq(fk, sym("bnd")) && al_truthy(xarCsMSymIn(pk, bnds, bndsStar))) ? fextra : ((al_eq(fk, sym("pat")) && al_eq(pk, sym("pat"))) ? fextra : pextra))));
+        return cons([pk, pidx, pq, nb, ne, pctx, pqq], tail(rem));
       }
     }
   }
@@ -1617,58 +1574,10 @@ export function xarCsHandleAtom(src: unknown, i: unknown, end: unknown, n: unkno
       } else if ((al_eq(fk, sym("expr")) && (fidx === 0n))) {
         const hn = xarCsDecodeSym(src, i, end);
         const isBar = xarCsBarTokP(src, i, end);
-        if ((al_equal(hn, "quote") || al_equal(hn, "export") || al_equal(hn, "import"))) {
+        if (al_truthy(xarPjtrMStrIn(hn, "quote", "export", "import"))) {
           return [cons([fk, 1n, 1n, fbound, fextra, null, 0n], rem), spanStart, out];
         } else if (al_equal(hn, "quasiquote")) {
           return [cons([sym("qq"), 1n, 0n, fbound, fextra, null, 1n], rem), spanStart, out];
-        } else if (al_truthy(xarStrEq2(hn, "defun", "def"))) {
-          const nfr = [sym("defun"), 1n, 0n, fbound, fextra, null, 0n];
-          if (((!al_truthy(isBar)) && al_equal(hn, "defun"))) {
-            return [cons(nfr, rem), end, xarCsEmit(src, spanStart, i, "def", out)];
-          } else {
-            return [cons(nfr, rem), spanStart, out];
-          }
-        } else if (al_truthy(xarStrEq2(hn, "defun-local", "def-"))) {
-          const nfr = [sym("defun"), 1n, 0n, fbound, fextra, null, 0n];
-          if (((!al_truthy(isBar)) && al_equal(hn, "defun-local"))) {
-            return [cons(nfr, rem), end, xarCsEmit(src, spanStart, i, "def-", out)];
-          } else {
-            return [cons(nfr, rem), spanStart, out];
-          }
-        } else if (al_equal(hn, "defmacro")) {
-          return [cons([sym("defun"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
-        } else if (al_equal(hn, "lambda")) {
-          return [cons([sym("lambda"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
-        } else if (al_equal(hn, "let")) {
-          return [cons([sym("let"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
-        } else if (al_equal(hn, "par-let")) {
-          return [cons([sym("par-let"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
-        } else if (al_equal(hn, "let*")) {
-          return [cons([sym("let*"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
-        } else if (al_truthy(xarStrEq2(hn, "mv-let", "bind"))) {
-          const nfr = [sym("bind"), 1n, 0n, fbound, fbound, null, 0n];
-          if (((!al_truthy(isBar)) && al_equal(hn, "mv-let"))) {
-            return [cons(nfr, rem), end, xarCsEmit(src, spanStart, i, "bind", out)];
-          } else {
-            return [cons(nfr, rem), spanStart, out];
-          }
-        } else if (al_equal(hn, "case")) {
-          return [cons([sym("case"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
-        } else if (al_equal(hn, "match")) {
-          return [cons([sym("match"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
-        } else if (al_equal(hn, "recv-match")) {
-          return [cons([sym("recv-match"), 1n, 0n, fbound, fextra, null, 0n], rem), spanStart, out];
-        } else if (al_truthy(xarStrEq2(hn, "defstruct", "struct"))) {
-          const nfr = [sym("struct"), 1n, 1n, fbound, fextra, null, 0n];
-          if (((!al_truthy(isBar)) && al_equal(hn, "defstruct"))) {
-            return [cons(nfr, rem), end, xarCsEmit(src, spanStart, i, "struct", out)];
-          } else {
-            return [cons(nfr, rem), spanStart, out];
-          }
-        } else if (al_equal(hn, "data")) {
-          return [cons([sym("struct"), 1n, 1n, fbound, fextra, null, 0n], rem), spanStart, out];
-        } else if (al_equal(hn, "type")) {
-          return [cons([sym("struct"), 1n, 1n, fbound, fextra, null, 0n], rem), spanStart, out];
         } else if (al_equal(hn, "make-map")) {
           const nfr = [sym("expr"), 1n, 0n, fbound, fextra, null, 0n];
           if (((!al_truthy(isBar)) &&
@@ -1683,6 +1592,57 @@ export function xarCsHandleAtom(src: unknown, i: unknown, end: unknown, n: unkno
             return [cons(nfr, rem), end, xarCsEmit(src, spanStart, i, "map", out)];
           } else {
             return [cons(nfr, rem), spanStart, out];
+          }
+        } else if (al_truthy(xarPjtrMStrIn(
+          hn,
+          "defun",
+          "def",
+          "defun-local",
+          "def-",
+          "defmacro",
+          "lambda",
+          "let",
+          "par-let",
+          "let*",
+          "mv-let",
+          "bind",
+          "case",
+          "match",
+          "recv-match",
+          "defstruct",
+          "struct",
+          "data",
+          "type"
+        ))) {
+          const nfr = xarPjtrMStrCase(
+            hn,
+            ("defun"("def", "defun-local", "def-", "defmacro"))([sym("defun"), 1n, 0n, fbound, fextra, null, 0n]),
+            "lambda"([sym("lambda"), 1n, 0n, fbound, fextra, null, 0n]),
+            "let"([sym("let"), 1n, 0n, fbound, fextra, null, 0n]),
+            "par-let"([sym("par-let"), 1n, 0n, fbound, fextra, null, 0n]),
+            "let*"([sym("let*"), 1n, 0n, fbound, fextra, null, 0n]),
+            "mv-let"("bind")([sym("bind"), 1n, 0n, fbound, fbound, null, 0n]),
+            "case"([sym("case"), 1n, 0n, fbound, fextra, null, 0n]),
+            "match"([sym("match"), 1n, 0n, fbound, fextra, null, 0n]),
+            "recv-match"([sym("recv-match"), 1n, 0n, fbound, fextra, null, 0n]),
+            else_([sym("struct"), 1n, 1n, fbound, fextra, null, 0n])
+          );
+          const rep = (
+            al_truthy(isBar)
+              ? null
+              : xarPjtrMStrCase(
+                hn,
+                "defun"("def"),
+                "defun-local"("def-"),
+                "mv-let"("bind"),
+                "defstruct"("struct"),
+                else_(null)
+              )
+          );
+          if ((rep === null)) {
+            return [cons(nfr, rem), spanStart, out];
+          } else {
+            return [cons(nfr, rem), end, xarCsEmit(src, spanStart, i, rep, out)];
           }
         } else {
           const nfr = [sym("expr"), 1n, 0n, fbound, fextra, null, 0n];
@@ -1758,14 +1718,6 @@ export function xarCsLoopAnn(src: unknown, idx: unknown, n: unknown, topfns: unk
       return xarCsLoopAnn(src, end, n, topfns, nstk, null, nspan, nout, annotate, rem0);
     }
   }
-}
-
-/**
- * Single-pass streaming source rewriter preserving comments, whitespace, and indentation while
- * canonicalizing exact aliases (without annotations).
- */
-export function xarCsLoop(src: unknown, idx: unknown, n: unknown, topfns: unknown, stk: unknown, pending: unknown, spanStart: unknown, out: unknown): unknown {
-  return xarCsLoopAnn(src, idx, n, topfns, stk, pending, spanStart, out, null, null);
 }
 
 /**

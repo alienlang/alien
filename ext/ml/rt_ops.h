@@ -3219,6 +3219,18 @@ static void rt_gemv_f32_nrange(const float * __restrict__ A, const float * __res
             _mm512_storeu_ps(C + jc + 64, r4);  _mm512_storeu_ps(C + jc + 80, r5);
             _mm512_storeu_ps(C + jc + 96, r6);  _mm512_storeu_ps(C + jc + 112, r7);
         }
+        /* Worker shards often have 64 or 96 columns left. Reuse each broadcast across four vectors. */
+        if (jc + 64 <= n1) {
+            __m512 r[4] = {0};
+            for (int64_t k = 0; k < K; ++k) {
+                const float *bk = B + k * N + jc;
+                __m512 va = _mm512_set1_ps(A[k]);
+                for (int c = 0; c < 4; ++c)
+                    r[c] = _mm512_fmadd_ps(va, _mm512_loadu_ps(bk + 16 * c), r[c]);
+            }
+            for (int c = 0; c < 4; ++c) _mm512_storeu_ps(C + jc + 16 * c, r[c]);
+            jc += 64;
+        }
         for (; jc + 32 <= n1; jc += 32) {
             __m512 r0 = _mm512_setzero_ps(), r1 = _mm512_setzero_ps();
             for (int64_t k = 0; k < K; ++k) {
@@ -4140,6 +4152,20 @@ static inline float rt_avx512_hsum_ps(__m512 v) {
     s4 = _mm_add_ss(s4, shuf);
     return _mm_cvtss_f32(s4);
 }
+
+/* Reduce four dot products with the same addition tree as rt_avx512_hsum_ps.
+ * Fold quarters 0+2 and 1+3, then keep one sum per 128-bit lane in dot order. */
+static inline __m128 rt_avx512_hsum4_ps(__m512 a, __m512 b, __m512 c, __m512 d) {
+    __m512 ab = _mm512_add_ps(_mm512_shuffle_f32x4(a, b, _MM_SHUFFLE(1, 0, 1, 0)),
+                               _mm512_shuffle_f32x4(a, b, _MM_SHUFFLE(3, 2, 3, 2)));
+    __m512 cd = _mm512_add_ps(_mm512_shuffle_f32x4(c, d, _MM_SHUFFLE(1, 0, 1, 0)),
+                               _mm512_shuffle_f32x4(c, d, _MM_SHUFFLE(3, 2, 3, 2)));
+    __m512 v = _mm512_add_ps(_mm512_shuffle_f32x4(ab, cd, _MM_SHUFFLE(2, 0, 2, 0)),
+                              _mm512_shuffle_f32x4(ab, cd, _MM_SHUFFLE(3, 1, 3, 1)));
+    v = _mm512_add_ps(v, _mm512_shuffle_ps(v, v, _MM_SHUFFLE(2, 3, 0, 1)));
+    v = _mm512_add_ps(v, _mm512_shuffle_ps(v, v, _MM_SHUFFLE(1, 0, 3, 2)));
+    return _mm512_castps512_ps128(_mm512_maskz_compress_ps(0x1111u, v));
+}
 #endif
 
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
@@ -4532,6 +4558,47 @@ typedef struct {
 } RtQgemmTask;
 
 #if defined(__AVX512F__)
+/* Reuse each converted weight for two leftover rows, keeping the canonical Q8 reduction. */
+static inline void rt_qgemm_q8_pair(const RtQgemmTask *t, const int8_t *w0, const int8_t *w1,
+                                    const int8_t *w2, const int8_t *w3, int64_t row, int64_t col) {
+    int64_t k = t->k;
+    const float *a = t->a + row * k, *b = a + k;
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+    __m512 b0 = _mm512_setzero_ps(), b1 = _mm512_setzero_ps(), b2 = _mm512_setzero_ps(), b3 = _mm512_setzero_ps();
+    int64_t j = 0;
+    for (; j + 16 <= k; j += 16) {
+        __m512 av = _mm512_loadu_ps(a + j), bv = _mm512_loadu_ps(b + j);
+#define RT_Q8_PAIR_STEP(c) do { \
+        __m512 wv = rt_q8_w16_ps(w##c + j); \
+        a##c = _mm512_fmadd_ps(av, wv, a##c); \
+        b##c = _mm512_fmadd_ps(bv, wv, b##c); \
+    } while (0)
+        RT_Q8_PAIR_STEP(0); RT_Q8_PAIR_STEP(1); RT_Q8_PAIR_STEP(2); RT_Q8_PAIR_STEP(3);
+#undef RT_Q8_PAIR_STEP
+    }
+    float aa0 = rt_avx512_hsum_ps(a0), aa1 = rt_avx512_hsum_ps(a1);
+    float aa2 = rt_avx512_hsum_ps(a2), aa3 = rt_avx512_hsum_ps(a3);
+    float bb0 = rt_avx512_hsum_ps(b0), bb1 = rt_avx512_hsum_ps(b1);
+    float bb2 = rt_avx512_hsum_ps(b2), bb3 = rt_avx512_hsum_ps(b3);
+    for (; j < k; ++j) {
+        float av = a[j], bv = b[j];
+#define RT_Q8_PAIR_TAIL(c) do { \
+        float wv = (float)w##c[j]; \
+        aa##c = fmaf(av, wv, aa##c); \
+        bb##c = fmaf(bv, wv, bb##c); \
+    } while (0)
+        RT_Q8_PAIR_TAIL(0); RT_Q8_PAIR_TAIL(1); RT_Q8_PAIR_TAIL(2); RT_Q8_PAIR_TAIL(3);
+#undef RT_Q8_PAIR_TAIL
+    }
+    float *oa = t->out + row * t->n + col, *ob = oa + t->n;
+#define RT_Q8_PAIR_STORE(c) do { \
+    oa[c] = rt_scale_q8_dot(aa##c, t->sw[col + c], a, w##c, k); \
+    ob[c] = rt_scale_q8_dot(bb##c, t->sw[col + c], b, w##c, k); \
+} while (0)
+    RT_Q8_PAIR_STORE(0); RT_Q8_PAIR_STORE(1); RT_Q8_PAIR_STORE(2); RT_Q8_PAIR_STORE(3);
+#undef RT_Q8_PAIR_STORE
+}
+
 /* Reduces eight 16-lane int32 vectors to their eight lane totals (result lane c = sum of v_c) with an
  * unpack/shuffle transpose tree: about 24 ops instead of eight separate horizontal sums. Integer
  * addition is associative, so the totals are exactly the per-vector sums. AVX-512F only (no DQ). */
@@ -4938,6 +5005,11 @@ static void rt_qgemm_worker(void *arg, int tid, int nthreads) {
                     o3[1] = rt_scale_q8_dot(r31, sw1, ar3, w1, k);
                     o3[2] = rt_scale_q8_dot(r32, sw2, ar3, w2, k);
                     o3[3] = rt_scale_q8_dot(r33, sw3, ar3, w3, k);
+                }
+                /* Short dots do not amortize the two-row tile's setup and reduction. */
+                if (k >= 512 && m - mi >= 2) {
+                    rt_qgemm_q8_pair(t, w0, w1, w2, w3, mi, ni);
+                    mi += 2;
                 }
                 for (; mi < m; ++mi) {
                     /* Leftover rows use the same single-accumulator tree as the 4x4 microkernel
@@ -5645,13 +5717,12 @@ static void rt_kv_copy_worker(void *arg, int tid, int nthreads) {
     }
 }
 
-static void rt_kv_write_worker(void *arg, int tid, int nthreads) {
-    RtKvApplyTask *t = (RtKvApplyTask *)arg;
+/* Copy each validated K/V head as one contiguous row; fixed sizes inline SIMD copies. */
+static inline void rt_kv_write_range(RtKvApplyTask *t, int tid, int nthreads, int64_t D) {
     int64_t i0 = (t->num_tokens * tid) / nthreads;
     int64_t i1 = (t->num_tokens * (tid + 1)) / nthreads;
     int64_t H = t->n_kv_heads;
     int64_t S = t->block_size;
-    int64_t D = t->head_dim;
     size_t head_bytes = (size_t)D * sizeof(float);
     for (int64_t tok = i0; tok < i1; ++tok) {
         int64_t phys = (int64_t)t->slot_map[2 * tok + 0];
@@ -5663,6 +5734,18 @@ static void rt_kv_write_worker(void *arg, int tid, int nthreads) {
             memcpy(t->v_pool + dst_off, t->v_new + src_off, head_bytes);
         }
     }
+}
+
+static void rt_kv_write_worker(void *arg, int tid, int nthreads) {
+    RtKvApplyTask *t = (RtKvApplyTask *)arg;
+    if (t->num_tokens <= 8) {
+        switch (t->head_dim) {
+            case 32: rt_kv_write_range(t, tid, nthreads, 32); return;
+            case 64: rt_kv_write_range(t, tid, nthreads, 64); return;
+            case 128: rt_kv_write_range(t, tid, nthreads, 128); return;
+        }
+    }
+    rt_kv_write_range(t, tid, nthreads, t->head_dim);
 }
 
 static bool rt_op_kv_pool_apply(RtState *st,
@@ -5781,7 +5864,20 @@ static bool rt_op_kv_pool_apply(RtState *st,
 
         slot_map = (const int32_t *)ssm->host_ptr;
         int64_t total_slots = B * S;
-        if (total_slots <= 16777216) {
+        /* Decode and short verification batches can validate locally without allocating a table. */
+        if (num_tokens <= 8) {
+            int64_t seen[8];
+            for (int64_t tok = 0; tok < num_tokens; ++tok) {
+                int64_t phys = slot_map[2 * tok], off = slot_map[2 * tok + 1];
+                if (phys < 0 || phys >= B || off < 0 || off >= S)
+                    return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "slot_map (phys_blk, slot_off) out of bounds");
+                int64_t flat = phys * S + off;
+                for (int64_t j = 0; j < tok; ++j)
+                    if (seen[j] == flat)
+                        return rt_op_err(errcode, errbuf, errsz, "ALIAS_ERR", "duplicate (phys_blk, slot_off) in slot_map");
+                seen[tok] = flat;
+            }
+        } else if (total_slots <= 16777216) {
             size_t nwords = (size_t)((total_slots + 63) / 64);
             uint64_t *used_bits = (uint64_t *)calloc(nwords, sizeof(uint64_t));
             if (!used_bits)
@@ -5950,10 +6046,11 @@ static inline void rt_dot4_f32_vec(const float *q, const float *k0, const float 
         v2 = _mm512_add_ps(v2, _mm512_mul_ps(vq, _mm512_loadu_ps(k2 + i)));
         v3 = _mm512_add_ps(v3, _mm512_mul_ps(vq, _mm512_loadu_ps(k3 + i)));
     }
-    a0 = rt_avx512_hsum_ps(v0);
-    a1 = rt_avx512_hsum_ps(v1);
-    a2 = rt_avx512_hsum_ps(v2);
-    a3 = rt_avx512_hsum_ps(v3);
+    __m128 sums = rt_avx512_hsum4_ps(v0, v1, v2, v3);
+    a0 = _mm_cvtss_f32(sums);
+    a1 = _mm_cvtss_f32(_mm_shuffle_ps(sums, sums, _MM_SHUFFLE(1, 1, 1, 1)));
+    a2 = _mm_cvtss_f32(_mm_movehl_ps(sums, sums));
+    a3 = _mm_cvtss_f32(_mm_shuffle_ps(sums, sums, _MM_SHUFFLE(3, 3, 3, 3)));
 #elif defined(__AVX2__)
     __m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps();
     __m256 v2 = _mm256_setzero_ps(), v3 = _mm256_setzero_ps();
@@ -6102,7 +6199,33 @@ static void rt_paged_attn_head_f64(const float *q_row, const float *k_pool, cons
 /* Check every score: a finite block maximum can hide a negative overflow or mask. */
 static inline bool rt_paged_scores_finite(const float *scores, int64_t len, float *blk_max) {
     float m = -INFINITY;
-    for (int64_t i = 0; i < len; ++i) {
+    int64_t i = 0;
+#if defined(__AVX512F__)
+    if (len >= 16) {
+        const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
+        const __m512i inf_bits = _mm512_set1_epi32(0x7F800000);
+        __m512 vmax = _mm512_set1_ps(-INFINITY);
+        for (; i + 16 <= len; i += 16) {
+            __m512 s = _mm512_loadu_ps(scores + i);
+            __m512i mag = _mm512_and_si512(_mm512_castps_si512(s), abs_mask);
+            if (_mm512_cmp_epi32_mask(mag, inf_bits, _MM_CMPINT_GE)) return false;
+            vmax = _mm512_max_ps(vmax, s);
+        }
+        m = _mm512_reduce_max_ps(vmax);
+        if (m == 0.0f) {
+            /* Ties between signed zeros keep the first score, as in the scalar scan. */
+            for (int64_t j = 0; j < i; j += 16) {
+                __m512 s = _mm512_loadu_ps(scores + j);
+                unsigned zeros = _mm512_cmp_ps_mask(s, _mm512_setzero_ps(), _CMP_EQ_OQ);
+                if (zeros) {
+                    m = scores[j + __builtin_ctz(zeros)];
+                    break;
+                }
+            }
+        }
+    }
+#endif
+    for (; i < len; ++i) {
         float s = scores[i];
         if (!isfinite(s)) return false;
         if (s > m) m = s;
@@ -6216,10 +6339,7 @@ static inline void rt_paged_attn_head(const float *q_row, const float *k_pool, c
                                   _mm512_mul_ps(vq1, _mm512_loadu_ps(k3 + 16))),
                     _mm512_add_ps(_mm512_mul_ps(vq2, _mm512_loadu_ps(k3 + 32)),
                                   _mm512_mul_ps(vq3, _mm512_loadu_ps(k3 + 48))));
-                scores[ti + 0] = rt_avx512_hsum_ps(d0) * scale;
-                scores[ti + 1] = rt_avx512_hsum_ps(d1) * scale;
-                scores[ti + 2] = rt_avx512_hsum_ps(d2) * scale;
-                scores[ti + 3] = rt_avx512_hsum_ps(d3) * scale;
+                _mm_storeu_ps(scores + ti, _mm_mul_ps(rt_avx512_hsum4_ps(d0, d1, d2, d3), _mm_set1_ps(scale)));
             }
             for (; ti < blk_len; ++ti) {
                 const float *k0 = k_blk + ti * 64;

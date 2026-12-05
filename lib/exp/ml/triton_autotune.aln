@@ -519,6 +519,8 @@
                                         (cat "ptxas: " (str (cdr mr))) 0.0)
                 (let* ((pstats (nth 0 (cdr mr)))
                        (sstats (nth 1 (cdr mr)))
+                       ;; The telemetry is already parsed, so drop this candidate's private scratch dir.
+                       (_rm (sh/rm-rf (sh/dirname (nth 2 (cdr mr)))))
                        (threads (ir/gir-block-size k))
                        (occ (compute-sm-occupancy arch threads
                                                   (ptxasstats-regs pstats)

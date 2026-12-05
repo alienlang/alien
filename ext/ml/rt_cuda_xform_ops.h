@@ -11,9 +11,10 @@
  * Float tensors may be f32 or bf16 independently (math is f32); index tensors i32 or i64.
  * Pointer tokens are "<handle>" or "<handle>+<element offset>"; "0" means absent (optional).
  * Every access is bounds-checked against the slot; int shape arguments are capped at 2^30.
- * Alias-safe in place: SOFTMAX y=x, SOFTMAX_BWD dx=dy, XENT dlogits=logits, RMSNORM_BWD dx=dy|dres|x,
- * ROPE out_g=in_g (same layout/stride), SWIGLU_FWD y=gate|up (ld_in == F), SWIGLU_BWD, ACT_BWD dx=dy.
- * Other overlapping outputs (ATTN_*, KV_APPEND, EMBED_*, ROPE re-layouts) are rejected with ERR_INVALID_ARG.
+ * Exact elementwise aliases are supported, for example SOFTMAX y=x, XENT dlogits=logits,
+ * BIAS_ACT y=x, CAST dst=src, and ROPE out_g=in_g with matching layout and stride.
+ * Shifted writes and aliases with shared inputs (such as biases and optimizer state) are rejected.
+ * XFORM_GEMM requires an output view disjoint from both input views.
  *
  *   XFORM_RMSNORM_FWD x w y inv_rms M D eps
  *   XFORM_RESIDUAL_RMSNORM_FWD x r rbias w xsum y inv_rms M D eps
@@ -17608,16 +17609,25 @@ static bool rt_xf_overlaps(const XfArg *a, int64_t na, const XfArg *b, int64_t n
     return a0 < b1 && b0 < a1;
 }
 
-/* For two token-major views of one slot with the same row stride ld, each touching cols [0, w) of
- * T rows from its base: true iff some element is shared (column windows collide modulo ld). */
+/* Equal-stride rectangular views can share a backing slot without sharing any elements.
+ * Test both neighboring row alignments, but only for row deltas that actually exist. */
 static bool rt_xf_strided_overlap(const XfArg *a, const XfArg *b, int64_t ld, int64_t w, int64_t T) {
-    if (!a->present || !b->present || a->slot != b->slot || a->dt != b->dt) return rt_xf_overlaps(a, T * ld, b, T * ld);
-    int64_t es = (int64_t)rt_dtype_size(a->dt);
-    int64_t diff = ((int64_t)b->ptr - (int64_t)a->ptr) / es;
-    if (diff < 0) diff = -diff;
-    if (diff >= T * ld + w) return false;
-    int64_t dl = diff % ld;
-    return dl < w || dl > ld - w;
+    if (!a->present || !b->present || a->slot != b->slot) return false;
+    uint64_t delta = a->ptr < b->ptr ? b->ptr - a->ptr : a->ptr - b->ptr;
+    uint64_t diff = delta / rt_dtype_size(a->dt);
+    uint64_t rows = diff / (uint64_t)ld;
+    int64_t rem = (int64_t)(diff % (uint64_t)ld);
+    return (rows < (uint64_t)T && rem < w) || (rows + 1 < (uint64_t)T && ld - rem < w);
+}
+
+/* Elementwise and row-local kernels can overwrite an input only with an exact view. */
+static bool rt_xf_check_exact_alias(const char *verb, const XfArg *out, int64_t n,
+                                    const XfArg *in, int64_t ni, bool exact_allowed,
+                                    char *errcode, char *errbuf, size_t errsz) {
+    if (!rt_xf_overlaps(out, n, in, ni) ||
+        (exact_allowed && out->ptr == in->ptr && n == ni)) return true;
+    XF_ERR("ERR_INVALID_ARG", "%s: incompatible output/input overlap", verb);
+    return false;
 }
 
 /* Rejects any overlap between output i (extent no[i]) and the other listed tensors (outputs and inputs)
@@ -17705,6 +17715,15 @@ static bool rt_xf_memset0(RtState *st, const XfArg *a, int64_t n, char *errcode,
     return true;
 }
 
+/* After a partial write, discard a captured graph or poison the eager session. */
+static bool rt_xf_launch_after_write(RtState *st, bool ok, bool prior_write) {
+    if (!ok && prior_write) {
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+        else st->poisoned = true;
+    }
+    return ok;
+}
+
 /* Row/thread geometry for the norm kernels: TPR threads per row (multiple of 32), <= 8 cols per thread.
  * Few rows (decode, M <= 64): ~2 cols per thread so a lone row is spread over more warps. */
 static bool rt_xf_norm_geom(int D, int M, unsigned *tpr, unsigned *rpb) {
@@ -17775,6 +17794,14 @@ static bool rt_xf_norm_fwd(RtState *st, int kind, char **toks, int ntoks,
         !rt_xf_need(&y, true, XF_FLOAT, MD, "y", errcode, errbuf, errsz) ||
         !rt_xf_need(&inv, false, XF_F32, M, "inv_rms", errcode, errbuf, errsz))
         return false;
+    const XfArg *args[] = {&x, &r, &rb, &w, &b, &xs, &y, &inv};
+    const int64_t sizes[] = {MD, MD, D, D, D, MD, MD, M};
+    for (int i = 5; i < 8; ++i) {
+        for (int j = 0; j < i; ++j) {
+            if (!rt_xf_check_exact_alias("XFORM_NORM_FWD", args[i], sizes[i], args[j], sizes[j],
+                                         i < 7 && j < 2, errcode, errbuf, errsz)) return false;
+        }
+    }
     if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
     int dt = rt_xf_bit(&x, 0) | rt_xf_bit(&r, 1) | rt_xf_bit(&rb, 2) | rt_xf_bit(&w, 3) | rt_xf_bit(&b, 4) |
              rt_xf_bit(&xs, 5) | rt_xf_bit(&y, 6);
@@ -17816,12 +17843,22 @@ static bool rt_xf_rmsnorm_bwd(RtState *st, char **toks, int ntoks, char *errcode
         !rt_xf_need(&A[6], false, XF_FLOAT, MD, "dx2", errcode, errbuf, errsz) ||
         !rt_xf_need(&A[7], false, XF_F32, D, "dw", errcode, errbuf, errsz))
         return false;
+    const char *verb = "XFORM_RMSNORM_BWD";
     if (A[7].present && !A[2].present) {
         XF_ERR("ERR_INVALID_ARG", "XFORM_RMSNORM_BWD: dw requires w");
         return false;
     }
+    const int64_t sizes[] = {MD, MD, D, M, MD, MD, MD, D};
+    for (int i = 5; i < 8; ++i) {
+        for (int j = 0; j < i; ++j) {
+            bool exact = i < 7 && (j == 0 || j == 1 || j == 4 || j == 5);
+            if (!rt_xf_check_exact_alias(verb, &A[i], sizes[i], &A[j], sizes[j], exact,
+                                         errcode, errbuf, errsz)) return false;
+        }
+    }
     if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
-    if (A[7].present && !accum && !rt_xf_memset0(st, &A[7], D, errcode, errbuf, errsz)) return false;
+    bool zeroed = A[7].present && !accum;
+    if (zeroed && !rt_xf_memset0(st, &A[7], D, errcode, errbuf, errsz)) return false;
     int dt = rt_xf_bit(&A[0], 0) | rt_xf_bit(&A[1], 1) | rt_xf_bit(&A[2], 2) | rt_xf_bit(&A[4], 3) |
              rt_xf_bit(&A[5], 4) | rt_xf_bit(&A[6], 5);
     CUdeviceptr p[8];
@@ -17831,8 +17868,9 @@ static bool rt_xf_rmsnorm_bwd(RtState *st, char **toks, int ntoks, char *errcode
     int64_t cap = 2 * (int64_t)st->cu.xform_sm_count;
     unsigned gx = (unsigned)(groups < cap ? groups : cap);
     unsigned smem = A[7].present ? rpb * 8u * tpr * 4u : 0u;
-    return rt_xf_launch(st, XF_FN_RMSNORM_BWD, gx, 1u, tpr, rpb, smem, params, "XFORM_RMSNORM_BWD",
-                        errcode, errbuf, errsz);
+    bool ok = rt_xf_launch(st, XF_FN_RMSNORM_BWD, gx, 1u, tpr, rpb, smem, params, verb,
+                           errcode, errbuf, errsz);
+    return rt_xf_launch_after_write(st, ok, zeroed);
 }
 
 /* XFORM_SOFTMAX_FWD x y R C scale causal Sq kv_len kv_add */
@@ -17860,7 +17898,8 @@ static bool rt_xf_softmax_fwd(RtState *st, char **toks, int ntoks, char *errcode
     }
     if (!rt_xf_need(&x, true, XF_FLOAT, RC, "x", errcode, errbuf, errsz) ||
         !rt_xf_need(&y, true, XF_FLOAT, RC, "y", errcode, errbuf, errsz) ||
-        !rt_xf_need(&kl, false, XF_I32, 1, "kv_len", errcode, errbuf, errsz))
+        !rt_xf_need(&kl, false, XF_I32, 1, "kv_len", errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias("XFORM_SOFTMAX_FWD", &y, RC, &x, RC, true, errcode, errbuf, errsz))
         return false;
     if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
     int dt = rt_xf_bit(&x, 0) | rt_xf_bit(&y, 1);
@@ -17893,7 +17932,9 @@ static bool rt_xf_softmax_bwd(RtState *st, char **toks, int ntoks, char *errcode
     }
     if (!rt_xf_need(&A[0], true, XF_FLOAT, RC, "y", errcode, errbuf, errsz) ||
         !rt_xf_need(&A[1], true, XF_FLOAT, RC, "dy", errcode, errbuf, errsz) ||
-        !rt_xf_need(&A[2], true, XF_FLOAT, RC, "dx", errcode, errbuf, errsz))
+        !rt_xf_need(&A[2], true, XF_FLOAT, RC, "dx", errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias("XFORM_SOFTMAX_BWD", &A[2], RC, &A[0], RC, true, errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias("XFORM_SOFTMAX_BWD", &A[2], RC, &A[1], RC, true, errcode, errbuf, errsz))
         return false;
     if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
     int dt = rt_xf_bit(&A[0], 0) | rt_xf_bit(&A[1], 1) | rt_xf_bit(&A[2], 2);
@@ -17925,16 +17966,20 @@ static bool rt_xf_xent(RtState *st, char **toks, int ntoks, char *errcode, char 
         !rt_xf_need(&A[2], true, XF_F32, 1, "loss", errcode, errbuf, errsz) ||
         !rt_xf_need(&A[3], false, XF_FLOAT, NV, "dlogits", errcode, errbuf, errsz))
         return false;
-    if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
-    if (!rt_xf_memset0(st, &A[2], 1, errcode, errbuf, errsz)) return false;
+    const char *verb = "XFORM_XENT_FWD_BWD";
+    if (!rt_xf_check_exact_alias(verb, &A[2], 1, &A[0], NV, false, errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias(verb, &A[2], 1, &A[3], NV, false, errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias(verb, &A[3], NV, &A[0], NV, true, errcode, errbuf, errsz) ||
+        !rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz) ||
+        !rt_xf_memset0(st, &A[2], 1, errcode, errbuf, errsz)) return false;
     int dt = rt_xf_bit(&A[0], 0) | rt_xf_bit(&A[1], 1) | rt_xf_bit(&A[3], 2);
     float fgs = (float)gs;
     CUdeviceptr p0 = A[0].ptr, p1 = A[1].ptr, p2 = A[2].ptr, p3 = rt_xf_p(&A[3]);
     void *params[9] = {&p0, &p1, &p2, &p3, &N, &V, &ignore, &fgs, &dt};
     int cap = 4 * st->cu.xform_sm_count;
     unsigned gx = (unsigned)(N < cap ? N : cap);
-    return rt_xf_launch(st, XF_FN_XENT, gx, 1u, 256u, 1u, 0u, params, "XFORM_XENT_FWD_BWD",
-                        errcode, errbuf, errsz);
+    bool ok = rt_xf_launch(st, XF_FN_XENT, gx, 1u, 256u, 1u, 0u, params, verb, errcode, errbuf, errsz);
+    return rt_xf_launch_after_write(st, ok, true);
 }
 
 /* Column-strip elementwise grid: 128 threads over columns, rows strided over grid.y. */
@@ -17973,7 +18018,11 @@ static bool rt_xf_bias_act(RtState *st, bool gelu_alias, char **toks, int ntoks,
         !rt_xf_need(&res, false, XF_FLOAT, MN, "res", errcode, errbuf, errsz) ||
         !rt_xf_need(&y, true, XF_FLOAT, MN, "y", errcode, errbuf, errsz))
         return false;
-    if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
+    const char *verb = "XFORM_BIAS_ACT";
+    if (!rt_xf_check_exact_alias(verb, &y, MN, &x, MN, true, errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias(verb, &y, MN, &res, MN, true, errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias(verb, &y, MN, &bias, N, false, errcode, errbuf, errsz) ||
+        !rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
     int dt = rt_xf_bit(&x, 0) | rt_xf_bit(&bias, 1) | rt_xf_bit(&res, 2) | rt_xf_bit(&y, 3);
     CUdeviceptr p0 = x.ptr, p1 = rt_xf_p(&bias), p2 = rt_xf_p(&res), p3 = y.ptr;
     void *params[8] = {&p0, &p1, &p2, &p3, &M, &N, &act, &dt};
@@ -18006,15 +18055,24 @@ static bool rt_xf_act_bwd(RtState *st, bool gelu_alias, char **toks, int ntoks,
         !rt_xf_need(&A[3], false, XF_FLOAT, MN, "dx", errcode, errbuf, errsz) ||
         !rt_xf_need(&A[4], false, XF_F32, N, "dbias", errcode, errbuf, errsz))
         return false;
+    const char *verb = "XFORM_ACT_BWD";
+    const int64_t sizes[] = {MN, N, MN, MN, N};
+    for (int i = 3; i < 5; ++i) {
+        for (int j = 0; j < i; ++j) {
+            if (!rt_xf_check_exact_alias(verb, &A[i], sizes[i], &A[j], sizes[j], i == 3 && j != 1,
+                                         errcode, errbuf, errsz)) return false;
+        }
+    }
     if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
-    if (A[4].present && !accum && !rt_xf_memset0(st, &A[4], N, errcode, errbuf, errsz)) return false;
+    bool zeroed = A[4].present && !accum;
+    if (zeroed && !rt_xf_memset0(st, &A[4], N, errcode, errbuf, errsz)) return false;
     int dt = rt_xf_bit(&A[0], 0) | rt_xf_bit(&A[1], 1) | rt_xf_bit(&A[2], 2) | rt_xf_bit(&A[3], 3);
     CUdeviceptr p0 = A[0].ptr, p1 = rt_xf_p(&A[1]), p2 = A[2].ptr, p3 = rt_xf_p(&A[3]), p4 = rt_xf_p(&A[4]);
     void *params[9] = {&p0, &p1, &p2, &p3, &p4, &M, &N, &act, &dt};
     unsigned gx, gy;
     rt_xf_ew_grid(st, M, N, &gx, &gy);
-    return rt_xf_launch(st, XF_FN_ACT_BWD, gx, gy, 128u, 1u, 0u, params, "XFORM_ACT_BWD",
-                        errcode, errbuf, errsz);
+    bool ok = rt_xf_launch(st, XF_FN_ACT_BWD, gx, gy, 128u, 1u, 0u, params, verb, errcode, errbuf, errsz);
+    return rt_xf_launch_after_write(st, ok, zeroed);
 }
 
 /* Elements spanned by a [M, F] view with row stride ld. */
@@ -18080,6 +18138,19 @@ static bool rt_xf_swiglu_bwd(RtState *st, char **toks, int ntoks, char *errcode,
         !rt_xf_need(&A[3], true, XF_FLOAT, exo, "dgate", errcode, errbuf, errsz) ||
         !rt_xf_need(&A[4], true, XF_FLOAT, exo, "dup", errcode, errbuf, errsz))
         return false;
+    const int widths[] = {ldi, ldi, F, ldo, ldo};
+    const int64_t sizes[] = {exi, exi, MF, exo, exo};
+    for (int i = 3; i < 5; ++i) {
+        for (int j = 0; j < i; ++j) {
+            bool same_stride = ldo == widths[j];
+            bool hit = same_stride ? rt_xf_strided_overlap(&A[i], &A[j], ldo, F, M)
+                                   : rt_xf_overlaps(&A[i], sizes[i], &A[j], sizes[j]);
+            if (hit && !(j < 3 && same_stride && A[i].ptr == A[j].ptr)) {
+                XF_ERR("ERR_INVALID_ARG", "XFORM_SWIGLU_BWD: incompatible output overlap");
+                return false;
+            }
+        }
+    }
     if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
     int dt = rt_xf_bit(&A[0], 0) | rt_xf_bit(&A[1], 1) | rt_xf_bit(&A[2], 2) | rt_xf_bit(&A[3], 3) |
              rt_xf_bit(&A[4], 4);
@@ -18283,7 +18354,11 @@ static bool rt_xf_decode_attn(RtState *st, char **toks, int ntoks, char *errcode
         !rt_xf_need(&A[3], true, XF_FLOAT, qn, "out", errcode, errbuf, errsz) ||
         !rt_xf_need(&A[4], false, XF_I32, 1, "pos_ptr", errcode, errbuf, errsz))
         return false;
-    if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
+    const char *verb = "XFORM_DECODE_ATTN";
+    if (!rt_xf_check_exact_alias(verb, &A[3], qn, &A[0], qn, true, errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias(verb, &A[3], qn, &A[1], cn, false, errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias(verb, &A[3], qn, &A[2], cn, false, errcode, errbuf, errsz) ||
+        !rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
     int tpk = 32;
     if (Dh < 32) {
         tpk = 1;
@@ -18397,8 +18472,9 @@ static bool rt_xf_embed_bwd(RtState *st, char **toks, int ntoks, char *errcode, 
     void *params[9] = {&p0, &p1, &p2, &N, &D, &S, &ids_ld, &V, &dt};
     unsigned gx = (unsigned)(((int64_t)D + 127) / 128);
     unsigned gy = (unsigned)(N < 65535 ? N : 65535);
-    return rt_xf_launch(st, XF_FN_EMBED_BWD, gx, gy, 128u, 1u, 0u, params, "XFORM_EMBED_BWD",
-                        errcode, errbuf, errsz);
+    bool ok = rt_xf_launch(st, XF_FN_EMBED_BWD, gx, gy, 128u, 1u, 0u, params, "XFORM_EMBED_BWD",
+                           errcode, errbuf, errsz);
+    return rt_xf_launch_after_write(st, ok, !accum);
 }
 
 /* XFORM_POS_ADVANCE pos inc | XFORM_POS_SET pos value (graph-capturable memset) */
@@ -18477,9 +18553,9 @@ static bool rt_xf_grad_sumsq(RtState *st, char **toks, int ntoks, char *errcode,
         return false;
     }
     if (!rt_xf_need(&g, true, XF_F32, n, "grad", errcode, errbuf, errsz) ||
-        !rt_xf_need_state(&s, errcode, errbuf, errsz))
-        return false;
-    if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
+        !rt_xf_need_state(&s, errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias("XFORM_GRAD_SUMSQ", &s, 8, &g, n, false, errcode, errbuf, errsz) ||
+        !rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
     CUdeviceptr p0 = g.ptr, p1 = s.ptr;
     void *params[3] = {&p0, &n, &p1};
     int64_t want = (n + 255) / 256, cap = 2 * (int64_t)st->cu.xform_sm_count;
@@ -18512,6 +18588,16 @@ static bool rt_xf_adamw(RtState *st, char **toks, int ntoks, char *errcode, char
         !rt_xf_need(&A[4], false, XF_BF16, n, "shadow", errcode, errbuf, errsz) ||
         !rt_xf_need_state(&s, errcode, errbuf, errsz))
         return false;
+    const char *verb = "XFORM_ADAMW";
+    const XfArg *outs[] = {&A[0], &A[2], &A[3], &A[4]};
+    for (int i = 0; i < 4; ++i) {
+        if (!rt_xf_check_exact_alias(verb, outs[i], n, &s, 8, false, errcode, errbuf, errsz) ||
+            !rt_xf_check_exact_alias(verb, outs[i], n, &A[1], n, true, errcode, errbuf, errsz)) return false;
+        for (int j = 0; j < i; ++j) {
+            if (!rt_xf_check_exact_alias(verb, outs[i], n, outs[j], n, false,
+                                         errcode, errbuf, errsz)) return false;
+        }
+    }
     if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
     float decay = (float)(1.0 - lr * wd), omb1 = (float)(1.0 - b1), fb2 = (float)b2, omb2 = (float)(1.0 - b2),
           feps = (float)eps, fmn = (float)mn;
@@ -18537,9 +18623,9 @@ static bool rt_xf_cast(RtState *st, char **toks, int ntoks, char *errcode, char 
         return false;
     }
     if (!rt_xf_need(&a, true, XF_FLOAT, n, "src", errcode, errbuf, errsz) ||
-        !rt_xf_need(&b, true, XF_FLOAT, n, "dst", errcode, errbuf, errsz))
-        return false;
-    if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
+        !rt_xf_need(&b, true, XF_FLOAT, n, "dst", errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias("XFORM_CAST", &b, n, &a, n, true, errcode, errbuf, errsz) ||
+        !rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
     int dt = rt_xf_bit(&a, 0) | rt_xf_bit(&b, 1);
     CUdeviceptr p0 = a.ptr, p1 = b.ptr;
     void *params[4] = {&p0, &p1, &n, &dt};
@@ -18568,9 +18654,9 @@ static bool rt_xf_argmax(RtState *st, char **toks, int ntoks, char *errcode, cha
     }
     if (!rt_xf_need(&lg, true, XF_FLOAT, NV, "logits", errcode, errbuf, errsz) ||
         !rt_xf_need(&ids, true, XF_IDX, ext, "ids", errcode, errbuf, errsz) ||
-        !rt_xf_need(&pos, false, XF_I32, 1, "pos_ptr", errcode, errbuf, errsz))
-        return false;
-    if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
+        !rt_xf_need(&pos, false, XF_I32, 1, "pos_ptr", errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias("XFORM_ARGMAX", &ids, ext, &pos, 1, false, errcode, errbuf, errsz) ||
+        !rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
     int dt = rt_xf_bit(&lg, 0) | rt_xf_bit(&ids, 1);
     int T = ids_ld;
     CUdeviceptr p0 = lg.ptr, p1 = ids.ptr, p2 = rt_xf_p(&pos);
@@ -18686,8 +18772,9 @@ static bool rt_xf_attn_bwd(RtState *st, char **toks, int ntoks, char *errcode, c
     if (!rt_xf_launch(st, XF_FN_ATTN_BWD_DQ, gx, gy, 256u, 1u, 0u, pq, "XFORM_ATTN_BWD(dq)", errcode, errbuf, errsz))
         return false;
     void *pk[13] = {&p[0], &p[1], &p[2], &p[4], &p[5], &p[6], &p[8], &p[9], &H, &S, &scale, &causal, &dt};
-    return rt_xf_launch(st, XF_FN_ATTN_BWD_DKDV, gx, gy, 256u, 1u, 0u, pk, "XFORM_ATTN_BWD(dkdv)",
-                        errcode, errbuf, errsz);
+    bool ok = rt_xf_launch(st, XF_FN_ATTN_BWD_DKDV, gx, gy, 256u, 1u, 0u, pk, "XFORM_ATTN_BWD(dkdv)",
+                           errcode, errbuf, errsz);
+    return rt_xf_launch_after_write(st, ok, true);
 }
 
 /* Matrix extent for a row-major [rows, cols] view with leading dimension ld. */
@@ -18759,6 +18846,8 @@ static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char 
         XF_ERR("ERR_DTYPE", "XFORM_GEMM: dtype combo must be f32xf32->f32 or bf16xbf16->{bf16,f32}");
         return false;
     }
+    if (!rt_xf_check_exact_alias("XFORM_GEMM", &A[2], eC, &A[0], eA, false, errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias("XFORM_GEMM", &A[2], eC, &A[1], eB, false, errcode, errbuf, errsz)) return false;
     if (!st->cublas.loaded) {
         XF_ERR("ERR_NO_CUBLAS", "cuBLAS not initialized");
         return false;
@@ -18801,6 +18890,9 @@ static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char 
             status = (cublasStatus_t)15; /* CUBLAS_STATUS_NOT_SUPPORTED */
     }
     if (mm && st->cublas.cublasSetMathMode(st->cublas.handle, CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS) {
+        /* The session-wide handle state is no longer trustworthy, even under capture. */
+        st->poisoned = true;
+        rt_cgraph_mark_failed(st);
         XF_ERR("ERR_CUDA", "XFORM_GEMM: failed to restore CUBLAS_PEDANTIC_MATH");
         return false;
     }

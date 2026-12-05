@@ -191,6 +191,33 @@ raftrouterst_with_stat_dup(Rec, Val) -> Rec#raftrouterst{stat_dup = Val}.
 raftrouterst_stat_reord(#raftrouterst{stat_reord = Val}) -> Val.
 raftrouterst_with_stat_reord(Rec, Val) -> Rec#raftrouterst{stat_reord = Val}.
 
+%% Thread a struct through a sequence of (setter-fn value) updates in left-to-right order.
+% @macro
+set_st(St, Updates) ->
+    Go = fun(Self, Acc, Us) -> case (Us =:= nil orelse Us =:= []) of
+            true -> Acc;
+            false -> Self(Self, [al_car(al_car(Us)), Acc, al_car(al_cdr(al_car(Us)))], al_cdr(Us))
+        end end,
+    Go(Go, St, Updates).
+
+%% Emit a correlated router control RPC allocating ref via new-ref and awaiting reply up to 2000 ms.
+% @macro
+rcall(Cluster, MsgCtor, Args) ->
+    [
+        'let',
+        [['__ref', ['new-ref', Cluster]]],
+        ['router-call', Cluster, '__ref', [MsgCtor | [[self] | al_cons('__ref', Args)]], 2000]
+    ].
+
+%% Emit a correlated router RPC and extract one RaftResult variant, returning default on nil or mismatch.
+% @macro
+rcall_as(Cluster, MsgCtor, Args, Default, Pat, Expr) ->
+    [
+        'let',
+        [['__res', [rcall | [Cluster | al_cons(MsgCtor, Args)]]]],
+        ['if', [null, '__res'], Default, [match, '__res', [Pat, Expr], ['_', Default]]]
+    ].
+
 %% Logical clock period in milliseconds: one heartbeat per tick on leaders.
 % local
 % -spec tick_ms() -> integer().
@@ -325,12 +352,9 @@ log_drop_range(M, From, To) ->
 % local
 % -spec st_append(raftnodestate(), raftlogentry()) -> raftnodestate().
 st_append(St, E) ->
-    raftnodestate_with_last_term(
-        raftnodestate_with_last_index(
-            raftnodestate_with_log(St, al_put(raftnodestate_log(St), raftlogentry_index(E), E)),
-            raftlogentry_index(E)
-        ),
-        raftlogentry_term(E)
+    set_st(
+        St,
+        [raftnodestate_with_log(al_put(raftnodestate_log(St), raftlogentry_index(E), E)), raftnodestate_with_last_index(raftlogentry_index(E)), raftnodestate_with_last_term(raftlogentry_term(E))]
     ).
 
 %% Drop every entry after keep-index (conflict truncation), recomputing the cached tail.
@@ -338,15 +362,9 @@ st_append(St, E) ->
 % -spec st_truncate_after(raftnodestate(), integer()) -> raftnodestate().
 st_truncate_after(St, KeepIndex) ->
     KeepTerm = raft_term_at(St, KeepIndex),
-    raftnodestate_with_last_term(
-        raftnodestate_with_last_index(
-            raftnodestate_with_log(
-                St,
-                log_drop_range(raftnodestate_log(St), al_wrap((KeepIndex + 1)), raftnodestate_last_index(St))
-            ),
-            KeepIndex
-        ),
-        KeepTerm
+    set_st(
+        St,
+        [raftnodestate_with_log(log_drop_range(raftnodestate_log(St), al_wrap((KeepIndex + 1)), raftnodestate_last_index(St))), raftnodestate_with_last_index(KeepIndex), raftnodestate_with_last_term(KeepTerm)]
     ).
 
 %% Insert chronological entries into an indexed log map.
@@ -407,9 +425,9 @@ raft_make_node(Id, Term, Role, VotedFor, Entries, CommitIndex, SnapIdx, SnapTerm
 step_down_if_higher(St, RpcTerm) ->
     case (RpcTerm > raftnodestate_term(St)) of
         true ->
-            raftnodestate_with_voted_for(
-                raftnodestate_with_role(raftnodestate_with_term(St, RpcTerm), follower),
-                nil
+            set_st(
+                St,
+                [raftnodestate_with_term(RpcTerm), raftnodestate_with_role(follower), raftnodestate_with_voted_for(nil)]
             );
         false -> St
     end.
@@ -1617,15 +1635,9 @@ router_forward(Rs, From, To, Rpc) ->
                     );
                     false -> case (al_truthy(chaos_hit(raftrouterst_reorder_every(Rs1), C)) andalso
                         al_null(raftrouterst_held(Rs1))) of
-                        true -> raftrouterst_with_held(
-                            raftrouterst_with_held_to(
-                                raftrouterst_with_held_from(
-                                    raftrouterst_with_stat_reord(Rs1, al_wrap((raftrouterst_stat_reord(Rs1) + 1))),
-                                    From
-                                ),
-                                To
-                            ),
-                            Rpc
+                        true -> set_st(
+                            Rs1,
+                            [raftrouterst_with_stat_reord(al_wrap((raftrouterst_stat_reord(Rs1) + 1))), raftrouterst_with_held_from(From), raftrouterst_with_held_to(To), raftrouterst_with_held(Rpc)]
                         );
                         false -> router_deliver(Rs1, From, To, Rpc),
                         release_held(raftrouterst_with_stat_fwd(Rs1, al_wrap((raftrouterst_stat_fwd(Rs1) + 1))))
@@ -1742,9 +1754,9 @@ end),
         {routersnapshot, ReplyTo_7, Ref_6} -> Lid = raftrouterst_cached_leader(Rs),
         router_to_node(Rs, Lid, {nodecompact, ReplyTo_7, Ref_6}, ReplyTo_7, Ref_6, {resbool, nil}),
         router_loop(Rs);
-        {routerchaos, ReplyTo_8, Ref_7, DropEvery, DupEvery, ReorderEvery} -> Rs1 = raftrouterst_with_reorder_every(
-            raftrouterst_with_dup_every(raftrouterst_with_drop_every(Rs, DropEvery), DupEvery),
-            ReorderEvery
+        {routerchaos, ReplyTo_8, Ref_7, DropEvery, DupEvery, ReorderEvery} -> Rs1 = set_st(
+            Rs,
+            [raftrouterst_with_drop_every(DropEvery), raftrouterst_with_dup_every(DupEvery), raftrouterst_with_reorder_every(ReorderEvery)]
         ),
         Rs2 = case (ReorderEvery > 0) of
             true -> Rs1;
@@ -1977,90 +1989,43 @@ raft_kv_cas_on(Cluster, NodeId, Key, Expected, NewVal, TimeoutMs) ->
 % !caps: !actors
 % -spec raft_partition(raftcluster(), list(integer()), list(integer())) -> boolean().
 raft_partition(Cluster, GroupA, GroupB) ->
-    result_bool(
-        begin
-            Ref = new_ref(Cluster),
-            router_call(Cluster, Ref, {routerpartition, self(), Ref, GroupA, GroupB}, 2000)
-        end
-    ).
+    result_bool(rcall(Cluster, routerpartition, [GroupA, GroupB])).
 
 %% Restore full transport connectivity.
 % !caps: !actors
 % -spec raft_heal(raftcluster()) -> boolean().
 raft_heal(Cluster) ->
-    result_bool(
-        begin
-            Ref = new_ref(Cluster),
-            router_call(Cluster, Ref, {routerheal, self(), Ref}, 2000)
-        end
-    ).
+    result_bool(rcall(Cluster, routerheal, [])).
 
 %% Crash one replica: it stops participating but keeps persistent state for restart.
 % !caps: !actors
 % -spec raft_kill_node(raftcluster(), integer()) -> boolean().
 raft_kill_node(Cluster, Id) ->
-    result_bool(
-        begin
-            Ref = new_ref(Cluster),
-            router_call(Cluster, Ref, {routeralive, self(), Ref, Id, nil}, 2000)
-        end
-    ).
+    result_bool(rcall(Cluster, routeralive, [Id, nil])).
 
 %% Restart one replica; it catches up from AppendEntries or an InstallSnapshot.
 % !caps: !actors
 % -spec raft_restart_node(raftcluster(), integer()) -> boolean().
 raft_restart_node(Cluster, Id) ->
-    result_bool(
-        begin
-            Ref = new_ref(Cluster),
-            router_call(Cluster, Ref, {routeralive, self(), Ref, Id, true}, 2000)
-        end
-    ).
+    result_bool(rcall(Cluster, routeralive, [Id, true])).
 
 %% Enable deterministic transport chaos: drop, duplicate, or reorder every k-th peer RPC (0 = off).
 % !caps: !actors
 % -spec raft_set_chaos(raftcluster(), integer(), integer(), integer()) -> boolean().
 raft_set_chaos(Cluster, DropEvery, DupEvery, ReorderEvery) ->
-    result_bool(
-        begin
-            Ref = new_ref(Cluster),
-            router_call(Cluster, Ref, {routerchaos, self(), Ref, DropEvery, DupEvery, ReorderEvery}, 2000)
-        end
-    ).
+    result_bool(rcall(Cluster, routerchaos, [DropEvery, DupEvery, ReorderEvery])).
 
 %% Return #(forwarded dropped duplicated reordered) peer RPC counters, or nil on timeout.
 % !caps: !actors
 % -spec raft_chaos_stats(raftcluster()) -> {integer(), integer(), integer(), integer()} | nil.
 raft_chaos_stats(Cluster) ->
-    Res = begin
-        Ref = new_ref(Cluster),
-        router_call(Cluster, Ref, {routerstats, self(), Ref}, 2000)
-    end,
-    case (Res =:= nil orelse Res =:= []) of
-        true -> nil;
-        false ->
-            case Res of
-                {resstats, F, D, U, R} -> al_vec([F, D, U, R]);
-                _ -> nil
-            end
-    end.
+    rcall_as(Cluster, routerstats, nil, nil, {resstats, f, d, u, r}, al_vec([f, d, u, r])).
 
 %% Return the discovered majority-backed leader id, or -1 while none is known.
 % !caps: !actors
 % -spec raft_leader(raftcluster()) -> integer().
 raft_leader(Cluster) ->
-    Res = begin
-        Ref = new_ref(Cluster),
-        router_call(Cluster, Ref, {routerleader, self(), Ref}, 2000)
-    end,
-    case (Res =:= nil orelse Res =:= []) of
-        true -> -1;
-        false ->
-            case Res of
-                {resleader, Id} -> Id;
-                _ -> -1
-            end
-    end.
+    rcall_as(Cluster, routerleader, nil, -1, {resleader, id}, id).
 
 %% Poll for a majority-backed leader for up to timeout-ms, returning its id or -1.
 % !caps: !actors
@@ -2078,40 +2043,19 @@ raft_await_leader(Cluster, TimeoutMs) ->
 % !caps: !actors
 % -spec raft_node_state(raftcluster(), integer()) -> raftnodestate() | nil.
 raft_node_state(Cluster, Id) ->
-    Res = begin
-        Ref = new_ref(Cluster),
-        router_call(Cluster, Ref, {routerinspect, self(), Ref, Id}, 2000)
-    end,
-    case (Res =:= nil orelse Res =:= []) of
-        true -> nil;
-        false ->
-            case Res of
-                {resstate, St} -> St;
-                _ -> nil
-            end
-    end.
+    rcall_as(Cluster, routerinspect, Id(), nil, {resstate, st}, st).
 
 %% Compact the discovered leader at lastApplied; lagging peers then receive InstallSnapshot.
 % !caps: !actors
 % -spec raft_snapshot(raftcluster()) -> boolean().
 raft_snapshot(Cluster) ->
-    result_bool(
-        begin
-            Ref = new_ref(Cluster),
-            router_call(Cluster, Ref, {routersnapshot, self(), Ref}, 2000)
-        end
-    ).
+    result_bool(rcall(Cluster, routersnapshot, [])).
 
 %% Stop the router and every replica actor.
 % !caps: !actors
 % -spec raft_cluster_stop(raftcluster()) -> boolean().
 raft_cluster_stop(Cluster) ->
-    result_bool(
-        begin
-            Ref = new_ref(Cluster),
-            router_call(Cluster, Ref, {routerstop, self(), Ref}, 2000)
-        end
-    ).
+    result_bool(rcall(Cluster, routerstop, [])).
 
 %% Alien semantics helpers
 

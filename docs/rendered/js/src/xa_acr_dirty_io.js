@@ -730,111 +730,174 @@ function xaAcrDioPoolRoutines() {
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [
-        sym("let"),
-        [[sym("buf"), sym("ptr"), [sym("alloca"), 256n]]],
-        [sym("memset"), sym("buf"), 0n, 256n],
+        sym("impl"),
         [
-          sym("let"),
+          sym("android"),
           [
+            sym("let"),
+            [[sym("buf"), sym("ptr"), [sym("alloca"), 256n]]],
+            [sym("memset"), sym("buf"), 0n, 256n],
             [
-              sym("rc"),
-              sym("i64"),
+              sym("let"),
               [
-                sym("sys"),
-                sym("statx"),
-                sym("dirfd"),
-                sym("cpath"),
-                sym("stx_flags"),
-                2047n,
-                [sym("ptr->i64"), sym("buf")]
+                [
+                  sym("rc"),
+                  sym("i64"),
+                  [
+                    sym("sys"),
+                    sym("newfstatat"),
+                    sym("dirfd"),
+                    sym("cpath"),
+                    [sym("ptr->i64"), sym("buf")],
+                    sym("fstat_flags")
+                  ]
+                ]
+              ],
+              [sym("if"), [sym("!="), sym("rc"), 0n], [sym("ret"), sym("rc")]],
+              [
+                sym("let"),
+                [
+                  [
+                    sym("mode"),
+                    sym("i64"),
+                    [
+                      sym("if"),
+                      [sym("=="), [sym("arch-id")], 0n],
+                      [sym("and"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("buf"), 24n]], 4294967295n],
+                      [sym("and"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("buf"), 16n]], 4294967295n]
+                    ]
+                  ]
+                ],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("out_i")], 0n, sym("mode")],
+                [
+                  sym("store"),
+                  sym("i64"),
+                  [sym("i64->ptr"), sym("out_i")],
+                  8n,
+                  [sym("load"), sym("i64"), sym("buf"), 48n]
+                ],
+                [
+                  sym("store"),
+                  sym("i64"),
+                  [sym("i64->ptr"), sym("out_i")],
+                  16n,
+                  [sym("load"), sym("i64"), sym("buf"), 88n]
+                ],
+                [sym("ret"), 0n]
               ]
             ]
-          ],
+          ]
+        ],
+        [
+          sym("portable"),
           [
-            sym("if"),
-            [sym("=="), sym("rc"), 0n],
+            sym("let"),
+            [[sym("buf"), sym("ptr"), [sym("alloca"), 256n]]],
+            [sym("memset"), sym("buf"), 0n, 256n],
             [
-              sym("progn"),
+              sym("let"),
               [
-                sym("store"),
-                sym("i64"),
-                [sym("i64->ptr"), sym("out_i")],
-                0n,
-                [sym("and"), [sym("zext"), sym("i64"), [sym("load"), sym("i16"), sym("buf"), 28n]], 65535n]
-              ],
-              [
-                sym("store"),
-                sym("i64"),
-                [sym("i64->ptr"), sym("out_i")],
-                8n,
-                [sym("load"), sym("i64"), sym("buf"), 40n]
-              ],
-              [
-                sym("store"),
-                sym("i64"),
-                [sym("i64->ptr"), sym("out_i")],
-                16n,
-                [sym("load"), sym("i64"), sym("buf"), 112n]
-              ],
-              [sym("ret"), 0n]
-            ]
-          ],
-          [
-            sym("if"),
-            [sym("or"), [sym("=="), sym("rc"), -38n], [sym("=="), sym("rc"), -1n]],
-            [
-              sym("progn"),
-              [sym("memset"), sym("buf"), 0n, 256n],
-              [
-                sym("set!"),
-                sym("rc"),
                 [
-                  sym("sys"),
-                  sym("newfstatat"),
-                  sym("dirfd"),
-                  sym("cpath"),
-                  [sym("ptr->i64"), sym("buf")],
-                  sym("fstat_flags")
+                  sym("rc"),
+                  sym("i64"),
+                  [
+                    sym("sys"),
+                    sym("statx"),
+                    sym("dirfd"),
+                    sym("cpath"),
+                    sym("stx_flags"),
+                    2047n,
+                    [sym("ptr->i64"), sym("buf")]
+                  ]
                 ]
               ],
               [
                 sym("if"),
                 [sym("=="), sym("rc"), 0n],
                 [
-                  sym("let"),
+                  sym("progn"),
                   [
-                    [
-                      sym("mode"),
-                      sym("i64"),
-                      [
-                        sym("if"),
-                        [sym("=="), [sym("arch-id")], 0n],
-                        [sym("and"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("buf"), 24n]], 4294967295n],
-                        [sym("and"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("buf"), 16n]], 4294967295n]
-                      ]
-                    ]
+                    sym("store"),
+                    sym("i64"),
+                    [sym("i64->ptr"), sym("out_i")],
+                    0n,
+                    [sym("and"), [sym("zext"), sym("i64"), [sym("load"), sym("i16"), sym("buf"), 28n]], 65535n]
                   ],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("out_i")], 0n, sym("mode")],
                   [
                     sym("store"),
                     sym("i64"),
                     [sym("i64->ptr"), sym("out_i")],
                     8n,
-                    [sym("load"), sym("i64"), sym("buf"), 48n]
+                    [sym("load"), sym("i64"), sym("buf"), 40n]
                   ],
                   [
                     sym("store"),
                     sym("i64"),
                     [sym("i64->ptr"), sym("out_i")],
                     16n,
-                    [sym("load"), sym("i64"), sym("buf"), 88n]
+                    [sym("load"), sym("i64"), sym("buf"), 112n]
                   ],
                   [sym("ret"), 0n]
                 ]
-              ]
+              ],
+              [
+                sym("if"),
+                [sym("or"), [sym("=="), sym("rc"), -38n], [sym("=="), sym("rc"), -1n]],
+                [
+                  sym("progn"),
+                  [sym("memset"), sym("buf"), 0n, 256n],
+                  [
+                    sym("set!"),
+                    sym("rc"),
+                    [
+                      sym("sys"),
+                      sym("newfstatat"),
+                      sym("dirfd"),
+                      sym("cpath"),
+                      [sym("ptr->i64"), sym("buf")],
+                      sym("fstat_flags")
+                    ]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("=="), sym("rc"), 0n],
+                    [
+                      sym("let"),
+                      [
+                        [
+                          sym("mode"),
+                          sym("i64"),
+                          [
+                            sym("if"),
+                            [sym("=="), [sym("arch-id")], 0n],
+                            [sym("and"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("buf"), 24n]], 4294967295n],
+                            [sym("and"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("buf"), 16n]], 4294967295n]
+                          ]
+                        ]
+                      ],
+                      [sym("store"), sym("i64"), [sym("i64->ptr"), sym("out_i")], 0n, sym("mode")],
+                      [
+                        sym("store"),
+                        sym("i64"),
+                        [sym("i64->ptr"), sym("out_i")],
+                        8n,
+                        [sym("load"), sym("i64"), sym("buf"), 48n]
+                      ],
+                      [
+                        sym("store"),
+                        sym("i64"),
+                        [sym("i64->ptr"), sym("out_i")],
+                        16n,
+                        [sym("load"), sym("i64"), sym("buf"), 88n]
+                      ],
+                      [sym("ret"), 0n]
+                    ]
+                  ]
+                ]
+              ],
+              [sym("ret"), sym("rc")]
             ]
-          ],
-          [sym("ret"), sym("rc")]
+          ]
         ]
       ]
     ],
@@ -5013,14 +5076,28 @@ function xaAcrDioPoolRoutines() {
           ]
         ],
         [
-          sym("if"),
-          [sym("=="), sym("op"), 15n],
-          [sym("progn"), [sym("call-void"), "rt_acr_dio_exec_sys_exec", sym("job")], [sym("ret")]]
-        ],
-        [
-          sym("if"),
-          [sym("=="), sym("op"), 16n],
-          [sym("progn"), [sym("call-void"), "rt_acr_dio_exec_proc_spawn", sym("job")], [sym("ret")]]
+          sym("impl"),
+          [
+            sym("android"),
+            [
+              sym("if"),
+              [sym("or"), [sym("=="), sym("op"), 15n], [sym("=="), sym("op"), 16n]],
+              [sym("progn"), [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, 1n], [sym("ret")]]
+            ]
+          ],
+          [
+            sym("portable"),
+            [
+              sym("if"),
+              [sym("=="), sym("op"), 15n],
+              [sym("progn"), [sym("call-void"), "rt_acr_dio_exec_sys_exec", sym("job")], [sym("ret")]]
+            ],
+            [
+              sym("if"),
+              [sym("=="), sym("op"), 16n],
+              [sym("progn"), [sym("call-void"), "rt_acr_dio_exec_proc_spawn", sym("job")], [sym("ret")]]
+            ]
+          ]
         ],
         [
           sym("if"),
@@ -5163,6 +5240,37 @@ function xaAcrDioPoolRoutines() {
         sym("impl"),
         [
           sym("apple"),
+          [
+            sym("let"),
+            [
+              [sym("tc"), sym("i64"), [sym("call"), "rt_w2p_alloc_thread_tc", 0n, 3n, 0n, 0n, 0n, 0n, 0n]],
+              [sym("tid_out"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8n]]],
+              [
+                sym("entry"),
+                sym("i64"),
+                [
+                  sym("if"),
+                  [sym("!="), sym("lane"), 0n],
+                  [sym("sym-addr"), "rt_acr_dio_fast_worker_entry"],
+                  [sym("sym-addr"), "rt_acr_dio_worker_entry"]
+                ]
+              ]
+            ],
+            [sym("if"), [sym("=="), sym("tc"), 0n], [sym("ret"), -1n]],
+            [
+              sym("if"),
+              [
+                sym("<"),
+                [sym("call"), "rt_pal_thread_spawn_tc", sym("entry"), sym("wid"), sym("tc"), sym("tid_out")],
+                0n
+              ],
+              [sym("progn"), [sym("sys-void"), sym("munmap"), sym("tc"), 131072n], [sym("ret"), -1n]]
+            ],
+            [sym("ret"), 0n]
+          ]
+        ],
+        [
+          sym("android"),
           [
             sym("let"),
             [

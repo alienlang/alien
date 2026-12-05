@@ -11,6 +11,7 @@
 #include "rt_cpu_fused_ops.h"
 /* CR1-W3 end */
 #include "rt_tbe_ops.h"
+#include "rt_dyn_emb.h"
 /* CR1-W2 begin */
 #include "rt_interact_ops.h"
 /* CR1-W2 end */
@@ -322,6 +323,8 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     s->arena_owned = from_arena;
     if (from_arena) st->arena_live_slots++;
     /* CR1-W3 end */
+    s->is_mmap = false;
+    s->mmap_writable = false;
     s->host_ptr = host_ptr;
     s->dev_ptr = dev_ptr;
     st->active_handles++;
@@ -343,7 +346,17 @@ static void rt_free_slot_idx(RtState *st, int slot) {
     if (st->active_bytes >= s->nbytes) st->active_bytes -= s->nbytes;
     else st->active_bytes = 0;
     /* CR1-W3 begin */
-    if (s->arena_owned) {
+    if (s->is_mmap) {
+        if (s->host_ptr && s->alloc_bytes > 0) {
+            if (s->mmap_writable) {
+                (void)msync(s->host_ptr, s->alloc_bytes, MS_SYNC);
+            }
+            munmap(s->host_ptr, s->alloc_bytes);
+        }
+        s->host_ptr = NULL;
+        s->is_mmap = false;
+        s->mmap_writable = false;
+    } else if (s->arena_owned) {
         if (s->host_ptr && s->nbytes > 0) {
             RT_ASAN_POISON(s->host_ptr, s->nbytes);
         }
@@ -583,6 +596,7 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     /* CR1-W4 begin */
     rt_ann_release_all();
     /* CR1-W4 end */
+    rt_dyn_emb_release_all();
     rt_kernels_cleanup(st);
     rt_cuda_shutdown(st);
     rt_host_pool_drain(st);
@@ -895,6 +909,11 @@ static bool parse_kernel_arg(RtState *st, const char *spec, bool in_batch,
             snprintf(errbuf, errsz, "kernel arg dtype mismatch");
             return false;
         }
+        if (kind_c == 'w' && s->is_mmap && !s->mmap_writable) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "cannot pass read-only mmap slot as writable slice");
+            return false;
+        }
         arg->kind = (kind_c == 'r') ? 1 : 2;
         arg->dtype = (int32_t)dt;
         arg->ptr = s->is_cuda ? (void *)(uintptr_t)s->dev_ptr : s->host_ptr;
@@ -1112,6 +1131,12 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
                             const uint64_t *reg_h, int cur_op,
                             uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     const char *verb = toks[0];
+    /* Fused inference batches use CPU_* frequently. Skip the generic verb chain. */
+    if (strncmp(verb, "CPU_", 4) == 0) {
+        int fr = rt_cpu_fused_exec(st, toks, ntoks, in_batch, reg_h, cur_op, out_h, errcode, errbuf, errsz);
+        if (fr != 0) return fr > 0;
+        goto unknown_verb;
+    }
     if (strcmp(verb, "ALLOC") == 0) {
         if (ntoks != 3) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "ALLOC expects 2 args"); return false; }
         RtDtype dt;
@@ -1995,10 +2020,7 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         return rt_op_ew_chain(st, rt_lookup_handle(st, hx), &spec, out_h, errcode, errbuf, errsz);
     }
     /* CR1-W3 end */
-    {
-        int fr = rt_cpu_fused_exec(st, toks, ntoks, in_batch, reg_h, cur_op, out_h, errcode, errbuf, errsz);
-        if (fr != 0) return fr > 0;
-    }
+unknown_verb:
     strcpy(errcode, "ERR_PARSE");
     snprintf(errbuf, errsz, "unknown compute verb");
     return false;
@@ -2795,6 +2817,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
                     send_err(fd, req_id, 0, "ERR_PARSE", "FREE expects 1 handle");
                     return true;
                 }
+                if (rt_dyn_emb_try_free(st, h)) {
+                    send_ok(fd, req_id, NULL);
+                    return true;
+                }
                 if (!rt_lookup_handle(st, h)) {
                     send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "stale handle");
                     return true;
@@ -2874,6 +2900,49 @@ static bool handle_line(RtState *st, int fd, char *line) {
         return true;
     }
 
+    if (verb[0] == 'D' && strcmp(verb, "DIST_ALLTOALLV_QUANT") == 0) {
+        /* V1 <req_id> DIST_ALLTOALLV_QUANT <pg_id> <seq_num> <in_h> <quant_dtype> <row_dim> <W> [send_splits...] [recv_splits...] */
+        static char *dtoks[RT_DIST_MAX_WORLD * 2 + 16];
+        int nr = split_ws(rest, dtoks, RT_DIST_MAX_WORLD * 2 + 16);
+        int pg_id = 0, W = 0, qmode = -1;
+        int64_t seq_num = 0, row_dim = 0;
+        uint64_t in_h = 0, out_h = 0, wire_bytes = 0;
+        if (nr < 6 || !rt_parse_int(dtoks[0], &pg_id) || !rt_parse_i64(dtoks[1], &seq_num) ||
+            !rt_parse_u64(dtoks[2], &in_h) || !rt_dist_parse_qmode(dtoks[3], &qmode) ||
+            !rt_parse_i64(dtoks[4], &row_dim) || !rt_parse_int(dtoks[5], &W) ||
+            W <= 0 || W > RT_DIST_MAX_WORLD || nr != 6 + 2 * W) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_ALLTOALLV_QUANT args");
+            return true;
+        }
+        int64_t ss[RT_DIST_MAX_WORLD] = {0}, rs[RT_DIST_MAX_WORLD] = {0};
+        for (int i = 0; i < W; ++i) {
+            if (!rt_parse_i64(dtoks[6 + i], &ss[i]) || !rt_parse_i64(dtoks[6 + W + i], &rs[i])) {
+                send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_ALLTOALLV_QUANT split integer");
+                return true;
+            }
+        }
+        char errcode[64] = {0}, errbuf[256] = {0};
+        RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, sizeof(errbuf));
+        if (!pg) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INVALID_ARG", errbuf);
+            return true;
+        }
+        if (W != pg->world_size) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "DIST_ALLTOALLV_QUANT split count does not match world_size");
+            return true;
+        }
+        if (!rt_dist_all_to_all_v_quant(st, pg_id, seq_num, in_h, qmode, row_dim,
+                                        W, ss, rs, &out_h, &wire_bytes,
+                                        errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+            return true;
+        }
+        char payload[128];
+        snprintf(payload, sizeof(payload), "%" PRIu64 " %" PRIu64, out_h, wire_bytes);
+        send_ok(fd, req_id, payload);
+        return true;
+    }
+
     if (verb[0] == 'E' && strcmp(verb, "EPOCH_POP") == 0) {
         if (st->epoch_depth <= 0) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "epoch_depth already 0");
@@ -2920,7 +2989,8 @@ static bool handle_line(RtState *st, int fd, char *line) {
                 send_err(fd, req_id, 0, "ERR_PARSE", "bad EPOCH_POP args");
                 return true;
             }
-            if (!rt_parse_u64(htok, &keep_h[parsed]) || !rt_lookup_handle(st, keep_h[parsed])) {
+            if (!rt_parse_u64(htok, &keep_h[parsed]) ||
+                (!rt_lookup_handle(st, keep_h[parsed]) && !rt_dyn_emb_is_valid(st, keep_h[parsed]))) {
                 if (free_keep) free(keep_h);
                 send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "invalid keep handle");
                 return true;
@@ -2937,6 +3007,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         for (uint64_t i = 0; i < nkeep; ++i) {
             RtSlot *s = rt_lookup_handle(st, keep_h[i]);
             if (s && s->epoch == cur_epoch) s->epoch = st->epoch_depth;
+            else rt_dyn_emb_epoch_promote(st, keep_h[i], cur_epoch);
         }
         if (free_keep) free(keep_h);
         int freed = 0;
@@ -2946,6 +3017,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                 freed++;
             }
         }
+        freed += rt_dyn_emb_epoch_sweep(st, cur_epoch);
         if (st->poisoned) {
             send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "cuStreamSynchronize failed during epoch_pop");
             return true;
@@ -2986,10 +3058,12 @@ static bool handle_line(RtState *st, int fd, char *line) {
         }
         int live_graphs = 0;
         for (int g = 1; g < RT_MAX_CGRAPHS; ++g) live_graphs += st->cgraphs[g].in_use ? 1 : 0;
+        int dyn_tables = rt_dyn_emb_active_count();
+        size_t dyn_bytes = rt_dyn_emb_active_bytes();
         snprintf(payload, sizeof(payload),
                  "backend=%s device_id=%d device_name=%s sm_arch=%s cublas=%d cublas_gemm_ex=%d "
-                 "active_handles=%d active_blobs=%d epoch_depth=%d "
-                 "active_bytes=%zu peak_bytes=%zu "
+                 "active_handles=%d active_dyn_tables=%d active_blobs=%d epoch_depth=%d "
+                 "active_bytes=%zu dyn_emb_bytes=%zu peak_bytes=%zu "
                  "pool_bytes=%zu cuda_allocs=%" PRIu64 " cuda_reuses=%" PRIu64 " "
                  "cuda_launches=%" PRIu64 " cuda_syncs=%" PRIu64 " "
                  "cublas_calls=%" PRIu64 " last_batch_ms=%.6f "
@@ -3009,8 +3083,8 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  (st->is_cuda && st->cublas.loaded &&
                   st->cublas.cublasGemmEx != NULL &&
                   st->cublas.cublasGemmStridedBatchedEx != NULL) ? 1 : 0,
-                 st->active_handles, st->active_blobs, st->epoch_depth,
-                 st->active_bytes, st->peak_bytes,
+                 st->active_handles + dyn_tables, dyn_tables, st->active_blobs, st->epoch_depth,
+                 st->active_bytes + dyn_bytes, dyn_bytes, st->peak_bytes,
                  st->cu_pool_bytes, st->cuda_allocs, st->cuda_reuses,
                  st->cuda_launches, st->cuda_syncs,
                  st->cublas_calls, st->last_batch_ms,
@@ -3029,7 +3103,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         return true;
     }
     if (strcmp(verb, "RESET_PEAK") == 0) {
-        st->peak_bytes = st->active_bytes;
+        st->peak_bytes = st->active_bytes + rt_dyn_emb_active_bytes();
         send_ok(fd, req_id, NULL);
         return true;
     }
@@ -3050,6 +3124,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
         uint64_t h = 0;
         if (ntoks != 4 || !rt_parse_u64(toks[3], &h)) {
             send_err(fd, req_id, 0, "BAD_ARGS", "EPOCH_KEEP expects 1 handle");
+            return true;
+        }
+        if (rt_dyn_emb_epoch_keep(st, h)) {
+            send_ok(fd, req_id, NULL);
             return true;
         }
         RtSlot *s = rt_lookup_handle(st, h);
@@ -4046,6 +4124,37 @@ static bool handle_line(RtState *st, int fd, char *line) {
         send_ok(fd, req_id, payload);
         return true;
     }
+    if (strcmp(verb, "TBE_MMAP_OPEN") == 0) {
+        if (ntoks != 6 && ntoks != 7) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "TBE_MMAP_OPEN expects 3 or 4 args: <path> <dtype> <numel> [writable=0|1]");
+            return true;
+        }
+        RtDtype dt;
+        int64_t numel = 0;
+        bool writable = false;
+        if (!rt_parse_dtype(toks[4], &dt) || !rt_parse_i64(toks[5], &numel)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad TBE_MMAP_OPEN dtype or numel");
+            return true;
+        }
+        if (ntoks == 7) {
+            if (strcmp(toks[6], "1") == 0 || strcmp(toks[6], "writable=1") == 0) {
+                writable = true;
+            } else if (strcmp(toks[6], "0") == 0 || strcmp(toks[6], "writable=0") == 0) {
+                writable = false;
+            } else {
+                send_err(fd, req_id, 0, "ERR_PARSE", "bad TBE_MMAP_OPEN writable flag");
+                return true;
+            }
+        }
+        uint64_t out_h = 0;
+        char errcode[64] = {0}, errbuf[256] = {0};
+        if (!rt_op_tbe_mmap_open(st, toks[3], dt, numel, writable, &out_h, errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+            return true;
+        }
+        send_ok_u64(fd, req_id, out_h);
+        return true;
+    }
     if (strcmp(verb, "TBE_FWD") == 0 && ntoks == 14 && !st->is_cuda) {
         int B = 0, T = 0, D = 0, out_F = 0, out_f_off = 0, mode_mean = 0;
         if (!rt_parse_int(toks[8], &B) || !rt_parse_int(toks[9], &T) || !rt_parse_int(toks[10], &D) ||
@@ -4061,6 +4170,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
         char ann_payload[512] = {0}, errcode[64] = {0}, errbuf[256] = {0};
         int ar = rt_ann_try_dispatch(st, verb, toks, ntoks, ann_payload, sizeof(ann_payload),
                                      errcode, errbuf, sizeof(errbuf));
+        if (ar == 0) {
+            ar = rt_dyn_emb_try_dispatch(st, verb, toks, ntoks, ann_payload, sizeof(ann_payload),
+                                         errcode, errbuf, sizeof(errbuf));
+        }
         if (ar != 0) {
             if (ar > 0) {
                 send_ok(fd, req_id, ann_payload[0] ? ann_payload : NULL);

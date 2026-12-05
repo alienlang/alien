@@ -6,10 +6,14 @@
 ;;;   3. Datagram handles never skip a receive after a short read (two queued datagrams both arrive)
 ;;;   4. The per-connection response wire cache: identical keep-alive requests whose handler changes status or body
 ;;;      every time must each get their own framing
+;;;   5. Multi-acceptor servers (shared listener and :reuseport t SO_REUSEPORT groups): port 0 ephemeral bind,
+;;;      concurrent keep-alive clients, RFC 9112 edge cases on every listener, and a clean stop that kills every
+;;;      acceptor, the supervisor and reaper, closes live connections, frees the port and leaks no descriptor
 ;;; Run: alien --acr --lib-dir lib --file tests/acr/t58_acr_http_crown.aln --bin /tmp/t58 && /tmp/t58
 
 (import acr_net :as net)
 (import acr_http :as http)
+(import acr_supervisor :as sup)
 
 ;; Abort with a clear label when cond-ok is false.
 (def- assert-ok ((label str) cond-ok)
@@ -246,8 +250,164 @@
     (http/acr-http-stop srv)
     t))
 
+;; Number of open file descriptors in this process.
+(def- open-fd-count () !fs-ro
+  (len (sys-readdir "/proc/self/fd")))
+
+;; Wait for a 'down of pid within ms, returning t when it arrived (a dead pid reports at once).
+(def- await-down (pid ms) (!io !actors)
+  (monitor pid)
+  (recv-match
+    ((list 'down p _) :when (equal p pid) t)
+    ((:after ms) nil)))
+
+;; Wait for every pid in pids to be down.
+(def- all-down (pids) (!io !actors)
+  (if (null pids) t (and (await-down (car pids) 3000) (all-down (cdr pids)))))
+
+;; Pids of a supervisor child summary ((id pid) ...).
+(def- summary-pids (items)
+  (if (null items) nil (cons (car (cdr (car items))) (summary-pids (cdr items)))))
+
+;; True when no element of xs repeats.
+(def- distinct-p (xs)
+  (or (null xs) (and (not (member (car xs) (cdr xs))) (distinct-p (cdr xs)))))
+
+;; s repeated n times.
+(def- repeat-str (s n)
+  (if (<= n 0) "" (cat s (repeat-str s (- n 1)))))
+
+;; Child pids reported by the server's supervisor.
+(def- acceptor-pids (srv) (!io !actors)
+  (send (get srv ':sup) (list 'which-children (self)))
+  (summary-pids (recv-match
+                  ((list 'children items) items)
+                  ((:after 3000) nil))))
+
+;; Send wire on a fresh connection and return everything the server writes before closing it.
+(def- exchange-to-eof (port wire) (!io !actors)
+  (let ((fd (net/acr-tcp-connect "127.0.0.1" port 3000)))
+    (assert-ok "exchange connect" (not (null fd)))
+    (net/acr-tcp-write fd wire 2000)
+    (let ((got (read-to-eof fd "")))
+      (net/acr-tcp-close fd)
+      got)))
+
+;; Status line of a raw response wire.
+(def- status-of (wire)
+  (let ((eol (string-find wire "\r\n" 0)))
+    (if (< eol 0) wire (sub wire 0 eol))))
+
+;; Count of occurrences of needle in hay from i.
+(def- count-of (hay needle i acc)
+  (let ((j (string-find hay needle i)))
+    (if (< j 0) acc (count-of hay needle (+ j (len needle)) (+ acc 1)))))
+
+;; One keep-alive client: k sequential GETs on one connection, each answered 200 with the shared body.
+(def- ka-client (parent port k) (!io !actors !dyn)
+  (let ((fd (net/acr-tcp-connect "127.0.0.1" port 3000)))
+    (if (null fd)
+      (send parent 'client-failed)
+      (progn
+        (ka-loop fd "GET /mx HTTP/1.1\r\nHost: x\r\n\r\n" "" 0 k
+          (lambda (i line body) (and (equal line "HTTP/1.1 200 OK") (equal body "mx"))))
+        (net/acr-tcp-close fd)
+        (send parent 'client-done)))))
+
+;; Spawn n keep-alive clients of k requests each, all reporting to parent.
+(def- spawn-clients (parent port n k) (!io !actors !dyn)
+  (if (<= n 0)
+    t
+    (progn
+      (spawn (lambda () (ka-client parent port k)) nil)
+      (spawn-clients parent port (- n 1) k))))
+
+;; Collect n client completion messages, failing on any failure or timeout.
+(def- await-clients (n) (!io !actors)
+  (if (<= n 0)
+    t
+    (let ((m (recv-timeout 20000)))
+      (assert-ok "multi client finished" (and (pairp m) (eq (cdr m) 'client-done)))
+      (await-clients (- n 1)))))
+
+;; RFC 9112 framing must hold on every acceptor: each check opens its own connection, so the kernel spreads
+;; them over the whole SO_REUSEPORT group.
+(def- check-rfc-edges (port rounds) (!io !actors)
+  (if (<= rounds 0)
+    t
+    (let ((pipe (exchange-to-eof port (cat "GET /mx HTTP/1.1\r\nHost: x\r\n\r\n"
+                                           "HEAD /mx HTTP/1.1\r\nHost: x\r\n\r\n"
+                                           "GET /mx HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))))
+      (assert-ok "pipelined three responses" (= (count-of pipe "HTTP/1.1 200 OK\r\n" 0 0) 3))
+      (assert-ok "pipelined HEAD omits body" (= (count-of pipe "\r\n\r\nmx" 0 0) 2))
+      (assert-ok "pipelined close honoured" (>= (string-find pipe "connection: close\r\n" 0) 0))
+      (assert-ok "missing Host is 400"
+        (equal (status-of (exchange-to-eof port "GET /mx HTTP/1.1\r\n\r\n")) "HTTP/1.1 400 Bad Request"))
+      (assert-ok "TE plus CL is 400"
+        (equal (status-of (exchange-to-eof port (cat "POST /mx HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"
+                                                     "Content-Length: 3\r\n\r\nabc")))
+               "HTTP/1.1 400 Bad Request"))
+      (assert-ok "bare LF header is 400"
+        (equal (status-of (exchange-to-eof port "GET /mx HTTP/1.1\r\nHost: x\nX: y\r\n\r\n")) "HTTP/1.1 400 Bad Request"))
+      (assert-ok "oversized head is 431"
+        (equal (status-of (exchange-to-eof port (cat "GET /mx HTTP/1.1\r\nHost: x\r\nX: " (repeat-str "a" 2048) "\r\n\r\n")))
+               "HTTP/1.1 431 Request Header Fields Too Large"))
+      (let ((h10 (exchange-to-eof port "GET /mx HTTP/1.0\r\n\r\n")))
+        (assert-ok "HTTP/1.0 served then closed"
+          (and (equal (status-of h10) "HTTP/1.1 200 OK") (>= (string-find h10 "connection: close\r\n" 0) 0))))
+      (check-rfc-edges port (- rounds 1)))))
+
+;; A server with n acceptors (SO_REUSEPORT group when reuseport) on an ephemeral port: concurrent keep-alive
+;; clients, RFC edge cases, the keep-alive cap, then a stop that leaves no actor, listener or descriptor behind.
+(def- check-multi-acceptor (n reuseport) (!io !actors !dyn !fs-ro)
+  (let* ((fds0 (open-fd-count))
+         (calls (spawn (lambda () (counter-loop 0)) nil))
+         (handler (lambda (req) (progn (next-count calls) (http/acr-http-text 200 "mx"))))
+         (srv (http/acr-http-start 0 (http/acr-http-router (list (list "*" "/mx" handler)))
+                (map ':acceptors n ':reuseport reuseport ':max-keep-alive-requests 50 ':max-header-bytes 1024)))
+         (_up (assert-ok "multi start" (mapp srv)))
+         (port (http/acr-http-port srv))
+         (lfds (get srv ':listeners))
+         (accs (acceptor-pids srv))
+         (me (self)))
+    (assert-ok "multi ephemeral port" (and (> port 0) (< port 65536)))
+    (assert-ok "multi listener count" (= (len lfds) (if reuseport n 1)))
+    (assert-ok "multi listeners distinct" (distinct-p lfds))
+    (assert-ok "multi acceptor count" (= (len accs) n))
+    (assert-ok "multi port held exclusively" (null (net/acr-tcp-listen-opt port)))
+    (assert-ok "multi no foreign reuseport join" (or reuseport (null (net/acr-tcp-listen-reuseport-opt port))))
+    ;; 24 concurrent clients of 30 requests each: every request runs the handler.
+    (spawn-clients me port 24 30)
+    (await-clients 24)
+    (assert-ok "handler ran on every request" (= (next-count calls) 720))
+    (check-rfc-edges port 3)
+    ;; The keep-alive cap closes the connection after its 50th response.
+    (let ((capped (exchange-to-eof port (repeat-str "GET /mx HTTP/1.1\r\nHost: x\r\n\r\n" 60))))
+      (assert-ok "keep-alive cap response count" (= (count-of capped "HTTP/1.1 200 OK\r\n" 0 0) 50))
+      (assert-ok "keep-alive cap closes last" (= (count-of capped "connection: close\r\n" 0 0) 1)))
+    ;; Stop with an idle keep-alive connection open: the server must close it and every actor must exit.
+    (let ((idle (net/acr-tcp-connect "127.0.0.1" port 3000)))
+      (assert-ok "idle connect" (not (null idle)))
+      (net/acr-tcp-write idle "GET /mx HTTP/1.1\r\nHost: x\r\n\r\n" 2000)
+      (assert-ok "idle first response" (equal (nth 1 (read-response idle "")) "mx"))
+      (assert-ok "multi stop" (http/acr-http-stop srv))
+      (let ((rd (net/acr-tcp-read idle 64 3000)))
+        (assert-ok "stop closes live connection" (and (not (null rd)) (= (len rd) 0))))
+      (net/acr-tcp-close idle))
+    (assert-ok "acceptors exited" (all-down accs))
+    (assert-ok "supervisor and reaper exited" (all-down (list (get srv ':sup) (get srv ':reaper))))
+    (assert-ok "stopped server refuses" (null (net/acr-tcp-connect-opt "127.0.0.1" port 1000)))
+    ;; An exclusive bind succeeds only once every listener of the group is closed.
+    (let ((again (net/acr-tcp-listen port)))
+      (assert-ok "port released" (not (null again)))
+      (net/acr-tcp-close (car again)))
+    (sup/exit-actor calls (quote kill))
+    (assert-ok "counter exited" (await-down calls 3000))
+    (assert-ok "no descriptor leak" (<= (open-fd-count) fds0))
+    t))
+
 ;; Run every regression phase.
-(def xa-cli-main () (!io !actors !dyn)
+(def xa-cli-main () (!io !actors !dyn !fs-ro)
   (let* ((lp (net/acr-tcp-listen 0))
          (lfd (car lp))
          (port (cdr lp))
@@ -262,6 +422,9 @@
     (check-timeouts lfd port)
     (check-datagrams)
     (check-wire-cache)
+    (check-multi-acceptor 4 t)
+    (check-multi-acceptor 4 nil)
+    (check-multi-acceptor 1 t)
     (net/acr-tcp-close lfd)
     (print "PASS t58_acr_http_crown")
     0))

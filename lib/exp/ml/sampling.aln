@@ -582,23 +582,33 @@
        (pda-pack unicode-base depth stk fields (fx+ sub 1)))
       (t -1)))
 
+  ;; Pop one container level on '}' or ']', transitioning to DONE (30) at depth 0 or AFTER_VAL (29).
+  (def- pda-close-container ((depth i64) (stk i64) (fields i64)) -> i64
+    (let ((nd (fx- depth 1)))
+      (if (fx= nd 0)
+        (pda-pack 30 0 0 0 0)
+        (pda-pack 29 nd (fxshr stk 1) fields 0))))
+
+  ;; Advance one byte inside a JSON key (normal=3) or string value (normal=8) body.
+  (def- step-str-body ((b i64) (normal i64) (esc i64) (done-mode i64) (depth i64) (stk i64)
+                       (fields i64) (sub i64) (max-str i64)) -> i64
+    (cond
+      ((fx= b 34) (pda-pack done-mode depth stk fields 0))
+      ((and (fx= b 92) (fx<= (fx+ sub 2) max-str))
+       (pda-pack esc depth stk fields (fx+ sub 1)))
+      ((and (fx>= b 32) (fx<= b 126) (not (fx= b 92)) (fx< sub max-str))
+       (pda-pack normal depth stk fields (fx+ sub 1)))
+      (t -1)))
+
   ;; Transition from AFTER_VAL (or delimiter terminating a complete number) on byte b.
   (def- step-after-val ((b i64) (depth i64) (stk i64) (fields i64) (max-fields i64)) -> i64
     (let ((top-arr (fx= (fxand stk 1) 1)))
       (cond
         ((ws-byte-p b) (pda-pack 29 depth stk fields 0))
-        ((and (not top-arr) (fx= b 125))
-         (let ((nd (fx- depth 1)))
-           (if (fx= nd 0)
-             (pda-pack 30 0 0 0 0)
-             (pda-pack 29 nd (fxshr stk 1) fields 0))))
+        ((and (not top-arr) (fx= b 125)) (pda-close-container depth stk fields))
         ((and (not top-arr) (fx= b 44) (fx< fields max-fields))
          (pda-pack 2 depth stk fields 0))
-        ((and top-arr (fx= b 93))
-         (let ((nd (fx- depth 1)))
-           (if (fx= nd 0)
-             (pda-pack 30 0 0 0 0)
-             (pda-pack 29 nd (fxshr stk 1) fields 0))))
+        ((and top-arr (fx= b 93)) (pda-close-container depth stk fields))
         ((and top-arr (fx= b 44) (fx< fields max-fields))
          (pda-pack 6 depth stk (fx+ fields 1) 0))
         (t -1))))
@@ -637,11 +647,7 @@
         (1
          (cond
            ((ws-byte-p b) skey)
-           ((fx= b 125)
-            (let ((nd (fx- depth 1)))
-              (if (fx= nd 0)
-                (pda-pack 30 0 0 0 0)
-                (pda-pack 29 nd (fxshr stk 1) fields 0))))
+           ((fx= b 125) (pda-close-container depth stk fields))
            ((and (fx= b 34) (fx< fields max-fields))
             (pda-pack 3 depth stk (fx+ fields 1) 0))
            (t -1)))
@@ -651,14 +657,7 @@
            ((and (fx= b 34) (fx< fields max-fields))
             (pda-pack 3 depth stk (fx+ fields 1) 0))
            (t -1)))
-        (3
-         (cond
-           ((fx= b 34) (pda-pack 5 depth stk fields 0))
-           ((and (fx= b 92) (fx<= (fx+ sub 2) max-str))
-            (pda-pack 4 depth stk fields (fx+ sub 1)))
-           ((and (fx>= b 32) (fx<= b 126) (not (fx= b 92)) (fx< sub max-str))
-            (pda-pack 3 depth stk fields (fx+ sub 1)))
-           (t -1)))
+        (3 (step-str-body b 3 4 5 depth stk fields sub max-str))
         (4 (step-escaped b 3 32 depth stk fields sub max-str))
         (5
          (cond
@@ -672,22 +671,11 @@
         (7
          (cond
            ((ws-byte-p b) skey)
-           ((fx= b 93)
-            (let ((nd (fx- depth 1)))
-              (if (fx= nd 0)
-                (pda-pack 30 0 0 0 0)
-                (pda-pack 29 nd (fxshr stk 1) fields 0))))
+           ((fx= b 93) (pda-close-container depth stk fields))
            ((fx< fields max-fields)
             (step-val-start b depth stk (fx+ fields 1) max-depth max-num))
            (t -1)))
-        (8
-         (cond
-           ((fx= b 34) (pda-pack 29 depth stk fields 0))
-           ((and (fx= b 92) (fx<= (fx+ sub 2) max-str))
-            (pda-pack 9 depth stk fields (fx+ sub 1)))
-           ((and (fx>= b 32) (fx<= b 126) (not (fx= b 92)) (fx< sub max-str))
-            (pda-pack 8 depth stk fields (fx+ sub 1)))
-           (t -1)))
+        (8 (step-str-body b 8 9 29 depth stk fields sub max-str))
         (9 (step-escaped b 8 48 depth stk fields sub max-str))
         (10 (if (fx= b 114) (pda-pack 11 depth stk fields 0) -1))
         (11 (if (fx= b 117) (pda-pack 12 depth stk fields 0) -1))

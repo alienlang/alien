@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1051 fns, 0 structs | 35 effectful]
+# [Alien pure view (python) | 1072 fns, 0 structs | 35 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -8946,28 +8946,30 @@ def xan_s_cc_collect_int_eqs(tids, terms, adj, acc):
     else:
         return xan_s_cc_collect_int_eqs_list(map_keys(adj), terms, adj, acc)
 
-# Solver state: (vec bank bank-n steps-rev active step-limit)
-# Append a derived linear inequality and its kernel-checkable proof step to the solver's CG bank.
+# Solver state: (vec mixes bank-n steps-rev active step-limit)
+# The solver never reads bank rows back (live rows travel in `active` as (idx . lin), and the kernel rebuilds its
+# own bank from the hypotheses and steps), so only bank-n, the index the next derived row takes, is tracked. Slot 0
+# holds the read-only per-refutation term weight table of xan-s-make-mixes.
+# Append a derived linear inequality and its kernel-checkable proof step at the next CG bank index.
 def xan_s_emit_step(st, step, lin):
-    bank = al_at(st, 0)
+    mixes = al_at(st, 0)
     bn = al_at(st, 1)
     srev = al_at(st, 2)
     act = al_at(st, 3)
     lim = al_at(st, 4)
-    nbank = map_put(bank, bn, lin)
-    return [nbank, al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, lin), act), lim]
+    return [mixes, al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, lin), act), lim]
 
 # Load inequalities in bank order, or return the first constant contradiction without building its suffix.
 # local
-def xan_s_load_hyps(hyps: list[Any], idx: int, bank: XanIntAnyUMap, act_rev: list[Any]):
+def xan_s_load_hyps(hyps: list[Any], idx: int, mixes: list[int], act_rev: list[Any]):
     if (hyps is None):
-        return cons(None, [bank, idx, None, reverse(act_rev), 6000])
+        return cons(None, [mixes, idx, None, reverse(act_rev), 6000])
     else:
         h = head(hyps)
         if al_truthy(xan_lin_is_contra_p(h)):
             return cons(idx, None)
         else:
-            return xan_s_load_hyps(tail(hyps), al_wrap((idx + 1)), map_put(bank, idx, h), cons(cons(idx, h), act_rev))
+            return xan_s_load_hyps(tail(hyps), al_wrap((idx + 1)), mixes, cons(cons(idx, h), act_rev))
 
 # Inject CC int equalities into CG bank
 def xan_s_inject_cc_eqs(eqs, st):
@@ -9050,127 +9052,236 @@ def xan_s_inject_static_nl(tids, all_tids, terms, st):
             return xan_s_inject_static_nl(tail(tids), all_tids, terms, st)
 
 # GCD normalize active list & deduplicate/subsume identical coeff vectors (keep max c0)
-def xan_s_gcd_norm_loop(act, bank, bn, srev, out_act):
+# Rows below the watermark `wm` already passed this loop (gcd 1, neither contradiction nor tautology) and rows are
+# immutable, so they are kept as is without recomputing the gcd; every row at or above `wm` is new since that pass.
+def xan_s_gcd_norm_loop(act, mixes, bn, srev, out_act, wm: int):
     if (act is None):
-        return [None, bank, bn, srev, reverse(out_act)]
+        return [None, mixes, bn, srev, reverse(out_act)]
     else:
         item = head(act)
         idx = head(item)
         lin = tail(item)
-        if al_truthy(xan_lin_is_contra_p(lin)):
-            return [idx, bank, bn, srev, out_act]
-        elif al_truthy(xan_lin_is_taut_p(lin)):
-            return xan_s_gcd_norm_loop(tail(act), bank, bn, srev, out_act)
-        else:
-            g = xan_lin_coeffs_gcd(tail(lin), 0)
-            if (g > 1):
-                nlin = xan_lin_cg_div(lin, g)
-                if al_truthy(xan_lin_is_contra_p(nlin)):
-                    return [bn, map_put(bank, bn, nlin), al_wrap((bn + 1)), cons([sym("div"), idx, g], srev), out_act]
-                elif al_truthy(xan_lin_is_taut_p(nlin)):
-                    return xan_s_gcd_norm_loop(tail(act), bank, bn, srev, out_act)
-                else:
-                    return xan_s_gcd_norm_loop(tail(act), map_put(bank, bn, nlin), al_wrap((bn + 1)), cons([sym("div"), idx, g], srev), cons(cons(bn, nlin), out_act))
+        if (idx < wm):
+            return xan_s_gcd_norm_loop(tail(act), mixes, bn, srev, cons(item, out_act), wm)
+        elif (tail(lin) is None):
+            if (head(lin) > 0):
+                return [idx, mixes, bn, srev, out_act]
             else:
-                return xan_s_gcd_norm_loop(tail(act), bank, bn, srev, cons(item, out_act))
-
-# Pack two small term IDs and their relative unit sign into a disjoint key range.
-# The first sign picks k or -1-k, so complementing a packed key still negates the whole vector.
-# local
-def xan_s_cs_unit_pair_key(p: tuple[int, int], q: tuple[int, int], fallback: list[Any]) -> Any:
-    v = head(p)
-    w = head(q)
-    c = tail(p)
-    d = tail(q)
-    if ((v >= 0) and
-        (v < w) and
-        (w < 134217728) and
-        (al_eq(c, 1) or al_eq(c, -1)) and
-        (al_eq(d, 1) or al_eq(d, -1))):
-        k = al_wrap(((54043195528445952 if al_eq(c, d) else 36028797018963968) + al_wrap((al_wrap((v * 134217728)) + w))))
-        if al_eq(c, 1):
-            return k
+                return xan_s_gcd_norm_loop(tail(act), mixes, bn, srev, out_act, wm)
         else:
-            return al_wrap((-1 - k))
-    else:
-        return fallback
+            g = xan_s_coeffs_gcd(tail(lin), 0)
+            if (g > 1):
+                nlin = cons(xan_ceil_div(head(lin), g), xan_lin_div_coeffs(tail(lin), g, None))
+                if (not (tail(nlin) is None)):
+                    return xan_s_gcd_norm_loop(tail(act), mixes, al_wrap((bn + 1)), cons([sym("div"), idx, g], srev), cons(cons(bn, nlin), out_act), wm)
+                elif (head(nlin) > 0):
+                    return [bn, mixes, al_wrap((bn + 1)), cons([sym("div"), idx, g], srev), out_act]
+                else:
+                    return xan_s_gcd_norm_loop(tail(act), mixes, bn, srev, out_act, wm)
+            else:
+                return xan_s_gcd_norm_loop(tail(act), mixes, bn, srev, cons(item, out_act), wm)
 
-# Encode common unit directions as fixnums, using exact structural keys outside the packed ranges.
+# The exact gcd of a nonempty coefficient list (as xan-lin-coeffs-gcd), stopping at the first unit coefficient or
+# unit partial gcd; g is the gcd so far (0 to start).
 # local
-def xan_s_cs_key(cs: list[Any]) -> Any:
+def xan_s_coeffs_gcd(cs: list[Any], g) -> Any:
     if (cs is None):
-        return cs
+        return g
+    else:
+        c = tail(head(cs))
+        if (al_eq(c, 1) or al_eq(c, -1)):
+            return 1
+        else:
+            ac = ((0 - c) if (c < 0) else c)
+            ng = (ac if al_num_eq(g, 0) else (g if al_num_eq(ac, 0) else xan_gcd_loop(g, ac)))
+            if al_num_eq(ng, 1):
+                return 1
+            else:
+                return xan_s_coeffs_gcd(tail(cs), ng)
+
+# Pseudo-random direction-hash weight of a small term ID (xorshift-multiply mix).
+# local
+def xan_s_var_mix(v: int) -> int:
+    x1 = al_wrap((al_wrap((v + 40503)) * 1024819115206086677))
+    x2 = (x1 ^ (x1 >> 29))
+    x3 = al_wrap((x2 * 945431628472861957))
+    return (x3 ^ (x3 >> 31))
+
+# Fill slots v..n-1 of a weight table with xan-s-var-mix.
+# local
+# !unique: tb: !i64-vec, -> !i64-vec
+def xan_s_fill_mixes(tb: list[int], v: int, n: int) -> list[int]:
+    if (v >= n):
+        return tb
+    else:
+        return xan_s_fill_mixes(map_put(tb, v, xan_s_var_mix(v)), al_wrap((v + 1)), n)
+
+# Per-refutation table of the direction-hash weight of every term ID below n (at least one slot). It rides in solver
+# state slot 0, and its length also bounds the term IDs counted in a vector by xan-s-count-signs-fused.
+# local
+def xan_s_make_mixes(n: int) -> list[int]:
+    m = (n if (n > 0) else 1)
+    return xan_s_fill_mixes(([0] * m), 0, m)
+
+# Linear direction hash sum(c_i * mix(v_i)) of a coefficient vector in wrapping fixnum arithmetic (mix read from the
+# table for IDs it covers), so the opposite vector hashes to the exact negation. Returns nil unless every term ID and
+# coefficient is an exact integer strictly inside (-2^40, 2^40) (other vectors take the structural path).
+# local
+def xan_s_cs_hash(cs: list[Any], mixes: list[int], h: int) -> Any:
+    if (cs is None):
+        return h
     else:
         p = head(cs)
-        tail_2 = tail(cs)
-        if (tail_2 is None):
-            v = head(p)
-            c = tail(p)
-            if ((v < 0) or (v >= 36028797018963968)):
-                return cs
-            elif al_eq(c, 1):
-                return v
-            elif al_eq(c, -1):
-                return al_wrap((-1 - v))
-            else:
-                return cs
-        elif (tail(tail_2) is None):
-            return xan_s_cs_unit_pair_key(p, head(tail_2), cs)
+        v = head(p)
+        c = tail(p)
+        if (numberp(v) and
+            numberp(c) and
+            (v > -1099511627776) and
+            (v < 1099511627776) and
+            (c > -1099511627776) and
+            (c < 1099511627776)):
+            return xan_s_cs_hash(tail(cs), mixes, al_wrap((h + al_wrap((c * (al_at(mixes, v) if ((v >= 0) and (v < al_len(mixes))) else xan_s_var_mix(v)))))))
         else:
-            return cs
+            return None
 
-# Look up the opposite direction using the fixnum encoding or exact coefficient negation.
+# True when two small-valued coefficient vectors are identical term by term (exact `equal` on hashed vectors).
 # local
-def xan_s_cs_opposite_key(key):
-    if numberp(key):
-        return al_wrap((-1 - key))
+def xan_s_cs_eq_p(a: list[Any], b: list[Any]) -> bool:
+    if (a is None):
+        return al_bool((b is None))
+    elif (b is None):
+        return None
     else:
-        return xan_lin_neg_coeffs(key, None)
+        pa = head(a)
+        pb = head(b)
+        if (al_num_eq(head(pa), head(pb)) and al_num_eq(tail(pa), tail(pb))):
+            return xan_s_cs_eq_p(tail(a), tail(b))
+        else:
+            return None
 
-# Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term.
-def xan_s_dedup_active_loop(act: list[Any], best_map: XanAnyUMap, key_order: list[Any]):
-    if (act is None):
-        return cons(None, xan_s_dedup_collect(key_order, best_map, None))
+# True when small-valued vector b is exactly the negation of a (same term IDs, opposite coefficients).
+# local
+def xan_s_cs_neg_p(a: list[Any], b: list[Any]) -> bool:
+    if (a is None):
+        return al_bool((b is None))
+    elif (b is None):
+        return None
     else:
+        pa = head(a)
+        pb = head(b)
+        if (al_num_eq(head(pa), head(pb)) and al_num_eq(al_wrap((tail(pa) + tail(pb))), 0)):
+            return xan_s_cs_neg_p(tail(a), tail(b))
+        else:
+            return None
+
+# Table slot where probing for a vector with direction hash h starts: a final xorshift-multiply avalanche (the linear
+# hash keeps the low-bit patterns of its coefficients) masked to the table size.
+# local
+def xan_s_slot(h: int, mask: int) -> int:
+    x = al_wrap(((h ^ (h >> 31)) * 945431628472861957))
+    return ((x ^ (x >> 29)) & mask)
+
+# Smallest power of two m >= 2n (from the given start): an open-addressing table that is at most half full.
+# local
+def xan_s_table_size(n: int, m: int) -> int:
+    if (m >= al_wrap((2 * n))):
+        return m
+    else:
+        return xan_s_table_size(n, al_wrap((m * 2)))
+
+# One open-addressing pass of the direction dedup. Small vectors live in `tbl` (2^k slots, linear probing), each slot
+# holding 1 + the position in `rows` of the current best row of one exact coefficient vector (0 = empty slot); any
+# other vector keeps its exact structural key in `slow`. A vector and its negation always take the same path. Modes:
+# 0 starts row p, 1 probes from slot s for the opposite vector, 2 probes from slot s for the same vector (s2 is where
+# the same-vector probe starts). `key-order` collects the slot (or structural key) of every distinct vector, newest
+# first.
+# local
+# !unique: tbl: !i64-vec
+def xan_s_dedup_tbl_loop(act: list[Any], mixes: list[int], p: int, tbl: list[int], rows: list[Any], mask: int, slow: XanAnyUMap, key_order: list[Any], mode: int, s: int, s2: int) -> Any:
+    if (act is None):
+        return cons(None, xan_s_dedup_collect(key_order, tbl, rows, slow, None))
+    elif al_num_eq(mode, 0):
         item = head(act)
         lin = tail(item)
-        key = xan_s_cs_key(tail(lin))
-        opp = best_map.get(xan_s_cs_opposite_key(key))
-        if ((not (opp is None)) and ((head(lin) + head(tail(opp))) > 0)):
-            return cons(cons(item, opp), None)
-        else:
-            prev = best_map.get(key)
-            if (not (prev is None)):
-                if (head(lin) > head(tail(prev))):
-                    return xan_s_dedup_active_loop(tail(act), map_put(best_map, key, item), key_order)
-                else:
-                    return xan_s_dedup_active_loop(tail(act), best_map, key_order)
+        cs = tail(lin)
+        hh = xan_s_cs_hash(cs, mixes, 0)
+        if (hh is None):
+            opp = slow.get(xan_lin_neg_coeffs(cs, None))
+            if ((not (opp is None)) and ((head(lin) + head(tail(opp))) > 0)):
+                return cons(cons(item, opp), None)
             else:
-                return xan_s_dedup_active_loop(tail(act), map_put(best_map, key, item), cons(key, key_order))
+                prev = slow.get(cs)
+                if (prev is None):
+                    return xan_s_dedup_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, map_put(slow, cs, item), cons(cs, key_order), 0, 0, 0)
+                elif (head(lin) > head(tail(prev))):
+                    return xan_s_dedup_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, map_put(slow, cs, item), key_order, 0, 0, 0)
+                else:
+                    return xan_s_dedup_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, slow, key_order, 0, 0, 0)
+        else:
+            return xan_s_dedup_tbl_loop(act, mixes, p, tbl, rows, mask, slow, key_order, 1, xan_s_slot(al_wrap((0 - hh)), mask), xan_s_slot(hh, mask))
+    elif al_num_eq(mode, 1):
+        v = al_at(tbl, s)
+        if al_num_eq(v, 0):
+            return xan_s_dedup_tbl_loop(act, mixes, p, tbl, rows, mask, slow, key_order, 2, s2, s2)
+        else:
+            r = al_at(rows, al_wrap((v - 1)))
+            item = head(act)
+            if (not al_truthy(xan_s_cs_neg_p(tail(tail(r)), tail(tail(item))))):
+                return xan_s_dedup_tbl_loop(act, mixes, p, tbl, rows, mask, slow, key_order, 1, (al_wrap((s + 1)) & mask), s2)
+            elif ((head(tail(item)) + head(tail(r))) > 0):
+                return cons(cons(item, r), None)
+            else:
+                return xan_s_dedup_tbl_loop(act, mixes, p, tbl, rows, mask, slow, key_order, 2, s2, s2)
+    else:
+        v = al_at(tbl, s)
+        if al_num_eq(v, 0):
+            return xan_s_dedup_tbl_loop(tail(act), mixes, al_wrap((p + 1)), map_put(tbl, s, al_wrap((p + 1))), rows, mask, slow, cons(s, key_order), 0, 0, 0)
+        else:
+            r = al_at(rows, al_wrap((v - 1)))
+            item = head(act)
+            if (not al_truthy(xan_s_cs_eq_p(tail(tail(r)), tail(tail(item))))):
+                return xan_s_dedup_tbl_loop(act, mixes, p, tbl, rows, mask, slow, key_order, 2, (al_wrap((s + 1)) & mask), s2)
+            elif (head(tail(item)) > head(tail(r))):
+                return xan_s_dedup_tbl_loop(tail(act), mixes, al_wrap((p + 1)), map_put(tbl, s, al_wrap((p + 1))), rows, mask, slow, key_order, 0, 0, 0)
+            else:
+                return xan_s_dedup_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, slow, key_order, 0, 0, 0)
 
-# Materialize the deduplicated active inequality list from the best-per-direction map.
-def xan_s_dedup_collect(keys, best_map, acc):
+# Materialize the deduplicated active inequality list (final best row per vector) in first-occurrence order.
+# local
+# !unique: tbl: !i64-vec
+def xan_s_dedup_collect(keys: list[Any], tbl: list[int], rows: list[Any], slow: XanAnyUMap, acc: list[Any]) -> list[Any]:
     if (keys is None):
         return acc
     else:
-        return xan_s_dedup_collect(tail(keys), best_map, cons(best_map.get(head(keys)), acc))
+        k = head(keys)
+        row = (al_at(rows, al_wrap((al_at(tbl, k) - 1))) if numberp(k) else slow.get(k))
+        return xan_s_dedup_collect(tail(keys), tbl, rows, slow, cons(row, acc))
 
-# Returns (cons contra-idx-or-nil updated-st)
-def xan_s_norm_and_dedup(st):
-    nr = xan_s_gcd_norm_loop(al_at(st, 3), al_at(st, 0), al_at(st, 1), al_at(st, 2), None)
+# Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term (the
+# first row on ties) at the vector's first position. Returns (cons nil rows), or (cons (cons row opp) nil) for the
+# first row whose opposite vector's current best makes the constant sum positive.
+def xan_s_dedup_active(act: list[Any], mixes: list[int]) -> Any:
+    n = xan_proper_list_len(act)
+    if al_num_eq(n, 0):
+        return cons(None, None)
+    else:
+        m = xan_s_table_size(n, 8)
+        return xan_s_dedup_tbl_loop(act, mixes, 0, ([0] * m), vec(*act), al_wrap((m - 1)), {}, None, 0, 0, 0)
+
+# Returns (cons contra-idx-or-nil updated-st); rows of st with bank index below wm are already normalized.
+def xan_s_norm_and_dedup(st, wm: int):
+    nr = xan_s_gcd_norm_loop(al_at(st, 3), al_at(st, 0), al_at(st, 1), al_at(st, 2), None, wm)
     if (not (al_at(nr, 0) is None)):
         return cons(al_at(nr, 0), [al_at(nr, 1), al_at(nr, 2), al_at(nr, 3), None, al_at(st, 4)])
     else:
-        dr = xan_s_dedup_active_loop(al_at(nr, 4), {}, None)
+        dr = xan_s_dedup_active(al_at(nr, 4), al_at(st, 0))
         if (not (head(dr) is None)):
             pair = head(dr)
             it1 = head(pair)
             it2 = tail(pair)
             bn = al_at(nr, 2)
-            c_lin = xan_lin_const((head(tail(it1)) + head(tail(it2))))
             step = [sym("comb"), [cons(head(it1), 1), cons(head(it2), 1)]]
-            nbank = map_put(al_at(nr, 1), bn, c_lin)
-            return cons(bn, [nbank, al_wrap((bn + 1)), cons(step, al_at(nr, 3)), None, al_at(st, 4)])
+            return cons(bn, [al_at(nr, 1), al_wrap((bn + 1)), cons(step, al_at(nr, 3)), None, al_at(st, 4)])
         else:
             return cons(None, [al_at(nr, 1), al_at(nr, 2), al_at(nr, 3), tail(dr), al_at(st, 4)])
 
@@ -9351,21 +9462,58 @@ def xan_s_enrich_nl(tids, all_tids, terms, lom, him, st, done):
         else:
             return xan_s_enrich_nl(tail(tids), all_tids, terms, lom, him, st, done)
 
+# One open-addressing pass of the equality-pair search, keyed exactly like `xan-s-dedup-tbl-loop` (same modes): a row
+# whose opposite vector is stored with the negated constant pairs with it (and is not stored); any other row is stored
+# under its vector, replacing an earlier row with the same vector.
+# local
+# !unique: tbl: !i64-vec
+def xan_s_eq_tbl_loop(act: list[Any], mixes: list[int], p: int, tbl: list[int], rows: list[Any], mask: int, slow: XanAnyUMap, eqs: list[Any], mode: int, s: int, s2: int) -> list[Any]:
+    if (act is None):
+        return eqs
+    elif al_num_eq(mode, 0):
+        it = head(act)
+        lin = tail(it)
+        cs = tail(lin)
+        hh = xan_s_cs_hash(cs, mixes, 0)
+        if (hh is None):
+            hit = slow.get(xan_lin_neg_coeffs(cs, None))
+            if ((not (hit is None)) and al_num_eq((head(lin) + head(tail(hit))), 0)):
+                return xan_s_eq_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, slow, cons(cons(it, hit), eqs), 0, 0, 0)
+            else:
+                return xan_s_eq_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, map_put(slow, cs, it), eqs, 0, 0, 0)
+        else:
+            return xan_s_eq_tbl_loop(act, mixes, p, tbl, rows, mask, slow, eqs, 1, xan_s_slot(al_wrap((0 - hh)), mask), xan_s_slot(hh, mask))
+    elif al_num_eq(mode, 1):
+        v = al_at(tbl, s)
+        if al_num_eq(v, 0):
+            return xan_s_eq_tbl_loop(act, mixes, p, tbl, rows, mask, slow, eqs, 2, s2, s2)
+        else:
+            r = al_at(rows, al_wrap((v - 1)))
+            it = head(act)
+            if (not al_truthy(xan_s_cs_neg_p(tail(tail(r)), tail(tail(it))))):
+                return xan_s_eq_tbl_loop(act, mixes, p, tbl, rows, mask, slow, eqs, 1, (al_wrap((s + 1)) & mask), s2)
+            elif al_num_eq((head(tail(it)) + head(tail(r))), 0):
+                return xan_s_eq_tbl_loop(tail(act), mixes, al_wrap((p + 1)), tbl, rows, mask, slow, cons(cons(it, r), eqs), 0, 0, 0)
+            else:
+                return xan_s_eq_tbl_loop(act, mixes, p, tbl, rows, mask, slow, eqs, 2, s2, s2)
+    else:
+        v = al_at(tbl, s)
+        if (al_num_eq(v, 0) or
+            al_truthy(xan_s_cs_eq_p(tail(tail(al_at(rows, al_wrap((v - 1))))), tail(tail(head(act)))))):
+            return xan_s_eq_tbl_loop(tail(act), mixes, al_wrap((p + 1)), map_put(tbl, s, al_wrap((p + 1))), rows, mask, slow, eqs, 0, 0, 0)
+        else:
+            return xan_s_eq_tbl_loop(act, mixes, p, tbl, rows, mask, slow, eqs, 2, (al_wrap((s + 1)) & mask), s2)
+
 # Match normalized inequalities by coefficient direction. Dedup leaves at most one row per direction,
 # so the constant need not be part of the key, but must be compared exactly before returning a pair.
 # local
-def xan_s_find_eq_pairs(act: list[Any], tbl: XanAnyUMap, eqs: list[Any]) -> list[Any]:
-    if (act is None):
-        return eqs
+def xan_s_find_eq_pairs(act: list[Any], mixes: list[int]) -> list[Any]:
+    n = xan_proper_list_len(act)
+    if al_num_eq(n, 0):
+        return None
     else:
-        it = head(act)
-        lin = tail(it)
-        cs_key = xan_s_cs_key(tail(lin))
-        hit = tbl.get(xan_s_cs_opposite_key(cs_key))
-        if ((not (hit is None)) and al_num_eq((head(lin) + head(tail(hit))), 0)):
-            return xan_s_find_eq_pairs(tail(act), tbl, cons(cons(it, hit), eqs))
-        else:
-            return xan_s_find_eq_pairs(tail(act), map_put(tbl, cs_key, it), eqs)
+        m = xan_s_table_size(n, 8)
+        return xan_s_eq_tbl_loop(act, mixes, 0, ([0] * m), vec(*act), al_wrap((m - 1)), {}, None, 0, 0, 0)
 
 # Iteratively extract acyclic lin-def and mul-def polynomial definitions for the polynomial contradiction shortcut.
 def xan_s_build_poly_defs(eq_pairs, mul_tids, terms, pmap, dsteps_rev, rounds):
@@ -9439,7 +9587,7 @@ def xan_s_poly_def_pass_muls(tids, terms, pmap, dsteps_rev, changed):
 
 # Attempt to refute the active set by finding a strict inequality v1 < v2 whose polynomial normal forms are equal.
 def xan_s_try_poly_contra(act, all_tids, terms, st):
-    eqs = xan_s_find_eq_pairs(act, {}, None)
+    eqs = xan_s_find_eq_pairs(act, al_at(st, 0))
     pr = xan_s_build_poly_defs(eqs, all_tids, terms, {}, None, 12)
     pmap = head(pr)
     dsteps = tail(pr)
@@ -9527,38 +9675,38 @@ def xan_s_pick_unit_var(cs, nl_vars, best):
             return xan_s_pick_unit_var(tail(cs), nl_vars, best)
 
 # Substitute a unit equality across all other active inequalities using certified positive-weight 'comb steps.
-def xan_s_subst_var_loop(act, v, pos_idx, pos_lin, neg_idx, neg_lin, bank, bn, srev, out_act):
+def xan_s_subst_var_loop(act, v, pos_idx, pos_lin, neg_idx, neg_lin, mixes, bn, srev, out_act):
     if (act is None):
-        return [None, bank, bn, srev, reverse(out_act)]
+        return [None, mixes, bn, srev, reverse(out_act)]
     else:
         it = head(act)
         idx = head(it)
         lin = tail(it)
         if (al_num_eq(idx, pos_idx) or al_num_eq(idx, neg_idx)):
-            return xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, bank, bn, srev, out_act)
+            return xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, mixes, bn, srev, out_act)
         else:
             c = xan_lin_coeff(tail(lin), v)
             if al_num_eq(c, 0):
-                return xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, bank, bn, srev, cons(it, out_act))
+                return xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, mixes, bn, srev, cons(it, out_act))
             else:
                 use_idx = (neg_idx if (c > 0) else pos_idx)
                 use_lin = (neg_lin if (c > 0) else pos_lin)
                 w = xan_abs(c)
-                nlin = xan_lin_add(lin, xan_lin_scale(use_lin, w))
+                nlin = xan_s_lin_comb2(lin, 1, use_lin, w)
                 step = [sym("comb"), [cons(idx, 1), cons(use_idx, w)]]
                 if al_truthy(xan_lin_is_contra_p(nlin)):
-                    return [bn, map_put(bank, bn, nlin), al_wrap((bn + 1)), cons(step, srev), out_act]
+                    return [bn, mixes, al_wrap((bn + 1)), cons(step, srev), out_act]
                 elif al_truthy(xan_lin_is_taut_p(nlin)):
-                    return xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, bank, bn, srev, out_act)
+                    return xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, mixes, bn, srev, out_act)
                 else:
-                    return xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, map_put(bank, bn, nlin), al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, nlin), out_act))
+                    return xan_s_subst_var_loop(tail(act), v, pos_idx, pos_lin, neg_idx, neg_lin, mixes, al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, nlin), out_act))
 
 # Returns (vec contra-idx-or-nil st eq-trace)
 def xan_s_elim_unit_eqs(st, nl_vars, eq_trace, max_iters):
     if (max_iters <= 0):
         return [None, st, eq_trace]
     else:
-        eqs = xan_s_find_eq_pairs(al_at(st, 3), {}, None)
+        eqs = xan_s_find_eq_pairs(al_at(st, 3), al_at(st, 0))
         u = xan_s_find_unit_eq(eqs, nl_vars)
         if (u is None):
             return [None, st, eq_trace]
@@ -9574,44 +9722,50 @@ def xan_s_elim_unit_eqs(st, nl_vars, eq_trace, max_iters):
                 return [al_at(sr, 0), [al_at(sr, 1), al_at(sr, 2), al_at(sr, 3), None, al_at(st, 4)], eq_trace]
             else:
                 st1 = [al_at(sr, 1), al_at(sr, 2), al_at(sr, 3), al_at(sr, 4), al_at(st, 4)]
-                nr = xan_s_norm_and_dedup(st1)
+                nr = xan_s_norm_and_dedup(st1, al_at(st, 1))
                 if (not (head(nr) is None)):
                     return [head(nr), tail(nr), eq_trace]
                 else:
                     return xan_s_elim_unit_eqs(tail(nr), nl_vars, cons([v, [pos_it], [neg_it]], eq_trace), al_wrap((max_iters - 1)))
 
-# Fourier-Motzkin variable selection (minimum fill-in |pos|*|neg|) with linear !map counters
-def xan_s_count_signs_fused(act: list[Any], cs: list[Any], pcnt: XanIntCntUMap, ncnt: XanIntCntUMap, vlist: XanIntList, seen: XanIntUSet):
+# Packed sign counter of one variable: positive count in bits 33 and up, negative count in bits 1..32 (both are
+# below the row count) and a seen bit 0, updated for one coefficient c (a zero coefficient only marks it seen).
+# local
+def xan_s_bump_signs(e: int, c) -> int:
+    return ((al_wrap((e + 8589934592)) if (c > 0) else (al_wrap((e + 2)) if (c < 0) else e)) | 1)
+
+# Fourier-Motzkin variable selection (minimum fill-in |pos|*|neg|) with one packed counter per variable, in the
+# !i64-vec `cnt` for term IDs below its length and in the linear !map `big` otherwise; the first sighting of a variable
+# conses it onto vlist.
+# !unique: cnt: !i64-vec
+def xan_s_count_signs_fused(act: list[Any], cs: list[Any], cnt: list[int], big: XanIntCntUMap, vlist: XanIntList):
     if (not (cs is None)):
         p = head(cs)
         v = head(p)
         c = tail(p)
-        is_new = al_bool((not (v in seen)))
-        vlist1 = (cons(v, vlist) if al_truthy(is_new) else vlist)
-        seen1: XanIntUSet = (map_put(seen, v, True) if al_truthy(is_new) else seen)
-        old_p = (al_map_get_or(pcnt, v, 0) if (c > 0) else 0)
-        pcnt1: XanIntCntUMap = (map_put(pcnt, v, al_wrap((old_p + 1))) if (c > 0) else pcnt)
-        old_n = (al_map_get_or(ncnt, v, 0) if (c < 0) else 0)
-        ncnt1: XanIntCntUMap = (map_put(ncnt, v, al_wrap((old_n + 1))) if (c < 0) else ncnt)
-        return xan_s_count_signs_fused(act, tail(cs), pcnt1, ncnt1, vlist1, seen1)
+        if ((v >= 0) and (v < al_len(cnt))):
+            e = al_at(cnt, v)
+            return xan_s_count_signs_fused(act, tail(cs), map_put(cnt, v, xan_s_bump_signs(e, c)), big, (cons(v, vlist) if al_num_eq(e, 0) else vlist))
+        else:
+            e = al_map_get_or(big, v, 0)
+            return xan_s_count_signs_fused(act, tail(cs), cnt, map_put(big, v, xan_s_bump_signs(e, c)), (cons(v, vlist) if al_num_eq(e, 0) else vlist))
     elif (not (act is None)):
-        return xan_s_count_signs_fused(tail(act), tail(tail(head(act))), pcnt, ncnt, vlist, seen)
+        return xan_s_count_signs_fused(tail(act), tail(tail(head(act))), cnt, big, vlist)
     else:
-        return xan_s_pick_best_var(vlist, pcnt, ncnt, None, 0)
+        return xan_s_pick_best_var(vlist, cnt, big, None, 0)
 
-# Select the next Fourier-Motzkin elimination variable minimizing |pos| * |neg| fill-in.
-def xan_s_pick_best_var(vlist: XanIntList, pcnt: dict[int, int], ncnt: dict[int, int], best_v, best_score):
+# Select the next Fourier-Motzkin elimination variable minimizing |pos| * |neg| fill-in (first minimum in vlist).
+def xan_s_pick_best_var(vlist: XanIntList, cnt: list[int], big: dict[int, int], best_v, best_score):
     if (vlist is None):
         return best_v
     else:
         v = head(vlist)
-        pc = al_map_get_or(pcnt, v, 0)
-        nc = al_map_get_or(ncnt, v, 0)
-        sc = (pc * nc)
+        e = (al_at(cnt, v) if ((v >= 0) and (v < al_len(cnt))) else al_map_get_or(big, v, 0))
+        sc = ((e >> 33) * ((e >> 1) & 4294967295))
         if ((best_v is None) or (sc < best_score)):
-            return xan_s_pick_best_var(tail(vlist), pcnt, ncnt, v, sc)
+            return xan_s_pick_best_var(tail(vlist), cnt, big, v, sc)
         else:
-            return xan_s_pick_best_var(tail(vlist), pcnt, ncnt, best_v, best_score)
+            return xan_s_pick_best_var(tail(vlist), cnt, big, best_v, best_score)
 
 # Partition active inequalities into positive-, negative-, and zero-coefficient buckets for a chosen variable.
 def xan_s_part_by_var(act, v, pos, neg, zero):
@@ -9627,43 +9781,108 @@ def xan_s_part_by_var(act, v, pos, neg, zero):
         else:
             return xan_s_part_by_var(tail(act), v, pos, neg, cons(it, zero))
 
-# Eliminate one variable between a single positive inequality and all negative inequalities via GCD-scaled 'comb steps.
-def xan_s_fm_cross_inner(ip, lp, a, negs, v, bank, bn, srev, out_act, lim):
-    if (negs is None):
-        return [None, bank, bn, srev, out_act]
-    elif (bn >= lim):
-        return [sym("budget"), bank, bn, srev, out_act]
+# Exact product of a coefficient and a combination weight, keeping the value itself for a unit weight.
+# local
+def xan_s_mulw(c, w):
+    if al_eq(w, 1):
+        return c
     else:
-        nit = head(negs)
+        return (c * w)
+
+# Scale the untouched tail of one side of a fused combination exactly like xan-lin-scale: a unit weight shares the
+# tail, any other weight copies it with scaled coefficients, dropping zero products.
+# local
+def xan_s_scale_tail(cs: list[Any], w) -> list[Any]:
+    if al_eq(w, 1):
+        return cs
+    else:
+        return xan_lin_scale_coeffs(cs, w, None)
+
+# Merge two ascending sparse coefficient lists scaled by wa and wb in one pass, cancelling zero sums; the result is
+# the list xan-lin-add returns for the two scaled forms, without building either scaled list.
+# local
+def xan_s_merge_scaled(a: list[Any], wa, b: list[Any], wb, acc: list[Any]) -> list[Any]:
+    if (a is None):
+        return xan_rev_append(acc, xan_s_scale_tail(b, wb))
+    elif (b is None):
+        return xan_rev_append(acc, xan_s_scale_tail(a, wa))
+    else:
+        pa = head(a)
+        pb = head(b)
+        va = head(pa)
+        vb = head(pb)
+        if (va < vb):
+            if al_eq(wa, 1):
+                return xan_s_merge_scaled(tail(a), wa, b, wb, cons(pa, acc))
+            else:
+                x = (tail(pa) * wa)
+                return xan_s_merge_scaled(tail(a), wa, b, wb, (acc if al_num_eq(x, 0) else cons(cons(va, x), acc)))
+        elif (va > vb):
+            if al_eq(wb, 1):
+                return xan_s_merge_scaled(a, wa, tail(b), wb, cons(pb, acc))
+            else:
+                x = (tail(pb) * wb)
+                return xan_s_merge_scaled(a, wa, tail(b), wb, (acc if al_num_eq(x, 0) else cons(cons(vb, x), acc)))
+        else:
+            sc = ((tail(pa) if al_eq(wa, 1) else (tail(pa) * wa)) + (tail(pb) if al_eq(wb, 1) else (tail(pb) * wb)))
+            return xan_s_merge_scaled(tail(a), wa, tail(b), wb, (acc if al_num_eq(sc, 0) else cons(cons(va, sc), acc)))
+
+# Fused exact combination l1*w1 + l2*w2 of two canonical forms (w1, w2 >= 1), equal to
+# (xan-lin-add (xan-lin-scale l1 w1) (xan-lin-scale l2 w2)).
+# local
+def xan_s_lin_comb2(l1, w1, l2, w2):
+    return cons(
+        (xan_s_mulw(head(l1), w1) + xan_s_mulw(head(l2), w2)),
+        xan_s_merge_scaled(tail(l1), w1, tail(l2), w2, None)
+    )
+
+# Pair every negative row with b, the negated (positive) coefficient of the eliminated variable v, once per step.
+# local
+def xan_s_neg_weights(negs: list[Any], v, acc: list[Any]) -> list[Any]:
+    if (negs is None):
+        return reverse(acc)
+    else:
+        return xan_s_neg_weights(tail(negs), v, cons(cons((0 - xan_lin_coeff(tail(tail(head(negs))), v)), head(negs)), acc))
+
+# Eliminate one variable between a single positive inequality (coefficient a > 0) and all negative inequalities
+# (pre-paired with their b > 0 by xan-s-neg-weights) via GCD-scaled 'comb steps.
+def xan_s_fm_cross_inner(ip, lp, a, bnegs, mixes, bn, srev, out_act, lim):
+    if (bnegs is None):
+        return [None, mixes, bn, srev, out_act]
+    elif (bn >= lim):
+        return [sym("budget"), mixes, bn, srev, out_act]
+    else:
+        bnit = head(bnegs)
+        b = head(bnit)
+        nit = tail(bnit)
         in_ = head(nit)
         ln = tail(nit)
-        b = (0 - xan_lin_coeff(tail(ln), v))
-        g = xan_gcd(a, b)
+        g = xan_gcd_loop(a, b)
         wp = al_div(b, g)
         wq = al_div(a, g)
-        nlin = xan_lin_add(xan_lin_scale(lp, wp), xan_lin_scale(ln, wq))
+        nlin = xan_s_lin_comb2(lp, wp, ln, wq)
         step = [sym("comb"), [cons(ip, wp), cons(in_, wq)]]
-        if al_truthy(xan_lin_is_contra_p(nlin)):
-            return [bn, map_put(bank, bn, nlin), al_wrap((bn + 1)), cons(step, srev), out_act]
-        elif al_truthy(xan_lin_is_taut_p(nlin)):
-            return xan_s_fm_cross_inner(ip, lp, a, tail(negs), v, bank, bn, srev, out_act, lim)
+        if (not (tail(nlin) is None)):
+            return xan_s_fm_cross_inner(ip, lp, a, tail(bnegs), mixes, al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, nlin), out_act), lim)
+        elif (head(nlin) > 0):
+            return [bn, mixes, al_wrap((bn + 1)), cons(step, srev), out_act]
         else:
-            return xan_s_fm_cross_inner(ip, lp, a, tail(negs), v, map_put(bank, bn, nlin), al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, nlin), out_act), lim)
+            return xan_s_fm_cross_inner(ip, lp, a, tail(bnegs), mixes, bn, srev, out_act, lim)
 
 # Compute all pairwise Fourier-Motzkin cross-combinations for one variable elimination step within the budget.
-def xan_s_fm_cross(pos, negs, v, bank, bn, srev, out_act, lim):
+def xan_s_fm_cross(pos, bnegs, v, mixes, bn, srev, out_act, lim):
     if (pos is None):
-        return [None, bank, bn, srev, out_act]
+        return [None, mixes, bn, srev, out_act]
     else:
         pit = head(pos)
         ip = head(pit)
         lp = tail(pit)
         a = xan_lin_coeff(tail(lp), v)
-        ir = xan_s_fm_cross_inner(ip, lp, a, negs, v, bank, bn, srev, out_act, lim)
+        ir = xan_s_fm_cross_inner(ip, lp, a, bnegs, mixes, bn, srev, out_act, lim)
         if (not (al_at(ir, 0) is None)):
             return ir
         else:
-            return xan_s_fm_cross(tail(pos), negs, v, al_at(ir, 1), al_at(ir, 2), al_at(ir, 3), al_at(ir, 4), lim)
+            return xan_s_fm_cross(tail(pos), bnegs, v, al_at(ir, 1), al_at(ir, 2), al_at(ir, 3), al_at(ir, 4), lim)
 
 # FM loop -> (vec status contra-idx-or-nil st trace) where status in 'contra | 'sat | 'budget
 def xan_s_fm_loop(st, trace):
@@ -9673,7 +9892,7 @@ def xan_s_fm_loop(st, trace):
     elif (al_at(st, 1) >= al_at(st, 4)):
         return [sym("budget"), None, st, trace]
     else:
-        v = xan_s_count_signs_fused(act, None, {}, {}, None, {})
+        v = xan_s_count_signs_fused(act, None, ([0] * (al_len(al_at(st, 0)))), {}, None)
         if (v is None):
             return [sym("sat"), None, st, trace]
         else:
@@ -9687,7 +9906,7 @@ def xan_s_fm_loop(st, trace):
             elif (xan_proper_list_len(zero) > 350):
                 return [sym("budget"), None, st, trace]
             else:
-                cr = xan_s_fm_cross(pos, neg, v, al_at(st, 0), al_at(st, 1), al_at(st, 2), zero, al_at(st, 4))
+                cr = xan_s_fm_cross(pos, xan_s_neg_weights(neg, v, None), v, al_at(st, 0), al_at(st, 1), al_at(st, 2), zero, al_at(st, 4))
                 if al_eq(al_at(cr, 0), sym("budget")):
                     return [sym("budget"), None, st, trace]
                 elif (not (al_at(cr, 0) is None)):
@@ -9699,7 +9918,7 @@ def xan_s_fm_loop(st, trace):
                     ]
                 else:
                     st1 = [al_at(cr, 1), al_at(cr, 2), al_at(cr, 3), al_at(cr, 4), al_at(st, 4)]
-                    nr = xan_s_norm_and_dedup(st1)
+                    nr = xan_s_norm_and_dedup(st1, al_at(st, 1))
                     if (not (head(nr) is None)):
                         return [sym("contra"), head(nr), tail(nr), ntrace]
                     else:
@@ -9832,26 +10051,25 @@ def xan_s_classify_nl(all_tids, terms):
 # Certifying single-pass interval bound propagation for nonlinear terms:
 # Given active inequalities and current single-var bounds (lom/him), derive tighter
 # single-var bounds for variables (e.g. from y+z=w or q+r<=K) using exact CG comb/div steps.
-def xan_s_try_bound_comb(cs, target_v, c_target, lom, him, acc_w, acc_lin):
+# Each bound row scaled by |cu| cancels exactly the u term it is combined with, so the sum of the inequality and
+# all scaled bounds is c0 + sum(|cu| * k_u) on the target term alone (pair `tp`, shared from the input row): build it
+# directly, without the intermediate forms. Returns (cons weights combined-row), or nil when a bound is missing.
+def xan_s_try_bound_comb(cs, target_v, lom, him, acc_w, c0, tp):
     if (cs is None):
-        return cons(acc_w, acc_lin)
+        return cons(acc_w, cons(c0, [tp]))
     else:
         p = head(cs)
         u = head(p)
         cu = tail(p)
         if al_num_eq(u, target_v):
-            return xan_s_try_bound_comb(tail(cs), target_v, c_target, lom, him, acc_w, acc_lin)
+            return xan_s_try_bound_comb(tail(cs), target_v, lom, him, acc_w, c0, p)
         else:
             b = (lom.get(u) if (cu > 0) else him.get(u))
             if (b is None):
                 return None
             else:
                 w = xan_abs(cu)
-                b_idx = tail(b)
-                b_k = head(b)
-                b_lin = cons(b_k, [cons(u, (-1 if (cu > 0) else 1))])
-                nlin = xan_lin_add(acc_lin, xan_lin_scale(b_lin, w))
-                return xan_s_try_bound_comb(tail(cs), target_v, c_target, lom, him, cons(cons(b_idx, w), acc_w), nlin)
+                return xan_s_try_bound_comb(tail(cs), target_v, lom, him, cons(cons(tail(b), w), acc_w), (c0 + xan_s_mulw(head(b), w)), tp)
 
 # Try tightening each variable's lower or upper bound from one linear inequality by combining it with current bounds on the other variables and emitting proof steps.
 def xan_s_prop_one_ineq_vars(cs_rem, idx, lin, lom, him, st, chg):
@@ -9861,7 +10079,7 @@ def xan_s_prop_one_ineq_vars(cs_rem, idx, lin, lom, him, st, chg):
         p = head(cs_rem)
         v = head(p)
         cv = tail(p)
-        res = xan_s_try_bound_comb(tail(lin), v, cv, lom, him, [cons(idx, 1)], lin)
+        res = xan_s_try_bound_comb(tail(lin), v, lom, him, [cons(idx, 1)], head(lin), None)
         if (res is None):
             return xan_s_prop_one_ineq_vars(tail(cs_rem), idx, lin, lom, him, st, chg)
         else:
@@ -9914,7 +10132,7 @@ def xan_s_prop_bounds_rounds(act, lom, him, st, rounds):
 
 # Top-level certifying refutation search (with B&B split depth limit & preclassified NL info)
 def xan_s_refute_lia_ex(hyps_le, hyps_teq, all_tids, terms, cc_eqs, nl_info, bb_depth):
-    initial = xan_s_load_hyps(hyps_le, 0, {}, None)
+    initial = xan_s_load_hyps(hyps_le, 0, xan_s_make_mixes(xan_proper_list_len(all_tids)), None)
     c0 = head(initial)
     if (not (c0 is None)):
         return [sym("cg"), None, c0]
@@ -9926,7 +10144,7 @@ def xan_s_refute_lia_ex(hyps_le, hyps_teq, all_tids, terms, cc_eqs, nl_info, bb_
         nl_vars = al_at(nl_info, 3)
         st1 = (st0 if (cc_eqs is None) else xan_s_inject_cc_eqs(cc_eqs, st0))
         st2 = (st1 if (static_nl is None) else xan_s_inject_static_nl(static_nl, all_tids, terms, st1))
-        nr0 = xan_s_norm_and_dedup(st2)
+        nr0 = xan_s_norm_and_dedup(st2, 0)
         if (not (head(nr0) is None)):
             return [sym("cg"), reverse(al_at(tail(nr0), 2)), head(nr0)]
         else:
@@ -9945,7 +10163,7 @@ def xan_s_refute_lia_ex(hyps_le, hyps_teq, all_tids, terms, cc_eqs, nl_info, bb_
             nr1 = (
                 cons(None, head(er0))
                 if al_num_eq(al_at(head(er0), 1), al_at(st3, 1))
-                else xan_s_norm_and_dedup(head(er0))
+                else xan_s_norm_and_dedup(head(er0), al_at(st3, 1))
             )
             if (not (head(nr1) is None)):
                 return [sym("cg"), reverse(al_at(tail(nr1), 2)), head(nr1)]
@@ -9976,7 +10194,7 @@ def xan_s_refute_lia_ex(hyps_le, hyps_teq, all_tids, terms, cc_eqs, nl_info, bb_
                                                     (
                                                         cons(None, head(er1))
                                                         if al_num_eq(al_at(head(er1), 1), al_at(st4, 1))
-                                                        else xan_s_norm_and_dedup(head(er1))
+                                                        else xan_s_norm_and_dedup(head(er1), al_at(st4, 1))
                                                     )
                                             )(xan_s_enrich_nl(dyn_nl, all_tids, terms, al_at(pb1, 0), al_at(pb1, 1), al_at(pb1, 2), tail(er0)))
                                     )(xan_s_prop_bounds_rounds(al_at(st4, 3), head(bs1), tail(bs1), st4, 6))
@@ -20107,7 +20325,102 @@ def xan_st_direct_cg() -> bool:
         else None
     )
 
-# Exercise the solver's compact keys, exact fallback, and first-contradiction bank indexing.
+# Reference direction dedup with exact structural map keys: the specification `xan-s-dedup-active` must match.
+# local
+def xan_st_ref_dedup(act: list[Any], best, key_order: list[Any]) -> Any:
+    if (act is None):
+        return cons(None, xan_list_map((lambda k: best.get(k)), reverse(key_order)))
+    else:
+        item = head(act)
+        lin = tail(item)
+        key = tail(lin)
+        opp = best.get(xan_lin_neg_coeffs(key, None))
+        if ((not (opp is None)) and ((head(lin) + head(tail(opp))) > 0)):
+            return cons(cons(item, opp), None)
+        else:
+            prev = best.get(key)
+            if (prev is None):
+                return xan_st_ref_dedup(tail(act), map_put(best, key, item), cons(key, key_order))
+            elif (head(lin) > head(tail(prev))):
+                return xan_st_ref_dedup(tail(act), map_put(best, key, item), key_order)
+            else:
+                return xan_st_ref_dedup(tail(act), best, key_order)
+
+# Reference equality-pair search with exact structural map keys: the specification `xan-s-find-eq-pairs` must match.
+# local
+def xan_st_ref_eq_pairs(act: list[Any], tbl, eqs: list[Any]) -> list[Any]:
+    if (act is None):
+        return eqs
+    else:
+        it = head(act)
+        lin = tail(it)
+        hit = tbl.get(xan_lin_neg_coeffs(tail(lin), None))
+        if ((not (hit is None)) and al_num_eq((head(lin) + head(tail(hit))), 0)):
+            return xan_st_ref_eq_pairs(tail(act), tbl, cons(cons(it, hit), eqs))
+        else:
+            return xan_st_ref_eq_pairs(tail(act), map_put(tbl, tail(lin), it), eqs)
+
+# Next state of the self-test's deterministic linear congruential generator (31-bit).
+# local
+def xan_st_lcg(x: int) -> int:
+    return (al_wrap((al_wrap((x * 1103515245)) + 12345)) & 2147483647)
+
+# Pseudo-random nonzero coefficient: mostly small, sometimes 2^62 (forcing the structural fallback path).
+# local
+def xan_st_rand_coeff(x: int) -> Any:
+    k = ((x >> 8) % 9)
+    if al_num_eq(k, 0):
+        if al_num_eq((x & 1), 0):
+            return 4611686018427387904
+        else:
+            return -4611686018427387904
+    elif (k < 5):
+        return al_wrap((k - 5))
+    else:
+        return al_wrap((k - 4))
+
+# Pseudo-random canonical coefficient vector over term IDs 0..4 (ascending, nonzero), never empty.
+# local
+def xan_st_rand_cs(x: int, v: int, acc: list[Any]) -> list[Any]:
+    if (v > 4):
+        if (acc is None):
+            return [cons(2, 1)]
+        else:
+            return reverse(acc)
+    elif al_num_eq(((x >> (al_wrap((v + 3)) & 63)) & 1), 1):
+        return xan_st_rand_cs(xan_st_lcg(x), al_wrap((v + 1)), cons(cons(v, xan_st_rand_coeff(xan_st_lcg(x))), acc))
+    else:
+        return xan_st_rand_cs(x, al_wrap((v + 1)), acc)
+
+# Pseudo-random active rows (idx . (c0 . cs)) dense in repeated and opposite directions.
+# local
+def xan_st_rand_rows(x: int, i: int, n: int, acc: list[Any]) -> list[Any]:
+    if (i >= n):
+        return reverse(acc)
+    else:
+        x1 = xan_st_lcg(x)
+        return xan_st_rand_rows(xan_st_lcg(x1), al_wrap((i + 1)), n, cons(cons(i, cons(al_wrap((((x1 >> 5) % 7) - 3)), xan_st_rand_cs(x1, 0, None))), acc))
+
+# Compare the table-based dedup and equality search against the structural references on many random batches.
+# local
+def xan_st_dedup_matches_ref(seed: int, k: int) -> bool:
+    if (k <= 0):
+        return True
+    else:
+        rows = xan_st_rand_rows(seed, 0, al_wrap((1 + (seed % 100))), None)
+        mixes = xan_s_make_mixes((seed % 6))
+        d = xan_s_dedup_active(rows, mixes)
+        ref = xan_st_ref_dedup(rows, {}, None)
+        if (al_equal(d, ref) and
+            al_equal(xan_s_find_eq_pairs(rows, mixes), xan_st_ref_eq_pairs(rows, {}, None)) and
+            ((not (head(d) is None)) or
+                al_equal(xan_s_find_eq_pairs(tail(d), mixes), xan_st_ref_eq_pairs(tail(d), {}, None)))):
+            return xan_st_dedup_matches_ref(xan_st_lcg(al_wrap((seed + k))), al_wrap((k - 1)))
+        else:
+            return None
+
+# Exercise the solver's direction hashing, exact structural fallback, open-addressing dedup against a structural
+# reference, normalization watermark, and first-contradiction bank indexing.
 # local
 def xan_st_solver_keys() -> bool:
     vmax = xan_fx_max()
@@ -20115,14 +20428,25 @@ def xan_st_solver_keys() -> bool:
     nonunit = [cons(0, 1152921504606846976)]
     mixed = [cons(0, -1), cons(1, 1)]
     same = [cons(0, -1), cons(1, -1)]
-    edge = [cons(134217726, 1), cons(134217727, -1)]
-    wide = [cons(134217727, 1), cons(134217728, -1)]
+    edge = [cons(7, -1099511627775), cons(1099511627775, 1)]
+    wide = [cons(7, -1), cons(1099511627776, 1)]
     hyps = [xan_lin_var(0), xan_lin_const(7), xan_lin_const(8)]
-    first = xan_s_load_hyps(hyps, 0, {}, None)
+    mx = xan_s_make_mixes(3)
+    first = xan_s_load_hyps(hyps, 0, mx, None)
     large = 1152921504606846977
     pos = cons(0, cons(large, mixed))
     neg = cons(1, cons((0 - large), xan_lin_neg_coeffs(mixed, None)))
     loose = cons(1, cons((-1 - large), tail(tail(neg))))
+    hm = xan_s_cs_hash(mixed, mx, 0)
+    bp = cons(2, cons(0, nonunit))
+    bq = cons(3, cons(1, xan_lin_neg_coeffs(nonunit, None)))
+    ra = cons(4, cons(-5, mixed))
+    rb = cons(5, cons(-6, same))
+    rc = cons(6, cons(-1, mixed))
+    rn = cons(7, cons(6, xan_lin_neg_coeffs(mixed, None)))
+    row = cons(0, cons(1, [cons(0, 2), cons(1, 2)]))
+    n0 = xan_s_gcd_norm_loop([row], {}, 1, None, None, 0)
+    n1 = xan_s_gcd_norm_loop([row], {}, 1, None, None, 1)
     return (
         (
             (
@@ -20138,50 +20462,102 @@ def xan_st_solver_keys() -> bool:
                                                     (
                                                         (
                                                             (
-                                                                xan_st_direct_cg()
-                                                                if al_truthy(xan_k_check_refutation(hyps, None, None, {}, [sym("cg"), None, head(first)], 0))
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            (
+                                                                                (
+                                                                                    (
+                                                                                        (
+                                                                                            (
+                                                                                                (
+                                                                                                    (
+                                                                                                        (
+                                                                                                            (
+                                                                                                                (
+                                                                                                                    xan_st_direct_cg()
+                                                                                                                    if al_truthy(xan_k_check_refutation(hyps, None, None, {}, [sym("cg"), None, head(first)], 0))
+                                                                                                                    else None
+                                                                                                                )
+                                                                                                                if al_eq(head(first), 1)
+                                                                                                                else None
+                                                                                                            )
+                                                                                                            if al_equal(al_at(n1, 4), [row])
+                                                                                                            else None
+                                                                                                        )
+                                                                                                        if al_eq(al_at(n1, 2), 1)
+                                                                                                        else None
+                                                                                                    )
+                                                                                                    if al_equal(al_at(n0, 4), [cons(1, cons(1, [cons(0, 1), cons(1, 1)]))])
+                                                                                                    else None
+                                                                                                )
+                                                                                                if al_equal(al_at(n0, 3), [[sym("div"), 0, 2]])
+                                                                                                else None
+                                                                                            )
+                                                                                            if al_truthy(xan_st_dedup_matches_ref(12345, 64))
+                                                                                            else None
+                                                                                        )
+                                                                                        if al_eq(xan_s_count_signs_fused([cons(8, cons(0, [cons(1, 1), cons(9, 1)])), cons(9, cons(0, [cons(1, -1), cons(9, 1)]))], None, ([0] * 3), {}, None), 9)
+                                                                                        else None
+                                                                                    )
+                                                                                    if al_eq(xan_s_count_signs_fused([ra, rb, cons(8, cons(0, [cons(9, 1)])), cons(9, cons(0, [cons(9, -1)]))], None, ([0] * 3), {}, None), 0)
+                                                                                    else None
+                                                                                )
+                                                                                if al_equal(xan_s_dedup_active([ra, rn], mx), cons(cons(rn, ra), None))
+                                                                                else None
+                                                                            )
+                                                                            if al_equal(xan_s_dedup_active([ra, rb, rc], mx), cons(None, [rc, rb]))
+                                                                            else None
+                                                                        )
+                                                                        if al_equal(xan_s_dedup_active([bp, bq], mx), cons(cons(bq, bp), None))
+                                                                        else None
+                                                                    )
+                                                                    if al_equal(xan_s_dedup_active(None, mx), cons(None, None))
+                                                                    else None
+                                                                )
+                                                                if al_eq(xan_s_table_size(5, 8), 16)
                                                                 else None
                                                             )
-                                                            if al_eq(head(first), 1)
+                                                            if al_eq(xan_s_table_size(4, 8), 8)
                                                             else None
                                                         )
-                                                        if al_equal(xan_s_cs_key([cons(36028797018963968, 1)]), [cons(36028797018963968, 1)])
+                                                        if (not al_truthy(xan_s_cs_eq_p(mixed, [cons(0, -1)])))
                                                         else None
                                                     )
-                                                    if al_equal(xan_s_cs_key(wide), wide)
+                                                    if (not al_truthy(xan_s_cs_neg_p(mixed, same)))
                                                     else None
                                                 )
-                                                if numberp(xan_s_cs_key(edge))
+                                                if al_truthy(xan_s_cs_neg_p(mixed, xan_lin_neg_coeffs(mixed, None)))
                                                 else None
                                             )
-                                            if (not al_eq(xan_s_cs_key(same), xan_s_cs_key(mixed)))
+                                            if (not al_eq(xan_s_cs_hash(same, mx, 0), hm))
                                             else None
                                         )
-                                        if al_eq(xan_s_cs_opposite_key(xan_s_cs_key(same)), xan_s_cs_key([cons(0, 1), cons(1, 1)]))
+                                        if al_eq(xan_s_cs_hash(mixed, xan_s_make_mixes(0), 0), hm)
                                         else None
                                     )
-                                    if al_eq(xan_s_cs_opposite_key(xan_s_cs_key(mixed)), xan_s_cs_key([cons(0, 1), cons(1, -1)]))
+                                    if al_eq(xan_s_cs_hash(xan_lin_neg_coeffs(mixed, None), mx, 0), al_wrap((0 - hm)))
                                     else None
                                 )
-                                if al_equal(xan_s_cs_opposite_key(xan_s_cs_key(nonunit)), [cons(0, -1152921504606846976)])
+                                if numberp(hm)
                                 else None
                             )
-                            if al_eq(xan_s_cs_key(tail(xan_lin_var_c(0, -1))), -1)
+                            if numberp(xan_s_cs_hash(edge, mx, 0))
                             else None
                         )
-                        if al_eq(xan_s_cs_key(tail(xan_lin_var(0))), 0)
+                        if (xan_s_cs_hash(wide, mx, 0) is None)
                         else None
                     )
-                    if al_equal(xan_s_cs_opposite_key(xan_s_cs_key(unit)), [cons(vmax, -1)])
+                    if (xan_s_cs_hash(nonunit, mx, 0) is None)
                     else None
                 )
-                if al_equal(xan_s_cs_key(unit), unit)
+                if (xan_s_cs_hash(unit, mx, 0) is None)
                 else None
             )
-            if (xan_s_find_eq_pairs([pos, loose], {}, None) is None)
+            if (xan_s_find_eq_pairs([pos, loose], mx) is None)
             else None
         )
-        if al_equal(xan_s_find_eq_pairs([pos, neg], {}, None), [cons(neg, pos)])
+        if al_equal(xan_s_find_eq_pairs([pos, neg], mx), [cons(neg, pos)])
         else None
     )
 
