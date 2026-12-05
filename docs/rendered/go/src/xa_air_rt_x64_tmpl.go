@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 39 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 46 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -8,6 +8,49 @@ type AlPair struct {
 }
 
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return alEq(a, b)
+	}
+}
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
@@ -555,6 +598,60 @@ func xaAirM4bTmplData(lut any, s any, i any, end any, dict any, labels any, mod 
 	}
 }
 
+// Locate the end of the optional dependency token at record offset i.
+func xaAirM4bTmplSkipDeps(s any, i any, end any) any {
+	if ((i < end) && (alAt(s, i) == 94)) {
+		return alWrap((xaAirM4bTmplTokEnd(s, i, end) + 1))
+	} else {
+		return i
+	}
+}
+
+// Prepend decoded dependencies to the link worklist; all tokens are compiler-generated label indices.
+func xaAirM4bTmplPushDeps(lut any, dict any, s any, i any, end any, wl any) any {
+	if (i == end) {
+		return wl
+	} else if (alWrap((i + 2)) > end) {
+		return xaAirM4bTmplCorrupt()
+	} else {
+		return xaAirM4bTmplPushDeps(
+			lut,
+			dict,
+			s,
+			alWrap((i + 2)),
+			end,
+			alCons(alAt(dict, xaAirM4bTmplIdx(lut, s, i)), wl),
+		)
+	}
+}
+
+// Read a routine's target-specific dependency prefix without decoding code, data, or events.
+// A missing record/prefix (live bootstrap or an older table) requires the raw-body scanner.
+func xaAirM4bTmplDeps(index any, name any, wl any) any {
+	start := func() any { if (index == nil) { return nil }; return xaSbGetVal(name, alAt(index, 3)) }()
+	if (start == nil) {
+		return nil
+	} else {
+		sub := alAt(alAt(index, 0), (start & 15))
+		s := alAt(sub, 0)
+		off := alShr(start, 4)
+		end := stringFind(s, "\n", off)
+		i := alWrap((xaAirM4bTmplTokEnd(s, alWrap((off + 3)), end) + 1))
+		if ((i < end) && (alAt(s, i) == 94)) {
+			return alCons(true, xaAirM4bTmplPushDeps(
+				alAt(index, 4),
+				alAt(sub, 1),
+				s,
+				alWrap((i + 1)),
+				xaAirM4bTmplTokEnd(s, i, end),
+				wl,
+			))
+		} else {
+			return nil
+		}
+	}
+}
+
 // Append a record's code runs, pool pieces and deferred rel32 references at the chunk position, reading the labels
 // and pool of the record's own shard sub-index. Returns (pos . acc).
 func xaAirM4bTmplCode(lut any, s any, i any, end any, sub any, pos any, labels any, acc any) any {
@@ -624,7 +721,16 @@ func xaAirM4bTmplLink(index any, start any, mod any, sst any, sdefs any) any {
 	h := alWrap((off + 3))
 	hend := xaAirM4bTmplTokEnd(s, h, end)
 	kind := alAt(s, h)
-	ev := xaAirM4bTmplEvents(lut, s, alWrap((hend + 1)), end, dict, 1, mod, nil)
+	ev := xaAirM4bTmplEvents(
+		lut,
+		s,
+		xaAirM4bTmplSkipDeps(s, alWrap((hend + 1)), end),
+		end,
+		dict,
+		1,
+		mod,
+		nil,
+	)
 	labels := nth(2, ev)
 	bc := xaAirM4bTmplBclos(lut, s, alHead(ev), end, dict, nil)
 	sst1 := func() any {
@@ -682,5 +788,55 @@ func xaAirM4bTmplAnyTextP(texts any) any {
 // Test whether an air-m4b compile can link preassembled records instead of lowering the whole runtime.
 func xaAirM4bTmplHaveP() any {
 	return xaAirM4bTmplAnyTextP(xaAirM4bTmplTexts())
+}
+
+// An xa-jit-call reference by itself does not make a standalone ELF a JIT host. It checks the
+// immutable export table for xa-jit-compile BEFORE building or consuming the runtime symbol table.
+// Keep the builtin itself (and its diagnostic) via normal reachability. Any compiler hook or other
+// JIT/sandbox capability still takes the full-runtime path.
+func xaAirM4bFullRuntimeRefP(ref any) any {
+	return alAnd(
+		xaAirRtJitRefP(ref),
+		func() any {
+			return ((!(alEqual(ref, "rt_b_xa_jit_call"))) && (!(alEqual(ref, "rt_clo_xa_jit_call"))))
+		},
+	)
+}
+
+// Detect runtime references that require the reflective export table, not just a JIT-related name.
+func xaAirM4bAnyFullRuntimeRefP(refs any) any {
+	if (refs == nil) {
+		return nil
+	} else if alTruthy(xaAirM4bFullRuntimeRefP(alHead(refs))) {
+		return true
+	} else {
+		return xaAirM4bAnyFullRuntimeRefP(alTail(refs))
+	}
+}
+
+// Use the same policy in unfused AIR-L compiles, retaining the full set for embedded compiler hooks.
+func xaAirM4bModUsesJitP(lmod any, bclos any) any {
+	return alOr(
+		xaAirRtAnyJitFnP(xaAirModFuncs(lmod)),
+		func() any {
+			return alOr(
+				xaAirM4bAnyFullRuntimeRefP(xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil)),
+				func() any {
+					return xaAirM4bAnyFullRuntimeRefP(bclos)
+				},
+			)
+		},
+	)
+}
+
+// Keep the original CLI and worker implementations when just the unavailable xa-jit-call path is
+// linked: --jit-aln must still report the no-compiler diagnostic and sandbox-worker retain its ABI.
+func xaAirM4bUnbackedJitRoots(refs any, bclos any, roots any) any {
+	if (alTruthy(xaAirRtM4bStrInP("rt_b_xa_jit_call", refs)) ||
+		alTruthy(xaAirRtM4bStrInP("rt_clo_xa_jit_call", bclos))) {
+		return alCons("rt_sandbox_worker_main", alCons("rt_w2s_jit_cli_exec", alCons("rt_w2s_jit_cli_cleanup", roots)))
+	} else {
+		return roots
+	}
 }
 

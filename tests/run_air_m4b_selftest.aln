@@ -3957,6 +3957,28 @@ send_wire_file \"done.bin\" 0
                           " (expected " want ")"))
               (check-template-coverage live src (cdr o2)))))))))
 
+;; A standalone xa-jit-call must keep its error path but not drag in the reflective export table.
+;; A real compiler hook (even a mock one) must opt back in. Use a relative size check to allow runtime growth.
+(def- check-runtime-treeshake (ctx pass) (!fs-ro !fs !exec)
+  (let* ((src "tests/regress/sol_r15_rt_treeshake_unbacked_jit.aln")
+         (host (write-src ctx "m4b-treeshake-host.aln"
+                 (cat (read-file src) "\n(def xa-jit-compile (forms syms base) nil)\n")))
+         (small (compile-alien ctx nil src "m4b-treeshake-static"))
+         (full (compile-alien ctx nil host "m4b-treeshake-host"))
+         (mini (compile-alien ctx (list "-O2") "bench/mini_alien.aln" "m4b-treeshake-mini")))
+    (cond
+      ((not (car small)) small)
+      ((not (car full)) full)
+      ((not (car mini)) mini)
+      (t
+       (let* ((sz (len (read-file (cdr small))))
+              (full-sz (len (read-file (cdr full))))
+              (mini-sz (len (read-file (cdr mini)))))
+         (if (and (fx< (fx* 2 sz) full-sz) (fx< mini-sz 480000))
+           (cons t (fx+ pass 1))
+           (cons nil (cat "FAIL: runtime tree-shaking sizes (static/host/mini): "
+                       (str sz) "/" (str full-sz) "/" (str mini-sz)))))))))
+
 ;; Check that the committed templates are fresh (tests/run_air_m4b_gen_templates.aln --check, which validates the
 ;; BEGIN/END markers and slices exactly that region), then compare template and live ELFs for hello_pure (-O2),
 ;; mini_alien (-O1) and the JIT/fused/colliding-string coverage program (-O1/-O2) with every record linked.
@@ -3973,7 +3995,10 @@ send_wire_file \"done.bin\" 0
       (t
        (let* ((hello (check-runtime-template-elf ctx live "examples/hello_pure.aln" t (fx+ pass 1)))
               (mini (if (car hello) (check-runtime-template-elf ctx live "bench/mini_alien.aln" nil (cdr hello)) hello)))
-         (if (car mini) (check-template-cover-program ctx live (cdr mini)) mini))))))
+         (if (car mini)
+           (let ((cover (check-template-cover-program ctx live (cdr mini))))
+             (if (car cover) (check-runtime-treeshake ctx (cdr cover)) cover))
+           mini))))))
 
 ;; CLI entrypoint for the AIR-M4b dual-arch selftest suite; returns 0 on full pass or 1 on failure.
 (def xa-cli-main () (!io !fs-ro !fs !exec !actors !try)
