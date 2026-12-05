@@ -1108,6 +1108,8 @@ def xa_air_tc_slot_info_lo(name):
         return [70032, None]
     elif al_equal(name, "ffi-last-err"):
         return [70048, None]
+    elif al_equal(name, "ffi-nursery-reserve-end"):
+        return [70088, None]
     elif al_equal(name, "ffi-saved-fp"):
         return [70056, None]
     elif al_equal(name, "ffi-saved-hl"):

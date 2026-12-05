@@ -4692,12 +4692,26 @@ def xa_air_rt_pal_lib_routines():
                 sym("let"),
                 [
                     [sym("ns"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 16]], 0]],
-                    [sym("ne"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 24]], 0]]
+                    [sym("ne"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 24]], 0]],
+                    [
+                        sym("re"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70088]], 0]
+                    ]
                 ],
                 [
                     sym("if"),
                     [sym("and"), [sym("!="), sym("ns"), 0], [sym("u>"), sym("ne"), sym("ns")]],
-                    [sym("call-void"), "rt_pal_munmap_raw", sym("ns"), [sym("-"), sym("ne"), sym("ns")]]
+                    [
+                        sym("call-void"),
+                        "rt_pal_munmap_raw",
+                        sym("ns"),
+                        [
+                            sym("-"),
+                            [sym("if"), [sym("=="), [sym("+"), sym("ns"), 16777216], sym("re")], sym("re"), sym("ne")],
+                            sym("ns")
+                        ]
+                    ]
                 ]
             ],
             [sym("call-void"), "rt_pal_munmap_raw", sym("tc"), 131072]
@@ -4746,7 +4760,31 @@ def xa_air_rt_pal_lib_routines():
                 [sym("if"), [sym("or"), [sym("<="), sym("tc"), 0], [sym("u>"), sym("tc"), -4096]], [sym("ret"), 0]],
                 [
                     sym("let"),
-                    [[sym("nur"), sym("i64"), [sym("call"), "rt_pal_mmap_anon_raw", 4194304]]],
+                    [[sym("nur"), sym("i64"), 0]],
+                    [
+                        sym("impl"),
+                        [sym("windows"), [sym("set!"), sym("nur"), 0]],
+                        [
+                            sym("portable"),
+                            [sym("set!"), sym("nur"), [sym("call"), "rt_pal_mmap_anon_raw", 16777216]],
+                            [
+                                sym("if"),
+                                [sym("and"), [sym(">"), sym("nur"), 0], [sym("u<="), sym("nur"), -4096]],
+                                [
+                                    sym("store"),
+                                    sym("i64"),
+                                    [sym("i64->ptr"), [sym("+"), sym("tc"), 70088]],
+                                    0,
+                                    [sym("+"), sym("nur"), 16777216]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("or"), [sym("<="), sym("nur"), 0], [sym("u>"), sym("nur"), -4096]],
+                        [sym("set!"), sym("nur"), [sym("call"), "rt_pal_mmap_anon_raw", 4194304]]
+                    ],
                     [
                         sym("if"),
                         [sym("or"), [sym("<="), sym("nur"), 0], [sym("u>"), sym("nur"), -4096]],

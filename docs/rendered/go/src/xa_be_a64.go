@@ -14216,7 +14216,8 @@ func xaBeA64RtNogcP(rtName string) bool {
 		return (alEqual(rtName, "rt_b_char_code_at") ||
 			alEqual(rtName, "rt_b_string_eq_at") ||
 			alEqual(rtName, "rt_b_bytes_u32_at") ||
-			alEqual(rtName, "rt_val_to_raw_i64"))
+			alEqual(rtName, "rt_val_to_raw_i64") ||
+			alEqual(rtName, "rt_w1d_in_nursery"))
 	case 18:
 		return (alEqual(rtName, "rt_b_string_length") ||
 			alEqual(rtName, "rt_b_bytes_skip_ws") ||
@@ -14235,6 +14236,8 @@ func xaBeA64RtNogcP(rtName string) bool {
 		return alEqual(rtName, "rt_sha256_blocks_shani")
 	case 24:
 		return alEqual(rtName, "rt_arena_unwind_to_depth")
+	case 25:
+		return alEqual(rtName, "rt_b_bytes_find_non_ascii")
 	default:
 		return nil
 	}
@@ -14536,6 +14539,7 @@ func xaBeA64RtFixedArity1(rtName any) any {
 		} else if (alEqual(rtName, "rt_b_bytes_i64_at") ||
 			alEqual(rtName, "rt_b_bytes_u32_at") ||
 			alEqual(rtName, "rt_b_bytes_u64_at") ||
+			alEqual(rtName, "rt_b_bytes_find_non_ascii") ||
 			alEqual(rtName, "rt_b_char_code_at") ||
 			alEqual(rtName, "rt_b_f32_vec_make") ||
 			alEqual(rtName, "rt_b_i32_vec_make") ||

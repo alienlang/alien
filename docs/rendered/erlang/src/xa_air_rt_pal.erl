@@ -3419,12 +3419,13 @@ xa_air_rt_pal_lib_routines() ->
                 'let',
                 [
                     [ns, i64, [load, i64, ['i64->ptr', ['+', tc, 16]], 0]],
-                    [ne, i64, [load, i64, ['i64->ptr', ['+', tc, 24]], 0]]
+                    [ne, i64, [load, i64, ['i64->ptr', ['+', tc, 24]], 0]],
+                    [re, i64, [load, i64, ['i64->ptr', ['+', tc, 70088]], 0]]
                 ],
                 [
                     'if',
                     ['and', ['!=', ns, 0], ['u>', ne, ns]],
-                    ['call-void', "rt_pal_munmap_raw", ns, ['-', ne, ns]]
+                    ['call-void', "rt_pal_munmap_raw", ns, ['-', ['if', ['==', ['+', ns, 16777216], re], re, ne], ns]]
                 ]
             ],
             ['call-void', "rt_pal_munmap_raw", tc, 131072]
@@ -3466,7 +3467,25 @@ xa_air_rt_pal_lib_routines() ->
                 ['if', ['or', ['<=', tc, 0], ['u>', tc, -4096]], [ret, 0]],
                 [
                     'let',
-                    [[nur, i64, [call, "rt_pal_mmap_anon_raw", 4194304]]],
+                    [[nur, i64, 0]],
+                    [
+                        impl,
+                        [windows, ['set!', nur, 0]],
+                        [
+                            portable,
+                            ['set!', nur, [call, "rt_pal_mmap_anon_raw", 16777216]],
+                            [
+                                'if',
+                                ['and', ['>', nur, 0], ['u<=', nur, -4096]],
+                                [store, i64, ['i64->ptr', ['+', tc, 70088]], 0, ['+', nur, 16777216]]
+                            ]
+                        ]
+                    ],
+                    [
+                        'if',
+                        ['or', ['<=', nur, 0], ['u>', nur, -4096]],
+                        ['set!', nur, [call, "rt_pal_mmap_anon_raw", 4194304]]
+                    ],
                     [
                         'if',
                         ['or', ['<=', nur, 0], ['u>', nur, -4096]],

@@ -1129,7 +1129,7 @@ xan_pure_builtin_p(Op) ->
         _ -> nil
     end.
 
-%% Return true if a symbol is any reserved special form, pure builtin, or impure builtin.
+%% Reserve the native byte primitives without treating them as proved or exempting their range checks.
 xan_reserved_op_p(Sym) ->
     case xan_special_head_p(Sym) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -1137,7 +1137,11 @@ xan_reserved_op_p(Sym) ->
             case xan_pure_builtin_p(Sym) of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    xan_impure_op_p(Sym)
+                    case xan_impure_op_p(Sym) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            ((Sym =:= 'bytes-find-non-ascii') orelse (Sym =:= 'u8-vec-copy-str'))
+                    end
             end
     end.
 

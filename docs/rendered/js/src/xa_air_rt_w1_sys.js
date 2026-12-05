@@ -1886,15 +1886,40 @@ function xaAirRtW1sGcArenaRoutines() {
           [sym("ns"), sym("i64"), [sym("tc-load"), sym("nursery-start")]],
           [sym("ne"), sym("i64"), [sym("tc-load"), sym("nursery-end")]],
           [sym("step"), sym("i64"), [sym("tc-load"), sym("nursery-size")]],
+          [sym("lib_end"), sym("i64"), [sym("tc-load"), sym("ffi-nursery-reserve-end")]],
+          [
+            sym("lib_match"),
+            sym("i64"),
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("!="), sym("ns"), 0n],
+                [sym("=="), sym("lib_end"), [sym("+"), sym("ns"), 16777216n]]
+              ],
+              1n,
+              0n
+            ]
+          ],
           [
             sym("rb"),
             sym("i64"),
-            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0n]
+            [
+              sym("if"),
+              [sym("!="), sym("lib_match"), 0n],
+              sym("ns"),
+              [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0n]
+            ]
           ],
           [
             sym("re"),
             sym("i64"),
-            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_end"]], 0n]
+            [
+              sym("if"),
+              [sym("!="), sym("lib_match"), 0n],
+              sym("lib_end"),
+              [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_end"]], 0n]
+            ]
           ]
         ],
         [
@@ -1939,14 +1964,19 @@ function xaAirRtW1sGcArenaRoutines() {
             sym("rb"),
             sym("i64"),
             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0n]
-          ]
+          ],
+          [sym("lib_end"), sym("i64"), [sym("tc-load"), sym("ffi-nursery-reserve-end")]]
         ],
         [
           sym("if"),
           [
             sym("or"),
-            [sym("=="), sym("rb"), 0n],
-            [sym("!="), sym("ns"), sym("rb")],
+            [sym("=="), sym("ns"), 0n],
+            [
+              sym("and"),
+              [sym("!="), sym("ns"), sym("rb")],
+              [sym("!="), sym("lib_end"), [sym("+"), sym("ns"), 16777216n]]
+            ],
             [sym("=="), [sym("tc-load"), sym("sandbox")], 2n]
           ],
           [sym("ret"), sym("ne")]
@@ -1992,6 +2022,20 @@ function xaAirRtW1sGcArenaRoutines() {
       sym("->"),
       null,
       [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [
+          sym("and"),
+          [sym("!="), sym("ns"), 0n],
+          [sym("=="), [sym("tc-load"), sym("ffi-nursery-reserve-end")], [sym("+"), sym("ns"), 16777216n]]
+        ],
+        [
+          sym("progn"),
+          [sym("tc-store"), sym("ffi-nursery-reserve-end"), 0n],
+          [sym("sys-void"), sym("munmap"), sym("ns"), 16777216n],
+          [sym("ret")]
+        ]
+      ],
       [
         sym("let*"),
         [
