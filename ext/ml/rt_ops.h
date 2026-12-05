@@ -2936,26 +2936,35 @@ static void rt_gemm_f16_range(const uint16_t *a, const uint16_t *b, uint16_t *c,
     rt_gemm_half_tile(a, b, c, m, n, k, ta, tb, false, m_start, m_end, 0, n);
 }
 
+/* CR1-W1 begin */
 static void rt_gemm_bf16_range(const uint16_t *a, const uint16_t *b, uint16_t *c,
                                int64_t m, int64_t n, int64_t k, bool ta, bool tb,
-                               int64_t m_start, int64_t m_end) {
-/* CR1-W1 begin */
+                               int64_t m_start, int64_t m_end,
+                               RtBf16GemmScratch *scratch) {
 #if RT_CPU_HAS_AVX512_BF16
     if (m == 1 && m_start == 0 && m_end == 1) {
         rt_cpu_bf16_gemv_nrange(a, b, c, n, k, tb, 0, n);
         return;
     }
-    rt_cpu_bf16_gemm_tile(a, b, c, m, n, k, ta, tb, m_start, m_end, 0, n);
+    rt_cpu_bf16_gemm_tile(a, b, c, m, n, k, ta, tb, m_start, m_end, 0, n, scratch);
     return;
+#else
+    (void)scratch;
 #endif
 /* CR1-W1 end */
     rt_gemm_half_tile(a, b, c, m, n, k, ta, tb, true, m_start, m_end, 0, n);
 }
 
-/* Computes one row-and-column block of C for any supported GEMM dtype. */
+/* CR1-W1 begin */
+/* Computes one output tile, using preallocated scratch for native BF16. */
 static void rt_gemm_block(RtDtype dt, const void *A, const void *B, void *C,
                           int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b,
-                          int64_t m0, int64_t m1, int64_t n0, int64_t n1) {
+                          int64_t m0, int64_t m1, int64_t n0, int64_t n1,
+                          RtBf16GemmScratch *scratch) {
+#if !RT_CPU_HAS_AVX512_BF16
+    (void)scratch;
+#endif
+/* CR1-W1 end */
     if (dt == DT_F32)
         rt_gemm_f32_tile((const float *)A, (const float *)B, (float *)C,
                          M, N, K, trans_a, trans_b, m0, m1, n0, n1);
@@ -2966,7 +2975,7 @@ static void rt_gemm_block(RtDtype dt, const void *A, const void *B, void *C,
 #if RT_CPU_HAS_AVX512_BF16
     else if (dt == DT_BF16)
         rt_cpu_bf16_gemm_tile((const uint16_t *)A, (const uint16_t *)B, (uint16_t *)C,
-                              M, N, K, trans_a, trans_b, m0, m1, n0, n1);
+                              M, N, K, trans_a, trans_b, m0, m1, n0, n1, scratch);
 #endif
 /* CR1-W1 end */
     else
@@ -2998,6 +3007,9 @@ typedef struct {
     int64_t M, N, K;
     bool trans_a, trans_b;
     int64_t n_unit; /* > 0: shard columns in whole units of n_unit; 0: shard rows */
+/* CR1-W1 begin */
+    RtBf16GemmScratch *scratch;
+/* CR1-W1 end */
 } RtGemmPoolCtx;
 
 /* Column shard granularity: one 32-column f32 panel (two AVX2 strips), one f64
@@ -3028,38 +3040,52 @@ static void rt_gemm_pool_task(void *ctx, int tid, int nthreads) {
         if (m0 >= c->M) return;
         if (m1 > c->M) m1 = c->M;
     }
+/* CR1-W1 begin */
+    RtBf16GemmScratch *scratch = NULL;
+#if RT_CPU_HAS_AVX512_BF16
+    if (c->scratch) scratch = &c->scratch[tid];
+#endif
     rt_gemm_block(c->dtype, c->A, c->B, c->C, c->M, c->N, c->K, c->trans_a, c->trans_b,
-                  m0, m1, n0, n1);
+                  m0, m1, n0, n1, scratch);
+/* CR1-W1 end */
 }
 
-/* Runs one dense GEMM into zeroed C, sharding columns for decode-shaped or skinny
- * products and rows otherwise. Every element accumulates in ascending K order on
- * exactly one worker, so the result is bit-identical for any thread count. */
-static void rt_gemm_run(RtState *st, RtDtype dt, const void *A, const void *B, void *C,
+/* CR1-W1 begin */
+/* Shard dense GEMM as before, reserving BF16 scratch before any worker writes C.
+ * Every output has a fixed reduction order; false means no workspace was available. */
+static bool rt_gemm_run(RtState *st, RtDtype dt, const void *A, const void *B, void *C,
                         int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b) {
+    RtGemmPoolCtx gctx = { dt, A, B, C, M, N, K, trans_a, trans_b, 0, NULL };
+    int max_t = 1;
     double work = (double)M * (double)N * (double)K;
     if (work >= RT_GEMM_POOL_MIN_WORK) {
-        RtGemmPoolCtx gctx = { dt, A, B, C, M, N, K, trans_a, trans_b, 0 };
         bool skinny = M < RT_GEMM_NSPLIT_MAX_M ||
                       (double)M * (double)RT_GEMM_NSPLIT_ASPECT <= (double)N;
         if (skinny) {
             int64_t unit = rt_gemm_n_unit(dt);
             int64_t units = (N + unit - 1) / unit;
-            int64_t nt = units < RT_POOL_MAX_THREADS ? units : RT_POOL_MAX_THREADS;
-            if (nt >= 2) {
+            if (units >= 2) {
                 gctx.n_unit = unit;
-                rt_pool_run(&st->pool, (int)nt, rt_gemm_pool_task, &gctx);
-                return;
+                max_t = units < RT_POOL_MAX_THREADS ? (int)units : RT_POOL_MAX_THREADS;
             }
         }
-        if (M >= 2) {
-            int max_t = M < RT_POOL_MAX_THREADS ? (int)M : RT_POOL_MAX_THREADS;
-            rt_pool_run(&st->pool, max_t, rt_gemm_pool_task, &gctx);
-            return;
-        }
+        if (gctx.n_unit == 0 && M >= 2)
+            max_t = M < RT_POOL_MAX_THREADS ? (int)M : RT_POOL_MAX_THREADS;
     }
-    rt_gemm_block(dt, A, B, C, M, N, K, trans_a, trans_b, 0, M, 0, N);
+#if RT_CPU_HAS_AVX512_BF16
+    if (dt == DT_BF16) {
+        gctx.scratch = rt_bf16_alloc_gemm_scratch(&st->pool, max_t);
+        if (!gctx.scratch) return false;
+    }
+#endif
+    if (max_t > 1)
+        rt_pool_run(&st->pool, max_t, rt_gemm_pool_task, &gctx);
+    else
+        rt_gemm_block(dt, A, B, C, M, N, K, trans_a, trans_b, 0, M, 0, N, gctx.scratch);
+    free(gctx.scratch);
+    return true;
 }
+/* CR1-W1 end */
 
 /* Dedicated M == 1 FP32 GEMV kernel over column slice [n0, n1) without packing B. */
 static void rt_gemv_f32_nrange(const float * __restrict__ A, const float * __restrict__ B,
@@ -3254,8 +3280,10 @@ static void rt_gemv_f32_pool_task(void *ctx, int tid, int nthreads) {
 /* Runs one GEMM into C: f32 M == 1 products take the dedicated column-sharded GEMV
  * (every column on one worker, so thread-count invariant); everything else goes
  * through rt_gemm_run. Shared by GEMM and single-batch BMM so both agree bit for bit. */
-static void rt_gemm_dispatch(RtState *st, RtDtype dt, const void *A, const void *B, void *C,
+/* CR1-W1 begin */
+static bool rt_gemm_dispatch(RtState *st, RtDtype dt, const void *A, const void *B, void *C,
                              int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b) {
+/* CR1-W1 end */
     if (dt == DT_F32 && M == 1) {
         if (N >= 64 && (double)N * (double)K >= 131072.0) {
             RtGemvF32PoolCtx vctx = {
@@ -3267,19 +3295,27 @@ static void rt_gemm_dispatch(RtState *st, RtDtype dt, const void *A, const void 
         } else {
             rt_gemv_f32_nrange((const float *)A, (const float *)B, (float *)C, N, K, trans_b, 0, N);
         }
-        return;
-    }
 /* CR1-W1 begin */
+        return true;
+    }
 #if RT_CPU_HAS_AVX512_BF16
     if (dt == DT_BF16 && M == 1) {
         rt_cpu_bf16_gemv_dispatch(st, (const uint16_t *)A, (const uint16_t *)B,
                                   (uint16_t *)C, N, K, trans_b);
-        return;
+        return true;
     }
 #endif
-/* CR1-W1 end */
-    rt_gemm_run(st, dt, A, B, C, M, N, K, trans_a, trans_b);
+    return rt_gemm_run(st, dt, A, B, C, M, N, K, trans_a, trans_b);
 }
+
+/* Release uninitialized output on scratch allocation failure. */
+static bool rt_bf16_gemm_oom(RtState *st, int slot, uint64_t *out_h,
+                             char *errcode, char *errbuf, size_t errsz) {
+    rt_free_slot_idx(st, slot);
+    *out_h = 0;
+    return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "OOM allocating BF16 GEMM workspace");
+}
+/* CR1-W1 end */
 
 static bool rt_op_gemm(RtState *st, const RtSlot *a, const RtSlot *b,
                        int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b,
@@ -3303,7 +3339,10 @@ static bool rt_op_gemm(RtState *st, const RtSlot *a, const RtSlot *b,
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     RtSlot *out = &st->slots[slot];
     if (mn == 0 || K == 0) return true;
-    rt_gemm_dispatch(st, a->dtype, a->host_ptr, b->host_ptr, out->host_ptr, M, N, K, trans_a, trans_b);
+/* CR1-W1 begin */
+    if (!rt_gemm_dispatch(st, a->dtype, a->host_ptr, b->host_ptr, out->host_ptr, M, N, K, trans_a, trans_b))
+        return rt_bf16_gemm_oom(st, slot, out_h, errcode, errbuf, errsz);
+/* CR1-W1 end */
     return true;
 }
 
@@ -3315,6 +3354,9 @@ typedef struct {
     int64_t B_cnt, M, N, K;
     int64_t mk, kn, mn;
     bool trans_a, trans_b;
+/* CR1-W1 begin */
+    RtBf16GemmScratch *scratch;
+/* CR1-W1 end */
 } RtBmmPoolCtx;
 
 static void rt_bmm_pool_task(void *ctx, int tid, int nthreads) {
@@ -3354,9 +3396,15 @@ static void rt_bmm_pool_task(void *ctx, int tid, int nthreads) {
         const uint16_t *ap = (const uint16_t *)c->A;
         const uint16_t *bp = (const uint16_t *)c->B;
         uint16_t *cp = (uint16_t *)c->C;
+/* CR1-W1 begin */
+        RtBf16GemmScratch *scratch = NULL;
+#if RT_CPU_HAS_AVX512_BF16
+        if (c->scratch) scratch = &c->scratch[tid];
+#endif
         for (int64_t bi = b0; bi < b1; ++bi)
             rt_gemm_bf16_range(ap + bi * c->mk, bp + bi * c->kn, cp + bi * c->mn,
-                               c->M, c->N, c->K, c->trans_a, c->trans_b, 0, c->M);
+                               c->M, c->N, c->K, c->trans_a, c->trans_b, 0, c->M, scratch);
+/* CR1-W1 end */
     }
 }
 
@@ -3384,16 +3432,27 @@ static bool rt_op_bmm(RtState *st, const RtSlot *a, const RtSlot *b,
     if (bmn == 0 || K == 0) return true;
     if (B == 1) {
         /* A single batch is a plain GEMM; reuse its GEMV, row or column sharding. */
-        rt_gemm_dispatch(st, a->dtype, a->host_ptr, b->host_ptr, out->host_ptr, M, N, K, trans_a, trans_b);
+/* CR1-W1 begin */
+        if (!rt_gemm_dispatch(st, a->dtype, a->host_ptr, b->host_ptr, out->host_ptr, M, N, K, trans_a, trans_b))
+            return rt_bf16_gemm_oom(st, slot, out_h, errcode, errbuf, errsz);
         return true;
     }
-    if (B >= 2 && (double)B * (double)M * (double)N * (double)K >= RT_GEMM_POOL_MIN_WORK) {
+    bool parallel = (double)B * (double)M * (double)N * (double)K >= RT_GEMM_POOL_MIN_WORK;
+    if (parallel || (RT_CPU_HAS_AVX512_BF16 && a->dtype == DT_BF16)) {
         RtBmmPoolCtx bctx = {
             a->dtype, a->host_ptr, b->host_ptr, out->host_ptr,
-            B, M, N, K, mk, kn, mn, trans_a, trans_b
+            B, M, N, K, mk, kn, mn, trans_a, trans_b, NULL
         };
-        int max_t = B < RT_POOL_MAX_THREADS ? (int)B : RT_POOL_MAX_THREADS;
+        int max_t = !parallel ? 1 : B < RT_POOL_MAX_THREADS ? (int)B : RT_POOL_MAX_THREADS;
+#if RT_CPU_HAS_AVX512_BF16
+        if (a->dtype == DT_BF16 && M > 1) {
+            bctx.scratch = rt_bf16_alloc_gemm_scratch(&st->pool, max_t);
+            if (!bctx.scratch) return rt_bf16_gemm_oom(st, slot, out_h, errcode, errbuf, errsz);
+        }
+#endif
         rt_pool_run(&st->pool, max_t, rt_bmm_pool_task, &bctx);
+        free(bctx.scratch);
+/* CR1-W1 end */
     } else if (a->dtype == DT_F32) {
         const float *ap = (const float *)a->host_ptr;
         const float *bp = (const float *)b->host_ptr;
@@ -3421,8 +3480,10 @@ static bool rt_op_bmm(RtState *st, const RtSlot *a, const RtSlot *b,
         const uint16_t *ap = (const uint16_t *)a->host_ptr;
         const uint16_t *bp = (const uint16_t *)b->host_ptr;
         uint16_t *cp = (uint16_t *)out->host_ptr;
+/* CR1-W1 begin */
         for (int64_t bi = 0; bi < B; ++bi)
-            rt_gemm_bf16_range(ap + bi * mk, bp + bi * kn, cp + bi * mn, M, N, K, trans_a, trans_b, 0, M);
+            rt_gemm_bf16_range(ap + bi * mk, bp + bi * kn, cp + bi * mn, M, N, K, trans_a, trans_b, 0, M, NULL);
+/* CR1-W1 end */
     }
     return true;
 }
