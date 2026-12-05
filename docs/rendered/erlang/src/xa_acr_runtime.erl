@@ -8417,7 +8417,7 @@ xa_acr_rt_abi_routines() ->
                             ['if', ['u>', min_sz, 4294967296], [ret, 0]],
                             [
                                 'if',
-                                ['==', ['and', ['tc-load', 'old-alt-start'], 1], 0],
+                                ['or', ['==', ['and', ['tc-load', 'old-alt-start'], 1], 0], ['u>', min_sz, 1073741824]],
                                 [
                                     'let',
                                     [[pm, i64, [sys, mmap, 0, min_sz, 3, 34, -1, 0]]],

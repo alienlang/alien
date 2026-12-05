@@ -224,6 +224,7 @@ xa_air_rt_w2s_guard_routines() ->
                     [store, val, ['i64->ptr', ['+', tc, 69744]], 0, [nil]],
                     ['if', ['!=', jht, 0], ['sys-void', munmap, jht, jhsz]]
                 ],
+                ['tc-store', 'is-major', 0],
                 ['tc-store', 'mv-count', 0],
                 [
                     'let',

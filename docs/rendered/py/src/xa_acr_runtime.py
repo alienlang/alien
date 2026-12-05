@@ -12401,7 +12401,11 @@ def xa_acr_rt_abi_routines():
                             [sym("if"), [sym("u>"), sym("min_sz"), 4294967296], [sym("ret"), 0]],
                             [
                                 sym("if"),
-                                [sym("=="), [sym("and"), [sym("tc-load"), sym("old-alt-start")], 1], 0],
+                                [
+                                    sym("or"),
+                                    [sym("=="), [sym("and"), [sym("tc-load"), sym("old-alt-start")], 1], 0],
+                                    [sym("u>"), sym("min_sz"), 1073741824]
+                                ],
                                 [
                                     sym("let"),
                                     [[sym("pm"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("min_sz"), 3, 34, -1, 0]]],
