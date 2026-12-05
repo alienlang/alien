@@ -201,7 +201,7 @@ static bool rt_nccl_wait(RtState *st, RtDistGroup *pg, const char *what,
         strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED"
                                      : (async_err ? "ERR_DIST_NCCL" : "ERR_DIST_TIMEOUT"));
         snprintf(errbuf, errsz, "%s %s after %" PRId64 " ms; communicator aborted", what,
-                 async_err ? "hit an NCCL async error" : "timed out (peer never matched)", timeout);
+                 async_err ? "hit an NCCL async error" : "timed out (peer never matched)", now - started);
         return false;
     }
 }
@@ -302,7 +302,7 @@ static bool rt_nccl_host_allgather(RtState *st, RtDistGroup *pg, RtDtype dt, ncc
                              ndt, pg->nccl_comm, stream) != ncclSuccess) {
         rt_nccl_abort_drain(st, pg);
         rt_free_slot_idx(st, slot);
-        strcpy(errcode, "ERR_DIST_NCCL");
+        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
         snprintf(errbuf, errsz, "ncclAllGather (metadata exchange) failed");
         return false;
     }

@@ -25,6 +25,7 @@
 #define RT_MAX_BUCKET_TENSORS 512
 #define RT_BUCKET_RING 16
 #define RT_CU_STREAM_NON_BLOCKING 0x1u
+#define RT_STREAMS_MAX_PARKED 64
 
 typedef struct {
     bool syms_loaded;
@@ -73,6 +74,11 @@ typedef struct {
     int meta_ring_idx;
     bool meta_ready;
     bool meta_needs_drain; /* an accepted HtoD could not be fenced */
+
+    /* Blocks the full device pool could not cache while the comm stream was busy; freed once
+     * it is idle (rt_streams_release_dev, rt_streams_drain_all) or at shutdown. */
+    CUdeviceptr parked[RT_STREAMS_MAX_PARKED];
+    int n_parked;
 } RtCudaStreamsState;
 
 /* -------------------------------------------------------------------------
@@ -351,8 +357,8 @@ static void rt_cuda_streams_sync_comm(RtState *st) {
 
 /* Drains every stream before a graph changes ownership of buffers. Check the bounded
  * NCCL stream first: the default or a user stream may depend on its events. */
-static bool rt_streams_drain_all(RtState *st, bool teardown) {
-    if (st->poisoned || !st->cu.cuStreamSynchronize || !rt_streams_wait_comm(st, teardown)) return false;
+/* Syncs the default and every user stream (not the comm stream); a failed sync poisons. */
+static bool rt_streams_sync_local(RtState *st) {
     RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
     if (!rt_streams_sync_handle(st, ss ? ss->default_stream : st->cu.stream, NULL, NULL, 0)) return false;
     if (ss) {
@@ -361,6 +367,52 @@ static bool rt_streams_drain_all(RtState *st, bool teardown) {
         }
     }
     return true;
+}
+
+/* Frees parked pool-full blocks; only call once every stream is known to be idle. */
+static void rt_streams_free_parked(RtState *st) {
+    RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
+    if (!ss || st->cu.is_capturing || !st->cu.cuMemFree_v2) return;
+    for (int i = 0; i < ss->n_parked; ++i) {
+        if (ss->parked[i]) (void)st->cu.cuMemFree_v2(ss->parked[i]);
+        ss->parked[i] = 0;
+    }
+    ss->n_parked = 0;
+}
+
+static bool rt_streams_drain_all(RtState *st, bool teardown) {
+    if (st->poisoned || !st->cu.cuStreamSynchronize || !rt_streams_wait_comm(st, teardown)) return false;
+    if (!rt_streams_sync_local(st)) return false;
+    rt_streams_free_parked(st);
+    return true;
+}
+
+/* Returns a block the full device pool cannot cache to the driver. Any stream may still use
+ * it, so the default and user streams are drained first. A busy comm stream (an overlapped
+ * async collective, a slow peer) parks the block instead of stalling the RPC; a parked list
+ * that is full falls back to the bounded comm wait. A block that cannot be released safely
+ * (poisoned session, comm still busy after that wait) is kept: the context release at
+ * shutdown reclaims it. Only a failed sync poisons; a timeout never does. */
+static void rt_streams_release_dev(RtState *st, CUdeviceptr p) {
+    if (st->poisoned || !st->cu.cuStreamSynchronize || !rt_streams_sync_local(st)) return;
+    RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
+    if (ss && ss->has_comm_stream && ss->comm_stream) {
+        rt_nccl_p2p_resolve(st);
+        CUresult q = g_nccl_p2p.cuStreamQuery ? g_nccl_p2p.cuStreamQuery(ss->comm_stream)
+                                              : st->cu.cuStreamSynchronize(ss->comm_stream);
+        if (q == RT_CUDA_ERROR_NOT_READY) {
+            if (ss->n_parked < RT_STREAMS_MAX_PARKED) {
+                ss->parked[ss->n_parked++] = p;
+                return;
+            }
+            if (!rt_streams_wait_comm(st, false)) return;
+        } else if (q != CUDA_SUCCESS) {
+            st->poisoned = true;
+            return;
+        }
+    }
+    rt_streams_free_parked(st);
+    st->cu.cuMemFree_v2(p);
 }
 
 static void rt_cuda_streams_shutdown(RtState *st) {
@@ -411,6 +463,8 @@ static void rt_cuda_streams_shutdown(RtState *st) {
                 ss->stream_used[i] = false;
             }
         }
+        /* Every stream was drained above (or the session is poisoned: keep the blocks). */
+        if (!st->poisoned) rt_streams_free_parked(st);
         for (int i = 1; i < RT_MAX_EVENTS; ++i) {
             if (ss->event_used[i] && ss->events[i]) {
                 if (st->cu.cuEventDestroy_v2) {
