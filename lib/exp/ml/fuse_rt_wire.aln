@@ -1,0 +1,260 @@
+;;; lib/exp/ml/fuse_rt_wire.aln -- Pure Tier-1 rt-op BATCH_RUN / PLAN wire-line builders for exp.ml.fuse_rt
+;;; Internal macro-free helper sub-module imported by exp.ml.fuse_rt. Every builder returns
+;;; (ok . op-line) or (err . message) and never touches the lowering state, so the CPU lowering in
+;;; fuse_rt only threads ExecState around one emit per node.
+
+(module exp.ml.fuse_rt_wire
+  (import exp.ml.shape :as sh)
+  (import exp.ml.graph :as gr)
+  (import exp.ml.fuse_rt_util)
+  (export rt-wire-fill-line rt-op-wire-line)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Elementwise, view, and reduction lines
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds the FILL line for a uniform fill node, or the scalar formatting error.
+  (def rt-wire-fill-line ((dt sym) (numel i64) (attrs any)) -> (pair sym any)
+    (let ((rf (format-wire-scalar dt (car attrs))))
+      (if (eq (car rf) 'err)
+        (cons 'err (cdr rf))
+        (cons 'ok (cat "FILL " (str dt) " " (str numel) " " (cdr rf))))))
+
+  ;; Builds the COPY_STRIDED materialization line for a transpose/permute/slice/expand view node.
+  (def- rt-wire-view-line ((op sym) (ins (list gr/MlNode)) (in-refs (list str)) (attrs any)) -> (pair sym any)
+    (let ((vl (view-op-layout op (gr/mlnode-shape (car ins)) attrs)))
+      (if (eq (car vl) 'err)
+        (cons 'err (cdr vl))
+        (let* ((ns (car (cdr vl)))
+               (nst (car (cdr (cdr vl))))
+               (noff (car (cdr (cdr (cdr vl)))))
+               (out-n (sh/shape-numel ns))
+               (out-st (sh/shape-contiguous-strides ns)))
+          (cons 'ok (fmt-copy-strided (car in-refs) noff ns nst out-n 0 out-st))))))
+
+  ;; Builds the REDUCE_AXIS line for sum / reduce-max (a nil axis reduces the whole tensor).
+  (def- rt-wire-reduce-line ((op sym) (ins (list gr/MlNode)) (in-refs (list str)) (attrs any)) -> (pair sym any)
+    (let* ((src (car ins))
+           (axis (car attrs))
+           (keepdim (car (cdr attrs)))
+           (rop (if (eq op 'sum) "sum" "max")))
+      (if (null axis)
+        (cons 'ok (cat "REDUCE_AXIS " rop " " (car in-refs) " 1 " (str (sh/shape-numel (gr/mlnode-shape src))) " 1"))
+        (let ((rr (unwrap-sh-res (sh/shape-reduce (gr/mlnode-shape src) axis keepdim))))
+          (if (not (eq (car rr) 'ok))
+            (cons 'err (cat "ml-exec-compiled!: reduce shape error: " (cdr rr)))
+            (let* ((info (cdr rr))
+                   (outer (car (cdr (cdr info))))
+                   (alen (car (cdr (cdr (cdr info)))))
+                   (inner (car (cdr (cdr (cdr (cdr info)))))))
+              (cons 'ok (cat "REDUCE_AXIS " rop " " (car in-refs) " "
+                             (str outer) " " (str alen) " " (str inner)))))))))
+
+  ;; Builds the GATHER row-lookup line for a (rows, cols...) table.
+  (def- rt-wire-gather-line ((ins (list gr/MlNode)) (in-refs (list str))) -> (pair sym any)
+    (let* ((tbl (car ins))
+           (rows (car (gr/mlnode-shape tbl)))
+           (cols (sh/shape-numel (cdr (gr/mlnode-shape tbl)))))
+      (cons 'ok (cat "GATHER " (car in-refs) " " (car (cdr in-refs)) " "
+                     (str rows) " " (str cols)))))
+
+  ;; Builds the SCATTER_ADD line; rows come from attrs when present, else from the output shape.
+  (def- rt-wire-scatter-add-line ((shape (list i64)) (attrs any) (ins (list gr/MlNode)) (in-refs (list str)))
+    -> (pair sym any)
+    (let* ((idx (car ins))
+           (src (car (cdr ins)))
+           (rows (if (pairp attrs) (car attrs) (car shape)))
+           (idx-rank (sh/shape-rank (gr/mlnode-shape idx)))
+           (cols (sh/shape-numel (list-drop-i64 (gr/mlnode-shape src) idx-rank))))
+      (cons 'ok (cat "SCATTER_ADD " (str rows) " " (str cols) " "
+                     (car in-refs) " " (car (cdr in-refs))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; RecSys embedding, optimizer, and jagged-layout lines
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds the EMBEDDING_BAG forward line (optional per-sample weights default to "none").
+  (def- rt-wire-embedding-bag-line ((shape (list i64)) (attrs any) (ins (list gr/MlNode)) (in-refs (list str)))
+    -> (pair sym any)
+    (let* ((tbl (car ins))
+           (tsh (gr/mlnode-shape tbl))
+           (v (car tsh))
+           (d (list-nth-i64 tsh 1))
+           (b (car shape))
+           (mode-code (car attrs))
+           (w-ref (if (pairp (cdr (cdr (cdr in-refs)))) (car (cdr (cdr (cdr in-refs)))) "none")))
+      (cons 'ok (cat "EMBEDDING_BAG " (car in-refs) " " (car (cdr in-refs)) " "
+                     (car (cdr (cdr in-refs))) " " w-ref " "
+                     (str v) " " (str b) " " (str d) " " (str mode-code)))))
+
+  ;; Builds the EMBEDDING_BAG_BWD line from the (B, D) output gradient and attrs (V mode).
+  (def- rt-wire-embedding-bag-bwd-line ((attrs any) (ins (list gr/MlNode)) (in-refs (list str))) -> (pair sym any)
+    (let* ((gout (car ins))
+           (gsh (gr/mlnode-shape gout))
+           (b (car gsh))
+           (d (list-nth-i64 gsh 1))
+           (v (car attrs))
+           (mode-code (car (cdr attrs)))
+           (w-ref (if (pairp (cdr (cdr (cdr in-refs)))) (car (cdr (cdr (cdr in-refs)))) "none")))
+      (cons 'ok (cat "EMBEDDING_BAG_BWD " (car in-refs) " " (car (cdr in-refs)) " "
+                     (car (cdr (cdr in-refs))) " " w-ref " "
+                     (str v) " " (str b) " " (str d) " " (str mode-code)))))
+
+  ;; Builds the ROWWISE_ADAGRAD_STATE line with the f64 weight-decay wire scalar.
+  (def- rt-wire-adagrad-state-line ((attrs any) (ins (list gr/MlNode)) (in-refs (list str))) -> (pair sym any)
+    (let* ((wsh (gr/mlnode-shape (car ins)))
+           (v (car wsh))
+           (d (list-nth-i64 wsh 1))
+           (wd-f (format-wire-scalar 'f64 (car attrs))))
+      (if (eq (car wd-f) 'err)
+        (cons 'err (cdr wd-f))
+        (cons 'ok (cat "ROWWISE_ADAGRAD_STATE " (car in-refs) " " (car (cdr in-refs)) " "
+                       (car (cdr (cdr in-refs))) " " (str v) " " (str d) " " (cdr wd-f))))))
+
+  ;; Builds the ROWWISE_ADAGRAD_PARAM line with f64 lr, weight-decay, and eps wire scalars.
+  (def- rt-wire-adagrad-param-line ((attrs any) (ins (list gr/MlNode)) (in-refs (list str))) -> (pair sym any)
+    (let* ((wsh (gr/mlnode-shape (car ins)))
+           (v (car wsh))
+           (d (list-nth-i64 wsh 1))
+           (lr-f (format-wire-scalar 'f64 (car attrs)))
+           (wd-f (format-wire-scalar 'f64 (car (cdr attrs))))
+           (eps-f (format-wire-scalar 'f64 (car (cdr (cdr attrs))))))
+      (cond
+        ((eq (car lr-f) 'err) (cons 'err (cdr lr-f)))
+        ((eq (car wd-f) 'err) (cons 'err (cdr wd-f)))
+        ((eq (car eps-f) 'err) (cons 'err (cdr eps-f)))
+        (t
+         (cons 'ok (cat "ROWWISE_ADAGRAD_PARAM " (car in-refs) " " (car (cdr in-refs)) " "
+                        (car (cdr (cdr in-refs))) " " (str v) " " (str d) " "
+                        (cdr lr-f) " " (cdr wd-f) " " (cdr eps-f)))))))
+
+  ;; Builds the JAGGED_TO_PADDED line; integer dtypes take the truncated pad value.
+  (def- rt-wire-jagged-to-padded-line ((dt sym) (shape (list i64)) (attrs any) (ins (list gr/MlNode))
+                                       (in-refs (list str))) -> (pair sym any)
+    (let* ((vsh (gr/mlnode-shape (car ins)))
+           (b (car shape))
+           (ml (car attrs))
+           (d (list-nth-i64 vsh 1))
+           (pv-raw (car (cdr attrs)))
+           ;; Integer dtypes take the truncated pad (as ml-eval-pure does); the daemon rejects "-1.0" for i64.
+           (pv (if (or (eq dt 'i32) (eq dt 'i64)) (int (to-f64 pv-raw)) pv-raw))
+           (pv-f (format-wire-scalar dt pv)))
+      (if (eq (car pv-f) 'err)
+        (cons 'err (cdr pv-f))
+        (cons 'ok (cat "JAGGED_TO_PADDED " (str dt) " " (car in-refs) " " (car (cdr in-refs)) " "
+                       (str b) " " (str ml) " " (str d) " " (cdr pv-f))))))
+
+  ;; Builds the PADDED_TO_JAGGED line from the (B, max-len, D) dense input and total length attr.
+  (def- rt-wire-padded-to-jagged-line ((attrs any) (ins (list gr/MlNode)) (in-refs (list str))) -> (pair sym any)
+    (let* ((dsh (gr/mlnode-shape (car ins)))
+           (b (car dsh))
+           (ml (list-nth-i64 dsh 1))
+           (d (list-nth-i64 dsh 2))
+           (l (car attrs)))
+      (cons 'ok (cat "PADDED_TO_JAGGED " (car in-refs) " " (car (cdr in-refs)) " "
+                     (str b) " " (str ml) " " (str d) " " (str l)))))
+
+  ;; Builds the ARGSORT line over (outer, axis-len, inner) with the descending flag.
+  (def- rt-wire-argsort-line ((attrs any) (ins (list gr/MlNode)) (in-refs (list str))) -> (pair sym any)
+    (let* ((a (car ins))
+           (ax (car attrs))
+           (desc-p (car (cdr attrs)))
+           (rr (unwrap-sh-res (sh/shape-reduce (gr/mlnode-shape a) ax nil))))
+      (if (not (eq (car rr) 'ok))
+        (cons 'err (cat "ml-exec-compiled!: argsort shape error: " (cdr rr)))
+        (cons 'ok (cat "ARGSORT " (car in-refs) " "
+                       (str (at rr 3)) " " (str (at rr 4)) " " (str (at rr 5)) " "
+                       (if desc-p "1" "0"))))))
+
+  ;; Builds the INTERACT_DOT_FWD (bwd-p nil) or INTERACT_DOT_BWD line; bwd inputs lead with the gradient.
+  (def- rt-wire-dot-interact-line ((bwd-p bool) (ins (list gr/MlNode)) (in-refs (list str))) -> (pair sym any)
+    (let* ((xs (if bwd-p (cdr ins) ins))
+           (dsh (gr/mlnode-shape (car xs)))
+           (ssh (gr/mlnode-shape (car (cdr xs))))
+           (b (car dsh))
+           (t-cnt (list-nth-i64 ssh 1))
+           (d (list-nth-i64 dsh 1)))
+      (if bwd-p
+        (cons 'ok (cat "INTERACT_DOT_BWD " (car in-refs) " " (car (cdr in-refs)) " "
+                       (car (cdr (cdr in-refs))) " "
+                       (str b) " " (str t-cnt) " " (str d)))
+        (cons 'ok (cat "INTERACT_DOT_FWD " (car in-refs) " " (car (cdr in-refs)) " "
+                       (str b) " " (str t-cnt) " " (str d))))))
+
+  ;; Builds the TBE_FWD table-batched embedding line (optional per-sample weights default to "none").
+  (def- rt-wire-tbe-fwd-line ((attrs any) (in-refs (list str))) -> (pair sym any)
+    (let* ((b (car attrs))
+           (t-cnt (car (cdr attrs)))
+           (d (car (cdr (cdr attrs))))
+           (mode-code (car (cdr (cdr (cdr attrs)))))
+           (psw-ref (if (pairp (cdr (cdr (cdr (cdr in-refs)))))
+                      (car (cdr (cdr (cdr (cdr in-refs)))))
+                      "none")))
+      (cons 'ok (cat "TBE_FWD " (car in-refs) " " (car (cdr in-refs)) " "
+                     (car (cdr (cdr in-refs))) " " (car (cdr (cdr (cdr in-refs)))) " "
+                     psw-ref " " (str b) " " (str t-cnt) " " (str d) " " (str mode-code)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; LayerNorm lines and the rt-op dispatcher
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds the LAYERNORM_FWD line over (m, d) with optional bias and the f32 eps wire scalar.
+  (def- rt-wire-layernorm-fwd-line ((attrs any) (ins (list gr/MlNode)) (in-refs (list str))) -> (pair sym any)
+    (let* ((x (car ins))
+           (w (car (cdr ins)))
+           (d (sh/shape-numel (gr/mlnode-shape w)))
+           (m (if (fx> d 0) (fx/ (sh/shape-numel (gr/mlnode-shape x)) d) 0))
+           (b-ref (if (pairp (cdr (cdr in-refs))) (car (cdr (cdr in-refs))) "none"))
+           (eps-f (format-wire-scalar 'f32 (car attrs))))
+      (if (eq (car eps-f) 'err)
+        (cons 'err (cdr eps-f))
+        (cons 'ok (cat "LAYERNORM_FWD " (car in-refs) " " (car (cdr in-refs)) " "
+                       b-ref " " (str m) " " (str d) " " (cdr eps-f))))))
+
+  ;; Builds the LAYERNORM_BWD line over (m, d) with the f32 eps wire scalar and has-bias flag.
+  (def- rt-wire-layernorm-bwd-line ((attrs any) (ins (list gr/MlNode)) (in-refs (list str))) -> (pair sym any)
+    (let* ((x (car (cdr ins)))
+           (w (car (cdr (cdr ins))))
+           (d (sh/shape-numel (gr/mlnode-shape w)))
+           (m (if (fx> d 0) (fx/ (sh/shape-numel (gr/mlnode-shape x)) d) 0))
+           (eps-f (format-wire-scalar 'f32 (car attrs)))
+           (has-b (car (cdr attrs))))
+      (if (eq (car eps-f) 'err)
+        (cons 'err (cdr eps-f))
+        (cons 'ok (cat "LAYERNORM_BWD " (car in-refs) " " (car (cdr in-refs)) " "
+                       (car (cdr (cdr in-refs))) " " (str m) " " (str d) " "
+                       (cdr eps-f) " " (str has-b))))))
+
+  ;; Builds the single BATCH_RUN line for every Tier-1 rt-op lowered as one CPU wire op; ops that thread
+  ;; state across several lines (contiguous, matmul, concat, tril-mask, hstu) are handled by fuse_rt.
+  ;; Unknown ops return the unsupported-rt-op error.
+  (def rt-op-wire-line ((op sym) (dt sym) (shape (list i64)) (numel i64) (attrs any)
+                        (ins (list gr/MlNode)) (in-refs (list str))) -> (pair sym any)
+    (cond
+      ((eq op 'fill) (rt-wire-fill-line dt numel attrs))
+      ((eq op 'arange) (cons 'ok (cat "ARANGE " (str dt) " " (str (car attrs)))))
+      ((rt-view-op-p op) (rt-wire-view-line op ins in-refs attrs))
+      ((rt-unary-op-p op) (cons 'ok (cat "EW_UNARY " (str op) " " (car in-refs))))
+      ((eq op 'cast) (cons 'ok (cat "CAST " (str dt) " " (car in-refs))))
+      ((rt-binary-op-p op)
+       (cons 'ok (cat "EW_BINARY " (str op) " " (car in-refs) " " (car (cdr in-refs)))))
+      ((eq op 'where)
+       (cons 'ok (cat "EW_TERNARY where " (car in-refs) " " (car (cdr in-refs)) " " (car (cdr (cdr in-refs))))))
+      ((or (eq op 'sum) (eq op 'reduce-max)) (rt-wire-reduce-line op ins in-refs attrs))
+      ((eq op 'gather) (rt-wire-gather-line ins in-refs))
+      ((eq op 'scatter-add) (rt-wire-scatter-add-line shape attrs ins in-refs))
+      ((eq op 'embedding-bag) (rt-wire-embedding-bag-line shape attrs ins in-refs))
+      ((eq op 'embedding-bag-bwd) (rt-wire-embedding-bag-bwd-line attrs ins in-refs))
+      ((eq op 'rowwise-adagrad-state) (rt-wire-adagrad-state-line attrs ins in-refs))
+      ((eq op 'rowwise-adagrad-param) (rt-wire-adagrad-param-line attrs ins in-refs))
+      ((eq op 'jagged-to-padded) (rt-wire-jagged-to-padded-line dt shape attrs ins in-refs))
+      ((eq op 'padded-to-jagged) (rt-wire-padded-to-jagged-line attrs ins in-refs))
+      ((eq op 'argsort) (rt-wire-argsort-line attrs ins in-refs))
+      ((eq op 'bucketize)
+       (cons 'ok (cat "BUCKETIZE " (car in-refs) " " (car (cdr in-refs)) " " (if (car attrs) "1" "0"))))
+      ((eq op 'dot-interact-fwd) (rt-wire-dot-interact-line nil ins in-refs))
+      ((eq op 'dot-interact-bwd) (rt-wire-dot-interact-line t ins in-refs))
+      ((eq op 'tbe-fwd) (rt-wire-tbe-fwd-line attrs in-refs))
+      ((eq op 'layer-norm) (rt-wire-layernorm-fwd-line attrs ins in-refs))
+      ((eq op 'layer-norm-bwd) (rt-wire-layernorm-bwd-line attrs ins in-refs))
+      (t (cons 'err (cat "ml-exec-compiled!: unsupported rt-op: " (str op)))))))

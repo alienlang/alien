@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 770 fns, 0 structs | 331 effectful]
+// [Alien pure view (go) | 772 fns, 0 structs | 331 effectful]
 // effects: sys-exec=117, spawn=13, io=2
 package alien
 
@@ -1189,8 +1189,12 @@ func xatCompilerModules() any {
 		"xa_air_rt_w1_data_bytes",
 		"xa_air_rt_w1_data_poly",
 		"xa_air_rt_w1_sys",
+		"xa_air_rt_w1_fd",
 		"xa_air_rt_w2_sb",
 		"xa_air_rt_w2_par",
+		"xa_air_rt_w2_par_lock",
+		"xa_air_rt_w2_par_pool",
+		"xa_air_rt_w2_par_tcp",
 		"xa_air_rt_x64_tmpl",
 		"xa_air_rt_x64_tmpl_core",
 		"xa_air_rt_x64_tmpl_num",
@@ -1223,6 +1227,8 @@ func xatCompilerModules() any {
 		"xa_acr_a64_switch",
 		"xa_acr_links",
 		"xa_acr_runtime",
+		"xa_acr_runtime_core",
+		"xa_acr_runtime_sched",
 		"xa_acr_dirty_io",
 		"xa_acr_dirty_io_pool",
 		"xa_acr_reactor",
@@ -4868,7 +4874,7 @@ func xatSlGeneratedP(p any) any {
 	)
 }
 
-// Split directory entries into `prefix/name` regular `.aln` files (minus generated ones) and visible subdirectory names.
+// Split entries into `prefix/name` `.aln` files (minus generated ones) and visible subdirectories that are not symlinks.
 // local
 // !caps: !fs-ro
 func xatSlLs(dir any, prefix any, ents any, files any, dirs any) (any, any) {
@@ -4880,7 +4886,13 @@ func xatSlLs(dir any, prefix any, ents any, files any, dirs any) (any, any) {
 		if (st == nil) {
 			return xatSlLs(dir, prefix, alTail(ents), files, dirs)
 		} else if alTruthy(nth(3, st)) {
-			return xatSlLs(dir, prefix, alTail(ents), files, alCons(e, dirs))
+			return xatSlLs(
+				dir,
+				prefix,
+				alTail(ents),
+				files,
+				func() any { if alTruthy(nth(3, sysLstat(xatPathJoin(dir, e)))) { return alCons(e, dirs) }; return dirs }(),
+			)
 		} else if (alTruthy(xatEndswith(e, ".aln")) && (!(alTruthy(xatSlGeneratedP(alCat(prefix, e)))))) {
 			return xatSlLs(dir, prefix, alTail(ents), alCons(alCat(prefix, e), files), dirs)
 		} else {
@@ -4889,53 +4901,46 @@ func xatSlLs(dir any, prefix any, ents any, files any, dirs any) (any, any) {
 	}
 }
 
-// Prefix each name with `pfx`, skipping the name `skip`.
+// Prefix each name with `pfx`.
 // local
-func xatSlPrefixAll(pfx any, names any, skip any, acc any) any {
+func xatSlPrefixAll(pfx any, names any, acc any) any {
 	if (names == nil) {
 		return acc
-	} else if alEqual(alHead(names), skip) {
-		return xatSlPrefixAll(pfx, alTail(names), skip, acc)
 	} else {
-		return xatSlPrefixAll(pfx, alTail(names), skip, alCons(alCat(pfx, alHead(names)), acc))
+		return xatSlPrefixAll(pfx, alTail(names), alCons(alCat(pfx, alHead(names)), acc))
 	}
 }
 
-// Collect `.aln` files of each pending repo-relative directory; deep walks recurse into subdirectories, and a top-level
-// `tools` walk descends one level (except tools/cli, the macOS compiler entrypoint).
+// Collect `.aln` files of each pending repo-relative directory, recursing into every subdirectory when deep.
 // local
 // !caps: !fs-ro
 func xatSlWalk(root any, pend any, deep any, acc any) any {
+	abs := func() any { if (pend == nil) { return "" }; return xatPathJoin(root, alHead(pend)) }()
 	if (pend == nil) {
 		return acc
+	} else if (!alTruthy(xatStatExists(abs))) {
+		return xatSlWalk(root, alTail(pend), deep, acc)
 	} else {
-		rel := alHead(pend)
-		abs := xatPathJoin(root, rel)
-		if (!alTruthy(xatStatExists(abs))) {
-			return xatSlWalk(root, alTail(pend), deep, acc)
-		} else {
-			fs, ds := xatSlLs(abs, alCat(rel, "/"), sysReaddir(abs), nil, nil)
-			more := func() any {
-				if alTruthy(deep) {
-					return xatSlPrefixAll(alCat(rel, "/"), ds, "", nil)
-				} else if alEqual(rel, "tools") {
-					return xatSlPrefixAll("tools/", ds, "cli", nil)
-				} else {
-					return nil
-				}
-			}()
-			return xatSlWalk(root, xatAppendList(more, alTail(pend)), deep, xatAppendList(fs, acc))
-		}
+		fs, ds := xatSlLs(abs, alCat(alHead(pend), "/"), sysReaddir(abs), nil, nil)
+		return xatSlWalk(
+			root,
+			xatAppendList(
+				func() any { if alTruthy(deep) { return xatSlPrefixAll(alCat(alHead(pend), "/"), ds, nil) }; return nil }(),
+				alTail(pend),
+			),
+			deep,
+			xatAppendList(fs, acc),
+		)
 	}
 }
 
-// Discover every hand-written policy-scoped `.aln` file (src/, tools/ one level deep, lib/ recursively), sorted.
+// Discover every policy-scoped hand-written `.aln` file (src/*.aln, tools/** and lib/** at any depth), sorted.
 // !caps: !fs-ro
 func xatSlDiscover(root any) any {
 	return xatSortStrs(
 		xatAppendList(
-			xatSlWalk(root, []any{"src", "tools"}, nil, nil),
-			xatSlWalk(root, []any{"lib"}, true, nil),
+			xatSlWalk(root, []any{"src"}, nil, nil),
+			xatSlWalk(root, []any{"tools", "lib"}, true, nil),
 		),
 	)
 }
@@ -4956,12 +4961,16 @@ func xatSlReadAll(root any, rels any, acc any) any {
 }
 
 // Phase 0 size ratchet lint (docs/REFACTORING-PLAN.md sections 2.1 and 2.2): nil when every policy-scoped file and
-// definition conforms to tools/size_ratchet.sexp (or the checkout has no ratchet), else a summary of the violations.
+// definition conforms to tools/size_ratchet.sexp, else a summary; a missing ratchet fails closed if a Makefile exists.
 // !caps: !fs-ro
 func xatPhase0SizeLint(root any) any {
 	rp := xatPathJoin(root, "tools/size_ratchet.sexp")
 	if (!alTruthy(xatStatExists(rp))) {
-		return nil
+		if alTruthy(xatStatExists(xatPathJoin(root, "Makefile"))) {
+			return alCat(rp, " is missing from a checkout (fail closed)")
+		} else {
+			return nil
+		}
 	} else {
 		errs := xatSlErrs(xatSlCheck(readFile(rp), xatSlReadAll(root, xatSlDiscover(root), nil)))
 		if (errs == nil) {
@@ -4997,20 +5006,26 @@ func xatMsStems(ps any, pfx any, acc any) any {
 	}
 }
 
-// Split text on single spaces into non-empty words.
+// Return the index of the first ASCII whitespace byte (space, tab, LF, VT, FF, CR) in s[i, n), or n.
+// local
+func xatMsWordEnd(s any, i any, n any) any {
+	if ((i >= n) || (alAt(s, i) == 32) || ((alAt(s, i) >= 9) && (alAt(s, i) <= 13))) {
+		return i
+	} else {
+		return xatMsWordEnd(s, alWrap((i + 1)), n)
+	}
+}
+
+// Split s[i, n) on runs of ASCII whitespace into non-empty words.
 // local
 func xatMsWords(s any, i any, n any, acc any) any {
+	e := xatMsWordEnd(s, i, n)
 	if (i >= n) {
 		return reverse(acc)
+	} else if (e == i) {
+		return xatMsWords(s, alWrap((i + 1)), n, acc)
 	} else {
-		q := bytesFindByte(s, i, 32)
-		e := func() any { if ((q < 0) || (q > n)) { return n }; return q }()
-		return xatMsWords(
-			s,
-			alWrap((e + 1)),
-			n,
-			func() any { if (e > i) { return alCons(alSub(s, i, e), acc) }; return acc }(),
-		)
+		return xatMsWords(s, e, n, alCons(alSub(s, i, e), acc))
 	}
 }
 
@@ -5033,24 +5048,32 @@ func xatMsMakefileMods(txt any) any {
 	}
 }
 
-// Return the ordered module stems listed by the top-level `(def name ...)` in a source text, or nil when absent.
+// Return the module stems of the first top-level definition named name among a text's scanned defs, or nil.
+// local
+func xatMsDefModsIn(txt any, defs any, name any) any {
+	if (defs == nil) {
+		return nil
+	} else if (!(alEqual(alVecRef(alHead(defs), 0), "top") && alEqual(alVecRef(alHead(defs), 1), name))) {
+		return xatMsDefModsIn(txt, alTail(defs), name)
+	} else {
+		r := xaStdParseLispTry(alSub(txt, alVecRef(alHead(defs), 2), alVecRef(alHead(defs), 3)))
+		if alEq(alVecRef(r, 0), alSym("ok")) {
+			return xatMsStems(reverse(xatCollectStrs(alHead(alVecRef(r, 1)), nil)), "", nil)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Return the ordered module stems listed by the top-level `(def name ...)` in a source text (any line, head case or
+// spacing, via the size lint's scanner), or nil when absent.
 // local
 func xatMsDefMods(txt any, name any) any {
-	p := stringFind(txt, alCat("\n(def ", name, " "), 0)
-	if (p < 0) {
-		return nil
+	defs, err := xatSlScanDefs(txt)
+	if (err == nil) {
+		return xatMsDefModsIn(txt, defs, name)
 	} else {
-		e := xatSlSkipFrom(txt, alWrap((p + 2)), alLen(txt), -1)
-		if (e < 0) {
-			return nil
-		} else {
-			r := xaStdParseLispTry(alSub(txt, alWrap((p + 1)), e))
-			if alEq(alVecRef(r, 0), alSym("ok")) {
-				return xatMsStems(reverse(xatCollectStrs(alHead(alVecRef(r, 1)), nil)), "", nil)
-			} else {
-				return nil
-			}
-		}
+		return nil
 	}
 }
 
@@ -5487,6 +5510,17 @@ func xatPhase0SizeLintSelfcheck() any {
 			func() any { if alEqual([]any{xatSlRoot("src"), xatSlRoot("/r/x/src/"), xatSlRoot("./src")}, []any{".", "/r/x", "."}) { return nil }; return "xat-sl-root mis-derived the checkout root" }(),
 			func() any { if alEqual(xatMsMakefileMods(mk), []any{"xa_ir_asm", "xa_obj_elf"}) { return nil }; return "Makefile COMPILER_MODULES parse" }(),
 			func() any { if alEqual(xatMsDefMods(src, "xx-mods"), []any{"xa_ir_asm", "xa_obj_elf"}) { return nil }; return "def module-list parse" }(),
+			func() any {
+				if (alEqual(xatMsMakefileMods("\nCOMPILER_MODULES := $(addprefix src/xa_,a\tb \t\r c)\n"), []any{"xa_a", "xa_b", "xa_c"}) &&
+					alEqual(xatMsDefMods(
+						"(DEF xx-mods\t()\n (list \"xa_a\"))\n(def xx-mods-b () (list \"xa_b\"))",
+						"xx-mods",
+					), []any{"xa_a"})) {
+					return nil
+				} else {
+					return "COMPILER_MODULES tab/CR split or line-1 DEF module-list parse"
+				}
+			}(),
 			func() any { if (xatMsDiff([]any{"a", "b"}, []any{"a", "b"}, 0) == nil) { return nil }; return "modlist diff false positive" }(),
 			func() any { if (xatMsDiff([]any{"a", "b"}, []any{"b", "a"}, 0) == nil) { return "modlist diff missed a reorder" }; return nil }(),
 			func() any { if (xatMsDiff([]any{"a", "b"}, []any{"a"}, 0) == nil) { return "modlist diff missed a dropped module" }; return nil }(),
@@ -5686,7 +5720,7 @@ func xatRunPhase0(cfg any) any {
 					} else if (fcnt < 8) {
 						return alCat("Phase 0 tools scan found only ", alStr(fcnt), " tools/*.aln files (expected >= 8) in ", toolsDir)
 					} else {
-						print(alCat("  [PASS] Phase 0 (", alStr(ms), " ms): ", alStr(ndefs), " defuns (", alStr(alLen(assembled)), " B), ", alStr(xatListLen(xatCompilerModules())), "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", alStr(alLen(sibMap)), " tool defuns (", alStr(fcnt), " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, ", func() any { if alTruthy(xatStatExists(xatPathJoin(root, "tools/size_ratchet.sexp"))) { return "module lists in sync + size ratchet OK (" }; return "size ratchet skipped (no tools/size_ratchet.sexp) (" }(), alStr(slMs), " ms)"))
+						print(alCat("  [PASS] Phase 0 (", alStr(ms), " ms): ", alStr(ndefs), " defuns (", alStr(alLen(assembled)), " B), ", alStr(xatListLen(xatCompilerModules())), "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", alStr(alLen(sibMap)), " tool defuns (", alStr(fcnt), " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, ", func() any { if alTruthy(xatStatExists(xatPathJoin(root, "tools/size_ratchet.sexp"))) { return "module lists in sync + size ratchet OK (" }; return "module lists + size ratchet skipped (scratch --dir without a Makefile) (" }(), alStr(slMs), " ms)"))
 						return nil
 					}
 				}

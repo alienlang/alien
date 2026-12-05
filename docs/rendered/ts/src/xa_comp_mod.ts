@@ -1775,7 +1775,8 @@ export function xaParCollectStrDefs(insts: unknown, tbl: unknown, acc: unknown):
 }
 
 /** Stream one numeric worker function and collect named definitions from its layout events, not a third IR walk. */
-export function xaParStreamFn(insts: unknown, sst: unknown, sdefs: unknown): unknown {
+export function xaParStreamFn(insts0: unknown, sst: unknown, sdefs: unknown): unknown {
+  const insts = xaX64CompactTcStores(insts0);
   const pos = head(sst);
   const gtbl = nth(1n, sst);
   const acc = nth(2n, sst);
@@ -14801,48 +14802,48 @@ export function xaAirM4bRtDataScalars(acc: unknown): unknown {
   return xaRtDataQ("rt_nur_rsv_end", 0n, __th_78);
 }
 
-/** Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b. */
+/** Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align. */
 export function xaAirM4bRtDataCstrs(acc: unknown): unknown {
   const __th_1 = acc;
-  const __th_2 = xaRtDataCstr("m4b_str_t_raw", "t", __th_1);
-  const __th_3 = xaRtDataCstr("m4b_str_ok_raw", "ok", __th_2);
-  const __th_4 = xaRtDataCstr("m4b_str_err_raw", "err", __th_3);
-  const __th_5 = xaRtDataCstr("m4b_cstr_xa_cli_main", "xa-cli-main", __th_4);
-  const __th_6 = xaRtDataCstr(
+  const __th_2 = xaRtDataPackedCstr("m4b_str_t_raw", "t", __th_1);
+  const __th_3 = xaRtDataPackedCstr("m4b_str_ok_raw", "ok", __th_2);
+  const __th_4 = xaRtDataPackedCstr("m4b_str_err_raw", "err", __th_3);
+  const __th_5 = xaRtDataPackedCstr("m4b_cstr_xa_cli_main", "xa-cli-main", __th_4);
+  const __th_6 = xaRtDataPackedCstr(
     "m4b_msg_init_oom",
     "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n",
     __th_5
   );
-  const __th_7 = xaRtDataCstr("m4b_fl_dashdash", "--", __th_6);
-  const __th_8 = xaRtDataCstr("m4b_fl_gcsize", "--gc-size", __th_7);
-  const __th_9 = xaRtDataCstr("m4b_fl_gcthresh", "--gc-thresh", __th_8);
-  const __th_10 = xaRtDataCstr("m4b_fl_gcs", "-s", __th_9);
-  const __th_11 = xaRtDataCstr("m4b_fl_sbworker", "--sandbox-worker", __th_10);
-  const __th_12 = xaRtDataCstr("m4b_fl_call", "--call", __th_11);
-  const __th_13 = xaRtDataCstr("m4b_fl_arg", "--arg", __th_12);
-  const __th_14 = xaRtDataCstr("m4b_fl_intarg", "--int-arg", __th_13);
-  const __th_15 = xaRtDataCstr("m4b_fl_args", "--args", __th_14);
-  const __th_16 = xaRtDataCstr("m4b_fl_filearg", "--file-arg", __th_15);
-  const __th_17 = xaRtDataCstr("m4b_fl_filearg2", "--file-arg2", __th_16);
-  const __th_18 = xaRtDataCstr("m4b_fl_alnfilearg", "--aln-file-arg", __th_17);
-  const __th_19 = xaRtDataCstr("m4b_fl_alnmanifest", "--aln-manifest", __th_18);
-  const __th_20 = xaRtDataCstr("m4b_fl_out", "--out", __th_19);
-  const __th_21 = xaRtDataCstr("m4b_fl_outelf", "--out-elf", __th_20);
-  const __th_22 = xaRtDataCstr("m4b_fl_outelfhex", "--out-elf-hex", __th_21);
-  const __th_23 = xaRtDataCstr("m4b_fl_jitaln", "--jit-aln", __th_22);
-  const __th_24 = xaRtDataCstr("m4b_fl_bench", "--bench", __th_23);
-  const __th_25 = xaRtDataCstr("m4b_fl_gcstats", "--gc-stats", __th_24);
-  const __th_26 = xaRtDataCstr("m4b_fl_raw", "--raw", __th_25);
-  const __th_27 = xaRtDataCstr("m4b_fl_fmtprog", "--format-program", __th_26);
-  const __th_28 = xaRtDataCstr("m4b_fl_profile", "--profile", __th_27);
-  const __th_29 = xaRtDataCstr("m4b_fl_profjson", "--profile-json", __th_28);
-  const __th_30 = xaRtDataCstr("m4b_fl_compd", "--compile-daemon", __th_29);
-  const __th_31 = xaRtDataCstr("m4b_fl_rinit", "--repl-init", __th_30);
-  const __th_32 = xaRtDataCstr("m4b_fl_rstep", "--repl-step", __th_31);
-  const __th_33 = xaRtDataCstr("m4b_fl_rreply", "--repl-reply", __th_32);
-  const __th_34 = xaRtDataCstr("m4b_fl_tsep", "--turn-sep", __th_33);
-  const __th_35 = xaRtDataCstr("m4b_fl_sfile", "--script-file", __th_34);
-  const __th_36 = xaRtDataCstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_35);
+  const __th_7 = xaRtDataPackedCstr("m4b_fl_dashdash", "--", __th_6);
+  const __th_8 = xaRtDataPackedCstr("m4b_fl_gcsize", "--gc-size", __th_7);
+  const __th_9 = xaRtDataPackedCstr("m4b_fl_gcthresh", "--gc-thresh", __th_8);
+  const __th_10 = xaRtDataPackedCstr("m4b_fl_gcs", "-s", __th_9);
+  const __th_11 = xaRtDataPackedCstr("m4b_fl_sbworker", "--sandbox-worker", __th_10);
+  const __th_12 = xaRtDataPackedCstr("m4b_fl_call", "--call", __th_11);
+  const __th_13 = xaRtDataPackedCstr("m4b_fl_arg", "--arg", __th_12);
+  const __th_14 = xaRtDataPackedCstr("m4b_fl_intarg", "--int-arg", __th_13);
+  const __th_15 = xaRtDataPackedCstr("m4b_fl_args", "--args", __th_14);
+  const __th_16 = xaRtDataPackedCstr("m4b_fl_filearg", "--file-arg", __th_15);
+  const __th_17 = xaRtDataPackedCstr("m4b_fl_filearg2", "--file-arg2", __th_16);
+  const __th_18 = xaRtDataPackedCstr("m4b_fl_alnfilearg", "--aln-file-arg", __th_17);
+  const __th_19 = xaRtDataPackedCstr("m4b_fl_alnmanifest", "--aln-manifest", __th_18);
+  const __th_20 = xaRtDataPackedCstr("m4b_fl_out", "--out", __th_19);
+  const __th_21 = xaRtDataPackedCstr("m4b_fl_outelf", "--out-elf", __th_20);
+  const __th_22 = xaRtDataPackedCstr("m4b_fl_outelfhex", "--out-elf-hex", __th_21);
+  const __th_23 = xaRtDataPackedCstr("m4b_fl_jitaln", "--jit-aln", __th_22);
+  const __th_24 = xaRtDataPackedCstr("m4b_fl_bench", "--bench", __th_23);
+  const __th_25 = xaRtDataPackedCstr("m4b_fl_gcstats", "--gc-stats", __th_24);
+  const __th_26 = xaRtDataPackedCstr("m4b_fl_raw", "--raw", __th_25);
+  const __th_27 = xaRtDataPackedCstr("m4b_fl_fmtprog", "--format-program", __th_26);
+  const __th_28 = xaRtDataPackedCstr("m4b_fl_profile", "--profile", __th_27);
+  const __th_29 = xaRtDataPackedCstr("m4b_fl_profjson", "--profile-json", __th_28);
+  const __th_30 = xaRtDataPackedCstr("m4b_fl_compd", "--compile-daemon", __th_29);
+  const __th_31 = xaRtDataPackedCstr("m4b_fl_rinit", "--repl-init", __th_30);
+  const __th_32 = xaRtDataPackedCstr("m4b_fl_rstep", "--repl-step", __th_31);
+  const __th_33 = xaRtDataPackedCstr("m4b_fl_rreply", "--repl-reply", __th_32);
+  const __th_34 = xaRtDataPackedCstr("m4b_fl_tsep", "--turn-sep", __th_33);
+  const __th_35 = xaRtDataPackedCstr("m4b_fl_sfile", "--script-file", __th_34);
+  const __th_36 = xaRtDataPackedCstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_35);
   const __th_37 = xaAirM4bDataTstr("m4b_msg_bad_try", "xa-try expects a 0-arg function\n", __th_36);
   const __th_38 = xaAirM4bDataTstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_37);
   const __th_39 = xaAirM4bDataTstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_38);

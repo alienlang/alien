@@ -1,0 +1,303 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_hybrid_tbe.aln -- Hybrid TBE prefetch/compute overlap bench (GPU only).
+;;;
+;;; Run from the repo root with the GPU already reserved and CUDA_VISIBLE_DEVICES
+;;; set for that reservation; --device is the visible ordinal (default 0).
+;;;   build/alien-run --lib-dir lib bench/ml/bench_hybrid_tbe.aln -- --daemon build/cr3-hybrid-rt [--iters 20]
+;;;
+;;; Compares two schedules for the same work: serialized
+;;; prefetch; sync; dense; stream-sync versus overlapped
+;;; prefetch; dense; sync; stream-sync. The dense work is repeated
+;;; preallocated BF16 GEMMs through hybrid-tbe-dense! (tensor-core path)
+;;; or F32 when --dtype f32 is given. Prefetch working sets are two
+;;; disjoint contiguous non-repeating index sets, each sized to the
+;;; requested cache prefetch size, so alternating sets thrash the cache.
+;;; --cache-mb sizes the weight payload, excluding row accumulators and staging.
+;;; --iters must be even so both schedules start with the same resident set.
+;;; After warming both schedules, six pairs alternate which schedule runs first
+;;; (ABBA repeated). Speedups are serialized/overlapped within each pair.
+;;; Times are end-to-end wall times, including host gathering and RPCs. The
+;;; benchmark never builds the daemon.
+
+(import exp.bench :as bench)
+(import exp.str :as s)
+(import exp.sh :as sh)
+(import exp.ml.runtime :as rt)
+(import exp.ml.cuda_streams :as cs)
+(import exp.ml.hybrid_tbe :as ht)
+(import exp.ml.hybrid_tbe_rt :as hrt)
+
+;; Asserts res is (ok . val) and returns val, raising an error otherwise.
+(def assert-ok (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED in " name ": " (format-sexp res)))))
+
+;; Returns CLI flag value after flag name, or default.
+(def cli-flag-or (argv flag defval)
+  (cond
+    ((null argv) defval)
+    ((and (equal (car argv) flag) (not (null (cdr argv)))) (car (cdr argv)))
+    (t (cli-flag-or (cdr argv) flag defval))))
+
+;; Returns t iff argv contains flag.
+(def cli-has-flag (argv flag)
+  (cond
+    ((null argv) nil)
+    ((equal (car argv) flag) t)
+    (t (cli-has-flag (cdr argv) flag))))
+
+;; Prints a work log line.
+(def work-log (msg) (!io)
+  (print (cat "[WORK] hybrid-tbe-bench: " msg)))
+
+;; Prints a skip line naming the missing external tool.
+(def skip-log (check tool) (!io)
+  (print (cat "[SKIP] " check ": " tool " not found")))
+
+;; Parses a CLI integer flag, or default when absent or unparseable.
+(def cli-int-or (argv flag defval)
+  (let ((raw (cli-flag-or argv flag "")))
+    (if (fx= (len raw) 0)
+      defval
+      (let ((v (s/parse-int-strict raw)))
+        (if (null v) defval v)))))
+
+;; Resolves the daemon path from --daemon, the environment, or the default.
+(def resolve-daemon (argv) (!exec)
+  (let* ((flag (cli-flag-or argv "--daemon" ""))
+         (env (sh/getenv "CR3_HYBRID_RT_BIN"))
+         (chosen (cond
+                   ((fx> (len flag) 0) flag)
+                   ((and (stringp env) (fx> (len env) 0)) env)
+                   (t "build/cr3-hybrid-rt"))))
+    chosen))
+
+;; Checks nvidia-smi exists and lists device, returning t or logging a skip.
+(def cuda-preflight! (device) (!io !fs-ro !exec)
+  (let ((smi (sh/which "nvidia-smi")))
+    (cond
+      ((null smi) (skip-log "hybrid-tbe bench" "nvidia-smi") nil)
+      (t
+       (let ((r (sh/exec-cmd (list smi "-L") "")))
+         (if (or (not (fx= (at r 0) 0))
+                 (fx< (length (s/split-lines (at r 1))) (fx+ device 1)))
+           (progn
+             (print (cat "[SKIP] hybrid-tbe bench: device " (str device) " not listed by nvidia-smi"))
+             nil)
+           t))))))
+
+;; Builds the list [start, start+1, ..., start+n-1] in order.
+(def iota-list (start n acc)
+  (if (fx<= n 0)
+    (reverse acc)
+    (iota-list (fx+ start 1) (fx- n 1) (cons start acc))))
+
+;; Uploads a contiguous non-repeating index set as an i64 handle.
+(def upload-set! (sess start n) (!io !fs !fs-ro !net !try)
+  (assert-ok "up-prefetch-set" (rt/rt-upload-i64 sess (i64-vec-from-list (iota-list start n '())))))
+
+;; Fills a BF16 device matrix without transferring a large host tensor.
+(def upload-bf16-matrix! (sess numel) (!io !fs !fs-ro !net !try)
+  (assert-ok "fill-dense-bf16" (rt/rt-fill sess "bf16" numel 0.125)))
+
+;; Uploads a dense matrix handle for dtype (bf16 cast, f32 direct).
+(def upload-dense! (sess numel dtype) (!io !fs !fs-ro !net !try)
+  (if (eq dtype 'bf16)
+    (upload-bf16-matrix! sess numel)
+    (assert-ok "fill-dense-f32" (rt/rt-fill sess "f32" numel 0.125))))
+
+;; Keeps settings and buffers identical between both schedules.
+(struct BenchWork
+  (table i64) (set-a i64) (set-b i64) (set-rows i64)
+  (dense-a i64) (dense-b i64) (dense-out i64) (m i64) (n i64) (k i64) (repeats i64))
+
+;; Retains the actual run order and normalized times for one paired sample.
+(struct BenchSample (order str) (serialized-ms f64) (overlapped-ms f64) (speedup f64))
+
+;; Runs the same work in either order; both streams are drained per iteration.
+(def- run-iteration! ((sess rt/RtSession) (w BenchWork) (ids i64) (overlapped bool)) (!io !net !try)
+  (let ((table (benchwork-table w)))
+    (assert-ok "prefetch" (hrt/hybrid-tbe-prefetch! sess table ids))
+    (if overlapped nil (assert-ok "serialized sync" (hrt/hybrid-tbe-sync! sess table)))
+    (assert-ok "dense" (hrt/hybrid-tbe-dense! sess (benchwork-dense-a w) (benchwork-dense-b w)
+                                             (benchwork-dense-out w) (benchwork-m w) (benchwork-n w)
+                                             (benchwork-k w) (benchwork-repeats w)))
+    (if overlapped (assert-ok "overlapped sync" (hrt/hybrid-tbe-sync! sess table)) nil)
+    (assert-ok "stream sync" (cs/stream-sync! sess 0))))
+
+;; Alternates the two disjoint sets; an even iteration count leaves set B resident.
+(def- run-schedule! ((sess rt/RtSession) (w BenchWork) (i i64) (iters i64) (overlapped bool)) (!io !net !try)
+  (if (fx>= i iters)
+    t
+    (let ((ids (if (fx= (fxmod i 2) 0) (benchwork-set-a w) (benchwork-set-b w))))
+      (run-iteration! sess w ids overlapped)
+      (run-schedule! sess w (fx+ i 1) iters overlapped))))
+
+;; Times one schedule, verifying equivalent cold prefetches outside the timed region.
+(def- time-schedule! ((sess rt/RtSession) (w BenchWork) (iters i64) (overlapped bool)) -> f64 (!io !net !try)
+  (let* ((table (benchwork-table w))
+         (before (assert-ok "stats before schedule" (hrt/hybrid-tbe-stats! sess table)))
+         (t0 (sys-time-ns))
+         (_run (run-schedule! sess w 0 iters overlapped))
+         (elapsed (fx- (sys-time-ns) t0))
+         (after (assert-ok "stats after schedule" (hrt/hybrid-tbe-stats! sess table)))
+         (misses (fx- (ht/hybridtbestats-misses after) (ht/hybridtbestats-misses before))))
+    (cond
+      ((or (not (fx= misses (fx* (benchwork-set-rows w) iters)))
+           (not (fx= (ht/hybridtbestats-hits after) (ht/hybridtbestats-hits before))))
+       (error "both schedules must miss on every requested row"))
+      ((fx<= elapsed 0) (error "non-positive schedule duration"))
+      (t (f64/ (f64 elapsed) 1000000.0)))))
+
+;; Runs one pair in the requested order and normalizes speedup to serialized/overlapped.
+(def- time-pair! ((sess rt/RtSession) (w BenchWork) (iters i64) (overlapped-first bool)) -> BenchSample (!io !net !try)
+  (let* ((first (time-schedule! sess w iters overlapped-first))
+         (second (time-schedule! sess w iters (not overlapped-first))))
+    (if overlapped-first
+      (make-benchsample "overlapped->serialized" second first (f64/ second first))
+      (make-benchsample "serialized->overlapped" first second (f64/ first second)))))
+
+;; Collects paired samples in order, alternating which schedule runs first.
+(def- measure-pairs! ((sess rt/RtSession) (w BenchWork) (iters i64) (left i64)
+                      (overlapped-first bool) (acc (list BenchSample))) -> (list BenchSample) (!io !net !try)
+  (if (fx= left 0)
+    (reverse acc)
+    (let ((sample (time-pair! sess w iters overlapped-first)))
+      (measure-pairs! sess w iters (fx- left 1) (not overlapped-first) (cons sample acc)))))
+
+;; Warms both schedules and collects six measured pairs in the same session.
+(def run-bench! (sess opts) (!io !fs !fs-ro !net !try)
+  (let* ((rows (nth 0 opts))
+         (dim (nth 1 opts))
+         (cache-mb (nth 2 opts))
+         (dtype (nth 3 opts))
+         (m (nth 4 opts))
+         (n (nth 5 opts))
+         (k (nth 6 opts))
+         (repeats (nth 7 opts))
+         (iters (nth 8 opts))
+         (bytes-per-row (if (eq dtype 'bf16) (fx* dim 2) (fx* dim 4)))
+         (set-rows (fx/ (fx* cache-mb 1048576) bytes-per-row))
+         (cache-rows set-rows)
+         (_bounds (if (or (fx< iters 2) (fx= (fxmod iters 2) 1) (fx< set-rows 1)
+                          (fx> set-rows (fx/ rows 2)))
+                    (error "use an even --iters >= 2 and two disjoint sets of at least one row")
+                    t))
+         (cfg (ht/make-hybridtbeconfig rows dim cache-rows dtype 'ram "-" "-"))
+         (table (assert-ok "bench-create" (hrt/hybrid-tbe-create! sess cfg)))
+         (set-a (upload-set! sess 0 set-rows))
+         (set-b (upload-set! sess (fx/ rows 2) set-rows))
+         (dense-a (upload-dense! sess (fx* m k) dtype))
+         (dense-b (upload-dense! sess (fx* k n) dtype))
+         (dense-out (assert-ok "bench-out" (rt/rt-fill sess dtype (fx* m n) 0.0)))
+         (work (make-benchwork table set-a set-b set-rows dense-a dense-b dense-out m n k repeats)))
+    ;; Untimed ABBA warmup: four iterations per schedule, both sets touched.
+    (run-schedule! sess work 0 2 nil)
+    (run-schedule! sess work 0 2 t)
+    (run-schedule! sess work 0 2 t)
+    (run-schedule! sess work 0 2 nil)
+    (let* ((samples (measure-pairs! sess work iters 6 nil nil))
+           (st (assert-ok "bench-stats" (hrt/hybrid-tbe-stats! sess table))))
+      (print (cat "  prefetch set rows=" (str set-rows) " cache-rows=" (str cache-rows)
+                  " hits=" (str (ht/hybridtbestats-hits st)) " misses=" (str (ht/hybridtbestats-misses st))
+                  " evictions=" (str (ht/hybridtbestats-evictions st))))
+      (assert-ok "bench-free" (hrt/hybrid-tbe-free! sess table))
+      (rt/rt-free sess dense-out)
+      (rt/rt-free sess dense-b)
+      (rt/rt-free sess dense-a)
+      (rt/rt-free sess set-b)
+      (rt/rt-free sess set-a)
+      samples)))
+
+;; Extracts the paired ratios without recomputing them from aggregate times.
+(def- sample-speedups ((samples (list BenchSample)) (acc (list f64))) -> (list f64)
+  (if (null samples)
+    acc
+    (sample-speedups (cdr samples) (cons (benchsample-speedup (car samples)) acc))))
+
+;; Finds the largest positive speedup in the sample list.
+(def- max-speedup ((xs (list f64)) (best f64)) -> f64
+  (if (null xs)
+    best
+    (max-speedup (cdr xs) (if (f64> (car xs) best) (car xs) best))))
+
+;; Formats the ordered JSON sample rows with each pair's actual run order.
+(def- sample-json-rows ((samples (list BenchSample)) (i i64) (acc (list str))) -> (list str)
+  (if (null samples)
+    (reverse acc)
+    (let* ((x (car samples))
+           (row (cat "{\"sample\": " (str i) ", \"order\": \"" (benchsample-order x) "\""
+                     ", \"serialized_ms\": " (str (benchsample-serialized-ms x))
+                     ", \"overlapped_ms\": " (str (benchsample-overlapped-ms x))
+                     ", \"speedup\": " (str (benchsample-speedup x)) "}")))
+      (sample-json-rows (cdr samples) (fx+ i 1) (cons row acc)))))
+
+;; Formats the settings, paired samples and speedup distribution as JSON.
+(def- result-json (opts (rows (list str)) (lo f64) (med f64) (hi f64)) -> str
+  (cat "{\"dtype\": \"" (symbol-to-string (nth 3 opts)) "\""
+       ", \"rows\": " (str (nth 0 opts))
+       ", \"dim\": " (str (nth 1 opts))
+       ", \"cache_mb\": " (str (nth 2 opts))
+       ", \"m\": " (str (nth 4 opts))
+       ", \"n\": " (str (nth 5 opts))
+       ", \"k\": " (str (nth 6 opts))
+       ", \"repeats\": " (str (nth 7 opts))
+       ", \"iters\": " (str (nth 8 opts))
+       ", \"sample_count\": " (str (length rows))
+       ", \"samples\": [" (string-join rows ", ") "]"
+       ", \"speedup_min\": " (str lo)
+       ", \"speedup_median\": " (str med)
+       ", \"speedup_max\": " (str hi) "}"))
+
+;; Reports every pair and min/median/max (ratios below 1x are retained).
+(def- report-results! (opts (samples (list BenchSample)) (json-out str)) (!io !fs)
+  (let* ((ratios (sample-speedups samples nil))
+         (lo (bench/min-f64 ratios))
+         (med (bench/median-f64 ratios))
+         (hi (max-speedup ratios 0.0))
+         (rows (sample-json-rows samples 1 nil)))
+    (print (string-join rows "\n"))
+    (work-log (cat "paired speedup min=" (str lo) "x median=" (str med) "x max=" (str hi) "x"))
+    (if (fx> (len json-out) 0)
+      (write-file json-out (result-json opts rows lo med hi))
+      nil)))
+
+;; Main entrypoint: GPU only, device lock held by the coordinator.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (sys-argv))
+         (device (cli-int-or argv "--device" 0))
+         (daemon (resolve-daemon argv))
+         (dtype-str (cli-flag-or argv "--dtype" "bf16"))
+         (dtype (if (equal dtype-str "f32") 'f32 'bf16))
+         (opts (list (cli-int-or argv "--rows" 1048576)
+                     (cli-int-or argv "--dim" 256)
+                     (cli-int-or argv "--cache-mb" 16)
+                     dtype
+                     (cli-int-or argv "--m" 2048)
+                     (cli-int-or argv "--n" 2048)
+                     (cli-int-or argv "--k" 2048)
+                     (cli-int-or argv "--repeats" 24)
+                     (cli-int-or argv "--iters" 20)))
+         (json-out (cli-flag-or argv "--json" "")))
+    (cond
+      ((cli-has-flag argv "--help")
+       (print "usage: alien-run --lib-dir lib bench/ml/bench_hybrid_tbe.aln -- --daemon build/cr3-hybrid-rt [--device 0] [--dtype bf16|f32] [--cache-mb 16] [--iters 20] [--json out.json]")
+       0)
+      ((not (sh/file-p daemon))
+       (skip-log "hybrid-tbe bench" daemon)
+       0)
+      ((not (cuda-preflight! device)) 0)
+      (t
+       (let ((r (rt/rt-start-device daemon "cuda" device)))
+         (if (eq (car r) 'err)
+           (progn (print (cat "[SKIP] hybrid-tbe bench: CUDA session unavailable: " (str (cdr r)))) 0)
+           (let* ((sess (cdr r))
+                  (inner (xa-try (lambda () (run-bench! sess opts))))
+                  (stopped (rt/rt-stop sess)))
+             (if (not (eq (at inner 0) 'ok))
+               (error (cat "BENCH_HYBRID_TBE FAILED: " (str (at inner 1))))
+               (progn
+                 (if (fx= (assert-ok "rt-stop" stopped) 0) nil (error "benchmark daemon failed to exit cleanly"))
+                 (report-results! opts (at inner 1) json-out)
+                 0)))))))))

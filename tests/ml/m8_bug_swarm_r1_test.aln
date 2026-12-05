@@ -539,10 +539,11 @@
 ;; Compiles alien_ml_rt.c with ASan+UBSan and TSan and executes the full runtime regression suite on both.
 (def- test-sanitizers-and-runtime! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (print "[6/6] Compiling and running alien_ml_rt.c under ASan+UBSan and TSan...")
-  (let* ((fbclang "/usr/local/fbcode/platform010/bin/clang.par")
+  (let* ((env-cc (sh/getenv-or "ALIEN_ML_SAN_CC" ""))
+         (fbclang (if (and (fx> (len env-cc) 0) (sh/file-p env-cc)) env-cc (let ((w (sh/which "clang"))) (if (null w) "" w))))
          (asan-bin (sh/path-join tmpdir "alien-ml-rt-asan"))
          (tsan-bin (sh/path-join tmpdir "alien-ml-rt-tsan"))
-         (has-clang (and (sh/file-p fbclang) (sh/exec-p fbclang))))
+         (has-clang (and (fx> (len fbclang) 0) (sh/file-p fbclang) (sh/exec-p fbclang))))
     (if has-clang
       (let* ((c-asan (sh/exec-cmd (list fbclang "-std=c11" "-O1" "-g"
                                         "-fsanitize=address,undefined"

@@ -159,6 +159,7 @@ export function xaAirRtFullDataFormsPal(pal: unknown): unknown {
       xaAirRtW1nData(),
       xaAirRtW1dData(),
       xaAirRtW1sData(),
+      xaAirRtW1fData(),
       xaAirRtW2sData(),
       xaAirRtW2pData(),
       pal
@@ -175,6 +176,7 @@ export function xaAirRtFullMergedForms(): unknown {
     xaAirRtW1nRoutines(),
     xaAirRtW1dRoutines(),
     xaAirRtW1sRoutines(),
+    xaAirRtW1fRoutines(),
     xaAirRtW2sRoutines(),
     xaAirRtW2pRoutines(),
     xaAirRtPalRoutines()
@@ -207,6 +209,7 @@ export function xaAirRtFullMergedFormsFor(target: unknown): unknown {
       xaAirRtW1nData(),
       xaAirRtW1dData(),
       xaAirRtW1sData(),
+      xaAirRtW1fData(),
       xaAirRtW2sData(),
       xaAirRtW2pData(),
       xaAirRtPalData(),
@@ -217,6 +220,7 @@ export function xaAirRtFullMergedFormsFor(target: unknown): unknown {
       xaAirRtW1nRoutines(),
       xaAirRtW1dRoutines(),
       xaAirRtW1sRoutines(),
+      xaAirRtW1fRoutines(),
       xaAirRtW2sRoutines(),
       xaAirRtW2pRoutines(),
       xaAirRtPalRoutines(),
@@ -548,10 +552,6 @@ export function xaAirRtBcloTable(): unknown {
     ["ffi_write_u8", 3n, "rt_ffi_write_u8"],
     ["ffi_memcpy", 3n, "rt_ffi_memcpy"],
     ["ffi_memset", 3n, "rt_ffi_memset"],
-    ["ffi_find_json_special", 3n, "rt_ffi_find_json_special"],
-    ["ffi_skip_json_ws", 3n, "rt_ffi_skip_json_ws"],
-    ["ffi_span_eq", 3n, "rt_ffi_span_eq"],
-    ["ffi_copy_at", 5n, "rt_ffi_copy_at"],
     ["ffi_read_f64_vec", 2n, "rt_ffi_read_f64_vec"],
     ["ffi_read_f64_vec_into", 3n, "rt_ffi_read_f64_vec_into"],
     ["ffi_write_f64_vec", 3n, "rt_ffi_write_f64_vec"],
@@ -567,7 +567,21 @@ export function xaAirRtBcloTable(): unknown {
     ["sys_fd_read_bytes", 2n],
     ["sys_fd_write_bytes", 4n]
   ], m1);
-  return m2;
+  const m3 = xaAirRtBcloAddSpecs([
+    ["fd_open", 3n],
+    ["fd_close", 1n],
+    ["fd_size", 1n],
+    ["fd_pread", 3n],
+    ["fd_pwrite", 3n],
+    ["fd_write_append", 2n],
+    ["fd_pread_u8", 3n],
+    ["fd_pwrite_u8", 5n],
+    ["fd_fdatasync", 1n],
+    ["fd_ftruncate", 2n],
+    ["fd_fsync_dir", 1n],
+    ["fd_flock", 2n]
+  ], m2);
+  return m3;
 }
 
 /** Checks whether a string label is a fresh rt_clo_* entry in tbl (rejecting non-'r' prefixes before hashing). */

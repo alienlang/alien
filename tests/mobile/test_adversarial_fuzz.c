@@ -916,12 +916,142 @@ static void test_nested_present_lazy_textfield_stress(void) {
     printf("[PASS] 6. nested PRESENT_STACK (depth 0..8) + LAZY_LIST deep rebase + TEXT_FIELD stress\n");
 }
 
+/* Guard the writer prologues, not just the payload, at every undersized cap. */
+static void test_short_writer_buffers(void) {
+    uint8_t canary[40];
+    for (uint32_t cap = 0; cap < AM_AMBP_HDR_SIZE; ++cap) {
+        memset(canary, 0xA5, sizeof(canary));
+        AmPw pw;
+        am_pw_begin(&pw, canary, cap, false);
+        am_pw_create(&pw, 1, AM_VIEW_TEXT);
+        am_pw_finish(&pw, AMBP_FLAG_FULL_RESET, 1, 1);
+        require(pw.overflow && pw.ops == 0U, "AMBP writer must fit header before first op");
+        for (size_t i = 0; i < sizeof(canary); ++i) require(canary[i] == 0xA5, "short AMBP canary");
+    }
+    for (uint32_t cap = 0; cap < AM_AMEF_HDR_SIZE; ++cap) {
+        memset(canary, 0xA5, sizeof(canary));
+        AmEfWriter ew;
+        am_amef_begin(&ew, canary, cap);
+        require(am_amef_add(&ew, 1, AM_EFF_LOG, NULL, 0) == AM_ERR_EFFECT_CAP,
+                "AMEF writer must fit header before first record");
+        am_amef_finish(&ew, 1);
+        for (size_t i = 0; i < sizeof(canary); ++i) require(canary[i] == 0xA5, "short AMEF canary");
+    }
+}
+
+static void test_decoder_bounds(void) {
+    uint8_t ev[AM_AMEV_HDR_SIZE + AM_AMEV_REC_HDR_SIZE] = {0};
+    require(am_amev_write_header(ev, sizeof(ev), 0, 0, 0, 1) > 0, "AMEV header");
+    ev[AM_AMEV_HDR_SIZE] = AM_EV_TAP;
+    AmEvHdr eh;
+    require(am_amev_decode(ev, sizeof(ev), &eh, NULL, 1) == AM_ERR_INVALID, "null AMEV record sink");
+    AmEvRec er;
+    require(am_amev_decode(ev, sizeof(ev) - 1, &eh, &er, 1) == AM_ERR_INVALID, "truncated AMEV record");
+    require(am_amev_decode(ev, sizeof(ev), &eh, &er, 1) == AM_OK, "valid fixed-width AMEV");
+
+    uint8_t bp[64];
+    AmPw w;
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_create(&w, 0, AM_VIEW_TEXT);
+    am_pw_bind(&w, 1, AM_EV_KIND_MAX + 1, 7);
+    am_pw_unset(&w, 1, UINT16_MAX);
+    am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 1, 1);
+    size_t offsets[] = {AM_AMBP_HDR_SIZE, AM_AMBP_HDR_SIZE + 6U, AM_AMBP_HDR_SIZE + 16U};
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+        size_t pos = offsets[i];
+        AmBpOp op;
+        require(am_ambp_next_op(bp, w.len, &pos, &op) == AM_ERR_INVALID && pos == offsets[i],
+                "invalid AMBP node/prop/event id must not advance cursor");
+    }
+    am_wr_u32(bp + 16, AM_MAX_PATCH_OPS);
+    uint16_t flags;
+    uint32_t epoch, seq, count;
+    require(am_ambp_parse_header(bp, w.len, &flags, &epoch, &seq, &count) == AM_ERR_INVALID,
+            "AMBP op count cannot fit remaining packet");
+}
+
+static void test_tier_bytecode_bounds(const uint8_t *counter, size_t len) {
+    const AmSlabConfig *tiers[] = {&AM_SLAB_COMPACT, &AM_SLAB_FEED};
+    uint8_t *mut = malloc(len);
+    require(mut != NULL, "AMBC mutation buffer");
+    for (size_t i = 0; i < sizeof(tiers) / sizeof(tiers[0]); ++i) {
+        AmApp *app = am_app_create_with_config(0, tiers[i]);
+        require(app != NULL, "create small slab");
+        for (size_t cut = 0; cut < len; ++cut) {
+            require(am_app_load_bytecode(app, counter, cut) == AM_ERR_VERIFY, "reject truncated AMBC");
+        }
+        const uint32_t caps[] = {tiers[i]->bc_max_consts, tiers[i]->bc_max_strs};
+        for (uint32_t pool = 0; pool < 2; ++pool) {
+            memcpy(mut, counter, len);
+            am_wr_u32(mut + 24 + 4 * pool, caps[pool] + 1U);
+            am_sha256(mut, len - AM_BC_SHA256_BYTES, mut + len - AM_BC_SHA256_BYTES);
+            require(am_app_load_bytecode(app, mut, len) == AM_ERR_VERIFY,
+                    "oversized AMBC pool count despite valid digest");
+        }
+        require(am_app_load_bytecode(app, counter, len) == AM_OK, "rejects do not poison AMBC slot");
+        am_app_destroy(app);
+    }
+    free(mut);
+}
+
+/* Seed an old snapshot at the watermark rather than running billions of turns. */
+static void test_wide_id_rollover(void) {
+    enum { CHILDREN = 257 };
+    const AmSlabConfig *tiers[] = {&AM_SLAB_COMPACT, &AM_SLAB_FEED};
+    for (size_t i = 0; i < sizeof(tiers) / sizeof(tiers[0]); ++i) {
+        AmApp *app = am_app_create_with_config(0, tiers[i]);
+        require(app != NULL, "create slab for node ID rollover");
+        uint8_t *old = app->tree_buf[app->tree_active];
+        uint8_t *candidate = app->tree_buf[1U - app->tree_active];
+        AmTreeHdr *h = am_tree_hdr(old);
+        memset(h, 0, 64U + sizeof(AmTNode));
+        h->cap = app->cfg.tree_snapshot_bytes;
+        h->main_root = 1;
+        h->node_count = 1;
+        h->next_node_id = AM_ROLLOVER_LIMIT;
+        AmTNode *root = am_tree_nodes(old);
+        root->kind = AM_VIEW_VSTACK;
+        root->node_id = 1;
+        memcpy(candidate, old, 64U + sizeof(AmTNode));
+        am_tree_hdr(candidate)->node_count += CHILDREN;
+        AmTNode *nodes = am_tree_nodes(candidate);
+        memset(nodes + 1, 0, CHILDREN * sizeof(AmTNode));
+        nodes[0].first_child = 1;
+        nodes[0].child_count = CHILDREN;
+        for (uint32_t j = 1; j <= CHILDREN; ++j) {
+            nodes[j].kind = AM_VIEW_BOX;
+            nodes[j].parent = 1;
+            nodes[j].key = j;
+        }
+        app->has_tree = true;
+        app->committed_view_epoch = 1;
+        app->committed_frame_seq = 1;
+        app->next_view_epoch = 2;
+        am_turn_begin(app, AM_TK_STEP);
+        int len = am_reconcile_emit(app);
+        require(len > 0 && app->turn.is_full_reset, "wide allocation promotes instead of wrapping node IDs");
+        uint16_t flags;
+        uint32_t epoch, seq, count;
+        require(am_ambp_parse_header(app->patch_buf, (size_t)len, &flags, &epoch, &seq, &count) == AM_OK &&
+                flags == AMBP_FLAG_FULL_RESET && epoch == 2 && seq == 1, "rollover patch header");
+        for (uint32_t j = 0; j <= CHILDREN; ++j) {
+            require(nodes[j].node_id == j + 1U, "full reset assigns fresh dense IDs");
+        }
+        am_turn_rollback(app);
+        am_app_destroy(app);
+    }
+}
+
 int main(int argc, char **argv) {
     require(argc == 3, "usage: test_adversarial_fuzz COUNTER.ambc PULSE_FEED.ambc");
+    test_short_writer_buffers();
+    test_decoder_bounds();
+    test_wide_id_rollover();
     size_t counter_len = 0, pulse_len = 0;
     uint8_t *counter_bc = slurp_file(argv[1], &counter_len);
     uint8_t *pulse_bc = slurp_file(argv[2], &pulse_len);
 
+    test_tier_bytecode_bounds(counter_bc, counter_len);
     test_fuzz_malformed_ambc(counter_bc, counter_len, pulse_bc, pulse_len);
     test_fuzz_malformed_ambp();
     test_fuzz_malformed_amev(counter_bc, counter_len);

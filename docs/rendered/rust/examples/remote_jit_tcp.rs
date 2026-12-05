@@ -28,8 +28,9 @@ pub type AstWorkStack = Vec<AstWorkItem>;
 pub type PayloadMap = HashMap<Symbol, Val>;
 
 /// Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes.
-/// The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs, arbitrary-precision
-/// integers, and sandbox results that no closed union over the typed scalars could describe.
+/// The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs and sandbox results that
+/// no type describes, so this file is deliberately not `--strict-types` clean. The arbitrary-precision
+/// integers it also carries would now fit the exact `int` type, but the AST and result fields would not.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JitMsg {
     JitReq(JitPid, Port, Vec<Val>, String, PayloadMap),
@@ -99,11 +100,13 @@ fn ast_bounded_p(form: Val, max_nodes: i64, max_depth: i64) -> bool {
 }
 
 /// Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
-/// so malformed requests are dropped before reaching the JIT sandbox.
+/// so malformed requests are dropped before reaching the JIT sandbox. Parameters stay gradual on purpose:
+/// a peer can put any value on the wire (field guards run at construction, not on receive), so an annotation
+/// here would trap where this returns nil. `fixnump` proves the 61-bit range before the `fx` port comparisons.
 // local
 fn valid_req_fields_p(reply_pid: Val, reply_port: Val, code: Val, fn_name: Val) -> bool {
     if al_truthy(&(pidp(reply_pid))) {
-        if numberp(reply_port) {
+        if al_truthy(&(fixnump(reply_port))) {
             if (reply_port >= 1024) {
                 if (reply_port <= 65535) {
                     if pairp(code) {
