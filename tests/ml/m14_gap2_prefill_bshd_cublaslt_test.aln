@@ -200,9 +200,41 @@
     (get-u32-le raw (fx* idx 4))
     (get-u16-le raw (fx* idx 2))))
 
-;; Element byte width for dtype string ("f32" -> 4, "bf16" -> 2).
+;; Element byte width for dtype string ("f32" -> 4, "bf16" / "f16" -> 2).
 (def- dt-eb ((dt str)) -> i64
   (if (equal dt "f32") 4 2))
+
+;; Numeric dtype code: 0 = f32, 1 = bf16, 2 = f16.
+(def- dt-kind ((dt str)) -> i64
+  (cond
+    ((equal dt "f32") 0)
+    ((equal dt "bf16") 1)
+    (t 2)))
+
+;; Element byte width for numeric dtype code (0 -> 4, 1/2 -> 2).
+(def- kind-eb ((kind i64)) -> i64
+  (if (fx= kind 0) 4 2))
+
+;; Encodes an f64 value into dst at element index idx for kind (0=f32, 1=bf16, 2=f16).
+(def- put-val! ((dst !u8-vec) (idx i64) (kind i64) (v f64)) -> !u8-vec
+  (cond
+    ((fx= kind 0) (put-u32-le! dst (fx* idx 4) (bc/f32-to-bits v)))
+    ((fx= kind 1) (put-u16-le! dst (fx* idx 2) (bc/bf16-to-bits v)))
+    (t (put-u16-le! dst (fx* idx 2) (bc/f16-to-bits v)))))
+
+;; Decodes element index idx from raw bytes for kind (0=f32, 1=bf16, 2=f16) into f64.
+(def- get-val-f64 ((raw str) (idx i64) (kind i64)) -> f64
+  (cond
+    ((fx= kind 0) (bc/bits-to-f32 (get-u32-le raw (fx* idx 4))))
+    ((fx= kind 1) (bc/bits-to-bf16 (get-u16-le raw (fx* idx 2))))
+    (t (bc/bits-to-f16 (get-u16-le raw (fx* idx 2))))))
+
+;; Rounds an exact f64 scalar to the representable precision of kind (0=f32, 1=bf16, 2=f16).
+(def- round-val-f64 ((v f64) (kind i64)) -> f64
+  (cond
+    ((fx= kind 0) (num/f32-round v))
+    ((fx= kind 1) (bc/bits-to-bf16 (bc/bf16-to-bits v)))
+    (t (bc/bits-to-f16 (bc/f16-to-bits v)))))
 
 ;; Copies n bytes from src[s-off..] into dst[d-off..] in place.
 (def- copy-bytes-loop ((src str) (s-off i64) (dst !u8-vec) (d-off i64) (k i64) (n i64)) -> !u8-vec
@@ -260,22 +292,23 @@
                   ""))
            (fx< bad 0))))
 
-;; Generates n deterministic pseudo-random finite f32/bf16 bytes in [-scale, scale].
-(def- gen-bytes-loop ((dst !u8-vec) (i i64) (n i64) (eb i64) (seed i64) (scale f64)) -> !u8-vec
+;; Generates n deterministic pseudo-random finite f32/bf16/f16 bytes in [-scale, scale].
+(def- gen-bytes-loop ((dst !u8-vec) (i i64) (n i64) (kind i64) (seed i64) (scale f64)) -> !u8-vec
   (if (fx>= i n)
     dst
     (let* ((s1 (fxmod (fx+ (fx* seed 1664525) 1013904223) 2147483647))
            (s2 (if (fx< s1 0) (fx- 0 s1) s1))
            (u (f64- (f64/ (f64 (fxmod s2 2001)) 1000.0) 1.0))
            (v (f64* u scale))
-           ((d1 !u8-vec) (put-elem! dst i eb v)))
-      (gen-bytes-loop d1 (fx+ i 1) n eb s2 scale))))
+           ((d1 !u8-vec) (put-val! dst i kind v)))
+      (gen-bytes-loop d1 (fx+ i 1) n kind s2 scale))))
 
 ;; Allocates a deterministic raw byte buffer of n elements in dtype dt.
 (def- gen-tensor-bytes ((n i64) (dt str) (seed i64) (scale f64)) -> str
-  (let* ((eb (dt-eb dt))
+  (let* ((kind (dt-kind dt))
+         (eb (kind-eb kind))
          ((dst !u8-vec) (u8-vec-make (fx* n eb) 0)))
-    (u8-vec->bytes (gen-bytes-loop dst 0 n eb seed scale))))
+    (u8-vec->bytes (gen-bytes-loop dst 0 n kind seed scale))))
 
 ;; Allocates a unique !u8-vec copy of raw bytes for in-place patching.
 (def- bytes->uniq-u8-vec ((raw str)) -> !u8-vec
@@ -406,33 +439,57 @@
        (check-sdpa-row! label o lse eb q-row lse-idx probs sum-p ref-lse v kv-base d j-end 0 tol)
        (check-sdpa-ref-loop! label q k v o lse eb b hq hkv sq sk d scale causal tol bi hi (fx+ si 1))))))
 
-;; Computes one element of op(A)[i, :] . op(B)[:, j] in f64 from raw packed bytes.
-(def- gemm-dot-loop ((a str) (b str) (eb i64) (m i64) (n i64) (k-len i64)
+;; Checks sampled (hi . si) rows (bi=0) of BHSD O and BHS LSE bytes against pure f64 GQA SDPA.
+(def- check-sdpa-sampled-rows! ((label str) (q str) (k str) (v str) (o str) (lse str) (eb i64)
+                                (hq i64) (hkv i64) (sq i64) (sk i64) (d i64)
+                                (scale f64) (causal bool) (tol f64) (rows (list (pair i64 i64)))) -> bool !io
+  (if (null rows)
+    t
+    (let* ((rc (car rows))
+           (hi (car rc))
+           (si (cdr rc))
+           (grp (fx/ hq hkv))
+           (kvh (fx/ hi grp))
+           (lse-idx (fx+ (fx* hi sq) si))
+           (q-row (fx* lse-idx d))
+           (kv-base (fx* (fx* kvh sk) d))
+           (j-end (if causal (if (fx< (fx+ si 1) sk) (fx+ si 1) sk) sk))
+           (scores (ref-scores-loop q k eb q-row kv-base d scale 0 j-end (f64-vec-zeros j-end)))
+           (m (f64-vec-max scores 1 j-end (at scores 0)))
+           (sm (ref-softmax-loop scores (f64-vec-zeros j-end) m 0 j-end 0.0))
+           (sum-p (car sm))
+           (probs (cdr sm))
+           (ref-lse (f64+ m (mp/log sum-p))))
+      (check-sdpa-row! label o lse eb q-row lse-idx probs sum-p ref-lse v kv-base d j-end 0 tol)
+      (check-sdpa-sampled-rows! label q k v o lse eb hq hkv sq sk d scale causal tol (cdr rows)))))
+
+;; Computes one element of op(A)[i, :] . op(B)[:, j] in f64 from raw packed bytes (kind: 0=f32, 1=bf16, 2=f16).
+(def- gemm-dot-loop ((a str) (b str) (kind i64) (m i64) (n i64) (k-len i64)
                      (ta bool) (tb bool) (i i64) (j i64) (kk i64) (acc f64)) -> f64
   (if (fx>= kk k-len)
     acc
     (let* ((ai (if ta (fx+ (fx* kk m) i) (fx+ (fx* i k-len) kk)))
            (bi (if tb (fx+ (fx* j k-len) kk) (fx+ (fx* kk n) j)))
-           (va (get-elem-f64 a ai eb))
-           (vb (get-elem-f64 b bi eb)))
-      (gemm-dot-loop a b eb m n k-len ta tb i j (fx+ kk 1) (f64+ acc (f64* va vb))))))
+           (va (get-val-f64 a ai kind))
+           (vb (get-val-f64 b bi kind)))
+      (gemm-dot-loop a b kind m n k-len ta tb i j (fx+ kk 1) (f64+ acc (f64* va vb))))))
 
 ;; Checks every output element of a small GEMM against the exact host f64 matrix product.
-(def- check-gemm-exact-loop! ((label str) (a str) (b str) (c str) (eb i64)
+(def- check-gemm-exact-loop! ((label str) (a str) (b str) (c str) (kind i64)
                               (m i64) (n i64) (k-len i64) (ta bool) (tb bool)
                               (atol f64) (rtol f64) (i i64) (j i64)) -> bool !io
   (cond
     ((fx>= i m) t)
-    ((fx>= j n) (check-gemm-exact-loop! label a b c eb m n k-len ta tb atol rtol (fx+ i 1) 0))
+    ((fx>= j n) (check-gemm-exact-loop! label a b c kind m n k-len ta tb atol rtol (fx+ i 1) 0))
     (t
-     (let* ((ref (gemm-dot-loop a b eb m n k-len ta tb i j 0 0.0))
-            (got (get-elem-f64 c (fx+ (fx* i n) j) eb))
+     (let* ((ref (gemm-dot-loop a b kind m n k-len ta tb i j 0 0.0))
+            (got (get-val-f64 c (fx+ (fx* i n) j) kind))
             (diff (num/f64-abs (f64- got ref)))
             (tol (f64+ atol (f64* rtol (num/f64-abs ref)))))
        (check (cat label " GEMM mismatch at (" (str i) "," (str j) "): ref=" (str ref)
                    " got=" (str got) " diff=" (str diff) " tol=" (str tol))
               (and (num/f64-finite-p diff) (num/f64-le diff tol)))
-       (check-gemm-exact-loop! label a b c eb m n k-len ta tb atol rtol i (fx+ j 1))))))
+       (check-gemm-exact-loop! label a b c kind m n k-len ta tb atol rtol i (fx+ j 1))))))
 
 ;; Exact dyadic row factor a_i in {-0.5, -0.25, 0.0, 0.25, 0.5} for analytical GEMMs.
 (def- ana-a ((i i64) (shift i64)) -> f64
@@ -447,36 +504,36 @@
   (f64* 0.125 (f64 (fx- (fxmod (fx+ k shift) 4) 1))))
 
 ;; Builds physical A bytes for op(A)[i, k] = ana-a(i, sa) + ana-u(k, su) with transpose flag ta.
-(def- build-ana-a-loop ((dst !u8-vec) (eb i64) (m i64) (k-len i64) (ta bool)
+(def- build-ana-a-loop ((dst !u8-vec) (kind i64) (m i64) (k-len i64) (ta bool)
                         (sa i64) (su i64) (i i64) (k i64)) -> !u8-vec
   (cond
     ((fx>= i m) dst)
-    ((fx>= k k-len) (build-ana-a-loop dst eb m k-len ta sa su (fx+ i 1) 0))
+    ((fx>= k k-len) (build-ana-a-loop dst kind m k-len ta sa su (fx+ i 1) 0))
     (t
      (let* ((idx (if ta (fx+ (fx* k m) i) (fx+ (fx* i k-len) k)))
-            ((d1 !u8-vec) (put-elem! dst idx eb (f64+ (ana-a i sa) (ana-u k su)))))
-       (build-ana-a-loop d1 eb m k-len ta sa su i (fx+ k 1))))))
+            ((d1 !u8-vec) (put-val! dst idx kind (f64+ (ana-a i sa) (ana-u k su)))))
+       (build-ana-a-loop d1 kind m k-len ta sa su i (fx+ k 1))))))
 
 ;; Builds physical B bytes for op(B)[k, j] = ana-b(j, sb) - ana-u(k, su) with transpose flag tb.
-(def- build-ana-b-loop ((dst !u8-vec) (eb i64) (k-len i64) (n i64) (tb bool)
+(def- build-ana-b-loop ((dst !u8-vec) (kind i64) (k-len i64) (n i64) (tb bool)
                         (sb i64) (su i64) (k i64) (j i64)) -> !u8-vec
   (cond
     ((fx>= k k-len) dst)
-    ((fx>= j n) (build-ana-b-loop dst eb k-len n tb sb su (fx+ k 1) 0))
+    ((fx>= j n) (build-ana-b-loop dst kind k-len n tb sb su (fx+ k 1) 0))
     (t
      (let* ((idx (if tb (fx+ (fx* j k-len) k) (fx+ (fx* k n) j)))
-            ((d1 !u8-vec) (put-elem! dst idx eb (f64- (ana-b j sb) (ana-u k su)))))
-       (build-ana-b-loop d1 eb k-len n tb sb su k (fx+ j 1))))))
+            ((d1 !u8-vec) (put-val! dst idx kind (f64- (ana-b j sb) (ana-u k su)))))
+       (build-ana-b-loop d1 kind k-len n tb sb su k (fx+ j 1))))))
 
 ;; Allocates physical A bytes for op(A)[i, k] = ana-a(i, sa) + ana-u(k, su).
-(def- build-ana-a ((eb i64) (m i64) (k-len i64) (ta bool) (sa i64) (su i64)) -> str
-  (let (((dst !u8-vec) (u8-vec-make (fx* (fx* m k-len) eb) 0)))
-    (u8-vec->bytes (build-ana-a-loop dst eb m k-len ta sa su 0 0))))
+(def- build-ana-a ((kind i64) (m i64) (k-len i64) (ta bool) (sa i64) (su i64)) -> str
+  (let (((dst !u8-vec) (u8-vec-make (fx* (fx* m k-len) (kind-eb kind)) 0)))
+    (u8-vec->bytes (build-ana-a-loop dst kind m k-len ta sa su 0 0))))
 
 ;; Allocates physical B bytes for op(B)[k, j] = ana-b(j, sb) - ana-u(k, su).
-(def- build-ana-b ((eb i64) (k-len i64) (n i64) (tb bool) (sb i64) (su i64)) -> str
-  (let (((dst !u8-vec) (u8-vec-make (fx* (fx* k-len n) eb) 0)))
-    (u8-vec->bytes (build-ana-b-loop dst eb k-len n tb sb su 0 0))))
+(def- build-ana-b ((kind i64) (k-len i64) (n i64) (tb bool) (sb i64) (su i64)) -> str
+  (let (((dst !u8-vec) (u8-vec-make (fx* (fx* k-len n) (kind-eb kind)) 0)))
+    (u8-vec->bytes (build-ana-b-loop dst kind k-len n tb sb su 0 0))))
 
 ;; Accumulates (sum u_k . sum u_k^2) for k in 0..k-len-1 for O(1) analytical GEMM reference.
 (def- ana-u-sums ((k i64) (k-len i64) (su i64) (s1 f64) (s2 f64)) -> (pair f64 f64)
@@ -486,65 +543,65 @@
       (ana-u-sums (fx+ k 1) k-len su (f64+ s1 u) (f64+ s2 (f64* u u))))))
 
 ;; Checks large analytical GEMM output C[M, N] in O(M*N) time against exact dyadic closed form.
-(def- check-ana-c-loop! ((label str) (c str) (eb i64) (m i64) (n i64) (k-len i64)
+(def- check-ana-c-loop! ((label str) (c str) (kind i64) (m i64) (n i64) (k-len i64)
                          (sa i64) (sb i64) (su1 f64) (su2 f64) (i i64) (j i64)) -> bool !io
   (cond
     ((fx>= i m) t)
-    ((fx>= j n) (check-ana-c-loop! label c eb m n k-len sa sb su1 su2 (fx+ i 1) 0))
+    ((fx>= j n) (check-ana-c-loop! label c kind m n k-len sa sb su1 su2 (fx+ i 1) 0))
     (t
      (let* ((ai (ana-a i sa))
             (bj (ana-b j sb))
             (exact (f64- (f64+ (f64* (f64 k-len) (f64* ai bj)) (f64* (f64- bj ai) su1)) su2))
-            (ref (if (fx= eb 4) (num/f32-round exact) (bc/bits-to-bf16 (bc/bf16-to-bits exact))))
-            (got (get-elem-f64 c (fx+ (fx* i n) j) eb))
+            (ref (round-val-f64 exact kind))
+            (got (get-val-f64 c (fx+ (fx* i n) j) kind))
             (diff (num/f64-abs (f64- got ref)))
-            (tol (if (fx= eb 4) 1.0e-3 (f64+ 1.0e-2 (f64* 2.0e-2 (num/f64-abs ref))))))
+            (tol (if (fx= kind 0) 1.0e-3 (f64+ 1.0e-2 (f64* 2.0e-2 (num/f64-abs ref))))))
        (check (cat label " analytical C mismatch at (" (str i) "," (str j) "): ref=" (str ref)
                    " got=" (str got) " diff=" (str diff))
               (and (num/f64-finite-p diff) (num/f64-le diff tol)))
-       (check-ana-c-loop! label c eb m n k-len sa sb su1 su2 i (fx+ j 1))))))
+       (check-ana-c-loop! label c kind m n k-len sa sb su1 su2 i (fx+ j 1))))))
 
 ;; Checks bgradb dbias[j] = sum_k op(B)[k, j] = K * b_j - sum_k u_k against exact closed form.
-(def- check-ana-dbias-loop! ((label str) (db str) (eb i64) (n i64) (k-len i64)
+(def- check-ana-dbias-loop! ((label str) (db str) (kind i64) (n i64) (k-len i64)
                              (sb i64) (su1 f64) (j i64)) -> bool !io
   (if (fx>= j n)
     t
     (let* ((exact (f64- (f64* (f64 k-len) (ana-b j sb)) su1))
-           (ref (if (fx= eb 4) (num/f32-round exact) (bc/bits-to-bf16 (bc/bf16-to-bits exact))))
-           (got (get-elem-f64 db j eb))
+           (ref (round-val-f64 exact kind))
+           (got (get-val-f64 db j kind))
            (diff (num/f64-abs (f64- got ref)))
-           (tol (if (fx= eb 4) 1.0e-3 (f64+ 1.0e-2 (f64* 2.0e-2 (num/f64-abs ref))))))
+           (tol (if (fx= kind 0) 1.0e-3 (f64+ 1.0e-2 (f64* 2.0e-2 (num/f64-abs ref))))))
       (check (cat label " dbias mismatch at j=" (str j) ": ref=" (str ref) " got=" (str got))
              (and (num/f64-finite-p diff) (num/f64-le diff tol)))
-      (check-ana-dbias-loop! label db eb n k-len sb su1 (fx+ j 1)))))
+      (check-ana-dbias-loop! label db kind n k-len sb su1 (fx+ j 1)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: Pure reorder round-trip & CPU daemon wire-protocol parser gate
 ;; ---------------------------------------------------------------------------
 
 ;; Builds exact O bytes from gemm-dot-loop for verifying analytical GEMM formulas on CPU.
-(def- ref-gemm-bytes-loop ((a str) (b str) (dst !u8-vec) (eb i64) (m i64) (n i64) (k-len i64)
+(def- ref-gemm-bytes-loop ((a str) (b str) (dst !u8-vec) (kind i64) (m i64) (n i64) (k-len i64)
                            (ta bool) (tb bool) (i i64) (j i64)) -> !u8-vec
   (cond
     ((fx>= i m) dst)
-    ((fx>= j n) (ref-gemm-bytes-loop a b dst eb m n k-len ta tb (fx+ i 1) 0))
+    ((fx>= j n) (ref-gemm-bytes-loop a b dst kind m n k-len ta tb (fx+ i 1) 0))
     (t
-     (let* ((v (gemm-dot-loop a b eb m n k-len ta tb i j 0 0.0))
-            ((d1 !u8-vec) (put-elem! dst (fx+ (fx* i n) j) eb v)))
-       (ref-gemm-bytes-loop a b d1 eb m n k-len ta tb i (fx+ j 1))))))
+     (let* ((v (gemm-dot-loop a b kind m n k-len ta tb i j 0 0.0))
+            ((d1 !u8-vec) (put-val! dst (fx+ (fx* i n) j) kind v)))
+       (ref-gemm-bytes-loop a b d1 kind m n k-len ta tb i (fx+ j 1))))))
 
 ;; Verifies analytical GEMM and dbias formulas match direct host O(M*N*K) sums across all 4 (ta, tb).
-(def- check-pure-ana-one! ((eb i64) (ta bool) (tb bool) (shift i64)) -> bool !io
+(def- check-pure-ana-one! ((kind i64) (ta bool) (tb bool) (shift i64)) -> bool !io
   (let* ((m 5) (n 7) (k-len 9)
          (sa shift) (sb (fx+ shift 1)) (su (fx+ shift 2))
-         (a (build-ana-a eb m k-len ta sa su))
-         (b (build-ana-b eb k-len n tb sb su))
+         (a (build-ana-a kind m k-len ta sa su))
+         (b (build-ana-b kind k-len n tb sb su))
          (sums (ana-u-sums 0 k-len su 0.0 0.0))
-         ((c0 !u8-vec) (u8-vec-make (fx* (fx* m n) eb) 0))
-         (c (u8-vec->bytes (ref-gemm-bytes-loop a b c0 eb m n k-len ta tb 0 0)))
-         (lbl (cat "pure-ana eb=" (str eb) " ta=" (str ta) " tb=" (str tb))))
-    (check-ana-c-loop! lbl c eb m n k-len sa sb (car sums) (cdr sums) 0 0)
-    (check-gemm-exact-loop! lbl a b c eb m n k-len ta tb 1.0e-2 2.0e-2 0 0)
+         ((c0 !u8-vec) (u8-vec-make (fx* (fx* m n) (kind-eb kind)) 0))
+         (c (u8-vec->bytes (ref-gemm-bytes-loop a b c0 kind m n k-len ta tb 0 0)))
+         (lbl (cat "pure-ana kind=" (str kind) " ta=" (str ta) " tb=" (str tb))))
+    (check-ana-c-loop! lbl c kind m n k-len sa sb (car sums) (cdr sums) 0 0)
+    (check-gemm-exact-loop! lbl a b c kind m n k-len ta tb 1.0e-2 2.0e-2 0 0)
     t))
 
 ;; Self-checks pure reorder and analytical GEMM references before touching any daemon.
@@ -567,15 +624,19 @@
     (let* ((sq1 (gen-tensor-bytes (fx* 2 (fx* 4 8)) "f32" 41 1.0))
            (sq1-bshd (bhsd->bshd-bytes sq1 2 4 1 8 4)))
       (assert-bytes-exact! "pure Sq=1 BHSD == BSHD" sq1 sq1-bshd 4 nil))
-    (check-pure-ana-one! 4 nil nil 1)
-    (check-pure-ana-one! 4 nil t 2)
-    (check-pure-ana-one! 4 t nil 3)
-    (check-pure-ana-one! 4 t t 4)
-    (check-pure-ana-one! 2 nil nil 5)
-    (check-pure-ana-one! 2 nil t 6)
-    (check-pure-ana-one! 2 t nil 7)
-    (check-pure-ana-one! 2 t t 8)
-    (print "[PASS] Gate 1a: pure BHSD <-> BSHD bit-exact reorder & analytical GEMM reference checks")
+    (check-pure-ana-one! 0 nil nil 1)
+    (check-pure-ana-one! 0 nil t 2)
+    (check-pure-ana-one! 0 t nil 3)
+    (check-pure-ana-one! 0 t t 4)
+    (check-pure-ana-one! 1 nil nil 5)
+    (check-pure-ana-one! 1 nil t 6)
+    (check-pure-ana-one! 1 t nil 7)
+    (check-pure-ana-one! 1 t t 8)
+    (check-pure-ana-one! 2 nil nil 9)
+    (check-pure-ana-one! 2 nil t 10)
+    (check-pure-ana-one! 2 t nil 11)
+    (check-pure-ana-one! 2 t t 12)
+    (print "[PASS] Gate 1a: pure BHSD <-> BSHD bit-exact reorder & F32/BF16/F16 analytical GEMM checks")
     t))
 
 ;; Checks FLASH_ATTN_FWD/BWD layout token parsing and LT_GEMM rejection on a CPU daemon.
@@ -744,6 +805,33 @@
   (print "[PASS] Gate 3b: exact F32/BF16 BHSD vs BSHD matrix (SDPA ref, MHA/GQA, causal/noncausal, non-tile, D=32/64/128, decode)")
   t)
 
+;; Runs one BF16 S=2048 multi-tile GQA case, checking full BHSD==BSHD bit parity and sampled f64 SDPA accuracy.
+(def- flash-multitile-2048-one! ((sess rt/RtSession) (d i64) (causal bool) (with-norm bool)
+                                 (layout-tok str) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((b 1) (hq 4) (hkv 2) (sq 2048) (sk 2048)
+         (scale (mp/rsqrt (f64 d)))
+         (nq (fx* (fx* (fx* b hq) sq) d))
+         (nkv (fx* (fx* (fx* b hkv) sk) d))
+         (q (gen-tensor-bytes nq "bf16" seed 0.25))
+         (k (gen-tensor-bytes nkv "bf16" (fx+ seed 17) 0.25))
+         (v (gen-tensor-bytes nkv "bf16" (fx+ seed 31) 0.25))
+         (lbl (cat "BF16-S2048-D" (str d) "-causal=" (str causal) "-" layout-tok))
+         (res (check-flash-pair! sess lbl "bf16" q k v b hq hkv sq sk d scale causal with-norm layout-tok nil))
+         (sample-rows (list (cons 0 0) (cons 1 31) (cons 2 63) (cons 3 64)
+                            (cons 0 512) (cons 1 1024) (cons 2 1983) (cons 3 2047))))
+    (check-sdpa-sampled-rows! lbl q k v (nth 0 res) (nth 1 res) 2 hq hkv sq sk d scale causal 4.0e-2 sample-rows)
+    t))
+
+;; Verifies BF16 D=32 and D=128 at S=2048 (32 Q tiles x 64 K/V tiles) against sampled host f64 SDPA.
+(def- flash-multitile-2048-gate! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (flash-multitile-2048-one! sess 32 t t "bshd" 911)
+  (flash-multitile-2048-one! sess 32 nil nil "layout=bshd" 919)
+  (flash-multitile-2048-one! sess 128 t t "layout=bshd" 929)
+  (flash-multitile-2048-one! sess 128 nil nil "bshd" 937)
+  (check-clean-session! sess "flash multitile 2048")
+  (print "[PASS] Gate 3b2: BF16 D=32 & D=128 S=2048 multi-tile BHSD==BSHD & sampled host f64 SDPA accuracy")
+  t)
+
 ;; Verifies BSHD forward O (reordered to BHSD) + BHS norm feeds BHSD FLASH_ATTN_BWD bit-identically.
 (def- flash-bwd-interop-one! ((sess rt/RtSession) (dt str) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((b 2) (hq 4) (hkv 2) (sq 37) (sk 53) (d 64) (eb (dt-eb dt))
@@ -809,8 +897,8 @@
        (poison-v-tail-loop v1 eb b hkv sk d s0 bi hi (fx+ si 1))))))
 
 ;; Verifies finite query rows stay finite when causal mask excludes NaN/Inf in V (interior & tail tiles).
-(def- flash-masked-nan-inf! ((sess rt/RtSession) (dt str)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((b 2) (hq 4) (hkv 2) (sq 70) (sk 70) (d 64) (eb (dt-eb dt))
+(def- flash-masked-nan-inf! ((sess rt/RtSession) (dt str) (d i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((b 2) (hq 4) (hkv 2) (sq 70) (sk 70) (eb (dt-eb dt))
          (scale (mp/rsqrt (f64 d)))
          (nq (fx* (fx* (fx* b hq) sq) d))
          (nkv (fx* (fx* (fx* b hkv) sk) d))
@@ -819,15 +907,16 @@
          (v0 (gen-tensor-bytes nkv dt 1109 0.5))
          ((vv !u8-vec) (bytes->uniq-u8-vec v0))
          (v (u8-vec->bytes (poison-v-tail-loop vv eb b hkv sk d 40 0 0 40)))
-         (res (check-flash-pair! sess (cat "masked-V-NaN-Inf " dt) dt q k v b hq hkv sq sk d scale t t "bshd" t))
+         (lbl (cat "masked-V-NaN-Inf " dt " D=" (str d)))
+         (res (check-flash-pair! sess lbl dt q k v b hq hkv sq sk d scale t t "bshd" t))
          (o-raw (nth 0 res))
          (lse-raw (nth 1 res)))
     ;; Rows 0..39 in every (b, h) mask out keys >= 40 and must stay 100% finite.
-    (check (cat "masked-V-NaN-Inf " dt " b=0 h=0 rows 0..39 O finite")
+    (check (cat lbl " b=0 h=0 rows 0..39 O finite")
            (all-finite-loop o-raw eb 0 (fx* 40 d)))
-    (check (cat "masked-V-NaN-Inf " dt " b=0 h=0 rows 0..39 LSE finite")
+    (check (cat lbl " b=0 h=0 rows 0..39 LSE finite")
            (all-finite-loop lse-raw 4 0 40))
-    (check (cat "masked-V-NaN-Inf " dt " b=1 h=3 rows 0..39 O finite")
+    (check (cat lbl " b=1 h=3 rows 0..39 O finite")
            (let ((row0 (fx* (fx* 7 sq) d)))
              (all-finite-loop o-raw eb row0 (fx+ row0 (fx* 40 d)))))
     t))
@@ -847,11 +936,11 @@
       (fill-kv-head-loop v1 eb kvh sk d (fx+ si 1) val))))
 
 ;; Verifies finite overflow-to--Inf scores (leading -Inf + all--Inf row) match BHSD vs BSHD.
-(def- flash-overflow-ninf! ((sess rt/RtSession) (dt str)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((b 2) (hq 4) (hkv 2) (sq 19) (sk 35) (d 32) (eb (dt-eb dt))
+(def- flash-overflow-ninf! ((sess rt/RtSession) (dt str) (d i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((b 2) (hq 4) (hkv 2) (sq 19) (sk 35) (eb (dt-eb dt))
          (nq (fx* (fx* (fx* b hq) sq) d))
          (nkv (fx* (fx* (fx* b hkv) sk) d))
-         (huge (if (equal dt "f32") -3.0e38 -3.0e38))
+         (huge -3.0e38)
          ((qv !u8-vec) (bytes->uniq-u8-vec (gen-tensor-bytes nq dt 1201 0.0)))
          (q (u8-vec->bytes (fill-kv-head-loop (fill-kv-head-loop qv eb 0 sq d 0 1.0) eb 4 sq d 0 1.0)))
          ((kv0 !u8-vec) (bytes->uniq-u8-vec (gen-tensor-bytes nkv dt 1207 0.25)))
@@ -860,20 +949,21 @@
          ;; kvh=2 (b=1, hkv=0): every key overflows to -Inf -> O=0, LSE=-Inf for b=1, hq in {0,1}.
          (k (u8-vec->bytes (fill-kv-head-loop kv1 eb 2 sk d 0 huge)))
          (v (gen-tensor-bytes nkv dt 1213 0.5))
-         (res (check-flash-pair! sess (cat "overflow-ninf " dt) dt q k v b hq hkv sq sk d 2.0 nil t "layout=bshd" nil))
+         (lbl (cat "overflow-ninf " dt " D=" (str d)))
+         (res (check-flash-pair! sess lbl dt q k v b hq hkv sq sk d 2.0 nil t "layout=bshd" nil))
          (o-raw (nth 0 res))
          (lse-raw (nth 1 res))
          (b1-h0-lse (fx* 4 sq))
          (b1-h0-o (fx* b1-h0-lse d)))
-    (check (cat "overflow-ninf " dt " b=0 h=0 finite") (all-finite-loop o-raw eb 0 (fx* sq d)))
-    (check (cat "overflow-ninf " dt " all--Inf row yields zero O") (all-zero-loop o-raw eb b1-h0-o (fx+ b1-h0-o d)))
-    (check (cat "overflow-ninf " dt " all--Inf row yields -Inf LSE")
+    (check (cat lbl " b=0 h=0 finite") (all-finite-loop o-raw eb 0 (fx* sq d)))
+    (check (cat lbl " all--Inf row yields zero O") (all-zero-loop o-raw eb b1-h0-o (fx+ b1-h0-o d)))
+    (check (cat lbl " all--Inf row yields -Inf LSE")
            (fx= (get-u32-le lse-raw (fx* b1-h0-lse 4)) 4286578688))
     t))
 
 ;; Verifies active NaN / +Inf / -Inf in Q/K/V and decode Sq=1 match BHSD vs BSHD and isolate clean heads.
-(def- flash-active-nan-inf! ((sess rt/RtSession) (dt str)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((b 2) (hq 4) (hkv 2) (sq 37) (sk 41) (d 64) (eb (dt-eb dt))
+(def- flash-active-nan-inf! ((sess rt/RtSession) (dt str) (d i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((b 2) (hq 4) (hkv 2) (sq 37) (sk 41) (eb (dt-eb dt))
          (scale (mp/rsqrt (f64 d)))
          (nq (fx* (fx* (fx* b hq) sq) d))
          (nkv (fx* (fx* (fx* b hkv) sk) d))
@@ -887,18 +977,19 @@
          (v0 (gen-tensor-bytes nkv dt 1319 0.5))
          ;; Inject NaN in V at (b=1, hkv=0, s=7, d=9); leave (b=1, hkv=1) completely finite.
          (v (patch-elem-bytes v0 eb (fx+ (fx* (fx+ (fx* 2 sk) 7) d) 9) (num/f64-nan)))
-         (r-nc (check-flash-pair! sess (cat "active-NaN-Inf-nc " dt) dt q k v b hq hkv sq sk d scale nil t "bshd" t))
-         (_r-c (check-flash-pair! sess (cat "active-NaN-Inf-c " dt) dt q k v b hq hkv sq sk d scale t t "layout=bshd" t))
+         (lbl (cat "active-NaN-Inf " dt " D=" (str d)))
+         (r-nc (check-flash-pair! sess (cat lbl " nc") dt q k v b hq hkv sq sk d scale nil t "bshd" t))
+         (_r-c (check-flash-pair! sess (cat lbl " c") dt q k v b hq hkv sq sk d scale t t "layout=bshd" t))
          (o-nc (nth 0 r-nc))
          (lse-nc (nth 1 r-nc))
          (clean-row0 (fx* (fx* 6 sq) d))
          (bad-row (fx* (fx+ (fx* 1 sq) 3) d)))
     ;; (b=1, hq=2 -> bh=6) maps to clean (b=1, hkv=1) and must stay 100% finite.
-    (check (cat "active-NaN-Inf " dt " clean slice (b=1, h=2) O finite")
+    (check (cat lbl " clean slice (b=1, h=2) O finite")
            (all-finite-loop o-nc eb clean-row0 (fx+ clean-row0 (fx* sq d))))
-    (check (cat "active-NaN-Inf " dt " clean slice (b=1, h=2) LSE finite")
+    (check (cat lbl " clean slice (b=1, h=2) LSE finite")
            (all-finite-loop lse-nc 4 (fx* 6 sq) (fx* 7 sq)))
-    (check (cat "active-NaN-Inf " dt " NaN Q row propagates NaN")
+    (check (cat lbl " NaN Q row propagates NaN")
            (any-nan-loop o-nc eb bad-row (fx+ bad-row d)))
     ;; Decode path (Sq=1, norm=0) with masked and active NaN/Inf.
     (let* ((qd (gen-tensor-bytes (fx* (fx* b hq) d) dt 1401 0.5))
@@ -907,24 +998,30 @@
            (vd0 (gen-tensor-bytes (fx* (fx* (fx* b hkv) 37) d) dt 1423 0.5))
            (vd1 (patch-elem-bytes vd0 eb (fx+ (fx* 1 d) 4) (num/f64-nan)))
            (vd (patch-elem-bytes vd1 eb (fx+ (fx* (fx+ (fx* 3 37) 5) d) 1) (num/f64-inf)))
-           (rd-c (check-flash-pair! sess (cat "decode-NaN-Inf-c " dt) dt qd kd0 vd b hq hkv 1 37 d scale t nil "bshd" t))
-           (_rd-nc (check-flash-pair! sess (cat "decode-NaN-Inf-nc " dt) dt qd kd vd b hq hkv 1 37 d scale nil nil "layout=bshd" t)))
-      (check (cat "decode-NaN-Inf-c " dt " causal masks kj>=1 so all finite")
+           (rd-c (check-flash-pair! sess (cat "decode-NaN-Inf-c " dt " D=" (str d)) dt qd kd0 vd b hq hkv 1 37 d scale t nil "bshd" t))
+           (_rd-nc (check-flash-pair! sess (cat "decode-NaN-Inf-nc " dt " D=" (str d)) dt qd kd vd b hq hkv 1 37 d scale nil nil "layout=bshd" t)))
+      (check (cat "decode-NaN-Inf-c " dt " D=" (str d) " causal masks kj>=1 so all finite")
              (all-finite-loop (nth 0 rd-c) eb 0 (fx* (fx* b hq) d))))
     t))
 
-;; Runs all NaN/Inf FlashAttention regressions and backward BHSD interop checks.
+;; Runs all NaN/Inf FlashAttention regressions (including D=128) and backward BHSD interop checks.
 (def- flash-nan-inf-and-bwd! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (flash-bwd-interop-one! sess "f32" 951)
   (flash-bwd-interop-one! sess "bf16" 971)
-  (flash-masked-nan-inf! sess "f32")
-  (flash-masked-nan-inf! sess "bf16")
-  (flash-overflow-ninf! sess "f32")
-  (flash-overflow-ninf! sess "bf16")
-  (flash-active-nan-inf! sess "f32")
-  (flash-active-nan-inf! sess "bf16")
+  (flash-masked-nan-inf! sess "f32" 64)
+  (flash-masked-nan-inf! sess "bf16" 64)
+  (flash-masked-nan-inf! sess "f32" 128)
+  (flash-masked-nan-inf! sess "bf16" 128)
+  (flash-overflow-ninf! sess "f32" 32)
+  (flash-overflow-ninf! sess "bf16" 32)
+  (flash-overflow-ninf! sess "f32" 128)
+  (flash-overflow-ninf! sess "bf16" 128)
+  (flash-active-nan-inf! sess "f32" 64)
+  (flash-active-nan-inf! sess "bf16" 64)
+  (flash-active-nan-inf! sess "f32" 128)
+  (flash-active-nan-inf! sess "bf16" 128)
   (check-clean-session! sess "flash NaN/Inf and bwd")
-  (print "[PASS] Gate 3c: F32/BF16 NaN/Inf (masked V, overflow -Inf, active NaN/Inf, decode) & BSHD->BHSD backward interop")
+  (print "[PASS] Gate 3c: F32/BF16 NaN/Inf (D=32/64/128: masked V, overflow -Inf, active NaN/Inf, decode) & BSHD->BHSD backward interop")
   t)
 
 ;; Captures BSHD FLASH_ATTN_FWD in a CUDA Graph, replays, mutates inputs via COPY_INTO, and replays again.
@@ -995,25 +1092,25 @@
 ;; Checks one (ta, tb) transpose combination on GEMM_INTO, GEMM, and optionally LT_GEMM against host f64.
 (def- gemm-small-one! ((sess rt/RtSession) (dt str) (m i64) (n i64) (k-len i64)
                        (ta bool) (tb bool) (check-lt bool) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((eb (dt-eb dt))
+  (let* ((kind (dt-kind dt))
          (a-raw (gen-tensor-bytes (fx* m k-len) dt seed 0.5))
          (b-raw (gen-tensor-bytes (fx* k-len n) dt (fx+ seed 19) 0.5))
          (ha (ok! "up gemm a" (rt/rt-upload-bytes sess dt (fx* m k-len) a-raw)))
          (hb (ok! "up gemm b" (rt/rt-upload-bytes sess dt (fx* k-len n) b-raw)))
          (hc (ok! "alloc gemm c" (cg/cg-alloc! sess dt (fx* m n))))
-         (atol (if (equal dt "f32") 1.0e-4 1.5e-2))
-         (rtol (if (equal dt "f32") 1.0e-4 2.0e-2))
+         (atol (cond ((fx= kind 0) 1.0e-4) ((fx= kind 1) 1.5e-2) (t 5.0e-3)))
+         (rtol (cond ((fx= kind 0) 1.0e-4) ((fx= kind 1) 2.0e-2) (t 5.0e-3)))
          (lbl (cat dt " " (str m) "x" (str n) "x" (str k-len) " ta=" (str ta) " tb=" (str tb))))
     (ok! (cat "GEMM_INTO " lbl) (cg/cg-gemm-into! sess ha hb hc m n k-len ta tb))
     (ok! "sync gemm_into" (rt/rt-sync sess))
     (check-gemm-exact-loop! (cat "GEMM_INTO " lbl) a-raw b-raw
                             (ok! "dl gemm_into c" (rt/rt-download-bytes sess hc))
-                            eb m n k-len ta tb atol rtol 0 0)
+                            kind m n k-len ta tb atol rtol 0 0)
     (let ((hg (ok! (cat "GEMM " lbl) (rt/rt-gemm sess ha hb m n k-len ta tb))))
       (ok! "sync gemm" (rt/rt-sync sess))
       (check-gemm-exact-loop! (cat "GEMM " lbl) a-raw b-raw
                               (ok! "dl gemm c" (rt/rt-download-bytes sess hg))
-                              eb m n k-len ta tb atol rtol 0 0)
+                              kind m n k-len ta tb atol rtol 0 0)
       (ok! "free gemm out" (rt/rt-free sess hg)))
     (if check-lt
       (progn
@@ -1021,7 +1118,7 @@
         (ok! "sync lt_gemm" (rt/rt-sync sess))
         (check-gemm-exact-loop! (cat "LT_GEMM " lbl) a-raw b-raw
                                 (ok! "dl lt_gemm c" (rt/rt-download-bytes sess hc))
-                                eb m n k-len ta tb atol rtol 0 0))
+                                kind m n k-len ta tb atol rtol 0 0))
       t)
     (free-all! sess (list ha hb hc))
     t))
@@ -1029,21 +1126,21 @@
 ;; Checks one large analytical GEMM across all 4 (ta, tb) transpose combos on GEMM_INTO (exercises split-K ws).
 (def- gemm-large-trans! ((sess rt/RtSession) (dt str) (ta bool) (tb bool) (shift i64))
   -> bool (!io !fs !fs-ro !net !try)
-  (let* ((m 64) (n 96) (k-len 1024) (eb (dt-eb dt))
+  (let* ((m 64) (n 96) (k-len 1024) (kind (dt-kind dt))
          (sa shift) (sb (fx+ shift 1)) (su (fx+ shift 2))
-         (a-raw (build-ana-a eb m k-len ta sa su))
-         (b-raw (build-ana-b eb k-len n tb sb su))
+         (a-raw (build-ana-a kind m k-len ta sa su))
+         (b-raw (build-ana-b kind k-len n tb sb su))
          (sums (ana-u-sums 0 k-len su 0.0 0.0))
          (ha (ok! "up large a" (rt/rt-upload-bytes sess dt (fx* m k-len) a-raw)))
          (hb (ok! "up large b" (rt/rt-upload-bytes sess dt (fx* k-len n) b-raw)))
          (hc (ok! "alloc large c" (cg/cg-alloc! sess dt (fx* m n))))
          (hzero (ok! "zero large c" (rt/rt-fill sess dt (fx* m n) 0.0)))
          (lbl (cat "large-GEMM_INTO " dt " ta=" (str ta) " tb=" (str tb))))
-    ;; Eager run warms cuBLASLt cache and spare_graph_ws.
+    ;; Eager run warms cuBLASLt cache and graph reserves.
     (ok! (cat "eager " lbl) (cg/cg-gemm-into! sess ha hb hc m n k-len ta tb))
     (ok! "sync eager large" (rt/rt-sync sess))
     (check-ana-c-loop! (cat "eager " lbl) (ok! "dl eager large" (rt/rt-download-bytes sess hc))
-                       eb m n k-len sa sb (car sums) (cdr sums) 0 0)
+                       kind m n k-len sa sb (car sums) (cdr sums) 0 0)
     ;; Captured run leases graph_ws and replays from cleared output.
     (ok! "begin large cg" (cg/cg-begin! sess))
     (ok! (cat "captured " lbl) (cg/cg-gemm-into! sess ha hb hc m n k-len ta tb))
@@ -1051,7 +1148,7 @@
       (ok! "clear large c" (cg/cg-copy-into! sess hzero hc))
       (ok! "run large cg" (cg/cg-run! sess gid t 2))
       (check-ana-c-loop! (cat "captured " lbl) (ok! "dl cg large" (rt/rt-download-bytes sess hc))
-                         eb m n k-len sa sb (car sums) (cdr sums) 0 0)
+                         kind m n k-len sa sb (car sums) (cdr sums) 0 0)
       (ok! "free large cg" (cg/cg-free! sess gid)))
     (free-all! sess (list ha hb hc hzero))
     t))
@@ -1086,9 +1183,9 @@
   (gemm-large-trans! sess "bf16" t nil 7)
   (gemm-large-trans! sess "bf16" t t 8)
   ;; LT_GEMM bgradb with tb=1 (exercises cublasLtMatrixTransform transpose scratch).
-  (let* ((m 64) (n 96) (k-len 128) (eb 2)
-         (a-raw (build-ana-a eb m k-len nil 2 3))
-         (b-raw (build-ana-b eb k-len n t 4 3))
+  (let* ((m 64) (n 96) (k-len 128) (kind 1)
+         (a-raw (build-ana-a kind m k-len nil 2 3))
+         (b-raw (build-ana-b kind k-len n t 4 3))
          (sums (ana-u-sums 0 k-len 3 0.0 0.0))
          (ha (ok! "up bgradb a" (rt/rt-upload-bytes sess "bf16" (fx* m k-len) a-raw)))
          (hb (ok! "up bgradb b" (rt/rt-upload-bytes sess "bf16" (fx* k-len n) b-raw)))
@@ -1097,12 +1194,68 @@
     (ok! "LT_GEMM bgradb tb=1" (lt/lt-gemm-bgradb! sess ha hb hd m n k-len nil t hdb))
     (ok! "sync bgradb" (rt/rt-sync sess))
     (check-ana-c-loop! "LT bgradb tb=1 D" (ok! "dl bgradb d" (rt/rt-download-bytes sess hd))
-                       eb m n k-len 2 4 (car sums) (cdr sums) 0 0)
+                       kind m n k-len 2 4 (car sums) (cdr sums) 0 0)
     (check-ana-dbias-loop! "LT bgradb tb=1 dbias" (ok! "dl bgradb db" (rt/rt-download-bytes sess hdb))
-                           eb n k-len 4 (car sums) 0)
+                           kind n k-len 4 (car sums) 0)
     (free-all! sess (list ha hb hd hdb)))
   (check-clean-session! sess "GEMM transpose gate")
   (print "[PASS] Gate 4a: GEMM transpose matrix (all 4 ta/tb, F32/BF16, GEMM_INTO/GEMM/LT_GEMM, split-K, bgradb tb=1)")
+  t)
+
+;; Exercises F16 cuBLASLt across all 4 transpose combos, split-K capture, LT_GEMM_PREPARE, and bgradb tb=1.
+(def- gemm-f16-lt-gate! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (gemm-small-one! sess "f16" 17 23 19 nil nil nil 2301)
+  (gemm-small-one! sess "f16" 17 23 19 nil t nil 2303)
+  (gemm-small-one! sess "f16" 17 23 19 t nil nil 2305)
+  (gemm-small-one! sess "f16" 17 23 19 t t nil 2307)
+  (gemm-small-one! sess "f16" 32 48 64 nil nil t 2311)
+  (gemm-small-one! sess "f16" 32 48 64 nil t t 2313)
+  (gemm-small-one! sess "f16" 32 48 64 t nil t 2315)
+  (gemm-small-one! sess "f16" 32 48 64 t t t 2317)
+  (gemm-large-trans! sess "f16" nil nil 9)
+  (gemm-large-trans! sess "f16" nil t 10)
+  (gemm-large-trans! sess "f16" t nil 11)
+  (gemm-large-trans! sess "f16" t t 12)
+  ;; F16 LT_GEMM_PREPARE + captured LT_GEMM none + captured bgradb tb=1.
+  (let* ((m 64) (n 96) (k-len 128) (kind 2)
+         (a-raw (build-ana-a kind m k-len nil 3 1))
+         (b-raw (build-ana-b kind k-len n t 5 1))
+         (sums (ana-u-sums 0 k-len 1 0.0 0.0))
+         (ha (ok! "f16 lt a" (rt/rt-upload-bytes sess "f16" (fx* m k-len) a-raw)))
+         (hb (ok! "f16 lt b" (rt/rt-upload-bytes sess "f16" (fx* k-len n) b-raw)))
+         (hd (ok! "f16 lt d" (cg/cg-alloc! sess "f16" (fx* m n))))
+         (hdb (ok! "f16 lt dbias" (cg/cg-alloc! sess "f16" n)))
+         (hz (ok! "f16 lt zd" (rt/rt-fill sess "f16" (fx* m n) 0.0)))
+         (hzb (ok! "f16 lt zdb" (rt/rt-fill sess "f16" n 0.0))))
+    (ok! "f16 prepare none" (lt/lt-gemm-prepare! sess "none" ha hb hd m n k-len nil t 0 0))
+    (ok! "f16 bg none" (cg/cg-begin! sess))
+    (ok! "f16 cap none" (lt/lt-gemm! sess ha hb hd m n k-len nil t))
+    (let ((g1 (ok! "f16 end none" (cg/cg-end! sess))))
+      (ok! "f16 clr d1" (cg/cg-copy-into! sess hz hd))
+      (ok! "f16 run none" (cg/cg-run! sess g1 t 2))
+      (check-ana-c-loop! "F16 LT none captured" (ok! "dl f16 d1" (rt/rt-download-bytes sess hd))
+                         kind m n k-len 3 5 (car sums) (cdr sums) 0 0)
+      (ok! "f16 free g1" (cg/cg-free! sess g1)))
+    (ok! "f16 eager bgradb" (lt/lt-gemm-bgradb! sess ha hb hd m n k-len nil t hdb))
+    (ok! "f16 sync bgradb" (rt/rt-sync sess))
+    (check-ana-c-loop! "F16 LT bgradb eager D" (ok! "dl f16 d2" (rt/rt-download-bytes sess hd))
+                       kind m n k-len 3 5 (car sums) (cdr sums) 0 0)
+    (check-ana-dbias-loop! "F16 LT bgradb eager dbias" (ok! "dl f16 db2" (rt/rt-download-bytes sess hdb))
+                           kind n k-len 5 (car sums) 0)
+    (ok! "f16 bg bgradb" (cg/cg-begin! sess))
+    (ok! "f16 cap bgradb" (lt/lt-gemm-bgradb! sess ha hb hd m n k-len nil t hdb))
+    (let ((g2 (ok! "f16 end bgradb" (cg/cg-end! sess))))
+      (ok! "f16 clr d2" (cg/cg-copy-into! sess hz hd))
+      (ok! "f16 clr db2" (cg/cg-copy-into! sess hzb hdb))
+      (ok! "f16 run bgradb" (cg/cg-run! sess g2 t 2))
+      (check-ana-c-loop! "F16 LT bgradb captured D" (ok! "dl f16 d3" (rt/rt-download-bytes sess hd))
+                         kind m n k-len 3 5 (car sums) (cdr sums) 0 0)
+      (check-ana-dbias-loop! "F16 LT bgradb captured dbias" (ok! "dl f16 db3" (rt/rt-download-bytes sess hdb))
+                             kind n k-len 5 (car sums) 0)
+      (ok! "f16 free g2" (cg/cg-free! sess g2)))
+    (free-all! sess (list ha hb hd hdb hz hzb)))
+  (check-clean-session! sess "F16 cuBLASLt gate")
+  (print "[PASS] Gate 4a2: F16 cuBLASLt (all 4 ta/tb, GEMM_INTO/GEMM/LT_GEMM, split-K capture, bgradb tb=1)")
   t)
 
 ;; Checks classic cold capture, Lt warmup, cold-stream graph leases, and transpose scratch refusal.
@@ -1126,16 +1279,16 @@
          (gid (ok! "end cold gemm_into" (cg/cg-end! sess))))
     (ok! "run cold gemm_into" (cg/cg-run! sess gid t 3))
     (check-gemm-exact-loop! "cold captured GEMM_INTO f32" af bf (ok! "dl cf" (rt/rt-download-bytes sess hcf))
-                            4 m n k-len t nil 1.0e-4 1.0e-4 0 0)
+                            0 m n k-len t nil 1.0e-4 1.0e-4 0 0)
     (check-gemm-exact-loop! "cold captured GEMM_INTO bf16" ab bb (ok! "dl cb" (rt/rt-download-bytes sess hcb))
-                            2 m n k-len nil t 1.5e-2 2.0e-2 0 0)
+                            1 m n k-len nil t 1.5e-2 2.0e-2 0 0)
     (ok! "free cold gemm_into" (cg/cg-free! sess gid))
     (free-all! sess (list haf hbf hcf hab hbb hcb)))
   ;; 2. Cold unseen shape in LT_GEMM fails cleanly with ERR_CAPTURE and aborts capture without poisoning;
   ;;    LT_GEMM_PREPARE then allows clean capture and replay.
-  (let* ((m 48) (n 80) (k-len 96) (eb 2)
-         (a-raw (build-ana-a eb m k-len nil 1 2))
-         (b-raw (build-ana-b eb k-len n t 3 2))
+  (let* ((m 48) (n 80) (k-len 96) (kind 1)
+         (a-raw (build-ana-a kind m k-len nil 1 2))
+         (b-raw (build-ana-b kind k-len n t 3 2))
          (sums (ana-u-sums 0 k-len 2 0.0 0.0))
          (ha (ok! "lt cold a" (rt/rt-upload-bytes sess "bf16" (fx* m k-len) a-raw)))
          (hb (ok! "lt cold b" (rt/rt-upload-bytes sess "bf16" (fx* k-len n) b-raw)))
@@ -1155,7 +1308,7 @@
       (ok! "clear warm lt d" (cg/cg-copy-into! sess hz hd))
       (ok! "run warm lt" (cg/cg-run! sess gid t 2))
       (check-ana-c-loop! "prepared LT_GEMM replay" (ok! "dl warm lt d" (rt/rt-download-bytes sess hd))
-                         eb m n k-len 1 3 (car sums) (cdr sums) 0 0)
+                         kind m n k-len 1 3 (car sums) (cdr sums) 0 0)
       (ok! "free warm lt" (cg/cg-free! sess gid)))
     ;; 3. Cold side stream during capture succeeds for a prepared shape using private graph_ws (no eager stream alloc).
     (let ((sc (ok! "create cold stream" (cs/stream-create! sess 0))))
@@ -1169,12 +1322,12 @@
         (ok! "clear cold-stream d" (cg/cg-copy-into! sess hz hd))
         (ok! "replay cold-stream graph on stream 0" (cg/cg-run! sess gid-cs t 2))
         (check-ana-c-loop! "cold-stream graph replay" (ok! "dl cs d" (rt/rt-download-bytes sess hd))
-                           eb m n k-len 1 3 (car sums) (cdr sums) 0 0)
+                           kind m n k-len 1 3 (car sums) (cdr sums) 0 0)
         (ok! "free cold-stream graph" (cg/cg-free! sess gid-cs))))
     ;; 4. Second simultaneous bgradb tb=1 capture without re-warming spare_transpose fails with ERR_CAPTURE.
-    (let* ((bm 64) (bn 96) (bk 128)
-           (ba (build-ana-a 2 bm bk nil 2 3))
-           (bb (build-ana-b 2 bk bn t 4 3))
+    (let* ((bm 64) (bn 128) (bk 256)
+           (ba (build-ana-a 1 bm bk nil 2 3))
+           (bb (build-ana-b 1 bk bn t 4 3))
            (hba (ok! "ts a" (rt/rt-upload-bytes sess "bf16" (fx* bm bk) ba)))
            (hbb (ok! "ts b" (rt/rt-upload-bytes sess "bf16" (fx* bk bn) bb)))
            (hbd (ok! "ts d" (cg/cg-alloc! sess "bf16" (fx* bm bn))))
@@ -1196,15 +1349,15 @@
   (print "[PASS] Gate 4b: GEMM capture contract (cold GEMM_INTO, cold LT_GEMM ERR_CAPTURE, cold-stream graph_ws, cold transpose scratch)")
   t)
 
-;; Verifies private per-graph workspace isolation across concurrent live graphs, zero-ws fallback, and recycling.
+;; Verifies private per-graph workspace isolation across concurrent live graphs, back-to-back capture, and recycling.
 (def- cublaslt-graph-ws-isolation! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((m 64) (n 96) (k-len 1024)
-         (a1 (build-ana-a 2 m k-len nil 1 1))
-         (b1 (build-ana-b 2 k-len n nil 2 1))
-         (a2 (build-ana-a 4 m k-len t 3 2))
-         (b2 (build-ana-b 4 k-len n nil 4 2))
-         (a3 (build-ana-a 2 m k-len nil 5 3))
-         (b3 (build-ana-b 2 k-len n t 6 3))
+         (a1 (build-ana-a 1 m k-len nil 1 1))
+         (b1 (build-ana-b 1 k-len n nil 2 1))
+         (a2 (build-ana-a 0 m k-len t 3 2))
+         (b2 (build-ana-b 0 k-len n nil 4 2))
+         (a3 (build-ana-a 1 m k-len nil 5 3))
+         (b3 (build-ana-b 1 k-len n t 6 3))
          (s1 (ana-u-sums 0 k-len 1 0.0 0.0))
          (s2 (ana-u-sums 0 k-len 2 0.0 0.0))
          (s3 (ana-u-sums 0 k-len 3 0.0 0.0))
@@ -1222,17 +1375,17 @@
          (hz-f (ok! "iso zf" (rt/rt-fill sess "f32" (fx* m n) 0.0)))
          (st1 (ok! "iso st1" (cs/stream-create! sess 0)))
          (st2 (ok! "iso st2" (cs/stream-create! sess 0))))
-    ;; Warm + capture G1 (claims spare_graph_ws #1).
+    ;; Warm + capture G1 (claims reserve #1).
     (ok! "warm g1" (cg/cg-gemm-into! sess ha1 hb1 hc1 m n k-len nil nil))
     (ok! "bg g1" (cg/cg-begin! sess))
     (ok! "cap g1" (cg/cg-gemm-into! sess ha1 hb1 hc1 m n k-len nil nil))
     (let ((g1 (ok! "end g1" (cg/cg-end! sess))))
-      ;; Warm + capture G2 (allocates distinct spare_graph_ws #2 while G1 is live).
+      ;; Warm + capture G2 (claims distinct private workspace while G1 is live).
       (ok! "warm g2" (cg/cg-gemm-into! sess ha2 hb2 hc2 m n k-len t nil))
       (ok! "bg g2" (cg/cg-begin! sess))
       (ok! "cap g2" (cg/cg-gemm-into! sess ha2 hb2 hc2 m n k-len t nil))
       (let ((g2 (ok! "end g2" (cg/cg-end! sess))))
-        ;; Capture G3 WITHOUT intervening warm (exercises no_workspace_algo / fallback).
+        ;; Capture G3 back-to-back without intervening warm (claims from reserve pool / idle leases).
         (ok! "bg g3" (cg/cg-begin! sess))
         (ok! "cap g3" (cg/cg-gemm-into! sess ha1 hb1 hc4 m n k-len nil nil))
         (let ((g3 (ok! "end g3" (cg/cg-end! sess))))
@@ -1251,10 +1404,10 @@
           (ok! "sync st0" (cs/stream-sync! sess 0))
           (ok! "sync st1" (cs/stream-sync! sess st1))
           (ok! "sync st2" (cs/stream-sync! sess st2))
-          (check-ana-c-loop! "iso G1" (ok! "dl c1" (rt/rt-download-bytes sess hc1)) 2 m n k-len 1 2 (car s1) (cdr s1) 0 0)
-          (check-ana-c-loop! "iso G2" (ok! "dl c2" (rt/rt-download-bytes sess hc2)) 4 m n k-len 3 4 (car s2) (cdr s2) 0 0)
-          (check-ana-c-loop! "iso eager st2" (ok! "dl c3" (rt/rt-download-bytes sess hc3)) 2 m n k-len 5 6 (car s3) (cdr s3) 0 0)
-          (check-ana-c-loop! "iso G3 no-spare" (ok! "dl c4" (rt/rt-download-bytes sess hc4)) 2 m n k-len 1 2 (car s1) (cdr s1) 0 0)
+          (check-ana-c-loop! "iso G1" (ok! "dl c1" (rt/rt-download-bytes sess hc1)) 1 m n k-len 1 2 (car s1) (cdr s1) 0 0)
+          (check-ana-c-loop! "iso G2" (ok! "dl c2" (rt/rt-download-bytes sess hc2)) 0 m n k-len 3 4 (car s2) (cdr s2) 0 0)
+          (check-ana-c-loop! "iso eager st2" (ok! "dl c3" (rt/rt-download-bytes sess hc3)) 1 m n k-len 5 6 (car s3) (cdr s3) 0 0)
+          (check-ana-c-loop! "iso G3 back-to-back" (ok! "dl c4" (rt/rt-download-bytes sess hc4)) 1 m n k-len 1 2 (car s1) (cdr s1) 0 0)
           ;; Free G1, warm eager (recycles G1's graph_ws slot), capture G4, replay G2 & G4.
           (ok! "free g1" (cg/cg-free! sess g1))
           (ok! "warm recycle" (cg/cg-gemm-into! sess ha3 hb3 hc3 m n k-len nil t))
@@ -1264,8 +1417,8 @@
             (ok! "clr c3" (cg/cg-copy-into! sess hz-b hc3))
             (ok! "run g4" (cg/cg-run! sess g4 t 2))
             (ok! "run g2 again" (cg/cg-run! sess g2 t 1))
-            (check-ana-c-loop! "recycled G4" (ok! "dl c3r" (rt/rt-download-bytes sess hc3)) 2 m n k-len 5 6 (car s3) (cdr s3) 0 0)
-            (check-ana-c-loop! "G2 after recycle" (ok! "dl c2r" (rt/rt-download-bytes sess hc2)) 4 m n k-len 3 4 (car s2) (cdr s2) 0 0)
+            (check-ana-c-loop! "recycled G4" (ok! "dl c3r" (rt/rt-download-bytes sess hc3)) 1 m n k-len 5 6 (car s3) (cdr s3) 0 0)
+            (check-ana-c-loop! "G2 after recycle" (ok! "dl c2r" (rt/rt-download-bytes sess hc2)) 0 m n k-len 3 4 (car s2) (cdr s2) 0 0)
             (ok! "free g4" (cg/cg-free! sess g4)))
           (ok! "free g3" (cg/cg-free! sess g3)))
         (ok! "free g2" (cg/cg-free! sess g2))))
@@ -1273,43 +1426,96 @@
     (ok! "free st2" (cs/stream-free! sess st2))
     (free-all! sess (list ha1 hb1 hc1 ha2 hb2 hc2 ha3 hb3 hc3 hc4 hz-b hz-f))
     (check-clean-session! sess "graph workspace isolation")
-    (print "[PASS] Gate 4c: cuBLASLt per-graph workspace isolation, zero-ws fallback, and recycling")
+    (print "[PASS] Gate 4c: cuBLASLt per-graph workspace isolation, back-to-back capture, and recycling")
     t))
 
-;; F64 always uses classic cuBLAS: a second graph must not capture its eager workspace.
+;; A once-warmed plain Lt shape can capture and replay even when classic graphs hold every workspace lease.
+(def- capture-without-lease! ((sess rt/RtSession) (ha i64) (hb i64) (hc i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((hz (ok! "zero lease-free output" (rt/rt-fill sess "bf16" 6144 0.0)))
+        (expected (ok! "read once-warmed output" (rt/rt-download-bytes sess hc))))
+    (ok! "begin lease-free Lt capture" (cg/cg-begin! sess))
+    (ok! "capture once-warmed Lt" (cg/cg-gemm-into! sess ha hb hc 64 96 4096 nil t))
+    (let ((gid (ok! "end lease-free Lt capture" (cg/cg-end! sess))))
+      (ok! "clear lease-free output" (cg/cg-copy-into! sess hz hc))
+      (ok! "replay lease-free Lt" (cg/cg-run! sess gid t 2))
+      (check "zero-workspace fallback is exact" (equal expected (ok! "download lease-free output" (rt/rt-download-bytes sess hc))))
+      (ok! "free lease-free Lt graph" (cg/cg-free! sess gid)))
+    (free-all! sess (list hz))
+    t))
+
+;; F64 uses classic cuBLAS: four back-to-back captures succeed; the fifth needs a zero-workspace Lt alternate.
 (def- classic-graph-ws-isolation! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((m 16) (n 16) (k-len 1024) (mn (fx* m n))
          (ha (ok! "classic A" (rt/rt-fill sess "f64" (fx* m k-len) 1.0)))
          (hb (ok! "classic B" (rt/rt-fill sess "f64" (fx* k-len n) 2.0)))
-         (hc (ok! "classic C" (cg/cg-alloc! sess "f64" mn)))
+         (hc1 (ok! "classic C1" (cg/cg-alloc! sess "f64" mn)))
+         (hc2 (ok! "classic C2" (cg/cg-alloc! sess "f64" mn)))
          (hd (ok! "classic eager C" (cg/cg-alloc! sess "f64" mn)))
          (hz (ok! "classic zero" (rt/rt-fill sess "f64" mn 0.0)))
          (hr (ok! "classic expected" (rt/rt-fill sess "f64" mn 2048.0)))
-         (side (ok! "classic side stream" (cs/stream-create! sess 0))))
-    (ok! "warm classic lease" (cg/cg-gemm-into! sess ha hb hc m n k-len nil nil))
-    (ok! "begin classic" (cg/cg-begin! sess))
-    (ok! "capture classic" (cg/cg-gemm-into! sess ha hb hc m n k-len nil nil))
-    (let ((g (ok! "end classic" (cg/cg-end! sess))))
-      (ok! "begin classic with exhausted leases" (cg/cg-begin! sess))
-      (raw-err! sess "classic capture must not use the eager workspace"
-                (cat "GEMM_INTO " (str ha) " " (str hb) " " (str hd) " 16 16 1024 0 0")
-                "capture needs a private workspace")
-      (check "classic refusal rolls back capture" (fx= (info-int! sess "capturing") 0))
-      (ok! "clear classic C" (cg/cg-copy-into! sess hz hc))
-      (ok! "sync classic clear" (rt/rt-sync sess))
-      (ok! "classic replay stream" (cs/stream-set! sess side))
-      (ok! "replay classic async" (cg/cg-run! sess g nil 2))
-      (ok! "classic eager stream" (cs/stream-set! sess 0))
-      (ok! "concurrent classic eager" (cg/cg-gemm-into! sess ha hb hd m n k-len nil nil))
-      (ok! "sync classic replay" (cs/stream-sync! sess side))
-      (let ((expected (ok! "download classic reference" (rt/rt-download-bytes sess hr))))
-        (check "classic replay is exact" (equal expected (ok! "download classic replay" (rt/rt-download-bytes sess hc))))
-        (check "classic eager is exact" (equal expected (ok! "download classic eager" (rt/rt-download-bytes sess hd)))))
-      (ok! "free classic graph" (cg/cg-free! sess g)))
-    (ok! "free classic stream" (cs/stream-free! sess side))
-    (free-all! sess (list ha hb hc hd hz hr))
+         (la (ok! "lease-free Lt A" (rt/rt-fill sess "bf16" 262144 0.25)))
+         (lb (ok! "lease-free Lt B" (rt/rt-fill sess "bf16" 393216 0.5)))
+         (lc (ok! "lease-free Lt C" (cg/cg-alloc! sess "bf16" 6144)))
+         (side1 (ok! "classic side1" (cs/stream-create! sess 0)))
+         (side2 (ok! "classic side2" (cs/stream-create! sess 0))))
+    (ok! "warm classic lease" (cg/cg-gemm-into! sess ha hb hc1 m n k-len nil nil))
+    (ok! "warm plain Lt once" (cg/cg-gemm-into! sess la lb lc 64 96 4096 nil t))
+    ;; Four back-to-back captures claim the four private workspace reserves without intervening eager calls.
+    (ok! "begin classic g1" (cg/cg-begin! sess))
+    (ok! "capture classic g1" (cg/cg-gemm-into! sess ha hb hc1 m n k-len nil nil))
+    (let ((g1 (ok! "end classic g1" (cg/cg-end! sess))))
+      (ok! "begin classic g2" (cg/cg-begin! sess))
+      (ok! "capture classic g2" (cg/cg-gemm-into! sess ha hb hc2 m n k-len nil nil))
+      (let ((g2 (ok! "end classic g2" (cg/cg-end! sess))))
+        (ok! "begin classic g3" (cg/cg-begin! sess))
+        (ok! "capture classic g3" (cg/cg-gemm-into! sess ha hb hc1 m n k-len nil nil))
+        (let ((g3 (ok! "end classic g3" (cg/cg-end! sess))))
+          (ok! "begin classic g4" (cg/cg-begin! sess))
+          (ok! "capture classic g4" (cg/cg-gemm-into! sess ha hb hc2 m n k-len nil nil))
+          (let ((g4 (ok! "end classic g4" (cg/cg-end! sess))))
+            ;; Fifth simultaneous capture exhausts all four reserves and must fail closed without poisoning.
+            (ok! "begin classic g5 exhausted" (cg/cg-begin! sess))
+            (raw-err! sess "fifth classic capture must not use eager workspace"
+                      (cat "GEMM_INTO " (str ha) " " (str hb) " " (str hd) " 16 16 1024 0 0")
+                      "capture needs a private workspace")
+            (check "classic fifth refusal rolls back capture" (fx= (info-int! sess "capturing") 0))
+            (ok! "classic session healthy after refusal" (rt/rt-ping sess))
+            (capture-without-lease! sess la lb lc)
+            ;; Overlap back-to-back g1 (side1), g2 (side2), and concurrent eager classic F64 on stream 0.
+            (ok! "clear classic C1" (cg/cg-copy-into! sess hz hc1))
+            (ok! "clear classic C2" (cg/cg-copy-into! sess hz hc2))
+            (ok! "sync classic clears" (rt/rt-sync sess))
+            (ok! "set side1" (cs/stream-set! sess side1))
+            (ok! "replay g1 async" (cg/cg-run! sess g1 nil 2))
+            (ok! "set side2" (cs/stream-set! sess side2))
+            (ok! "replay g2 async" (cg/cg-run! sess g2 nil 2))
+            (ok! "set default" (cs/stream-set! sess 0))
+            (ok! "concurrent classic eager" (cg/cg-gemm-into! sess ha hb hd m n k-len nil nil))
+            (ok! "sync side1" (cs/stream-sync! sess side1))
+            (ok! "sync side2" (cs/stream-sync! sess side2))
+            (ok! "sync default" (rt/rt-sync sess))
+            (let ((expected (ok! "download classic reference" (rt/rt-download-bytes sess hr))))
+              (check "classic g1 replay is exact" (equal expected (ok! "dl classic C1" (rt/rt-download-bytes sess hc1))))
+              (check "classic g2 replay is exact" (equal expected (ok! "dl classic C2" (rt/rt-download-bytes sess hc2))))
+              (check "classic eager is exact" (equal expected (ok! "dl classic eager" (rt/rt-download-bytes sess hd)))))
+            (ok! "free g4" (cg/cg-free! sess g4)))
+          (ok! "free g3" (cg/cg-free! sess g3)))
+        (ok! "free g2" (cg/cg-free! sess g2)))
+      (ok! "free g1" (cg/cg-free! sess g1)))
+    ;; Freed leases recycle directly into a fresh capture without an intervening eager warm.
+    (ok! "begin classic recycled" (cg/cg-begin! sess))
+    (ok! "capture classic recycled" (cg/cg-gemm-into! sess ha hb hc1 m n k-len nil nil))
+    (let ((g5 (ok! "end classic recycled" (cg/cg-end! sess))))
+      (ok! "clear recycled C1" (cg/cg-copy-into! sess hz hc1))
+      (ok! "replay recycled" (cg/cg-run! sess g5 t 2))
+      (check "recycled classic replay is exact"
+             (equal (ok! "dl ref5" (rt/rt-download-bytes sess hr)) (ok! "dl C1 recycled" (rt/rt-download-bytes sess hc1))))
+      (ok! "free recycled" (cg/cg-free! sess g5)))
+    (ok! "free side1" (cs/stream-free! sess side1))
+    (ok! "free side2" (cs/stream-free! sess side2))
+    (free-all! sess (list ha hb hc1 hc2 hd hz hr la lb lc))
     (check-clean-session! sess "classic graph workspace isolation"))
-  (print "[PASS] classic cuBLAS: private workspace, fail-closed capture, and cross-stream replay")
+  (print "[PASS] classic cuBLAS: 4 back-to-back captures, 5th fail-closed rollback, lease-free Lt replay, cross-stream overlap, and lease recycling")
   t)
 
 ;; Runs N cycles of STREAM_CREATE -> cuBLASLt GEMM + bgradb tb=1 -> STREAM_FREE to exceed the 20-stream table.
@@ -1330,7 +1536,7 @@
       (if (or (fx= (fxmod cycle 8) 0) (fx= (fx+ cycle 1) total))
         (check-ana-c-loop! (cat "churn cycle " (str cycle))
                            (ok! "dl churn d" (rt/rt-download-bytes sess hd-b))
-                           2 64 96 128 2 4 su1 su2 0 0)
+                           1 64 96 128 2 4 su1 su2 0 0)
         t)
       (stream-churn-loop! sess (fx+ cycle 1) total ha-f hb-f hc-f ha-b hb-b hd-b hdb-b su1 su2))))
 
@@ -1355,9 +1561,9 @@
         (ok! "clr db" (cg/cg-copy-into! sess hzb hdb))
         (ok! "replay gid after s1 free" (cg/cg-run! sess gid t 1))
         (check-ana-c-loop! (cat "retire replay1 D c=" (str cycle))
-                           (ok! "dl ret d1" (rt/rt-download-bytes sess hd)) 2 64 96 128 2 4 su1 su2 0 0)
+                           (ok! "dl ret d1" (rt/rt-download-bytes sess hd)) 1 64 96 128 2 4 su1 su2 0 0)
         (check-ana-dbias-loop! (cat "retire replay1 dbias c=" (str cycle))
-                               (ok! "dl ret db1" (rt/rt-download-bytes sess hdb)) 2 96 128 4 su1 0)
+                               (ok! "dl ret db1" (rt/rt-download-bytes sess hdb)) 1 96 128 4 su1 0)
         (let ((s2 (ok! "retire s2" (cs/stream-create! sess 0))))
           (ok! "set s2" (cs/stream-set! sess s2))
           (ok! "s2 bgradb" (lt/lt-gemm-bgradb! sess ha hb hd 64 96 128 nil t hdb))
@@ -1369,9 +1575,9 @@
           (ok! "clr db2" (cg/cg-copy-into! sess hzb hdb))
           (ok! "replay gid after s2" (cg/cg-run! sess gid t 1))
           (check-ana-c-loop! (cat "retire replay2 D c=" (str cycle))
-                             (ok! "dl ret d2" (rt/rt-download-bytes sess hd)) 2 64 96 128 2 4 su1 su2 0 0)
+                             (ok! "dl ret d2" (rt/rt-download-bytes sess hd)) 1 64 96 128 2 4 su1 su2 0 0)
           (check-ana-dbias-loop! (cat "retire replay2 dbias c=" (str cycle))
-                                 (ok! "dl ret db2" (rt/rt-download-bytes sess hdb)) 2 96 128 4 su1 0))
+                                 (ok! "dl ret db2" (rt/rt-download-bytes sess hdb)) 1 96 128 4 su1 0))
         ;; Freeing the last live graph triggers rt_cublaslt_reap_retired.
         (ok! "free gid reap retired" (cg/cg-free! sess gid)))
       (retire-reap-loop! sess (fx+ cycle 1) total ha hb hd hdb hz hzb su1 su2))))
@@ -1380,8 +1586,8 @@
 (def- cublaslt-workspace-retirement! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((af (gen-tensor-bytes (fx* 32 64) "f32" 3101 0.5))
          (bf (gen-tensor-bytes (fx* 64 48) "f32" 3107 0.5))
-         (ab (build-ana-a 2 64 128 nil 2 3))
-         (bb (build-ana-b 2 128 96 t 4 3))
+         (ab (build-ana-a 1 64 128 nil 2 3))
+         (bb (build-ana-b 1 128 96 t 4 3))
          (sums (ana-u-sums 0 128 3 0.0 0.0))
          (ha-f (ok! "ret af" (rt/rt-upload-bytes sess "f32" (fx* 32 64) af)))
          (hb-f (ok! "ret bf" (rt/rt-upload-bytes sess "f32" (fx* 64 48) bf)))
@@ -1398,6 +1604,78 @@
     (free-all! sess (list ha-f hb-f hc-f ha-b hb-b hd-b hdb-b hz hzb))
     (check-clean-session! sess "cuBLASLt workspace retirement")
     (print "[PASS] Gate 4d: cuBLASLt workspace retirement (live-graph retire/reap + 24-stream churn > 20 cap)")
+    t))
+
+;; Verifies every BF16 element in raw[0..n) matches expected bit pattern want-u16.
+(def- check-bf16-bits-loop! ((label str) (raw str) (want-u16 i64) (i i64) (n i64)) -> bool !io
+  (if (fx>= i n)
+    t
+    (let ((got (get-u16-le raw (fx* i 2))))
+      (if (fx= got want-u16)
+        (check-bf16-bits-loop! label raw want-u16 (fx+ i 1) n)
+        (check (cat label " BF16 mismatch at idx " (str i) ": want=" (str want-u16) " got=" (str got)) nil)))))
+
+;; Runs one pass of count distinct variable-M BF16 GEMM_INTO calls (M = base + 8*i, N=512, K=512).
+(def- var-m-sweep-loop! ((sess rt/RtSession) (ha i64) (hb i64) (hc i64)
+                         (i i64) (count i64) (m-base i64) (n i64) (k-len i64)) -> bool (!io !net !try)
+  (if (fx>= i count)
+    t
+    (let ((m (fx+ m-base (fx* i 8))))
+      (ok! (cat "var-M GEMM_INTO M=" (str m)) (cg/cg-gemm-into! sess ha hb hc m n k-len nil nil))
+      (var-m-sweep-loop! sess ha hb hc (fx+ i 1) count m-base n k-len))))
+
+;; Verifies 70 distinct variable-M shapes above the tuning FMA floor do not thrash cache or allocate on replay.
+(def- cublaslt-var-m-non-thrash! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((count 70) (m-base 512) (n 512) (k-len 512)
+         (m-max (fx+ m-base (fx* (fx- count 1) 8)))
+         (want-bits (bc/bf16-to-bits 64.0))
+         (ha (ok! "var-M A" (rt/rt-fill sess "bf16" (fx* m-max k-len) 0.25)))
+         (hb (ok! "var-M B" (rt/rt-fill sess "bf16" (fx* k-len n) 0.5)))
+         (hc (ok! "var-M C" (cg/cg-alloc! sess "bf16" (fx* m-max n))))
+         (hz (ok! "var-M Z" (rt/rt-fill sess "bf16" (fx* m-max n) 0.0)))
+         (_s0 (ok! "var-M sync0" (rt/rt-sync sess)))
+         (calls0 (info-int! sess "cublas_calls")))
+    ;; Pass 1 populates 70 entries in the plain cache (exceeding the legacy 64-entry cap).
+    (var-m-sweep-loop! sess ha hb hc 0 count m-base n k-len)
+    (ok! "var-M sync1" (rt/rt-sync sess))
+    (let* ((allocs1 (info-int! sess "cuda_allocs"))
+           (t0 (sys-time-ns)))
+      ;; Pass 2 and Pass 3 replay all 70 shapes without eviction, retuning, or extra allocations.
+      (var-m-sweep-loop! sess ha hb hc 0 count m-base n k-len)
+      (ok! "var-M sync2" (rt/rt-sync sess))
+      (let ((pass2-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+        (var-m-sweep-loop! sess ha hb hc 0 count m-base n k-len)
+        (ok! "var-M sync3" (rt/rt-sync sess))
+        (let ((calls-d (fx- (info-int! sess "cublas_calls") calls0))
+              (allocs-d (fx- (info-int! sess "cuda_allocs") allocs1)))
+          (check (cat "70-shape 3-pass cublas_calls delta=" (str calls-d) " (expected 210)") (fx= calls-d 210))
+          (check (cat "70-shape replay passes cuda_allocs delta=" (str allocs-d) " (expected 0)") (fx= allocs-d 0))
+          ;; Verify exact numerical results on first (M=512), mid (M=792), and last (M=1064) shapes.
+          (check-bf16-bits-loop! "var-M M=1064" (ok! "dl M=1064" (rt/rt-download-bytes sess hc)) want-bits 0 (fx* m-max n))
+          (ok! "var-M check M=792" (cg/cg-gemm-into! sess ha hb hc 792 n k-len nil nil))
+          (ok! "var-M sync 792" (rt/rt-sync sess))
+          (check-bf16-bits-loop! "var-M M=792" (ok! "dl M=792" (rt/rt-download-bytes sess hc)) want-bits 0 (fx* 792 n))
+          ;; Capture oldest shape M=512 after the 70-shape sweep and verify clean graph replay.
+          (ok! "var-M bg M=512" (cg/cg-begin! sess))
+          (ok! "var-M cap M=512" (cg/cg-gemm-into! sess ha hb hc m-base n k-len nil nil))
+          (let ((gid (ok! "var-M end M=512" (cg/cg-end! sess))))
+            (ok! "var-M clear C" (cg/cg-copy-into! sess hz hc))
+            (ok! "var-M run M=512" (cg/cg-run! sess gid t 2))
+            (check-bf16-bits-loop! "var-M captured M=512" (ok! "dl M=512 cg" (rt/rt-download-bytes sess hc))
+                                   want-bits 0 (fx* m-base n))
+            (ok! "var-M free gid" (cg/cg-free! sess gid)))
+          ;; Consecutive hot reuse of M=512 triggers bounded tuning cleanly without errors.
+          (ok! "var-M hot 1" (cg/cg-gemm-into! sess ha hb hc m-base n k-len nil nil))
+          (ok! "var-M hot 2" (cg/cg-gemm-into! sess ha hb hc m-base n k-len nil nil))
+          (ok! "var-M hot 3" (cg/cg-gemm-into! sess ha hb hc m-base n k-len nil nil))
+          (ok! "var-M hot 4" (cg/cg-gemm-into! sess ha hb hc m-base n k-len nil nil))
+          (ok! "var-M hot sync" (rt/rt-sync sess))
+          (check-bf16-bits-loop! "var-M hot M=512" (ok! "dl M=512 hot" (rt/rt-download-bytes sess hc))
+                                 want-bits 0 (fx* m-base n))
+          (print (cat "[PASS] Gate 4e: 70-shape variable-M non-thrash (3x70=210 calls, 0 replay allocs, Pass 2="
+                      (str pass2-ms) " ms, oldest M=512 graph + hot reuse exact)")))))
+    (free-all! sess (list ha hb hc hz))
+    (check-clean-session! sess "variable-M non-thrash")
     t))
 
 ;; Runs the complete physical CUDA regression suite on one live sm_80+ session.
@@ -1427,13 +1705,16 @@
                         (print (cat "[INFO] physical CUDA session: sm_arch=" arch " cublas=" (get-or info "cublas" "0")))
                         (flash-prep-and-negative! sess)
                         (flash-parity-matrix! sess)
+                        (flash-multitile-2048-gate! sess)
                         (flash-nan-inf-and-bwd! sess)
                         (flash-graphs-gate! sess)
                         (classic-graph-ws-isolation! sess)
                         (gemm-transpose-gate! sess)
                         (gemm-capture-contract! sess)
+                        (gemm-f16-lt-gate! sess)
                         (cublaslt-graph-ws-isolation! sess)
                         (cublaslt-workspace-retirement! sess)
+                        (cublaslt-var-m-non-thrash! sess)
                         (check-clean-session! sess "final physical CUDA")))))
             (let ((st (ok! "stop cuda daemon" (rt/rt-stop sess))))
               (check (cat "cuda daemon exit 0, got " (str st)) (equal st 0)))
