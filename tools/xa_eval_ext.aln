@@ -5037,9 +5037,11 @@
            (_rv (xae-chk-reserved-name vsym))
            (_rp (xae-chk-reserved-name vpredsym))
            (g1 (xae-genv-with-structs genv (put (xae-genv-structs genv) (sym (cat "__dvar:" vlow)) (cons vtag nf))))
+           ;; A 0-field variant returns one self-evaluating `#(tag)` built here, the shared singleton compiled code
+           ;; reads from its static vector literal, so `eq` on two `(Variant)` calls agrees with every compiled mode.
+           (ctor-body (if (fx= nf 0) (vec vtag) (cons '__xae_b_vec (cons vtag fields))))
            (g2 (xae-env-define-global vsym
-                 (xae-make-clo-t fields (list (cons '__xae_b_vec (cons vtag fields))) nil g1 vlow nil nil nil
-                   (xae-opt-pts fpts) nil)
+                 (xae-make-clo-t fields (list ctor-body) nil g1 vlow nil nil nil (xae-opt-pts fpts) nil)
                  g1))
            (g3 (xae-env-define-global vpredsym
                  (xae-make-clo '(v)
