@@ -63,6 +63,16 @@ public final class AlienLayoutViewGroup extends ViewGroup {
         return surfaceHeightPx;
     }
 
+    /** Reset surface bounds and clipping flags before returning to the view recycle pool. */
+    void resetForPool() {
+        this.surfaceWidthPx = -1;
+        this.surfaceHeightPx = -1;
+        this.logicalBaseYQ4 = 0L;
+        this.windowOriginYQ4 = 0L;
+        setClipChildren(false);
+        setClipToPadding(false);
+    }
+
     /** Assign exact child pixel bounds computed from Alien q4 coordinates. */
     public static void setChildFrame(View child, int xPx, int yPx, int wPx, int hPx) {
         int clampedW = Math.max(0, wPx);
@@ -85,27 +95,42 @@ public final class AlienLayoutViewGroup extends ViewGroup {
 
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-        int count = getChildCount();
-        for (int i = 0; i < count; i++) {
-            View child = getChildAt(i);
-            ViewGroup.LayoutParams raw = child.getLayoutParams();
-            int cw = (raw != null && raw.width >= 0) ? raw.width : 0;
-            int ch = (raw != null && raw.height >= 0) ? raw.height : 0;
-            child.measure(
-                MeasureSpec.makeMeasureSpec(cw, MeasureSpec.EXACTLY),
-                MeasureSpec.makeMeasureSpec(ch, MeasureSpec.EXACTLY));
-        }
         int measuredW = (surfaceWidthPx >= 0)
             ? surfaceWidthPx
             : MeasureSpec.getSize(widthMeasureSpec);
         int measuredH = (surfaceHeightPx >= 0)
             ? surfaceHeightPx
             : MeasureSpec.getSize(heightMeasureSpec);
-        setMeasuredDimension(Math.max(0, measuredW), Math.max(0, measuredH));
+        measuredW = Math.max(0, measuredW);
+        measuredH = Math.max(0, measuredH);
+
+        int count = getChildCount();
+        for (int i = 0; i < count; i++) {
+            View child = getChildAt(i);
+            ViewGroup.LayoutParams raw = child.getLayoutParams();
+            int cw;
+            int ch;
+            if (raw instanceof AlienLayoutParams) {
+                cw = Math.max(0, raw.width);
+                ch = Math.max(0, raw.height);
+            } else if (raw != null) {
+                cw = (raw.width == LayoutParams.MATCH_PARENT) ? measuredW : Math.max(0, raw.width);
+                ch = (raw.height == LayoutParams.MATCH_PARENT) ? measuredH : Math.max(0, raw.height);
+            } else {
+                cw = 0;
+                ch = 0;
+            }
+            child.measure(
+                MeasureSpec.makeMeasureSpec(cw, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(ch, MeasureSpec.EXACTLY));
+        }
+        setMeasuredDimension(measuredW, measuredH);
     }
 
     @Override
     protected void onLayout(boolean changed, int l, int t, int r, int b) {
+        int parentW = Math.max(0, r - l);
+        int parentH = Math.max(0, b - t);
         int count = getChildCount();
         for (int i = 0; i < count; i++) {
             View child = getChildAt(i);
@@ -120,6 +145,9 @@ public final class AlienLayoutViewGroup extends ViewGroup {
                 y = lp.yPx;
                 w = lp.width;
                 h = lp.height;
+            } else if (raw != null) {
+                if (raw.width == LayoutParams.MATCH_PARENT) w = parentW;
+                if (raw.height == LayoutParams.MATCH_PARENT) h = parentH;
             }
             child.layout(x, y, x + w, y + h);
         }

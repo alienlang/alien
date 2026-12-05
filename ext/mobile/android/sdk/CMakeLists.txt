@@ -15,10 +15,13 @@ set(AM_SOURCES
     "${AM_ROOT}/core/am_codec.c"
     "${AM_ROOT}/core/am_layout.c"
     "${AM_ROOT}/core/am_reconcile.c"
-    "${AM_ROOT}/core/am_reload.c"
     "${AM_ROOT}/core/am_runtime.c"
     "${AM_ROOT}/core/am_vm.c"
 )
+
+if(NOT ALIEN_MOBILE_RELEASE)
+    list(APPEND AM_SOURCES "${AM_ROOT}/core/am_reload.c")
+endif()
 
 if(ALIEN_MOBILE_EMBED_AOT AND NOT "${ALIEN_MOBILE_AOT_SRC}" STREQUAL "")
     list(APPEND AM_SOURCES "${ALIEN_MOBILE_AOT_SRC}")
