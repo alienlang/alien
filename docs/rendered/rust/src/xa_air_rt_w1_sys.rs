@@ -1975,6 +1975,33 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_w1s_thp_hint",
+            vec![vec![sym("base"), sym("i64")], vec![sym("sz"), sym("i64")], vec![sym("skip"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![
+                    sym("and"),
+                    vec![sym("u>"), sym("sz"), sym("skip")],
+                    vec![
+                        sym("=="),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_opt_sbworker"]], 0],
+                        0
+                    ]
+                ],
+                vec![
+                    sym("sys-void"),
+                    sym("madvise"),
+                    vec![sym("+"), sym("base"), sym("skip")],
+                    vec![sym("-"), sym("sz"), sym("skip")],
+                    14
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_w1s_map_nursery",
             vec![vec![sym("sz"), sym("i64")]],
             sym("->"),
@@ -2010,6 +2037,7 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
                             vec![sym(">"), sym("m"), 0],
                             vec![
                                 sym("progn"),
+                                vec![sym("call-void"), "rt_w1s_thp_hint", sym("m"), sym("rsz"), 2097152],
                                 vec![
                                     sym("store"),
                                     sym("i64"),
@@ -2400,6 +2428,7 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
                     vec![sym("or"), vec![sym("<="), sym("m"), 0], vec![sym("u>"), sym("m"), -4096]],
                     vec![sym("ret"), 0]
                 ],
+                vec![sym("call-void"), "rt_w1s_thp_hint", sym("m"), sym("isz"), 2097152],
                 vec![sym("tc-store"), sym("old-start"), sym("m")],
                 vec![sym("tc-store"), sym("old-bump"), sym("m")],
                 vec![sym("tc-store"), sym("old-end"), vec![sym("+"), sym("m"), sym("isz")]],
