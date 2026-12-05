@@ -1046,6 +1046,7 @@ export function xatFirstErr(errs: unknown): unknown {
 export function xatCompilerModules(): unknown {
   return [
     "xa_ir_asm",
+    "xa_ir_asm_enc",
     "xa_obj_elf",
     "xa_obj_macho",
     "xa_obj_coff",
@@ -1053,6 +1054,9 @@ export function xatCompilerModules(): unknown {
     "xa_stdlib",
     "xa_stdlib_embed",
     "xa_air",
+    "xa_air_fmt",
+    "xa_air_verify",
+    "xa_air_selftest",
     "xa_air_lower",
     "xa_ffi_abi",
     "xa_air_rt",

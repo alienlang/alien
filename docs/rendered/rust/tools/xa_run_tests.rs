@@ -1555,6 +1555,7 @@ pub fn xrt_stage0_vm_selftest(repo_root: String, cc_cmd: Val, aug_path: String) 
 pub fn xrt_compiler_modules() -> Val {
     vec![
         "src/xa_ir_asm.aln",
+        "src/xa_ir_asm_enc.aln",
         "src/xa_obj_elf.aln",
         "src/xa_obj_macho.aln",
         "src/xa_obj_coff.aln",
@@ -1562,6 +1563,9 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_stdlib.aln",
         "src/xa_stdlib_embed.aln",
         "src/xa_air.aln",
+        "src/xa_air_fmt.aln",
+        "src/xa_air_verify.aln",
+        "src/xa_air_selftest.aln",
         "src/xa_air_lower.aln",
         "src/xa_ffi_abi.aln",
         "src/xa_air_rt.aln",
