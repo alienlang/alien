@@ -385,6 +385,7 @@ def fixtures(root):
     list_scan_fixture(root, "long-list", 66000, 1, 600, 256)
     list_scan_fixture(root, "wide-list-1x", 140000, 6, 100, 8192)
     list_scan_fixture(root, "wide-list-2x", 280000, 6, 100, 8192)
+    list_scan_fixture(root, "many-lists", 53248, 40, 20, 256)
     large_dictionary_fixture(root)
 
 
