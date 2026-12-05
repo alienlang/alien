@@ -5776,7 +5776,11 @@ func xaAcrDioAbiRoutines() any {
 						[]any{
 							alSym("let*"),
 							[]any{
-								[]any{alSym("out"), alSym("val"), []any{alSym("call"), "rt_w1s_str_alloc_large", alSym("rlen")}},
+								[]any{
+									alSym("out"),
+									alSym("val"),
+									[]any{alSym("call"), "rt_w1s_str_alloc_large", alSym("rlen"), 0},
+								},
 								[]any{alSym("oo"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("out")}, 2}},
 							},
 							[]any{
