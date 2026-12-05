@@ -362,6 +362,128 @@ theorem published_can_still_be_parked :
 
 end IO
 
+namespace IOPin
+
+/-! Descriptor lifetime across a reactor wake. A completer publishes `waiter+56 = 1` and only afterwards takes
+`act+64` and sets the `act+216` token (`deliver`). Once `+56` is published an actor that already holds a stale
+token can leave the wait, exit and recycle its `AcrActor`, so the later `deliver` must be covered by a descriptor
+pin (`act+208`) taken before the publication. -/
+
+inductive Actor where
+  | running | ready | waitingIO | exited
+  deriving DecidableEq
+
+structure State where
+  /-- The completer pins `act+208` before publishing `+56` and drops the pin after its wake
+      (`rt_acr_reactor_wake_list`; `rt_acr_wake_batch_on_worker` since Wave 4H). `false` models the #236 batch. -/
+  pinned : Bool
+  actor : Actor := .running
+  ioDone : Bool := false
+  waiterDone : Bool := false
+  /-- True outside the token-consuming `park_wait_io` invocation. -/
+  parkWaitDone : Bool := true
+  completerOwns : Bool := false
+  wakePending : Nat := 0
+  /-- Completer-held descriptor pins (`act+208` minus the owner reference). -/
+  pins : Nat := 0
+  /-- The `AcrActor` has not been recycled by `rt_acr_desc_recycle`. -/
+  descLive : Bool := true
+
+def publish (s : State) : State :=
+  { s with waiterDone := true, completerOwns := false, wakePending := s.wakePending + 1,
+           pins := if s.pinned then s.pins + 1 else s.pins }
+
+/-- `rt_acr_wake_from_io` body: token, wake a parked actor, then drop the pin (recycling after a reaped owner). -/
+def deliver (s : State) : State :=
+  { s with ioDone := true, wakePending := s.wakePending - 1,
+           actor := if s.actor = .waitingIO then .ready else s.actor,
+           pins := if s.pinned then s.pins - 1 else s.pins,
+           descLive := if s.pinned ∧ s.actor = .exited ∧ s.pins = 1 then false else s.descLive }
+
+inductive Step : State → State → Prop where
+  /-- Link a reactor waiter (`rt_acr_reactor_wait_impl`); the first park is mandatory. -/
+  | begin (s : State) (run : s.actor = .running) (outside : s.parkWaitDone = true)
+      (released : s.completerOwns = false) :
+      Step s { s with waiterDone := false, completerOwns := true, parkWaitDone := false }
+  | consume (s : State) (run : s.actor = .running) (inside : s.parkWaitDone = false) (token : s.ioDone = true) :
+      Step s { s with parkWaitDone := true, ioDone := false }
+  | parkCommit (s : State) (run : s.actor = .running) (inside : s.parkWaitDone = false)
+      (noToken : s.ioDone = false) :
+      Step s { s with actor := .waitingIO }
+  /-- `while (load-acq w+56) == 0: park_wait_io`. -/
+  | repark (s : State) (run : s.actor = .running) (outside : s.parkWaitDone = true) (pending : s.waiterDone = false) :
+      Step s { s with parkWaitDone := false }
+  | dispatch (s : State) (ready : s.actor = .ready) :
+      Step s { s with actor := .running }
+  | completed (s : State) (owned : s.completerOwns = true) :
+      Step s (publish s)
+  /-- The completer's wake touches `act+64`/`act+216`/`act+8`/`act+16`: a use of the descriptor. -/
+  | deliverWake (s : State) (pending : 0 < s.wakePending) :
+      Step s (deliver s)
+  /-- The actor returns from the wait, runs to its end and is reaped: the owner reference drops and the
+      descriptor is recycled unless a completer still pins it. -/
+  | exit (s : State) (run : s.actor = .running) (outside : s.parkWaitDone = true) (done : s.waiterDone = true)
+      (released : s.completerOwns = false) :
+      Step s { s with actor := .exited, descLive := decide (0 < s.pins) }
+
+inductive Reachable : State → Prop where
+  | init (pinned stale : Bool) : Reachable { pinned := pinned, ioDone := stale }
+  | next {s t} : Reachable s → Step s t → Reachable t
+
+structure Inv (s : State) : Prop where
+  pinsMatch : s.pinned = true → s.pins = s.wakePending
+  liveUntilExit : s.actor ≠ .exited → s.descLive = true
+  exitedLive : s.pinned = true → s.actor = .exited → (s.descLive = true ↔ 0 < s.pins)
+  ownedNotExited : s.completerOwns = true → s.actor ≠ .exited
+
+private theorem step_inv {s t : State} (hi : Inv s) (st : Step s t) : Inv t := by
+  have ⟨pm, lu, el, one⟩ := hi
+  cases st <;> constructor <;> simp_all [publish, deliver] <;> (try omega) <;> (try split <;> simp_all <;> omega)
+
+/-- Pins track pending wakes exactly, and a descriptor is only recycled after its owner was reaped with no pin. -/
+theorem reachable_inv {s} (hs : Reachable s) : Inv s := by
+  induction hs with
+  | init pinned stale => constructor <;> simp
+  | next _ st ih => exact step_inv ih st
+
+/-- With the pin, every wake still in flight targets a live (never recycled) descriptor, even when the actor
+    consumed a stale token, returned, and was reaped before the wake ran. -/
+theorem pinned_wake_targets_live_descriptor {s} (hs : Reachable s) (pinned : s.pinned = true)
+    (pending : 0 < s.wakePending) : s.descLive = true := by
+  have ⟨pm, lu, el, _⟩ := reachable_inv hs
+  by_cases ex : s.actor = .exited
+  · exact (el pinned ex).2 (by rw [pm pinned]; exact pending)
+  · exact lu ex
+
+/-- Witness (pinned): the actor exits while a wake is still owed, and the pin keeps its descriptor alive. -/
+theorem pinned_exit_before_wake_reachable :
+    ∃ s, Reachable s ∧ s.pinned = true ∧ s.actor = .exited ∧ 0 < s.wakePending ∧ s.descLive = true := by
+  let s0 : State := { pinned := true, ioDone := true }
+  let s1 : State := { s0 with waiterDone := false, completerOwns := true, parkWaitDone := false }
+  let s2 : State := publish s1
+  let s3 : State := { s2 with parkWaitDone := true, ioDone := false }
+  have r1 : Reachable s1 := .next (.init true true) (.begin s0 rfl rfl rfl)
+  have r2 : Reachable s2 := .next r1 (.completed s1 rfl)
+  have r3 : Reachable s3 := .next r2 (.consume s2 rfl rfl rfl)
+  have r4 := Reachable.next r3 (.exit s3 rfl rfl rfl rfl)
+  exact ⟨_, r4, rfl, rfl, by decide, by decide⟩
+
+/-- Counterexample (unpinned #236 `rt_acr_wake_batch_on_worker`): a stale token lets the actor leave right after
+    the publication, exit and recycle its descriptor while the completer's wake is still owed. -/
+theorem unpinned_wake_can_target_recycled :
+    ∃ s, Reachable s ∧ s.pinned = false ∧ 0 < s.wakePending ∧ s.descLive = false := by
+  let s0 : State := { pinned := false, ioDone := true }
+  let s1 : State := { s0 with waiterDone := false, completerOwns := true, parkWaitDone := false }
+  let s2 : State := publish s1
+  let s3 : State := { s2 with parkWaitDone := true, ioDone := false }
+  have r1 : Reachable s1 := .next (.init false true) (.begin s0 rfl rfl rfl)
+  have r2 : Reachable s2 := .next r1 (.completed s1 rfl)
+  have r3 : Reachable s3 := .next r2 (.consume s2 rfl rfl rfl)
+  have r4 := Reachable.next r3 (.exit s3 rfl rfl rfl rfl)
+  exact ⟨_, r4, rfl, by decide, by decide⟩
+
+end IOPin
+
 namespace Handoff
 
 abbrev Actor := Nat

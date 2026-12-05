@@ -422,7 +422,7 @@ build/alien --acr --lib-dir lib -O2 --file tcp_echo.aln --run main
 
 ### HTTP/1.1 and Server-Sent Events (`lib/acr_http.aln`)
 
-Import `acr_http` to serve plain HTTP/1.1 with a supervised accept loop, one monitored green actor per connection, keep-alive, and exact/prefix routes. Use `acr-http-request`, `acr-http-get`, or `acr-http-post` to issue requests. For SSE, start a chunked response with `content-type: text/event-stream`, send framed event text with `acr-http-stream-chunk`, then return the result of `acr-http-stream-end` from the handler. The convenience client buffers the response body; it is not an incremental SSE client.
+Import `acr_http` to serve plain HTTP/1.1 with a supervised accept loop, one monitored green actor per connection, keep-alive, and exact/prefix routes. Use `acr-http-request`, `acr-http-get`, or `acr-http-post` to issue requests. For SSE, start a chunked response with `content-type: text/event-stream`, send framed event text with `acr-http-stream-chunk`, then return the result of `acr-http-stream-end` from the handler. The convenience client buffers the response body; it is not an incremental SSE client. Following RFC 9112 Section 6.1, an HTTP/1.0 request never receives `Transfer-Encoding`: its stream is written as a raw body that the server ends by closing the connection, and the client pool never reuses a connection after an HTTP/1.0 response that carried `Transfer-Encoding`.
 
 This example serves one SSE event over loopback and decodes the chunked response:
 
