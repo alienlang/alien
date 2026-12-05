@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 443 fns, 0 structs | 25 effectful]
+# [Alien pure view (python) | 452 fns, 0 structs | 26 effectful]
 # effects: sys-exec=24, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1477,7 +1477,7 @@ def xaf_collect_evars_items(items, acc):
         else:
             xs = al_at(nd, 1)
             hn = xaf_sym_low(xaf_item_node(head(xs)))
-            if (al_equal(hn, "module") and pairp(tail(xs))):
+            if ((al_equal(hn, "module") or al_truthy(xaf_trait_impl_head_p(hn))) and pairp(tail(xs))):
                 return xaf_collect_evars_items(tail(items), xaf_collect_evars_items(tail(tail(xs)), acc))
             elif ((al_equal(hn, "type") or
                     al_equal(hn, "struct") or
@@ -3004,6 +3004,17 @@ def xaf_cst_has_cmts_p(nd):
 def xaf_cst_node_cmts(nd):
     return reverse(xaf_cst_node_cmts_acc(nd, None))
 
+# Check whether a trait method declaration or an impl member definition in this file binds a name.
+# This set only ever blocks a fold (a call to such a name resolves to the method, not to a macro);
+# it is deliberately separate from `topdefs`, which `xaf-tmpl-sym-mod-unsafe-p` also reads to permit folds.
+# local
+def xaf_tim_shadowed_p(sym_2, bound):
+    if ((sym_2 is None) or (bound is None)):
+        return None
+    else:
+        m = bound.get("__xaf_tim_defs__")
+        return (al_bool((not (m is None))) and al_bool((not (m.get(sym_2) is None))))
+
 # Verify a core operator or target macro name is not shadowed by locals, top-level defs, or macros.
 def xaf_core_unshadowed_p(sym_2, bound, fctx):
     topdefs = al_at(fctx, 2)
@@ -3012,7 +3023,13 @@ def xaf_core_unshadowed_p(sym_2, bound, fctx):
         al_bool((bound.get(sym_2) is None)) and
         (
             al_bool((topdefs.get(sym_2) is None)) and
-            (al_bool((mcnts.get(sym_2) is None)) and al_bool((not al_truthy(xaf_has_mac_p(sym_2, bound)))))
+            (
+                al_bool((mcnts.get(sym_2) is None)) and
+                (
+                    al_bool((not al_truthy(xaf_tim_shadowed_p(sym_2, bound)))) and
+                    al_bool((not al_truthy(xaf_has_mac_p(sym_2, bound))))
+                )
+            )
         )
     )
 
@@ -3483,20 +3500,30 @@ def xaf_type_hdr_name(nd):
     else:
         return None
 
+# Resolve one generic header element to its type variable: bare `a` or constrained `(a Ord Show)`.
+# Returns nil for `!`-prefixed effect variables and anything that is not a type variable.
+# local
+def xaf_tparam_name(pn):
+    snd = (pn if al_truthy(xaf_is_sym_node(pn)) else ((lambda h: (h if al_truthy(xaf_is_sym_node(h)) else None))(xaf_item_node(head(al_at(pn, 1)))) if (al_eq(al_at(pn, 0), sym("list")) and pairp(al_at(pn, 1))) else None))
+    if (snd is None):
+        return None
+    else:
+        s = al_at(snd, 2)
+        if ((al_len(s) > 0) and (not al_num_eq(al_at(s, 0), 33))):
+            return s
+        else:
+            return None
+
 # Collect value type parameter names from a header list, skipping `!`-prefixed effect variables.
 def xaf_bind_tparams_map(pitems, bmap):
     if (pitems is None):
         return bmap
     else:
-        pn = xaf_item_node(head(pitems))
-        if (al_truthy(xaf_is_sym_node(pn)) and
-            al_truthy((
-                lambda s:
-                    (al_bool((al_len(s) > 0)) and al_bool((not al_num_eq(al_at(s, 0), 33))))
-            )(al_at(pn, 2)))):
-            return xaf_bind_tparams_map(tail(pitems), map_put(bmap, al_at(pn, 2), True))
-        else:
+        nm = xaf_tparam_name(xaf_item_node(head(pitems)))
+        if (nm is None):
             return xaf_bind_tparams_map(tail(pitems), bmap)
+        else:
+            return xaf_bind_tparams_map(tail(pitems), map_put(bmap, nm, True))
 
 # Collect generic value type parameter names from a parameterized `def`/`struct`/`data` header (excluding `!e` effect vars).
 def xaf_type_hdr_tparams(nd):
@@ -4326,6 +4353,60 @@ def xaf_t2_all_params_used_p(params, used):
     else:
         return None
 
+# Name bound by one `trait` or `impl` member: the head of a bodyless method declaration, or the
+# defined name of a `def`/`def-`/`defun`/`defun-local` member (plain or parameterized header).
+# local
+def xaf_trait_impl_member_name(nd):
+    if (not (al_eq(al_at(nd, 0), sym("list")) and pairp(al_at(nd, 1)))):
+        return None
+    else:
+        xs = al_at(nd, 1)
+        hn = xaf_sym_low(xaf_item_node(head(xs)))
+        if (hn is None):
+            return None
+        elif al_truthy(xaf_defun_head_p(hn)):
+            if pairp(tail(xs)):
+                return xaf_type_hdr_name(xaf_item_node(head(tail(xs))))
+            else:
+                return None
+        else:
+            return hn
+
+# Collect the member names declared by every `trait` and defined by every `impl` in a scope,
+# descending into inline modules, so folding never emits a call those methods would capture.
+# local
+def xaf_collect_trait_impl_defs(items, acc):
+    if (items is None):
+        return acc
+    else:
+        nd = xaf_item_node(head(items))
+        if (not (al_eq(al_at(nd, 0), sym("list")) and pairp(al_at(nd, 1)))):
+            return xaf_collect_trait_impl_defs(tail(items), acc)
+        else:
+            xs = al_at(nd, 1)
+            hn = xaf_sym_low(xaf_item_node(head(xs)))
+            if (al_equal(hn, "module") and pairp(tail(xs))):
+                return xaf_collect_trait_impl_defs(tail(items), xaf_collect_trait_impl_defs(tail(tail(xs)), acc))
+            elif (al_truthy(xaf_trait_impl_head_p(hn)) and pairp(tail(xs))):
+                return xaf_collect_trait_impl_defs(tail(items), xaf_collect_member_names(tail(tail(xs)), acc))
+            else:
+                return xaf_collect_trait_impl_defs(tail(items), acc)
+
+# Fold one trait/impl body into the shadow set, skipping members that declare no name.
+# local
+def xaf_collect_member_names(members, acc):
+    if (members is None):
+        return acc
+    else:
+        nm = xaf_trait_impl_member_name(xaf_item_node(head(members)))
+        return xaf_collect_member_names(tail(members), (acc if (nm is None) else map_put(acc, nm, True)))
+
+# Recognize the `trait` and `impl` declaration heads, whose headers and method declarations
+# are never expression sites for rewriting, folding, or discovery.
+# local
+def xaf_trait_impl_head_p(name):
+    return (al_equal(name, "trait") or al_equal(name, "impl"))
+
 # Reject top-level definition forms, quotes, and unquoted heads as Tier 2 template roots.
 def xaf_t2_bad_tmpl_head_p(hd):
     return (
@@ -4340,36 +4421,53 @@ def xaf_t2_bad_tmpl_head_p(hd):
                     lambda: (
                         lambda hn:
                             (
-                                al_equal(hn, "def") or
-                                (
-                                    al_equal(hn, "defun") or
-                                    (
-                                        al_equal(hn, "def-") or
-                                        (
-                                            al_equal(hn, "defun-local") or
-                                            (
-                                                al_equal(hn, "defmacro") or
-                                                (
-                                                    al_equal(hn, "defvar") or
-                                                    (
-                                                        al_equal(hn, "struct") or
-                                                        (
-                                                            al_equal(hn, "defstruct") or
-                                                            (
-                                                                al_equal(hn, "data") or
-                                                                (
-                                                                    al_equal(hn, "module") or
-                                                                    (
-                                                                        al_equal(hn, "import") or
-                                                                        (
-                                                                            al_equal(hn, "export") or
-                                                                            (
-                                                                                al_equal(hn, "extern-c") or
-                                                                                (
-                                                                                    al_equal(hn, "export-c") or
-                                                                                    (
-                                                                                        al_equal(hn, "quote") or
-                                                                                        (al_equal(hn, "quasiquote") or (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")))
+                                True
+                                if al_equal(hn, "def")
+                                else (
+                                    True
+                                    if al_equal(hn, "defun")
+                                    else (
+                                        True
+                                        if al_equal(hn, "def-")
+                                        else (
+                                            True
+                                            if al_equal(hn, "defun-local")
+                                            else (
+                                                True
+                                                if al_equal(hn, "defmacro")
+                                                else (
+                                                    True
+                                                    if al_equal(hn, "defvar")
+                                                    else (
+                                                        True
+                                                        if al_equal(hn, "struct")
+                                                        else (
+                                                            True
+                                                            if al_equal(hn, "defstruct")
+                                                            else (
+                                                                True
+                                                                if al_equal(hn, "data")
+                                                                else (
+                                                                    True
+                                                                    if al_equal(hn, "module")
+                                                                    else (
+                                                                        True
+                                                                        if al_equal(hn, "import")
+                                                                        else (
+                                                                            True
+                                                                            if al_equal(hn, "export")
+                                                                            else (
+                                                                                True
+                                                                                if al_equal(hn, "extern-c")
+                                                                                else (
+                                                                                    True
+                                                                                    if al_equal(hn, "export-c")
+                                                                                    else al_or(
+                                                                                        xaf_trait_impl_head_p(hn),
+                                                                                        lambda: (
+                                                                                            al_equal(hn, "quote") or
+                                                                                            (al_equal(hn, "quasiquote") or (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")))
+                                                                                        )
                                                                                     )
                                                                                 )
                                                                             )
@@ -5180,6 +5278,7 @@ def xaf_try_one_t2_core(spec, nd, bound, fctx, skip_tmpl_int, file_has_int, site
     params = al_at(spec, 2)
     tmpl = al_at(spec, 3)
     if ((not (bound.get(m_low) is None)) or
+        al_truthy(xaf_tim_shadowed_p(m_low, bound)) or
         al_truthy(al_at(fctx, 7)) or
         al_truthy(xaf_t1_uses_name_p(al_at(fctx, 0), m_low)) or
         (m_low in al_at(fctx, 5))):
@@ -5641,6 +5740,39 @@ def xaf_skip_defun_contracts(rest, acc):
     else:
         return (reverse(acc), rest)
 
+# Transform only the member definitions (`def`, `def-`, `defun`, `defun-local`, fixed-arity or
+# rest-symbol) of a `trait` or `impl` body; headers and bodyless declarations keep their source form.
+# local
+def xaf_xform_trait_members(items, bound, flags, acc, any_chg):
+    if (items is None):
+        return (any_chg, reverse(acc))
+    else:
+        it = head(items)
+        nd = xaf_item_node(it)
+        xs = (al_at(nd, 1) if (al_eq(al_at(nd, 0), sym("list")) and pairp(al_at(nd, 1))) else None)
+        defp = (
+            (
+                al_bool((xaf_list_len(xs) >= 3))
+                if al_truthy(xaf_defun_head_p(xaf_sym_low(xaf_item_node(head(xs)))))
+                else None
+            )
+            if (not (xs is None))
+            else None
+        )
+        if (defp is None):
+            return xaf_xform_trait_members(tail(items), bound, flags, cons(it, acc), any_chg)
+        else:
+            chg, nd2 = xaf_xform_node(nd, bound, flags)
+            it2 = (xaf_item_with_node(it, nd2) if al_truthy(chg) else it)
+            return xaf_xform_trait_members(tail(items), bound, flags, cons(it2, acc), (any_chg if al_truthy(any_chg) else chg))
+
+# Declaration-level handler for `(trait (C a) ...)` and `(impl (C T) ...)`: never rewrite or fold the
+# form itself, its constraint header, or a method declaration; only descend into member definition bodies.
+# local
+def xaf_xform_trait_impl_form(nd, items, bound, flags):
+    chg, ms = xaf_xform_trait_members(tail(tail(items)), bound, flags, None, None)
+    return xaf_ret_list_if(chg, cons(head(items), cons(head(tail(items)), ms)), al_at(nd, 2), nd)
+
 # Top-level CST node transformer; folds discovered templates in preorder before descending.
 def xaf_xform_node(nd, bound, flags):
     if (al_truthy(al_at(flags, 5)) and al_eq(al_at(nd, 0), sym("list")) and pairp(al_at(nd, 1))):
@@ -5815,6 +5947,13 @@ def xaf_xform_node_inner(nd, bound, flags):
                     elif al_equal(__xar_case_k, 105):
                         if al_equal(hn, "if"):
                             return xaf_xform_if_form(nd, bound, flags)
+                        elif (al_equal(hn, "impl") and (bound.get(hn) is None) and (xaf_list_len(items) >= 2)):
+                            return xaf_xform_trait_impl_form(nd, items, bound, flags)
+                        else:
+                            return xaf_xform_call_default(nd, items, bound, flags)
+                    elif al_equal(__xar_case_k, 116):
+                        if (al_equal(hn, "trait") and (bound.get(hn) is None) and (xaf_list_len(items) >= 2)):
+                            return xaf_xform_trait_impl_form(nd, items, bound, flags)
                         else:
                             return xaf_xform_call_default(nd, items, bound, flags)
                     elif al_equal(__xar_case_k, 99):
@@ -6279,8 +6418,12 @@ def xaf_emit_node(src, nd, col):
                     hdr_s = xaf_emit_defun_hdr(src, lhdr, col, hdr_col)
                     rest_s = ("" if (lbody is None) else ("\n" + xaf_emit_lines_loop(src, lbody, al_wrap((col + 2)), None)))
                     return xaf_emit_close(("(" + hd_s + " " + ps_s + hdr_s + rest_s), trail, al_wrap((col + 2)))
-                elif ((al_equal(hn, "case") or al_equal(hn, "match") or al_equal(hn, "module")) and
-                    pairp(args) and
+                elif (pairp(args) and
+                    (al_equal(hn, "case") or
+                        al_equal(hn, "match") or
+                        al_equal(hn, "module") or
+                        (al_truthy(xaf_trait_impl_head_p(hn)) and
+                            al_eq(al_at(xaf_item_node(head(args)), 0), sym("list")))) and
                     (not al_truthy(xaf_item_has_cmts_p(head(args))))):
                     a0_s = xaf_emit_item_body(src, head(args), (col + al_len(hn) + 2))
                     rest_s = (
@@ -6800,7 +6943,9 @@ def xaf_format_parsed(src: str, flags: list[Any], items, trail):
     if al_truthy(al_vec_get_or(flags, 4, None)):
         fctx0 = xaf_build_fold_ctx_init(items, None, None)
         aconf = xaf_collect_alias_conflicts(items, mmods, {})
-        b1 = map_put(map_put(map_put(map_put(b0, "__xaf_mmods__", mmods), "__xaf_mexports__", mexports), "__xaf_file_topdefs__", al_at(fctx0, 2)), "__xaf_fold_ctx__", fctx0)
+        tim = xaf_collect_trait_impl_defs(items, {})
+        b0t = (b0 if al_num_eq(al_len(tim), 0) else map_put(b0, "__xaf_tim_defs__", tim))
+        b1 = map_put(map_put(map_put(map_put(b0t, "__xaf_mmods__", mmods), "__xaf_mexports__", mexports), "__xaf_file_topdefs__", al_at(fctx0, 2)), "__xaf_fold_ctx__", fctx0)
         chg, items2 = xaf_xform_scope_items(items, b1, flags, mmods, mexports, aconf, None, None)
         if (not al_truthy(chg)):
             return (True, None, src)
@@ -7364,7 +7509,7 @@ def xaf_disc_push_thread_steps(rsteps, bound, fctx, stk):
         else:
             return xaf_disc_push_thread_steps(tail(rsteps), bound, fctx, stk)
 
-# Skip non-expression forms, quotes, contracts, defs, and user/Tier-1 macros during discovery site extraction.
+# Skip non-expression forms, quotes, contracts, defs, trait/impl declarations, and user/Tier-1 macros during discovery site extraction.
 def xaf_disc_skip_form_p(hn, bound):
     return (
         True
@@ -7438,7 +7583,10 @@ def xaf_disc_skip_form_p(hn, bound):
                                                                                                 else (
                                                                                                     True
                                                                                                     if al_equal(hn, "defun-local")
-                                                                                                    else al_or(xaf_is_user_mac_p(hn, bound), lambda: xaf_is_t1_active_head_p(hn, bound))
+                                                                                                    else al_or(
+                                                                                                        (al_bool((bound.get(hn) is None)) if al_truthy(xaf_trait_impl_head_p(hn)) else None),
+                                                                                                        lambda: al_or(xaf_is_user_mac_p(hn, bound), lambda: xaf_is_t1_active_head_p(hn, bound))
+                                                                                                    )
                                                                                                 )
                                                                                             )
                                                                                         )
@@ -9810,6 +9958,60 @@ def xaf_run_wave_t9b_self_tests():
             )(*(xaf_discover_sources([cons("t9b.aln", s_disc)], dcfg_low)))
     )(("(struct (Router !e) (id i64))\n" + "(type (RouteOf a !e) (Route a i64 !e))\n" + "(type U1 (vec (f64-vec 4) 3))\n" + "(type U2 (vec (f64-vec 4) 3))\n" + "(type U3 (vec (f64-vec 4) 3))\n" + "(type U4 (vec (f64-vec 4) 3))\n" + "(def f1 ((x (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at x 0))\n" + "(def f2 ((x (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at x 0))\n" + "(def f3 ((x (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at x 0))\n" + "(def f4 ((x (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at x 0))\n" + "(def g (p)\n" + "  (list\n" + "    (lambda ((a (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at a 0))\n" + "    (lambda ((b (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at b 0))\n" + "    (lambda ((c (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at c 0))\n" + "    (lambda ((d (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at d 0))))\n")), xaf_st_case("t9b-t2-allow-valid-static-sized-vec-effect-arg", ("(struct (Router !e) (id i64))\n" + "(struct Board (cells (f64-vec 4)))\n" + "(defmacro mk-cells (v) `(lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ ,v 2))))\n" + "(defmacro mk-tags (v) `(lambda ((ts (vec str 3))) -> (vec str 3) (if (len ts) ts ,v)))\n" + "(defmacro mk-grid (v) `(lambda ((g (vec (vec i64 2) 3))) -> i64 (+ (len g) (+ ,v 2))))\n" + "(defmacro mk-let (v) `(let (((cs (f64-vec 4)) (Board-cells ,v))) (len cs)))\n" + "(defmacro mk-rest (v) `(lambda ((a i64) &rest (xs (list (u8-vec 8)))) -> i64 (+ (+ a (len xs)) (+ ,v 2))))\n" + "(defmacro mk-eff (v) `(lambda ((r (Router !io))) -> (Router !io) (if ,v r r)))\n" + "(defmacro mk-evar (v) `(lambda ((r (Router !e))) -> i64 (+ (Router-id r) (+ ,v 2))))\n" + "(def f (b q)\n" + "  (list\n" + "    (lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ 9 2)))\n" + "    (lambda ((ts (vec str 3))) -> (vec str 3) (if (len ts) ts q))\n" + "    (lambda ((g (vec (vec i64 2) 3))) -> i64 (+ (len g) (+ 9 2)))\n" + "    (let (((cs (f64-vec 4)) (Board-cells b))) (len cs))\n" + "    (lambda ((a i64) &rest (xs (list (u8-vec 8)))) -> i64 (+ (+ a (len xs)) (+ 9 2)))\n" + "    (lambda ((r (Router !io))) -> (Router !io) (if q r r))\n" + "    (lambda ((r (Router !e))) -> i64 (+ (Router-id r) (+ 9 2)))))\n"), ("(struct (Router !e) (id i64))\n" + "(struct Board (cells (f64-vec 4)))\n" + "(defmacro mk-cells (v) `(lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ ,v 2))))\n" + "(defmacro mk-tags (v) `(lambda ((ts (vec str 3))) -> (vec str 3) (if (len ts) ts ,v)))\n" + "(defmacro mk-grid (v) `(lambda ((g (vec (vec i64 2) 3))) -> i64 (+ (len g) (+ ,v 2))))\n" + "(defmacro mk-let (v) `(let (((cs (f64-vec 4)) (Board-cells ,v))) (len cs)))\n" + "(defmacro mk-rest (v) `(lambda ((a i64) &rest (xs (list (u8-vec 8)))) -> i64 (+ (+ a (len xs)) (+ ,v 2))))\n" + "(defmacro mk-eff (v) `(lambda ((r (Router !io))) -> (Router !io) (if ,v r r)))\n" + "(defmacro mk-evar (v) `(lambda ((r (Router !e))) -> i64 (+ (Router-id r) (+ ,v 2))))\n" + "(def f (b q)\n" + "  (list (mk-cells 9)\n" + "    (mk-tags q)\n" + "    (mk-grid 9)\n" + "    (mk-let b)\n" + "    (mk-rest 9)\n" + "    (mk-eff q)\n" + "    (mk-evar 9)))\n"), all_fold), xaf_st_unchanged("t9b-t2-reject-unquoted-length-and-modlocal", ("(module m\n" + "  (export run)\n" + "  (type MyTy str)\n" + "  (defmacro m-unq-len (n v) `(lambda ((xs (vec i64 ,n))) (+ (+ (len xs) 1) (+ ,v 2))))\n" + "  (defmacro m-unq-elem (ty v) `(lambda ((xs (vec ,ty 3))) (+ (+ (len xs) 1) (+ ,v 2))))\n" + "  (defmacro m-mod-vec (v) `(lambda ((xs (vec MyTy 3))) (+ (+ (len xs) 1) (+ ,v 2))))\n" + "  (defmacro m-mod-cells (v) `(let (((cs (f64-vec 4)) (make-cells MyTy))) (+ (len cs) (+ ,v 2))))\n" + "  (def (run MyTy) ((p MyTy)) -> i64\n" + "    (list\n" + "      (lambda ((xs (vec i64 3))) (+ (+ (len xs) 1) (+ 9 2)))\n" + "      (lambda ((xs (vec MyTy 3))) (+ (+ (len xs) 1) (+ 9 2)))\n" + "      (let (((cs (f64-vec 4)) (make-cells MyTy))) (+ (len cs) (+ 9 2))))))\n"), all_fold), xaf_st_case("t9b-effect-var-arg-not-unique-thread", ("(struct (Router !e) (id i64))\n" + "(type (RouteOf a !e) (Route a i64 !e))\n" + "(struct (Route v w !e) (k v) (val w))\n" + "(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(def f-cells ((c (f64-vec 4))) -> (f64-vec 4)\n" + "  (let* ((a (step1 c)) (b (step2 a))) (step3 b)))\n" + "(def f-grid ((g (vec (vec i64 2) 3))) -> (vec (vec i64 2) 3)\n" + "  (let* ((a (step1 g)) (b (step2 a))) (step3 b)))\n" + "(def f-router ((r (Router !io))) -> (Router !io)\n" + "  (let* ((a (step1 r)) (b (step2 a))) (step3 b)))\n" + "(def f-alias ((r (RouteOf str !io))) -> (RouteOf str !io)\n" + "  (let* ((a (step1 r)) (b (step2 a))) (step3 b)))\n" + "(def f-uniq ((v (!vec i64))) -> (!vec i64)\n" + "  (let* ((a (step1 v)) (b (step2 a))) (step3 b)))\n"), ("(struct (Router !e) (id i64))\n" + "(type (RouteOf a !e) (Route a i64 !e))\n" + "(struct (Route v w !e) (k v) (val w))\n" + "(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(def f-cells ((c (f64-vec 4))) -> (f64-vec 4)\n" + "  (->> c\n" + "    step1\n" + "    step2\n" + "    step3))\n" + "(def f-grid ((g (vec (vec i64 2) 3))) -> (vec (vec i64 2) 3)\n" + "  (->> g\n" + "    step1\n" + "    step2\n" + "    step3))\n" + "(def f-router ((r (Router !io))) -> (Router !io)\n" + "  (->> r\n" + "    step1\n" + "    step2\n" + "    step3))\n" + "(def f-alias ((r (RouteOf str !io))) -> (RouteOf str !io)\n" + "  (->> r\n" + "    step1\n" + "    step2\n" + "    step3))\n" + "(def f-uniq ((v (!vec i64))) -> (!vec i64)\n" + "  (->> (step1 v)\n" + "    step2\n" + "    step3))\n"), all))
 
+# Wave T9C self-tests: `trait`/`impl` declarations and constrained generic headers stay byte-exact,
+# lay out one member per line when rebuilt, and are never folded or discovered as macro call sites.
+# !caps: (!io !fs !exec)
+def xaf_run_wave_t9c_self_tests():
+    all = [True, True, True, True, None, None]
+    all_fold = [True, True, True, True, True, None]
+    fold_disc = [None, None, None, None, True, True]
+    dcfg_low = [True, "auto-mac-", 1, 15, None]
+    dcfg_ho = [True, "auto-mac-", 1, 15, True]
+    s_canon = (";; Total ordering over one type.\n" + "(trait (Ord a)\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (eqv ((x a) (y a)) -> bool))\n" + "\n" + ";; Machine integers order by value.\n" + "(impl (Ord i64)\n" + "  (def cmp ((x i64) (y i64)) -> i64\n" + "    (cond\n" + "      ((fx< x y) -1)\n" + "      ((fx> x y) 1)\n" + "      (t 0)))\n" + "  (def- eqv ((x i64) (y i64)) -> bool (fx= x y)))\n" + "\n" + ";; Pick the larger of two ordered values, tagging the comparison.\n" + "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a !e\n" + "  (if (fx> (cmp x y) 0) x y))\n" + "\n" + ";; Equality over one constrained type variable.\n" + "(def (same (a Eq)) ((x a) (y a)) -> bool\n" + "  (eqv x y))\n")
+    s_messy_impl = ("(trait (Ord a)\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (eqv ((x a) (y a)) -> bool))\n" + "\n" + "(impl (Ord i64)\n" + "       (def cmp ((x i64) (y i64)) -> i64 (if (fx< x y) -1 (if (fx> x y) 1 0)))\n" + "    (def eqv ((x i64) (y i64)) -> bool (fx= x y)))\n")
+    s_messy_impl_out = ("(trait (Ord a)\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (eqv ((x a) (y a)) -> bool))\n" + "\n" + "(impl (Ord i64)\n" + "  (def cmp ((x i64) (y i64)) -> i64\n" + "    (cond\n" + "      ((fx< x y) -1)\n" + "      ((fx> x y) 1)\n" + "      (t 0)))\n" + "  (def eqv ((x i64) (y i64)) -> bool (fx= x y)))\n")
+    s_trait_impl_macros = ("(defmacro cmp-sig (r)\n" + "  `(cmp ((x a) (y a)) -> ,r))\n" + "(defmacro ord-of (k)\n" + "  `(Ord (map ,k i64)))\n" + "(trait (Ord a)\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (eqv ((x a) (y a)) -> bool))\n" + "(impl (Ord (map str i64))\n" + "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n" + "(def mirror (f)\n" + "  (list (f (cmp ((x a) (y a)) -> i64)) (f (Ord (map str i64)))))\n")
+    s_trait_impl_macros_out = ("(defmacro cmp-sig (r)\n" + "  `(cmp ((x a) (y a)) -> ,r))\n" + "(defmacro ord-of (k)\n" + "  `(Ord (map ,k i64)))\n" + "(trait (Ord a)\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (eqv ((x a) (y a)) -> bool))\n" + "(impl (Ord (map str i64))\n" + "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n" + "(def mirror (f)\n" + "  (list (f (cmp-sig i64)) (f (ord-of str))))\n")
+    s_disc_trait = ("(trait (Ord a)\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (eqv ((x a) (y a)) -> bool))\n" + "(trait (Eq a)\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (eqv ((x a) (y a)) -> bool))\n" + "(impl (Ord i64)\n" + "  (def c1 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3)))\n" + "  (def c2 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3))))\n")
+    s_disc_def = ("(def c1 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3)))\n" + "(def c2 ((x i64) (y i64)) -> i64 (list (+ (* x 7) 3) (+ (* y 7) 3) (+ (* x 7) 3)))\n")
+    return xaf_all_pass(xaf_st_unchanged("t9c-trait-impl-constrained-headers-stable", s_canon, all), xaf_st_unchanged("t9c-trait-impl-constrained-headers-stable-fold", s_canon, all_fold), xaf_st_case("t9c-impl-members-reindent-one-per-line", s_messy_impl, s_messy_impl_out, all), xaf_st_case("t9c-trait-member-never-collapsed-inline", "(trait (Sh a) (def shw ((x a)) -> str (let ((p (pre x))) (let ((q (post p))) (str q)))))\n", ("(trait (Sh a)\n" + "  (def shw ((x a)) -> str\n" + "    (->> x\n" + "      pre\n" + "      post\n" + "      str)))\n"), all), xaf_st_case("t9c-long-trait-impl-header-stays-on-head-line", ("(impl (Ordering (map str (vec (pair i64 i64) 32)) (list str) i64 bool f64)\n" + "       (def cmp ((x i64) (y i64)) -> i64 (if (fx< x y) -1 (if (fx> x y) 1 0))))\n" + "(trait (Ordering (vvvvvvvvvvvvvvvvvvvvvvvvvvvv a) (wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww b) c)\n" + "    (def cmp ((x a) (y b)) -> i64 (let ((p (pre x))) (let ((q (post p))) (fin q)))))\n"), ("(impl (Ordering (map str (vec (pair i64 i64) 32)) (list str) i64 bool f64)\n" + "  (def cmp ((x i64) (y i64)) -> i64\n" + "    (cond\n" + "      ((fx< x y) -1)\n" + "      ((fx> x y) 1)\n" + "      (t 0))))\n" + "(trait (Ordering (vvvvvvvvvvvvvvvvvvvvvvvvvvvv a) (wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww b) c)\n" + "  (def cmp ((x a) (y b)) -> i64\n" + "    (->> x\n" + "      pre\n" + "      post\n" + "      fin)))\n"), all), xaf_st_case("t9c-constrained-header-kept-on-def-line", ("(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a !e\n" + "  (let ((c (cmp x y)))\n" + "    (let ((d (sign c)))\n" + "      (if (fx> d 0) x y))))\n" + "(def (same (a Eq)) ((x a) (y a)) -> bool\n" + "  (let ((u (norm x)))\n" + "    (let ((v (norm y)))\n" + "      (eqv u v))))\n"), ("(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a !e\n" + "  (let* ((c (cmp x y))\n" + "         (d (sign c)))\n" + "    (if (fx> d 0) x y)))\n" + "(def (same (a Eq)) ((x a) (y a)) -> bool\n" + "  (let* ((u (norm x))\n" + "         (v (norm y)))\n" + "    (eqv u v)))\n"), all), (
+        lambda okf1, chgf1, outf1:
+            (
+                lambda okf2, chgf2, outf2:
+                    (
+                        lambda okf3, chgf3, outf3:
+                            (
+                                (print("  [PASS] t9c-format-twice-equals-once"), True)[-1]
+                                if (al_truthy(okf1) and
+                                    al_truthy(okf2) and
+                                    al_truthy(okf3) and
+                                    (not al_equal(outf1, s_messy_impl)) and
+                                    al_equal(outf2, outf1) and
+                                    al_equal(outf3, outf1))
+                                else (print(("[FAIL] t9c-format-twice-equals-once:\n" + outf1 + "\n--\n" + outf2)), None)[-1]
+                            )
+                    )(*(xaf_format_source(outf2, all)))
+            )(*(xaf_format_source(outf1, all)))
+    )(*(xaf_format_source(s_messy_impl, all))), xaf_st_case("t9c-no-false-fold-macros-trait-impl", s_trait_impl_macros, s_trait_impl_macros_out, all_fold), xaf_st_case("t9c-no-false-fold-discovered-trait-impl", s_trait_impl_macros, s_trait_impl_macros_out, fold_disc), xaf_st_unchanged("t9c-no-fold-whole-trait-impl-form", ("(defmacro mk-impl (b)\n" + "  `(impl (Ord i64)\n" + "     (def cmp ((x i64) (y i64)) -> i64 ,b)))\n" + "(defmacro mk-trait (nm)\n" + "  `(trait (,nm a)\n" + "     (cmp ((x a) (y a)) -> i64)\n" + "     (eqv ((x a) (y a)) -> bool)))\n" + "(impl (Ord i64)\n" + "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n" + "(trait (Ord a)\n" + "  (cmp ((x a) (y a)) -> i64)\n" + "  (eqv ((x a) (y a)) -> bool))\n"), all_fold), xaf_st_case("t9c-tier2-still-folds-impl-member-body", ("(defmacro inc1 (x)\n" + "  `(+ (* ,x 2) 1))\n" + "(def top-use ((n i64)) -> i64\n" + "  (+ (* n 2) 1))\n" + "(impl (Ord i64)\n" + "  (def cmp ((x i64) (y i64)) -> i64\n" + "    (+ (* x 2) 1)))\n"), ("(defmacro inc1 (x)\n" + "  `(+ (* ,x 2) 1))\n" + "(def top-use ((n i64)) -> i64\n" + "  (inc1 n))\n" + "(impl (Ord i64)\n" + "  (def cmp ((x i64) (y i64)) -> i64\n" + "    (inc1 x)))\n"), all_fold), (
+        lambda okd1, outd1, topd1:
+            (
+                lambda okd2, outd2, topd2:
+                    (
+                        lambda okd3, outd3, topd3:
+                            (
+                                (print("  [PASS] t9c-no-false-discover-macros-and-ho"), True)[-1]
+                                if (al_truthy(okd1) and
+                                    (topd1 is None) and
+                                    al_truthy(okd2) and
+                                    (topd2 is None) and
+                                    al_truthy(okd3) and
+                                    al_num_eq(xaf_list_len(topd3), 1))
+                                else (print(("[FAIL] t9c-no-false-discover-macros-and-ho:\n" + outd1 + "\n" + outd2 + "\n" + outd3)), None)[-1]
+                            )
+                    )(*(xaf_discover_sources([cons("t9c-def.aln", s_disc_def)], dcfg_low)))
+            )(*(xaf_discover_sources([cons("t9c-trait.aln", s_disc_trait)], dcfg_ho)))
+    )(*(xaf_discover_sources([cons("t9c-trait.aln", s_disc_trait)], dcfg_low))), xaf_st_case("t9c-constrained-tparam-is-not-unique", ("(import other/mod)\n" + "(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(def (f-plain a) ((c a)) -> a\n" + "  (let* ((p (step1 c)) (q (step2 p))) (step3 q)))\n" + "(def (f-constrained (a Ord Eq) !e) ((c a)) -> a !e\n" + "  (let* ((p (step1 c)) (q (step2 p))) (step3 q)))\n"), ("(import other/mod)\n" + "(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(def (f-plain a) ((c a)) -> a\n" + "  (->> c\n" + "    step1\n" + "    step2\n" + "    step3))\n" + "(def (f-constrained (a Ord Eq) !e) ((c a)) -> a !e\n" + "  (->> c\n" + "    step1\n" + "    step2\n" + "    step3))\n"), all), xaf_st_case("t9c-no-fold-t1-shadowed-by-trait-method", ("(import macros)\n" + "(trait (Guard a) (when ((x a)) -> a))\n" + "(impl (Guard i64) (def when ((x i64)) -> i64 x))\n" + "(def (use-it (a Guard)) ((x a)) -> a\n" + "  (if (fx> 1 0) (when x) nil))\n" + "(def (other (a Guard)) ((x a)) -> a\n" + "  (let ((v (lookup x)))\n" + "    (if v (+ v 1) 0)))\n"), ("(import macros)\n" + "(trait (Guard a) (when ((x a)) -> a))\n" + "(impl (Guard i64) (def when ((x i64)) -> i64 x))\n" + "(def (use-it (a Guard)) ((x a)) -> a\n" + "  (if (fx> 1 0) (when x) nil))\n" + "(def (other (a Guard)) ((x a)) -> a\n" + "  (if-let (v (lookup x))\n" + "    (+ v 1)\n" + "    0))\n"), all_fold), xaf_st_case("t9c-fold-t1-when-no-trait-shadow", ("(import macros)\n" + "(trait (Guard a) (grd ((x a)) -> a))\n" + "(impl (Guard i64) (def grd ((x i64)) -> i64 x))\n" + "(def (use-it (a Guard)) ((x a)) -> a\n" + "  (if (fx> 1 0) (grd x) nil))\n"), ("(import macros)\n" + "(trait (Guard a) (grd ((x a)) -> a))\n" + "(impl (Guard i64) (def grd ((x i64)) -> i64 x))\n" + "(def (use-it (a Guard)) ((x a)) -> a\n" + "  (when (fx> 1 0) (grd x)))\n"), all_fold), xaf_st_case("t9c-no-fold-t2-macro-shadowed-by-impl-method", ("(defmacro cmp (x y)\n" + "  `(+ (* ,x 2) ,y))\n" + "(defmacro inc1 (x)\n" + "  `(+ (* ,x 3) 1))\n" + "(trait (Ord a)\n" + "  (cmp ((x a) (y a)) -> i64))\n" + "(impl (Ord i64)\n" + "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n" + "(def (use-it (a Ord)) ((x i64) (y i64)) -> i64\n" + "  (list (+ (* x 2) y) (+ (* y 3) 1)))\n"), ("(defmacro cmp (x y)\n" + "  `(+ (* ,x 2) ,y))\n" + "(defmacro inc1 (x)\n" + "  `(+ (* ,x 3) 1))\n" + "(trait (Ord a)\n" + "  (cmp ((x a) (y a)) -> i64))\n" + "(impl (Ord i64)\n" + "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n" + "(def (use-it (a Ord)) ((x i64) (y i64)) -> i64\n" + "  (list (+ (* x 2) y) (inc1 y)))\n"), all_fold), xaf_st_unchanged("t9c-no-fold-t2-shadowed-by-module-trait-method", ("(defmacro cmp (x y)\n" + "  `(+ (* ,x 2) ,y))\n" + "(module m\n" + "  (trait (Ord a)\n" + "    (cmp ((x a) (y a)) -> i64))\n" + "  (def use-m ((x i64) (y i64)) -> i64\n" + "    (+ (* x 2) y)))\n" + "(def use-top ((x i64) (y i64)) -> i64\n" + "  (+ (* x 2) y))\n"), all_fold), xaf_st_case("t9c-lexically-bound-trait-impl-names-still-formatted", ("(def uses-trait-var () -> i64\n" + "  (let ((trait (lambda (x y) (fx+ x y)))\n" + "        (impl (lambda (x y) (fx* x y))))\n" + "    (let ((a (trait 1 (if (fx> 2 1) 3 (if (fx> 1 0) 4 5)))))\n" + "      (impl a 2))))\n"), ("(def uses-trait-var () -> i64\n" + "  (let* ((trait (lambda (x y) (fx+ x y)))\n" + "         (impl (lambda (x y) (fx* x y)))\n" + "         (a\n" + "           (trait 1\n" + "             (cond\n" + "               ((fx> 2 1) 3)\n" + "               ((fx> 1 0) 4)\n" + "               (t 5)))))\n" + "    (impl a 2)))\n"), all), xaf_st_case("t9c-impl-member-spellings-and-rest-params", ("(impl (Ex i64)\n" + "  (def m1 ((x i64)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q))))\n" + "  (def- m2 ((x i64)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q))))\n" + "  (defun m3 ((x i64)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q))))\n" + "  (defun-local m4 ((x i64)) -> i64 (let ((p (f1 x))) (let ((q (f2 p))) (f3 q))))\n" + "  (def m5 args (let ((p (f1 args))) (let ((q (f2 p))) (f3 q)))))\n"), ("(impl (Ex i64)\n" + "  (def m1 ((x i64)) -> i64\n" + "    (->> x\n" + "      f1\n" + "      f2\n" + "      f3))\n" + "  (def- m2 ((x i64)) -> i64\n" + "    (->> x\n" + "      f1\n" + "      f2\n" + "      f3))\n" + "  (defun m3 ((x i64)) -> i64\n" + "    (->> x\n" + "      f1\n" + "      f2\n" + "      f3))\n" + "  (defun-local m4 ((x i64)) -> i64\n" + "    (->> x\n" + "      f1\n" + "      f2\n" + "      f3))\n" + "  (def m5 args\n" + "    (->> args\n" + "      f1\n" + "      f2\n" + "      f3)))\n"), all), xaf_st_case("t9c-impl-member-effect-var-not-unique", ("(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(impl (Ord i64)\n" + "  (def (cmp !e) ((r (Box !e))) -> (Box !e) !e\n" + "    (let* ((p (step1 r)) (q (step2 p))) (step3 q))))\n"), ("(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(impl (Ord i64)\n" + "  (def (cmp !e) ((r (Box !e))) -> (Box !e) !e\n" + "    (->> r\n" + "      step1\n" + "      step2\n" + "      step3)))\n"), all))
+
 # Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 # !caps: (!io !fs !exec !try)
 def xaf_run_self_test():
@@ -9965,9 +10167,9 @@ def xaf_run_self_test():
         )
         if al_truthy(xaf_st_case("preserve-shebang-line-on-rewrite", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all))
         else None
-    ), xaf_st_atomic_guards(), xaf_st_shebang_eof_stdout(), xaf_st_cli_discovery_modes(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests(), xaf_run_wave2_typing_self_tests(), xaf_run_n08_n09_self_tests(), xaf_run_wave_t7_self_tests(), xaf_run_wave_t9a_self_tests(), xaf_run_wave_t9b_self_tests())
+    ), xaf_st_atomic_guards(), xaf_st_shebang_eof_stdout(), xaf_st_cli_discovery_modes(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests(), xaf_run_wave2_typing_self_tests(), xaf_run_n08_n09_self_tests(), xaf_run_wave_t7_self_tests(), xaf_run_wave_t9a_self_tests(), xaf_run_wave_t9b_self_tests(), xaf_run_wave_t9c_self_tests())
     if al_truthy(ok):
-        print("[PASS] alien-fmt self-test: 199/199 cases passed")
+        print("[PASS] alien-fmt self-test: 220/220 cases passed")
         return 0
     else:
         print("[FAIL] alien-fmt self-test failed")
