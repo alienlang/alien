@@ -494,7 +494,7 @@ def xa_obj_wasm_emit(spec):
     a9 = xa_obj_wasm_section(9, xa_obj_wasm_enc_elems(elems, xa_obj_wasm_uleb(xa_obj_wasm_len(elems), None)), al_bool((not (elems is None))), a8)
     a10 = xa_obj_wasm_section(10, xa_obj_wasm_enc_code(funcs, xa_obj_wasm_uleb(xa_obj_wasm_len(funcs), None)), al_bool((not (funcs is None))), a9)
     a11 = xa_obj_wasm_section(11, xa_obj_wasm_enc_datas(datas, xa_obj_wasm_uleb(xa_obj_wasm_len(datas), None)), al_bool((not (datas is None))), a10)
-    a12 = (
+    __th_1 = (
         a11
         if (names is None)
         else (
@@ -508,8 +508,8 @@ def xa_obj_wasm_emit(spec):
                 )(xa_obj_wasm_bs(reverse(sub), xa_obj_wasm_uleb(xa_obj_wasm_len(sub), [1])))
         )(xa_obj_wasm_enc_fnames(names, 0, xa_obj_wasm_uleb(xa_obj_wasm_len(names), None)))
     )
-    a13 = xa_obj_wasm_enc_customs(customs, a12)
-    return reverse(a13)
+    __th_2 = xa_obj_wasm_enc_customs(customs, __th_1)
+    return reverse(__th_2)
 
 # Append custom sections (name, raw string payload).
 def xa_obj_wasm_enc_customs(cs, acc):

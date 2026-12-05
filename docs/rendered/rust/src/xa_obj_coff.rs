@@ -105,12 +105,13 @@ pub fn xa_obj_coff_push_sym(name: Val, val: Val, sec_num: Val, sym_type: Val, sc
 /// Push one 18-byte COFF Auxiliary Section Definition record (IMAGE_AUX_SYMBOL_SECTION).
 pub fn xa_obj_coff_push_aux_sec(sec_len: Val, nrelocs: Val, sec_num: Val, acc: Val) -> Val {
     let nr16 = (if (nrelocs >= 65535) { 65535 } else { nrelocs });
-    let a1 = xa_obj_elf_push_u32(sec_len, acc);
-    let a2 = xa_obj_elf_push_u16(nr16, a1);
-    let a3 = xa_obj_elf_push_u16(0, a2);
-    let a4 = xa_obj_elf_push_u32(0, a3);
-    let a5 = xa_obj_elf_push_u16(sec_num, a4);
-    xa_obj_elf_push_zeros(4, a5)
+    let __th_1 = acc;
+    let __th_2 = xa_obj_elf_push_u32(sec_len, __th_1);
+    let __th_3 = xa_obj_elf_push_u16(nr16, __th_2);
+    let __th_4 = xa_obj_elf_push_u16(0, __th_3);
+    let __th_5 = xa_obj_elf_push_u32(0, __th_4);
+    let __th_6 = xa_obj_elf_push_u16(sec_num, __th_5);
+    xa_obj_elf_push_zeros(4, __th_6)
 }
 
 /// Push one 10-byte COFF relocation entry (VirtualAddress:u32, SymbolTableIndex:u32, Type:u16).
@@ -285,10 +286,11 @@ pub fn xa_obj_coff_build_unwind_loop(entries: Val, xrev: Val, xoff: Val, prev: V
             let __th_3 = xa_obj_elf_push_u32(fn_end, __th_2);
             xa_obj_elf_push_u32(xoff, __th_3)
         };
-        let pr1 = cons(vec![poff, 0, 3], prel_rev);
-        let pr2 = cons(vec![al_wrap((poff + 4)), 0, 3], pr1);
-        let pr3 = cons(vec![al_wrap((poff + 8)), 8, 3], pr2);
-        xa_obj_coff_build_unwind_loop(tail(entries), x2, al_wrap((xoff + uinfo_sz)), p1, al_wrap((poff + 12)), pr3)
+        let __th_1 = prel_rev;
+        let __th_2 = cons(vec![poff, 0, 3], __th_1);
+        let __th_3 = cons(vec![al_wrap((poff + 4)), 0, 3], __th_2);
+        let __th_4 = cons(vec![al_wrap((poff + 8)), 8, 3], __th_3);
+        xa_obj_coff_build_unwind_loop(tail(entries), x2, al_wrap((xoff + uinfo_sz)), p1, al_wrap((poff + 12)), __th_4)
     }
 }
 
