@@ -17554,9 +17554,15 @@ fn xa_acr_reactor_node_routines() -> Val {
                                                     sym("if"),
                                                     vec![sym("=="), sym("msg"), 0],
                                                     vec![
-                                                        sym("let"),
+                                                        sym("let*"),
                                                         vec![
-                                                            vec![sym("ab"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("plen"), 4119], -4096]],
+                                                            vec![sym("raw_ab"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("plen"), 4119], -4096]],
+                                                            vec![sym("nsz"), sym("i64"), vec![sym("if"), vec![sym("=="), vec![sym("arch-id")], 1], 16384, 4096]],
+                                                            vec![
+                                                                sym("ab"),
+                                                                sym("i64"),
+                                                                vec![sym("if"), vec![sym("<="), sym("raw_ab"), sym("nsz")], sym("nsz"), sym("raw_ab")]
+                                                            ],
                                                             vec![sym("cidx"), sym("i64"), vec![sym("and"), sym("tok"), 255]],
                                                             vec![sym("cgen0"), sym("i64"), vec![sym("shr"), sym("tok"), 8]]
                                                         ],

@@ -15319,9 +15319,15 @@ def xa_acr_reactor_node_routines():
                                                     sym("if"),
                                                     [sym("=="), sym("msg"), 0],
                                                     [
-                                                        sym("let"),
+                                                        sym("let*"),
                                                         [
-                                                            [sym("ab"), sym("i64"), [sym("and"), [sym("+"), sym("plen"), 4119], -4096]],
+                                                            [sym("raw_ab"), sym("i64"), [sym("and"), [sym("+"), sym("plen"), 4119], -4096]],
+                                                            [sym("nsz"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1], 16384, 4096]],
+                                                            [
+                                                                sym("ab"),
+                                                                sym("i64"),
+                                                                [sym("if"), [sym("<="), sym("raw_ab"), sym("nsz")], sym("nsz"), sym("raw_ab")]
+                                                            ],
                                                             [sym("cidx"), sym("i64"), [sym("and"), sym("tok"), 255]],
                                                             [sym("cgen0"), sym("i64"), [sym("shr"), sym("tok"), 8]]
                                                         ],
