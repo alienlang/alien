@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 832 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 838 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -30871,8 +30871,109 @@ function xaBeX64TrampEmitGsRestore(lprctl, ldone, acc) {
   return cons([0n, ldone], __th_13);
 }
 
-/** Emit argument marshaling from C-side save block [outer_c_rsp + ...] into counted GC slots [rbp - 16 - idx*8]. */
-function xaBeX64TrampMarshalArgs(params, idx, gi, fi, outerOff, acc) {
+/** Count GPR and FPR argument slots required by an export-c parameter list, returning (ngpr . nfpr). */
+function xaBeX64TrampCountArgs(params, gi, fi) {
+  if ((params === null)) {
+    return cons(gi, fi);
+  } else {
+    const p = head(params);
+    const fty = (pairp(p) ? String(tail(p)) : String(p));
+    if ((al_equal(fty, "f64") || al_equal(fty, "f32"))) {
+      return xaBeX64TrampCountArgs(tail(params), gi, al_wrap((fi + 1n)));
+    } else {
+      return xaBeX64TrampCountArgs(tail(params), al_wrap((gi + 1n)), fi);
+    }
+  }
+}
+
+/** Save only the incoming C GPR argument registers (0..ngpr-1) into [rsp + 0..40]. */
+function xaBeX64TrampSaveGprs(i, n, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const reg = nth(i, [7n, 6n, 2n, 1n, 8n, 9n]);
+    return xaBeX64TrampSaveGprs(al_wrap((i + 1n)), n, cons([3n, 4n, al_wrap((i * 8n)), reg], acc));
+  }
+}
+
+/** Save only the incoming C XMM argument registers (0..nfpr-1) into [rsp + 48..104]. */
+function xaBeX64TrampSaveFprs(i, n, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaBeX64TrampSaveFprs(al_wrap((i + 1n)), n, cons([96n, 4n, al_wrap((48n + al_wrap((i * 8n)))), i], acc));
+  }
+}
+
+/** Emit leaf-pure argument range checks without modifying any C argument register; jump to lslow on overflow. */
+function xaBeX64TrampLeafChkArgs(params, gi, lslow, acc) {
+  if ((params === null)) {
+    return acc;
+  } else {
+    const p = head(params);
+    const fty = (pairp(p) ? String(tail(p)) : String(p));
+    const reg = nth(gi, [7n, 6n, 2n, 1n, 8n, 9n]);
+    if (al_equal(fty, "i64")) {
+      const __th_1 = acc;
+      const __th_2 = cons([1n, 0n, reg], __th_1);
+      const __th_3 = cons([34n, 0n, 3n], __th_2);
+      const __th_4 = cons([36n, 0n, 3n], __th_3);
+      const __th_5 = cons([22n, 0n, reg], __th_4);
+      const __th_6 = cons([5n, "ne", lslow], __th_5);
+      return xaBeX64TrampLeafChkArgs(tail(params), al_wrap((gi + 1n)), lslow, __th_6);
+    } else if ((al_equal(fty, "u64") || al_equal(fty, "c-ptr"))) {
+      const __th_1 = acc;
+      const __th_2 = cons([1n, 0n, reg], __th_1);
+      const __th_3 = cons([35n, 0n, 60n], __th_2);
+      const __th_4 = cons([28n, 0n, 0n], __th_3);
+      const __th_5 = cons([5n, "ne", lslow], __th_4);
+      return xaBeX64TrampLeafChkArgs(tail(params), al_wrap((gi + 1n)), lslow, __th_5);
+    } else {
+      return xaBeX64TrampLeafChkArgs(tail(params), al_wrap((gi + 1n)), lslow, acc);
+    }
+  }
+}
+
+/** Tag validated leaf-pure C scalar arguments in-place in SysV GPRs (rdi..r9). */
+function xaBeX64TrampLeafTagArgs(params, gi, acc) {
+  if ((params === null)) {
+    return acc;
+  } else {
+    const p = head(params);
+    const fty = (pairp(p) ? String(tail(p)) : String(p));
+    const reg = nth(gi, [7n, 6n, 2n, 1n, 8n, 9n]);
+    if ((al_equal(fty, "i64") || al_equal(fty, "u64") || al_equal(fty, "c-ptr"))) {
+      return xaBeX64TrampLeafTagArgs(tail(params), al_wrap((gi + 1n)), cons([34n, reg, 3n], acc));
+    } else if (al_equal(fty, "i32")) {
+      const __th_1 = acc;
+      const __th_2 = cons([145n, 32n, reg, reg], __th_1);
+      const __th_3 = cons([34n, reg, 3n], __th_2);
+      return xaBeX64TrampLeafTagArgs(tail(params), al_wrap((gi + 1n)), __th_3);
+    } else if (al_equal(fty, "u32")) {
+      const __th_1 = acc;
+      const __th_2 = cons([56n, reg, reg], __th_1);
+      const __th_3 = cons([34n, reg, 3n], __th_2);
+      return xaBeX64TrampLeafTagArgs(tail(params), al_wrap((gi + 1n)), __th_3);
+    } else if (al_equal(fty, "bool")) {
+      const __th_1 = acc;
+      const __th_2 = cons([141n, reg], __th_1);
+      const __th_3 = cons([28n, reg, reg], __th_2);
+      const __th_4 = cons([4n, 11n, 7n], __th_3);
+      const __th_5 = cons([16n, 10n, "rt_val_t"], __th_4);
+      const __th_6 = cons([76n, "ne", 11n, 10n], __th_5);
+      const __th_7 = cons([1n, reg, 11n], __th_6);
+      return xaBeX64TrampLeafTagArgs(tail(params), al_wrap((gi + 1n)), __th_7);
+    } else {
+      throw new Error(("xa-be-x64-tramp-leaf-tag-args: unsupported type: " + fty));
+    }
+  }
+}
+
+/**
+ * Emit argument marshaling from C-side save block [outer_c_rsp + ...] into counted GC slots [rbp - 16 - idx*8],
+ * inlining the 61-bit fixnum fast path for i64/u64/c-ptr arguments.
+ */
+function xaBeX64TrampMarshalArgs(params, idx, gi, fi, outerOff, cSym, acc) {
   if ((params === null)) {
     return acc;
   } else {
@@ -30881,31 +30982,47 @@ function xaBeX64TrampMarshalArgs(params, idx, gi, fi, outerOff, acc) {
     const gcOff = al_wrap((-16n - al_wrap((idx * 8n))));
     const a0 = cons([2n, 10n, 5n, outerOff], acc);
     if (al_equal(fty, "i64")) {
+      const lDn = (".Ltramp_ai64_" + (cSym + ("_" + String(idx))));
       const __th_1 = a0;
       const __th_2 = cons([2n, 7n, 10n, al_wrap((gi * 8n))], __th_1);
-      const __th_3 = cons([9n, "rt_ffi_i64_to_val"], __th_2);
-      const __th_4 = cons([3n, 5n, gcOff, 0n], __th_3);
-      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, __th_4);
+      const __th_3 = cons([1n, 0n, 7n], __th_2);
+      const __th_4 = cons([34n, 0n, 3n], __th_3);
+      const __th_5 = cons([1n, 11n, 0n], __th_4);
+      const __th_6 = cons([36n, 11n, 3n], __th_5);
+      const __th_7 = cons([22n, 7n, 11n], __th_6);
+      const __th_8 = cons([5n, "e", lDn], __th_7);
+      const __th_9 = cons([9n, "rt_ffi_i64_to_val"], __th_8);
+      const __th_10 = cons([0n, lDn], __th_9);
+      const __th_11 = cons([3n, 5n, gcOff, 0n], __th_10);
+      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, cSym, __th_11);
     } else if ((al_equal(fty, "u64") || al_equal(fty, "c-ptr"))) {
+      const lDn = (".Ltramp_au64_" + (cSym + ("_" + String(idx))));
       const __th_1 = a0;
       const __th_2 = cons([2n, 7n, 10n, al_wrap((gi * 8n))], __th_1);
-      const __th_3 = cons([9n, "rt_ffi_u64_to_val"], __th_2);
-      const __th_4 = cons([3n, 5n, gcOff, 0n], __th_3);
-      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, __th_4);
+      const __th_3 = cons([1n, 11n, 7n], __th_2);
+      const __th_4 = cons([35n, 11n, 60n], __th_3);
+      const __th_5 = cons([1n, 0n, 7n], __th_4);
+      const __th_6 = cons([34n, 0n, 3n], __th_5);
+      const __th_7 = cons([28n, 11n, 11n], __th_6);
+      const __th_8 = cons([5n, "e", lDn], __th_7);
+      const __th_9 = cons([9n, "rt_ffi_u64_to_val"], __th_8);
+      const __th_10 = cons([0n, lDn], __th_9);
+      const __th_11 = cons([3n, 5n, gcOff, 0n], __th_10);
+      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, cSym, __th_11);
     } else if (al_equal(fty, "i32")) {
       const __th_1 = a0;
       const __th_2 = cons([2n, 0n, 10n, al_wrap((gi * 8n))], __th_1);
       const __th_3 = cons([145n, 32n, 0n, 0n], __th_2);
       const __th_4 = cons([34n, 0n, 3n], __th_3);
       const __th_5 = cons([3n, 5n, gcOff, 0n], __th_4);
-      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, __th_5);
+      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, cSym, __th_5);
     } else if (al_equal(fty, "u32")) {
       const __th_1 = a0;
       const __th_2 = cons([2n, 0n, 10n, al_wrap((gi * 8n))], __th_1);
       const __th_3 = cons([56n, 0n, 0n], __th_2);
       const __th_4 = cons([34n, 0n, 3n], __th_3);
       const __th_5 = cons([3n, 5n, gcOff, 0n], __th_4);
-      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, __th_5);
+      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, cSym, __th_5);
     } else if (al_equal(fty, "bool")) {
       const __th_1 = a0;
       const __th_2 = cons([38n, 0n, 10n, al_wrap((gi * 8n))], __th_1);
@@ -30914,26 +31031,26 @@ function xaBeX64TrampMarshalArgs(params, idx, gi, fi, outerOff, acc) {
       const __th_5 = cons([16n, 10n, "rt_val_t"], __th_4);
       const __th_6 = cons([76n, "ne", 11n, 10n], __th_5);
       const __th_7 = cons([3n, 5n, gcOff, 11n], __th_6);
-      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, __th_7);
+      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, cSym, __th_7);
     } else if (al_equal(fty, "f64")) {
       const __th_1 = a0;
       const __th_2 = cons([95n, 0n, 10n, al_wrap((48n + al_wrap((fi * 8n))))], __th_1);
       const __th_3 = cons([9n, "rt_ffi_box_f64"], __th_2);
       const __th_4 = cons([3n, 5n, gcOff, 0n], __th_3);
-      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), gi, al_wrap((fi + 1n)), outerOff, __th_4);
+      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), gi, al_wrap((fi + 1n)), outerOff, cSym, __th_4);
     } else if (al_equal(fty, "f32")) {
       const __th_1 = a0;
       const __th_2 = cons([114n, 0n, 10n, al_wrap((48n + al_wrap((fi * 8n))))], __th_1);
       const __th_3 = cons([116n, 0n, 0n], __th_2);
       const __th_4 = cons([9n, "rt_ffi_box_f64"], __th_3);
       const __th_5 = cons([3n, 5n, gcOff, 0n], __th_4);
-      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), gi, al_wrap((fi + 1n)), outerOff, __th_5);
+      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), gi, al_wrap((fi + 1n)), outerOff, cSym, __th_5);
     } else if (al_equal(fty, "c-str")) {
       const __th_1 = a0;
       const __th_2 = cons([2n, 7n, 10n, al_wrap((gi * 8n))], __th_1);
       const __th_3 = cons([9n, "rt_ffi_cstr_to_val"], __th_2);
       const __th_4 = cons([3n, 5n, gcOff, 0n], __th_3);
-      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, __th_4);
+      return xaBeX64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gi + 1n)), fi, outerOff, cSym, __th_4);
     } else {
       throw new Error(("xa-be-x64-emit-export-c-tramp: unsupported FFI param type: " + fty));
     }
@@ -30963,22 +31080,49 @@ function xaBeX64TrampLoadAlienArgs(idx, n, acc) {
   }
 }
 
-/** Emit return-value unmarshaling from GC slot [rbp - 16] into C-side save slot [outer_c_rsp + 0]. */
-function xaBeX64TrampUnmarshalRet(retTy, outerOff, acc) {
+/**
+ * Emit return-value unmarshaling from GC slot [rbp - 16] into C-side save slot [outer_c_rsp + 0],
+ * inlining the fixnum fast path for i64/u64/c-ptr returns.
+ */
+function xaBeX64TrampUnmarshalRet(retTy, outerOff, cSym, acc) {
   if (al_equal(retTy, "void")) {
     return acc;
   } else if (al_equal(retTy, "i64")) {
+    const lSl = (".Ltramp_ri64s_" + cSym);
+    const lDn = (".Ltramp_ri64d_" + cSym);
     const __th_1 = acc;
     const __th_2 = cons([2n, 7n, 5n, -16n], __th_1);
-    const __th_3 = cons([9n, "rt_ffi_val_to_i64"], __th_2);
-    const __th_4 = cons([2n, 10n, 5n, outerOff], __th_3);
-    return cons([3n, 10n, 0n, 0n], __th_4);
+    const __th_3 = cons([1n, 11n, 7n], __th_2);
+    const __th_4 = cons([4n, 10n, 7n], __th_3);
+    const __th_5 = cons([28n, 11n, 10n], __th_4);
+    const __th_6 = cons([5n, "ne", lSl], __th_5);
+    const __th_7 = cons([1n, 0n, 7n], __th_6);
+    const __th_8 = cons([36n, 0n, 3n], __th_7);
+    const __th_9 = cons([7n, lDn], __th_8);
+    const __th_10 = cons([0n, lSl], __th_9);
+    const __th_11 = cons([9n, "rt_ffi_val_to_i64"], __th_10);
+    const __th_12 = cons([0n, lDn], __th_11);
+    const __th_13 = cons([2n, 10n, 5n, outerOff], __th_12);
+    return cons([3n, 10n, 0n, 0n], __th_13);
   } else if ((al_equal(retTy, "u64") || al_equal(retTy, "c-ptr"))) {
+    const lSl = (".Ltramp_ru64s_" + cSym);
+    const lDn = (".Ltramp_ru64d_" + cSym);
     const __th_1 = acc;
     const __th_2 = cons([2n, 7n, 5n, -16n], __th_1);
-    const __th_3 = cons([9n, "rt_ffi_val_to_u64"], __th_2);
-    const __th_4 = cons([2n, 10n, 5n, outerOff], __th_3);
-    return cons([3n, 10n, 0n, 0n], __th_4);
+    const __th_3 = cons([1n, 11n, 7n], __th_2);
+    const __th_4 = cons([4n, 10n, 7n], __th_3);
+    const __th_5 = cons([28n, 11n, 10n], __th_4);
+    const __th_6 = cons([5n, "ne", lSl], __th_5);
+    const __th_7 = cons([10n, 7n, 0n], __th_6);
+    const __th_8 = cons([5n, "l", lSl], __th_7);
+    const __th_9 = cons([1n, 0n, 7n], __th_8);
+    const __th_10 = cons([36n, 0n, 3n], __th_9);
+    const __th_11 = cons([7n, lDn], __th_10);
+    const __th_12 = cons([0n, lSl], __th_11);
+    const __th_13 = cons([9n, "rt_ffi_val_to_u64"], __th_12);
+    const __th_14 = cons([0n, lDn], __th_13);
+    const __th_15 = cons([2n, 10n, 5n, outerOff], __th_14);
+    return cons([3n, 10n, 0n, 0n], __th_15);
   } else if (al_equal(retTy, "i32")) {
     const __th_1 = acc;
     const __th_2 = cons([2n, 7n, 5n, -16n], __th_1);
@@ -31017,13 +31161,19 @@ function xaBeX64TrampUnmarshalRet(retTy, outerOff, acc) {
   }
 }
 
-/** Emit x86-64 C-ABI export trampoline IR for one export-c declaration targeting resolved AIR label alien-fn-lbl. */
-function xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, alienFnLbl) {
+/**
+ * Emit x86-64 C-ABI export trampoline IR with optional TC-free leaf-pure fast path (leaf-lbl),
+ * non-reentrant fast path (TC[70040]==0 && TC[70072]==0), and inline TC[70064] cleanup guard.
+ */
+function xaBeX64EmitExportCTrampLblOpts(exportDecl, libPfx, alienFnLbl, leafLbl) {
   const cSym = xaFfiExpCSym(exportDecl);
   const alienFn = (stringp(alienFnLbl) ? alienFnLbl : String(xaFfiExpAlienFn(exportDecl)));
   const params = xaFfiExpParams(exportDecl);
   const retTy = String(xaFfiExpRet(exportDecl));
   const nparams = xaListLen(params);
+  const argCnts = xaBeX64TrampCountArgs(params, 0n, 0n);
+  const ngpr = head(argCnts);
+  const nfpr = tail(argCnts);
   const mSlots = ((nparams > 0n) ? nparams : 1n);
   const baseOff = al_wrap((-16n - al_wrap((mSlots * 8n))));
   const outerOff = al_wrap((baseOff - 120n));
@@ -31031,8 +31181,21 @@ function xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, alienFnLbl) {
   const frameSz = (((rawFrame & 15n) === 0n) ? rawFrame : al_wrap((rawFrame + 8n)));
   const fpRetP = (al_equal(retTy, "f64") || al_equal(retTy, "f32"));
   const tcOffs = [208n, 63392n, 320n, 504n, 344n, 352n, 360n, 376n, 384n, 392n, 65496n, 200n, 216n, 224n, 70064n];
+  const lSlow = (".Ltramp_slow_" + cSym);
   const lFail = (".Ltramp_fail_" + cSym);
-  const lCatch = (".Ltramp_catch_" + cSym);
+  const lReentIn = (".Ltramp_rin_" + cSym);
+  const lBody = (".Ltramp_body_" + cSym);
+  const lClrF = (".Ltramp_clrf_" + cSym);
+  const lClrR = (".Ltramp_clrr_" + cSym);
+  const lClnF = (".Ltramp_clnf_" + cSym);
+  const lClnR = (".Ltramp_clnr_" + cSym);
+  const lClrExf = (".Ltramp_cexf_" + cSym);
+  const lClrExr = (".Ltramp_cexr_" + cSym);
+  const lReentEx = (".Ltramp_rex_" + cSym);
+  const lEpiOk = (".Ltramp_epok_" + cSym);
+  const lCatchF = (".Ltramp_catf_" + cSym);
+  const lCatchR = (".Ltramp_catr_" + cSym);
+  const lEpiEr = (".Ltramp_eper_" + cSym);
   const lPrOk = (".Ltramp_prok_" + cSym);
   const lDnOk = (".Ltramp_dnok_" + cSym);
   const lPrEr = (".Ltramp_prer_" + cSym);
@@ -31040,31 +31203,44 @@ function xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, alienFnLbl) {
   const lCbZero = (".Ltramp_cbz_" + cSym);
   const lCbChk = (".Ltramp_cbc_" + cSym);
   const lCbPush = (".Ltramp_cbp_" + cSym);
-  const a0 = [
-    [9n, "rt_lib_enter"],
-    [96n, 4n, 104n, 7n],
-    [96n, 4n, 96n, 6n],
-    [96n, 4n, 88n, 5n],
-    [96n, 4n, 80n, 4n],
-    [96n, 4n, 72n, 3n],
-    [96n, 4n, 64n, 2n],
-    [96n, 4n, 56n, 1n],
-    [96n, 4n, 48n, 0n],
-    [3n, 4n, 40n, 9n],
-    [3n, 4n, 32n, 8n],
-    [3n, 4n, 24n, 1n],
-    [3n, 4n, 16n, 2n],
-    [3n, 4n, 8n, 6n],
-    [3n, 4n, 0n, 7n],
-    [12n, 4n, 152n],
-    [18n, 15n],
-    [18n, 14n],
-    [18n, 13n],
-    [18n, 12n],
-    [18n, 5n],
-    [18n, 3n],
-    [0n, cSym]
-  ];
+  const aLeaf = (
+    stringp(leafLbl)
+      ? (() => {
+        const lf0 = (() => {
+          const __th_1 = [[0n, cSym]];
+          const __th_2 = cons([16n, 11n, "rt_lib_init_state"], __th_1);
+          const __th_3 = cons([10n, 11n, 1n], __th_2);
+          const __th_4 = cons([5n, "ne", lSlow], __th_3);
+          const __th_5 = cons([16n, 11n, "rt_lib_err_active"], __th_4);
+          const __th_6 = cons([28n, 11n, 11n], __th_5);
+          return cons([5n, "ne", lSlow], __th_6);
+        })();
+        const lf1 = xaBeX64TrampLeafChkArgs(params, 0n, lSlow, lf0);
+        const lf2 = xaBeX64TrampLeafTagArgs(params, 0n, lf1);
+        const lf3 = cons([9n, leafLbl], lf2);
+        const lf4 = (al_equal(retTy, "void") ? lf3 : (al_equal(retTy, "i64") ? cons([36n, 0n, 3n], lf3) : (al_equal(retTy, "bool") ? (() => {
+          const __th_1 = lf3;
+          const __th_2 = cons([10n, 0n, 7n], __th_1);
+          const __th_3 = cons([140n, "ne", 0n], __th_2);
+          return cons([141n, 0n], __th_3);
+        })() : lf3)));
+        return cons([0n, lSlow], cons([21n], lf4));
+      })()
+      : [[0n, cSym]]
+  );
+  const a0Pre = (() => {
+    const __th_1 = aLeaf;
+    const __th_2 = cons([18n, 3n], __th_1);
+    const __th_3 = cons([18n, 5n], __th_2);
+    const __th_4 = cons([18n, 12n], __th_3);
+    const __th_5 = cons([18n, 13n], __th_4);
+    const __th_6 = cons([18n, 14n], __th_5);
+    const __th_7 = cons([18n, 15n], __th_6);
+    return cons([12n, 4n, 152n], __th_7);
+  })();
+  const a0G = xaBeX64TrampSaveGprs(0n, ((ngpr > 6n) ? 6n : ngpr), a0Pre);
+  const a0F = xaBeX64TrampSaveFprs(0n, ((nfpr > 8n) ? 8n : nfpr), a0G);
+  const a0 = cons([9n, "rt_lib_enter"], a0F);
   const a1 = (() => {
     const __th_1 = a0;
     const __th_2 = cons([10n, 0n, 0n], __th_1);
@@ -31076,83 +31252,158 @@ function xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, alienFnLbl) {
     const __th_8 = cons([71n, 70032n, 2n], __th_7);
     const __th_9 = cons([70n, 12n, 70016n], __th_8);
     const __th_10 = cons([70n, 13n, 70024n], __th_9);
-    const __th_11 = cons([70n, 11n, 70040n], __th_10);
-    const __th_12 = cons([11n, 11n, 1n], __th_11);
-    const __th_13 = cons([71n, 70040n, 11n], __th_12);
-    const __th_14 = cons([4n, 3n, 7n], __th_13);
-    const __th_15 = cons([4n, 14n, 7n], __th_14);
-    const __th_16 = cons([4n, 15n, 7n], __th_15);
-    const __th_17 = cons([1n, 10n, 4n], __th_16);
-    const __th_18 = cons([20n, 0n], __th_17);
-    const __th_19 = cons([1n, 5n, 4n], __th_18);
-    const __th_20 = cons([20n, mSlots], __th_19);
-    const __th_21 = cons([12n, 4n, frameSz], __th_20);
-    return cons([3n, 5n, outerOff, 10n], __th_21);
+    const __th_11 = cons([4n, 3n, 7n], __th_10);
+    const __th_12 = cons([4n, 14n, 7n], __th_11);
+    const __th_13 = cons([4n, 15n, 7n], __th_12);
+    const __th_14 = cons([1n, 10n, 4n], __th_13);
+    const __th_15 = cons([20n, 0n], __th_14);
+    const __th_16 = cons([1n, 5n, 4n], __th_15);
+    const __th_17 = cons([20n, mSlots], __th_16);
+    const __th_18 = cons([12n, 4n, frameSz], __th_17);
+    return cons([3n, 5n, outerOff, 10n], __th_18);
   })();
   const a2 = xaBeX64TrampNilSlots(0n, mSlots, a1);
-  const a3 = xaBeX64TrampSaveTc(tcOffs, 0n, baseOff, a2);
+  const a3 = (() => {
+    const __th_1 = a2;
+    const __th_2 = cons([70n, 11n, 70040n], __th_1);
+    const __th_3 = cons([70n, 1n, 70072n], __th_2);
+    const __th_4 = cons([25n, 11n, 1n], __th_3);
+    const __th_5 = cons([28n, 11n, 11n], __th_4);
+    const __th_6 = cons([5n, "ne", lReentIn], __th_5);
+    const __th_7 = cons([142n, 10n, 136n, 0n], __th_6);
+    const __th_8 = cons([150n, 70040n, 1n], __th_7);
+    const __th_9 = cons([70n, 11n, 70048n], __th_8);
+    const __th_10 = cons([28n, 11n, 11n], __th_9);
+    const __th_11 = cons([5n, "e", lClrF], __th_10);
+    const __th_12 = cons([9n, "rt_ffi_clear_last_err"], __th_11);
+    const __th_13 = cons([0n, lClrF], __th_12);
+    const __th_14 = cons([70n, 11n, 504n], __th_13);
+    const __th_15 = cons([3n, 5n, al_wrap((baseOff - 24n)), 11n], __th_14);
+    const __th_16 = cons([71n, 344n, 5n], __th_15);
+    const __th_17 = cons([71n, 352n, 4n], __th_16);
+    const __th_18 = cons([15n, 11n, lCatchF], __th_17);
+    const __th_19 = cons([71n, 360n, 11n], __th_18);
+    const __th_20 = cons([70n, 2n, 0n], __th_19);
+    const __th_21 = cons([11n, 2n, 8704n], __th_20);
+    const __th_22 = cons([142n, 2n, 0n, 0n], __th_21);
+    const __th_23 = cons([3n, 2n, 8n, 5n], __th_22);
+    const __th_24 = cons([3n, 2n, 16n, 4n], __th_23);
+    const __th_25 = cons([15n, 0n, "rt_bad_ret"], __th_24);
+    const __th_26 = cons([3n, 2n, 24n, 0n], __th_25);
+    const __th_27 = cons([71n, 208n, 2n], __th_26);
+    const __th_28 = cons([7n, lBody], __th_27);
+    const __th_29 = cons([0n, lReentIn], __th_28);
+    const __th_30 = cons([142n, 10n, 136n, 1n], __th_29);
+    const __th_31 = cons([70n, 11n, 70040n], __th_30);
+    const __th_32 = cons([11n, 11n, 1n], __th_31);
+    return cons([71n, 70040n, 11n], __th_32);
+  })();
+  const a3r = xaBeX64TrampSaveTc(tcOffs, 0n, baseOff, a3);
   const a4 = (() => {
-    const __th_1 = a3;
+    const __th_1 = a3r;
     const __th_2 = cons([150n, 63392n, 0n], __th_1);
     const __th_3 = cons([150n, 320n, 3n], __th_2);
     const __th_4 = cons([150n, 200n, 0n], __th_3);
     const __th_5 = cons([150n, 224n, 0n], __th_4);
-    const __th_6 = cons([150n, 70048n, 0n], __th_5);
-    const __th_7 = cons([71n, 344n, 5n], __th_6);
-    const __th_8 = cons([71n, 352n, 4n], __th_7);
-    const __th_9 = cons([15n, 11n, lCatch], __th_8);
-    const __th_10 = cons([71n, 360n, 11n], __th_9);
-    const __th_11 = cons([70n, 1n, 208n], __th_10);
-    const __th_12 = cons([10n, 1n, 0n], __th_11);
-    const __th_13 = cons([5n, "e", lCbZero], __th_12);
-    const __th_14 = cons([14n, 2n, 1n, 32n], __th_13);
-    const __th_15 = cons([70n, 0n, 0n], __th_14);
-    const __th_16 = cons([11n, 0n, 63392n], __th_15);
-    const __th_17 = cons([22n, 2n, 0n], __th_16);
-    const __th_18 = cons([5n, "ne", lCbChk], __th_17);
-    const __th_19 = cons([70n, 2n, 0n], __th_18);
-    const __th_20 = cons([11n, 2n, 66624n], __th_19);
-    const __th_21 = cons([7n, lCbPush], __th_20);
-    const __th_22 = cons([0n, lCbChk], __th_21);
-    const __th_23 = cons([70n, 0n, 0n], __th_22);
-    const __th_24 = cons([11n, 0n, 69632n], __th_23);
-    const __th_25 = cons([22n, 2n, 0n], __th_24);
-    const __th_26 = cons([5n, "ae", "rt_err_catch_depth"], __th_25);
-    const __th_27 = cons([7n, lCbPush], __th_26);
-    const __th_28 = cons([0n, lCbZero], __th_27);
-    const __th_29 = cons([70n, 2n, 0n], __th_28);
-    const __th_30 = cons([11n, 2n, 8704n], __th_29);
-    const __th_31 = cons([0n, lCbPush], __th_30);
-    const __th_32 = cons([3n, 2n, 0n, 1n], __th_31);
-    const __th_33 = cons([3n, 2n, 8n, 5n], __th_32);
-    const __th_34 = cons([3n, 2n, 16n, 4n], __th_33);
-    const __th_35 = cons([15n, 0n, "rt_bad_ret"], __th_34);
-    const __th_36 = cons([3n, 2n, 24n, 0n], __th_35);
-    return cons([71n, 208n, 2n], __th_36);
+    const __th_6 = cons([70n, 11n, 70048n], __th_5);
+    const __th_7 = cons([28n, 11n, 11n], __th_6);
+    const __th_8 = cons([5n, "e", lClrR], __th_7);
+    const __th_9 = cons([9n, "rt_ffi_clear_last_err"], __th_8);
+    const __th_10 = cons([0n, lClrR], __th_9);
+    const __th_11 = cons([71n, 344n, 5n], __th_10);
+    const __th_12 = cons([71n, 352n, 4n], __th_11);
+    const __th_13 = cons([15n, 11n, lCatchR], __th_12);
+    const __th_14 = cons([71n, 360n, 11n], __th_13);
+    const __th_15 = cons([70n, 1n, 208n], __th_14);
+    const __th_16 = cons([10n, 1n, 0n], __th_15);
+    const __th_17 = cons([5n, "e", lCbZero], __th_16);
+    const __th_18 = cons([14n, 2n, 1n, 32n], __th_17);
+    const __th_19 = cons([70n, 0n, 0n], __th_18);
+    const __th_20 = cons([11n, 0n, 63392n], __th_19);
+    const __th_21 = cons([22n, 2n, 0n], __th_20);
+    const __th_22 = cons([5n, "ne", lCbChk], __th_21);
+    const __th_23 = cons([70n, 2n, 0n], __th_22);
+    const __th_24 = cons([11n, 2n, 66624n], __th_23);
+    const __th_25 = cons([7n, lCbPush], __th_24);
+    const __th_26 = cons([0n, lCbChk], __th_25);
+    const __th_27 = cons([70n, 0n, 0n], __th_26);
+    const __th_28 = cons([11n, 0n, 69632n], __th_27);
+    const __th_29 = cons([22n, 2n, 0n], __th_28);
+    const __th_30 = cons([5n, "ae", "rt_err_catch_depth"], __th_29);
+    const __th_31 = cons([7n, lCbPush], __th_30);
+    const __th_32 = cons([0n, lCbZero], __th_31);
+    const __th_33 = cons([70n, 2n, 0n], __th_32);
+    const __th_34 = cons([11n, 2n, 8704n], __th_33);
+    const __th_35 = cons([0n, lCbPush], __th_34);
+    const __th_36 = cons([3n, 2n, 0n, 1n], __th_35);
+    const __th_37 = cons([3n, 2n, 8n, 5n], __th_36);
+    const __th_38 = cons([3n, 2n, 16n, 4n], __th_37);
+    const __th_39 = cons([15n, 0n, "rt_bad_ret"], __th_38);
+    const __th_40 = cons([3n, 2n, 24n, 0n], __th_39);
+    const __th_41 = cons([71n, 208n, 2n], __th_40);
+    return cons([0n, lBody], __th_41);
   })();
-  const a5 = xaBeX64TrampMarshalArgs(params, 0n, 0n, 0n, outerOff, a4);
+  const a5 = xaBeX64TrampMarshalArgs(params, 0n, 0n, 0n, outerOff, cSym, a4);
   const a6 = xaBeX64TrampLoadAlienArgs(0n, nparams, a5);
   const a7 = (() => {
     const __th_1 = a6;
     const __th_2 = cons([9n, alienFn], __th_1);
     return cons([3n, 5n, -16n, 0n], __th_2);
   })();
-  const a8 = xaBeX64TrampUnmarshalRet(retTy, outerOff, a7);
+  const a8 = xaBeX64TrampUnmarshalRet(retTy, outerOff, cSym, a7);
   const a9 = (() => {
     const __th_1 = a8;
-    const __th_2 = cons([2n, 7n, 5n, al_wrap((baseOff - 112n))], __th_1);
-    return cons([9n, "rt_ffi_cleanup_unwind"], __th_2);
+    const __th_2 = cons([2n, 10n, 5n, outerOff], __th_1);
+    const __th_3 = cons([2n, 11n, 10n, 136n], __th_2);
+    const __th_4 = cons([28n, 11n, 11n], __th_3);
+    const __th_5 = cons([5n, "ne", lReentEx], __th_4);
+    const __th_6 = cons([70n, 11n, 70064n], __th_5);
+    const __th_7 = cons([28n, 11n, 11n], __th_6);
+    const __th_8 = cons([5n, "e", lClnF], __th_7);
+    const __th_9 = cons([163n, 7n, 7n], __th_8);
+    const __th_10 = cons([9n, "rt_ffi_cleanup_unwind"], __th_9);
+    const __th_11 = cons([0n, lClnF], __th_10);
+    const __th_12 = cons([70n, 11n, 70048n], __th_11);
+    const __th_13 = cons([28n, 11n, 11n], __th_12);
+    const __th_14 = cons([5n, "e", lClrExf], __th_13);
+    const __th_15 = cons([9n, "rt_ffi_clear_last_err"], __th_14);
+    const __th_16 = cons([0n, lClrExf], __th_15);
+    const __th_17 = cons([150n, 208n, 0n], __th_16);
+    return cons([150n, 224n, 0n], __th_17);
   })();
-  const a10 = xaBeX64TrampRestoreTc(tcOffs, 0n, baseOff, a9);
+  const a9b = ((nparams > 6n) ? cons([150n, 200n, 0n], a9) : a9);
+  const a9c = (() => {
+    const __th_1 = a9b;
+    const __th_2 = cons([2n, 11n, 5n, al_wrap((baseOff - 24n))], __th_1);
+    const __th_3 = cons([71n, 504n, 11n], __th_2);
+    const __th_4 = cons([71n, 70016n, 12n], __th_3);
+    const __th_5 = cons([71n, 70024n, 13n], __th_4);
+    const __th_6 = cons([150n, 70040n, 0n], __th_5);
+    const __th_7 = cons([2n, 10n, 5n, outerOff], __th_6);
+    const __th_8 = cons([7n, lEpiOk], __th_7);
+    const __th_9 = cons([0n, lReentEx], __th_8);
+    const __th_10 = cons([2n, 7n, 5n, al_wrap((baseOff - 112n))], __th_9);
+    const __th_11 = cons([70n, 11n, 70064n], __th_10);
+    const __th_12 = cons([22n, 11n, 7n], __th_11);
+    const __th_13 = cons([5n, "e", lClnR], __th_12);
+    const __th_14 = cons([9n, "rt_ffi_cleanup_unwind"], __th_13);
+    return cons([0n, lClnR], __th_14);
+  })();
+  const a10 = xaBeX64TrampRestoreTc(tcOffs, 0n, baseOff, a9c);
   const a11 = (() => {
     const __th_1 = a10;
-    const __th_2 = cons([150n, 70048n, 0n], __th_1);
-    const __th_3 = cons([71n, 70016n, 12n], __th_2);
-    const __th_4 = cons([71n, 70024n, 13n], __th_3);
-    const __th_5 = cons([70n, 11n, 70040n], __th_4);
-    const __th_6 = cons([12n, 11n, 1n], __th_5);
-    const __th_7 = cons([71n, 70040n, 11n], __th_6);
-    return cons([2n, 10n, 5n, outerOff], __th_7);
+    const __th_2 = cons([70n, 11n, 70048n], __th_1);
+    const __th_3 = cons([28n, 11n, 11n], __th_2);
+    const __th_4 = cons([5n, "e", lClrExr], __th_3);
+    const __th_5 = cons([9n, "rt_ffi_clear_last_err"], __th_4);
+    const __th_6 = cons([0n, lClrExr], __th_5);
+    const __th_7 = cons([71n, 70016n, 12n], __th_6);
+    const __th_8 = cons([71n, 70024n, 13n], __th_7);
+    const __th_9 = cons([70n, 11n, 70040n], __th_8);
+    const __th_10 = cons([12n, 11n, 1n], __th_9);
+    const __th_11 = cons([71n, 70040n, 11n], __th_10);
+    const __th_12 = cons([2n, 10n, 5n, outerOff], __th_11);
+    return cons([0n, lEpiOk], __th_12);
   })();
   const a12 = xaBeX64TrampEmitGsRestore(lPrOk, lDnOk, a11);
   const a13 = (al_equal(retTy, "void") ? a12 : (al_equal(retTy, "f64") ? cons([95n, 0n, 10n, 0n], a12) : (al_equal(retTy, "f32") ? cons([114n, 0n, 10n, 0n], a12) : cons([2n, 0n, 10n, 0n], a12))));
@@ -31168,9 +31419,35 @@ function xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, alienFnLbl) {
     const __th_9 = cons([19n, 3n], __th_8);
     return cons([21n], __th_9);
   })();
-  const a15 = (() => {
+  const a15f = (() => {
     const __th_1 = a14;
-    const __th_2 = cons([0n, lCatch], __th_1);
+    const __th_2 = cons([0n, lCatchF], __th_1);
+    const __th_3 = cons([4n, 3n, 7n], __th_2);
+    const __th_4 = cons([4n, 14n, 7n], __th_3);
+    const __th_5 = cons([4n, 15n, 7n], __th_4);
+    const __th_6 = cons([1n, 7n, 0n], __th_5);
+    const __th_7 = cons([9n, "rt_ffi_set_last_err_val"], __th_6);
+    const __th_8 = cons([163n, 7n, 7n], __th_7);
+    const __th_9 = cons([4n, 6n, 1n], __th_8);
+    const __th_10 = cons([9n, "rt_arena_unwind_to_depth"], __th_9);
+    const __th_11 = cons([163n, 7n, 7n], __th_10);
+    const __th_12 = cons([9n, "rt_ffi_cleanup_unwind"], __th_11);
+    const __th_13 = cons([150n, 208n, 0n], __th_12);
+    const __th_14 = cons([150n, 63392n, 0n], __th_13);
+    const __th_15 = cons([150n, 320n, 3n], __th_14);
+    const __th_16 = cons([150n, 200n, 0n], __th_15);
+    const __th_17 = cons([150n, 224n, 0n], __th_16);
+    const __th_18 = cons([2n, 11n, 5n, al_wrap((baseOff - 24n))], __th_17);
+    const __th_19 = cons([71n, 504n, 11n], __th_18);
+    const __th_20 = cons([71n, 70016n, 12n], __th_19);
+    const __th_21 = cons([71n, 70024n, 13n], __th_20);
+    const __th_22 = cons([150n, 70040n, 0n], __th_21);
+    const __th_23 = cons([2n, 10n, 5n, outerOff], __th_22);
+    return cons([7n, lEpiEr], __th_23);
+  })();
+  const a15 = (() => {
+    const __th_1 = a15f;
+    const __th_2 = cons([0n, lCatchR], __th_1);
     const __th_3 = cons([4n, 3n, 7n], __th_2);
     const __th_4 = cons([4n, 14n, 7n], __th_3);
     const __th_5 = cons([4n, 15n, 7n], __th_4);
@@ -31191,7 +31468,8 @@ function xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, alienFnLbl) {
     const __th_5 = cons([70n, 11n, 70040n], __th_4);
     const __th_6 = cons([12n, 11n, 1n], __th_5);
     const __th_7 = cons([71n, 70040n, 11n], __th_6);
-    return cons([2n, 10n, 5n, outerOff], __th_7);
+    const __th_8 = cons([2n, 10n, 5n, outerOff], __th_7);
+    return cons([0n, lEpiEr], __th_8);
   })();
   const a18 = xaBeX64TrampEmitGsRestore(lPrEr, lDnEr, a17);
   const a19 = (() => {
@@ -31234,6 +31512,11 @@ function xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, alienFnLbl) {
   return reverse(a23);
 }
 
+/** Emit x86-64 C-ABI export trampoline IR for one export-c declaration targeting resolved AIR label alien-fn-lbl. */
+function xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, alienFnLbl) {
+  return xaBeX64EmitExportCTrampLblOpts(exportDecl, libPfx, alienFnLbl, null);
+}
+
 /** Emit x86-64 C-ABI export trampoline IR for one export-c declaration per §§5.3-5.4. */
 function xaBeX64EmitExportCTramp(exportDecl, libPfx) {
   return xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, String(xaFfiExpAlienFn(exportDecl)));
@@ -31257,9 +31540,18 @@ function xaBeX64EmitLibLifecycleWrappers(libPfx) {
     [0n, "rt_lib_enter"],
     [18n, 3n],
     [12n, 4n, 16n],
+    [16n, 0n, "rt_lib_init_state"],
+    [10n, 0n, 1n],
+    [5n, "ne", ".Lrt_lib_enter_slow"],
+    [16n, 7n, "rt_lib_tc_key"],
+    [9n, "pthread_getspecific"],
+    [10n, 0n, 0n],
+    [5n, "ne", ".Lrt_lib_enter_got"],
+    [0n, ".Lrt_lib_enter_slow"],
     [9n, "rt_lib_attach_tc"],
     [10n, 0n, 0n],
     [5n, "e", ".Lrt_lib_enter_fail"],
+    [0n, ".Lrt_lib_enter_got"],
     [1n, 3n, 0n],
     [16n, 11n, "rt_has_fsgsbase"],
     [10n, 11n, 0n],
