@@ -18839,8 +18839,10 @@
                      (list 18 15) (list 18 14) (list 18 13) (list 18 12)
                      (list 18 6) (list 18 7) (list 18 5) (list 18 3)
                      (list 0 c-sym))))
+         ;; rbp = post-prologue rsp (SEH SET_FPREG, constant until the epilogue so body rsp moves stay unwindable).
          ;; Spill volatile Win64 args (rcx,rdx,r8,r9 -> 192..216; xmm0..3 -> 224..248), preserve LastError around rt_lib_enter
          (a1 (->> a0
+               (cons (list 1 5 4))
                (cons (list 3 4 192 1))
                (cons (list 3 4 200 2))
                (cons (list 3 4 208 8))
@@ -18865,12 +18867,12 @@
                (cons (list 71 70040 11))
                (cons (list 4 3 7))
                (cons (list 4 14 7))
-               ;; Build counted inner Alien frame
+               ;; Build counted inner Alien frame at tramp_fp = rbp = outer_c_rsp: [rbp]=0, [rbp-8]=M
                (cons (list 1 10 4))
-               (cons (list 20 0))
-               (cons (list 1 5 4))
+               (cons (list 4 11 0))
+               (cons (list 3 4 0 11))
                (cons (list 20 m-slots))
-               (cons (list 12 4 frame-sz))
+               (cons (list 12 4 (fx+ frame-sz 8)))
                (cons (list 3 5 outer-off 10))))
          (a2 (xa-be-x64-tramp-nil-slots 0 m-slots a1))
          (a3 (xa-be-x64-tramp-save-tc tc-offs 0 base-off a2))
@@ -19127,17 +19129,25 @@
            (xa-be-x64-emit-export-c-tramp-lbl export-decl lib-pfx flbl)
            (xa-be-x64-emit-export-c-tramp-sysv-v2 c-sym alien-fn params ret-ty nil)))))))
 
-;; Emit a Win64 C-ABI 0-arg lifecycle wrapper saving all Win64 nonvol GPRs + xmm6..15 around call target.
+;; Emit a Win64 C-ABI 0-arg lifecycle wrapper saving all Win64 nonvol GPRs + xmm6..15 around call target and
+;; preserving the caller's GetLastError value across the runtime call (design 5.2: every C-callable entrypoint).
 (def xa-be-x64-win64-life-wrap0 (c-sym rt-sym)
   (let* ((a0 (xa-be-x64-win64-save-xmms 6
-               (list (list 12 4 200)
+               (list (list 12 4 216)
                      (list 18 15) (list 18 14) (list 18 13) (list 18 12)
                      (list 18 6) (list 18 7) (list 18 5) (list 18 3)
                      (list 0 c-sym))))
-         (a1 (cons (list 9 rt-sym) a0))
+         (a1 (->> a0
+               (cons (list 9 "GetLastError"))
+               (cons (list 3 4 192 0))
+               (cons (list 9 rt-sym))
+               (cons (list 3 4 200 0))
+               (cons (list 2 1 4 192))
+               (cons (list 9 "SetLastError"))
+               (cons (list 2 0 4 200))))
          (a2 (xa-be-x64-win64-restore-xmms 6 a1))
          (a3 (->> a2
-               (cons (list 11 4 200))
+               (cons (list 11 4 216))
                (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13)) (cons (list 19 12))
                (cons (list 19 6)) (cons (list 19 7)) (cons (list 19 5)) (cons (list 19 3))
                (cons (list 21)))))
@@ -19153,15 +19163,16 @@
     (list 0 "rt_lib_run_init_on_tc")
     (list 18 3) (list 18 5) (list 18 12) (list 18 13) (list 18 14) (list 18 15)
     (list 12 4 8)
+    (list 1 5 4)
     (list 1 15 7)
     (list 70 12 70016)
     (list 70 13 70024)
     (list 4 3 7) (list 4 14 7)
     (list 1 10 4)
+    (list 4 11 0)
+    (list 3 4 0 11)
     (list 20 0)
-    (list 1 5 4)
-    (list 20 0)
-    (list 12 4 16)
+    (list 12 4 24)
     (list 3 5 -16 10)
     (list 71 344 5)
     (list 71 352 4)
@@ -19227,8 +19238,10 @@
                            (list 18 15) (list 18 14) (list 18 13) (list 18 12)
                            (list 18 6) (list 18 7) (list 18 5) (list 18 3)
                            (list 0 "main"))))
+              ;; rbp = post-prologue rsp (SEH SET_FPREG); TC[504] = real thread stack limit (1 MiB default reserve).
               (a0 (xa-append-fast (reverse pro)
                     (list
+                      (list 1 5 4)
                       (list 3 4 192 1)
                       (list 3 4 200 2)
                       (list 4 7 131072)
@@ -19237,8 +19250,7 @@
                       (list 5 "le" ".Lx64_cmain_fail")
                       (list 1 15 0)
                       (list 3 15 0 15)
-                      (list 1 0 4)
-                      (list 12 0 6291456)
+                      (list 9 "rt_pal_stack_limit_raw")
                       (list 71 504 0)
                       (list 2 7 4 192)
                       (list 2 6 4 200)
@@ -19246,8 +19258,9 @@
                       (list 70 12 70016)
                       (list 70 13 70024)
                       (list 4 3 7) (list 4 14 7)
+                      (list 4 11 0)
+                      (list 3 4 0 11)
                       (list 20 0)
-                      (list 1 5 4)
                       (list 20 0)
                       (list 9 "xa_init_program"))))
               (a1 (if (and (stringp entry-fn-lbl) (fx> (len entry-fn-lbl) 0))
@@ -19343,6 +19356,14 @@
              (h2 (if (null fn-lbl-map) nil (xa-sb-get s2 fn-lbl-map))))
         (if (not (null h2)) (car (cdr h2)) s2)))))
 
+;; Normalize frozen ffi-callback params shaped (name ty) or (name . ty) into (name . ty) pairs for every marshaller.
+(def xa-be-x64-cb-norm-params (params acc)
+  (if (null params)
+    (reverse acc)
+    (let ((p (car params)))
+      (xa-be-x64-cb-norm-params (cdr params)
+        (cons (if (pairp p) (cons (car p) (sym (xa-be-x64-param-fty p))) p) acc)))))
+
 ;; Emit x86-64 static C-ABI callback trampolines for ffi-callback descriptors ((cb-label alien-fn params ret-ty) ...).
 (def xa-be-x64-emit-callback-tramps-loop (cbs tgt-desc fn-lbl-map acc)
   (if (null cbs)
@@ -19350,7 +19371,7 @@
     (let* ((cb (car cbs))
            (cb-lbl (str (nth 0 cb)))
            (afn (nth 1 cb))
-           (params (nth 2 cb))
+           (params (xa-be-x64-cb-norm-params (nth 2 cb) nil))
            (ret-ty (str (nth 3 cb)))
            (flbl (xa-be-x64-resolve-cb-lbl afn fn-lbl-map))
            (decl (list 'export-c cb-lbl afn params ret-ty))
