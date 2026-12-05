@@ -24194,7 +24194,8 @@
     (xa-be-a64-compile-jit-from-cmod mod1ty symalist jitvbase)))
 
 ;; Validate AST depth/purity/capabilities and compile untrusted forms into a fuel-checked AArch64 sandbox JIT image.
-;; Macros expand once, under the node budget, and the scan takes that output as is (as on x86-64).
+;; Macros expand once, under the node budget, and the scan takes that output as is (as on x86-64); the defmacro
+;; expander's scratch unit compiles only the functions its walker and user macros reach (`xa-umac-scratch-shake`).
 (def xa-be-a64-compile-jit-sandbox (forms0 symalist jitvbase caps) !io
   (let* ((forms (xa-norm-vec-lits forms0))
          (mscratch (xa-macro-scratch-caps-p caps))
@@ -24210,14 +24211,15 @@
          (expanded (xa-expand-macros-lim mforms (if mscratch 0 20000)))
          (_dchk2 (if mscratch t (xa-sbx-check-depth expanded)))
          (_nstd (xa-sb-check-no-std-redef expanded))
-         (pforms (xa-append-fast (xa-prep-std-forms expanded) expanded))
+         (stdforms (xa-prep-std-forms expanded))
+         (pforms (xa-append-fast stdforms expanded))
          (cspec (xa-sandbox-caps-spec caps))
          (cf (xa-cflags-with-tc (list nil cspec t) (xa-cli-no-typecheck-direct-p) (xa-cli-strict-types-direct-p)))
          (mod0a (xa-cmod-new))
          (mod0 (xa-cmod-upd mod0a :pure t :o2 (list nil nil nil cf)))
          (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop-pre pforms mod0)))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) t)))
-         (mod1s (xa-shake-mod mod1u nil))
+         (mod1s (if mscratch (xa-umac-scratch-shake mod1u expanded stdforms) (xa-shake-mod mod1u nil)))
          (mod1c (xa-check-caps-mod (xa-check-fn-caps-mod mod1s t)))
          (mod1f (xa-infer-fixparams mod1c))
          (mod1ty (xa-infer-types-mod mod1f)))

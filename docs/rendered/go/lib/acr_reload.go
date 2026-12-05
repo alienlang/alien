@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 125 fns, 22 structs | 77 effectful]
+// [Alien pure view (go) | 128 fns, 22 structs | 81 effectful]
 // effects: spawn=5
 package acr_reload
 
@@ -164,7 +164,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_reload
 
-// export: xaoinfo, xaoinfo-format, xaoinfo-obj-id, xaoinfo-arch, xaoinfo-flags, xaoinfo-text-len, xaoinfo-gdata-len, xaoinfo-cdata-len, xaoinfo-sha256-hex, xaoinfo-byte-len, reload-sha256-hex, reload-validate-xao-bytes, reload-validate-xao-file, reload-build-xao7-bytes, versionspec, versionspec-version, versionspec-metadata, versionspec-xao-info, make-version-spec, regmodentry, regmodentry-version, regmodentry-metadata, regmodentry-xao-info, reloadauditentry, reloadauditentry-seq, reloadauditentry-timestamp-ns, reloadauditentry-action, reloadauditentry-from-vsn, reloadauditentry-to-vsn, reloadauditentry-outcome, reloadauditentry-detail, reloadstatus, reloadstatus-version, reloadstatus-suspended, reloadstatus-queued-count, reloadstatus-upgrade-count, reloadstatus-downgrade-count, reloadstatus-rollback-count, reloadstatus-canary-active, reloadstatus-last-error, reloadstatus-shadow-divergences, fleetupgradereport, fleetupgradereport-strategy, fleetupgradereport-target-vsn, fleetupgradereport-upgraded-count, fleetupgradereport-rolled-back-count, fleetupgradereport-completed, fleetupgradereport-committed, fleetupgradereport-error, fleetupgradereport-workers, fleetworkeroutcome, fleetworkeroutcome-version, fleetworkeroutcome-upgrade, fleetworkeroutcome-rollback, fleetworkeroutcome-resume, fleetworkeroutcome-error, modactormsg, modactorpid, reloadregreq, reloadregresp, reloadregpid, reload-registry-start, reload-register-version, reload-load-xao-version, reload-get-version, reload-current-version, reload-history, reload-registry-stop, reloadsrvmsg, reloadsrvreply, reloadsrvpid, srvcall, srvcallreply, srvcallfailed, srvupgrade, srvupgradereply, srvsuspend, srvresume, srvboolreply, srvgetstatus, srvstatusreply, srvstop, srvstopped, reload-server-start, reload-call, reload-call-result, reload-cast, reload-upgrade, reload-downgrade, reload-suspend, reload-suspend-lease, reload-resume, reload-status, reload-server-stop, reload-fleet-start, reload-fleet-upgrade, reload-fleet-stop
+// export: xaoinfo, xaoinfo-format, xaoinfo-obj-id, xaoinfo-arch, xaoinfo-flags, xaoinfo-text-len, xaoinfo-gdata-len, xaoinfo-cdata-len, xaoinfo-sha256-hex, xaoinfo-byte-len, reload-sha256-hex, reload-validate-xao-bytes, reload-validate-xao-file, reload-build-xao7-bytes, versionspece, versionspec, versionspec-version, versionspec-metadata, versionspec-xao-info, make-version-spec, regmodentry, regmodentry-version, regmodentry-metadata, regmodentry-xao-info, reloadauditentry, reloadauditentry-seq, reloadauditentry-timestamp-ns, reloadauditentry-action, reloadauditentry-from-vsn, reloadauditentry-to-vsn, reloadauditentry-outcome, reloadauditentry-detail, reloadstatus, reloadstatus-version, reloadstatus-suspended, reloadstatus-queued-count, reloadstatus-upgrade-count, reloadstatus-downgrade-count, reloadstatus-rollback-count, reloadstatus-canary-active, reloadstatus-last-error, reloadstatus-shadow-divergences, fleetupgradereport, fleetupgradereport-strategy, fleetupgradereport-target-vsn, fleetupgradereport-upgraded-count, fleetupgradereport-rolled-back-count, fleetupgradereport-completed, fleetupgradereport-committed, fleetupgradereport-error, fleetupgradereport-workers, fleetworkeroutcome, fleetworkeroutcome-version, fleetworkeroutcome-upgrade, fleetworkeroutcome-rollback, fleetworkeroutcome-resume, fleetworkeroutcome-error, modactormsg, modactorpid, reloadregreq, reloadregresp, reloadregpid, reload-registry-start, reload-register-version, reload-load-xao-version, reload-get-version, reload-current-version, reload-history, reload-registry-stop, reloadsrvmsg, reloadsrvreply, reloadsrvpid, srvcall, srvcallreply, srvcallfailed, srvupgrade, srvupgradereply, srvsuspend, srvresume, srvboolreply, srvgetstatus, srvstatusreply, srvstop, srvstopped, reload-server-start, reload-call, reload-call-result, reload-cast, reload-upgrade, reload-downgrade, reload-suspend, reload-suspend-lease, reload-resume, reload-status, reload-server-stop, reload-fleet-start, reload-fleet-upgrade, reload-fleet-stop
 
 // import result as res
 
@@ -1164,7 +1164,9 @@ func reloadBuildXao7Bytes(objId string, arch AlSym, textBytes string, gdataBytes
 }
 
 // Descriptor for one versioned actor behavior module supporting hot upgrade and rollback.
-type VersionSpec[S any, Q any, R any, K any, X any] struct {
+// The !e parameter publishes the behavior callbacks' capabilities, so the whole reload path
+// invokes them through statically checked calls instead of dynamic dispatch.
+type VersionSpecE[S any, Q any, R any, K any, X any] struct {
 	Version AlSym
 	HandleCall func(S, Q) struct{ Head S; Tail R }
 	HandleCast func(S, K) S
@@ -1175,13 +1177,36 @@ type VersionSpec[S any, Q any, R any, K any, X any] struct {
 	XaoInfo *XaoInfo
 }
 
-func makeVersionspec[S any, Q any, R any, K any, X any](version AlSym, handleCall func(S, Q) struct{ Head S; Tail R }, handleCast func(S, K) S, codeChange func(AlSym, S, X) res.Result[S, string], rollbackFn *func(AlSym, AlSym, S) S, healthCheck *func(S) res.Result[bool, string], metadata map[AlSym]string, xaoInfo *XaoInfo) VersionSpec[S, Q, R, K, X] {
-	return VersionSpec[S, Q, R, K, X]{Version: version, HandleCall: handleCall, HandleCast: handleCast, CodeChange: codeChange, RollbackFn: rollbackFn, HealthCheck: healthCheck, Metadata: metadata, XaoInfo: xaoInfo}
+func makeVersionspece[S any, Q any, R any, K any, X any](version AlSym, handleCall func(S, Q) struct{ Head S; Tail R }, handleCast func(S, K) S, codeChange func(AlSym, S, X) res.Result[S, string], rollbackFn *func(AlSym, AlSym, S) S, healthCheck *func(S) res.Result[bool, string], metadata map[AlSym]string, xaoInfo *XaoInfo) VersionSpecE[S, Q, R, K, X] {
+	return VersionSpecE[S, Q, R, K, X]{Version: version, HandleCall: handleCall, HandleCast: handleCast, CodeChange: codeChange, RollbackFn: rollbackFn, HealthCheck: healthCheck, Metadata: metadata, XaoInfo: xaoInfo}
 }
 
-// Convenience constructor for a VersionSpec without an attached XAO artifact.
-func makeVersionSpec[S any, Q any, R any, K any, X any](version AlSym, handleCall func(S, Q) struct{ Head S; Tail R }, handleCast func(S, K) S, codeChange func(AlSym, S, X) res.Result[S, string], rollbackFn *func(AlSym, AlSym, S) S, healthCheck *func(S) res.Result[bool, string], metadata map[AlSym]string) VersionSpec[S, Q, R, K, X] {
-	return makeVersionspec(
+// Backwards-compatible 5-parameter spelling of a spec whose callbacks publish no effects:
+// only this instantiation pays for dynamic invocation.
+type VersionSpec[S any, Q any, R any, K any, X any] = VersionSpecE[S, Q, R, K, X]
+
+// Stable accessor name for the version symbol at any effect instantiation.
+// !caps: !e
+func versionspecVersion[S any, Q any, R any, K any, X any](spec VersionSpecE[S, Q, R, K, X]) AlSym {
+	return versionspeceVersion(spec)
+}
+
+// Stable accessor name for the release metadata at any effect instantiation.
+// !caps: !e
+func versionspecMetadata[S any, Q any, R any, K any, X any](spec VersionSpecE[S, Q, R, K, X]) map[AlSym]string {
+	return versionspeceMetadata(spec)
+}
+
+// Stable accessor name for the attached artifact record at any effect instantiation.
+// !caps: !e
+func versionspecXaoInfo[S any, Q any, R any, K any, X any](spec VersionSpecE[S, Q, R, K, X]) *XaoInfo {
+	return versionspeceXaoInfo(spec)
+}
+
+// Convenience constructor for a VersionSpecE without an attached XAO artifact.
+// !caps: !e
+func makeVersionSpec[S any, Q any, R any, K any, X any](version AlSym, handleCall func(S, Q) struct{ Head S; Tail R }, handleCast func(S, K) S, codeChange func(AlSym, S, X) res.Result[S, string], rollbackFn *func(AlSym, AlSym, S) S, healthCheck *func(S) res.Result[bool, string], metadata map[AlSym]string) VersionSpecE[S, Q, R, K, X] {
+	return makeVersionspece(
 		version,
 		handleCall,
 		handleCast,
@@ -1580,18 +1605,19 @@ func acrMonotonicNs() int64 {
 	return __acr_rt_monotonic_ns(0)
 }
 
-// Interpret an invocation inside the worker's exception boundary. Callbacks are dynamic user code, so this
-// carries !dyn: the module then composes with programs or libraries holding escaping effectful closures.
+// Interpret an invocation inside the worker's exception boundary. The spec's !e instantiation
+// publishes exactly what the behavior callbacks may do, so every call here is statically checked
+// and the module composes with programs holding escaping effectful closures.
 // local
-// !caps: !dyn
-func runWork[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X], op WorkOp[S, Q, K, X]) res.Result[WorkValue[S, R], string] {
+// !caps: !e
+func runWork[S any, Q any, R any, K any, X any](spec VersionSpecE[S, Q, R, K, X], op WorkOp[S, Q, K, X]) res.Result[WorkValue[S, R], string] {
 	__xar_m := op
 	if __xar_v, ok := __xar_m.(DoCall[S, Q, K, X]); ok {
 		st := __xar_v.State
 		_ = st
 		req := __xar_v.Req
 		_ = req
-		p := versionspecHandleCall(spec)(st, req)
+		p := versionspeceHandleCall(spec)(st, req)
 		return res.ok(WorkCall{State: alHead(p), Reply: alTail(p)})
 	}
 	if __xar_v, ok := __xar_m.(DoCast[S, Q, K, X]); ok {
@@ -1599,7 +1625,7 @@ func runWork[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X],
 		_ = st
 		msg := __xar_v.Msg
 		_ = msg
-		return res.ok(WorkState{State: versionspecHandleCast(spec)(st, msg)})
+		return res.ok(WorkState{State: versionspeceHandleCast(spec)(st, msg)})
 	}
 	if __xar_v, ok := __xar_m.(DoChange[S, Q, K, X]); ok {
 		vsn := __xar_v.OldVsn
@@ -1608,7 +1634,7 @@ func runWork[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X],
 		_ = st
 		extra := __xar_v.Extra
 		_ = extra
-		_ = versionspecCodeChange(spec)(vsn, st, extra)
+		_ = versionspeceCodeChange(spec)(vsn, st, extra)
 		if false {
 			return res.ok(WorkState{State: migrated})
 		}
@@ -1620,7 +1646,7 @@ func runWork[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X],
 	if __xar_v, ok := __xar_m.(DoHealth[S, Q, K, X]); ok {
 		st := __xar_v.State
 		_ = st
-		check := versionspecHealthCheck(spec)
+		check := versionspeceHealthCheck(spec)
 		if (check == nil) {
 			return res.ok(WorkHealth{})
 		} else {
@@ -1645,7 +1671,7 @@ func runWork[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X],
 		_ = old
 		live := __xar_v.LiveState
 		_ = live
-		hook := versionspecRollbackFn(spec)
+		hook := versionspeceRollbackFn(spec)
 		if (hook == nil) {
 			return res.err("no rollback hook")
 		} else {
@@ -1657,8 +1683,8 @@ func runWork[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X],
 
 // Run the operation once the server sent 'run, unless its exit was already queued, and report back.
 // local
-// !caps: (!io !actors !try !dyn)
-func workRun[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X], op WorkOp[S, Q, K, X], to_2 ReloadSrvPid[S, Q, R, K, X], ref int64, deadline int64) AlSym {
+// !caps: (!io !actors !try !e)
+func workRun[S any, Q any, R any, K any, X any](spec VersionSpecE[S, Q, R, K, X], op WorkOp[S, Q, K, X], to_2 ReloadSrvPid[S, Q, R, K, X], ref int64, deadline int64) AlSym {
 	__xar_msg := alRecvTimeout(0) // recv-match
 	if __xar_msg == nil {
 		if (remainingMs(deadline) > 0) {
@@ -1694,8 +1720,8 @@ func workRun[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X],
 // (noproc) or dies before sending 'run ends it at once instead of leaving it parked until the deadline;
 // once running, the untrapped link kills it with its server.
 // local
-// !caps: (!io !actors !try !dyn)
-func workLoop[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X], op WorkOp[S, Q, K, X], to_2 ReloadSrvPid[S, Q, R, K, X], ref int64, deadline int64) AlSym {
+// !caps: (!io !actors !try !e)
+func workLoop[S any, Q any, R any, K any, X any](spec VersionSpecE[S, Q, R, K, X], op WorkOp[S, Q, K, X], to_2 ReloadSrvPid[S, Q, R, K, X], ref int64, deadline int64) AlSym {
 	sup.trapExit(true)
 	sup.link(to_2)
 	__xar_msg := alRecvTimeout(remainingMs(deadline)) // recv-match
@@ -1725,8 +1751,8 @@ func workLoop[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X]
 // caught by the worker's own link); a failed spawn or send never escapes, since every server of this
 // version shares the dispatcher.
 // local
-// !caps: (!io !actors !try !dyn)
-func modDispatch[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X], op WorkOp[S, Q, K, X], to_2 ReloadSrvPid[S, Q, R, K, X], ref int64, deadline int64) bool {
+// !caps: (!io !actors !try !e)
+func modDispatch[S any, Q any, R any, K any, X any](spec VersionSpecE[S, Q, R, K, X], op WorkOp[S, Q, K, X], to_2 ReloadSrvPid[S, Q, R, K, X], ref int64, deadline int64) bool {
 	r := xaTry(
 		func() bool {
 			var worker AlPid[AlSym] = spawn(
@@ -1747,8 +1773,8 @@ func modDispatch[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K,
 
 // Dispatch without invoking user code or waiting for another server's worker.
 // local
-// !caps: (!io !actors !try !dyn)
-func modActorLoop[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X]) AlSym {
+// !caps: (!io !actors !try !e)
+func modActorLoop[S any, Q any, R any, K any, X any](spec VersionSpecE[S, Q, R, K, X]) AlSym {
 	__xar_msg := alRecv() // recv-match
 	if __xar_v, ok := __xar_msg.(ModWork); ok {
 		ref := __xar_v.Ref
@@ -1774,8 +1800,8 @@ func modActorLoop[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K
 // servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
 // dispatcher (and with it every other server on the version) down; the exit notices are discarded.
 // local
-// !caps: (!io !actors !try !dyn)
-func spawnModActor[S any, Q any, R any, K any, X any](spec VersionSpec[S, Q, R, K, X]) ModActorPid[S, Q, R, K, X] {
+// !caps: (!io !actors !try !e)
+func spawnModActor[S any, Q any, R any, K any, X any](spec VersionSpecE[S, Q, R, K, X]) ModActorPid[S, Q, R, K, X] {
 	return spawn(
 		func() any {
 			sup.trapExit(true)
@@ -2089,12 +2115,13 @@ func regRecordAudit[S any, Q any, R any, K any, X any](reg ReloadRegPid[S, Q, R,
 }
 
 // Register an immutable version identity. Reusing a version name would invalidate saved entries.
-// Installing the spec's callbacks as dynamic code requires !dyn (as with grpc-route-unary).
-// !caps: (!io !actors !try !dyn)
-func reloadRegisterVersion[S any, Q any, R any, K any, X any](reg ReloadRegPid[S, Q, R, K, X], spec VersionSpec[S, Q, R, K, X]) res.Result[AlSym, string] {
-	vsn := versionspecVersion(spec)
+// The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
+// needs no dynamic dispatch.
+// !caps: (!io !actors !try !e)
+func reloadRegisterVersion[S any, Q any, R any, K any, X any](reg ReloadRegPid[S, Q, R, K, X], spec VersionSpecE[S, Q, R, K, X]) res.Result[AlSym, string] {
+	vsn := versionspeceVersion(spec)
 	mpid := spawnModActor(spec)
-	ent := makeRegmodentry(vsn, mpid, versionspecMetadata(spec), versionspecXaoInfo(spec))
+	ent := makeRegmodentry(vsn, mpid, versionspeceMetadata(spec), versionspeceXaoInfo(spec))
 	resp := otp.genCall(reg, RegRegister{Entry: ent, Action: alSym("register"), Detail: "registered"}, 5000)
 	if (resp == nil) {
 		send(mpid, ModStop{})
@@ -2119,9 +2146,9 @@ func reloadRegisterVersion[S any, Q any, R any, K any, X any](reg ReloadRegPid[S
 
 // Verify the compiled artifact manifest/checksum alongside the registered in-process behavior.
 // This neither loads the XAO's code nor proves that the behavior was built from the artifact.
-// !caps: (!io !fs-ro !actors !try !dyn)
-func reloadLoadXaoVersion[S any, Q any, R any, K any, X any](reg ReloadRegPid[S, Q, R, K, X], spec VersionSpec[S, Q, R, K, X], xaoPath string, expectedSha256 *string, expectedArch *AlSym) res.Result[XaoInfo, string] {
-	vsn := versionspecVersion(spec)
+// !caps: (!io !fs-ro !actors !try !e)
+func reloadLoadXaoVersion[S any, Q any, R any, K any, X any](reg ReloadRegPid[S, Q, R, K, X], spec VersionSpecE[S, Q, R, K, X], xaoPath string, expectedSha256 *string, expectedArch *AlSym) res.Result[XaoInfo, string] {
+	vsn := versionspeceVersion(spec)
 	__xar_m := reloadValidateXaoFile(xaoPath, expectedSha256, expectedArch)
 	if false {
 		regRecordAudit(
@@ -2136,7 +2163,7 @@ func reloadLoadXaoVersion[S any, Q any, R any, K any, X any](reg ReloadRegPid[S,
 	}
 	if false {
 		mpid := spawnModActor(spec)
-		ent := makeRegmodentry(vsn, mpid, versionspecMetadata(spec), info)
+		ent := makeRegmodentry(vsn, mpid, versionspeceMetadata(spec), info)
 		detail := alCat("manifest-only (behavior registered separately): xao=", xaoinfoObjId(info), " sha256=", xaoinfoSha256Hex(info))
 		resp := otp.genCall(reg, RegRegister{Entry: ent, Action: alSym("load-xao"), Detail: detail}, 5000)
 		if (resp == nil) {

@@ -28796,7 +28796,8 @@ function xaBeX64CompileJit(forms, symalist, jitvbase) {
  * Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
  * compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package. Macros expand once, under the node
  * budget, and the scan takes that output as is: a second expansion would rerun trait Pass A over its own
- * `__xat_` helpers and reject them.
+ * `__xat_` helpers and reject them. The defmacro expander's scratch unit compiles only the functions its walker and
+ * user macros reach (`xa-umac-scratch-shake`).
  */
 /** @caps !io */
 function xaBeX64CompileJitSandbox(forms0, symalist, jitvbase, caps) {
@@ -28816,14 +28817,15 @@ function xaBeX64CompileJitSandbox(forms0, symalist, jitvbase, caps) {
   const expanded = xaExpandMacrosLim(mforms, (al_truthy(mscratch) ? 0n : 20000n));
   const _dchk2 = (al_truthy(mscratch) ? true : xaSbxCheckDepth(expanded));
   const _nstd = xaSbCheckNoStdRedef(expanded);
-  const pforms = xaAppendFast(xaPrepStdForms(expanded), expanded);
+  const stdforms = xaPrepStdForms(expanded);
+  const pforms = xaAppendFast(stdforms, expanded);
   const cspec = xaSandboxCapsSpec(caps);
   const cf = xaCflagsWithTc([null, cspec, true], xaCliNoTypecheckDirectP(), xaCliStrictTypesDirectP());
   const mod0a = xaCmodNew();
   const mod0 = xaBeX64CmodSetPureO2(mod0a, [null, null, null, cf]);
   const mod1 = xaRstlLowerCmod(xaScanTopLoopPre(pforms, mod0));
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), true));
-  const mod1s = xaShakeMod(mod1u, null);
+  const mod1s = (al_truthy(mscratch) ? xaUmacScratchShake(mod1u, expanded, stdforms) : xaShakeMod(mod1u, null));
   const mod1c = xaCheckCapsMod(xaCheckFnCapsMod(mod1s, true));
   const mod1f = xaInferFixparams(mod1c);
   const mod1ty = xaInferTypesMod(mod1f);
