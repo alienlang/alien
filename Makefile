@@ -80,6 +80,8 @@ AIR_EVAL_MODULES := $(addprefix tools/air_eval/xa_air_eval_,core.aln mem.aln exe
 # alien-run source shards, in concatenation order: utilities/portability/discovery/cache-keys core, binary cache +
 # compile/exec + CLI parsing + self-test suite, then the tools/xa_run.aln CLI driver.
 RUN_MODULES := $(addprefix tools/run/xa_run_,core.aln exec.aln) tools/xa_run.aln
+OPT_MODULES := $(addprefix tools/opt/xa_opt_,core.aln pure.aln laws_verify.aln egraph.aln rewrite.aln lean.aln selftest_a.aln selftest_b.aln guard.aln) tools/xa_opt.aln
+VERIFY_MODULES := $(addprefix tools/verify/xa_verify_,parse.aln audit.aln kernel.aln vc.aln vc_eval.aln traits.aln equiv.aln selftest.aln) tools/xa_verify.aln
 
 # Cache primitives. Test the host once in Make, rather than probing GNU/BSD options on every cache access.
 ifeq ($(HOST_OS),Darwin)
@@ -429,7 +431,19 @@ build/xa_air_eval_all.aln: $(AIR_EVAL_MODULES) Makefile | build
 build/alien-air-eval: build/xa_air_eval_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-build/alien-opt: tools/xa_opt.aln $(compiler-prereq) | build
+build/xa_opt_all.aln: $(OPT_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_opt_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	first=1; for module in $(OPT_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
+
+build/alien-opt: build/xa_opt_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 build/alien-test: tools/xa_self_test.aln $(compiler-prereq) | build
@@ -438,7 +452,19 @@ build/alien-test: tools/xa_self_test.aln $(compiler-prereq) | build
 build/alien-lean: tools/xa_lean.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-build/alien-verify: tools/xa_verify.aln $(compiler-prereq) | build
+build/xa_verify_all.aln: $(VERIFY_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_verify_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	first=1; for module in $(VERIFY_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
+
+build/alien-verify: build/xa_verify_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 # alien-render is split across tools/render/*.aln shards plus the tools/xa_render.aln driver (last: every macro a
