@@ -479,9 +479,11 @@ test-acr: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/acr/t_perf_acr_compile.aln
 
 # Verify all Lean 4 formal proofs for ACR runtime protocols, Raft safety, and CRDT convergence (0 sorry/axiom)
-# Each ACR proof file must pass the run_verify.aln proof-gate scan (forbidden tokens, import/attribute/set_option
-# allowlists, no macros) and then compile under Lean with zero output: a warning that a file-level
-# `set_option warningAsError false` demoted, or any other message, fails the gate.
+# `run_verify.aln --verify-acr-file` runs the static proof gate on each ACR proof file (forbidden tokens,
+# import/attribute/set_option allowlists, no macros), then `lean -DwarningAsError=true`, which must exit 0. A file with
+# no `#print axioms` command must make Lean print nothing (a warning a file-level `set_option warningAsError false`
+# demoted, or any other message, fails the gate); a file with one (SessionSafety.lean) must audit every public theorem,
+# and Lean must print exactly those axiom reports, with only propext/Classical.choice/Quot.sound and no other line.
 verify-acr: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
@@ -493,9 +495,7 @@ verify-acr: build/alien-compiler build/alien build/alien-run
 		[ -f "$$f" ] || continue; \
 		found=1; \
 		echo "[verify-acr] $$f"; \
-		./bench/verify/run_verify.aln --scan-lean-file "$$f" || { echo "ERROR: proof-gate scan rejected $$f" >&2; exit 1; }; \
-		out=$$(lean -DwarningAsError=true "$$f" 2>&1) || { printf '%s\n' "$$out" >&2; echo "ERROR: lean failed on $$f" >&2; exit 1; }; \
-		[ -z "$$out" ] || { printf '%s\n' "$$out" >&2; echo "ERROR: lean printed messages for $$f (warnings are not allowed)" >&2; exit 1; }; \
+		./bench/verify/run_verify.aln --verify-acr-file "$$f" || { echo "ERROR: proof gate rejected $$f" >&2; exit 1; }; \
 	done; \
 	[ "$$found" = "1" ] || { echo "ERROR: no bench/verify/acr/*.lean files found" >&2; exit 1; }
 
