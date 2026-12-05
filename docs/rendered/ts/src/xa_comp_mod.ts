@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1039 fns, 0 structs | 115 effectful]
+// [Alien pure view (ts) | 1070 fns, 0 structs | 117 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -21428,6 +21428,504 @@ export function xaJitAlnOverlap(uforms: unknown, embed: unknown, symalist: unkno
       return xaJitX64FromCmod(full, symalist, jitvbase);
     } else {
       return tail(r);
+    }
+  }
+}
+
+/**
+ * Lowercase names of the functions an embedded-stdlib form list defines (the `(__xa_std_begin)` region that
+ * `xa-prep-std-forms` prepends), so the macro scratch shake can tell stdlib definitions from user roots.
+ */
+export function xaUmacStdDefNames(forms: unknown, acc: unknown): unknown {
+  if ((pairp(forms) === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    const nm = (
+      (pairp(f) &&
+        symbolp(head(f)) &&
+        pairp(tail(f)) &&
+        al_truthy((() => {
+          const hn = stringDowncase(al_str(head(f)));
+          return (
+            al_equal(hn, "def") ||
+            (al_equal(hn, "defun") || (al_equal(hn, "def-") || al_equal(hn, "defun-local")))
+          );
+        })()))
+        ? xaDefHdrName(nth(1n, f))
+        : null
+    );
+    return xaUmacStdDefNames(tail(forms), (((!(nm === null)) && symbolp(nm)) ? xaSbPut(al_str(nm), true, acc) : acc));
+  }
+}
+
+/** Reachability roots of a macro scratch module: every function not defined by the embedded stdlib, in order. */
+export function xaUmacScratchRoots(names: unknown, stdset: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    return xaUmacScratchRoots(tail(names), stdset, (al_truthy(xaSbHasP(head(names), stdset)) ? acc : cons(head(names), acc)));
+  }
+}
+
+/**
+ * The defmacro expander's one-shot scratch sandbox (`xa-macro-scratch-caps`) compiles only what the walker and the
+ * user macros reach: every non-stdlib function stays a root, plus the variadic `apply` guard and the AIR hook-mask
+ * roots. The host runtime serves the runtime-to-stdlib hooks (`format-sexp`, `parse-lisp`, ...) from its own copies,
+ * so unreferenced embedded-stdlib functions skip lowering, verification and codegen.
+ */
+export function xaUmacScratchShake(mod: unknown, uforms: unknown, stdforms: unknown): unknown {
+  const stdset = xaUmacStdDefNames(stdforms, null);
+  const hooks = cons(
+    "xa-std-proper-list-p",
+    xaAirStdRoots(true, xaAirNeededHookMask(uforms, null, null), xaCmodTraceFn(mod))
+  );
+  const r0 = xaShakeSeedNames(hooks, xaCmodXcmfuns(mod), null, null);
+  return xaShakeModFinish(mod, xaUmacScratchRoots(xaCmodXcmfunord(mod), stdset, null), r0);
+}
+
+/**
+ * Fail-closed rejection for `xa-expand-module-private-macros-source`: callers treat any error (a non-zero exit) as
+ * "fall back to whole-bundle expansion", so every unsupported or unprovable shape raises this one prefixed error.
+ */
+export function xaMpmReject(why: unknown): unknown {
+  throw new Error(("NOT_PRIVATE_MODULE: " + why));
+}
+
+/** Lowercase head name of a list form, or "" for anything that is not a pair headed by a non-nil symbol. */
+export function xaMpmHead(f: unknown): unknown {
+  if ((pairp(f) && symbolp(head(f)) && (!(head(f) === null)))) {
+    return stringDowncase(al_str(head(f)));
+  } else {
+    return "";
+  }
+}
+
+/**
+ * Split a module body into `(headers . rest)`: `(import ...)` / `(export ...)` clauses and every other form, both in
+ * source order; a nested `(module ...)` is rejected.
+ */
+export function xaMpmSplitBody(body: unknown, hdrs: unknown, rest: unknown): unknown {
+  if ((body === null)) {
+    return cons(reverse(hdrs), reverse(rest));
+  } else if ((pairp(body) === null)) {
+    return xaMpmReject("module body is not a proper list");
+  } else {
+    const f = head(body);
+    const hn = xaMpmHead(f);
+    if (al_equal(hn, "module")) {
+      return xaMpmReject("nested (module ...) form");
+    } else if ((al_equal(hn, "import") || al_equal(hn, "export"))) {
+      return xaMpmSplitBody(tail(body), cons(f, hdrs), rest);
+    } else {
+      return xaMpmSplitBody(tail(body), hdrs, cons(f, rest));
+    }
+  }
+}
+
+/** AVL set of the lowercase names of the top-level `(defmacro name ...)` forms of a module body. */
+export function xaMpmMacroNames(forms: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    if ((al_equal(xaMpmHead(f), "defmacro") &&
+      pairp(tail(f)) &&
+      symbolp(nth(1n, f)) &&
+      (!(nth(1n, f) === null)))) {
+      return xaMpmMacroNames(tail(forms), xaAvlPut(stringDowncase(al_str(nth(1n, f))), true, acc));
+    } else {
+      return xaMpmMacroNames(tail(forms), acc);
+    }
+  }
+}
+
+/** Check the symbols of one `(export ...)` clause: `*` or a defined macro name would export a macro (rejected). */
+export function xaMpmChkExportSyms(syms: unknown, mset: unknown): unknown {
+  if ((syms === null)) {
+    return true;
+  } else if ((pairp(syms) === null)) {
+    return xaMpmReject("malformed (export ...) clause");
+  } else {
+    const s = head(syms);
+    if ((symbolp(s) && (!(s === null)) && al_equal(al_str(s), "*"))) {
+      return xaMpmReject("(export *) may export a macro");
+    } else if ((symbolp(s) && (!(s === null)) && (!(xaAvlGet(stringDowncase(al_str(s)), mset) === null)))) {
+      return xaMpmReject(("exported defmacro " + stringDowncase(al_str(s))));
+    } else {
+      return xaMpmChkExportSyms(tail(syms), mset);
+    }
+  }
+}
+
+/**
+ * Validate the header clauses: no export may name a macro and every clause is a proper list naming its target;
+ * imports are resolved (non-partially) against the supplied macro-free dependency modules.
+ */
+export function xaMpmChkHeaders(hdrs: unknown, mset: unknown): unknown {
+  if ((hdrs === null)) {
+    return true;
+  } else {
+    const f = head(hdrs);
+    const hn = xaMpmHead(f);
+    if ((xaProperListP(f) === null)) {
+      return xaMpmReject(("malformed (" + (hn + " ...) clause")));
+    } else if (al_equal(hn, "export")) {
+      const _c = xaMpmChkExportSyms(tail(f), mset);
+      return xaMpmChkHeaders(tail(hdrs), mset);
+    } else if ((pairp(tail(f)) === null)) {
+      return xaMpmReject("malformed (import ...) clause");
+    } else {
+      return xaMpmChkHeaders(tail(hdrs), mset);
+    }
+  }
+}
+
+/** Exported names of the header `(export ...)` clauses, as an AVL set of lowercase strings. */
+export function xaMpmExportSet(hdrs: unknown, acc: unknown): unknown {
+  if ((hdrs === null)) {
+    return acc;
+  } else {
+    const f = head(hdrs);
+    if (al_equal(xaMpmHead(f), "export")) {
+      return xaMpmExportSet(tail(hdrs), xaMpmPutSyms(tail(f), acc));
+    } else {
+      return xaMpmExportSet(tail(hdrs), acc);
+    }
+  }
+}
+
+/** Add every non-nil symbol of a proper list to an AVL set of lowercase names. */
+export function xaMpmPutSyms(syms: unknown, acc: unknown): unknown {
+  if ((pairp(syms) === null)) {
+    return acc;
+  } else {
+    return xaMpmPutSyms(tail(syms), (
+      (symbolp(head(syms)) && (!(head(syms) === null)))
+        ? xaAvlPut(stringDowncase(al_str(head(syms))), true, acc)
+        : acc
+    ));
+  }
+}
+
+/** AVL set of the lowercase names every top-level def form of `forms` defines. */
+export function xaMpmDefNames(forms: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const nm = xaUmacAnyDefName(head(forms));
+    return xaMpmDefNames(tail(forms), ((nm === null) ? acc : xaAvlPut(nm, true, acc)));
+  }
+}
+
+/** Exported names defined before expansion that are missing afterwards (an exported helper must never be pruned). */
+export function xaMpmChkExportsKept(names: unknown, before: unknown, after: unknown): unknown {
+  if ((names === null)) {
+    return true;
+  } else if (((!(xaAvlGet(head(names), before) === null)) && (xaAvlGet(head(names), after) === null))) {
+    return xaMpmReject(("expansion dropped exported definition " + head(names)));
+  } else {
+    return xaMpmChkExportsKept(tail(names), before, after);
+  }
+}
+
+/** Reject any `(module ...)`, `(import ...)` or `(export ...)` form a macro expansion spliced into the module body. */
+export function xaMpmChkNoDecls(forms: unknown): unknown {
+  if ((forms === null)) {
+    return true;
+  } else {
+    const hn = xaMpmHead(head(forms));
+    if ((al_equal(hn, "module") || al_equal(hn, "import") || al_equal(hn, "export"))) {
+      return xaMpmReject(("macro expansion emitted (" + (hn + " ...)")));
+    } else {
+      return xaMpmChkNoDecls(tail(forms));
+    }
+  }
+}
+
+/**
+ * Pre-expansion checks of an unflattened module body (the `xa-umac-prep-opts` checks minus flattening); returns
+ * the first free gensym id.
+ */
+export function xaMpmBodyPrep(body: unknown): unknown {
+  const _chk = xaCheckNoInternalSymsOnlyOpts(body, null);
+  const _chkx = xaUmacChkNoXamDefs(body);
+  const _clash = xaUmacChkFnMacroClash(body, xaUmacTopMacroNames(body, null));
+  const _tmc = xaTrChkMacroCollide(body, null);
+  return (xaUmacMaxMgLoop([body], 0n) + 1n);
+}
+
+/**
+ * Post-expansion checks of the expanded module body (no spliced declarations, no internal ops), then dead private
+ * macro-helper pruning.
+ */
+export function xaMpmBodyPost(out0: unknown, hset: unknown): unknown {
+  const _dchk = xaMpmChkNoDecls(out0);
+  const _ichk = xaCheckNoInternalOpsOpts(out0, null);
+  return xaUmacPruneDeadHelpers(out0, hset);
+}
+
+/**
+ * Reference prep: the standard frontend's checks and full (non-partial) module flattening, so every import must
+ * resolve to a supplied module; returns `(start-id . flattened-forms)`.
+ */
+export function xaMpmFlatPrep(forms: unknown): unknown {
+  const _chk = xaCheckNoInternalSymsOnlyOpts(forms, null);
+  const _chkx = xaUmacChkNoXamDefs(forms);
+  const _nchk = xaModChkNestedModimp(forms);
+  const mforms = xaExpandModulesIfOpt(forms, null, null);
+  const _pchk = xaModEnforcePrivs(mforms);
+  const _clash = xaUmacChkFnMacroClash(mforms, xaUmacTopMacroNames(mforms, null));
+  const _tmc = xaTrChkMacroCollide(mforms, null);
+  return cons((xaUmacMaxMgLoop([mforms], 0n) + 1n), mforms);
+}
+
+/** Reference post: strip macro-time helper copies, enforce module privacy, check internal ops, prune dead helpers. */
+export function xaMpmFlatPost(out0: unknown, hset: unknown): unknown {
+  const out1 = xaModEnforcePrivs(xaMhStrip(out0));
+  const _ichk = xaCheckNoInternalOpsOpts(out1, null);
+  return xaUmacPruneDeadHelpers(out1, hset);
+}
+
+/**
+ * Run the sandboxed macro waves over `forms` (sandbox batches cannot nest in `xa-try`, so the daemon-safe
+ * `xa-umac-run-pass-try-h` guards only the host-side steps); returns `(forms . hset)` or rejects.
+ */
+/** @caps (!try !jit) */
+export function xaMpmRunWaves(what: unknown, forms: unknown, startId: unknown): unknown {
+  const res = xaUmacRunPassTryH(forms, startId, 0n, null, xaUmacTotalFuel());
+  if (al_truthy(head(res))) {
+    return tail(res);
+  } else {
+    return xaMpmReject((what + (": " + (stringp(tail(res)) ? tail(res) : formatSexp(tail(res))))));
+  }
+}
+
+/** Flatten an already macro-free program exactly as a downstream build would (full non-partial flattening). */
+export function xaMpmFlatten(forms: unknown): unknown {
+  const _chk = xaCheckNoInternalOps(forms);
+  const _nchk = xaModChkNestedModimp(forms);
+  return xaModEnforcePrivs(xaExpandModulesIfOpt(forms, null, null));
+}
+
+/**
+ * Gensym id span of a (lowercased) symbol name: `(start . end)` of `__mg_<digits>` (end at the `_` after the digits),
+ * or nil when the name carries no gensym.
+ */
+export function xaMpmMgSpan(s: unknown): unknown {
+  const i = stringFind(s, "__mg_", 0n);
+  if ((i < 0n)) {
+    return null;
+  } else {
+    const j = xaMpmDigitsEnd(s, (i + 5n), al_len(s));
+    if (((j > (i + 5n)) && (j < al_len(s)) && al_equal(al_at(s, j), 95n))) {
+      return cons(i, j);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Index of the first non-digit byte of `s` at or after `i`. */
+export function xaMpmDigitsEnd(s: unknown, i: unknown, n: unknown): unknown {
+  if (((i < n) && (al_at(s, i) >= 48n) && (al_at(s, i) <= 57n))) {
+    return xaMpmDigitsEnd(s, (i + 1n), n);
+  } else {
+    return i;
+  }
+}
+
+/**
+ * Flatten an S-expression into canonical tokens (reversed), renumbering gensym ids by first occurrence so two
+ * expansions that differ only in gensym numbering compare equal; `nid` counts the ids seen so far. Plain symbols
+ * keep their exact case (tag "s") and renumbered gensyms use their own tag "g" so they never alias a literal name.
+ */
+export function xaMpmCanonLoop(stk: unknown, acc: unknown, idmap: unknown, nid: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if ((x === null)) {
+      return xaMpmCanonLoop(rem, cons(cons("n", null), acc), idmap, nid);
+    } else if (symbolp(x)) {
+      const s = al_str(x);
+      const sp = xaMpmMgSpan(stringDowncase(s));
+      if ((sp === null)) {
+        return xaMpmCanonLoop(rem, cons(cons("s", s), acc), idmap, nid);
+      } else {
+        const id = al_sub(s, (head(sp) + 5n), tail(sp));
+        const hit = xaAvlGet(id, idmap);
+        const k = ((hit === null) ? nid : tail(hit));
+        const cs = (al_sub(s, 0n, head(sp)) + ("__mg_c" + (al_str(k) + al_sub(s, tail(sp), al_len(s)))));
+        return xaMpmCanonLoop(rem, cons(cons("g", cs), acc), ((hit === null) ? xaAvlPut(id, k, idmap) : idmap), ((hit === null) ? (nid + 1n) : nid));
+      }
+    } else if (pairp(x)) {
+      return xaMpmCanonLoop(cons(head(x), cons(tail(x), rem)), cons(cons("p", null), acc), idmap, nid);
+    } else if (vecp(x)) {
+      return xaMpmCanonLoop(xaUmacPushVec(x, 0n, al_len(x), rem), cons(cons("v", al_len(x)), acc), idmap, nid);
+    } else {
+      return xaMpmCanonLoop(rem, cons(cons("a", x), acc), idmap, nid);
+    }
+  }
+}
+
+/** Compare two canonical token lists element by element (tag and payload `equal`). */
+export function xaMpmTokensEq(as: unknown, bs: unknown): unknown {
+  if (((as === null) && (bs === null))) {
+    return true;
+  } else if (((as === null) || (bs === null))) {
+    return null;
+  } else if ((al_equal(head(head(as)), head(head(bs))) && al_equal(tail(head(as)), tail(head(bs))))) {
+    return xaMpmTokensEq(tail(as), tail(bs));
+  } else {
+    return null;
+  }
+}
+
+/** True when two form lists are identical up to a consistent renumbering of gensym ids. */
+export function xaMpmAlphaEq(a: unknown, b: unknown): unknown {
+  return xaMpmTokensEq(xaMpmCanonLoop([a], null, null, 0n), xaMpmCanonLoop([b], null, null, 0n));
+}
+
+/** Unwrap an `xa-try` result vector, turning any failure into a fail-closed `NOT_PRIVATE_MODULE:` rejection. */
+export function xaMpmUnwrap(what: unknown, r: unknown): unknown {
+  if (al_equal(al_at(r, 0n), sym("ok"))) {
+    return al_at(r, 1n);
+  } else {
+    return xaMpmReject((what + (": " + (stringp(al_at(r, 1n)) ? al_at(r, 1n) : formatSexp(al_at(r, 1n))))));
+  }
+}
+
+/** Validate one module form's shape (proper list, valid module name); `what` names it in the rejection. */
+export function xaMpmChkModShape(f: unknown, what: unknown): unknown {
+  if (((!(al_equal(xaMpmHead(f), "module"))) || (xaProperListP(f) === null))) {
+    return xaMpmReject((what + " must be a (module ...) form"));
+  } else if (((pairp(tail(f)) === null) ||
+    (symbolp(nth(1n, f)) === null) ||
+    (nth(1n, f) === null) ||
+    (xaModValidNameP(stringDowncase(al_str(nth(1n, f)))) === null))) {
+    return xaMpmReject(("invalid module name in " + what));
+  } else {
+    return true;
+  }
+}
+
+/**
+ * Validate the dependency modules preceding the target: each is a well-formed `(module ...)` with no `defmacro`
+ * and no nested module, so it expands identically in the reference and the module-preserving pipelines.
+ */
+export function xaMpmChkDeps(deps: unknown): unknown {
+  if ((tail(deps) === null)) {
+    return true;
+  } else {
+    const d = head(deps);
+    const _s = xaMpmChkModShape(d, "dependency");
+    const _m = (
+      al_truthy(xaUmacHasDefmacroP([d]))
+        ? xaMpmReject(("dependency module " + (stringDowncase(al_str(nth(1n, d))) + " defines a defmacro")))
+        : true
+    );
+    const _n = xaMpmSplitBody(tail(tail(d)), null, null);
+    return xaMpmChkDeps(tail(deps));
+  }
+}
+
+/** All but the last element of a non-empty proper list, in order. */
+export function xaMpmButlast(xs: unknown, acc: unknown): unknown {
+  if ((tail(xs) === null)) {
+    return reverse(acc);
+  } else {
+    return xaMpmButlast(tail(xs), cons(head(xs), acc));
+  }
+}
+
+/** Last element of a non-empty proper list. */
+export function xaMpmLast(xs: unknown): unknown {
+  if ((tail(xs) === null)) {
+    return head(xs);
+  } else {
+    return xaMpmLast(tail(xs));
+  }
+}
+
+/**
+ * Expand only the private `defmacro`s of the last module of `(dep_1 ... dep_k target)` while keeping its
+ * `(module M (import ...) (export ...) ...)` wrapper, so a library module can be pre-expanded and cached
+ * independently of its importers. The `dep_i` are macro-free modules the target may import; every import must
+ * resolve against them (full non-partial flattening). Fails closed with `NOT_PRIVATE_MODULE: <reason>` unless the
+ * target exports no macro and the printed target, read back, prefixed with the deps and flattened, matches the
+ * standard flatten-then-expand frontend over the whole program up to gensym numbering. Returns only the target text.
+ */
+/** @caps (!try !jit) */
+export function xaExpandModulePrivateMacrosSource(forms0: unknown): unknown {
+  if (((pairp(forms0) === null) || (xaProperListP(forms0) === null))) {
+    return xaMpmReject("input must be a non-empty list of (module ...) forms ending in exactly one target module");
+  } else {
+    const _d = xaMpmChkDeps(forms0);
+    const _t = xaMpmChkModShape(xaMpmLast(forms0), "target");
+    const forms = xaMpmUnwrap("reader", xaTry(
+      (() => {
+        return xaNormVecLits(forms0);
+      })
+    ));
+    const deps = xaMpmButlast(forms, null);
+    const mf = xaMpmLast(forms);
+    const mname = nth(1n, mf);
+    const sp = xaMpmSplitBody(tail(tail(mf)), null, null);
+    const hdrs = head(sp);
+    const body = tail(sp);
+    const mset = xaMpmMacroNames(body, null);
+    if ((mset === null)) {
+      return xaMpmReject("module defines no defmacro");
+    } else {
+      const _h = xaMpmChkHeaders(hdrs, mset);
+      const rprep = xaMpmUnwrap("reference expansion", xaTry(
+        (() => {
+          return xaMpmFlatPrep(forms);
+        })
+      ));
+      const rres = xaMpmRunWaves("reference expansion", tail(rprep), head(rprep));
+      const ref = xaMpmUnwrap("reference expansion", xaTry(
+        (() => {
+          return xaMpmFlatPost(head(rres), tail(rres));
+        })
+      ));
+      const bstart = xaMpmUnwrap("private expansion", xaTry(
+        (() => {
+          return xaMpmBodyPrep(body);
+        })
+      ));
+      const bres = xaMpmRunWaves("private expansion", body, bstart);
+      const ebody = xaMpmUnwrap("private expansion", xaTry(
+        (() => {
+          return xaMpmBodyPost(head(bres), tail(bres));
+        })
+      ));
+      const exps = xaMpmExportSet(hdrs, null);
+      const _k = xaMpmChkExportsKept(xaAvlKeysStk([exps], null), xaMpmDefNames(body, null), xaMpmDefNames(ebody, null));
+      const out = cons(sym("module"), cons(mname, xaAppendFast(hdrs, ebody)));
+      const txt = xaFmtSrcProgLoop([out], null, xaStdLparen(), xaStdRparen());
+      const back = xaMpmUnwrap("re-read", xaTry(
+        (() => {
+          return xaNormVecLits(xaStdParseLisp(txt));
+        })
+      ));
+      const _one = (
+        (pairp(back) && (tail(back) === null))
+          ? true
+          : xaMpmReject("re-read yielded more than one form")
+      );
+      const chk = xaMpmUnwrap("re-flatten", xaTry(
+        (() => {
+          return xaMpmFlatten(xaAppendFast(deps, back));
+        })
+      ));
+      if (al_truthy(xaMpmAlphaEq(xaNormVecLits(ref), xaNormVecLits(chk)))) {
+        return txt;
+      } else {
+        return xaMpmReject("module-preserving expansion differs from the flattened reference expansion");
+      }
     }
   }
 }

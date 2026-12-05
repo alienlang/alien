@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1039 fns, 0 structs | 115 effectful]
+// [Alien pure view (rust) | 1070 fns, 0 structs | 117 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -21252,6 +21252,477 @@ pub fn xa_jit_aln_overlap(uforms: Val, embed: Val, symalist: Val, jitvbase: Val,
             xa_jit_x64_from_cmod(full, symalist, jitvbase)
         } else {
             tail(r)
+        }
+    }
+}
+
+/// Lowercase names of the functions an embedded-stdlib form list defines (the `(__xa_std_begin)` region that
+/// `xa-prep-std-forms` prepends), so the macro scratch shake can tell stdlib definitions from user roots.
+pub fn xa_umac_std_def_names(forms: Val, acc: Val) -> Val {
+    if pairp(forms).is_none() {
+        acc
+    } else {
+        let f = head(forms);
+        let nm = if (pairp(f) &&
+                symbolp(head(f)) &&
+                pairp(tail(f)) &&
+                al_truthy({
+                    let hn = string_downcase(head(f).to_string());
+                    ((hn == "def") || ((hn == "defun") || ((hn == "def-") || (hn == "defun-local"))))
+                })) {
+            xa_def_hdr_name(nth(1, f))
+        } else {
+            None
+        };
+        xa_umac_std_def_names(tail(forms), (if ((!nm.is_none()) && symbolp(nm)) { xa_sb_put(nm.to_string(), true, acc) } else { acc }))
+    }
+}
+
+/// Reachability roots of a macro scratch module: every function not defined by the embedded stdlib, in order.
+pub fn xa_umac_scratch_roots(names: Val, stdset: Val, acc: Val) -> Val {
+    if names.is_none() {
+        reverse(acc)
+    } else {
+        xa_umac_scratch_roots(tail(names), stdset, (if al_truthy(xa_sb_has_p(head(names), stdset)) { acc } else { cons(head(names), acc) }))
+    }
+}
+
+/// The defmacro expander's one-shot scratch sandbox (`xa-macro-scratch-caps`) compiles only what the walker and the
+/// user macros reach: every non-stdlib function stays a root, plus the variadic `apply` guard and the AIR hook-mask
+/// roots. The host runtime serves the runtime-to-stdlib hooks (`format-sexp`, `parse-lisp`, ...) from its own copies,
+/// so unreferenced embedded-stdlib functions skip lowering, verification and codegen.
+pub fn xa_umac_scratch_shake(mod_: Val, uforms: Val, stdforms: Val) -> Val {
+    let stdset = xa_umac_std_def_names(stdforms, None);
+    let hooks = cons(
+        "xa-std-proper-list-p",
+        xa_air_std_roots(true, xa_air_needed_hook_mask(uforms, None, None), xa_cmod_trace_fn(mod_))
+    );
+    let r0 = xa_shake_seed_names(hooks, xa_cmod_xcmfuns(mod_), None, None);
+    xa_shake_mod_finish(mod_, xa_umac_scratch_roots(xa_cmod_xcmfunord(mod_), stdset, None), r0)
+}
+
+/// Fail-closed rejection for `xa-expand-module-private-macros-source`: callers treat any error (a non-zero exit) as
+/// "fall back to whole-bundle expansion", so every unsupported or unprovable shape raises this one prefixed error.
+pub fn xa_mpm_reject(why: Val) -> Val {
+    panic!("{}", concat("NOT_PRIVATE_MODULE: ", why));
+}
+
+/// Lowercase head name of a list form, or "" for anything that is not a pair headed by a non-nil symbol.
+pub fn xa_mpm_head(f: Val) -> Val {
+    if (pairp(f) && symbolp(head(f)) && (!head(f).is_none())) {
+        string_downcase(head(f).to_string())
+    } else {
+        ""
+    }
+}
+
+/// Split a module body into `(headers . rest)`: `(import ...)` / `(export ...)` clauses and every other form, both in
+/// source order; a nested `(module ...)` is rejected.
+pub fn xa_mpm_split_body(body: Val, hdrs: Val, rest: Val) -> Val {
+    if body.is_none() {
+        cons(reverse(hdrs), reverse(rest))
+    } else if pairp(body).is_none() {
+        xa_mpm_reject("module body is not a proper list")
+    } else {
+        let f = head(body);
+        let hn = xa_mpm_head(f);
+        if (hn == "module") {
+            xa_mpm_reject("nested (module ...) form")
+        } else if ((hn == "import") || (hn == "export")) {
+            xa_mpm_split_body(tail(body), cons(f, hdrs), rest)
+        } else {
+            xa_mpm_split_body(tail(body), hdrs, cons(f, rest))
+        }
+    }
+}
+
+/// AVL set of the lowercase names of the top-level `(defmacro name ...)` forms of a module body.
+pub fn xa_mpm_macro_names(forms: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        acc
+    } else {
+        let f = head(forms);
+        if ((xa_mpm_head(f) == "defmacro") &&
+            pairp(tail(f)) &&
+            symbolp(nth(1, f)) &&
+            (!(nth(1, f)).is_none())) {
+            xa_mpm_macro_names(tail(forms), xa_avl_put(string_downcase((nth(1, f)).to_string()), true, acc))
+        } else {
+            xa_mpm_macro_names(tail(forms), acc)
+        }
+    }
+}
+
+/// Check the symbols of one `(export ...)` clause: `*` or a defined macro name would export a macro (rejected).
+pub fn xa_mpm_chk_export_syms(syms: Val, mset: Val) -> Val {
+    if syms.is_none() {
+        true
+    } else if pairp(syms).is_none() {
+        xa_mpm_reject("malformed (export ...) clause")
+    } else {
+        let s = head(syms);
+        if (symbolp(s) && (!s.is_none()) && (s.to_string() == "*")) {
+            xa_mpm_reject("(export *) may export a macro")
+        } else if (symbolp(s) &&
+            (!s.is_none()) &&
+            (!(xa_avl_get(string_downcase(s.to_string()), mset)).is_none())) {
+            xa_mpm_reject(concat("exported defmacro ", string_downcase(s.to_string())))
+        } else {
+            xa_mpm_chk_export_syms(tail(syms), mset)
+        }
+    }
+}
+
+/// Validate the header clauses: no export may name a macro and every clause is a proper list naming its target;
+/// imports are resolved (non-partially) against the supplied macro-free dependency modules.
+pub fn xa_mpm_chk_headers(hdrs: Val, mset: Val) -> Val {
+    if hdrs.is_none() {
+        true
+    } else {
+        let f = head(hdrs);
+        let hn = xa_mpm_head(f);
+        if xa_proper_list_p(f).is_none() {
+            xa_mpm_reject(concat("malformed (", concat(hn, " ...) clause")))
+        } else if (hn == "export") {
+            let _c = xa_mpm_chk_export_syms(tail(f), mset);
+            xa_mpm_chk_headers(tail(hdrs), mset)
+        } else if pairp(tail(f)).is_none() {
+            xa_mpm_reject("malformed (import ...) clause")
+        } else {
+            xa_mpm_chk_headers(tail(hdrs), mset)
+        }
+    }
+}
+
+/// Exported names of the header `(export ...)` clauses, as an AVL set of lowercase strings.
+pub fn xa_mpm_export_set(hdrs: Val, acc: Val) -> Val {
+    if hdrs.is_none() {
+        acc
+    } else {
+        let f = head(hdrs);
+        if (xa_mpm_head(f) == "export") {
+            xa_mpm_export_set(tail(hdrs), xa_mpm_put_syms(tail(f), acc))
+        } else {
+            xa_mpm_export_set(tail(hdrs), acc)
+        }
+    }
+}
+
+/// Add every non-nil symbol of a proper list to an AVL set of lowercase names.
+pub fn xa_mpm_put_syms(syms: Val, acc: Val) -> Val {
+    if pairp(syms).is_none() {
+        acc
+    } else {
+        xa_mpm_put_syms(tail(syms), if (symbolp(head(syms)) && (!head(syms).is_none())) {
+            xa_avl_put(string_downcase(head(syms).to_string()), true, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// AVL set of the lowercase names every top-level def form of `forms` defines.
+pub fn xa_mpm_def_names(forms: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        acc
+    } else {
+        let nm = xa_umac_any_def_name(head(forms));
+        xa_mpm_def_names(tail(forms), (if nm.is_none() { acc } else { xa_avl_put(nm, true, acc) }))
+    }
+}
+
+/// Exported names defined before expansion that are missing afterwards (an exported helper must never be pruned).
+pub fn xa_mpm_chk_exports_kept(names: Val, before: Val, after: Val) -> Val {
+    if names.is_none() {
+        true
+    } else if ((!(xa_avl_get(head(names), before)).is_none()) && (xa_avl_get(head(names), after)).is_none()) {
+        xa_mpm_reject(concat("expansion dropped exported definition ", head(names)))
+    } else {
+        xa_mpm_chk_exports_kept(tail(names), before, after)
+    }
+}
+
+/// Reject any `(module ...)`, `(import ...)` or `(export ...)` form a macro expansion spliced into the module body.
+pub fn xa_mpm_chk_no_decls(forms: Val) -> Val {
+    if forms.is_none() {
+        true
+    } else {
+        let hn = xa_mpm_head(head(forms));
+        if ((hn == "module") || (hn == "import") || (hn == "export")) {
+            xa_mpm_reject(concat("macro expansion emitted (", concat(hn, " ...)")))
+        } else {
+            xa_mpm_chk_no_decls(tail(forms))
+        }
+    }
+}
+
+/// Pre-expansion checks of an unflattened module body (the `xa-umac-prep-opts` checks minus flattening); returns
+/// the first free gensym id.
+pub fn xa_mpm_body_prep(body: Val) -> Val {
+    let _chk = xa_check_no_internal_syms_only_opts(body, None);
+    let _chkx = xa_umac_chk_no_xam_defs(body);
+    let _clash = xa_umac_chk_fn_macro_clash(body, xa_umac_top_macro_names(body, None));
+    let _tmc = xa_tr_chk_macro_collide(body, None);
+    (xa_umac_max_mg_loop(vec![body], 0) + 1)
+}
+
+/// Post-expansion checks of the expanded module body (no spliced declarations, no internal ops), then dead private
+/// macro-helper pruning.
+pub fn xa_mpm_body_post(out0: Val, hset: Val) -> Val {
+    let _dchk = xa_mpm_chk_no_decls(out0);
+    let _ichk = xa_check_no_internal_ops_opts(out0, None);
+    xa_umac_prune_dead_helpers(out0, hset)
+}
+
+/// Reference prep: the standard frontend's checks and full (non-partial) module flattening, so every import must
+/// resolve to a supplied module; returns `(start-id . flattened-forms)`.
+pub fn xa_mpm_flat_prep(forms: Val) -> Val {
+    let _chk = xa_check_no_internal_syms_only_opts(forms, None);
+    let _chkx = xa_umac_chk_no_xam_defs(forms);
+    let _nchk = xa_mod_chk_nested_modimp(forms);
+    let mforms = xa_expand_modules_if_opt(forms, None, None);
+    let _pchk = xa_mod_enforce_privs(mforms);
+    let _clash = xa_umac_chk_fn_macro_clash(mforms, xa_umac_top_macro_names(mforms, None));
+    let _tmc = xa_tr_chk_macro_collide(mforms, None);
+    cons((xa_umac_max_mg_loop(vec![mforms], 0) + 1), mforms)
+}
+
+/// Reference post: strip macro-time helper copies, enforce module privacy, check internal ops, prune dead helpers.
+pub fn xa_mpm_flat_post(out0: Val, hset: Val) -> Val {
+    let out1 = xa_mod_enforce_privs(xa_mh_strip(out0));
+    let _ichk = xa_check_no_internal_ops_opts(out1, None);
+    xa_umac_prune_dead_helpers(out1, hset)
+}
+
+/// Run the sandboxed macro waves over `forms` (sandbox batches cannot nest in `xa-try`, so the daemon-safe
+/// `xa-umac-run-pass-try-h` guards only the host-side steps); returns `(forms . hset)` or rejects.
+// !caps: (!try !jit)
+pub fn xa_mpm_run_waves(what: Val, forms: Val, start_id: Val) -> Val {
+    let res = xa_umac_run_pass_try_h(forms, start_id, 0, None, xa_umac_total_fuel());
+    if al_truthy(head(res)) {
+        tail(res)
+    } else {
+        xa_mpm_reject(concat(what, concat(": ", (if stringp(tail(res)) { tail(res) } else { format_sexp(tail(res)) }))))
+    }
+}
+
+/// Flatten an already macro-free program exactly as a downstream build would (full non-partial flattening).
+pub fn xa_mpm_flatten(forms: Val) -> Val {
+    let _chk = xa_check_no_internal_ops(forms);
+    let _nchk = xa_mod_chk_nested_modimp(forms);
+    xa_mod_enforce_privs(xa_expand_modules_if_opt(forms, None, None))
+}
+
+/// Gensym id span of a (lowercased) symbol name: `(start . end)` of `__mg_<digits>` (end at the `_` after the digits),
+/// or nil when the name carries no gensym.
+pub fn xa_mpm_mg_span(s: Val) -> Val {
+    let i = string_find(s, "__mg_", 0);
+    if (i < 0) {
+        None
+    } else {
+        let j = xa_mpm_digits_end(s, (i + 5), s.len());
+        if ((j > (i + 5)) && (j < s.len()) && (al_at(s, j) == 95)) {
+            cons(i, j)
+        } else {
+            None
+        }
+    }
+}
+
+/// Index of the first non-digit byte of `s` at or after `i`.
+pub fn xa_mpm_digits_end(s: Val, i: Val, n: Val) -> Val {
+    if ((i < n) && (al_at(s, i) >= 48) && (al_at(s, i) <= 57)) {
+        xa_mpm_digits_end(s, (i + 1), n)
+    } else {
+        i
+    }
+}
+
+/// Flatten an S-expression into canonical tokens (reversed), renumbering gensym ids by first occurrence so two
+/// expansions that differ only in gensym numbering compare equal; `nid` counts the ids seen so far. Plain symbols
+/// keep their exact case (tag "s") and renumbered gensyms use their own tag "g" so they never alias a literal name.
+pub fn xa_mpm_canon_loop(stk: Val, acc: Val, idmap: Val, nid: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if x.is_none() {
+            xa_mpm_canon_loop(rem, cons(cons("n", None), acc), idmap, nid)
+        } else if symbolp(x) {
+            let s = x.to_string();
+            let sp = xa_mpm_mg_span(string_downcase(s));
+            if sp.is_none() {
+                xa_mpm_canon_loop(rem, cons(cons("s", s), acc), idmap, nid)
+            } else {
+                let id = (&s[(head(sp) + 5)..tail(sp)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                let hit = xa_avl_get(id, idmap);
+                let k = (if hit.is_none() { nid } else { tail(hit) });
+                let cs = concat((&s[0..head(sp)] /* approximate: byte-string sub, panics off a UTF-8 boundary */), concat("__mg_c", concat(k.to_string(), (&s[tail(sp)..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))));
+                xa_mpm_canon_loop(rem, cons(cons("g", cs), acc), (if hit.is_none() { xa_avl_put(id, k, idmap) } else { idmap }), (if hit.is_none() { (nid + 1) } else { nid }))
+            }
+        } else if pairp(x) {
+            xa_mpm_canon_loop(cons(head(x), cons(tail(x), rem)), cons(cons("p", None), acc), idmap, nid)
+        } else if vecp(x) {
+            xa_mpm_canon_loop(xa_umac_push_vec(x, 0, x.len(), rem), cons(cons("v", x.len()), acc), idmap, nid)
+        } else {
+            xa_mpm_canon_loop(rem, cons(cons("a", x), acc), idmap, nid)
+        }
+    }
+}
+
+/// Compare two canonical token lists element by element (tag and payload `equal`).
+pub fn xa_mpm_tokens_eq(as_: Val, bs: Val) -> Val {
+    if (as_.is_none() && bs.is_none()) {
+        true
+    } else if (as_.is_none() || bs.is_none()) {
+        None
+    } else if ((head(head(as_)) == head(head(bs))) && (tail(head(as_)) == tail(head(bs)))) {
+        xa_mpm_tokens_eq(tail(as_), tail(bs))
+    } else {
+        None
+    }
+}
+
+/// True when two form lists are identical up to a consistent renumbering of gensym ids.
+pub fn xa_mpm_alpha_eq(a: Val, b: Val) -> Val {
+    xa_mpm_tokens_eq(xa_mpm_canon_loop(vec![a], None, None, 0), xa_mpm_canon_loop(vec![b], None, None, 0))
+}
+
+/// Unwrap an `xa-try` result vector, turning any failure into a fail-closed `NOT_PRIVATE_MODULE:` rejection.
+pub fn xa_mpm_unwrap(what: Val, r: Val) -> Val {
+    if (al_at(r, 0) == sym("ok")) {
+        al_at(r, 1)
+    } else {
+        xa_mpm_reject(concat(what, concat(": ", (if stringp(al_at(r, 1)) { al_at(r, 1) } else { format_sexp(al_at(r, 1)) }))))
+    }
+}
+
+/// Validate one module form's shape (proper list, valid module name); `what` names it in the rejection.
+pub fn xa_mpm_chk_mod_shape(f: Val, what: Val) -> Val {
+    if ((!(xa_mpm_head(f) == "module")) || xa_proper_list_p(f).is_none()) {
+        xa_mpm_reject(concat(what, " must be a (module ...) form"))
+    } else if (pairp(tail(f)).is_none() ||
+        (symbolp(nth(1, f))).is_none() ||
+        (nth(1, f)).is_none() ||
+        (xa_mod_valid_name_p(string_downcase((nth(1, f)).to_string()))).is_none()) {
+        xa_mpm_reject(concat("invalid module name in ", what))
+    } else {
+        true
+    }
+}
+
+/// Validate the dependency modules preceding the target: each is a well-formed `(module ...)` with no `defmacro`
+/// and no nested module, so it expands identically in the reference and the module-preserving pipelines.
+pub fn xa_mpm_chk_deps(deps: Val) -> Val {
+    if tail(deps).is_none() {
+        true
+    } else {
+        let d = head(deps);
+        let _s = xa_mpm_chk_mod_shape(d, "dependency");
+        let _m = if al_truthy(xa_umac_has_defmacro_p(vec![d])) {
+            xa_mpm_reject(concat("dependency module ", concat(string_downcase((nth(1, d)).to_string()), " defines a defmacro")))
+        } else {
+            true
+        };
+        let _n = xa_mpm_split_body(tail(tail(d)), None, None);
+        xa_mpm_chk_deps(tail(deps))
+    }
+}
+
+/// All but the last element of a non-empty proper list, in order.
+pub fn xa_mpm_butlast(xs: Val, acc: Val) -> Val {
+    if tail(xs).is_none() {
+        reverse(acc)
+    } else {
+        xa_mpm_butlast(tail(xs), cons(head(xs), acc))
+    }
+}
+
+/// Last element of a non-empty proper list.
+pub fn xa_mpm_last(xs: Val) -> Val {
+    if tail(xs).is_none() {
+        head(xs)
+    } else {
+        xa_mpm_last(tail(xs))
+    }
+}
+
+/// Expand only the private `defmacro`s of the last module of `(dep_1 ... dep_k target)` while keeping its
+/// `(module M (import ...) (export ...) ...)` wrapper, so a library module can be pre-expanded and cached
+/// independently of its importers. The `dep_i` are macro-free modules the target may import; every import must
+/// resolve against them (full non-partial flattening). Fails closed with `NOT_PRIVATE_MODULE: <reason>` unless the
+/// target exports no macro and the printed target, read back, prefixed with the deps and flattened, matches the
+/// standard flatten-then-expand frontend over the whole program up to gensym numbering. Returns only the target text.
+// !caps: (!try !jit)
+pub fn xa_expand_module_private_macros_source(forms0: Val) -> Val {
+    if (pairp(forms0).is_none() || xa_proper_list_p(forms0).is_none()) {
+        xa_mpm_reject("input must be a non-empty list of (module ...) forms ending in exactly one target module")
+    } else {
+        let _d = xa_mpm_chk_deps(forms0);
+        let _t = xa_mpm_chk_mod_shape(xa_mpm_last(forms0), "target");
+        let forms = xa_mpm_unwrap("reader", xa_try(
+            (|| {
+                xa_norm_vec_lits(forms0)
+            })
+        ));
+        let deps = xa_mpm_butlast(forms, None);
+        let mf = xa_mpm_last(forms);
+        let mname = nth(1, mf);
+        let sp = xa_mpm_split_body(tail(tail(mf)), None, None);
+        let hdrs = head(sp);
+        let body = tail(sp);
+        let mset = xa_mpm_macro_names(body, None);
+        if mset.is_none() {
+            xa_mpm_reject("module defines no defmacro")
+        } else {
+            let _h = xa_mpm_chk_headers(hdrs, mset);
+            let rprep = xa_mpm_unwrap("reference expansion", xa_try(
+                (|| {
+                    xa_mpm_flat_prep(forms)
+                })
+            ));
+            let rres = xa_mpm_run_waves("reference expansion", tail(rprep), head(rprep));
+            let ref_ = xa_mpm_unwrap("reference expansion", xa_try(
+                (|| {
+                    xa_mpm_flat_post(head(rres), tail(rres))
+                })
+            ));
+            let bstart = xa_mpm_unwrap("private expansion", xa_try(
+                (|| {
+                    xa_mpm_body_prep(body)
+                })
+            ));
+            let bres = xa_mpm_run_waves("private expansion", body, bstart);
+            let ebody = xa_mpm_unwrap("private expansion", xa_try(
+                (|| {
+                    xa_mpm_body_post(head(bres), tail(bres))
+                })
+            ));
+            let exps = xa_mpm_export_set(hdrs, None);
+            let _k = xa_mpm_chk_exports_kept(xa_avl_keys_stk(vec![exps], None), xa_mpm_def_names(body, None), xa_mpm_def_names(ebody, None));
+            let out = cons(sym("module"), cons(mname, xa_append_fast(hdrs, ebody)));
+            let txt = xa_fmt_src_prog_loop(vec![out], None, xa_std_lparen(), xa_std_rparen());
+            let back = xa_mpm_unwrap("re-read", xa_try(
+                (|| {
+                    xa_norm_vec_lits(xa_std_parse_lisp(txt))
+                })
+            ));
+            let _one = if (pairp(back) && tail(back).is_none()) {
+                true
+            } else {
+                xa_mpm_reject("re-read yielded more than one form")
+            };
+            let chk = xa_mpm_unwrap("re-flatten", xa_try(
+                (|| {
+                    xa_mpm_flatten(xa_append_fast(deps, back))
+                })
+            ));
+            if al_truthy(xa_mpm_alpha_eq(xa_norm_vec_lits(ref_), xa_norm_vec_lits(chk))) {
+                txt
+            } else {
+                xa_mpm_reject("module-preserving expansion differs from the flattened reference expansion")
+            }
         }
     }
 }
