@@ -1,0 +1,39 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T9A fix: a heterogeneous `(list ...)` literal records its element types, so `(list 1 "a")` flows into
+;; `(list (or i64 str))`, also through `let`, `reverse`, `cons`, a nullable list or element type, and branch
+;; joins (which merge the element types of both literals).
+(type U (or i64 str))
+
+;; Size of one union value.
+(def size ((x U)) -> i64 (if (stringp x) (string-length x) x))
+
+;; Sums the sizes of a union element list.
+(def tot ((xs (list U)) (acc i64)) -> i64 (if (null xs) acc (tot (cdr xs) (+ acc (size (car xs))))))
+
+;; A two-armed join of two mixed literals.
+(def j1 ((c bool)) -> i64 (tot (if c (list 1 "ab") (list "cde" 4)) 0))
+
+;; A join with the empty list.
+(def j2 ((c bool)) -> i64 (tot (if c (list 1 "ab") nil) 0))
+
+;; A `let`-bound literal.
+(def j3 () -> i64 (let ((v (list 5 "xy"))) (tot v 0)))
+
+;; `reverse` keeps the element types.
+(def j4 () -> i64 (tot (reverse (list 6 "q")) 0))
+
+;; `cons` of a member onto a mixed literal.
+(def j5 () -> i64 (tot (cons 7 (list 1 "zz")) 0))
+
+;; A `cond` join of three mixed literals at the declared return type.
+(def j6 ((n i64)) -> (list U) (cond ((= n 0) (list 1 "a")) ((= n 1) (list "b" 2 "cc")) (t (list 3 "d"))))
+
+;; A nullable union element list.
+(def j7 () -> (? (list U)) (list 1 "a"))
+
+;; A nullable union element admits a `nil` element.
+(def j8 () -> (list (? U)) (list 1 "a" nil))
+
+(def main () -> (list i64)
+  (list (j1 t) (j1 nil) (j2 t) (j2 nil) (j3) (j4) (j5) (tot (j6 0) 0) (tot (j6 1) 0) (tot (j6 2) 0)
+        (len (j7)) (len (j8))))

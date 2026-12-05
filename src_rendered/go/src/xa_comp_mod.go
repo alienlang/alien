@@ -11995,7 +11995,9 @@ func xaAirNeededHookMask(forms any, noStdHooksP any, hasUserStd any) any {
 }
 
 // Walks forms for a reference to `apply`, the only head whose variadic lowering can emit a runtime
-// proper-list guard.
+// proper-list guard. Raw `#(...)` vectors are searched too: forms built as data (such as `xa-jit-call`
+// input) reach this pre-check before vector literal normalization, and a quasiquoted vector template
+// evaluates its unquoted elements.
 func xaAirHasApplyLoop(stk any) any {
 	if (stk == nil) {
 		return nil
@@ -12006,6 +12008,8 @@ func xaAirHasApplyLoop(stk any) any {
 			return true
 		} else if pairp(e) {
 			return xaAirHasApplyLoop(alCons(alHead(e), alCons(alTail(e), rem)))
+		} else if vecp(e) {
+			return xaAirHasApplyLoop(alCons(xaQqVecToList(e, (alLen(e) - 1), nil), rem))
 		} else {
 			return xaAirHasApplyLoop(rem)
 		}

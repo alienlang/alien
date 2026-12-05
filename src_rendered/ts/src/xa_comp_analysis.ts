@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 2143 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 2164 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9303,9 +9303,13 @@ export function xaChkParamListP(ps: unknown): unknown {
   }
 }
 
-/** Recognizes the `&rest` variadic marker in a `defun`/`lambda` parameter list. */
+/**
+ * Recognizes the `&rest` variadic marker in a `defun`/`lambda` parameter list. Every reader and
+ * `string-to-symbol` fold ASCII case on interning, so `&REST` and `|&Rest|` are this very symbol and one
+ * identity test replaces the per-symbol string copies the whole-program `&rest` scans used to pay.
+ */
 export function xaRestMarkerP(p: unknown): unknown {
-  return (symbolp(p) && (al_bool((!(p === null))) && al_equal(stringDowncase(String(p)), "&rest")));
+  return al_eq(p, sym("&rest"));
 }
 
 /** Returns the 0-based position of the `&rest` marker in a parameter list (names or specs), or `-1`. */
@@ -17953,7 +17957,9 @@ export function xaPubStdNameP(nm: unknown): unknown {
 
 /**
  * Fast scan testing whether JIT user forms reference public stdlib (`pvec-*`), its private library entry points
- * (`xa-std-twin-name-p`), or `unquote-splicing`, avoiding unneeded stdlib embedding.
+ * (`xa-std-twin-name-p`), or `unquote-splicing`, avoiding unneeded stdlib embedding. Raw `#(...)` vectors in
+ * data-built forms (`xa-jit-call` input, not yet normalized) are searched too, since a quasiquoted vector
+ * template evaluates its `,`/`,@` elements.
  */
 export function xaFormsUseStdP(stk: unknown): unknown {
   if ((stk === null)) {
@@ -17962,6 +17968,8 @@ export function xaFormsUseStdP(stk: unknown): unknown {
     const x = head(stk);
     if (pairp(x)) {
       return xaFormsUseStdP(cons(head(x), cons(tail(x), tail(stk))));
+    } else if (vecp(x)) {
+      return xaFormsUseStdP(cons(xaQqVecToList(x, (al_len(x) - 1n), null), tail(stk)));
     } else if ((symbolp(x) && al_truthy(xaPubStdNameP(stringDowncase(String(x)))))) {
       return true;
     } else if ((symbolp(x) && al_truthy(xaStdTwinNameP(stringDowncase(String(x)))))) {
@@ -19461,27 +19469,37 @@ export function xaScanRecordFntype(fname: unknown, ptypes: unknown, rtype: unkno
 
 /**
  * Records the 0-based `&rest` marker position of a variadic function under `" ?rest:<name>"` and marks
- * `" ?has_gen"` so its raw signature is kept and the precise checker drives its call sites. A later
- * non-variadic redefinition of the same name clears the entry instead of leaving the stale one behind,
- * so the redefinition's call sites stop packing a rest list the new parameter list has no slot for.
+ * `" ?has_gen"` so its raw signature is kept and the precise checker drives its call sites, plus
+ * `" ?has_rest"` so `xa-rest-any-p` lets every later `&rest` lookup run. A later non-variadic
+ * redefinition of the same name clears the entry instead of leaving the stale one behind, so the
+ * redefinition's call sites stop packing a rest list the new parameter list has no slot for.
  */
 export function xaScanRecordRest(fname: unknown, rawps: unknown, mod: unknown): unknown {
   const ridx = xaRestMarkerIdx(rawps, 0n);
   const tt = xaCmodTyptbl(mod);
   const ft = ((tt === null) ? null : head(tt));
   const st = ((tt === null) ? null : head(tail(tt)));
-  const key = (" ?rest:" + fname);
   if ((ridx >= 0n)) {
     const __th_1 = st;
-    const __th_2 = xaSbPut(key, ridx, __th_1);
+    const __th_2 = xaSbPut((" ?rest:" + fname), ridx, __th_1);
     const __th_3 = xaSbPut(" ?has_gen", true, __th_2);
-    const __th_4 = [ft, __th_3];
-    return xaCmodSetTyptbl(mod, __th_4);
-  } else if (al_truthy(xaSbHasP(key, st))) {
-    return xaCmodSetTyptbl(mod, [ft, mapDel(st, key)]);
+    const __th_4 = xaSbPut(" ?has_rest", true, __th_3);
+    const __th_5 = [ft, __th_4];
+    return xaCmodSetTyptbl(mod, __th_5);
+  } else if ((al_truthy(xaRestAnyP(st)) && al_truthy(xaSbHasP((" ?rest:" + fname), st)))) {
+    return xaCmodSetTyptbl(mod, [ft, mapDel(st, (" ?rest:" + fname))]);
   } else {
     return mod;
   }
+}
+
+/**
+ * True when a module's struct table may hold a `" ?rest:<name>"` entry: the scanner recorded a variadic
+ * definition (`" ?has_rest"`) or an imported variadic sibling was registered (`" ?rest_ext"`). Without either,
+ * the `&rest` lookups are skipped, so a module without `&rest` builds no `" ?rest:"` key strings at all.
+ */
+export function xaRestAnyP(st: unknown): unknown {
+  return al_or(xaSbHasP(" ?has_rest", st), () => xaSbHasP(" ?rest_ext", st));
 }
 
 /** Records un-erased raw parameter/return types under `" ?gfn:<name>"` when the module defines generic structs, ADTs, or functions. */
@@ -23543,7 +23561,7 @@ export function xaTypChkCall(hn: unknown, args: unknown, expr: unknown, env: unk
         if ((!(fhit === null))) {
           const ptypes = head(fhit);
           if ((al_equal(xaListLen(args), xaListLen(ptypes)) &&
-            (xaSbGet((" ?rest:" + hn), nth(2n, state)) === null))) {
+            ((al_truthy(xaRestAnyP(nth(2n, state))) ? xaSbGet((" ?rest:" + hn), nth(2n, state)) : null) === null))) {
             return xaTypChkFnArgs(hn, args, ptypes, env, state);
           } else {
             return true;
@@ -24777,6 +24795,134 @@ export function xaGtypHetCompatGP(h: unknown, g: unknown, subst: unknown): unkno
   }
 }
 
+/**
+ * Type of a heterogeneous `(list ...)` literal: `("h" "list" ds)` records its distinct element types `ds` so
+ * the literal can still flow into a closed-union element type such as `(list (or i64 str))`. It stays the
+ * element-less `("h" "list")` past `xa-gtyp-or-lim` distinct types or when an element type is not closed
+ * (`xa-gtyp-het-closed-p`), so `ds` never holds a variable, skolem or function type that the instantiation,
+ * generalization, erasure and effect-binding walkers would have to rewrite.
+ */
+export function xaGtypMkHetList(ts: unknown, subst: unknown): unknown {
+  const ds = xaGtypHetDistinct(ts, subst, null, 0n);
+  if ((ds === null)) {
+    return ["h", "list"];
+  } else {
+    return ["h", "list", ds];
+  }
+}
+
+/**
+ * Collects the distinct (`equal`) dereferenced element types of a heterogeneous list literal, or `nil` once
+ * more than `xa-gtyp-or-lim` of them turn up or one of them is not closed.
+ */
+export function xaGtypHetDistinct(ts: unknown, subst: unknown, acc: unknown, n: unknown): unknown {
+  if ((ts === null)) {
+    return reverse(acc);
+  } else {
+    const d = xaGtypDeref(head(ts), subst);
+    if (al_truthy(xaGtypOrMemberP(d, acc))) {
+      return xaGtypHetDistinct(tail(ts), subst, acc, n);
+    } else if ((n >= xaGtypOrLim())) {
+      return null;
+    } else if ((xaGtypHetClosedP([d], subst, 0n) === null)) {
+      return null;
+    } else {
+      return xaGtypHetDistinct(tail(ts), subst, cons(d, acc), (n + 1n));
+    }
+  }
+}
+
+/**
+ * Explicit-stack test that a type term is closed and first-order within a 64-node budget: no gradual `any`,
+ * unbound unification variable, rigid skolem, generalized binding or function type (whose effects an
+ * effect-polymorphic callee would have to bind) at any depth. Bound variables are followed through `subst`.
+ */
+export function xaGtypHetClosedP(stk: unknown, subst: unknown, n: unknown): unknown {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const t0 = xaGtypDeref(head(stk), subst);
+    const rem = tail(stk);
+    if ((n > 64n)) {
+      return null;
+    } else if ((t0 === null)) {
+      return null;
+    } else if (stringp(t0)) {
+      if ((al_equal(t0, "fn") || al_equal(t0, "__het__"))) {
+        return null;
+      } else {
+        return xaGtypHetClosedP(rem, subst, (n + 1n));
+      }
+    } else if ((pairp(t0) === null)) {
+      return null;
+    } else if ((al_equal(head(t0), "g") || al_equal(head(t0), "m"))) {
+      const s1 = xaRevPrepend(nth(2n, t0), rem);
+      const lits = xaNthSafe(3n, t0);
+      return xaGtypHetClosedP((pairp(lits) ? xaRevPrepend(lits, s1) : s1), subst, (n + 1n));
+    } else if (al_equal(head(t0), "h")) {
+      const lits = xaNthSafe(2n, t0);
+      return xaGtypHetClosedP((pairp(lits) ? xaRevPrepend(lits, rem) : rem), subst, (n + 1n));
+    } else if ((al_equal(head(t0), "or") || al_equal(head(t0), "values"))) {
+      return xaGtypHetClosedP(xaRevPrepend(nth(1n, t0), rem), subst, (n + 1n));
+    } else if (al_equal(head(t0), "?")) {
+      return xaGtypHetClosedP(cons(nth(1n, t0), rem), subst, (n + 1n));
+    } else if (al_equal(head(t0), "u")) {
+      return xaGtypHetClosedP(cons(nth(1n, t0), cons(nth(2n, t0), rem)), subst, (n + 1n));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * True when a heterogeneous list type records its element types. Only a literal (`xa-gtyp-mk-het-list`) or a
+ * branch join of two literals records them; a type-variable binding or a container-literal element join
+ * strips them (`xa-gtyp-strip-vec-tp`), so a recorded list always covers every element the value can hold.
+ */
+export function xaGtypHetListElemsP(h: unknown): unknown {
+  return (al_equal(nth(1n, h), "list") && pairp(xaNthSafe(2n, h)));
+}
+
+/** Tests whether a dereferenced element type is a closed union or a nullable closed union. */
+export function xaGtypOrElemTypeP(d: unknown, subst: unknown): unknown {
+  return al_or(
+    xaGtypOrP(d),
+    () => (pairp(d) ? (al_equal(head(d), "?") ? xaGtypOrP(xaGtypDeref(nth(1n, d), subst)) : null) : null)
+  );
+}
+
+/**
+ * True when a heterogeneous list literal type meets `(list E)` with a closed-union element `E`: the unifier
+ * then checks every recorded element type against `E` on its own (`(list 1 "a")` into `(list (or i64 str))`).
+ */
+export function xaGtypHetOrElemP(h: unknown, g: unknown, subst: unknown): unknown {
+  return (
+    al_truthy(xaGtypHetListElemsP(h))
+      ? (
+        al_equal(nth(1n, g), "list")
+          ? (
+            al_equal(xaListLen(nth(2n, g)), 1n)
+              ? xaGtypOrElemTypeP(xaGtypDeref(head(nth(2n, g)), subst), subst)
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Branch join of two heterogeneous list types: the result records the element types of both sides, or none
+ * when either side records none.
+ */
+export function xaGtypHetListJoin(h1: unknown, h2: unknown, subst: unknown): unknown {
+  if ((al_truthy(xaGtypHetListElemsP(h1)) && al_truthy(xaGtypHetListElemsP(h2)))) {
+    return xaGtypMkHetList(xaAppendFast(nth(2n, h1), nth(2n, h2)), subst);
+  } else {
+    return ["h", "list"];
+  }
+}
+
 /** Tests whether every rigid effect variable string in `evs1` appears in `evs2`. */
 export function xaGtypEvarsSubsetP(evs1: unknown, evs2: unknown): unknown {
   if ((evs1 === null)) {
@@ -24849,7 +24995,10 @@ export function xaGtypVecAnyP(tp: unknown, subst: unknown): unknown {
   );
 }
 
-/** Reports whether a type term contains any flow-refined rigid parameter `("tp" name "vec")`. */
+/**
+ * Reports whether a type term contains any flow-refined rigid parameter `("tp" name "vec")` or a
+ * heterogeneous list type that records its element types.
+ */
 export function xaGtypHasVecTpP(stk: unknown): unknown {
   if ((stk === null)) {
     return null;
@@ -24867,7 +25016,13 @@ export function xaGtypHasVecTpP(stk: unknown): unknown {
       return xaGtypHasVecTpP(s2);
     } else if (al_equal(head(t0), "h")) {
       const lits = xaNthSafe(2n, t0);
-      return xaGtypHasVecTpP((pairp(lits) ? xaRevPrepend(lits, rem) : rem));
+      if ((pairp(lits) === null)) {
+        return xaGtypHasVecTpP(rem);
+      } else if (al_equal(nth(1n, t0), "list")) {
+        return true;
+      } else {
+        return xaGtypHasVecTpP(xaRevPrepend(lits, rem));
+      }
     } else if (al_equal(head(t0), "values")) {
       return xaGtypHasVecTpP(xaRevPrepend(nth(1n, t0), rem));
     } else if (al_equal(head(t0), "or")) {
@@ -24885,8 +25040,9 @@ export function xaGtypHasVecTpP(stk: unknown): unknown {
 }
 
 /**
- * Explicit-stack worker replacing every `("tp" name "vec")` with `("tp" name)` inside a compound type term,
- * preserving `"fn"` effect annotations, `"?"` / `"values"` flags, and `"g"` / `"h"` literal slot lists.
+ * Explicit-stack worker replacing every `("tp" name "vec")` with `("tp" name)` inside a compound type term and
+ * dropping the recorded element types of heterogeneous lists, preserving `"fn"` effect annotations, `"?"` /
+ * `"values"` flags, and `"g"` / `"h"` vector literal slot lists.
  */
 export function xaGtypStripVecTpEv(t0: unknown, kstk: unknown): unknown {
   if ((!pairp(t0))) {
@@ -24905,6 +25061,8 @@ export function xaGtypStripVecTpEv(t0: unknown, kstk: unknown): unknown {
     } else {
       return xaGtypStripVecTpEv(head(as), cons([0n, head(t0), nth(1n, t0), null, tail(as), lits], kstk));
     }
+  } else if ((al_equal(head(t0), "h") && al_equal(nth(1n, t0), "list"))) {
+    return xaGtypStripVecTpCont(["h", "list"], kstk);
   } else if ((al_equal(head(t0), "h") && pairp(xaNthSafe(2n, t0)))) {
     const lits = nth(2n, t0);
     return xaGtypStripVecTpEv(head(lits), cons([8n, nth(1n, t0), null, tail(lits)], kstk));
@@ -25010,7 +25168,11 @@ export function xaGtypStripVecTpCont(val: unknown, kstk: unknown): unknown {
   }
 }
 
-/** Strips flow-sensitive `"vec"` refinements from rigid `"tp"` parameters before storing into `subst` or containers. */
+/**
+ * Strips flow-sensitive `"vec"` refinements from rigid `"tp"` parameters before storing into `subst` or containers,
+ * together with the element types a heterogeneous list literal records: a type variable or container slot
+ * may later hold other lists, which those element types would not cover.
+ */
 export function xaGtypStripVecTp(tp: unknown): unknown {
   if ((!pairp(tp))) {
     return tp;
@@ -25045,7 +25207,13 @@ export function xaGtypUnifyLoopN(stk: unknown, subst: unknown, n0: unknown): unk
     const _c = xaGtypSizeChk(n, (4n * xaGtypSizeLim()));
     const t1 = xaGtypDeref(head(pr), subst);
     const t2 = xaGtypDeref(tail(pr), subst);
-    if (((t1 === null) || (t2 === null) || al_equal(t1, "__err__") || al_equal(t2, "__err__"))) {
+    if (al_eq(t1, sym("xa-gtyp-inv-recheck"))) {
+      if (al_truthy(xaGtypInvArgsOkP(nth(0n, t2), nth(1n, t2), nth(2n, t2), subst))) {
+        return xaGtypUnifyLoopN(rem, subst, n);
+      } else {
+        return cons(null, subst);
+      }
+    } else if (((t1 === null) || (t2 === null) || al_equal(t1, "__err__") || al_equal(t2, "__err__"))) {
       return xaGtypUnifyLoopN(rem, subst, n);
     } else if ((pairp(t1) && al_equal(head(t1), "uv"))) {
       if ((pairp(t2) && al_equal(head(t2), "uv") && al_equal(nth(1n, t1), nth(1n, t2)))) {
@@ -25138,8 +25306,17 @@ export function xaGtypUnifyLoopN(stk: unknown, subst: unknown, n0: unknown): unk
         return cons(null, subst);
       }
     } else if ((pairp(t1) && al_equal(head(t1), "h") && pairp(t2) && al_equal(head(t2), "h"))) {
-      if (al_equal(nth(1n, t1), nth(1n, t2))) {
+      if ((al_equal(nth(1n, t1), nth(1n, t2)) === null)) {
+        return cons(null, subst);
+      } else if ((xaGtypHetListElemsP(t2) === null)) {
         return xaGtypUnifyLoopN(rem, subst, n);
+      } else if (al_truthy(xaGtypHetListElemsP(t1))) {
+        const r = xaGtypUnifyOrAll(nth(2n, t1), nth(2n, t2), subst, n);
+        if (al_truthy(head(r))) {
+          return xaGtypUnifyLoopN(rem, tail(r), n);
+        } else {
+          return cons(null, subst);
+        }
       } else {
         return cons(null, subst);
       }
@@ -25164,6 +25341,8 @@ export function xaGtypUnifyLoopN(stk: unknown, subst: unknown, n0: unknown): unk
         } else {
           return cons(null, subst);
         }
+      } else if (al_truthy(xaGtypHetOrElemP(t1, t2, subst))) {
+        return xaGtypUnifyLoopN(xaGtypPushAllToOne(nth(2n, t1), head(nth(2n, t2)), rem), subst, n);
       } else if (al_truthy(xaGtypHetCompatGP(t1, t2, subst))) {
         return xaGtypUnifyLoopN(rem, subst, n);
       } else {
@@ -25213,8 +25392,9 @@ export function xaGtypUnifyLoopN(stk: unknown, subst: unknown, n0: unknown): unk
       (al_equal(head(t1), "g") || al_equal(head(t1), "m")) &&
       (al_equal(head(t2), "g") || al_equal(head(t2), "m")))) {
       if ((al_equal(nth(1n, t1), nth(1n, t2)) && al_equal(xaListLen(nth(2n, t1)), xaListLen(nth(2n, t2))))) {
-        if (al_truthy(xaGtypInvArgsOkP(xaGtypInvMode(nth(1n, t1)), nth(2n, t1), nth(2n, t2), subst))) {
-          return xaGtypUnifyLoopN(xaGtypPushPairs(nth(2n, t1), nth(2n, t2), rem), subst, n);
+        const mode = xaGtypInvMode(nth(1n, t1));
+        if (al_truthy(xaGtypInvArgsOkP(mode, nth(2n, t1), nth(2n, t2), subst))) {
+          return xaGtypUnifyLoopN(xaGtypPushPairs(nth(2n, t1), nth(2n, t2), xaGtypInvRecheckPush(mode, nth(2n, t1), nth(2n, t2), subst, rem)), subst, n);
         } else {
           return cons(null, subst);
         }
@@ -25317,13 +25497,25 @@ export function xaGtypOrSetEqP(as: unknown, bs: unknown): unknown {
 }
 
 /**
+ * Tests for an unbound unification variable left by `xa-gtyp-deref`: inference may still bind it to any
+ * type, a closed union included.
+ */
+export function xaGtypOpenUvP(d: unknown): unknown {
+  return (pairp(d) && al_equal(head(d), "uv"));
+}
+
+/**
  * Invariance guard for a container's type argument: a closed union may only meet an identical union
- * there, because `(pid (or i64 str))` and `(pid i64)` must stay distinct message protocols.
+ * there, because `(map (or i64 str) V)` and `(map i64 V)` must stay distinct types. An open type variable
+ * is the exception: `(get m 1)` instantiates `(map K V)`, and binding `K` to the union itself keeps both
+ * sides identical, so union-keyed containers reach every generic builtin and user generic.
  */
 export function xaGtypInvArgOkP(a: unknown, b: unknown, subst: unknown): unknown {
   const da = xaGtypDeref(a, subst);
   const db = xaGtypDeref(b, subst);
-  if ((al_truthy(xaGtypOrP(da)) && al_truthy(xaGtypOrP(db)))) {
+  if ((al_truthy(xaGtypOpenUvP(da)) || al_truthy(xaGtypOpenUvP(db)))) {
+    return true;
+  } else if ((al_truthy(xaGtypOrP(da)) && al_truthy(xaGtypOrP(db)))) {
     return xaGtypOrSetEqP(nth(1n, da), nth(1n, db));
   } else if (al_truthy(xaGtypOrP(da))) {
     return null;
@@ -25336,15 +25528,16 @@ export function xaGtypInvArgOkP(a: unknown, b: unknown, subst: unknown): unknown
 
 /**
  * Element-position guard for the immutable containers `(list T)` and `(vec T)`: a narrower actual element
- * may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), while a wider
- * actual union into a narrower expected element stays rejected.
+ * may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), and an open type
+ * variable binds to an actual union element (`(list-head-or xs d)`), while a wider actual union into a
+ * narrower expected element stays rejected.
  */
 export function xaGtypCovArgOkP(a: unknown, b: unknown, subst: unknown): unknown {
   const da = xaGtypDeref(a, subst);
   const db = xaGtypDeref(b, subst);
   if ((al_truthy(xaGtypOrP(da)) && al_truthy(xaGtypOrP(db)))) {
     return xaGtypOrSubsetP(nth(1n, da), nth(1n, db));
-  } else if (al_truthy(xaGtypOrP(da))) {
+  } else if ((al_truthy(xaGtypOrP(da)) && (xaGtypOpenUvP(db) === null))) {
     return null;
   } else {
     return true;
@@ -25463,6 +25656,63 @@ export function xaGtypInvArgsOkP(mode: unknown, as: unknown, bs: unknown, subst:
   } else {
     return null;
   }
+}
+
+/**
+ * Queues a re-check of an invariant container's arguments under the live substitution, below the argument
+ * pairs so it runs after them. The up-front guard lets an open type variable through, so `(map a a)` against
+ * `(map i64 (or i64 str))` could bind `a` to the union from one position and then accept `i64` against it in
+ * the other; the re-check rejects that. `strict` (`(pid M)`) always re-checks, since its structural equality
+ * treats variables at any depth as wildcards, and `inv` re-checks only when a top-level argument was still open
+ * (otherwise the guard's verdict is final). `cov` element positions need none.
+ */
+export function xaGtypInvRecheckPush(mode: unknown, as: unknown, bs: unknown, subst: unknown, rem: unknown): unknown {
+  if ((al_eq(mode, sym("strict")) ||
+    (al_eq(mode, sym("inv")) &&
+      (al_truthy(xaGtypAnyOpenUvP(as, subst)) || al_truthy(xaGtypAnyOpenUvP(bs, subst)))))) {
+    return cons(cons(sym("xa-gtyp-inv-recheck"), [mode, as, bs]), rem);
+  } else {
+    return rem;
+  }
+}
+
+/** Tests whether any type in `ts` dereferences to an unbound unification variable. */
+export function xaGtypAnyOpenUvP(ts: unknown, subst: unknown): unknown {
+  if ((ts === null)) {
+    return null;
+  } else if (al_truthy(xaGtypOpenUvP(xaGtypDeref(head(ts), subst)))) {
+    return true;
+  } else {
+    return xaGtypAnyOpenUvP(tail(ts), subst);
+  }
+}
+
+/**
+ * True when a join meets two typed pids whose message protocols differ (`(pid i64)` and `(pid str)`, or
+ * `(pid i64)` and `(pid (? i64))`). An element-wise join would widen the protocol to one neither actor
+ * accepts, so branch and container joins keep both as the closed union `(or (pid A) (pid B))`, and `send`
+ * then checks the message against every member.
+ */
+export function xaGtypPidSplitP(d1: unknown, d2: unknown, subst: unknown): unknown {
+  return (
+    pairp(d1) &&
+    (
+      pairp(d2) &&
+      (
+        al_equal(head(d1), "g") &&
+        (
+          al_equal(head(d2), "g") &&
+          (
+            al_equal(nth(1n, d1), nth(1n, d2)) &&
+            (
+              al_eq(xaGtypInvMode(nth(1n, d1)), sym("strict")) &&
+              al_bool((xaGtypInvEqLoop([cons(d1, d2)], subst) === null))
+            )
+          )
+        )
+      )
+    )
+  );
 }
 
 /** Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`. */
@@ -25622,6 +25872,8 @@ export function xaGtypMeetParamList(p1: unknown, p2: unknown, dyn: unknown, acc:
 /**
  * Explicit-stack gradual join of two types (bounded by 4x `xa-gtyp-size-lim` visited nodes): widens `(any, T)` to `any`,
  * preserves explicit `(? T)`, joins `"nil"` via `xa-gtyp-join-nil-with`, joins `"values"`, `"g"`, and `"fn"` element-wise, and unifies `"uv"`s.
+ * Two `(pid M)` with differing protocols join to their closed union instead (`xa-gtyp-pid-split-p`), and two
+ * heterogeneous list literal types merge their recorded element types (`xa-gtyp-het-list-join`).
  */
 export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unknown, n: unknown, strictP: unknown): unknown {
   const n1 = (n + 1n);
@@ -25678,6 +25930,8 @@ export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unk
   } else if (((al_truthy(xaGtypVecTpP(d1)) && al_truthy(xaGtypVecAnyP(d2, subst))) ||
     (al_truthy(xaGtypVecTpP(d2)) && al_truthy(xaGtypVecAnyP(d1, subst))))) {
     return xaGtypJoinCont("vec", kstk, dyn, n1, strictP);
+  } else if (al_truthy(xaGtypPidSplitP(d1, d2, subst))) {
+    return xaGtypJoinCont(xaGtypMkOr([d1, d2]), kstk, dyn, n1, strictP);
   } else if ((pairp(d1) &&
     pairp(d2) &&
     al_equal(head(d1), "g") &&
@@ -25754,6 +26008,13 @@ export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unk
     (al_equal(head(d1), "g") || al_equal(head(d1), "m")) &&
     al_truthy(xaGtypHetCompatGP(d2, d1, head(dyn))))) {
     return xaGtypJoinCont(d1, kstk, dyn, n1, strictP);
+  } else if ((pairp(d1) &&
+    pairp(d2) &&
+    al_equal(head(d1), "h") &&
+    al_equal(head(d2), "h") &&
+    al_equal(nth(1n, d1), "list") &&
+    al_equal(nth(1n, d2), "list"))) {
+    return xaGtypJoinCont(xaGtypHetListJoin(d1, d2, subst), kstk, dyn, n1, strictP);
   } else {
     const ur = xaGtypUnifyOne(d1, d2, dyn);
     if (al_truthy(head(ur))) {
@@ -26911,7 +27172,8 @@ export function xaGtypIsVecLikeP(t0: unknown): unknown {
 
 /**
  * Joins a non-empty list of element types under `dyn`, promoting `nil` + `T` to `(? T)`, widening mixed
- * list-of-lists / vec-of-vecs to `"list"` / `"vec"`, and returning `"__het__"` on unrelated concrete conflicts.
+ * list-of-lists / vec-of-vecs to `"list"` / `"vec"`, keeping typed pids of differing protocols apart as their
+ * closed union, and returning `"__het__"` on unrelated concrete conflicts.
  */
 export function xaGtypJoinListLoop(xs: unknown, acc: unknown, hasany: unknown, dyn: unknown): unknown {
   if ((xs === null)) {
@@ -26951,11 +27213,39 @@ export function xaGtypJoinListLoop(xs: unknown, acc: unknown, hasany: unknown, d
           return xaGtypJoinListLoop(tail(xs), "list", hasany, dyn);
         } else if ((al_truthy(xaGtypIsVecLikeP(d1)) && al_truthy(xaGtypIsVecLikeP(d2)))) {
           return xaGtypJoinListLoop(tail(xs), "vec", hasany, dyn);
+        } else if ((al_truthy(xaGtypTypedPidsP(d1)) && al_truthy(xaGtypTypedPidsP(d2)))) {
+          return xaGtypJoinListLoop(tail(xs), xaGtypMkOr([d1, d2]), hasany, dyn);
         } else {
           return cons("__het__", dyn);
         }
       }
     }
+  }
+}
+
+/**
+ * Tests whether a dereferenced type is a typed pid `(pid M)`, a closed union of typed pids, or a nullable one
+ * (a `nil` element joined first), so a container literal mixing protocols types its elements as their union
+ * instead of the gradual heterogeneous `any`.
+ */
+export function xaGtypTypedPidsP(d: unknown): unknown {
+  if (al_truthy(xaGtypOrP(d))) {
+    return xaGtypTypedPidAllP(nth(1n, d));
+  } else if ((pairp(d) && al_equal(head(d), "?") && pairp(tail(d)))) {
+    return xaGtypTypedPidsP(nth(1n, d));
+  } else {
+    return (pairp(d) && (al_equal(head(d), "g") && al_equal(nth(1n, d), "pid")));
+  }
+}
+
+/** Tests whether every closed-union member is a typed pid `(pid M)`. */
+export function xaGtypTypedPidAllP(ms: unknown): unknown {
+  if ((ms === null)) {
+    return true;
+  } else if ((pairp(head(ms)) && al_equal(head(head(ms)), "g") && al_equal(nth(1n, head(ms)), "pid"))) {
+    return xaGtypTypedPidAllP(tail(ms));
+  } else {
+    return null;
   }
 }
 
@@ -28305,7 +28595,7 @@ export function xaGtypEvalBiPoly(hn: unknown, argc: unknown, args_orig: unknown,
       const jt = head(jr);
       const dyn1 = tail(jr);
       if (al_equal(jt, "__het__")) {
-        return cons(["h", "list"], dyn1);
+        return cons(xaGtypMkHetList(arg_vals, head(dyn1)), dyn1);
       } else if (al_equal(jt, "__err__")) {
         const gid = tail(dyn1);
         return cons(["g", "list", [["uv", gid]]], cons(head(dyn1), (gid + 1n)));
@@ -28766,7 +29056,7 @@ export function xaRestFixLoop(ts: unknown, k: unknown, i: unknown, acc: unknown)
  * rest index recorded at scan time (the compiled parameter list no longer carries the `&rest` marker).
  */
 export function xaRestFixPtypes(fname: unknown, st0: unknown, ptypes: unknown): unknown {
-  const rhit = xaSbGet((" ?rest:" + fname), st0);
+  const rhit = (al_truthy(xaRestAnyP(st0)) ? xaSbGet((" ?rest:" + fname), st0) : null);
   if ((rhit === null)) {
     return ptypes;
   } else {
@@ -33022,27 +33312,18 @@ export function xaTypChkDefuns(names: unknown, funs: unknown, ftypes: unknown, s
   }
 }
 
-/** Tests whether `stypes` holds no real type/generic/struct/data metadata (ignoring soft `" ?has_ho"` and `" ?has_ho_strong"` flags). */
+/**
+ * Tests whether `stypes` holds no real type/generic/struct/data metadata, ignoring the soft `" ?has_ho"` /
+ * `" ?has_ho_strong"` pre-scan flags and the `" ?rest_none"` marker `xa-rstl-lower-cmod` leaves on a module
+ * without `&rest`.
+ */
 export function xaTypStHasOnlyHoP(st: unknown): unknown {
   return (
-    (st === null)
-      ? true
-      : (
-        mapp(st)
-          ? (() => {
-            const n = al_len(st);
-            if (al_equal(n, 0n)) {
-              return true;
-            } else if (al_equal(n, 1n)) {
-              return (al_bool(st.has(" ?has_ho")) || al_bool(st.has(" ?has_ho_strong")));
-            } else if (al_equal(n, 2n)) {
-              return (al_bool(st.has(" ?has_ho")) && al_bool(st.has(" ?has_ho_strong")));
-            } else {
-              return null;
-            }
-          })()
-          : null
-      )
+    al_bool((st === null)) ||
+    (
+      mapp(st) &&
+      al_equal(al_len(st), ((st.has(" ?has_ho") ? 1n : 0n) + ((st.has(" ?has_ho_strong") ? 1n : 0n) + (st.has(" ?rest_none") ? 1n : 0n))))
+    )
   );
 }
 
@@ -51039,8 +51320,9 @@ export function xaRstlRebuild(shape: unknown, args: unknown): unknown {
 
 /**
  * True when a rewritten `apply` tail is syntactically a proper list, so the lowering can skip the runtime
- * check: the shadow-proof `__xa_b_list` the packer emits, a literal `nil`, an unshadowed `list` call, and a
- * quoted proper list are the only shapes proven here.
+ * check: the shadow-proof `__xa_b_list` the packer emits, a literal `nil`, a `list` call naming the builtin
+ * (no local binder and no module function or global called `list`, see `xa-rstl-mask-user-builtins`), and
+ * a quoted proper list are the only shapes proven here.
  */
 export function xaRstlTailProperP(e: unknown, rmap: unknown): unknown {
   if ((e === null)) {
@@ -51425,21 +51707,23 @@ export function xaRstlExpr(e: unknown, rmap: unknown, kstk: unknown): unknown {
 }
 
 /**
- * True when a name is bound by an enclosing binder, so a head spelled `funcall` or `apply` names that
- * local value instead of the builtin.
+ * True when a name is bound by an enclosing binder or masked as a module definition, so a head spelled
+ * `funcall` or `apply` names that value instead of the builtin.
  */
 export function xaRstlShadowedP(nm: unknown, rmap: unknown): unknown {
   return al_bool((!(xaSbGet(nm, rmap) === null)));
 }
 
 /**
- * Dispatches one compound form: binding forms rescope the rest map, `funcall`/`apply` resolve their
- * callee first, and every other head falls through to a plain argument rewrite. A lexically shadowed
- * `funcall`/`apply` is an ordinary call of the bound value, whose first operand still sits in callee
- * position, so it neither packs against the builtin's contract nor rejects a `&rest` name there.
+ * Dispatches one compound form: `quote` and `#(...)` literals are data and stay untouched, binding forms
+ * rescope the rest map, an unshadowed `funcall`/`apply` resolves its callee first, and every other head
+ * falls through to a plain argument rewrite. A shadowed `funcall`/`apply` (a local binder, or a module
+ * function masked by `xa-rstl-mask-user-builtins`) names that value, not the builtin: the call is an
+ * ordinary call whose operands are all ordinary arguments, so a `&rest` name among them escapes exactly
+ * as it would into any other function.
  */
 export function xaRstlForm(hd: unknown, hn: unknown, args: unknown, rmap: unknown, kstk: unknown): unknown {
-  if (al_equal(hn, "quote")) {
+  if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
     return xaRstlCont(cons(hd, args), kstk);
   } else if (al_equal(hn, "lambda")) {
     if ((xaRestMarkerIdx((pairp(args) ? head(args) : null), 0n) >= 0n)) {
@@ -51458,11 +51742,6 @@ export function xaRstlForm(hd: unknown, hn: unknown, args: unknown, rmap: unknow
   } else if (al_equal(hn, "->>")) {
     const _ok = xaRstlThreadChk((pairp(args) ? tail(args) : null), rmap);
     return xaRstlList(args, rmap, cons([1n, [hd]], kstk));
-  } else if (((al_equal(hn, "funcall") || al_equal(hn, "apply")) &&
-    pairp(args) &&
-    al_truthy(xaRstlShadowedP(hn, rmap)) &&
-    (xaRstlK(xaRstlGet(hn, rmap)) < 0n))) {
-    return xaRstlCallee(head(args), rmap, cons([10n, hd, tail(args), rmap], kstk));
   } else if (((al_equal(hn, "funcall") || al_equal(hn, "apply")) &&
     pairp(args) &&
     (xaRstlShadowedP(hn, rmap) === null) &&
@@ -51547,10 +51826,8 @@ export function xaRstlCont(val: unknown, kstk: unknown): unknown {
         [3n, xaRstlCalleeShape(nth(5n, fr), val, nth(2n, fr)), nth(3n, fr), nth(4n, fr), nth(2n, fr)],
         rem
       ));
-    } else if (al_equal(kind, 9n)) {
-      return xaRstlCont(xaAppendFast(nth(1n, fr), cons(val, nth(2n, fr))), rem);
     } else {
-      return xaRstlList(nth(2n, fr), nth(3n, fr), cons([1n, [nth(1n, fr), val]], rem));
+      return xaRstlCont(xaAppendFast(nth(1n, fr), cons(val, nth(2n, fr))), rem);
     }
   }
 }
@@ -51577,23 +51854,121 @@ export function xaRstlCollect(names: unknown, st0: unknown, acc: unknown): unkno
 }
 
 /**
- * Cheap structural pre-check for a `&rest` marker anywhere in a form, so a module with no variadic
- * function and no `&rest` lambda skips the rewrite entirely.
+ * Cheap structural pre-check for a `&rest` marker anywhere in code, so a module with no variadic function
+ * and no `&rest` lambda skips the rewrite entirely. `quote` and `#(...)` data are skipped: a datum is never a
+ * parameter list, and `quote` / `__xa_vec_lit` are rejected as binder names, so no parameter list starts
+ * with them. A `quasiquote` template is not data (its unquoted operands are code), so `xa-rstl-has-rest-qq`
+ * searches it whole. Atoms are tested in place by the spine walker below (the inline `eq` is
+ * `xa-rest-marker-p`), so the scan allocates one stack cell per nested list rather than two per cons.
  */
 export function xaRstlHasRestLoop(stk: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else {
     const e = head(stk);
-    const rem = tail(stk);
-    if (al_truthy(xaRestMarkerP(e))) {
-      return true;
-    } else if (pairp(e)) {
-      return xaRstlHasRestLoop(cons(head(e), cons(tail(e), rem)));
+    if ((pairp(e) === null)) {
+      if (al_eq(e, sym("&rest"))) {
+        return true;
+      } else {
+        return xaRstlHasRestLoop(tail(stk));
+      }
+    } else if (al_truthy(xaRstlDatumFormP(e))) {
+      return xaRstlHasRestLoop(tail(stk));
+    } else if (al_eq(head(e), sym("quasiquote"))) {
+      return xaRstlHasRestQq(tail(e), null, tail(stk));
+    } else if ((al_eq(head(e), sym("case")) && pairp(tail(e)))) {
+      return xaRstlHasRestCase(tail(tail(e)), cons(head(tail(e)), tail(stk)));
     } else {
-      return xaRstlHasRestLoop(rem);
+      return xaRstlHasRestSpine(e, tail(stk));
     }
   }
+}
+
+/**
+ * Searches an unexpanded `quasiquote` template for `xa-rstl-has-rest-loop`, then resumes its stack `stk`.
+ * The pre-check of `xa-air-rest-apply-plp-p` runs before quasiquote expansion, and a `,`/`,@` operand is code
+ * even inside a `quote` or `#(...)` sub-template (`` `#(,x) `` and `` `(quote ,x) `` both evaluate `x`), so
+ * nothing in the template is skipped as a datum: every atom is tested, and nested lists and raw vectors wait on
+ * the template's own worklist `qs`. A `&rest` symbol that is only template data is a harmless false positive.
+ */
+export function xaRstlHasRestQq(e: unknown, qs: unknown, stk: unknown): unknown {
+  if (pairp(e)) {
+    const a = head(e);
+    if ((pairp(a) || vecp(a))) {
+      return xaRstlHasRestQq(tail(e), cons(a, qs), stk);
+    } else if (al_eq(a, sym("&rest"))) {
+      return true;
+    } else {
+      return xaRstlHasRestQq(tail(e), qs, stk);
+    }
+  } else if (vecp(e)) {
+    return xaRstlHasRestQq(xaQqVecToList(e, (al_len(e) - 1n), null), qs, stk);
+  } else if (al_eq(e, sym("&rest"))) {
+    return true;
+  } else if (pairp(qs)) {
+    return xaRstlHasRestQq(head(qs), tail(qs), stk);
+  } else {
+    return xaRstlHasRestLoop(stk);
+  }
+}
+
+/**
+ * Walks the clauses of a `case` form for `xa-rstl-has-rest-loop`, mirroring `xa-rstl-case-cls`: a clause head
+ * is a datum, possibly the symbol `quote` (a clause written `'(...)` matches the symbol `quote`), so only that
+ * head is skipped and every body form is pushed as code instead of the clause being skipped as a quoted list.
+ */
+export function xaRstlHasRestCase(cls: unknown, stk: unknown): unknown {
+  if ((pairp(cls) === null)) {
+    if (al_eq(cls, sym("&rest"))) {
+      return true;
+    } else {
+      return xaRstlHasRestLoop(stk);
+    }
+  } else if (pairp(head(cls))) {
+    return xaRstlHasRestCase(tail(cls), xaRstlPushForms(tail(head(cls)), stk));
+  } else if (al_eq(head(cls), sym("&rest"))) {
+    return true;
+  } else {
+    return xaRstlHasRestCase(tail(cls), stk);
+  }
+}
+
+/** Pushes every form of a body list (and a dotted tail atom) onto the `xa-rstl-has-rest-loop` stack. */
+export function xaRstlPushForms(xs: unknown, stk: unknown): unknown {
+  if (pairp(xs)) {
+    return xaRstlPushForms(tail(xs), cons(head(xs), stk));
+  } else if ((xs === null)) {
+    return stk;
+  } else {
+    return cons(xs, stk);
+  }
+}
+
+/**
+ * Walks one list spine for `xa-rstl-has-rest-loop`: an atom element or dotted tail is tested on the spot and
+ * every nested list is pushed for the outer loop.
+ */
+export function xaRstlHasRestSpine(e: unknown, stk: unknown): unknown {
+  if (pairp(e)) {
+    const a = head(e);
+    if (pairp(a)) {
+      return xaRstlHasRestSpine(tail(e), cons(a, stk));
+    } else if (al_eq(a, sym("&rest"))) {
+      return true;
+    } else {
+      return xaRstlHasRestSpine(tail(e), stk);
+    }
+  } else if (al_eq(e, sym("&rest"))) {
+    return true;
+  } else {
+    return xaRstlHasRestLoop(stk);
+  }
+}
+
+/** True for a `(quote ...)` or `(__xa_vec_lit ...)` literal, whose contents are data rather than code. */
+export function xaRstlDatumFormP(e: unknown): unknown {
+  const h = head(e);
+  return (al_eq(h, sym("quote")) || al_eq(h, sym("__xa_vec_lit")));
 }
 
 /** True when any function body or top-level form still contains a `&rest` lambda. */
@@ -51634,27 +52009,60 @@ export function xaRstlFnLoop(names: unknown, funs: unknown, rmap: unknown): unkn
 }
 
 /**
+ * Masks one builtin name the module redefines as a function or global (a variadic user definition keeps its
+ * own rest-map entry).
+ */
+export function xaRstlMaskUserName(nm: unknown, funs: unknown, globs: unknown, rmap: unknown): unknown {
+  if (((al_truthy(xaSbHasP(nm, funs)) || al_truthy(xaSbHasP(nm, globs))) &&
+    (xaRstlGet(nm, rmap) === null))) {
+    return xaRstlMask(nm, rmap);
+  } else {
+    return rmap;
+  }
+}
+
+/**
+ * Rest map the rewrite runs with: a module function or global named `list`, `apply` or `funcall` shadows
+ * the builtin, so the name is masked. `xa-rstl-tail-proper-p` then stops taking a `(list ...)` tail of
+ * `apply` as a proven proper list, and a call through a user `apply`/`funcall` is an ordinary call.
+ */
+export function xaRstlMaskUserBuiltins(funs: unknown, globs: unknown, rmap: unknown): unknown {
+  return xaRstlMaskUserName("funcall", funs, globs, xaRstlMaskUserName("apply", funs, globs, xaRstlMaskUserName("list", funs, globs, rmap)));
+}
+
+/**
  * Lowers every `&rest` function, lambda and call site of a scanned module to fixed arity, leaving the
  * module unchanged when it declares no variadic function, imports none, and contains no `&rest` lambda.
  * Imported variadic siblings (` ?rest_ext`, filled from their XIF1 stubs) are collected first so a
  * cross-unit call packs exactly like a same-file one; the module's own definitions override them. The
- * pass is idempotent: `" ?rest_lowered"` records that a module's variadic call sites are already packed,
- * so the safety-net call in `xa-air-l-scan-cmod` never packs a second rest list around the first.
+ * pass runs once per module: `" ?rest_lowered"` records that its variadic call sites are packed, so the
+ * safety-net call in `xa-air-l-scan-cmod` never packs a second rest list around the first, and the soft
+ * `" ?rest_none"` (which `xa-typ-st-has-only-ho-p` ignores, so no typing decision changes) records that the
+ * scan found nothing, so that call does not rescan the module either.
  */
 export function xaRstlLowerCmod(cmod: unknown): unknown {
-  const names = xaCmodXcmfunord(cmod);
-  const funs = xaCmodXcmfuns(cmod);
   const tt = xaCmodTyptbl(cmod);
   const ft = ((tt === null) ? null : head(tt));
   const st0 = ((tt === null) ? null : head(tail(tt)));
-  const done = al_bool((!(xaSbGet(" ?rest_lowered", st0) === null)));
-  const ext = (al_truthy(done) ? null : xaSbGetVal(" ?rest_ext", st0));
-  const rmap = (al_truthy(done) ? null : xaRstlCollect(names, st0, xaRstlCollect(ext, st0, null)));
-  const tops = xaCmodXcmtops(cmod);
-  if (((rmap === null) && (xaRstlAnyLamRestP(names, funs, tops) === null))) {
+  if ((al_truthy(xaSbHasP(" ?rest_lowered", st0)) || al_truthy(xaSbHasP(" ?rest_none", st0)))) {
     return cmod;
   } else {
-    return xaCmodUpd(xaCmodSetTyptbl(cmod, [ft, xaSbPut(" ?rest_lowered", true, st0)]), _funs, xaRstlFnLoop(names, funs, rmap), _tops, xaRstlBody(tops, rmap));
+    const names = xaCmodXcmfunord(cmod);
+    const funs = xaCmodXcmfuns(cmod);
+    const tops = xaCmodXcmtops(cmod);
+    const rmap = (
+      al_truthy(xaRestAnyP(st0))
+        ? xaRstlCollect(names, st0, xaRstlCollect(xaSbGetVal(" ?rest_ext", st0), st0, null))
+        : null
+    );
+    if (((!(rmap === null)) || al_truthy(xaRstlAnyLamRestP(names, funs, tops)))) {
+      const rmap1 = xaRstlMaskUserBuiltins(funs, xaCmodXcmglobs(cmod), rmap);
+      return xaCmodUpd(xaCmodSetTyptbl(cmod, [ft, xaSbPut(" ?rest_lowered", true, st0)]), _funs, xaRstlFnLoop(names, funs, rmap1), _tops, xaRstlBody(tops, rmap1));
+    } else if ((st0 === null)) {
+      return cmod;
+    } else {
+      return xaCmodSetTyptbl(cmod, [ft, xaSbPut(" ?rest_none", true, st0)]);
+    }
   }
 }
 

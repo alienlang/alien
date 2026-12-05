@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9A review fix: function types are never recorded as heterogeneous list element types, so a callback
+;; cannot reach an effect-polymorphic union element `(fn (i64) i64 !e)` through a literal, where the type
+;; checker's effect binding would leave `!e` unbound (the capability pass separately infers the callback's effect).
+(def (strip !e) ((xs (list (or (fn (i64) i64 !e) i64 str)))) -> i64 (!e !dyn)
+  (let ((h (car xs))) (if (functionp h) (funcall h 1) 0)))
+
+(def caller ((cb (fn (i64) i64 !io))) -> i64 (!io !dyn) (strip (list cb "zz" 0)))
+
+(def main () 0)

@@ -7807,7 +7807,9 @@
     (xa-air-hook-mask-walk forms nil 0 (if no-std-hooks-p 96 117))))
 
 ;; Walks forms for a reference to `apply`, the only head whose variadic lowering can emit a runtime
-;; proper-list guard.
+;; proper-list guard. Raw `#(...)` vectors are searched too: forms built as data (such as `xa-jit-call`
+;; input) reach this pre-check before vector literal normalization, and a quasiquoted vector template
+;; evaluates its unquoted elements.
 (def xa-air-has-apply-loop (stk)
   (if (null stk)
     nil
@@ -7816,6 +7818,7 @@
       (cond
         ((and (symbolp e) (equal (string-downcase (str e)) "apply")) t)
         ((pairp e) (xa-air-has-apply-loop (cons (car e) (cons (cdr e) rem))))
+        ((vecp e) (xa-air-has-apply-loop (cons (xa-qq-vec-to-list e (- (vec-len e) 1) nil) rem)))
         (t (xa-air-has-apply-loop rem))))))
 
 ;; True when a program can make the variadic lowering emit its runtime proper-list guard, which calls the
