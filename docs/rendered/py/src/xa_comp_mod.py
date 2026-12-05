@@ -12219,16 +12219,19 @@ def xa_air_m4b_rt_data_pal():
                                                                                                     lambda __th_12:
                                                                                                         (
                                                                                                             lambda __th_13:
-                                                                                                                xa_air_m4b_data_z("rt_lib_init_errbuf", 256, __th_13)
-                                                                                                        )(xa_air_m4b_data_z("rt_lib_pool_thr", 128, __th_12))
-                                                                                                )(xa_rt_data_q("rt_has_fsgsbase", 0, __th_11))
-                                                                                        )(xa_rt_data_q("rt_lib_orphan_msgs", 0, __th_10))
-                                                                                )(xa_rt_data_q("rt_pool_stop", 0, __th_9))
-                                                                        )(xa_rt_data_q("rt_lib_stopping", 0, __th_8))
-                                                                )(xa_rt_data_q("rt_lib_thr_live", 0, __th_7))
-                                                        )(xa_rt_data_q("rt_lib_tc_key", 0, __th_6))
-                                                )(xa_rt_data_q("rt_lib_tc_count", 0, __th_5))
-                                        )(xa_rt_data_q("rt_lib_init_owner", 0, __th_4))
+                                                                                                                (
+                                                                                                                    lambda __th_14:
+                                                                                                                        xa_air_m4b_data_z("rt_lib_init_errbuf", 256, __th_14)
+                                                                                                                )(xa_air_m4b_data_z("rt_lib_pool_thr", 128, __th_13))
+                                                                                                        )(xa_rt_data_q("rt_has_fsgsbase", 0, __th_12))
+                                                                                                )(xa_rt_data_q("rt_lib_orphan_msgs", 0, __th_11))
+                                                                                        )(xa_rt_data_q("rt_pool_stop", 0, __th_10))
+                                                                                )(xa_rt_data_q("rt_lib_stopping", 0, __th_9))
+                                                                        )(xa_rt_data_q("rt_lib_thr_live", 0, __th_8))
+                                                                )(xa_rt_data_q("rt_lib_tc_key", 0, __th_7))
+                                                        )(xa_rt_data_q("rt_lib_tc_count", 0, __th_6))
+                                                )(xa_rt_data_q("rt_lib_init_owner", 0, __th_5))
+                                        )(xa_rt_data_q("rt_lib_err_active", 0, __th_4))
                                 )(xa_rt_data_q("rt_lib_init_state", 0, __th_3))
                         )(xa_rt_data_q("rt_lib_lifecycle_lock", 0, __th_2))
                 )(xa_rt_data_q("rt_perm_chunk_head", 0, __th_1))
@@ -16622,10 +16625,10 @@ def xa_air_m4b_rt_prep_index(task, index):
         index
     ]
 
-# The PAL-only data labels a static x86-64 ELF drops (none when the target keeps PAL data).
+# The PAL-only data labels a static x86-64 ELF drops unconditionally (keeping `rt_d_ffi_*` gated by `rt_ffi_trap_msg`).
 def xa_air_m4b_static_pal_labels(pal):
     if al_truthy(xa_air_rt_static_target_p("x86-64")):
-        return xa_air_rt_pal_data_label_set(pal, {})
+        return xa_air_rt_pal_nonffi_label_set(pal, {})
     else:
         return {}
 

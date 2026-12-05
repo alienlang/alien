@@ -6982,6 +6982,13 @@
 (def xa-air-rt-pal-ffi-str-p (nm)
   (and (fx>= (len nm) 9) (equal (sub nm 0 9) "rt_d_ffi_")))
 
+;; Maps PAL data labels that static x86-64 ELFs drop unconditionally (excluding `rt_d_ffi_*`, gated by `rt_ffi_trap_msg`).
+(def xa-air-rt-pal-nonffi-label-set (ds m)
+  (if (null ds)
+    m
+    (let ((nm (nth 1 (car ds))))
+      (xa-air-rt-pal-nonffi-label-set (cdr ds) (if (xa-air-rt-pal-ffi-str-p nm) m (xa-sb-put nm t m))))))
+
 ;; Drops PAL-only data forms (--lib lifecycle, thread state, Darwin futex table, and unused FFI strings) on static
 ;; targets; retains `rt_d_ffi_*` error strings when `keep-ffi` is non-nil (static binary uses `ffi-*`/`sys-fd-*-ptr`).
 (def xa-air-rt-drop-pal-data (forms pal-m keep-ffi acc)
@@ -7864,17 +7871,23 @@
 
 ;; Parse only the portable data a static ELF interns eagerly, straight from the flattened data forms: PAL-only labels
 ;; (pal-m) and labels the reachability walk never recorded are dropped before parsing, keeping the merged order.
+;; Keep live data forms in `visited` while skipping unconditionally dropped PAL labels (`pal-m`) and
+;; gating `rt_d_ffi_*` diagnostic strings on `rt_ffi_trap_msg` reachability (matching `xa-air-rt-drop-pal-data`).
 (def xa-air-rt-live-data-forms (forms pal-m visited acc)
   (if (null forms)
     (reverse acc)
     (let* ((f (car forms))
            (lbl (if (and (pairp f) (pairp (cdr f))) (car (cdr f)) nil)))
-      (if (and (stringp lbl) (or (xa-sb-has-p lbl pal-m) (not (xa-sb-has-p lbl visited))))
+      (if (and (stringp lbl)
+               (or (xa-sb-has-p lbl pal-m)
+                   (not (xa-sb-has-p lbl visited))
+                   (and (xa-air-rt-pal-ffi-str-p lbl) (not (xa-sb-has-p "rt_ffi_trap_msg" visited)))))
         (xa-air-rt-live-data-forms (cdr forms) pal-m visited acc)
         (let ((dr (xa-air-parse-data f)))
           (cond
             ((xa-air-err-p dr) (error (cdr dr)))
-            ((xa-sb-has-p (car (cdr dr)) visited)
+            ((and (xa-sb-has-p (car (cdr dr)) visited)
+                  (or (not (xa-air-rt-pal-ffi-str-p (car (cdr dr)))) (xa-sb-has-p "rt_ffi_trap_msg" visited)))
              (xa-air-rt-live-data-forms (cdr forms) pal-m visited (cons (cdr dr) acc)))
             (t (xa-air-rt-live-data-forms (cdr forms) pal-m visited acc))))))))
 
@@ -7894,13 +7907,15 @@
             (xa-air-rt-static-data-items (cdr forms) pal-m tbl
               (cons (cons (cdr dr) (reverse (cdr (xa-air-rt-scan-sexp-bclos (list (cdr dr)) tbl (map) nil)))) acc))))))))
 
-;; Keep the `xa-air-rt-static-data-items` records whose label the reachability walk recorded, in order. Returns
-;; (records . per-record-closure-lists).
+;; Keep the `xa-air-rt-static-data-items` records whose label the reachability walk recorded (gating `rt_d_ffi_*`
+;; strings on `rt_ffi_trap_msg` reachability), in order. Returns (records . per-record-closure-lists).
 (def xa-air-rt-live-data-items (items visited acc bacc)
   (if (null items)
     (cons (reverse acc) (reverse bacc))
-    (let ((it (car items)))
-      (if (xa-sb-has-p (car (car it)) visited)
+    (let* ((it (car items))
+           (lbl (car (car it))))
+      (if (and (xa-sb-has-p lbl visited)
+               (or (not (xa-air-rt-pal-ffi-str-p lbl)) (xa-sb-has-p "rt_ffi_trap_msg" visited)))
         (xa-air-rt-live-data-items (cdr items) visited (cons (car it) acc) (cons (cdr it) bacc))
         (xa-air-rt-live-data-items (cdr items) visited acc bacc)))))
 
