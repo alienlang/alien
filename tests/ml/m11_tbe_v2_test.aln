@@ -713,7 +713,7 @@
 ;; Gate 4: Fused Dot Interaction (INTERACT_DOT_FWD/BWD, VJP, ml-compile-fast)
 ;; ---------------------------------------------------------------------------
 
-;; Verifies INTERACT_DOT_FWD (bit-exact vs dlrm-interaction-fwd) and VJP bwd for (B, T, D).
+;; Checks the fused interaction's exact non-contracted arithmetic and BMM/VJP numerical parity.
 (def check-interact-shape! (sess batch n-tables d) (!io !fs !net !try)
   (let* ((dense-t (ten/tensor-from-f32-list (list batch d) (make-det-f64 0 (fx* batch d) 13 '())))
          (sparse-t (ten/tensor-from-f32-list (list batch n-tables d)
@@ -726,11 +726,14 @@
          ;; Forward comparison: ops/t-dot-interact vs rec/dlrm-interaction-fwd
          (ref-fwd (rec/dlrm-interaction-fwd dense-t sparse-t triu))
          (new-fwd (ops/t-dot-interact dense-t sparse-t))
+         (pure-v (ten/tensor-to-list new-fwd))
          (outs (assert-ok "fwd run" (xrt/ml-run! sess (list ref-fwd new-fwd) nil)))
          (ref-v (assert-ok "dl ref" (xrt/ml-to-host-list! sess (car outs))))
          (new-v (assert-ok "dl new" (xrt/ml-to-host-list! sess (car (cdr outs)))))
-         (_feq (assert-exact-list (cat "interact fwd bit-exact B=" (str batch) " T=" (str n-tables) " D=" (str d))
-                                  ref-v new-v))
+         (shape-tag (cat " B=" (str batch) " T=" (str n-tables) " D=" (str d)))
+         (_feq (assert-exact-list (cat "interact fwd bit-exact vs pure" shape-tag) pure-v new-v))
+         ;; BMM may contract multiply-add, unlike the pure and fused interaction kernels.
+         (_fnear (assert-allclose (cat "interact fwd vs BMM" shape-tag) ref-v new-v 1e-5))
          ;; Backward VJP comparison: sum(out * dout) gradient w.r.t. (dense, sparse)
          (vg-ref (ag/value-and-grad
                    (lambda (pr)

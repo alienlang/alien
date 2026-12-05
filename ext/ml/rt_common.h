@@ -13,6 +13,7 @@
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -97,6 +98,7 @@ struct RtPool {
     bool initialized;
     _Atomic bool shutdown;
     _Atomic bool main_waiting;
+    int cpu_budget; /* Effective CPU capacity, cached on first use by the dispatch thread. */
     int nthreads;
     int nworkers;
     int job_nthreads;
@@ -631,27 +633,29 @@ static inline RtSlot *rt_lookup_handle(RtState *st, uint64_t h) {
     return s;
 }
 
+/* Protocol integers are ASCII digits, without locale, separators, or a '+'. */
 static inline bool rt_parse_u64(const char *s, uint64_t *out) {
-    if (!s || s[0] < '0' || s[0] > '9') return false;
-    errno = 0;
-    char *end = NULL;
-    unsigned long long v = strtoull(s, &end, 10);
-    if (errno != 0 || !end || *end != '\0') return false;
-    *out = (uint64_t)v;
+    if (!s || *s < '0' || *s > '9') return false;
+    uint64_t v = 0;
+    do {
+        unsigned int d = (unsigned char)*s - (unsigned int)'0';
+        if (d > 9 || v > UINT64_MAX / 10u ||
+            (v == UINT64_MAX / 10u && d > UINT64_MAX % 10u)) return false;
+        v = v * 10u + d;
+    } while (*++s);
+    *out = v;
     return true;
 }
 
-/* Strict decimal i64: an optional '-' then digits. strtoll alone would also
- * accept leading whitespace (\v, \f) and '+', unlike rt_parse_u64. */
+/* The negative limit admits one more magnitude; avoid negating INT64_MIN. */
 static inline bool rt_parse_i64(const char *s, int64_t *out) {
     if (!s) return false;
-    const char *d = (s[0] == '-') ? s + 1 : s;
-    if (d[0] < '0' || d[0] > '9') return false;
-    errno = 0;
-    char *end = NULL;
-    long long v = strtoll(s, &end, 10);
-    if (errno != 0 || !end || *end != '\0') return false;
-    *out = (int64_t)v;
+    bool neg = *s == '-';
+    uint64_t v;
+    if (!rt_parse_u64(s + neg, &v)) return false;
+    uint64_t limit = (uint64_t)INT64_MAX + (uint64_t)neg;
+    if (v > limit) return false;
+    *out = v > INT64_MAX ? INT64_MIN : (neg ? -(int64_t)v : (int64_t)v);
     return true;
 }
 
@@ -1050,18 +1054,118 @@ static void rt_pool_destroy(RtPool *p);
 static void rt_cuda_streams_sync_comm(RtState *st);
 static void rt_cuda_streams_shutdown(RtState *st);
 
-static int rt_pool_default_threads(void) {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    int nt = (n > 0) ? (int)(n < RT_POOL_DEFAULT_THREADS ? n : RT_POOL_DEFAULT_THREADS) : 1;
+/* Linux can have a kernel CPU mask larger than the libc cpu_set_t. Retry with
+ * a larger mask only in that case; online CPUs are a fallback, not the limit. */
+static long rt_pool_affinity_count(void) {
+#if defined(__linux__)
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) return CPU_COUNT(&set);
+    if (errno == EINVAL) {
+        for (int bits = 2 * CPU_SETSIZE; bits <= 65536; bits *= 2) {
+            cpu_set_t *big = CPU_ALLOC(bits);
+            if (!big) break;
+            size_t sz = CPU_ALLOC_SIZE(bits);
+            int rc = sched_getaffinity(0, sz, big);
+            int saved = errno;
+            int count = rc == 0 ? CPU_COUNT_S(sz, big) : 0;
+            CPU_FREE(big);
+            if (rc == 0) return count;
+            if (saved != EINVAL) break;
+        }
+    }
+#endif
+    return sysconf(_SC_NPROCESSORS_ONLN);
+}
+
+static bool rt_pool_read_quota(const char *dir, const char *name,
+                               uint64_t *quota, uint64_t *period) {
+    char file[PATH_MAX], a[32], b[32];
+    int len = snprintf(file, sizeof(file), "%s/%s", dir, name);
+    if (len < 0 || (size_t)len >= sizeof(file)) return false;
+    FILE *f = fopen(file, "r");
+    if (!f) return false;
+    int fields = period ? fscanf(f, "%31s %31s", a, b) : fscanf(f, "%31s", a);
+    fclose(f);
+    return fields == (period ? 2 : 1) && rt_parse_u64(a, quota) &&
+           (!period || rt_parse_u64(b, period));
+}
+
+/* A child may say "max" while a parent still has a quota. Check the membership
+ * path and its ancestors on the usual Linux cgroup mounts. Missing/unlimited
+ * files don't constrain the affinity count. */
+static int rt_pool_limit_cgroup(const char *root, const char *member, bool v2, int n) {
+    char dir[PATH_MAX];
+    size_t rootlen = strlen(root);
+    int len = snprintf(dir, sizeof(dir), "%s%s", root, member);
+    if (len < 0 || (size_t)len >= sizeof(dir)) return n;
+    for (;;) {
+        uint64_t quota = 0, period = 0;
+        bool found = v2 ? rt_pool_read_quota(dir, "cpu.max", &quota, &period) :
+            (rt_pool_read_quota(dir, "cpu.cfs_quota_us", &quota, NULL) &&
+             rt_pool_read_quota(dir, "cpu.cfs_period_us", &period, NULL));
+        if (found && quota && period) {
+            uint64_t cpus = quota / period; /* Don't spill onto an extra full worker. */
+            if (cpus < (uint64_t)n) n = cpus ? (int)cpus : 1;
+        }
+        if (n <= 1 || dir[rootlen] == '\0') break;
+        *strrchr(dir + rootlen, '/') = '\0';
+    }
+    return n;
+}
+
+static bool rt_pool_has_cpu_controller(const char *s) {
+    const char *end;
+    do {
+        end = strchr(s, ',');
+        size_t len = end ? (size_t)(end - s) : strlen(s);
+        if (len == 3 && memcmp(s, "cpu", 3) == 0) return true;
+        if (end) s = end + 1;
+    } while (end);
+    return false;
+}
+
+static int rt_pool_cpu_budget(RtPool *p) {
+    if (p->cpu_budget) return p->cpu_budget;
+    long allowed = rt_pool_affinity_count();
+    int n = allowed < 1 ? 1 : (allowed > RT_POOL_MAX_THREADS ? RT_POOL_MAX_THREADS : (int)allowed);
+    /* The root also covers cgroup namespaces with a delegated mount root. */
+    n = rt_pool_limit_cgroup("/sys/fs/cgroup", "", true, n);
+    FILE *groups = n > 1 ? fopen("/proc/self/cgroup", "r") : NULL;
+    if (groups) {
+        char line[PATH_MAX + 128];
+        while (n > 1 && fgets(line, sizeof(line), groups)) {
+            char *controllers = strchr(line, ':');
+            char *member = controllers ? strchr(++controllers, ':') : NULL;
+            char *nl = member ? strchr(member, '\n') : NULL;
+            if (!nl) continue;
+            *nl = '\0';
+            *member++ = '\0';
+            if (*member != '/' || strstr(member, "/../") ||
+                strcmp(strrchr(member, '/'), "/..") == 0) continue;
+            if (!*controllers) {
+                n = rt_pool_limit_cgroup("/sys/fs/cgroup", member, true, n);
+            } else if (rt_pool_has_cpu_controller(controllers)) {
+                n = rt_pool_limit_cgroup("/sys/fs/cgroup/cpu", member, false, n);
+                n = rt_pool_limit_cgroup("/sys/fs/cgroup/cpu,cpuacct", member, false, n);
+                n = rt_pool_limit_cgroup("/sys/fs/cgroup/cpuacct,cpu", member, false, n);
+            }
+        }
+        fclose(groups);
+    }
+    p->cpu_budget = n;
+    return n;
+}
+
+static int rt_pool_default_threads(RtPool *p) {
+    int budget = rt_pool_cpu_budget(p);
+    long wanted = RT_POOL_DEFAULT_THREADS;
     const char *env = getenv("ALIEN_ML_THREADS");
     if (env && env[0] != '\0') {
         /* Clamp in long before narrowing: (int)4294967297L would wrap to 1. */
         long v = strtol(env, NULL, 10);
-        if (v > 0) nt = (int)(v < RT_POOL_MAX_THREADS ? v : RT_POOL_MAX_THREADS);
+        if (v > 0) wanted = v;
     }
-    if (nt < 1) nt = 1;
-    if (nt > RT_POOL_MAX_THREADS) nt = RT_POOL_MAX_THREADS;
-    return nt;
+    return wanted < budget ? (int)wanted : budget;
 }
 
 #if defined(__has_feature)
@@ -1152,7 +1256,7 @@ static void rt_pool_init(RtPool *p) {
     p->fn = NULL;
     p->ctx = NULL;
 
-    int nt = rt_pool_default_threads();
+    int nt = rt_pool_default_threads(p);
     if (nt <= 1) {
         p->nthreads = 1;
         p->nworkers = 0;
