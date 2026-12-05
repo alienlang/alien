@@ -2717,10 +2717,15 @@ pub mod acr_http {
         } else {
             let method = al_at(rl, 1);
             let version = al_at(rl, 4);
-            let ka = should_keep_alive_p(version, headers);
             let te = headers.get("transfer-encoding");
+            let has_te = (!te.is_none());
+            let ka = if (al_truthy(has_te) && (version == "HTTP/1.0")) {
+                None
+            } else {
+                should_keep_alive_p(version, headers)
+            };
             let cl = headers.get("content-length");
-            let framed = ((!te.is_none()) || (!cl.is_none()));
+            let framed = (if al_truthy(has_te) { has_te } else { (!cl.is_none()) });
             let next = al_wrap((end + 4));
             let br = if al_truthy(framed) {
                 read_tcp_request_body(fd, after_header(raw, end), te, cl, cfg.get(sym(":max-body-bytes")), rd_tmo)
@@ -3268,8 +3273,12 @@ pub mod acr_http {
                     let path = al_at(rl, 2);
                     let query = al_at(rl, 3);
                     let version = al_at(rl, 4);
-                    let ka = should_keep_alive_p(version, headers);
                     let has_te = headers.contains_key("transfer-encoding");
+                    let ka = if (al_truthy(has_te) && (version == "HTTP/1.0")) {
+                        None
+                    } else {
+                        should_keep_alive_p(version, headers)
+                    };
                     let te = (if al_truthy(has_te) { headers.get("transfer-encoding") } else { "" });
                     let has_cl = headers.contains_key("content-length");
                     if (al_truthy(has_te) && al_truthy(has_cl)) {

@@ -296,13 +296,21 @@ export function xaAcrLinksRoutines(): unknown {
                             sym("if"),
                             [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("target")], 16n], 4n],
                             [
-                              sym("progn"),
-                              [sym("call-void"), "rt_acr_timer_remove_locked", sym("w"), sym("target")],
-                              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("target")], 16n, 0n],
-                              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("target")], 128n, 0n],
-                              [sym("call-void"), "rt_acr_runq_push_locked", sym("w"), sym("target")],
-                              [sym("set!"), sym("pushed"), 1n],
-                              [sym("set!"), sym("need_wake"), [sym("call"), "rt_acr_claim_worker_wake", sym("w")]]
+                              sym("let-mv"),
+                              [[sym("_old_fe"), sym("i64")], [sym("fe_ok"), sym("b1")]],
+                              [sym("cas"), sym("i64"), [sym("i64->ptr"), sym("target")], 16n, 4n, 0n],
+                              [
+                                sym("if"),
+                                sym("fe_ok"),
+                                [
+                                  sym("progn"),
+                                  [sym("call-void"), "rt_acr_timer_remove_locked", sym("w"), sym("target")],
+                                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("target")], 128n, 0n],
+                                  [sym("call-void"), "rt_acr_runq_push_locked", sym("w"), sym("target")],
+                                  [sym("set!"), sym("pushed"), 1n],
+                                  [sym("set!"), sym("need_wake"), [sym("call"), "rt_acr_claim_worker_wake_ex", sym("w")]]
+                                ]
+                              ]
                             ]
                           ],
                           [sym("call-void"), "rt_spin_unlock", sym("w")],
@@ -324,7 +332,7 @@ export function xaAcrLinksRoutines(): unknown {
             [
               sym("if"),
               [sym("!="), sym("need_wake"), 0n],
-              [sym("sys-void"), sym("futex"), [sym("+"), sym("w"), 32n], 129n, 1n, 0n, 0n, 0n],
+              [sym("call-void"), "rt_acr_signal_worker", sym("w"), sym("need_wake")],
               [
                 sym("if"),
                 [sym("!="), sym("pushed"), 0n],
