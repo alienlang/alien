@@ -217,12 +217,13 @@ func xaObjCoffPushSym(name any, val any, secNum any, symType any, sclass any, na
 // Push one 18-byte COFF Auxiliary Section Definition record (IMAGE_AUX_SYMBOL_SECTION).
 func xaObjCoffPushAuxSec(secLen any, nrelocs any, secNum any, acc any) any {
 	nr16 := func() any { if (nrelocs >= 65535) { return 65535 }; return nrelocs }()
-	a1 := xaObjElfPushU32(secLen, acc)
-	a2 := xaObjElfPushU16(nr16, a1)
-	a3 := xaObjElfPushU16(0, a2)
-	a4 := xaObjElfPushU32(0, a3)
-	a5 := xaObjElfPushU16(secNum, a4)
-	return xaObjElfPushZeros(4, a5)
+	__th_1 := acc
+	__th_2 := xaObjElfPushU32(secLen, __th_1)
+	__th_3 := xaObjElfPushU16(nr16, __th_2)
+	__th_4 := xaObjElfPushU16(0, __th_3)
+	__th_5 := xaObjElfPushU32(0, __th_4)
+	__th_6 := xaObjElfPushU16(secNum, __th_5)
+	return xaObjElfPushZeros(4, __th_6)
 }
 
 // Push one 10-byte COFF relocation entry (VirtualAddress:u32, SymbolTableIndex:u32, Type:u16).
@@ -401,16 +402,17 @@ func xaObjCoffBuildUnwindLoop(entries any, xrev any, xoff any, prev any, poff an
 			__th_3 := xaObjElfPushU32(fnEnd, __th_2)
 			return xaObjElfPushU32(xoff, __th_3)
 		}()
-		pr1 := alCons([]any{poff, 0, 3}, prelRev)
-		pr2 := alCons([]any{alWrap((poff + 4)), 0, 3}, pr1)
-		pr3 := alCons([]any{alWrap((poff + 8)), 8, 3}, pr2)
+		__th_1 := prelRev
+		__th_2 := alCons([]any{poff, 0, 3}, __th_1)
+		__th_3 := alCons([]any{alWrap((poff + 4)), 0, 3}, __th_2)
+		__th_4 := alCons([]any{alWrap((poff + 8)), 8, 3}, __th_3)
 		return xaObjCoffBuildUnwindLoop(
 			alTail(entries),
 			x2,
 			alWrap((xoff + uinfoSz)),
 			p1,
 			alWrap((poff + 12)),
-			pr3,
+			__th_4,
 		)
 	}
 }

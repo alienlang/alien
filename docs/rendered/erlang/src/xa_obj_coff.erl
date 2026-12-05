@@ -105,12 +105,13 @@ xa_obj_coff_push_aux_sec(SecLen, Nrelocs, SecNum, Acc) ->
         true -> 65535;
         false -> Nrelocs
     end,
-    A1 = xa_obj_elf_push_u32(SecLen, Acc),
-    A2 = xa_obj_elf_push_u16(Nr16, A1),
-    A3 = xa_obj_elf_push_u16(0, A2),
-    A4 = xa_obj_elf_push_u32(0, A3),
-    A5 = xa_obj_elf_push_u16(SecNum, A4),
-    xa_obj_elf_push_zeros(4, A5).
+    _Th1 = Acc,
+    _Th2 = xa_obj_elf_push_u32(SecLen, _Th1),
+    _Th3 = xa_obj_elf_push_u16(Nr16, _Th2),
+    _Th4 = xa_obj_elf_push_u16(0, _Th3),
+    _Th5 = xa_obj_elf_push_u32(0, _Th4),
+    _Th6 = xa_obj_elf_push_u16(SecNum, _Th5),
+    xa_obj_elf_push_zeros(4, _Th6).
 
 %% Push one 10-byte COFF relocation entry (VirtualAddress:u32, SymbolTableIndex:u32, Type:u16).
 xa_obj_coff_push_reloc(Vaddr, SymIdx, Rtype, Acc) ->
@@ -290,16 +291,17 @@ end * 2)))),
                 _Th3_1 = xa_obj_elf_push_u32(FnEnd, _Th2_1),
                 xa_obj_elf_push_u32(Xoff, _Th3_1)
             end,
-            Pr1 = al_cons([Poff, 0, 3], PrelRev),
-            Pr2 = al_cons([al_wrap((Poff + 4)), 0, 3], Pr1),
-            Pr3 = al_cons([al_wrap((Poff + 8)), 8, 3], Pr2),
+            _Th1_2 = PrelRev,
+            _Th2_2 = al_cons([Poff, 0, 3], _Th1_2),
+            _Th3_2 = al_cons([al_wrap((Poff + 4)), 0, 3], _Th2_2),
+            _Th4_1 = al_cons([al_wrap((Poff + 8)), 8, 3], _Th3_2),
             xa_obj_coff_build_unwind_loop(
                 al_cdr(Entries),
                 X2,
                 al_wrap((Xoff + UinfoSz)),
                 P1,
                 al_wrap((Poff + 12)),
-                Pr3
+                _Th4_1
             )
     end.
 
@@ -425,49 +427,47 @@ xa_obj_coff_proc_trelocs(Trelocs, TextSz, LocalM, ExtM, PatchM, Acc) ->
             Trailing = al_wrap((Delta - 4)),
             case ((Off < 0) orelse ((Off + 4) > TextSz)) of
                 true -> error(("xa-obj-coff-emit: .text reloc offset out of bounds: " ++ al_str(Off)));
-                false ->
-                    case ((Trailing < 0) orelse (Trailing > 5)) of
-                        true -> error(("xa-obj-coff-emit: unsupported COFF REL32 trailing byte count: " ++ al_str(Trailing)));
-                        false ->
-                            Rtype = al_wrap((4 + Trailing)),
-                            case ((Skind =:= ext) orelse (Skind =:= "ext")) of
-                                true ->
-                                    Sidx = maps:get(Sname, ExtM, nil),
-                                    case (Sidx =:= nil orelse Sidx =:= []) of
-                                        true -> error(("xa-obj-coff-emit: undefined external symbol: " ++ Sname));
-                                        false ->
-                                            Pm1 = case (not (Addend =:= 0)) of
-                                                true -> xa_obj_coff_patch_u32(PatchM, Off, Addend);
-                                                false -> PatchM
-                                            end,
-                                            xa_obj_coff_proc_trelocs(
-                                                al_cdr(Trelocs),
-                                                TextSz,
-                                                LocalM,
-                                                ExtM,
-                                                Pm1,
-                                                al_cons([Off, Sidx, Rtype], Acc)
-                                            )
-                                    end;
+                false -> case ((Trailing < 0) orelse (Trailing > 5)) of
+                    true -> error(("xa-obj-coff-emit: unsupported COFF REL32 trailing byte count: " ++ al_str(Trailing)));
+                    false -> Rtype = al_wrap((4 + Trailing)),
+                    case ((Skind =:= ext) orelse (Skind =:= "ext")) of
+                        true ->
+                            Sidx = maps:get(Sname, ExtM, nil),
+                            case (Sidx =:= nil orelse Sidx =:= []) of
+                                true -> error(("xa-obj-coff-emit: undefined external symbol: " ++ Sname));
                                 false ->
-                                    Hit = maps:get(Sname, LocalM, nil),
-                                    case (Hit =:= nil orelse Hit =:= []) of
-                                        true -> error(("xa-obj-coff-emit: undefined local symbol: " ++ Sname));
-                                        false ->
-                                            Sidx_1 = al_car(Hit),
-                                            Inl = (al_cdr(Hit) + Addend),
-                                            Pm1_1 = xa_obj_coff_patch_u32(PatchM, Off, Inl),
-                                            xa_obj_coff_proc_trelocs(
-                                                al_cdr(Trelocs),
-                                                TextSz,
-                                                LocalM,
-                                                ExtM,
-                                                Pm1_1,
-                                                al_cons([Off, Sidx_1, Rtype], Acc)
-                                            )
-                                    end
+                                    Pm1 = case (not (Addend =:= 0)) of
+                                        true -> xa_obj_coff_patch_u32(PatchM, Off, Addend);
+                                        false -> PatchM
+                                    end,
+                                    xa_obj_coff_proc_trelocs(
+                                        al_cdr(Trelocs),
+                                        TextSz,
+                                        LocalM,
+                                        ExtM,
+                                        Pm1,
+                                        al_cons([Off, Sidx, Rtype], Acc)
+                                    )
+                            end;
+                        false ->
+                            Hit = maps:get(Sname, LocalM, nil),
+                            case (Hit =:= nil orelse Hit =:= []) of
+                                true -> error(("xa-obj-coff-emit: undefined local symbol: " ++ Sname));
+                                false ->
+                                    Sidx_1 = al_car(Hit),
+                                    Inl = (al_cdr(Hit) + Addend),
+                                    Pm1_1 = xa_obj_coff_patch_u32(PatchM, Off, Inl),
+                                    xa_obj_coff_proc_trelocs(
+                                        al_cdr(Trelocs),
+                                        TextSz,
+                                        LocalM,
+                                        ExtM,
+                                        Pm1_1,
+                                        al_cons([Off, Sidx_1, Rtype], Acc)
+                                    )
                             end
                     end
+                end
             end
     end.
 
@@ -483,34 +483,31 @@ xa_obj_coff_proc_drelocs(Drelocs, DataSz, LocalM, ExtM, PatchM, Acc) ->
             Addend = xa_obj_dr_addend(R),
             case ((Off < 0) orelse ((Off + 8) > DataSz)) of
                 true -> error(("xa-obj-coff-emit: .data reloc offset out of bounds: " ++ al_str(Off)));
-                false ->
-                    case ((Skind =:= ext) orelse (Skind =:= "ext")) of
-                        true ->
-                            Sidx = maps:get(Sname, ExtM, nil),
-                            case (Sidx =:= nil orelse Sidx =:= []) of
-                                true -> error(("xa-obj-coff-emit: undefined external .data symbol: " ++ Sname));
-                                false ->
-                                    Pm1 = xa_obj_coff_patch_u64(PatchM, Off, Addend),
-                                    xa_obj_coff_proc_drelocs(al_cdr(Drelocs), DataSz, LocalM, ExtM, Pm1, al_cons([Off, Sidx, 1], Acc))
-                            end;
+                false -> case ((Skind =:= ext) orelse (Skind =:= "ext")) of
+                    true -> Sidx = maps:get(Sname, ExtM, nil),
+                    case (Sidx =:= nil orelse Sidx =:= []) of
+                        true -> error(("xa-obj-coff-emit: undefined external .data symbol: " ++ Sname));
                         false ->
-                            Hit = maps:get(Sname, LocalM, nil),
-                            case (Hit =:= nil orelse Hit =:= []) of
-                                true -> error(("xa-obj-coff-emit: undefined local .data symbol: " ++ Sname));
-                                false ->
-                                    Sidx_1 = al_car(Hit),
-                                    Inl = (al_cdr(Hit) + Addend),
-                                    Pm1_1 = xa_obj_coff_patch_u64(PatchM, Off, Inl),
-                                    xa_obj_coff_proc_drelocs(
-                                        al_cdr(Drelocs),
-                                        DataSz,
-                                        LocalM,
-                                        ExtM,
-                                        Pm1_1,
-                                        al_cons([Off, Sidx_1, 1], Acc)
-                                    )
-                            end
+                            Pm1 = xa_obj_coff_patch_u64(PatchM, Off, Addend),
+                            xa_obj_coff_proc_drelocs(al_cdr(Drelocs), DataSz, LocalM, ExtM, Pm1, al_cons([Off, Sidx, 1], Acc))
+                    end;
+                    false -> Hit = maps:get(Sname, LocalM, nil),
+                    case (Hit =:= nil orelse Hit =:= []) of
+                        true -> error(("xa-obj-coff-emit: undefined local .data symbol: " ++ Sname));
+                        false ->
+                            Sidx_1 = al_car(Hit),
+                            Inl = (al_cdr(Hit) + Addend),
+                            Pm1_1 = xa_obj_coff_patch_u64(PatchM, Off, Inl),
+                            xa_obj_coff_proc_drelocs(
+                                al_cdr(Drelocs),
+                                DataSz,
+                                LocalM,
+                                ExtM,
+                                Pm1_1,
+                                al_cons([Off, Sidx_1, 1], Acc)
+                            )
                     end
+                end
             end
     end.
 

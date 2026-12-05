@@ -578,7 +578,7 @@ pub fn xa_obj_wasm_emit(spec: Val) -> Val {
     let a9 = xa_obj_wasm_section(9, xa_obj_wasm_enc_elems(elems, xa_obj_wasm_uleb(xa_obj_wasm_len(elems), None)), (!elems.is_none()), a8);
     let a10 = xa_obj_wasm_section(10, xa_obj_wasm_enc_code(funcs, xa_obj_wasm_uleb(xa_obj_wasm_len(funcs), None)), (!funcs.is_none()), a9);
     let a11 = xa_obj_wasm_section(11, xa_obj_wasm_enc_datas(datas, xa_obj_wasm_uleb(xa_obj_wasm_len(datas), None)), (!datas.is_none()), a10);
-    let a12 = if names.is_none() {
+    let __th_1 = if names.is_none() {
         a11
     } else {
         {
@@ -588,8 +588,8 @@ pub fn xa_obj_wasm_emit(spec: Val) -> Val {
             xa_obj_wasm_section(0, xa_obj_wasm_bs(reverse(sub1), content), true, a11)
         }
     };
-    let a13 = xa_obj_wasm_enc_customs(customs, a12);
-    reverse(a13)
+    let __th_2 = xa_obj_wasm_enc_customs(customs, __th_1);
+    reverse(__th_2)
 }
 
 /// Append custom sections (name, raw string payload).
