@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 54 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 55 fns, 0 structs | 8 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1009,19 +1009,25 @@ def xa_acr_a64_obj_compile_user(funcs, fn_lbl_map, data_map, cmod, preempt_p, ra
             xa_acr_a64_verify_user_ir(fname, ir_list, jtbl_map, preempt_p)
             return xa_acr_a64_obj_compile_user(tail(funcs), fn_lbl_map, data_map, xa_be_a64_cmod_reset_code(new_cmod), preempt_p, ra_tgt, sv_m, cons(ir_list, irs), xa_acr_a64_max_frame(mf, ir_list))
 
+# Validate and resolve a target descriptor for AArch64 ACR .o emission, rejecting Android and non-AArch64 targets.
+def xa_acr_a64_check_obj_target(td):
+    td1 = (xa_tgt_lookup(td) if stringp(td) else td)
+    if (td1 is None):
+        raise RuntimeError(("acr-compile-a64-obj: unknown target: " + str(td)))
+    elif (not al_equal(xa_tgt_isa(td1), "aarch64")):
+        raise RuntimeError(("acr-compile-a64-obj: not an AArch64 target: " + str(td)))
+    elif (not (al_truthy(xa_tgt_apple_p(td1)) or al_truthy(xa_tgt_linux_p(td1)))):
+        raise RuntimeError(("acr-compile-a64-obj: ACR is not supported on target " + xa_tgt_name(td1) + " (supported AArch64 ACR targets: aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)"))
+    else:
+        return td1
+
 # Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
 # reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
 # routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split);
 # nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 # !caps: (!jit !io !try)
 def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nursery_bytes):
-    td1 = (xa_tgt_lookup(td) if stringp(td) else td)
-    _tchk = (raise_err(("acr-compile-a64-obj: unknown target: " + str(td))) if (td1 is None) else True)
-    _achk = (
-        True
-        if al_equal(xa_tgt_isa(td1), "aarch64")
-        else raise_err(("acr-compile-a64-obj: not an AArch64 target: " + str(td)))
-    )
+    td1 = xa_acr_a64_check_obj_target(td)
     apple_p = xa_tgt_apple_p(td1)
     lib_p1 = (lib_p if al_truthy(lib_p) else xa_tgt_ios_p(td1))
     pfx = (lib_pfx if stringp(lib_pfx) else "")
@@ -1208,9 +1214,10 @@ def xa_acr_compile_a64_obj_cli():
         if (stringp(file_path) and (al_len(file_path) > 0))
         else raise_err("xa-acr-compile-a64-obj-cli: missing --file <path.aln>")
     )
+    _chk3 = xa_acr_a64_check_obj_target(tgt)
     forms = xa_obj_read_forms_loop([file_path], None)
-    nursery_bytes = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), xa_tgt_lookup(tgt))
-    bytes = xa_acr_compile_a64_obj_td(forms, tgt, o2, True, lib_p, lib_pfx, nursery_bytes)
+    nursery_bytes = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), _chk3)
+    bytes = xa_acr_compile_a64_obj_td(forms, _chk3, o2, True, lib_p, lib_pfx, nursery_bytes)
     xa_obj_write_file(out_obj, bytes)
     return out_obj
 
@@ -1372,7 +1379,13 @@ def xa_acr_selftest_a64():
                 bad_flt = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-i"), 31, 31, 0.5]], 16)))
                 bad_neg = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-i"), 31, 31, -16]], 16)))
                 bad_ovf = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-i12"), 31, 31, 1]], 1073741824)))
-                if (not al_equal(fb, expected_fb)):
+                bad_and = xa_try((lambda : xa_acr_a64_check_obj_target("aarch64-linux-android")))
+                bad_and2 = xa_try((lambda : xa_acr_a64_check_obj_target("arm64-android")))
+                if (vecp(bad_and) and al_eq(al_at(bad_and, 0), sym("ok"))):
+                    raise RuntimeError("acr-a64-selftest: Android target accepted by xa-acr-a64-check-obj-target")
+                elif (vecp(bad_and2) and al_eq(al_at(bad_and2, 0), sym("ok"))):
+                    raise RuntimeError("acr-a64-selftest: arm64-android alias accepted by xa-acr-a64-check-obj-target")
+                elif (not al_equal(fb, expected_fb)):
                     raise RuntimeError(("acr-a64-selftest: frame bytes " + (str(fb) + (" != " + str(expected_fb)))))
                 elif (not al_equal(mf, expected_fb)):
                     raise RuntimeError(("acr-a64-selftest: max frame " + (str(mf) + (" != " + str(expected_fb)))))

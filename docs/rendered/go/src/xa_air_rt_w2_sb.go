@@ -13976,12 +13976,26 @@ func xaAirRtW2sPoolRoutines() any {
 			alSym("->"),
 			nil,
 			[]any{
-				alSym("if"),
-				[]any{alSym("!="), []any{alSym("call"), "rt_w2s_freeze_chain_roots"}, 0},
+				alSym("let"),
+				[]any{[]any{alSym("sb"), alSym("i64"), []any{alSym("tc-load"), alSym("sandbox")}}},
 				[]any{
-					alSym("progn"),
-					[]any{alSym("tc-store"), alSym("is-major"), 1},
-					[]any{alSym("call-void"), "rt_gc_entry"},
+					alSym("if"),
+					[]any{alSym("=="), alSym("sb"), 3},
+					[]any{alSym("tc-store"), alSym("sandbox"), 0},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), []any{alSym("call"), "rt_w2s_freeze_chain_roots"}, 0},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("tc-store"), alSym("is-major"), 1},
+						[]any{alSym("call-void"), "rt_gc_entry"},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("sb"), 3},
+					[]any{alSym("tc-store"), alSym("sandbox"), 3},
 				},
 			},
 		},

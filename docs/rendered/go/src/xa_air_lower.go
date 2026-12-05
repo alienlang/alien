@@ -1846,8 +1846,6 @@ func xaAirLInferCallRetcnt(hn any, env any, fnRetMap any) any {
 	rc := func() any { if (alTruthy(aliasP) || alTruthy(lexicalP) || (name == nil)) { return nil }; return xaAirLRetcntGet(name, fnRetMap) }()
 	if (!(rc == nil)) {
 		return rc
-	} else if ((!alTruthy(lexicalP)) && alEqual(name, "ffi-f64-dot-norm-ptr")) {
-		return 2
 	} else if ((name == nil) || alTruthy(lexicalP) || alEqual(name, "funcall") || alEqual(name, "apply")) {
 		return -1
 	} else {
@@ -1868,8 +1866,6 @@ func xaAirLInferCallRetcntArgs(hn any, args any, env any, fnRetMap any) any {
 	rc := func() any { if (alTruthy(aliasP) || alTruthy(lexicalP) || (name == nil)) { return nil }; return xaAirLRetcntGet(name, fnRetMap) }()
 	if (!(rc == nil)) {
 		return rc
-	} else if ((!alTruthy(lexicalP)) && alEqual(name, "ffi-f64-dot-norm-ptr")) {
-		return 2
 	} else if ((!alTruthy(lexicalP)) && (alEqual(name, "funcall") || alEqual(name, "apply"))) {
 		if (pairp(args) &&
 			symbolp(alHead(args)) &&
@@ -1884,8 +1880,6 @@ func xaAirLInferCallRetcntArgs(hn any, args any, env any, fnRetMap any) any {
 				return -1
 			} else if ((!alTruthy(tAlias)) && alTruthy(xaAirLRetcntHasP(tBase, fnRetMap))) {
 				return xaAirLRetcntGet(tBase, fnRetMap)
-			} else if alEqual(tBase, "ffi-f64-dot-norm-ptr") {
-				return 2
 			} else if alTruthy(xaAirLBuiltinSymP(tBase)) {
 				return 1
 			} else {
@@ -3201,10 +3195,6 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{2, 2, "rt_ffi_read_i64_vec", "ffi"}
 	} else if alEqual(hn, "ffi-write-i64-vec") {
 		return []any{3, 3, "rt_ffi_write_i64_vec", "ffi"}
-	} else if alEqual(hn, "ffi-f64-dot-ptr") {
-		return []any{3, 3, "rt_ffi_f64_dot_ptr", "ffi"}
-	} else if alEqual(hn, "ffi-f64-dot-norm-ptr") {
-		return []any{3, 3, "rt_ffi_f64_dot_norm_ptr", "ffi"}
 	} else if alEqual(hn, "cli-args") {
 		return []any{0, 0, "rt_b_cli_args", "io"}
 	} else if alEqual(hn, "append-file") {
@@ -5517,12 +5507,9 @@ func xaAirLFinishArgs(tag any, data any, vnames any, env any, kstk any, st any) 
 		xattrs := xaAirLNthOrNil(data, 4)
 		attrs := func() any { if (cap_2 == nil) { return xattrs }; return alCons([]any{"cap", cap_2}, xattrs) }()
 		st1 := func() any { if (cap_2 == nil) { return st }; return xaAirLStAddCap(st, xaAirCapBit(cap_2)) }()
-		mvRtP := (alEqual(rtName, "rt_b_apply") ||
-			alEqual(rtName, "rt_b_funcall") ||
-			alEqual(rtName, "rt_ffi_f64_dot_norm_ptr"))
+		mvRtP := (alEqual(rtName, "rt_b_apply") || alEqual(rtName, "rt_b_funcall"))
 		rcnt := xaAirLStRetcnt(st1)
-		effMv0 := func() any { if (alTruthy(inTail) && (xaAirLRetcntCapacity(rcnt) > wantMv)) { return xaAirLRetcntCapacity(rcnt) }; return wantMv }()
-		effMv := func() any { if (alEqual(rtName, "rt_ffi_f64_dot_norm_ptr") && (effMv0 < 2)) { return 2 }; return effMv0 }()
+		effMv := func() any { if (alTruthy(inTail) && (xaAirLRetcntCapacity(rcnt) > wantMv)) { return xaAirLRetcntCapacity(rcnt) }; return wantMv }()
 		callArgs := alCons([]any{alSym("imm-sym"), rtName}, xaAirLMapVars(vnames, nil))
 		tg := xaAirLTailRetguardKind(st1)
 		tgOk := ((tg == nil) || stringp(tg))
@@ -9732,12 +9719,15 @@ func xaAirLUniqFreshBase(bn any, argc any) any {
 		return "vec"
 	} else if ((alEqual(bn, "make-map") || alEqual(bn, "map")) && (argc == 0)) {
 		return "map"
-	} else if (((argc == 2) && alEqual(bn, "i64-vec-make")) ||
+	} else if (((argc == 2) && (alEqual(bn, "i64-vec-make") || alEqual(bn, "ffi-read-i64-vec"))) ||
 		((argc == 1) && alEqual(bn, "i64-vec-from-list"))) {
 		return "i64-vec"
 	} else if (((argc == 1) && alEqual(bn, "f64-vec-from-list")) ||
 		((argc == 2) &&
-			(alEqual(bn, "f64-vec-add") || alEqual(bn, "f64-vec-mul") || alEqual(bn, "f64-vec-scale")))) {
+			(alEqual(bn, "f64-vec-add") ||
+				alEqual(bn, "f64-vec-mul") ||
+				alEqual(bn, "f64-vec-scale") ||
+				alEqual(bn, "ffi-read-f64-vec")))) {
 		return "f64-vec"
 	} else if (((argc == 1) && alEqual(bn, "f32-vec-from-list")) ||
 		((argc == 2) &&
@@ -9747,7 +9737,10 @@ func xaAirLUniqFreshBase(bn any, argc any) any {
 		((argc == 2) && (alEqual(bn, "i32-vec-make") || alEqual(bn, "i32-vec-add")))) {
 		return "i32-vec"
 	} else if (((argc == 1) && alEqual(bn, "u8-vec-from-list")) ||
-		((argc == 2) && alEqual(bn, "u8-vec-make"))) {
+		((argc == 2) &&
+			(alEqual(bn, "u8-vec-make") ||
+				alEqual(bn, "ffi-read-bytes") ||
+				alEqual(bn, "sys-fd-read-bytes")))) {
 		return "u8-vec"
 	} else {
 		return nil
@@ -15166,7 +15159,7 @@ func xaAirLCwEvForm(e any, argc any, env any, ks any, vs any, ctx any) any {
 				ctx,
 			)
 		} else if ((c0 == 95) && alEqual(hn, "__xa_vec_lit")) {
-			return xaAirLCwRun(ks, alCons([]any{alSym("s"), alSym("tup"), argc}, vs), ctx)
+			return xaAirLCwRun(ks, alCons(xaAirLCwVecLitKind(args, argc), vs), ctx)
 		} else if ((c0 == 95) && alEqual(hn, "__xa_uniq")) {
 			if (argc >= 2) {
 				return xaAirLCwEv(nth(1, args), env, ks, vs, ctx)

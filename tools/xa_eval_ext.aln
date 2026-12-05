@@ -3045,6 +3045,7 @@
                (cond
                  ((or (fx= (len base) 0)
                       (equal base "pure")
+                      (equal base "unique")
                       (xae-cap-name-valid-p base)
                       (xae-type-fbip-base-p base))
                   (xae-raise (cat "Type error: invalid effect parameter " raw " in " nstr)))
@@ -3111,6 +3112,7 @@
                 (cond
                   ((or (fx= (len base) 0)
                        (equal base "pure")
+                       (equal base "unique")
                        (xae-cap-name-valid-p base)
                        (xae-type-fbip-base-p base))
                    (xae-raise (cat "Type error: invalid effect parameter " raw " in " nstr)))
@@ -5084,6 +5086,7 @@
   (cond
     ((not (pairp ms)) nil)
     ((equal (at (car ms) 0) nm) (car ms))
+    ((equal (xae-base-name (at (car ms) 0)) (xae-base-name nm)) (car ms))
     (t (xae-trait-method-rec (cdr ms) nm))))
 
 ;; Impl targets are the five primitive type names plus any struct or data type already declared.
@@ -5187,7 +5190,8 @@
          (xae-raise (cat "Trait error: effect parameters are not supported in the header of trait " low)))
         ((xae-known-type-sym-p (cadr hdr))
          (xae-raise (cat "Trait error: invalid type parameter " tplow " in trait " low)))
-        ((or (xae-sym-bang-p (car hdr)) (xae-known-type-sym-p (car hdr)) (fx>= (string-find raw "/" 0) 0))
+        ((or (xae-sym-bang-p (car hdr)) (xae-known-type-sym-p (sym (xae-base-name low)))
+             (not (xae-qual-name-ok-p low)))
          (xae-raise (cat "Trait error: invalid trait name " low)))
         ((not (null (xae-lookup-trait low smap)))
          (xae-raise (cat "Trait error: duplicate trait " low)))
@@ -5256,7 +5260,7 @@
              (tpset (xae-tparam-set (list tp) (map)))
              (owner (xae-trait-of-method mlow smap)))
         (cond
-          ((or (fx= (len mraw) 0) (fx>= (string-find mraw "/" 0) 0) (xae-sym-bang-p (car msig)))
+          ((or (fx= (len mraw) 0) (not (xae-qual-name-ok-p mlow)) (xae-sym-bang-p (car msig)))
            (xae-raise (cat "Trait error: invalid method name " mlow " in trait " tname)))
           ((has seen mlow)
            (xae-raise (cat "Trait error: duplicate method " mlow " in trait " tname)))
@@ -5312,9 +5316,12 @@
   (if (not (pairp ms))
     t
     (let* ((mlow (at (car ms) 0))
-           (v (get-or (xae-genv-bindings genv) (sym mlow) xae-unbound-sentinel)))
+           (mbase (xae-base-name mlow))
+           (v (get-or (xae-genv-bindings genv) (sym mlow) xae-unbound-sentinel))
+           (bv (get-or (xae-genv-bindings genv) (sym mbase) xae-unbound-sentinel)))
       (cond
-        ((or (xae-mac-reserved-p mlow)
+        ((or (xae-mac-reserved-p mbase)
+             (and (functionp bv) (not (eq bv xae-unbound-sentinel)) (eq (at (funcall bv) 0) 'xae-builtin))
              (and (functionp v) (not (eq v xae-unbound-sentinel)) (eq (at (funcall v) 0) 'xae-builtin)))
          (xae-raise (cat "Trait error: method " mlow " of trait " tname
                          " may not take the name of a builtin, special form or keyword")))
@@ -5322,6 +5329,17 @@
          (xae-raise (cat "Trait error: method " mlow " of trait " tname " collides with the definition of " mlow
                          " in this unit")))
         (t (xae-trait-chk-free (cdr ms) tname genv))))))
+
+;; Fails closed when a trait method is not owned by the module declaring the trait: module flattening qualifies
+;; every method of a trait declared inside `(module m ...)` with that module, so a method naming another one
+;; could only come from a forged flattened form.
+(def xae-trait-chk-method-mods (ms (tname str)) -> bool
+  (cond
+    ((not (pairp ms)) t)
+    ((equal (xae-name-mod (at (car ms) 0)) (xae-name-mod tname)) (xae-trait-chk-method-mods (cdr ms) tname))
+    (t
+     (xae-raise (cat "Trait error: method " (at (car ms) 0) " of trait " tname
+                     " is not owned by the module declaring the trait")))))
 
 ;; Evaluates a `(trait (Name a) (m ((x a) ...) -> T) ...)` declaration, registering the trait, its method
 ;; signatures, and one dispatcher per method.
@@ -5333,6 +5351,7 @@
         (if (not (pairp (cdr args)))
           (xae-raise (cat "Trait error: trait " tname " declares no methods"))
           (let* ((ms (xae-parse-trait-methods (cdr args) tname tp (map) smap nil))
+                 (_mm (xae-trait-chk-method-mods ms tname))
                  (_fr (xae-trait-chk-free ms tname genv))
                  (g1 (xae-genv-with-structs genv
                        (put (put smap '__xat_any_trait t) (xae-trait-key tname) (vec tname tp ms)))))
@@ -5533,7 +5552,7 @@
         (cond
           ((or (not (symbolp hdr)) (null hdr))
            (xae-raise (cat "Impl error: impl method of trait " tname " for " ty " must have a plain name")))
-          ((not (equal (string-downcase (str hdr)) mlow))
+          ((not (equal (xae-base-name (string-downcase (str hdr))) (xae-base-name mlow)))
            (xae-raise (cat "Impl error: expected method " mlow " of trait " tname)))
           ((xae-params-bind-result-p params)
            (xae-raise (cat "Impl error: method " mlow " of trait " tname " for " ty
@@ -5588,15 +5607,16 @@
     ((not (pairp dfs)) (xae-raise (cat "Impl error: malformed impl of trait " tname " for " ty)))
     (t
      (let* ((dform (car dfs))
-            (mnm (if (and (pairp dform) (pairp (cdr dform)) (symbolp (cadr dform)) (not (null (cadr dform))))
+            (mraw (if (and (pairp dform) (pairp (cdr dform)) (symbolp (cadr dform)) (not (null (cadr dform))))
                    (string-downcase (str (cadr dform)))
                    ""))
-            (rec (if (equal mnm "") nil (xae-trait-method-rec (at trec 2) mnm))))
+            (rec (if (equal mraw "") nil (xae-trait-method-rec (at trec 2) mraw)))
+            (mnm (if (null rec) mraw (at rec 0))))
        (cond
-         ((equal mnm "")
+         ((equal mraw "")
           (xae-raise (cat "Impl error: malformed method clause in impl of trait " tname " for " ty)))
          ((null rec)
-          (xae-raise (cat "Impl error: trait " tname " has no method " mnm)))
+          (xae-raise (cat "Impl error: trait " tname " has no method " mraw)))
          ((has acc (sym mnm))
           (xae-raise (cat "Impl error: duplicate method " mnm " in impl of trait " tname " for " ty)))
          (t
@@ -5985,9 +6005,12 @@
   (let ((low (string-downcase s)))
     (xae-xat-sanitize-loop low 0 (len low) "")))
 
-;; Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` an impl method is also bound to.
+;; Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` an impl method is also bound to. The method
+;; component is the trait's base name: a trait declared inside `(module m ...)` names its methods `m/cmp` and an
+;; impl written in another module defines them under its own prefix, while both describe the one method `cmp`
+;; of the one trait `m/Ord`, whose qualified name already keeps the helper apart from every other trait's.
 (def xae-xat-impl-name ((tr str) (ty str) (m str)) -> str
-  (cat "__xat_impl_" (xae-xat-sanitize tr) "_" (xae-xat-sanitize ty) "_" (xae-xat-sanitize m)))
+  (cat "__xat_impl_" (xae-xat-sanitize tr) "_" (xae-xat-sanitize ty) "_" (xae-xat-sanitize (xae-base-name m))))
 
 ;; Last start index of `pat` in `s`, or -1: the split point of a `<fn>__xat_<type>` specialization name.
 (def xae-xat-rfind-loop ((s str) (pat str) (i i64) (best i64)) -> i64
@@ -9095,6 +9118,29 @@
     last
     (xae-mod-last-slash s (fx+ i 1) (if (fx= (at s i) 47) i last))))
 
+;; Base name of a possibly module-qualified lowercase name: everything after the last `/`. A trait declared
+;; inside `(module m ...)` is named `m/Ord` and its methods `m/cmp`, while the one method they describe, and
+;; every generated helper name derived from it, keeps the base name `cmp`.
+(def xae-base-name ((nm str)) -> str
+  (let ((sl (xae-mod-last-slash nm 0 -1)))
+    (if (fx< sl 0) nm (sub nm (fx+ sl 1) (len nm)))))
+
+;; Module a qualified lowercase name belongs to, or nil for an unqualified one.
+(def xae-name-mod ((nm str))
+  (let ((sl (xae-mod-last-slash nm 0 -1)))
+    (if (fx<= sl 0) nil (sub nm 0 sl))))
+
+;; Tests whether a declared trait or trait-method name is a plain name, or the `mod/name` form module flattening
+;; gives a declaration written inside `(module ...)`: a valid module name, one `/`, and a non-empty base name.
+(def xae-qual-name-ok-p ((nm str)) -> bool
+  (let ((sl (xae-mod-last-slash nm 0 -1)))
+    (cond
+      ((fx= (len nm) 0) nil)
+      ((fx< sl 0) t)
+      ((or (fx= sl 0) (fx= sl (fx- (len nm) 1))) nil)
+      ((fx>= (string-find (sub nm 0 sl) "/" 0) 0) nil)
+      (t (xae-mod-valid-name-p (sub nm 0 sl))))))
+
 ;; Fast-path check testing whether a top-level form list contains any module or import declarations.
 (def xae-mod-has-forms-p ((forms (list any))) -> bool
   (if (null forms)
@@ -9366,8 +9412,14 @@
                  (xae-mod-scan-body field-types mod-exptyps (cdr body) mname exps (put defmap aname t) (put typmap aname ntparams) adtset))))
             ((equal hn "defvar")
              (xae-raise "Pure error: Alien is strictly pure; defvar is not supported"))
-            ((or (equal hn "trait") (equal hn "impl"))
-             (xae-raise "Trait error: trait and impl declarations must appear outside (module ...)"))
+            ((equal hn "trait")
+             (xae-mod-scan-body field-types mod-exptyps (cdr body) mname exps
+               (xae-mod-add-trait-defs
+                 (cons (xae-mod-trait-decl-name f mname) (xae-mod-trait-method-names (cddr f) mname nil))
+                 defmap)
+               typmap adtset))
+            ((equal hn "impl")
+             (xae-mod-scan-body field-types mod-exptyps (cdr body) mname exps defmap typmap adtset))
             ((or (equal hn "struct") (equal hn "defstruct"))
              (if (not (pairp (cdr f)))
                (xae-raise (cat "Module error: invalid struct in module " mname))
@@ -9398,6 +9450,52 @@
             (t
              (xae-mod-scan-body field-types mod-exptyps (cdr body) mname exps defmap typmap adtset))))
         (xae-mod-scan-body field-types mod-exptyps (cdr body) mname exps defmap typmap adtset)))))
+
+;; Lowercase name of a `(trait (Name a) ...)` declaration inside a module, rejecting a hand-written `/`.
+(def xae-mod-trait-decl-name (f (mname str)) -> str
+  (let ((hdr (if (pairp (cdr f)) (cadr f) nil)))
+    (if (and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr))))
+      (xae-mod-check-no-slash-sym (car hdr) (cat "trait in module " mname))
+      (xae-raise (cat "Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...) in module " mname)))))
+
+;; Lowercase method names a module trait declares, each a member of the module callable as `m/<method>`; a
+;; malformed method is left for the trait validator to report.
+(def xae-mod-trait-method-names (ms (mname str) (acc xae-str-list)) -> xae-str-list
+  (if (not (pairp ms))
+    (reverse acc)
+    (let* ((m (car ms))
+           (mh (if (pairp m) (car m) nil)))
+      (xae-mod-trait-method-names (cdr ms) mname
+        (if (and (symbolp mh) (not (null mh)))
+          (cons (xae-mod-check-no-slash-sym mh (cat "trait method in module " mname)) acc)
+          acc)))))
+
+;; Registers a module trait and its methods in the module definition table, so they are qualified, exported,
+;; kept private and imported exactly as the module's functions and types are.
+(def xae-mod-add-trait-defs ((names xae-str-list) (defmap xae-str-set)) -> xae-str-set
+  (if (null names)
+    defmap
+    (xae-mod-add-trait-defs (cdr names) (put defmap (car names) t))))
+
+;; Maps each trait a module declares to its method names, so `(export Ord)` exports the trait's methods with it.
+(def xae-mod-trait-exp-map ((body (list any)) (mname str) acc)
+  (if (null body)
+    acc
+    (let ((f (car body)))
+      (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "trait") (pairp (cdr f)))
+        (xae-mod-trait-exp-map (cdr body) mname
+          (put acc (xae-mod-trait-decl-name f mname) (xae-mod-trait-method-names (cddr f) mname nil)))
+        (xae-mod-trait-exp-map (cdr body) mname acc)))))
+
+;; Extends an export list with the methods of every exported trait: exporting a trait exports the interface it
+;; declares, while an unexported trait and its methods stay private to the module.
+(def xae-mod-add-trait-exports ((exps xae-str-list) tmap (acc xae-str-list)) -> xae-str-list
+  (if (null exps)
+    (reverse acc)
+    (let* ((e (car exps))
+           (ms (get tmap e)))
+      (xae-mod-add-trait-exports (cdr exps) tmap
+        (if (null ms) (cons e acc) (xae-rev-onto (reverse ms) (cons e acc)))))))
 
 ;; Verifies every symbol named in (export ...) is actually defined in the module and builds the export map.
 (def xae-mod-verify-exports ((exps xae-str-list) (defmap xae-str-set) (mname str) (acc xae-str-set)) -> xae-str-set
@@ -9438,7 +9536,8 @@
                    (t
                     (let* ((local-types (xae-mod-prescan-types (cddr f) (map)))
                            (sc (xae-mod-scan-body outer-types mod-exptyps (cddr f) mname nil (map) local-types (map)))
-                           (expmap (xae-mod-verify-exports (at sc 0) (at sc 1) mname (map)))
+                           (exps (xae-mod-add-trait-exports (at sc 0) (xae-mod-trait-exp-map (cddr f) mname (map)) nil))
+                           (expmap (xae-mod-verify-exports exps (at sc 1) mname (map)))
                            (mrec (vec expmap (at sc 1) (at sc 2) (at sc 3) (xae-mod-macro-names (cddr f) (map)))))
                       (xae-mod-collect-loop outer-types mod-exptyps (cdr forms) (put modmap mname mrec) topdefs toptypes topadt)))))))
             ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
@@ -11012,7 +11111,7 @@
          (fnm (at hinfo 0))
          (tpset (at hinfo 2))
          (nfnm (if (null curmod) fnm (sym (cat curmod "/" (string-downcase (str fnm))))))
-         (nhdr (if (pairp hdr) (cons nfnm (cdr hdr)) nfnm))
+         (nhdr (if (pairp hdr) (cons nfnm (cdr (xae-mod-rw-def-hdr-cons hdr env))) nfnm))
          (env1 (xae-mod-env-with-tpset env tpset))
          (pr (xae-mod-rw-params (nth 2 f) (map) env1))
          (nparams (car pr))
@@ -11089,6 +11188,169 @@
         (cons 'defun-local (cdr cf)))
       nil)))
 
+;; Qualifies the name a `trait` declaration binds inside a module (`Ord` -> `m/Ord`). A declared name is a
+;; binder, never a reference, so a `/` written by hand is rejected with the trait pass's own diagnostic: a
+;; qualified binder would otherwise claim a name another module owns.
+(def xae-mod-rw-trait-name (s curmod)
+  (let ((nm (string-downcase (str s))))
+    (cond
+      ((fx>= (string-find nm "/" 0) 0)
+       (xae-raise (cat "Trait error: invalid trait name " nm)))
+      ((null curmod) (sym nm))
+      (t (sym (cat curmod "/" nm))))))
+
+;; Qualifies a method name a `trait` or `impl` block declares inside a module (`cmp` -> `m/cmp`). An impl of
+;; another module's trait defines its methods under the module writing it, which is what keeps each impl body
+;; with the privacy of its own module; a `/` written by hand is rejected as in a trait declaration.
+(def xae-mod-rw-method-name (s curmod (tdisp str))
+  (let ((nm (string-downcase (str s))))
+    (cond
+      ((fx>= (string-find nm "/" 0) 0)
+       (xae-raise (cat "Trait error: invalid method name " nm " in trait " tdisp)))
+      ((null curmod) (sym nm))
+      (t (sym (cat curmod "/" nm))))))
+
+;; Qualifies the `requires` / `ensures` / `decreases` clauses of a trait method signature (no body follows them,
+;; so unlike a function's contracts every remaining clause is one).
+(def xae-mod-rw-trait-ctrs (cs lex env acc)
+  (if (not (pairp cs))
+    (reverse acc)
+    (let ((c (car cs)))
+      (if (and (pairp c) (symbolp (car c)) (xae-proper-list-p c))
+        (let ((elex (if (equal (string-downcase (str (car c))) "ensures") (put lex "result" t) lex)))
+          (xae-mod-rw-trait-ctrs (cdr cs) lex env (cons (cons (car c) (xae-mod-rw-exprs (cdr c) elex env)) acc)))
+        (xae-mod-rw-trait-ctrs (cdr cs) lex env (cons c acc))))))
+
+;; Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
+;; the trait validator to report.
+(def xae-mod-rw-trait-msig (rest lex tpset env)
+  (if (not (and (pairp rest) (symbolp (car rest)) (not (null (car rest)))
+             (equal (string-downcase (str (car rest))) "->") (pairp (cdr rest))))
+    rest
+    (let* ((nret (xae-mod-rw-type (cadr rest) tpset env))
+           (tail (cddr rest))
+           (has (and (pairp tail) (xae-trait-cap-form-p (car tail))))
+           (ctrs (xae-mod-rw-trait-ctrs (if has (cdr tail) tail) lex env nil))
+           (wcap (if has (cons (car tail) ctrs) ctrs)))
+      (cons (car rest) (cons nret wcap)))))
+
+;; Qualifies one `(m ((x a) ...) -> R ...)` trait method declaration: its name becomes a member of the enclosing
+;; module and every type and contract expression is resolved in the module's scope.
+(def xae-mod-rw-trait-method (m curmod tpset env (tdisp str))
+  (if (not (and (pairp m) (symbolp (car m)) (not (null (car m))) (xae-proper-list-p m) (pairp (cdr m))))
+    m
+    (let* ((nm (xae-mod-rw-method-name (car m) curmod tdisp))
+           (env1 (xae-mod-env-with-tpset env tpset))
+           (pr (xae-mod-rw-params (cadr m) (map) env1))
+           (nsig (xae-mod-rw-trait-msig (cddr m) (cdr pr) tpset env1)))
+      (cons nm (cons (car pr) nsig)))))
+
+;; Qualifies every method declaration of one trait.
+(def xae-mod-rw-trait-methods (ms curmod tpset env (tdisp str) acc)
+  (if (not (pairp ms))
+    (reverse acc)
+    (xae-mod-rw-trait-methods (cdr ms) curmod tpset env tdisp
+      (cons (xae-mod-rw-trait-method (car ms) curmod tpset env tdisp) acc))))
+
+;; Qualifies a `(trait (Name a) ...)` declaration written inside `(module m ...)`: the trait becomes `m/Name`
+;; and each method `m/<method>`, the names an importer of `m` reaches them by, so a trait is exported, kept
+;; private and aliased exactly as a struct or a function of the same module is.
+(def xae-mod-rw-trait-form (f env)
+  (let ((curmod (at env 0))
+        (hdr (if (pairp (cdr f)) (cadr f) nil)))
+    (if (not (and (xae-proper-list-p f) (pairp hdr) (xae-proper-list-p hdr)
+               (symbolp (car hdr)) (not (null (car hdr)))))
+      (xae-raise "Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)")
+      (let* ((tdisp (string-downcase (str (car hdr))))
+             (nname (xae-mod-rw-trait-name (car hdr) curmod))
+             (tpset (xae-mod-tp-set (cdr hdr) (map)))
+             (nms (xae-mod-rw-trait-methods (cddr f) curmod tpset env tdisp nil)))
+        (cons (car f) (cons (cons nname (cdr hdr)) nms))))))
+
+;; Collects the type-parameter names of a `(Name a)` trait header, so the trait's own type parameter stays
+;; unqualified in every method signature.
+(def xae-mod-tp-set (ps (acc xae-str-set)) -> xae-str-set
+  (if (not (pairp ps))
+    acc
+    (xae-mod-tp-set (cdr ps)
+      (if (and (symbolp (car ps)) (not (null (car ps)))) (put acc (string-downcase (str (car ps))) t) acc))))
+
+;; Qualifies one `(def method ((x T) ...) -> R body)` of an impl block: the method name is qualified by the
+;; module writing the impl, and its signature, contracts and body are resolved in that module's scope.
+(def xae-mod-rw-impl-method (d curmod env (tdisp str))
+  (if (not (and (pairp d) (symbolp (car d)) (xae-proper-list-p d) (xae-impl-def-head-p (car d))
+             (pairp (cdr d)) (symbolp (cadr d)) (not (null (cadr d))) (pairp (cddr d))))
+    d
+    (let* ((nm (xae-mod-rw-method-name (cadr d) curmod tdisp))
+           (pr (xae-mod-rw-params (nth 2 d) (map) env))
+           (lex (cdr pr))
+           (after (cdr (cddr d)))
+           (hasret (and (pairp after) (symbolp (car after)) (not (null (car after)))
+                     (equal (string-downcase (str (car after))) "->")))
+           (nret (if hasret (xae-mod-rw-ret-sig (cadr after) lex env) nil))
+           (after1 (if hasret (cddr after) after))
+           (hascap (and (pairp after1) (pairp (cdr after1)) (xae-trait-cap-form-p (car after1))))
+           (rawcap (if hascap (car after1) nil))
+           (rem (if hascap (cdr after1) after1))
+           (nbody (xae-mod-rw-contracts-body rem lex env nil))
+           (withcap (if hascap (cons rawcap nbody) nbody))
+           (nrest (if hasret (cons '-> (cons nret withcap)) withcap)))
+      (cons (car d) (cons nm (cons (car pr) nrest))))))
+
+;; Qualifies every method of one impl block.
+(def xae-mod-rw-impl-methods (ds curmod env (tdisp str) acc)
+  (if (not (pairp ds))
+    (reverse acc)
+    (xae-mod-rw-impl-methods (cdr ds) curmod env tdisp
+      (cons (xae-mod-rw-impl-method (car ds) curmod env tdisp) acc))))
+
+;; Qualifies an `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
+;; declarations and imports to the one canonical identity `m/Trait` (rejecting a trait module `m` keeps
+;; private), and the target type through the same type scope every signature uses, so one `(trait, type)` pair
+;; names one impl across the whole program wherever either side was declared.
+(def xae-mod-rw-impl-form (f env)
+  (let ((curmod (at env 0))
+        (hdr (if (pairp (cdr f)) (cadr f) nil)))
+    (if (not (and (xae-proper-list-p f) (pairp hdr) (fx= (xae-proper-list-len-loop hdr 0) 2)
+               (symbolp (car hdr)) (not (null (car hdr)))))
+      (xae-raise "Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)")
+      (let* ((tdisp (string-downcase (str (car hdr))))
+             (ntr (xae-mod-rw-sym (car hdr) (map) nil env))
+             (nty (xae-mod-rw-type (cadr hdr) (map) env))
+             (nds (xae-mod-rw-impl-methods (cddr f) curmod env tdisp nil)))
+        (cons (car f) (cons (list ntr nty) nds))))))
+
+;; Resolves the trait names of one `(a Ord ...)` constrained type parameter of a def header in the module's
+;; scope, so a generic constrained by a module trait names the one canonical trait `m/Ord`.
+(def xae-mod-rw-hdr-tnames (ts env acc)
+  (cond
+    ((null ts) (reverse acc))
+    ((not (pairp ts)) (xae-rev-onto acc ts))
+    (t (xae-mod-rw-hdr-tnames (cdr ts) env
+         (cons (if (and (symbolp (car ts)) (not (null (car ts))))
+                 (xae-mod-rw-sym (car ts) (map) nil env)
+                 (car ts))
+           acc)))))
+
+;; Resolves the trait constraints of one header type parameter, leaving a plain or malformed one untouched.
+(def xae-mod-rw-hdr-tcon (p env)
+  (if (and (pairp p) (xae-proper-list-p p) (symbolp (car p)) (not (null (car p))) (pairp (cdr p)))
+    (cons (car p) (xae-mod-rw-hdr-tnames (cdr p) env nil))
+    p))
+
+;; Resolves every trait constraint of a `(f (a Ord) !e)` generic header; a plain `f` header has none.
+(def xae-mod-rw-hdr-tcons (ps env acc)
+  (cond
+    ((null ps) (reverse acc))
+    ((not (pairp ps)) (xae-rev-onto acc ps))
+    (t (xae-mod-rw-hdr-tcons (cdr ps) env (cons (xae-mod-rw-hdr-tcon (car ps) env) acc)))))
+
+;; Resolves the trait constraints of a definition header before it is qualified.
+(def xae-mod-rw-def-hdr-cons (hdr env)
+  (if (and (pairp hdr) (xae-proper-list-p hdr) (symbolp (car hdr)) (not (null (car hdr))))
+    (cons (car hdr) (xae-mod-rw-hdr-tcons (cdr hdr) env nil))
+    hdr))
+
 ;; Flattens modules and imports into top-level qualified forms, emitting macro-time helper copies and __xa_mod_top wrappers.
 (def xae-mod-rw-top-list (outer-types forms env stk acc)
   (if (null forms)
@@ -11164,8 +11426,10 @@
                  (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons (list 'type nhdr nrhs) acc)))))
             ((equal hn "defvar")
              (xae-raise "Pure error: Alien is strictly pure; defvar is not supported"))
-            ((or (equal hn "trait") (equal hn "impl"))
-             (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons f acc)))
+            ((equal hn "trait")
+             (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons (xae-mod-rw-trait-form f env) acc)))
+            ((equal hn "impl")
+             (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons (xae-mod-rw-impl-form f env) acc)))
             (t
              (let* ((rw (xae-mod-rw-expr f (map) env))
                     (outf (if (null curmod) rw (list '__xa_mod_top curmod rw))))
@@ -11173,6 +11437,21 @@
         (let* ((rw (xae-mod-rw-expr f (map) env))
                (outf (if (null curmod) rw (list '__xa_mod_top curmod rw))))
           (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons outf acc)))))))
+
+;; Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
+;; qualified: a trait declares itself under its module, and an impl defines its methods under the module that
+;; wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
+(def xae-mod-decl-own (f)
+  (let ((hn (string-downcase (str (car f)))))
+    (if (equal hn "trait")
+      (let ((hdr (if (pairp (cdr f)) (cadr f) nil)))
+        (if (and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr))))
+          (xae-name-mod (string-downcase (str (car hdr))))
+          nil))
+      (let ((d (if (and (pairp (cdr f)) (pairp (cddr f))) (nth 2 f) nil)))
+        (if (and (pairp d) (pairp (cdr d)) (symbolp (cadr d)) (not (null (cadr d))))
+          (xae-name-mod (string-downcase (str (cadr d))))
+          nil)))))
 
 ;; Records all non-exported module definitions as qualified private keys mapped to their owning module.
 (def xae-mod-add-privs-for ((mname str) (ks xae-str-list) (expmap xae-str-set) (acc xae-str-map)) -> xae-str-map
@@ -11245,6 +11524,9 @@
                (xae-mod-enforce-privs-loop (cdr forms) privmap (cons f acc))))
             ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data"))
              (xae-mod-enforce-privs-loop (cdr forms) privmap (cons f acc)))
+            ((or (equal hn "trait") (equal hn "impl"))
+             (let ((_ok (xae-mod-chk-priv-stk (list f) privmap (xae-mod-decl-own f))))
+               (xae-mod-enforce-privs-loop (cdr forms) privmap (cons f acc))))
             (t
              (let ((_ok (xae-mod-chk-priv-stk (list f) privmap nil)))
                (xae-mod-enforce-privs-loop (cdr forms) privmap (cons f acc))))))
@@ -13226,6 +13508,9 @@
                     (xae-mod-chk-all-privs-pre (cdr forms) privmap)))
             ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data"))
              (xae-mod-chk-all-privs-pre (cdr forms) privmap))
+            ((or (equal hn "trait") (equal hn "impl"))
+             (progn (xae-mod-chk-priv-stk (list f) privmap (xae-mod-decl-own f))
+                    (xae-mod-chk-all-privs-pre (cdr forms) privmap)))
             (t
              (progn (xae-mod-chk-priv-stk (list f) privmap nil)
                     (xae-mod-chk-all-privs-pre (cdr forms) privmap)))))
@@ -17503,11 +17788,41 @@
     (xae-assert-err "t9c-trait-method-redefined-by-def"
       "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
        (def cmp (x y) 1)" (xae-make-env))
-    (xae-assert-err "t9c-trait-inside-module"
-      "(module m (export f) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (def f () 1))" (xae-make-env))
-    (xae-assert-err "t9c-impl-inside-module"
+    (xae-assert-run "t9c-trait-inside-module"
+      "(module m (export Ord cmp f)
+         (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+         (def f ((n i64)) -> i64 (cmp n 1)))
+       (import m)
+       (+ (f 7) (cmp 10 4))"
+      12 (xae-make-env))
+    (xae-assert-run "t9c-impl-inside-module-of-imported-trait"
       "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
-       (module m (export f) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1)) (def f () 1))"
+       (module m (export f)
+         (struct Pt (x i64))
+         (def- scale ((n i64)) -> i64 (* n 10))
+         (impl (Ord Pt) (def cmp ((p Pt) (q Pt)) -> i64 (- (scale (pt-x p)) (scale (pt-x q)))))
+         (def f () -> i64 (cmp (make-pt 3) (make-pt 1))))
+       (import m)
+       (f)"
+      20 (xae-make-env))
+    (xae-assert-err "t9c-private-module-trait-rejected-outside"
+      "(module m (export f)
+         (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1))
+         (def f () -> i64 (cmp 2 1)))
+       (import m)
+       (impl (m/Ord str) (def cmp ((x str) (y str)) -> i64 1))"
+      (xae-make-env))
+    (xae-assert-err "t9c-duplicate-module-impl-across-modules"
+      "(module m (export Ord cmp)
+         (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 1)))
+       (module n (import m) (export g)
+         (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 2))
+         (def g () -> i64 (cmp 1 2)))
+       (import n)
+       (g)"
       (xae-make-env))
     (xae-assert-run "t9c-shadowed-param-is-not-an-unconstrained-call"
       "(trait (Ord a) (cmp ((x a) (y a)) -> i64))

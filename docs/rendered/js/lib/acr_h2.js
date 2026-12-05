@@ -1988,9 +1988,10 @@ function acr_h2__acrH2TcpTransport(fd) {
 /**
  * Actor loop backing a closure-based pluggable H2Transport; only the owns-close actor invokes cfn
  * so the underlying descriptor is closed exactly once.
+ * The !e parameter publishes the closures' capabilities, so each call is statically effect-checked.
  */
 // local
-/** @param {((a0: bigint, a1: bigint) => (string | null))} rfn @param {((a0: string, a1: bigint) => (bigint | null))} wfn @param {(() => boolean)} cfn @param {boolean} ownsClose @caps (!io !actors !dyn) @returns {string} */
+/** @param {((a0: bigint, a1: bigint) => (string | null))} rfn @param {((a0: string, a1: bigint) => (bigint | null))} wfn @param {(() => boolean)} cfn @param {boolean} ownsClose @caps (!io !actors !e) @returns {string} */
 function acr_h2__h2ClosureTrLoop(rfn, wfn, cfn, ownsClose) {
   const tself = self();
   const __xar_msg = recv(); // recv-match
@@ -2017,7 +2018,7 @@ function acr_h2__h2ClosureTrLoop(rfn, wfn, cfn, ownsClose) {
 }
 
 /** Construct a full-duplex pluggable H2Transport from read, write, and close closures (e.g. TLS 1.3 ALPN h2). */
-/** @param {((a0: bigint, a1: bigint) => (string | null))} rfn @param {((a0: string, a1: bigint) => (bigint | null))} wfn @param {(() => boolean)} cfn @caps (!io !actors !dyn) @returns {AcrH2__H2Transport} */
+/** @param {((a0: bigint, a1: bigint) => (string | null))} rfn @param {((a0: string, a1: bigint) => (bigint | null))} wfn @param {(() => boolean)} cfn @caps (!io !actors !e) @returns {AcrH2__H2Transport} */
 function acr_h2__acrH2MakeTransport(rfn, wfn, cfn) {
   const rActor = spawn(
     (() => {

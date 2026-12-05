@@ -2238,7 +2238,7 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
         81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 => {
             (xav_bit(nth(2, ins)), 0, 0, xav_bit(nth(1, ins)))
         }
-        82 | 83 | 85 | 86 | 87 | 88 | 89 | 99 | 100 | 101 | 102 | 118 | 119 | 153 | 154 | 156 | 157 | 159 | 160 => {
+        82 | 83 | 85 | 86 | 87 | 88 | 89 | 99 | 100 | 101 | 102 | 118 | 119 | 153 | 154 | 156 | 157 | 159 | 160 | 179 => {
             let d = nth(1, ins);
             let s = nth(2, ins);
             (0, 0, (xav_bit(d) | xav_bit(s)), xav_bit(d))
@@ -2307,6 +2307,12 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
         }
         175 | 176 => {
             (0, 0, (xav_bit(nth(1, ins)) | (xav_bit(nth(2, ins)) | xav_bit(nth(3, ins)))), xav_bit(nth(1, ins)))
+        }
+        177 => {
+            (0, xav_bit(nth(1, ins)), 0, 0)
+        }
+        178 => {
+            (xav_bit(nth(1, ins)), 0, 0, 0)
         }
         _ => {
             (0, 0, 0, 0)
@@ -3085,7 +3091,7 @@ pub fn xav_gpr_write_superset(ins: Vec<Val>) -> i64 {
         19 => {
             (xav_bit(nth(1, ins)) | 16)
         }
-        0 | 3 | 5 | 6 | 7 | 8 | 10 | 13 | 17 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 60 | 71 | 75 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 => {
+        0 | 3 | 5 | 6 | 7 | 8 | 10 | 13 | 17 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 60 | 71 | 75 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 => {
             0
         }
         _ => {
@@ -3677,7 +3683,7 @@ pub fn xav_fmt_ir_loop(insts: Vec<Val>, acc: XaiStrList) -> String {
     }
 }
 
-/// Exhaustive generator helpers (all 174 active opcodes in 0..176, tricky REX/ModRM/SIB/VEX edge cases!)
+/// Exhaustive generator helpers (all 177 active opcodes in 0..179, tricky REX/ModRM/SIB/VEX edge cases!)
 /// Emit mov-rm, mov-mr, and lea-rm test cases across displacements for one base register.
 pub fn xav_gen_mov_rm_mr_disps(base: i64, disps: XaiIntList, acc: Vec<Val>) -> Vec<Val> {
     if disps.is_none() {
@@ -3955,7 +3961,7 @@ pub fn xav_gen_r5_ops(ccs: XaiStrList, a0: Vec<Val>) -> Vec<Val> {
     let __th_15 = xav_gen_cross(45, vec![vec![0, 4, 5, 12, 13], vec![1, 5, 12, 15], dst, ids], __th_14);
     let __th_16 = xav_gen_cross(120, vec![dst, vec![0, 4, 5, 12, 13], vec![1, 5, 12, 15], ids], __th_15);
     let __th_17 = xav_gen_sse_mem(151, vec![0, 7, 8, 12, 15], vec![0, 4, 5, 12, 13], vec![0, 16, -16, 256], __th_16);
-    let __th_18 = xav_gen_rr_ops(vec![152, 153, 154, 156, 158, 159, 160], vec![cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_17);
+    let __th_18 = xav_gen_rr_ops(vec![152, 153, 154, 156, 158, 159, 160, 179], vec![cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_17);
     let __th_19 = xav_gen_cross(155, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 14, 27, 177, 255]], __th_18);
     let __th_20 = xav_gen_cross(157, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 4, 8, 12, 16, 255]], __th_19);
     let __th_21 = xav_gen_cross(161, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 7, 8, 15]], __th_20);
@@ -3966,10 +3972,12 @@ pub fn xav_gen_r5_ops(ccs: XaiStrList, a0: Vec<Val>) -> Vec<Val> {
     let __th_26 = xav_gen_cross(172, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_25);
     let __th_27 = xav_gen_cross(174, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_26);
     let __th_28 = xav_gen_cross(175, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_27);
-    xav_gen_cross(176, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_28)
+    let __th_29 = xav_gen_cross(176, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_28);
+    let __th_30 = xav_gen_cross(177, vec![regs16], __th_29);
+    xav_gen_cross(178, vec![regs16], __th_30)
 }
 
-/// Build exhaustive executable IR covering all 169 executable opcodes in 0..176 (excluding data pseudos 46..50 and
+/// Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
 /// reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).
 pub fn xav_build_enc_code_ir() -> Vec<Val> {
     let ccs = vec!["e", "ne", "l", "le", "g", "ge", "b", "be", "a", "ae", "o", "no", "s", "ns"];
@@ -4076,7 +4084,7 @@ pub fn xav_build_enc_code_ir() -> Vec<Val> {
     reverse(a_77)
 }
 
-/// Build IR for xa-check-enc-sizes covering all 174 active opcodes in 0..176 (adds data pseudos 46..50).
+/// Build IR for xa-check-enc-sizes covering all 177 active opcodes in 0..179 (adds data pseudos 46..50).
 pub fn xav_build_enc_all114_ir() -> Vec<Val> {
     let tail_2: Vec<Val> = vec![
         vec![50],
@@ -6217,15 +6225,21 @@ pub fn xav_air_verify_mod_opts(mod_form: Val, allow_empty: bool) -> Val {
     }
 }
 
-/// Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176).
+/// Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179).
 pub fn xav_amir_check_inst_bounds(ins: Val, fn_name: String, idx: i64, local_lbls: XaiStrSet, fn_entries: XaiStrSet) -> Val {
     if (!pairp(ins)) {
         concat(fn_name, "@", idx.to_string(), ": MIR instruction is not a list")
     } else {
         let op = head(ins);
         let alen = xav_list_len(ins);
-        if ((!numberp(op)) || (op < 0) || (op > 176) || (op == 146) || (op == 147) || (op == 149)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..176: ", op.to_string())
+        if ((!numberp(op)) || (op < 0) || (op > 179) || (op == 146) || (op == 147) || (op == 149)) {
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..179: ", op.to_string())
+        } else if ((op == 177) || (op == 178)) {
+            if ((alen == 2) && al_truthy(xav_reg_ok_p(nth(1, ins)))) {
+                None
+            } else {
+                concat(fn_name, "@", idx.to_string(), ": invalid FSGSBASE reg operand in op ", op.to_string())
+            }
         } else if (((op >= 164) && (op <= 170)) || (op == 173)) {
             if ((alen == 3) && al_truthy(xav_reg_ok_p(nth(1, ins))) && al_truthy(xav_reg_ok_p(nth(2, ins)))) {
                 None
@@ -6359,7 +6373,8 @@ pub fn xav_amir_check_inst_bounds(ins: Val, fn_name: String, idx: i64, local_lbl
             (op == 156) ||
             (op == 158) ||
             (op == 159) ||
-            (op == 160)) {
+            (op == 160) ||
+            (op == 179)) {
             if ((alen == 3) && al_truthy(xav_reg_ok_p(nth(1, ins))) && al_truthy(xav_reg_ok_p(nth(2, ins)))) {
                 None
             } else {
@@ -7099,6 +7114,10 @@ pub fn xav_amir_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_au
         }
         150 => {
             (vk, rslots, nfx)
+        }
+        177 => {
+            let d = nth(1, ins);
+            (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
         }
         12 => {
             let dst = nth(1, ins);
@@ -8697,7 +8716,7 @@ pub fn xav_amir_verify_fns_loop(fents: Vec<Val>, fn_entries: XaiStrSet, rt_tbls:
     }
 }
 
-/// Analysis 0 (shape): every IR instruction must be a proper list headed by a fixnum opcode in 0..MAX-OP (176 for
+/// Analysis 0 (shape): every IR instruction must be a proper list headed by a fixnum opcode in 0..MAX-OP (179 for
 /// AIR MIR). Checked before the label/CFG pre-passes read any operand, so a malformed dump (empty instruction,
 /// non-numeric or BigInt opcode, vector, dotted stream) is rejected with a diagnostic instead of crashing.
 pub fn xav_ir_shape_err(insts: Val, idx: i64, what: String, max_op: i64) -> Val {
@@ -8755,7 +8774,7 @@ pub fn xav_amir_jtbls_shape_err(jtbls: Val, fn_name: String) -> Val {
 
 /// AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
 /// nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
-/// instruction (opcodes in 0..176), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+/// instruction (opcodes in 0..179), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
 pub fn xav_amir_shape_err(fents: Val) -> Val {
     if (!pairp(fents)) {
         None
@@ -8765,7 +8784,7 @@ pub fn xav_amir_shape_err(fents: Val) -> Val {
         let ok_ent = ((flen == 5) || (flen == 6));
         let ngc = (if al_truthy(ok_ent) { nth(1, fe) } else { 0 });
         let e = (if (!al_truthy(ok_ent)) { None } else { (if (!(numberp(ngc) && (ngc >= 0) && (ngc <= 2147483647))) { concat((nth(0, fe)).to_string(), ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): ", ngc.to_string()) } else { {
-            let ie = xav_ir_shape_err(nth(4, fe), 0, (nth(0, fe)).to_string(), 176);
+            let ie = xav_ir_shape_err(nth(4, fe), 0, (nth(0, fe)).to_string(), 179);
             if (!ie.is_none()) {
                 ie
             } else if (flen == 6) {
@@ -9592,7 +9611,9 @@ pub fn xav_air_negative_tests() -> Val {
         xav_amir_neg("air-mir-neg-fixconst-guard-polarity", "xfn_aneg147", 2, true, vec![0, "xfn_aneg147"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 7], vec![10, 0, 64], vec![5, "e", 9], vec![148, 1, 0, 0, 0, 0], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_neg("air-mir-neg-zero-guard-copy-clobbered", "xfn_aneg148", 2, true, vec![0, "xfn_aneg148"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![1, 0, 7], vec![4, 0, 7], vec![28, 7, 7], vec![5, "ne", 9], vec![148, 1, 0, 7, 0, 0], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_neg("air-mir-neg-fx-guard-untag-ptr", "xfn_aneg149", 2, true, vec![0, "xfn_aneg149"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![2, 0, 5, -24], vec![14, 1, 0, -1], vec![13, 1, 7], vec![5, "ne", 9], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![2, 1, 5, -24], vec![2, 2, 1, 8], vec![3, 5, -24, 2], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
-        xav_amir_neg("air-mir-neg-fx-guard-untag-imul-launder", "xfn_aneg150", 2, true, vec![0, "xfn_aneg150"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![2, 0, 5, -24], vec![14, 1, 0, -1], vec![13, 1, 7], vec![5, "ne", 9], vec![4, 11, 1], vec![37, 1, 11], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21])
+        xav_amir_neg("air-mir-neg-fx-guard-untag-imul-launder", "xfn_aneg150", 2, true, vec![0, "xfn_aneg150"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![2, 0, 5, -24], vec![14, 1, 0, -1], vec![13, 1, 7], vec![5, "ne", 9], vec![4, 11, 1], vec![37, 1, 11], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_neg("air-mir-neg-rdgsbase-launder", "xfn_aneg151", 2, true, vec![0, "xfn_aneg151"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 0], vec![177, 0], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_neg("air-mir-neg-wrgsbase-bad-reg", "xfn_aneg152", 2, true, vec![0, "xfn_aneg152"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![178, 99], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21])
     ]
 }
 
@@ -10117,7 +10138,12 @@ pub fn xav_air_neg_expected() -> XaiStrPairList {
         cons(
             "air-mir-neg-fx-guard-untag-imul-launder",
             "xfn_aneg150@14: R1 violation: raw/uninit value live in GC-root slot"
-        )
+        ),
+        cons(
+            "air-mir-neg-rdgsbase-launder",
+            "xfn_aneg151@10: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons("air-mir-neg-wrgsbase-bad-reg", "xfn_aneg152@7: invalid FSGSBASE reg operand in op 178")
     ]
 }
 
@@ -11131,7 +11157,7 @@ pub fn xav_self_test_usage() -> String {
 /// Print CLI usage and option descriptions for alien-ir-verify.
 // !caps: !io
 pub fn xav_print_help() -> Val {
-    print("Alien Pure Native AIR/MIR CFG Verifier & 0..176 (174-Opcode) Encoder Cross-Checker");
+    print("Alien Pure Native AIR/MIR CFG Verifier & 0..179 (177-Opcode) Encoder Cross-Checker");
     print("");
     print("Usage: alien-ir-verify [options]");
     print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64 MIR CFG/R1-R4 at -O1 and -O2");

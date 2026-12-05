@@ -1618,15 +1618,12 @@ xa_air_l_infer_call_retcnt(Hn, Env, FnRetMap) ->
     end,
     case (not (Rc =:= nil orelse Rc =:= [])) of
         true -> Rc;
-        false -> case ((not al_truthy(LexicalP)) andalso (Name =:= "ffi-f64-dot-norm-ptr")) of
-            true -> 2;
-            false -> case ((Name =:= nil orelse Name =:= []) orelse
-                al_truthy(LexicalP) orelse
-                (Name =:= "funcall") orelse
-                (Name =:= "apply")) of
-                true -> -1;
-                false -> 1
-            end
+        false -> case ((Name =:= nil orelse Name =:= []) orelse
+            al_truthy(LexicalP) orelse
+            (Name =:= "funcall") orelse
+            (Name =:= "apply")) of
+            true -> -1;
+            false -> 1
         end
     end.
 
@@ -1648,42 +1645,36 @@ xa_air_l_infer_call_retcnt_args(Hn, Args, Env, FnRetMap) ->
     end,
     case (not (Rc =:= nil orelse Rc =:= [])) of
         true -> Rc;
-        false -> case ((not al_truthy(LexicalP)) andalso (Name =:= "ffi-f64-dot-norm-ptr")) of
-            true -> 2;
-            false -> case ((not al_truthy(LexicalP)) andalso ((Name =:= "funcall") orelse (Name =:= "apply"))) of
-                true -> case ((is_list(Args) andalso Args =/= []) andalso
-                    is_atom(al_car(Args)) andalso
-                    (not al_null(al_car(Args))) andalso
-                    (not (al_car(Args) =:= true))) of
-                    true ->
-                        Tnm = symbol_to_string(al_car(Args)),
-                        TAlias = xa_bi_alias_p(Tnm),
-                        TBase = case al_truthy(TAlias) of
-                            true -> xa_bi_name(Tnm);
-                            false -> Tnm
-                        end,
-                        case ((TBase =:= "funcall") orelse (TBase =:= "apply")) of
+        false -> case ((not al_truthy(LexicalP)) andalso ((Name =:= "funcall") orelse (Name =:= "apply"))) of
+            true -> case ((is_list(Args) andalso Args =/= []) andalso
+                is_atom(al_car(Args)) andalso
+                (not al_null(al_car(Args))) andalso
+                (not (al_car(Args) =:= true))) of
+                true ->
+                    Tnm = symbol_to_string(al_car(Args)),
+                    TAlias = xa_bi_alias_p(Tnm),
+                    TBase = case al_truthy(TAlias) of
+                        true -> xa_bi_name(Tnm);
+                        false -> Tnm
+                    end,
+                    case ((TBase =:= "funcall") orelse (TBase =:= "apply")) of
+                        true -> -1;
+                        false -> case ((not al_truthy(TAlias)) andalso al_truthy(xa_sb_has_p(TBase, Env))) of
                             true -> -1;
-                            false -> case ((not al_truthy(TAlias)) andalso al_truthy(xa_sb_has_p(TBase, Env))) of
-                                true -> -1;
-                                false -> case ((not al_truthy(TAlias)) andalso al_truthy(xa_air_l_retcnt_has_p(TBase, FnRetMap))) of
-                                    true -> xa_air_l_retcnt_get(TBase, FnRetMap);
-                                    false -> case (TBase =:= "ffi-f64-dot-norm-ptr") of
-                                        true -> 2;
-                                        false -> case al_truthy(xa_air_l_builtin_sym_p(TBase)) of
-                                            true -> 1;
-                                            false -> -1
-                                        end
-                                    end
+                            false -> case ((not al_truthy(TAlias)) andalso al_truthy(xa_air_l_retcnt_has_p(TBase, FnRetMap))) of
+                                true -> xa_air_l_retcnt_get(TBase, FnRetMap);
+                                false -> case al_truthy(xa_air_l_builtin_sym_p(TBase)) of
+                                    true -> 1;
+                                    false -> -1
                                 end
                             end
-                        end;
-                    false -> -1
-                end;
-                false -> case ((Name =:= nil orelse Name =:= []) orelse al_truthy(LexicalP)) of
-                    true -> -1;
-                    false -> 1
-                end
+                        end
+                    end;
+                false -> -1
+            end;
+            false -> case ((Name =:= nil orelse Name =:= []) orelse al_truthy(LexicalP)) of
+                true -> -1;
+                false -> 1
             end
         end
     end.
@@ -3264,29 +3255,23 @@ xa_air_l_rt_builtin_lo(Hn) ->
                                                                                                                                                                                 true -> [2, 2, "rt_ffi_read_i64_vec", "ffi"];
                                                                                                                                                                                 false -> case (Hn =:= "ffi-write-i64-vec") of
                                                                                                                                                                                     true -> [3, 3, "rt_ffi_write_i64_vec", "ffi"];
-                                                                                                                                                                                    false -> case (Hn =:= "ffi-f64-dot-ptr") of
-                                                                                                                                                                                        true -> [3, 3, "rt_ffi_f64_dot_ptr", "ffi"];
-                                                                                                                                                                                        false -> case (Hn =:= "ffi-f64-dot-norm-ptr") of
-                                                                                                                                                                                            true -> [3, 3, "rt_ffi_f64_dot_norm_ptr", "ffi"];
-                                                                                                                                                                                            false -> case (Hn =:= "cli-args") of
-                                                                                                                                                                                                true -> [0, 0, "rt_b_cli_args", "io"];
-                                                                                                                                                                                                false -> case (Hn =:= "append-file") of
-                                                                                                                                                                                                    true -> [2, 2, "rt_b_append_file", "fs-rw"];
-                                                                                                                                                                                                    false -> case (Hn =:= "__xa_b_f64") of
-                                                                                                                                                                                                        true -> [1, 1, "rt_b_f64", nil];
-                                                                                                                                                                                                        false -> case (Hn =:= "__xa_slice_chk") of
-                                                                                                                                                                                                            true -> [3, 3, "rt_slice_chk", nil];
-                                                                                                                                                                                                            false -> case (Hn =:= "__xa_str_range_to_str") of
-                                                                                                                                                                                                                true -> [3, 3, "rt_str_range_to_str", nil];
-                                                                                                                                                                                                                false -> case (Hn =:= "__xa_str_range_to_sym") of
-                                                                                                                                                                                                                    true -> [3, 3, "rt_str_range_to_sym", nil];
-                                                                                                                                                                                                                    false -> case (Hn =:= "__xa_map_get_str_range") of
-                                                                                                                                                                                                                        true -> [4, 4, "rt_map_get_str_range", nil];
-                                                                                                                                                                                                                        false -> case (Hn =:= "__xa_str_range_eq") of
-                                                                                                                                                                                                                            true -> [4, 4, "rt_str_range_eq", nil];
-                                                                                                                                                                                                                            false -> nil
-                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                    end
+                                                                                                                                                                                    false -> case (Hn =:= "cli-args") of
+                                                                                                                                                                                        true -> [0, 0, "rt_b_cli_args", "io"];
+                                                                                                                                                                                        false -> case (Hn =:= "append-file") of
+                                                                                                                                                                                            true -> [2, 2, "rt_b_append_file", "fs-rw"];
+                                                                                                                                                                                            false -> case (Hn =:= "__xa_b_f64") of
+                                                                                                                                                                                                true -> [1, 1, "rt_b_f64", nil];
+                                                                                                                                                                                                false -> case (Hn =:= "__xa_slice_chk") of
+                                                                                                                                                                                                    true -> [3, 3, "rt_slice_chk", nil];
+                                                                                                                                                                                                    false -> case (Hn =:= "__xa_str_range_to_str") of
+                                                                                                                                                                                                        true -> [3, 3, "rt_str_range_to_str", nil];
+                                                                                                                                                                                                        false -> case (Hn =:= "__xa_str_range_to_sym") of
+                                                                                                                                                                                                            true -> [3, 3, "rt_str_range_to_sym", nil];
+                                                                                                                                                                                                            false -> case (Hn =:= "__xa_map_get_str_range") of
+                                                                                                                                                                                                                true -> [4, 4, "rt_map_get_str_range", nil];
+                                                                                                                                                                                                                false -> case (Hn =:= "__xa_str_range_eq") of
+                                                                                                                                                                                                                    true -> [4, 4, "rt_str_range_eq", nil];
+                                                                                                                                                                                                                    false -> nil
                                                                                                                                                                                                                 end
                                                                                                                                                                                                             end
                                                                                                                                                                                                         end
@@ -5264,17 +5249,11 @@ xa_air_l_finish_args(Tag, Data, Vnames, Env, Kstk, St) ->
                                                                     true -> St;
                                                                     false -> xa_air_l_st_add_cap(St, xa_air_cap_bit(Cap))
                                                                 end,
-                                                                MvRtP = ((RtName =:= "rt_b_apply") orelse
-                                                                    (RtName =:= "rt_b_funcall") orelse
-                                                                    (RtName =:= "rt_ffi_f64_dot_norm_ptr")),
+                                                                MvRtP = ((RtName =:= "rt_b_apply") orelse (RtName =:= "rt_b_funcall")),
                                                                 Rcnt = xa_air_l_st_retcnt(St1),
-                                                                EffMv0 = case (al_truthy(InTail_1) andalso (xa_air_l_retcnt_capacity(Rcnt) > WantMv_1)) of
+                                                                EffMv = case (al_truthy(InTail_1) andalso (xa_air_l_retcnt_capacity(Rcnt) > WantMv_1)) of
                                                                     true -> xa_air_l_retcnt_capacity(Rcnt);
                                                                     false -> WantMv_1
-                                                                end,
-                                                                EffMv = case ((RtName =:= "rt_ffi_f64_dot_norm_ptr") andalso (EffMv0 < 2)) of
-                                                                    true -> 2;
-                                                                    false -> EffMv0
                                                                 end,
                                                                 CallArgs = al_cons(['imm-sym', RtName], xa_air_l_map_vars(Vnames, nil)),
                                                                 Tg = xa_air_l_tail_retguard_kind(St1),
@@ -9106,12 +9085,15 @@ xa_air_l_uniq_fresh_base(Bn, Argc) ->
             true -> "vec";
             false -> case (((Bn =:= "make-map") orelse (Bn =:= "map")) andalso (Argc =:= 0)) of
                 true -> "map";
-                false -> case (((Argc =:= 2) andalso (Bn =:= "i64-vec-make")) orelse
+                false -> case (((Argc =:= 2) andalso ((Bn =:= "i64-vec-make") orelse (Bn =:= "ffi-read-i64-vec"))) orelse
                     ((Argc =:= 1) andalso (Bn =:= "i64-vec-from-list"))) of
                     true -> "i64-vec";
                     false -> case (((Argc =:= 1) andalso (Bn =:= "f64-vec-from-list")) orelse
                         ((Argc =:= 2) andalso
-                            ((Bn =:= "f64-vec-add") orelse (Bn =:= "f64-vec-mul") orelse (Bn =:= "f64-vec-scale")))) of
+                            ((Bn =:= "f64-vec-add") orelse
+                                (Bn =:= "f64-vec-mul") orelse
+                                (Bn =:= "f64-vec-scale") orelse
+                                (Bn =:= "ffi-read-f64-vec")))) of
                         true -> "f64-vec";
                         false -> case (((Argc =:= 1) andalso (Bn =:= "f32-vec-from-list")) orelse
                             ((Argc =:= 2) andalso
@@ -9121,7 +9103,8 @@ xa_air_l_uniq_fresh_base(Bn, Argc) ->
                                 ((Argc =:= 2) andalso ((Bn =:= "i32-vec-make") orelse (Bn =:= "i32-vec-add")))) of
                                 true -> "i32-vec";
                                 false -> case (((Argc =:= 1) andalso (Bn =:= "u8-vec-from-list")) orelse
-                                    ((Argc =:= 2) andalso (Bn =:= "u8-vec-make"))) of
+                                    ((Argc =:= 2) andalso
+                                        ((Bn =:= "u8-vec-make") orelse (Bn =:= "ffi-read-bytes") orelse (Bn =:= "sys-fd-read-bytes")))) of
                                     true -> "u8-vec";
                                     false -> nil
                                 end
@@ -14862,7 +14845,7 @@ xa_air_l_cw_ev_form(E, Argc, Env, Ks, Vs, Ctx) ->
                             Ctx
                         );
                         false -> case ((C0 =:= 95) andalso (Hn =:= "__xa_vec_lit")) of
-                            true -> xa_air_l_cw_run(Ks, al_cons([s, tup, Argc], Vs), Ctx);
+                            true -> xa_air_l_cw_run(Ks, al_cons(xa_air_l_cw_vec_lit_kind(Args, Argc), Vs), Ctx);
                             false -> case ((C0 =:= 95) andalso (Hn =:= "__xa_uniq")) of
                                 true -> case (Argc >= 2) of
                                     true -> xa_air_l_cw_ev(al_nth(1, Args), Env, Ks, Vs, Ctx);

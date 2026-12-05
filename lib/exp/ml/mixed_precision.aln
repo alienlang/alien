@@ -445,7 +445,17 @@
   (def grad-scaler-has-nonfinite-p ((grads-host-lists any)) -> bool
     (host-list-nonfinite-p grads-host-lists))
 
+  ;; Returns t iff scale s and its reciprocal 1/s both round to finite binary32 values (matching scale-loss and unscale-grads).
+  (def- f32-scale-safe-p ((s f64)) -> bool
+    (if (not (and (num/f64-finite-p s) (f64> s 0.0)))
+      nil
+      (let ((inv-s (f64/ 1.0 s)))
+        (and (num/f64-finite-p inv-s)
+             (num/f64-finite-p (num/f32-round s))
+             (num/f64-finite-p (num/f32-round inv-s))))))
+
   ;; Updates GradScaler state after a step: backs off on non-finite grads, or grows after growth-interval good steps.
+  ;; Caps bounds of binary32-safe scalers to [2.938735964636876e-39, 3.4028234663852886e38] to prevent f32 lockout.
   (def grad-scaler-update ((scaler GradScaler) (found-inf-p bool)) -> GradScaler
     (let* ((sc (gradscaler-scale scaler))
            (gf (gradscaler-growth-factor scaler))
@@ -465,17 +475,26 @@
          (error "grad-scaler-update: invalid min-scale / max-scale bounds"))
         ((fx<= gi 0)
          (error "grad-scaler-update: growth-interval must be positive"))
-        (found-inf-p
-         (let* ((backed (f64* sc bf))
-                (clamped (clamp-scale backed min-s max-s)))
-           (make-gradscaler clamped gf bf gi 0 min-s max-s)))
         (t
-         (let ((gs1 (fx+ gs 1)))
-           (if (fx>= gs1 gi)
-             (let* ((grown (f64* sc gf))
-                    (clamped (clamp-scale grown min-s max-s)))
-               (make-gradscaler clamped gf bf gi 0 min-s max-s))
-             (make-gradscaler (clamp-scale sc min-s max-s) gf bf gi gs1 min-s max-s)))))))
+         (let* ((f32-safe (f32-scale-safe-p sc))
+                (f32-min 2.938735964636876e-39)
+                (f32-max 3.4028234663852886e38)
+                (eff-min (if (and f32-safe (f64< min-s f32-min)) f32-min min-s))
+                (eff-max (if (and f32-safe (f64> max-s f32-max)) f32-max max-s)))
+           (cond
+             ((f64> eff-min eff-max)
+              (error "grad-scaler-update: min-scale / max-scale bounds have no binary32-finite overlap"))
+             (found-inf-p
+              (let* ((backed (f64* sc bf))
+                     (clamped (clamp-scale backed eff-min eff-max)))
+                (make-gradscaler clamped gf bf gi 0 eff-min eff-max)))
+             (t
+              (let ((gs1 (fx+ gs 1)))
+                (if (fx>= gs1 gi)
+                  (let* ((grown (f64* sc gf))
+                         (clamped (clamp-scale grown eff-min eff-max)))
+                    (make-gradscaler clamped gf bf gi 0 eff-min eff-max))
+                  (make-gradscaler (clamp-scale sc eff-min eff-max) gf bf gi gs1 eff-min eff-max))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; FP32 master-weight AdamW step

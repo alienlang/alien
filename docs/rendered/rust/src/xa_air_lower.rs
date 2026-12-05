@@ -1685,8 +1685,6 @@ pub fn xa_air_l_infer_call_retcnt(hn: Val, env: Val, fn_ret_map: Val) -> Val {
     };
     if (!rc.is_none()) {
         rc
-    } else if ((!al_truthy(lexical_p)) && (name == "ffi-f64-dot-norm-ptr")) {
-        2
     } else if (name.is_none() || al_truthy(lexical_p) || (name == "funcall") || (name == "apply")) {
         -1
     } else {
@@ -1710,8 +1708,6 @@ pub fn xa_air_l_infer_call_retcnt_args(hn: Val, args: Val, env: Val, fn_ret_map:
     };
     if (!rc.is_none()) {
         rc
-    } else if ((!al_truthy(lexical_p)) && (name == "ffi-f64-dot-norm-ptr")) {
-        2
     } else if ((!al_truthy(lexical_p)) && ((name == "funcall") || (name == "apply"))) {
         if (pairp(args) && symbolp(head(args)) && (!head(args).is_none()) && (!(al_eq(head(args), true)))) {
             let tnm = symbol_to_string(head(args));
@@ -1723,8 +1719,6 @@ pub fn xa_air_l_infer_call_retcnt_args(hn: Val, args: Val, env: Val, fn_ret_map:
                 -1
             } else if ((!al_truthy(t_alias)) && al_truthy(xa_air_l_retcnt_has_p(t_base, fn_ret_map))) {
                 xa_air_l_retcnt_get(t_base, fn_ret_map)
-            } else if (t_base == "ffi-f64-dot-norm-ptr") {
-                2
             } else if al_truthy(xa_air_l_builtin_sym_p(t_base)) {
                 1
             } else {
@@ -2930,10 +2924,6 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![2, 2, "rt_ffi_read_i64_vec", "ffi"]
     } else if (hn == "ffi-write-i64-vec") {
         vec![3, 3, "rt_ffi_write_i64_vec", "ffi"]
-    } else if (hn == "ffi-f64-dot-ptr") {
-        vec![3, 3, "rt_ffi_f64_dot_ptr", "ffi"]
-    } else if (hn == "ffi-f64-dot-norm-ptr") {
-        vec![3, 3, "rt_ffi_f64_dot_norm_ptr", "ffi"]
     } else if (hn == "cli-args") {
         vec![0, 0, "rt_b_cli_args", "io"]
     } else if (hn == "append-file") {
@@ -4581,17 +4571,13 @@ pub fn xa_air_l_finish_args(tag: Val, data: Val, vnames: Val, env: Val, kstk: Va
         let xattrs = xa_air_l_nth_or_nil(data, 4);
         let attrs = (if cap.is_none() { xattrs } else { cons(vec!["cap", cap], xattrs) });
         let st1 = (if cap.is_none() { st } else { xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)) });
-        let mv_rt_p = (
-            (rt_name == "rt_b_apply") ||
-            ((rt_name == "rt_b_funcall") || (rt_name == "rt_ffi_f64_dot_norm_ptr"))
-        );
+        let mv_rt_p = ((rt_name == "rt_b_apply") || (rt_name == "rt_b_funcall"));
         let rcnt = xa_air_l_st_retcnt(st1);
-        let eff_mv0 = if (al_truthy(in_tail) && (xa_air_l_retcnt_capacity(rcnt) > want_mv)) {
+        let eff_mv = if (al_truthy(in_tail) && (xa_air_l_retcnt_capacity(rcnt) > want_mv)) {
             xa_air_l_retcnt_capacity(rcnt)
         } else {
             want_mv
         };
-        let eff_mv = (if ((rt_name == "rt_ffi_f64_dot_norm_ptr") && (eff_mv0 < 2)) { 2 } else { eff_mv0 });
         let call_args = cons(vec![sym("imm-sym"), rt_name], xa_air_l_map_vars(vnames, None));
         let tg = xa_air_l_tail_retguard_kind(st1);
         let tg_ok = (tg.is_none() || stringp(tg));
@@ -7685,10 +7671,15 @@ pub fn xa_air_l_uniq_fresh_base(bn: Val, argc: Val) -> Val {
         "vec"
     } else if (((bn == "make-map") || (bn == "map")) && (argc == 0)) {
         "map"
-    } else if (((argc == 2) && (bn == "i64-vec-make")) || ((argc == 1) && (bn == "i64-vec-from-list"))) {
+    } else if (((argc == 2) && ((bn == "i64-vec-make") || (bn == "ffi-read-i64-vec"))) ||
+        ((argc == 1) && (bn == "i64-vec-from-list"))) {
         "i64-vec"
     } else if (((argc == 1) && (bn == "f64-vec-from-list")) ||
-        ((argc == 2) && ((bn == "f64-vec-add") || (bn == "f64-vec-mul") || (bn == "f64-vec-scale")))) {
+        ((argc == 2) &&
+            ((bn == "f64-vec-add") ||
+                (bn == "f64-vec-mul") ||
+                (bn == "f64-vec-scale") ||
+                (bn == "ffi-read-f64-vec")))) {
         "f64-vec"
     } else if (((argc == 1) && (bn == "f32-vec-from-list")) ||
         ((argc == 2) && ((bn == "f32-vec-make") || (bn == "f32-vec-add") || (bn == "f32-vec-scale")))) {
@@ -7696,7 +7687,9 @@ pub fn xa_air_l_uniq_fresh_base(bn: Val, argc: Val) -> Val {
     } else if (((argc == 1) && (bn == "i32-vec-from-list")) ||
         ((argc == 2) && ((bn == "i32-vec-make") || (bn == "i32-vec-add")))) {
         "i32-vec"
-    } else if (((argc == 1) && (bn == "u8-vec-from-list")) || ((argc == 2) && (bn == "u8-vec-make"))) {
+    } else if (((argc == 1) && (bn == "u8-vec-from-list")) ||
+        ((argc == 2) &&
+            ((bn == "u8-vec-make") || (bn == "ffi-read-bytes") || (bn == "sys-fd-read-bytes")))) {
         "u8-vec"
     } else {
         None
@@ -12279,7 +12272,7 @@ pub fn xa_air_l_cw_ev_form(e: Val, argc: Val, env: Val, ks: Val, vs: Val, ctx: V
         } else if (hn == "quote") {
             xa_air_l_cw_run(ks, cons((if (argc == 1) { xa_air_l_cw_datum_kind(head(args)) } else { sym("none") }), vs), ctx)
         } else if ((c0 == 95) && (hn == "__xa_vec_lit")) {
-            xa_air_l_cw_run(ks, cons(vec![sym("s"), sym("tup"), argc], vs), ctx)
+            xa_air_l_cw_run(ks, cons(xa_air_l_cw_vec_lit_kind(args, argc), vs), ctx)
         } else if ((c0 == 95) && (hn == "__xa_uniq")) {
             if (argc >= 2) {
                 xa_air_l_cw_ev(nth(1, args), env, ks, vs, ctx)

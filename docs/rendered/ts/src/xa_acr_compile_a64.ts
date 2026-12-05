@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 54 fns, 0 structs | 8 effectful]
+// [Alien pure view (ts) | 55 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1165,6 +1165,20 @@ function xaAcrA64ObjCompileUser(funcs: unknown, fnLblMap: unknown, dataMap: unkn
   }
 }
 
+/** Validate and resolve a target descriptor for AArch64 ACR .o emission, rejecting Android and non-AArch64 targets. */
+export function xaAcrA64CheckObjTarget(td: unknown): unknown {
+  const td1 = (stringp(td) ? xaTgtLookup(td) : td);
+  if ((td1 === null)) {
+    throw new Error(("acr-compile-a64-obj: unknown target: " + al_str(td)));
+  } else if ((!(al_equal(xaTgtIsa(td1), "aarch64")))) {
+    throw new Error(("acr-compile-a64-obj: not an AArch64 target: " + al_str(td)));
+  } else if ((!(al_truthy(xaTgtAppleP(td1)) || al_truthy(xaTgtLinuxP(td1))))) {
+    throw new Error(("acr-compile-a64-obj: ACR is not supported on target " + xaTgtName(td1) + " (supported AArch64 ACR targets: aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)"));
+  } else {
+    return td1;
+  }
+}
+
 /**
  * Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
  * reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
@@ -1173,17 +1187,7 @@ function xaAcrA64ObjCompileUser(funcs: unknown, fnLblMap: unknown, dataMap: unkn
  */
 /** @caps (!jit !io !try) */
 export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, preemptP: unknown, libP: unknown, libPfx: unknown, nurseryBytes: unknown): unknown {
-  const td1 = (stringp(td) ? xaTgtLookup(td) : td);
-  const _tchk = (
-    (td1 === null)
-      ? (() => { throw new Error(("acr-compile-a64-obj: unknown target: " + al_str(td))); })()
-      : true
-  );
-  const _achk = (
-    al_equal(xaTgtIsa(td1), "aarch64")
-      ? true
-      : (() => { throw new Error(("acr-compile-a64-obj: not an AArch64 target: " + al_str(td))); })()
-  );
+  const td1 = xaAcrA64CheckObjTarget(td);
   const appleP = xaTgtAppleP(td1);
   const libP1 = (al_truthy(libP) ? libP : xaTgtIosP(td1));
   const pfx = (stringp(libPfx) ? libPfx : "");
@@ -1353,9 +1357,10 @@ export function xaAcrCompileA64ObjCli(): unknown {
       ? true
       : (() => { throw new Error("xa-acr-compile-a64-obj-cli: missing --file <path.aln>"); })()
   );
+  const _chk3 = xaAcrA64CheckObjTarget(tgt);
   const forms = xaObjReadFormsLoop([filePath], null);
-  const nurseryBytes = xaObjMainNurseryBytesTd(opts.get("gc-size"), xaTgtLookup(tgt));
-  const bytes = xaAcrCompileA64ObjTd(forms, tgt, o2, true, libP, libPfx, nurseryBytes);
+  const nurseryBytes = xaObjMainNurseryBytesTd(opts.get("gc-size"), _chk3);
+  const bytes = xaAcrCompileA64ObjTd(forms, _chk3, o2, true, libP, libPfx, nurseryBytes);
   xaObjWriteFile(outObj, bytes);
   return outObj;
 }
@@ -1560,7 +1565,21 @@ export function xaAcrSelftestA64(): unknown {
             return xaAcrA64UserFrameBytes([[sym("sub-i12"), 31n, 31n, 1n]], 1073741824n);
           })
         );
-        if ((!(al_equal(fb, expectedFb)))) {
+        const badAnd = xaTry(
+          (() => {
+            return xaAcrA64CheckObjTarget("aarch64-linux-android");
+          })
+        );
+        const badAnd2 = xaTry(
+          (() => {
+            return xaAcrA64CheckObjTarget("arm64-android");
+          })
+        );
+        if ((vecp(badAnd) && al_eq(al_at(badAnd, 0n), sym("ok")))) {
+          throw new Error("acr-a64-selftest: Android target accepted by xa-acr-a64-check-obj-target");
+        } else if ((vecp(badAnd2) && al_eq(al_at(badAnd2, 0n), sym("ok")))) {
+          throw new Error("acr-a64-selftest: arm64-android alias accepted by xa-acr-a64-check-obj-target");
+        } else if ((!(al_equal(fb, expectedFb)))) {
           throw new Error(("acr-a64-selftest: frame bytes " + (al_str(fb) + (" != " + al_str(expectedFb)))));
         } else if ((!(al_equal(mf, expectedFb)))) {
           throw new Error(("acr-a64-selftest: max frame " + (al_str(mf) + (" != " + al_str(expectedFb)))));

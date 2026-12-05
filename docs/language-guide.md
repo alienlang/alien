@@ -202,7 +202,7 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
 
 Every reader in the Alien ecosystem implements the exact same lexical and grammar rules (`|...|` symbols, bare-`.` dotted pairs, `#(...)` vectors, `f64` literals, and `->>` expansion):
 
-- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L6020) (compiler source files and `--aln-file-arg`)
+- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L6033) (compiler source files and `--aln-file-arg`)
 - Embedded stdlib [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) (runtime `parse-lisp` builtin)
 - `alien-eval` (reference interpreter)
 - `alien-opt` (E-graph optimizer)
@@ -822,7 +822,8 @@ Alien supports lightweight compile-time traits (`trait`), concrete implementatio
   - **Malformed forms**: A `trait` header with zero or more than one type variable, a `trait` method header carrying a body, an `impl` member that is not a `def` form, or a non-concrete type in an `impl` header is rejected.
   - **First-class trait values**: Writing a trait name in a value-type position (parameter type, return type, `struct`/`data` field, or container element) instead of a constraint on a type variable is rejected.
   - **Unconstrained method use**: Calling a trait method on a type variable that does not carry that trait constraint is rejected.
-- **Toolchain & verification support**: The whole toolchain handles `trait`, `impl`, and constrained generic headers, including `alien-fmt`, `alien-render` across all 8 targets (see [Compiler Internals: Toolchain Support for Traits & Constrained Generics](internals.md#toolchain-support-traits--constrained-generics-alien-render-alien-fmt)), and verification / Lean 4 extraction of monomorphized instances (see [Verification & Security](verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify)).
+- **Module-scoped `trait` and `impl`**: `(trait ...)` and `(impl ...)` may appear inside `(module m ...)`. A module trait takes the canonical identity `m/Name` (and methods `m/method`), exported via `(export Name ...)` and imported with `(import m)` or `(import m :as alias)`. Unexported traits remain private to `m`. Impls written inside `m` or in an importing caller register under the same canonical `(m/Name Type)` key, preserving whole-program coherence across modules and `.xao` units.
+- **Toolchain & verification support**: The compiler, `alien-eval`, `alien-link` (`XIF1`/XAO coherence), `alien-fmt`, and `alien-render` across all 8 targets handle `trait`, `impl`, and constrained generic headers (see [Compiler Internals: Toolchain Support for Traits & Constrained Generics](internals.md#toolchain-support-traits--constrained-generics-alien-render-alien-fmt)). Native verification (`alien-verify`) and Lean 4 extraction (`alien-lean`) verify monomorphized top-level `trait`/`impl` instances (including pure structs/ADTs) and fail closed on module-scoped `trait`/`impl` declarations (see [Verification & Security](verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify)).
 
 ### Renderer and Formatter Mapping (`alien-render`, `alien-fmt`)
 

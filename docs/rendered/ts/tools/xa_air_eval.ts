@@ -6626,6 +6626,22 @@ export function xaireCallByteOp(spec: XaaeAnyList, args: XaaeAnyList, st: XaaeSt
     } else {
       return [true, [xaireWrapArena(text, astk)]];
     }
+  } else if (al_eq(op, sym("find-in"))) {
+    const [okByte, n] = xaireDerefMem(nth(3n, args), dgen, mem);
+    if ((okByte === null)) {
+      return [null, n];
+    } else if ((!al_truthy(xaireFixnumP(n)))) {
+      return [null, [sym("trap"), "bounds", "Index out of bounds"]];
+    } else {
+      const [ok, v] = xaireDerefMem(head(args), dgen, mem);
+      if ((ok === null)) {
+        return [null, v];
+      } else if ((!stringp(v))) {
+        return [null, [sym("trap"), "type", "Expected string"]];
+      } else {
+        return xaireByteIndexed(op, nth(3n, spec), v, tail(args), dgen, astk, mem);
+      }
+    }
   } else {
     const [ok, v] = xaireDerefMem(head(args), dgen, mem);
     if ((ok === null)) {
@@ -7661,12 +7677,6 @@ export function xaireCallRt(rname: string, vals: XaaeAnyList, st: XaaeState): un
       }
     } else {
       return [null, [sym("trap"), "arity", "rt_i64_to_val expects 1 arg"]];
-    }
-  } else if (al_equal(rname, "rt_w1d_in_nursery")) {
-    if ((xaireListLen(vals) === 1n)) {
-      return [true, [xaireMkI64(0n)]];
-    } else {
-      return [null, [sym("trap"), "arity", "rt_w1d_in_nursery expects 1 arg"]];
     }
   } else if (al_truthy(stringEqAt(rname, 0n, "rt_b_fx"))) {
     const op = xaireRtFxName(rname);
