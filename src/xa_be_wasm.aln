@@ -1,0 +1,7 @@
+;;; src/xa_be_wasm.aln -- Verified Post-H2L AIR-L to WebAssembly (wasm32-unknown-unknown / wasm32-wasi) Backend
+;;;
+;;; Wave 0 Stage-0 skeleton (implemented in Wave 1 by W3).
+
+;; Compile a verified AIR-L module to a binary .wasm byte string for wasm32 targets (Wave 0 stub).
+(def xa-be-wasm-compile-mod (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc)
+  (error "xa-be-wasm-compile-mod: not yet implemented"))

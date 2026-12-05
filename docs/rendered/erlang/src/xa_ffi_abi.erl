@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 55 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 59 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_ffi_mk_extern/4, xa_ffi_mk_export/4, xa_ffi_ext_alien_name/1, xa_ffi_ext_c_sym/1, xa_ffi_ext_params/1, xa_ffi_ext_ret/1, xa_ffi_exp_c_sym/1, xa_ffi_exp_alien_fn/1, xa_ffi_exp_params/1, xa_ffi_exp_ret/1, xa_ffi_c_ident_start_p/1, xa_ffi_c_ident_cont_p/1, xa_ffi_c_ident_loop/3, xa_ffi_c_ident_p/1, xa_ffi_lib_prefix_valid_p/1, xa_ffi_list_len_loop/2, xa_ffi_list_len/1, xa_ffi_str_in_p/2, xa_ffi_type_tok/1, xa_ffi_param_type_valid_p/1, xa_ffi_ret_type_valid_p/1, xa_ffi_type_is_fpr_p/1, xa_ffi_type_to_alien_norm/1, xa_ffi_raw_type_atom/1, xa_ffi_alien_type_compat_p/4, xa_ffi_parse_params_loop/4, xa_ffi_parse_extern/1, xa_ffi_parse_export/1, xa_ffi_count_regs_loop/3, xa_ffi_check_abi_regs/3, xa_ffi_lifecycle_names/1, xa_ffi_norm_sym/2, xa_ffi_param_types_eq_p/2, xa_ffi_sigs_equal_p/4, xa_ffi_seed_sym_map/4, xa_ffi_validate_externs_loop/4, xa_ffi_check_exp_params_loop/6, xa_ffi_validate_exports_loop/9, xa_ffi_check_denied_caps_loop/3, xa_ffi_validate_mod/1, xa_ffi_collect_decls_loop/3, xa_ffi_collect_decls/1, xa_ffi_upper_ascii_loop/4, xa_ffi_upper_ascii/1, xa_ffi_type_to_c99/1, xa_ffi_c_keyword_p/1, xa_ffi_sanitize_param_loop/4, xa_ffi_c_param_name/2, xa_ffi_c99_decl/2, xa_ffi_c99_dedup_param_k/3, xa_ffi_c99_dedup_param/3, xa_ffi_c99_params_loop/4, xa_ffi_emit_exports_loop/2, xa_ffi_join_strs/2, xa_ffi_emit_header/2]).
+-export([xa_ffi_mk_extern/4, xa_ffi_mk_export/4, xa_ffi_ext_alien_name/1, xa_ffi_ext_c_sym/1, xa_ffi_ext_params/1, xa_ffi_ext_ret/1, xa_ffi_exp_c_sym/1, xa_ffi_exp_alien_fn/1, xa_ffi_exp_params/1, xa_ffi_exp_ret/1, xa_ffi_c_ident_start_p/1, xa_ffi_c_ident_cont_p/1, xa_ffi_c_ident_loop/3, xa_ffi_c_ident_p/1, xa_ffi_lib_prefix_valid_p/1, xa_ffi_list_len_loop/2, xa_ffi_list_len/1, xa_ffi_str_in_p/2, xa_ffi_type_tok/1, xa_ffi_param_type_valid_p/1, xa_ffi_ret_type_valid_p/1, xa_ffi_type_is_fpr_p/1, xa_ffi_type_to_alien_norm/1, xa_ffi_raw_type_atom/1, xa_ffi_alien_type_compat_p/4, xa_ffi_parse_params_loop/4, xa_ffi_parse_extern/1, xa_ffi_parse_export/1, xa_ffi_count_regs_loop/3, xa_ffi_check_abi_regs/3, xa_ffi_lifecycle_names/1, xa_ffi_norm_sym/2, xa_ffi_param_types_eq_p/2, xa_ffi_sigs_equal_p/4, xa_ffi_seed_sym_map/4, xa_ffi_validate_externs_loop/4, xa_ffi_check_exp_params_loop/6, xa_ffi_validate_exports_loop/9, xa_ffi_check_denied_caps_loop/3, xa_ffi_validate_mod/1, xa_ffi_collect_decls_loop/3, xa_ffi_collect_decls/1, xa_ffi_upper_ascii_loop/4, xa_ffi_upper_ascii/1, xa_ffi_type_to_c99/1, xa_ffi_c_keyword_p/1, xa_ffi_sanitize_param_loop/4, xa_ffi_c_param_name/2, xa_ffi_c99_decl/2, xa_ffi_c99_dedup_param_k/3, xa_ffi_c99_dedup_param/3, xa_ffi_c99_params_loop/4, xa_ffi_emit_exports_loop/2, xa_ffi_join_strs/2, xa_ffi_emit_header/2, xa_ffi_c_fn_ty_p/1, xa_ffi_classify_args/3, xa_ffi_emit_modulemap/2, xa_ffi_collect_callbacks/1]).
 
 %% Construct a normalized extern-c declaration record: (extern-c alien-name c-sym params-typed ret-type).
 xa_ffi_mk_extern(AlienName, CSym, ParamsTyped, RetType) ->
@@ -936,6 +936,22 @@ xa_ffi_emit_header(Exports, LibPfx) ->
             Ftr = ("#ifdef __cplusplus\n}\n#endif\n\n#endif /* " ++ (Guard ++ " */\n")),
             xa_ffi_join_strs([Hdr, Incs, Life, Body, Ftr], "")
     end.
+
+%% Wave 0 interface helper: report whether an FFI type AST represents a structured (c-fn ...) callback type.
+xa_ffi_c_fn_ty_p(Fty) ->
+    ((is_list(Fty) andalso Fty =/= []) andalso (al_car(Fty) =:= 'c-fn')).
+
+%% Wave 0 interface helper: classify FFI parameter list into ABI register/stack slots for target td.
+xa_ffi_classify_args(Params, Td, Nfixed) ->
+    nil.
+
+%% Wave 0 interface helper: emit a Clang/Swift module.modulemap referencing hdr-file.
+xa_ffi_emit_modulemap(ModName, HdrFile) ->
+    ("module " ++ (ModName ++ (" {\n  header \"" ++ (HdrFile ++ "\"\n  export *\n}\n")))).
+
+%% Wave 0 interface helper: collect static ffi-callback descriptors recorded in cmod (Wave 1 W2 populates).
+xa_ffi_collect_callbacks(Cmod) ->
+    nil.
 
 %% Alien semantics helpers
 

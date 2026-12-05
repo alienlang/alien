@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 764 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 769 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -29475,5 +29475,30 @@ export function xaBeX64EmitX64CMain(entryFnLbl: unknown): unknown {
     [21n]
   ];
   return xaAppendFast(a1, a2);
+}
+
+/** Wave 0 interface wrapper: compile AIR-L function to x86-64 IR with explicit RA target and target descriptor td. */
+export function xaBeX64CompileFnTd(fn: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, raTgt: unknown, td: unknown): unknown {
+  return xaBeX64CompileFnWithTgt(fn, fnLblMap, dataMap, cmod, fastRaP, checkP, raTgt);
+}
+
+/** Wave 0 interface wrapper: emit x86-64 export-c trampoline IR for target descriptor td (SysV/Win64/Android-x64). */
+export function xaBeX64EmitExportCTrampLblTd(exportDecl: unknown, libPfx: unknown, flbl: unknown, td: unknown): unknown {
+  return xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, flbl);
+}
+
+/** Wave 0 interface wrapper: emit x86-64 library lifecycle wrappers for target descriptor td. */
+export function xaBeX64EmitLibLifecycleWrappersTd(libPfx: unknown, td: unknown): unknown {
+  return xaBeX64EmitLibLifecycleWrappers(libPfx);
+}
+
+/** Wave 0 interface wrapper: emit x86-64 standalone C main wrapper for target descriptor td. */
+export function xaBeX64EmitX64CMainTd(entryFnLbl: unknown, td: unknown): unknown {
+  return xaBeX64EmitX64CMain(entryFnLbl);
+}
+
+/** Wave 0 interface wrapper: emit x86-64 static C-ABI callback trampolines for ffi-callback descriptors. */
+export function xaBeX64EmitCallbackTramps(cbs: unknown, tgtDesc: unknown, fnLblMap: unknown): unknown {
+  return null;
 }
 

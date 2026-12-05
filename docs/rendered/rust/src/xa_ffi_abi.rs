@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 59 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -870,5 +870,25 @@ pub fn xa_ffi_emit_header(exports: Val, lib_pfx: Val) -> Val {
         let ftr = concat("#ifdef __cplusplus\n}\n#endif\n\n#endif /* ", concat(guard, " */\n"));
         xa_ffi_join_strs(vec![hdr, incs, life, body, ftr], "")
     }
+}
+
+/// Wave 0 interface helper: report whether an FFI type AST represents a structured (c-fn ...) callback type.
+pub fn xa_ffi_c_fn_ty_p(fty: Val) -> Val {
+    (pairp(fty) && (head(fty) == sym("c-fn")))
+}
+
+/// Wave 0 interface helper: classify FFI parameter list into ABI register/stack slots for target td.
+pub fn xa_ffi_classify_args(params: Val, td: Val, nfixed: Val) -> Val {
+    None
+}
+
+/// Wave 0 interface helper: emit a Clang/Swift module.modulemap referencing hdr-file.
+pub fn xa_ffi_emit_modulemap(mod_name: Val, hdr_file: Val) -> Val {
+    concat("module ", concat(mod_name, concat(" {\n  header \"", concat(hdr_file, "\"\n  export *\n}\n"))))
+}
+
+/// Wave 0 interface helper: collect static ffi-callback descriptors recorded in cmod (Wave 1 W2 populates).
+pub fn xa_ffi_collect_callbacks(cmod: Val) -> Val {
+    None
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 764 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 769 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -31513,5 +31513,30 @@ func xaBeX64EmitX64CMain(entryFnLbl any) any {
 		[]any{21},
 	}
 	return xaAppendFast(a1, a2)
+}
+
+// Wave 0 interface wrapper: compile AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
+func xaBeX64CompileFnTd(fn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, raTgt any, td any) any {
+	return xaBeX64CompileFnWithTgt(fn, fnLblMap, dataMap, cmod, fastRaP, checkP, raTgt)
+}
+
+// Wave 0 interface wrapper: emit x86-64 export-c trampoline IR for target descriptor td (SysV/Win64/Android-x64).
+func xaBeX64EmitExportCTrampLblTd(exportDecl any, libPfx any, flbl any, td any) any {
+	return xaBeX64EmitExportCTrampLbl(exportDecl, libPfx, flbl)
+}
+
+// Wave 0 interface wrapper: emit x86-64 library lifecycle wrappers for target descriptor td.
+func xaBeX64EmitLibLifecycleWrappersTd(libPfx any, td any) any {
+	return xaBeX64EmitLibLifecycleWrappers(libPfx)
+}
+
+// Wave 0 interface wrapper: emit x86-64 standalone C main wrapper for target descriptor td.
+func xaBeX64EmitX64CMainTd(entryFnLbl any, td any) any {
+	return xaBeX64EmitX64CMain(entryFnLbl)
+}
+
+// Wave 0 interface wrapper: emit x86-64 static C-ABI callback trampolines for ffi-callback descriptors.
+func xaBeX64EmitCallbackTramps(cbs any, tgtDesc any, fnLblMap any) any {
+	return nil
 }
 

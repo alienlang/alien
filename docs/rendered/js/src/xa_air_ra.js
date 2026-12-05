@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 723 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 726 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1435,6 +1435,44 @@ function xaAirRaTargetX64() {
     "xmm14",
     "xmm15"
   ], null, ["r12", "r13", "rbp", "rsp"], ["r11"], 8n, ["rdi", "rsi", "rdx", "rcx", "r8", "r9"], ["rax", "rdx", "rcx", "r8"]);
+}
+
+/** Defines the x86-64 r15-pinned-TC descriptor (x86-64 Android: root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`). */
+function xaAirRaTargetX64R15() {
+  return xaAirRaMkTarget("x86-64", ["rbx", "r14"], null, ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10"], [
+    "xmm0",
+    "xmm1",
+    "xmm2",
+    "xmm3",
+    "xmm4",
+    "xmm5",
+    "xmm6",
+    "xmm7",
+    "xmm8",
+    "xmm9",
+    "xmm10",
+    "xmm11",
+    "xmm12",
+    "xmm13",
+    "xmm14",
+    "xmm15"
+  ], null, ["r12", "r13", "r15", "rbp", "rsp"], ["r11"], 8n, ["rdi", "rsi", "rdx", "rcx", "r8", "r9"], ["rax", "rdx", "rcx", "r8"]);
+}
+
+/** Defines the Windows x64 descriptor (root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, volatile FP `xmm0..xmm5` only). */
+function xaAirRaTargetWin64() {
+  return xaAirRaMkTarget("x86-64", ["rbx", "r14"], null, ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10"], ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"], null, ["r12", "r13", "r15", "rbp", "rsp"], ["r11"], 8n, ["rdi", "rsi", "rdx", "rcx", "r8", "r9"], ["rax", "rdx", "rcx", "r8"]);
+}
+
+/** Select the appropriate x86-64 RA target descriptor for a canonical target descriptor (or nil for default Linux). */
+function xaAirRaTargetForX64Td(td) {
+  if (((!(td === null)) && al_truthy(xaTgtWin64AbiP(td)))) {
+    return xaAirRaTargetWin64();
+  } else if (((!(td === null)) && al_truthy(xaTgtTcR15P(td)))) {
+    return xaAirRaTargetX64R15();
+  } else {
+    return xaAirRaTargetX64();
+  }
 }
 
 /** Defines the AArch64 target register descriptor (root `x19..x22`, rawsave `x23..x25`, fpsave `d8..d15`, reserved `x16/x17`). */

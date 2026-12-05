@@ -810,6 +810,44 @@
     (list "rdi" "rsi" "rdx" "rcx" "r8" "r9")
     (list "rax" "rdx" "rcx" "r8")))
 
+;; Defines the x86-64 r15-pinned-TC descriptor (x86-64 Android: root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`).
+(def xa-air-ra-target-x64-r15 ()
+  (xa-air-ra-mk-target
+    "x86-64"
+    (list "rbx" "r14")
+    nil
+    (list "rax" "rcx" "rdx" "rsi" "rdi" "r8" "r9" "r10")
+    (list "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7"
+          "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13" "xmm14" "xmm15")
+    nil
+    (list "r12" "r13" "r15" "rbp" "rsp")
+    (list "r11")
+    8
+    (list "rdi" "rsi" "rdx" "rcx" "r8" "r9")
+    (list "rax" "rdx" "rcx" "r8")))
+
+;; Defines the Windows x64 descriptor (root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, volatile FP `xmm0..xmm5` only).
+(def xa-air-ra-target-win64 ()
+  (xa-air-ra-mk-target
+    "x86-64"
+    (list "rbx" "r14")
+    nil
+    (list "rax" "rcx" "rdx" "rsi" "rdi" "r8" "r9" "r10")
+    (list "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5")
+    nil
+    (list "r12" "r13" "r15" "rbp" "rsp")
+    (list "r11")
+    8
+    (list "rdi" "rsi" "rdx" "rcx" "r8" "r9")
+    (list "rax" "rdx" "rcx" "r8")))
+
+;; Select the appropriate x86-64 RA target descriptor for a canonical target descriptor (or nil for default Linux).
+(def xa-air-ra-target-for-x64-td (td)
+  (cond
+    ((and (not (null td)) (xa-tgt-win64-abi-p td)) (xa-air-ra-target-win64))
+    ((and (not (null td)) (xa-tgt-tc-r15-p td)) (xa-air-ra-target-x64-r15))
+    (t (xa-air-ra-target-x64))))
+
 ;; Defines the AArch64 target register descriptor (root `x19..x22`, rawsave `x23..x25`, fpsave `d8..d15`, reserved `x16/x17`).
 (def xa-air-ra-target-a64 ()
   (xa-air-ra-mk-target

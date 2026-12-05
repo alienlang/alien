@@ -592,3 +592,19 @@
                        (cat (xa-ffi-emit-exports-loop exports "") "\n"))))
              (ftr (cat "#ifdef __cplusplus\n}\n#endif\n\n#endif /* " (cat guard " */\n"))))
         (xa-ffi-join-strs (list hdr incs life body ftr) "")))))
+
+;; Wave 0 interface helper: report whether an FFI type AST represents a structured (c-fn ...) callback type.
+(def xa-ffi-c-fn-ty-p (fty)
+  (and (pairp fty) (equal (car fty) 'c-fn)))
+
+;; Wave 0 interface helper: classify FFI parameter list into ABI register/stack slots for target td.
+(def xa-ffi-classify-args (params td nfixed)
+  nil)
+
+;; Wave 0 interface helper: emit a Clang/Swift module.modulemap referencing hdr-file.
+(def xa-ffi-emit-modulemap (mod-name hdr-file)
+  (cat "module " (cat mod-name (cat " {\n  header \"" (cat hdr-file "\"\n  export *\n}\n")))))
+
+;; Wave 0 interface helper: collect static ffi-callback descriptors recorded in cmod (Wave 1 W2 populates).
+(def xa-ffi-collect-callbacks (cmod)
+  nil)
