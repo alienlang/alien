@@ -2533,7 +2533,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "lib/exp/cbor.aln",
         "lib/exp/xml.aln",
         "lib/exp/cidr.aln",
-        "lib/exp/jsonpath.aln"
+        "lib/exp/jsonpath.aln",
+        "lib/exp/yaml.aln"
     ],
     ExFs = xrt_list_matching_files(RepoRoot, "examples", "", ".aln", nil),
     BenchFs = [
@@ -2630,7 +2631,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_cidr_test.aln",
         "tests/exp_cidr_scale_test.aln",
         "tests/exp_jsonpath_test.aln",
-        "tests/exp_jsonpath_dos_time.aln"
+        "tests/exp_jsonpath_dos_time.aln",
+        "tests/exp_yaml_test.aln",
+        "tests/exp_yaml_bomb_time.aln"
     ],
     (SrcFs ++ (ToolFs ++ (LibFs ++ (ExpFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))).
 
@@ -3045,6 +3048,14 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
             "exp-jsonpath-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["jsonpath"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-yaml-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["yaml"]),
             EnvS,
             Wd,
             nil
