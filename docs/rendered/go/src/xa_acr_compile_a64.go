@@ -1221,8 +1221,7 @@ func xaAcrCompileUserFormsA64(forms any, o2P any, preemptP any) any {
 			rtData := xaBeA64RtDataForOpts(bcloRefsF, nil)
 			acrData := alCons([]any{alSym("align8")}, xaBeA64X86dataToA64Loop(xaAcrA64PatchMaxFrame(dataNorm, mf, nil), nil))
 			udata := xaBeA64X86dataToA64Loop(xaBuildUserData(modf), nil)
-			dataForms := xaAppendFast(rtData, xaAppendFast(acrData, udata))
-			return xaBeA64ParMergePackedOpts(codeChunks, dataForms, 0, nil)
+			return xaBeA64LinkAcrPacked(codeChunks, rtData, xaAppendFast(acrData, udata))
 		}
 	}
 }

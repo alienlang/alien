@@ -1150,8 +1150,7 @@ xa_acr_compile_user_forms_a64(Forms, O2P, PreemptP) ->
                     RtData = xa_be_a64_rt_data_for_opts(BcloRefsF, nil),
                     AcrData = al_cons([align8], xa_be_a64_x86data_to_a64_loop(xa_acr_a64_patch_max_frame(DataNorm, Mf, nil), nil)),
                     Udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(Modf), nil),
-                    DataForms = xa_append_fast(RtData, xa_append_fast(AcrData, Udata)),
-                    xa_be_a64_par_merge_packed_opts(CodeChunks, DataForms, 0, nil)
+                    xa_be_a64_link_acr_packed(CodeChunks, RtData, xa_append_fast(AcrData, Udata))
             end
         end
     end.

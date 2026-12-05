@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 1146 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 1158 fns, 0 structs | 6 effectful]
 -module(alien_mod).
--export([xa_be_a64_fixnum_fits/1, xa_be_a64_i32_fits/1, xa_be_a64_align_up/2, xa_be_a64_max2/2, xa_be_a64_op_sym/1, xa_be_a64_op_str/1, xa_be_a64_in_list_p/2, xa_be_a64_join_errs_loop/2, xa_be_a64_join_errs/1, xa_be_a64_hex_digit/1, xa_be_a64_parse_hex_loop/4, xa_be_a64_u64_to_i64/1, xa_be_a64_parse_hex_i64/1, xa_be_a64_float_special_bits/1, xa_be_a64_norm_qval_push_vec/4, xa_be_a64_norm_qval_map_alist/3, xa_be_a64_norm_qval_loop/2, xa_be_a64_norm_qval_take/4, xa_be_a64_norm_qval/1, xa_be_a64_fn_lbl/2, xa_be_a64_clo_lbl/2, xa_be_a64_fn_arity/2, xa_be_a64_vec_to_list_loop/4, xa_be_a64_vec_to_list/1, xa_be_a64_cc_code/1, xa_be_a64_invert_cc/1, xa_be_a64_chk_reg31/2, xa_be_a64_chk_u/3, xa_be_a64_chk_s/4, xa_be_a64_u32/1, xa_be_a64_movw_word/4, xa_be_a64_dproc2_word/4, xa_be_a64_dproc2_sh_word/5, xa_be_a64_dproc3_word/5, xa_be_a64_imm12_word/4, xa_be_a64_bitm_word/6, xa_be_a64_ldst_unscaled_word/4, xa_be_a64_ldst_reg_word/5, xa_be_a64_ldst_scaled_word/5, xa_be_a64_pair_word/5, xa_be_a64_v_arr_bits/2, xa_be_a64_v_fp_arr_bits/1, xa_be_a64_v_arr_ebits/1, xa_be_a64_v_across_bits/1, xa_be_a64_v_shr_word/5, xa_be_a64_v_imm5/2, xa_be_a64_v_copy_word/5, xa_be_a64_lookup_lbl/3, xa_be_a64_adrp_words_addr/3, xa_be_a64_adrp_words/4, xa_be_a64_adrp_add_words_addr/4, xa_be_a64_adrp_add_words/5, xa_be_a64_adrp_ldr_words_addr/3, xa_be_a64_adrp_ldr_words/4, xa_be_a64_adrp_str_words_addr/4, xa_be_a64_adrp_str_words/5, xa_be_a64_branch_delta_word/3, xa_be_a64_branch_word/4, xa_be_a64_bcond_word/4, xa_be_a64_bcond_far_words/4, xa_be_a64_cbz_word/5, xa_be_a64_cbz_far_words/5, xa_be_a64_tbz_word/6, xa_be_a64_tbz_far_words/6, xa_be_a64_inst_word/3, xa_be_a64_u64_chunks/1, xa_be_a64_count_eq/3, xa_be_a64_emit_imm64_movk_loop/6, xa_be_a64_emit_imm64_onto/3, xa_be_a64_fx_ctz_shift/2, xa_be_a64_fx_ones_len/2, xa_be_a64_encode_bm_u32/1, xa_be_a64_encode_bm_neg32/1, xa_be_a64_bitmask_match_loop/2, xa_be_a64_count_ones_u64/2, xa_be_a64_encode_bitmask_sub_one/4, xa_be_a64_encode_bitmask_sub/2, xa_be_a64_encode_bitmask/1, xa_be_a64_bm0_op/1, xa_be_a64_emit_bitm_op_onto/7, xa_be_a64_emit_add_off_onto/5, xa_be_a64_ld_unscaled_op/1, xa_be_a64_st_unscaled_op/1, xa_be_a64_ld_scaled_op/1, xa_be_a64_st_scaled_op/1, xa_be_a64_wk_scale/1, xa_be_a64_off_direct_p/2, xa_be_a64_emit_load_off_onto/6, xa_be_a64_emit_store_off_onto/6, xa_be_a64_align_pad/2, xa_be_a64_data_form_p/1, xa_be_a64_bind_pending/4, xa_be_a64_form_size/2, xa_be_a64_layout_loop/5, xa_be_a64_widen_bcond_loop/6, xa_be_a64_has_oob_tbz_p/4, xa_be_a64_layout_code_fixpoint/3, xa_be_a64_encode_loop/5, xa_be_a64_push_ehdr/3, xa_be_a64_push_phdr/7, xa_be_a64_emit_elf/3, xa_be_a64_obj_push_u32/2, xa_be_a64_obj_push_u64/2, xa_be_a64_obj_push_zeros/2, xa_be_a64_obj_push_str/4, xa_be_a64_obj_opt/3, xa_be_a64_obj_ext_set/2, xa_be_a64_obj_bss_map/2, xa_be_a64_obj_sym_kind/5, xa_be_a64_obj_ldst_info/2, xa_be_a64_obj_collect_defs/6, xa_be_a64_obj_collect_bss_defs/3, xa_be_a64_obj_resolve_globals/5, xa_be_a64_obj_encode_code/10, xa_be_a64_obj_encode_data/8, xa_be_a64_emit_obj_bundle/7, xa_be_a64_peep_nop_p/1, xa_be_a64_peep_al_get/2, xa_be_a64_peep_al_has_copy_p/2, xa_be_a64_peep_al_del_copy_loop/3, xa_be_a64_peep_al_del_copy/3, xa_be_a64_peep_al_has_and_p/2, xa_be_a64_peep_al_del_and_loop/3, xa_be_a64_peep_al_del_and/3, xa_be_a64_peep_al_has_slot_reg_p/2, xa_be_a64_peep_al_del_slot_reg_loop/3, xa_be_a64_peep_al_del_slot_reg/3, xa_be_a64_peep_al_has_slot_off_p/2, xa_be_a64_peep_al_del_slot_off_loop/3, xa_be_a64_peep_al_del_slot_off/3, xa_be_a64_peep_al_del_slot_overlap/4, xa_be_a64_peep_local_lbl_p/1, xa_be_a64_peep_count_refs/2, xa_be_a64_peep_first_nonlbl/1, xa_be_a64_peep_build_jmp_map_ex/4, xa_be_a64_peep_build_jmp_map/3, xa_be_a64_peep_resolve_jmp/3, xa_be_a64_peep_rewrite_jmps/3, xa_be_a64_peep_thread_jmps/1, xa_be_a64_peep_strip_unref_lbls_loop/3, xa_be_a64_peep_has_unref_lbl_p/2, xa_be_a64_peep_strip_unref_lbls/2, xa_be_a64_peep_skip_unref_lbls/2, xa_be_a64_peep_flag_sink_p/1, xa_be_a64_peep_flag_reader_p/1, xa_be_a64_peep_flags_dead_next_p/3, xa_be_a64_peep_flags_dead_blk_p/3, xa_be_a64_peep_flags_dead_both_p/3, xa_be_a64_peep_ret1_body_p/3, xa_be_a64_peep_label_info_ex/6, xa_be_a64_peep_label_info/4, xa_be_a64_peep_load_rx_info/1, xa_be_a64_peep_store_rx_info/1, xa_be_a64_peep_fp_rx_op_p/1, xa_be_a64_peep_load_wk/1, xa_be_a64_peep_fold_add_load/2, xa_be_a64_peep_invert_br/2, xa_be_a64_peep_br_tgt/1, xa_be_a64_peep_leading_lbl_p/2, xa_be_a64_peep_kills_gpr_p/2, xa_be_a64_peep_fold_mov_op/3, xa_be_a64_peep_not_reads_gpr_p/2, xa_be_a64_peep_gpr_dead_in_p/3, xa_be_a64_peep_fold_mov_mem/4, xa_be_a64_peep_try_retarget/2, xa_be_a64_peep_fold_add_add/2, xa_be_a64_peep_fold_mul_add/2, xa_be_a64_peep_sh_op/2, xa_be_a64_peep_fold_shift_alu/2, xa_be_a64_peep_al_has_ext_p/2, xa_be_a64_peep_al_del_ext_loop/3, xa_be_a64_peep_al_del_ext/3, xa_be_a64_peep_movz_ext/2, xa_be_a64_peep_movn_ext/2, xa_be_a64_peep_cp_reg/2, xa_be_a64_peep_copy_prop/2, xa_be_a64_peep_join_ext/2, xa_be_a64_peep_reg_ext/2, xa_be_a64_peep_op_ext/1, xa_be_a64_peep_ext_redundant_p/3, xa_be_a64_peep_mem_info/1, xa_be_a64_peep_try_pair_ldst/2, xa_be_a64_peep_pure_reg_mid_p/1, xa_be_a64_peep_mid_reads_p/2, xa_be_a64_peep_pair_ldst/2, xa_be_a64_peep_single_gpr_def_p/1, xa_be_a64_peep_trim_acc_lbl/2, xa_be_a64_peep_fold_addr_rx/3, xa_be_a64_peep_fold_mov_cmp_br/4, xa_be_a64_peep_rt_sv_p/1, xa_be_a64_peep_csig_kill/2, xa_be_a64_peep_fpd_set/3, xa_be_a64_peep_fpd_src_p/2, xa_be_a64_peep_fpd_alu1_p/4, xa_be_a64_peep_fpd_lbl_in/2, xa_be_a64_peep_fpd_step/4, xa_be_a64_peep_fpd_store_hit_p/2, xa_be_a64_peep_fpd_esc_data_p/3, xa_be_a64_peep_fpd_escape_p/2, xa_be_a64_peep_fpd_addr_lbls/2, xa_be_a64_peep_fpd_join/3, xa_be_a64_peep_fpd_scan/5, xa_be_a64_peep_fpd_fix/4, xa_be_a64_peep_fpd_env/2, xa_be_a64_peep_branch_select/3, xa_be_a64_peep_al_isect/3, xa_be_a64_peep_const_isect/3, xa_be_a64_peep_al_has_key_p/2, xa_be_a64_peep_al_del_key_loop/3, xa_be_a64_peep_al_del_key/2, xa_be_a64_peep_kt_kill/2, xa_be_a64_peep_kt_set/4, xa_be_a64_peep_tag_keep_cs/2, xa_be_a64_peep_kt_bl/1, xa_be_a64_peep_reg_ue_p/3, xa_be_a64_peep_x16_ue_p/2, xa_be_a64_peep_x16_dead_tail_p/3, xa_be_a64_peep_eval_cmp_cc/3, xa_be_a64_peep_range_skip_b/2, xa_be_a64_peep_fold_range/6, xa_be_a64_peep_record_edge/10, xa_be_a64_peep_refine_bcond/4, xa_be_a64_peep_run_r6/15, xa_be_a64_peep_run_loop/16, xa_be_a64_peep_run/11, xa_be_a64_peep_gbit/1, xa_be_a64_str_pfx_loop/4, xa_be_a64_str_pfx_p/2, xa_be_a64_peep_aligned8_lbl_p/1, xa_be_a64_peep_noreturn_trap_p/1, xa_be_a64_peep_bl_use/4, xa_be_a64_peep_live_ud/4, xa_be_a64_peep_pure_dce_p/1, xa_be_a64_peep_retargetable_p/1, xa_be_a64_peep_split_blks/13, xa_be_a64_peep_blk_live_out/8, xa_be_a64_peep_live_sweep/6, xa_be_a64_peep_live_all29/2, xa_be_a64_peep_live_solve/6, xa_be_a64_peep_retgt_barrier_p/1, xa_be_a64_peep_fix_lout/4, xa_be_a64_peep_rev_prepend/2, xa_be_a64_peep_has_retgt_mov_p/3, xa_be_a64_peep_find_retgt_mov/10, xa_be_a64_peep_pref_no_touch_p/5, xa_be_a64_peep_shift_kind/1, xa_be_a64_peep_bwd_fold_add_mem/3, xa_be_a64_peep_c_free_cc_p/1, xa_be_a64_peep_c_free_readers_p/4, xa_be_a64_peep_bwd_fuse2/6, xa_be_a64_peep_bwd_fuse_cset_cmp/4, xa_be_a64_peep_pure_cmp_p/1, xa_be_a64_peep_zload_top/1, xa_be_a64_peep_bwd_fold_addr_middle/4, xa_be_a64_peep_bwd_fuse3/5, xa_be_a64_peep_bwd_blk/9, xa_be_a64_peep_bwd_all/8, xa_be_a64_peep_sink_scan/4, xa_be_a64_peep_sink_find/10, xa_be_a64_peep_splice_fwd/3, xa_be_a64_peep_sink_collect/11, xa_be_a64_peep_sink_apply/3, xa_be_a64_peep_sink_movz/6, xa_be_a64_peep_dce_retarget/3, xa_be_a64_mv_prescan/2, xa_be_a64_mv_split/7, xa_be_a64_mv_nonfp_store_p/1, xa_be_a64_mv_fwd_blk/5, xa_be_a64_mv_leading_bad_p/2, xa_be_a64_mv_build_preds/5, xa_be_a64_mv_fwd_sum/3, xa_be_a64_mv_all_preds_t_p/2, xa_be_a64_mv_fwd_init/5, xa_be_a64_mv_fwd_sweep/6, xa_be_a64_mv_fwd_solve/6, xa_be_a64_mv_fwd_rewrite/4, xa_be_a64_mv_bwd_blk/5, xa_be_a64_mv_bwd_lout/3, xa_be_a64_mv_bwd_sweep/5, xa_be_a64_mv_bwd_solve/5, xa_be_a64_mv_bwd_emit/5, xa_be_a64_mv_flatten_blks/2, xa_be_a64_peep_mvclr_opt/2, xa_be_a64_peep_loop_test/3, xa_be_a64_peep_loop_latch/5, xa_be_a64_peep_rotate_loops/2, xa_be_a64_peep_reach_bfs/4, xa_be_a64_peep_dead_init/5, xa_be_a64_peep_emit_reach/3, xa_be_a64_peep_strip_dead_blks/1, xa_be_a64_peephole_core_sv/5, xa_be_a64_peephole_core/4, xa_be_a64_peephole_ex/3, xa_be_a64_peephole/1, xa_be_a64_stream_new/2, xa_be_a64_push_nop_words/2, xa_be_a64_fn_collect_str_lbls/2, xa_be_a64_fn_has_ext_br_p/2, xa_be_a64_fn_widen_ext_br_loop/3, xa_be_a64_fn_widen_ext_br/3, xa_be_a64_fn_bind_pending/6, xa_be_a64_fn_layout_loop/7, xa_be_a64_fn_has_oob_tbz_p/5, xa_be_a64_fn_widen_bcond_loop/7, xa_be_a64_fn_layout_fixpoint/5, xa_be_a64_fn_enc_rel_br/8, xa_be_a64_fn_encode_loop/8, xa_be_a64_stream_add_fn_ir/3, xa_be_a64_stream_finish_chunk/1, xa_be_a64_shift_sdefs/3, xa_be_a64_shift_chunks_loop/5, xa_be_a64_resolve_rels_loop/4, xa_be_a64_push_resolved_chunks/3, xa_be_a64_par_merge_packed_opts/4, xa_be_a64_par_merge_packed/3, xa_be_a64_norm_raw_form/1, xa_be_a64_norm_raw_forms/2, xa_be_a64_emit_raw_elf/1, xa_be_a64_emit_raw_elf_nfs/1, xa_be_a64_emit_air_raw_elf/1, xa_be_a64_c_clobbers/0, xa_be_a64_rt_variadic_p/1, xa_be_a64_rt_nogc_p/1, xa_be_a64_rt_fixed_arity_1/1, xa_be_a64_rt_fixed_arity_2/1, xa_be_a64_rt_abi/1, xa_be_a64_gpr_id/1, xa_be_a64_fpr_id/1, xa_be_a64_fr_counted_p/1, xa_be_a64_fr_frameless_p/1, xa_be_a64_fr_n_gc_ra/1, xa_be_a64_fr_max_stage/1, xa_be_a64_fr_n_tot/1, xa_be_a64_fr_stage_start/1, xa_be_a64_fr_saved_roots/1, xa_be_a64_fr_saved_raw_offs/1, xa_be_a64_fr_saved_rawsave/1, xa_be_a64_fr_saved_fpsave/1, xa_be_a64_fr_raw_map/1, xa_be_a64_fr_tmp0/1, xa_be_a64_fr_tmp1/1, xa_be_a64_fr_tmp2/1, xa_be_a64_fr_tmp3/1, xa_be_a64_fr_tot_below/1, xa_be_a64_fr_vrep_m/1, xa_be_a64_fr_has_simd/1, xa_be_a64_fr_live_m/1, xa_be_a64_fr_prof_fid/1, xa_be_a64_fr_prof_off/1, xa_be_a64_fr_alloca_base/1, xa_be_a64_fr_alloca_map/1, xa_be_a64_fr_pos_after_prof/1, xa_be_a64_fr_xloc_map/1, xa_be_a64_attr_flag_p/2, xa_be_a64_switch_jtbl_scan/4, xa_be_a64_switch_jtbl_info/2, xa_be_a64_scan_raw_slots/6, xa_be_a64_vregs_has_simd_p/3, xa_be_a64_split_raw_slots/5, xa_be_a64_map_16b_slots/3, xa_be_a64_map_8b_slots/3, xa_be_a64_extract_root_regs/2, xa_be_a64_map_saved_regs/3, xa_be_a64_count_params_kinds/3, xa_be_a64_count_args_kinds/4, xa_be_a64_fn_has_any_call_p/3, xa_be_a64_blk_has_raw_ext_p/3, xa_be_a64_blks_have_raw_ext_p/3, xa_be_a64_fn_no_tc_p/1, xa_be_a64_insts_have_call_p/3, xa_be_a64_inst_stage_need/1, xa_be_a64_term_stage_need/1, xa_be_a64_blk_max_stage/4, xa_be_a64_fn_max_stage/4, xa_be_a64_movs_need_tmp_p/1, xa_be_a64_parcopies_need_tmp_p/1, xa_be_a64_term_may_use_tmp_p/2, xa_be_a64_fn_uses_tmp_p/4, xa_be_a64_live_vids_map/2, xa_be_a64_scan_blk_frame/6, xa_be_a64_scan_fn_frame/7, xa_be_a64_build_xloc_map/8, xa_be_a64_build_frame_with_scan/6, xa_be_a64_build_frame_opts/5, xa_be_a64_build_frame/4, xa_be_a64_resolve_loc_typed/3, xa_be_a64_resolve_loc/2, xa_be_a64_gc_slot_off/1, xa_be_a64_stage_slot_off/2, xa_be_a64_stage_argv_off/2, xa_be_a64_emit/2, xa_be_a64_emit_cold/2, xa_be_a64_new_lbl/2, xa_be_a64_new_data_lbl/2, xa_be_a64_emit_imm64/3, xa_be_a64_emit_add_off/5, xa_be_a64_emit_load_off/6, xa_be_a64_emit_store_off/6, xa_be_a64_emit_bitm/7, xa_be_a64_op_gpr_id/1, xa_be_a64_op_fpr_id/1, xa_be_a64_pick_temp_loop/2, xa_be_a64_pick_gpr_temp/1, xa_be_a64_pick_fpr_temp/1, xa_be_a64_load_gpr/3, xa_be_a64_store_gpr/3, xa_be_a64_load_fpr/4, xa_be_a64_fpr_save_st/5, xa_be_a64_fpr_rest_st/5, xa_be_a64_store_fpr/4, xa_be_a64_mov_xloc/4, xa_be_a64_resolve_parcopy_fast/1, xa_be_a64_emit_parcopy_movs/3, xa_be_a64_emit_static_f64_box/3, xa_be_a64_emit_raw_str_data/3, xa_be_a64_raw_str_align_ok_p/1, xa_be_a64_bclo_align_ok_p/0, xa_be_a64_emit_byte_list_data/2, xa_be_a64_emit_i64_list_data/2, xa_be_a64_emit_i32_list_data/2, xa_be_a64_load_const_reg/5, xa_be_a64_vreg_loc/4, xa_be_a64_load_op_gpr/8, xa_be_a64_load_op_fpr_with_tmp/8, xa_be_a64_load_op_fpr/7, xa_be_a64_store_const_xloc/5, xa_be_a64_move_op_to_xloc/8, xa_be_a64_mir_use_kind/1, xa_be_a64_mir_mk_use_cfg/4, xa_be_a64_rep_fp_simd_p/1, xa_be_a64_mir_add_uses_nofixed/4, xa_be_a64_mir_add_uses_raw/9, xa_be_a64_mir_build_defs_loop/11, xa_be_a64_mir_build_defs/10, xa_be_a64_alloc_const_fast_p/1, xa_be_a64_mir_inst/5, xa_be_a64_collect_clo_self_insts/5, xa_be_a64_collect_clo_self_blks/5, xa_be_a64_mir_insts_loop/8, xa_be_a64_mir_insts_rev/9, xa_be_a64_mir_blocks_loop/14, xa_be_a64_any_handler_blk_p/3, xa_be_a64_build_mir/2, xa_be_a64_save_regs_onto_gc/3, xa_be_a64_init_nil_slots_loop/3, xa_be_a64_init_nil_quads/3, xa_be_a64_init_nil_slots/3, xa_be_a64_root_reg_offs/3, xa_be_a64_save_raw_pairs/3, xa_be_a64_restore_roots_counted/3, xa_be_a64_restore_raw_pairs/3, xa_be_a64_emit_prof_entry/2, xa_be_a64_emit_prof_exit/2, xa_be_a64_collect_entry_names/2, xa_be_a64_fn_entry_aliases/2, xa_be_a64_emit_entry_aliases/2, xa_be_a64_sub_sp/2, xa_be_a64_emit_sb_fuel/1, xa_be_a64_emit_stack_guard/2, xa_be_a64_emit_prologue_opts/5, xa_be_a64_emit_epilogue/2, xa_be_a64_extra_arg_slot_ok_p/2, xa_be_a64_entry_param_split/10, xa_be_a64_load_extra_params_loop/3, xa_be_a64_load_extra_params/4, xa_be_a64_clo_self_pairs/4, xa_be_a64_emit_entry_params/8, xa_be_a64_wrap_reg_width/4, xa_be_a64_emit_alu_gpr/11, xa_be_a64_emit_alu_ovf_core/11, xa_be_a64_swap_cc/1, xa_be_a64_cmp_imm_fits_p/1, xa_be_a64_mk_cmp_imm/2, xa_be_a64_emit_cmp_flags_cc/9, xa_be_a64_emit_cmp_flags/8, xa_be_a64_emit_cmp_b1/9, xa_be_a64_emit_shift/10, xa_be_a64_emit_divrem/10, xa_be_a64_emit_addr_add/8, xa_be_a64_load_from_mem/6, xa_be_a64_reg_ok_p/1, xa_be_a64_emit_regoff_load/8, xa_be_a64_emit_load_ex/10, xa_be_a64_emit_load/9, xa_be_a64_load_op_fpr_typed_with_tmp/9, xa_be_a64_load_op_fpr_typed/8, xa_be_a64_store_to_mem/10, xa_be_a64_emit_store/7, xa_be_a64_emit_idx_addr/10, xa_be_a64_zero_disp_p/1, xa_be_a64_disp_imm/1, xa_be_a64_imm_scale/1, xa_be_a64_reg_off_regs_ok_p/2, xa_be_a64_mty_access_size/1, xa_be_a64_emit_loadx_ex/9, xa_be_a64_emit_loadx/8, xa_be_a64_emit_storex/7, xa_be_a64_emit_store_wb/6, xa_be_a64_save_plan_map/2, xa_be_a64_csp_saves/2, xa_be_a64_pairs_max_raw/2, xa_be_a64_plan_max_raw/2, xa_be_a64_emit_csp_saves_cold_onto/3, xa_be_a64_emit_csp_reloads_cold_onto/3, xa_be_a64_emit_csp_scrub_gc_cold_onto/4, xa_be_a64_emit_csp_saves_cold/3, xa_be_a64_emit_csp_restores_cold/3, xa_be_a64_emit_alloc_const_fast/8, xa_be_a64_emit_alloc/11, xa_be_a64_emit_fill_clo_env/4, xa_be_a64_stage_args_loop/8, xa_be_a64_stage_argv_loop/8, xa_be_a64_scrub_stage_slots_loop/4, xa_be_a64_scrub_stage_slots/3, xa_be_a64_emit_clo_new/8, xa_be_a64_split_call_args/10, xa_be_a64_store_extra_call_args_loop/8, xa_be_a64_store_extra_call_args/7, xa_be_a64_load_imm_call_args/6, xa_be_a64_emit_fixed_args_setup/8, xa_be_a64_mv_reg_for_idx/1, xa_be_a64_emit_recv_fill_nil_xlocs/3, xa_be_a64_mv_build_parcopy_1to7/4, xa_be_a64_any_live_in_n_p/2, xa_be_a64_clamp_mv_regs_loop/4, xa_be_a64_mv_off_ok_p/1, xa_be_a64_fp_ret_count_ok_p/1, xa_be_a64_emit_recv_mv_extra_8plus/5, xa_be_a64_drop_first_n/2, xa_be_a64_dsts_need_mv_p/3, xa_be_a64_emit_mv_gpr_recv_core/6, xa_be_a64_vname_live_p/3, xa_be_a64_split_recv_dsts_ex/10, xa_be_a64_split_recv_dsts/9, xa_be_a64_emit_recv_results_ex/6, xa_be_a64_emit_recv_results/5, xa_be_a64_emit_argv_ptr/4, xa_be_a64_args_all_gpr_p/2, xa_be_a64_emit_call_clo_ex/9, xa_be_a64_emit_call_clo/8, xa_be_a64_emit_call_rt_ex/9, xa_be_a64_emit_call_rt/8, xa_be_a64_emit_sp_addr/3, xa_be_a64_ffi_norm_ty/1, xa_be_a64_ffi_param_ty/1, xa_be_a64_ffi_canon_params_loop/3, xa_be_a64_find_extern_params/2, xa_be_a64_ext_arg_tys_loop/4, xa_be_a64_classify_args/3, xa_be_a64_stack_arg_bytes_loop/3, xa_be_a64_emit_ext_stack_args_loop/10, xa_be_a64_ext_reg_pairs_loop/6, xa_be_a64_emit_ext_reg_args/7, xa_be_a64_emit_call_ext/11, xa_be_a64_emit_scrub_list/3, xa_be_a64_find_scrub_locs/2, xa_be_a64_move_stage_to_dsts/7, xa_be_a64_emit_arena_exit/9, xa_be_a64_emit_catch_enter/4, xa_be_a64_emit_fpr_binop/11, xa_be_a64_op_fpr_reg/4, xa_be_a64_emit_fma/10, xa_be_a64_emit_fcvt/9, xa_be_a64_emit_fcmp_flags/7, xa_be_a64_fcmp_single_cc/1, xa_be_a64_emit_fcmp/8, xa_be_a64_emit_atomic/9, xa_be_a64_vec_info/1, xa_be_a64_v_arr_of/1, xa_be_a64_v_mem_wk/1, xa_be_a64_v_src/7, xa_be_a64_v_dst_reg/2, xa_be_a64_v_put/4, xa_be_a64_op_gpr_reg/4, xa_be_a64_v_addr/7, xa_be_a64_emit_v_load/8, xa_be_a64_emit_v_store/7, xa_be_a64_emit_v_broadcast/8, xa_be_a64_simd_lane_step/7, xa_be_a64_simd_lane_loop/8, xa_be_a64_emit_v_lane_op/11, xa_be_a64_v_chk_inst/4, xa_be_a64_v_wide_ty_p/1, xa_be_a64_v_wide_ops_p/2, xa_be_a64_v_neon_mn/2, xa_be_a64_v_op_arr/2, xa_be_a64_emit_v_neon_bin/10, xa_be_a64_emit_v_neon_fma/11, xa_be_a64_emit_v_widen/8, xa_be_a64_emit_v_extract/10, xa_be_a64_v_mask_fold_loop/4, xa_be_a64_emit_v_movemask/8, xa_be_a64_emit_v_neon_reduce/8, xa_be_a64_simd_red_float_step/5, xa_be_a64_simd_red_float_loop/8, xa_be_a64_simd_red_int_loop/8, xa_be_a64_emit_v_reduce/8, xa_be_a64_sys_num/1, xa_be_a64_cmp_op_p/1, xa_be_a64_cmp_op_cc/1, xa_be_a64_emit_select_csel/11, xa_be_a64_sel_arm_kind/4, xa_be_a64_emit_memcpy_unroll/3, xa_be_a64_fold_trunc_imm/2, xa_be_a64_lower_inst/5, xa_be_a64_bref_var_pairs/6, xa_be_a64_bref_edge_movs/3, xa_be_a64_const_edge_args/7, xa_be_a64_edge_has_const_p/1, xa_be_a64_emit_edge_copies_movs/5, xa_be_a64_emit_edge_copies/5, xa_be_a64_emit_jump_to_bref/6, xa_be_a64_load_imm_typed_args/6, xa_be_a64_partition_ret_args/5, xa_be_a64_typed_reg_pairs/7, xa_be_a64_store_mv_extra_typed/7, xa_be_a64_emit_ret/5, xa_be_a64_store_mv_extra/8, xa_be_a64_mv_reg_pairs_typed/7, xa_be_a64_emit_mv_fwd_epilogue/2, xa_be_a64_retguard_code/1, xa_be_a64_emit_tailcall_clo/5, xa_be_a64_emit_switch_arms/9, xa_be_a64_switch_masked_p/4, xa_be_a64_switch_masked_loop/4, xa_be_a64_jtbl_prep_arms/7, xa_be_a64_emit_jtbl_data/5, xa_be_a64_emit_jtbl_tramps/5, xa_be_a64_emit_switch_jtbl/6, xa_be_a64_mk_cond_br/3, xa_be_a64_emit_cond_br_core/9, xa_be_a64_emit_cc_br/8, xa_be_a64_emit_z_br/9, xa_be_a64_emit_fcmp2_br/8, xa_be_a64_count_ops_wl/2, xa_be_a64_count_insts_uses/4, xa_be_a64_count_fn_uses_blks/4, xa_be_a64_pow2_bit_loop/2, xa_be_a64_pow2_bit/1, xa_be_a64_type_bit_width/1, xa_be_a64_bref_var_count_loop/3, xa_be_a64_bref_subst_safe_loop/3, xa_be_a64_bref_subst_safe_p/4, xa_be_a64_bref_subst_args/4, xa_be_a64_bref_subst/3, xa_be_a64_br_cond_only_in_term_p/6, xa_be_a64_match_tbz_br_ex/7, xa_be_a64_match_tbz_br/4, xa_be_a64_lower_tbz_br/9, xa_be_a64_match_tst_br_ex/7, xa_be_a64_match_tst_br/5, xa_be_a64_lower_tst_br/7, xa_be_a64_fusible_br_p_ex/7, xa_be_a64_fusible_br_p/4, xa_be_a64_cmp_zero_arg/2, xa_be_a64_match_shift_cmp_br_ex/7, xa_be_a64_lower_shift_cmp_br/7, xa_be_a64_lower_fused_br/7, xa_be_a64_emit_trap_call/3, xa_be_a64_emit_trap_call_cold/3, xa_be_a64_trap_label/1, xa_be_a64_lower_term/6, xa_be_a64_collect_handler_params/7, xa_be_a64_emit_handler_entry/3, xa_be_a64_bool_join_info/3, xa_be_a64_build_bool_joins/5, xa_be_a64_resolve_bref/3, xa_be_a64_norm_term_bjoin/2, xa_be_a64_fusible_load_zext_p/3, xa_be_a64_ty64_p/1, xa_be_a64_shifted_alu_op/2, xa_be_a64_match_cmp_select/6, xa_be_a64_emit_fused_cmp_select/5, xa_be_a64_match_ubfx/6, xa_be_a64_u64_shr/2, xa_be_a64_match_and_shr_ubfx/6, xa_be_a64_match_shl_rsh_bfx/7, xa_be_a64_emit_fused_bfx/3, xa_be_a64_emit_fused_ubfx/3, xa_be_a64_alu_imm_1insn_p/2, xa_be_a64_match_shift_alu/6, xa_be_a64_emit_fused_shift_alu/3, xa_be_a64_match_mul_addsub/6, xa_be_a64_emit_fused_mul_addsub/3, xa_be_a64_lower_blk_insts/7, xa_be_a64_lower_blks_loop/4, xa_be_a64_partition_cold_order_ex/5, xa_be_a64_partition_cold_order/4, xa_be_a64_alloc_blk_lbls/4, xa_be_a64_chk_fx_p/1, xa_be_a64_chk_reg31_p/1, xa_be_a64_chk_gpr30_p/1, xa_be_a64_chk_cc_p/1, xa_be_a64_chk_one_inst/3, xa_be_a64_chk_v_arr_p/2, xa_be_a64_chk_v_lane_p/2, xa_be_a64_chk_neg_fp_p/1, xa_be_a64_ir_uses_neg_fp_p/1, xa_be_a64_chk_update_x16/2, xa_be_a64_chk_pow2/2, xa_be_a64_chk_rep_bm/4, xa_be_a64_chk_decode_bm/3, xa_be_a64_chk_update_x17/2, xa_be_a64_chk_guard_tail_p/5, xa_be_a64_chk_guard_at_p/2, xa_be_a64_chk_scan_loop/12, xa_be_a64_chk_local_refs/3, xa_be_a64_check_ir_full/5, xa_be_a64_check_ir_opts/4, xa_be_a64_check_ir/3, xa_be_a64_blk_has_fp_get_p/3, xa_be_a64_fn_has_jtbl_or_fp_p/5, xa_be_a64_ins_fp_below_p/2, xa_be_a64_ir_uses_fp_below_p/2, xa_be_a64_patch_prologue_sub_sp/5, xa_be_a64_trim_frame/2, xa_be_a64_call_use_put/3, xa_be_a64_count_gpr_args_fast/3, xa_be_a64_args_gpr_mask/2, xa_be_a64_scan_blk_all/10, xa_be_a64_scan_fn_all/11, xa_be_a64_dss_scan/5, xa_be_a64_dss_any_dead_p/2, xa_be_a64_dss_filter/5, xa_be_a64_dead_slot_stores/4, xa_be_a64_rcs_build_saved/4, xa_be_a64_rcs_known_op_p/1, xa_be_a64_rcs_check/3, xa_be_a64_rcs_mask_sr/3, xa_be_a64_rcs_split_blks/11, xa_be_a64_rcs_blk_live_out/8, xa_be_a64_rcs_live_sweep/6, xa_be_a64_rcs_live_solve/6, xa_be_a64_rcs_ban_entry_live/3, xa_be_a64_rcs_upd_interf/7, xa_be_a64_rcs_interf_blk/5, xa_be_a64_rcs_interf_blks/7, xa_be_a64_rcs_pick_free/2, xa_be_a64_rcs_assign/5, xa_be_a64_rcs_r/2, xa_be_a64_rcs_subst_ins/2, xa_be_a64_rcs_rewrite/4, xa_be_a64_rcs_uses_fp_sp_lr_p/1, xa_be_a64_rcs_skip_subsp/1, xa_be_a64_rcs_can_strip_frame_p/2, xa_be_a64_rcs_strip_frame/3, xa_be_a64_remap_callee_saved/5, xa_be_a64_sw_nil_quad_p/1, xa_be_a64_sw_x16_pro_store_p/1, xa_be_a64_sw_take_nil_quads/2, xa_be_a64_sw_split_pro/8, xa_be_a64_sw_pure_info/1, xa_be_a64_sw_in_fn_lbl_p/1, xa_be_a64_sw_br_info/1, xa_be_a64_sw_map_src/3, xa_be_a64_sw_subst_r6/4, xa_be_a64_sw_cs_reads_ok_r6/4, xa_be_a64_sw_cs_reads_ok_p/3, xa_be_a64_sw_pick_ren/2, xa_be_a64_sw_ren_restores/3, xa_be_a64_sw_prefix_cands/8, xa_be_a64_sw_parse_epi/5, xa_be_a64_sw_collect_epi_lbls/2, xa_be_a64_sw_parse_exit_body/4, xa_be_a64_sw_scratch_dead_bl_p/3, xa_be_a64_sw_lbl_scratch_dead_p/3, xa_be_a64_sw_parse_split_exit/5, xa_be_a64_sw_collect_all_exits/3, xa_be_a64_sw_parse_exit2/7, xa_be_a64_sw_collect_exit2s/4, xa_be_a64_sw_parse_inv_split/7, xa_be_a64_sw_scan_exits/12, xa_be_a64_sw_srcs_unclob_r6/5, xa_be_a64_sw_ren_tr_mask/3, xa_be_a64_sw_exit_ren_restores/4, xa_be_a64_sw_ren_del_dst/3, xa_be_a64_sw_subst_body_r6/7, xa_be_a64_sw_subst_body_ex/6, xa_be_a64_sw_subst_exit_body/5, xa_be_a64_sw_cs_srcs_unclob_p/4, xa_be_a64_sw_build_direct_stub/5, xa_be_a64_sw_build_flat_steps/5, xa_be_a64_sw_build_steps/5, xa_be_a64_sw_build_stub_r6/6, xa_be_a64_sw_build_stub/5, xa_be_a64_sw_scratch_dead_p/3, xa_be_a64_sw_scan_prefix_r6/15, xa_be_a64_sw_emit_flat_steps/4, xa_be_a64_sw_emit_steps/6, xa_be_a64_sw_retarget_br/2, xa_be_a64_sw_rewrite_pfx/11, xa_be_a64_sw_dead_lbls/6, xa_be_a64_sw_drop_dead_exits/4, xa_be_a64_sw_scan_pure_loop/6, xa_be_a64_sw_find_lbl_tail/2, xa_be_a64_sw_classify_loop_tgts/9, xa_be_a64_sw_alloc_lbl_map/4, xa_be_a64_sw_clone_loop_insns/3, xa_be_a64_sw_emit_loop_exits/6, xa_be_a64_sw_emit_loop_frs/4, xa_be_a64_sw_try_pure_loop/7, xa_be_a64_tco_fn_ok_p/3, xa_be_a64_tco_match_epi/5, xa_be_a64_tco_collect_epis/2, xa_be_a64_tco_rewrite/4, xa_be_a64_peep_sibling_tco/4, xa_be_a64_ccsw_cold_callee_p/1, xa_be_a64_ccsw_reads_flags_p/1, xa_be_a64_ccsw_setup_ok_p/4, xa_be_a64_ccsw_parse_cold_blk/8, xa_be_a64_ccsw_match_hot_epi/2, xa_be_a64_ccsw_partition/5, xa_be_a64_ccsw_rt_arg_mask/1, xa_be_a64_ccsw_items_mask/3, xa_be_a64_ccsw_insns_mask/3, xa_be_a64_ccsw_entry_copies/2, xa_be_a64_ccsw_cs_list/3, xa_be_a64_ccsw_assign/5, xa_be_a64_ccsw_solve_cold_lives/5, xa_be_a64_ccsw_find_bl_live/3, xa_be_a64_ccsw_extract_bl_lives/7, xa_be_a64_ccsw_cold_lbl_set/2, xa_be_a64_ccsw_slot_pairs/5, xa_be_a64_ccsw_emit_saves/2, xa_be_a64_ccsw_emit_loads/2, xa_be_a64_ccsw_emit_nils/3, xa_be_a64_ccsw_subst_list/3, xa_be_a64_ccsw_emit_bridge_a/7, xa_be_a64_ccsw_emit_items/9, xa_be_a64_cold_call_sw/6, xa_be_a64_shrink_wrap/5, xa_be_a64_jtbl_reg_bref/5, xa_be_a64_jtbl_reg_arms/5, xa_be_a64_collect_jtbl_blks/7, xa_be_a64_find_shared_epi/7, xa_be_a64_emit_fn_body_ex/16, xa_be_a64_emit_fn_body/14, xa_be_a64_sv_scan_blks/5, xa_be_a64_sv_init_loop/4, xa_be_a64_sv_deps_ok_p/2, xa_be_a64_sv_prune_pass/4, xa_be_a64_sv_fixpoint/2, xa_be_a64_compute_sv_lbls/2, xa_be_a64_peep_final_reloads/3, xa_be_a64_compile_fn_with_tgt_sv/8, xa_be_a64_compile_fn_with_tgt/7, xa_be_a64_compile_fn_opts/6, xa_be_a64_compile_fn/5, xa_be_a64_build_data_map_loop/2, xa_be_a64_compile_mod_loop_with_tgt/8, xa_be_a64_compile_mod_loop_opts/7, xa_be_a64_compile_mod_loop/6, xa_be_a64_cmod_chunk_init/2, xa_be_a64_cmod_merge_final/10, xa_be_a64_par_take_drop/3, xa_be_a64_par_merge_intern/2, xa_be_a64_par_split_tasks_sv/14, xa_be_a64_par_split_tasks/13, xa_be_a64_par_compile_chunk/1, xa_be_a64_par_merge_res/14, xa_be_a64_compile_mod_par/6, xa_be_a64_compile_fns_packed_loop_sv/9, xa_be_a64_compile_fns_packed_loop/8, xa_be_a64_par_compile_packed_chunk/1, xa_be_a64_par_merge_packed_res/14, xa_be_a64_compile_mod_packed_par/6, xa_be_a64_ast_sv_builtin_p/1, xa_be_a64_ast_sv_push_cond/3, xa_be_a64_ast_sv_push_case/3, xa_be_a64_ast_sv_push_all/3, xa_be_a64_ast_sv_expr_loop/4, xa_be_a64_ast_sv_init/5, xa_be_a64_compute_ast_sv_lbls/3, xa_be_a64_split_fused_chunks_loop/13, xa_be_a64_dedup_refs_loop/3, xa_be_a64_par_fused_chunk_loop/17, xa_be_a64_par_fused_chunk/1, xa_be_a64_par_merge_fused_res/17, xa_be_a64_compile_mod_par_opts/7, xa_be_a64_compile_mod_full_opts/7, xa_be_a64_compile_mod_opts/5, xa_be_a64_compile_mod/4, xa_be_a64_cmod_set_data/2, xa_be_a64_cmod_reset_code/1, xa_be_a64_x86data_to_a64_loop/2, xa_be_a64_flatten_irs/2, xa_be_a64_rt_str_data/2, xa_be_a64_rt_cstr_data/2, xa_be_a64_rt_bclo_data_loop/4, xa_be_a64_rt_data_strs/0, xa_be_a64_rt_data_globals_base/0, xa_be_a64_rt_data_globals/0, xa_be_a64_rt_jsym_strs_loop/3, xa_be_a64_rt_jsym_ents_loop/3, xa_be_a64_rt_jit_symtab_data/1, xa_be_a64_rt_data_for_opts/2, xa_be_a64_rt_data_pal/1, xa_be_a64_rt_data_for/1, xa_be_a64_rt_data/0, xa_be_a64_tramp_start_ir/0, xa_be_a64_tramp_core_ir/0, xa_be_a64_tramp_try_ir/0, xa_be_a64_tramp_try_ir_opts/1, xa_be_a64_tramp_try_ffi_unwind/0, xa_be_a64_tramp_try_ir_a/0, xa_be_a64_tramp_try_ir_b/0, xa_be_a64_tramp_try_ir_c/0, xa_be_a64_tramp_sb_ir/0, xa_be_a64_trampoline_ir/0, xa_be_a64_init_syms_loop/3, xa_be_a64_init_bigs_loop/3, xa_be_a64_q_list_split/2, xa_be_a64_f64_two64/0, xa_be_a64_f64_ldexp/2, xa_be_a64_f64_scale_step/4, xa_be_a64_f64_to_bits/1, xa_be_a64_q_init_vec_loop/6, xa_be_a64_q_init_list_loop/6, xa_be_a64_init_qmap/5, xa_be_a64_init_qlist/5, xa_be_a64_init_qval/5, xa_be_a64_init_quotes_loop/4, xa_be_a64_init_program_ir_as/5, xa_be_a64_init_program_ir/3, xa_be_a64_shake_add_clo_ref/2, xa_be_a64_shake_fn_refs_inst/2, xa_be_a64_shake_fn_refs_term/2, xa_be_a64_shake_scan_insts/4, xa_be_a64_shake_scan_blks/4, xa_be_a64_shake_scan_mod_fns/2, xa_be_a64_shake_reg_aliases/3, xa_be_a64_shake_build_rt_maps/4, xa_be_a64_shake_worklist/4, xa_be_a64_shake_filter_fns/3, xa_be_a64_shake_rt_fns/3, xa_be_a64_collect_bclo_flbls/3, xa_be_a64_merge_bclos_loop/3, xa_be_a64_merge_bclos/2, xa_be_a64_collect_lbls_into/2, xa_be_a64_extra_roots/3, xa_be_a64_unused_jit_cli_stubs/1, xa_be_a64_collect_sdefs_into/2, xa_be_a64_collect_chunks_lbls/2, xa_be_a64_finish_elf_from_user_opts/8, xa_be_a64_finish_elf_from_user/7, xa_be_a64_merge_top_fused/3, xa_be_a64_shake_rt_for/3, xa_be_a64_build_elf_from_air_opts/8, xa_be_a64_build_elf_from_air/5, xa_be_a64_compile_elf_packed/1, xa_be_a64_compile_to_elf_file/2, xa_be_a64_jit_ext_tbl/2, xa_be_a64_jit_lookup_ext/2, xa_be_a64_jit_emit_mov64_onto/3, xa_be_a64_jit_add_veneer/5, xa_be_a64_jit_rewrite_code/7, xa_be_a64_jit_rewrite_data/4, xa_be_a64_emit_jit/4, xa_be_a64_compile_jit_from_cmod/3, xa_be_a64_compile_jit/3, xa_be_a64_compile_jit_sandbox/4, xa_be_a64_xao_widen_ext_bcond/3, xa_be_a64_enc_text_xao_bcond_far/6, xa_be_a64_enc_text_xao_cbz_far/7, xa_be_a64_enc_text_xao_tbz_far/8, xa_be_a64_enc_text_xao_loop/6, xa_be_a64_enc_text_xao_chs/1, xa_be_a64_enc_text_xao/1, xa_be_a64_enc_text_xao_bin/1, xa_be_a64_enc_data_xao_loop/5, xa_be_a64_enc_data_xao/1, xa_be_a64_enc_data_xao_bin/1, xa_be_a64_tramp_save_regs/3, xa_be_a64_tramp_load_regs/3, xa_be_a64_tramp_reg_pairs/4, xa_be_a64_tramp_save_tc_loop/3, xa_be_a64_tramp_restore_tc_loop/3, xa_be_a64_tramp_tc_specs/0, xa_be_a64_tramp_init_gc_slots/3, xa_be_a64_tramp_marshal_args_cls/5, xa_be_a64_tramp_load_alien_args/3, xa_be_a64_tramp_marshal_ret/3, xa_be_a64_tramp_zero_ret/2, xa_be_a64_tramp_sa_tc_onto/3, xa_be_a64_emit_c_tramp_core/6, xa_be_a64_emit_export_c_tramp_lbl_opts/5, xa_be_a64_emit_export_c_tramp_lbl/4, xa_be_a64_emit_callback_tramps_loop/5, xa_be_a64_emit_callback_tramps/4, xa_be_a64_emit_export_c_tramp/3, xa_be_a64_emit_lib_lifecycle_wrappers/1, xa_be_a64_emit_pthread_start_tramp/0, xa_be_a64_emit_darwin_main_sized/3, xa_be_a64_emit_darwin_main/2, xa_be_a64_emit_linux_c_main/2, xa_be_a64_ir_has_op_p/2, xa_be_a64_ir_has_exact_op_p/2, xa_be_a64_ir_index_exact/3, xa_be_a64_ir_index_op/3, xa_be_a64_ir_count_op_loop/3, xa_be_a64_ir_has_lbl_def_p/2, xa_be_a64_ir_has_lbl_ref_p/2, xa_be_a64_selftest_src/0, xa_be_a64_selftest_priv_src/0, xa_be_a64_far_unconditional_selftest/0, xa_be_a64_packed_far_unconditional_selftest/0, xa_be_a64_neon_enc_table/0, xa_be_a64_neon_bad_forms/0, xa_be_a64_neon_enc_loop/2, xa_be_a64_neon_bad_loop/2, xa_be_a64_ins_match_p/2, xa_be_a64_ir_match_p/2, xa_be_a64_neon_cat_irs/2, xa_be_a64_neon_missing_loop/3, xa_be_a64_neon_selftest_src/0, xa_be_a64_neon_lower_pats/0, xa_be_a64_neon_lower_check/1, xa_be_a64_neon_selftest/0, xa_be_a64_jtbl_arms_text/4, xa_be_a64_ir_has_cmp_i_p/2, xa_be_a64_p4_codegen_selftest/0, xa_be_a64_r2_codegen_selftest/0, xa_be_a64_r3_codegen_selftest/0, xa_be_a64_r5_local_peep_selftest/0, xa_be_a64_pcmix_seed/4, xa_be_a64_pcmix_init/4, xa_be_a64_pcmix_sim/3, xa_be_a64_pcmix_check/4, xa_be_a64_pcmix_run/2, xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_selftest/0]).
+-export([xa_be_a64_fixnum_fits/1, xa_be_a64_i32_fits/1, xa_be_a64_align_up/2, xa_be_a64_max2/2, xa_be_a64_op_sym/1, xa_be_a64_op_str/1, xa_be_a64_in_list_p/2, xa_be_a64_join_errs_loop/2, xa_be_a64_join_errs/1, xa_be_a64_hex_digit/1, xa_be_a64_parse_hex_loop/4, xa_be_a64_u64_to_i64/1, xa_be_a64_parse_hex_i64/1, xa_be_a64_float_special_bits/1, xa_be_a64_norm_qval_push_vec/4, xa_be_a64_norm_qval_map_alist/3, xa_be_a64_norm_qval_loop/2, xa_be_a64_norm_qval_take/4, xa_be_a64_norm_qval/1, xa_be_a64_fn_lbl/2, xa_be_a64_clo_lbl/2, xa_be_a64_fn_arity/2, xa_be_a64_vec_to_list_loop/4, xa_be_a64_vec_to_list/1, xa_be_a64_cc_code/1, xa_be_a64_invert_cc/1, xa_be_a64_chk_reg31/2, xa_be_a64_chk_u/3, xa_be_a64_chk_s/4, xa_be_a64_u32/1, xa_be_a64_movw_word/4, xa_be_a64_dproc2_word/4, xa_be_a64_dproc2_sh_word/5, xa_be_a64_dproc3_word/5, xa_be_a64_imm12_word/4, xa_be_a64_bitm_word/6, xa_be_a64_ldst_unscaled_word/4, xa_be_a64_ldst_reg_word/5, xa_be_a64_ldst_scaled_word/5, xa_be_a64_pair_word/5, xa_be_a64_v_arr_bits/2, xa_be_a64_v_fp_arr_bits/1, xa_be_a64_v_arr_ebits/1, xa_be_a64_v_across_bits/1, xa_be_a64_v_shr_word/5, xa_be_a64_v_imm5/2, xa_be_a64_v_copy_word/5, xa_be_a64_lookup_lbl/3, xa_be_a64_adrp_words_addr/3, xa_be_a64_adrp_words/4, xa_be_a64_adrp_add_words_addr/4, xa_be_a64_adrp_add_words/5, xa_be_a64_adrp_ldr_words_addr/3, xa_be_a64_adrp_ldr_words/4, xa_be_a64_adrp_str_words_addr/4, xa_be_a64_adrp_str_words/5, xa_be_a64_branch_delta_word/3, xa_be_a64_branch_word/4, xa_be_a64_bcond_word/4, xa_be_a64_bcond_far_words/4, xa_be_a64_cbz_word/5, xa_be_a64_cbz_far_words/5, xa_be_a64_tbz_word/6, xa_be_a64_tbz_far_words/6, xa_be_a64_inst_word/3, xa_be_a64_u64_chunks/1, xa_be_a64_count_eq/3, xa_be_a64_emit_imm64_movk_loop/6, xa_be_a64_emit_imm64_onto/3, xa_be_a64_fx_ctz_shift/2, xa_be_a64_fx_ones_len/2, xa_be_a64_encode_bm_u32/1, xa_be_a64_encode_bm_neg32/1, xa_be_a64_bitmask_match_loop/2, xa_be_a64_count_ones_u64/2, xa_be_a64_encode_bitmask_sub_one/4, xa_be_a64_encode_bitmask_sub/2, xa_be_a64_encode_bitmask/1, xa_be_a64_bm0_op/1, xa_be_a64_emit_bitm_op_onto/7, xa_be_a64_emit_add_off_onto/5, xa_be_a64_ld_unscaled_op/1, xa_be_a64_st_unscaled_op/1, xa_be_a64_ld_scaled_op/1, xa_be_a64_st_scaled_op/1, xa_be_a64_wk_scale/1, xa_be_a64_off_direct_p/2, xa_be_a64_emit_load_off_onto/6, xa_be_a64_emit_store_off_onto/6, xa_be_a64_align_pad/2, xa_be_a64_data_form_p/1, xa_be_a64_bind_pending/4, xa_be_a64_form_size/2, xa_be_a64_layout_loop/5, xa_be_a64_widen_bcond_loop/6, xa_be_a64_has_oob_tbz_p/4, xa_be_a64_layout_code_fixpoint/3, xa_be_a64_encode_loop/5, xa_be_a64_push_ehdr/3, xa_be_a64_push_phdr/7, xa_be_a64_emit_elf/3, xa_be_a64_obj_push_u32/2, xa_be_a64_obj_push_u64/2, xa_be_a64_obj_push_zeros/2, xa_be_a64_obj_push_str/4, xa_be_a64_obj_opt/3, xa_be_a64_obj_ext_set/2, xa_be_a64_obj_bss_map/2, xa_be_a64_obj_sym_kind/5, xa_be_a64_obj_ldst_info/2, xa_be_a64_obj_collect_defs/6, xa_be_a64_obj_collect_bss_defs/3, xa_be_a64_obj_resolve_globals/5, xa_be_a64_obj_encode_code/10, xa_be_a64_obj_encode_data/8, xa_be_a64_emit_obj_bundle/7, xa_be_a64_peep_nop_p/1, xa_be_a64_peep_al_get/2, xa_be_a64_peep_al_has_copy_p/2, xa_be_a64_peep_al_del_copy_loop/3, xa_be_a64_peep_al_del_copy/3, xa_be_a64_peep_al_has_and_p/2, xa_be_a64_peep_al_del_and_loop/3, xa_be_a64_peep_al_del_and/3, xa_be_a64_peep_al_has_slot_reg_p/2, xa_be_a64_peep_al_del_slot_reg_loop/3, xa_be_a64_peep_al_del_slot_reg/3, xa_be_a64_peep_al_has_slot_off_p/2, xa_be_a64_peep_al_del_slot_off_loop/3, xa_be_a64_peep_al_del_slot_off/3, xa_be_a64_peep_al_del_slot_overlap/4, xa_be_a64_peep_local_lbl_p/1, xa_be_a64_peep_count_refs/2, xa_be_a64_peep_first_nonlbl/1, xa_be_a64_peep_build_jmp_map_ex/4, xa_be_a64_peep_build_jmp_map/3, xa_be_a64_peep_resolve_jmp/3, xa_be_a64_peep_rewrite_jmps/3, xa_be_a64_peep_thread_jmps/1, xa_be_a64_peep_strip_unref_lbls_loop/3, xa_be_a64_peep_has_unref_lbl_p/2, xa_be_a64_peep_strip_unref_lbls/2, xa_be_a64_peep_skip_unref_lbls/2, xa_be_a64_peep_flag_sink_p/1, xa_be_a64_peep_flag_reader_p/1, xa_be_a64_peep_flags_dead_next_p/3, xa_be_a64_peep_flags_dead_blk_p/3, xa_be_a64_peep_flags_dead_both_p/3, xa_be_a64_peep_ret1_body_p/3, xa_be_a64_peep_label_info_ex/6, xa_be_a64_peep_label_info/4, xa_be_a64_peep_load_rx_info/1, xa_be_a64_peep_store_rx_info/1, xa_be_a64_peep_fp_rx_op_p/1, xa_be_a64_peep_load_wk/1, xa_be_a64_peep_fold_add_load/2, xa_be_a64_peep_invert_br/2, xa_be_a64_peep_br_tgt/1, xa_be_a64_peep_leading_lbl_p/2, xa_be_a64_peep_kills_gpr_p/2, xa_be_a64_peep_fold_mov_op/3, xa_be_a64_peep_not_reads_gpr_p/2, xa_be_a64_peep_gpr_dead_in_p/3, xa_be_a64_peep_fold_mov_mem/4, xa_be_a64_peep_try_retarget/2, xa_be_a64_peep_fold_add_add/2, xa_be_a64_peep_fold_mul_add/2, xa_be_a64_peep_sh_op/2, xa_be_a64_peep_fold_shift_alu/2, xa_be_a64_peep_al_has_ext_p/2, xa_be_a64_peep_al_del_ext_loop/3, xa_be_a64_peep_al_del_ext/3, xa_be_a64_peep_movz_ext/2, xa_be_a64_peep_movn_ext/2, xa_be_a64_peep_cp_reg/2, xa_be_a64_peep_copy_prop/2, xa_be_a64_peep_join_ext/2, xa_be_a64_peep_reg_ext/2, xa_be_a64_peep_op_ext/1, xa_be_a64_peep_ext_redundant_p/3, xa_be_a64_peep_mem_info/1, xa_be_a64_peep_try_pair_ldst/2, xa_be_a64_peep_pure_reg_mid_p/1, xa_be_a64_peep_mid_reads_p/2, xa_be_a64_peep_pair_ldst/2, xa_be_a64_peep_single_gpr_def_p/1, xa_be_a64_peep_trim_acc_lbl/2, xa_be_a64_peep_fold_addr_rx/3, xa_be_a64_peep_fold_mov_cmp_br/4, xa_be_a64_peep_rt_sv_p/1, xa_be_a64_peep_csig_kill/2, xa_be_a64_peep_fpd_set/3, xa_be_a64_peep_fpd_src_p/2, xa_be_a64_peep_fpd_alu1_p/4, xa_be_a64_peep_fpd_lbl_in/2, xa_be_a64_peep_fpd_step/4, xa_be_a64_peep_fpd_store_hit_p/2, xa_be_a64_peep_fpd_esc_data_p/3, xa_be_a64_peep_fpd_escape_p/2, xa_be_a64_peep_fpd_addr_lbls/2, xa_be_a64_peep_fpd_join/3, xa_be_a64_peep_fpd_scan/5, xa_be_a64_peep_fpd_fix/4, xa_be_a64_peep_fpd_env/2, xa_be_a64_peep_branch_select/3, xa_be_a64_peep_al_isect/3, xa_be_a64_peep_const_isect/3, xa_be_a64_peep_al_has_key_p/2, xa_be_a64_peep_al_del_key_loop/3, xa_be_a64_peep_al_del_key/2, xa_be_a64_peep_kt_kill/2, xa_be_a64_peep_kt_set/4, xa_be_a64_peep_tag_keep_cs/2, xa_be_a64_peep_kt_bl/1, xa_be_a64_peep_reg_ue_p/3, xa_be_a64_peep_x16_ue_p/2, xa_be_a64_peep_x16_dead_tail_p/3, xa_be_a64_peep_eval_cmp_cc/3, xa_be_a64_peep_range_skip_b/2, xa_be_a64_peep_fold_range/6, xa_be_a64_peep_record_edge/10, xa_be_a64_peep_refine_bcond/4, xa_be_a64_peep_run_r6/15, xa_be_a64_peep_run_loop/16, xa_be_a64_peep_run/11, xa_be_a64_peep_gbit/1, xa_be_a64_str_pfx_loop/4, xa_be_a64_str_pfx_p/2, xa_be_a64_peep_aligned8_lbl_p/1, xa_be_a64_peep_noreturn_trap_p/1, xa_be_a64_peep_bl_use/4, xa_be_a64_peep_live_ud/4, xa_be_a64_peep_pure_dce_p/1, xa_be_a64_peep_retargetable_p/1, xa_be_a64_peep_split_blks/13, xa_be_a64_peep_blk_live_out/8, xa_be_a64_peep_live_sweep/6, xa_be_a64_peep_live_all29/2, xa_be_a64_peep_live_solve/6, xa_be_a64_peep_retgt_barrier_p/1, xa_be_a64_peep_fix_lout/4, xa_be_a64_peep_rev_prepend/2, xa_be_a64_peep_has_retgt_mov_p/3, xa_be_a64_peep_find_retgt_mov/10, xa_be_a64_peep_pref_no_touch_p/5, xa_be_a64_peep_shift_kind/1, xa_be_a64_peep_bwd_fold_add_mem/3, xa_be_a64_peep_c_free_cc_p/1, xa_be_a64_peep_c_free_readers_p/4, xa_be_a64_peep_bwd_fuse2/6, xa_be_a64_peep_bwd_fuse_cset_cmp/4, xa_be_a64_peep_pure_cmp_p/1, xa_be_a64_peep_zload_top/1, xa_be_a64_peep_bwd_fold_addr_middle/4, xa_be_a64_peep_bwd_fuse3/5, xa_be_a64_peep_bwd_blk/9, xa_be_a64_peep_bwd_all/8, xa_be_a64_peep_sink_scan/4, xa_be_a64_peep_sink_find/10, xa_be_a64_peep_splice_fwd/3, xa_be_a64_peep_sink_collect/11, xa_be_a64_peep_sink_apply/3, xa_be_a64_peep_sink_movz/6, xa_be_a64_peep_dce_retarget/3, xa_be_a64_mv_prescan/2, xa_be_a64_mv_split/7, xa_be_a64_mv_nonfp_store_p/1, xa_be_a64_mv_fwd_blk/5, xa_be_a64_mv_leading_bad_p/2, xa_be_a64_mv_build_preds/5, xa_be_a64_mv_fwd_sum/3, xa_be_a64_mv_all_preds_t_p/2, xa_be_a64_mv_fwd_init/5, xa_be_a64_mv_fwd_sweep/6, xa_be_a64_mv_fwd_solve/6, xa_be_a64_mv_fwd_rewrite/4, xa_be_a64_mv_bwd_blk/5, xa_be_a64_mv_bwd_lout/3, xa_be_a64_mv_bwd_sweep/5, xa_be_a64_mv_bwd_solve/5, xa_be_a64_mv_bwd_emit/5, xa_be_a64_mv_flatten_blks/2, xa_be_a64_peep_mvclr_opt/2, xa_be_a64_peep_loop_test/3, xa_be_a64_peep_loop_latch/5, xa_be_a64_peep_rotate_loops/2, xa_be_a64_peep_strip_dead_blks/1, xa_be_a64_peephole_core_sv/5, xa_be_a64_peephole_core/4, xa_be_a64_peephole_ex/3, xa_be_a64_peephole/1, xa_be_a64_stream_new/2, xa_be_a64_push_nop_words/2, xa_be_a64_fn_collect_str_lbls/2, xa_be_a64_fn_has_ext_br_p/2, xa_be_a64_fn_widen_ext_br_loop/3, xa_be_a64_fn_widen_ext_br/3, xa_be_a64_fn_bind_pending/6, xa_be_a64_fn_layout_loop/7, xa_be_a64_fn_has_oob_tbz_p/5, xa_be_a64_fn_widen_bcond_loop/7, xa_be_a64_fn_layout_fixpoint/5, xa_be_a64_fn_enc_rel_br/8, xa_be_a64_fn_encode_loop/8, xa_be_a64_stream_add_fn_ir/3, xa_be_a64_stream_finish_chunk/1, xa_be_a64_shift_sdefs/3, xa_be_a64_shift_chunks_loop/5, xa_be_a64_resolve_rels_loop/4, xa_be_a64_push_resolved_chunks/3, xa_be_a64_par_merge_packed_opts/4, xa_be_a64_link_acr_packed/3, xa_be_a64_par_merge_packed/3, xa_be_a64_norm_raw_form/1, xa_be_a64_norm_raw_forms/2, xa_be_a64_emit_raw_elf/1, xa_be_a64_emit_raw_elf_nfs/1, xa_be_a64_emit_air_raw_elf/1, xa_be_a64_c_clobbers/0, xa_be_a64_rt_variadic_p/1, xa_be_a64_rt_nogc_p/1, xa_be_a64_rt_fixed_arity_1/1, xa_be_a64_rt_fixed_arity_2/1, xa_be_a64_rt_abi/1, xa_be_a64_gpr_id/1, xa_be_a64_fpr_id/1, xa_be_a64_fr_counted_p/1, xa_be_a64_fr_frameless_p/1, xa_be_a64_fr_n_gc_ra/1, xa_be_a64_fr_max_stage/1, xa_be_a64_fr_n_tot/1, xa_be_a64_fr_stage_start/1, xa_be_a64_fr_saved_roots/1, xa_be_a64_fr_saved_raw_offs/1, xa_be_a64_fr_saved_rawsave/1, xa_be_a64_fr_saved_fpsave/1, xa_be_a64_fr_raw_map/1, xa_be_a64_fr_tmp0/1, xa_be_a64_fr_tmp1/1, xa_be_a64_fr_tmp2/1, xa_be_a64_fr_tmp3/1, xa_be_a64_fr_tot_below/1, xa_be_a64_fr_vrep_m/1, xa_be_a64_fr_has_simd/1, xa_be_a64_fr_live_m/1, xa_be_a64_fr_prof_fid/1, xa_be_a64_fr_prof_off/1, xa_be_a64_fr_alloca_base/1, xa_be_a64_fr_alloca_map/1, xa_be_a64_fr_pos_after_prof/1, xa_be_a64_fr_xloc_map/1, xa_be_a64_attr_flag_p/2, xa_be_a64_switch_jtbl_scan/4, xa_be_a64_switch_jtbl_info/2, xa_be_a64_scan_raw_slots/6, xa_be_a64_vregs_has_simd_p/3, xa_be_a64_split_raw_slots/5, xa_be_a64_map_16b_slots/3, xa_be_a64_map_8b_slots/3, xa_be_a64_extract_root_regs/2, xa_be_a64_map_saved_regs/3, xa_be_a64_count_params_kinds/3, xa_be_a64_count_args_kinds/4, xa_be_a64_fn_has_any_call_p/3, xa_be_a64_blk_has_raw_ext_p/3, xa_be_a64_blks_have_raw_ext_p/3, xa_be_a64_fn_no_tc_p/1, xa_be_a64_insts_have_call_p/3, xa_be_a64_inst_stage_need/1, xa_be_a64_term_stage_need/1, xa_be_a64_blk_max_stage/4, xa_be_a64_fn_max_stage/4, xa_be_a64_movs_need_tmp_p/1, xa_be_a64_parcopies_need_tmp_p/1, xa_be_a64_term_may_use_tmp_p/2, xa_be_a64_fn_uses_tmp_p/4, xa_be_a64_live_vids_map/2, xa_be_a64_scan_blk_frame/6, xa_be_a64_scan_fn_frame/7, xa_be_a64_build_frame_with_scan/6, xa_be_a64_build_frame_opts/5, xa_be_a64_build_frame/4, xa_be_a64_resolve_loc_typed/3, xa_be_a64_resolve_loc/2, xa_be_a64_gc_slot_off/1, xa_be_a64_stage_slot_off/2, xa_be_a64_stage_argv_off/2, xa_be_a64_emit/2, xa_be_a64_emit_cold/2, xa_be_a64_new_lbl/2, xa_be_a64_new_data_lbl/2, xa_be_a64_emit_imm64/3, xa_be_a64_emit_add_off/5, xa_be_a64_emit_load_off/6, xa_be_a64_emit_store_off/6, xa_be_a64_emit_bitm/7, xa_be_a64_op_gpr_id/1, xa_be_a64_op_fpr_id/1, xa_be_a64_pick_temp_loop/2, xa_be_a64_pick_gpr_temp/1, xa_be_a64_pick_fpr_temp/1, xa_be_a64_load_gpr/3, xa_be_a64_store_gpr/3, xa_be_a64_load_fpr/4, xa_be_a64_fpr_save_st/5, xa_be_a64_fpr_rest_st/5, xa_be_a64_store_fpr/4, xa_be_a64_mov_xloc/4, xa_be_a64_resolve_parcopy_fast/1, xa_be_a64_emit_parcopy_movs/3, xa_be_a64_emit_static_f64_box/3, xa_be_a64_emit_raw_str_data/3, xa_be_a64_raw_str_align_ok_p/1, xa_be_a64_bclo_align_ok_p/0, xa_be_a64_emit_byte_list_data/2, xa_be_a64_emit_i64_list_data/2, xa_be_a64_emit_i32_list_data/2, xa_be_a64_load_const_reg/5, xa_be_a64_vreg_loc/4, xa_be_a64_load_op_gpr/8, xa_be_a64_load_op_fpr_with_tmp/8, xa_be_a64_load_op_fpr/7, xa_be_a64_store_const_xloc/5, xa_be_a64_move_op_to_xloc/8, xa_be_a64_mir_use_kind/1, xa_be_a64_mir_mk_use_cfg/4, xa_be_a64_rep_fp_simd_p/1, xa_be_a64_mir_add_uses_nofixed/4, xa_be_a64_mir_add_uses_raw/9, xa_be_a64_mir_build_defs_loop/11, xa_be_a64_mir_build_defs/10, xa_be_a64_alloc_const_fast_p/1, xa_be_a64_mir_inst/5, xa_be_a64_collect_clo_self_insts/5, xa_be_a64_collect_clo_self_blks/5, xa_be_a64_mir_insts_loop/8, xa_be_a64_mir_insts_rev/9, xa_be_a64_mir_blocks_loop/14, xa_be_a64_any_handler_blk_p/3, xa_be_a64_build_mir/2, xa_be_a64_save_regs_onto_gc/3, xa_be_a64_init_nil_slots_loop/3, xa_be_a64_init_nil_quads/3, xa_be_a64_init_nil_slots/3, xa_be_a64_root_reg_offs/3, xa_be_a64_save_raw_pairs/3, xa_be_a64_restore_roots_counted/3, xa_be_a64_restore_raw_pairs/3, xa_be_a64_emit_prof_entry/2, xa_be_a64_emit_prof_exit/2, xa_be_a64_collect_entry_names/2, xa_be_a64_fn_entry_aliases/2, xa_be_a64_emit_entry_aliases/2, xa_be_a64_sub_sp/2, xa_be_a64_emit_sb_fuel/1, xa_be_a64_emit_stack_guard/2, xa_be_a64_emit_prologue_opts/5, xa_be_a64_emit_epilogue/2, xa_be_a64_extra_arg_slot_ok_p/2, xa_be_a64_entry_param_split/10, xa_be_a64_load_extra_params_loop/3, xa_be_a64_load_extra_params/4, xa_be_a64_clo_self_pairs/4, xa_be_a64_emit_entry_params/8, xa_be_a64_wrap_reg_width/4, xa_be_a64_emit_alu_gpr/11, xa_be_a64_emit_alu_ovf_core/11, xa_be_a64_swap_cc/1, xa_be_a64_cmp_imm_fits_p/1, xa_be_a64_mk_cmp_imm/2, xa_be_a64_emit_cmp_flags_cc/9, xa_be_a64_emit_cmp_flags/8, xa_be_a64_emit_cmp_b1/9, xa_be_a64_emit_shift/10, xa_be_a64_emit_divrem/10, xa_be_a64_emit_addr_add/8, xa_be_a64_load_from_mem/6, xa_be_a64_reg_ok_p/1, xa_be_a64_emit_regoff_load/8, xa_be_a64_emit_load_ex/10, xa_be_a64_emit_load/9, xa_be_a64_load_op_fpr_typed_with_tmp/9, xa_be_a64_load_op_fpr_typed/8, xa_be_a64_store_to_mem/10, xa_be_a64_emit_store/7, xa_be_a64_emit_idx_addr/10, xa_be_a64_zero_disp_p/1, xa_be_a64_disp_imm/1, xa_be_a64_imm_scale/1, xa_be_a64_reg_off_regs_ok_p/2, xa_be_a64_mty_access_size/1, xa_be_a64_emit_loadx_ex/9, xa_be_a64_emit_loadx/8, xa_be_a64_emit_storex/7, xa_be_a64_emit_store_wb/6, xa_be_a64_save_plan_map/2, xa_be_a64_csp_saves/2, xa_be_a64_pairs_max_raw/2, xa_be_a64_plan_max_raw/2, xa_be_a64_emit_csp_saves_cold_onto/3, xa_be_a64_emit_csp_reloads_cold_onto/3, xa_be_a64_emit_csp_scrub_gc_cold_onto/4, xa_be_a64_emit_csp_saves_cold/3, xa_be_a64_emit_csp_restores_cold/3, xa_be_a64_emit_alloc_const_fast/8, xa_be_a64_emit_alloc/11, xa_be_a64_emit_fill_clo_env/4, xa_be_a64_stage_args_loop/8, xa_be_a64_stage_argv_loop/8, xa_be_a64_scrub_stage_slots_loop/4, xa_be_a64_scrub_stage_slots/3, xa_be_a64_emit_clo_new/8, xa_be_a64_split_call_args/10, xa_be_a64_store_extra_call_args_loop/8, xa_be_a64_store_extra_call_args/7, xa_be_a64_load_imm_call_args/6, xa_be_a64_emit_fixed_args_setup/8, xa_be_a64_mv_reg_for_idx/1, xa_be_a64_emit_recv_fill_nil_xlocs/3, xa_be_a64_mv_build_parcopy_1to7/4, xa_be_a64_any_live_in_n_p/2, xa_be_a64_clamp_mv_regs_loop/4, xa_be_a64_mv_off_ok_p/1, xa_be_a64_fp_ret_count_ok_p/1, xa_be_a64_emit_recv_mv_extra_8plus/5, xa_be_a64_drop_first_n/2, xa_be_a64_dsts_need_mv_p/3, xa_be_a64_emit_mv_gpr_recv_core/6, xa_be_a64_vname_live_p/3, xa_be_a64_split_recv_dsts_ex/10, xa_be_a64_split_recv_dsts/9, xa_be_a64_emit_recv_results_ex/6, xa_be_a64_emit_recv_results/5, xa_be_a64_emit_argv_ptr/4, xa_be_a64_args_all_gpr_p/2, xa_be_a64_emit_call_clo_ex/9, xa_be_a64_emit_call_clo/8, xa_be_a64_emit_call_rt_ex/9, xa_be_a64_emit_call_rt/8, xa_be_a64_emit_sp_addr/3, xa_be_a64_ffi_norm_ty/1, xa_be_a64_ffi_param_ty/1, xa_be_a64_ffi_canon_params_loop/3, xa_be_a64_find_extern_params/2, xa_be_a64_ext_arg_tys_loop/4, xa_be_a64_classify_args/3, xa_be_a64_stack_arg_bytes_loop/3, xa_be_a64_emit_ext_stack_args_loop/10, xa_be_a64_ext_reg_pairs_loop/6, xa_be_a64_emit_ext_reg_args/7, xa_be_a64_emit_call_ext/11, xa_be_a64_emit_scrub_list/3, xa_be_a64_find_scrub_locs/2, xa_be_a64_move_stage_to_dsts/7, xa_be_a64_emit_arena_exit/9, xa_be_a64_emit_catch_enter/4, xa_be_a64_emit_fpr_binop/11, xa_be_a64_op_fpr_reg/4, xa_be_a64_emit_fma/10, xa_be_a64_emit_fcvt/9, xa_be_a64_emit_fcmp_flags/7, xa_be_a64_fcmp_single_cc/1, xa_be_a64_emit_fcmp/8, xa_be_a64_emit_atomic/9, xa_be_a64_vec_info/1, xa_be_a64_v_arr_of/1, xa_be_a64_v_mem_wk/1, xa_be_a64_v_src/7, xa_be_a64_v_dst_reg/2, xa_be_a64_v_put/4, xa_be_a64_op_gpr_reg/4, xa_be_a64_v_addr/7, xa_be_a64_emit_v_load/8, xa_be_a64_emit_v_store/7, xa_be_a64_emit_v_broadcast/8, xa_be_a64_simd_lane_step/7, xa_be_a64_simd_lane_loop/8, xa_be_a64_emit_v_lane_op/11, xa_be_a64_v_chk_inst/4, xa_be_a64_v_wide_ty_p/1, xa_be_a64_v_wide_ops_p/2, xa_be_a64_v_neon_mn/2, xa_be_a64_v_op_arr/2, xa_be_a64_emit_v_neon_bin/10, xa_be_a64_emit_v_neon_fma/11, xa_be_a64_emit_v_widen/8, xa_be_a64_emit_v_extract/10, xa_be_a64_v_mask_fold_loop/4, xa_be_a64_emit_v_movemask/8, xa_be_a64_emit_v_neon_reduce/8, xa_be_a64_simd_red_float_step/5, xa_be_a64_simd_red_float_loop/8, xa_be_a64_simd_red_int_loop/8, xa_be_a64_emit_v_reduce/8, xa_be_a64_sys_num/1, xa_be_a64_cmp_op_p/1, xa_be_a64_cmp_op_cc/1, xa_be_a64_emit_select_csel/11, xa_be_a64_sel_arm_kind/4, xa_be_a64_emit_memcpy_unroll/3, xa_be_a64_fold_trunc_imm/2, xa_be_a64_lower_inst/5, xa_be_a64_bref_var_pairs/6, xa_be_a64_bref_edge_movs/3, xa_be_a64_const_edge_args/7, xa_be_a64_edge_has_const_p/1, xa_be_a64_emit_edge_copies_movs/5, xa_be_a64_emit_edge_copies/5, xa_be_a64_emit_jump_to_bref/6, xa_be_a64_load_imm_typed_args/6, xa_be_a64_partition_ret_args/5, xa_be_a64_typed_reg_pairs/7, xa_be_a64_store_mv_extra_typed/7, xa_be_a64_emit_ret/5, xa_be_a64_store_mv_extra/8, xa_be_a64_mv_reg_pairs_typed/7, xa_be_a64_emit_mv_fwd_epilogue/2, xa_be_a64_retguard_code/1, xa_be_a64_emit_tailcall_clo/5, xa_be_a64_emit_switch_arms/9, xa_be_a64_switch_masked_p/4, xa_be_a64_switch_masked_loop/4, xa_be_a64_jtbl_prep_arms/7, xa_be_a64_emit_jtbl_data/5, xa_be_a64_emit_jtbl_tramps/5, xa_be_a64_emit_switch_jtbl/6, xa_be_a64_mk_cond_br/3, xa_be_a64_emit_cond_br_core/9, xa_be_a64_emit_cc_br/8, xa_be_a64_emit_z_br/9, xa_be_a64_emit_fcmp2_br/8, xa_be_a64_count_ops_wl/2, xa_be_a64_count_insts_uses/4, xa_be_a64_count_fn_uses_blks/4, xa_be_a64_pow2_bit_loop/2, xa_be_a64_pow2_bit/1, xa_be_a64_type_bit_width/1, xa_be_a64_bref_var_count_loop/3, xa_be_a64_bref_subst_safe_loop/3, xa_be_a64_bref_subst_safe_p/4, xa_be_a64_bref_subst_args/4, xa_be_a64_bref_subst/3, xa_be_a64_br_cond_only_in_term_p/6, xa_be_a64_match_tbz_br_ex/7, xa_be_a64_match_tbz_br/4, xa_be_a64_lower_tbz_br/9, xa_be_a64_match_tst_br_ex/7, xa_be_a64_match_tst_br/5, xa_be_a64_lower_tst_br/7, xa_be_a64_fusible_br_p_ex/7, xa_be_a64_fusible_br_p/4, xa_be_a64_cmp_zero_arg/2, xa_be_a64_match_shift_cmp_br_ex/7, xa_be_a64_lower_shift_cmp_br/7, xa_be_a64_lower_fused_br/7, xa_be_a64_emit_trap_call/3, xa_be_a64_emit_trap_call_cold/3, xa_be_a64_trap_label/1, xa_be_a64_lower_term/6, xa_be_a64_collect_handler_params/7, xa_be_a64_emit_handler_entry/3, xa_be_a64_bool_join_info/3, xa_be_a64_build_bool_joins/5, xa_be_a64_resolve_bref/3, xa_be_a64_norm_term_bjoin/2, xa_be_a64_fusible_load_zext_p/3, xa_be_a64_ty64_p/1, xa_be_a64_shifted_alu_op/2, xa_be_a64_match_cmp_select/6, xa_be_a64_emit_fused_cmp_select/5, xa_be_a64_match_ubfx/6, xa_be_a64_u64_shr/2, xa_be_a64_match_and_shr_ubfx/6, xa_be_a64_match_shl_rsh_bfx/7, xa_be_a64_emit_fused_bfx/3, xa_be_a64_emit_fused_ubfx/3, xa_be_a64_alu_imm_1insn_p/2, xa_be_a64_match_shift_alu/6, xa_be_a64_emit_fused_shift_alu/3, xa_be_a64_match_mul_addsub/6, xa_be_a64_emit_fused_mul_addsub/3, xa_be_a64_lower_blk_insts/7, xa_be_a64_lower_blks_loop/4, xa_be_a64_partition_cold_order_ex/5, xa_be_a64_partition_cold_order/4, xa_be_a64_alloc_blk_lbls/4, xa_be_a64_chk_fx_p/1, xa_be_a64_chk_reg31_p/1, xa_be_a64_chk_gpr30_p/1, xa_be_a64_chk_cc_p/1, xa_be_a64_chk_one_inst/3, xa_be_a64_chk_v_arr_p/2, xa_be_a64_chk_v_lane_p/2, xa_be_a64_chk_neg_fp_p/1, xa_be_a64_ir_uses_neg_fp_p/1, xa_be_a64_chk_update_x16/2, xa_be_a64_chk_pow2/2, xa_be_a64_chk_rep_bm/4, xa_be_a64_chk_decode_bm/3, xa_be_a64_chk_update_x17/2, xa_be_a64_chk_guard_tail_p/5, xa_be_a64_chk_guard_at_p/2, xa_be_a64_chk_scan_loop/12, xa_be_a64_chk_local_refs/3, xa_be_a64_check_ir_full/5, xa_be_a64_check_ir_opts/4, xa_be_a64_check_ir/3, xa_be_a64_blk_has_fp_get_p/3, xa_be_a64_fn_has_jtbl_or_fp_p/5, xa_be_a64_ins_fp_below_p/2, xa_be_a64_ir_uses_fp_below_p/2, xa_be_a64_patch_prologue_sub_sp/5, xa_be_a64_trim_frame/2, xa_be_a64_call_use_put/3, xa_be_a64_count_gpr_args_fast/3, xa_be_a64_args_gpr_mask/2, xa_be_a64_scan_blk_all/10, xa_be_a64_scan_fn_all/11, xa_be_a64_dss_scan/5, xa_be_a64_dss_any_dead_p/2, xa_be_a64_dss_filter/5, xa_be_a64_dead_slot_stores/4, xa_be_a64_rcs_build_saved/4, xa_be_a64_rcs_known_op_p/1, xa_be_a64_rcs_check/3, xa_be_a64_rcs_mask_sr/3, xa_be_a64_rcs_split_blks/11, xa_be_a64_rcs_blk_live_out/8, xa_be_a64_rcs_live_sweep/6, xa_be_a64_rcs_live_solve/6, xa_be_a64_rcs_ban_entry_live/3, xa_be_a64_rcs_upd_interf/7, xa_be_a64_rcs_interf_blk/5, xa_be_a64_rcs_interf_blks/7, xa_be_a64_rcs_pick_free/2, xa_be_a64_rcs_assign/5, xa_be_a64_rcs_r/2, xa_be_a64_rcs_subst_ins/2, xa_be_a64_rcs_rewrite/4, xa_be_a64_rcs_uses_fp_sp_lr_p/1, xa_be_a64_rcs_skip_subsp/1, xa_be_a64_rcs_can_strip_frame_p/2, xa_be_a64_rcs_strip_frame/3, xa_be_a64_remap_callee_saved/5, xa_be_a64_sw_nil_quad_p/1, xa_be_a64_sw_x16_pro_store_p/1, xa_be_a64_sw_take_nil_quads/2, xa_be_a64_sw_split_pro/8, xa_be_a64_sw_pure_info/1, xa_be_a64_sw_in_fn_lbl_p/1, xa_be_a64_sw_br_info/1, xa_be_a64_sw_map_src/3, xa_be_a64_sw_subst_r6/4, xa_be_a64_sw_cs_reads_ok_r6/4, xa_be_a64_sw_cs_reads_ok_p/3, xa_be_a64_sw_pick_ren/2, xa_be_a64_sw_ren_restores/3, xa_be_a64_sw_prefix_cands/8, xa_be_a64_sw_parse_epi/5, xa_be_a64_sw_collect_epi_lbls/2, xa_be_a64_sw_parse_exit_body/4, xa_be_a64_sw_scratch_dead_bl_p/3, xa_be_a64_sw_lbl_scratch_dead_p/3, xa_be_a64_sw_parse_split_exit/5, xa_be_a64_sw_collect_all_exits/3, xa_be_a64_sw_parse_exit2/7, xa_be_a64_sw_collect_exit2s/4, xa_be_a64_sw_parse_inv_split/7, xa_be_a64_sw_scan_exits/12, xa_be_a64_sw_srcs_unclob_r6/5, xa_be_a64_sw_ren_tr_mask/3, xa_be_a64_sw_exit_ren_restores/4, xa_be_a64_sw_ren_del_dst/3, xa_be_a64_sw_subst_body_r6/7, xa_be_a64_sw_subst_body_ex/6, xa_be_a64_sw_subst_exit_body/5, xa_be_a64_sw_cs_srcs_unclob_p/4, xa_be_a64_sw_build_direct_stub/5, xa_be_a64_sw_build_flat_steps/5, xa_be_a64_sw_build_steps/5, xa_be_a64_sw_build_stub_r6/6, xa_be_a64_sw_build_stub/5, xa_be_a64_sw_scratch_dead_p/3, xa_be_a64_sw_scan_prefix_r6/15, xa_be_a64_sw_emit_flat_steps/4, xa_be_a64_sw_emit_steps/6, xa_be_a64_sw_retarget_br/2, xa_be_a64_sw_rewrite_pfx/11, xa_be_a64_sw_dead_lbls/6, xa_be_a64_sw_drop_dead_exits/4, xa_be_a64_sw_scan_pure_loop/6, xa_be_a64_sw_find_lbl_tail/2, xa_be_a64_sw_classify_loop_tgts/9, xa_be_a64_sw_alloc_lbl_map/4, xa_be_a64_sw_clone_loop_insns/3, xa_be_a64_sw_emit_loop_exits/6, xa_be_a64_sw_emit_loop_frs/4, xa_be_a64_sw_try_pure_loop/7, xa_be_a64_tco_fn_ok_p/3, xa_be_a64_tco_match_epi/5, xa_be_a64_tco_collect_epis/2, xa_be_a64_tco_rewrite/4, xa_be_a64_peep_sibling_tco/4, xa_be_a64_ccsw_cold_callee_p/1, xa_be_a64_ccsw_reads_flags_p/1, xa_be_a64_ccsw_setup_ok_p/4, xa_be_a64_ccsw_parse_cold_blk/8, xa_be_a64_ccsw_match_hot_epi/2, xa_be_a64_ccsw_partition/5, xa_be_a64_ccsw_rt_arg_mask/1, xa_be_a64_ccsw_items_mask/3, xa_be_a64_ccsw_insns_mask/3, xa_be_a64_ccsw_entry_copies/2, xa_be_a64_ccsw_cs_list/3, xa_be_a64_ccsw_assign/5, xa_be_a64_ccsw_solve_cold_lives/5, xa_be_a64_ccsw_find_bl_live/3, xa_be_a64_ccsw_extract_bl_lives/7, xa_be_a64_ccsw_cold_lbl_set/2, xa_be_a64_ccsw_slot_pairs/5, xa_be_a64_ccsw_emit_saves/2, xa_be_a64_ccsw_emit_loads/2, xa_be_a64_ccsw_emit_nils/3, xa_be_a64_ccsw_subst_list/3, xa_be_a64_ccsw_emit_bridge_a/7, xa_be_a64_ccsw_emit_items/9, xa_be_a64_cold_call_sw/6, xa_be_a64_shrink_wrap/5, xa_be_a64_jtbl_reg_bref/5, xa_be_a64_jtbl_reg_arms/5, xa_be_a64_collect_jtbl_blks/7, xa_be_a64_find_shared_epi/7, xa_be_a64_emit_fn_body_ex/16, xa_be_a64_emit_fn_body/14, xa_be_a64_sv_scan_blks/5, xa_be_a64_sv_init_loop/4, xa_be_a64_sv_deps_ok_p/2, xa_be_a64_sv_prune_pass/4, xa_be_a64_sv_fixpoint/2, xa_be_a64_compute_sv_lbls/2, xa_be_a64_peep_final_reloads/3, xa_be_a64_compile_fn_with_tgt_sv/8, xa_be_a64_compile_fn_with_tgt/7, xa_be_a64_compile_fn_opts/6, xa_be_a64_compile_fn/5, xa_be_a64_build_data_map_loop/2, xa_be_a64_compile_mod_loop_with_tgt/8, xa_be_a64_compile_mod_loop_opts/7, xa_be_a64_compile_mod_loop/6, xa_be_a64_cmod_chunk_init/2, xa_be_a64_cmod_merge_final/10, xa_be_a64_par_take_drop/3, xa_be_a64_par_merge_intern/2, xa_be_a64_par_split_tasks_sv/14, xa_be_a64_par_split_tasks/13, xa_be_a64_par_compile_chunk/1, xa_be_a64_par_merge_res/14, xa_be_a64_compile_mod_par/6, xa_be_a64_compile_fns_packed_loop_sv/9, xa_be_a64_compile_fns_packed_loop/8, xa_be_a64_par_compile_packed_chunk/1, xa_be_a64_par_merge_packed_res/14, xa_be_a64_compile_mod_packed_par/6, xa_be_a64_ast_sv_builtin_p/1, xa_be_a64_ast_sv_push_cond/3, xa_be_a64_ast_sv_push_case/3, xa_be_a64_ast_sv_push_all/3, xa_be_a64_ast_sv_expr_loop/4, xa_be_a64_ast_sv_init/5, xa_be_a64_compute_ast_sv_lbls/3, xa_be_a64_split_fused_chunks_loop/13, xa_be_a64_dedup_refs_loop/3, xa_be_a64_par_fused_chunk_loop/17, xa_be_a64_par_fused_chunk/1, xa_be_a64_par_merge_fused_res/17, xa_be_a64_compile_mod_par_opts/7, xa_be_a64_compile_mod_full_opts/7, xa_be_a64_compile_mod_opts/5, xa_be_a64_compile_mod/4, xa_be_a64_cmod_set_data/2, xa_be_a64_cmod_reset_code/1, xa_be_a64_x86data_to_a64_loop/2, xa_be_a64_flatten_irs/2, xa_be_a64_rt_str_data/2, xa_be_a64_rt_cstr_data/2, xa_be_a64_rt_bclo_data_loop/4, xa_be_a64_rt_data_strs/0, xa_be_a64_rt_data_globals_base/0, xa_be_a64_rt_data_globals/0, xa_be_a64_rt_jsym_strs_loop/3, xa_be_a64_rt_jsym_ents_loop/3, xa_be_a64_rt_jit_symtab_data/1, xa_be_a64_rt_data_for_opts/2, xa_be_a64_rt_data_pal/1, xa_be_a64_rt_data_for/1, xa_be_a64_rt_data/0, xa_be_a64_tramp_start_ir/0, xa_be_a64_tramp_core_ir/0, xa_be_a64_tramp_try_ir/0, xa_be_a64_tramp_try_ir_opts/1, xa_be_a64_tramp_try_ffi_unwind/0, xa_be_a64_tramp_try_ir_a/0, xa_be_a64_tramp_try_ir_b/0, xa_be_a64_tramp_try_ir_c/0, xa_be_a64_tramp_sb_ir/0, xa_be_a64_trampoline_ir/0, xa_be_a64_init_syms_loop/3, xa_be_a64_init_bigs_loop/3, xa_be_a64_q_list_split/2, xa_be_a64_f64_two64/0, xa_be_a64_f64_ldexp/2, xa_be_a64_f64_scale_step/4, xa_be_a64_f64_to_bits/1, xa_be_a64_q_init_vec_loop/6, xa_be_a64_q_init_list_loop/6, xa_be_a64_init_qmap/5, xa_be_a64_init_qlist/5, xa_be_a64_init_qval/5, xa_be_a64_init_quotes_loop/4, xa_be_a64_init_program_ir_as/5, xa_be_a64_init_program_ir/3, xa_be_a64_shake_add_clo_ref/2, xa_be_a64_shake_fn_refs_inst/2, xa_be_a64_shake_fn_refs_term/2, xa_be_a64_shake_scan_insts/4, xa_be_a64_shake_scan_blks/4, xa_be_a64_shake_scan_mod_fns/2, xa_be_a64_shake_reg_aliases/3, xa_be_a64_shake_build_rt_maps/4, xa_be_a64_shake_worklist/4, xa_be_a64_shake_filter_fns/3, xa_be_a64_shake_rt_fns/3, xa_be_a64_collect_bclo_flbls/3, xa_be_a64_merge_bclos_loop/3, xa_be_a64_merge_bclos/2, xa_be_a64_collect_lbls_into/2, xa_be_a64_extra_roots/3, xa_be_a64_unused_jit_cli_stubs/1, xa_be_a64_collect_sdefs_into/2, xa_be_a64_collect_chunks_lbls/2, xa_be_a64_finish_elf_from_user_opts/8, xa_be_a64_finish_elf_from_user/7, xa_be_a64_merge_top_fused/3, xa_be_a64_build_elf_from_air_opts/8, xa_be_a64_build_elf_from_air/5, xa_be_a64_compile_elf_packed/1, xa_be_a64_compile_to_elf_file/2, xa_be_a64_jit_ext_tbl/2, xa_be_a64_jit_lookup_ext/2, xa_be_a64_jit_emit_mov64_onto/3, xa_be_a64_jit_add_veneer/5, xa_be_a64_jit_rewrite_code/7, xa_be_a64_jit_rewrite_data/4, xa_be_a64_emit_jit/4, xa_be_a64_compile_jit_from_cmod/3, xa_be_a64_compile_jit/3, xa_be_a64_compile_jit_sandbox/4, xa_be_a64_xao_widen_ext_bcond/3, xa_be_a64_enc_text_xao_bcond_far/6, xa_be_a64_enc_text_xao_cbz_far/7, xa_be_a64_enc_text_xao_tbz_far/8, xa_be_a64_enc_text_xao_loop/6, xa_be_a64_enc_text_xao_chs/1, xa_be_a64_enc_text_xao/1, xa_be_a64_enc_text_xao_bin/1, xa_be_a64_enc_data_xao_loop/5, xa_be_a64_enc_data_xao/1, xa_be_a64_enc_data_xao_bin/1, xa_be_a64_tramp_save_regs/3, xa_be_a64_tramp_load_regs/3, xa_be_a64_tramp_reg_pairs/4, xa_be_a64_tramp_save_tc_loop/3, xa_be_a64_tramp_restore_tc_loop/3, xa_be_a64_tramp_tc_specs/0, xa_be_a64_tramp_init_gc_slots/3, xa_be_a64_tramp_marshal_args_cls/5, xa_be_a64_tramp_load_alien_args/3, xa_be_a64_tramp_marshal_ret/3, xa_be_a64_tramp_zero_ret/2, xa_be_a64_tramp_sa_tc_onto/3, xa_be_a64_emit_c_tramp_core/6, xa_be_a64_emit_export_c_tramp_lbl_opts/5, xa_be_a64_emit_export_c_tramp_lbl/4, xa_be_a64_emit_callback_tramps_loop/5, xa_be_a64_emit_callback_tramps/4, xa_be_a64_emit_export_c_tramp/3, xa_be_a64_emit_lib_lifecycle_wrappers/1, xa_be_a64_emit_pthread_start_tramp/0, xa_be_a64_emit_darwin_main_sized/3, xa_be_a64_emit_darwin_main/2, xa_be_a64_emit_linux_c_main/2, xa_be_a64_ir_has_op_p/2, xa_be_a64_ir_has_exact_op_p/2, xa_be_a64_ir_index_exact/3, xa_be_a64_ir_index_op/3, xa_be_a64_ir_count_op_loop/3, xa_be_a64_ir_has_lbl_def_p/2, xa_be_a64_ir_has_lbl_ref_p/2, xa_be_a64_selftest_src/0, xa_be_a64_selftest_priv_src/0, xa_be_a64_far_unconditional_selftest/0, xa_be_a64_packed_far_unconditional_selftest/0, xa_be_a64_neon_enc_table/0, xa_be_a64_neon_bad_forms/0, xa_be_a64_neon_enc_loop/2, xa_be_a64_neon_bad_loop/2, xa_be_a64_ins_match_p/2, xa_be_a64_ir_match_p/2, xa_be_a64_neon_cat_irs/2, xa_be_a64_neon_missing_loop/3, xa_be_a64_neon_selftest_src/0, xa_be_a64_neon_lower_pats/0, xa_be_a64_neon_lower_check/1, xa_be_a64_neon_selftest/0, xa_be_a64_jtbl_arms_text/4, xa_be_a64_ir_has_cmp_i_p/2, xa_be_a64_p4_codegen_selftest/0, xa_be_a64_r2_codegen_selftest/0, xa_be_a64_r3_codegen_selftest/0, xa_be_a64_r5_local_peep_selftest/0, xa_be_a64_pcmix_seed/4, xa_be_a64_pcmix_init/4, xa_be_a64_pcmix_sim/3, xa_be_a64_pcmix_check/4, xa_be_a64_pcmix_run/2, xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_selftest/0]).
 -export_type([xa_be_a64_str_list/0, xa_be_a64_i64_list/0, xa_be_a64_i64_pair/0, xa_be_a64_slot_map/0, xa_be_a64_reg_off_list/0, xa_be_a64_reg_pair_list/0, xa_be_a64_alist/2]).
 
 %% List of AArch64 register names, labels, or symbol strings.
@@ -12496,76 +12496,88 @@ xa_be_a64_peep_rotate_loops(Xs, Acc) ->
         false -> xa_be_a64_peep_rotate_loops_go(Xs, Acc)
     end.
 
-%% BFS over basic blocks `(bid fwd-insns succ-lbls ft-p term-kind)` from entry/non-local/address-taken roots.
-xa_be_a64_peep_reach_bfs(Wl, BlkM, LblM, Reach) ->
+%% Traverse dense blocks with a visited bitmap; the unknown destination of an indirect branch is handled by the caller.
+% local
+% !unique: Bits: !i64-vec
+% -spec xa_be_a64_peep_reach_bits(any(), any(), any(), any(), list(integer()), any()) -> any().
+xa_be_a64_peep_reach_bits(Wl, BlkV, Nb, LblM, Bits, Nseen) ->
     case (Wl =:= nil orelse Wl =:= []) of
-        true -> Reach;
+        true -> al_cons(Nseen, Bits);
         false ->
             Bid = al_car(Wl),
             Rem = al_cdr(Wl),
-            case (maps:is_key(Bid, Reach) orelse (not maps:is_key(Bid, BlkM))) of
-                true -> xa_be_a64_peep_reach_bfs(Rem, BlkM, LblM, Reach);
+            Word = (Bid bsr 5),
+            Mask = al_wrap((1 bsl ((Bid band 31) band 63))),
+            case ((Bid >= Nb) orelse (not ((al_at(Bits, Word) band Mask) =:= 0))) of
+                true -> xa_be_a64_peep_reach_bits(Rem, BlkV, Nb, LblM, Bits, Nseen);
                 false ->
-                    Blk = maps:get(Bid, BlkM, nil),
+                    Blk = al_at(BlkV, Bid),
                     Succs = al_nth(2, Blk),
-                    FtP = al_nth(3, Blk),
-                    W1 = case al_truthy(FtP) of
+                    W1 = case al_truthy(al_nth(3, Blk)) of
                         true -> al_cons(al_wrap((Bid + 1)), Rem);
                         false -> Rem
                     end,
-                    W2 = case (is_list(Succs) andalso Succs =/= []) of
-                        true ->
-                            Tbid = maps:get(al_car(Succs), LblM, nil),
-                            case (Tbid =:= nil orelse Tbid =:= []) of
-                                true -> W1;
-                                false -> al_cons(Tbid, W1)
-                            end;
-                        false -> W1
+                    Tbid = case (Succs =:= nil orelse Succs =:= []) of
+                        true -> nil;
+                        false -> maps:get(al_car(Succs), LblM, nil)
                     end,
-                    xa_be_a64_peep_reach_bfs(W2, BlkM, LblM, al_put(Reach, Bid, true))
+                    W2 = case (Tbid =:= nil orelse Tbid =:= []) of
+                        true -> W1;
+                        false -> al_cons(Tbid, W1)
+                    end,
+                    xa_be_a64_peep_reach_bits(
+                        W2,
+                        BlkV,
+                        Nb,
+                        LblM,
+                        i64_vec_set(Bits, Word, (al_at(Bits, Word) bor Mask)),
+                        al_wrap((Nseen + 1))
+                    )
             end
     end.
 
-%% Build `bid -> blk` map, detect indirect `br`, and collect reachable root block ids (bid 0 + bad-m targets).
-xa_be_a64_peep_dead_init(Blks, BadM, BlkM, Roots, HasBr) ->
+%% Collect roots (entry, public labels, address-taken labels) or bail out on an indirect branch.
+% local
+xa_be_a64_peep_dead_roots(Blks, BadM, Roots) ->
     case (Blks =:= nil orelse Blks =:= []) of
-        true -> [BlkM, Roots, HasBr];
-        false ->
-            Blk = al_car(Blks),
+        true -> Roots;
+        false -> case (al_nth(4, al_car(Blks)) =:= br) of
+            true -> nil;
+            false -> Blk = al_car(Blks),
             Bid = al_nth(0, Blk),
-            Fwd = al_nth(1, Blk),
-            IsRoot = case (Bid =:= 0) of
+            RootP = case (Bid =:= 0) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    xa_be_a64_mv_leading_bad_p(Fwd, BadM)
+                    xa_be_a64_mv_leading_bad_p(al_nth(1, Blk), BadM)
             end,
-            BrP = case HasBr of
-                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                _ ->
-                    (al_nth(4, Blk) =:= br)
-            end,
-            xa_be_a64_peep_dead_init(
+            xa_be_a64_peep_dead_roots(
                 al_cdr(Blks),
                 BadM,
-                al_put(BlkM, Bid, Blk),
-                case al_truthy(IsRoot) of
+                case al_truthy(RootP) of
                     true -> al_cons(Bid, Roots);
                     false -> Roots
-                end,
-                BrP
+                end
             )
+        end
     end.
 
-%% Reassemble only reachable blocks from `blks` in original order.
-xa_be_a64_peep_emit_reach(Blks, Reach, Acc) ->
+%% Reassemble only marked blocks, preserving their original instruction order.
+% local
+xa_be_a64_peep_emit_reach(Blks, Bits, Acc) ->
     case (Blks =:= nil orelse Blks =:= []) of
         true -> Acc;
         false ->
             Blk = al_car(Blks),
-            case maps:is_key(al_nth(0, Blk), Reach) of
-                true -> xa_be_a64_peep_emit_reach(al_cdr(Blks), Reach, xa_append_fast(al_nth(1, Blk), Acc));
-                false -> xa_be_a64_peep_emit_reach(al_cdr(Blks), Reach, Acc)
-            end
+            Bid = al_car(Blk),
+            Live = (al_at(Bits, (Bid bsr 5)) band al_wrap((1 bsl ((Bid band 31) band 63)))),
+            xa_be_a64_peep_emit_reach(
+                al_cdr(Blks),
+                Bits,
+                case (Live =:= 0) of
+                    true -> Acc;
+                    false -> xa_append_fast(al_nth(1, Blk), Acc)
+                end
+            )
     end.
 
 %% Single-pass inductive reachability proof: if every block after an unconditional terminator starts with a
@@ -12668,17 +12680,23 @@ xa_be_a64_peep_strip_dead_blks(Ir) ->
             case ((Blks =:= nil orelse Blks =:= []) orelse al_null(al_cdr(Blks))) of
                 true -> Ir;
                 false ->
-                    Di = xa_be_a64_peep_dead_init(Blks, BadM, #{}, nil, nil),
-                    BlkM = al_nth(0, Di),
-                    Roots = al_nth(1, Di),
-                    HasBr = al_nth(2, Di),
-                    case al_truthy(HasBr) of
+                    Roots = xa_be_a64_peep_dead_roots(Blks, BadM, nil),
+                    case (Roots =:= nil orelse Roots =:= []) of
                         true -> Ir;
                         false ->
-                            Reach = xa_be_a64_peep_reach_bfs(Roots, BlkM, LblM, #{}),
-                            case (al_len(Reach) =:= al_len(BlkM)) of
+                            BlkV = xa_air_list_to_vec(Blks),
+                            Nb = al_len(BlkV),
+                            Live = xa_be_a64_peep_reach_bits(
+                                Roots,
+                                BlkV,
+                                Nb,
+                                LblM,
+                                al_vec(lists:duplicate((al_wrap((Nb + 31)) bsr 5), 0)),
+                                0
+                            ),
+                            case (al_car(Live) =:= Nb) of
                                 true -> Ir;
-                                false -> xa_be_a64_peep_emit_reach(lists:reverse(Blks), Reach, nil)
+                                false -> xa_be_a64_peep_emit_reach(lists:reverse(Blks), al_cdr(Live), nil)
                             end
                     end
             end
@@ -13211,10 +13229,6 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
         false ->
             Form = al_car(Forms),
             Op = al_car(Form),
-            Vbase = al_at(Fenv, 0),
-            Ltbl = al_at(Fenv, 1),
-            Gtbl = al_at(Fenv, 2),
-            FnStrLbls = al_at(Fenv, 3),
             case Op of
                 lbl -> xa_be_a64_fn_encode_loop_env(al_cdr(Forms), Pos, Fenv, Acc, Rels, Widx);
                 AlCase_1 when AlCase_1 =:= align8; AlCase_1 =:= align16 -> Pad = xa_be_a64_align_pad(
@@ -13248,7 +13262,13 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                 );
                 'adr-lbl' -> Albl = al_nth(2, Form),
                 Arel = case is_number(Albl) of
-                    true -> ['adrp2-off', Widx, (xa_be_a64_lookup_lbl(Albl, Ltbl, nil) - Vbase), al_car(al_cdr(Form))];
+                    true ->
+                        [
+                            'adrp2-off',
+                            Widx,
+                            (xa_be_a64_lookup_lbl(Albl, al_at(Fenv, 1), nil) - al_at(Fenv, 0)),
+                            al_car(al_cdr(Form))
+                        ];
                     false -> [adrp2, Widx, Albl, al_car(al_cdr(Form))]
                 end,
                 xa_be_a64_fn_encode_loop_env(
@@ -13262,7 +13282,7 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                 'adr-lbl-add' -> Albl_1 = al_nth(2, Form),
                 Extra = al_cons(al_car(al_cdr(Form)), al_nth(3, Form)),
                 Arel_1 = case is_number(Albl_1) of
-                    true -> ['adrp2-add-off', Widx, (xa_be_a64_lookup_lbl(Albl_1, Ltbl, nil) - Vbase), Extra];
+                    true -> ['adrp2-add-off', Widx, (xa_be_a64_lookup_lbl(Albl_1, al_at(Fenv, 1), nil) - al_at(Fenv, 0)), Extra];
                     false -> ['adrp2-add', Widx, Albl_1, Extra]
                 end,
                 xa_be_a64_fn_encode_loop_env(
@@ -13275,7 +13295,13 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                 );
                 'adr-ldr-x' -> Albl_2 = al_nth(2, Form),
                 Arel_2 = case is_number(Albl_2) of
-                    true -> ['adrp2-ldr-off', Widx, (xa_be_a64_lookup_lbl(Albl_2, Ltbl, nil) - Vbase), al_car(al_cdr(Form))];
+                    true ->
+                        [
+                            'adrp2-ldr-off',
+                            Widx,
+                            (xa_be_a64_lookup_lbl(Albl_2, al_at(Fenv, 1), nil) - al_at(Fenv, 0)),
+                            al_car(al_cdr(Form))
+                        ];
                     false -> ['adrp2-ldr', Widx, Albl_2, al_car(al_cdr(Form))]
                 end,
                 xa_be_a64_fn_encode_loop_env(
@@ -13289,7 +13315,13 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                 'adr-str-x' -> Albl_3 = al_nth(3, Form),
                 Extra_1 = al_cons(al_car(al_cdr(Form)), al_nth(2, Form)),
                 Arel_3 = case is_number(Albl_3) of
-                    true -> ['adrp2-str-off', Widx, (xa_be_a64_lookup_lbl(Albl_3, Ltbl, nil) - Vbase), Extra_1];
+                    true ->
+                        [
+                            'adrp2-str-off',
+                            Widx,
+                            (xa_be_a64_lookup_lbl(Albl_3, al_at(Fenv, 1), nil) - al_at(Fenv, 0)),
+                            Extra_1
+                        ];
                     false -> ['adrp2-str', Widx, Albl_3, Extra_1]
                 end,
                 xa_be_a64_fn_encode_loop_env(
@@ -13304,7 +13336,16 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                 Lbl = al_nth(2, Form),
                 C = xa_be_a64_cc_code(Cc),
                 case (C >= 14) of
-                    true -> Pr = xa_be_a64_fn_enc_rel_br(335544320, Lbl, al_wrap((Vbase + Pos)), Ltbl, Gtbl, Widx, Acc, Rels),
+                    true -> Pr = xa_be_a64_fn_enc_rel_br(
+                        335544320,
+                        Lbl,
+                        al_wrap((al_at(Fenv, 0) + Pos)),
+                        al_at(Fenv, 1),
+                        al_at(Fenv, 2),
+                        Widx,
+                        Acc,
+                        Rels
+                    ),
                     xa_be_a64_fn_encode_loop_env(
                         al_cdr(Forms),
                         al_wrap((Pos + 8)),
@@ -13318,9 +13359,9 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                     Pr_1 = xa_be_a64_fn_enc_rel_br(
                         335544320,
                         Lbl,
-                        al_wrap((al_wrap((Vbase + Pos)) + 4)),
-                        Ltbl,
-                        Gtbl,
+                        al_wrap((al_wrap((al_at(Fenv, 0) + Pos)) + 4)),
+                        al_at(Fenv, 1),
+                        al_at(Fenv, 2),
                         al_wrap((Widx + 1)),
                         al_cons(xa_pk_u32(W0), Acc),
                         Rels
@@ -13343,9 +13384,9 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                 Pr_2 = xa_be_a64_fn_enc_rel_br(
                     335544320,
                     al_nth(2, Form),
-                    al_wrap((al_wrap((Vbase + Pos)) + 4)),
-                    Ltbl,
-                    Gtbl,
+                    al_wrap((al_wrap((al_at(Fenv, 0) + Pos)) + 4)),
+                    al_at(Fenv, 1),
+                    al_at(Fenv, 2),
                     al_wrap((Widx + 1)),
                     al_cons(xa_pk_u32(W0_1), Acc),
                     Rels
@@ -13370,9 +13411,9 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                 Pr_3 = xa_be_a64_fn_enc_rel_br(
                     335544320,
                     al_nth(3, Form),
-                    al_wrap((al_wrap((Vbase + Pos)) + 4)),
-                    Ltbl,
-                    Gtbl,
+                    al_wrap((al_wrap((al_at(Fenv, 0) + Pos)) + 4)),
+                    al_at(Fenv, 1),
+                    al_at(Fenv, 2),
                     al_wrap((Widx + 1)),
                     al_cons(xa_pk_u32(W0_2), Acc),
                     Rels
@@ -13392,9 +13433,9 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                 Pr_4 = xa_be_a64_fn_enc_rel_br(
                     Base,
                     al_car(al_cdr(Form)),
-                    al_wrap((Vbase + Pos)),
-                    Ltbl,
-                    Gtbl,
+                    al_wrap((al_at(Fenv, 0) + Pos)),
+                    al_at(Fenv, 1),
+                    al_at(Fenv, 2),
                     Widx,
                     Acc,
                     Rels
@@ -13408,15 +13449,24 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                     al_wrap((Widx + 1))
                 );
                 bcond -> Lbl_1 = al_nth(2, Form),
-                case ((not (FnStrLbls =:= nil orelse FnStrLbls =:= [])) andalso
+                case ((not al_null(al_at(Fenv, 3))) andalso
                     is_list(Lbl_1) andalso
-                    (not maps:is_key(Lbl_1, FnStrLbls))) of
+                    (not maps:is_key(Lbl_1, al_at(Fenv, 3)))) of
                     true ->
                         Cc_1 = al_car(al_cdr(Form)),
                         C_1 = xa_be_a64_cc_code(Cc_1),
                         case (C_1 >= 14) of
                             true ->
-                                Pr_5 = xa_be_a64_fn_enc_rel_br(335544320, Lbl_1, al_wrap((Vbase + Pos)), Ltbl, Gtbl, Widx, Acc, Rels),
+                                Pr_5 = xa_be_a64_fn_enc_rel_br(
+                                    335544320,
+                                    Lbl_1,
+                                    al_wrap((al_at(Fenv, 0) + Pos)),
+                                    al_at(Fenv, 1),
+                                    al_at(Fenv, 2),
+                                    Widx,
+                                    Acc,
+                                    Rels
+                                ),
                                 xa_be_a64_fn_encode_loop_env(
                                     al_cdr(Forms),
                                     al_wrap((Pos + 8)),
@@ -13431,9 +13481,9 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                                 Pr_6 = xa_be_a64_fn_enc_rel_br(
                                     335544320,
                                     Lbl_1,
-                                    al_wrap((al_wrap((Vbase + Pos)) + 4)),
-                                    Ltbl,
-                                    Gtbl,
+                                    al_wrap((al_wrap((al_at(Fenv, 0) + Pos)) + 4)),
+                                    al_at(Fenv, 1),
+                                    al_at(Fenv, 2),
                                     al_wrap((Widx + 1)),
                                     al_cons(xa_pk_u32(W0_3), Acc),
                                     Rels
@@ -13449,10 +13499,10 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                         end;
                     false ->
                         Tbl = case is_number(Lbl_1) of
-                            true -> Ltbl;
-                            false -> Gtbl
+                            true -> al_at(Fenv, 1);
+                            false -> al_at(Fenv, 2)
                         end,
-                        W = xa_be_a64_inst_word(Form, al_wrap((Vbase + Pos)), Tbl),
+                        W = xa_be_a64_inst_word(Form, al_wrap((al_at(Fenv, 0) + Pos)), Tbl),
                         xa_be_a64_fn_encode_loop_env(
                             al_cdr(Forms),
                             al_wrap((Pos + 4)),
@@ -13463,9 +13513,9 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                         )
                 end;
                 AlCase_5 when AlCase_5 =:= cbz; AlCase_5 =:= cbnz -> Lbl_2 = al_nth(2, Form),
-                case ((not (FnStrLbls =:= nil orelse FnStrLbls =:= [])) andalso
+                case ((not al_null(al_at(Fenv, 3))) andalso
                     is_list(Lbl_2) andalso
-                    (not maps:is_key(Lbl_2, FnStrLbls))) of
+                    (not maps:is_key(Lbl_2, al_at(Fenv, 3)))) of
                     true ->
                         InvBase_2 = case (Op =:= cbnz) of
                             true -> 3019898880;
@@ -13476,9 +13526,9 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                         Pr_7 = xa_be_a64_fn_enc_rel_br(
                             335544320,
                             Lbl_2,
-                            al_wrap((al_wrap((Vbase + Pos)) + 4)),
-                            Ltbl,
-                            Gtbl,
+                            al_wrap((al_wrap((al_at(Fenv, 0) + Pos)) + 4)),
+                            al_at(Fenv, 1),
+                            al_at(Fenv, 2),
                             al_wrap((Widx + 1)),
                             al_cons(xa_pk_u32(W0_4), Acc),
                             Rels
@@ -13493,10 +13543,10 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                         );
                     false ->
                         Tbl_1 = case is_number(Lbl_2) of
-                            true -> Ltbl;
-                            false -> Gtbl
+                            true -> al_at(Fenv, 1);
+                            false -> al_at(Fenv, 2)
                         end,
-                        W_1 = xa_be_a64_inst_word(Form, al_wrap((Vbase + Pos)), Tbl_1),
+                        W_1 = xa_be_a64_inst_word(Form, al_wrap((al_at(Fenv, 0) + Pos)), Tbl_1),
                         xa_be_a64_fn_encode_loop_env(
                             al_cdr(Forms),
                             al_wrap((Pos + 4)),
@@ -13507,9 +13557,9 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                         )
                 end;
                 AlCase_6 when AlCase_6 =:= tbz; AlCase_6 =:= tbnz -> Lbl_3 = al_nth(3, Form),
-                case ((not (FnStrLbls =:= nil orelse FnStrLbls =:= [])) andalso
+                case ((not al_null(al_at(Fenv, 3))) andalso
                     is_list(Lbl_3) andalso
-                    (not maps:is_key(Lbl_3, FnStrLbls))) of
+                    (not maps:is_key(Lbl_3, al_at(Fenv, 3)))) of
                     true ->
                         InvBase_3 = case (Op =:= tbnz) of
                             true -> 905969664;
@@ -13523,9 +13573,9 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                         Pr_8 = xa_be_a64_fn_enc_rel_br(
                             335544320,
                             Lbl_3,
-                            al_wrap((al_wrap((Vbase + Pos)) + 4)),
-                            Ltbl,
-                            Gtbl,
+                            al_wrap((al_wrap((al_at(Fenv, 0) + Pos)) + 4)),
+                            al_at(Fenv, 1),
+                            al_at(Fenv, 2),
                             al_wrap((Widx + 1)),
                             al_cons(xa_pk_u32(W0_5), Acc),
                             Rels
@@ -13540,10 +13590,10 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                         );
                     false ->
                         Tbl_2 = case is_number(Lbl_3) of
-                            true -> Ltbl;
-                            false -> Gtbl
+                            true -> al_at(Fenv, 1);
+                            false -> al_at(Fenv, 2)
                         end,
-                        W_2 = xa_be_a64_inst_word(Form, al_wrap((Vbase + Pos)), Tbl_2),
+                        W_2 = xa_be_a64_inst_word(Form, al_wrap((al_at(Fenv, 0) + Pos)), Tbl_2),
                         xa_be_a64_fn_encode_loop_env(
                             al_cdr(Forms),
                             al_wrap((Pos + 4)),
@@ -13553,7 +13603,7 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx) ->
                             al_wrap((Widx + 1))
                         )
                 end;
-                _ -> W_3 = xa_be_a64_inst_word(Form, al_wrap((Vbase + Pos)), nil),
+                _ -> W_3 = xa_be_a64_inst_word(Form, al_wrap((al_at(Fenv, 0) + Pos)), nil),
                 xa_be_a64_fn_encode_loop_env(
                     al_cdr(Forms),
                     al_wrap((Pos + 4)),
@@ -13764,9 +13814,20 @@ xa_be_a64_push_resolved_chunks(Placed, Tbl3, Acc) ->
             xa_be_a64_push_resolved_chunks(al_cdr(Placed), Tbl3, Acc1)
     end.
 
-%% Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a 2-segment static ELF64 image;
-%% `jit-note-p` adds a third PT_NOTE PHDR carrying the `A64_AIR_JIT_V01` capability note (code then starts at 272).
-xa_be_a64_par_merge_packed_opts(CodeChunks, DataForms, BssSize, JitNoteP) ->
+%% Bind zero-fill runtime buffer labels before resolving packed code and data relocations.
+% local
+xa_be_a64_bind_bss_labels(Labels, Base, Tbl) ->
+    case (Labels =:= nil orelse Labels =:= []) of
+        true -> Tbl;
+        false ->
+            Ent = al_car(Labels),
+            xa_be_a64_bind_bss_labels(al_cdr(Labels), Base, al_put(Tbl, al_car(Ent), [(Base + al_cdr(Ent))]))
+    end.
+
+%% Link packed code with initialized data and an optional tail of zero-fill runtime buffers.
+%% Keep `xa_bss_base` at the original caller-owned BSS, before the separately aligned runtime buffers.
+% local
+xa_be_a64_par_merge_packed_bss(CodeChunks, DataForms, BssSize, JitNoteP, RtBssSize, RtBssLabels) ->
     Vbase = 4194304,
     CodeOff = case al_truthy(JitNoteP) of
         true -> xa_elf_air_jit_code_off();
@@ -13783,9 +13844,18 @@ xa_be_a64_par_merge_packed_opts(CodeChunks, DataForms, BssSize, JitNoteP) ->
     Tbl2 = al_cdr(Dlay),
     BssPad = xa_be_a64_align_pad(DataSz, 8),
     BssVaddr = ((DataVaddr + DataSz) + BssPad),
-    Tbl3 = al_put(Tbl2, "xa_bss_base", [BssVaddr]),
+    BssEnd = ((DataSz + BssPad) + BssSize),
+    RtBssOff = case (RtBssSize =:= 0) of
+        true -> BssEnd;
+        false -> xa_be_a64_align_up(BssEnd, 16)
+    end,
+    Tbl3 = xa_be_a64_bind_bss_labels(
+        RtBssLabels,
+        (DataVaddr + RtBssOff),
+        al_put(Tbl2, "xa_bss_base", [BssVaddr])
+    ),
     Entry = xa_be_a64_lookup_lbl("_start", Tbl3, true),
-    Dmemsz = ((DataSz + BssPad) + BssSize),
+    Dmemsz = (RtBssOff + RtBssSize),
     R0 = xa_be_a64_push_ehdr(
         Entry,
         case al_truthy(JitNoteP) of
@@ -13806,6 +13876,22 @@ xa_be_a64_par_merge_packed_opts(CodeChunks, DataForms, BssSize, JitNoteP) ->
     R5 = xa_be_a64_encode_loop(DataForms, 0, DataVaddr, Tbl3, R4),
     TotBytes = (DataOff + DataSz),
     al_cons(TotBytes, lists:reverse(R5)).
+
+%% Link parallel-assembled AArch64 packed chunks into a static ELF64 image, optionally with the AIR JIT note.
+xa_be_a64_par_merge_packed_opts(CodeChunks, DataForms, BssSize, JitNoteP) ->
+    xa_be_a64_par_merge_packed_bss(CodeChunks, DataForms, BssSize, JitNoteP, 0, nil).
+
+%% Move only allowlisted standalone zero buffers out of file-backed runtime data, reusing the object policy.
+xa_be_a64_link_acr_packed(CodeChunks, RtData, AcrAndUserData) ->
+    Split = xa_rt_bss_split(RtData, lbl, zeros),
+    xa_be_a64_par_merge_packed_bss(
+        CodeChunks,
+        xa_append_fast(al_car(Split), AcrAndUserData),
+        0,
+        nil,
+        al_car(al_cdr(Split)),
+        al_cdr(al_cdr(Split))
+    ).
 
 %% Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a plain 2-PHDR static ELF64 image.
 xa_be_a64_par_merge_packed(CodeChunks, DataForms, BssSize) ->
@@ -14714,7 +14800,7 @@ xa_be_a64_scan_raw_slots(Vregs, I, N, LocMap, SimdM, MaxIdx) ->
             Vr = al_at(Vregs, I),
             Vid = xa_air_ra_vreg_id(Vr),
             Rep = xa_air_ra_vreg_rep(Vr),
-            Loc = maps:get(Vid, LocMap, nil),
+            Loc = xa_be_a64_ra_loc(LocMap, Vid),
             case ((not (Loc =:= nil orelse Loc =:= [])) andalso al_truthy(xa_air_ra_raw_slot_p(Loc))) of
                 true ->
                     Sidx = al_nth(1, Loc),
@@ -15230,77 +15316,30 @@ xa_be_a64_scan_fn_frame(Blks, I, N, Mx, Hc, Hsw, Hfp) ->
             end
     end.
 
-%% Pre-resolve every allocated vreg's concrete AArch64 operand into a single `vname -> xloc` map once per function.
-xa_be_a64_build_xloc_map(Vregs, I, N, LocMap, Rmap1, Tmp0, Tmp1, Acc) ->
+%% Read a vreg's allocated location from the dense RA result, or a legacy fixture map.
+% local
+xa_be_a64_ra_loc(Locs, Vid) ->
+    case (is_tuple(Locs) andalso element(1, Locs) =:= al_vec) of
+        true -> case (Vid =:= nil orelse Vid =:= []) of
+            true -> nil;
+            false -> al_at(Locs, Vid)
+        end;
+        false -> maps:get(Vid, Locs, nil)
+    end.
+
+%% Resolve static locations once in vreg order, including nil for unallocated registers.
+% local
+xa_be_a64_build_xlocs(Vregs, I, N, Locs, Fr, Acc) ->
     case (I >= N) of
-        true -> Acc;
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
         false ->
             Vr = al_at(Vregs, I),
-            Vid = xa_air_ra_vreg_id(Vr),
-            Loc = maps:get(Vid, LocMap, nil),
-            case (Loc =:= nil orelse Loc =:= []) of
-                true -> xa_be_a64_build_xloc_map(Vregs, al_wrap((I + 1)), N, LocMap, Rmap1, Tmp0, Tmp1, Acc);
-                false ->
-                    Vname = xa_air_ra_vreg_name(Vr),
-                    Xloc = case is_list(Loc) of
-                        true -> Gid = xa_be_a64_gpr_id(Loc),
-                        case (Gid >= 0) of
-                            true -> al_cons(gpr, Gid);
-                            false ->
-                                Fid = xa_be_a64_fpr_id(Loc),
-                                case (Fid >= 0) of
-                                    true -> al_cons(fpr, Fid);
-                                    false -> nil
-                                end
-                        end;
-                        false -> case (is_list(Loc) andalso Loc =/= []) of
-                            true -> Tag = al_car(Loc),
-                            case (Tag =:= 'gc-slot') of
-                                true -> al_cons(mem, al_wrap((-16 - al_wrap((8 * al_nth(1, Loc))))));
-                                false -> case (Tag =:= 'raw-slot') of
-                                    true -> Off = maps:get(al_nth(1, Loc), Rmap1, nil),
-                                    case (Off =:= nil orelse Off =:= []) of
-                                        true -> nil;
-                                        false ->
-                                            al_cons(case (xa_air_ra_vreg_rep(Vr) =:= "simd") of
-    true -> 'mem-simd';
-    false -> mem
-end, Off)
-                                    end;
-                                    false -> case (Tag =:= 'simd-slot') of
-                                        true -> Off_1 = maps:get(al_nth(1, Loc), Rmap1, nil),
-                                        case (Off_1 =:= nil orelse Off_1 =:= []) of
-                                            true -> nil;
-                                            false -> al_cons('mem-simd', Off_1)
-                                        end;
-                                        false -> case (Tag =:= 'scratch-slot') of
-                                            true -> al_cons(mem, Tmp0);
-                                            false -> case (Tag =:= 'fp-tmp') of
-                                                true -> al_cons('mem-16tmp', Tmp0);
-                                                false -> case (Tag =:= 'fp-tmp2') of
-                                                    true -> al_cons('mem-16tmp', Tmp1);
-                                                    false -> case (Tag =:= 'simd-tmp') of
-                                                        true -> al_cons('mem-simd', Tmp0);
-                                                        false -> case (Tag =:= 'simd-tmp2') of
-                                                            true -> al_cons('mem-simd', Tmp1);
-                                                            false -> nil
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end;
-                            false -> nil
-                        end
-                    end,
-                    Nacc = case (Xloc =:= nil orelse Xloc =:= []) of
-                        true -> Acc;
-                        false -> al_put(Acc, Vname, Xloc)
-                    end,
-                    xa_be_a64_build_xloc_map(Vregs, al_wrap((I + 1)), N, LocMap, Rmap1, Tmp0, Tmp1, Nacc)
-            end
+            Loc = xa_be_a64_ra_loc(Locs, xa_air_ra_vreg_id(Vr)),
+            Xloc = case (Loc =:= nil orelse Loc =:= []) of
+                true -> nil;
+                false -> xa_be_a64_resolve_loc_typed(Loc, (xa_air_ra_vreg_rep(Vr) =:= "simd"), Fr)
+            end,
+            xa_be_a64_build_xlocs(Vregs, al_wrap((I + 1)), N, Locs, Fr, al_cons(Xloc, Acc))
     end.
 
 %% Compute the complete 16B-aligned AArch64 stack frame layout using a precomputed `(max-stage has-call has-sw has-fp)` scan.
@@ -15309,7 +15348,11 @@ xa_be_a64_build_frame_with_scan(AirFn, Mfn, RaRes, VrepM, Fscan, ForceFrameP) ->
     Nb = xa_air_v_nblks(Blks),
     Vregs = xa_air_ra_mfn_vregs(Mfn),
     Nv = al_len(Vregs),
-    LocMap = xa_air_ra_res_loc_map(RaRes),
+    LocMap = case xa_air_ra_res_loc_vec(RaRes) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_air_ra_res_loc_map(RaRes)
+    end,
     RaCounted = xa_air_ra_res_counted_p(RaRes),
     RaNgc = xa_air_ra_res_n_gc_slots(RaRes),
     Fscan1 = case (Fscan =:= nil orelse Fscan =:= []) of
@@ -15325,7 +15368,7 @@ xa_be_a64_build_frame_with_scan(AirFn, Mfn, RaRes, VrepM, Fscan, ForceFrameP) ->
     SavedFpsave = xa_air_ra_res_saved_fpsave(RaRes),
     KRoots = xa_list_len(SavedRoots),
     EffCounted = case RaCounted of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
         _ ->
             (MaxStage > 0)
     end,
@@ -15432,8 +15475,7 @@ xa_be_a64_build_frame_with_scan(AirFn, Mfn, RaRes, VrepM, Fscan, ForceFrameP) ->
             false -> xa_be_a64_align_up(al_wrap((TmpBase + 64)), 16)
         end
     end,
-    XlocMap = xa_be_a64_build_xloc_map(Vregs, 0, Nv, LocMap, Rmap1, Tmp0Off, Tmp1Off, #{}),
-    al_vec([
+    Fr = al_vec([
         'a64-frame',
         EffCounted,
         FramelessP,
@@ -15459,8 +15501,9 @@ xa_be_a64_build_frame_with_scan(AirFn, Mfn, RaRes, VrepM, Fscan, ForceFrameP) ->
         AllocaBaseFpOff,
         AllocaOffsMap,
         PosAfterProf,
-        XlocMap
-    ]).
+        nil
+    ]),
+    al_put(Fr, 25, xa_be_a64_build_xlocs(Vregs, 0, Nv, LocMap, Fr, nil)).
 
 %% Compute the complete 16B-aligned AArch64 stack frame layout: counted GC area, callee-saved
 %% roots/raw/FP regs, 16B SIMD + 8B raw spill offsets, tmp0..tmp3, prof slot, and l.alloca area.
@@ -16213,34 +16256,24 @@ xa_be_a64_load_const_reg(Op, Reg, BoxIntP, DataMap, St) ->
         end
     end.
 
-%% Look up an AIR vreg's pre-resolved concrete AArch64 operand in O(1), falling back to exact error diagnostics on miss.
+%% Look up an AIR vreg's concrete AArch64 operand by id, preserving missing-vreg diagnostics.
 xa_be_a64_vreg_loc(Vname, LocMap, Vmap, Fr) ->
-    Xloc = maps:get(Vname, al_at(Fr, 25), nil),
-    case (not (Xloc =:= nil orelse Xloc =:= [])) of
-        true -> Xloc;
+    Vid = xa_air_ra_vmap_get(Vmap, Vname),
+    case (Vid =:= nil orelse Vid =:= []) of
+        true -> error(("Unknown AIR vreg: " ++ Vname));
         false ->
-            Vid = maps:get(Vname, Vmap, nil),
-            case (Vid =:= nil orelse Vid =:= []) of
-                true -> error(("Unknown AIR vreg: " ++ Vname));
+            Tbl = al_at(Fr, 25),
+            Xloc = case (is_tuple(Tbl) andalso element(1, Tbl) =:= al_vec) of
+                true -> al_at(Tbl, Vid);
+                false -> maps:get(Vname, Tbl, nil)
+            end,
+            case (not (Xloc =:= nil orelse Xloc =:= [])) of
+                true -> Xloc;
                 false ->
-                    Loc = maps:get(Vid, LocMap, nil),
+                    Loc = xa_be_a64_ra_loc(LocMap, Vid),
                     case (Loc =:= nil orelse Loc =:= []) of
                         true -> error(("Unallocated AIR vreg: " ++ Vname));
-                        false -> case is_list(Loc) of
-                            true -> Gid = xa_be_a64_gpr_id(Loc),
-                            case (Gid >= 0) of
-                                true -> al_cons(gpr, Gid);
-                                false ->
-                                    Fid = xa_be_a64_fpr_id(Loc),
-                                    case (Fid >= 0) of
-                                        true -> al_cons(fpr, Fid);
-                                        false -> error(("Unknown A64 register: " ++ Loc))
-                                    end
-                            end;
-                            false -> Rep = maps:get(Vid, xa_be_a64_fr_vrep_m(Fr), nil),
-                            SimdP = ((not (Rep =:= nil orelse Rep =:= [])) andalso (Rep =:= "simd")),
-                            xa_be_a64_resolve_loc_typed(Loc, SimdP, Fr)
-                        end
+                        false -> xa_be_a64_resolve_loc_typed(Loc, (xa_air_ra_vrep_get(xa_be_a64_fr_vrep_m(Fr), Vid) =:= "simd"), Fr)
                     end
             end
     end.
@@ -16353,7 +16386,7 @@ xa_be_a64_mir_add_uses_nofixed_int(RawArgs, Vmap, Acc) ->
             case (not (xa_air_v_op_tag(A) =:= var)) of
                 true -> xa_be_a64_mir_add_uses_nofixed_int(al_cdr(RawArgs), Vmap, Acc);
                 false ->
-                    Vid = maps:get(xa_air_v_op_arg1(A), Vmap, nil),
+                    Vid = xa_air_ra_vmap_get(Vmap, xa_air_v_op_arg1(A)),
                     case (Vid =:= nil orelse Vid =:= []) of
                         true -> xa_be_a64_mir_add_uses_nofixed_int(al_cdr(RawArgs), Vmap, Acc);
                         false -> xa_be_a64_mir_add_uses_nofixed_int(al_cdr(RawArgs), Vmap, al_cons(xa_air_ra_mk_use(Vid, any), Acc))
@@ -16371,11 +16404,11 @@ xa_be_a64_mir_add_uses_nofixed(RawArgs, Vmap, VrepM, Acc) ->
             case (not (xa_air_v_op_tag(A) =:= var)) of
                 true -> xa_be_a64_mir_add_uses_nofixed(al_cdr(RawArgs), Vmap, VrepM, Acc);
                 false ->
-                    Vid = maps:get(xa_air_v_op_arg1(A), Vmap, nil),
+                    Vid = xa_air_ra_vmap_get(Vmap, xa_air_v_op_arg1(A)),
                     case (Vid =:= nil orelse Vid =:= []) of
                         true -> xa_be_a64_mir_add_uses_nofixed(al_cdr(RawArgs), Vmap, VrepM, Acc);
                         false ->
-                            Con = case al_truthy(xa_be_a64_rep_fp_simd_p(maps:get(Vid, VrepM, nil))) of
+                            Con = case al_truthy(xa_be_a64_rep_fp_simd_p(xa_air_ra_vrep_get(VrepM, Vid))) of
                                 true -> fp;
                                 false -> any
                             end,
@@ -16411,7 +16444,7 @@ xa_be_a64_mir_add_uses_raw(RawArgs, RawIdx, Vmap, VrepM, Ucfg, Gidx, Fidx, Fixed
                         Acc
                     );
                 false ->
-                    Vid = maps:get(xa_air_v_op_arg1(A), Vmap, nil),
+                    Vid = xa_air_ra_vmap_get(Vmap, xa_air_v_op_arg1(A)),
                     case (Vid =:= nil orelse Vid =:= []) of
                         true ->
                             xa_be_a64_mir_add_uses_raw(
@@ -16428,7 +16461,7 @@ xa_be_a64_mir_add_uses_raw(RawArgs, RawIdx, Vmap, VrepM, Ucfg, Gidx, Fidx, Fixed
                         false ->
                             FpOrSimd = case (not (VrepM =:= nil orelse VrepM =:= [])) of
                                 true ->
-                                    xa_be_a64_rep_fp_simd_p(maps:get(Vid, VrepM, nil));
+                                    xa_be_a64_rep_fp_simd_p(xa_air_ra_vrep_get(VrepM, Vid));
                                 false -> nil
                             end,
                             Ukind = al_nth(0, Ucfg),
@@ -16511,7 +16544,7 @@ xa_be_a64_mir_build_defs_loop(Dvids, Idx, VrepM, SysP, Trets, NTrets, Tfp, CallO
             Vid = al_car(Dvids),
             FpOrSimd = case (not (VrepM =:= nil orelse VrepM =:= [])) of
                 true ->
-                    xa_be_a64_rep_fp_simd_p(maps:get(Vid, VrepM, nil));
+                    xa_be_a64_rep_fp_simd_p(xa_air_ra_vrep_get(VrepM, Vid));
                 false -> nil
             end,
             Con = case ((Idx =:= 0) andalso al_truthy(SysP)) of
@@ -16651,7 +16684,7 @@ xa_be_a64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs) ->
     DefVids = case (Dsts =:= nil orelse Dsts =:= []) of
         true -> nil;
         false -> case al_null(al_cdr(Dsts)) of
-            true -> Dv = maps:get(xa_air_v_dst_name(al_car(Dsts)), Vmap, nil),
+            true -> Dv = xa_air_ra_vmap_get(Vmap, xa_air_v_dst_name(al_car(Dsts))),
             case (Dv =:= nil orelse Dv =:= []) of
                 true -> nil;
                 false -> [Dv]
@@ -17131,7 +17164,7 @@ xa_be_a64_use_cnt_get(UseCnt, Vname) ->
     case is_map(UseCnt) of
         true -> maps:get(Vname, UseCnt, nil);
         false ->
-            Vid = maps:get(Vname, al_car(UseCnt), nil),
+            Vid = xa_air_ra_vmap_get(al_car(UseCnt), Vname),
             case (Vid =:= nil orelse Vid =:= []) of
                 true -> nil;
                 false ->
@@ -17149,7 +17182,7 @@ xa_be_a64_use_cnt_has(UseCnt, Vname) ->
     case is_map(UseCnt) of
         true -> maps:is_key(Vname, UseCnt);
         false ->
-            Vid = maps:get(Vname, al_car(UseCnt), nil),
+            Vid = xa_air_ra_vmap_get(al_car(UseCnt), Vname),
             ((not (Vid =:= nil orelse Vid =:= [])) andalso (al_at(al_cdr(UseCnt), Vid) > 0))
     end.
 
@@ -17164,7 +17197,7 @@ xa_be_a64_count_fn_uses_loop(Binfo, Bi, Iinfo, Ii, Ops, Uvec) ->
         Rest = al_cdr(Ops),
         Tag = xa_air_v_op_tag(Op),
         case (Tag =:= var) of
-            true -> Vid = maps:get(xa_air_v_op_arg1(Op), al_at(Binfo, 2), nil),
+            true -> Vid = xa_air_ra_vmap_get(al_at(Binfo, 2), xa_air_v_op_arg1(Op)),
             xa_be_a64_count_fn_uses_loop(
                 Binfo,
                 Bi,
@@ -17697,7 +17730,7 @@ xa_be_a64_build_mir_with_scan(AirFn, Target, FnLblMap) ->
     Nblks = xa_air_v_nblks(Blocks),
     Valtbl = xa_air_fn_valtbl(AirFn),
     Vars = xa_air_v_ordered_vars(AirFn),
-    Vr = xa_air_ra_bridge_vregs_loop(Vars, Valtbl, 0, #{}, #{}, nil),
+    Vr = xa_air_ra_bridge_vregs_v(Vars, Valtbl),
     Vmap = al_nth(0, Vr),
     VrepM = al_nth(1, Vr),
     Vregs = al_nth(2, Vr),
@@ -17745,7 +17778,7 @@ xa_be_a64_build_mir(AirFn, Target) ->
     Nblks = xa_air_v_nblks(Blocks),
     Valtbl = xa_air_fn_valtbl(AirFn),
     Vars = xa_air_v_ordered_vars(AirFn),
-    Vr = xa_air_ra_bridge_vregs_loop(Vars, Valtbl, 0, #{}, #{}, nil),
+    Vr = xa_air_ra_bridge_vregs_v(Vars, Valtbl),
     Vmap = al_nth(0, Vr),
     VrepM = al_nth(1, Vr),
     Vregs = al_nth(2, Vr),
@@ -18352,7 +18385,7 @@ xa_be_a64_entry_param_split(Params, Gidx, Fidx, Eidx, LocMap, Vmap, LiveM, Targe
             Rk = xa_air_ra_rep_kind(xa_air_ra_norm_rep(Pty)),
             FpOrSimd = ((Rk =:= fp) orelse (Rk =:= simd)),
             SimdP = (Rk =:= simd),
-            Vh = maps:get(Pname, Vmap, nil),
+            Vh = xa_air_ra_vmap_get(Vmap, Pname),
             Vid = case (Vh =:= nil orelse Vh =:= []) of
                 true -> -1;
                 false -> Vh
@@ -18360,7 +18393,7 @@ xa_be_a64_entry_param_split(Params, Gidx, Fidx, Eidx, LocMap, Vmap, LiveM, Targe
             LiveP = ((Vid >= 0) andalso maps:is_key(Vid, LiveM)),
             LocRaw = case (not al_truthy(LiveP)) of
                 true -> nil;
-                false -> maps:get(Vid, LocMap, nil)
+                false -> xa_be_a64_ra_loc(LocMap, Vid)
             end,
             Loc = case ((not (LocRaw =:= nil orelse LocRaw =:= [])) andalso
                 al_truthy(SimdP) andalso
@@ -18509,7 +18542,7 @@ xa_be_a64_clo_self_pairs(Vids, LocMap, LiveM, Acc) ->
             Vid = al_car(Vids),
             LiveP = maps:is_key(Vid, LiveM),
             Lh = case al_truthy(LiveP) of
-                true -> maps:get(Vid, LocMap, nil);
+                true -> xa_be_a64_ra_loc(LocMap, Vid);
                 false -> nil
             end,
             xa_be_a64_clo_self_pairs(
@@ -21156,7 +21189,7 @@ xa_be_a64_split_call_args(Args, Gidx, Fidx, Eidx, Vmap, Valtbl, LocMap, RegPairs
                     true -> DstReg = al_nth(Fidx, Tfp),
                     case (Tag =:= var) of
                         true ->
-                            Loc0 = maps:get(maps:get(xa_air_v_op_arg1(Op), Vmap, nil), LocMap, nil),
+                            Loc0 = xa_be_a64_ra_loc(LocMap, xa_air_ra_vmap_get(Vmap, xa_air_v_op_arg1(Op))),
                             Loc = case (al_truthy(SimdP) andalso al_truthy(xa_air_ra_raw_slot_p(Loc0))) of
                                 true -> ['simd-slot', al_nth(1, Loc0)];
                                 false -> Loc0
@@ -21210,7 +21243,7 @@ xa_be_a64_split_call_args(Args, Gidx, Fidx, Eidx, Vmap, Valtbl, LocMap, RegPairs
                     true -> DstReg_1 = al_nth(Gidx, Targs),
                     case (Tag =:= var) of
                         true ->
-                            Loc_1 = maps:get(maps:get(xa_air_v_op_arg1(Op), Vmap, nil), LocMap, nil),
+                            Loc_1 = xa_be_a64_ra_loc(LocMap, xa_air_ra_vmap_get(Vmap, xa_air_v_op_arg1(Op))),
                             xa_be_a64_split_call_args(
                                 al_cdr(Args),
                                 al_wrap((Gidx + 1)),
@@ -21626,7 +21659,7 @@ xa_be_a64_emit_mv_gpr_recv_core(RaLocs, Xlocs, LiveFlags, Fr, SkipClearMarkerP, 
 
 %% Check whether a named vreg is live according to RA intervals.
 xa_be_a64_vname_live_p(Vname, Vmap, LiveM) ->
-    Vid = maps:get(Vname, Vmap, nil),
+    Vid = xa_air_ra_vmap_get(Vmap, Vname),
     ((not (Vid =:= nil orelse Vid =:= [])) andalso maps:is_key(Vid, LiveM)).
 
 %% Partition call return destinations into GPR return lanes and `d0..d7` FP/SIMD parcopy pairs,
@@ -21640,7 +21673,7 @@ xa_be_a64_split_recv_dsts_ex(Dsts, LocMap, Vmap, Fr, UseCntM, Fidx, GprRa, GprXl
             Dty = xa_air_v_dst_type(D),
             Rk = xa_air_ra_rep_kind(xa_air_ra_norm_rep(Dty)),
             FpOrSimd = ((Rk =:= fp) orelse (Rk =:= simd)),
-            Vid = maps:get(Dname, Vmap, nil),
+            Vid = xa_air_ra_vmap_get(Vmap, Dname),
             LiveP = case maps:is_key(Vid, xa_be_a64_fr_live_m(Fr)) of
                 true ->
                     case (UseCntM =:= nil orelse UseCntM =:= []) of
@@ -21650,7 +21683,7 @@ xa_be_a64_split_recv_dsts_ex(Dsts, LocMap, Vmap, Fr, UseCntM, Fidx, GprRa, GprXl
                     end;
                 false -> nil
             end,
-            Loc0 = maps:get(Vid, LocMap, nil),
+            Loc0 = xa_be_a64_ra_loc(LocMap, Vid),
             Loc = case ((Rk =:= simd) andalso al_truthy(xa_air_ra_raw_slot_p(Loc0))) of
                 true -> ['simd-slot', al_nth(1, Loc0)];
                 false -> Loc0
@@ -21788,7 +21821,7 @@ xa_be_a64_emit_call_clo_ex(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, UseCnt
                     xa_be_a64_emit([bcond, "ne", Lslow], _Th2_1)
             end,
             CloPair = case (xa_air_v_op_tag(OpClo) =:= var) of
-                true -> [al_cons("x9", maps:get(maps:get(xa_air_v_op_arg1(OpClo), Vmap, nil), LocMap, nil))];
+                true -> [al_cons("x9", xa_be_a64_ra_loc(LocMap, xa_air_ra_vmap_get(Vmap, xa_air_v_op_arg1(OpClo))))];
                 false -> nil
             end,
             St2 = xa_be_a64_emit_fixed_args_setup(Cargs, CloPair, Valtbl, LocMap, Vmap, Fr, DataMap, St1),
@@ -22092,7 +22125,7 @@ xa_be_a64_ext_reg_pairs_loop(ClsList, Cargs, Vmap, LocMap, RegPairs, ImmRegs) ->
                 end,
                 case (Tag =:= var) of
                     true ->
-                        Loc0 = maps:get(maps:get(xa_air_v_op_arg1(Op), Vmap, nil), LocMap, nil),
+                        Loc0 = xa_be_a64_ra_loc(LocMap, xa_air_ra_vmap_get(Vmap, xa_air_v_op_arg1(Op))),
                         xa_be_a64_ext_reg_pairs_loop(
                             al_cdr(ClsList),
                             Cargs,
@@ -25750,13 +25783,13 @@ xa_be_a64_bref_var_pairs(Bparams, ArgOps, Vmap, LocMap, VrepM, Acc) ->
             case (not (xa_air_v_op_tag(Aop) =:= var)) of
                 true -> xa_be_a64_bref_var_pairs(al_cdr(Bparams), al_cdr(ArgOps), Vmap, LocMap, VrepM, Acc);
                 false ->
-                    Dvid = maps:get(xa_air_v_param_name(P), Vmap, nil),
-                    Svid = maps:get(xa_air_v_op_arg1(Aop), Vmap, nil),
+                    Dvid = xa_air_ra_vmap_get(Vmap, xa_air_v_param_name(P)),
+                    Svid = xa_air_ra_vmap_get(Vmap, xa_air_v_op_arg1(Aop)),
                     case ((Dvid =:= nil orelse Dvid =:= []) orelse (Svid =:= nil orelse Svid =:= [])) of
                         true -> xa_be_a64_bref_var_pairs(al_cdr(Bparams), al_cdr(ArgOps), Vmap, LocMap, VrepM, Acc);
                         false ->
-                            Dl = maps:get(Dvid, LocMap, nil),
-                            Sl = maps:get(Svid, LocMap, nil),
+                            Dl = xa_be_a64_ra_loc(LocMap, Dvid),
+                            Sl = xa_be_a64_ra_loc(LocMap, Svid),
                             case ((Dl =:= nil orelse Dl =:= []) orelse (Sl =:= nil orelse Sl =:= [])) of
                                 true -> xa_be_a64_bref_var_pairs(al_cdr(Bparams), al_cdr(ArgOps), Vmap, LocMap, VrepM, Acc);
                                 false ->
@@ -25949,7 +25982,7 @@ xa_be_a64_typed_reg_pairs(Items, Regs, RkSimdP, Vmap, LocMap, RegAcc, ImmAcc) ->
             Rname = al_car(Regs),
             case (xa_air_v_op_tag(Op) =:= var) of
                 true ->
-                    Loc0 = maps:get(maps:get(xa_air_v_op_arg1(Op), Vmap, nil), LocMap, nil),
+                    Loc0 = xa_be_a64_ra_loc(LocMap, xa_air_ra_vmap_get(Vmap, xa_air_v_op_arg1(Op))),
                     Loc = case (al_truthy(ItemSimdP) andalso al_truthy(xa_air_ra_raw_slot_p(Loc0))) of
                         true -> ['simd-slot', al_nth(1, Loc0)];
                         false -> Loc0
@@ -26156,7 +26189,7 @@ xa_be_a64_mv_reg_pairs_typed(Args, Regs, BoxP, LocMap, Vmap, RegAcc, ImmAcc) ->
             Rname = al_car(Regs),
             case (xa_air_v_op_tag(Op) =:= var) of
                 true ->
-                    Loc = maps:get(maps:get(xa_air_v_op_arg1(Op), Vmap, nil), LocMap, nil),
+                    Loc = xa_be_a64_ra_loc(LocMap, xa_air_ra_vmap_get(Vmap, xa_air_v_op_arg1(Op))),
                     xa_be_a64_mv_reg_pairs_typed(
                         al_cdr(Args),
                         al_cdr(Regs),
@@ -26306,7 +26339,7 @@ xa_be_a64_emit_tailcall_clo(Args, Attrs, AirFn, Ctx, St) ->
         end
     end,
     CloPair = case (xa_air_v_op_tag(OpClo) =:= var) of
-        true -> [al_cons("x9", maps:get(maps:get(xa_air_v_op_arg1(OpClo), Vmap, nil), LocMap, nil))];
+        true -> [al_cons("x9", xa_be_a64_ra_loc(LocMap, xa_air_ra_vmap_get(Vmap, xa_air_v_op_arg1(OpClo))))];
         false -> nil
     end,
     St2 = xa_be_a64_emit_fixed_args_setup(Cargs, CloPair, Valtbl, LocMap, Vmap, Fr, DataMap, St1),
@@ -28058,9 +28091,9 @@ xa_be_a64_collect_handler_params(Params, LocMap, Vmap, Fr, RaAcc, XlAcc, LiveAcc
         true -> [lists:reverse(RaAcc), lists:reverse(XlAcc), lists:reverse(LiveAcc)];
         false ->
             Pname = xa_air_v_param_name(al_car(Params)),
-            Vid = maps:get(Pname, Vmap, nil),
+            Vid = xa_air_ra_vmap_get(Vmap, Pname),
             LiveP = maps:is_key(Vid, xa_be_a64_fr_live_m(Fr)),
-            Raloc = maps:get(Vid, LocMap, nil),
+            Raloc = xa_be_a64_ra_loc(LocMap, Vid),
             Xloc = xa_be_a64_resolve_loc(Raloc, Fr),
             xa_be_a64_collect_handler_params(
                 al_cdr(Params),
@@ -36213,7 +36246,11 @@ xa_be_a64_compile_fn_with_tgt_sv(AirLFn, FnLblMap, DataMap, Cmod, FastRaP, Check
             BlRes = xa_be_a64_reserve_blk_lbls(Nblks, Cmod),
             BlkLblMap = al_car(BlRes),
             Cmod1 = al_cdr(BlRes),
-            LocMap = xa_air_ra_res_loc_map(RaRes),
+            LocMap = case xa_air_ra_res_loc_vec(RaRes) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_air_ra_res_loc_map(RaRes)
+            end,
             NVregs = al_len(xa_air_ra_mfn_vregs(Mfn)),
             UseCntM = al_cons(Vmap, xa_be_a64_count_fn_uses_v(Blks, Nblks, Vmap, NVregs)),
             HasSw = al_nth(2, Fscan),
@@ -36747,6 +36784,181 @@ xa_be_a64_compile_mod_packed_par(Funcs, FnLblMap, DataMap, Cmod, FastRaP, CheckP
                 xa_cmod_xcmbigord(Cmod),
                 xa_cmod_xcmquos(Cmod),
                 xa_cmod_xcmdata(Cmod)
+            )
+    end.
+
+%% Analyze only the raw forms that can affect the single-value return summary. The lowered worker audit
+%% below makes this prediction safe even if a future Alien-S construct is not recognized here.
+% local
+xa_be_a64_rt_sv_body(Xs, Next, Deps, FnLblMap) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> case (Next =:= nil orelse Next =:= []) of
+            true -> al_cons(true, Deps);
+            false -> xa_be_a64_rt_sv_body(al_car(Next), al_cdr(Next), Deps, FnLblMap)
+        end;
+        false -> case (not al_pairp(al_car(Xs))) of
+            true -> xa_be_a64_rt_sv_body(al_cdr(Xs), Next, Deps, FnLblMap);
+            false -> F = al_car(Xs),
+            Op = al_car(F),
+            case Op of
+                ret -> case al_pairp(al_cdr(al_cdr(F))) of
+                    true -> nil;
+                    false -> xa_be_a64_rt_sv_body(al_cdr(Xs), Next, Deps, FnLblMap)
+                end;
+                'tailcall-clo' -> nil;
+                tailcall -> Nm = xa_air_rt_lbl_str(al_car(al_cdr(F))),
+                case al_truthy(xa_air_rt_nogc_ext_p(Nm)) of
+                    true ->
+                        case al_truthy(xa_be_a64_peep_rt_sv_p(Nm)) of
+                            true -> xa_be_a64_rt_sv_body(al_cdr(Xs), Next, Deps, FnLblMap);
+                            false -> nil
+                        end;
+                    false -> xa_be_a64_rt_sv_body(al_cdr(Xs), Next, al_cons(xa_be_a64_fn_lbl(Nm, FnLblMap), Deps), FnLblMap)
+                end;
+                impl -> xa_be_a64_rt_sv_body(
+                    xa_air_rt_pick_impl(al_cdr(F), "aarch64"),
+                    al_cons(al_cdr(Xs), Next),
+                    Deps,
+                    FnLblMap
+                );
+                _ -> xa_be_a64_rt_sv_body(F, al_cons(al_cdr(Xs), Next), Deps, FnLblMap)
+            end
+        end
+    end.
+
+%% Seed the shared return map and tail dependencies with the original (not lowered) runtime form order.
+% local
+xa_be_a64_rt_sv_init(Rforms, FnLblMap, SvM, Deps) ->
+    case (Rforms =:= nil orelse Rforms =:= []) of
+        true -> xa_be_a64_sv_fixpoint(Deps, SvM);
+        false ->
+            Hdr = xa_air_rt_parse_routine_hdr(al_car(Rforms)),
+            Nm = xa_be_a64_fn_lbl(al_car(Hdr), FnLblMap),
+            R = xa_be_a64_rt_sv_body(al_nth(4, Hdr), nil, nil, FnLblMap),
+            case (R =:= nil orelse R =:= []) of
+                true -> xa_be_a64_rt_sv_init(al_cdr(Rforms), FnLblMap, SvM, Deps);
+                false ->
+                    xa_be_a64_rt_sv_init(
+                        al_cdr(Rforms),
+                        FnLblMap,
+                        al_put(SvM, Nm, true),
+                        case al_null(al_cdr(R)) of
+                            true -> Deps;
+                            false -> al_cons(al_cons(Nm, al_cdr(R)), Deps)
+                        end
+                    )
+            end
+    end.
+
+%% Confirm global predictions against each lowered AIR-L function and the same tail dependency relation.
+% local
+xa_be_a64_rt_sv_matches_p(Fns, FnLblMap, SvM) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> true;
+        false ->
+            Fn = al_car(Fns),
+            Blks = xa_air_fn_blocks(Fn),
+            Nm = xa_be_a64_fn_lbl(xa_air_fn_name(Fn), FnLblMap),
+            R = xa_be_a64_sv_scan_blks(Blks, 0, xa_air_v_nblks(Blks), FnLblMap, nil),
+            Ok = case al_truthy(al_car(R)) of true -> xa_be_a64_sv_deps_ok_p(al_cdr(R), SvM); false -> nil end,
+            case ((not (Ok =:= nil orelse Ok =:= [])) =:= maps:is_key(Nm, SvM)) of
+                true ->
+                    xa_be_a64_rt_sv_matches_p(al_cdr(Fns), FnLblMap, SvM);
+                false -> nil
+            end
+    end.
+
+%% Lower and assemble one trusted runtime slice on the same worker, keeping AIR-L off the handoff path.
+% local
+xa_be_a64_full_rt_chunk(Task) ->
+    RtLbls = al_nth(3, Task),
+    Shared = al_nth(7, Task),
+    Fns = xa_air_rt_lower_routines(al_nth(1, Task), "aarch64", al_car(Shared)),
+    SvM = al_cdr(Shared),
+    Cm = xa_be_a64_cmod_chunk_init(al_nth(2, Task), al_car(Task)),
+    case al_truthy(xa_be_a64_rt_sv_matches_p(Fns, RtLbls, SvM)) of
+        true ->
+            xa_be_a64_compile_fns_packed_loop_sv(
+                Fns,
+                RtLbls,
+                al_nth(4, Task),
+                Cm,
+                nil,
+                nil,
+                xa_air_ra_target_a64(),
+                xa_be_a64_stream_new(0, nil),
+                SvM
+            );
+        false -> nil
+    end.
+
+%% A prediction mismatch discards every packed worker result before linking.
+% local
+xa_be_a64_full_rt_lowered_p(Chunks, I, N) ->
+    case (I >= N) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (not al_null(al_at(Chunks, I))) of
+                true ->
+                    xa_be_a64_full_rt_lowered_p(Chunks, al_wrap((I + 1)), N);
+                false -> nil
+            end
+    end.
+
+%% Keep the original eight-way partition and deterministic symbol ranges, exchanging packed code, not lowered AIR-L.
+% local
+xa_be_a64_compile_full_rt_packed(Rforms, Sigs, FnLblMap, DataMap, Cmod) ->
+    Nworkers = 8,
+    N = xa_list_len(Rforms),
+    Q = al_wrap(al_div(N, Nworkers)),
+    R = al_mod(N, Nworkers),
+    Id0 = xa_cmod_xcmid(Cmod),
+    IdStep = 10000000,
+    SvM = xa_be_a64_rt_sv_init(Rforms, FnLblMap, #{}, nil),
+    Tasks = xa_be_a64_par_split_tasks_sv(
+        Rforms,
+        0,
+        Nworkers,
+        Q,
+        R,
+        Id0,
+        IdStep,
+        Cmod,
+        FnLblMap,
+        DataMap,
+        nil,
+        nil,
+        al_cons(Sigs, SvM),
+        nil
+    ),
+    ResVec = pmap_vec(fun xa_be_a64_full_rt_chunk/1, Tasks),
+    NewId = al_wrap((Id0 + al_wrap((al_wrap((Nworkers + 1)) * IdStep)))),
+    case al_truthy(xa_be_a64_full_rt_lowered_p(ResVec, 0, Nworkers)) of
+        true ->
+            xa_be_a64_par_merge_packed_res(
+                ResVec,
+                0,
+                Nworkers,
+                Cmod,
+                NewId,
+                nil,
+                xa_cmod_xcmsyms(Cmod),
+                xa_cmod_xcmsymord(Cmod),
+                xa_cmod_xcmstrs(Cmod),
+                xa_cmod_xcmstrord(Cmod),
+                xa_cmod_xcmbigs(Cmod),
+                xa_cmod_xcmbigord(Cmod),
+                xa_cmod_xcmquos(Cmod),
+                xa_cmod_xcmdata(Cmod)
+            );
+        false ->
+            xa_be_a64_compile_mod_packed_par(
+                xa_air_rt_lower_routines(Rforms, "aarch64", Sigs),
+                FnLblMap,
+                DataMap,
+                Cmod,
+                nil,
+                nil
             )
     end.
 
@@ -40879,16 +41091,28 @@ xa_be_a64_collect_chunks_lbls(Chunks, Tbl) ->
 %% Compile the shaken runtime, synthesize `xa_init_program` and JIT symtab, and link user+runtime+top chunks into ELF64.
 xa_be_a64_finish_elf_from_user_opts(UChunks, TopChunks, Cmod0c, UsesJitP, BcloRefs0, RtPr, TopFn, FnLblMap0) ->
     BcloTbl = xa_air_rt_bclo_table(),
-    RtMod = al_car(RtPr),
-    RtFnLblMap = al_cdr(RtPr),
+    RtMod = case al_truthy(UsesJitP) of
+        true -> nil;
+        false -> al_car(RtPr)
+    end,
+    RtFnLblMap = case al_truthy(UsesJitP) of
+        true -> al_nth(3, RtPr);
+        false -> al_cdr(RtPr)
+    end,
     BcloRefs = case al_truthy(UsesJitP) of
         true -> maps:keys(BcloTbl);
         false -> xa_be_a64_merge_bclos(BcloRefs0, xa_air_rt_collect_bclo_refs(RtMod, Cmod0c))
     end,
-    RtModData = xa_air_mod_data(RtMod),
+    RtModData = case al_truthy(UsesJitP) of
+        true -> al_car(RtPr);
+        false -> xa_air_mod_data(RtMod)
+    end,
     RtDm = xa_be_a64_build_data_map_loop(RtModData, #{}),
     Cmod0p = xa_air_preintern_data_loop(RtModData, Cmod0c),
-    RtRes = xa_be_a64_compile_mod_packed_par(xa_air_mod_funcs(RtMod), RtFnLblMap, RtDm, Cmod0p, nil, nil),
+    RtRes = case al_truthy(UsesJitP) of
+        true -> xa_be_a64_compile_full_rt_packed(al_nth(1, RtPr), al_nth(2, RtPr), RtFnLblMap, RtDm, Cmod0p);
+        false -> xa_be_a64_compile_mod_packed_par(xa_air_mod_funcs(RtMod), RtFnLblMap, RtDm, Cmod0p, nil, nil)
+    end,
     RtPl = case al_truthy(xa_air_err_p(RtRes)) of
         true -> error(al_cdr(RtRes));
         false -> al_cdr(RtRes)
@@ -40902,7 +41126,10 @@ xa_be_a64_finish_elf_from_user_opts(UChunks, TopChunks, Cmod0c, UsesJitP, BcloRe
         true -> BcloRefs;
         false -> xa_be_a64_merge_bclos(BcloRefs, xa_air_rt_collect_bclo_refs(nil, Modf))
     end,
-    JitStubs = xa_be_a64_unused_jit_cli_stubs(RtMod),
+    JitStubs = case al_truthy(UsesJitP) of
+        true -> nil;
+        false -> xa_be_a64_unused_jit_cli_stubs(RtMod)
+    end,
     PfxIr = xa_append_fast(xa_be_a64_trampoline_ir(), JitStubs),
     PfxChunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(PfxIr, 0, xa_be_a64_stream_new(0, nil))),
     InitChunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(InitIr, 0, xa_be_a64_stream_new(0, nil))),
@@ -40974,23 +41201,26 @@ xa_be_a64_merge_top_fused(TopRes, Mpl, NewId) ->
         end
     end.
 
-%% Select the full AArch64 runtime when JIT is used, else tree-shake it (re-including sandbox worker if isolated sandbox is live).
-xa_be_a64_shake_rt_for(UsesJitP, Lmod, ExtraRoots) ->
+%% Select the full raw runtime for JIT. For ordinary ELFs, resolve isolated-sandbox worker
+%% requirements before lowering the shaken runtime.
+% local
+xa_be_a64_elf_rt_plan(UsesJitP, Lmod, ExtraRoots) ->
     case al_truthy(UsesJitP) of
-        true -> xa_air_rt_full_mod_and_lbl_map("aarch64");
+        true -> xa_air_rt_full_raw_and_lbl_map();
         false ->
-            Pr1 = xa_air_rt_shaken_mod_and_lbl_map_opts("aarch64", Lmod, ExtraRoots, nil),
-            case ((not al_null(xa_air_rt_find_fn(xa_air_mod_funcs(al_car(Pr1)), "rt_b_xa_jit_sandbox_isolated"))) andalso
-                al_null(xa_air_rt_find_fn(xa_air_mod_funcs(al_car(Pr1)), "rt_sandbox_worker_main"))) of
-                true ->
-                    xa_air_rt_shaken_mod_and_lbl_map_opts(
-                        "aarch64",
-                        Lmod,
-                        al_cons("rt_sandbox_worker_main", ExtraRoots),
-                        nil
-                    );
-                false -> Pr1
-            end
+            Refs = case (Lmod =:= nil orelse Lmod =:= []) of
+                true -> nil;
+                false -> xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(Lmod), nil)
+            end,
+            Raw = xa_air_rt_shaken_raw_from_refs("aarch64", Refs, ExtraRoots),
+            Names = xa_air_rt_rform_names_map(al_nth(1, Raw), #{}),
+            Live = case (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", Names)) andalso
+                (not al_truthy(xa_sb_has_p("rt_sandbox_worker_main", Names)))) of
+                true -> xa_air_rt_shaken_raw_from_refs("aarch64", Refs, al_cons("rt_sandbox_worker_main", ExtraRoots));
+                false -> Raw
+            end,
+            Fns = xa_air_rt_lower_routines(al_nth(1, Live), "aarch64", al_nth(2, Live)),
+            al_cons(xa_air_mk_mod("xa_rt_full", al_nth(0, Live), Fns, ["privileged"]), al_nth(3, Live))
     end.
 
 %% End-to-end Linux AArch64 static ELF64 compiler from Alien AST forms (fused parallel pipeline for >=64 defs)
@@ -41094,7 +41324,7 @@ xa_be_a64_build_elf_from_air_opts(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts
                     UsesJitP = al_nth(4, Mpl),
                     BcloFlbls = xa_be_a64_collect_bclo_flbls(BcloRefs0, BcloTbl, nil),
                     ExtraRoots = xa_append_fast(URefs, xa_be_a64_extra_roots(Cmod0c, BcloFlbls, UsesJitP)),
-                    RtPr = xa_be_a64_shake_rt_for(UsesJitP, nil, ExtraRoots),
+                    RtPr = xa_be_a64_elf_rt_plan(UsesJitP, nil, ExtraRoots),
                     xa_be_a64_finish_elf_from_user_opts(
                         UChunks,
                         TopChunks,
@@ -41148,7 +41378,7 @@ xa_be_a64_build_elf_from_air_opts(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts
             BcloRefs0_1 = xa_air_rt_collect_bclo_refs(Lmod, Cmod0c_1),
             BcloFlbls_1 = xa_be_a64_collect_bclo_flbls(BcloRefs0_1, BcloTbl, nil),
             ExtraRoots_1 = xa_be_a64_extra_roots(Cmod0c_1, BcloFlbls_1, UsesJitP_1),
-            RtPr_1 = xa_be_a64_shake_rt_for(UsesJitP_1, Lmod, ExtraRoots_1),
+            RtPr_1 = xa_be_a64_elf_rt_plan(UsesJitP_1, Lmod, ExtraRoots_1),
             xa_be_a64_finish_elf_from_user_opts(
                 UChunks_1,
                 TopChunks_1,
@@ -45909,9 +46139,34 @@ xa_be_a64_r12_selftest() ->
 )))
     end.
 
+%% Decode the low word of a small ELF fixture's 64-bit header field using the Stage-0 reader primitives.
+% local
+xa_be_a64_test_read_u32(S, I) ->
+    (al_at(S, I) bor (al_wrap((al_at(S, al_wrap((I + 1))) bsl 8)) bor (al_wrap((al_at(S, al_wrap((I + 2))) bsl 16)) bor al_wrap((al_at(S, al_wrap((I + 3))) bsl 24))))).
+
+%% Exercise file/memory sizes and a data relocation to a moved standalone buffer.
+% local
+xa_be_a64_acr_bss_selftest() ->
+    Forms = [[lbl, "_start"]],
+    Ch = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(Forms, 0, xa_be_a64_stream_new(0, nil))),
+    RtData = [[lbl, "rt_unix_fd_tab"], [zeros, 32768]],
+    UserData = [[lbl, "ptr"], [addr, "rt_unix_fd_tab"]],
+    Elf = xa_be_a64_link_acr_packed([Ch], RtData, UserData),
+    S = xa_chunks_to_bytes(al_cdr(Elf)),
+    DataOff = xa_be_a64_test_read_u32(S, 128),
+    DataVa = xa_be_a64_test_read_u32(S, 136),
+    ((xa_be_a64_test_read_u32(S, 152) =:= 8) andalso
+        (xa_be_a64_test_read_u32(S, 160) =:= 32784) andalso
+        (al_len(S) =:= al_wrap((DataOff + 8))) andalso
+        (xa_be_a64_test_read_u32(S, DataOff) =:= al_wrap((DataVa + 16)))).
+
 %% Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 %% full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 xa_be_a64_selftest() ->
+    _AcrBssCheck = case al_truthy(xa_be_a64_acr_bss_selftest()) of
+        true -> true;
+        false -> error("a64 ACR BSS layout selftest failed")
+    end,
     _TailFrameCheck = xa_be_x64_tail_frame_selftest(true),
     _LocalPeepCheck = case al_truthy(xa_be_a64_r5_local_peep_selftest()) of
         true -> true;

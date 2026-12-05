@@ -922,8 +922,7 @@ def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p):
                 xa_be_a64_x86data_to_a64_loop(xa_acr_a64_patch_max_frame(data_norm, mf, None), None)
             )
             udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None)
-            data_forms = xa_append_fast(rt_data, xa_append_fast(acr_data, udata))
-            return xa_be_a64_par_merge_packed_opts(code_chunks, data_forms, 0, None)
+            return xa_be_a64_link_acr_packed(code_chunks, rt_data, xa_append_fast(acr_data, udata))
 
 # Compile user Alien forms with the preemptive AArch64 ACR runtime at -O1 into a packed ELF64.
 # !caps: (!jit !io !try)
