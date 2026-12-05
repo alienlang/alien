@@ -20,6 +20,7 @@
 (import exp.ml.recsys :as rec)
 (import exp.ml.mixed_precision :as mp)
 (import exp.ml.runtime :as rt)
+(import exp.ml.plan_opt_rt :as popt)
 (import exp.ml.exec_rt :as ex)
 
 ;; ---------------------------------------------------------------------------
@@ -940,19 +941,45 @@
     (assert-ok "small-stack free C" (rt/rt-free sess c))
     t))
 
+;; Covers the f32 GEMM tiles through both standalone RPC and PLAN_RUN at 256 KiB.
+(def- check-small-stack-f32! ((sess rt/RtSession) (relu-p bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (assert-ok "small-stack f32 A" (rt/rt-fill sess "f32" 2048 -1.0)))
+         (b (assert-ok "small-stack f32 B" (rt/rt-fill sess "f32" 2097152 1.0)))
+         (op (if relu-p
+               (popt/gemm-epi-plan-line 'relu "p:0" "p:1" "none" "none" 2 2048 1024 nil nil)
+               "GEMM p:0 p:1 2 2048 1024 0 0"))
+         (c (assert-ok "small-stack direct f32 GEMM"
+              (if relu-p (popt/rt-gemm-epi! sess 'relu a b 0 0 2 2048 1024 nil nil)
+                (rt/rt-gemm sess a b 2 2048 1024 nil nil))))
+         (plan-id (assert-ok "small-stack PLAN_CREATE" (rt/rt-plan-create sess 2 '(0) (list op))))
+         (p (car (assert-ok "small-stack PLAN_RUN" (rt/rt-plan-run sess plan-id (list a b) nil))))
+         (expected (f32-vec-make 4096 (if relu-p 0.0 -1024.0)))
+         (direct (assert-ok "small-stack download direct f32" (rt/rt-download-f32 sess c)))
+         (planned (assert-ok "small-stack download plan f32" (rt/rt-download-f32 sess p))))
+    (assert-eq "small-stack direct f32 length" 4096 (len direct))
+    (assert-eq "small-stack plan f32 length" 4096 (len planned))
+    (assert-bits-identical "small-stack direct f32" expected direct 0)
+    (assert-bits-identical "small-stack plan f32" expected planned 0)
+    (assert-ok "small-stack PLAN_FREE" (rt/rt-plan-free sess plan-id))
+    (assert-ok "small-stack f32 free A" (rt/rt-free sess a))
+    (assert-ok "small-stack f32 free B" (rt/rt-free sess b))
+    (assert-ok "small-stack f32 free C" (rt/rt-free sess c))
+    (assert-ok "small-stack f32 free plan output" (rt/rt-free sess p))
+    t))
+
 ;; Exercises calling-thread and pooled tiles without stacking large GEMM panels under RPC frames.
 (def- test-small-stack! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  ;; Shared-memory RPC nests two daemon command frames; socket RPC only needs one.
-  (let* ((kib (if (equal (sh/getenv "ALIEN_ML_SHM") "0") 256 448))
-         (wrapper (make-thread-wrapper! tmpdir rt-bin 4 kib))
+  (let* ((wrapper (make-thread-wrapper! tmpdir rt-bin 4 256))
          (sess (assert-ok "small-stack rt-start" (rt/rt-start wrapper "cpu")))
          (res (xa-try (lambda ()
+                        (check-small-stack-f32! sess nil)
+                        (check-small-stack-f32! sess t)
                         (check-small-stack-gemm! sess 1 64 64 64)
                         (check-small-stack-gemm! sess 1 64 128 600)
                         (check-small-stack-gemm! sess 64 32 32 64)))))
     (rt/rt-stop sess)
     (assert-eq (cat "small-stack GEMM/BMM: " (format-sexp res)) 'ok (at res 0))
-    (print (cat "  [OK] BF16 small-stack GEMM/BMM (" (str kib) " KiB daemon stack)"))
+    (print "  [OK] f32 GEMM/GEMM_EPI (direct and PLAN_RUN) and BF16 GEMM/BMM at 256 KiB")
     t))
 
 ;; ---------------------------------------------------------------------------

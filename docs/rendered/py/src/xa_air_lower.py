@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 898 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 899 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1041,8 +1041,6 @@ def xa_air_l_guard_kind_sym(s):
         return "pid"
     elif al_equal(low, "slice"):
         return "slice"
-    elif al_equal(low, "strbuf"):
-        return "strbuf"
     elif (al_equal(low, "closure") or al_equal(low, "fn") or al_equal(low, "function")):
         return "closure"
     elif (al_equal(low, "f64-vec") or
@@ -2381,8 +2379,6 @@ def xa_air_l_pred_kind(hn):
         return "pid"
     elif al_equal(hn, "slicep"):
         return "slice"
-    elif al_equal(hn, "strbufp"):
-        return "strbuf"
     elif al_equal(hn, "functionp"):
         return "closure"
     elif al_equal(hn, "i64-vecp"):
@@ -2567,28 +2563,6 @@ def xa_air_l_rt_builtin_lo(hn):
         return [2, 2, "rt_ffi_read_f64", "ffi"]
     elif al_equal(hn, "ffi-write-f64"):
         return [3, 3, "rt_ffi_write_f64", "ffi"]
-    elif al_equal(hn, "ffi-alloc-buf"):
-        return [1, 1, "rt_ffi_alloc_buf", "ffi"]
-    elif al_equal(hn, "ffi-free-buf"):
-        return [2, 2, "rt_ffi_free_buf", "ffi"]
-    elif al_equal(hn, "ffi-read-u8"):
-        return [2, 2, "rt_ffi_read_u8", "ffi"]
-    elif al_equal(hn, "ffi-write-u8"):
-        return [3, 3, "rt_ffi_write_u8", "ffi"]
-    elif al_equal(hn, "ffi-memcpy"):
-        return [3, 3, "rt_ffi_memcpy", "ffi"]
-    elif al_equal(hn, "ffi-memset"):
-        return [3, 3, "rt_ffi_memset", "ffi"]
-    elif al_equal(hn, "ffi-read-f64-vec"):
-        return [2, 2, "rt_ffi_read_f64_vec", "ffi"]
-    elif al_equal(hn, "ffi-read-f64-vec-into!"):
-        return [3, 3, "rt_ffi_read_f64_vec_into", "ffi"]
-    elif al_equal(hn, "ffi-write-f64-vec"):
-        return [3, 3, "rt_ffi_write_f64_vec", "ffi"]
-    elif al_equal(hn, "ffi-read-i64-vec"):
-        return [2, 2, "rt_ffi_read_i64_vec", "ffi"]
-    elif al_equal(hn, "ffi-write-i64-vec"):
-        return [3, 3, "rt_ffi_write_i64_vec", "ffi"]
     elif al_equal(hn, "cli-args"):
         return [0, 0, "rt_b_cli_args", "io"]
     elif al_equal(hn, "append-file"):
@@ -2687,16 +2661,6 @@ def xa_air_l_rt_builtin_hi(hn):
         return [0, 0, "rt_b_sys_argv", "io"]
     elif al_equal(hn, "sys-time-ns"):
         return [0, 0, "rt_b_sys_time_ns", "io"]
-    elif al_equal(hn, "sys-fd-read-ptr"):
-        return [3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"]
-    elif al_equal(hn, "sys-fd-read-exact-ptr"):
-        return [3, 3, "rt_b_sys_fd_read_exact_ptr", "io+ffi"]
-    elif al_equal(hn, "sys-fd-write-ptr"):
-        return [3, 3, "rt_b_sys_fd_write_ptr", "io+ffi"]
-    elif al_equal(hn, "sys-fd-read-bytes"):
-        return [2, 2, "rt_b_sys_fd_read_bytes", "io"]
-    elif al_equal(hn, "sys-fd-write-bytes"):
-        return [4, 4, "rt_b_sys_fd_write_bytes", "io"]
     elif al_equal(hn, "write-file"):
         return [2, 2, "rt_b_write_file", "fs-rw"]
     elif al_equal(hn, "write-stdout"):
@@ -3387,8 +3351,6 @@ def xa_air_l_tail_retguard_kind(st):
             g0 = head(rguards)
             if (g0 is None):
                 return "any"
-            elif al_equal(g0, "strbuf"):
-                return sym("unsupported")
             elif stringp(g0):
                 return g0
             else:
@@ -4042,7 +4004,8 @@ def xa_air_l_finish_args(tag, data, vnames, env, kstk, st):
         cap = nth(1, data)
         in_tail = nth(2, data)
         want_mv = nth(3, data)
-        attrs = (None if (cap is None) else [["cap", cap]])
+        xattrs = xa_air_l_nth_or_nil(data, 4)
+        attrs = (xattrs if (cap is None) else cons(["cap", cap], xattrs))
         st1 = (st if (cap is None) else xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)))
         mv_rt_p = (al_equal(rt_name, "rt_b_apply") or al_equal(rt_name, "rt_b_funcall"))
         rcnt = xa_air_l_st_retcnt(st1)
@@ -6647,11 +6610,31 @@ def xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
                 r = xa_air_l_emit1("tv", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), vn], [sym("imm-i"), al_wrap((11 + al_wrap((8 * slot))))]], st)
                 return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
             elif ((al_eq(tag, sym("prim-h")) or al_eq(tag, sym("prim-call-rt"))) and
-                (al_num_eq(argc, 3) or al_truthy(string_eq_at(xa_bi_name(hn), 0, "strbuf-"))) and
+                al_num_eq(argc, 3) and
                 (not (xa_air_l_fbip_upd_lbl(hn, args, env, st) is None))):
                 return xa_air_l_eval_args(args, env, sym("prim-call-rt"), [xa_air_l_fbip_upd_lbl(hn, args, env, st), None, in_tail, want_mv], kstk, st)
+            elif (al_eq(tag, sym("prim-call-rt")) and
+                al_equal(nth(0, data), "rt_b_send") and
+                al_num_eq(argc, 2) and
+                (not (xa_air_l_send_move_kind(nth(1, args), env, st) is None))):
+                return xa_air_l_eval_args(args, env, sym("prim-call-rt"), [
+                    "rt_b_send",
+                    nth(1, data),
+                    in_tail,
+                    want_mv,
+                    [["send-move", xa_air_l_send_move_kind(nth(1, args), env, st)]]
+                ], kstk, st)
             else:
                 return xa_air_l_eval_args(args, env, tag, data, kstk, st)
+
+# Packed vector kind ("i64-vec" or "f64-vec") of a uniquely owned `send` message, else nil. Only stock-inert
+# metadata: the `send-move` attr it yields is read solely by the opt-in ACR pass (`rt_acr_send_move`).
+def xa_air_l_send_move_kind(e, env, st):
+    ub = xa_air_l_uniq_expr_base(e, env, st)
+    if (al_equal(ub, "i64-vec") or al_equal(ub, "f64-vec")):
+        return ub
+    else:
+        return None
 
 # Test whether symbol expression `arg-expr` resolves in `env` to an unshadowed FBIP linear-ownership parameter
 # in slot `kind-idx` (0=rlin, 1=mlin) of the current function's FBIP table.
@@ -6729,9 +6712,7 @@ def xa_air_l_uniq_sym_base(e, env, st):
 
 # Builtins always allocating a fresh container, mapped to its kind, else nil.
 def xa_air_l_uniq_fresh_base(bn, argc):
-    if (al_num_eq(argc, 1) and al_equal(bn, "strbuf-new")):
-        return "strbuf"
-    elif al_equal(bn, "vec"):
+    if al_equal(bn, "vec"):
         return "vec"
     elif ((al_equal(bn, "make-map") or al_equal(bn, "map")) and al_num_eq(argc, 0)):
         return "map"
@@ -6757,10 +6738,7 @@ def xa_air_l_uniq_fresh_base(bn, argc):
 
 # Argument index of the container an ownership-preserving update builtin returns, else -1.
 def xa_air_l_uniq_upd_idx(bn, argc):
-    if (al_truthy(xa_strbuf_update_p(bn, argc)) or
-        (al_num_eq(argc, 1) and al_equal(bn, "strbuf-clear!"))):
-        return 0
-    elif (al_num_eq(argc, 3) and al_equal(bn, "f64-vec-axpy")):
+    if (al_num_eq(argc, 3) and al_equal(bn, "f64-vec-axpy")):
         return 2
     elif (al_num_eq(argc, 3) and
         (al_equal(bn, "put") or
@@ -6805,17 +6783,10 @@ def xa_air_l_uniq_expr_base(e, env, st):
             else:
                 return None
 
-# In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil.
+# In-place `rt_fbip_*` routine for a 3-argument update builtin on a uniquely owned container, else nil.
 def xa_air_l_fbip_upd_lbl(hn, args, env, st):
     bn = xa_bi_name(hn)
-    if (al_truthy(string_eq_at(bn, 0, "strbuf-")) and
-        (al_truthy(xa_strbuf_update_p(bn, xa_list_len(args))) or
-            (al_equal(bn, "strbuf-clear!") and al_num_eq(xa_list_len(args), 1)))):
-        if al_equal(xa_air_l_uniq_expr_base(head(args), env, st), "strbuf"):
-            return ("rt_fbip" + al_sub((nth(1, xa_builtin_info(bn))), 4, al_len(nth(1, xa_builtin_info(bn)))))
-        else:
-            return None
-    elif al_equal(bn, "put"):
+    if al_equal(bn, "put"):
         ub = xa_air_l_uniq_expr_base(head(args), env, st)
         if al_equal(ub, "map"):
             return "rt_fbip_map_put"
@@ -8123,26 +8094,30 @@ def xa_air_l_reg_dsts_vt(dsts, op, facts, blk_id, idx, valtbl, valord_rev, vid):
         dty = nth(1, d)
         return xa_air_l_reg_dsts_vt(tail(dsts), op, facts, blk_id, idx, map_put(valtbl, dname, [vid, dty, facts, blk_id, idx, op]), cons(dname, valord_rev), al_wrap((vid + 1)))
 
-# Index destinations in AIR instruction order, reading the fixed record spine once per nonempty destination list.
+# Iterate over a block's instruction vector to populate `valtbl` and `valord`, inlining the common 0-dst and
+# 1-dst cases directly without tuple allocation and walking the air-inst spine once for dsts, op and facts.
 def xa_air_l_reg_insts_vt(insts, i, n, blk_id, valtbl, valord_rev, vid):
     if (i >= n):
         return [valtbl, valord_rev, vid]
     else:
-        fields = tail(al_vec_ref(insts, i))
-        dsts = head(fields)
+        ins = al_vec_ref(insts, i)
+        ia = (tail(ins) if pairp(ins) else None)
+        dsts = (head(ia) if pairp(ia) else None)
         if (dsts is None):
             return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, valtbl, valord_rev, vid)
         else:
-            tail_2 = tail(fields)
-            op = head(tail_2)
-            facts = head(tail(tail(tail_2)))
+            ib = (tail(ia) if pairp(ia) else None)
+            op = (head(ib) if pairp(ib) else None)
+            ic = (tail(ib) if pairp(ib) else None)
+            id = (tail(ic) if pairp(ic) else None)
+            facts = (head(id) if pairp(id) else None)
             if (tail(dsts) is None):
                 d = head(dsts)
                 dname = head(d)
                 return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, map_put(valtbl, dname, [vid, head(tail(d)), facts, blk_id, i, op]), cons(dname, valord_rev), al_wrap((vid + 1)))
             else:
                 st = xa_air_l_reg_dsts_vt(dsts, op, facts, blk_id, i, valtbl, valord_rev, vid)
-                return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, head(st), head(tail(st)), nth(2, st))
+                return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, nth(0, st), nth(1, st), nth(2, st))
 
 # Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
 # building `valtbl`, `valord`, and `blkidx`.
@@ -8151,11 +8126,15 @@ def xa_air_l_build_blks_loop(raw_blks, blk_id, loophdr, self_tgt, blk_acc, valtb
         return [reverse(blk_acc), valtbl, reverse(valord_rev), blkidx]
     else:
         rb = head(raw_blks)
-        bname = nth(0, rb)
-        bparams = nth(1, rb)
-        insts_vec = xa_air_list_to_vec(nth(2, rb))
-        term = nth(3, rb)
-        battrs0 = head(tail(tail(tail(tail(rb)))))
+        r1 = (tail(rb) if pairp(rb) else None)
+        r2 = (tail(r1) if pairp(r1) else None)
+        r3 = (tail(r2) if pairp(r2) else None)
+        r4 = (tail(r3) if pairp(r3) else None)
+        bname = (head(rb) if pairp(rb) else None)
+        bparams = (head(r1) if pairp(r1) else None)
+        insts_vec = xa_air_list_to_vec((head(r2) if pairp(r2) else None))
+        term = (head(r3) if pairp(r3) else None)
+        battrs0 = head(r4)
         battrs = (
             cons("loop-header", battrs0)
             if (al_truthy(loophdr) and al_equal(bname, self_tgt))
@@ -9064,8 +9043,6 @@ def xa_air_l_cmod_prim_guard_expr(var_sym, pt):
         return [sym("__xa_b_mapp"), var_sym]
     elif al_equal(pt, "slice"):
         return [sym("__xa_b_slicep"), var_sym]
-    elif al_equal(pt, "strbuf"):
-        return [sym("__xa_b_strbufp"), var_sym]
     elif al_equal(pt, "pid"):
         return [sym("__xa_b_pidp"), var_sym]
     elif al_equal(pt, "future"):
@@ -9084,8 +9061,8 @@ def xa_air_l_cmod_prim_guard_expr(var_sym, pt):
         return None
 
 # Synthesize a source-level runtime guard expression for non-optional complex types (`pvec`, `tup:<N>`,
-# the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs). `future` and `strbuf` use
-# scalar `h.check`, preserving the entry binding's ownership facts.
+# the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs; non-optional `future` uses
+# scalar `h.check`).
 def xa_air_l_cmod_struct_guard_nonopt(var_sym, pt, cmod):
     if (not stringp(pt)):
         return None
@@ -9398,7 +9375,6 @@ def xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList:
         "__xa_b_functionp",
         "__xa_b_mapp",
         "__xa_b_slicep",
-        "__xa_b_strbufp",
         "__xa_b_pidp",
         "__xa_b_futurep",
         "__xa_b_i64-vecp",
@@ -12622,8 +12598,7 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
             al_equal(rtn, "rt_b_symbol_to_string") or
             al_equal(rtn, "rt_b_mmap_file") or
             al_equal(rtn, "rt_b_read_file") or
-            al_equal(rtn, "rt_b_bytes_concat") or
-            al_equal(rtn, "rt_b_strbuf_to_str")):
+            al_equal(rtn, "rt_b_bytes_concat")):
             return "string"
         elif (al_equal(rtn, "rt_b_vec") or al_equal(rtn, "rt_b_vec_set") or al_equal(rtn, "rt_fbip_vec_set")):
             return "vec"
@@ -12643,11 +12618,7 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
             al_equal(rtn, "rt_b_bytes_skip_ws") or
             al_equal(rtn, "rt_b_bytes_scan_atom") or
             al_equal(rtn, "rt_b_bytes_find_byte") or
-            al_equal(rtn, "rt_b_bytes_u32_at") or
-            al_equal(rtn, "rt_b_bytes_find_byte_in") or
-            al_equal(rtn, "rt_b_bytes_find_json_special") or
-            al_equal(rtn, "rt_b_bytes_skip_json_ws") or
-            al_equal(rtn, "rt_b_strbuf_len")):
+            al_equal(rtn, "rt_b_bytes_u32_at")):
             return "fix"
         else:
             return None
@@ -13200,8 +13171,6 @@ def xa_air_h2l_kind_spec(k):
         return cons(sym("subtags"), [184])
     elif al_equal(k, "slice"):
         return cons(sym("subtags"), [200])
-    elif al_equal(k, "strbuf"):
-        return cons(sym("subtags"), [208])
     elif al_equal(k, "f64"):
         return cons(sym("subtags"), [216])
     elif al_equal(k, "hnode"):

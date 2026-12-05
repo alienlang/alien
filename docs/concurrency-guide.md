@@ -45,6 +45,7 @@ Alien actors communicate by sending immutable values instead of sharing writable
 ### Share-Nothing Messaging & Zero-Copy Large Binaries
 
 - Messages sent via `(send pid val)` are copied into the recipient's isolated heap, **except** immutable strings/binaries `>= 4 KB`, which are promoted once to off-heap atomic reference-counted `SHARED_BIN` buffers and shared across actors with zero copying.
+- Under `--acr`, sending a uniquely owned `!i64-vec` or `!f64-vec` of at least 64 KiB to a local actor **moves** it: its pages are remapped into the receiver's heap instead of copied (tens of microseconds for 8 MiB on x86-64), the sender's vector becomes empty, and any later use of it is a compile-time uniqueness error. `recv-i64-vec` / `recv-f64-vec` from [`lib/acr_linear.aln`](../lib/acr_linear.aln) receive the next message as a fresh unique vector, so a receiver can update it in place and move it on ([details](ACR.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance), `tests/acr/t44_acr_linear_send.aln`).
 - Closures are rejected in actor messages on every backend (both stock and ACR) to preserve strict heap isolation.
 - Local messages and `spawn` arguments obey the same 256-level nesting cap as remote TCP messages: a deeper value fails cleanly in the sender with a catchable `Unserializable message value`, so every receiver, down to a 256 KB ACR green-actor stack, can decode what it is sent.
 
