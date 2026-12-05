@@ -6507,6 +6507,26 @@ fn xa_acr_dio_pool_routines() -> Val {
                             vec![
                                 sym("progn"),
                                 vec![
+                                    sym("impl"),
+                                    vec![
+                                        sym("acr-lib"),
+                                        vec![
+                                            sym("if"),
+                                            vec![
+                                                sym("!="),
+                                                vec![
+                                                    sym("load-acq"),
+                                                    sym("i64"),
+                                                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_lib_stopping"]],
+                                                    0
+                                                ],
+                                                0
+                                            ],
+                                            vec![sym("break")]
+                                        ]
+                                    ]
+                                ],
+                                vec![
                                     sym("if"),
                                     vec![sym("!="), sym("skipped"), 0],
                                     vec![

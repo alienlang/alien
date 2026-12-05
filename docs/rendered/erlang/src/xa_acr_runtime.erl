@@ -64,9 +64,13 @@ xa_acr_rt_data_ir() ->
         quad_data(0),
         label("acr_rr_seed"),
         quad_data(0),
+        label("acr_lib_thr_lock"),
         quad_data(0),
+        label("acr_lib_thr_tab"),
         quad_data(0),
+        label("acr_lib_thr_n"),
         quad_data(0),
+        label("acr_lib_map_tab"),
         quad_data(0),
         quad_data(0),
         quad_data(0),
@@ -272,6 +276,7 @@ xa_acr_rt_data_ir() ->
         quad_data(0),
         label("acr_idle_nappers"),
         quad_data(0),
+        label("acr_lib_stopping"),
         quad_data(0),
         quad_data(0),
         quad_data(0),
@@ -312,6 +317,11 @@ xa_acr_rt_data_labels() ->
         "acr_rr_seed",
         "acr_main_lock",
         "acr_main_act",
+        "acr_lib_thr_lock",
+        "acr_lib_thr_tab",
+        "acr_lib_thr_n",
+        "acr_lib_map_tab",
+        "acr_lib_stopping",
         "acr_use_fsgsbase",
         "acr_tc_pgsz",
         "acr_pool_cap",
@@ -1012,6 +1022,7 @@ xa_acr_rt_core_routines() ->
                                 ],
                                 ['set!', cur, m],
                                 ['set!', 'end', ['+', m, chunk_sz]],
+                                [impl, ['acr-lib', ['call-void', "rt_acr_lib_track", m, chunk_sz]]],
                                 [store, i64, ['i64->ptr', ['sym-addr', "acr_slab_end"]], 0, 'end']
                             ]
                         ],
@@ -1490,6 +1501,7 @@ xa_acr_rt_core_routines() ->
                                 [progn, ['call-void', "rt_spin_unlock", lk], [ret, 0]]
                             ],
                             ['set!', cur, m],
+                            [impl, ['acr-lib', ['call-void', "rt_acr_lib_track", m, ['or', 4325376, [shl, 1, 62]]]]],
                             [store, i64, ['i64->ptr', ['sym-addr', "acr_tcp_end"]], 0, ['+', m, 4325376]]
                         ]
                     ],
@@ -1825,6 +1837,7 @@ xa_acr_rt_core_routines() ->
                                     [[m, i64, [sys, mmap, 0, 262144, 3, 32802, -1, 0]]],
                                     ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [ret, 0]],
                                     ['set!', p, m],
+                                    [impl, ['acr-lib', ['call-void', "rt_acr_lib_track", m, 262144]]],
                                     [store, i64, ['i64->ptr', bp], 8, ['+', m, 262144]]
                                 ]
                             ],
@@ -1857,6 +1870,7 @@ xa_acr_rt_core_routines() ->
                                 [progn, ['call-void', "rt_spin_unlock", lk], [ret, 0]]
                             ],
                             ['set!', p, m],
+                            [impl, ['acr-lib', ['call-void', "rt_acr_lib_track", m, 1048576]]],
                             [store, i64, ['i64->ptr', ['sym-addr', "acr_cblk_end"]], 0, ['+', m, 1048576]]
                         ]
                     ],
@@ -2427,6 +2441,7 @@ xa_acr_rt_core_routines() ->
                                                 [progn, ['call-void', "rt_spin_unlock", lk], [ret, m]]
                                             ],
                                             ['set!', p, nm],
+                                            [impl, ['acr-lib', ['call-void', "rt_acr_lib_track", nm, 1048576]]],
                                             [store, i64, ['i64->ptr', ['sym-addr', "acr_sarg_end"]], 0, ['+', nm, 1048576]]
                                         ]
                                     ],
@@ -2639,6 +2654,7 @@ xa_acr_rt_core_routines() ->
                             ],
                             ['set!', p, m],
                             ['set!', e, ['+', m, 1048576]],
+                            [impl, ['acr-lib', ['call-void', "rt_acr_lib_track", m, 1048576]]],
                             [store, i64, ['i64->ptr', pe], 0, e]
                         ]
                     ],
@@ -5591,6 +5607,13 @@ xa_acr_rt_sched_routines() ->
                                     [wseq_s, i64, ['load-acq', i64, ['i64->ptr', w], 32]],
                                     [has_wsh, i64, ['if', ['==', sim, 0], [call, "rt_acr_reactor_shard_has_waiters", w], 0]],
                                     [smode, i64, ['if', ['!=', has_wsh, 0], 2, 1]]
+                                ],
+                                [
+                                    impl,
+                                    [
+                                        'acr-lib',
+                                        ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_lib_stopping"]], 0], 0], [break]]
+                                    ]
                                 ],
                                 [
                                     'let*',
@@ -9738,39 +9761,6 @@ xa_acr_rt_abi_routines() ->
                     ]
                 ]
             ]
-        ],
-        [
-            routine,
-            "rt_acr_lib_shutdown",
-            nil,
-            '->',
-            [i64],
-            [attrs, noguard, 'no-tc'],
-            ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_inited"]], 0], 0], [ret, -1]],
-            ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_inited"]], 0], 0], [ret, -1]],
-            ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_ctrl_inited"]], 0], 0], [ret, -1]],
-            ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_dio_inited"]], 0], 0], [ret, -1]],
-            [
-                'if',
-                ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_dio_fast_inited"]], 0], 0],
-                [ret, -1]
-            ],
-            [
-                'if',
-                ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_node_listen_claimed"]], 0], 0],
-                [ret, -1]
-            ],
-            [
-                'let',
-                [[bk, i64, ['sym-addr', "rt_peer_buckets"]], [b, i64, 0]],
-                [
-                    while,
-                    ['<', b, 256],
-                    ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['+', bk, [shl, b, 3]]], 0], 0], [ret, -1]],
-                    ['set!', b, ['+', b, 1]]
-                ]
-            ],
-            [tailcall, "rt_lib_shutdown"]
         ]
     ].
 
@@ -9912,8 +9902,7 @@ xa_acr_rt_expected_sigs() ->
             ["rt_acr_recv_timeout", ["val"], ["val"]],
             ["rt_acr_ok_cons", ["val"], ["val"]],
             ["rt_acr_recv_mbox_raw", ["val"], ["val"]],
-            ["rt_acr_monitor", ["val"], ["val"]],
-            ["rt_acr_lib_shutdown", nil, ["i64"]]
+            ["rt_acr_monitor", ["val"], ["val"]]
         ],
         xa_acr_links_expected_sigs()
     ).

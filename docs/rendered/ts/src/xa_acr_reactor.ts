@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 40 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 41 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7053,6 +7053,21 @@ function xaAcrReactorCoreRoutines(): unknown {
           sym("while"),
           [sym("=="), 1n, 1n],
           [
+            sym("impl"),
+            [
+              sym("acr-lib"),
+              [
+                sym("if"),
+                [
+                  sym("!="),
+                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_stopping"]], 0n],
+                  0n
+                ],
+                [sym("break")]
+              ]
+            ]
+          ],
+          [
             sym("if"),
             [sym("!="), sym("need_drain"), 0n],
             [
@@ -8730,7 +8745,14 @@ function xaAcrReactorCoreRoutines(): unknown {
           ]
         ]
       ]
-    ],
+    ]
+  ];
+}
+
+/** Return the reactor park and wait-fd routines (kept right after xa-acr-reactor-core-routines in the forms order). */
+// local
+function xaAcrReactorWaitRoutines(): unknown {
+  return [
     [
       sym("routine"),
       "rt_acr_reactor_wait_park",
@@ -15546,6 +15568,21 @@ function xaAcrReactorNodeRoutines(): unknown {
               [sym("=="), sym("job"), 0n],
               [
                 sym("progn"),
+                [
+                  sym("impl"),
+                  [
+                    sym("acr-lib"),
+                    [
+                      sym("if"),
+                      [
+                        sym("!="),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_stopping"]], 0n],
+                        0n
+                      ],
+                      [sym("break")]
+                    ]
+                  ]
+                ],
                 [sym("sys-void"), sym("futex"), sym("qft"), 128n, sym("seq"), 0n, 0n, 0n],
                 [sym("continue")]
               ]
@@ -16139,6 +16176,7 @@ function xaAcrReactorNodeRoutines(): unknown {
       sym("->"),
       null,
       [sym("attrs"), sym("noguard")],
+      [sym("impl"), [sym("acr-lib"), [sym("call-void"), "rt_acr_lib_thr_forget"]]],
       [
         sym("let*"),
         [
@@ -16358,6 +16396,7 @@ function xaAcrReactorNodeRoutines(): unknown {
       sym("->"),
       null,
       [sym("attrs"), sym("noguard")],
+      [sym("impl"), [sym("acr-lib"), [sym("call-void"), "rt_acr_lib_thr_forget"]]],
       [
         sym("let"),
         [
@@ -16861,6 +16900,7 @@ function xaAcrReactorNodeRoutines(): unknown {
       sym("->"),
       null,
       [sym("attrs"), sym("noguard")],
+      [sym("impl"), [sym("acr-lib"), [sym("call-void"), "rt_acr_lib_thr_forget"]]],
       [
         sym("let"),
         [
@@ -18873,6 +18913,7 @@ export function xaAcrReactorForms(): unknown {
     xaAcrReactorDataForms(),
     xaAcrReactorUringRoutines(),
     xaAcrReactorCoreRoutines(),
+    xaAcrReactorWaitRoutines(),
     xaAcrReactorUnixRoutines(),
     xaAcrReactorTcpRoutines(),
     xaAcrReactorV6UdpRoutines(),

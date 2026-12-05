@@ -2324,6 +2324,8 @@
             (call-void "rt_spin_unlock" qlk)
             (if (== job 0)
               (progn
+                ;; --acr --lib shutdown: seq was read under qlk, so a stop raised before the futex bump is never missed.
+                (impl (acr-lib (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_lib_stopping")) 0) 0) (break))))
                 (if (!= skipped 0)
                   (progn
                     (store i64 (i64->ptr ts) 0 0)

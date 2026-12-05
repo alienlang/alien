@@ -243,7 +243,10 @@ xa_acr_a64_manifest_for(A64AsmIr, Td) ->
                                 DioForms,
                                 xa_append_fast(
                                     xa_acr_reactor_forms(),
-                                    xa_append_fast(xa_acr_reactor_apple_forms_for(Td), xa_acr_par_forms())
+                                    xa_append_fast(
+                                        xa_acr_reactor_apple_forms_for(Td),
+                                        xa_append_fast(xa_acr_par_forms(), xa_acr_lib_forms())
+                                    )
                                 )
                             )
                         ),
@@ -253,7 +256,10 @@ xa_acr_a64_manifest_for(A64AsmIr, Td) ->
                                 DioSigs,
                                 xa_append_fast(
                                     xa_acr_reactor_expected_sigs(),
-                                    xa_append_fast(xa_acr_reactor_apple_sigs_for(Td), xa_acr_par_expected_sigs())
+                                    xa_append_fast(
+                                        xa_acr_reactor_apple_sigs_for(Td),
+                                        xa_append_fast(xa_acr_par_expected_sigs(), xa_acr_lib_expected_sigs())
+                                    )
                                 )
                             )
                         ),
@@ -1279,8 +1285,8 @@ xa_acr_a64_obj_compile_user(Funcs, FnLblMap, DataMap, Cmod, PreemptP, RaTgt, SvM
             end
     end.
 
-%% Point the AArch64 `<pfx>alien_lib_shutdown` lifecycle wrapper at rt_acr_lib_shutdown on Android (gate-p), which
-%% fails closed with -1 once detached ACR threads started; other targets keep the wrapper IR unchanged.
+%% Point the AArch64 `<pfx>alien_lib_shutdown` lifecycle wrapper at rt_acr_lib_shutdown when gate-p (every ACR library),
+%% which stops and joins every ACR thread before the stock teardown (or fails closed with -1).
 xa_acr_lib_shutdown_gate_a64(GateP, Ir, Acc) ->
     case (not al_truthy(GateP)) of
         true -> Ir;
@@ -1319,11 +1325,15 @@ xa_acr_a64_check_obj_target(Td) ->
 %% nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 % !caps: (!jit !io !try)
 xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) ->
-    Td1 = xa_acr_a64_check_obj_target(Td),
+    Td0 = xa_acr_a64_check_obj_target(Td),
+    Td1 = xa_acr_lib_td(
+        Td0,
+        case LibP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xa_tgt_ios_p(Td0) end
+    ),
     AppleP = xa_tgt_apple_p(Td1),
     AndroidP = xa_tgt_android_p(Td1),
-    PthreadP = case AppleP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> AndroidP end,
-    LibP1 = case LibP of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> xa_tgt_ios_p(Td1) end,
+    PthreadP = case AppleP of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> AndroidP end,
+    LibP1 = case LibP of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> xa_tgt_ios_p(Td1) end,
     Pfx = case is_list(LibPfx) of
         true -> LibPfx;
         false -> ""
@@ -1349,7 +1359,7 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
             PassRes = xa_acr_audit_and_rewrite_mod(Lmod0, Cmod0b, BcloRefs0, PreemptP),
             Lmod1 = al_nth(0, PassRes),
             BcloRefs1 = al_nth(1, PassRes),
-            FnLblMap = xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(FnLblMap0)))),
+            FnLblMap = xa_acr_all_bclo_fn_lbls(FnLblMap0),
             A64AsmIr = xa_acr_a64_full_asm_ir_for(Td1),
             Man = xa_acr_a64_manifest_for(A64AsmIr, Td1),
             Manifest = xa_acr_prepare_manifest(Man),
@@ -1371,16 +1381,13 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                         true -> URefs0;
                         false -> xa_rev_prepend(BcloRefs1, URefs0)
                     end,
-                    OptUserRefs = case (al_truthy(AndroidP) andalso al_truthy(LibP1)) of
-                        true -> al_cons("rt_acr_lib_shutdown", OptUserRefs0);
-                        false -> OptUserRefs0
-                    end,
+                    OptUserRefs = xa_acr_lib_user_refs(LibP1, OptUserRefs0),
                     AsmOptRefs = xa_acr_scan_a64_asm_refs(A64AsmIr, nil),
                     Shaken = xa_acr_shake_opt_bundle(OptRforms0, DataNorm0, AsmOptRefs, OptUserRefs, FnLblMap, Td1),
                     OptRforms = al_nth(0, Shaken),
                     DataNorm = al_nth(1, Shaken),
                     MergedSigs = xa_acr_merge_map(OptSigs, al_nth(2, StockRaw)),
-                    MergedLbls = xa_acr_merge_map(OptLbls, al_nth(3, StockRaw)),
+                    MergedLbls = xa_acr_lib_lbls(LibP1, xa_acr_merge_map(OptLbls, al_nth(3, StockRaw))),
                     LvPr = xa_acr_a64_lower_and_verify_opt(Man, OptData, OptRforms, MergedSigs, Td1),
                     OptFns = al_car(LvPr),
                     OptLmod = al_cdr(LvPr),
@@ -1442,7 +1449,7 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                     TrampIr = xa_append_fast(
                         xa_obj_a64_rt_tramps(
                             PthreadP,
-                            case LibP1 of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> HasFfi end
+                            case LibP1 of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> HasFfi end
                         ),
                         al_cdr(Pswap)
                     ),
@@ -1457,7 +1464,7 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                         end
                     end,
                     EntryIr = case al_truthy(LibP1) of
-                        true -> xa_acr_lib_shutdown_gate_a64(AndroidP, xa_be_a64_emit_lib_lifecycle_wrappers(Pfx), nil);
+                        true -> xa_acr_lib_shutdown_gate_a64(true, xa_be_a64_emit_lib_lifecycle_wrappers(Pfx), nil);
                         false -> case al_truthy(SaP) of
                             true -> xa_obj_a64_sa_anchor_main(MainIr0);
                             false -> MainIr0
@@ -1525,10 +1532,10 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                         xa_obj_b_exts(Bundle),
                         xa_obj_str_set_loop(AcrExts, xa_obj_allowed_exts_td(Exts, Td1))
                     ),
-                    case al_truthy(AppleP) of
-                        true -> xa_obj_macho_emit(Bundle);
-                        false -> xa_obj_elf_emit(Bundle)
-                    end
+                    al_cons(case al_truthy(AppleP) of
+    true -> xa_obj_macho_emit(Bundle);
+    false -> xa_obj_elf_emit(Bundle)
+end, Ffi)
                 end
             end
     end.
@@ -1556,10 +1563,10 @@ xa_acr_compile_a64_obj_cli() ->
     end,
     _Chk3 = xa_acr_a64_check_obj_target(Tgt),
     Forms = xa_obj_read_forms_loop([FilePath], nil),
-    NurseryBytes = xa_obj_main_nursery_bytes_td(maps:get("gc-size", Opts, nil), _Chk3),
-    Bytes = xa_acr_compile_a64_obj_td(Forms, _Chk3, O2, true, LibP, LibPfx, NurseryBytes),
-    xa_obj_write_file(OutObj, Bytes),
-    OutObj.
+    _Th1 = _Chk3,
+    _Th2 = xa_obj_main_nursery_bytes_td(maps:get("gc-size", Opts, nil), _Th1),
+    _Th3 = xa_acr_compile_a64_obj_td(Forms, _Chk3, O2, true, LibP, LibPfx, _Th2),
+    xa_acr_obj_write_outputs(Opts, OutObj, _Th3).
 
 %% Check that an AArch64 ASM IR list contains zero raw svc instructions.
 % local
