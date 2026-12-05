@@ -736,6 +736,14 @@ int am_turn_view_and_pipeline(AmApp *app, AmVal new_state, bool state_changed,
 int am_viewport_admit(AmApp *app, const AmEvRec *r) {
     AmTurn *t = &app->turn;
     uint32_t gen = r->aux_seq;
+    /* Defense in depth for callers that hand in a record which never went
+     * through am_amev_decode: every viewport dimension and inset stays in the
+     * q4 size envelope so layout arithmetic cannot overflow (R15 H-1). */
+    if (r->arg0 < AM_SCALE_Q4_MIN || r->arg0 > AM_SCALE_Q4_MAX ||
+        r->arg1 < 0 || r->arg1 > AM_Q4_COORD_MAX || r->arg2 < 0 || r->arg2 > AM_Q4_COORD_MAX ||
+        r->arg3 < 0 || r->arg3 > AM_Q4_COORD_MAX || r->arg4 < 0 || r->arg4 > AM_Q4_COORD_MAX) {
+        return AM_ERR_INVALID;
+    }
     int32_t scale = (int32_t)r->arg0;
     if (gen < t->measure_env_gen || (scale != t->vp.scale && gen <= t->measure_env_gen)) {
         return AM_ERR_MEASURE_ENV;
@@ -823,10 +831,14 @@ static int run_update(AmApp *app, const AmEvRec *r, AmVal *state) {
     f[0] = am_val_from_i59((int64_t)r->target_node_id);
     f[1] = am_val_from_i59((int64_t)r->handler_id);
     f[2] = am_val_from_i59(r->arg0);
-    f[3] = am_val_from_i59((int64_t)r->arg1);
+    /* arg1/arg3/arg4 carry raw u32 slots (host_text_rev, effect_id, timer_id,
+     * origin_view_epoch, origin_code_epoch, origin_scroll_gen; EXP-MOBILE
+     * 3.2), so update() sees the decoded unsigned bits exactly like the
+     * admission checks above; arg2 (velocity / status) stays signed (R15 M-6). */
+    f[3] = am_val_from_i59((int64_t)r->arg1_u);
     f[4] = am_val_from_i59((int64_t)r->arg2);
-    f[5] = am_val_from_i59((int64_t)r->arg3);
-    f[6] = am_val_from_i59((int64_t)r->arg4);
+    f[5] = am_val_from_i59((int64_t)r->arg3_u);
+    f[6] = am_val_from_i59((int64_t)r->arg4_u);
     f[7] = AM_NIL;
     if (r->kind == AM_EV_TEXT_CHANGE || r->kind == AM_EV_EFFECT_RESULT) {
         f[7] = am_rt_mk_str(ctx, r->str, r->str_len, &err);
@@ -848,14 +860,29 @@ static int run_update(AmApp *app, const AmEvRec *r, AmVal *state) {
     return AM_OK;
 }
 
-static void async_remove(AmTurn *t, uint8_t kind, uint32_t id) {
+/* True iff (kind, id) is in the COMMITTED pending_async table, i.e. the
+ * effect was issued by an earlier, committed turn and delivered to the host
+ * before the current batch began. Effects emitted inside the current turn
+ * live only in the staged table and are not completable yet. */
+static bool async_committed(const AmApp *app, uint8_t kind, uint32_t id) {
+    for (uint32_t i = 0; i < app->pending_async_count; ++i) {
+        if (app->pending_async[i].kind == kind && app->pending_async[i].id == id) return true;
+    }
+    return false;
+}
+
+/* Retire (kind, id) from the staged pending_async table. Returns true only
+ * when the slot existed and was removed, so callers can drop completions
+ * that were never issued or were already consumed (R15 H-8). */
+static bool async_remove(AmTurn *t, uint8_t kind, uint32_t id) {
     for (uint32_t i = 0; i < t->pending_async_count; ++i) {
         if (t->pending_async[i].kind == kind && t->pending_async[i].id == id) {
             for (uint32_t j = i + 1U; j < t->pending_async_count; ++j) t->pending_async[j - 1U] = t->pending_async[j];
             t->pending_async_count -= 1U;
-            return;
+            return true;
         }
     }
+    return false;
 }
 
 /* node_id -> committed tree index (scratch-backed open addressing). */
@@ -925,7 +952,13 @@ static int process_event(AmApp *app, NodeIdx *ix, const AmEvRec *r, bool allow_u
         case AM_EV_TIMER:
         case AM_EV_EFFECT_RESULT: {
             if (r->arg3_u != app->committed_code_epoch) return AM_OK;
-            async_remove(t, r->kind, r->arg1_u);
+            /* Only a completion for an effect committed (and so delivered)
+             * before this batch began, and still pending in it, may run
+             * update(): a forged, duplicated or replayed completion, or one
+             * naming an effect emitted earlier in this same batch, is dropped
+             * without a receipt or a state change (R15 H-8, Neon HIGH-1). */
+            if (!async_committed(app, r->kind, r->arg1_u)) return AM_OK;
+            if (!async_remove(t, r->kind, r->arg1_u)) return AM_OK;
             AmAsyncReceipt *rc = &app->consumed[t->consumed_count++];
             am_memset(rc, 0, sizeof(*rc));
             rc->kind = r->kind;
@@ -1114,9 +1147,13 @@ static int step_quarantine(AmApp *app, const AmEvHdr *h, AmPatchEnvelope *op) {
         r->arg3_u != app->committed_code_epoch) {
         return AM_ERR_INVALID;
     }
+    /* Quarantine retires exactly one issued completion: an unissued or
+     * already-consumed (kind, id) has nothing to retire and is rejected
+     * before any turn is staged (R15 H-8). */
+    if (!async_committed(app, r->kind, r->arg1_u)) return AM_ERR_INVALID;
     am_turn_begin(app, AM_TK_QUARANTINE);
     AmTurn *t = &app->turn;
-    async_remove(t, r->kind, r->arg1_u);
+    (void)async_remove(t, r->kind, r->arg1_u);
     AmAsyncReceipt *rc = &app->consumed[0];
     am_memset(rc, 0, sizeof(*rc));
     rc->kind = r->kind;
