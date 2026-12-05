@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 112 fns, 14 structs | 55 effectful]
+// [Alien pure view (go) | 114 fns, 14 structs | 56 effectful]
 // effects: spawn=3
 package acr_raft
 
@@ -545,7 +545,7 @@ func makeRaftnodert(st RaftNodeState, n int64, router AlPid[RaftRouterMsg], vote
 	return RaftNodeRt{St: st, N: n, Router: router, Votes: votes, LeaderHint: leaderHint, Round: round, Acked: acked, PendW: pendW, PendR: pendR, Down: down, Idle: idle, Ticker: ticker}
 }
 
-// Transport router state: replica pids, partition labels, liveness, discovery table, and chaos.
+// Transport router state: replica pids, partition labels, liveness, discovery table, cached leader, and chaos.
 type RaftRouterSt struct {
 	N int64
 	Nodes map[int64]AlPid[RaftNodeMsg]
@@ -553,6 +553,7 @@ type RaftRouterSt struct {
 	Alive map[int64]bool
 	Terms map[int64]int64
 	Roles map[int64]AlSym
+	CachedLeader int64
 	NextRef int64
 	DropEvery int64
 	DupEvery int64
@@ -561,11 +562,14 @@ type RaftRouterSt struct {
 	HeldFrom int64
 	HeldTo int64
 	Held *RaftRpc
-	Stats map[int64]int64
+	StatFwd int64
+	StatDrop int64
+	StatDup int64
+	StatReord int64
 }
 
-func makeRaftrouterst(n int64, nodes map[int64]AlPid[RaftNodeMsg], groups map[int64]int64, alive map[int64]bool, terms map[int64]int64, roles map[int64]AlSym, nextRef int64, dropEvery int64, dupEvery int64, reorderEvery int64, counter int64, heldFrom int64, heldTo int64, held *RaftRpc, stats map[int64]int64) RaftRouterSt {
-	return RaftRouterSt{N: n, Nodes: nodes, Groups: groups, Alive: alive, Terms: terms, Roles: roles, NextRef: nextRef, DropEvery: dropEvery, DupEvery: dupEvery, ReorderEvery: reorderEvery, Counter: counter, HeldFrom: heldFrom, HeldTo: heldTo, Held: held, Stats: stats}
+func makeRaftrouterst(n int64, nodes map[int64]AlPid[RaftNodeMsg], groups map[int64]int64, alive map[int64]bool, terms map[int64]int64, roles map[int64]AlSym, cachedLeader int64, nextRef int64, dropEvery int64, dupEvery int64, reorderEvery int64, counter int64, heldFrom int64, heldTo int64, held *RaftRpc, statFwd int64, statDrop int64, statDup int64, statReord int64) RaftRouterSt {
+	return RaftRouterSt{N: n, Nodes: nodes, Groups: groups, Alive: alive, Terms: terms, Roles: roles, CachedLeader: cachedLeader, NextRef: nextRef, DropEvery: dropEvery, DupEvery: dupEvery, ReorderEvery: reorderEvery, Counter: counter, HeldFrom: heldFrom, HeldTo: heldTo, Held: held, StatFwd: statFwd, StatDrop: statDrop, StatDup: statDup, StatReord: statReord}
 }
 
 // Logical clock period in milliseconds: one heartbeat per tick on leaders.
@@ -654,6 +658,21 @@ func raftLogEntries(st RaftNodeState) []RaftLogEntry {
 		raftnodestateLastIndex(st),
 		nil,
 	)
+}
+
+// Copy retained entries in [from, to] into a fresh indexed map (faster than dropping a large prefix).
+// local
+func logCopyRange(src map[int64]RaftLogEntry, from int64, to int64, acc map[int64]RaftLogEntry) map[int64]RaftLogEntry {
+	if (from > to) {
+		return acc
+	} else {
+		return logCopyRange(
+			src,
+			alWrap((from + 1)),
+			to,
+			func() any { if alHas(src, from) { return alPut(acc, from, alGet(src, from)) }; return acc }(),
+		)
+	}
 }
 
 // Remove every entry with index in [from, to] from the indexed log.
@@ -874,48 +893,41 @@ func raftBecomeLeader(st RaftNodeState, n int64) RaftNodeState {
 	return raftClientAppend(st1, []any{alSym("noop"), "", "", ""})
 }
 
-// Merge AppendEntries entries: skip snapshot-covered or matching entries, truncate only at the
-// first term conflict, and refuse (nil) to overwrite a committed index or open a gap.
+// Single-pass contiguity check + conflict-only merge + entry count; returns (cons merged last-new)
+// or nil if entries are non-contiguous, open a gap, or conflict with a committed/snapshot index.
 // local
-func mergeEntries(st RaftNodeState, entries []RaftLogEntry) *RaftNodeState {
+func mergeContiguous(st RaftNodeState, entries []RaftLogEntry, expectedIndex int64) *struct{ Head RaftNodeState; Tail int64 } {
 	if (entries == nil) {
-		return st
+		return alCons(st, alWrap((expectedIndex - 1)))
 	} else {
 		e := alHead(entries)
 		i := raftlogentryIndex(e)
-		snap := raftnodestateSnapshotIndex(st)
-		last := raftnodestateLastIndex(st)
-		if (i < snap) {
-			return mergeEntries(st, alTail(entries))
-		} else if (i == snap) {
-			if (raftlogentryTerm(e) == raftnodestateSnapshotTerm(st)) {
-				return mergeEntries(st, alTail(entries))
-			} else {
-				panic("non-exhaustive")
-			}
-		} else if (i > alWrap((last + 1))) {
-			return nil
-		} else if (i == alWrap((last + 1))) {
-			return mergeEntries(stAppend(st, e), alTail(entries))
-		} else if (raftTermAt(st, i) == raftlogentryTerm(e)) {
-			return mergeEntries(st, alTail(entries))
-		} else if (i <= raftnodestateCommitIndex(st)) {
+		if (!(i == expectedIndex)) {
 			return nil
 		} else {
-			return mergeEntries(stAppend(stTruncateAfter(st, alWrap((i - 1))), e), alTail(entries))
+			snap := raftnodestateSnapshotIndex(st)
+			last := raftnodestateLastIndex(st)
+			nextExp := alWrap((expectedIndex + 1))
+			if (i < snap) {
+				return mergeContiguous(st, alTail(entries), nextExp)
+			} else if (i == snap) {
+				if (raftlogentryTerm(e) == raftnodestateSnapshotTerm(st)) {
+					return mergeContiguous(st, alTail(entries), nextExp)
+				} else {
+					panic("non-exhaustive")
+				}
+			} else if (i > alWrap((last + 1))) {
+				return nil
+			} else if (i == alWrap((last + 1))) {
+				return mergeContiguous(stAppend(st, e), alTail(entries), nextExp)
+			} else if (raftTermAt(st, i) == raftlogentryTerm(e)) {
+				return mergeContiguous(st, alTail(entries), nextExp)
+			} else if (i <= raftnodestateCommitIndex(st)) {
+				return nil
+			} else {
+				return mergeContiguous(stAppend(stTruncateAfter(st, alWrap((i - 1))), e), alTail(entries), nextExp)
+			}
 		}
-	}
-}
-
-// Verify incoming entries are strictly consecutive starting at expected-index.
-// local
-func entriesContiguous(entries []RaftLogEntry, expectedIndex int64) bool {
-	if (entries == nil) {
-		return true
-	} else if (raftlogentryIndex(alHead(entries)) == expectedIndex) {
-		return entriesContiguous(alTail(entries), alWrap((expectedIndex + 1)))
-	} else {
-		return nil
 	}
 }
 
@@ -926,20 +938,31 @@ func raftAppendEntries(st RaftNodeState, term int64, prevIndex int64, prevTerm i
 		return alCons(st, nil)
 	} else {
 		st1 := becomeFollower(stepDownIfHigher(st, term))
-		if ((prevIndex < 0) || (!(alTruthy(entriesContiguous(entries, alWrap((prevIndex + 1))))))) {
+		if (prevIndex < 0) {
 			return alCons(st1, nil)
 		} else if ((prevIndex >= raftnodestateSnapshotIndex(st1)) && (!(raftTermAt(st1, prevIndex) == prevTerm))) {
 			return alCons(st1, nil)
+		} else if (entries == nil) {
+			oldCommit := raftnodestateCommitIndex(st1)
+			cand := func() any { if (leaderCommit < prevIndex) { return leaderCommit }; return prevIndex }()
+			newCommit := func() any { if (cand > oldCommit) { return cand }; return oldCommit }()
+			if (newCommit > oldCommit) {
+				return alCons(raftApplyCommitted(raftnodestateWithCommitIndex(st1, newCommit)), true)
+			} else {
+				return alCons(func() any { if (oldCommit > raftnodestateLastApplied(st1)) { return raftApplyCommitted(st1) }; return st1 }(), true)
+			}
 		} else {
-			merged := mergeEntries(st1, entries)
-			if (merged == nil) {
+			res := mergeContiguous(st1, entries, alWrap((prevIndex + 1)))
+			if (res == nil) {
 				return alCons(st1, nil)
 			} else {
-				lastNew := alWrap((prevIndex + alLen(entries)))
+				merged := alHead(res)
+				lastNew := alTail(res)
 				oldCommit := raftnodestateCommitIndex(merged)
 				cand := func() any { if (leaderCommit < lastNew) { return leaderCommit }; return lastNew }()
 				newCommit := func() any { if (cand > oldCommit) { return cand }; return oldCommit }()
-				return alCons(raftApplyCommitted(raftnodestateWithCommitIndex(merged, newCommit)), true)
+				st2 := func() any { if (newCommit > oldCommit) { return raftnodestateWithCommitIndex(merged, newCommit) }; return merged }()
+				return alCons(func() any { if (newCommit > raftnodestateLastApplied(st2)) { return raftApplyCommitted(st2) }; return st2 }(), true)
 			}
 		}
 	}
@@ -964,8 +987,8 @@ func countReplicated(id int64, n int64, idx int64, leaderId int64, leaderLast in
 	}
 }
 
-// Scan current-term entries downward for the highest majority-replicated index (Figure 8);
-// entries from older terms are never committed by counting replicas.
+// Scan current-term entries downward from start-idx for the highest majority-replicated index
+// (Figure 8); entries from older terms are never committed by counting replicas.
 // local
 func findFigure8Commit(st RaftNodeState, n int64, curTerm int64, curCommit int64, idx int64) int64 {
 	if (idx <= curCommit) {
@@ -990,20 +1013,26 @@ func findFigure8Commit(st RaftNodeState, n int64, curTerm int64, curCommit int64
 	}
 }
 
-// Raise a leader's commit-index under the Figure 8 rule without applying entries.
+// Raise a leader's commit-index under Figure 8 scanning downward from start-idx.
 // local
-func advanceCommitIndex(st RaftNodeState, n int64) RaftNodeState {
-	if (!(alEq(raftnodestateRole(st), alSym("leader")))) {
+func advanceCommitFrom(st RaftNodeState, n int64, startIdx int64) RaftNodeState {
+	curCommit := raftnodestateCommitIndex(st)
+	if ((!(alEq(raftnodestateRole(st), alSym("leader")))) || (startIdx <= curCommit)) {
 		return st
 	} else {
-		curCommit := raftnodestateCommitIndex(st)
-		best := findFigure8Commit(st, n, raftnodestateTerm(st), curCommit, raftnodestateLastIndex(st))
+		best := findFigure8Commit(st, n, raftnodestateTerm(st), curCommit, startIdx)
 		if (best > curCommit) {
 			return raftnodestateWithCommitIndex(st, best)
 		} else {
 			return st
 		}
 	}
+}
+
+// Raise a leader's commit-index under the Figure 8 rule without applying entries.
+// local
+func advanceCommitIndex(st RaftNodeState, n int64) RaftNodeState {
+	return advanceCommitFrom(st, n, raftnodestateLastIndex(st))
 }
 
 // Advance leader commit-index strictly under Raft's Figure 8 rule and apply committed entries.
@@ -1023,13 +1052,15 @@ func appendReplyCore(st RaftNodeState, peer int64, replyTerm int64, success bool
 		oldMatch := alMapGetOr(raftnodestateMatchIndex(st), peer, 0)
 		newMatch := func() any { if (matchIdx > oldMatch) { return matchIdx }; return oldMatch }()
 		capped := func() any { if (newMatch > raftnodestateLastIndex(st)) { return raftnodestateLastIndex(st) }; return newMatch }()
-		return advanceCommitIndex(
-			raftnodestateWithMatchIndex(
-				raftnodestateWithNextIndex(st, alPut(raftnodestateNextIndex(st), peer, alWrap((capped + 1)))),
-				alPut(raftnodestateMatchIndex(st), peer, capped),
-			),
-			n,
+		st1 := raftnodestateWithMatchIndex(
+			raftnodestateWithNextIndex(st, alPut(raftnodestateNextIndex(st), peer, alWrap((capped + 1)))),
+			alPut(raftnodestateMatchIndex(st), peer, capped),
 		)
+		if ((capped > oldMatch) && (capped > raftnodestateCommitIndex(st1))) {
+			return advanceCommitFrom(st1, n, capped)
+		} else {
+			return st1
+		}
 	} else {
 		oldNext := alMapGetOr(raftnodestateNextIndex(st), peer, alWrap((raftnodestateLastIndex(st) + 1)))
 		floor := alWrap((alMapGetOr(raftnodestateMatchIndex(st), peer, 0) + 1))
@@ -1062,11 +1093,15 @@ func raftInstallSnapshot(st RaftNodeState, term int64, lastIncludedIndex int64, 
 			sameEntry := (raftTermAt(st1, lastIncludedIndex) == lastIncludedTerm)
 			newLog := func() any {
 				if alTruthy(sameEntry) {
-					return logDropRange(
-						raftnodestateLog(st1),
-						alWrap((raftnodestateSnapshotIndex(st1) + 1)),
-						lastIncludedIndex,
-					)
+					if (lastIncludedIndex == raftnodestateLastIndex(st1)) {
+						return map[any]any{}
+					} else {
+						return logDropRange(
+							raftnodestateLog(st1),
+							alWrap((raftnodestateSnapshotIndex(st1) + 1)),
+							lastIncludedIndex,
+						)
+					}
 				} else {
 					return map[any]any{}
 				}
@@ -1107,14 +1142,18 @@ func snapshotReplyCore(st RaftNodeState, peer int64, replyTerm int64, success bo
 		return st
 	} else {
 		oldMatch := alMapGetOr(raftnodestateMatchIndex(st), peer, 0)
-		newMatch := func() any { if (snapIndex > oldMatch) { return snapIndex }; return oldMatch }()
-		return advanceCommitIndex(
-			raftnodestateWithMatchIndex(
-				raftnodestateWithNextIndex(st, alPut(raftnodestateNextIndex(st), peer, alWrap((newMatch + 1)))),
-				alPut(raftnodestateMatchIndex(st), peer, newMatch),
-			),
-			n,
+		lastIdx := raftnodestateLastIndex(st)
+		rawMatch := func() any { if (snapIndex > oldMatch) { return snapIndex }; return oldMatch }()
+		capped := func() any { if (rawMatch < lastIdx) { return rawMatch }; return lastIdx }()
+		st1 := raftnodestateWithMatchIndex(
+			raftnodestateWithNextIndex(st, alPut(raftnodestateNextIndex(st), peer, alWrap((capped + 1)))),
+			alPut(raftnodestateMatchIndex(st), peer, capped),
 		)
+		if ((capped > oldMatch) && (capped > raftnodestateCommitIndex(st1))) {
+			return advanceCommitFrom(st1, n, capped)
+		} else {
+			return st1
+		}
 	}
 }
 
@@ -1124,20 +1163,28 @@ func raftHandleSnapshotReply(st RaftNodeState, peer int64, replyTerm int64, succ
 }
 
 // Compact applied entries up to last-applied into a snapshot, preserving the unapplied suffix.
+// O(1) when all retained entries are compacted, or O(min(prefix, suffix)) otherwise.
 func raftCompactLog(st RaftNodeState) RaftNodeState {
-	st1 := raftApplyCommitted(st)
+	st1 := func() any { if (raftnodestateCommitIndex(st) > raftnodestateLastApplied(st)) { return raftApplyCommitted(st) }; return st }()
 	idx := raftnodestateLastApplied(st1)
 	snap := raftnodestateSnapshotIndex(st1)
 	tm := raftTermAt(st1, idx)
 	if ((idx <= snap) || (tm < 0)) {
 		return st1
 	} else {
+		last := raftnodestateLastIndex(st1)
+		newLog := func() any {
+			if (idx == last) {
+				return map[any]any{}
+			} else if (alWrap((last - idx)) < alWrap((idx - snap))) {
+				return logCopyRange(raftnodestateLog(st1), alWrap((idx + 1)), last, map[any]any{})
+			} else {
+				return logDropRange(raftnodestateLog(st1), alWrap((snap + 1)), idx)
+			}
+		}()
 		return raftnodestateWithSnapshotKv(
 			raftnodestateWithSnapshotTerm(
-				raftnodestateWithSnapshotIndex(
-					raftnodestateWithLog(st1, logDropRange(raftnodestateLog(st1), alWrap((snap + 1)), idx)),
-					idx,
-				),
+				raftnodestateWithSnapshotIndex(raftnodestateWithLog(st1, newLog), idx),
 				tm,
 			),
 			raftnodestateKv(st1),
@@ -1200,19 +1247,51 @@ func replicateRpc(st RaftNodeState, peer int64, round int64) RaftRpc {
 	}
 }
 
-// Send every peer the replication RPC it is owed in the current round.
+// Send every peer the replication RPC it is owed, sharing a prebuilt RPC for peers at fast-ni.
 // local
 // !caps: !actors
-func broadcastAppend(rt RaftNodeRt, peer int64) bool {
+func broadcastAppendFast(rt RaftNodeRt, peer int64, fastNi int64, fastRpc *RaftRpc) bool {
 	st := raftnodertSt(rt)
 	if (peer >= raftnodertN(rt)) {
 		return true
 	} else if (peer == raftnodestateId(st)) {
-		return broadcastAppend(rt, alWrap((peer + 1)))
+		return broadcastAppendFast(rt, alWrap((peer + 1)), fastNi, fastRpc)
 	} else {
-		rtSend(rt, peer, replicateRpc(st, peer, raftnodertRound(rt)))
-		return broadcastAppend(rt, alWrap((peer + 1)))
+		last := raftnodestateLastIndex(st)
+		rawNi := alMapGetOr(raftnodestateNextIndex(st), peer, alWrap((last + 1)))
+		ni := func() any { if (rawNi > alWrap((last + 1))) { return alWrap((last + 1)) }; return rawNi }()
+		rpc := func() any { if ((!(fastRpc == nil)) && (ni == fastNi)) { return fastRpc }; return replicateRpc(st, peer, raftnodertRound(rt)) }()
+		rtSend(rt, peer, rpc)
+		return broadcastAppendFast(rt, alWrap((peer + 1)), fastNi, fastRpc)
 	}
+}
+
+// Send every peer the replication RPC it is owed in the current round, prebuilding the common
+// caught-up RPC once (heartbeat or single new entry) to avoid per-peer log-range allocations.
+// local
+// !caps: !actors
+func broadcastAppend(rt RaftNodeRt, peer int64) bool {
+	st := raftnodertSt(rt)
+	last := raftnodestateLastIndex(st)
+	snap := raftnodestateSnapshotIndex(st)
+	round := raftnodertRound(rt)
+	fastNi := func() any { if (last > snap) { return last }; return alWrap((last + 1)) }()
+	fastRpc := func() any {
+		if (last > snap) {
+			prev := alWrap((last - 1))
+			return RpcAppendReq{Term: raftnodestateTerm(st), PrevIndex: prev, PrevTerm: raftTermAt(st, prev), Entries: func() any {
+				m := raftnodestateLog(st)
+				if alHas(m, last) {
+					return []any{alGet(m, last)}
+				} else {
+					return nil
+				}
+			}(), LeaderCommit: raftnodestateCommitIndex(st), Round: round}
+		} else {
+			return RpcAppendReq{Term: raftnodestateTerm(st), PrevIndex: last, PrevTerm: raftnodestateLastTerm(st), Entries: nil, LeaderCommit: raftnodestateCommitIndex(st), Round: round}
+		}
+	}()
+	return broadcastAppendFast(rt, peer, fastNi, fastRpc)
 }
 
 // Send RequestVote for the candidate's current term to every peer.
@@ -1585,18 +1664,33 @@ func announce(rt RaftNodeRt) bool {
 	return true
 }
 
-// After each event: commit and apply, answer or fail pending client calls, auto-compact, and
-// announce term/role changes.
+// After each event: commit (for 1-node clusters), apply newly committed entries, answer or fail
+// pending client calls, auto-compact, and announce term/role changes.
 // local
 // !caps: !actors
 func nodeProgress(old RaftNodeState, rt RaftNodeRt) RaftNodeRt {
-	st := advanceCommitIndex(raftnodertSt(rt), raftnodertN(rt))
-	ap := applyCollect(st, nil)
-	rt1 := answerWrites(raftnodertWithSt(rt, alHead(ap)), alTail(ap))
+	st0 := raftnodertSt(rt)
+	st := func() any { if (raftnodertN(rt) == 1) { return advanceCommitIndex(st0, 1) }; return st0 }()
+	rt1 := func() any {
+		if (raftnodestateCommitIndex(st) > raftnodestateLastApplied(st)) {
+			ap := applyCollect(st, nil)
+			return answerWrites(raftnodertWithSt(rt, alHead(ap)), alTail(ap))
+		} else if alEq(st, st0) {
+			return rt
+		} else {
+			return raftnodertWithSt(rt, st)
+		}
+	}()
 	leader := alEq(raftnodestateRole(raftnodertSt(rt1)), alSym("leader"))
 	rt2 := func() any {
 		if alTruthy(leader) {
-			return answerReads(rt1, raftnodertPendR(rt1), nil)
+			if (raftnodertPendR(rt1) == nil) {
+				return rt1
+			} else {
+				return answerReads(rt1, raftnodertPendR(rt1), nil)
+			}
+		} else if ((alLen(raftnodertPendW(rt1)) == 0) && (raftnodertPendR(rt1) == nil)) {
+			return rt1
 		} else {
 			failWrites(mapKeys(raftnodertPendW(rt1)), raftnodertPendW(rt1))
 			failReads(raftnodertPendR(rt1))
@@ -1915,6 +2009,12 @@ func routerBestLeader(rs RaftRouterSt, id int64, best int64, bestTerm int64) int
 	}
 }
 
+// Recompute and cache the discovered majority-backed leader id after topology/role changes.
+// local
+func routerRefreshLeader(rs RaftRouterSt) RaftRouterSt {
+	return raftrouterstWithCachedLeader(rs, routerBestLeader(rs, 0, -1, -1))
+}
+
 // Deliver one RPC to a node when the link is currently up.
 // local
 // !caps: !actors
@@ -1925,13 +2025,6 @@ func routerDeliver(rs RaftRouterSt, from int64, to int64, rpc RaftRpc) bool {
 	} else {
 		panic("non-exhaustive")
 	}
-}
-
-// Bump one chaos statistic slot (0 forwarded, 1 dropped, 2 duplicated, 3 reordered).
-// local
-func bumpStat(rs RaftRouterSt, slot int64) RaftRouterSt {
-	s := raftrouterstStats(rs)
-	return raftrouterstWithStats(rs, alPut(s, slot, alWrap((alMapGetOr(s, slot, 0) + 1))))
 }
 
 // Return true when a chaos period is enabled and divides the message counter.
@@ -1954,28 +2047,49 @@ func releaseHeld(rs RaftRouterSt) RaftRouterSt {
 }
 
 // Forward one peer RPC, applying partitions, liveness, and deterministic drop/dup/reorder chaos.
+// Fast-paths the common zero-chaos case without modulo arithmetic or HAMT stat updates.
 // local
 // !caps: !actors
 func routerForward(rs RaftRouterSt, from int64, to int64, rpc RaftRpc) RaftRouterSt {
 	if (!(alTruthy(routerLinkP(rs, from, to)))) {
-		return bumpStat(rs, 1)
+		return raftrouterstWithStatDrop(rs, alWrap((raftrouterstStatDrop(rs) + 1)))
+	} else if ((raftrouterstDropEvery(rs) == 0) &&
+		(raftrouterstDupEvery(rs) == 0) &&
+		(raftrouterstReorderEvery(rs) == 0) &&
+		(raftrouterstHeld(rs) == nil)) {
+		send(alGet(raftrouterstNodes(rs), to), NodeRpc{From: from, Rpc: rpc})
+		return raftrouterstWithStatFwd(
+			raftrouterstWithCounter(rs, alWrap((raftrouterstCounter(rs) + 1))),
+			alWrap((raftrouterstStatFwd(rs) + 1)),
+		)
 	} else {
 		c := alWrap((raftrouterstCounter(rs) + 1))
 		rs1 := raftrouterstWithCounter(rs, c)
 		if alTruthy(chaosHit(raftrouterstDropEvery(rs1), c)) {
-			return bumpStat(rs1, 1)
+			return raftrouterstWithStatDrop(rs1, alWrap((raftrouterstStatDrop(rs1) + 1)))
 		} else if alTruthy(chaosHit(raftrouterstDupEvery(rs1), c)) {
 			routerDeliver(rs1, from, to, rpc)
 			routerDeliver(rs1, from, to, rpc)
-			return releaseHeld(bumpStat(bumpStat(rs1, 0), 2))
+			return releaseHeld(
+				raftrouterstWithStatDup(
+					raftrouterstWithStatFwd(rs1, alWrap((raftrouterstStatFwd(rs1) + 1))),
+					alWrap((raftrouterstStatDup(rs1) + 1)),
+				),
+			)
 		} else if (alTruthy(chaosHit(raftrouterstReorderEvery(rs1), c)) && (raftrouterstHeld(rs1) == nil)) {
 			return raftrouterstWithHeld(
-				raftrouterstWithHeldTo(raftrouterstWithHeldFrom(bumpStat(rs1, 3), from), to),
+				raftrouterstWithHeldTo(
+					raftrouterstWithHeldFrom(
+						raftrouterstWithStatReord(rs1, alWrap((raftrouterstStatReord(rs1) + 1))),
+						from,
+					),
+					to,
+				),
 				rpc,
 			)
 		} else {
 			routerDeliver(rs1, from, to, rpc)
-			return releaseHeld(bumpStat(rs1, 0))
+			return releaseHeld(raftrouterstWithStatFwd(rs1, alWrap((raftrouterstStatFwd(rs1) + 1))))
 		}
 	}
 }
@@ -2052,9 +2166,11 @@ func routerLoop(rs RaftRouterSt) AlSym {
 		role := __xar_v.Role
 		_ = role
 		return routerLoop(
-			raftrouterstWithRoles(
-				raftrouterstWithTerms(rs, alPut(raftrouterstTerms(rs), id, term)),
-				alPut(raftrouterstRoles(rs), id, role),
+			routerRefreshLeader(
+				raftrouterstWithRoles(
+					raftrouterstWithTerms(rs, alPut(raftrouterstTerms(rs), id, term)),
+					alPut(raftrouterstRoles(rs), id, role),
+				),
 			),
 		)
 	}
@@ -2078,7 +2194,7 @@ func routerLoop(rs RaftRouterSt) AlSym {
 		_ = target
 		req := __xar_v.Req
 		_ = req
-		tgt := func() any { if (target >= 0) { return target }; return routerBestLeader(rs, 0, -1, -1) }()
+		tgt := func() any { if (target >= 0) { return target }; return raftrouterstCachedLeader(rs) }()
 		if alTruthy(routerAliveP(rs, tgt)) {
 			routerToNode(
 				rs,
@@ -2109,7 +2225,7 @@ func routerLoop(rs RaftRouterSt) AlSym {
 		_ = replyTo
 		ref := __xar_v.Ref
 		_ = ref
-		send(replyTo, RaftReply{Ref: ref, Res: ResLeader{LeaderId: routerBestLeader(rs, 0, -1, -1)}})
+		send(replyTo, RaftReply{Ref: ref, Res: ResLeader{LeaderId: raftrouterstCachedLeader(rs)}})
 		return routerLoop(rs)
 	}
 	if __xar_v, ok := __xar_msg.(RouterPartition); ok {
@@ -2124,7 +2240,7 @@ func routerLoop(rs RaftRouterSt) AlSym {
 		n := raftrouterstN(rs)
 		g := labelGroup(b, 1, labelGroup(a, 0, fillGroups(0, n, 2, map[any]any{}), n), n)
 		send(replyTo, RaftReply{Ref: ref, Res: ResBool{Ok: true}})
-		return routerLoop(raftrouterstWithGroups(rs, g))
+		return routerLoop(routerRefreshLeader(raftrouterstWithGroups(rs, g)))
 	}
 	if __xar_v, ok := __xar_msg.(RouterHeal); ok {
 		replyTo := __xar_v.ReplyTo
@@ -2132,7 +2248,7 @@ func routerLoop(rs RaftRouterSt) AlSym {
 		ref := __xar_v.Ref
 		_ = ref
 		send(replyTo, RaftReply{Ref: ref, Res: ResBool{Ok: true}})
-		return routerLoop(raftrouterstWithGroups(rs, fillGroups(0, raftrouterstN(rs), 0, map[any]any{})))
+		return routerLoop(routerRefreshLeader(raftrouterstWithGroups(rs, fillGroups(0, raftrouterstN(rs), 0, map[any]any{}))))
 	}
 	if __xar_v, ok := __xar_msg.(RouterAlive); ok {
 		replyTo := __xar_v.ReplyTo
@@ -2149,7 +2265,7 @@ func routerLoop(rs RaftRouterSt) AlSym {
 				func() any { if alTruthy(alive) { return NodeRestart{} }; return NodeCrash{} }(),
 			)
 			send(replyTo, RaftReply{Ref: ref, Res: ResBool{Ok: true}})
-			return routerLoop(raftrouterstWithAlive(rs, alPut(raftrouterstAlive(rs), id, alive)))
+			return routerLoop(routerRefreshLeader(raftrouterstWithAlive(rs, alPut(raftrouterstAlive(rs), id, alive))))
 		} else {
 			send(replyTo, RaftReply{Ref: ref, Res: ResBool{Ok: nil}})
 			return routerLoop(rs)
@@ -2160,7 +2276,7 @@ func routerLoop(rs RaftRouterSt) AlSym {
 		_ = replyTo
 		ref := __xar_v.Ref
 		_ = ref
-		lid := routerBestLeader(rs, 0, -1, -1)
+		lid := raftrouterstCachedLeader(rs)
 		routerToNode(rs, lid, NodeCompact{ReplyTo: replyTo, Ref: ref}, replyTo, ref, ResBool{Ok: nil})
 		return routerLoop(rs)
 	}
@@ -2188,10 +2304,9 @@ func routerLoop(rs RaftRouterSt) AlSym {
 		_ = replyTo
 		ref := __xar_v.Ref
 		_ = ref
-		s := raftrouterstStats(rs)
 		send(
 			replyTo,
-			RaftReply{Ref: ref, Res: ResStats{Forwarded: alMapGetOr(s, 0, 0), Dropped: alMapGetOr(s, 1, 0), Duplicated: alMapGetOr(s, 2, 0), Reordered: alMapGetOr(s, 3, 0)}},
+			RaftReply{Ref: ref, Res: ResStats{Forwarded: raftrouterstStatFwd(rs), Dropped: raftrouterstStatDrop(rs), Duplicated: raftrouterstStatDup(rs), Reordered: raftrouterstStatReord(rs)}},
 		)
 		return routerLoop(rs)
 	}
@@ -2217,6 +2332,7 @@ func initialRouterSt(n int64) RaftRouterSt {
 		aliveAll(0, n, map[any]any{}),
 		map[any]any{},
 		map[any]any{},
+		-1,
 		1,
 		0,
 		0,
@@ -2225,7 +2341,10 @@ func initialRouterSt(n int64) RaftRouterSt {
 		-1,
 		-1,
 		nil,
-		map[any]any{},
+		0,
+		0,
+		0,
+		0,
 	)
 }
 

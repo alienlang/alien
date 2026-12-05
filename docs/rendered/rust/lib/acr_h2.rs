@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 225 fns, 41 structs | 95 effectful]
+// [Alien pure view (rust) | 226 fns, 39 structs | 96 effectful]
 // effects: spawn=12
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -79,10 +79,11 @@ pub mod acr_h2 {
         pub proto_max_size: i64,
         pub huff: H2HuffTable,
         pub pending_upd: i64,
+        pub static_names: HashMap<String, i64>,
     }
 
-    pub fn make_hpackctx(entries: Vec<(String, String)>, size: i64, max_size: i64, proto_max_size: i64, huff: H2HuffTable, pending_upd: i64) -> HpackCtx {
-        HpackCtx { entries, size, max_size, proto_max_size, huff, pending_upd }
+    pub fn make_hpackctx(entries: Vec<(String, String)>, size: i64, max_size: i64, proto_max_size: i64, huff: H2HuffTable, pending_upd: i64, static_names: HashMap<String, i64>) -> HpackCtx {
+        HpackCtx { entries, size, max_size, proto_max_size, huff, pending_upd, static_names }
     }
 
     /// Result of decoding an HPACK header block.
@@ -469,31 +470,6 @@ pub mod acr_h2 {
         HuffTrieAcc { left, right, syms, alloc }
     }
 
-    /// Result of flushing complete bytes from the Huffman bit accumulator.
-    pub struct HuffFlushRes {
-        pub acc: i64,
-        pub nbits: i64,
-        pub out: Vec<String>,
-    }
-
-    pub fn make_huffflushres(acc: i64, nbits: i64, out: Vec<String>) -> HuffFlushRes {
-        HuffFlushRes { acc, nbits, out }
-    }
-
-    /// Result of decoding 8 bits of one Huffman input octet.
-    pub struct HuffDecStep {
-        pub ok: bool,
-        pub node: i64,
-        pub bits_in_sym: i64,
-        pub all_ones: bool,
-        pub out: Vec<String>,
-        pub count: i64,
-    }
-
-    pub fn make_huffdecstep(ok: bool, node: i64, bits_in_sym: i64, all_ones: bool, out: Vec<String>, count: i64) -> HuffDecStep {
-        HuffDecStep { ok, node, bits_in_sym, all_ones, out, count }
-    }
-
     /// Result of one round-robin pass draining pending outbound DATA frames.
     pub struct DrainPassRes {
         pub ws: H2WState,
@@ -528,23 +504,16 @@ pub mod acr_h2 {
         bytes_concat(vec![bytes_byte(((v >> 8) & 255)), bytes_byte((v & 255))])
     }
 
-    /// Encode an unsigned 24-bit integer as 3 big-endian bytes.
+    /// Reverse an unsigned 32-bit word for network-order reads and writes.
     // local
-    fn u24_be(v: i64) -> String {
-        bytes_concat(vec![bytes_byte(((v >> 16) & 255)), bytes_byte(((v >> 8) & 255)), bytes_byte((v & 255))])
+    fn swap_u32(v: i64) -> i64 {
+        (al_wrap(((v & 255) << 24)) | (al_wrap(((v & 65280) << 8)) | (((v >> 8) & 65280) | ((v >> 24) & 255))))
     }
 
     /// Encode an unsigned 32-bit integer as 4 big-endian bytes.
     // local
     fn u32_be(v: i64) -> String {
-        bytes_concat(
-            vec![
-                bytes_byte(((v >> 24) & 255)),
-                bytes_byte(((v >> 16) & 255)),
-                bytes_byte(((v >> 8) & 255)),
-                bytes_byte((v & 255))
-            ]
-        )
+        bytes_u32(swap_u32(v))
     }
 
     /// Read an unsigned 16-bit big-endian integer from s at offset off.
@@ -562,7 +531,7 @@ pub mod acr_h2 {
     /// Read an unsigned 32-bit big-endian integer from s at offset off.
     // local
     fn read_u32_be(s: String, off: i64) -> i64 {
-        (al_wrap((al_at(s, off) << 24)) | (al_wrap((al_at(s, al_wrap((off + 1))) << 16)) | (al_wrap((al_at(s, al_wrap((off + 2))) << 8)) | al_at(s, al_wrap((off + 3))))))
+        swap_u32(bytes_u32_at(s, off))
     }
 
     /// Read a 31-bit big-endian integer (masking the reserved MSB) from s at offset off.
@@ -621,7 +590,7 @@ pub mod acr_h2 {
     pub fn acr_h2_encode_frame(ftype: i64, flags: i64, stream_id: i64, payload: String) -> String {
         let plen = payload.len();
         let sid = (stream_id & 2147483647);
-        bytes_concat(vec![u24_be(plen), bytes_byte((ftype & 255)), bytes_byte((flags & 255)), u32_be(sid), payload])
+        concat(u32_be((al_wrap(((plen & 16777215) << 8)) | (ftype & 255))), bytes_byte((flags & 255)), u32_be(sid), payload)
     }
 
     /// Validate padding length inside a PADDED DATA or HEADERS payload, returning t if valid.
@@ -1280,38 +1249,40 @@ pub mod acr_h2 {
         )
     }
 
-    /// Flush all complete 8-bit octets from bit accumulator acc (nbits high-to-low) into out.
+    /// Drain the up-to-four trailing bytes (lowest byte first) and join output once.
     // local
-    fn huff_flush_bytes(acc: i64, nbits: i64, out: Vec<String>) -> HuffFlushRes {
-        if (nbits < 8) {
-            make_huffflushres(acc, nbits, out)
+    fn huff_finish(word: i64, n: i64, out: Vec<String>) -> String {
+        if (n == 0) {
+            bytes_concat(reverse(out))
         } else {
-            let rem = al_wrap((nbits - 8));
-            let oct = ((acc >> (rem & 63)) & 255);
-            let mask = al_wrap((al_wrap((1 << (rem & 63))) - 1));
-            huff_flush_bytes((acc & mask), rem, cons(bytes_byte(oct), out))
+            huff_finish((word >> 8), al_wrap((n - 1)), cons(bytes_byte(word), out))
         }
     }
 
-    /// Encode bytes s[i..n) using the RFC 7541 Huffman table, padding final partial octet with 1-bits.
+    /// Encode full words without a temporary per input byte; the accumulator holds at most 61 bits.
     // local
     fn huff_encode_loop(s: String, i: i64, n: i64, codes: Vec<i64>, lens: Vec<i64>, acc: i64, nbits: i64, out: Vec<String>) -> String {
         if (i >= n) {
-            if (nbits == 0) {
-                bytes_concat(reverse(out))
+            let pad = (al_wrap((0 - nbits)) & 7);
+            let tail_2 = (al_wrap((acc << (pad & 63))) | al_wrap((al_wrap((1 << (pad & 63))) - 1)));
+            let bits = al_wrap((nbits + pad));
+            if (bits == 0) {
+                huff_finish(0, 0, out)
             } else {
-                let pad = al_wrap((8 - nbits));
-                let final_oct = (al_wrap((acc << (pad & 63))) | al_wrap((al_wrap((1 << (pad & 63))) - 1)));
-                bytes_concat(reverse(cons(bytes_byte(final_oct), out)))
+                huff_finish(swap_u32(al_wrap((tail_2 << (al_wrap((32 - bits)) & 63)))), (bits >> 3), out)
             }
         } else {
             let b = al_at(s, i);
-            let c = al_vec_ref(codes, b);
             let bl = al_at(lens, b);
-            let acc1 = (al_wrap((acc << (bl & 63))) | c);
+            let acc1 = (al_wrap((acc << (bl & 63))) | al_vec_ref(codes, b));
             let nb1 = al_wrap((nbits + bl));
-            let fl = huff_flush_bytes(acc1, nb1, out);
-            huff_encode_loop(s, al_wrap((i + 1)), n, codes, lens, huffflushres_acc(fl), huffflushres_nbits(fl), huffflushres_out(fl))
+            if (nb1 < 32) {
+                huff_encode_loop(s, al_wrap((i + 1)), n, codes, lens, acc1, nb1, out)
+            } else {
+                let rem = al_wrap((nb1 - 32));
+                let word = ((acc1 >> (rem & 63)) & 4294967295);
+                huff_encode_loop(s, al_wrap((i + 1)), n, codes, lens, (acc1 & al_wrap((al_wrap((1 << (rem & 63))) - 1))), rem, cons(u32_be(word), out))
+            }
         }
     }
 
@@ -1326,54 +1297,43 @@ pub mod acr_h2 {
         huff_encode_with_table(build_huff_table(), s)
     }
 
-    /// Decode 8 bits of one input octet through the Huffman trie, enforcing EOS rejection and failing
-    /// as soon as more than limit symbols have been emitted (count tracks the symbols emitted so far).
+    /// Traverse the trie within each input byte, carrying scalar state across byte boundaries.
+    /// Check the output limit before accepting each symbol, even when the word is not yet flushed.
     // local
-    fn huff_dec_byte_bits(oct: i64, bit_idx: i64, node: i64, bits_in_sym: i64, all_ones: bool, left: Vec<i64>, right: Vec<i64>, syms: Vec<i64>, out: Vec<String>, count: i64, limit: i64) -> HuffDecStep {
+    fn huff_decode_loop(s: String, i: i64, n: i64, oct: i64, bit_idx: i64, node: i64, bits_in_sym: i64, all_ones: bool, left: Vec<i64>, right: Vec<i64>, syms: Vec<i64>, word: i64, out: Vec<String>, count: i64, limit: i64) -> HpackStrRes {
         if (bit_idx < 0) {
-            make_huffdecstep(true, node, bits_in_sym, all_ones, out, count)
+            if (i >= n) {
+                if ((bits_in_sym <= 7) && ((bits_in_sym == 0) || al_truthy(all_ones))) {
+                    acr_h2::HpackStrRes::HpackStrOk(huff_finish(word, (count & 3), out), n)
+                } else {
+                    acr_h2::HpackStrRes::HpackStrErr("invalid HPACK Huffman string")
+                }
+            } else {
+                huff_decode_loop(s, al_wrap((i + 1)), n, al_at(s, i), 7, node, bits_in_sym, all_ones, left, right, syms, word, out, count, limit)
+            }
         } else {
             let b = ((oct >> (bit_idx & 63)) & 1);
             let next = (if (b == 0) { al_vec_ref(left, node) } else { al_vec_ref(right, node) });
+            let bit1 = al_wrap((bit_idx - 1));
             if (next < 0) {
-                make_huffdecstep(None, 0, 0, None, None, 0)
+                acr_h2::HpackStrRes::HpackStrErr("invalid HPACK Huffman string")
             } else {
-                let sym_2 = al_vec_ref(syms, next);
-                let ao1 = (if al_truthy(all_ones) { (b == 1) } else { None });
-                if (sym_2 == 256) {
-                    make_huffdecstep(None, 0, 0, None, None, 0)
-                } else if (sym_2 >= 0) {
-                    if (count >= limit) {
-                        make_huffdecstep(None, 0, 0, None, None, -1)
-                    } else {
-                        huff_dec_byte_bits(oct, al_wrap((bit_idx - 1)), 0, 0, true, left, right, syms, cons(bytes_byte(sym_2), out), al_wrap((count + 1)), limit)
-                    }
+                let symbol = al_vec_ref(syms, next);
+                if (symbol == 256) {
+                    acr_h2::HpackStrRes::HpackStrErr("invalid HPACK Huffman string")
+                } else if (symbol < 0) {
+                    huff_decode_loop(s, i, n, oct, bit1, next, al_wrap((bits_in_sym + 1)), (if al_truthy(all_ones) { (b == 1) } else { None }), left, right, syms, word, out, count, limit)
+                } else if (count >= limit) {
+                    acr_h2::HpackStrRes::HpackStrErr(hpack_list_err())
                 } else {
-                    huff_dec_byte_bits(oct, al_wrap((bit_idx - 1)), next, al_wrap((bits_in_sym + 1)), ao1, left, right, syms, out, count, limit)
+                    let slot = (count & 3);
+                    let word1 = (word | al_wrap((symbol << (al_wrap((slot << 3)) & 63))));
+                    if (slot == 3) {
+                        huff_decode_loop(s, i, n, oct, bit1, 0, 0, true, left, right, syms, 0, cons(bytes_u32(word1), out), al_wrap((count + 1)), limit)
+                    } else {
+                        huff_decode_loop(s, i, n, oct, bit1, 0, 0, true, left, right, syms, word1, out, al_wrap((count + 1)), limit)
+                    }
                 }
-            }
-        }
-    }
-
-    /// Decode Huffman-coded bytes s[i..n), validating padding <= 7 bits and all padding bits == 1.
-    /// Fails with the header-list error once the output would exceed limit bytes (checked per symbol,
-    /// so an oversized literal is never fully decoded) and with a Huffman error on bad codes or padding.
-    // local
-    fn huff_decode_loop(s: String, i: i64, n: i64, node: i64, bits_in_sym: i64, all_ones: bool, left: Vec<i64>, right: Vec<i64>, syms: Vec<i64>, out: Vec<String>, count: i64, limit: i64) -> HpackStrRes {
-        if (i >= n) {
-            if ((bits_in_sym <= 7) && ((bits_in_sym == 0) || al_truthy(all_ones))) {
-                acr_h2::HpackStrRes::HpackStrOk(bytes_concat(reverse(out)), n)
-            } else {
-                acr_h2::HpackStrRes::HpackStrErr("invalid HPACK Huffman string")
-            }
-        } else {
-            let st = huff_dec_byte_bits(al_at(s, i), 7, node, bits_in_sym, all_ones, left, right, syms, out, count, limit);
-            if al_truthy(huffdecstep_ok(st)) {
-                huff_decode_loop(s, al_wrap((i + 1)), n, huffdecstep_node(st), huffdecstep_bits_in_sym(st), huffdecstep_all_ones(st), left, right, syms, huffdecstep_out(st), huffdecstep_count(st), limit)
-            } else if (huffdecstep_count(st) < 0) {
-                acr_h2::HpackStrRes::HpackStrErr(hpack_list_err())
-            } else {
-                acr_h2::HpackStrRes::HpackStrErr("invalid HPACK Huffman string")
             }
         }
     }
@@ -1381,7 +1341,7 @@ pub mod acr_h2 {
     /// Decode directly from a checked input range, allowing at most limit decoded bytes.
     // local
     fn huff_decode_bounded(ht: H2HuffTable, s: String, start: i64, end: i64, limit: i64) -> HpackStrRes {
-        huff_decode_loop(s, start, end, 0, 0, true, h2hufftable_trie_left(ht), h2hufftable_trie_right(ht), h2hufftable_trie_sym(ht), None, 0, limit)
+        huff_decode_loop(s, start, end, 0, -1, 0, 0, true, h2hufftable_trie_left(ht), h2hufftable_trie_right(ht), h2hufftable_trie_sym(ht), 0, None, 0, limit)
     }
 
     /// Decode a Huffman-encoded string using a prebuilt RFC 7541 Appendix B Huffman table.
@@ -1402,133 +1362,19 @@ pub mod acr_h2 {
         huff_decode_with_table(build_huff_table(), s)
     }
 
-    /// Look up 1-based index idx (1..61) in the RFC 7541 Appendix A static table.
+    /// RFC 7541 Appendix A in wire-index order; slot zero is not a valid index.
     // local
-    fn hpack_static_get(idx: i64) -> Option<(String, String)> {
-        if (idx == 1) {
-            cons(":authority", "")
-        } else if (idx == 2) {
-            cons(":method", "GET")
-        } else if (idx == 3) {
-            cons(":method", "POST")
-        } else if (idx == 4) {
-            cons(":path", "/")
-        } else if (idx == 5) {
-            cons(":path", "/index.html")
-        } else if (idx == 6) {
-            cons(":scheme", "http")
-        } else if (idx == 7) {
-            cons(":scheme", "https")
-        } else if (idx == 8) {
-            cons(":status", "200")
-        } else if (idx == 9) {
-            cons(":status", "204")
-        } else if (idx == 10) {
-            cons(":status", "206")
-        } else if (idx == 11) {
-            cons(":status", "304")
-        } else if (idx == 12) {
-            cons(":status", "400")
-        } else if (idx == 13) {
-            cons(":status", "404")
-        } else if (idx == 14) {
-            cons(":status", "500")
-        } else if (idx == 15) {
-            cons("accept-charset", "")
-        } else if (idx == 16) {
-            cons("accept-encoding", "gzip, deflate")
-        } else if (idx == 17) {
-            cons("accept-language", "")
-        } else if (idx == 18) {
-            cons("accept-ranges", "")
-        } else if (idx == 19) {
-            cons("accept", "")
-        } else if (idx == 20) {
-            cons("access-control-allow-origin", "")
-        } else if (idx == 21) {
-            cons("age", "")
-        } else if (idx == 22) {
-            cons("allow", "")
-        } else if (idx == 23) {
-            cons("authorization", "")
-        } else if (idx == 24) {
-            cons("cache-control", "")
-        } else if (idx == 25) {
-            cons("content-disposition", "")
-        } else if (idx == 26) {
-            cons("content-encoding", "")
-        } else if (idx == 27) {
-            cons("content-language", "")
-        } else if (idx == 28) {
-            cons("content-length", "")
-        } else if (idx == 29) {
-            cons("content-location", "")
-        } else if (idx == 30) {
-            cons("content-range", "")
-        } else if (idx == 31) {
-            cons("content-type", "")
-        } else if (idx == 32) {
-            cons("cookie", "")
-        } else if (idx == 33) {
-            cons("date", "")
-        } else if (idx == 34) {
-            cons("etag", "")
-        } else if (idx == 35) {
-            cons("expect", "")
-        } else if (idx == 36) {
-            cons("expires", "")
-        } else if (idx == 37) {
-            cons("from", "")
-        } else if (idx == 38) {
-            cons("host", "")
-        } else if (idx == 39) {
-            cons("if-match", "")
-        } else if (idx == 40) {
-            cons("if-modified-since", "")
-        } else if (idx == 41) {
-            cons("if-none-match", "")
-        } else if (idx == 42) {
-            cons("if-range", "")
-        } else if (idx == 43) {
-            cons("if-unmodified-since", "")
-        } else if (idx == 44) {
-            cons("last-modified", "")
-        } else if (idx == 45) {
-            cons("link", "")
-        } else if (idx == 46) {
-            cons("location", "")
-        } else if (idx == 47) {
-            cons("max-forwards", "")
-        } else if (idx == 48) {
-            cons("proxy-authenticate", "")
-        } else if (idx == 49) {
-            cons("proxy-authorization", "")
-        } else if (idx == 50) {
-            cons("range", "")
-        } else if (idx == 51) {
-            cons("referer", "")
-        } else if (idx == 52) {
-            cons("refresh", "")
-        } else if (idx == 53) {
-            cons("retry-after", "")
-        } else if (idx == 54) {
-            cons("server", "")
-        } else if (idx == 55) {
-            cons("set-cookie", "")
-        } else if (idx == 56) {
-            cons("strict-transport-security", "")
-        } else if (idx == 57) {
-            cons("transfer-encoding", "")
-        } else if (idx == 58) {
-            cons("user-agent", "")
-        } else if (idx == 59) {
-            cons("vary", "")
-        } else if (idx == 60) {
-            cons("via", "")
-        } else if (idx == 61) {
-            cons("www-authenticate", "")
+    fn hpack_static_entries() -> Vec<(String, String)> {
+        vec![""(""), ":authority"(""), ":method"("GET"), ":method"("POST"), ":path"("/"), ":path"("/index.html"), ":scheme"("http"), ":scheme"("https"), ":status"("200"), ":status"("204"), ":status"("206"), ":status"("304"), ":status"("400"), ":status"("404"), ":status"("500"), "accept-charset"(""), "accept-encoding"("gzip, deflate"), "accept-language"(""), "accept-ranges"(""), "accept"(""), "access-control-allow-origin"(""), "age"(""), "allow"(""), "authorization"(""), "cache-control"(""), "content-disposition"(""), "content-encoding"(""), "content-language"(""), "content-length"(""), "content-location"(""), "content-range"(""), "content-type"(""), "cookie"(""), "date"(""), "etag"(""), "expect"(""), "expires"(""), "from"(""), "host"(""), "if-match"(""), "if-modified-since"(""), "if-none-match"(""), "if-range"(""), "if-unmodified-since"(""), "last-modified"(""), "link"(""), "location"(""), "max-forwards"(""), "proxy-authenticate"(""), "proxy-authorization"(""), "range"(""), "referer"(""), "refresh"(""), "retry-after"(""), "server"(""), "set-cookie"(""), "strict-transport-security"(""), "transfer-encoding"(""), "user-agent"(""), "vary"(""), "via"(""), "www-authenticate"("")]
+    }
+
+    /// Build the name-to-first-index lookup once when creating a context, from the wire table.
+    // local
+    fn hpack_index_names(idx: i64, names: HashMap<String, i64>) -> HashMap<String, i64> {
+        if (idx == 0) {
+            names
         } else {
-            None
+            hpack_index_names(al_wrap((idx - 1)), map_put(names, head(al_at(hpack_static_entries(), idx)), idx))
         }
     }
 
@@ -1540,7 +1386,15 @@ pub mod acr_h2 {
 
     /// Construct a fresh HPACK context with the given initial and protocol max dynamic table size.
     pub fn acr_h2_hpack_new(max_table_size: i64) -> HpackCtx {
-        make_hpackctx(None, 0, max_table_size, max_table_size, build_huff_table(), -1)
+        make_hpackctx(
+            None,
+            0,
+            max_table_size,
+            max_table_size,
+            build_huff_table(),
+            -1,
+            hpack_index_names(61, HashMap::new())
+        )
     }
 
     /// Drop the oldest (last) entry from a non-empty dynamic table entry list.
@@ -1576,7 +1430,8 @@ pub mod acr_h2 {
             new_max,
             hpackctx_proto_max_size(ctx),
             hpackctx_huff(ctx),
-            hpackctx_pending_upd(ctx)
+            hpackctx_pending_upd(ctx),
+            hpackctx_static_names(ctx)
         )
     }
 
@@ -1587,7 +1442,15 @@ pub mod acr_h2 {
         let eff_max = fx_min(old_max, proto_max);
         let ev = hpack_evict(hpackctx_entries(ctx), hpackctx_size(ctx), eff_max);
         let pend = (if (eff_max == old_max) { hpackctx_pending_upd(ctx) } else { eff_max });
-        make_hpackctx(head(ev), tail(ev), eff_max, proto_max, hpackctx_huff(ctx), pend)
+        make_hpackctx(
+            head(ev),
+            tail(ev),
+            eff_max,
+            proto_max,
+            hpackctx_huff(ctx),
+            pend,
+            hpackctx_static_names(ctx)
+        )
     }
 
     /// Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4.
@@ -1598,7 +1461,7 @@ pub mod acr_h2 {
         let pmsz = hpackctx_proto_max_size(ctx);
         let ht = hpackctx_huff(ctx);
         if (esz > msz) {
-            make_hpackctx(None, 0, msz, pmsz, ht, hpackctx_pending_upd(ctx))
+            make_hpackctx(None, 0, msz, pmsz, ht, hpackctx_pending_upd(ctx), hpackctx_static_names(ctx))
         } else {
             let ev = hpack_evict(hpackctx_entries(ctx), hpackctx_size(ctx), al_wrap((msz - esz)));
             make_hpackctx(
@@ -1607,7 +1470,8 @@ pub mod acr_h2 {
                 msz,
                 pmsz,
                 ht,
-                hpackctx_pending_upd(ctx)
+                hpackctx_pending_upd(ctx),
+                hpackctx_static_names(ctx)
             )
         }
     }
@@ -1630,27 +1494,25 @@ pub mod acr_h2 {
         if (idx <= 0) {
             None
         } else if (idx <= 61) {
-            hpack_static_get(idx)
+            al_at(hpack_static_entries(), idx)
         } else {
             list_nth_entry(hpackctx_entries(ctx), al_wrap((idx - 62)))
         }
     }
 
-    /// Search static table 1..61 for exact (name, val) match or first name-only match.
+    /// Check only the selected name's contiguous entries (at most seven, for :status).
     // local
-    fn hpack_find_static(name: String, val: String, idx: i64, name_idx: i64) -> (i64, bool) {
+    fn hpack_static_exact(name: String, val: String, idx: i64) -> i64 {
         if (idx > 61) {
-            cons(name_idx, None)
+            0
         } else {
-            let e = hpack_static_get(idx);
-            if ((!e.is_none()) && (head(e) == name)) {
-                if (tail(e) == val) {
-                    cons(idx, true)
-                } else {
-                    hpack_find_static(name, val, al_wrap((idx + 1)), (if (name_idx == 0) { idx } else { name_idx }))
-                }
+            let entry = al_at(hpack_static_entries(), idx);
+            if (!(head(entry) == name)) {
+                0
+            } else if (tail(entry) == val) {
+                idx
             } else {
-                hpack_find_static(name, val, al_wrap((idx + 1)), name_idx)
+                hpack_static_exact(name, val, al_wrap((idx + 1)))
             }
         }
     }
@@ -1677,27 +1539,23 @@ pub mod acr_h2 {
     /// Search static then dynamic table for (name . val), returning (cons index exact-match-p).
     // local
     fn hpack_find(ctx: HpackCtx, name: String, val: String) -> (i64, bool) {
-        let st = hpack_find_static(name, val, 1, 0);
-        if al_truthy(tail(st)) {
-            st
+        let first = al_map_get_or(hpackctx_static_names(ctx), name, 0);
+        let exact = (if (first == 0) { 0 } else { hpack_static_exact(name, val, first) });
+        if (exact > 0) {
+            cons(exact, true)
         } else {
-            let dy = hpack_find_dynamic(hpackctx_entries(ctx), name, val, 62, head(st));
-            dy
+            hpack_find_dynamic(hpackctx_entries(ctx), name, val, 62, first)
         }
     }
 
-    /// Encode an HPACK string literal (raw or Huffman-coded when use-huffman is true and shorter).
+    /// Add the HPACK literal's prefix and body to the reverse wire list without copying the body.
     // local
-    fn hpack_encode_str(ht: H2HuffTable, s: String, use_huffman: bool) -> String {
-        if (!al_truthy(use_huffman)) {
-            concat(acr_h2_hpack_int_encode(s.len(), 0, 7), s)
+    fn hpack_encode_str(ht: H2HuffTable, s: String, use_huffman: bool, acc: Vec<String>) -> Vec<String> {
+        let hs = (if al_truthy(use_huffman) { huff_encode_with_table(ht, s) } else { s });
+        if (hs.len() < s.len()) {
+            cons(hs, cons(acr_h2_hpack_int_encode(hs.len(), 128, 7), acc))
         } else {
-            let hs = huff_encode_with_table(ht, s);
-            if (hs.len() < s.len()) {
-                concat(acr_h2_hpack_int_encode(hs.len(), 128, 7), hs)
-            } else {
-                concat(acr_h2_hpack_int_encode(s.len(), 0, 7), s)
-            }
+            cons(s, cons(acr_h2_hpack_int_encode(s.len(), 0, 7), acc))
         }
     }
 
@@ -1718,13 +1576,14 @@ pub mod acr_h2 {
                 let wire = acr_h2_hpack_int_encode(idx, 128, 7);
                 hpack_encode_loop(ctx, tail(hdrs), use_huffman, cons(wire, acc))
             } else if (idx > 0) {
-                let wire = concat(acr_h2_hpack_int_encode(idx, 64, 6), hpack_encode_str(ht, val, use_huffman));
+                let chunks = hpack_encode_str(ht, val, use_huffman, cons(acr_h2_hpack_int_encode(idx, 64, 6), acc));
                 let ctx1 = hpack_insert(ctx, name, val);
-                hpack_encode_loop(ctx1, tail(hdrs), use_huffman, cons(wire, acc))
+                hpack_encode_loop(ctx1, tail(hdrs), use_huffman, chunks)
             } else {
-                let wire = concat(bytes_byte(64), hpack_encode_str(ht, name, use_huffman), hpack_encode_str(ht, val, use_huffman));
+                let name_chunks = hpack_encode_str(ht, name, use_huffman, cons(bytes_byte(64), acc));
+                let chunks = hpack_encode_str(ht, val, use_huffman, name_chunks);
                 let ctx1 = hpack_insert(ctx, name, val);
-                hpack_encode_loop(ctx1, tail(hdrs), use_huffman, cons(wire, acc))
+                hpack_encode_loop(ctx1, tail(hdrs), use_huffman, chunks)
             }
         }
     }
@@ -1741,7 +1600,8 @@ pub mod acr_h2 {
                 hpackctx_max_size(ctx),
                 hpackctx_proto_max_size(ctx),
                 hpackctx_huff(ctx),
-                -1
+                -1,
+                hpackctx_static_names(ctx)
             );
             hpack_encode_loop(ctx1, headers, use_huffman, vec![acr_h2_hpack_int_encode(pend, 32, 5)])
         }
@@ -2120,28 +1980,53 @@ pub mod acr_h2 {
         }
     }
 
-    /// Read exact byte count need from tr starting with buffered bytes buf.
+    /// Gather short transport reads without recopying the accumulated prefix on every read.
+    // local
+    // !caps: (!io !actors)
+    fn transport_read_more(tr: H2Transport, rem: i64, timeout_ms: i64, chunks: Vec<String>) -> H2ExactRes {
+        let chunk = transport_read(tr, fx_max(4096, rem), timeout_ms);
+        if chunk.is_none() {
+            acr_h2::H2ExactRes::H2ExactEof
+        } else {
+            let n = chunk.len();
+            if (n == 0) {
+                acr_h2::H2ExactRes::H2ExactEof
+            } else if (n < rem) {
+                transport_read_more(tr, al_wrap((rem - n)), timeout_ms, cons(chunk, chunks))
+            } else {
+                let last = if (n == rem) {
+                    chunk
+                } else {
+                    (&chunk[0..rem] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                };
+                acr_h2::H2ExactRes::H2ExactOk(
+                    (if chunks.is_none() { last } else { bytes_concat(reverse(cons(last, chunks))) }),
+                    if (n == rem) {
+                        ""
+                    } else {
+                        (&chunk[rem..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                    }
+                )
+            }
+        }
+    }
+
+    /// Read exactly need bytes, keeping any overread separate from the concatenated payload.
     // local
     // !caps: (!io !actors)
     fn transport_read_exact(tr: H2Transport, buf: String, need: i64, timeout_ms: i64) -> H2ExactRes {
         let blen = buf.len();
-        if (blen >= need) {
+        if (need == 0) {
+            acr_h2::H2ExactRes::H2ExactOk("", buf)
+        } else if (blen == need) {
+            acr_h2::H2ExactRes::H2ExactOk(buf, "")
+        } else if (blen > need) {
             acr_h2::H2ExactRes::H2ExactOk(
                 (&buf[0..need] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                if (blen == need) {
-                    ""
-                } else {
-                    (&buf[need..blen] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                }
+                (&buf[need..blen] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
             )
         } else {
-            let ask = fx_max(4096, al_wrap((need - blen)));
-            let chunk = transport_read(tr, ask, timeout_ms);
-            if (chunk.is_none() || (chunk.len() == 0)) {
-                acr_h2::H2ExactRes::H2ExactEof
-            } else {
-                transport_read_exact(tr, concat(buf, chunk), need, timeout_ms)
-            }
+            transport_read_more(tr, al_wrap((need - blen)), timeout_ms, (if (blen == 0) { None } else { vec![buf] }))
         }
     }
 
