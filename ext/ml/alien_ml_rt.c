@@ -3,6 +3,9 @@
 #include "rt_cublaslt.h"
 #include "rt_cuda_kernels.h"
 #include "rt_ops.h"
+/* CR1-W3 begin */
+#include "rt_cpu_fused_ops.h"
+/* CR1-W3 end */
 #include "rt_tbe_ops.h"
 /* CR1-W2 begin */
 #include "rt_interact_ops.h"
@@ -243,6 +246,9 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     void *host_ptr = NULL;
     CUdeviceptr dev_ptr = 0;
     size_t alloc_bytes = nbytes > 0 ? nbytes : 1;
+    /* CR1-W3 begin */
+    bool from_arena = false;
+    /* CR1-W3 end */
 
     if (st->is_cuda) {
         if (!rt_cuda_alloc_dev(st, alloc_bytes, &dev_ptr, &alloc_bytes)) {
@@ -250,11 +256,26 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
             return -1;
         }
     } else {
-        host_ptr = rt_host_alloc(st, nbytes, zero_init, &alloc_bytes);
-        if (!host_ptr) {
-            snprintf(errbuf, errsz, "host allocation failed");
-            return -1;
+        /* CR1-W3 begin */
+        if (st->arena_bind_ptr != NULL && nbytes > 0 && nbytes == st->arena_bind_nbytes) {
+            host_ptr = st->arena_bind_ptr;
+            alloc_bytes = nbytes;
+            st->arena_bind_ptr = NULL;
+            st->arena_bind_nbytes = 0;
+            if (zero_init) memset(host_ptr, 0, nbytes);
+            from_arena = true;
+            st->arena_slot_reuses++;
+        } else {
+            st->arena_bind_ptr = NULL;
+            st->arena_bind_nbytes = 0;
+            host_ptr = rt_host_alloc(st, nbytes, zero_init, &alloc_bytes);
+            if (!host_ptr) {
+                snprintf(errbuf, errsz, "host allocation failed");
+                return -1;
+            }
+            st->host_allocs++;
         }
+        /* CR1-W3 end */
     }
 
     /* Do not consume the slot if the allocation above failed. */
@@ -269,6 +290,10 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     s->alloc_bytes = alloc_bytes;
     s->is_cuda = st->is_cuda;
     s->is_kv_pool = false;
+    /* CR1-W3 begin */
+    s->arena_owned = from_arena;
+    if (from_arena) st->arena_live_slots++;
+    /* CR1-W3 end */
     memset(&s->kv_meta, 0, sizeof(s->kv_meta));
     s->host_ptr = host_ptr;
     s->dev_ptr = dev_ptr;
@@ -290,10 +315,16 @@ static void rt_free_slot_idx(RtState *st, int slot) {
     if (!s->in_use) return;
     if (st->active_bytes >= s->nbytes) st->active_bytes -= s->nbytes;
     else st->active_bytes = 0;
-    if (s->host_ptr) {
+    /* CR1-W3 begin */
+    if (s->arena_owned) {
+        s->host_ptr = NULL;
+        s->arena_owned = false;
+        if (st->arena_live_slots > 0) st->arena_live_slots--;
+    } else if (s->host_ptr) {
         rt_host_free(st, s->host_ptr, s->alloc_bytes);
         s->host_ptr = NULL;
     }
+    /* CR1-W3 end */
     if (s->is_cuda && s->dev_ptr != 0) {
         rt_cuda_free_dev(st, s->dev_ptr, s->alloc_bytes);
         s->dev_ptr = 0;
@@ -1747,6 +1778,114 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         return fp_exec(&rpc, toks, ntoks);
     }
     /* CR1-W5 end */
+    /* CR1-W3 begin */
+    if (strcmp(verb, "GEMM_EPI") == 0) {
+        if (ntoks != 11) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "GEMM_EPI expects 10 args");
+            return false;
+        }
+        uint64_t ha = 0, hb = 0, hbias = 0, hres = 0;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &ha, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hb, errcode, errbuf, errsz)) return false;
+        RtSlot *sbias = NULL, *sres = NULL;
+        if (strcmp(toks[4], "none") != 0) {
+            if (!resolve_ref(st, toks[4], in_batch, reg_h, cur_op, &hbias, errcode, errbuf, errsz)) return false;
+            sbias = rt_lookup_handle(st, hbias);
+            if (!sbias) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale GEMM_EPI bias handle"); return false; }
+        }
+        if (strcmp(toks[5], "none") != 0) {
+            if (!resolve_ref(st, toks[5], in_batch, reg_h, cur_op, &hres, errcode, errbuf, errsz)) return false;
+            sres = rt_lookup_handle(st, hres);
+            if (!sres) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale GEMM_EPI res handle"); return false; }
+        }
+        int64_t M = 0, N = 0, K = 0, ta = 0, tb = 0;
+        if (!rt_parse_i64(toks[6], &M) || !rt_parse_i64(toks[7], &N) || !rt_parse_i64(toks[8], &K) ||
+            !rt_parse_i64(toks[9], &ta) || !rt_parse_i64(toks[10], &tb) ||
+            (ta != 0 && ta != 1) || (tb != 0 && tb != 1)) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "bad GEMM_EPI dims or transpose flags");
+            return false;
+        }
+        return rt_op_gemm_epi(st, toks[1], rt_lookup_handle(st, ha), rt_lookup_handle(st, hb),
+                              sbias, sres, M, N, K, ta != 0, tb != 0, out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "LAYERNORM_FWD") == 0) {
+        if (ntoks != 7) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "LAYERNORM_FWD expects 6 args");
+            return false;
+        }
+        uint64_t hx = 0, hw = 0, hb = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hx, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hw, errcode, errbuf, errsz)) return false;
+        RtSlot *sb = NULL;
+        if (strcmp(toks[3], "none") != 0) {
+            if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hb, errcode, errbuf, errsz)) return false;
+            sb = rt_lookup_handle(st, hb);
+            if (!sb) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale LAYERNORM_FWD bias handle"); return false; }
+        }
+        int64_t M = 0, D = 0;
+        AlienArg eps_a;
+        if (!rt_parse_i64(toks[4], &M) || !rt_parse_i64(toks[5], &D) ||
+            !rt_parse_scalar_val(DT_F32, toks[6], &eps_a)) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "bad LAYERNORM_FWD args");
+            return false;
+        }
+        return rt_op_layernorm_fwd(st, rt_lookup_handle(st, hx), rt_lookup_handle(st, hw),
+                                   sb, M, D, eps_a.val.f32, out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "LAYERNORM_BWD") == 0) {
+        if (ntoks != 8) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "LAYERNORM_BWD expects 7 args");
+            return false;
+        }
+        uint64_t hdy = 0, hx = 0, hw = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hdy, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hx, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hw, errcode, errbuf, errsz)) return false;
+        int64_t M = 0, D = 0, has_b = 0;
+        AlienArg eps_a;
+        if (!rt_parse_i64(toks[4], &M) || !rt_parse_i64(toks[5], &D) ||
+            !rt_parse_scalar_val(DT_F32, toks[6], &eps_a) ||
+            !rt_parse_i64(toks[7], &has_b) || (has_b != 0 && has_b != 1)) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "bad LAYERNORM_BWD args");
+            return false;
+        }
+        return rt_op_layernorm_bwd(st, rt_lookup_handle(st, hdy), rt_lookup_handle(st, hx),
+                                   rt_lookup_handle(st, hw), M, D, eps_a.val.f32, has_b != 0,
+                                   out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "EW_CHAIN") == 0) {
+        if (ntoks < 4) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "EW_CHAIN expects in_ref n_steps op0...");
+            return false;
+        }
+        uint64_t hx = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hx, errcode, errbuf, errsz)) return false;
+        int64_t nsteps = 0;
+        if (!rt_parse_i64(toks[2], &nsteps) || nsteps < 1 || nsteps > RT_EW_CHAIN_MAX_STEPS ||
+            ntoks != 3 + (int)nsteps) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "bad EW_CHAIN step count");
+            return false;
+        }
+        RtEwChainSpec spec;
+        spec.n_steps = (int)nsteps;
+        for (int s = 0; s < spec.n_steps; ++s) {
+            if (!rt_ew_chain_parse_step(toks[3 + s], &spec.steps[s])) {
+                strcpy(errcode, "ERR_PARSE");
+                snprintf(errbuf, errsz, "bad EW_CHAIN step %d", s);
+                return false;
+            }
+        }
+        return rt_op_ew_chain(st, rt_lookup_handle(st, hx), &spec, out_h, errcode, errbuf, errsz);
+    }
+    /* CR1-W3 end */
     strcpy(errcode, "ERR_PARSE");
     snprintf(errbuf, errsz, "unknown compute verb");
     return false;
@@ -1777,7 +1916,12 @@ static bool is_compute_verb(const char *v) {
            /* CR1-W5 begin */
            fp_verb(v) ||
            /* CR1-W5 end */
-           strcmp(v, "CUDA_REDUCE_ROW_F32") == 0 || strcmp(v, "CUDA_SOFTMAX_ROW_F32") == 0;
+           strcmp(v, "CUDA_REDUCE_ROW_F32") == 0 || strcmp(v, "CUDA_SOFTMAX_ROW_F32") == 0
+           /* CR1-W3 begin */
+           || strcmp(v, "GEMM_EPI") == 0 || strcmp(v, "LAYERNORM_FWD") == 0 ||
+           strcmp(v, "LAYERNORM_BWD") == 0 || strcmp(v, "EW_CHAIN") == 0
+           /* CR1-W3 end */
+           ;
 }
 
 static bool parse_opt_handle(const char *tok, uint64_t *out_h) {
@@ -2459,6 +2603,9 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  "cuda_launches=%" PRIu64 " cuda_syncs=%" PRIu64 " "
                  "cublas_calls=%" PRIu64 " last_batch_ms=%.6f "
                  "vram_free=%zu vram_total=%zu capturing=%d live_graphs=%d deterministic=%d cublas_workspaces=%d "
+                 /* CR1-W3 begin */
+                 "host_allocs=%" PRIu64 " arena_slot_reuses=%" PRIu64 " "
+                 /* CR1-W3 end */
                  /* CR1-W2 begin */
                  "cpu_threads=%d pool_threads=%d tbe_scratch_bytes=%zu session_dir=%s cache_dir=%s",
                  /* CR1-W2 end */
@@ -2477,6 +2624,9 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  st->cublas_calls, st->last_batch_ms,
                  vram_free, vram_total, st->cu.is_capturing ? 1 : 0, live_graphs,
                  st->deterministic ? 1 : 0, st->cublas.n_ws,
+                 /* CR1-W3 begin */
+                 st->host_allocs, st->arena_slot_reuses,
+                 /* CR1-W3 end */
                  /* CR1-W2 begin */
                  rt_pool_default_threads(&st->pool), st->pool.initialized ? st->pool.nthreads : 0,
                  rt_tbe_scratch_bytes(st), st->session_dir, st->cache_dir);
@@ -3167,7 +3317,9 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown plan_id");
             return true;
         }
-        char payload[128];
+        /* CR1-W3 begin */
+        char payload[256];
+        /* CR1-W3 end */
         rt_plan_info_payload(pl, payload, sizeof(payload));
         send_ok(fd, req_id, payload);
         return true;
