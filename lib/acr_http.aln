@@ -80,12 +80,15 @@
   ;; From then on the caller's own copy of the TLS state is stale: encrypting with it would reuse an
   ;; AEAD sequence number, so https-conn-serve-loop checks for this marker before writing a response.
   ;; TlsStreamGone is the self-addressed stand-in for the stream writer's one down notice (the writer is monitored
-  ;; once, at stream start), left by whichever stream wait consumed that notice.
+  ;; once, at stream start), left by whichever stream wait consumed that notice. TlsStreamProxyWrite and
+  ;; TlsStreamProxyFinish carry replies from the one-shot linked proxy used by non-starter callers.
   (data TlsStreamAns
     (TlsStreamWriteRes (from (pid TlsStreamCmd)) (ok bool))
     (TlsStreamFinishRes (from (pid TlsStreamCmd)) (ok bool) (conn (? tls/TLSConnection)))
     (TlsStreamTaken (writer (pid TlsStreamCmd)))
-    (TlsStreamGone (writer (pid TlsStreamCmd))))
+    (TlsStreamGone (writer (pid TlsStreamCmd)))
+    (TlsStreamProxyWrite (from (pid TlsStreamAns)) (ok bool))
+    (TlsStreamProxyFinish (from (pid TlsStreamAns)) (ok bool) (conn (? tls/TLSConnection))))
 
   ;; Mailbox protocol of a per-connection HTTP/HTTPS actor: the reaper only monitors and kills it, so no
   ;; module message is ever sent to the handle. The marker names that empty protocol and closes the reaper
@@ -1275,6 +1278,70 @@
       ((TlsStreamGone w) :when (equal w wpid) t)
       ((:after 2000) nil)))
 
+  ;; Consume a one-shot non-starter stream proxy's single down notice once it has replied.
+  (def- tls-proxy-reap ((proxy (pid TlsStreamAns))) -> bool !actors
+    (recv-match
+      ((list 'down p _) :when (equal p proxy) t)
+      ((:after 2000) nil)))
+
+  ;; Wait for a linked stream writer's exit signal once it has been finished or cancelled.
+  (def- tls-proxy-await-exit ((wpid (pid TlsStreamCmd))) -> bool !actors
+    (recv-match
+      ((list 'exit p _) :when (equal p wpid) t)
+      ((:after 2000) nil)))
+
+  ;; One-shot proxy for a non-starter actor's HTTPS stream chunk write: links wpid while trapping exits
+  ;; so writer death wakes immediately, then unlinks before exiting so neither wpid's link/monitor list
+  ;; nor the caller's mailbox accumulates state across chunks.
+  (def- tls-stream-proxy-write ((wpid (pid TlsStreamCmd)) (caller (pid TlsStreamAns)) (wait-ms i64)) -> sym !actors
+    (sup/trap-exit t)
+    (sup/link wpid)
+    (let* (((pself (pid TlsStreamAns)) (self))
+           (ok (recv-match
+                 ((TlsStreamWriteRes from wok) :when (equal from wpid)
+                  (if wok t (progn (send wpid (TlsStreamCancel)) nil)))
+                 ((list 'exit p _) :when (equal p wpid) nil)
+                 ((:after wait-ms)
+                  (send wpid (TlsStreamCancel))
+                  nil))))
+      (sup/unlink wpid)
+      (send caller (TlsStreamProxyWrite pself ok))
+      'done))
+
+  ;; One-shot proxy for a non-starter actor's HTTPS stream finish (or cancel when cancel-only is set),
+  ;; waiting for wpid to exit before unlinking and replying so FD cleanup and keep-alive handoff stay prompt.
+  (def- tls-stream-proxy-finish ((wpid (pid TlsStreamCmd)) (caller (pid TlsStreamAns))
+                                 (wait-ms i64) (cancel-only bool)) -> sym !actors
+    (sup/trap-exit t)
+    (sup/link wpid)
+    (let (((pself (pid TlsStreamAns)) (self)))
+      (if cancel-only
+        (progn
+          (send wpid (TlsStreamCancel))
+          (tls-proxy-await-exit wpid)
+          (sup/unlink wpid)
+          (send caller (TlsStreamProxyFinish pself nil nil))
+          'done)
+        (recv-match
+          ((TlsStreamFinishRes from ok final-conn) :when (equal from wpid)
+           (if (not (null final-conn))
+             (send wpid (TlsStreamFinishAck))
+             nil)
+           (tls-proxy-await-exit wpid)
+           (sup/unlink wpid)
+           (send caller (TlsStreamProxyFinish pself ok final-conn))
+           'done)
+          ((list 'exit p _) :when (equal p wpid)
+           (sup/unlink wpid)
+           (send caller (TlsStreamProxyFinish pself nil nil))
+           'done)
+          ((:after wait-ms)
+           (send wpid (TlsStreamCancel))
+           (tls-proxy-await-exit wpid)
+           (sup/unlink wpid)
+           (send caller (TlsStreamProxyFinish pself nil nil))
+           'done)))))
+
   ;; Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
   ;; Handler framing fields are replaced; an informational status never keeps the connection alive.
   ;; For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
@@ -1354,19 +1421,30 @@
               (if (has st ':tls-writer)
                 (let* (((me (pid TlsStreamAns)) (self))
                        (wpid (get st ':tls-writer))
-                       ;; Only the starter holds the stream's single monitor; any other caller takes its own.
+                       ;; The starter reuses the stream's single monitor; any other caller uses a one-shot
+                       ;; linked proxy so repeated chunks never pile up stale down notices in its mailbox.
                        (own (and (has st ':tls-starter) (equal me (get st ':tls-starter))))
-                       (_m (if own nil (monitor wpid)))
                        (wait-ms (if (fx> tmo 0) tmo 15000)))
-                  (send wpid (TlsStreamWrite me frame))
-                  (recv-match
-                    ((TlsStreamWriteRes from wok) :when (equal from wpid)
-                     (if wok t (progn (send wpid (TlsStreamCancel)) nil)))
-                    ((list 'down p _) :when (equal p wpid) (if own (tls-writer-gone me wpid) nil))
-                    ((TlsStreamGone w) :when (and own (equal w wpid)) (tls-writer-gone me wpid))
-                    ((:after wait-ms)
-                     (send wpid (TlsStreamCancel))
-                     nil)))
+                  (if own
+                    (progn
+                      (send wpid (TlsStreamWrite me frame))
+                      (recv-match
+                        ((TlsStreamWriteRes from wok) :when (equal from wpid)
+                         (if wok t (progn (send wpid (TlsStreamCancel)) nil)))
+                        ((list 'down p _) :when (equal p wpid) (tls-writer-gone me wpid))
+                        ((TlsStreamGone w) :when (equal w wpid) (tls-writer-gone me wpid))
+                        ((:after wait-ms)
+                         (send wpid (TlsStreamCancel))
+                         nil)))
+                    (let* (((proxy (pid TlsStreamAns))
+                            (spawn (lambda () (tls-stream-proxy-write wpid me wait-ms)) nil))
+                           (_m (monitor proxy)))
+                      (send wpid (TlsStreamWrite proxy frame))
+                      (recv-match
+                        ((TlsStreamProxyWrite from wok) :when (equal from proxy)
+                         (tls-proxy-reap proxy)
+                         wok)
+                        ((list 'down p _) :when (equal p proxy) nil)))))
                 (let* ((fd (get st ':fd))
                        (nw (net/acr-tcp-write-opt fd frame tmo)))
                   (and (not (null nw)) (fx= nw (len frame)))))))))))
@@ -1380,31 +1458,54 @@
          (let* (((me (pid TlsStreamAns)) (self))
                 (wpid (get st ':tls-writer))
                 (own (and (has st ':tls-starter) (equal me (get st ':tls-starter))))
-                (_m (if own nil (monitor wpid)))
                 (tmo (get st ':timeout-ms)))
-           (if (not (get st ':ok))
-             (progn
-               (send wpid (TlsStreamCancel))
-               (tls-writer-reap wpid)
-               (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil)))
-             (let ((wait-ms (if (fx> tmo 0) tmo 15000)))
-               (send wpid (TlsStreamFinish me (if (get st ':no-body) "" "0\r\n\r\n")))
-               (recv-match
-                 ((TlsStreamFinishRes from ok final-conn) :when (equal from wpid)
-                  (if (not (null final-conn))
-                    (send wpid (TlsStreamFinishAck))
-                    nil)
-                  (tls-writer-reap wpid)
-                  (hrec (map ':streamed t ':keep-alive (and ok (get st ':keep-alive))
-                             ':ok ok ':tls-conn final-conn ':tls-reaped own)))
-                 ((list 'down p _) :when (equal p wpid)
-                  (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil)))
-                 ((TlsStreamGone w) :when (and own (equal w wpid))
-                  (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil)))
-                 ((:after wait-ms)
-                  (send wpid (TlsStreamCancel))
-                  (tls-writer-reap wpid)
-                  (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil))))))))
+           (cond
+             ((and own (not (get st ':ok)))
+              (send wpid (TlsStreamCancel))
+              (tls-writer-reap wpid)
+              (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil)))
+             (own
+              (let ((wait-ms (if (fx> tmo 0) tmo 15000)))
+                (send wpid (TlsStreamFinish me (if (get st ':no-body) "" "0\r\n\r\n")))
+                (recv-match
+                  ((TlsStreamFinishRes from ok final-conn) :when (equal from wpid)
+                   (if (not (null final-conn))
+                     (send wpid (TlsStreamFinishAck))
+                     nil)
+                   (tls-writer-reap wpid)
+                   (hrec (map ':streamed t ':keep-alive (and ok (get st ':keep-alive))
+                              ':ok ok ':tls-conn final-conn ':tls-reaped t)))
+                  ((list 'down p _) :when (equal p wpid)
+                   (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil)))
+                  ((TlsStreamGone w) :when (equal w wpid)
+                   (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil)))
+                  ((:after wait-ms)
+                   (send wpid (TlsStreamCancel))
+                   (tls-writer-reap wpid)
+                   (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil))))))
+             ((not (get st ':ok))
+              (let* (((proxy (pid TlsStreamAns))
+                      (spawn (lambda () (tls-stream-proxy-finish wpid me 0 t)) nil))
+                     (_m (monitor proxy)))
+                (recv-match
+                  ((TlsStreamProxyFinish from _ok _fc) :when (equal from proxy)
+                   (tls-proxy-reap proxy)
+                   (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil)))
+                  ((list 'down p _) :when (equal p proxy)
+                   (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil))))))
+             (t
+              (let* ((wait-ms (if (fx> tmo 0) tmo 15000))
+                     ((proxy (pid TlsStreamAns))
+                      (spawn (lambda () (tls-stream-proxy-finish wpid me wait-ms nil)) nil))
+                     (_m (monitor proxy)))
+                (send wpid (TlsStreamFinish proxy (if (get st ':no-body) "" "0\r\n\r\n")))
+                (recv-match
+                  ((TlsStreamProxyFinish from ok final-conn) :when (equal from proxy)
+                   (tls-proxy-reap proxy)
+                   (hrec (map ':streamed t ':keep-alive (and ok (get st ':keep-alive))
+                              ':ok ok ':tls-conn final-conn ':tls-reaped nil)))
+                  ((list 'down p _) :when (equal p proxy)
+                   (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil)))))))))
         ((not (get st ':ok))
          (hrec (map ':streamed t ':keep-alive nil ':ok nil)))
         ((get st ':no-body)
