@@ -1,8 +1,12 @@
-% [Alien pure view (erlang) | 30 fns, 0 structs | 20 effectful]
+% [Alien pure view (erlang) | 36 fns, 1 structs | 26 effectful]
 % effects: spawn=2
 -module(acr_supervisor).
--export([link_2/1, unlink_2/1, trap_exit/1, exit_actor/2, start_supervisor_opts/4, start_supervisor/3]).
--export_type([suppid/0, childid/0, childentry/1, childsummaryitem/0, childsplit/1, supnotice/0, supctl/0]).
+-export([link_2/1, unlink_2/1, trap_exit/1, exit_actor/2, acr_child_spec/2, start_supervisor_typed_opts/4, start_supervisor_typed/3, start_supervisor_opts/4, start_supervisor/3]).
+-export_type([suppid/0, childid/0, childsummaryitem/0, supnotice/0, supctl/0]).
+
+%% Statically typed supervised child: an id plus the nullary entry thunk the supervisor starts and
+%% restarts. The !e parameter publishes that thunk's capabilities, so starting it needs no dynamic call.
+-record(childspec, {id, start}).
 
 %% Supervised child handle: the supervisor itself only ever sends the 'start gate symbol to a child
 %% (links, monitors, and exit signals carry no mailbox message), so children are (pid sym) handles.
@@ -12,14 +16,14 @@
 %% (list id fn args) child-spec convention (ids of other types still flow through the gradual lookup).
 -type childid() :: atom().
 
-%% Running supervised child record carrying live pid, child id, entry function, and argument list.
--type childentry(E) :: {suppid(), childid(), E, E}.
+%% Running supervised child record carrying live pid, child id, and the spec that (re)starts it.
+%% -type childentry(I, R) :: {suppid(), childid(), childspec(I, R)}.
 
 %% Child summary pair (list id pid) sent in sup-ready, children, and children-restarted notices.
 -type childsummaryitem() :: {childid(), list(suppid())}.
 
 %% Split result around a crashed child: #(prefix-entries crashed-entry suffix-entries).
--type childsplit(E) :: {list(childentry(E)), childentry(E), list(childentry(E))}.
+%% -type childsplit(I, R) :: {list(childentry(I, R)), childentry(I, R), list(childentry(I, R))}.
 
 %% Parent notice protocol: the (list tag ...) notices a supervisor sends to the actor that started it
 %% (sup-ready, children, child-done, child-restarted, children-restarted, sup-max-restarts, sup-stopped),
@@ -30,7 +34,18 @@
 %% (list 'which-children reply-to)) carrying a (pid SupNotice) reply handle.
 -type supctl() :: atom() | list(atom() | pid()).
 
+%% Child spec built from a legacy untyped (list id fn args) entry: its callable publishes no effects,
+%% so only this adapter is instantiated at !dyn and pays for dynamic application.
+%% -type legacyspec(I, R) :: childspec(I, R).
+
 % module acr_supervisor
+
+make_childspec(Id, Start) -> #childspec{id = Id, start = Start}.
+childspec_p(X) -> is_record(X, childspec).
+childspec_id(#childspec{id = Val}) -> Val.
+childspec_with_id(Rec, Val) -> Rec#childspec{id = Val}.
+childspec_start(#childspec{start = Val}) -> Val.
+childspec_with_start(Rec, Val) -> Rec#childspec{start = Val}.
 
 %% Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_link) p).
 %% Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -98,12 +113,13 @@ exit_actor(P, Reason) ->
     a___acr_rt_exit_signal(P, Reason).
 
 %% Gate the child until its link is installed, even if its body exits immediately.
+%% The spec's !e instantiation keeps the entry call statically checked instead of dynamic.
 % local
-% !caps: (!actors !dyn)
-% -spec sup_spawn_child(F, A) -> suppid().
-sup_spawn_child(Fn, Args) ->
+% !caps: (!actors !e)
+% -spec sup_spawn_child(childspec(I, R)) -> suppid().
+sup_spawn_child(Spec) ->
     P = spawn(fun() -> al_apply(fun() -> receive AlMsg_1 -> AlMsg_1 end,
-    al_apply(Fn, Args) end, nil) end),
+    (childspec_start(Spec))() end, nil) end),
     link_2(P),
     (P ! start),
     P.
@@ -149,46 +165,37 @@ sup_check_child_specs(Specs) ->
         end
     end.
 
-%% Spawn and link every validated child spec (list id fn args), preserving order.
+%% Spawn and link every validated child spec, preserving declaration order.
 % local
-% !caps: (!actors !dyn)
-% -spec sup_spawn_all(list(E), list(childentry(E))) -> list(childentry(E)).
+% !caps: (!actors !e)
+% -spec sup_spawn_all(list(childspec(I, R)), list(childentry(I, R))) -> list(childentry(I, R)).
 sup_spawn_all(Specs, Acc) ->
     case (Specs =:= nil orelse Specs =:= []) of
         true -> lists:reverse(Acc);
         false ->
-            Sp0 = al_car(Specs),
-            case (not (is_list(Sp0) andalso Sp0 =/= [])) of
-                true -> error("supervisor: child spec must be (list id fn args)");
-                false ->
-                    Sp = al_nth(0, [Sp0, spec]),
-                    Cid = al_nth(0, Sp),
-                    Cfn = al_nth(1, Sp),
-                    Cargs = al_nth(2, Sp),
-                    Cpid = sup_spawn_child(Cfn, Cargs),
-                    sup_spawn_all(al_cdr(Specs), al_cons(al_vec([Cpid, Cid, Cfn, Cargs]), Acc))
-            end
+            Sp = al_car(Specs),
+            Cpid = sup_spawn_child(Sp),
+            sup_spawn_all(al_cdr(Specs), al_cons(al_vec([Cpid, al_nth(0, [childspec_id(Sp), id]), Sp]), Acc))
     end.
 
 %% Respawn and link every child from existing ChildEntry tuples, preserving spec order.
 % local
-% !caps: (!actors !dyn)
-% -spec sup_respawn_all(list(childentry(E)), list(childentry(E))) -> list(childentry(E)).
+% !caps: (!actors !e)
+% -spec sup_respawn_all(list(childentry(I, R)), list(childentry(I, R))) -> list(childentry(I, R)).
 sup_respawn_all(Entries, Acc) ->
     case (Entries =:= nil orelse Entries =:= []) of
         true -> lists:reverse(Acc);
         false ->
             Ent = al_car(Entries),
-            Cid = al_at(Ent, 1),
-            Cfn = al_at(Ent, 2),
-            Cargs = al_at(Ent, 3),
-            Cpid = sup_spawn_child(Cfn, Cargs),
-            sup_respawn_all(al_cdr(Entries), al_cons(al_vec([Cpid, Cid, Cfn, Cargs]), Acc))
+            Sp = al_at(Ent, 2),
+            Cpid = sup_spawn_child(Sp),
+            sup_respawn_all(al_cdr(Entries), al_cons(al_vec([Cpid, al_at(Ent, 1), Sp]), Acc))
     end.
 
 %% Collect (list id pid) pairs for all currently supervised children.
 % local
-% -spec sup_child_summary(list(childentry(E)), list(childsummaryitem())) -> list(childsummaryitem()).
+% !caps: !e
+% -spec sup_child_summary(list(childentry(I, R)), list(childsummaryitem())) -> list(childsummaryitem()).
 sup_child_summary(Children, Acc) ->
     case (Children =:= nil orelse Children =:= []) of
         true -> lists:reverse(Acc);
@@ -199,7 +206,8 @@ sup_child_summary(Children, Acc) ->
 
 %% Look up a child entry by pid, or return nil.
 % local
-% -spec sup_find_child(list(childentry(E)), suppid()) -> childentry(E) | nil.
+% !caps: !e
+% -spec sup_find_child(list(childentry(I, R)), suppid()) -> childentry(I, R) | nil.
 sup_find_child(Children, TargetPid) ->
     case (Children =:= nil orelse Children =:= []) of
         true -> nil;
@@ -211,7 +219,8 @@ sup_find_child(Children, TargetPid) ->
 
 %% Remove the child entry matching dead-pid from children.
 % local
-% -spec sup_remove_child(list(childentry(E)), suppid(), list(childentry(E))) -> list(childentry(E)).
+% !caps: !e
+% -spec sup_remove_child(list(childentry(I, R)), suppid(), list(childentry(I, R))) -> list(childentry(I, R)).
 sup_remove_child(Children, DeadPid, Acc) ->
     case (Children =:= nil orelse Children =:= []) of
         true -> lists:reverse(Acc);
@@ -225,7 +234,8 @@ sup_remove_child(Children, DeadPid, Acc) ->
 
 %% Replace the pid of the child entry matching dead-pid with new-pid.
 % local
-% -spec sup_replace_child(list(childentry(E)), suppid(), suppid(), list(childentry(E))) -> list(childentry(E)).
+% !caps: !e
+% -spec sup_replace_child(list(childentry(I, R)), suppid(), suppid(), list(childentry(I, R))) -> list(childentry(I, R)).
 sup_replace_child(Children, DeadPid, NewPid, Acc) ->
     case (Children =:= nil orelse Children =:= []) of
         true -> lists:reverse(Acc);
@@ -237,7 +247,7 @@ sup_replace_child(Children, DeadPid, NewPid, Acc) ->
                         al_cdr(Children),
                         DeadPid,
                         NewPid,
-                        al_cons(al_vec([NewPid, al_at(Ent, 1), al_at(Ent, 2), al_at(Ent, 3)]), Acc)
+                        al_cons(al_vec([NewPid, al_at(Ent, 1), al_at(Ent, 2)]), Acc)
                     );
                 false -> sup_replace_child(al_cdr(Children), DeadPid, NewPid, al_cons(Ent, Acc))
             end
@@ -246,7 +256,7 @@ sup_replace_child(Children, DeadPid, NewPid, Acc) ->
 %% Monitor, unlink, and send untrappable 'kill to every child in children order before awaiting exits.
 % local
 % !caps: !actors
-% -spec sup_send_kills(list(childentry(E))) -> boolean().
+% -spec sup_send_kills(list(childentry(I, R))) -> boolean().
 sup_send_kills(Children) ->
     case (Children =:= nil orelse Children =:= []) of
         true -> true;
@@ -278,7 +288,7 @@ sup_await_down(Cpid) ->
 %% Wait for every child in children to deliver its 'down notice.
 % local
 % !caps: !actors
-% -spec sup_await_all(list(childentry(E))) -> boolean().
+% -spec sup_await_all(list(childentry(I, R))) -> boolean().
 sup_await_all(Children) ->
     case (Children =:= nil orelse Children =:= []) of
         true -> true;
@@ -291,14 +301,15 @@ sup_await_all(Children) ->
 %% notice so old children are dead before replacements spawn or stop confirmation is sent.
 % local
 % !caps: !actors
-% -spec sup_kill_all(list(childentry(E))) -> boolean().
+% -spec sup_kill_all(list(childentry(I, R))) -> boolean().
 sup_kill_all(Children) ->
     sup_send_kills(Children),
     sup_await_all(Children).
 
 %% Split children around target-pid into #(prefix entry suffix) preserving spec order, or nil if absent.
 % local
-% -spec sup_split_at(list(childentry(E)), suppid(), list(childentry(E))) -> childsplit(E) | nil.
+% !caps: !e
+% -spec sup_split_at(list(childentry(I, R)), suppid(), list(childentry(I, R))) -> childsplit(I, R) | nil.
 sup_split_at(Children, TargetPid, PrefixRev) ->
     case (Children =:= nil orelse Children =:= []) of
         true -> nil;
@@ -336,8 +347,8 @@ sup_check_strategy(Strategy) ->
 %% Main supervisor event loop supporting one-for-one, one-for-all, rest-for-one, and sliding restart intensity.
 %% Parent notices are consed so every element checks against the typed SupNotice handle protocol.
 % local
-% !caps: (!io !actors !dyn)
-% -spec sup_loop(pid(), atom(), list(childentry(E)), list(integer()), integer(), integer()) -> atom().
+% !caps: (!io !actors !e)
+% -spec sup_loop(pid(), atom(), list(childentry(I, R)), list(integer()), integer(), integer()) -> atom().
 sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, MaxSeconds) ->
     Msg = receive AlMsg_1 -> AlMsg_1 end,
     case (Msg =:= stop) of
@@ -430,9 +441,8 @@ sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, MaxSeconds) ->
                                                     (Parent ! ['children-restarted' | [Strategy | [Cid | [DeadPid | [sup_child_summary(NextChildren_1, nil) | [RecentCount]]]]]]),
                                                     sup_loop(Parent, Strategy, NextChildren_1, Recent, MaxRestarts, MaxSeconds)
                                             end;
-                                            false -> Cfn = al_at(Entry, 2),
-                                            Cargs = al_at(Entry, 3),
-                                            NewPid = sup_spawn_child(Cfn, Cargs),
+                                            false -> Sp_1 = al_at(Entry, 2),
+                                            NewPid = sup_spawn_child(Sp_1),
                                             NextChildren_2 = sup_replace_child(Children, DeadPid, NewPid, nil),
                                             (Parent ! ['child-restarted' | [Cid | [DeadPid | [NewPid | [RecentCount]]]]]),
                                             sup_loop(Parent, Strategy, NextChildren_2, Recent, MaxRestarts, MaxSeconds)
@@ -450,28 +460,75 @@ sup_loop(Parent, Strategy, Children, RestartTs, MaxRestarts, MaxSeconds) ->
 
 %% Supervisor actor entry: enables trap-exit, spawns/links children, notifies parent, and loops.
 % local
-% !caps: (!io !actors !dyn)
-% -spec sup_entry(pid(), atom(), list(E), integer(), integer()) -> atom().
+% !caps: (!io !actors !e)
+% -spec sup_entry(pid(), atom(), list(childspec(I, R)), integer(), integer()) -> atom().
 sup_entry(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
     trap_exit(true),
     Children = sup_spawn_all(ChildSpecs, nil),
     (Parent ! ['sup-ready' | [self() | [sup_child_summary(Children, nil)]]]),
     sup_loop(Parent, Strategy, Children, nil, MaxRestarts, MaxSeconds).
 
-%% Validate the complete child list in the caller, then spawn with the requested notification parent.
+%% Spawn the supervisor actor itself, which owns starting and restarting the given specs.
+% local
+% !caps: (!io !actors !e)
+% -spec sup_start(pid(), atom(), list(childspec(I, R)), integer(), integer()) -> pid().
+sup_start(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
+    spawn(fun() -> al_apply(fun() -> sup_entry(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) end, nil) end).
+
+%% Build a typed child spec for start-supervisor-typed from an id and a nullary entry thunk.
+%% Taking !e here is what stops a pure caller from smuggling in an effectful child.
+% !caps: !e
+% -spec acr_child_spec(I, fun(() -> R)) -> childspec(I, R).
+acr_child_spec(Id, Start) ->
+    make_childspec(Id, Start).
+
+%% Start a supervisor over typed child specs with an explicit sliding intensity window
+%% (max-restarts in max-seconds). Every child start is checked through !e, so nothing here is dynamic.
+% !caps: (!io !actors !e)
+% -spec start_supervisor_typed_opts(atom(), list(childspec(I, R)), integer(), integer()) -> pid().
+start_supervisor_typed_opts(Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
+    sup_start(self(), sup_check_strategy(Strategy), ChildSpecs, MaxRestarts, MaxSeconds).
+
+%% Start a supervisor over typed child specs with the default 60-second restart-intensity window.
+% !caps: (!io !actors !e)
+% -spec start_supervisor_typed(atom(), list(childspec(I, R)), integer()) -> pid().
+start_supervisor_typed(Strategy, ChildSpecs, MaxRestarts) ->
+    start_supervisor_typed_opts(Strategy, ChildSpecs, MaxRestarts, 60).
+
+%% Convert one validated legacy child spec into a ChildSpec whose thunk applies fn to args.
+% local
+% !caps: !dyn
+% -spec legacy_child_spec(E) -> legacyspec(I, R).
+legacy_child_spec(Spec0) ->
+    Spec = al_nth(0, [Spec0, spec]),
+    Cfn = al_nth(1, Spec),
+    Cargs = al_nth(2, Spec),
+    make_childspec(al_nth(0, Spec), fun() -> al_apply(Cfn, Cargs) end).
+
+%% Convert a validated legacy child-spec list into typed specs, preserving declaration order.
+% local
+% !caps: !dyn
+% -spec legacy_child_specs(list(E), list(legacyspec(I, R))) -> list(legacyspec(I, R)).
+legacy_child_specs(Specs, Acc) ->
+    case (Specs =:= nil orelse Specs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> legacy_child_specs(al_cdr(Specs), al_cons(legacy_child_spec(al_car(Specs)), Acc))
+    end.
+
+%% Validate the complete legacy child list in the caller, then start the supervisor on typed specs.
 % local
 % !caps: (!io !actors !dyn)
-% -spec sup_start(pid(), atom(), list(E), integer(), integer()) -> pid().
-sup_start(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
+% -spec sup_start_legacy(pid(), atom(), list(E), integer(), integer()) -> pid().
+sup_start_legacy(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
     sup_check_child_specs(ChildSpecs),
-    spawn(fun() -> al_apply(fun() -> sup_entry(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) end, nil) end).
+    sup_start(Parent, Strategy, legacy_child_specs(ChildSpecs, nil), MaxRestarts, MaxSeconds).
 
 %% Start a supervisor actor with strategy ('one-for-one, 'one-for-all, or 'rest-for-one),
 %% child-specs (list of (list id fn args)), and sliding intensity window (max-restarts in max-seconds).
 % !caps: (!io !actors !dyn)
 % -spec start_supervisor_opts(atom(), list(E), integer(), integer()) -> pid().
 start_supervisor_opts(Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
-    sup_start(self(), sup_check_strategy(Strategy), ChildSpecs, MaxRestarts, MaxSeconds).
+    sup_start_legacy(self(), sup_check_strategy(Strategy), ChildSpecs, MaxRestarts, MaxSeconds).
 
 %% Start a supervisor actor with a default 60-second sliding restart-intensity window.
 %% Accepts (strategy specs max-restarts) or legacy (parent-pid specs max-restarts) as one-for-one.
@@ -480,9 +537,15 @@ start_supervisor_opts(Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
 start_supervisor(StrategyOrParent, ChildSpecs, MaxRestarts) ->
     case is_pid(StrategyOrParent) of
         true -> Parent = al_nth(0, [StrategyOrParent, pid]),
-        sup_start(Parent, 'one-for-one', ChildSpecs, MaxRestarts, 60);
+        sup_start_legacy(Parent, 'one-for-one', ChildSpecs, MaxRestarts, 60);
         false -> case is_atom(StrategyOrParent) of
-            true -> sup_start(self(), sup_check_strategy(al_sym(al_str(StrategyOrParent))), ChildSpecs, MaxRestarts, 60);
+            true -> sup_start_legacy(
+                self(),
+                sup_check_strategy(al_sym(al_str(StrategyOrParent))),
+                ChildSpecs,
+                MaxRestarts,
+                60
+            );
             false -> error(("supervisor: expected strategy symbol or parent pid, got: " ++ al_str(StrategyOrParent)))
         end
     end.
