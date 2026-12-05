@@ -5,6 +5,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -265,7 +273,7 @@ pub mod acr_session {
                     }
                 }
             };
-            if al_truthy(dead) {
+            if al_truthy(&(dead)) {
                 None
             } else {
                 let __xar_msg = recv(); // recv-match
@@ -300,7 +308,7 @@ pub mod acr_session {
     /// Send a credited typed data step to the peer in a local session.
     // !caps: !actors
     pub fn session_send<A, B>(endpoint: SessionPeer<A, B>, value: B) -> bool {
-        if al_truthy(session_spend(endpoint)) {
+        if al_truthy(&(session_spend(endpoint))) {
             send(sessionpeer_remote(endpoint), acr_session::SessionWire::SessionData(self_(), value));
             true
         } else {
@@ -352,7 +360,7 @@ pub mod acr_session {
     /// Choose the next branch (nil left, t right) for both session participants.
     // !caps: !actors
     pub fn session_select<A, B>(endpoint: SessionPeer<A, B>, right: bool) -> bool {
-        if al_truthy(session_spend(endpoint)) {
+        if al_truthy(&(session_spend(endpoint))) {
             send(sessionpeer_remote(endpoint), acr_session::SessionWire::Select(self_(), right));
             true
         } else {
@@ -533,7 +541,7 @@ pub mod acr_session {
         if (matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanCredit(..)) &&
             (|from| (from == worker))(__xar_msg.from)) {
             let from = __xar_msg.from;
-            if al_truthy(sent) {
+            if al_truthy(&(sent)) {
                 chan_ctrl_owner_dead(worker, reason, true)
             } else {
                 send(worker, acr_session::BoundedFrame::BoundedAbort(reason));
@@ -597,7 +605,7 @@ pub mod acr_session {
             (|from, reason| (from == worker))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
             let from = head(tail(__xar_msg));
             let reason = head(tail(tail(__xar_msg)));
-            if (al_truthy(drained) && al_eq(reason, sym("normal"))) {
+            if (al_truthy(&(drained)) && al_eq(reason, sym("normal"))) {
                 send(owner, acr_session::ChanReply::ChanAck(self_(), true));
             } else {
                 send(owner, acr_session::ChanReply::ChanAck(self_(), make_sessionclosed(reason)));
@@ -644,10 +652,10 @@ pub mod acr_session {
             (|from, reason| (from == worker))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
             let from = head(tail(__xar_msg));
             let reason = head(tail(tail(__xar_msg)));
-            if al_truthy(waiting_close) {
+            if al_truthy(&(waiting_close)) {
                 send(owner, acr_session::ChanReply::ChanAck(self_(), make_sessionclosed(reason)));
                 true
-            } else if al_truthy(pending_send_p(pending_send)) {
+            } else if al_truthy(&(pending_send_p(pending_send))) {
                 send(owner, acr_session::ChanReply::ChanAck(self_(), make_sessionclosed(reason)));
                 chan_ctrl_dead(owner, reason)
             } else {
@@ -684,7 +692,7 @@ pub mod acr_session {
                 }
             }
             acr_session::PendingSend::NoPendingSend => {
-                if (al_truthy(waiting_close) && (credits > 0)) {
+                if (al_truthy(&(waiting_close)) && (credits > 0)) {
                     send(worker, acr_session::BoundedFrame::BoundedEnd);
                     chan_ctrl_joining(owner, worker, None)
                 } else {
@@ -785,7 +793,7 @@ pub mod acr_session {
         let ctrl = boundedchan_ctrl(ch);
         if (!(self_() == owner)) {
             make_sessionclosed(sym("not-owner"))
-        } else if (!al_truthy(__acr_rt_pid_alive(ctrl))) {
+        } else if (!al_truthy(&(__acr_rt_pid_alive(ctrl)))) {
             chan_exited_result(ctrl)
         } else {
             send(ctrl, acr_session::ChanCtrlMsg::ChanSendReq(owner, value));
@@ -872,7 +880,7 @@ pub mod acr_session {
         let ctrl = boundedchan_ctrl(ch);
         if (!(self_() == owner)) {
             make_sessionclosed(sym("not-owner"))
-        } else if (!al_truthy(__acr_rt_pid_alive(ctrl))) {
+        } else if (!al_truthy(&(__acr_rt_pid_alive(ctrl)))) {
             chan_exited_result(ctrl)
         } else {
             send(ctrl, acr_session::ChanCtrlMsg::ChanCloseReq(owner));
@@ -957,7 +965,7 @@ pub mod acr_session {
         if (i >= n) {
             true
         } else {
-            if al_truthy({
+            if al_truthy(&({
                     match al_at(p, i) {
                         acr_session::ProtocolStep::ProtocolEnd => {
                             true
@@ -969,13 +977,13 @@ pub mod acr_session {
                             valid_index(next, n)
                         }
                         acr_session::ProtocolStep::ProtocolOffer(l, r) => {
-                            (if al_truthy(valid_index(l, n)) { valid_index(r, n) } else { None })
+                            (if al_truthy(&(valid_index(l, n))) { valid_index(r, n) } else { None })
                         }
                         acr_session::ProtocolStep::ProtocolSelect(l, r) => {
-                            (if al_truthy(valid_index(l, n)) { valid_index(r, n) } else { None })
+                            (if al_truthy(&(valid_index(l, n))) { valid_index(r, n) } else { None })
                         }
                     }
-                }) {
+                })) {
                 valid_nodes(p, al_wrap((i + 1)), n)
             } else {
                 None
@@ -1056,8 +1064,8 @@ pub mod acr_session {
         let nb = b.len();
         if (na > 0) {
             if (nb > 0) {
-                if al_truthy(valid_nodes(a, 0, na)) {
-                    if al_truthy(valid_nodes(b, 0, nb)) {
+                if al_truthy(&(valid_nodes(a, 0, na))) {
+                    if al_truthy(&(valid_nodes(b, 0, nb))) {
                         dual_work(a, b, vec![cons(0, 0)], HashMap::new())
                     } else {
                         None

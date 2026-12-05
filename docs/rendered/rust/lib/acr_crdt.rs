@@ -4,6 +4,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -155,7 +163,7 @@ pub mod acr_crdt {
             rev_append_str(acc, b)
         } else if b.is_none() {
             rev_append_str(acc, a)
-        } else if al_truthy(str_lt(head(b), head(a))) {
+        } else if al_truthy(&(str_lt(head(b), head(a)))) {
             merge_str_lists(a, tail(b), cons(head(b), acc))
         } else {
             merge_str_lists(tail(a), b, cons(head(a), acc))
@@ -330,9 +338,9 @@ pub mod acr_crdt {
         } else {
             let ra = lwwregister_replica(a);
             let rb = lwwregister_replica(b);
-            if al_truthy(str_lt(ra, rb)) {
+            if al_truthy(&(str_lt(ra, rb))) {
                 true
-            } else if al_truthy(str_lt(rb, ra)) {
+            } else if al_truthy(&(str_lt(rb, ra))) {
                 None
             } else {
                 str_lt(lwwregister_val(a), lwwregister_val(b))
@@ -342,7 +350,7 @@ pub mod acr_crdt {
 
     /// Semilattice join of two LWW-Registers using deterministic (ts, replica, val) ordering.
     pub fn lww_merge(a: LWWRegister, b: LWWRegister) -> LWWRegister {
-        if al_truthy(lww_lt(a, b)) {
+        if al_truthy(&(lww_lt(a, b))) {
             b
         } else {
             a
@@ -440,7 +448,7 @@ pub mod acr_crdt {
         } else {
             let e = head(ks);
             let edots = adds.get(e);
-            collect_live_elems(tail(ks), adds, tombs, (if al_truthy(any_live_dot(map_keys(edots), tombs)) { cons(e, acc) } else { acc }))
+            collect_live_elems(tail(ks), adds, tombs, (if al_truthy(&(any_live_dot(map_keys(edots), tombs))) { cons(e, acc) } else { acc }))
         }
     }
 
@@ -502,7 +510,7 @@ pub mod acr_crdt {
     /// Return t iff vector clock a is strictly dominated by b (a <= b and not b <= a).
     // local
     fn vc_lt(a: HashMap<String, i64>, b: HashMap<String, i64>) -> bool {
-        (if al_truthy(vc_leq(a, b)) { (!(al_truthy(vc_leq(b, a)))) } else { None })
+        (if al_truthy(&(vc_leq(a, b))) { (!(al_truthy(&(vc_leq(b, a))))) } else { None })
     }
 
     /// Compute the pointwise maximum vector clock across all entries in xs.
@@ -575,7 +583,7 @@ pub mod acr_crdt {
     fn mventry_dominated(e: MVEntry, all: Vec<MVEntry>) -> bool {
         if all.is_none() {
             None
-        } else if al_truthy(vc_lt(mventry_vc(e), mventry_vc(head(all)))) {
+        } else if al_truthy(&(vc_lt(mventry_vc(e), mventry_vc(head(all))))) {
             true
         } else {
             mventry_dominated(e, tail(all))
@@ -589,7 +597,7 @@ pub mod acr_crdt {
             acc
         } else {
             let e = head(xs);
-            filter_maximal(tail(xs), all, (if al_truthy(mventry_dominated(e, all)) { acc } else { cons(e, acc) }))
+            filter_maximal(tail(xs), all, (if al_truthy(&(mventry_dominated(e, all))) { acc } else { cons(e, acc) }))
         }
     }
 
@@ -616,7 +624,7 @@ pub mod acr_crdt {
             rev_append_mv(acc, b)
         } else if b.is_none() {
             rev_append_mv(acc, a)
-        } else if al_truthy(mventry_lt(head(b), head(a))) {
+        } else if al_truthy(&(mventry_lt(head(b), head(a)))) {
             merge_mv_lists(a, tail(b), cons(head(b), acc))
         } else {
             merge_mv_lists(tail(a), b, cons(head(a), acc))
@@ -814,7 +822,7 @@ pub mod acr_crdt {
             cons(acc, pos)
         } else {
             let kr = dec_str(s, pos);
-            if (kr.is_none() || (!(al_truthy(key_follows(prev, head(kr)))))) {
+            if (kr.is_none() || (!(al_truthy(&(key_follows(prev, head(kr))))))) {
                 None
             } else {
                 let vr = dec_i64(s, tail(kr));
@@ -863,7 +871,7 @@ pub mod acr_crdt {
             cons(acc, pos)
         } else {
             let kr = dec_str(s, pos);
-            if (kr.is_none() || (!(al_truthy(key_follows(prev, head(kr)))))) {
+            if (kr.is_none() || (!(al_truthy(&(key_follows(prev, head(kr))))))) {
                 None
             } else {
                 dec_bool_map_loop(s, tail(kr), al_wrap((rem - 1)), head(kr), map_put(acc, head(kr), true))
@@ -898,7 +906,7 @@ pub mod acr_crdt {
 
     /// Decode a GCounter from a wire string, returning nil on malformed or non-canonical input.
     pub fn gcounter_decode(s: String) -> Option<GCounter> {
-        if (!(al_truthy(has_magic(s, "GC1;")))) {
+        if (!(al_truthy(&(has_magic(s, "GC1;"))))) {
             None
         } else {
             let r = dec_i64_map(s, 4);
@@ -917,7 +925,7 @@ pub mod acr_crdt {
 
     /// Decode a PNCounter from a wire string, returning nil on malformed or non-canonical input.
     pub fn pncounter_decode(s: String) -> Option<PNCounter> {
-        if (!(al_truthy(has_magic(s, "PN1;")))) {
+        if (!(al_truthy(&(has_magic(s, "PN1;"))))) {
             None
         } else {
             let r1 = dec_i64_map(s, 4);
@@ -941,7 +949,7 @@ pub mod acr_crdt {
 
     /// Decode an LWWRegister from a wire string, returning nil on malformed or out-of-range input.
     pub fn lww_decode(s: String) -> Option<LWWRegister> {
-        if (!(al_truthy(has_magic(s, "LW1;")))) {
+        if (!(al_truthy(&(has_magic(s, "LW1;"))))) {
             None
         } else {
             let vr = dec_str(s, 4);
@@ -989,7 +997,7 @@ pub mod acr_crdt {
             cons(acc, pos)
         } else {
             let kr = dec_str(s, pos);
-            if (kr.is_none() || (!(al_truthy(key_follows(prev, head(kr)))))) {
+            if (kr.is_none() || (!(al_truthy(&(key_follows(prev, head(kr))))))) {
                 None
             } else {
                 let dr = dec_bool_map(s, tail(kr));
@@ -1077,7 +1085,7 @@ pub mod acr_crdt {
 
     /// Decode an ORSet from a wire string, returning nil on malformed input or a clock-invariant violation.
     pub fn orset_decode(s: String) -> Option<ORSet> {
-        if (!(al_truthy(has_magic(s, "OR1;")))) {
+        if (!(al_truthy(&(has_magic(s, "OR1;"))))) {
             None
         } else {
             let cr = dec_count(s, 4);
@@ -1095,7 +1103,7 @@ pub mod acr_crdt {
                         let clr = dec_i64_map(s, tail(tr));
                         if ((!clr.is_none()) &&
                             (tail(clr) == s.len()) &&
-                            al_truthy(orset_wire_valid(head(ar), head(tr), head(clr)))) {
+                            al_truthy(&(orset_wire_valid(head(ar), head(tr), head(clr))))) {
                             make_orset(head(ar), head(tr), head(clr))
                         } else {
                             None
@@ -1147,7 +1155,7 @@ pub mod acr_crdt {
     /// Decode an MVRegister (at most crdt-mv-max-entries entries), normalizing to the canonical maximal
     /// antichain so decoded states merge associatively and idempotently; nil on malformed input.
     pub fn mvreg_decode(s: String) -> Option<MVRegister> {
-        if (!(al_truthy(has_magic(s, "MV1;")))) {
+        if (!(al_truthy(&(has_magic(s, "MV1;"))))) {
             None
         } else {
             let cr = dec_count(s, 4);
@@ -1253,35 +1261,35 @@ pub mod acr_crdt {
 
     /// Decode any tagged CrdtVal from a self-describing wire string, returning nil on failure.
     pub fn crdt_decode(s: String) -> Option<CrdtVal> {
-        if al_truthy(has_magic(s, "GC1;")) {
+        if al_truthy(&(has_magic(s, "GC1;"))) {
             let r = gcounter_decode(s);
             if r.is_none() {
                 None
             } else {
                 acr_crdt::CrdtVal::CrdtGCounter(r)
             }
-        } else if al_truthy(has_magic(s, "PN1;")) {
+        } else if al_truthy(&(has_magic(s, "PN1;"))) {
             let r = pncounter_decode(s);
             if r.is_none() {
                 None
             } else {
                 acr_crdt::CrdtVal::CrdtPNCounter(r)
             }
-        } else if al_truthy(has_magic(s, "LW1;")) {
+        } else if al_truthy(&(has_magic(s, "LW1;"))) {
             let r = lww_decode(s);
             if r.is_none() {
                 None
             } else {
                 acr_crdt::CrdtVal::CrdtLWW(r)
             }
-        } else if al_truthy(has_magic(s, "OR1;")) {
+        } else if al_truthy(&(has_magic(s, "OR1;"))) {
             let r = orset_decode(s);
             if r.is_none() {
                 None
             } else {
                 acr_crdt::CrdtVal::CrdtORSet(r)
             }
-        } else if al_truthy(has_magic(s, "MV1;")) {
+        } else if al_truthy(&(has_magic(s, "MV1;"))) {
             let r = mvreg_decode(s);
             if r.is_none() {
                 None

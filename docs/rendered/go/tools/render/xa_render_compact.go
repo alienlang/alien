@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 102 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -580,6 +580,13 @@ func xarCompactTopFormCtxB(f any, topBound any, stbl any, modCtx any) any {
 			return alCons(nhd, alCons(fname, alCons(params2, rest2)))
 		} else if alTruthy(xarTraitFormP(f)) {
 			return f
+		} else if (alTruthy(xarImplFormP(f)) && alTruthy(xarImplParamP(f))) {
+			return alCons(alHead(f), alCons(alHead(alTail(f)), alCons(alHead(alTail(alTail(f))), xarMapList(
+				alTail(alTail(alTail(f))),
+				func(d any) any {
+					return xarCompactTopFormCtxB(d, topBound, stbl, modCtx)
+				},
+			))))
 		} else if alTruthy(xarImplFormP(f)) {
 			return alCons(alHead(f), alCons(alHead(alTail(f)), xarMapList(
 				alTail(alTail(f)),
@@ -939,6 +946,56 @@ func xarFmtCompactIf(node any, col any) any {
 	return alCat("(if ", tstS, thnS, elsS, ")")
 }
 
+// Break a `trait` or `impl` across lines while keeping its header flat on the first line: the trait
+// header with any `:super` operand, or the impl header with a parameterized impl's constraint list.
+func xarFmtCompactTraitImpl(node any, col any) string {
+	isTrait := alEqual(alStr(alHead(node)), "trait")
+	nhead := func() any {
+		if (alTruthy(isTrait) &&
+			pairp(alTail(alTail(node))) &&
+			symbolp(alHead(alTail(alTail(node)))) &&
+			alEqual(stringDowncase(alStr(alHead(alTail(alTail(node))))), ":super") &&
+			pairp(alTail(alTail(alTail(node))))) {
+			return 4
+		} else if ((!alTruthy(isTrait)) && alTruthy(xarImplParamP(node))) {
+			return 3
+		} else {
+			return 2
+		}
+	}()
+	bcol := alWrap((col + 2))
+	sep := alCat("\n", xarSpacesLoop(bcol, nil))
+	return alCat("(", stringJoin(
+		xarMapList(
+			xarTakeN(node, nhead, nil),
+			func(x any) any {
+				return xarFmtCompactFlat(x)
+			},
+		),
+		" ",
+	), xarFmtCompactItems(xarDropN(node, nhead), bcol, sep, nil), ")")
+}
+
+// List remaining after dropping the first `n` elements.
+// local
+func xarDropN(xs any, n int64) any {
+	if ((n <= 0) || (!pairp(xs))) {
+		return xs
+	} else {
+		return xarDropN(alTail(xs), alWrap((n - 1)))
+	}
+}
+
+// First `n` elements of a list, in order.
+// local
+func xarTakeN(xs any, n int64, acc any) any {
+	if ((n <= 0) || (!pairp(xs))) {
+		return reverse(acc)
+	} else {
+		return xarTakeN(alTail(xs), alWrap((n - 1)), alCons(alHead(xs), acc))
+	}
+}
+
 // Pretty-print any compact S-expression node, keeping forms under 72 chars (and column 96) flat and
 // breaking special forms idiomatically.
 func xarFmtCompactNode(node any, col any) any {
@@ -977,6 +1034,9 @@ func xarFmtCompactNode(node any, col any) any {
 					bcol := alWrap((col + 2))
 					sep := alCat("\n", xarSpacesLoop(bcol, nil))
 					return alCat("(", hn, " ", xarFmtCompactFlat(alHead(alTail(node))), xarFmtCompactItems(alTail(alTail(node)), bcol, sep, nil), ")")
+				} else if ((alEqual(hn, "trait") && alTruthy(xarTraitFormP(node))) ||
+					(alEqual(hn, "impl") && alTruthy(xarImplFormP(node)))) {
+					return xarFmtCompactTraitImpl(node, col)
 				} else if (alTruthy(xarStrEq2(hn, "fn", "function")) &&
 					(((len_2 == 3) && (alHead(alTail(node)) == nil)) ||
 						((len_2 == 4) &&
@@ -2445,8 +2505,9 @@ func xarPyNeedsFutureAnnP(body any, stbl any) any {
 	)
 }
 
-// Full rendering pipeline: match normalization, pre-scan, injective mangling, PascalCase collision
-// fix, TS import disambiguation, banner, body, minimal `al_*` prelude, and UTF-8 byte escaping.
+// Full rendering pipeline: match normalization, then per target the Wave-T11 preparation, pre-scan,
+// injective mangling, PascalCase collision fix, TS import disambiguation, banner, body, minimal
+// `al_*` prelude, and UTF-8 byte escaping.
 func xarRenderProgramWithCases(forms0 any, lang any, annotate any, cases any, docmap any) any {
 	forms := func() any { if alEqual(lang, "compact") { return forms0 }; return xarMnormForms(xarFfiCbNormForms(forms0), lang) }()
 	return xarRenderProgramDispatch(forms, lang, annotate, cases, docmap)
@@ -2469,16 +2530,18 @@ func xarRenderProgramDispatch(forms any, lang any, annotate any, cases any, docm
 	} else {
 		r := func() any {
 			// with-arena
-			stats := xarPrescanWithCases(forms, cases)
-			stbl0 := xarFixPascalCollisions(alPut(alAt(stats, 7), alCat("__kw_", lang), xarBuildMangle(forms, lang, alAt(stats, 7))))
-			stbl := func() any { if alEqual(lang, "ts") { return xarTsPrescanImports(forms, stbl0) }; return stbl0 }()
+			forms_2, info := xarT11Prepare(forms, lang)
+			stats := xarPrescanWithCases(forms_2, cases)
+			stbl00 := xarFixPascalCollisions(alPut(alAt(stats, 7), alCat("__kw_", lang), xarBuildMangle(forms_2, lang, alAt(stats, 7))))
+			stbl0 := xarT11Stbl(stbl00, info, lang)
+			stbl := func() any { if alEqual(lang, "ts") { return xarTsPrescanImports(forms_2, stbl0) }; return stbl0 }()
 			banner0 := xarRenderBanner(stats, lang)
 			body := xarRenderTopLoopEnv(
-				forms,
+				forms_2,
 				stbl,
 				lang,
 				annotate,
-				xarEnvSeedTopDefsIn(forms, xarEnvEmptyS(lang, stbl), stbl, lang),
+				xarEnvSeedTopDefsIn(forms_2, xarEnvEmptyS(lang, stbl), stbl, lang),
 				docmap,
 				"t:",
 				0,
@@ -2493,7 +2556,7 @@ func xarRenderProgramDispatch(forms any, lang any, annotate any, cases any, docm
 					return banner0
 				}
 			}()
-			prelude := xarRenderPrelude(body, lang)
+			prelude := alCat(xarT11NumPrelude(lang, stbl), xarRenderPrelude(body, lang))
 			out := xarFixBytes(
 				func() any { if (alLen(body) == 0) { return banner }; return alCat(banner, prelude, "\n", body) }(),
 				lang,

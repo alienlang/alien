@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T11 Tools-H2: an integer literal wider than the signed 64-bit window infers the exact `int` during
+;; trait dispatch, matching Pass A's own literal typing, so it reaches `(impl (Dbl int) ...)` instead of
+;; failing with "cannot infer the receiver type". A literal inside the 61-bit fixnum range still dispatches
+;; to `(impl (Dbl i64) ...)`.
+(trait (Dbl a) (sq ((x a)) -> a))
+(impl (Dbl int) (def sq ((x int)) -> int (* x x)))
+(impl (Dbl i64) (def sq ((x i64)) -> i64 (* x x)))
+
+(def main () -> (list any) (list (sq 3) (sq 1000000000000000000000000)))

@@ -220,12 +220,14 @@
     (if (not (shape? v)) (res/None)
       (match v ((MTime h l ns) (res/Some (cons (whole h l) ns))) (_ (res/None)))))
 
-  ;; Identifies a value's MessagePack data model variant without exposing constructors.
+  ;; Identifies a value's MessagePack data model variant without exposing constructors; a forged vector that no
+  ;; public constructor could build reports 'invalid instead of raising.
   (def mp-kind ((v MpVal)) -> sym
-    (match v
-      ((MNil) 'null) ((MBool b) (if b 'true 'false)) ((MInt _ _) 'int) ((MFloat _ _ _) 'float)
-      ((MStr _) 'str) ((MBin _) 'bin) ((MArray _ _ _ _ _) 'array) ((MMap _ _ _ _ _) 'map)
-      ((MExt _ _) 'ext) ((MTime _ _ _) 'timestamp)))
+    (if (not (shape? v)) 'invalid
+      (match v
+        ((MNil) 'null) ((MBool b) (if b 'true 'false)) ((MInt _ _) 'int) ((MFloat _ _ _) 'float)
+        ((MStr _) 'str) ((MBin _) 'bin) ((MArray _ _ _ _ _) 'array) ((MMap _ _ _ _ _) 'map)
+        ((MExt _ _) 'ext) ((MTime _ _ _) 'timestamp))))
 
   ;; Selects the smallest integer format; positive values use the unsigned family.
   (def- int-tag ((h i64) (l i64)) -> i64
