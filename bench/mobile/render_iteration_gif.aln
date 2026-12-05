@@ -1,0 +1,149 @@
+#!/usr/bin/env alien-run
+;;; bench/mobile/render_iteration_gif.aln -- Alien-First driver for rendering
+;;; and verifying Alien-Mobile vs Native side-by-side 1:1 iteration GIFs.
+;;;
+;;; Usage:
+;;;   build/alien-run --lib-dir lib bench/mobile/render_iteration_gif.aln --check
+;;;   build/alien-run --lib-dir lib bench/mobile/render_iteration_gif.aln \
+;;;       [--frames-ios <dir>] [--timings-ios <json>] \
+;;;       [--frames-android <dir>] [--timings-android <json>]
+
+(import exp.sh :as sh)
+(import exp.str :as s)
+
+;; Check whether a file starts with the GIF89a header and ends with trailer ';'.
+(def- valid-gif-p ((path str)) -> bool (!fs-ro !try)
+  (if (not (sh/file-p path))
+      nil
+      (let* ((data (sh/read-file-or path ""))
+             (n (len data)))
+        (and (> n 64)
+             (s/starts-with data "GIF89a")
+             (= (byte data (- n 1)) 59)))))
+
+;; Validate that a timing JSON file exists and carries required schema keys.
+(def- valid-timings-p ((path str) (native-key str)) -> bool (!fs-ro !try)
+  (if (not (sh/file-p path))
+      nil
+      (let ((txt (sh/read-file-or path "")))
+        (and (s/contains txt "\"alien\"")
+             (s/contains txt "\"edit_to_patch_ms\"")
+             (s/contains txt native-key)
+             (s/contains txt "\"total_ms\"")))))
+
+;; Resolve an available C11 compiler for building the zlib PNG/GIF helper.
+(def- pick-cc () -> (? str) (!fs-ro !exec)
+  (let ((c1 (sh/which "clang")))
+    (if (not (null c1))
+        c1
+        (let ((c2 (sh/which "cc")))
+          (if (not (null c2)) c2 (sh/which "gcc"))))))
+
+;; Compile bench/mobile/render_iteration_gif.c into a session-unique binary path.
+(def- build-renderer ((bin str)) -> bool (!io !fs-ro !exec)
+  (let ((cc (pick-cc)))
+    (if (null cc)
+        (progn
+          (print "[FAIL] render_iteration_gif: no C compiler (clang/cc/gcc) found")
+          nil)
+        (let* ((argv (list cc "-std=c11" "-O2" "-Wall" "-Wextra"
+                           "bench/mobile/render_iteration_gif.c" "-lz" "-lm" "-o" bin))
+               (res (sh/exec-cmd argv "")))
+          (if (= (at res 0) 0)
+              t
+              (progn
+                (print (cat "[FAIL] compile renderer: " (at res 2)))
+                nil))))))
+
+;; Render one platform GIF from real captured frames and verified JSON timings.
+(def- render-one ((bin str) (plat str) (timings str) (frames-dir str) (out-gif str)) -> bool (!io !fs-ro !exec)
+  (if (not (sh/file-p timings))
+      (progn
+        (print (cat "[FAIL] missing timings JSON: " timings))
+        nil)
+      (let* ((argv (list bin "--platform" plat "--timings" timings
+                         "--frames-dir" frames-dir "--out" out-gif))
+             (res (sh/exec-cmd argv "")))
+        (if (= (at res 0) 0)
+            (progn
+              (print (s/trim (at res 1)))
+              t)
+            (progn
+              (print (cat "[FAIL] render " plat ": " (at res 2)))
+              nil)))))
+
+;; Copy an updated timing JSON into bench/mobile/ after validation when source differs.
+(def- sync-timings ((src str) (dst str)) -> bool (!fs-ro !fs !try)
+  (cond
+    ((equal src dst) (sh/file-p dst))
+    ((not (sh/file-p src)) nil)
+    (t
+     (let ((txt (sh/read-file-or src "")))
+       (if (= (len txt) 0) nil (sh/write-atomic dst txt nil))))))
+
+;; Verify committed GIFs and timing JSON files under --check mode.
+(def- run-check () -> i64 (!io !fs-ro !try)
+  (let* ((ok-ios-g (valid-gif-p "docs/assets/mobile-iteration-ios.gif"))
+         (ok-and-g (valid-gif-p "docs/assets/mobile-iteration-android.gif"))
+         (ok-ios-j (valid-timings-p "bench/mobile/iteration_timings_ios.json" "\"swiftui\""))
+         (ok-and-j (valid-timings-p "bench/mobile/iteration_timings_android.json" "\"native\"")))
+    (print (cat "ios gif:      " (if ok-ios-g "OK" "FAIL")))
+    (print (cat "android gif:  " (if ok-and-g "OK" "FAIL")))
+    (print (cat "ios json:     " (if ok-ios-j "OK" "FAIL")))
+    (print (cat "android json: " (if ok-and-j "OK" "FAIL")))
+    (if (and ok-ios-g ok-and-g ok-ios-j ok-and-j) 0 1)))
+
+;; Parse CLI flag value following flag name, or return fallback when absent.
+(def- arg-val ((args (list str)) (flag str) (fallback str)) -> str
+  (cond
+    ((null args) fallback)
+    ((and (equal (car args) flag) (not (null (cdr args))))
+     (car (cdr args)))
+    (t (arg-val (cdr args) flag fallback))))
+
+;; Check whether a boolean flag is present in argv.
+(def- has-flag-p ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag-p (cdr args) flag))))
+
+;; Render requested platform GIFs inside an exception-safe temp build directory.
+(def- render-all ((frames-ios str) (t-ios str) (frames-and str) (t-and str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (sh/with-temp-dir "alien-gif-"
+    (lambda (tmp)
+      (let* ((bin (sh/path-join tmp "render_iteration_gif"))
+             (built (build-renderer bin))
+             (ok-i
+               (cond
+                 ((not built) nil)
+                 ((= (len frames-ios) 0) t)
+                 (t
+                  (and (render-one bin "ios" t-ios frames-ios
+                                   "docs/assets/mobile-iteration-ios.gif")
+                       (sync-timings t-ios "bench/mobile/iteration_timings_ios.json")))))
+             (ok-a
+               (cond
+                 ((not built) nil)
+                 ((= (len frames-and) 0) t)
+                 (t
+                  (and (render-one bin "android" t-and frames-and
+                                   "docs/assets/mobile-iteration-android.gif")
+                       (sync-timings t-and "bench/mobile/iteration_timings_android.json"))))))
+        (if (and built ok-i ok-a (= (run-check) 0)) 0 1)))))
+
+;; CLI entry point: verifies GIFs under --check or re-renders requested platforms.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (check-only (has-flag-p args "--check"))
+         (frames-ios (arg-val args "--frames-ios" ""))
+         (frames-and (arg-val args "--frames-android" ""))
+         (t-ios (arg-val args "--timings-ios" "bench/mobile/iteration_timings_ios.json"))
+         (t-and (arg-val args "--timings-android" "bench/mobile/iteration_timings_android.json")))
+    (cond
+      (check-only (run-check))
+      ((and (= (len frames-ios) 0) (= (len frames-and) 0))
+       (progn
+         (print "usage: render_iteration_gif.aln --check | [--frames-ios DIR] [--frames-android DIR]")
+         2))
+      (t (render-all frames-ios t-ios frames-and t-and)))))

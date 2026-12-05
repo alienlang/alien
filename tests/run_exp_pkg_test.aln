@@ -59,11 +59,15 @@
 ;;;   cidr     exp.cidr pure IPv4/IPv6 and persistent routing suite, AArch64 -O2 under qemu-aarch64, and a native LPM scale check.
 ;;;   jsonpath exp.jsonpath pure RFC 9535 JSONPath, RFC 6901 pointer, RFC 6902 patch/diff and RFC 7396 merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, the query/copy/equality bomb timing guard, and the escape-heavy string-builder heap bound (tests/exp_jsonpath_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2).
 ;;;   yaml     exp.yaml pure YAML 1.2 Core Schema parser, canonical emitter, and exp.json bridge (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, 64 MiB ceiling check, Billion Laughs bomb timing guard (< 2 ms), R41 YAML Test Suite regressions (%TAG handles, split properties, alias keys, reserved directives), and the 16 MB block scalar heap bound (PEAK_LIVE <= 128 MiB).
-;;;   uri      exp.uri pure URI, Punycode and URI Template conformance, AArch64 -O2 and a native scale check.
+;;;   uri      exp.uri pure URI, Punycode and URI Template conformance, its standalone regressions
+;;;            (tests/exp_uri_regress_test.aln), AArch64 -O2, a native scale check, and the 64 KiB ceiling and 16 MB
+;;;            rejection heap bound (tests/exp_uri_mem_test.aln, each case under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2).
 ;;;   msgpack  exp.msgpack pure MessagePack v5 and exp.json bridge, including AArch64 and native scale/bomb gates.
 ;;;   protobuf exp.protobuf pure Protocol Buffers v3 wire codec, schema-guided dynamic messages, deterministic encoder and
 ;;;            text format (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and depth/length/size bomb timings.
-;;;   dns      exp.dns pure RFC 1035/3596/3597/6891/8484 DNS wire codec, suffix compression, and bomb-shield suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and the 100k packet scale + <1 ms bomb guard.
+;;;   dns      exp.dns pure RFC 1035/3596/3597/6891/8484 DNS wire codec, suffix compression, and bomb-shield suite (--strict-types --caps none), the round-73
+;;;            regressions (tests/exp_dns_r73_regress_test.aln: hop-bounded compression, wrong-arity forged RDATA, runt TCP frames), AArch64 -O2 under
+;;;            qemu-aarch64, and the 100k packet scale + <1 ms bomb guard.
 ;;;   graphql  exp.graphql pure October 2021 parser, graphql-js-exact printer, validator and analyzer (--strict-types --caps none),
 ;;;         AArch64 -O2 under qemu-aarch64, and the bomb (< 5 ms; 1,000-fragment cycle ring < 15 ms) and parse/print
 ;;;         throughput timing guard.
@@ -1158,7 +1162,11 @@
     (run-peak-live-modes repo-dir alien "exp_yaml 16 MB block scalars (16.7M empty / 4.19M short lines) PEAK_LIVE <= 128 MiB"
       "tests/exp_yaml_mem_test.aln" (list "--strict-types" "--caps" "none") "YAML_MEM_OK" 134217728 (list 'o1 'o2))))
 
-;; Section uri: strict RFC conformance and a native throughput and rejection budget.
+;; Case functions of tests/exp_uri_mem_test.aln: every exp.uri entry point at its 64 KiB ceiling, and 16 MB rejections.
+(def uri-mem-cases ()
+  (list "parse-slashes" "normalize-dots" "normalize-escapes" "resolve-parents" "component-codecs" "query-pairs"
+        "template-expressions" "huge-rejections"))
+;; Section uri: strict RFC conformance, a native throughput and rejection budget, and the peak live heap bound.
 (def run-uri ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "exp.uri compiles with --caps none --strict-types -O2"
@@ -1166,9 +1174,13 @@
         "--bin" (sh/path-join tmp-dir "uri_core")) nil nil)
     (run-modes repo-dir alien "exp_uri --strict-types --caps none" "tests/exp_uri_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "exp_uri regressions (UTS46 numeric hosts, Errata 6937, undefined prefix composites)"
+      "tests/exp_uri_regress_test.aln" (list "--strict-types" "--caps" "none") "URI_REGRESS_OK" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_uri" "tests/exp_uri_test.aln")
     (run-modes repo-dir alien "exp_uri 100k parse/resolve/expand triples in <100 ms" "tests/exp_uri_scale_test.aln"
-      (list "--strict-types" "--caps" "io") "URI_SCALE_OK" (list 'o2))))
+      (list "--strict-types" "--caps" "io") "URI_SCALE_OK" (list 'o2))
+    (run-peak-live-cases repo-dir alien tmp-dir "exp_uri_mem" "tests/exp_uri_mem_test.aln" (list "--strict-types" "--caps" "none")
+      (uri-mem-cases) "URI_MEM_OK" 100663296 (list 'o1 'o2))))
 
 ;; Section protobuf: zero-caps compile check of exp.protobuf, its pure suite in every mode and on AArch64, and the
 ;; depth, length-prefix, packed-element and exact 64 MiB cap bomb timings.
@@ -1184,7 +1196,7 @@
     (run-modes repo-dir alien "exp_protobuf_bomb depth/length/size bombs --strict-types --caps io" "tests/exp_protobuf_bomb_time.aln"
       (list "--strict-types" "--caps" "io") "PB_BOMB_OK" (list 'o1 'o2))))
 
-;; Section dns: zero-caps compile check of exp.dns, its pure suite across all modes and AArch64, and the 100k decode +
+;; Section dns: zero-caps compile check of exp.dns, its pure suite and the round-73 regressions across all modes and AArch64, and the 100k decode +
 ;; compressed encode (< 100 ms) and compression-bomb (< 1 ms) timing gate.
 (def run-dns (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
@@ -1195,6 +1207,9 @@
     (run-modes repo-dir alien "exp_dns --strict-types --caps none" "tests/exp_dns_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_dns" "tests/exp_dns_test.aln")
+    (run-modes repo-dir alien "exp_dns_r73_regress --strict-types --caps none" "tests/exp_dns_r73_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_dns_r73_regress" "tests/exp_dns_r73_regress_test.aln")
     (run-modes repo-dir alien "exp_dns_scale 100k decode+compressed-encode <100 ms & bombs <1 ms" "tests/exp_dns_scale_test.aln"
       (list "--strict-types" "--caps" "io") "DNS_SCALE_OK" (list 'o2))))
 
