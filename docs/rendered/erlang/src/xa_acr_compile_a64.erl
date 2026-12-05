@@ -1358,7 +1358,7 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx) ->
                     ExtraRoots = xa_obj_a64_darwin_main_roots(
                         AppleP,
                         LibP1,
-                        xa_append_fast(URefs, xa_obj_rt_extra_roots(LibP1, HasFfi, BcloFlbls))
+                        xa_append_fast(URefs, xa_obj_rt_roots_for(Cmod0c, LibP1, HasFfi, BcloFlbls))
                     ),
                     RtPr = xa_air_rt_shaken_mod_and_lbl_map_opts(Td1, nil, ExtraRoots, nil),
                     RtMod = al_car(RtPr),
@@ -1367,10 +1367,8 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx) ->
                     RtModData = xa_air_mod_data(RtMod),
                     RtDm = xa_be_a64_build_data_map_loop(RtModData, #{}),
                     Cmod0r = xa_air_preintern_data_loop(RtModData, Cmod0c),
-                    RtFns = case al_truthy(AppleP) of
-                        true -> xa_air_rt_pal_drop_fallback_tramp(xa_air_mod_funcs(RtMod), nil);
-                        false -> xa_air_mod_funcs(RtMod)
-                    end,
+                    Pswap = xa_obj_a64_apple_pthread_swap(AppleP, xa_air_mod_funcs(RtMod)),
+                    RtFns = al_car(Pswap),
                     Rr = xa_obj_a64_compile_fns(RtFns, RtFnLblMap, RtDm, Cmod0r, RaTgt, nil),
                     Cmod1 = al_car(Rr),
                     RtIrs = al_cdr(Rr),
@@ -1383,21 +1381,13 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx) ->
                     Modf = al_car(Ipr),
                     InitIr = al_cdr(Ipr),
                     BcloRefsF = xa_be_a64_merge_bclos(BcloRefs3, xa_air_rt_collect_bclo_refs(nil, Modf)),
-                    TrampIr = case al_truthy(AppleP) of
-                        true ->
-                            xa_append_fast(
-                                xa_obj_a64_rt_tramps(
-                                    true,
-                                    case LibP1 of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> HasFfi end
-                                ),
-                                xa_air_rt_pal_a64_pthread_tramp_ir()
-                            );
-                        false ->
-                            xa_obj_a64_rt_tramps(
-                                nil,
-                                case LibP1 of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> HasFfi end
-                            )
-                    end,
+                    TrampIr = xa_append_fast(
+                        xa_obj_a64_rt_tramps(
+                            AppleP,
+                            case LibP1 of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> HasFfi end
+                        ),
+                        al_cdr(Pswap)
+                    ),
                     ExpIr = xa_obj_a64_emit_tramps_opts(Exps, Pfx, Td1, FnLblMap, LibP1, nil),
                     CbIr = xa_be_a64_emit_callback_tramps(Cbs, LibP1, Td1, FnLblMap),
                     SaP = xa_obj_sa_anchor_p(LibP1, Exps, Cbs),
@@ -1468,6 +1458,11 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx) ->
                         al_cons('bss-lbls', al_cdr(al_cdr(RtSplit)))
                     ],
                     Bundle = xa_be_a64_emit_obj_bundle(CodeAll, DataAll, al_car(al_cdr(RtSplit)), Gdefs, nil, Td1, Opts),
+                    AcrExts = xa_air_rt_pal_ext_names_loop(OptRforms0, ["madvise", "_exit"]),
+                    _Xchk = xa_obj_check_exts(
+                        xa_obj_b_exts(Bundle),
+                        xa_obj_str_set_loop(AcrExts, xa_obj_allowed_exts_td(Exts, Td1))
+                    ),
                     case al_truthy(AppleP) of
                         true -> xa_obj_macho_emit(Bundle);
                         false -> xa_obj_elf_emit(Bundle)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 48 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -232,29 +232,6 @@ func xaMachoPushFixedStr(s any, width any, acc any) any {
 	return xaMachoPushZeros(alWrap((width - take)), a1)
 }
 
-// Push a NUL-terminated ASCII string onto a reversed byte accumulator.
-func xaMachoPushCstr(s any, acc any) any {
-	return alCons(0, xaMachoPushStrLoop(s, 0, alLen(s), acc))
-}
-
-// Push a list of byte integers onto a reversed byte accumulator.
-func xaMachoPushByteList(bs any, acc any) any {
-	if (bs == nil) {
-		return acc
-	} else {
-		return xaMachoPushByteList(alTail(bs), alCons((alHead(bs) & 255), acc))
-	}
-}
-
-// Push a vector of byte integers onto a reversed byte accumulator.
-func xaMachoPushByteVec(v any, i any, n any, acc any) any {
-	if (i >= n) {
-		return acc
-	} else {
-		return xaMachoPushByteVec(v, alWrap((i + 1)), n, alCons((alVecRef(v, i) & 255), acc))
-	}
-}
-
 // Convert a vector of byte integers into a plain list of byte integers.
 func xaMachoVecToListLoop(v any, i any, n any, acc any) any {
 	if (i >= n) {
@@ -288,32 +265,125 @@ func xaMachoNormBytesList(bs any) any {
 	}
 }
 
-// Record an 8-byte little-endian 64-bit patch into an immutable offset->byte map.
-func xaMachoPatchU64Map(pm any, off any, val any) any {
-	lo := (val & 4294967295)
-	hi := (alShr(val, 32) & 4294967295)
-	p0 := alPut(pm, off, (lo & 255))
-	p1 := alPut(p0, alWrap((off + 1)), (alShr(lo, 8) & 255))
-	p2 := alPut(p1, alWrap((off + 2)), (alShr(lo, 16) & 255))
-	p3 := alPut(p2, alWrap((off + 3)), (alShr(lo, 24) & 255))
-	p4 := alPut(p3, alWrap((off + 4)), (hi & 255))
-	p5 := alPut(p4, alWrap((off + 5)), (alShr(hi, 8) & 255))
-	p6 := alPut(p5, alWrap((off + 6)), (alShr(hi, 16) & 255))
-	return alPut(p6, alWrap((off + 7)), (alShr(hi, 24) & 255))
+// Close a reversed block of small byte strings into one string pushed onto the reversed done list (no-op when empty).
+func xaMachoCloseBlk(blk any, done any) any {
+	if (blk == nil) {
+		return done
+	} else {
+		return alCons(bytesConcat(reverse(blk)), done)
+	}
 }
 
-// Push a byte list onto a reversed byte accumulator, applying any byte overrides from patch-map.
-func xaMachoPushPatchedBytes(bs any, idx any, pm any, acc any) any {
-	if (bs == nil) {
-		return acc
+// Join a reversed list of finished chunk strings into one flat string ("" when empty).
+func xaMachoJoinDone(done any) any {
+	if (done == nil) {
+		return ""
 	} else {
-		ov := func() any { if (pm == nil) { return nil }; return alGet(pm, idx) }()
-		return xaMachoPushPatchedBytes(
+		return bytesConcat(reverse(done))
+	}
+}
+
+// Convert a byte-integer list into a flat string, packing 4 bytes per chunk and closing a 4 KiB block every 1024 chunks
+// so the transient garbage stays bounded and only flat strings stay live (avoids OOM on multi-MB sections).
+func xaMachoBlistStrLoop(bs any, blk any, nblk any, done any) any {
+	if (bs == nil) {
+		return xaMachoJoinDone(xaMachoCloseBlk(blk, done))
+	} else if (nblk >= 1024) {
+		return xaMachoBlistStrLoop(bs, nil, 0, xaMachoCloseBlk(blk, done))
+	} else if ((!(alTail(bs) == nil)) &&
+		(!(alTail(alTail(bs)) == nil)) &&
+		(!(alTail(alTail(alTail(bs))) == nil))) {
+		w := ((alHead(bs) & 255) | (alWrap(alShl((alHead(alTail(bs)) & 255), 8)) | (alWrap(alShl((alHead(alTail(alTail(bs))) & 255), 16)) | alWrap(alShl((alHead(alTail(alTail(alTail(bs)))) & 255), 24)))))
+		return xaMachoBlistStrLoop(
+			alTail(alTail(alTail(alTail(bs)))),
+			alCons(bytesU32(w), blk),
+			alWrap((nblk + 1)),
+			done,
+		)
+	} else {
+		return xaMachoBlistStrLoop(
+			alTail(bs),
+			alCons(bytesByte((alHead(bs) & 255)), blk),
+			alWrap((nblk + 1)),
+			done,
+		)
+	}
+}
+
+// Convert raw section bytes (list of ints, vector of ints, or string) into a flat string.
+func xaMachoBytesStr(bs any) any {
+	if (bs == nil) {
+		return ""
+	} else if stringp(bs) {
+		return bs
+	} else if vecp(bs) {
+		return xaMachoBlistStrLoop(xaMachoVecToListLoop(bs, 0, alLen(bs), nil), nil, 0, nil)
+	} else if pairp(bs) {
+		return xaMachoBlistStrLoop(bs, nil, 0, nil)
+	} else {
+		panic("xa-obj-macho-emit: section bytes must be list, vec, or string")
+	}
+}
+
+// Return a string of n zero bytes (n is a small alignment pad).
+func xaMachoZerosStr(n any) any {
+	return xaMachoBlistStrLoop(xaMachoPushZeros(n, nil), nil, 0, nil)
+}
+
+// Return the 8-byte little-endian encoding of a 64-bit value (two's complement for negative addends).
+func xaMachoU64Str(v any) any {
+	return bytesConcat([]any{bytesU32((v & 4294967295)), bytesU32((alShr(v, 32) & 4294967295))})
+}
+
+// Convert __data bytes into a flat string, writing each ascending (off . addend) relocation patch as an 8-byte
+// little-endian addend over the original bytes. Overlapping data relocations fail closed.
+func xaMachoDataStrLoop(bs any, idx any, pats any, blk any, nblk any, done any) any {
+	if ((!(pats == nil)) && (alHead(alHead(pats)) < idx)) {
+		panic(alCat("xa-obj-macho-emit: overlapping .data relocations at offset ", alStr(alHead(alHead(pats)))))
+	} else if (bs == nil) {
+		return xaMachoJoinDone(xaMachoCloseBlk(blk, done))
+	} else if (nblk >= 1024) {
+		return xaMachoDataStrLoop(bs, idx, pats, nil, 0, xaMachoCloseBlk(blk, done))
+	} else if ((!(pats == nil)) && (alHead(alHead(pats)) == idx)) {
+		return xaMachoDataStrLoop(
+			xaMachoListDrop(bs, 8),
+			alWrap((idx + 8)),
+			alTail(pats),
+			alCons(xaMachoU64Str(alTail(alHead(pats))), blk),
+			alWrap((nblk + 1)),
+			done,
+		)
+	} else if (((pats == nil) || (alHead(alHead(pats)) >= alWrap((idx + 4)))) &&
+		(!(alTail(bs) == nil)) &&
+		(!(alTail(alTail(bs)) == nil)) &&
+		(!(alTail(alTail(alTail(bs))) == nil))) {
+		w := ((alHead(bs) & 255) | (alWrap(alShl((alHead(alTail(bs)) & 255), 8)) | (alWrap(alShl((alHead(alTail(alTail(bs))) & 255), 16)) | alWrap(alShl((alHead(alTail(alTail(alTail(bs)))) & 255), 24)))))
+		return xaMachoDataStrLoop(
+			alTail(alTail(alTail(alTail(bs)))),
+			alWrap((idx + 4)),
+			pats,
+			alCons(bytesU32(w), blk),
+			alWrap((nblk + 1)),
+			done,
+		)
+	} else {
+		return xaMachoDataStrLoop(
 			alTail(bs),
 			alWrap((idx + 1)),
-			pm,
-			alCons((func() any { if (ov == nil) { return alHead(bs) }; return ov }() & 255), acc),
+			pats,
+			alCons(bytesByte((alHead(bs) & 255)), blk),
+			alWrap((nblk + 1)),
+			done,
 		)
+	}
+}
+
+// Drop the first n elements of a list (fewer when the list is shorter).
+func xaMachoListDrop(xs any, n any) any {
+	if ((xs == nil) || (n <= 0)) {
+		return xs
+	} else {
+		return xaMachoListDrop(alTail(xs), alWrap((n - 1)))
 	}
 }
 
@@ -643,10 +713,11 @@ func xaMachoEncodeTrelocs(trelocs any, textSz any, locMap any, extMap any, acc a
 	}
 }
 
-// Encode all .data 64-bit pointer relocations into ARM64_RELOC_UNSIGNED pairs and record addend patches.
+// Encode all .data 64-bit pointer relocations into ARM64_RELOC_UNSIGNED pairs and collect (off . addend) patches;
+// returns (ascending-patches . descending-relocs).
 func xaMachoEncodeDrelocs(drelocs any, dataSz any, locMap any, extMap any, pm any, acc any) any {
 	if (drelocs == nil) {
-		return alCons(pm, xaMachoSortRelocsDesc(reverse(acc)))
+		return alCons(reverse(xaMachoSortRelocsDesc(reverse(pm))), xaMachoSortRelocsDesc(reverse(acc)))
 	} else {
 		r := alHead(drelocs)
 		off := xaObjDrOff(r)
@@ -658,7 +729,7 @@ func xaMachoEncodeDrelocs(drelocs any, dataSz any, locMap any, extMap any, pm an
 		} else {
 			tgt := xaMachoResolveTarget(skind, sname, locMap, extMap)
 			sidx := alHead(tgt)
-			pm1 := xaMachoPatchU64Map(pm, off, addend)
+			pm1 := alCons(alCons(off, addend), pm)
 			w1 := xaMachoRelocWord1(sidx, 0, 3, 1, 0)
 			return xaMachoEncodeDrelocs(alTail(drelocs), dataSz, locMap, extMap, pm1, alCons(alCons(off, w1), acc))
 		}
@@ -666,11 +737,12 @@ func xaMachoEncodeDrelocs(drelocs any, dataSz any, locMap any, extMap any, pm an
 }
 
 // Build the NUL-terminated string table and assign n_strx offsets to each symbol record (name n_type n_sect n_value).
+// str-acc is a reversed list of chunk strings; returns (size flat-string nlists).
 func xaMachoBuildStrtab(syms any, curOff any, strAcc any, nlistAcc any) any {
 	if (syms == nil) {
 		pad := alWrap((xaMachoAlignUp(curOff, 8) - curOff))
-		strAcc2 := xaMachoPushZeros(pad, strAcc)
-		return []any{alWrap((curOff + pad)), strAcc2, reverse(nlistAcc)}
+		strAcc2 := alCons(xaMachoZerosStr(pad), strAcc)
+		return []any{alWrap((curOff + pad)), bytesConcat(reverse(strAcc2)), reverse(nlistAcc)}
 	} else {
 		s := alHead(syms)
 		nm := nth(0, s)
@@ -678,7 +750,7 @@ func xaMachoBuildStrtab(syms any, curOff any, strAcc any, nlistAcc any) any {
 		nsec := nth(2, s)
 		nval := nth(3, s)
 		slen := alWrap((alLen(nm) + 1))
-		strAcc1 := xaMachoPushCstr(nm, strAcc)
+		strAcc1 := alCons(bytesByte(0), alCons(nm, strAcc))
 		return xaMachoBuildStrtab(
 			alTail(syms),
 			alWrap((curOff + slen)),
@@ -705,37 +777,42 @@ func xaMachoPushSect64(sectname any, segname any, addr any, sz any, off any, ali
 	return xaMachoPushU32(0, __th_12)
 }
 
-// Push a list of Mach-O relocation_info (r_address . r_word1) pairs onto the reversed byte accumulator.
-func xaMachoPushRelocs(rels any, acc any) any {
+// Encode Mach-O relocation_info (r_address . r_word1) pairs as a flat string in bounded 512-entry blocks.
+func xaMachoRelocsStrLoop(rels any, blk any, nblk any, done any) any {
 	if (rels == nil) {
-		return acc
+		return xaMachoJoinDone(xaMachoCloseBlk(blk, done))
+	} else if (nblk >= 512) {
+		return xaMachoRelocsStrLoop(rels, nil, 0, xaMachoCloseBlk(blk, done))
 	} else {
 		r := alHead(rels)
-		return xaMachoPushRelocs(alTail(rels), xaMachoPushU32(alTail(r), xaMachoPushU32(alHead(r), acc)))
-	}
-}
-
-// Push a list of nlist_64 records (n_strx n_type n_sect n_value) onto the reversed byte accumulator.
-func xaMachoPushNlists(nlists any, acc any) any {
-	if (nlists == nil) {
-		return acc
-	} else {
-		nl := alHead(nlists)
-		return xaMachoPushNlists(
-			alTail(nlists),
-			func() any {
-				__th_1 := acc
-				__th_2 := xaMachoPushU32(nth(0, nl), __th_1)
-				__th_3 := xaMachoPushU8(nth(1, nl), __th_2)
-				__th_4 := xaMachoPushU8(nth(2, nl), __th_3)
-				__th_5 := xaMachoPushU16(0, __th_4)
-				return xaMachoPushU64(nth(3, nl), __th_5)
-			}(),
+		return xaMachoRelocsStrLoop(
+			alTail(rels),
+			alCons(bytesU32((alTail(r) & 4294967295)), alCons(bytesU32((alHead(r) & 4294967295)), blk)),
+			alWrap((nblk + 1)),
+			done,
 		)
 	}
 }
 
-// Emit a standard Mach-O 64-bit ARM64 relocatable object (MH_OBJECT) byte list from an ObjBundle.
+// Encode nlist_64 records (n_strx n_type n_sect n_value) as a flat string in bounded 512-entry blocks.
+func xaMachoNlistsStrLoop(nlists any, blk any, nblk any, done any) any {
+	if (nlists == nil) {
+		return xaMachoJoinDone(xaMachoCloseBlk(blk, done))
+	} else if (nblk >= 512) {
+		return xaMachoNlistsStrLoop(nlists, nil, 0, xaMachoCloseBlk(blk, done))
+	} else {
+		nl := alHead(nlists)
+		return xaMachoNlistsStrLoop(
+			alTail(nlists),
+			alCons(xaMachoU64Str(nth(3, nl)), alCons(bytesByte(0), alCons(bytesByte(0), alCons(bytesByte((nth(2, nl) & 255)), alCons(bytesByte((nth(1, nl) & 255)), alCons(bytesU32((nth(0, nl) & 4294967295)), blk)))))),
+			alWrap((nblk + 1)),
+			done,
+		)
+	}
+}
+
+// Emit a standard Mach-O 64-bit ARM64 relocatable object (MH_OBJECT) from an ObjBundle as one flat byte string
+// (sections are packed into bounded string blocks, never one cons cell per output byte).
 func xaObjMachoEmit(bundle any) any {
 	arch := xaObjBArch(bundle)
 	os := xaObjBOs(bundle)
@@ -745,9 +822,9 @@ func xaObjMachoEmit(bundle any) any {
 	minos := func() any { if (numberp(minos0) && (minos0 > 0)) { return minos0 }; return xaMachoDefaultMinos(os) }()
 	sdk0 := xaObjBSdk(bundle)
 	sdk := func() any { if (numberp(sdk0) && (sdk0 > 0)) { return sdk0 }; return 0 }()
-	textBs := xaMachoNormBytesList(xaObjBText(bundle))
+	textStr := xaMachoBytesStr(xaObjBText(bundle))
 	dataBs := xaMachoNormBytesList(xaObjBData(bundle))
-	textSz := xaListLen(textBs)
+	textSz := alLen(textStr)
 	dataSz := xaListLen(dataBs)
 	bssSz := func() any {
 		b := xaObjBBss(bundle)
@@ -783,7 +860,7 @@ func xaObjMachoEmit(bundle any) any {
 	allSyms := xaAppendFast(locSyms, xaAppendFast(globSyms, extSyms))
 	trelEnc := xaMachoEncodeTrelocs(xaObjBTrelocs(bundle), textSz, locMap, extMap, nil)
 	drelRes := xaMachoEncodeDrelocs(xaObjBDrelocs(bundle), dataSz, locMap, extMap, map[any]any{}, nil)
-	dataPm := alHead(drelRes)
+	dataPats := alHead(drelRes)
 	drelEnc := alTail(drelRes)
 	nTrel := xaListLen(trelEnc)
 	nDrel := xaListLen(drelEnc)
@@ -795,9 +872,9 @@ func xaObjMachoEmit(bundle any) any {
 	drelOff := func() any { if (nDrel > 0) { return drelBase }; return 0 }()
 	symOff := xaMachoAlignUp(alWrap((drelBase + alWrap((nDrel * 8)))), 8)
 	strOff := alWrap((symOff + alWrap((nsyms * 16))))
-	stRes := xaMachoBuildStrtab(allSyms, 1, []any{0}, nil)
+	stRes := xaMachoBuildStrtab(allSyms, 1, []any{bytesByte(0)}, nil)
 	strSz := nth(0, stRes)
-	strBytesRev := nth(1, stRes)
+	strBytes := nth(1, stRes)
 	nlists := nth(2, stRes)
 	a0 := func() any {
 		__th_1 := nil
@@ -860,19 +937,19 @@ func xaObjMachoEmit(bundle any) any {
 		__th_9 := xaMachoPushU32(nUndef, __th_8)
 		return xaMachoPushZeros(48, __th_9)
 	}()
-	a6 := func() any {
-		__th_1 := a5
-		__th_2 := xaMachoPushZeros(8, __th_1)
-		__th_3 := xaMachoPushByteList(textBs, __th_2)
-		__th_4 := xaMachoPushZeros(textPad, __th_3)
-		__th_5 := xaMachoPushPatchedBytes(dataBs, 0, dataPm, __th_4)
-		return xaMachoPushZeros(relPad, __th_5)
-	}()
-	__th_1 := a6
-	__th_2 := xaMachoPushRelocs(trelEnc, __th_1)
-	__th_3 := xaMachoPushRelocs(drelEnc, __th_2)
-	__th_4 := xaMachoPushNlists(nlists, __th_3)
-	__th_5 := xaAppendFast(strBytesRev, __th_4)
-	return reverse(__th_5)
+	hdrStr := xaMachoBlistStrLoop(reverse(xaMachoPushZeros(8, a5)), nil, 0, nil)
+	return bytesConcat(
+		[]any{
+			hdrStr,
+			textStr,
+			xaMachoZerosStr(textPad),
+			xaMachoDataStrLoop(dataBs, 0, dataPats, nil, 0, nil),
+			xaMachoZerosStr(relPad),
+			xaMachoRelocsStrLoop(trelEnc, nil, 0, nil),
+			xaMachoRelocsStrLoop(drelEnc, nil, 0, nil),
+			xaMachoNlistsStrLoop(nlists, nil, 0, nil),
+			strBytes,
+		},
+	)
 }
 
