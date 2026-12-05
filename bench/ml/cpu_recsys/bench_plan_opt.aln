@@ -288,21 +288,55 @@
            (_ (free-tensors! sess outs)))
       (run-k-steps! sess cg rt-ins (fx- k 1)))))
 
-;; Formats a flat list of numeric values as space-separated strings for elementwise parity checks.
-(def- join-vals-loop ((xs (list any)) (acc (list str))) -> str
-  (if (null xs)
-    (string-join (reverse acc) " ")
-    (join-vals-loop (cdr xs) (cons (str (f64 (car xs))) acc))))
-
-;; Computes elementwise max-abs difference between two numeric token lists.
-(def- max-abs-toks-loop ((as (list str)) (bs (list str)) (best f64)) -> f64
+;; Emits a list of numeric values as space-separated "V ..." lines in chunks of up to chunk-sz.
+(def- emit-val-chunks-loop! ((xs (list any)) (acc (list str)) (n i64) (chunk-sz i64)) -> bool !io
   (cond
-    ((and (null as) (null bs)) best)
+    ((null xs)
+     (if (fx> n 0)
+       (progn (print (cat "V " (string-join (reverse acc) " "))) t)
+       t))
+    ((fx>= n chunk-sz)
+     (progn
+       (print (cat "V " (string-join (reverse acc) " ")))
+       (emit-val-chunks-loop! xs nil 0 chunk-sz)))
+    (t
+     (emit-val-chunks-loop! (cdr xs) (cons (str (f64 (car xs))) acc) (fx+ n 1) chunk-sz))))
+
+;; Downloads and streams every output tensor in outs as chunked "V ..." lines.
+(def- emit-all-outs-loop! ((sess rt/RtSession) (outs (list ten/Tensor))) -> bool (!io !fs !net !try)
+  (if (null outs)
+    t
+    (let* ((vals (assert-ok "prep-dl" (xrt/ml-to-host-list! sess (car outs))))
+           (_ (emit-val-chunks-loop! vals nil 0 512)))
+      (emit-all-outs-loop! sess (cdr outs)))))
+
+;; Computes elementwise max-abs difference between two numeric token lists, returning (best . count).
+(def- max-abs-toks-loop ((as (list str)) (bs (list str)) (best f64) (cnt i64)) -> (pair f64 i64)
+  (cond
+    ((and (null as) (null bs)) (cons best cnt))
     ((or (null as) (null bs)) (error "PARITY MISMATCH: output length mismatch"))
     (t
      (let* ((d (abs-f64 (f64- (parse-f64-tok (car as)) (parse-f64-tok (car bs)))))
             (nb (if (f64> d best) d best)))
-       (max-abs-toks-loop (cdr as) (cdr bs) nb)))))
+       (max-abs-toks-loop (cdr as) (cdr bs) nb (fx+ cnt 1))))))
+
+;; Reads lockstep "V ..." chunks from both workers until "V_END", returning (max_abs . total_elems).
+(def- stream-parity-loop! ((ph-w3 i64) (ph-base i64) (best f64) (cnt i64)) -> (pair f64 i64) (!exec !try)
+  (let* ((l1 (proc-read-line ph-w3))
+         (l2 (proc-read-line ph-base)))
+    (if (or (null l1) (null l2))
+      (error "PARITY MISMATCH: unexpected EOF while streaming outputs")
+      (let ((s1 (s/trim l1))
+            (s2 (s/trim l2)))
+        (cond
+          ((and (equal s1 "V_END") (equal s2 "V_END")) (cons best cnt))
+          ((or (equal s1 "V_END") (equal s2 "V_END"))
+           (error "PARITY MISMATCH: output chunk count mismatch"))
+          (t
+           (let* ((t1 (cdr (s/split-ws s1)))
+                  (t2 (cdr (s/split-ws s2)))
+                  (r (max-abs-toks-loop t1 t2 best cnt)))
+             (stream-parity-loop! ph-w3 ph-base (car r) (cdr r)))))))))
 
 ;; Persistent worker loop reading PREP / STEP / CLEANUP / QUIT commands from stdin.
 (def- worker-loop! ((sess rt/RtSession) (cur any)) -> i64 (!io !fs !fs-ro !net !try)
@@ -334,16 +368,16 @@
                       ;; 3 warmup runs (run 1 builds static arena on W3; runs 2-3 warm caches)
                       (_ (run-k-steps! sess cg rt-ins 2))
                       (outs3 (assert-ok "prep-out" (frt/ml-exec-compiled! sess cg rt-ins nil)))
-                      (chk-vals (assert-ok "prep-dl" (xrt/ml-to-host-list! sess (car outs3))))
-                      (_ (free-tensors! sess outs3))
                       (info (assert-ok "prep-info" (frt/ml-plan-info sess cg)))
                       (ops (info-int info "ops"))
                       (allocs-raw (info-int info "arena_last_host_allocs"))
                       (allocs-s (if (fx>= allocs-raw 0) (str allocs-raw) (cat "~" (str ops))))
                       (abytes-raw (info-int info "arena_bytes"))
                       (abytes (if (fx>= abytes-raw 0) abytes-raw 0)))
-                 (print (cat "PREPPED " (str ops) " " allocs-s " " (str abytes) " " (str (length chk-vals))))
-                 (print (cat "VALS " (join-vals-loop chk-vals nil)))
+                 (print (cat "PREPPED " (str ops) " " allocs-s " " (str abytes) " " (str (length outs3))))
+                 (emit-all-outs-loop! sess outs3)
+                 (free-tensors! sess outs3)
+                 (print "V_END")
                  (worker-loop! sess wl)))
               ((equal cmd "STEP")
                (let* ((iters (req-int "step-iters" (at toks 1)))
@@ -416,21 +450,26 @@
                        (model str) (mode str) (b i64)) -> bool (!io !exec !try)
   (let* ((iters (cond ((fx<= b 20) 15) ((fx<= b 256) 5) (t 2)))
          (pcmd (cat "PREP " model " " mode " " (str b)))
-         (pw3 (s/split-ws (worker-rpc! ph-w3 pcmd)))
-         (vw3-line (proc-read-line ph-w3))
-         (pbase (s/split-ws (worker-rpc! ph-base pcmd)))
-         (vbase-line (proc-read-line ph-base))
+         (_ (proc-write ph-w3 (cat pcmd "\n")))
+         (_ (proc-write ph-base (cat pcmd "\n")))
+         (pw3-line (proc-read-line ph-w3))
+         (pbase-line (proc-read-line ph-base))
+         (pw3 (s/split-ws (if (null pw3-line) (error "worker w3 EOF on PREP") (s/trim pw3-line))))
+         (pbase (s/split-ws (if (null pbase-line) (error "worker base EOF on PREP") (s/trim pbase-line))))
+         (_ (if (not (equal (at pw3 4) (at pbase 4)))
+              (error (cat "PARITY MISMATCH: output tensor count " (at pw3 4) " vs " (at pbase 4)))
+              t))
+         (par (stream-parity-loop! ph-w3 ph-base 0.0 0))
+         (diff (car par))
+         (n-elems (cdr par))
+         (_ (if (or (fx<= n-elems 0) (f64> diff 1e-4))
+              (error (cat "PARITY MISMATCH " model "/" mode "/B=" (str b) ": max_abs=" (str diff) " elems=" (str n-elems)))
+              t))
          (ppt (s/split-ws (worker-rpc! ph-pt pcmd)))
          (ops-w3 (at pw3 1))
          (alloc-w3 (at pw3 2))
          (ops-base (at pbase 1))
          (alloc-base (at pbase 2))
-         (vw3-toks (cdr (s/split-ws (if (null vw3-line) "" (s/trim vw3-line)))))
-         (vbase-toks (cdr (s/split-ws (if (null vbase-line) "" (s/trim vbase-line)))))
-         (diff (max-abs-toks-loop vw3-toks vbase-toks 0.0))
-         (_ (if (f64> diff 1e-4)
-              (error (cat "PARITY MISMATCH " model "/" mode "/B=" (str b) ": max_abs=" (str diff)))
-              t))
          (res (interleaved-rounds-loop! 0 9 iters ph-w3 ph-base ph-pt nil nil nil nil))
          (w3-s (s/sort-ints (at res 0)))
          (bs-s (s/sort-ints (at res 1)))

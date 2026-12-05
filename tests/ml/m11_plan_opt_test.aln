@@ -193,7 +193,8 @@
          (_ (assert-ok "t1-plan-free" (rt/rt-plan-free sess pid)))
          ;; F5 regression: daemon INFO arena_bytes returns to 0 after PLAN_FREE
          (_ (assert-true "t1-info-arena-bytes==0" (fx= (info-arena-bytes! sess) 0)))
-         ;; F4 regression: alternating shapes self-disable arena after 4 consecutive mismatches
+         ;; F4 + N3 regression: alternating shapes pause arena after 4 consecutive mismatches
+         ;; without further rebuilds, then automatically re-enable once shapes stabilize.
          (tpid (assert-ok "t1-thrash-plan" (rt/rt-plan-create sess 1 (list 3) ops)))
          (tx1 (upload-f32! sess (gen-f32-list 64 41 1.0)))
          (tx2 (upload-f32! sess (gen-f32-list 96 43 1.0)))
@@ -203,10 +204,28 @@
          (to4 (assert-ok "t1-th4" (rt/rt-plan-run sess tpid (list tx2) nil)))
          (to5 (assert-ok "t1-th5" (rt/rt-plan-run sess tpid (list tx1) nil)))
          (to6 (assert-ok "t1-th6" (rt/rt-plan-run sess tpid (list tx2) nil)))
+         (to7 (assert-ok "t1-th7" (rt/rt-plan-run sess tpid (list tx1) nil)))
+         (to8 (assert-ok "t1-th8" (rt/rt-plan-run sess tpid (list tx2) nil)))
          (tinfo (assert-ok "t1-th-info" (rt/rt-plan-info sess tpid)))
-         (_ (assert-true "t1-thrash-capped" (fx<= (popt/plan-info-int tinfo "arena_builds") 4)))
+         (_ (assert-true "t1-thrash-capped" (fx= (popt/plan-info-int tinfo "arena_builds") 4)))
          (_ (assert-true "t1-thrash-freed" (fx= (popt/plan-info-int tinfo "arena_bytes") 0)))
-         (_ (free-hs! sess (list tx1 tx2 (car to1) (car to2) (car to3) (car to4) (car to5) (car to6))))
+         ;; N3: 3 consecutive steady runs at tx1 rebuild arena; 4th steady run reuses it
+         (ts1 (assert-ok "t1-st1" (rt/rt-plan-run sess tpid (list tx1) nil)))
+         (ts2 (assert-ok "t1-st2" (rt/rt-plan-run sess tpid (list tx1) nil)))
+         (tinfo-pre (assert-ok "t1-st-pre" (rt/rt-plan-info sess tpid)))
+         (_ (assert-true "t1-steady-still-paused-at-2" (fx= (popt/plan-info-int tinfo-pre "arena_bytes") 0)))
+         (ts3 (assert-ok "t1-st3" (rt/rt-plan-run sess tpid (list tx1) nil)))
+         (tinfo-rec (assert-ok "t1-st-rec" (rt/rt-plan-info sess tpid)))
+         (_ (assert-true "t1-steady-rebuilt-at-3" (fx= (popt/plan-info-int tinfo-rec "arena_builds") 5)))
+         (_ (assert-true "t1-steady-arena-bytes>0" (fx> (popt/plan-info-int tinfo-rec "arena_bytes") 0)))
+         (ts4 (assert-ok "t1-st4" (rt/rt-plan-run sess tpid (list tx1) nil)))
+         (tinfo-use (assert-ok "t1-st-use" (rt/rt-plan-info sess tpid)))
+         (_ (assert-true "t1-steady-arena-runs>=1" (fx>= (popt/plan-info-int tinfo-use "arena_runs") 1)))
+         (_ (assert-true "t1-steady-allocs==1" (fx= (popt/plan-info-int tinfo-use "arena_last_host_allocs") 1)))
+         (_ (assert-f32-bit-eq "t1-steady-bit-eq" (download-f32! sess (car to1) 64) (download-f32! sess (car ts4) 64)))
+         (_ (free-hs! sess (list tx1 tx2 (car to1) (car to2) (car to3) (car to4)
+                                 (car to5) (car to6) (car to7) (car to8)
+                                 (car ts1) (car ts2) (car ts3) (car ts4))))
          (_ (assert-ok "t1-thrash-free" (rt/rt-plan-free sess tpid)))
          ;; Zero-init safety inside arena: op 0 fills non-zero garbage, op 1 expires op 0,
          ;; op 2 runs SCATTER_ADD into reused arena offset -> must zero-init cleanly!
@@ -707,12 +726,14 @@
                              (ten/tensor-to-list (ten/ml-eval-pure (get pg-ref "b")))
                              1e-5 1e-6))
          ;; F3 regression: constant row D=7 gives exact 0.0 (sum / D, not sum * (1/D))
-         (cx (upload-f32! sess '(2.0 2.0 2.0 2.0 2.0 2.0 2.0)))
-         (cw (upload-f32! sess '(1.0 1.0 1.0 1.0 1.0 1.0 1.0)))
-         (cy (assert-ok "t5-const-d7" (popt/rt-layernorm-fwd! sess cx cw 0 1 7 1e-5)))
-         (cyv (download-f32! sess cy 7))
-         (_ (assert-allclose "t5-const-d7-zero" cyv '(0.0 0.0 0.0 0.0 0.0 0.0 0.0) 1e-7 0.0))
-         (_ (free-hs! sess (list cx cw cy)))
+         ;; F3 + N2 regression: constant rows (dyadic and non-dyadic like 1000.1, 3.3, 0.1)
+         ;; across odd, SIMD-aligned, and wide D must normalize to exact 0.0 (and bwd dw == 0.0).
+         (_ (check-ln-const-row! sess "t5-const-2.0-d7" 2.0 7))
+         (_ (check-ln-const-row! sess "t5-const-1000.1-d7" 1000.1 7))
+         (_ (check-ln-const-row! sess "t5-const-1000.1-d64" 1000.1 64))
+         (_ (check-ln-const-row! sess "t5-const-1000.1-d768" 1000.1 768))
+         (_ (check-ln-const-row! sess "t5-const-3.3-d7" 3.3 7))
+         (_ (check-ln-const-row! sess "t5-const-0.1-d7" 0.1 7))
          ;; Direct RPC fail-closed checks
          (xh (upload-f32! sess (gen-f32-list 32 810 1.0)))
          (wh (upload-f32! sess (gen-f32-list 8 811 1.0)))
@@ -729,6 +750,32 @@
 ;; ---------------------------------------------------------------------------
 ;; T6: Direct EW_CHAIN 0-ULP bit-identity + fail-closed checks
 ;; ---------------------------------------------------------------------------
+
+;; Generates a constant list of n copies of val.
+(def- const-f64-list-loop ((n i64) (val f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0)
+    acc
+    (const-f64-list-loop (fx- n 1) val (cons val acc))))
+
+;; Verifies LAYERNORM_FWD and LAYERNORM_BWD on a constant row of length d yield exact 0.0 y and dw.
+(def- check-ln-const-row! ((sess rt/RtSession) (label str) (val f64) (d i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((cx (upload-f32! sess (const-f64-list-loop d val nil)))
+         (cw (upload-f32! sess (const-f64-list-loop d 1.0 nil)))
+         (cdy (upload-f32! sess (gen-f32-list d 819 1.0)))
+         (zeros (const-f64-list-loop d 0.0 nil))
+         (cy (assert-ok (cat label "-fwd") (popt/rt-layernorm-fwd! sess cx cw 0 1 d 1e-5)))
+         (cyv (download-f32! sess cy d))
+         (_ (assert-allclose (cat label "-y-zero") cyv zeros 0.0 0.0))
+         (cbwd (assert-ok (cat label "-bwd") (popt/rt-layernorm-bwd! sess cdy cx cw 1 d 1e-5 nil)))
+         (cbwdv (download-f32! sess cbwd (fx* 2 d)))
+         (dwv (list-drop-n cbwdv d))
+         (_ (assert-allclose (cat label "-dw-zero") dwv zeros 0.0 0.0))
+         (_ (free-hs! sess (list cx cw cdy cy cbwd))))
+    t))
+
+;; Drops the first k elements of a list.
+(def- list-drop-n ((xs (list any)) (k i64)) -> (list any)
+  (if (or (fx<= k 0) (null xs)) xs (list-drop-n (cdr xs) (fx- k 1))))
 
 ;; Tests direct EW_CHAIN for exact bit-identity vs unfused ops on multi-block and odd lengths.
 (def- test-t6-ew-chain! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
@@ -834,6 +881,108 @@
     t))
 
 ;; ---------------------------------------------------------------------------
+;; T8: Mock-CUDA ml-compile-fast lowering for t-layer-norm fwd & bwd (N1)
+;; ---------------------------------------------------------------------------
+
+;; Compiles mock_libcuda.so and a launcher binary preloading it for rt-bin.
+(def- build-mock-cuda-launcher! ((tmpdir str) (rt-bin str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((cc-opt (sh/which "cc"))
+         (cc (if (stringp cc-opt) cc-opt "cc"))
+         (so (sh/path-join tmpdir "mock_libcuda.so"))
+         (r1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                "-fPIC" "-shared" "-Iext/ml"
+                                "-o" so "ext/ml/mock_libcuda.c") ""))
+         (_ (assert-true (cat "t8-build-mock-so: " (at r1 2)) (fx= 0 (at r1 0))))
+         (c-path (sh/path-join tmpdir "launch_mock_t8.c"))
+         (bin-path (sh/path-join tmpdir "launch_mock_t8"))
+         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
+                   "#include <stdlib.h>\n"
+                   "#include <unistd.h>\n"
+                   "int main(int argc, char **argv) {\n"
+                   "    (void)argc;\n"
+                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
+                   "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" so "\", 1);\n"
+                   "    setenv(\"ALIEN_ML_PLAN_CGRAPH\", \"0\", 1);\n"
+                   "    argv[0] = \"" rt-bin "\";\n"
+                   "    execv(\"" rt-bin "\", argv);\n"
+                   "    return 127;\n"
+                   "}\n"))
+         (_ (sh/write-atomic c-path src 384))
+         (r2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                "-o" bin-path c-path) ""))
+         (_ (assert-true (cat "t8-build-launcher: " (at r2 2)) (fx= 0 (at r2 0)))))
+    bin-path))
+
+;; Verifies t-layer-norm forward (with/without bias) and VJP backward compile and
+;; execute cleanly through ml-compile-fast on the CUDA plan backend (mock CUDA).
+(def- test-t8-cuda-layernorm-plan! ((rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((mk (sh/exec-cmd (list "mktemp" "-d") ""))
+         (_ (assert-true "t8-mktemp" (fx= 0 (at mk 0))))
+         (tmpdir (s/trim (at mk 1)))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((lbin (build-mock-cuda-launcher! tmpdir rt-bin))
+                        (csess (assert-ok "t8-cuda-start" (rt/rt-start lbin "cuda")))
+                        (tr-inner
+                          (xa-try
+                            (lambda ()
+                              (let* ((h0 (active-handles! csess))
+                                     (x-p (ten/tensor-from-f32-list '(2 4) (gen-f32-list 8 981 1.0)))
+                                     (w-p (ten/tensor-from-f32-list '(4) (gen-f32-list 4 982 0.5)))
+                                     (b-p (ten/tensor-from-f32-list '(4) (gen-f32-list 4 983 0.2)))
+                                     (rx (assert-ok "t8-up-x" (xrt/ml-upload-tensor! csess x-p)))
+                                     (rw (assert-ok "t8-up-w" (xrt/ml-upload-tensor! csess w-p)))
+                                     (rb (assert-ok "t8-up-b" (xrt/ml-upload-tensor! csess b-p)))
+                                     (specs-b (list (list "x" 'f32 '(2 4)) (list "w" 'f32 '(4)) (list "b" 'f32 '(4))))
+                                     (specs-nb (list (list "x" 'f32 '(2 4)) (list "w" 'f32 '(4))))
+                                     ;; Forward with bias
+                                     (cg-f (assert-ok "t8-compile-fwd"
+                                             (frt/ml-compile-fast csess "t8_ln_fwd" 1
+                                               (lambda (ins)
+                                                 (list (ops/t-layer-norm (at ins 0) (at ins 1) (at ins 2) 1e-5)))
+                                               specs-b nil)))
+                                     (out-f (assert-ok "t8-exec-fwd" (frt/ml-exec-compiled! csess cg-f (list rx rw rb) nil)))
+                                     (_ (assert-true "t8-fwd-nouts" (fx= 1 (length out-f))))
+                                     (_ (free-tensors! csess out-f))
+                                     (_ (assert-ok "t8-free-fwd" (frt/ml-free-compiled! csess cg-f)))
+                                     ;; Forward without bias
+                                     (cg-fnb (assert-ok "t8-compile-fwd-nb"
+                                               (frt/ml-compile-fast csess "t8_ln_fwd_nb" 1
+                                                 (lambda (ins)
+                                                   (list (ops/t-layer-norm (at ins 0) (at ins 1) nil 1e-5)))
+                                                 specs-nb nil)))
+                                     (out-fnb (assert-ok "t8-exec-fwd-nb" (frt/ml-exec-compiled! csess cg-fnb (list rx rw) nil)))
+                                     (_ (assert-true "t8-fwd-nb-nouts" (fx= 1 (length out-fnb))))
+                                     (_ (free-tensors! csess out-fnb))
+                                     (_ (assert-ok "t8-free-fwd-nb" (frt/ml-free-compiled! csess cg-fnb)))
+                                     ;; Backward VJP (loss + dx + dw + db)
+                                     (cg-b (assert-ok "t8-compile-bwd"
+                                             (frt/ml-compile-fast csess "t8_ln_bwd" 1
+                                               (lambda (ins)
+                                                 (let* ((vg (ag/value-and-grad
+                                                              (lambda (pm)
+                                                                (ops/t-sum (ops/t-layer-norm (get pm "x") (get pm "w") (get pm "b") 1e-5) nil nil))
+                                                              (put (put (put (map) "x" (at ins 0)) "w" (at ins 1)) "b" (at ins 2))))
+                                                        (gs (cdr vg)))
+                                                   (list (car vg) (get gs "x") (get gs "w") (get gs "b"))))
+                                               specs-b nil)))
+                                     (out-b (assert-ok "t8-exec-bwd" (frt/ml-exec-compiled! csess cg-b (list rx rw rb) nil)))
+                                     (_ (assert-true "t8-bwd-nouts" (fx= 4 (length out-b))))
+                                     (_ (free-tensors! csess out-b))
+                                     (_ (assert-ok "t8-free-bwd" (frt/ml-free-compiled! csess cg-b)))
+                                     (_ (free-tensors! csess (list rx rw rb)))
+                                     (h1 (active-handles! csess)))
+                                (assert-true "t8-zero-handle-leak" (fx= h0 h1))))))
+                        (_stop (rt/rt-stop csess)))
+                   (if (eq (at tr-inner 0) 'ok) t (error (str (at tr-inner 1))))))))
+         (_rm (sh/exec-cmd (list "rm" "-rf" tmpdir) "")))
+    (if (eq (at tr 0) 'ok)
+      (progn
+        (print "  [OK] T8 Mock-CUDA ml-compile-fast t-layer-norm fwd (bias/no-bias) & VJP bwd")
+        t)
+      (error (cat "T8 CUDA LayerNorm plan failed: " (str (at tr 1)))))))
+
+;; ---------------------------------------------------------------------------
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
@@ -853,6 +1002,7 @@
          (_stop (rt/rt-stop sess)))
     (if (eq (at tr 0) 'ok)
       (progn
+        (test-t8-cuda-layernorm-plan! bin)
         (print "M11_PLAN_OPT_ALL_PASSED")
         0)
       (error (cat "M11_PLAN_OPT FAILED: " (str (at tr 1)))))))
