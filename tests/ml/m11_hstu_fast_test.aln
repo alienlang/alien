@@ -38,6 +38,12 @@
     t
     (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res)))))
 
+;; Raises unless res is an (err . msg) result whose message contains code.
+(def assert-err-code (name res code)
+  (if (and (pairp res) (eq (car res) 'err) (strx/contains (format-sexp (cdr res)) code))
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected err " code ", got " (format-sexp res)))))
+
 ;; Raises unless thunk raises an error.
 (def assert-raises (name thunk) (!try)
   (let ((r (xa-try thunk)))
@@ -335,6 +341,13 @@
                      (lambda () (ops/t-hstu-attn (ten/tensor-zeros '(0 2 4) 'f32) (ten/tensor-zeros '(0 2 4) 'f32)
                                                  (ten/tensor-zeros '(0 2 4) 'f32) (ten/tensor-from-i64-list '(1) '(0))
                                                  (det-tensor '(1 1 4 4) 1 0.1) 1.0 0 t 4)))
+      ;; bf16 Q/K/V (native BF16 Flash-HSTU) with a dense bias stays unsupported and must fail closed.
+      (let* ((qb (assert-ok "up bf16 q" (rt/rt-upload-bf16 sess (det-list-loop 0 48 13 0.5 nil))))
+             (rf (rt/rt-hstu-attn-fwd sess qb qb qb oh bh 2 6 2 4 4 -1 1.0 0 t))
+             (rb (rt/rt-hstu-attn-bwd sess qb qb qb qb oh bh 2 6 2 4 4 -1 1.0 0 t)))
+        (assert-err-code "wire bf16 dense fwd" rf "BAD_DTYPE")
+        (assert-err-code "wire bf16 dense bwd" rb "BAD_DTYPE")
+        (rt/rt-free sess qb))
       (let ((ok-h (assert-ok "wire dense ok" (rt/rt-hstu-attn-fwd sess qh qh qh oh bh 2 6 2 4 4 -1 1.0 0 t))))
         (rt/rt-free sess ok-h))
       (free-all! sess (list qr or1 b11 b-short))
