@@ -11,6 +11,56 @@
   (export emit-c11)
 
   ;; ---------------------------------------------------------------------------
+  ;; Module-private codegen macros (Tier-1 cacheable, pure, flat)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Threads (ok (val . st)) results sequentially, short-circuiting on (err msg).
+  (defmacro with-ok-st (bnds body)
+    (let ((go (lambda (self bs idx)
+                (if (null bs)
+                  body
+                  (let* ((b (car bs))
+                         (val-sym (car b))
+                         (st-sym (car (cdr b)))
+                         (expr (car (cdr (cdr b))))
+                         (rsym (sym (cat "_wos_r" (str idx)))))
+                    (list 'let (list (list rsym expr))
+                          (list 'if (list 'eq (list 'car rsym) ''err)
+                                rsym
+                                (list 'let* (list (list val-sym (list 'car (list 'cdr rsym)))
+                                                  (list st-sym (list 'cdr (list 'cdr rsym))))
+                                      (self self (cdr bs) (+ idx 1))))))))))
+      (go go bnds 0)))
+
+  ;; Threads (ok val) results sequentially, short-circuiting on (err msg).
+  (defmacro with-ok (bnds body)
+    (let ((go (lambda (self bs idx)
+                (if (null bs)
+                  body
+                  (let* ((b (car bs))
+                         (val-sym (car b))
+                         (expr (car (cdr b)))
+                         (rsym (sym (cat "_wo_r" (str idx)))))
+                    (list 'let (list (list rsym expr))
+                          (list 'if (list 'eq (list 'car rsym) ''err)
+                                rsym
+                                (list 'let (list (list val-sym (list 'cdr rsym)))
+                                      (self self (cdr bs) (+ idx 1))))))))))
+      (go go bnds 0)))
+
+  ;; Threads CState through a sequence of emit-line, :push, and :pop steps.
+  (defmacro emit-lines* (st steps)
+    (let ((go (lambda (self cur xs)
+                (if (null xs)
+                  cur
+                  (let ((s (car xs)))
+                    (cond
+                      ((eq s ':push) (self self (list 'push-indent cur) (cdr xs)))
+                      ((eq s ':pop) (self self (list 'pop-indent cur) (cdr xs)))
+                      (t (self self (list 'emit-line cur s) (cdr xs)))))))))
+      (go go st steps)))
+
+  ;; ---------------------------------------------------------------------------
   ;; Identifier sanitization and exact numeric literal formatting
   ;; ---------------------------------------------------------------------------
 
@@ -462,23 +512,31 @@
            (st1 (cdr rt))
            (ct (c-ty ty))
            (cz (c-zero ty))
-           (one (cond
-                  ((eq ty 'u32) "1u")
-                  ((eq ty 'u64) "1ull")
-                  (t "1")))
+           (one (cond ((eq ty 'u32) "1u") ((eq ty 'u64) "1ull") (t "1")))
            (fault-cond (if (ir/signed-int-ty-p ty)
                          (cat vb " <= 0 || " va " < 0")
-                         (cat vb " == " cz)))
-           (st2 (emit-line st1 (cat ct " " tmp " = " cz ";")))
-           (st3 (emit-line st2 (cat "if (" fault-cond ") {")))
-           (st4 (emit-line (push-indent st3) "_local_err |= 1u;"))
-           (st5 (emit-line st4 (cat tmp " = " cz ";")))
-           (st6 (emit-line (pop-indent st5) (cat "} else if (" va " == " cz ") {")))
-           (st7 (emit-line (push-indent st6) (cat tmp " = " cz ";")))
-           (st8 (emit-line (pop-indent st7) "} else {"))
-           (st9 (emit-line (push-indent st8) (cat tmp " = " one " + ((" va " - " one ") / " vb ");")))
-           (st10 (emit-line (pop-indent st9) "}")))
-      (cons tmp st10)))
+                         (cat vb " == " cz))))
+      (cons tmp
+            (emit-lines* st1
+              ((cat ct " " tmp " = " cz ";")
+               (cat "if (" fault-cond ") {")
+               :push "_local_err |= 1u;"
+               (cat tmp " = " cz ";")
+               :pop (cat "} else if (" va " == " cz ") {")
+               :push (cat tmp " = " cz ";")
+               :pop "} else {"
+               :push (cat tmp " = " one " + ((" va " - " one ") / " vb ");")
+               :pop "}")))))
+
+  ;; Formats a UB-free wrapping integer or fallback binary C11 expression.
+  (def- emit-wrapping-binop ((res-ty sym) (sym-op str) (va str) (vb str) (byte-fallback bool)) -> str
+    (cond
+      ((eq res-ty 'i32) (cat "((int32_t)((uint32_t)" va sym-op "(uint32_t)" vb "))"))
+      ((eq res-ty 'u32) (cat "((uint32_t)(" va sym-op vb "))"))
+      ((eq res-ty 'i64) (cat "((int64_t)((uint64_t)" va sym-op "(uint64_t)" vb "))"))
+      ((eq res-ty 'u64) (cat "((uint64_t)(" va sym-op vb "))"))
+      (byte-fallback (cat "((uint8_t)(" va sym-op vb "))"))
+      (t (cat "(" va sym-op vb ")"))))
 
   ;; Emits a UB-free C11 binary operation into a fresh temp variable.
   (def- emit-binop ((st CState) (res-ty sym) (op sym) (va str) (vb str)) -> (pair sym any)
@@ -496,13 +554,7 @@
          (let* ((ct (c-ty res-ty))
                 (rhs (cond
                        ((or (eq op 'add) (eq op 'sub) (eq op 'mul))
-                        (let ((sym-op (cond ((eq op 'add) " + ") ((eq op 'sub) " - ") (t " * "))))
-                          (cond
-                            ((eq res-ty 'i32) (cat "((int32_t)((uint32_t)" va sym-op "(uint32_t)" vb "))"))
-                            ((eq res-ty 'u32) (cat "((uint32_t)(" va sym-op vb "))"))
-                            ((eq res-ty 'i64) (cat "((int64_t)((uint64_t)" va sym-op "(uint64_t)" vb "))"))
-                            ((eq res-ty 'u64) (cat "((uint64_t)(" va sym-op vb "))"))
-                            (t (cat "(" va sym-op vb ")")))))
+                        (emit-wrapping-binop res-ty (cond ((eq op 'add) " + ") ((eq op 'sub) " - ") (t " * ")) va vb nil))
                        ((eq op 'min)
                         (cond
                           ((eq res-ty 'f32) (cat "alien_min_nan_f32(" va ", " vb ")"))
@@ -514,13 +566,7 @@
                           ((eq res-ty 'f64) (cat "alien_max_nan_f64(" va ", " vb ")"))
                           (t (cat "(" va " > " vb " ? " va " : " vb ")"))))
                        ((or (eq op 'bit-and) (eq op 'bit-or) (eq op 'bit-xor))
-                        (let ((sym-op (cond ((eq op 'bit-and) " & ") ((eq op 'bit-or) " | ") (t " ^ "))))
-                          (cond
-                            ((eq res-ty 'i32) (cat "((int32_t)((uint32_t)" va sym-op "(uint32_t)" vb "))"))
-                            ((eq res-ty 'u32) (cat "((uint32_t)(" va sym-op vb "))"))
-                            ((eq res-ty 'i64) (cat "((int64_t)((uint64_t)" va sym-op "(uint64_t)" vb "))"))
-                            ((eq res-ty 'u64) (cat "((uint64_t)(" va sym-op vb "))"))
-                            (t (cat "((uint8_t)(" va sym-op vb "))")))))
+                        (emit-wrapping-binop res-ty (cond ((eq op 'bit-and) " & ") ((eq op 'bit-or) " | ") (t " ^ ")) va vb t))
                        ((eq op 'shl)
                         (cond
                           ((eq res-ty 'i32) (cat "((int32_t)((uint32_t)" va " << ((uint32_t)" vb " & 31u)))"))
@@ -540,8 +586,7 @@
   (def- emit-float-to-int-cast ((st CState) (dst-ty sym) (src-ty sym) (va str)) -> (pair str CState)
     (let* ((rtr (alloc-tmp st "_tr"))
            (tr (car rtr))
-           (st1 (cdr rtr))
-           (rt (alloc-tmp st1 "_t"))
+           (rt (alloc-tmp (cdr rtr) "_t"))
            (tmp (car rt))
            (st2 (cdr rt))
            (f32-p (eq src-ty 'f32))
@@ -567,22 +612,23 @@
                      ((eq dst-ty 'i32) "2147483647")
                      ((eq dst-ty 'u32) "0xFFFFFFFFu")
                      ((eq dst-ty 'i64) "9223372036854775807ll")
-                     (t "0xFFFFFFFFFFFFFFFFull")))
-           (st3 (emit-line st2 tr-line))
-           (st4 (emit-line st3 (cat ct " " tmp " = " cz ";")))
-           (st5 (emit-line st4 (cat "if (isnan(" tr ")) {")))
-           (st6 (emit-line (push-indent st5) "_local_err |= 1u;"))
-           (st7 (emit-line st6 (cat tmp " = " cz ";")))
-           (st8 (emit-line (pop-indent st7) (cat "} else if (" tr " < " lo-lim ") {")))
-           (st9 (emit-line (push-indent st8) "_local_err |= 1u;"))
-           (st10 (emit-line st9 (cat tmp " = " lo-sat ";")))
-           (st11 (emit-line (pop-indent st10) (cat "} else if (" tr " >= " hi-lim ") {")))
-           (st12 (emit-line (push-indent st11) "_local_err |= 1u;"))
-           (st13 (emit-line st12 (cat tmp " = " hi-sat ";")))
-           (st14 (emit-line (pop-indent st13) "} else {"))
-           (st15 (emit-line (push-indent st14) (cat tmp " = (" ct ")" tr ";")))
-           (st16 (emit-line (pop-indent st15) "}")))
-      (cons tmp st16)))
+                     (t "0xFFFFFFFFFFFFFFFFull"))))
+      (cons tmp
+            (emit-lines* st2
+              (tr-line
+               (cat ct " " tmp " = " cz ";")
+               (cat "if (isnan(" tr ")) {")
+               :push "_local_err |= 1u;"
+               (cat tmp " = " cz ";")
+               :pop (cat "} else if (" tr " < " lo-lim ") {")
+               :push "_local_err |= 1u;"
+               (cat tmp " = " lo-sat ";")
+               :pop (cat "} else if (" tr " >= " hi-lim ") {")
+               :push "_local_err |= 1u;"
+               (cat tmp " = " hi-sat ";")
+               :pop "} else {"
+               :push (cat tmp " = (" ct ")" tr ";")
+               :pop "}")))))
 
   ;; Emits a scalar cast from src-ty to dst-ty into a fresh temp variable.
   (def- emit-cast ((st CState) (dst-ty sym) (src-ty sym) (va str)) -> (pair str CState)
@@ -624,6 +670,24 @@
       ((eq ty 'u64) (cons 'ok (cat "alien_atomic_add_u64(" addr ", " vv ")")))
       (t (cons 'err (cat "emit-c11: unsupported atomic-add type: " (str ty))))))
 
+  ;; Emits a bounds-checked load from global or shared array into a fresh temp variable.
+  (def- emit-checked-load ((st CState) (ty sym) (vi str) (bound-expr str) (arr-expr str)) -> (pair str CState)
+    (let* ((rt (alloc-tmp st "_t"))
+           (tmp (car rt))
+           (st2 (cdr rt))
+           (ct (c-ty ty))
+           (cz (c-zero ty))
+           (p0 (make-indent (cstate-indent st2) ""))
+           (p1 (make-indent (fx+ (cstate-indent st2) 2) ""))
+           (frag (cat p0 ct " " tmp " = " cz ";\n"
+                      p0 "if (" vi " < 0 || " vi " >= " bound-expr ") {\n"
+                      p1 "_local_err |= 1u;\n"
+                      p1 tmp " = " cz ";\n"
+                      p0 "} else {\n"
+                      p1 tmp " = " arr-expr "[" vi "];\n"
+                      p0 "}\n")))
+      (cons tmp (emit-raw st2 frag))))
+
   ;; Evaluates a shuffle-free GIR expression for the current _tid, returning (ok (c-expr . st)) or (err msg).
   (def- emit-expr ((st CState) (e any)) -> (pair sym any)
     (let ((tag (ir/expr-tag e))
@@ -651,135 +715,62 @@
              (cons 'ok (cons (cat "_sl_" sc) st))
              (cons 'err (cat "emit-c11: unknown slice: " sname)))))
         ((eq tag 'e-unop)
-         (let ((ra (emit-expr st (nth 3 e))))
-           (if (eq (car ra) 'err)
-             ra
-             (let* ((va (car (cdr ra)))
-                    (st1 (cdr (cdr ra)))
-                    (rhs (emit-unop-rhs ty (nth 2 e) va)))
-               (cons 'ok (emit-tmp-assign st1 "_t" (c-ty ty) rhs))))))
+         (with-ok-st ((va st1 (emit-expr st (nth 3 e))))
+           (cons 'ok (emit-tmp-assign st1 "_t" (c-ty ty) (emit-unop-rhs ty (nth 2 e) va)))))
         ((eq tag 'e-binop)
-         (let ((ra (emit-expr st (nth 3 e))))
-           (if (eq (car ra) 'err)
-             ra
-             (let ((rb (emit-expr (cdr (cdr ra)) (nth 4 e))))
-               (if (eq (car rb) 'err)
-                 rb
-                 (emit-binop (cdr (cdr rb)) ty (nth 2 e) (car (cdr ra)) (car (cdr rb))))))))
+         (with-ok-st ((va st1 (emit-expr st (nth 3 e)))
+                      (vb st2 (emit-expr st1 (nth 4 e))))
+           (emit-binop st2 ty (nth 2 e) va vb)))
         ((eq tag 'e-fma)
-         (let ((ra (emit-expr st (nth 2 e))))
-           (if (eq (car ra) 'err)
-             ra
-             (let ((rb (emit-expr (cdr (cdr ra)) (nth 3 e))))
-               (if (eq (car rb) 'err)
-                 rb
-                 (let ((rc (emit-expr (cdr (cdr rb)) (nth 4 e))))
-                   (if (eq (car rc) 'err)
-                     rc
-                     (let ((fn (if (eq ty 'f32) "fmaf(" "fma(")))
-                       (cons 'ok
-                             (emit-tmp-assign (cdr (cdr rc)) "_t" (c-ty ty)
-                                              (cat fn (car (cdr ra)) ", " (car (cdr rb)) ", " (car (cdr rc)) ")")))))))))))
+         (with-ok-st ((va st1 (emit-expr st (nth 2 e)))
+                      (vb st2 (emit-expr st1 (nth 3 e)))
+                      (vc st3 (emit-expr st2 (nth 4 e))))
+           (let ((fn (if (eq ty 'f32) "fmaf(" "fma(")))
+             (cons 'ok (emit-tmp-assign st3 "_t" (c-ty ty) (cat fn va ", " vb ", " vc ")"))))))
         ((eq tag 'e-cast)
-         (let ((ra (emit-expr st (nth 3 e))))
-           (if (eq (car ra) 'err)
-             ra
-             (cons 'ok (emit-cast (cdr (cdr ra)) ty (nth 2 e) (car (cdr ra)))))))
+         (with-ok-st ((va st1 (emit-expr st (nth 3 e))))
+           (cons 'ok (emit-cast st1 ty (nth 2 e) va))))
         ((eq tag 'e-select)
-         (let ((rc (emit-expr st (nth 2 e))))
-           (if (eq (car rc) 'err)
-             rc
-             (let ((rt-e (emit-expr (cdr (cdr rc)) (nth 3 e))))
-               (if (eq (car rt-e) 'err)
-                 rt-e
-                 (let ((rf-e (emit-expr (cdr (cdr rt-e)) (nth 4 e))))
-                   (if (eq (car rf-e) 'err)
-                     rf-e
-                     (cons 'ok
-                           (emit-tmp-assign (cdr (cdr rf-e)) "_t" (c-ty ty)
-                                            (cat "(" (car (cdr rc)) " ? " (car (cdr rt-e)) " : " (car (cdr rf-e)) ")"))))))))))
+         (with-ok-st ((vc st1 (emit-expr st (nth 2 e)))
+                      (vt st2 (emit-expr st1 (nth 3 e)))
+                      (vf st3 (emit-expr st2 (nth 4 e))))
+           (cons 'ok (emit-tmp-assign st3 "_t" (c-ty ty) (cat "(" vc " ? " vt " : " vf ")")))))
         ((eq tag 'e-load-global)
          (let* ((sname (nth 2 e))
                 (cname (map-get-or (cstate-slice-cnames st) sname nil)))
            (if (null cname)
              (cons 'err (cat "emit-c11: unknown global slice: " sname))
-             (let ((ri (emit-expr st (nth 3 e))))
-               (if (eq (car ri) 'err)
-                 ri
-                 (let* ((vi (car (cdr ri)))
-                        (st1 (cdr (cdr ri)))
-                        (rt (alloc-tmp st1 "_t"))
-                        (tmp (car rt))
-                        (st2 (cdr rt))
-                        (ct (c-ty ty))
-                        (cz (c-zero ty))
-                        (p0 (make-indent (cstate-indent st2) ""))
-                        (p1 (make-indent (fx+ (cstate-indent st2) 2) ""))
-                        (frag (cat p0 ct " " tmp " = " cz ";\n"
-                                   p0 "if (" vi " < 0 || " vi " >= _sl_" cname ") {\n"
-                                   p1 "_local_err |= 1u;\n"
-                                   p1 tmp " = " cz ";\n"
-                                   p0 "} else {\n"
-                                   p1 tmp " = _sp_" cname "[" vi "];\n"
-                                   p0 "}\n")))
-                   (cons 'ok (cons tmp (emit-raw st2 frag)))))))))
+             (with-ok-st ((vi st1 (emit-expr st (nth 3 e))))
+               (cons 'ok (emit-checked-load st1 ty vi (cat "_sl_" cname) (cat "_sp_" cname)))))))
         ((eq tag 'e-load-shared)
          (let* ((aname (nth 2 e))
                 (cname (map-get-or (cstate-smem-cnames st) aname nil)))
            (if (null cname)
              (cons 'err (cat "emit-c11: unknown shared array: " aname))
-             (let ((ri (emit-expr st (nth 3 e))))
-               (if (eq (car ri) 'err)
-                 ri
-                 (let* ((vi (car (cdr ri)))
-                        (st1 (cdr (cdr ri)))
-                        (cnt (get (cstate-smem-counts st1) aname))
-                        (rt (alloc-tmp st1 "_t"))
-                        (tmp (car rt))
-                        (st2 (cdr rt))
-                        (ct (c-ty ty))
-                        (cz (c-zero ty))
-                        (p0 (make-indent (cstate-indent st2) ""))
-                        (p1 (make-indent (fx+ (cstate-indent st2) 2) ""))
-                        (frag (cat p0 ct " " tmp " = " cz ";\n"
-                                   p0 "if (" vi " < 0 || " vi " >= " (str cnt) ") {\n"
-                                   p1 "_local_err |= 1u;\n"
-                                   p1 tmp " = " cz ";\n"
-                                   p0 "} else {\n"
-                                   p1 tmp " = " cname "[" vi "];\n"
-                                   p0 "}\n")))
-                   (cons 'ok (cons tmp (emit-raw st2 frag)))))))))
+             (with-ok-st ((vi st1 (emit-expr st (nth 3 e))))
+               (cons 'ok (emit-checked-load st1 ty vi (str (get (cstate-smem-counts st1) aname)) cname))))))
         ((eq tag 'e-atomic-add)
          (let ((sname (nth 2 e)))
            (if (not (map-has-p (cstate-slice-cnames st) sname))
              (cons 'err (cat "emit-c11: unknown global slice: " sname))
-             (let ((ri (emit-expr st (nth 3 e))))
-               (if (eq (car ri) 'err)
-                 ri
-                 (let ((rv (emit-expr (cdr (cdr ri)) (nth 4 e))))
-                   (if (eq (car rv) 'err)
-                     rv
-                     (let* ((vi (car (cdr ri)))
-                            (vv (car (cdr rv)))
-                            (st1 (cdr (cdr rv)))
-                            (cname (get (cstate-slice-cnames st1) sname))
-                            (rc (emit-atomic-call ty (cat "&_sp_" cname "[" vi "]") vv)))
-                       (if (eq (car rc) 'err)
-                         rc
-                         (let* ((rt (alloc-tmp st1 "_t"))
-                                (tmp (car rt))
-                                (st2 (cdr rt))
-                                (ct (c-ty ty))
-                                (cz (c-zero ty))
-                                (call (cdr rc))
-                                (st3 (emit-line st2 (cat ct " " tmp " = " cz ";")))
-                                (st4 (emit-line st3 (cat "if (" vi " < 0 || " vi " >= _sl_" cname ") {")))
-                                (st5 (emit-line (push-indent st4) "_local_err |= 1u;"))
-                                (st6 (emit-line st5 (cat tmp " = " cz ";")))
-                                (st7 (emit-line (pop-indent st6) "} else {"))
-                                (st8 (emit-line (push-indent st7) (cat tmp " = " call ";")))
-                                (st9 (emit-line (pop-indent st8) "}")))
-                           (cons 'ok (cons tmp st9))))))))))))
+             (with-ok-st ((vi st0 (emit-expr st (nth 3 e)))
+                          (vv st1 (emit-expr st0 (nth 4 e))))
+               (let ((cname (get (cstate-slice-cnames st1) sname)))
+                 (with-ok ((call (emit-atomic-call ty (cat "&_sp_" cname "[" vi "]") vv)))
+                   (let* ((rt (alloc-tmp st1 "_t"))
+                          (tmp (car rt))
+                          (ct (c-ty ty))
+                          (cz (c-zero ty)))
+                     (cons 'ok
+                           (cons tmp
+                                 (emit-lines* (cdr rt)
+                                   ((cat ct " " tmp " = " cz ";")
+                                    (cat "if (" vi " < 0 || " vi " >= _sl_" cname ") {")
+                                    :push "_local_err |= 1u;"
+                                    (cat tmp " = " cz ";")
+                                    :pop "} else {"
+                                    :push (cat tmp " = " call ";")
+                                    :pop "}")))))))))))
         (t (cons 'err (cat "emit-c11: unsupported expression tag: " (str tag)))))))
 
   ;; ---------------------------------------------------------------------------
@@ -807,37 +798,31 @@
                      p1 "if (!_done[_tid]) {\n"))
            (st9 (cstate-with-indent
                   (cstate-with-lines (cstate-with-n-tmp st0 (fx+ n0 3)) (cons hdr (cstate-lines st0)))
-                  (fx+ ind 4)))
-           (rv (emit-expr st9 val-e)))
-      (if (eq (car rv) 'err)
-        rv
-        (let ((rd (emit-expr (cdr (cdr rv)) dm-e)))
-          (if (eq (car rd) 'err)
-            rd
-            (let* ((st10 (cdr (cdr rd)))
-                   (src-calc (if (eq tag 'e-shfl-down)
-                               (cat p2 "uint32_t _delta = " dbuf "[_tid] & 31u;\n"
-                                    p2 "uint32_t _raw = _lane + _delta;\n"
-                                    p2 "uint32_t _src = (_raw >= 32u) ? _lane : _raw;\n")
-                               (cat p2 "uint32_t _mask = " dbuf "[_tid] & 31u;\n"
-                                    p2 "uint32_t _src = _lane ^ _mask;\n")))
-                   (tail (cat p2 vbuf "[_tid] = " (car (cdr rv)) ";\n"
-                              p2 dbuf "[_tid] = (uint32_t)" (car (cdr rd)) ";\n"
-                              p1 "} else {\n"
-                              p2 vbuf "[_tid] = " cz ";\n"
-                              p2 dbuf "[_tid] = 0u;\n"
-                              p1 "}\n"
-                              p0 "}\n"
-                              p0 "for (uint32_t _tid = 0u; _tid < " bdim-s "; ++_tid) {\n"
-                              p1 "if (!_done[_tid]) {\n"
-                              p2 "uint32_t _lane = _tid & 31u;\n"
-                              p2 "uint32_t _wbase = _tid - _lane;\n"
-                              src-calc
-                              p2 obuf "[_tid] = (_wbase + _src < " bdim-s ") ? " vbuf "[_wbase + _src] : " vbuf "[_tid];\n"
-                              p1 "}\n"
-                              p0 "}\n"))
-                   (st26 (cstate-with-indent (emit-raw st10 tail) ind)))
-              (cons 'ok (cons (list 'e-tmp ty obuf) st26))))))))
+                  (fx+ ind 4))))
+      (with-ok-st ((vv st9b (emit-expr st9 val-e))
+                   (vd st10 (emit-expr st9b dm-e)))
+        (let* ((src-calc (if (eq tag 'e-shfl-down)
+                           (cat p2 "uint32_t _delta = " dbuf "[_tid] & 31u;\n"
+                                p2 "uint32_t _raw = _lane + _delta;\n"
+                                p2 "uint32_t _src = (_raw >= 32u) ? _lane : _raw;\n")
+                           (cat p2 "uint32_t _mask = " dbuf "[_tid] & 31u;\n"
+                                p2 "uint32_t _src = _lane ^ _mask;\n")))
+               (tail (cat p2 vbuf "[_tid] = " vv ";\n"
+                          p2 dbuf "[_tid] = (uint32_t)" vd ";\n"
+                          p1 "} else {\n"
+                          p2 vbuf "[_tid] = " cz ";\n"
+                          p2 dbuf "[_tid] = 0u;\n"
+                          p1 "}\n"
+                          p0 "}\n"
+                          p0 "for (uint32_t _tid = 0u; _tid < " bdim-s "; ++_tid) {\n"
+                          p1 "if (!_done[_tid]) {\n"
+                          p2 "uint32_t _lane = _tid & 31u;\n"
+                          p2 "uint32_t _wbase = _tid - _lane;\n"
+                          src-calc
+                          p2 obuf "[_tid] = (_wbase + _src < " bdim-s ") ? " vbuf "[_wbase + _src] : " vbuf "[_tid];\n"
+                          p1 "}\n"
+                          p0 "}\n")))
+          (cons 'ok (cons (list 'e-tmp ty obuf) (cstate-with-indent (emit-raw st10 tail) ind)))))))
 
   ;; Hoists all warp-shuffle subexpressions out of e at uniform level, returning (ok (e2 . st2)).
   (def- hoist-shfl-expr ((st CState) (e any)) -> (pair sym any)
@@ -847,76 +832,55 @@
             (ty (ir/expr-ty e)))
         (cond
           ((or (eq tag 'e-shfl-down) (eq tag 'e-shfl-xor))
-           (let ((rv (hoist-shfl-expr st (nth 2 e))))
-             (if (eq (car rv) 'err)
-               rv
-               (let ((rd (hoist-shfl-expr (cdr (cdr rv)) (nth 3 e))))
-                 (if (eq (car rd) 'err)
-                   rd
-                   (emit-hoisted-shfl (cdr (cdr rd)) tag ty (car (cdr rv)) (car (cdr rd))))))))
+           (with-ok-st ((v2 st1 (hoist-shfl-expr st (nth 2 e)))
+                        (d2 st2 (hoist-shfl-expr st1 (nth 3 e))))
+             (emit-hoisted-shfl st2 tag ty v2 d2)))
           ((eq tag 'e-unop)
-           (let ((ra (hoist-shfl-expr st (nth 3 e))))
-             (if (eq (car ra) 'err)
-               ra
-               (cons 'ok (cons (ir/e-unop ty (nth 2 e) (car (cdr ra))) (cdr (cdr ra)))))))
+           (with-ok-st ((a2 st1 (hoist-shfl-expr st (nth 3 e))))
+             (cons 'ok (cons (ir/e-unop ty (nth 2 e) a2) st1))))
           ((eq tag 'e-binop)
-           (let ((ra (hoist-shfl-expr st (nth 3 e))))
-             (if (eq (car ra) 'err)
-               ra
-               (let ((rb (hoist-shfl-expr (cdr (cdr ra)) (nth 4 e))))
-                 (if (eq (car rb) 'err)
-                   rb
-                   (cons 'ok (cons (ir/e-binop ty (nth 2 e) (car (cdr ra)) (car (cdr rb))) (cdr (cdr rb)))))))))
+           (with-ok-st ((a2 st1 (hoist-shfl-expr st (nth 3 e)))
+                        (b2 st2 (hoist-shfl-expr st1 (nth 4 e))))
+             (cons 'ok (cons (ir/e-binop ty (nth 2 e) a2 b2) st2))))
           ((eq tag 'e-fma)
-           (let ((ra (hoist-shfl-expr st (nth 2 e))))
-             (if (eq (car ra) 'err)
-               ra
-               (let ((rb (hoist-shfl-expr (cdr (cdr ra)) (nth 3 e))))
-                 (if (eq (car rb) 'err)
-                   rb
-                   (let ((rc (hoist-shfl-expr (cdr (cdr rb)) (nth 4 e))))
-                     (if (eq (car rc) 'err)
-                       rc
-                       (cons 'ok (cons (ir/e-fma ty (car (cdr ra)) (car (cdr rb)) (car (cdr rc))) (cdr (cdr rc)))))))))))
+           (with-ok-st ((a2 st1 (hoist-shfl-expr st (nth 2 e)))
+                        (b2 st2 (hoist-shfl-expr st1 (nth 3 e)))
+                        (c2 st3 (hoist-shfl-expr st2 (nth 4 e))))
+             (cons 'ok (cons (ir/e-fma ty a2 b2 c2) st3))))
           ((eq tag 'e-cast)
-           (let ((ra (hoist-shfl-expr st (nth 3 e))))
-             (if (eq (car ra) 'err)
-               ra
-               (cons 'ok (cons (ir/e-cast ty (nth 2 e) (car (cdr ra))) (cdr (cdr ra)))))))
+           (with-ok-st ((a2 st1 (hoist-shfl-expr st (nth 3 e))))
+             (cons 'ok (cons (ir/e-cast ty (nth 2 e) a2) st1))))
           ((eq tag 'e-select)
-           (let ((rc (hoist-shfl-expr st (nth 2 e))))
-             (if (eq (car rc) 'err)
-               rc
-               (let ((rt (hoist-shfl-expr (cdr (cdr rc)) (nth 3 e))))
-                 (if (eq (car rt) 'err)
-                   rt
-                   (let ((rf (hoist-shfl-expr (cdr (cdr rt)) (nth 4 e))))
-                     (if (eq (car rf) 'err)
-                       rf
-                       (cons 'ok (cons (ir/e-select ty (car (cdr rc)) (car (cdr rt)) (car (cdr rf))) (cdr (cdr rf)))))))))))
+           (with-ok-st ((c2 st1 (hoist-shfl-expr st (nth 2 e)))
+                        (t2 st2 (hoist-shfl-expr st1 (nth 3 e)))
+                        (f2 st3 (hoist-shfl-expr st2 (nth 4 e))))
+             (cons 'ok (cons (ir/e-select ty c2 t2 f2) st3))))
           ((eq tag 'e-load-global)
-           (let ((ri (hoist-shfl-expr st (nth 3 e))))
-             (if (eq (car ri) 'err)
-               ri
-               (cons 'ok (cons (ir/e-load-global ty (nth 2 e) (car (cdr ri))) (cdr (cdr ri)))))))
+           (with-ok-st ((i2 st1 (hoist-shfl-expr st (nth 3 e))))
+             (cons 'ok (cons (ir/e-load-global ty (nth 2 e) i2) st1))))
           ((eq tag 'e-load-shared)
-           (let ((ri (hoist-shfl-expr st (nth 3 e))))
-             (if (eq (car ri) 'err)
-               ri
-               (cons 'ok (cons (ir/e-load-shared ty (nth 2 e) (car (cdr ri))) (cdr (cdr ri)))))))
+           (with-ok-st ((i2 st1 (hoist-shfl-expr st (nth 3 e))))
+             (cons 'ok (cons (ir/e-load-shared ty (nth 2 e) i2) st1))))
           ((eq tag 'e-atomic-add)
-           (let ((ri (hoist-shfl-expr st (nth 3 e))))
-             (if (eq (car ri) 'err)
-               ri
-               (let ((rv (hoist-shfl-expr (cdr (cdr ri)) (nth 4 e))))
-                 (if (eq (car rv) 'err)
-                   rv
-                   (cons 'ok (cons (ir/e-atomic-add ty (nth 2 e) (car (cdr ri)) (car (cdr rv))) (cdr (cdr rv)))))))))
+           (with-ok-st ((i2 st1 (hoist-shfl-expr st (nth 3 e)))
+                        (v2 st2 (hoist-shfl-expr st1 (nth 4 e))))
+             (cons 'ok (cons (ir/e-atomic-add ty (nth 2 e) i2 v2) st2))))
           (t (cons 'ok (cons e st)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Statement emission (divergent inside _tid loop and uniform coalesced level)
   ;; ---------------------------------------------------------------------------
+
+  ;; Emits a bounds-checked store into a global or shared array.
+  (def- emit-checked-store ((st CState) (vi str) (vv str) (bound-expr str) (arr-expr str)) -> CState
+    (let* ((p0 (make-indent (cstate-indent st) ""))
+           (p1 (make-indent (fx+ (cstate-indent st) 2) ""))
+           (frag (cat p0 "if (" vi " < 0 || " vi " >= " bound-expr ") {\n"
+                      p1 "_local_err |= 1u;\n"
+                      p0 "} else {\n"
+                      p1 arr-expr "[" vi "] = " vv ";\n"
+                      p0 "}\n")))
+      (emit-raw st frag)))
 
   ;; Emits a single shuffle-free simple statement inside an active _tid loop.
   (def- emit-simple-in-loop ((st CState) (s any)) -> (pair sym any)
@@ -927,80 +891,40 @@
                 (cname (map-get-or (cstate-local-cnames st) name nil)))
            (if (null cname)
              (cons 'err (cat "emit-c11: unknown local variable: " name))
-             (let ((rv (emit-expr st (nth 3 s))))
-               (if (eq (car rv) 'err)
-                 rv
-                 (cons 'ok (emit-line (cdr (cdr rv)) (cat cname "[_tid] = " (car (cdr rv)) ";"))))))))
+             (with-ok-st ((vv st1 (emit-expr st (nth 3 s))))
+               (cons 'ok (emit-line st1 (cat cname "[_tid] = " vv ";")))))))
         ((eq tag 's-store-global)
          (let* ((sname (nth 1 s))
                 (cname (map-get-or (cstate-slice-cnames st) sname nil)))
            (if (null cname)
              (cons 'err (cat "emit-c11: unknown global slice: " sname))
-             (let ((ri (emit-expr st (nth 3 s))))
-               (if (eq (car ri) 'err)
-                 ri
-                 (let ((rv (emit-expr (cdr (cdr ri)) (nth 4 s))))
-                   (if (eq (car rv) 'err)
-                     rv
-                     (let* ((vi (car (cdr ri)))
-                            (vv (car (cdr rv)))
-                            (st1 (cdr (cdr rv)))
-                            (p0 (make-indent (cstate-indent st1) ""))
-                            (p1 (make-indent (fx+ (cstate-indent st1) 2) ""))
-                            (frag (cat p0 "if (" vi " < 0 || " vi " >= _sl_" cname ") {\n"
-                                       p1 "_local_err |= 1u;\n"
-                                       p0 "} else {\n"
-                                       p1 "_sp_" cname "[" vi "] = " vv ";\n"
-                                       p0 "}\n")))
-                       (cons 'ok (emit-raw st1 frag))))))))))
+             (with-ok-st ((vi st0 (emit-expr st (nth 3 s)))
+                          (vv st1 (emit-expr st0 (nth 4 s))))
+               (cons 'ok (emit-checked-store st1 vi vv (cat "_sl_" cname) (cat "_sp_" cname)))))))
         ((eq tag 's-store-shared)
          (let* ((aname (nth 1 s))
                 (cname (map-get-or (cstate-smem-cnames st) aname nil)))
            (if (null cname)
              (cons 'err (cat "emit-c11: unknown shared array: " aname))
-             (let ((ri (emit-expr st (nth 3 s))))
-               (if (eq (car ri) 'err)
-                 ri
-                 (let ((rv (emit-expr (cdr (cdr ri)) (nth 4 s))))
-                   (if (eq (car rv) 'err)
-                     rv
-                     (let* ((vi (car (cdr ri)))
-                            (vv (car (cdr rv)))
-                            (st1 (cdr (cdr rv)))
-                            (cnt (get (cstate-smem-counts st1) aname))
-                            (p0 (make-indent (cstate-indent st1) ""))
-                            (p1 (make-indent (fx+ (cstate-indent st1) 2) ""))
-                            (frag (cat p0 "if (" vi " < 0 || " vi " >= " (str cnt) ") {\n"
-                                       p1 "_local_err |= 1u;\n"
-                                       p0 "} else {\n"
-                                       p1 cname "[" vi "] = " vv ";\n"
-                                       p0 "}\n")))
-                       (cons 'ok (emit-raw st1 frag))))))))))
+             (with-ok-st ((vi st0 (emit-expr st (nth 3 s)))
+                          (vv st1 (emit-expr st0 (nth 4 s))))
+               (cons 'ok (emit-checked-store st1 vi vv (str (get (cstate-smem-counts st1) aname)) cname))))))
         ((eq tag 's-atomic-add-void)
          (let ((sname (nth 1 s))
                (ty (nth 2 s)))
            (if (not (map-has-p (cstate-slice-cnames st) sname))
              (cons 'err (cat "emit-c11: unknown global slice: " sname))
-             (let ((ri (emit-expr st (nth 3 s))))
-               (if (eq (car ri) 'err)
-                 ri
-                 (let ((rv (emit-expr (cdr (cdr ri)) (nth 4 s))))
-                   (if (eq (car rv) 'err)
-                     rv
-                     (let* ((vi (car (cdr ri)))
-                            (vv (car (cdr rv)))
-                            (st1 (cdr (cdr rv)))
-                            (cname (get (cstate-slice-cnames st1) sname))
-                            (rc (emit-atomic-call ty (cat "&_sp_" cname "[" vi "]") vv)))
-                       (if (eq (car rc) 'err)
-                         rc
-                         (let* ((call (cdr rc))
-                                (st2 (emit-line st1 (cat "if (" vi " < 0 || " vi " >= _sl_" cname ") {")))
-                                (st3 (emit-line (push-indent st2) "_local_err |= 1u;"))
-                                (st4 (emit-line (pop-indent st3) "} else {"))
-                                (st5 (emit-line (push-indent st4) (cat "(void)" call ";")))
-                                (st6 (emit-line (pop-indent st5) "}")))
-                           (cons 'ok st6)))))))))))
+             (with-ok-st ((vi st0 (emit-expr st (nth 3 s)))
+                          (vv st1 (emit-expr st0 (nth 4 s))))
+               (let ((cname (get (cstate-slice-cnames st1) sname)))
+                 (with-ok ((call (emit-atomic-call ty (cat "&_sp_" cname "[" vi "]") vv)))
+                   (cons 'ok
+                         (emit-lines* st1
+                           ((cat "if (" vi " < 0 || " vi " >= _sl_" cname ") {")
+                            :push "_local_err |= 1u;"
+                            :pop "} else {"
+                            :push (cat "(void)" call ";")
+                            :pop "}")))))))))
         ((eq tag 's-cp-async)
          (let ((aname (nth 1 s))
                (sname (nth 4 s)))
@@ -1010,43 +934,35 @@
              ((not (map-has-p (cstate-slice-cnames st) sname))
               (cons 'err (cat "emit-c11: unknown global slice in cp-async: " sname)))
              (t
-              (let ((rsi (emit-expr st (nth 3 s))))
-                (if (eq (car rsi) 'err)
-                  rsi
-                  (let ((rgi (emit-expr (cdr (cdr rsi)) (nth 5 s))))
-                    (if (eq (car rgi) 'err)
-                      rgi
-                      (let* ((vsi (car (cdr rsi)))
-                             (vgi (car (cdr rgi)))
-                             (st1 (cdr (cdr rgi)))
-                             (scname (get (cstate-smem-cnames st1) aname))
-                             (scnt (get (cstate-smem-counts st1) aname))
-                             (gcname (get (cstate-slice-cnames st1) sname))
-                             ;; A global OOB with an in-bounds smem slot zero-fills that slot,
-                             ;; matching ptx_emit and simt_sim; an smem OOB writes nothing.
-                             (st2 (emit-line st1 (cat "if (" vsi " < 0 || " vsi " >= " (str scnt) ") {")))
-                             (st3 (emit-line (push-indent st2) "_local_err |= 1u;"))
-                             (st3b (emit-line (pop-indent st3) (cat "} else if (" vgi " < 0 || " vgi " >= _sl_" gcname ") {")))
-                             (st3c (emit-line (push-indent st3b) "_local_err |= 1u;"))
-                             (st3d (emit-line st3c (cat scname "[" vsi "] = " (c-zero (nth 2 s)) ";")))
-                             (st4 (emit-line (pop-indent st3d) "} else {"))
-                             (st5 (emit-line (push-indent st4) (cat scname "[" vsi "] = _sp_" gcname "[" vgi "];")))
-                             (st6 (emit-line (pop-indent st5) "}")))
-                        (cons 'ok st6))))))))))
+              (with-ok-st ((vsi st0 (emit-expr st (nth 3 s)))
+                           (vgi st1 (emit-expr st0 (nth 5 s))))
+                (let ((scname (get (cstate-smem-cnames st1) aname))
+                      (scnt (get (cstate-smem-counts st1) aname))
+                      (gcname (get (cstate-slice-cnames st1) sname)))
+                  ;; A global OOB with an in-bounds smem slot zero-fills that slot,
+                  ;; matching ptx_emit and simt_sim; an smem OOB writes nothing.
+                  (cons 'ok
+                        (emit-lines* st1
+                          ((cat "if (" vsi " < 0 || " vsi " >= " (str scnt) ") {")
+                           :push "_local_err |= 1u;"
+                           :pop (cat "} else if (" vgi " < 0 || " vgi " >= _sl_" gcname ") {")
+                           :push "_local_err |= 1u;"
+                           (cat scname "[" vsi "] = " (c-zero (nth 2 s)) ";")
+                           :pop "} else {"
+                           :push (cat scname "[" vsi "] = _sp_" gcname "[" vgi "];")
+                           :pop "}")))))))))
         ((eq tag 's-return)
-         (let* ((st1 (emit-line st "_done[_tid] = 1u;"))
-                (st2 (emit-line st1 (cat "goto " (cstate-loop-lbl st1) ";"))))
-           (cons 'ok (cstate-with-loop-ret-used st2 t))))
+         (cons 'ok (cstate-with-loop-ret-used
+                     (emit-lines* st ("_done[_tid] = 1u;" (cat "goto " (cstate-loop-lbl st) ";")))
+                     t)))
         (t (cons 'err (cat "emit-c11: unsupported simple statement: " (str tag)))))))
 
   ;; Emits a list of statements inside a divergent _tid loop body.
   (def- emit-stmts-div ((st CState) (ss (list any))) -> (pair sym any)
     (if (null ss)
       (cons 'ok st)
-      (let ((r (emit-stmt-div st (car ss))))
-        (if (eq (car r) 'err)
-          r
-          (emit-stmts-div (cdr r) (cdr ss))))))
+      (with-ok ((st1 (emit-stmt-div st (car ss))))
+        (emit-stmts-div st1 (cdr ss)))))
 
   ;; Emits a single statement inside a divergent _tid loop body.
   (def- emit-stmt-div ((st CState) (s any)) -> (pair sym any)
@@ -1059,37 +975,20 @@
         ((eq tag 's-mma-m16n8k16)
          (cons 'err "emit-c11: s-mma-m16n8k16 is not permitted inside divergent control flow"))
         ((eq tag 's-if)
-         (let ((rc (emit-expr st (nth 1 s))))
-           (if (eq (car rc) 'err)
-             rc
-             (let* ((vc (car (cdr rc)))
-                    (st1 (cdr (cdr rc)))
-                    (then-ss (nth 2 s))
-                    (else-ss (nth 3 s))
-                    (st2 (emit-line st1 (cat "if (" vc ") {")))
-                    (rt (emit-stmts-div (push-indent st2) then-ss)))
-               (if (eq (car rt) 'err)
-                 rt
-                 (let ((st3 (pop-indent (cdr rt))))
-                   (if (null else-ss)
-                     (cons 'ok (emit-line st3 "}"))
-                     (let* ((st4 (emit-line st3 "} else {"))
-                            (re (emit-stmts-div (push-indent st4) else-ss)))
-                       (if (eq (car re) 'err)
-                         re
-                         (cons 'ok (emit-line (pop-indent (cdr re)) "}")))))))))))
+         (with-ok-st ((vc st1 (emit-expr st (nth 1 s))))
+           (let ((then-ss (nth 2 s))
+                 (else-ss (nth 3 s)))
+             (with-ok ((st-t (emit-stmts-div (push-indent (emit-line st1 (cat "if (" vc ") {"))) then-ss)))
+               (let ((st3 (pop-indent st-t)))
+                 (if (null else-ss)
+                   (cons 'ok (emit-line st3 "}"))
+                   (with-ok ((st-e (emit-stmts-div (push-indent (emit-line st3 "} else {")) else-ss)))
+                     (cons 'ok (emit-line (pop-indent st-e) "}")))))))))
         ((eq tag 's-while)
-         (let* ((st1 (emit-line st "while (!_done[_tid]) {"))
-                (rc (emit-expr (push-indent st1) (nth 1 s))))
-           (if (eq (car rc) 'err)
-             rc
-             (let* ((vc (car (cdr rc)))
-                    (st2 (cdr (cdr rc)))
-                    (st3 (emit-line st2 (cat "if (!" vc ") break;")))
-                    (rb (emit-stmts-div st3 (nth 2 s))))
-               (if (eq (car rb) 'err)
-                 rb
-                 (cons 'ok (emit-line (pop-indent (cdr rb)) "}")))))))
+         (let ((st1 (push-indent (emit-line st "while (!_done[_tid]) {"))))
+           (with-ok-st ((vc st2 (emit-expr st1 (nth 1 s))))
+             (with-ok ((st3 (emit-stmts-div (emit-line st2 (cat "if (!" vc ") break;")) (nth 2 s))))
+               (cons 'ok (emit-line (pop-indent st3) "}"))))))
         (t
          (if (simple-stmt-has-shfl-p s)
            (cons 'err "emit-c11: warp shuffle is not permitted inside divergent control flow")
@@ -1102,42 +1001,23 @@
       (let ((tag (ir/stmt-tag s)))
         (cond
           ((or (eq tag 's-let) (eq tag 's-set))
-           (let ((rh (hoist-shfl-expr st (nth 3 s))))
-             (if (eq (car rh) 'err)
-               rh
-               (let* ((e2 (car (cdr rh)))
-                      (st1 (cdr (cdr rh)))
-                      (s2 (if (eq tag 's-let)
-                            (ir/s-let (nth 1 s) (nth 2 s) e2)
-                            (ir/s-set (nth 1 s) (nth 2 s) e2))))
-                 (emit-simple-in-loop (ensure-loop-open st1) s2)))))
+           (with-ok-st ((e2 st1 (hoist-shfl-expr st (nth 3 s))))
+             (let ((s2 (if (eq tag 's-let)
+                         (ir/s-let (nth 1 s) (nth 2 s) e2)
+                         (ir/s-set (nth 1 s) (nth 2 s) e2))))
+               (emit-simple-in-loop (ensure-loop-open st1) s2))))
           ((or (eq tag 's-store-global) (eq tag 's-store-shared) (eq tag 's-atomic-add-void))
-           (let ((ri (hoist-shfl-expr st (nth 3 s))))
-             (if (eq (car ri) 'err)
-               ri
-               (let ((rv (hoist-shfl-expr (cdr (cdr ri)) (nth 4 s))))
-                 (if (eq (car rv) 'err)
-                   rv
-                   (let* ((i2 (car (cdr ri)))
-                          (v2 (car (cdr rv)))
-                          (st1 (cdr (cdr rv)))
-                          (s2 (cond
-                                ((eq tag 's-store-global) (ir/s-store-global (nth 1 s) (nth 2 s) i2 v2))
-                                ((eq tag 's-store-shared) (ir/s-store-shared (nth 1 s) (nth 2 s) i2 v2))
-                                (t (ir/s-atomic-add-void (nth 1 s) (nth 2 s) i2 v2)))))
-                     (emit-simple-in-loop (ensure-loop-open st1) s2)))))))
+           (with-ok-st ((i2 st0 (hoist-shfl-expr st (nth 3 s)))
+                        (v2 st1 (hoist-shfl-expr st0 (nth 4 s))))
+             (let ((s2 (cond
+                         ((eq tag 's-store-global) (ir/s-store-global (nth 1 s) (nth 2 s) i2 v2))
+                         ((eq tag 's-store-shared) (ir/s-store-shared (nth 1 s) (nth 2 s) i2 v2))
+                         (t (ir/s-atomic-add-void (nth 1 s) (nth 2 s) i2 v2)))))
+               (emit-simple-in-loop (ensure-loop-open st1) s2))))
           ((eq tag 's-cp-async)
-           (let ((ri (hoist-shfl-expr st (nth 3 s))))
-             (if (eq (car ri) 'err)
-               ri
-               (let ((rg (hoist-shfl-expr (cdr (cdr ri)) (nth 5 s))))
-                 (if (eq (car rg) 'err)
-                   rg
-                   (let* ((i2 (car (cdr ri)))
-                          (g2 (car (cdr rg)))
-                          (st1 (cdr (cdr rg)))
-                          (s2 (ir/s-cp-async (nth 1 s) (nth 2 s) i2 (nth 4 s) g2)))
-                     (emit-simple-in-loop (ensure-loop-open st1) s2)))))))
+           (with-ok-st ((i2 st0 (hoist-shfl-expr st (nth 3 s)))
+                        (g2 st1 (hoist-shfl-expr st0 (nth 5 s))))
+             (emit-simple-in-loop (ensure-loop-open st1) (ir/s-cp-async (nth 1 s) (nth 2 s) i2 (nth 4 s) g2))))
           (t (emit-simple-in-loop (ensure-loop-open st) s))))))
 
   ;; Emits a search for the first active lane (!_done[_k]), returning (act-var . st).
@@ -1145,61 +1025,41 @@
     (let* ((ra (alloc-tmp st "_act"))
            (act-var (car ra))
            (st1 (cdr ra))
-           (bdim-s (cat (str (cstate-bdim st1)) "u"))
-           (st2 (emit-line st1 (cat "uint32_t " act-var " = " bdim-s ";")))
-           (st3 (emit-line st2 (cat "for (uint32_t _k = 0u; _k < " bdim-s "; ++_k) { if (!_done[_k]) { " act-var " = _k; break; } }"))))
-      (cons act-var st3)))
+           (bdim-s (cat (str (cstate-bdim st1)) "u")))
+      (cons act-var
+            (emit-lines* st1
+              ((cat "uint32_t " act-var " = " bdim-s ";")
+               (cat "for (uint32_t _k = 0u; _k < " bdim-s "; ++_k) { if (!_done[_k]) { " act-var " = _k; break; } }"))))))
 
   ;; Evaluates a uniform boolean condition at active lane act-var into a fresh uint8_t variable.
   (def- emit-uniform-cond ((st CState) (cond-e any) (act-var str)) -> (pair sym any)
-    (let* ((st0 (ensure-loop-closed st))
-           (rh (hoist-shfl-expr st0 cond-e)))
-      (if (eq (car rh) 'err)
-        rh
-        (let* ((c2 (car (cdr rh)))
-               (st1 (cdr (cdr rh)))
-               (ru (alloc-tmp st1 "_uc"))
-               (uvar (car ru))
-               (st2 (cdr ru))
-               (st3 (emit-line st2 (cat "uint8_t " uvar " = 0u;")))
-               (st4 (emit-line st3 "{"))
-               (st5 (emit-line (push-indent st4) (cat "uint32_t _tid = " act-var ";")))
-               (st6 (emit-line st5 "(void)_tid;"))
-               (rc (emit-expr st6 c2)))
-          (if (eq (car rc) 'err)
-            rc
-            (let* ((vc (car (cdr rc)))
-                   (st7 (cdr (cdr rc)))
-                   (st8 (emit-line st7 (cat uvar " = " vc ";")))
-                   (st9 (emit-line (pop-indent st8) "}")))
-              (cons 'ok (cons uvar st9))))))))
+    (with-ok-st ((c2 st1 (hoist-shfl-expr (ensure-loop-closed st) cond-e)))
+      (let* ((ru (alloc-tmp st1 "_uc"))
+             (uvar (car ru))
+             (st6 (emit-lines* (cdr ru)
+                    ((cat "uint8_t " uvar " = 0u;")
+                     "{"
+                     :push (cat "uint32_t _tid = " act-var ";")
+                     "(void)_tid;"))))
+        (with-ok-st ((vc st7 (emit-expr st6 c2)))
+          (cons 'ok (cons uvar (emit-lines* st7 ((cat uvar " = " vc ";") :pop "}"))))))))
 
   ;; Evaluates a list of expressions into per-lane C arrays of type ty, returning (ok (arr-names . st)).
   (def- emit-mma-eval-arrs ((st CState) (es (list any)) (ty sym) (prefix str) (acc (list str))) -> (pair sym any)
     (if (null es)
       (cons 'ok (cons (reverse acc) st))
-      (let ((rh (hoist-shfl-expr st (car es))))
-        (if (eq (car rh) 'err)
-          rh
-          (let* ((e2 (car (cdr rh)))
-                 (st1 (cdr (cdr rh)))
-                 (ra (alloc-tmp st1 prefix))
-                 (aname (car ra))
-                 (st2 (cdr ra))
-                 (bdim-s (cat (str (cstate-bdim st2)) "u"))
-                 (ct (c-ty ty))
-                 (cz (c-zero ty))
-                 (st3 (emit-line st2 (cat ct " " aname "[" bdim-s "];")))
-                 (st4 (emit-line st3 (cat "for (uint32_t _tid = 0u; _tid < " bdim-s "; ++_tid) {")))
-                 (st5 (emit-line (push-indent st4) (cat "if (_done[_tid]) { " aname "[_tid] = " cz "; continue; }")))
-                 (re (emit-expr st5 e2)))
-            (if (eq (car re) 'err)
-              re
-              (let* ((ve (car (cdr re)))
-                     (st6 (cdr (cdr re)))
-                     (st7 (emit-line st6 (cat aname "[_tid] = " ve ";")))
-                     (st8 (emit-line (pop-indent st7) "}")))
-                (emit-mma-eval-arrs st8 (cdr es) ty prefix (cons aname acc)))))))))
+      (with-ok-st ((e2 st1 (hoist-shfl-expr st (car es))))
+        (let* ((ra (alloc-tmp st1 prefix))
+               (aname (car ra))
+               (st2 (cdr ra))
+               (bdim-s (cat (str (cstate-bdim st2)) "u"))
+               (st5 (emit-lines* st2
+                      ((cat (c-ty ty) " " aname "[" bdim-s "];")
+                       (cat "for (uint32_t _tid = 0u; _tid < " bdim-s "; ++_tid) {")
+                       :push (cat "if (_done[_tid]) { " aname "[_tid] = " (c-zero ty) "; continue; }")))))
+          (with-ok-st ((ve st6 (emit-expr st5 e2)))
+            (emit-mma-eval-arrs (emit-lines* st6 ((cat aname "[_tid] = " ve ";") :pop "}"))
+                                (cdr es) ty prefix (cons aname acc)))))))
 
   ;; Resolves 4 local variable C names for s-mma-m16n8k16 outputs.
   (def- resolve-mma-c-dvars ((st CState) (dvars (list str)) (acc (list str))) -> (pair sym any)
@@ -1217,50 +1077,37 @@
            (bdim (cstate-bdim st0)))
       (if (not (fx= (fxand bdim 31) 0))
         (cons 'err "emit-c11: s-mma-m16n8k16 requires block size to be a multiple of 32")
-        (let ((rd (resolve-mma-c-dvars st0 d-vars nil)))
-          (if (eq (car rd) 'err)
-            rd
-            (let ((ra (emit-mma-eval-arrs st0 a-es 'u32 "_mma_a" nil)))
-              (if (eq (car ra) 'err)
-                ra
-                (let ((rb (emit-mma-eval-arrs (cdr (cdr ra)) b-es 'u32 "_mma_b" nil)))
-                  (if (eq (car rb) 'err)
-                    rb
-                    (let ((rc (emit-mma-eval-arrs (cdr (cdr rb)) c-es 'f32 "_mma_c" nil)))
-                      (if (eq (car rc) 'err)
-                        rc
-                        (let* ((as (car (cdr ra)))
-                               (bs (car (cdr rb)))
-                               (cs (car (cdr rc)))
-                               (ds (cdr rd))
-                               (s0 (cdr (cdr rc)))
-                               (bdim-s (cat (str bdim) "u"))
-                               (s1 (emit-line s0 (cat "for (uint32_t _wb = 0u; _wb < " bdim-s "; _wb += 32u) {")))
-                               (s1b (emit-line (push-indent s1) "if (_done[_wb]) continue;"))
-                               (s2 (emit-line s1b "float _ma[256]; float _mb[128];"))
-                               (s3 (emit-line s2 "for (uint32_t _ln = 0u; _ln < 32u; ++_ln) {"))
-                               (s4 (emit-line (push-indent s3) "uint32_t _t = _wb + _ln; uint32_t _g = _ln >> 2u; uint32_t _t2 = (_ln & 3u) << 1u;"))
-                               (s5 (emit-line s4 (cat "uint32_t _v0 = " (nth 0 as) "[_t]; uint32_t _v1 = " (nth 1 as) "[_t]; uint32_t _v2 = " (nth 2 as) "[_t]; uint32_t _v3 = " (nth 3 as) "[_t];")))
-                               (s6 (emit-line s5 "_ma[(_g << 4u) + _t2] = alien_bf16_u32_to_f32(_v0); _ma[(_g << 4u) + _t2 + 1u] = alien_bf16_u32_to_f32(_v0 >> 16u);"))
-                               (s7 (emit-line s6 "_ma[((_g + 8u) << 4u) + _t2] = alien_bf16_u32_to_f32(_v1); _ma[((_g + 8u) << 4u) + _t2 + 1u] = alien_bf16_u32_to_f32(_v1 >> 16u);"))
-                               (s8 (emit-line s7 "_ma[(_g << 4u) + _t2 + 8u] = alien_bf16_u32_to_f32(_v2); _ma[(_g << 4u) + _t2 + 9u] = alien_bf16_u32_to_f32(_v2 >> 16u);"))
-                               (s9 (emit-line s8 "_ma[((_g + 8u) << 4u) + _t2 + 8u] = alien_bf16_u32_to_f32(_v3); _ma[((_g + 8u) << 4u) + _t2 + 9u] = alien_bf16_u32_to_f32(_v3 >> 16u);"))
-                               (s10 (emit-line s9 (cat "uint32_t _w0 = " (nth 0 bs) "[_t]; uint32_t _w1 = " (nth 1 bs) "[_t];")))
-                               (s11 (emit-line s10 "_mb[(_t2 << 3u) + _g] = alien_bf16_u32_to_f32(_w0); _mb[((_t2 + 1u) << 3u) + _g] = alien_bf16_u32_to_f32(_w0 >> 16u);"))
-                               (s12 (emit-line s11 "_mb[((_t2 + 8u) << 3u) + _g] = alien_bf16_u32_to_f32(_w1); _mb[((_t2 + 9u) << 3u) + _g] = alien_bf16_u32_to_f32(_w1 >> 16u);"))
-                               (s13 (emit-line (pop-indent s12) "}"))
-                               (s14 (emit-line s13 "for (uint32_t _ln = 0u; _ln < 32u; ++_ln) {"))
-                               (s15 (emit-line (push-indent s14) "uint32_t _t = _wb + _ln; uint32_t _g = _ln >> 2u; uint32_t _t2 = (_ln & 3u) << 1u;"))
-                               (s16 (emit-line s15 (cat "float _d0 = " (nth 0 cs) "[_t]; float _d1 = " (nth 1 cs) "[_t]; float _d2 = " (nth 2 cs) "[_t]; float _d3 = " (nth 3 cs) "[_t];")))
-                               (s17 (emit-line s16 "for (uint32_t _k = 0u; _k < 16u; ++_k) {"))
-                               (s18 (emit-line (push-indent s17) "float _a0 = _ma[(_g << 4u) + _k]; float _a1 = _ma[((_g + 8u) << 4u) + _k];"))
-                               (s19 (emit-line s18 "float _b0 = _mb[(_k << 3u) + _t2]; float _b1 = _mb[(_k << 3u) + _t2 + 1u];"))
-                               (s20 (emit-line s19 "_d0 = fmaf(_a0, _b0, _d0); _d1 = fmaf(_a0, _b1, _d1); _d2 = fmaf(_a1, _b0, _d2); _d3 = fmaf(_a1, _b1, _d3);"))
-                               (s21 (emit-line (pop-indent s20) "}"))
-                               (s22 (emit-line s21 (cat (nth 0 ds) "[_t] = _d0; " (nth 1 ds) "[_t] = _d1; " (nth 2 ds) "[_t] = _d2; " (nth 3 ds) "[_t] = _d3;")))
-                               (s23 (emit-line (pop-indent s22) "}"))
-                               (s24 (emit-line (pop-indent s23) "}")))
-                          (cons 'ok s24)))))))))))))
+        (with-ok ((ds (resolve-mma-c-dvars st0 d-vars nil)))
+          (with-ok-st ((as st1 (emit-mma-eval-arrs st0 a-es 'u32 "_mma_a" nil))
+                       (bs st2 (emit-mma-eval-arrs st1 b-es 'u32 "_mma_b" nil))
+                       (cs s0 (emit-mma-eval-arrs st2 c-es 'f32 "_mma_c" nil)))
+            (cons 'ok
+                  (emit-lines* s0
+                    ((cat "for (uint32_t _wb = 0u; _wb < " (str bdim) "u; _wb += 32u) {")
+                     :push "if (_done[_wb]) continue;"
+                     "float _ma[256]; float _mb[128];"
+                     "for (uint32_t _ln = 0u; _ln < 32u; ++_ln) {"
+                     :push "uint32_t _t = _wb + _ln; uint32_t _g = _ln >> 2u; uint32_t _t2 = (_ln & 3u) << 1u;"
+                     (cat "uint32_t _v0 = " (nth 0 as) "[_t]; uint32_t _v1 = " (nth 1 as) "[_t]; uint32_t _v2 = " (nth 2 as) "[_t]; uint32_t _v3 = " (nth 3 as) "[_t];")
+                     "_ma[(_g << 4u) + _t2] = alien_bf16_u32_to_f32(_v0); _ma[(_g << 4u) + _t2 + 1u] = alien_bf16_u32_to_f32(_v0 >> 16u);"
+                     "_ma[((_g + 8u) << 4u) + _t2] = alien_bf16_u32_to_f32(_v1); _ma[((_g + 8u) << 4u) + _t2 + 1u] = alien_bf16_u32_to_f32(_v1 >> 16u);"
+                     "_ma[(_g << 4u) + _t2 + 8u] = alien_bf16_u32_to_f32(_v2); _ma[(_g << 4u) + _t2 + 9u] = alien_bf16_u32_to_f32(_v2 >> 16u);"
+                     "_ma[((_g + 8u) << 4u) + _t2 + 8u] = alien_bf16_u32_to_f32(_v3); _ma[((_g + 8u) << 4u) + _t2 + 9u] = alien_bf16_u32_to_f32(_v3 >> 16u);"
+                     (cat "uint32_t _w0 = " (nth 0 bs) "[_t]; uint32_t _w1 = " (nth 1 bs) "[_t];")
+                     "_mb[(_t2 << 3u) + _g] = alien_bf16_u32_to_f32(_w0); _mb[((_t2 + 1u) << 3u) + _g] = alien_bf16_u32_to_f32(_w0 >> 16u);"
+                     "_mb[((_t2 + 8u) << 3u) + _g] = alien_bf16_u32_to_f32(_w1); _mb[((_t2 + 9u) << 3u) + _g] = alien_bf16_u32_to_f32(_w1 >> 16u);"
+                     :pop "}"
+                     "for (uint32_t _ln = 0u; _ln < 32u; ++_ln) {"
+                     :push "uint32_t _t = _wb + _ln; uint32_t _g = _ln >> 2u; uint32_t _t2 = (_ln & 3u) << 1u;"
+                     (cat "float _d0 = " (nth 0 cs) "[_t]; float _d1 = " (nth 1 cs) "[_t]; float _d2 = " (nth 2 cs) "[_t]; float _d3 = " (nth 3 cs) "[_t];")
+                     "for (uint32_t _k = 0u; _k < 16u; ++_k) {"
+                     :push "float _a0 = _ma[(_g << 4u) + _k]; float _a1 = _ma[((_g + 8u) << 4u) + _k];"
+                     "float _b0 = _mb[(_k << 3u) + _t2]; float _b1 = _mb[(_k << 3u) + _t2 + 1u];"
+                     "_d0 = fmaf(_a0, _b0, _d0); _d1 = fmaf(_a0, _b1, _d1); _d2 = fmaf(_a1, _b0, _d2); _d3 = fmaf(_a1, _b1, _d3);"
+                     :pop "}"
+                     (cat (nth 0 ds) "[_t] = _d0; " (nth 1 ds) "[_t] = _d1; " (nth 2 ds) "[_t] = _d2; " (nth 3 ds) "[_t] = _d3;")
+                     :pop "}"
+                     :pop "}"))))))))
 
   ;; Emits a single statement at uniform (block) level with work-item coalescing.
   (def- emit-stmt-uniform ((st CState) (s any)) -> (pair sym any)
@@ -1272,56 +1119,30 @@
          (emit-mma-uniform st (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s)))
         ((eq tag 's-if)
          (if (nth 4 s)
-           (let* ((st0 (ensure-loop-closed st))
-                  (ra (emit-find-active-lane st0))
+           (let* ((ra (emit-find-active-lane (ensure-loop-closed st)))
                   (act-var (car ra))
                   (st1 (cdr ra))
-                  (st2 (emit-line st1 (cat "if (" act-var " < " (str (cstate-bdim st1)) "u) {")))
-                  (rc (emit-uniform-cond (push-indent st2) (nth 1 s) act-var)))
-             (if (eq (car rc) 'err)
-               rc
-               (let* ((uvar (car (cdr rc)))
-                      (st3 (cdr (cdr rc)))
-                      (then-ss (nth 2 s))
-                      (else-ss (nth 3 s))
-                      (st4 (emit-line st3 (cat "if (" uvar ") {")))
-                      (rt (emit-stmts-uniform (push-indent st4) then-ss)))
-                 (if (eq (car rt) 'err)
-                   rt
-                   (let* ((st5 (pop-indent (ensure-loop-closed (cdr rt)))))
+                  (st2 (push-indent (emit-line st1 (cat "if (" act-var " < " (str (cstate-bdim st1)) "u) {")))))
+             (with-ok-st ((uvar st3 (emit-uniform-cond st2 (nth 1 s) act-var)))
+               (let ((then-ss (nth 2 s))
+                     (else-ss (nth 3 s)))
+                 (with-ok ((st-t (emit-stmts-uniform (push-indent (emit-line st3 (cat "if (" uvar ") {"))) then-ss)))
+                   (let ((st5 (pop-indent (ensure-loop-closed st-t))))
                      (if (null else-ss)
-                       (let* ((st6 (emit-line st5 "}"))
-                              (st7 (emit-line (pop-indent st6) "}")))
-                         (cons 'ok st7))
-                       (let* ((st6 (emit-line st5 "} else {"))
-                              (re (emit-stmts-uniform (push-indent st6) else-ss)))
-                         (if (eq (car re) 'err)
-                           re
-                           (let* ((st7 (pop-indent (ensure-loop-closed (cdr re))))
-                                  (st8 (emit-line st7 "}"))
-                                  (st9 (emit-line (pop-indent st8) "}")))
-                             (cons 'ok st9))))))))))
+                       (cons 'ok (emit-lines* st5 ("}" :pop "}")))
+                       (with-ok ((st-e (emit-stmts-uniform (push-indent (emit-line st5 "} else {")) else-ss)))
+                         (cons 'ok (emit-lines* (pop-indent (ensure-loop-closed st-e)) ("}" :pop "}"))))))))))
            (emit-stmt-div (ensure-loop-open st) s)))
         ((eq tag 's-while)
          (if (nth 3 s)
-           (let* ((st0 (ensure-loop-closed st))
-                  (st1 (emit-line st0 "while (1) {"))
-                  (ra (emit-find-active-lane (push-indent st1)))
+           (let* ((st1 (push-indent (emit-line (ensure-loop-closed st) "while (1) {")))
+                  (ra (emit-find-active-lane st1))
                   (act-var (car ra))
                   (st2 (cdr ra))
-                  (st3 (emit-line st2 (cat "if (" act-var " >= " (str (cstate-bdim st2)) "u) break;")))
-                  (rc (emit-uniform-cond st3 (nth 1 s) act-var)))
-             (if (eq (car rc) 'err)
-               rc
-               (let* ((uvar (car (cdr rc)))
-                      (st4 (cdr (cdr rc)))
-                      (st5 (emit-line st4 (cat "if (!" uvar ") break;")))
-                      (rb (emit-stmts-uniform st5 (nth 2 s))))
-                 (if (eq (car rb) 'err)
-                   rb
-                   (let* ((st6 (ensure-loop-closed (cdr rb)))
-                          (st7 (emit-line (pop-indent st6) "}")))
-                     (cons 'ok st7))))))
+                  (st3 (emit-line st2 (cat "if (" act-var " >= " (str (cstate-bdim st2)) "u) break;"))))
+             (with-ok-st ((uvar st4 (emit-uniform-cond st3 (nth 1 s) act-var)))
+               (with-ok ((st-b (emit-stmts-uniform (emit-line st4 (cat "if (!" uvar ") break;")) (nth 2 s))))
+                 (cons 'ok (emit-line (pop-indent (ensure-loop-closed st-b)) "}")))))
            (emit-stmt-div (ensure-loop-open st) s)))
         (t
          (emit-simple-uniform st s)))))
@@ -1330,10 +1151,8 @@
   (def- emit-stmts-uniform ((st CState) (ss (list any))) -> (pair sym any)
     (if (null ss)
       (cons 'ok st)
-      (let ((r (emit-stmt-uniform st (car ss))))
-        (if (eq (car r) 'err)
-          r
-          (emit-stmts-uniform (cdr r) (cdr ss))))))
+      (with-ok ((st1 (emit-stmt-uniform st (car ss))))
+        (emit-stmts-uniform st1 (cdr ss)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Prologues: unique C name assignment, parameter unpacking, SMEM and locals
@@ -1556,6 +1375,14 @@
                    (if (null r) nil (fast-pw-check-stmts (cdr ss) idx-var bdim pcnames scnames bound (cdr r))))))))
           (t nil)))))
 
+  ;; Formats a classified fast-pw index expression for C11 array subscripting.
+  (def- fast-pw-idx-expr ((cls pair) (bdim i64)) -> str
+    (cond
+      ((eq (car cls) 'zero) "0")
+      ((eq (car cls) 'full) "_fv_idx")
+      ((fx= (cdr cls) bdim) "(int64_t)_tid")
+      (t (cat "((_fv_base % " (str (cdr cls)) "ll) + (int64_t)_tid)"))))
+
   ;; Emits a scalar C expression inside the unchecked fast-pw _tid loop.
   (def- fast-pw-emit-expr ((st CState) (e any) (idx-var str) (bdim i64) (lmap any)) -> (pair str CState)
     (let ((tag (ir/expr-tag e))
@@ -1597,12 +1424,7 @@
         ((eq tag 'e-load-global)
          (let* ((sname (nth 2 e))
                 (cname (get (cstate-slice-cnames st) sname))
-                (cls (fast-pw-classify-idx (nth 3 e) idx-var bdim))
-                (iexpr (cond
-                         ((eq (car cls) 'zero) "0")
-                         ((eq (car cls) 'full) "_fv_idx")
-                         ((fx= (cdr cls) bdim) "(int64_t)_tid")
-                         (t (cat "((_fv_base % " (str (cdr cls)) "ll) + (int64_t)_tid)")))))
+                (iexpr (fast-pw-idx-expr (fast-pw-classify-idx (nth 3 e) idx-var bdim) bdim)))
            (emit-tmp-assign st "_ft" (c-ty ty) (cat "_sp_" cname "[" iexpr "]"))))
         (t (cons "0" st)))))
 
@@ -1628,12 +1450,7 @@
           ((eq tag 's-store-global)
            (let* ((sname (nth 1 s))
                   (cname (get (cstate-slice-cnames st) sname))
-                  (cls (fast-pw-classify-idx (nth 3 s) idx-var bdim))
-                  (iexpr (cond
-                           ((eq (car cls) 'zero) "0")
-                           ((eq (car cls) 'full) "_fv_idx")
-                           ((fx= (cdr cls) bdim) "(int64_t)_tid")
-                           (t (cat "((_fv_base % " (str (cdr cls)) "ll) + (int64_t)_tid)"))))
+                  (iexpr (fast-pw-idx-expr (fast-pw-classify-idx (nth 3 s) idx-var bdim) bdim))
                   (rv (fast-pw-emit-expr st (nth 4 s) idx-var bdim lmap))
                   (st1 (emit-line (cdr rv) (cat "_sp_" cname "[" iexpr "] = " (car rv) ";"))))
              (fast-pw-emit-stmts st1 (cdr ss) idx-var bdim lmap)))
@@ -1713,17 +1530,14 @@
              (base-conds (list "_fv_base >= 0"
                                (cat "_fv_base + " (str bx) "ll <= (int64_t)" n-param-c)))
              (all-conds (fast-pw-guard-conds reqs (cstate-slice-cnames st) bx base-conds))
-             (st1 (emit-line st "{"))
-             (st2 (emit-line (push-indent st1) (cat "int64_t _fv_base = (int64_t)_bid_x * " (str bx) "ll;")))
-             (st3 (emit-line st2 (cat "if (" (string-join all-conds " && ") ") {")))
-             (st4 (emit-line (push-indent st3) (cat "for (uint32_t _tid = 0u; _tid < " (str bx) "u; ++_tid) {")))
-             (st5 (emit-line (push-indent st4) "int64_t _fv_idx = _fv_base + (int64_t)_tid; (void)_fv_idx;"))
-             (st6 (fast-pw-emit-stmts st5 then-ss idx-var bx (map)))
-             (st7 (emit-line (pop-indent st6) "}"))
-             (st8 (emit-line st7 "return;"))
-             (st9 (emit-line (pop-indent st8) "}"))
-             (st10 (emit-line (pop-indent st9) "}")))
-        st10)))
+             (st5 (emit-lines* st
+                    ("{"
+                     :push (cat "int64_t _fv_base = (int64_t)_bid_x * " (str bx) "ll;")
+                     (cat "if (" (string-join all-conds " && ") ") {")
+                     :push (cat "for (uint32_t _tid = 0u; _tid < " (str bx) "u; ++_tid) {")
+                     :push "int64_t _fv_idx = _fv_base + (int64_t)_tid; (void)_fv_idx;"))))
+        (emit-lines* (fast-pw-emit-stmts st5 then-ss idx-var bx (map))
+          (:pop "}" "return;" :pop "}" :pop "}")))))
 
   ;; Formats grid-level bounds guard conditions for all collected slice accesses over [_g_start, _g_end).
   (def- fast-pw-grid-guard-conds ((reqs any) (scnames any) (acc (list str))) -> (list str)
@@ -1781,35 +1595,32 @@
              (sig-pair (fast-pw-grid-sig-loop (ir/girkernel-params k) pcnames scnames nil nil))
              (fparams (string-join (cons "uint32_t _bx0" (cons "uint32_t _bx1" (car sig-pair))) ", "))
              (fargs (string-join (cons "_bx0" (cons "_bx1" (cdr sig-pair))) ", "))
-             (h0 (push-indent (emit-line st (cat "static void _alien_fast_pw_grid(" fparams ") {"))))
-             (h0b (fast-pw-void-params (cdr sig-pair) h0))
-             (h1 (emit-line h0b "for (uint32_t _bid_x = _bx0; _bid_x < _bx1; ++_bid_x) {"))
-             (h2 (emit-line (push-indent h1) (cat "int64_t _fv_base = (int64_t)_bid_x * " (str bx) "ll;")))
-             (h3 (emit-line h2 (cat "for (uint32_t _tid = 0u; _tid < " (str bx) "u; ++_tid) {")))
-             (h4 (emit-line (push-indent h3) "int64_t _fv_idx = _fv_base + (int64_t)_tid; (void)_fv_idx;"))
-             (h5 (fast-pw-emit-stmts h4 then-ss idx-var bx (map)))
-             (h6 (emit-line (pop-indent h5) "}"))
-             (h7 (emit-line (pop-indent h6) "}"))
-             (h8 (emit-line (pop-indent h7) "}"))
+             (h0b (fast-pw-void-params (cdr sig-pair) (push-indent (emit-line st (cat "static void _alien_fast_pw_grid(" fparams ") {")))))
+             (h4 (emit-lines* h0b
+                   ("for (uint32_t _bid_x = _bx0; _bid_x < _bx1; ++_bid_x) {"
+                    :push (cat "int64_t _fv_base = (int64_t)_bid_x * " (str bx) "ll;")
+                    (cat "for (uint32_t _tid = 0u; _tid < " (str bx) "u; ++_tid) {")
+                    :push "int64_t _fv_idx = _fv_base + (int64_t)_tid; (void)_fv_idx;")))
+             (h8 (emit-lines* (fast-pw-emit-stmts h4 then-ss idx-var bx (map))
+                   (:pop "}" :pop "}" :pop "}")))
              (gsig "void alien_kernel_grid(uint32_t _bx0, uint32_t _bx1, uint32_t _gdim_x, uint32_t _gdim_y, uint32_t _gdim_z, const AlienArg *_args, int32_t _nargs, _Atomic uint32_t *_err_flag) {")
-             (g0 (push-indent (emit-line h8 gsig)))
-             (g1 (emit-line g0 "(void)_gdim_x; (void)_gdim_y; (void)_gdim_z; (void)_args; (void)_nargs; (void)_err_flag;"))
+             (g1 (emit-lines* h8 (gsig :push "(void)_gdim_x; (void)_gdim_y; (void)_gdim_z; (void)_args; (void)_nargs; (void)_err_flag;")))
              (g2 (emit-params-loop (ir/girkernel-params k) 0 t (map) g1))
              (n-param-c (get (cstate-param-cnames g2) n-param-name))
              (base-conds (list "_g_start >= 0"
                                (cat "_g_end <= (int64_t)" n-param-c)))
-             (all-conds (fast-pw-grid-guard-conds reqs (cstate-slice-cnames g2) base-conds))
-             (g3 (emit-line g2 (cat "int64_t _g_start = (int64_t)_bx0 * " (str bx) "ll;")))
-             (g4 (emit-line g3 (cat "int64_t _g_end = (int64_t)_bx1 * " (str bx) "ll;")))
-             (g5 (emit-line g4 (cat "if (_bx0 < _bx1 && " (string-join all-conds " && ") ") {")))
-             (g6 (emit-line (push-indent g5) (cat "_alien_fast_pw_grid(" fargs ");")))
-             (g7 (emit-line g6 "return;"))
-             (g8 (emit-line (pop-indent g7) "}"))
-             (g9 (emit-line g8 "for (uint32_t _bx = _bx0; _bx < _bx1; ++_bx) {"))
-             (g10 (emit-line (push-indent g9) "alien_kernel_block(_bx, 0u, 0u, _gdim_x, _gdim_y, _gdim_z, _args, _nargs, _err_flag);"))
-             (g11 (emit-line (pop-indent g10) "}"))
-             (g12 (emit-line (pop-indent g11) "}")))
-        g12)))
+             (all-conds (fast-pw-grid-guard-conds reqs (cstate-slice-cnames g2) base-conds)))
+        (emit-lines* g2
+          ((cat "int64_t _g_start = (int64_t)_bx0 * " (str bx) "ll;")
+           (cat "int64_t _g_end = (int64_t)_bx1 * " (str bx) "ll;")
+           (cat "if (_bx0 < _bx1 && " (string-join all-conds " && ") ") {")
+           :push (cat "_alien_fast_pw_grid(" fargs ");")
+           "return;"
+           :pop "}"
+           "for (uint32_t _bx = _bx0; _bx < _bx1; ++_bx) {"
+           :push "alien_kernel_block(_bx, 0u, 0u, _gdim_x, _gdim_y, _gdim_z, _args, _nargs, _err_flag);"
+           :pop "}"
+           :pop "}")))))
 
   ;; Validates that every GirSmem declaration has a positive element count (valid C11 array bound).
   (def- check-smem-counts-valid ((ss (list any))) -> bool
