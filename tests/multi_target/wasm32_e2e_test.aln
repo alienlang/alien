@@ -86,6 +86,37 @@
        "  process.exit(0);\n"
        "}\n"))
 
+;; Exercise page growth with the Exact Markdown sizes, preserving addresses and checking the memory ceiling.
+(def- w3-growth-js () -> str
+  (cat "if (mode === 'growth-lib') {\n"
+       "  const {alien_wasm_alloc: alloc, alien_wasm_free: free, memory} = e;\n"
+       "  const srcSize = 1049237, outSize = 3914687, MiB = 1 << 20, ceiling = 256 * MiB;\n"
+       "  const p = alloc(srcSize); assert(p); view().set([97, 0], p); view()[p + srcSize - 1] = 5;\n"
+       "  const before = memory.buffer.byteLength;\n"
+       "  const q = alloc(outSize); assert(q, 'allocate dense-inline output while input is live');\n"
+       "  assert(memory.buffer.byteLength > before); assert(q >= p + srcSize);\n"
+       "  view().set([98, 0], q + outSize - 2);\n"
+       "  memory.grow(160); const hostGrown = memory.buffer.byteLength;\n"
+       "  const r = alloc(8 * MiB); assert(r >= q + outSize);\n"
+       "  assert.equal(memory.buffer.byteLength, hostGrown);\n"
+       "  assert.deepEqual(Array.from(view().subarray(q + outSize - 2, q + outSize)), [98, 0]);\n"
+       "  free(q, outSize); free(r, 8 * MiB);\n"
+       "  const expanded = memory.buffer.byteLength;\n"
+       "  assert.equal(alloc(11 * MiB), q, 'reuse a merged block crossing growth boundaries');\n"
+       "  assert.equal(memory.buffer.byteLength, expanded); free(q, 11 * MiB);\n"
+       "  assert.equal(alloc(ceiling), 0); assert.equal(memory.buffer.byteLength, expanded);\n"
+       "  const toCeiling = ceiling - q; assert.equal(alloc(toCeiling), q);\n"
+       "  assert.equal(memory.buffer.byteLength, ceiling); assert.equal(alloc(4 * MiB), 0);\n"
+       "  free(0, 16); free(-1, 16); free(ceiling, 16); free(q, toCeiling + 16);\n"
+       "  assert.equal(alloc(4 * MiB), 0); view().set([98, 0], ceiling - 2);\n"
+       "  const count = e.alien_wasm_gc_stress_count();\n"
+       "  assert.equal(e.alloc_after(41n), 42n); assert(e.alien_wasm_gc_stress_count() > count);\n"
+       "  assert.equal(e.nbytes(p, ceiling - 2), 2n); assert.equal(view()[p + srcSize - 1], 5);\n"
+       "  free(q, toCeiling); free(p, srcSize);\n"
+       "  assert.equal(alloc(toCeiling), q, 'failed growth leaves the free list usable');\n"
+       "  process.exit(0);\n"
+       "}\n"))
+
 ;; Embed the host-side assertions as JavaScript to exercise both engines with the same fixtures.
 (def- w3-js () -> str
   (cat "import fs from 'node:fs';\n"
@@ -163,6 +194,7 @@
        "}\n"
        "if (mode.includes('stress') || lib) e.alien_wasm_gc_stress(1);\n"
        (w3-allocator-js)
+       (w3-growth-js)
        "if (lib) {\n"
        "  if (wasi) wasi.initialize(instance);\n"
        "  const p=e.alien_wasm_alloc(16), q=e.alien_wasm_alloc(16);\n"
@@ -237,6 +269,7 @@
          (w3-run-case engine js "wasi-stress" (cat dir "/wasi-O2.wasm") want)
          (w3-run-case engine js "web-lib" (cat dir "/web-lib.wasm") nil)
          (w3-run-case engine js "allocator-lib" (cat dir "/web-lib.wasm") nil)
+         (w3-run-case engine js "growth-lib" (cat dir "/web-lib.wasm") nil)
          (w3-run-case engine js "wasi-lib" (cat dir "/wasi-lib.wasm") nil)
          (w3-run-case engine js "wasi-io" (cat dir "/wasi-io.wasm") "wasi-in\nt\n")
          (w3-run-case engine js "wasi-clock-error" (cat dir "/wasi-io.wasm") "wasi-in\n")
@@ -333,5 +366,5 @@
              (checks (+ 1 pfx-hdr-ok dup-ok cap-ok fs-ok write-ok try-web-ok try-wasi-ok
                         (w3-run-engine "node" js dir want) (w3-run-engine "bun" js dir want))))
         (if own-dir (sys-exec (list "rm" "-rf" dir) "") nil)
-        (print (cat "wasm32 e2e: PASS=" (str checks) " FAIL=0 SKIP=" (str (- 34 checks)))))
+        (print (cat "wasm32 e2e: PASS=" (str checks) " FAIL=0 SKIP=" (str (- 36 checks)))))
       0)))
