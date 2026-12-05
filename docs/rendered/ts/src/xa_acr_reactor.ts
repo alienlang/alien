@@ -18413,7 +18413,7 @@ function xaAcrReactorAppleRoutines(): unknown {
           0n,
           sym("udata")
         ],
-        [sym("tailcall"), "rt_acr_kqueue_apply", sym("kq"), sym("kevs"), 4n]
+        [sym("ret"), [sym("call"), "rt_acr_kqueue_apply", sym("kq"), sym("kevs"), 4n]]
       ]
     ],
     [
