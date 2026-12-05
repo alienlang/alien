@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 378 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 379 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -7925,6 +7925,24 @@ pub fn xa_obj_x64_opt_get(opts: Val, key: Val, defval: Val) -> Val {
     }
 }
 
+/// Attach optional human-readable display names (6th tuple element) to local symbol definitions for .symtab profiling.
+pub fn xa_obj_x64_apply_sym_names(syms: Val, name_m: Val, acc: Val) -> Val {
+    if syms.is_none() {
+        reverse(acc)
+    } else {
+        let s = head(syms);
+        let hit = (if name_m.is_none() { None } else { name_m.get(nth(0, s)) });
+        xa_obj_x64_apply_sym_names(tail(syms), name_m, cons(
+            if stringp(hit) {
+                vec![nth(0, s), nth(1, s), nth(2, s), nth(3, s), nth(4, s), hit]
+            } else {
+                s
+            },
+            acc
+        ))
+    }
+}
+
 /// Assemble x86-64 code/data IR into a relocatable ObjBundle ready for xa-obj-elf-emit.
 pub fn xa_emit_x64_obj_bundle(code_insts: Val, data_insts: Val, bss_size: Val, global_defs: Val, ext_syms: Val, opts: Val) -> Val {
     let ncode = xa_norm_insts(code_insts);
@@ -7948,7 +7966,13 @@ pub fn xa_emit_x64_obj_bundle(code_insts: Val, data_insts: Val, bss_size: Val, g
     let bss_m = xa_rt_bss_bind_labels(rt_bss_labels, 0, head(bss_r));
     let bss_syms = xa_append_fast(tail(bss_r), xa_obj_x64_mk_sec_syms(rt_bss_labels, sym("bss"), bss_size, sym("obj"), None));
     let ext_m = xa_obj_x64_str_set(ext_syms, HashMap::new());
-    let text_syms = xa_obj_x64_mk_sec_syms(text_ord, sym("text"), text_sz, sym("func"), None);
+    let sym_names = xa_obj_x64_opt_get(opts, sym("sym-names"), None);
+    let text_syms0 = xa_obj_x64_mk_sec_syms(text_ord, sym("text"), text_sz, sym("func"), None);
+    let text_syms = if sym_names.is_none() {
+        text_syms0
+    } else {
+        xa_obj_x64_apply_sym_names(text_syms0, sym_names, None)
+    };
     let data_syms = xa_obj_x64_mk_sec_syms(data_ord, sym("data"), data_sz, sym("obj"), None);
     let local_defs = append(text_syms, append(data_syms, bss_syms));
     let sym_m = xa_obj_x64_sym_map(local_defs, HashMap::new());

@@ -146,6 +146,7 @@ func xaAirRtPalData() any {
 		[]any{alSym("data"), "rt_perm_chunk_head", "raw", 0},
 		[]any{alSym("data"), "rt_lib_lifecycle_lock", "raw", 0},
 		[]any{alSym("data"), "rt_lib_init_state", "raw", 0},
+		[]any{alSym("data"), "rt_lib_err_active", "raw", 0},
 		[]any{alSym("data"), "rt_lib_init_owner", "raw", 0},
 		[]any{alSym("data"), "rt_lib_tc_count", "raw", 0},
 		[]any{alSym("data"), "rt_lib_tc_key", "raw", 0},
@@ -5003,6 +5004,29 @@ func xaAirRtPalFfiRoutines() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_lib_err_active_add",
+			[]any{[]any{alSym("delta"), alSym("i64")}},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("static"), []any{alSym("ret")}},
+				[]any{
+					alSym("portable"),
+					[]any{
+						alSym("xadd"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_err_active"}},
+						0,
+						alSym("delta"),
+					},
+					[]any{alSym("ret")},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_ffi_set_last_err",
 			[]any{[]any{alSym("msg_ptr"), alSym("i64")}, []any{alSym("msg_len"), alSym("i64")}},
 			alSym("->"),
@@ -5041,7 +5065,32 @@ func xaAirRtPalFfiRoutines() any {
 					0,
 					[]any{alSym("trunc"), alSym("i8"), 0},
 				},
-				[]any{alSym("tc-store"), alSym("ffi-last-err"), 1},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), []any{alSym("tc-load"), alSym("ffi-last-err")}, 0},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("tc-store"), alSym("ffi-last-err"), 1},
+						[]any{alSym("call-void"), "rt_lib_err_active_add", 1},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_clear_last_err",
+			nil,
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("tc-load"), alSym("ffi-last-err")}, 0},
+				[]any{
+					alSym("progn"),
+					[]any{alSym("tc-store"), alSym("ffi-last-err"), 0},
+					[]any{alSym("call-void"), "rt_lib_err_active_add", -1},
+				},
 			},
 		},
 		[]any{
@@ -6164,6 +6213,30 @@ func xaAirRtPalLibRoutines() any {
 			nil,
 			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 			[]any{alSym("if"), []any{alSym("=="), alSym("tc"), 0}, []any{alSym("ret")}},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("!="),
+					[]any{
+						alSym("load"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70048}},
+						0,
+					},
+					0,
+				},
+				[]any{
+					alSym("progn"),
+					[]any{
+						alSym("store"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70048}},
+						0,
+						0,
+					},
+					[]any{alSym("call-void"), "rt_lib_err_active_add", -1},
+				},
+			},
 			[]any{
 				alSym("let"),
 				[]any{

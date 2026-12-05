@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 76 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 77 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -244,6 +244,15 @@ export function xaObjSymSize(s: unknown): unknown {
 /** Return the symbol kind (func or obj) of a symbol definition record. */
 export function xaObjSymKind(s: unknown): unknown {
   return nth(4n, s);
+}
+
+/** Return the optional human-readable display name of a symbol definition record, falling back to its internal name. */
+export function xaObjSymDisplayName(s: unknown): unknown {
+  if ((xaListLen(s) >= 6n)) {
+    return nth(5n, s);
+  } else {
+    return nth(0n, s);
+  }
 }
 
 /**
@@ -565,7 +574,7 @@ export function xaObjElfEmitDefSyms(defs: unknown, bind: unknown, symAcc: unknow
     return cons(symAcc, strSt);
   } else {
     const d = head(defs);
-    const nm = xaObjSymName(d);
+    const nm = ((bind === 0n) ? xaObjSymDisplayName(d) : xaObjSymName(d));
     const shndx = xaObjElfSecShndx(xaObjSymSec(d));
     const off = xaObjSymOff(d);
     const sz = xaObjSymSize(d);
@@ -821,7 +830,7 @@ export function xaObjElfFilterLocals(defs: unknown, gseen: unknown, acc: unknown
     return reverse(acc);
   } else {
     const d = head(defs);
-    return xaObjElfFilterLocals(tail(defs), gseen, (gseen.has(xaObjSymName(d)) ? acc : cons(d, acc)));
+    return xaObjElfFilterLocals(tail(defs), gseen, ((gseen.has(xaObjSymName(d)) || gseen.has(xaObjSymDisplayName(d))) ? acc : cons(d, acc)));
   }
 }
 

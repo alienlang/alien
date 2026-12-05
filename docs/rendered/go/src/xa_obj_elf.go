@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 76 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 77 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -309,6 +309,15 @@ func xaObjSymSize(s any) any {
 // Return the symbol kind (func or obj) of a symbol definition record.
 func xaObjSymKind(s any) any {
 	return nth(4, s)
+}
+
+// Return the optional human-readable display name of a symbol definition record, falling back to its internal name.
+func xaObjSymDisplayName(s any) any {
+	if (xaListLen(s) >= 6) {
+		return nth(5, s)
+	} else {
+		return nth(0, s)
+	}
 }
 
 // Map a relocation target label to its object-file symbol name: numeric AIR block labels (catch-return handlers,
@@ -644,7 +653,7 @@ func xaObjElfEmitDefSyms(defs any, bind any, symAcc any, strSt any) any {
 		return alCons(symAcc, strSt)
 	} else {
 		d := alHead(defs)
-		nm := xaObjSymName(d)
+		nm := func() any { if (bind == 0) { return xaObjSymDisplayName(d) }; return xaObjSymName(d) }()
 		shndx := xaObjElfSecShndx(xaObjSymSec(d))
 		off := xaObjSymOff(d)
 		sz := xaObjSymSize(d)
@@ -905,7 +914,7 @@ func xaObjElfFilterLocals(defs any, gseen any, acc any) any {
 		return xaObjElfFilterLocals(
 			alTail(defs),
 			gseen,
-			func() any { if alHas(gseen, xaObjSymName(d)) { return acc }; return alCons(d, acc) }(),
+			func() any { if (alHas(gseen, xaObjSymName(d)) || alHas(gseen, xaObjSymDisplayName(d))) { return acc }; return alCons(d, acc) }(),
 		)
 	}
 }
