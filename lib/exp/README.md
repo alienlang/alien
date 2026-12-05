@@ -1,6 +1,6 @@
 # Alien Experimental Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (32 top-level modules: 26 data, protocol, confinement, testing, text, codec, archive, cryptography, WebAssembly, SAT, database, webauth and TOML modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (33 top-level modules: 27 data, protocol, confinement, testing, text, codec, archive, cryptography, WebAssembly, SAT, database, webauth and TOML modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
 
 ## Core Invariants
 
@@ -292,6 +292,24 @@ Pure, zero-dependency RFC 4180 framing and table queries (`--caps none --strict-
 - **Tables**: `csv-parse-records[-opts]` requires a header with unique names and rectangular data. `csv-col`, `csv-select`, `csv-filter-rows`, and `csv-group-count` use the table's name index and preserve row order where applicable. `csv-sum-col` and `csv-stats-col` skip empty cells, reject nonnumeric values and overflow, and keep integer-only results exact over signed i64. Mixed numerics use finite f64. `csv-infer-schema` yields `int`, `float`, `bool` (`true`/`false`), `str`, or `empty` per column.
 
 Run `./tests/run_exp_pkg_test.aln csv` for native, GC64K and AArch64 conformance and the 100,000-row timing gate.
+
+### `exp.template` ([`template.aln`](template.aln))
+
+Pure Mustache-style compiler and renderer (`--caps none --strict-types`, imports only `result`). `tpl-compile` and `tpl-compile-opts source opts` return an opaque `Template`. Pass it and a typed `TplVal` to `tpl-render`, or pass a map of compiled partials to `tpl-render-with-partials`. `tpl-render-str` uses defaults and no partials. Failures return `(res/Err "template: ...")` without returning partial output.
+
+```lisp
+(import exp.template :as tpl)
+(import result :as res)
+(def main () -> (res/Result str str)
+  (tpl/tpl-render-str "<p>Hello {{name | trim}}</p>"
+    (tpl/TMap (map "name" (tpl/TStr " <Ada> ")))))
+```
+
+- **Syntax:** `.` is the current value; `../` selects an exact parent. Dotted paths resolve the first component in the nearest scope and then descend only there. Sections iterate lists (with `@index`, `@first`, `@last`), push truthy scalars and maps (even empty maps), or keep the current scope for true booleans. `#if`/`else` and inverted sections do not push. `~` trims adjacent ASCII whitespace; there is no implicit standalone-line or partial indentation processing. Non-comment tag bodies and individual names are capped at 4096 and 256 bytes, respectively.
+- **Escaping:** Use trusted templates and partials. `{{...}}` escapes text and quoted inert HTML attributes; use `attr` for unquoted inert attributes and `safe_url` on the entire URL value. It accepts HTTP(S) with an authority, nonempty `mailto:`, single-slash relative paths, `#` and `?`, and rejects unsafe schemes, ASCII whitespace/controls, and backslashes. It does not authorize origins. `{{{...}}}` and `{{&...}}` require trusted data. Do not interpolate into tag/attribute names, script, CSS, or event handlers.
+- **Filters:** `upper`, `lower`, `trim`, `urlencode`, `json`, `default:text`, `truncate:N`, `len`, `html`, `attr`, `safe_url`. Text case and whitespace are ASCII, and lengths/cutoffs count bytes (truncate preserves UTF-8 boundaries for valid input). `html`, `attr`, and `safe_url` apply after transformations, so later filters cannot undo them. `json` serializes typed data, and rejects invalid UTF-8 and nonfinite numbers.
+- **Limits:** `tpl-opts source-bytes output-bytes depth steps partial-depth strict-vars` validates and clamps exact integers, including BigInts, to zero through 16 MiB / 64 MiB / 256 / 2,000,000 / 64. Defaults are 1 MiB / 4 MiB / 64 / 500,000 / 16. Reachable partials share the root's source and work limits; preflight rejects cycles, missing partials, and statically oversized expansion before rendering. Strict variables distinguish missing from explicit null. Scanning, escaping, and every slice that `truncate` copies cost one step per 64 bytes, so the default step limit bounds that byte work to about 32 MB per render.
+- **Tests:** `./tests/run_exp_pkg_test.aln template` covers both optimization modes, GC64K, AArch64, and the partial bomb and truncate copy-budget timing guards.
 
 ## Scripting Extensions (`SCRIPTING.md`)
 
