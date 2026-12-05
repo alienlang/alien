@@ -8406,6 +8406,18 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "ffi-f64-dot-ptr") ||
                     (nm == "ffi-f64-dot-norm-ptr")) {
                     "ffi"
+                } else if ((nm == "fd-pread") || (nm == "fd-pread-u8") || (nm == "fd-size")) {
+                    "fs-ro"
+                } else if ((nm == "fd-open") ||
+                    (nm == "fd-close") ||
+                    (nm == "fd-pwrite") ||
+                    (nm == "fd-write-append") ||
+                    (nm == "fd-pwrite-u8") ||
+                    (nm == "fd-fdatasync") ||
+                    (nm == "fd-ftruncate") ||
+                    (nm == "fd-fsync-dir") ||
+                    (nm == "fd-flock")) {
+                    "fs-rw"
                 } else {
                     None
                 }
@@ -8466,7 +8478,8 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "sys-readdir") ||
                     (nm == "sys-lstat") ||
                     (nm == "sys-readlink") ||
-                    (nm == "sys-getcwd")) {
+                    (nm == "sys-getcwd") ||
+                    (nm == "sys-random-bytes")) {
                     "fs-ro"
                 } else if ((nm == "sys-mkdir") || (nm == "sys-rename") || (nm == "sys-unlink")) {
                     "fs-rw"

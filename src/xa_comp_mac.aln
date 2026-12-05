@@ -862,6 +862,7 @@
      (list 1 "rt_b_symbol_to_string" "rt_clo_symbol_to_string"))
     ((equal name "sys-argv") (list 0 "rt_b_sys_argv" "rt_clo_sys_argv"))
     ((equal name "sys-stat") (list 1 "rt_b_sys_stat" "rt_clo_sys_stat"))
+    ((equal name "sys-random-bytes") (list 1 "rt_b_sys_random_bytes" "rt_clo_sys_random_bytes"))
     ((equal name "sys-lstat") (list 1 "rt_b_sys_lstat" "rt_clo_sys_lstat"))
     ((equal name "sys-readlink") (list 1 "rt_b_sys_readlink" "rt_clo_sys_readlink"))
     ((equal name "sys-getcwd") (list 0 "rt_b_sys_getcwd" "rt_clo_sys_getcwd"))

@@ -2962,6 +2962,30 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![0, 0, "rt_b_cli_args", "io"]
     } else if (hn == "append-file") {
         vec![2, 2, "rt_b_append_file", "fs-rw"]
+    } else if (hn == "fd-open") {
+        vec![3, 3, "rt_b_fd_open", "fs-rw"]
+    } else if (hn == "fd-close") {
+        vec![1, 1, "rt_b_fd_close", "fs-rw"]
+    } else if (hn == "fd-size") {
+        vec![1, 1, "rt_b_fd_size", "fs-ro"]
+    } else if (hn == "fd-pread") {
+        vec![3, 3, "rt_b_fd_pread", "fs-ro"]
+    } else if (hn == "fd-pwrite") {
+        vec![3, 3, "rt_b_fd_pwrite", "fs-rw"]
+    } else if (hn == "fd-write-append") {
+        vec![2, 2, "rt_b_fd_write_append", "fs-rw"]
+    } else if (hn == "fd-pread-u8") {
+        vec![3, 3, "rt_b_fd_pread_u8", "fs-ro"]
+    } else if (hn == "fd-pwrite-u8") {
+        vec![5, 5, "rt_b_fd_pwrite_u8", "fs-rw"]
+    } else if (hn == "fd-fdatasync") {
+        vec![1, 1, "rt_b_fd_fdatasync", "fs-rw"]
+    } else if (hn == "fd-ftruncate") {
+        vec![2, 2, "rt_b_fd_ftruncate", "fs-rw"]
+    } else if (hn == "fd-fsync-dir") {
+        vec![1, 1, "rt_b_fd_fsync_dir", "fs-rw"]
+    } else if (hn == "fd-flock") {
+        vec![2, 2, "rt_b_fd_flock", "fs-rw"]
     } else if (hn == "__xa_b_f64") {
         vec![1, 1, "rt_b_f64", None]
     } else if (hn == "__xa_slice_chk") {
@@ -3060,6 +3084,8 @@ pub fn xa_air_l_rt_builtin_hi(hn: Val) -> Val {
         vec![0, 0, "rt_b_sys_argv", "io"]
     } else if (hn == "sys-time-ns") {
         vec![0, 0, "rt_b_sys_time_ns", "io"]
+    } else if (hn == "sys-random-bytes") {
+        vec![1, 1, "rt_b_sys_random_bytes", "fs-ro"]
     } else if (hn == "sys-fd-read-ptr") {
         vec![3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"]
     } else if (hn == "sys-fd-read-exact-ptr") {
