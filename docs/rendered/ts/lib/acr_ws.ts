@@ -2214,7 +2214,7 @@ export namespace acr_ws {
   }
 
   /** Start a supervised green-actor WebSocket server on port (0 = ephemeral) with custom WsOpts. */
-  /** @caps (!io !fs-ro !actors !dyn !e) */
+  /** @caps (!io !fs-ro !actors !e) */
   export function acrWsServeOpts<R>(port: bigint, handler: ((a0: WsConn) => R), opts: WsOpts): WsServer | null {
     const lp = net.acrTcpListenOpt(port);
     if ((lp === null)) {
@@ -2229,8 +2229,15 @@ export namespace acr_ws {
         }),
         null
       );
-      const specs = [[sym("ws-listener"), wsAcceptLoop, [lfd, reaper, pollMs]]];
-      const supPid: Pid<WsSupCmd> = sup.startSupervisorOpts(sym("one-for-one"), specs, 100n, 60n);
+      const specs = [
+        sup.acrChildSpec(
+          sym("ws-listener"),
+          (() => {
+            return wsAcceptLoop(lfd, reaper, pollMs);
+          })
+        )
+      ];
+      const supPid: Pid<WsSupCmd> = sup.startSupervisorTypedOpts(sym("one-for-one"), specs, 100n, 60n);
       const _ready = (() => {
         const __xar_msg = recvTimeout(5000n); // recv-match
         if (__xar_msg === null) {
@@ -2251,7 +2258,7 @@ export namespace acr_ws {
   }
 
   /** Start a supervised green-actor WebSocket server on port (0 = ephemeral) with default WsOpts. */
-  /** @caps (!io !fs-ro !actors !dyn !e) */
+  /** @caps (!io !fs-ro !actors !e) */
   export function acrWsServe<R>(port: bigint, handler: ((a0: WsConn) => R)): WsServer | null {
     return acrWsServeOpts(port, handler, acrWsDefaultOpts());
   }
@@ -3383,7 +3390,7 @@ export namespace acr_ws {
    * only accepts raw TCP (polling every accept-poll-ms); each TLS handshake runs in its own actor, bounded
    * by read-timeout-ms (15 s when <= 0). TLS record writes use acr_tls's fixed per-record write timeout.
    */
-  /** @caps (!io !fs-ro !actors !dyn !e) */
+  /** @caps (!io !fs-ro !actors !e) */
   export function acrWssServeOpts<R>(port: bigint, certDer: string, privSeed: string, handler: ((a0: WsConn) => R), opts: WsOpts): WsServer | null {
     const lp = net.acrTcpListenOpt(port);
     if ((lp === null)) {
@@ -3398,8 +3405,15 @@ export namespace acr_ws {
         }),
         null
       );
-      const specs = [[sym("wss-listener"), wsAcceptLoop, [lfd, reaper, pollMs]]];
-      const supPid: Pid<WsSupCmd> = sup.startSupervisorOpts(sym("one-for-one"), specs, 100n, 60n);
+      const specs = [
+        sup.acrChildSpec(
+          sym("wss-listener"),
+          (() => {
+            return wsAcceptLoop(lfd, reaper, pollMs);
+          })
+        )
+      ];
+      const supPid: Pid<WsSupCmd> = sup.startSupervisorTypedOpts(sym("one-for-one"), specs, 100n, 60n);
       const _ready = (() => {
         const __xar_msg = recvTimeout(5000n); // recv-match
         if (__xar_msg === null) {
@@ -3420,7 +3434,7 @@ export namespace acr_ws {
   }
 
   /** Start a supervised green-actor WSS server on port (0 = ephemeral) with default WsOpts. */
-  /** @caps (!io !fs-ro !actors !dyn !e) */
+  /** @caps (!io !fs-ro !actors !e) */
   export function acrWssServe<R>(port: bigint, certDer: string, privSeed: string, handler: ((a0: WsConn) => R)): WsServer | null {
     return acrWssServeOpts(port, certDer, privSeed, handler, acrWsDefaultOpts());
   }

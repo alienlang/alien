@@ -2192,23 +2192,26 @@ def acr_http__http_shared_listeners(fd: int, n: int) -> list[int]:
         return cons(fd, acr_http__http_shared_listeners(fd, al_wrap((n - 1))))
 
 # Builds supervisor specs for all listeners so shutdown covers the entire group.
-# The supervisor spawns each spec's actor dynamically, so the escaping accept actor needs !dyn here.
+# Each spec carries the listener's accept-actor thunk, so the supervisor starts it statically.
 # local
-# !caps: (!io !actors !dyn)
-def acr_http__http_listener_specs[E](listeners: list[int], reaper: Pid[AcrHttp__HttpReaperMsg], poll_ms: int, acc: list[E]) -> list[E]:
+# !caps: (!io !actors !e)
+def acr_http__http_listener_specs(listeners: list[int], reaper: Pid[AcrHttp__HttpReaperMsg], poll_ms: int) -> list[Any]:
     if (listeners is None):
-        return acc
+        result = None
     else:
-        spec = (
-            sym("spec")
-            if al_num_eq(0, 1)
-            else [sym("http-listener"), acr_http__accept_loop_actor, [head(listeners), reaper, poll_ms]]
+        result = cons(
+            sup.acr_child_spec(
+                sym("http-listener"),
+                (lambda : acr_http__accept_loop_actor(head(listeners), reaper, poll_ms))
+            ),
+            acr_http__http_listener_specs(tail(listeners), reaper, poll_ms)
         )
-        return acr_http__http_listener_specs(tail(listeners), reaper, poll_ms, cons(spec, acc))
+    assert al_truthy(sup.childspec(sym, sym, _bange)), "ensures"
+    return result
 
 # Acquires all listeners before starting actors, returning nil if any bind fails.
 # local
-# !caps: (!io !actors !dyn !e)
+# !caps: (!io !actors !e)
 def acr_http__http_start_impl[U, V, W, X](port: int, handler: Callable[[dict[str, V]], dict[str, W]], opts: dict[str, U] | None, n: int, reuseport: bool) -> dict[str, X] | None:
     lp = (
         net.acr_tcp_listen_reuseport_opt(port)
@@ -2238,8 +2241,8 @@ def acr_http__http_start_impl[U, V, W, X](port: int, handler: Callable[[dict[str
             }
             poll_ms = acr_http__opt_i64(opts, sym(":accept-poll-ms"), 200)
             reaper = spawn((lambda : acr_http__conn_reaper_loop(handler, cfg, self(), {})), None)
-            specs = acr_http__http_listener_specs(accept_listeners, reaper, poll_ms, None)
-            sup_pid = sup.start_supervisor_opts(sym("one-for-one"), specs, 100, 60)
+            specs = acr_http__http_listener_specs(accept_listeners, reaper, poll_ms)
+            sup_pid = sup.start_supervisor_typed_opts(sym("one-for-one"), specs, 100, 60)
             handle = acr_http__hrec({
                 sym(":lfd"): lfd,
                 sym(":listeners"): listeners,
@@ -2259,7 +2262,7 @@ def acr_http__http_start_impl[U, V, W, X](port: int, handler: Callable[[dict[str
 
 # Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
 # :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
-# !caps: (!io !actors !dyn !e)
+# !caps: (!io !actors !e)
 def acr_http__acr_http_start[U, V, W, R](port: int, handler: Callable[[dict[str, V]], dict[str, W]], opts: dict[str, U] | None) -> R:
     n = acr_http__opt_i64(opts, sym(":acceptors"), (1 if (port < 0) else 4))
     reuseport = (
@@ -2274,12 +2277,12 @@ def acr_http__acr_http_start[U, V, W, R](port: int, handler: Callable[[dict[str,
     return srv
 
 # Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map.
-# !caps: (!io !actors !dyn !e)
+# !caps: (!io !actors !e)
 def acr_http__acr_http_listen[V, W, R](port: int, handler: Callable[[dict[str, V]], dict[str, W]]) -> R:
     return acr_http__acr_http_start(port, handler, {})
 
 # Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options.
-# !caps: (!io !actors !dyn !e)
+# !caps: (!io !actors !e)
 def acr_http__acr_http_serve[V, W, R](port: int, handler: Callable[[dict[str, V]], dict[str, W]]) -> R:
     return acr_http__acr_http_start(port, handler, {})
 
@@ -2593,7 +2596,7 @@ def acr_http__https_accept_loop_actor(lfd: int, cert_der: str, priv_seed: str, r
 
 # Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
 # local
-# !caps: (!io !fs-ro !actors !dyn !e)
+# !caps: (!io !fs-ro !actors !e)
 def acr_http__https_start_impl[U, V, W, X](port: int, handler: Callable[[dict[str, V]], dict[str, W]], cert_der: str, priv_seed: str, opts: dict[str, U] | None) -> dict[str, X] | None:
     lp = net.acr_tcp_listen_opt(port)
     if (lp is None):
@@ -2612,13 +2615,12 @@ def acr_http__https_start_impl[U, V, W, X](port: int, handler: Callable[[dict[st
         hs_tmo = acr_http__opt_i64(opts, sym(":handshake-timeout-ms"), rd_tmo)
         reaper = spawn((lambda : acr_http__https_reaper_loop(handler, cfg, self(), {})), None)
         specs = [
-            [
+            sup.acr_child_spec(
                 sym("https-listener"),
-                acr_http__https_accept_loop_actor,
-                [lfd, cert_der, priv_seed, reaper, hs_tmo]
-            ]
+                (lambda : acr_http__https_accept_loop_actor(lfd, cert_der, priv_seed, reaper, hs_tmo))
+            )
         ]
-        sup_pid = sup.start_supervisor_opts(sym("one-for-one"), specs, 100, 60)
+        sup_pid = sup.start_supervisor_typed_opts(sym("one-for-one"), specs, 100, 60)
         _ready = (
             lambda __xar_msg:
                 (
@@ -2638,7 +2640,7 @@ def acr_http__https_start_impl[U, V, W, X](port: int, handler: Callable[[dict[st
 
 # Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
 # Returned server handle works with acr-http-port and acr-http-stop.
-# !caps: (!io !fs-ro !actors !dyn !e)
+# !caps: (!io !fs-ro !actors !e)
 def acr_http__acr_https_serve_opts[U, V, W, R](port: int, handler: Callable[[dict[str, V]], dict[str, W]], cert_der: str, priv_seed: str, opts: dict[str, U] | None) -> R:
     srv = (
         sym("server")
@@ -2648,7 +2650,7 @@ def acr_http__acr_https_serve_opts[U, V, W, R](port: int, handler: Callable[[dic
     return srv
 
 # Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
-# !caps: (!io !fs-ro !actors !dyn !e)
+# !caps: (!io !fs-ro !actors !e)
 def acr_http__acr_https_serve[V, W, R](port: int, handler: Callable[[dict[str, V]], dict[str, W]], cert_der: str, priv_seed: str) -> R:
     return acr_http__acr_https_serve_opts(port, handler, cert_der, priv_seed, {})
 
@@ -3072,7 +3074,7 @@ def acr_http__acr_https_session_close(sess: AcrHttp__HttpsSession) -> bool:
     return tls.acr_tls_close(acr_http__httpssession_conn(sess))
 
 # Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address.
-# !caps: (!io !actors !dyn !e)
+# !caps: (!io !actors !e)
 def acr_http__acr_http_serve_multi[U, V, W, R](port: int, handler: Callable[[dict[str, V]], dict[str, W]], n_acceptors: int, opts: dict[str, U] | None) -> R:
     srv = (
         sym("server")

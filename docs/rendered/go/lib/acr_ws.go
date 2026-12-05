@@ -2695,7 +2695,7 @@ func wsAcceptLoop(lfd int64, reaper AlPid[WsReaperMsg], pollMs int64) AlSym {
 }
 
 // Start a supervised green-actor WebSocket server on port (0 = ephemeral) with custom WsOpts.
-// !caps: (!io !fs-ro !actors !dyn !e)
+// !caps: (!io !fs-ro !actors !e)
 func acrWsServeOpts[R any](port int64, handler func(WsConn) R, opts WsOpts) *WsServer {
 	lp := net.acrTcpListenOpt(port)
 	if (lp == nil) {
@@ -2710,8 +2710,15 @@ func acrWsServeOpts[R any](port int64, handler func(WsConn) R, opts WsOpts) *WsS
 			},
 			nil,
 		)
-		specs := []any{[]any{alSym("ws-listener"), wsAcceptLoop, []any{lfd, reaper, pollMs}}}
-		var supPid AlPid[WsSupCmd] = sup.startSupervisorOpts(alSym("one-for-one"), specs, 100, 60)
+		specs := []any{
+			sup.acrChildSpec(
+				alSym("ws-listener"),
+				func() any {
+					return wsAcceptLoop(lfd, reaper, pollMs)
+				},
+			),
+		}
+		var supPid AlPid[WsSupCmd] = sup.startSupervisorTypedOpts(alSym("one-for-one"), specs, 100, 60)
 		_ready := func() any {
 			__xar_msg := alRecvTimeout(5000) // recv-match
 			if __xar_msg == nil {
@@ -2736,7 +2743,7 @@ func acrWsServeOpts[R any](port int64, handler func(WsConn) R, opts WsOpts) *WsS
 }
 
 // Start a supervised green-actor WebSocket server on port (0 = ephemeral) with default WsOpts.
-// !caps: (!io !fs-ro !actors !dyn !e)
+// !caps: (!io !fs-ro !actors !e)
 func acrWsServe[R any](port int64, handler func(WsConn) R) *WsServer {
 	return acrWsServeOpts(port, handler, acrWsDefaultOpts())
 }
@@ -4061,7 +4068,7 @@ func wssReaperLoop[R any](certDer string, privSeed string, handler func(WsConn) 
 // Start a supervised green-actor WSS server on port (0 = ephemeral) with custom WsOpts. The accept loop
 // only accepts raw TCP (polling every accept-poll-ms); each TLS handshake runs in its own actor, bounded
 // by read-timeout-ms (15 s when <= 0). TLS record writes use acr_tls's fixed per-record write timeout.
-// !caps: (!io !fs-ro !actors !dyn !e)
+// !caps: (!io !fs-ro !actors !e)
 func acrWssServeOpts[R any](port int64, certDer string, privSeed string, handler func(WsConn) R, opts WsOpts) *WsServer {
 	lp := net.acrTcpListenOpt(port)
 	if (lp == nil) {
@@ -4076,8 +4083,15 @@ func acrWssServeOpts[R any](port int64, certDer string, privSeed string, handler
 			},
 			nil,
 		)
-		specs := []any{[]any{alSym("wss-listener"), wsAcceptLoop, []any{lfd, reaper, pollMs}}}
-		var supPid AlPid[WsSupCmd] = sup.startSupervisorOpts(alSym("one-for-one"), specs, 100, 60)
+		specs := []any{
+			sup.acrChildSpec(
+				alSym("wss-listener"),
+				func() any {
+					return wsAcceptLoop(lfd, reaper, pollMs)
+				},
+			),
+		}
+		var supPid AlPid[WsSupCmd] = sup.startSupervisorTypedOpts(alSym("one-for-one"), specs, 100, 60)
 		_ready := func() any {
 			__xar_msg := alRecvTimeout(5000) // recv-match
 			if __xar_msg == nil {
@@ -4102,7 +4116,7 @@ func acrWssServeOpts[R any](port int64, certDer string, privSeed string, handler
 }
 
 // Start a supervised green-actor WSS server on port (0 = ephemeral) with default WsOpts.
-// !caps: (!io !fs-ro !actors !dyn !e)
+// !caps: (!io !fs-ro !actors !e)
 func acrWssServe[R any](port int64, certDer string, privSeed string, handler func(WsConn) R) *WsServer {
 	return acrWssServeOpts(port, certDer, privSeed, handler, acrWsDefaultOpts())
 }

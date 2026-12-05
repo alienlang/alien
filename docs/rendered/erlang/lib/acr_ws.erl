@@ -2109,7 +2109,7 @@ ws_accept_loop(Lfd, Reaper, PollMs) ->
     ws_accept_loop(Lfd, Reaper, PollMs).
 
 %% Start a supervised green-actor WebSocket server on port (0 = ephemeral) with custom WsOpts.
-% !caps: (!io !fs-ro !actors !dyn !e)
+% !caps: (!io !fs-ro !actors !e)
 % -spec acr_ws_serve_opts(integer(), fun((wsconn()) -> R), wsopts()) -> wsserver() | nil.
 acr_ws_serve_opts(Port, Handler, Opts) ->
     Lp = acr_net:acr_tcp_listen_opt(Port),
@@ -2120,8 +2120,8 @@ acr_ws_serve_opts(Port, Handler, Opts) ->
             BoundPort = al_cdr(Lp),
             PollMs = wsopts_accept_poll_ms(Opts),
             Reaper = spawn(fun() -> al_apply(fun() -> ws_reaper_loop(Handler, Opts, self(), #{}) end, nil) end),
-            Specs = [['ws-listener', fun ws_accept_loop/3, [Lfd, Reaper, PollMs]]],
-            SupPid = acr_supervisor:start_supervisor_opts('one-for-one', Specs, 100, 60),
+            Specs = [acr_supervisor:acr_child_spec('ws-listener', fun() -> ws_accept_loop(Lfd, Reaper, PollMs) end)],
+            SupPid = acr_supervisor:start_supervisor_typed_opts('one-for-one', Specs, 100, 60),
             _Ready = receive
                 ['sup-ready', P, _] when (P =:= SupPid) -> ok
             after 5000 ->
@@ -2131,7 +2131,7 @@ acr_ws_serve_opts(Port, Handler, Opts) ->
     end.
 
 %% Start a supervised green-actor WebSocket server on port (0 = ephemeral) with default WsOpts.
-% !caps: (!io !fs-ro !actors !dyn !e)
+% !caps: (!io !fs-ro !actors !e)
 % -spec acr_ws_serve(integer(), fun((wsconn()) -> R)) -> wsserver() | nil.
 acr_ws_serve(Port, Handler) ->
     acr_ws_serve_opts(Port, Handler, acr_ws_default_opts()).
@@ -3303,7 +3303,7 @@ wss_reaper_loop(CertDer, PrivSeed, Handler, Opts, ReaperSelf, Active) ->
 %% Start a supervised green-actor WSS server on port (0 = ephemeral) with custom WsOpts. The accept loop
 %% only accepts raw TCP (polling every accept-poll-ms); each TLS handshake runs in its own actor, bounded
 %% by read-timeout-ms (15 s when <= 0). TLS record writes use acr_tls's fixed per-record write timeout.
-% !caps: (!io !fs-ro !actors !dyn !e)
+% !caps: (!io !fs-ro !actors !e)
 % -spec acr_wss_serve_opts(integer(), string(), string(), fun((wsconn()) -> R), wsopts()) -> wsserver() | nil.
 acr_wss_serve_opts(Port, CertDer, PrivSeed, Handler, Opts) ->
     Lp = acr_net:acr_tcp_listen_opt(Port),
@@ -3314,8 +3314,8 @@ acr_wss_serve_opts(Port, CertDer, PrivSeed, Handler, Opts) ->
             BoundPort = al_cdr(Lp),
             PollMs = wsopts_accept_poll_ms(Opts),
             Reaper = spawn(fun() -> al_apply(fun() -> wss_reaper_loop(CertDer, PrivSeed, Handler, Opts, self(), #{}) end, nil) end),
-            Specs = [['wss-listener', fun ws_accept_loop/3, [Lfd, Reaper, PollMs]]],
-            SupPid = acr_supervisor:start_supervisor_opts('one-for-one', Specs, 100, 60),
+            Specs = [acr_supervisor:acr_child_spec('wss-listener', fun() -> ws_accept_loop(Lfd, Reaper, PollMs) end)],
+            SupPid = acr_supervisor:start_supervisor_typed_opts('one-for-one', Specs, 100, 60),
             _Ready = receive
                 ['sup-ready', P, _] when (P =:= SupPid) -> ok
             after 5000 ->
@@ -3325,7 +3325,7 @@ acr_wss_serve_opts(Port, CertDer, PrivSeed, Handler, Opts) ->
     end.
 
 %% Start a supervised green-actor WSS server on port (0 = ephemeral) with default WsOpts.
-% !caps: (!io !fs-ro !actors !dyn !e)
+% !caps: (!io !fs-ro !actors !e)
 % -spec acr_wss_serve(integer(), string(), string(), fun((wsconn()) -> R)) -> wsserver() | nil.
 acr_wss_serve(Port, CertDer, PrivSeed, Handler) ->
     acr_wss_serve_opts(Port, CertDer, PrivSeed, Handler, acr_ws_default_opts()).
