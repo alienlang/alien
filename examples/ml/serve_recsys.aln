@@ -772,7 +772,8 @@
         (make-wstate (rtsess-mark-closed sess) (wstate-mdl st) nil (wstate-dir st) nil)))))
 
 ;; Re-runs each request of a NON_FINITE-failing micro-batch alone, so one bad client gets 400 while innocent
-;; coalesced clients still receive 200. Returns (ok . (list mdl n-ok items lats)) or (fault . msg).
+;; coalesced clients still receive 200. Returns (ok . (list mdl n-ok items lats)), or (fault . (msg . qs)) on a
+;; terminal link fault, where qs are the requests not yet answered (the failing one included).
 (def- isolate-non-finite-loop! ((sess RtSess) (mdl sq/ServeModel) (qs (list QueuedReq)) (max-batch i64)
                                 (n-ok i64) (n-items i64) (lats (list i64)))
   -> (pair sym any) (!io !fs !fs-ro !net !actors !try !dyn)
@@ -791,7 +792,7 @@
           (isolate-non-finite-loop! sess mdl2 (cdr qs) max-batch (fx+ n-ok 1) (fx+ n-items b) (cons lat-us lats)))
         (let ((emsg (str (cdr r))))
           (cond
-            ((sq/link-fatal-err-p emsg) (cons 'fault emsg))
+            ((sq/link-fatal-err-p emsg) (cons 'fault (cons emsg qs)))
             ((non-finite-err-p emsg)
              (send-http-reply! (queuedreq-reply q) (list 'bad-request "input features caused numeric overflow during inference"))
              (isolate-non-finite-loop! sess mdl (cdr qs) max-batch n-ok n-items lats))
@@ -863,9 +864,11 @@
                          (send coord (list 'worker-done wid id (nth 1 r) (nth 2 r) (nth 3 r) dt-us))
                          (send coord (list 'worker-failed wid id)))
                        (wstate-with-mdl st (nth 0 r)))
-                     (progn
+                     (let ((fmsg (str (car (cdr iso)))))
+                       ;; Answer every request the isolation pass had not reached (503/500 now, never a 504 later).
+                       (reply-fault-loop (cdr (cdr iso)) wcfg fmsg)
                        (send coord (list 'worker-failed wid id))
-                       (worker-fault! wid coord wcfg st (str (cdr iso))))))))
+                       (worker-fault! wid coord wcfg st fmsg))))))
               ((rts-ping-ok! sess)
                (reply-batch-loop qs 'error "inference failed")
                (send coord (list 'worker-failed wid id))
@@ -1037,16 +1040,18 @@
       ((eq tag 'sync-bundle) (worker-sync! wid coord wcfg st (nth 1 msg) (nth 2 msg) (nth 3 msg)))
       ((eq tag 'probe) (worker-probe! wid coord wcfg st (nth 1 msg) (nth 2 msg)))
       ((eq tag 'health-ping)
-       (cond
-         ((and (pairp (cdr (cdr msg))) (not (fx= (rtsess-generation sess) (nth 2 msg)))) st)
-         ((not (live-sess-p sess))
-          (if (workercfg-restart-p wcfg)
-            (worker-sync! wid coord wcfg st (wstate-dir st) -1 "")
-            st))
-         ((rts-ping-ok! sess)
-          (send coord (list 'health-done wid (nth 1 msg)))
-          st)
-         (t (worker-fault! wid coord wcfg st "periodic health ping failed"))))
+       ;; Every outcome releases the coordinator's control reservation (health-done) AFTER the fault or sync
+       ;; is reported, so a failed fail-closed ping can never leave the slot reserved and wedge /v1/reload.
+       (let ((st1 (cond
+                    ((and (pairp (cdr (cdr msg))) (not (fx= (rtsess-generation sess) (nth 2 msg)))) st)
+                    ((not (live-sess-p sess))
+                     (if (workercfg-restart-p wcfg)
+                       (worker-sync! wid coord wcfg st (wstate-dir st) -1 "")
+                       st))
+                    ((rts-ping-ok! sess) st)
+                    (t (worker-fault! wid coord wcfg st "periodic health ping failed")))))
+         (if (fx> (nth 1 msg) 0) (send coord (list 'health-done wid (nth 1 msg))) nil)
+         st1))
       ((eq tag 'bench-rpc)
        (let ((reply (nth 1 msg))
              (n-iters (nth 2 msg)))
@@ -1076,16 +1081,34 @@
       (let ((st1 (at tr 1)))
         (if (wstate-stopped st1) 'stopped (worker-actor-loop wid coord wcfg st1)))
       (progn
-        (if (and (pairp msg) (eq (car msg) 'exec))
-          (progn
-            (reply-batch-loop (nth 1 msg) 'error "inference failed")
-            (send coord (list 'worker-failed wid (nth 2 msg))))
-          nil)
+        (worker-step-failed! wid coord msg)
         (if (and (pairp msg) (eq (car msg) 'shutdown))
           (progn
             (send (nth 1 msg) (list 'worker-stopped wid -1 -1))
             'stopped)
           (worker-actor-loop wid coord wcfg st))))))
+
+;; After an unexpected worker-step error, answers or releases whatever the message held at the coordinator
+;; (batch slot, control reservation, readiness probe, bench slot, reload phase, sync), so a failed step can
+;; never leave the pool wedged.
+(def- worker-step-failed! ((wid i64) (coord pid) (msg any)) -> bool (!io !actors)
+  (let ((tag (if (pairp msg) (car msg) nil)))
+    (cond
+      ((eq tag 'exec)
+       (reply-batch-loop (nth 1 msg) 'error "inference failed")
+       (send coord (list 'worker-failed wid (nth 2 msg))))
+      ((eq tag 'health-ping) (send coord (list 'health-done wid (nth 1 msg))))
+      ((eq tag 'probe)
+       (send coord (list 'probe-done wid (nth 1 msg) (cons 'err "inference runtime unavailable") -1 "" (nth 2 msg))))
+      ((eq tag 'bench-rpc)
+       (send-http-reply! (nth 1 msg) (list 'err "bench-rpc failed"))
+       (send coord (list 'bench-done wid (httpreply-nonce (nth 1 msg)))))
+      ((eq tag 'stage-reload) (send coord (list 'stage-err wid (nth 1 msg) "worker failed while staging the reload")))
+      ((eq tag 'commit-reload)
+       (send coord (list 'commit-err wid (nth 1 msg) "worker failed while committing the reload")))
+      ((eq tag 'sync-bundle) (send coord (list 'worker-unhealthy wid "worker failed while syncing the bundle")))
+      (t nil))
+    t))
 
 ;; Sends an HTTP 503 unavailable reply to every waiting HTTP handler in a failed or rejected batch.
 (def- reply-batch-unavailable-loop ((qs (list QueuedReq)) (msg str)) -> bool (!io !actors)
@@ -2004,8 +2027,11 @@
                    (pool (sp/pool-link-state ps wid link))
                    (next (coordstate-with-pool st pool))
                    (why (pool-unavailable-reason pool))
-                   (st1 (if (and (not (eq link 'ok)) (fx= wid (coordstate-probe-wid next)))
-                          (finish-probe! next (list 'unavailable why)) next)))
+                   (st0 (if (and (not (eq link 'ok)) (fx= wid (coordstate-probe-wid next)))
+                          (finish-probe! next (list 'unavailable why)) next))
+                   ;; A dead link can never answer its control job (e.g. a failed fail-closed health ping): release
+                   ;; the reservation so reloads, probes and bench requests keep using the surviving workers.
+                   (st1 (if (eq link 'dead) (release-control st0 wid) st0)))
               ;; Best-effort cleanup or an INFO probe can discover death outside the batch error path.
               (if (and (eq link 'dead) (coordstate-restart-p st)
                        (not (eq (sp/workerslot-status (sp/pool-get-worker ps wid)) 'dead))
@@ -2066,6 +2092,8 @@
               st1)))
            ((eq tag 'workers)
             (send-http-reply! (nth 1 msg) (list 'ok (format-workers-endpoint-json st))) st)
+           ((eq tag 'active-schema)
+            (send-http-reply! (nth 1 msg) (list 'ok (coordstate-active-ver st) (coordstate-active-schema st))) st)
            ((eq tag 'bench-rpc)
             (let ((wid (first-control-worker ps (coordstate-control-wids st) 0 t))
                   (reply (nth 1 msg)))
@@ -2321,7 +2349,7 @@
 
 ;; Builds the HTTP router dispatching all RecSys serving endpoints with RFC-compliant 405/404 responses.
 (def- make-router ((sched pid) (main-pid pid) (reload-timeout-ms i64) (predict-tmo-ms i64)
-                   (rv-pid (? pid)) (rcfg (? rs/RecommendCfg)) (dim i64) (num-sparse i64)) (!io !actors !dyn)
+                   (rv-pid (? pid)) (rcfg (? rs/RecommendCfg)) (dim i64)) (!io !actors !dyn)
   (lambda ((req map)) -> map
     (let ((method (get req ':method))
           (path (get req ':path)))
@@ -2332,7 +2360,7 @@
            (method-not-allowed "POST")))
         ((equal path "/v1/recommend")
          (if (equal method "POST")
-           (handle-recommend req sched rv-pid rcfg dim num-sparse predict-tmo-ms)
+           (handle-recommend req sched rv-pid rcfg dim predict-tmo-ms)
            (method-not-allowed "POST")))
         ((equal path "/v1/reload")
          (if (equal method "POST")
@@ -2383,28 +2411,66 @@
     (let ((eqi (strx/index-of (car toks) "=")))
       (kv-map-loop (cdr toks) (if (fx> eqi 0) (put m (sub (car toks) 0 eqi) (sub (car toks) (fx+ eqi 1) (len (car toks)))) m)))))
 
-;; Starts the retrieval daemon and loads the ANN index read-only via zero-copy mmap (ANN_LOAD ... mmap=1).
-(def- start-retriever! ((rt-bin str) (cfg rs/RecommendCfg) (rpc-tmo i64)) -> (pair sym any)
+;; Publishes the retrieval daemon identity to its registry. Zeros (a reaped placeholder session) are published
+;; BEFORE the daemon is stopped or reaped, so a shutdown force-kill never targets a reaped (recyclable) PID.
+(def- publish-retriever! ((reg (? pid)) (sess RtSess)) -> bool (!io !actors)
+  (if (null reg)
+    nil
+    (send reg (list 'retriever-daemon (rtsess-daemon-pid sess) (rtsess-inner-pid sess) (rtsess-dir sess))))
+  t)
+
+;; Holds the live retrieval daemon identity (the #230 force-kill guarantee for the retrieval stage): when a
+;; /v1/shutdown cannot stop the retrieval actor in time (SIGSTOPped or hung mid-request daemon), 'force-kill
+;; SIGKILLs the daemon (and a distinct inner daemon) and removes its session dir so none is orphaned.
+(def- retriever-registry-loop ((dp i64) (ip i64) (dir str)) -> sym (!io !fs !fs-ro !exec !actors !try)
+  (let* ((msg (recv))
+         (tag (if (pairp msg) (car msg) nil)))
+    (cond
+      ((eq tag 'retriever-daemon) (retriever-registry-loop (nth 1 msg) (nth 2 msg) (nth 3 msg)))
+      ((eq tag 'force-kill)
+       (if (fx> dp 0)
+         (progn
+           (kill-pid-9! dp)
+           (if (and (fx> ip 0) (not (fx= ip dp))) (kill-pid-9! ip) t)
+           (safe-cleanup-sess-dir! dir))
+         nil)
+       (send (nth 1 msg) (list 'retriever-killed dp))
+       'stopped)
+      ((eq tag 'stop) 'stopped)
+      (t (retriever-registry-loop dp ip dir)))))
+
+;; Retires a retrieval session that failed during startup: unpublish first, then stop (or kill) and reap it.
+(def- abandon-retriever-sess! ((reg (? pid)) (sess RtSess)) -> bool (!io !fs !fs-ro !net !exec !try !actors)
+  (publish-retriever! reg (dead-sess))
+  (rts-stop! sess)
+  t)
+
+;; Starts the retrieval daemon (published to reg as soon as it exists) and loads the ANN index read-only via
+;; zero-copy mmap (ANN_LOAD ... mmap=1). The path must be safe to embed in a V1 command line.
+(def- start-retriever! ((rt-bin str) (cfg rs/RecommendCfg) (rpc-tmo i64) (reg (? pid))) -> (pair sym any)
                        (!io !fs !fs-ro !net !exec !try !actors)
-  (let ((rs0 (rts-start! rt-bin "cpu" 0 "unix" rpc-tmo nil)))
-    (if (eq (car rs0) 'err)
-      (cons 'err (cat "recommend: failed to start retrieval daemon: " (str (cdr rs0))))
-      (let* ((sess (cdr rs0))
-             (path (rs/recommendcfg-ann-index cfg))
-             (rl (if (fx>= (string-find path " " 0) 0)
-                   (cons 'err "ANN index path must not contain spaces")
-                   (rts-rpc-i64! sess (cat "ANN_LOAD " path " mmap=1") "ann-load"))))
-        (if (eq (car rl) 'err)
-          (progn (rts-stop! sess) (cons 'err (cat "recommend: failed to load ANN index: " (str (cdr rl)))))
-          (let ((ri (rts-rpc! sess (cat "ANN_INFO " (str (cdr rl))))))
-            (if (eq (car ri) 'err)
-              (progn (rts-stop! sess) ri)
-              (let* ((kv (kv-map-loop (strx/split-ws (cdr ri)) (map)))
-                     (nt (strx/parse-int-strict (map-get-or kv "ntotal" "")))
-                     (d (strx/parse-int-strict (map-get-or kv "d" ""))))
-                (if (or (not (int-in-bounds-p nt 1 1152921504606846975)) (not (int-in-bounds-p d 1 65536)))
-                  (progn (rts-stop! sess) (cons 'err "recommend: ANN index reports invalid ntotal / d"))
-                  (cons 'ok (make-retriever sess (cdr rl) nt d cfg rt-bin rpc-tmo)))))))))))
+  (let ((path (rs/recommendcfg-ann-index cfg)))
+    (if (not (rs/recommend-path-wire-safe-p path))
+      (cons 'err "recommend: ANN index path must not contain whitespace or control characters")
+      (let ((rs0 (rts-start! rt-bin "cpu" 0 "unix" rpc-tmo nil)))
+        (if (eq (car rs0) 'err)
+          (cons 'err (cat "recommend: failed to start retrieval daemon: " (str (cdr rs0))))
+          (let* ((sess (cdr rs0))
+                 (_p (publish-retriever! reg sess))
+                 (rl (rts-rpc-i64! sess (cat "ANN_LOAD " path " mmap=1") "ann-load")))
+            (if (eq (car rl) 'err)
+              (progn
+                (abandon-retriever-sess! reg sess)
+                (cons 'err (cat "recommend: failed to load ANN index: " (str (cdr rl)))))
+              (let ((ri (rts-rpc! sess (cat "ANN_INFO " (str (cdr rl))))))
+                (if (eq (car ri) 'err)
+                  (progn (abandon-retriever-sess! reg sess) ri)
+                  (let* ((kv (kv-map-loop (strx/split-ws (cdr ri)) (map)))
+                         (nt (strx/parse-int-strict (map-get-or kv "ntotal" "")))
+                         (d (strx/parse-int-strict (map-get-or kv "d" ""))))
+                    (if (or (not (int-in-bounds-p nt 1 1152921504606846975)) (not (int-in-bounds-p d 1 65536)))
+                      (progn (abandon-retriever-sess! reg sess) (cons 'err "recommend: ANN index reports invalid ntotal / d"))
+                      (cons 'ok (make-retriever sess (cdr rl) nt d cfg rt-bin rpc-tmo)))))))))))))
 
 ;; Builds a FAISS IDSelectorBitmap byte string allowing ids in [0, nbits).
 (def- bitmap-bytes ((ids (list i64)) (nbits i64)) -> str
@@ -2540,9 +2606,30 @@
                 rd
                 (run-hashing! sess (cdr xs) feats (cons (unpack-i64-n (cdr rd) 0 nil) acc))))))))))
 
+;; Runs the optional feature preparation of one request: (ok . (ctx-dense . fp-bags)), (bad . msg) or (err . msg).
+(def- run-featprep! ((rv Retriever) (rq rs/RecommendReq)) -> (pair sym any) (!io !fs !fs-ro !net !actors !try)
+  (let* ((sess (retriever-sess rv))
+         (spec (rs/recommendcfg-spec (retriever-cfg rv)))
+         (feats (rs/recommendreq-features rq))
+         (rdn (if (null spec) (cons 'ok nil) (run-dense-transform! sess (fp/featurespec-dense spec) feats)))
+         (rsp (cond
+                ((not (eq (car rdn) 'ok)) rdn)
+                ((null spec) (cons 'ok nil))
+                (t (run-hashing! sess (fp/featurespec-sparse spec) feats nil)))))
+    (if (eq (car rsp) 'ok) (cons 'ok (cons (cdr rdn) (cdr rsp))) rsp)))
+
 ;; Executes one retrieval: bitmap-filtered ANN top-k search plus optional feature preparation.
 ;; Returns (ok . (list ids ann-scores ctx-dense fp-bags)), (bad . msg) for client errors, or (err . msg).
+;; An explicit empty allowlist ("filter_ids": []) admits no candidate: features are still prepared and
+;; validated, but no (unfiltered) ANN_SEARCH ever runs.
 (def- retrieve-once! ((rv Retriever) (rq rs/RecommendReq)) -> (pair sym any) (!io !fs !fs-ro !net !actors !try)
+  (if (and (rs/recommendreq-has-filter rq) (null (rs/recommendreq-filter-ids rq)))
+    (let ((fpr (run-featprep! rv rq)))
+      (if (eq (car fpr) 'ok) (cons 'ok (list nil nil (car (cdr fpr)) (cdr (cdr fpr)))) fpr))
+    (retrieve-ann! rv rq)))
+
+;; Runs the ANN top-k search (bitmap-filtered when filter_ids is non-empty), then feature preparation.
+(def- retrieve-ann! ((rv Retriever) (rq rs/RecommendReq)) -> (pair sym any) (!io !fs !fs-ro !net !actors !try)
   (let* ((sess (retriever-sess rv))
          (filt (rs/recommendreq-filter-ids rq))
          (nt (retriever-ntotal rv))
@@ -2579,16 +2666,10 @@
                    (let* ((scores (unpack-f32-n (cdr rd) (fx- k 1) nil))
                           (labels (unpack-i64-n (cdr rl) (fx- k 1) nil))
                           (vl (valid-labels-loop labels scores nil nil))
-                          (spec (rs/recommendcfg-spec (retriever-cfg rv)))
-                          (feats (rs/recommendreq-features rq))
-                          (rdn (if (null spec) (cons 'ok nil) (run-dense-transform! sess (fp/featurespec-dense spec) feats)))
-                          (rsp (cond
-                                 ((not (eq (car rdn) 'ok)) rdn)
-                                 ((null spec) (cons 'ok nil))
-                                 (t (run-hashing! sess (fp/featurespec-sparse spec) feats nil)))))
-                     (if (not (eq (car rsp) 'ok))
-                       rsp
-                       (cons 'ok (list (car vl) (cdr vl) (cdr rdn) (cdr rsp)))))))))))))))
+                          (fpr (run-featprep! rv rq)))
+                     (if (not (eq (car fpr) 'ok))
+                       fpr
+                       (cons 'ok (list (car vl) (cdr vl) (car (cdr fpr)) (cdr (cdr fpr))))))))))))))))
 
 ;; Collects valid (non-negative) labels and their ANN scores in rank order.
 (def- valid-labels-loop ((labels (list i64)) (scores (list f64)) (ids (list i64)) (out (list f64))) -> (pair (list i64) (list f64))
@@ -2603,32 +2684,40 @@
 (def- any-ge-loop ((xs (list i64)) (hi i64)) -> bool
   (and (not (null xs)) (or (fx>= (car xs) hi) (any-ge-loop (cdr xs) hi))))
 
-;; Replaces a dead retrieval daemon (kill, reap, respawn, reload the mmap index); nil when that fails.
-(def- restart-retriever! ((rv Retriever)) -> (? Retriever) (!io !fs !fs-ro !net !exec !try !actors)
-  (rts-abort! (retriever-sess rv))
-  (let ((r (start-retriever! (retriever-rt-bin rv) (retriever-cfg rv) (retriever-rpc-timeout-ms rv))))
+;; Starts a fresh retrieval daemon from proto's configuration (rt-bin, recommend config, RPC timeout); nil when
+;; that fails. proto's session is the reaped placeholder and the dead daemon was already killed and reaped by
+;; retriever-loop, so nothing is signalled here (#230 M1: a reaped PID is never SIGKILLed again).
+(def- restart-retriever! ((proto Retriever) (reg (? pid))) -> (? Retriever) (!io !fs !fs-ro !net !exec !try !actors)
+  (let ((r (start-retriever! (retriever-rt-bin proto) (retriever-cfg proto) (retriever-rpc-timeout-ms proto) reg)))
     (if (eq (car r) 'ok) (cdr r) nil)))
 
 ;; Retrieval actor loop: serializes retrieval-daemon access; each request runs under xa-try and a dead
-;; retrieval daemon is replaced before the next request.
-(def- retriever-loop ((rv (? Retriever)) (proto Retriever)) -> sym (!io !fs !fs-ro !net !exec !actors !try)
+;; retrieval daemon is unpublished, killed and reaped once, then replaced before the next request.
+(def- retriever-loop ((rv (? Retriever)) (proto Retriever) (reg (? pid))) -> sym
+                     (!io !fs !fs-ro !net !exec !actors !try)
   (let* ((msg (recv))
          (tag (if (pairp msg) (car msg) nil)))
     (cond
       ((eq tag 'stop)
-       (if (null rv) nil (rts-stop! (retriever-sess rv)))
+       (if (null rv) nil (progn (publish-retriever! reg (dead-sess)) (rts-stop! (retriever-sess rv))))
        (send (nth 1 msg) (list 'retriever-stopped))
        'stopped)
       ((eq tag 'retrieve)
-       (let* ((live (if (null rv) (restart-retriever! proto) rv))
+       (let* ((live (if (null rv) (restart-retriever! proto reg) rv))
               (tr (if (null live) (vec 'ok (cons 'err "retrieval daemon unavailable"))
                     (xa-try (lambda () (retrieve-once! live (nth 3 msg))))))
               (res (if (eq (at tr 0) 'ok) (at tr 1) (cons 'err (str (at tr 1)))))
               (fatal (and (eq (car res) 'err) (sq/link-fatal-err-p (str (cdr res))))))
          (send (nth 1 msg) (list 'retrieved (nth 2 msg) res))
-         (retriever-loop (if (or fatal (null live)) (if (null live) nil (progn (rts-abort! (retriever-sess live)) nil)) live)
-                         proto)))
-      (t (retriever-loop rv proto)))))
+         (retriever-loop (cond
+                           ((null live) nil)
+                           (fatal
+                            (publish-retriever! reg (dead-sess))
+                            (rts-abort! (retriever-sess live))
+                            nil)
+                           (t live))
+                         proto reg)))
+      (t (retriever-loop rv proto reg)))))
 
 ;; Waits for this request's retrieval answer within tmo-ms.
 (def- await-retrieved ((ref i64) (tmo-ms i64)) -> (? (pair sym any)) (!io !actors)
@@ -2636,10 +2725,17 @@
     ((list 'retrieved r res) :when (fx= r ref) res)
     ((:after tmo-ms) nil)))
 
-;; Handles POST /v1/recommend: retrieve top-K candidates (ANN + feature preparation) on the retrieval actor,
-;; then rank them as one micro-batched predict request on the worker pool, all within the request deadline.
+;; True iff the recommend config's candidate slot and featprep sparse slots all index sparse features of a
+;; ranking model with num-sparse tables (a reload may change the active model's table count).
+(def- recommend-slots-fit-p ((rcfg rs/RecommendCfg) (num-sparse i64)) -> bool
+  (and (fx< (rs/recommendcfg-cand-slot rcfg) num-sparse)
+       (not (any-ge-loop (rs/recommendcfg-fp-sparse-slots rcfg) num-sparse))))
+
+;; Handles POST /v1/recommend: reads the coordinator's live active model (version and schema, so a reload that
+;; changes the table count is honored), retrieves top-K candidates (ANN + feature preparation) on the retrieval
+;; actor, then ranks them as one micro-batched predict request on the worker pool, all within the deadline.
 (def- handle-recommend ((req map) (coord pid) (rv-pid (? pid)) (rcfg (? rs/RecommendCfg)) (dim i64)
-                        (num-sparse i64) (tmo-ms i64)) -> map (!io !actors)
+                        (tmo-ms i64)) -> map (!io !actors)
   (if (or (null rv-pid) (null rcfg))
     (http/acr-http-json 404 (rs/format-error-response "recommend endpoint not enabled (start with --ann-index)"))
     (let ((rp (rs/parse-recommend-request (get req ':body) dim (rs/recommendcfg-k-max rcfg))))
@@ -2648,48 +2744,74 @@
         (let* ((rq (cdr rp))
                (t0 (sys-time-ns))
                (eff-tmo (effective-predict-timeout-ms req tmo-ms))
-               (dl-ns (+ t0 (* eff-tmo 1000000)))
-               (ref (next-rpc-id))
-               (_s (send rv-pid (list 'retrieve (self) ref rq)))
-               (res (await-retrieved ref eff-tmo))
-               (t1 (sys-time-ns)))
-          (cond
-            ((null res) (json-close-response 504 (rs/format-error-response "retrieval timed out")))
-            ((eq (car res) 'bad) (http/acr-http-json 400 (rs/format-error-response (str (cdr res)))))
-            ((eq (car res) 'err) (http/acr-http-json 503 (rs/format-error-response "retrieval stage unavailable")))
-            (t
-             (let* ((r (cdr res))
-                    (ids (nth 0 r))
-                    (anns (nth 1 r))
-                    (fp-dense (nth 2 r))
-                    (dense (if (null fp-dense) (rs/recommendreq-dense rq) fp-dense)))
-               (cond
-                 ((null ids)
-                  (http/acr-http-json 200 (rs/format-recommend-response (rs/recommendreq-request-id rq) nil nil nil
-                                                                        (rs/recommendreq-top-n rq) 0
-                                                                        (/ (- t1 t0) 1000) 0)))
-                 ((null dense)
-                  (http/acr-http-json 400 (rs/format-error-response "'dense' (or a featprep dense spec) is required")))
-                 (t
-                  (let* ((bags (rs/merge-context-bags (rs/recommendreq-sparse rq) num-sparse
-                                                      (rs/recommendcfg-fp-sparse-slots rcfg) (nth 3 r)))
-                         (items (rs/build-recommend-items ids dense bags (rs/recommendcfg-cand-slot rcfg) nil))
-                         (preq (rs/make-predictrequest items (rs/recommendreq-request-id rq)))
-                         (reply (http-reply-target)))
-                    (send coord (list 'predict-req reply preq nil t1 dl-ns))
-                    (let ((ans (await-http-reply reply (fx- eff-tmo (/ (- t1 t0) 1000000)))))
-                      (cond
-                        ((null ans)
-                         (send coord (list 'cancel reply))
-                         (json-close-response 504 (rs/format-error-response "ranking timed out")))
-                        ((eq (car ans) 'ok)
-                         (let* ((nt (nth 7 ans))
-                                (scores (if (fx> nt 1) (task0-of (nth 1 ans) nt 0 nil) (nth 1 ans))))
-                           (http/acr-http-json 200
-                             (rs/format-recommend-response (rs/recommendreq-request-id rq) ids anns scores
-                                                           (rs/recommendreq-top-n rq) (nth 3 ans)
-                                                           (/ (- t1 t0) 1000) (/ (- (sys-time-ns) t1) 1000)))))
-                        (t (predict-answer-response ans)))))))))))))))
+               (sreply (http-reply-target))
+               (_q (send coord (list 'active-schema sreply)))
+               (sa (await-http-reply sreply eff-tmo)))
+          (if (or (null sa) (not (eq (car sa) 'ok)))
+            (json-close-response 504 (rs/format-error-response "ranking model query timed out"))
+            (let* ((schema (nth 2 sa))
+                   (num-sparse (len (rs/serveschema-table-names schema)))
+                   (req-sparse (rs/recommendreq-sparse rq)))
+              (cond
+                ((not (recommend-slots-fit-p rcfg num-sparse))
+                 (http/acr-http-json 503 (rs/format-error-response
+                                           "recommend candidate/featprep feature slots do not fit the active ranking model")))
+                ((and (not (null req-sparse)) (fx> (len req-sparse) num-sparse))
+                 (http/acr-http-json 400 (rs/format-error-response
+                                           (cat "'sparse' holds more bags than the active ranking model's "
+                                                (str num-sparse) " sparse features"))))
+                (t (recommend-retrieve-rank! rq coord rv-pid rcfg (nth 1 sa) schema t0 eff-tmo))))))))))
+
+;; Second half of /v1/recommend: retrieval, context validation against the active schema, and ranking.
+(def- recommend-retrieve-rank! ((rq rs/RecommendReq) (coord pid) (rv-pid pid) (rcfg rs/RecommendCfg) (ver i64)
+                                (schema rs/ServeSchema) (t0 i64) (eff-tmo i64)) -> map (!io !actors)
+  (let* ((dl-ns (+ t0 (* eff-tmo 1000000)))
+         (ref (next-rpc-id))
+         (_s (send rv-pid (list 'retrieve (self) ref rq)))
+         (rem-ms (fx- eff-tmo (/ (- (sys-time-ns) t0) 1000000)))
+         (res (await-retrieved ref (if (fx< rem-ms 1) 1 rem-ms)))
+         (t1 (sys-time-ns))
+         (num-dense (rs/serveschema-num-dense schema)))
+    (cond
+      ((null res) (json-close-response 504 (rs/format-error-response "retrieval timed out")))
+      ((eq (car res) 'bad) (http/acr-http-json 400 (rs/format-error-response (str (cdr res)))))
+      ((eq (car res) 'err) (http/acr-http-json 503 (rs/format-error-response "retrieval stage unavailable")))
+      (t
+       (let* ((r (cdr res))
+              (ids (nth 0 r))
+              (anns (nth 1 r))
+              (fp-dense (nth 2 r))
+              (dense (if (null fp-dense) (rs/recommendreq-dense rq) fp-dense)))
+         (cond
+           ((null dense)
+            (http/acr-http-json 400 (rs/format-error-response "'dense' (or a featprep dense spec) is required")))
+           ((not (fx= (len dense) num-dense))
+            (http/acr-http-json 400 (rs/format-error-response
+                                      (cat "'dense' must hold " (str num-dense) " values for the active ranking model"))))
+           ((null ids)
+            (http/acr-http-json 200 (rs/format-recommend-response (rs/recommendreq-request-id rq) nil nil nil
+                                                                  (rs/recommendreq-top-n rq) ver
+                                                                  (/ (- t1 t0) 1000) 0)))
+           (t
+            (let* ((bags (rs/merge-context-bags (rs/recommendreq-sparse rq) (len (rs/serveschema-table-names schema))
+                                                (rs/recommendcfg-fp-sparse-slots rcfg) (nth 3 r)))
+                   (items (rs/build-recommend-items ids dense bags (rs/recommendcfg-cand-slot rcfg) nil))
+                   (preq (rs/make-predictrequest items (rs/recommendreq-request-id rq)))
+                   (reply (http-reply-target)))
+              (send coord (list 'predict-req reply preq nil t1 dl-ns))
+              (let ((ans (await-http-reply reply (fx- eff-tmo (/ (- t1 t0) 1000000)))))
+                (cond
+                  ((null ans)
+                   (send coord (list 'cancel reply))
+                   (json-close-response 504 (rs/format-error-response "ranking timed out")))
+                  ((eq (car ans) 'ok)
+                   (let* ((nt (nth 7 ans))
+                          (scores (if (fx> nt 1) (task0-of (nth 1 ans) nt 0 nil) (nth 1 ans))))
+                     (http/acr-http-json 200
+                       (rs/format-recommend-response (rs/recommendreq-request-id rq) ids anns scores
+                                                     (rs/recommendreq-top-n rq) (nth 3 ans)
+                                                     (/ (- t1 t0) 1000) (/ (- (sys-time-ns) t1) 1000)))))
+                  (t (predict-answer-response ans))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Startup pool initialization & CLI entrypoint
@@ -2993,17 +3115,24 @@
                               (mdl0 (cdr (car pairs)))
                               (schema0 (sq/servemodel-schema mdl0))
                               (rrec (resolve-recommend! bundle-dir ann-cli cand-cli schema0 max-batch))
+                              (rreg (if (and (eq (car rrec) 'ok) (not (null (cdr rrec))))
+                                      (spawn (lambda () (retriever-registry-loop 0 0 "")) nil)
+                                      nil))
                               (rret (cond
                                       ((eq (car rrec) 'err) rrec)
                                       ((null (cdr rrec)) (cons 'ok nil))
-                                      (t (start-retriever! (cdr rbin) (cdr rrec) rpc-timeout-ms)))))
+                                      (t (start-retriever! (cdr rbin) (cdr rrec) rpc-timeout-ms rreg)))))
                          (if (eq (car rret) 'err)
                            (progn
+                             (if (null rreg) nil (send rreg (list 'stop)))
                              (cleanup-init-workers! pairs)
                              (print-err (cat "serve_recsys: " (str (cdr rret))))
                              1)
                            (let* ((retr (cdr rret))
-                                  (rv-pid (if (null retr) nil (spawn (lambda () (retriever-loop retr retr)) nil)))
+                                  ;; The prototype keeps only configuration: its session is the reaped placeholder,
+                                  ;; so restarting never signals the initial daemon's (possibly recycled) PID.
+                                  (proto (if (null retr) nil (retriever-with-sess retr (dead-sess))))
+                                  (rv-pid (if (null retr) nil (spawn (lambda () (retriever-loop retr proto rreg)) nil)))
                                   (rcfg (if (null retr) nil (retriever-cfg retr)))
                                   (dim (if (null retr) 0 (retriever-dim retr)))
                                   (ver0 (sq/servemodel-version mdl0))
@@ -3042,8 +3171,7 @@
                                   (timer-pid (if (fx> health-interval-ms 0)
                                                (spawn (lambda () (health-timer-loop coord health-interval-ms)) nil)
                                                nil))
-                                  (router (make-router coord main-pid reload-timeout-ms predict-timeout-ms rv-pid rcfg dim
-                                                       (len (rs/serveschema-table-names schema0))))
+                                  (router (make-router coord main-pid reload-timeout-ms predict-timeout-ms rv-pid rcfg dim))
                                   (srv (http/acr-http-start port router
                                          (map ':read-timeout-ms 15000 ':write-timeout-ms 15000 ':max-body-bytes 4194304)))
                                   (stop-aux (lambda () -> bool
@@ -3052,7 +3180,15 @@
                                                 (if (not (null rv-pid))
                                                   (progn
                                                     (send rv-pid (list 'stop (self)))
-                                                    (recv-match ((list 'retriever-stopped) t) ((:after 3000) nil)))
+                                                    (if (recv-match ((list 'retriever-stopped) t) ((:after 3000) nil))
+                                                      (send rreg (list 'stop))
+                                                      (progn
+                                                        ;; A SIGSTOPped or hung retrieval daemon holds its actor: kill it
+                                                        ;; through the registry so it is never orphaned.
+                                                        (print-err (cat "serve_recsys: retrieval stage did not stop in "
+                                                                        "time; force-killing its daemon"))
+                                                        (send rreg (list 'force-kill (self)))
+                                                        (recv-match ((list 'retriever-killed _) t) ((:after 3000) nil)))))
                                                   nil)
                                                 t))))
                              (if (null srv)

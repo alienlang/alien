@@ -15,6 +15,9 @@
 ;;;   8-13. Fault recovery, HTTP reply correlation, bounded startup, readiness during reload, and mock CUDA
 ;;;   14. MMoE, DCNv2 and HSTU bundles served live against offline references, cross-model atomic reload
 ;;;   15. Live two-stage POST /v1/recommend: featprep + mmap HNSW top-k (bitmap filter) + ranker scoring
+;;;   16. Review round 1 regressions: empty allowlist, retriever reap-once, manifest path hardening, health
+;;;       ping reservations, retriever force-kill on shutdown, schema-following recommend, isolation faults,
+;;;       O(K log K) ranking and HSTU tail chunking
 ;;;
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_serve_v2_test.aln --run main
@@ -1686,6 +1689,14 @@
         (cons (list -1.0 0.75) (list (list 30) (list 2)))
         (cons (list 0.25 1.5) (list (list 1 2 3 4 5 6 7 8 9) (list 31)))))
 
+;; Five HSTU items with max_seq_len (16) token histories, forcing a padding tail longer than max_seq_len.
+(def- hstu-long-items () -> (list (pair (list f64) (list (list i64))))
+  (list (cons (list 0.5 -0.25) (list (iota-list 0 16 nil) (list 5)))
+        (cons (list -1.0 0.75) (list (iota-list 16 32 nil) (list 6)))
+        (cons (list 0.25 1.5) (list (iota-list 1 17 nil) (list 7)))
+        (cons (list 0.0 -0.5) (list (iota-list 2 18 nil) (list 8)))
+        (cons (list 1.25 0.1) (list (iota-list 3 19 nil) (list 9)))))
+
 ;; Asserts two f64 lists agree element-wise within tol.
 (def- assert-close-list ((name str) (exp (list f64)) (got (list any)) (tol f64)) -> bool
   (assert-eq (cat name " length") (len exp) (len got))
@@ -1776,6 +1787,13 @@
                          (oob (http-req! probe ph "POST" "/v1/predict"
                                          "{\"items\":[{\"dense\":[0.0,0.0],\"sparse\":[[1,32],[3]]}]}"))
                          (_ob (assert-eq "hstu out-of-vocab history id -> 400" 400 (car oob)))
+                         ;; LOW-2: 5 x 16-token histories (max_seq_len 16) -> l_bkt 128 with a 45-token tail packed
+                         ;; into 16 + 16 + 13 + 0 padding sequences; real logits are unchanged.
+                         (titems (hstu-long-items))
+                         (jt (predict-json! probe ph (items-json titems) "hstu long tail"))
+                         (_ht (assert-close-list "hstu chunked padding tail vs offline"
+                                                 (hstu-ref (nth 0 hs) (nth 1 hs) (nth 2 hs) titems nil)
+                                                 (vec-to-list (get jt "logits")) 1e-5))
                          (again (predict-json! probe ph (items-json hitems) "hstu after rejects"))
                          (_ag (assert-close-list "hstu healthy after rejects" ref-hs (vec-to-list (get again "logits")) 1e-5)))
                     t))))
@@ -1785,7 +1803,7 @@
          (rq (sh/exec-timeout 20 nil (list srv-bin "--bundle" b-hs "--rt-bin" rt-bin "--quant" "int8" "--port" "0") "")))
     (assert-eq "hstu --quant int8 startup fails" 1 (at rq 0))
     (assert-true "hstu --quant int8 explains the fp32-only engine" (strx/contains (at rq 2) "fp32 engine only"))
-    (print "  [OK] Gate 14: MMoE (2 tasks), DCNv2 (GEMM_EPI cross stack) and HSTU (HSTU_ATTN_FWD) bundles match offline references (< 1e-5); MMoE -> DCNv2 atomic reload; HSTU request validation")
+    (print "  [OK] Gate 14: MMoE (2 tasks), DCNv2 (GEMM_EPI cross stack) and HSTU (HSTU_ATTN_FWD, incl. a chunked > max_seq_len padding tail) bundles match offline references (< 1e-5); MMoE -> DCNv2 atomic reload; HSTU request validation")
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -2021,6 +2039,497 @@
   (if (null xs) (reverse acc) (map-dense-ref (cdr xs) fv (cons (fp/dense-transform-ref (car xs) fv) acc))))
 
 ;; ---------------------------------------------------------------------------
+;; Gate 16: Serving v2.5 Review Round 1 Regressions (HIGH-1..4, MEDIUM-1..3, LOW-1..2)
+;; ---------------------------------------------------------------------------
+
+;; Lists PIDs of live (non-zombie) processes whose argv[0] is exactly target.
+(def- procs-of! ((target str)) -> (list i64) (!exec)
+  (let ((r (sh/exec-cmd (list "ps" "-eo" "pid=,stat=,args=") "")))
+    (if (fx= (at r 0) 0) (procs-of-loop (strx/split-lines (at r 1)) target nil) nil)))
+
+;; Collects the PIDs of matching ps lines, skipping zombies (stat "Z").
+(def- procs-of-loop ((lines (list str)) (target str) (acc (list i64))) -> (list i64)
+  (if (null lines)
+    (reverse acc)
+    (let ((parts (strx/split-ws (strx/trim (car lines)))))
+      (procs-of-loop (cdr lines) target
+                     (if (and (fx>= (len parts) 3) (equal (nth 2 parts) target) (not (strx/starts-with (nth 1 parts) "Z")))
+                       (let ((p (strx/parse-int-strict (nth 0 parts)))) (if (null p) acc (cons p acc)))
+                       acc)))))
+
+;; Removes x from xs.
+(def- remove-i64 ((xs (list i64)) (x i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((null xs) (reverse acc))
+    ((fx= (car xs) x) (remove-i64 (cdr xs) x acc))
+    (t (remove-i64 (cdr xs) x (cons (car xs) acc)))))
+
+;; Returns the single retrieval daemon PID of a one-worker server (the target-bin process that is not the
+;; worker daemon), polling until it is visible.
+(def- retriever-pid! ((target str) (worker-dpid i64) (tries i64)) -> i64 (!exec !try)
+  (let ((others (remove-i64 (procs-of! target) worker-dpid nil)))
+    (cond
+      ((fx= (len others) 1) (car others))
+      ((fx<= tries 0) (error (cat "expected exactly one retrieval daemon, found " (format-sexp others))))
+      (t (sh/exec-cmd (list "sleep" "0.05") "") (retriever-pid! target worker-dpid (fx- tries 1))))))
+
+;; Polls until no live process with argv[0] target has PID pid; returns t iff it is gone.
+(def- await-pid-gone! ((target str) (pid i64) (tries i64)) -> bool (!exec)
+  (cond
+    ((not (member-i64 pid (procs-of! target))) t)
+    ((fx<= tries 0) nil)
+    (t (sh/exec-cmd (list "sleep" "0.05") "") (await-pid-gone! target pid (fx- tries 1)))))
+
+;; Lists any daemon session directories still present for an OS PID.
+(def- sess-dirs-of! ((pid i64)) -> str (!exec)
+  (let ((p (str pid)))
+    (strx/trim (at (sh/exec-cmd (list "sh" "-c" (cat "ls -d /dev/shm/alien-ml-*-" p "-* /tmp/alien-ml-*-" p "-* "
+                                                     "\"${TMPDIR:-/tmp}\"/alien-ml-*-" p "-* 2>/dev/null; true")) "")
+                   1))))
+
+;; Counts non-overlapping occurrences of needle in hay.
+(def- count-occ ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-occ hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Reads the worker-0 daemon PID from /v1/workers.
+(def- worker0-dpid! ((probe str) (port i64)) -> i64 (!fs-ro !exec !try)
+  (get (at (get (assert-ok "workers json" (sjson/decode (cdr (http-req! probe port "GET" "/v1/workers" "")))) "workers") 0)
+       "daemon_pid"))
+
+;; Copies rt-bin to a unique path so the test can find exactly that server's daemons; returns its real path.
+(def- private-rt-copy! ((rt-bin str) (tmpdir str) (name str)) -> str (!fs-ro !exec !try)
+  (let ((p (sh/path-join tmpdir name)))
+    (assert-eq (cat "copy " name) 0 (at (sh/exec-cmd (list "cp" rt-bin p) "") 0))
+    (let ((ap (sh/abs-path p))) (if (and (stringp ap) (fx> (len ap) 0)) ap p))))
+
+;; Pure checks: explicit empty allowlist flag, manifest ann_index hardening, no silent bag truncation,
+;; O(K log K) stable ranking, and HSTU trailing padding chunked to max_seq_len.
+(def- test-gate16-pure! () -> bool (!io !try)
+  (let* ((q8 "[0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8]")
+         (rq-none (assert-ok "recommend without filter" (rs/parse-recommend-request (cat "{\"query\":" q8 "}") 8 16)))
+         (rq-empty (assert-ok "recommend empty filter" (rs/parse-recommend-request (cat "{\"query\":" q8 ",\"filter_ids\":[]}") 8 16)))
+         (rq-some (assert-ok "recommend filter" (rs/parse-recommend-request (cat "{\"query\":" q8 ",\"filter_ids\":[2,4]}") 8 16)))
+         (_h1 (assert-true "HIGH-1 absent filter_ids -> has-filter false" (not (rs/recommendreq-has-filter rq-none))))
+         (_h2 (assert-true "HIGH-1 filter_ids [] -> has-filter true with no ids"
+                           (and (rs/recommendreq-has-filter rq-empty) (null (rs/recommendreq-filter-ids rq-empty)))))
+         (_h3 (assert-eq "HIGH-1 filter ids kept" (list 2 4) (rs/recommendreq-filter-ids rq-some)))
+         ;; HIGH-3: manifest ann_index must be wire-safe and stay inside the bundle; the CLI flag may be absolute.
+         (_p1 (assert-err "HIGH-3 manifest newline injection" (cfg-map-res "/tmp/x\nV1 99 SHUTDOWN" "")))
+         (_p2 (assert-err "HIGH-3 manifest CR/TAB injection" (cfg-map-res "x\r\tV1\t99\tSHUTDOWN" "")))
+         (_p3 (assert-err "HIGH-3 manifest '..' traversal" (cfg-map-res "../../etc/passwd" "")))
+         (_p4 (assert-err "HIGH-3 manifest inner '..' segment" (cfg-map-res "sub/../../x.ann" "")))
+         (_p5 (assert-err "HIGH-3 manifest absolute path" (cfg-map-res "/etc/passwd" "")))
+         (_p6 (assert-err "HIGH-3 manifest space" (cfg-map-res "a b.ann" "")))
+         (_p7 (assert-err "HIGH-3 CLI newline injection" (cfg-map-res "" "/tmp/x.ann\nV1 9 SHUTDOWN")))
+         (_p8 (assert-ok "HIGH-3 manifest relative path" (cfg-map-res "idx/items.ann" "")))
+         (_p9 (assert-ok "HIGH-3 manifest name containing '..' text" (cfg-map-res "items..v2.ann" "")))
+         (_p10 (assert-ok "HIGH-3 CLI absolute path" (cfg-map-res "../ignored" "/srv/idx/items.ann")))
+         ;; MEDIUM-2: extra bags are kept (the ranker rejects them) instead of being silently truncated.
+         (_m2 (assert-eq "MEDIUM-2 merge-context-bags keeps extra bags" 4
+                         (len (rs/merge-context-bags (list (list 1) nil (list 2) (list 3)) 3 nil nil))))
+         (_m2b (assert-eq "MEDIUM-2 merge-context-bags pads short" (list (list 1) nil nil)
+                          (rs/merge-context-bags (list (list 1)) 3 nil nil)))
+         ;; LOW-1: 4096 reverse-ordered candidates rank in O(K log K) with a stable tie order.
+         (n 4096)
+         (ids (iota-list 0 n nil))
+         (scores (scores-asc 0 n nil))
+         (t0 (sys-time-ns))
+         (resp (rs/format-recommend-response "big" ids scores scores 5 1 0 0))
+         (ms (/ (- (sys-time-ns) t0) 1000000))
+         (cands (get (assert-ok "big recommend json" (sjson/decode resp)) "candidates"))
+         (_l1 (assert-eq "LOW-1 best of 4096 first" (fx- n 1) (get (at cands 0) "id")))
+         (_l2 (assert-eq "LOW-1 descending order" (fx- n 5) (get (at cands 4) "id")))
+         (_l3 (assert-true (cat "LOW-1 4096-candidate ranking is fast (" (str ms) " ms)") (fx< ms 2000)))
+         (ties (get (assert-ok "tie json" (sjson/decode (rs/format-recommend-response "t" (list 7 3 9 1) (list 0.0 0.0 0.0 0.0)
+                                                                                       (list 1.0 2.0 1.0 2.0) 4 1 0 0)))
+                    "candidates"))
+         (_l4 (assert-eq "LOW-1 ties keep retrieval order" (list 3 1 7 9) (cand-ids-ordered ties 0 nil)))
+         ;; LOW-2: 5 histories (4,4,4,4,1) with max_seq_len 4 -> l_bkt 32, 12-token tail chunked 4+4+4+0.
+         (hitems (list (hstu-item 4 0) (hstu-item 4 4) (hstu-item 4 8) (hstu-item 4 12) (hstu-item 1 16)))
+         (pk (rs/pack-hstu-batch hitems 8 4))
+         (offs (nth 2 pk))
+         (_s0 (assert-eq "LOW-2 b_bkt" 8 (nth 6 pk)))
+         (_s1 (assert-eq "LOW-2 l_bkt" 32 (nth 7 pk)))
+         (_s2 (assert-eq "LOW-2 tail sequence count" 4 (rs/hstu-tail-seqs 32 4)))
+         (_s3 (assert-eq "LOW-2 seq offsets = b_bkt + T + 1" 13 (len offs)))
+         (_s4 (assert-eq "LOW-2 offsets end at l_bkt" 32 (nth 12 offs)))
+         (_s5 (assert-true (cat "LOW-2 every sequence <= max_seq_len: " (format-sexp offs)) (seq-lens-ok-p offs 4))))
+    (print "  [OK] Gate 16a: empty-allowlist flag, manifest ann_index hardening, no bag truncation, O(K log K) stable ranking, HSTU tail chunking")
+    t))
+
+;; Parses a recommend config with manifest ann_index p and CLI override cli (3 sparse tables, max-batch 32).
+(def- cfg-map-res ((p str) (cli str)) -> (pair sym any)
+  (rs/parse-recommend-config-map (map "ann_index" p) cli 3 32))
+
+;; Builds [lo, hi) as a list.
+(def- iota-list ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx>= lo hi) (reverse acc) (iota-list (fx+ lo 1) hi (cons lo acc))))
+
+;; Builds strictly ascending scores 0.0, 1.0, ... (reverse of the ranked order).
+(def- scores-asc ((i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (scores-asc (fx+ i 1) n (cons (f64 i) acc))))
+
+;; Collects candidate ids in response order.
+(def- cand-ids-ordered ((cands (vec any)) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i (len cands)) (reverse acc) (cand-ids-ordered cands (fx+ i 1) (cons (get (at cands i) "id") acc))))
+
+;; One HSTU test item with an n-token history starting at id base and candidate 1.
+(def- hstu-item ((n i64) (base i64)) -> rs/PredictItem
+  (rs/make-predictitem (list 0.0 0.0) (list (iota-list base (fx+ base n) nil) (list 1))))
+
+;; True iff consecutive offsets are monotonic with gaps of at most max-s.
+(def- seq-lens-ok-p ((offs (list i64)) (max-s i64)) -> bool
+  (or (null offs) (null (cdr offs))
+      (and (fx>= (cadr offs) (car offs)) (fx<= (fx- (cadr offs) (car offs)) max-s) (seq-lens-ok-p (cdr offs) max-s))))
+
+;; Offline ranker logit of one candidate under a 4-table model (candidate in slot 1).
+(def- cand-logit4 ((cfg rec/DlrmCfg) (tree (map str any)) (dense (list f64)) (bags (list (list i64))) (cand i64)) -> f64
+  (offline-logit cfg tree (cons dense (list (nth 0 bags) (list cand) (nth 2 bags) (nth 3 bags)))))
+
+;; Checks every candidate's ranker score against the 4-table offline model.
+(def- check-cands4-loop ((cands (vec any)) (i i64) (cfg rec/DlrmCfg) (tree (map str any)) (dense (list f64))
+                         (bags (list (list i64)))) -> bool
+  (if (fx>= i (len cands))
+    t
+    (let ((c (at cands i)))
+      (assert-close (cat "4-table candidate " (str (get c "id")) " score vs offline")
+                    (cand-logit4 cfg tree dense bags (get c "id")) (json-num-f64 (get c "score")) 1e-5)
+      (check-cands4-loop cands (fx+ i 1) cfg tree dense bags))))
+
+;; HIGH-1 + MEDIUM-2 live: "filter_ids": [] returns 0 candidates (never an unfiltered search) with the live
+;; version; /v1/recommend follows a reload that changes the sparse table count; extra bags and a wrong dense
+;; width are rejected with 400 even when no candidate is retrieved.
+(def- test-gate16-recommend-schema! ((srv-bin str) (probe str) (rt-bin str) (b-rec str) (ann-path str) (q (list f64))
+                                     (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((cfg4 (rec/make-dlrmcfg 4 8 (list "user" "item" "ctx" "extra") (list 16 24 12 10) (list 16 8) (list 16 1) 'sum))
+         (b4 (sh/path-join tmpdir "bundle_g16_4t"))
+         (tree4 (save-dlrm-bundle! b4 cfg4 2 909))
+         (qs (sjson/encode (list-to-vec q)))
+         (dj "\"dense\":[0.3,-0.6,1.2,0.05]")
+         (sv (start-server! srv-bin (sh/path-join tmpdir "p_g16_rec.txt") nil
+                            (list "--bundle" b-rec "--rt-bin" rt-bin "--workers" "1" "--max-batch" "32"
+                                  "--ann-index" ann-path "--health-interval-ms" "0")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((e1 (recommend! probe port (cat "{\"query\":" qs ",\"k\":8,\"filter_ids\":[]," dj "}")))
+                        (_e1 (assert-eq (cat "HIGH-1 empty allowlist 200: " (cdr e1)) 200 (car e1)))
+                        (j1 (assert-ok "HIGH-1 json" (sjson/decode (cdr e1))))
+                        (_e1c (assert-eq "HIGH-1 empty allowlist -> 0 candidates" 0 (len (get j1 "candidates"))))
+                        (_e1n (assert-eq "HIGH-1 empty allowlist -> num_retrieved 0" 0 (get j1 "num_retrieved")))
+                        (_e1v (assert-eq "MEDIUM-2 empty result reports the live version" 1 (get j1 "bundle_version")))
+                        (e2 (recommend! probe port (cat "{\"query\":" qs ",\"k\":8,\"filter_ids\":[]}")))
+                        (_e2 (assert-eq "MEDIUM-2 empty allowlist without dense -> 400" 400 (car e2)))
+                        (e3 (recommend! probe port (cat "{\"query\":" qs ",\"k\":8,\"filter_ids\":[],\"dense\":[1.0,2.0]}")))
+                        (_e3 (assert-eq "MEDIUM-2 wrong dense width with 0 candidates -> 400" 400 (car e3)))
+                        (e4 (recommend! probe port (cat "{\"query\":" qs ",\"k\":4," dj ",\"sparse\":[[1],[],[2],[3]]}")))
+                        (_e4 (assert-eq "MEDIUM-2 4 bags for a 3-table model -> 400" 400 (car e4)))
+                        (rl (http-req! probe port "POST" "/v1/reload" (cat "{\"bundle_dir\":\"" b4 "\"}")))
+                        (_rl (assert-eq (cat "MEDIUM-2 reload to a 4-table model: " (cdr rl)) 200 (car rl)))
+                        (r4 (recommend! probe port (cat "{\"query\":" qs ",\"k\":6,\"top_n\":6," dj ",\"sparse\":[[3,9],[],[4]]}")))
+                        (_r4 (assert-eq (cat "MEDIUM-2 recommend after table-count reload 200: " (cdr r4)) 200 (car r4)))
+                        (j4 (assert-ok "MEDIUM-2 json" (sjson/decode (cdr r4))))
+                        (_v4 (assert-eq "MEDIUM-2 reports reloaded version" 2 (get j4 "bundle_version")))
+                        (_n4 (assert-eq "MEDIUM-2 6 candidates" 6 (len (get j4 "candidates"))))
+                        (_c4 (check-cands4-loop (get j4 "candidates") 0 cfg4 tree4 (list 0.3 -0.6 1.2 0.05)
+                                                (list (list 3 9) nil (list 4) nil)))
+                        (r5 (recommend! probe port (cat "{\"query\":" qs ",\"k\":4," dj ",\"sparse\":[[3],[],[4],[7]]}")))
+                        (_r5 (assert-eq "MEDIUM-2 4 bags accepted by the 4-table model" 200 (car r5)))
+                        (_c5 (check-cands4-loop (get (assert-ok "r5 json" (sjson/decode (cdr r5))) "candidates") 0 cfg4 tree4
+                                                (list 0.3 -0.6 1.2 0.05) (list (list 3) nil (list 4) (list 7))))
+                        (r6 (recommend! probe port (cat "{\"query\":" qs ",\"k\":4," dj ",\"sparse\":[[3],[],[4],[7],[1]]}")))
+                        (_r6 (assert-eq "MEDIUM-2 5 bags for a 4-table model -> 400" 400 (car r6)))
+                        (r7 (recommend! probe port (cat "{\"query\":" qs ",\"k\":4,\"filter_ids\":[]," dj "}")))
+                        (_r7 (assert-eq "HIGH-1 empty allowlist after reload 200" 200 (car r7)))
+                        (j7 (assert-ok "r7 json" (sjson/decode (cdr r7)))))
+                   (assert-eq "HIGH-1 still 0 candidates" 0 (len (get j7 "candidates")))
+                   (assert-eq "MEDIUM-2 empty result reports version 2" 2 (get j7 "bundle_version"))))))
+         (_st (stop-server! probe (car sv) port)))
+    (if (eq (at tr 0) 'ok) t (error (cat "Gate 16 HIGH-1/MEDIUM-2 failed: " (str (at tr 1)))))))
+
+;; HIGH-2 live: a crashed retrieval daemon is killed and reaped exactly once; restarting the retrieval stage
+;; never SIGKILLs the reaped PID again (execve trace of every `kill -9`).
+(def- test-gate16-retriever-reap! ((srv-bin str) (probe str) (rt-bin str) (b-rec str) (ann-path str) (q (list f64))
+                                   (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((rt (private-rt-copy! rt-bin tmpdir "alien_ml_rt_g16_reap"))
+         (strace-bin (sh/sys-which "strace"))
+         (trace (sh/path-join tmpdir "g16_reap.trace"))
+         ;; LeakSanitizer cannot run under ptrace: an ASan daemon traced here keeps ASan/UBSan but skips leak checks.
+         (asan0 (sh/getenv "ASAN_OPTIONS"))
+         (asan (cat "ASAN_OPTIONS=" (if (and (stringp asan0) (fx> (len asan0) 0)) (cat asan0 ":") "") "detect_leaks=0"))
+         (env (if (null strace-bin) nil (list asan strace-bin "-f" "-e" "trace=execve" "-o" trace)))
+         (sv (start-server! srv-bin (sh/path-join tmpdir "p_g16_reap.txt") env
+                            (list "--bundle" b-rec "--rt-bin" rt "--workers" "1" "--max-batch" "32" "--transport" "unix"
+                                  "--ann-index" ann-path "--health-interval-ms" "0" "--rpc-timeout-ms" "3000")))
+         (port (cdr sv))
+         (body (cat "{\"query\":" (sjson/encode (list-to-vec q)) ",\"k\":4,\"dense\":[0.3,-0.6,1.2,0.05]}"))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((_w (assert-eq "HIGH-2 warm recommend" 200 (car (recommend! probe port body))))
+                        (wd (worker0-dpid! probe port))
+                        (p0 (retriever-pid! rt wd 40))
+                        (_k0 (signal-daemon! "-9" p0))
+                        (_s0 (sh/exec-cmd (list "sleep" "0.1") ""))
+                        (_f0 (assert-eq "HIGH-2 crashed retrieval daemon -> 503" 503 (car (recommend! probe port body))))
+                        (_g0 (assert-eq "HIGH-2 retrieval restarted -> 200" 200 (car (recommend! probe port body))))
+                        (p1 (retriever-pid! rt wd 40))
+                        (_n1 (assert-true "HIGH-2 restarted retrieval daemon has a new PID" (not (fx= p0 p1))))
+                        (_k1 (signal-daemon! "-9" p1))
+                        (_s1 (sh/exec-cmd (list "sleep" "0.1") ""))
+                        (_f1 (assert-eq "HIGH-2 second crash -> 503" 503 (car (recommend! probe port body))))
+                        (_g1 (assert-eq "HIGH-2 second restart -> 200" 200 (car (recommend! probe port body)))))
+                   (list p0 p1)))))
+         (sh-r (xa-try (lambda () (http-req! probe port "POST" "/v1/shutdown" ""))))
+         (rc (proc-wait (car sv))))
+    (if (not (eq (at tr 0) 'ok)) (error (cat "Gate 16 HIGH-2 failed: " (str (at tr 1)))) nil)
+    (assert-eq "HIGH-2 shutdown answered" 'ok (at sh-r 0))
+    (assert-eq "HIGH-2 clean exit" 0 rc)
+    (assert-eq "HIGH-2 no daemon left" 0 (len (procs-of! rt)))
+    (if (null strace-bin)
+      (print "[SKIP] Gate 16 HIGH-2 kill -9 execve count: strace not found")
+      (let ((txt (read-file trace)))
+        (assert-eq "HIGH-2 crashed PID p0 SIGKILLed exactly once (by its own reap)" 1
+                   (count-occ txt (cat "\"-9\", \"" (str (nth 0 (at tr 1))) "\"") 0 0))
+        (assert-eq "HIGH-2 crashed PID p1 SIGKILLed exactly once (by its own reap)" 1
+                   (count-occ txt (cat "\"-9\", \"" (str (nth 1 (at tr 1))) "\"") 0 0))))
+    (print "  [OK] Gate 16 HIGH-2: retrieval daemon crash -> 503 -> restart -> 200 (x2); each reaped PID SIGKILLed exactly once")
+    t))
+
+;; Starts serve_recsys expecting a startup failure; returns stderr.
+(def- expect-startup-fail! ((srv-bin str) (args (list str)) (ctx str)) -> str (!fs-ro !exec !try)
+  (let ((r (sh/exec-timeout 30 nil (cons srv-bin (append args (list "--port" "0"))) "")))
+    (assert-eq (cat ctx " startup fails (stderr: " (at r 2) ")") 1 (at r 0))
+    (at r 2)))
+
+;; Writes a manifest recommend block with ann_index p and asserts startup fails with a diagnostic containing needle.
+(def- try-bad-manifest! ((srv-bin str) (bd str) (args (list str)) (p str) (ctx str) (needle str)) -> bool
+                        (!fs !fs-ro !exec !try)
+  (add-recommend-block! bd (map "ann_index" p "candidate_feature" 1))
+  (let ((err (expect-startup-fail! srv-bin args ctx)))
+    (assert-true (cat ctx " diagnosed: " err) (strx/contains err needle))))
+
+;; HIGH-3 live: manifest recommend.ann_index CR/LF/TAB command injection and path traversal fail closed at
+;; startup; an injected CLI --ann-index is rejected too.
+(def- test-gate16-manifest-path! ((srv-bin str) (rt-bin str) (cfg rec/DlrmCfg) (ann-path str) (tmpdir str))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((bd (sh/path-join tmpdir "bundle_g16_badpath"))
+         (_t (save-dlrm-bundle! bd cfg 1 707))
+         (_cp (sh/exec-cmd (list "cp" ann-path (sh/path-join bd "items.ann")) ""))
+         (args (list "--bundle" bd "--rt-bin" rt-bin "--workers" "1" "--health-interval-ms" "0")))
+    (try-bad-manifest! srv-bin bd args "items.ann\nV1 99 SHUTDOWN" "HIGH-3 manifest '\\nV1 99 SHUTDOWN'" "whitespace or control")
+    (try-bad-manifest! srv-bin bd args "items.ann\nV1\t99\tSHUTDOWN" "HIGH-3 manifest LF/TAB injection" "whitespace or control")
+    (try-bad-manifest! srv-bin bd args "items.ann\r" "HIGH-3 manifest CR" "whitespace or control")
+    (try-bad-manifest! srv-bin bd args "../../etc/passwd" "HIGH-3 manifest '../../etc/passwd'" "inside the bundle")
+    (try-bad-manifest! srv-bin bd args "/etc/passwd" "HIGH-3 manifest absolute path" "inside the bundle")
+    (let ((err (expect-startup-fail! srv-bin (append args (list "--ann-index" (cat ann-path "\nV1 99 SHUTDOWN")))
+                                     "HIGH-3 CLI --ann-index newline")))
+      (assert-true (cat "HIGH-3 CLI injection diagnosed: " err) (strx/contains err "whitespace or control")))
+    (print "  [OK] Gate 16 HIGH-3: manifest ann_index LF/CR/TAB injection, '../../etc/passwd' and absolute paths, and an injected --ann-index all fail closed at startup")
+    t))
+
+;; Polls /v1/workers until worker wid reports status.
+(def- wait-worker-status! ((probe str) (port i64) (wid i64) (status str) (tries i64)) -> (map str any) (!fs-ro !exec !try)
+  (let* ((m (assert-ok "workers poll" (sjson/decode (cdr (http-req! probe port "GET" "/v1/workers" "")))))
+         (w (at (get m "workers") wid)))
+    (cond
+      ((equal (get w "status") status) w)
+      ((fx<= tries 0) (error (cat "timed out waiting for worker " (str wid) " status " status ", last " (get w "status"))))
+      (t (sh/exec-cmd (list "sleep" "0.05") "") (wait-worker-status! probe port wid status (fx- tries 1))))))
+
+;; HIGH-4 live: a fail-closed periodic health ping that finds worker 0's daemon dead releases its control
+;; reservation, so /v1/reload still commits on the healthy worker 1 (no 504 wedge).
+(def- test-gate16-health-reload! ((srv-bin str) (probe str) (rt-bin str) (b1 str) (b2 str) (cfg rec/DlrmCfg)
+                                  (t2 (map str any)) (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((sv (start-server! srv-bin (sh/path-join tmpdir "p_g16_health.txt") nil
+                            (list "--bundle" b1 "--rt-bin" rt-bin "--workers" "2" "--daemon-recovery" "fail-closed"
+                                  "--transport" "unix" "--health-interval-ms" "150" "--reload-timeout-ms" "4000"
+                                  "--max-batch" "1" "--max-wait-ms" "0")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((d0 (worker0-dpid! probe port))
+                        (_k (signal-daemon! "-9" d0))
+                        ;; Only the periodic health ping can discover the death (no traffic is sent).
+                        (_dead (wait-worker-status! probe port 0 "dead" 100))
+                        (_h1 (wait-worker-status! probe port 1 "healthy" 20))
+                        (_sl (sh/exec-cmd (list "sleep" "0.4") ""))
+                        (t0 (sys-time-ns))
+                        (rel (http-req! probe port "POST" "/v1/reload" (cat "{\"bundle_dir\":\"" b2 "\"}")))
+                        (ms (/ (- (sys-time-ns) t0) 1000000))
+                        (_rc (assert-eq (cat "HIGH-4 reload on the surviving worker 200 (" (str ms) " ms): " (cdr rel)) 200 (car rel)))
+                        (s0 (make-small-sample 6)))
+                   (assert-all-predicts-ver-loop! probe port (small-sample-json s0) 2 (offline-logit cfg t2 s0) 4)
+                   ms))))
+         (_st (stop-server! probe (car sv) port)))
+    (if (eq (at tr 0) 'ok)
+      (progn
+        (print (cat "  [OK] Gate 16 HIGH-4: fail-closed health ping on a dead worker releases its reservation; /v1/reload commits on worker 1 in "
+                    (str (at tr 1)) " ms"))
+        t)
+      (error (cat "Gate 16 HIGH-4 failed: " (str (at tr 1)))))))
+
+;; MEDIUM-1 live: /v1/shutdown while the retrieval daemon is SIGSTOPped mid-request force-kills it and removes
+;; its session dir instead of orphaning it.
+(def- test-gate16-shutdown-retriever! ((srv-bin str) (probe str) (rt-bin str) (b-rec str) (ann-path str) (q (list f64))
+                                       (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((rt (private-rt-copy! rt-bin tmpdir "alien_ml_rt_g16_stop"))
+         (sv (start-server! srv-bin (sh/path-join tmpdir "p_g16_stop.txt") nil
+                            (list "--bundle" b-rec "--rt-bin" rt "--workers" "1" "--max-batch" "32" "--transport" "unix"
+                                  "--ann-index" ann-path "--health-interval-ms" "0" "--rpc-timeout-ms" "20000"
+                                  "--predict-timeout-ms" "4000" "--shutdown-timeout-ms" "3000")))
+         (port (cdr sv))
+         (body (cat "{\"query\":" (sjson/encode (list-to-vec q)) ",\"k\":4,\"dense\":[0.3,-0.6,1.2,0.05]}"))
+         (pr (xa-try
+               (lambda ()
+                 (let* ((_w (assert-eq "MEDIUM-1 warm recommend" 200 (car (recommend! probe port body))))
+                        (p (retriever-pid! rt (worker0-dpid! probe port) 40))
+                        (_d (assert-true "MEDIUM-1 retrieval session dir exists" (fx> (len (sess-dirs-of! p)) 0))))
+                   (signal-daemon! "-STOP" p)
+                   p))))
+         (p (if (eq (at pr 0) 'ok) (at pr 1) 0))
+         (held (if (fx> p 0) (proc-spawn (list probe (str port) "POST" "/v1/recommend" body)) 0))
+         (_sl (sh/exec-cmd (list "sleep" "0.3") ""))
+         (t0 (sys-time-ns))
+         (sh-r (xa-try (lambda () (http-req! probe port "POST" "/v1/shutdown" ""))))
+         (rc (proc-wait (car sv)))
+         (ms (/ (- (sys-time-ns) t0) 1000000))
+         (gone (if (fx> p 0) (await-pid-gone! rt p 60) t))
+         (dirs (if (fx> p 0) (sess-dirs-of! p) "")))
+    ;; Test hygiene only: never leave a stopped daemon behind if the server orphaned it.
+    (if (and (fx> p 0) (not gone)) (sh/exec-cmd (list "kill" "-9" (str p)) "") nil)
+    (if (fx> held 0) (xa-try (lambda () (proc-wait held))) nil)
+    (if (not (eq (at pr 0) 'ok)) (error (cat "Gate 16 MEDIUM-1 setup failed: " (str (at pr 1)))) nil)
+    (assert-eq "MEDIUM-1 shutdown answered" 'ok (at sh-r 0))
+    (assert-eq "MEDIUM-1 server exits cleanly" 0 rc)
+    (assert-true "MEDIUM-1 SIGSTOPped retrieval daemon force-killed (not orphaned)" gone)
+    (assert-eq "MEDIUM-1 retrieval session dir removed" "" dirs)
+    (assert-eq "MEDIUM-1 no daemon left" 0 (len (procs-of! rt)))
+    (print (cat "  [OK] Gate 16 MEDIUM-1: /v1/shutdown with a SIGSTOPped mid-request retrieval daemon force-killed it and removed its session dir ("
+                (str ms) " ms)"))
+    t))
+
+;; Source of a fault-injecting alien-ml-rt proxy: it spawns the real daemon, relays V1 lines over its own
+;; AF_UNIX socket, and after the first NON_FINITE reply drops both connections on the second PLAN_RUN
+;; (a terminal link fault in the middle of NON_FINITE isolation).
+(def- fault-proxy-source () -> str
+  (bytes-concat
+    (list
+      "(import exp.str :as strx)\n"
+      "(def- relay-loop ((cfd i64) (dfd i64) (armed bool) (runs i64)) -> i64 (!io !net)\n"
+      "  (let ((line (unix-read-line cfd)))\n"
+      "    (if (not (stringp line))\n"
+      "      0\n"
+      "      (let* ((cmd (strx/rstrip-nl line))\n"
+      "             (runs2 (if (and armed (fx>= (string-find cmd \" PLAN_RUN \" 0) 0)) (fx+ runs 1) runs)))\n"
+      "        (if (fx>= runs2 2)\n"
+      "          (progn (unix-close cfd) (unix-close dfd) (read-line) 3)\n"
+      "          (progn\n"
+      "            (unix-write-bounded dfd (cat cmd \"\\n\") 60000)\n"
+      "            (let ((rep (unix-read-line dfd)))\n"
+      "              (if (not (stringp rep))\n"
+      "                0\n"
+      "                (let ((r (strx/rstrip-nl rep)))\n"
+      "                  (unix-write-bounded cfd (cat r \"\\n\") 60000)\n"
+      "                  (relay-loop cfd dfd (or armed (fx>= (string-find r \"NON_FINITE\" 0) 0)) runs2))))))))))\n"
+      "(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec)\n"
+      "  (let* ((args (cdr (sys-argv)))\n"
+      "         (ph (proc-spawn args))\n"
+      "         (parts (strx/split-ws (proc-read-line ph)))\n"
+      "         (dir (nth 2 parts))\n"
+      "         (psock (cat dir \"/proxy.sock\"))\n"
+      "         (lfd (unix-listen psock))\n"
+      "         (dfd (unix-connect (nth 1 parts))))\n"
+      "    (print (cat \"READY \" psock \" \" dir \" \" (nth 3 parts)))\n"
+      "    (let ((rc (relay-loop (unix-accept lfd) dfd nil 0)))\n"
+      "      (proc-write ph nil)\n"
+      "      (proc-wait ph)\n"
+      "      rc)))\n")))
+
+;; Collects the HTTP status line of each finished probe process.
+(def- read-statuses! ((phs (list i64)) (acc (list i64))) -> (list i64) (!exec !try)
+  (if (null phs)
+    (reverse acc)
+    (let* ((line (proc-read-line (car phs)))
+           (_w (proc-wait (car phs)))
+           (code (if (stringp line) (strx/parse-int-strict (strx/trim line)) nil)))
+      (read-statuses! (cdr phs) (cons (if (null code) 0 code) acc)))))
+
+;; Counts occurrences of x in xs.
+(def- count-i64 ((xs (list i64)) (x i64) (acc i64)) -> i64
+  (if (null xs) acc (count-i64 (cdr xs) x (if (fx= (car xs) x) (fx+ acc 1) acc))))
+
+;; MEDIUM-3 live: a terminal link fault in the middle of NON_FINITE isolation answers every request the
+;; isolation pass had not reached with 503 immediately (never a 504 at the predict deadline).
+(def- test-gate16-isolation-fault! ((srv-bin str) (probe str) (rt-bin str) (cfg rec/DlrmCfg) (tmpdir str))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((psrc (sh/path-join tmpdir "g16_fault_proxy.aln"))
+         (pbin (sh/path-join tmpdir "g16_fault_proxy"))
+         (_ws (write-file psrc (fault-proxy-source)))
+         (cp (sh/exec-timeout 90 nil (list "build/alien" "-O1" "--lib-dir" "lib" "--file" psrc "--bin" pbin) ""))
+         (_cc (assert-eq (cat "compile fault proxy: " (at cp 2)) 0 (at cp 0)))
+         (wrap (sh/path-join tmpdir "g16_fault_rt.sh"))
+         (_ww (write-file wrap (cat "#!/bin/sh\nexec \"" pbin "\" \"" rt-bin "\" \"$@\"\n")))
+         (_ch (assert-eq "chmod fault wrapper" 0 (at (sh/exec-cmd (list "chmod" "+x" wrap) "") 0)))
+         ;; Bundle whose int8 QGEMM overflows for large (still finite) dense inputs.
+         (bh (sh/path-join tmpdir "bundle_g16_hi_w"))
+         (tree (rec/init-dlrm cfg (cons 505 606)))
+         (big-w (ten/tensor-from-f32-list (list 16 4) (repeat-f64-loop 64 1.0e32 nil)))
+         (_svh (assert-ok "save hi-w bundle"
+                          (mdata/save-infer-bundle bh "DLRM" 1 (rs/dlrm-cfg-to-config-map cfg)
+                                                   (flatten-dlrm-weights (put tree "dense" (put (get tree "dense") "dense_arch.0.w" big-w))))))
+         (good "{\"items\":[{\"dense\":[0.0,0.0,0.0,0.0],\"sparse\":[[1],[2],[3]]}]}")
+         (bad "{\"items\":[{\"dense\":[1.0e8,1.0e8,1.0e8,1.0e8],\"sparse\":[[1],[2],[3]]}]}")
+         (sv (start-server! srv-bin (sh/path-join tmpdir "p_g16_iso.txt") nil
+                            (list "--bundle" bh "--rt-bin" wrap "--workers" "1" "--transport" "unix" "--quant" "int8"
+                                  "--max-batch" "8" "--max-wait-ms" "500" "--predict-timeout-ms" "15000"
+                                  "--health-interval-ms" "0")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((w (assert-ok "iso workers" (sjson/decode (cdr (http-req! probe port "GET" "/v1/workers" "")))))
+                        (_tu (assert-eq "MEDIUM-3 proxy keeps AF_UNIX" "unix" (get (at (get w "workers") 0) "transport")))
+                        (t0 (sys-time-ns))
+                        (phs (list (proc-spawn (list probe (str port) "POST" "/v1/predict" good))
+                                   (proc-spawn (list probe (str port) "POST" "/v1/predict" bad))
+                                   (proc-spawn (list probe (str port) "POST" "/v1/predict" good))))
+                        (sts (read-statuses! phs nil))
+                        (ms (/ (- (sys-time-ns) t0) 1000000)))
+                   (assert-eq (cat "MEDIUM-3 no request waits for its 504 deadline: " (format-sexp sts)) 0 (count-i64 sts 504 0))
+                   (assert-true (cat "MEDIUM-3 every client answered promptly (" (str ms) " ms)") (fx< ms 8000))
+                   (assert-true (cat "MEDIUM-3 requests not reached by isolation get 503: " (format-sexp sts))
+                                (fx>= (count-i64 sts 503 0) 2))
+                   (assert-eq (cat "MEDIUM-3 all three answered: " (format-sexp sts)) 3
+                              (fx+ (count-i64 sts 503 0) (fx+ (count-i64 sts 200 0) (count-i64 sts 400 0))))
+                   (list sts ms)))))
+         (_st (stop-server! probe (car sv) port)))
+    (if (eq (at tr 0) 'ok)
+      (progn
+        (print (cat "  [OK] Gate 16 MEDIUM-3: link fault mid NON_FINITE isolation answered every coalesced client at once "
+                    (format-sexp (nth 0 (at tr 1))) " in " (str (nth 1 (at tr 1))) " ms (no 504)"))
+        t)
+      (error (cat "Gate 16 MEDIUM-3 failed: " (str (at tr 1)))))))
+
+;; Runs every Serving v2.5 review round 1 regression (pure + live).
+(def- test-gate16-review-fixes! ((srv-bin str) (probe str) (rt-bin str) (b1 str) (b2 str) (cfg rec/DlrmCfg)
+                                 (t2 (map str any)) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try !dyn)
+  (test-gate16-pure!)
+  (let* ((b-rec (sh/path-join tmpdir "bundle_g16_rec"))
+         (tree (save-dlrm-bundle! b-rec cfg 1 707))
+         (ann (sh/path-join tmpdir "g16_items_hnsw.ann"))
+         (_bi (build-item-index! rt-bin (table-vec (get (get tree "sparse") "item")) ann))
+         (q (list 0.9 -0.4 0.3 0.7 -0.2 0.5 -0.8 0.1)))
+    (test-gate16-recommend-schema! srv-bin probe rt-bin b-rec ann q tmpdir)
+    (print "  [OK] Gate 16 HIGH-1 + MEDIUM-2: \"filter_ids\": [] -> 0 candidates (live version), recommend follows a 3 -> 4 table reload, extra bags / wrong dense width -> 400")
+    (test-gate16-retriever-reap! srv-bin probe rt-bin b-rec ann q tmpdir)
+    (test-gate16-manifest-path! srv-bin rt-bin cfg ann tmpdir)
+    (test-gate16-health-reload! srv-bin probe rt-bin b1 b2 cfg t2 tmpdir)
+    (test-gate16-shutdown-retriever! srv-bin probe rt-bin b-rec ann q tmpdir)
+    (test-gate16-isolation-fault! srv-bin probe rt-bin cfg tmpdir))
+  (print "  [OK] Gate 16: review round 1 regressions verified (HIGH-1..4, MEDIUM-1..3, LOW-1..2)")
+  t)
+
+;; ---------------------------------------------------------------------------
 ;; Entry Point
 ;; ---------------------------------------------------------------------------
 
@@ -2249,6 +2758,7 @@
                     (test-gate13-cuda! srv-bin probe rt-bin b1 b2 cfg t1 t2 tmpdir)
                     (test-gate14-multi-model! srv-bin probe rt-bin tmpdir)
                     (test-gate15-recommend! srv-bin lg-bin probe rt-bin cfg tmpdir)
+                    (test-gate16-review-fixes! srv-bin probe rt-bin b1 b2 cfg t2 tmpdir)
                     t))))
          (_rm (sh/rm-rf tmpdir)))
     (if (eq (at res 0) 'ok)
