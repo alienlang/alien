@@ -1,0 +1,2387 @@
+// [Alien pure view (go) | 90 fns, 12 structs | 43 effectful]
+// effects: spawn=3
+package acr_redis
+
+// Alien semantics helpers used below
+type AlSym string
+
+type AlPid[M any] any
+
+type AlPair struct {
+	Head any
+	Tail any
+}
+
+func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return alEq(a, b)
+	}
+}
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
+	}
+}
+func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
+func alRecv() any { return nil }
+func alRecvTimeout(ms int64) any { _ = ms; return nil }
+
+// module acr_redis
+
+// export: resp-max-depth, resp-max-bulk-len, resp-max-elems, resp-max-line-len, resp-max-push-skip, redis-max-timeout-ms, redis-pool-checkout-ms, respval, respsimple, resperror, respint, respbulk, respnull, respbool, respdouble, respbignum, respbloberror, respverbatim, resparray, respmap, respset, resppush, redisconn, make-redisconn, redisconn-p, redisconn-actor, redisconn-timeout-ms, redisconnmsg, rconncmd, rconnpipeline, rconnclose, rconnshutdown, redisconnreply, rconnvalreply, rconnpipereply, rconnclosereply, redispool, make-redispool, redispool-p, redispool-actor, redispoolmsg, rpoolcheckout, rpoolcheckin, rpooldrop, rpoolcancel, rpoolconnected, rpoolstats, rpoolstop, redispoolreply, rpoolconnreply, rpoolcancelack, rpoolstatsreply, rpoolstopreply, redispoolstats, make-redispoolstats, redispoolstats-p, redispoolstats-idle, redispoolstats-leased, redispoolstats-open, redispoolstats-waiters, redispoolstats-pending, redispoolstats-stopping, resp-encode, resp-encode-cmd, resp-decode-at, resp-decode, redis-connect, redis-cmd, redis-get, redis-set, redis-del, redis-incr, redis-pipeline, redis-close, redis-pool-start, redis-pool-checkout, redis-pool-checkin, redis-pool-drop, redis-pool-cmd, redis-pool-cmd-opts, redis-pool-stats, redis-pool-stop
+
+// import acr_net as net
+
+// import result
+
+// Maximum aggregate nesting depth allowed during RESP3/RESP2 encoding and decoding.
+func respMaxDepth() int64 {
+	return 64
+}
+
+// Maximum bulk string, blob error, or verbatim string payload length (16 MiB).
+func respMaxBulkLen() int64 {
+	return 16777216
+}
+
+// Maximum element count allowed in a single RESP3 array, map, set, or push.
+func respMaxElems() int64 {
+	return 65536
+}
+
+// Maximum single RESP header/simple line length before CRLF (64 KiB).
+func respMaxLineLen() int64 {
+	return 65536
+}
+
+// Maximum consecutive out-of-band RESP3 Push frames skipped while awaiting one command reply.
+func respMaxPushSkip() int64 {
+	return 4096
+}
+
+// Largest accepted per-request timeout-ms for Redis connections (1 hour); timeouts must be >= 1.
+func redisMaxTimeoutMs() int64 {
+	return 3600000
+}
+
+// Default time redis-pool-cmd waits for a pool checkout before cancelling its queued request.
+func redisPoolCheckoutMs() int64 {
+	return 30000
+}
+
+// Unified RESP3 and RESP2 value AST supporting all wire types.
+type RespVal interface {
+	isRespVal()
+}
+
+type RespSimple struct {
+	Val string
+}
+
+func (RespSimple) isRespVal() {}
+
+type RespError struct {
+	Val string
+}
+
+func (RespError) isRespVal() {}
+
+type RespInt struct {
+	Val int64
+}
+
+func (RespInt) isRespVal() {}
+
+type RespBulk struct {
+	Val string
+}
+
+func (RespBulk) isRespVal() {}
+
+type RespNull struct{}
+
+func (RespNull) isRespVal() {}
+
+type RespBool struct {
+	Val bool
+}
+
+func (RespBool) isRespVal() {}
+
+type RespDouble struct {
+	Val float64
+}
+
+func (RespDouble) isRespVal() {}
+
+type RespBigNum struct {
+	Val string
+}
+
+func (RespBigNum) isRespVal() {}
+
+type RespBlobError struct {
+	Val string
+}
+
+func (RespBlobError) isRespVal() {}
+
+type RespVerbatim struct {
+	Enc string
+	Val string
+}
+
+func (RespVerbatim) isRespVal() {}
+
+type RespArray struct {
+	Items []RespVal
+}
+
+func (RespArray) isRespVal() {}
+
+type RespMap struct {
+	Entries []struct{ Head RespVal; Tail RespVal }
+}
+
+func (RespMap) isRespVal() {}
+
+type RespSet struct {
+	Items []RespVal
+}
+
+func (RespSet) isRespVal() {}
+
+type RespPush struct {
+	Items []RespVal
+}
+
+func (RespPush) isRespVal() {}
+
+// Typed request protocol sent to a Redis connection actor (RConnShutdown closes without a reply).
+type RedisConnMsg interface {
+	isRedisConnMsg()
+}
+
+type RConnCmd struct {
+	Reply AlPid[RedisConnReply]
+	Ref int64
+	Args []string
+}
+
+func (RConnCmd) isRedisConnMsg() {}
+
+type RConnPipeline struct {
+	Reply AlPid[RedisConnReply]
+	Ref int64
+	Cmds [][]string
+}
+
+func (RConnPipeline) isRedisConnMsg() {}
+
+type RConnClose struct {
+	Reply AlPid[RedisConnReply]
+	Ref int64
+}
+
+func (RConnClose) isRedisConnMsg() {}
+
+type RConnShutdown struct{}
+
+func (RConnShutdown) isRedisConnMsg() {}
+
+// Typed response protocol returned by a Redis connection actor.
+type RedisConnReply interface {
+	isRedisConnReply()
+}
+
+type RConnValReply struct {
+	Ref int64
+	Res Result[RespVal, string]
+}
+
+func (RConnValReply) isRedisConnReply() {}
+
+type RConnPipeReply struct {
+	Ref int64
+	Res Result[[]RespVal, string]
+}
+
+func (RConnPipeReply) isRedisConnReply() {}
+
+type RConnCloseReply struct {
+	Ref int64
+	Ok bool
+}
+
+func (RConnCloseReply) isRedisConnReply() {}
+
+// Handle wrapping a live Redis TCP connection actor and its per-request timeout.
+type RedisConn struct {
+	Actor AlPid[RedisConnMsg]
+	TimeoutMs int64
+}
+
+func makeRedisconn(actor AlPid[RedisConnMsg], timeoutMs int64) RedisConn {
+	return RedisConn{Actor: actor, TimeoutMs: timeoutMs}
+}
+
+// Snapshot of pool accounting: idle and leased connections, open slots (idle + leased + pending
+// connects), queued waiters, in-flight background connects, and whether the pool is stopping.
+type RedisPoolStats struct {
+	Idle int64
+	Leased int64
+	Open int64
+	Waiters int64
+	Pending int64
+	Stopping bool
+}
+
+func makeRedispoolstats(idle int64, leased int64, open int64, waiters int64, pending int64, stopping bool) RedisPoolStats {
+	return RedisPoolStats{Idle: idle, Leased: leased, Open: open, Waiters: waiters, Pending: pending, Stopping: stopping}
+}
+
+// Typed request protocol sent to a Redis connection pool manager actor. RPoolConnected is sent
+// only by the pool's own background connector actors.
+type RedisPoolMsg interface {
+	isRedisPoolMsg()
+}
+
+type RPoolCheckout struct {
+	Reply AlPid[RedisPoolReply]
+	Ref int64
+}
+
+func (RPoolCheckout) isRedisPoolMsg() {}
+
+type RPoolCheckin struct {
+	Conn RedisConn
+}
+
+func (RPoolCheckin) isRedisPoolMsg() {}
+
+type RPoolDrop struct {
+	Conn RedisConn
+}
+
+func (RPoolDrop) isRedisPoolMsg() {}
+
+type RPoolCancel struct {
+	Reply AlPid[RedisPoolReply]
+	Ref int64
+}
+
+func (RPoolCancel) isRedisPoolMsg() {}
+
+type RPoolConnected struct {
+	Res Result[RedisConn, string]
+}
+
+func (RPoolConnected) isRedisPoolMsg() {}
+
+type RPoolStats struct {
+	Reply AlPid[RedisPoolReply]
+	Ref int64
+}
+
+func (RPoolStats) isRedisPoolMsg() {}
+
+type RPoolStop struct {
+	Reply AlPid[RedisPoolReply]
+	Ref int64
+}
+
+func (RPoolStop) isRedisPoolMsg() {}
+
+// Typed response protocol returned by a Redis connection pool manager actor.
+type RedisPoolReply interface {
+	isRedisPoolReply()
+}
+
+type RPoolConnReply struct {
+	Ref int64
+	Res Result[RedisConn, string]
+}
+
+func (RPoolConnReply) isRedisPoolReply() {}
+
+type RPoolCancelAck struct {
+	Ref int64
+}
+
+func (RPoolCancelAck) isRedisPoolReply() {}
+
+type RPoolStatsReply struct {
+	Ref int64
+	Stats RedisPoolStats
+}
+
+func (RPoolStatsReply) isRedisPoolReply() {}
+
+type RPoolStopReply struct {
+	Ref int64
+	Ok bool
+}
+
+func (RPoolStopReply) isRedisPoolReply() {}
+
+// Handle wrapping a running Redis connection pool manager actor.
+type RedisPool struct {
+	Actor AlPid[RedisPoolMsg]
+}
+
+func makeRedispool(actor AlPid[RedisPoolMsg]) RedisPool {
+	return RedisPool{Actor: actor}
+}
+
+// Fresh per-request correlation ref from the monotonic clock. Callers also drain stale replies
+// before each request, so a late reply to a timed-out request can never match a later one.
+// local
+// !caps: !io
+func freshRef() int64 {
+	return sysTimeNs()
+}
+
+// Return t iff s can be framed as a RESP line: no CR or LF bytes and at most RESP-MAX-LINE-LEN bytes.
+// local
+func lineSafeP(s string) bool {
+	return ((alLen(s) <= 65536) && (bytesFindByte(s, 0, 13) < 0) && (bytesFindByte(s, 0, 10) < 0))
+}
+
+// Encode a list of RespVal items at depth into the reversed chunk accumulator, failing on any item.
+// local
+func encodeItems(xs []RespVal, depth int64, acc []string) Result[string, string] {
+	if (xs == nil) {
+		return ok(bytesConcat(reverse(acc)))
+	} else {
+		_ = encodeDepth(alHead(xs), depth)
+		if false {
+			return err(e)
+		}
+		if false {
+			return encodeItems(alTail(xs), depth, alCons(s, acc))
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Encode a list of key-value RespVal pairs at depth into the reversed chunk accumulator.
+// local
+func encodePairs(xs []struct{ Head RespVal; Tail RespVal }, depth int64, acc []string) Result[string, string] {
+	if (xs == nil) {
+		return ok(bytesConcat(reverse(acc)))
+	} else {
+		kv := alHead(xs)
+		_ = encodeDepth(alHead(kv), depth)
+		if false {
+			return err(e)
+		}
+		if false {
+			_ = encodeDepth(alTail(kv), depth)
+			if false {
+				return err(e)
+			}
+			if false {
+				return encodePairs(alTail(xs), depth, alCons(vs, alCons(ks, acc)))
+			}
+			panic("non-exhaustive")
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Encode an aggregate header (prefix + count) followed by its encoded items, bounding the count.
+// local
+func encodeAggregate(prefix string, items []RespVal, depth int64) Result[string, string] {
+	if (alLen(items) > 65536) {
+		return err("limit: RESP aggregate exceeds 65536 elements")
+	} else {
+		return encodeItems(items, alWrap((depth + 1)), []any{alCat(prefix, alStr(alLen(items)), "\r\n")})
+	}
+}
+
+// Encode a length-prefixed blob (bulk string or blob error) bounded by RESP-MAX-BULK-LEN.
+// local
+func encodeBlob(prefix string, s string) Result[string, string] {
+	if (alLen(s) > 16777216) {
+		return err("limit: RESP bulk payload exceeds 16 MiB")
+	} else {
+		return ok(alCat(prefix, alStr(alLen(s)), "\r\n", s, "\r\n"))
+	}
+}
+
+// Encode one RespVal at nesting depth, failing closed on CR/LF in line types, invalid bignums,
+// non-3-byte verbatim encodings, oversized payloads, or nesting deeper than RESP-MAX-DEPTH.
+// local
+func encodeDepth(v RespVal, depth int64) Result[string, string] {
+	if (depth > 64) {
+		return err("limit: RESP nesting depth exceeds 64")
+	} else {
+		__xar_m := v
+		if __xar_v, ok := __xar_m.(RespSimple); ok {
+			s := __xar_v.Val
+			_ = s
+			if alTruthy(lineSafeP(s)) {
+				return ok(alCat("+", s, "\r\n"))
+			} else {
+				return err("protocol: CR/LF in RESP simple string")
+			}
+		}
+		if __xar_v, ok := __xar_m.(RespError); ok {
+			s := __xar_v.Val
+			_ = s
+			if alTruthy(lineSafeP(s)) {
+				return ok(alCat("-", s, "\r\n"))
+			} else {
+				return err("protocol: CR/LF in RESP simple error")
+			}
+		}
+		if __xar_v, ok := __xar_m.(RespInt); ok {
+			n := __xar_v.Val
+			_ = n
+			return ok(alCat(":", alStr(n), "\r\n"))
+		}
+		if __xar_v, ok := __xar_m.(RespBulk); ok {
+			s := __xar_v.Val
+			_ = s
+			return encodeBlob("$", s)
+		}
+		if _, ok := __xar_m.(RespNull); ok {
+			return ok("_\r\n")
+		}
+		if __xar_v, ok := __xar_m.(RespBool); ok {
+			b := __xar_v.Val
+			_ = b
+			return ok(func() any { if alTruthy(b) { return "#t\r\n" }; return "#f\r\n" }())
+		}
+		if __xar_v, ok := __xar_m.(RespDouble); ok {
+			d := __xar_v.Val
+			_ = d
+			s := f64ToStr(d)
+			_ = parseRespDouble(s)
+			if false {
+				return err("protocol: RESP3 double has no valid wire form")
+			}
+			if false {
+				return ok(alCat(",", s, "\r\n"))
+			}
+			panic("non-exhaustive")
+		}
+		if __xar_v, ok := __xar_m.(RespBigNum); ok {
+			s := __xar_v.Val
+			_ = s
+			if (alTruthy(lineSafeP(s)) && alTruthy(validBignumP(s))) {
+				return ok(alCat("(", s, "\r\n"))
+			} else {
+				return err("protocol: invalid RESP3 bignum")
+			}
+		}
+		if __xar_v, ok := __xar_m.(RespBlobError); ok {
+			s := __xar_v.Val
+			_ = s
+			return encodeBlob("!", s)
+		}
+		if __xar_v, ok := __xar_m.(RespVerbatim); ok {
+			enc := __xar_v.Enc
+			_ = enc
+			s := __xar_v.Val
+			_ = s
+			if (!(alLen(enc) == 3)) {
+				return err("protocol: RESP3 verbatim encoding must be 3 bytes")
+			} else {
+				return encodeBlob("=", alCat(enc, ":", s))
+			}
+		}
+		if __xar_v, ok := __xar_m.(RespArray); ok {
+			items := __xar_v.Items
+			_ = items
+			return encodeAggregate("*", items, depth)
+		}
+		if __xar_v, ok := __xar_m.(RespMap); ok {
+			entries := __xar_v.Entries
+			_ = entries
+			if (alLen(entries) > 65536) {
+				return err("limit: RESP aggregate exceeds 65536 elements")
+			} else {
+				return encodePairs(entries, alWrap((depth + 1)), []any{alCat("%", alStr(alLen(entries)), "\r\n")})
+			}
+		}
+		if __xar_v, ok := __xar_m.(RespSet); ok {
+			items := __xar_v.Items
+			_ = items
+			return encodeAggregate("~", items, depth)
+		}
+		if __xar_v, ok := __xar_m.(RespPush); ok {
+			items := __xar_v.Items
+			_ = items
+			return encodeAggregate(">", items, depth)
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Encode any RespVal into canonical RESP3 wire bytes, or (Err msg) when it cannot be framed safely.
+func respEncode(v RespVal) Result[string, string] {
+	return encodeDepth(v, 0)
+}
+
+// Encode a list of bulk string arguments as a RESP command array.
+// local
+func encodeCmdArgs(args []string, acc []string) string {
+	if (args == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		a := alHead(args)
+		return encodeCmdArgs(alTail(args), alCons(alCat("$", alStr(alLen(a)), "\r\n", a, "\r\n"), acc))
+	}
+}
+
+// Encode a Redis command (list of argument strings) as a RESP array of length-prefixed bulk strings,
+// which is binary-safe and therefore immune to CRLF frame injection.
+func respEncodeCmd(args []string) string {
+	return alCat("*", alStr(alLen(args)), "\r\n", encodeCmdArgs(args, nil))
+}
+
+// Find the next CRLF starting at pos within RESP-MAX-LINE-LEN bytes, returning CR index or -1/-2.
+// Returns >= 0 on found, -1 if incomplete, -2 if line exceeds RESP-MAX-LINE-LEN.
+// local
+func findCrlf(buf string, n int64, pos int64, limit int64) int64 {
+	cr := bytesFindByte(buf, pos, 13)
+	if (cr < 0) {
+		if (alWrap((n - pos)) > limit) {
+			return -2
+		} else {
+			return -1
+		}
+	} else if (alWrap((cr - pos)) > limit) {
+		return -2
+	} else if (alWrap((cr + 1)) >= n) {
+		return -1
+	} else if (alAt(buf, alWrap((cr + 1))) == 10) {
+		return cr
+	} else {
+		return findCrlf(buf, n, alWrap((cr + 1)), alWrap((limit - alWrap((alWrap((cr + 1)) - pos)))))
+	}
+}
+
+// Strictly parse a decimal signed integer from s[pos..end) checking for digits and 61-bit bounds.
+// local
+func parseStrictIntLoop(s string, pos int64, end int64, neg bool, acc int64) Result[int64, string] {
+	if (pos == end) {
+		return ok(func() any { if alTruthy(neg) { return alWrap((0 - acc)) }; return acc }())
+	} else {
+		c := alAt(s, pos)
+		if ((c < 48) || (c > 57)) {
+			return err("protocol: invalid integer digit in RESP frame")
+		} else {
+			d := alWrap((c - 48))
+			if (acc > 115292150460684697) {
+				return err("limit: RESP integer overflows 61-bit i64")
+			} else {
+				next := alWrap((alWrap((acc * 10)) + d))
+				if (next < 0) {
+					return err("limit: RESP integer overflows 61-bit i64")
+				} else {
+					return parseStrictIntLoop(s, alWrap((pos + 1)), end, neg, next)
+				}
+			}
+		}
+	}
+}
+
+// Strictly parse an exact signed decimal integer from s (non-empty, optional leading '-').
+// local
+func parseStrictInt(s string) Result[int64, string] {
+	n := alLen(s)
+	if (n == 0) {
+		return err("protocol: empty integer in RESP frame")
+	} else if (alAt(s, 0) == 45) {
+		if (n == 1) {
+			return err("protocol: lone minus sign in RESP integer")
+		} else {
+			return parseStrictIntLoop(s, 1, n, true, 0)
+		}
+	} else {
+		return parseStrictIntLoop(s, 0, n, nil, 0)
+	}
+}
+
+// Verify that s is a syntactically valid decimal big number (optional '-', 1+ ASCII digits).
+// local
+func validBignumLoop(s string, pos int64, n int64) bool {
+	if (pos == n) {
+		return true
+	} else {
+		c := alAt(s, pos)
+		if ((c >= 48) && (c <= 57)) {
+			return validBignumLoop(s, alWrap((pos + 1)), n)
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Validate a RESP3 BigNumber payload string.
+// local
+func validBignumP(s string) bool {
+	n := alLen(s)
+	if (n == 0) {
+		return nil
+	} else if (alAt(s, 0) == 45) {
+		return alAnd((n > 1), func() any { return validBignumLoop(s, 1, n) })
+	} else {
+		return validBignumLoop(s, 0, n)
+	}
+}
+
+// Return the index of the first non-digit byte in s at or after pos (n when all digits).
+// local
+func skipDigits(s string, pos int64, n int64) int64 {
+	if ((pos < n) && (alAt(s, pos) >= 48) && (alAt(s, pos) <= 57)) {
+		return skipDigits(s, alWrap((pos + 1)), n)
+	} else {
+		return pos
+	}
+}
+
+// Validate the exponent tail `[eE][+-]?digit+` (or nothing) of a RESP3 double starting at pos.
+// local
+func validDoubleExp(s string, pos int64, n int64) bool {
+	if (pos == n) {
+		return true
+	} else if (!((alAt(s, pos) == 101) || (alAt(s, pos) == 69))) {
+		return nil
+	} else {
+		p1 := alWrap((pos + 1))
+		p2 := func() any { if ((p1 < n) && ((alAt(s, p1) == 43) || (alAt(s, p1) == 45))) { return alWrap((p1 + 1)) }; return p1 }()
+		p3 := skipDigits(s, p2, n)
+		return ((p3 > p2) && (p3 == n))
+	}
+}
+
+// Validate a finite RESP3 double `-?digit+(.digit+)?([eE][+-]?digit+)?` before calling the f64 parser.
+// local
+func validDoubleP(s string) bool {
+	n := alLen(s)
+	p0 := func() any { if ((n > 0) && (alAt(s, 0) == 45)) { return 1 }; return 0 }()
+	p1 := skipDigits(s, p0, n)
+	if (p1 == p0) {
+		return nil
+	} else if ((p1 < n) && (alAt(s, p1) == 46)) {
+		p2 := skipDigits(s, alWrap((p1 + 1)), n)
+		return alAnd((p2 > alWrap((p1 + 1))), func() any { return validDoubleExp(s, p2, n) })
+	} else {
+		return validDoubleExp(s, p1, n)
+	}
+}
+
+// Parse a RESP3 double payload (supporting inf, -inf, nan, and finite decimal/scientific forms).
+// local
+func parseRespDouble(s string) Result[float64, string] {
+	if alEqual(s, "inf") {
+		return ok(f64("inf"))
+	} else if alEqual(s, "-inf") {
+		return ok(f64("-inf"))
+	} else if alEqual(s, "nan") {
+		return ok(f64("nan"))
+	} else if alTruthy(validDoubleP(s)) {
+		return ok(f64(s))
+	} else {
+		return err("protocol: invalid RESP3 double literal")
+	}
+}
+
+// Decode a length-prefixed bulk payload starting after the header CRLF.
+// local
+func decodeBulkPayload(buf string, n int64, bodyStart int64, blen int64) Result[struct{ Head string; Tail int64 }, string] {
+	if (blen > 16777216) {
+		return err("limit: RESP bulk length exceeds 16 MiB")
+	} else if (blen < 0) {
+		return err("protocol: invalid negative RESP bulk length")
+	} else if (alWrap((alWrap((bodyStart + blen)) + 2)) > n) {
+		return err("incomplete: bulk payload truncated")
+	} else {
+		end := alWrap((bodyStart + blen))
+		if ((alAt(buf, end) == 13) && (alAt(buf, alWrap((end + 1))) == 10)) {
+			return ok(alCons(alSub(buf, bodyStart, end), alWrap((end + 2))))
+		} else {
+			return err("protocol: missing CRLF after RESP bulk payload")
+		}
+	}
+}
+
+// Decode count consecutive RESP values at depth+1 into a list.
+// local
+func decodeNItems(buf string, n int64, pos int64, rem int64, depth int64, acc []RespVal) Result[struct{ Head []RespVal; Tail int64 }, string] {
+	if (rem == 0) {
+		return ok(alCons(reverse(acc), pos))
+	} else {
+		_ = decodeRespDepth(buf, n, pos, depth)
+		if false {
+			return err(e)
+		}
+		if false {
+			return decodeNItems(buf, n, alTail(p), alWrap((rem - 1)), depth, alCons(alHead(p), acc))
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Decode count consecutive RESP key-value pairs at depth+1 into a list of pairs.
+// local
+func decodeNPairs(buf string, n int64, pos int64, rem int64, depth int64, acc []struct{ Head RespVal; Tail RespVal }) Result[struct{ Head []struct{ Head RespVal; Tail RespVal }; Tail int64 }, string] {
+	if (rem == 0) {
+		return ok(alCons(reverse(acc), pos))
+	} else {
+		_ = decodeRespDepth(buf, n, pos, depth)
+		if false {
+			return err(e)
+		}
+		if false {
+			_ = decodeRespDepth(buf, n, alTail(kp), depth)
+			if false {
+				return err(e)
+			}
+			if false {
+				return decodeNPairs(
+					buf,
+					n,
+					alTail(vp),
+					alWrap((rem - 1)),
+					depth,
+					alCons(alCons(alHead(kp), alHead(vp)), acc),
+				)
+			}
+			panic("non-exhaustive")
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Decode one RESP3/RESP2 frame at pos with explicit nesting depth guard.
+// local
+func decodeRespDepth(buf string, n int64, pos int64, depth int64) Result[struct{ Head RespVal; Tail int64 }, string] {
+	if (depth > 64) {
+		return err("limit: RESP nesting depth exceeds 64")
+	} else if (pos >= n) {
+		return err("incomplete: empty buffer")
+	} else {
+		prefix := alAt(buf, pos)
+		cr := findCrlf(buf, n, alWrap((pos + 1)), 65536)
+		if (cr == -1) {
+			return err("incomplete: header line awaiting CRLF")
+		} else if (cr == -2) {
+			return err("limit: RESP header line exceeds 64 KiB")
+		} else {
+			line := alSub(buf, alWrap((pos + 1)), cr)
+			next := alWrap((cr + 2))
+			if (prefix == 43) {
+				return ok(alCons(RespSimple{Val: line}, next))
+			} else if (prefix == 45) {
+				return ok(alCons(RespError{Val: line}, next))
+			} else if (prefix == 58) {
+				_ = parseStrictInt(line)
+				if false {
+					return err(e)
+				}
+				if false {
+					return ok(alCons(RespInt{Val: v}, next))
+				}
+				panic("non-exhaustive")
+			} else if (prefix == 95) {
+				if (alLen(line) == 0) {
+					return ok(alCons(RespNull{}, next))
+				} else {
+					return err("protocol: non-empty RESP3 null frame")
+				}
+			} else if (prefix == 35) {
+				if alEqual(line, "t") {
+					return ok(alCons(RespBool{Val: true}, next))
+				} else if alEqual(line, "f") {
+					return ok(alCons(RespBool{Val: nil}, next))
+				} else {
+					return err("protocol: invalid RESP3 boolean (expected t or f)")
+				}
+			} else if (prefix == 44) {
+				_ = parseRespDouble(line)
+				if false {
+					return err(e)
+				}
+				if false {
+					return ok(alCons(RespDouble{Val: d}, next))
+				}
+				panic("non-exhaustive")
+			} else if (prefix == 40) {
+				if alTruthy(validBignumP(line)) {
+					return ok(alCons(RespBigNum{Val: line}, next))
+				} else {
+					return err("protocol: invalid RESP3 bignum")
+				}
+			} else if (prefix == 36) {
+				_ = parseStrictInt(line)
+				if false {
+					return err(e)
+				}
+				if false {
+					if (blen == -1) {
+						return ok(alCons(RespNull{}, next))
+					} else {
+						_ = decodeBulkPayload(buf, n, next, blen)
+						if false {
+							return err(e)
+						}
+						if false {
+							return ok(alCons(RespBulk{Val: alHead(p)}, alTail(p)))
+						}
+						panic("non-exhaustive")
+					}
+				}
+				panic("non-exhaustive")
+			} else if (prefix == 33) {
+				_ = parseStrictInt(line)
+				if false {
+					return err(e)
+				}
+				if false {
+					_ = decodeBulkPayload(buf, n, next, blen)
+					if false {
+						return err(e)
+					}
+					if false {
+						return ok(alCons(RespBlobError{Val: alHead(p)}, alTail(p)))
+					}
+					panic("non-exhaustive")
+				}
+				panic("non-exhaustive")
+			} else if (prefix == 61) {
+				_ = parseStrictInt(line)
+				if false {
+					return err(e)
+				}
+				if false {
+					if (blen < 4) {
+						return err("protocol: RESP3 verbatim length < 4")
+					} else {
+						_ = decodeBulkPayload(buf, n, next, blen)
+						if false {
+							return err(e)
+						}
+						if false {
+							body := alHead(p)
+							if (!(alAt(body, 3) == 58)) {
+								return err("protocol: RESP3 verbatim missing ':' separator")
+							} else {
+								return ok(alCons(RespVerbatim{Enc: alSub(body, 0, 3), Val: alSub(body, 4, alLen(body))}, alTail(p)))
+							}
+						}
+						panic("non-exhaustive")
+					}
+				}
+				panic("non-exhaustive")
+			} else if (prefix == 42) {
+				_ = parseStrictInt(line)
+				if false {
+					return err(e)
+				}
+				if false {
+					if (cnt == -1) {
+						return ok(alCons(RespNull{}, next))
+					} else if ((cnt < 0) || (cnt > 65536)) {
+						return err("limit: RESP array length out of bounds")
+					} else {
+						_ = decodeNItems(buf, n, next, cnt, alWrap((depth + 1)), nil)
+						if false {
+							return err(e)
+						}
+						if false {
+							return ok(alCons(RespArray{Items: alHead(p)}, alTail(p)))
+						}
+						panic("non-exhaustive")
+					}
+				}
+				panic("non-exhaustive")
+			} else if (prefix == 126) {
+				_ = parseStrictInt(line)
+				if false {
+					return err(e)
+				}
+				if false {
+					if ((cnt < 0) || (cnt > 65536)) {
+						return err("limit: RESP3 set length out of bounds")
+					} else {
+						_ = decodeNItems(buf, n, next, cnt, alWrap((depth + 1)), nil)
+						if false {
+							return err(e)
+						}
+						if false {
+							return ok(alCons(RespSet{Items: alHead(p)}, alTail(p)))
+						}
+						panic("non-exhaustive")
+					}
+				}
+				panic("non-exhaustive")
+			} else if (prefix == 62) {
+				_ = parseStrictInt(line)
+				if false {
+					return err(e)
+				}
+				if false {
+					if ((cnt < 0) || (cnt > 65536)) {
+						return err("limit: RESP3 push length out of bounds")
+					} else {
+						_ = decodeNItems(buf, n, next, cnt, alWrap((depth + 1)), nil)
+						if false {
+							return err(e)
+						}
+						if false {
+							return ok(alCons(RespPush{Items: alHead(p)}, alTail(p)))
+						}
+						panic("non-exhaustive")
+					}
+				}
+				panic("non-exhaustive")
+			} else if (prefix == 124) {
+				_ = parseStrictInt(line)
+				if false {
+					return err(e)
+				}
+				if false {
+					if ((cnt < 0) || (cnt > 65536)) {
+						return err("limit: RESP3 attribute length out of bounds")
+					} else {
+						_ = decodeNPairs(buf, n, next, cnt, alWrap((depth + 1)), nil)
+						if false {
+							return err(e)
+						}
+						if false {
+							return decodeRespDepth(buf, n, alTail(p), alWrap((depth + 1)))
+						}
+						panic("non-exhaustive")
+					}
+				}
+				panic("non-exhaustive")
+			} else if (prefix == 37) {
+				_ = parseStrictInt(line)
+				if false {
+					return err(e)
+				}
+				if false {
+					if ((cnt < 0) || (cnt > 65536)) {
+						return err("limit: RESP3 map length out of bounds")
+					} else {
+						_ = decodeNPairs(buf, n, next, cnt, alWrap((depth + 1)), nil)
+						if false {
+							return err(e)
+						}
+						if false {
+							return ok(alCons(RespMap{Entries: alHead(p)}, alTail(p)))
+						}
+						panic("non-exhaustive")
+					}
+				}
+				panic("non-exhaustive")
+			} else {
+				return err("protocol: unknown RESP prefix byte")
+			}
+		}
+	}
+}
+
+// Decode one RESP3/RESP2 frame starting at pos, returning (Ok (cons RespVal next-pos)).
+func respDecodeAt(buf string, pos int64) Result[struct{ Head RespVal; Tail int64 }, string] {
+	if (pos < 0) {
+		return err("protocol: negative decode offset")
+	} else {
+		return decodeRespDepth(buf, alLen(buf), pos, 0)
+	}
+}
+
+// Decode a single RESP3/RESP2 frame from buf starting at offset 0.
+func respDecode(buf string) Result[RespVal, string] {
+	_ = respDecodeAt(buf, 0)
+	if false {
+		return err(e)
+	}
+	if false {
+		return ok(alHead(p))
+	}
+	panic("non-exhaustive")
+}
+
+// Return t iff err starts with "incomplete:" (meaning more TCP bytes are required).
+// local
+func errIncompleteP(err string) bool {
+	return stringEqAt(err, 0, "incomplete:")
+}
+
+// Monotonic deadline in nanoseconds timeout-ms from now.
+// local
+// !caps: !io
+func deadlineAfter(timeoutMs int64) int64 {
+	return alWrap((sysTimeNs() + alWrap((timeoutMs * 1000000))))
+}
+
+// Milliseconds left before deadline (rounded up), or 0 once it has passed.
+// local
+// !caps: !io
+func remainingMs(deadline int64) int64 {
+	left := alWrap((deadline - sysTimeNs()))
+	if (left <= 0) {
+		return 0
+	} else {
+		return alWrap((alWrap(alDiv(left, 1000000)) + 1))
+	}
+}
+
+// Write all bytes of data to fd before deadline, returning t on full write.
+// local
+// !caps: !io
+func tcpWriteAll(fd int64, data string, deadline int64) bool {
+	tmo := remainingMs(deadline)
+	if (tmo <= 0) {
+		return nil
+	} else {
+		w := net.acrTcpWriteOpt(fd, data, tmo)
+		return ((!(w == nil)) && (w == alLen(data)))
+	}
+}
+
+// Join a newest-first chunk list into one buffer with a single copy.
+// local
+func joinChunks(chunks []string) string {
+	if (alTail(chunks) == nil) {
+		return alHead(chunks)
+	} else {
+		return bytesConcat(reverse(chunks))
+	}
+}
+
+// Lower bound on the total bytes buf must reach before its leading frame can decode: exact for a
+// top-level bulk, blob error, or verbatim frame whose header is complete, else one more byte.
+// local
+func respNeed(buf string) int64 {
+	n := alLen(buf)
+	if (n == 0) {
+		return 1
+	} else {
+		prefix := alAt(buf, 0)
+		if ((prefix == 36) || (prefix == 33) || (prefix == 61)) {
+			cr := findCrlf(buf, n, 1, 65536)
+			if (cr < 0) {
+				return alWrap((n + 1))
+			} else {
+				_ = parseStrictInt(alSub(buf, 1, cr))
+				if false {
+					return alWrap((n + 1))
+				}
+				if false {
+					if ((blen < 0) || (blen > 16777216)) {
+						return alWrap((n + 1))
+					} else {
+						full := alWrap((alWrap((cr + 4)) + blen))
+						if (full > n) {
+							return full
+						} else {
+							return alWrap((n + 1))
+						}
+					}
+				}
+				panic("non-exhaustive")
+			}
+		} else {
+			return alWrap((n + 1))
+		}
+	}
+}
+
+// Decode the joined chunks once enough bytes arrived: when total reaches need and either the socket
+// is drained or total doubled since the last attempt (amortized O(N) copying and re-parsing).
+// Success returns the frame plus a (buffer . offset) cursor just past it.
+// local
+// !caps: !io
+func respAttempt(fd int64, chunks []string, total int64, last int64, need int64, deadline int64, drained bool) Result[struct{ Head RespVal; Tail struct{ Head string; Tail int64 } }, string] {
+	if ((total >= need) && (alTruthy(drained) || (total >= alWrap((2 * last))))) {
+		joined := joinChunks(chunks)
+		_ = respDecodeAt(joined, 0)
+		if false {
+			return ok(alCons(alHead(p), alCons(joined, alTail(p))))
+		}
+		if false {
+			if alTruthy(errIncompleteP(e)) {
+				return respFill(fd, []any{joined}, total, total, respNeed(joined), deadline, true)
+			} else {
+				return err(e)
+			}
+		}
+		panic("non-exhaustive")
+	} else {
+		return respFill(fd, chunks, total, last, need, deadline, drained)
+	}
+}
+
+// Read more bytes into the chunk list: a blocking read bounded by deadline, or a zero-timeout probe
+// that detects a drained socket so a complete frame is always parsed before the next blocking read.
+// local
+// !caps: !io
+func respFill(fd int64, chunks []string, total int64, last int64, need int64, deadline int64, blocking bool) Result[struct{ Head RespVal; Tail struct{ Head string; Tail int64 } }, string] {
+	tmo := func() any { if alTruthy(blocking) { return remainingMs(deadline) }; return 0 }()
+	if (alTruthy(blocking) && (tmo <= 0)) {
+		return err("io: Redis request deadline exceeded")
+	} else {
+		chunk := net.acrTcpReadOpt(fd, 65536, tmo)
+		if (chunk == nil) {
+			if alTruthy(blocking) {
+				return err("io: TCP read timeout or error")
+			} else {
+				return respAttempt(fd, chunks, total, last, need, deadline, true)
+			}
+		} else if (alLen(chunk) == 0) {
+			joined := joinChunks(chunks)
+			_ = respDecodeAt(joined, 0)
+			if false {
+				return ok(alCons(alHead(p), alCons(joined, alTail(p))))
+			}
+			if false {
+				if alTruthy(errIncompleteP(e)) {
+					return err("io: unexpected EOF from Redis server")
+				} else {
+					return err(e)
+				}
+			}
+			panic("non-exhaustive")
+		} else {
+			nt := alWrap((total + alLen(chunk)))
+			if (nt > 16842752) {
+				return err("limit: RESP frame buffer exceeded 16 MiB")
+			} else {
+				return respAttempt(fd, alCons(chunk, chunks), nt, last, need, deadline, nil)
+			}
+		}
+	}
+}
+
+// Read one complete RESP frame at cursor cur (buffer . offset). Frames already buffered decode in
+// place without copying; otherwise the unread tail is compacted once and more bytes are read.
+// local
+// !caps: !io
+func readOneResp(fd int64, cur struct{ Head string; Tail int64 }, deadline int64) Result[struct{ Head RespVal; Tail struct{ Head string; Tail int64 } }, string] {
+	buf := alHead(cur)
+	pos := alTail(cur)
+	_ = respDecodeAt(buf, pos)
+	if false {
+		return ok(alCons(alHead(p), alCons(buf, alTail(p))))
+	}
+	if false {
+		if alTruthy(errIncompleteP(e)) {
+			rest := func() any { if (pos == 0) { return buf }; return alSub(buf, pos, alLen(buf)) }()
+			return respFill(fd, []any{rest}, alLen(rest), alLen(rest), respNeed(rest), deadline, true)
+		} else {
+			return err(e)
+		}
+	}
+	panic("non-exhaustive")
+}
+
+// Read the reply to one command, skipping (at most RESP-MAX-PUSH-SKIP) out-of-band RESP3 Push frames
+// so unsolicited pushes never shift command/reply correlation.
+// local
+// !caps: !io
+func readReply(fd int64, cur struct{ Head string; Tail int64 }, deadline int64, skipped int64) Result[struct{ Head RespVal; Tail struct{ Head string; Tail int64 } }, string] {
+	__xar_m := readOneResp(fd, cur, deadline)
+	if false {
+		return err(e)
+	}
+	if false {
+		__xar_m_2 := alHead(p)
+		if _, ok := __xar_m_2.(RespPush); ok {
+			if (skipped >= 4096) {
+				return err("limit: too many out-of-band RESP3 push frames")
+			} else {
+				return readReply(fd, alTail(p), deadline, alWrap((skipped + 1)))
+			}
+		}
+		return ok(p)
+	}
+	panic("non-exhaustive")
+}
+
+// Read rem consecutive command replies for a pipelined batch, returning the replies and the cursor.
+// local
+// !caps: !io
+func readNResps(fd int64, cur struct{ Head string; Tail int64 }, deadline int64, rem int64, acc []RespVal) Result[struct{ Head []RespVal; Tail struct{ Head string; Tail int64 } }, string] {
+	if (rem == 0) {
+		return ok(alCons(reverse(acc), cur))
+	} else {
+		_ = readReply(fd, cur, deadline, 0)
+		if false {
+			return err(e)
+		}
+		if false {
+			return readNResps(fd, alTail(p), deadline, alWrap((rem - 1)), alCons(alHead(p), acc))
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Compact a cursor to its unread tail, copying at most once per request.
+// local
+func curRest(cur struct{ Head string; Tail int64 }) string {
+	buf := alHead(cur)
+	pos := alTail(cur)
+	if (pos == 0) {
+		return buf
+	} else if (pos >= alLen(buf)) {
+		return ""
+	} else {
+		return alSub(buf, pos, alLen(buf))
+	}
+}
+
+// Encode a list of Redis commands into one contiguous pipelined byte buffer.
+// local
+func encodePipeline(cmds [][]string, acc []string) string {
+	if (cmds == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		return encodePipeline(alTail(cmds), alCons(respEncodeCmd(alHead(cmds)), acc))
+	}
+}
+
+// Tail-recursive Wave-T9A connection actor owning the TCP socket fd and leftover read buffer.
+// Each request runs against one monotonic deadline of timeout-ms covering its write and all reads.
+// local
+// !caps: (!io !actors)
+func redisConnLoop(fd int64, buf string, timeoutMs int64, closed bool) AlSym {
+	__xar_msg := alRecv() // recv-match
+	if __xar_v, ok := __xar_msg.(RConnCmd); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		ref := __xar_v.Ref
+		_ = ref
+		args := __xar_v.Args
+		_ = args
+		if alTruthy(closed) {
+			send(reply, RConnValReply{Ref: ref, Res: err("io: connection closed")})
+			return redisConnLoop(fd, buf, timeoutMs, true)
+		} else {
+			wire := respEncodeCmd(args)
+			deadline := deadlineAfter(timeoutMs)
+			if (!(alTruthy(tcpWriteAll(fd, wire, deadline)))) {
+				net.acrTcpClose(fd)
+				send(reply, RConnValReply{Ref: ref, Res: err("io: TCP write failed")})
+				return redisConnLoop(fd, "", timeoutMs, true)
+			} else {
+				_ = readReply(fd, alCons(buf, 0), deadline, 0)
+				if false {
+					send(reply, RConnValReply{Ref: ref, Res: ok(alHead(p))})
+					return redisConnLoop(fd, curRest(alTail(p)), timeoutMs, nil)
+				}
+				if false {
+					net.acrTcpClose(fd)
+					send(reply, RConnValReply{Ref: ref, Res: err(e)})
+					return redisConnLoop(fd, "", timeoutMs, true)
+				}
+				panic("non-exhaustive")
+			}
+		}
+	}
+	if __xar_v, ok := __xar_msg.(RConnPipeline); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		ref := __xar_v.Ref
+		_ = ref
+		cmds := __xar_v.Cmds
+		_ = cmds
+		if alTruthy(closed) {
+			send(reply, RConnPipeReply{Ref: ref, Res: err("io: connection closed")})
+			return redisConnLoop(fd, buf, timeoutMs, true)
+		} else if (cmds == nil) {
+			send(reply, RConnPipeReply{Ref: ref, Res: ok(nil)})
+			return redisConnLoop(fd, buf, timeoutMs, nil)
+		} else {
+			wire := encodePipeline(cmds, nil)
+			deadline := deadlineAfter(timeoutMs)
+			if (!(alTruthy(tcpWriteAll(fd, wire, deadline)))) {
+				net.acrTcpClose(fd)
+				send(reply, RConnPipeReply{Ref: ref, Res: err("io: TCP pipeline write failed")})
+				return redisConnLoop(fd, "", timeoutMs, true)
+			} else {
+				_ = readNResps(fd, alCons(buf, 0), deadline, alLen(cmds), nil)
+				if false {
+					send(reply, RConnPipeReply{Ref: ref, Res: ok(alHead(p))})
+					return redisConnLoop(fd, curRest(alTail(p)), timeoutMs, nil)
+				}
+				if false {
+					net.acrTcpClose(fd)
+					send(reply, RConnPipeReply{Ref: ref, Res: err(e)})
+					return redisConnLoop(fd, "", timeoutMs, true)
+				}
+				panic("non-exhaustive")
+			}
+		}
+	}
+	if __xar_v, ok := __xar_msg.(RConnClose); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		ref := __xar_v.Ref
+		_ = ref
+		if (!alTruthy(closed)) {
+			net.acrTcpClose(fd)
+		}
+		send(reply, RConnCloseReply{Ref: ref, Ok: true})
+		return alSym("closed")
+	}
+	if _, ok := __xar_msg.(RConnShutdown); ok {
+		if (!alTruthy(closed)) {
+			net.acrTcpClose(fd)
+		}
+		return alSym("closed")
+	}
+	panic("non-exhaustive")
+}
+
+// Open a non-blocking ACR TCP connection to a Redis server at host:port and spawn its actor.
+// timeout-ms (1..REDIS-MAX-TIMEOUT-MS) bounds the connect and every later request end to end.
+// !caps: (!io !actors)
+func redisConnect(host string, port int64, timeoutMs int64) Result[RedisConn, string] {
+	if ((timeoutMs < 1) || (timeoutMs > 3600000)) {
+		return err("io: Redis timeout-ms must be in 1..3600000")
+	} else {
+		fd := net.acrTcpConnectOpt(host, port, timeoutMs)
+		if (fd == nil) {
+			return err("io: failed to connect to Redis server")
+		} else {
+			actor := spawn(
+				func() any {
+					return redisConnLoop(fd, "", timeoutMs, nil)
+				},
+				nil,
+			)
+			return ok(makeRedisconn(actor, timeoutMs))
+		}
+	}
+}
+
+// Caller-side reply wait: the actor's own request deadline plus queueing and scheduling slack.
+// local
+func replyWaitMs(conn RedisConn) int64 {
+	return alWrap((alWrap((2 * redisconnTimeoutMs(conn))) + 1000))
+}
+
+// Discard stale connection replies left by earlier timed-out requests of this (synchronous) caller.
+// local
+// !caps: !actors
+func drainConnReplies() bool {
+	got := func() any {
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if _, ok := __xar_m.(RConnValReply); ok {
+				return true
+			}
+			if _, ok := __xar_m.(RConnPipeReply); ok {
+				return true
+			}
+			if _, ok := __xar_m.(RConnCloseReply); ok {
+				return true
+			}
+			return nil
+		}
+	}()
+	if alTruthy(got) {
+		return drainConnReplies()
+	} else {
+		return true
+	}
+}
+
+// Execute a raw Redis command (list of argument strings) and return the decoded RespVal.
+// !caps: (!io !actors)
+func redisCmd(conn RedisConn, args []string) Result[RespVal, string] {
+	drainConnReplies()
+	actor := redisconnActor(conn)
+	ref := freshRef()
+	wait := replyWaitMs(conn)
+	send(actor, RConnCmd{Reply: self(), Ref: ref, Args: args})
+	__xar_msg := alRecvTimeout(wait) // recv-match
+	if __xar_msg == nil {
+		return err("io: redis-cmd actor reply timeout")
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(RConnValReply); ok {
+			r := __xar_v.Ref
+			_ = r
+			res := __xar_v.Res
+			_ = res
+			if (r == ref) {
+				return res
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Execute GET key, returning (Ok nil) on RESP null, (Ok val) on string, or (Err msg).
+// !caps: (!io !actors)
+func redisGet(conn RedisConn, key string) Result[*string, string] {
+	__xar_m := redisCmd(conn, []any{"GET", key})
+	if false {
+		return err(e)
+	}
+	if false {
+		__xar_m_2 := v
+		if _, ok := __xar_m_2.(RespNull); ok {
+			return ok(nil)
+		}
+		if __xar_v, ok := __xar_m_2.(RespBulk); ok {
+			s := __xar_v.Val
+			_ = s
+			return ok(s)
+		}
+		if __xar_v, ok := __xar_m_2.(RespSimple); ok {
+			s := __xar_v.Val
+			_ = s
+			return ok(s)
+		}
+		if __xar_v, ok := __xar_m_2.(RespError); ok {
+			msg := __xar_v.Val
+			_ = msg
+			return err(msg)
+		}
+		if __xar_v, ok := __xar_m_2.(RespBlobError); ok {
+			msg := __xar_v.Val
+			_ = msg
+			return err(msg)
+		}
+		return err("protocol: unexpected RESP type for GET")
+	}
+	panic("non-exhaustive")
+}
+
+// Execute SET key val, returning (Ok t) on success or (Err msg) on error.
+// !caps: (!io !actors)
+func redisSet(conn RedisConn, key string, val string) Result[bool, string] {
+	__xar_m := redisCmd(conn, []any{"SET", key, val})
+	if false {
+		return err(e)
+	}
+	if false {
+		__xar_m_2 := v
+		if __xar_v, ok := __xar_m_2.(RespSimple); ok {
+			s := __xar_v.Val
+			_ = s
+			if alEqual(s, "OK") {
+				return ok(true)
+			} else {
+				return err(s)
+			}
+		}
+		if __xar_v, ok := __xar_m_2.(RespBulk); ok {
+			s := __xar_v.Val
+			_ = s
+			if alEqual(s, "OK") {
+				return ok(true)
+			} else {
+				return err(s)
+			}
+		}
+		if __xar_v, ok := __xar_m_2.(RespError); ok {
+			msg := __xar_v.Val
+			_ = msg
+			return err(msg)
+		}
+		if __xar_v, ok := __xar_m_2.(RespBlobError); ok {
+			msg := __xar_v.Val
+			_ = msg
+			return err(msg)
+		}
+		return err("protocol: unexpected RESP type for SET")
+	}
+	panic("non-exhaustive")
+}
+
+// Execute DEL key, returning the integer count of removed keys.
+// !caps: (!io !actors)
+func redisDel(conn RedisConn, key string) Result[int64, string] {
+	__xar_m := redisCmd(conn, []any{"DEL", key})
+	if false {
+		return err(e)
+	}
+	if false {
+		__xar_m_2 := v
+		if __xar_v, ok := __xar_m_2.(RespInt); ok {
+			n := __xar_v.Val
+			_ = n
+			return ok(n)
+		}
+		if __xar_v, ok := __xar_m_2.(RespError); ok {
+			msg := __xar_v.Val
+			_ = msg
+			return err(msg)
+		}
+		if __xar_v, ok := __xar_m_2.(RespBlobError); ok {
+			msg := __xar_v.Val
+			_ = msg
+			return err(msg)
+		}
+		return err("protocol: unexpected RESP type for DEL")
+	}
+	panic("non-exhaustive")
+}
+
+// Execute INCR key, returning the incremented integer value.
+// !caps: (!io !actors)
+func redisIncr(conn RedisConn, key string) Result[int64, string] {
+	__xar_m := redisCmd(conn, []any{"INCR", key})
+	if false {
+		return err(e)
+	}
+	if false {
+		__xar_m_2 := v
+		if __xar_v, ok := __xar_m_2.(RespInt); ok {
+			n := __xar_v.Val
+			_ = n
+			return ok(n)
+		}
+		if __xar_v, ok := __xar_m_2.(RespError); ok {
+			msg := __xar_v.Val
+			_ = msg
+			return err(msg)
+		}
+		if __xar_v, ok := __xar_m_2.(RespBlobError); ok {
+			msg := __xar_v.Val
+			_ = msg
+			return err(msg)
+		}
+		return err("protocol: unexpected RESP type for INCR")
+	}
+	panic("non-exhaustive")
+}
+
+// Send a batch of Redis commands in a single TCP write and return all RespVal replies in order.
+// !caps: (!io !actors)
+func redisPipeline(conn RedisConn, cmds [][]string) Result[[]RespVal, string] {
+	drainConnReplies()
+	actor := redisconnActor(conn)
+	ref := freshRef()
+	wait := replyWaitMs(conn)
+	send(actor, RConnPipeline{Reply: self(), Ref: ref, Cmds: cmds})
+	__xar_msg := alRecvTimeout(wait) // recv-match
+	if __xar_msg == nil {
+		return err("io: redis-pipeline actor reply timeout")
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(RConnPipeReply); ok {
+			r := __xar_v.Ref
+			_ = r
+			res := __xar_v.Res
+			_ = res
+			if (r == ref) {
+				return res
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Close the underlying Redis TCP connection and stop its connection actor.
+// !caps: (!io !actors)
+func redisClose(conn RedisConn) bool {
+	drainConnReplies()
+	actor := redisconnActor(conn)
+	ref := freshRef()
+	wait := replyWaitMs(conn)
+	send(actor, RConnClose{Reply: self(), Ref: ref})
+	__xar_msg := alRecvTimeout(wait) // recv-match
+	if __xar_msg == nil {
+		return nil
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(RConnCloseReply); ok {
+			r := __xar_v.Ref
+			_ = r
+			ok := __xar_v.Ok
+			_ = ok
+			if (r == ref) {
+				return ok
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Static pool configuration used by background connector actors.
+type PoolCfg struct {
+	Host string
+	Port int64
+	TimeoutMs int64
+	Size int64
+}
+
+func makePoolcfg(host string, port int64, timeoutMs int64, size int64) PoolCfg {
+	return PoolCfg{Host: host, Port: port, TimeoutMs: timeoutMs, Size: size}
+}
+
+// Queued pool checkout request: the caller pid and its per-request correlation ref.
+type PoolWaiter struct {
+	Reply AlPid[RedisPoolReply]
+	Ref int64
+}
+
+func makePoolwaiter(reply AlPid[RedisPoolReply], ref int64) PoolWaiter {
+	return PoolWaiter{Reply: reply, Ref: ref}
+}
+
+// Active lease: the monitored caller holding conn under checkout ref.
+type PoolLease struct {
+	Holder AlPid[RedisPoolReply]
+	Ref int64
+	Conn RedisConn
+}
+
+func makePoollease(holder AlPid[RedisPoolReply], ref int64, conn RedisConn) PoolLease {
+	return PoolLease{Holder: holder, Ref: ref, Conn: conn}
+}
+
+// Pool manager state. open counts idle + leased + pending connects and never exceeds the pool size;
+// waiters are newest-first; mons lists callers already monitored for crash cleanup.
+type PoolSt struct {
+	Idle []RedisConn
+	Waiters []PoolWaiter
+	Leases []PoolLease
+	Open int64
+	Pending int64
+	Mons []AlPid[RedisPoolReply]
+	Stopping bool
+}
+
+func makePoolst(idle []RedisConn, waiters []PoolWaiter, leases []PoolLease, open int64, pending int64, mons []AlPid[RedisPoolReply], stopping bool) PoolSt {
+	return PoolSt{Idle: idle, Waiters: waiters, Leases: leases, Open: open, Pending: pending, Mons: mons, Stopping: stopping}
+}
+
+// Ask a connection actor to close its socket and exit without waiting (never blocks the pool loop).
+// local
+// !caps: !actors
+func shutdownConn(c RedisConn) bool {
+	send(redisconnActor(c), RConnShutdown{})
+	return true
+}
+
+// Shut down every RedisConn in a list without waiting.
+// local
+// !caps: !actors
+func shutdownConnList(xs []RedisConn) bool {
+	if (xs == nil) {
+		return true
+	} else {
+		shutdownConn(alHead(xs))
+		return shutdownConnList(alTail(xs))
+	}
+}
+
+// Open count Redis connections upfront for a pool, shutting down partial connections on failure.
+// local
+// !caps: (!io !actors)
+func openPoolConns(host string, port int64, timeoutMs int64, rem int64, acc []RedisConn) Result[[]RedisConn, string] {
+	if (rem <= 0) {
+		return ok(reverse(acc))
+	} else {
+		_ = redisConnect(host, port, timeoutMs)
+		if false {
+			return openPoolConns(host, port, timeoutMs, alWrap((rem - 1)), alCons(c, acc))
+		}
+		if false {
+			shutdownConnList(acc)
+			return err(e)
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Return t iff connections a and b share the same connection actor.
+// local
+func sameConnP(a RedisConn, b RedisConn) bool {
+	return alEqual(redisconnActor(a), redisconnActor(b))
+}
+
+// Return t iff pid p appears in xs.
+// local
+func pidMemberP(xs []AlPid[RedisPoolReply], p AlPid[RedisPoolReply]) bool {
+	if (xs == nil) {
+		return nil
+	} else if alEqual(alHead(xs), p) {
+		return true
+	} else {
+		return pidMemberP(alTail(xs), p)
+	}
+}
+
+// Remove every occurrence of pid p from xs.
+// local
+func pidRemove(xs []AlPid[RedisPoolReply], p AlPid[RedisPoolReply], acc []AlPid[RedisPoolReply]) []AlPid[RedisPoolReply] {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if alEqual(alHead(xs), p) {
+		return pidRemove(alTail(xs), p, acc)
+	} else {
+		return pidRemove(alTail(xs), p, alCons(alHead(xs), acc))
+	}
+}
+
+// Find the lease holding conn, or nil when conn is not currently leased (stale or duplicate return).
+// local
+func findLeaseConn(ls []PoolLease, conn RedisConn) *PoolLease {
+	if (ls == nil) {
+		return nil
+	} else if alTruthy(sameConnP(poolleaseConn(alHead(ls)), conn)) {
+		return alHead(ls)
+	} else {
+		return findLeaseConn(alTail(ls), conn)
+	}
+}
+
+// Remove the lease holding conn.
+// local
+func removeLeaseConn(ls []PoolLease, conn RedisConn, acc []PoolLease) []PoolLease {
+	if (ls == nil) {
+		return reverse(acc)
+	} else if alTruthy(sameConnP(poolleaseConn(alHead(ls)), conn)) {
+		return removeLeaseConn(alTail(ls), conn, acc)
+	} else {
+		return removeLeaseConn(alTail(ls), conn, alCons(alHead(ls), acc))
+	}
+}
+
+// Find the lease granted to holder under checkout ref, or nil.
+// local
+func findLeaseRef(ls []PoolLease, holder AlPid[RedisPoolReply], ref int64) *PoolLease {
+	if (ls == nil) {
+		return nil
+	} else if ((poolleaseRef(alHead(ls)) == ref) && alEqual(poolleaseHolder(alHead(ls)), holder)) {
+		return alHead(ls)
+	} else {
+		return findLeaseRef(alTail(ls), holder, ref)
+	}
+}
+
+// Return t iff a waiter (reply, ref) is queued.
+// local
+func waiterMemberP(ws []PoolWaiter, reply AlPid[RedisPoolReply], ref int64) bool {
+	if (ws == nil) {
+		return nil
+	} else if ((poolwaiterRef(alHead(ws)) == ref) && alEqual(poolwaiterReply(alHead(ws)), reply)) {
+		return true
+	} else {
+		return waiterMemberP(alTail(ws), reply, ref)
+	}
+}
+
+// Remove the queued waiter (reply, ref), preserving queue order.
+// local
+func waiterRemove(ws []PoolWaiter, reply AlPid[RedisPoolReply], ref int64, acc []PoolWaiter) []PoolWaiter {
+	if (ws == nil) {
+		return reverse(acc)
+	} else if ((poolwaiterRef(alHead(ws)) == ref) && alEqual(poolwaiterReply(alHead(ws)), reply)) {
+		return waiterRemove(alTail(ws), reply, ref, acc)
+	} else {
+		return waiterRemove(alTail(ws), reply, ref, alCons(alHead(ws), acc))
+	}
+}
+
+// Remove every queued waiter belonging to caller p (used when p exits).
+// local
+func waitersWithout(ws []PoolWaiter, p AlPid[RedisPoolReply], acc []PoolWaiter) []PoolWaiter {
+	if (ws == nil) {
+		return reverse(acc)
+	} else if alEqual(poolwaiterReply(alHead(ws)), p) {
+		return waitersWithout(alTail(ws), p, acc)
+	} else {
+		return waitersWithout(alTail(ws), p, alCons(alHead(ws), acc))
+	}
+}
+
+// Split leases into those held by p (shut down, returning the count) and the rest.
+// local
+// !caps: !actors
+func reapHolder(ls []PoolLease, p AlPid[RedisPoolReply], keep []PoolLease, n int64) struct{ Head []PoolLease; Tail int64 } {
+	if (ls == nil) {
+		return alCons(reverse(keep), n)
+	} else if alEqual(poolleaseHolder(alHead(ls)), p) {
+		shutdownConn(poolleaseConn(alHead(ls)))
+		return reapHolder(alTail(ls), p, keep, alWrap((n + 1)))
+	} else {
+		return reapHolder(alTail(ls), p, alCons(alHead(ls), keep), n)
+	}
+}
+
+// Notify all queued checkout waiters (oldest first) of failure why.
+// local
+// !caps: !actors
+func failWaiters(ws []PoolWaiter, why string) bool {
+	if (ws == nil) {
+		return true
+	} else {
+		w := alHead(ws)
+		send(poolwaiterReply(w), RPoolConnReply{Ref: poolwaiterRef(w), Res: err(why)})
+		return failWaiters(alTail(ws), why)
+	}
+}
+
+// Lease conn to waiter w and record the lease.
+// local
+// !caps: !actors
+func poolGrant(st PoolSt, w PoolWaiter, conn RedisConn) PoolSt {
+	send(poolwaiterReply(w), RPoolConnReply{Ref: poolwaiterRef(w), Res: ok(conn)})
+	return poolstWithLeases(
+		st,
+		alCons(makePoollease(poolwaiterReply(w), poolwaiterRef(w), conn), poolstLeases(st)),
+	)
+}
+
+// Return a healthy unleased conn to service: shut it down while stopping, hand it to the oldest
+// waiter, or park it idle.
+// local
+// !caps: !actors
+func poolRelease(st PoolSt, conn RedisConn) PoolSt {
+	if alTruthy(poolstStopping(st)) {
+		shutdownConn(conn)
+		return poolstWithOpen(st, alWrap((poolstOpen(st) - 1)))
+	} else if (!(poolstWaiters(st) == nil)) {
+		rev := reverse(poolstWaiters(st))
+		return poolGrant(poolstWithWaiters(st, reverse(alTail(rev))), alHead(rev), conn)
+	} else {
+		return poolstWithIdle(st, alCons(conn, poolstIdle(st)))
+	}
+}
+
+// Start background connects (off the pool loop) while waiters outnumber in-flight connects and
+// open capacity remains, so a transient failure never permanently shrinks the pool.
+// local
+// !caps: (!io !actors)
+func poolEnsureConnects(cfg PoolCfg, st PoolSt, pself AlPid[RedisPoolMsg]) PoolSt {
+	if ((!alTruthy(poolstStopping(st))) &&
+		(poolstPending(st) < alLen(poolstWaiters(st))) &&
+		(poolstOpen(st) < poolcfgSize(cfg))) {
+		host := poolcfgHost(cfg)
+		port := poolcfgPort(cfg)
+		tmo := poolcfgTimeoutMs(cfg)
+		spawn(
+			func() any {
+				return send(pself, RPoolConnected{Res: redisConnect(host, port, tmo)})
+			},
+			nil,
+		)
+		return poolEnsureConnects(
+			cfg,
+			poolstWithOpen(
+				poolstWithPending(st, alWrap((poolstPending(st) + 1))),
+				alWrap((poolstOpen(st) + 1)),
+			),
+			pself,
+		)
+	} else {
+		return st
+	}
+}
+
+// Monitor caller p once so its leases and queued waiters are reclaimed if it exits.
+// local
+// !caps: !actors
+func poolMonitor(st PoolSt, p AlPid[RedisPoolReply]) PoolSt {
+	if alTruthy(pidMemberP(poolstMons(st), p)) {
+		return st
+	} else {
+		monitor(p)
+		return poolstWithMons(st, alCons(p, poolstMons(st)))
+	}
+}
+
+// Snapshot pool accounting for redis-pool-stats.
+// local
+func poolStatsOf(st PoolSt) RedisPoolStats {
+	return makeRedispoolstats(
+		alLen(poolstIdle(st)),
+		alLen(poolstLeases(st)),
+		poolstOpen(st),
+		alLen(poolstWaiters(st)),
+		poolstPending(st),
+		poolstStopping(st),
+	)
+}
+
+// Handle a checkout: refuse while stopping, lease an idle conn, or queue and connect lazily.
+// local
+// !caps: (!io !actors)
+func poolOnCheckout(cfg PoolCfg, st PoolSt, pself AlPid[RedisPoolMsg], reply AlPid[RedisPoolReply], ref int64) PoolSt {
+	if alTruthy(poolstStopping(st)) {
+		send(reply, RPoolConnReply{Ref: ref, Res: err("pool: stopped")})
+		return st
+	} else {
+		st1 := poolMonitor(st, reply)
+		w := makePoolwaiter(reply, ref)
+		if (!(poolstIdle(st1) == nil)) {
+			return poolGrant(poolstWithIdle(st1, alTail(poolstIdle(st1))), w, alHead(poolstIdle(st1)))
+		} else {
+			return poolEnsureConnects(cfg, poolstWithWaiters(st1, alCons(w, poolstWaiters(st1))), pself)
+		}
+	}
+}
+
+// Handle a background connect result; on failure with nothing left to serve waiters, fail them.
+// local
+// !caps: (!io !actors)
+func poolOnConnected(cfg PoolCfg, st PoolSt, pself AlPid[RedisPoolMsg], res Result[RedisConn, string]) PoolSt {
+	st1 := poolstWithPending(st, alWrap((poolstPending(st) - 1)))
+	_ = res
+	if false {
+		return poolEnsureConnects(cfg, poolRelease(st1, c), pself)
+	}
+	if false {
+		st2 := poolstWithOpen(st1, alWrap((poolstOpen(st1) - 1)))
+		if ((poolstLeases(st2) == nil) && (poolstPending(st2) == 0)) {
+			failWaiters(reverse(poolstWaiters(st2)), alCat("pool: reconnect failed: ", e))
+			return poolstWithWaiters(st2, nil)
+		} else {
+			return st2
+		}
+	}
+	panic("non-exhaustive")
+}
+
+// Handle a caller exit notice: drop its waiters, shut down its leased conns, and refill capacity.
+// local
+// !caps: (!io !actors)
+func poolOnDown(cfg PoolCfg, st PoolSt, pself AlPid[RedisPoolMsg], p AlPid[RedisPoolReply]) PoolSt {
+	reaped := reapHolder(poolstLeases(st), p, nil, 0)
+	st1 := makePoolst(
+		poolstIdle(st),
+		waitersWithout(poolstWaiters(st), p, nil),
+		alHead(reaped),
+		alWrap((poolstOpen(st) - alTail(reaped))),
+		poolstPending(st),
+		pidRemove(poolstMons(st), p, nil),
+		poolstStopping(st),
+	)
+	return poolEnsureConnects(cfg, st1, pself)
+}
+
+// Handle a checkout cancel: dequeue the waiter, or reclaim a lease granted just before the cancel.
+// local
+// !caps: !actors
+func poolOnCancel(st PoolSt, reply AlPid[RedisPoolReply], ref int64) PoolSt {
+	st1 := func() any {
+		if alTruthy(waiterMemberP(poolstWaiters(st), reply, ref)) {
+			return poolstWithWaiters(st, waiterRemove(poolstWaiters(st), reply, ref, nil))
+		} else {
+			l := findLeaseRef(poolstLeases(st), reply, ref)
+			if (l == nil) {
+				return st
+			} else {
+				return poolRelease(
+					poolstWithLeases(st, removeLeaseConn(poolstLeases(st), poolleaseConn(l), nil)),
+					poolleaseConn(l),
+				)
+			}
+		}
+	}()
+	send(reply, RPoolCancelAck{Ref: ref})
+	return st1
+}
+
+// Dispatch one pool manager message and return the next state.
+// local
+// !caps: (!io !actors)
+func poolStep(cfg PoolCfg, st PoolSt, pself AlPid[RedisPoolMsg]) PoolSt {
+	__xar_msg := alRecv() // recv-match
+	if __xar_v, ok := __xar_msg.(RPoolCheckout); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		ref := __xar_v.Ref
+		_ = ref
+		return poolOnCheckout(cfg, st, pself, reply, ref)
+	}
+	if __xar_v, ok := __xar_msg.(RPoolCheckin); ok {
+		conn := __xar_v.Conn
+		_ = conn
+		if (findLeaseConn(poolstLeases(st), conn) == nil) {
+			return st
+		} else {
+			return poolRelease(poolstWithLeases(st, removeLeaseConn(poolstLeases(st), conn, nil)), conn)
+		}
+	}
+	if __xar_v, ok := __xar_msg.(RPoolDrop); ok {
+		conn := __xar_v.Conn
+		_ = conn
+		if (findLeaseConn(poolstLeases(st), conn) == nil) {
+			return st
+		} else {
+			shutdownConn(conn)
+			return poolEnsureConnects(
+				cfg,
+				poolstWithOpen(
+					poolstWithLeases(st, removeLeaseConn(poolstLeases(st), conn, nil)),
+					alWrap((poolstOpen(st) - 1)),
+				),
+				pself,
+			)
+		}
+	}
+	if __xar_v, ok := __xar_msg.(RPoolCancel); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		ref := __xar_v.Ref
+		_ = ref
+		return poolOnCancel(st, reply, ref)
+	}
+	if __xar_v, ok := __xar_msg.(RPoolConnected); ok {
+		res := __xar_v.Res
+		_ = res
+		return poolOnConnected(cfg, st, pself, res)
+	}
+	if __xar_v, ok := __xar_msg.(RPoolStats); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		ref := __xar_v.Ref
+		_ = ref
+		send(reply, RPoolStatsReply{Ref: ref, Stats: poolStatsOf(st)})
+		return st
+	}
+	if __xar_v, ok := __xar_msg.(RPoolStop); ok {
+		reply := __xar_v.Reply
+		_ = reply
+		ref := __xar_v.Ref
+		_ = ref
+		shutdownConnList(poolstIdle(st))
+		failWaiters(reverse(poolstWaiters(st)), "pool: stopped")
+		send(reply, RPoolStopReply{Ref: ref, Ok: true})
+		return makePoolst(
+			nil,
+			nil,
+			poolstLeases(st),
+			alWrap((poolstOpen(st) - alLen(poolstIdle(st)))),
+			poolstPending(st),
+			poolstMons(st),
+			true,
+		)
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		p := alHead(alTail(__xar_msg))
+		_ = p
+		return poolOnDown(cfg, st, pself, p)
+	}
+	return st
+}
+
+// Tail-recursive Wave-T9A pool manager actor. It never blocks on network I/O: connects run in
+// background actors and closes are fire-and-forget. After RPoolStop it keeps running until every
+// leased conn is returned (and shut down) or its holder exits, then stops.
+// local
+// !caps: (!io !actors)
+func redisPoolLoop(cfg PoolCfg, st PoolSt) AlSym {
+	st2 := poolStep(cfg, st, self())
+	if (alTruthy(poolstStopping(st2)) && (poolstOpen(st2) <= 0)) {
+		return alSym("stopped")
+	} else {
+		return redisPoolLoop(cfg, st2)
+	}
+}
+
+// Start an ACR Redis connection pool with pool-size pre-connected sockets.
+// !caps: (!io !actors)
+func redisPoolStart(host string, port int64, poolSize int64, timeoutMs int64) Result[RedisPool, string] {
+	if ((poolSize < 1) || (poolSize > 256)) {
+		return err("pool: pool-size must be in 1..256")
+	} else {
+		_ = openPoolConns(host, port, timeoutMs, poolSize, nil)
+		if false {
+			return err(e)
+		}
+		if false {
+			cfg := makePoolcfg(host, port, timeoutMs, poolSize)
+			st := makePoolst(conns, nil, nil, poolSize, 0, nil, nil)
+			actor := spawn(
+				func() any {
+					return redisPoolLoop(cfg, st)
+				},
+				nil,
+			)
+			return ok(makeRedispool(actor))
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Discard stale pool replies left by this caller's earlier timed-out requests. Any stale lease was
+// already reclaimed by the pool when it processed the matching RPoolCancel.
+// local
+// !caps: !actors
+func drainPoolReplies() bool {
+	got := func() any {
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if _, ok := __xar_m.(RPoolConnReply); ok {
+				return true
+			}
+			if _, ok := __xar_m.(RPoolCancelAck); ok {
+				return true
+			}
+			if _, ok := __xar_m.(RPoolStatsReply); ok {
+				return true
+			}
+			if _, ok := __xar_m.(RPoolStopReply); ok {
+				return true
+			}
+			return nil
+		}
+	}()
+	if alTruthy(got) {
+		return drainPoolReplies()
+	} else {
+		return true
+	}
+}
+
+// Check out a pooled connection within timeout-ms. On timeout the request is cancelled with the
+// pool (which dequeues it or reclaims a just-granted lease), so a timed-out caller never leaks a conn.
+// !caps: (!io !actors)
+func redisPoolCheckout(pool RedisPool, timeoutMs int64) Result[RedisConn, string] {
+	drainPoolReplies()
+	pactor := redispoolActor(pool)
+	ref := freshRef()
+	me := self()
+	send(pactor, RPoolCheckout{Reply: me, Ref: ref})
+	__xar_msg := alRecvTimeout(timeoutMs) // recv-match
+	if __xar_msg == nil {
+		send(pactor, RPoolCancel{Reply: me, Ref: ref})
+		{
+			__xar_msg_2 := alRecvTimeout(5000) // recv-match
+			if __xar_msg_2 == nil {
+				_ = nil
+			} else {
+				__xar_m := alAt(__xar_msg_2, 1)
+				if (func() bool { _, ok := __xar_m.(RPoolCancelAck); return ok }() &&
+					func() bool { r := __xar_m.(RPoolCancelAck).Ref; _ = r; return (r == ref) }()) {
+					r := __xar_m.(RPoolCancelAck).Ref
+					_ = r
+					_ = true
+				}
+			}
+		}
+		drainPoolReplies()
+		return err("pool: checkout timeout")
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(RPoolConnReply); ok {
+			r := __xar_v.Ref
+			_ = r
+			res := __xar_v.Res
+			_ = res
+			if (r == ref) {
+				return res
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Return a healthy checked-out connection to the pool.
+// !caps: !actors
+func redisPoolCheckin(pool RedisPool, conn RedisConn) bool {
+	send(redispoolActor(pool), RPoolCheckin{Conn: conn})
+	return true
+}
+
+// Return a broken checked-out connection; the pool shuts it down and reconnects lazily on demand.
+// !caps: !actors
+func redisPoolDrop(pool RedisPool, conn RedisConn) bool {
+	send(redispoolActor(pool), RPoolDrop{Conn: conn})
+	return true
+}
+
+// Execute a Redis command on a connection checked out within checkout-ms, returning it to the pool
+// (or dropping it on an I/O or protocol error).
+// !caps: (!io !actors)
+func redisPoolCmdOpts(pool RedisPool, args []string, checkoutMs int64) Result[RespVal, string] {
+	_ = redisPoolCheckout(pool, checkoutMs)
+	if false {
+		return err(e)
+	}
+	if false {
+		res := redisCmd(conn, args)
+		_ = res
+		if false {
+			redisPoolCheckin(pool, conn)
+			return ok(v)
+		}
+		if false {
+			redisPoolDrop(pool, conn)
+			return err(e)
+		}
+		panic("non-exhaustive")
+	}
+	panic("non-exhaustive")
+}
+
+// Execute a Redis command on a pooled connection with the default REDIS-POOL-CHECKOUT-MS checkout wait.
+// !caps: (!io !actors)
+func redisPoolCmd(pool RedisPool, args []string) Result[RespVal, string] {
+	return redisPoolCmdOpts(pool, args, 30000)
+}
+
+// Query pool accounting, returning nil if the pool does not answer within 5 seconds.
+// !caps: (!io !actors)
+func redisPoolStats(pool RedisPool) *RedisPoolStats {
+	drainPoolReplies()
+	ref := freshRef()
+	send(redispoolActor(pool), RPoolStats{Reply: self(), Ref: ref})
+	__xar_msg := alRecvTimeout(5000) // recv-match
+	if __xar_msg == nil {
+		return nil
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(RPoolStatsReply); ok {
+			r := __xar_v.Ref
+			_ = r
+			s := __xar_v.Stats
+			_ = s
+			if (r == ref) {
+				return s
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Stop a Redis connection pool: reject new checkouts, fail queued waiters, shut down idle conns now,
+// and shut down leased conns as they are returned or their holders exit.
+// !caps: (!io !actors)
+func redisPoolStop(pool RedisPool) bool {
+	drainPoolReplies()
+	pactor := redispoolActor(pool)
+	ref := freshRef()
+	send(pactor, RPoolStop{Reply: self(), Ref: ref})
+	__xar_msg := alRecvTimeout(10000) // recv-match
+	if __xar_msg == nil {
+		return nil
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(RPoolStopReply); ok {
+			r := __xar_v.Ref
+			_ = r
+			ok := __xar_v.Ok
+			_ = ok
+			if (r == ref) {
+				return ok
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+

@@ -1,0 +1,939 @@
+// [Alien pure view (rust) | 29 fns, 12 structs | 20 effectful]
+// effects: spawn=4
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+pub mod acr_session {
+    // export: sessionclosed, make-sessionclosed, sessionclosed-p, sessionclosed-reason, sessionreply, make-sessionreply, sessionreply-p, sessionreply-value, sessionresult, replychan, session-spawn, session-spawn-bounded, session-close, session-call, sessionwire, sessionpeer, session-send, session-recv, select, offer, offer-p, offer-right, session-select, session-offer, boundedchan, boundedreceiver, bounded-chan-new, bounded-chan-send, bounded-chan-recv, bounded-chan-close, protocol, protocolstep, protocolend, protocolsend, protocolrecv, protocoloffer, protocolselect, protocol-dual, protocol-compatible-p, protocol-deadlock-free-p
+
+    /// In-band terminal result for an abandoned, crashed or closed session.
+    pub struct SessionClosed {
+        pub reason: Symbol,
+    }
+
+    pub fn make_sessionclosed(reason: Symbol) -> SessionClosed {
+        SessionClosed { reason }
+    }
+
+    /// A success wrapper distinguishes even a nil payload from abandonment.
+    pub struct SessionReply<A> {
+        pub value: A,
+    }
+
+    pub fn make_sessionreply<A>(value: A) -> SessionReply<A> {
+        SessionReply { value }
+    }
+
+    /// Result of a reply or receive, including peer failure.
+    pub type SessionResult<A> = AlienVal<(SessionReply<A>, SessionClosed)>;
+
+    /// Per-call wire envelope. The fresh worker pid is the correlation key.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum ReplyFrame<A> {
+        SessionAnswer(Pid<Symbol>, SessionResult<A>),
+    }
+
+    /// A private-to-the-call, typed destination for the worker's single reply.
+    pub type ReplyChan<A> = Pid<ReplyFrame<A>>;
+
+    /// Wire protocol for a credited binary conversation (excluding runtime DOWN notices).
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum SessionWire<A> {
+        SessionData(Pid<Symbol>, A),
+        Select(Pid<Symbol>, bool),
+        SessionAck(Pid<Symbol>, i64),
+        SessionPeerDown(Pid<Symbol>, Symbol),
+    }
+
+    /// The accepted arm of an external choice.
+    pub struct Offer {
+        pub right: bool,
+    }
+
+    pub fn make_offer(right: bool) -> Offer {
+        Offer { right }
+    }
+
+    /// The two wire types are fixed together so data receives infer the payload
+    /// from the endpoint, not from an unrelated caller-chosen return annotation.
+    pub struct SessionPeer<Incoming, Outgoing> {
+        pub local: Pid<SessionWire<Incoming>>,
+        pub remote: Pid<SessionWire<Outgoing>>,
+    }
+
+    pub fn make_sessionpeer<Incoming, Outgoing>(local: Pid<SessionWire<Incoming>>, remote: Pid<SessionWire<Outgoing>>) -> SessionPeer<Incoming, Outgoing> {
+        SessionPeer { local, remote }
+    }
+
+    /// Start a local typed worker with an explicit per-lane credit window.
+    /// Each endpoint monitors its peer; call session-close or receive DOWN to finish cleanly.
+    // !caps: (!actors !e)
+    pub fn session_spawn_bounded<Incoming, Outgoing, Ignored>(capacity: i64, worker: impl Fn(SessionPeer<Outgoing, Incoming>) -> Ignored) -> SessionPeer<Incoming, Outgoing> {
+        if (capacity <= 0) {
+            panic!("{}", "session-spawn-bounded: capacity must be positive");
+        } else {
+            let owner_id: Pid<Symbol> = self_();
+            let owner: Pid<SessionWire<Incoming>> = self_();
+            let raw_peer = spawn(
+                (|| {
+                    monitor(owner);
+                    let local: Pid<SessionWire<Outgoing>> = self_();
+                    send(local, acr_session::SessionWire::SessionAck(owner_id, capacity));
+                    worker(make_sessionpeer(local, owner))
+                }),
+                None
+            );
+            let peer_id: Pid<Symbol> = raw_peer;
+            let peer: Pid<SessionWire<Outgoing>> = raw_peer;
+            monitor(peer);
+            send(owner, acr_session::SessionWire::SessionAck(peer_id, capacity));
+            make_sessionpeer(owner, peer)
+        }
+    }
+
+    /// Start a local typed worker with a default credit window of 2 per lane
+    /// (safe under ALIEN_ACR_MAX_MBOX=4).
+    // !caps: (!actors !e)
+    pub fn session_spawn<Incoming, Outgoing, Ignored>(worker: impl Fn(SessionPeer<Outgoing, Incoming>) -> Ignored) -> SessionPeer<Incoming, Outgoing> {
+        session_spawn_bounded(2, worker)
+    }
+
+    /// Consume the worker's terminal notification so successful calls leave no DOWN behind.
+    // local
+    // !caps: !actors
+    fn await_down<M>(peer: Pid<M>) -> Symbol {
+        let __xar_msg = recv(); // recv-match
+        if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+            (|from, reason| (from == peer))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+            let from = head(tail(__xar_msg));
+            let reason = head(tail(tail(__xar_msg)));
+            reason
+        } else {
+            None
+        }
+    }
+
+    /// Run a call in a fresh, gated worker. Returning nil abandons the reply;
+    /// returning a result publishes it once, before the worker exits. Crashes
+    /// and normal abandonment need no timeout or cooperation from the worker.
+    // !caps: (!actors !e)
+    pub fn session_call<Req, Res>(handler: impl Fn(Req) -> Option<SessionResult<Res>>, request: Req) -> SessionResult<Res> {
+        let reply_to: ReplyChan<Res> = self_();
+        let worker: Pid<Symbol> = spawn(
+            (|| {
+                monitor(reply_to);
+                let __xar_msg = recv(); // recv-match
+                if (__xar_msg == sym("start")) {
+                    let result = handler(request);
+                    if result.is_none() {
+                        None
+                    } else {
+                        send(reply_to, acr_session::ReplyFrame::SessionAnswer(self_(), result))
+                    }
+                } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                    (|from| (from == reply_to))(head(tail(__xar_msg)))) {
+                    let from = head(tail(__xar_msg));
+                    None
+                } else {
+                    None
+                }
+            }),
+            None
+        );
+        monitor(worker);
+        send(worker, sym("start"));
+        let __xar_msg = recv(); // recv-match
+        if (matches!(__xar_msg, acr_session::ReplyFrame::SessionAnswer(..)) &&
+            (|from, result| (from == worker))(__xar_msg.from, __xar_msg.result)) {
+            let from = __xar_msg.from;
+            let result = __xar_msg.result;
+            await_down(worker);
+            result
+        } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+            (|from, reason| (from == worker))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+            let from = head(tail(__xar_msg));
+            let reason = head(tail(tail(__xar_msg)));
+            make_sessionclosed(reason)
+        } else {
+            None
+        }
+    }
+
+    /// Drain any queued credit acks from peer without blocking.
+    // local
+    // !caps: !actors
+    fn session_drain_acks<M>(peer: Pid<M>) -> bool {
+        let __xar_msg = recv_timeout(0); // recv-match
+        match __xar_msg {
+            None => {
+                true
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_session::SessionWire::SessionAck(from, _) if (from == peer) => {
+                        session_drain_acks(peer)
+                    }
+                    _ => None
+                }
+            }
+        }
+    }
+
+    /// Spend one outgoing credit before sending a frame; record peer DOWN if observed.
+    // local
+    // !caps: !actors
+    fn session_spend<A, B>(endpoint: SessionPeer<A, B>) -> bool {
+        let owner = sessionpeer_local(endpoint);
+        let peer = sessionpeer_remote(endpoint);
+        if (!(self_() == owner)) {
+            None
+        } else {
+            let dead = {
+                let __xar_msg = recv_timeout(0); // recv-match
+                match __xar_msg {
+                    None => {
+                        None
+                    }
+                    Some(__xar_m) => {
+                        if (matches!(__xar_m, acr_session::SessionWire::SessionPeerDown(..)) &&
+                            (|from, reason| (from == peer))(__xar_m.from, __xar_m.reason)) {
+                            let from = __xar_m.from;
+                            let reason = __xar_m.reason;
+                            send(owner, acr_session::SessionWire::SessionPeerDown(from, reason));
+                            true
+                        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                            (|from, reason| (from == peer))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+                            let from = head(tail(__xar_m));
+                            let reason = head(tail(tail(__xar_m)));
+                            session_drain_acks(peer);
+                            send(owner, acr_session::SessionWire::SessionPeerDown(from, reason));
+                            true
+                        } else {
+                            None
+                        }
+                    }
+                }
+            };
+            if al_truthy(dead) {
+                None
+            } else {
+                let __xar_msg = recv(); // recv-match
+                if (matches!(__xar_msg, acr_session::SessionWire::SessionAck(..)) &&
+                    (|from, count| (from == peer))(__xar_msg.from, __xar_msg.count)) {
+                    let from = __xar_msg.from;
+                    let count = __xar_msg.count;
+                    if (count > 1) {
+                        send(owner, acr_session::SessionWire::SessionAck(from, al_wrap((count - 1))));
+                    }
+                    true
+                } else if (matches!(__xar_msg, acr_session::SessionWire::SessionPeerDown(..)) &&
+                    (|from, reason| (from == peer))(__xar_msg.from, __xar_msg.reason)) {
+                    let from = __xar_msg.from;
+                    let reason = __xar_msg.reason;
+                    send(owner, acr_session::SessionWire::SessionPeerDown(from, reason));
+                    None
+                } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                    (|from, reason| (from == peer))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+                    let from = head(tail(__xar_msg));
+                    let reason = head(tail(tail(__xar_msg)));
+                    session_drain_acks(peer);
+                    send(owner, acr_session::SessionWire::SessionPeerDown(from, reason));
+                    None
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Send a credited typed data step to the peer in a local session.
+    // !caps: !actors
+    pub fn session_send<A, B>(endpoint: SessionPeer<A, B>, value: B) -> bool {
+        if al_truthy(session_spend(endpoint)) {
+            send(sessionpeer_remote(endpoint), acr_session::SessionWire::SessionData(self_(), value));
+            true
+        } else {
+            None
+        }
+    }
+
+    /// Receive the next frame from a monitored peer, returning one credit. A choice
+    /// in a data step is an error, rather than a message to skip past.
+    // !caps: !actors
+    pub fn session_recv<A, B>(endpoint: SessionPeer<A, B>) -> SessionResult<A> {
+        let peer = sessionpeer_remote(endpoint);
+        if (!(self_() == sessionpeer_local(endpoint))) {
+            make_sessionclosed(sym("not-owner"))
+        } else {
+            let __xar_msg = recv(); // recv-match
+            if (matches!(__xar_msg, acr_session::SessionWire::SessionData(..)) &&
+                (|from, value| (from == peer))(__xar_msg.from, __xar_msg.value)) {
+                let from = __xar_msg.from;
+                let value = __xar_msg.value;
+                send(peer, acr_session::SessionWire::SessionAck(self_(), 1));
+                make_sessionreply(value)
+            } else if (matches!(__xar_msg, acr_session::SessionWire::Select(..)) &&
+                (|from| (from == peer))(__xar_msg.from)) {
+                let from = __xar_msg.from;
+                send(peer, acr_session::SessionWire::SessionAck(self_(), 1));
+                make_sessionclosed(sym("protocol"))
+            } else if (matches!(__xar_msg, acr_session::SessionWire::SessionPeerDown(..)) &&
+                (|from, reason| (from == peer))(__xar_msg.from, __xar_msg.reason)) {
+                let from = __xar_msg.from;
+                let reason = __xar_msg.reason;
+                session_drain_acks(peer);
+                make_sessionclosed(reason)
+            } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                (|from, reason| (from == peer))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+                let from = head(tail(__xar_msg));
+                let reason = head(tail(tail(__xar_msg)));
+                session_drain_acks(peer);
+                make_sessionclosed(reason)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Choose the next branch (nil left, t right) for both session participants.
+    // !caps: !actors
+    pub fn session_select<A, B>(endpoint: SessionPeer<A, B>, right: bool) -> bool {
+        if al_truthy(session_spend(endpoint)) {
+            send(sessionpeer_remote(endpoint), acr_session::SessionWire::Select(self_(), right));
+            true
+        } else {
+            None
+        }
+    }
+
+    /// Accept the peer's choice, returning one credit, or report a wrong step or peer exit.
+    // !caps: !actors
+    pub fn session_offer<A, B>(endpoint: SessionPeer<A, B>) -> AlienVal<(Offer, SessionClosed)> {
+        let peer = sessionpeer_remote(endpoint);
+        if (!(self_() == sessionpeer_local(endpoint))) {
+            make_sessionclosed(sym("not-owner"))
+        } else {
+            let __xar_msg = recv(); // recv-match
+            if (matches!(__xar_msg, acr_session::SessionWire::Select(..)) &&
+                (|from, right| (from == peer))(__xar_msg.from, __xar_msg.right)) {
+                let from = __xar_msg.from;
+                let right = __xar_msg.right;
+                send(peer, acr_session::SessionWire::SessionAck(self_(), 1));
+                make_offer(right)
+            } else if (matches!(__xar_msg, acr_session::SessionWire::SessionData(..)) &&
+                (|from| (from == peer))(__xar_msg.from)) {
+                let from = __xar_msg.from;
+                send(peer, acr_session::SessionWire::SessionAck(self_(), 1));
+                make_sessionclosed(sym("protocol"))
+            } else if (matches!(__xar_msg, acr_session::SessionWire::SessionPeerDown(..)) &&
+                (|from, reason| (from == peer))(__xar_msg.from, __xar_msg.reason)) {
+                let from = __xar_msg.from;
+                let reason = __xar_msg.reason;
+                session_drain_acks(peer);
+                make_sessionclosed(reason)
+            } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                (|from, reason| (from == peer))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+                let from = head(tail(__xar_msg));
+                let reason = head(tail(tail(__xar_msg)));
+                session_drain_acks(peer);
+                make_sessionclosed(reason)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Drain remaining peer frames and credits until the peer's terminal DOWN arrives.
+    // local
+    // !caps: !actors
+    fn session_join_peer<M>(peer: Pid<M>) -> AlienVal<(bool, SessionClosed)> {
+        let __xar_msg = recv(); // recv-match
+        if (matches!(__xar_msg, acr_session::SessionWire::SessionPeerDown(..)) &&
+            (|from, reason| (from == peer))(__xar_msg.from, __xar_msg.reason)) {
+            let from = __xar_msg.from;
+            let reason = __xar_msg.reason;
+            session_drain_acks(peer);
+            if al_eq(reason, sym("normal")) {
+                true
+            } else {
+                make_sessionclosed(reason)
+            }
+        } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+            (|from, reason| (from == peer))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+            let from = head(tail(__xar_msg));
+            let reason = head(tail(tail(__xar_msg)));
+            session_drain_acks(peer);
+            if al_eq(reason, sym("normal")) {
+                true
+            } else {
+                make_sessionclosed(reason)
+            }
+        } else if (matches!(__xar_msg, acr_session::SessionWire::SessionAck(..)) &&
+            (|from| (from == peer))(__xar_msg.from)) {
+            let from = __xar_msg.from;
+            session_join_peer(peer)
+        } else if (matches!(__xar_msg, acr_session::SessionWire::SessionData(..)) &&
+            (|from| (from == peer))(__xar_msg.from)) {
+            let from = __xar_msg.from;
+            session_join_peer(peer)
+        } else if (matches!(__xar_msg, acr_session::SessionWire::Select(..)) &&
+            (|from| (from == peer))(__xar_msg.from)) {
+            let from = __xar_msg.from;
+            session_join_peer(peer)
+        } else {
+            None
+        }
+    }
+
+    /// Finish a local session cleanly when the owner ends on send/select, draining
+    /// remaining credits and consuming the peer's DOWN notice with zero stale messages.
+    // !caps: !actors
+    pub fn session_close<A, B>(endpoint: SessionPeer<A, B>) -> AlienVal<(bool, SessionClosed)> {
+        let peer = sessionpeer_remote(endpoint);
+        if (!(self_() == sessionpeer_local(endpoint))) {
+            make_sessionclosed(sym("not-owner"))
+        } else {
+            session_join_peer(peer)
+        }
+    }
+
+    /// The private consumer inbox holds only credited data, EOF, and local batch count.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum BoundedFrame<A> {
+        BoundedItem(A),
+        BoundedEnd,
+        BoundedPending(i64),
+    }
+
+    /// Single-shot acknowledgement from the coordinator to the producer.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum ChanReply {
+        ChanAck(Pid<Symbol>, AlienVal<(bool, SessionClosed)>),
+    }
+
+    /// Messages delivered to the per-channel credit and lifecycle coordinator.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum ChanCtrlMsg {
+        ChanBind(Pid<Symbol>),
+        ChanSendReq(Pid<ChanReply>),
+        ChanCloseReq(Pid<ChanReply>),
+        ChanJoinReq(Pid<ChanReply>),
+        ChanCredit(Pid<Symbol>, i64),
+        ChanDrained(Pid<Symbol>),
+    }
+
+    /// An actor-local SPSC writer backed by a monitored credit coordinator.
+    pub struct BoundedChan<A> {
+        pub owner: Pid<ChanReply>,
+        pub peer: Pid<BoundedFrame<A>>,
+        pub ctrl: Pid<ChanCtrlMsg>,
+        pub capacity: i64,
+    }
+
+    pub fn make_boundedchan<A>(owner: Pid<ChanReply>, peer: Pid<BoundedFrame<A>>, ctrl: Pid<ChanCtrlMsg>, capacity: i64) -> BoundedChan<A> {
+        BoundedChan { owner, peer, ctrl, capacity }
+    }
+
+    /// The read capability belongs to the private consumer worker.
+    pub struct BoundedReceiver<A> {
+        pub reader: Pid<BoundedFrame<A>>,
+        pub ctrl: Pid<ChanCtrlMsg>,
+        pub batch: i64,
+    }
+
+    pub fn make_boundedreceiver<A>(reader: Pid<BoundedFrame<A>>, ctrl: Pid<ChanCtrlMsg>, batch: i64) -> BoundedReceiver<A> {
+        BoundedReceiver { reader, ctrl, batch }
+    }
+
+    /// After the consumer dies, immediately answer further sends with SessionClosed
+    /// and exit once the producer closes or terminates.
+    // local
+    // !caps: !actors
+    fn chan_ctrl_dead(owner: Pid<ChanReply>, reason: Symbol) -> bool {
+        let __xar_msg = recv(); // recv-match
+        if matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanSendReq(..)) {
+            let reply = __xar_msg.reply;
+            send(reply, acr_session::ChanReply::ChanAck(self_(), make_sessionclosed(reason)));
+            chan_ctrl_dead(owner, reason)
+        } else if matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanCloseReq(..)) {
+            let reply = __xar_msg.reply;
+            send(reply, acr_session::ChanReply::ChanAck(self_(), make_sessionclosed(reason)));
+            true
+        } else if matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanCredit(..)) {
+            chan_ctrl_dead(owner, reason)
+        } else if matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanDrained(..)) {
+            chan_ctrl_dead(owner, reason)
+        } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+            (|from| (from == owner))(head(tail(__xar_msg)))) {
+            let from = head(tail(__xar_msg));
+            true
+        } else {
+            None
+        }
+    }
+
+    /// Wait for both consumer EOF acknowledgement and exit before answering close.
+    // local
+    // !caps: !actors
+    fn chan_ctrl_joining(owner: Pid<ChanReply>, worker: Pid<Symbol>, drained: bool, down_reason: Option<Symbol>, join_waiting: bool) -> bool {
+        if (al_truthy(join_waiting) && (!down_reason.is_none())) {
+            if (al_truthy(drained) && al_eq(down_reason, sym("normal"))) {
+                send(owner, acr_session::ChanReply::ChanAck(self_(), true));
+            } else {
+                send(owner, acr_session::ChanReply::ChanAck(self_(), make_sessionclosed(down_reason)));
+            }
+            true
+        } else {
+            let __xar_msg = recv(); // recv-match
+            if matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanJoinReq(..)) {
+                chan_ctrl_joining(owner, worker, drained, down_reason, true)
+            } else if (matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanCredit(..)) &&
+                (|from| (from == worker))(__xar_msg.from)) {
+                let from = __xar_msg.from;
+                chan_ctrl_joining(owner, worker, drained, down_reason, join_waiting)
+            } else if (matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanDrained(..)) &&
+                (|from| (from == worker))(__xar_msg.from)) {
+                let from = __xar_msg.from;
+                chan_ctrl_joining(owner, worker, true, down_reason, join_waiting)
+            } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                (|from, reason| (from == worker))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+                let from = head(tail(__xar_msg));
+                let reason = head(tail(tail(__xar_msg)));
+                chan_ctrl_joining(owner, worker, drained, reason, join_waiting)
+            } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                (|from| (from == owner))(head(tail(__xar_msg)))) {
+                let from = head(tail(__xar_msg));
+                true
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Coordinate bounded channel credits and consumer failure notifications so the
+    /// producer mailbox never fills with credit messages and never loses DOWN.
+    // local
+    // !caps: !actors
+    fn chan_ctrl_loop(owner: Pid<ChanReply>, worker: Pid<Symbol>, credits: i64, waiting_send: bool, waiting_close: bool) -> bool {
+        if (al_truthy(waiting_send) && (credits > 0)) {
+            send(owner, acr_session::ChanReply::ChanAck(self_(), true));
+            chan_ctrl_loop(owner, worker, al_wrap((credits - 1)), None, None)
+        } else if (al_truthy(waiting_close) && (credits > 0)) {
+            send(owner, acr_session::ChanReply::ChanAck(self_(), true));
+            chan_ctrl_joining(owner, worker, None, None, None)
+        } else {
+            let __xar_msg = recv(); // recv-match
+            if matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanSendReq(..)) {
+                let reply = __xar_msg.reply;
+                if (credits > 0) {
+                    send(reply, acr_session::ChanReply::ChanAck(self_(), true));
+                    chan_ctrl_loop(owner, worker, al_wrap((credits - 1)), None, None)
+                } else {
+                    chan_ctrl_loop(owner, worker, credits, true, None)
+                }
+            } else if matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanCloseReq(..)) {
+                let reply = __xar_msg.reply;
+                if (credits > 0) {
+                    send(reply, acr_session::ChanReply::ChanAck(self_(), true));
+                    chan_ctrl_joining(owner, worker, None, None, None)
+                } else {
+                    chan_ctrl_loop(owner, worker, credits, None, true)
+                }
+            } else if (matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanCredit(..)) &&
+                (|from, count| (from == worker))(__xar_msg.from, __xar_msg.count)) {
+                let from = __xar_msg.from;
+                let count = __xar_msg.count;
+                chan_ctrl_loop(owner, worker, al_wrap((credits + count)), waiting_send, waiting_close)
+            } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                (|from, reason| (from == worker))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+                let from = head(tail(__xar_msg));
+                let reason = head(tail(tail(__xar_msg)));
+                if al_truthy(waiting_close) {
+                    send(owner, acr_session::ChanReply::ChanAck(self_(), make_sessionclosed(reason)));
+                    true
+                } else if al_truthy(waiting_send) {
+                    send(owner, acr_session::ChanReply::ChanAck(self_(), make_sessionclosed(reason)));
+                    chan_ctrl_dead(owner, reason)
+                } else {
+                    chan_ctrl_dead(owner, reason)
+                }
+            } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                (|from| (from == owner))(head(tail(__xar_msg)))) {
+                let from = head(tail(__xar_msg));
+                true
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Start a private consumer and credit coordinator. Consumer credit returns are
+    /// batched at ceil(capacity/2) so at most 2 credit messages can be in flight,
+    /// preserving mailbox headroom for DOWN even when capacity == ALIEN_ACR_MAX_MBOX.
+    // !caps: (!actors !e)
+    pub fn bounded_chan_new<A, Ignored>(capacity: i64, consume: impl Fn(BoundedReceiver<A>) -> Ignored) -> BoundedChan<A> {
+        if (capacity <= 0) {
+            panic!("{}", "bounded-chan-new: capacity must be positive");
+        } else {
+            let owner: Pid<ChanReply> = self_();
+            let batch = al_wrap(al_div(al_wrap((capacity + 1)), 2));
+            let ctrl: Pid<ChanCtrlMsg> = spawn(
+                (|| {
+                    monitor(owner);
+                    let __xar_msg = recv(); // recv-match
+                    if matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanBind(..)) {
+                        let worker = __xar_msg.worker;
+                        monitor(worker);
+                        chan_ctrl_loop(owner, worker, capacity, None, None)
+                    } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                        (|from| (from == owner))(head(tail(__xar_msg)))) {
+                        let from = head(tail(__xar_msg));
+                        true
+                    } else {
+                        None
+                    }
+                }),
+                None
+            );
+            let worker = spawn(
+                (|| {
+                    let reader: Pid<BoundedFrame<A>> = self_();
+                    consume(make_boundedreceiver(reader, ctrl, batch))
+                }),
+                None
+            );
+            let peer: Pid<BoundedFrame<A>> = worker;
+            monitor(ctrl);
+            send(ctrl, acr_session::ChanCtrlMsg::ChanBind(worker));
+            make_boundedchan(owner, peer, ctrl, capacity)
+        }
+    }
+
+    /// Enqueue an item, blocking only when no credit is available. Repeated sends
+    /// after SessionClosed return SessionClosed immediately without blocking.
+    // !caps: !actors
+    pub fn bounded_chan_send<A>(ch: BoundedChan<A>, value: A) -> AlienVal<(bool, SessionClosed)> {
+        let owner = boundedchan_owner(ch);
+        let ctrl = boundedchan_ctrl(ch);
+        if (!(self_() == owner)) {
+            make_sessionclosed(sym("not-owner"))
+        } else {
+            send(ctrl, acr_session::ChanCtrlMsg::ChanSendReq(owner));
+            let res = {
+                let __xar_msg = recv(); // recv-match
+                if (matches!(__xar_msg, acr_session::ChanReply::ChanAck(..)) &&
+                    (|from, result| (from == ctrl))(__xar_msg.from, __xar_msg.result)) {
+                    let from = __xar_msg.from;
+                    let result = __xar_msg.result;
+                    result
+                } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                    (|from, reason| (from == ctrl))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+                    let from = head(tail(__xar_msg));
+                    let reason = head(tail(tail(__xar_msg)));
+                    make_sessionclosed(reason)
+                } else {
+                    None
+                }
+            };
+            if al_truthy(sessionclosed_p(res)) {
+                res
+            } else {
+                send(boundedchan_peer(ch), acr_session::BoundedFrame::BoundedItem(value));
+                true
+            }
+        }
+    }
+
+    /// Pop any local batched credit count without blocking.
+    // local
+    // !caps: !actors
+    fn bounded_pop_pending() -> i64 {
+        let __xar_msg = recv_timeout(0); // recv-match
+        match __xar_msg {
+            None => {
+                0
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_session::BoundedFrame::BoundedPending(count) => {
+                        count
+                    }
+                }
+            }
+        }
+    }
+
+    /// Consume the next item in FIFO order, batching credit returns so at most
+    /// two credit messages can be in flight at once. EOF is final.
+    // !caps: !actors
+    pub fn bounded_chan_recv<A>(receiver: BoundedReceiver<A>) -> SessionResult<A> {
+        let reader = boundedreceiver_reader(receiver);
+        let ctrl = boundedreceiver_ctrl(receiver);
+        let batch = boundedreceiver_batch(receiver);
+        if (!(self_() == reader)) {
+            make_sessionclosed(sym("not-owner"))
+        } else {
+            let __xar_msg = recv(); // recv-match
+            match __xar_msg {
+                acr_session::BoundedFrame::BoundedItem(value) => {
+                    if (batch <= 1) {
+                        send(ctrl, acr_session::ChanCtrlMsg::ChanCredit(self_(), 1));
+                    } else {
+                        let n = al_wrap((bounded_pop_pending() + 1));
+                        if (n >= batch) {
+                            send(ctrl, acr_session::ChanCtrlMsg::ChanCredit(self_(), n));
+                        } else {
+                            send(reader, acr_session::BoundedFrame::BoundedPending(n));
+                        }
+                    }
+                    make_sessionreply(value)
+                }
+                acr_session::BoundedFrame::BoundedEnd => {
+                    bounded_pop_pending();
+                    send(ctrl, acr_session::ChanCtrlMsg::ChanDrained(self_()));
+                    make_sessionclosed(sym("closed"))
+                }
+            }
+        }
+    }
+
+    /// Send credited EOF and join the consumer. Closing after SessionClosed
+    /// returns SessionClosed immediately without blocking and cleans up the coordinator.
+    // !caps: !actors
+    pub fn bounded_chan_close<A>(ch: BoundedChan<A>) -> AlienVal<(bool, SessionClosed)> {
+        let owner = boundedchan_owner(ch);
+        let ctrl = boundedchan_ctrl(ch);
+        if (!(self_() == owner)) {
+            make_sessionclosed(sym("not-owner"))
+        } else {
+            send(ctrl, acr_session::ChanCtrlMsg::ChanCloseReq(owner));
+            let __xar_msg = recv(); // recv-match
+            if (matches!(__xar_msg, acr_session::ChanReply::ChanAck(..)) &&
+                (|from, res| (from == ctrl))(__xar_msg.from, __xar_msg.result)) {
+                let from = __xar_msg.from;
+                let res = __xar_msg.result;
+                if al_truthy(sessionclosed_p(res)) {
+                    await_down(ctrl);
+                    res
+                } else {
+                    send(boundedchan_peer(ch), acr_session::BoundedFrame::BoundedEnd);
+                    send(ctrl, acr_session::ChanCtrlMsg::ChanJoinReq(owner));
+                    let __xar_msg_2 = recv(); // recv-match
+                    if (matches!(__xar_msg_2, acr_session::ChanReply::ChanAck(..)) &&
+                        (|jfrom, done| (jfrom == ctrl))(__xar_msg_2.from, __xar_msg_2.result)) {
+                        let jfrom = __xar_msg_2.from;
+                        let done = __xar_msg_2.result;
+                        await_down(ctrl);
+                        done
+                    } else if ((is_pair(__xar_msg_2) && (head(__xar_msg_2) == sym("down")) && (is_pair(tail(__xar_msg_2)) && (is_pair(tail(tail(__xar_msg_2))) && tail(tail(tail(__xar_msg_2))).is_none()))) &&
+                        (|jfrom, reason| (jfrom == ctrl))(head(tail(__xar_msg_2)), head(tail(tail(__xar_msg_2))))) {
+                        let jfrom = head(tail(__xar_msg_2));
+                        let reason = head(tail(tail(__xar_msg_2)));
+                        make_sessionclosed(reason)
+                    } else {
+                        None
+                    }
+                }
+            } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                (|from, reason| (from == ctrl))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+                let from = head(tail(__xar_msg));
+                let reason = head(tail(tail(__xar_msg)));
+                make_sessionclosed(reason)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Finite graph node. Payload labels are application-level type names;
+    /// choice edge order is significant (left then right).
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum ProtocolStep {
+        ProtocolEnd,
+        ProtocolSend(Symbol, i64),
+        ProtocolRecv(Symbol, i64),
+        ProtocolOffer(i64, i64),
+        ProtocolSelect(i64, i64),
+    }
+
+    /// Node zero is the initial state; edges are zero-based indices, including back edges.
+    pub type Protocol = Vec<ProtocolStep>;
+
+    /// Swap node directions without changing the graph topology or labels.
+    // local
+    fn dual_step(step: ProtocolStep) -> ProtocolStep {
+        match step {
+            acr_session::ProtocolStep::ProtocolEnd => {
+                step
+            }
+            acr_session::ProtocolStep::ProtocolSend(label, next) => {
+                acr_session::ProtocolStep::ProtocolRecv(label, next)
+            }
+            acr_session::ProtocolStep::ProtocolRecv(label, next) => {
+                acr_session::ProtocolStep::ProtocolSend(label, next)
+            }
+            acr_session::ProtocolStep::ProtocolOffer(left, right) => {
+                acr_session::ProtocolStep::ProtocolSelect(left, right)
+            }
+            acr_session::ProtocolStep::ProtocolSelect(left, right) => {
+                acr_session::ProtocolStep::ProtocolOffer(left, right)
+            }
+        }
+    }
+
+    /// Build the vector of dual nodes in original index order without apply-arity limits.
+    // local
+    fn dual_nodes(p: Protocol, i: i64, n: i64, acc: Protocol) -> Protocol {
+        if (i >= n) {
+            acc
+        } else {
+            dual_nodes(p, al_wrap((i + 1)), n, map_put(acc, i, dual_step(al_at(p, i))))
+        }
+    }
+
+    /// Construct the dual finite automaton, leaving malformed edges for validation.
+    pub fn protocol_dual(p: Protocol) -> Protocol {
+        dual_nodes(p, 0, p.len(), p)
+    }
+
+    /// Check that a state reference is valid before indexing.
+    // local
+    fn valid_index(i: i64, n: i64) -> bool {
+        ((i >= 0) && (i < n))
+    }
+
+    /// Reject malformed edges, even in unreachable states.
+    // local
+    fn valid_nodes(p: Protocol, i: i64, n: i64) -> bool {
+        if (i >= n) {
+            true
+        } else {
+            if al_truthy({
+                    match al_at(p, i) {
+                        acr_session::ProtocolStep::ProtocolEnd => {
+                            true
+                        }
+                        acr_session::ProtocolStep::ProtocolSend(_, next) => {
+                            valid_index(next, n)
+                        }
+                        acr_session::ProtocolStep::ProtocolRecv(_, next) => {
+                            valid_index(next, n)
+                        }
+                        acr_session::ProtocolStep::ProtocolOffer(l, r) => {
+                            (if al_truthy(valid_index(l, n)) { valid_index(r, n) } else { None })
+                        }
+                        acr_session::ProtocolStep::ProtocolSelect(l, r) => {
+                            (if al_truthy(valid_index(l, n)) { valid_index(r, n) } else { None })
+                        }
+                    }
+                }) {
+                valid_nodes(p, al_wrap((i + 1)), n)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Compare one pair of node heads and enqueue their continuations.
+    /// Nil is an empty worklist, not a mismatch, so mismatch uses a symbol.
+    // local
+    fn dual_edges(a: ProtocolStep, b: ProtocolStep, todo: Vec<(i64, i64)>) -> AlienVal<(Symbol, Vec<(i64, i64)>)> {
+        let __xar_m = cons(a, b);
+        if (is_pair(__xar_m) && matches!(head(__xar_m), acr_session::ProtocolStep::ProtocolEnd) && matches!(tail(__xar_m), acr_session::ProtocolStep::ProtocolEnd)) {
+            todo
+        } else if (is_pair(__xar_m) && matches!(head(__xar_m), acr_session::ProtocolStep::ProtocolSend(..)) && matches!(tail(__xar_m), acr_session::ProtocolStep::ProtocolRecv(..))) {
+            let l = head(__xar_m).label;
+            let n = head(__xar_m).next;
+            let r = tail(__xar_m).label;
+            let m = tail(__xar_m).next;
+            if al_eq(l, r) {
+                cons(cons(n, m), todo)
+            } else {
+                sym("mismatch")
+            }
+        } else if (is_pair(__xar_m) && matches!(head(__xar_m), acr_session::ProtocolStep::ProtocolRecv(..)) && matches!(tail(__xar_m), acr_session::ProtocolStep::ProtocolSend(..))) {
+            let l = head(__xar_m).label;
+            let n = head(__xar_m).next;
+            let r = tail(__xar_m).label;
+            let m = tail(__xar_m).next;
+            if al_eq(l, r) {
+                cons(cons(n, m), todo)
+            } else {
+                sym("mismatch")
+            }
+        } else if (is_pair(__xar_m) && matches!(head(__xar_m), acr_session::ProtocolStep::ProtocolOffer(..)) && matches!(tail(__xar_m), acr_session::ProtocolStep::ProtocolSelect(..))) {
+            let l = head(__xar_m).left;
+            let r = head(__xar_m).right;
+            let m = tail(__xar_m).left;
+            let n = tail(__xar_m).right;
+            cons(cons(l, m), cons(cons(r, n), todo))
+        } else if (is_pair(__xar_m) && matches!(head(__xar_m), acr_session::ProtocolStep::ProtocolSelect(..)) && matches!(tail(__xar_m), acr_session::ProtocolStep::ProtocolOffer(..))) {
+            let l = head(__xar_m).left;
+            let r = head(__xar_m).right;
+            let m = tail(__xar_m).left;
+            let n = tail(__xar_m).right;
+            cons(cons(l, m), cons(cons(r, n), todo))
+        } else {
+            sym("mismatch")
+        }
+    }
+
+    /// Explore the product only once per pair; cycles and different node numbering are allowed.
+    // local
+    fn dual_work(a: Protocol, b: Protocol, todo: Vec<(i64, i64)>, seen: HashMap<i64, HashMap<i64, bool>>) -> bool {
+        if todo.is_none() {
+            true
+        } else {
+            let edge = head(todo);
+            let i = head(edge);
+            let j = tail(edge);
+            let row: HashMap<i64, bool> = al_map_get_or(seen, i, HashMap::new());
+            if row.contains_key(j) {
+                dual_work(a, b, tail(todo), seen)
+            } else {
+                let next = dual_edges(al_at(a, i), al_at(b, j), tail(todo));
+                if symbolp(next) {
+                    None
+                } else {
+                    dual_work(a, b, next, map_put(seen, i, map_put(row, j, true)))
+                }
+            }
+        }
+    }
+
+    /// Validate both graphs and check exact duality at their initial states.
+    pub fn protocol_compatible_p(a: Protocol, b: Protocol) -> bool {
+        let na = a.len();
+        let nb = b.len();
+        if (na > 0) {
+            if (nb > 0) {
+                if al_truthy(valid_nodes(a, 0, na)) {
+                    if al_truthy(valid_nodes(b, 0, nb)) {
+                        dual_work(a, b, vec![cons(0, 0)], HashMap::new())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Exact duals with positive credit capacity can step until end under credited
+    /// session lanes (session-spawn-bounded). This checks descriptors, not callbacks.
+    pub fn protocol_deadlock_free_p(a: Protocol, b: Protocol, capacity: i64) -> bool {
+        (if (capacity > 0) { protocol_compatible_p(a, b) } else { None })
+    }
+
+}
+
