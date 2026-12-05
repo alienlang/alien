@@ -4,7 +4,8 @@
 ;;; the same CPUID-dispatched f64-vec dot/sum/axpy kernels as the static --out-elf binary (the probe must run before
 ;;; user code), and --link-exe programs hand their environment to sys-exec children and ignore SIGPIPE like static
 ;;; binaries do.
-;;; Usage: [BUILD=build] ./tests/multi_target/ws7_obj_startup_parity_test.aln
+;;; Also runs the w4_f64vec_* and p_simd_kernels regress corpora through --link-exe against their .expected files.
+;;; Usage (from the repo root): [BUILD=build] [REPO=.] ./tests/multi_target/ws7_obj_startup_parity_test.aln
 
 (import exp.str :as s)
 (import exp.sh :as sh)
@@ -120,6 +121,24 @@
       (chk (s/contains o-exe "pipe=err")
         "--link-exe write to an exited child raises a catchable error like static"))))
 
+;; Run the CPU-dispatched Phase 23 kernel corpora through --link-exe (main printed by a wrapper) against their
+;; .expected outputs, which the static and AArch64 builds already match bit for bit.
+(def run-regress-kernels ((alien str) (repo str) (tdir str) (names (list str)) (fail i64)) -> i64 (!io !fs !exec)
+  (if (null names)
+    fail
+    (let* ((nm (car names))
+           (src (sh/path-join repo (cat "tests/regress/" nm ".aln")))
+           (exp (sh/path-join repo (cat "tests/regress/" nm ".expected")))
+           (wrapped (sh/path-join tdir (cat nm "_obj.aln")))
+           (bin (sh/path-join tdir (cat nm "_obj.exe")))
+           (_w (write-file wrapped
+                 (cat (read-file src) "\n(def xa-cli-main () (!io !try) (progn (print (main)) 0))\n")))
+           (b (sh/exec-cmd (list alien "--target" "x86-64-linux" "--file" wrapped "--link-exe" bin) ""))
+           (r (if (fx= (at b 0) 0) (sh/exec-cmd (list bin) "") (vec 1 "" (at b 2))))
+           (ok (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (s/trim (read-file exp))))))
+      (run-regress-kernels alien repo tdir (cdr names)
+        (chk ok (cat "--link-exe " nm " matches tests/regress/" nm ".expected") fail)))))
+
 ;; Entry point: preflight host tools, then run the live parity checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((b-env (env-nonempty "BUILD" "build"))
@@ -136,7 +155,10 @@
        (let ((tdir (sh/mktemp-dir "ws7_obj_startup")))
          (if (or (null bin-dir) (null tdir))
            (progn (print-err "FAIL: could not initialize build dir or temp dir") 1)
-           (let* ((fails (run-live (sh/path-join bin-dir "alien") tdir))
+           (let* ((alien (sh/path-join bin-dir "alien"))
+                  (f1 (run-live alien tdir))
+                  (fails (run-regress-kernels alien (sh/abs-path (env-nonempty "REPO" ".")) tdir
+                           (list "w4_f64vec_order" "w4_f64vec_axpy_fma" "p_simd_kernels") f1))
                   (_rm (sh/rm-rf tdir)))
              (if (fx= fails 0)
                (progn (print "ALL WS-7 OBJECT STARTUP PARITY CHECKS PASSED") 0)
