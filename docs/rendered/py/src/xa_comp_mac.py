@@ -986,8 +986,16 @@ def xa_builtin_info_ffi(name):
         return [3, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"]
     elif al_equal(name, "ffi-memcpy"):
         return [3, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"]
+    elif al_equal(name, "ffi-find-json-special"):
+        return [3, "rt_ffi_find_json_special", "rt_clo_ffi_find_json_special"]
+    elif al_equal(name, "ffi-skip-json-ws"):
+        return [3, "rt_ffi_skip_json_ws", "rt_clo_ffi_skip_json_ws"]
     elif al_equal(name, "ffi-memset"):
         return [3, "rt_ffi_memset", "rt_clo_ffi_memset"]
+    elif al_equal(name, "ffi-span-eq"):
+        return [3, "rt_ffi_span_eq", "rt_clo_ffi_span_eq"]
+    elif al_equal(name, "ffi-copy-at"):
+        return [5, "rt_ffi_copy_at", "rt_clo_ffi_copy_at"]
     elif al_equal(name, "ffi-read-f64-vec"):
         return [2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"]
     elif al_equal(name, "ffi-read-f64-vec-into!"):
@@ -3111,7 +3119,7 @@ def xa_typ_builtin_ret_fix(hname, argc):
         else:
             return 0
     elif al_equal(argc, 3):
-        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec")):
+        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec")):
             return 1
         else:
             return 0
@@ -3120,12 +3128,14 @@ def xa_typ_builtin_ret_fix(hname, argc):
             return 1
         else:
             return 0
+    elif (al_equal(argc, 5) and al_equal(hname, "ffi-copy-at")):
+        return 1
     else:
         return 0
 
 # Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 def xa_typ_builtin_ret_bool(hname, argc):
-    if (al_equal(argc, 3) and al_equal(hname, "bytes-span-eq")):
+    if (al_equal(argc, 3) and al_truthy(xa_str_in(hname, "bytes-span-eq", "ffi-span-eq"))):
         return "bool"
     elif al_equal(argc, 1):
         if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close")):
