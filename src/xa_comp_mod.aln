@@ -3636,7 +3636,7 @@
 ;;; Surface forms: (trait (Ord a) (cmp ((x a) (y a)) -> i64) ...),
 ;;; (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 ...) ...) and constrained
 ;;; generic def headers (def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a ...).
-;;; An impl method lowers to the global `__xat_impl_<trait>_<type>_<method>` (lowercase, sanitized), the one shape
+;;; An impl method lowers to the global `__xat_impl_<trait>_<type>_<method>` (z-encoded, `xa-tr-zenc`), the one shape
 ;;; the module pipeline below needs to see: interface stubs, dependency scans and tree shaking all work on it.
 ;;; ---------------------------------------------------------------------------
 ;; Extract the bare type-parameter symbol of a generic header entry: the entry itself for a plain parameter or an
@@ -3669,24 +3669,11 @@
 (def xa-trm-impl-form-p (f)
   (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "impl")))
 
-;; Fold one byte of a lowered impl name: digits, lowercase letters and `_` survive, everything else becomes `_`.
-(def xa-trm-sanitize-loop (s i n acc)
-  (if (fx>= i n)
-    acc
-    (let* ((c (at s i))
-           (okp (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95))))
-      (xa-trm-sanitize-loop s (fx+ i 1) n (cat acc (if okp (sub s i (fx+ i 1)) "_"))))))
-
-;; Lowercase and sanitize one component of a lowered impl function name.
-(def xa-trm-sanitize (s0)
-  (let ((s (string-downcase s0)))
-    (xa-trm-sanitize-loop s 0 (len s) "")))
-
-;; Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method.
+;; Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method: exactly the name Pass A
+;; gives the helper (`xa-tr-impl-name`, z-encoded components), so the interface stub a sibling unit links against
+;; is the very symbol the unit defines and the `__xa_impl_meta` record names.
 (def xa-trm-impl-fn-name (trait type method)
-  (cat "__xat_impl_"
-    (cat (xa-trm-sanitize trait)
-      (cat "_" (cat (xa-trm-sanitize type) (cat "_" (xa-trm-sanitize method)))))))
+  (xa-tr-impl-name trait type method))
 
 ;; Test whether a name is a lowered impl method, the form tree shaking has to keep reachable from constrained
 ;; generics and trait calls even when only a dispatch site names it.
@@ -6323,7 +6310,8 @@
         (xa-umac-chk-progn-defmacro-loop rem)))))
 
 ;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
-;; check fn/macro clashes), optionally allowing host stash ops in trusted evaluator builds.
+;; check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
+;; builds.
 (def xa-umac-prep-opts (forms0 allow-stash ifm)
   (let* ((forms (xa-norm-vec-lits forms0))
          (_chk (xa-check-no-internal-syms-only-opts forms allow-stash))
@@ -6333,6 +6321,7 @@
          (mforms (if hasm (xa-expand-modules-if forms ifm) forms))
          (_pchk (if hasm (xa-mod-enforce-privs mforms) nil))
          (_clash (xa-umac-chk-fn-macro-clash mforms (xa-umac-top-macro-names mforms nil)))
+         (_tmc (xa-tr-chk-macro-collide mforms ifm))
          (start-id (+ (xa-umac-max-mg-loop (list mforms) 0) 1)))
     (list hasm mforms start-id)))
 

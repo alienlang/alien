@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1146 fns, 0 structs | 79 effectful]
+# [Alien pure view (python) | 1150 fns, 0 structs | 79 effectful]
 # effects: sys-exec=5, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -18962,6 +18962,11 @@ def xal_t9c_parse_params(ps: Any, what: str, seen: dict[str, bool], acc: list[An
             low = string_downcase(str(head(p)))
             if (low in seen):
                 return cons(None, ("Trait error: duplicate parameter " + low + " in " + what))
+            elif al_equal(low, "result"):
+                return cons(
+                    None,
+                    ("Trait error: " + what + " may not name a parameter result (result names the return value in contracts)")
+                )
             else:
                 return xal_t9c_parse_params(tail(ps), what, map_put(seen, low, True), cons(p, acc))
 
@@ -19596,6 +19601,32 @@ def xal_t9c_subst_contract(e: Any, psub: dict[str, Any], tsub: dict[str, Any], t
         else:
             return xal_t9c_sc_list(e, psub, tsub, targets, seq, None)
 
+# Lowercase hex digit of one nibble, the alphabet of the `z<hh>` escape of the shared naming contract.
+# local
+def xal_t9c_hex(v: int) -> str:
+    return al_sub("0123456789abcdef", v, al_wrap((v + 1)))
+
+# Z-encodes one lowercased name component exactly as the compiler's `xa-tr-zenc` does: `[a-y0-9]` is kept, `z`
+# doubles and every other byte becomes `z<hh>`, so components never contain `_` and the names are injective.
+# local
+def xal_t9c_zenc_loop(s: str, i: int, n: int, acc: str) -> str:
+    if (i >= n):
+        return acc
+    else:
+        c = al_at(s, i)
+        return xal_t9c_zenc_loop(s, al_wrap((i + 1)), n, (acc + ("zz" if al_num_eq(c, 122) else (al_sub(s, i, al_wrap((i + 1))) if (((c >= 97) and (c <= 122)) or ((c >= 48) and (c <= 57))) else ("z" + xal_t9c_hex(al_div(c, 16)) + xal_t9c_hex((c % 16)))))))
+
+# Z-encoded component of a generated name.
+# local
+def xal_t9c_zenc(s: str) -> str:
+    return xal_t9c_zenc_loop(s, 0, al_len(s), "")
+
+# The compiler's impl helper name `__xat_impl_<trait>_<type>_<method>`, so an extracted theorem names the very
+# function the compiled binary calls.
+# local
+def xal_t9c_impl_name(tlow: str, ty: str, mlow: str) -> str:
+    return string_to_symbol(("__xat_impl_" + xal_t9c_zenc(tlow) + "_" + xal_t9c_zenc(ty) + "_" + xal_t9c_zenc(mlow)))
+
 # Checks one impl member against its trait method and lowers it to a concrete `__xat_impl_...` defun whose
 # trait contracts, renamed positionally without variable capture, precede the impl's own contracts and body.
 # local
@@ -19643,7 +19674,7 @@ def xal_t9c_lower_member(mem: Any, trec: list[Any], tlow: str, ctys: str, what: 
                                                                                     )
                                                                                 )
                                                                             )
-                                                                    )(string_to_symbol(("__xat_impl_" + tlow + "_" + ctys + "_" + mlow)))
+                                                                    )(xal_t9c_impl_name(tlow, ctys, mlow))
                                                             )(head(xal_t9c_sc_list(al_at(tm, 3), psub, tsub, targets, 0, None)))
                                                     )(xal_t9c_contract_targets(al_at(mr, 1), {}))
                                             )(xal_t9c_contract_sub(al_at(tm, 1), al_at(mr, 1), {}))))
@@ -19821,7 +19852,7 @@ def xal_t9c_inst_name(fname: str, tys: list[str], acc: str) -> str:
     if (tys is None):
         return (str(fname) + "__xat" + acc)
     else:
-        return xal_t9c_inst_name(fname, tail(tys), (acc + "_" + head(tys)))
+        return xal_t9c_inst_name(fname, tail(tys), (acc + "_" + xal_t9c_zenc(head(tys))))
 
 # Rewrites a binder's declared type while leaving the bound name alone (supporting inline-refined params too).
 # local
@@ -20409,10 +20440,7 @@ def xal_t9c_rw_trait_call(e: Any, hn: str, env: dict[str, Any], ctx: list[Any]) 
                             )
                             if (not al_truthy(xal_t9c_str_mem_p(tlow, (al_at(ctx, 5)).get(rty))))
                             else cons(True, [cons(head(e), al_at(ar, 0)), rt])
-                        ) if (rty in al_at(ctx, 5)) else (cons(None, ("Trait error: unconstrained trait method call " + hn)) if (not al_truthy(xal_t9c_concrete_ty_p(rty))) else (cons(None, ("Trait error: missing impl of trait " + tlow + " for " + rty)) if (not ((tlow + "/" + rty) in al_at(ctx, 2))) else cons(
-                            True,
-                            [cons(string_to_symbol(("__xat_impl_" + tlow + "_" + rty + "_" + hn)), al_at(ar, 0)), rt]
-                        ))))
+                        ) if (rty in al_at(ctx, 5)) else (cons(None, ("Trait error: unconstrained trait method call " + hn)) if (not al_truthy(xal_t9c_concrete_ty_p(rty))) else (cons(None, ("Trait error: missing impl of trait " + tlow + " for " + rty)) if (not ((tlow + "/" + rty) in al_at(ctx, 2))) else cons(True, [cons(xal_t9c_impl_name(tlow, rty, hn), al_at(ar, 0)), rt]))))
                 )(xal_t9c_ty_of(xal_t9c_subst(al_at(tm, 2), rsub), al_at(ctx, 5)))
         )(map_put({}, string_downcase(str(al_at(trec, 1))), string_to_symbol(rty))))
 
@@ -20463,7 +20491,7 @@ def xal_t9c_inst_suffix(cs: list[Any], sol: dict[str, str], impls: dict[str, boo
         elif (not al_truthy(xal_t9c_has_all_impls_p(tr_list, ty, impls))):
             return cons(None, ("Trait error: missing impl: " + ty + " does not implement trait " + head(tr_list)))
         else:
-            return xal_t9c_inst_suffix(tail(cs), sol, impls, (acc + "_" + ty))
+            return xal_t9c_inst_suffix(tail(cs), sol, impls, (acc + "_" + xal_t9c_zenc(ty)))
 
 # Verifies that each callee constraint solved in `'check` mode is satisfied by either the caller's trait bounds
 # (for a caller type variable) or declared impls (for a concrete type).

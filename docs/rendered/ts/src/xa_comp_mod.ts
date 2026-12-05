@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1009 fns, 0 structs | 112 effectful]
+// [Alien pure view (ts) | 1007 fns, 0 structs | 112 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -5220,29 +5220,13 @@ export function xaTrmImplFormP(f: unknown): unknown {
   return (pairp(f) && (symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "impl")));
 }
 
-/** Fold one byte of a lowered impl name: digits, lowercase letters and `_` survive, everything else becomes `_`. */
-export function xaTrmSanitizeLoop(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
-  if ((i >= n)) {
-    return acc;
-  } else {
-    const c = al_at(s, i);
-    const okp = (
-      (al_bool((c >= 97n)) && al_bool((c <= 122n))) ||
-      ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || al_bool((c === 95n)))
-    );
-    return xaTrmSanitizeLoop(s, al_wrap((i + 1n)), n, (acc + (al_truthy(okp) ? al_sub(s, i, al_wrap((i + 1n))) : "_")));
-  }
-}
-
-/** Lowercase and sanitize one component of a lowered impl function name. */
-export function xaTrmSanitize(s0: unknown): unknown {
-  const s = stringDowncase(s0);
-  return xaTrmSanitizeLoop(s, 0n, al_len(s), "");
-}
-
-/** Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method. */
+/**
+ * Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method: exactly the name Pass A
+ * gives the helper (`xa-tr-impl-name`, z-encoded components), so the interface stub a sibling unit links against
+ * is the very symbol the unit defines and the `__xa_impl_meta` record names.
+ */
 export function xaTrmImplFnName(trait: unknown, type: unknown, method: unknown): unknown {
-  return ("__xat_impl_" + (xaTrmSanitize(trait) + ("_" + (xaTrmSanitize(type) + ("_" + xaTrmSanitize(method))))));
+  return xaTrImplName(trait, type, method);
 }
 
 /**
@@ -9588,7 +9572,8 @@ export function xaUmacChkPrognDefmacroLoop(stk: unknown): unknown {
 
 /**
  * Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
- * check fn/macro clashes), optionally allowing host stash ops in trusted evaluator builds.
+ * check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
+ * builds.
  */
 export function xaUmacPrepOpts(forms0: unknown, allowStash: unknown, ifm: unknown): unknown {
   const forms = xaNormVecLits(forms0);
@@ -9599,6 +9584,7 @@ export function xaUmacPrepOpts(forms0: unknown, allowStash: unknown, ifm: unknow
   const mforms = (al_truthy(hasm) ? xaExpandModulesIf(forms, ifm) : forms);
   const _pchk = (al_truthy(hasm) ? xaModEnforcePrivs(mforms) : null);
   const _clash = xaUmacChkFnMacroClash(mforms, xaUmacTopMacroNames(mforms, null));
+  const _tmc = xaTrChkMacroCollide(mforms, ifm);
   const startId = (xaUmacMaxMgLoop([mforms], 0n) + 1n);
   return [hasm, mforms, startId];
 }

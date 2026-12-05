@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1009 fns, 0 structs | 112 effectful]
+# [Alien pure view (python) | 1007 fns, 0 structs | 112 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -4440,26 +4440,11 @@ def xa_trm_trait_form_p(f):
 def xa_trm_impl_form_p(f):
     return (pairp(f) and (symbolp(head(f)) and al_equal(string_downcase(str(head(f))), "impl")))
 
-# Fold one byte of a lowered impl name: digits, lowercase letters and `_` survive, everything else becomes `_`.
-def xa_trm_sanitize_loop(s, i, n, acc):
-    if (i >= n):
-        return acc
-    else:
-        c = al_at(s, i)
-        okp = (
-            (al_bool((c >= 97)) and al_bool((c <= 122))) or
-            ((al_bool((c >= 48)) and al_bool((c <= 57))) or al_bool(al_num_eq(c, 95)))
-        )
-        return xa_trm_sanitize_loop(s, al_wrap((i + 1)), n, (acc + (al_sub(s, i, al_wrap((i + 1))) if al_truthy(okp) else "_")))
-
-# Lowercase and sanitize one component of a lowered impl function name.
-def xa_trm_sanitize(s0):
-    s = string_downcase(s0)
-    return xa_trm_sanitize_loop(s, 0, al_len(s), "")
-
-# Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method.
+# Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method: exactly the name Pass A
+# gives the helper (`xa-tr-impl-name`, z-encoded components), so the interface stub a sibling unit links against
+# is the very symbol the unit defines and the `__xa_impl_meta` record names.
 def xa_trm_impl_fn_name(trait, type_, method):
-    return ("__xat_impl_" + (xa_trm_sanitize(trait) + ("_" + (xa_trm_sanitize(type_) + ("_" + xa_trm_sanitize(method))))))
+    return xa_tr_impl_name(trait, type_, method)
 
 # Test whether a name is a lowered impl method, the form tree shaking has to keep reachable from constrained
 # generics and trait calls even when only a dispatch site names it.
@@ -8046,7 +8031,8 @@ def xa_umac_chk_progn_defmacro_loop(stk):
             return xa_umac_chk_progn_defmacro_loop(rem)
 
 # Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
-# check fn/macro clashes), optionally allowing host stash ops in trusted evaluator builds.
+# check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
+# builds.
 def xa_umac_prep_opts(forms0, allow_stash, ifm):
     forms = xa_norm_vec_lits(forms0)
     _chk = xa_check_no_internal_syms_only_opts(forms, allow_stash)
@@ -8056,6 +8042,7 @@ def xa_umac_prep_opts(forms0, allow_stash, ifm):
     mforms = (xa_expand_modules_if(forms, ifm) if al_truthy(hasm) else forms)
     _pchk = (xa_mod_enforce_privs(mforms) if al_truthy(hasm) else None)
     _clash = xa_umac_chk_fn_macro_clash(mforms, xa_umac_top_macro_names(mforms, None))
+    _tmc = xa_tr_chk_macro_collide(mforms, ifm)
     start_id = (xa_umac_max_mg_loop([mforms], 0) + 1)
     return [hasm, mforms, start_id]
 

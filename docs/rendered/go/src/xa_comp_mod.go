@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1009 fns, 0 structs | 112 effectful]
+// [Alien pure view (go) | 1007 fns, 0 structs | 112 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -5674,31 +5674,11 @@ func xaTrmImplFormP(f any) any {
 	return (pairp(f) && symbolp(alHead(f)) && alEqual(stringDowncase(alStr(alHead(f))), "impl"))
 }
 
-// Fold one byte of a lowered impl name: digits, lowercase letters and `_` survive, everything else becomes `_`.
-func xaTrmSanitizeLoop(s any, i any, n any, acc any) any {
-	if (i >= n) {
-		return acc
-	} else {
-		c := alAt(s, i)
-		okp := (((c >= 97) && (c <= 122)) || ((c >= 48) && (c <= 57)) || (c == 95))
-		return xaTrmSanitizeLoop(
-			s,
-			alWrap((i + 1)),
-			n,
-			alCat(acc, func() any { if alTruthy(okp) { return alSub(s, i, alWrap((i + 1))) }; return "_" }()),
-		)
-	}
-}
-
-// Lowercase and sanitize one component of a lowered impl function name.
-func xaTrmSanitize(s0 any) any {
-	s := stringDowncase(s0)
-	return xaTrmSanitizeLoop(s, 0, alLen(s), "")
-}
-
-// Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method.
+// Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method: exactly the name Pass A
+// gives the helper (`xa-tr-impl-name`, z-encoded components), so the interface stub a sibling unit links against
+// is the very symbol the unit defines and the `__xa_impl_meta` record names.
 func xaTrmImplFnName(trait any, type_ any, method any) any {
-	return alCat("__xat_impl_", alCat(xaTrmSanitize(trait), alCat("_", alCat(xaTrmSanitize(type_), alCat("_", xaTrmSanitize(method))))))
+	return xaTrImplName(trait, type_, method)
 }
 
 // Test whether a name is a lowered impl method, the form tree shaking has to keep reachable from constrained
@@ -9731,7 +9711,8 @@ func xaUmacChkPrognDefmacroLoop(stk any) any {
 }
 
 // Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
-// check fn/macro clashes), optionally allowing host stash ops in trusted evaluator builds.
+// check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
+// builds.
 func xaUmacPrepOpts(forms0 any, allowStash any, ifm any) any {
 	forms := xaNormVecLits(forms0)
 	_chk := xaCheckNoInternalSymsOnlyOpts(forms, allowStash)
@@ -9741,6 +9722,7 @@ func xaUmacPrepOpts(forms0 any, allowStash any, ifm any) any {
 	mforms := func() any { if alTruthy(hasm) { return xaExpandModulesIf(forms, ifm) }; return forms }()
 	_pchk := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(mforms) }; return nil }()
 	_clash := xaUmacChkFnMacroClash(mforms, xaUmacTopMacroNames(mforms, nil))
+	_tmc := xaTrChkMacroCollide(mforms, ifm)
 	startId := (xaUmacMaxMgLoop([]any{mforms}, 0) + 1)
 	return []any{hasm, mforms, startId}
 }

@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus r15 audit M9: trait methods are not first-class values (each call is resolved statically); alien-eval used
+;; to hand out its runtime dispatcher through `(funcall shw 5)`; both now report the name as unbound.
+(trait (Show a) (shw ((x a)) -> str))
+(impl (Show i64) (def shw ((x i64)) -> str "i64"))
+(def main () -> str (funcall shw 5))
