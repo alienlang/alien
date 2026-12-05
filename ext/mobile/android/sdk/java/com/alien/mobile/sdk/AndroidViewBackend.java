@@ -61,6 +61,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         long lastJumpSeq;
         boolean hasJumpWatermark;
         boolean hasListWindow;
+        boolean windowHadZeroHeight;
         long listId;
         long logicalBaseYQ4;
         long windowOriginYQ4;
@@ -178,22 +179,24 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
         @Override
         protected void onLayout(boolean changed, int l, int t, int r, int b) {
-            super.onLayout(changed, l, t, r, b);
-            if (hasPendingPhysicalScroll && surface.getHeight() > 0) {
-                int vpH = Math.max(0, b - t);
-                int maxPhysY = Math.max(0, surface.getHeight() - vpH);
-                int target = Math.min(pendingPhysicalScrollYPx, maxPhysY);
-                if (pendingPhysicalScrollYPx <= maxPhysY || surface.getHeight() >= lastSurfaceHPx) {
-                    hasPendingPhysicalScroll = false;
-                }
-                boolean prevSuppress = suppressScrollCallback;
-                suppressScrollCallback = true;
-                try {
+            /* Android may clamp scrollY while laying out a new window (e.g. rotation).
+             * That clamp is not a user drag and must not replace core's logical offset. */
+            boolean prevSuppress = suppressScrollCallback;
+            suppressScrollCallback = true;
+            try {
+                super.onLayout(changed, l, t, r, b);
+                if (hasPendingPhysicalScroll && surface.getHeight() > 0) {
+                    int vpH = Math.max(0, b - t);
+                    int maxPhysY = Math.max(0, surface.getHeight() - vpH);
+                    int target = Math.min(pendingPhysicalScrollYPx, maxPhysY);
+                    if (pendingPhysicalScrollYPx <= maxPhysY || surface.getHeight() >= lastSurfaceHPx) {
+                        hasPendingPhysicalScroll = false;
+                    }
                     super.scrollTo(0, target);
-                    lastScrollY = getScrollY();
-                } finally {
-                    suppressScrollCallback = prevSuppress;
                 }
+                lastScrollY = getScrollY();
+            } finally {
+                suppressScrollCallback = prevSuppress;
             }
         }
 
@@ -931,7 +934,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
         /* Sol H-5 + M-2 + H-6: Atomically install surface bounds, physical offset
          * (restoreScrollYQ4 - logicalBaseYQ4), scrollGen, and jumpSeq watermark under
          * callback suppression BEFORE row reprojection. */
+        boolean zeroHeight = sv.viewportHQ4 == 0;
         boolean needsReposition = !sv.hasListWindow
+            || sv.windowHadZeroHeight != zeroHeight
             || sv.logicalBaseYQ4 != logicalBaseYQ4
             || sv.scrollGen != scrollGen
             || !sv.hasJumpWatermark
@@ -940,6 +945,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         sv.suppressScrollCallback = true;
         try {
             sv.hasListWindow = true;
+            sv.windowHadZeroHeight = zeroHeight;
             sv.listId = listId;
             sv.contentHQ4 = contentHQ4;
             sv.logicalBaseYQ4 = logicalBaseYQ4;
@@ -953,7 +959,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             sv.committedLogicalScrollYQ4 = restoreScrollYQ4;
             sv.surface.setSurfaceBounds(surfWPx, surfHPx, logicalBaseYQ4, windowOriginYQ4);
             if (needsReposition) {
-                long physQ4 = Math.max(0L, restoreScrollYQ4 - logicalBaseYQ4);
+                long physQ4 = zeroHeight ? 0L : Math.max(0L, restoreScrollYQ4 - logicalBaseYQ4);
                 sv.cancelFlingAndScrollToPhysicalLocked(q4ToPxLong(physQ4));
             }
         } finally {

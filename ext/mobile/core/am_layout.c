@@ -1024,7 +1024,7 @@ static int lay_build_roots(Lay *L, AmVal view) {
     if (am_val_tag(view) == AM_TAG_VNODE) {
         main = view;
     } else if (am_val_get_vec(ctx, view, &el, &n)) {
-        if (n == 0U || n > 256U) return AM_ERR_INVALID;
+        if (n == 0U || n > 1U + AM_MAX_PRESENT_DEPTH) return AM_ERR_INVALID;
         main = el[0];
     } else if (view != AM_NIL) {
         return AM_ERR_INVALID;
@@ -1240,7 +1240,8 @@ int am_layout_run(AmApp *app) {
      * am_viewport_admit). Fail closed if any other path left one outside the
      * q4 size envelope, so no root origin or size can leave AMBP frame range
      * and the safe-area arithmetic below stays exact (R15 H-1). */
-    if (t->vp.w < 0 || t->vp.w > AM_Q4_COORD_MAX || t->vp.h < 0 || t->vp.h > AM_Q4_COORD_MAX ||
+    if (t->vp.scale < AM_SCALE_Q4_MIN || t->vp.scale > AM_SCALE_Q4_MAX ||
+        t->vp.w < 0 || t->vp.w > AM_Q4_COORD_MAX || t->vp.h < 0 || t->vp.h > AM_Q4_COORD_MAX ||
         t->vp.safe_top < 0 || t->vp.safe_top > AM_Q4_COORD_MAX ||
         t->vp.safe_bot < 0 || t->vp.safe_bot > AM_Q4_COORD_MAX) {
         return AM_ERR_INVALID;
@@ -1282,7 +1283,7 @@ int am_layout_run(AmApp *app) {
     if (rc != AM_OK) return rc;
     uint32_t main_count = L.th->node_count;
 
-    LRoot roots[257];
+    LRoot roots[1U + AM_MAX_PRESENT_DEPTH];
     uint32_t nr = 0;
     /* Exact in int64 (each term is an int32), then clamped into the q4 size
      * envelope, so no inset combination can overflow int32 here even if a
