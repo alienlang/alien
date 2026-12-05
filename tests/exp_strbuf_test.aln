@@ -1,0 +1,53 @@
+;;; Builder value semantics and moving-collector coverage.
+
+;; Create fresh source strings so both the builder and the source may move across growth.
+(def- fill ((sb !strbuf) (i i64) (left i64)) -> !strbuf
+  (if (fx= left 0) sb
+    (let* ((source (cat "[" (str i) "]abcdefghijklmnopqrstuvwxyz0123456789"))
+           ((next !strbuf) (strbuf-push-slice! sb source 0 (len source))))
+      (fill next (fx+ i 1) (fx- left 1)))))
+
+;; Exercise growth, reuse after clearing, and immutable snapshots surviving both operations.
+(def- check-growth () -> bool
+  (let* (((sb !strbuf) (fill (strbuf-new 1) 0 10000))
+         (n (strbuf-len sb))
+         (out (strbuf-to-str sb))
+         ((empty !strbuf) (strbuf-clear! sb))
+         ((again !strbuf) (strbuf-push-str! empty "again")))
+    (and (fx= n 418890)
+         (fx= n (len out))
+         (bytes-span-eq out 0 "[0]abcdefghijklmnopqrstuvwxyz0123456789")
+         (bytes-span-eq out (fx- n 42) "[9999]abcdefghijklmnopqrstuvwxyz0123456789")
+         (equal (strbuf-to-str again) "again"))))
+
+;; Repeatedly grow fresh builders under a small nursery and keep each result live across the clear.
+(def- stress ((rounds i64)) -> bool
+  (if (fx= rounds 0) t
+    (and (check-growth) (stress (fx- rounds 1)))))
+
+;; Pin the shared fallback, signed decimal limits, byte wrapping, and empty slices.
+(def main () -> str
+  (let* ((shared (strbuf-new 0))
+         (a (strbuf-push-byte! shared 321))
+         (b (strbuf-push-byte! shared -190))
+         (clear (strbuf-clear! a))
+         ((sb !strbuf) (strbuf-new 32))
+         ((digits !strbuf) (strbuf-push-i64! sb -9223372036854775808))
+         ((sep !strbuf) (strbuf-push-byte! digits 44))
+         ((more !strbuf) (strbuf-push-i64! sep 9223372036854775807))
+         ((unchanged !strbuf) (strbuf-push-slice! more "x" 1 1)))
+    (if (and (strbufp a) (not (strbufp "A"))
+             (equal (strbuf-to-str a) "A") (equal (strbuf-to-str b) "B")
+             (fx= (strbuf-len shared) 0) (fx= (strbuf-len clear) 0)
+             (equal (strbuf-to-str unchanged) "-9223372036854775808,9223372036854775807")
+             (stress 8))
+      "ALL_TESTS_PASSED"
+      (error "strbuf regression"))))
+
+;; Trigger the runtime capacity check using nonconstant input.
+(def bad-cap ((cap i64)) -> i64
+  (strbuf-len (strbuf-new cap)))
+
+;; Trigger the runtime span check using nonconstant input.
+(def bad-slice ((start i64) (end i64)) -> i64
+  (strbuf-len (strbuf-push-slice! (strbuf-new 0) "abc" start end)))

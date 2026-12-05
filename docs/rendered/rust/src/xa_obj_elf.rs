@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 76 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 78 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -192,6 +192,15 @@ pub fn xa_obj_sym_size(s: Val) -> Val {
 /// Return the symbol kind (func or obj) of a symbol definition record.
 pub fn xa_obj_sym_kind(s: Val) -> Val {
     nth(4, s)
+}
+
+/// Return the optional human-readable display name of a symbol definition record, falling back to its internal name.
+pub fn xa_obj_sym_display_name(s: Val) -> Val {
+    if (xa_list_len(s) >= 6) {
+        nth(5, s)
+    } else {
+        nth(0, s)
+    }
 }
 
 /// Map a relocation target label to its object-file symbol name: numeric AIR block labels (catch-return handlers,
@@ -518,7 +527,7 @@ pub fn xa_obj_elf_emit_def_syms(defs: Val, bind: Val, sym_acc: Val, str_st: Val)
         cons(sym_acc, str_st)
     } else {
         let d = head(defs);
-        let nm = xa_obj_sym_name(d);
+        let nm = (if (bind == 0) { xa_obj_sym_display_name(d) } else { xa_obj_sym_name(d) });
         let shndx = xa_obj_elf_sec_shndx(xa_obj_sym_sec(d));
         let off = xa_obj_sym_off(d);
         let sz = xa_obj_sym_size(d);
@@ -768,13 +777,35 @@ pub fn xa_obj_elf_push_shdr(sh_name: Val, sh_type: Val, sh_flags: Val, sh_addr: 
     xa_obj_elf_push_u64(sh_entsz, __th_10)
 }
 
-/// Filter out local-defs whose names are already exported in global-defs so .symtab has no duplicate LOCAL+GLOBAL entries.
+/// Return true if symbol name nm is a private assembler label (.L*) that should be omitted from .symtab
+/// (keeping .Lxa_blk_* catch-return block symbols visible).
+pub fn xa_obj_elf_private_lbl_p(nm: Val) -> Val {
+    (
+        (nm.len() >= 2) &&
+        (
+            (al_at(nm, 0) == 46) &&
+            (
+                (al_at(nm, 1) == 76) &&
+                (!((nm.len() >= 9) &&
+                    ((&nm[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == ".Lxa_blk_")))
+            )
+        )
+    )
+}
+
+/// Filter out local-defs whose internal names are already exported in global-defs, plus private .L* labels,
+/// so .symtab has no duplicate LOCAL+GLOBAL entries or trampoline label bloat.
 pub fn xa_obj_elf_filter_locals(defs: Val, gseen: Val, acc: Val) -> Val {
     if defs.is_none() {
         reverse(acc)
     } else {
         let d = head(defs);
-        xa_obj_elf_filter_locals(tail(defs), gseen, (if gseen.contains_key(xa_obj_sym_name(d)) { acc } else { cons(d, acc) }))
+        let nm = xa_obj_sym_name(d);
+        xa_obj_elf_filter_locals(tail(defs), gseen, if (gseen.contains_key(nm) || al_truthy(xa_obj_elf_private_lbl_p(nm))) {
+            acc
+        } else {
+            cons(d, acc)
+        })
     }
 }
 

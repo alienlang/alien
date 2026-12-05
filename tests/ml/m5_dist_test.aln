@@ -35,20 +35,28 @@
 (def f64-abs (x)
   (if (f64< x 0.0) (f64- 0.0 x) x))
 
-;; Asserts two flat f64 lists are elementwise within tol.
+;; Returns the allowed |exp - act|: tol, widened to 2^-21 * |exp| (4 to 8 f32 ulps of exp). Sharded
+;; (DP/TP) and single-rank f32 results differ only in reduction order, so they may differ by an ulp,
+;; and above |exp| = 1024 a single f32 ulp (1.22e-4) already exceeds an absolute 1e-4.
+(def allclose-bound (exp tol)
+  (let ((rel (f64* 4.76837158203125e-7 (f64-abs exp))))
+    (if (f64> rel tol) rel tol)))
+
+;; Asserts two flat f64 lists are elementwise within allclose-bound of the expected values.
 (def assert-allclose (name xs ys tol)
   (cond
     ((and (null xs) (null ys)) t)
     ((or (null xs) (null ys))
      (error (cat "ASSERTION FAILED (length mismatch): " name)))
     (t
-     (let ((diff (f64-abs (f64- (car xs) (car ys)))))
-       (if (num/f64-le diff tol)
+     (let ((diff (f64-abs (f64- (car xs) (car ys))))
+           (bound (allclose-bound (car xs) tol)))
+       (if (num/f64-le diff bound)
          (assert-allclose name (cdr xs) (cdr ys) tol)
          (error (cat "ASSERTION FAILED (allclose): " name " exp=" (str (car xs))
-                     " act=" (str (car ys)) " diff=" (str diff) " tol=" (str tol))))))))
+                     " act=" (str (car ys)) " diff=" (str diff) " tol=" (str bound))))))))
 
-;; Asserts two nested lists of f64 lists are elementwise within tol.
+;; Asserts two nested lists of f64 lists are elementwise within allclose-bound.
 (def assert-nested-allclose (name xss yss tol)
   (cond
     ((and (null xss) (null yss)) t)
@@ -265,7 +273,7 @@
          (final-ddp (nth 2 r0-snaps))
          (ref-vals (run-single-rank-minigpt! sess world 3))
          (_cmp (assert-nested-allclose (cat tag " vs single-rank ref") ref-vals final-ddp 1e-4)))
-    (print (cat "  [OK] " (str world) "-rank DDP MiniGPT bit-identical across ranks & within 1e-4 of single-rank ref"))
+    (print (cat "  [OK] " (str world) "-rank DDP MiniGPT bit-identical across ranks & within 1e-4 (or 4 f32 ulps) of single-rank ref"))
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -573,7 +581,7 @@
                                                       (append (map-vals-by-keys (opt/adamstate-m (nth 1 ref)) ks)
                                                               (map-vals-by-keys (opt/adamstate-v (nth 1 ref)) ks)))))))
     (assert-nested-allclose "zero1 vs single-rank ref" ref-vals r0-p 1e-4)
-    (print "  [OK] 2-rank ZeRO-1 3-step training matches single-rank ref within 1e-4")
+    (print "  [OK] 2-rank ZeRO-1 3-step training matches single-rank ref within 1e-4 (or 4 f32 ulps)")
     t))
 
 ;; Runs 4-rank ZeRO-1 with a 2-element param (numel=2 < world=4) exercising 0-element shards.
@@ -664,7 +672,7 @@
       (assert-eq "FSDP uneven gather rank 1" full (cadr edge-r1)))
     (assert-true (cat "FSDP peak_bytes (" (str fsdp-peak) ") < DDP peak_bytes (" (str ddp-peak) ")")
                  (fx< fsdp-peak ddp-peak))
-    (print (cat "  [OK] 2-rank FSDP matches single-rank ref within 1e-4 & peak_bytes "
+    (print (cat "  [OK] 2-rank FSDP matches single-rank ref within 1e-4 (or 4 f32 ulps) & peak_bytes "
                 (str fsdp-peak) " < DDP " (str ddp-peak)))
     t))
 
@@ -746,7 +754,7 @@
     (assert-allclose "tp total_norm rank 1 vs ref" (list ref-norm) (list (nth 7 r1)) 1e-4)
     (assert-allclose "tp clipped db2 rank 0 vs ref" ref-cdb2 (nth 8 r0) 1e-4)
     (assert-allclose "tp clipped db2 rank 1 vs ref" ref-cdb2 (nth 8 r1) 1e-4)
-    (print "  [OK] 2-rank 1D Tensor Parallel MLP fwd+bwd + tp-clip-grad-norm! matches single-rank ref within 1e-4")
+    (print "  [OK] 2-rank 1D Tensor Parallel MLP fwd+bwd + tp-clip-grad-norm! matches single-rank ref within 1e-4 (or 4 f32 ulps)")
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -798,7 +806,7 @@
     (assert-allclose "2x2 db1 vs ref" ref-db1 (append (nth 3 r0) (nth 3 r1)) 1e-4)
     (assert-allclose "2x2 dw2 vs ref" ref-dw2 (concat-rows-2d (nth 4 r0) (nth 4 r1) 4) 1e-4)
     (assert-allclose "2x2 db2 vs ref" ref-db2 (nth 5 r0) 1e-4)
-    (print "  [OK] 4-rank 2x2 DPxTP orthogonal process groups match single-rank ref within 1e-4")
+    (print "  [OK] 4-rank 2x2 DPxTP orthogonal process groups match single-rank ref within 1e-4 (or 4 f32 ulps)")
     t))
 
 ;; ---------------------------------------------------------------------------

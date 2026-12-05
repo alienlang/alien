@@ -1,9 +1,10 @@
-// [Alien pure view (ts) | 76 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 78 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
@@ -38,6 +39,10 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 }
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
@@ -244,6 +249,15 @@ export function xaObjSymSize(s: unknown): unknown {
 /** Return the symbol kind (func or obj) of a symbol definition record. */
 export function xaObjSymKind(s: unknown): unknown {
   return nth(4n, s);
+}
+
+/** Return the optional human-readable display name of a symbol definition record, falling back to its internal name. */
+export function xaObjSymDisplayName(s: unknown): unknown {
+  if ((xaListLen(s) >= 6n)) {
+    return nth(5n, s);
+  } else {
+    return nth(0n, s);
+  }
 }
 
 /**
@@ -565,7 +579,7 @@ export function xaObjElfEmitDefSyms(defs: unknown, bind: unknown, symAcc: unknow
     return cons(symAcc, strSt);
   } else {
     const d = head(defs);
-    const nm = xaObjSymName(d);
+    const nm = ((bind === 0n) ? xaObjSymDisplayName(d) : xaObjSymName(d));
     const shndx = xaObjElfSecShndx(xaObjSymSec(d));
     const off = xaObjSymOff(d);
     const sz = xaObjSymSize(d);
@@ -815,13 +829,34 @@ export function xaObjElfPushShdr(shName: unknown, shType: unknown, shFlags: unkn
   return xaObjElfPushU64(shEntsz, __th_10);
 }
 
-/** Filter out local-defs whose names are already exported in global-defs so .symtab has no duplicate LOCAL+GLOBAL entries. */
+/**
+ * Return true if symbol name nm is a private assembler label (.L*) that should be omitted from .symtab
+ * (keeping .Lxa_blk_* catch-return block symbols visible).
+ */
+export function xaObjElfPrivateLblP(nm: unknown): unknown {
+  return (
+    al_bool((al_len(nm) >= 2n)) &&
+    (
+      al_bool((al_at(nm, 0n) === 46n)) &&
+      (
+        al_bool((al_at(nm, 1n) === 76n)) &&
+        al_bool((!((al_len(nm) >= 9n) && al_equal(al_sub(nm, 0n, 9n), ".Lxa_blk_"))))
+      )
+    )
+  );
+}
+
+/**
+ * Filter out local-defs whose internal names are already exported in global-defs, plus private .L* labels,
+ * so .symtab has no duplicate LOCAL+GLOBAL entries or trampoline label bloat.
+ */
 export function xaObjElfFilterLocals(defs: unknown, gseen: unknown, acc: unknown): unknown {
   if ((defs === null)) {
     return reverse(acc);
   } else {
     const d = head(defs);
-    return xaObjElfFilterLocals(tail(defs), gseen, (gseen.has(xaObjSymName(d)) ? acc : cons(d, acc)));
+    const nm = xaObjSymName(d);
+    return xaObjElfFilterLocals(tail(defs), gseen, ((gseen.has(nm) || al_truthy(xaObjElfPrivateLblP(nm))) ? acc : cons(d, acc)));
   }
 }
 
