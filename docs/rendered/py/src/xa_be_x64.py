@@ -27898,12 +27898,13 @@ def xa_be_x64_tramp_marshal_args(params, idx, gi, fi, outer_off, c_sym, acc):
         elif al_equal(fty, "bool"):
             __th_1 = a0
             __th_2 = cons([38, 0, 10, al_wrap((gi * 8))], __th_1)
-            __th_3 = cons([10, 0, 0], __th_2)
-            __th_4 = cons([4, 11, 7], __th_3)
-            __th_5 = cons([16, 10, "rt_val_t"], __th_4)
-            __th_6 = cons([76, "ne", 11, 10], __th_5)
-            __th_7 = cons([3, 5, gc_off, 11], __th_6)
-            return xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, c_sym, __th_7)
+            __th_3 = cons([141, 0], __th_2)
+            __th_4 = cons([10, 0, 0], __th_3)
+            __th_5 = cons([4, 11, 7], __th_4)
+            __th_6 = cons([16, 10, "rt_val_t"], __th_5)
+            __th_7 = cons([76, "ne", 11, 10], __th_6)
+            __th_8 = cons([3, 5, gc_off, 11], __th_7)
+            return xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, c_sym, __th_8)
         elif al_equal(fty, "f64"):
             __th_1 = a0
             __th_2 = cons([95, 0, 10, al_wrap((48 + al_wrap((fi * 8))))], __th_1)
@@ -29008,7 +29009,7 @@ def xa_be_x64_emit_pthread_start_tramp():
     ]
 
 # Emit C-ABI main(argc, argv) wrapper for x86-64-linux --out-obj standalone (non---lib) executables.
-def xa_be_x64_emit_x64_c_main(entry_fn_lbl):
+def xa_be_x64_emit_x64_c_main(entry_fn_lbl, nursery_bytes):
     a0 = [
         [0, "main"],
         [18, 3],
@@ -29050,6 +29051,7 @@ def xa_be_x64_emit_x64_c_main(entry_fn_lbl):
         [71, 504, 0],
         [2, 7, 4, 0],
         [2, 6, 4, 8],
+        [4, 2, nursery_bytes],
         [9, "rt_init_main_tc"],
         [70, 12, 70016],
         [70, 13, 70024],
@@ -29171,12 +29173,13 @@ def xa_be_x64_tramp_marshal_args_sysv(params, idx, gi, fi, so, outer_off, acc):
         elif al_equal(fty, "bool"):
             __th_1 = a0
             __th_2 = cons([38, 0, 10, src_off], __th_1)
-            __th_3 = cons([10, 0, 0], __th_2)
-            __th_4 = cons([4, 11, 7], __th_3)
-            __th_5 = cons([16, 10, "rt_val_t"], __th_4)
-            __th_6 = cons([76, "ne", 11, 10], __th_5)
-            __th_7 = cons([3, 5, gc_off, 11], __th_6)
-            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, __th_7)
+            __th_3 = cons([141, 0], __th_2)
+            __th_4 = cons([10, 0, 0], __th_3)
+            __th_5 = cons([4, 11, 7], __th_4)
+            __th_6 = cons([16, 10, "rt_val_t"], __th_5)
+            __th_7 = cons([76, "ne", 11, 10], __th_6)
+            __th_8 = cons([3, 5, gc_off, 11], __th_7)
+            return xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, __th_8)
         elif al_equal(fty, "f64"):
             __th_1 = a0
             __th_2 = cons([95, 0, 10, src_off], __th_1)
@@ -29242,12 +29245,13 @@ def xa_be_x64_tramp_marshal_args_win64(params, idx, outer_off, acc):
         elif al_equal(fty, "bool"):
             __th_1 = a0
             __th_2 = cons([38, 0, 10, src_off], __th_1)
-            __th_3 = cons([10, 0, 0], __th_2)
-            __th_4 = cons([4, 11, 7], __th_3)
-            __th_5 = cons([16, 10, "rt_val_t"], __th_4)
-            __th_6 = cons([76, "ne", 11, 10], __th_5)
-            __th_7 = cons([3, 5, gc_off, 11], __th_6)
-            return xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_7)
+            __th_3 = cons([141, 0], __th_2)
+            __th_4 = cons([10, 0, 0], __th_3)
+            __th_5 = cons([4, 11, 7], __th_4)
+            __th_6 = cons([16, 10, "rt_val_t"], __th_5)
+            __th_7 = cons([76, "ne", 11, 10], __th_6)
+            __th_8 = cons([3, 5, gc_off, 11], __th_7)
+            return xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_8)
         elif al_equal(fty, "f64"):
             __th_1 = a0
             __th_2 = cons([95, 0, 10, src_off], __th_1)
@@ -30203,7 +30207,7 @@ def xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, td):
         return xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx)
 
 # Emit x86-64 standalone C main wrapper for target descriptor td (SysV, Android-x64 tc-r15, Win64).
-def xa_be_x64_emit_x64_c_main_td(entry_fn_lbl, td):
+def xa_be_x64_emit_x64_c_main_td(entry_fn_lbl, td, nursery_bytes):
     win64_p = (xa_tgt_win64_abi_p(td) if (not (td is None)) else None)
     tc_r15_p = (xa_tgt_tc_r15_p(td) if (not (td is None)) else None)
     if al_truthy(win64_p):
@@ -30235,6 +30239,7 @@ def xa_be_x64_emit_x64_c_main_td(entry_fn_lbl, td):
                 [71, 504, 0],
                 [2, 7, 4, 192],
                 [2, 6, 4, 200],
+                [4, 2, nursery_bytes],
                 [9, "rt_init_main_tc"],
                 [70, 12, 70016],
                 [70, 13, 70024],
@@ -30315,6 +30320,7 @@ def xa_be_x64_emit_x64_c_main_td(entry_fn_lbl, td):
             [71, 504, 0],
             [2, 7, 4, 0],
             [2, 6, 4, 8],
+            [4, 2, nursery_bytes],
             [9, "rt_init_main_tc"],
             [70, 12, 70016],
             [70, 13, 70024],
@@ -30361,7 +30367,7 @@ def xa_be_x64_emit_x64_c_main_td(entry_fn_lbl, td):
         ]
         return xa_append_fast(a1, a2)
     else:
-        return xa_be_x64_emit_x64_c_main(entry_fn_lbl)
+        return xa_be_x64_emit_x64_c_main(entry_fn_lbl, nursery_bytes)
 
 # Resolve an Alien function name to its AIR label string using fn-lbl-map (with xfn_ fallback).
 def xa_be_x64_resolve_cb_lbl(fn_name, fn_lbl_map):

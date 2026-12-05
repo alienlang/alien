@@ -33966,11 +33966,12 @@ func xaBeX64TrampMarshalArgs(params any, idx any, gi any, fi any, outerOff any, 
 		} else if alEqual(fty, "bool") {
 			__th_1 := a0
 			__th_2 := alCons([]any{38, 0, 10, alWrap((gi * 8))}, __th_1)
-			__th_3 := alCons([]any{10, 0, 0}, __th_2)
-			__th_4 := alCons([]any{4, 11, 7}, __th_3)
-			__th_5 := alCons([]any{16, 10, "rt_val_t"}, __th_4)
-			__th_6 := alCons([]any{76, "ne", 11, 10}, __th_5)
-			__th_7 := alCons([]any{3, 5, gcOff, 11}, __th_6)
+			__th_3 := alCons([]any{141, 0}, __th_2)
+			__th_4 := alCons([]any{10, 0, 0}, __th_3)
+			__th_5 := alCons([]any{4, 11, 7}, __th_4)
+			__th_6 := alCons([]any{16, 10, "rt_val_t"}, __th_5)
+			__th_7 := alCons([]any{76, "ne", 11, 10}, __th_6)
+			__th_8 := alCons([]any{3, 5, gcOff, 11}, __th_7)
 			return xaBeX64TrampMarshalArgs(
 				alTail(params),
 				alWrap((idx + 1)),
@@ -33978,7 +33979,7 @@ func xaBeX64TrampMarshalArgs(params any, idx any, gi any, fi any, outerOff any, 
 				fi,
 				outerOff,
 				cSym,
-				__th_7,
+				__th_8,
 			)
 		} else if alEqual(fty, "f64") {
 			__th_1 := a0
@@ -34749,7 +34750,7 @@ func xaBeX64EmitPthreadStartTramp() any {
 }
 
 // Emit C-ABI main(argc, argv) wrapper for x86-64-linux --out-obj standalone (non---lib) executables.
-func xaBeX64EmitX64CMain(entryFnLbl any) any {
+func xaBeX64EmitX64CMain(entryFnLbl any, nurseryBytes any) any {
 	a0 := []any{
 		[]any{0, "main"},
 		[]any{18, 3},
@@ -34791,6 +34792,7 @@ func xaBeX64EmitX64CMain(entryFnLbl any) any {
 		[]any{71, 504, 0},
 		[]any{2, 7, 4, 0},
 		[]any{2, 6, 4, 8},
+		[]any{4, 2, nurseryBytes},
 		[]any{9, "rt_init_main_tc"},
 		[]any{70, 12, 70016},
 		[]any{70, 13, 70024},
@@ -34921,12 +34923,13 @@ func xaBeX64TrampMarshalArgsSysv(params any, idx any, gi any, fi any, so any, ou
 		} else if alEqual(fty, "bool") {
 			__th_1 := a0
 			__th_2 := alCons([]any{38, 0, 10, srcOff}, __th_1)
-			__th_3 := alCons([]any{10, 0, 0}, __th_2)
-			__th_4 := alCons([]any{4, 11, 7}, __th_3)
-			__th_5 := alCons([]any{16, 10, "rt_val_t"}, __th_4)
-			__th_6 := alCons([]any{76, "ne", 11, 10}, __th_5)
-			__th_7 := alCons([]any{3, 5, gcOff, 11}, __th_6)
-			return xaBeX64TrampMarshalArgsSysv(alTail(params), alWrap((idx + 1)), ngi, nfi, nso, outerOff, __th_7)
+			__th_3 := alCons([]any{141, 0}, __th_2)
+			__th_4 := alCons([]any{10, 0, 0}, __th_3)
+			__th_5 := alCons([]any{4, 11, 7}, __th_4)
+			__th_6 := alCons([]any{16, 10, "rt_val_t"}, __th_5)
+			__th_7 := alCons([]any{76, "ne", 11, 10}, __th_6)
+			__th_8 := alCons([]any{3, 5, gcOff, 11}, __th_7)
+			return xaBeX64TrampMarshalArgsSysv(alTail(params), alWrap((idx + 1)), ngi, nfi, nso, outerOff, __th_8)
 		} else if alEqual(fty, "f64") {
 			__th_1 := a0
 			__th_2 := alCons([]any{95, 0, 10, srcOff}, __th_1)
@@ -34991,12 +34994,13 @@ func xaBeX64TrampMarshalArgsWin64(params any, idx any, outerOff any, acc any) an
 		} else if alEqual(fty, "bool") {
 			__th_1 := a0
 			__th_2 := alCons([]any{38, 0, 10, srcOff}, __th_1)
-			__th_3 := alCons([]any{10, 0, 0}, __th_2)
-			__th_4 := alCons([]any{4, 11, 7}, __th_3)
-			__th_5 := alCons([]any{16, 10, "rt_val_t"}, __th_4)
-			__th_6 := alCons([]any{76, "ne", 11, 10}, __th_5)
-			__th_7 := alCons([]any{3, 5, gcOff, 11}, __th_6)
-			return xaBeX64TrampMarshalArgsWin64(alTail(params), alWrap((idx + 1)), outerOff, __th_7)
+			__th_3 := alCons([]any{141, 0}, __th_2)
+			__th_4 := alCons([]any{10, 0, 0}, __th_3)
+			__th_5 := alCons([]any{4, 11, 7}, __th_4)
+			__th_6 := alCons([]any{16, 10, "rt_val_t"}, __th_5)
+			__th_7 := alCons([]any{76, "ne", 11, 10}, __th_6)
+			__th_8 := alCons([]any{3, 5, gcOff, 11}, __th_7)
+			return xaBeX64TrampMarshalArgsWin64(alTail(params), alWrap((idx + 1)), outerOff, __th_8)
 		} else if alEqual(fty, "f64") {
 			__th_1 := a0
 			__th_2 := alCons([]any{95, 0, 10, srcOff}, __th_1)
@@ -35727,7 +35731,7 @@ func xaBeX64EmitLibLifecycleWrappersTd(libPfx any, td any) any {
 }
 
 // Emit x86-64 standalone C main wrapper for target descriptor td (SysV, Android-x64 tc-r15, Win64).
-func xaBeX64EmitX64CMainTd(entryFnLbl any, td any) any {
+func xaBeX64EmitX64CMainTd(entryFnLbl any, td any, nurseryBytes any) any {
 	win64P := alAnd((!(td == nil)), func() any { return xaTgtWin64AbiP(td) })
 	tcR15P := alAnd((!(td == nil)), func() any { return xaTgtTcR15P(td) })
 	if alTruthy(win64P) {
@@ -35762,6 +35766,7 @@ func xaBeX64EmitX64CMainTd(entryFnLbl any, td any) any {
 				[]any{71, 504, 0},
 				[]any{2, 7, 4, 192},
 				[]any{2, 6, 4, 200},
+				[]any{4, 2, nurseryBytes},
 				[]any{9, "rt_init_main_tc"},
 				[]any{70, 12, 70016},
 				[]any{70, 13, 70024},
@@ -35849,6 +35854,7 @@ func xaBeX64EmitX64CMainTd(entryFnLbl any, td any) any {
 			[]any{71, 504, 0},
 			[]any{2, 7, 4, 0},
 			[]any{2, 6, 4, 8},
+			[]any{4, 2, nurseryBytes},
 			[]any{9, "rt_init_main_tc"},
 			[]any{70, 12, 70016},
 			[]any{70, 13, 70024},
@@ -35891,7 +35897,7 @@ func xaBeX64EmitX64CMainTd(entryFnLbl any, td any) any {
 		}
 		return xaAppendFast(a1, a2)
 	} else {
-		return xaBeX64EmitX64CMain(entryFnLbl)
+		return xaBeX64EmitX64CMain(entryFnLbl, nurseryBytes)
 	}
 }
 
