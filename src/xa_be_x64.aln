@@ -1106,7 +1106,7 @@
          (fscan-fl (cdr fscan))
          (has-call (not (fx= (fxand fscan-fl 1) 0)))
          (has-simd (xa-be-x64-vregs-has-simd-p vregs 0 nv))
-         (live-m (xa-be-x64-live-vids-map (xa-air-ra-ivinfo-ivs (xa-air-ra-res-ivinfo ra-res)) (map)))
+         (live-m (xa-be-x64-live-vids (xa-air-ra-ivinfo-ivs (xa-air-ra-res-ivinfo ra-res)) nv))
          (pc-tmp (xa-be-x64-parcopies-need-tmp-p (xa-air-ra-res-parcopies ra-res)))
          (saved-roots (xa-be-x64-extract-root-regs (xa-air-ra-res-saved-roots ra-res) nil))
          (k-roots (xa-list-len saved-roots))
@@ -2554,6 +2554,41 @@
       (xa-be-x64-live-vids-map (cdr ivs)
         (if (fx>= s 0) (put m (xa-air-ra-iv-vid iv) t) m)))))
 
+;; Largest vreg id a dense live-set bit table covers: 4000 slots (32000 bytes) stay below the 32 KiB young-generation
+;; object limit and bound the whole-vector copy each `i64-vec-set` makes in the Stage-0 VM.
+(def xa-be-x64-live-vids-cap () -> i64 4000)
+
+;; Sets slot `vid` of an `nv`-slot dense live-set bit table for every interval with a valid start position, or nil
+;; for an interval whose vreg id falls outside the table (RA leaves ids equal to their vreg index except on its
+;; restart path), which sends the caller back to the hash set.
+(def- xa-be-x64-live-vids-fill (ivs (v !i64-vec) (nv i64))
+  (if (null ivs)
+    v
+    (let* ((iv (car ivs))
+           (s (xa-air-ra-iv-start iv))
+           (vid (xa-air-ra-iv-vid iv)))
+      (cond
+        ((fx< s 0) (xa-be-x64-live-vids-fill (cdr ivs) v nv))
+        ((and (numberp vid) (fx>= vid 0) (fx< vid nv))
+         (xa-be-x64-live-vids-fill (cdr ivs) (i64-vec-set v vid 1) nv))
+        (t nil)))))
+
+;; Live-vreg set of an RA interval list over `nv` vregs as a dense bit table, falling back to the hash set past the
+;; dense cap or for an out-of-range id. Read it only through xa-be-x64-live-vid-p: a function's hundreds of live
+;; vreg ids cost one vector slot each here instead of a hashed map insertion.
+(def xa-be-x64-live-vids (ivs (nv i64))
+  (if (or (fx<= nv 0) (fx> nv (xa-be-x64-live-vids-cap)))
+    (xa-be-x64-live-vids-map ivs (map))
+    (let ((v (xa-be-x64-live-vids-fill ivs (i64-vec-make nv 0) nv)))
+      (if (null v) (xa-be-x64-live-vids-map ivs (map)) v))))
+
+;; True when vreg id `vid` has a live RA interval in either live-set representation (a nil id is never live).
+(def xa-be-x64-live-vid-p (live-m vid)
+  (if (i64-vecp live-m)
+    (and (numberp vid) (fx>= vid 0) (fx< vid (i64-vec-len live-m))
+         (fx= (i64-vec-ref live-m vid) 1))
+    (has live-m vid)))
+
 ;; Bounds-check an overflow argument slot against the 1024-qword gs:[512..] thread-context buffer.
 (def xa-be-x64-extra-arg-slot-ok-p (eidx rk)
   (let ((nq (if (eq rk 'simd) 2 1)))
@@ -2574,7 +2609,7 @@
            (simd-p (eq rk 'simd))
            (vid0 (get vmap pname))
            (vid (if (null vid0) -1 vid0))
-           (live-p (and (fx>= vid 0) (has live-m vid)))
+           (live-p (and (fx>= vid 0) (xa-be-x64-live-vid-p live-m vid)))
            (loc-raw (if (not live-p) nil (get loc-map vid)))
            (loc (if (and (not (null loc-raw)) simd-p (xa-air-ra-raw-slot-p loc-raw))
                   (list 'simd-slot (nth 1 loc-raw))
@@ -2657,7 +2692,7 @@
   (if (null vids)
     (reverse acc)
     (let* ((vid (car vids))
-           (live-p (has live-m vid))
+           (live-p (xa-be-x64-live-vid-p live-m vid))
            (loc (if live-p (get loc-map vid) nil)))
       (xa-be-x64-clo-self-pairs (cdr vids) loc-map live-m
         (if (null loc) acc (cons (cons loc "r10") acc))))))
@@ -4416,7 +4451,7 @@
 ;; Check whether a named AIR vreg has a live RA interval (used to skip storing dead results).
 (def xa-be-x64-vname-live-p (vname vmap live-m)
   (let ((vid (get vmap vname)))
-    (and (not (null vid)) (has live-m vid))))
+    (and (not (null vid)) (xa-be-x64-live-vid-p live-m vid))))
 
 ;; Partition call return destinations into GPR return lanes and xmm0..xmm7 FP/SIMD parcopy pairs.
 (def xa-be-x64-split-recv-dsts (dsts loc-map vmap fr fidx gpr-ra gpr-xl gpr-live fp-pairs)
@@ -4428,7 +4463,7 @@
            (rk (xa-air-ra-rep-kind (xa-air-ra-norm-rep dty)))
            (fp-or-simd (or (eq rk 'fp) (eq rk 'simd)))
            (vid (get vmap dname))
-           (live-p (has (xa-be-x64-fr-live-m fr) vid))
+           (live-p (xa-be-x64-live-vid-p (xa-be-x64-fr-live-m fr) vid))
            (loc0 (get loc-map vid))
            (loc (if (and (eq rk 'simd) (xa-air-ra-raw-slot-p loc0))
                   (list 'simd-slot (nth 1 loc0))
@@ -8975,7 +9010,7 @@
     (list (reverse ra-acc) (reverse xl-acc) (reverse live-acc))
     (let* ((pname (xa-air-v-param-name (car params)))
            (vid (get vmap pname))
-           (live-p (has (xa-be-x64-fr-live-m fr) vid))
+           (live-p (xa-be-x64-live-vid-p (xa-be-x64-fr-live-m fr) vid))
            (raloc (get loc-map vid))
            (xloc (xa-be-x64-resolve-loc raloc fr)))
       (xa-be-x64-collect-handler-params (cdr params) loc-map vmap fr
@@ -12931,21 +12966,6 @@
     ((fx<= n 0) t)
     (t (xa-be-x64-list-longer-p (cdr xs) (fx- n 1)))))
 
-;; Collect `label -> (list rev-code cc E B1)` for unaligned loop-header candidates of the hot IR (a local label some
-;; `jmp` targets, per `jm`, whose block is a 1..6 instruction straight-line test, one invertible `jcc E`, then the body
-;; label B1).
-(def xa-be-x64-dup-hdrs (xs cold-first prev-op jm hdrs)
-  (cond
-    ((or (null xs) (and (not (null cold-first)) (equal (car xs) cold-first))) hdrs)
-    ((and (fx= (car (car xs)) 0) (not (fx= prev-op 51)) (has jm (nth 1 (car xs)))
-          (xa-be-x64-peep-local-lbl-p (nth 1 (car xs))))
-     (let ((hdr (xa-be-x64-rot-hdr (cdr xs) 0 nil)))
-       (xa-be-x64-dup-hdrs (cdr xs) cold-first 0 jm
-         (if (and (not (null hdr)) (not (xa-be-x64-list-longer-p (nth 0 hdr) 6)))
-           (put hdrs (nth 1 (car xs)) (list (nth 0 hdr) (nth 1 hdr) (nth 2 hdr) (nth 3 hdr)))
-           hdrs))))
-    (t (xa-be-x64-dup-hdrs (cdr xs) cold-first (car (car xs)) jm hdrs))))
-
 ;; Replace each hot back-edge `jmp H` to a collected unaligned loop header by a copy of H's test that branches back
 ;; into the body: `H-test; j!cc B1; jmp E` (loop inversion by duplication). Every iteration then skips the jump to
 ;; the header while the loop entry still falls into the original test. `seen` holds the headers already passed.
@@ -12966,17 +12986,39 @@
            (xa-be-x64-dup-back-edges (cdr xs) hdrs seen cold-first cold1 acc1 (put ref b1 t))))
         (t (xa-be-x64-dup-back-edges (cdr xs) hdrs seen cold-first cold1 (cons ins acc) ref))))))
 
-;; Collect `label -> code` for small return blocks some `jmp` targets (per `jm`): a local label followed by at most 4
-;; straight-line instructions and `ret` (the code includes the `ret`). Only blocks that end the function path are
-;; copied, so no edge is lost.
-(def xa-be-x64-ret-blocks (xs jm m)
+;; One walk collecting both halves of the layout pass's label survey: `label -> (list rev-code cc E B1)` for unaligned
+;; loop-header candidates (a local label some `jmp` targets, per `jm`, whose block is a 1..6 instruction straight-line
+;; test, one invertible `jcc E`, then the body label B1) and `label -> code` for every local label whose block is a
+;; small return block (a local label followed by at most 4 straight-line instructions and `ret`, the `ret`
+;; included). Headers stop at `cold-first` (rotation never moves cold code); return
+;; blocks span the whole list and are collected for all local labels, not only the jmp-targeted ones, because header
+;; duplication grows the jump-target set with the header exits and must not pay a second traversal to see them.
+;; Back-edge duplication only rewrites `jmp H` edges, which `xa-be-x64-ret-body` already refuses, so no return block
+;; it collected here changes and none appears. Returns `(hdrs . rets)`.
+(def- xa-be-x64-hdr-ret-scan (xs cold-first (prev-op i64) in-cold jm hdrs rets)
   (if (null xs)
+    (cons hdrs rets)
+    (let* ((ins (car xs))
+           (cold1 (or in-cold (and (not (null cold-first)) (equal ins cold-first)))))
+      (if (and (fx= (car ins) 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))
+        (let* ((lbl (nth 1 ins))
+               (tgt-p (has jm lbl))
+               (hdr (if (or cold1 (fx= prev-op 51) (not tgt-p)) nil (xa-be-x64-rot-hdr (cdr xs) 0 nil)))
+               (body (xa-be-x64-ret-body (cdr xs) 0 nil)))
+          (xa-be-x64-hdr-ret-scan (cdr xs) cold-first 0 cold1 jm
+            (if (and (not (null hdr)) (not (xa-be-x64-list-longer-p (nth 0 hdr) 6)))
+              (put hdrs lbl (list (nth 0 hdr) (nth 1 hdr) (nth 2 hdr) (nth 3 hdr)))
+              hdrs)
+            (if (null body) rets (put rets lbl body))))
+        (xa-be-x64-hdr-ret-scan (cdr xs) cold-first (car ins) cold1 jm hdrs rets)))))
+
+;; Keep only the surveyed return blocks whose label some `jmp` targets (per `jm`): the set xa-be-x64-dup-ret-jumps
+;; may copy, so no edge is lost by duplicating a block that only ends a function path.
+(def- xa-be-x64-rets-for-tgts (ks rets jm m)
+  (if (null ks)
     m
-    (let ((ins (car xs)))
-      (if (and (fx= (car ins) 0) (has jm (nth 1 ins)) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))
-        (let ((body (xa-be-x64-ret-body (cdr xs) 0 nil)))
-          (xa-be-x64-ret-blocks (cdr xs) jm (if (null body) m (put m (nth 1 ins) body))))
-        (xa-be-x64-ret-blocks (cdr xs) jm m)))))
+    (let ((k (car ks)))
+      (xa-be-x64-rets-for-tgts (cdr ks) rets jm (if (has jm k) (put m k (get rets k)) m)))))
 
 ;; Return the forward code of a return block body (up to and including `ret`, at most 4 plain instructions), or nil.
 (def xa-be-x64-ret-body (xs k acc)
@@ -13028,13 +13070,21 @@
 (def xa-be-x64-loop-layout (xs ref cold-first has51-p jm0)
   (let* ((rot (if has51-p (xa-be-x64-rotate-loops xs ref cold-first nil) (cons xs ref)))
          (jm (if has51-p (xa-be-x64-jmp-tgts (car rot) (map)) jm0))
-         (hdrs (if (fx= (map-len jm) 0) jm (xa-be-x64-dup-hdrs (car rot) cold-first 0 jm (map))))
-         (dup (if (fx= (map-len hdrs) 0)
+         (hr (if (fx= (map-len jm) 0)
+               (cons jm jm)
+               (xa-be-x64-hdr-ret-scan (car rot) cold-first 0 nil jm (map) (map))))
+         (hdrs (car hr))
+         (rets0 (cdr hr))
+         (no-hdr (fx= (map-len hdrs) 0))
+         (dup (if no-hdr
                 rot
                 (xa-be-x64-dup-back-edges (car rot) hdrs (map) cold-first nil nil (cdr rot))))
-         ;; The duplicated tests end in `jmp E`, so their exits become jump targets too.
-         (jm2 (xa-be-x64-hdr-exits (map-keys hdrs) hdrs jm))
-         (rets (if (fx= (map-len jm2) 0) jm2 (xa-be-x64-ret-blocks (car dup) jm2 (map)))))
+         ;; The duplicated tests end in `jmp E`, so their exits become jump targets too; the survey already holds
+         ;; every local label's return block, so the grown target set only reselects among those.
+         (jm2 (if no-hdr jm (xa-be-x64-hdr-exits (map-keys hdrs) hdrs jm)))
+         (rets (if (fx= (map-len jm2) 0)
+                 jm2
+                 (xa-be-x64-rets-for-tgts (map-keys rets0) rets0 jm2 (map)))))
     (if (fx= (map-len rets) 0)
       dup
       (cons (xa-be-x64-dup-ret-jumps (car dup) rets cold-first nil nil) (cdr dup)))))
