@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 76 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 77 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -193,6 +193,13 @@ def xa_obj_sym_size(s):
 # Return the symbol kind (func or obj) of a symbol definition record.
 def xa_obj_sym_kind(s):
     return nth(4, s)
+
+# Return the optional human-readable display name of a symbol definition record, falling back to its internal name.
+def xa_obj_sym_display_name(s):
+    if (xa_list_len(s) >= 6):
+        return nth(5, s)
+    else:
+        return nth(0, s)
 
 # Map a relocation target label to its object-file symbol name: numeric AIR block labels (catch-return handlers,
 # jump-table arms) become local `.Lxa_blk_<n>` symbols, string labels keep their name.
@@ -467,7 +474,7 @@ def xa_obj_elf_emit_def_syms(defs, bind, sym_acc, str_st):
         return cons(sym_acc, str_st)
     else:
         d = head(defs)
-        nm = xa_obj_sym_name(d)
+        nm = (xa_obj_sym_display_name(d) if al_num_eq(bind, 0) else xa_obj_sym_name(d))
         shndx = xa_obj_elf_sec_shndx(xa_obj_sym_sec(d))
         off = xa_obj_sym_off(d)
         sz = xa_obj_sym_size(d)
@@ -698,7 +705,11 @@ def xa_obj_elf_filter_locals(defs, gseen, acc):
         return reverse(acc)
     else:
         d = head(defs)
-        return xa_obj_elf_filter_locals(tail(defs), gseen, (acc if (xa_obj_sym_name(d) in gseen) else cons(d, acc)))
+        return xa_obj_elf_filter_locals(tail(defs), gseen, (
+            acc
+            if ((xa_obj_sym_name(d) in gseen) or (xa_obj_sym_display_name(d) in gseen))
+            else cons(d, acc)
+        ))
 
 # Emit a standard ELF64 relocatable object (ET_REL) byte list from an ObjBundle (x86-64 or AArch64).
 def xa_obj_elf_emit(bundle):

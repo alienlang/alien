@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 378 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 379 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -8338,6 +8338,21 @@ func xaObjX64OptGet(opts any, key any, defval any) any {
 	}
 }
 
+// Attach optional human-readable display names (6th tuple element) to local symbol definitions for .symtab profiling.
+func xaObjX64ApplySymNames(syms any, nameM any, acc any) any {
+	if (syms == nil) {
+		return reverse(acc)
+	} else {
+		s := alHead(syms)
+		hit := func() any { if (nameM == nil) { return nil }; return alGet(nameM, nth(0, s)) }()
+		return xaObjX64ApplySymNames(
+			alTail(syms),
+			nameM,
+			alCons(func() any { if stringp(hit) { return []any{nth(0, s), nth(1, s), nth(2, s), nth(3, s), nth(4, s), hit} }; return s }(), acc),
+		)
+	}
+}
+
 // Assemble x86-64 code/data IR into a relocatable ObjBundle ready for xa-obj-elf-emit.
 func xaEmitX64ObjBundle(codeInsts any, dataInsts any, bssSize any, globalDefs any, extSyms any, opts any) any {
 	ncode := xaNormInsts(codeInsts)
@@ -8360,7 +8375,9 @@ func xaEmitX64ObjBundle(codeInsts any, dataInsts any, bssSize any, globalDefs an
 		xaObjX64MkSecSyms(rtBssLabels, alSym("bss"), bssSize, alSym("obj"), nil),
 	)
 	extM := xaObjX64StrSet(extSyms, map[any]any{})
-	textSyms := xaObjX64MkSecSyms(textOrd, alSym("text"), textSz, alSym("func"), nil)
+	symNames := xaObjX64OptGet(opts, alSym("sym-names"), nil)
+	textSyms0 := xaObjX64MkSecSyms(textOrd, alSym("text"), textSz, alSym("func"), nil)
+	textSyms := func() any { if (symNames == nil) { return textSyms0 }; return xaObjX64ApplySymNames(textSyms0, symNames, nil) }()
 	dataSyms := xaObjX64MkSecSyms(dataOrd, alSym("data"), dataSz, alSym("obj"), nil)
 	localDefs := append(textSyms, append(dataSyms, bssSyms))
 	symM := xaObjX64SymMap(localDefs, map[any]any{})

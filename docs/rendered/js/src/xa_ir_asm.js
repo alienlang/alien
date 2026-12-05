@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 378 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 379 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -9626,6 +9626,17 @@ function xaObjX64OptGet(opts, key, defval) {
   }
 }
 
+/** Attach optional human-readable display names (6th tuple element) to local symbol definitions for .symtab profiling. */
+function xaObjX64ApplySymNames(syms, nameM, acc) {
+  if ((syms === null)) {
+    return reverse(acc);
+  } else {
+    const s = head(syms);
+    const hit = ((nameM === null) ? null : nameM.get(nth(0n, s)));
+    return xaObjX64ApplySymNames(tail(syms), nameM, cons((stringp(hit) ? [nth(0n, s), nth(1n, s), nth(2n, s), nth(3n, s), nth(4n, s), hit] : s), acc));
+  }
+}
+
 /** Assemble x86-64 code/data IR into a relocatable ObjBundle ready for xa-obj-elf-emit. */
 function xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts) {
   const ncode = xaNormInsts(codeInsts);
@@ -9649,7 +9660,9 @@ function xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, 
   const bssM = xaRtBssBindLabels(rtBssLabels, 0n, head(bssR));
   const bssSyms = xaAppendFast(tail(bssR), xaObjX64MkSecSyms(rtBssLabels, sym("bss"), bssSize, sym("obj"), null));
   const extM = xaObjX64StrSet(extSyms, new Map());
-  const textSyms = xaObjX64MkSecSyms(textOrd, sym("text"), textSz, sym("func"), null);
+  const symNames = xaObjX64OptGet(opts, sym("sym-names"), null);
+  const textSyms0 = xaObjX64MkSecSyms(textOrd, sym("text"), textSz, sym("func"), null);
+  const textSyms = ((symNames === null) ? textSyms0 : xaObjX64ApplySymNames(textSyms0, symNames, null));
   const dataSyms = xaObjX64MkSecSyms(dataOrd, sym("data"), dataSz, sym("obj"), null);
   const localDefs = append(textSyms, append(dataSyms, bssSyms));
   const symM = xaObjX64SymMap(localDefs, new Map());
