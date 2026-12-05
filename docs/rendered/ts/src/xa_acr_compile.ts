@@ -532,11 +532,17 @@ function xaAcrCFullManifestR15(r15P: unknown): unknown {
   );
   const allData = xaAppendFast(
     xaAcrRtDataIr(),
-    xaAppendFast(xaAcrDioDataIr(), xaAppendFast(xaAcrReactorDataIr(), xaAcrParDataIr()))
+    xaAppendFast(
+      xaAcrDioDataIr(),
+      xaAppendFast(xaAcrReactorDataIr(), xaAppendFast(xaAcrParDataIr(), xaAcrUringDataIr()))
+    )
   );
   const allDlbls = xaAppendFast(
     xaAcrRtDataLabels(),
-    xaAppendFast(xaAcrDioDataLabels(), xaAppendFast(xaAcrReactorDataLabels(), xaAcrParDataLabels()))
+    xaAppendFast(
+      xaAcrDioDataLabels(),
+      xaAppendFast(xaAcrReactorDataLabels(), xaAppendFast(xaAcrParDataLabels(), xaAcrUringDataLabels()))
+    )
   );
   const allRelocs = xaAppendFast(
     xaAcrRtRelocTargets(),
@@ -636,12 +642,9 @@ function xaAcrCompileUserForms(forms: unknown, o2P: unknown, preemptP: unknown):
       const bcloRefsF = xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf));
       const rtdata0 = xaAirM4bRtDataOpts(bcloRefsF, null);
       const mf = nth(2n, tpr);
-      const rtdata = (
-        (dataNorm === null)
-          ? rtdata0
-          : xaAppendFast(rtdata0, cons([xaOpId("align8")], xaAcrCPatchMaxFrame(dataNorm, mf, null)))
-      );
-      const udata = xaBuildUserData(modf);
+      const dataSplit = xaAcrUringSplitData(dataNorm);
+      const rtdata = xaAppendFast(rtdata0, cons([xaOpId("align8")], xaAcrCPatchMaxFrame(head(dataSplit), mf, null)));
+      const udata = xaAppendFast(xaBuildUserData(modf), tail(dataSplit));
       return xaStreamFinishElfOpts(sstf, rtdata, udata, 0n, null);
     }
   }
@@ -827,9 +830,13 @@ export function xaAcrCompileX64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
       );
       const rtSplit = xaRtBssSplit(xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, null), xaAirM4bRtDataPalFor(td1)), 0n, 49n);
       const rtBssLabels = tail(tail(rtSplit));
-      const acrData = cons([xaOpId("align8")], xaAcrCPatchMaxFrame(dataNorm, ((mf > 4096n) ? mf : 4096n), null));
+      const dataSplit = xaAcrUringSplitData(dataNorm);
+      const acrData = cons([xaOpId("align8")], xaAcrCPatchMaxFrame(head(dataSplit), ((mf > 4096n) ? mf : 4096n), null));
       const udata0 = xaBuildUserData(modf);
-      const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjX64SaAnchorData()) : udata0);
+      const udata = xaAppendFast(
+        (al_truthy(saP) ? xaAppendFast(udata0, xaObjX64SaAnchorData()) : udata0),
+        tail(dataSplit)
+      );
       const ncode = xaNormInsts(codeAll);
       const ndata = xaNormInsts(xaAppendFast(head(rtSplit), xaAppendFast(acrData, udata)));
       const watch = xaObjStrSetLoop(

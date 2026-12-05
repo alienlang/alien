@@ -439,13 +439,22 @@ def xa_acr_c_full_manifest_r15(r15_p):
     )
     all_data = xa_append_fast(
         xa_acr_rt_data_ir(),
-        xa_append_fast(xa_acr_dio_data_ir(), xa_append_fast(xa_acr_reactor_data_ir(), xa_acr_par_data_ir()))
+        xa_append_fast(
+            xa_acr_dio_data_ir(),
+            xa_append_fast(
+                xa_acr_reactor_data_ir(),
+                xa_append_fast(xa_acr_par_data_ir(), xa_acr_uring_data_ir())
+            )
+        )
     )
     all_dlbls = xa_append_fast(
         xa_acr_rt_data_labels(),
         xa_append_fast(
             xa_acr_dio_data_labels(),
-            xa_append_fast(xa_acr_reactor_data_labels(), xa_acr_par_data_labels())
+            xa_append_fast(
+                xa_acr_reactor_data_labels(),
+                xa_append_fast(xa_acr_par_data_labels(), xa_acr_uring_data_labels())
+            )
         )
     )
     all_relocs = xa_append_fast(
@@ -543,12 +552,12 @@ def xa_acr_compile_user_forms(forms, o2_p, preempt_p):
             bclo_refs_f = xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf))
             rtdata0 = xa_air_m4b_rt_data_opts(bclo_refs_f, None)
             mf = nth(2, tpr)
-            rtdata = (
-                rtdata0
-                if (data_norm is None)
-                else xa_append_fast(rtdata0, cons([xa_op_id("align8")], xa_acr_c_patch_max_frame(data_norm, mf, None)))
+            data_split = xa_acr_uring_split_data(data_norm)
+            rtdata = xa_append_fast(
+                rtdata0,
+                cons([xa_op_id("align8")], xa_acr_c_patch_max_frame(head(data_split), mf, None))
             )
-            udata = xa_build_user_data(modf)
+            udata = xa_append_fast(xa_build_user_data(modf), tail(data_split))
             return xa_stream_finish_elf_opts(sstf, rtdata, udata, 0, None)
 
 # Compile user AIR-L functions to peepholed x86-64 IR lists for target td (tc-r15 register target), verifying the
@@ -734,9 +743,16 @@ def xa_acr_compile_x64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
                 49
             )
             rt_bss_labels = tail(tail(rt_split))
-            acr_data = cons([xa_op_id("align8")], xa_acr_c_patch_max_frame(data_norm, (mf if (mf > 4096) else 4096), None))
+            data_split = xa_acr_uring_split_data(data_norm)
+            acr_data = cons(
+                [xa_op_id("align8")],
+                xa_acr_c_patch_max_frame(head(data_split), (mf if (mf > 4096) else 4096), None)
+            )
             udata0 = xa_build_user_data(modf)
-            udata = (xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) if al_truthy(sa_p) else udata0)
+            udata = xa_append_fast(
+                (xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) if al_truthy(sa_p) else udata0),
+                tail(data_split)
+            )
             ncode = xa_norm_insts(code_all)
             ndata = xa_norm_insts(xa_append_fast(head(rt_split), xa_append_fast(acr_data, udata)))
             watch = xa_obj_str_set_loop(
