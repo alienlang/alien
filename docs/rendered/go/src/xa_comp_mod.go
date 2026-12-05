@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1070 fns, 0 structs | 117 effectful]
+// [Alien pure view (go) | 1085 fns, 0 structs | 117 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -1737,8 +1737,106 @@ func xaEmitDataProfTable(mod any, acc any) any {
 	}
 }
 
-// Assemble the entire user `.data` IR section: GC-root global ranges, strings, jump tables, closures, exports, and prof table.
-func xaBuildUserData(mod any) any {
+// Read whole literal qword records; a relocation or any other directive ends the run.
+func xaAirPoolQwords(xs any, words any) any {
+	if (pairp(xs) && alEq(caar(xs), 46) && numberp(alHead(alTail(alHead(xs))))) {
+		return xaAirPoolQwords(alTail(xs), alCons(alHead(alTail(alHead(xs))), words))
+	} else {
+		return alCons(words, xs)
+	}
+}
+
+// Compare full payloads after the first-word lookup: distinct tables can share the same first word.
+func xaAirPoolQwordsFind(words any, bucket any) any {
+	if (bucket == nil) {
+		return nil
+	} else if alEqual(words, caar(bucket)) {
+		return cdar(bucket)
+	} else {
+		return xaAirPoolQwordsFind(words, alTail(bucket))
+	}
+}
+
+// Move one already-validated literal run onto the reversed output.
+func xaAirPoolQwordsCopy(xs any, end any, acc any) any {
+	if alEq(xs, end) {
+		return acc
+	} else {
+		return xaAirPoolQwordsCopy(alTail(xs), end, alCons(alHead(xs), acc))
+	}
+}
+
+// Pool large backend-generated numeric constants, leaving addresses, strings, boxed data and mutable globals alone.
+// Both native backends emit an align8/xb*_dr_ label/qword run for an address of an immutable raw data literal.
+func xaAirPoolRawDataLoop(xs any, table any, aliases any, acc any) any {
+	if (xs == nil) {
+		return alCons(aliases, acc)
+	} else {
+		f := alHead(xs)
+		lab := alHead(alTail(xs))
+		nm := func() any { if alEq(alHead(lab), 0) { return alHead(alTail(lab)) }; return nil }()
+		body := alTail(alTail(xs))
+		if (alEq(alHead(f), 50) &&
+			stringp(nm) &&
+			(alTruthy(stringEqAt(nm, 0, "xbx_dr_")) || alTruthy(stringEqAt(nm, 0, "xba_dr_"))) &&
+			alEq(caar(body), 46)) {
+			run := xaAirPoolQwords(body, nil)
+			words := alHead(run)
+			rest := alTail(run)
+			acc1 := alCons(lab, alCons(f, acc))
+			if ((xaListLen(words) >= 16) && ((rest == nil) || alEq(caar(rest), 50) || alEq(caar(rest), 0))) {
+				key := alHead(alTail(alHead(body)))
+				bucket := alGet(table, key)
+				canon := xaAirPoolQwordsFind(words, bucket)
+				if (canon == nil) {
+					return xaAirPoolRawDataLoop(
+						rest,
+						alPut(table, key, alCons(alCons(words, nm), bucket)),
+						aliases,
+						xaAirPoolQwordsCopy(body, rest, acc1),
+					)
+				} else {
+					return xaAirPoolRawDataLoop(
+						rest,
+						table,
+						alPut(aliases, canon, alCons(lab, alGet(aliases, canon))),
+						alCons(f, acc),
+					)
+				}
+			} else {
+				return xaAirPoolRawDataLoop(rest, table, aliases, xaAirPoolQwordsCopy(body, rest, acc1))
+			}
+		} else {
+			return xaAirPoolRawDataLoop(alTail(xs), table, aliases, alCons(f, acc))
+		}
+	}
+}
+
+// Bind every original relocation target at its canonical payload. Put aliases before the canonical label so the
+// canonical symbol still spans the full record in object symbol tables.
+func xaAirPoolRawDataAliases(xs any, aliases any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		f := alHead(xs)
+		more := func() any { if alEq(alHead(f), 0) { return alGet(aliases, alHead(alTail(f))) }; return nil }()
+		return xaAirPoolRawDataAliases(alTail(xs), aliases, xaRevPrepend(more, alCons(f, acc)))
+	}
+}
+
+// Convert reversed data IR to forward order, sharing raw runtime constants without changing code or relocations.
+func xaAirPoolRawData(xs any) any {
+	r := xaAirPoolRawDataLoop(reverse(xs), map[any]any{}, map[any]any{}, nil)
+	aliases := alHead(r)
+	if (alLen(aliases) == 0) {
+		return reverse(xs)
+	} else {
+		return xaAirPoolRawDataAliases(alTail(r), aliases, nil)
+	}
+}
+
+// Assemble user data, optionally pooling native AOT runtime constants before relocation layout.
+func xaBuildUserDataOpts(mod any, poolP any) any {
 	rbigs := reverse(xaCmodXcmbigord(mod))
 	rsyms := reverse(xaCmodXcmsymord(mod))
 	d0 := xaAsm(nil, label("xa_user_globals_start"))
@@ -1754,7 +1852,10 @@ func xaBuildUserData(mod any) any {
 	d6 := xaEmitDataSymstrs(rsyms, mod, d5)
 	d7 := xaEmitDataBigstrs(rbigs, mod, d6)
 	d8 := xaEmitDataStrs(reverse(xaCmodXcmstrord(mod)), mod, d7)
-	d8b := xaRevPrepend(reverse(xaCmodXcmdata(mod)), d8)
+	d8b := xaRevPrepend(
+		func() any { if alTruthy(poolP) { return xaAirPoolRawData(xaCmodXcmdata(mod)) }; return reverse(xaCmodXcmdata(mod)) }(),
+		d8,
+	)
 	d9 := xaEmitDataFnclos(xaCmodXcmfunord(mod), mod, d8b)
 	d10 := xaAsm(d9, label("xa_exports_table"))
 	expnames := xaExportNamesFor(mod)
@@ -1766,6 +1867,16 @@ func xaBuildUserData(mod any) any {
 	__th_6 := xaEmitExportsTermOnto(__th_5)
 	__th_7 := xaEmitDataProfTable(mod, __th_6)
 	return reverse(__th_7)
+}
+
+// Preserve the original data layout for JIT and other emitters not using the portable AOT constant pool.
+func xaBuildUserData(mod any) any {
+	return xaBuildUserDataOpts(mod, nil)
+}
+
+// Select pooling only for native AOT finalization; code and labels have all been collected at this point.
+func xaBuildUserDataPooled(mod any) any {
+	return xaBuildUserDataOpts(mod, true)
 }
 
 // Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.
@@ -12720,6 +12831,39 @@ func xaAirShakeAllStd(mod any) any {
 	}
 }
 
+// Root user exports and implicit trait dispatch, but not compiler-injected stdlib helpers merely because
+// their definitions are public. A user override of a public stdlib name remains a normal export.
+func xaAirShakePubRoots(names any, locals any, st any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else {
+		nm := alHead(names)
+		localP := xaSbGetVal(nm, locals)
+		keep := alOr(
+			xaTrmImplFnP(nm),
+			func() any {
+				return alAnd(
+					(localP == nil),
+					func() any {
+						return alOr(
+							(!(alTruthy(xaAirEmbeddedStdFnP(nm, locals)))),
+							func() any {
+								return alAnd(xaPubStdNameP(nm), func() any { return xaSbGetVal(alCat(" ?user_std:", nm), st) })
+							},
+						)
+					},
+				)
+			},
+		)
+		return xaAirShakePubRoots(
+			alTail(names),
+			locals,
+			st,
+			func() any { if alTruthy(keep) { return alCons(nm, acc) }; return acc }(),
+		)
+	}
+}
+
 // Tree-shake a scanned module for AIR compilation, retaining user roots (or explicit exports) plus required
 // stdlib hook roots, and every lowered Wave-T9C impl method the unit defines.
 func xaAirShakeMod(mod any, force any, stdRoots any, keepAllStdP any) any {
@@ -12741,24 +12885,28 @@ func xaAirShakeMod(mod any, force any, stdRoots any, keepAllStdP any) any {
 				r0,
 			)
 		} else if (exps == nil) {
-			return xaShakeModFinish(mod1, xaTrmPubImplRoots(mod1), r0)
+			tt := xaCmodTyptbl(mod1)
+			st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+			pubs := xaAirShakePubRoots(xaCmodXcmfunord(mod1), xaCmodXcmlocals(mod1), st, nil)
+			return xaShakeModFinish(mod1, pubs, r0)
 		} else {
 			return xaShakeModFinish(mod1, exps, r0)
 		}
 	}
 }
 
-// Collect, in source order, the user (non-embedded-stdlib) functions of `names` missing from `kept`, the
-// order-preserving subsequence of `names` that tree-shaking retained.
-func xaAirDroppedUserFns(names any, kept any, locals any, acc any) any {
+// Collect, in source order, user functions missing from the retained subsequence. A user override of a
+// prelude name is still user code and must go through the same dead-definition checking.
+func xaAirDroppedUserFns(names any, kept any, locals any, st any, acc any) any {
 	if (names == nil) {
 		return reverse(acc)
 	} else if (pairp(kept) && alEqual(alHead(names), alHead(kept))) {
-		return xaAirDroppedUserFns(alTail(names), alTail(kept), locals, acc)
-	} else if alTruthy(xaAirEmbeddedStdFnP(alHead(names), locals)) {
-		return xaAirDroppedUserFns(alTail(names), kept, locals, acc)
+		return xaAirDroppedUserFns(alTail(names), alTail(kept), locals, st, acc)
+	} else if (alTruthy(xaAirEmbeddedStdFnP(alHead(names), locals)) &&
+		(!(alTruthy(xaSbGetVal(alCat(" ?user_std:", alHead(names)), st))))) {
+		return xaAirDroppedUserFns(alTail(names), kept, locals, st, acc)
 	} else {
-		return xaAirDroppedUserFns(alTail(names), kept, locals, alCons(alHead(names), acc))
+		return xaAirDroppedUserFns(alTail(names), kept, locals, st, alCons(alHead(names), acc))
 	}
 }
 
@@ -12770,7 +12918,9 @@ func xaAirCheckDroppedUserFns(mod1u any, mod1s any) any {
 	if (alEq(names, kept) || (!(xaCmodXcmexports(mod1u) == nil))) {
 		return true
 	} else {
-		dead := xaAirDroppedUserFns(names, kept, xaCmodXcmlocals(mod1u), nil)
+		tt := xaCmodTyptbl(mod1u)
+		st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+		dead := xaAirDroppedUserFns(names, kept, xaCmodXcmlocals(mod1u), st, nil)
 		if (dead == nil) {
 			return true
 		} else {
@@ -12897,7 +13047,11 @@ func xaAirPrepCmodHead(forms any, capsStr any, shk any, prof any, pure any, o2 a
 		},
 	)
 	pforms := xaPrepFormsOpts(uforms, needEmbed, allowStash)
-	stdRoots0 := xaAirStdRoots(noStdHooksP, hmask, tfn)
+	stdRoots0 := xaAirStdRoots(
+		noStdHooksP,
+		func() any { if (alTruthy(shk) && alTruthy(noStdHooksP)) { return 0 }; return hmask }(),
+		tfn,
+	)
 	stdRoots := func() any { if alTruthy(needsPlp) { return alCons("xa-std-proper-list-p", stdRoots0) }; return stdRoots0 }()
 	mod0a := xaCmodNew()
 	xcmo2 := func() any { if (alTruthy(o2) || (!(cflags == nil))) { return []any{o2, nil, nil, cflags} }; return nil }()
@@ -15077,8 +15231,8 @@ func xaAirM4bRtDataPalFor(td any) any {
 	}
 }
 
-// Emit the M4b `_start` entry: pre-scan GC/worker flags, mmap TC+nursery, detect CPU features, run init, dispatch `xa-cli-main` or `--call`.
-func xaAirM4bTrampStartIr(acc any) any {
+// Set up the native thread/heap and find xa-cli-main in the finished export table.
+func xaAirM4bTrampStartPrefixIr(acc any) any {
 	return xaAsm(
 		acc,
 		label("_start"),
@@ -15248,7 +15402,13 @@ func xaAirM4bTrampStartIr(acc any) any {
 		leaRip(6, "m4b_cstr_xa_cli_main"),
 		call("rt_find_export"),
 		cmpRi(0, 0),
-		jcc("e", ".Lm4b_nocli"),
+	)
+}
+
+// Call the custom CLI and preserve its exit status, profiling and GC-stat epilogue.
+func xaAirM4bTrampStartCustomIr(acc any) any {
+	return xaAsm(
+		acc,
 		movRr(7, 0),
 		movRi(6, 0),
 		movRr(2, 4),
@@ -15273,6 +15433,13 @@ func xaAirM4bTrampStartIr(acc any) any {
 		movRr(7, 14),
 		sarRi(7, 3),
 		jmp(".Lm4b_do_exit"),
+	)
+}
+
+// Validate generic runtime flags and dispatch --call, --jit-aln, the REPL or compile daemon.
+func xaAirM4bTrampStartGenericIr(acc any) any {
+	return xaAsm(
+		acc,
 		label(".Lm4b_nocli"),
 		call("rt_cli_validate_flags"),
 		call("m4b_run_cli_call"),
@@ -15288,6 +15455,13 @@ func xaAirM4bTrampStartIr(acc any) any {
 		cmpRi(0, 0),
 		jcc("e", ".Lm4b_exit0"),
 		call("m4b_print_gc_stats"),
+	)
+}
+
+// Terminate with the selected status, or report startup heap mapping failure.
+func xaAirM4bTrampStartExitIr(acc any) any {
+	return xaAsm(
+		acc,
 		label(".Lm4b_exit0"),
 		movRi(7, 0),
 		label(".Lm4b_do_exit"),
@@ -17174,20 +17348,31 @@ func xaAirM4bTrampShaniIr(acc any) any {
 	)
 }
 
-// Concatenate all seven M4b x86-64 assembly trampoline blocks into a single forward IR list.
-func xaAirM4bTrampolineIr() any {
+// Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
+func xaAirM4bTrampolineIrOpts(cliMainP any) any {
+	a0 := xaAirM4bTrampStartPrefixIr(nil)
+	a1 := xaAsm(
+		a0,
+		jcc("e", func() any { if alTruthy(cliMainP) { return ".Lm4b_exit0" }; return ".Lm4b_nocli" }()),
+	)
+	a2 := xaAirM4bTrampStartCustomIr(a1)
+	a3 := func() any { if alTruthy(cliMainP) { return a2 }; return xaAirM4bTrampStartGenericIr(a2) }()
+	a4 := xaAirM4bTrampCliHelpersIr(xaAirM4bTrampStartExitIr(a3))
+	a5 := func() any { if alTruthy(cliMainP) { return a4 }; return xaAirM4bTrampCliCallIr(a4) }()
 	return reverse(
 		func() any {
-			__th_1 := nil
-			__th_2 := xaAirM4bTrampStartIr(__th_1)
-			__th_3 := xaAirM4bTrampCliHelpersIr(__th_2)
-			__th_4 := xaAirM4bTrampCliCallIr(__th_3)
-			__th_5 := xaAirM4bTrampCloIr(__th_4)
-			__th_6 := xaAirM4bTrampTryUnwindIr(__th_5)
-			__th_7 := xaAirM4bTrampParSbIr(__th_6)
-			return xaAirM4bTrampShaniIr(__th_7)
+			__th_1 := a5
+			__th_2 := xaAirM4bTrampCloIr(__th_1)
+			__th_3 := xaAirM4bTrampTryUnwindIr(__th_2)
+			__th_4 := xaAirM4bTrampParSbIr(__th_3)
+			return xaAirM4bTrampShaniIr(__th_4)
 		}(),
 	)
+}
+
+// General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.
+func xaAirM4bTrampolineIr() any {
+	return xaAirM4bTrampolineIrOpts(nil)
 }
 
 // Smallest cons-cell count for which a quoted datum skips startup construction and ships as a lazily fixed static
@@ -17701,12 +17886,13 @@ func xaAirM4bCompileInitProgramQs(cmod any, topFn any, sst any) any {
 	}
 }
 
-// `xa-build-user-data` followed by the static image records `qsd` (nil when the module has none).
+// Build pooled AOT data, then append the separately laid-out static quote images when present.
 func xaAirM4bUserDataQs(mod any, qsd any) any {
+	data := xaBuildUserDataPooled(mod)
 	if (qsd == nil) {
-		return xaBuildUserData(mod)
+		return data
 	} else {
-		return xaAppendFast(xaBuildUserData(mod), qsd)
+		return xaAppendFast(data, qsd)
 	}
 }
 
@@ -17824,41 +18010,72 @@ func xaAirM4bStaticRtRoots() any {
 		"rt_w1s_init_heap",
 		"rt_freeze_const_globals",
 		"rt_find_export",
-		"rt_b_format_sexp",
 		"rt_write_cstr",
 		"rt_write_all",
-		"rt_b_string_to_number",
-		"rt_b_number_to_string",
 		"rt_w1s_str_from_cstr",
 		"rt_b_cons",
 		"rt_b_reverse",
-		"rt_b_parse_lisp",
-		"rt_cli_args_list",
-		"rt_b_car",
-		"rt_apply_list",
 		"rt_cstr_to_num",
-		"rt_w2s_cstr_len",
+		"rt_b_f64",
 		"rt_prim_oob",
 		"rt_sb_stack_err",
 		"rt_alloc",
 		"rt_alloc_slow",
 		"rt_rem_slot",
 		"rt_w2p_alloc_vec_nil",
-		"rt_cli_file_arg",
-		"rt_cli_aln_file_arg",
-		"rt_cli_aln_manifest",
 		"rt_cli_env_telemetry",
-		"rt_cli_validate_flags",
-		"rt_cli_run_repl",
-		"rt_cli_run_comp_daemon",
-		"rt_cli_emit_result",
 		"rt_print_profile",
 	}
 }
 
+// Runtime calls only the generic startup dispatcher emits; an exported xa-cli-main already owns argument handling.
+func xaAirM4bGenericCliRoots() any {
+	return []any{
+		"rt_b_format_sexp",
+		"rt_b_string_to_number",
+		"rt_b_number_to_string",
+		"rt_b_parse_lisp",
+		"rt_cli_args_list",
+		"rt_b_car",
+		"rt_apply_list",
+		"rt_w2s_cstr_len",
+		"rt_cli_file_arg",
+		"rt_cli_aln_file_arg",
+		"rt_cli_aln_manifest",
+		"rt_cli_validate_flags",
+		"rt_cli_run_repl",
+		"rt_cli_run_comp_daemon",
+		"rt_cli_emit_result",
+	}
+}
+
+// Prove the startup lookup succeeds using the same export rules as xa-build-user-data, not mere name presence.
+func xaAirM4bMainExportP(cmod any) any {
+	nm := "xa-cli-main"
+	return alAnd(
+		xaSbHasP(nm, xaCmodXcmfuns(cmod)),
+		func() any {
+			return alAnd(
+				xaStrInListP(nm, xaCmodXcmfunord(cmod)),
+				func() any {
+					return func() any {
+						exps := xaCmodXcmexports(cmod)
+						if (exps == nil) {
+							return (xaSbGetVal(nm, xaCmodXcmlocals(cmod)) == nil)
+						} else {
+							return xaStrInListP(nm, exps)
+						}
+					}()
+				},
+			)
+		},
+	)
+}
+
 // Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking.
 func xaAirM4bExtraRootsOpts(cmod any, bcloRefs any, bcloTbl any, usesJitP any) any {
-	r0a := xaAirM4bStaticRtRoots()
+	base := xaAirM4bStaticRtRoots()
+	r0a := func() any { if alTruthy(xaAirM4bMainExportP(cmod)) { return base }; return xaRevPrepend(xaAirM4bGenericCliRoots(), base) }()
 	r0 := func() any { if alTruthy(usesJitP) { return alCons("rt_sandbox_worker_main", alCons("rt_w2s_jit_cli_exec", alCons("rt_w2s_jit_cli_cleanup", r0a))) }; return r0a }()
 	r1 := func() any { if (xaCmodXcmbigord(cmod) == nil) { return r0 }; return alCons("rt_cstr_to_num", r0) }()
 	r2 := func() any { if (xaCmodXcmquos(cmod) == nil) { return r1 }; return alCons("rt_b_cons", alCons("rt_b_map_from_pairs", alCons("rt_b_f64", alCons("rt_cstr_to_num", r1)))) }()
@@ -18992,7 +19209,7 @@ func xaAirM4bSelectRtRawPrep(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any,
 	} else {
 		er0 := xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, nil)
 		extraRoots := func() any { if alTruthy(hasQuosP) { return alCons("rt_b_cons", alCons("rt_b_map_from_pairs", alCons("rt_b_f64", alCons("rt_cstr_to_num", er0)))) }; return er0 }()
-		roots := xaAirM4bUnbackedJitRoots(uRefs, bcloRefs0, extraRoots)
+		roots := func() any { if alTruthy(xaAirM4bMainExportP(cmod0b)) { return extraRoots }; return xaAirM4bUnbackedJitRoots(uRefs, bcloRefs0, extraRoots) }()
 		fast := func() any { if ((index == nil) || alTruthy(xaCmodSandboxP(cmod0b))) { return nil }; return xaAirM4bSelectRtTmpl(index, uRefs, roots, bcloTbl, prep) }()
 		if (!(fast == nil)) {
 			return fast
@@ -19085,12 +19302,13 @@ func xaAirM4bStage2RtPrep(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any, ha
 	rtData := nth(0, raw)
 	rtRforms := nth(1, raw)
 	rtFnLblMap := nth(3, raw)
+	cliMainP := alAnd((!alTruthy(usesJitP)), func() any { return xaAirM4bMainExportP(cmod0b) })
 	sst1a := func() any {
-		if ((!(prep == nil)) && (!alTruthy(jitNoteP))) {
+		if ((!(prep == nil)) && (!alTruthy(jitNoteP)) && alEqual(cliMainP, alAt(prep, 6))) {
 			return alAt(prep, 0)
 		} else {
 			return xaStreamAddIr(
-				xaAirM4bTrampolineIr(),
+				xaAirM4bTrampolineIrOpts(cliMainP),
 				4194304,
 				xaStreamNew(
 					func() any { if alTruthy(jitNoteP) { return xaElfAirJitCodeOff() }; return 176 }(),
@@ -19867,8 +20085,8 @@ func xaAirM4bChkWaveWorker(task any) any {
 // after the wave: the trampoline stream at the static code offset, the parsed non-PAL portable data records with their
 // builtin closures, the builtin closures of a module's data and quotes and of AIR data, the template index and the
 // template reachability closure of the roots every static ELF keeps (nil without complete templates). Transferring
-// them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil).
-// Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index).
+// them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil cli-main-p).
+// Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index cli-main-p).
 func xaAirM4bRtPrep(task any) any {
 	return xaAirM4bRtPrepIndex(task, xaCompTmplIndex(xaAirM4bTmplTexts()))
 }
@@ -19877,11 +20095,12 @@ func xaAirM4bRtPrep(task any) any {
 func xaAirM4bRtPrepIndex(task any, index any) any {
 	cmodp := nth(0, task)
 	md := nth(1, task)
+	cliMainP := nth(2, task)
 	bcloTbl := xaAirRtBcloTable()
 	pal := xaAirRtPalData()
 	li := xaAirM4bTmplLinkInfo(index, 0, nil, map[any]any{})
 	return []any{
-		xaStreamAddIr(xaAirM4bTrampolineIr(), 4194304, xaStreamNew(176, nil)),
+		xaStreamAddIr(xaAirM4bTrampolineIrOpts(cliMainP), 4194304, xaStreamNew(176, nil)),
 		xaAirRtStaticDataItems(xaAirRtFullDataFormsPal(pal), xaAirM4bStaticPalLabels(pal), bcloTbl, nil),
 		func() any { if (cmodp == nil) { return nil }; return xaAirRtCollectBcloRefs(nil, cmodp) }(),
 		func() any { if (md == nil) { return nil }; return reverse(alTail(xaAirRtScanSexpBclos(md, bcloTbl, map[any]any{}, nil))) }(),
@@ -19900,6 +20119,7 @@ func xaAirM4bRtPrepIndex(task any, index any) any {
 			}
 		}(),
 		index,
+		cliMainP,
 	}
 }
 
@@ -20125,7 +20345,7 @@ func xaAirM4bFinishHmodPar(cmod0 any, topFn any, prof any, hfuncs any, modData a
 				}
 			}(),
 		)
-		wave := xaAirM4bPmapFused(allTasks, alSym("hfn"), chk, []any{nil, modData})
+		wave := xaAirM4bPmapFused(allTasks, alSym("hfn"), chk, []any{nil, modData, xaAirM4bMainExportP(cmodp)})
 		rawVec := alHead(wave)
 		prep := alTail(wave)
 		topRaw := func() any { if alTruthy(hasTop) { return alAt(rawVec, kUser) }; return nil }()
@@ -20377,7 +20597,7 @@ func xaCompileAirM4bCmodElfPlan(cmod0 any, prof any, chk any) any {
 						}
 					}(),
 				)
-				wave := xaAirM4bPmapFused(allTasks, alSym("def"), chk, []any{cmodp, nil})
+				wave := xaAirM4bPmapFused(allTasks, alSym("def"), chk, []any{cmodp, nil, xaAirM4bMainExportP(cmodp)})
 				rawVec := alHead(wave)
 				prep := alTail(wave)
 				topRaw := func() any { if alTruthy(hasTop) { return alAt(rawVec, kUser) }; return nil }()
@@ -20518,7 +20738,7 @@ func xaAirM4bFinishHmod(cmod0 any, topFn any, prof any, inlineP any, noInl any, 
 	sstf := alTail(ipr)
 	bcloRefsF := func() any { if alTruthy(usesJitP) { return bcloRefs }; return xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(nil, modf)) }()
 	rtdata := xaAirM4bRtDataOpts(bcloRefsF, jitSyms)
-	udata := xaBuildUserData(modf)
+	udata := xaBuildUserDataPooled(modf)
 	return xaStreamFinishElfOpts(
 		sstf,
 		rtdata,
@@ -20685,7 +20905,7 @@ func xaAirPrepCmodMt(forms any, capsStr any, shk any, o2 any, contracts any, tcM
 		},
 	)
 	pforms := xaPrepFormsOpts(uforms, needEmbed, nil)
-	stdRoots0a := xaAirStdRoots(true, hmask, nil)
+	stdRoots0a := xaAirStdRoots(true, func() any { if alTruthy(shk) { return 0 }; return hmask }(), nil)
 	stdRoots0 := func() any { if alTruthy(needsPlp) { return alCons("xa-std-proper-list-p", stdRoots0a) }; return stdRoots0a }()
 	mod0a := xaCmodNew()
 	xcmo2 := []any{o2, nil, nil, cflags}
@@ -20738,7 +20958,7 @@ func xaObjRtExtraRoots(libP any, hasFfiP any, bcloFlbls any) any {
 		"rt_pal_exit",
 	}
 	ffiRoots := func() any {
-		if (alTruthy(libP) || alTruthy(hasFfiP)) {
+		if alTruthy(hasFfiP) {
 			return []any{
 				"rt_ffi_i64_to_val",
 				"rt_ffi_u64_to_val",
@@ -20772,6 +20992,8 @@ func xaObjRtExtraRoots(libP any, hasFfiP any, bcloFlbls any) any {
 				"rt_lib_last_error",
 				"rt_lib_init_globals_on_tc",
 				"rt_lib_tc_destroy",
+				"rt_ffi_cleanup_unwind",
+				"rt_ffi_set_last_err_val",
 			}
 		} else {
 			return []any{"rt_init_main_tc"}
@@ -21333,7 +21555,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	bcloRefs1 := xaAirM4bMergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod0))
 	rtModData := xaAirModData(rtMod)
 	rtDm := xaAirBuildDataMapLoop(rtModData, map[any]any{})
-	cmod1 := xaAirPreinternDataLoop(rtModData, cmod0)
+	cmod1 := cmod0
 	ur := xaObjX64CompileFnsTd(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, tgtDesc, nil)
 	cmod2 := alHead(ur)
 	uIrs := alTail(ur)
@@ -21387,7 +21609,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		49,
 	)
 	rtBssLabels := alTail(alTail(rtSplit))
-	udata0 := xaBuildUserData(modf)
+	udata0 := xaBuildUserDataPooled(modf)
 	udata := func() any { if alTruthy(saSlotsP) { return xaAppendFast(udata0, xaObjX64SaAnchorData()) }; return udata0 }()
 	ncode := xaNormInsts(codeAll)
 	ndata := xaNormInsts(xaAppendFast(alHead(rtSplit), udata))
@@ -21468,7 +21690,7 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
 	cbs := xaFfiCollectCallbacks(cmod0)
 	hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
-	usesJitP := xaAirRtModUsesJitP(lmod)
+	usesJitP := xaAirM4bModUsesJitP(lmod, bcloRefs0)
 	extraRoots := xaObjA64JitRoots(
 		usesJitP,
 		xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsFor(cmod0, libP, hasFfi, bcloFlbls)),
@@ -21479,7 +21701,7 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	bcloRefs1 := xaBeA64MergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod0))
 	rtModData := xaAirModData(rtMod)
 	rtDm := xaBeA64BuildDataMapLoop(rtModData, map[any]any{})
-	cmod1 := xaAirPreinternDataLoop(rtModData, cmod0)
+	cmod1 := cmod0
 	raTgt := xaAirRaTargetA64()
 	ur := xaObjA64CompileFns(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, nil)
 	cmod2 := alHead(ur)
@@ -21537,7 +21759,7 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		},
 		nil,
 	)
-	udata0 := xaBeA64X86dataToA64Loop(xaBuildUserData(modf), nil)
+	udata0 := xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), nil)
 	udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjA64SaAnchorData()) }; return udata0 }()
 	rtDataPal := xaBeA64RtDataPal(appleP)
 	jitSyms := xaObjA64JitSyms(
