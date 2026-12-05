@@ -180,11 +180,42 @@
       h
       (hash-tensor-list (num/hash120-mix-id h (tensor-id (car ts))) (cdr ts))))
 
+  ;; Reuses the immutable hash prefix for common op names without changing any tensor IDs.
+  ;; Each literal is (num/hash120-mix-str (num/hash120-mix-str (num/hash120-init) "op") name).
+  (def- op-hash-prefix ((op sym)) -> Id120
+    (cond
+      ((eq op 'mul) '(71340002108792346 . 126079771770430865))
+      ((eq op 'add) '(74549981762811292 . 137214390597054673))
+      ((eq op 'expand) '(449499818117519135 . 988562136797145305))
+      ((eq op 'fill) '(728730461813989828 . 945758061467582457))
+      ((eq op 'cast) '(279473533063025512 . 32741238378790666))
+      ((eq op 'sub) '(270779861733770222 . 800105882187307877))
+      ((eq op 'sum) '(990806454860850494 . 749005094369301506))
+      ((eq op 'div) '(888827458135503973 . 905968333940317851))
+      ((eq op 'reshape) '(1100824407579131525 . 106645512115379905))
+      ((eq op 'transpose) '(848985340242267177 . 742687529958024472))
+      ((eq op 'contiguous) '(1048365121855531896 . 144492544716163081))
+      ((eq op 'matmul) '(564689652256504461 . 722266884348303794))
+      ((eq op 'slice) '(700402569535640501 . 1017021715058637995))
+      ((eq op 'reduce-max) '(389716596647865942 . 55481114629122006))
+      ((eq op 'tanh) '(480024761761050528 . 833339174960039870))
+      ((eq op 'rsqrt) '(577885368957686891 . 528747882332052848))
+      ((eq op 'exp) '(157547103938837023 . 839660551230317042))
+      ((eq op 'sqrt) '(734319495440775520 . 14011286589791163))
+      ((eq op 'gather) '(577084636508691071 . 483753341607544876))
+      ((eq op 'where) '(314515506623954593 . 180510819240836459))
+      ((eq op 'bmm) '(64180473355996093 . 352500231875403991))
+      ((eq op 'concat) '(816505400119732495 . 185227641215217918))
+      ((eq op 'arange) '(888779763891197522 . 1114543122358378423))
+      ((eq op 'permute) '(60366154348691316 . 823488860576959503))
+      ((eq op 'gelu) '(921480560335590304 . 547505659514194571))
+      ((eq op 'silu) '(1047387540200537558 . 370989920421617))
+      ((eq op 'relu) '(511961787090273056 . 1080351236398512001))
+      (t (num/hash120-mix-str '(254461368352339318 . 276529672599032204) (str op)))))
+
   ;; Computes a 120-bit content address from the operation, inputs, and canonical attrs.
   (def hash-op-id ((op-sym sym) (inputs (list Tensor)) (attrs any)) -> Id120
-    ;; (num/hash120-mix-str (num/hash120-init) "op"), precomputed once for all nodes.
-    (let* ((h0 (cons 254461368352339318 276529672599032204))
-           (h1 (num/hash120-mix-str h0 (str op-sym)))
+    (let* ((h1 (op-hash-prefix op-sym))
            (h2 (num/hash120-mix-int h1 (length inputs)))
            (h3 (hash-tensor-list h2 inputs)))
       (hash-any h3 attrs)))

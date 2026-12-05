@@ -175,8 +175,20 @@
       (and (eq (ten/tensor-dtype (car step)) 'f16)
            (close-p (scalar (car step)) 1.860009999 5e-4)))))
 
+;; Checks the hot intrinsic IDs against the uncached hash, including an extension symbol.
+(def- test-op-hash-prefixes ((ops (list sym))) -> bool
+  (if (null ops)
+    t
+    (let* ((op (car ops))
+           (prefix (num/hash120-mix-str (num/hash120-mix-str (num/hash120-init) "op") (str op)))
+           (expected (num/hash120-mix-int (num/hash120-mix-int prefix 0) 0)))
+      (check (cat "unchanged tensor op ID: " (str op)) (equal (ten/hash-op-id op nil nil) expected))
+      (test-op-hash-prefixes (cdr ops)))))
+
 ;; Runs the pure numerical contracts under the same backends as the other ML tests.
 (def main () -> str
+  (test-op-hash-prefixes '(mul add expand fill cast sub sum div reshape transpose contiguous matmul slice
+                            reduce-max tanh rsqrt exp sqrt gather where bmm concat arange permute gelu silu relu custom-op))
   (test-cross-entropy)
   (test-clipping)
   (test-empty-clipping)

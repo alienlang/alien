@@ -230,5 +230,5 @@
   (test-ws)
   (test-h2)
   (test-ets)
-  (print "t55_acr_proto_hotpath PASS")
+  (print "PASS t55_acr_proto_hotpath")
   0)

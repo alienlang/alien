@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 2460 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 2461 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -4441,6 +4441,8 @@ pub fn xa_cc_mut_finish_call(hn: Val, pvals: Val, env: Val, mut_: Val, kstk: Val
             if (tidx >= 0) {
                 let tp = nth(tidx, pvals);
                 xa_cc_mut_cont(tp, xa_cc_mut_mark(tp, mut_), kstk, state)
+            } else if ((bhn == "send") && (xa_list_len(pvals) == 2)) {
+                xa_cc_mut_cont(None, xa_cc_mut_mark(nth(1, pvals), mut_), kstk, state)
             } else {
                 xa_cc_mut_cont(None, mut_, kstk, state)
             }
@@ -8034,7 +8036,9 @@ pub fn xa_mac_recv_stash_expr(qsym: Val, sksym: Val) -> Val {
 }
 
 /// Wraps a `recv-match` `:when` guard: installs the skipped, peeked and remaining stash envelopes in `TLS[65480]` FIFO
-/// order (enveloping an MPSC message once), then reconciles the post-guard stash purely by envelope identity.
+/// order (enveloping an MPSC message once), then reconciles the post-guard stash purely by envelope identity. The
+/// installed view is cached in the view symbol (rsyms 10) and reused while it stays exact (skipping a message keeps
+/// its content), so a scan of N messages whose guards all run builds the view once instead of N times.
 pub fn xa_mac_recv_guard_wrap(rguard: Val, rsyms: Val, gid: Val) -> Val {
     let mgsym = nth(0, rsyms);
     let qsym = nth(1, rsyms);
@@ -8042,6 +8046,7 @@ pub fn xa_mac_recv_guard_wrap(rguard: Val, rsyms: Val, gid: Val) -> Val {
     let stlsym = nth(5, rsyms);
     let q0oksym = nth(7, rsyms);
     let mesym = nth(9, rsyms);
+    let vwsym = nth(10, rsyms);
     let g0 = xa_mac_gensym(gid);
     let accsym = head(g0);
     let g1 = xa_mac_gensym(tail(g0));
@@ -8076,6 +8081,7 @@ pub fn xa_mac_recv_guard_wrap(rguard: Val, rsyms: Val, gid: Val) -> Val {
         sym("let"),
         vec![vec![sfsym, savedsym], vec![cursym, postsym], vec![nsksym, None]],
         vec![sym("__xa_setq"), q0oksym, None],
+        vec![sym("__xa_setq"), vwsym, None],
         vec![
             sym("__xa_while"),
             vec![
@@ -8112,7 +8118,12 @@ pub fn xa_mac_recv_guard_wrap(rguard: Val, rsyms: Val, gid: Val) -> Val {
         vec![sym("if"), mesym, None, vec![sym("__xa_setq"), mesym, vec![sym("__xa_b_cons"), mgsym, None]]],
         vec![
             sym("let"),
-            vec![vec![savedsym, build_saved]],
+            vec![
+                vec![
+                    savedsym,
+                    vec![sym("progn"), vec![sym("if"), vwsym, None, vec![sym("__xa_setq"), vwsym, build_saved]], vwsym]
+                ]
+            ],
             vec![sym("__xa_recv_stash_put"), savedsym],
             vec![
                 sym("let"),
@@ -8281,6 +8292,57 @@ pub fn xa_mac_recv_clauses_loop(rcls: Val, rsyms: Val, any_g: Val, allow_adt: Va
     }
 }
 
+/// Emits the guarded `recv-match` mailbox drain run after each blocking pull: it invalidates the cached guard view and
+/// moves up to 64 + (messages drained so far) further already-queued messages into the scan queue as envelopes, so the
+/// view is rebuilt once per batch rather than once per message. Draining stops at an empty mailbox (never blocks).
+pub fn xa_mac_recv_drain_exprs(qsym: Val, q0oksym: Val, vwsym: Val, dtsym: Val, dasym: Val, dcsym: Val, dmsym: Val, dgsym: Val) -> Val {
+    vec![
+        vec![sym("__xa_setq"), vwsym, None],
+        vec![
+            sym("let"),
+            vec![vec![dasym, None], vec![dcsym, 0], vec![dmsym, true]],
+            vec![
+                sym("__xa_while"),
+                dmsym,
+                vec![
+                    sym("if"),
+                    vec![sym("__xa_b_fx<"), dcsym, vec![sym("__xa_b_fx+"), dtsym, 64]],
+                    vec![
+                        sym("let"),
+                        vec![vec![dgsym, vec![sym("__xa_recv_mbox_raw"), 0]]],
+                        vec![
+                            sym("if"),
+                            vec![sym("__xa_b_null"), dgsym],
+                            vec![sym("__xa_setq"), dmsym, None],
+                            vec![
+                                sym("progn"),
+                                vec![
+                                    sym("__xa_setq"),
+                                    dasym,
+                                    vec![sym("__xa_b_cons"), vec![sym("__xa_b_cons"), vec![sym("__xa_b_cdr"), dgsym], None], dasym]
+                                ],
+                                vec![sym("__xa_setq"), dcsym, vec![sym("__xa_b_fx+"), dcsym, 1]]
+                            ]
+                        ]
+                    ],
+                    vec![sym("__xa_setq"), dmsym, None]
+                ]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("__xa_b_null"), dasym],
+                None,
+                vec![
+                    sym("progn"),
+                    vec![sym("__xa_setq"), qsym, vec![sym("__xa_b_reverse"), dasym]],
+                    vec![sym("__xa_setq"), q0oksym, None],
+                    vec![sym("__xa_setq"), dtsym, vec![sym("__xa_b_fx+"), dtsym, dcsym]]
+                ]
+            ]
+        ]
+    ]
+}
+
 /// Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop with TCO: clause bodies execute in tail
 /// position after the loop via arm-index dispatch, enabling self-recursive actor loops without stack overflow.
 pub fn xa_mac_expand_recv_match(rws: Val, stbl: Val, gid: Val) -> Val {
@@ -8320,10 +8382,22 @@ pub fn xa_mac_expand_recv_match(rws: Val, stbl: Val, gid: Val) -> Val {
     let stlsym = head(g11);
     let g12 = xa_mac_gensym(tail(g11));
     let mesym = head(g12);
-    let rsyms = vec![mgsym, qsym, sksym, rssym, dnsym, stlsym, q0sym, q0oksym, fromqsym, mesym];
-    let cr = xa_mac_recv_clauses_loop(reverse(pcls), rsyms, any_g, allow_adt, stbl, tail(g12), None, 1, None, None);
+    let g13 = (if al_truthy(any_g) { xa_mac_gensym(tail(g12)) } else { g12 });
+    let vwsym = (if al_truthy(any_g) { head(g13) } else { None });
+    let rsyms = vec![mgsym, qsym, sksym, rssym, dnsym, stlsym, q0sym, q0oksym, fromqsym, mesym, vwsym];
+    let cr = xa_mac_recv_clauses_loop(reverse(pcls), rsyms, any_g, allow_adt, stbl, tail(g13), None, 1, None, None);
     let match_expr = head(cr);
-    let gid_f = nth(1, cr);
+    let gd0 = (if al_truthy(any_g) { xa_mac_gensym(nth(1, cr)) } else { None });
+    let dtsym = (if al_truthy(any_g) { head(gd0) } else { None });
+    let gd1 = (if al_truthy(any_g) { xa_mac_gensym(tail(gd0)) } else { None });
+    let dasym = (if al_truthy(any_g) { head(gd1) } else { None });
+    let gd2 = (if al_truthy(any_g) { xa_mac_gensym(tail(gd1)) } else { None });
+    let dcsym = (if al_truthy(any_g) { head(gd2) } else { None });
+    let gd3 = (if al_truthy(any_g) { xa_mac_gensym(tail(gd2)) } else { None });
+    let dmsym = (if al_truthy(any_g) { head(gd3) } else { None });
+    let gd4 = (if al_truthy(any_g) { xa_mac_gensym(tail(gd3)) } else { None });
+    let dgsym = (if al_truthy(any_g) { head(gd4) } else { None });
+    let gid_f = (if al_truthy(any_g) { tail(gd4) } else { nth(1, cr) });
     let dispatch_info = nth(2, cr);
     let capture_bnds = nth(3, cr);
     let ams = (if al_truthy(hasafter) { head(aspec) } else { None });
@@ -8364,14 +8438,21 @@ pub fn xa_mac_expand_recv_match(rws: Val, stbl: Val, gid: Val) -> Val {
                 sym("if"),
                 vec![sym("__xa_b_null"), gotsym],
                 to_act,
-                vec![
-                    sym("progn"),
-                    vec![sym("__xa_setq"), mgsym, vec![sym("__xa_b_cdr"), gotsym]],
-                    vec![sym("__xa_setq"), mesym, None],
-                    vec![sym("__xa_setq"), fromqsym, None],
-                    vec![sym("__xa_setq"), stlsym, None],
-                    vec![sym("__xa_setq"), hvsym, true]
-                ]
+                xa_append_fast(
+                    vec![
+                        sym("progn"),
+                        vec![sym("__xa_setq"), mgsym, vec![sym("__xa_b_cdr"), gotsym]],
+                        vec![sym("__xa_setq"), mesym, None],
+                        vec![sym("__xa_setq"), fromqsym, None],
+                        vec![sym("__xa_setq"), stlsym, None],
+                        vec![sym("__xa_setq"), hvsym, true]
+                    ],
+                    if al_truthy(any_g) {
+                        xa_mac_recv_drain_exprs(qsym, q0oksym, vwsym, dtsym, dasym, dcsym, dmsym, dgsym)
+                    } else {
+                        None
+                    }
+                )
             ]
         ]
     ];
@@ -8424,7 +8505,10 @@ pub fn xa_mac_expand_recv_match(rws: Val, stbl: Val, gid: Val) -> Val {
                     vec![mesym, None],
                     vec![stlsym, None]
                 ],
-                capture_bnds
+                xa_append_fast(
+                    (if al_truthy(any_g) { vec![vec![vwsym, q0sym], vec![dtsym, 0]] } else { None }),
+                    capture_bnds
+                )
             ),
             wloop,
             dispatch

@@ -334,6 +334,7 @@ pub fn xa_acr_links_routines() -> Val {
                                                         vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("target")], 16], 4],
                                                         vec![
                                                             sym("progn"),
+                                                            vec![sym("call-void"), "rt_acr_timer_remove_locked", sym("w"), sym("target")],
                                                             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("target")], 16, 0],
                                                             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("target")], 128, 0],
                                                             vec![sym("call-void"), "rt_acr_runq_push_locked", sym("w"), sym("target")],

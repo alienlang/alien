@@ -2357,6 +2357,18 @@ static bool rt_plan_cg_sig_match(const RtCompiledPlan *pl,
     return true;
 }
 
+/* PLAN_RUN is serialized by the dispatcher. Keep the infrequently used CUDA
+ * capture scratch on the heap for reuse across runs, not in each RPC frame. */
+typedef struct {
+    RtSlot in_slots[RT_PLAN_MAX_IO];
+    RtSlot *in_slot_ptrs[RT_PLAN_MAX_IO];
+    int detached_for_reg[RT_PLAN_MAX_OPS];
+    bool is_out[RT_PLAN_MAX_OPS];
+} RtPlanCaptureScratch;
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
 static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, int ntoks) {
     /* V1 <req_id> PLAN_RUN <plan_id> <ni> [in_h...] <nd> [don_h...] */
     if (ntoks < 6) {
@@ -2377,6 +2389,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     }
     /* The daemon's dispatcher serializes invocations; no worker reads scratch outside this call. */
     static RtSlot *in_slots[RT_PLAN_MAX_IO];
+    static uint64_t out_hs[RT_PLAN_MAX_IO];
     for (uint64_t i = 0; i < ni; ++i) {
         uint64_t h;
         if (!rt_parse_u64(toks[5 + i], &h) || !(in_slots[i] = rt_lookup_handle(st, h))) {
@@ -2417,7 +2430,6 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     if (st->is_cuda && st->cu.loaded && pl->cgraph_enable && !pl->cg_disabled &&
         rt_plan_cg_sig_match(pl, in_slots, (int)ni) &&
         rt_plan_ref_handles_live(st, pl)) {
-        uint64_t fresh_out_h[RT_PLAN_MAX_IO] = {0};
         int n_alloced = 0;
         for (int i = 0; i < pl->cg_n_in; ++i) {
             RtSlot *in_s = in_slots[i];
@@ -2430,7 +2442,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
         if (st->cu.cuGraphLaunch(pl->cg_exec, st->cu.stream) != CUDA_SUCCESS) goto cg_replay_fail;
         for (int j = 0; j < pl->cg_n_out; ++j) {
             int oslot = rt_alloc_slot(st, pl->cg_out_dtype[j], pl->cg_out_numel[j],
-                                      &fresh_out_h[j], errbuf, sizeof(errbuf));
+                                      &out_hs[j], errbuf, sizeof(errbuf));
             if (oslot < 0) { strcpy(errcode, "ERR_OOM"); goto cg_replay_fail; }
             n_alloced = j + 1;
             if (pl->cg_out_nbytes[j] > 0 &&
@@ -2442,10 +2454,10 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
         if (rt_cuda_sync(st) != CUDA_SUCCESS) { strcpy(errcode, "ERR_CUDA"); goto cg_replay_fail; }
         if (nd) {
             for (int j = 0; j < pl->cg_n_out; ++j) {
-                int slot = rt_handle_slot(fresh_out_h[j]);
+                int slot = rt_handle_slot(out_hs[j]);
                 if (donate_bits[slot / 64] & (UINT64_C(1) << (slot % 64))) {
                     for (int k = 0; k < pl->cg_n_out; ++k)
-                        if (fresh_out_h[k]) rt_free_slot_idx(st, rt_handle_slot(fresh_out_h[k]));
+                        if (out_hs[k]) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
                     send_err(fd, req_id, pl->n_ops, "ERR_INVALID_ARG", "donate handle aliases plan output");
                     return;
                 }
@@ -2453,14 +2465,14 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
             for (uint64_t d = 0; d < nd; ++d) rt_free_slot_idx(st, donate_slots[d]);
         }
         pl->cg_replays++;
-        rt_plan_send_outputs(st, fd, req_id, fresh_out_h, pl->cg_n_out);
+        rt_plan_send_outputs(st, fd, req_id, out_hs, pl->cg_n_out);
         return;
 cg_replay_fail:
         /* Sync any pending async work before releasing fresh output slots back to
          * the pool (the launcher/copy that failed may still have in-flight ops). */
         (void)rt_cuda_sync(st);
         for (int k = 0; k < n_alloced; ++k)
-            if (fresh_out_h[k]) rt_free_slot_idx(st, rt_handle_slot(fresh_out_h[k]));
+            if (out_hs[k]) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
         rt_plan_cg_destroy(st, pl);
         pl->cg_disabled = true;
         /* Fall through to eager/capture path. */
@@ -2476,13 +2488,14 @@ cg_replay_fail:
     bool do_capture = (st->is_cuda && st->cu.loaded && pl->cgraph_enable && !pl->cg_disabled &&
                        rt_cgraph_supported(st) && pl->n_ops <= RT_MAX_POOL);
     bool capture_active = false;
-    /* Synthetic input slots (CRITICAL-2 fix): during capture we never mutate caller
-     * slots. Each cg_in_slot_ptrs[i] points at its own cg_in_slots_storage[i] so
-     * aliasing caller inputs (e.g. in_h[0] == in_h[1] for mul(x, x)) still resolve
-     * to distinct per-input persistent dev_ptrs. */
-    RtSlot cg_in_slots_storage[RT_PLAN_MAX_IO];
-    RtSlot *cg_in_slot_ptrs[RT_PLAN_MAX_IO];
+    static RtPlanCaptureScratch *plan_capture_scratch;
     RtSlot *const *cg_in_slot_ptrs_for_exec = NULL;
+
+    if (do_capture && !plan_capture_scratch) {
+        plan_capture_scratch = malloc(sizeof(*plan_capture_scratch));
+        /* Capture is optional. On OOM, run eagerly without touching capture state. */
+        if (!plan_capture_scratch) do_capture = false;
+    }
 
     if (do_capture) {
         /* CRITICAL-4: pre-load the PTX module OUTSIDE capture. Real NVIDIA driver
@@ -2570,23 +2583,21 @@ cg_replay_fail:
             }
             if (!warm_ok || st->poisoned) prep_ok = false;
         }
-        /* Build synthetic per-input RtSlot entries pointing at pl->cg_in_bufs so
-         * captured kernel params reference the persistent input buffers (replayable
-         * with fresh caller data) WITHOUT mutating any caller slot. */
+        /* Use a separate synthetic slot for every input position, even if caller
+         * handles alias. Captured params must refer to that position's persistent buffer. */
         if (prep_ok) {
-            memset(cg_in_slots_storage, 0, sizeof(cg_in_slots_storage));
             for (int i = 0; i < (int)ni; ++i) {
-                RtSlot *in_s = in_slots[i];
-                cg_in_slots_storage[i] = *in_s;
-                cg_in_slots_storage[i].dev_ptr = pl->cg_in_bufs[i].dev_ptr;
-                cg_in_slots_storage[i].alloc_bytes = pl->cg_in_bufs[i].alloc_bytes;
-                cg_in_slots_storage[i].host_ptr = NULL;
-                cg_in_slots_storage[i].is_cuda = true;
-                cg_in_slots_storage[i].in_use = true;
-                cg_in_slot_ptrs[i] = &cg_in_slots_storage[i];
+                RtSlot *s = &plan_capture_scratch->in_slots[i];
+                *s = *in_slots[i];
+                s->dev_ptr = pl->cg_in_bufs[i].dev_ptr;
+                s->alloc_bytes = pl->cg_in_bufs[i].alloc_bytes;
+                s->host_ptr = NULL;
+                s->is_cuda = true;
+                s->in_use = true;
+                plan_capture_scratch->in_slot_ptrs[i] = s;
             }
-            for (int i = (int)ni; i < RT_PLAN_MAX_IO; ++i) cg_in_slot_ptrs[i] = NULL;
-            cg_in_slot_ptrs_for_exec = cg_in_slot_ptrs;
+            for (int i = (int)ni; i < RT_PLAN_MAX_IO; ++i) plan_capture_scratch->in_slot_ptrs[i] = NULL;
+            cg_in_slot_ptrs_for_exec = plan_capture_scratch->in_slot_ptrs;
         }
         if (prep_ok && st->cu.cuStreamBeginCapture_v2(st->cu.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) == CUDA_SUCCESS) {
             st->cu.is_capturing = true;
@@ -2708,10 +2719,10 @@ cg_replay_fail:
          * entries name the same reg (duplicate out_regs), only the first detaches
          * the slot and the rest copy the same dev_ptr/alloc without a double-free
          * (tracked via cg_out_owned[]). */
-        bool is_out[RT_PLAN_MAX_OPS];
-        memset(is_out, 0, sizeof(bool) * (size_t)pl->n_ops);
+        bool *is_out = plan_capture_scratch->is_out;
+        memset(is_out, 0, sizeof(*is_out) * (size_t)pl->n_ops);
         for (int j = 0; j < pl->n_outputs; ++j) is_out[pl->out_regs[j]] = true;
-        int detached_for_reg[RT_PLAN_MAX_OPS];
+        int *detached_for_reg = plan_capture_scratch->detached_for_reg;
         for (int i = 0; i < pl->n_ops; ++i) detached_for_reg[i] = -1;
         for (int j = 0; j < pl->n_outputs; ++j) {
             int ri = pl->out_regs[j];
@@ -2769,7 +2780,6 @@ cg_replay_fail:
             goto plan_failed;
         }
         /* Allocate fresh output slots and D2D copy cg_out_bufs -> fresh. */
-        uint64_t fresh_out_h[RT_PLAN_MAX_IO] = {0};
         int n_alloced = 0;
         for (int j = 0; j < pl->cg_n_out; ++j) {
             /* Duplicate out_regs share a source buffer, so compute each fresh slot
@@ -2782,11 +2792,11 @@ cg_replay_fail:
                 }
             }
             int oslot = rt_alloc_slot(st, pl->cg_out_dtype[j], pl->cg_out_numel[j],
-                                      &fresh_out_h[j], errbuf, sizeof(errbuf));
+                                      &out_hs[j], errbuf, sizeof(errbuf));
             if (oslot < 0) {
                 /* MEDIUM-4 fix: sync before pooling fresh buffers back after an error. */
                 (void)rt_cuda_sync(st);
-                for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(fresh_out_h[k]));
+                for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
                 failed_at = pl->n_ops; strcpy(errcode, "ERR_OOM");
                 goto plan_failed;
             }
@@ -2795,29 +2805,29 @@ cg_replay_fail:
                 st->cu.cuMemcpyDtoDAsync_v2(st->slots[oslot].dev_ptr, pl->cg_out_bufs[src].dev_ptr,
                                             pl->cg_out_nbytes[j], st->cu.stream) != CUDA_SUCCESS) {
                 (void)rt_cuda_sync(st);
-                for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(fresh_out_h[k]));
+                for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
                 failed_at = pl->n_ops; strcpy(errcode, "ERR_CUDA");
                 goto plan_failed;
             }
         }
         if (rt_cuda_sync(st) != CUDA_SUCCESS) {
-            for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(fresh_out_h[k]));
+            for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
             failed_at = pl->n_ops; strcpy(errcode, "ERR_CUDA");
             goto plan_failed;
         }
         if (nd) {
             for (int j = 0; j < pl->cg_n_out; ++j) {
-                int slot = rt_handle_slot(fresh_out_h[j]);
+                int slot = rt_handle_slot(out_hs[j]);
                 if (donate_bits[slot / 64] & (UINT64_C(1) << (slot % 64))) {
                     for (int k = 0; k < pl->cg_n_out; ++k)
-                        if (fresh_out_h[k]) rt_free_slot_idx(st, rt_handle_slot(fresh_out_h[k]));
+                        if (out_hs[k]) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
                     send_err(fd, req_id, pl->n_ops, "ERR_INVALID_ARG", "donate handle aliases plan output");
                     return;
                 }
             }
             for (uint64_t d = 0; d < nd; ++d) rt_free_slot_idx(st, donate_slots[d]);
         }
-        rt_plan_send_outputs(st, fd, req_id, fresh_out_h, pl->cg_n_out);
+        rt_plan_send_outputs(st, fd, req_id, out_hs, pl->cg_n_out);
         return;
     }
 
@@ -2883,8 +2893,7 @@ cg_replay_fail:
         strcpy(errcode, "ERR_SESSION_POISONED");
         goto plan_failed;
     }
-    uint64_t eager_out_h[RT_PLAN_MAX_IO] = {0};
-    for (int i = 0; i < pl->n_outputs; ++i) eager_out_h[i] = reg_h[pl->out_regs[i]];
+    for (int i = 0; i < pl->n_outputs; ++i) out_hs[i] = reg_h[pl->out_regs[i]];
     /* CR1-W2 begin */
     pl->run_count++;
     /* CR1-W2 end */
@@ -2916,7 +2925,7 @@ cg_replay_fail:
         }
     }
     /* CR1-W3 end */
-    rt_plan_send_outputs(st, fd, req_id, eager_out_h, pl->n_outputs);
+    rt_plan_send_outputs(st, fd, req_id, out_hs, pl->n_outputs);
     return;
 
 plan_failed:
