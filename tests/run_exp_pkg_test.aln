@@ -2,7 +2,9 @@
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
 ;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath]
 ;;;   (default: all)
-;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path
+;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
+;;;         and the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
+;;;         exp.jsonl, exp.jsonrpc and exp.lsp case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2)
 ;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
 ;;;   pure  exp.str/exp.sjson/exp.cli suite (--caps none), their raising-path regressions, the round-24
 ;;;         exp.str/exp.bench typed-surface regressions, the exp.prof profiler/flamegraph suite (--strict-types), and
@@ -192,8 +194,9 @@
 (def all-modes ()
   (list 'o1 'o2 'o1gc 'o2gc))
 
-;; Section pkg: exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc in every mode plus Lean 4 extraction of exp.path.
-(def run-pkg (repo-dir alien tmp-dir tally) (!io !exec)
+;; Section pkg: exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc in every mode, Lean 4 extraction of exp.path, and
+;; the escape-heavy JSON codec heap bound (each tests/exp_json_mem_test.aln case in its own process, PEAK_LIVE <= 96 MiB).
+(def run-pkg (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-modes repo-dir alien "exp_pkg --caps none" "tests/exp_pkg_test.aln" (list "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "exp_sse_jsonrpc --caps none" "tests/exp_sse_jsonrpc_test.aln" (list "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
@@ -204,7 +207,9 @@
       "exp.path Lean 4 extraction (--lean)"
       (list alien "--lib-dir" "lib" "--file" "lib/exp/path.aln" "--lean" "--lean-out" (sh/path-join tmp-dir "path.lean"))
       nil
-      nil)))
+      nil)
+    (run-peak-live-cases repo-dir alien tmp-dir "exp_json_mem" "tests/exp_json_mem_test.aln" (list "--caps" "none")
+      (json-mem-cases) "JSON_MEM_OK" 100663296 (list 'o1 'o2))))
 
 ;; Section fs: exp.fs_safe live suite and the round-18 exp.sh/exp.testkit regressions, in every mode.
 (def run-fs (repo-dir alien tally) (!io !exec)
@@ -791,6 +796,51 @@
           (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)))
       (run-peak-live-modes repo-dir alien label file extra marker max-live (cdr modes)
                            (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
+
+;; Runs case function fn of the built binary bin with --gc-stats in a fresh process, requiring exit 0, marker, and a
+;; positive PEAK_LIVE of at most max-live bytes (a missing or malformed figure fails).
+(def run-peak-live-case (repo-dir bin desc fn marker max-live tally) (!io !exec)
+  (let* ((res (sh/exec-in-dir repo-dir nil (list bin "--gc-stats" "--call" fn) ""))
+         (rc (at res 0))
+         (out (cat (at res 1) (at res 2)))
+         (peak (peak-live-bytes out))
+         (ok (and (fx= rc 0) (s/contains out marker) (fx> peak 0) (fx<= peak max-live))))
+    (if ok
+      (progn
+        (print (cat "[PASS] " desc " (PEAK_LIVE=" (str peak) ")"))
+        (cons (fx+ (car tally) 1) (cdr tally)))
+      (progn
+        (print (cat "[FAIL] " desc ": exit " (str rc) ", PEAK_LIVE=" (str peak) " (limit " (str max-live) ")"))
+        (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+        (cons (car tally) (fx+ (cdr tally) 1))))))
+
+;; Runs every case function in fns against bin, one fresh process (and heap) each.
+(def run-peak-live-case-list (repo-dir bin label fns marker max-live tally) (!io !exec)
+  (if (null fns)
+    tally
+    (run-peak-live-case-list repo-dir bin label (cdr fns) marker max-live
+      (run-peak-live-case repo-dir bin (cat label " " (car fns)) (car fns) marker max-live tally))))
+
+;; Builds file once per mode (extra CLI flags such as --caps none) and runs each case function of fns in its own process
+;; under --gc-stats, so a case's heap bound never includes another case's garbage; a failed build skips its cases.
+(def run-peak-live-cases (repo-dir alien tmp-dir label file extra fns marker max-live modes tally) (!io !fs-ro !exec)
+  (if (null modes)
+    tally
+    (let* ((m (car modes))
+           (lbl (cat label " " (mode-label m)))
+           (bin (sh/path-join tmp-dir (cat "peak_" (str (len modes)) "_" (sh/basename file) ".bin")))
+           (built (run-marker-check repo-dir (cat lbl " build")
+                    (append (cons alien (mode-flags m)) (append extra (list "--lib-dir" "lib" "--file" file "--bin" bin)))
+                    nil nil tally))
+           (ran (if (sh/file-p bin) (run-peak-live-case-list repo-dir bin (cat lbl " PEAK_LIVE <= " (str max-live)) fns marker max-live built) built)))
+      (run-peak-live-cases repo-dir alien tmp-dir label file extra fns marker max-live (cdr modes) ran))))
+
+;; Case functions of tests/exp_json_mem_test.aln: 16 MB escape-heavy decodes and 5 MB control-byte encodes through
+;; exp.sjson, exp.json, exp.jsonl, exp.jsonrpc and exp.lsp.
+(def json-mem-cases ()
+  (list "sjson-escapes" "sjson-unicode" "json-escapes" "json-unique-unicode" "jsonl-escapes" "jsonrpc-escapes"
+        "lsp-escapes" "lsp-unicode" "lsp-reader-escapes" "sjson-encode" "sjson-encode-pretty" "sjson-json-escape"
+        "json-quote-str" "json-stringify" "json-invalid-key" "lsp-json-quote" "lsp-json-encode" "jsonrpc-encode-result"))
 
 ;; Builds the exp.toml suite for AArch64 at -O2 and runs it under qemu-aarch64, or prints [SKIP] without qemu.
 (def run-toml-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
