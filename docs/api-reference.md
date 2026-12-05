@@ -495,8 +495,8 @@ Actor handles may be typed as `(pid M)` (an actor accepting messages of type `M`
 | `recv-match` ([`xa-mac-expand-recv-match`](../src/xa_comp_mac.aln#L5746)) | `(recv-match (pat [:when g] body...) ... ((:after ms) body...))` | `!actors` | Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout. |
 | [`monitor`](../src/xa_air_rt_w2_par.aln#L6856) | `(monitor pid)` | `!actors` | Monitor local actor `pid` for a `(down pid normal)` or `(down pid error)` message. A missing local PID produces `(down pid noproc)`. |
 | [`make-pid`](../src/xa_air_rt_w2_par.aln#L6158) | `(make-pid node-id actor-id)` | `!net` | Construct a remote `pid` targeting `actor-id` on connected node `node-id`. |
-| [`node-listen`](../src/xa_air_rt_w2_par.aln#L7671) | `(node-listen node-id port)` | `!net` | Listen for authenticated TCP actor connections on `127.0.0.1:port` (or `ALIEN_NODE_BIND`). Requires env `ALIEN_NODE_COOKIE` (16..256 bytes). |
-| [`node-connect`](../src/xa_air_rt_w2_par.aln#L7749) | `(node-connect remote-node-id host port)` | `!net` | Connect to a remote actor node with mandatory mutual HMAC-SHA256 challenge-response (`ALIEN_NODE_COOKIE`). |
+| [`node-listen`](../src/xa_air_rt_w2_par.aln#L7675) | `(node-listen node-id port)` | `!net` | Listen for authenticated TCP actor connections on `127.0.0.1:port` (or `ALIEN_NODE_BIND`). Requires env `ALIEN_NODE_COOKIE` (16..256 bytes). |
+| [`node-connect`](../src/xa_air_rt_w2_par.aln#L7753) | `(node-connect remote-node-id host port)` | `!net` | Connect to a remote actor node with mandatory mutual HMAC-SHA256 challenge-response (`ALIEN_NODE_COOKIE`). |
 
 ### ACR-only networking modules
 

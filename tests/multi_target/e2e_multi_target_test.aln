@@ -38,6 +38,29 @@
   (let ((st (sys-stat path)))
     (and (not (null st)) (fx> (nth 0 st) 0))))
 
+;; Return first executable dir/name among dirs, or "".
+(def e2e-find-in-dirs ((name str) (dirs (list str))) -> str !fs-ro
+  (cond
+    ((null dirs) "")
+    ((sh/exec-p (cat (car dirs) "/" name)) (cat (car dirs) "/" name))
+    (t (e2e-find-in-dirs name (cdr dirs)))))
+
+;; Resolve first available tool from names via PATH then standard LLVM/system directories.
+(def e2e-find-tool ((names (list str))) -> str (!fs-ro !exec)
+  (if (null names)
+    ""
+    (let* ((w (sh/which (car names)))
+           (hit (if (not (null w)) w
+                  (e2e-find-in-dirs (car names)
+                    (list "/opt/llvm/bin" "/usr/lib/llvm-19/bin" "/usr/lib/llvm-18/bin"
+                          "/usr/lib/llvm-17/bin" "/usr/local/bin" "/usr/bin")))))
+      (if (fx> (len hit) 0) hit (e2e-find-tool (cdr names))))))
+
+;; Resolve an LLVM binary (unversioned or Debian/Ubuntu -19/-18/-17 suffix), falling back to base name.
+(def e2e-llvm ((base str)) -> str (!fs-ro !exec)
+  (let ((hit (e2e-find-tool (list base (cat base "-19") (cat base "-18") (cat base "-17")))))
+    (if (fx> (len hit) 0) hit base)))
+
 ;; Return the Alien library source exercising all FFI types, extern-c, ffi-* buffers, GC stress, reentrancy, and traps.
 (def e2e-rich-lib-src () -> str
   (cat
@@ -465,7 +488,7 @@
            (r-a64 (e2e-must-ok "a64-linux-obj"
                     (list alien "--target" "aarch64-linux" "--out-obj" a64-o "--lib" "--file" rich-aln)))
            (r-re (e2e-must-ok "a64-readelf" (list "readelf" "-a" a64-o)))
-           (r-od (e2e-must-ok "a64-llvm-objdump" (list "/opt/llvm/bin/llvm-objdump" "-d" "-r" a64-o)))
+           (r-od (e2e-must-ok "a64-llvm-objdump" (list (e2e-llvm "llvm-objdump") "-d" "-r" a64-o)))
            (re-out (nth 1 r-re))
            (od-out (nth 1 r-od))
            (st9 (e2e-check st8 "P1-a64-linux-elf64-obj-valid"
@@ -496,15 +519,15 @@
            (r-sm (e2e-must-ok "apple-iossim-lib"
                    (list alien "--target" "aarch64-apple-ios-sim" "--out-obj" ap-sim-o "--lib" "--minos" "17.2" "--file" rich-aln)))
            (r-ar (e2e-must-ok "apple-llvm-ar"
-                   (list "/opt/llvm/bin/llvm-ar" "rcs" ap-dar-a ap-dar-lib-o)))
+                   (list (e2e-llvm "llvm-ar") "rcs" ap-dar-a ap-dar-lib-o)))
            (r-nm (e2e-must-ok "apple-llvm-nm"
-                   (list "/opt/llvm/bin/llvm-nm" ap-dar-a)))
+                   (list (e2e-llvm "llvm-nm") ap-dar-a)))
            (r-ro (e2e-must-ok "apple-llvm-readobj"
-                   (list "/opt/llvm/bin/llvm-readobj" "--file-headers" "--sections" "--relocations" "--symbols" "--macho-segment" "--macho-version-min"
+                   (list (e2e-llvm "llvm-readobj") "--file-headers" "--sections" "--relocations" "--symbols" "--macho-segment" "--macho-version-min"
                          ap-dar-main-o ap-dar-lib-o ap-ios-o ap-sim-o)))
-           (r-od1 (e2e-must-ok "apple-objdump-darwin-main" (list "/opt/llvm/bin/llvm-objdump" "-d" "-r" ap-dar-main-o)))
-           (r-od2 (e2e-must-ok "apple-objdump-darwin-lib" (list "/opt/llvm/bin/llvm-objdump" "-d" "-r" ap-dar-lib-o)))
-           (r-od3 (e2e-must-ok "apple-objdump-ios" (list "/opt/llvm/bin/llvm-objdump" "-d" "-r" ap-ios-o)))
+           (r-od1 (e2e-must-ok "apple-objdump-darwin-main" (list (e2e-llvm "llvm-objdump") "-d" "-r" ap-dar-main-o)))
+           (r-od2 (e2e-must-ok "apple-objdump-darwin-lib" (list (e2e-llvm "llvm-objdump") "-d" "-r" ap-dar-lib-o)))
+           (r-od3 (e2e-must-ok "apple-objdump-ios" (list (e2e-llvm "llvm-objdump") "-d" "-r" ap-ios-o)))
            (ro-out (nth 1 r-ro))
            (od1-out (nth 1 r-od1))
            (od2-out (nth 1 r-od2))
