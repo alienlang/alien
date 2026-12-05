@@ -11,10 +11,13 @@
 #   linux-aarch64  native ubuntu-24.04-arm: runs the cross-built static ELFs (stock + ACR) and links the
 #                  --lib object into C99 and C++ hosts with the native gcc/g++.
 #   macos-arm64    macos-14: real SDK offsetof/constant assertions, live clang/ld64 link + run of the Darwin
-#                  PAL and kqueue ACR objects, and an iOS-simulator staticlib link check (no svc, no
-#                  posix_spawn / JIT symbols).
-# The Alien compiler is a Linux x86-64 program, so the Apple and AArch64 jobs consume artifacts built by
-# linux-x64 rather than bootstrapping themselves (the README cold-bootstrap path is x86-64 Linux only).
+#                  PAL and kqueue ACR objects, an iOS-simulator staticlib link check (no svc, no
+#                  posix_spawn / JIT symbols), then the native macOS host build: `make bootstrap` from the
+#                  cross-built Mach-O Stage-1 compiler object, the Mach-O Stage-2 == Stage-3 `make compiler` fixed
+#                  point, `make all`, native `build/alien --bin` / `--acr --bin` runs, and `make test-mt`
+#                  (tests/multi_target/macos_host_test.aln + phase2b_apple_test.aln --no-skip with the real SDKROOT).
+# The linux-aarch64 job consumes artifacts built by linux-x64. The macOS job links the Stage-1 compiler object that
+# linux-x64 cross-builds (the stage0_vm cold path also works on macOS but is slower).
 
 name: Multi-Target CI
 
@@ -123,6 +126,10 @@ jobs:
           build/alien --target aarch64-apple-darwin --file "$A/stock.aln" --out-obj "$A/darwin_stock.o"
           build/alien --target aarch64-apple-darwin --acr --file "$A/acr.aln" --out-obj "$A/darwin_acr.o"
           build/alien --target aarch64-apple-ios-sim --lib --file "$A/lib.aln" --out-obj "$A/iossim_lib.o"
+          # Native macOS host bootstrap: the Mach-O Stage-1 compiler object with the --call dispatcher.
+          printf '%s\n' src/xa_compiler_all.aln tools/cli/xa_compiler_main.aln > "$A/compiler.manifest"
+          build/alien-compiler --call xa-compile-air-obj-cli -- --target aarch64-apple-darwin --minos 14.0 -O2 \
+            --aln-manifest "$A/compiler.manifest" --out-obj "$A/stage1_macos.o" > /dev/null
 
       - name: Upload cross-target artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -186,11 +193,14 @@ jobs:
           ./cxx_host | grep -q A64_CXX_OK
 
   macos-arm64:
-    name: macOS 14 arm64 (SDK layout asserts, live clang/ld64 E2E, iOS-simulator staticlib)
+    name: macOS 14 arm64 (SDK layout asserts, live clang/ld64 E2E, iOS-simulator staticlib, native host build)
     runs-on: macos-14
     needs: [linux-x64]
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
       - name: Download cross-target artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -274,3 +284,31 @@ jobs:
           xcrun --sdk iphonesimulator clang -arch arm64 -isysroot "$SDK" -mios-simulator-version-min=15.0 \
             host.c libalien_iossim.a -o iossim_host
           file iossim_host | grep -q 'arm64'
+
+      - name: Native macOS host build (bootstrap, Mach-O fixed point, all tools)
+        run: |
+          set -eu
+          make bootstrap BOOTSTRAP_OBJ=ci-artifacts/stage1_macos.o NO_RENDER=1
+          make compiler
+          make -j4 all NO_RENDER=1
+          file build/alien-compiler build/alien build/alien-run | tee host-tools.txt
+          ! grep -v 'Mach-O 64-bit executable arm64' host-tools.txt
+
+      - name: Native build/alien --bin and --acr --bin runs
+        run: |
+          set -eu
+          cd ci-artifacts
+          ../build/alien --file stock.aln --bin native_stock
+          ./native_stock | tee native_stock.out
+          grep -q '^E2E:t:t:87:0' native_stock.out
+          ../build/alien --acr --file acr.aln --bin native_acr
+          ./native_acr | tee native_acr.out
+          grep -q '^ACR_OK:42' native_acr.out
+
+      - name: make test-mt (macOS host checks + Phase 2B --no-skip with the real SDK)
+        run: |
+          set -eu
+          brew list llvm >/dev/null 2>&1 || brew install llvm
+          export PATH="$(brew --prefix llvm)/bin:$PATH"
+          export SDKROOT="$(xcrun --show-sdk-path)"
+          make test-mt
