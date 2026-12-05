@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 306 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 309 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -15728,10 +15728,9 @@ pub fn xa_air_rt_drop_pal_data(forms: Val, pal_m: Val, acc: Val) -> Val {
     }
 }
 
-/// Pre-shakes raw merged runtime routines WITHOUT lowering them, returning (data kept-rforms sigs full-lbl-map)
-/// so callers can lower the kept routines lazily (e.g. inside parallel codegen workers). Static targets also drop
-/// the PAL-only data forms.
-pub fn xa_air_rt_shaken_raw_from_refs(target: Val, u_refs: Val, extra_roots: Val) -> Val {
+/// Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
+/// data on static targets), keeping complete signatures and function label map for lowering and lookup.
+pub fn xa_air_rt_shaken_raw_from_refs_opts(target: Val, u_refs: Val, extra_roots: Val, trim_data: Val, index: Val) -> Val {
     let forms = xa_air_rt_full_merged_forms();
     let maps = xa_air_rt_raw_build_maps_and_lbls(forms, HashMap::new(), HashMap::new(), xa_air_rt_default_sigs(), None, HashMap::new());
     let body_m = nth(0, maps);
@@ -15771,7 +15770,11 @@ pub fn xa_air_rt_shaken_raw_from_refs(target: Val, u_refs: Val, extra_roots: Val
     ];
     let wl0 = xa_rev_prepend(err_roots, xa_rev_prepend(core_roots, xa_rev_prepend(extra_roots, u_refs)));
     let bclo_tbl = xa_air_rt_bclo_table();
-    let visited = xa_air_rt_raw_worklist(wl0, HashMap::new(), alias_m, body_m, target, bclo_tbl);
+    let visited = if al_truthy(trim_data) {
+        xa_air_rt_raw_worklist_indexed(wl0, HashMap::new(), alias_m, body_m, target, bclo_tbl, index)
+    } else {
+        xa_air_rt_raw_worklist(wl0, HashMap::new(), alias_m, body_m, target, bclo_tbl)
+    };
     let kept_forms0 = xa_air_rt_raw_filter_forms(forms, visited, None);
     let kept_forms = if al_truthy(xa_air_rt_static_target_p(target)) {
         xa_air_rt_drop_pal_data(kept_forms0, xa_air_rt_pal_data_label_set(xa_air_rt_pal_data(), HashMap::new()), None)
@@ -15779,7 +15782,12 @@ pub fn xa_air_rt_shaken_raw_from_refs(target: Val, u_refs: Val, extra_roots: Val
         kept_forms0
     };
     let dr = xa_air_rt_split_mod_items(kept_forms, None, None);
-    vec![head(dr), tail(dr), sigs, lbl_map]
+    vec![
+        (if al_truthy(trim_data) { xa_air_rt_raw_live_data(head(dr), visited, None) } else { head(dr) }),
+        tail(dr),
+        sigs,
+        lbl_map
+    ]
 }
 
 /// Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
@@ -17166,5 +17174,52 @@ pub fn xa_air_rt_emit_routine_groups(order: Val, by_name: Val, acc: Val) -> Val 
 pub fn xa_air_rt_merge_routine_groups_indexed(groups: Val) -> Val {
     let indexed = xa_air_rt_index_routine_groups(groups, None, HashMap::new(), None);
     xa_air_rt_emit_routine_groups(tail(indexed), head(indexed), None)
+}
+
+/// Pre-shake raw merged runtime routines for backends that need all portable data records.
+pub fn xa_air_rt_shaken_raw_from_refs(target: Val, u_refs: Val, extra_roots: Val) -> Val {
+    xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, None, None)
+}
+
+/// Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness.
+pub fn xa_air_rt_raw_worklist_indexed(wl: Val, visited: Val, alias_m: Val, body_m: Val, target: Val, bclo_tbl: Val, index: Val) -> Val {
+    if wl.is_none() {
+        visited
+    } else {
+        let sym_2 = head(wl);
+        let rest = tail(wl);
+        let canon = (if stringp(sym_2) { xa_sb_get_val(sym_2, alias_m) } else { None });
+        let key = (if canon.is_none() { sym_2 } else { canon });
+        if ((!stringp(key)) || al_truthy(xa_sb_has_p(key, visited))) {
+            xa_air_rt_raw_worklist_indexed(rest, visited, alias_m, body_m, target, bclo_tbl, index)
+        } else {
+            let visited1 = xa_sb_put(key, true, visited);
+            let deps = (if canon.is_none() { None } else { xa_air_m4b_tmpl_deps(index, canon, rest) });
+            let next = (if canon.is_none() { {
+                let clo = if ((key.len() >= 7) &&
+                        ((&key[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_clo_")) {
+                    xa_sb_get_val(key, bclo_tbl)
+                } else {
+                    None
+                };
+                if clo.is_none() {
+                    rest
+                } else {
+                    cons(head(clo), rest)
+                }
+            } } else { (if al_truthy(deps) { tail(deps) } else { xa_air_rt_raw_scan_body(xa_sb_get_val(canon, body_m), target, bclo_tbl, rest) }) });
+            xa_air_rt_raw_worklist_indexed(next, visited1, alias_m, body_m, target, bclo_tbl, index)
+        }
+    }
+}
+
+/// Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF.
+pub fn xa_air_rt_raw_live_data(data: Val, visited: Val, acc: Val) -> Val {
+    if data.is_none() {
+        reverse(acc)
+    } else {
+        let item = head(data);
+        xa_air_rt_raw_live_data(tail(data), visited, (if al_truthy(xa_sb_has_p(head(item), visited)) { cons(item, acc) } else { acc }))
+    }
 }
 
