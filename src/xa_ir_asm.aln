@@ -521,6 +521,10 @@
     (zero-bytes 1)
     (align8)))
 
+;; Emit a byte-addressed C string without padding; callers must align any following tagged objects.
+(def xa-rt-data-packed-cstr (lbl text acc)
+  (xa-asm acc (label lbl) (ascii text) (zero-bytes 1)))
+
 ;; Emit a labeled 64-bit integer scalar word into .data.
 (def xa-rt-data-q (lbl val acc)
   (let ((buf (xa-asm acc (label lbl)))) (xa-asm buf (quad-data val))))
@@ -2593,7 +2597,7 @@
 ;; Emit a complete Linux x86-64 .s assembly file (.text, .data, .bss) for optional GAS cross-checks.
 (def xa-emit-gas ((codeinsts list) (datainsts list) (bsssize i64)) -> str
   (let* ((hdr ".intel_syntax noprefix\n.text\n.global _start\n")
-         (ctxt (xa-emit-gas-loop (xa-norm-insts codeinsts) nil))
+         (ctxt (xa-emit-gas-loop (xa-x64-compact-tc-stores (xa-norm-insts codeinsts)) nil))
          (dhdr "\n.data\n.p2align 3\n")
          (dtxt (xa-emit-gas-loop (xa-norm-insts datainsts) nil))
          (btxt (xa-cat3 "\n.bss\n.p2align 3\nxa_bss_base:\n  .zero " (str bsssize) "\n")))
