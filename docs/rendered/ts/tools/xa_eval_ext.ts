@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1280 fns, 0 structs | 149 effectful]
+// [Alien pure view (ts) | 1286 fns, 0 structs | 150 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -5563,7 +5563,11 @@ export function xaeSubstEff(eff: unknown, submap: unknown): unknown {
   }
 }
 
-/** Hygienically expands type aliases with simultaneous substitution, cycle detection, and a shared 4096-node budget. */
+/**
+ * Hygienically expands type aliases with simultaneous substitution, cycle detection, and a shared 4096-node budget.
+ * A form whose argument list (or `fn` parameter list) is not a proper list is left unexpanded for the caller's
+ * validation to report, so an unvalidated annotation such as `(fn i64 str)` never crashes the walker.
+ */
 export function xaeExpandTypeIn(texpr: unknown, smap: unknown, tpset: unknown, submap: unknown, visiting: unknown, budget: unknown): unknown {
   if ((budget <= 0n)) {
     return xaeRaise("Type error: type alias expansion limit exceeded");
@@ -5619,15 +5623,16 @@ export function xaeExpandTypeIn(texpr: unknown, smap: unknown, tpset: unknown, s
       const hd = head(texpr);
       const args = tail(texpr);
       const hs = stringDowncase(al_str(hd));
-      if ((al_equal(hs, "fn") || al_equal(hs, "function"))) {
-        if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null))) {
+      if ((xaeProperListLenLoop(args, 0n) < 0n)) {
+        return [texpr, 1n, b0];
+      } else if ((al_equal(hs, "fn") || al_equal(hs, "function"))) {
+        if ((!(pairp(args) && (xaeProperListLenLoop(head(args), 0n) >= 0n)))) {
+          return [texpr, 1n, b0];
+        } else if ((pairp(tail(args)) && (tail(tail(args)) === null))) {
           const [eparams, _pszs, psz, b1] = xaeExpandTypeListIn(head(args), smap, tpset, submap, visiting, b0, null, null, 0n);
           const [eret, rsz, b2] = xaeExpandTypeIn(head(tail(args)), smap, tpset, submap, visiting, b1);
           return [[hd, eparams, eret], al_wrap((1n + al_wrap((psz + rsz)))), b2];
-        } else if ((pairp(args) &&
-          pairp(tail(args)) &&
-          pairp(tail(tail(args))) &&
-          (tail(tail(tail(args))) === null))) {
+        } else if ((pairp(tail(args)) && pairp(tail(tail(args))) && (tail(tail(tail(args))) === null))) {
           const [eparams, _pszs, psz, b1] = xaeExpandTypeListIn(head(args), smap, tpset, submap, visiting, b0, null, null, 0n);
           const [eret, rsz, b2] = xaeExpandTypeIn(head(tail(args)), smap, tpset, submap, visiting, b1);
           return [[hd, eparams, eret, xaeSubstEff(nth(2n, args), submap)], al_wrap((2n + al_wrap((psz + rsz)))), b2];
@@ -8545,13 +8550,88 @@ export function xaeImplChkArity(params: unknown, rec: unknown, mlow: string, tna
 }
 
 /**
+ * Tests whether every list in a worklist of type annotation trees is proper: the alias expander walks nested lists
+ * with car/cdr, so an unvalidated annotation holding a dotted pair anywhere must not reach it.
+ */
+export function xaeTypeTreeProperP(stk: unknown): boolean {
+  if ((!pairp(stk))) {
+    return true;
+  } else if ((!pairp(head(stk)))) {
+    return xaeTypeTreeProperP(tail(stk));
+  } else if ((xaeProperListLenLoop(head(stk), 0n) < 0n)) {
+    return null;
+  } else {
+    return xaeTypeTreeProperP(append(head(stk), tail(stk)));
+  }
+}
+
+/** Recognizes a `(struct X)` reference, the spelling alias expansion writes for a struct type. */
+export function xaeStructRefTypeP(ty: unknown): boolean {
+  return (
+    pairp(ty) &&
+    (
+      symbolp(head(ty)) &&
+      (
+        al_bool((!(head(ty) === null))) &&
+        (
+          al_equal(stringDowncase(al_str(head(ty))), "struct") &&
+          (
+            pairp(tail(ty)) &&
+            (
+              al_bool((tail(tail(ty)) === null)) &&
+              (symbolp(head(tail(ty))) && al_bool((!(head(tail(ty)) === null))))
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Replaces every `(struct X)` reference inside a type expression with `X`, as the compiler's xa-tr-unstruct does
+ * before it compares signature types (a dotted tail is kept as it is).
+ */
+export function xaeTypeUnstruct(ty: unknown): unknown {
+  if (al_truthy(xaeStructRefTypeP(ty))) {
+    return head(tail(ty));
+  } else if (pairp(ty)) {
+    return xaeTypeUnstructList(ty, null);
+  } else {
+    return ty;
+  }
+}
+
+/** Spine walk of xae-type-unstruct over the elements of one type expression. */
+export function xaeTypeUnstructList(xs: unknown, acc: unknown): unknown {
+  if (pairp(xs)) {
+    return xaeTypeUnstructList(tail(xs), cons(xaeTypeUnstruct(head(xs)), acc));
+  } else {
+    return xaeRevOnto(acc, xs);
+  }
+}
+
+/**
+ * Alias-expanded, struct-unwrapped form of one side of an impl signature check, the type the compiler's
+ * xa-tr-exp-ty gives it. A malformed annotation comes back unexpanded (the expander leaves it to validation).
+ */
+export function xaeImplSigType(texpr: unknown, smap: unknown): unknown {
+  return xaeTypeUnstruct(xaeExpandType(texpr, smap, new Map(), new Map(), new Map()));
+}
+
+/**
  * Rejects an impl parameter or return type that is not the trait signature type with the type parameter bound
- * to the impl's concrete type (normalised comparison, so aliases and struct/data spellings agree). `pre` names
- * the offending position and `verb` carries the compiler's wording for it.
+ * to the impl's concrete type. Both sides are compared as the compiler's xa-tr-ty-key compares them, by the
+ * case-insensitive structure of their alias-expanded, struct-unwrapped forms: aliases and `(struct X)` spellings
+ * agree, while a different type and a malformed one (`(fn i64 str)`, `(fn i64)`, `(list Bogus 1 2)`, `(1 2)`, an
+ * annotation holding a dotted pair) never equal the validated trait type and are the compiler's mismatch, reported
+ * before any later parameter validation. An alias arity error in the annotation is raised by the expansion, as
+ * in the compiler. `pre` names the offending position and `verb` carries the compiler's wording for it.
  */
 export function xaeImplChkType(actual: unknown, expected: unknown, pre: string, verb: string, tname: string, ty: string, tp: string, tysym: unknown, smap: unknown): unknown {
-  const want = xaeSubstTparam(expected, tp, tysym);
-  if (al_equal(xaeNormType(want, new Map(), smap), xaeNormType(actual, new Map(), smap))) {
+  const want = xaeImplSigType(xaeSubstTparam(expected, tp, tysym), smap);
+  if ((al_truthy(xaeTypeTreeProperP([actual])) &&
+    al_equal(stringDowncase(xaeFormatSexp(want)), stringDowncase(xaeFormatSexp(xaeImplSigType(actual, smap)))))) {
     return true;
   } else {
     return xaeRaise(("Impl error: " + pre + " of trait " + tname + " for " + ty + " " + verb + " " + xaeFormatSexp(want) + ", got " + xaeFormatSexp(actual)));
@@ -9482,10 +9562,11 @@ export function xaeXatChkCons(cns: unknown, ps: unknown, args: unknown, hn: stri
 
 /**
  * Resolves a declared type expression to a concrete impl target type name (expanding aliases and ignoring active
- * type parameters), or "" when the type is generic, container-shaped, or unknown.
+ * type parameters), or "" when the type is generic, container-shaped, unknown, or not well formed. The prescan and
+ * the audits read unvalidated annotations, so a malformed one (dotted, bad arity) is left to the def's own check.
  */
 export function xaeXatDeclTyname(texpr: unknown, tpset: unknown, smap: unknown): string {
-  if ((texpr === null)) {
+  if (((texpr === null) || (!(al_truthy(xaeTypeExprP(texpr, smap, tpset)))))) {
     return "";
   } else {
     const typ = xaeExpandType(texpr, smap, tpset, new Map(), new Map());
@@ -27426,7 +27507,99 @@ export function xaeTestT9cXat(): unknown {
                                                                                                                                                                                                                     al_truthy(xaeAssertErrMsg("t9c-tcall-quasiquote-unquote-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (if nil (car `(,(cmp y y))) 0))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xaeMakeEnv()))
                                                                                                                                                                                                                       ? (
                                                                                                                                                                                                                         al_truthy(xaeAssertErrMsg("t9c-quasiquote-unquote-arity-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> i64 (if nil (car `(,(max-of 1))) 5))\n       (go)", "Type error: constrained generic max-of expects 2 arguments", xaeMakeEnv()))
-                                                                                                                                                                                                                          ? xaeAssertRun("t9c-bind-typed-receiver-ok", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (bind ((x i64) (y i64)) (values 1 2) (+ (cmp x y) (max-of x y)))", 1n, xaeMakeEnv())
+                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                            al_truthy(xaeAssertRun("t9c-bind-typed-receiver-ok", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (bind ((x i64) (y i64)) (values 1 2) (+ (cmp x y) (max-of x y)))", 1n, xaeMakeEnv()))
+                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t10-prescan-dotted-ret-type", "(def f () -> (i64 . 1) 1)\n       42", "Type error: invalid type expression (i64 . 1)", xaeMakeEnv()))
+                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t10-prescan-dotted-ret-forward-trait-call", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def g () -> i64 (cmp 1 (f)))\n       (def f () -> (i64 . 1) 1)\n       42", "Type error: invalid type expression (i64 . 1)", xaeMakeEnv()))
+                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t10-prescan-keeps-def-diagnostic-order", "(type (Box a) (list a))\n       (def f ((x Q)) -> Box 1)\n       42", "Type error: unknown type q", xaeMakeEnv()))
+                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                            al_truthy(xaeAssertErrMsg("t10-impl-dotted-param-type-mismatch", "(trait (Show a) (show ((x a)) -> str))\n       (impl (Show i64) (def show ((x (list (i64 . 1)))) -> str \"i\"))\n       42", "Impl error: parameter x of method show of trait show for i64 must have type i64, got (list (i64 . 1))", xaeMakeEnv()))
+                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t10-impl-dotted-ret-type-mismatch", "(trait (Show a) (show ((x a)) -> str))\n       (impl (Show i64) (def show ((x i64)) -> (list (str . 1)) \"i\"))\n       42", "Impl error: method show of trait show for i64 must return str, got (list (str . 1))", xaeMakeEnv()))
+                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                    al_truthy(xaeAssertImplSigRejects("t10-impl-malformed", [
+                                                                                                                                                                                                                                                      "(fn i64 str)",
+                                                                                                                                                                                                                                                      "(fn i64 str !io)",
+                                                                                                                                                                                                                                                      "(function i64 str)",
+                                                                                                                                                                                                                                                      "(fn 123 str)",
+                                                                                                                                                                                                                                                      "(list (fn i64 str))",
+                                                                                                                                                                                                                                                      "(vec (fn i64 str))",
+                                                                                                                                                                                                                                                      "(? (fn i64 str))",
+                                                                                                                                                                                                                                                      "(or (fn i64 str) str)",
+                                                                                                                                                                                                                                                      "(pair i64 (fn i64 str))",
+                                                                                                                                                                                                                                                      "(map str (fn 1 2))",
+                                                                                                                                                                                                                                                      "(fn (i64 . str) str)",
+                                                                                                                                                                                                                                                      "(fn i64)",
+                                                                                                                                                                                                                                                      "(fn)",
+                                                                                                                                                                                                                                                      "(list . i64)",
+                                                                                                                                                                                                                                                      "int"
+                                                                                                                                                                                                                                                    ]))
+                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t10-impl-fn-nonlist-vs-fn-ret", "(trait (Show a) (show ((x a)) -> (fn (i64) str)))\n       (impl (Show i64) (def show ((x i64)) -> (fn i64 str) (lambda ((n i64)) -> str \"i\")))\n       42", "Impl error: method show of trait show for i64 must return (fn (i64) str), got (fn i64 str)", xaeMakeEnv()))
+                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                            al_truthy(xaeAssertErrMsg("t10-impl-fn-nonlist-vs-fn-param", "(trait (Show a) (show ((x a) (f (fn (i64) str))) -> str))\n       (impl (Show i64) (def show ((x i64) (f (fn i64 str))) -> str \"i\"))\n       42", "Impl error: parameter f of method show of trait show for i64 must have type (fn (i64) str), got (fn i64 str)", xaeMakeEnv()))
+                                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t10-impl-fn-no-ret-vs-fn-ret", "(trait (Show a) (show ((x a)) -> (fn (i64) str)))\n       (impl (Show i64) (def show ((x i64)) -> (fn i64) (lambda ((n i64)) -> str \"i\")))\n       (show 1)", "Impl error: method show of trait show for i64 must return (fn (i64) str), got (fn i64)", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t10-impl-fn-no-ret-vs-fn-param", "(trait (Show a) (show ((x a) (f (fn (i64) str))) -> str))\n       (impl (Show i64) (def show ((x i64) (f (fn i64))) -> str \"i\"))\n       42", "Impl error: parameter f of method show of trait show for i64 must have type (fn (i64) str), got (fn i64)", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t10-impl-list-bad-arity-ret", "(trait (Show a) (show ((x a)) -> (list i64)))\n       (impl (Show i64) (def show ((x i64)) -> (list Bogus 1 2) nil))\n       (show 1)", "Impl error: method show of trait show for i64 must return (list i64), got (list bogus 1 2)", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                                            al_truthy(xaeAssertErrMsg("t10-impl-non-type-ret", "(trait (Show a) (show ((x a)) -> any))\n       (impl (Show i64) (def show ((x i64)) -> (1 2) 42))\n       (show 1)", "Impl error: method show of trait show for i64 must return any, got (1 2)", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t10-impl-fn-param-type-mismatch-ret", "(trait (Show a) (show ((x a)) -> (fn (i64) str)))\n       (impl (Show i64) (def show ((x i64)) -> (fn (str) str) (lambda ((n str)) -> str n)))\n       42", "Impl error: method show of trait show for i64 must return (fn (i64) str), got (fn (str) str)", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t10-impl-list-elem-mismatch-ret", "(trait (Show a) (show ((x a)) -> (list i64)))\n       (impl (Show i64) (def show ((x i64)) -> (list str) nil))\n       42", "Impl error: method show of trait show for i64 must return (list i64), got (list str)", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t10-impl-fn-alias-mismatch-ret", "(type F (fn (i64) str))\n       (trait (Show a) (show ((x a)) -> F))\n       (impl (Show i64) (def show ((x i64)) -> (fn (str) str) (lambda ((n str)) -> str n)))\n       42", "Impl error: method show of trait show for i64 must return (fn (i64) str), got (fn (str) str)", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertErrMsg("t10-impl-alias-param-shown-expanded", "(type Num i64)\n       (trait (Show a) (show ((x a) (k Num)) -> str))\n       (impl (Show i64) (def show ((x i64) (k str)) -> str \"i\"))\n       42", "Impl error: parameter k of method show of trait show for i64 must have type i64, got str", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t10-impl-alias-arity-type-error", "(type (Box a) (list a))\n       (trait (Show a) (show ((x a)) -> str))\n       (impl (Show i64) (def show ((x Box)) -> str \"i\"))\n       42", "Type error: type box expects 1 type argument, got 0", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertRun("t10-impl-fn-sig-ok", "(type F (fn (i64) str))\n       (struct Pt (v i64))\n       (trait (Show a) (show ((x a) (f (fn (i64) str))) -> F))\n       (impl (Show i64) (def show ((x i64) (f F)) -> (fn (i64) str) f))\n       (impl (Show Pt) (def show ((x (struct Pt)) (f (FN (I64) STR))) -> F\n         (lambda ((n i64)) -> str (funcall f (+ n (pt-v x))))))\n       (cat (funcall (show 1 (lambda ((n i64)) -> str \"a\")) 0)\n            (funcall (show (make-pt 2) (lambda ((n i64)) -> str (str n))) 3))", "a5", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                      ? xaeAssertRun("t10-impl-fn-nil-params-ok", "(trait (Mk a) (mk ((x a)) -> (fn () str)))\n       (impl (Mk i64) (def mk ((x i64)) -> (fn nil str) (lambda () -> str \"ok\")))\n       (funcall (mk 1))", "ok", xaeMakeEnv())
+                                                                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                          )
                                                                                                                                                                                                                           : null
                                                                                                                                                                                                                       )
                                                                                                                                                                                                                       : null
@@ -27535,6 +27708,22 @@ export function xaeTestT9cXat(): unknown {
       )
       : null
   );
+}
+
+/**
+ * Asserts that each impl annotation in `tys` (source text, printed back verbatim) is the compiler's signature
+ * mismatch, never an evaluator crash or a silent acceptance, as a parameter and as a return type of a `Show` impl.
+ */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeAssertImplSigRejects(label: string, tys: unknown): unknown {
+  if ((!pairp(tys))) {
+    return true;
+  } else if ((al_truthy(xaeAssertErrMsg((label + "-param " + head(tys)), ("(trait (Show a) (show ((x a)) -> str)) (impl (Show i64) (def show ((x " + head(tys) + ")) -> str \"i\")) 42"), ("Impl error: parameter x of method show of trait show for i64 must have type i64, got " + head(tys)), xaeMakeEnv())) &&
+    al_truthy(xaeAssertErrMsg((label + "-ret " + head(tys)), ("(trait (Show a) (show ((x a)) -> str)) (impl (Show i64) (def show ((x i64)) -> " + head(tys) + " \"i\")) 42"), ("Impl error: method show of trait show for i64 must return str, got " + head(tys)), xaeMakeEnv())))) {
+    return xaeAssertImplSigRejects(label, tail(tys));
+  } else {
+    return null;
+  }
 }
 
 /** Dispatches a single built-in self-test suite by short name across all 16 verification suites. */

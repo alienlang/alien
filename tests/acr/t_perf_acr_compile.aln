@@ -33,6 +33,38 @@
     (assert-ok (cat "stat " path) (and (pairp st) (not (null st))))
     (nth 0 st)))
 
+;; Accumulate the n little-endian bytes of s starting at off, most significant byte first.
+(def- le-uint-loop ((s str) (off i64) (i i64) (acc i64)) -> i64
+  (if (fx< i 0)
+    acc
+    (le-uint-loop s off (fx- i 1) (fx+ (fx* acc 256) (byte s (fx+ off i))))))
+
+;; Read an n-byte little-endian unsigned field of an ELF image, failing closed past its end.
+(def- le-uint ((s str) (off i64) (n i64)) -> i64
+  (progn
+    (assert-ok (cat "ELF field at " (str off) " inside file") (fx<= (fx+ off n) (len s)))
+    (le-uint-loop s off (fx- n 1) 0)))
+
+;; Check the 2-PT_LOAD AArch64 ELF layout: the RW segment follows the code in the file without zero padding up to
+;; a 64 KiB boundary, keeps p_offset congruent to p_vaddr modulo p_align, and starts past the code's last page.
+(def- check-a64-elf-layout ((label str) (path str)) -> bool (!fs-ro)
+  (let* ((img (read-file path))
+         (phoff (le-uint img 32 8))
+         (phnum (le-uint img 56 2))
+         (c0 (fx+ phoff 0))
+         (d0 (fx+ phoff 56))
+         (code-sz (le-uint img (fx+ c0 32) 8))
+         (code-va (le-uint img (fx+ c0 16) 8))
+         (data-off (le-uint img (fx+ d0 8) 8))
+         (data-va (le-uint img (fx+ d0 16) 8))
+         (data-sz (le-uint img (fx+ d0 32) 8))
+         (align (le-uint img (fx+ d0 48) 8)))
+    (assert-ok (cat label " has 2 PT_LOAD headers") (and (fx= phnum 2) (fx= (le-uint img c0 4) 1) (fx= (le-uint img d0 4) 1)))
+    (assert-ok (cat label " data segment is unpadded") (and (fx>= data-off code-sz) (fx< (fx- data-off code-sz) 16)))
+    (assert-ok (cat label " data p_offset == p_vaddr mod p_align") (and (fx= align 65536) (fx= (mod (fx- data-va data-off) align) 0)))
+    (assert-ok (cat label " data starts past the code pages") (fx>= data-va (fx+ code-va (fx* (fx/ (fx+ code-sz 65535) 65536) 65536))))
+    (assert-ok (cat label " file ends with the data segment") (fx= (len img) (fx+ data-off data-sz)))))
+
 ;; Probe whether qemu-aarch64 is available in standard PATH locations.
 (def- find-qemu-a64 () -> str (!fs-ro)
   (cond
@@ -104,9 +136,13 @@
     (run-ok "build-t15-x64" (list "build/alien" "--acr" "--file" "tests/acr/t15_acr_par_future.aln" "--bin" t15-x64))
     (run-ok "build-t15-a64"
       (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" "tests/acr/t15_acr_par_future.aln" "--bin" t15-a64))
-    ;; Shaken actor-only t01 must stay well below the unshaken 511 KB / 523 KB sizes.
+    ;; Shaken actor-only t01 must stay well below the unshaken 511 KB / 523 KB sizes; the AArch64 images carry no zero
+    ;; padding between the code and data segments (a 64 KiB file alignment once cost up to 64 KiB per binary).
     (assert-ok "t01-x64-shaken-size" (fx< (file-size t01-x64) 450000))
     (assert-ok "t01-a64-shaken-size" (fx< (file-size t01-a64) 440000))
+    (check-a64-elf-layout "t01-a64" t01-a64)
+    (check-a64-elf-layout "t06-a64" t06-a64)
+    (check-a64-elf-layout "t15-a64" t15-a64)
     (run-ok "run-t01-x64" (list t01-x64))
     (run-ok "run-t06-x64" (list t06-x64))
     (run-ok "run-t15-x64" (list t15-x64))

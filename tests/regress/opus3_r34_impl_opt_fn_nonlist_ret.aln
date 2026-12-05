@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A malformed fn type nested in (? ...) of an impl return annotation is a signature mismatch in every mode.
+(trait (Show a) (show ((x a)) -> str))
+(impl (Show i64) (def show ((x i64)) -> (? (fn i64 str)) "i"))
+(def main () (show 1))

@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A trait parameter of type (fn (i64) str) is not matched by an impl parameter of the malformed type (fn i64 str).
+(trait (Show a) (show ((x a) (f (fn (i64) str))) -> str))
+(impl (Show i64) (def show ((x i64) (f (fn i64 str))) -> str "i"))
+(def main () (show 1 (lambda ((n i64)) -> str "i")))
