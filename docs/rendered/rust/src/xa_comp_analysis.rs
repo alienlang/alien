@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 2461 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 2464 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2492,6 +2492,21 @@ pub fn xa_ret_mentions_result_p(expr: Val) -> Val {
     xa_ret_mentions_result_loop(vec![expr])
 }
 
+/// Recognizes the list spelling of an effect type argument, `(!io !actors)`, so an effect-parameterized struct,
+/// ADT or alias takes several effects where a bare `!io` token supplies one; `(!vec i64)` stays a uniqueness
+/// annotation because its head is an FBIP base, not a capability or effect variable.
+pub fn xa_eff_list_targ_p(expr: Val) -> Val {
+    if pairp(expr) {
+        if al_truthy(xa_proper_list_p(expr)) {
+            (if symbolp(head(expr)) { xa_fn_eff_list_syntax_p(expr) } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Explicit-stack predicate verifying syntactic well-formedness and arity of a gradual/generic type expression.
 pub fn xa_is_type_expr_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val, allow_alltp: Val, strict: Val) -> Val {
     if stk.is_none() {
@@ -2551,7 +2566,9 @@ pub fn xa_is_type_expr_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val, allo
             let args = tail(expr);
             let argc = xa_list_len(args);
             let td = xa_lookup_tdecl_info(s, stbl, isstypes);
-            if ((!td.is_none()) && (nth(1, td) > 0)) {
+            if ((!intarg.is_none()) && al_truthy(xa_eff_list_targ_p(expr))) {
+                xa_is_type_expr_loop(rem, stbl, isstypes, tpset, allow_alltp, strict)
+            } else if ((!td.is_none()) && (nth(1, td) > 0)) {
                 if (nth(1, td) == argc) {
                     xa_is_type_expr_loop(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, strict)
                 } else {
@@ -2728,7 +2745,9 @@ pub fn xa_norm_type_validate_core(stk: Val, stbl: Val, isstypes: Val, tpset: Val
                     xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
                 }
             } else if ((hs.len() > 0) && (al_at(hs, 0) == 33)) {
-                if al_truthy(intarg) {
+                if ((!intarg.is_none()) && al_truthy(xa_eff_list_targ_p(expr))) {
+                    xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+                } else if al_truthy(intarg) {
                     panic!("{}", "Type error: uniqueness annotation ! is only allowed at top level");
                 } else {
                     let _ub = xa_type_unique_base(expr);
@@ -18033,16 +18052,30 @@ pub fn xa_tr_chk_complete(recs: Val, seen: Val, tdisp: Val, tydisp: Val) -> Val 
     }
 }
 
-/// Registers each lowered impl method under its `(trait, type, method)` dispatch key.
+/// Rejects two distinct `(trait, type, method)` triples that sanitize to one `__xat_impl_` name. Sanitizing
+/// every character outside `[a-z0-9]` to `_` is not injective, so `(impl (Ord A-B) ...)` and `(impl (Ord A_B) ...)`
+/// both lower to `__xat_impl_ord_a_b_cmp`; without this guard the later generated `def` silently answers both
+/// dispatch sites while the evaluator, which binds impl methods per type, still answers correctly.
+pub fn xa_tr_chk_impl_name_uniq(mangled: Val, owner: Val, ctx: Val) -> Val {
+    let prev = xa_avl_get(concat("mn:", mangled), ctx);
+    if (prev.is_none() || (tail(prev) == owner)) {
+        xa_avl_put(concat("mn:", mangled), owner, ctx)
+    } else {
+        panic!("{}", concat("Impl error: trait impl methods ", concat(tail(prev), concat(" and ", concat(owner, concat(" both generate ", concat(mangled, "; rename one so the generated names stay distinct")))))));
+    }
+}
+
+/// Binds each of a trait's methods for one impl target to its generated helper name, checking first that no
+/// other impl method already claims that name.
 pub fn xa_tr_reg_impl_methods(recs: Val, tlow: Val, tylow: Val, ctx: Val) -> Val {
     if recs.is_none() {
         ctx
     } else {
-        xa_tr_reg_impl_methods(tail(recs), tlow, tylow, xa_avl_put(
-            concat("im:", concat(tlow, concat("|", concat(tylow, concat("|", nth(0, head(recs))))))),
-            xa_tr_impl_name(tlow, tylow, nth(0, head(recs))),
-            ctx
-        ))
+        let m = nth(0, head(recs));
+        let owner = concat(tlow, concat("|", concat(tylow, concat("|", m))));
+        let mangled = xa_tr_impl_name(tlow, tylow, m);
+        let ctx1 = xa_tr_chk_impl_name_uniq(mangled, owner, ctx);
+        xa_tr_reg_impl_methods(tail(recs), tlow, tylow, xa_avl_put(concat("im:", owner), mangled, ctx1))
     }
 }
 
@@ -26465,15 +26498,19 @@ pub fn xa_gtyp_fmt_eff(eff: Val) -> Val {
 /// closed `("eff" mask ())`, and an effect variable resolves through `tmap` so an instantiated
 /// effect-parameterized type substitutes the effect its use site supplied, else it stays rigid.
 pub fn xa_gtyp_eff_term(x: Val, tmap: Val) -> Val {
-    let nm = xa_eff_token_name(x);
-    if al_eq(nm, sym("cap")) {
-        xa_parse_fn_type_eff(x, None, None)
+    if al_truthy(xa_eff_list_targ_p(x)) {
+        xa_gtyp_subst_eff(xa_parse_fn_type_eff(x, None, None), tmap)
     } else {
-        let hit = xa_avl_get(concat("!", nm), tmap);
-        if ((!hit.is_none()) && pairp(tail(hit)) && (head(tail(hit)) == "eff")) {
-            tail(hit)
+        let nm = xa_eff_token_name(x);
+        if al_eq(nm, sym("cap")) {
+            xa_parse_fn_type_eff(x, None, None)
         } else {
-            vec!["eff", 0, vec![nm]]
+            let hit = xa_avl_get(concat("!", nm), tmap);
+            if ((!hit.is_none()) && pairp(tail(hit)) && (head(tail(hit)) == "eff")) {
+                tail(hit)
+            } else {
+                vec!["eff", 0, vec![nm]]
+            }
         }
     }
 }
@@ -26536,7 +26573,11 @@ pub fn xa_gtyp_chk_targ_kinds(hs: Val, params: Val, args: Val) -> Val {
         let p = (if pairp(params) { head(params) } else { None });
         let pstr = (if stringp(p) { p } else { "" });
         let want_eff = ((pstr.len() > 0) && (al_at(pstr, 0) == 33));
-        let got = xa_eff_token_name(head(args));
+        let got = if al_truthy(xa_eff_list_targ_p(head(args))) {
+            sym("cap")
+        } else {
+            xa_eff_token_name(head(args))
+        };
         if (al_truthy(want_eff) && got.is_none()) {
             xa_gtyp_kind_err(hs, pstr, head(args), true)
         } else if (want_eff.is_none() && (!got.is_none())) {
@@ -26556,6 +26597,8 @@ pub fn xa_gtyp_raw_eval(rawt: Val, tmap: Val, st0: Val, kstk: Val) -> Val {
         xa_gtyp_raw_cont("i64", tmap, st0, kstk)
     } else if (!xa_eff_token_name(rawt).is_none()) {
         let _evn = xa_gtyp_chk_eff_var_name(xa_eff_token_name(rawt));
+        xa_gtyp_raw_cont(xa_gtyp_eff_term(rawt, tmap), tmap, st0, kstk)
+    } else if al_truthy(xa_eff_list_targ_p(rawt)) {
         xa_gtyp_raw_cont(xa_gtyp_eff_term(rawt, tmap), tmap, st0, kstk)
     } else if (!xa_vecn_parse(rawt).is_none()) {
         let pr = xa_vecn_parse(rawt);
@@ -27894,7 +27937,7 @@ pub fn xa_gtyp_unify_loop_n(stk: Val, subst: Val, n0: Val) -> Val {
         let t1 = xa_gtyp_deref(head(pr), subst);
         let t2 = xa_gtyp_deref(tail(pr), subst);
         if al_eq(t1, sym("xa-gtyp-inv-recheck")) {
-            if al_truthy(xa_gtyp_inv_args_ok_p(nth(0, t2), nth(1, t2), nth(2, t2), subst)) {
+            if al_truthy(xa_gtyp_inv_args_ok_p(nth(0, t2), nth(1, t2), nth(2, t2), nth(3, t2), subst, 0)) {
                 xa_gtyp_unify_loop_n(rem, subst, n)
             } else {
                 cons(None, subst)
@@ -28108,8 +28151,8 @@ pub fn xa_gtyp_unify_loop_n(stk: Val, subst: Val, n0: Val) -> Val {
             ((head(t2) == "g") || (head(t2) == "m"))) {
             if ((nth(1, t1) == nth(1, t2)) && (xa_list_len(nth(2, t1)) == xa_list_len(nth(2, t2)))) {
                 let mode = xa_gtyp_inv_mode(nth(1, t1));
-                if al_truthy(xa_gtyp_inv_args_ok_p(mode, nth(2, t1), nth(2, t2), subst)) {
-                    xa_gtyp_unify_loop_n(xa_gtyp_push_pairs(nth(2, t1), nth(2, t2), xa_gtyp_inv_recheck_push(mode, nth(2, t1), nth(2, t2), subst, rem)), subst, n)
+                if al_truthy(xa_gtyp_inv_args_ok_p(nth(1, t1), mode, nth(2, t1), nth(2, t2), subst, 0)) {
+                    xa_gtyp_unify_loop_n(xa_gtyp_push_pairs(nth(2, t1), nth(2, t2), xa_gtyp_inv_recheck_push(nth(1, t1), mode, nth(2, t1), nth(2, t2), subst, rem)), subst, n)
                 } else {
                     cons(None, subst)
                 }
@@ -28330,14 +28373,25 @@ pub fn xa_gtyp_inv_eq_loop(stk: Val, subst: Val) -> Val {
 }
 
 /// Variance of a container's type arguments: `strict` structural equality for `(pid M)` message protocols,
-/// `cov` for immutable `list`/`vec` elements, and the closed-union guard for every other container.
+/// `cov` for immutable `list`/`vec`/`pvec` elements, and the closed-union guard for every other container.
 pub fn xa_gtyp_inv_mode(name: Val) -> Val {
     if (name == "pid") {
         sym("strict")
-    } else if ((name == "list") || (name == "vec")) {
+    } else if ((name == "list") || (name == "vec") || (name == "pvec")) {
         sym("cov")
     } else {
         sym("inv")
+    }
+}
+
+/// Variance of one type-argument position of an `inv` container: a persistent `(map K V)` value widens like an
+/// immutable list element, so `(map str i64)` flows into `(map str (or i64 str))`, while the key stays invariant
+/// and keeps the re-check that rejects `(map a a)` against a map whose key and value types differ.
+pub fn xa_gtyp_inv_mode_at(name: Val, mode: Val, idx: Val) -> Val {
+    if (al_eq(mode, sym("inv")) && (name == "map") && (idx == 1)) {
+        sym("cov")
+    } else {
+        mode
     }
 }
 
@@ -28352,12 +28406,12 @@ pub fn xa_gtyp_inv_arg_mode_ok_p(mode: Val, a: Val, b: Val, subst: Val) -> Val {
     }
 }
 
-/// Applies the container's variance across two parallel type-argument lists.
-pub fn xa_gtyp_inv_args_ok_p(mode: Val, as_: Val, bs: Val, subst: Val) -> Val {
+/// Applies the container's variance across two parallel type-argument lists, position by position.
+pub fn xa_gtyp_inv_args_ok_p(name: Val, mode: Val, as_: Val, bs: Val, subst: Val, idx: Val) -> Val {
     if (as_.is_none() || bs.is_none()) {
         true
-    } else if al_truthy(xa_gtyp_inv_arg_mode_ok_p(mode, head(as_), head(bs), subst)) {
-        xa_gtyp_inv_args_ok_p(mode, tail(as_), tail(bs), subst)
+    } else if al_truthy(xa_gtyp_inv_arg_mode_ok_p(xa_gtyp_inv_mode_at(name, mode, idx), head(as_), head(bs), subst)) {
+        xa_gtyp_inv_args_ok_p(name, mode, tail(as_), tail(bs), subst, (idx + 1))
     } else {
         None
     }
@@ -28369,11 +28423,11 @@ pub fn xa_gtyp_inv_args_ok_p(mode: Val, as_: Val, bs: Val, subst: Val) -> Val {
 /// the other; the re-check rejects that. `strict` (`(pid M)`) always re-checks, since its structural equality
 /// treats variables at any depth as wildcards, and `inv` re-checks only when a top-level argument was still open
 /// (otherwise the guard's verdict is final). `cov` element positions need none.
-pub fn xa_gtyp_inv_recheck_push(mode: Val, as_: Val, bs: Val, subst: Val, rem: Val) -> Val {
+pub fn xa_gtyp_inv_recheck_push(name: Val, mode: Val, as_: Val, bs: Val, subst: Val, rem: Val) -> Val {
     if (al_eq(mode, sym("strict")) ||
         (al_eq(mode, sym("inv")) &&
             (al_truthy(xa_gtyp_any_open_uv_p(as_, subst)) || al_truthy(xa_gtyp_any_open_uv_p(bs, subst))))) {
-        cons(cons(sym("xa-gtyp-inv-recheck"), vec![mode, as_, bs]), rem)
+        cons(cons(sym("xa-gtyp-inv-recheck"), vec![name, mode, as_, bs]), rem)
     } else {
         rem
     }

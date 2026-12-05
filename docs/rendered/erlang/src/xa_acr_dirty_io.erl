@@ -449,6 +449,91 @@ xa_acr_dio_pool_routines() ->
         ],
         [
             routine,
+            "rt_acr_dio_read_stream_slow",
+            [[fd, i64], [scratch, i64], [job, i64]],
+            '->',
+            [i64, i64, i64, i64],
+            [attrs, noguard],
+            ['if', ['==', [call, "rt_acr_dio_wait_fd", fd, 1, job], 0], [ret, 0, 0, 0, 1]],
+            [
+                'let',
+                [[cap, i64, 4096], [buf, i64, scratch], [is_mmap, i64, 0], [off, i64, 0]],
+                [
+                    'if',
+                    ['==', buf, 0],
+                    [
+                        progn,
+                        ['set!', buf, [sys, mmap, 0, cap, 3, 34, -1, 0]],
+                        ['if', ['or', ['<=', buf, 0], ['u>', buf, -4096]], [ret, 0, 0, 0, 1]],
+                        ['set!', is_mmap, 1]
+                    ]
+                ],
+                [
+                    while,
+                    ['==', 1, 1],
+                    [
+                        'if',
+                        ['!=', [call, "rt_acr_dio_cancelled", job], 0],
+                        [progn, ['if', ['!=', is_mmap, 0], ['sys-void', munmap, buf, cap]], [ret, 0, 0, 0, 1]]
+                    ],
+                    [
+                        'if',
+                        ['==', off, cap],
+                        [
+                            'let*',
+                            [[ncap, i64, ['*', cap, 2]]],
+                            [
+                                'if',
+                                ['u>', ncap, 268435456],
+                                [progn, ['if', ['!=', is_mmap, 0], ['sys-void', munmap, buf, cap]], [ret, 0, 0, 0, 1]]
+                            ],
+                            [
+                                'let',
+                                [[nbuf, i64, [sys, mmap, 0, ncap, 3, 34, -1, 0]]],
+                                [
+                                    'if',
+                                    ['or', ['<=', nbuf, 0], ['u>', nbuf, -4096]],
+                                    [progn, ['if', ['!=', is_mmap, 0], ['sys-void', munmap, buf, cap]], [ret, 0, 0, 0, 1]]
+                                ],
+                                ['call-void', "rt_acr_dio_memcpy", nbuf, buf, off],
+                                ['if', ['!=', is_mmap, 0], ['sys-void', munmap, buf, cap]],
+                                ['set!', buf, nbuf],
+                                ['set!', cap, ncap],
+                                ['set!', is_mmap, 1]
+                            ]
+                        ]
+                    ],
+                    [
+                        'let',
+                        [[rc, i64, [sys, read, fd, ['+', buf, off], ['-', cap, off]]]],
+                        ['if', ['==', rc, -4], [continue]],
+                        [
+                            'if',
+                            ['==', rc, -11],
+                            [
+                                progn,
+                                [
+                                    'if',
+                                    ['==', [call, "rt_acr_dio_wait_fd", fd, 1, job], 0],
+                                    [progn, ['if', ['!=', is_mmap, 0], ['sys-void', munmap, buf, cap]], [ret, 0, 0, 0, 1]]
+                                ],
+                                [continue]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['<', rc, 0],
+                            [progn, ['if', ['!=', is_mmap, 0], ['sys-void', munmap, buf, cap]], [ret, 0, 0, 0, 1]]
+                        ],
+                        ['if', ['==', rc, 0], [break]],
+                        ['set!', off, ['+', off, rc]]
+                    ]
+                ],
+                [ret, buf, off, ['if', ['!=', is_mmap, 0], cap, 0], 0]
+            ]
+        ],
+        [
+            routine,
             "rt_acr_dio_stat_at",
             [[dirfd, i64], [cpath, i64], [stx_flags, i64], [fstat_flags, i64], [out_i, i64]],
             '->',
@@ -2250,20 +2335,14 @@ xa_acr_dio_pool_routines() ->
                                     progn,
                                     [
                                         'if',
-                                        ['==', sb, 2],
+                                        ['or', ['==', sb, 2], ['!=', [call, "rt_acr_dio_cancelled", job], 0]],
                                         [progn, ['sys-void', close, fd], [store, i64, ['i64->ptr', job], 88, 1], [ret]]
                                     ],
-                                    [
-                                        'let-mv',
-                                        [[b, i64], [n, i64], [c, i64], [e, i64]],
-                                        [call, "rt_acr_dio_read_stream", fd, arg1],
-                                        ['sys-void', close, fd],
-                                        [store, i64, ['i64->ptr', job], 56, b],
-                                        [store, i64, ['i64->ptr', job], 64, n],
-                                        [store, i64, ['i64->ptr', job], 72, c],
-                                        [store, i64, ['i64->ptr', job], 88, e],
-                                        [ret]
-                                    ]
+                                    [store, i64, ['i64->ptr', job], 56, fd],
+                                    [store, i64, ['i64->ptr', job], 64, 0],
+                                    [store, i64, ['i64->ptr', job], 72, 0],
+                                    [store, i64, ['i64->ptr', job], 88, 7],
+                                    [ret]
                                 ]
                             ],
                             [
@@ -2740,6 +2819,21 @@ xa_acr_dio_pool_routines() ->
                         [store, i64, ['i64->ptr', job], 88, 0],
                         [ret]
                     ]
+                ],
+                [
+                    'if',
+                    ['==', op, 21],
+                    [
+                        'let-mv',
+                        [[b, i64], [n, i64], [c, i64], [e, i64]],
+                        [call, "rt_acr_dio_read_stream_slow", arg0, arg1, job],
+                        ['sys-void', close, arg0],
+                        [store, i64, ['i64->ptr', job], 56, b],
+                        [store, i64, ['i64->ptr', job], 64, n],
+                        [store, i64, ['i64->ptr', job], 72, c],
+                        [store, i64, ['i64->ptr', job], 88, e],
+                        [ret]
+                    ]
                 ]
             ]
         ],
@@ -2938,7 +3032,16 @@ xa_acr_dio_pool_routines() ->
                 [[op, i64, [load, i64, ['i64->ptr', job], 16]]],
                 [
                     ret,
-                    ['if', ['or', ['==', op, 14], ['or', ['==', op, 18], ['or', ['==', op, 19], ['==', op, 20]]]], 1, 0]
+                    [
+                        'if',
+                        [
+                            'or',
+                            ['==', op, 14],
+                            ['or', ['==', op, 18], ['or', ['==', op, 19], ['or', ['==', op, 20], ['==', op, 21]]]]
+                        ],
+                        1,
+                        0
+                    ]
                 ]
             ]
         ],
@@ -3322,6 +3425,29 @@ xa_acr_dio_abi_routines() ->
                     [store, i64, ['i64->ptr', job], 48, sb],
                     ['call-void', "rt_acr_dio_submit_and_wait", act, job],
                     ['call-void', "rt_acr_dio_free_buf", pbuf, pcap],
+                    [
+                        'if',
+                        ['==', [load, i64, ['i64->ptr', job], 88], 7],
+                        [
+                            'let',
+                            [[sfd, i64, [load, i64, ['i64->ptr', job], 56]]],
+                            [
+                                'if',
+                                ['!=', [call, "rt_acr_dio_cancelled", job], 0],
+                                [progn, ['sys-void', close, sfd], ['call-void', "rt_w1s_io_err"], [ret, [nil]]]
+                            ],
+                            [store, i64, ['i64->ptr', job], 16, 21],
+                            [store, i64, ['i64->ptr', job], 24, sfd],
+                            [store, i64, ['i64->ptr', job], 32, rstack],
+                            [store, i64, ['i64->ptr', job], 40, 0],
+                            [store, i64, ['i64->ptr', job], 48, sb],
+                            [store, i64, ['i64->ptr', job], 56, 0],
+                            [store, i64, ['i64->ptr', job], 64, 0],
+                            [store, i64, ['i64->ptr', job], 72, 0],
+                            [store, i64, ['i64->ptr', job], 88, 0],
+                            ['call-void', "rt_acr_dio_submit_and_wait", act, job]
+                        ]
+                    ],
                     [
                         'if',
                         ['!=', [load, i64, ['i64->ptr', job], 88], 0],
@@ -4468,6 +4594,7 @@ xa_acr_dio_expected_sigs() ->
         ["rt_acr_dio_detach_bytes", ["i64", "i64", "i64"], ["i64", "i64"]],
         ["rt_acr_dio_free_buf", ["i64", "i64"], nil],
         ["rt_acr_dio_read_stream", ["i64", "i64"], ["i64", "i64", "i64", "i64"]],
+        ["rt_acr_dio_read_stream_slow", ["i64", "i64", "i64"], ["i64", "i64", "i64", "i64"]],
         ["rt_acr_dio_stat_at", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
         ["rt_acr_dio_stat_fd", ["i64", "i64"], ["i64"]],
         ["rt_acr_dio_stat_path", ["i64", "i64"], ["i64"]],

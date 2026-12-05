@@ -1597,10 +1597,14 @@
         (t
          (let* ((method (at rl 1))
                 (version (at rl 4))
-                (ka (should-keep-alive-p version headers))
                 (te (get headers "transfer-encoding"))
+                (has-te (not (null te)))
+                ;; RFC 9112 Section 6.1: an HTTP/1.0 request with Transfer-Encoding must close after responding.
+                (ka (if (and has-te (equal version "HTTP/1.0"))
+                      nil
+                      (should-keep-alive-p version headers)))
                 (cl (get headers "content-length"))
-                (framed (or (not (null te)) (not (null cl))))
+                (framed (or has-te (not (null cl))))
                 (next (fx+ end 4))
                 (br (if framed
                       (read-tcp-request-body fd (after-header raw end) te cl (get cfg ':max-body-bytes) rd-tmo)
@@ -1934,8 +1938,11 @@
                      (path (at rl 2))
                      (query (at rl 3))
                      (version (at rl 4))
-                     (ka (should-keep-alive-p version headers))
                      (has-te (has headers "transfer-encoding"))
+                     ;; RFC 9112 Section 6.1: an HTTP/1.0 request with Transfer-Encoding must close after responding.
+                     (ka (if (and has-te (equal version "HTTP/1.0"))
+                           nil
+                           (should-keep-alive-p version headers)))
                      (te (if has-te (get headers "transfer-encoding") ""))
                      (has-cl (has headers "content-length")))
                 (cond
