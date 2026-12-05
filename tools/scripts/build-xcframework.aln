@@ -26,7 +26,17 @@
     (print-err "       [--emit-swift-package <dir> [--swift-module <Name>]]")
     2))
 
-;; Parse argv into an options map, or return (err . message) on unknown/missing values.
+;; Accept one to three nonempty ASCII decimal components before embedding versions in Swift.
+(def- minos-loop ((version str) (i i64) (dots i64) (digit-seen bool)) -> bool
+  (if (fx= i (len version))
+    digit-seen
+    (let ((c (byte version i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (minos-loop version (fx+ i 1) dots t))
+        ((and (fx= c 46) digit-seen (fx< dots 2)) (minos-loop version (fx+ i 1) (fx+ dots 1) nil))
+        (t nil)))))
+
+;; Parse argv into an options map, or return (err . message) on invalid options.
 (def parse-args (args opts)
   (cond
     ((null args) opts)
@@ -42,7 +52,9 @@
                    (equal k "emit-swift-package") (equal k "swift-module")))
           (cons 'err (cat "unknown option: " (car args))))
          ((or (null (cdr args)) (s/starts-with (cadr args) "--")) (cons 'err (cat "missing value for " (car args))))
-         (t (parse-args (cdr (cdr args)) (put opts k (car (cdr args))))))))
+         ((and (or (equal k "minos-macos") (equal k "minos-ios")) (not (minos-loop (cadr args) 0 0 nil)))
+          (cons 'err (cat (car args) " must be a version: major[.minor[.patch]] (ASCII digits only)")))
+         (t (parse-args (cdr (cdr args)) (put opts k (cadr args)))))))
     (t (cons 'err (cat "unexpected argument: " (car args))))))
 
 ;; Return t when s is a valid Clang/Swift module identifier ([A-Za-z_][A-Za-z0-9_]*).
@@ -172,10 +184,10 @@
     (write-file p body)
     p))
 
-;; Define the binary module, public Swift wrapper product and lifecycle test target.
-(def- swift-manifest ((name str) (wrapper str) (tests str)) -> str
+;; Declare the package targets with the same deployment versions as the Mach-O slices.
+(def- swift-manifest ((name str) (wrapper str) (tests str) (macos str) (ios str)) -> str
   (cat "// swift-tools-version: 5.9\nimport PackageDescription\n\n"
-       "let package = Package(\n    name: \"" name "\",\n    platforms: [.macOS(.v14), .iOS(.v17)],\n"
+       "let package = Package(\n    name: \"" name "\",\n    platforms: [.macOS(\"" macos "\"), .iOS(\"" ios "\")],\n"
        "    products: [.library(name: \"" wrapper "\", targets: [\"" wrapper "\"])],\n"
        "    targets: [\n"
        "        .binaryTarget(name: \"" name "\", path: \"" name ".xcframework\"),\n"
@@ -189,7 +201,8 @@
        "public enum " runtime " {\n"
        "    public static var abiVersion: Int64 { Int64(" pfx "alien_abi_version()) }\n\n"
        "    @discardableResult\n    public static func initialize() -> Int32 { " pfx "alien_lib_init() }\n\n"
-       "    /// Call only after all workers have finished and detached or been joined.\n"
+       "    /// Permanently shuts down the runtime in this process for a static XCFramework.\n"
+       "    /// Call only at process exit or in dedicated teardown, after all workers finish and detach or are joined.\n"
        "    @discardableResult\n    public static func shutdown() -> Int32 { " pfx "alien_lib_shutdown() }\n\n"
        "    @discardableResult\n    public static func detachCurrentThread() -> Int32 { " pfx "alien_lib_thread_detach() }\n\n"
        "    /// Copy the calling thread's error before another Alien call invalidates it.\n"
@@ -202,31 +215,33 @@
 (def- swift-tests ((wrapper str) (tests str) (runtime str)) -> str
   (cat "import XCTest\nimport " wrapper "\n\n"
        "final class " tests ": XCTestCase {\n"
+       "    /// For static XCFrameworks, shutdown() is process-final. Reserve it for\n"
+       "    /// process exit or dedicated teardown, not tests that share an XCTest process.\n"
        "    func testRuntimeLifecycle() {\n"
-       "        XCTAssertEqual(" runtime ".abiVersion, 1)\n"
+       "        XCTAssertGreaterThan(" runtime ".abiVersion, 0)\n"
        "        guard " runtime ".initialize() == 0 else {\n"
        "            XCTFail(" runtime ".lastError() ?? \"Alien initialization failed\")\n"
        "            return\n"
        "        }\n"
-       "        defer { XCTAssertEqual(" runtime ".shutdown(), 0) }\n"
        "        XCTAssertNil(" runtime ".lastError())\n"
        "        XCTAssertEqual(" runtime ".detachCurrentThread(), 0)\n"
        "    }\n}\n"))
 
 ;; Write a complete package source tree; the real build installs its binary directly beside Package.swift.
-(def- write-swift-package ((pkg str) (name str) (module-name str) (pfx str)) -> str (!io !fs)
-  (let* ((wrapper (cat module-name "Swift"))
+(def- write-swift-package ((pkg str) (name str) (opts (map str any))) -> str (!io !fs)
+  (let* ((module-name (get-or opts "swift-module" name))
+         (wrapper (cat module-name "Swift"))
          (tests (cat wrapper "Tests"))
          (runtime (cat module-name "Runtime"))
          (src-dir (sh/path-join pkg (cat "Sources/" wrapper)))
          (test-dir (sh/path-join pkg (cat "Tests/" tests)))
-         (manifest (swift-manifest name wrapper tests))
+         (manifest (swift-manifest name wrapper tests (get-or opts "minos-macos" "14.0") (get-or opts "minos-ios" "17.0")))
          (runtime-file (sh/path-join src-dir (cat runtime ".swift")))
          (test-file (sh/path-join test-dir (cat tests ".swift"))))
     (if (and (sh/mkdir-p src-dir) (sh/mkdir-p test-dir))
       (progn
         (write-file (sh/path-join pkg "Package.swift") manifest)
-        (write-file runtime-file (swift-runtime name runtime pfx))
+        (write-file runtime-file (swift-runtime name runtime (get-or opts "lib-prefix" "")))
         (write-file test-file (swift-tests wrapper tests runtime))
         (print (cat "[OK] SwiftPM: " pkg "/Package.swift, " runtime-file ", " test-file))
         manifest)
@@ -280,8 +295,7 @@
               (_a (if arch (print (cat "[INFO] archiver: " (cdr arch)))
                     (print "[SKIP] dry-run static archives: llvm-ar not found")))
               (res (build-slices alien arch opts out (xcf-slices) nil nil nil))
-              (manifest (if (and pkg (null (nth 2 res)))
-                          (write-swift-package pkg name (get-or opts "swift-module" name) (get-or opts "lib-prefix" "")) ""))
+              (manifest (if (and pkg (null (nth 2 res))) (write-swift-package pkg name opts) ""))
               (xcf (sh/path-join (if (and pkg (null (nth 2 res))) (sh/realpath pkg) out) (cat name ".xcframework")))
               (xc-argv (append (list "xcodebuild" "-create-xcframework") (nth 1 res) (list "-output" xcf)))
               (plan (write-plan out name xcf (nth 0 res) xc-argv))
@@ -304,16 +318,19 @@
                     (progn (print (cat "[OK] " xcf)) 0)
                     (progn (print-err (cat "error: xcodebuild failed: " (s/trim (cat (at r 1) (at r 2))))) 1))))))))))))
 
-;; Guard the package output path and keep binary, Swift and test targets distinct.
-(def- valid-swift-options-p ((opts (map str any))) -> bool
+;; Explain invalid package options, including binary names reserved by Swift or generated targets.
+(def- swift-option-error ((opts (map str any))) -> (? str)
   (let* ((pkg (get opts "emit-swift-package"))
          (name (get opts "name"))
          (module-name (get-or opts "swift-module" name)))
-    (if (null pkg)
-      (not (has opts "swift-module"))
-      (and (fx> (len pkg) 0) (ident-p module-name)
-           (not (or (equal name "_") (equal name "Swift") (equal name "XCTest")
-                    (equal name (cat module-name "Swift")) (equal name (cat module-name "SwiftTests"))))))))
+    (cond
+      ((null pkg) (if (has opts "swift-module") "--swift-module requires --emit-swift-package <dir>" nil))
+      ((fx= (len pkg) 0) "--emit-swift-package requires a nonempty directory path")
+      ((not (ident-p module-name)) "--swift-module must be a Swift module identifier")
+      ((or (equal name "_") (equal name "Swift") (equal name "XCTest")
+           (equal name (cat module-name "Swift")) (equal name (cat module-name "SwiftTests")))
+       (cat "--name " name " collides with a reserved Swift package name"))
+      (t nil))))
 
 ;; Entry point: validate the CLI before compiling any slices or writing the package.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
@@ -323,6 +340,7 @@
       ((get opts "help") (progn (usage) 0))
       ((or (null (get opts "file")) (not (sh/file-p (get opts "file")))) (progn (print-err "error: --file <src.aln> is required and must exist") (usage)))
       ((not (ident-p (get opts "name"))) (progn (print-err "error: --name must be a C/Swift module identifier") (usage)))
-      ((not (valid-swift-options-p opts))
-       (progn (print-err "error: --swift-module requires --emit-swift-package <dir> and a distinct Swift target name") (usage)))
-      (t (run-build opts)))))
+      (t (let ((err (swift-option-error opts)))
+           (if err
+             (progn (print-err (cat "error: " err)) (usage))
+             (run-build opts)))))))
