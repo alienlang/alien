@@ -348,10 +348,18 @@
              (ae-fail
                (if (not (sh/exec-p air-eval))
                  (progn (print "  [SKIP] alien-air-eval: build/alien-air-eval not found") 0)
-                 (let ((ae (sh/exec-cmd (list air-eval "--file" x-path) "")))
-                   (if (fx= (at ae 0) 0)
-                     (progn (print "  [PASS] alien-air-eval") 0)
-                     (progn (freeze-repro repro-root seed "air_eval" x-src "" air-eval (at ae 1) (at ae 2)) 1)))))
+                 (let* ((air-path (cat scratch "/xval.air"))
+                        (em (sh/exec-cmd (list alien-bin "--emit-air" "--file" x-path "--out" air-path) ""))
+                        (ae (if (fx= (at em 0) 0)
+                              (sh/exec-cmd (list air-eval "--file" air-path "--call" "xval-add" "--args" "(19 23)") "")
+                              em)))
+                   (if (and (fx= (at ae 0) 0) (s/contains (at ae 1) "42"))
+                     (progn (print "  [PASS] alien-air-eval (--emit-air, xval-add 19 23 = 42)") 0)
+                     (progn
+                       (freeze-repro repro-root seed "air_eval" x-src ""
+                         (cat alien-bin " --emit-air --file " x-path " --out " air-path " && " air-eval " --file " air-path " --call xval-add --args '(19 23)'")
+                         (at ae 1) (at ae 2))
+                       1)))))
              (tot-fail (fx+ (fx+ ffi-fail x-fail) (fx+ w-fail (fx+ ir-fail ae-fail)))))
         (print (cat "=== FUZZ ORACLE SUMMARY: FFI_PASS=" (str ffi-pass)
                     " STRUCT_PASS=" (str x-pass) " STRUCT_SKIP=" (str x-skip)
