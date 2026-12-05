@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 226 fns, 39 structs | 96 effectful]
+# [Alien pure view (python) | 228 fns, 39 structs | 98 effectful]
 # effects: spawn=12
 from __future__ import annotations
 from dataclasses import dataclass
@@ -46,7 +46,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_h2
 
-# export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-max-conn-buffer, acr-h2-max-pending-ctl, acr-h2-max-ctl-frames, acr-h2-reader-window, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-await, acr-h2-reset-stream, acr-h2-ping, acr-h2-close
+# export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-max-conn-buffer, acr-h2-max-pending-ctl, acr-h2-max-ctl-frames, acr-h2-reader-window, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-request-async-within, acr-h2-await, acr-h2-reset-stream, acr-h2-cancel-stream, acr-h2-ping, acr-h2-close
 
 import acr_net as net
 
@@ -1765,12 +1765,13 @@ def acr_h2__hpack_decode_emit(ctx: AcrH2__HpackCtx, block: str, pos: int, blen: 
     if (used1 > acr_h2__acr_h2_max_header_list()):
         return AcrH2__HpackErr(acr_h2__hpack_list_err())
     else:
-        return acr_h2__hpack_decode_loop(ctx, block, pos, blen, None, cons(cons(name, val), acc), used1)
+        return acr_h2__hpack_decode_loop(ctx, block, pos, blen, -1, cons(cons(name, val), acc), used1)
 
-# Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, and
-# the acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
+# Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, a bound
+# on consecutive leading dynamic table size updates (upds-left: -1 after any field), and the
+# acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
 # local
-def acr_h2__hpack_decode_loop(ctx: AcrH2__HpackCtx, block: str, pos: int, blen: int, allow_size_upd: bool, acc: list[tuple[str, str]], used: int) -> AcrH2__HpackDecodeRes:
+def acr_h2__hpack_decode_loop(ctx: AcrH2__HpackCtx, block: str, pos: int, blen: int, upds_left: int, acc: list[tuple[str, str]], used: int) -> AcrH2__HpackDecodeRes:
     if (pos >= blen):
         return AcrH2__HpackOk(reverse(acc), ctx)
     else:
@@ -1788,8 +1789,10 @@ def acr_h2__hpack_decode_loop(ctx: AcrH2__HpackCtx, block: str, pos: int, blen: 
         elif (not al_num_eq((b & 64), 0)):
             return acr_h2__hpack_decode_literal(ctx, block, pos, 6, True, acc, used)
         elif (not al_num_eq((b & 32), 0)):
-            if (not al_truthy(allow_size_upd)):
+            if (upds_left < 0):
                 return AcrH2__HpackErr("HPACK dynamic table size update after header field")
+            elif al_num_eq(upds_left, 0):
+                return AcrH2__HpackErr("too many HPACK dynamic table size updates")
             else:
                 match acr_h2__acr_h2_hpack_int_decode(block, pos, 5):
                     case AcrH2__HpackIntErr(detail):
@@ -1798,13 +1801,13 @@ def acr_h2__hpack_decode_loop(ctx: AcrH2__HpackCtx, block: str, pos: int, blen: 
                         if (nsz > acr_h2__hpackctx_proto_max_size(ctx)):
                             return AcrH2__HpackErr("HPACK dynamic table size update exceeds protocol max")
                         else:
-                            return acr_h2__hpack_decode_loop(acr_h2__acr_h2_hpack_set_max_size(ctx, nsz), block, p1, blen, True, acc, used)
+                            return acr_h2__hpack_decode_loop(acr_h2__acr_h2_hpack_set_max_size(ctx, nsz), block, p1, blen, al_wrap((upds_left - 1)), acc, used)
         else:
             return acr_h2__hpack_decode_literal(ctx, block, pos, 4, None, acc, used)
 
 # Decode an RFC 7541 HPACK header block, returning HpackOk(headers, updated-ctx) or HpackErr.
 def acr_h2__acr_h2_hpack_decode(ctx: AcrH2__HpackCtx, block: str) -> AcrH2__HpackDecodeRes:
-    return acr_h2__hpack_decode_loop(ctx, block, 0, al_len(block), True, None, 0)
+    return acr_h2__hpack_decode_loop(ctx, block, 0, al_len(block), 32, None, 0)
 
 # Wrap a lib/acr_net.aln TCP socket descriptor in a pluggable H2Transport.
 def acr_h2__acr_h2_tcp_transport(fd: int) -> AcrH2__H2Transport:
@@ -4166,17 +4169,24 @@ def acr_h2__h2_cli_coord_loop(cs: AcrH2__H2CliState) -> str:
         case AcrH2__H2CliClose(reply_to):
             monitor(writer)
             send(writer, AcrH2__H2WGoAwayAndClose(0, 0, "client close", None))
-            __xar_msg_2 = recv_timeout(2000)  # recv-match
-            if __xar_msg_2 is None:
-                None
-            else:
-                __xar_m = __xar_msg_2[1]
-                match __xar_m:
-                    case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, writer)):
-                        True
+            closed_ok = (
+                lambda __xar_msg_2:
+                    (
+                        None
+                        if (__xar_msg_2 is None)
+                        else (
+                            lambda __xar_m:
+                                (
+                                    (lambda p: True)(head(tail(__xar_m)))
+                                    if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda p: al_equal(p, writer))(head(tail(__xar_m))))
+                                    else None
+                                )
+                        )(__xar_msg_2[1])
+                    )
+            )(recv_timeout(2000))
             acr_h2__cli_wake_reader(cs)
             acr_h2__cli_fail_everything(cs, AcrH2__H2Err("client closed"))
-            send(reply_to, AcrH2__H2CloseAns(cself, True))
+            send(reply_to, AcrH2__H2CloseAns(cself, closed_ok))
             return sym("closed")
         case AcrH2__H2CliInEof():
             send(writer, AcrH2__H2WStop(None))
@@ -4283,9 +4293,17 @@ def acr_h2__acr_h2_connect_opts(host: str, port: int, max_body: int) -> AcrH2__H
 def acr_h2__acr_h2_connect(host: str, port: int) -> AcrH2__H2Client | None:
     return acr_h2__acr_h2_connect_opts(host, port, acr_h2__acr_h2_default_max_body())
 
-# Start an asynchronous HTTP/2 request on client, returning an H2StreamHandle immediately.
+# Start an asynchronous HTTP/2 request on client, returning its H2StreamHandle once the coordinator has
+# assigned a stream ID (queued requests get one at once), or a handle with stream ID -1 after 10 s.
 # !caps: !actors
 def acr_h2__acr_h2_request_async(client: AcrH2__H2Client, method: str, path: str, headers: dict[str, str], body: str) -> AcrH2__H2StreamHandle:
+    return acr_h2__acr_h2_request_async_within(client, method, path, headers, body, 10000)
+
+# acr-h2-request-async waiting at most admit-ms for the stream ID, so a caller with a deadline is never held past
+# it by a slow or dead coordinator (stream ID -1 then). A late ID only leaves a stale reply in this actor's mailbox:
+# call it from a short-lived actor when that matters.
+# !caps: !actors
+def acr_h2__acr_h2_request_async_within(client: AcrH2__H2Client, method: str, path: str, headers: dict[str, str], body: str, admit_ms: int) -> AcrH2__H2StreamHandle:
     me = self()
     coord = acr_h2__h2client_coord(client)
     send(coord, AcrH2__H2CliReq(me, method, path, headers, body))
@@ -4303,7 +4321,7 @@ def acr_h2__acr_h2_request_async(client: AcrH2__H2Client, method: str, path: str
                         )
                 )(__xar_msg[1])
             )
-    )(recv_timeout(10000))
+    )(recv_timeout(acr_h2__fx_max(admit_ms, 0)))
     return acr_h2__make_h2streamhandle(sid, coord)
 
 # Wait up to timeout-ms for an asynchronous HTTP/2 stream handle to complete (the handle stays usable).
@@ -4358,6 +4376,13 @@ def acr_h2__acr_h2_reset_stream(client: AcrH2__H2Client, stream_id: int, err_cod
             case AcrH2__H2ResetAns(from_, ok) if al_equal(from_, coord):
                 return ok
 
+# Cancel a client stream like acr-h2-reset-stream with CANCEL (8), without waiting for (or ever receiving) an
+# answer, so a caller past its deadline never blocks on the coordinator. t once the request was queued.
+# !caps: !actors
+def acr_h2__acr_h2_cancel_stream(client: AcrH2__H2Client, stream_id: int) -> bool:
+    send(acr_h2__h2client_coord(client), AcrH2__H2CliCancel(stream_id))
+    return True
+
 # Send an HTTP/2 PING with an 8-byte opaque payload and wait up to timeout-ms for its ACK; returns
 # nil on timeout (the waiter is then marked stale), when the same payload is still outstanding, or
 # when 64 pings are already outstanding.
@@ -4398,7 +4423,8 @@ def acr_h2__acr_h2_ping(client: AcrH2__H2Client, opaque8: str, timeout_ms: int) 
                         return ans
 
 # Gracefully close an HTTP/2 client connection by sending GOAWAY(NO_ERROR) and closing transport;
-# returns nil at once when the connection already ended (coordinator down).
+# returns nil at once when the connection already ended (coordinator down). The coordinator exits right after
+# answering, and its down notice is consumed too, so connect/close cycles leave nothing in the caller's mailbox.
 # !caps: !actors
 def acr_h2__acr_h2_close(client: AcrH2__H2Client) -> bool:
     me = self()
@@ -4412,6 +4438,14 @@ def acr_h2__acr_h2_close(client: AcrH2__H2Client) -> bool:
         __xar_m = __xar_msg[1]
         match __xar_m:
             case AcrH2__H2CloseAns(from_, ok) if al_equal(from_, coord):
+                __xar_msg_2 = recv_timeout(5000)  # recv-match
+                if __xar_msg_2 is None:
+                    None
+                else:
+                    __xar_m_2 = __xar_msg_2[1]
+                    match __xar_m_2:
+                        case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, coord)):
+                            True
                 return ok
             case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, coord)):
                 return None

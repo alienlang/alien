@@ -1643,6 +1643,8 @@ xa_acr_dio_pool_routines() ->
                             [err_used, i64, 0],
                             [err_cap, i64, 65536],
                             [grow_rc, i64, 0],
+                            [blocked, i64, 0],
+                            [scnt, i64, ['sym-addr', "acr_dio_slow"]],
                             [pfd, i64, ['ptr->i64', [alloca, 24]]],
                             [ts, i64, ['ptr->i64', [alloca, 16]]],
                             [wst, i64, ['ptr->i64', [alloca, 8]]]
@@ -1677,6 +1679,16 @@ xa_acr_dio_pool_routines() ->
                                     [[prc, i64, [sys, ppoll, pfd, 3, ts, 0, 8]]],
                                     ['if', ['==', prc, -4], [continue]],
                                     ['if', ['<', prc, 0], [break]],
+                                    [
+                                        'if',
+                                        ['==', prc, 0],
+                                        [
+                                            progn,
+                                            ['if', ['==', blocked, 0], [progn, ['set!', blocked, 1], [xadd, i64, ['i64->ptr', scnt], 0, 1]]],
+                                            ['call-void', "rt_acr_dio_maybe_grow"],
+                                            [continue]
+                                        ]
+                                    ],
                                     [
                                         'if',
                                         [
@@ -1787,6 +1799,7 @@ xa_acr_dio_pool_routines() ->
                                 ]
                             ]
                         ],
+                        ['if', ['!=', blocked, 0], [xadd, i64, ['i64->ptr', scnt], 0, -1]],
                         ['if', ['!=', in_open, 0], ['sys-void', close, in_wr]],
                         ['if', ['!=', out_open, 0], ['sys-void', close, out_rd]],
                         ['if', ['!=', err_open, 0], ['sys-void', close, err_rd]],
@@ -1892,8 +1905,55 @@ xa_acr_dio_pool_routines() ->
                 [[si, i64, ['ptr->i64', [alloca, 128]]], [wrc, i64, 0]],
                 [
                     impl,
-                    [apple, [while, ['==', [call, "rt_pal_waitid_exited_nowait", pid, si], -4], ['set!', pid, pid]]],
-                    [portable, [while, ['==', [sys, waitid, 1, pid, si, 16777220, 0], -4], ['set!', pid, pid]]]
+                    [
+                        apple,
+                        [store, i32, ['i64->ptr', si], 0, [trunc, i32, 0]],
+                        [store, i32, ['i64->ptr', si], 12, [trunc, i32, 0]],
+                        [
+                            'let',
+                            [[nh, i64, [call, "rt_pal_waitid_exited_nowait_nohang", pid, si]]],
+                            [
+                                'if',
+                                [
+                                    'or',
+                                    ['==', nh, -4],
+                                    ['and', ['==', nh, 0], ['==', [load, i32, ['i64->ptr', si], 12], [trunc, i32, 0]]]
+                                ],
+                                [
+                                    'let',
+                                    [[scnt, i64, ['sym-addr', "acr_dio_slow"]]],
+                                    [xadd, i64, ['i64->ptr', scnt], 0, 1],
+                                    ['call-void', "rt_acr_dio_maybe_grow"],
+                                    [while, ['==', [call, "rt_pal_waitid_exited_nowait", pid, si], -4], ['set!', pid, pid]],
+                                    [xadd, i64, ['i64->ptr', scnt], 0, -1]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        portable,
+                        [store, i32, ['i64->ptr', si], 0, [trunc, i32, 0]],
+                        [
+                            'let',
+                            [[nh, i64, [sys, waitid, 1, pid, si, 16777221, 0]]],
+                            [
+                                'if',
+                                [
+                                    'or',
+                                    ['==', nh, -4],
+                                    ['and', ['==', nh, 0], ['==', [load, i32, ['i64->ptr', si], 0], [trunc, i32, 0]]]
+                                ],
+                                [
+                                    'let',
+                                    [[scnt, i64, ['sym-addr', "acr_dio_slow"]]],
+                                    [xadd, i64, ['i64->ptr', scnt], 0, 1],
+                                    ['call-void', "rt_acr_dio_maybe_grow"],
+                                    [while, ['==', [sys, waitid, 1, pid, si, 16777220, 0], -4], ['set!', pid, pid]],
+                                    [xadd, i64, ['i64->ptr', scnt], 0, -1]
+                                ]
+                            ]
+                        ]
+                    ]
                 ],
                 ['call-void', "rt_acr_dio_unpublish_child", job],
                 [

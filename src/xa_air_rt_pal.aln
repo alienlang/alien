@@ -1857,6 +1857,18 @@
         (portable
           (ret -38))))
 
+    ;; Apple: non-blocking waitid(P_PID = 1, pid, si, WEXITED | WNOWAIT | WNOHANG = 0x04 | 0x20 | 0x01) probe.
+    ;; Caller pre-zeroes si_signo/si_pid; returns 0 (with si_pid == 0 if still running) or -PAL_E* (-4 on EINTR).
+    (routine "rt_pal_waitid_exited_nowait_nohang" ((pid i64) (si i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (apple
+          (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "waitid" 0 1 pid si 37)))))
+            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
+            (ret 0)))
+        (portable
+          (ret -38))))
+
     ;; Bridge Linux kill(pid, sig) to Apple kill, translating the signal number (0 probes existence; a Linux signal
     ;; with no Darwin equivalent is -EINVAL).
     (routine "rt_pal_sys_kill" ((pid i64) (sig i64)) -> (i64)

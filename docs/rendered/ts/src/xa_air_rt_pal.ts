@@ -5344,6 +5344,37 @@ export function xaAirRtPalCompatRoutines(): unknown {
     ],
     [
       sym("routine"),
+      "rt_pal_waitid_exited_nowait_nohang",
+      [[sym("pid"), sym("i64")], [sym("si"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("impl"),
+        [
+          sym("apple"),
+          [
+            sym("let"),
+            [
+              [
+                sym("rc"),
+                sym("i64"),
+                [
+                  sym("sext"),
+                  sym("i64"),
+                  [sym("trunc"), sym("i32"), [sym("call-ext-raw"), "waitid", 0n, 1n, sym("pid"), sym("si"), 37n]]
+                ]
+              ]
+            ],
+            [sym("if"), [sym("<"), sym("rc"), 0n], [sym("tailcall"), "rt_pal_neg_errno"]],
+            [sym("ret"), 0n]
+          ]
+        ],
+        [sym("portable"), [sym("ret"), -38n]]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_pal_sys_kill",
       [[sym("pid"), sym("i64")], [sym("sig"), sym("i64")]],
       sym("->"),
