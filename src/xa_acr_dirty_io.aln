@@ -1295,10 +1295,11 @@
             (arg2 i64 (load i64 (i64->ptr job) 40))
             (arg3 i64 (load i64 (i64->ptr job) 48))
             (nofollow i64 (if (== (arch-id) 0) 131072 32768)))
-        ;; OP 1: read-file (O_RDONLY | O_CLOEXEC, plus arch-correct O_NOFOLLOW in sandbox)
+        ;; OP 1: read-file (O_RDONLY | O_NONBLOCK | O_CLOEXEC, plus arch-correct O_NOFOLLOW in sandbox)
+        ;; O_NONBLOCK prevents a writerless FIFO from stalling a dirty-IO worker thread inside openat.
         (if (== op 1)
           (let* ((sb i64 arg3)
-                 (oflags i64 (or 524288 (if (== sb 2) nofollow 0)))
+                 (oflags i64 (or 526336 (if (== sb 2) nofollow 0)))
                  (fd i64 (sys openat -100 arg0 oflags 0)))
             (if (< fd 0)
               (progn (store i64 (i64->ptr job) 88 1) (ret)))
