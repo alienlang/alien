@@ -1059,8 +1059,35 @@
          (not (f64> scale 3.4028234663852886e38))
          (not (f64< scale -3.4028234663852886e38))))
 
+  ;; CR1-W7 begin
+  ;; Classifies an f32 HSTU attention bias into its wire bias-h code: 1 or H for a Toeplitz
+  ;; (1|H, 2*max_S - 1) bias, -(1 + 2*[Bb = B > 1] + [Hb = H > 1]) for a dense (1|B, 1|H, max_S, max_S)
+  ;; additive bias indexed by within-sequence positions, and 0 when the shape or dtype is invalid.
+  (def- hstu-bias-code ((bias ten/Tensor) (nh i64) (bsz i64) (max-s i64)) -> i64
+    (let ((bsh (ten/tensor-shape bias)))
+      (cond
+        ((or (not (eq (ten/tensor-dtype bias) 'f32)) (fx<= max-s 0)) 0)
+        ((fx= (ten/tensor-rank bias) 2)
+         (if (and (or (fx= (car bsh) 1) (fx= (car bsh) nh))
+                  (fx= (nth-i64 bsh 1) (fx- (fx* 2 max-s) 1)))
+           (car bsh)
+           0))
+        ((fx= (ten/tensor-rank bias) 4)
+         (let ((bb (car bsh))
+               (hb (nth-i64 bsh 1)))
+           (if (and (fx>= bsz 1)
+                    (or (fx= bb 1) (fx= bb bsz))
+                    (or (fx= hb 1) (fx= hb nh))
+                    (fx= (nth-i64 bsh 2) max-s)
+                    (fx= (nth-i64 bsh 3) max-s))
+             (fx- 0 (fx+ 1 (fx+ (if (fx> bb 1) 2 0) (if (fx> hb 1) 1 0))))
+             0)))
+        (t 0))))
+  ;; CR1-W7 end
+
   ;; Fused tiled jagged Flash-HSTU forward attention on Q, K, V [total_L, H, D] with CSR seq-offsets [B+1].
   ;; norm-mode: 0 = 1/max_S (standard HSTU), 1 = 1/L_b, 2 = 1.0 (unnormalized).
+  ;; rel-bias: Toeplitz (1|H, 2*max_S - 1) or dense (1|B, 1|H, max_S, max_S) added at positions (i, j) (CR1-W7).
   (def t-hstu-attn ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor)
                     (seq-offsets ten/Tensor) (rel-bias-opt (? ten/Tensor))
                     (scale f64) (norm-mode i64) (causal-p bool) (max-s i64)) -> ten/Tensor
@@ -1087,16 +1114,13 @@
          (error "t-hstu-attn: norm-mode must be 0, 1, or 2"))
         ((or (fx< max-s 0) (and (fx= norm-mode 0) (fx<= max-s 0)))
          (error "t-hstu-attn: invalid max-s"))
+        ;; CR1-W7 begin
         ((and (not (null rel-bias-opt))
-              (or (not (eq (ten/tensor-dtype rel-bias-opt) 'f32))
-                  (not (fx= (ten/tensor-rank rel-bias-opt) 2))
-                  (fx<= max-s 0)
-                  (and (not (fx= (car (ten/tensor-shape rel-bias-opt)) 1))
-                       (not (fx= (car (ten/tensor-shape rel-bias-opt)) (nth-i64 qsh 1))))
-                  (not (fx= (nth-i64 (ten/tensor-shape rel-bias-opt) 1) (fx- (fx* 2 max-s) 1)))))
-         (error "t-hstu-attn: rel-bias must be f32 with shape (1 or H, 2*max_S - 1)"))
+              (fx= (hstu-bias-code rel-bias-opt (nth-i64 qsh 1) (fx- (car osh) 1) max-s) 0))
+         (error "t-hstu-attn: rel-bias must be f32 with shape (1 or H, 2*max_S - 1) or dense (1 or B, 1 or H, max_S, max_S)"))
         (t
-         (let* ((bias-h (if (null rel-bias-opt) 0 (car (ten/tensor-shape rel-bias-opt))))
+         (let* ((bias-h (if (null rel-bias-opt) 0 (hstu-bias-code rel-bias-opt (nth-i64 qsh 1) (fx- (car osh) 1) max-s)))
+                ;; CR1-W7 end
                 (ins (if (null rel-bias-opt)
                        (list q k v seq-offsets)
                        (list q k v seq-offsets rel-bias-opt))))
@@ -1104,6 +1128,7 @@
                                (list scale norm-mode causal-p max-s bias-h)))))))
 
   ;; Fused tiled jagged Flash-HSTU backward returning packed 1D f32 [dQ | dK | dV | d_rel_bias].
+  ;; For a dense bias the d_bias tail has its (Bb, Hb, max_S, max_S) numel, reduced deterministically (CR1-W7).
   (def t-hstu-attn-bwd ((dout ten/Tensor) (q ten/Tensor) (k ten/Tensor) (v ten/Tensor)
                         (seq-offsets ten/Tensor) (rel-bias-opt (? ten/Tensor))
                         (scale f64) (norm-mode i64) (causal-p bool) (max-s i64)) -> ten/Tensor
@@ -1132,16 +1157,13 @@
          (error "t-hstu-attn-bwd: norm-mode must be 0, 1, or 2"))
         ((or (fx< max-s 0) (and (fx= norm-mode 0) (fx<= max-s 0)))
          (error "t-hstu-attn-bwd: invalid max-s"))
+        ;; CR1-W7 begin
         ((and (not (null rel-bias-opt))
-              (or (not (eq (ten/tensor-dtype rel-bias-opt) 'f32))
-                  (not (fx= (ten/tensor-rank rel-bias-opt) 2))
-                  (fx<= max-s 0)
-                  (and (not (fx= (car (ten/tensor-shape rel-bias-opt)) 1))
-                       (not (fx= (car (ten/tensor-shape rel-bias-opt)) (nth-i64 qsh 1))))
-                  (not (fx= (nth-i64 (ten/tensor-shape rel-bias-opt) 1) (fx- (fx* 2 max-s) 1)))))
-         (error "t-hstu-attn-bwd: rel-bias must be f32 with shape (1 or H, 2*max_S - 1)"))
+              (fx= (hstu-bias-code rel-bias-opt (nth-i64 qsh 1) (fx- (car osh) 1) max-s) 0))
+         (error "t-hstu-attn-bwd: rel-bias must be f32 with shape (1 or H, 2*max_S - 1) or dense (1 or B, 1 or H, max_S, max_S)"))
         (t
-         (let* ((bias-h (if (null rel-bias-opt) 0 (car (ten/tensor-shape rel-bias-opt))))
+         (let* ((bias-h (if (null rel-bias-opt) 0 (hstu-bias-code rel-bias-opt (nth-i64 qsh 1) (fx- (car osh) 1) max-s)))
+                ;; CR1-W7 end
                 (n-qkv (ten/tensor-numel q))
                 (bias-num (if (null rel-bias-opt) 0 (ten/tensor-numel rel-bias-opt)))
                 (total-out (fx+ (fx* 3 n-qkv) bias-num))

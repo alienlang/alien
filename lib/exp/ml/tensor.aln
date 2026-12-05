@@ -1261,6 +1261,32 @@
       ((fx= norm-mode 1) (if (fx> lb 0) (f64/ 1.0 (f64 lb)) 0.0))
       (t 1.0)))
 
+  ;; CR1-W7 begin
+  ;; Returns the bias row offset for (b, h): h * (2*max_S - 1) for Toeplitz (bias-h 1|H), or the
+  ;; dense (Bb, Hb, max_S, max_S) slice start encoded as -(start) - 1 for dense codes bias-h < 0.
+  (def- eval-hstu-bias-row-off ((bias-h i64) (b i64) (h i64) (nh i64) (max-s i64) (blen i64)) -> i64
+    (if (fx< bias-h 0)
+      (let* ((code (fx- (fx- 0 bias-h) 1))
+             (bi (if (fx= (fxand code 2) 0) 0 b))
+             (hb (if (fx= (fxand code 1) 0) 1 nh))
+             (hi (if (fx= (fxand code 1) 0) 0 h)))
+        (fx- (fx- 0 (fx* (fx+ (fx* bi hb) hi) (fx* max-s max-s))) 1))
+      (fx* (if (fx= bias-h 1) 0 h) blen)))
+
+  ;; Maps within-sequence positions (i, j) to a flat bias index for either encoding of b-row-off.
+  (def- eval-hstu-bias-idx ((b-row-off i64) (i i64) (j i64) (max-s i64)) -> i64
+    (if (fx< b-row-off 0)
+      (fx+ (fx- (fx- 0 b-row-off) 1) (fx+ (fx* i max-s) j))
+      (fx+ b-row-off (fx+ (fx- i j) (fx- max-s 1)))))
+
+  ;; Returns the d_bias element count for a Toeplitz or dense bias-h code.
+  (def- eval-hstu-bias-numel ((bias-h i64) (bsz i64) (nh i64) (max-s i64)) -> i64
+    (if (fx< bias-h 0)
+      (let ((code (fx- (fx- 0 bias-h) 1)))
+        (fx* (fx* (if (fx= (fxand code 2) 0) 1 bsz) (if (fx= (fxand code 1) 0) 1 nh)) (fx* max-s max-s)))
+      (fx* bias-h (fx- (fx* 2 max-s) 1))))
+  ;; CR1-W7 end
+
   ;; Computes the f64 dot product of length d starting at a-off and b-off in pvecs apv and bpv.
   (def- eval-hstu-dot ((apv any) (a-off i64) (bpv any) (b-off i64) (k i64) (d i64) (acc f64)) -> f64
     (if (fx>= k d)
@@ -1288,9 +1314,11 @@
       (let* ((k-off (fx* (fx+ (fx* (fx+ s0 j) nh) h) d))
              (dot (eval-hstu-dot qpv q-off kpv k-off 0 d 0.0))
              (s0v (f64* dot scale))
+             ;; CR1-W7 begin
              (s1v (if (null bpv)
                     s0v
-                    (f64+ s0v (to-f64 (pvec-ref bpv (fx+ b-row-off (fx+ (fx- i j) (fx- max-s 1))))))))
+                    (f64+ s0v (to-f64 (pvec-ref bpv (eval-hstu-bias-idx b-row-off i j max-s))))))
+             ;; CR1-W7 end
              (w (f64* (eval-hstu-silu s1v) nscale))
              (dst1 (eval-hstu-axpy vpv k-off w q-off 0 d dst)))
         (eval-hstu-fwd-j qpv kpv vpv bpv q-off s0 h nh d i (fx+ j 1) j-end max-s b-row-off scale nscale dst1))))
@@ -1328,7 +1356,9 @@
            (t
             (let* ((nscale (eval-hstu-norm-scale lb max-s norm-mode))
                    (blen (fx- (fx* 2 max-s) 1))
-                   (b-row-off (if (null bpv) 0 (fx* (if (fx= bias-h 1) 0 h) blen)))
+                   ;; CR1-W7 begin
+                   (b-row-off (if (null bpv) 0 (eval-hstu-bias-row-off bias-h b h nh max-s blen)))
+                   ;; CR1-W7 end
                    (dst1 (eval-hstu-fwd-i qpv kpv vpv bpv s0 lb h nh d 0 max-s b-row-off scale nscale causal-p dst)))
               (eval-hstu-fwd-bh qpv kpv vpv opv bpv b bsz (fx+ h 1) nh d total-l max-s bias-h scale norm-mode causal-p dst1))))))))
 
@@ -1372,7 +1402,9 @@
       (let* ((k-off (fx* (fx+ (fx* (fx+ s0 j) nh) h) d))
              (dot (eval-hstu-dot qpv q-off kpv k-off 0 d 0.0))
              (s0v (f64* dot scale))
-             (b-idx (fx+ b-row-off (fx+ (fx- i j) (fx- max-s 1))))
+             ;; CR1-W7 begin
+             (b-idx (eval-hstu-bias-idx b-row-off i j max-s))
+             ;; CR1-W7 end
              (s1v (if (null bpv) s0v (f64+ s0v (to-f64 (pvec-ref bpv b-idx)))))
              (w (f64* (eval-hstu-silu s1v) nscale))
              (dw (eval-hstu-dot dopv q-off vpv k-off 0 d 0.0))
@@ -1421,7 +1453,9 @@
            (t
             (let* ((nscale (eval-hstu-norm-scale lb max-s norm-mode))
                    (blen (fx- (fx* 2 max-s) 1))
-                   (b-row-off (if (null bpv) 0 (fx* (if (fx= bias-h 1) 0 h) blen)))
+                   ;; CR1-W7 begin
+                   (b-row-off (if (null bpv) 0 (eval-hstu-bias-row-off bias-h b h nh max-s blen)))
+                   ;; CR1-W7 end
                    (dst1 (eval-hstu-bwd-i dopv qpv kpv vpv bpv s0 lb h nh d n-qkv 0 max-s b-row-off scale nscale causal-p dst)))
               (eval-hstu-bwd-bh dopv qpv kpv vpv opv bpv b bsz (fx+ h 1) nh d total-l n-qkv max-s bias-h scale norm-mode causal-p dst1))))))))
 
@@ -1446,7 +1480,9 @@
                 (vpv (ensure-pure-contiguous-vec v))
                 (bpv (if (null b-opt) nil (ensure-pure-contiguous-vec b-opt)))
                 (n-qkv (fx* (fx* total-l nh) d))
-                (bias-num (if (null bpv) 0 (fx* bias-h (fx- (fx* 2 max-s) 1))))
+                ;; CR1-W7 begin
+                (bias-num (if (null bpv) 0 (eval-hstu-bias-numel bias-h bsz nh max-s)))
+                ;; CR1-W7 end
                 (total-out (fx+ (fx* 3 n-qkv) bias-num))
                 (init (fill-pvec-loop total-out 0.0 (pvec-empty)))
                 (raw (eval-hstu-bwd-bh dopv qpv kpv vpv opv bpv 0 bsz 0 nh d total-l n-qkv max-s bias-h scale norm-mode causal-p init)))
