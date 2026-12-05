@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 38 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -180,12 +180,49 @@ func xaObjCoffPushPayloadPatched(payload any, patchM any, acc any) any {
 	}
 }
 
+// Push a little-endian 16-bit field onto COFF's reversed byte list.
+func xaObjCoffPushU16(v any, acc any) any {
+	return alCons((alShr(v, 8) & 255), alCons((v & 255), acc))
+}
+
+// Push a little-endian 32-bit field onto COFF's reversed byte list.
+func xaObjCoffPushU32(v any, acc any) any {
+	return xaObjCoffPushU16(alShr(v, 16), xaObjCoffPushU16(v, acc))
+}
+
+// Push file padding onto COFF's reversed byte list.
+func xaObjCoffPushZeros(n any, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaObjCoffPushZeros(alWrap((n - 1)), alCons(0, acc))
+	}
+}
+
+// Push raw name bytes onto COFF's reversed byte list.
+func xaObjCoffPushStrLoop(s any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaObjCoffPushStrLoop(s, alWrap((i + 1)), n, alCons(alAt(s, i), acc))
+	}
+}
+
+// Push a section or table byte list onto COFF's reversed byte list.
+func xaObjCoffPushBytesList(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xaObjCoffPushBytesList(alTail(xs), alCons((alHead(xs) & 255), acc))
+	}
+}
+
 // Push an 8-byte NUL-padded ASCII section or short symbol name onto reversed byte accumulator.
 func xaObjCoffPushName8(s any, acc any) any {
 	n := alLen(s)
 	k := func() any { if (n > 8) { return 8 }; return n }()
-	a1 := xaObjElfPushStrLoop(s, 0, k, acc)
-	return xaObjElfPushZeros(alWrap((8 - k)), a1)
+	a1 := xaObjCoffPushStrLoop(s, 0, k, acc)
+	return xaObjCoffPushZeros(alWrap((8 - k)), a1)
 }
 
 // Intern symbol name into COFF string table if len > 8, returning (inline-p off str-rev str-off).
@@ -194,7 +231,7 @@ func xaObjCoffInternStr(name any, strRev any, strOff any) any {
 		return []any{true, 0, strRev, strOff}
 	} else {
 		n := alLen(name)
-		s1 := alCons(0, xaObjElfPushStrLoop(name, 0, n, strRev))
+		s1 := alCons(0, xaObjCoffPushStrLoop(name, 0, n, strRev))
 		return []any{nil, strOff, s1, alWrap((strOff + alWrap((n + 1))))}
 	}
 }
@@ -206,10 +243,10 @@ func xaObjCoffPushSym(name any, val any, secNum any, symType any, sclass any, na
 	soff := nth(1, ir)
 	nstrRev := nth(2, ir)
 	nstrOff := nth(3, ir)
-	a1 := func() any { if alTruthy(inlineP) { return xaObjCoffPushName8(name, acc) }; return xaObjElfPushU32(soff, xaObjElfPushU32(0, acc)) }()
-	a2 := xaObjElfPushU32(val, a1)
-	a3 := xaObjElfPushU16((secNum & 65535), a2)
-	a4 := xaObjElfPushU16(symType, a3)
+	a1 := func() any { if alTruthy(inlineP) { return xaObjCoffPushName8(name, acc) }; return xaObjCoffPushU32(soff, xaObjCoffPushU32(0, acc)) }()
+	a2 := xaObjCoffPushU32(val, a1)
+	a3 := xaObjCoffPushU16((secNum & 65535), a2)
+	a4 := xaObjCoffPushU16(symType, a3)
 	a5 := alCons((naux & 255), alCons((sclass & 255), a4))
 	return []any{a5, nstrRev, nstrOff}
 }
@@ -218,29 +255,29 @@ func xaObjCoffPushSym(name any, val any, secNum any, symType any, sclass any, na
 func xaObjCoffPushAuxSec(secLen any, nrelocs any, secNum any, acc any) any {
 	nr16 := func() any { if (nrelocs >= 65535) { return 65535 }; return nrelocs }()
 	__th_1 := acc
-	__th_2 := xaObjElfPushU32(secLen, __th_1)
-	__th_3 := xaObjElfPushU16(nr16, __th_2)
-	__th_4 := xaObjElfPushU16(0, __th_3)
-	__th_5 := xaObjElfPushU32(0, __th_4)
-	__th_6 := xaObjElfPushU16(secNum, __th_5)
-	return xaObjElfPushZeros(4, __th_6)
+	__th_2 := xaObjCoffPushU32(secLen, __th_1)
+	__th_3 := xaObjCoffPushU16(nr16, __th_2)
+	__th_4 := xaObjCoffPushU16(0, __th_3)
+	__th_5 := xaObjCoffPushU32(0, __th_4)
+	__th_6 := xaObjCoffPushU16(secNum, __th_5)
+	return xaObjCoffPushZeros(4, __th_6)
 }
 
 // Push one 10-byte COFF relocation entry (VirtualAddress:u32, SymbolTableIndex:u32, Type:u16).
 func xaObjCoffPushReloc(vaddr any, symIdx any, rtype any, acc any) any {
-	return xaObjElfPushU16(rtype, xaObjElfPushU32(symIdx, xaObjElfPushU32(vaddr, acc)))
+	return xaObjCoffPushU16(rtype, xaObjCoffPushU32(symIdx, xaObjCoffPushU32(vaddr, acc)))
 }
 
 // Push a 20-byte COFF File Header (IMAGE_FILE_MACHINE_AMD64 = 0x8664, TimeDateStamp = 0).
 func xaObjCoffPushFhdr(nsec any, symOff any, nsyms any, acc any) any {
 	__th_1 := acc
-	__th_2 := xaObjElfPushU16(34404, __th_1)
-	__th_3 := xaObjElfPushU16(nsec, __th_2)
-	__th_4 := xaObjElfPushU32(0, __th_3)
-	__th_5 := xaObjElfPushU32(symOff, __th_4)
-	__th_6 := xaObjElfPushU32(nsyms, __th_5)
-	__th_7 := xaObjElfPushU16(0, __th_6)
-	return xaObjElfPushU16(0, __th_7)
+	__th_2 := xaObjCoffPushU16(34404, __th_1)
+	__th_3 := xaObjCoffPushU16(nsec, __th_2)
+	__th_4 := xaObjCoffPushU32(0, __th_3)
+	__th_5 := xaObjCoffPushU32(symOff, __th_4)
+	__th_6 := xaObjCoffPushU32(nsyms, __th_5)
+	__th_7 := xaObjCoffPushU16(0, __th_6)
+	return xaObjCoffPushU16(0, __th_7)
 }
 
 // Push a 40-byte COFF Section Header, setting IMAGE_SCN_LNK_NRELOC_OVFL when nrelocs >= 65535.
@@ -250,15 +287,15 @@ func xaObjCoffPushShdr(name any, rawSz any, rawPtr any, relPtr any, nrelocs any,
 	ch := func() any { if alTruthy(ovflP) { return (chars + 16777216) }; return chars }()
 	__th_1 := acc
 	__th_2 := xaObjCoffPushName8(name, __th_1)
-	__th_3 := xaObjElfPushU32(0, __th_2)
-	__th_4 := xaObjElfPushU32(0, __th_3)
-	__th_5 := xaObjElfPushU32(rawSz, __th_4)
-	__th_6 := xaObjElfPushU32(rawPtr, __th_5)
-	__th_7 := xaObjElfPushU32(relPtr, __th_6)
-	__th_8 := xaObjElfPushU32(0, __th_7)
-	__th_9 := xaObjElfPushU16(nr16, __th_8)
-	__th_10 := xaObjElfPushU16(0, __th_9)
-	return xaObjElfPushU32(ch, __th_10)
+	__th_3 := xaObjCoffPushU32(0, __th_2)
+	__th_4 := xaObjCoffPushU32(0, __th_3)
+	__th_5 := xaObjCoffPushU32(rawSz, __th_4)
+	__th_6 := xaObjCoffPushU32(rawPtr, __th_5)
+	__th_7 := xaObjCoffPushU32(relPtr, __th_6)
+	__th_8 := xaObjCoffPushU32(0, __th_7)
+	__th_9 := xaObjCoffPushU16(nr16, __th_8)
+	__th_10 := xaObjCoffPushU16(0, __th_9)
+	return xaObjCoffPushU32(ch, __th_10)
 }
 
 // Return true if ops-asc has any push-nonvol or alloc after a set-fpreg (making FrameRegister unsafe).
@@ -364,7 +401,7 @@ func xaObjCoffPushU16List(xs any, acc any) any {
 	if (xs == nil) {
 		return acc
 	} else {
-		return xaObjCoffPushU16List(alTail(xs), xaObjElfPushU16(alHead(xs), acc))
+		return xaObjCoffPushU16List(alTail(xs), xaObjCoffPushU16(alHead(xs), acc))
 	}
 }
 
@@ -395,12 +432,12 @@ func xaObjCoffBuildUnwindLoop(entries any, xrev any, xoff any, prev any, poff an
 			__th_5 := alCons(((freg & 15) | alWrap(alShl((foff & 15), 4))), __th_4)
 			return xaObjCoffPushU16List(slots, __th_5)
 		}()
-		x2 := func() any { if alTruthy(oddP) { return xaObjElfPushU16(0, x1) }; return x1 }()
+		x2 := func() any { if alTruthy(oddP) { return xaObjCoffPushU16(0, x1) }; return x1 }()
 		p1 := func() any {
 			__th_1 := prev
-			__th_2 := xaObjElfPushU32(fnStart, __th_1)
-			__th_3 := xaObjElfPushU32(fnEnd, __th_2)
-			return xaObjElfPushU32(xoff, __th_3)
+			__th_2 := xaObjCoffPushU32(fnStart, __th_1)
+			__th_3 := xaObjCoffPushU32(fnEnd, __th_2)
+			return xaObjCoffPushU32(xoff, __th_3)
 		}()
 		__th_1 := prelRev
 		__th_2 := alCons([]any{poff, 0, 3}, __th_1)
@@ -734,17 +771,17 @@ func xaObjCoffEmit(bundle any) any {
 		__th_8 := xaObjCoffPushShdr(".pdata", pdataSz, pdataPtr, prelPtr, npRels, 1076887616, __th_7)
 		__th_9 := xaObjCoffPushPayloadPatched(textPayload, tpatchM, __th_8)
 		__th_10 := xaObjCoffPushRelocTbl(trelocs, ntRels, __th_9)
-		__th_11 := xaObjElfPushZeros(padData, __th_10)
+		__th_11 := xaObjCoffPushZeros(padData, __th_10)
 		__th_12 := xaObjCoffPushPayloadPatched(dataPayload, dpatchM, __th_11)
 		__th_13 := xaObjCoffPushRelocTbl(drelocs, ndRels, __th_12)
-		__th_14 := xaObjElfPushZeros(padXdata, __th_13)
-		__th_15 := xaObjElfPushBytesList(xdataBytes, __th_14)
-		__th_16 := xaObjElfPushZeros(padPdata, __th_15)
-		__th_17 := xaObjElfPushBytesList(pdataBytes, __th_16)
+		__th_14 := xaObjCoffPushZeros(padXdata, __th_13)
+		__th_15 := xaObjCoffPushBytesList(xdataBytes, __th_14)
+		__th_16 := xaObjCoffPushZeros(padPdata, __th_15)
+		__th_17 := xaObjCoffPushBytesList(pdataBytes, __th_16)
 		__th_18 := xaObjCoffPushRelocTbl(prelocs, npRels, __th_17)
-		__th_19 := xaObjElfPushBytesList(symBytes, __th_18)
-		__th_20 := xaObjElfPushU32(strSz, __th_19)
-		return xaObjElfPushBytesList(reverse(strRev), __th_20)
+		__th_19 := xaObjCoffPushBytesList(symBytes, __th_18)
+		__th_20 := xaObjCoffPushU32(strSz, __th_19)
+		return xaObjCoffPushBytesList(reverse(strRev), __th_20)
 	}()
 	return reverse(outRev)
 }
