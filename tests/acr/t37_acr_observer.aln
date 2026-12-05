@@ -648,6 +648,147 @@
     (assert-ok "life-obs-stop" (obs/observer-stop o))
     t))
 
+;; Send a raw HTTP request string over TCP to 127.0.0.1:port and read the full response.
+(def- raw-http-req ((port i64) (req str)) -> str !io
+  (let ((fd (require-some "raw-http-connect" (net/acr-tcp-connect-opt "127.0.0.1" port 2000))))
+    (net/acr-tcp-write-opt fd req 2000)
+    (let ((resp (tcp-read-until fd "" "___never_match___" 12)))
+      (net/acr-tcp-close fd)
+      resp)))
+
+;; Attach n stalled dummy WS subscribers via ObsWsAttach and return their pids.
+(def- attach-n-ws-subs ((eng (pid obs/ObsCmd)) (i i64) (n i64)
+                        (acc (list (pid obs/WsSubCmd)))) -> (list (pid obs/WsSubCmd)) !actors
+  (if (fx> i n)
+    acc
+    (let ((s (spawn stalled-sub-loop nil))
+          (ref (fx+ 90000 i)))
+      (send eng (obs/ObsWsAttach (self) ref s))
+      (let ((ok (recv-match ((obs/ObsAck r v) :when (fx= r ref) v) ((:after 2000) nil))))
+        (assert-ok (cat "ws-sub-cap-attach-" (str i)) ok))
+      (attach-n-ws-subs eng (fx+ i 1) n (cons s acc)))))
+
+;; Detach and kill a list of dummy WS subscribers.
+(def- cleanup-ws-subs ((eng (pid obs/ObsCmd)) (subs (list (pid obs/WsSubCmd)))) -> bool !actors
+  (if (null subs)
+    t
+    (progn
+      (send eng (obs/ObsWsDetach (car subs)))
+      (sup/exit-actor (car subs) 'kill)
+      (cleanup-ws-subs eng (cdr subs)))))
+
+;; ---------------------------------------------------------------------------
+;; Phase 6: Wave-2B Bug-Hunt Regressions (XSS token, empty Origin, tree orphans/cycles,
+;;          WS subscriber cap, live re-register metrics, read-timeout clamp)
+;; ---------------------------------------------------------------------------
+
+;; Verify all Wave-2B adversarial hunt fixes for lib/acr_observer.aln.
+(def- test-wave2b-hunt-regressions () -> bool (!io !fs-ro !actors !dyn !try)
+  (let* ((evil-tok "tok</script><script>alert(1)</script>&x")
+         (opts (obs/make-obsopts 64 t "hunt-node" t -1))
+         (o (require-some "hunt-obs-start" (obs/observer-start-opts-with-token 0 opts evil-tok)))
+         (port (obs/observer-port o))
+         (wport (obs/observer-ws-port o))
+         (eng (obs/observer-pid o)))
+
+    ;; 1. XSS via kill-token </script> escaped in dashboard HTML + nosniff & X-Frame-Options headers.
+    (let ((raw-html (raw-http-req port
+                      (cat "GET / HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\nConnection: close\r\n\r\n"))))
+      (assert-ok "hunt-xss-no-raw-script-close" (not (str-contains-p raw-html "</script><script>alert")))
+      (assert-ok "hunt-xss-escaped-token" (str-contains-p raw-html "\\u003c\\/script\\u003e"))
+      (assert-ok "hunt-hdr-nosniff" (str-contains-p raw-html "x-content-type-options: nosniff"))
+      (assert-ok "hunt-hdr-xfo" (str-contains-p raw-html "x-frame-options: DENY")))
+
+    ;; 2. Present-but-empty Origin: header rejected on BOTH POST /api/kill and WS /ws.
+    (let* ((v (spawn worker-loop nil))
+           (vid (obs/observer-register o v "empty-orig-victim" "worker" nil))
+           (kresp (raw-http-req port
+                    (cat "POST /api/kill?pid=" (str vid) " HTTP/1.1\r\n"
+                         "Host: 127.0.0.1:" (str port) "\r\n"
+                         "Origin:\r\n"
+                         "X-Observer-Token: " evil-tok "\r\n"
+                         "Content-Length: 0\r\nConnection: close\r\n\r\n"))))
+      (assert-ok "hunt-empty-origin-kill-403" (str-contains-p kresp " 403 "))
+      (assert-ok "hunt-empty-origin-kill-err" (str-contains-p kresp "forbidden_origin"))
+      ;; Victim must still be alive.
+      (send v (WorkerPing (self) 10))
+      (assert-ok "hunt-empty-origin-victim-alive"
+        (fx= (recv-match ((WorkerPong x) x) ((:after 2000) -1)) 11))
+      (send v (WorkerStop)))
+    (let* ((fd (require-some "empty-orig-ws-conn" (net/acr-tcp-connect-opt "127.0.0.1" wport 2000)))
+           (ws-key (ws/acr-ws-base64-encode (ws/acr-ws-rand-bytes 16)))
+           (wreq (cat "GET /ws HTTP/1.1\r\n"
+                      "Host: 127.0.0.1:" (str wport) "\r\n"
+                      "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                      "Sec-WebSocket-Key: " ws-key "\r\n"
+                      "Sec-WebSocket-Version: 13\r\n"
+                      "Origin:\r\n\r\n"))
+           (_w (net/acr-tcp-write-opt fd wreq 2000))
+           (wresp (tcp-read-until fd "" "\"type\":\"snapshot\"" 6)))
+      (net/acr-tcp-close fd)
+      (assert-ok "hunt-empty-origin-ws-rejected" (not (str-contains-p wresp "\"type\":\"snapshot\"")))
+      (assert-ok "hunt-empty-origin-ws-clients-0" (fx= (wait-ws-clients o 0 40) 0)))
+
+    ;; 3. Orphaned sub-supervisor + mutual parent cycle + self-parent all appear in GET /api/tree.
+    (let* ((s1 (spawn worker-loop nil))
+           (s2 (spawn worker-loop nil))
+           (s3 (spawn worker-loop nil))
+           (s4 (spawn worker-loop nil))
+           (s5 (spawn worker-loop nil))
+           (sid1 (obs/observer-register-supervisor o s1 "root-gone" "one-for-one" 0 nil 0 "healthy"))
+           (_sid2 (obs/observer-register-supervisor o s2 "orphan-child" "one-for-one" sid1 nil 0 "healthy"))
+           (sid3 (obs/observer-register-supervisor o s3 "cyc-a" "one-for-one" 0 nil 0 "healthy"))
+           (sid4 (obs/observer-register-supervisor o s4 "cyc-b" "one-for-one" sid3 nil 0 "healthy"))
+           (sid5 (obs/observer-register-supervisor o s5 "self-par" "one-for-one" 0 nil 0 "healthy")))
+      (obs/observer-unregister-supervisor o s1)
+      ;; Create 2-cycle (cyc-a <-> cyc-b) and self-parent (self-par -> self-par).
+      (obs/observer-register-supervisor o s3 "cyc-a" "one-for-one" sid4 nil 0 "healthy")
+      (obs/observer-register-supervisor o s5 "self-par" "one-for-one" sid5 nil 0 "healthy")
+      (let ((r-tree (http-resp-parts (http/acr-http-get "127.0.0.1" port "/api/tree"))))
+        (assert-ok "hunt-tree-200" (fx= (car r-tree) 200))
+        (assert-ok "hunt-tree-has-orphan" (str-contains-p (cdr r-tree) "\"name\":\"orphan-child\""))
+        (assert-ok "hunt-tree-has-cyc-a" (str-contains-p (cdr r-tree) "\"name\":\"cyc-a\""))
+        (assert-ok "hunt-tree-has-cyc-b" (str-contains-p (cdr r-tree) "\"name\":\"cyc-b\""))
+        (assert-ok "hunt-tree-has-self-par" (str-contains-p (cdr r-tree) "\"name\":\"self-par\"")))
+      (send s1 (WorkerStop))
+      (send s2 (WorkerStop))
+      (send s3 (WorkerStop))
+      (send s4 (WorkerStop))
+      (send s5 (WorkerStop)))
+
+    ;; 4. Bounded WS subscriber cap (64): 65th attach returns (ObsAck ref nil).
+    (let* ((subs (attach-n-ws-subs eng 1 64 nil))
+           (extra (spawn stalled-sub-loop nil)))
+      (assert-ok "hunt-ws-cap-at-64" (fx= (obs/obssummary-ws-clients (obs/observer-summary o)) 64))
+      (send eng (obs/ObsWsAttach (self) 99901 extra))
+      (let ((ack65 (recv-match ((obs/ObsAck r v) :when (fx= r 99901) v) ((:after 2000) t))))
+        (assert-ok "hunt-ws-cap-65th-rejected" (not ack65)))
+      (assert-ok "hunt-ws-cap-stays-64" (fx= (obs/obssummary-ws-clients (obs/observer-summary o)) 64))
+      ;; Detaching one slot allows extra to attach.
+      (send eng (obs/ObsWsDetach (car subs)))
+      (sup/exit-actor (car subs) 'kill)
+      (send eng (obs/ObsWsAttach (self) 99902 extra))
+      (let ((ack-re (recv-match ((obs/ObsAck r v) :when (fx= r 99902) v) ((:after 2000) nil))))
+        (assert-ok "hunt-ws-cap-slot-freed" ack-re))
+      (send eng (obs/ObsWsDetach extra))
+      (sup/exit-actor extra 'kill)
+      (cleanup-ws-subs eng (cdr subs))
+      (assert-ok "hunt-ws-cap-cleaned-0" (fx= (wait-ws-clients o 0 40) 0)))
+
+    ;; 5. Live re-registration preserves msg-count and latency-us.
+    (let* ((w (spawn worker-loop nil))
+           (_id (obs/observer-register o w "live-metric" "worker" nil)))
+      (obs/observer-record-metric o w 33 77)
+      (obs/observer-register o w "live-metric-renamed" "worker" (list "v2"))
+      (let ((info (require-some "hunt-rereg-info" (obs/observer-process-info o w))))
+        (assert-ok "hunt-rereg-keeps-msgs" (fx= (obs/obsprocess-msg-count info) 33))
+        (assert-ok "hunt-rereg-keeps-lat" (fx= (obs/obsprocess-latency-us info) 77))
+        (assert-ok "hunt-rereg-updated-name" (equal (obs/obsprocess-name info) "live-metric-renamed")))
+      (send w (WorkerStop)))
+
+    (assert-ok "hunt-obs-stop" (obs/observer-stop o))
+    t))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry Point
 ;; ---------------------------------------------------------------------------
@@ -659,5 +800,6 @@
   (test-opt-in-kill-and-security)
   (test-resilience-regressions)
   (test-lifetime-bounds)
-  (print "PASS t37_acr_observer: escaping=ok http=ok ws=ok down=ok ring=256/256 kill=auth+csrf+overflow+main stop=ok resilience=ok lifetime=ok")
+  (test-wave2b-hunt-regressions)
+  (print "PASS t37_acr_observer: escaping=ok http=ok ws=ok down=ok ring=256/256 kill=auth+csrf+overflow+main stop=ok resilience=ok lifetime=ok hunt=ok")
   0)

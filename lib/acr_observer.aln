@@ -161,6 +161,16 @@
     (QpFound (val str))
     (QpDuplicate))
 
+  ;; Result of serializing one supervisor subtree while tracking visited node IDs for cycle safety.
+  (struct SupJsonAcc
+    (json str)
+    (visited (map i64 bool)))
+
+  ;; Result of serializing a list of supervisor subtrees while threading visited node IDs.
+  (struct SupListAcc
+    (items (list str))
+    (visited (map i64 bool)))
+
   ;; Internal mutable-by-recursion state owned exclusively by the observer engine actor.
   (struct ObsState
     (start-ns i64)
@@ -221,7 +231,7 @@
     (ObsGetProcessesJson (reply-to (pid ObsReply)) (ref i64))
     (ObsGetTreeJson (reply-to (pid ObsReply)) (ref i64))
     (ObsGetEventsJson (reply-to (pid ObsReply)) (ref i64))
-    (ObsKillById (reply-to (pid ObsReply)) (ref i64) (id i64) (origin str))
+    (ObsKillById (reply-to (pid ObsReply)) (ref i64) (id i64) (origin (? str)))
     (ObsWsAttach (reply-to (pid ObsReply)) (ref i64) (sub (pid WsSubCmd)))
     (ObsWsAck (sub (pid WsSubCmd)))
     (ObsWsDetach (sub (pid WsSubCmd)))
@@ -274,6 +284,26 @@
   ;; Wrap string s in double quotes with full RFC 8259 JSON escaping.
   (def- json-str ((s str)) -> str
     (cat "\"" (obs-json-escape s) "\""))
+
+  ;; Escape a single byte for safe embedding inside an inline HTML <script> JSON string literal,
+  ;; preventing </script> breakout and HTML parser entity ambiguity.
+  (def- js-inline-escape-byte ((b i64)) -> str
+    (cond
+      ((fx= b 60) "\\u003c")
+      ((fx= b 62) "\\u003e")
+      ((fx= b 38) "\\u0026")
+      ((fx= b 47) "\\/")
+      (t (json-escape-byte b))))
+
+  ;; Tail-recursively escape bytes of s for safe inline <script> string literal embedding.
+  (def- js-inline-escape-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (js-inline-escape-loop s (fx+ i 1) n (cons (js-inline-escape-byte (byte s i)) acc))))
+
+  ;; Wrap string s in double quotes with JSON plus HTML-script-safe (<, >, &, /) escaping.
+  (def- js-inline-str ((s str)) -> str
+    (cat "\"" (js-inline-escape-loop s 0 (len s) nil) "\""))
 
   ;; Escape a single byte for safe HTML text and attribute rendering (XSS prevention).
   (def- html-escape-byte ((b i64)) -> str
@@ -374,31 +404,36 @@
     (let ((v (parse-nonneg-i64 s)))
       (if (fx<= v 0) -1 v)))
 
-  ;; Validate that an Origin header (if non-empty) has valid loopback http:// syntax with port 1..65535.
-  (def- origin-loopback-syntax-p ((origin str)) -> bool
-    (let ((n (len origin)))
-      (if (fx= n 0)
-        t
-        (let* ((port-str
-                 (cond
-                   ((and (fx> n 17) (equal (sub origin 0 17) "http://127.0.0.1:"))
-                    (sub origin 17 n))
-                   ((and (fx> n 17) (equal (sub origin 0 17) "http://localhost:"))
-                    (sub origin 17 n))
-                   ((and (fx> n 13) (equal (sub origin 0 13) "http://[::1]:"))
-                    (sub origin 13 n))
-                   ((or (equal origin "http://127.0.0.1")
-                        (equal origin "http://localhost")
-                        (equal origin "http://[::1]"))
-                    "80")
-                   (t "")))
-               (p (parse-pos-i64 port-str)))
-          (and (fx>= p 1) (fx<= p 65535))))))
+  ;; Validate that an optional Origin header (nil when absent) is absent or has valid loopback http:// syntax.
+  ;; A present-but-empty Origin header ("") is rejected rather than treated as absent.
+  (def- origin-loopback-syntax-p ((origin (? str))) -> bool
+    (if (null origin)
+      t
+      (let ((n (len origin)))
+        (if (fx= n 0)
+          nil
+          (let* ((port-str
+                   (cond
+                     ((and (fx> n 17) (equal (sub origin 0 17) "http://127.0.0.1:"))
+                      (sub origin 17 n))
+                     ((and (fx> n 17) (equal (sub origin 0 17) "http://localhost:"))
+                      (sub origin 17 n))
+                     ((and (fx> n 13) (equal (sub origin 0 13) "http://[::1]:"))
+                      (sub origin 13 n))
+                     ((or (equal origin "http://127.0.0.1")
+                          (equal origin "http://localhost")
+                          (equal origin "http://[::1]"))
+                      "80")
+                     (t "")))
+                 (p (parse-pos-i64 port-str)))
+            (and (fx>= p 1) (fx<= p 65535)))))))
 
-  ;; Validate that an Origin header (if non-empty) exactly matches our bound loopback HTTP origin.
-  (def- allowed-origin-p ((origin str) (http-port i64)) -> bool
+  ;; Validate that an optional Origin header (nil when absent) is absent or matches our bound loopback origin.
+  ;; A present-but-empty Origin header ("") is rejected so malformed cross-origin requests cannot bypass checks.
+  (def- allowed-origin-p ((origin (? str)) (http-port i64)) -> bool
     (cond
-      ((fx= (len origin) 0) t)
+      ((null origin) t)
+      ((fx= (len origin) 0) nil)
       ((or (fx<= http-port 0) (fx> http-port 65535)) nil)
       (t
        (let ((pstr (str http-port)))
@@ -766,46 +801,74 @@
                          ",\"status\":\"unknown\",\"role\":\"actor\"}")))))
         (sup-child-procs-json (cdr child-ids) procs (cons item acc)))))
 
-  ;; Filter supervisor nodes whose parent-id equals target-parent.
+  ;; Filter supervisor nodes whose parent-id equals target-parent (excluding already-visited nodes).
   (def- filter-child-sups ((nodes (list ObsSupNode)) (target-parent i64)
-                           (acc (list ObsSupNode))) -> (list ObsSupNode)
+                           (visited (map i64 bool)) (acc (list ObsSupNode))) -> (list ObsSupNode)
     (if (null nodes)
       (reverse acc)
-      (let ((n (car nodes)))
-        (if (fx= (obssupnode-parent-id n) target-parent)
-          (filter-child-sups (cdr nodes) target-parent (cons n acc))
-          (filter-child-sups (cdr nodes) target-parent acc)))))
+      (let* ((n (car nodes))
+             (nid (obssupnode-id n)))
+        (if (and (fx= (obssupnode-parent-id n) target-parent) (not (has visited nid)))
+          (filter-child-sups (cdr nodes) target-parent visited (cons n acc))
+          (filter-child-sups (cdr nodes) target-parent visited acc)))))
 
-  ;; Serialize one supervisor node and its nested sub-supervisors (bounded depth for cycle safety).
-  (def- sup-node-to-json ((node ObsSupNode) (all-sups (list ObsSupNode))
-                          (procs (map i64 ObsProcess)) (depth i64)) -> str
-    (let* ((sub-sups (if (fx<= depth 0) nil (filter-child-sups all-sups (obssupnode-id node) nil)))
-           (sub-json (sup-list-to-json sub-sups all-sups procs (fx- depth 1) nil)))
-      (bytes-concat
-        (list "{\"id\":" (str (obssupnode-id node))
-              ",\"pid\":" (json-str (cat "sup#" (str (obssupnode-id node))))
-              ",\"name\":" (json-str (obssupnode-name node))
-              ",\"strategy\":" (json-str (obssupnode-strategy node))
-              ",\"parent_id\":" (str (obssupnode-parent-id node))
-              ",\"restarts\":" (str (obssupnode-restarts node))
-              ",\"health\":" (json-str (obssupnode-health node))
-              ",\"children\":" (sup-child-procs-json (obssupnode-children node) procs nil)
-              ",\"sub_supervisors\":" sub-json
-              "}"))))
-
-  ;; Serialize a list of supervisor nodes into a JSON array string.
-  (def- sup-list-to-json ((nodes (list ObsSupNode)) (all-sups (list ObsSupNode))
-                          (procs (map i64 ObsProcess)) (depth i64) (acc (list str))) -> str
+  ;; Collect root supervisors: parent-id == 0, self-parented, or parent-id absent from sups (orphans).
+  (def- filter-root-sups ((nodes (list ObsSupNode)) (sups (map i64 ObsSupNode))
+                          (acc (list ObsSupNode))) -> (list ObsSupNode)
     (if (null nodes)
-      (cat "[" (join-str (reverse acc) ",") "]")
-      (sup-list-to-json (cdr nodes) all-sups procs depth
-        (cons (sup-node-to-json (car nodes) all-sups procs depth) acc))))
+      (reverse acc)
+      (let* ((n (car nodes))
+             (nid (obssupnode-id n))
+             (pid (obssupnode-parent-id n)))
+        (if (or (fx<= pid 0) (fx= pid nid) (not (has sups pid)))
+          (filter-root-sups (cdr nodes) sups (cons n acc))
+          (filter-root-sups (cdr nodes) sups acc)))))
 
-  ;; Serialize the full supervisor topology starting from root supervisors (parent-id == 0).
+  ;; Serialize one supervisor node and its unvisited nested sub-supervisors in O(N) cycle-safe time.
+  (def- sup-node-to-json ((node ObsSupNode) (all-sups (list ObsSupNode))
+                          (procs (map i64 ObsProcess)) (visited (map i64 bool))) -> SupJsonAcc
+    (let* ((nid (obssupnode-id node))
+           (vis1 (put visited nid t))
+           (sub-sups (filter-child-sups all-sups nid vis1 nil))
+           (sub-res (sup-list-to-json sub-sups all-sups procs vis1 nil))
+           (sub-json (cat "[" (join-str (reverse (suplistacc-items sub-res)) ",") "]"))
+           (obj (bytes-concat
+                  (list "{\"id\":" (str nid)
+                        ",\"pid\":" (json-str (cat "sup#" (str nid)))
+                        ",\"name\":" (json-str (obssupnode-name node))
+                        ",\"strategy\":" (json-str (obssupnode-strategy node))
+                        ",\"parent_id\":" (str (obssupnode-parent-id node))
+                        ",\"restarts\":" (str (obssupnode-restarts node))
+                        ",\"health\":" (json-str (obssupnode-health node))
+                        ",\"children\":" (sup-child-procs-json (obssupnode-children node) procs nil)
+                        ",\"sub_supervisors\":" sub-json
+                        "}"))))
+      (make-supjsonacc obj (suplistacc-visited sub-res))))
+
+  ;; Serialize a list of supervisor nodes into reversed JSON items, threading visited node IDs.
+  (def- sup-list-to-json ((nodes (list ObsSupNode)) (all-sups (list ObsSupNode))
+                          (procs (map i64 ObsProcess)) (visited (map i64 bool))
+                          (acc (list str))) -> SupListAcc
+    (if (null nodes)
+      (make-suplistacc acc visited)
+      (let* ((n (car nodes))
+             (nid (obssupnode-id n)))
+        (if (has visited nid)
+          (sup-list-to-json (cdr nodes) all-sups procs visited acc)
+          (let ((r (sup-node-to-json n all-sups procs visited)))
+            (sup-list-to-json (cdr nodes) all-sups procs (supjsonacc-visited r)
+              (cons (supjsonacc-json r) acc)))))))
+
+  ;; Serialize the full supervisor topology: roots (including orphans whose parent was removed/evicted)
+  ;; followed by any remaining disconnected cycle members so every registered supervisor appears once.
   (def- tree-to-json ((st ObsState)) -> str
-    (let* ((all-sups (state-supervisors st))
-           (roots (filter-child-sups all-sups 0 nil)))
-      (sup-list-to-json roots all-sups (obsstate-procs st) 16 nil)))
+    (let* ((sups (obsstate-sups st))
+           (procs (obsstate-procs st))
+           (all-sups (state-supervisors st))
+           (roots (filter-root-sups all-sups sups nil))
+           (r1 (sup-list-to-json roots all-sups procs (map) nil))
+           (r2 (sup-list-to-json all-sups all-sups procs (suplistacc-visited r1) (suplistacc-items r1))))
+      (cat "[" (join-str (reverse (suplistacc-items r2)) ",") "]")))
 
   ;; Serialize a full live snapshot JSON object for WebSocket initial sync and dashboard refresh.
   (def- snapshot-to-json ((st ObsState) (now-ms i64)) -> str
@@ -1048,12 +1111,18 @@
            (old-p (if (and existing (has procs0 id)) (get procs0 id) nil))
            (was-dead (and (not (null old-p)) (not (eq (obsprocess-status old-p) 'alive))))
            (proc
-             (if was-dead
-               (make-obsprocess id target name 'dead role tags
-                 (obsprocess-msg-count old-p) (obsprocess-latency-us old-p)
-                 (obsprocess-registered-ms old-p) (obsprocess-exited-ms old-p)
-                 (obsprocess-exit-reason old-p))
-               (make-obsprocess id target name 'alive role tags 0 0 now-ms 0 "")))
+             (cond
+               (was-dead
+                (make-obsprocess id target name 'dead role tags
+                  (obsprocess-msg-count old-p) (obsprocess-latency-us old-p)
+                  (obsprocess-registered-ms old-p) (obsprocess-exited-ms old-p)
+                  (obsprocess-exit-reason old-p)))
+               ((not (null old-p))
+                (make-obsprocess id target name 'alive role tags
+                  (obsprocess-msg-count old-p) (obsprocess-latency-us old-p)
+                  (obsprocess-registered-ms old-p) 0 ""))
+               (t
+                (make-obsprocess id target name 'alive role tags 0 0 now-ms 0 ""))))
            (mon1 (if was-dead
                    (obsstate-monitored st)
                    (ensure-monitored (obsstate-monitored st) target (obsstate-my-node st))))
@@ -1266,9 +1335,9 @@
           (try-send-reply reply-to (ObsAck ref t))
           next-st))))
 
-  ;; Handle ObsKillById: enforce allow-kill, Origin match, and forbid killing main/remote/engine PIDs.
+  ;; Handle ObsKillById: enforce allow-kill, Origin match, and forbid killing invalid/main/remote/engine PIDs.
   (def- handle-kill-by-id ((st ObsState) (reply-to (pid ObsReply)) (ref i64)
-                           (id i64) (origin str)) -> ObsState (!io !actors !try)
+                           (id i64) (origin (? str))) -> ObsState (!io !actors !try)
     (cond
       ((not (obsopts-allow-kill (obsstate-opts st)))
        (try-send-reply reply-to (ObsKillReply ref 403 "{\"ok\":false,\"error\":\"kill_disabled\"}"))
@@ -1289,6 +1358,9 @@
          (cond
            ((not (eq (obsprocess-status p) 'alive))
             (try-send-reply reply-to (ObsKillReply ref 409 "{\"ok\":false,\"error\":\"already_dead\"}"))
+            st)
+           ((or (fx< dst-node 0) (fx< dst-local 0))
+            (try-send-reply reply-to (ObsKillReply ref 400 "{\"ok\":false,\"error\":\"invalid_target\"}"))
             st)
            ((and (fx> dst-node 0) (not (fx= dst-node my-node)))
             (try-send-reply reply-to (ObsKillReply ref 400 "{\"ok\":false,\"error\":\"cannot_kill_remote\"}"))
@@ -1402,14 +1474,18 @@
        (obs-engine-loop (handle-kill-by-id st reply-to ref id origin)))
       ((ObsWsAttach reply-to ref sub)
        (let* ((subs0 (obsstate-ws-subs st))
-              (already (has subs0 sub))
-              (mon1 (if already
-                      (obsstate-monitored st)
-                      (ensure-monitored (obsstate-monitored st) (as-target-pid sub) (obsstate-my-node st))))
-              (subs1 (if already subs0 (put subs0 sub 0)))
-              (next-st (obsstate-with-monitored (obsstate-with-ws-subs st subs1) mon1)))
-         (try-send-reply reply-to (ObsAck ref t))
-         (obs-engine-loop next-st)))
+              (already (has subs0 sub)))
+         (if (and (not already) (fx>= (len subs0) 64))
+           (progn
+             (try-send-reply reply-to (ObsAck ref nil))
+             (obs-engine-loop st))
+           (let* ((mon1 (if already
+                          (obsstate-monitored st)
+                          (ensure-monitored (obsstate-monitored st) (as-target-pid sub) (obsstate-my-node st))))
+                  (subs1 (if already subs0 (put subs0 sub 0)))
+                  (next-st (obsstate-with-monitored (obsstate-with-ws-subs st subs1) mon1)))
+             (try-send-reply reply-to (ObsAck ref t))
+             (obs-engine-loop next-st)))))
       ((ObsWsAck sub)
        (let ((subs0 (obsstate-ws-subs st)))
          (if (has subs0 sub)
@@ -1492,11 +1568,11 @@
   ;; Interactive Self-Contained HTML Dashboard (Zero External Dependencies)
   ;; ---------------------------------------------------------------------------
 
-  ;; Render the self-contained HTML+CSS+JS Erlang :observer-style dashboard with XSS-safe node name.
+  ;; Render the self-contained HTML+CSS+JS Erlang :observer-style dashboard with XSS-safe node name and token.
   (def- render-dashboard-html ((opts ObsOpts) (ws-port i64) (kill-token str)) -> str
     (let ((safe-node (obs-html-escape (obsopts-node-name opts)))
           (kill-flag (if (obsopts-allow-kill opts) "true" "false"))
-          (js-token (json-str (if (obsopts-allow-kill opts) kill-token ""))))
+          (js-token (js-inline-str (if (obsopts-allow-kill opts) kill-token ""))))
       (bytes-concat
         (list
           "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
@@ -1588,14 +1664,17 @@
   (def- (http-json-resp w) ((status i64) (body str)) -> (map sym w)
     (http/acr-http-response status
       (map "content-type" "application/json; charset=utf-8"
-           "cache-control" "no-store")
+           "cache-control" "no-store"
+           "x-content-type-options" "nosniff")
       body))
 
-  ;; Build an HTML HTTP response map with XSS-safe headers.
+  ;; Build an HTML HTTP response map with XSS-safe and clickjacking-defense headers.
   (def- (http-html-resp w) ((status i64) (body str)) -> (map sym w)
     (http/acr-http-response status
       (map "content-type" "text/html; charset=utf-8"
-           "cache-control" "no-store")
+           "cache-control" "no-store"
+           "x-content-type-options" "nosniff"
+           "x-frame-options" "DENY")
       body))
 
   ;; Extract string field k from an HTTP request map with "" fallback.
@@ -1606,16 +1685,22 @@
           (if (stringp val) val ""))
         "")))
 
-  ;; Extract lowercase HTTP header hname from request map req0, returning "" if absent.
-  (def- (req-header v) ((req0 (map sym v)) (hname str)) -> str
+  ;; Extract lowercase HTTP header hname from request map req0, returning nil when absent
+  ;; (preserving "" for a present-but-empty header so callers never confuse absent with empty).
+  (def- (req-header-opt v) ((req0 (map sym v)) (hname str)) -> (? str)
     (let ((req (if (fx= 0 1) 'req req0)))
       (if (has req ':headers)
         (let ((hdrs (get req ':headers)))
           (if (and (mapp hdrs) (has hdrs hname))
             (let ((val (get hdrs hname)))
               (if (stringp val) val ""))
-            ""))
-        "")))
+            nil))
+        nil)))
+
+  ;; Extract lowercase HTTP header hname from request map req0, returning "" if absent.
+  (def- (req-header v) ((req0 (map sym v)) (hname str)) -> str
+    (let ((v0 (req-header-opt req0 hname)))
+      (if (null v0) "" v0)))
 
   ;; Dispatch a read-only JSON RPC to engine, returning 503 cleanly if the engine is stopped/unavailable.
   (def- (http-json-rpc-resp w) ((engine (pid ObsCmd)) (ref i64) (cmd ObsCmd)) -> (map sym w) (!actors !try)
@@ -1626,7 +1711,7 @@
 
   ;; Handle POST /api/kill?pid=<id> enforcing allow-kill, Origin check, constant-time token, and safe PID parsing.
   (def- (handle-http-kill w) ((engine (pid ObsCmd)) (opts ObsOpts) (kill-token str)
-                              (query str) (origin str) (req-tok str)) -> (map sym w) (!io !actors !try)
+                              (query str) (origin (? str)) (req-tok str)) -> (map sym w) (!io !actors !try)
     (cond
       ((not (obsopts-allow-kill opts))
        (http-json-resp 403 "{\"ok\":false,\"error\":\"kill_disabled\"}"))
@@ -1679,19 +1764,21 @@
                (http-json-rpc-resp engine ref (ObsGetEventsJson (self) ref))))
             ((and (equal method "POST") (equal path "/api/kill"))
              (handle-http-kill engine opts kill-token query
-               (req-header req "origin")
+               (req-header-opt req "origin")
                (req-header req "x-observer-token")))
             (t
              (http-json-resp 404 "{\"error\":\"not_found\"}")))))))
 
-  ;; Dedicated per-client WebSocket pusher actor receiving WsPushJson frames and acking backpressure.
-  (def- ws-pusher-loop ((conn ws/WsConn) (engine (pid ObsCmd))) -> sym (!io !fs-ro !actors !try)
+  ;; Dedicated per-client WebSocket pusher actor receiving WsPushJson frames, acking backpressure,
+  ;; and exiting promptly if its owning connection actor goes down.
+  (def- ws-pusher-loop ((conn ws/WsConn) (engine (pid ObsCmd)) (owner ObsTargetPid)) -> sym (!io !fs-ro !actors !try)
     (recv-match
+      ((list 'down p _) :when (equal p owner) 'owner-down)
       ((WsPushJson payload)
        (if (ws/acr-ws-send-text conn payload)
          (progn
            (try-send-engine engine (ObsWsAck (self)))
-           (ws-pusher-loop conn engine))
+           (ws-pusher-loop conn engine owner))
          'closed))
       ((WsSubStop) 'stopped)))
 
@@ -1748,11 +1835,12 @@
               ((ObsIdReply _ p) p)
               (_ -1)))))))
 
-  ;; Build the per-connection WebSocket handler validating path & Origin before attaching and streaming.
+  ;; Build the per-connection WebSocket handler validating path, optional Origin, and subscriber capacity.
   (def- make-ws-handler ((engine (pid ObsCmd))) -> (fn (ws/WsConn) sym (!io !fs-ro !actors !try)) (!io !fs-ro !actors !dyn !try)
     (lambda ((conn ws/WsConn)) -> sym
       (let* ((path (ws/wsconn-path conn))
-             (origin (get-or (ws/wsconn-headers conn) "origin" ""))
+             (hdrs (ws/wsconn-headers conn))
+             (origin (if (has hdrs "origin") (get hdrs "origin") nil))
              (http-port (query-engine-http-port engine)))
         (cond
           ((fx< http-port 0)
@@ -1763,21 +1851,35 @@
            (ws/acr-ws-close conn 1008 "forbidden origin or path")
            'forbidden)
           (t
-           (let* ((pusher (spawn (lambda () (ws-pusher-loop conn engine)) nil))
+           (let* ((owner (as-target-pid (self)))
+                  (pusher (spawn (lambda ()
+                            (monitor owner)
+                            (ws-pusher-loop conn engine owner)) nil))
                   (_mon (monitor pusher))
-                  (aref (next-rpc-ref)))
-             (if (and (try-send-engine engine (ObsWsAttach (self) aref pusher))
-                      (not (null (await-obs-reply-opt aref 1500))))
+                  (aref (next-rpc-ref))
+                  (attached
+                    (if (try-send-engine engine (ObsWsAttach (self) aref pusher))
+                      (let ((rep (await-obs-reply-opt aref 1500)))
+                        (if (null rep)
+                          nil
+                          (match rep
+                            ((ObsAck _ ok) ok)
+                            (_ nil))))
+                      nil)))
+             (if attached
                (let* ((sref (next-rpc-ref))
                       (snap (rpc-json-opt engine sref (ObsGetSnapshotJson (self) sref) 1500)))
                  (if (and (not (null snap)) (ws/acr-ws-send-text conn snap))
                    (ws-recv-loop conn engine pusher)
-                   nil))
-               nil)
-             (try-send-engine engine (ObsWsDetach pusher))
-             (try-send-ws pusher (WsSubStop))
-             (ws/acr-ws-close conn 1000 "bye")
-             'ok))))))
+                   nil)
+                 (try-send-engine engine (ObsWsDetach pusher))
+                 (try-send-ws pusher (WsSubStop))
+                 (ws/acr-ws-close conn 1000 "bye")
+                 'ok)
+               (progn
+                 (try-send-ws pusher (WsSubStop))
+                 (ws/acr-ws-close conn 1013 "too many clients")
+                 'busy))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Public API: Configuration & Lifecycle
@@ -1835,23 +1937,33 @@
                   (ws-srv (if (obsopts-ws-enabled opts)
                             (ws/acr-ws-serve-opts 0 (make-ws-handler eng) (ws/acr-ws-default-opts))
                             nil))
-                  (wport (if (null ws-srv) 0 (ws/acr-ws-port ws-srv)))
-                  (http-srv (http/acr-http-start port
-                              (make-http-handler eng opts wport active-token)
-                              (map ':read-timeout-ms (obsopts-read-timeout-ms opts)))))
-             (if (null http-srv)
+                  (rd-tmo (if (fx<= (obsopts-read-timeout-ms opts) 0) 5000 (obsopts-read-timeout-ms opts))))
+             (if (and (obsopts-ws-enabled opts) (null ws-srv))
                (let ((sref (next-rpc-ref)))
-                 (if (null ws-srv) nil (ws/acr-ws-stop ws-srv))
                  (try-send-engine eng (ObsShutdown me sref))
                  (await-obs-reply-opt sref 1500)
                  (send eng-sup (cons 'stop (cons me nil)))
                  (recv-match ((list 'sup-stopped p) :when (equal p eng-sup) 'ok) ((:after 5000) 'timeout))
+                 (recv-match ((list 'child-done 'obs-engine _) 'ok) ((:after 0) 'ok))
                  nil)
-               (let* ((bound-port (http/acr-http-port http-srv))
-                      (pref (next-rpc-ref)))
-                 (send eng (ObsSetHttpPort me pref bound-port))
-                 (await-obs-reply-opt pref 2000)
-                 (make-observer eng eng-sup bound-port wport http-srv ws-srv opts active-token)))))))))
+               (let* ((wport (if (null ws-srv) 0 (ws/acr-ws-port ws-srv)))
+                      (http-srv (http/acr-http-start port
+                                  (make-http-handler eng opts wport active-token)
+                                  (map ':read-timeout-ms rd-tmo))))
+                 (if (null http-srv)
+                   (let ((sref (next-rpc-ref)))
+                     (if (null ws-srv) nil (ws/acr-ws-stop ws-srv))
+                     (try-send-engine eng (ObsShutdown me sref))
+                     (await-obs-reply-opt sref 1500)
+                     (send eng-sup (cons 'stop (cons me nil)))
+                     (recv-match ((list 'sup-stopped p) :when (equal p eng-sup) 'ok) ((:after 5000) 'timeout))
+                     (recv-match ((list 'child-done 'obs-engine _) 'ok) ((:after 0) 'ok))
+                     nil)
+                   (let* ((bound-port (http/acr-http-port http-srv))
+                          (pref (next-rpc-ref)))
+                     (send eng (ObsSetHttpPort me pref bound-port))
+                     (await-obs-reply-opt pref 2000)
+                     (make-observer eng eng-sup bound-port wport http-srv ws-srv opts active-token)))))))))))
 
   ;; Start a supervised observer on port (0 = ephemeral), auto-generating a CSPRNG kill-token when allow-kill is t.
   (def observer-start-opts ((port i64) (opts ObsOpts)) -> (? Observer) (!io !fs-ro !actors !dyn !try)
@@ -1876,9 +1988,13 @@
       (try-send-engine (observer-engine o) (ObsShutdown me sref))
       (await-obs-reply-opt sref 1500)
       (send eng-sup (cons 'stop (cons me nil)))
-      (recv-match
-        ((list 'sup-stopped p) :when (equal p eng-sup) t)
-        ((:after 5000) nil))))
+      (let ((ok (recv-match
+                  ((list 'sup-stopped p) :when (equal p eng-sup) t)
+                  ((:after 5000) nil))))
+        (recv-match
+          ((list 'child-done 'obs-engine _) t)
+          ((:after 0) nil))
+        ok)))
 
   ;; ---------------------------------------------------------------------------
   ;; Public API: Process Registration, Metrics, Events & Supervisor Topology

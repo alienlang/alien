@@ -8,6 +8,10 @@
 ;;;   3. A forced exit never reached an actor blocked in read-line on an idle blocking stdin, so the killed
 ;;;      actor (and a supervisor 'stop waiting for it) hung until a line arrived; the same must hold when a
 ;;;      competing reader (another actor or an external process) steals the byte poll reported as ready.
+;;;   4. proc-wait on children that closed stdout blocked inside waitid without growing the dirty pool,
+;;;      deadlocking any dirty I/O job (e.g. write-file) needed for those children to exit.
+;;;   5. sys-exec did not count as slow/blocking in the dirty pool, deadlocking unblocking dirty jobs both
+;;;      on the default 2-worker pool and at the 64-worker cap.
 
 (import acr_supervisor :as sup)
 
@@ -268,6 +272,101 @@
           ((eq e 'ok) 'ok)
           (t 'partial))))))
 
+;; Wait for proc-wait on h and report its exit status to parent.
+(def- pw-waiter ((parent (pid any)) (h i64)) (!exec !actors)
+  (send parent (list 'pw (proc-wait h))))
+
+;; Run sys-exec waiting on flag file and report exit status to parent.
+(def- se-waiter ((parent (pid any)) (flag str)) (!exec !actors)
+  (let ((r (sys-exec (list "/bin/sh" "-c"
+                       (cat "while [ ! -f \"" flag "\" ]; do sleep 0.05; done")) "")))
+    (send parent (list 'se (car r)))))
+
+;; Create flag file via dirty write-file so parked proc-wait/sys-exec children can exit.
+(def- flag-writer ((parent (pid any)) (flag str)) (!fs !actors)
+  (write-file flag "go\n")
+  (send parent 'wrote))
+
+;; Spawn k shell children that close stdout immediately and wait for flag file, returning handles.
+(def- spawn-closed-stdout-waiters ((k i64) (flag str) (acc (list i64))) -> (list i64) !exec
+  (if (fx<= k 0)
+    acc
+    (let ((cmd (list "/bin/sh" "-c"
+                 (cat "exec 1>&-; while [ ! -f \"" flag "\" ]; do sleep 0.05; done"))))
+      (spawn-closed-stdout-waiters (fx- k 1) flag (cons (proc-spawn cmd) acc)))))
+
+;; Spawn one pw-waiter actor per handle in hs.
+(def- spawn-pw-waiters ((parent (pid any)) (hs (list i64))) -> bool (!exec !actors)
+  (if (null hs)
+    t
+    (progn
+      (spawn pw-waiter (list parent (car hs)))
+      (spawn-pw-waiters parent (cdr hs)))))
+
+;; Spawn k se-waiter actors waiting for flag file.
+(def- spawn-se-waiters ((parent (pid any)) (k i64) (flag str)) -> bool (!exec !actors)
+  (if (fx<= k 0)
+    t
+    (progn
+      (spawn se-waiter (list parent flag))
+      (spawn-se-waiters parent (fx- k 1) flag))))
+
+;; Collect k tagged zero-exit replies within a 10 s budget per reply.
+(def- collect-zero-exits ((tag sym) (k i64) (ok i64)) -> i64 !actors
+  (if (fx<= k 0)
+    ok
+    (let ((r (recv-match
+               ((list tg st) :when (eq tg tag) (if (equal st 0) 1 0))
+               ((:after 10000) -1))))
+      (if (fx< r 0) ok (collect-zero-exits tag (fx- k 1) (fx+ ok r))))))
+
+;; Bug 4: proc-wait on children that closed stdout must still count as slow and grow the dirty pool
+;; so a write-file that lets those children exit never deadlocks behind them.
+(def- test-dio-proc-wait-hol () -> sym (!io !fs-ro !fs !exec !actors)
+  (if (not (have-exe "dirty pool proc-wait HOL" "/bin/sh"))
+    'skip
+    (let* ((me (self))
+           (flag (cat "/tmp/t_hunt_acr_rt_pw_" (str (sys-time-ns))))
+           (_u (sys-unlink flag))
+           (hs (spawn-closed-stdout-waiters 4 flag nil)))
+      (spawn-pw-waiters me hs)
+      (recv-match ((list 'never-sent) nil) ((:after 250) nil))
+      (spawn flag-writer (list me flag))
+      (let* ((wrote (recv-match ('wrote t) ((:after 10000) nil)))
+             (got (if wrote (collect-zero-exits 'pw 4 0) 0)))
+        (sys-unlink flag)
+        (if (and wrote (fx= got 4))
+          'ok
+          (progn
+            (print (cat "FAIL dio_pw_hol: wrote=" (str wrote) " done=" (str got) "/4"))
+            'fail))))))
+
+;; Bug 5: sys-exec must count as slow, grow the dirty pool, and respect the 56 blocking-job cap
+;; so a write-file unblocking parked sys-exec children never deadlocks (tested at k=4 and k=60).
+(def- run-dio-sysexec-hol ((tag str) (k i64) (settle-ms i64)) -> bool (!io !fs !exec !actors)
+  (let* ((me (self))
+         (flag (cat "/tmp/t_hunt_acr_rt_se_" tag "_" (str (sys-time-ns))))
+         (_u (sys-unlink flag)))
+    (spawn-se-waiters me k flag)
+    (recv-match ((list 'never-sent) nil) ((:after settle-ms) nil))
+    (spawn flag-writer (list me flag))
+    (let* ((wrote (recv-match ('wrote t) ((:after 10000) nil)))
+           (got (if wrote (collect-zero-exits 'se k 0) 0)))
+      (sys-unlink flag)
+      (if (and wrote (fx= got k))
+        t
+        (progn
+          (print (cat "FAIL " tag ": wrote=" (str wrote) " done=" (str got) "/" (str k)))
+          nil)))))
+
+;; Run Bug 5 at small concurrency (4) and past the 56-reader blocking-class cap (60).
+(def- test-dio-sysexec-hol () -> sym (!io !fs-ro !fs !exec !actors)
+  (cond
+    ((not (have-exe "dirty pool sys-exec HOL" "/bin/sh")) 'skip)
+    ((and (run-dio-sysexec-hol "dio_se_4" 4 250) (run-dio-sysexec-hol "dio_se_sat60" 60 1200))
+     'ok)
+    (t 'fail)))
+
 ;; Bug 1: three readers, then 64 readers (every proc slot) parked before the writer is queued.
 (def- test-dio-hol () -> sym (!io !fs-ro !exec !actors)
   (cond
@@ -277,17 +376,20 @@
     (t 'fail)))
 
 ;; Run every parent-mode regression phase and print one PASS or FAIL line.
-(def- parent-main () -> i64 (!io !fs-ro !exec !actors !dyn)
+(def- parent-main () -> i64 (!io !fs-ro !fs !exec !actors !dyn)
   (let* ((hol (test-dio-hol))
+         (pwh (test-dio-proc-wait-hol))
+         (seh (test-dio-sysexec-hol))
          (unl (test-unlink-race))
          (rlk (test-read-line-kill))
-         (summary (cat "dio_hol=" (str hol) " unlink_race=" (str unl) " read_line_kill=" (str rlk))))
-    (if (and (not (eq hol 'fail)) unl (not (eq rlk 'fail)))
+         (summary (cat "dio_hol=" (str hol) " dio_pw_hol=" (str pwh) " dio_se_hol=" (str seh)
+                       " unlink_race=" (str unl) " read_line_kill=" (str rlk))))
+    (if (and (not (eq hol 'fail)) (not (eq pwh 'fail)) (not (eq seh 'fail)) unl (not (eq rlk 'fail)))
       (progn (print (cat "PASS t_hunt_acr_rt: " summary)) 0)
       (progn (print-err (cat "FAIL t_hunt_acr_rt: " summary)) 1))))
 
 ;; Entry point: dispatch child modes (ping, rl-child, rl-race, rl-ext) or run the parent regression.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !dyn)
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !actors !dyn)
   (let* ((argv (sys-argv))
          (mode (if (pairp (cdr argv)) (car (cdr argv)) "")))
     (cond
