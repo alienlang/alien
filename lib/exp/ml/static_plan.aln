@@ -374,7 +374,7 @@
     (if (null ks) (reverse rev) (kv-bindings (cdr ks) (cdr vs) (cons (car vs) (cons (car ks) rev)))))
 
   ;; Updates distinct same-capacity KV pools in one PLAN_RUN and returns caller-owned [greedy-probe, logits].
-  ;; A failure after any KV write poisons the session; stop it instead of reusing partially updated pools.
+  ;; An execution error restores the overwritten K/V rows before returning.
   (def run-decode-plan! ((plan DecodePlan) (metadata-h i64) (ks (list i64)) (vs (list i64)))
     -> (pair sym any) (!io !net !try)
     (if (or (fx< metadata-h 1) (not (fx= (length ks) (decodeplan-layers plan)))
