@@ -9791,7 +9791,7 @@ xae_xat_dvar_owner(S, Smap) ->
             end
     end.
 
-%% Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_analysis.aln.
+%% Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_traits.aln.
 % -spec xae_xat_quote_ty(any()) -> string().
 xae_xat_quote_ty(Args) ->
     case (not (is_list(Args) andalso Args =/= [])) of
@@ -10491,7 +10491,7 @@ xae_xat_audit_def_parts(Body, Reqs, Ens, Decs, Sh, Rty, Smap, ChkImpls) ->
     end,
     true.
 
-%% The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_analysis.aln.
+%% The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_traits.aln.
 xae_xat_depth_cap() ->
     16.
 

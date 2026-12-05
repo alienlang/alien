@@ -913,7 +913,7 @@ pub fn xat_first_err(errs: Val) -> Val {
     }
 }
 
-/// Return the canonical 44-module concatenation order for assembling `src/xa_compiler_all.aln`.
+/// Return the canonical 48-module concatenation order for assembling `src/xa_compiler_all.aln`.
 pub fn xat_compiler_modules() -> Val {
     vec![
         "xa_ir_asm",
@@ -947,7 +947,11 @@ pub fn xat_compiler_modules() -> Val {
         "xa_be_x64",
         "xa_be_a64",
         "xa_be_wasm",
-        "xa_comp_analysis",
+        "xa_comp_mac",
+        "xa_comp_traits",
+        "xa_comp_types",
+        "xa_comp_o2",
+        "xa_comp_caps",
         "xa_comp_mod",
         "xa_acr_driver",
         "xa_acr_x64_switch",
@@ -2697,7 +2701,7 @@ pub fn xat_scan_file_defuns(txt: Val, fname: Val, sib_map: Val) -> Val {
     xat_scan_def_lines(txt, 0, n, fname, xat_scan_def_at(txt, 0, n, fname, sib_map))
 }
 
-/// Scan every `tools/*.aln` file into a map of tool defun names to detect collisions with `src/`.
+/// Scan every `tools/*.aln` and `tools/render/*.aln` file into a map of tool defun names to detect collisions with `src/`.
 // !caps: !fs-ro
 pub fn xat_scan_siblings_loop(parent_dir: Val, files: Val, sib_map: Val, fcnt: Val) -> Val {
     if files.is_none() {
@@ -3170,7 +3174,7 @@ pub fn xat_phase0_t9c_selfcheck() -> Val {
     }
 }
 
-/// Phase 0: verify 29-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
+/// Phase 0: verify 48-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions (tools/render included).
 // !caps: (!io !fs-ro !exec)
 pub fn xat_run_phase0(cfg: Val) -> Val {
     let t0 = sys_time_ns();
@@ -3181,7 +3185,7 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
     let assembled = xat_read_mods_loop(dir, xat_compiler_modules(), None);
     let existing = (if al_truthy(xat_stat_exists(all_path)) { read_file(all_path) } else { "" });
     if ((!(existing == "")) && (!(assembled == existing))) {
-        concat("Phase 0: 29-module concat != xa_compiler_all.aln (", assembled.len().to_string(), " vs ", existing.len().to_string(), ")")
+        concat("Phase 0: 48-module concat != xa_compiler_all.aln (", assembled.len().to_string(), " vs ", existing.len().to_string(), ")")
     } else {
         let raw_forms = xa_std_parse_lisp(assembled);
         let has_mac = xat_forms_has_defmacro(raw_forms);
@@ -3235,7 +3239,10 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                 } else {
                     let tools_dir = (if al_truthy(xat_contains(dir, "/")) { xat_path_join(parent_dir, "tools") } else { "tools" });
                     let entries = sys_readdir(tools_dir);
-                    let (sib_map, fcnt) = xat_scan_siblings_loop(tools_dir, entries, HashMap::new(), 0);
+                    let render_dir = xat_path_join(tools_dir, "render");
+                    let render_entries = sys_readdir(render_dir);
+                    let (sib_map0, fcnt0) = xat_scan_siblings_loop(tools_dir, entries, HashMap::new(), 0);
+                    let (sib_map, fcnt) = xat_scan_siblings_loop(render_dir, render_entries, sib_map0, fcnt0);
                     let dups = xat_find_collisions_loop(names, sib_map, None);
                     let w12_sc = xat_phase0_wave12_selfcheck();
                     let t7_sc = xat_phase0_t7_selfcheck();
@@ -3283,7 +3290,7 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                     } else if (fcnt < 8) {
                         concat("Phase 0 tools scan found only ", fcnt.to_string(), " tools/*.aln files (expected >= 8) in ", tools_dir)
                     } else {
-                        print(concat("  [PASS] Phase 0 (", ms.to_string(), " ms): ", ndefs.to_string(), " defuns (", assembled.len().to_string(), " B), ", "44-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", sib_map.len().to_string(), " tool defuns (", fcnt.to_string(), " tools/*.aln files)"));
+                        print(concat("  [PASS] Phase 0 (", ms.to_string(), " ms): ", ndefs.to_string(), " defuns (", assembled.len().to_string(), " B), ", "48-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", sib_map.len().to_string(), " tool defuns (", fcnt.to_string(), " tools/*.aln + tools/render/*.aln files)"));
                         None
                     }
                 }
@@ -17739,7 +17746,7 @@ pub fn xat_p19_run_calls(comp: Val, bp1: Val, bp2: Val, lp: Val, calls: Val) -> 
 /// ship embedded in every program (pvec-*), as a program that references each one as a value (and calls pmap directly,
 /// since pure-by-default forbids first-class pmap). AOT, --jit-aln and the Tier-1 sandbox (every capability granted)
 /// must all accept it: a builtin that is missing from one of them fails this test.
-/// Scan `xa_comp_analysis.aln` for every non-internal builtin name in `xa-builtin-info*`.
+/// Scan `xa_comp_mac.aln` for every non-internal builtin name in `xa-builtin-info*`.
 pub fn xat_p19_collect_names(txt: Val, pos: Val, lim: Val, acc: Val) -> Val {
     let p = string_find(txt, "(equal name \"", pos);
     if ((p < 0) || (p >= lim)) {
@@ -17835,7 +17842,7 @@ pub fn xat_p19_drop_ffi(names: Val, acc: Val) -> Val {
 // !caps: (!fs !exec)
 pub fn xat_p19_builtin_parity(cfg: Val, cli_bin: Val, comp: Val, td: Val) -> Val {
     let dir = cfg.get("dir");
-    let anal = read_file(xat_path_join(dir, "xa_comp_analysis.aln"));
+    let anal = read_file(xat_path_join(dir, "xa_comp_mac.aln"));
     let emb = read_file(xat_path_join(dir, "xa_stdlib_embed.aln"));
     let a = string_find(anal, "(def xa-builtin-info-a", 0);
     let z = string_find(anal, "(def xa-builtin-arity-range", 0);
