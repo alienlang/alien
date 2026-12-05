@@ -3133,10 +3133,11 @@ func parseTcpRequest[V any](fd int64, raw string, base int64, end int64, rdTmo i
 	} else {
 		method := alAt(rl, 1)
 		version := alAt(rl, 4)
-		ka := shouldKeepAliveP(version, headers)
 		te := alGet(headers, "transfer-encoding")
+		hasTe := (!(te == nil))
+		ka := func() any { if (alTruthy(hasTe) && alEqual(version, "HTTP/1.0")) { return nil }; return shouldKeepAliveP(version, headers) }()
 		cl := alGet(headers, "content-length")
-		framed := ((!(te == nil)) || (!(cl == nil)))
+		framed := alOr(hasTe, func() any { return (!(cl == nil)) })
 		next := alWrap((end + 4))
 		br := func() any {
 			if alTruthy(framed) {
@@ -3732,8 +3733,8 @@ func tlsReadHttpRequest[V any](conn tls.Tlsconnection, buf string, cfg map[AlSym
 			path := alAt(rl, 2)
 			query := alAt(rl, 3)
 			version := alAt(rl, 4)
-			ka := shouldKeepAliveP(version, headers)
 			hasTe := alHas(headers, "transfer-encoding")
+			ka := func() any { if (alTruthy(hasTe) && alEqual(version, "HTTP/1.0")) { return nil }; return shouldKeepAliveP(version, headers) }()
 			te := func() any { if alTruthy(hasTe) { return alGet(headers, "transfer-encoding") }; return "" }()
 			hasCl := alHas(headers, "content-length")
 			if (alTruthy(hasTe) && alTruthy(hasCl)) {
