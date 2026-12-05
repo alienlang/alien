@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 57 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 55 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -287,27 +287,11 @@ func xaAcrA64SkipToRet(ir any) any {
 	}
 }
 
-// Drop every `msr TPIDR_EL0` from AArch64 ACR ASM IR for Android: Bionic owns TPIDR_EL0 (its TLS, errno and
-// pthread_self), and the green-context switch only needs x28 to name the incoming TC.
-// local
-func xaAcrA64StripTpidr(ir any, acc any) any {
-	if (ir == nil) {
-		return reverse(acc)
-	} else if (pairp(alHead(ir)) && alEq(alHead(alHead(ir)), alSym("msr-tpidr"))) {
-		return xaAcrA64StripTpidr(alTail(ir), acc)
-	} else {
-		return xaAcrA64StripTpidr(alTail(ir), alCons(alHead(ir), acc))
-	}
-}
-
 // Build the combined AArch64 ACR runtime + dirty-I/O + optional Linux epoll reactor handwritten ASM IR.
-// Emits the raw Linux svc reactor stubs ONLY when td is nil or a Linux-kernel target (zero svc on Apple); Android keeps
-// the Linux epoll stubs (io_uring / epoll_pwait2 stubbed to -ENOSYS) but never writes TPIDR_EL0.
+// Emits the 6 raw Linux svc reactor stubs ONLY when td is nil or a Linux-kernel target (zero svc on Apple).
 // local
 func xaAcrA64FullAsmIrFor(td any) any {
-	if ((!(td == nil)) && alTruthy(xaTgtAndroidP(td))) {
-		return xaAcrA64StripTpidr(xaAppendFast(xaAcrA64SwitchRuntimeIr(), xaAcrReactorA64AsmIrAndroid()), nil)
-	} else if ((td == nil) || alTruthy(xaTgtLinuxKernelP(td))) {
+	if ((td == nil) || alTruthy(xaTgtLinuxKernelP(td))) {
 		return xaAppendFast(xaAcrA64SwitchRuntimeIr(), xaAcrReactorA64AsmIr())
 	} else {
 		return xaAcrA64StripSvcApple(xaAcrA64SwitchRuntimeIr(), nil)
@@ -1347,37 +1331,28 @@ func xaAcrA64ObjCompileUser(funcs any, fnLblMap any, dataMap any, cmod any, pree
 	}
 }
 
-// Point the AArch64 `<pfx>alien_lib_shutdown` lifecycle wrapper at rt_acr_lib_shutdown on Android (gate-p), which
-// fails closed with -1 once detached ACR threads started; other targets keep the wrapper IR unchanged.
-func xaAcrLibShutdownGateA64(gateP any, ir any, acc any) any {
-	if (!alTruthy(gateP)) {
-		return ir
-	} else if (ir == nil) {
-		return reverse(acc)
-	} else if alEqual(alHead(ir), []any{alSym("b"), "rt_lib_shutdown"}) {
-		return xaAcrLibShutdownGateA64(
-			gateP,
-			alTail(ir),
-			alCons([]any{alSym("b"), "rt_acr_lib_shutdown"}, acc),
-		)
+// Validate and resolve a target descriptor for AArch64 ACR .o emission, rejecting Android and non-AArch64 targets.
+func xaAcrA64CheckObjTarget(td any) any {
+	td1 := func() any { if stringp(td) { return xaTgtLookup(td) }; return td }()
+	if (td1 == nil) {
+		panic(alCat("acr-compile-a64-obj: unknown target: ", alStr(td)))
+	} else if (!(alEqual(xaTgtIsa(td1), "aarch64"))) {
+		panic(alCat("acr-compile-a64-obj: not an AArch64 target: ", alStr(td)))
+	} else if (!(alTruthy(xaTgtAppleP(td1)) || alTruthy(xaTgtLinuxP(td1)))) {
+		panic(alCat("acr-compile-a64-obj: ACR is not supported on target ", xaTgtName(td1), " (supported AArch64 ACR targets: aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)"))
 	} else {
-		return xaAcrLibShutdownGateA64(gateP, alTail(ir), alCons(alHead(ir), acc))
+		return td1
 	}
 }
 
 // Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
-// reactor, pthread trampoline and zero svc; ELF64 on Linux; ELF64 on Android with the Linux epoll reactor, Bionic
-// pthread_create threads and zero TPIDR_EL0 writes). Mirrors xa-acr-compile-user-forms-a64 (optional
+// reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
 // routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split);
 // nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 // !caps: (!jit !io !try)
 func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, libPfx any, nurseryBytes any) any {
-	td1 := func() any { if stringp(td) { return xaTgtLookup(td) }; return td }()
-	_tchk := func() any { if (td1 == nil) { return func() any { panic(alCat("acr-compile-a64-obj: unknown target: ", alStr(td))) }() }; return true }()
-	_achk := func() any { if alEqual(xaTgtIsa(td1), "aarch64") { return true }; return func() any { panic(alCat("acr-compile-a64-obj: not an AArch64 target: ", alStr(td))) }() }()
+	td1 := xaAcrA64CheckObjTarget(td)
 	appleP := xaTgtAppleP(td1)
-	androidP := xaTgtAndroidP(td1)
-	pthreadP := alOr(appleP, func() any { return androidP })
 	libP1 := alOr(libP, func() any { return xaTgtIosP(td1) })
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
 	s1 := xaAirM4bStage1UserMt(forms, "all", true, true, o2P, xaMtOptsMk(td1, true, libP1, pfx, nil, nil))
@@ -1413,8 +1388,7 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			dataNorm0 := nth(5, vv)
 			userLfuncs := xaAirModFuncs(lmod1)
 			uRefs0 := xaAirRtShakeScanModFns(userLfuncs, nil)
-			optUserRefs0 := func() any { if (bcloRefs1 == nil) { return uRefs0 }; return xaRevPrepend(bcloRefs1, uRefs0) }()
-			optUserRefs := func() any { if (alTruthy(androidP) && alTruthy(libP1)) { return alCons("rt_acr_lib_shutdown", optUserRefs0) }; return optUserRefs0 }()
+			optUserRefs := func() any { if (bcloRefs1 == nil) { return uRefs0 }; return xaRevPrepend(bcloRefs1, uRefs0) }()
 			asmOptRefs := xaAcrScanA64AsmRefs(a64AsmIr, nil)
 			shaken := xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, td1)
 			optRforms := nth(0, shaken)
@@ -1454,7 +1428,7 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			rtModData := xaAirModData(rtMod)
 			rtDm := xaBeA64BuildDataMapLoop(rtModData, map[any]any{})
 			cmod0r := xaAirPreinternDataLoop(rtModData, cmod0c)
-			pswap := xaObjA64ApplePthreadSwap(pthreadP, xaAirModFuncs(rtMod))
+			pswap := xaObjA64ApplePthreadSwap(appleP, xaAirModFuncs(rtMod))
 			rtFns := alHead(pswap)
 			rr := xaObjA64CompileFns(rtFns, rtFnLblMap, rtDm, cmod0r, raTgt, nil)
 			cmod1 := alHead(rr)
@@ -1468,10 +1442,7 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			modf := alHead(ipr)
 			initIr := alTail(ipr)
 			bcloRefsF := xaBeA64MergeBclos(bcloRefs3, xaAirRtCollectBcloRefs(nil, modf))
-			trampIr := xaAppendFast(
-				xaObjA64RtTramps(pthreadP, alOr(libP1, func() any { return hasFfi })),
-				alTail(pswap),
-			)
+			trampIr := xaAppendFast(xaObjA64RtTramps(appleP, alOr(libP1, func() any { return hasFfi })), alTail(pswap))
 			expIr := xaObjA64EmitTrampsOpts(exps, pfx, td1, fnLblMap, libP1, nil)
 			cbIr := xaBeA64EmitCallbackTramps(cbs, libP1, td1, fnLblMap)
 			saP := xaObjSaAnchorP(libP1, exps, cbs)
@@ -1486,7 +1457,7 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			}()
 			entryIr := func() any {
 				if alTruthy(libP1) {
-					return xaAcrLibShutdownGateA64(androidP, xaBeA64EmitLibLifecycleWrappers(pfx), nil)
+					return xaBeA64EmitLibLifecycleWrappers(pfx)
 				} else if alTruthy(saP) {
 					return xaObjA64SaAnchorMain(mainIr0)
 				} else {
@@ -1556,9 +1527,10 @@ func xaAcrCompileA64ObjCli() any {
 	o2 := (!(alGet(opts, "o2") == nil))
 	_chk1 := func() any { if (stringp(outObj) && (alLen(outObj) > 0)) { return true }; return func() any { panic("xa-acr-compile-a64-obj-cli: missing --out-obj <path.o>") }() }()
 	_chk2 := func() any { if (stringp(filePath) && (alLen(filePath) > 0)) { return true }; return func() any { panic("xa-acr-compile-a64-obj-cli: missing --file <path.aln>") }() }()
+	_chk3 := xaAcrA64CheckObjTarget(tgt)
 	forms := xaObjReadFormsLoop([]any{filePath}, nil)
-	nurseryBytes := xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), xaTgtLookup(tgt))
-	bytes := xaAcrCompileA64ObjTd(forms, tgt, o2, true, libP, libPfx, nurseryBytes)
+	nurseryBytes := xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), _chk3)
+	bytes := xaAcrCompileA64ObjTd(forms, _chk3, o2, true, libP, libPfx, nurseryBytes)
 	xaObjWriteFile(outObj, bytes)
 	return outObj
 }
@@ -1575,46 +1547,10 @@ func xaAcrA64IrHasSvcP(ir any) any {
 	}
 }
 
-// True when AArch64 ASM IR contains an `msr TPIDR_EL0` or an svc preceded by `movz x8, #n` for n in nums.
-// local
-func xaAcrA64IrBadAndroidP(ir any, nums any, prev any) any {
-	if (ir == nil) {
-		return nil
-	} else if (pairp(alHead(ir)) && alEq(alHead(alHead(ir)), alSym("msr-tpidr"))) {
-		return true
-	} else if (pairp(alHead(ir)) &&
-		alEq(alHead(alHead(ir)), alSym("svc")) &&
-		pairp(prev) &&
-		alEq(alHead(prev), alSym("movz")) &&
-		alEqual(nth(1, prev), 8) &&
-		(!(member(nth(2, prev), nums) == nil))) {
-		return true
-	} else {
-		return xaAcrA64IrBadAndroidP(alTail(ir), nums, alHead(ir))
-	}
-}
-
-// Verify AArch64 ACR manifest, ASM IR legality, "aarch64", "aarch64-apple-darwin" and "aarch64-linux-android" Alien-S
-// live-lowering + AIR verification (Android: zero TPIDR_EL0 writes, zero clone / io_uring / epoll_pwait2 svc), and
-// positive/negative post-RA AArch64 preemption CFG checks.
+// Verify AArch64 ACR manifest, ASM IR legality, "aarch64" and "aarch64-apple-darwin" Alien-S live-lowering + AIR verification,
+// and positive/negative post-RA AArch64 preemption CFG checks.
 // !caps: (!jit !io !try)
 func xaAcrSelftestA64() any {
-	andTd := xaTgtLookup("aarch64-linux-android")
-	andAsmIr := xaAcrA64FullAsmIrFor(andTd)
-	_andIr := func() any { if alTruthy(xaAcrA64IrBadAndroidP(andAsmIr, []any{220, 435, 425, 426, 427, 441}, nil)) { return func() any { panic("acr-a64-selftest: Android ACR ASM IR writes TPIDR_EL0 or issues a seccomp-blocked svc") }() }; return true }()
-	andMan := xaAcrA64ManifestFor(andAsmIr, andTd)
-	andVr := xaAcrValidateManifest(andMan)
-	_andOk := func() any {
-		if (!alTruthy(xaAcrOkP(andVr))) {
-			panic(alCat("acr-a64-selftest: Android manifest failed: ", alTail(andVr)))
-		} else {
-			avv := alTail(andVr)
-			araw := xaAirRtFullRawAndLblMap()
-			asigs := xaAcrMergeMap(nth(2, avv), nth(2, araw))
-			_alv := xaAcrA64LowerAndVerifyOpt(andMan, nth(0, avv), nth(1, avv), asigs, andTd)
-			return true
-		}
-	}()
 	darwinTd := xaTgtLookup("aarch64-apple-darwin")
 	darwinAsmIr := xaAcrA64FullAsmIrFor(darwinTd)
 	_noSvc := func() any { if alTruthy(xaAcrA64IrHasSvcP(darwinAsmIr)) { return func() any { panic("acr-a64-selftest: Apple ACR ASM IR must contain zero svc instructions") }() }; return true }()
@@ -1816,7 +1752,21 @@ func xaAcrSelftestA64() any {
 						return xaAcrA64UserFrameBytes([]any{[]any{alSym("sub-i12"), 31, 31, 1}}, 1073741824)
 					},
 				)
-				if (!(alEqual(fb, expectedFb))) {
+				badAnd := xaTry(
+					func() any {
+						return xaAcrA64CheckObjTarget("aarch64-linux-android")
+					},
+				)
+				badAnd2 := xaTry(
+					func() any {
+						return xaAcrA64CheckObjTarget("arm64-android")
+					},
+				)
+				if (vecp(badAnd) && alEq(alAt(badAnd, 0), alSym("ok"))) {
+					panic("acr-a64-selftest: Android target accepted by xa-acr-a64-check-obj-target")
+				} else if (vecp(badAnd2) && alEq(alAt(badAnd2, 0), alSym("ok"))) {
+					panic("acr-a64-selftest: arm64-android alias accepted by xa-acr-a64-check-obj-target")
+				} else if (!(alEqual(fb, expectedFb))) {
 					panic(alCat("acr-a64-selftest: frame bytes ", alCat(alStr(fb), alCat(" != ", alStr(expectedFb)))))
 				} else if (!(alEqual(mf, expectedFb))) {
 					panic(alCat("acr-a64-selftest: max frame ", alCat(alStr(mf), alCat(" != ", alStr(expectedFb)))))

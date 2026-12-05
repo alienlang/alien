@@ -1,14 +1,13 @@
 package com.alien.mobile;
 
-import java.util.HashMap;
-import java.util.Iterator;
-import java.util.Map;
-
 /**
  * Full Android host coordinator bridging AlienJniBridge, AlienViewReconciler,
  * AlienViewBackend, AMEV v1 encoding, AMMQ/AMMR synchronous measurement, AMEF v1
  * effect delivery/acknowledgment, automatic Pass-2 abort + recovery reset, and
  * apply_in_progress / deferred_destroy reentrancy safety.
+ *
+ * Uses reusable owner-thread scratch buffers and unboxed O(1) tracking maps to
+ * minimize per-frame JNI array copies and GC allocations on hot paths.
  *
  * All methods must be invoked on the owner thread that constructed the host.
  */
@@ -57,10 +56,18 @@ public final class AlienMobileHost implements AutoCloseable {
     private RuntimeException lastApplyError;
     private AmProtocol.AmEffectPacket lastEffects;
 
-    private final Map<Long, ScrollTrack> scrollTracks = new HashMap<Long, ScrollTrack>();
-    private final Map<Long, Long> textMaxRevByNode = new HashMap<Long, Long>();
-    private final Map<Long, String> committedTextByNode = new HashMap<Long, String>();
-    private final Map<Long, Boolean> committedCheckedByNode = new HashMap<Long, Boolean>();
+    /* Owner-thread reusable scratch buffers (zero per-frame JNI/encoding allocations). */
+    private final long[] scratchMeta = new long[AlienJniBridge.META_EXT_LEN];
+    private final int[] scratchReceipts = new int[AlienJniBridge.RECEIPTS_BUF_LEN];
+    private byte[] scratchPayload = new byte[16384];
+    private byte[] scratchAmev = new byte[256];
+    private byte[] scratchAmmr = new byte[AmProtocol.AM_AMMR_HDR_SIZE + 64 * 12];
+
+    /* Unboxed O(1) per-node tracking tables. */
+    private final AmProtocol.LongObjMap<ScrollTrack> scrollTracks = new AmProtocol.LongObjMap<ScrollTrack>(8);
+    private final AmProtocol.LongLongMap textMaxRevByNode = new AmProtocol.LongLongMap(8);
+    private final AmProtocol.LongObjMap<String> committedTextByNode = new AmProtocol.LongObjMap<String>(8);
+    private final AmProtocol.LongObjMap<Boolean> committedCheckedByNode = new AmProtocol.LongObjMap<Boolean>(8);
 
     public AlienMobileHost(int hostPolicyMask, AlienViewBackend backend) {
         if (backend == null) {
@@ -136,6 +143,13 @@ public final class AlienMobileHost implements AutoCloseable {
         backend.setTextSubmitListener(null);
         backend.setToggleListener(null);
         backend.setDismissModalListener(null);
+    }
+
+    private void clearTrackingTables() {
+        scrollTracks.clear();
+        textMaxRevByNode.clear();
+        committedTextByNode.clear();
+        committedCheckedByNode.clear();
     }
 
     public long getHandle() {
@@ -226,8 +240,11 @@ public final class AlienMobileHost implements AutoCloseable {
         }
         turnInProgress = true;
         try {
-            AlienJniBridge.StepResponse resp = AlienJniBridge.hotReload(handle, ambc, optViewportAmev);
-            return finishTransaction(resp, committedScaleQ4, hostMeasureEnvGen);
+            byte[] payload = AlienJniBridge.nativeHotReload(
+                handle, ambc, optViewportAmev, scratchMeta, scratchReceipts);
+            int payloadLen = (payload != null) ? payload.length : 0;
+            scratchMeta[AlienJniBridge.META_PAYLOAD_LEN] = payloadLen;
+            return finishTransactionScratch(payload, payloadLen, committedScaleQ4, hostMeasureEnvGen);
         } finally {
             finishTurnCleanup();
         }
@@ -276,6 +293,27 @@ public final class AlienMobileHost implements AutoCloseable {
         return sendViewport(displayScaleQ4, widthQ4, heightQ4, safeTopQ4, safeBotQ4);
     }
 
+    /** Encode a 1-record AMEV into scratchAmev (growing if needed) and return written length. */
+    private int encodeSingleEventScratch(long viewEpoch, long lastFrameSeq, int flags,
+                                         int kind, long targetNodeId, long handlerId,
+                                         long timestampMs, long arg0,
+                                         int arg1, int arg2, int arg3, int arg4,
+                                         long auxSeq, String optUtf8Text) {
+        byte[] strBytes = (optUtf8Text == null || optUtf8Text.isEmpty())
+            ? null : AmProtocol.encodeUtf8(optUtf8Text);
+        int len = AmProtocol.encodeSingleEventInto(
+            scratchAmev, viewEpoch, lastFrameSeq, flags, kind, targetNodeId, handlerId,
+            timestampMs, arg0, arg1, arg2, arg3, arg4, auxSeq, strBytes);
+        if (len < 0) {
+            int need = -len;
+            scratchAmev = new byte[Math.max(need, scratchAmev.length * 2)];
+            len = AmProtocol.encodeSingleEventInto(
+                scratchAmev, viewEpoch, lastFrameSeq, flags, kind, targetNodeId, handlerId,
+                timestampMs, arg0, arg1, arg2, arg3, arg4, auxSeq, strBytes);
+        }
+        return len;
+    }
+
     /** Send EV_VIEWPORT to bootstrap frame 0 or update viewport dimensions/scale. */
     public int sendViewport(int displayScaleQ4, int widthQ4, int heightQ4,
                             int safeTopQ4, int safeBotQ4) {
@@ -290,7 +328,7 @@ public final class AlienMobileHost implements AutoCloseable {
         }
         int flags = (envChanged && reconciler.getCommittedViewEpoch() > 0L)
             ? AmProtocol.AM_EV_FLAG_REQUEST_RESET : 0;
-        byte[] amev = AmProtocol.encodeSingleEvent(
+        int amevLen = encodeSingleEventScratch(
             reconciler.getCommittedViewEpoch(),
             reconciler.getCommittedFrameSeq(),
             flags,
@@ -301,7 +339,7 @@ public final class AlienMobileHost implements AutoCloseable {
             gen,
             null
         );
-        int status = runTurnAtScale(amev, displayScaleQ4, gen);
+        int status = runTurnAtScaleSlice(scratchAmev, amevLen, displayScaleQ4, gen);
         if (status == AmProtocol.AM_OK) {
             if (hostMeasureEnvGen < gen) {
                 hostMeasureEnvGen = gen;
@@ -328,7 +366,7 @@ public final class AlienMobileHost implements AutoCloseable {
                 || bound == null || bound.longValue() != handlerId) {
             return AmProtocol.AM_ERR_STALE_EVENT;
         }
-        byte[] amev = AmProtocol.encodeSingleEvent(
+        int amevLen = encodeSingleEventScratch(
             committedEpoch,
             reconciler.getCommittedFrameSeq(),
             0,
@@ -339,7 +377,7 @@ public final class AlienMobileHost implements AutoCloseable {
             0L,
             null
         );
-        return runTurn(amev);
+        return runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
     }
 
     /** Backward-compatible alias for sendTap(). */
@@ -398,7 +436,7 @@ public final class AlienMobileHost implements AutoCloseable {
         track.pendingSampleSeq = nextSeq;
         track.hasPendingScroll = true;
 
-        byte[] amev = AmProtocol.encodeSingleEvent(
+        int amevLen = encodeSingleEventScratch(
             reconciler.getCommittedViewEpoch(),
             reconciler.getCommittedFrameSeq(),
             0,
@@ -409,7 +447,7 @@ public final class AlienMobileHost implements AutoCloseable {
             nextSeq,
             null
         );
-        int status = runTurn(amev);
+        int status = runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
         if (status == AmProtocol.AM_OK) {
             track.lastSampleSeq = nextSeq;
             if (node != null && node.kind == AmProtocol.VIEW_SCROLL_VIEW && track.hasPendingScroll) {
@@ -457,11 +495,10 @@ public final class AlienMobileHost implements AutoCloseable {
         long maxSeen = getMaxTextRev(nodeId);
         long nextRev = (maxSeen + 2L) & ~1L;
         if (nextRev >= AmProtocol.AM_ROLLOVER_LIMIT) {
-            byte[] resetAmev = AmProtocol.encodeEmptyAmev(
-                committedEpoch,
-                reconciler.getCommittedFrameSeq(),
+            int rLen = AmProtocol.encodeEmptyAmevInto(
+                scratchAmev, committedEpoch, reconciler.getCommittedFrameSeq(),
                 AmProtocol.AM_EV_FLAG_REQUEST_RESET);
-            int rrc = runTurn(resetAmev);
+            int rrc = runTurnAtScaleSlice(scratchAmev, rLen, committedScaleQ4, hostMeasureEnvGen);
             if (rrc != AmProtocol.AM_OK) {
                 restoreWidgetText(nodeId);
                 return rrc;
@@ -469,7 +506,7 @@ public final class AlienMobileHost implements AutoCloseable {
             return AmProtocol.AM_ERR_STALE_EVENT;
         }
         String textStr = (newText != null) ? newText : "";
-        byte[] amev = AmProtocol.encodeSingleEvent(
+        int amevLen = encodeSingleEventScratch(
             reconciler.getCommittedViewEpoch(),
             reconciler.getCommittedFrameSeq(),
             0,
@@ -480,7 +517,7 @@ public final class AlienMobileHost implements AutoCloseable {
             0L,
             textStr
         );
-        int status = runTurn(amev);
+        int status = runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
         if (status == AmProtocol.AM_OK) {
             AlienViewReconciler.ShadowNode committed = reconciler.getCommittedNode(nodeId);
             if (reconciler.getCommittedViewEpoch() == originViewEpoch
@@ -543,7 +580,7 @@ public final class AlienMobileHost implements AutoCloseable {
             restoreWidgetToggle(nodeId);
             return AmProtocol.AM_ERR_STALE_EVENT;
         }
-        byte[] amev = AmProtocol.encodeSingleEvent(
+        int amevLen = encodeSingleEventScratch(
             committedEpoch,
             reconciler.getCommittedFrameSeq(),
             0,
@@ -554,7 +591,7 @@ public final class AlienMobileHost implements AutoCloseable {
             0L,
             null
         );
-        int status = runTurn(amev);
+        int status = runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
         if (status < 0) {
             restoreWidgetToggle(nodeId);
         } else if (status == AmProtocol.AM_OK
@@ -575,7 +612,7 @@ public final class AlienMobileHost implements AutoCloseable {
         if (committedEpoch <= 0L || originViewEpoch != committedEpoch) {
             return AmProtocol.AM_ERR_STALE_EVENT;
         }
-        byte[] amev = AmProtocol.encodeSingleEvent(
+        int amevLen = encodeSingleEventScratch(
             committedEpoch,
             reconciler.getCommittedFrameSeq(),
             0,
@@ -586,7 +623,7 @@ public final class AlienMobileHost implements AutoCloseable {
             0L,
             null
         );
-        return runTurn(amev);
+        return runTurnAtScaleSlice(scratchAmev, amevLen, committedScaleQ4, hostMeasureEnvGen);
     }
 
     /** Read committed AMEF v1 effects (retryable until ackEffects()). */
@@ -622,80 +659,113 @@ public final class AlienMobileHost implements AutoCloseable {
 
     /** Execute one full transactional turn at the current committed display scale. */
     public int runTurn(byte[] amev) {
-        return runTurnAtScale(amev, committedScaleQ4, hostMeasureEnvGen);
+        int len = (amev != null) ? amev.length : 0;
+        return runTurnAtScaleSlice(amev, len, committedScaleQ4, hostMeasureEnvGen);
     }
 
-    private int runTurnAtScale(byte[] amev, int targetScaleQ4, long expectedMeasureEnvGen) {
+    private int runTurnAtScaleSlice(byte[] amev, int amevLen, int targetScaleQ4, long expectedMeasureEnvGen) {
         checkOwnerAndOpen();
         if (turnInProgress) {
             throw new IllegalStateException("nested mobile turn");
         }
         turnInProgress = true;
         try {
-            AlienJniBridge.StepResponse resp = AlienJniBridge.step(handle, amev);
-            return finishTransaction(resp, targetScaleQ4, expectedMeasureEnvGen);
+            byte[] overflow = AlienJniBridge.nativeStepInto(
+                handle, amev, amevLen, scratchMeta, scratchReceipts, scratchPayload);
+            byte[] payloadBuf = adoptPayloadBuffer(overflow);
+            int payloadLen = (int) scratchMeta[AlienJniBridge.META_PAYLOAD_LEN];
+            return finishTransactionScratch(payloadBuf, payloadLen, targetScaleQ4, expectedMeasureEnvGen);
         } finally {
             finishTurnCleanup();
         }
     }
 
-    private int finishTransaction(AlienJniBridge.StepResponse resp, int targetScaleQ4,
-                                  long expectedMeasureEnvGen) {
+    private byte[] adoptPayloadBuffer(byte[] overflow) {
+        if (overflow == null) {
+            return scratchPayload;
+        }
+        if (overflow.length > scratchPayload.length && overflow.length <= AmProtocol.AM_PATCH_BUF_BYTES) {
+            scratchPayload = overflow;
+        }
+        return overflow;
+    }
+
+    private int finishTransactionScratch(byte[] payloadBuf, int payloadLen,
+                                         int targetScaleQ4, long expectedMeasureEnvGen) {
+        int status = (int) scratchMeta[AlienJniBridge.META_STATUS];
+        long pendingToken = scratchMeta[AlienJniBridge.META_TOKEN];
+        long codeEpoch = scratchMeta[AlienJniBridge.META_CODE_EPOCH];
+        long measureEnvGen = scratchMeta[AlienJniBridge.META_MEASURE_ENV_GEN];
+        int round = (int) scratchMeta[AlienJniBridge.META_ROUND];
+
         int rounds = 0;
-        while (resp.status == AmProtocol.AM_STATUS_MEASURE_PENDING) {
-            /* Sol H-1: Validate resp.measureEnvGen BEFORE replying to AMMQ. */
-            if (resp.measureEnvGen != expectedMeasureEnvGen
+        while (status == AmProtocol.AM_STATUS_MEASURE_PENDING) {
+            /* Sol H-1: Validate measureEnvGen BEFORE replying to AMMQ. */
+            if (measureEnvGen != expectedMeasureEnvGen
                     || hostMeasureEnvGen > expectedMeasureEnvGen) {
-                AlienJniBridge.nativeAbort(handle, resp.pendingToken, AmProtocol.AM_ABORT_VALIDATION);
+                AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
                 return AmProtocol.AM_ERR_MEASURE_ENV;
             }
             if (++rounds > 16) {
-                AlienJniBridge.nativeAbort(handle, resp.pendingToken, AmProtocol.AM_ABORT_VALIDATION);
+                AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
                 return AmProtocol.AM_ERR_INVALID;
             }
-            byte[] ammr;
+            int ammrLen;
             try {
-                ammr = fulfillMeasures(resp.payload, resp.pendingToken, resp.round, expectedMeasureEnvGen);
+                ammrLen = fulfillMeasuresScratch(payloadBuf, payloadLen, pendingToken, round, expectedMeasureEnvGen);
             } catch (MeasureEnvMismatchException e) {
-                AlienJniBridge.nativeAbort(handle, resp.pendingToken, AmProtocol.AM_ABORT_VALIDATION);
+                AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
                 return AmProtocol.AM_ERR_MEASURE_ENV;
             } catch (RuntimeException e) {
-                AlienJniBridge.nativeAbort(handle, resp.pendingToken, AmProtocol.AM_ABORT_VALIDATION);
+                AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
                 throw e;
             }
-            resp = AlienJniBridge.provideMeasures(handle, resp.pendingToken, ammr);
+            byte[] overflow = AlienJniBridge.nativeProvideMeasuresInto(
+                handle, pendingToken, scratchAmmr, ammrLen, scratchMeta, scratchReceipts, scratchPayload);
+            payloadBuf = adoptPayloadBuffer(overflow);
+            payloadLen = (int) scratchMeta[AlienJniBridge.META_PAYLOAD_LEN];
+            status = (int) scratchMeta[AlienJniBridge.META_STATUS];
+            pendingToken = scratchMeta[AlienJniBridge.META_TOKEN];
+            codeEpoch = scratchMeta[AlienJniBridge.META_CODE_EPOCH];
+            measureEnvGen = scratchMeta[AlienJniBridge.META_MEASURE_ENV_GEN];
+            round = (int) scratchMeta[AlienJniBridge.META_ROUND];
         }
 
-        if (resp.status != AmProtocol.AM_STATUS_PATCH_PENDING) {
-            return resp.status;
+        if (status != AmProtocol.AM_STATUS_PATCH_PENDING) {
+            return status;
         }
 
-        /* Sol H-1: Validate resp.measureEnvGen BEFORE Pass 1 or touching backend. */
-        if (resp.measureEnvGen != expectedMeasureEnvGen
+        /* Sol H-1: Validate measureEnvGen BEFORE Pass 1 or touching backend. */
+        if (measureEnvGen != expectedMeasureEnvGen
                 || hostMeasureEnvGen > expectedMeasureEnvGen) {
-            AlienJniBridge.nativeAbort(handle, resp.pendingToken, AmProtocol.AM_ABORT_VALIDATION);
+            AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
             return AmProtocol.AM_ERR_MEASURE_ENV;
         }
 
         /* Pass 1: validate entire AMBP packet before touching native views. */
         AlienViewReconciler.ValidatedPatch validated;
         try {
-            validated = reconciler.validatePatch(resp.payload, targetScaleQ4);
+            validated = reconciler.validatePatch(payloadBuf, payloadLen, targetScaleQ4);
         } catch (AlienViewReconciler.PatchValidationException e) {
-            AlienJniBridge.nativeAbort(handle, resp.pendingToken, AmProtocol.AM_ABORT_VALIDATION);
+            AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
             throw e;
         }
 
-        /* Pass 2: apply validated ops under apply_in_progress guard, then commit. */
+        /* Pass 2: apply validated ops under apply_in_progress guard, then commit atomically. */
         int guard = AlienJniBridge.nativeSetApplyInProgress(handle, true);
         if (guard != AmProtocol.AM_OK) {
-            AlienJniBridge.nativeAbort(handle, resp.pendingToken, AmProtocol.AM_ABORT_VALIDATION);
+            AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
             return guard;
         }
         applyInProgress = true;
+        boolean applyFinishedInCommit = false;
+        int commitRes = AmProtocol.AM_OK;
         RuntimeException applyFailure = null;
         try {
             reconciler.applyValidated(validated, backend);
+            applyInProgress = false;
+            applyFinishedInCommit = true;
+            commitRes = AlienJniBridge.nativeFinishApplyAndCommit(handle, pendingToken);
         } catch (RuntimeException e) {
             applyFailure = e;
             lastApplyError = e;
@@ -705,15 +775,14 @@ public final class AlienMobileHost implements AutoCloseable {
                 if (cleanup != e) e.addSuppressed(cleanup);
             } finally {
                 reconciler.resetShadow();
-                scrollTracks.clear();
-                textMaxRevByNode.clear();
-                committedTextByNode.clear();
-                committedCheckedByNode.clear();
-                AlienJniBridge.nativeAbort(handle, resp.pendingToken, AmProtocol.AM_ABORT_HOST_RESET);
+                clearTrackingTables();
+                AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_HOST_RESET);
             }
         } finally {
             applyInProgress = false;
-            AlienJniBridge.nativeSetApplyInProgress(handle, false);
+            if (!applyFinishedInCommit) {
+                AlienJniBridge.nativeSetApplyInProgress(handle, false);
+            }
         }
 
         if (applyFailure != null) {
@@ -728,31 +797,32 @@ public final class AlienMobileHost implements AutoCloseable {
         }
 
         if (closeRequested) {
-            /* Deferred destroy fired mid-apply; nativeSetApplyInProgress(false) already freed AmApp. */
+            /* Deferred destroy fired mid-apply; nativeFinishApplyAndCommit already freed AmApp. */
             return AmProtocol.AM_OK;
         }
 
-        int commitRc = AlienJniBridge.nativeCommit(handle, resp.pendingToken);
-        if (commitRc != AmProtocol.AM_OK) {
-            return commitRc;
+        if (commitRes < 0) {
+            return commitRes;
         }
 
-        activeCodeEpoch = resp.codeEpoch;
-        committedMeasureEnvGen = resp.measureEnvGen;
-        syncCommittedStateAfterCommit(resp, validated);
+        activeCodeEpoch = codeEpoch;
+        committedMeasureEnvGen = measureEnvGen;
+        syncCommittedStateAfterCommitScratch(validated);
 
-        /* Read and optionally acknowledge any committed AMEF effects. */
-        byte[] rawEff = AlienJniBridge.nativeReadEffects(handle);
-        if (rawEff != null && rawEff.length > 0) {
-            AmProtocol.AmEffectPacket pkt = AmProtocol.decodeAmef(rawEff);
-            lastEffects = pkt;
-            if (effectHandler != null) {
-                effectHandler.onEffects(pkt);
-            }
-            if (autoAckEffects) {
-                int ackRc = AlienJniBridge.nativeAckEffects(handle);
-                if (ackRc != AmProtocol.AM_OK) {
-                    return ackRc;
+        /* Read and optionally acknowledge committed AMEF effects ONLY when non-empty (commitRes == 1). */
+        if (commitRes > 0) {
+            byte[] rawEff = AlienJniBridge.nativeReadEffects(handle);
+            if (rawEff != null && rawEff.length > 0) {
+                AmProtocol.AmEffectPacket pkt = AmProtocol.decodeAmef(rawEff);
+                lastEffects = pkt;
+                if (effectHandler != null) {
+                    effectHandler.onEffects(pkt);
+                }
+                if (autoAckEffects) {
+                    int ackRc = AlienJniBridge.nativeAckEffects(handle);
+                    if (ackRc != AmProtocol.AM_OK) {
+                        return ackRc;
+                    }
                 }
             }
         }
@@ -760,146 +830,204 @@ public final class AlienMobileHost implements AutoCloseable {
     }
 
     private int recoverFromSnapshotInternal() {
-        AlienJniBridge.StepResponse rec = AlienJniBridge.emitRecoveryReset(handle);
-        if (rec.status != AmProtocol.AM_STATUS_PATCH_PENDING) {
-            return rec.status;
+        byte[] payload = AlienJniBridge.nativeEmitRecoveryReset(handle, scratchMeta, scratchReceipts);
+        int status = (int) scratchMeta[AlienJniBridge.META_STATUS];
+        long pendingToken = scratchMeta[AlienJniBridge.META_TOKEN];
+        long measureEnvGen = scratchMeta[AlienJniBridge.META_MEASURE_ENV_GEN];
+        if (status != AmProtocol.AM_STATUS_PATCH_PENDING) {
+            return status;
         }
-        if (rec.measureEnvGen != hostMeasureEnvGen) {
-            AlienJniBridge.nativeAbort(handle, rec.pendingToken, AmProtocol.AM_ABORT_VALIDATION);
+        if (measureEnvGen != hostMeasureEnvGen) {
+            AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
             return AmProtocol.AM_ERR_MEASURE_ENV;
         }
         AlienViewReconciler.ValidatedPatch validated;
         try {
-            validated = reconciler.validatePatch(rec.payload, committedScaleQ4);
+            validated = reconciler.validatePatch(payload, (payload != null) ? payload.length : 0, committedScaleQ4);
         } catch (AlienViewReconciler.PatchValidationException e) {
-            AlienJniBridge.nativeAbort(handle, rec.pendingToken, AmProtocol.AM_ABORT_VALIDATION);
+            AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
             return AmProtocol.AM_ERR_INVALID;
         }
         int guard = AlienJniBridge.nativeSetApplyInProgress(handle, true);
         if (guard != AmProtocol.AM_OK) {
-            AlienJniBridge.nativeAbort(handle, rec.pendingToken, AmProtocol.AM_ABORT_VALIDATION);
+            AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_VALIDATION);
             return guard;
         }
         applyInProgress = true;
+        boolean applyFinishedInCommit = false;
+        int commitRc;
         try {
             reconciler.applyValidated(validated, backend);
+            applyInProgress = false;
+            applyFinishedInCommit = true;
+            commitRc = AlienJniBridge.nativeFinishApplyAndCommit(handle, pendingToken);
         } catch (RuntimeException e) {
             reconciler.resetShadow();
-            AlienJniBridge.nativeAbort(handle, rec.pendingToken, AmProtocol.AM_ABORT_HOST_RESET);
+            AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_HOST_RESET);
             return AmProtocol.AM_ERR_DISPATCH_FAILED;
         } finally {
             applyInProgress = false;
-            AlienJniBridge.nativeSetApplyInProgress(handle, false);
+            if (!applyFinishedInCommit) {
+                AlienJniBridge.nativeSetApplyInProgress(handle, false);
+            }
         }
         if (closeRequested) {
             return AmProtocol.AM_OK;
         }
-        int commitRc = AlienJniBridge.nativeCommit(handle, rec.pendingToken);
-        if (commitRc == AmProtocol.AM_OK) {
-            committedMeasureEnvGen = rec.measureEnvGen;
-            syncCommittedStateAfterCommit(rec, validated);
+        if (commitRc >= 0) {
+            committedMeasureEnvGen = measureEnvGen;
+            syncCommittedStateAfterCommitScratch(validated);
+            return AmProtocol.AM_OK;
         }
         return commitRc;
     }
 
-    private void syncCommittedStateAfterCommit(AlienJniBridge.StepResponse resp,
-                                               AlienViewReconciler.ValidatedPatch validated) {
+    private void syncCommittedStateAfterCommitScratch(AlienViewReconciler.ValidatedPatch validated) {
         boolean isFullReset = validated.header.isFullReset();
         if (isFullReset) {
-            scrollTracks.clear();
-            textMaxRevByNode.clear();
-            committedTextByNode.clear();
-            committedCheckedByNode.clear();
+            clearTrackingTables();
+        } else if (validated.destroyedIds != null && !validated.destroyedIds.isEmpty()) {
+            /* O(#destroyed) pruning instead of full-map scans. */
+            int dCap = validated.destroyedIds.capacity();
+            for (int i = 0; i < dCap; i++) {
+                if (!validated.destroyedIds.isSlotOccupied(i)) continue;
+                long deadId = validated.destroyedIds.keyAt(i);
+                if (reconciler.getCommittedNode(deadId) == null) {
+                    scrollTracks.remove(deadId);
+                    textMaxRevByNode.remove(deadId);
+                    committedTextByNode.remove(deadId);
+                    committedCheckedByNode.remove(deadId);
+                }
+            }
         }
-        Map<Long, AlienViewReconciler.ShadowNode> live = reconciler.getCommittedNodesView();
-        for (AlienViewReconciler.ShadowNode n : live.values()) {
-            if (n.kind == AmProtocol.VIEW_LAZY_LIST || n.kind == AmProtocol.VIEW_SCROLL_VIEW) {
-                ScrollTrack t = scrollTracks.get(n.id);
+
+        /* Sync LAZY_LIST nodes (O(#lazyLists)). */
+        AmProtocol.LongSet lazyIds = reconciler.getCommittedLazyListIds();
+        if (!lazyIds.isEmpty()) {
+            int cap = lazyIds.capacity();
+            for (int i = 0; i < cap; i++) {
+                if (!lazyIds.isSlotOccupied(i)) continue;
+                long id = lazyIds.keyAt(i);
+                AlienViewReconciler.ShadowNode n = reconciler.getCommittedNode(id);
+                if (n == null) continue;
+                ScrollTrack t = scrollTracks.get(id);
                 if (t == null) {
                     t = new ScrollTrack();
-                    scrollTracks.put(n.id, t);
+                    scrollTracks.put(id, t);
                 }
                 t.listId = n.listId;
-                t.bindIncarnation = backend.getScrollBindIncarnation(n.id);
-                if (n.kind == AmProtocol.VIEW_LAZY_LIST) {
-                    if (t.scrollGen != n.scrollGen) {
-                        t.scrollGen = n.scrollGen;
-                        t.lastSampleSeq = 0L;
+                t.bindIncarnation = backend.getScrollBindIncarnation(id);
+                if (t.scrollGen != n.scrollGen) {
+                    t.scrollGen = n.scrollGen;
+                    t.lastSampleSeq = 0L;
+                    t.hasPendingScroll = false;
+                }
+                t.jumpSeq = n.jumpSeq;
+                if (isFullReset || (validated.listWindowUpdated != null && validated.listWindowUpdated.contains(id))) {
+                    t.committedLogicalScrollYQ4 = n.restoreScrollYQ4;
+                    n.committedScrollYQ4 = n.restoreScrollYQ4;
+                }
+            }
+        }
+
+        /* Sync SCROLL_VIEW nodes (O(#scrollViews)). */
+        AmProtocol.LongSet scrollIds = reconciler.getCommittedScrollViewIds();
+        if (!scrollIds.isEmpty()) {
+            int cap = scrollIds.capacity();
+            for (int i = 0; i < cap; i++) {
+                if (!scrollIds.isSlotOccupied(i)) continue;
+                long id = scrollIds.keyAt(i);
+                AlienViewReconciler.ShadowNode n = reconciler.getCommittedNode(id);
+                if (n == null) continue;
+                ScrollTrack t = scrollTracks.get(id);
+                if (t == null) {
+                    t = new ScrollTrack();
+                    scrollTracks.put(id, t);
+                }
+                t.listId = n.listId;
+                t.bindIncarnation = backend.getScrollBindIncarnation(id);
+                t.committedLogicalScrollYQ4 = n.committedScrollYQ4;
+            }
+        }
+
+        /* Sync TEXT_FIELD nodes (O(#textFields)). */
+        AmProtocol.LongSet tfIds = reconciler.getCommittedTextFieldIds();
+        if (!tfIds.isEmpty()) {
+            int cap = tfIds.capacity();
+            for (int i = 0; i < cap; i++) {
+                if (!tfIds.isSlotOccupied(i)) continue;
+                long id = tfIds.keyAt(i);
+                AlienViewReconciler.ShadowNode n = reconciler.getCommittedNode(id);
+                if (n == null) continue;
+                if (!textMaxRevByNode.containsKey(id) || n.textRev >= textMaxRevByNode.getOrDefault(id, 0L)) {
+                    textMaxRevByNode.put(id, n.textRev);
+                    committedTextByNode.put(id, n.text);
+                }
+            }
+        }
+
+        /* Sync TOGGLE nodes (O(#toggles)). */
+        AmProtocol.LongSet tgIds = reconciler.getCommittedToggleIds();
+        if (!tgIds.isEmpty()) {
+            int cap = tgIds.capacity();
+            for (int i = 0; i < cap; i++) {
+                if (!tgIds.isSlotOccupied(i)) continue;
+                long id = tgIds.keyAt(i);
+                AlienViewReconciler.ShadowNode n = reconciler.getCommittedNode(id);
+                if (n == null) continue;
+                committedCheckedByNode.put(id, n.checked ? Boolean.TRUE : Boolean.FALSE);
+            }
+        }
+
+        /* Consume committed core receipts directly from scratchReceipts (zero object allocation, O(1) lookup). */
+        int consumedCount = (int) scratchMeta[AlienJniBridge.META_CONSUMED_COUNT];
+        int textRevCount = (int) scratchMeta[AlienJniBridge.META_TEXT_REV_COUNT];
+        int scrollAckCount = (int) scratchMeta[AlienJniBridge.META_SCROLL_ACK_COUNT];
+
+        int pos = Math.max(0, consumedCount) * 2;
+
+        if (textRevCount > 0) {
+            for (int i = 0; i < textRevCount && pos + 1 < scratchReceipts.length; i++) {
+                long fieldId = scratchReceipts[pos] & 0xFFFFFFFFL;
+                long rev = scratchReceipts[pos + 1] & 0xFFFFFFFFL;
+                pos += 2;
+                long nodeId = reconciler.findTextFieldNodeByFieldId(fieldId);
+                if (nodeId != 0L) {
+                    long cur = getMaxTextRev(nodeId);
+                    if (rev > cur) {
+                        textMaxRevByNode.put(nodeId, rev);
+                    }
+                }
+            }
+        }
+
+        if (scrollAckCount > 0) {
+            for (int i = 0; i < scrollAckCount && pos + 2 < scratchReceipts.length; i++) {
+                long listId = scratchReceipts[pos] & 0xFFFFFFFFL;
+                long originScrollGen = scratchReceipts[pos + 1] & 0xFFFFFFFFL;
+                long sampleSeq = scratchReceipts[pos + 2] & 0xFFFFFFFFL;
+                pos += 3;
+                long nodeId = reconciler.findLazyListNodeByListId(listId);
+                if (nodeId == 0L) continue;
+                ScrollTrack t = scrollTracks.get(nodeId);
+                if (t != null && t.listId == listId && t.scrollGen == originScrollGen) {
+                    if (t.hasPendingScroll && sampleSeq >= t.pendingSampleSeq) {
                         t.hasPendingScroll = false;
-                    }
-                    t.jumpSeq = n.jumpSeq;
-                    if (isFullReset || validated.listWindowUpdated.contains(n.id)) {
-                        t.committedLogicalScrollYQ4 = n.restoreScrollYQ4;
-                        n.committedScrollYQ4 = n.restoreScrollYQ4;
-                    }
-                } else {
-                    t.committedLogicalScrollYQ4 = n.committedScrollYQ4;
-                }
-            } else if (n.kind == AmProtocol.VIEW_TEXT_FIELD) {
-                Long prevRev = textMaxRevByNode.get(n.id);
-                if (prevRev == null || n.textRev >= prevRev) {
-                    textMaxRevByNode.put(n.id, n.textRev);
-                    committedTextByNode.put(n.id, n.text);
-                }
-            } else if (n.kind == AmProtocol.VIEW_TOGGLE) {
-                committedCheckedByNode.put(n.id, n.checked);
-            }
-        }
-
-        /* Retire pendingLogicalScroll ONLY on committed core ScrollAckReceipts (Sol H-6). */
-        if (resp.committedScrollAcks != null) {
-            for (AlienJniBridge.ScrollAckReceipt ack : resp.committedScrollAcks) {
-                if (ack == null) continue;
-                for (Map.Entry<Long, ScrollTrack> e : scrollTracks.entrySet()) {
-                    ScrollTrack t = e.getValue();
-                    if (t.listId == ack.listId && t.scrollGen == ack.originScrollGen) {
-                        if (t.hasPendingScroll && ack.sampleSeq >= t.pendingSampleSeq) {
-                            t.hasPendingScroll = false;
-                            AlienViewReconciler.ShadowNode sn = live.get(e.getKey());
-                            long committedY = t.pendingLogicalScrollYQ4;
-                            if (sn != null) {
-                                if (validated.listWindowUpdated.contains(sn.id)) {
-                                    committedY = sn.restoreScrollYQ4;
-                                } else {
-                                    long maxScroll = Math.max(0L, sn.contentHQ4 - sn.hQ4);
-                                    committedY = AmProtocol.clampLong(committedY, 0L, maxScroll);
-                                }
-                                sn.committedScrollYQ4 = committedY;
+                        AlienViewReconciler.ShadowNode sn = reconciler.getCommittedNode(nodeId);
+                        long committedY = t.pendingLogicalScrollYQ4;
+                        if (sn != null) {
+                            if (validated.listWindowUpdated != null && validated.listWindowUpdated.contains(sn.id)) {
+                                committedY = sn.restoreScrollYQ4;
+                            } else {
+                                long maxScroll = Math.max(0L, sn.contentHQ4 - sn.hQ4);
+                                committedY = AmProtocol.clampLong(committedY, 0L, maxScroll);
                             }
-                            t.committedLogicalScrollYQ4 = committedY;
-                            backend.ackScroll(e.getKey(), ack.originScrollGen, ack.sampleSeq, committedY);
+                            sn.committedScrollYQ4 = committedY;
                         }
+                        t.committedLogicalScrollYQ4 = committedY;
+                        backend.ackScroll(nodeId, originScrollGen, sampleSeq, committedY);
                     }
                 }
-            }
-        }
-
-        if (resp.committedTextRevs != null) {
-            for (AlienJniBridge.TextRevReceipt tr : resp.committedTextRevs) {
-                if (tr == null) continue;
-                for (AlienViewReconciler.ShadowNode n : live.values()) {
-                    if (n.kind == AmProtocol.VIEW_TEXT_FIELD && n.fieldId == tr.fieldId) {
-                        long cur = getMaxTextRev(n.id);
-                        if (tr.rev > cur) {
-                            textMaxRevByNode.put(n.id, tr.rev);
-                        }
-                    }
-                }
-            }
-        }
-
-        /* Prune tracking entries for destroyed nodes. */
-        pruneDeadKeys(scrollTracks, live);
-        pruneDeadKeys(textMaxRevByNode, live);
-        pruneDeadKeys(committedTextByNode, live);
-        pruneDeadKeys(committedCheckedByNode, live);
-    }
-
-    private static <V> void pruneDeadKeys(Map<Long, V> map, Map<Long, AlienViewReconciler.ShadowNode> live) {
-        Iterator<Map.Entry<Long, V>> it = map.entrySet().iterator();
-        while (it.hasNext()) {
-            if (!live.containsKey(it.next().getKey())) {
-                it.remove();
             }
         }
     }
@@ -916,7 +1044,7 @@ public final class AlienMobileHost implements AutoCloseable {
     private void restoreWidgetToggle(long nodeId) {
         Boolean committed = committedCheckedByNode.get(nodeId);
         if (committed != null) {
-            backend.restoreCommittedToggle(nodeId, committed);
+            backend.restoreCommittedToggle(nodeId, committed.booleanValue());
             return;
         }
         AlienViewReconciler.ShadowNode n = reconciler.getCommittedNode(nodeId);
@@ -928,9 +1056,8 @@ public final class AlienMobileHost implements AutoCloseable {
     }
 
     private long getMaxTextRev(long nodeId) {
-        Long v = textMaxRevByNode.get(nodeId);
-        if (v != null) {
-            return v;
+        if (textMaxRevByNode.containsKey(nodeId)) {
+            return textMaxRevByNode.getOrDefault(nodeId, 0L);
         }
         AlienViewReconciler.ShadowNode n = reconciler.getCommittedNode(nodeId);
         return (n != null) ? n.textRev : 0L;
@@ -943,10 +1070,10 @@ public final class AlienMobileHost implements AutoCloseable {
         }
     }
 
-    /** Decode AMMQ v1, verify envGen/token/round, measure each request, and encode AMMR v1. */
-    private byte[] fulfillMeasures(byte[] ammq, long expectedToken, int expectedRound,
-                                   long expectedMeasureEnvGen) {
-        if (ammq == null || ammq.length < AmProtocol.AM_AMMQ_HDR_SIZE) {
+    /** Decode AMMQ v1 from ammq[0..ammqLen), verify envGen/token/round, measure, and write AMMR into scratchAmmr. */
+    private int fulfillMeasuresScratch(byte[] ammq, int ammqLen, long expectedToken, int expectedRound,
+                                       long expectedMeasureEnvGen) {
+        if (ammq == null || ammqLen < AmProtocol.AM_AMMQ_HDR_SIZE || ammqLen > ammq.length) {
             throw new IllegalArgumentException("Truncated AMMQ header");
         }
         int magic = AmProtocol.rdI32(ammq, 0);
@@ -969,8 +1096,11 @@ public final class AlienMobileHost implements AutoCloseable {
                 "AMMQ measureEnvGen mismatch: got " + envGen + " expected " + expectedMeasureEnvGen);
         }
         int reqCount = (int) reqCountLong;
-
-        byte[] ammr = new byte[AmProtocol.AM_AMMR_HDR_SIZE + reqCount * 12];
+        int outLen = AmProtocol.AM_AMMR_HDR_SIZE + reqCount * 12;
+        if (scratchAmmr.length < outLen) {
+            scratchAmmr = new byte[Math.max(outLen, scratchAmmr.length * 2)];
+        }
+        byte[] ammr = scratchAmmr;
         AmProtocol.wrU32(ammr, 0, AmProtocol.AM_MAGIC_AMMR & 0xFFFFFFFFL);
         AmProtocol.wrU16(ammr, 4, AmProtocol.AM_PROTO_VERSION);
         AmProtocol.wrU16(ammr, 6, round);
@@ -981,7 +1111,7 @@ public final class AlienMobileHost implements AutoCloseable {
         int pos = AmProtocol.AM_AMMQ_HDR_SIZE;
         int outPos = AmProtocol.AM_AMMR_HDR_SIZE;
         for (int i = 0; i < reqCount; i++) {
-            if (pos > ammq.length - 20) {
+            if (pos > ammqLen - 20) {
                 throw new IllegalArgumentException("Truncated AMMQ record");
             }
             long reqId = AmProtocol.rdU32(ammq, pos);
@@ -992,7 +1122,7 @@ public final class AlienMobileHost implements AutoCloseable {
             int maxLines = AmProtocol.rdU16(ammq, pos + 16);
             int textLen = AmProtocol.rdU16(ammq, pos + 18);
             pos += 20;
-            if (pos > ammq.length - textLen) {
+            if (pos > ammqLen - textLen) {
                 throw new IllegalArgumentException("Truncated AMMQ text bytes");
             }
             String text = AmProtocol.decodeUtf8Strict(ammq, pos, textLen);
@@ -1005,10 +1135,10 @@ public final class AlienMobileHost implements AutoCloseable {
             AmProtocol.wrI32(ammr, outPos + 8, Math.max(0, sz.hQ4));
             outPos += 12;
         }
-        if (pos != ammq.length) {
+        if (pos != ammqLen) {
             throw new IllegalArgumentException("Trailing bytes in AMMQ payload");
         }
-        return ammr;
+        return outLen;
     }
 
     /** Encode a 1-record AMEV v1 packet (0-byte string payload). */
@@ -1034,6 +1164,9 @@ public final class AlienMobileHost implements AutoCloseable {
             clearBackendListeners();
             backend.clearAll();
             reconciler.resetShadow();
+            clearTrackingTables();
+            lastEffects = null;
+            lastApplyError = null;
         }
     }
 
@@ -1053,6 +1186,9 @@ public final class AlienMobileHost implements AutoCloseable {
             clearBackendListeners();
             backend.clearAll();
             reconciler.resetShadow();
+            clearTrackingTables();
+            lastEffects = null;
+            lastApplyError = null;
         }
     }
 

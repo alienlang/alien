@@ -852,7 +852,12 @@
                   (vc "default accepts a defined global in an element offset" (global-offset-elem-mod) t "")
                   (vcm "mvp accepts an imported global in a data offset" (imported-offset-data-mod) t "")
                   (vcm "mvp rejects a zero-count v128 local" (zero-v128-local-mod) nil "v128")
-                  (vc "default accepts a zero-count v128 local" (zero-v128-local-mod) t "")))))
+                  (vc "default accepts a zero-count v128 local" (zero-v128-local-mod) t "")
+                  (vcm "mvp rejects br_table mixed labels when unreachable"
+                    (fmod0 nil (list 127) nil (append (list 2 127 2 125 0 14 1 0 1 11 26) (i32c 0) (list 11))) nil
+                    "br_table target type")
+                  (vc "table min over 10000000 reports size limit" (raw (sec 4 (append (list 1 112 0) (uleb 10000001)))) nil
+                    "10000000 elements")))))
 
 ;; Memory, an immutable defined i32 global and an active data segment at offset (global.get 0).
 (def- global-offset-data-mod () -> str
@@ -1061,7 +1066,46 @@
       (ck "return_call host results within raised max-slots" twenty
         (run-cfg (w/wasmconfig-with-max-slots cfg 42) (tail-host-mod 0) hosts "f0"))
       (ck "return_call host results one slot short" "wasm: call stack exhausted"
-        (run-cfg (w/wasmconfig-with-max-slots cfg 41) (tail-host-mod 0) hosts "f0")))))
+        (run-cfg (w/wasmconfig-with-max-slots cfg 41) (tail-host-mod 0) hosts "f0"))
+      (ck "catch_all 8-slot payload after 4090 locals" "i32:42"
+        (run-cfg cfg (eh-payload-catch-all-mod 4090) (map) "f0"))
+      (ck "catch_all 8-slot payload within exact max-slots" "i32:42"
+        (run-cfg (w/wasmconfig-with-max-slots cfg 11) (eh-payload-catch-all-mod 0) (map) "f0"))
+      (ck "multi-table combined size exceeds max-table" "wasm: table size exceeds max-table"
+        (inst-err (w/wasmconfig-with-max-table cfg 100)
+          (raw (sec 4 (list 4 112 0 30 112 0 30 112 0 30 112 0 30))) (map)))
+      (ck "multi-table combined size fits max-table" "ok"
+        (inst-err (w/wasmconfig-with-max-table cfg 100)
+          (raw (sec 4 (list 4 112 0 25 112 0 25 112 0 25 112 0 25))) (map)))
+      (ck "memory.fill huge n traps OOB before fuel" "wasm: trap: out of bounds memory access"
+        (out-str (w/wasm-invoke-fuel (inst-of (fmod nil nil nil (append (i32c 0) (i32c 0) (i32c -1) (list 252 11 0))) (map))
+                   "f" nil 1000)))
+      (ck "memory.copy huge n traps OOB before fuel" "wasm: trap: out of bounds memory access"
+        (out-str (w/wasm-invoke-fuel (inst-of (fmod nil nil nil (append (i32c 0) (i32c 0) (i32c -1) (list 252 10 0 0))) (map))
+                   "f" nil 1000)))
+      (ck "memory.init huge n traps OOB before fuel" "wasm: trap: out of bounds memory access"
+        (out-str (w/wasm-invoke-fuel
+                   (inst-of (passive-mod (append (i32c 0) (i32c 0) (i32c -1) (list 252 8 0 0) (i32c 0))) (map))
+                   "f" nil 1000)))
+      (ck "invoke-func exact max-slots with params" "i64:4"
+        (let ((pm (fmod0 (list 126 126 126 126 126) (list 126) nil (list 32 4))))
+          (match (w/wasm-compile-with (w/wasmconfig-with-max-slots cfg 14) pm)
+            ((r/Err e) e)
+            ((r/Ok m)
+             (match (w/wasm-instantiate m (map))
+               ((r/Err e) e)
+               ((r/Ok i) (out-str (w/wasm-invoke i "f" (i64-vals 4 nil)))))))))
+      (ck "params over max-locals rejected with zero local decls" "wasm: malformed: too many locals in function 0"
+        (inst-err (w/make-wasmconfig nil 256 1024 1048576 1000 16777216 1000 1000 100 100 100 100 2 100 100000 100 100)
+          (fmod0 (list 127 127 127) nil nil nil) (map))))))
+
+;; Module with an 8-slot tag (4 x i64) caught by catch_all in a function with nlocals i32 locals, returning 42.
+(def- eh-payload-catch-all-mod ((nlocals i64)) -> str
+  (wmod (list (ft nil (list 127)) (ft (list 126 126 126 126) nil)) nil (list 0) nil nil (list (list 0 1)) nil
+    (list (ex "f0" 0 0)) -1 nil -1
+    (list (fbody (repeat-local nlocals nil)
+            (append (list 6 64) (i64c 1) (i64c 2) (i64c 3) (i64c 4) (list 8 0 25 11) (i32c 42))))
+    nil))
 
 ;; Function body declaring n locals of type t in a single run.
 (def- fbody-run ((n i64) (t i64) (code (list i64))) -> (list i64)

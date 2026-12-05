@@ -43,3 +43,8 @@ target_compile_options(alien_mobile_jni PRIVATE
     -Wextra
     -Werror
 )
+
+if(ANDROID AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    # Android 15 (SDK 35) 16 KB ELF page-size alignment requirement for 64-bit ABIs.
+    target_link_options(alien_mobile_jni PRIVATE "-Wl,-z,max-page-size=16384")
+endif()

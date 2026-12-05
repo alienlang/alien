@@ -749,6 +749,76 @@
            (chk st2 (s/contains (at r1 1) "[SKIP] xcodebuild not found") "build-xcframework reports [SKIP] xcodebuild not found")))))))
 
 ;; ------------------------------------------------------------------------------------------------
+;; Group 8b: Linux-portable SwiftPM package generation for the ExactMarkdown C export.
+;; ------------------------------------------------------------------------------------------------
+
+;; Reject malformed versions or colliding names before writing build or package artifacts.
+(def- check-swift-package-rejections (st (argv (list str)) (out str) (pkg str) cases) (!io !fs-ro !exec)
+  (if (null cases)
+    st
+    (let* ((case (car cases))
+           (r (run (append argv (cdr case))))
+           (next (chk st (and (fx= (at r 0) 2) (s/contains (at r 2) (cat "error: " (car case)))
+                              (not (sh/exists-p out)) (not (sh/exists-p pkg)))
+                     (cat "SwiftPM rejects " (str (cdr case)) " before emitting artifacts"))))
+      (check-swift-package-rejections next argv out pkg (cdr cases)))))
+
+;; Check that dry-run writes an ExactMarkdown package with separate Swift and Clang modules.
+(def- run-swift-package-group (st (bin-dir str) (tdir str)) (!io !fs !exec !try)
+  (let* ((out (pj tdir "xcf_exact"))
+         (pkg (pj tdir "swift_exact"))
+         (argv (list (pj bin-dir "alien-run") "--lib-dir" "lib" "tools/scripts/build-xcframework.aln"
+                     "--alien" (pj bin-dir "alien") "--file" "tests/multi_target/exact_markdown_poc/exact_md.aln"
+                     "--swift-module" "ExactMarkdownKit" "--lib-prefix" "exact_" "--dry-run"))
+         (r (run (append argv (list "--name" "ExactMarkdown" "--out" out "--emit-swift-package" pkg
+                                    "--minos-macos" "15.1" "--minos-ios" "18.2"))))
+         (manifest (slurp (pj pkg "Package.swift")))
+         (runtime (slurp (pj pkg "Sources/ExactMarkdownKitSwift/ExactMarkdownKitRuntime.swift")))
+         (suite (slurp (pj pkg "Tests/ExactMarkdownKitSwiftTests/ExactMarkdownKitSwiftTests.swift")))
+         (headers (pj out "slices/macos-arm64/Headers"))
+         (header (slurp (pj headers "ExactMarkdown.h")))
+         (modulemap (slurp (pj headers "module.modulemap")))
+         (plist (slurp (pj out "xcframework-preview/Info.plist")))
+         (st1 (chk st (and (ok-p r) (s/contains (at r 1) "--dry-run requested")
+                            (not (sh/dir-p (pj pkg "ExactMarkdown.xcframework"))))
+                   (cat "ExactMarkdown SwiftPM dry-run never calls xcodebuild"
+                        (if (ok-p r) "" (cat ": " (s/trim (combined-out r)))))))
+         (st2 (chk st1 (all-subs manifest (list "// swift-tools-version: 5.9" ".macOS(\"15.1\"), .iOS(\"18.2\")"
+                                               ".binaryTarget(name: \"ExactMarkdown\", path: \"ExactMarkdown.xcframework\")"
+                                               ".target(name: \"ExactMarkdownKitSwift\", dependencies: [\"ExactMarkdown\"])"
+                                               ".testTarget(name: \"ExactMarkdownKitSwiftTests\", dependencies: [\"ExactMarkdownKitSwift\"])"))
+                   "SwiftPM manifest declares macOS 15.1 and iOS 18.2 and the binary, wrapper and test targets"))
+         (st3 (chk st2 (and (all-subs runtime (list "import `ExactMarkdown`" "exact_alien_abi_version()" "exact_alien_lib_init()"
+                                                    "exact_alien_lib_shutdown()" "exact_alien_lib_thread_detach()" "exact_alien_last_error()"))
+                             (all-subs header (list "exact_alien_lib_init(void)" "exact_md_style_wire(")))
+                   "SwiftPM sources use the prefixed lifecycle without renaming the ExactMarkdown export"))
+         (st4 (chk st3 (and (all-subs suite (list "import ExactMarkdownKitSwift"
+                                                 "XCTAssertGreaterThan(ExactMarkdownKitRuntime.abiVersion, 0)"
+                                                 "ExactMarkdownKitRuntime.initialize() == 0"
+                                                 "XCTAssertNil(ExactMarkdownKitRuntime.lastError())"
+                                                 "XCTAssertEqual(ExactMarkdownKitRuntime.detachCurrentThread(), 0)"))
+                             (not (s/contains suite "ExactMarkdownKitRuntime.shutdown(")))
+                   "SwiftPM lifecycle test leaves the runtime usable by other XCTest cases"))
+         (st5 (chk st4 (and (all-subs modulemap (list "module ExactMarkdown" "header \"ExactMarkdown.h\""))
+                             (all-subs plist (list "AvailableLibraries" "macos-arm64" "ios-arm64" "ios-arm64-simulator" "SupportedPlatformVariant")))
+                   "SwiftPM dry-run emits a matching Clang modulemap and three-slice Info.plist preview"))
+         (bad-out (pj tdir "xcf_invalid"))
+         (bad-pkg (pj tdir "swift_invalid"))
+         (bad-argv (append argv (list "--out" bad-out "--emit-swift-package" bad-pkg))))
+    (check-swift-package-rejections st5 bad-argv bad-out bad-pkg
+      (list (list "--minos-macos must be a version" "--name" "ExactMarkdown" "--minos-macos" "")
+            (list "--minos-macos must be a version" "--name" "ExactMarkdown" "--minos-macos" "15..1")
+            (list "--minos-macos must be a version" "--name" "ExactMarkdown" "--minos-macos" "15.1\"\n")
+            (list "--minos-ios must be a version" "--name" "ExactMarkdown" "--minos-ios" ".18")
+            (list "--minos-ios must be a version" "--name" "ExactMarkdown" "--minos-ios" "18.")
+            (list "--minos-ios must be a version" "--name" "ExactMarkdown" "--minos-ios" "18.2.0.1")
+            (list "--name Swift collides" "--name" "Swift")
+            (list "--name XCTest collides" "--name" "XCTest")
+            (list "--name _ collides" "--name" "_")
+            (list "--name ExactMarkdownKitSwift collides" "--name" "ExactMarkdownKitSwift")
+            (list "--name ExactMarkdownKitSwiftTests collides" "--name" "ExactMarkdownKitSwiftTests")))))
+
+;; ------------------------------------------------------------------------------------------------
 ;; Group 9: standalone export-c / ffi-callback TC anchor (R4 #1, #4): C callers that keep their own values in every
 ;; callee-saved register (x19..x28 on AArch64, rbx/r12..r15 on x86-64) across the callback and the export-c re-entry.
 ;; ------------------------------------------------------------------------------------------------
@@ -937,27 +1007,47 @@
 ;; Group 11: Apple --link-staticlib archives carry a Darwin symbol table (llvm-ar --format=darwin) or fail closed (R4 #5).
 ;; ------------------------------------------------------------------------------------------------
 
-;; Return t when llvm-ar is reachable through the CLI's vetted lookup dirs (so the missing-archiver case cannot be forced).
-(def vetted-llvm-ar-p () (!fs-ro !exec)
-  (let ((home (env-nonempty "HOME" "/nonexistent")))
-    (not (null (first-exec (list "/usr/bin/llvm-ar" "/bin/llvm-ar" "/usr/local/bin/llvm-ar" (sh/path-join home ".local/bin/llvm-ar")))))))
+;; Shell trust helpers matching tools/xa_cli.aln (xac-sh-trust-fns) so vetted-llvm-ar-p aligns with xac-find-apple-ar.
+(def sh-trust-fns () -> str
+  "set -f; unset -f ls id getent readlink printf test 2>/dev/null; upg_ok() { u=$(PATH=/usr/bin:/bin id -un 2>/dev/null) || return 1; [ \"$1\" = \"$u\" ] || return 1; ent=$(PATH=/usr/bin:/bin getent group \"$1\" 2>/dev/null) || return 1; mem=\"${ent##*:}\"; [ -z \"$mem\" ] || [ \"$mem\" = \"$u\" ]; }; chk() { [ -O \"$1\" ] || return 1; m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; anc_ok() { d=\"$1\"; while :; do m=$(PATH=/usr/bin:/bin ls -ldL -- \"$d\" 2>/dev/null) || return 1; case \"$m\" in ????????w[tT]*) ;; ????????w*) return 1;; ?????w*) set -- \"$d\" $m; upg_ok \"$5\" || return 1; d=\"$1\";; esac; [ \"$d\" = / ] && return 0; n=\"${d%/*}\"; [ -n \"$n\" ] || n=/; d=\"$n\"; done; }; no_ww() { m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; esac; return 0; }; under_home() { case \"$HOME\" in /*) ;; *) return 1;; esac; h=\"$HOME\"; while [ \"${#h}\" -gt 1 ]; do case \"$h\" in */) h=\"${h%/}\";; *) break;; esac; done; [ \"$h\" != \"/\" ] || return 1; case \"$1\" in \"$h\"|\"$h\"/*) return 0;; esac; rh=$(PATH=/usr/bin:/bin readlink -f -- \"$h\" 2>/dev/null || true); rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null || true); if [ -n \"$rh\" ] && [ \"$rh\" != \"/\" ] && [ -n \"$rp\" ]; then case \"$rp\" in \"$rh\"|\"$rh\"/*) return 0;; esac; fi; return 1; }; chk_hit() { [ -f \"$1\" ] && [ -x \"$1\" ] || return 1; hd=\"${1%/*}\"; [ -n \"$hd\" ] || hd=\"/\"; no_ww \"$hd\" && no_ww \"$1\" && anc_ok \"$hd\" || return 1; rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null) || return 1; [ -n \"$rp\" ] || return 1; rhd=\"${rp%/*}\"; [ -n \"$rhd\" ] || rhd=\"/\"; no_ww \"$rhd\" && no_ww \"$rp\" && anc_ok \"$rhd\" || return 1; if under_home \"$1\"; then chk \"$hd\" && chk \"$1\" || return 1; fi; if under_home \"$rp\"; then chk \"$rhd\" && chk \"$rp\" || return 1; fi; return 0; }; path_hit() ( _ifs=\"$IFS\"; IFS=:; set -f; for _d in $PATH; do IFS=\"$_ifs\"; case \"$_d\" in /*) ;; *) continue;; esac; case \"$_d/\" in */./*|*/../*) continue;; esac; _p=\"$_d/$1\"; if [ -f \"$_p\" ] && [ -x \"$_p\" ] && chk_hit \"$_p\"; then printf '%s' \"$_p\"; exit 0; fi; done; exit 1 )")
 
-;; Build an Apple static library through $LLVM_AR and check its archive map; without any llvm-ar the CLI must refuse.
+;; Return t when llvm-ar is reachable under path-str via the same vetted system, ~/.local/bin, and $PATH lookup as tools/xa_cli.aln.
+(def vetted-llvm-ar-in-path-p (path-str) (!fs-ro !exec)
+  (let* ((cmd (cat (sh-trust-fns)
+                   "; for d in /usr/bin /bin /usr/local/bin; do p=\"$d/llvm-ar\"; if [ -f \"$p\" ] && [ -x \"$p\" ]; then exit 0; fi; done"
+                   "; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/llvm-ar\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\" && chk_hit \"$p\"; then exit 0; fi ;; esac ;; esac"
+                   "; p=$(path_hit llvm-ar) && chk_hit \"$p\""))
+         (r (sh/exec-env (list (cons "PATH" (if (stringp path-str) path-str ""))) (list "/bin/sh" "-c" cmd) "")))
+    (ok-p r)))
+
+;; Return t when llvm-ar is reachable through the CLI's vetted system dirs, ~/.local/bin, or current $PATH.
+(def vetted-llvm-ar-p () (!fs-ro !exec)
+  (vetted-llvm-ar-in-path-p (sh/getenv "PATH")))
+
+;; Build an Apple static library through $LLVM_AR (and $PATH when vetted) and check its archive map; without llvm-ar the CLI must refuse.
 (def run-apple-staticlib-group (st tools alien tdir) (!io !fs !exec !try)
   (let* ((ar (get tools "llvm-ar"))
          (nm (get tools "nm"))
          (src (pj tdir "w5.aln"))
          (lib (pj tdir "libw5_darwin.a"))
+         (darwin-p (equal (s/trim (at (run (list "uname" "-s")) 1)) "Darwin"))
+         (path-ar-p (vetted-llvm-ar-p))
          (st1 (if (or (null ar) (null nm))
                 (skip st "aarch64-apple-darwin --link-staticlib archive map" "llvm-ar or llvm-nm not found")
                 (let* ((r (sh/exec-env (list (cons "LLVM_AR" ar)) (list alien "--target" "aarch64-apple-darwin" "--link-staticlib" lib "--file" src) ""))
-                       (m (if (ok-p r) (at (run (list nm "--print-armap" lib)) 1) "")))
-                  (chk st (and (ok-p r) (s/contains m "Archive map") (s/contains m "_w5_add2"))
+                       (m (if (ok-p r) (at (run (list nm "--print-armap" lib)) 1) ""))
+                       (path-ok (if (or (not path-ar-p) darwin-p)
+                                  t
+                                  (let* ((plib (pj tdir "libw5_darwin_path.a"))
+                                         (rp (sh/exec-env (list (cons "LLVM_AR" nil)) (list alien "--target" "aarch64-apple-darwin" "--link-staticlib" plib "--file" src) ""))
+                                         (mp (if (ok-p rp) (at (run (list nm "--print-armap" plib)) 1) "")))
+                                    (and (ok-p rp) (s/contains mp "Archive map") (s/contains mp "_w5_add2"))))))
+                  (chk st (and (ok-p r) (s/contains m "Archive map") (s/contains m "_w5_add2") path-ok)
                        (cat "aarch64-apple-darwin --link-staticlib via llvm-ar --format=darwin has an archive map naming _w5_add2"
-                            (if (ok-p r) "" (cat ": " (s/trim (combined-out r))))))))))
-    (if (or (vetted-llvm-ar-p) (equal (s/trim (at (run (list "uname" "-s")) 1)) "Darwin"))
-      (skip st1 "Apple --link-staticlib missing-archiver diagnostic" "llvm-ar (or macOS ar) is installed in a vetted dir")
-      (let ((r (sh/exec-env (list (cons "LLVM_AR" nil)) (list alien "--target" "aarch64-apple-ios" "--link-staticlib" (pj tdir "libw5_ios.a") "--file" src) "")))
+                            (if (ok-p r) (if path-ok "" " ($PATH llvm-ar lookup failed)") (cat ": " (s/trim (combined-out r))))))))))
+    (if (or (vetted-llvm-ar-in-path-p "/usr/bin:/bin") darwin-p)
+      (skip st1 "Apple --link-staticlib missing-archiver diagnostic" "llvm-ar (or macOS ar) is installed in a vetted system dir")
+      (let ((r (sh/exec-env (list (cons "LLVM_AR" nil) (cons "PATH" "/usr/bin:/bin")) (list alien "--target" "aarch64-apple-ios" "--link-staticlib" (pj tdir "libw5_ios.a") "--file" src) "")))
         (chk st1 (and (not (ok-p r)) (s/contains (combined-out r) "requires llvm-ar") (s/contains (combined-out r) "'--format=darwin'"))
              "aarch64-apple-ios --link-staticlib without llvm-ar fails closed with the exact llvm-ar command")))))
 
@@ -1131,7 +1221,8 @@
              (s7 (run-cli-forwarding-group s6 alien tdir))
              (s8a (run-ndk-shim-group s7 tools alien tdir))
              (s8b (run-xcframework-group s8a bin-dir tdir))
-             (s8c (run-sa-tc-group s8b tools alien tdir))
+             (s8swift (run-swift-package-group s8b bin-dir tdir))
+             (s8c (run-sa-tc-group s8swift tools alien tdir))
              (s8d (run-rest-o2-group s8c tools alien tdir))
              (s8e (run-apple-staticlib-group s8d tools alien tdir))
              (s8 (run-bool-ret-group s8e tools alien tdir))
