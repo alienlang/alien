@@ -1656,8 +1656,6 @@ func xaBuiltinInfoUnder(name any) any {
 		return []any{2, "rt_b_vec_ref", "rt_clo_vec_ref"}
 	} else if alEqual(name, "__xa_future") {
 		return []any{1, "rt_b_future", "rt_clo_future"}
-	} else if alEqual(name, "__xa_ffi_cb") {
-		return []any{3, "rt_ffi_cb_addr", "rt_clo_ffi_cb_addr"}
 	} else {
 		return nil
 	}
@@ -21205,13 +21203,13 @@ func xaScanRecordRawI64Fn(fname any, body any, rtype any, mod any) any {
 	}
 }
 
-// Scans a `defun`/`defun-local`: enforces sandbox redef bans, parses types/caps/contracts, wraps runtime
-// checks, strips function-level type/effect params after recording them, and registers the plain `defun`.
+// Register a function after validating its name, parameters, contracts, and capabilities.
 func xaScanDefun(f any, isloc any, rem any, mod any) any {
 	hdr := nth(1, f)
 	isgenfn := pairp(hdr)
 	hinfo := func() any { if alTruthy(isgenfn) { return xaParseFnHdr(hdr, "Function error") }; return nil }()
 	fname := func() any { if alTruthy(isgenfn) { return alStr(alHead(hdr)) }; return alStr(hdr) }()
+	_fok := func() any { if alEqual(stringDowncase(fname), "ffi-callback") { return func() any { panic("Cannot define ffi-callback: it is a reserved form") }() }; return true }()
 	fntparams := func() any { if alTruthy(isgenfn) { return nth(2, hinfo) }; return nil }()
 	fneffparams := func() any { if alTruthy(isgenfn) { return nth(3, hinfo) }; return nil }()
 	fntpset := func() any { if (fntparams == nil) { return nil }; return xaStrListToAvl(fntparams, nil) }()

@@ -1549,10 +1549,7 @@ xa_builtin_info_under(Name) ->
                                 true -> [2, "rt_b_vec_ref", "rt_clo_vec_ref"];
                                 false -> case (Name =:= "__xa_future") of
                                     true -> [1, "rt_b_future", "rt_clo_future"];
-                                    false -> case (Name =:= "__xa_ffi_cb") of
-                                        true -> [3, "rt_ffi_cb_addr", "rt_clo_ffi_cb_addr"];
-                                        false -> nil
-                                    end
+                                    false -> nil
                                 end
                             end
                         end
@@ -21530,8 +21527,7 @@ xa_scan_record_raw_i64_fn(Fname, Body, Rtype, Mod) ->
         end
     end.
 
-%% Scans a `defun`/`defun-local`: enforces sandbox redef bans, parses types/caps/contracts, wraps runtime
-%% checks, strips function-level type/effect params after recording them, and registers the plain `defun`.
+%% Register a function after validating its name, parameters, contracts, and capabilities.
 xa_scan_defun(F, Isloc, Rem, Mod) ->
     Hdr = al_nth(1, F),
     Isgenfn = (is_list(Hdr) andalso Hdr =/= []),
@@ -21542,6 +21538,10 @@ xa_scan_defun(F, Isloc, Rem, Mod) ->
     Fname = case al_truthy(Isgenfn) of
         true -> al_str(al_car(Hdr));
         false -> al_str(Hdr)
+    end,
+    _Fok = case (string:lowercase(Fname) =:= "ffi-callback") of
+        true -> error("Cannot define ffi-callback: it is a reserved form");
+        false -> true
     end,
     Fntparams = case al_truthy(Isgenfn) of
         true -> al_nth(2, Hinfo);

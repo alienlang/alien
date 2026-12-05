@@ -1341,8 +1341,6 @@ def xa_builtin_info_under(name):
         return [2, "rt_b_vec_ref", "rt_clo_vec_ref"]
     elif al_equal(name, "__xa_future"):
         return [1, "rt_b_future", "rt_clo_future"]
-    elif al_equal(name, "__xa_ffi_cb"):
-        return [3, "rt_ffi_cb_addr", "rt_clo_ffi_cb_addr"]
     else:
         return None
 
@@ -16764,13 +16762,17 @@ def xa_scan_record_raw_i64_fn(fname, body, rtype, mod):
     else:
         return mod
 
-# Scans a `defun`/`defun-local`: enforces sandbox redef bans, parses types/caps/contracts, wraps runtime
-# checks, strips function-level type/effect params after recording them, and registers the plain `defun`.
+# Register a function after validating its name, parameters, contracts, and capabilities.
 def xa_scan_defun(f, isloc, rem, mod):
     hdr = nth(1, f)
     isgenfn = pairp(hdr)
     hinfo = (xa_parse_fn_hdr(hdr, "Function error") if al_truthy(isgenfn) else None)
     fname = (str(head(hdr)) if al_truthy(isgenfn) else str(hdr))
+    _fok = (
+        raise_err("Cannot define ffi-callback: it is a reserved form")
+        if al_equal(string_downcase(fname), "ffi-callback")
+        else True
+    )
     fntparams = (nth(2, hinfo) if al_truthy(isgenfn) else None)
     fneffparams = (nth(3, hinfo) if al_truthy(isgenfn) else None)
     fntpset = (None if (fntparams is None) else xa_str_list_to_avl(fntparams, None))

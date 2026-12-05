@@ -1508,8 +1508,6 @@ pub fn xa_builtin_info_under(name: Val) -> Val {
         vec![2, "rt_b_vec_ref", "rt_clo_vec_ref"]
     } else if (name == "__xa_future") {
         vec![1, "rt_b_future", "rt_clo_future"]
-    } else if (name == "__xa_ffi_cb") {
-        vec![3, "rt_ffi_cb_addr", "rt_clo_ffi_cb_addr"]
     } else {
         None
     }
@@ -19427,13 +19425,17 @@ pub fn xa_scan_record_raw_i64_fn(fname: Val, body: Val, rtype: Val, mod_: Val) -
     }
 }
 
-/// Scans a `defun`/`defun-local`: enforces sandbox redef bans, parses types/caps/contracts, wraps runtime
-/// checks, strips function-level type/effect params after recording them, and registers the plain `defun`.
+/// Register a function after validating its name, parameters, contracts, and capabilities.
 pub fn xa_scan_defun(f: Val, isloc: Val, rem: Val, mod_: Val) -> Val {
     let hdr = nth(1, f);
     let isgenfn = pairp(hdr);
     let hinfo = (if al_truthy(isgenfn) { xa_parse_fn_hdr(hdr, "Function error") } else { None });
     let fname = (if al_truthy(isgenfn) { head(hdr).to_string() } else { hdr.to_string() });
+    let _fok = if (string_downcase(fname) == "ffi-callback") {
+        panic!("{}", "Cannot define ffi-callback: it is a reserved form")
+    } else {
+        true
+    };
     let fntparams = (if al_truthy(isgenfn) { nth(2, hinfo) } else { None });
     let fneffparams = (if al_truthy(isgenfn) { nth(3, hinfo) } else { None });
     let fntpset = (if fntparams.is_none() { None } else { xa_str_list_to_avl(fntparams, None) });

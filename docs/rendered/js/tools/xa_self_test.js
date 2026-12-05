@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 652 fns, 0 structs | 317 effectful]
+// [Alien pure view (js) | 653 fns, 0 structs | 317 effectful]
 // effects: sys-exec=118, spawn=14, io=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -17364,6 +17364,19 @@ function xatP19DropJit(names, acc) {
   }
 }
 
+/** Drop `ffi-*` names: those builtins need `!ffi`, which only `--out-obj` builds may hold (static ELF, JIT and sandbox reject it). */
+function xatP19DropFfi(names, acc) {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    return xatP19DropFfi(tail(names), (
+      ((al_len(head(names)) >= 4n) && al_equal(al_sub(head(names), 0n, 4n), "ffi-"))
+        ? acc
+        : cons(head(names), acc)
+    ));
+  }
+}
+
 /** Verify every compiler builtin and embedded stdlib function is resolvable in AOT, `--jit-aln`, and the Tier-1 sandbox. */
 /** @caps (!fs !exec) */
 function xatP19BuiltinParity(cfg, cliBin, comp, td) {
@@ -17372,7 +17385,7 @@ function xatP19BuiltinParity(cfg, cliBin, comp, td) {
   const emb = readFile(xatPathJoin(dir, "xa_stdlib_embed.aln"));
   const a = stringFind(anal, "(def xa-builtin-info-a", 0n);
   const z = stringFind(anal, "(def xa-builtin-arity-range", 0n);
-  const names = append(xatP19CollectNames(anal, a, z, null), xatP19CollectStd(emb, 0n, null));
+  const names = xatP19DropFfi(append(xatP19CollectNames(anal, a, z, null), xatP19CollectStd(emb, 0n, null)), null);
   const n = al_len(names);
   const sbnames = xatP19DropJit(names, null);
   const nsb = al_len(sbnames);
