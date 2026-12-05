@@ -155,7 +155,7 @@
                (list (list 'imm-i 0) (list 'imm-i 1)))))
     (xa-air-mk-inst dsts "l.eq" rhs nil src attrs)))
 
-;; Checks whether a val operand carries the "fix" fact, fast-pathing direct valtbl entries without map allocation.
+;; Recognizes values that have a fixnum fact or are made by l.fix.word, which masks off the tag bits.
 (def xa-air-opt-l-val-has-fix-p (opnd valtbl blocks)
   (if (not (eq (xa-air-v-op-tag opnd) 'var))
     nil
@@ -167,9 +167,9 @@
         (t
          (let* ((op0 (nth 5 ent))
                 (op (if (stringp op0) op0 (str op0))))
-           (if (or (equal op "h.refine") (equal op "h.check"))
-             (xa-air-v-chain-has-fact-loop vn "fix" valtbl blocks (map) 0)
-             nil)))))))
+           (or (equal op "l.fix.word")
+               (and (or (equal op "h.refine") (equal op "h.check"))
+                    (xa-air-v-chain-has-fact-loop vn "fix" valtbl blocks (map) 0)))))))))
 
 ;; Predicate matching the AIR-L binary i64 arithmetic, bitwise, and shift opcodes handled by strength reduction.
 (def xa-air-opt-l-bin-op-p (opstr)
@@ -849,7 +849,9 @@
              (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks
                (nth 1 cr) (nth 2 cr) cb1-m not-b1-m (nth 3 cr) (nth 0 cr) next tmp-id
                (xa-air-opt-l-sr-acc insts i ins acc chg t) t))
-           (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id acc-keep nchg-keep))))
+           ;; The boxed word is tag0 even when the unmasked input is not.
+           (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks (put tag0-m d0 t) ci64-m cb1-m not-b1-m
+             (put def-m d0 (list 'val-bits a0)) subst ext1 tmp-id acc-keep nchg-keep))))
       ((and (not (null d)) (eq (car d) 'const-fix))
        (let* ((w (* (nth 1 d) 8))
               (nins (xa-air-mk-inst dsts "l.add" (list (list 'imm-i w) (list 'imm-i 0)) facts isrc attrs))
@@ -1013,12 +1015,10 @@
              ((equal opstr "l.shl")
               (or (and (not (null cb)) (xa-air-l-fixnum-fits (cdr cb)) (fx>= (fxand (cdr cb) 63) 3))
                   (xa-air-opt-l-op-tag0-p a0 tag0-m)))
-             ((equal opstr "l.mul")
-              (or (xa-air-opt-l-op-tag0-p a0 tag0-m) (xa-air-opt-l-op-tag0-p a1 tag0-m)))
-             ((equal opstr "l.and")
-              (or (and (not (null ca)) (= (mod (cdr ca) 8) 0))
-                  (and (not (null cb)) (= (mod (cdr cb) 8) 0))
-                  (and (xa-air-opt-l-op-tag0-p a0 tag0-m) (xa-air-opt-l-op-tag0-p a1 tag0-m))))
+             ((or (equal opstr "l.mul") (equal opstr "l.and"))
+              (or (xa-air-opt-l-op-tag0-p a0 tag0-m) (xa-air-opt-l-op-tag0-p a1 tag0-m)
+                  (and (not (null ca)) (= (mod (cdr ca) 8) 0))
+                  (and (not (null cb)) (= (mod (cdr cb) 8) 0))))
              ((or (equal opstr "l.add") (equal opstr "l.sub") (equal opstr "l.or") (equal opstr "l.xor"))
               (and (xa-air-opt-l-op-tag0-p a0 tag0-m) (xa-air-opt-l-op-tag0-p a1 tag0-m)))
              (t nil)))

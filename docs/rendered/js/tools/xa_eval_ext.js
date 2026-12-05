@@ -28060,10 +28060,14 @@ function xaeDispatchPure2(bname, argVals, genv) {
     case sym("ffi-write-i64"):
     case sym("ffi-read-f64"):
     case sym("ffi-write-f64"):
+    case sym("ffi-find-json-special"):
+    case sym("ffi-skip-json-ws"):
     case sym("ffi-read-u8"):
     case sym("ffi-write-u8"):
     case sym("ffi-memcpy"):
     case sym("ffi-memset"):
+    case sym("ffi-span-eq"):
+    case sym("ffi-copy-at"):
     case sym("ffi-read-f64-vec"):
     case sym("ffi-read-f64-vec-into!"):
     case sym("ffi-write-f64-vec"):
@@ -29032,12 +29036,16 @@ function xaeMakeEnvEx(isChild) {
     sym("ffi-ptr-add"),
     sym("ffi-read-bytes"),
     sym("ffi-write-bytes"),
+    sym("ffi-find-json-special"),
+    sym("ffi-skip-json-ws"),
     sym("ffi-read-str"),
     sym("ffi-read-cstr"),
     sym("ffi-read-i64"),
     sym("ffi-write-i64"),
     sym("ffi-read-f64"),
     sym("ffi-write-f64"),
+    sym("ffi-span-eq"),
+    sym("ffi-copy-at"),
     sym("ffi-read-u8"),
     sym("ffi-write-u8"),
     sym("ffi-memcpy"),
@@ -29135,10 +29143,14 @@ function xaeMakePureEnv() {
     sym("ffi-write-bytes"),
     sym("ffi-read-str"),
     sym("ffi-read-cstr"),
+    sym("ffi-find-json-special"),
+    sym("ffi-skip-json-ws"),
     sym("ffi-read-i64"),
     sym("ffi-write-i64"),
     sym("ffi-read-f64"),
     sym("ffi-write-f64"),
+    sym("ffi-span-eq"),
+    sym("ffi-copy-at"),
     sym("ffi-read-u8"),
     sym("ffi-write-u8"),
     sym("ffi-memcpy"),
