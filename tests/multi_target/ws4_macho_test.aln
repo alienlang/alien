@@ -198,6 +198,21 @@
      t)
     (t (xa-ws4-ir-has-sp-store-p (cdr ir) off))))
 
+;; Return true when ir stores the FP-segment node (x16 = previous node, x29) as `stp-off 16 29 31 k` with scaled k >= min-k.
+(def xa-ws4-ir-has-fp-node-stp-p (ir min-k)
+  (cond
+    ((null ir) nil)
+    ((let ((ins (car ir)))
+       (and (pairp ins)
+            (eq (car ins) 'stp-off)
+            (equal (nth 1 ins) 16)
+            (equal (nth 2 ins) 29)
+            (equal (nth 3 ins) 31)
+            (numberp (nth 4 ins))
+            (>= (nth 4 ins) min-k)))
+     t)
+    (t (xa-ws4-ir-has-fp-node-stp-p (cdr ir) min-k))))
+
 ;; Construct a cmod configured with target descriptor `tgt-name`.
 (def xa-ws4-cmod-for-tgt (tgt-name)
   (let* ((td (xa-tgt-lookup tgt-name))
@@ -277,8 +292,9 @@
         "darwin open3 missing variadic [sp+0] store")
       (xa-ws4-assert (xa-be-a64-ir-has-exact-op-p ir-d3 (list 'bl "open"))
         "darwin open3 missing bl open")
-      (xa-ws4-assert (xa-be-a64-ir-has-exact-op-p ir-d3 (list 'stp-off 16 29 31 0))
-        "darwin open3 missing FP-segment stp")
+      ;; FFI v2 (design 6.1.1): one combined frame, FP-segment node stored above the outgoing variadic slot
+      (xa-ws4-assert (xa-ws4-ir-has-fp-node-stp-p ir-d3 1)
+        "darwin open3 missing FP-segment stp above the variadic slot")
       (xa-ws4-assert (not (xa-ws4-ir-uses-gpr-p ir-d3 18)) "darwin open3 touched x18")
       ;; Darwin open2 (argc==nfixed): MUST NOT emit variadic [sp+0] store
       (xa-ws4-assert (not (xa-ws4-ir-has-sp-store-p ir-d2 0))
