@@ -475,6 +475,9 @@
               (t77 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case t76 acr-comp alien-cli "t31_acr_slab_sim" "4" 180 verbose)
                      (record-skip t76 "t31_acr_slab_sim [aarch64]: build/alien CLI not found")))
+              (t77 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case t77 acr-comp alien-cli "t50_acr_fanout_stack_detach" "4" 180 verbose)
+                     (record-skip t77 "t50_acr_fanout_stack_detach [aarch64]: build/alien CLI not found")))
               (t78 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case-flags t77 acr-comp alien-cli "t47_acr_grpc_h2_tls" "4" 180 verbose
                        (list "--strict-types"))
