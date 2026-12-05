@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 668 fns, 0 structs | 321 effectful]
+// [Alien pure view (rust) | 670 fns, 0 structs | 323 effectful]
 // effects: sys-exec=117, spawn=13, io=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3187,7 +3187,53 @@ pub fn xat_phase0_t9c_selfcheck() -> Val {
     }
 }
 
-/// Phase 0: verify 48-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions (tools/render included).
+/// Phase 0 lint of the Phase 23 corpus: a missing or malformed `;; regress:` header or NAME.expected fails here, in the
+/// cheap static gate, instead of only in a full corpus run. Returns nil, or the first problem found.
+// !caps: !fs-ro
+pub fn xat_phase0_regress_lint(rdir: Val) -> Val {
+    let st = sys_stat(rdir);
+    if (st.is_none() || (!((nth(2, st) & 61440) == 16384))) {
+        None
+    } else {
+        xat_phase0_regress_lint_loop(rdir, xat_rg_collect_files(sys_readdir(rdir), None))
+    }
+}
+
+/// Applies Phase 23's case checks (header prefix, strict mode list, NAME.expected) to each corpus file in turn.
+// !caps: !fs-ro
+pub fn xat_phase0_regress_lint_loop(rdir: Val, files: Val) -> Val {
+    if files.is_none() {
+        None
+    } else {
+        let f = head(files);
+        let name = (&f[0..al_wrap((f.len() - 4))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        let hdr = xat_first_line(read_file(xat_path_join(rdir, f)));
+        let hdr_ok = xat_startswith(hdr, ";; regress:");
+        let mpos = string_find(hdr, "modes=", 0);
+        let mres = if al_truthy(hdr_ok) {
+            xat_rg_modes_loop(if (mpos < 0) {
+                "o1,o2,gc64k,eval"
+            } else {
+                (&hdr[al_wrap((mpos + 6))..hdr.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            }, None)
+        } else {
+            cons(None, None)
+        };
+        if (!al_truthy(hdr_ok)) {
+            concat(f, ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '", xat_trunc(hdr, 80), "')")
+        } else if (!head(mres).is_none()) {
+            concat(f, ": bad header modes: ", head(mres))
+        } else if tail(mres).is_none() {
+            concat(f, ": no modes would execute")
+        } else if (!(al_truthy(xat_stat_exists(xat_path_join(rdir, concat(name, ".expected")))))) {
+            concat(f, ": missing ", name, ".expected")
+        } else {
+            xat_phase0_regress_lint_loop(rdir, tail(files))
+        }
+    }
+}
+
+/// Phase 0: verify 48-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, 0 src/tools collisions (tools/render included), and well-formed tests/regress case headers.
 // !caps: (!io !fs-ro !exec)
 pub fn xat_run_phase0(cfg: Val) -> Val {
     let t0 = sys_time_ns();
@@ -3283,6 +3329,18 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                     } else {
                         xat_check_std_embed_parity(dir)
                     };
+                    let rg_err = if (al_truthy(dups) ||
+                            al_truthy(w12_sc) ||
+                            al_truthy(t7_sc) ||
+                            al_truthy(t9a_sc) ||
+                            al_truthy(t9b_sc) ||
+                            al_truthy(t9c_sc) ||
+                            al_truthy(obj_err) ||
+                            al_truthy(embed_err)) {
+                        None
+                    } else {
+                        xat_phase0_regress_lint(cfg.get("regress-dir"))
+                    };
                     let ms = xat_ms_since(t0);
                     if (!dups.is_none()) {
                         concat("Phase 0 tools/src name collision: ", head(dups))
@@ -3300,10 +3358,12 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                         concat("Phase 0 objdump sanity self-check: ", obj_err)
                     } else if al_truthy(embed_err) {
                         embed_err
+                    } else if al_truthy(rg_err) {
+                        concat("Phase 0 regress corpus lint: ", rg_err)
                     } else if (fcnt < 8) {
                         concat("Phase 0 tools scan found only ", fcnt.to_string(), " tools/*.aln files (expected >= 8) in ", tools_dir)
                     } else {
-                        print(concat("  [PASS] Phase 0 (", ms.to_string(), " ms): ", ndefs.to_string(), " defuns (", assembled.len().to_string(), " B), ", "48-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", sib_map.len().to_string(), " tool defuns (", fcnt.to_string(), " tools/*.aln + tools/render/*.aln files)"));
+                        print(concat("  [PASS] Phase 0 (", ms.to_string(), " ms): ", ndefs.to_string(), " defuns (", assembled.len().to_string(), " B), ", "48-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", sib_map.len().to_string(), " tool defuns (", fcnt.to_string(), " tools/*.aln + tools/render/*.aln files), tests/regress headers OK"));
                         None
                     }
                 }
