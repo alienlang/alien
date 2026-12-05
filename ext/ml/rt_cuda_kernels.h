@@ -2597,14 +2597,16 @@ static bool rt_cuda_vec_copy_row_strided_into(RtState *st, RtSlot *src, RtSlot *
         int64_t span = dims[d] - 1;
         if (span > 0) {
             int64_t di = 0, do_ = 0;
+            /* The extent sums must be overflow-checked too: a wrapped in_max/out_max would
+             * pass the bounds test below and launch the copy with wild device offsets. */
             if (__builtin_mul_overflow(span, ist[d], &di) ||
-                __builtin_mul_overflow(span, ost[d], &do_)) {
+                __builtin_mul_overflow(span, ost[d], &do_) ||
+                (di < 0 ? __builtin_add_overflow(in_min, di, &in_min) : __builtin_add_overflow(in_max, di, &in_max)) ||
+                (do_ < 0 ? __builtin_add_overflow(out_min, do_, &out_min) : __builtin_add_overflow(out_max, do_, &out_max))) {
                 if (errcode) strcpy(errcode, "ERR_BOUNDS");
                 if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_COPY_STRIDED_F32 stride overflow");
                 return false;
             }
-            if (di < 0) in_min += di; else in_max += di;
-            if (do_ < 0) out_min += do_; else out_max += do_;
         }
     }
     if (in_min < 0 || in_max >= src->numel || out_min < 0 || out_max >= dst->numel) {

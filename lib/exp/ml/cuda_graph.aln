@@ -113,7 +113,7 @@
                     (str offsets) " " (str out) " " (str b) " " (str t-cnt) " " (str d) " "
                     (str out-f) " " (str out-f-off) " " (bool-s mean-p))))
 
-  ;; Fused Sparse Active-Row-Only TBE Backward + Exact RowWiseAdagrad Update.
+  ;; Fused Sparse Active-Row-Only TBE Backward + Exact RowWiseAdagrad Update (finite lr >= 0, eps > 0).
   (def cg-tbe-bwd-adagrad! ((sess rt/RtSession) (tables i64) (row-acc i64)
                             (row-offs i64) (indices i64) (offsets i64) (dout i64)
                             (ht-keys i64) (ht-slots i64) (active-rows i64)
@@ -155,7 +155,7 @@
     (rpc! sess (cat "RELU_BIAS_BWD" " " (str y) " " (str dy) " " (str dx) " " (str dbias) " "
                     (str b) " " (str c) " " (bool-s do-relu))))
 
-  ;; Fused Weighted BCEWithLogits Forward + Backward.
+  ;; Fused Weighted BCEWithLogits Forward + Backward (finite pos-weight >= 0).
   (def cg-bce-fwd-bwd! ((sess rt/RtSession) (logits i64) (labels i64) (dlogits i64) (loss-out i64)
                         (b i64) (pos-weight f64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (cat "BCE_FWD_BWD" " " (str logits) " " (str labels) " " (str dlogits) " " (str loss-out) " "
@@ -171,7 +171,8 @@
   (def cg-adam-advance! ((sess rt/RtSession) (step-buf i64) (beta1 f64) (beta2 f64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (cat "ADAM_ADVANCE" " " (str step-buf) " " (str beta1) " " (str beta2))))
 
-  ;; Fused in-place Adam (coupled=t) or AdamW (coupled=nil) step (CUDA-Graph-safe).
+  ;; Fused in-place Adam (coupled=t) or AdamW (coupled=nil) step (CUDA-Graph-safe): param, grad, m, v and
+  ;; step-buf are distinct buffers (the first four of one size), and lr, eps and wd are finite.
   (def cg-adam-step! ((sess rt/RtSession) (param i64) (grad i64) (m i64) (v i64) (step-buf i64)
                       (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64) (coupled bool))
     -> (pair sym any) (!io !net !try)
@@ -188,7 +189,8 @@
     -> (pair sym any) (!io !net !try)
     (rpc! sess (cat "COPY_3D_TO_2D" " " (str src) " " (str dst) " " (str b) " " (str f-cnt) " " (str d) " " (str fidx))))
 
-  ;; Copies 2D column slice: dst[b, doff..doff+w) = src[b, soff..soff+w).
+  ;; Copies 2D column slice: dst[b, doff..doff+w) = src[b, soff..soff+w). src and dst are distinct buffers,
+  ;; and destination rows may overlap (ds < w) only when ss == ds.
   (def cg-copy-2d-slice! ((sess rt/RtSession) (src i64) (dst i64)
                           (b i64) (ss i64) (soff i64) (ds i64) (doff i64) (w i64))
     -> (pair sym any) (!io !net !try)
