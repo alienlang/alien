@@ -13284,7 +13284,7 @@ function xaAcrReactorV6UdpRoutines() {
           ],
           [sym("set!"), sym("oct"), [sym("+"), sym("oct"), 1n]]
         ],
-        [sym("tailcall"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]
+        [sym("ret"), [sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]]
       ]
     ],
     [
@@ -13449,7 +13449,7 @@ function xaAcrReactorV6UdpRoutines() {
             ],
             [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
           ],
-          [sym("tailcall"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]
+          [sym("ret"), [sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("pos")]]
         ]
       ]
     ],
