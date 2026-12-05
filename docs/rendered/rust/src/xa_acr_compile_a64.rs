@@ -1257,7 +1257,7 @@ pub fn xa_acr_compile_a64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
             );
             let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td1, None, extra_roots, None);
             let rt_mod = head(rt_pr);
-            let rt_fn_lbl_map = tail(rt_pr);
+            let rt_fn_lbl_map = xa_acr_lib_rt_lbls(lib_p1, merged_lbls, tail(rt_pr));
             let bclo_refs3 = xa_be_a64_merge_bclos(bclo_refs2, xa_air_rt_collect_bclo_refs(rt_mod, cmod0c));
             let rt_mod_data = xa_air_mod_data(rt_mod);
             let rt_dm = xa_be_a64_build_data_map_loop(rt_mod_data, HashMap::new());

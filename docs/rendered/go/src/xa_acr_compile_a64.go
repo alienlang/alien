@@ -1478,7 +1478,7 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			)
 			rtPr := xaAirRtShakenModAndLblMapOpts(td1, nil, extraRoots, nil)
 			rtMod := alHead(rtPr)
-			rtFnLblMap := alTail(rtPr)
+			rtFnLblMap := xaAcrLibRtLbls(libP1, mergedLbls, alTail(rtPr))
 			bcloRefs3 := xaBeA64MergeBclos(bcloRefs2, xaAirRtCollectBcloRefs(rtMod, cmod0c))
 			rtModData := xaAirModData(rtMod)
 			rtDm := xaBeA64BuildDataMapLoop(rtModData, map[any]any{})

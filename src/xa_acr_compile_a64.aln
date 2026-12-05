@@ -956,7 +956,7 @@
                                  (xa-append-fast u-refs (xa-obj-rt-roots-for cmod0c lib-p1 has-ffi bclo-flbls))))
                   (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts td1 nil extra-roots nil))
                   (rt-mod (car rt-pr))
-                  (rt-fn-lbl-map (cdr rt-pr))
+                  (rt-fn-lbl-map (xa-acr-lib-rt-lbls lib-p1 merged-lbls (cdr rt-pr)))
                   (bclo-refs3 (xa-be-a64-merge-bclos bclo-refs2 (xa-air-rt-collect-bclo-refs rt-mod cmod0c)))
                   (rt-mod-data (xa-air-mod-data rt-mod))
                   (rt-dm (xa-be-a64-build-data-map-loop rt-mod-data (map)))
