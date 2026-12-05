@@ -1459,12 +1459,22 @@ def xa_acr_selftest_a64():
                 bad_flt = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-i"), 31, 31, 0.5]], 16)))
                 bad_neg = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-i"), 31, 31, -16]], 16)))
                 bad_ovf = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-i12"), 31, 31, 1]], 1073741824)))
-                bad_and = xa_try((lambda : xa_acr_a64_check_obj_target("aarch64-linux-android")))
-                bad_and2 = xa_try((lambda : xa_acr_a64_check_obj_target("arm64-android")))
-                if (vecp(bad_and) and al_eq(al_at(bad_and, 0), sym("ok"))):
-                    raise RuntimeError("acr-a64-selftest: Android target accepted by xa-acr-a64-check-obj-target")
-                elif (vecp(bad_and2) and al_eq(al_at(bad_and2, 0), sym("ok"))):
-                    raise RuntimeError("acr-a64-selftest: arm64-android alias accepted by xa-acr-a64-check-obj-target")
+                ok_and = xa_try((lambda : xa_acr_a64_check_obj_target("aarch64-linux-android")))
+                ok_and2 = xa_try((lambda : xa_acr_a64_check_obj_target("arm64-android")))
+                bad_x64 = xa_try((lambda : xa_acr_a64_check_obj_target("x86-64-linux")))
+                bad_wasm = xa_try((lambda : xa_acr_a64_check_obj_target("wasm32-wasi")))
+                if (not (vecp(ok_and) and
+                    al_eq(al_at(ok_and, 0), sym("ok")) and
+                    al_truthy(xa_tgt_android_p(al_at(ok_and, 1))))):
+                    raise RuntimeError("acr-a64-selftest: aarch64-linux-android rejected by xa-acr-a64-check-obj-target")
+                elif (not (vecp(ok_and2) and
+                    al_eq(al_at(ok_and2, 0), sym("ok")) and
+                    al_truthy(xa_tgt_android_p(al_at(ok_and2, 1))))):
+                    raise RuntimeError("acr-a64-selftest: arm64-android alias rejected by xa-acr-a64-check-obj-target")
+                elif (vecp(bad_x64) and al_eq(al_at(bad_x64, 0), sym("ok"))):
+                    raise RuntimeError("acr-a64-selftest: x86-64-linux accepted by xa-acr-a64-check-obj-target")
+                elif (vecp(bad_wasm) and al_eq(al_at(bad_wasm, 0), sym("ok"))):
+                    raise RuntimeError("acr-a64-selftest: wasm32-wasi accepted by xa-acr-a64-check-obj-target")
                 elif (not al_equal(fb, expected_fb)):
                     raise RuntimeError(("acr-a64-selftest: frame bytes " + (str(fb) + (" != " + str(expected_fb)))))
                 elif (not al_equal(mf, expected_fb)):
