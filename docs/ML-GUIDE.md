@@ -907,10 +907,10 @@ Beyond DDP, ZeRO-1, and 1D TP, `lib/exp/ml/dist.aln` provides two higher-scale s
      | Strategy | Measured `peak_bytes` (per rank) | Reduction vs. DDP | Parity vs. Single-Rank Ref |
      | :--- | :---: | :---: | :---: |
      | Replicated DDP baseline | `129,316 B` | `1.00x` | Reference |
-     | Layer-level FSDP (ZeRO-3) | **`59,648 B`** | **2.16x lower** | Matches within `1e-4`; rank 0 == rank 1 bit-identical |
+     | Layer-level FSDP (ZeRO-3) | **`59,648 B`** | **2.16x lower** | Matches within `1e-4` (or 4 f32 ulps); rank 0 == rank 1 bit-identical |
 
 2. **Orthogonal `2x2` DPxTP Process Groups**:
-   - Four worker processes split cleanly into orthogonal `dp-pg` (data-parallel replicas) and `tp-pg` (tensor-parallel shards) groups with independent `(pg-id, seq-num)` schedules, matching the single-rank training trajectory within `1e-4`.
+   - Four worker processes split cleanly into orthogonal `dp-pg` (data-parallel replicas) and `tp-pg` (tensor-parallel shards) groups with independent `(pg-id, seq-num)` schedules, matching the single-rank training trajectory within `1e-4` absolute, widened to a relative `2^-21` (4 to 8 f32 ulps) for outputs above about 210, because sharded and single-rank f32 reductions may round an ulp apart.
    - Transport selection (`"tcp"` vs. `"nccl"`) is orthogonal to parallelism strategy: switching a multi-GPU host from daemon TCP to `libnccl.so.2` requires changing only the transport flag (`--transport nccl`).
 
 ---

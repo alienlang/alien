@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1213 fns, 0 structs | 147 effectful]
+# [Alien pure view (python) | 1216 fns, 0 structs | 148 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -657,6 +657,8 @@ def xae_type_name(v) -> str:
         return "i32-vec"
     elif isinstance(v, list):
         return "u8-vec"
+    elif al_truthy(strbufp(v)):
+        return "strbuf"
     else:
         return "object"
 
@@ -3429,54 +3431,57 @@ def xae_known_type_sym_p(sym_2):
                                                     (
                                                         al_equal(s, "slice") or
                                                         (
-                                                            al_equal(s, "f64-vec") or
+                                                            al_equal(s, "strbuf") or
                                                             (
-                                                                al_equal(s, "i64-vec") or
+                                                                al_equal(s, "f64-vec") or
                                                                 (
-                                                                    al_equal(s, "f32-vec") or
+                                                                    al_equal(s, "i64-vec") or
                                                                     (
-                                                                        al_equal(s, "i32-vec") or
+                                                                        al_equal(s, "f32-vec") or
                                                                         (
-                                                                            al_equal(s, "u8-vec") or
+                                                                            al_equal(s, "i32-vec") or
                                                                             (
-                                                                                al_equal(s, "vec") or
+                                                                                al_equal(s, "u8-vec") or
                                                                                 (
-                                                                                    al_equal(s, "vector") or
+                                                                                    al_equal(s, "vec") or
                                                                                     (
-                                                                                        al_equal(s, "pvec") or
+                                                                                        al_equal(s, "vector") or
                                                                                         (
-                                                                                            al_equal(s, "map") or
+                                                                                            al_equal(s, "pvec") or
                                                                                             (
-                                                                                                al_equal(s, "pid") or
+                                                                                                al_equal(s, "map") or
                                                                                                 (
-                                                                                                    al_equal(s, "any") or
+                                                                                                    al_equal(s, "pid") or
                                                                                                     (
-                                                                                                        al_equal(s, "t") or
+                                                                                                        al_equal(s, "any") or
                                                                                                         (
-                                                                                                            al_equal(s, "nil") or
+                                                                                                            al_equal(s, "t") or
                                                                                                             (
-                                                                                                                al_equal(s, "_") or
+                                                                                                                al_equal(s, "nil") or
                                                                                                                 (
-                                                                                                                    al_equal(s, "list") or
+                                                                                                                    al_equal(s, "_") or
                                                                                                                     (
-                                                                                                                        al_equal(s, "pair") or
+                                                                                                                        al_equal(s, "list") or
                                                                                                                         (
-                                                                                                                            al_equal(s, "fn") or
+                                                                                                                            al_equal(s, "pair") or
                                                                                                                             (
-                                                                                                                                al_equal(s, "function") or
+                                                                                                                                al_equal(s, "fn") or
                                                                                                                                 (
-                                                                                                                                    al_equal(s, "values") or
+                                                                                                                                    al_equal(s, "function") or
                                                                                                                                     (
-                                                                                                                                        al_equal(s, "future") or
+                                                                                                                                        al_equal(s, "values") or
                                                                                                                                         (
-                                                                                                                                            al_equal(s, "tuple") or
+                                                                                                                                            al_equal(s, "future") or
                                                                                                                                             (
-                                                                                                                                                al_equal(s, "?") or
+                                                                                                                                                al_equal(s, "tuple") or
                                                                                                                                                 (
-                                                                                                                                                    al_equal(s, "struct") or
+                                                                                                                                                    al_equal(s, "?") or
                                                                                                                                                     (
-                                                                                                                                                        al_equal(s, "data") or
-                                                                                                                                                        (al_equal(s, "type") or (al_equal(s, "module") or al_equal(s, "import")))
+                                                                                                                                                        al_equal(s, "struct") or
+                                                                                                                                                        (
+                                                                                                                                                            al_equal(s, "data") or
+                                                                                                                                                            (al_equal(s, "type") or (al_equal(s, "module") or al_equal(s, "import")))
+                                                                                                                                                        )
                                                                                                                                                     )
                                                                                                                                                 )
                                                                                                                                             )
@@ -3576,7 +3581,10 @@ def xae_atomic_type_sym_p(sym_2):
                                                                                                                     al_equal(s, "list") or
                                                                                                                     (
                                                                                                                         al_equal(s, "pair") or
-                                                                                                                        (al_equal(s, "fn") or (al_equal(s, "function") or al_equal(s, "future")))
+                                                                                                                        (
+                                                                                                                            al_equal(s, "fn") or
+                                                                                                                            (al_equal(s, "function") or (al_equal(s, "future") or al_equal(s, "strbuf")))
+                                                                                                                        )
                                                                                                                     )
                                                                                                                 )
                                                                                                             )
@@ -3613,10 +3621,13 @@ def xae_type_fbip_base_p(s):
         (
             al_equal(s, "map") or
             (
-                al_equal(s, "i64-vec") or
+                al_equal(s, "strbuf") or
                 (
-                    al_equal(s, "f64-vec") or
-                    (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or al_equal(s, "u8-vec")))
+                    al_equal(s, "i64-vec") or
+                    (
+                        al_equal(s, "f64-vec") or
+                        (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or al_equal(s, "u8-vec")))
+                    )
                 )
             )
         )
@@ -5547,7 +5558,7 @@ def xae_parse_params_with_reqs(xs, who, smap, tpset, effset):
 # Runtime type descriptors (mirror of the compiler's normalised types):
 #   0 any / 1 i64 (fixnum) / "i64raw" (raw all-i64 struct field: any int64)
 #   "f64" "bool" "str" "sym" "slice" "f64-vec" "i64-vec" "f32-vec" "i32-vec"
-#   "u8-vec" "vec" "pvec" "map" "pid" "pair" "list" "fn" "future"
+#   "u8-vec" "vec" "pvec" "map" "pid" "pair" "list" "fn" "future" "strbuf"
 #   "tup:<N>" fixed-length tuple / "opt:<inner>" nullable type
 #   (name-sym . dtype-key-sym)  struct / data type reference
 # Constructs the (name-sym . __dtype:name) runtime type descriptor pair for struct/ADT checks.
@@ -5569,6 +5580,7 @@ def xae_norm_sym_type(s):
     elif (al_equal(s, "sym") or al_equal(s, "symbol")):
         return "sym"
     elif (al_equal(s, "slice") or
+        al_equal(s, "strbuf") or
         al_equal(s, "f64-vec") or
         al_equal(s, "i64-vec") or
         al_equal(s, "f32-vec") or
@@ -6011,6 +6023,8 @@ def xae_type_ok_p(pt, v, smap):
         return al_bool(isinstance(v, list))
     elif al_equal(pt, "u8-vec"):
         return al_bool(isinstance(v, list))
+    elif al_equal(pt, "strbuf"):
+        return strbufp(v)
     elif al_equal(pt, "f64-vec"):
         return al_bool(isinstance(v, list))
     elif al_equal(pt, "i64raw"):
@@ -10075,6 +10089,28 @@ def xae_b_string_join(args, genv):
     else:
         xae_check_join_list(xs)
         return string_join(xs, sep)
+
+xae_def_b(xae_b_strbuf_new, "strbuf-new", strbuf_new, any)
+
+xae_def_b(xae_b_strbufp, "strbufp", strbufp, any)
+
+xae_def_b(xae_b_strbuf_len, "strbuf-len", strbuf_len, any)
+
+xae_def_b(xae_b_strbuf_push_byte, "strbuf-push-byte!", strbuf_push_byte_bang, any, any)
+
+xae_def_b(xae_b_strbuf_push_str, "strbuf-push-str!", strbuf_push_str_bang, any, any)
+
+xae_def_b(xae_b_strbuf_push_i64, "strbuf-push-i64!", strbuf_push_i64_bang, any, any)
+
+xae_def_b(xae_b_strbuf_to_str, "strbuf-to-str", strbuf_to_str, any)
+
+xae_def_b(xae_b_strbuf_clear, "strbuf-clear!", strbuf_clear_bang, any)
+
+# Delegate span validation and copy-on-write to the native shared append.
+# local
+def xae_b_strbuf_push_slice(args: list[Any], genv: Any) -> Strbuf:
+    xae_arity4(args, "strbuf-push-slice!")
+    return strbuf_push_slice_bang(head(args), head(tail(args)), nth(2, args), nth(3, args))
 
 # Builtin handler for funcall enforcing >=1 argument and tail-applying the target callable.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -18391,6 +18427,23 @@ def xae_b_bytes_find_byte(args, genv):
     else:
         return xae_raise("Index out of bounds")
 
+# Dispatch bounded scans after checking offsets with native fixnum semantics.
+def xae_b_bounded_scan(args, name, mode):
+    if al_eq(mode, sym("find")):
+        xae_arity4(args, name)
+    else:
+        xae_arity3(args, name)
+    b = (xae_expect_cidx(nth(3, args), name) if al_eq(mode, sym("find")) else 0)
+    s = xae_expect_str(head(args), name)
+    i = xae_expect_cidx(head(tail(args)), name)
+    end = xae_expect_cidx(nth(2, args), name)
+    if al_eq(mode, sym("find")):
+        return bytes_find_byte_in(s, i, end, b)
+    elif al_eq(mode, sym("special")):
+        return bytes_find_json_special(s, i, end)
+    else:
+        return bytes_skip_json_ws(s, i, end)
+
 xae_def_b_bytes_at(xae_b_bytes_i64_at, "bytes-i64-at", 8, bytes_i64_at)
 
 # Builtin handler for slice: fixnum start/end (else out of bounds), then a string/slice source, then 0 <= start <= end <= len,
@@ -19134,6 +19187,32 @@ def xae_dispatch_pure_2(bname, arg_vals, genv):
         return xae_b_bytes_scan_atom(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("bytes-find-byte")):
         return xae_b_bytes_find_byte(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("bytes-find-byte-in")):
+        return xae_b_bounded_scan(arg_vals, "bytes-find-byte-in", sym("find"))
+    elif al_equal(__xar_case_k, sym("bytes-find-json-special")):
+        return xae_b_bounded_scan(arg_vals, "bytes-find-json-special", sym("special"))
+    elif al_equal(__xar_case_k, sym("bytes-skip-json-ws")):
+        return xae_b_bounded_scan(arg_vals, "bytes-skip-json-ws", sym("ws"))
+    elif al_equal(__xar_case_k, sym("bytes-span-eq")):
+        return xae_b_string_eq_at(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("strbuf-new")):
+        return xae_b_strbuf_new(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("strbufp")):
+        return xae_b_strbufp(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("strbuf-len")):
+        return xae_b_strbuf_len(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("strbuf-push-byte!")):
+        return xae_b_strbuf_push_byte(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("strbuf-push-str!")):
+        return xae_b_strbuf_push_str(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("strbuf-push-slice!")):
+        return xae_b_strbuf_push_slice(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("strbuf-push-i64!")):
+        return xae_b_strbuf_push_i64(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("strbuf-to-str")):
+        return xae_b_strbuf_to_str(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("strbuf-clear!")):
+        return xae_b_strbuf_clear(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("bytes-i64-at")):
         return xae_b_bytes_i64_at(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("slice")):
@@ -19334,8 +19413,10 @@ def xae_dispatch_pure_2(bname, arg_vals, genv):
     elif al_equal(__xar_case_k, sym("ffi-ptr-null?")):
         p = xae_expect_int(xae_arity1(arg_vals, "ffi-ptr-null?"), "ffi-ptr-null?")
         return al_bool(al_num_eq(p, 0))
-    elif al_equal(__xar_case_k, sym("ffi-ptr-add")) or al_equal(__xar_case_k, sym("ffi-read-bytes")) or al_equal(__xar_case_k, sym("ffi-write-bytes")) or al_equal(__xar_case_k, sym("ffi-read-str")) or al_equal(__xar_case_k, sym("ffi-read-cstr")) or al_equal(__xar_case_k, sym("ffi-read-i64")) or al_equal(__xar_case_k, sym("ffi-write-i64")) or al_equal(__xar_case_k, sym("ffi-read-f64")) or al_equal(__xar_case_k, sym("ffi-write-f64")):
+    elif al_equal(__xar_case_k, sym("ffi-ptr-add")) or al_equal(__xar_case_k, sym("ffi-read-bytes")) or al_equal(__xar_case_k, sym("ffi-write-bytes")) or al_equal(__xar_case_k, sym("ffi-read-str")) or al_equal(__xar_case_k, sym("ffi-read-cstr")) or al_equal(__xar_case_k, sym("ffi-read-i64")) or al_equal(__xar_case_k, sym("ffi-write-i64")) or al_equal(__xar_case_k, sym("ffi-read-f64")) or al_equal(__xar_case_k, sym("ffi-write-f64")) or al_equal(__xar_case_k, sym("ffi-read-u8")) or al_equal(__xar_case_k, sym("ffi-write-u8")) or al_equal(__xar_case_k, sym("ffi-memcpy")) or al_equal(__xar_case_k, sym("ffi-memset")) or al_equal(__xar_case_k, sym("ffi-read-f64-vec")) or al_equal(__xar_case_k, sym("ffi-read-f64-vec-into!")) or al_equal(__xar_case_k, sym("ffi-write-f64-vec")) or al_equal(__xar_case_k, sym("ffi-read-i64-vec")) or al_equal(__xar_case_k, sym("ffi-write-i64-vec")) or al_equal(__xar_case_k, sym("ffi-alloc-buf")) or al_equal(__xar_case_k, sym("ffi-free-buf")):
         return xae_raise(("FFI error: cannot execute foreign memory builtin '" + str(bname) + "' in alien-eval interpreter (compile with --out-obj)"))
+    elif al_equal(__xar_case_k, sym("sys-fd-read-ptr")) or al_equal(__xar_case_k, sym("sys-fd-read-exact-ptr")) or al_equal(__xar_case_k, sym("sys-fd-write-ptr")) or al_equal(__xar_case_k, sym("sys-fd-read-bytes")) or al_equal(__xar_case_k, sym("sys-fd-write-bytes")):
+        return xae_raise(("IO error: cannot execute raw-fd I/O builtin '" + str(bname) + "' in alien-eval interpreter (compile with --out-obj)"))
     else:
         return xae_raise(("Unknown builtin: " + str(bname)))
 
@@ -19603,6 +19684,17 @@ def xae_dispatch_leaf(bname, arg_vals, genv):
     else:
         return (xae_dispatch_pure_1(bname, arg_vals, genv), genv)
 
+# Preserve native builder errors, translating the host representation of interpreter-only wrapper values.
+# local
+# !caps: !try
+def xae_dispatch_strbuf(bname: str, args: list[Any], genv: Any):
+    r = xa_try((lambda : catch_return(lambda: [xae_ok_sentinel, xae_dispatch_pure_1(bname, args, genv), genv])))
+    prefix = "strbuf: expected builder, got "
+    if (al_eq(al_at(r, 0), sym("err")) and al_truthy(xae_str_pfx_p(al_at(r, 1), prefix))):
+        return xae_raise_nonl((prefix + xae_type_name(head(args)) + "\n"))
+    else:
+        return xae_unwrap_guard_mv(r)
+
 # Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion unclamped.
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_dispatch_builtin(bname, arg_vals, genv):
@@ -19635,6 +19727,8 @@ def xae_dispatch_builtin(bname, arg_vals, genv):
         return xae_b_pfold(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("force")):
         return xae_b_force(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("strbuf-new")) or al_equal(__xar_case_k, sym("strbuf-len")) or al_equal(__xar_case_k, sym("strbuf-push-byte!")) or al_equal(__xar_case_k, sym("strbuf-push-str!")) or al_equal(__xar_case_k, sym("strbuf-push-slice!")) or al_equal(__xar_case_k, sym("strbuf-push-i64!")) or al_equal(__xar_case_k, sym("strbuf-to-str")) or al_equal(__xar_case_k, sym("strbuf-clear!")):
+        return xae_dispatch_strbuf(bname, arg_vals, genv)
     elif al_equal(__xar_case_k, sym("read-file")) or al_equal(__xar_case_k, sym("mmap-file")) or al_equal(__xar_case_k, sym("write-file")) or al_equal(__xar_case_k, sym("write-stdout")) or al_equal(__xar_case_k, sym("append-file")) or al_equal(__xar_case_k, sym("read-line")) or al_equal(__xar_case_k, sym("bytes-write-file")) or al_equal(__xar_case_k, sym("spawn")) or al_equal(__xar_case_k, sym("make-pid")) or al_equal(__xar_case_k, sym("send")) or al_equal(__xar_case_k, sym("recv")) or al_equal(__xar_case_k, sym("recv-timeout")) or al_equal(__xar_case_k, sym("monitor")) or al_equal(__xar_case_k, sym("node-listen")) or al_equal(__xar_case_k, sym("node-connect")) or al_equal(__xar_case_k, sym("sys-stat")) or al_equal(__xar_case_k, sym("sys-lstat")) or al_equal(__xar_case_k, sym("sys-readlink")) or al_equal(__xar_case_k, sym("sys-getcwd")) or al_equal(__xar_case_k, sym("sys-mkdir")) or al_equal(__xar_case_k, sym("sys-rename")) or al_equal(__xar_case_k, sym("sys-unlink")) or al_equal(__xar_case_k, sym("sys-readdir")) or al_equal(__xar_case_k, sym("sys-exec")) or al_equal(__xar_case_k, sym("proc-spawn")) or al_equal(__xar_case_k, sym("proc-write")) or al_equal(__xar_case_k, sym("proc-read-line")) or al_equal(__xar_case_k, sym("proc-wait")) or al_equal(__xar_case_k, sym("f64")) or al_equal(__xar_case_k, sym("f64->int")) or al_equal(__xar_case_k, sym("int")) or al_equal(__xar_case_k, sym("string-to-number")) or al_equal(__xar_case_k, sym("f64->str")) or al_equal(__xar_case_k, sym("f64sqrt")) or al_equal(__xar_case_k, sym("f64-vec-from-list")) or al_equal(__xar_case_k, sym("f64-vec-dot")) or al_equal(__xar_case_k, sym("f64-vec-add")) or al_equal(__xar_case_k, sym("f64-vec-mul")) or al_equal(__xar_case_k, sym("f64-vec-scale")) or al_equal(__xar_case_k, sym("f64-vec-axpy")) or al_equal(__xar_case_k, sym("i64-vec-make")) or al_equal(__xar_case_k, sym("i64-vec-from-list")) or al_equal(__xar_case_k, sym("i64-vec-sum")) or al_equal(__xar_case_k, sym("f32-vec-make")) or al_equal(__xar_case_k, sym("f32-vec-from-list")) or al_equal(__xar_case_k, sym("f32-vec-dot")) or al_equal(__xar_case_k, sym("f32-vec-add")) or al_equal(__xar_case_k, sym("f32-vec-scale")) or al_equal(__xar_case_k, sym("i32-vec-make")) or al_equal(__xar_case_k, sym("i32-vec-from-list")) or al_equal(__xar_case_k, sym("i32-vec-sum")) or al_equal(__xar_case_k, sym("u8-vec-make")) or al_equal(__xar_case_k, sym("u8-vec-from-list")) or al_equal(__xar_case_k, sym("u8-vec-sum")) or al_equal(__xar_case_k, sym("bytes-byte")) or al_equal(__xar_case_k, sym("bytes-u32")) or al_equal(__xar_case_k, sym("bytes-u64")) or al_equal(__xar_case_k, sym("bytes-concat")) or al_equal(__xar_case_k, sym("bytes-patch-u32")) or al_equal(__xar_case_k, sym("bytes-u32-at")) or al_equal(__xar_case_k, sym("bytes-u64-at")) or al_equal(__xar_case_k, sym("bytes-i64-at")) or al_equal(__xar_case_k, sym("sha256")) or al_equal(__xar_case_k, sym("hmac-sha256")):
         if (xae_genv_try_depth(genv) > 0):
             return xae_dispatch_leaf(bname, arg_vals, genv)
@@ -19793,6 +19887,19 @@ def xae_make_env_ex(is_child: bool) -> list[Any]:
         sym("bytes-scan-atom"),
         sym("bytes-find-byte"),
         sym("bytes-i64-at"),
+        sym("bytes-find-byte-in"),
+        sym("bytes-find-json-special"),
+        sym("bytes-skip-json-ws"),
+        sym("bytes-span-eq"),
+        sym("strbuf-new"),
+        sym("strbufp"),
+        sym("strbuf-len"),
+        sym("strbuf-push-byte!"),
+        sym("strbuf-push-str!"),
+        sym("strbuf-push-slice!"),
+        sym("strbuf-push-i64!"),
+        sym("strbuf-to-str"),
+        sym("strbuf-clear!"),
         sym("slice"),
         sym("slicep"),
         sym("slice-len"),
@@ -19899,7 +20006,23 @@ def xae_make_env_ex(is_child: bool) -> list[Any]:
         sym("ffi-read-i64"),
         sym("ffi-write-i64"),
         sym("ffi-read-f64"),
-        sym("ffi-write-f64")
+        sym("ffi-write-f64"),
+        sym("ffi-read-u8"),
+        sym("ffi-write-u8"),
+        sym("ffi-memcpy"),
+        sym("ffi-memset"),
+        sym("ffi-read-f64-vec"),
+        sym("ffi-read-f64-vec-into!"),
+        sym("ffi-write-f64-vec"),
+        sym("ffi-read-i64-vec"),
+        sym("ffi-write-i64-vec"),
+        sym("ffi-alloc-buf"),
+        sym("ffi-free-buf"),
+        sym("sys-fd-read-ptr"),
+        sym("sys-fd-read-exact-ptr"),
+        sym("sys-fd-write-ptr"),
+        sym("sys-fd-read-bytes"),
+        sym("sys-fd-write-bytes")
     ])
     return [
         m2,
@@ -19977,7 +20100,23 @@ def xae_make_pure_env() -> list[Any]:
         sym("ffi-read-i64"),
         sym("ffi-write-i64"),
         sym("ffi-read-f64"),
-        sym("ffi-write-f64")
+        sym("ffi-write-f64"),
+        sym("ffi-read-u8"),
+        sym("ffi-write-u8"),
+        sym("ffi-memcpy"),
+        sym("ffi-memset"),
+        sym("ffi-read-f64-vec"),
+        sym("ffi-read-f64-vec-into!"),
+        sym("ffi-write-f64-vec"),
+        sym("ffi-read-i64-vec"),
+        sym("ffi-write-i64-vec"),
+        sym("ffi-alloc-buf"),
+        sym("ffi-free-buf"),
+        sym("sys-fd-read-ptr"),
+        sym("sys-fd-read-exact-ptr"),
+        sym("sys-fd-write-ptr"),
+        sym("sys-fd-read-bytes"),
+        sym("sys-fd-write-bytes")
     ])
     return map_put(xae_genv_with_bindings(env, bm), 7, cons(sym("pure-env"), None))
 

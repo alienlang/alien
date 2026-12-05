@@ -450,7 +450,16 @@
           (equal s "ffi-ptr-add") (equal s "ffi-read-bytes") (equal s "ffi-write-bytes")
           (equal s "ffi-read-str") (equal s "ffi-read-cstr")
           (equal s "ffi-read-i64") (equal s "ffi-write-i64")
-          (equal s "ffi-read-f64") (equal s "ffi-write-f64")))))
+          (equal s "ffi-read-f64") (equal s "ffi-write-f64")
+          (equal s "ffi-read-u8") (equal s "ffi-write-u8")
+          (equal s "ffi-memcpy") (equal s "ffi-memset")
+          (equal s "ffi-read-f64-vec") (equal s "ffi-read-f64-vec-into!")
+          (equal s "ffi-write-f64-vec")
+          (equal s "ffi-read-i64-vec") (equal s "ffi-write-i64-vec")
+          (equal s "ffi-alloc-buf") (equal s "ffi-free-buf")
+          (equal s "sys-fd-read-ptr") (equal s "sys-fd-read-exact-ptr")
+          (equal s "sys-fd-write-ptr")
+          (equal s "sys-fd-read-bytes") (equal s "sys-fd-write-bytes")))))
 
 ;; Recognizes pure core special forms accepted by the Lean extractor.
 (def xal-pure-special-p (op)
@@ -10762,6 +10771,16 @@
                        acc)))
           (xal-collect-typed-callees-loop work1 cg nf tsigs visited1 acc1))))))
 
+;; Builds a chain of guarded per-callee `(try unfold <c> at *);` tactic fragments.
+;; `unfold` in Lean 4 is strict and aborts when any listed identifier is absent from
+;; the goal, so we must guard each callee individually (a helper called only inside
+;; `(requires ...)` lives in `_h_req*` hypotheses, not the goal; `at *` reaches them).
+(def- xal-fmt-try-unfolds ((callees xal-StrList) (acc str)) -> str
+  (if (null callees)
+    acc
+    (xal-fmt-try-unfolds (cdr callees)
+      (cat acc "(try unfold " (car callees) " at *); "))))
+
 ;; Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length and `requires` hypotheses.
 (def xal-try-emit-spec-theorem (lname nm params pkinds vfacts reqs ens ret-k vt0 tsigs tenv cg nf is-rec has-reqs)
   (if (null ens)
@@ -10811,8 +10830,15 @@
                                          cg nf tsigs (put (map) nm t) (list (cat lname "_typed"))))))
                    (proof-tac (if is-rec
                                 (cat "  fun_induction " call-rhs " <;> (try simp_all +zetaDelta) <;>\n"
-                                     "    repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all +zetaDelta | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n")
-                                (cat "  dsimp only [" (xal-join unfold-callees ", ") "]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n"))))
+                                     "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n"
+                                     "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide)\n")
+                                (cat "  " (xal-fmt-try-unfolds unfold-callees "") "\n"
+                                     "    first\n"
+                                     "    | rfl\n"
+                                     "    | omega\n"
+                                     "    | grind (splits := 32)\n"
+                                     "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n"
+                                     "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide))\n"))))
               (cat "set_option linter.unusedSimpArgs false in\n"
                    "theorem " lname "_spec" sig-binders " :\n"
                    "    let " let-binder " := " call-rhs "\n"
@@ -11018,9 +11044,14 @@
                                      (t (cat tpstr " " (xal-join rrstrs " ")))))
                                  (rstr (xal-kind-lean-type ret-k))
                                  (emit-body (cdr bres))
+                                 ;; Mark small non-recursive _typed defs as @[simp] so caller `_h_req`
+                                 ;; auto-discharge can unfold them via simp_all and prove range obligations
+                                 ;; (e.g. `pz_bit_neg_typed a` returns 0 or 1).  Skip recursive and
+                                 ;; very-large case-split bodies to avoid simp_all explosion.
+                                 (tsimp-attr (if (and (not is-rec) (fx< (len emit-body) 512)) "@[simp] " ""))
                                  (tdef (if (fx= (len all-pstr) 0)
-                                         (cat "def " lname "_typed : " rstr " :=\n  " emit-body term-str "\n\n")
-                                         (cat "def " lname "_typed " all-pstr " : " rstr " :=\n  " emit-body term-str "\n\n")))
+                                         (cat tsimp-attr "def " lname "_typed : " rstr " :=\n  " emit-body term-str "\n\n")
+                                         (cat tsimp-attr "def " lname "_typed " all-pstr " : " rstr " :=\n  " emit-body term-str "\n\n")))
                                  (vlen-thm (if (and (not is-rec) (not has-reqs) (not (null ret-vlen)))
                                              (xal-try-emit-vlen-theorem lname nm params pkinds vfacts reqs ret-vlen vt0 tsigs-body tenv1 cg nf has-reqs)
                                              ""))
@@ -18243,6 +18274,98 @@
              (cat "exit=0 sorry=0 bad_rejected=8 defuns=" (str dcnt))
              (cat "rc=" (str rc) " err=" err " out=" out))))))))
 
+;; Prepares the W5 regression self-test covering (1) nested dependent-`if` auto-discharge
+;; (`agent-check`, mirroring `tests/regress/w5_lean_dependent_if_spec.aln`) and (2) a
+;; `requires`-only helper (`caller`/`helper`) that lives solely in `_h_req*` hypotheses.
+;; Guards the W5 `unfold` -> per-callee guarded `(try unfold <c> at *);` fix so a helper
+;; absent from the main goal never aborts the Lean 4 `_spec` tactic again.
+(def xal-st-prep-dep-if-req (lean-bin tmp-dir use-pre) !fs
+  (if (null lean-bin)
+    (vec 'skip)
+    (let* ((src
+             (cat
+               ";; (1) Nested dependent-if (agent-check) auto-discharge.\n"
+               "(def strict-eq ((x i64)) -> i64\n"
+               "  (requires (and (>= x -2) (<= x 1)))\n"
+               "  (ensures (and (>= result 0) (<= result 1)))\n"
+               "  (if (= x 1) 1 0))\n"
+               "(def strict-neq ((x i64)) -> i64\n"
+               "  (requires (and (>= x -2) (<= x 1)))\n"
+               "  (ensures (and (>= result 0) (<= result 1)))\n"
+               "  (if (= x 0) 1 0))\n"
+               "(def agent-check ((fw i64) (mode i64)) -> i64\n"
+               "  (requires (and (and (>= fw -2) (<= fw 1)) (and (>= mode -2) (<= mode 1))))\n"
+               "  (ensures (and (>= result 0) (<= result 1)))\n"
+               "  (if (= (strict-eq fw) 1) (strict-neq mode) 0))\n"
+               ";; (2) Helper called ONLY inside (requires ...), never in the body/ensures.\n"
+               ";; With bare `unfold caller_typed helper_typed`, Lean 4 aborts because\n"
+               ";; `helper_typed` does not occur in the main goal; guarded per-callee\n"
+               ";; `(try unfold <c> at *);` emission must keep this `_spec` sorry-free.\n"
+               "(def helper ((x i64)) -> i64 (+ x 1))\n"
+               "(def caller ((x i64)) -> i64\n"
+               "  (requires (> (helper x) 0))\n"
+               "  (ensures (>= result 0))\n"
+               "  (if (>= x 0) x 0))\n"))
+           (pres (xal-parse-lisp src)))
+      (if (null (car pres))
+        (vec 'done nil (cdr pres))
+        (bind (ok lean-code dcnt lcnt) (xal-translate-program-opts (cdr pres) "W5DepIfReq" use-pre)
+          (if (null ok)
+            (vec 'done nil lean-code)
+            (let* ((lpath (cat tmp-dir "/w5_dep_if_req.lean"))
+                   (has-agent (xal-str-contains-p lean-code "theorem agent_check_spec"))
+                   (has-caller (xal-str-contains-p lean-code "theorem caller_spec"))
+                   (has-try-unfold (xal-str-contains-p lean-code "try unfold"))
+                   (extra-checks
+                     (cat
+                       "\n-- W5 dependent-if + requires-only helper axiom verification\n"
+                       "#print axioms W5DepIfReq.strict_eq_spec\n"
+                       "#print axioms W5DepIfReq.strict_neq_spec\n"
+                       "#print axioms W5DepIfReq.agent_check_spec\n"
+                       "#print axioms W5DepIfReq.caller_spec\n"))
+                   (full-lean (cat lean-code (xal-st-lean-model-scope "W5DepIfReq") extra-checks))
+                   (no-sorry-src (not (xal-str-contains-p full-lean "sorry"))))
+              (progn
+                (write-file lpath full-lean)
+                (vec 'run (list (list "w5_dep_if_req" lpath))
+                     (vec lpath dcnt lcnt has-agent has-caller has-try-unfold no-sorry-src))))))))))
+
+;; Verifies the W5 nested-dependent-if and requires-only-helper `_spec` theorems pass Lean
+;; with zero `sorryAx` and that the extractor emitted guarded `(try unfold ...);` tactics.
+(def xal-st-finish-dep-if-req (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
+  (let ((tag (at prep 0)))
+    (cond
+      ((eq tag 'skip) (xal-st-skip "w5-dep-if-req-lean4"))
+      ((eq tag 'done) (xal-st-report "w5-dep-if-req-lean4" (at prep 1) (at prep 2)))
+      (t
+       (let* ((st (at prep 2))
+              (lpath (at st 0))
+              (dcnt (at st 1))
+              (lcnt (at st 2))
+              (has-agent (at st 3))
+              (has-caller (at st 4))
+              (has-try-unfold (at st 5))
+              (no-sorry-src (at st 6))
+              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "w5_dep_if_req" lpath use-pre))
+              (rc (nth 0 ex))
+              (out (nth 1 ex))
+              (err (nth 2 ex))
+              (no-sorry-ax (xal-st-no-sorry-ax-p out err))
+              (no-warn (xal-st-no-warn-p out err))
+              (pass (and (fx= rc 0) has-agent has-caller has-try-unfold
+                         no-sorry-src no-sorry-ax no-warn)))
+         (xal-st-report "w5-dep-if-req-lean4" pass
+           (if pass
+             (cat "exit=0 sorry=0 theorems=4 defuns=" (str dcnt)
+                  " lean_lines=" (str lcnt))
+             (cat "rc=" (str rc)
+                  " agent=" (if has-agent "t" "nil")
+                  " caller=" (if has-caller "t" "nil")
+                  " try_unfold=" (if has-try-unfold "t" "nil")
+                  " no_sorry=" (if no-sorry-src "t" "nil")
+                  " no_warn=" (if no-warn "t" "nil")
+                  " err=" err " out=" out))))))))
+
 ;; Unit self-test for SCC and fuel membership across branching dependencies, cycles, and declaration orders.
 (def xal-st-callgraph-cycles () !io
   (let* ((diamond (list (vec 'root) (vec 'left) (vec 'right) (vec 'leaf)))
@@ -20414,8 +20537,9 @@
              (k20 (xal-st-finish-t9a-types lean-bin tmp-dir (xal-st-prep-t9a-types lean-bin tmp-dir use-pre) nil use-pre))
              (k21 (xal-st-finish-t9b-types lean-bin tmp-dir (xal-st-prep-t9b-types lean-bin tmp-dir use-pre) nil use-pre))
              (k22 (xal-st-finish-t9c-traits lean-bin tmp-dir (xal-st-prep-t9c-traits lean-bin tmp-dir use-pre) nil use-pre))
-             (k23 (xal-st-kernel-trust-reject)))
-        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23)))))
+             (k23 (xal-st-kernel-trust-reject))
+             (k24 (xal-st-finish-dep-if-req lean-bin tmp-dir (xal-st-prep-dep-if-req lean-bin tmp-dir use-pre) nil use-pre)))
+        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24)))))
 
 ;; Put the slowest positive suites first, leaving the remaining proof and negative batches in their original order.
 (def- xal-st-prioritize-jobs ((jobs (list (list str))) (heavy (list (list str))) (rest (list (list str)))) -> (list (list str))
@@ -20451,8 +20575,9 @@
              (p20 (xal-st-prep-t9a-types lean-bin tmp-dir t))
              (p21 (xal-st-prep-t9b-types lean-bin tmp-dir t))
              (p22 (xal-st-prep-t9c-traits lean-bin tmp-dir t))
+             (p24 (xal-st-prep-dep-if-req lean-bin tmp-dir t))
              ;; Schedule largest Lean suites first (LPT) so worker pool finishes with minimal tail latency.
-             (jobs (xal-st-collect-jobs (list p9 p8 p3 p12 p16 p19 p20 p21 p22 p15 p4 p7 p17 p6 p2 p5 p13 p18) nil))
+             (jobs (xal-st-collect-jobs (list p9 p8 p3 p12 p16 p19 p20 p21 p22 p15 p4 p7 p17 p6 p2 p5 p13 p18 p24) nil))
              (all-jobs (xal-st-prioritize-jobs jobs nil nil))
              (res-map (xal-st-run-lean-pool lean-bin tmp-dir all-jobs njobs threads t))
              (k2 (xal-st-finish-live lean-bin tmp-dir p2 res-map t))
@@ -20476,8 +20601,9 @@
              (k20 (xal-st-finish-t9a-types lean-bin tmp-dir p20 res-map t))
              (k21 (xal-st-finish-t9b-types lean-bin tmp-dir p21 res-map t))
              (k22 (xal-st-finish-t9c-traits lean-bin tmp-dir p22 res-map t))
-             (k23 (xal-st-kernel-trust-reject)))
-        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23)))))
+             (k23 (xal-st-kernel-trust-reject))
+             (k24 (xal-st-finish-dep-if-req lean-bin tmp-dir p24 res-map t)))
+        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24)))))
 
 ;; Count CPUs visible to this process, not the caller's OpenMP thread request. Fall back to serial if unknown.
 (def- xal-st-cpus () -> i64 (!fs-ro !exec)
@@ -20505,8 +20631,8 @@
                         (xal-run-self-test-parallel lean-bin tmp-dir njobs threads))))
          (ms (xal-format-ms (- (sys-time-ns) t0))))
     (progn
-      (print (cat "SELF-TEST " (if all-ok (if (null lean-bin) "PASSED WITH 18 SKIPPED CHECKS (lean not found)" "ALL PASSED") "FAILED") " in " ms " ms"
-                  (if (null lean-bin) " (18 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" "")))
+      (print (cat "SELF-TEST " (if all-ok (if (null lean-bin) "PASSED WITH 19 SKIPPED CHECKS (lean not found)" "ALL PASSED") "FAILED") " in " ms " ms"
+                  (if (null lean-bin) " (19 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" "")))
       (if all-ok 0 1))))
 
 ;; Creates a private `0700` temp directory via `mktemp -d`, runs the self-test under `xa-try`, and cleans up unconditionally.

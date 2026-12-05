@@ -3,7 +3,8 @@
 ;;;   1. Zero non-comment `!dyn` and zero UTF-8 em dashes across all `lib/exp/ml/*.aln`
 ;;;   2. Dynamic discovery of all `static const char RT_CUDA_*_PTX[]` modules in `ext/ml/rt_*.h`,
 ;;;      faithful C11 preprocessor extraction, kernel count check, and `ptxas` sm_80/sm_90 0-spill check.
-;;;   3. Wave-T9A `--strict-types --caps none` regression gate on all 12 pure foundational ML modules.
+;;;   3. Wave-T9A `--strict-types --caps none` regression gate on all 13 pure foundational ML modules,
+;;;      plus a `--strict-types` external caller of exp.ml.featprep dense fitting.
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_ptx_hygiene_test.aln --run main
 
@@ -282,7 +283,7 @@
             (error (str (at r 1)))))))))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 3: Wave-T9A --strict-types --caps none regression gate (12 pure ML modules)
+;; Gate 3: Wave-T9A --strict-types --caps none regression gate (13 pure ML modules)
 ;; ---------------------------------------------------------------------------
 
 ;; Return the canonical list of pure foundational ML modules certified under --strict-types --caps none.
@@ -298,7 +299,8 @@
         "lib/exp/ml/verify_pytree.aln"
         "lib/exp/ml/verify_mem_plan.aln"
         "lib/exp/ml/verify_checkpoint.aln"
-        "lib/exp/ml/verify_tbe_hstu.aln"))
+        "lib/exp/ml/verify_tbe_hstu.aln"
+        "lib/exp/ml/featprep.aln"))
 
 ;; Locate the alien driver executable (prefer repo build/alien, fallback to PATH).
 (def- find-alien-exe () -> (? str) (!fs-ro !exec)
@@ -319,7 +321,17 @@
         (error (cat "STRICT-TYPES FAIL (" m "): " (at res 1) "\n" (at res 2)))
         (check-strict-modules-loop alien td (cdr mods) (fx+ cnt 1))))))
 
-;; Gate 3: Verify all 12 foundational pure ML modules pass --strict-types --caps none.
+;; Build and run the strict external featprep caller fixture, which must narrow a dense fit without any.
+(def- check-strict-featprep-caller ((alien str) (td str)) -> bool (!exec)
+  (let* ((src "tests/ml/fixtures/featprep_strict_caller.aln")
+         (out-elf (sh/path-join td "featprep_strict_caller"))
+         (res (sh/exec-cmd (list alien "-O1" "--strict-types" "--lib-dir" "lib" "--file" src "--out-elf" out-elf) ""))
+         (run (if (fx= (at res 0) 0) (sh/exec-cmd (list out-elf "--call" "main") "") res)))
+    (if (and (fx= (at res 0) 0) (fx= (at run 0) 0) (s/contains (at run 1) "FEATPREP_STRICT_CALLER_OK"))
+      t
+      (error (cat "STRICT-TYPES FAIL (" src "): " (at run 1) "\n" (at run 2))))))
+
+;; Gate 3: Verify all 13 foundational pure ML modules pass --strict-types --caps none.
 (def- test-gate3-strict-types () -> bool (!io !fs !fs-ro !exec !try)
   (let ((alien (find-alien-exe)))
     (if (null alien)
@@ -328,8 +340,10 @@
              (r (xa-try
                   (lambda ()
                     (let ((cnt (check-strict-modules-loop alien td (strict-ml-modules) 0)))
-                      (assert-true "verified >= 12 strict-typed pure ML modules" (fx>= cnt 12))
-                      (print (cat "[PASS] gate3_strict_types: " (str cnt) " pure ML modules (--strict-types --caps none)"))
+                      (assert-true "verified >= 13 strict-typed pure ML modules" (fx>= cnt 13))
+                      (check-strict-featprep-caller alien td)
+                      (print (cat "[PASS] gate3_strict_types: " (str cnt) " pure ML modules (--strict-types --caps none)"
+                                  " + strict featprep caller"))
                       t))))
              (_rm (sh/rm-rf td)))
         (if (eq (at r 0) 'ok)

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 34 fns, 1 structs | 25 effectful]
+// [Alien pure view (js) | 37 fns, 1 structs | 25 effectful]
 // effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -583,6 +583,40 @@ function acr_supervisor__supStart(parent, strategy, childSpecs, maxRestarts, max
 }
 
 /**
+ * Verify that a dynamically supplied typed child spec is a ChildSpec built by acr-child-spec.
+ * make-ChildSpec is module-private and acr-child-spec guards its start thunk as a function.
+ */
+// local
+/** @template A @param {A} spec0 @returns {boolean} */
+function acr_supervisor__supTypedSpecP(spec0) {
+  const spec = ((0n === 1n) ? sym("spec") : spec0);
+  return acr_supervisor__childspecP(spec);
+}
+
+/** Walk a typed child-spec list dynamically so malformed elements or dotted tails fail synchronously. */
+// local
+/** @template A @param {A} specs0 @returns {boolean} */
+function acr_supervisor__supCheckTypedSpecsLoop(specs0) {
+  const specs = ((0n === 1n) ? sym("specs") : specs0);
+  if ((specs === null)) {
+    return true;
+  } else if ((!pairp(specs))) {
+    throw new Error("supervisor: typed child specs must be a proper list");
+  } else if (al_truthy(acr_supervisor__supTypedSpecP(head(specs)))) {
+    return acr_supervisor__supCheckTypedSpecsLoop(tail(specs));
+  } else {
+    throw new Error("supervisor: typed child spec must be a ChildSpec created by acr-child-spec");
+  }
+}
+
+/** Reject a malformed typed child-spec list in the caller before spawning the supervisor or children. */
+// local
+/** @template I, R @param {readonly AcrSupervisor__ChildSpec<I, R>[]} specs @caps !e @returns {boolean} */
+function acr_supervisor__supCheckTypedSpecs(specs) {
+  return acr_supervisor__supCheckTypedSpecsLoop(specs);
+}
+
+/**
  * Build a typed child spec for start-supervisor-typed from an id and a nullary entry thunk.
  * Taking !e here is what stops a pure caller from smuggling in an effectful child.
  */
@@ -598,6 +632,7 @@ function acr_supervisor__acrChildSpec(id, start) {
 /** @template I, R @param {string} strategy @param {readonly AcrSupervisor__ChildSpec<I, R>[]} childSpecs @param {bigint} maxRestarts @param {bigint} maxSeconds @caps (!io !actors !e) @returns {Pid<AcrSupervisor__SupCtl>} */
 function acr_supervisor__startSupervisorTypedOpts(strategy, childSpecs, maxRestarts, maxSeconds) {
   acr_supervisor__supCheckIntensity(maxRestarts, maxSeconds);
+  acr_supervisor__supCheckTypedSpecs(childSpecs);
   acr_supervisor__supCheckTypedIds(childSpecs, null);
   return acr_supervisor__supStart(self(), acr_supervisor__supCheckStrategy(strategy), childSpecs, maxRestarts, maxSeconds);
 }

@@ -139,6 +139,15 @@
      (let ((t1 (run-one-model-tier tly alien-run stock-comp stock-cli nil)))
        (run-one-model-tier t1 alien-run stock-comp stock-cli t)))))
 
+;; Run an isolated t49 scheduler regression without inheriting ring or worker settings.
+(def- run-t49-home-case ((tly Tally) (bin str) (tier str) (workers str) (mode str)) -> Tally (!io !fs-ro !exec)
+  (let* ((res (run-fixture-bin bin (list "--gc-size" "65536" "--" mode)
+                (list (cons "ALIEN_ACR_WORKERS" workers) (cons "ALIEN_ACR_IO_URING" "0")) 20))
+         (tag (cat "t49_acr_reactor_inline_timers [" tier " W=" workers " " mode "]")))
+    (if (and (fx= (at res 0) 0) (s/contains (at res 1) (cat "PASS t49_acr_reactor_inline_timers: " mode " timeout")))
+      (record-pass tly tag)
+      (record-fail tly tag (short-diag (at res 1) (at res 2))))))
+
 ;; Run one compiled ACR fixture under a worker count (stress flags when budget1-p: every t03 cell and the W=4 cells
 ;; of t_r13_acr_switch_par; the 64 KiB minimum stack for t15_small_stack_deep_equal, t27_large_frame_stack_guard,
 ;; and W=1 cells of t16_guard_headroom), recording pass/fail and stdout.
@@ -177,8 +186,13 @@
       ((and (fx= rc 0) (s/contains out (cat "PASS " name)))
        (progn
          (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
-         (let ((fallback-p (and t56-p (s/contains out "backend=epoll-fallback"))))
-           (cons (record-pass tly (cat tag (if fallback-p " [fallback]" "") " (" (str ms) " ms)"))
+         (let* ((fallback-p (and t56-p (s/contains out "backend=epoll-fallback")))
+                (passed (record-pass tly (cat tag (if fallback-p " [fallback]" "") " (" (str ms) " ms)"))))
+           (cons (cond
+                   ((not (equal name "t49_acr_reactor_inline_timers")) passed)
+                   ((fx= workers 1) (run-t49-home-case passed bin tier "1" "busy-home"))
+                   (t (run-t49-home-case (run-t49-home-case passed bin tier "2" "busy-home")
+                        bin tier "2" "sleeping-home")))
                  (put outputs key out)))))
       ((and (fx= rc 0) (s/contains out "[SKIP] "))
        (progn
@@ -623,6 +637,7 @@
                                  "t21_tc_lifetime_stress"
                                  "t24_acr_kill_handles_http_regress"
                                  "t25_reactor_dio_handoff" "t26_acr_dist_hook_audit"
+                                 "t49_acr_reactor_inline_timers"
                                  "t_huntlib_http"
                                  "t_hunta64_guard_frame"
                                  "t_hunt2a_kill_io_hang"

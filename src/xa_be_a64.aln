@@ -20147,6 +20147,7 @@
       (list 'lbl "rt_perm_chunk_head") (list 'u64 0)
       (list 'lbl "rt_lib_lifecycle_lock") (list 'u64 0)
       (list 'lbl "rt_lib_init_state") (list 'u64 0)
+      (list 'lbl "rt_lib_err_active") (list 'u64 0)
       (list 'lbl "rt_lib_init_owner") (list 'u64 0)
       (list 'lbl "rt_lib_tc_count") (list 'u64 0)
       (list 'lbl "rt_lib_tc_key") (list 'u64 0)

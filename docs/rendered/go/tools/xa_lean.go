@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1141 fns, 0 structs | 77 effectful]
+// [Alien pure view (go) | 1144 fns, 0 structs | 79 effectful]
 // effects: sys-exec=5, spawn=1
 package alien
 
@@ -786,7 +786,23 @@ func xalImpureOpP(sym any) any {
 			alEqual(s, "ffi-read-i64") ||
 			alEqual(s, "ffi-write-i64") ||
 			alEqual(s, "ffi-read-f64") ||
-			alEqual(s, "ffi-write-f64"))
+			alEqual(s, "ffi-write-f64") ||
+			alEqual(s, "ffi-read-u8") ||
+			alEqual(s, "ffi-write-u8") ||
+			alEqual(s, "ffi-memcpy") ||
+			alEqual(s, "ffi-memset") ||
+			alEqual(s, "ffi-read-f64-vec") ||
+			alEqual(s, "ffi-read-f64-vec-into!") ||
+			alEqual(s, "ffi-write-f64-vec") ||
+			alEqual(s, "ffi-read-i64-vec") ||
+			alEqual(s, "ffi-write-i64-vec") ||
+			alEqual(s, "ffi-alloc-buf") ||
+			alEqual(s, "ffi-free-buf") ||
+			alEqual(s, "sys-fd-read-ptr") ||
+			alEqual(s, "sys-fd-read-exact-ptr") ||
+			alEqual(s, "sys-fd-write-ptr") ||
+			alEqual(s, "sys-fd-read-bytes") ||
+			alEqual(s, "sys-fd-write-bytes"))
 	}
 }
 
@@ -16811,6 +16827,19 @@ func xalCollectTypedCalleesLoop(work any, cg any, nf any, tsigs any, visited any
 	}
 }
 
+// Builds a chain of guarded per-callee `(try unfold <c> at *);` tactic fragments.
+// `unfold` in Lean 4 is strict and aborts when any listed identifier is absent from
+// the goal, so we must guard each callee individually (a helper called only inside
+// `(requires ...)` lives in `_h_req*` hypotheses, not the goal; `at *` reaches them).
+// local
+func xalFmtTryUnfolds(callees XalStrList, acc string) string {
+	if (callees == nil) {
+		return acc
+	} else {
+		return xalFmtTryUnfolds(alTail(callees), alCat(acc, "(try unfold ", alHead(callees), " at *); "))
+	}
+}
+
 // Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length and `requires` hypotheses.
 func xalTryEmitSpecTheorem(lname any, nm any, params any, pkinds any, vfacts any, reqs any, ens any, retK any, vt0 any, tsigs any, tenv any, cg any, nf any, isRec any, hasReqs any) any {
 	if (ens == nil) {
@@ -16874,7 +16903,7 @@ func xalTryEmitSpecTheorem(lname any, nm any, params any, pkinds any, vfacts any
 						)
 					}
 				}()
-				proofTac := func() any { if alTruthy(isRec) { return alCat("  fun_induction ", callRhs, " <;> (try simp_all +zetaDelta) <;>\n", "    repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all +zetaDelta | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n") }; return alCat("  dsimp only [", xalJoin(unfoldCallees, ", "), "]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n") }()
+				proofTac := func() any { if alTruthy(isRec) { return alCat("  fun_induction ", callRhs, " <;> (try simp_all +zetaDelta) <;>\n", "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n", "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide)\n") }; return alCat("  ", xalFmtTryUnfolds(unfoldCallees, ""), "\n", "    first\n", "    | rfl\n", "    | omega\n", "    | grind (splits := 32)\n", "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n", "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide))\n") }()
 				return alCat("set_option linter.unusedSimpArgs false in\n", "theorem ", lname, "_spec", sigBinders, " :\n", "    let ", letBinder, " := ", callRhs, "\n", "    ", ensProp, " := by\n", proofTac, "#print axioms ", lname, "_spec\n\n")
 			}
 		}
@@ -17173,7 +17202,8 @@ func xalTryEmitTypedDefun(d any, tsigs any, tenv any, cg any, nf any, isRec any,
 							}()
 							rstr := xalKindLeanType(retK)
 							emitBody := alTail(bres)
-							tdef := func() any { if (alLen(allPstr) == 0) { return alCat("def ", lname, "_typed : ", rstr, " :=\n  ", emitBody, termStr, "\n\n") }; return alCat("def ", lname, "_typed ", allPstr, " : ", rstr, " :=\n  ", emitBody, termStr, "\n\n") }()
+							tsimpAttr := func() any { if ((!alTruthy(isRec)) && (alLen(emitBody) < 512)) { return "@[simp] " }; return "" }()
+							tdef := func() any { if (alLen(allPstr) == 0) { return alCat(tsimpAttr, "def ", lname, "_typed : ", rstr, " :=\n  ", emitBody, termStr, "\n\n") }; return alCat(tsimpAttr, "def ", lname, "_typed ", allPstr, " : ", rstr, " :=\n  ", emitBody, termStr, "\n\n") }()
 							vlenThm := func() any {
 								if ((!alTruthy(isRec)) && (!alTruthy(hasReqs)) && (!(retVlen == nil))) {
 									return xalTryEmitVlenTheorem(
@@ -28106,6 +28136,96 @@ func xalStFinishThread(leanBin any, tmpDir any, prep any, resMap any, usePre any
 	}
 }
 
+// Prepares the W5 regression self-test covering (1) nested dependent-`if` auto-discharge
+// (`agent-check`, mirroring `tests/regress/w5_lean_dependent_if_spec.aln`) and (2) a
+// `requires`-only helper (`caller`/`helper`) that lives solely in `_h_req*` hypotheses.
+// Guards the W5 `unfold` -> per-callee guarded `(try unfold <c> at *);` fix so a helper
+// absent from the main goal never aborts the Lean 4 `_spec` tactic again.
+// !caps: !fs
+func xalStPrepDepIfReq(leanBin any, tmpDir any, usePre any) any {
+	if (leanBin == nil) {
+		return []any{alSym("skip")}
+	} else {
+		src := alCat(";; (1) Nested dependent-if (agent-check) auto-discharge.\n", "(def strict-eq ((x i64)) -> i64\n", "  (requires (and (>= x -2) (<= x 1)))\n", "  (ensures (and (>= result 0) (<= result 1)))\n", "  (if (= x 1) 1 0))\n", "(def strict-neq ((x i64)) -> i64\n", "  (requires (and (>= x -2) (<= x 1)))\n", "  (ensures (and (>= result 0) (<= result 1)))\n", "  (if (= x 0) 1 0))\n", "(def agent-check ((fw i64) (mode i64)) -> i64\n", "  (requires (and (and (>= fw -2) (<= fw 1)) (and (>= mode -2) (<= mode 1))))\n", "  (ensures (and (>= result 0) (<= result 1)))\n", "  (if (= (strict-eq fw) 1) (strict-neq mode) 0))\n", ";; (2) Helper called ONLY inside (requires ...), never in the body/ensures.\n", ";; With bare `unfold caller_typed helper_typed`, Lean 4 aborts because\n", ";; `helper_typed` does not occur in the main goal; guarded per-callee\n", ";; `(try unfold <c> at *);` emission must keep this `_spec` sorry-free.\n", "(def helper ((x i64)) -> i64 (+ x 1))\n", "(def caller ((x i64)) -> i64\n", "  (requires (> (helper x) 0))\n", "  (ensures (>= result 0))\n", "  (if (>= x 0) x 0))\n")
+		pres := xalParseLisp(src)
+		if (alHead(pres) == nil) {
+			return []any{alSym("done"), nil, alTail(pres)}
+		} else {
+			ok, leanCode, dcnt, lcnt := xalTranslateProgramOpts(alTail(pres), "W5DepIfReq", usePre)
+			if (ok == nil) {
+				return []any{alSym("done"), nil, leanCode}
+			} else {
+				lpath := alCat(tmpDir, "/w5_dep_if_req.lean")
+				hasAgent := xalStrContainsP(leanCode, "theorem agent_check_spec")
+				hasCaller := xalStrContainsP(leanCode, "theorem caller_spec")
+				hasTryUnfold := xalStrContainsP(leanCode, "try unfold")
+				extraChecks := alCat("\n-- W5 dependent-if + requires-only helper axiom verification\n", "#print axioms W5DepIfReq.strict_eq_spec\n", "#print axioms W5DepIfReq.strict_neq_spec\n", "#print axioms W5DepIfReq.agent_check_spec\n", "#print axioms W5DepIfReq.caller_spec\n")
+				fullLean := alCat(leanCode, xalStLeanModelScope("W5DepIfReq"), extraChecks)
+				noSorrySrc := (!(alTruthy(xalStrContainsP(fullLean, "sorry"))))
+				writeFile(lpath, fullLean)
+				return []any{
+					alSym("run"),
+					[]any{[]any{"w5_dep_if_req", lpath}},
+					[]any{lpath, dcnt, lcnt, hasAgent, hasCaller, hasTryUnfold, noSorrySrc},
+				}
+			}
+		}
+	}
+}
+
+// Verifies the W5 nested-dependent-if and requires-only-helper `_spec` theorems pass Lean
+// with zero `sorryAx` and that the extractor emitted guarded `(try unfold ...);` tactics.
+// !caps: (!io !exec)
+func xalStFinishDepIfReq(leanBin any, tmpDir any, prep any, resMap any, usePre any) any {
+	tag := alAt(prep, 0)
+	if alEq(tag, alSym("skip")) {
+		return xalStSkip("w5-dep-if-req-lean4")
+	} else if alEq(tag, alSym("done")) {
+		return xalStReport("w5-dep-if-req-lean4", alAt(prep, 1), alAt(prep, 2))
+	} else {
+		st := alAt(prep, 2)
+		lpath := alAt(st, 0)
+		dcnt := alAt(st, 1)
+		lcnt := alAt(st, 2)
+		hasAgent := alAt(st, 3)
+		hasCaller := alAt(st, 4)
+		hasTryUnfold := alAt(st, 5)
+		noSorrySrc := alAt(st, 6)
+		ex := xalStGetLeanRes(leanBin, tmpDir, resMap, "w5_dep_if_req", lpath, usePre)
+		rc := nth(0, ex)
+		out := nth(1, ex)
+		err := nth(2, ex)
+		noSorryAx := xalStNoSorryAxP(out, err)
+		noWarn := xalStNoWarnP(out, err)
+		pass := alAnd(
+			(rc == 0),
+			func() any {
+				return alAnd(
+					hasAgent,
+					func() any {
+						return alAnd(
+							hasCaller,
+							func() any {
+								return alAnd(
+									hasTryUnfold,
+									func() any {
+										return alAnd(noSorrySrc, func() any { return alAnd(noSorryAx, func() any { return noWarn }) })
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		return xalStReport(
+			"w5-dep-if-req-lean4",
+			pass,
+			func() any { if alTruthy(pass) { return alCat("exit=0 sorry=0 theorems=4 defuns=", alStr(dcnt), " lean_lines=", alStr(lcnt)) }; return alCat("rc=", alStr(rc), " agent=", func() any { if alTruthy(hasAgent) { return "t" }; return "nil" }(), " caller=", func() any { if alTruthy(hasCaller) { return "t" }; return "nil" }(), " try_unfold=", func() any { if alTruthy(hasTryUnfold) { return "t" }; return "nil" }(), " no_sorry=", func() any { if alTruthy(noSorrySrc) { return "t" }; return "nil" }(), " no_warn=", func() any { if alTruthy(noWarn) { return "t" }; return "nil" }(), " err=", err, " out=", out) }(),
+		)
+	}
+}
+
 // Unit self-test for SCC and fuel membership across branching dependencies, cycles, and declaration orders.
 // !caps: !io
 func xalStCallgraphCycles() any {
@@ -30483,6 +30603,7 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 		k21 := xalStFinishT9bTypes(leanBin, tmpDir, xalStPrepT9bTypes(leanBin, tmpDir, usePre), nil, usePre)
 		k22 := xalStFinishT9cTraits(leanBin, tmpDir, xalStPrepT9cTraits(leanBin, tmpDir, usePre), nil, usePre)
 		k23 := xalStKernelTrustReject()
+		k24 := xalStFinishDepIfReq(leanBin, tmpDir, xalStPrepDepIfReq(leanBin, tmpDir, usePre), nil, usePre)
 		return alAnd(
 			xalStCallgraphCycles(),
 			func() any {
@@ -30546,7 +30667,12 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 																																										return alAnd(
 																																											k20,
 																																											func() any {
-																																												return alAnd(k21, func() any { return alAnd(k22, func() any { return k23 }) })
+																																												return alAnd(
+																																													k21,
+																																													func() any {
+																																														return alAnd(k22, func() any { return alAnd(k23, func() any { return k24 }) })
+																																													},
+																																												)
 																																											},
 																																										)
 																																									},
@@ -30637,8 +30763,9 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 		p20 := xalStPrepT9aTypes(leanBin, tmpDir, true)
 		p21 := xalStPrepT9bTypes(leanBin, tmpDir, true)
 		p22 := xalStPrepT9cTraits(leanBin, tmpDir, true)
+		p24 := xalStPrepDepIfReq(leanBin, tmpDir, true)
 		jobs := xalStCollectJobs(
-			[]any{p9, p8, p3, p12, p16, p19, p20, p21, p22, p15, p4, p7, p17, p6, p2, p5, p13, p18},
+			[]any{p9, p8, p3, p12, p16, p19, p20, p21, p22, p15, p4, p7, p17, p6, p2, p5, p13, p18, p24},
 			nil,
 		)
 		allJobs := xalStPrioritizeJobs(jobs, nil, nil)
@@ -30665,6 +30792,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 		k21 := xalStFinishT9bTypes(leanBin, tmpDir, p21, resMap, true)
 		k22 := xalStFinishT9cTraits(leanBin, tmpDir, p22, resMap, true)
 		k23 := xalStKernelTrustReject()
+		k24 := xalStFinishDepIfReq(leanBin, tmpDir, p24, resMap, true)
 		return alAnd(
 			xalStCallgraphCycles(),
 			func() any {
@@ -30728,7 +30856,12 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 																																										return alAnd(
 																																											k20,
 																																											func() any {
-																																												return alAnd(k21, func() any { return alAnd(k22, func() any { return k23 }) })
+																																												return alAnd(
+																																													k21,
+																																													func() any {
+																																														return alAnd(k22, func() any { return alAnd(k23, func() any { return k24 }) })
+																																													},
+																																												)
 																																											},
 																																										)
 																																									},
@@ -30816,7 +30949,7 @@ func xalRunSelfTestIn(opts map[string]any, tmpDir string) int64 {
 		},
 	)
 	ms := xalFormatMs((sysTimeNs() - t0))
-	print(alCat("SELF-TEST ", func() any { if alTruthy(allOk) { return func() any { if (leanBin == nil) { return "PASSED WITH 18 SKIPPED CHECKS (lean not found)" }; return "ALL PASSED" }() }; return "FAILED" }(), " in ", ms, " ms", func() any { if (leanBin == nil) { return " (18 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" }; return "" }()))
+	print(alCat("SELF-TEST ", func() any { if alTruthy(allOk) { return func() any { if (leanBin == nil) { return "PASSED WITH 19 SKIPPED CHECKS (lean not found)" }; return "ALL PASSED" }() }; return "FAILED" }(), " in ", ms, " ms", func() any { if (leanBin == nil) { return " (19 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" }; return "" }()))
 	if alTruthy(allOk) {
 		return 0
 	} else {

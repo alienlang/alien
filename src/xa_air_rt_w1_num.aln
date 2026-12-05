@@ -2018,7 +2018,7 @@
       (attrs noguard)
       (let ((w i64 (val->i64 x)))
         (if (!= (and w 7) 6)
-          (progn (call-void "rt_err_not_num") (ret (f 0.0))))
+          (progn (call-void "rt_err_not_num") (ret (bits->f64 0))))
         ;; Correctly rounded round-to-nearest-even BigInt -> f64
         (let* ((obj i64 (- w 6))
                (sign i64 (load i64 (i64->ptr obj) 8))
@@ -2585,7 +2585,7 @@
       (let ((x f64 x_in)
             (k i64 k_in)
             (two64 f64 (bits->f64 4895412794951729152))
-            (two f64 (f 2.0)))
+            (two f64 (bits->f64 4611686018427387904)))
         (while (>= k 64)
           (set! x (fdiv x two64))
           (set! k (- k 64)))

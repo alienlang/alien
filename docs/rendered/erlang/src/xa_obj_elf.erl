@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 76 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 78 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_obj_mk_bundle/15, xa_obj_b_arch/1, xa_obj_b_os/1, xa_obj_b_fmt/1, xa_obj_b_lib_p/1, xa_obj_b_lib_pfx/1, xa_obj_b_minos/1, xa_obj_b_sdk/1, xa_obj_b_text/1, xa_obj_b_data/1, xa_obj_b_bss/1, xa_obj_b_trelocs/1, xa_obj_b_drelocs/1, xa_obj_b_locals/1, xa_obj_b_globals/1, xa_obj_b_exts/1, xa_obj_mk_treloc/6, xa_obj_tr_off/1, xa_obj_tr_kind/1, xa_obj_tr_skind/1, xa_obj_tr_sname/1, xa_obj_tr_addend/1, xa_obj_tr_nextoff/1, xa_obj_mk_dreloc/4, xa_obj_dr_off/1, xa_obj_dr_skind/1, xa_obj_dr_sname/1, xa_obj_dr_addend/1, xa_obj_mk_sym/5, xa_obj_sym_name/1, xa_obj_sym_sec/1, xa_obj_sym_off/1, xa_obj_sym_size/1, xa_obj_sym_kind/1, xa_obj_lbl_name/1, xa_obj_lbl_off/2, xa_obj_num_lbl_def/5, xa_obj_map_num_trelocs/6, xa_obj_map_num_drelocs/6, xa_obj_elf_push_u16/2, xa_obj_elf_push_u32/2, xa_obj_elf_push_u64/2, xa_obj_elf_push_zeros/2, xa_obj_elf_push_str_loop/4, xa_obj_elf_push_cstr/2, xa_obj_elf_push_bytes_list/2, xa_obj_elf_push_vec_loop/4, xa_obj_elf_payload_len/1, xa_obj_elf_push_payload/2, xa_obj_elf_align/2, xa_obj_elf_sec_shndx/1, xa_obj_elf_sec_size/4, xa_obj_elf_sym_type/1, xa_obj_elf_insert_sorted/3, xa_obj_elf_sort_unique_strs/2, xa_obj_elf_index_locals/5, xa_obj_elf_check_globals/5, xa_obj_elf_check_exts/2, xa_obj_elf_strtab_add/2, xa_obj_elf_push_sym/7, xa_obj_elf_emit_def_syms/4, xa_obj_elf_emit_ext_syms/5, xa_obj_elf_push_rela/5, xa_obj_elf_chk_pic_addend/2, xa_obj_elf_resolve_local/3, xa_obj_elf_resolve_ext/2, xa_obj_elf_emit_x64_treloc/5, xa_obj_elf_emit_a64_treloc/5, xa_obj_elf_emit_trelocs/6, xa_obj_elf_emit_drelocs/6, xa_obj_elf_push_ehdr/5, xa_obj_elf_push_shdr/11, xa_obj_elf_filter_locals/3, xa_obj_elf_emit/1, xa_obj_bytes_to_strs/2, xa_obj_write_file/2]).
+-export([xa_obj_mk_bundle/15, xa_obj_b_arch/1, xa_obj_b_os/1, xa_obj_b_fmt/1, xa_obj_b_lib_p/1, xa_obj_b_lib_pfx/1, xa_obj_b_minos/1, xa_obj_b_sdk/1, xa_obj_b_text/1, xa_obj_b_data/1, xa_obj_b_bss/1, xa_obj_b_trelocs/1, xa_obj_b_drelocs/1, xa_obj_b_locals/1, xa_obj_b_globals/1, xa_obj_b_exts/1, xa_obj_mk_treloc/6, xa_obj_tr_off/1, xa_obj_tr_kind/1, xa_obj_tr_skind/1, xa_obj_tr_sname/1, xa_obj_tr_addend/1, xa_obj_tr_nextoff/1, xa_obj_mk_dreloc/4, xa_obj_dr_off/1, xa_obj_dr_skind/1, xa_obj_dr_sname/1, xa_obj_dr_addend/1, xa_obj_mk_sym/5, xa_obj_sym_name/1, xa_obj_sym_sec/1, xa_obj_sym_off/1, xa_obj_sym_size/1, xa_obj_sym_kind/1, xa_obj_sym_display_name/1, xa_obj_lbl_name/1, xa_obj_lbl_off/2, xa_obj_num_lbl_def/5, xa_obj_map_num_trelocs/6, xa_obj_map_num_drelocs/6, xa_obj_elf_push_u16/2, xa_obj_elf_push_u32/2, xa_obj_elf_push_u64/2, xa_obj_elf_push_zeros/2, xa_obj_elf_push_str_loop/4, xa_obj_elf_push_cstr/2, xa_obj_elf_push_bytes_list/2, xa_obj_elf_push_vec_loop/4, xa_obj_elf_payload_len/1, xa_obj_elf_push_payload/2, xa_obj_elf_align/2, xa_obj_elf_sec_shndx/1, xa_obj_elf_sec_size/4, xa_obj_elf_sym_type/1, xa_obj_elf_insert_sorted/3, xa_obj_elf_sort_unique_strs/2, xa_obj_elf_index_locals/5, xa_obj_elf_check_globals/5, xa_obj_elf_check_exts/2, xa_obj_elf_strtab_add/2, xa_obj_elf_push_sym/7, xa_obj_elf_emit_def_syms/4, xa_obj_elf_emit_ext_syms/5, xa_obj_elf_push_rela/5, xa_obj_elf_chk_pic_addend/2, xa_obj_elf_resolve_local/3, xa_obj_elf_resolve_ext/2, xa_obj_elf_emit_x64_treloc/5, xa_obj_elf_emit_a64_treloc/5, xa_obj_elf_emit_trelocs/6, xa_obj_elf_emit_drelocs/6, xa_obj_elf_push_ehdr/5, xa_obj_elf_push_shdr/11, xa_obj_elf_private_lbl_p/1, xa_obj_elf_filter_locals/3, xa_obj_elf_emit/1, xa_obj_bytes_to_strs/2, xa_obj_write_file/2]).
 
 %% Construct a unified relocatable object bundle consumed by ELF64 and Mach-O emitters.
 xa_obj_mk_bundle(Arch, Os, ObjFmt, LibP, LibPfx, Minos, Sdk, TextBytes, DataBytes, BssSize, TextRelocs, DataRelocs, LocalDefs, GlobalDefs, ExtSyms) ->
@@ -153,6 +153,13 @@ xa_obj_sym_size(S) ->
 %% Return the symbol kind (func or obj) of a symbol definition record.
 xa_obj_sym_kind(S) ->
     al_nth(4, S).
+
+%% Return the optional human-readable display name of a symbol definition record, falling back to its internal name.
+xa_obj_sym_display_name(S) ->
+    case (xa_list_len(S) >= 6) of
+        true -> al_nth(5, S);
+        false -> al_nth(0, S)
+    end.
 
 %% Map a relocation target label to its object-file symbol name: numeric AIR block labels (catch-return handlers,
 %% jump-table arms) become local `.Lxa_blk_<n>` symbols, string labels keep their name.
@@ -465,7 +472,10 @@ xa_obj_elf_emit_def_syms(Defs, Bind, SymAcc, StrSt) ->
         true -> al_cons(SymAcc, StrSt);
         false ->
             D = al_car(Defs),
-            Nm = xa_obj_sym_name(D),
+            Nm = case (Bind =:= 0) of
+                true -> xa_obj_sym_display_name(D);
+                false -> xa_obj_sym_name(D)
+            end,
             Shndx = xa_obj_elf_sec_shndx(xa_obj_sym_sec(D)),
             Off = xa_obj_sym_off(D),
             Sz = xa_obj_sym_size(D),
@@ -723,16 +733,26 @@ xa_obj_elf_push_shdr(ShName, ShType, ShFlags, ShAddr, ShOff, ShSize, ShLink, ShI
     _Th10 = xa_obj_elf_push_u64(ShAlign, _Th9),
     xa_obj_elf_push_u64(ShEntsz, _Th10).
 
-%% Filter out local-defs whose names are already exported in global-defs so .symtab has no duplicate LOCAL+GLOBAL entries.
+%% Return true if symbol name nm is a private assembler label (.L*) that should be omitted from .symtab
+%% (keeping .Lxa_blk_* catch-return block symbols visible).
+xa_obj_elf_private_lbl_p(Nm) ->
+    ((al_len(Nm) >= 2) andalso
+        (al_at(Nm, 0) =:= 46) andalso
+        (al_at(Nm, 1) =:= 76) andalso
+        (not ((al_len(Nm) >= 9) andalso (al_sub(Nm, 0, 9) =:= ".Lxa_blk_")))).
+
+%% Filter out local-defs whose internal names are already exported in global-defs, plus private .L* labels,
+%% so .symtab has no duplicate LOCAL+GLOBAL entries or trampoline label bloat.
 xa_obj_elf_filter_locals(Defs, Gseen, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> lists:reverse(Acc);
         false ->
             D = al_car(Defs),
+            Nm = xa_obj_sym_name(D),
             xa_obj_elf_filter_locals(
                 al_cdr(Defs),
                 Gseen,
-                case maps:is_key(xa_obj_sym_name(D), Gseen) of
+                case (maps:is_key(Nm, Gseen) orelse al_truthy(xa_obj_elf_private_lbl_p(Nm))) of
                     true -> Acc;
                     false -> al_cons(D, Acc)
                 end
@@ -920,6 +940,9 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

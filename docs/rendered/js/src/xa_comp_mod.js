@@ -14432,16 +14432,17 @@ function xaAirM4bRtDataPal() {
       const __th_2 = xaRtDataQ("rt_perm_chunk_head", 0n, __th_1);
       const __th_3 = xaRtDataQ("rt_lib_lifecycle_lock", 0n, __th_2);
       const __th_4 = xaRtDataQ("rt_lib_init_state", 0n, __th_3);
-      const __th_5 = xaRtDataQ("rt_lib_init_owner", 0n, __th_4);
-      const __th_6 = xaRtDataQ("rt_lib_tc_count", 0n, __th_5);
-      const __th_7 = xaRtDataQ("rt_lib_tc_key", 0n, __th_6);
-      const __th_8 = xaRtDataQ("rt_lib_thr_live", 0n, __th_7);
-      const __th_9 = xaRtDataQ("rt_lib_stopping", 0n, __th_8);
-      const __th_10 = xaRtDataQ("rt_pool_stop", 0n, __th_9);
-      const __th_11 = xaRtDataQ("rt_lib_orphan_msgs", 0n, __th_10);
-      const __th_12 = xaRtDataQ("rt_has_fsgsbase", 0n, __th_11);
-      const __th_13 = xaAirM4bDataZ("rt_lib_pool_thr", 128n, __th_12);
-      return xaAirM4bDataZ("rt_lib_init_errbuf", 256n, __th_13);
+      const __th_5 = xaRtDataQ("rt_lib_err_active", 0n, __th_4);
+      const __th_6 = xaRtDataQ("rt_lib_init_owner", 0n, __th_5);
+      const __th_7 = xaRtDataQ("rt_lib_tc_count", 0n, __th_6);
+      const __th_8 = xaRtDataQ("rt_lib_tc_key", 0n, __th_7);
+      const __th_9 = xaRtDataQ("rt_lib_thr_live", 0n, __th_8);
+      const __th_10 = xaRtDataQ("rt_lib_stopping", 0n, __th_9);
+      const __th_11 = xaRtDataQ("rt_pool_stop", 0n, __th_10);
+      const __th_12 = xaRtDataQ("rt_lib_orphan_msgs", 0n, __th_11);
+      const __th_13 = xaRtDataQ("rt_has_fsgsbase", 0n, __th_12);
+      const __th_14 = xaAirM4bDataZ("rt_lib_pool_thr", 128n, __th_13);
+      return xaAirM4bDataZ("rt_lib_init_errbuf", 256n, __th_14);
     })()
   );
 }
@@ -19053,10 +19054,10 @@ function xaAirM4bRtPrepIndex(task, index) {
   ];
 }
 
-/** The PAL-only data labels a static x86-64 ELF drops (none when the target keeps PAL data). */
+/** The PAL-only data labels a static x86-64 ELF drops unconditionally (keeping `rt_d_ffi_*` gated by `rt_ffi_trap_msg`). */
 function xaAirM4bStaticPalLabels(pal) {
   if (al_truthy(xaAirRtStaticTargetP("x86-64"))) {
-    return xaAirRtPalDataLabelSet(pal, new Map());
+    return xaAirRtPalNonffiLabelSet(pal, new Map());
   } else {
     return new Map();
   }

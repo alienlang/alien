@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 34 fns, 1 structs | 25 effectful]
+// [Alien pure view (rust) | 37 fns, 1 structs | 25 effectful]
 // effects: spawn=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -505,6 +505,36 @@ pub mod acr_supervisor {
         )
     }
 
+    /// Verify that a dynamically supplied typed child spec is a ChildSpec built by acr-child-spec.
+    /// make-ChildSpec is module-private and acr-child-spec guards its start thunk as a function.
+    // local
+    fn sup_typed_spec_p<A>(spec0: A) -> bool {
+        let spec = (if (0 == 1) { sym("spec") } else { spec0 });
+        childspec_p(spec)
+    }
+
+    /// Walk a typed child-spec list dynamically so malformed elements or dotted tails fail synchronously.
+    // local
+    fn sup_check_typed_specs_loop<A>(specs0: A) -> bool {
+        let specs = (if (0 == 1) { sym("specs") } else { specs0 });
+        if specs.is_none() {
+            true
+        } else if (!pairp(specs)) {
+            panic!("{}", "supervisor: typed child specs must be a proper list");
+        } else if al_truthy(sup_typed_spec_p(head(specs))) {
+            sup_check_typed_specs_loop(tail(specs))
+        } else {
+            panic!("{}", "supervisor: typed child spec must be a ChildSpec created by acr-child-spec");
+        }
+    }
+
+    /// Reject a malformed typed child-spec list in the caller before spawning the supervisor or children.
+    // local
+    // !caps: !e
+    fn sup_check_typed_specs<I, R>(specs: Vec<ChildSpec<I, R>>) -> bool {
+        sup_check_typed_specs_loop(specs)
+    }
+
     /// Build a typed child spec for start-supervisor-typed from an id and a nullary entry thunk.
     /// Taking !e here is what stops a pure caller from smuggling in an effectful child.
     // !caps: !e
@@ -517,6 +547,7 @@ pub mod acr_supervisor {
     // !caps: (!io !actors !e)
     pub fn start_supervisor_typed_opts<I, R>(strategy: Symbol, child_specs: Vec<ChildSpec<I, R>>, max_restarts: i64, max_seconds: i64) -> Pid<SupCtl> {
         sup_check_intensity(max_restarts, max_seconds);
+        sup_check_typed_specs(child_specs);
         sup_check_typed_ids(child_specs, None);
         sup_start(self_(), sup_check_strategy(strategy), child_specs, max_restarts, max_seconds)
     }

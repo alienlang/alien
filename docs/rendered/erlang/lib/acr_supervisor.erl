@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 34 fns, 1 structs | 25 effectful]
+% [Alien pure view (erlang) | 37 fns, 1 structs | 25 effectful]
 % effects: spawn=2
 -module(acr_supervisor).
 -export([link_2/1, unlink_2/1, trap_exit/1, exit_actor/2, acr_child_spec/2, start_supervisor_typed_opts/4, start_supervisor_typed/3, start_supervisor_opts/4, start_supervisor/3]).
@@ -464,6 +464,43 @@ sup_entry(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
 sup_start(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
     spawn(fun() -> al_apply(fun() -> sup_entry(Parent, Strategy, ChildSpecs, MaxRestarts, MaxSeconds) end, nil) end).
 
+%% Verify that a dynamically supplied typed child spec is a ChildSpec built by acr-child-spec.
+%% make-ChildSpec is module-private and acr-child-spec guards its start thunk as a function.
+% local
+% -spec sup_typed_spec_p(A) -> boolean().
+sup_typed_spec_p(Spec0) ->
+    Spec = case (0 =:= 1) of
+        true -> spec;
+        false -> Spec0
+    end,
+    childspec_p(Spec).
+
+%% Walk a typed child-spec list dynamically so malformed elements or dotted tails fail synchronously.
+% local
+% -spec sup_check_typed_specs_loop(A) -> boolean().
+sup_check_typed_specs_loop(Specs0) ->
+    Specs = case (0 =:= 1) of
+        true -> specs;
+        false -> Specs0
+    end,
+    case (Specs =:= nil orelse Specs =:= []) of
+        true -> true;
+        false -> case (not (is_list(Specs) andalso Specs =/= [])) of
+            true -> error("supervisor: typed child specs must be a proper list");
+            false -> case al_truthy(sup_typed_spec_p(al_car(Specs))) of
+                true -> sup_check_typed_specs_loop(al_cdr(Specs));
+                false -> error("supervisor: typed child spec must be a ChildSpec created by acr-child-spec")
+            end
+        end
+    end.
+
+%% Reject a malformed typed child-spec list in the caller before spawning the supervisor or children.
+% local
+% !caps: !e
+% -spec sup_check_typed_specs(list(childspec(I, R))) -> boolean().
+sup_check_typed_specs(Specs) ->
+    sup_check_typed_specs_loop(Specs).
+
 %% Build a typed child spec for start-supervisor-typed from an id and a nullary entry thunk.
 %% Taking !e here is what stops a pure caller from smuggling in an effectful child.
 % !caps: !e
@@ -477,6 +514,7 @@ acr_child_spec(Id, Start) ->
 % -spec start_supervisor_typed_opts(atom(), list(childspec(I, R)), integer(), integer()) -> pid().
 start_supervisor_typed_opts(Strategy, ChildSpecs, MaxRestarts, MaxSeconds) ->
     sup_check_intensity(MaxRestarts, MaxSeconds),
+    sup_check_typed_specs(ChildSpecs),
     sup_check_typed_ids(ChildSpecs, nil),
     sup_start(self(), sup_check_strategy(Strategy), ChildSpecs, MaxRestarts, MaxSeconds).
 

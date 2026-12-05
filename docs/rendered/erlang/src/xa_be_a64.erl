@@ -36362,6 +36362,8 @@ xa_be_a64_rt_data_pal(AppleP) ->
             [u64, 0],
             [lbl, "rt_lib_init_state"],
             [u64, 0],
+            [lbl, "rt_lib_err_active"],
+            [u64, 0],
             [lbl, "rt_lib_init_owner"],
             [u64, 0],
             [lbl, "rt_lib_tc_count"],

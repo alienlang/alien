@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1213 fns, 0 structs | 147 effectful]
+// [Alien pure view (rust) | 1216 fns, 0 structs | 148 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -719,6 +719,8 @@ pub fn xae_type_name(v: Val) -> String {
         "i32-vec"
     } else if u8_vecp(v) {
         "u8-vec"
+    } else if al_truthy(strbufp(v)) {
+        "strbuf"
     } else {
         "object"
     }
@@ -3999,50 +4001,53 @@ pub fn xae_known_type_sym_p(sym_2: Val) -> Val {
                                                     (
                                                         (s == "slice") ||
                                                         (
-                                                            (s == "f64-vec") ||
+                                                            (s == "strbuf") ||
                                                             (
-                                                                (s == "i64-vec") ||
+                                                                (s == "f64-vec") ||
                                                                 (
-                                                                    (s == "f32-vec") ||
+                                                                    (s == "i64-vec") ||
                                                                     (
-                                                                        (s == "i32-vec") ||
+                                                                        (s == "f32-vec") ||
                                                                         (
-                                                                            (s == "u8-vec") ||
+                                                                            (s == "i32-vec") ||
                                                                             (
-                                                                                (s == "vec") ||
+                                                                                (s == "u8-vec") ||
                                                                                 (
-                                                                                    (s == "vector") ||
+                                                                                    (s == "vec") ||
                                                                                     (
-                                                                                        (s == "pvec") ||
+                                                                                        (s == "vector") ||
                                                                                         (
-                                                                                            (s == "map") ||
+                                                                                            (s == "pvec") ||
                                                                                             (
-                                                                                                (s == "pid") ||
+                                                                                                (s == "map") ||
                                                                                                 (
-                                                                                                    (s == "any") ||
+                                                                                                    (s == "pid") ||
                                                                                                     (
-                                                                                                        (s == "t") ||
+                                                                                                        (s == "any") ||
                                                                                                         (
-                                                                                                            (s == "nil") ||
+                                                                                                            (s == "t") ||
                                                                                                             (
-                                                                                                                (s == "_") ||
+                                                                                                                (s == "nil") ||
                                                                                                                 (
-                                                                                                                    (s == "list") ||
+                                                                                                                    (s == "_") ||
                                                                                                                     (
-                                                                                                                        (s == "pair") ||
+                                                                                                                        (s == "list") ||
                                                                                                                         (
-                                                                                                                            (s == "fn") ||
+                                                                                                                            (s == "pair") ||
                                                                                                                             (
-                                                                                                                                (s == "function") ||
+                                                                                                                                (s == "fn") ||
                                                                                                                                 (
-                                                                                                                                    (s == "values") ||
+                                                                                                                                    (s == "function") ||
                                                                                                                                     (
-                                                                                                                                        (s == "future") ||
+                                                                                                                                        (s == "values") ||
                                                                                                                                         (
-                                                                                                                                            (s == "tuple") ||
+                                                                                                                                            (s == "future") ||
                                                                                                                                             (
-                                                                                                                                                (s == "?") ||
-                                                                                                                                                ((s == "struct") || ((s == "data") || ((s == "type") || ((s == "module") || (s == "import")))))
+                                                                                                                                                (s == "tuple") ||
+                                                                                                                                                (
+                                                                                                                                                    (s == "?") ||
+                                                                                                                                                    ((s == "struct") || ((s == "data") || ((s == "type") || ((s == "module") || (s == "import")))))
+                                                                                                                                                )
                                                                                                                                             )
                                                                                                                                         )
                                                                                                                                     )
@@ -4138,7 +4143,10 @@ pub fn xae_atomic_type_sym_p(sym_2: Val) -> Val {
                                                                                                             (s == "nil") ||
                                                                                                             (
                                                                                                                 (s == "_") ||
-                                                                                                                ((s == "list") || ((s == "pair") || ((s == "fn") || ((s == "function") || (s == "future")))))
+                                                                                                                (
+                                                                                                                    (s == "list") ||
+                                                                                                                    ((s == "pair") || ((s == "fn") || ((s == "function") || ((s == "future") || (s == "strbuf")))))
+                                                                                                                )
                                                                                                             )
                                                                                                         )
                                                                                                     )
@@ -4175,8 +4183,11 @@ pub fn xae_type_fbip_base_p(s: Val) -> Val {
         (
             (s == "map") ||
             (
-                (s == "i64-vec") ||
-                ((s == "f64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || (s == "u8-vec"))))
+                (s == "strbuf") ||
+                (
+                    (s == "i64-vec") ||
+                    ((s == "f64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || (s == "u8-vec"))))
+                )
             )
         )
     )
@@ -6428,7 +6439,7 @@ pub fn xae_parse_params_with_reqs(xs: Val, who: Val, smap: Val, tpset: Val, effs
 /// Runtime type descriptors (mirror of the compiler's normalised types):
 ///   0 any / 1 i64 (fixnum) / "i64raw" (raw all-i64 struct field: any int64)
 ///   "f64" "bool" "str" "sym" "slice" "f64-vec" "i64-vec" "f32-vec" "i32-vec"
-///   "u8-vec" "vec" "pvec" "map" "pid" "pair" "list" "fn" "future"
+///   "u8-vec" "vec" "pvec" "map" "pid" "pair" "list" "fn" "future" "strbuf"
 ///   "tup:<N>" fixed-length tuple / "opt:<inner>" nullable type
 ///   (name-sym . dtype-key-sym)  struct / data type reference
 /// Constructs the (name-sym . __dtype:name) runtime type descriptor pair for struct/ADT checks.
@@ -6451,6 +6462,7 @@ pub fn xae_norm_sym_type(s: Val) -> Val {
     } else if ((s == "sym") || (s == "symbol")) {
         "sym"
     } else if ((s == "slice") ||
+        (s == "strbuf") ||
         (s == "f64-vec") ||
         (s == "i64-vec") ||
         (s == "f32-vec") ||
@@ -6956,6 +6968,8 @@ pub fn xae_type_ok_p(pt: Val, v: Val, smap: Val) -> Val {
         i32_vecp(v)
     } else if (pt == "u8-vec") {
         u8_vecp(v)
+    } else if (pt == "strbuf") {
+        strbufp(v)
     } else if (pt == "f64-vec") {
         f64_vecp(v)
     } else if (pt == "i64raw") {
@@ -11626,6 +11640,13 @@ pub fn xae_b_string_join(args: Val, genv: Val) -> Val {
         xae_check_join_list(xs);
         string_join(xs, sep)
     }
+}
+
+/// Delegate span validation and copy-on-write to the native shared append.
+// local
+fn xae_b_strbuf_push_slice(args: Vec<Val>, genv: Val) -> Strbuf {
+    xae_arity4(args, "strbuf-push-slice!");
+    strbuf_push_slice_bang(head(args), head(tail(args)), nth(2, args), nth(3, args))
 }
 
 /// Builtin handler for funcall enforcing >=1 argument and tail-applying the target callable.
@@ -21199,6 +21220,26 @@ pub fn xae_b_bytes_find_byte(args: Val, genv: Val) -> Val {
     }
 }
 
+/// Dispatch bounded scans after checking offsets with native fixnum semantics.
+pub fn xae_b_bounded_scan(args: Val, name: Val, mode: Val) -> Val {
+    if al_eq(mode, sym("find")) {
+        xae_arity4(args, name);
+    } else {
+        xae_arity3(args, name);
+    }
+    let b = (if al_eq(mode, sym("find")) { xae_expect_cidx(nth(3, args), name) } else { 0 });
+    let s = xae_expect_str(head(args), name);
+    let i = xae_expect_cidx(head(tail(args)), name);
+    let end = xae_expect_cidx(nth(2, args), name);
+    if al_eq(mode, sym("find")) {
+        bytes_find_byte_in(s, i, end, b)
+    } else if al_eq(mode, sym("special")) {
+        bytes_find_json_special(s, i, end)
+    } else {
+        bytes_skip_json_ws(s, i, end)
+    }
+}
+
 /// Builtin handler for slice: fixnum start/end (else out of bounds), then a string/slice source, then 0 <= start <= end <= len,
 /// in compiled code's order.
 pub fn xae_b_slice(args: Val, genv: Val) -> Val {
@@ -21958,6 +21999,32 @@ pub fn xae_dispatch_pure_2(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_bytes_scan_atom(arg_vals, genv)
     } else if __xar_case_k == sym("bytes-find-byte") {
         xae_b_bytes_find_byte(arg_vals, genv)
+    } else if __xar_case_k == sym("bytes-find-byte-in") {
+        xae_b_bounded_scan(arg_vals, "bytes-find-byte-in", sym("find"))
+    } else if __xar_case_k == sym("bytes-find-json-special") {
+        xae_b_bounded_scan(arg_vals, "bytes-find-json-special", sym("special"))
+    } else if __xar_case_k == sym("bytes-skip-json-ws") {
+        xae_b_bounded_scan(arg_vals, "bytes-skip-json-ws", sym("ws"))
+    } else if __xar_case_k == sym("bytes-span-eq") {
+        xae_b_string_eq_at(arg_vals, genv)
+    } else if __xar_case_k == sym("strbuf-new") {
+        xae_b_strbuf_new(arg_vals, genv)
+    } else if __xar_case_k == sym("strbufp") {
+        xae_b_strbufp(arg_vals, genv)
+    } else if __xar_case_k == sym("strbuf-len") {
+        xae_b_strbuf_len(arg_vals, genv)
+    } else if __xar_case_k == sym("strbuf-push-byte!") {
+        xae_b_strbuf_push_byte(arg_vals, genv)
+    } else if __xar_case_k == sym("strbuf-push-str!") {
+        xae_b_strbuf_push_str(arg_vals, genv)
+    } else if __xar_case_k == sym("strbuf-push-slice!") {
+        xae_b_strbuf_push_slice(arg_vals, genv)
+    } else if __xar_case_k == sym("strbuf-push-i64!") {
+        xae_b_strbuf_push_i64(arg_vals, genv)
+    } else if __xar_case_k == sym("strbuf-to-str") {
+        xae_b_strbuf_to_str(arg_vals, genv)
+    } else if __xar_case_k == sym("strbuf-clear!") {
+        xae_b_strbuf_clear(arg_vals, genv)
     } else if __xar_case_k == sym("bytes-i64-at") {
         xae_b_bytes_i64_at(arg_vals, genv)
     } else if __xar_case_k == sym("slice") {
@@ -22158,8 +22225,10 @@ pub fn xae_dispatch_pure_2(bname: Val, arg_vals: Val, genv: Val) -> Val {
     } else if __xar_case_k == sym("ffi-ptr-null?") {
         let p = xae_expect_int(xae_arity1(arg_vals, "ffi-ptr-null?"), "ffi-ptr-null?");
         (p == 0)
-    } else if __xar_case_k == sym("ffi-ptr-add") || __xar_case_k == sym("ffi-read-bytes") || __xar_case_k == sym("ffi-write-bytes") || __xar_case_k == sym("ffi-read-str") || __xar_case_k == sym("ffi-read-cstr") || __xar_case_k == sym("ffi-read-i64") || __xar_case_k == sym("ffi-write-i64") || __xar_case_k == sym("ffi-read-f64") || __xar_case_k == sym("ffi-write-f64") {
+    } else if __xar_case_k == sym("ffi-ptr-add") || __xar_case_k == sym("ffi-read-bytes") || __xar_case_k == sym("ffi-write-bytes") || __xar_case_k == sym("ffi-read-str") || __xar_case_k == sym("ffi-read-cstr") || __xar_case_k == sym("ffi-read-i64") || __xar_case_k == sym("ffi-write-i64") || __xar_case_k == sym("ffi-read-f64") || __xar_case_k == sym("ffi-write-f64") || __xar_case_k == sym("ffi-read-u8") || __xar_case_k == sym("ffi-write-u8") || __xar_case_k == sym("ffi-memcpy") || __xar_case_k == sym("ffi-memset") || __xar_case_k == sym("ffi-read-f64-vec") || __xar_case_k == sym("ffi-read-f64-vec-into!") || __xar_case_k == sym("ffi-write-f64-vec") || __xar_case_k == sym("ffi-read-i64-vec") || __xar_case_k == sym("ffi-write-i64-vec") || __xar_case_k == sym("ffi-alloc-buf") || __xar_case_k == sym("ffi-free-buf") {
         xae_raise(concat("FFI error: cannot execute foreign memory builtin '", bname.to_string(), "' in alien-eval interpreter (compile with --out-obj)"))
+    } else if __xar_case_k == sym("sys-fd-read-ptr") || __xar_case_k == sym("sys-fd-read-exact-ptr") || __xar_case_k == sym("sys-fd-write-ptr") || __xar_case_k == sym("sys-fd-read-bytes") || __xar_case_k == sym("sys-fd-write-bytes") {
+        xae_raise(concat("IO error: cannot execute raw-fd I/O builtin '", bname.to_string(), "' in alien-eval interpreter (compile with --out-obj)"))
     } else {
         xae_raise(concat("Unknown builtin: ", bname.to_string()))
     }
@@ -22436,6 +22505,25 @@ pub fn xae_dispatch_leaf(bname: Val, arg_vals: Val, genv: Val) -> Val {
     }
 }
 
+/// Preserve native builder errors, translating the host representation of interpreter-only wrapper values.
+// local
+// !caps: !try
+fn xae_dispatch_strbuf(bname: Symbol, args: Vec<Val>, genv: Val) -> Val {
+    let r = xa_try(
+        (|| {
+            catch_return(|| {
+                vec![xae_ok_sentinel, xae_dispatch_pure_1(bname, args, genv), genv]
+            })
+        })
+    );
+    let prefix = "strbuf: expected builder, got ";
+    if (al_eq(al_at(r, 0), sym("err")) && al_truthy(xae_str_pfx_p(al_at(r, 1), prefix))) {
+        xae_raise_nonl(concat(prefix, xae_type_name(head(args)), "\n"))
+    } else {
+        xae_unwrap_guard_mv(r)
+    }
+}
+
 /// Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion unclamped.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_dispatch_builtin(bname: Val, arg_vals: Val, genv: Val) -> Val {
@@ -22468,6 +22556,8 @@ pub fn xae_dispatch_builtin(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_pfold(arg_vals, genv)
     } else if __xar_case_k == sym("force") {
         xae_b_force(arg_vals, genv)
+    } else if __xar_case_k == sym("strbuf-new") || __xar_case_k == sym("strbuf-len") || __xar_case_k == sym("strbuf-push-byte!") || __xar_case_k == sym("strbuf-push-str!") || __xar_case_k == sym("strbuf-push-slice!") || __xar_case_k == sym("strbuf-push-i64!") || __xar_case_k == sym("strbuf-to-str") || __xar_case_k == sym("strbuf-clear!") {
+        xae_dispatch_strbuf(bname, arg_vals, genv)
     } else if __xar_case_k == sym("read-file") || __xar_case_k == sym("mmap-file") || __xar_case_k == sym("write-file") || __xar_case_k == sym("write-stdout") || __xar_case_k == sym("append-file") || __xar_case_k == sym("read-line") || __xar_case_k == sym("bytes-write-file") || __xar_case_k == sym("spawn") || __xar_case_k == sym("make-pid") || __xar_case_k == sym("send") || __xar_case_k == sym("recv") || __xar_case_k == sym("recv-timeout") || __xar_case_k == sym("monitor") || __xar_case_k == sym("node-listen") || __xar_case_k == sym("node-connect") || __xar_case_k == sym("sys-stat") || __xar_case_k == sym("sys-lstat") || __xar_case_k == sym("sys-readlink") || __xar_case_k == sym("sys-getcwd") || __xar_case_k == sym("sys-mkdir") || __xar_case_k == sym("sys-rename") || __xar_case_k == sym("sys-unlink") || __xar_case_k == sym("sys-readdir") || __xar_case_k == sym("sys-exec") || __xar_case_k == sym("proc-spawn") || __xar_case_k == sym("proc-write") || __xar_case_k == sym("proc-read-line") || __xar_case_k == sym("proc-wait") || __xar_case_k == sym("f64") || __xar_case_k == sym("f64->int") || __xar_case_k == sym("int") || __xar_case_k == sym("string-to-number") || __xar_case_k == sym("f64->str") || __xar_case_k == sym("f64sqrt") || __xar_case_k == sym("f64-vec-from-list") || __xar_case_k == sym("f64-vec-dot") || __xar_case_k == sym("f64-vec-add") || __xar_case_k == sym("f64-vec-mul") || __xar_case_k == sym("f64-vec-scale") || __xar_case_k == sym("f64-vec-axpy") || __xar_case_k == sym("i64-vec-make") || __xar_case_k == sym("i64-vec-from-list") || __xar_case_k == sym("i64-vec-sum") || __xar_case_k == sym("f32-vec-make") || __xar_case_k == sym("f32-vec-from-list") || __xar_case_k == sym("f32-vec-dot") || __xar_case_k == sym("f32-vec-add") || __xar_case_k == sym("f32-vec-scale") || __xar_case_k == sym("i32-vec-make") || __xar_case_k == sym("i32-vec-from-list") || __xar_case_k == sym("i32-vec-sum") || __xar_case_k == sym("u8-vec-make") || __xar_case_k == sym("u8-vec-from-list") || __xar_case_k == sym("u8-vec-sum") || __xar_case_k == sym("bytes-byte") || __xar_case_k == sym("bytes-u32") || __xar_case_k == sym("bytes-u64") || __xar_case_k == sym("bytes-concat") || __xar_case_k == sym("bytes-patch-u32") || __xar_case_k == sym("bytes-u32-at") || __xar_case_k == sym("bytes-u64-at") || __xar_case_k == sym("bytes-i64-at") || __xar_case_k == sym("sha256") || __xar_case_k == sym("hmac-sha256") {
         if (xae_genv_try_depth(genv) > 0) {
             xae_dispatch_leaf(bname, arg_vals, genv)
@@ -22638,6 +22728,19 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("bytes-scan-atom"),
         sym("bytes-find-byte"),
         sym("bytes-i64-at"),
+        sym("bytes-find-byte-in"),
+        sym("bytes-find-json-special"),
+        sym("bytes-skip-json-ws"),
+        sym("bytes-span-eq"),
+        sym("strbuf-new"),
+        sym("strbufp"),
+        sym("strbuf-len"),
+        sym("strbuf-push-byte!"),
+        sym("strbuf-push-str!"),
+        sym("strbuf-push-slice!"),
+        sym("strbuf-push-i64!"),
+        sym("strbuf-to-str"),
+        sym("strbuf-clear!"),
         sym("slice"),
         sym("slicep"),
         sym("slice-len"),
@@ -22744,7 +22847,23 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("ffi-read-i64"),
         sym("ffi-write-i64"),
         sym("ffi-read-f64"),
-        sym("ffi-write-f64")
+        sym("ffi-write-f64"),
+        sym("ffi-read-u8"),
+        sym("ffi-write-u8"),
+        sym("ffi-memcpy"),
+        sym("ffi-memset"),
+        sym("ffi-read-f64-vec"),
+        sym("ffi-read-f64-vec-into!"),
+        sym("ffi-write-f64-vec"),
+        sym("ffi-read-i64-vec"),
+        sym("ffi-write-i64-vec"),
+        sym("ffi-alloc-buf"),
+        sym("ffi-free-buf"),
+        sym("sys-fd-read-ptr"),
+        sym("sys-fd-read-exact-ptr"),
+        sym("sys-fd-write-ptr"),
+        sym("sys-fd-read-bytes"),
+        sym("sys-fd-write-bytes")
     ]);
     vec![
         m2,
@@ -22825,7 +22944,23 @@ pub fn xae_make_pure_env() -> Vec<Val> {
         sym("ffi-read-i64"),
         sym("ffi-write-i64"),
         sym("ffi-read-f64"),
-        sym("ffi-write-f64")
+        sym("ffi-write-f64"),
+        sym("ffi-read-u8"),
+        sym("ffi-write-u8"),
+        sym("ffi-memcpy"),
+        sym("ffi-memset"),
+        sym("ffi-read-f64-vec"),
+        sym("ffi-read-f64-vec-into!"),
+        sym("ffi-write-f64-vec"),
+        sym("ffi-read-i64-vec"),
+        sym("ffi-write-i64-vec"),
+        sym("ffi-alloc-buf"),
+        sym("ffi-free-buf"),
+        sym("sys-fd-read-ptr"),
+        sym("sys-fd-read-exact-ptr"),
+        sym("sys-fd-write-ptr"),
+        sym("sys-fd-read-bytes"),
+        sym("sys-fd-write-bytes")
     ]);
     map_put(xae_genv_with_bindings(env, bm), 7, cons(sym("pure-env"), None))
 }
@@ -26133,6 +26268,14 @@ pub fn al_toplevel() {
     xae_def_b(xae_b_string_to_number, "string-to-number", int, str);
     xae_def_b(xae_b_number_to_string, "number-to-string", str, int);
     xae_def_b_ref(xae_b_char_code_at, "char-code-at", str, idx, len, at);
+    xae_def_b(xae_b_strbuf_new, "strbuf-new", strbuf_new, any);
+    xae_def_b(xae_b_strbufp, "strbufp", strbufp, any);
+    xae_def_b(xae_b_strbuf_len, "strbuf-len", strbuf_len, any);
+    xae_def_b(xae_b_strbuf_push_byte, "strbuf-push-byte!", strbuf_push_byte_bang, any, any);
+    xae_def_b(xae_b_strbuf_push_str, "strbuf-push-str!", strbuf_push_str_bang, any, any);
+    xae_def_b(xae_b_strbuf_push_i64, "strbuf-push-i64!", strbuf_push_i64_bang, any, any);
+    xae_def_b(xae_b_strbuf_to_str, "strbuf-to-str", strbuf_to_str, any);
+    xae_def_b(xae_b_strbuf_clear, "strbuf-clear!", strbuf_clear_bang, any);
     xae_def_b_cap(xae_b_write_file, "write-file", _bangfs, write_file, str, str);
     xae_def_b_cap(xae_b_write_stdout, "write-stdout", _bangio, write_stdout, str);
     xae_def_b_cap(xae_b_append_file, "append-file", _bangfs, append_file, str, str);
