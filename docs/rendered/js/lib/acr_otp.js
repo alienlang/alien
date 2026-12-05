@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 54 fns, 14 structs | 43 effectful]
+// [Alien pure view (js) | 56 fns, 14 structs | 45 effectful]
 // effects: spawn=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -26,6 +26,17 @@ function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DC
     else for (const b of new TextEncoder().encode(ch)) out.push(b);
   }
   return Uint8Array.from(out);
+}
+function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
@@ -1291,14 +1302,30 @@ function acr_otp__psSubscribedP(topics, ks, who) {
   }
 }
 
-/** Send a message to each subscriber pid for a topic. */
+/**
+ * Deliver one event, dropping it for a subscriber whose mailbox is full: a send that raises
+ * (ALIEN_ACR_MAX_MBOX back-pressure) must never crash the broker shared by every subscriber.
+ */
 // local
-/** @template Q @param {readonly Pid<AcrOtp__PubSubSubMsg<Q>>[]} ks @param {string} topic @param {Q} payload @caps !actors @returns {boolean} */
+/** @template Q @param {Pid<AcrOtp__PubSubSubMsg<Q>>} sub @param {AcrOtp__PubSubSubMsg<Q>} msg @caps (!actors !try) @returns {boolean} */
+function acr_otp__psTrySend(sub, msg) {
+  const r = xaTry(
+    (() => {
+      send(sub, msg);
+      return true;
+    })
+  );
+  return (vecp(r) && al_eq(al_at(r, 0n), sym("ok")));
+}
+
+/** Send a message to each subscriber pid for a topic (lossy only for overloaded subscribers). */
+// local
+/** @template Q @param {readonly Pid<AcrOtp__PubSubSubMsg<Q>>[]} ks @param {string} topic @param {Q} payload @caps (!actors !try) @returns {boolean} */
 function acr_otp__psFanout(ks, topic, payload) {
   if ((ks === null)) {
     return true;
   } else {
-    send(head(ks), AcrOtp__PsEvent(topic, payload));
+    acr_otp__psTrySend(head(ks), AcrOtp__PsEvent(topic, payload));
     return acr_otp__psFanout(tail(ks), topic, payload);
   }
 }
@@ -1318,12 +1345,36 @@ function acr_otp__psPrune(topics, monitored, who) {
   }
 }
 
+/** Give a stopping caller time to drain its mailbox before dropping an undeliverable acknowledgment. */
+// local
+/** @param {Pid<AcrOtp__PubSubReply>} to_2 @param {AcrOtp__PubSubReply} reply @param {bigint} retries @caps (!actors !try) @returns {boolean} */
+function acr_otp__psAckStop(to_2, reply, retries) {
+  const r = xaTry(
+    (() => {
+      return send(to_2, reply);
+    })
+  );
+  if (al_eq(al_at(r, 0n), sym("ok"))) {
+    return true;
+  } else if ((retries <= 0n)) {
+    return null;
+  } else {
+    const __xar_msg = recvTimeout(10n); // recv-match
+    if (__xar_msg === null) {
+      return acr_otp__psAckStop(to_2, reply, al_wrap((retries - 1n)));
+    } else {
+      return null;
+    }
+  }
+}
+
 /**
- * Pub-sub actor main recv-match TCO loop managing topics, subscribers, and monitors; monitored maps
- * each live subscriber to its remote monitor ref (0 for a local monitor) and is pruned on unsubscribe.
+ * Manage subscriptions and evict on down notices. Runtime monitor delivery is best effort when
+ * the broker mailbox fills; an explicit unsubscribe does not depend on a monitor notice.
+ * monitored stores remote refs, or 0 for local subscribers.
  */
 // local
-/** @template Q @param {ReadonlyMap<string, ReadonlyMap<Pid<AcrOtp__PubSubSubMsg<Q>>, boolean>>} topics @param {ReadonlyMap<Pid<AcrOtp__PubSubSubMsg<Q>>, bigint>} monitored @caps !actors @returns {string} */
+/** @template Q @param {ReadonlyMap<string, ReadonlyMap<Pid<AcrOtp__PubSubSubMsg<Q>>, boolean>>} topics @param {ReadonlyMap<Pid<AcrOtp__PubSubSubMsg<Q>>, bigint>} monitored @caps (!actors !try) @returns {string} */
 function acr_otp__psLoop(topics, monitored) {
   const __xar_msg = recv(); // recv-match
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrOtp__PsSubscribe")) {
@@ -1385,14 +1436,17 @@ function acr_otp__psLoop(topics, monitored) {
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrOtp__PsStop")) {
     const ref = __xar_msg.ref;
     const from = __xar_msg.replyTo;
-    send(from, AcrOtp__PubSubStopped(ref));
+    acr_otp__psAckStop(from, AcrOtp__PubSubStopped(ref), 50n);
     return sym("stopped");
   }
   return acr_otp__psLoop(topics, monitored);
 }
 
-/** Start a pub-sub actor managing topic subscriptions with automatic dead-subscriber eviction. */
-/** @template Q @caps !actors @returns {Pid<AcrOtp__PubSubCmd<Q>>} */
+/**
+ * Start a pub-sub actor managing topic subscriptions with automatic dead-subscriber eviction; it needs
+ * !try because fanout drops (rather than crashes on) events for subscribers whose mailbox is full.
+ */
+/** @template Q @caps (!actors !try) @returns {Pid<AcrOtp__PubSubCmd<Q>>} */
 function acr_otp__pubsubStart() {
   return spawn(
     (() => {
@@ -1420,7 +1474,7 @@ function acr_otp__pubsubPublish(ps, topic, msg) {
   return send(ps, AcrOtp__PsPublish(topic, msg));
 }
 
-/** Cleanly stop the pub-sub actor. */
+/** Request broker shutdown and wait for its acknowledgment, preserving unrelated caller messages. */
 /** @template Q @param {Pid<AcrOtp__PubSubCmd<Q>>} ps @caps (!io !actors) @returns {boolean} */
 function acr_otp__pubsubStop(ps) {
   const me = self();

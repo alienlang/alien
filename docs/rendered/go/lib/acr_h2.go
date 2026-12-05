@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 197 fns, 40 structs | 80 effectful]
+// [Alien pure view (go) | 205 fns, 40 structs | 80 effectful]
 // effects: spawn=12
 package acr_h2
 
@@ -158,7 +158,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_h2
 
-// export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-await, acr-h2-reset-stream, acr-h2-ping, acr-h2-close
+// export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-await, acr-h2-reset-stream, acr-h2-ping, acr-h2-close
 
 // import acr_net as net
 
@@ -984,10 +984,11 @@ type HuffDecStep struct {
 	BitsInSym int64
 	AllOnes bool
 	Out []string
+	Count int64
 }
 
-func makeHuffdecstep(ok bool, node int64, bitsInSym int64, allOnes bool, out []string) HuffDecStep {
-	return HuffDecStep{Ok: ok, Node: node, BitsInSym: bitsInSym, AllOnes: allOnes, Out: out}
+func makeHuffdecstep(ok bool, node int64, bitsInSym int64, allOnes bool, out []string, count int64) HuffDecStep {
+	return HuffDecStep{Ok: ok, Node: node, BitsInSym: bitsInSym, AllOnes: allOnes, Out: out, Count: count}
 }
 
 // Result of one round-robin pass draining pending outbound DATA frames.
@@ -1870,33 +1871,40 @@ func acrH2HuffmanEncode(s string) string {
 	return huffEncodeWithTable(buildHuffTable(), s)
 }
 
-// Decode 8 bits of one input octet through the Huffman trie, enforcing EOS rejection.
+// Decode 8 bits of one input octet through the Huffman trie, enforcing EOS rejection and failing
+// as soon as more than limit symbols have been emitted (count tracks the symbols emitted so far).
 // local
-func huffDecByteBits(oct int64, bitIdx int64, node int64, bitsInSym int64, allOnes bool, left []int64, right []int64, syms []int64, out []string) HuffDecStep {
+func huffDecByteBits(oct int64, bitIdx int64, node int64, bitsInSym int64, allOnes bool, left []int64, right []int64, syms []int64, out []string, count int64, limit int64) HuffDecStep {
 	if (bitIdx < 0) {
-		return makeHuffdecstep(true, node, bitsInSym, allOnes, out)
+		return makeHuffdecstep(true, node, bitsInSym, allOnes, out, count)
 	} else {
 		b := (alShr(oct, bitIdx) & 1)
 		next := func() any { if (b == 0) { return alVecRef(left, node) }; return alVecRef(right, node) }()
 		if (next < 0) {
-			return makeHuffdecstep(nil, 0, 0, nil, nil)
+			return makeHuffdecstep(nil, 0, 0, nil, nil, 0)
 		} else {
 			sym := alVecRef(syms, next)
 			ao1 := alAnd(allOnes, func() any { return (b == 1) })
 			if (sym == 256) {
-				return makeHuffdecstep(nil, 0, 0, nil, nil)
+				return makeHuffdecstep(nil, 0, 0, nil, nil, 0)
 			} else if (sym >= 0) {
-				return huffDecByteBits(
-					oct,
-					alWrap((bitIdx - 1)),
-					0,
-					0,
-					true,
-					left,
-					right,
-					syms,
-					alCons(bytesByte(sym), out),
-				)
+				if (count >= limit) {
+					return makeHuffdecstep(nil, 0, 0, nil, nil, -1)
+				} else {
+					return huffDecByteBits(
+						oct,
+						alWrap((bitIdx - 1)),
+						0,
+						0,
+						true,
+						left,
+						right,
+						syms,
+						alCons(bytesByte(sym), out),
+						alWrap((count + 1)),
+						limit,
+					)
+				}
 			} else {
 				return huffDecByteBits(
 					oct,
@@ -1908,6 +1916,8 @@ func huffDecByteBits(oct int64, bitIdx int64, node int64, bitsInSym int64, allOn
 					right,
 					syms,
 					out,
+					count,
+					limit,
 				)
 			}
 		}
@@ -1915,19 +1925,19 @@ func huffDecByteBits(oct int64, bitIdx int64, node int64, bitsInSym int64, allOn
 }
 
 // Decode Huffman-coded bytes s[i..n), validating padding <= 7 bits and all padding bits == 1.
+// Fails with the header-list error once the output would exceed limit bytes (checked per symbol,
+// so an oversized literal is never fully decoded) and with a Huffman error on bad codes or padding.
 // local
-func huffDecodeLoop(s string, i int64, n int64, node int64, bitsInSym int64, allOnes bool, left []int64, right []int64, syms []int64, out []string) *string {
+func huffDecodeLoop(s string, i int64, n int64, node int64, bitsInSym int64, allOnes bool, left []int64, right []int64, syms []int64, out []string, count int64, limit int64) HpackStrRes {
 	if (i >= n) {
 		if ((bitsInSym <= 7) && ((bitsInSym == 0) || alTruthy(allOnes))) {
-			return bytesConcat(reverse(out))
+			return HpackStrOk{Val: bytesConcat(reverse(out)), NextPos: n}
 		} else {
-			panic("non-exhaustive")
+			return HpackStrErr{Detail: "invalid HPACK Huffman string"}
 		}
 	} else {
-		st := huffDecByteBits(alAt(s, i), 7, node, bitsInSym, allOnes, left, right, syms, out)
-		if (!alTruthy(huffdecstepOk(st))) {
-			return nil
-		} else {
+		st := huffDecByteBits(alAt(s, i), 7, node, bitsInSym, allOnes, left, right, syms, out, count, limit)
+		if alTruthy(huffdecstepOk(st)) {
 			return huffDecodeLoop(
 				s,
 				alWrap((i + 1)),
@@ -1939,18 +1949,24 @@ func huffDecodeLoop(s string, i int64, n int64, node int64, bitsInSym int64, all
 				right,
 				syms,
 				huffdecstepOut(st),
+				huffdecstepCount(st),
+				limit,
 			)
+		} else if (huffdecstepCount(st) < 0) {
+			return HpackStrErr{Detail: hpackListErr()}
+		} else {
+			return HpackStrErr{Detail: "invalid HPACK Huffman string"}
 		}
 	}
 }
 
-// Decode a Huffman-encoded string using a prebuilt RFC 7541 Appendix B Huffman table.
+// Decode directly from a checked input range, allowing at most limit decoded bytes.
 // local
-func huffDecodeWithTable(ht H2HuffTable, s string) *string {
+func huffDecodeBounded(ht H2HuffTable, s string, start int64, end int64, limit int64) HpackStrRes {
 	return huffDecodeLoop(
 		s,
-		0,
-		alLen(s),
+		start,
+		end,
 		0,
 		0,
 		true,
@@ -1958,7 +1974,28 @@ func huffDecodeWithTable(ht H2HuffTable, s string) *string {
 		h2hufftableTrieRight(ht),
 		h2hufftableTrieSym(ht),
 		nil,
+		0,
+		limit,
 	)
+}
+
+// Decode a Huffman-encoded string using a prebuilt RFC 7541 Appendix B Huffman table.
+// local
+func huffDecodeWithTable(ht H2HuffTable, s string) *string {
+	__xar_m := huffDecodeBounded(ht, s, 0, alLen(s), alWrap((alLen(s) * 2)))
+	if __xar_v, ok := __xar_m.(HpackStrOk); ok {
+		v := __xar_v.Val
+		_ = v
+		np := __xar_v.NextPos
+		_ = np
+		return v
+	}
+	if __xar_v, ok := __xar_m.(HpackStrErr); ok {
+		detail := __xar_v.Detail
+		_ = detail
+		return nil
+	}
+	panic("non-exhaustive")
 }
 
 // Decode an RFC 7541 Appendix B Huffman-encoded byte string, returning nil on invalid code or padding.
@@ -2322,12 +2359,21 @@ func acrH2HpackEncode(ctx HpackCtx, headers []struct{ Head string; Tail string }
 	}
 }
 
-// Decode an HPACK string literal (raw or Huffman-coded) starting at pos in block.
+// Error detail for a decoded header list past acr-h2-max-header-list.
 // local
-func hpackDecodeStr(ht H2HuffTable, block string, pos int64) HpackStrRes {
+func hpackListErr() string {
+	return "HPACK decoded header list exceeds acr-h2-max-header-list"
+}
+
+// Decode an HPACK string literal (raw or Huffman-coded) starting at pos in block, failing closed
+// before slicing or decoding once its decoded length would exceed budget bytes.
+// local
+func hpackDecodeStr(ht H2HuffTable, block string, pos int64, budget int64) HpackStrRes {
 	blen := alLen(block)
 	if (pos >= blen) {
 		return HpackStrErr{Detail: "truncated HPACK string"}
+	} else if (budget < 0) {
+		return HpackStrErr{Detail: hpackListErr()}
 	} else {
 		isHuff := (!((alAt(block, pos) & 128) == 0))
 		__xar_m := acrH2HpackIntDecode(block, pos, 7)
@@ -2343,27 +2389,31 @@ func hpackDecodeStr(ht H2HuffTable, block string, pos int64) HpackStrRes {
 			_ = p1
 			if (alWrap((p1 + slen)) > blen) {
 				return HpackStrErr{Detail: "HPACK string exceeds header block"}
-			} else {
-				raw := alSub(block, p1, alWrap((p1 + slen)))
-				if (!alTruthy(isHuff)) {
-					return HpackStrOk{Val: raw, NextPos: alWrap((p1 + slen))}
+			} else if (!alTruthy(isHuff)) {
+				if (slen > budget) {
+					return HpackStrErr{Detail: hpackListErr()}
 				} else {
-					dec := huffDecodeWithTable(ht, raw)
-					if (dec == nil) {
-						return HpackStrErr{Detail: "invalid HPACK Huffman string"}
-					} else {
-						return HpackStrOk{Val: dec, NextPos: alWrap((p1 + slen))}
-					}
+					return HpackStrOk{Val: alSub(block, p1, alWrap((p1 + slen))), NextPos: alWrap((p1 + slen))}
 				}
+			} else if (alWrap((slen * 8)) > alWrap((alWrap((budget * 30)) + 7))) {
+				return HpackStrErr{Detail: hpackListErr()}
+			} else {
+				return huffDecodeBounded(ht, block, p1, alWrap((p1 + slen)), budget)
 			}
 		}
 		panic("non-exhaustive")
 	}
 }
 
+// Remaining decoded bytes available to the next field's name and value under the list bound.
+// local
+func hpackFieldBudget(used int64) int64 {
+	return alWrap((alWrap((acrH2MaxHeaderList() - used)) - 32))
+}
+
 // Decode literal header field name+value (incremental, without-indexing, or never-indexed).
 // local
-func hpackDecodeLiteral(ctx HpackCtx, block string, pos int64, prefixBits int64, doIndex bool, acc []struct{ Head string; Tail string }) HpackDecodeRes {
+func hpackDecodeLiteral(ctx HpackCtx, block string, pos int64, prefixBits int64, doIndex bool, acc []struct{ Head string; Tail string }, used int64) HpackDecodeRes {
 	ht := hpackctxHuff(ctx)
 	__xar_m := acrH2HpackIntDecode(block, pos, prefixBits)
 	if __xar_v, ok := __xar_m.(HpackIntErr); ok {
@@ -2381,7 +2431,7 @@ func hpackDecodeLiteral(ctx HpackCtx, block string, pos int64, prefixBits int64,
 			if (entry == nil) {
 				return HpackErr{Detail: "HPACK literal name index out of bounds"}
 			} else {
-				__xar_m_2 := hpackDecodeStr(ht, block, p1)
+				__xar_m_2 := hpackDecodeStr(ht, block, p1, alWrap((hpackFieldBudget(used) - alLen(alHead(entry)))))
 				if __xar_v_2, ok := __xar_m_2.(HpackStrErr); ok {
 					detail := __xar_v_2.Detail
 					_ = detail
@@ -2392,14 +2442,12 @@ func hpackDecodeLiteral(ctx HpackCtx, block string, pos int64, prefixBits int64,
 					_ = val
 					p2 := __xar_v_2.NextPos
 					_ = p2
-					name := alHead(entry)
-					ctx1 := func() any { if alTruthy(doIndex) { return hpackInsert(ctx, name, val) }; return ctx }()
-					return hpackDecodeLoop(ctx1, block, p2, alLen(block), nil, alCons(alCons(name, val), acc))
+					return hpackDecodeInsertEmit(ctx, block, p2, alHead(entry), val, doIndex, acc, used)
 				}
 				panic("non-exhaustive")
 			}
 		} else {
-			__xar_m_2 := hpackDecodeStr(ht, block, p1)
+			__xar_m_2 := hpackDecodeStr(ht, block, p1, hpackFieldBudget(used))
 			if __xar_v_2, ok := __xar_m_2.(HpackStrErr); ok {
 				detail := __xar_v_2.Detail
 				_ = detail
@@ -2410,7 +2458,7 @@ func hpackDecodeLiteral(ctx HpackCtx, block string, pos int64, prefixBits int64,
 				_ = name
 				p2 := __xar_v_2.NextPos
 				_ = p2
-				__xar_m_3 := hpackDecodeStr(ht, block, p2)
+				__xar_m_3 := hpackDecodeStr(ht, block, p2, alWrap((hpackFieldBudget(used) - alLen(name))))
 				if __xar_v_3, ok := __xar_m_3.(HpackStrErr); ok {
 					detail := __xar_v_3.Detail
 					_ = detail
@@ -2421,8 +2469,7 @@ func hpackDecodeLiteral(ctx HpackCtx, block string, pos int64, prefixBits int64,
 					_ = val
 					p3 := __xar_v_3.NextPos
 					_ = p3
-					ctx1 := func() any { if alTruthy(doIndex) { return hpackInsert(ctx, name, val) }; return ctx }()
-					return hpackDecodeLoop(ctx1, block, p3, alLen(block), nil, alCons(alCons(name, val), acc))
+					return hpackDecodeInsertEmit(ctx, block, p3, name, val, doIndex, acc, used)
 				}
 				panic("non-exhaustive")
 			}
@@ -2432,9 +2479,47 @@ func hpackDecodeLiteral(ctx HpackCtx, block string, pos int64, prefixBits int64,
 	panic("non-exhaustive")
 }
 
+// Check one decoded literal against the header list bound before any dynamic table insertion,
+// then index it (when do-index) and append it.
+// local
+func hpackDecodeInsertEmit(ctx HpackCtx, block string, pos int64, name string, val string, doIndex bool, acc []struct{ Head string; Tail string }, used int64) HpackDecodeRes {
+	if (alWrap((used + hpackEntrySize(name, val))) > acrH2MaxHeaderList()) {
+		return HpackErr{Detail: hpackListErr()}
+	} else {
+		return hpackDecodeEmit(
+			func() any { if alTruthy(doIndex) { return hpackInsert(ctx, name, val) }; return ctx }(),
+			block,
+			pos,
+			alLen(block),
+			name,
+			val,
+			acc,
+			used,
+		)
+	}
+}
+
+// Decoded header list bound (RFC 7541 Section 4.1 sizes: name + value + 32 per field). Indexed
+// references to one large dynamic entry would otherwise expand a 256 KiB block into gigabytes of
+// repeated fields (an HPACK bomb), so decoding fails closed past this many bytes.
+func acrH2MaxHeaderList() int64 {
+	return 65536
+}
+
+// Append one decoded field, failing closed once the decoded header list exceeds its bound.
+// local
+func hpackDecodeEmit(ctx HpackCtx, block string, pos int64, blen int64, name string, val string, acc []struct{ Head string; Tail string }, used int64) HpackDecodeRes {
+	used1 := alWrap((used + hpackEntrySize(name, val)))
+	if (used1 > acrH2MaxHeaderList()) {
+		return HpackErr{Detail: hpackListErr()}
+	} else {
+		return hpackDecodeLoop(ctx, block, pos, blen, nil, alCons(alCons(name, val), acc), used1)
+	}
+}
+
 // Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules and size update placement.
 // local
-func hpackDecodeLoop(ctx HpackCtx, block string, pos int64, blen int64, allowSizeUpd bool, acc []struct{ Head string; Tail string }) HpackDecodeRes {
+func hpackDecodeLoop(ctx HpackCtx, block string, pos int64, blen int64, allowSizeUpd bool, acc []struct{ Head string; Tail string }, used int64) HpackDecodeRes {
 	if (pos >= blen) {
 		return HpackOk{Headers: reverse(acc), Ctx: ctx}
 	} else {
@@ -2455,12 +2540,12 @@ func hpackDecodeLoop(ctx HpackCtx, block string, pos int64, blen int64, allowSiz
 				if (entry == nil) {
 					return HpackErr{Detail: "HPACK indexed field out of bounds"}
 				} else {
-					return hpackDecodeLoop(ctx, block, p1, blen, nil, alCons(entry, acc))
+					return hpackDecodeEmit(ctx, block, p1, blen, alHead(entry), alTail(entry), acc, used)
 				}
 			}
 			panic("non-exhaustive")
 		} else if (!((b & 64) == 0)) {
-			return hpackDecodeLiteral(ctx, block, pos, 6, true, acc)
+			return hpackDecodeLiteral(ctx, block, pos, 6, true, acc, used)
 		} else if (!((b & 32) == 0)) {
 			if (!alTruthy(allowSizeUpd)) {
 				return HpackErr{Detail: "HPACK dynamic table size update after header field"}
@@ -2479,20 +2564,20 @@ func hpackDecodeLoop(ctx HpackCtx, block string, pos int64, blen int64, allowSiz
 					if (nsz > hpackctxProtoMaxSize(ctx)) {
 						return HpackErr{Detail: "HPACK dynamic table size update exceeds protocol max"}
 					} else {
-						return hpackDecodeLoop(acrH2HpackSetMaxSize(ctx, nsz), block, p1, blen, true, acc)
+						return hpackDecodeLoop(acrH2HpackSetMaxSize(ctx, nsz), block, p1, blen, true, acc, used)
 					}
 				}
 				panic("non-exhaustive")
 			}
 		} else {
-			return hpackDecodeLiteral(ctx, block, pos, 4, nil, acc)
+			return hpackDecodeLiteral(ctx, block, pos, 4, nil, acc, used)
 		}
 	}
 }
 
 // Decode an RFC 7541 HPACK header block, returning HpackOk(headers, updated-ctx) or HpackErr.
 func acrH2HpackDecode(ctx HpackCtx, block string) HpackDecodeRes {
-	return hpackDecodeLoop(ctx, block, 0, alLen(block), true, nil)
+	return hpackDecodeLoop(ctx, block, 0, alLen(block), true, nil, 0)
 }
 
 // Wrap a lib/acr_net.aln TCP socket descriptor in a pluggable H2Transport.
@@ -2981,21 +3066,37 @@ func parseStatus(v string) int64 {
 	}
 }
 
-// Add a repeated regular field: cookie joins with "; " (RFC 9113 Section 8.2.3), set-cookie joins
-// with LF (never valid inside a value, so the split is lossless), and others join with ", ".
+// Separator for a repeated regular field: cookie joins with "; " (RFC 9113 Section 8.2.3), set-cookie
+// joins with LF (never valid inside a value, so the split is lossless), and others join with ", ".
 // local
-func hdrAdd(hdrs map[string]string, k string, v string) map[string]string {
-	if (!(alHas(hdrs, k))) {
-		return alPut(hdrs, k, v)
+func hdrJoinSep(k string) string {
+	if alEqual(k, "cookie") {
+		return "; "
+	} else if alEqual(k, "set-cookie") {
+		return "\n"
 	} else {
-		old := alGet(hdrs, k)
-		if alEqual(k, "cookie") {
-			return alPut(hdrs, k, alCat(old, "; ", v))
-		} else if alEqual(k, "set-cookie") {
-			return alPut(hdrs, k, alCat(old, "\n", v))
-		} else {
-			return alPut(hdrs, k, alCat(old, ", ", v))
-		}
+		return ", "
+	}
+}
+
+// Record one regular field value, newest first, so repeated fields are joined once (linear time).
+// local
+func hdrFragAdd(frags map[string][]string, k string, v string) map[string][]string {
+	return alPut(frags, k, alCons(v, func() any { if alHas(frags, k) { return alGet(frags, k) }; return nil }()))
+}
+
+// Join each field's collected values once with its separator into the regular header map.
+// local
+func hdrJoinFrags(frags map[string][]string, keys []string, hdrs map[string]string) map[string]string {
+	if (keys == nil) {
+		return hdrs
+	} else {
+		k := alHead(keys)
+		return hdrJoinFrags(
+			frags,
+			alTail(keys),
+			alPut(hdrs, k, stringJoin(reverse(alGet(frags, k)), hdrJoinSep(k))),
+		)
 	}
 }
 
@@ -3042,11 +3143,15 @@ func phAddClen(ph H2ParsedHeaders, v string) H2ParsedHeaders {
 
 // Validate header pairs in order for mode 0 (request), 1 (response), or 2 (trailers).
 // local
-func parseHdrLoop(pairs []struct{ Head string; Tail string }, mode int64, seenReg bool, seen map[string]bool, ph H2ParsedHeaders) H2ParsedHeaders {
+func parseHdrLoop(pairs []struct{ Head string; Tail string }, mode int64, seenReg bool, seen map[string]bool, ph H2ParsedHeaders, frags map[string][]string) H2ParsedHeaders {
 	if (!(alEqual(h2parsedheadersErr(ph), ""))) {
 		return ph
 	} else if (pairs == nil) {
-		return finishParsedHeaders(ph, mode, seen)
+		return finishParsedHeaders(
+			h2parsedheadersWithHeaders(ph, hdrJoinFrags(frags, mapKeys(frags), h2parsedheadersHeaders(ph))),
+			mode,
+			seen,
+		)
 	} else {
 		k := alHead(alHead(pairs))
 		v := alTail(alHead(pairs))
@@ -3070,27 +3175,22 @@ func parseHdrLoop(pairs []struct{ Head string; Tail string }, mode int64, seenRe
 						nil,
 						alPut(seen, k, true),
 						h2parsedheadersWithStatus(ph, parseStatus(v)),
+						frags,
 					)
 				} else {
 					return phFail(ph, alCat("unknown response pseudo-header ", k))
 				}
 			} else {
-				return parseHdrLoop(rest, mode, nil, alPut(seen, k, true), phSetReqPseudo(ph, k, v))
+				return parseHdrLoop(rest, mode, nil, alPut(seen, k, true), phSetReqPseudo(ph, k, v), frags)
 			}
 		} else if alTruthy(connSpecificHdrP(k)) {
 			return phFail(ph, alCat("connection-specific header ", k))
 		} else if (alEqual(k, "te") && (!(alEqual(v, "trailers")))) {
 			return phFail(ph, "TE other than trailers")
 		} else if alEqual(k, "content-length") {
-			return parseHdrLoop(rest, mode, true, seen, phAddClen(ph, v))
+			return parseHdrLoop(rest, mode, true, seen, phAddClen(ph, v), frags)
 		} else {
-			return parseHdrLoop(
-				rest,
-				mode,
-				true,
-				seen,
-				h2parsedheadersWithHeaders(ph, hdrAdd(h2parsedheadersHeaders(ph), k, v)),
-			)
+			return parseHdrLoop(rest, mode, true, seen, ph, hdrFragAdd(frags, k, v))
 		}
 	}
 }
@@ -3133,6 +3233,7 @@ func parseHeaderBlock(pairs []struct{ Head string; Tail string }, mode int64) H2
 		nil,
 		map[any]any{},
 		makeH2parsedheaders("", "", "", "", "", -1, map[any]any{}, -1),
+		map[any]any{},
 	)
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 54 fns, 14 structs | 43 effectful]
+// [Alien pure view (rust) | 56 fns, 14 structs | 45 effectful]
 // effects: spawn=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1190,14 +1190,28 @@ pub mod acr_otp {
         }
     }
 
-    /// Send a message to each subscriber pid for a topic.
+    /// Deliver one event, dropping it for a subscriber whose mailbox is full: a send that raises
+    /// (ALIEN_ACR_MAX_MBOX back-pressure) must never crash the broker shared by every subscriber.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
+    fn ps_try_send<Q>(sub: Pid<PubSubSubMsg<Q>>, msg: PubSubSubMsg<Q>) -> bool {
+        let r = xa_try(
+            (|| -> bool {
+                send(sub, msg);
+                true
+            })
+        );
+        (vecp(r) && al_eq(al_at(r, 0), sym("ok")))
+    }
+
+    /// Send a message to each subscriber pid for a topic (lossy only for overloaded subscribers).
+    // local
+    // !caps: (!actors !try)
     fn ps_fanout<Q>(ks: Vec<Pid<PubSubSubMsg<Q>>>, topic: Symbol, payload: Q) -> bool {
         if ks.is_none() {
             true
         } else {
-            send(head(ks), acr_otp::PubSubSubMsg::PsEvent(topic, payload));
+            ps_try_send(head(ks), acr_otp::PubSubSubMsg::PsEvent(topic, payload));
             ps_fanout(tail(ks), topic, payload)
         }
     }
@@ -1217,10 +1231,37 @@ pub mod acr_otp {
         }
     }
 
-    /// Pub-sub actor main recv-match TCO loop managing topics, subscribers, and monitors; monitored maps
-    /// each live subscriber to its remote monitor ref (0 for a local monitor) and is pruned on unsubscribe.
+    /// Give a stopping caller time to drain its mailbox before dropping an undeliverable acknowledgment.
     // local
-    // !caps: !actors
+    // !caps: (!actors !try)
+    fn ps_ack_stop(to: Pid<PubSubReply>, reply: PubSubReply, retries: i64) -> bool {
+        let r = xa_try(
+            (|| {
+                send(to, reply)
+            })
+        );
+        if al_eq(al_at(r, 0), sym("ok")) {
+            true
+        } else if (retries <= 0) {
+            None
+        } else {
+            let __xar_msg = recv_timeout(10); // recv-match
+            match __xar_msg {
+                None => {
+                    ps_ack_stop(to, reply, al_wrap((retries - 1)))
+                }
+                Some(__xar_m) => {
+                                    None
+                }
+            }
+        }
+    }
+
+    /// Manage subscriptions and evict on down notices. Runtime monitor delivery is best effort when
+    /// the broker mailbox fills; an explicit unsubscribe does not depend on a monitor notice.
+    /// monitored stores remote refs, or 0 for local subscribers.
+    // local
+    // !caps: (!actors !try)
     fn ps_loop<Q>(topics: HashMap<Symbol, HashMap<Pid<PubSubSubMsg<Q>>, bool>>, monitored: HashMap<Pid<PubSubSubMsg<Q>>, i64>) -> Symbol {
         let __xar_msg = recv(); // recv-match
         if matches!(__xar_msg, acr_otp::PubSubCmd::PsSubscribe(..)) {
@@ -1279,15 +1320,16 @@ pub mod acr_otp {
         } else if matches!(__xar_msg, acr_otp::PubSubCmd::PsStop(..)) {
             let ref_ = __xar_msg.ref_;
             let from = __xar_msg.reply_to;
-            send(from, acr_otp::PubSubReply::PubSubStopped(ref_));
+            ps_ack_stop(from, acr_otp::PubSubReply::PubSubStopped(ref_), 50);
             sym("stopped")
         } else {
             ps_loop(topics, monitored)
         }
     }
 
-    /// Start a pub-sub actor managing topic subscriptions with automatic dead-subscriber eviction.
-    // !caps: !actors
+    /// Start a pub-sub actor managing topic subscriptions with automatic dead-subscriber eviction; it needs
+    /// !try because fanout drops (rather than crashes on) events for subscribers whose mailbox is full.
+    // !caps: (!actors !try)
     pub fn pubsub_start<Q>() -> Pid<PubSubCmd<Q>> {
         spawn(
             (|| {
@@ -1315,7 +1357,7 @@ pub mod acr_otp {
         send(ps, acr_otp::PubSubCmd::PsPublish(topic, msg))
     }
 
-    /// Cleanly stop the pub-sub actor.
+    /// Request broker shutdown and wait for its acknowledgment, preserving unrelated caller messages.
     // !caps: (!io !actors)
     pub fn pubsub_stop<Q>(ps: Pid<PubSubCmd<Q>>) -> bool {
         let me: Pid<PubSubReply> = self_();

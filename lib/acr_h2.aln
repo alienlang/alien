@@ -84,6 +84,7 @@
     acr-h2-req-body
     acr-h2-req-trailers
     acr-h2-default-max-body
+    acr-h2-max-header-list
     acr-h2-resp-status
     acr-h2-resp-headers
     acr-h2-resp-body
@@ -430,7 +431,8 @@
     (node i64)
     (bits-in-sym i64)
     (all-ones bool)
-    (out (list str)))
+    (out (list str))
+    (count i64))
 
   ;; Result of one round-robin pass draining pending outbound DATA frames.
   (struct DrainPassRes
@@ -896,45 +898,60 @@
   (def acr-h2-huffman-encode ((s str)) -> str
     (huff-encode-with-table (build-huff-table) s))
 
-  ;; Decode 8 bits of one input octet through the Huffman trie, enforcing EOS rejection.
+  ;; Decode 8 bits of one input octet through the Huffman trie, enforcing EOS rejection and failing
+  ;; as soon as more than limit symbols have been emitted (count tracks the symbols emitted so far).
   (def- huff-dec-byte-bits ((oct i64) (bit-idx i64) (node i64) (bits-in-sym i64) (all-ones bool)
                             (left i64-vec) (right i64-vec) (syms i64-vec)
-                            (out (list str))) -> HuffDecStep
+                            (out (list str)) (count i64) (limit i64)) -> HuffDecStep
     (if (fx< bit-idx 0)
-      (make-huffdecstep t node bits-in-sym all-ones out)
+      (make-huffdecstep t node bits-in-sym all-ones out count)
       (let* ((b (fxand (fxshr oct bit-idx) 1))
              (next (if (fx= b 0) (i64-vec-ref left node) (i64-vec-ref right node))))
         (if (fx< next 0)
-          (make-huffdecstep nil 0 0 nil nil)
+          (make-huffdecstep nil 0 0 nil nil 0)
           (let ((sym (i64-vec-ref syms next))
                 (ao1 (and all-ones (fx= b 1))))
             (cond
               ((fx= sym 256)
-               (make-huffdecstep nil 0 0 nil nil))
+               (make-huffdecstep nil 0 0 nil nil 0))
               ((fx>= sym 0)
-               (huff-dec-byte-bits oct (fx- bit-idx 1) 0 0 t left right syms (cons (bytes-byte sym) out)))
+               (if (fx>= count limit)
+                 (make-huffdecstep nil 0 0 nil nil -1)
+                 (huff-dec-byte-bits oct (fx- bit-idx 1) 0 0 t left right syms (cons (bytes-byte sym) out)
+                   (fx+ count 1) limit)))
               (t
-               (huff-dec-byte-bits oct (fx- bit-idx 1) next (fx+ bits-in-sym 1) ao1 left right syms out))))))))
+               (huff-dec-byte-bits oct (fx- bit-idx 1) next (fx+ bits-in-sym 1) ao1 left right syms out
+                 count limit))))))))
 
   ;; Decode Huffman-coded bytes s[i..n), validating padding <= 7 bits and all padding bits == 1.
+  ;; Fails with the header-list error once the output would exceed limit bytes (checked per symbol,
+  ;; so an oversized literal is never fully decoded) and with a Huffman error on bad codes or padding.
   (def- huff-decode-loop ((s str) (i i64) (n i64) (node i64) (bits-in-sym i64) (all-ones bool)
                           (left i64-vec) (right i64-vec) (syms i64-vec)
-                          (out (list str))) -> (? str)
+                          (out (list str)) (count i64) (limit i64)) -> HpackStrRes
     (if (fx>= i n)
       (if (and (fx<= bits-in-sym 7)
                (or (fx= bits-in-sym 0) all-ones))
-        (bytes-concat (reverse out))
-        nil)
-      (let ((st (huff-dec-byte-bits (byte s i) 7 node bits-in-sym all-ones left right syms out)))
-        (if (not (huffdecstep-ok st))
-          nil
-          (huff-decode-loop s (fx+ i 1) n (huffdecstep-node st) (huffdecstep-bits-in-sym st)
-            (huffdecstep-all-ones st) left right syms (huffdecstep-out st))))))
+        (HpackStrOk (bytes-concat (reverse out)) n)
+        (HpackStrErr "invalid HPACK Huffman string"))
+      (let ((st (huff-dec-byte-bits (byte s i) 7 node bits-in-sym all-ones left right syms out count limit)))
+        (cond
+          ((huffdecstep-ok st)
+           (huff-decode-loop s (fx+ i 1) n (huffdecstep-node st) (huffdecstep-bits-in-sym st)
+             (huffdecstep-all-ones st) left right syms (huffdecstep-out st) (huffdecstep-count st) limit))
+          ((fx< (huffdecstep-count st) 0) (HpackStrErr (hpack-list-err)))
+          (t (HpackStrErr "invalid HPACK Huffman string"))))))
+
+  ;; Decode directly from a checked input range, allowing at most limit decoded bytes.
+  (def- huff-decode-bounded ((ht H2HuffTable) (s str) (start i64) (end i64) (limit i64)) -> HpackStrRes
+    (huff-decode-loop s start end 0 0 t
+      (h2hufftable-trie-left ht) (h2hufftable-trie-right ht) (h2hufftable-trie-sym ht) nil 0 limit))
 
   ;; Decode a Huffman-encoded string using a prebuilt RFC 7541 Appendix B Huffman table.
   (def- huff-decode-with-table ((ht H2HuffTable) (s str)) -> (? str)
-    (huff-decode-loop s 0 (len s) 0 0 t
-      (h2hufftable-trie-left ht) (h2hufftable-trie-right ht) (h2hufftable-trie-sym ht) nil))
+    (match (huff-decode-bounded ht s 0 (len s) (fx* (len s) 2))
+      ((HpackStrOk v np) v)
+      ((HpackStrErr detail) nil)))
 
   ;; Decode an RFC 7541 Appendix B Huffman-encoded byte string, returning nil on invalid code or padding.
   (def acr-h2-huffman-decode ((s str)) -> (? str)
@@ -1152,28 +1169,39 @@
           (hpack-encode-loop ctx1 headers use-huffman
             (list (acr-h2-hpack-int-encode pend 32 5)))))))
 
-  ;; Decode an HPACK string literal (raw or Huffman-coded) starting at pos in block.
-  (def- hpack-decode-str ((ht H2HuffTable) (block str) (pos i64)) -> HpackStrRes
+  ;; Error detail for a decoded header list past acr-h2-max-header-list.
+  (def- hpack-list-err () -> str
+    "HPACK decoded header list exceeds acr-h2-max-header-list")
+
+  ;; Decode an HPACK string literal (raw or Huffman-coded) starting at pos in block, failing closed
+  ;; before slicing or decoding once its decoded length would exceed budget bytes.
+  (def- hpack-decode-str ((ht H2HuffTable) (block str) (pos i64) (budget i64)) -> HpackStrRes
     (let ((blen (len block)))
-      (if (fx>= pos blen)
-        (HpackStrErr "truncated HPACK string")
-        (let ((is-huff (not (fx= (fxand (byte block pos) 128) 0))))
-          (match (acr-h2-hpack-int-decode block pos 7)
-            ((HpackIntErr detail) (HpackStrErr detail))
-            ((HpackIntOk slen p1)
-             (if (fx> (fx+ p1 slen) blen)
-               (HpackStrErr "HPACK string exceeds header block")
-               (let ((raw (sub block p1 (fx+ p1 slen))))
-                 (if (not is-huff)
-                   (HpackStrOk raw (fx+ p1 slen))
-                   (let ((dec (huff-decode-with-table ht raw)))
-                     (if (null dec)
-                       (HpackStrErr "invalid HPACK Huffman string")
-                       (HpackStrOk dec (fx+ p1 slen)))))))))))))
+      (cond
+        ((fx>= pos blen) (HpackStrErr "truncated HPACK string"))
+        ((fx< budget 0) (HpackStrErr (hpack-list-err)))
+        (t
+         (let ((is-huff (not (fx= (fxand (byte block pos) 128) 0))))
+           (match (acr-h2-hpack-int-decode block pos 7)
+             ((HpackIntErr detail) (HpackStrErr detail))
+             ((HpackIntOk slen p1)
+              (cond
+                ((fx> (fx+ p1 slen) blen) (HpackStrErr "HPACK string exceeds header block"))
+                ((not is-huff)
+                 (if (fx> slen budget)
+                   (HpackStrErr (hpack-list-err))
+                   (HpackStrOk (sub block p1 (fx+ p1 slen)) (fx+ p1 slen))))
+                ;; Even the longest codes (30 bits) and maximum padding (7 bits) cannot fit this range.
+                ((fx> (fx* slen 8) (fx+ (fx* budget 30) 7)) (HpackStrErr (hpack-list-err)))
+                (t (huff-decode-bounded ht block p1 (fx+ p1 slen) budget))))))))))
+
+  ;; Remaining decoded bytes available to the next field's name and value under the list bound.
+  (def- hpack-field-budget ((used i64)) -> i64
+    (fx- (fx- (acr-h2-max-header-list) used) 32))
 
   ;; Decode literal header field name+value (incremental, without-indexing, or never-indexed).
   (def- hpack-decode-literal ((ctx HpackCtx) (block str) (pos i64) (prefix-bits i64)
-                              (do-index bool) (acc (list (pair str str)))) -> HpackDecodeRes
+                              (do-index bool) (acc (list (pair str str))) (used i64)) -> HpackDecodeRes
     (let ((ht (hpackctx-huff ctx)))
       (match (acr-h2-hpack-int-decode block pos prefix-bits)
         ((HpackIntErr detail) (HpackErr detail))
@@ -1182,24 +1210,43 @@
            (let ((entry (hpack-table-get ctx name-idx)))
              (if (null entry)
                (HpackErr "HPACK literal name index out of bounds")
-               (match (hpack-decode-str ht block p1)
+               (match (hpack-decode-str ht block p1 (fx- (hpack-field-budget used) (len (car entry))))
                  ((HpackStrErr detail) (HpackErr detail))
                  ((HpackStrOk val p2)
-                  (let* ((name (car entry))
-                         (ctx1 (if do-index (hpack-insert ctx name val) ctx)))
-                    (hpack-decode-loop ctx1 block p2 (len block) nil (cons (cons name val) acc)))))))
-           (match (hpack-decode-str ht block p1)
+                  (hpack-decode-insert-emit ctx block p2 (car entry) val do-index acc used)))))
+           (match (hpack-decode-str ht block p1 (hpack-field-budget used))
              ((HpackStrErr detail) (HpackErr detail))
              ((HpackStrOk name p2)
-              (match (hpack-decode-str ht block p2)
+              (match (hpack-decode-str ht block p2 (fx- (hpack-field-budget used) (len name)))
                 ((HpackStrErr detail) (HpackErr detail))
                 ((HpackStrOk val p3)
-                 (let ((ctx1 (if do-index (hpack-insert ctx name val) ctx)))
-                   (hpack-decode-loop ctx1 block p3 (len block) nil (cons (cons name val) acc))))))))))))
+                 (hpack-decode-insert-emit ctx block p3 name val do-index acc used))))))))))
+
+  ;; Check one decoded literal against the header list bound before any dynamic table insertion,
+  ;; then index it (when do-index) and append it.
+  (def- hpack-decode-insert-emit ((ctx HpackCtx) (block str) (pos i64) (name str) (val str) (do-index bool)
+                                  (acc (list (pair str str))) (used i64)) -> HpackDecodeRes
+    (if (fx> (fx+ used (hpack-entry-size name val)) (acr-h2-max-header-list))
+      (HpackErr (hpack-list-err))
+      (hpack-decode-emit (if do-index (hpack-insert ctx name val) ctx) block pos (len block) name val acc used)))
+
+  ;; Decoded header list bound (RFC 7541 Section 4.1 sizes: name + value + 32 per field). Indexed
+  ;; references to one large dynamic entry would otherwise expand a 256 KiB block into gigabytes of
+  ;; repeated fields (an HPACK bomb), so decoding fails closed past this many bytes.
+  (def acr-h2-max-header-list () -> i64
+    65536)
+
+  ;; Append one decoded field, failing closed once the decoded header list exceeds its bound.
+  (def- hpack-decode-emit ((ctx HpackCtx) (block str) (pos i64) (blen i64) (name str) (val str)
+                           (acc (list (pair str str))) (used i64)) -> HpackDecodeRes
+    (let ((used1 (fx+ used (hpack-entry-size name val))))
+      (if (fx> used1 (acr-h2-max-header-list))
+        (HpackErr (hpack-list-err))
+        (hpack-decode-loop ctx block pos blen nil (cons (cons name val) acc) used1))))
 
   ;; Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules and size update placement.
   (def- hpack-decode-loop ((ctx HpackCtx) (block str) (pos i64) (blen i64) (allow-size-upd bool)
-                           (acc (list (pair str str)))) -> HpackDecodeRes
+                           (acc (list (pair str str))) (used i64)) -> HpackDecodeRes
     (if (fx>= pos blen)
       (HpackOk (reverse acc) ctx)
       (let ((b (byte block pos)))
@@ -1212,10 +1259,10 @@
               (let ((entry (hpack-table-get ctx idx)))
                 (if (null entry)
                   (HpackErr "HPACK indexed field out of bounds")
-                  (hpack-decode-loop ctx block p1 blen nil (cons entry acc)))))))
+                  (hpack-decode-emit ctx block p1 blen (car entry) (cdr entry) acc used))))))
           ;; Literal Header Field with Incremental Indexing (01xxxxxx)
           ((not (fx= (fxand b 64) 0))
-           (hpack-decode-literal ctx block pos 6 t acc))
+           (hpack-decode-literal ctx block pos 6 t acc used))
           ;; Dynamic Table Size Update (001xxxxx)
           ((not (fx= (fxand b 32) 0))
            (if (not allow-size-upd)
@@ -1225,14 +1272,14 @@
                ((HpackIntOk nsz p1)
                 (if (fx> nsz (hpackctx-proto-max-size ctx))
                   (HpackErr "HPACK dynamic table size update exceeds protocol max")
-                  (hpack-decode-loop (acr-h2-hpack-set-max-size ctx nsz) block p1 blen t acc))))))
+                  (hpack-decode-loop (acr-h2-hpack-set-max-size ctx nsz) block p1 blen t acc used))))))
           ;; Literal Header Field Never Indexed (0001xxxx) or Without Indexing (0000xxxx)
           (t
-           (hpack-decode-literal ctx block pos 4 nil acc))))))
+           (hpack-decode-literal ctx block pos 4 nil acc used))))))
 
   ;; Decode an RFC 7541 HPACK header block, returning HpackOk(headers, updated-ctx) or HpackErr.
   (def acr-h2-hpack-decode ((ctx HpackCtx) (block str)) -> HpackDecodeRes
-    (hpack-decode-loop ctx block 0 (len block) t nil))
+    (hpack-decode-loop ctx block 0 (len block) t nil 0))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Pluggable Transport & Request/Response Map Helpers
@@ -1483,16 +1530,25 @@
       (let ((n (parse-dec v)))
         (if (and (fx>= n 100) (fx<= n 599)) n -1))))
 
-  ;; Add a repeated regular field: cookie joins with "; " (RFC 9113 Section 8.2.3), set-cookie joins
-  ;; with LF (never valid inside a value, so the split is lossless), and others join with ", ".
-  (def- hdr-add ((hdrs (map str str)) (k str) (v str)) -> (map str str)
-    (if (not (has hdrs k))
-      (put hdrs k v)
-      (let ((old (get hdrs k)))
-        (cond
-          ((equal k "cookie") (put hdrs k (cat old "; " v)))
-          ((equal k "set-cookie") (put hdrs k (cat old "\n" v)))
-          (t (put hdrs k (cat old ", " v)))))))
+  ;; Separator for a repeated regular field: cookie joins with "; " (RFC 9113 Section 8.2.3), set-cookie
+  ;; joins with LF (never valid inside a value, so the split is lossless), and others join with ", ".
+  (def- hdr-join-sep ((k str)) -> str
+    (cond
+      ((equal k "cookie") "; ")
+      ((equal k "set-cookie") "\n")
+      (t ", ")))
+
+  ;; Record one regular field value, newest first, so repeated fields are joined once (linear time).
+  (def- hdr-frag-add ((frags (map str (list str))) (k str) (v str)) -> (map str (list str))
+    (put frags k (cons v (if (has frags k) (get frags k) nil))))
+
+  ;; Join each field's collected values once with its separator into the regular header map.
+  (def- hdr-join-frags ((frags (map str (list str))) (keys (list str)) (hdrs (map str str))) -> (map str str)
+    (if (null keys)
+      hdrs
+      (let ((k (car keys)))
+        (hdr-join-frags frags (cdr keys)
+          (put hdrs k (string-join (reverse (get frags k)) (hdr-join-sep k)))))))
 
   ;; Return ph marked malformed with detail.
   (def- ph-fail ((ph H2ParsedHeaders) (detail str)) -> H2ParsedHeaders
@@ -1520,10 +1576,13 @@
 
   ;; Validate header pairs in order for mode 0 (request), 1 (response), or 2 (trailers).
   (def- parse-hdr-loop ((pairs (list (pair str str))) (mode i64) (seen-reg bool)
-                        (seen (map str bool)) (ph H2ParsedHeaders)) -> H2ParsedHeaders
+                        (seen (map str bool)) (ph H2ParsedHeaders) (frags (map str (list str)))) -> H2ParsedHeaders
     (cond
       ((not (equal (h2parsedheaders-err ph) "")) ph)
-      ((null pairs) (finish-parsed-headers ph mode seen))
+      ((null pairs)
+       (finish-parsed-headers
+         (h2parsedheaders-with-headers ph (hdr-join-frags frags (map-keys frags) (h2parsedheaders-headers ph)))
+         mode seen))
       (t
        (let* ((k (car (car pairs)))
               (v (cdr (car pairs)))
@@ -1538,14 +1597,13 @@
               ((has seen k) (ph-fail ph (cat "duplicate pseudo-header " k)))
               ((fx= mode 1)
                (if (equal k ":status")
-                 (parse-hdr-loop rest mode nil (put seen k t) (h2parsedheaders-with-status ph (parse-status v)))
+                 (parse-hdr-loop rest mode nil (put seen k t) (h2parsedheaders-with-status ph (parse-status v)) frags)
                  (ph-fail ph (cat "unknown response pseudo-header " k))))
-              (t (parse-hdr-loop rest mode nil (put seen k t) (ph-set-req-pseudo ph k v)))))
+              (t (parse-hdr-loop rest mode nil (put seen k t) (ph-set-req-pseudo ph k v) frags))))
            ((conn-specific-hdr-p k) (ph-fail ph (cat "connection-specific header " k)))
            ((and (equal k "te") (not (equal v "trailers"))) (ph-fail ph "TE other than trailers"))
-           ((equal k "content-length") (parse-hdr-loop rest mode t seen (ph-add-clen ph v)))
-           (t (parse-hdr-loop rest mode t seen
-                (h2parsedheaders-with-headers ph (hdr-add (h2parsedheaders-headers ph) k v)))))))))
+           ((equal k "content-length") (parse-hdr-loop rest mode t seen (ph-add-clen ph v) frags))
+           (t (parse-hdr-loop rest mode t seen ph (hdr-frag-add frags k v))))))))
 
   ;; Apply the required pseudo-header rules once all fields of a block were validated.
   (def- finish-parsed-headers ((ph H2ParsedHeaders) (mode i64) (seen (map str bool))) -> H2ParsedHeaders
@@ -1566,7 +1624,7 @@
 
   ;; Validate a decoded header block for mode 0 (request), 1 (response), or 2 (trailers).
   (def- parse-header-block ((pairs (list (pair str str))) (mode i64)) -> H2ParsedHeaders
-    (parse-hdr-loop pairs mode nil (map) (make-h2parsedheaders "" "" "" "" "" -1 (map) -1)))
+    (parse-hdr-loop pairs mode nil (map) (make-h2parsedheaders "" "" "" "" "" -1 (map) -1) (map)))
 
   ;; Split s on LF bytes from i into a reversed list of pieces.
   (def- split-lf-loop ((s str) (i i64) (start i64) (n i64) (acc (list str))) -> (list str)

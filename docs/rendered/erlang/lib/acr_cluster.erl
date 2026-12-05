@@ -1,14 +1,17 @@
-% [Alien pure view (erlang) | 48 fns, 2 structs | 38 effectful]
+% [Alien pure view (erlang) | 62 fns, 3 structs | 47 effectful]
 % effects: spawn=4
 -module(acr_cluster).
 -export([demonitor_2/1, cluster_start/2, cluster_reg_pid/1, cluster_connect/5, cluster_register/3, cluster_whereis/2, cluster_unregister/2, cluster_nodes/1, cluster_stop/1, cluster_tls_listen/4, cluster_tls_port/1, cluster_tls_stop/1, cluster_tls_connect_pinned/4, cluster_tls_send/3, cluster_tls_close/1]).
--export_type([servicepid/0, namesnapshot/0, registrypid/0, tlscursor/0, registrynames/0, pendingpeer/0]).
+-export_type([servicepid/0, namesnapshot/0, registrypid/0, tlscursor/0, registrynames/0, pendingpeer/0, tlsaccfield/0, tlsaccmsg/0]).
 
 %% Handle to a running local ACR cluster registry node.
 -record(clusternode, {node_id, port, reg_pid}).
 
 %% Handle to a running TLS 1.3 encrypted inter-node RPC listener.
 -record(clustertlslistener, {lfd, port, cert_der, pub_key, srv_pid}).
+
+%% Track in-flight handshakes by fd and start time; index all worker connections in both directions.
+-record(tlsaccstate, {stop, hs, conns, fds, next_sweep}).
 
 %% Opaque handles in registry snapshots are monitored, not sent service messages.
 -type servicepid() :: pid().
@@ -31,6 +34,12 @@
 
 %% Hold the expected registry and its optional acknowledged name snapshot until commit.
 -type pendingpeer() :: {integer(), registrypid(), boolean(), namesnapshot()}.
+
+%% One field of an accept-actor list message: a tag, a socket handle, a worker pid, or a 'down reason.
+-type tlsaccfield() :: atom() | integer() | pid().
+
+%% Accept-actor mailbox protocol: 'stop, a completed handshake's fd, or a runtime (down pid reason) notice.
+-type tlsaccmsg() :: atom() | integer() | list(tlsaccfield()).
 
 % module acr_cluster
 
@@ -3853,29 +3862,248 @@ tls_conn_loop(Conn, Handler, Cursor) ->
             end
     end.
 
-%% Accept TLS 1.3 peer connections in a green actor loop and spawn a handler actor per tunnel.
-%% Continues accepting after client handshake failures (e.g. bad pin) and exits cleanly on 'stop or closed lfd.
+%% Bound on one accepted tunnel's TLS 1.3 server handshake, run in its own actor.
+% local
+% -spec tls_handshake_ms() -> integer().
+tls_handshake_ms() ->
+    10000.
+
+%% End-to-end handshake deadline checked on each acceptor sweep, including stalled handshake writes.
+% local
+% -spec tls_handshake_deadline_ns() -> integer().
+tls_handshake_deadline_ns() ->
+    15000000000.
+
+%% Maximum concurrent in-flight TLS handshakes per listener; further accepts are closed at once so a
+%% burst of stalled peers cannot exhaust the shared socket table or actor budget.
+% local
+% -spec tls_max_handshakes() -> integer().
+tls_max_handshakes() ->
+    64.
+
+%% Accept poll interval so handshake completions, deadlines, and 'stop are serviced while idle.
+% local
+% -spec tls_accept_poll_ms() -> integer().
+tls_accept_poll_ms() ->
+    1000.
+
+make_tlsaccstate(Stop, Hs, Conns, Fds, NextSweep) -> #tlsaccstate{stop = Stop, hs = Hs, conns = Conns, fds = Fds, next_sweep = NextSweep}.
+tlsaccstate_p(X) -> is_record(X, tlsaccstate).
+tlsaccstate_stop(#tlsaccstate{stop = Val}) -> Val.
+tlsaccstate_with_stop(Rec, Val) -> Rec#tlsaccstate{stop = Val}.
+tlsaccstate_hs(#tlsaccstate{hs = Val}) -> Val.
+tlsaccstate_with_hs(Rec, Val) -> Rec#tlsaccstate{hs = Val}.
+tlsaccstate_conns(#tlsaccstate{conns = Val}) -> Val.
+tlsaccstate_with_conns(Rec, Val) -> Rec#tlsaccstate{conns = Val}.
+tlsaccstate_fds(#tlsaccstate{fds = Val}) -> Val.
+tlsaccstate_with_fds(Rec, Val) -> Rec#tlsaccstate{fds = Val}.
+tlsaccstate_next_sweep(#tlsaccstate{next_sweep = Val}) -> Val.
+tlsaccstate_with_next_sweep(Rec, Val) -> Rec#tlsaccstate{next_sweep = Val}.
+
+%% Complete one accepted socket's TLS 1.3 handshake off the accept loop, report completion to the
+%% accept actor, then serve its frames (a failed handshake or an unreportable completion closes the fd).
 % local
 % !caps: (!io !fs-ro !actors !try !dyn)
-% -spec tls_accept_loop(integer(), string(), string(), fun((string()) -> string()), integer()) -> boolean().
-tls_accept_loop(Lfd, CertDer, PrivSeed, Handler, FastErrs) ->
-    StopMsg = receive AlMsg_1 -> AlMsg_1 after 0 -> nil end,
-    case ((is_list(StopMsg) andalso StopMsg =/= []) andalso (al_cdr(StopMsg) =:= stop)) of
+% -spec tls_handshake_conn(integer(), string(), string(), fun((string()) -> string()), pid()) -> boolean().
+tls_handshake_conn(Fd, CertDer, PrivSeed, Handler, Acceptor) ->
+    al_try(fun() -> Conn = acr_tls:acr_tls_accept_fd(Fd, CertDer, PrivSeed, tls_handshake_ms()),
+    case (Conn =:= nil orelse Conn =:= []) of
+        true -> nil;
+        false ->
+            (Acceptor ! Fd),
+            tls_conn_loop(Conn, Handler, ["" | 0])
+    end end),
+    acr_net:acr_tcp_close(Fd).
+
+%% Forget a worker after its socket was closed, including any occupied handshake slot.
+% local
+% -spec tls_acc_remove(tlsaccstate(), integer()) -> tlsaccstate().
+tls_acc_remove(St, Fd) ->
+    Conns = tlsaccstate_conns(St),
+    make_tlsaccstate(
+        tlsaccstate_stop(St),
+        maps:remove(Fd, tlsaccstate_hs(St)),
+        maps:remove(Fd, Conns),
+        maps:remove(maps:get(Fd, Conns, nil), tlsaccstate_fds(St)),
+        tlsaccstate_next_sweep(St)
+    ).
+
+%% Apply a stop, handshake completion, or worker exit; close the fd even on an abnormal exit.
+% local
+% !caps: !io
+% -spec tls_acc_apply(tlsaccstate(), tlsaccmsg()) -> tlsaccstate().
+tls_acc_apply(St, Msg) ->
+    case Msg of
+        stop -> tlsaccstate_with_stop(St, true);
+        [down, P, _] -> Fds = tlsaccstate_fds(St),
+        case (is_pid(P) andalso maps:is_key(P, Fds)) of
+            true ->
+                Fd = maps:get(P, Fds, nil),
+                acr_net:acr_tcp_close(Fd),
+                tls_acc_remove(St, Fd);
+            false -> St
+        end;
+        _ -> case is_number(Msg) of
+            true -> tlsaccstate_with_hs(St, maps:remove(Msg, tlsaccstate_hs(St)));
+            false -> St
+        end
+    end.
+
+%% Process messages until the mailbox empties or a stop arrives, including during accept backoff.
+% local
+% !caps: (!io !actors)
+% -spec tls_acc_drain(tlsaccstate(), integer()) -> tlsaccstate().
+tls_acc_drain(St, WaitMs) ->
+    case al_truthy(tlsaccstate_stop(St)) of
+        true -> St;
+        false ->
+            M = receive AlMsg_1 -> AlMsg_1 after WaitMs -> nil end,
+            case (is_list(M) andalso M =/= []) of
+                true -> tls_acc_drain(tls_acc_apply(St, al_cdr(M)), 0);
+                false -> St
+            end
+    end.
+
+%% Cancel a worker and close its generation-checked socket to wake any pending I/O.
+% local
+% !caps: (!io !actors)
+% -spec tls_close_worker(pid(), integer()) -> boolean().
+tls_close_worker(P, Fd) ->
+    acr_supervisor:exit_actor(P, kill),
+    acr_net:acr_tcp_close(Fd).
+
+%% Drop closed sockets even if a down notice was lost; cancel handshakes past the cutoff.
+% local
+% !caps: (!io !actors)
+% -spec tls_reap_conns(tlsaccstate(), list(integer()), integer()) -> tlsaccstate().
+tls_reap_conns(St, Ks, CutoffNs) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> St;
+        false ->
+            Fd = al_car(Ks),
+            Hs = tlsaccstate_hs(St),
+            St1 = case al_null(acr_net:acr_tcp_read_opt(Fd, 0, 0)) of
+                true -> tls_acc_remove(St, Fd);
+                false -> case (maps:is_key(Fd, Hs) andalso (maps:get(Fd, Hs, nil) =< CutoffNs)) of
+                    true -> tls_close_worker(maps:get(Fd, tlsaccstate_conns(St), nil), Fd),
+                    tls_acc_remove(St, Fd);
+                    false -> St
+                end
+            end,
+            tls_reap_conns(St1, al_cdr(Ks), CutoffNs)
+    end.
+
+%% Sweep at most once per poll interval, even while accepts are continuously ready.
+% local
+% !caps: (!io !actors)
+% -spec tls_reap_expired(tlsaccstate()) -> tlsaccstate().
+tls_reap_expired(St) ->
+    Now = sys_time_ns(),
+    case (Now < tlsaccstate_next_sweep(St)) of
+        true -> St;
+        false ->
+            tls_reap_conns(
+                tlsaccstate_with_next_sweep(St, al_wrap((Now + al_wrap((tls_accept_poll_ms() * 1000000))))),
+                maps:keys(tlsaccstate_conns(St)),
+                al_wrap((Now - tls_handshake_deadline_ns()))
+            )
+    end.
+
+%% Release all accepted sockets before the accept actor exits and notifies its stopper.
+% local
+% !caps: (!io !actors)
+% -spec tls_acc_shutdown(#{integer() => pid()}, list(integer())) -> boolean().
+tls_acc_shutdown(Conns, Ks) ->
+    case (Ks =:= nil orelse Ks =:= []) of
         true -> true;
         false ->
-            T0 = sys_time_ns(),
-            Conn = acr_tls:acr_tls_accept(Lfd, CertDer, PrivSeed, 60000),
-            case (not (Conn =:= nil orelse Conn =:= [])) of
+            Fd = al_car(Ks),
+            tls_close_worker(maps:get(Fd, Conns, nil), Fd),
+            tls_acc_shutdown(Conns, al_cdr(Ks))
+    end.
+
+%% Admit one accepted socket: close it when at the handshake cap or when spawning or monitoring its
+%% worker fails, otherwise start a gated, monitored handshake actor and record it.
+% local
+% !caps: (!io !fs-ro !actors !try !dyn)
+% -spec tls_admit(tlsaccstate(), integer(), string(), string(), fun((string()) -> string())) -> tlsaccstate().
+tls_admit(St, Fd, CertDer, PrivSeed, Handler) ->
+    case (al_len(tlsaccstate_hs(St)) >= tls_max_handshakes()) of
+        true ->
+            acr_net:acr_tcp_close(Fd),
+            St;
+        false ->
+            Me = self(),
+            Sr = al_try(fun() -> spawn(fun() -> al_apply(fun() -> receive AlMsg_1 -> AlMsg_1 end,
+    tls_handshake_conn(Fd, CertDer, PrivSeed, Handler, Me) end, nil) end) end),
+            case (not ((is_tuple(Sr) andalso element(1, Sr) =:= al_vec) andalso (al_at(Sr, 0) =:= ok))) of
                 true ->
-                    spawn(fun() -> al_apply(fun() -> tls_conn_loop(Conn, Handler, ["" | 0]) end, nil) end),
-                    tls_accept_loop(Lfd, CertDer, PrivSeed, Handler, 0);
+                    acr_net:acr_tcp_close(Fd),
+                    St;
                 false ->
-                    Stop2 = receive AlMsg_2 -> AlMsg_2 after 0 -> nil end,
-                    Elapsed = al_wrap((sys_time_ns() - T0)),
-                    case ((is_list(Stop2) andalso Stop2 =/= []) andalso (al_cdr(Stop2) =:= stop)) of
-                        true -> true;
+                    W = al_at(Sr, 1),
+                    Mr = al_try(fun() -> erlang:monitor(process, W),
+    (W ! go),
+    true end),
+                    case (not ((is_tuple(Mr) andalso element(1, Mr) =:= al_vec) andalso (al_at(Mr, 0) =:= ok))) of
+                        true ->
+                            acr_supervisor:exit_actor(W, kill),
+                            acr_net:acr_tcp_close(Fd),
+                            St;
+                        false ->
+                            make_tlsaccstate(
+                                nil,
+                                al_put(tlsaccstate_hs(St), Fd, sys_time_ns()),
+                                al_put(tlsaccstate_conns(St), Fd, W),
+                                al_put(tlsaccstate_fds(St), W, Fd),
+                                tlsaccstate_next_sweep(St)
+                            )
+                    end
+            end
+    end.
+
+%% Stop accepting first, then signal cancellation and close all admitted connections.
+% local
+% !caps: (!io !actors)
+% -spec tls_stop_acceptor(integer(), tlsaccstate()) -> boolean().
+tls_stop_acceptor(Lfd, St) ->
+    acr_net:acr_tcp_close(Lfd),
+    Conns = tlsaccstate_conns(St),
+    tls_acc_shutdown(Conns, maps:keys(Conns)).
+
+%% Accept TCP peer connections in a green actor loop and admit one handshake + handler actor per tunnel
+%% (at most tls-max-handshakes handshaking at once). Continues after handshake failures and exits on
+%% 'stop or a closed lfd after killing every connection; transient accept failures (EMFILE) back off
+%% after 8 fast errors, and a 'stop arriving during that backoff is never lost.
+% local
+% !caps: (!io !fs-ro !actors !try !dyn)
+% -spec tls_accept_loop(integer(), string(), string(), fun((string()) -> string()), integer(), tlsaccstate()) -> boolean().
+tls_accept_loop(Lfd, CertDer, PrivSeed, Handler, FastErrs, St0) ->
+    St = tls_acc_drain(St0, 0),
+    case al_truthy(tlsaccstate_stop(St)) of
+        true -> tls_stop_acceptor(Lfd, St);
+        false ->
+            Live = tls_reap_expired(St),
+            T0 = sys_time_ns(),
+            Fd = acr_net:acr_tcp_accept_opt(Lfd, tls_accept_poll_ms()),
+            St2 = tls_acc_drain(Live, 0),
+            Elapsed = al_wrap((sys_time_ns() - T0)),
+            case al_truthy(tlsaccstate_stop(St2)) of
+                true -> case (not (Fd =:= nil orelse Fd =:= [])) of
+                    true -> acr_net:acr_tcp_close(Fd);
+                    false -> nil
+                end,
+                tls_stop_acceptor(Lfd, St2);
+                false -> case al_null(acr_net:acr_tcp_read_opt(Lfd, 0, 0)) of
+                    true -> case (not (Fd =:= nil orelse Fd =:= [])) of
+                        true -> acr_net:acr_tcp_close(Fd);
+                        false -> nil
+                    end,
+                    tls_stop_acceptor(Lfd, St2);
+                    false -> case (not (Fd =:= nil orelse Fd =:= [])) of
+                        true -> tls_accept_loop(Lfd, CertDer, PrivSeed, Handler, 0, tls_admit(St2, Fd, CertDer, PrivSeed, Handler));
                         false -> case ((Elapsed < 5000000) andalso (FastErrs >= 8)) of
-                            true -> nil;
+                            true -> tls_accept_loop(Lfd, CertDer, PrivSeed, Handler, 0, tls_acc_drain(St2, 20));
                             false -> tls_accept_loop(
                                 Lfd,
                                 CertDer,
@@ -3884,10 +4112,12 @@ tls_accept_loop(Lfd, CertDer, PrivSeed, Handler, FastErrs) ->
                                 case (Elapsed < 5000000) of
                                     true -> al_wrap((FastErrs + 1));
                                     false -> 0
-                                end
+                                end,
+                                St2
                             )
                         end
                     end
+                end
             end
     end.
 
@@ -3903,14 +4133,12 @@ cluster_tls_listen(Port, CertDer, PrivSeed, Handler) ->
             Lr = acr_net:acr_tcp_listen(Port),
             Lfd = al_car(Lr),
             ActualPort = al_cdr(Lr),
-            Parent = self(),
-            Spid = spawn(fun() -> al_apply(fun() -> (Parent ! ['tls-ready', ActualPort]),
-    tls_accept_loop(Lfd, CertDer, PrivSeed, Handler, 0) end, nil) end),
-            receive
-                ['tls-ready', P] -> make_clustertlslistener(Lfd, P, CertDer, Pub, Spid)
-            after 5000 ->
-                acr_net:acr_tcp_close(Lfd),
-                error("cluster-tls-listen: startup timeout")
+            Sr = al_try(fun() -> spawn(fun() -> al_apply(fun() -> tls_accept_loop(Lfd, CertDer, PrivSeed, Handler, 0, make_tlsaccstate(nil, #{}, #{}, #{}, 0)) end, nil) end) end),
+            case (al_at(Sr, 0) =:= ok) of
+                true -> make_clustertlslistener(Lfd, ActualPort, CertDer, Pub, al_at(Sr, 1));
+                false ->
+                    acr_net:acr_tcp_close(Lfd),
+                    error("cluster-tls-listen: could not spawn acceptor")
             end
     end.
 
@@ -3919,12 +4147,19 @@ cluster_tls_listen(Port, CertDer, PrivSeed, Handler) ->
 cluster_tls_port(Listener) ->
     clustertlslistener_port(Listener).
 
-%% Stop a running ClusterTlsListener by signaling its accept actor and closing its listening socket.
-% !caps: (!io !actors)
+%% Stop the acceptor and close its sockets. Return nil if its exit is not confirmed within 5 s.
+% !caps: (!io !actors !try)
 % -spec cluster_tls_stop(clustertlslistener()) -> boolean().
 cluster_tls_stop(Listener) ->
-    (clustertlslistener_srv_pid(Listener) ! stop),
-    acr_net:acr_tcp_close(clustertlslistener_lfd(Listener)).
+    Spid = clustertlslistener_srv_pid(Listener),
+    erlang:monitor(process, Spid),
+    al_try(fun() -> (Spid ! stop) end),
+    acr_net:acr_tcp_close(clustertlslistener_lfd(Listener)),
+    receive
+        [down, P, Why] when (P =:= Spid) -> (not (Why =:= error))
+    after 5000 ->
+        nil
+    end.
 
 %% Open a TLS 1.3 encrypted inter-node tunnel pinned to the peer's 32-byte Ed25519 public key.
 %% Rejects any non-32-byte pin or mismatched server certificate key.

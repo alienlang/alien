@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 48 fns, 2 structs | 38 effectful]
+// [Alien pure view (ts) | 62 fns, 3 structs | 47 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -62,6 +62,8 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 import * as net from "./acr_net";
 
 import * as tls from "./acr_tls";
+
+import * as sup from "./acr_supervisor";
 
 export namespace acr_cluster {
   // export: clusternode, clustertlslistener, registrypid, demonitor, cluster-start, cluster-reg-pid, cluster-connect, cluster-register, cluster-whereis, cluster-unregister, cluster-nodes, cluster-stop, cluster-tls-listen, cluster-tls-port, cluster-tls-stop, cluster-tls-connect-pinned, cluster-tls-send, cluster-tls-close
@@ -945,37 +947,269 @@ export namespace acr_cluster {
     }
   }
 
+  /** Bound on one accepted tunnel's TLS 1.3 server handshake, run in its own actor. */
+  // local
+  function tlsHandshakeMs(): bigint {
+    return 10000n;
+  }
+
+  /** End-to-end handshake deadline checked on each acceptor sweep, including stalled handshake writes. */
+  // local
+  function tlsHandshakeDeadlineNs(): bigint {
+    return 15000000000n;
+  }
+
   /**
-   * Accept TLS 1.3 peer connections in a green actor loop and spawn a handler actor per tunnel.
-   * Continues accepting after client handshake failures (e.g. bad pin) and exits cleanly on 'stop or closed lfd.
+   * Maximum concurrent in-flight TLS handshakes per listener; further accepts are closed at once so a
+   * burst of stalled peers cannot exhaust the shared socket table or actor budget.
+   */
+  // local
+  function tlsMaxHandshakes(): bigint {
+    return 64n;
+  }
+
+  /** Accept poll interval so handshake completions, deadlines, and 'stop are serviced while idle. */
+  // local
+  function tlsAcceptPollMs(): bigint {
+    return 1000n;
+  }
+
+  /** One field of an accept-actor list message: a tag, a socket handle, a worker pid, or a 'down reason. */
+  export type TlsAccField = string | bigint | Pid<string>;
+
+  /** Accept-actor mailbox protocol: 'stop, a completed handshake's fd, or a runtime (down pid reason) notice. */
+  export type TlsAccMsg = string | bigint | readonly TlsAccField[];
+
+  /** Track in-flight handshakes by fd and start time; index all worker connections in both directions. */
+  export interface TlsAccState {
+    readonly stop: boolean;
+    readonly hs: ReadonlyMap<bigint, bigint>;
+    readonly conns: ReadonlyMap<bigint, Pid<string>>;
+    readonly fds: ReadonlyMap<Pid<string>, bigint>;
+    readonly nextSweep: bigint;
+  }
+
+  /**
+   * Complete one accepted socket's TLS 1.3 handshake off the accept loop, report completion to the
+   * accept actor, then serve its frames (a failed handshake or an unreportable completion closes the fd).
    */
   // local
   /** @caps (!io !fs-ro !actors !try !dyn) */
-  function tlsAcceptLoop(lfd: bigint, certDer: string, privSeed: string, handler: ((a0: string) => string), fastErrs: bigint): boolean {
-    const stopMsg = recvTimeout(0n);
-    if ((pairp(stopMsg) && al_eq(tail(stopMsg), sym("stop")))) {
-      return true;
-    } else {
-      const t0 = sysTimeNs();
-      const conn = tls.acrTlsAccept(lfd, certDer, privSeed, 60000n);
-      if ((!(conn === null))) {
-        spawn(
-          (() => {
-            return tlsConnLoop(conn, handler, cons("", 0n));
-          }),
-          null
-        );
-        return tlsAcceptLoop(lfd, certDer, privSeed, handler, 0n);
-      } else {
-        const stop2 = recvTimeout(0n);
-        const elapsed = al_wrap((sysTimeNs() - t0));
-        if ((pairp(stop2) && al_eq(tail(stop2), sym("stop")))) {
-          return true;
-        } else if (((elapsed < 5000000n) && (fastErrs >= 8n))) {
+  function tlsHandshakeConn(fd: bigint, certDer: string, privSeed: string, handler: ((a0: string) => string), acceptor: Pid<TlsAccMsg>): boolean {
+    xaTry(
+      (() => {
+        const conn = tls.acrTlsAcceptFd(fd, certDer, privSeed, tlsHandshakeMs());
+        if ((conn === null)) {
           return null;
         } else {
-          return tlsAcceptLoop(lfd, certDer, privSeed, handler, ((elapsed < 5000000n) ? al_wrap((fastErrs + 1n)) : 0n));
+          send(acceptor, fd);
+          return tlsConnLoop(conn, handler, cons("", 0n));
         }
+      })
+    );
+    return net.acrTcpClose(fd);
+  }
+
+  /** Forget a worker after its socket was closed, including any occupied handshake slot. */
+  // local
+  function tlsAccRemove(st: TlsAccState, fd: bigint): TlsAccState {
+    const conns = tlsaccstateConns(st);
+    return makeTlsaccstate(
+      tlsaccstateStop(st),
+      mapDel(tlsaccstateHs(st), fd),
+      mapDel(conns, fd),
+      mapDel(tlsaccstateFds(st), conns.get(fd)),
+      tlsaccstateNextSweep(st)
+    );
+  }
+
+  /** Apply a stop, handshake completion, or worker exit; close the fd even on an abnormal exit. */
+  // local
+  /** @caps !io */
+  function tlsAccApply(st: TlsAccState, msg: TlsAccMsg): TlsAccState {
+    const __xar_m = msg;
+    if ((__xar_m === sym("stop"))) {
+      return tlsaccstateWithStop(st, true);
+    }
+    if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+      const p = head(tail(__xar_m));
+      const fds = tlsaccstateFds(st);
+      if ((al_truthy(pidp(p)) && fds.has(p))) {
+        const fd = fds.get(p);
+        net.acrTcpClose(fd);
+        return tlsAccRemove(st, fd);
+      } else {
+        return st;
+      }
+    }
+    if (numberp(msg)) {
+      return tlsaccstateWithHs(st, mapDel(tlsaccstateHs(st), msg));
+    } else {
+      return st;
+    }
+  }
+
+  /** Process messages until the mailbox empties or a stop arrives, including during accept backoff. */
+  // local
+  /** @caps (!io !actors) */
+  function tlsAccDrain(st: TlsAccState, waitMs: bigint): TlsAccState {
+    if (al_truthy(tlsaccstateStop(st))) {
+      return st;
+    } else {
+      const m = recvTimeout(waitMs);
+      if (pairp(m)) {
+        return tlsAccDrain(tlsAccApply(st, tail(m)), 0n);
+      } else {
+        return st;
+      }
+    }
+  }
+
+  /** Cancel a worker and close its generation-checked socket to wake any pending I/O. */
+  // local
+  /** @caps (!io !actors) */
+  function tlsCloseWorker(p: Pid<string>, fd: bigint): boolean {
+    sup.exitActor(p, sym("kill"));
+    return net.acrTcpClose(fd);
+  }
+
+  /** Drop closed sockets even if a down notice was lost; cancel handshakes past the cutoff. */
+  // local
+  /** @caps (!io !actors) */
+  function tlsReapConns(st: TlsAccState, ks: readonly bigint[], cutoffNs: bigint): TlsAccState {
+    if ((ks === null)) {
+      return st;
+    } else {
+      const fd = head(ks);
+      const hs = tlsaccstateHs(st);
+      const st1 = ((net.acrTcpReadOpt(fd, 0n, 0n) === null) ? tlsAccRemove(st, fd) : ((hs.has(fd) && (hs.get(fd) <= cutoffNs)) ? (() => {
+        tlsCloseWorker(tlsaccstateConns(st).get(fd), fd);
+        return tlsAccRemove(st, fd);
+      })() : st));
+      return tlsReapConns(st1, tail(ks), cutoffNs);
+    }
+  }
+
+  /** Sweep at most once per poll interval, even while accepts are continuously ready. */
+  // local
+  /** @caps (!io !actors) */
+  function tlsReapExpired(st: TlsAccState): TlsAccState {
+    const now = sysTimeNs();
+    if ((now < tlsaccstateNextSweep(st))) {
+      return st;
+    } else {
+      return tlsReapConns(tlsaccstateWithNextSweep(st, al_wrap((now + al_wrap((tlsAcceptPollMs() * 1000000n))))), mapKeys(tlsaccstateConns(st)), al_wrap((now - tlsHandshakeDeadlineNs())));
+    }
+  }
+
+  /** Release all accepted sockets before the accept actor exits and notifies its stopper. */
+  // local
+  /** @caps (!io !actors) */
+  function tlsAccShutdown(conns: ReadonlyMap<bigint, Pid<string>>, ks: readonly bigint[]): boolean {
+    if ((ks === null)) {
+      return true;
+    } else {
+      const fd = head(ks);
+      tlsCloseWorker(conns.get(fd), fd);
+      return tlsAccShutdown(conns, tail(ks));
+    }
+  }
+
+  /**
+   * Admit one accepted socket: close it when at the handshake cap or when spawning or monitoring its
+   * worker fails, otherwise start a gated, monitored handshake actor and record it.
+   */
+  // local
+  /** @caps (!io !fs-ro !actors !try !dyn) */
+  function tlsAdmit(st: TlsAccState, fd: bigint, certDer: string, privSeed: string, handler: ((a0: string) => string)): TlsAccState {
+    if ((al_len(tlsaccstateHs(st)) >= tlsMaxHandshakes())) {
+      net.acrTcpClose(fd);
+      return st;
+    } else {
+      const me: Pid<TlsAccMsg> = self();
+      const sr = xaTry(
+        (() => {
+          return spawn(
+            (() => {
+              recv();
+              return tlsHandshakeConn(fd, certDer, privSeed, handler, me);
+            }),
+            null
+          );
+        })
+      );
+      if ((!(vecp(sr) && al_eq(al_at(sr, 0n), sym("ok"))))) {
+        net.acrTcpClose(fd);
+        return st;
+      } else {
+        const w: Pid<string> = al_at(sr, 1n);
+        const mr = xaTry(
+          (() => {
+            monitor(w);
+            send(w, sym("go"));
+            return true;
+          })
+        );
+        if ((!(vecp(mr) && al_eq(al_at(mr, 0n), sym("ok"))))) {
+          sup.exitActor(w, sym("kill"));
+          net.acrTcpClose(fd);
+          return st;
+        } else {
+          return makeTlsaccstate(
+            null,
+            mapPut(tlsaccstateHs(st), fd, sysTimeNs()),
+            mapPut(tlsaccstateConns(st), fd, w),
+            mapPut(tlsaccstateFds(st), w, fd),
+            tlsaccstateNextSweep(st)
+          );
+        }
+      }
+    }
+  }
+
+  /** Stop accepting first, then signal cancellation and close all admitted connections. */
+  // local
+  /** @caps (!io !actors) */
+  function tlsStopAcceptor(lfd: bigint, st: TlsAccState): boolean {
+    net.acrTcpClose(lfd);
+    const conns = tlsaccstateConns(st);
+    return tlsAccShutdown(conns, mapKeys(conns));
+  }
+
+  /**
+   * Accept TCP peer connections in a green actor loop and admit one handshake + handler actor per tunnel
+   * (at most tls-max-handshakes handshaking at once). Continues after handshake failures and exits on
+   * 'stop or a closed lfd after killing every connection; transient accept failures (EMFILE) back off
+   * after 8 fast errors, and a 'stop arriving during that backoff is never lost.
+   */
+  // local
+  /** @caps (!io !fs-ro !actors !try !dyn) */
+  function tlsAcceptLoop(lfd: bigint, certDer: string, privSeed: string, handler: ((a0: string) => string), fastErrs: bigint, st0: TlsAccState): boolean {
+    const st = tlsAccDrain(st0, 0n);
+    if (al_truthy(tlsaccstateStop(st))) {
+      return tlsStopAcceptor(lfd, st);
+    } else {
+      const live = tlsReapExpired(st);
+      const t0 = sysTimeNs();
+      const fd = net.acrTcpAcceptOpt(lfd, tlsAcceptPollMs());
+      const st2 = tlsAccDrain(live, 0n);
+      const elapsed = al_wrap((sysTimeNs() - t0));
+      if (al_truthy(tlsaccstateStop(st2))) {
+        if ((!(fd === null))) {
+          net.acrTcpClose(fd);
+        }
+        return tlsStopAcceptor(lfd, st2);
+      } else if ((net.acrTcpReadOpt(lfd, 0n, 0n) === null)) {
+        if ((!(fd === null))) {
+          net.acrTcpClose(fd);
+        }
+        return tlsStopAcceptor(lfd, st2);
+      } else if ((!(fd === null))) {
+        return tlsAcceptLoop(lfd, certDer, privSeed, handler, 0n, tlsAdmit(st2, fd, certDer, privSeed, handler));
+      } else if (((elapsed < 5000000n) && (fastErrs >= 8n))) {
+        return tlsAcceptLoop(lfd, certDer, privSeed, handler, 0n, tlsAccDrain(st2, 20n));
+      } else {
+        return tlsAcceptLoop(lfd, certDer, privSeed, handler, ((elapsed < 5000000n) ? al_wrap((fastErrs + 1n)) : 0n), st2);
       }
     }
   }
@@ -993,25 +1227,21 @@ export namespace acr_cluster {
       const lr = net.acrTcpListen(port);
       const lfd = head(lr);
       const actualPort = tail(lr);
-      const parent = self();
-      const spid = spawn(
+      const sr = xaTry(
         (() => {
-          send(parent, [sym("tls-ready"), actualPort]);
-          return tlsAcceptLoop(lfd, certDer, privSeed, handler, 0n);
-        }),
-        null
+          return spawn(
+            (() => {
+              return tlsAcceptLoop(lfd, certDer, privSeed, handler, 0n, makeTlsaccstate(null, new Map(), new Map(), new Map(), 0n));
+            }),
+            null
+          );
+        })
       );
-      const __xar_msg = recvTimeout(5000n); // recv-match
-      if (__xar_msg === null) {
-        net.acrTcpClose(lfd);
-        throw new Error("cluster-tls-listen: startup timeout");
+      if (al_eq(al_at(sr, 0n), sym("ok"))) {
+        return makeClustertlslistener(lfd, actualPort, certDer, pub, al_at(sr, 1n));
       } else {
-        const __xar_m = __xar_msg[1];
-        if ((isPair(__xar_m) && (head(__xar_m) === sym("tls-ready")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
-          const p = head(tail(__xar_m));
-          return makeClustertlslistener(lfd, p, certDer, pub, spid);
-        }
-        return null;
+        net.acrTcpClose(lfd);
+        throw new Error("cluster-tls-listen: could not spawn acceptor");
       }
     }
   }
@@ -1021,11 +1251,31 @@ export namespace acr_cluster {
     return clustertlslistenerPort(listener);
   }
 
-  /** Stop a running ClusterTlsListener by signaling its accept actor and closing its listening socket. */
-  /** @caps (!io !actors) */
+  /** Stop the acceptor and close its sockets. Return nil if its exit is not confirmed within 5 s. */
+  /** @caps (!io !actors !try) */
   export function clusterTlsStop(listener: ClusterTlsListener): boolean {
-    send(clustertlslistenerSrvPid(listener), sym("stop"));
-    return net.acrTcpClose(clustertlslistenerLfd(listener));
+    const spid = clustertlslistenerSrvPid(listener);
+    monitor(spid);
+    xaTry(
+      (() => {
+        return send(spid, sym("stop"));
+      })
+    );
+    net.acrTcpClose(clustertlslistenerLfd(listener));
+    const __xar_msg = recvTimeout(5000n); // recv-match
+    if (__xar_msg === null) {
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const p = head(tail(__xar_m));
+        const why = head(tail(tail(__xar_m)));
+        if (al_equal(p, spid)) {
+          return al_bool((!(al_eq(why, sym("error")))));
+        }
+      }
+      return null;
+    }
   }
 
   /**
