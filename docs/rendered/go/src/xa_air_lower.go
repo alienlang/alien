@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 918 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 917 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1846,6 +1846,8 @@ func xaAirLInferCallRetcnt(hn any, env any, fnRetMap any) any {
 	rc := func() any { if (alTruthy(aliasP) || alTruthy(lexicalP) || (name == nil)) { return nil }; return xaAirLRetcntGet(name, fnRetMap) }()
 	if (!(rc == nil)) {
 		return rc
+	} else if ((!alTruthy(lexicalP)) && alEqual(name, "ffi-f64-dot-norm-ptr")) {
+		return 2
 	} else if ((name == nil) || alTruthy(lexicalP) || alEqual(name, "funcall") || alEqual(name, "apply")) {
 		return -1
 	} else {
@@ -1866,6 +1868,8 @@ func xaAirLInferCallRetcntArgs(hn any, args any, env any, fnRetMap any) any {
 	rc := func() any { if (alTruthy(aliasP) || alTruthy(lexicalP) || (name == nil)) { return nil }; return xaAirLRetcntGet(name, fnRetMap) }()
 	if (!(rc == nil)) {
 		return rc
+	} else if ((!alTruthy(lexicalP)) && alEqual(name, "ffi-f64-dot-norm-ptr")) {
+		return 2
 	} else if ((!alTruthy(lexicalP)) && (alEqual(name, "funcall") || alEqual(name, "apply"))) {
 		if (pairp(args) &&
 			symbolp(alHead(args)) &&
@@ -1880,6 +1884,8 @@ func xaAirLInferCallRetcntArgs(hn any, args any, env any, fnRetMap any) any {
 				return -1
 			} else if ((!alTruthy(tAlias)) && alTruthy(xaAirLRetcntHasP(tBase, fnRetMap))) {
 				return xaAirLRetcntGet(tBase, fnRetMap)
+			} else if alEqual(tBase, "ffi-f64-dot-norm-ptr") {
+				return 2
 			} else if alTruthy(xaAirLBuiltinSymP(tBase)) {
 				return 1
 			} else {
@@ -3195,6 +3201,10 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{2, 2, "rt_ffi_read_i64_vec", "ffi"}
 	} else if alEqual(hn, "ffi-write-i64-vec") {
 		return []any{3, 3, "rt_ffi_write_i64_vec", "ffi"}
+	} else if alEqual(hn, "ffi-f64-dot-ptr") {
+		return []any{3, 3, "rt_ffi_f64_dot_ptr", "ffi"}
+	} else if alEqual(hn, "ffi-f64-dot-norm-ptr") {
+		return []any{3, 3, "rt_ffi_f64_dot_norm_ptr", "ffi"}
 	} else if alEqual(hn, "cli-args") {
 		return []any{0, 0, "rt_b_cli_args", "io"}
 	} else if alEqual(hn, "append-file") {
@@ -5507,9 +5517,12 @@ func xaAirLFinishArgs(tag any, data any, vnames any, env any, kstk any, st any) 
 		xattrs := xaAirLNthOrNil(data, 4)
 		attrs := func() any { if (cap_2 == nil) { return xattrs }; return alCons([]any{"cap", cap_2}, xattrs) }()
 		st1 := func() any { if (cap_2 == nil) { return st }; return xaAirLStAddCap(st, xaAirCapBit(cap_2)) }()
-		mvRtP := (alEqual(rtName, "rt_b_apply") || alEqual(rtName, "rt_b_funcall"))
+		mvRtP := (alEqual(rtName, "rt_b_apply") ||
+			alEqual(rtName, "rt_b_funcall") ||
+			alEqual(rtName, "rt_ffi_f64_dot_norm_ptr"))
 		rcnt := xaAirLStRetcnt(st1)
-		effMv := func() any { if (alTruthy(inTail) && (xaAirLRetcntCapacity(rcnt) > wantMv)) { return xaAirLRetcntCapacity(rcnt) }; return wantMv }()
+		effMv0 := func() any { if (alTruthy(inTail) && (xaAirLRetcntCapacity(rcnt) > wantMv)) { return xaAirLRetcntCapacity(rcnt) }; return wantMv }()
+		effMv := func() any { if (alEqual(rtName, "rt_ffi_f64_dot_norm_ptr") && (effMv0 < 2)) { return 2 }; return effMv0 }()
 		callArgs := alCons([]any{alSym("imm-sym"), rtName}, xaAirLMapVars(vnames, nil))
 		tg := xaAirLTailRetguardKind(st1)
 		tgOk := ((tg == nil) || stringp(tg))
@@ -20582,124 +20595,6 @@ func xaAirH2lEmitPackedSet(rtn any, args any, dst any, st any) any {
 	return xaAirH2lOpenBlk(alHead(join), []any{[]any{dst, "val", nil}}, nil, s10)
 }
 
-// Inline certified affine `strbuf-push-byte!` updates for nursery-resident builders with spare capacity.
-// Old-space, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
-// local
-func xaAirH2lEmitStrbufPushByte(args any, kf any, dst any, st any) any {
-	sbOp := nth(1, args)
-	bOp := nth(2, args)
-	src := xaAirH2lStSrc(st)
-	slow := xaAirH2lFreshBlk(st)
-	fail := alHead(slow)
-	join := xaAirH2lFreshBlk(alTail(slow))
-	sbm := xaAirH2lEmitFresh(
-		"i64",
-		"l.tc.load",
-		[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("imm-sym"), "sandbox"}},
-		alTail(join),
-	)
-	s0 := xaAirH2lGuard(
-		"l.ne",
-		[]any{[]any{alSym("var"), alHead(sbm)}, []any{alSym("imm-i"), 2}},
-		fail,
-		src,
-		alTail(sbm),
-	)
-	s1 := xaAirH2lEmitSubtagGuard(sbOp, 208, fail, src, s0)
-	s2 := func() any { if alTruthy(kf) { return s1 }; return xaAirH2lEmitFixGuard(bOp, fail, src, s1) }()
-	vw := xaAirH2lEmitFresh("i64", "l.val.bits", []any{sbOp}, s2)
-	obj := xaAirH2lEmitFresh(
-		"i64",
-		"l.sub",
-		[]any{[]any{alSym("var"), alHead(vw)}, []any{alSym("imm-i"), 5}},
-		alTail(vw),
-	)
-	owner := xaAirH2lEmitFresh(
-		"i64",
-		"call.rt",
-		[]any{[]any{alSym("imm-sym"), "rt_w1d_in_nursery"}, []any{alSym("var"), alHead(obj)}},
-		alTail(obj),
-	)
-	s3 := xaAirH2lGuard(
-		"l.ne",
-		[]any{[]any{alSym("var"), alHead(owner)}, []any{alSym("imm-i"), 0}},
-		fail,
-		src,
-		alTail(owner),
-	)
-	nr := xaAirH2lEmitFresh(
-		"i64",
-		"l.load",
-		[]any{[]any{alSym("imm-type"), "i64"}, sbOp, []any{alSym("imm-i"), 3}},
-		s3,
-	)
-	capr := xaAirH2lEmitFresh(
-		"i64",
-		"l.load",
-		[]any{[]any{alSym("imm-type"), "i64"}, sbOp, []any{alSym("imm-i"), 11}},
-		alTail(nr),
-	)
-	s4 := xaAirH2lGuard(
-		"l.ult",
-		[]any{[]any{alSym("var"), alHead(nr)}, []any{alSym("var"), alHead(capr)}},
-		fail,
-		src,
-		alTail(capr),
-	)
-	bw := xaAirH2lEmitFresh("i64", "l.val.bits", []any{bOp}, s4)
-	raw := xaAirH2lEmitFresh(
-		"i64",
-		"l.sar",
-		[]any{[]any{alSym("var"), alHead(bw)}, []any{alSym("imm-i"), 3}},
-		alTail(bw),
-	)
-	b8 := xaAirH2lEmitFresh(
-		"i8",
-		"l.trunc",
-		[]any{[]any{alSym("imm-type"), "i8"}, []any{alSym("var"), alHead(raw)}},
-		alTail(raw),
-	)
-	s5 := xaAirH2lEmitFacts(
-		nil,
-		"l.storex",
-		[]any{
-			[]any{alSym("imm-type"), "i8"},
-			sbOp,
-			[]any{alSym("var"), alHead(nr)},
-			[]any{alSym("imm-i"), 1},
-			[]any{alSym("imm-i"), 19},
-			[]any{alSym("var"), alHead(b8)},
-		},
-		nil,
-		nil,
-		alTail(b8),
-	)
-	n1 := xaAirH2lEmitFresh(
-		"i64",
-		"l.add",
-		[]any{[]any{alSym("var"), alHead(nr)}, []any{alSym("imm-i"), 1}},
-		s5,
-	)
-	s6 := xaAirH2lEmitFacts(
-		nil,
-		"l.store",
-		[]any{
-			[]any{alSym("imm-type"), "i64"},
-			sbOp,
-			[]any{alSym("imm-i"), 3},
-			[]any{alSym("var"), alHead(n1)},
-		},
-		nil,
-		nil,
-		alTail(n1),
-	)
-	s7 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(join), []any{xaAirVOpArg1(sbOp)}, src), s6)
-	s8 := xaAirH2lOpenBlk(fail, nil, []any{"cold"}, s7)
-	ret := xaAirH2lEmitFresh("val", "call.rt", args, s8)
-	s9 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(join), []any{alHead(ret)}, src), alTail(ret))
-	return xaAirH2lOpenBlk(alHead(join), []any{[]any{dst, "val", nil}}, nil, s9)
-}
-
 // Lower a length read whose exact value a dominating fact proved (a `len == N` guard edge, or an
 // `h.vec.new` of `N` elements) as that fixnum constant: no header load at all. Alien vectors never change
 // length, so the fact holds for every later read of the same value.
@@ -23803,25 +23698,6 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 			alEqual(xaAirVOpType(nth(2, args), valtbl), "val") &&
 			alEqual(xaAirVOpType(nth(3, args), valtbl), "val")) {
 			return xaAirH2lEmitPackedSet(cname, args, dst, st0)
-		} else if (alEqual(cname, "rt_fbip_strbuf_push_byte") &&
-			(!(dst == nil)) &&
-			(xaListLen(args) == 3) &&
-			alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
-			alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
-			alEqual(xaAirVOpType(nth(2, args), valtbl), "val")) {
-			bOp := nth(2, args)
-			kf := alOr(
-				alEqual(ak2, "fix"),
-				func() any {
-					return alOr(
-						xaAirH2lOpIsKindP(bOp, kmap, "fix"),
-						func() any {
-							return xaAirH2lOpKnownFixP(bOp, valtbl, blocks)
-						},
-					)
-				},
-			)
-			return xaAirH2lEmitStrbufPushByte(args, kf, dst, st0)
 		} else if (alEqual(cname, "rt_b_bytes_u32_at") &&
 			(xaListLen(args) == 3) &&
 			alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
