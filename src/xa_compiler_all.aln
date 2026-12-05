@@ -32932,7 +32932,9 @@
          (cond
            ((and (equal cname "rt_b_numberp") (fx= (xa-list-len args) 2)
                  (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
-            (xa-air-h2l-emit-numberp (nth 1 args) dst st0))
+            (if (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks)
+              (xa-air-h2l-emit-dst dst "val" "h.const" (list (list 'imm-t)) nil st0)
+              (xa-air-h2l-emit-numberp (nth 1 args) dst st0)))
            ((and (not (null dst)) (not (null (xa-air-h2l-vs-len-known dst st0)))
                  (or (xa-air-h2l-vs-tlen-rt-p cname) (equal cname "rt_b_len"))
                  (fx= (xa-list-len args) 2))
@@ -127306,6 +127308,16 @@ WE U2 ^ !WE0 xA8w
     ;; syscall (preserves r10, xmm0..7)
     (cons (list 0 ldone))))
 
+;; Count GPR and FPR argument slots required by an export-c parameter list, returning (ngpr . nfpr).
+(def xa-be-x64-tramp-count-args (params gi fi)
+  (if (null params)
+    (cons gi fi)
+    (let* ((p (car params))
+           (fty (if (pairp p) (str (cdr p)) (str p))))
+      (if (or (equal fty "f64") (equal fty "f32"))
+        (xa-be-x64-tramp-count-args (cdr params) gi (fx+ fi 1))
+        (xa-be-x64-tramp-count-args (cdr params) (fx+ gi 1) fi)))))
+
 ;; Save only the incoming C GPR argument registers (0..ngpr-1) into [rsp + 0..40].
 (def xa-be-x64-tramp-save-gprs (i n acc)
   (if (fx>= i n)
@@ -127376,6 +127388,89 @@ WE U2 ^ !WE0 xA8w
            (xa-be-x64-tramp-leaf-tag-args (cdr params) (fx+ gi 1))))
         (t (error (cat "xa-be-x64-tramp-leaf-tag-args: unsupported type: " fty)))))))
 
+;; Emit argument marshaling from C-side save block [outer_c_rsp + ...] into counted GC slots [rbp - 16 - idx*8],
+;; inlining the 61-bit fixnum fast path for i64/u64/c-ptr arguments.
+(def xa-be-x64-tramp-marshal-args (params idx gi fi outer-off c-sym acc)
+  (if (null params)
+    acc
+    (let* ((p (car params))
+           (fty (if (pairp p) (str (cdr p)) (str p)))
+           (gc-off (fx- -16 (fx* idx 8)))
+           (a0 (cons (list 2 10 5 outer-off) acc))) ;; r10 = outer_c_rsp
+      (cond
+        ((equal fty "i64")
+         (let ((l-dn (cat ".Ltramp_ai64_" (cat c-sym (cat "_" (str idx))))))
+           (->> a0
+             (cons (list 2 7 10 (fx* gi 8)))
+             (cons (list 1 0 7))
+             (cons (list 34 0 3))
+             (cons (list 1 11 0))
+             (cons (list 36 11 3))
+             (cons (list 22 7 11))
+             (cons (list 5 "e" l-dn))
+             (cons (list 9 "rt_ffi_i64_to_val"))
+             (cons (list 0 l-dn))
+             (cons (list 3 5 gc-off 0))
+             (xa-be-x64-tramp-marshal-args (cdr params) (fx+ idx 1) (fx+ gi 1) fi outer-off c-sym))))
+        ((or (equal fty "u64") (equal fty "c-ptr"))
+         (let ((l-dn (cat ".Ltramp_au64_" (cat c-sym (cat "_" (str idx))))))
+           (->> a0
+             (cons (list 2 7 10 (fx* gi 8)))
+             (cons (list 1 11 7))
+             (cons (list 35 11 60))
+             (cons (list 1 0 7))
+             (cons (list 34 0 3))
+             (cons (list 28 11 11))
+             (cons (list 5 "e" l-dn))
+             (cons (list 9 "rt_ffi_u64_to_val"))
+             (cons (list 0 l-dn))
+             (cons (list 3 5 gc-off 0))
+             (xa-be-x64-tramp-marshal-args (cdr params) (fx+ idx 1) (fx+ gi 1) fi outer-off c-sym))))
+        ((equal fty "i32")
+         (->> a0
+           (cons (list 2 0 10 (fx* gi 8)))
+           (cons (list 145 32 0 0))
+           (cons (list 34 0 3))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args (cdr params) (fx+ idx 1) (fx+ gi 1) fi outer-off c-sym)))
+        ((equal fty "u32")
+         (->> a0
+           (cons (list 2 0 10 (fx* gi 8)))
+           (cons (list 56 0 0))
+           (cons (list 34 0 3))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args (cdr params) (fx+ idx 1) (fx+ gi 1) fi outer-off c-sym)))
+        ((equal fty "bool")
+         (->> a0
+           (cons (list 38 0 10 (fx* gi 8)))
+           (cons (list 141 0))
+           (cons (list 10 0 0))
+           (cons (list 4 11 7))
+           (cons (list 16 10 "rt_val_t"))
+           (cons (list 76 "ne" 11 10))
+           (cons (list 3 5 gc-off 11))
+           (xa-be-x64-tramp-marshal-args (cdr params) (fx+ idx 1) (fx+ gi 1) fi outer-off c-sym)))
+        ((equal fty "f64")
+         (->> a0
+           (cons (list 95 0 10 (fx+ 48 (fx* fi 8))))
+           (cons (list 9 "rt_ffi_box_f64"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args (cdr params) (fx+ idx 1) gi (fx+ fi 1) outer-off c-sym)))
+        ((equal fty "f32")
+         (->> a0
+           (cons (list 114 0 10 (fx+ 48 (fx* fi 8))))
+           (cons (list 116 0 0))
+           (cons (list 9 "rt_ffi_box_f64"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args (cdr params) (fx+ idx 1) gi (fx+ fi 1) outer-off c-sym)))
+        ((equal fty "c-str")
+         (->> a0
+           (cons (list 2 7 10 (fx* gi 8)))
+           (cons (list 9 "rt_ffi_cstr_to_val"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args (cdr params) (fx+ idx 1) (fx+ gi 1) fi outer-off c-sym)))
+        (t (error (cat "xa-be-x64-emit-export-c-tramp: unsupported FFI param type: " fty)))))))
+
 ;; Load marshaled Alien val arguments from GC slots [rbp - 16 - idx*8] into Alien SysV GPR arg registers (and gs:[512..] if >6 args).
 (def xa-be-x64-tramp-load-alien-args (idx n acc)
   (if (fx>= idx n)
@@ -127394,11 +127489,11 @@ WE U2 ^ !WE0 xA8w
             (xa-be-x64-tramp-load-alien-args (fx+ idx 1) n)))))))
 
 ;; Emit return-value unmarshaling from GC slot [rbp - 16] into C-side save slot [outer_c_rsp + 0],
-;; inlining the fixnum fast path for i64/int/u64/c-ptr returns.
+;; inlining the fixnum fast path for i64/u64/c-ptr returns.
 (def xa-be-x64-tramp-unmarshal-ret (ret-ty outer-off c-sym acc)
   (cond
     ((equal ret-ty "void") acc)
-    ((or (equal ret-ty "i64") (equal ret-ty "int"))
+    ((equal ret-ty "i64")
      (let ((l-sl (cat ".Ltramp_ri64s_" c-sym))
            (l-dn (cat ".Ltramp_ri64d_" c-sym)))
        (->> acc
@@ -127469,14 +127564,320 @@ WE U2 ^ !WE0 xA8w
        (cons (list 115 10 0 0))))
     (t (error (cat "xa-be-x64-emit-export-c-tramp: unsupported FFI return type: " ret-ty)))))
 
-;; Emit SysV gs: x86-64 C-ABI export trampoline IR by delegating to the unified FFI v2 trampoline.
+;; Emit the legacy v1 x86-64 C-ABI export trampoline IR (non-reentrant fast path when TC[70040] == TC[70072] == 0,
+;; inline TC[70064] cleanup guard); only the WS-3 structural IR test calls it: relocatable objects use
+;; xa-be-x64-emit-export-c-tramps-td (FFI v2 trampolines plus the verified TC-free leaf entry).
 (def xa-be-x64-emit-export-c-tramp-lbl-opts (export-decl lib-pfx alien-fn-lbl)
-  (xa-be-x64-emit-export-c-tramp-sysv-v2
-    (xa-ffi-exp-c-sym export-decl)
-    (if (stringp alien-fn-lbl) alien-fn-lbl (str (xa-ffi-exp-alien-fn export-decl)))
-    (xa-ffi-exp-params export-decl)
-    (str (xa-ffi-exp-ret export-decl))
-    nil))
+  (let* ((c-sym (xa-ffi-exp-c-sym export-decl))
+         (alien-fn (if (stringp alien-fn-lbl) alien-fn-lbl (str (xa-ffi-exp-alien-fn export-decl))))
+         (params (xa-ffi-exp-params export-decl))
+         (ret-ty (str (xa-ffi-exp-ret export-decl)))
+         (nparams (xa-list-len params))
+         (arg-cnts (xa-be-x64-tramp-count-args params 0 0))
+         (ngpr (car arg-cnts))
+         (nfpr (cdr arg-cnts))
+         (m-slots (if (fx> nparams 0) nparams 1))
+         (base-off (fx- -16 (fx* m-slots 8)))
+         (outer-off (fx- base-off 120))
+         (raw-frame (fx+ (fx* m-slots 8) 128))
+         (frame-sz (if (fx= (fxand raw-frame 15) 0) raw-frame (fx+ raw-frame 8)))
+         (fp-ret-p (or (equal ret-ty "f64") (equal ret-ty "f32")))
+         (tc-offs '(208 63392 320 504 344 352 360 376 384 392 65496 200 216 224 70064))
+         (l-fail (cat ".Ltramp_fail_" c-sym))
+         (l-reent-in (cat ".Ltramp_rin_" c-sym))
+         (l-body (cat ".Ltramp_body_" c-sym))
+         (l-clr-f (cat ".Ltramp_clrf_" c-sym))
+         (l-clr-r (cat ".Ltramp_clrr_" c-sym))
+         (l-cln-f (cat ".Ltramp_clnf_" c-sym))
+         (l-cln-r (cat ".Ltramp_clnr_" c-sym))
+         (l-clr-exf (cat ".Ltramp_cexf_" c-sym))
+         (l-clr-exr (cat ".Ltramp_cexr_" c-sym))
+         (l-reent-ex (cat ".Ltramp_rex_" c-sym))
+         (l-epi-ok (cat ".Ltramp_epok_" c-sym))
+         (l-catch-f (cat ".Ltramp_catf_" c-sym))
+         (l-catch-r (cat ".Ltramp_catr_" c-sym))
+         (l-epi-er (cat ".Ltramp_eper_" c-sym))
+         (l-pr-ok (cat ".Ltramp_prok_" c-sym))
+         (l-dn-ok (cat ".Ltramp_dnok_" c-sym))
+         (l-pr-er (cat ".Ltramp_prer_" c-sym))
+         (l-dn-er (cat ".Ltramp_dner_" c-sym))
+         (l-cb-zero (cat ".Ltramp_cbz_" c-sym))
+         (l-cb-chk (cat ".Ltramp_cbc_" c-sym))
+         (l-cb-push (cat ".Ltramp_cbp_" c-sym))
+         ;; General C prologue: save callee-saved regs + only used C arg regs, acquire TC via rt_lib_enter
+         (a0-pre (->> (list (list 0 c-sym))
+                   (cons (list 18 3)) (cons (list 18 5)) (cons (list 18 12))
+                   (cons (list 18 13)) (cons (list 18 14)) (cons (list 18 15))
+                   (cons (list 12 4 152))))
+         (a0-g (xa-be-x64-tramp-save-gprs 0 (if (fx> ngpr 6) 6 ngpr) a0-pre))
+         (a0-f (xa-be-x64-tramp-save-fprs 0 (if (fx> nfpr 8) 8 nfpr) a0-g))
+         (a0 (cons (list 9 "rt_lib_enter") a0-f))
+         (a1 (->> a0
+               (cons (list 10 0 0))
+               (cons (list 5 "e" l-fail))
+               ;; Save old_gs (rdx), tc (rax), prev TC[70032], install new TC[70032], load hp/hl.
+               ;; Outer C save frame [outer_c_rsp + 0..151]: 0..47 GPR args, 48..111 XMM args,
+               ;; 112 old_gs, 120 tc, 128 prev TC[70032], 136 reent-marker (0=fast, 1=reent), 144 pad.
+               (cons (list 3 4 112 2))
+               (cons (list 3 4 120 0))
+               (cons (list 70 11 70032))
+               (cons (list 3 4 128 11))
+               (cons (list 71 70032 2))
+               (cons (list 70 12 70016))
+               (cons (list 70 13 70024))
+               ;; Scrub root registers before any safepoint
+               (cons (list 4 3 7))
+               (cons (list 4 14 7))
+               (cons (list 4 15 7))
+               ;; Build counted inner Alien frame: [tramp_fp]=0, [tramp_fp-8]=M
+               (cons (list 1 10 4))
+               (cons (list 20 0))
+               (cons (list 1 5 4))
+               (cons (list 20 m-slots))
+               (cons (list 12 4 frame-sz))
+               ;; Save outer_c_rsp
+               (cons (list 3 5 outer-off 10))))
+         ;; Nil-fill all M GC slots before any marshaling
+         (a2 (xa-be-x64-tramp-nil-slots 0 m-slots a1))
+         ;; Dispatch: non-reentrant host thread ((TC[70040] | TC[70072]) == 0) vs reentrant/actor path
+         (a3 (->> a2
+               (cons (list 70 11 70040))
+               (cons (list 70 1 70072))
+               (cons (list 25 11 1))
+               (cons (list 28 11 11))
+               (cons (list 5 "ne" l-reent-in))
+               ;; --- Fast non-reentrant host entry ---
+               (cons (list 142 10 136 0))
+               (cons (list 150 70040 1))
+               ;; Clear ffi-last-err only if non-zero (maintains rt_lib_err_active)
+               (cons (list 70 11 70048))
+               (cons (list 28 11 11))
+               (cons (list 5 "e" l-clr-f))
+               (cons (list 9 "rt_ffi_clear_last_err"))
+               (cons (list 0 l-clr-f))
+               ;; Save TC[320] (sandbox), TC[504] (stack-limit), TC[65496] (arena-depth), TC[216] (mv-count)
+               ;; symmetrically with both fast normal exit and fast catch exit.
+               (cons (list 70 11 320))
+               (cons (list 3 5 (fx- base-off 16) 11))
+               (cons (list 70 11 504))
+               (cons (list 3 5 (fx- base-off 24) 11))
+               (cons (list 70 11 65496))
+               (cons (list 3 5 (fx- base-off 80) 11))
+               (cons (list 70 11 216))
+               (cons (list 3 5 (fx- base-off 96) 11))
+               ;; Install catch target for fast path
+               (cons (list 71 344 5))
+               (cons (list 71 352 4))
+               (cons (list 15 11 l-catch-f))
+               (cons (list 71 360 11))
+               ;; Direct catch-return barrier at TC + 8704 (TC[208] is known 0 -> zero branches)
+               (cons (list 70 2 0))
+               (cons (list 11 2 8704))
+               (cons (list 142 2 0 0))
+               (cons (list 3 2 8 5))
+               (cons (list 3 2 16 4))
+               (cons (list 15 0 "rt_bad_ret"))
+               (cons (list 3 2 24 0))
+               (cons (list 71 208 2))
+               (cons (list 7 l-body))
+               ;; --- Reentrant / actor-thread entry (full 15-slot TC save + full barrier) ---
+               (cons (list 0 l-reent-in))
+               (cons (list 142 10 136 1))
+               (cons (list 70 11 70040))
+               (cons (list 11 11 1))
+               (cons (list 71 70040 11))))
+         (a3r (xa-be-x64-tramp-save-tc tc-offs 0 base-off a3))
+         (a4 (->> a3r
+               (cons (list 150 63392 0))
+               (cons (list 150 320 3))
+               (cons (list 150 200 0))
+               (cons (list 150 224 0))
+               (cons (list 70 11 70048))
+               (cons (list 28 11 11))
+               (cons (list 5 "e" l-clr-r))
+               (cons (list 9 "rt_ffi_clear_last_err"))
+               (cons (list 0 l-clr-r))
+               (cons (list 71 344 5))
+               (cons (list 71 352 4))
+               (cons (list 15 11 l-catch-r))
+               (cons (list 71 360 11))
+               (cons (list 70 1 208))
+               (cons (list 10 1 0))
+               (cons (list 5 "e" l-cb-zero))
+               (cons (list 14 2 1 32))
+               (cons (list 70 0 0))
+               (cons (list 11 0 63392))
+               (cons (list 22 2 0))
+               (cons (list 5 "ne" l-cb-chk))
+               (cons (list 70 2 0))
+               (cons (list 11 2 66624))
+               (cons (list 7 l-cb-push))
+               (cons (list 0 l-cb-chk))
+               (cons (list 70 0 0))
+               (cons (list 11 0 69632))
+               (cons (list 22 2 0))
+               (cons (list 5 "ae" "rt_err_catch_depth"))
+               (cons (list 7 l-cb-push))
+               (cons (list 0 l-cb-zero))
+               (cons (list 70 2 0))
+               (cons (list 11 2 8704))
+               (cons (list 0 l-cb-push))
+               (cons (list 3 2 0 1))
+               (cons (list 3 2 8 5))
+               (cons (list 3 2 16 4))
+               (cons (list 15 0 "rt_bad_ret"))
+               (cons (list 3 2 24 0))
+               (cons (list 71 208 2))
+               (cons (list 0 l-body))))
+         ;; Shared body: marshal C args -> GC slots, call Alien fn, root return value in [rbp-16], unmarshal return
+         (a5 (xa-be-x64-tramp-marshal-args params 0 0 0 outer-off c-sym a4))
+         (a6 (xa-be-x64-tramp-load-alien-args 0 nparams a5))
+         (a7 (->> a6
+               (cons (list 9 alien-fn))
+               (cons (list 3 5 -16 0))))
+         (a8 (xa-be-x64-tramp-unmarshal-ret ret-ty outer-off c-sym a7))
+         ;; Normal exit dispatch: fast non-reentrant vs reentrant/actor
+         (a9 (->> a8
+               (cons (list 2 10 5 outer-off))
+               (cons (list 2 11 10 136))
+               (cons (list 28 11 11))
+               (cons (list 5 "ne" l-reent-ex))
+               ;; --- Fast normal exit: inline TC[70064]==0 guard, minimal TC reset ---
+               (cons (list 70 11 70064))
+               (cons (list 28 11 11))
+               (cons (list 5 "e" l-cln-f))
+               (cons (list 163 7 7))
+               (cons (list 9 "rt_ffi_cleanup_unwind"))
+               (cons (list 0 l-cln-f))
+               (cons (list 70 11 70048))
+               (cons (list 28 11 11))
+               (cons (list 5 "e" l-clr-exf))
+               (cons (list 9 "rt_ffi_clear_last_err"))
+               (cons (list 0 l-clr-exf))
+               (cons (list 150 208 0))
+               (cons (list 150 224 0))))
+         (a9b (if (fx> nparams 6) (cons (list 150 200 0) a9) a9))
+         (a9c (->> a9b
+                (cons (list 2 11 5 (fx- base-off 16)))
+                (cons (list 71 320 11))
+                (cons (list 2 11 5 (fx- base-off 24)))
+                (cons (list 71 504 11))
+                (cons (list 2 11 5 (fx- base-off 80)))
+                (cons (list 71 65496 11))
+                (cons (list 2 11 5 (fx- base-off 96)))
+                (cons (list 71 216 11))
+                (cons (list 71 70016 12))
+                (cons (list 71 70024 13))
+                (cons (list 150 70040 0))
+                (cons (list 2 10 5 outer-off))
+                (cons (list 7 l-epi-ok))
+                ;; --- Reentrant / actor normal exit: inline TC[70064]==saved guard, full 15-slot restore ---
+                (cons (list 0 l-reent-ex))
+                (cons (list 2 7 5 (fx- base-off 112)))
+                (cons (list 70 11 70064))
+                (cons (list 22 11 7))
+                (cons (list 5 "e" l-cln-r))
+                (cons (list 9 "rt_ffi_cleanup_unwind"))
+                (cons (list 0 l-cln-r))))
+         (a10 (xa-be-x64-tramp-restore-tc tc-offs 0 base-off a9c))
+         (a11 (->> a10
+                (cons (list 70 11 70048))
+                (cons (list 28 11 11))
+                (cons (list 5 "e" l-clr-exr))
+                (cons (list 9 "rt_ffi_clear_last_err"))
+                (cons (list 0 l-clr-exr))
+                (cons (list 71 70016 12))
+                (cons (list 71 70024 13))
+                (cons (list 70 11 70040))
+                (cons (list 12 11 1))
+                (cons (list 71 70040 11))
+                (cons (list 2 10 5 outer-off))
+                (cons (list 0 l-epi-ok))))
+         (a12 (xa-be-x64-tramp-emit-gs-restore l-pr-ok l-dn-ok a11))
+         (a13 (cond
+                ((equal ret-ty "void") a12)
+                ((equal ret-ty "f64") (cons (list 95 0 10 0) a12))
+                ((equal ret-ty "f32") (cons (list 114 0 10 0) a12))
+                (t (cons (list 2 0 10 0) a12))))
+         (a14 (->> a13
+                (cons (list 1 4 10))
+                (cons (list 11 4 152))
+                (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13))
+                (cons (list 19 12)) (cons (list 19 5)) (cons (list 19 3))
+                (cons (list 21))))
+         ;; Fast catch label (strictly nogc!): set last_err, unwind arenas & cleanup to 0, reset minimal TC
+         (a15f (->> a14
+                 (cons (list 0 l-catch-f))
+                 (cons (list 4 3 7))
+                 (cons (list 4 14 7))
+                 (cons (list 4 15 7))
+                 (cons (list 1 7 0))
+                 (cons (list 9 "rt_ffi_set_last_err_val"))
+                 (cons (list 2 7 5 (fx- base-off 80)))
+                 (cons (list 4 6 1))
+                 (cons (list 9 "rt_arena_unwind_to_depth"))
+                 (cons (list 163 7 7))
+                 (cons (list 9 "rt_ffi_cleanup_unwind"))
+                 (cons (list 150 208 0))
+                 (cons (list 150 63392 0))
+                 (cons (list 150 200 0))
+                 (cons (list 150 224 0))
+                 (cons (list 2 11 5 (fx- base-off 16)))
+                 (cons (list 71 320 11))
+                 (cons (list 2 11 5 (fx- base-off 24)))
+                 (cons (list 71 504 11))
+                 (cons (list 2 11 5 (fx- base-off 80)))
+                 (cons (list 71 65496 11))
+                 (cons (list 2 11 5 (fx- base-off 96)))
+                 (cons (list 71 216 11))
+                 (cons (list 71 70016 12))
+                 (cons (list 71 70024 13))
+                 (cons (list 150 70040 0))
+                 (cons (list 2 10 5 outer-off))
+                 (cons (list 7 l-epi-er))))
+         ;; Reentrant catch label (strictly nogc!): scrub roots, set last_err, unwind arenas & cleanup, restore 15 TC slots
+         (a15 (->> a15f
+                (cons (list 0 l-catch-r))
+                (cons (list 4 3 7))
+                (cons (list 4 14 7))
+                (cons (list 4 15 7))
+                (cons (list 1 7 0))
+                (cons (list 9 "rt_ffi_set_last_err_val"))
+                (cons (list 2 7 5 (fx- base-off 80)))
+                (cons (list 4 6 1))
+                (cons (list 9 "rt_arena_unwind_to_depth"))
+                (cons (list 2 7 5 (fx- base-off 112)))
+                (cons (list 9 "rt_ffi_cleanup_unwind"))))
+         (a16 (xa-be-x64-tramp-restore-tc tc-offs 0 base-off a15))
+         (a17 (->> a16
+                (cons (list 150 70048 1))
+                (cons (list 71 70016 12))
+                (cons (list 71 70024 13))
+                (cons (list 70 11 70040))
+                (cons (list 12 11 1))
+                (cons (list 71 70040 11))
+                (cons (list 2 10 5 outer-off))
+                (cons (list 0 l-epi-er))))
+         (a18 (xa-be-x64-tramp-emit-gs-restore l-pr-er l-dn-er a17))
+         (a19 (let ((z1 (cons (list 163 0 0) a18)))
+                (if fp-ret-p (cons (list 168 0 0) z1) z1)))
+         (a20 (->> a19
+                (cons (list 1 4 10))
+                (cons (list 11 4 152))
+                (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13))
+                (cons (list 19 12)) (cons (list 19 5)) (cons (list 19 3))
+                (cons (list 21))))
+         ;; Init/attach failure path (rt_lib_enter returned NULL on host gs:)
+         (a21 (->> a20
+                (cons (list 0 l-fail))
+                (cons (list 163 0 0))))
+         (a22 (if fp-ret-p (cons (list 168 0 0) a21) a21))
+         (a23 (->> a22
+                (cons (list 11 4 152))
+                (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13))
+                (cons (list 19 12)) (cons (list 19 5)) (cons (list 19 3))
+                (cons (list 21)))))
+    (reverse a23)))
 
 ;; Emit x86-64 C-ABI export trampoline IR for one export-c declaration targeting resolved AIR label alien-fn-lbl.
 (def xa-be-x64-emit-export-c-tramp-lbl (export-decl lib-pfx alien-fn-lbl)
@@ -127782,9 +128183,8 @@ WE U2 ^ !WE0 xA8w
     ((pairp (cdr p)) (str (car (cdr p))))
     (t (str (cdr p)))))
 
-;; Emit SysV FFI v2 argument marshaling (0..16 params: GPR 0..5 at [r10+gi*8], FPR 0..7 at [r10+48+fi*8],
-;; stack at [r10+208+so]), inlining the 61-bit/60-bit fixnum fast path for i64/int/u64/c-ptr arguments.
-(def xa-be-x64-tramp-marshal-args-sysv (params idx gi fi so outer-off c-sym acc)
+;; Emit SysV FFI v2 argument marshaling (0..16 params: GPR 0..5 at [r10+gi*8], FPR 0..7 at [r10+48+fi*8], stack at [r10+208+so]).
+(def xa-be-x64-tramp-marshal-args-sysv (params idx gi fi so outer-off acc)
   (if (null params)
     acc
     (let* ((fty (xa-be-x64-param-fty (car params)))
@@ -127802,47 +128202,51 @@ WE U2 ^ !WE0 xA8w
            (a0 (cons (list 2 10 5 outer-off) acc)))
       (cond
         ((or (equal fty "i64") (equal fty "int"))
-         (let ((l-dn (cat ".Ltramp_ai64_" (cat c-sym (cat "_" (str idx))))))
-           (->> a0
-             (cons (list 2 7 10 src-off))
-             (cons (list 1 0 7))
-             (cons (list 34 0 3))
-             (cons (list 1 11 0))
-             (cons (list 36 11 3))
-             (cons (list 22 7 11))
-             (cons (list 5 "e" l-dn))
-             (cons (list 9 "rt_ffi_i64_to_val"))
-             (cons (list 0 l-dn))
-             (cons (list 3 5 gc-off 0))
-             (xa-be-x64-tramp-marshal-args-sysv (cdr params) (fx+ idx 1) ngi nfi nso outer-off c-sym))))
+         (->> a0
+           (cons (list 2 7 10 src-off))
+           (cons (list 9 "rt_ffi_i64_to_val"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args-sysv (cdr params)
+             (fx+ idx 1)
+             ngi
+             nfi
+             nso
+             outer-off)))
         ((or (equal fty "u64") (equal fty "c-ptr"))
-         (let ((l-dn (cat ".Ltramp_au64_" (cat c-sym (cat "_" (str idx))))))
-           (->> a0
-             (cons (list 2 7 10 src-off))
-             (cons (list 1 11 7))
-             (cons (list 35 11 60))
-             (cons (list 1 0 7))
-             (cons (list 34 0 3))
-             (cons (list 28 11 11))
-             (cons (list 5 "e" l-dn))
-             (cons (list 9 "rt_ffi_u64_to_val"))
-             (cons (list 0 l-dn))
-             (cons (list 3 5 gc-off 0))
-             (xa-be-x64-tramp-marshal-args-sysv (cdr params) (fx+ idx 1) ngi nfi nso outer-off c-sym))))
+         (->> a0
+           (cons (list 2 7 10 src-off))
+           (cons (list 9 "rt_ffi_u64_to_val"))
+           (cons (list 3 5 gc-off 0))
+           (xa-be-x64-tramp-marshal-args-sysv (cdr params)
+             (fx+ idx 1)
+             ngi
+             nfi
+             nso
+             outer-off)))
         ((equal fty "i32")
          (->> a0
            (cons (list 2 0 10 src-off))
            (cons (list 145 32 0 0))
            (cons (list 34 0 3))
            (cons (list 3 5 gc-off 0))
-           (xa-be-x64-tramp-marshal-args-sysv (cdr params) (fx+ idx 1) ngi nfi nso outer-off c-sym)))
+           (xa-be-x64-tramp-marshal-args-sysv (cdr params)
+             (fx+ idx 1)
+             ngi
+             nfi
+             nso
+             outer-off)))
         ((equal fty "u32")
          (->> a0
            (cons (list 2 0 10 src-off))
            (cons (list 56 0 0))
            (cons (list 34 0 3))
            (cons (list 3 5 gc-off 0))
-           (xa-be-x64-tramp-marshal-args-sysv (cdr params) (fx+ idx 1) ngi nfi nso outer-off c-sym)))
+           (xa-be-x64-tramp-marshal-args-sysv (cdr params)
+             (fx+ idx 1)
+             ngi
+             nfi
+             nso
+             outer-off)))
         ((equal fty "bool")
          (->> a0
            (cons (list 38 0 10 src-off))
@@ -127852,26 +128256,46 @@ WE U2 ^ !WE0 xA8w
            (cons (list 16 10 "rt_val_t"))
            (cons (list 76 "ne" 11 10))
            (cons (list 3 5 gc-off 11))
-           (xa-be-x64-tramp-marshal-args-sysv (cdr params) (fx+ idx 1) ngi nfi nso outer-off c-sym)))
+           (xa-be-x64-tramp-marshal-args-sysv (cdr params)
+             (fx+ idx 1)
+             ngi
+             nfi
+             nso
+             outer-off)))
         ((equal fty "f64")
          (->> a0
            (cons (list 95 0 10 src-off))
            (cons (list 9 "rt_ffi_box_f64"))
            (cons (list 3 5 gc-off 0))
-           (xa-be-x64-tramp-marshal-args-sysv (cdr params) (fx+ idx 1) ngi nfi nso outer-off c-sym)))
+           (xa-be-x64-tramp-marshal-args-sysv (cdr params)
+             (fx+ idx 1)
+             ngi
+             nfi
+             nso
+             outer-off)))
         ((equal fty "f32")
          (->> a0
            (cons (list 114 0 10 src-off))
            (cons (list 116 0 0))
            (cons (list 9 "rt_ffi_box_f64"))
            (cons (list 3 5 gc-off 0))
-           (xa-be-x64-tramp-marshal-args-sysv (cdr params) (fx+ idx 1) ngi nfi nso outer-off c-sym)))
+           (xa-be-x64-tramp-marshal-args-sysv (cdr params)
+             (fx+ idx 1)
+             ngi
+             nfi
+             nso
+             outer-off)))
         ((equal fty "c-str")
          (->> a0
            (cons (list 2 7 10 src-off))
            (cons (list 9 "rt_ffi_cstr_to_val"))
            (cons (list 3 5 gc-off 0))
-           (xa-be-x64-tramp-marshal-args-sysv (cdr params) (fx+ idx 1) ngi nfi nso outer-off c-sym)))
+           (xa-be-x64-tramp-marshal-args-sysv (cdr params)
+             (fx+ idx 1)
+             ngi
+             nfi
+             nso
+             outer-off)))
         (t (error (cat "xa-be-x64-emit-export-c-tramp: unsupported FFI param type: " fty)))))))
 
 ;; Emit Win64 FFI v2 argument marshaling (0..16 params: slots 0..3 from [r10+192/224+slot*8], 4..15 from [r10+368+(slot-4)*8]).
@@ -128172,224 +128596,9 @@ WE U2 ^ !WE0 xA8w
                 (cons (list 21)))))
     (reverse a24)))
 
-;; Emit SysV FFI v2 TC entry setup (fast non-reentrant 4-slot path when gs: and (TC[70040]|TC[70072])==0,
-;; else full 15-slot save + catch-return barrier) onto reversed IR accumulator acc.
-(def xa-be-x64-tramp-sysv-entry-onto (c-sym tc-offs base-off tc-r15-p acc)
-  (let ((l-catch-r (cat ".Ltramp_catr_" c-sym)))
-    (if tc-r15-p
-      (let* ((a1 (->> acc
-                   (cons (list 70 11 70040))
-                   (cons (list 11 11 1))
-                   (cons (list 71 70040 11))))
-             (a2 (xa-be-x64-tramp-save-tc tc-offs 0 base-off a1)))
-        (->> a2
-          (cons (list 150 63392 0))
-          (cons (list 150 320 3))
-          (cons (list 150 200 0))
-          (cons (list 150 224 0))
-          (cons (list 150 70048 0))
-          (cons (list 71 344 5))
-          (cons (list 71 352 4))
-          (cons (list 15 11 l-catch-r))
-          (cons (list 71 360 11))
-          (xa-be-x64-tramp-catch-barrier-onto c-sym)))
-      (let* ((l-reent-in (cat ".Ltramp_rin_" c-sym))
-             (l-body (cat ".Ltramp_body_" c-sym))
-             (l-catch-f (cat ".Ltramp_catf_" c-sym))
-             (a-f0 (->> acc
-                     (cons (list 70 11 70040))
-                     (cons (list 70 1 70072))
-                     (cons (list 25 11 1))
-                     (cons (list 28 11 11))
-                     (cons (list 5 "ne" l-reent-in))
-                     ;; Fast non-reentrant host entry: 4 minimal TC slots + direct catch barrier at TC+8704
-                     (cons (list 142 10 136 0))
-                     (cons (list 150 70040 1))))
-             (a-f1 (xa-be-x64-tramp-clear-err-onto (cat ".Ltramp_clrf_" c-sym) a-f0))
-             (a-r0 (->> a-f1
-                     (cons (list 70 11 320))
-                     (cons (list 3 5 (fx- base-off 16) 11))
-                     (cons (list 70 11 504))
-                     (cons (list 3 5 (fx- base-off 24) 11))
-                     (cons (list 70 11 65496))
-                     (cons (list 3 5 (fx- base-off 80) 11))
-                     (cons (list 70 11 216))
-                     (cons (list 3 5 (fx- base-off 96) 11))
-                     (cons (list 71 344 5))
-                     (cons (list 71 352 4))
-                     (cons (list 15 11 l-catch-f))
-                     (cons (list 71 360 11))
-                     (cons (list 70 2 0))
-                     (cons (list 11 2 8704))
-                     (cons (list 142 2 0 0))
-                     (cons (list 3 2 8 5))
-                     (cons (list 3 2 16 4))
-                     (cons (list 15 0 "rt_bad_ret"))
-                     (cons (list 3 2 24 0))
-                     (cons (list 71 208 2))
-                     (cons (list 7 l-body))
-                     ;; Reentrant / actor-thread entry: full 15-slot TC save + full barrier
-                     (cons (list 0 l-reent-in))
-                     (cons (list 142 10 136 1))
-                     (cons (list 70 11 70040))
-                     (cons (list 11 11 1))
-                     (cons (list 71 70040 11))))
-             (a-r1 (xa-be-x64-tramp-save-tc tc-offs 0 base-off a-r0))
-             (a-r2 (->> a-r1
-                     (cons (list 150 63392 0))
-                     (cons (list 150 320 3))
-                     (cons (list 150 200 0))
-                     (cons (list 150 224 0))
-                     (xa-be-x64-tramp-clear-err-onto (cat ".Ltramp_clrr_" c-sym)))))
-        (->> a-r2
-          (cons (list 71 344 5))
-          (cons (list 71 352 4))
-          (cons (list 15 11 l-catch-r))
-          (cons (list 71 360 11))
-          (xa-be-x64-tramp-catch-barrier-onto c-sym)
-          (cons (list 0 l-body)))))))
-
-;; Emit SysV FFI v2 normal-return TC restoration with inline TC[70064] cleanup-unwind guards and
-;; rt_lib_err_active accounting, leaving outer_c_rsp loaded in r10.
-(def xa-be-x64-tramp-sysv-exit-onto (c-sym tc-offs base-off outer-off nparams tc-r15-p acc)
-  (let ((l-cln-r (cat ".Ltramp_clnr_" c-sym)))
-    (if tc-r15-p
-      (let* ((a1 (->> acc
-                   (cons (list 2 7 5 (fx- base-off 112)))
-                   (cons (list 70 11 70064))
-                   (cons (list 22 11 7))
-                   (cons (list 5 "e" l-cln-r))
-                   (cons (list 9 "rt_ffi_cleanup_unwind"))
-                   (cons (list 0 l-cln-r))))
-             (a2 (xa-be-x64-tramp-restore-tc tc-offs 0 base-off a1)))
-        (->> a2
-          (cons (list 150 70048 0))
-          (cons (list 71 70016 12))
-          (cons (list 71 70024 13))
-          (cons (list 70 11 70040))
-          (cons (list 12 11 1))
-          (cons (list 71 70040 11))
-          (cons (list 2 10 5 outer-off))))
-      (let* ((l-reent-ex (cat ".Ltramp_rex_" c-sym))
-             (l-cln-f (cat ".Ltramp_clnf_" c-sym))
-             (l-epi-ok (cat ".Ltramp_epok_" c-sym))
-             (af0 (->> acc
-                    (cons (list 2 10 5 outer-off))
-                    (cons (list 2 11 10 136))
-                    (cons (list 28 11 11))
-                    (cons (list 5 "ne" l-reent-ex))
-                    ;; Fast normal exit: inline TC[70064]==0 guard, minimal 4-slot TC restore
-                    (cons (list 70 11 70064))
-                    (cons (list 28 11 11))
-                    (cons (list 5 "e" l-cln-f))
-                    (cons (list 163 7 7))
-                    (cons (list 9 "rt_ffi_cleanup_unwind"))
-                    (cons (list 0 l-cln-f))
-                    (xa-be-x64-tramp-clear-err-onto (cat ".Ltramp_cexf_" c-sym))
-                    (cons (list 150 208 0))
-                    (cons (list 150 224 0))))
-             (af1 (if (fx> nparams 6) (cons (list 150 200 0) af0) af0))
-             (ar0 (->> af1
-                    (cons (list 2 11 5 (fx- base-off 16)))
-                    (cons (list 71 320 11))
-                    (cons (list 2 11 5 (fx- base-off 24)))
-                    (cons (list 71 504 11))
-                    (cons (list 2 11 5 (fx- base-off 80)))
-                    (cons (list 71 65496 11))
-                    (cons (list 2 11 5 (fx- base-off 96)))
-                    (cons (list 71 216 11))
-                    (cons (list 71 70016 12))
-                    (cons (list 71 70024 13))
-                    (cons (list 150 70040 0))
-                    (cons (list 2 10 5 outer-off))
-                    (cons (list 7 l-epi-ok))
-                    ;; Reentrant / actor normal exit: inline TC[70064]==saved guard, full 15-slot restore
-                    (cons (list 0 l-reent-ex))
-                    (cons (list 2 7 5 (fx- base-off 112)))
-                    (cons (list 70 11 70064))
-                    (cons (list 22 11 7))
-                    (cons (list 5 "e" l-cln-r))
-                    (cons (list 9 "rt_ffi_cleanup_unwind"))
-                    (cons (list 0 l-cln-r))))
-             (ar1 (xa-be-x64-tramp-restore-tc tc-offs 0 base-off ar0)))
-        (->> ar1
-          (xa-be-x64-tramp-clear-err-onto (cat ".Ltramp_cexr_" c-sym))
-          (cons (list 71 70016 12))
-          (cons (list 71 70024 13))
-          (cons (list 70 11 70040))
-          (cons (list 12 11 1))
-          (cons (list 71 70040 11))
-          (cons (list 2 10 5 outer-off))
-          (cons (list 0 l-epi-ok)))))))
-
-;; Emit SysV FFI v2 nogc catch handler(s) (fast 4-slot catch on gs: plus reentrant/tc-r15 15-slot catch),
-;; leaving outer_c_rsp loaded in r10 at l-epi-er.
-(def xa-be-x64-tramp-sysv-catch-onto (c-sym tc-offs base-off outer-off tc-r15-p acc)
-  (let* ((l-catch-f (cat ".Ltramp_catf_" c-sym))
-         (l-catch-r (cat ".Ltramp_catr_" c-sym))
-         (l-epi-er (cat ".Ltramp_eper_" c-sym))
-         (af (if tc-r15-p
-               acc
-               (->> acc
-                 (cons (list 0 l-catch-f))
-                 (cons (list 4 3 7))
-                 (cons (list 4 14 7))
-                 (cons (list 4 15 7))
-                 (cons (list 1 7 0))
-                 (cons (list 9 "rt_ffi_set_last_err_val"))
-                 (cons (list 2 7 5 (fx- base-off 80)))
-                 (cons (list 4 6 1))
-                 (cons (list 9 "rt_arena_unwind_to_depth"))
-                 (cons (list 163 7 7))
-                 (cons (list 9 "rt_ffi_cleanup_unwind"))
-                 (cons (list 150 208 0))
-                 (cons (list 150 63392 0))
-                 (cons (list 150 200 0))
-                 (cons (list 150 224 0))
-                 (cons (list 2 11 5 (fx- base-off 16)))
-                 (cons (list 71 320 11))
-                 (cons (list 2 11 5 (fx- base-off 24)))
-                 (cons (list 71 504 11))
-                 (cons (list 2 11 5 (fx- base-off 80)))
-                 (cons (list 71 65496 11))
-                 (cons (list 2 11 5 (fx- base-off 96)))
-                 (cons (list 71 216 11))
-                 (cons (list 71 70016 12))
-                 (cons (list 71 70024 13))
-                 (cons (list 150 70040 0))
-                 (cons (list 2 10 5 outer-off))
-                 (cons (list 7 l-epi-er)))))
-         (ar0 (->> af
-                (cons (list 0 l-catch-r))
-                (cons (list 4 3 7))
-                (cons (list 4 14 7))))
-         (ar1 (if tc-r15-p ar0 (cons (list 4 15 7) ar0)))
-         (ar2 (->> ar1
-                (cons (list 1 7 0))
-                (cons (list 9 "rt_ffi_set_last_err_val"))
-                (cons (list 2 7 5 (fx- base-off 80)))
-                (cons (list 4 6 1))
-                (cons (list 9 "rt_arena_unwind_to_depth"))
-                (cons (list 2 7 5 (fx- base-off 112)))
-                (cons (list 9 "rt_ffi_cleanup_unwind"))))
-         (ar3 (xa-be-x64-tramp-restore-tc tc-offs 0 base-off ar2)))
-    (->> ar3
-      (cons (list 150 70048 1))
-      (cons (list 71 70016 12))
-      (cons (list 71 70024 13))
-      (cons (list 70 11 70040))
-      (cons (list 12 11 1))
-      (cons (list 71 70040 11))
-      (cons (list 2 10 5 outer-off))
-      (cons (list 0 l-epi-er)))))
-
-;; Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64),
-;; saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot non-reentrant fast path on gs:.
+;; Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64).
 (def xa-be-x64-emit-export-c-tramp-sysv-v2 (c-sym alien-fn params ret-ty tc-r15-p)
   (let* ((nparams (xa-list-len params))
-         (arg-cnts (xa-be-x64-count-param-tys params 0 0))
-         (ngpr (car arg-cnts))
-         (nfpr (cdr arg-cnts))
          (m-slots (if (fx> nparams 0) nparams 1))
          (base-off (fx- -16 (fx* m-slots 8)))
          (outer-off (fx- base-off 120))
@@ -128398,17 +128607,19 @@ WE U2 ^ !WE0 xA8w
          (fp-ret-p (or (equal ret-ty "f64") (equal ret-ty "f32")))
          (tc-offs '(208 63392 320 504 344 352 360 376 384 392 65496 200 216 224 70064))
          (l-fail (cat ".Ltramp_fail_" c-sym))
+         (l-catch (cat ".Ltramp_catch_" c-sym))
          (l-pr-ok (cat ".Ltramp_prok_" c-sym))
          (l-dn-ok (cat ".Ltramp_dnok_" c-sym))
          (l-pr-er (cat ".Ltramp_prer_" c-sym))
          (l-dn-er (cat ".Ltramp_dner_" c-sym))
-         (a0-pre (->> (list (list 0 c-sym))
-                   (cons (list 18 3)) (cons (list 18 5)) (cons (list 18 12))
-                   (cons (list 18 13)) (cons (list 18 14)) (cons (list 18 15))
-                   (cons (list 12 4 152))))
-         (a0-g (xa-be-x64-tramp-save-gprs 0 (if (fx> ngpr 6) 6 ngpr) a0-pre))
-         (a0-f (xa-be-x64-tramp-save-fprs 0 (if (fx> nfpr 8) 8 nfpr) a0-g))
-         (a0 (cons (list 9 "rt_lib_enter") a0-f))
+         (a0 (list
+               (list 9 "rt_lib_enter")
+               (list 96 4 104 7) (list 96 4 96 6) (list 96 4 88 5) (list 96 4 80 4)
+               (list 96 4 72 3) (list 96 4 64 2) (list 96 4 56 1) (list 96 4 48 0)
+               (list 3 4 40 9) (list 3 4 32 8) (list 3 4 24 1) (list 3 4 16 2) (list 3 4 8 6) (list 3 4 0 7)
+               (list 12 4 152)
+               (list 18 15) (list 18 14) (list 18 13) (list 18 12) (list 18 5) (list 18 3)
+               (list 0 c-sym)))
          (a1a (->> a0
                 (cons (list 10 0 0))
                 (cons (list 5 "e" l-fail))))
@@ -128417,6 +128628,9 @@ WE U2 ^ !WE0 xA8w
                   (cons (list 1 15 0))
                   (cons (list 70 12 70016))
                   (cons (list 70 13 70024))
+                  (cons (list 70 11 70040))
+                  (cons (list 11 11 1))
+                  (cons (list 71 70040 11))
                   (cons (list 4 3 7))
                   (cons (list 4 14 7)))
                 (->> a1a
@@ -128427,6 +128641,9 @@ WE U2 ^ !WE0 xA8w
                   (cons (list 71 70032 2))
                   (cons (list 70 12 70016))
                   (cons (list 70 13 70024))
+                  (cons (list 70 11 70040))
+                  (cons (list 11 11 1))
+                  (cons (list 71 70040 11))
                   (cons (list 4 3 7))
                   (cons (list 4 14 7))
                   (cons (list 4 15 7)))))
@@ -128438,14 +128655,44 @@ WE U2 ^ !WE0 xA8w
                (cons (list 12 4 frame-sz))
                (cons (list 3 5 outer-off 10))))
          (a2 (xa-be-x64-tramp-nil-slots 0 m-slots a1))
-         (a4 (xa-be-x64-tramp-sysv-entry-onto c-sym tc-offs base-off tc-r15-p a2))
-         (a5 (xa-be-x64-tramp-marshal-args-sysv params 0 0 0 0 outer-off c-sym a4))
+         (a3 (xa-be-x64-tramp-save-tc tc-offs 0 base-off a2))
+         ;; Initialize active trampoline TC state, install the catch target and push a catch-return barrier record.
+         ;; gs: mode clears a stale ffi-last-err through xa-be-x64-tramp-clear-err-onto so rt_lib_err_active stays
+         ;; exact for the TC-free leaf entry guard (tc-r15 targets have no leaf entry and keep the plain store).
+         (a4a (->> a3
+                (cons (list 150 63392 0))
+                (cons (list 150 320 3))
+                (cons (list 150 200 0))
+                (cons (list 150 224 0))))
+         (a4b (if tc-r15-p
+                (cons (list 150 70048 0) a4a)
+                (xa-be-x64-tramp-clear-err-onto (cat ".Ltramp_clre_" c-sym) a4a)))
+         (a4 (->> a4b
+               (cons (list 71 344 5))
+               (cons (list 71 352 4))
+               (cons (list 15 11 l-catch))
+               (cons (list 71 360 11))
+               (xa-be-x64-tramp-catch-barrier-onto c-sym)))
+         (a5 (xa-be-x64-tramp-marshal-args-sysv params 0 0 0 0 outer-off a4))
          (a6 (xa-be-x64-tramp-load-alien-args 0 nparams a5))
          (a7 (->> a6
                (cons (list 9 alien-fn))
                (cons (list 3 5 -16 0))))
          (a8 (xa-be-x64-tramp-unmarshal-ret ret-ty outer-off c-sym a7))
-         (a11 (xa-be-x64-tramp-sysv-exit-onto c-sym tc-offs base-off outer-off nparams tc-r15-p a8))
+         (a9 (->> a8
+               (cons (list 2 7 5 (fx- base-off 112)))
+               (cons (list 9 "rt_ffi_cleanup_unwind"))))
+         (a10 (xa-be-x64-tramp-restore-tc tc-offs 0 base-off a9))
+         (a11a (if tc-r15-p
+                 (cons (list 150 70048 0) a10)
+                 (xa-be-x64-tramp-clear-err-onto (cat ".Ltramp_clrx_" c-sym) a10)))
+         (a11 (->> a11a
+                (cons (list 71 70016 12))
+                (cons (list 71 70024 13))
+                (cons (list 70 11 70040))
+                (cons (list 12 11 1))
+                (cons (list 71 70040 11))
+                (cons (list 2 10 5 outer-off))))
          (a12 (if tc-r15-p a11 (xa-be-x64-tramp-emit-gs-restore l-pr-ok l-dn-ok a11)))
          (a13 (cond
                 ((equal ret-ty "void") a12)
@@ -128458,7 +128705,28 @@ WE U2 ^ !WE0 xA8w
                 (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13))
                 (cons (list 19 12)) (cons (list 19 5)) (cons (list 19 3))
                 (cons (list 21))))
-         (a17 (xa-be-x64-tramp-sysv-catch-onto c-sym tc-offs base-off outer-off tc-r15-p a14))
+         (a15a (->> a14
+                 (cons (list 0 l-catch))
+                 (cons (list 4 3 7))
+                 (cons (list 4 14 7))))
+         (a15b (if tc-r15-p a15a (cons (list 4 15 7) a15a)))
+         (a15 (->> a15b
+                (cons (list 1 7 0))
+                (cons (list 9 "rt_ffi_set_last_err_val"))
+                (cons (list 2 7 5 (fx- base-off 80)))
+                (cons (list 4 6 1))
+                (cons (list 9 "rt_arena_unwind_to_depth"))
+                (cons (list 2 7 5 (fx- base-off 112)))
+                (cons (list 9 "rt_ffi_cleanup_unwind"))))
+         (a16 (xa-be-x64-tramp-restore-tc tc-offs 0 base-off a15))
+         (a17 (->> a16
+                (cons (list 150 70048 1))
+                (cons (list 71 70016 12))
+                (cons (list 71 70024 13))
+                (cons (list 70 11 70040))
+                (cons (list 12 11 1))
+                (cons (list 71 70040 11))
+                (cons (list 2 10 5 outer-off))))
          (a18 (if tc-r15-p a17 (xa-be-x64-tramp-emit-gs-restore l-pr-er l-dn-er a17)))
          (a19 (let ((z1 (cons (list 163 0 0) a18)))
                 (if fp-ret-p (cons (list 168 0 0) z1) z1)))
@@ -234698,7 +234966,10 @@ WE U2 ^ !WE0 xA8w
                     (!= (zext i64 (load i8 (i64->ptr probe) 64)) 6)
                     (!= (zext i64 (load i8 (i64->ptr probe) off)) cancel)
                     (== (and (zext i64 (load i16 (i64->ptr probe) 66)) 1) 0)
-                    (== (and (zext i64 (load i16 (i64->ptr probe) (+ off 2))) 1) 0))
+                    (== (and (zext i64 (load i16 (i64->ptr probe) (+ off 2))) 1) 0)
+                    ;; An enabled ring must accept io_uring_enter now: a seccomp policy may deny it after
+                    ;; setup succeeds. A disabled (mode != 0) ring would fail EBADFD until its owner enables it.
+                    (and (== mode 0) (< (call "rt_acr_sys_io_uring_enter" fd 0 0 0 0 0) 0)))
               (progn (sys-void close fd) (ret 0))))
           (let* ((ne i64 (zext i64 (load i32 (i64->ptr p) 0)))
                  (nc i64 (zext i64 (load i32 (i64->ptr p) 4)))
@@ -235129,8 +235400,11 @@ WE U2 ^ !WE0 xA8w
               (let ((w i64 (load i64 (i64->ptr sp) 8)) (taken i64 0))
                 (while (!= w 0)
                   (let ((n i64 (load i64 (i64->ptr w) 120)) (em i64 (load i64 (i64->ptr w) 24)))
+                    ;; ERR/HUP wake every waiter, RDHUP only a reader: a writer woken by a peer's SHUT_WR
+                    ;; would rearm OUT into the same sticky EOF edge and spin on ADD/CANCEL until it drains.
                     (if (== (load i64 (i64->ptr w) 112) 2)
-                      (if (or (!= (and em rev) 0) (!= (and rev 8216) 0))
+                      (if (or (!= (and em rev) 0) (!= (and rev 24) 0)
+                              (and (!= (and em 1) 0) (!= (and rev 8192) 0)))
                         (progn
                           (set! taken (or taken em))
                           (call-void "rt_acr_reactor_unlink_locked" whd w)
@@ -235228,42 +235502,43 @@ WE U2 ^ !WE0 xA8w
           (spin-hint)
           (set! i (+ i 1)))))
 
-    ;; Only deferred task work needs a socket readiness sample. Inspect at most 64 list
-    ;; entries and issue at most one zero-timeout ppoll while the shard lock pins the
-    ;; waiters and fd bindings. A zero cursor starts the next sweep at the head.
+    ;; Submission is owner-only in every inline mode, so a stalled owner leaves fresh ADDs unsubmitted
+    ;; (and, under DEFER_TASKRUN, posted readiness unrun): sample ring waiters' readiness directly.
+    ;; Inspect at most 64 list entries and issue at most one zero-timeout ppoll while the shard lock
+    ;; pins the waiters and fd bindings. A zero cursor starts the next sweep at the head.
     (routine "rt_acr_uring_peer_locked" ((sb i64) (r i64)) -> (i64)
       (attrs noguard)
       (let ((wake i64 0) (raw i64 (if (== (load i64 (i64->ptr r) 176) 1) 0 1)))
-        (if (!= (and (load i64 (i64->ptr r) 240) 8192) 0)
-          (let* ((whd i64 (+ sb 24)) (cursor i64 (load i64 (i64->ptr r) 280))
-                 (w i64 (if (== cursor 0) (load i64 (i64->ptr whd) 0) cursor))
-                 (pfds i64 (ptr->i64 (alloca 512))) (waiters i64 (ptr->i64 (alloca 512)))
-                 (ts i64 (ptr->i64 (alloca 16))) (n i64 0) (visited i64 0))
-            (while (and (!= w 0) (< visited 64))
-              (if (== (load i64 (i64->ptr w) 112) 2)
-                (let ((off i64 (shl n 3)))
-                  (store i64 (i64->ptr waiters) off w)
-                  (store i64 (i64->ptr pfds) off
-                    (or (load i64 (i64->ptr w) 16) (shl (or 8192 (and (load i64 (i64->ptr w) 24) 65535)) 32)))
-                  (set! n (+ n 1)))
-                (set! raw 1))
-              (set! w (load i64 (i64->ptr w) 0))
-              (set! visited (+ visited 1)))
-            (store i64 (i64->ptr r) 280 w)
-            (store i64 (i64->ptr ts) 0 0)
-            (store i64 (i64->ptr ts) 8 0)
-            (if (and (!= n 0) (> (sys ppoll pfds n ts 0 8) 0))
-              (let ((i i64 0))
-                (while (< i n)
-                  (let ((rev i64 (zext i64 (load i16 (i64->ptr pfds) (+ (shl i 3) 6)))))
-                    (if (!= rev 0)
-                      (let ((ready i64 (load i64 (i64->ptr waiters) (shl i 3))))
-                        (call-void "rt_acr_reactor_unlink_locked" whd ready)
-                        (call-void "rt_acr_uring_writer_left_locked" sb ready)
-                        (store i64 (i64->ptr ready) 48 (if (!= (and rev 32) 0) -9 rev))
-                        (store i64 (i64->ptr ready) 0 wake)
-                        (set! wake ready))))
-                  (set! i (+ i 1)))))))
+        (let* ((whd i64 (+ sb 24)) (cursor i64 (load i64 (i64->ptr r) 280))
+               (w i64 (if (== cursor 0) (load i64 (i64->ptr whd) 0) cursor))
+               (pfds i64 (ptr->i64 (alloca 512))) (waiters i64 (ptr->i64 (alloca 512)))
+               (ts i64 (ptr->i64 (alloca 16))) (n i64 0) (visited i64 0))
+          (while (and (!= w 0) (< visited 64))
+            (if (== (load i64 (i64->ptr w) 112) 2)
+              (let ((off i64 (shl n 3)) (em i64 (and (load i64 (i64->ptr w) 24) 65535)))
+                (store i64 (i64->ptr waiters) off w)
+                ;; Sample RDHUP for readers only: a writer woken by a peer's SHUT_WR would spin.
+                (store i64 (i64->ptr pfds) off
+                  (or (load i64 (i64->ptr w) 16) (shl (or em (if (!= (and em 1) 0) 8192 0)) 32)))
+                (set! n (+ n 1)))
+              (set! raw 1))
+            (set! w (load i64 (i64->ptr w) 0))
+            (set! visited (+ visited 1)))
+          (store i64 (i64->ptr r) 280 w)
+          (store i64 (i64->ptr ts) 0 0)
+          (store i64 (i64->ptr ts) 8 0)
+          (if (and (!= n 0) (> (sys ppoll pfds n ts 0 8) 0))
+            (let ((i i64 0))
+              (while (< i n)
+                (let ((rev i64 (zext i64 (load i16 (i64->ptr pfds) (+ (shl i 3) 6)))))
+                  (if (!= rev 0)
+                    (let ((ready i64 (load i64 (i64->ptr waiters) (shl i 3))))
+                      (call-void "rt_acr_reactor_unlink_locked" whd ready)
+                      (call-void "rt_acr_uring_writer_left_locked" sb ready)
+                      (store i64 (i64->ptr ready) 48 (if (!= (and rev 32) 0) -9 rev))
+                      (store i64 (i64->ptr ready) 0 wake)
+                      (set! wake ready))))
+                (set! i (+ i 1))))))
         ;; Cooperative and plain rings already report raw readiness through the bridge
         ;; CQE. Leave rearming and the worker eventfd handshake to the owner.
         (if (!= raw 0)
@@ -236255,6 +236530,9 @@ WE U2 ^ !WE0 xA8w
             (set! sid (+ sid 1))))))
 
     ;; Detach every waiter parked on fd (-EBADF), cancelling outstanding kernel polls as needed.
+    ;; The caller closes fd next, and a submitted multishot poll pins the kernel file (and a bound
+    ;; port) until its ASYNC_CANCEL runs. forget_locked submits its own cancel on the owner; the owner
+    ;; also drains cancels an earlier foreign forget queued. A foreign closer can only kick the owner.
     (routine "rt_acr_reactor_del_fd" ((fd i64)) -> ()
       (attrs noguard)
       (if (== (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0) (ret))
@@ -236263,9 +236541,14 @@ WE U2 ^ !WE0 xA8w
         (let ((rlk i64 sp)
               (whd i64 (+ sp 24))
               (wake_head i64 0)
+              (ring i64 (if (== (load i64 (i64->ptr sp) 64) 0) 0 (load i64 (i64->ptr sp) 48)))
               (retire i64 (if (and (!= (load i64 (i64->ptr sp) 64) 0)
                                    (!= (load i64 (i64->ptr sp) 48) 0))
                             (call "rt_acr_uring_forget_locked" sp fd) 0)))
+          (if (and (== retire 0) (!= ring 0))
+            (if (and (!= (load-acq i64 (i64->ptr ring) 392) 0) (!= (load i64 (i64->ptr ring) 232) 0)
+                     (!= (call "rt_acr_uring_local_p" sp) 0))
+              (if (== (call "rt_acr_uring_submit_locked" sp ring) 0) (set! retire 1))))
           (call "rt_acr_sys_epoll_ctl" epfd 2 fd 0)
           ;; Forget the edge-triggered registration and pending edges before the fd number is reused, but
           ;; keep its generation so the next registration's events differ from any still in flight.
@@ -236495,7 +236778,9 @@ WE U2 ^ !WE0 xA8w
                                        (or (!= et 0) (== (load i64 (i64->ptr c2) 136) egen)))
                                 (let ((em i64 (load i64 (i64->ptr c2) 24)))
                                   (set! matched 1)
-                                  (if (or (!= (and em rev) 0) (!= (and rev 8216) 0))
+                                  ;; As in rt_acr_uring_harvest_locked: RDHUP never wakes a writer.
+                                  (if (or (!= (and em rev) 0) (!= (and rev 24) 0)
+                                          (and (!= (and em 1) 0) (!= (and rev 8192) 0)))
                                     (progn
                                       (set! taken (or taken em))
                                       (call-void "rt_acr_reactor_unlink_locked" whd c2)
@@ -238191,7 +238476,8 @@ WE U2 ^ !WE0 xA8w
     ;; path non-blocking, checks that b bytes (b < 0 = all) exist from byte offset a, and only then writes
     ;; prefix (corked with MSG_MORE) and sendfile(2)s the b file bytes in bounded chunks; op 2 splice(2)s up to
     ;; b bytes (b < 0 = until EOF) from owned TCP handle a through a kernel pipe; op 3 probes io_uring
-    ;; setup, op 4 counts active ring shards, and op 5 queries multishot test counters.
+    ;; setup, op 4 counts active ring shards, op 5 queries multishot test counters, and op 6 half-closes
+    ;; the handle for writing (shutdown SHUT_WR; reads stay open).
     ;; timeout_ms_val bounds the whole transfer from entry
     ;; (< 0 none, 0 never wait), and every chunk
     ;; rechecks it and a pending forced exit. Returns the bytes written to the socket (op 3: 1 or the negative
@@ -238224,6 +238510,13 @@ WE U2 ^ !WE0 xA8w
               (ret (fix-word (shl (call "rt_acr_uring_shards") 3))))
             (if (== op 5)
               (ret (fix-word (shl (call "rt_acr_uring_test_stat" a) 3))))
+            ;; op 6 half-closes owned handle th for writing (SHUT_WR) and keeps it readable.
+            (if (== op 6)
+              (let ((fd i64 (call "rt_acr_tcp_fd_get" th)))
+                (if (< fd 0) (ret (nil)))
+                (let ((rc i64 (sys shutdown fd 1)))
+                  (call-void "rt_acr_tcp_fd_put" th)
+                  (ret (if (< rc 0) (nil) (fix-word 0))))))
             (if (== op 1)
               (progn
                 (call-void "rt_w1s_chk_cap" 2)
@@ -240906,11 +241199,11 @@ WE U2 ^ !WE0 xA8w
 ;;;   - rt_acr_pfold    ((map_fn val) (combine val) (init val) (xs val)) -> (val)
 ;;;   - rt_acr_par_run  ((thunks val)) -> (val)
 ;;;
-;;; AcrFutCell off-heap layout (4096B block from rt_w2p_msg_alloc, aligned with
+;;; AcrFutCell off-heap layout (one rt_w2p_msg_alloc slab node: 4 KiB on x86-64, 16 KiB on AArch64; aligned with
 ;;; rt_w1s_fut_weak_* / rt_w1s_fut_release_blk / rt_w2p_fut_release_blk /
 ;;; rt_w2p_fut_drain_dead / rt_wire_encode / rt_w2p_copy_capture):
 ;;;   +0   state       (i64: 0=pending, 1=ok, 2=err)
-;;;   +8   lock        (i64: spinlock 0/1)
+;;;   +8   lock        (i64: spinlock 0/1; every free path restores the node size here before rt_w2p_msg_free)
 ;;;   +16  waiters     (i64: singly-linked stack-pinned WaiterNode {act, next, done}; the worker
 ;;;                     publishes done with release after reading the node, then wakes and unpins act)
 ;;;   +24  owner_key   (i64: odd tagged local actor id, or aligned native TC, for single-owner caching)
