@@ -913,7 +913,10 @@ xa_air_cap_bit(Name) ->
                                             true -> 256;
                                             false -> case (Name =:= "ffi") of
                                                 true -> 512;
-                                                false -> 0
+                                                false -> case (Name =:= "io+ffi") of
+                                                    true -> 513;
+                                                    false -> 0
+                                                end
                                             end
                                         end
                                     end
@@ -1194,18 +1197,15 @@ xa_air_kind_info_hi(Name) ->
                     true -> [152, 5, -5, -1, true];
                     false -> case (Name =:= "slice") of
                         true -> [200, 5, -5, 19, nil];
-                        false -> case (Name =:= "strbuf") of
-                            true -> [208, 5, -5, -1, true];
-                            false -> case (Name =:= "string") of
-                                true -> [16, 2, -2, -1, true];
-                                false -> case (Name =:= "symbol") of
-                                    true -> [24, 3, -3, 21, nil];
-                                    false -> case (Name =:= "u8-vec") of
-                                        true -> [248, 5, -5, -1, true];
-                                        false -> case (Name =:= "vec") of
-                                            true -> [104, 5, -5, -1, true];
-                                            false -> nil
-                                        end
+                        false -> case (Name =:= "string") of
+                            true -> [16, 2, -2, -1, true];
+                            false -> case (Name =:= "symbol") of
+                                true -> [24, 3, -3, 21, nil];
+                                false -> case (Name =:= "u8-vec") of
+                                    true -> [248, 5, -5, -1, true];
+                                    false -> case (Name =:= "vec") of
+                                        true -> [104, 5, -5, -1, true];
+                                        false -> nil
                                     end
                                 end
                             end
@@ -9702,7 +9702,6 @@ xa_air_v_ret_guard_kind_valid_p(K) ->
             (K =:= "map") orelse
             (K =:= "closure") orelse
             (K =:= "slice") orelse
-            (K =:= "strbuf") orelse
             (K =:= "pid") orelse
             (K =:= "i64-vec") orelse
             (K =:= "f64-vec") orelse
@@ -13149,7 +13148,7 @@ xa_air_v_hdr_kind_tag(Kind) ->
         end
     end.
 
-%% Validates that an allocation header's low kind byte matches a defined heap object kind.
+%% Validates that an allocation header's low kind byte matches one of the 20 defined heap object kinds.
 xa_air_v_hdr_kind_valid_p(Kind) ->
     ((Kind == 8) orelse
         (Kind == 16) orelse
@@ -13169,7 +13168,6 @@ xa_air_v_hdr_kind_valid_p(Kind) ->
         (Kind == 184) orelse
         (Kind == 200) orelse
         (Kind == 216) orelse
-        (Kind == 208) orelse
         (Kind == 232) orelse
         (Kind == 248)).
 
@@ -13201,21 +13199,18 @@ xa_air_v_hdr_kind_size_ok_p(Kind, Sz) ->
                         true -> (Sz >= 24);
                         false -> case (Kind == 32) of
                             true -> (Sz >= 40);
-                            false -> case (Kind == 208) of
-                                true -> (Sz >= 56);
-                                false -> case ((Kind == 16) orelse
-                                    (Kind == 56) orelse
-                                    (Kind == 88) orelse
-                                    (Kind == 104) orelse
-                                    (Kind == 120) orelse
-                                    (Kind == 136) orelse
-                                    (Kind == 152) orelse
-                                    (Kind == 184) orelse
-                                    (Kind == 232) orelse
-                                    (Kind == 248)) of
-                                    true -> (Sz >= 16);
-                                    false -> nil
-                                end
+                            false -> case ((Kind == 16) orelse
+                                (Kind == 56) orelse
+                                (Kind == 88) orelse
+                                (Kind == 104) orelse
+                                (Kind == 120) orelse
+                                (Kind == 136) orelse
+                                (Kind == 152) orelse
+                                (Kind == 184) orelse
+                                (Kind == 232) orelse
+                                (Kind == 248)) of
+                                true -> (Sz >= 16);
+                                false -> nil
                             end
                         end
                     end
@@ -13231,7 +13226,6 @@ xa_air_v_hdr_kind_priv_alloc_p(Kind) ->
         (Kind == 168) orelse
         (Kind == 176) orelse
         (Kind == 200) orelse
-        (Kind == 208) orelse
         (Kind == 232)).
 
 %% Identifies header kinds with non-`val` payload fields that cannot be initialized solely via `l.alloc.fill`.

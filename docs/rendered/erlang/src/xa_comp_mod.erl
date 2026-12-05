@@ -7145,7 +7145,7 @@ xa_lean_inst_checks(Ins, Va, Tbl, Acc) ->
             true -> xa_lean_push_invalid(47, Acc);
             false -> Acc
         end;
-        AlCase_2 when AlCase_2 =:= 1; AlCase_2 =:= 22; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 28; AlCase_2 =:= 29; AlCase_2 =:= 30; AlCase_2 =:= 37; AlCase_2 =:= 56; AlCase_2 =:= 69; AlCase_2 =:= 78; AlCase_2 =:= 139; AlCase_2 =:= 79; AlCase_2 =:= 80; AlCase_2 =:= 82; AlCase_2 =:= 83; AlCase_2 =:= 84; AlCase_2 =:= 85; AlCase_2 =:= 86; AlCase_2 =:= 87; AlCase_2 =:= 88; AlCase_2 =:= 89; AlCase_2 =:= 90; AlCase_2 =:= 91; AlCase_2 =:= 92; AlCase_2 =:= 93; AlCase_2 =:= 94; AlCase_2 =:= 99; AlCase_2 =:= 100; AlCase_2 =:= 101; AlCase_2 =:= 102; AlCase_2 =:= 116; AlCase_2 =:= 117; AlCase_2 =:= 118; AlCase_2 =:= 119; AlCase_2 =:= 132; AlCase_2 =:= 133; AlCase_2 =:= 152; AlCase_2 =:= 153; AlCase_2 =:= 154; AlCase_2 =:= 156; AlCase_2 =:= 158; AlCase_2 =:= 159; AlCase_2 =:= 160; AlCase_2 =:= 163; AlCase_2 =:= 168; AlCase_2 =:= 179 -> xa_lean_push_regreg(Op, al_nth(1, Ins), al_nth(2, Ins), Acc);
+        AlCase_2 when AlCase_2 =:= 1; AlCase_2 =:= 22; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 28; AlCase_2 =:= 29; AlCase_2 =:= 30; AlCase_2 =:= 37; AlCase_2 =:= 56; AlCase_2 =:= 69; AlCase_2 =:= 78; AlCase_2 =:= 139; AlCase_2 =:= 79; AlCase_2 =:= 80; AlCase_2 =:= 82; AlCase_2 =:= 83; AlCase_2 =:= 84; AlCase_2 =:= 85; AlCase_2 =:= 86; AlCase_2 =:= 87; AlCase_2 =:= 88; AlCase_2 =:= 89; AlCase_2 =:= 90; AlCase_2 =:= 91; AlCase_2 =:= 92; AlCase_2 =:= 93; AlCase_2 =:= 94; AlCase_2 =:= 99; AlCase_2 =:= 100; AlCase_2 =:= 101; AlCase_2 =:= 102; AlCase_2 =:= 116; AlCase_2 =:= 117; AlCase_2 =:= 118; AlCase_2 =:= 119; AlCase_2 =:= 132; AlCase_2 =:= 133; AlCase_2 =:= 152; AlCase_2 =:= 153; AlCase_2 =:= 154; AlCase_2 =:= 156; AlCase_2 =:= 158; AlCase_2 =:= 159; AlCase_2 =:= 160; AlCase_2 =:= 163; AlCase_2 =:= 168 -> xa_lean_push_regreg(Op, al_nth(1, Ins), al_nth(2, Ins), Acc);
         AlCase_3 when AlCase_3 =:= 2; AlCase_3 =:= 14; AlCase_3 =:= 38; AlCase_3 =:= 81; AlCase_3 =:= 95; AlCase_3 =:= 97; AlCase_3 =:= 106; AlCase_3 =:= 111; AlCase_3 =:= 114; AlCase_3 =:= 121; AlCase_3 =:= 126; AlCase_3 =:= 127; AlCase_3 =:= 134; AlCase_3 =:= 135; AlCase_3 =:= 143 -> xa_lean_push_regmem(Op, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         AlCase_4 when AlCase_4 =:= 3; AlCase_4 =:= 39; AlCase_4 =:= 72; AlCase_4 =:= 73; AlCase_4 =:= 74; AlCase_4 =:= 96; AlCase_4 =:= 98; AlCase_4 =:= 107; AlCase_4 =:= 115; AlCase_4 =:= 122; AlCase_4 =:= 128; AlCase_4 =:= 136; AlCase_4 =:= 144; AlCase_4 =:= 151 -> xa_lean_push_regmem(Op, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), Acc);
         4 -> xa_lean_push_movimm(al_nth(1, Ins), al_nth(2, Ins), Acc);
@@ -20560,12 +20560,12 @@ xa_obj_finish_x64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps, Ext
     RtModData = xa_air_mod_data(RtMod),
     RtDm = xa_air_build_data_map_loop(RtModData, #{}),
     Cmod1 = xa_air_preintern_data_loop(RtModData, Cmod0),
-    Ur = xa_obj_x64_compile_fns(xa_air_mod_funcs(Lmod), FnLblMap, DataMap, Cmod1, nil),
-    Cmod2 = al_car(Ur),
-    UIrs = al_cdr(Ur),
-    Rr = xa_obj_x64_compile_fns(xa_air_mod_funcs(RtMod), RtLblMap, RtDm, Cmod2, nil),
-    Cmod3 = al_car(Rr),
+    Rr = xa_obj_x64_compile_fns(xa_air_mod_funcs(RtMod), RtLblMap, RtDm, Cmod1, nil),
+    Cmod2 = al_car(Rr),
     RtIrs = al_cdr(Rr),
+    Ur = xa_obj_x64_compile_fns(xa_air_mod_funcs(Lmod), FnLblMap, DataMap, Cmod2, nil),
+    Cmod3 = al_car(Ur),
+    UIrs = al_cdr(Ur),
     Ipr = xa_obj_x64_init_program_ir(Cmod3, TopFn),
     Modf = al_car(Ipr),
     InitIr = al_cdr(Ipr),
@@ -20655,12 +20655,12 @@ xa_obj_finish_a64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Minos, Sd
     RtDm = xa_be_a64_build_data_map_loop(RtModData, #{}),
     Cmod1 = xa_air_preintern_data_loop(RtModData, Cmod0),
     RaTgt = xa_air_ra_target_a64(),
-    Ur = xa_obj_a64_compile_fns(xa_air_mod_funcs(Lmod), FnLblMap, DataMap, Cmod1, RaTgt, nil),
-    Cmod2 = al_car(Ur),
-    UIrs = al_cdr(Ur),
-    Rr = xa_obj_a64_compile_fns(xa_air_mod_funcs(RtMod), RtLblMap, RtDm, Cmod2, RaTgt, nil),
-    Cmod3 = al_car(Rr),
+    Rr = xa_obj_a64_compile_fns(xa_air_mod_funcs(RtMod), RtLblMap, RtDm, Cmod1, RaTgt, nil),
+    Cmod2 = al_car(Rr),
     RtIrs = al_cdr(Rr),
+    Ur = xa_obj_a64_compile_fns(xa_air_mod_funcs(Lmod), FnLblMap, DataMap, Cmod2, RaTgt, nil),
+    Cmod3 = al_car(Ur),
+    UIrs = al_cdr(Ur),
     Ipr = xa_be_a64_init_program_ir(Cmod3, TopFn, FnLblMap),
     Modf = al_car(Ipr),
     InitIr = al_cdr(Ipr),
