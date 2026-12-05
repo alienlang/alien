@@ -22514,7 +22514,10 @@ xa_air_h2l_inst_slow(Ins, Op, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, B
                                         case ((Cname =:= "rt_b_numberp") andalso
                                             (xa_list_len(Args) =:= 2) andalso
                                             (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
-                                            true -> xa_air_h2l_emit_numberp(al_nth(1, Args), Dst, St0);
+                                            true -> case al_truthy(xa_air_h2l_arg_fix_p(1, Ak1, OrigArgs, Args, Kmap, Valtbl, Blocks)) of
+                                                true -> xa_air_h2l_emit_dst(Dst, "val", "h.const", [['imm-t']], nil, St0);
+                                                false -> xa_air_h2l_emit_numberp(al_nth(1, Args), Dst, St0)
+                                            end;
                                             false -> case ((not (Dst =:= nil orelse Dst =:= [])) andalso
                                                 (not al_null(xa_air_h2l_vs_len_known(Dst, St0))) andalso
                                                 (al_truthy(xa_air_h2l_vs_tlen_rt_p(Cname)) orelse (Cname =:= "rt_b_len")) andalso

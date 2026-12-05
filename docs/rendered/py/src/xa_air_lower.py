@@ -16815,7 +16815,10 @@ def xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valt
         if (al_equal(cname, "rt_b_numberp") and
             al_num_eq(xa_list_len(args), 2) and
             al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val")):
-            return xa_air_h2l_emit_numberp(nth(1, args), dst, st0)
+            if al_truthy(xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks)):
+                return xa_air_h2l_emit_dst(dst, "val", "h.const", [[sym("imm-t")]], None, st0)
+            else:
+                return xa_air_h2l_emit_numberp(nth(1, args), dst, st0)
         elif ((not (dst is None)) and
             (not (xa_air_h2l_vs_len_known(dst, st0) is None)) and
             (al_truthy(xa_air_h2l_vs_tlen_rt_p(cname)) or al_equal(cname, "rt_b_len")) and
