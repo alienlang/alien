@@ -406,6 +406,11 @@
      (cat "(extern-c c-mix9 \"c_mix9\" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i32) (h bool) (i u32)) -> i64)\n"
           "(def f-run () -> i64 !ffi (c-mix9 1 2 3 4 5 6 -7 t 9))\n"
           "(export-c \"al_case\" f-run () -> i64)\n"))
+    ((equal tag "standalone")
+     (let ((ps "((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64) (i f64))"))
+       (cat "(extern-c c-apply8 \"c_apply8\" ((f (c-fn " ps " -> i64)) (n i64)) -> i64)\n"
+            "(def my-cb (a b c d e g h i) (+ a h))\n"
+            "(def main () (!io !ffi) (print 5) (print (c-apply8 (ffi-callback my-cb " ps " -> i64) 3)) 0)\n")))
     ((equal tag "callback7")
      (let ((ps "((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64))"))
        (cat "(extern-c c-apply7 \"c_apply7\" ((fn (c-fn " ps " -> i64))) -> i64)\n"
@@ -420,7 +425,12 @@
 
 ;; Return the C host for one live case: it defines the case's C callees and prints `FV2=<value>`.
 (def fv2-live-c (tag)
-  (cat "#include <stdio.h>\n#include <stdint.h>\n#include <stdbool.h>\n"
+  (if (equal tag "standalone")
+    (cat "#include <stdint.h>\n"
+         "typedef int64_t (*cb8)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double);\n"
+         "int64_t c_apply8(cb8 f, int64_t n) {\n"
+         "  int64_t s = 0; for (int64_t i = 0; i < n; ++i) s += f(1, 2, 3, 4, 5, 6, 7+i, 0.5); return s; }\n")
+    (cat "#include <stdio.h>\n#include <stdint.h>\n#include <stdbool.h>\n"
        "int32_t alien_lib_init(void);\n"
        (cond
          ((equal tag "export16")
@@ -451,9 +461,9 @@
        "int main(void) {\n"
        "  if (alien_lib_init() != 0) return 3;\n"
        "  FV2_CALL;\n"
-       "  return 0; }\n"))
+       "  return 0; }\n")))
 
-;; Compile one live case with build/alien --lib --out-obj, link it with its C host, run it, and record the result.
+;; Compile and link one SysV object, run its entry point, and require exact stdout.
 (def fv2-live-one (st tmp tag name want) (!io !fs !exec)
   (let* ((ap (cat tmp "/fv2_" tag ".aln"))
          (op (cat tmp "/fv2_" tag ".o"))
@@ -461,7 +471,8 @@
          (ep (cat tmp "/fv2_" tag "_exe"))
          (_w1 (write-file ap (fv2-live-src tag)))
          (_w2 (write-file cp (fv2-live-c tag)))
-         (rc (sys-exec (list "build/alien" "--target" "x86-64-linux" "--out-obj" op "--lib" "--file" ap) ""))
+         (opts (list "build/alien" "--target" "x86-64-linux" "--out-obj" op "--file" ap))
+         (rc (sys-exec (if (equal tag "standalone") opts (append opts (list "--lib"))) ""))
          (cmsg (cat (nth 1 rc) (nth 2 rc))))
     (cond
       ((not (fx= (nth 0 rc) 0))
@@ -474,7 +485,7 @@
             (fv2-ok st name nil lmsg))
            (t
             (let ((r (sys-exec (list ep) "")))
-              (fv2-ok st name (and (fx= (nth 0 r) 0) (equal (nth 1 r) (cat "FV2=" want "\n")))
+              (fv2-ok st name (and (fx= (nth 0 r) 0) (equal (nth 1 r) want))
                 (cat "rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 r)))))))))))
 
 ;; Group 7: live SysV execution of 9/16-argument extern-c, 16-argument export-c and register/stack callbacks.
@@ -485,11 +496,12 @@
     ((null (fv2-exists "/usr/bin/gcc"))
      (fv2-skip st "live x86-64 FFI v2 cases" "/usr/bin/gcc not found"))
     (t
-     (let* ((s1 (fv2-live-one st tmp "export16" "live export-c with 16 mixed args (6 GPR + 8 FPR + 2 stack)" "959.8750"))
-            (s2 (fv2-live-one s1 tmp "extern16" "live extern-c with 16 mixed args" "959.8750"))
-            (s3 (fv2-live-one s2 tmp "extern9" "live extern-c with 9 args (i32/bool/u32 on the stack)" "900951"))
-            (s4 (fv2-live-one s3 tmp "callback" "live two-parameter ffi-callback through C (fn(30,12)*2)" "84")))
-       (fv2-live-one s4 tmp "callback7" "live seven-parameter ffi-callback (seventh argument on stack)" "7654321")))))
+     (let* ((s1 (fv2-live-one st tmp "export16" "live export-c with 16 mixed args (6 GPR + 8 FPR + 2 stack)" "FV2=959.8750\n"))
+            (s2 (fv2-live-one s1 tmp "extern16" "live extern-c with 16 mixed args" "FV2=959.8750\n"))
+            (s3 (fv2-live-one s2 tmp "extern9" "live extern-c with 9 args (i32/bool/u32 on the stack)" "FV2=900951\n"))
+            (s4 (fv2-live-one s3 tmp "callback" "live two-parameter ffi-callback through C (fn(30,12)*2)" "FV2=84\n"))
+            (s5 (fv2-live-one s4 tmp "callback7" "live seven-parameter ffi-callback (seventh argument on stack)" "FV2=7654321\n")))
+       (fv2-live-one s5 tmp "standalone" "standalone main runs and calls C with a callback" "5\n27\n")))))
 
 ;; Strip one trailing newline from command output `s`.
 (def fv2-chomp (s)
