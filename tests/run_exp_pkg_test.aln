@@ -52,7 +52,7 @@
 ;;;   xml      exp.xml pure XML 1.0 parser, canonical serializer, namespace resolver, and path queries (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 100k-element scale check.
 ;;;   cidr     exp.cidr pure IPv4/IPv6 and persistent routing suite, AArch64 -O2 under qemu-aarch64, and a native LPM scale check.
 ;;;   jsonpath exp.jsonpath pure RFC 9535 JSONPath, RFC 6901 pointer, RFC 6902 patch/diff and RFC 7396 merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and the query/copy/equality bomb timing guard.
-;;;   yaml     exp.yaml pure YAML 1.2 Core Schema parser, canonical emitter, and exp.json bridge (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, 64 MiB ceiling check, and Billion Laughs bomb timing guard (< 2 ms).
+;;;   yaml     exp.yaml pure YAML 1.2 Core Schema parser, canonical emitter, and exp.json bridge (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, 64 MiB ceiling check, Billion Laughs bomb timing guard (< 2 ms), R41 YAML Test Suite regressions (%TAG handles, split properties, alias keys, reserved directives), and the 16 MB block scalar heap bound (PEAK_LIVE <= 128 MiB).
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -1078,7 +1078,8 @@
     (run-modes repo-dir alien "exp_jsonpath_dos query, copy and equality bombs within budget" "tests/exp_jsonpath_dos_time.aln"
       (list "--strict-types" "--caps" "io") "JPATH_DOS_OK" (list 'o1 'o2))))
 
-;; Section yaml: strict zero-capability YAML 1.2 Core Schema conformance across backends, 64 MiB caps, and Billion Laughs timing guard.
+;; Section yaml: strict zero-capability YAML 1.2 Core Schema conformance across backends, 64 MiB caps, Billion Laughs timing guard,
+;; R41 YAML Test Suite regressions, and the 16 MB block scalar heap bound (PEAK_LIVE <= 128 MiB under --gc-stats).
 (def run-yaml ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "exp.yaml compiles with --caps none --strict-types -O2"
@@ -1090,7 +1091,11 @@
     (run-modes-call repo-dir alien "exp_yaml 64 MiB parse/emit ceilings" "tests/exp_yaml_test.aln"
       (list "--strict-types" "--caps" "none") "main-caps" nil "YAML_CAPS_OK" (list 'o2))
     (run-modes repo-dir alien "exp_yaml Billion Laughs & nesting bombs rejected in < 2 ms" "tests/exp_yaml_bomb_time.aln"
-      (list "--strict-types" "--caps" "io") "YAML_BOMB_OK" (list 'o1 'o2))))
+      (list "--strict-types" "--caps" "io") "YAML_BOMB_OK" (list 'o1 'o2))
+    (run-modes repo-dir alien "exp_yaml R41 %TAG/split-props/alias-key/directive regressions" "tests/exp_yaml_r41_test.aln"
+      (list "--strict-types" "--caps" "none") "YAML_R41_REGRESS_OK" (all-modes))
+    (run-peak-live-modes repo-dir alien "exp_yaml 16 MB block scalars (16.7M empty / 4.19M short lines) PEAK_LIVE <= 128 MiB"
+      "tests/exp_yaml_mem_test.aln" (list "--strict-types" "--caps" "none") "YAML_MEM_OK" 134217728 (list 'o1 'o2))))
 
 ;; Runs the selected experimental test section and returns the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)

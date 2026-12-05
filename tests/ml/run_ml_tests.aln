@@ -798,7 +798,7 @@
        "      \"M10_PURE_CAPS_NONE_OK\"\n"
        "      (error \"m10 pure probe failed\"))))\n"))
 
-;; Run the M10 suite: --caps none purity probe plus all M10 RecSys, training, fused CPU/infer perf, Flash-HSTU, serving, SHM, formal, and GPU-plan suites.
+;; Run the M10 suite: --caps none purity probe plus all M10 RecSys, training, fused CPU/infer perf, AVX-512 ISA-subset build, Flash-HSTU, serving, SHM, formal, and GPU-plan suites.
 (def run-m10 (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec !try)
   (let* ((probe-path (sh/path-join tmp-dir "m10_pure_probe.aln"))
          (wr (sh/write-atomic probe-path (m10-pure-probe-src) 384))
@@ -831,6 +831,8 @@
         nil "M10_CPU_GEMM_SDPA_R16_PASSED" (ml-modes))
       (run-modes repo-dir alien "m10_infer_qgemm_r16_test" "tests/ml/m10_infer_qgemm_r16_test.aln"
         nil "M10_INFER_QGEMM_R16_ALL_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m10_isa_subset_build_test" "tests/ml/m10_isa_subset_build_test.aln"
+        nil "M10_ISA_SUBSET_BUILD_PASSED" (list 'o2))
       (run-modes repo-dir alien "m10_sdpa_inf_scale_trap_test" "tests/ml/m10_sdpa_inf_scale_trap_test.aln"
         nil "M10_SDPA_INF_SCALE_TRAP_PASSED" (list 'o1))
       (run-modes repo-dir alien "m10_fast_lowering_test" "tests/ml/m10_fast_lowering_test.aln"
