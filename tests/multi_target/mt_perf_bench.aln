@@ -1,0 +1,349 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/mt_perf_bench.aln
+;;; Section 8 Lane 1: Multi-target compile latency/size + FFI trampoline ns/call + exact-markdown us/doc benchmark.
+;;; Emits one structured JSONL record per run (to stdout, or appended to --out <file>).
+
+(import exp.sh :as sh)
+(import exp.str :as s)
+(import exp.sjson :as sj)
+
+;; Return the canonical list of all 10 multi-target triples.
+(def all-10-targets () -> (list str)
+  (list "x86-64-linux"
+        "aarch64-linux"
+        "aarch64-apple-darwin"
+        "aarch64-apple-ios"
+        "aarch64-apple-ios-sim"
+        "aarch64-linux-android"
+        "x86-64-linux-android"
+        "x86-64-pc-windows-msvc"
+        "wasm32-unknown-unknown"
+        "wasm32-wasi"))
+
+;; Return a minimal pure Alien library source used for cross-target compile latency/size probes.
+(def target-probe-src () -> str
+  (cat
+    "(def fib ((n i64)) -> i64 (if (<= n 1) n (+ (fib (- n 1)) (fib (- n 2)))))\n"
+    "(def add2 ((a i64) (b i64)) -> i64 (+ a b))\n"
+    "(export-c \"probe_add2\" add2 ((a i64) (b i64)) -> i64)\n"))
+
+;; Benchmark compile latency (ms) and object size (bytes) for one target triple.
+(def bench-one-target ((alien-bin str) (src-path str) (scratch str) (tgt str)) -> any (!io !fs-ro !exec)
+  (let* ((ext (cond
+                ((s/starts-with tgt "wasm32") ".wasm")
+                ((s/contains tgt "windows") ".obj")
+                (t ".o")))
+         (out-path (cat scratch "/probe_" tgt ext))
+         (t-res (sh/exec-timed (list alien-bin "--target" tgt "--out-obj" out-path "--lib" "-O2" "--file" src-path) ""))
+         (rc (at t-res 0))
+         (ms (at t-res 3))
+         (sz (if (and (fx= rc 0) (sh/file-p out-path)) (sh/file-size out-path) 0))
+         (st (if (fx= rc 0) "ok" "fail-closed")))
+    (map-from-pairs
+      (list (cons "target" tgt)
+            (cons "status" st)
+            (cons "compile_ms" ms)
+            (cons "size_bytes" sz)))))
+
+;; Benchmark all targets in list and return list of result maps.
+(def bench-targets-loop ((alien-bin str) (src-path str) (scratch str) (tgts (list str)) (acc any)) -> any (!io !fs-ro !exec)
+  (if (null tgts)
+    (reverse acc)
+    (bench-targets-loop alien-bin src-path scratch (cdr tgts)
+                        (cons (bench-one-target alien-bin src-path scratch (car tgts)) acc))))
+
+;; Return the core FFI micro-benchmark Alien library source (0-arg, 6-GPR, 8-FPR, c-str, reentrant, 8-thread).
+(def ffi-core-lib-src () -> str
+  (cat
+    "(extern-c c-reenter-hop \"c_reenter_hop\" ((n i64)) -> i64)\n"
+    "(def fn-0arg () -> i64 42)\n"
+    "(def fn-6gpr ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64\n"
+    "  (+ (+ (+ a b) (+ c d)) (+ e f)))\n"
+    "(def fn-8fpr ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64)) -> f64\n"
+    "  (f64+ (f64+ (f64+ a b) (f64+ c d)) (f64+ (f64+ e f) (f64+ g h))))\n"
+    "(def fn-cstr ((s str)) -> i64 (len s))\n"
+    "(def fn-reenter-outer ((n i64)) -> i64 !ffi (c-reenter-hop n))\n"
+    "(def fn-reenter-inner ((n i64)) -> i64 (+ n 7))\n"
+    "(export-c \"mb_0arg\" fn-0arg () -> i64)\n"
+    "(export-c \"mb_6gpr\" fn-6gpr ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)\n"
+    "(export-c \"mb_8fpr\" fn-8fpr ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64)) -> f64)\n"
+    "(export-c \"mb_cstr\" fn-cstr ((s c-str)) -> i64)\n"
+    "(export-c \"mb_reenter_outer\" fn-reenter-outer ((n i64)) -> i64)\n"
+    "(export-c \"mb_reenter_inner\" fn-reenter-inner ((n i64)) -> i64)\n"))
+
+;; Return the C micro-benchmark driver measuring ns/call for core FFI trampolines and 8-thread --lib.
+(def ffi-core-c-src () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdio.h>\n"
+    "#include <stdint.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <string.h>\n"
+    "#include <time.h>\n"
+    "#include <pthread.h>\n\n"
+    "extern int alien_lib_init(void);\n"
+    "extern int alien_lib_thread_detach(void);\n"
+    "extern int alien_lib_shutdown(void);\n"
+    "extern int64_t mb_0arg(void);\n"
+    "extern int64_t mb_6gpr(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);\n"
+    "extern double mb_8fpr(double,double,double,double,double,double,double,double);\n"
+    "extern int64_t mb_cstr(const char*);\n"
+    "extern int64_t mb_reenter_outer(int64_t);\n"
+    "extern int64_t mb_reenter_inner(int64_t);\n\n"
+    "int64_t c_reenter_hop(int64_t n) { return mb_reenter_inner(n + 1); }\n\n"
+    "static uint64_t now_ns(void) {\n"
+    "  struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);\n"
+    "  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;\n"
+    "}\n\n"
+    "static volatile int64_t sink_i = 0;\n"
+    "static volatile double sink_f = 0.0;\n"
+    "static const int N_THR_ITERS = 25000;\n\n"
+    "static void* thr_worker(void* arg) {\n"
+    "  int64_t id = (int64_t)(intptr_t)arg;\n"
+    "  int64_t acc = 0;\n"
+    "  for (int i = 0; i < N_THR_ITERS; i++) acc += mb_6gpr(id, i, 3, 4, 5, 6);\n"
+    "  alien_lib_thread_detach();\n"
+    "  return (void*)(intptr_t)acc;\n"
+    "}\n\n"
+    "int main(void) {\n"
+    "  if (alien_lib_init() != 0) return 2;\n"
+    "  const int N = 100000;\n"
+    "  uint64_t t0, t1;\n"
+    "  int64_t acc = 0; double facc = 0.0;\n\n"
+    "  for (int i = 0; i < 1000; i++) acc += mb_0arg();\n"
+    "  t0 = now_ns();\n"
+    "  for (int i = 0; i < N; i++) acc += mb_0arg();\n"
+    "  t1 = now_ns();\n"
+    "  printf(\"0arg=%llu\\n\", (unsigned long long)((t1 - t0) / (uint64_t)N));\n\n"
+    "  t0 = now_ns();\n"
+    "  for (int i = 0; i < N; i++) acc += mb_6gpr(1, 2, 3, 4, 5, i);\n"
+    "  t1 = now_ns();\n"
+    "  printf(\"6gpr=%llu\\n\", (unsigned long long)((t1 - t0) / (uint64_t)N));\n\n"
+    "  t0 = now_ns();\n"
+    "  for (int i = 0; i < N; i++) facc += mb_8fpr(1.0,2.0,3.0,4.0,5.0,6.0,7.0,(double)i);\n"
+    "  t1 = now_ns();\n"
+    "  printf(\"8fpr=%llu\\n\", (unsigned long long)((t1 - t0) / (uint64_t)N));\n\n"
+    "  char s64[65]; memset(s64, 'a', 64); s64[64] = 0;\n"
+    "  t0 = now_ns();\n"
+    "  for (int i = 0; i < N; i++) acc += mb_cstr(s64);\n"
+    "  t1 = now_ns();\n"
+    "  printf(\"cstr_64b=%llu\\n\", (unsigned long long)((t1 - t0) / (uint64_t)N));\n\n"
+    "  char s4k[4097]; memset(s4k, 'b', 4096); s4k[4096] = 0;\n"
+    "  const int N4K = 20000;\n"
+    "  t0 = now_ns();\n"
+    "  for (int i = 0; i < N4K; i++) acc += mb_cstr(s4k);\n"
+    "  t1 = now_ns();\n"
+    "  printf(\"cstr_4k=%llu\\n\", (unsigned long long)((t1 - t0) / (uint64_t)N4K));\n\n"
+    "  const int NR = 50000;\n"
+    "  t0 = now_ns();\n"
+    "  for (int i = 0; i < NR; i++) acc += mb_reenter_outer(i);\n"
+    "  t1 = now_ns();\n"
+    "  printf(\"reentrant=%llu\\n\", (unsigned long long)((t1 - t0) / (uint64_t)NR));\n\n"
+    "  pthread_t th[8];\n"
+    "  t0 = now_ns();\n"
+    "  for (int k = 0; k < 8; k++) pthread_create(&th[k], NULL, thr_worker, (void*)(intptr_t)k);\n"
+    "  for (int k = 0; k < 8; k++) { void* r = NULL; pthread_join(th[k], &r); acc += (int64_t)(intptr_t)r; }\n"
+    "  t1 = now_ns();\n"
+    "  printf(\"threads8=%llu\\n\", (unsigned long long)((t1 - t0) / (uint64_t)(8 * N_THR_ITERS)));\n\n"
+    "  sink_i = acc; sink_f = facc;\n"
+    "  alien_lib_shutdown();\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Parse key=int lines from stdout into a map of string -> i64.
+(def parse-kv-lines ((lines (list str)) (m any)) -> any
+  (if (null lines)
+    m
+    (let* ((ln (s/trim (car lines)))
+           (eq-i (string-find ln "=" 0)))
+      (if (fx> eq-i 0)
+        (let* ((k (sub ln 0 eq-i))
+               (v (int (sub ln (fx+ eq-i 1) (len ln)))))
+          (parse-kv-lines (cdr lines) (if (numberp v) (put m k v) m)))
+        (parse-kv-lines (cdr lines) m)))))
+
+;; Probe optional FFI v2 12-arg stack-spill micro-benchmark; returns ns/call or -1 if unsupported.
+(def bench-12arg-opt ((alien-bin str) (gcc-bin str) (scratch str)) -> i64 (!io !fs !exec)
+  (let* ((aln-p (cat scratch "/mb12.aln"))
+         (obj-p (cat scratch "/mb12.o"))
+         (c-p (cat scratch "/mb12.c"))
+         (bin-p (cat scratch "/mb12_bin"))
+         (aln-src (cat
+                    "(def fn-12 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64)) -> i64\n"
+                    "  (+ (+ (+ a0 a1) (+ a2 a3)) (+ (+ (+ a4 a5) (+ a6 a7)) (+ (+ a8 a9) (+ a10 a11)))))\n"
+                    "(export-c \"mb_12gpr\" fn-12 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64)) -> i64)\n"))
+         (c-src (cat
+                  "#define _GNU_SOURCE\n#include <stdio.h>\n#include <stdint.h>\n#include <time.h>\n"
+                  "extern int alien_lib_init(void); extern int alien_lib_shutdown(void);\n"
+                  "extern int64_t mb_12gpr(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);\n"
+                  "static uint64_t now_ns(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return (uint64_t)ts.tv_sec*1000000000ULL+(uint64_t)ts.tv_nsec;}\n"
+                  "int main(void){if(alien_lib_init()!=0)return 2;const int N=100000;volatile int64_t acc=0;\n"
+                  "uint64_t t0=now_ns();for(int i=0;i<N;i++)acc+=mb_12gpr(1,2,3,4,5,6,7,8,9,10,11,i);uint64_t t1=now_ns();\n"
+                  "printf(\"%llu\\n\",(unsigned long long)((t1-t0)/(uint64_t)N));alien_lib_shutdown();return 0;}\n")))
+    (write-file aln-p aln-src)
+    (let ((cr (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--out-obj" obj-p "--lib" "-O2" "--file" aln-p) "")))
+      (if (not (fx= (at cr 0) 0))
+        -1
+        (progn
+          (write-file c-p c-src)
+          (let ((lr (sh/exec-cmd (list gcc-bin "-O2" c-p obj-p "-lpthread" "-o" bin-p) "")))
+            (if (not (fx= (at lr 0) 0))
+              -1
+              (let ((rr (sh/exec-cmd (list bin-p) "")))
+                (if (fx= (at rr 0) 0)
+                  (let ((v (int (s/trim (at rr 1))))) (if (numberp v) v -1))
+                  -1)))))))))
+
+;; Probe optional FFI v2 callback micro-benchmark; returns ns/call or -1 if unsupported.
+(def bench-callback-opt ((alien-bin str) (gcc-bin str) (scratch str)) -> i64 (!io !fs !exec)
+  (let* ((aln-p (cat scratch "/mbcb.aln"))
+         (obj-p (cat scratch "/mbcb.o"))
+         (c-p (cat scratch "/mbcb.c"))
+         (bin-p (cat scratch "/mbcb_bin"))
+         (aln-src (cat
+                    "(extern-c c-run-cb \"c_run_cb\" ((cb (c-fn ((x i64)) -> i64)) (n i64)) -> i64)\n"
+                    "(def cb-inc ((x i64)) -> i64 (+ x 1))\n"
+                    "(def run-cb-bench ((n i64)) -> i64 !ffi (c-run-cb (ffi-callback cb-inc ((x i64)) -> i64) n))\n"
+                    "(export-c \"mb_cb_bench\" run-cb-bench ((n i64)) -> i64)\n"))
+         (c-src (cat
+                  "#define _GNU_SOURCE\n#include <stdio.h>\n#include <stdint.h>\n#include <time.h>\n"
+                  "extern int alien_lib_init(void); extern int alien_lib_shutdown(void);\n"
+                  "extern int64_t mb_cb_bench(int64_t);\n"
+                  "int64_t c_run_cb(int64_t (*cb)(int64_t), int64_t n){int64_t a=0;for(int64_t i=0;i<n;i++)a+=cb(i);return a;}\n"
+                  "static uint64_t now_ns(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return (uint64_t)ts.tv_sec*1000000000ULL+(uint64_t)ts.tv_nsec;}\n"
+                  "int main(void){if(alien_lib_init()!=0)return 2;const int64_t N=50000;volatile int64_t r;\n"
+                  "uint64_t t0=now_ns();r=mb_cb_bench(N);uint64_t t1=now_ns();\n"
+                  "printf(\"%llu\\n\",(unsigned long long)((t1-t0)/(uint64_t)N));alien_lib_shutdown();return r>0?0:1;}\n")))
+    (write-file aln-p aln-src)
+    (let ((cr (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--out-obj" obj-p "--lib" "-O2" "--file" aln-p) "")))
+      (if (not (fx= (at cr 0) 0))
+        -1
+        (progn
+          (write-file c-p c-src)
+          (let ((lr (sh/exec-cmd (list gcc-bin "-O2" c-p obj-p "-lpthread" "-o" bin-p) "")))
+            (if (not (fx= (at lr 0) 0))
+              -1
+              (let ((rr (sh/exec-cmd (list bin-p) "")))
+                (if (fx= (at rr 0) 0)
+                  (let ((v (int (s/trim (at rr 1))))) (if (numberp v) v -1))
+                  -1)))))))))
+
+;; Benchmark exact_md.aln runtime (us/doc) on a representative markdown sample via gcc C driver.
+(def bench-exact-md ((alien-bin str) (gcc-bin str) (repo str) (scratch str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((orig-md (cat repo "/tests/multi_target/exact_markdown_poc/exact_md.aln"))
+         (obj-p (cat scratch "/emd_bench.o"))
+         (c-p (cat scratch "/emd_bench.c"))
+         (bin-p (cat scratch "/emd_bench_bin")))
+    (if (not (sh/file-p orig-md))
+      -1
+      (let* ((cr0 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--out-obj" obj-p "--lib" "-O2" "--file" orig-md) ""))
+             (use-v1 (and (not (fx= (at cr0 0) 0)) (s/contains (at cr0 2) "too many integer/pointer params")))
+             (eff-md (if use-v1 (cat scratch "/emd_v1.aln") orig-md))
+             (cr1 (if use-v1
+                    (let* ((src (read-file orig-md))
+                           (idx (string-find src "(export-c \"exact_md_style_wire\"" 0)))
+                      (if (fx< idx 0)
+                        cr0
+                        (progn
+                          (write-file eff-md
+                            (cat (sub src 0 idx)
+                                 "\n(def exact-md-style-wire-v1 ((src-ptr any) (src-len i64) (rev-s i64) (rev-e i64) (out-buf any) (out-cap i64)) -> i64 !ffi\n"
+                                 "  (exact-md-style-wire src-ptr src-len (fx>= rev-s 0) (if (fx>= rev-s 0) rev-s 0) rev-e out-buf out-cap))\n"
+                                 "(export-c \"exact_md_style_wire_v1\" exact-md-style-wire-v1 ((src-ptr c-ptr) (src-len i64) (rev-s i64) (rev-e i64) (out-buf c-ptr) (out-cap i64)) -> i64)\n"))
+                          (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--out-obj" obj-p "--lib" "-O2" "--file" eff-md) ""))))
+                    cr0)))
+        (if (not (fx= (at cr1 0) 0))
+          -1
+          (let ((c-src (cat
+                         "#define _GNU_SOURCE\n#include <stdio.h>\n#include <stdint.h>\n#include <stdbool.h>\n#include <string.h>\n#include <time.h>\n"
+                         "extern int alien_lib_init(void); extern int alien_lib_shutdown(void);\n"
+                         (if use-v1
+                           "extern int64_t exact_md_style_wire_v1(const void*,int64_t,int64_t,int64_t,void*,int64_t);\n"
+                           "extern int64_t exact_md_style_wire(const void*,int64_t,bool,int64_t,int64_t,void*,int64_t);\n")
+                         "static uint64_t now_ns(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return (uint64_t)ts.tv_sec*1000000000ULL+(uint64_t)ts.tv_nsec;}\n"
+                         "int main(void){\n"
+                         "  if(alien_lib_init()!=0)return 2;\n"
+                         "  const char* doc = \"# Heading\\n\\nParagraph with **bold**, *italic*, `code`, ~~strike~~, and [link](https://example.com).\\n\\n- [x] task one\\n- [ ] task two\\n\\n| a | b |\\n|---|---|\\n| 1 | 2 |\\n\\n```rust\\nfn main() {}\\n```\\n\";\n"
+                         "  int64_t dlen = (int64_t)strlen(doc); char buf[16384];\n"
+                         "  const int N = 200;\n"
+                         "  uint64_t t0 = now_ns();\n"
+                         "  for(int i=0;i<N;i++){\n"
+                         (if use-v1
+                           "    int64_t r = exact_md_style_wire_v1(doc, dlen, -1, 0, buf, sizeof(buf)); if(r<=0) return 3;\n"
+                           "    int64_t r = exact_md_style_wire(doc, dlen, false, 0, 0, buf, sizeof(buf)); if(r<=0) return 3;\n")
+                         "  }\n"
+                         "  uint64_t t1 = now_ns();\n"
+                         "  printf(\"%llu\\n\", (unsigned long long)((t1 - t0) / (uint64_t)(N * 1000)));\n"
+                         "  alien_lib_shutdown(); return 0;\n"
+                         "}\n")))
+            (write-file c-p c-src)
+            (let ((lr (sh/exec-cmd (list gcc-bin "-O2" c-p obj-p "-lpthread" "-o" bin-p) "")))
+              (if (not (fx= (at lr 0) 0))
+                -1
+                (let ((rr (sh/exec-cmd (list bin-p) "")))
+                  (if (fx= (at rr 0) 0)
+                    (let ((v (int (s/trim (at rr 1))))) (if (numberp v) v -1))
+                    -1))))))))))
+
+;; Parse --out <path> from CLI arguments, returning path or nil.
+(def parse-out-arg ((args (list str))) -> (? str)
+  (cond
+    ((null args) nil)
+    ((and (equal (car args) "--out") (pairp (cdr args))) (car (cdr args)))
+    (t (parse-out-arg (cdr args)))))
+
+;; Main entrypoint for mt_perf_bench.aln.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (out-file (parse-out-arg args))
+         (cwd-opt (sh/cwd))
+         (repo (sh/getenv-or "ALIEN_REPO" (if (null cwd-opt) "." cwd-opt)))
+         (alien-bin (cat repo "/build/alien"))
+         (scratch (sh/getenv-or "MT_PERF_SCRATCH" "/tmp/alien-mt2-2db0613c/scratch/w6/mt-perf"))
+         (gcc-bin (sh/which "gcc"))
+         (ts-ns (sys-time-ns))
+         (sha-res (sh/exec-cmd (list "git" "-C" repo "rev-parse" "--short" "HEAD") ""))
+         (git-sha (if (fx= (at sha-res 0) 0) (s/trim (at sha-res 1)) "unknown")))
+    (sh/mkdir-p scratch)
+    (let* ((probe-path (cat scratch "/probe.aln"))
+           (_w1 (write-file probe-path (target-probe-src)))
+           (tgt-results (bench-targets-loop alien-bin probe-path scratch (all-10-targets) nil))
+           (ffi-map
+             (if (null gcc-bin)
+               (progn
+                 (print-err "[SKIP] FFI micro-benchmarks: gcc not found")
+                 (make-map))
+               (let* ((f-aln (cat scratch "/ffi_core.aln"))
+                      (f-obj (cat scratch "/ffi_core.o"))
+                      (f-c (cat scratch "/ffi_core.c"))
+                      (f-bin (cat scratch "/ffi_core_bin")))
+                 (write-file f-aln (ffi-core-lib-src))
+                 (write-file f-c (ffi-core-c-src))
+                 (let ((cr (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--out-obj" f-obj "--lib" "-O2" "--file" f-aln) "")))
+                   (if (not (fx= (at cr 0) 0))
+                     (progn (print-err (cat "[FAIL] ffi_core compile: " (at cr 2))) (make-map))
+                     (let ((lr (sh/exec-cmd (list gcc-bin "-O2" f-c f-obj "-lpthread" "-o" f-bin) "")))
+                       (if (not (fx= (at lr 0) 0))
+                         (progn (print-err (cat "[FAIL] ffi_core link: " (at lr 2))) (make-map))
+                         (let* ((rr (sh/exec-cmd (list f-bin) ""))
+                                (m0 (if (fx= (at rr 0) 0)
+                                      (parse-kv-lines (s/split-lines (at rr 1)) (make-map))
+                                      (make-map)))
+                                (ns12 (bench-12arg-opt alien-bin gcc-bin scratch))
+                                (nscb (bench-callback-opt alien-bin gcc-bin scratch))
+                                (m1 (if (fx>= ns12 0) (put m0 "12gpr_spill" ns12) (put m0 "12gpr_spill" "skip")))
+                                (m2 (if (fx>= nscb 0) (put m1 "callback" nscb) (put m1 "callback" "skip"))))
+                           m2))))))))
+           (emd-us (if (null gcc-bin) -1 (bench-exact-md alien-bin gcc-bin repo scratch)))
+           (rec (map-from-pairs
+                  (list (cons "ts_ns" ts-ns)
+                        (cons "git_sha" git-sha)
+                        (cons "targets" (apply vec tgt-results))
+                        (cons "ffi_ns_per_call" ffi-map)
+                        (cons "exact_md_us_per_doc" emd-us))))
+           (line (sj/encode rec)))
+      (print line)
+      (if (not (null out-file))
+        (append-file out-file (cat line "\n"))
+        nil)
+      0)))
