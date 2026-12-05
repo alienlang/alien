@@ -20421,7 +20421,7 @@ fn xa_acr_reactor_apple_routines() -> Val {
                     0,
                     sym("udata")
                 ],
-                vec![sym("tailcall"), "rt_acr_kqueue_apply", sym("kq"), sym("kevs"), 4]
+                vec![sym("ret"), vec![sym("call"), "rt_acr_kqueue_apply", sym("kq"), sym("kevs"), 4]]
             ]
         ],
         vec![

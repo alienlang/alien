@@ -11806,7 +11806,7 @@ xa_acr_reactor_apple_routines() ->
                 ['call-void', "rt_acr_kqueue_pack_ev", ['+', kevs, 32], fd, -2, 66, 0, 0],
                 ['call-void', "rt_acr_kqueue_pack_ev", ['+', kevs, 64], fd, -1, rfl, 0, udata],
                 ['call-void', "rt_acr_kqueue_pack_ev", ['+', kevs, 96], fd, -2, wfl, 0, udata],
-                [tailcall, "rt_acr_kqueue_apply", kq, kevs, 4]
+                [ret, [call, "rt_acr_kqueue_apply", kq, kevs, 4]]
             ]
         ],
         [
