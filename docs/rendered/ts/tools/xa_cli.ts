@@ -4892,9 +4892,19 @@ export function xacRunBuilt(opts: XacOpts, binPath: string, tmpBin: boolean, use
   }
 }
 
-/** Check whether --acr builds a relocatable object for the selected target (Apple Mach-O or Android ELF64). */
+/** Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux library ELF64. */
 export function xacAcrObjTargetP(opts: XacOpts): boolean {
-  return al_or(xacAppleTargetP(opts), () => xacAndroidTargetP(opts));
+  return al_or(
+    xacAppleTargetP(opts),
+    () => al_or(
+      xacAndroidTargetP(opts),
+      () => (
+        al_truthy(xacEffectiveLibP(opts))
+          ? (al_equal(xacTargetName(opts), "x86-64-linux") ? true : xacA64TargetP(opts))
+          : null
+      )
+    )
+  );
 }
 
 /** Object format named in --acr object diagnostics ("a Mach-O" on Apple, "an ELF64" on Android). */
@@ -4913,7 +4923,8 @@ export function xacAcrObjKind(opts: XacOpts): string {
  */
 export function xacAppleAcrObjArgv(opts: XacOpts, compiler: string, objPath: string): XacStrList {
   const entry = (
-    al_equal(xacTargetName(opts), "x86-64-linux-android")
+    (al_equal(xacTargetName(opts), "x86-64-linux-android") ||
+      al_equal(xacTargetName(opts), "x86-64-linux"))
       ? "xa-acr-compile-x64-obj-cli"
       : "xa-acr-compile-a64-obj-cli"
   );
@@ -4921,7 +4932,9 @@ export function xacAppleAcrObjArgv(opts: XacOpts, compiler: string, objPath: str
   const r1 = xacPushOptFlag(r0, "--lib", xacEffectiveLibP(opts));
   const r2 = xacPushOptKv(r1, "--lib-prefix", opts.get("lib-prefix"));
   const r2a = xacPushOptKv(r2, "--gc-size", opts.get("gc-size"));
-  const r3 = cons((al_truthy(opts.get("o2")) ? "-O2" : "-O1"), r2a);
+  const r2b = xacPushOptKv(r2a, "--emit-header", opts.get("emit-header"));
+  const r2c = xacPushOptKv(r2b, "--emit-modulemap", opts.get("emit-modulemap"));
+  const r3 = cons((al_truthy(opts.get("o2")) ? "-O2" : "-O1"), r2c);
   const r4 = xacPushOptKv(r3, "--file", opts.get("file"));
   return reverse(r4);
 }
@@ -13721,13 +13734,11 @@ export function xacAcrConflictErr(opts: XacOpts): unknown {
     );
   } else if ((al_truthy(xacAcrObjTargetP(opts)) &&
     ((!(opts.get("manifest") === null)) ||
-      (!(opts.get("emit-header") === null)) ||
-      (!(opts.get("emit-modulemap") === null)) ||
       (!(opts.get("minos") === null)) ||
       (!(opts.get("sdk-version") === null))))) {
     return cons(
       "compile",
-      ("--acr on " + opts.get("target") + " supports only --file, --lib, --lib-prefix, --gc-size and -O2 (emit headers with a stock" + " --out-obj build)")
+      ("--acr on " + opts.get("target") + " supports only --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size and" + " -O2")
     );
   } else if ((al_truthy(xacAcrObjTargetP(opts)) &&
     (al_truthy(opts.get("strict-types")) || al_truthy(opts.get("no-typecheck"))))) {

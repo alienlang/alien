@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 40 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 41 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_reactor_data_ir/0, xa_acr_reactor_data_labels/0, xa_acr_uring_data_ir/0, xa_acr_uring_data_labels/0, xa_acr_uring_split_data/1, xa_acr_reactor_reloc_targets/0, xa_acr_reactor_x64_asm_ir/0, xa_acr_reactor_a64_asm_ir/0, xa_acr_android_blocked_stub_p/1, xa_acr_reactor_x64_asm_ir_android/0, xa_acr_reactor_a64_asm_ir_android/0, xa_acr_reactor_asm_roots/0, xa_acr_reactor_apple_expected_sigs/0, xa_acr_reactor_apple_forms_for/1, xa_acr_reactor_apple_sigs_for/1, xa_acr_reactor_forms/0, xa_acr_reactor_expected_sigs/0, xa_acr_reactor_bclo_fn_lbls/1, xa_acr_reactor_manifest_for/1, xa_acr_reactor_manifest/0, xa_acr_selftest_reactor/0]).
 
@@ -4514,6 +4514,13 @@ xa_acr_reactor_core_routines() ->
                     while,
                     ['==', 1, 1],
                     [
+                        impl,
+                        [
+                            'acr-lib',
+                            ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_lib_stopping"]], 0], 0], [break]]
+                        ]
+                    ],
+                    [
                         'if',
                         ['!=', need_drain, 0],
                         [
@@ -5575,7 +5582,13 @@ xa_acr_reactor_core_routines() ->
                     ]
                 ]
             ]
-        ],
+        ]
+    ].
+
+%% Return the reactor park and wait-fd routines (kept right after xa-acr-reactor-core-routines in the forms order).
+% local
+xa_acr_reactor_wait_routines() ->
+    [
         [
             routine,
             "rt_acr_reactor_wait_park",
@@ -9924,7 +9937,22 @@ xa_acr_reactor_node_routines() ->
                             ['set!', seq, [load, i64, ['i64->ptr', qft], 0]]
                         ],
                         ['call-void', "rt_spin_unlock", qlk],
-                        ['if', ['==', job, 0], [progn, ['sys-void', futex, qft, 128, seq, 0, 0, 0], [continue]]],
+                        [
+                            'if',
+                            ['==', job, 0],
+                            [
+                                progn,
+                                [
+                                    impl,
+                                    [
+                                        'acr-lib',
+                                        ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_lib_stopping"]], 0], 0], [break]]
+                                    ]
+                                ],
+                                ['sys-void', futex, qft, 128, seq, 0, 0, 0],
+                                [continue]
+                            ]
+                        ],
                         [
                             'let*',
                             [
@@ -10345,6 +10373,7 @@ xa_acr_reactor_node_routines() ->
             '->',
             nil,
             [attrs, noguard],
+            [impl, ['acr-lib', ['call-void', "rt_acr_lib_thr_forget"]]],
             [
                 'let*',
                 [
@@ -10495,6 +10524,7 @@ xa_acr_reactor_node_routines() ->
             '->',
             nil,
             [attrs, noguard],
+            [impl, ['acr-lib', ['call-void', "rt_acr_lib_thr_forget"]]],
             [
                 'let',
                 [[hs_ok, i64, 0], [tok, i64, 0], [claimed, i64, 0], [conn, i64, 0]],
@@ -10804,6 +10834,7 @@ xa_acr_reactor_node_routines() ->
             '->',
             nil,
             [attrs, noguard],
+            [impl, ['acr-lib', ['call-void', "rt_acr_lib_thr_forget"]]],
             [
                 'let',
                 [[one_i, i64, ['ptr->i64', [alloca, 4]]], [ts_i, i64, ['ptr->i64', [alloca, 16]]]],
@@ -12079,6 +12110,7 @@ xa_acr_reactor_forms() ->
             xa_acr_reactor_data_forms(),
             xa_acr_reactor_uring_routines(),
             xa_acr_reactor_core_routines(),
+            xa_acr_reactor_wait_routines(),
             xa_acr_reactor_unix_routines(),
             xa_acr_reactor_tcp_routines(),
             xa_acr_reactor_v6_udp_routines(),
