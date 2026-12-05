@@ -8821,7 +8821,7 @@
          (h (fx+ off 3))
          (hend (xa-comp-tmpl-skip-to-sp s h end))
          (kind (char-code-at s h))
-         (i0 (fx+ hend 1))
+         (i0 (xa-air-m4b-tmpl-skip-deps s (fx+ hend 1) end))
          (c0 (if (fx< i0 end) (char-code-at s i0) 0))
          (has-ev (or (fx= c0 36) (fx= c0 39) (fx= c0 38)))
          (ev (if has-ev
@@ -8948,14 +8948,14 @@
 ;; Lower raw runtime routines and compile them like `xa-air-par-compile-fns` (identical code, IDs and chunking),
 ;; preferring fast template-only workers when every routine hits the template table and falling back lazily otherwise.
 ;; Returns (cmod sst per-routine-bclo-lists-in-module-order); the lists are nil when `bclo-tbl` is nil.
-(def xa-air-par-lower-compile-rt (rforms target-s sigs bclo-tbl mod-data fn-lbl-map data-map cmod sst0)
+(def xa-air-par-lower-compile-rt (rforms target-s sigs bclo-tbl mod-data fn-lbl-map data-map cmod sst0 tmpl)
   (let ((n (xa-list-len rforms)))
     (if (and (>= n 48) (null (xa-cmod-sandbox-p cmod)))
       (let* ((cmodp (xa-air-preintern-data-loop mod-data cmod))
              (cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
              (nworkers 8)
              (id0 (xa-cmod-xcmid cmodp))
-             (tmpl (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)))
+             ;; The stage's template index is shared with the dependency walk.
              (starts (xa-comp-rt-tmpl-starts rforms tmpl cmodp nil))
              (res-vec
                (if (not (null starts))
@@ -12022,8 +12022,8 @@
            (nb-acc (cdr br))
            (jit1 (or jit-p
                      (xa-air-rt-jit-fn-name-p (xa-air-fn-name afn3))
-                     (xa-air-rt-any-jit-ref-p fn-refs)
-                     (xa-air-rt-any-jit-ref-p nb-acc)))
+                     (xa-air-m4b-any-full-runtime-ref-p fn-refs)
+                     (xa-air-m4b-any-full-runtime-ref-p nb-acc)))
            (rr (if jit1
                  (cons rt-seen rt-acc)
                  (xa-air-m4b-dedup-refs-loop fn-refs rt-seen rt-acc)))
@@ -12506,7 +12506,7 @@
              (b2 (if jit0 b1 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata mf) bclo-tbl (car b1) (cdr b1))))
              (b3 (if jit0 b2 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmquos mf) bclo-tbl (car b2) (cdr b2))))
              (bclos (if jit0 nil (reverse (cdr b3))))
-             (jit-f (or jit0 (xa-air-rt-any-jit-ref-p bclos)))
+             (jit-f (or jit0 (xa-air-m4b-any-full-runtime-ref-p bclos)))
              (cpos0 (car csst))
              (cpad (xa-align16-pad cpos0))
              (cpos (fx+ cpos0 cpad))
@@ -12544,6 +12544,10 @@
 ;; Select the raw (unlowered) portable runtime for an air-m4b x86-64 compile: (data rforms sigs lbl-map), the full
 ;; runtime when the program can JIT (using single-pass fast loading when templates exist), else shaken routines plus kept-name set.
 (def xa-air-m4b-select-rt-raw (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl)
+  (xa-air-m4b-select-rt-raw-indexed u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl nil))
+
+;; Use dependency prefixes from the same index used by the linker, falling back to the raw graph for missing records.
+(def xa-air-m4b-select-rt-raw-indexed (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index)
   (if uses-jit-p
     (if (xa-air-m4b-tmpl-have-p)
       (xa-comp-rt-full-fast)
@@ -12552,11 +12556,12 @@
            (extra-roots (if has-quos-p
                           (cons "rt_b_cons" (cons "rt_b_map_from_pairs" (cons "rt_b_f64" (cons "rt_cstr_to_num" er0))))
                           er0))
-           (r1 (xa-air-rt-shaken-raw-from-refs "x86-64" u-refs extra-roots))
+           (roots (xa-air-m4b-unbacked-jit-roots u-refs bclo-refs0 extra-roots))
+           (r1 (xa-air-rt-shaken-raw-from-refs-opts "x86-64" u-refs roots t index))
            (nm1 (xa-air-rt-rform-names-map (nth 1 r1) (map))))
       (if (and (xa-sb-has-p "rt_b_xa_jit_sandbox_isolated" nm1)
                (not (xa-sb-has-p "rt_sandbox_worker_main" nm1)))
-        (let ((r2 (xa-air-rt-shaken-raw-from-refs "x86-64" u-refs (cons "rt_sandbox_worker_main" extra-roots))))
+        (let ((r2 (xa-air-rt-shaken-raw-from-refs-opts "x86-64" u-refs (cons "rt_sandbox_worker_main" roots) t index)))
           (xa-append-fast r2 (list (xa-air-rt-rform-names-map (nth 1 r2) (map)))))
         (xa-append-fast r1 (list nm1))))))
 
@@ -12566,7 +12571,8 @@
 (def xa-air-m4b-stage2-rt-from-refs (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p jit-note-p)
   (let* ((bclo-tbl (xa-air-rt-bclo-table))
          ;; Routines are lowered inside the codegen workers; the shaken runtime's kept-name set feeds the non-JIT stubs.
-         (raw (xa-air-m4b-select-rt-raw u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl))
+         (index (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)))
+         (raw (xa-air-m4b-select-rt-raw-indexed u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index))
          (rt-data (nth 0 raw))
          (rt-rforms (nth 1 raw))
          (rt-fn-lbl-map (nth 3 raw))
@@ -12577,7 +12583,7 @@
                  (let ((stubs (xa-air-m4b-nonjit-stubs-ir (nth 4 raw))))
                    (if (null stubs) sst1a (xa-stream-add-ir stubs 4194304 sst1a)))))
          (rpr (xa-air-par-lower-compile-rt rt-rforms "x86-64" (nth 2 raw) (if uses-jit-p nil bclo-tbl)
-                rt-data rt-fn-lbl-map nil cmod0b sst1))
+                rt-data rt-fn-lbl-map nil cmod0b sst1 index))
          (cmod0d (nth 0 rpr))
          (sst2 (nth 1 rpr))
          (bclo-refs (if uses-jit-p
@@ -12654,8 +12660,8 @@
          (cmod0b (nth 1 res-pr))
          (data-map (nth 2 res-pr))
          (lmod (nth 3 res-pr))
-         (uses-jit-p (xa-air-rt-mod-uses-jit-p lmod))
-         (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0b)))
+         (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0b))
+         (uses-jit-p (xa-air-m4b-mod-uses-jit-p lmod bclo-refs0)))
     (list top-fn fn-lbl-map cmod0b data-map lmod uses-jit-p bclo-refs0)))
 
 ;; M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
@@ -12807,7 +12813,7 @@
              (let ((hn (str hd)))
                (cond
                  ((equal hn "__xa_vec_lit") (xa-air-m4b-expr-jit-scan rem found))
-                 ((xa-air-m4b-jit-bi-name-p hn)
+                 ((and (not (equal hn "xa-jit-call")) (xa-air-m4b-jit-bi-name-p hn))
                   (xa-air-m4b-expr-jit-scan (xa-air-m4b-push-elems tl rem) t))
                  (t (xa-air-m4b-expr-jit-scan (xa-air-m4b-push-elems tl rem) found)))))))))))
 
@@ -12844,7 +12850,7 @@
   (if (null ops)
     nil
     (let ((o (car ops)))
-      (if (and (pairp o) (eq (car o) 'imm-sym) (xa-air-rt-jit-ref-p (str (nth 1 o))))
+      (if (and (pairp o) (eq (car o) 'imm-sym) (xa-air-m4b-full-runtime-ref-p (str (nth 1 o))))
         t
         (xa-air-m4b-ops-jit-p (cdr ops))))))
 
@@ -12906,7 +12912,7 @@
          (b2 (if jit0 (cons bseen0 bacc0) (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata mf) bclo-tbl bseen0 bacc0)))
          (b3 (if jit0 b2 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmquos mf) bclo-tbl (car b2) (cdr b2))))
          (bclos (if jit0 nil (reverse (cdr b3))))
-         (jit-f (or jit0 (xa-air-rt-any-jit-ref-p bclos)))
+         (jit-f (or jit0 (xa-air-m4b-any-full-runtime-ref-p bclos)))
          (cpos0 (car csst))
          (cpad (xa-align16-pad cpos0))
          (cpos (fx+ cpos0 cpad))
@@ -13100,7 +13106,7 @@
          (u-hfns (car f-sp))
          (top-hfns (cdr f-sp))
          (pre-jit-p (or (xa-air-m4b-hfuncs-jit-p hfuncs)
-                        (xa-air-rt-any-jit-ref-p (xa-air-rt-collect-bclo-refs nil cmodp))))
+                        (xa-air-m4b-any-full-runtime-ref-p (xa-air-rt-collect-bclo-refs nil cmodp))))
          (cmodw (xa-air-m4b-worker-cmod cmodp prof))
          (id0 (xa-cmod-xcmid cmodp))
          (n-u (xa-list-len u-hfns))
@@ -13143,7 +13149,7 @@
                          (reverse (cdr (xa-air-rt-scan-sexp-bclos mod-data (xa-air-rt-bclo-table) (map) nil)))))
              (cmod-bclos (if jit-chunks nil (xa-air-rt-collect-bclo-refs nil cmodp)))
              (bclo-refs0 (if jit-chunks nil (xa-air-m4b-merge-bclos chunk-bclos (xa-air-m4b-merge-bclos md-bclos cmod-bclos))))
-             (uses-jit-p (or jit-chunks (xa-air-rt-any-jit-ref-p bclo-refs0)))
+             (uses-jit-p (or jit-chunks (xa-air-m4b-any-full-runtime-ref-p bclo-refs0)))
              (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmodp))
              (cmod-rt0 (xa-cmod-upd cmodp :id (+ id0 (* (+ k-user 3) 10000000))))
              (s2 (xa-air-m4b-stage2-rt-from-refs u-refs cmod-rt0 uses-jit-p bclo-refs0 has-quos-p jit-note-p))
@@ -13289,7 +13295,7 @@
                      (has-quos-p (nth 4 unp))
                      (cmod-bclos (if jit-chunks nil (xa-air-rt-collect-bclo-refs nil cmodp)))
                      (bclo-refs0 (if jit-chunks nil (xa-air-m4b-merge-bclos chunk-bclos cmod-bclos)))
-                     (uses-jit-p (or jit-chunks (xa-air-rt-any-jit-ref-p bclo-refs0)))
+                     (uses-jit-p (or jit-chunks (xa-air-m4b-any-full-runtime-ref-p bclo-refs0)))
                      (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmodp))
                      ;; Keep RT label IDs strictly disjoint from all user + top worker IDs
                      (cmod-rt0 (xa-cmod-upd cmodp :id (+ id0 (* (+ k-user 3) 10000000))))
@@ -13346,9 +13352,9 @@
                  (xa-air-mk-mod (xa-air-mod-name lmod0) (xa-air-mod-data lmod0)
                    (xa-air-attach-prof-fids-loop (xa-air-mod-funcs lmod0) (xa-cmod-xcmfuns cmod0b) top-fn nil)
                    (xa-air-mod-attrs lmod0))))
-         (uses-jit-p (xa-air-rt-mod-uses-jit-p lmod))
-         (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmod0b))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0b))
+         (uses-jit-p (xa-air-m4b-mod-uses-jit-p lmod bclo-refs0))
+         (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmod0b))
          (s2 (xa-air-m4b-stage2-rt-opts lmod cmod0b uses-jit-p bclo-refs0 jit-note-p))
          (cmod0d (nth 0 s2))
          (sst2 (nth 1 s2))
