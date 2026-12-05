@@ -131,7 +131,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Server echo loop echoing text/binary messages and reporting received Close details to parent.
-(def- ws-echo-loop ((conn ws/WsConn) (parent pid)) -> bool !actors
+(def- ws-echo-loop ((conn ws/WsConn) (parent (pid (list (or sym i64 str))))) -> bool !actors
   (let ((msg (ws/acr-ws-recv conn)))
     (if (null msg)
       (progn (send parent (list 'echo-eof)) nil)
@@ -146,10 +146,10 @@
            (ws/acr-ws-send-binary conn d)
            (ws-echo-loop conn parent))
           ((eq k 'close)
-           (send parent (list 'echo-closed c d))
+           (send parent (cons 'echo-closed (cons c (cons d nil))))
            t)
           (t
-           (send parent (list 'echo-err c d))
+           (send parent (cons 'echo-err (cons c (cons d nil))))
            nil))))))
 
 ;; Run Phase 2 verifying 7-bit text, 16-bit binary, >65KB 64-bit binary, fragmented text, Ping->Pong, and Close 1000.
@@ -224,7 +224,7 @@
   (HubJoin (id i64) (conn ws/WsConn))
   (HubLeave (id i64))
   (HubBroadcast (text str))
-  (HubStop (reply-to pid)))
+  (HubStop (reply-to (pid sym))))
 
 ;; Broadcast text to all currently subscribed WebSocket connections in conns.
 (def- hub-broadcast-all ((conns (list ws/WsConn)) (text str)) -> bool !actors
@@ -241,7 +241,7 @@
     (map-vals-loop m (cdr ks) (cons (get m (car ks)) acc))))
 
 ;; Pub/sub broadcast hub actor maintaining active subscribers and pushing broadcasts concurrently.
-(def- ws-hub-loop ((subs (map i64 ws/WsConn)) (expected-joins i64) (ready-to pid) (notified bool)) -> sym !actors
+(def- ws-hub-loop ((subs (map i64 ws/WsConn)) (expected-joins i64) (ready-to (pid sym)) (notified bool)) -> sym !actors
   (let ((cmd (recv)))
     (match cmd
       ((HubJoin id conn)
@@ -261,7 +261,7 @@
        'stopped))))
 
 ;; Per-connection server handler joining the pub/sub hub and forwarding client publishes to HubBroadcast.
-(def- ws-hub-conn-loop ((conn ws/WsConn) (hub pid) (cid i64)) -> bool !actors
+(def- ws-hub-conn-loop ((conn ws/WsConn) (hub (pid HubCmd)) (cid i64)) -> bool !actors
   (let ((msg (ws/acr-ws-recv conn)))
     (cond
       ((null msg)
@@ -291,10 +291,10 @@
       (pubsub-recv-loop conn (fx- rem 1) (put seen (ws/wsmessage-data msg) t)))))
 
 ;; Full-duplex pub/sub client actor: joins hub, spawns concurrent publisher while reading broadcasts.
-(def- pubsub-client-actor ((port i64) (cid i64) (n-msgs i64) (total-expected i64) (parent pid)) -> sym (!io !fs-ro !actors)
+(def- pubsub-client-actor ((port i64) (cid i64) (n-msgs i64) (total-expected i64) (parent (pid (list (or sym i64))))) -> sym (!io !fs-ro !actors)
   (let ((conn (require-val "pubsub-connect"
                 (ws/acr-ws-connect "127.0.0.1" port (cat "/room?id=" (str cid))))))
-    (send parent (list 'client-connected cid))
+    (send parent (cons 'client-connected (cons cid nil)))
     (recv-match
       ('go-publish t)
       ((:after 10000) (error "t29 FAIL: pubsub go-publish timeout")))
@@ -309,12 +309,12 @@
           ('pub-done t)
           ((:after 10000) (error "t29 FAIL: pubsub pub-done timeout")))
         (ws/acr-ws-close conn 1000 "pubsub-done")
-        (send parent (list 'pubsub-client-ok cid unique-got))
+        (send parent (cons 'pubsub-client-ok (cons cid (cons unique-got nil))))
         'ok))))
 
 ;; Spawn n concurrent pub/sub client actors and collect their pids.
 (def- spawn-pubsub-clients ((port i64) (i i64) (n i64) (n-msgs i64) (total i64)
-                            (parent pid) (acc (list pid))) -> (list pid) (!io !fs-ro !actors)
+                            (parent (pid (list (or sym i64)))) (acc (list (pid sym)))) -> (list (pid sym)) (!io !fs-ro !actors)
   (if (fx>= i n)
     acc
     (let ((p (spawn (lambda () (pubsub-client-actor port i n-msgs total parent)) nil)))
@@ -329,7 +329,7 @@
       ((:after 10000) (error "t29 FAIL: pubsub connect timeout")))))
 
 ;; Send 'go-publish to every client pid.
-(def- send-go-all ((pids (list pid))) -> bool !actors
+(def- send-go-all ((pids (list (pid sym)))) -> bool !actors
   (if (null pids)
     t
     (progn

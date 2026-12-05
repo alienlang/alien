@@ -271,7 +271,7 @@
       (t (map ':status "404" ':body "not found" ':content-type "text/plain")))))
 
 ;; Spawn w concurrent HTTPS client actors (verifying pinned Ed25519 pubkey).
-(def- spawn-https-clients ((w i64) (i i64) (port i64) (pin-pub str) (parent pid)) -> bool (!io !fs-ro !actors)
+(def- spawn-https-clients ((w i64) (i i64) (port i64) (pin-pub str) (parent (pid (list sym)))) -> bool (!io !fs-ro !actors)
   (if (fx>= i w)
     t
     (progn
