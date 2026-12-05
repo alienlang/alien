@@ -6,8 +6,6 @@
 #endif
 #include "rt_ptx_entry.h"
 
-#define RT_CPU_ISA_TAG_SIZE 128
-
 static inline size_t rt_cuda_align_alloc(size_t nbytes) {
     if (nbytes < 256u) return 256u;
     if (nbytes <= (1u << 20)) {
@@ -516,30 +514,6 @@ static bool rt_verify_cached_so(const char *so_path, const char *sha_path) {
     return memcmp(expected, actual, 64) == 0;
 }
 
-/* Fingerprints the native compiler's host ISA inputs for the C11 kernel cache.
- * Full feature words distinguish CPUs that share the same headline AVX level. */
-static void rt_cpu_isa_tag(char *out, size_t outsz) {
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    unsigned int cpu = 0, l1c = 0, l1d = 0, l7b = 0, l7c = 0, l7d = 0;
-    unsigned int l71a = 0, l71d = 0, extc = 0, max7, a, b, c, d;
-    unsigned int xcr0_lo = 0, xcr0_hi = 0;
-    if (__get_cpuid(1, &cpu, &b, &l1c, &l1d) && (l1c & bit_OSXSAVE)) {
-        /* CPUID can advertise AVX extensions that the OS has not enabled. */
-        __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
-    }
-    if (__get_cpuid_count(7, 0, &max7, &l7b, &l7c, &l7d) && max7 >= 1)
-        __cpuid_count(7, 1, l71a, b, c, l71d);
-    __get_cpuid(0x80000001u, &a, &b, &extc, &d);
-    snprintf(out, outsz, "isa=x86_64:%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x%08x|",
-             cpu, l1c, l1d, l7b, l7c, l7d, l71a, l71d, extc, xcr0_hi, xcr0_lo);
-#elif defined(__aarch64__) && defined(__linux__)
-    snprintf(out, outsz, "isa=aarch64:%lx:%lx|",
-             (unsigned long)getauxval(AT_HWCAP), (unsigned long)getauxval(AT_HWCAP2));
-#else
-    snprintf(out, outsz, "isa=generic|");
-#endif
-}
-
 /* Counts .param declarations for the requested entry before launch. Returns -1
  * for a missing entry or an unterminated parameter list. */
 static int rt_ptx_entry_param_count(const char *ptx, const char *name) {
@@ -558,6 +532,114 @@ static int rt_ptx_entry_param_count(const char *ptx, const char *name) {
             s++;
         }
     }
+}
+
+/* Raw host ISA words that decide what `gcc -march=native` may emit for a C11 kernel. */
+typedef struct {
+    uint32_t words[32];
+    int nwords;
+} RtIsaFingerprint;
+
+/* Appends one 32-bit word to fp (bounded by the fixed word array). */
+static inline void rt_isa_push(RtIsaFingerprint *fp, uint32_t w) {
+    if (fp->nwords < (int)(sizeof(fp->words) / sizeof(fp->words[0]))) fp->words[fp->nwords++] = w;
+}
+
+/* Fingerprints the host from raw CPUID feature leaves plus the OS-enabled XSAVE state (XCR0),
+ * the same inputs gcc's -march=native detection reads: vendor and max leaf, leaf 1 signature,
+ * ECX and EDX (EBX is skipped: it carries the per-core APIC id), leaf 7 subleaves 0 and 1, leaf
+ * 0xD subleaf 1, leaf 0x24 (AVX10), and extended leaves 0x80000001 and 0x80000008. Two hosts
+ * share compiled kernels only when every word matches, so an object built with, e.g., the
+ * AVX512-VBMI/VBMI2/BITALG/VPOPCNTDQ/GFNI/VAES/VPCLMULQDQ of an Ice Lake can never be dlopen'ed
+ * on a Cascade Lake (and SIGILL) through a shared XDG cache directory. */
+static void rt_isa_fingerprint(RtIsaFingerprint *fp) {
+    memset(fp, 0, sizeof(*fp));
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    unsigned int max_leaf = __get_cpuid_max(0, NULL);
+    rt_isa_push(fp, 0x86u);
+    if (max_leaf == 0) return;
+    __cpuid(0, a, b, c, d);
+    rt_isa_push(fp, a); rt_isa_push(fp, b); rt_isa_push(fp, c); rt_isa_push(fp, d);
+    __cpuid(1, a, b, c, d);
+    rt_isa_push(fp, a); rt_isa_push(fp, c); rt_isa_push(fp, d);
+    if ((c & (1u << 27)) != 0) {
+        uint32_t xlo = 0, xhi = 0;
+        __asm__ __volatile__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0u));
+        rt_isa_push(fp, xlo); rt_isa_push(fp, xhi);
+    } else {
+        rt_isa_push(fp, 0u); rt_isa_push(fp, 0u);
+    }
+    if (max_leaf >= 7u) {
+        __cpuid_count(7, 0, a, b, c, d);
+        unsigned int max_sub7 = a;
+        rt_isa_push(fp, a); rt_isa_push(fp, b); rt_isa_push(fp, c); rt_isa_push(fp, d);
+        if (max_sub7 >= 1u) {
+            __cpuid_count(7, 1, a, b, c, d);
+            rt_isa_push(fp, a); rt_isa_push(fp, b); rt_isa_push(fp, c); rt_isa_push(fp, d);
+        }
+    }
+    if (max_leaf >= 0xDu) {
+        __cpuid_count(0xD, 1, a, b, c, d);
+        rt_isa_push(fp, a);
+    }
+    if (max_leaf >= 0x24u) {
+        __cpuid_count(0x24, 0, a, b, c, d);
+        rt_isa_push(fp, a); rt_isa_push(fp, b);
+    }
+    unsigned int max_ext = __get_cpuid_max(0x80000000u, NULL);
+    rt_isa_push(fp, max_ext);
+    if (max_ext >= 0x80000001u) {
+        __cpuid(0x80000001u, a, b, c, d);
+        rt_isa_push(fp, c); rt_isa_push(fp, d);
+    }
+    if (max_ext >= 0x80000008u) {
+        __cpuid(0x80000008u, a, b, c, d);
+        rt_isa_push(fp, b);
+    }
+#elif defined(__aarch64__) && defined(__linux__)
+    /* Preserve Batch B's Linux AArch64 feature split, including upper HWCAP bits. */
+    uint64_t hwcap = getauxval(AT_HWCAP);
+    uint64_t hwcap2 = getauxval(AT_HWCAP2);
+    rt_isa_push(fp, 0xa64u);
+    rt_isa_push(fp, (uint32_t)hwcap);
+    rt_isa_push(fp, (uint32_t)(hwcap >> 32));
+    rt_isa_push(fp, (uint32_t)hwcap2);
+    rt_isa_push(fp, (uint32_t)(hwcap2 >> 32));
+#elif defined(__aarch64__)
+    rt_isa_push(fp, 0xa64u);
+#else
+    rt_isa_push(fp, 0u);
+#endif
+}
+
+/* Content-addressed C11 kernel cache key: sha256(compile-flag tag | host ISA words | prologue |
+ * source). The tag records the -mfma choice, the ISA words keep -march=native objects
+ * per-CPU-feature-set, and the shared prologue compiled ahead of every kernel is hashed too. */
+static void rt_c11_cache_key(const RtIsaFingerprint *fp, bool use_fma,
+                             const uint8_t *code, size_t code_len, char out_hex[65]) {
+    static const char KEY_PREFIX[] = "c11-v14|-O3 -march=native -ffp-contract=off -fno-fast-math -fno-math-errno -fno-trapping-math|";
+    static const char KEY_FMA[] = "c11-v14|-O3 -march=native -ffp-contract=off -fno-fast-math -fno-math-errno -fno-trapping-math -mfma|";
+    RtSha256 ctx;
+    rt_sha256_init(&ctx);
+    if (use_fma) rt_sha256_update(&ctx, KEY_FMA, sizeof(KEY_FMA) - 1);
+    else rt_sha256_update(&ctx, KEY_PREFIX, sizeof(KEY_PREFIX) - 1);
+    uint8_t isa[4 + sizeof(fp->words)];
+    size_t nw = (fp->nwords > 0) ? (size_t)fp->nwords : 0u;
+    if (nw > sizeof(fp->words) / sizeof(fp->words[0])) nw = sizeof(fp->words) / sizeof(fp->words[0]);
+    isa[0] = (uint8_t)nw; isa[1] = 'i'; isa[2] = 's'; isa[3] = 'a';
+    for (size_t i = 0; i < nw; ++i) {
+        uint32_t w = fp->words[i];
+        isa[4 + 4 * i + 0] = (uint8_t)(w & 0xffu);
+        isa[4 + 4 * i + 1] = (uint8_t)((w >> 8) & 0xffu);
+        isa[4 + 4 * i + 2] = (uint8_t)((w >> 16) & 0xffu);
+        isa[4 + 4 * i + 3] = (uint8_t)((w >> 24) & 0xffu);
+    }
+    rt_sha256_update(&ctx, isa, 4 + 4 * nw);
+    rt_sha256_update(&ctx, "|", 1);
+    rt_sha256_update(&ctx, ALIEN_KERNEL_PROLOGUE, sizeof(ALIEN_KERNEL_PROLOGUE) - 1);
+    if (code_len > 0 && code) rt_sha256_update(&ctx, code, code_len);
+    rt_sha256_hex(&ctx, out_hex);
 }
 
 static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
@@ -683,26 +765,16 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         }
 
         /* FMA is only for explicit fma/fmaf calls. Never contract ordinary
-         * multiply/add expressions. Keep the two ISA classes in separate cache entries. */
+         * multiply/add expressions. Keep the two ISA classes in separate cache entries,
+         * and key every entry on the host ISA fingerprint (see rt_isa_fingerprint). */
         bool use_fma = false;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         use_fma = __builtin_cpu_supports("avx") && __builtin_cpu_supports("fma");
 #endif
-        static const char KEY_PREFIX[] = "c11-v13|-O3 -march=native -ffp-contract=off -fno-fast-math -fno-math-errno -fno-trapping-math|";
-        static const char KEY_FMA[] = "c11-v13|-O3 -march=native -ffp-contract=off -fno-fast-math -fno-math-errno -fno-trapping-math -mfma|";
-        char isa_tag[RT_CPU_ISA_TAG_SIZE];
-        rt_cpu_isa_tag(isa_tag, sizeof(isa_tag));
-        RtSha256 ctx;
-        rt_sha256_init(&ctx);
-        if (use_fma) rt_sha256_update(&ctx, KEY_FMA, sizeof(KEY_FMA) - 1);
-        else rt_sha256_update(&ctx, KEY_PREFIX, sizeof(KEY_PREFIX) - 1);
-        /* -march=native objects run only on hosts with the same ISA extensions, and
-         * the shared prologue is compiled into every kernel: key on both. */
-        rt_sha256_update(&ctx, isa_tag, strlen(isa_tag));
-        rt_sha256_update(&ctx, ALIEN_KERNEL_PROLOGUE, sizeof(ALIEN_KERNEL_PROLOGUE) - 1);
-        if (code_len > 0) rt_sha256_update(&ctx, code, code_len);
+        RtIsaFingerprint isa_fp;
+        rt_isa_fingerprint(&isa_fp);
         char hex[65];
-        rt_sha256_hex(&ctx, hex);
+        rt_c11_cache_key(&isa_fp, use_fma, code, code_len, hex);
 
         char final_so[PATH_MAX];
         char final_sha[PATH_MAX];
@@ -1149,12 +1221,16 @@ static void rt_kernels_cleanup(RtState *st) {
  * Built-in PTX 7.0 Half-Precision (bf16/f16) Vectorized 64-bit Cast & Copy
  * ------------------------------------------------------------------------- */
 
+/* Round up without overflowing, then clamp to the CUDA X grid limit. */
+static inline unsigned int rt_cuda_grid_1d(uint64_t work_items, unsigned int bx) {
+    uint64_t blocks = work_items ? 1 + (work_items - 1) / bx : 1;
+    return (unsigned int)(blocks > INT32_MAX ? INT32_MAX : blocks);
+}
+
+/* Grid-stride kernels can cap residency well below the hardware limit. */
 static inline unsigned int rt_cuda_grid_1d_capped(uint64_t work_items, unsigned int bx) {
-    if (work_items == 0) return 1u;
-    uint64_t blocks = (work_items + (uint64_t)bx - 1ULL) / (uint64_t)bx;
-    if (blocks == 0) blocks = 1ULL;
-    if (blocks > 131072ULL) blocks = 131072ULL;
-    return (unsigned int)blocks;
+    unsigned int blocks = rt_cuda_grid_1d(work_items, bx);
+    return blocks > 131072u ? 131072u : blocks;
 }
 
 static const char RT_CUDA_HALF_PTX[] =
@@ -1536,6 +1612,38 @@ static bool rt_cuda_half_copy_strided(RtState *st, RtSlot *src, int rank, int64_
             return false;
         }
     }
+    if (iter_n > out_numel) {
+        if (errcode) strcpy(errcode, "ERR_BOUNDS");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "copy_strided shape exceeds out_numel");
+        return false;
+    }
+    /* Validate min/max index bounds against src->numel and out_numel before launching. */
+    if (iter_n > 0) {
+        int64_t in_min = in_off, in_max = in_off, out_min = out_off, out_max = out_off;
+        for (int d = 0; d < rank; ++d) {
+            int64_t span = dims[d] - 1;
+            if (span > 0) {
+                int64_t di = 0, do_ = 0;
+                if (__builtin_mul_overflow(span, ist[d], &di) ||
+                    __builtin_mul_overflow(span, ost[d], &do_) ||
+                    (di < 0 ? __builtin_add_overflow(in_min, di, &in_min)
+                            : __builtin_add_overflow(in_max, di, &in_max)) ||
+                    (do_ < 0 ? __builtin_add_overflow(out_min, do_, &out_min)
+                             : __builtin_add_overflow(out_max, do_, &out_max))) {
+
+                    if (errcode) strcpy(errcode, "ERR_BOUNDS");
+                    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "copy_strided stride overflow");
+                    return false;
+                }
+            }
+        }
+        if (in_min < 0 || in_max >= src->numel || out_min < 0 || out_max >= out_numel) {
+
+            if (errcode) strcpy(errcode, "ERR_BOUNDS");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "copy_strided index out of bounds");
+            return false;
+        }
+    }
     if (!rt_cuda_ensure_half_mod(st, errcode, errbuf, errsz)) return false;
     int out_slot = rt_alloc_slot(st, src->dtype, out_numel, out_h, errbuf, errsz);
     if (out_slot < 0) {
@@ -1555,33 +1663,6 @@ static bool rt_cuda_half_copy_strided(RtState *st, RtSlot *src, int rank, int64_
         }
     }
     if (iter_n == 0) return true;
-    /* Validate min/max index bounds against src->numel and out_numel before launching. */
-    int64_t in_min = in_off, in_max = in_off, out_min = out_off, out_max = out_off;
-    for (int d = 0; d < rank; ++d) {
-        int64_t span = dims[d] - 1;
-        if (span > 0) {
-            int64_t di = 0, do_ = 0;
-            if (__builtin_mul_overflow(span, ist[d], &di) ||
-                __builtin_mul_overflow(span, ost[d], &do_) ||
-                (di < 0 ? __builtin_add_overflow(in_min, di, &in_min)
-                        : __builtin_add_overflow(in_max, di, &in_max)) ||
-                (do_ < 0 ? __builtin_add_overflow(out_min, do_, &out_min)
-                         : __builtin_add_overflow(out_max, do_, &out_max))) {
-                rt_free_slot_idx(st, out_slot);
-                *out_h = 0;
-                if (errcode) strcpy(errcode, "ERR_BOUNDS");
-                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "copy_strided stride overflow");
-                return false;
-            }
-        }
-    }
-    if (in_min < 0 || in_max >= src->numel || out_min < 0 || out_max >= out_numel) {
-        rt_free_slot_idx(st, out_slot);
-        *out_h = 0;
-        if (errcode) strcpy(errcode, "ERR_BOUNDS");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "copy_strided index out of bounds");
-        return false;
-    }
     uint64_t n = (uint64_t)iter_n;
     CUdeviceptr in_p = src->dev_ptr;
     CUdeviceptr out_p = st->slots[out_slot].dev_ptr;

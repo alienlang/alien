@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 889 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 868 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3395,29 +3395,6 @@ export function xaAirLEmitTupRetguard(v: unknown, n: unknown, bok0: unknown, bfa
 }
 
 /**
- * Emit a runtime return guard validating a Wave-T9B length-indexed typed vector (`f64-vec` .. `u8-vec`) of
- * exact length `n`: the AIR kind test, then the element count the header stores at +3. The count load runs on
- * the refined value, so its offset stays inside that kind's layout window for `xa-air-verify-mod`.
- * `bok0`/`bfail` are nil for a standalone guard and name the chain's blocks inside a `(or ...)` union guard.
- */
-export function xaAirLEmitTvecRetguard(v: unknown, kind: unknown, n: unknown, bok0: unknown, bfail: unknown, st: unknown): unknown {
-  const bl = xaAirLFreshBlk("tvl_", st);
-  const okr = xaAirLGuardOkBlk("tvok_", bok0, tail(bl));
-  const trr = xaAirLGuardFailBlk("tvtr_", bfail, tail(okr));
-  const bok = head(okr);
-  const btr = head(trr);
-  const kr = xaAirLEmit1("tvk", "b1", "h.is", [[sym("imm-kind"), kind], [sym("var"), v]], tail(trr));
-  const st1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(kr), head(bl), btr), tail(kr));
-  const st2 = xaAirLOpenBlk(head(bl), null, null, st1);
-  const vvr = xaAirLEmit1("tvv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", kind]]], st2);
-  const lnr = xaAirLEmit1("tvln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(vvr)], [sym("imm-i"), 3n]], tail(vvr));
-  const lck = xaAirLEmit1("tvlk", "b1", "l.eq", [[sym("var"), head(lnr)], [sym("imm-i"), n]], tail(lnr));
-  const __th_1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(lck), bok, btr), tail(lck));
-  const __th_2 = xaAirLFinishGuardBlks(bok, btr, bfail, __th_1);
-  return cons(head(vvr), __th_2);
-}
-
-/**
  * Emit a runtime guard validating an ADT value: a plain boxed vector whose slot-0 fixnum tag lies in
  * `[base, base + nvars)`. Returns the `vec`-refined value so field reads inside the guarded region stay in bounds.
  */
@@ -3526,8 +3503,6 @@ export function xaAirLEmitOneRetguardNonopt(v: unknown, gk: unknown, st: unknown
     return xaAirLEmitPvecRetguard(v, null, null, st);
   } else if ((pairp(gk) && al_eq(head(gk), sym("tup")))) {
     return xaAirLEmitTupRetguard(v, nth(1n, gk), null, null, st);
-  } else if (al_truthy(xaAirLGkTvecP(gk))) {
-    return xaAirLEmitTvecRetguard(v, nth(1n, gk), nth(2n, gk), null, null, st);
   } else {
     return cons(v, st);
   }
@@ -3554,11 +3529,8 @@ export function xaAirLGkHeadP(h: unknown): unknown {
           (
             al_eq(h, sym("adt")) ||
             (
-              al_eq(h, sym("tvec")) ||
-              (
-                al_eq(h, sym("struct")) ||
-                (al_eq(h, sym("raw-f64-struct")) || al_eq(h, sym("raw-i64-struct")))
-              )
+              al_eq(h, sym("struct")) ||
+              (al_eq(h, sym("raw-f64-struct")) || al_eq(h, sym("raw-i64-struct")))
             )
           )
         )
@@ -3640,8 +3612,6 @@ export function xaAirLEmitGuardTestBr(v: unknown, gk: unknown, bok: unknown, bfa
     return xaAirLEmitPvecRetguard(v, bok, bfail, st);
   } else if (al_eq(head(gk), sym("tup"))) {
     return xaAirLEmitTupRetguard(v, nth(1n, gk), bok, bfail, st);
-  } else if (al_eq(head(gk), sym("tvec"))) {
-    return xaAirLEmitTvecRetguard(v, nth(1n, gk), nth(2n, gk), bok, bfail, st);
   } else {
     return xaAirLEmitGuardJump(v, bok, st);
   }
@@ -4724,7 +4694,7 @@ export function xaAirLFinishArgs(tag: unknown, data: unknown, vnames: unknown, e
       const rfact = (stringp(rg0) ? (al_equal(rg0, "fix") ? "fix" : ((!(xaAirKindInfo(rg0) === null)) ? ["kind", rg0] : null)) : (pairp(rg0) ? ((al_eq(head(rg0), sym("tup")) ||
         al_eq(head(rg0), sym("struct")) ||
         al_eq(head(rg0), sym("adt")) ||
-        al_eq(head(rg0), sym("pvec"))) ? ["kind", "vec"] : (al_eq(head(rg0), sym("tvec")) ? ["kind", nth(1n, rg0)] : (al_eq(head(rg0), sym("raw-f64-struct")) ? ["kind", "raw-f64-struct"] : (al_eq(head(rg0), sym("raw-i64-struct")) ? ["kind", "raw-i64-struct"] : null)))) : null));
+        al_eq(head(rg0), sym("pvec"))) ? ["kind", "vec"] : (al_eq(head(rg0), sym("raw-f64-struct")) ? ["kind", "raw-f64-struct"] : (al_eq(head(rg0), sym("raw-i64-struct")) ? ["kind", "raw-i64-struct"] : null))) : null));
       const r = (
         (rfact === null)
           ? xaAirLEmit1("r", "val", "call", cons([sym("imm-sym"), fname], vargs), st0)
@@ -9952,54 +9922,6 @@ export function xaAirLStripOptPfx(s: unknown): unknown {
   }
 }
 
-/** True when string `s` starts with prefix `p` and carries at least one byte after it. */
-export function xaAirLVnPfxP(s: unknown, p: unknown): unknown {
-  return (al_bool((al_len(s) > al_len(p))) && al_equal(al_sub(s, 0n, al_len(p)), p));
-}
-
-/**
- * Pair a length-indexed descriptor's AIR kind with the fixed length parsed from its `<N>` suffix, or nil
- * when the suffix is not a decimal count.
- */
-export function xaAirLVnMk(kind: unknown, ns: unknown): unknown {
-  const n = xaAirLParseUint(ns);
-  if ((n === null)) {
-    return null;
-  } else {
-    return cons(kind, n);
-  }
-}
-
-/**
- * Split a Wave-T9B length-indexed vector descriptor (`"vecn:4"`, `"f64vn:16"`, `"i64vn:15"`, `"f32vn:8"`,
- * `"i32vn:4"`, `"u8vn:16"`) into `(air-kind . N)`; nil for every other normalized type code. `"vecn:<N>"` is a
- * plain boxed vector (subtag 104) of exactly `N` elements, exactly the shape `"tup:<N>"` already describes.
- */
-export function xaAirLVnSpec(pt: unknown): unknown {
-  if ((!stringp(pt))) {
-    return null;
-  } else if (al_truthy(xaAirLVnPfxP(pt, "vecn:"))) {
-    return xaAirLVnMk("vec", al_sub(pt, 5n, al_len(pt)));
-  } else if (al_truthy(xaAirLVnPfxP(pt, "f64vn:"))) {
-    return xaAirLVnMk("f64-vec", al_sub(pt, 6n, al_len(pt)));
-  } else if (al_truthy(xaAirLVnPfxP(pt, "i64vn:"))) {
-    return xaAirLVnMk("i64-vec", al_sub(pt, 6n, al_len(pt)));
-  } else if (al_truthy(xaAirLVnPfxP(pt, "f32vn:"))) {
-    return xaAirLVnMk("f32-vec", al_sub(pt, 6n, al_len(pt)));
-  } else if (al_truthy(xaAirLVnPfxP(pt, "i32vn:"))) {
-    return xaAirLVnMk("i32-vec", al_sub(pt, 6n, al_len(pt)));
-  } else if (al_truthy(xaAirLVnPfxP(pt, "u8vn:"))) {
-    return xaAirLVnMk("u8-vec", al_sub(pt, 5n, al_len(pt)));
-  } else {
-    return null;
-  }
-}
-
-/** True for a typed (non plain-vector) length-indexed guard descriptor `(tvec <air-kind> N)`. */
-export function xaAirLGkTvecP(gk: unknown): unknown {
-  return (pairp(gk) && al_eq(head(gk), sym("tvec")));
-}
-
 /** Synthesize an inline primitive predicate expression for the inner type of an `"opt:<inner>"` guard. */
 export function xaAirLCmodPrimGuardExpr(varSym: unknown, pt: unknown): unknown {
   if (al_equal(pt, "i64")) {
@@ -10043,27 +9965,11 @@ export function xaAirLCmodPrimGuardExpr(varSym: unknown, pt: unknown): unknown {
 
 /**
  * Synthesize a source-level runtime guard expression for non-optional complex types (`pvec`, `tup:<N>`,
- * the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs; non-optional `future` uses
- * scalar `h.check`).
+ * boxed/raw structs, and ADTs; non-optional `future` uses scalar `h.check`).
  */
 export function xaAirLCmodStructGuardNonopt(varSym: unknown, pt: unknown, cmod: unknown): unknown {
   if ((!stringp(pt))) {
     return null;
-  } else if ((!(xaAirLVnSpec(pt) === null))) {
-    const sp = xaAirLVnSpec(pt);
-    if (al_equal(head(sp), "vec")) {
-      return [
-        sym("and"),
-        [sym("__xa_plain_vec_p"), varSym],
-        [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), varSym], tail(sp)]
-      ];
-    } else {
-      return [
-        sym("and"),
-        xaAirLCmodPrimGuardExpr(varSym, head(sp)),
-        [sym("__xa_b_fx="), [sym("__xa_b_len"), varSym], tail(sp)]
-      ];
-    }
   } else if (((al_len(pt) >= 5n) && al_equal(al_sub(pt, 0n, 4n), "tup:"))) {
     const n = xaAirLParseUint(al_sub(pt, 4n, al_len(pt)));
     if ((n === null)) {
@@ -10414,7 +10320,6 @@ export function xaAirLCmodGuardReservedNames(): XaAirLStrList {
     "__xa_b_f32-vecp",
     "__xa_b_i32-vecp",
     "__xa_b_u8-vecp",
-    "__xa_b_len",
     "__xa_b_error",
     "and",
     "or",
@@ -10486,7 +10391,7 @@ export function xaAirLCmodRawI64CtorP(fname: string, rtype: unknown, body: unkno
 
 /**
  * Map a compiler-module type code (`1` -> `i64`, primitive type string) to a scalar AIR guard name,
- * excluding `any`/`bool`/struct/ADT/`pvec`/`tup:`/`opt:`/length-indexed types (`future` uses scalar `h.check`).
+ * excluding `any`/`bool`/struct/ADT/`pvec`/`tup:`/`opt:` types (`future` uses scalar `h.check`).
  */
 export function xaAirLCmodTypeSymName(tc: unknown, allowbig: unknown): unknown {
   if ((al_truthy(allowbig) && al_equal(tc, 1n))) {
@@ -10495,8 +10400,6 @@ export function xaAirLCmodTypeSymName(tc: unknown, allowbig: unknown): unknown {
     return null;
   } else if (al_equal(tc, 1n)) {
     return "i64";
-  } else if ((!(xaAirLVnSpec(tc) === null))) {
-    return null;
   } else if (stringp(tc)) {
     if ((((al_len(tc) >= 7n) && al_equal(al_sub(tc, 0n, 7n), "struct:")) ||
       ((al_len(tc) >= 4n) && al_equal(al_sub(tc, 0n, 4n), "adt:")) ||
@@ -10563,10 +10466,7 @@ export function xaAirLCmodCapsMask(dcaps: unknown, mask: unknown): unknown {
   }
 }
 
-/**
- * Build a non-optional structured return-guard descriptor for structs, `pvec`, `future`, `tup:<N>`, the
- * Wave-T9B length-indexed vector descriptors, or ADTs.
- */
+/** Build a non-optional structured return-guard descriptor for structs, `pvec`, `future`, `tup:<N>`, or ADTs. */
 export function xaAirLCmodStructRetGuardNonopt(pt: unknown, cmod: unknown): unknown {
   if ((!stringp(pt))) {
     return null;
@@ -10574,13 +10474,6 @@ export function xaAirLCmodStructRetGuardNonopt(pt: unknown, cmod: unknown): unkn
     return [sym("pvec")];
   } else if (al_equal(pt, "future")) {
     return "future";
-  } else if ((!(xaAirLVnSpec(pt) === null))) {
-    const sp = xaAirLVnSpec(pt);
-    if (al_equal(head(sp), "vec")) {
-      return [sym("tup"), tail(sp)];
-    } else {
-      return [sym("tvec"), head(sp), tail(sp)];
-    }
   } else if (((al_len(pt) >= 5n) && al_equal(al_sub(pt, 0n, 4n), "tup:"))) {
     const n = xaAirLParseUint(al_sub(pt, 4n, al_len(pt)));
     if ((n === null)) {
@@ -10961,26 +10854,21 @@ export function xaAirLCwStPlainLen(k: unknown): unknown {
   }
 }
 
-/**
- * AIR kind every value of struct/tuple kind `k` has: raw structs and length-indexed typed vectors keep their
- * own subtag kind, the others are plain vectors.
- */
+/** AIR kind every value of struct/tuple kind `k` has: raw structs keep their subtag kind, the others are plain vectors. */
 export function xaAirLCwStBase(k: unknown): unknown {
   if ((al_eq(head(k), sym("s")) && al_eq(nth(1n, k), sym("raw-f64-struct")))) {
     return "raw-f64-struct";
   } else if ((al_eq(head(k), sym("s")) && al_eq(nth(1n, k), sym("raw-i64-struct")))) {
     return "raw-i64-struct";
-  } else if ((al_eq(head(k), sym("s")) && al_eq(nth(1n, k), sym("tvec")))) {
-    return nth(2n, k);
   } else {
     return "vec";
   }
 }
 
 /**
- * Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`,
- * `tvec`), else `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately
- * unknown here: no caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
+ * Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`), else
+ * `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately unknown here: no
+ * caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
  */
 export function xaAirLCwDescKindNonopt(d: unknown): unknown {
   if (stringp(d)) {
@@ -10993,18 +10881,14 @@ export function xaAirLCwDescKindNonopt(d: unknown): unknown {
       al_eq(head(d), sym("struct")) ||
       al_eq(head(d), sym("adt")) ||
       al_eq(head(d), sym("pvec")) ||
-      al_eq(head(d), sym("tup")) ||
-      al_eq(head(d), sym("tvec"))))) {
+      al_eq(head(d), sym("tup"))))) {
     return cons(sym("s"), d);
   } else {
     return sym("none");
   }
 }
 
-/**
- * Closed-world kind of a structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`, `tvec`, `opt`),
- * else `'none`.
- */
+/** Closed-world kind of a structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`, `opt`), else `'none`. */
 export function xaAirLCwDescKind(d: unknown): unknown {
   if ((pairp(d) && al_eq(head(d), sym("opt")))) {
     const ik = xaAirLCwDescKindNonopt(xaAirLGkOptInner(d));
@@ -11072,26 +10956,13 @@ export function xaAirLCwStJoin(a: unknown, b: unknown): unknown {
 
 /**
  * True for the members of the AIR `vec` family a `vec` guard accepts (plain vectors, raw f64/i64 structs and the
- * struct kinds). A length-indexed typed vector (`(S tvec "f64-vec" N)`) is NOT one: `f64-vec` .. `u8-vec` carry
- * their own header subtags and fail a plain `vec` check.
+ * struct kinds).
  */
 export function xaAirLCwVecKP(k: unknown): unknown {
   return (
     al_equal(k, "vec")
       ? true
-      : (
-        al_equal(k, "raw-f64-struct")
-          ? true
-          : (
-            al_equal(k, "raw-i64-struct")
-              ? true
-              : (
-                al_truthy(xaAirLCwStP(k))
-                  ? al_bool((!(al_eq(head(k), sym("s")) && al_eq(nth(1n, k), sym("tvec")))))
-                  : null
-              )
-          )
-      )
+      : (al_equal(k, "raw-f64-struct") ? true : (al_equal(k, "raw-i64-struct") ? true : xaAirLCwStP(k)))
   );
 }
 
@@ -11348,8 +11219,6 @@ export function xaAirLCwBiKind(bn: unknown, argc: unknown, kinds: unknown): unkn
       return sym("bot");
     } else if (numberp(xaAirLCwStPlainLen(k0))) {
       return [sym("s"), sym("tup"), xaAirLCwStPlainLen(k0)];
-    } else if ((al_truthy(xaAirLCwStP(k0)) && al_eq(head(k0), sym("s")) && al_eq(nth(1n, k0), sym("tvec")))) {
-      return k0;
     } else if (al_truthy(xaAirLCwVecKP(k0))) {
       return "vec";
     } else if ((al_equal(k0, "map") ||
@@ -16118,15 +15987,6 @@ export function xaAirH2lEmitFixGuard(iOp: unknown, failBlk: unknown, src: unknow
 }
 
 /**
- * Lower a length read whose exact value a dominating fact proved (a `len == N` guard edge, or an
- * `h.vec.new` of `N` elements) as that fixnum constant: no header load at all. Alien vectors never change
- * length, so the fact holds for every later read of the same value.
- */
-export function xaAirH2lEmitConstLen(nlen: unknown, dst: unknown, st: unknown): unknown {
-  return xaAirH2lEmitDst(dst, "val", "h.const", [[sym("imm-i"), nlen]], null, st);
-}
-
-/**
  * Lower the length of a typed vector or map (`rt_b_len` on a known one, `rt_b_i64_vec_len`, `rt_b_f64_vec_len`) inline
  * as the element count at +3, the runtime's own formula. Unless `known`, the tag-5/subtag-`sub` check comes first and a
  * mismatch calls `rtn` (cold) for its result or error.
@@ -16159,24 +16019,8 @@ export function xaAirH2lEmitTvecLen(xOp: unknown, sub: unknown, known: unknown, 
  * against the count at +3, raw element load at +11 (the runtime routines' fast path). Every other case calls `rtn`
  * (cold): an unproven kind (`known` nil) failing the subtag check, a negative or out-of-range index, and an i64 element
  * outside the fixnum range. An f64 element joins unboxed into `f64-unbox-map`, boxed unless the box is elided.
- * `inb` (a constant index the vector-shape pass proved below a dominating exact or minimum length, see
- * `xa-air-h2l-vs-inb-p`) drops the bounds check entirely; with a proven kind and an f64 element that leaves a
- * single raw load with no cold path at all.
  */
-export function xaAirH2lEmitTvecRef(ek: unknown, rtn: unknown, xOp: unknown, iOp: unknown, known: unknown, constK: unknown, knownFix: unknown, inb: unknown, dst: unknown, facts: unknown, attrs: unknown, st: unknown): unknown {
-  if ((al_truthy(inb) && al_truthy(known) && (!(constK === null)) && al_eq(ek, sym("f64")))) {
-    const er = xaAirH2lEmitFresh("f64", "l.load", [[sym("imm-type"), "f64"], xOp, [sym("imm-i"), (11n + (8n * constK))]], st);
-    return tail(xaAirH2lBoxF64To(head(er), dst, facts, attrs, tail(er)));
-  } else {
-    return xaAirH2lEmitTvecRefChk(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st);
-  }
-}
-
-/**
- * Emit the checked form of a typed element read (see `xa-air-h2l-emit-tvec-ref`), skipping only the bounds
- * comparison when `inb` proves the constant index is inside the vector's length.
- */
-export function xaAirH2lEmitTvecRefChk(ek: unknown, rtn: unknown, xOp: unknown, iOp: unknown, known: unknown, constK: unknown, knownFix: unknown, inb: unknown, dst: unknown, facts: unknown, attrs: unknown, st: unknown): unknown {
+export function xaAirH2lEmitTvecRef(ek: unknown, rtn: unknown, xOp: unknown, iOp: unknown, known: unknown, constK: unknown, knownFix: unknown, dst: unknown, facts: unknown, attrs: unknown, st: unknown): unknown {
   const src = xaAirH2lStSrc(st);
   const brs = xaAirH2lFreshBlk(st);
   const sblk = head(brs);
@@ -16202,19 +16046,14 @@ export function xaAirH2lEmitTvecRefChk(ek: unknown, rtn: unknown, xOp: unknown, 
       })()
   );
   const uiOp = head(uir);
-  const bce = (al_truthy(inb) ? al_bool((!(constK === null))) : null);
-  const st3 = (
-    al_truthy(bce)
-      ? tail(uir)
-      : (() => {
-        const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], xOp, [sym("imm-i"), 3n]], tail(uir));
-        const bndr = xaAirH2lEmitFresh("b1", "l.ult", [uiOp, [sym("var"), head(lr)]], tail(lr));
-        const brf = xaAirH2lFreshBlk(tail(bndr));
-        const __th_1 = tail(brf);
-        const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(bndr), head(brf), null, sblk, null, src), __th_1);
-        return xaAirH2lOpenBlk(head(brf), null, null, __th_2);
-      })()
-  );
+  const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], xOp, [sym("imm-i"), 3n]], tail(uir));
+  const bndr = xaAirH2lEmitFresh("b1", "l.ult", [uiOp, [sym("var"), head(lr)]], tail(lr));
+  const brf = xaAirH2lFreshBlk(tail(bndr));
+  const st3 = (() => {
+    const __th_1 = tail(brf);
+    const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(bndr), head(brf), null, sblk, null, src), __th_1);
+    return xaAirH2lOpenBlk(head(brf), null, null, __th_2);
+  })();
   const ety = (al_eq(ek, sym("f64")) ? "f64" : "i64");
   const er = (
     (!(constK === null))
@@ -17681,9 +17520,7 @@ export function xaAirH2lInstSlow(ins: unknown, op: unknown, dsts: unknown, origA
   const ak1 = ((ak1h === null) ? null : tail(ak1h));
   const ak2h = xaAirVGetAttr(attrs, "k2");
   const ak2 = ((ak2h === null) ? null : tail(ak2h));
-  if ((al_equal(op, "h.vec.len") && (!(xaAirH2lVsLenKnown(dst, st0) === null)))) {
-    return xaAirH2lEmitConstLen(xaAirH2lVsLenKnown(dst, st0), dst, st0);
-  } else if ((al_equal(op, "h.vec.len") &&
+  if ((al_equal(op, "h.vec.len") &&
     al_truthy(hasA0) &&
     al_truthy(xaAirH2lOpMayBeKindP(nth(0n, args), kmap, valtbl, blocks, "vec")))) {
     const kvn = al_or(xaAirH2lKnownVecNewP(nth(0n, args), valtbl), () => xaAirH2lVsPlainP(dst, st0));
@@ -17725,8 +17562,7 @@ export function xaAirH2lInstSlow(ins: unknown, op: unknown, dsts: unknown, origA
             )
         )
     );
-    const ck0 = xaAirH2lConstNonnegIdx(nth(1n, args), isI64, bConst, 268435454n);
-    const ck = ((ck0 === null) ? xaAirH2lVsNegk(dst, st0) : ck0);
+    const ck = xaAirH2lConstNonnegIdx(nth(1n, args), isI64, bConst, 268435454n);
     return xaAirH2lEmitVecRef(nth(0n, args), nth(1n, args), isI64, kfix1, kvn, kv, ck, dst, st0);
   } else if ((al_equal(op, "h.str.len") &&
     al_truthy(hasA0) &&
@@ -17845,11 +17681,6 @@ export function xaAirH2lInstSlow(ins: unknown, op: unknown, dsts: unknown, origA
       (xaListLen(args) === 2n) &&
       al_equal(xaAirVOpType(nth(1n, args), valtbl), "val"))) {
       return xaAirH2lEmitNumberp(nth(1n, args), dst, st0);
-    } else if (((!(dst === null)) &&
-      (!(xaAirH2lVsLenKnown(dst, st0) === null)) &&
-      (al_truthy(xaAirH2lVsTlenRtP(cname)) || al_equal(cname, "rt_b_len")) &&
-      (xaListLen(args) === 2n))) {
-      return xaAirH2lEmitConstLen(xaAirH2lVsLenKnown(dst, st0), dst, st0);
     } else if (((al_equal(cname, "rt_b_i64_vec_len") || al_equal(cname, "rt_b_f64_vec_len")) &&
       (xaListLen(args) === 2n) &&
       al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
@@ -17872,15 +17703,13 @@ export function xaAirH2lInstSlow(ins: unknown, op: unknown, dsts: unknown, origA
               : al_or(xaAirH2lOpIsKindP(a1, kmap, "fix"), () => xaAirH2lOpKnownFixP(a1, valtbl, blocks))
           )
       );
-      const ck1 = xaAirH2lConstNonnegIdx(a1, null, c2, 268435454n);
-      const ck = ((ck1 === null) ? xaAirH2lVsNegk(dst, st0) : ck1);
+      const ck = xaAirH2lConstNonnegIdx(a1, null, c2, 268435454n);
       const known = (
         al_equal(cname, "rt_b_at")
           ? al_bool((!(tvk0 === null)))
           : xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, (al_eq(tvk, sym("f64")) ? "f64-vec" : "i64-vec"))
       );
-      const inb = ((!(ck === null)) ? xaAirH2lVsInbP(dst, st0) : null);
-      return xaAirH2lEmitTvecRef(tvk, cname, nth(1n, args), a1, known, ck, kf2, inb, dst, facts, attrs, st0);
+      return xaAirH2lEmitTvecRef(tvk, cname, nth(1n, args), a1, known, ck, kf2, dst, facts, attrs, st0);
     } else if ((al_equal(cname, "rt_b_len") &&
       (xaListLen(args) === 2n) &&
       al_equal(xaAirVOpType(nth(1n, args), valtbl), "val"))) {
@@ -19043,129 +18872,8 @@ export function xaAirH2lVsConstIdx(io: unknown, valtbl: unknown, blocks: unknown
 }
 
 /**
- * True for the runtime length routines of a vector family whose result is the element count the header stores at
- * +3: exactly the quantity `vec-len`/`len` return and every element bounds check compares against.
- */
-export function xaAirH2lVsTlenRtP(cn: unknown): unknown {
-  return (
-    al_equal(cn, "rt_b_vec_len") ||
-    (
-      al_equal(cn, "rt_b_f64_vec_len") ||
-      (
-        al_equal(cn, "rt_b_i64_vec_len") ||
-        (
-          al_equal(cn, "rt_b_f32_vec_len") ||
-          (al_equal(cn, "rt_b_i32_vec_len") || al_equal(cn, "rt_b_u8_vec_len"))
-        )
-      )
-    )
-  );
-}
-
-/**
- * Kind a length routine verifies before returning the count, as the short tag the length keys carry: "gen" for
- * polymorphic `len` (which accepts strings, lists and maps and verifies no vector kind at all) and one tag per
- * vector family. Nil for anything that is not a length routine. Keys are partitioned by this tag so a length a
- * dominating read produced under one kind never stands in for a read that must still verify a different one.
- */
-export function xaAirH2lVsLenKt(cn: unknown): unknown {
-  if (al_equal(cn, "rt_b_len")) {
-    return "gen";
-  } else if (al_equal(cn, "rt_b_vec_len")) {
-    return "vec";
-  } else if (al_equal(cn, "rt_b_f64_vec_len")) {
-    return "f64v";
-  } else if (al_equal(cn, "rt_b_i64_vec_len")) {
-    return "i64v";
-  } else if (al_equal(cn, "rt_b_f32_vec_len")) {
-    return "f32v";
-  } else if (al_equal(cn, "rt_b_i32_vec_len")) {
-    return "i32v";
-  } else if (al_equal(cn, "rt_b_u8_vec_len")) {
-    return "u8v";
-  } else {
-    return null;
-  }
-}
-
-/**
- * Verified kind of a length-read descriptor tag, else nil for the element-read and `h.vec.new` tags. `h.vec.len`
- * ("L") verifies the plain vector kind exactly as `rt_b_vec_len` ("Nvec") does, so both carry "vec".
- */
-export function xaAirH2lVsTagKt(tag: unknown): unknown {
-  if (al_equal(tag, "L")) {
-    return "vec";
-  } else if (al_equal(tag, "Ngen")) {
-    return "gen";
-  } else if (al_equal(tag, "Nvec")) {
-    return "vec";
-  } else if (al_equal(tag, "Nf64v")) {
-    return "f64v";
-  } else if (al_equal(tag, "Ni64v")) {
-    return "i64v";
-  } else if (al_equal(tag, "Nf32v")) {
-    return "f32v";
-  } else if (al_equal(tag, "Ni32v")) {
-    return "i32v";
-  } else if (al_equal(tag, "Nu8v")) {
-    return "u8v";
-  } else {
-    return null;
-  }
-}
-
-/**
- * Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
- * each one was established by a routine that proved its vector kind before returning the element count.
- */
-export function xaAirH2lVsKindTags(): unknown {
-  return ["vec", "f64v", "i64v", "f32v", "i32v", "u8v"];
-}
-
-/**
- * True for the runtime element-read routines of a typed vector: a completed read proves the stored count
- * exceeds the index (unlike `rt_b_at` on a list, which yields nil past the end).
- */
-export function xaAirH2lVsTrefRtP(cn: unknown): unknown {
-  return (
-    al_equal(cn, "rt_b_f64_vec_ref") ||
-    (
-      al_equal(cn, "rt_b_i64_vec_ref") ||
-      (
-        al_equal(cn, "rt_b_f32_vec_ref") ||
-        (al_equal(cn, "rt_b_i32_vec_ref") || al_equal(cn, "rt_b_u8_vec_ref"))
-      )
-    )
-  );
-}
-
-/**
- * Constant negative index `k` (`-1` = last element) of an element-read index operand, else nil. Only `vec-ref`
- * and the typed `*-vec-ref` routines resolve a negative index against the length, so only they use this.
- */
-export function xaAirH2lVsNegIdx(io: unknown, valtbl: unknown, blocks: unknown): unknown {
-  const isI64 = al_equal(xaAirVOpType(io, valtbl), "i64");
-  const k = ((al_truthy(isI64) && al_eq(xaAirVOpTag(io), sym("imm-i"))) ? xaAirVOpArg1(io) : (al_truthy(isI64) ? null : (() => {
-    const c = xaAirH2lConstFixnum(io, valtbl, blocks);
-    if (pairp(c)) {
-      return tail(c);
-    } else {
-      return null;
-    }
-  })()));
-  if ((numberp(k) && (f64p(k) === null) && (k < 0n) && (k > -268435454n))) {
-    return k;
-  } else {
-    return null;
-  }
-}
-
-/**
- * Vector-read descriptor `(tag root k)` of a single-destination AIR-H instruction: "L" `h.vec.len`, "N<kind>" a
- * length routine tagged with the kind it verifies ("Ngen" polymorphic `rt_b_len`, "Nvec", "Nf64v", "Ni64v",
- * "Nf32v", "Ni32v", "Nu8v"), "R" constant-index `h.vec.ref`, "A" constant-index `rt_b_at`, "T" constant-index
- * typed `rt_b_*_vec_ref`, "G" negative constant-index `vec-ref` / typed `*-vec-ref`, "V" `h.vec.new`
- * (root = its result, k = its length).
+ * Vector-read descriptor `(tag root k)` of a single-destination AIR-H instruction: "L" `h.vec.len`, "N" `rt_b_len`,
+ * "R" constant-index `h.vec.ref`, "A" constant-index `rt_b_at`, "V" `h.vec.new` (root = its result, k = its length).
  */
 export function xaAirH2lVsDesc(op: unknown, ins: unknown, subst: unknown, valtbl: unknown, blocks: unknown): unknown {
   if ((!(al_equal(op, "call.rt") || al_truthy(stringEqAt(op, 0n, "h.vec."))))) {
@@ -19186,17 +18894,10 @@ export function xaAirH2lVsDesc(op: unknown, ins: unknown, subst: unknown, valtbl
       if ((pairp(args) && pairp(tail(args)))) {
         const r = xaAirH2lVsRoot(head(args), subst);
         const k = xaAirH2lVsConstIdx(nth(1n, args), valtbl, blocks);
-        if ((r === null)) {
+        if (((r === null) || (k === null))) {
           return null;
-        } else if ((!(k === null))) {
-          return ["R", r, k];
         } else {
-          const nk = xaAirH2lVsNegIdx(nth(1n, args), valtbl, blocks);
-          if ((nk === null)) {
-            return null;
-          } else {
-            return ["G", r, nk];
-          }
+          return ["R", r, k];
         }
       } else {
         return null;
@@ -19205,12 +18906,12 @@ export function xaAirH2lVsDesc(op: unknown, ins: unknown, subst: unknown, valtbl
       return ["V", head(head(dsts)), xaListLen(args)];
     } else if ((al_equal(op, "call.rt") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))) {
       const cn = String(xaAirVOpArg1(head(args)));
-      if (((!(xaAirH2lVsLenKt(cn) === null)) && (xaListLen(args) === 2n))) {
+      if ((al_equal(cn, "rt_b_len") && (xaListLen(args) === 2n))) {
         const r = xaAirH2lVsRoot(nth(1n, args), subst);
         if ((r === null)) {
           return null;
         } else {
-          return [("N" + xaAirH2lVsLenKt(cn)), r, null];
+          return ["N", r, null];
         }
       } else if ((al_equal(cn, "rt_b_at") && (xaListLen(args) === 3n))) {
         const r = xaAirH2lVsRoot(nth(1n, args), subst);
@@ -19219,21 +18920,6 @@ export function xaAirH2lVsDesc(op: unknown, ins: unknown, subst: unknown, valtbl
           return null;
         } else {
           return ["A", r, k];
-        }
-      } else if ((al_truthy(xaAirH2lVsTrefRtP(cn)) && (xaListLen(args) === 3n))) {
-        const r = xaAirH2lVsRoot(nth(1n, args), subst);
-        const k = xaAirH2lVsConstIdx(nth(2n, args), valtbl, blocks);
-        if ((r === null)) {
-          return null;
-        } else if ((!(k === null))) {
-          return ["T", r, k];
-        } else {
-          const nk = xaAirH2lVsNegIdx(nth(2n, args), valtbl, blocks);
-          if ((nk === null)) {
-            return null;
-          } else {
-            return ["G", r, nk];
-          }
         }
       } else {
         return null;
@@ -19337,72 +19023,6 @@ export function xaAirH2lVsRaise(root: unknown, n: unknown, ml: unknown): unknown
   }
 }
 
-/**
- * Key of the exact-length fact of `root` under verified kind `kt` in the length-fact map (`E|<kt>|<root>`): the
- * length read of `root` on this edge is exactly `N`, not merely at least `N`, and the routine that proved it
- * verified kind `kt`. Partitioning by kind keeps a fact a polymorphic `len` (or one vector family) established
- * from folding a read that must still verify a different kind. `P|` and `A|` (`at` reads) share the same map.
- */
-export function xaAirH2lVsExactKey(root: unknown, kt: unknown): unknown {
-  return xaCat4("E|", kt, "|", root);
-}
-
-/**
- * Record `length(root) == n` as verified under kind `kt` (a `len == N` branch edge, or the exact size of an
- * `h.vec.new`). A later contradictory fact of the same kind simply replaces this one: it dominates, and two
- * different exact lengths of one value make the code holding both unreachable.
- */
-export function xaAirH2lVsSetExact(root: unknown, kt: unknown, n: unknown, ml: unknown): unknown {
-  if (((root === null) || (kt === null) || (n < 0n))) {
-    return ml;
-  } else {
-    return xaSbPut(xaAirH2lVsExactKey(root, kt), n, ml);
-  }
-}
-
-/** Exact length proven for `root` under verified kind `kt`, else nil. */
-export function xaAirH2lVsExactGet(root: unknown, kt: unknown, ml: unknown): unknown {
-  if (((root === null) || (kt === null))) {
-    return null;
-  } else {
-    return xaSbGetVal(xaAirH2lVsExactKey(root, kt), ml);
-  }
-}
-
-/**
- * Exact length proven for `root` under any kind in `kts`, else nil. Only a read whose own verification is implied
- * by the fact's kind may use this: a fact of any vector family proves both the kind and the element count a
- * polymorphic `len` would return, and every negative constant index resolves against that same count once the
- * read's own kind check has passed.
- */
-export function xaAirH2lVsExactAny(root: unknown, kts: unknown, ml: unknown): unknown {
-  if (((root === null) || (kts === null))) {
-    return null;
-  } else {
-    const v = xaAirH2lVsExactGet(root, head(kts), ml);
-    if ((v === null)) {
-      return xaAirH2lVsExactAny(root, tail(kts), ml);
-    } else {
-      return v;
-    }
-  }
-}
-
-/**
- * Exact length of `root` proven under any kind: the polymorphic fact first, then each vector family's. Only a read
- * whose own verification the fact's kind implies may use it: every family's fact proves both the kind and the
- * element count `len` returns, and a negative constant index resolves against that count once the read's own kind
- * check has passed.
- */
-export function xaAirH2lVsExactAnyKind(root: unknown, ml: unknown): unknown {
-  const g = xaAirH2lVsExactGet(root, "gen", ml);
-  if ((g === null)) {
-    return xaAirH2lVsExactAny(root, xaAirH2lVsKindTags(), ml);
-  } else {
-    return g;
-  }
-}
-
 /** Minimum length implied by `len REL k` having truth value `truth` (nil when it bounds nothing from below). */
 export function xaAirH2lVsBound(rel: unknown, truth: unknown, k: unknown): unknown {
   if ((al_truthy(truth) && (al_eq(rel, sym("ge")) || al_eq(rel, sym("eq"))))) {
@@ -19419,10 +19039,8 @@ export function xaAirH2lVsBound(rel: unknown, truth: unknown, k: unknown): unkno
 }
 
 /**
- * Add the length facts of branch condition `c-op` taking value `truth`: a comparison of a length read (`lenof` maps
- * length-read results to `(root . kind)`, the value read and the kind that read verified) with a fixnum constant
- * raises the minimum length, and a true `len == N` edge also pins the exact length under that kind (which folds
- * later length reads verifying the same kind, and proves constant indices in bounds).
+ * Add the length fact of branch condition `c-op` taking value `truth`: a comparison of a length read (`lenof` maps
+ * length-read results to their roots) with a fixnum constant.
  */
 export function xaAirH2lVsCondFact(cOp: unknown, truth: unknown, valtbl: unknown, blocks: unknown, lenof: unknown, ml: unknown): unknown {
   const ins = (
@@ -19444,18 +19062,11 @@ export function xaAirH2lVsCondFact(cOp: unknown, truth: unknown, valtbl: unknown
       const rb = (al_eq(xaAirVOpTag(b), sym("var")) ? xaSbGetVal(xaAirVOpArg1(b), lenof) : null);
       const kb = ((ra === null) ? null : xaAirH2lConstFixnum(b, valtbl, blocks));
       const ka = (((!(ra === null)) || (rb === null)) ? null : xaAirH2lConstFixnum(a, valtbl, blocks));
-      const rp = ((kb === null) ? rb : ra);
-      const root = ((rp === null) ? null : head(rp));
-      const kt = ((rp === null) ? null : tail(rp));
-      const rel2 = ((kb === null) ? xaAirH2lVsFlip(rel) : rel);
-      const kc = ((kb === null) ? ka : kb);
-      const k = ((kc === null) ? null : tail(kc));
-      const n = ((k === null) ? null : xaAirH2lVsBound(rel2, truth, k));
-      const ml1 = (((n === null) || (root === null)) ? ml : xaAirH2lVsRaise(root, n, ml));
-      if ((al_truthy(truth) && al_eq(rel2, sym("eq")) && (!(k === null)) && (k >= 0n))) {
-        return xaAirH2lVsSetExact(root, kt, k, ml1);
+      const n = ((!(kb === null)) ? xaAirH2lVsBound(rel, truth, tail(kb)) : ((!(ka === null)) ? xaAirH2lVsBound(xaAirH2lVsFlip(rel), truth, tail(ka)) : null));
+      if ((n === null)) {
+        return ml;
       } else {
-        return ml1;
+        return xaAirH2lVsRaise(((kb === null) ? rb : ra), n, ml);
       }
     }
   }
@@ -19514,7 +19125,7 @@ export function xaAirH2lVsCmpTruth(op: unknown, ins: unknown, valtbl: unknown, b
       return null;
     } else {
       const r = ((ra === null) ? xaAirH2lVsFlip(rel) : rel);
-      const m0 = xaSbGetVal(head(((ra === null) ? rb : ra)), ml);
+      const m0 = xaSbGetVal(((ra === null) ? rb : ra), ml);
       const m = ((m0 === null) ? 0n : m0);
       const k = tail(kc);
       if ((al_eq(r, sym("ge")) && (m >= k))) {
@@ -19739,24 +19350,6 @@ export function xaAirH2lVsReuseP(tag: unknown, root: unknown, ml: unknown): unkn
   return (al_equal(tag, "R") && al_bool((!(xaSbGetVal(("P|" + root), ml) === null))));
 }
 
-/**
- * Result of a dominating length read of `root` that a polymorphic `len` read may stand down for: any typed
- * family's read, which verified its kind and returned the same element count `len` would. The reverse never
- * holds, so a typed read only ever reuses its own kind's key.
- */
-export function xaAirH2lVsGenPrev(root: unknown, kts: unknown, avail: unknown): unknown {
-  if ((kts === null)) {
-    return null;
-  } else {
-    const v = xaSbGetVal(xaAirH2lVsKey(("N" + head(kts)), root, null), avail);
-    if ((v === null)) {
-      return xaAirH2lVsGenPrev(root, tail(kts), avail);
-    } else {
-      return v;
-    }
-  }
-}
-
 export function xaAirH2lVsInsts(insts: unknown, i: unknown, n: unknown, subst: unknown, valtbl: unknown, blocks: unknown, dataMap: unknown, cseOk: unknown, avail: unknown, ml: unknown, plain: unknown, vne: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return cons([avail, ml, plain], acc);
@@ -19774,9 +19367,7 @@ export function xaAirH2lVsInsts(insts: unknown, i: unknown, n: unknown, subst: u
           al_vec_ref(acc, 1n),
           al_vec_ref(acc, 2n),
           al_vec_ref(acc, 3n),
-          al_vec_ref(acc, 4n),
-          al_vec_ref(acc, 5n),
-          al_vec_ref(acc, 6n)
+          al_vec_ref(acc, 4n)
         ]);
       } else {
         const lenof = al_vec_ref(acc, 2n);
@@ -19815,9 +19406,7 @@ export function xaAirH2lVsInsts(insts: unknown, i: unknown, n: unknown, subst: u
               al_vec_ref(acc, 1n),
               al_vec_ref(acc, 2n),
               ((ct === null) ? al_vec_ref(acc, 3n) : xaSbPut(head(head(dsts)), ct, al_vec_ref(acc, 3n))),
-              pi,
-              al_vec_ref(acc, 5n),
-              al_vec_ref(acc, 6n)
+              pi
             ]
         );
         return xaAirH2lVsInsts(insts, al_wrap((i + 1n)), n, subst, valtbl, blocks, dataMap, cseOk, avail, ml, nplain, nvne, nacc);
@@ -19826,7 +19415,6 @@ export function xaAirH2lVsInsts(insts: unknown, i: unknown, n: unknown, subst: u
       const tag = nth(0n, d);
       const root = nth(1n, d);
       const k = nth(2n, d);
-      const kt = xaAirH2lVsTagKt(tag);
       const dst = head(head(xaAirInstDsts(ins)));
       const key = xaAirH2lVsKey(tag, root, k);
       const fwd = (
@@ -19837,10 +19425,12 @@ export function xaAirH2lVsInsts(insts: unknown, i: unknown, n: unknown, subst: u
       const prev = ((!(fwd === null)) ? fwd : (((!al_truthy(cseOk)) ||
         al_equal(tag, "V") ||
         al_equal(tag, "A") ||
-        al_equal(tag, "T") ||
-        al_equal(tag, "G") ||
-        (al_equal(tag, "R") && (!(al_truthy(xaAirH2lVsReuseP(tag, root, ml)))))) ? null : ((!(xaSbGetVal(key, avail) === null)) ? xaSbGetVal(key, avail) : (al_equal(tag, "Ngen") ? xaAirH2lVsGenPrev(root, xaAirH2lVsKindTags(), avail) : null))));
-      const lenof = ((kt === null) ? al_vec_ref(acc, 2n) : xaSbPut(dst, cons(root, kt), al_vec_ref(acc, 2n)));
+        (al_equal(tag, "R") && (!(al_truthy(xaAirH2lVsReuseP(tag, root, ml)))))) ? null : xaSbGetVal(key, avail)));
+      const lenof = (
+        (al_equal(tag, "L") || al_equal(tag, "N"))
+          ? xaSbPut(dst, root, al_vec_ref(acc, 2n))
+          : al_vec_ref(acc, 2n)
+      );
       const pi = (
         ((!(al_equal(tag, "V"))) && al_truthy(xaSbHasP(root, plain)))
           ? xaSbPut(dst, true, al_vec_ref(acc, 4n))
@@ -19854,36 +19444,11 @@ export function xaAirH2lVsInsts(insts: unknown, i: unknown, n: unknown, subst: u
             : null
         );
         const nvne = ((ev === null) ? vne : xaSbPut(root, ev, vne));
-        return xaAirH2lVsInsts(insts, al_wrap((i + 1n)), n, subst, valtbl, blocks, dataMap, cseOk, avail, xaSbPut(("P|" + root), 1n, xaAirH2lVsSetExact(root, "vec", k, xaAirH2lVsRaise(root, k, ml))), xaSbPut(root, true, plain), nvne, acc);
+        return xaAirH2lVsInsts(insts, al_wrap((i + 1n)), n, subst, valtbl, blocks, dataMap, cseOk, avail, xaSbPut(("P|" + root), 1n, xaAirH2lVsRaise(root, k, ml)), xaSbPut(root, true, plain), nvne, acc);
       } else if ((!(prev === null))) {
-        return xaAirH2lVsInsts(insts, al_wrap((i + 1n)), n, subst, valtbl, blocks, dataMap, cseOk, avail, ml, plain, vne, [
-          xaSbPut(dst, prev, al_vec_ref(acc, 0n)),
-          al_vec_ref(acc, 1n),
-          lenof,
-          al_vec_ref(acc, 3n),
-          pi,
-          al_vec_ref(acc, 5n),
-          al_vec_ref(acc, 6n)
-        ]);
-      } else if ((!(kt === null))) {
-        const ex = (al_equal(kt, "gen") ? xaAirH2lVsExactAnyKind(root, ml) : xaAirH2lVsExactGet(root, kt, ml));
-        const lenk = ((ex === null) ? al_vec_ref(acc, 5n) : xaSbPut(dst, ex, al_vec_ref(acc, 5n)));
-        return xaAirH2lVsInsts(insts, al_wrap((i + 1n)), n, subst, valtbl, blocks, dataMap, cseOk, (al_truthy(cseOk) ? xaSbPut(key, dst, avail) : avail), ml, plain, vne, [
-          al_vec_ref(acc, 0n),
-          al_vec_ref(acc, 1n),
-          lenof,
-          al_vec_ref(acc, 3n),
-          pi,
-          lenk,
-          al_vec_ref(acc, 6n)
-        ]);
-      } else if (al_equal(tag, "G")) {
-        const ex = xaAirH2lVsExactAnyKind(root, ml);
-        const nk = ((ex === null) ? null : al_wrap((ex + k)));
-        const ok = (al_bool((!(nk === null))) && al_bool((nk >= 0n)));
-        const inb = (al_truthy(ok) ? xaSbPut(dst, true, al_vec_ref(acc, 1n)) : al_vec_ref(acc, 1n));
-        const negk = (al_truthy(ok) ? xaSbPut(dst, nk, al_vec_ref(acc, 6n)) : al_vec_ref(acc, 6n));
-        return xaAirH2lVsInsts(insts, al_wrap((i + 1n)), n, subst, valtbl, blocks, dataMap, cseOk, avail, ml, plain, vne, [al_vec_ref(acc, 0n), inb, lenof, al_vec_ref(acc, 3n), pi, al_vec_ref(acc, 5n), negk]);
+        return xaAirH2lVsInsts(insts, al_wrap((i + 1n)), n, subst, valtbl, blocks, dataMap, cseOk, avail, ml, plain, vne, [xaSbPut(dst, prev, al_vec_ref(acc, 0n)), al_vec_ref(acc, 1n), lenof, al_vec_ref(acc, 3n), pi]);
+      } else if ((al_equal(tag, "L") || al_equal(tag, "N"))) {
+        return xaAirH2lVsInsts(insts, al_wrap((i + 1n)), n, subst, valtbl, blocks, dataMap, cseOk, (al_truthy(cseOk) ? xaSbPut(key, dst, avail) : avail), ml, plain, vne, [al_vec_ref(acc, 0n), al_vec_ref(acc, 1n), lenof, al_vec_ref(acc, 3n), pi]);
       } else {
         const akey = ("A|" + root);
         const h0 = xaSbGetVal(root, ml);
@@ -19898,7 +19463,7 @@ export function xaAirH2lVsInsts(insts: unknown, i: unknown, n: unknown, subst: u
           (al_truthy(cseOk) && al_truthy(xaAirH2lVsReuseP(tag, root, ml)))
             ? xaSbPut(key, dst, avail)
             : avail
-        ), xaAirH2lVsRaise((al_equal(tag, "A") ? akey : root), al_wrap((k + 1n)), ml), plain, vne, [al_vec_ref(acc, 0n), inb, lenof, al_vec_ref(acc, 3n), pi, al_vec_ref(acc, 5n), al_vec_ref(acc, 6n)]);
+        ), xaAirH2lVsRaise((al_equal(tag, "A") ? akey : root), al_wrap((k + 1n)), ml), plain, vne, [al_vec_ref(acc, 0n), inb, lenof, al_vec_ref(acc, 3n), pi]);
       }
     }
   }
@@ -19941,7 +19506,7 @@ export function xaAirH2lVsAnalyze(fn: unknown, subst: unknown, valtbl: unknown, 
     const cr = xaAirOptBlksPri(blocks, xaAirFnBlkidx(fn));
     const predsM = nth(0n, cr);
     const idom = nth(2n, cr);
-    const acc = xaAirH2lVsWalk(nth(1n, cr), blocks, idom, predsM, subst, valtbl, dataMap, al_eq(cls, sym("ok")), new Map(), [new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map()]);
+    const acc = xaAirH2lVsWalk(nth(1n, cr), blocks, idom, predsM, subst, valtbl, dataMap, al_eq(cls, sym("ok")), new Map(), [new Map(), new Map(), new Map(), new Map(), new Map()]);
     const cse = al_vec_ref(acc, 0n);
     return cons(
       cse,
@@ -19954,9 +19519,7 @@ export function xaAirH2lVsAnalyze(fn: unknown, subst: unknown, valtbl: unknown, 
         al_vec_ref(acc, 3n),
         new Map(),
         new Map(),
-        al_vec_ref(acc, 4n),
-        al_vec_ref(acc, 5n),
-        al_vec_ref(acc, 6n)
+        al_vec_ref(acc, 4n)
       ]
     );
   }
@@ -19999,32 +19562,6 @@ export function xaAirH2lVsHdr(vOp: unknown, st: unknown): unknown {
           : xaAirH2lStSetVs(tail(subr), xaAirH2lVsWith(vs, 2n, xaSbPut(xaAirVOpArg1(vOp), head(subr), al_vec_ref(vs, 2n))))
       )
     );
-  }
-}
-
-/**
- * Exact constant length a dominating fact proved for the vector whose length read produced `dst`, else nil:
- * the length folds to that constant instead of reloading the header count.
- */
-export function xaAirH2lVsLenKnown(dst: unknown, st: unknown): unknown {
-  const vs = xaAirH2lStVs(st);
-  if (((vs === null) || (dst === null))) {
-    return null;
-  } else {
-    return xaSbGetVal(dst, al_vec_ref(vs, 9n));
-  }
-}
-
-/**
- * Non-negative index a negative constant index normalized to (`E + k` for a value of proven exact length
- * `E`), else nil: the read lowers as that constant index, with no runtime index resolution.
- */
-export function xaAirH2lVsNegk(dst: unknown, st: unknown): unknown {
-  const vs = xaAirH2lStVs(st);
-  if (((vs === null) || (dst === null))) {
-    return null;
-  } else {
-    return xaSbGetVal(dst, al_vec_ref(vs, 10n));
   }
 }
 
@@ -20287,9 +19824,7 @@ export function xaAirH2lVsWith(vs: unknown, i: unknown, v: unknown): unknown {
     ((i === 5n) ? v : al_vec_ref(vs, 5n)),
     ((i === 6n) ? v : al_vec_ref(vs, 6n)),
     ((i === 7n) ? v : al_vec_ref(vs, 7n)),
-    ((i === 8n) ? v : al_vec_ref(vs, 8n)),
-    ((i === 9n) ? v : al_vec_ref(vs, 9n)),
-    ((i === 10n) ? v : al_vec_ref(vs, 10n))
+    ((i === 8n) ? v : al_vec_ref(vs, 8n))
   ];
 }
 

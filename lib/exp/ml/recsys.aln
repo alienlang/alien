@@ -198,7 +198,7 @@
     (if (null lens)
       (reverse acc)
       (let ((l (car lens)))
-        (if (or (fx< l 0) (> (+ cur l) 1152921504606846975))
+        (if (or (fx< l 0) (fx> l (fx- 1152921504606846975 cur)))
           (error "jagged-bag-from-lengths: invalid or overflowing bag length")
           (let ((nxt (fx+ cur l)))
             (lengths-to-offsets-loop (cdr lens) nxt (cons nxt acc)))))))
@@ -850,20 +850,25 @@
   ;; DLRM (Deep Learning Recommendation Model)
   ;; ---------------------------------------------------------------------------
 
-  ;; Generates reversed flat upper-triangular (r * m + c, r < c) indices for an m x m matrix.
-  (def- triu-flat-loop ((m i64) (r i64) (c i64) (acc (list i64))) -> (list i64)
+  ;; Prepend triangular indices backward, hoisting each row offset and avoiding a list reversal.
+  (def- triu-flat-loop ((m i64) (r i64) (base i64) (c i64) (acc (list i64))) -> (list i64)
     (cond
-      ((fx>= r m) (reverse acc))
-      ((fx>= c m) (triu-flat-loop m (fx+ r 1) (fx+ r 2) acc))
-      (t (triu-flat-loop m r (fx+ c 1) (cons (fx+ (fx* r m) c) acc)))))
+      ((fx< r 0) acc)
+      ((fx<= c r) (triu-flat-loop m (fx- r 1) (fx- base m) (fx- m 1) acc))
+      (t (triu-flat-loop m r base (fx- c 1) (cons (fx+ base c) acc)))))
 
-  ;; Returns the 1D i64 tensor of flat upper-triangular (offset=1) indices for F sparse + 1 dense features.
+  ;; Returns flat upper-triangular indices for F sparse features and one dense feature.
   (def dlrm-triu-indices ((num-sparse i64)) -> ten/Tensor
-    (if (fx< num-sparse 0)
-      (error "dlrm-triu-indices: num-sparse must be non-negative")
-      (let* ((m (fx+ num-sparse 1))
-             (idxs (triu-flat-loop m 0 1 '())))
-        (ten/tensor-from-i64-list (list (len idxs)) idxs))))
+    (cond
+      ((fx< num-sparse 0)
+       (error "dlrm-triu-indices: num-sparse must be non-negative"))
+      ((fx>= num-sparse 1073741823)
+       (error "dlrm-triu-indices: square feature shape exceeds fixnum range"))
+      (t
+       (let* ((m (fx+ num-sparse 1))
+              (r (fx- m 2))
+              (idxs (triu-flat-loop m r (fx* r m) (fx- m 1) nil)))
+         (ten/tensor-from-i64-list (list (fx/ (fx* m num-sparse) 2)) idxs)))))
 
   ;; Checks table specs before allocating and returns the set of names for subsequent towers.
   (def- validate-table-specs ((who str) (names (list str)) (sizes (list i64)) (d i64)

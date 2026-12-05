@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 815 fns, 0 structs | 72 effectful]
+// [Alien pure view (js) | 761 fns, 0 structs | 70 effectful]
 // effects: sys-exec=26
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -369,7 +369,7 @@ function xaoAllNonNilSymsP(xs) {
   return xaoProperListAllP(xs, xaoNonNilSymP);
 }
 
-/** Return true if a symbol is a valid effect parameter (!e, not a builtin cap, !pure, unique base, or containing '/'). */
+/** Return true if a symbol is a valid effect parameter (!e, not a builtin cap, !pure, or unique base). */
 /** @returns {boolean} */
 function xaoEparamSymP(x) {
   return (
@@ -380,17 +380,13 @@ function xaoEparamSymP(x) {
           (al_len(raw) > 1n)
             ? (
               (al_at(raw, 0n) === 33n)
-                ? (
-                  (!al_truthy(xaoStrHasSlash(raw)))
-                    ? (() => {
-                      const low = stringDowncase(al_sub(raw, 1n, al_len(raw)));
-                      return (
-                        al_bool((!al_truthy(xaoCapNameValidP(low)))) &&
-                        (al_bool((!(al_equal(low, "pure")))) && al_bool((!al_truthy(xaoTypeFbipBaseP(low)))))
-                      );
-                    })()
-                    : null
-                )
+                ? (() => {
+                  const low = stringDowncase(al_sub(raw, 1n, al_len(raw)));
+                  return (
+                    al_bool((!al_truthy(xaoCapNameValidP(low)))) &&
+                    (al_bool((!(al_equal(low, "pure")))) && al_bool((!al_truthy(xaoTypeFbipBaseP(low)))))
+                  );
+                })()
                 : null
             )
             : null
@@ -415,17 +411,9 @@ function xaoFnHdrParamsValidLoop(xs, seen) {
       const low = stringDowncase(String(p));
       if ((al_len(low) === 0n)) {
         return null;
-      } else if (al_truthy(xaoStrHasSlash(low))) {
-        return null;
       } else if (seen.has(low)) {
         return null;
-      } else if ((al_at(low, 0n) === 33n)) {
-        if (al_truthy(xaoEparamSymP(p))) {
-          return xaoFnHdrParamsValidLoop(tail(xs), mapPut(seen, low, true));
-        } else {
-          return null;
-        }
-      } else if (al_truthy(xaoReservedTypeAliasNameP(low))) {
+      } else if (((al_at(low, 0n) === 33n) && (!al_truthy(xaoEparamSymP(p))))) {
         return null;
       } else {
         return xaoFnHdrParamsValidLoop(tail(xs), mapPut(seen, low, true));
@@ -3012,127 +3000,57 @@ function xaoTypeFbipBaseP(s) {
   );
 }
 
-/** Recognize specialized typed-vector constructors eligible for a length literal argument N. */
-// local
-/** @param {string} s @returns {boolean} */
-function xaoTypedVecCtorP(s) {
-  return (
-    al_equal(s, "i64-vec") ||
-    (
-      al_equal(s, "f64-vec") ||
-      (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
-    )
-  );
-}
-
-/** Recognize unique (!-prefixed) specialized typed-vector constructors eligible for a length literal argument N. */
-// local
-/** @param {string} s @returns {boolean} */
-function xaoUniqTypedVecCtorP(s) {
-  return (
-    al_equal(s, "!i64-vec") ||
-    (
-      al_equal(s, "!f64-vec") ||
-      (al_equal(s, "!f32-vec") || (al_equal(s, "!i32-vec") || al_equal(s, "!u8-vec")))
-    )
-  );
-}
-
-/** Return true if a form is an exact non-negative integer literal within the length-indexed vector bound (0..1048576). */
-// local
-/** @returns {boolean} */
-function xaoValidVecLenP(x) {
-  return (numberp(x) && (al_bool((!f64p(x))) && (al_bool((x >= 0n)) && al_bool((x <= 1048576n)))));
-}
-
-/** Recognize built-in parameterized type constructors including length-indexed typed vectors. */
+/** Recognize built-in parameterized type constructors (vec, !vec, list, pvec, map, !map, pair, values, fn, struct, ?, tuple, future, pid, or). */
 function xaoBuiltinTypeCtorP(s) {
   return (
-    al_equal(s, "vec")
-      ? true
-      : (
-        al_equal(s, "!vec")
-          ? true
-          : (
-            al_equal(s, "list")
-              ? true
-              : (
-                al_equal(s, "pvec")
-                  ? true
-                  : (
-                    al_equal(s, "map")
-                      ? true
-                      : (
-                        al_equal(s, "!map")
-                          ? true
-                          : (
-                            al_equal(s, "pair")
-                              ? true
-                              : (
-                                al_equal(s, "values")
-                                  ? true
-                                  : (
-                                    al_equal(s, "fn")
-                                      ? true
-                                      : (
-                                        al_equal(s, "struct")
-                                          ? true
-                                          : (
-                                            al_equal(s, "?")
-                                              ? true
-                                              : (
-                                                al_equal(s, "tuple")
-                                                  ? true
-                                                  : (
-                                                    al_equal(s, "future")
-                                                      ? true
-                                                      : (
-                                                        al_equal(s, "pid")
-                                                          ? true
-                                                          : (al_equal(s, "or") ? true : al_or(xaoTypedVecCtorP(s), () => xaoUniqTypedVecCtorP(s)))
-                                                      )
-                                                  )
-                                              )
-                                          )
-                                      )
-                                  )
-                              )
-                          )
+    al_equal(s, "vec") ||
+    (
+      al_equal(s, "!vec") ||
+      (
+        al_equal(s, "list") ||
+        (
+          al_equal(s, "pvec") ||
+          (
+            al_equal(s, "map") ||
+            (
+              al_equal(s, "!map") ||
+              (
+                al_equal(s, "pair") ||
+                (
+                  al_equal(s, "values") ||
+                  (
+                    al_equal(s, "fn") ||
+                    (
+                      al_equal(s, "struct") ||
+                      (
+                        al_equal(s, "?") ||
+                        (al_equal(s, "tuple") || (al_equal(s, "future") || (al_equal(s, "pid") || al_equal(s, "or"))))
                       )
+                    )
                   )
+                )
               )
+            )
           )
+        )
       )
+    )
   );
 }
 
-/** Extract the effect-parameter set from a bare `epset` map, a `(epset . aliases)` pair, or a `#(tctx epset aliases tpset)` vector. */
+/** Extract the effect-parameter set from either a bare `epset` map or a `(epset . aliases)` type context pair. */
 function xaoTctxEpset(tctx) {
-  if ((vecp(tctx) && (al_len(tctx) === 4n) && al_eq(al_at(tctx, 0n), sym("tctx")))) {
-    return al_at(tctx, 1n);
-  } else if (pairp(tctx)) {
+  if (pairp(tctx)) {
     return head(tctx);
   } else {
     return tctx;
   }
 }
 
-/** Extract the type-declaration map from a type context pair or vector, or nil for a bare `epset` map. */
+/** Extract the type-alias map from a `(epset . aliases)` type context pair, or nil for a bare `epset` map. */
 function xaoTctxAliases(tctx) {
-  if ((vecp(tctx) && (al_len(tctx) === 4n) && al_eq(al_at(tctx, 0n), sym("tctx")))) {
-    return al_at(tctx, 2n);
-  } else if (pairp(tctx)) {
+  if (pairp(tctx)) {
     return tail(tctx);
-  } else {
-    return null;
-  }
-}
-
-/** Extract the enclosing value type-parameter set from a `#(tctx epset aliases tpset)` vector, or nil otherwise. */
-// local
-function xaoTctxTpset(tctx) {
-  if ((vecp(tctx) && (al_len(tctx) === 4n) && al_eq(al_at(tctx, 0n), sym("tctx")))) {
-    return al_at(tctx, 3n);
   } else {
     return null;
   }
@@ -3144,18 +3062,6 @@ function xaoMakeTctx(epset, aliases) {
     return null;
   } else {
     return cons(epset, aliases);
-  }
-}
-
-/** Build a full type context carrying effect params, top-level type declarations, and enclosing value type params. */
-// local
-function xaoMakeTctxFull(epset, aliases, tpset) {
-  if (((epset === null) && (aliases === null) && (tpset === null))) {
-    return null;
-  } else if ((tpset === null)) {
-    return cons(epset, aliases);
-  } else {
-    return [sym("tctx"), epset, aliases, tpset];
   }
 }
 
@@ -3206,24 +3112,13 @@ function xaoPushTargsTag(xs, tag, stk) {
   }
 }
 
-/** Push type arguments onto the alias-aware validation worklist, preserving each item's subst, visiting set, depth, and active decl table. */
+/** Push type arguments onto the alias-aware validation worklist, preserving each item's subst, visiting set, and depth. */
 /** @param {bigint} depth */
 function xaoPushTargsCtx(xs, tag, subst, visiting, depth, stk) {
   if ((xs === null)) {
     return stk;
   } else {
-    return xaoPushTargsCtx(tail(xs), tag, subst, visiting, depth, cons([head(xs), tag, subst, visiting, depth, null], stk));
-  }
-}
-
-/** Push type arguments onto the alias-aware worklist with an explicit active declaration table `cur-al`. */
-// local
-/** @param {bigint} depth */
-function xaoPushTargsCtxAl(xs, tag, subst, visiting, depth, curAl, stk) {
-  if ((xs === null)) {
-    return stk;
-  } else {
-    return xaoPushTargsCtxAl(tail(xs), tag, subst, visiting, depth, curAl, cons([head(xs), tag, subst, visiting, depth, curAl], stk));
+    return xaoPushTargsCtx(tail(xs), tag, subst, visiting, depth, cons([head(xs), tag, subst, visiting, depth], stk));
   }
 }
 
@@ -3233,218 +3128,19 @@ function xaoLiftTargsStk(xs, acc) {
     return reverse(acc);
   } else {
     const it = head(xs);
-    return xaoLiftTargsStk(tail(xs), cons([head(it), tail(it), null, new Map(), 0n, null], acc));
-  }
-}
-
-/** Validate a single effect symbol (concrete cap or in-scope/substituted effect variable) under `epset` and alias `subst`. */
-// local
-/** @param {bigint} depth @returns {boolean} */
-function xaoValidEffSymCtxP(sym_2, epset, subst, depth) {
-  if (al_truthy(xaoValidCapSymP(sym_2))) {
-    return true;
-  } else if ((!al_truthy(xaoEparamSymP(sym_2)))) {
-    return null;
-  } else {
-    const low = stringDowncase(String(sym_2));
-    if (((!(subst === null)) && subst.has(low))) {
-      if ((depth >= 32n)) {
-        return null;
-      } else {
-        const bnd = subst.get(low);
-        if (al_eq(al_at(bnd, 3n), sym("eff"))) {
-          return xaoValidFnEffSpecCtxP(al_at(bnd, 0n), epset, al_at(bnd, 1n), al_wrap((depth + 1n)));
-        } else {
-          return null;
-        }
-      }
-    } else if (((!(epset === null)) && epset.has(low))) {
-      return true;
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Validate every entry of a parenthesized effect list `(!io !e ...)` under `epset` and alias `subst`. */
-// local
-/** @param {bigint} depth @returns {boolean} */
-function xaoValidEffListCtxP(xs, epset, subst, depth) {
-  if ((xs === null)) {
-    return true;
-  } else if ((pairp(xs) && al_truthy(xaoValidEffSymCtxP(head(xs), epset, subst, depth)))) {
-    return xaoValidEffListCtxP(tail(xs), epset, subst, depth);
-  } else {
-    return null;
-  }
-}
-
-/** Validate an effect spec (`()`, `!pure`, `!cap`, in-scope/substituted `!e`, or `(!c1 !e ...)`) under `epset` and alias `subst`. */
-// local
-/** @param {bigint} depth @returns {boolean} */
-function xaoValidFnEffSpecCtxP(eff, epset, subst, depth) {
-  if ((eff === null)) {
-    return true;
-  } else if ((symbolp(eff) && al_equal(stringDowncase(String(eff)), "!pure"))) {
-    return true;
-  } else if (al_truthy(xaoValidEffSymCtxP(eff, epset, subst, depth))) {
-    return true;
-  } else if ((pairp(eff) && al_truthy(xaoValidEffListCtxP(eff, epset, subst, depth)))) {
-    return true;
-  } else {
-    return null;
-  }
-}
-
-/** Push union arguments onto the substitution-aware non-nil union checker worklist. */
-// local
-/** @param {bigint} depth */
-function xaoPushOrCtxArgs(xs, subst, visiting, depth, aliases, stk) {
-  if ((xs === null)) {
-    return stk;
-  } else {
-    return xaoPushOrCtxArgs(tail(xs), subst, visiting, depth, aliases, cons([head(xs), subst, visiting, depth, aliases], stk));
-  }
-}
-
-/** Bind alias parameters for substitution-aware union non-nil checking without mutating caller state. */
-// local
-function xaoBindOrSubst(aparams, args, callerSubst, callerVis, callerAl, acc) {
-  if (((aparams === null) || (args === null))) {
-    return acc;
-  } else {
-    const ap = head(aparams);
-    const kind = (((al_len(ap) > 0n) && (al_at(ap, 0n) === 33n)) ? sym("eff") : sym("val"));
-    return xaoBindOrSubst(tail(aparams), tail(args), callerSubst, callerVis, callerAl, mapPut(acc, ap, [head(args), callerSubst, callerVis, kind, callerAl]));
-  }
-}
-
-/** Iterative worklist checking that an `(or ...)` union contains at least one non-nil member after alias and subst expansion. */
-// local
-/** @returns {boolean} */
-function xaoOrHasNonNilCtxLoop(stk) {
-  if ((stk === null)) {
-    return null;
-  } else {
-    const it = head(stk);
-    const e = al_at(it, 0n);
-    const subst = al_at(it, 1n);
-    const visiting = al_at(it, 2n);
-    const depth = al_at(it, 3n);
-    const aliases = al_at(it, 4n);
-    const rem = tail(stk);
-    if ((e === null)) {
-      return xaoOrHasNonNilCtxLoop(rem);
-    } else if ((symbolp(e) && (!(e === null)))) {
-      const s = stringDowncase(String(e));
-      if (((!(subst === null)) && subst.has(s))) {
-        if ((depth >= 32n)) {
-          return null;
-        } else {
-          const bnd = subst.get(s);
-          return xaoOrHasNonNilCtxLoop(cons([al_at(bnd, 0n), al_at(bnd, 1n), al_at(bnd, 2n), al_wrap((depth + 1n)), al_at(bnd, 4n)], rem));
-        }
-      } else if (((!(aliases === null)) && aliases.has(s))) {
-        const entry = aliases.get(s);
-        if ((al_eq(al_at(entry, 0n), sym("alias")) && (al_at(entry, 1n) === null))) {
-          if (((depth >= 32n) || visiting.has(s))) {
-            return null;
-          } else {
-            const eal = (((al_len(entry) > 3n) && (!(al_at(entry, 3n) === null))) ? al_at(entry, 3n) : aliases);
-            return xaoOrHasNonNilCtxLoop(cons([al_at(entry, 2n), null, mapPut(visiting, s, true), al_wrap((depth + 1n)), eal], rem));
-          }
-        } else {
-          return true;
-        }
-      } else {
-        return true;
-      }
-    } else if ((pairp(e) && al_truthy(xaoProperListP(e)) && symbolp(head(e)) && (!(head(e) === null)))) {
-      const s = stringDowncase(String(head(e)));
-      const args = tail(e);
-      if (al_equal(s, "or")) {
-        return xaoOrHasNonNilCtxLoop(xaoPushOrCtxArgs(reverse(args), subst, visiting, depth, aliases, rem));
-      } else if (((!(aliases === null)) && aliases.has(s))) {
-        const entry = aliases.get(s);
-        if ((al_eq(al_at(entry, 0n), sym("alias")) &&
-          (!(al_at(entry, 1n) === null)) &&
-          (xaoProperListLen(args) === xaoProperListLen(al_at(entry, 1n))))) {
-          if (((depth >= 32n) || visiting.has(s))) {
-            return null;
-          } else {
-            const bs = xaoBindOrSubst(al_at(entry, 1n), args, subst, visiting, aliases, new Map());
-            const eal = (((al_len(entry) > 3n) && (!(al_at(entry, 3n) === null))) ? al_at(entry, 3n) : aliases);
-            return xaoOrHasNonNilCtxLoop(cons([al_at(entry, 2n), bs, mapPut(visiting, s, true), al_wrap((depth + 1n)), eal], rem));
-          }
-        } else {
-          return true;
-        }
-      } else {
-        return true;
-      }
-    } else {
-      return true;
-    }
-  }
-}
-
-/** Return true if a union member list contains at least one non-nil member after expanding aliases and generic substitutions. */
-// local
-/** @param {bigint} depth @returns {boolean} */
-function xaoOrHasNonNilCtxP(args, subst, visiting, depth, aliases) {
-  return xaoOrHasNonNilCtxLoop(xaoPushOrCtxArgs(reverse(args), subst, visiting, depth, aliases, null));
-}
-
-/** Bind generic alias parameters to concrete arguments, validating `!e` slots as effect specs and queueing value slots for eager validation in the caller's scope. */
-// local
-/** @param {bigint} depth */
-function xaoBindAliasSubstEff(aparams, args, epset, callerSubst, callerVis, callerAl, depth, acc, stk) {
-  if (((aparams === null) && (args === null))) {
-    return [true, acc, stk];
-  } else if (((aparams === null) || (args === null))) {
-    return [null, acc, stk];
-  } else {
-    const ap = head(aparams);
-    const arg = head(args);
-    if (((al_len(ap) > 0n) && (al_at(ap, 0n) === 33n))) {
-      if (al_truthy(xaoValidFnEffSpecCtxP(arg, epset, callerSubst, depth))) {
-        return xaoBindAliasSubstEff(tail(aparams), tail(args), epset, callerSubst, callerVis, callerAl, depth, mapPut(acc, ap, [arg, callerSubst, callerVis, sym("eff"), callerAl]), stk);
-      } else {
-        return [null, acc, stk];
-      }
-    } else {
-      return xaoBindAliasSubstEff(tail(aparams), tail(args), epset, callerSubst, callerVis, callerAl, depth, mapPut(acc, ap, [arg, callerSubst, callerVis, sym("val"), callerAl]), cons([arg, true, callerSubst, callerVis, al_wrap((depth + 1n)), callerAl], stk));
-    }
-  }
-}
-
-/** Validate concrete arguments against a declared struct/data parameter list, checking `!e` slots as effect specs and queueing value slots. */
-// local
-/** @param {bigint} depth */
-function xaoPushNominalArgs(aparams, args, epset, subst, visiting, curAl, depth, stk) {
-  if (((aparams === null) && (args === null))) {
-    return cons(true, stk);
-  } else if (((aparams === null) || (args === null))) {
-    return cons(null, stk);
-  } else {
-    const ap = head(aparams);
-    const arg = head(args);
-    if (((al_len(ap) > 0n) && (al_at(ap, 0n) === 33n))) {
-      if (al_truthy(xaoValidFnEffSpecCtxP(arg, epset, subst, depth))) {
-        return xaoPushNominalArgs(tail(aparams), tail(args), epset, subst, visiting, curAl, depth, stk);
-      } else {
-        return cons(null, stk);
-      }
-    } else {
-      return xaoPushNominalArgs(tail(aparams), tail(args), epset, subst, visiting, curAl, depth, cons([arg, true, subst, visiting, depth, curAl], stk));
-    }
+    return xaoLiftTargsStk(tail(xs), cons([head(it), tail(it), null, new Map(), 0n], acc));
   }
 }
 
 /** Bind generic alias parameters to their concrete argument expressions, capturing the caller's substitution map per arg. */
 function xaoBindAliasSubst(aparams, args, callerSubst, acc) {
-  const r = xaoBindAliasSubstEff(aparams, args, null, callerSubst, new Map(), null, 0n, acc, null);
-  return cons(al_at(r, 0n), al_at(r, 1n));
+  if (((aparams === null) && (args === null))) {
+    return cons(true, acc);
+  } else if (((aparams === null) || (args === null))) {
+    return cons(null, acc);
+  } else {
+    return xaoBindAliasSubst(tail(aparams), tail(args), callerSubst, mapPut(acc, head(aparams), cons(head(args), callerSubst)));
+  }
 }
 
 /** Follow top-level `(type ...)` aliases (with cycle and depth guard) to test whether a type resolves to `list` or `(list T)`. */
@@ -3460,9 +3156,8 @@ function xaoExpandAliasForListLoop(ty, aliases, visiting, depth) {
       return null;
     } else {
       const entry = aliases.get(s);
-      if ((al_eq(al_at(entry, 0n), sym("alias")) && (al_at(entry, 1n) === null))) {
-        const eal = (((al_len(entry) > 3n) && (!(al_at(entry, 3n) === null))) ? al_at(entry, 3n) : aliases);
-        return xaoExpandAliasForListLoop(al_at(entry, 2n), eal, mapPut(visiting, s, true), al_wrap((depth + 1n)));
+      if ((head(entry) === null)) {
+        return xaoExpandAliasForListLoop(tail(entry), aliases, mapPut(visiting, s, true), al_wrap((depth + 1n)));
       } else {
         return null;
       }
@@ -3474,9 +3169,8 @@ function xaoExpandAliasForListLoop(ty, aliases, visiting, depth) {
       return null;
     } else {
       const entry = aliases.get(s);
-      if ((al_eq(al_at(entry, 0n), sym("alias")) && (argc === xaoProperListLen(al_at(entry, 1n))))) {
-        const eal = (((al_len(entry) > 3n) && (!(al_at(entry, 3n) === null))) ? al_at(entry, 3n) : aliases);
-        return xaoExpandAliasForListLoop(al_at(entry, 2n), eal, mapPut(visiting, s, true), al_wrap((depth + 1n)));
+      if ((argc === xaoProperListLen(head(entry)))) {
+        return xaoExpandAliasForListLoop(tail(entry), aliases, mapPut(visiting, s, true), al_wrap((depth + 1n)));
       } else {
         return null;
       }
@@ -3492,7 +3186,7 @@ function xaoExpandAliasForListP(ty, aliases) {
   return xaoExpandAliasForListLoop(ty, aliases, new Map(), 0n);
 }
 
-/** Return true if a lowercased name is reserved and cannot be redefined by `(type ...)`, `(struct ...)`, or `(data ...)`. */
+/** Return true if a lowercased name is reserved and cannot be redefined by `(type ...)`. */
 /** @param {string} s @returns {boolean} */
 function xaoReservedTypeAliasNameP(s) {
   return al_or(
@@ -3510,7 +3204,7 @@ function xaoReservedTypeAliasNameP(s) {
   );
 }
 
-/** Explicit-stack validator checking well-formedness, arity, effect specs, length-indexed vectors, and declaration-aware expansion. */
+/** Explicit-stack validator checking well-formedness, arity, effect specs, and validation-only `(type ...)` alias expansion. */
 function xaoTypeExprLoopEffCtx(stk, tpset, epset, allowUser, aliases) {
   if ((stk === null)) {
     return true;
@@ -3521,12 +3215,9 @@ function xaoTypeExprLoopEffCtx(stk, tpset, epset, allowUser, aliases) {
     const subst = al_at(item, 2n);
     const visiting = al_at(item, 3n);
     const depth = al_at(item, 4n);
-    const curAl = (((al_len(item) > 5n) && (!(al_at(item, 5n) === null))) ? al_at(item, 5n) : aliases);
     const rem = tail(stk);
-    if (al_truthy(xaoFlFormP(expr))) {
-      return null;
-    } else if ((expr === null)) {
-      if ((al_eq(intarg, sym("or")) || al_eq(intarg, sym("uarg")) || al_eq(intarg, sym("field")))) {
+    if ((expr === null)) {
+      if (al_eq(intarg, sym("or"))) {
         return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases);
       } else {
         return null;
@@ -3538,21 +3229,10 @@ function xaoTypeExprLoopEffCtx(stk, tpset, epset, allowUser, aliases) {
           return null;
         } else {
           const bnd = subst.get(s);
-          const bkind = al_at(bnd, 3n);
-          const effIntarg = ((al_eq(bkind, sym("val")) && al_eq(intarg, sym("uarg"))) ? true : ((al_eq(bkind, sym("eff")) && (!(al_eq(intarg, sym("uarg"))))) ? sym("bad") : intarg));
-          if (al_eq(effIntarg, sym("bad"))) {
-            return null;
-          } else {
-            return xaoTypeExprLoopEffCtx(cons(
-              [al_at(bnd, 0n), effIntarg, al_at(bnd, 1n), al_at(bnd, 2n), al_wrap((depth + 1n)), al_at(bnd, 4n)],
-              rem
-            ), tpset, epset, allowUser, aliases);
-          }
+          return xaoTypeExprLoopEffCtx(cons([head(bnd), intarg, tail(bnd), visiting, al_wrap((depth + 1n))], rem), tpset, epset, allowUser, aliases);
         }
       } else if (((al_len(s) >= 1n) && (al_at(s, 0n) === 33n))) {
         if (((intarg === null) && (al_len(s) > 1n) && al_truthy(xaoTypeFbipBaseP(al_sub(s, 1n, al_len(s)))))) {
-          return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases);
-        } else if ((al_eq(intarg, sym("uarg")) && al_truthy(xaoValidFnEffSpecCtxP(expr, epset, subst, depth)))) {
           return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases);
         } else {
           return null;
@@ -3571,23 +3251,19 @@ function xaoTypeExprLoopEffCtx(stk, tpset, epset, allowUser, aliases) {
         }
       } else if (((!(tpset === null)) && tpset.has(s))) {
         return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases);
-      } else if (((!(curAl === null)) && curAl.has(s))) {
-        const entry = curAl.get(s);
-        if ((!(al_at(entry, 1n) === null))) {
+      } else if (((!(aliases === null)) && aliases.has(s))) {
+        if (((depth >= 32n) || visiting.has(s))) {
           return null;
-        } else if (al_eq(al_at(entry, 0n), sym("alias"))) {
-          if (((depth >= 32n) || visiting.has(s))) {
+        } else {
+          const entry = aliases.get(s);
+          if ((!(head(entry) === null))) {
             return null;
           } else {
-            const eal = (((al_len(entry) > 3n) && (!(al_at(entry, 3n) === null))) ? al_at(entry, 3n) : curAl);
-            return xaoTypeExprLoopEffCtx(cons([al_at(entry, 2n), intarg, null, mapPut(visiting, s, true), al_wrap((depth + 1n)), eal], rem), tpset, epset, allowUser, aliases);
+            return xaoTypeExprLoopEffCtx(cons([tail(entry), intarg, null, mapPut(visiting, s, true), al_wrap((depth + 1n))], rem), tpset, epset, allowUser, aliases);
           }
-        } else {
-          return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases);
         }
       } else if ((al_truthy(allowUser) &&
         (al_len(s) > 0n) &&
-        (!al_truthy(xaoStrHasSlash(s))) &&
         (!(al_equal(s, "_"))) &&
         (!(al_equal(s, "data"))) &&
         (!(al_equal(s, "module"))) &&
@@ -3605,81 +3281,50 @@ function xaoTypeExprLoopEffCtx(stk, tpset, epset, allowUser, aliases) {
       const s = stringDowncase(String(hd));
       const args = tail(expr);
       const argc = xaoProperListLen(args);
-      if ((al_eq(intarg, sym("uarg")) &&
-        al_truthy(xaoSymBangP(hd)) &&
-        (!(al_equal(s, "!vec"))) &&
-        (!(al_equal(s, "!map"))) &&
-        (!al_truthy(xaoUniqTypedVecCtorP(s))))) {
-        if (al_truthy(xaoValidFnEffSpecCtxP(expr, epset, subst, depth))) {
-          return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases);
-        } else {
-          return null;
-        }
-      } else if (al_equal(s, "!vec")) {
+      if (al_equal(s, "!vec")) {
         if (((intarg === null) && (argc === 1n))) {
-          return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(args), true, subst, visiting, depth, curAl, rem), tpset, epset, allowUser, aliases);
-        } else if (((intarg === null) && (argc === 2n) && al_truthy(xaoValidVecLenP(head(tail(args)))))) {
-          return xaoTypeExprLoopEffCtx(cons([head(args), true, subst, visiting, depth, curAl], rem), tpset, epset, allowUser, aliases);
+          return xaoTypeExprLoopEffCtx(xaoPushTargsCtx(reverse(args), true, subst, visiting, depth, rem), tpset, epset, allowUser, aliases);
         } else {
           return null;
         }
       } else if (al_equal(s, "!map")) {
         if (((intarg === null) && (argc === 2n))) {
-          return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(args), true, subst, visiting, depth, curAl, rem), tpset, epset, allowUser, aliases);
+          return xaoTypeExprLoopEffCtx(xaoPushTargsCtx(reverse(args), true, subst, visiting, depth, rem), tpset, epset, allowUser, aliases);
         } else {
           return null;
         }
-      } else if (al_truthy(xaoUniqTypedVecCtorP(s))) {
-        if (((intarg === null) && (argc === 1n) && al_truthy(xaoValidVecLenP(head(args))))) {
-          return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases);
-        } else {
-          return null;
-        }
-      } else if (al_equal(s, "vec")) {
-        if ((argc === 1n)) {
-          return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(args), true, subst, visiting, depth, curAl, rem), tpset, epset, allowUser, aliases);
-        } else if (((argc === 2n) && al_truthy(xaoValidVecLenP(head(tail(args)))))) {
-          return xaoTypeExprLoopEffCtx(cons([head(args), true, subst, visiting, depth, curAl], rem), tpset, epset, allowUser, aliases);
-        } else {
-          return null;
-        }
-      } else if (al_truthy(xaoTypedVecCtorP(s))) {
-        if (((argc === 1n) && al_truthy(xaoValidVecLenP(head(args))))) {
-          return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases);
-        } else {
-          return null;
-        }
-      } else if ((al_equal(s, "list") ||
+      } else if ((al_equal(s, "vec") ||
+        al_equal(s, "list") ||
         al_equal(s, "pvec") ||
         al_equal(s, "?") ||
         al_equal(s, "future") ||
         al_equal(s, "pid"))) {
         if ((argc === 1n)) {
-          return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(args), true, subst, visiting, depth, curAl, rem), tpset, epset, allowUser, aliases);
+          return xaoTypeExprLoopEffCtx(xaoPushTargsCtx(reverse(args), true, subst, visiting, depth, rem), tpset, epset, allowUser, aliases);
         } else {
           return null;
         }
       } else if (al_equal(s, "or")) {
-        if (((argc >= 2n) && al_truthy(xaoOrHasNonNilCtxP(args, subst, visiting, depth, curAl)))) {
-          return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(args), sym("or"), subst, visiting, depth, curAl, rem), tpset, epset, allowUser, aliases);
+        if (((argc >= 2n) && al_truthy(xaoOrHasNonNilP(args)))) {
+          return xaoTypeExprLoopEffCtx(xaoPushTargsCtx(reverse(args), sym("or"), subst, visiting, depth, rem), tpset, epset, allowUser, aliases);
         } else {
           return null;
         }
       } else if ((al_equal(s, "map") || al_equal(s, "pair"))) {
         if ((argc === 2n)) {
-          return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(args), true, subst, visiting, depth, curAl, rem), tpset, epset, allowUser, aliases);
+          return xaoTypeExprLoopEffCtx(xaoPushTargsCtx(reverse(args), true, subst, visiting, depth, rem), tpset, epset, allowUser, aliases);
         } else {
           return null;
         }
       } else if (al_equal(s, "values")) {
         if (((intarg === null) && (argc >= 1n))) {
-          return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(args), true, subst, visiting, depth, curAl, rem), tpset, epset, allowUser, aliases);
+          return xaoTypeExprLoopEffCtx(xaoPushTargsCtx(reverse(args), true, subst, visiting, depth, rem), tpset, epset, allowUser, aliases);
         } else {
           return null;
         }
       } else if (al_equal(s, "tuple")) {
         if ((argc >= 1n)) {
-          return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(args), true, subst, visiting, depth, curAl, rem), tpset, epset, allowUser, aliases);
+          return xaoTypeExprLoopEffCtx(xaoPushTargsCtx(reverse(args), true, subst, visiting, depth, rem), tpset, epset, allowUser, aliases);
         } else {
           return null;
         }
@@ -3695,46 +3340,31 @@ function xaoTypeExprLoopEffCtx(stk, tpset, epset, allowUser, aliases) {
         }
       } else if (al_equal(s, "fn")) {
         if (((argc === 2n) && al_truthy(xaoProperListP(head(args))))) {
-          return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(head(args)), true, subst, visiting, depth, curAl, cons([head(tail(args)), true, subst, visiting, depth, curAl], rem)), tpset, epset, allowUser, aliases);
+          return xaoTypeExprLoopEffCtx(xaoPushTargsCtx(reverse(head(args)), true, subst, visiting, depth, cons([head(tail(args)), true, subst, visiting, depth], rem)), tpset, epset, allowUser, aliases);
         } else if (((argc === 3n) &&
           al_truthy(xaoProperListP(head(args))) &&
-          al_truthy(xaoValidFnEffSpecCtxP(nth(2n, args), epset, subst, depth)))) {
-          return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(head(args)), true, subst, visiting, depth, curAl, cons([head(tail(args)), true, subst, visiting, depth, curAl], rem)), tpset, epset, allowUser, aliases);
+          al_truthy(xaoValidFnEffSpecP(nth(2n, args), epset)))) {
+          return xaoTypeExprLoopEffCtx(xaoPushTargsCtx(reverse(head(args)), true, subst, visiting, depth, cons([head(tail(args)), true, subst, visiting, depth], rem)), tpset, epset, allowUser, aliases);
         } else {
           return null;
         }
-      } else if (((!(curAl === null)) && curAl.has(s))) {
-        const entry = curAl.get(s);
-        const aparams = al_at(entry, 1n);
-        if ((aparams === null)) {
+      } else if (((!(aliases === null)) && aliases.has(s))) {
+        if (((depth >= 32n) || visiting.has(s))) {
           return null;
-        } else if (al_eq(al_at(entry, 0n), sym("alias"))) {
-          if (((depth >= 32n) || visiting.has(s))) {
-            return null;
-          } else {
-            const bs = xaoBindAliasSubstEff(aparams, args, epset, subst, visiting, curAl, depth, new Map(), rem);
-            if ((al_at(bs, 0n) === null)) {
-              return null;
-            } else {
-              const eal = (((al_len(entry) > 3n) && (!(al_at(entry, 3n) === null))) ? al_at(entry, 3n) : curAl);
-              return xaoTypeExprLoopEffCtx(cons(
-                [al_at(entry, 2n), intarg, al_at(bs, 1n), mapPut(visiting, s, true), al_wrap((depth + 1n)), eal],
-                al_at(bs, 2n)
-              ), tpset, epset, allowUser, aliases);
-            }
-          }
         } else {
-          const nr = xaoPushNominalArgs(aparams, args, epset, subst, visiting, curAl, depth, rem);
-          if ((head(nr) === null)) {
+          const entry = aliases.get(s);
+          const aparams = head(entry);
+          const arhs = tail(entry);
+          const bs = xaoBindAliasSubst(aparams, args, subst, new Map());
+          if (((aparams === null) || (head(bs) === null))) {
             return null;
           } else {
-            return xaoTypeExprLoopEffCtx(tail(nr), tpset, epset, allowUser, aliases);
+            return xaoTypeExprLoopEffCtx(cons([arhs, intarg, tail(bs), mapPut(visiting, s, true), al_wrap((depth + 1n))], rem), tpset, epset, allowUser, aliases);
           }
         }
       } else if ((al_truthy(allowUser) &&
         (argc >= 1n) &&
         (al_len(s) > 0n) &&
-        (!al_truthy(xaoStrHasSlash(s))) &&
         (!(al_at(s, 0n) === 33n)) &&
         (!al_truthy(xaoBuiltinTypeNameP(s))) &&
         (!(al_equal(s, "_"))) &&
@@ -3747,7 +3377,7 @@ function xaoTypeExprLoopEffCtx(stk, tpset, epset, allowUser, aliases) {
         (!al_truthy(xaoSpecialOpaqueHeadP(hd))) &&
         (!al_truthy(xaoDefunHeadP(hd))) &&
         (!(al_eq(hd, sym("if")))))) {
-        return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(args), sym("uarg"), subst, visiting, depth, curAl, rem), tpset, epset, allowUser, aliases);
+        return xaoTypeExprLoopEffCtx(xaoPushTargsCtx(reverse(args), true, subst, visiting, depth, rem), tpset, epset, allowUser, aliases);
       } else {
         return null;
       }
@@ -3757,10 +3387,9 @@ function xaoTypeExprLoopEffCtx(stk, tpset, epset, allowUser, aliases) {
   }
 }
 
-/** Explicit-stack validator checking syntactic well-formedness, arity, and effect specs of surface type expressions (accepting bare `epset`, `(epset . aliases)`, or full `tctx`). */
+/** Explicit-stack validator checking syntactic well-formedness, arity, and effect specs of surface type expressions (accepting bare `epset` or `(epset . aliases)`). */
 function xaoTypeExprLoopEff(stk, tpset, tctx, allowUser) {
-  const effTpset = ((tpset === null) ? xaoTctxTpset(tctx) : tpset);
-  return xaoTypeExprLoopEffCtx(xaoLiftTargsStk(stk, null), effTpset, xaoTctxEpset(tctx), allowUser, xaoTctxAliases(tctx));
+  return xaoTypeExprLoopEffCtx(xaoLiftTargsStk(stk, null), tpset, xaoTctxEpset(tctx), allowUser, xaoTctxAliases(tctx));
 }
 
 /** Explicit-stack validator checking syntactic well-formedness and arity of surface type expressions without effect vars. */
@@ -3778,197 +3407,32 @@ function xaoTypeExprPWith(expr, tpset, allowUser) {
   return xaoTypeExprLoopEff([cons(expr, null)], tpset, null, allowUser);
 }
 
-/** Split a list of lowercased header parameter strings into `(tpset . epset)` string sets. */
-// local
-function xaoSplitParamSetsLoop(ps, tpset, epset) {
-  if ((ps === null)) {
-    return cons(tpset, epset);
-  } else {
-    const p = head(ps);
-    if (((al_len(p) > 0n) && (al_at(p, 0n) === 33n))) {
-      return xaoSplitParamSetsLoop(tail(ps), tpset, mapPut(epset, p, true));
-    } else {
-      return xaoSplitParamSetsLoop(tail(ps), mapPut(tpset, p, true), epset);
-    }
-  }
-}
-
-/** Extract struct field specs while recognizing declared type aliases and nominal types in single-field forms. */
-// local
-/** @param {XaoStrSet} tpset */
-function xaoExtractStructFieldsWithAliases(r2, tpset, aliases) {
-  if ((r2 === null)) {
-    return null;
-  } else if (((tail(r2) === null) && (head(r2) === null))) {
-    return null;
-  } else if (((tail(r2) === null) && pairp(head(r2)))) {
-    const f0 = head(r2);
-    if (pairp(head(f0))) {
-      return f0;
-    } else if ((al_truthy(xaoListLenEq(f0, 2n)) &&
-      (al_truthy(xaoKnownFieldTypeP(head(tail(f0)))) ||
-        (symbolp(head(tail(f0))) &&
-          al_truthy((() => {
-            const low = stringDowncase(String(head(tail(f0))));
-            return (al_bool(tpset.has(low)) || (al_bool((!(aliases === null))) && al_bool(aliases.has(low))));
-          })()))))) {
-      return r2;
-    } else {
-      return f0;
-    }
-  } else {
-    return r2;
-  }
-}
-
-/** Validate every field spec in a struct or ADT variant under `(tpset, epset)` and `aliases`, rejecting duplicates and unique fields. */
-// local
-/** @returns {boolean} */
-function xaoValidateFieldSpecsLoop(fields, tpset, epset, aliases, seen) {
-  if ((fields === null)) {
-    return true;
-  } else if ((!pairp(fields))) {
-    return null;
-  } else {
-    const sp = head(fields);
-    if (al_truthy(xaoNonNilSymP(sp))) {
-      const fnm = stringDowncase(String(sp));
-      if (((al_len(fnm) === 0n) || seen.has(fnm))) {
-        return null;
-      } else {
-        return xaoValidateFieldSpecsLoop(tail(fields), tpset, epset, aliases, mapPut(seen, fnm, true));
-      }
-    } else if ((pairp(sp) && al_truthy(xaoListLenEq(sp, 2n)) && al_truthy(xaoNonNilSymP(head(sp))))) {
-      const fnm = stringDowncase(String(head(sp)));
-      if (((al_len(fnm) === 0n) || seen.has(fnm))) {
-        return null;
-      } else if (al_truthy(xaoTypeExprLoopEffCtx([[head(tail(sp)), sym("field"), null, new Map(), 0n, null]], tpset, epset, true, aliases))) {
-        return xaoValidateFieldSpecsLoop(tail(fields), tpset, epset, aliases, mapPut(seen, fnm, true));
-      } else {
-        return null;
-      }
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Validate every variant and its field type annotations in a `(data ...)` declaration, rejecting reserved, duplicate, or >64 variants. */
-// local
-/** @param {bigint} idx */
-function xaoValidateDataVariantsLoop(vs, tpset, epset, aliases, seenVars, idx) {
-  if ((vs === null)) {
-    return cons(true, seenVars);
-  } else if (((!pairp(vs)) || (idx >= 64n))) {
-    return cons(null, seenVars);
-  } else {
-    const v = head(vs);
-    if (al_truthy(xaoNonNilSymP(v))) {
-      const vname = stringDowncase(String(v));
-      if (((al_len(vname) === 0n) ||
-        al_equal(vname, "nil") ||
-        al_equal(vname, "t") ||
-        al_equal(vname, "_") ||
-        seenVars.has(vname))) {
-        return cons(null, seenVars);
-      } else {
-        return xaoValidateDataVariantsLoop(tail(vs), tpset, epset, aliases, mapPut(seenVars, vname, true), al_wrap((idx + 1n)));
-      }
-    } else if ((pairp(v) && al_truthy(xaoProperListP(v)) && al_truthy(xaoNonNilSymP(head(v))))) {
-      const vname = stringDowncase(String(head(v)));
-      if (((al_len(vname) === 0n) ||
-        al_equal(vname, "nil") ||
-        al_equal(vname, "t") ||
-        al_equal(vname, "_") ||
-        seenVars.has(vname))) {
-        return cons(null, seenVars);
-      } else if (al_truthy(xaoValidateFieldSpecsLoop(tail(v), tpset, epset, aliases, new Map()))) {
-        return xaoValidateDataVariantsLoop(tail(vs), tpset, epset, aliases, mapPut(seenVars, vname, true), al_wrap((idx + 1n)));
-      } else {
-        return cons(null, seenVars);
-      }
-    } else {
-      return cons(null, seenVars);
-    }
-  }
-}
-
-/** Collect local `(type ...)`, `(struct ...)`, `(defstruct ...)`, and `(data ...)` declarations in one scope, rejecting duplicate names per scope. */
-// local
-function xaoCollectTypeDeclsLoop(forms, aliases, decls, seen) {
+/** Collect top-level `(type hdr rhs)` declarations into an alias map, rejecting malformed headers or reserved names. */
+function xaoCollectTypeAliasesLoop(forms, aliases) {
   if ((forms === null)) {
-    return [true, aliases, reverse(decls), seen];
+    return cons(true, aliases);
   } else {
     const f = head(forms);
-    if ((pairp(f) && symbolp(head(f)))) {
-      const hd = head(f);
-      if (al_eq(hd, sym("type"))) {
-        if ((!(al_truthy(xaoProperListP(f)) &&
-          al_truthy(xaoListLenEq(f, 3n)) &&
-          al_truthy(xaoTypeHdrValidP(head(tail(f))))))) {
-          return [null, aliases, null, seen];
-        } else {
-          const hdr = head(tail(f));
-          const name = stringDowncase(String(xaoTypeHdrName(hdr)));
-          const aps = xaoLowerSymsLoop(xaoTypeHdrParams(hdr), null);
-          const ent = [sym("alias"), aps, nth(2n, f)];
-          if ((al_truthy(xaoReservedTypeAliasNameP(name)) ||
-            al_truthy(xaoStrHasSlash(name)) ||
-            seen.has(name))) {
-            return [null, aliases, null, seen];
-          } else {
-            return xaoCollectTypeDeclsLoop(tail(forms), mapPut(aliases, name, ent), cons(cons(name, ent), decls), mapPut(seen, name, true));
-          }
-        }
-      } else if ((al_eq(hd, sym("struct")) || al_eq(hd, sym("defstruct")))) {
-        if ((!(al_truthy(xaoProperListP(f)) &&
-          (xaoProperListLen(f) >= 2n) &&
-          al_truthy(xaoTypeHdrValidP(head(tail(f))))))) {
-          return [null, aliases, null, seen];
-        } else {
-          const hdr = head(tail(f));
-          const name = stringDowncase(String(xaoTypeHdrName(hdr)));
-          const aps = xaoLowerSymsLoop(xaoTypeHdrParams(hdr), null);
-          const ent = [sym("nominal"), aps, tail(tail(f)), sym("struct")];
-          if ((al_truthy(xaoReservedTypeAliasNameP(name)) ||
-            al_truthy(xaoStrHasSlash(name)) ||
-            seen.has(name))) {
-            return [null, aliases, null, seen];
-          } else {
-            return xaoCollectTypeDeclsLoop(tail(forms), mapPut(aliases, name, ent), cons(cons(name, ent), decls), mapPut(seen, name, true));
-          }
-        }
-      } else if (al_eq(hd, sym("data"))) {
-        if ((!(al_truthy(xaoProperListP(f)) &&
-          (xaoProperListLen(f) >= 2n) &&
-          al_truthy(xaoTypeHdrValidP(head(tail(f))))))) {
-          return [null, aliases, null, seen];
-        } else {
-          const hdr = head(tail(f));
-          const name = stringDowncase(String(xaoTypeHdrName(hdr)));
-          const aps = xaoLowerSymsLoop(xaoTypeHdrParams(hdr), null);
-          const ent = [sym("nominal"), aps, tail(tail(f)), sym("data")];
-          if ((al_truthy(xaoReservedTypeAliasNameP(name)) ||
-            al_truthy(xaoStrHasSlash(name)) ||
-            seen.has(name))) {
-            return [null, aliases, null, seen];
-          } else {
-            return xaoCollectTypeDeclsLoop(tail(forms), mapPut(aliases, name, ent), cons(cons(name, ent), decls), mapPut(seen, name, true));
-          }
-        }
+    if ((pairp(f) && symbolp(head(f)) && al_eq(head(f), sym("type")))) {
+      if ((!(al_truthy(xaoProperListP(f)) &&
+        al_truthy(xaoListLenEq(f, 3n)) &&
+        al_truthy(xaoTypeHdrValidP(head(tail(f))))))) {
+        return cons(null, aliases);
       } else {
-        return xaoCollectTypeDeclsLoop(tail(forms), aliases, decls, seen);
+        const hdr = head(tail(f));
+        const name = stringDowncase(String(xaoTypeHdrName(hdr)));
+        const tps = xaoLowerSymsLoop(xaoTypeHdrTparams(hdr), null);
+        const rhs = nth(2n, f);
+        if (al_truthy(xaoReservedTypeAliasNameP(name))) {
+          return cons(null, aliases);
+        } else {
+          return xaoCollectTypeAliasesLoop(tail(forms), mapPut(aliases, name, cons(tps, rhs)));
+        }
       }
     } else {
-      return xaoCollectTypeDeclsLoop(tail(forms), aliases, decls, seen);
+      return xaoCollectTypeAliasesLoop(tail(forms), aliases);
     }
   }
-}
-
-/** Collect top-level `(type ...)`, `(struct ...)`, `(defstruct ...)`, and `(data ...)` declarations into a declaration map. */
-function xaoCollectTypeAliasesLoop(forms, aliases) {
-  const r = xaoCollectTypeDeclsLoop(forms, aliases, null, new Map());
-  return cons(al_at(r, 0n), al_at(r, 1n));
 }
 
 /** Build a lowercased string set from a list of lowercased type-parameter names. */
@@ -3980,44 +3444,7 @@ function xaoStrListToSet(xs, acc) {
   }
 }
 
-/** Validate every collected `(type ...)`, `(struct ...)`, `(defstruct ...)`, and `(data ...)` body under its own `(tpset, epset)` and per-scope variant tracking. */
-// local
-/** @returns {boolean} */
-function xaoValidateTypeDeclsLoop(decls, aliases, seenVars) {
-  if ((decls === null)) {
-    return true;
-  } else {
-    const d = head(decls);
-    const k = head(d);
-    const entry = tail(d);
-    const psets = xaoSplitParamSetsLoop(al_at(entry, 1n), new Map(), new Map());
-    const tpset = head(psets);
-    const epset = tail(psets);
-    if (al_eq(al_at(entry, 0n), sym("alias"))) {
-      if (al_truthy(xaoTypeExprLoopEffCtx([[al_at(entry, 2n), null, null, mapPut(new Map(), k, true), 0n, null]], tpset, epset, true, aliases))) {
-        return xaoValidateTypeDeclsLoop(tail(decls), aliases, seenVars);
-      } else {
-        return null;
-      }
-    } else if (al_eq(al_at(entry, 3n), sym("struct"))) {
-      const fields = xaoExtractStructFieldsWithAliases(al_at(entry, 2n), tpset, aliases);
-      if (al_truthy(xaoValidateFieldSpecsLoop(fields, tpset, epset, aliases, new Map()))) {
-        return xaoValidateTypeDeclsLoop(tail(decls), aliases, seenVars);
-      } else {
-        return null;
-      }
-    } else {
-      const vr = xaoValidateDataVariantsLoop(al_at(entry, 2n), tpset, epset, aliases, seenVars, 0n);
-      if (al_truthy(head(vr))) {
-        return xaoValidateTypeDeclsLoop(tail(decls), aliases, tail(vr));
-      } else {
-        return null;
-      }
-    }
-  }
-}
-
-/** Validate every collected declaration entry in `aliases` by key list. */
+/** Validate every collected `(type ...)` alias RHS for syntax, non-cyclicity, and nested `!unique` / union rules. */
 /** @returns {boolean} */
 function xaoValidateTypeAliasesLoop(ks, aliases) {
   if ((ks === null)) {
@@ -4025,7 +3452,9 @@ function xaoValidateTypeAliasesLoop(ks, aliases) {
   } else {
     const k = head(ks);
     const entry = aliases.get(k);
-    if (al_truthy(xaoValidateTypeDeclsLoop([cons(k, entry)], aliases, new Map()))) {
+    const tpset = xaoStrListToSet(head(entry), new Map());
+    const rhs = tail(entry);
+    if (al_truthy(xaoTypeExprLoopEffCtx([[rhs, null, null, mapPut(new Map(), k, true), 0n]], tpset, null, true, aliases))) {
       return xaoValidateTypeAliasesLoop(tail(ks), aliases);
     } else {
       return null;
@@ -4033,174 +3462,23 @@ function xaoValidateTypeAliasesLoop(ks, aliases) {
   }
 }
 
-/** Project one module's validated local type declarations onto its export set, capturing local alias scope on exported aliases. */
-// local
-function xaoProjectExportedTdeclsLoop(ks, al, hasExp, expMap, acc) {
-  if ((ks === null)) {
-    return acc;
-  } else {
-    const k = head(ks);
-    const ok = (al_bool((hasExp === null)) || al_bool(expMap.has(stringToSymbol(k))));
-    if ((!al_truthy(ok))) {
-      return xaoProjectExportedTdeclsLoop(tail(ks), al, hasExp, expMap, acc);
-    } else {
-      const ent = al.get(k);
-      const e2 = (al_eq(al_at(ent, 0n), sym("alias")) ? [sym("alias"), al_at(ent, 1n), al_at(ent, 2n), al] : ent);
-      return xaoProjectExportedTdeclsLoop(tail(ks), al, hasExp, expMap, mapPut(acc, k, e2));
-    }
-  }
-}
-
-/** Insert qualified `pfx/tname` entries for every exported type declaration in `tmap` into `aliases`. */
-// local
-/** @param {string} pfx */
-function xaoPutPrefixedTdeclsLoop(ks, tmap, pfx, aliases) {
-  if ((ks === null)) {
-    return aliases;
-  } else {
-    const k = head(ks);
-    return xaoPutPrefixedTdeclsLoop(tail(ks), tmap, pfx, mapPut(aliases, (pfx + "/" + k), tmap.get(k)));
-  }
-}
-
-/** Insert unqualified entries for every exported type declaration in `tmap` into `aliases`. */
-// local
-function xaoPutUnqualTdeclsLoop(ks, tmap, aliases) {
-  if ((ks === null)) {
-    return aliases;
-  } else {
-    const k = head(ks);
-    return xaoPutUnqualTdeclsLoop(tail(ks), tmap, mapPut(aliases, k, tmap.get(k)));
-  }
-}
-
-/** Insert unqualified entries only for names listed in an `(import M :only (...))` list. */
-// local
-function xaoPutOnlyTdeclsLoop(xs, tmap, aliases) {
-  if ((xs === null)) {
-    return aliases;
-  } else if (symbolp(head(xs))) {
-    const k = stringDowncase(String(head(xs)));
-    if (tmap.has(k)) {
-      return xaoPutOnlyTdeclsLoop(tail(xs), tmap, mapPut(aliases, k, tmap.get(k)));
-    } else {
-      return xaoPutOnlyTdeclsLoop(tail(xs), tmap, aliases);
-    }
-  } else {
-    return xaoPutOnlyTdeclsLoop(tail(xs), tmap, aliases);
-  }
-}
-
-/** Register qualified `mname/tname` entries for all modules present in `mod-tdecls`. */
-// local
-function xaoSeedModQualifiedTdeclsLoop(mks, modTdecls, aliases) {
-  if ((mks === null)) {
-    return aliases;
-  } else {
-    const mn = head(mks);
-    const tm = modTdecls.get(mn);
-    return xaoSeedModQualifiedTdeclsLoop(tail(mks), modTdecls, xaoPutPrefixedTdeclsLoop(mapKeys(tm), tm, mn, aliases));
-  }
-}
-
-/** Apply all `(import ...)` forms in `forms` against `mod-tdecls` to bring imported type declarations into `aliases`. */
-// local
-function xaoApplyImportsTdeclsLoop(forms, modTdecls, aliases) {
-  if ((forms === null)) {
-    return aliases;
-  } else {
-    const f = head(forms);
-    if ((pairp(f) && al_eq(head(f), sym("import")) && pairp(tail(f)) && symbolp(head(tail(f))))) {
-      const mname = stringDowncase(String(head(tail(f))));
-      const opts = (
-        al_truthy(xaoProperListP(tail(tail(f))))
-          ? xaoParseImportOptsStrict(tail(tail(f)), null, null, null)
-          : [null, null, null, null]
-      );
-      const optsOk = al_at(opts, 0n);
-      const alias = al_at(opts, 1n);
-      const hasOnly = al_at(opts, 2n);
-      const onlyList = al_at(opts, 3n);
-      if (((optsOk === null) || (modTdecls === null) || (!modTdecls.has(mname)))) {
-        return xaoApplyImportsTdeclsLoop(tail(forms), modTdecls, aliases);
-      } else {
-        const tm = modTdecls.get(mname);
-        const ks = mapKeys(tm);
-        const al1 = ((!(alias === null)) ? xaoPutPrefixedTdeclsLoop(ks, tm, alias, aliases) : (al_truthy(hasOnly) ? xaoPutOnlyTdeclsLoop(onlyList, tm, aliases) : xaoPutUnqualTdeclsLoop(ks, tm, aliases)));
-        return xaoApplyImportsTdeclsLoop(tail(forms), modTdecls, al1);
-      }
-    } else {
-      return xaoApplyImportsTdeclsLoop(tail(forms), modTdecls, aliases);
-    }
-  }
-}
-
-/** Collect and validate exported type declarations for every in-file `(module M ...)` form into `mod-tdecls`. */
-// local
-function xaoCollectInFileModTdeclsLoop(forms, baseAliases, modTdecls) {
-  if ((forms === null)) {
-    return cons(true, modTdecls);
-  } else {
-    const f = head(forms);
-    if ((pairp(f) &&
-      al_eq(head(f), sym("module")) &&
-      (xaoProperListLen(f) >= 2n) &&
-      symbolp(head(tail(f))))) {
-      const mname = stringDowncase(String(head(tail(f))));
-      const mbody = tail(tail(f));
-      const mr = xaoCollectAndValidateAliasesWith(mbody, baseAliases, modTdecls);
-      if ((al_at(mr, 0n) === null)) {
-        return cons(null, modTdecls);
-      } else {
-        const mal = al_at(mr, 1n);
-        const mseen = al_at(mr, 3n);
-        const er = xaoCollectModBodyExps(mbody, new Map(), null);
-        const exptm = xaoProjectExportedTdeclsLoop(mapKeys(mseen), mal, head(er), tail(er), new Map());
-        return xaoCollectInFileModTdeclsLoop(tail(forms), baseAliases, mapPut(modTdecls, mname, exptm));
-      }
-    } else {
-      return xaoCollectInFileModTdeclsLoop(tail(forms), baseAliases, modTdecls);
-    }
-  }
-}
-
-/** Collect and validate all `(type ...)`, `(struct ...)`, `(defstruct ...)`, `(data ...)`, and module-exported declarations over `base-aliases` and `mod-tdecls`. */
-// local
-function xaoCollectAndValidateAliasesWith(forms, baseAliases, modTdecls) {
-  const baseAl = ((baseAliases === null) ? new Map() : baseAliases);
-  const mt0 = ((modTdecls === null) ? new Map() : modTdecls);
-  const mr = xaoCollectInFileModTdeclsLoop(forms, baseAl, mt0);
-  if ((head(mr) === null)) {
-    return [null, baseAl, mt0, new Map()];
-  } else {
-    const mt1 = tail(mr);
-    const al0 = xaoSeedModQualifiedTdeclsLoop(mapKeys(mt1), mt1, baseAl);
-    const al1 = xaoApplyImportsTdeclsLoop(forms, mt1, al0);
-    const r = xaoCollectTypeDeclsLoop(forms, al1, null, new Map());
-    if ((al_at(r, 0n) === null)) {
-      return [null, al_at(r, 1n), mt1, al_at(r, 3n)];
-    } else {
-      const al2 = al_at(r, 1n);
-      const decls = al_at(r, 2n);
-      const seen = al_at(r, 3n);
-      if (al_truthy(xaoValidateTypeDeclsLoop(decls, al2, new Map()))) {
-        return [true, al2, mt1, seen];
-      } else {
-        return [null, al2, mt1, seen];
-      }
-    }
-  }
-}
-
-/** Collect and validate all `(type ...)`, `(struct ...)`, `(defstruct ...)`, and `(data ...)` declarations in `forms` over `base-aliases`, returning `(ok-p . aliases)`. */
+/** Collect and validate all `(type ...)` declarations in `forms` over `base-aliases`, returning `(ok-p . aliases)`. */
 function xaoCollectAndValidateAliases(forms, baseAliases) {
-  const r = xaoCollectAndValidateAliasesWith(forms, baseAliases, new Map());
-  return cons(al_at(r, 0n), al_at(r, 1n));
+  const r = xaoCollectTypeAliasesLoop(forms, baseAliases);
+  if ((head(r) === null)) {
+    return r;
+  } else {
+    const al = tail(r);
+    if (al_truthy(xaoValidateTypeAliasesLoop(mapKeys(al), al))) {
+      return cons(true, al);
+    } else {
+      return cons(null, al);
+    }
+  }
 }
 
-/** Explicit-stack walk checking whether an expression contains an unquoted reference to `result` (excluding `(Result T ...)` ADT type heads under `tpset`/`epset`). */
-// local
-function xaoRetMentionsResultLoopWith(stk, tpset, epset) {
+/** Explicit-stack walk checking whether an expression contains an unquoted reference to `result` (excluding `(Result T ...)` ADT type heads). */
+function xaoRetMentionsResultLoop(stk) {
   if ((stk === null)) {
     return null;
   } else {
@@ -4210,7 +3488,7 @@ function xaoRetMentionsResultLoopWith(stk, tpset, epset) {
       if (al_equal(stringDowncase(String(expr)), "result")) {
         return true;
       } else {
-        return xaoRetMentionsResultLoopWith(rem, tpset, epset);
+        return xaoRetMentionsResultLoop(rem);
       }
     } else if (pairp(expr)) {
       const hd = head(expr);
@@ -4220,37 +3498,26 @@ function xaoRetMentionsResultLoopWith(stk, tpset, epset) {
           const hs = stringDowncase(String(hd));
           return (al_equal(hs, "quote") || (al_equal(hs, "__xa_vec_lit") || al_equal(hs, "%f64")));
         })()))) {
-        return xaoRetMentionsResultLoopWith(rem, tpset, epset);
+        return xaoRetMentionsResultLoop(rem);
       } else if ((symbolp(hd) &&
         (!(hd === null)) &&
         al_equal(stringDowncase(String(hd)), "result") &&
         pairp(tail(expr)) &&
         al_truthy(xaoProperListP(tail(expr))) &&
-        al_truthy(xaoTypeExprLoopEff(xaoPushTargsTag(reverse(tail(expr)), true, null), tpset, epset, true)))) {
-        return xaoRetMentionsResultLoopWith(cons(tail(expr), rem), tpset, epset);
+        al_truthy(xaoTypeExprLoopEff(xaoPushTargsTag(reverse(tail(expr)), true, null), null, null, true)))) {
+        return xaoRetMentionsResultLoop(cons(tail(expr), rem));
       } else {
-        return xaoRetMentionsResultLoopWith(cons(head(expr), cons(tail(expr), rem)), tpset, epset);
+        return xaoRetMentionsResultLoop(cons(head(expr), cons(tail(expr), rem)));
       }
     } else {
-      return xaoRetMentionsResultLoopWith(rem, tpset, epset);
+      return xaoRetMentionsResultLoop(rem);
     }
   }
 }
 
-/** Explicit-stack walk checking whether an expression contains an unquoted reference to `result` (excluding `(Result T ...)` ADT type heads). */
-function xaoRetMentionsResultLoop(stk) {
-  return xaoRetMentionsResultLoopWith(stk, null, null);
-}
-
-/** Return true when a return-annotation subform mentions `result` unquoted under `tpset`/`epset` (indicating a refinement predicate). */
-// local
-function xaoRetMentionsResultWithP(expr, tpset, epset) {
-  return xaoRetMentionsResultLoopWith([expr], tpset, epset);
-}
-
 /** Return true when a return-annotation subform mentions `result` unquoted (indicating a refinement predicate). */
 function xaoRetMentionsResultP(expr) {
-  return xaoRetMentionsResultLoopWith([expr], null, null);
+  return xaoRetMentionsResultLoop([expr]);
 }
 
 /** Recognize known refinement predicate heads to distinguish refinements from nested parameterized types. */
@@ -4312,11 +3579,8 @@ function xaoRetPredHeadP(p0) {
                                                               (
                                                                 al_equal(s, "pidp") ||
                                                                 (
-                                                                  al_equal(s, "futurep") ||
-                                                                  (
-                                                                    al_equal(s, "numberp") ||
-                                                                    (al_equal(s, "stringp") || (al_equal(s, "symbolp") || al_equal(s, "->>")))
-                                                                  )
+                                                                  al_equal(s, "numberp") ||
+                                                                  (al_equal(s, "stringp") || (al_equal(s, "symbolp") || al_equal(s, "->>")))
                                                                 )
                                                               )
                                                             )
@@ -4374,13 +3638,6 @@ function xaoOrLooksLikePredLoop(stk, valEnv) {
       const hs = stringDowncase(String(hd));
       if (al_equal(hs, "or")) {
         return xaoOrLooksLikePredLoop(xaoAppendFast(tail(e), rem), valEnv);
-      } else if (((al_truthy(xaoTypedVecCtorP(hs)) || al_truthy(xaoUniqTypedVecCtorP(hs))) &&
-        (!((!(valEnv === null)) && al_eq(al_map_get_or(valEnv, hd, null), true))))) {
-        return xaoOrLooksLikePredLoop(rem, valEnv);
-      } else if (((al_equal(hs, "vec") || al_equal(hs, "!vec")) &&
-        al_truthy(xaoListLenEq(tail(e), 2n)) &&
-        al_truthy(xaoValidVecLenP(nth(2n, e))))) {
-        return xaoOrLooksLikePredLoop(cons(head(tail(e)), rem), valEnv);
       } else if ((al_truthy(xaoRetPredHeadP(e)) ||
         al_truthy(xaoPureOpP(hd)) ||
         al_truthy(xaoSpecialOpaqueHeadP(hd)) ||
@@ -4390,7 +3647,7 @@ function xaoOrLooksLikePredLoop(stk, valEnv) {
       } else if (al_equal(hs, "fn")) {
         return xaoOrLooksLikePredLoop(rem, valEnv);
       } else if (((!(valEnv === null)) &&
-        ((!al_truthy(xaoBuiltinTypeCtorP(hs))) || al_truthy(xaoTypedVecCtorP(hs))) &&
+        (!al_truthy(xaoBuiltinTypeCtorP(hs))) &&
         al_eq(al_map_get_or(valEnv, hd, null), true))) {
         return true;
       } else {
@@ -4416,8 +3673,8 @@ function xaoOrLooksLikePredP(p0) {
 
 /** Distinguish a refinement predicate from a nested type argument using optional `val-env` for defined predicate functions. */
 /** @returns {boolean} */
-function xaoRetIsPredWithP(p0, tpset, epset, valEnv) {
-  if (al_truthy(xaoRetMentionsResultWithP(p0, tpset, epset))) {
+function xaoRetIsPredWithP(p0, _tpset, _epset, valEnv) {
+  if (al_truthy(xaoRetMentionsResultP(p0))) {
     return true;
   } else if ((pairp(p0) &&
     al_truthy(xaoProperListP(p0)) &&
@@ -4436,7 +3693,7 @@ function xaoRetIsPredP(p0, tpset, epset) {
   return xaoRetIsPredWithP(p0, tpset, epset, null);
 }
 
-/** Validate generic type and effect parameters in a struct, data, or type header, rejecting empty, slash-containing, reserved, duplicate, and invalid `!` names. */
+/** Validate generic type parameters in a struct, data, or type header, rejecting empty, ! effect, and duplicate params. */
 /** @returns {boolean} */
 function xaoTypeHdrParamsValidLoop(xs, seen) {
   if ((xs === null)) {
@@ -4445,23 +3702,11 @@ function xaoTypeHdrParamsValidLoop(xs, seen) {
     return null;
   } else {
     const p = head(xs);
-    if ((!al_truthy(xaoNonNilSymP(p)))) {
+    if ((!(al_truthy(xaoNonNilSymP(p)) && (!al_truthy(xaoSymBangP(p)))))) {
       return null;
     } else {
       const low = stringDowncase(String(p));
-      if ((al_len(low) === 0n)) {
-        return null;
-      } else if (al_truthy(xaoStrHasSlash(low))) {
-        return null;
-      } else if (seen.has(low)) {
-        return null;
-      } else if ((al_at(low, 0n) === 33n)) {
-        if (al_truthy(xaoEparamSymP(p))) {
-          return xaoTypeHdrParamsValidLoop(tail(xs), mapPut(seen, low, true));
-        } else {
-          return null;
-        }
-      } else if (al_truthy(xaoReservedTypeAliasNameP(low))) {
+      if (((al_len(low) === 0n) || seen.has(low))) {
         return null;
       } else {
         return xaoTypeHdrParamsValidLoop(tail(xs), mapPut(seen, low, true));
@@ -4470,7 +3715,7 @@ function xaoTypeHdrParamsValidLoop(xs, seen) {
   }
 }
 
-/** Validate a struct, data, or type declaration header (accepting type vars and valid `!e` effect binders, rejecting invalid binders and duplicates). */
+/** Validate a struct, data, or type declaration header (rejecting empty names and !e effect parameters). */
 /** @returns {boolean} */
 function xaoTypeHdrValidP(hdr) {
   if ((al_truthy(xaoNonNilSymP(hdr)) && (al_len(String(hdr)) > 0n) && (!al_truthy(xaoSymBangP(hdr))))) {
@@ -4501,8 +3746,8 @@ function xaoTypeHdrName(hdr) {
   }
 }
 
-/** Extract all header parameters (value type params and `!e` effect params in positional order) from a valid parameterized struct/data/type header. */
-function xaoTypeHdrParams(hdr) {
+/** Extract the list of generic type parameters from a valid parameterized struct/data/type header, or nil. */
+function xaoTypeHdrTparams(hdr) {
   if ((pairp(hdr) && al_truthy(xaoTypeHdrValidP(hdr)))) {
     return tail(hdr);
   } else {
@@ -4510,30 +3755,9 @@ function xaoTypeHdrParams(hdr) {
   }
 }
 
-/** Extract value type parameters (excluding `!e` effect params) from a valid parameterized struct/data/type header, or nil. */
-function xaoTypeHdrTparams(hdr) {
-  if ((pairp(hdr) && al_truthy(xaoTypeHdrValidP(hdr)))) {
-    return xaoFnHdrFilterParamsLoop(tail(hdr), null, null);
-  } else {
-    return null;
-  }
-}
-
-/** Extract `!e` effect parameters from a valid parameterized struct/data/type header, or nil. */
-function xaoTypeHdrEparams(hdr) {
-  if ((pairp(hdr) && al_truthy(xaoTypeHdrValidP(hdr)))) {
-    return xaoFnHdrFilterParamsLoop(tail(hdr), true, null);
-  } else {
-    return null;
-  }
-}
-
-/** Split a return spec into (base-type . pred-or-nil), decoding reader float atoms and respecting parameterized containers, length-indexed vectors, effect-parameterized types, unions, pids, type/effect scopes, aliases, and defined predicate functions in `val-env`. */
+/** Split a return spec into (base-type . pred-or-nil), respecting parameterized containers, unions, pids, type/effect scopes, aliases, and defined predicate functions in `val-env`. */
 function xaoSplitRetRefinementWithCtx(rawret, tpset, epset, valEnv) {
-  if ((pairp(rawret) &&
-    al_truthy(xaoListLenEq(rawret, 2n)) &&
-    pairp(head(tail(rawret))) &&
-    (!al_truthy(xaoFlFormP(head(tail(rawret))))))) {
+  if ((pairp(rawret) && al_truthy(xaoListLenEq(rawret, 2n)) && pairp(head(tail(rawret))))) {
     const t0 = head(rawret);
     const p0 = head(tail(rawret));
     if ((symbolp(t0) && (!(t0 === null)))) {
@@ -4565,9 +3789,7 @@ function xaoSplitRetRefinementWithCtx(rawret, tpset, epset, valEnv) {
       } else if ((pairp(p0) &&
         symbolp(head(p0)) &&
         (!(head(p0) === null)) &&
-        (al_equal(stringDowncase(String(head(p0))), "or") ||
-          al_truthy(xaoValidCapSymP(head(p0))) ||
-          al_truthy(xaoEparamSymP(head(p0)))))) {
+        al_equal(stringDowncase(String(head(p0))), "or"))) {
         return cons(rawret, null);
       } else if (al_truthy(xaoTypeExprLoopEff([cons(p0, true)], tpset, epset, true))) {
         return cons(rawret, null);
@@ -4610,7 +3832,7 @@ function xaoSplitRetBaseType(rawret) {
 /** Detect user-defined struct (or unresolved type-param) return types within type- and effect-parameter scopes. */
 function xaoUserStructRetPWithEff(retTy, tpset, epset) {
   const base = xaoSplitRetBaseTypeWithEff(retTy, tpset, epset);
-  if (((base === null) || al_truthy(xaoFlFormP(base)))) {
+  if ((base === null)) {
     return null;
   } else if (al_truthy(xaoSymBangP(base))) {
     return null;
@@ -5522,32 +4744,6 @@ function xaoPureExprP(expr) {
   return xaoPureExprLoopCtx([cons(expr, new Map())], null, null);
 }
 
-/** Unwrap the active type-declaration map from either a bare map or a `#(tdecls aliases mod-tdecls)` bundle. */
-// local
-function xaoEnvAl(env) {
-  if ((vecp(env) && (al_len(env) === 3n) && al_eq(al_at(env, 0n), sym("tdecls")))) {
-    return al_at(env, 1n);
-  } else {
-    return env;
-  }
-}
-
-/** Unwrap the module type-declaration table from a `#(tdecls aliases mod-tdecls)` bundle, or nil. */
-// local
-function xaoEnvMt(env) {
-  if ((vecp(env) && (al_len(env) === 3n) && al_eq(al_at(env, 0n), sym("tdecls")))) {
-    return al_at(env, 2n);
-  } else {
-    return null;
-  }
-}
-
-/** Pack a type-declaration map and module type-declaration table into one opaque environment bundle. */
-// local
-function xaoPackTdecls(al, mt) {
-  return [sym("tdecls"), al, mt];
-}
-
 /** Inter-procedural impurity fixpoint across top-level def/defun forms with `(type ...)` alias scope `aliases`. */
 /** @param {readonly unknown[]} forms @param {XaoSymSet} imp @param {boolean} chg @returns {[boolean, XaoSymSet]} */
 function xaoScanDefunsImpurePassModA(forms, modPfx, imp, chg, aliases) {
@@ -5560,8 +4756,8 @@ function xaoScanDefunsImpurePassModA(forms, modPfx, imp, chg, aliases) {
       (xaoProperListLen(f) >= 2n) &&
       symbolp(head(tail(f))))) {
       const mpfx = stringDowncase(String(head(tail(f))));
-      const mar = xaoCollectAndValidateAliasesWith(tail(tail(f)), xaoEnvAl(aliases), xaoEnvMt(aliases));
-      const mal = (al_truthy(al_at(mar, 0n)) ? xaoPackTdecls(al_at(mar, 1n), al_at(mar, 2n)) : aliases);
+      const mar = xaoCollectAndValidateAliases(tail(tail(f)), ((aliases === null) ? new Map() : aliases));
+      const mal = (al_truthy(head(mar)) ? tail(mar) : aliases);
       const sub = xaoScanDefunsImpurePassModA(tail(tail(f)), mpfx, imp, chg, mal);
       return xaoScanDefunsImpurePassModA(tail(forms), modPfx, tail(sub), (al_truthy(chg) ? chg : head(sub)), aliases);
     } else if ((pairp(f) &&
@@ -5572,14 +4768,14 @@ function xaoScanDefunsImpurePassModA(forms, modPfx, imp, chg, aliases) {
       const fname = xaoFnHdrName(fhdr);
       const eparams = xaoFnHdrEparams(fhdr);
       const epset = xaoEparamsSet(eparams, new Map());
-      const tpset = xaoTparamsSet(xaoFnHdrTparams(fhdr), new Map());
-      const tctx = xaoMakeTctxFull(epset, xaoEnvAl(aliases), tpset);
+      const tctx = xaoMakeTctx(epset, aliases);
       const qsym = ((modPfx === null) ? fname : stringToSymbol((modPfx + "/" + stringDowncase(String(fname)))));
       const params = nth(2n, f);
       if ((imp.has(fname) && imp.has(qsym))) {
         return xaoScanDefunsImpurePassModA(tail(forms), modPfx, imp, chg, aliases);
       } else {
         const [pre, body] = xaoSplitDefPartsWith(tail(tail(tail(f))), epset);
+        const tpset = xaoTparamsSet(xaoFnHdrTparams(fhdr), new Map());
         const pok = (() => {
           const [ok, _fps, _rp] = xaoParseParamsWith(params, true, true, tpset, tctx);
           return ok;
@@ -11391,11 +10587,7 @@ function xaoKnownFieldTypeP(x) {
           ),
           () => (
             pairp(x)
-              ? (
-                (!al_truthy(xaoFlFormP(x)))
-                  ? (al_truthy(xaoProperListP(x)) ? (symbolp(head(x)) && al_bool((!(head(x) === null)))) : null)
-                  : null
-              )
+              ? (al_truthy(xaoProperListP(x)) ? (symbolp(head(x)) && al_bool((!(head(x) === null)))) : null)
               : null
           )
         )
@@ -11531,9 +10723,8 @@ function xaoShadowMerge(a, b) {
   return xaoShadowMergeLoop(mapKeys(b), b, a);
 }
 
-/** Check whether a rewritten defun can emit a complete Lean 4 soundness theorem with step-replay verification under `piv`/`law-map`/`tctx`. */
-// local
-function xaoDefunCertifiablePCtx(params, allowBig, origBody, optBody, bodyCerts, chg, ok, psh, piv, lawMap, bmap, tctx) {
+/** Check whether a rewritten defun can emit a complete Lean 4 soundness theorem */
+function xaoDefunCertifiableP(params, allowBig, origBody, optBody, bodyCerts, chg, ok, psh, bmap) {
   if (((chg === null) ||
     (ok === null) ||
     (!(al_truthy(xaoListLenEq(origBody, 1n)))) ||
@@ -11548,18 +10739,9 @@ function xaoDefunCertifiablePCtx(params, allowBig, origBody, optBody, bodyCerts,
       const eOrig = head(origBody);
       const eOpt = head(optBody);
       const pc = head(bodyCerts);
-      return (
-        (!(al_equal(eOrig, eOpt)))
-          ? xaoCertPcertOkPCtx(eOrig, eOpt, pc, vmap, psh, piv, lawMap, bmap, tctx)
-          : null
-      );
+      return ((!(al_equal(eOrig, eOpt))) ? xaoCertPcertOkP(eOrig, eOpt, pc, vmap, psh, bmap) : null);
     }
   }
-}
-
-/** Check whether a rewritten defun can emit a complete Lean 4 soundness theorem */
-function xaoDefunCertifiableP(params, allowBig, origBody, optBody, bodyCerts, chg, ok, psh, bmap) {
-  return xaoDefunCertifiablePCtx(params, allowBig, origBody, optBody, bodyCerts, chg, ok, psh, null, null, bmap, null);
 }
 
 /** Gather explicitly exported symbol names from (export ...) forms inside a module body. */
@@ -12054,10 +11236,9 @@ function xaoNarrowCertShadow(sh) {
 }
 
 /** Check whether an already-split return base type names a user-defined struct, ADT, or type parameter. */
-// local
 /** @returns {boolean} */
-function xaoUserStructBaseWithP(base, _tpset) {
-  if (((base === null) || al_truthy(xaoFlFormP(base)))) {
+function xaoUserStructBaseP(base) {
+  if ((base === null)) {
     return null;
   } else if (al_truthy(xaoSymBangP(base))) {
     return null;
@@ -12071,12 +11252,6 @@ function xaoUserStructBaseWithP(base, _tpset) {
   }
 }
 
-/** Check whether an already-split return base type names a user-defined struct, ADT, or type parameter. */
-/** @returns {boolean} */
-function xaoUserStructBaseP(base) {
-  return xaoUserStructBaseWithP(base, null);
-}
-
 /** Pure per-defun optimizer with `(type ...)` alias map `aliases`, returning (values opt-form dcnt rcnt vcnt crecs-list). */
 function xaoOptOneDefunFormA(f, laws, maxIters, nodeCap, impureFns, topShadow, requireLeanCert, bmap, aliases) {
   const kw = nth(0n, f);
@@ -12084,7 +11259,7 @@ function xaoOptOneDefunFormA(f, laws, maxIters, nodeCap, impureFns, topShadow, r
   const fname = xaoFnHdrName(fhdr);
   const tpset = xaoTparamsSet(xaoFnHdrTparams(fhdr), new Map());
   const epset = xaoEparamsSet(xaoFnHdrEparams(fhdr), new Map());
-  const tctx = xaoMakeTctxFull(epset, xaoEnvAl(aliases), tpset);
+  const tctx = xaoMakeTctx(epset, aliases);
   const params = nth(2n, f);
   const rest = tail(tail(tail(f)));
   const [pok, _fps, _rp] = xaoParseParamsWith(params, true, true, tpset, tctx);
@@ -12098,7 +11273,7 @@ function xaoOptOneDefunFormA(f, laws, maxIters, nodeCap, impureFns, topShadow, r
     if ((rok === null)) {
       return [f, 1n, 0n, 0n, null];
     } else {
-      const allowBig = xaoUserStructBaseWithP(rbase, tpset);
+      const allowBig = xaoUserStructBaseP(rbase);
       const [psh, piv0] = xaoSplitParamInfo(params, topShadow, new Map(), allowBig);
       const setqVars = xaoCollectSetqVarsList(body, null);
       const hasSetq = al_bool((!(setqVars === null)));
@@ -12115,12 +11290,11 @@ function xaoOptOneDefunFormA(f, laws, maxIters, nodeCap, impureFns, topShadow, r
       const chg = (al_truthy(chg0) ? (al_eq(obody, obody0) || al_bool((!(al_equal(obody, body))))) : null);
       const bodyCerts = (al_eq(obody, obody0) ? bodyCerts0 : (al_eq(obody, body) ? null : cons(null, tail(bodyCerts0))));
       const certPsh = ((al_truthy(requireLeanCert) && al_truthy(chg)) ? xaoNarrowCertShadow(psh) : null);
-      const lawMap = ((al_truthy(requireLeanCert) && al_truthy(chg)) ? al_at(xaoEnsureLawIndex(laws), 4n) : null);
       const revertP = (
         al_truthy(requireLeanCert)
           ? (
             al_truthy(chg)
-              ? al_bool((!(al_truthy(xaoDefunCertifiablePCtx(params, allowBig, body, obody, bodyCerts, chg, ok, certPsh, piv, lawMap, bmap, tctx)))))
+              ? al_bool((!(al_truthy(xaoDefunCertifiableP(params, allowBig, body, obody, bodyCerts, chg, ok, certPsh, bmap)))))
               : null
           )
           : null
@@ -12139,7 +11313,7 @@ function xaoOptOneDefunFormA(f, laws, maxIters, nodeCap, impureFns, topShadow, r
       const nvcnt = ((!(al_truthy(useChg) && al_truthy(useOk))) ? 0n : (al_truthy(customP) ? 1000000n : 1n));
       const crecs = (
         (al_truthy(requireLeanCert) && al_truthy(useChg) && al_truthy(useOk))
-          ? [[fname, params, allowBig, body, useObody, useCerts, useChg, useOk, certPsh, piv, tctx]]
+          ? [[fname, params, allowBig, body, useObody, useCerts, useChg, useOk, certPsh, piv]]
           : null
       );
       return [nf, 1n, nrcnt, nvcnt, crecs];
@@ -12155,13 +11329,13 @@ function xaoOptOneDefunForm(f, laws, maxIters, nodeCap, impureFns, topShadow, re
 /** Pure per-form optimizer with alias map `aliases`, returning (values opt-form dcnt rcnt vcnt crecs-list). */
 function xaoOptOneTopFormA(f, laws, maxIters, nodeCap, impureFns, topShadow, modExps, requireLeanCert, bmap, allowPar, aliases) {
   if (al_truthy(xaoOptModuleFormP(f))) {
-    const mar = xaoCollectAndValidateAliasesWith(tail(tail(f)), xaoEnvAl(aliases), xaoEnvMt(aliases));
-    if ((al_at(mar, 0n) === null)) {
+    const mar = xaoCollectAndValidateAliases(tail(tail(f)), ((aliases === null) ? new Map() : aliases));
+    if ((head(mar) === null)) {
       return [f, xaoCountDefuns(tail(tail(f)), 0n), 0n, 0n, null];
     } else {
       const modShadow0 = xaoShadowMerge(topShadow, xaoCollectTopShadow(tail(tail(f)), new Map()));
       const modShadow = xaoApplyImportsInBody(tail(tail(f)), modExps, modShadow0);
-      const [mobody, mcnts, mcrecs] = xaoOptProgramLoopExA(tail(tail(f)), laws, maxIters, nodeCap, impureFns, modShadow, modExps, requireLeanCert, bmap, allowPar, xaoPackTdecls(al_at(mar, 1n), al_at(mar, 2n)));
+      const [mobody, mcnts, mcrecs] = xaoOptProgramLoopExA(tail(tail(f)), laws, maxIters, nodeCap, impureFns, modShadow, modExps, requireLeanCert, bmap, allowPar, tail(mar));
       return [cons(sym("module"), cons(head(tail(f)), mobody)), al_at(mcnts, 0n), al_at(mcnts, 1n), al_at(mcnts, 2n), mcrecs];
     }
   } else if ((pairp(f) &&
@@ -12207,13 +11381,13 @@ function xaoOptProgramSeqLoopM(forms, laws, maxIters, nodeCap, impureFns, topSha
   return xaoOptProgramSeqLoopMA(forms, laws, maxIters, nodeCap, impureFns, topShadow, modExps, requireLeanCert, bmap, allowPar, null, acc, crecs, dcnt, rcnt, vcnt);
 }
 
-/** Sequential whole-program optimization driver collecting in-file module exports and type declarations first. */
+/** Sequential whole-program optimization driver collecting in-file module exports first. */
 function xaoOptProgramSeqLoop(forms, laws, maxIters, nodeCap, impureFns, topShadow, requireLeanCert, bmap, allowPar, acc, crecs, dcnt, rcnt, vcnt) {
-  const ar = xaoCollectAndValidateAliasesWith(forms, new Map(), new Map());
-  if ((al_at(ar, 0n) === null)) {
+  const ar = xaoCollectAndValidateAliases(forms, new Map());
+  if ((head(ar) === null)) {
     return [forms, [xaoCountDefuns(forms, 0n), 0n, 0n], null];
   } else {
-    return xaoOptProgramSeqLoopMA(forms, xaoEnsureLawIndex(laws), maxIters, nodeCap, impureFns, topShadow, xaoCollectModExports(forms, new Map()), requireLeanCert, bmap, allowPar, xaoPackTdecls(al_at(ar, 1n), al_at(ar, 2n)), acc, crecs, dcnt, rcnt, vcnt);
+    return xaoOptProgramSeqLoopMA(forms, xaoEnsureLawIndex(laws), maxIters, nodeCap, impureFns, topShadow, xaoCollectModExports(forms, new Map()), requireLeanCert, bmap, allowPar, tail(ar), acc, crecs, dcnt, rcnt, vcnt);
   }
 }
 
@@ -12418,27 +11592,26 @@ function xaoOptProgramLoopEx(forms, laws, maxIters, nodeCap, impureFns, topShado
   return xaoOptProgramLoopExA(forms, laws, maxIters, nodeCap, impureFns, topShadow, modExps, requireLeanCert, bmap, allowPar, null);
 }
 
-/** Top-level program optimization loop with module-export and type-declaration resolution and parallel dispatch enabled. */
+/** Top-level program optimization loop with module-export resolution and parallel dispatch enabled. */
 /** @param {readonly unknown[]} forms @param {bigint} maxIters @param {bigint} nodeCap @param {XaoShadowSet} topShadow @param {boolean} requireLeanCert @param {XaoSymSet} bmap */
 function xaoOptProgramLoop(forms, laws, maxIters, nodeCap, impureFns, topShadow, requireLeanCert, bmap) {
-  const ar = xaoCollectAndValidateAliasesWith(forms, new Map(), new Map());
-  if ((al_at(ar, 0n) === null)) {
+  const ar = xaoCollectAndValidateAliases(forms, new Map());
+  if ((head(ar) === null)) {
     return [forms, [xaoCountDefuns(forms, 0n), 0n, 0n], null];
   } else {
-    return xaoOptProgramLoopExA(forms, laws, maxIters, nodeCap, impureFns, topShadow, xaoCollectModExports(forms, new Map()), requireLeanCert, bmap, true, xaoPackTdecls(al_at(ar, 1n), al_at(ar, 2n)));
+    return xaoOptProgramLoopExA(forms, laws, maxIters, nodeCap, impureFns, topShadow, xaoCollectModExports(forms, new Map()), requireLeanCert, bmap, true, tail(ar));
   }
 }
 
-/** Optimize a whole program under an initial `top-shadow`, `mod-exps`, and pre-resolved external `mod-tdecls` table. */
-// local
+/** Optimize a whole program under an initial `top-shadow` map and return rewritten forms, node/rewrite statistics, and Lean certificate records. */
 /** @param {readonly unknown[]} forms @param {bigint} maxIters @param {bigint} nodeCap @param {boolean} requireLeanCert @param {XaoShadowSet} topShadow @param {XaoModExports} modExps */
-function xaoOptimizeProgramCertWithShadowExT(forms, laws, maxIters, nodeCap, requireLeanCert, topShadow, modExps, modTdecls) {
+function xaoOptimizeProgramCertWithShadowEx(forms, laws, maxIters, nodeCap, requireLeanCert, topShadow, modExps) {
   const origNodes = xaoProgAstSize(forms);
-  const ar = xaoCollectAndValidateAliasesWith(forms, new Map(), ((modTdecls === null) ? new Map() : modTdecls));
-  if ((al_at(ar, 0n) === null)) {
+  const ar = xaoCollectAndValidateAliases(forms, new Map());
+  if ((head(ar) === null)) {
     return [forms, [xaoCountDefuns(forms, 0n), 0n, 0n, origNodes, origNodes, 0n], null];
   } else {
-    const aliases = xaoPackTdecls(al_at(ar, 1n), al_at(ar, 2n));
+    const aliases = tail(ar);
     const impureFns = xaoFindImpureDefunsWith(forms, aliases);
     const lawIdx = xaoEnsureLawIndex(laws);
     const bmap = xaoBuiltinLawNamesMap();
@@ -12454,12 +11627,6 @@ function xaoOptimizeProgramCertWithShadowExT(forms, laws, maxIters, nodeCap, req
       al_div(al_at(cnts, 2n), 1000000n)
     ], crecs];
   }
-}
-
-/** Optimize a whole program under an initial `top-shadow` map and return rewritten forms, node/rewrite statistics, and Lean certificate records. */
-/** @param {readonly unknown[]} forms @param {bigint} maxIters @param {bigint} nodeCap @param {boolean} requireLeanCert @param {XaoShadowSet} topShadow @param {XaoModExports} modExps */
-function xaoOptimizeProgramCertWithShadowEx(forms, laws, maxIters, nodeCap, requireLeanCert, topShadow, modExps) {
-  return xaoOptimizeProgramCertWithShadowExT(forms, laws, maxIters, nodeCap, requireLeanCert, topShadow, modExps, new Map());
 }
 
 /** Optimize a whole program under a given `top-shadow` map while computing in-file module exports on demand. */
@@ -13136,44 +12303,8 @@ function xaoCertExprOkP(expr, vmap, shadow) {
   }
 }
 
-/** Check that a single Lean certificate rewrite step replays cleanly at root or via valid single-argument congruence under `tctx`. */
-// local
-/** @returns {boolean} */
-function xaoCertOneStepReplaysP(sfrom, sto, srule, sdir, vmap, shadow, intVars, lawMap, tctx) {
-  const vshadow = xaoShadowAddSyms(mapKeys(vmap), shadow);
-  if (al_equal(sfrom, sto)) {
-    return true;
-  } else if (((!(lawMap === null)) &&
-    al_truthy(xaoVerifyRootStepKCtx(sfrom, sto, srule, sdir, lawMap, null, vshadow, intVars, sym("untyped"), tctx)))) {
-    return true;
-  } else if ((!(pairp(sfrom) &&
-    pairp(sto) &&
-    symbolp(head(sfrom)) &&
-    al_eq(head(sfrom), head(sto)) &&
-    al_truthy(xaoProperListP(tail(sfrom))) &&
-    al_truthy(xaoProperListP(tail(sto))) &&
-    (xaoProperListLen(tail(sfrom)) === xaoProperListLen(tail(sto)))))) {
-    return null;
-  } else {
-    const a1 = tail(sfrom);
-    const a2 = tail(sto);
-    const sdiff = xaoFindSingleDiffLoop(a1, a2, null);
-    if ((sdiff === null)) {
-      return null;
-    } else {
-      const didx = xaoFindDiffIdxLoop(a1, a2, 0n);
-      if ((didx < 0n)) {
-        return null;
-      } else {
-        return xaoCertOneStepReplaysP(nth(didx, a1), nth(didx, a2), srule, sdir, vmap, vshadow, intVars, lawMap, tctx);
-      }
-    }
-  }
-}
-
-/** Verify that every step in a proof chain uses only built-in/const-fold rules, certificateable terms, and replays under `tctx`. */
-// local
-function xaoCertStepsOkPCtx(steps, vmap, shadow, intVars, lawMap, bmap, tctx) {
+/** Verify that every step in a proof chain uses only built-in/const-fold rules and certificateable terms. */
+function xaoCertStepsOkP(steps, vmap, shadow, bmap) {
   if ((steps === null)) {
     return true;
   } else {
@@ -13181,34 +12312,10 @@ function xaoCertStepsOkPCtx(steps, vmap, shadow, intVars, lawMap, bmap, tctx) {
     const sfrom = nth(0n, st);
     const sto = nth(1n, st);
     const srule = nth(2n, st);
-    const sdir = nth(3n, st);
     if (((al_eq(srule, sym("const-fold")) || bmap.has(srule)) &&
       al_truthy(xaoCertExprOkP(sfrom, vmap, shadow)) &&
-      al_truthy(xaoCertExprOkP(sto, vmap, shadow)) &&
-      ((lawMap === null) ||
-        al_truthy(xaoCertOneStepReplaysP(sfrom, sto, srule, sdir, vmap, shadow, intVars, lawMap, tctx))))) {
-      return xaoCertStepsOkPCtx(tail(steps), vmap, shadow, intVars, lawMap, bmap, tctx);
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Verify that every step in a proof chain uses only built-in/const-fold rules and certificateable terms. */
-function xaoCertStepsOkP(steps, vmap, shadow, bmap) {
-  return xaoCertStepsOkPCtx(steps, vmap, shadow, null, null, bmap, null);
-}
-
-/** Verify per-argument proof certificates for a bottom-up optimized operator application under `tctx`. */
-// local
-function xaoCertArgPcertsOkPCtx(origs, opts, pcs, vmap, shadow, intVars, lawMap, bmap, tctx) {
-  if (((origs === null) && (opts === null) && (pcs === null))) {
-    return true;
-  } else if (((origs === null) || (opts === null) || (pcs === null))) {
-    return null;
-  } else {
-    if (al_truthy(xaoCertPcertOkPCtx(head(origs), head(opts), head(pcs), vmap, shadow, intVars, lawMap, bmap, tctx))) {
-      return xaoCertArgPcertsOkPCtx(tail(origs), tail(opts), tail(pcs), vmap, shadow, intVars, lawMap, bmap, tctx);
+      al_truthy(xaoCertExprOkP(sto, vmap, shadow)))) {
+      return xaoCertStepsOkP(tail(steps), vmap, shadow, bmap);
     } else {
       return null;
     }
@@ -13217,18 +12324,27 @@ function xaoCertArgPcertsOkPCtx(origs, opts, pcs, vmap, shadow, intVars, lawMap,
 
 /** Verify per-argument proof certificates for a bottom-up optimized operator application. */
 function xaoCertArgPcertsOkP(origs, opts, pcs, vmap, shadow, bmap) {
-  return xaoCertArgPcertsOkPCtx(origs, opts, pcs, vmap, shadow, null, null, bmap, null);
+  if (((origs === null) && (opts === null) && (pcs === null))) {
+    return true;
+  } else if (((origs === null) || (opts === null) || (pcs === null))) {
+    return null;
+  } else {
+    if (al_truthy(xaoCertPcertOkP(head(origs), head(opts), head(pcs), vmap, shadow, bmap))) {
+      return xaoCertArgPcertsOkP(tail(origs), tail(opts), tail(pcs), vmap, shadow, bmap);
+    } else {
+      return null;
+    }
+  }
 }
 
-/** Verify binding RHS proof certificates for a let or let* form under `tctx`, tracking `int-vars` for step replay. */
-// local
-function xaoCertBcertsOkPCtx(bcerts, vmap, shadow, evalIv, seqP, vmapOut, shadowOut, ivOut, lawMap, bmap, tctx) {
+/** Verify binding RHS proof certificates for a let or let* form before Lean 4 emission. */
+function xaoCertBcertsOkP(bcerts, vmap, shadow, seqP, vmapOut, shadowOut, bmap) {
   if ((bcerts === null)) {
-    return [true, vmapOut, shadowOut, ivOut];
+    return [true, vmapOut, shadowOut];
   } else {
     const bc = head(bcerts);
     if ((bc === null)) {
-      return [null, vmapOut, shadowOut, ivOut];
+      return [null, vmapOut, shadowOut];
     } else {
       const vs = al_at(bc, 0n);
       const ro = al_at(bc, 1n);
@@ -13236,32 +12352,23 @@ function xaoCertBcertsOkPCtx(bcerts, vmap, shadow, evalIv, seqP, vmapOut, shadow
       const rp = al_at(bc, 3n);
       if (((vs === null) ||
         al_eq(vs, sym("__xa_nil_sym")) ||
-        (!(al_truthy(xaoCertPcertOkPCtx(ro, rn, rp, vmap, shadow, evalIv, lawMap, bmap, tctx)))))) {
-        return [null, vmapOut, shadowOut, ivOut];
+        (!(al_truthy(xaoCertPcertOkP(ro, rn, rp, vmap, shadow, bmap)))))) {
+        return [null, vmapOut, shadowOut];
       } else {
         const vm1 = mapPut(vmapOut, vs, true);
         const sh1 = mapPut(shadowOut, vs, true);
-        const blhs = al_vec_get_or(bc, 4n, vs);
-        const iv1 = ((evalIv === null) ? ivOut : (al_truthy(seqP) ? xaoBindUpdateIntvarsCtx([blhs, rn], shadow, evalIv, tctx) : xaoBindUpdateIntvarsIntoCtx([blhs, rn], shadow, evalIv, ivOut, tctx)));
         if (al_truthy(seqP)) {
-          return xaoCertBcertsOkPCtx(tail(bcerts), vm1, sh1, iv1, true, vm1, sh1, iv1, lawMap, bmap, tctx);
+          return xaoCertBcertsOkP(tail(bcerts), vm1, sh1, true, vm1, sh1, bmap);
         } else {
-          return xaoCertBcertsOkPCtx(tail(bcerts), vmap, shadow, evalIv, null, vm1, sh1, iv1, lawMap, bmap, tctx);
+          return xaoCertBcertsOkP(tail(bcerts), vmap, shadow, null, vm1, sh1, bmap);
         }
       }
     }
   }
 }
 
-/** Verify binding RHS proof certificates for a let or let* form before Lean 4 emission. */
-function xaoCertBcertsOkP(bcerts, vmap, shadow, seqP, vmapOut, shadowOut, bmap) {
-  const [ok, vm2, sh2, _iv2] = xaoCertBcertsOkPCtx(bcerts, vmap, shadow, null, seqP, vmapOut, shadowOut, null, null, bmap, null);
-  return [ok, vm2, sh2];
-}
-
-/** Decide whether a structured proof certificate can be emitted as a complete sorry-free Lean 4 proof under `tctx`. */
-// local
-function xaoCertPcertOkPCtx(orig, opt, pcert, vmap, shadow, intVars, lawMap, bmap, tctx) {
+/** Decide whether a structured proof certificate can be emitted as a complete sorry-free Lean 4 proof. */
+function xaoCertPcertOkP(orig, opt, pcert, vmap, shadow, bmap) {
   if ((pcert === null)) {
     return (al_equal(orig, opt) ? xaoCertExprOkP(orig, vmap, shadow) : null);
   } else {
@@ -13271,7 +12378,7 @@ function xaoCertPcertOkPCtx(orig, opt, pcert, vmap, shadow, intVars, lawMap, bma
         al_truthy(xaoCertExprOkP(orig, vmap, shadow))
           ? (
             al_truthy(xaoCertExprOkP(opt, vmap, shadow))
-              ? xaoCertStepsOkPCtx(al_at(pcert, 1n), vmap, shadow, intVars, lawMap, bmap, tctx)
+              ? xaoCertStepsOkP(al_at(pcert, 1n), vmap, shadow, bmap)
               : null
           )
           : null
@@ -13286,10 +12393,10 @@ function xaoCertPcertOkPCtx(orig, opt, pcert, vmap, shadow, intVars, lawMap, bma
                   ? (
                     al_truthy(xaoListLenEq(opt, 3n))
                       ? (() => {
-                        const [ok, vm2, sh2, iv2] = xaoCertBcertsOkPCtx(al_at(pcert, 1n), vmap, shadow, intVars, al_eq(tag, sym("let*")), vmap, shadow, intVars, lawMap, bmap, tctx);
+                        const [ok, vm2, sh2] = xaoCertBcertsOkP(al_at(pcert, 1n), vmap, shadow, al_eq(tag, sym("let*")), vmap, shadow, bmap);
                         return (
                           al_truthy(ok)
-                            ? xaoCertPcertOkPCtx(nth(2n, orig), nth(2n, opt), al_at(pcert, 2n), vm2, sh2, iv2, lawMap, bmap, tctx)
+                            ? xaoCertPcertOkP(nth(2n, orig), nth(2n, opt), al_at(pcert, 2n), vm2, sh2, bmap)
                             : null
                         );
                       })()
@@ -13307,8 +12414,8 @@ function xaoCertPcertOkPCtx(orig, opt, pcert, vmap, shadow, intVars, lawMap, bma
           ? (
             al_truthy(xaoCertExprOkP(opt, vmap, shadow))
               ? (
-                al_truthy(xaoCertArgPcertsOkPCtx(al_at(pcert, 2n), al_at(pcert, 3n), al_at(pcert, 4n), vmap, shadow, intVars, lawMap, bmap, tctx))
-                  ? xaoCertStepsOkPCtx(al_at(pcert, 5n), vmap, shadow, intVars, lawMap, bmap, tctx)
+                al_truthy(xaoCertArgPcertsOkP(al_at(pcert, 2n), al_at(pcert, 3n), al_at(pcert, 4n), vmap, shadow, bmap))
+                  ? xaoCertStepsOkP(al_at(pcert, 5n), vmap, shadow, bmap)
                   : null
               )
               : null
@@ -13319,11 +12426,6 @@ function xaoCertPcertOkPCtx(orig, opt, pcert, vmap, shadow, intVars, lawMap, bma
       return null;
     }
   }
-}
-
-/** Decide whether a structured proof certificate can be emitted as a complete sorry-free Lean 4 proof. */
-function xaoCertPcertOkP(orig, opt, pcert, vmap, shadow, bmap) {
-  return xaoCertPcertOkPCtx(orig, opt, pcert, vmap, shadow, null, null, bmap, null);
 }
 
 /** Return true if an inferred Lean 4 semantic predicate guarantees trap-free totality. */
@@ -13709,15 +12811,14 @@ function xaoEmitCertCtxHole(op, args, idx, vmap, ctr) {
   }
 }
 
-/** Emit a Lean 4 tactic proof for one equational rewrite step under `tctx`, wrapping single-arg nested edits in congrArg. */
-// local
-function xaoEmitCertOneStepCtx(sfrom, sto, srule, sdir, vmap, shadow, intVars, lawMap, tctx, ctr) {
+/** Emit a Lean 4 tactic proof for one equational rewrite step, wrapping nested edits in congrArg. */
+function xaoEmitCertOneStep(sfrom, sto, srule, sdir, vmap, shadow, intVars, lawMap, ctr) {
   const vshadow = xaoShadowAddSyms(mapKeys(vmap), shadow);
   if (al_equal(sfrom, sto)) {
     return ["rfl", ctr];
-  } else if (al_truthy(xaoVerifyRootStepKCtx(sfrom, sto, srule, sdir, lawMap, null, vshadow, intVars, sym("untyped"), tctx))) {
+  } else if (al_truthy(xaoVerifyRootStepK(sfrom, sto, srule, sdir, lawMap, null, vshadow, intVars, sym("untyped")))) {
     return [xaoEmitCertRootStep(srule, sdir, lawMap), ctr];
-  } else if ((!(pairp(sfrom) && pairp(sto) && symbolp(head(sfrom)) && al_eq(head(sfrom), head(sto))))) {
+  } else if ((!(pairp(sfrom) && pairp(sto)))) {
     return ["rfl", ctr];
   } else {
     const op = head(sfrom);
@@ -13728,49 +12829,37 @@ function xaoEmitCertOneStepCtx(sfrom, sto, srule, sdir, vmap, shadow, intVars, l
       return ["rfl", ctr];
     } else {
       const [ctxS, c1] = xaoEmitCertCtxHole(op, a1, didx, vmap, ctr);
-      const [subT, c2] = xaoEmitCertOneStepCtx(nth(didx, a1), nth(didx, a2), srule, sdir, vmap, vshadow, intVars, lawMap, tctx, c1);
+      const [subT, c2] = xaoEmitCertOneStep(nth(didx, a1), nth(didx, a2), srule, sdir, vmap, vshadow, intVars, lawMap, c1);
       return [("exact congrArg (fun _xa_hole => " + ctxS + ") (by " + subT + ")"), c2];
     }
   }
 }
 
-/** Emit a Lean 4 tactic proof for one equational rewrite step, wrapping nested edits in congrArg. */
-function xaoEmitCertOneStep(sfrom, sto, srule, sdir, vmap, shadow, intVars, lawMap, ctr) {
-  return xaoEmitCertOneStepCtx(sfrom, sto, srule, sdir, vmap, shadow, intVars, lawMap, null, ctr);
-}
-
-/** Accumulate Eq.trans prefixes in order under `tctx`, sharing one closing parenthesis per preceding step. */
-// local
+/** Accumulate Eq.trans prefixes in order, sharing one closing parenthesis per preceding step. */
 /** @param {XaoStrList} prefix @param {XaoStrList} suffix */
-function xaoEmitCertStepChainLoopCtx(steps, vmap, shadow, intVars, lawMap, tctx, ctr, prefix, suffix) {
+function xaoEmitCertStepChainLoop(steps, vmap, shadow, intVars, lawMap, ctr, prefix, suffix) {
   const st = head(steps);
   const from = head(st);
   const to_2 = head(tail(st));
   const rule = head(tail(tail(st)));
   const dir = head(tail(tail(tail(st))));
   if ((tail(steps) === null)) {
-    const [last, c1] = xaoEmitCertOneStepCtx(from, to_2, rule, dir, vmap, shadow, intVars, lawMap, tctx, ctr);
+    const [last, c1] = xaoEmitCertOneStep(from, to_2, rule, dir, vmap, shadow, intVars, lawMap, ctr);
     return [((prefix === null) ? last : bytesConcat(xaoRevAppend(prefix, cons(last, suffix)))), c1];
   } else {
     const [midS, c1] = xaoEmitCertExpr(to_2, vmap, ctr);
-    const [proof, c2] = xaoEmitCertOneStepCtx(from, to_2, rule, dir, vmap, shadow, intVars, lawMap, tctx, c1);
-    return xaoEmitCertStepChainLoopCtx(tail(steps), vmap, shadow, intVars, lawMap, tctx, c2, cons(") (by ", cons(proof, cons(") (by ", cons(midS, cons("exact Eq.trans (b := ", prefix))))), cons(")", suffix));
-  }
-}
-
-/** Chain Lean rewrite steps in one pass under `tctx` without repeatedly copying the remaining proof string. */
-// local
-function xaoEmitCertStepChainCtx(steps, vmap, shadow, intVars, lawMap, tctx, ctr) {
-  if ((steps === null)) {
-    return ["rfl", ctr];
-  } else {
-    return xaoEmitCertStepChainLoopCtx(steps, vmap, shadow, intVars, lawMap, tctx, ctr, null, null);
+    const [proof, c2] = xaoEmitCertOneStep(from, to_2, rule, dir, vmap, shadow, intVars, lawMap, c1);
+    return xaoEmitCertStepChainLoop(tail(steps), vmap, shadow, intVars, lawMap, c2, cons(") (by ", cons(proof, cons(") (by ", cons(midS, cons("exact Eq.trans (b := ", prefix))))), cons(")", suffix));
   }
 }
 
 /** Chain Lean rewrite steps in one pass without repeatedly copying the remaining proof string. */
 function xaoEmitCertStepChain(steps, vmap, shadow, intVars, lawMap, ctr) {
-  return xaoEmitCertStepChainCtx(steps, vmap, shadow, intVars, lawMap, null, ctr);
+  if ((steps === null)) {
+    return ["rfl", ctr];
+  } else {
+    return xaoEmitCertStepChainLoop(steps, vmap, shadow, intVars, lawMap, ctr, null, null);
+  }
 }
 
 /** Replace the nth element of a list (used to step arguments one by one during app congruence proof emission). */
@@ -13783,27 +12872,26 @@ function xaoReplaceNthLoop(xs, idx, val, cur, acc) {
   }
 }
 
-/** Emit sequential congrArg + Eq.trans proofs under `tctx` for optimized call arguments followed by outer e-graph steps. */
-// local
-function xaoEmitCertAppArgsCtx(op, curArgs, argOpts, argPcs, idx, vmap, pmap, shadow, intVars, lawMap, outerSteps, tctx, ctr) {
+/** Emit sequential congrArg + Eq.trans proofs for optimized call arguments followed by outer e-graph steps. */
+function xaoEmitCertAppArgs(op, curArgs, argOpts, argPcs, idx, vmap, pmap, shadow, intVars, lawMap, outerSteps, ctr) {
   if ((argPcs === null)) {
     if ((outerSteps === null)) {
       return ["rfl", ctr];
     } else {
-      return xaoEmitCertStepChainCtx(outerSteps, vmap, shadow, intVars, lawMap, tctx, ctr);
+      return xaoEmitCertStepChain(outerSteps, vmap, shadow, intVars, lawMap, ctr);
     }
   } else {
     const aOld = nth(idx, curArgs);
     const aNew = head(argOpts);
     const apc = head(argPcs);
     if (al_equal(aOld, aNew)) {
-      return xaoEmitCertAppArgsCtx(op, curArgs, tail(argOpts), tail(argPcs), al_wrap((idx + 1n)), vmap, pmap, shadow, intVars, lawMap, outerSteps, tctx, ctr);
+      return xaoEmitCertAppArgs(op, curArgs, tail(argOpts), tail(argPcs), al_wrap((idx + 1n)), vmap, pmap, shadow, intVars, lawMap, outerSteps, ctr);
     } else {
       const nextArgs = xaoReplaceNthLoop(curArgs, idx, aNew, 0n, null);
       const [ctxS, c1] = xaoEmitCertCtxHole(op, curArgs, idx, vmap, ctr);
-      const [subT, c2] = xaoEmitCertProofCtx(aOld, aNew, apc, vmap, pmap, shadow, intVars, lawMap, tctx, c1);
+      const [subT, c2] = xaoEmitCertProof(aOld, aNew, apc, vmap, pmap, shadow, intVars, lawMap, c1);
       const stepT = ("exact congrArg (fun _xa_hole => " + ctxS + ") (by " + subT + ")");
-      const [restT, c3] = xaoEmitCertAppArgsCtx(op, nextArgs, tail(argOpts), tail(argPcs), al_wrap((idx + 1n)), vmap, pmap, shadow, intVars, lawMap, outerSteps, tctx, c2);
+      const [restT, c3] = xaoEmitCertAppArgs(op, nextArgs, tail(argOpts), tail(argPcs), al_wrap((idx + 1n)), vmap, pmap, shadow, intVars, lawMap, outerSteps, c2);
       if (al_equal(restT, "rfl")) {
         return [stepT, c3];
       } else {
@@ -13812,11 +12900,6 @@ function xaoEmitCertAppArgsCtx(op, curArgs, argOpts, argPcs, idx, vmap, pmap, sh
       }
     }
   }
-}
-
-/** Emit sequential congrArg + Eq.trans proofs for optimized call arguments followed by outer e-graph steps. */
-function xaoEmitCertAppArgs(op, curArgs, argOpts, argPcs, idx, vmap, pmap, shadow, intVars, lawMap, outerSteps, ctr) {
-  return xaoEmitCertAppArgsCtx(op, curArgs, argOpts, argPcs, idx, vmap, pmap, shadow, intVars, lawMap, outerSteps, null, ctr);
 }
 
 /** Unconditional AlienOptRules closure lemma for a partial fix (fx ops) or int (generic + - *) predicate, or nil. */
@@ -13936,11 +13019,10 @@ function xaoCertPromoteLetPred(pk) {
   }
 }
 
-/** Emit nested evalLet_congr / evalLet_congr_pred Lean 4 proofs for a sequential let* expression under `tctx`. */
-// local
-function xaoEmitCertLetstarProofCtx(bcerts, origBody, optBody, bodyPc, vmap, pmap, shadow, intVars, lawMap, tctx, ctr) {
+/** Emit nested evalLet_congr / evalLet_congr_pred Lean 4 proofs for a sequential let* expression. */
+function xaoEmitCertLetstarProof(bcerts, origBody, optBody, bodyPc, vmap, pmap, shadow, intVars, lawMap, ctr) {
   if ((bcerts === null)) {
-    return xaoEmitCertProofCtx(origBody, optBody, bodyPc, vmap, pmap, shadow, intVars, lawMap, tctx, ctr);
+    return xaoEmitCertProof(origBody, optBody, bodyPc, vmap, pmap, shadow, intVars, lawMap, ctr);
   } else {
     const bc = head(bcerts);
     const vs = al_at(bc, 0n);
@@ -13949,15 +13031,15 @@ function xaoEmitCertLetstarProofCtx(bcerts, origBody, optBody, bodyPc, vmap, pma
     const rp = al_at(bc, 3n);
     const lid = ("_lv_" + String(ctr));
     const hid = ("_hlv_" + String(ctr));
-    const [rhsT, c1] = xaoEmitCertProofCtx(ro, rn, rp, vmap, pmap, shadow, intVars, lawMap, tctx, al_wrap((ctr + 1n)));
+    const [rhsT, c1] = xaoEmitCertProof(ro, rn, rp, vmap, pmap, shadow, intVars, lawMap, al_wrap((ctr + 1n)));
     const pk = xaoCertInferPred(rn, pmap, shadow);
     const pname = xaoCertPredLeanName(pk);
     const vm1 = mapPut(vmap, vs, ("(.ok " + lid + ")"));
     const pm1 = mapPut(pmap, vs, xaoCertPromoteLetPred(pk));
     const sh1 = mapPut(shadow, vs, true);
     const blhs = al_vec_get_or(bc, 4n, vs);
-    const iv1 = xaoBindUpdateIntvarsCtx([blhs, rn], shadow, intVars, tctx);
-    const [restT, c2] = xaoEmitCertLetstarProofCtx(tail(bcerts), origBody, optBody, bodyPc, vm1, pm1, sh1, iv1, lawMap, tctx, c1);
+    const iv1 = xaoBindUpdateIntvars([blhs, rn], shadow, intVars);
+    const [restT, c2] = xaoEmitCertLetstarProof(tail(bcerts), origBody, optBody, bodyPc, vm1, pm1, sh1, iv1, lawMap, c1);
     if ((!(pname === null))) {
       return [("exact evalLet_congr_pred (P := " + pname + ") (by " + rhsT + ") (by " + xaoCertLetGuardTactic(pk, rn, shadow) + ") (fun " + lid + " " + hid + " => by " + restT + ")"), c2];
     } else {
@@ -13966,16 +13048,10 @@ function xaoEmitCertLetstarProofCtx(bcerts, origBody, optBody, bodyPc, vmap, pma
   }
 }
 
-/** Emit nested evalLet_congr / evalLet_congr_pred Lean 4 proofs for a sequential let* expression. */
-function xaoEmitCertLetstarProof(bcerts, origBody, optBody, bodyPc, vmap, pmap, shadow, intVars, lawMap, ctr) {
-  return xaoEmitCertLetstarProofCtx(bcerts, origBody, optBody, bodyPc, vmap, pmap, shadow, intVars, lawMap, null, ctr);
-}
-
-/** Emit nested evalLet_congr / evalLet_congr_pred Lean 4 proofs for a parallel let expression under `tctx`. */
-// local
-function xaoEmitCertLetProofCtx(bcerts, origBody, optBody, bodyPc, evalVm, evalPm, evalSh, evalIv, bodyVm, bodyPm, bodySh, bodyIv, lawMap, tctx, ctr) {
+/** Emit nested evalLet_congr / evalLet_congr_pred Lean 4 proofs for a parallel let expression. */
+function xaoEmitCertLetProof(bcerts, origBody, optBody, bodyPc, evalVm, evalPm, evalSh, evalIv, bodyVm, bodyPm, bodySh, bodyIv, lawMap, ctr) {
   if ((bcerts === null)) {
-    return xaoEmitCertProofCtx(origBody, optBody, bodyPc, bodyVm, bodyPm, bodySh, bodyIv, lawMap, tctx, ctr);
+    return xaoEmitCertProof(origBody, optBody, bodyPc, bodyVm, bodyPm, bodySh, bodyIv, lawMap, ctr);
   } else {
     const bc = head(bcerts);
     const vs = al_at(bc, 0n);
@@ -13984,15 +13060,15 @@ function xaoEmitCertLetProofCtx(bcerts, origBody, optBody, bodyPc, evalVm, evalP
     const rp = al_at(bc, 3n);
     const lid = ("_lv_" + String(ctr));
     const hid = ("_hlv_" + String(ctr));
-    const [rhsT, c1] = xaoEmitCertProofCtx(ro, rn, rp, evalVm, evalPm, evalSh, evalIv, lawMap, tctx, al_wrap((ctr + 1n)));
+    const [rhsT, c1] = xaoEmitCertProof(ro, rn, rp, evalVm, evalPm, evalSh, evalIv, lawMap, al_wrap((ctr + 1n)));
     const pk = xaoCertInferPred(rn, evalPm, evalSh);
     const pname = xaoCertPredLeanName(pk);
     const bvm1 = mapPut(bodyVm, vs, ("(.ok " + lid + ")"));
     const bpm1 = mapPut(bodyPm, vs, xaoCertPromoteLetPred(pk));
     const bsh1 = mapPut(bodySh, vs, true);
     const blhs = al_vec_get_or(bc, 4n, vs);
-    const biv1 = xaoBindUpdateIntvarsIntoCtx([blhs, rn], evalSh, evalIv, bodyIv, tctx);
-    const [restT, c2] = xaoEmitCertLetProofCtx(tail(bcerts), origBody, optBody, bodyPc, evalVm, evalPm, evalSh, evalIv, bvm1, bpm1, bsh1, biv1, lawMap, tctx, c1);
+    const biv1 = xaoBindUpdateIntvarsInto([blhs, rn], evalSh, evalIv, bodyIv);
+    const [restT, c2] = xaoEmitCertLetProof(tail(bcerts), origBody, optBody, bodyPc, evalVm, evalPm, evalSh, evalIv, bvm1, bpm1, bsh1, biv1, lawMap, c1);
     if ((!(pname === null))) {
       return [("exact evalLet_congr_pred (P := " + pname + ") (by " + rhsT + ") (by " + xaoCertLetGuardTactic(pk, rn, evalSh) + ") (fun " + lid + " " + hid + " => by " + restT + ")"), c2];
     } else {
@@ -14001,35 +13077,24 @@ function xaoEmitCertLetProofCtx(bcerts, origBody, optBody, bodyPc, evalVm, evalP
   }
 }
 
-/** Emit nested evalLet_congr / evalLet_congr_pred Lean 4 proofs for a parallel let expression. */
-function xaoEmitCertLetProof(bcerts, origBody, optBody, bodyPc, evalVm, evalPm, evalSh, evalIv, bodyVm, bodyPm, bodySh, bodyIv, lawMap, ctr) {
-  return xaoEmitCertLetProofCtx(bcerts, origBody, optBody, bodyPc, evalVm, evalPm, evalSh, evalIv, bodyVm, bodyPm, bodySh, bodyIv, lawMap, null, ctr);
-}
-
-/** Dispatch Lean 4 tactic proof generation over structured proof certificates under `tctx`. */
-// local
-function xaoEmitCertProofCtx(orig, opt, pcert, vmap, pmap, shadow, intVars, lawMap, tctx, ctr) {
+/** Dispatch Lean 4 tactic proof generation over structured proof certificates (steps, let*, let, app). */
+function xaoEmitCertProof(orig, opt, pcert, vmap, pmap, shadow, intVars, lawMap, ctr) {
   if ((al_equal(orig, opt) || (pcert === null))) {
     return ["rfl", ctr];
   } else {
     const tag = al_at(pcert, 0n);
     if (al_eq(tag, sym("steps"))) {
-      return xaoEmitCertStepChainCtx(al_at(pcert, 1n), vmap, shadow, intVars, lawMap, tctx, ctr);
+      return xaoEmitCertStepChain(al_at(pcert, 1n), vmap, shadow, intVars, lawMap, ctr);
     } else if (al_eq(tag, sym("let*"))) {
-      return xaoEmitCertLetstarProofCtx(al_at(pcert, 1n), nth(2n, orig), nth(2n, opt), al_at(pcert, 2n), vmap, pmap, shadow, intVars, lawMap, tctx, ctr);
+      return xaoEmitCertLetstarProof(al_at(pcert, 1n), nth(2n, orig), nth(2n, opt), al_at(pcert, 2n), vmap, pmap, shadow, intVars, lawMap, ctr);
     } else if (al_eq(tag, sym("let"))) {
-      return xaoEmitCertLetProofCtx(al_at(pcert, 1n), nth(2n, orig), nth(2n, opt), al_at(pcert, 2n), vmap, pmap, shadow, intVars, vmap, pmap, shadow, intVars, lawMap, tctx, ctr);
+      return xaoEmitCertLetProof(al_at(pcert, 1n), nth(2n, orig), nth(2n, opt), al_at(pcert, 2n), vmap, pmap, shadow, intVars, vmap, pmap, shadow, intVars, lawMap, ctr);
     } else if (al_eq(tag, sym("app"))) {
-      return xaoEmitCertAppArgsCtx(al_at(pcert, 1n), al_at(pcert, 2n), al_at(pcert, 3n), al_at(pcert, 4n), 0n, vmap, pmap, shadow, intVars, lawMap, al_at(pcert, 5n), tctx, ctr);
+      return xaoEmitCertAppArgs(al_at(pcert, 1n), al_at(pcert, 2n), al_at(pcert, 3n), al_at(pcert, 4n), 0n, vmap, pmap, shadow, intVars, lawMap, al_at(pcert, 5n), ctr);
     } else {
       return ["rfl", ctr];
     }
   }
-}
-
-/** Dispatch Lean 4 tactic proof generation over structured proof certificates (steps, let*, let, app). */
-function xaoEmitCertProof(orig, opt, pcert, vmap, pmap, shadow, intVars, lawMap, ctr) {
-  return xaoEmitCertProofCtx(orig, opt, pcert, vmap, pmap, shadow, intVars, lawMap, null, ctr);
 }
 
 /** Build Lean 4 theorem parameter binders, value mappings, and initial semantic predicates for a defun (skipping valid `&rest`). */
@@ -14079,23 +13144,16 @@ function xaoPickUniqueThmNameLoop(base, idx, seen) {
   }
 }
 
-/** Emit one Lean 4 equivalence theorem and `#print axioms` check inside a scratch arena under `tctx`. */
-// local
+/** Emit one Lean 4 equivalence theorem and `#print axioms` check inside a scratch arena so temporary string/proof allocations stay bounded. */
 /** @param {string} tname @param {string} bstr @param {XaoSymStrMap} vmap @param {XaoSymAnyMap} pmap @param {XaoShadowSet} psh @param {XaoSymAnyMap} piv @param {XaoLawMap} lawMap @returns {string} */
-function xaoEmitDefunCertBodyCtx(tname, bstr, eOrig, eOpt, pc, vmap, pmap, psh, piv, lawMap, tctx) {
+function xaoEmitDefunCertBody(tname, bstr, eOrig, eOpt, pc, vmap, pmap, psh, piv, lawMap) {
   {
     // with-arena
     const [sOrig, _c1] = xaoEmitCertExpr(eOrig, vmap, 0n);
     const [sOpt, _c2] = xaoEmitCertExpr(eOpt, vmap, 0n);
-    const [sProof, _c3] = xaoEmitCertProofCtx(eOrig, eOpt, pc, vmap, pmap, psh, piv, lawMap, tctx, 0n);
+    const [sProof, _c3] = xaoEmitCertProof(eOrig, eOpt, pc, vmap, pmap, psh, piv, lawMap, 0n);
     return ("theorem " + tname + bstr + " :\n" + "    " + sOrig + " =\n" + "    " + sOpt + " := by\n" + "  " + sProof + "\n" + "#print axioms " + tname + "\n\n");
   }
-}
-
-/** Emit one Lean 4 equivalence theorem and `#print axioms` check inside a scratch arena so temporary string/proof allocations stay bounded. */
-/** @param {string} tname @param {string} bstr @param {XaoSymStrMap} vmap @param {XaoSymAnyMap} pmap @param {XaoShadowSet} psh @param {XaoSymAnyMap} piv @param {XaoLawMap} lawMap @returns {string} */
-function xaoEmitDefunCertBody(tname, bstr, eOrig, eOpt, pc, vmap, pmap, psh, piv, lawMap) {
-  return xaoEmitDefunCertBodyCtx(tname, bstr, eOrig, eOpt, pc, vmap, pmap, psh, piv, lawMap, null);
 }
 
 /** Emit one complete Lean 4 soundness theorem and #print axioms check for a rewritten defun. */
@@ -14111,7 +13169,6 @@ function xaoEmitDefunCert(rec, lawMap, bmap, seenThms) {
   const ok = al_at(rec, 7n);
   const psh = al_at(rec, 8n);
   const piv = al_at(rec, 9n);
-  const tctx = ((al_len(rec) > 10n) ? al_at(rec, 10n) : null);
   if (((chg === null) ||
     (ok === null) ||
     (!(al_truthy(xaoListLenEqFast(origBody, 1n)))) ||
@@ -14126,14 +13183,13 @@ function xaoEmitDefunCert(rec, lawMap, bmap, seenThms) {
       const eOrig = head(origBody);
       const eOpt = head(optBody);
       const pc = head(bodyCerts);
-      if ((al_equal(eOrig, eOpt) ||
-        (!(al_truthy(xaoCertPcertOkPCtx(eOrig, eOpt, pc, vmap, psh, piv, lawMap, bmap, tctx)))))) {
+      if ((al_equal(eOrig, eOpt) || (!(al_truthy(xaoCertPcertOkP(eOrig, eOpt, pc, vmap, psh, bmap)))))) {
         return ["", seenThms];
       } else {
         const baseThm = ("opt_" + xaoLeanIdent(fname) + "_sound");
         const tname = xaoPickUniqueThmNameLoop(baseThm, 0n, seenThms);
         const bstr = ((binders === null) ? "" : (" " + xaoJoin(binders, " ")));
-        return [xaoEmitDefunCertBodyCtx(tname, bstr, eOrig, eOpt, pc, vmap, pmap, psh, piv, lawMap, tctx), mapPut(seenThms, tname, true)];
+        return [xaoEmitDefunCertBody(tname, bstr, eOrig, eOpt, pc, vmap, pmap, psh, piv, lawMap), mapPut(seenThms, tname, true)];
       }
     }
   }
@@ -17254,56 +16310,48 @@ function xaoStTestT7(laws, tmpDir) {
                                                                                                                   ? (
                                                                                                                     al_truthy(xaoTypeHdrValidP([sym("box"), sym("a")]))
                                                                                                                       ? (
-                                                                                                                        al_truthy(xaoTypeHdrValidP([sym("box"), sym("!e")]))
+                                                                                                                        (xaoTypeHdrValidP([sym("box"), sym("!e")]) === null)
                                                                                                                           ? (
-                                                                                                                            al_truthy(xaoTypeHdrValidP([sym("box"), sym("a"), sym("!e")]))
+                                                                                                                            (xaoTypeHdrValidP([sym("box"), sym("a"), sym("!e")]) === null)
                                                                                                                               ? (
-                                                                                                                                (xaoTypeHdrValidP([sym("box"), sym("!io")]) === null)
+                                                                                                                                (xaoTypeHdrValidP([sym("box"), sym("a"), sym("a")]) === null)
                                                                                                                                   ? (
-                                                                                                                                    (xaoTypeHdrValidP([sym("box"), sym("!vec")]) === null)
+                                                                                                                                    (xaoTypeHdrValidP([sym("box")]) === null)
                                                                                                                                       ? (
-                                                                                                                                        (xaoTypeHdrValidP([sym("box"), sym("a"), sym("a")]) === null)
+                                                                                                                                        al_truthy(xaoTypeExprPWithEff([sym("fn"), [sym("i64")], sym("i64"), null], null, null, null))
                                                                                                                                           ? (
-                                                                                                                                            (xaoTypeHdrValidP([sym("box")]) === null)
+                                                                                                                                            al_truthy(xaoTypeExprPWithEff([sym("fn"), [sym("i64")], sym("i64"), sym("!pure")], null, null, null))
                                                                                                                                               ? (
-                                                                                                                                                al_truthy(xaoTypeExprPWithEff([sym("fn"), [sym("i64")], sym("i64"), null], null, null, null))
+                                                                                                                                                al_truthy(xaoTypeExprPWithEff([sym("fn"), [sym("i64")], sym("i64"), sym("!io")], null, null, null))
                                                                                                                                                   ? (
-                                                                                                                                                    al_truthy(xaoTypeExprPWithEff([sym("fn"), [sym("i64")], sym("i64"), sym("!pure")], null, null, null))
+                                                                                                                                                    al_truthy(xaoTypeExprPWithEff([sym("fn"), [sym("i64")], sym("i64"), [sym("!io"), sym("!fs-ro")]], null, null, null))
                                                                                                                                                       ? (
-                                                                                                                                                        al_truthy(xaoTypeExprPWithEff([sym("fn"), [sym("i64")], sym("i64"), sym("!io")], null, null, null))
+                                                                                                                                                        al_truthy(xaoTypeExprPWithEff([sym("fn"), [sym("a")], sym("a"), sym("!e")], tpA, epE, null))
                                                                                                                                                           ? (
-                                                                                                                                                            al_truthy(xaoTypeExprPWithEff([sym("fn"), [sym("i64")], sym("i64"), [sym("!io"), sym("!fs-ro")]], null, null, null))
+                                                                                                                                                            al_truthy(xaoTypeExprPWithEff([sym("fn"), [sym("a")], sym("a"), [sym("!io"), sym("!e")]], tpA, epE, null))
                                                                                                                                                               ? (
-                                                                                                                                                                al_truthy(xaoTypeExprPWithEff([sym("fn"), [sym("a")], sym("a"), sym("!e")], tpA, epE, null))
+                                                                                                                                                                (xaoTypeExprPWithEff([sym("fn"), [sym("i64")], sym("i64"), sym("!e")], null, null, true) === null)
                                                                                                                                                                   ? (
-                                                                                                                                                                    al_truthy(xaoTypeExprPWithEff([sym("fn"), [sym("a")], sym("a"), [sym("!io"), sym("!e")]], tpA, epE, null))
+                                                                                                                                                                    (xaoTypeExprPWithEff([sym("fn"), [sym("i64")], sym("i64"), [sym("!io"), sym("!e")]], null, null, true) === null)
                                                                                                                                                                       ? (
-                                                                                                                                                                        (xaoTypeExprPWithEff([sym("fn"), [sym("i64")], sym("i64"), sym("!e")], null, null, true) === null)
+                                                                                                                                                                        (xaoTypeExprPWithEff([sym("fn"), [sym("i64")], sym("i64"), [sym("!pure"), sym("!io")]], null, epE, true) === null)
                                                                                                                                                                           ? (
-                                                                                                                                                                            (xaoTypeExprPWithEff([sym("fn"), [sym("i64")], sym("i64"), [sym("!io"), sym("!e")]], null, null, true) === null)
+                                                                                                                                                                            (xaoTypeExprPWithEff([sym("fn"), [sym("i64")], sym("i64"), sym("!vec")], null, epE, true) === null)
                                                                                                                                                                               ? (
-                                                                                                                                                                                (xaoTypeExprPWithEff([sym("fn"), [sym("i64")], sym("i64"), [sym("!pure"), sym("!io")]], null, epE, true) === null)
+                                                                                                                                                                                (xaoTypeExprPWithEff([sym("fn"), [sym("i64")], sym("i64"), sym("foo")], null, epE, true) === null)
                                                                                                                                                                                   ? (
-                                                                                                                                                                                    (xaoTypeExprPWithEff([sym("fn"), [sym("i64")], sym("i64"), sym("!vec")], null, epE, true) === null)
+                                                                                                                                                                                    al_truthy(xaoValidCapSpecWithP(sym("!e"), epE))
                                                                                                                                                                                       ? (
-                                                                                                                                                                                        (xaoTypeExprPWithEff([sym("fn"), [sym("i64")], sym("i64"), sym("foo")], null, epE, true) === null)
+                                                                                                                                                                                        al_truthy(xaoValidCapSpecWithP([sym("!io"), sym("!e")], epE))
                                                                                                                                                                                           ? (
-                                                                                                                                                                                            al_truthy(xaoValidCapSpecWithP(sym("!e"), epE))
-                                                                                                                                                                                              ? (
-                                                                                                                                                                                                al_truthy(xaoValidCapSpecWithP([sym("!io"), sym("!e")], epE))
-                                                                                                                                                                                                  ? (
-                                                                                                                                                                                                    al_bool((xaoValidCapSpecWithP(sym("!e"), null) === null)) &&
-                                                                                                                                                                                                    (
-                                                                                                                                                                                                      al_equal(xaoSplitRetRefinementWithEff([sym("fn"), [sym("i64")], sym("i64"), sym("!e")], null, epE), cons([sym("fn"), [sym("i64")], sym("i64"), sym("!e")], null)) &&
-                                                                                                                                                                                                      (
-                                                                                                                                                                                                        al_equal(xaoSplitRetRefinementWithEff([[sym("fn"), [sym("i64")], sym("i64"), sym("!e")], [sym("not"), [sym("null"), sym("result")]]], null, epE), cons([sym("fn"), [sym("i64")], sym("i64"), sym("!e")], [sym("not"), [sym("null"), sym("result")]])) &&
-                                                                                                                                                                                                        al_equal(xaoSplitRetRefinementWithEff([sym("option"), [sym("fn"), [sym("i64")], sym("i64"), sym("!e")]], null, epE), cons([sym("option"), [sym("fn"), [sym("i64")], sym("i64"), sym("!e")]], null))
-                                                                                                                                                                                                      )
-                                                                                                                                                                                                    )
-                                                                                                                                                                                                  )
-                                                                                                                                                                                                  : null
+                                                                                                                                                                                            al_bool((xaoValidCapSpecWithP(sym("!e"), null) === null)) &&
+                                                                                                                                                                                            (
+                                                                                                                                                                                              al_equal(xaoSplitRetRefinementWithEff([sym("fn"), [sym("i64")], sym("i64"), sym("!e")], null, epE), cons([sym("fn"), [sym("i64")], sym("i64"), sym("!e")], null)) &&
+                                                                                                                                                                                              (
+                                                                                                                                                                                                al_equal(xaoSplitRetRefinementWithEff([[sym("fn"), [sym("i64")], sym("i64"), sym("!e")], [sym("not"), [sym("null"), sym("result")]]], null, epE), cons([sym("fn"), [sym("i64")], sym("i64"), sym("!e")], [sym("not"), [sym("null"), sym("result")]])) &&
+                                                                                                                                                                                                al_equal(xaoSplitRetRefinementWithEff([sym("option"), [sym("fn"), [sym("i64")], sym("i64"), sym("!e")]], null, epE), cons([sym("option"), [sym("fn"), [sym("i64")], sym("i64"), sym("!e")]], null))
                                                                                                                                                                                               )
-                                                                                                                                                                                              : null
+                                                                                                                                                                                            )
                                                                                                                                                                                           )
                                                                                                                                                                                           : null
                                                                                                                                                                                       )
@@ -17494,7 +16542,7 @@ function xaoStTestT7(laws, tmpDir) {
       )
       : null
   );
-  const r4 = xaoStReport("t7-effect-fn-and-poly-headers", (al_truthy(effHdrOk) ? (al_truthy(effProgOk) ? effExtraOk : null) : null), "3-arg fn effects, !e headers, cap clauses, impurity, Lean certs, and type-header !e validation verified");
+  const r4 = xaoStReport("t7-effect-fn-and-poly-headers", (al_truthy(effHdrOk) ? (al_truthy(effProgOk) ? effExtraOk : null) : null), "3-arg fn effects, !e headers, cap clauses, impurity, Lean certs, and struct/data !e rejection verified");
   const ftTypesOk = (
     al_truthy(xaoBuiltinTypeCtorP("future"))
       ? (
@@ -20114,1266 +19162,6 @@ function xaoStTestT9a(laws, tmpDir) {
   );
 }
 
-/** Self-test Wave-T9B support: !e effect parameters in struct/data/type headers, length-indexed vectors, return-refinement preservation, end-to-end round-trips, and adversarial review regressions (F1..F8). */
-/** @caps (!io !fs !exec !try) */
-function xaoStTestT9b(laws, tmpDir, rulesResult) {
-  const tpA = mapPut(new Map(), "a", true);
-  const epE = mapPut(new Map(), "!e", true);
-  const emptySym = stringToSymbol("");
-  const hdrOk = (
-    al_truthy(xaoTypeHdrValidP([sym("router"), sym("!e")]))
-      ? (
-        al_equal(xaoTypeHdrName([sym("router"), sym("!e")]), sym("router"))
-          ? (
-            al_equal(xaoTypeHdrParams([sym("router"), sym("!e")]), [sym("!e")])
-              ? (
-                (xaoTypeHdrTparams([sym("router"), sym("!e")]) === null)
-                  ? (
-                    al_equal(xaoTypeHdrEparams([sym("router"), sym("!e")]), [sym("!e")])
-                      ? (
-                        al_truthy(xaoTypeHdrValidP([sym("pipe"), sym("a"), sym("!e")]))
-                          ? (
-                            al_equal(xaoTypeHdrParams([sym("pipe"), sym("a"), sym("!e")]), [sym("a"), sym("!e")])
-                              ? (
-                                al_equal(xaoTypeHdrTparams([sym("pipe"), sym("a"), sym("!e")]), [sym("a")])
-                                  ? (
-                                    al_equal(xaoTypeHdrEparams([sym("pipe"), sym("a"), sym("!e")]), [sym("!e")])
-                                      ? (
-                                        al_truthy(xaoTypeHdrValidP([sym("handler"), sym("!e1"), sym("!e2")]))
-                                          ? (
-                                            al_equal(xaoTypeHdrEparams([sym("handler"), sym("!e1"), sym("!e2")]), [sym("!e1"), sym("!e2")]) &&
-                                            (
-                                              al_bool((xaoTypeHdrValidP([sym("router"), sym("!io")]) === null)) &&
-                                              (
-                                                al_bool((xaoTypeHdrValidP([sym("router"), sym("!dyn")]) === null)) &&
-                                                (
-                                                  al_bool((xaoTypeHdrValidP([sym("router"), sym("!fs")]) === null)) &&
-                                                  (
-                                                    al_bool((xaoTypeHdrValidP([sym("router"), sym("!fs-ro")]) === null)) &&
-                                                    (
-                                                      al_bool((xaoTypeHdrValidP([sym("router"), sym("!fs-rw")]) === null)) &&
-                                                      (
-                                                        al_bool((xaoTypeHdrValidP([sym("router"), sym("!net")]) === null)) &&
-                                                        (
-                                                          al_bool((xaoTypeHdrValidP([sym("router"), sym("!exec")]) === null)) &&
-                                                          (
-                                                            al_bool((xaoTypeHdrValidP([sym("router"), sym("!actors")]) === null)) &&
-                                                            (
-                                                              al_bool((xaoTypeHdrValidP([sym("router"), sym("!jit")]) === null)) &&
-                                                              (
-                                                                al_bool((xaoTypeHdrValidP([sym("router"), sym("!try")]) === null)) &&
-                                                                (
-                                                                  al_bool((xaoTypeHdrValidP([sym("router"), sym("!pure")]) === null)) &&
-                                                                  (
-                                                                    al_bool((xaoTypeHdrValidP([sym("router"), sym("!vec")]) === null)) &&
-                                                                    (
-                                                                      al_bool((xaoTypeHdrValidP([sym("router"), sym("!map")]) === null)) &&
-                                                                      (
-                                                                        al_bool((xaoTypeHdrValidP([sym("router"), sym("!i64-vec")]) === null)) &&
-                                                                        (
-                                                                          al_bool((xaoTypeHdrValidP([sym("router"), sym("!f64-vec")]) === null)) &&
-                                                                          (
-                                                                            al_bool((xaoTypeHdrValidP([sym("router"), sym("!f32-vec")]) === null)) &&
-                                                                            (
-                                                                              al_bool((xaoTypeHdrValidP([sym("router"), sym("!i32-vec")]) === null)) &&
-                                                                              (
-                                                                                al_bool((xaoTypeHdrValidP([sym("router"), sym("!u8-vec")]) === null)) &&
-                                                                                (
-                                                                                  al_bool((xaoTypeHdrValidP([sym("router"), sym("!")]) === null)) &&
-                                                                                  (
-                                                                                    al_bool((xaoTypeHdrValidP([sym("pipe"), true, sym("!e")]) === null)) &&
-                                                                                    (
-                                                                                      al_bool((xaoTypeHdrValidP([sym("pipe"), sym("i64"), sym("!e")]) === null)) &&
-                                                                                      (
-                                                                                        al_bool((xaoFnHdrValidP([sym("f"), true]) === null)) &&
-                                                                                        (
-                                                                                          al_bool((xaoFnHdrValidP([sym("f"), sym("i64")]) === null)) &&
-                                                                                          (
-                                                                                            al_bool((xaoTypeHdrValidP([sym("router"), sym("!e"), sym("!e")]) === null)) &&
-                                                                                            (
-                                                                                              al_bool((xaoTypeHdrValidP([sym("router"), sym("!e"), sym("!e")]) === null)) &&
-                                                                                              (
-                                                                                                al_bool((xaoTypeHdrValidP([sym("pipe"), sym("a"), sym("a")]) === null)) &&
-                                                                                                (
-                                                                                                  al_bool((xaoTypeHdrValidP([sym("pipe"), sym("a"), sym("a")]) === null)) &&
-                                                                                                  (
-                                                                                                    al_bool((xaoTypeHdrValidP([sym("router"), stringToSymbol("!e/x")]) === null)) &&
-                                                                                                    (
-                                                                                                      al_bool((xaoTypeHdrValidP([sym("router"), stringToSymbol("!mod/e")]) === null)) &&
-                                                                                                      (
-                                                                                                        al_bool((xaoTypeHdrValidP([sym("router"), stringToSymbol("!/")]) === null)) &&
-                                                                                                        (
-                                                                                                          al_bool((xaoTypeHdrValidP([sym("pipe"), stringToSymbol("a/b"), sym("!e")]) === null)) &&
-                                                                                                          (
-                                                                                                            al_bool((xaoEparamSymP(stringToSymbol("!e/x")) === null)) &&
-                                                                                                            (
-                                                                                                              al_bool((xaoFnHdrValidP([sym("f"), stringToSymbol("!e/x")]) === null)) &&
-                                                                                                              (
-                                                                                                                al_bool((xaoTypeHdrValidP([sym("router")]) === null)) &&
-                                                                                                                al_bool((xaoTypeHdrValidP([sym("router"), emptySym]) === null))
-                                                                                                              )
-                                                                                                            )
-                                                                                                          )
-                                                                                                        )
-                                                                                                      )
-                                                                                                    )
-                                                                                                  )
-                                                                                                )
-                                                                                              )
-                                                                                            )
-                                                                                          )
-                                                                                        )
-                                                                                      )
-                                                                                    )
-                                                                                  )
-                                                                                )
-                                                                              )
-                                                                            )
-                                                                          )
-                                                                        )
-                                                                      )
-                                                                    )
-                                                                  )
-                                                                )
-                                                              )
-                                                            )
-                                                          )
-                                                        )
-                                                      )
-                                                    )
-                                                  )
-                                                )
-                                              )
-                                            )
-                                          )
-                                          : null
-                                      )
-                                      : null
-                                  )
-                                  : null
-                              )
-                              : null
-                          )
-                          : null
-                      )
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
-  const r1 = xaoStReport("t9b-eparam-type-headers", hdrOk, "struct/data/type !e header binders accepted; caps, unique sigils, reserved binders, duplicates, and '/' rejected");
-  const declP = xaoParseProgram(("(struct (Router !e) (handler (fn (i64) i64 !e)))\n" + "(defstruct (Router2 !e) (handler (fn (i64) i64 !e)))\n" + "(data (Pipe a !e) (PNone) (PStep (f (fn (a) a !e))))\n" + "(type (Handler !e) (fn (i64) i64 !e))\n" + "(type (PipeAlias a !e) (Pipe a !e))\n"));
-  const declAr = (
-    al_truthy(head(declP))
-      ? xaoCollectAndValidateAliases(tail(declP), new Map())
-      : cons(null, null)
-  );
-  const declAl = tail(declAr);
-  const tctxE = xaoMakeTctx(epE, declAl);
-  const tctx0 = xaoMakeTctx(null, declAl);
-  const declsOk = (
-    al_truthy(head(declP))
-      ? (
-        al_truthy(head(declAr))
-          ? (
-            al_truthy(xaoTypeExprPWithEff([sym("router"), sym("!e")], null, tctxE, true))
-              ? (
-                al_truthy(xaoTypeExprPWithEff([sym("router"), sym("!io")], null, tctx0, true))
-                  ? (
-                    al_truthy(xaoTypeExprPWithEff([sym("router"), sym("!pure")], null, tctx0, true))
-                      ? (
-                        al_truthy(xaoTypeExprPWithEff([sym("router"), null], null, tctx0, true))
-                          ? (
-                            al_truthy(xaoTypeExprPWithEff([sym("router"), [sym("!io"), sym("!fs-ro")]], null, tctx0, true))
-                              ? (
-                                al_truthy(xaoTypeExprPWithEff([sym("router"), [sym("!io"), sym("!e")]], null, tctxE, true))
-                                  ? (
-                                    al_truthy(xaoTypeExprPWithEff([sym("router2"), sym("!io")], null, tctx0, true))
-                                      ? (
-                                        al_truthy(xaoTypeExprPWithEff([sym("pipe"), sym("i64"), sym("!e")], null, tctxE, true))
-                                          ? (
-                                            al_truthy(xaoTypeExprPWithEff([sym("pipe"), sym("a"), sym("!e")], tpA, tctxE, true))
-                                              ? (
-                                                al_truthy(xaoTypeExprPWithEff([sym("pipe"), [sym("i64-vec"), 4n], sym("!io")], null, tctx0, true))
-                                                  ? (
-                                                    al_truthy(xaoTypeExprPWithEff([sym("handler"), sym("!e")], null, tctxE, true))
-                                                      ? (
-                                                        al_truthy(xaoTypeExprPWithEff([sym("handler"), sym("!io")], null, tctx0, true))
-                                                          ? (
-                                                            al_truthy(xaoTypeExprPWithEff([sym("handler"), [sym("!io"), sym("!e")]], null, tctxE, true))
-                                                              ? (
-                                                                al_truthy(xaoTypeExprPWithEff([sym("pipealias"), sym("i64"), sym("!e")], null, tctxE, true))
-                                                                  ? (
-                                                                    al_truthy(xaoTypeExprPWithEff([sym("extrouter"), sym("!e")], null, epE, true))
-                                                                      ? (
-                                                                        al_truthy(xaoTypeExprPWithEff([sym("extrouter"), sym("!io")], null, null, true))
-                                                                          ? (
-                                                                            al_truthy(xaoTypeExprPWithEff([sym("extpipe"), sym("i64"), sym("!e")], null, epE, true))
-                                                                              ? (
-                                                                                al_truthy(xaoTypeExprPWithEff([sym("extrouter"), [sym("!io"), sym("!e")]], null, epE, true))
-                                                                                  ? (
-                                                                                    al_bool((xaoTypeExprPWithEff([sym("extrouter"), sym("!e")], null, null, true) === null)) &&
-                                                                                    (
-                                                                                      al_bool((xaoTypeExprPWithEff([sym("extrouter"), sym("!vec")], null, epE, true) === null)) &&
-                                                                                      (
-                                                                                        al_bool((xaoTypeExprPWithEff([sym("extrouter"), [sym("!vec"), sym("i64")]], null, epE, true) === null)) &&
-                                                                                        (
-                                                                                          al_bool((xaoTypeExprPWithEff(sym("router"), null, tctxE, true) === null)) &&
-                                                                                          (
-                                                                                            al_bool((xaoTypeExprPWithEff([sym("router")], null, tctxE, true) === null)) &&
-                                                                                            (
-                                                                                              al_bool((xaoTypeExprPWithEff([sym("router"), sym("!io"), sym("!fs")], null, tctxE, true) === null)) &&
-                                                                                              (
-                                                                                                al_bool((xaoTypeExprPWithEff([sym("router"), sym("i64")], null, tctxE, true) === null)) &&
-                                                                                                (
-                                                                                                  al_bool((xaoTypeExprPWithEff([sym("router"), sym("!vec")], null, tctxE, true) === null)) &&
-                                                                                                  (
-                                                                                                    al_bool((xaoTypeExprPWithEff([sym("router"), sym("!e")], null, tctx0, true) === null)) &&
-                                                                                                    (
-                                                                                                      al_bool((xaoTypeExprPWithEff([sym("pipe"), sym("i64")], null, tctxE, true) === null)) &&
-                                                                                                      (
-                                                                                                        al_bool((xaoTypeExprPWithEff([sym("pipe"), sym("!io"), sym("i64")], null, tctxE, true) === null)) &&
-                                                                                                        (
-                                                                                                          al_bool((xaoTypeExprPWithEff([sym("pipe"), [sym("!vec"), sym("i64")], sym("!io")], null, tctx0, true) === null)) &&
-                                                                                                          (
-                                                                                                            al_bool((xaoTypeExprPWithEff(sym("handler"), null, tctxE, true) === null)) &&
-                                                                                                            (
-                                                                                                              al_bool((xaoTypeExprPWithEff([sym("handler")], null, tctxE, true) === null)) &&
-                                                                                                              (
-                                                                                                                al_bool((xaoTypeExprPWithEff([sym("handler"), sym("i64")], null, tctxE, true) === null)) &&
-                                                                                                                (
-                                                                                                                  al_bool((xaoTypeExprPWithEff([sym("handler"), sym("!e")], null, tctx0, true) === null)) &&
-                                                                                                                  (
-                                                                                                                    al_bool((head(xaoCollectAndValidateAliases(tail(xaoParseProgram("(struct (Router !e) (handler (fn (i64) i64 !other)))")), new Map())) === null)) &&
-                                                                                                                    (
-                                                                                                                      al_bool((head(xaoCollectAndValidateAliases(tail(xaoParseProgram("(struct Router (handler (fn (i64) i64 !e)))")), new Map())) === null)) &&
-                                                                                                                      (
-                                                                                                                        al_bool((head(xaoCollectAndValidateAliases(tail(xaoParseProgram("(defstruct (Router !e) (handler (fn (i64) i64 !bad)))")), new Map())) === null)) &&
-                                                                                                                        (
-                                                                                                                          al_bool((head(xaoCollectAndValidateAliases(tail(xaoParseProgram("(data (Pipe a !e) (PNone) (PStep (f (fn (a) a !other))))")), new Map())) === null)) &&
-                                                                                                                          (
-                                                                                                                            al_bool((head(xaoCollectAndValidateAliases(tail(xaoParseProgram("(data (Pipe a) (PNone) (PStep (f (fn (a) a !e))))")), new Map())) === null)) &&
-                                                                                                                            (
-                                                                                                                              al_bool((head(xaoCollectAndValidateAliases(tail(xaoParseProgram("(type (Handler !e) (fn (i64) i64 !other))")), new Map())) === null)) &&
-                                                                                                                              (
-                                                                                                                                al_bool((head(xaoCollectAndValidateAliases(tail(xaoParseProgram("(type Handler (fn (i64) i64 !e))")), new Map())) === null)) &&
-                                                                                                                                (
-                                                                                                                                  al_bool((head(xaoCollectAndValidateAliases(tail(xaoParseProgram("(struct (Bad !e) (x !e))")), new Map())) === null)) &&
-                                                                                                                                  al_bool((head(xaoCollectAndValidateAliases(tail(xaoParseProgram("(type (Bad !e) !e)")), new Map())) === null))
-                                                                                                                                )
-                                                                                                                              )
-                                                                                                                            )
-                                                                                                                          )
-                                                                                                                        )
-                                                                                                                      )
-                                                                                                                    )
-                                                                                                                  )
-                                                                                                                )
-                                                                                                              )
-                                                                                                            )
-                                                                                                          )
-                                                                                                        )
-                                                                                                      )
-                                                                                                    )
-                                                                                                  )
-                                                                                                )
-                                                                                              )
-                                                                                            )
-                                                                                          )
-                                                                                        )
-                                                                                      )
-                                                                                    )
-                                                                                  )
-                                                                                  : null
-                                                                              )
-                                                                              : null
-                                                                          )
-                                                                          : null
-                                                                      )
-                                                                      : null
-                                                                  )
-                                                                  : null
-                                                              )
-                                                              : null
-                                                          )
-                                                          : null
-                                                      )
-                                                      : null
-                                                  )
-                                                  : null
-                                              )
-                                              : null
-                                          )
-                                          : null
-                                      )
-                                      : null
-                                  )
-                                  : null
-                              )
-                              : null
-                          )
-                          : null
-                      )
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
-  const r2 = xaoStReport("t9b-eparam-decls-and-uses", declsOk, "struct/defstruct/data/type !e bodies, arity, and use-site validation verified");
-  const vlenOk = (
-    al_truthy(xaoBuiltinTypeCtorP("i64-vec"))
-      ? (
-        al_truthy(xaoBuiltinTypeCtorP("!i64-vec"))
-          ? (
-            al_truthy(xaoBuiltinTypeCtorP("f64-vec"))
-              ? (
-                al_truthy(xaoBuiltinTypeCtorP("!f64-vec"))
-                  ? (
-                    al_truthy(xaoBuiltinTypeCtorP("f32-vec"))
-                      ? (
-                        al_truthy(xaoBuiltinTypeCtorP("!f32-vec"))
-                          ? (
-                            al_truthy(xaoBuiltinTypeCtorP("i32-vec"))
-                              ? (
-                                al_truthy(xaoBuiltinTypeCtorP("!i32-vec"))
-                                  ? (
-                                    al_truthy(xaoBuiltinTypeCtorP("u8-vec"))
-                                      ? (
-                                        al_truthy(xaoBuiltinTypeCtorP("!u8-vec"))
-                                          ? (
-                                            al_truthy(xaoTypeExprPWith([sym("vec"), sym("i64"), 0n], null, null))
-                                              ? (
-                                                al_truthy(xaoTypeExprPWith([sym("vec"), sym("i64"), 4n], null, null))
-                                                  ? (
-                                                    al_truthy(xaoTypeExprPWith([sym("vec"), sym("i64"), 1048576n], null, null))
-                                                      ? (
-                                                        al_truthy(xaoTypeExprPWith([sym("vec"), sym("a"), 4n], tpA, null))
-                                                          ? (
-                                                            al_truthy(xaoTypeExprPWith([sym("vec"), [sym("i64-vec"), 4n], 8n], null, null))
-                                                              ? (
-                                                                al_truthy(xaoTypeExprPWith([sym("!vec"), sym("i64"), 0n], null, null))
-                                                                  ? (
-                                                                    al_truthy(xaoTypeExprPWith([sym("!vec"), sym("i64"), 4n], null, null))
-                                                                      ? (
-                                                                        al_truthy(xaoTypeExprPWith([sym("!vec"), sym("i64"), 1048576n], null, null))
-                                                                          ? (
-                                                                            al_truthy(xaoTypeExprPWith([sym("i64-vec"), 0n], null, null))
-                                                                              ? (
-                                                                                al_truthy(xaoTypeExprPWith([sym("i64-vec"), 4n], null, null))
-                                                                                  ? (
-                                                                                    al_truthy(xaoTypeExprPWith([sym("i64-vec"), 1048576n], null, null))
-                                                                                      ? (
-                                                                                        al_truthy(xaoTypeExprPWith([sym("!i64-vec"), 4n], null, null))
-                                                                                          ? (
-                                                                                            al_truthy(xaoTypeExprPWith([sym("f64-vec"), 8n], null, null))
-                                                                                              ? (
-                                                                                                al_truthy(xaoTypeExprPWith([sym("!f64-vec"), 8n], null, null))
-                                                                                                  ? (
-                                                                                                    al_truthy(xaoTypeExprPWith([sym("f32-vec"), 3n], null, null))
-                                                                                                      ? (
-                                                                                                        al_truthy(xaoTypeExprPWith([sym("!f32-vec"), 3n], null, null))
-                                                                                                          ? (
-                                                                                                            al_truthy(xaoTypeExprPWith([sym("i32-vec"), 2n], null, null))
-                                                                                                              ? (
-                                                                                                                al_truthy(xaoTypeExprPWith([sym("!i32-vec"), 2n], null, null))
-                                                                                                                  ? (
-                                                                                                                    al_truthy(xaoTypeExprPWith([sym("u8-vec"), 16n], null, null))
-                                                                                                                      ? (
-                                                                                                                        al_truthy(xaoTypeExprPWith([sym("!u8-vec"), 16n], null, null))
-                                                                                                                          ? (
-                                                                                                                            al_truthy(xaoTypeExprPWith([sym("list"), [sym("i64-vec"), 4n]], null, null))
-                                                                                                                              ? (
-                                                                                                                                al_truthy(xaoTypeExprPWith([sym("or"), [sym("i64-vec"), 4n], sym("str")], null, null))
-                                                                                                                                  ? (
-                                                                                                                                    al_truthy(xaoTypeExprPWith([sym("pid"), [sym("u8-vec"), 16n]], null, null))
-                                                                                                                                      ? (
-                                                                                                                                        al_truthy(xaoTypeExprPWithEff([sym("fn"), [[sym("f32-vec"), 4n]], [sym("f64-vec"), 4n], sym("!e")], null, epE, null))
-                                                                                                                                          ? (
-                                                                                                                                            (xaoTypeExprPWith([sym("i64-vec"), -1n], null, true) === null)
-                                                                                                                                              ? (
-                                                                                                                                                (xaoTypeExprPWith([sym("!i64-vec"), -1n], null, true) === null)
-                                                                                                                                                  ? (
-                                                                                                                                                    (xaoTypeExprPWith([sym("vec"), sym("i64"), -1n], null, true) === null)
-                                                                                                                                                      ? (
-                                                                                                                                                        (xaoTypeExprPWith([sym("!vec"), sym("i64"), -1n], null, true) === null)
-                                                                                                                                                          ? (
-                                                                                                                                                            (xaoTypeExprPWith([sym("f64-vec"), -5n], null, true) === null)
-                                                                                                                                                              ? (
-                                                                                                                                                                (xaoTypeExprPWith([sym("i64-vec"), 1048577n], null, true) === null)
-                                                                                                                                                                  ? (
-                                                                                                                                                                    (xaoTypeExprPWith([sym("!vec"), sym("i64"), 1048577n], null, true) === null)
-                                                                                                                                                                      ? (
-                                                                                                                                                                        (xaoTypeExprPWith([sym("u8-vec"), 1048577n], null, true) === null)
-                                                                                                                                                                          ? (
-                                                                                                                                                                            (xaoTypeExprPWith([sym("i64-vec"), 999999999999999999999999999n], null, true) === null)
-                                                                                                                                                                              ? (
-                                                                                                                                                                                (xaoTypeExprPWith([sym("i64-vec"), f64("4.0")], null, true) === null)
-                                                                                                                                                                                  ? (
-                                                                                                                                                                                    (xaoTypeExprPWith([sym("i64-vec"), [sym("%f64"), "4.0"]], null, true) === null)
-                                                                                                                                                                                      ? (
-                                                                                                                                                                                        (xaoTypeExprPWith([sym("i64-vec"), "4"], null, true) === null)
-                                                                                                                                                                                          ? (
-                                                                                                                                                                                            (xaoTypeExprPWith([sym("i64-vec"), sym("n")], null, true) === null)
-                                                                                                                                                                                              ? (
-                                                                                                                                                                                                (xaoTypeExprPWith([sym("vec"), sym("i64"), sym("str")], null, true) === null)
-                                                                                                                                                                                                  ? (
-                                                                                                                                                                                                    (xaoTypeExprPWith([sym("i64-vec")], null, true) === null)
-                                                                                                                                                                                                      ? (
-                                                                                                                                                                                                        (xaoTypeExprPWith([sym("!i64-vec")], null, true) === null)
-                                                                                                                                                                                                          ? (
-                                                                                                                                                                                                            (xaoTypeExprPWith([sym("i64-vec"), 4n, 5n], null, true) === null)
-                                                                                                                                                                                                              ? (
-                                                                                                                                                                                                                (xaoTypeExprPWith([sym("vec"), sym("i64"), 4n, 5n], null, true) === null)
-                                                                                                                                                                                                                  ? (
-                                                                                                                                                                                                                    (xaoTypeExprPWith([sym("!vec"), sym("i64"), 4n, 5n], null, true) === null)
-                                                                                                                                                                                                                      ? (
-                                                                                                                                                                                                                        (xaoTypeExprPWith([sym("list"), [sym("!i64-vec"), 4n]], null, true) === null)
-                                                                                                                                                                                                                          ? (
-                                                                                                                                                                                                                            (xaoTypeExprPWith([sym("vec"), [sym("!i64-vec"), 4n], 2n], null, true) === null)
-                                                                                                                                                                                                                              ? (
-                                                                                                                                                                                                                                (xaoTypeExprPWith([sym("vec"), [sym("!vec"), sym("i64"), 4n], 2n], null, true) === null)
-                                                                                                                                                                                                                                  ? (
-                                                                                                                                                                                                                                    (xaoTypeExprPWith([sym("or"), [sym("!i64-vec"), 4n], sym("str")], null, true) === null)
-                                                                                                                                                                                                                                      ? (
-                                                                                                                                                                                                                                        (xaoTypeExprPWith([sym("pid"), [sym("!u8-vec"), 16n]], null, true) === null)
-                                                                                                                                                                                                                                          ? (
-                                                                                                                                                                                                                                            (xaoValidLambdaFormP([sym("lambda"), [[sym("v"), [sym("!i64-vec"), 4n]]], sym("v")]) === null)
-                                                                                                                                                                                                                                              ? (
-                                                                                                                                                                                                                                                (xaoValidLambdaFormP([sym("lambda"), [sym("v")], sym("->"), [sym("!i64-vec"), 4n], sym("v")]) === null)
-                                                                                                                                                                                                                                                  ? (
-                                                                                                                                                                                                                                                    al_truthy(xaoValidLambdaFormP([sym("lambda"), [[sym("v"), [sym("i64-vec"), 4n]]], sym("->"), [sym("i64-vec"), 4n], sym("v")]))
-                                                                                                                                                                                                                                                      ? (
-                                                                                                                                                                                                                                                        (xaoPureExprP([sym("bind"), [[sym("v"), [sym("!vec"), sym("i64"), 4n]]], sym("q"), sym("v")]) === null)
-                                                                                                                                                                                                                                                          ? xaoPureExprP([sym("bind"), [[sym("v"), [sym("i64-vec"), 4n]]], sym("q"), sym("v")])
-                                                                                                                                                                                                                                                          : null
-                                                                                                                                                                                                                                                      )
-                                                                                                                                                                                                                                                      : null
-                                                                                                                                                                                                                                                  )
-                                                                                                                                                                                                                                                  : null
-                                                                                                                                                                                                                                              )
-                                                                                                                                                                                                                                              : null
-                                                                                                                                                                                                                                          )
-                                                                                                                                                                                                                                          : null
-                                                                                                                                                                                                                                      )
-                                                                                                                                                                                                                                      : null
-                                                                                                                                                                                                                                  )
-                                                                                                                                                                                                                                  : null
-                                                                                                                                                                                                                              )
-                                                                                                                                                                                                                              : null
-                                                                                                                                                                                                                          )
-                                                                                                                                                                                                                          : null
-                                                                                                                                                                                                                      )
-                                                                                                                                                                                                                      : null
-                                                                                                                                                                                                                  )
-                                                                                                                                                                                                                  : null
-                                                                                                                                                                                                              )
-                                                                                                                                                                                                              : null
-                                                                                                                                                                                                          )
-                                                                                                                                                                                                          : null
-                                                                                                                                                                                                      )
-                                                                                                                                                                                                      : null
-                                                                                                                                                                                                  )
-                                                                                                                                                                                                  : null
-                                                                                                                                                                                              )
-                                                                                                                                                                                              : null
-                                                                                                                                                                                          )
-                                                                                                                                                                                          : null
-                                                                                                                                                                                      )
-                                                                                                                                                                                      : null
-                                                                                                                                                                                  )
-                                                                                                                                                                                  : null
-                                                                                                                                                                              )
-                                                                                                                                                                              : null
-                                                                                                                                                                          )
-                                                                                                                                                                          : null
-                                                                                                                                                                      )
-                                                                                                                                                                      : null
-                                                                                                                                                                  )
-                                                                                                                                                                  : null
-                                                                                                                                                              )
-                                                                                                                                                              : null
-                                                                                                                                                          )
-                                                                                                                                                          : null
-                                                                                                                                                      )
-                                                                                                                                                      : null
-                                                                                                                                                  )
-                                                                                                                                                  : null
-                                                                                                                                              )
-                                                                                                                                              : null
-                                                                                                                                          )
-                                                                                                                                          : null
-                                                                                                                                      )
-                                                                                                                                      : null
-                                                                                                                                  )
-                                                                                                                                  : null
-                                                                                                                              )
-                                                                                                                              : null
-                                                                                                                          )
-                                                                                                                          : null
-                                                                                                                      )
-                                                                                                                      : null
-                                                                                                                  )
-                                                                                                                  : null
-                                                                                                              )
-                                                                                                              : null
-                                                                                                          )
-                                                                                                          : null
-                                                                                                      )
-                                                                                                      : null
-                                                                                                  )
-                                                                                                  : null
-                                                                                              )
-                                                                                              : null
-                                                                                          )
-                                                                                          : null
-                                                                                      )
-                                                                                      : null
-                                                                                  )
-                                                                                  : null
-                                                                              )
-                                                                              : null
-                                                                          )
-                                                                          : null
-                                                                      )
-                                                                      : null
-                                                                  )
-                                                                  : null
-                                                              )
-                                                              : null
-                                                          )
-                                                          : null
-                                                      )
-                                                      : null
-                                                  )
-                                                  : null
-                                              )
-                                              : null
-                                          )
-                                          : null
-                                      )
-                                      : null
-                                  )
-                                  : null
-                              )
-                              : null
-                          )
-                          : null
-                      )
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
-  const r3 = xaoStReport("t9b-length-indexed-vecs", vlenOk, "length-indexed vec/!vec/i64-vec/f64-vec/f32-vec/i32-vec/u8-vec validation and bounds enforced");
-  const splitOk = (
-    al_equal(xaoSplitRetRefinementWith([sym("i64-vec"), 4n], null), cons([sym("i64-vec"), 4n], null))
-      ? (
-        al_equal(xaoSplitRetRefinementWith([sym("i64-vec"), [sym("%f64"), "4.0"]], null), cons([sym("i64-vec"), [sym("%f64"), "4.0"]], null))
-          ? (
-            al_equal(xaoSplitRetRefinementWith([sym("!i64-vec"), 4n], null), cons([sym("!i64-vec"), 4n], null))
-              ? (
-                al_equal(xaoSplitRetRefinementWith([sym("f64-vec"), 8n], null), cons([sym("f64-vec"), 8n], null))
-                  ? (
-                    al_equal(xaoSplitRetRefinementWith([sym("!f64-vec"), 8n], null), cons([sym("!f64-vec"), 8n], null))
-                      ? (
-                        al_equal(xaoSplitRetRefinementWith([sym("f32-vec"), 3n], null), cons([sym("f32-vec"), 3n], null))
-                          ? (
-                            al_equal(xaoSplitRetRefinementWith([sym("i32-vec"), 2n], null), cons([sym("i32-vec"), 2n], null))
-                              ? (
-                                al_equal(xaoSplitRetRefinementWith([sym("u8-vec"), 16n], null), cons([sym("u8-vec"), 16n], null))
-                                  ? (
-                                    al_equal(xaoSplitRetRefinementWith([sym("!u8-vec"), 16n], null), cons([sym("!u8-vec"), 16n], null))
-                                      ? (
-                                        al_equal(xaoSplitRetRefinementWith([sym("vec"), sym("i64"), 4n], null), cons([sym("vec"), sym("i64"), 4n], null))
-                                          ? (
-                                            al_equal(xaoSplitRetRefinementWith([sym("!vec"), sym("i64"), 4n], null), cons([sym("!vec"), sym("i64"), 4n], null))
-                                              ? (
-                                                al_equal(xaoSplitRetRefinementWith([[sym("i64-vec"), 4n], [sym(">"), [sym("i64-vec-len"), sym("result")], 0n]], null), cons([sym("i64-vec"), 4n], [sym(">"), [sym("i64-vec-len"), sym("result")], 0n]))
-                                                  ? (
-                                                    al_equal(xaoSplitRetRefinementWith([[sym("!i64-vec"), 4n], [sym(">"), [sym("i64-vec-len"), sym("result")], 0n]], null), cons([sym("!i64-vec"), 4n], [sym(">"), [sym("i64-vec-len"), sym("result")], 0n]))
-                                                      ? (
-                                                        al_equal(xaoSplitRetRefinementWith([[sym("vec"), sym("i64"), 4n], [sym(">"), [sym("vec-len"), sym("result")], 0n]], null), cons([sym("vec"), sym("i64"), 4n], [sym(">"), [sym("vec-len"), sym("result")], 0n]))
-                                                          ? (
-                                                            al_equal(xaoSplitRetRefinementWith([sym("i64-vec"), [sym(">"), [sym("i64-vec-len"), sym("result")], 0n]], null), cons(sym("i64-vec"), [sym(">"), [sym("i64-vec-len"), sym("result")], 0n]))
-                                                              ? (
-                                                                al_equal(xaoSplitRetRefinementWithEff([sym("router"), sym("!e")], null, epE), cons([sym("router"), sym("!e")], null))
-                                                                  ? (
-                                                                    al_equal(xaoSplitRetRefinementWithEff([sym("router"), sym("!io")], null, null), cons([sym("router"), sym("!io")], null))
-                                                                      ? (
-                                                                        al_equal(xaoSplitRetRefinementWithEff([sym("router"), [sym("!io"), sym("!e")]], null, epE), cons([sym("router"), [sym("!io"), sym("!e")]], null))
-                                                                          ? (
-                                                                            al_equal(xaoSplitRetRefinementWithEff([[sym("router"), sym("!e")], [sym("not"), [sym("null"), sym("result")]]], null, epE), cons([sym("router"), sym("!e")], [sym("not"), [sym("null"), sym("result")]]))
-                                                                              ? (
-                                                                                al_equal(xaoSplitRetRefinementWithEff([sym("pipe"), sym("i64"), sym("!e")], null, epE), cons([sym("pipe"), sym("i64"), sym("!e")], null))
-                                                                                  ? (
-                                                                                    al_equal(xaoSplitRetRefinementWith([sym("option"), [sym("i64-vec"), 4n]], null), cons([sym("option"), [sym("i64-vec"), 4n]], null))
-                                                                                      ? (
-                                                                                        al_equal(xaoSplitRetRefinementWithEff([sym("option"), [sym("router"), sym("!e")]], null, epE), cons([sym("option"), [sym("router"), sym("!e")]], null))
-                                                                                          ? (
-                                                                                            al_equal(xaoSplitRetRefinementWith([sym("pid"), [sym("or"), [sym("i64-vec"), 4n], sym("str")]], null), cons([sym("pid"), [sym("or"), [sym("i64-vec"), 4n], sym("str")]], null))
-                                                                                              ? (
-                                                                                                al_equal(xaoSplitRetRefinementWith([sym("list"), [sym("or"), [sym("vec"), sym("i64"), 4n], sym("str")]], null), cons([sym("list"), [sym("or"), [sym("vec"), sym("i64"), 4n], sym("str")]], null))
-                                                                                                  ? (
-                                                                                                    (xaoUserStructRetP([sym("i64-vec"), 4n]) === null)
-                                                                                                      ? (
-                                                                                                        (xaoUserStructRetP([sym("!i64-vec"), 4n]) === null)
-                                                                                                          ? (
-                                                                                                            (xaoUserStructRetP([sym("f64-vec"), 8n]) === null)
-                                                                                                              ? (
-                                                                                                                (xaoUserStructRetP([sym("!u8-vec"), 16n]) === null)
-                                                                                                                  ? (
-                                                                                                                    (xaoUserStructRetP([sym("vec"), sym("i64"), 4n]) === null)
-                                                                                                                      ? (
-                                                                                                                        (xaoUserStructRetP([sym("!vec"), sym("i64"), 4n]) === null)
-                                                                                                                          ? (
-                                                                                                                            (xaoUserStructRetP([[sym("i64-vec"), 4n], [sym(">"), [sym("i64-vec-len"), sym("result")], 0n]]) === null)
-                                                                                                                              ? (
-                                                                                                                                al_truthy(xaoUserStructRetPWithEff([sym("router"), sym("!e")], null, epE))
-                                                                                                                                  ? (
-                                                                                                                                    al_truthy(xaoUserStructRetPWithEff([sym("pipe"), sym("i64"), sym("!e")], null, epE))
-                                                                                                                                      ? (
-                                                                                                                                        al_truthy(xaoUserStructRetPWithEff([[sym("router"), sym("!e")], [sym("not"), [sym("null"), sym("result")]]], null, epE))
-                                                                                                                                          ? (
-                                                                                                                                            al_bool((!(head(xaoParseProgram("(def f ((v (i64-vec 4))) -> (i64-vec 4) (->> v))")) === null))) &&
-                                                                                                                                            (
-                                                                                                                                              al_bool((!(head(xaoParseProgram("(def f ((v (i64-vec 4))) -> ((i64-vec 4) (> (i64-vec-len result) 0)) (->> v))")) === null))) &&
-                                                                                                                                              (
-                                                                                                                                                al_bool((head(xaoParseProgram("(def f ((v (i64-vec 4))) -> ((i64-vec 4) (->>)) v)")) === null)) &&
-                                                                                                                                                al_bool((head(xaoParseProgram("(def (f !e) ((r (Router !e))) -> ((Router !e) (->>)) !e r)")) === null))
-                                                                                                                                              )
-                                                                                                                                            )
-                                                                                                                                          )
-                                                                                                                                          : null
-                                                                                                                                      )
-                                                                                                                                      : null
-                                                                                                                                  )
-                                                                                                                                  : null
-                                                                                                                              )
-                                                                                                                              : null
-                                                                                                                          )
-                                                                                                                          : null
-                                                                                                                      )
-                                                                                                                      : null
-                                                                                                                  )
-                                                                                                                  : null
-                                                                                                              )
-                                                                                                              : null
-                                                                                                          )
-                                                                                                          : null
-                                                                                                      )
-                                                                                                      : null
-                                                                                                  )
-                                                                                                  : null
-                                                                                              )
-                                                                                              : null
-                                                                                          )
-                                                                                          : null
-                                                                                      )
-                                                                                      : null
-                                                                                  )
-                                                                                  : null
-                                                                              )
-                                                                              : null
-                                                                          )
-                                                                          : null
-                                                                      )
-                                                                      : null
-                                                                  )
-                                                                  : null
-                                                              )
-                                                              : null
-                                                          )
-                                                          : null
-                                                      )
-                                                      : null
-                                                  )
-                                                  : null
-                                              )
-                                              : null
-                                          )
-                                          : null
-                                      )
-                                      : null
-                                  )
-                                  : null
-                              )
-                              : null
-                          )
-                          : null
-                      )
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
-  const r4 = xaoStReport("t9b-ret-split-no-strip", splitOk, "-> (i64-vec 4) and -> (Router !e) preserved unsplit; true refinements and xao-user-struct-ret-p exact");
-  const rtSrc = ("(struct (Router !e) (handler (fn (i64) i64 !e)))\n" + "(defstruct (FixedBuf !e) (buf (i64-vec 4)) (cb (fn ((i64-vec 4)) (i64-vec 4) !e)))\n" + "(data (Pipe a !e) (PNone) (PStep (f (fn (a) a !e))))\n" + "(type (Handler !e) (fn (i64) i64 !e))\n" + "(type Vec4 (i64-vec 4))\n" + "(def (use-router !e) ((r (Router !e)) (h (Handler !e)) (n i64)) -> (Router !e) !e (progn (funcall h (fx+ 1 2)) r))\n" + "(def use-router-io ((r (Router !io)) (p (Pipe i64 !io)) (n i64)) -> i64 !io (fx+ n 0))\n" + "(def (use-pipe a !e) ((p (Pipe a !e)) (n i64)) -> (Pipe a !e) !e (let (((q (Pipe a !e)) p)) (progn (fx+ 2 3) q)))\n" + "(def use-v4-ret ((v (i64-vec 4)) (n i64)) -> (i64-vec 4) (progn (fx+ n 0) v))\n" + "(def use-v4 ((v (i64-vec 4)) (u (!vec i64 4)) (n i64) &rest (xs (list (u8-vec 16)))) -> ((i64-vec 4) (> (i64-vec-len result) 0)) (let (((tmp (!i64-vec 4)) (i64-vec-make 4 (fx+ n 0)))) (bind ((f (f64-vec 8))) (values (f64-vec-make 8 0.0)) (progn (funcall (lambda ((w (f32-vec 3))) -> (f32-vec 3) w) (f32-vec-make 3 0.0)) (fx* v 8) v))))\n");
-  const rtExp = ("(struct (router !e) (handler (fn (i64) i64 !e)))\n\n" + "(defstruct (fixedbuf !e) (buf (i64-vec 4)) (cb (fn ((i64-vec 4)) (i64-vec 4) !e)))\n\n" + "(data (pipe a !e) (pnone) (pstep (f (fn (a) a !e))))\n\n" + "(type (handler !e) (fn (i64) i64 !e))\n\n" + "(type vec4 (i64-vec 4))\n\n" + "(def (use-router !e) ((r (router !e)) (h (handler !e)) (n i64)) -> (router !e) !e (progn (funcall h 3) r))\n\n" + "(def use-router-io ((r (router !io)) (p (pipe i64 !io)) (n i64)) -> i64 !io n)\n\n" + "(def (use-pipe a !e) ((p (pipe a !e)) (n i64)) -> (pipe a !e) !e (let (((q (pipe a !e)) p)) (progn 5 q)))\n\n" + "(def use-v4-ret ((v (i64-vec 4)) (n i64)) -> (i64-vec 4) (progn n v))\n\n" + "(def use-v4 ((v (i64-vec 4)) (u (!vec i64 4)) (n i64) &rest (xs (list (u8-vec 16)))) -> ((i64-vec 4) (> (i64-vec-len result) 0)) (let (((tmp (!i64-vec 4)) (i64-vec-make 4 n))) (bind ((f (f64-vec 8))) (values (f64-vec-make 8 0.0)) (progn (funcall (lambda ((w (f32-vec 3))) -> (f32-vec 3) w) (f32-vec-make 3 0.0)) (fx* v 8) v))))\n");
-  const rtP1 = xaoParseProgram(rtSrc);
-  const rtE2eOk = (
-    al_truthy(head(rtP1))
-      ? (() => {
-        const [of_, _dc, rcnt, vcnt, _on, _nn] = xaoOptimizeProgram(tail(rtP1), laws, 4n, 250n);
-        const txt = xaoFormatOut(of_);
-        const rtP2 = xaoParseProgram(txt);
-        return (
-          (rcnt === vcnt)
-            ? (
-              (rcnt === 5n)
-                ? (al_equal(txt, rtExp) ? (al_truthy(head(rtP2)) ? al_equal(tail(rtP2), of_) : null) : null)
-                : null
-            )
-            : null
-        );
-      })()
-      : null
-  );
-  const negOk = (
-    al_truthy(xaoStCheckProg("t9b-neg-bad-struct-hdr-cap", "(struct (Router !io) (h (fn (i64) i64 !io)))\n(def f ((n i64)) -> i64 (fx+ n 0))\n", [
-      [
-        sym("struct"),
-        [sym("router"), sym("!io")],
-        [sym("h"), [sym("fn"), [sym("i64")], sym("i64"), sym("!io")]]
-      ],
-      [sym("def"), sym("f"), [[sym("n"), sym("i64")]], sym("->"), sym("i64"), [sym("fx+"), sym("n"), 0n]]
-    ], laws))
-      ? (
-        al_truthy(xaoStCheckProg("t9b-neg-bad-struct-undeclared-eff", "(struct (Router !e) (h (fn (i64) i64 !other)))\n(def f ((n i64)) -> i64 (fx+ n 0))\n", [
-          [
-            sym("struct"),
-            [sym("router"), sym("!e")],
-            [sym("h"), [sym("fn"), [sym("i64")], sym("i64"), sym("!other")]]
-          ],
-          [sym("def"), sym("f"), [[sym("n"), sym("i64")]], sym("->"), sym("i64"), [sym("fx+"), sym("n"), 0n]]
-        ], laws))
-          ? (
-            al_truthy(xaoStCheckProg("t9b-neg-bad-data-undeclared-eff", "(data (Pipe a !e) (PNone) (PStep (f (fn (a) a !bad))))\n(def f ((n i64)) -> i64 (fx+ n 0))\n", [
-              [
-                sym("data"),
-                [sym("pipe"), sym("a"), sym("!e")],
-                [sym("pnone")],
-                [sym("pstep"), [sym("f"), [sym("fn"), [sym("a")], sym("a"), sym("!bad")]]]
-              ],
-              [sym("def"), sym("f"), [[sym("n"), sym("i64")]], sym("->"), sym("i64"), [sym("fx+"), sym("n"), 0n]]
-            ], laws))
-              ? (
-                al_truthy(xaoStCheckProg("t9b-neg-bad-type-undeclared-eff", "(type (Handler !e) (fn (i64) i64 !bad))\n(def f ((n i64)) -> i64 (fx+ n 0))\n", [
-                  [sym("type"), [sym("handler"), sym("!e")], [sym("fn"), [sym("i64")], sym("i64"), sym("!bad")]],
-                  [sym("def"), sym("f"), [[sym("n"), sym("i64")]], sym("->"), sym("i64"), [sym("fx+"), sym("n"), 0n]]
-                ], laws))
-                  ? (
-                    al_truthy(xaoStCheckProg("t9b-neg-use-arity-mismatch", "(struct (Router !e) (h (fn (i64) i64 !e)))\n(def f ((r (Router !io !fs)) (n i64)) -> i64 (fx+ n 0))\n", [
-                      [
-                        sym("struct"),
-                        [sym("router"), sym("!e")],
-                        [sym("h"), [sym("fn"), [sym("i64")], sym("i64"), sym("!e")]]
-                      ],
-                      [
-                        sym("def"),
-                        sym("f"),
-                        [[sym("r"), [sym("router"), sym("!io"), sym("!fs")]], [sym("n"), sym("i64")]],
-                        sym("->"),
-                        sym("i64"),
-                        [sym("fx+"), sym("n"), 0n]
-                      ]
-                    ], laws))
-                      ? (
-                        al_truthy(xaoStCheckProg("t9b-neg-bad-vec-len-neg", "(def f ((v (i64-vec -1)) (n i64)) -> i64 (fx+ n 0))\n", [
-                          [
-                            sym("def"),
-                            sym("f"),
-                            [[sym("v"), [sym("i64-vec"), -1n]], [sym("n"), sym("i64")]],
-                            sym("->"),
-                            sym("i64"),
-                            [sym("fx+"), sym("n"), 0n]
-                          ]
-                        ], laws))
-                          ? (
-                            al_truthy(xaoStCheckProg("t9b-neg-bad-vec-len-over", "(def f ((n i64)) -> (u8-vec 1048577) (fx+ n 0))\n", [
-                              [
-                                sym("def"),
-                                sym("f"),
-                                [[sym("n"), sym("i64")]],
-                                sym("->"),
-                                [sym("u8-vec"), 1048577n],
-                                [sym("fx+"), sym("n"), 0n]
-                              ]
-                            ], laws))
-                              ? (
-                                al_truthy(xaoStCheckProg("t9b-neg-nested-uniq-vec-len", "(def f ((xs (list (!i64-vec 4))) (n i64)) -> i64 (fx+ n 0))\n", [
-                                  [
-                                    sym("def"),
-                                    sym("f"),
-                                    [[sym("xs"), [sym("list"), [sym("!i64-vec"), 4n]]], [sym("n"), sym("i64")]],
-                                    sym("->"),
-                                    sym("i64"),
-                                    [sym("fx+"), sym("n"), 0n]
-                                  ]
-                                ], laws))
-                                  ? (
-                                    al_truthy(xaoStCheckProg("t9b-neg-ret-union-bad-vec-len", "(def f ((n i64)) -> (pid (or (i64-vec -1) str)) (fx+ n 0))\n", [
-                                      [
-                                        sym("def"),
-                                        sym("f"),
-                                        [[sym("n"), sym("i64")]],
-                                        sym("->"),
-                                        [sym("pid"), [sym("or"), [sym("i64-vec"), -1n], sym("str")]],
-                                        [sym("fx+"), sym("n"), 0n]
-                                      ]
-                                    ], laws))
-                                      ? xaoStCheckProg("t9b-neg-ret-refined-bad-vec-len", "(def f ((n i64)) -> ((i64-vec -1) (> (i64-vec-len result) 0)) (fx+ n 0))\n", [
-                                        [
-                                          sym("def"),
-                                          sym("f"),
-                                          [[sym("n"), sym("i64")]],
-                                          sym("->"),
-                                          [[sym("i64-vec"), -1n], [sym(">"), [sym("i64-vec-len"), sym("result")], 0n]],
-                                          [sym("fx+"), sym("n"), 0n]
-                                        ]
-                                      ], laws)
-                                      : null
-                                  )
-                                  : null
-                              )
-                              : null
-                          )
-                          : null
-                      )
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
-  const r5 = xaoStReport("t9b-e2e-roundtrip-and-negatives", (al_truthy(rtE2eOk) ? negOk : null), (
-    (al_truthy(rtE2eOk) && al_truthy(negOk))
-      ? "end-to-end xao-parse-program round-trip preserved all T9B types and fail-closed negatives held"
-      : ("e2e=" + String(rtE2eOk) + " neg=" + String(negOk))
-  ));
-  const f1Ok = (
-    al_truthy(xaoStCheckProg("t9b-f1-reserved-def-t", "(def (f T) ((x T) (n i64)) -> i64 (fx+ n 0))\n", [
-      [
-        sym("def"),
-        [sym("f"), true],
-        [[sym("x"), true], [sym("n"), sym("i64")]],
-        sym("->"),
-        sym("i64"),
-        [sym("fx+"), sym("n"), 0n]
-      ]
-    ], laws))
-      ? xaoStCheckProg("t9b-f1-reserved-data-t", "(data (Pipe T !e) (PNone) (PStep (f (fn (T) T !e))))\n(def f ((n i64)) -> i64 (fx+ n 0))\n", [
-        [
-          sym("data"),
-          [sym("pipe"), true, sym("!e")],
-          [sym("pnone")],
-          [sym("pstep"), [sym("f"), [sym("fn"), [true], true, sym("!e")]]]
-        ],
-        [sym("def"), sym("f"), [[sym("n"), sym("i64")]], sym("->"), sym("i64"), [sym("fx+"), sym("n"), 0n]]
-      ], laws)
-      : null
-  );
-  const f2Src = ("(struct (Router !e) (h (fn (i64) i64 !e)))\n" + "(def (f !e) ((r (Router !e)) (n i64)) -> i64 !e (fx* (let (((w (Router !e)) r)) n) 8))\n");
-  const f2P = xaoParseProgram(f2Src);
-  const f2Lean = (
-    al_truthy(head(f2P))
-      ? (() => {
-        const [of_, sv, cr] = xaoOptimizeProgramCertEx(tail(f2P), laws, 4n, 250n, true);
-        if ((al_equal(of_, [
-            [
-              sym("struct"),
-              [sym("router"), sym("!e")],
-              [sym("h"), [sym("fn"), [sym("i64")], sym("i64"), sym("!e")]]
-            ],
-            [
-              sym("def"),
-              [sym("f"), sym("!e")],
-              [[sym("r"), [sym("router"), sym("!e")]], [sym("n"), sym("i64")]],
-              sym("->"),
-              sym("i64"),
-              sym("!e"),
-              [sym("fxshl"), [sym("let"), [[[sym("w"), [sym("router"), sym("!e")]], sym("r")]], sym("n")], 3n]
-            ]
-          ]) &&
-          (al_at(sv, 1n) === 1n) &&
-          (al_at(sv, 2n) === 1n))) {
-          return xaoEmitLeanProofText(cr, laws);
-        } else {
-          return "";
-        }
-      })()
-      : ""
-  );
-  const f2Ok = (
-    (al_len(f2Lean) > 0n)
-      ? (
-        al_truthy(xaoStrContainsP(f2Lean, "theorem opt_f_sound"))
-          ? (
-            al_truthy(xaoStrContainsP(f2Lean, "law_fxmul_8_r_sound"))
-              ? (
-                (!(al_truthy(xaoStrContainsP(f2Lean, "congrArg"))))
-                  ? xaoStLeanKernelCheckNamed("t9b-f2-lean-kernel-router-let", f2Lean, tmpDir, rulesResult)
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
-  const f3Ok = (
-    al_truthy(xaoStCheckProg("t9b-f3-alias-val-slot-eff-reject", "(type (Wrap a) (ExtBox a))\n(def f ((x (Wrap !io)) (n i64)) -> i64 (fx+ n 0))\n", [
-      [sym("type"), [sym("wrap"), sym("a")], [sym("extbox"), sym("a")]],
-      [
-        sym("def"),
-        sym("f"),
-        [[sym("x"), [sym("wrap"), sym("!io")]], [sym("n"), sym("i64")]],
-        sym("->"),
-        sym("i64"),
-        [sym("fx+"), sym("n"), 0n]
-      ]
-    ], laws))
-      ? (
-        al_truthy(xaoStCheckProg("t9b-f3-alias-unused-arg-reject", "(type (Phantom a) i64)\n(def f ((x (Phantom !io)) (n i64)) -> i64 (fx+ n 0))\n", [
-          [sym("type"), [sym("phantom"), sym("a")], sym("i64")],
-          [
-            sym("def"),
-            sym("f"),
-            [[sym("x"), [sym("phantom"), sym("!io")]], [sym("n"), sym("i64")]],
-            sym("->"),
-            sym("i64"),
-            [sym("fx+"), sym("n"), 0n]
-          ]
-        ], laws))
-          ? (
-            al_truthy(xaoStCheckProg("t9b-f3-alias-unused-bad-vec-reject", "(type (Phantom a) i64)\n(def f ((x (Phantom (i64-vec -1))) (n i64)) -> i64 (fx+ n 0))\n", [
-              [sym("type"), [sym("phantom"), sym("a")], sym("i64")],
-              [
-                sym("def"),
-                sym("f"),
-                [[sym("x"), [sym("phantom"), [sym("i64-vec"), -1n]]], [sym("n"), sym("i64")]],
-                sym("->"),
-                sym("i64"),
-                [sym("fx+"), sym("n"), 0n]
-              ]
-            ], laws))
-              ? (
-                al_truthy(xaoStCheckProg("t9b-f3-alias-union-subst-reject", "(type (Opt a) (or a nil))\n(def f ((x (Opt nil)) (n i64)) -> i64 (fx+ n 0))\n", [
-                  [sym("type"), [sym("opt"), sym("a")], [sym("or"), sym("a"), null]],
-                  [
-                    sym("def"),
-                    sym("f"),
-                    [[sym("x"), [sym("opt"), null]], [sym("n"), sym("i64")]],
-                    sym("->"),
-                    sym("i64"),
-                    [sym("fx+"), sym("n"), 0n]
-                  ]
-                ], laws))
-                  ? xaoStCheckProg("t9b-f3-alias-union-uniq-reject", "(type (U a) (or a str))\n(def f ((x (U (!vec i64))) (n i64)) -> i64 (fx+ n 0))\n", [
-                    [sym("type"), [sym("u"), sym("a")], [sym("or"), sym("a"), sym("str")]],
-                    [
-                      sym("def"),
-                      sym("f"),
-                      [[sym("x"), [sym("u"), [sym("!vec"), sym("i64")]]], [sym("n"), sym("i64")]],
-                      sym("->"),
-                      sym("i64"),
-                      [sym("fx+"), sym("n"), 0n]
-                    ]
-                  ], laws)
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
-  const f4ModPath = xaoPathJoin(tmpDir, "t9b_extmod.aln");
-  const _wF4 = writeFile(
-    f4ModPath,
-    ("(export Box Router)\n" + "(struct (Box a) (v a))\n" + "(struct (Router !e) (h (fn (i64) i64 !e)))\n" + "(struct (Priv a) (p a))\n")
-  );
-  const f4ExtBadP = xaoParseProgram(("(import t9b_extmod)\n" + "(def bad-arity ((x (t9b_extmod/Box i64 str)) (n i64)) -> i64 (fx+ n 0))\n" + "(def bad-eff ((r (t9b_extmod/Router i64)) (n i64)) -> i64 (fx+ n 0))\n" + "(def bad-priv ((p (t9b_extmod/Priv i64)) (n i64)) -> i64 (fx+ n 0))\n" + "(def good-use ((x (t9b_extmod/Box i64)) (r (Router !io)) (n i64)) -> i64 !io (fx+ n 0))\n"));
-  const f4ExtOk = (
-    al_truthy(head(f4ExtBadP))
-      ? (() => {
-        const [of_, sv, _cr] = xaoOptimizeProgramGuarded(tail(f4ExtBadP), laws, 4n, 250n, null, tmpDir);
-        return (
-          al_bool((al_at(sv, 1n) === 1n)) &&
-          al_equal(of_, [
-            [sym("import"), sym("t9b_extmod")],
-            [
-              sym("def"),
-              sym("bad-arity"),
-              [[sym("x"), [sym("t9b_extmod/box"), sym("i64"), sym("str")]], [sym("n"), sym("i64")]],
-              sym("->"),
-              sym("i64"),
-              [sym("fx+"), sym("n"), 0n]
-            ],
-            [
-              sym("def"),
-              sym("bad-eff"),
-              [[sym("r"), [sym("t9b_extmod/router"), sym("i64")]], [sym("n"), sym("i64")]],
-              sym("->"),
-              sym("i64"),
-              [sym("fx+"), sym("n"), 0n]
-            ],
-            [
-              sym("def"),
-              sym("bad-priv"),
-              [[sym("p"), [sym("t9b_extmod/priv"), sym("i64")]], [sym("n"), sym("i64")]],
-              sym("->"),
-              sym("i64"),
-              [sym("fx+"), sym("n"), 0n]
-            ],
-            [
-              sym("def"),
-              sym("good-use"),
-              [
-                [sym("x"), [sym("t9b_extmod/box"), sym("i64")]],
-                [sym("r"), [sym("router"), sym("!io")]],
-                [sym("n"), sym("i64")]
-              ],
-              sym("->"),
-              sym("i64"),
-              sym("!io"),
-              sym("n")
-            ]
-          ])
-        );
-      })()
-      : null
-  );
-  const f4WrapPath = xaoPathJoin(tmpDir, "t9b_wrapmod.aln");
-  const _wF4w = writeFile(
-    f4WrapPath,
-    ("(module t9b_wrapmod\n" + "  (export SupNotice SupCtl WrapBox)\n" + "  (type PrivId sym)\n" + "  (type SupNotice (list (or sym PrivId)))\n" + "  (type SupCtl (or sym (pid SupNotice)))\n" + "  (struct (WrapBox a) (v a)))\n")
-  );
-  const f4WrapP = xaoParseProgram(("(module client_mod\n" + "  (import t9b_wrapmod :as sup)\n" + "  (type WsSupCmd sup/SupCtl)\n" + "  (type WsSupNotice sup/SupNotice)\n" + "  (struct WsServer (sup (pid WsSupCmd)))\n" + "  (def- step ((t-idx i64) (w !i64-vec)) -> i64-vec (progn (fx* t-idx 4) w))\n" + "  (def bad-arity ((x (sup/WrapBox i64 str)) (n i64)) -> i64 (fx+ n 0))\n" + "  (def bad-priv ((x sup/PrivId) (n i64)) -> i64 (fx+ n 0)))\n"));
-  const f4WrapOk = (
-    al_truthy(head(f4WrapP))
-      ? (() => {
-        const [of_, sv, _cr] = xaoOptimizeProgramGuarded(tail(f4WrapP), laws, 4n, 250n, null, tmpDir);
-        return (
-          al_bool((al_at(sv, 1n) === 1n)) &&
-          al_equal(of_, [
-            [
-              sym("module"),
-              sym("client_mod"),
-              [sym("import"), sym("t9b_wrapmod"), sym(":as"), sym("sup")],
-              [sym("type"), sym("wssupcmd"), sym("sup/supctl")],
-              [sym("type"), sym("wssupnotice"), sym("sup/supnotice")],
-              [sym("struct"), sym("wsserver"), [sym("sup"), [sym("pid"), sym("wssupcmd")]]],
-              [
-                sym("def-"),
-                sym("step"),
-                [[sym("t-idx"), sym("i64")], [sym("w"), sym("!i64-vec")]],
-                sym("->"),
-                sym("i64-vec"),
-                [sym("progn"), [sym("fxshl"), sym("t-idx"), 2n], sym("w")]
-              ],
-              [
-                sym("def"),
-                sym("bad-arity"),
-                [[sym("x"), [sym("sup/wrapbox"), sym("i64"), sym("str")]], [sym("n"), sym("i64")]],
-                sym("->"),
-                sym("i64"),
-                [sym("fx+"), sym("n"), 0n]
-              ],
-              [
-                sym("def"),
-                sym("bad-priv"),
-                [[sym("x"), sym("sup/privid")], [sym("n"), sym("i64")]],
-                sym("->"),
-                sym("i64"),
-                [sym("fx+"), sym("n"), 0n]
-              ]
-            ]
-          ])
-        );
-      })()
-      : null
-  );
-  const f4Ok = (
-    al_truthy(f4ExtOk)
-      ? (
-        al_truthy(f4WrapOk)
-          ? (
-            al_truthy(xaoStCheckProg("t9b-f4-infile-mod-arity-reject", "(module M (export Box) (struct (Box a) (v a)))\n(import M)\n(def bad ((x (M/Box i64 str)) (n i64)) -> i64 (fx+ n 0))\n(def ok ((x (M/Box i64)) (n i64)) -> i64 (fx+ n 0))\n", [
-              [
-                sym("module"),
-                sym("m"),
-                [sym("export"), sym("box")],
-                [sym("struct"), [sym("box"), sym("a")], [sym("v"), sym("a")]]
-              ],
-              [sym("import"), sym("m")],
-              [
-                sym("def"),
-                sym("bad"),
-                [[sym("x"), [sym("m/box"), sym("i64"), sym("str")]], [sym("n"), sym("i64")]],
-                sym("->"),
-                sym("i64"),
-                [sym("fx+"), sym("n"), 0n]
-              ],
-              [
-                sym("def"),
-                sym("ok"),
-                [[sym("x"), [sym("m/box"), sym("i64")]], [sym("n"), sym("i64")]],
-                sym("->"),
-                sym("i64"),
-                sym("n")
-              ]
-            ], laws))
-              ? xaoStCheckProg("t9b-f4-unknown-qual-reject", "(def bad ((x (Unknown/Box i64)) (n i64)) -> i64 (fx+ n 0))\n", [
-                [
-                  sym("def"),
-                  sym("bad"),
-                  [[sym("x"), [sym("unknown/box"), sym("i64")]], [sym("n"), sym("i64")]],
-                  sym("->"),
-                  sym("i64"),
-                  [sym("fx+"), sym("n"), 0n]
-                ]
-              ], laws)
-              : null
-          )
-          : null
-      )
-      : null
-  );
-  const f5Ok = (
-    al_truthy(xaoStCheckProg("t9b-f5-float-len-no-split", "(def f ((x i64)) -> (i64-vec 4.0) (fx+ x 0))\n", [
-      [
-        sym("def"),
-        sym("f"),
-        [[sym("x"), sym("i64")]],
-        sym("->"),
-        [sym("i64-vec"), [sym("%f64"), "4.0"]],
-        [sym("fx+"), sym("x"), 0n]
-      ]
-    ], laws))
-      ? xaoStCheckProg("t9b-f5-float-ref-no-split", "(def f ((x i64)) -> (i64 4.0) (fx+ x 0))\n", [
-        [
-          sym("def"),
-          sym("f"),
-          [[sym("x"), sym("i64")]],
-          sym("->"),
-          [sym("i64"), [sym("%f64"), "4.0"]],
-          [sym("fx+"), sym("x"), 0n]
-        ]
-      ], laws)
-      : null
-  );
-  const f6Ok = xaoStCheckProg("t9b-f6-nested-alias-cycle-restore", "(type (Box a) (list a))\n(struct Grid (rows (Box (Box i64))))\n(def f ((n i64)) -> i64 (fx+ n 0))\n", [
-    [sym("type"), [sym("box"), sym("a")], [sym("list"), sym("a")]],
-    [sym("struct"), sym("grid"), [sym("rows"), [sym("box"), [sym("box"), sym("i64")]]]],
-    [sym("def"), sym("f"), [[sym("n"), sym("i64")]], sym("->"), sym("i64"), sym("n")]
-  ], laws);
-  const f7Ok = (
-    al_truthy(xaoStCheckProg("t9b-f7-legacy-nil-field-ok", "(data Choice (One (x nil)) (Two))\n(def f ((n i64)) -> i64 (fx+ n 0))\n", [
-      [sym("data"), sym("choice"), [sym("one"), [sym("x"), null]], [sym("two")]],
-      [sym("def"), sym("f"), [[sym("n"), sym("i64")]], sym("->"), sym("i64"), sym("n")]
-    ], laws))
-      ? (
-        al_truthy(xaoStCheckProg("t9b-f7-unique-struct-field-reject", "(struct S (v (!vec i64)))\n(def f ((n i64)) -> i64 (fx+ n 0))\n", [
-          [sym("struct"), sym("s"), [sym("v"), [sym("!vec"), sym("i64")]]],
-          [sym("def"), sym("f"), [[sym("n"), sym("i64")]], sym("->"), sym("i64"), [sym("fx+"), sym("n"), 0n]]
-        ], laws))
-          ? (
-            al_truthy(xaoStCheckProg("t9b-f7-dup-decl-reject", "(struct S (x i64))\n(struct S (y str))\n(def f ((n i64)) -> i64 (fx+ n 0))\n", [
-              [sym("struct"), sym("s"), [sym("x"), sym("i64")]],
-              [sym("struct"), sym("s"), [sym("y"), sym("str")]],
-              [sym("def"), sym("f"), [[sym("n"), sym("i64")]], sym("->"), sym("i64"), [sym("fx+"), sym("n"), 0n]]
-            ], laws))
-              ? (
-                al_truthy(xaoStCheckProg("t9b-f7-dup-field-reject", "(struct S (x i64) (x str))\n(def f ((n i64)) -> i64 (fx+ n 0))\n", [
-                  [sym("struct"), sym("s"), [sym("x"), sym("i64")], [sym("x"), sym("str")]],
-                  [sym("def"), sym("f"), [[sym("n"), sym("i64")]], sym("->"), sym("i64"), [sym("fx+"), sym("n"), 0n]]
-                ], laws))
-                  ? xaoStCheckProg("t9b-f7-dup-variant-reject", "(data D (A) (A))\n(def f ((n i64)) -> i64 (fx+ n 0))\n", [
-                    [sym("data"), sym("d"), [sym("a")], [sym("a")]],
-                    [sym("def"), sym("f"), [[sym("n"), sym("i64")]], sym("->"), sym("i64"), [sym("fx+"), sym("n"), 0n]]
-                  ], laws)
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
-  const f8Ok = xaoStCheckProg("t9b-f8-user-fn-i64-vec-ret-split", "(def i64-vec ((k i64)) -> bool nil)\n(def f ((x any) (n i64)) -> (list (or (i64-vec 4) (futurep x))) (list (fx+ n 0)))\n", [
-    [sym("def"), sym("i64-vec"), [[sym("k"), sym("i64")]], sym("->"), sym("bool"), null],
-    [
-      sym("def"),
-      sym("f"),
-      [[sym("x"), sym("any")], [sym("n"), sym("i64")]],
-      sym("->"),
-      [sym("list"), [sym("or"), [sym("i64-vec"), 4n], [sym("futurep"), sym("x")]]],
-      [sym("list"), sym("n")]
-    ]
-  ], laws);
-  const r6 = xaoStReport("t9b-adversarial-regressions-f1-f8", (
-    al_truthy(f1Ok)
-      ? (
-        al_truthy(f2Ok)
-          ? (
-            al_truthy(f3Ok)
-              ? (
-                al_truthy(f4Ok)
-                  ? (al_truthy(f5Ok) ? (al_truthy(f6Ok) ? (al_truthy(f7Ok) ? f8Ok : null) : null) : null)
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  ), (
-    (al_truthy(f1Ok) &&
-      al_truthy(f2Ok) &&
-      al_truthy(f3Ok) &&
-      al_truthy(f4Ok) &&
-      al_truthy(f5Ok) &&
-      al_truthy(f6Ok) &&
-      al_truthy(f7Ok) &&
-      al_truthy(f8Ok))
-      ? "all 8 adversarial review findings (F1..F8) verified including live Lean 4 kernel check"
-      : ("f1=" + String(f1Ok) + " f2=" + String(f2Ok) + " f3=" + String(f3Ok) + " f4=" + String(f4Ok) + " f5=" + String(f5Ok) + " f6=" + String(f6Ok) + " f7=" + String(f7Ok) + " f8=" + String(f8Ok))
-  ));
-  return (
-    al_truthy(r1)
-      ? (
-        al_truthy(r2)
-          ? (al_truthy(r3) ? (al_truthy(r4) ? (al_truthy(r5) ? r6 : null) : null) : null)
-          : null
-      )
-      : null
-  );
-}
-
 /** Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory. */
 /** @caps (!io !fs !exec !try) */
 function xaoRunSelfTestIn(tmpDir) {
@@ -21506,7 +19294,7 @@ function xaoRunSelfTestIn(tmpDir) {
       [[sym("x"), sym("i64")], [sym("k"), sym("symbol")]],
       [sym("match"), sym("k"), [sym("quote"), [sym("setq"), sym("x"), "boom"], [sym("+"), sym("x"), 0n]]]
     ]
-  ], laws), xaoStTestMacroGuardAndLaws(laws), xaoStTestR5R4Soundness(laws, tmpDir), xaoStTestW2c(laws, tmpDir), xaoStTestN07ImportSoundness(laws, tmpDir), xaoStTestT7(laws, tmpDir), xaoStTestSyntaxSlots(laws, tmpDir), xaoStTestMacroGuard2(laws, tmpDir), xaoStTestRedteamFixes(laws, tmpDir), xaoStTestR2Fixes(laws, tmpDir), xaoStTestR3Root(laws, tmpDir, rulesResult), xaoStTestOptE2e(laws, tmpDir), xaoStTestOptE2eLean(laws, tmpDir, rulesResult), xaoStTestW8Fixes(laws, tmpDir), xaoStTestT9a(laws, tmpDir), xaoStTestT9b(laws, tmpDir, rulesResult), (() => {
+  ], laws), xaoStTestMacroGuardAndLaws(laws), xaoStTestR5R4Soundness(laws, tmpDir), xaoStTestW2c(laws, tmpDir), xaoStTestN07ImportSoundness(laws, tmpDir), xaoStTestT7(laws, tmpDir), xaoStTestSyntaxSlots(laws, tmpDir), xaoStTestMacroGuard2(laws, tmpDir), xaoStTestRedteamFixes(laws, tmpDir), xaoStTestR2Fixes(laws, tmpDir), xaoStTestR3Root(laws, tmpDir, rulesResult), xaoStTestOptE2e(laws, tmpDir), xaoStTestOptE2eLean(laws, tmpDir, rulesResult), xaoStTestW8Fixes(laws, tmpDir), xaoStTestT9a(laws, tmpDir), (() => {
     const badVer = xaoVerifyOneStepCtx([sym("->>"), 5n, [sym("-"), sym("x"), 0n]], [sym("->>"), 5n, sym("x")], "sub_zero_r", 0n, xaoBuildLawMap(laws), new Map(), new Map(), mapPut(new Map(), sym("x"), true));
     print(("  [" + ((badVer === null) ? "PASS" : "FAIL") + "] thread-last-verify-reject"));
     return al_bool((badVer === null));
@@ -21881,33 +19669,11 @@ function xaoMgFindModFile(roots, rawName, mname) {
   return xaoMgFindModInRoots(roots, rel1, rel2);
 }
 
-/** Collect exported type declarations from an external imported module file (wrapped or bare) into `mod-tdecls`, returning `(ok-p . updated-mod-tdecls)`. */
-// local
-/** @param {readonly unknown[]} extForms @param {string} mname */
-function xaoCollectExtModTdecls(extForms, mname, modTdecls) {
-  const ar = xaoCollectAndValidateAliasesWith(extForms, new Map(), modTdecls);
-  if ((al_at(ar, 0n) === null)) {
-    return cons(null, modTdecls);
-  } else {
-    const al = al_at(ar, 1n);
-    const mt1 = al_at(ar, 2n);
-    const seen = al_at(ar, 3n);
-    if (al_truthy(xaoHasTopModuleP(extForms, mname))) {
-      return cons(true, mt1);
-    } else {
-      const er = xaoCollectModBodyExps(extForms, new Map(), null);
-      const exptm = xaoProjectExportedTdeclsLoop(mapKeys(seen), al, head(er), tail(er), new Map());
-      return cons(true, mapPut(mt1, mname, exptm));
-    }
-  }
-}
-
-/** Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, visited paths, and exported module type declarations. */
-// local
-/** @param {readonly unknown[]} imps @param {readonly unknown[]} forms @param {XaoStrList} searchRoots @param {XaoSymSet} m @param {boolean} unres @param {XaoModExports} modExps @param {XaoShadowSet} extTop @param {boolean} extStrict @param {XaoStrSet} visited @caps (!fs-ro !try) @returns {[XaoSymSet, boolean, XaoModExports, XaoShadowSet, boolean, XaoStrSet, unknown]} */
-function xaoMgImportLoopT(imps, forms, searchRoots, m, unres, modExps, extTop, extStrict, visited, modTdecls) {
+/** Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, and visited paths. */
+/** @param {readonly unknown[]} imps @param {readonly unknown[]} forms @param {XaoStrList} searchRoots @param {XaoSymSet} m @param {boolean} unres @param {XaoModExports} modExps @param {XaoShadowSet} extTop @param {boolean} extStrict @param {XaoStrSet} visited @caps (!fs-ro !try) @returns {[XaoSymSet, boolean, XaoModExports, XaoShadowSet, boolean, XaoStrSet]} */
+function xaoMgImportLoop(imps, forms, searchRoots, m, unres, modExps, extTop, extStrict, visited) {
   if ((imps === null)) {
-    return [m, unres, modExps, extTop, extStrict, visited, modTdecls];
+    return [m, unres, modExps, extTop, extStrict, visited];
   } else {
     const imp = head(imps);
     const rawName = ((pairp(tail(imp)) && symbolp(head(tail(imp)))) ? String(head(tail(imp))) : null);
@@ -21920,14 +19686,14 @@ function xaoMgImportLoopT(imps, forms, searchRoots, m, unres, modExps, extTop, e
     const optsOk = al_at(opts, 0n);
     const alias = al_at(opts, 1n);
     if (((rawName === null) || (optsOk === null) || (!al_truthy(xaoValidModNameP(rawName))))) {
-      return xaoMgImportLoopT(tail(imps), forms, searchRoots, m, true, modExps, extTop, extStrict, visited, modTdecls);
+      return xaoMgImportLoop(tail(imps), forms, searchRoots, m, true, modExps, extTop, extStrict, visited);
     } else if (al_truthy(xaoMgInFileModuleP(forms, mname))) {
       const m1 = xaoMgCollectInFileMod(forms, mname, alias, m);
-      return xaoMgImportLoopT(tail(imps), forms, searchRoots, m1, unres, modExps, extTop, extStrict, visited, modTdecls);
+      return xaoMgImportLoop(tail(imps), forms, searchRoots, m1, unres, modExps, extTop, extStrict, visited);
     } else {
       const path = xaoMgFindModFile(searchRoots, rawName, mname);
       if (((path === null) || al_eq(path, sym("err")))) {
-        return xaoMgImportLoopT(tail(imps), forms, searchRoots, m, true, modExps, extTop, extStrict, visited, modTdecls);
+        return xaoMgImportLoop(tail(imps), forms, searchRoots, m, true, modExps, extTop, extStrict, visited);
       } else {
         const rd = xaTry(
           (() => {
@@ -21935,43 +19701,35 @@ function xaoMgImportLoopT(imps, forms, searchRoots, m, unres, modExps, extTop, e
           })
         );
         if ((!(al_eq(al_at(rd, 0n), sym("ok"))))) {
-          return xaoMgImportLoopT(tail(imps), forms, searchRoots, m, true, modExps, extTop, extStrict, visited, modTdecls);
+          return xaoMgImportLoop(tail(imps), forms, searchRoots, m, true, modExps, extTop, extStrict, visited);
         } else {
           const pr = xaoParseProgramRaw(al_at(rd, 1n));
           if ((head(pr) === null)) {
-            return xaoMgImportLoopT(tail(imps), forms, searchRoots, m, true, modExps, extTop, extStrict, visited, modTdecls);
+            return xaoMgImportLoop(tail(imps), forms, searchRoots, m, true, modExps, extTop, extStrict, visited);
           } else {
             const extForms = tail(pr);
             const m1 = xaoMgCollect(extForms, mname, alias, m);
             if (visited.has(path)) {
-              return xaoMgImportLoopT(tail(imps), forms, searchRoots, m1, unres, modExps, extTop, extStrict, visited, modTdecls);
+              return xaoMgImportLoop(tail(imps), forms, searchRoots, m1, unres, modExps, extTop, extStrict, visited);
             } else if ((al_len(visited) >= 256n)) {
-              return xaoMgImportLoopT(tail(imps), forms, searchRoots, m1, true, modExps, extTop, extStrict, visited, modTdecls);
+              return xaoMgImportLoop(tail(imps), forms, searchRoots, m1, true, modExps, extTop, extStrict, visited);
             } else {
               const vis1 = mapPut(visited, path, true);
               const subImps = xaoMgImports(extForms, null);
-              const [m2, unres2, me2, et2, es2, vis2, mt2] = xaoMgImportLoopT(subImps, extForms, searchRoots, m1, unres, modExps, extTop, extStrict, vis1, modTdecls);
+              const [m2, unres2, me2, et2, es2, vis2] = xaoMgImportLoop(subImps, extForms, searchRoots, m1, unres, modExps, extTop, extStrict, vis1);
               const me3 = xaoCollectExtModExports(extForms, mname, me2);
               const scExt = xaoMgScanToplevel(extForms, es2, m2);
-              const mtr = xaoCollectExtModTdecls(extForms, mname, mt2);
-              const es3 = al_or(head(scExt), () => al_bool((head(mtr) === null)));
+              const es3 = head(scExt);
               const m3 = tail(scExt);
               const etLocal = xaoApplyImportsInBody(extForms, me3, xaoCollectTopShadow(extForms, new Map()));
               const et3 = xaoShadowMerge(et2, etLocal);
-              return xaoMgImportLoopT(tail(imps), forms, searchRoots, m3, unres2, me3, et3, es3, vis2, tail(mtr));
+              return xaoMgImportLoop(tail(imps), forms, searchRoots, m3, unres2, me3, et3, es3, vis2);
             }
           }
         }
       }
     }
   }
-}
-
-/** Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, and visited paths. */
-/** @param {readonly unknown[]} imps @param {readonly unknown[]} forms @param {XaoStrList} searchRoots @param {XaoSymSet} m @param {boolean} unres @param {XaoModExports} modExps @param {XaoShadowSet} extTop @param {boolean} extStrict @param {XaoStrSet} visited @caps (!fs-ro !try) @returns {[XaoSymSet, boolean, XaoModExports, XaoShadowSet, boolean, XaoStrSet]} */
-function xaoMgImportLoop(imps, forms, searchRoots, m, unres, modExps, extTop, extStrict, visited) {
-  const [m1, u1, me1, et1, es1, vis1, _mt1] = xaoMgImportLoopT(imps, forms, searchRoots, m, unres, modExps, extTop, extStrict, visited, new Map());
-  return [m1, u1, me1, et1, es1, vis1];
 }
 
 /**
@@ -22223,14 +19981,14 @@ function xaoCountDefuns(forms, acc) {
 
 /**
  * Resolve imports across dir and repeatable lib-dirs once for the guard and the ->> check:
- * #(macros unresolved-p mod-exports ext-top-shadow ext-strict-p mod-tdecls).
+ * #(macros unresolved-p mod-exports ext-top-shadow ext-strict-p).
  */
 /** @param {readonly unknown[]} forms @param {string} dir @param {XaoStrList} libDirs @caps (!fs-ro !try) @returns {readonly unknown[]} */
 function xaoMgResolve(forms, dir, libDirs) {
   const m0 = xaoMgCollect(forms, null, null, new Map());
   const me0 = xaoCollectModExportsWithImps(forms, xaoCollectModExports(forms, new Map()));
-  const [m1, unres, modExps, extTop, extStrict, _vis, modTdecls] = xaoMgImportLoopT(xaoMgImports(forms, null), forms, cons(dir, libDirs), m0, null, me0, new Map(), null, new Map(), new Map());
-  return [m1, unres, modExps, extTop, extStrict, modTdecls];
+  const [m1, unres, modExps, extTop, extStrict, _vis] = xaoMgImportLoop(xaoMgImports(forms, null), forms, cons(dir, libDirs), m0, null, me0, new Map(), null, new Map());
+  return [m1, unres, modExps, extTop, extStrict];
 }
 
 /** Fail-closed result: every form kept verbatim, defuns counted, rewritten=0 verified=0, no Lean certificate records. */
@@ -22256,17 +20014,16 @@ function xaoOptimizeProgramGuardedRes(forms, laws, maxIters, nodeCap, requireLea
       return xaoGuardKeepAll(forms);
     } else {
       const modExps1 = xaoCollectModExportsWithImps(forms, al_at(res, 2n));
-      const modTdecls = ((al_len(res) > 5n) ? al_at(res, 5n) : new Map());
       const top0 = xaoShadowMerge(al_at(res, 3n), xaoCollectTopShadow(forms, new Map()));
       const shadow = xaoApplyImportsInBody(forms, modExps1, top0);
       if ((al_len(macros) === 0n)) {
-        return xaoOptimizeProgramCertWithShadowExT(forms, laws, maxIters, nodeCap, requireLeanCert, shadow, modExps1, modTdecls);
+        return xaoOptimizeProgramCertWithShadowEx(forms, laws, maxIters, nodeCap, requireLeanCert, shadow, modExps1);
       } else {
         const [pforms, n] = xaoMgProtectLoop(forms, macros, null, 0n);
         if ((n === 0n)) {
-          return xaoOptimizeProgramCertWithShadowExT(forms, laws, maxIters, nodeCap, requireLeanCert, shadow, modExps1, modTdecls);
+          return xaoOptimizeProgramCertWithShadowEx(forms, laws, maxIters, nodeCap, requireLeanCert, shadow, modExps1);
         } else {
-          const [oforms, sv, crecs] = xaoOptimizeProgramCertWithShadowExT(pforms, laws, maxIters, nodeCap, requireLeanCert, shadow, modExps1, modTdecls);
+          const [oforms, sv, crecs] = xaoOptimizeProgramCertWithShadowEx(pforms, laws, maxIters, nodeCap, requireLeanCert, shadow, modExps1);
           const rr = xaoMgRestoreLoop(forms, oforms, macros, null);
           if ((head(rr) === null)) {
             return xaoGuardKeepAll(forms);

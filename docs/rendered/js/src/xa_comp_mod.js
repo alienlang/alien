@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 877 fns, 0 structs | 107 effectful]
+// [Alien pure view (js) | 875 fns, 0 structs | 107 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4968,60 +4968,19 @@ function xaXifParamsTypedP(ps) {
 }
 
 /**
- * True for the head of a Wave-T9B length-indexed typed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
- * its `!`-unique spelling. The plain `(vec T N)` form is headed by `vec`, which every caller already treats as
- * a parameterized container.
- */
-function xaXifLenvecHeadP(hs) {
-  return (
-    al_equal(hs, "f64-vec") ||
-    (
-      al_equal(hs, "i64-vec") ||
-      (
-        al_equal(hs, "f32-vec") ||
-        (
-          al_equal(hs, "i32-vec") ||
-          (
-            al_equal(hs, "u8-vec") ||
-            (
-              al_equal(hs, "!f64-vec") ||
-              (
-                al_equal(hs, "!i64-vec") ||
-                (al_equal(hs, "!f32-vec") || (al_equal(hs, "!i32-vec") || al_equal(hs, "!u8-vec")))
-              )
-            )
-          )
-        )
-      )
-    )
-  );
-}
-
-/**
- * True for a fixed length index inside a type application: a non-negative integer literal, never a refinement
- * predicate, so `-> (f64-vec 16)` and `-> (vec i64 4)` survive an XIF1 round trip with their length intact.
- */
-function xaXifLenIndexP(x) {
-  return (numberp(x) && (al_bool((f64p(x) === null)) && al_bool((x >= 0n))));
-}
-
-/**
  * Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
  * `(or ...)` joins the compound type heads that are never a refinement, so a union return type survives the
  * round trip; `(pid M)` needs no entry because its module argument is a bare symbol, and adding one would stop
  * a genuine `(pid (not (null result)))` refinement from being stripped. A nested union argument
  * (`(list (or i64 str))`, `(pid (or i64 str))`) is a type too: `or` heads both a union and a refinement
- * predicate, and only the predicate mentions `result`. A length-indexed `(f64-vec 16)` .. `(u8-vec 16)` is a
- * type as well: its argument is a fixed-length integer literal, so it is never read as a refinement, while a
- * genuine refinement on such a return (`((f64-vec 16) (pred result))`) still strips to `(f64-vec 16)`.
+ * predicate, and only the predicate mentions `result`.
  */
 function xaXifStripRetRef(rawret, fntpset) {
   if ((pairp(rawret) &&
     al_truthy(xaProperListP(rawret)) &&
     pairp(tail(rawret)) &&
     (tail(tail(rawret)) === null) &&
-    pairp(nth(1n, rawret)) &&
-    (xaXifLenIndexP(nth(1n, rawret)) === null))) {
+    pairp(nth(1n, rawret)))) {
     const t0 = head(rawret);
     const p0 = nth(1n, rawret);
     const resIsTp = (al_bool((!(fntpset === null))) && al_bool((!(xaSbHasP("result", fntpset) === null))));
@@ -5613,12 +5572,7 @@ function xaXifRecordXu(name, pu, mod) {
   }
 }
 
-/**
- * Check whether any raw type expression in worklist `stk` uses a parameterized container or generic type.
- * A Wave-T9B length-indexed vector (`(f64-vec 16)` .. `(u8-vec 16)`, and their `!`-unique spellings) counts:
- * its fixed length is part of the signature a sibling unit must see, so the raw form has to be recorded.
- * `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head.
- */
+/** Check whether any raw type expression in worklist `stk` uses a parameterized container or generic type. */
 function xaXifRawHasParamP(stk, stypes) {
   if ((stk === null)) {
     return null;
@@ -5640,8 +5594,6 @@ function xaXifRawHasParamP(stk, stypes) {
         al_equal(hs, "tuple") ||
         al_equal(hs, "future") ||
         al_equal(hs, "values"))) {
-        return true;
-      } else if (al_truthy(xaXifLenvecHeadP(hs))) {
         return true;
       } else if (al_equal(hs, "struct")) {
         return xaXifRawHasParamP(rem, stypes);

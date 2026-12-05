@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9B Feature 2: a store at a provably trapping constant index is rejected as well.
-(def bad ((v (u8-vec 2))) -> (u8-vec 2) (u8-vec-set v 2 1))
-
-(def main () -> i64 0)
