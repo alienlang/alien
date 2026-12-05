@@ -3425,6 +3425,27 @@ xa_air_rt_pal_compat_routines() ->
         ],
         [
             routine,
+            "rt_pal_waitid_exited_nowait_nohang",
+            [[pid, i64], [si, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let',
+                        [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "waitid", 0, 1, pid, si, 37]]]]],
+                        ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                        [ret, 0]
+                    ]
+                ],
+                [portable, [ret, -38]]
+            ]
+        ],
+        [
+            routine,
             "rt_pal_sys_kill",
             [[pid, i64], [sig, i64]],
             '->',

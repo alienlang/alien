@@ -712,201 +712,240 @@ pub mod acr_tls {
     /// Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p.
     pub type Field = [i64; 15];
 
+    /// Emit n unrolled 15-limb radix-2^17 carry passes folding 2^255 -> 19, then pack into a Field vector.
+    // macro
+    pub fn fp_reduce_passes(n: Val) -> Val {
+        let limb = (|i| {
+            string_to_symbol(concat("v", i.to_string()))
+        });
+        let add_pass = (|self_, i, acc| {
+            if (i >= 15) {
+                cons(vec![sym("v0"), vec![sym("fx+"), sym("v0"), vec![sym("fx*"), sym("c"), 19]]], acc)
+            } else {
+                let v = limb(i);
+                let acc1 = (if (i == 0) { acc } else { cons(vec![v, vec![sym("fx+"), v, sym("c")]], acc) });
+                let acc2 = cons(vec![sym("c"), vec![sym("fxshr"), v, 17]], acc1);
+                let acc3 = cons(vec![v, vec![sym("fxand"), v, 131071]], acc2);
+                self_(self_, (i + 1), acc3)
+            }
+        });
+        let passes = (|self_, p, acc| {
+            if (p >= n) {
+                acc
+            } else {
+                self_(self_, (p + 1), add_pass(add_pass, 0, acc))
+            }
+        });
+        let limbs = (|self_, i, acc| {
+            if (i < 0) {
+                acc
+            } else {
+                self_(self_, (i - 1), cons(limb(i), acc))
+            }
+        });
+        let bnds = reverse(
+            cons(
+                vec![
+                    vec![sym("r"), vec![sym("!i64-vec"), 15]],
+                    vec![sym("i64-vec-from-list"), cons(sym("list"), limbs(limbs, 14, None))]
+                ],
+                passes(passes, 0, None)
+            )
+        );
+        vec![sym("let*"), bnds, sym("r")]
+    }
+
+    /// Emit a 15-limb fp-reduce call applying binary op to corresponding limbs of a and b.
+    // macro
+    pub fn fp_binop_reduce(op: Val, a: Val, b: Val) -> Val {
+        let go = (|self_, i, acc| {
+            if (i < 0) {
+                cons(sym("fp-reduce"), acc)
+            } else {
+                self_(self_, (i - 1), cons(vec![op, vec![sym("i64-vec-ref"), a, i], vec![sym("i64-vec-ref"), b, i]], acc))
+            }
+        });
+        go(go, 14, None)
+    }
+
+    /// Emit a 15-limb fp-reduce call scaling each limb of a by constant or scalar k.
+    // macro
+    pub fn fp_scale_reduce(a: Val, k: Val) -> Val {
+        let go = (|self_, i, acc| {
+            if (i < 0) {
+                cons(sym("fp-reduce"), acc)
+            } else {
+                self_(self_, (i - 1), cons(vec![sym("fx*"), k, vec![sym("i64-vec-ref"), a, i]], acc))
+            }
+        });
+        go(go, 14, None)
+    }
+
+    /// Emit a 15-limb masked selection packed into a Field vector.
+    // macro
+    pub fn fp_select_limbs(a: Val, b: Val, mask: Val) -> Val {
+        let go = (|self_, i, acc| {
+            if (i < 0) {
+                vec![sym("i64-vec-from-list"), cons(sym("list"), acc)]
+            } else {
+                self_(self_, (i - 1), cons(vec![sym("fp-select-limb"), a, b, mask, i], acc))
+            }
+        });
+        go(go, 14, None)
+    }
+
+    /// Emit unrolled 15-limb schoolbook multiplication with left-linear fx+ chains and 2^255 -> 19 folding.
+    // macro
+    pub fn fp_mul_body(a: Val, b: Val) -> Val {
+        let lsym = (|pfx, i| {
+            string_to_symbol(concat(pfx, i.to_string()))
+        });
+        let sum_fold = (|self_, acc, xs| {
+            if xs.is_none() {
+                acc
+            } else {
+                self_(self_, vec![sym("fx+"), acc, head(xs)], tail(xs))
+            }
+        });
+        let sum_list = (|xs| {
+            sum_fold(sum_fold, head(xs), tail(xs))
+        });
+        let loads = (|self_, pfx, vec_2, i, acc| {
+            if (i < 0) {
+                acc
+            } else {
+                self_(self_, pfx, vec_2, (i - 1), cons(vec![lsym(pfx, i), vec![sym("i64-vec-ref"), vec_2, i]], acc))
+            }
+        });
+        let terms = (|self_, i, hi, k, acc| {
+            if (i > hi) {
+                reverse(acc)
+            } else {
+                self_(self_, (i + 1), hi, k, cons(vec![sym("fx*"), lsym("a", i), lsym("b", (k - i))], acc))
+            }
+        });
+        let coeff = (|k| {
+            let lo = sum_list(terms(terms, 0, k, k, None));
+            if (k == 14) {
+                lo
+            } else {
+                vec![sym("fx+"), lo, vec![sym("fx*"), 19, sum_list(terms(terms, (k + 1), 14, (k + 15), None))]]
+            }
+        });
+        let coeffs = (|self_, k, acc| {
+            if (k < 0) {
+                acc
+            } else {
+                self_(self_, (k - 1), cons(coeff(k), acc))
+            }
+        });
+        let bnds = loads(loads, "a", a, 14, loads(loads, "b", b, 14, None));
+        vec![sym("let*"), bnds, cons(sym("fp-reduce"), coeffs(coeffs, 14, None))]
+    }
+
+    /// Emit unrolled 15-limb squaring exploiting off-diagonal symmetry (2x low, 38x high, 19x high diagonal).
+    // macro
+    pub fn fp_square_body(a: Val) -> Val {
+        let asym = (|i| {
+            string_to_symbol(concat("a", i.to_string()))
+        });
+        let sum_fold = (|self_, acc, xs| {
+            if xs.is_none() {
+                acc
+            } else {
+                self_(self_, vec![sym("fx+"), acc, head(xs)], tail(xs))
+            }
+        });
+        let sum_list = (|xs| {
+            sum_fold(sum_fold, head(xs), tail(xs))
+        });
+        let loads = (|self_, i, acc| {
+            if (i < 0) {
+                acc
+            } else {
+                self_(self_, (i - 1), cons(vec![asym(i), vec![sym("i64-vec-ref"), a, i]], acc))
+            }
+        });
+        let pairs = (|self_, i, hi, sum_2, acc| {
+            if (i > hi) {
+                reverse(acc)
+            } else {
+                self_(self_, (i + 1), hi, sum_2, cons(vec![sym("fx*"), asym(i), asym((sum_2 - i))], acc))
+            }
+        });
+        let coeff = (|k| {
+            let even_k = (al_mod(k, 2) == 0);
+            let lo_diag = if al_truthy(even_k) {
+                {
+                    let m = al_div(k, 2);
+                    vec![vec![sym("fx*"), asym(m), asym(m)]]
+                }
+            } else {
+                None
+            };
+            let lo_hi = (if al_truthy(even_k) { (al_div(k, 2) - 1) } else { al_div((k - 1), 2) });
+            let lo_ps = if (lo_hi >= 0) {
+                vec![vec![sym("fx*"), 2, sum_list(pairs(pairs, 0, lo_hi, k, None))]]
+            } else {
+                None
+            };
+            let hi_sum = (k + 15);
+            let hi_diag = if al_truthy(even_k) {
+                None
+            } else {
+                {
+                    let m = al_div(hi_sum, 2);
+                    vec![vec![sym("fx*"), 19, vec![sym("fx*"), asym(m), asym(m)]]]
+                }
+            };
+            let hi_hi = (if al_truthy(even_k) { al_div((hi_sum - 1), 2) } else { (al_div(hi_sum, 2) - 1) });
+            let hi_ps = if ((k + 1) <= hi_hi) {
+                vec![vec![sym("fx*"), 38, sum_list(pairs(pairs, (k + 1), hi_hi, hi_sum, None))]]
+            } else {
+                None
+            };
+            let parts = append(lo_diag, append(lo_ps, append(hi_diag, hi_ps)));
+            sum_list(parts)
+        });
+        let coeffs = (|self_, k, acc| {
+            if (k < 0) {
+                acc
+            } else {
+                self_(self_, (k - 1), cons(coeff(k), acc))
+            }
+        });
+        vec![sym("let*"), loads(loads, 14, None), cons(sym("fp-reduce"), coeffs(coeffs, 14, None))]
+    }
+
     /// Reduce fifteen unreduced limb sums through three unrolled carry passes and materialize one Field vector.
     // local
     fn fp_reduce(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64, v11: i64, v12: i64, v13: i64, v14: i64) -> Field {
-        let c = (v0 >> 17);
-        let v0_2 = (v0 & 131071);
-        let v1_2 = al_wrap((v1 + c));
-        let c_2 = (v1_2 >> 17);
-        let v1_3 = (v1_2 & 131071);
-        let v2_2 = al_wrap((v2 + c_2));
-        let c_3 = (v2_2 >> 17);
-        let v2_3 = (v2_2 & 131071);
-        let v3_2 = al_wrap((v3 + c_3));
-        let c_4 = (v3_2 >> 17);
-        let v3_3 = (v3_2 & 131071);
-        let v4_2 = al_wrap((v4 + c_4));
-        let c_5 = (v4_2 >> 17);
-        let v4_3 = (v4_2 & 131071);
-        let v5_2 = al_wrap((v5 + c_5));
-        let c_6 = (v5_2 >> 17);
-        let v5_3 = (v5_2 & 131071);
-        let v6_2 = al_wrap((v6 + c_6));
-        let c_7 = (v6_2 >> 17);
-        let v6_3 = (v6_2 & 131071);
-        let v7_2 = al_wrap((v7 + c_7));
-        let c_8 = (v7_2 >> 17);
-        let v7_3 = (v7_2 & 131071);
-        let v8_2 = al_wrap((v8 + c_8));
-        let c_9 = (v8_2 >> 17);
-        let v8_3 = (v8_2 & 131071);
-        let v9_2 = al_wrap((v9 + c_9));
-        let c_10 = (v9_2 >> 17);
-        let v9_3 = (v9_2 & 131071);
-        let v10_2 = al_wrap((v10 + c_10));
-        let c_11 = (v10_2 >> 17);
-        let v10_3 = (v10_2 & 131071);
-        let v11_2 = al_wrap((v11 + c_11));
-        let c_12 = (v11_2 >> 17);
-        let v11_3 = (v11_2 & 131071);
-        let v12_2 = al_wrap((v12 + c_12));
-        let c_13 = (v12_2 >> 17);
-        let v12_3 = (v12_2 & 131071);
-        let v13_2 = al_wrap((v13 + c_13));
-        let c_14 = (v13_2 >> 17);
-        let v13_3 = (v13_2 & 131071);
-        let v14_2 = al_wrap((v14 + c_14));
-        let c_15 = (v14_2 >> 17);
-        let v14_3 = (v14_2 & 131071);
-        let v0_3 = al_wrap((v0_2 + al_wrap((c_15 * 19))));
-        let c_16 = (v0_3 >> 17);
-        let v0_4 = (v0_3 & 131071);
-        let v1_4 = al_wrap((v1_3 + c_16));
-        let c_17 = (v1_4 >> 17);
-        let v1_5 = (v1_4 & 131071);
-        let v2_4 = al_wrap((v2_3 + c_17));
-        let c_18 = (v2_4 >> 17);
-        let v2_5 = (v2_4 & 131071);
-        let v3_4 = al_wrap((v3_3 + c_18));
-        let c_19 = (v3_4 >> 17);
-        let v3_5 = (v3_4 & 131071);
-        let v4_4 = al_wrap((v4_3 + c_19));
-        let c_20 = (v4_4 >> 17);
-        let v4_5 = (v4_4 & 131071);
-        let v5_4 = al_wrap((v5_3 + c_20));
-        let c_21 = (v5_4 >> 17);
-        let v5_5 = (v5_4 & 131071);
-        let v6_4 = al_wrap((v6_3 + c_21));
-        let c_22 = (v6_4 >> 17);
-        let v6_5 = (v6_4 & 131071);
-        let v7_4 = al_wrap((v7_3 + c_22));
-        let c_23 = (v7_4 >> 17);
-        let v7_5 = (v7_4 & 131071);
-        let v8_4 = al_wrap((v8_3 + c_23));
-        let c_24 = (v8_4 >> 17);
-        let v8_5 = (v8_4 & 131071);
-        let v9_4 = al_wrap((v9_3 + c_24));
-        let c_25 = (v9_4 >> 17);
-        let v9_5 = (v9_4 & 131071);
-        let v10_4 = al_wrap((v10_3 + c_25));
-        let c_26 = (v10_4 >> 17);
-        let v10_5 = (v10_4 & 131071);
-        let v11_4 = al_wrap((v11_3 + c_26));
-        let c_27 = (v11_4 >> 17);
-        let v11_5 = (v11_4 & 131071);
-        let v12_4 = al_wrap((v12_3 + c_27));
-        let c_28 = (v12_4 >> 17);
-        let v12_5 = (v12_4 & 131071);
-        let v13_4 = al_wrap((v13_3 + c_28));
-        let c_29 = (v13_4 >> 17);
-        let v13_5 = (v13_4 & 131071);
-        let v14_4 = al_wrap((v14_3 + c_29));
-        let c_30 = (v14_4 >> 17);
-        let v14_5 = (v14_4 & 131071);
-        let v0_5 = al_wrap((v0_4 + al_wrap((c_30 * 19))));
-        let c_31 = (v0_5 >> 17);
-        let v0_6 = (v0_5 & 131071);
-        let v1_6 = al_wrap((v1_5 + c_31));
-        let c_32 = (v1_6 >> 17);
-        let v1_7 = (v1_6 & 131071);
-        let v2_6 = al_wrap((v2_5 + c_32));
-        let c_33 = (v2_6 >> 17);
-        let v2_7 = (v2_6 & 131071);
-        let v3_6 = al_wrap((v3_5 + c_33));
-        let c_34 = (v3_6 >> 17);
-        let v3_7 = (v3_6 & 131071);
-        let v4_6 = al_wrap((v4_5 + c_34));
-        let c_35 = (v4_6 >> 17);
-        let v4_7 = (v4_6 & 131071);
-        let v5_6 = al_wrap((v5_5 + c_35));
-        let c_36 = (v5_6 >> 17);
-        let v5_7 = (v5_6 & 131071);
-        let v6_6 = al_wrap((v6_5 + c_36));
-        let c_37 = (v6_6 >> 17);
-        let v6_7 = (v6_6 & 131071);
-        let v7_6 = al_wrap((v7_5 + c_37));
-        let c_38 = (v7_6 >> 17);
-        let v7_7 = (v7_6 & 131071);
-        let v8_6 = al_wrap((v8_5 + c_38));
-        let c_39 = (v8_6 >> 17);
-        let v8_7 = (v8_6 & 131071);
-        let v9_6 = al_wrap((v9_5 + c_39));
-        let c_40 = (v9_6 >> 17);
-        let v9_7 = (v9_6 & 131071);
-        let v10_6 = al_wrap((v10_5 + c_40));
-        let c_41 = (v10_6 >> 17);
-        let v10_7 = (v10_6 & 131071);
-        let v11_6 = al_wrap((v11_5 + c_41));
-        let c_42 = (v11_6 >> 17);
-        let v11_7 = (v11_6 & 131071);
-        let v12_6 = al_wrap((v12_5 + c_42));
-        let c_43 = (v12_6 >> 17);
-        let v12_7 = (v12_6 & 131071);
-        let v13_6 = al_wrap((v13_5 + c_43));
-        let c_44 = (v13_6 >> 17);
-        let v13_7 = (v13_6 & 131071);
-        let v14_6 = al_wrap((v14_5 + c_44));
-        let c_45 = (v14_6 >> 17);
-        let v14_7 = (v14_6 & 131071);
-        let v0_7 = al_wrap((v0_6 + al_wrap((c_45 * 19))));
-        let r: [i64; 15] = (vec![v0_7, v1_7, v2_7, v3_7, v4_7, v5_7, v6_7, v7_7, v8_7, v9_7, v10_7, v11_7, v12_7, v13_7, v14_7]).clone();
-        r
+        fp_reduce_passes(3)
     }
 
     /// Add two field elements modulo p.
     // local
     fn fp_add(a: Field, b: Field) -> Field {
-        fp_reduce(al_wrap((a[0] + b[0])), al_wrap((a[1] + b[1])), al_wrap((a[2] + b[2])), al_wrap((a[3] + b[3])), al_wrap((a[4] + b[4])), al_wrap((a[5] + b[5])), al_wrap((a[6] + b[6])), al_wrap((a[7] + b[7])), al_wrap((a[8] + b[8])), al_wrap((a[9] + b[9])), al_wrap((a[10] + b[10])), al_wrap((a[11] + b[11])), al_wrap((a[12] + b[12])), al_wrap((a[13] + b[13])), al_wrap((a[14] + b[14])))
+        fp_binop_reduce(fx_plus_, a, b)
     }
 
     /// Subtract two field elements modulo p; negative limbs are carried with arithmetic shifts.
     // local
     fn fp_sub(a: Field, b: Field) -> Field {
-        fp_reduce(al_wrap((a[0] - b[0])), al_wrap((a[1] - b[1])), al_wrap((a[2] - b[2])), al_wrap((a[3] - b[3])), al_wrap((a[4] - b[4])), al_wrap((a[5] - b[5])), al_wrap((a[6] - b[6])), al_wrap((a[7] - b[7])), al_wrap((a[8] - b[8])), al_wrap((a[9] - b[9])), al_wrap((a[10] - b[10])), al_wrap((a[11] - b[11])), al_wrap((a[12] - b[12])), al_wrap((a[13] - b[13])), al_wrap((a[14] - b[14])))
+        fp_binop_reduce(fx_, a, b)
     }
 
     /// Reduced schoolbook product. In coefficient k, terms with i+j=k+15 contribute 19*a[i]*b[j].
     /// Each coefficient is below 15*19*2^34 < 2^43, well within signed fixnums.
     // local
     fn fp_mul(a: Field, b: Field) -> Field {
-        let a0 = a[0];
-        let a1 = a[1];
-        let a2 = a[2];
-        let a3 = a[3];
-        let a4 = a[4];
-        let a5 = a[5];
-        let a6 = a[6];
-        let a7 = a[7];
-        let a8 = a[8];
-        let a9 = a[9];
-        let a10 = a[10];
-        let a11 = a[11];
-        let a12 = a[12];
-        let a13 = a[13];
-        let a14 = a[14];
-        let b0 = b[0];
-        let b1 = b[1];
-        let b2 = b[2];
-        let b3 = b[3];
-        let b4 = b[4];
-        let b5 = b[5];
-        let b6 = b[6];
-        let b7 = b[7];
-        let b8 = b[8];
-        let b9 = b[9];
-        let b10 = b[10];
-        let b11 = b[11];
-        let b12 = b[12];
-        let b13 = b[13];
-        let b14 = b[14];
-        fp_reduce(al_wrap((al_wrap((a0 * b0)) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a1 * b14)) + al_wrap((al_wrap((a2 * b13)) + al_wrap((a3 * b12)))))) + al_wrap((al_wrap((al_wrap((a4 * b11)) + al_wrap((a5 * b10)))) + al_wrap((al_wrap((a6 * b9)) + al_wrap((a7 * b8)))))))) + al_wrap((al_wrap((al_wrap((a8 * b7)) + al_wrap((al_wrap((a9 * b6)) + al_wrap((a10 * b5)))))) + al_wrap((al_wrap((al_wrap((a11 * b4)) + al_wrap((a12 * b3)))) + al_wrap((al_wrap((a13 * b2)) + al_wrap((a14 * b1)))))))))))))), al_wrap((al_wrap((al_wrap((a0 * b1)) + al_wrap((a1 * b0)))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a2 * b14)) + al_wrap((al_wrap((a3 * b13)) + al_wrap((a4 * b12)))))) + al_wrap((al_wrap((a5 * b11)) + al_wrap((al_wrap((a6 * b10)) + al_wrap((a7 * b9)))))))) + al_wrap((al_wrap((al_wrap((a8 * b8)) + al_wrap((al_wrap((a9 * b7)) + al_wrap((a10 * b6)))))) + al_wrap((al_wrap((al_wrap((a11 * b5)) + al_wrap((a12 * b4)))) + al_wrap((al_wrap((a13 * b3)) + al_wrap((a14 * b2)))))))))))))), al_wrap((al_wrap((al_wrap((a0 * b2)) + al_wrap((al_wrap((a1 * b1)) + al_wrap((a2 * b0)))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a3 * b14)) + al_wrap((al_wrap((a4 * b13)) + al_wrap((a5 * b12)))))) + al_wrap((al_wrap((a6 * b11)) + al_wrap((al_wrap((a7 * b10)) + al_wrap((a8 * b9)))))))) + al_wrap((al_wrap((al_wrap((a9 * b8)) + al_wrap((al_wrap((a10 * b7)) + al_wrap((a11 * b6)))))) + al_wrap((al_wrap((a12 * b5)) + al_wrap((al_wrap((a13 * b4)) + al_wrap((a14 * b3)))))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((a0 * b3)) + al_wrap((a1 * b2)))) + al_wrap((al_wrap((a2 * b1)) + al_wrap((a3 * b0)))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a4 * b14)) + al_wrap((a5 * b13)))) + al_wrap((al_wrap((a6 * b12)) + al_wrap((al_wrap((a7 * b11)) + al_wrap((a8 * b10)))))))) + al_wrap((al_wrap((al_wrap((a9 * b9)) + al_wrap((al_wrap((a10 * b8)) + al_wrap((a11 * b7)))))) + al_wrap((al_wrap((a12 * b6)) + al_wrap((al_wrap((a13 * b5)) + al_wrap((a14 * b4)))))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((a0 * b4)) + al_wrap((a1 * b3)))) + al_wrap((al_wrap((a2 * b2)) + al_wrap((al_wrap((a3 * b1)) + al_wrap((a4 * b0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a5 * b14)) + al_wrap((a6 * b13)))) + al_wrap((al_wrap((a7 * b12)) + al_wrap((al_wrap((a8 * b11)) + al_wrap((a9 * b10)))))))) + al_wrap((al_wrap((al_wrap((a10 * b9)) + al_wrap((a11 * b8)))) + al_wrap((al_wrap((a12 * b7)) + al_wrap((al_wrap((a13 * b6)) + al_wrap((a14 * b5)))))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((a0 * b5)) + al_wrap((al_wrap((a1 * b4)) + al_wrap((a2 * b3)))))) + al_wrap((al_wrap((a3 * b2)) + al_wrap((al_wrap((a4 * b1)) + al_wrap((a5 * b0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a6 * b14)) + al_wrap((a7 * b13)))) + al_wrap((al_wrap((a8 * b12)) + al_wrap((a9 * b11)))))) + al_wrap((al_wrap((al_wrap((a10 * b10)) + al_wrap((a11 * b9)))) + al_wrap((al_wrap((a12 * b8)) + al_wrap((al_wrap((a13 * b7)) + al_wrap((a14 * b6)))))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((a0 * b6)) + al_wrap((al_wrap((a1 * b5)) + al_wrap((a2 * b4)))))) + al_wrap((al_wrap((al_wrap((a3 * b3)) + al_wrap((a4 * b2)))) + al_wrap((al_wrap((a5 * b1)) + al_wrap((a6 * b0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((al_wrap((a7 * b14)) + al_wrap((a8 * b13)))) + al_wrap((al_wrap((a9 * b12)) + al_wrap((a10 * b11)))))) + al_wrap((al_wrap((al_wrap((a11 * b10)) + al_wrap((a12 * b9)))) + al_wrap((al_wrap((a13 * b8)) + al_wrap((a14 * b7)))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b7)) + al_wrap((a1 * b6)))) + al_wrap((al_wrap((a2 * b5)) + al_wrap((a3 * b4)))))) + al_wrap((al_wrap((al_wrap((a4 * b3)) + al_wrap((a5 * b2)))) + al_wrap((al_wrap((a6 * b1)) + al_wrap((a7 * b0)))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((a8 * b14)) + al_wrap((al_wrap((a9 * b13)) + al_wrap((a10 * b12)))))) + al_wrap((al_wrap((al_wrap((a11 * b11)) + al_wrap((a12 * b10)))) + al_wrap((al_wrap((a13 * b9)) + al_wrap((a14 * b8)))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b8)) + al_wrap((a1 * b7)))) + al_wrap((al_wrap((a2 * b6)) + al_wrap((a3 * b5)))))) + al_wrap((al_wrap((al_wrap((a4 * b4)) + al_wrap((a5 * b3)))) + al_wrap((al_wrap((a6 * b2)) + al_wrap((al_wrap((a7 * b1)) + al_wrap((a8 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((a9 * b14)) + al_wrap((al_wrap((a10 * b13)) + al_wrap((a11 * b12)))))) + al_wrap((al_wrap((a12 * b11)) + al_wrap((al_wrap((a13 * b10)) + al_wrap((a14 * b9)))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b9)) + al_wrap((a1 * b8)))) + al_wrap((al_wrap((a2 * b7)) + al_wrap((al_wrap((a3 * b6)) + al_wrap((a4 * b5)))))))) + al_wrap((al_wrap((al_wrap((a5 * b4)) + al_wrap((a6 * b3)))) + al_wrap((al_wrap((a7 * b2)) + al_wrap((al_wrap((a8 * b1)) + al_wrap((a9 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((a10 * b14)) + al_wrap((a11 * b13)))) + al_wrap((al_wrap((a12 * b12)) + al_wrap((al_wrap((a13 * b11)) + al_wrap((a14 * b10)))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b10)) + al_wrap((a1 * b9)))) + al_wrap((al_wrap((a2 * b8)) + al_wrap((al_wrap((a3 * b7)) + al_wrap((a4 * b6)))))))) + al_wrap((al_wrap((al_wrap((a5 * b5)) + al_wrap((al_wrap((a6 * b4)) + al_wrap((a7 * b3)))))) + al_wrap((al_wrap((a8 * b2)) + al_wrap((al_wrap((a9 * b1)) + al_wrap((a10 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((al_wrap((a11 * b14)) + al_wrap((a12 * b13)))) + al_wrap((al_wrap((a13 * b12)) + al_wrap((a14 * b11)))))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b11)) + al_wrap((al_wrap((a1 * b10)) + al_wrap((a2 * b9)))))) + al_wrap((al_wrap((a3 * b8)) + al_wrap((al_wrap((a4 * b7)) + al_wrap((a5 * b6)))))))) + al_wrap((al_wrap((al_wrap((a6 * b5)) + al_wrap((al_wrap((a7 * b4)) + al_wrap((a8 * b3)))))) + al_wrap((al_wrap((a9 * b2)) + al_wrap((al_wrap((a10 * b1)) + al_wrap((a11 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((a12 * b14)) + al_wrap((al_wrap((a13 * b13)) + al_wrap((a14 * b12)))))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b12)) + al_wrap((al_wrap((a1 * b11)) + al_wrap((a2 * b10)))))) + al_wrap((al_wrap((a3 * b9)) + al_wrap((al_wrap((a4 * b8)) + al_wrap((a5 * b7)))))))) + al_wrap((al_wrap((al_wrap((a6 * b6)) + al_wrap((al_wrap((a7 * b5)) + al_wrap((a8 * b4)))))) + al_wrap((al_wrap((al_wrap((a9 * b3)) + al_wrap((a10 * b2)))) + al_wrap((al_wrap((a11 * b1)) + al_wrap((a12 * b0)))))))))) + al_wrap((19 * al_wrap((al_wrap((a13 * b14)) + al_wrap((a14 * b13)))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b13)) + al_wrap((al_wrap((a1 * b12)) + al_wrap((a2 * b11)))))) + al_wrap((al_wrap((al_wrap((a3 * b10)) + al_wrap((a4 * b9)))) + al_wrap((al_wrap((a5 * b8)) + al_wrap((a6 * b7)))))))) + al_wrap((al_wrap((al_wrap((a7 * b6)) + al_wrap((al_wrap((a8 * b5)) + al_wrap((a9 * b4)))))) + al_wrap((al_wrap((al_wrap((a10 * b3)) + al_wrap((a11 * b2)))) + al_wrap((al_wrap((a12 * b1)) + al_wrap((a13 * b0)))))))))) + al_wrap((19 * al_wrap((a14 * b14)))))), al_wrap((al_wrap((al_wrap((al_wrap((a0 * b14)) + al_wrap((al_wrap((a1 * b13)) + al_wrap((a2 * b12)))))) + al_wrap((al_wrap((al_wrap((a3 * b11)) + al_wrap((a4 * b10)))) + al_wrap((al_wrap((a5 * b9)) + al_wrap((a6 * b8)))))))) + al_wrap((al_wrap((al_wrap((al_wrap((a7 * b7)) + al_wrap((a8 * b6)))) + al_wrap((al_wrap((a9 * b5)) + al_wrap((a10 * b4)))))) + al_wrap((al_wrap((al_wrap((a11 * b3)) + al_wrap((a12 * b2)))) + al_wrap((al_wrap((a13 * b1)) + al_wrap((a14 * b0)))))))))))
+        fp_mul_body(a, b)
     }
 
     /// Multiply by the public Montgomery coefficient without a full convolution.
     // local
     fn fp_scale(a: Field, k: i64) -> Field {
-        fp_reduce(al_wrap((k * a[0])), al_wrap((k * a[1])), al_wrap((k * a[2])), al_wrap((k * a[3])), al_wrap((k * a[4])), al_wrap((k * a[5])), al_wrap((k * a[6])), al_wrap((k * a[7])), al_wrap((k * a[8])), al_wrap((k * a[9])), al_wrap((k * a[10])), al_wrap((k * a[11])), al_wrap((k * a[12])), al_wrap((k * a[13])), al_wrap((k * a[14])))
+        fp_scale_reduce(a, k)
     }
 
     /// Build the public field constants smaller than one limb.
@@ -982,23 +1021,7 @@ pub mod acr_tls {
     // local
     fn fp_select(a: Field, b: Field, bit: i64) -> Field {
         let mask = al_wrap((-bit));
-        let r: [i64; 15] = (vec![
-            fp_select_limb(a, b, mask, 0),
-            fp_select_limb(a, b, mask, 1),
-            fp_select_limb(a, b, mask, 2),
-            fp_select_limb(a, b, mask, 3),
-            fp_select_limb(a, b, mask, 4),
-            fp_select_limb(a, b, mask, 5),
-            fp_select_limb(a, b, mask, 6),
-            fp_select_limb(a, b, mask, 7),
-            fp_select_limb(a, b, mask, 8),
-            fp_select_limb(a, b, mask, 9),
-            fp_select_limb(a, b, mask, 10),
-            fp_select_limb(a, b, mask, 11),
-            fp_select_limb(a, b, mask, 12),
-            fp_select_limb(a, b, mask, 13),
-            fp_select_limb(a, b, mask, 14)
-        ]).clone();
+        let r: [i64; 15] = fp_select_limbs(a, b, mask);
         r
     }
 
@@ -1006,22 +1029,7 @@ pub mod acr_tls {
     /// The access pattern is fixed and the coefficient bound matches fp-mul.
     // local
     fn fp_square(a: Field) -> Field {
-        let a0 = a[0];
-        let a1 = a[1];
-        let a2 = a[2];
-        let a3 = a[3];
-        let a4 = a[4];
-        let a5 = a[5];
-        let a6 = a[6];
-        let a7 = a[7];
-        let a8 = a[8];
-        let a9 = a[9];
-        let a10 = a[10];
-        let a11 = a[11];
-        let a12 = a[12];
-        let a13 = a[13];
-        let a14 = a[14];
-        fp_reduce(al_wrap((al_wrap((a0 * a0)) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a1 * a14)) + al_wrap((al_wrap((a2 * a13)) + al_wrap((a3 * a12)))))) + al_wrap((al_wrap((al_wrap((a4 * a11)) + al_wrap((a5 * a10)))) + al_wrap((al_wrap((a6 * a9)) + al_wrap((a7 * a8)))))))))))), al_wrap((al_wrap((2 * al_wrap((a0 * a1)))) + al_wrap((al_wrap((19 * al_wrap((a8 * a8)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a2 * a14)) + al_wrap((al_wrap((a3 * a13)) + al_wrap((a4 * a12)))))) + al_wrap((al_wrap((a5 * a11)) + al_wrap((al_wrap((a6 * a10)) + al_wrap((a7 * a9)))))))))))))), al_wrap((al_wrap((a1 * a1)) + al_wrap((al_wrap((2 * al_wrap((a0 * a2)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a3 * a14)) + al_wrap((al_wrap((a4 * a13)) + al_wrap((a5 * a12)))))) + al_wrap((al_wrap((a6 * a11)) + al_wrap((al_wrap((a7 * a10)) + al_wrap((a8 * a9)))))))))))))), al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a3)) + al_wrap((a1 * a2)))))) + al_wrap((al_wrap((19 * al_wrap((a9 * a9)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a4 * a14)) + al_wrap((a5 * a13)))) + al_wrap((al_wrap((a6 * a12)) + al_wrap((al_wrap((a7 * a11)) + al_wrap((a8 * a10)))))))))))))), al_wrap((al_wrap((a2 * a2)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a4)) + al_wrap((a1 * a3)))))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a5 * a14)) + al_wrap((a6 * a13)))) + al_wrap((al_wrap((a7 * a12)) + al_wrap((al_wrap((a8 * a11)) + al_wrap((a9 * a10)))))))))))))), al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a5)) + al_wrap((al_wrap((a1 * a4)) + al_wrap((a2 * a3)))))))) + al_wrap((al_wrap((19 * al_wrap((a10 * a10)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a6 * a14)) + al_wrap((a7 * a13)))) + al_wrap((al_wrap((a8 * a12)) + al_wrap((a9 * a11)))))))))))), al_wrap((al_wrap((a3 * a3)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a6)) + al_wrap((al_wrap((a1 * a5)) + al_wrap((a2 * a4)))))))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a7 * a14)) + al_wrap((a8 * a13)))) + al_wrap((al_wrap((a9 * a12)) + al_wrap((a10 * a11)))))))))))), al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a7)) + al_wrap((a1 * a6)))) + al_wrap((al_wrap((a2 * a5)) + al_wrap((a3 * a4)))))))) + al_wrap((al_wrap((19 * al_wrap((a11 * a11)))) + al_wrap((38 * al_wrap((al_wrap((a8 * a14)) + al_wrap((al_wrap((a9 * a13)) + al_wrap((a10 * a12)))))))))))), al_wrap((al_wrap((a4 * a4)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a8)) + al_wrap((a1 * a7)))) + al_wrap((al_wrap((a2 * a6)) + al_wrap((a3 * a5)))))))) + al_wrap((38 * al_wrap((al_wrap((a9 * a14)) + al_wrap((al_wrap((a10 * a13)) + al_wrap((a11 * a12)))))))))))), al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a9)) + al_wrap((a1 * a8)))) + al_wrap((al_wrap((a2 * a7)) + al_wrap((al_wrap((a3 * a6)) + al_wrap((a4 * a5)))))))))) + al_wrap((al_wrap((19 * al_wrap((a12 * a12)))) + al_wrap((38 * al_wrap((al_wrap((a10 * a14)) + al_wrap((a11 * a13)))))))))), al_wrap((al_wrap((a5 * a5)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a10)) + al_wrap((a1 * a9)))) + al_wrap((al_wrap((a2 * a8)) + al_wrap((al_wrap((a3 * a7)) + al_wrap((a4 * a6)))))))))) + al_wrap((38 * al_wrap((al_wrap((a11 * a14)) + al_wrap((a12 * a13)))))))))), al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a11)) + al_wrap((al_wrap((a1 * a10)) + al_wrap((a2 * a9)))))) + al_wrap((al_wrap((a3 * a8)) + al_wrap((al_wrap((a4 * a7)) + al_wrap((a5 * a6)))))))))) + al_wrap((al_wrap((19 * al_wrap((a13 * a13)))) + al_wrap((38 * al_wrap((a12 * a14)))))))), al_wrap((al_wrap((a6 * a6)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a12)) + al_wrap((al_wrap((a1 * a11)) + al_wrap((a2 * a10)))))) + al_wrap((al_wrap((a3 * a9)) + al_wrap((al_wrap((a4 * a8)) + al_wrap((a5 * a7)))))))))) + al_wrap((38 * al_wrap((a13 * a14)))))))), al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a13)) + al_wrap((al_wrap((a1 * a12)) + al_wrap((a2 * a11)))))) + al_wrap((al_wrap((al_wrap((a3 * a10)) + al_wrap((a4 * a9)))) + al_wrap((al_wrap((a5 * a8)) + al_wrap((a6 * a7)))))))))) + al_wrap((19 * al_wrap((a14 * a14)))))), al_wrap((al_wrap((a7 * a7)) + al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a14)) + al_wrap((al_wrap((a1 * a13)) + al_wrap((a2 * a12)))))) + al_wrap((al_wrap((al_wrap((a3 * a11)) + al_wrap((a4 * a10)))) + al_wrap((al_wrap((a5 * a9)) + al_wrap((a6 * a8)))))))))))))
+        fp_square_body(a)
     }
 
     /// Repeated squares over a fixed field exponent or addition-chain segment.
@@ -1117,998 +1125,115 @@ pub mod acr_tls {
         x25519_scalarmult(k, base9)
     }
 
+    /// Emit 20-round unrolled ChaCha20 keystream XOR into flat let* locals so state stays in registers.
+    // macro
+    pub fn chacha20_unrolled_xor64(key: Val, ctr: Val, nonce: Val, data: Val, off: Val) -> Val {
+        let xsym = (|i| {
+            string_to_symbol(concat("x", i.to_string()))
+        });
+        let rot32 = (|v, l, r| {
+            vec![
+                sym("fxand"),
+                vec![sym("fxor"), vec![sym("fxshl"), v, l], vec![sym("fxshr"), v, r]],
+                4294967295
+            ]
+        });
+        let qr_step = (|a, b, d, l, r, acc| {
+            cons(
+                vec![d, rot32(d, l, r)],
+                cons(
+                    vec![d, vec![sym("fxxor"), d, a]],
+                    cons(vec![a, vec![sym("fxand"), vec![sym("fx+"), a, b], 4294967295]], acc)
+                )
+            )
+        });
+        let qr = (|ia, ib, ic, id, acc| {
+            let a = xsym(ia);
+            let b = xsym(ib);
+            let c = xsym(ic);
+            let d = xsym(id);
+            qr_step(c, d, b, 7, 25, qr_step(a, b, d, 8, 24, qr_step(c, d, b, 12, 20, qr_step(a, b, d, 16, 16, acc))))
+        });
+        let dr = (|acc| {
+            qr(3, 4, 9, 14, qr(2, 7, 8, 13, qr(1, 6, 11, 12, qr(0, 5, 10, 15, qr(3, 7, 11, 15, qr(2, 6, 10, 14, qr(1, 5, 9, 13, qr(0, 4, 8, 12, acc))))))))
+        });
+        let rounds = (|self_, n, acc| {
+            if (n <= 0) {
+                acc
+            } else {
+                self_(self_, (n - 1), dr(acc))
+            }
+        });
+        let init_bnds = vec![
+            vec![sym("k0"), vec![sym("bytes-u32-at"), key, 0]],
+            vec![sym("k1"), vec![sym("bytes-u32-at"), key, 4]],
+            vec![sym("k2"), vec![sym("bytes-u32-at"), key, 8]],
+            vec![sym("k3"), vec![sym("bytes-u32-at"), key, 12]],
+            vec![sym("k4"), vec![sym("bytes-u32-at"), key, 16]],
+            vec![sym("k5"), vec![sym("bytes-u32-at"), key, 20]],
+            vec![sym("k6"), vec![sym("bytes-u32-at"), key, 24]],
+            vec![sym("k7"), vec![sym("bytes-u32-at"), key, 28]],
+            vec![sym("n0"), vec![sym("bytes-u32-at"), nonce, 0]],
+            vec![sym("n1"), vec![sym("bytes-u32-at"), nonce, 4]],
+            vec![sym("n2"), vec![sym("bytes-u32-at"), nonce, 8]],
+            vec![sym("x0"), 1634760805],
+            vec![sym("x1"), 857760878],
+            vec![sym("x2"), 2036477234],
+            vec![sym("x3"), 1797285236],
+            vec![sym("x4"), sym("k0")],
+            vec![sym("x5"), sym("k1")],
+            vec![sym("x6"), sym("k2")],
+            vec![sym("x7"), sym("k3")],
+            vec![sym("x8"), sym("k4")],
+            vec![sym("x9"), sym("k5")],
+            vec![sym("x10"), sym("k6")],
+            vec![sym("x11"), sym("k7")],
+            vec![sym("x12"), ctr],
+            vec![sym("x13"), sym("n0")],
+            vec![sym("x14"), sym("n1")],
+            vec![sym("x15"), sym("n2")]
+        ];
+        let inits = vec![
+            1634760805,
+            857760878,
+            2036477234,
+            1797285236,
+            sym("k0"),
+            sym("k1"),
+            sym("k2"),
+            sym("k3"),
+            sym("k4"),
+            sym("k5"),
+            sym("k6"),
+            sym("k7"),
+            ctr,
+            sym("n0"),
+            sym("n1"),
+            sym("n2")
+        ];
+        let out_words = (|self_, i, ys, acc| {
+            if ys.is_none() {
+                cons(sym("cat"), reverse(acc))
+            } else {
+                let pos = (if (i == 0) { off } else { vec![sym("fx+"), off, (i * 4)] });
+                self_(self_, (i + 1), tail(ys), cons(
+                    vec![
+                        sym("bytes-u32"),
+                        vec![sym("fxxor"), vec![sym("fx+"), xsym(i), head(ys)], vec![sym("bytes-u32-at"), data, pos]]
+                    ],
+                    acc
+                ))
+            }
+        });
+        let all_bnds = reverse(rounds(rounds, 10, reverse(init_bnds)));
+        vec![sym("let*"), all_bnds, out_words(out_words, 0, inits, None)]
+    }
+
     /// XOR the 64 bytes at data[off..off+64) with the keystream block for counter ctr. All twenty rounds
-    /// are unrolled directly in locals (zero defmacro overhead) so the state stays in registers/frame.
+    /// are unrolled at compile time into flat locals so the state stays in registers/frame.
     // local
     fn chacha20_xor64(key: String, ctr: i64, nonce: String, data: String, off: i64) -> String {
-        let k0 = bytes_u32_at(key, 0);
-        let k1 = bytes_u32_at(key, 4);
-        let k2 = bytes_u32_at(key, 8);
-        let k3 = bytes_u32_at(key, 12);
-        let k4 = bytes_u32_at(key, 16);
-        let k5 = bytes_u32_at(key, 20);
-        let k6 = bytes_u32_at(key, 24);
-        let k7 = bytes_u32_at(key, 28);
-        let n0 = bytes_u32_at(nonce, 0);
-        let n1 = bytes_u32_at(nonce, 4);
-        let n2 = bytes_u32_at(nonce, 8);
-        let x0 = 1634760805;
-        let x1 = 857760878;
-        let x2 = 2036477234;
-        let x3 = 1797285236;
-        let x4 = k0;
-        let x5 = k1;
-        let x6 = k2;
-        let x7 = k3;
-        let x8 = k4;
-        let x9 = k5;
-        let x10 = k6;
-        let x11 = k7;
-        let x12 = ctr;
-        let x13 = n0;
-        let x14 = n1;
-        let x15 = n2;
-        let x0_2 = (al_wrap((x0 + x4)) & 4294967295);
-        let x12_2 = (x12 ^ x0_2);
-        let x12_3 = ((al_wrap((x12_2 << 16)) | (x12_2 >> 16)) & 4294967295);
-        let x8_2 = (al_wrap((x8 + x12_3)) & 4294967295);
-        let x4_2 = (x4 ^ x8_2);
-        let x4_3 = ((al_wrap((x4_2 << 12)) | (x4_2 >> 20)) & 4294967295);
-        let x0_3 = (al_wrap((x0_2 + x4_3)) & 4294967295);
-        let x12_4 = (x12_3 ^ x0_3);
-        let x12_5 = ((al_wrap((x12_4 << 8)) | (x12_4 >> 24)) & 4294967295);
-        let x8_3 = (al_wrap((x8_2 + x12_5)) & 4294967295);
-        let x4_4 = (x4_3 ^ x8_3);
-        let x4_5 = ((al_wrap((x4_4 << 7)) | (x4_4 >> 25)) & 4294967295);
-        let x1_2 = (al_wrap((x1 + x5)) & 4294967295);
-        let x13_2 = (x13 ^ x1_2);
-        let x13_3 = ((al_wrap((x13_2 << 16)) | (x13_2 >> 16)) & 4294967295);
-        let x9_2 = (al_wrap((x9 + x13_3)) & 4294967295);
-        let x5_2 = (x5 ^ x9_2);
-        let x5_3 = ((al_wrap((x5_2 << 12)) | (x5_2 >> 20)) & 4294967295);
-        let x1_3 = (al_wrap((x1_2 + x5_3)) & 4294967295);
-        let x13_4 = (x13_3 ^ x1_3);
-        let x13_5 = ((al_wrap((x13_4 << 8)) | (x13_4 >> 24)) & 4294967295);
-        let x9_3 = (al_wrap((x9_2 + x13_5)) & 4294967295);
-        let x5_4 = (x5_3 ^ x9_3);
-        let x5_5 = ((al_wrap((x5_4 << 7)) | (x5_4 >> 25)) & 4294967295);
-        let x2_2 = (al_wrap((x2 + x6)) & 4294967295);
-        let x14_2 = (x14 ^ x2_2);
-        let x14_3 = ((al_wrap((x14_2 << 16)) | (x14_2 >> 16)) & 4294967295);
-        let x10_2 = (al_wrap((x10 + x14_3)) & 4294967295);
-        let x6_2 = (x6 ^ x10_2);
-        let x6_3 = ((al_wrap((x6_2 << 12)) | (x6_2 >> 20)) & 4294967295);
-        let x2_3 = (al_wrap((x2_2 + x6_3)) & 4294967295);
-        let x14_4 = (x14_3 ^ x2_3);
-        let x14_5 = ((al_wrap((x14_4 << 8)) | (x14_4 >> 24)) & 4294967295);
-        let x10_3 = (al_wrap((x10_2 + x14_5)) & 4294967295);
-        let x6_4 = (x6_3 ^ x10_3);
-        let x6_5 = ((al_wrap((x6_4 << 7)) | (x6_4 >> 25)) & 4294967295);
-        let x3_2 = (al_wrap((x3 + x7)) & 4294967295);
-        let x15_2 = (x15 ^ x3_2);
-        let x15_3 = ((al_wrap((x15_2 << 16)) | (x15_2 >> 16)) & 4294967295);
-        let x11_2 = (al_wrap((x11 + x15_3)) & 4294967295);
-        let x7_2 = (x7 ^ x11_2);
-        let x7_3 = ((al_wrap((x7_2 << 12)) | (x7_2 >> 20)) & 4294967295);
-        let x3_3 = (al_wrap((x3_2 + x7_3)) & 4294967295);
-        let x15_4 = (x15_3 ^ x3_3);
-        let x15_5 = ((al_wrap((x15_4 << 8)) | (x15_4 >> 24)) & 4294967295);
-        let x11_3 = (al_wrap((x11_2 + x15_5)) & 4294967295);
-        let x7_4 = (x7_3 ^ x11_3);
-        let x7_5 = ((al_wrap((x7_4 << 7)) | (x7_4 >> 25)) & 4294967295);
-        let x0_4 = (al_wrap((x0_3 + x5_5)) & 4294967295);
-        let x15_6 = (x15_5 ^ x0_4);
-        let x15_7 = ((al_wrap((x15_6 << 16)) | (x15_6 >> 16)) & 4294967295);
-        let x10_4 = (al_wrap((x10_3 + x15_7)) & 4294967295);
-        let x5_6 = (x5_5 ^ x10_4);
-        let x5_7 = ((al_wrap((x5_6 << 12)) | (x5_6 >> 20)) & 4294967295);
-        let x0_5 = (al_wrap((x0_4 + x5_7)) & 4294967295);
-        let x15_8 = (x15_7 ^ x0_5);
-        let x15_9 = ((al_wrap((x15_8 << 8)) | (x15_8 >> 24)) & 4294967295);
-        let x10_5 = (al_wrap((x10_4 + x15_9)) & 4294967295);
-        let x5_8 = (x5_7 ^ x10_5);
-        let x5_9 = ((al_wrap((x5_8 << 7)) | (x5_8 >> 25)) & 4294967295);
-        let x1_4 = (al_wrap((x1_3 + x6_5)) & 4294967295);
-        let x12_6 = (x12_5 ^ x1_4);
-        let x12_7 = ((al_wrap((x12_6 << 16)) | (x12_6 >> 16)) & 4294967295);
-        let x11_4 = (al_wrap((x11_3 + x12_7)) & 4294967295);
-        let x6_6 = (x6_5 ^ x11_4);
-        let x6_7 = ((al_wrap((x6_6 << 12)) | (x6_6 >> 20)) & 4294967295);
-        let x1_5 = (al_wrap((x1_4 + x6_7)) & 4294967295);
-        let x12_8 = (x12_7 ^ x1_5);
-        let x12_9 = ((al_wrap((x12_8 << 8)) | (x12_8 >> 24)) & 4294967295);
-        let x11_5 = (al_wrap((x11_4 + x12_9)) & 4294967295);
-        let x6_8 = (x6_7 ^ x11_5);
-        let x6_9 = ((al_wrap((x6_8 << 7)) | (x6_8 >> 25)) & 4294967295);
-        let x2_4 = (al_wrap((x2_3 + x7_5)) & 4294967295);
-        let x13_6 = (x13_5 ^ x2_4);
-        let x13_7 = ((al_wrap((x13_6 << 16)) | (x13_6 >> 16)) & 4294967295);
-        let x8_4 = (al_wrap((x8_3 + x13_7)) & 4294967295);
-        let x7_6 = (x7_5 ^ x8_4);
-        let x7_7 = ((al_wrap((x7_6 << 12)) | (x7_6 >> 20)) & 4294967295);
-        let x2_5 = (al_wrap((x2_4 + x7_7)) & 4294967295);
-        let x13_8 = (x13_7 ^ x2_5);
-        let x13_9 = ((al_wrap((x13_8 << 8)) | (x13_8 >> 24)) & 4294967295);
-        let x8_5 = (al_wrap((x8_4 + x13_9)) & 4294967295);
-        let x7_8 = (x7_7 ^ x8_5);
-        let x7_9 = ((al_wrap((x7_8 << 7)) | (x7_8 >> 25)) & 4294967295);
-        let x3_4 = (al_wrap((x3_3 + x4_5)) & 4294967295);
-        let x14_6 = (x14_5 ^ x3_4);
-        let x14_7 = ((al_wrap((x14_6 << 16)) | (x14_6 >> 16)) & 4294967295);
-        let x9_4 = (al_wrap((x9_3 + x14_7)) & 4294967295);
-        let x4_6 = (x4_5 ^ x9_4);
-        let x4_7 = ((al_wrap((x4_6 << 12)) | (x4_6 >> 20)) & 4294967295);
-        let x3_5 = (al_wrap((x3_4 + x4_7)) & 4294967295);
-        let x14_8 = (x14_7 ^ x3_5);
-        let x14_9 = ((al_wrap((x14_8 << 8)) | (x14_8 >> 24)) & 4294967295);
-        let x9_5 = (al_wrap((x9_4 + x14_9)) & 4294967295);
-        let x4_8 = (x4_7 ^ x9_5);
-        let x4_9 = ((al_wrap((x4_8 << 7)) | (x4_8 >> 25)) & 4294967295);
-        let x0_6 = (al_wrap((x0_5 + x4_9)) & 4294967295);
-        let x12_10 = (x12_9 ^ x0_6);
-        let x12_11 = ((al_wrap((x12_10 << 16)) | (x12_10 >> 16)) & 4294967295);
-        let x8_6 = (al_wrap((x8_5 + x12_11)) & 4294967295);
-        let x4_10 = (x4_9 ^ x8_6);
-        let x4_11 = ((al_wrap((x4_10 << 12)) | (x4_10 >> 20)) & 4294967295);
-        let x0_7 = (al_wrap((x0_6 + x4_11)) & 4294967295);
-        let x12_12 = (x12_11 ^ x0_7);
-        let x12_13 = ((al_wrap((x12_12 << 8)) | (x12_12 >> 24)) & 4294967295);
-        let x8_7 = (al_wrap((x8_6 + x12_13)) & 4294967295);
-        let x4_12 = (x4_11 ^ x8_7);
-        let x4_13 = ((al_wrap((x4_12 << 7)) | (x4_12 >> 25)) & 4294967295);
-        let x1_6 = (al_wrap((x1_5 + x5_9)) & 4294967295);
-        let x13_10 = (x13_9 ^ x1_6);
-        let x13_11 = ((al_wrap((x13_10 << 16)) | (x13_10 >> 16)) & 4294967295);
-        let x9_6 = (al_wrap((x9_5 + x13_11)) & 4294967295);
-        let x5_10 = (x5_9 ^ x9_6);
-        let x5_11 = ((al_wrap((x5_10 << 12)) | (x5_10 >> 20)) & 4294967295);
-        let x1_7 = (al_wrap((x1_6 + x5_11)) & 4294967295);
-        let x13_12 = (x13_11 ^ x1_7);
-        let x13_13 = ((al_wrap((x13_12 << 8)) | (x13_12 >> 24)) & 4294967295);
-        let x9_7 = (al_wrap((x9_6 + x13_13)) & 4294967295);
-        let x5_12 = (x5_11 ^ x9_7);
-        let x5_13 = ((al_wrap((x5_12 << 7)) | (x5_12 >> 25)) & 4294967295);
-        let x2_6 = (al_wrap((x2_5 + x6_9)) & 4294967295);
-        let x14_10 = (x14_9 ^ x2_6);
-        let x14_11 = ((al_wrap((x14_10 << 16)) | (x14_10 >> 16)) & 4294967295);
-        let x10_6 = (al_wrap((x10_5 + x14_11)) & 4294967295);
-        let x6_10 = (x6_9 ^ x10_6);
-        let x6_11 = ((al_wrap((x6_10 << 12)) | (x6_10 >> 20)) & 4294967295);
-        let x2_7 = (al_wrap((x2_6 + x6_11)) & 4294967295);
-        let x14_12 = (x14_11 ^ x2_7);
-        let x14_13 = ((al_wrap((x14_12 << 8)) | (x14_12 >> 24)) & 4294967295);
-        let x10_7 = (al_wrap((x10_6 + x14_13)) & 4294967295);
-        let x6_12 = (x6_11 ^ x10_7);
-        let x6_13 = ((al_wrap((x6_12 << 7)) | (x6_12 >> 25)) & 4294967295);
-        let x3_6 = (al_wrap((x3_5 + x7_9)) & 4294967295);
-        let x15_10 = (x15_9 ^ x3_6);
-        let x15_11 = ((al_wrap((x15_10 << 16)) | (x15_10 >> 16)) & 4294967295);
-        let x11_6 = (al_wrap((x11_5 + x15_11)) & 4294967295);
-        let x7_10 = (x7_9 ^ x11_6);
-        let x7_11 = ((al_wrap((x7_10 << 12)) | (x7_10 >> 20)) & 4294967295);
-        let x3_7 = (al_wrap((x3_6 + x7_11)) & 4294967295);
-        let x15_12 = (x15_11 ^ x3_7);
-        let x15_13 = ((al_wrap((x15_12 << 8)) | (x15_12 >> 24)) & 4294967295);
-        let x11_7 = (al_wrap((x11_6 + x15_13)) & 4294967295);
-        let x7_12 = (x7_11 ^ x11_7);
-        let x7_13 = ((al_wrap((x7_12 << 7)) | (x7_12 >> 25)) & 4294967295);
-        let x0_8 = (al_wrap((x0_7 + x5_13)) & 4294967295);
-        let x15_14 = (x15_13 ^ x0_8);
-        let x15_15 = ((al_wrap((x15_14 << 16)) | (x15_14 >> 16)) & 4294967295);
-        let x10_8 = (al_wrap((x10_7 + x15_15)) & 4294967295);
-        let x5_14 = (x5_13 ^ x10_8);
-        let x5_15 = ((al_wrap((x5_14 << 12)) | (x5_14 >> 20)) & 4294967295);
-        let x0_9 = (al_wrap((x0_8 + x5_15)) & 4294967295);
-        let x15_16 = (x15_15 ^ x0_9);
-        let x15_17 = ((al_wrap((x15_16 << 8)) | (x15_16 >> 24)) & 4294967295);
-        let x10_9 = (al_wrap((x10_8 + x15_17)) & 4294967295);
-        let x5_16 = (x5_15 ^ x10_9);
-        let x5_17 = ((al_wrap((x5_16 << 7)) | (x5_16 >> 25)) & 4294967295);
-        let x1_8 = (al_wrap((x1_7 + x6_13)) & 4294967295);
-        let x12_14 = (x12_13 ^ x1_8);
-        let x12_15 = ((al_wrap((x12_14 << 16)) | (x12_14 >> 16)) & 4294967295);
-        let x11_8 = (al_wrap((x11_7 + x12_15)) & 4294967295);
-        let x6_14 = (x6_13 ^ x11_8);
-        let x6_15 = ((al_wrap((x6_14 << 12)) | (x6_14 >> 20)) & 4294967295);
-        let x1_9 = (al_wrap((x1_8 + x6_15)) & 4294967295);
-        let x12_16 = (x12_15 ^ x1_9);
-        let x12_17 = ((al_wrap((x12_16 << 8)) | (x12_16 >> 24)) & 4294967295);
-        let x11_9 = (al_wrap((x11_8 + x12_17)) & 4294967295);
-        let x6_16 = (x6_15 ^ x11_9);
-        let x6_17 = ((al_wrap((x6_16 << 7)) | (x6_16 >> 25)) & 4294967295);
-        let x2_8 = (al_wrap((x2_7 + x7_13)) & 4294967295);
-        let x13_14 = (x13_13 ^ x2_8);
-        let x13_15 = ((al_wrap((x13_14 << 16)) | (x13_14 >> 16)) & 4294967295);
-        let x8_8 = (al_wrap((x8_7 + x13_15)) & 4294967295);
-        let x7_14 = (x7_13 ^ x8_8);
-        let x7_15 = ((al_wrap((x7_14 << 12)) | (x7_14 >> 20)) & 4294967295);
-        let x2_9 = (al_wrap((x2_8 + x7_15)) & 4294967295);
-        let x13_16 = (x13_15 ^ x2_9);
-        let x13_17 = ((al_wrap((x13_16 << 8)) | (x13_16 >> 24)) & 4294967295);
-        let x8_9 = (al_wrap((x8_8 + x13_17)) & 4294967295);
-        let x7_16 = (x7_15 ^ x8_9);
-        let x7_17 = ((al_wrap((x7_16 << 7)) | (x7_16 >> 25)) & 4294967295);
-        let x3_8 = (al_wrap((x3_7 + x4_13)) & 4294967295);
-        let x14_14 = (x14_13 ^ x3_8);
-        let x14_15 = ((al_wrap((x14_14 << 16)) | (x14_14 >> 16)) & 4294967295);
-        let x9_8 = (al_wrap((x9_7 + x14_15)) & 4294967295);
-        let x4_14 = (x4_13 ^ x9_8);
-        let x4_15 = ((al_wrap((x4_14 << 12)) | (x4_14 >> 20)) & 4294967295);
-        let x3_9 = (al_wrap((x3_8 + x4_15)) & 4294967295);
-        let x14_16 = (x14_15 ^ x3_9);
-        let x14_17 = ((al_wrap((x14_16 << 8)) | (x14_16 >> 24)) & 4294967295);
-        let x9_9 = (al_wrap((x9_8 + x14_17)) & 4294967295);
-        let x4_16 = (x4_15 ^ x9_9);
-        let x4_17 = ((al_wrap((x4_16 << 7)) | (x4_16 >> 25)) & 4294967295);
-        let x0_10 = (al_wrap((x0_9 + x4_17)) & 4294967295);
-        let x12_18 = (x12_17 ^ x0_10);
-        let x12_19 = ((al_wrap((x12_18 << 16)) | (x12_18 >> 16)) & 4294967295);
-        let x8_10 = (al_wrap((x8_9 + x12_19)) & 4294967295);
-        let x4_18 = (x4_17 ^ x8_10);
-        let x4_19 = ((al_wrap((x4_18 << 12)) | (x4_18 >> 20)) & 4294967295);
-        let x0_11 = (al_wrap((x0_10 + x4_19)) & 4294967295);
-        let x12_20 = (x12_19 ^ x0_11);
-        let x12_21 = ((al_wrap((x12_20 << 8)) | (x12_20 >> 24)) & 4294967295);
-        let x8_11 = (al_wrap((x8_10 + x12_21)) & 4294967295);
-        let x4_20 = (x4_19 ^ x8_11);
-        let x4_21 = ((al_wrap((x4_20 << 7)) | (x4_20 >> 25)) & 4294967295);
-        let x1_10 = (al_wrap((x1_9 + x5_17)) & 4294967295);
-        let x13_18 = (x13_17 ^ x1_10);
-        let x13_19 = ((al_wrap((x13_18 << 16)) | (x13_18 >> 16)) & 4294967295);
-        let x9_10 = (al_wrap((x9_9 + x13_19)) & 4294967295);
-        let x5_18 = (x5_17 ^ x9_10);
-        let x5_19 = ((al_wrap((x5_18 << 12)) | (x5_18 >> 20)) & 4294967295);
-        let x1_11 = (al_wrap((x1_10 + x5_19)) & 4294967295);
-        let x13_20 = (x13_19 ^ x1_11);
-        let x13_21 = ((al_wrap((x13_20 << 8)) | (x13_20 >> 24)) & 4294967295);
-        let x9_11 = (al_wrap((x9_10 + x13_21)) & 4294967295);
-        let x5_20 = (x5_19 ^ x9_11);
-        let x5_21 = ((al_wrap((x5_20 << 7)) | (x5_20 >> 25)) & 4294967295);
-        let x2_10 = (al_wrap((x2_9 + x6_17)) & 4294967295);
-        let x14_18 = (x14_17 ^ x2_10);
-        let x14_19 = ((al_wrap((x14_18 << 16)) | (x14_18 >> 16)) & 4294967295);
-        let x10_10 = (al_wrap((x10_9 + x14_19)) & 4294967295);
-        let x6_18 = (x6_17 ^ x10_10);
-        let x6_19 = ((al_wrap((x6_18 << 12)) | (x6_18 >> 20)) & 4294967295);
-        let x2_11 = (al_wrap((x2_10 + x6_19)) & 4294967295);
-        let x14_20 = (x14_19 ^ x2_11);
-        let x14_21 = ((al_wrap((x14_20 << 8)) | (x14_20 >> 24)) & 4294967295);
-        let x10_11 = (al_wrap((x10_10 + x14_21)) & 4294967295);
-        let x6_20 = (x6_19 ^ x10_11);
-        let x6_21 = ((al_wrap((x6_20 << 7)) | (x6_20 >> 25)) & 4294967295);
-        let x3_10 = (al_wrap((x3_9 + x7_17)) & 4294967295);
-        let x15_18 = (x15_17 ^ x3_10);
-        let x15_19 = ((al_wrap((x15_18 << 16)) | (x15_18 >> 16)) & 4294967295);
-        let x11_10 = (al_wrap((x11_9 + x15_19)) & 4294967295);
-        let x7_18 = (x7_17 ^ x11_10);
-        let x7_19 = ((al_wrap((x7_18 << 12)) | (x7_18 >> 20)) & 4294967295);
-        let x3_11 = (al_wrap((x3_10 + x7_19)) & 4294967295);
-        let x15_20 = (x15_19 ^ x3_11);
-        let x15_21 = ((al_wrap((x15_20 << 8)) | (x15_20 >> 24)) & 4294967295);
-        let x11_11 = (al_wrap((x11_10 + x15_21)) & 4294967295);
-        let x7_20 = (x7_19 ^ x11_11);
-        let x7_21 = ((al_wrap((x7_20 << 7)) | (x7_20 >> 25)) & 4294967295);
-        let x0_12 = (al_wrap((x0_11 + x5_21)) & 4294967295);
-        let x15_22 = (x15_21 ^ x0_12);
-        let x15_23 = ((al_wrap((x15_22 << 16)) | (x15_22 >> 16)) & 4294967295);
-        let x10_12 = (al_wrap((x10_11 + x15_23)) & 4294967295);
-        let x5_22 = (x5_21 ^ x10_12);
-        let x5_23 = ((al_wrap((x5_22 << 12)) | (x5_22 >> 20)) & 4294967295);
-        let x0_13 = (al_wrap((x0_12 + x5_23)) & 4294967295);
-        let x15_24 = (x15_23 ^ x0_13);
-        let x15_25 = ((al_wrap((x15_24 << 8)) | (x15_24 >> 24)) & 4294967295);
-        let x10_13 = (al_wrap((x10_12 + x15_25)) & 4294967295);
-        let x5_24 = (x5_23 ^ x10_13);
-        let x5_25 = ((al_wrap((x5_24 << 7)) | (x5_24 >> 25)) & 4294967295);
-        let x1_12 = (al_wrap((x1_11 + x6_21)) & 4294967295);
-        let x12_22 = (x12_21 ^ x1_12);
-        let x12_23 = ((al_wrap((x12_22 << 16)) | (x12_22 >> 16)) & 4294967295);
-        let x11_12 = (al_wrap((x11_11 + x12_23)) & 4294967295);
-        let x6_22 = (x6_21 ^ x11_12);
-        let x6_23 = ((al_wrap((x6_22 << 12)) | (x6_22 >> 20)) & 4294967295);
-        let x1_13 = (al_wrap((x1_12 + x6_23)) & 4294967295);
-        let x12_24 = (x12_23 ^ x1_13);
-        let x12_25 = ((al_wrap((x12_24 << 8)) | (x12_24 >> 24)) & 4294967295);
-        let x11_13 = (al_wrap((x11_12 + x12_25)) & 4294967295);
-        let x6_24 = (x6_23 ^ x11_13);
-        let x6_25 = ((al_wrap((x6_24 << 7)) | (x6_24 >> 25)) & 4294967295);
-        let x2_12 = (al_wrap((x2_11 + x7_21)) & 4294967295);
-        let x13_22 = (x13_21 ^ x2_12);
-        let x13_23 = ((al_wrap((x13_22 << 16)) | (x13_22 >> 16)) & 4294967295);
-        let x8_12 = (al_wrap((x8_11 + x13_23)) & 4294967295);
-        let x7_22 = (x7_21 ^ x8_12);
-        let x7_23 = ((al_wrap((x7_22 << 12)) | (x7_22 >> 20)) & 4294967295);
-        let x2_13 = (al_wrap((x2_12 + x7_23)) & 4294967295);
-        let x13_24 = (x13_23 ^ x2_13);
-        let x13_25 = ((al_wrap((x13_24 << 8)) | (x13_24 >> 24)) & 4294967295);
-        let x8_13 = (al_wrap((x8_12 + x13_25)) & 4294967295);
-        let x7_24 = (x7_23 ^ x8_13);
-        let x7_25 = ((al_wrap((x7_24 << 7)) | (x7_24 >> 25)) & 4294967295);
-        let x3_12 = (al_wrap((x3_11 + x4_21)) & 4294967295);
-        let x14_22 = (x14_21 ^ x3_12);
-        let x14_23 = ((al_wrap((x14_22 << 16)) | (x14_22 >> 16)) & 4294967295);
-        let x9_12 = (al_wrap((x9_11 + x14_23)) & 4294967295);
-        let x4_22 = (x4_21 ^ x9_12);
-        let x4_23 = ((al_wrap((x4_22 << 12)) | (x4_22 >> 20)) & 4294967295);
-        let x3_13 = (al_wrap((x3_12 + x4_23)) & 4294967295);
-        let x14_24 = (x14_23 ^ x3_13);
-        let x14_25 = ((al_wrap((x14_24 << 8)) | (x14_24 >> 24)) & 4294967295);
-        let x9_13 = (al_wrap((x9_12 + x14_25)) & 4294967295);
-        let x4_24 = (x4_23 ^ x9_13);
-        let x4_25 = ((al_wrap((x4_24 << 7)) | (x4_24 >> 25)) & 4294967295);
-        let x0_14 = (al_wrap((x0_13 + x4_25)) & 4294967295);
-        let x12_26 = (x12_25 ^ x0_14);
-        let x12_27 = ((al_wrap((x12_26 << 16)) | (x12_26 >> 16)) & 4294967295);
-        let x8_14 = (al_wrap((x8_13 + x12_27)) & 4294967295);
-        let x4_26 = (x4_25 ^ x8_14);
-        let x4_27 = ((al_wrap((x4_26 << 12)) | (x4_26 >> 20)) & 4294967295);
-        let x0_15 = (al_wrap((x0_14 + x4_27)) & 4294967295);
-        let x12_28 = (x12_27 ^ x0_15);
-        let x12_29 = ((al_wrap((x12_28 << 8)) | (x12_28 >> 24)) & 4294967295);
-        let x8_15 = (al_wrap((x8_14 + x12_29)) & 4294967295);
-        let x4_28 = (x4_27 ^ x8_15);
-        let x4_29 = ((al_wrap((x4_28 << 7)) | (x4_28 >> 25)) & 4294967295);
-        let x1_14 = (al_wrap((x1_13 + x5_25)) & 4294967295);
-        let x13_26 = (x13_25 ^ x1_14);
-        let x13_27 = ((al_wrap((x13_26 << 16)) | (x13_26 >> 16)) & 4294967295);
-        let x9_14 = (al_wrap((x9_13 + x13_27)) & 4294967295);
-        let x5_26 = (x5_25 ^ x9_14);
-        let x5_27 = ((al_wrap((x5_26 << 12)) | (x5_26 >> 20)) & 4294967295);
-        let x1_15 = (al_wrap((x1_14 + x5_27)) & 4294967295);
-        let x13_28 = (x13_27 ^ x1_15);
-        let x13_29 = ((al_wrap((x13_28 << 8)) | (x13_28 >> 24)) & 4294967295);
-        let x9_15 = (al_wrap((x9_14 + x13_29)) & 4294967295);
-        let x5_28 = (x5_27 ^ x9_15);
-        let x5_29 = ((al_wrap((x5_28 << 7)) | (x5_28 >> 25)) & 4294967295);
-        let x2_14 = (al_wrap((x2_13 + x6_25)) & 4294967295);
-        let x14_26 = (x14_25 ^ x2_14);
-        let x14_27 = ((al_wrap((x14_26 << 16)) | (x14_26 >> 16)) & 4294967295);
-        let x10_14 = (al_wrap((x10_13 + x14_27)) & 4294967295);
-        let x6_26 = (x6_25 ^ x10_14);
-        let x6_27 = ((al_wrap((x6_26 << 12)) | (x6_26 >> 20)) & 4294967295);
-        let x2_15 = (al_wrap((x2_14 + x6_27)) & 4294967295);
-        let x14_28 = (x14_27 ^ x2_15);
-        let x14_29 = ((al_wrap((x14_28 << 8)) | (x14_28 >> 24)) & 4294967295);
-        let x10_15 = (al_wrap((x10_14 + x14_29)) & 4294967295);
-        let x6_28 = (x6_27 ^ x10_15);
-        let x6_29 = ((al_wrap((x6_28 << 7)) | (x6_28 >> 25)) & 4294967295);
-        let x3_14 = (al_wrap((x3_13 + x7_25)) & 4294967295);
-        let x15_26 = (x15_25 ^ x3_14);
-        let x15_27 = ((al_wrap((x15_26 << 16)) | (x15_26 >> 16)) & 4294967295);
-        let x11_14 = (al_wrap((x11_13 + x15_27)) & 4294967295);
-        let x7_26 = (x7_25 ^ x11_14);
-        let x7_27 = ((al_wrap((x7_26 << 12)) | (x7_26 >> 20)) & 4294967295);
-        let x3_15 = (al_wrap((x3_14 + x7_27)) & 4294967295);
-        let x15_28 = (x15_27 ^ x3_15);
-        let x15_29 = ((al_wrap((x15_28 << 8)) | (x15_28 >> 24)) & 4294967295);
-        let x11_15 = (al_wrap((x11_14 + x15_29)) & 4294967295);
-        let x7_28 = (x7_27 ^ x11_15);
-        let x7_29 = ((al_wrap((x7_28 << 7)) | (x7_28 >> 25)) & 4294967295);
-        let x0_16 = (al_wrap((x0_15 + x5_29)) & 4294967295);
-        let x15_30 = (x15_29 ^ x0_16);
-        let x15_31 = ((al_wrap((x15_30 << 16)) | (x15_30 >> 16)) & 4294967295);
-        let x10_16 = (al_wrap((x10_15 + x15_31)) & 4294967295);
-        let x5_30 = (x5_29 ^ x10_16);
-        let x5_31 = ((al_wrap((x5_30 << 12)) | (x5_30 >> 20)) & 4294967295);
-        let x0_17 = (al_wrap((x0_16 + x5_31)) & 4294967295);
-        let x15_32 = (x15_31 ^ x0_17);
-        let x15_33 = ((al_wrap((x15_32 << 8)) | (x15_32 >> 24)) & 4294967295);
-        let x10_17 = (al_wrap((x10_16 + x15_33)) & 4294967295);
-        let x5_32 = (x5_31 ^ x10_17);
-        let x5_33 = ((al_wrap((x5_32 << 7)) | (x5_32 >> 25)) & 4294967295);
-        let x1_16 = (al_wrap((x1_15 + x6_29)) & 4294967295);
-        let x12_30 = (x12_29 ^ x1_16);
-        let x12_31 = ((al_wrap((x12_30 << 16)) | (x12_30 >> 16)) & 4294967295);
-        let x11_16 = (al_wrap((x11_15 + x12_31)) & 4294967295);
-        let x6_30 = (x6_29 ^ x11_16);
-        let x6_31 = ((al_wrap((x6_30 << 12)) | (x6_30 >> 20)) & 4294967295);
-        let x1_17 = (al_wrap((x1_16 + x6_31)) & 4294967295);
-        let x12_32 = (x12_31 ^ x1_17);
-        let x12_33 = ((al_wrap((x12_32 << 8)) | (x12_32 >> 24)) & 4294967295);
-        let x11_17 = (al_wrap((x11_16 + x12_33)) & 4294967295);
-        let x6_32 = (x6_31 ^ x11_17);
-        let x6_33 = ((al_wrap((x6_32 << 7)) | (x6_32 >> 25)) & 4294967295);
-        let x2_16 = (al_wrap((x2_15 + x7_29)) & 4294967295);
-        let x13_30 = (x13_29 ^ x2_16);
-        let x13_31 = ((al_wrap((x13_30 << 16)) | (x13_30 >> 16)) & 4294967295);
-        let x8_16 = (al_wrap((x8_15 + x13_31)) & 4294967295);
-        let x7_30 = (x7_29 ^ x8_16);
-        let x7_31 = ((al_wrap((x7_30 << 12)) | (x7_30 >> 20)) & 4294967295);
-        let x2_17 = (al_wrap((x2_16 + x7_31)) & 4294967295);
-        let x13_32 = (x13_31 ^ x2_17);
-        let x13_33 = ((al_wrap((x13_32 << 8)) | (x13_32 >> 24)) & 4294967295);
-        let x8_17 = (al_wrap((x8_16 + x13_33)) & 4294967295);
-        let x7_32 = (x7_31 ^ x8_17);
-        let x7_33 = ((al_wrap((x7_32 << 7)) | (x7_32 >> 25)) & 4294967295);
-        let x3_16 = (al_wrap((x3_15 + x4_29)) & 4294967295);
-        let x14_30 = (x14_29 ^ x3_16);
-        let x14_31 = ((al_wrap((x14_30 << 16)) | (x14_30 >> 16)) & 4294967295);
-        let x9_16 = (al_wrap((x9_15 + x14_31)) & 4294967295);
-        let x4_30 = (x4_29 ^ x9_16);
-        let x4_31 = ((al_wrap((x4_30 << 12)) | (x4_30 >> 20)) & 4294967295);
-        let x3_17 = (al_wrap((x3_16 + x4_31)) & 4294967295);
-        let x14_32 = (x14_31 ^ x3_17);
-        let x14_33 = ((al_wrap((x14_32 << 8)) | (x14_32 >> 24)) & 4294967295);
-        let x9_17 = (al_wrap((x9_16 + x14_33)) & 4294967295);
-        let x4_32 = (x4_31 ^ x9_17);
-        let x4_33 = ((al_wrap((x4_32 << 7)) | (x4_32 >> 25)) & 4294967295);
-        let x0_18 = (al_wrap((x0_17 + x4_33)) & 4294967295);
-        let x12_34 = (x12_33 ^ x0_18);
-        let x12_35 = ((al_wrap((x12_34 << 16)) | (x12_34 >> 16)) & 4294967295);
-        let x8_18 = (al_wrap((x8_17 + x12_35)) & 4294967295);
-        let x4_34 = (x4_33 ^ x8_18);
-        let x4_35 = ((al_wrap((x4_34 << 12)) | (x4_34 >> 20)) & 4294967295);
-        let x0_19 = (al_wrap((x0_18 + x4_35)) & 4294967295);
-        let x12_36 = (x12_35 ^ x0_19);
-        let x12_37 = ((al_wrap((x12_36 << 8)) | (x12_36 >> 24)) & 4294967295);
-        let x8_19 = (al_wrap((x8_18 + x12_37)) & 4294967295);
-        let x4_36 = (x4_35 ^ x8_19);
-        let x4_37 = ((al_wrap((x4_36 << 7)) | (x4_36 >> 25)) & 4294967295);
-        let x1_18 = (al_wrap((x1_17 + x5_33)) & 4294967295);
-        let x13_34 = (x13_33 ^ x1_18);
-        let x13_35 = ((al_wrap((x13_34 << 16)) | (x13_34 >> 16)) & 4294967295);
-        let x9_18 = (al_wrap((x9_17 + x13_35)) & 4294967295);
-        let x5_34 = (x5_33 ^ x9_18);
-        let x5_35 = ((al_wrap((x5_34 << 12)) | (x5_34 >> 20)) & 4294967295);
-        let x1_19 = (al_wrap((x1_18 + x5_35)) & 4294967295);
-        let x13_36 = (x13_35 ^ x1_19);
-        let x13_37 = ((al_wrap((x13_36 << 8)) | (x13_36 >> 24)) & 4294967295);
-        let x9_19 = (al_wrap((x9_18 + x13_37)) & 4294967295);
-        let x5_36 = (x5_35 ^ x9_19);
-        let x5_37 = ((al_wrap((x5_36 << 7)) | (x5_36 >> 25)) & 4294967295);
-        let x2_18 = (al_wrap((x2_17 + x6_33)) & 4294967295);
-        let x14_34 = (x14_33 ^ x2_18);
-        let x14_35 = ((al_wrap((x14_34 << 16)) | (x14_34 >> 16)) & 4294967295);
-        let x10_18 = (al_wrap((x10_17 + x14_35)) & 4294967295);
-        let x6_34 = (x6_33 ^ x10_18);
-        let x6_35 = ((al_wrap((x6_34 << 12)) | (x6_34 >> 20)) & 4294967295);
-        let x2_19 = (al_wrap((x2_18 + x6_35)) & 4294967295);
-        let x14_36 = (x14_35 ^ x2_19);
-        let x14_37 = ((al_wrap((x14_36 << 8)) | (x14_36 >> 24)) & 4294967295);
-        let x10_19 = (al_wrap((x10_18 + x14_37)) & 4294967295);
-        let x6_36 = (x6_35 ^ x10_19);
-        let x6_37 = ((al_wrap((x6_36 << 7)) | (x6_36 >> 25)) & 4294967295);
-        let x3_18 = (al_wrap((x3_17 + x7_33)) & 4294967295);
-        let x15_34 = (x15_33 ^ x3_18);
-        let x15_35 = ((al_wrap((x15_34 << 16)) | (x15_34 >> 16)) & 4294967295);
-        let x11_18 = (al_wrap((x11_17 + x15_35)) & 4294967295);
-        let x7_34 = (x7_33 ^ x11_18);
-        let x7_35 = ((al_wrap((x7_34 << 12)) | (x7_34 >> 20)) & 4294967295);
-        let x3_19 = (al_wrap((x3_18 + x7_35)) & 4294967295);
-        let x15_36 = (x15_35 ^ x3_19);
-        let x15_37 = ((al_wrap((x15_36 << 8)) | (x15_36 >> 24)) & 4294967295);
-        let x11_19 = (al_wrap((x11_18 + x15_37)) & 4294967295);
-        let x7_36 = (x7_35 ^ x11_19);
-        let x7_37 = ((al_wrap((x7_36 << 7)) | (x7_36 >> 25)) & 4294967295);
-        let x0_20 = (al_wrap((x0_19 + x5_37)) & 4294967295);
-        let x15_38 = (x15_37 ^ x0_20);
-        let x15_39 = ((al_wrap((x15_38 << 16)) | (x15_38 >> 16)) & 4294967295);
-        let x10_20 = (al_wrap((x10_19 + x15_39)) & 4294967295);
-        let x5_38 = (x5_37 ^ x10_20);
-        let x5_39 = ((al_wrap((x5_38 << 12)) | (x5_38 >> 20)) & 4294967295);
-        let x0_21 = (al_wrap((x0_20 + x5_39)) & 4294967295);
-        let x15_40 = (x15_39 ^ x0_21);
-        let x15_41 = ((al_wrap((x15_40 << 8)) | (x15_40 >> 24)) & 4294967295);
-        let x10_21 = (al_wrap((x10_20 + x15_41)) & 4294967295);
-        let x5_40 = (x5_39 ^ x10_21);
-        let x5_41 = ((al_wrap((x5_40 << 7)) | (x5_40 >> 25)) & 4294967295);
-        let x1_20 = (al_wrap((x1_19 + x6_37)) & 4294967295);
-        let x12_38 = (x12_37 ^ x1_20);
-        let x12_39 = ((al_wrap((x12_38 << 16)) | (x12_38 >> 16)) & 4294967295);
-        let x11_20 = (al_wrap((x11_19 + x12_39)) & 4294967295);
-        let x6_38 = (x6_37 ^ x11_20);
-        let x6_39 = ((al_wrap((x6_38 << 12)) | (x6_38 >> 20)) & 4294967295);
-        let x1_21 = (al_wrap((x1_20 + x6_39)) & 4294967295);
-        let x12_40 = (x12_39 ^ x1_21);
-        let x12_41 = ((al_wrap((x12_40 << 8)) | (x12_40 >> 24)) & 4294967295);
-        let x11_21 = (al_wrap((x11_20 + x12_41)) & 4294967295);
-        let x6_40 = (x6_39 ^ x11_21);
-        let x6_41 = ((al_wrap((x6_40 << 7)) | (x6_40 >> 25)) & 4294967295);
-        let x2_20 = (al_wrap((x2_19 + x7_37)) & 4294967295);
-        let x13_38 = (x13_37 ^ x2_20);
-        let x13_39 = ((al_wrap((x13_38 << 16)) | (x13_38 >> 16)) & 4294967295);
-        let x8_20 = (al_wrap((x8_19 + x13_39)) & 4294967295);
-        let x7_38 = (x7_37 ^ x8_20);
-        let x7_39 = ((al_wrap((x7_38 << 12)) | (x7_38 >> 20)) & 4294967295);
-        let x2_21 = (al_wrap((x2_20 + x7_39)) & 4294967295);
-        let x13_40 = (x13_39 ^ x2_21);
-        let x13_41 = ((al_wrap((x13_40 << 8)) | (x13_40 >> 24)) & 4294967295);
-        let x8_21 = (al_wrap((x8_20 + x13_41)) & 4294967295);
-        let x7_40 = (x7_39 ^ x8_21);
-        let x7_41 = ((al_wrap((x7_40 << 7)) | (x7_40 >> 25)) & 4294967295);
-        let x3_20 = (al_wrap((x3_19 + x4_37)) & 4294967295);
-        let x14_38 = (x14_37 ^ x3_20);
-        let x14_39 = ((al_wrap((x14_38 << 16)) | (x14_38 >> 16)) & 4294967295);
-        let x9_20 = (al_wrap((x9_19 + x14_39)) & 4294967295);
-        let x4_38 = (x4_37 ^ x9_20);
-        let x4_39 = ((al_wrap((x4_38 << 12)) | (x4_38 >> 20)) & 4294967295);
-        let x3_21 = (al_wrap((x3_20 + x4_39)) & 4294967295);
-        let x14_40 = (x14_39 ^ x3_21);
-        let x14_41 = ((al_wrap((x14_40 << 8)) | (x14_40 >> 24)) & 4294967295);
-        let x9_21 = (al_wrap((x9_20 + x14_41)) & 4294967295);
-        let x4_40 = (x4_39 ^ x9_21);
-        let x4_41 = ((al_wrap((x4_40 << 7)) | (x4_40 >> 25)) & 4294967295);
-        let x0_22 = (al_wrap((x0_21 + x4_41)) & 4294967295);
-        let x12_42 = (x12_41 ^ x0_22);
-        let x12_43 = ((al_wrap((x12_42 << 16)) | (x12_42 >> 16)) & 4294967295);
-        let x8_22 = (al_wrap((x8_21 + x12_43)) & 4294967295);
-        let x4_42 = (x4_41 ^ x8_22);
-        let x4_43 = ((al_wrap((x4_42 << 12)) | (x4_42 >> 20)) & 4294967295);
-        let x0_23 = (al_wrap((x0_22 + x4_43)) & 4294967295);
-        let x12_44 = (x12_43 ^ x0_23);
-        let x12_45 = ((al_wrap((x12_44 << 8)) | (x12_44 >> 24)) & 4294967295);
-        let x8_23 = (al_wrap((x8_22 + x12_45)) & 4294967295);
-        let x4_44 = (x4_43 ^ x8_23);
-        let x4_45 = ((al_wrap((x4_44 << 7)) | (x4_44 >> 25)) & 4294967295);
-        let x1_22 = (al_wrap((x1_21 + x5_41)) & 4294967295);
-        let x13_42 = (x13_41 ^ x1_22);
-        let x13_43 = ((al_wrap((x13_42 << 16)) | (x13_42 >> 16)) & 4294967295);
-        let x9_22 = (al_wrap((x9_21 + x13_43)) & 4294967295);
-        let x5_42 = (x5_41 ^ x9_22);
-        let x5_43 = ((al_wrap((x5_42 << 12)) | (x5_42 >> 20)) & 4294967295);
-        let x1_23 = (al_wrap((x1_22 + x5_43)) & 4294967295);
-        let x13_44 = (x13_43 ^ x1_23);
-        let x13_45 = ((al_wrap((x13_44 << 8)) | (x13_44 >> 24)) & 4294967295);
-        let x9_23 = (al_wrap((x9_22 + x13_45)) & 4294967295);
-        let x5_44 = (x5_43 ^ x9_23);
-        let x5_45 = ((al_wrap((x5_44 << 7)) | (x5_44 >> 25)) & 4294967295);
-        let x2_22 = (al_wrap((x2_21 + x6_41)) & 4294967295);
-        let x14_42 = (x14_41 ^ x2_22);
-        let x14_43 = ((al_wrap((x14_42 << 16)) | (x14_42 >> 16)) & 4294967295);
-        let x10_22 = (al_wrap((x10_21 + x14_43)) & 4294967295);
-        let x6_42 = (x6_41 ^ x10_22);
-        let x6_43 = ((al_wrap((x6_42 << 12)) | (x6_42 >> 20)) & 4294967295);
-        let x2_23 = (al_wrap((x2_22 + x6_43)) & 4294967295);
-        let x14_44 = (x14_43 ^ x2_23);
-        let x14_45 = ((al_wrap((x14_44 << 8)) | (x14_44 >> 24)) & 4294967295);
-        let x10_23 = (al_wrap((x10_22 + x14_45)) & 4294967295);
-        let x6_44 = (x6_43 ^ x10_23);
-        let x6_45 = ((al_wrap((x6_44 << 7)) | (x6_44 >> 25)) & 4294967295);
-        let x3_22 = (al_wrap((x3_21 + x7_41)) & 4294967295);
-        let x15_42 = (x15_41 ^ x3_22);
-        let x15_43 = ((al_wrap((x15_42 << 16)) | (x15_42 >> 16)) & 4294967295);
-        let x11_22 = (al_wrap((x11_21 + x15_43)) & 4294967295);
-        let x7_42 = (x7_41 ^ x11_22);
-        let x7_43 = ((al_wrap((x7_42 << 12)) | (x7_42 >> 20)) & 4294967295);
-        let x3_23 = (al_wrap((x3_22 + x7_43)) & 4294967295);
-        let x15_44 = (x15_43 ^ x3_23);
-        let x15_45 = ((al_wrap((x15_44 << 8)) | (x15_44 >> 24)) & 4294967295);
-        let x11_23 = (al_wrap((x11_22 + x15_45)) & 4294967295);
-        let x7_44 = (x7_43 ^ x11_23);
-        let x7_45 = ((al_wrap((x7_44 << 7)) | (x7_44 >> 25)) & 4294967295);
-        let x0_24 = (al_wrap((x0_23 + x5_45)) & 4294967295);
-        let x15_46 = (x15_45 ^ x0_24);
-        let x15_47 = ((al_wrap((x15_46 << 16)) | (x15_46 >> 16)) & 4294967295);
-        let x10_24 = (al_wrap((x10_23 + x15_47)) & 4294967295);
-        let x5_46 = (x5_45 ^ x10_24);
-        let x5_47 = ((al_wrap((x5_46 << 12)) | (x5_46 >> 20)) & 4294967295);
-        let x0_25 = (al_wrap((x0_24 + x5_47)) & 4294967295);
-        let x15_48 = (x15_47 ^ x0_25);
-        let x15_49 = ((al_wrap((x15_48 << 8)) | (x15_48 >> 24)) & 4294967295);
-        let x10_25 = (al_wrap((x10_24 + x15_49)) & 4294967295);
-        let x5_48 = (x5_47 ^ x10_25);
-        let x5_49 = ((al_wrap((x5_48 << 7)) | (x5_48 >> 25)) & 4294967295);
-        let x1_24 = (al_wrap((x1_23 + x6_45)) & 4294967295);
-        let x12_46 = (x12_45 ^ x1_24);
-        let x12_47 = ((al_wrap((x12_46 << 16)) | (x12_46 >> 16)) & 4294967295);
-        let x11_24 = (al_wrap((x11_23 + x12_47)) & 4294967295);
-        let x6_46 = (x6_45 ^ x11_24);
-        let x6_47 = ((al_wrap((x6_46 << 12)) | (x6_46 >> 20)) & 4294967295);
-        let x1_25 = (al_wrap((x1_24 + x6_47)) & 4294967295);
-        let x12_48 = (x12_47 ^ x1_25);
-        let x12_49 = ((al_wrap((x12_48 << 8)) | (x12_48 >> 24)) & 4294967295);
-        let x11_25 = (al_wrap((x11_24 + x12_49)) & 4294967295);
-        let x6_48 = (x6_47 ^ x11_25);
-        let x6_49 = ((al_wrap((x6_48 << 7)) | (x6_48 >> 25)) & 4294967295);
-        let x2_24 = (al_wrap((x2_23 + x7_45)) & 4294967295);
-        let x13_46 = (x13_45 ^ x2_24);
-        let x13_47 = ((al_wrap((x13_46 << 16)) | (x13_46 >> 16)) & 4294967295);
-        let x8_24 = (al_wrap((x8_23 + x13_47)) & 4294967295);
-        let x7_46 = (x7_45 ^ x8_24);
-        let x7_47 = ((al_wrap((x7_46 << 12)) | (x7_46 >> 20)) & 4294967295);
-        let x2_25 = (al_wrap((x2_24 + x7_47)) & 4294967295);
-        let x13_48 = (x13_47 ^ x2_25);
-        let x13_49 = ((al_wrap((x13_48 << 8)) | (x13_48 >> 24)) & 4294967295);
-        let x8_25 = (al_wrap((x8_24 + x13_49)) & 4294967295);
-        let x7_48 = (x7_47 ^ x8_25);
-        let x7_49 = ((al_wrap((x7_48 << 7)) | (x7_48 >> 25)) & 4294967295);
-        let x3_24 = (al_wrap((x3_23 + x4_45)) & 4294967295);
-        let x14_46 = (x14_45 ^ x3_24);
-        let x14_47 = ((al_wrap((x14_46 << 16)) | (x14_46 >> 16)) & 4294967295);
-        let x9_24 = (al_wrap((x9_23 + x14_47)) & 4294967295);
-        let x4_46 = (x4_45 ^ x9_24);
-        let x4_47 = ((al_wrap((x4_46 << 12)) | (x4_46 >> 20)) & 4294967295);
-        let x3_25 = (al_wrap((x3_24 + x4_47)) & 4294967295);
-        let x14_48 = (x14_47 ^ x3_25);
-        let x14_49 = ((al_wrap((x14_48 << 8)) | (x14_48 >> 24)) & 4294967295);
-        let x9_25 = (al_wrap((x9_24 + x14_49)) & 4294967295);
-        let x4_48 = (x4_47 ^ x9_25);
-        let x4_49 = ((al_wrap((x4_48 << 7)) | (x4_48 >> 25)) & 4294967295);
-        let x0_26 = (al_wrap((x0_25 + x4_49)) & 4294967295);
-        let x12_50 = (x12_49 ^ x0_26);
-        let x12_51 = ((al_wrap((x12_50 << 16)) | (x12_50 >> 16)) & 4294967295);
-        let x8_26 = (al_wrap((x8_25 + x12_51)) & 4294967295);
-        let x4_50 = (x4_49 ^ x8_26);
-        let x4_51 = ((al_wrap((x4_50 << 12)) | (x4_50 >> 20)) & 4294967295);
-        let x0_27 = (al_wrap((x0_26 + x4_51)) & 4294967295);
-        let x12_52 = (x12_51 ^ x0_27);
-        let x12_53 = ((al_wrap((x12_52 << 8)) | (x12_52 >> 24)) & 4294967295);
-        let x8_27 = (al_wrap((x8_26 + x12_53)) & 4294967295);
-        let x4_52 = (x4_51 ^ x8_27);
-        let x4_53 = ((al_wrap((x4_52 << 7)) | (x4_52 >> 25)) & 4294967295);
-        let x1_26 = (al_wrap((x1_25 + x5_49)) & 4294967295);
-        let x13_50 = (x13_49 ^ x1_26);
-        let x13_51 = ((al_wrap((x13_50 << 16)) | (x13_50 >> 16)) & 4294967295);
-        let x9_26 = (al_wrap((x9_25 + x13_51)) & 4294967295);
-        let x5_50 = (x5_49 ^ x9_26);
-        let x5_51 = ((al_wrap((x5_50 << 12)) | (x5_50 >> 20)) & 4294967295);
-        let x1_27 = (al_wrap((x1_26 + x5_51)) & 4294967295);
-        let x13_52 = (x13_51 ^ x1_27);
-        let x13_53 = ((al_wrap((x13_52 << 8)) | (x13_52 >> 24)) & 4294967295);
-        let x9_27 = (al_wrap((x9_26 + x13_53)) & 4294967295);
-        let x5_52 = (x5_51 ^ x9_27);
-        let x5_53 = ((al_wrap((x5_52 << 7)) | (x5_52 >> 25)) & 4294967295);
-        let x2_26 = (al_wrap((x2_25 + x6_49)) & 4294967295);
-        let x14_50 = (x14_49 ^ x2_26);
-        let x14_51 = ((al_wrap((x14_50 << 16)) | (x14_50 >> 16)) & 4294967295);
-        let x10_26 = (al_wrap((x10_25 + x14_51)) & 4294967295);
-        let x6_50 = (x6_49 ^ x10_26);
-        let x6_51 = ((al_wrap((x6_50 << 12)) | (x6_50 >> 20)) & 4294967295);
-        let x2_27 = (al_wrap((x2_26 + x6_51)) & 4294967295);
-        let x14_52 = (x14_51 ^ x2_27);
-        let x14_53 = ((al_wrap((x14_52 << 8)) | (x14_52 >> 24)) & 4294967295);
-        let x10_27 = (al_wrap((x10_26 + x14_53)) & 4294967295);
-        let x6_52 = (x6_51 ^ x10_27);
-        let x6_53 = ((al_wrap((x6_52 << 7)) | (x6_52 >> 25)) & 4294967295);
-        let x3_26 = (al_wrap((x3_25 + x7_49)) & 4294967295);
-        let x15_50 = (x15_49 ^ x3_26);
-        let x15_51 = ((al_wrap((x15_50 << 16)) | (x15_50 >> 16)) & 4294967295);
-        let x11_26 = (al_wrap((x11_25 + x15_51)) & 4294967295);
-        let x7_50 = (x7_49 ^ x11_26);
-        let x7_51 = ((al_wrap((x7_50 << 12)) | (x7_50 >> 20)) & 4294967295);
-        let x3_27 = (al_wrap((x3_26 + x7_51)) & 4294967295);
-        let x15_52 = (x15_51 ^ x3_27);
-        let x15_53 = ((al_wrap((x15_52 << 8)) | (x15_52 >> 24)) & 4294967295);
-        let x11_27 = (al_wrap((x11_26 + x15_53)) & 4294967295);
-        let x7_52 = (x7_51 ^ x11_27);
-        let x7_53 = ((al_wrap((x7_52 << 7)) | (x7_52 >> 25)) & 4294967295);
-        let x0_28 = (al_wrap((x0_27 + x5_53)) & 4294967295);
-        let x15_54 = (x15_53 ^ x0_28);
-        let x15_55 = ((al_wrap((x15_54 << 16)) | (x15_54 >> 16)) & 4294967295);
-        let x10_28 = (al_wrap((x10_27 + x15_55)) & 4294967295);
-        let x5_54 = (x5_53 ^ x10_28);
-        let x5_55 = ((al_wrap((x5_54 << 12)) | (x5_54 >> 20)) & 4294967295);
-        let x0_29 = (al_wrap((x0_28 + x5_55)) & 4294967295);
-        let x15_56 = (x15_55 ^ x0_29);
-        let x15_57 = ((al_wrap((x15_56 << 8)) | (x15_56 >> 24)) & 4294967295);
-        let x10_29 = (al_wrap((x10_28 + x15_57)) & 4294967295);
-        let x5_56 = (x5_55 ^ x10_29);
-        let x5_57 = ((al_wrap((x5_56 << 7)) | (x5_56 >> 25)) & 4294967295);
-        let x1_28 = (al_wrap((x1_27 + x6_53)) & 4294967295);
-        let x12_54 = (x12_53 ^ x1_28);
-        let x12_55 = ((al_wrap((x12_54 << 16)) | (x12_54 >> 16)) & 4294967295);
-        let x11_28 = (al_wrap((x11_27 + x12_55)) & 4294967295);
-        let x6_54 = (x6_53 ^ x11_28);
-        let x6_55 = ((al_wrap((x6_54 << 12)) | (x6_54 >> 20)) & 4294967295);
-        let x1_29 = (al_wrap((x1_28 + x6_55)) & 4294967295);
-        let x12_56 = (x12_55 ^ x1_29);
-        let x12_57 = ((al_wrap((x12_56 << 8)) | (x12_56 >> 24)) & 4294967295);
-        let x11_29 = (al_wrap((x11_28 + x12_57)) & 4294967295);
-        let x6_56 = (x6_55 ^ x11_29);
-        let x6_57 = ((al_wrap((x6_56 << 7)) | (x6_56 >> 25)) & 4294967295);
-        let x2_28 = (al_wrap((x2_27 + x7_53)) & 4294967295);
-        let x13_54 = (x13_53 ^ x2_28);
-        let x13_55 = ((al_wrap((x13_54 << 16)) | (x13_54 >> 16)) & 4294967295);
-        let x8_28 = (al_wrap((x8_27 + x13_55)) & 4294967295);
-        let x7_54 = (x7_53 ^ x8_28);
-        let x7_55 = ((al_wrap((x7_54 << 12)) | (x7_54 >> 20)) & 4294967295);
-        let x2_29 = (al_wrap((x2_28 + x7_55)) & 4294967295);
-        let x13_56 = (x13_55 ^ x2_29);
-        let x13_57 = ((al_wrap((x13_56 << 8)) | (x13_56 >> 24)) & 4294967295);
-        let x8_29 = (al_wrap((x8_28 + x13_57)) & 4294967295);
-        let x7_56 = (x7_55 ^ x8_29);
-        let x7_57 = ((al_wrap((x7_56 << 7)) | (x7_56 >> 25)) & 4294967295);
-        let x3_28 = (al_wrap((x3_27 + x4_53)) & 4294967295);
-        let x14_54 = (x14_53 ^ x3_28);
-        let x14_55 = ((al_wrap((x14_54 << 16)) | (x14_54 >> 16)) & 4294967295);
-        let x9_28 = (al_wrap((x9_27 + x14_55)) & 4294967295);
-        let x4_54 = (x4_53 ^ x9_28);
-        let x4_55 = ((al_wrap((x4_54 << 12)) | (x4_54 >> 20)) & 4294967295);
-        let x3_29 = (al_wrap((x3_28 + x4_55)) & 4294967295);
-        let x14_56 = (x14_55 ^ x3_29);
-        let x14_57 = ((al_wrap((x14_56 << 8)) | (x14_56 >> 24)) & 4294967295);
-        let x9_29 = (al_wrap((x9_28 + x14_57)) & 4294967295);
-        let x4_56 = (x4_55 ^ x9_29);
-        let x4_57 = ((al_wrap((x4_56 << 7)) | (x4_56 >> 25)) & 4294967295);
-        let x0_30 = (al_wrap((x0_29 + x4_57)) & 4294967295);
-        let x12_58 = (x12_57 ^ x0_30);
-        let x12_59 = ((al_wrap((x12_58 << 16)) | (x12_58 >> 16)) & 4294967295);
-        let x8_30 = (al_wrap((x8_29 + x12_59)) & 4294967295);
-        let x4_58 = (x4_57 ^ x8_30);
-        let x4_59 = ((al_wrap((x4_58 << 12)) | (x4_58 >> 20)) & 4294967295);
-        let x0_31 = (al_wrap((x0_30 + x4_59)) & 4294967295);
-        let x12_60 = (x12_59 ^ x0_31);
-        let x12_61 = ((al_wrap((x12_60 << 8)) | (x12_60 >> 24)) & 4294967295);
-        let x8_31 = (al_wrap((x8_30 + x12_61)) & 4294967295);
-        let x4_60 = (x4_59 ^ x8_31);
-        let x4_61 = ((al_wrap((x4_60 << 7)) | (x4_60 >> 25)) & 4294967295);
-        let x1_30 = (al_wrap((x1_29 + x5_57)) & 4294967295);
-        let x13_58 = (x13_57 ^ x1_30);
-        let x13_59 = ((al_wrap((x13_58 << 16)) | (x13_58 >> 16)) & 4294967295);
-        let x9_30 = (al_wrap((x9_29 + x13_59)) & 4294967295);
-        let x5_58 = (x5_57 ^ x9_30);
-        let x5_59 = ((al_wrap((x5_58 << 12)) | (x5_58 >> 20)) & 4294967295);
-        let x1_31 = (al_wrap((x1_30 + x5_59)) & 4294967295);
-        let x13_60 = (x13_59 ^ x1_31);
-        let x13_61 = ((al_wrap((x13_60 << 8)) | (x13_60 >> 24)) & 4294967295);
-        let x9_31 = (al_wrap((x9_30 + x13_61)) & 4294967295);
-        let x5_60 = (x5_59 ^ x9_31);
-        let x5_61 = ((al_wrap((x5_60 << 7)) | (x5_60 >> 25)) & 4294967295);
-        let x2_30 = (al_wrap((x2_29 + x6_57)) & 4294967295);
-        let x14_58 = (x14_57 ^ x2_30);
-        let x14_59 = ((al_wrap((x14_58 << 16)) | (x14_58 >> 16)) & 4294967295);
-        let x10_30 = (al_wrap((x10_29 + x14_59)) & 4294967295);
-        let x6_58 = (x6_57 ^ x10_30);
-        let x6_59 = ((al_wrap((x6_58 << 12)) | (x6_58 >> 20)) & 4294967295);
-        let x2_31 = (al_wrap((x2_30 + x6_59)) & 4294967295);
-        let x14_60 = (x14_59 ^ x2_31);
-        let x14_61 = ((al_wrap((x14_60 << 8)) | (x14_60 >> 24)) & 4294967295);
-        let x10_31 = (al_wrap((x10_30 + x14_61)) & 4294967295);
-        let x6_60 = (x6_59 ^ x10_31);
-        let x6_61 = ((al_wrap((x6_60 << 7)) | (x6_60 >> 25)) & 4294967295);
-        let x3_30 = (al_wrap((x3_29 + x7_57)) & 4294967295);
-        let x15_58 = (x15_57 ^ x3_30);
-        let x15_59 = ((al_wrap((x15_58 << 16)) | (x15_58 >> 16)) & 4294967295);
-        let x11_30 = (al_wrap((x11_29 + x15_59)) & 4294967295);
-        let x7_58 = (x7_57 ^ x11_30);
-        let x7_59 = ((al_wrap((x7_58 << 12)) | (x7_58 >> 20)) & 4294967295);
-        let x3_31 = (al_wrap((x3_30 + x7_59)) & 4294967295);
-        let x15_60 = (x15_59 ^ x3_31);
-        let x15_61 = ((al_wrap((x15_60 << 8)) | (x15_60 >> 24)) & 4294967295);
-        let x11_31 = (al_wrap((x11_30 + x15_61)) & 4294967295);
-        let x7_60 = (x7_59 ^ x11_31);
-        let x7_61 = ((al_wrap((x7_60 << 7)) | (x7_60 >> 25)) & 4294967295);
-        let x0_32 = (al_wrap((x0_31 + x5_61)) & 4294967295);
-        let x15_62 = (x15_61 ^ x0_32);
-        let x15_63 = ((al_wrap((x15_62 << 16)) | (x15_62 >> 16)) & 4294967295);
-        let x10_32 = (al_wrap((x10_31 + x15_63)) & 4294967295);
-        let x5_62 = (x5_61 ^ x10_32);
-        let x5_63 = ((al_wrap((x5_62 << 12)) | (x5_62 >> 20)) & 4294967295);
-        let x0_33 = (al_wrap((x0_32 + x5_63)) & 4294967295);
-        let x15_64 = (x15_63 ^ x0_33);
-        let x15_65 = ((al_wrap((x15_64 << 8)) | (x15_64 >> 24)) & 4294967295);
-        let x10_33 = (al_wrap((x10_32 + x15_65)) & 4294967295);
-        let x5_64 = (x5_63 ^ x10_33);
-        let x5_65 = ((al_wrap((x5_64 << 7)) | (x5_64 >> 25)) & 4294967295);
-        let x1_32 = (al_wrap((x1_31 + x6_61)) & 4294967295);
-        let x12_62 = (x12_61 ^ x1_32);
-        let x12_63 = ((al_wrap((x12_62 << 16)) | (x12_62 >> 16)) & 4294967295);
-        let x11_32 = (al_wrap((x11_31 + x12_63)) & 4294967295);
-        let x6_62 = (x6_61 ^ x11_32);
-        let x6_63 = ((al_wrap((x6_62 << 12)) | (x6_62 >> 20)) & 4294967295);
-        let x1_33 = (al_wrap((x1_32 + x6_63)) & 4294967295);
-        let x12_64 = (x12_63 ^ x1_33);
-        let x12_65 = ((al_wrap((x12_64 << 8)) | (x12_64 >> 24)) & 4294967295);
-        let x11_33 = (al_wrap((x11_32 + x12_65)) & 4294967295);
-        let x6_64 = (x6_63 ^ x11_33);
-        let x6_65 = ((al_wrap((x6_64 << 7)) | (x6_64 >> 25)) & 4294967295);
-        let x2_32 = (al_wrap((x2_31 + x7_61)) & 4294967295);
-        let x13_62 = (x13_61 ^ x2_32);
-        let x13_63 = ((al_wrap((x13_62 << 16)) | (x13_62 >> 16)) & 4294967295);
-        let x8_32 = (al_wrap((x8_31 + x13_63)) & 4294967295);
-        let x7_62 = (x7_61 ^ x8_32);
-        let x7_63 = ((al_wrap((x7_62 << 12)) | (x7_62 >> 20)) & 4294967295);
-        let x2_33 = (al_wrap((x2_32 + x7_63)) & 4294967295);
-        let x13_64 = (x13_63 ^ x2_33);
-        let x13_65 = ((al_wrap((x13_64 << 8)) | (x13_64 >> 24)) & 4294967295);
-        let x8_33 = (al_wrap((x8_32 + x13_65)) & 4294967295);
-        let x7_64 = (x7_63 ^ x8_33);
-        let x7_65 = ((al_wrap((x7_64 << 7)) | (x7_64 >> 25)) & 4294967295);
-        let x3_32 = (al_wrap((x3_31 + x4_61)) & 4294967295);
-        let x14_62 = (x14_61 ^ x3_32);
-        let x14_63 = ((al_wrap((x14_62 << 16)) | (x14_62 >> 16)) & 4294967295);
-        let x9_32 = (al_wrap((x9_31 + x14_63)) & 4294967295);
-        let x4_62 = (x4_61 ^ x9_32);
-        let x4_63 = ((al_wrap((x4_62 << 12)) | (x4_62 >> 20)) & 4294967295);
-        let x3_33 = (al_wrap((x3_32 + x4_63)) & 4294967295);
-        let x14_64 = (x14_63 ^ x3_33);
-        let x14_65 = ((al_wrap((x14_64 << 8)) | (x14_64 >> 24)) & 4294967295);
-        let x9_33 = (al_wrap((x9_32 + x14_65)) & 4294967295);
-        let x4_64 = (x4_63 ^ x9_33);
-        let x4_65 = ((al_wrap((x4_64 << 7)) | (x4_64 >> 25)) & 4294967295);
-        let x0_34 = (al_wrap((x0_33 + x4_65)) & 4294967295);
-        let x12_66 = (x12_65 ^ x0_34);
-        let x12_67 = ((al_wrap((x12_66 << 16)) | (x12_66 >> 16)) & 4294967295);
-        let x8_34 = (al_wrap((x8_33 + x12_67)) & 4294967295);
-        let x4_66 = (x4_65 ^ x8_34);
-        let x4_67 = ((al_wrap((x4_66 << 12)) | (x4_66 >> 20)) & 4294967295);
-        let x0_35 = (al_wrap((x0_34 + x4_67)) & 4294967295);
-        let x12_68 = (x12_67 ^ x0_35);
-        let x12_69 = ((al_wrap((x12_68 << 8)) | (x12_68 >> 24)) & 4294967295);
-        let x8_35 = (al_wrap((x8_34 + x12_69)) & 4294967295);
-        let x4_68 = (x4_67 ^ x8_35);
-        let x4_69 = ((al_wrap((x4_68 << 7)) | (x4_68 >> 25)) & 4294967295);
-        let x1_34 = (al_wrap((x1_33 + x5_65)) & 4294967295);
-        let x13_66 = (x13_65 ^ x1_34);
-        let x13_67 = ((al_wrap((x13_66 << 16)) | (x13_66 >> 16)) & 4294967295);
-        let x9_34 = (al_wrap((x9_33 + x13_67)) & 4294967295);
-        let x5_66 = (x5_65 ^ x9_34);
-        let x5_67 = ((al_wrap((x5_66 << 12)) | (x5_66 >> 20)) & 4294967295);
-        let x1_35 = (al_wrap((x1_34 + x5_67)) & 4294967295);
-        let x13_68 = (x13_67 ^ x1_35);
-        let x13_69 = ((al_wrap((x13_68 << 8)) | (x13_68 >> 24)) & 4294967295);
-        let x9_35 = (al_wrap((x9_34 + x13_69)) & 4294967295);
-        let x5_68 = (x5_67 ^ x9_35);
-        let x5_69 = ((al_wrap((x5_68 << 7)) | (x5_68 >> 25)) & 4294967295);
-        let x2_34 = (al_wrap((x2_33 + x6_65)) & 4294967295);
-        let x14_66 = (x14_65 ^ x2_34);
-        let x14_67 = ((al_wrap((x14_66 << 16)) | (x14_66 >> 16)) & 4294967295);
-        let x10_34 = (al_wrap((x10_33 + x14_67)) & 4294967295);
-        let x6_66 = (x6_65 ^ x10_34);
-        let x6_67 = ((al_wrap((x6_66 << 12)) | (x6_66 >> 20)) & 4294967295);
-        let x2_35 = (al_wrap((x2_34 + x6_67)) & 4294967295);
-        let x14_68 = (x14_67 ^ x2_35);
-        let x14_69 = ((al_wrap((x14_68 << 8)) | (x14_68 >> 24)) & 4294967295);
-        let x10_35 = (al_wrap((x10_34 + x14_69)) & 4294967295);
-        let x6_68 = (x6_67 ^ x10_35);
-        let x6_69 = ((al_wrap((x6_68 << 7)) | (x6_68 >> 25)) & 4294967295);
-        let x3_34 = (al_wrap((x3_33 + x7_65)) & 4294967295);
-        let x15_66 = (x15_65 ^ x3_34);
-        let x15_67 = ((al_wrap((x15_66 << 16)) | (x15_66 >> 16)) & 4294967295);
-        let x11_34 = (al_wrap((x11_33 + x15_67)) & 4294967295);
-        let x7_66 = (x7_65 ^ x11_34);
-        let x7_67 = ((al_wrap((x7_66 << 12)) | (x7_66 >> 20)) & 4294967295);
-        let x3_35 = (al_wrap((x3_34 + x7_67)) & 4294967295);
-        let x15_68 = (x15_67 ^ x3_35);
-        let x15_69 = ((al_wrap((x15_68 << 8)) | (x15_68 >> 24)) & 4294967295);
-        let x11_35 = (al_wrap((x11_34 + x15_69)) & 4294967295);
-        let x7_68 = (x7_67 ^ x11_35);
-        let x7_69 = ((al_wrap((x7_68 << 7)) | (x7_68 >> 25)) & 4294967295);
-        let x0_36 = (al_wrap((x0_35 + x5_69)) & 4294967295);
-        let x15_70 = (x15_69 ^ x0_36);
-        let x15_71 = ((al_wrap((x15_70 << 16)) | (x15_70 >> 16)) & 4294967295);
-        let x10_36 = (al_wrap((x10_35 + x15_71)) & 4294967295);
-        let x5_70 = (x5_69 ^ x10_36);
-        let x5_71 = ((al_wrap((x5_70 << 12)) | (x5_70 >> 20)) & 4294967295);
-        let x0_37 = (al_wrap((x0_36 + x5_71)) & 4294967295);
-        let x15_72 = (x15_71 ^ x0_37);
-        let x15_73 = ((al_wrap((x15_72 << 8)) | (x15_72 >> 24)) & 4294967295);
-        let x10_37 = (al_wrap((x10_36 + x15_73)) & 4294967295);
-        let x5_72 = (x5_71 ^ x10_37);
-        let x5_73 = ((al_wrap((x5_72 << 7)) | (x5_72 >> 25)) & 4294967295);
-        let x1_36 = (al_wrap((x1_35 + x6_69)) & 4294967295);
-        let x12_70 = (x12_69 ^ x1_36);
-        let x12_71 = ((al_wrap((x12_70 << 16)) | (x12_70 >> 16)) & 4294967295);
-        let x11_36 = (al_wrap((x11_35 + x12_71)) & 4294967295);
-        let x6_70 = (x6_69 ^ x11_36);
-        let x6_71 = ((al_wrap((x6_70 << 12)) | (x6_70 >> 20)) & 4294967295);
-        let x1_37 = (al_wrap((x1_36 + x6_71)) & 4294967295);
-        let x12_72 = (x12_71 ^ x1_37);
-        let x12_73 = ((al_wrap((x12_72 << 8)) | (x12_72 >> 24)) & 4294967295);
-        let x11_37 = (al_wrap((x11_36 + x12_73)) & 4294967295);
-        let x6_72 = (x6_71 ^ x11_37);
-        let x6_73 = ((al_wrap((x6_72 << 7)) | (x6_72 >> 25)) & 4294967295);
-        let x2_36 = (al_wrap((x2_35 + x7_69)) & 4294967295);
-        let x13_70 = (x13_69 ^ x2_36);
-        let x13_71 = ((al_wrap((x13_70 << 16)) | (x13_70 >> 16)) & 4294967295);
-        let x8_36 = (al_wrap((x8_35 + x13_71)) & 4294967295);
-        let x7_70 = (x7_69 ^ x8_36);
-        let x7_71 = ((al_wrap((x7_70 << 12)) | (x7_70 >> 20)) & 4294967295);
-        let x2_37 = (al_wrap((x2_36 + x7_71)) & 4294967295);
-        let x13_72 = (x13_71 ^ x2_37);
-        let x13_73 = ((al_wrap((x13_72 << 8)) | (x13_72 >> 24)) & 4294967295);
-        let x8_37 = (al_wrap((x8_36 + x13_73)) & 4294967295);
-        let x7_72 = (x7_71 ^ x8_37);
-        let x7_73 = ((al_wrap((x7_72 << 7)) | (x7_72 >> 25)) & 4294967295);
-        let x3_36 = (al_wrap((x3_35 + x4_69)) & 4294967295);
-        let x14_70 = (x14_69 ^ x3_36);
-        let x14_71 = ((al_wrap((x14_70 << 16)) | (x14_70 >> 16)) & 4294967295);
-        let x9_36 = (al_wrap((x9_35 + x14_71)) & 4294967295);
-        let x4_70 = (x4_69 ^ x9_36);
-        let x4_71 = ((al_wrap((x4_70 << 12)) | (x4_70 >> 20)) & 4294967295);
-        let x3_37 = (al_wrap((x3_36 + x4_71)) & 4294967295);
-        let x14_72 = (x14_71 ^ x3_37);
-        let x14_73 = ((al_wrap((x14_72 << 8)) | (x14_72 >> 24)) & 4294967295);
-        let x9_37 = (al_wrap((x9_36 + x14_73)) & 4294967295);
-        let x4_72 = (x4_71 ^ x9_37);
-        let x4_73 = ((al_wrap((x4_72 << 7)) | (x4_72 >> 25)) & 4294967295);
-        let x0_38 = (al_wrap((x0_37 + x4_73)) & 4294967295);
-        let x12_74 = (x12_73 ^ x0_38);
-        let x12_75 = ((al_wrap((x12_74 << 16)) | (x12_74 >> 16)) & 4294967295);
-        let x8_38 = (al_wrap((x8_37 + x12_75)) & 4294967295);
-        let x4_74 = (x4_73 ^ x8_38);
-        let x4_75 = ((al_wrap((x4_74 << 12)) | (x4_74 >> 20)) & 4294967295);
-        let x0_39 = (al_wrap((x0_38 + x4_75)) & 4294967295);
-        let x12_76 = (x12_75 ^ x0_39);
-        let x12_77 = ((al_wrap((x12_76 << 8)) | (x12_76 >> 24)) & 4294967295);
-        let x8_39 = (al_wrap((x8_38 + x12_77)) & 4294967295);
-        let x4_76 = (x4_75 ^ x8_39);
-        let x4_77 = ((al_wrap((x4_76 << 7)) | (x4_76 >> 25)) & 4294967295);
-        let x1_38 = (al_wrap((x1_37 + x5_73)) & 4294967295);
-        let x13_74 = (x13_73 ^ x1_38);
-        let x13_75 = ((al_wrap((x13_74 << 16)) | (x13_74 >> 16)) & 4294967295);
-        let x9_38 = (al_wrap((x9_37 + x13_75)) & 4294967295);
-        let x5_74 = (x5_73 ^ x9_38);
-        let x5_75 = ((al_wrap((x5_74 << 12)) | (x5_74 >> 20)) & 4294967295);
-        let x1_39 = (al_wrap((x1_38 + x5_75)) & 4294967295);
-        let x13_76 = (x13_75 ^ x1_39);
-        let x13_77 = ((al_wrap((x13_76 << 8)) | (x13_76 >> 24)) & 4294967295);
-        let x9_39 = (al_wrap((x9_38 + x13_77)) & 4294967295);
-        let x5_76 = (x5_75 ^ x9_39);
-        let x5_77 = ((al_wrap((x5_76 << 7)) | (x5_76 >> 25)) & 4294967295);
-        let x2_38 = (al_wrap((x2_37 + x6_73)) & 4294967295);
-        let x14_74 = (x14_73 ^ x2_38);
-        let x14_75 = ((al_wrap((x14_74 << 16)) | (x14_74 >> 16)) & 4294967295);
-        let x10_38 = (al_wrap((x10_37 + x14_75)) & 4294967295);
-        let x6_74 = (x6_73 ^ x10_38);
-        let x6_75 = ((al_wrap((x6_74 << 12)) | (x6_74 >> 20)) & 4294967295);
-        let x2_39 = (al_wrap((x2_38 + x6_75)) & 4294967295);
-        let x14_76 = (x14_75 ^ x2_39);
-        let x14_77 = ((al_wrap((x14_76 << 8)) | (x14_76 >> 24)) & 4294967295);
-        let x10_39 = (al_wrap((x10_38 + x14_77)) & 4294967295);
-        let x6_76 = (x6_75 ^ x10_39);
-        let x6_77 = ((al_wrap((x6_76 << 7)) | (x6_76 >> 25)) & 4294967295);
-        let x3_38 = (al_wrap((x3_37 + x7_73)) & 4294967295);
-        let x15_74 = (x15_73 ^ x3_38);
-        let x15_75 = ((al_wrap((x15_74 << 16)) | (x15_74 >> 16)) & 4294967295);
-        let x11_38 = (al_wrap((x11_37 + x15_75)) & 4294967295);
-        let x7_74 = (x7_73 ^ x11_38);
-        let x7_75 = ((al_wrap((x7_74 << 12)) | (x7_74 >> 20)) & 4294967295);
-        let x3_39 = (al_wrap((x3_38 + x7_75)) & 4294967295);
-        let x15_76 = (x15_75 ^ x3_39);
-        let x15_77 = ((al_wrap((x15_76 << 8)) | (x15_76 >> 24)) & 4294967295);
-        let x11_39 = (al_wrap((x11_38 + x15_77)) & 4294967295);
-        let x7_76 = (x7_75 ^ x11_39);
-        let x7_77 = ((al_wrap((x7_76 << 7)) | (x7_76 >> 25)) & 4294967295);
-        let x0_40 = (al_wrap((x0_39 + x5_77)) & 4294967295);
-        let x15_78 = (x15_77 ^ x0_40);
-        let x15_79 = ((al_wrap((x15_78 << 16)) | (x15_78 >> 16)) & 4294967295);
-        let x10_40 = (al_wrap((x10_39 + x15_79)) & 4294967295);
-        let x5_78 = (x5_77 ^ x10_40);
-        let x5_79 = ((al_wrap((x5_78 << 12)) | (x5_78 >> 20)) & 4294967295);
-        let x0_41 = (al_wrap((x0_40 + x5_79)) & 4294967295);
-        let x15_80 = (x15_79 ^ x0_41);
-        let x15_81 = ((al_wrap((x15_80 << 8)) | (x15_80 >> 24)) & 4294967295);
-        let x10_41 = (al_wrap((x10_40 + x15_81)) & 4294967295);
-        let x5_80 = (x5_79 ^ x10_41);
-        let x5_81 = ((al_wrap((x5_80 << 7)) | (x5_80 >> 25)) & 4294967295);
-        let x1_40 = (al_wrap((x1_39 + x6_77)) & 4294967295);
-        let x12_78 = (x12_77 ^ x1_40);
-        let x12_79 = ((al_wrap((x12_78 << 16)) | (x12_78 >> 16)) & 4294967295);
-        let x11_40 = (al_wrap((x11_39 + x12_79)) & 4294967295);
-        let x6_78 = (x6_77 ^ x11_40);
-        let x6_79 = ((al_wrap((x6_78 << 12)) | (x6_78 >> 20)) & 4294967295);
-        let x1_41 = (al_wrap((x1_40 + x6_79)) & 4294967295);
-        let x12_80 = (x12_79 ^ x1_41);
-        let x12_81 = ((al_wrap((x12_80 << 8)) | (x12_80 >> 24)) & 4294967295);
-        let x11_41 = (al_wrap((x11_40 + x12_81)) & 4294967295);
-        let x6_80 = (x6_79 ^ x11_41);
-        let x6_81 = ((al_wrap((x6_80 << 7)) | (x6_80 >> 25)) & 4294967295);
-        let x2_40 = (al_wrap((x2_39 + x7_77)) & 4294967295);
-        let x13_78 = (x13_77 ^ x2_40);
-        let x13_79 = ((al_wrap((x13_78 << 16)) | (x13_78 >> 16)) & 4294967295);
-        let x8_40 = (al_wrap((x8_39 + x13_79)) & 4294967295);
-        let x7_78 = (x7_77 ^ x8_40);
-        let x7_79 = ((al_wrap((x7_78 << 12)) | (x7_78 >> 20)) & 4294967295);
-        let x2_41 = (al_wrap((x2_40 + x7_79)) & 4294967295);
-        let x13_80 = (x13_79 ^ x2_41);
-        let x13_81 = ((al_wrap((x13_80 << 8)) | (x13_80 >> 24)) & 4294967295);
-        let x8_41 = (al_wrap((x8_40 + x13_81)) & 4294967295);
-        let x7_80 = (x7_79 ^ x8_41);
-        let x7_81 = ((al_wrap((x7_80 << 7)) | (x7_80 >> 25)) & 4294967295);
-        let x3_40 = (al_wrap((x3_39 + x4_77)) & 4294967295);
-        let x14_78 = (x14_77 ^ x3_40);
-        let x14_79 = ((al_wrap((x14_78 << 16)) | (x14_78 >> 16)) & 4294967295);
-        let x9_40 = (al_wrap((x9_39 + x14_79)) & 4294967295);
-        let x4_78 = (x4_77 ^ x9_40);
-        let x4_79 = ((al_wrap((x4_78 << 12)) | (x4_78 >> 20)) & 4294967295);
-        let x3_41 = (al_wrap((x3_40 + x4_79)) & 4294967295);
-        let x14_80 = (x14_79 ^ x3_41);
-        let x14_81 = ((al_wrap((x14_80 << 8)) | (x14_80 >> 24)) & 4294967295);
-        let x9_41 = (al_wrap((x9_40 + x14_81)) & 4294967295);
-        let x4_80 = (x4_79 ^ x9_41);
-        let x4_81 = ((al_wrap((x4_80 << 7)) | (x4_80 >> 25)) & 4294967295);
-        concat(bytes_u32((al_wrap((x0_41 + 1634760805)) ^ bytes_u32_at(data, off))), bytes_u32((al_wrap((x1_41 + 857760878)) ^ bytes_u32_at(data, al_wrap((off + 4))))), bytes_u32((al_wrap((x2_41 + 2036477234)) ^ bytes_u32_at(data, al_wrap((off + 8))))), bytes_u32((al_wrap((x3_41 + 1797285236)) ^ bytes_u32_at(data, al_wrap((off + 12))))), bytes_u32((al_wrap((x4_81 + k0)) ^ bytes_u32_at(data, al_wrap((off + 16))))), bytes_u32((al_wrap((x5_81 + k1)) ^ bytes_u32_at(data, al_wrap((off + 20))))), bytes_u32((al_wrap((x6_81 + k2)) ^ bytes_u32_at(data, al_wrap((off + 24))))), bytes_u32((al_wrap((x7_81 + k3)) ^ bytes_u32_at(data, al_wrap((off + 28))))), bytes_u32((al_wrap((x8_41 + k4)) ^ bytes_u32_at(data, al_wrap((off + 32))))), bytes_u32((al_wrap((x9_41 + k5)) ^ bytes_u32_at(data, al_wrap((off + 36))))), bytes_u32((al_wrap((x10_41 + k6)) ^ bytes_u32_at(data, al_wrap((off + 40))))), bytes_u32((al_wrap((x11_41 + k7)) ^ bytes_u32_at(data, al_wrap((off + 44))))), bytes_u32((al_wrap((x12_81 + ctr)) ^ bytes_u32_at(data, al_wrap((off + 48))))), bytes_u32((al_wrap((x13_81 + n0)) ^ bytes_u32_at(data, al_wrap((off + 52))))), bytes_u32((al_wrap((x14_81 + n1)) ^ bytes_u32_at(data, al_wrap((off + 56))))), bytes_u32((al_wrap((x15_81 + n2)) ^ bytes_u32_at(data, al_wrap((off + 60))))))
+        chacha20_unrolled_xor64(key, ctr, nonce, data, off)
     }
 
     /// Produce a block after the caller has checked key, nonce and counter bounds.
@@ -2373,87 +1498,107 @@ pub mod acr_tls {
         ks
     }
 
+    /// Emit 10-round unrolled AES-128 encryption and XOR with data[off..off+16) in flat let* locals.
+    // macro
+    pub fn aes128_unrolled_xor(sbox: Val, ks: Val, w0: Val, w1: Val, w2: Val, w3: Val, data: Val, off: Val) -> Val {
+        let add_round = (|r, acc| {
+            let base = (r * 4);
+            cons(
+                vec![sym("s3"), sym("t3")],
+                cons(
+                    vec![sym("s2"), sym("t2")],
+                    cons(
+                        vec![sym("s1"), sym("t1")],
+                        cons(
+                            vec![sym("s0"), sym("t0")],
+                            cons(
+                                vec![
+                                    sym("t3"),
+                                    vec![
+                                        sym("aes-mix-column"),
+                                        vec![sym("aes-sub-shift"), sbox, sym("s3"), sym("s0"), sym("s1"), sym("s2")],
+                                        vec![sym("i64-vec-ref"), ks, (base + 3)]
+                                    ]
+                                ],
+                                cons(
+                                    vec![
+                                        sym("t2"),
+                                        vec![
+                                            sym("aes-mix-column"),
+                                            vec![sym("aes-sub-shift"), sbox, sym("s2"), sym("s3"), sym("s0"), sym("s1")],
+                                            vec![sym("i64-vec-ref"), ks, (base + 2)]
+                                        ]
+                                    ],
+                                    cons(
+                                        vec![
+                                            sym("t1"),
+                                            vec![
+                                                sym("aes-mix-column"),
+                                                vec![sym("aes-sub-shift"), sbox, sym("s1"), sym("s2"), sym("s3"), sym("s0")],
+                                                vec![sym("i64-vec-ref"), ks, (base + 1)]
+                                            ]
+                                        ],
+                                        cons(
+                                            vec![
+                                                sym("t0"),
+                                                vec![
+                                                    sym("aes-mix-column"),
+                                                    vec![sym("aes-sub-shift"), sbox, sym("s0"), sym("s1"), sym("s2"), sym("s3")],
+                                                    vec![sym("i64-vec-ref"), ks, base]
+                                                ]
+                                            ],
+                                            acc
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        });
+        let rounds = (|self_, r, acc| {
+            if (r >= 10) {
+                acc
+            } else {
+                self_(self_, (r + 1), add_round(r, acc))
+            }
+        });
+        let init = vec![
+            vec![sym("s3"), vec![sym("fxxor"), w3, vec![sym("i64-vec-ref"), ks, 3]]],
+            vec![sym("s2"), vec![sym("fxxor"), w2, vec![sym("i64-vec-ref"), ks, 2]]],
+            vec![sym("s1"), vec![sym("fxxor"), w1, vec![sym("i64-vec-ref"), ks, 1]]],
+            vec![sym("s0"), vec![sym("fxxor"), w0, vec![sym("i64-vec-ref"), ks, 0]]]
+        ];
+        let final_word = (|a, b, c, d, ki, byte_off| {
+            let pos = (if (byte_off == 0) { off } else { vec![sym("fx+"), off, byte_off] });
+            vec![
+                sym("bytes-u32"),
+                vec![
+                    sym("fxxor"),
+                    vec![sym("fxxor"), vec![sym("aes-sub-shift"), sbox, a, b, c, d], vec![sym("i64-vec-ref"), ks, ki]],
+                    vec![sym("bytes-u32-at"), data, pos]
+                ]
+            ]
+        });
+        vec![
+            sym("let*"),
+            reverse(rounds(rounds, 1, init)),
+            vec![
+                sym("cat"),
+                final_word(sym("s0"), sym("s1"), sym("s2"), sym("s3"), 40, 0),
+                final_word(sym("s1"), sym("s2"), sym("s3"), sym("s0"), 41, 4),
+                final_word(sym("s2"), sym("s3"), sym("s0"), sym("s1"), 42, 8),
+                final_word(sym("s3"), sym("s0"), sym("s1"), sym("s2"), 43, 12)
+            ]
+        ]
+    }
+
     /// Encrypt the little-endian input words w0..w3 under ks and XOR the result with data[off..off+16).
-    /// All ten rounds are unrolled directly in locals (zero defmacro overhead).
+    /// All ten rounds are unrolled at compile time into flat locals so state stays in registers.
     // local
     fn aes_xor_block(sbox: String, ks: AesKeys, w0: i64, w1: i64, w2: i64, w3: i64, data: String, off: i64) -> String {
-        let s0 = (w0 ^ ks[0]);
-        let s1 = (w1 ^ ks[1]);
-        let s2 = (w2 ^ ks[2]);
-        let s3 = (w3 ^ ks[3]);
-        let t0 = aes_mix_column(aes_sub_shift(sbox, s0, s1, s2, s3), ks[4]);
-        let t1 = aes_mix_column(aes_sub_shift(sbox, s1, s2, s3, s0), ks[5]);
-        let t2 = aes_mix_column(aes_sub_shift(sbox, s2, s3, s0, s1), ks[6]);
-        let t3 = aes_mix_column(aes_sub_shift(sbox, s3, s0, s1, s2), ks[7]);
-        let s0_2 = t0;
-        let s1_2 = t1;
-        let s2_2 = t2;
-        let s3_2 = t3;
-        let t0_2 = aes_mix_column(aes_sub_shift(sbox, s0_2, s1_2, s2_2, s3_2), ks[8]);
-        let t1_2 = aes_mix_column(aes_sub_shift(sbox, s1_2, s2_2, s3_2, s0_2), ks[9]);
-        let t2_2 = aes_mix_column(aes_sub_shift(sbox, s2_2, s3_2, s0_2, s1_2), ks[10]);
-        let t3_2 = aes_mix_column(aes_sub_shift(sbox, s3_2, s0_2, s1_2, s2_2), ks[11]);
-        let s0_3 = t0_2;
-        let s1_3 = t1_2;
-        let s2_3 = t2_2;
-        let s3_3 = t3_2;
-        let t0_3 = aes_mix_column(aes_sub_shift(sbox, s0_3, s1_3, s2_3, s3_3), ks[12]);
-        let t1_3 = aes_mix_column(aes_sub_shift(sbox, s1_3, s2_3, s3_3, s0_3), ks[13]);
-        let t2_3 = aes_mix_column(aes_sub_shift(sbox, s2_3, s3_3, s0_3, s1_3), ks[14]);
-        let t3_3 = aes_mix_column(aes_sub_shift(sbox, s3_3, s0_3, s1_3, s2_3), ks[15]);
-        let s0_4 = t0_3;
-        let s1_4 = t1_3;
-        let s2_4 = t2_3;
-        let s3_4 = t3_3;
-        let t0_4 = aes_mix_column(aes_sub_shift(sbox, s0_4, s1_4, s2_4, s3_4), ks[16]);
-        let t1_4 = aes_mix_column(aes_sub_shift(sbox, s1_4, s2_4, s3_4, s0_4), ks[17]);
-        let t2_4 = aes_mix_column(aes_sub_shift(sbox, s2_4, s3_4, s0_4, s1_4), ks[18]);
-        let t3_4 = aes_mix_column(aes_sub_shift(sbox, s3_4, s0_4, s1_4, s2_4), ks[19]);
-        let s0_5 = t0_4;
-        let s1_5 = t1_4;
-        let s2_5 = t2_4;
-        let s3_5 = t3_4;
-        let t0_5 = aes_mix_column(aes_sub_shift(sbox, s0_5, s1_5, s2_5, s3_5), ks[20]);
-        let t1_5 = aes_mix_column(aes_sub_shift(sbox, s1_5, s2_5, s3_5, s0_5), ks[21]);
-        let t2_5 = aes_mix_column(aes_sub_shift(sbox, s2_5, s3_5, s0_5, s1_5), ks[22]);
-        let t3_5 = aes_mix_column(aes_sub_shift(sbox, s3_5, s0_5, s1_5, s2_5), ks[23]);
-        let s0_6 = t0_5;
-        let s1_6 = t1_5;
-        let s2_6 = t2_5;
-        let s3_6 = t3_5;
-        let t0_6 = aes_mix_column(aes_sub_shift(sbox, s0_6, s1_6, s2_6, s3_6), ks[24]);
-        let t1_6 = aes_mix_column(aes_sub_shift(sbox, s1_6, s2_6, s3_6, s0_6), ks[25]);
-        let t2_6 = aes_mix_column(aes_sub_shift(sbox, s2_6, s3_6, s0_6, s1_6), ks[26]);
-        let t3_6 = aes_mix_column(aes_sub_shift(sbox, s3_6, s0_6, s1_6, s2_6), ks[27]);
-        let s0_7 = t0_6;
-        let s1_7 = t1_6;
-        let s2_7 = t2_6;
-        let s3_7 = t3_6;
-        let t0_7 = aes_mix_column(aes_sub_shift(sbox, s0_7, s1_7, s2_7, s3_7), ks[28]);
-        let t1_7 = aes_mix_column(aes_sub_shift(sbox, s1_7, s2_7, s3_7, s0_7), ks[29]);
-        let t2_7 = aes_mix_column(aes_sub_shift(sbox, s2_7, s3_7, s0_7, s1_7), ks[30]);
-        let t3_7 = aes_mix_column(aes_sub_shift(sbox, s3_7, s0_7, s1_7, s2_7), ks[31]);
-        let s0_8 = t0_7;
-        let s1_8 = t1_7;
-        let s2_8 = t2_7;
-        let s3_8 = t3_7;
-        let t0_8 = aes_mix_column(aes_sub_shift(sbox, s0_8, s1_8, s2_8, s3_8), ks[32]);
-        let t1_8 = aes_mix_column(aes_sub_shift(sbox, s1_8, s2_8, s3_8, s0_8), ks[33]);
-        let t2_8 = aes_mix_column(aes_sub_shift(sbox, s2_8, s3_8, s0_8, s1_8), ks[34]);
-        let t3_8 = aes_mix_column(aes_sub_shift(sbox, s3_8, s0_8, s1_8, s2_8), ks[35]);
-        let s0_9 = t0_8;
-        let s1_9 = t1_8;
-        let s2_9 = t2_8;
-        let s3_9 = t3_8;
-        let t0_9 = aes_mix_column(aes_sub_shift(sbox, s0_9, s1_9, s2_9, s3_9), ks[36]);
-        let t1_9 = aes_mix_column(aes_sub_shift(sbox, s1_9, s2_9, s3_9, s0_9), ks[37]);
-        let t2_9 = aes_mix_column(aes_sub_shift(sbox, s2_9, s3_9, s0_9, s1_9), ks[38]);
-        let t3_9 = aes_mix_column(aes_sub_shift(sbox, s3_9, s0_9, s1_9, s2_9), ks[39]);
-        let s0_10 = t0_9;
-        let s1_10 = t1_9;
-        let s2_10 = t2_9;
-        let s3_10 = t3_9;
-        concat(bytes_u32(((aes_sub_shift(sbox, s0_10, s1_10, s2_10, s3_10) ^ ks[40]) ^ bytes_u32_at(data, off))), bytes_u32(((aes_sub_shift(sbox, s1_10, s2_10, s3_10, s0_10) ^ ks[41]) ^ bytes_u32_at(data, al_wrap((off + 4))))), bytes_u32(((aes_sub_shift(sbox, s2_10, s3_10, s0_10, s1_10) ^ ks[42]) ^ bytes_u32_at(data, al_wrap((off + 8))))), bytes_u32(((aes_sub_shift(sbox, s3_10, s0_10, s1_10, s2_10) ^ ks[43]) ^ bytes_u32_at(data, al_wrap((off + 12))))))
+        aes128_unrolled_xor(sbox, ks, w0, w1, w2, w3, data, off)
     }
 
     /// Encrypt one 16-byte block.
@@ -2489,136 +1634,249 @@ pub mod acr_tls {
         (((lo >> (s & 63)) | al_wrap((hi << (al_wrap((32 - s)) & 63)))) & 4294967295)
     }
 
+    /// Emit branch-free Karatsuba GF(2^128) multiplication of (y xor block) * h into z0..z3, then evaluate body.
+    // macro
+    pub fn ghash_karatsuba_step(data: Val, off: Val, y0: Val, y1: Val, y2: Val, y3: Val, h0: Val, h1: Val, h2: Val, h3: Val, body: Val) -> Val {
+        let psym = (|pfx, name| {
+            string_to_symbol(concat(pfx, name))
+        });
+        let clmul32 = (|pfx, x_expr, y_expr, out0, out1, acc| {
+            let vx = psym(pfx, "_x");
+            let vy = psym(pfx, "_y");
+            let xa = psym(pfx, "_xa");
+            let xb = psym(pfx, "_xb");
+            let xc = psym(pfx, "_xc");
+            let rl = psym(pfx, "_rl");
+            let rh = psym(pfx, "_rh");
+            cons(
+                vec![out1, vec![sym("fxxor"), vec![sym("fxshr"), rh, 16], vec![sym("fxshr"), rl, 32]]],
+                cons(
+                    vec![out0, vec![sym("fxand"), vec![sym("fxxor"), rl, vec![sym("fxshl"), rh, 16]], 4294967295]],
+                    cons(
+                        vec![rh, vec![sym("clmul-32x16"), xa, xb, xc, vec![sym("fxshr"), vy, 16]]],
+                        cons(
+                            vec![rl, vec![sym("clmul-32x16"), xa, xb, xc, vec![sym("fxand"), vy, 65535]]],
+                            cons(
+                                vec![xc, vec![sym("fxand"), vx, 613566756]],
+                                cons(
+                                    vec![xb, vec![sym("fxand"), vx, 2454267026]],
+                                    cons(
+                                        vec![xa, vec![sym("fxand"), vx, 1227133513]],
+                                        cons(vec![vy, y_expr], cons(vec![vx, x_expr], acc))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        });
+        let clmul64 = (|pfx, u1_e, u0_e, v1_e, v0_e, acc| {
+            let u1 = psym(pfx, "_u1");
+            let u0 = psym(pfx, "_u0");
+            let v1 = psym(pfx, "_v1");
+            let v0 = psym(pfx, "_v0");
+            let l0 = psym(pfx, "_l0");
+            let l1 = psym(pfx, "_l1");
+            let hh0 = psym(pfx, "_h0");
+            let hh1 = psym(pfx, "_h1");
+            let m0 = psym(pfx, "_m0");
+            let m1 = psym(pfx, "_m1");
+            let acc0 = cons(vec![v0, v0_e], cons(vec![v1, v1_e], cons(vec![u0, u0_e], cons(vec![u1, u1_e], acc))));
+            let acc1 = clmul32(concat(pfx, "_l"), u0, v0, l0, l1, acc0);
+            let acc2 = clmul32(concat(pfx, "_h"), u1, v1, hh0, hh1, acc1);
+            let acc3 = clmul32(concat(pfx, "_m"), vec![sym("fxxor"), u0, u1], vec![sym("fxxor"), v0, v1], m0, m1, acc2);
+            cons(
+                vec![psym(pfx, "0"), l0],
+                cons(
+                    vec![psym(pfx, "1"), vec![sym("fxxor"), l1, vec![sym("fxxor"), m0, vec![sym("fxxor"), l0, hh0]]]],
+                    cons(
+                        vec![psym(pfx, "2"), vec![sym("fxxor"), hh0, vec![sym("fxxor"), m1, vec![sym("fxxor"), l1, hh1]]]],
+                        cons(vec![psym(pfx, "3"), hh1], acc3)
+                    )
+                )
+            )
+        });
+        let init = vec![
+            vec![
+                sym("a3"),
+                vec![
+                    sym("fxxor"),
+                    y3,
+                    vec![sym("bswap32"), vec![sym("bytes-u32-at"), data, vec![sym("fx+"), off, 12]]]
+                ]
+            ],
+            vec![
+                sym("a2"),
+                vec![
+                    sym("fxxor"),
+                    y2,
+                    vec![sym("bswap32"), vec![sym("bytes-u32-at"), data, vec![sym("fx+"), off, 8]]]
+                ]
+            ],
+            vec![
+                sym("a1"),
+                vec![
+                    sym("fxxor"),
+                    y1,
+                    vec![sym("bswap32"), vec![sym("bytes-u32-at"), data, vec![sym("fx+"), off, 4]]]
+                ]
+            ],
+            vec![sym("a0"), vec![sym("fxxor"), y0, vec![sym("bswap32"), vec![sym("bytes-u32-at"), data, off]]]]
+        ];
+        let after_muls = clmul64("pm", vec![sym("fxxor"), sym("a0"), sym("a2")], vec![sym("fxxor"), sym("a1"), sym("a3")], vec![sym("fxxor"), h0, h2], vec![sym("fxxor"), h1, h3], clmul64("ph", sym("a0"), sym("a1"), h0, h1, clmul64("pl", sym("a2"), sym("a3"), h2, h3, init)));
+        let shr_mix = (|hi, lo| {
+            vec![
+                sym("fxxor"),
+                vec![sym("fxxor"), lo, vec![sym("shr128-word"), hi, lo, 1]],
+                vec![sym("fxxor"), vec![sym("shr128-word"), hi, lo, 2], vec![sym("shr128-word"), hi, lo, 7]]
+            ]
+        });
+        let reduce_bnds = vec![
+            vec![
+                sym("p2"),
+                vec![
+                    sym("fxxor"),
+                    sym("pl2"),
+                    vec![sym("fxxor"), sym("pm0"), vec![sym("fxxor"), sym("pl0"), sym("ph0")]]
+                ]
+            ],
+            vec![
+                sym("p3"),
+                vec![
+                    sym("fxxor"),
+                    sym("pl3"),
+                    vec![sym("fxxor"), sym("pm1"), vec![sym("fxxor"), sym("pl1"), sym("ph1")]]
+                ]
+            ],
+            vec![
+                sym("p4"),
+                vec![
+                    sym("fxxor"),
+                    sym("ph0"),
+                    vec![sym("fxxor"), sym("pm2"), vec![sym("fxxor"), sym("pl2"), sym("ph2")]]
+                ]
+            ],
+            vec![
+                sym("p5"),
+                vec![
+                    sym("fxxor"),
+                    sym("ph1"),
+                    vec![sym("fxxor"), sym("pm3"), vec![sym("fxxor"), sym("pl3"), sym("ph3")]]
+                ]
+            ],
+            vec![sym("d0"), vec![sym("fxand"), vec![sym("fxshl"), sym("pl0"), 1], 4294967295]],
+            vec![
+                sym("d1"),
+                vec![
+                    sym("fxand"),
+                    vec![sym("fxor"), vec![sym("fxshl"), sym("pl1"), 1], vec![sym("fxshr"), sym("pl0"), 31]],
+                    4294967295
+                ]
+            ],
+            vec![
+                sym("d2"),
+                vec![
+                    sym("fxand"),
+                    vec![sym("fxor"), vec![sym("fxshl"), sym("p2"), 1], vec![sym("fxshr"), sym("pl1"), 31]],
+                    4294967295
+                ]
+            ],
+            vec![
+                sym("d3"),
+                vec![
+                    sym("fxand"),
+                    vec![sym("fxor"), vec![sym("fxshl"), sym("p3"), 1], vec![sym("fxshr"), sym("p2"), 31]],
+                    4294967295
+                ]
+            ],
+            vec![
+                sym("e3"),
+                vec![
+                    sym("fxand"),
+                    vec![
+                        sym("fxxor"),
+                        vec![sym("fxxor"), vec![sym("fxshl"), sym("d0"), 31], vec![sym("fxshl"), sym("d0"), 30]],
+                        vec![sym("fxshl"), sym("d0"), 25]
+                    ],
+                    4294967295
+                ]
+            ],
+            vec![
+                sym("f0"),
+                vec![
+                    sym("fxxor"),
+                    vec![sym("fxxor"), sym("e3"), vec![sym("fxshr"), sym("e3"), 1]],
+                    vec![sym("fxxor"), vec![sym("fxshr"), sym("e3"), 2], vec![sym("fxshr"), sym("e3"), 7]]
+                ]
+            ],
+            vec![
+                sym("z0"),
+                vec![
+                    sym("fxxor"),
+                    vec![
+                        sym("fxxor"),
+                        vec![
+                            sym("fxand"),
+                            vec![sym("fxor"), vec![sym("fxshl"), sym("ph3"), 1], vec![sym("fxshr"), sym("ph2"), 31]],
+                            4294967295
+                        ],
+                        sym("f0")
+                    ],
+                    vec![
+                        sym("fxxor"),
+                        vec![sym("fxxor"), sym("d3"), vec![sym("fxshr"), sym("d3"), 1]],
+                        vec![sym("fxxor"), vec![sym("fxshr"), sym("d3"), 2], vec![sym("fxshr"), sym("d3"), 7]]
+                    ]
+                ]
+            ],
+            vec![
+                sym("z1"),
+                vec![
+                    sym("fxxor"),
+                    vec![
+                        sym("fxand"),
+                        vec![sym("fxor"), vec![sym("fxshl"), sym("ph2"), 1], vec![sym("fxshr"), sym("p5"), 31]],
+                        4294967295
+                    ],
+                    shr_mix(sym("d3"), sym("d2"))
+                ]
+            ],
+            vec![
+                sym("z2"),
+                vec![
+                    sym("fxxor"),
+                    vec![
+                        sym("fxand"),
+                        vec![sym("fxor"), vec![sym("fxshl"), sym("p5"), 1], vec![sym("fxshr"), sym("p4"), 31]],
+                        4294967295
+                    ],
+                    shr_mix(sym("d2"), sym("d1"))
+                ]
+            ],
+            vec![
+                sym("z3"),
+                vec![
+                    sym("fxxor"),
+                    vec![
+                        sym("fxand"),
+                        vec![sym("fxor"), vec![sym("fxshl"), sym("p4"), 1], vec![sym("fxshr"), sym("p3"), 31]],
+                        4294967295
+                    ],
+                    shr_mix(sym("d1"), sym("d0"))
+                ]
+            ]
+        ];
+        vec![sym("let*"), append(reverse(after_muls), reduce_bnds), body]
+    }
+
     /// Absorb data[off..end), then each (bytes . end) segment, into the GHASH state y0..y3 with hash subkey
-    /// h0..h3, using branch-free table-free Karatsuba carry-less multiplication (zero defmacro overhead).
+    /// h0..h3, using branch-free table-free Karatsuba carry-less multiplication unrolled at compile time.
     // local
     fn ghash_loop(data: String, off: i64, end: i64, segs: Vec<(String, i64)>, h0: i64, h1: i64, h2: i64, h3: i64, y0: i64, y1: i64, y2: i64, y3: i64) -> String {
         let rem = al_wrap((end - off));
         if (rem >= 16) {
-            let a0 = (y0 ^ bswap32(bytes_u32_at(data, off)));
-            let a1 = (y1 ^ bswap32(bytes_u32_at(data, al_wrap((off + 4)))));
-            let a2 = (y2 ^ bswap32(bytes_u32_at(data, al_wrap((off + 8)))));
-            let a3 = (y3 ^ bswap32(bytes_u32_at(data, al_wrap((off + 12)))));
-            let pl_u1 = a2;
-            let pl_u0 = a3;
-            let pl_v1 = h2;
-            let pl_v0 = h3;
-            let pl_l_x = pl_u0;
-            let pl_l_y = pl_v0;
-            let pl_l_xa = (pl_l_x & 1227133513);
-            let pl_l_xb = (pl_l_x & 2454267026);
-            let pl_l_xc = (pl_l_x & 613566756);
-            let pl_l_rl = clmul_32x16(pl_l_xa, pl_l_xb, pl_l_xc, (pl_l_y & 65535));
-            let pl_l_rh = clmul_32x16(pl_l_xa, pl_l_xb, pl_l_xc, (pl_l_y >> 16));
-            let pl_l0 = ((pl_l_rl ^ al_wrap((pl_l_rh << 16))) & 4294967295);
-            let pl_l1 = ((pl_l_rh >> 16) ^ (pl_l_rl >> 32));
-            let pl_h_x = pl_u1;
-            let pl_h_y = pl_v1;
-            let pl_h_xa = (pl_h_x & 1227133513);
-            let pl_h_xb = (pl_h_x & 2454267026);
-            let pl_h_xc = (pl_h_x & 613566756);
-            let pl_h_rl = clmul_32x16(pl_h_xa, pl_h_xb, pl_h_xc, (pl_h_y & 65535));
-            let pl_h_rh = clmul_32x16(pl_h_xa, pl_h_xb, pl_h_xc, (pl_h_y >> 16));
-            let pl_h0 = ((pl_h_rl ^ al_wrap((pl_h_rh << 16))) & 4294967295);
-            let pl_h1 = ((pl_h_rh >> 16) ^ (pl_h_rl >> 32));
-            let pl_m_x = (pl_u0 ^ pl_u1);
-            let pl_m_y = (pl_v0 ^ pl_v1);
-            let pl_m_xa = (pl_m_x & 1227133513);
-            let pl_m_xb = (pl_m_x & 2454267026);
-            let pl_m_xc = (pl_m_x & 613566756);
-            let pl_m_rl = clmul_32x16(pl_m_xa, pl_m_xb, pl_m_xc, (pl_m_y & 65535));
-            let pl_m_rh = clmul_32x16(pl_m_xa, pl_m_xb, pl_m_xc, (pl_m_y >> 16));
-            let pl_m0 = ((pl_m_rl ^ al_wrap((pl_m_rh << 16))) & 4294967295);
-            let pl_m1 = ((pl_m_rh >> 16) ^ (pl_m_rl >> 32));
-            let pl3 = pl_h1;
-            let pl2 = (pl_h0 ^ (pl_m1 ^ (pl_l1 ^ pl_h1)));
-            let pl1 = (pl_l1 ^ (pl_m0 ^ (pl_l0 ^ pl_h0)));
-            let pl0 = pl_l0;
-            let ph_u1 = a0;
-            let ph_u0 = a1;
-            let ph_v1 = h0;
-            let ph_v0 = h1;
-            let ph_l_x = ph_u0;
-            let ph_l_y = ph_v0;
-            let ph_l_xa = (ph_l_x & 1227133513);
-            let ph_l_xb = (ph_l_x & 2454267026);
-            let ph_l_xc = (ph_l_x & 613566756);
-            let ph_l_rl = clmul_32x16(ph_l_xa, ph_l_xb, ph_l_xc, (ph_l_y & 65535));
-            let ph_l_rh = clmul_32x16(ph_l_xa, ph_l_xb, ph_l_xc, (ph_l_y >> 16));
-            let ph_l0 = ((ph_l_rl ^ al_wrap((ph_l_rh << 16))) & 4294967295);
-            let ph_l1 = ((ph_l_rh >> 16) ^ (ph_l_rl >> 32));
-            let ph_h_x = ph_u1;
-            let ph_h_y = ph_v1;
-            let ph_h_xa = (ph_h_x & 1227133513);
-            let ph_h_xb = (ph_h_x & 2454267026);
-            let ph_h_xc = (ph_h_x & 613566756);
-            let ph_h_rl = clmul_32x16(ph_h_xa, ph_h_xb, ph_h_xc, (ph_h_y & 65535));
-            let ph_h_rh = clmul_32x16(ph_h_xa, ph_h_xb, ph_h_xc, (ph_h_y >> 16));
-            let ph_h0 = ((ph_h_rl ^ al_wrap((ph_h_rh << 16))) & 4294967295);
-            let ph_h1 = ((ph_h_rh >> 16) ^ (ph_h_rl >> 32));
-            let ph_m_x = (ph_u0 ^ ph_u1);
-            let ph_m_y = (ph_v0 ^ ph_v1);
-            let ph_m_xa = (ph_m_x & 1227133513);
-            let ph_m_xb = (ph_m_x & 2454267026);
-            let ph_m_xc = (ph_m_x & 613566756);
-            let ph_m_rl = clmul_32x16(ph_m_xa, ph_m_xb, ph_m_xc, (ph_m_y & 65535));
-            let ph_m_rh = clmul_32x16(ph_m_xa, ph_m_xb, ph_m_xc, (ph_m_y >> 16));
-            let ph_m0 = ((ph_m_rl ^ al_wrap((ph_m_rh << 16))) & 4294967295);
-            let ph_m1 = ((ph_m_rh >> 16) ^ (ph_m_rl >> 32));
-            let ph3 = ph_h1;
-            let ph2 = (ph_h0 ^ (ph_m1 ^ (ph_l1 ^ ph_h1)));
-            let ph1 = (ph_l1 ^ (ph_m0 ^ (ph_l0 ^ ph_h0)));
-            let ph0 = ph_l0;
-            let pm_u1 = (a0 ^ a2);
-            let pm_u0 = (a1 ^ a3);
-            let pm_v1 = (h0 ^ h2);
-            let pm_v0 = (h1 ^ h3);
-            let pm_l_x = pm_u0;
-            let pm_l_y = pm_v0;
-            let pm_l_xa = (pm_l_x & 1227133513);
-            let pm_l_xb = (pm_l_x & 2454267026);
-            let pm_l_xc = (pm_l_x & 613566756);
-            let pm_l_rl = clmul_32x16(pm_l_xa, pm_l_xb, pm_l_xc, (pm_l_y & 65535));
-            let pm_l_rh = clmul_32x16(pm_l_xa, pm_l_xb, pm_l_xc, (pm_l_y >> 16));
-            let pm_l0 = ((pm_l_rl ^ al_wrap((pm_l_rh << 16))) & 4294967295);
-            let pm_l1 = ((pm_l_rh >> 16) ^ (pm_l_rl >> 32));
-            let pm_h_x = pm_u1;
-            let pm_h_y = pm_v1;
-            let pm_h_xa = (pm_h_x & 1227133513);
-            let pm_h_xb = (pm_h_x & 2454267026);
-            let pm_h_xc = (pm_h_x & 613566756);
-            let pm_h_rl = clmul_32x16(pm_h_xa, pm_h_xb, pm_h_xc, (pm_h_y & 65535));
-            let pm_h_rh = clmul_32x16(pm_h_xa, pm_h_xb, pm_h_xc, (pm_h_y >> 16));
-            let pm_h0 = ((pm_h_rl ^ al_wrap((pm_h_rh << 16))) & 4294967295);
-            let pm_h1 = ((pm_h_rh >> 16) ^ (pm_h_rl >> 32));
-            let pm_m_x = (pm_u0 ^ pm_u1);
-            let pm_m_y = (pm_v0 ^ pm_v1);
-            let pm_m_xa = (pm_m_x & 1227133513);
-            let pm_m_xb = (pm_m_x & 2454267026);
-            let pm_m_xc = (pm_m_x & 613566756);
-            let pm_m_rl = clmul_32x16(pm_m_xa, pm_m_xb, pm_m_xc, (pm_m_y & 65535));
-            let pm_m_rh = clmul_32x16(pm_m_xa, pm_m_xb, pm_m_xc, (pm_m_y >> 16));
-            let pm_m0 = ((pm_m_rl ^ al_wrap((pm_m_rh << 16))) & 4294967295);
-            let pm_m1 = ((pm_m_rh >> 16) ^ (pm_m_rl >> 32));
-            let pm3 = pm_h1;
-            let pm2 = (pm_h0 ^ (pm_m1 ^ (pm_l1 ^ pm_h1)));
-            let pm1 = (pm_l1 ^ (pm_m0 ^ (pm_l0 ^ pm_h0)));
-            let pm0 = pm_l0;
-            let p2 = (pl2 ^ (pm0 ^ (pl0 ^ ph0)));
-            let p3 = (pl3 ^ (pm1 ^ (pl1 ^ ph1)));
-            let p4 = (ph0 ^ (pm2 ^ (pl2 ^ ph2)));
-            let p5 = (ph1 ^ (pm3 ^ (pl3 ^ ph3)));
-            let d0 = (al_wrap((pl0 << 1)) & 4294967295);
-            let d1 = ((al_wrap((pl1 << 1)) | (pl0 >> 31)) & 4294967295);
-            let d2 = ((al_wrap((p2 << 1)) | (pl1 >> 31)) & 4294967295);
-            let d3 = ((al_wrap((p3 << 1)) | (p2 >> 31)) & 4294967295);
-            let e3 = (((al_wrap((d0 << 31)) ^ al_wrap((d0 << 30))) ^ al_wrap((d0 << 25))) & 4294967295);
-            let f0 = ((e3 ^ (e3 >> 1)) ^ ((e3 >> 2) ^ (e3 >> 7)));
-            let z0 = ((((al_wrap((ph3 << 1)) | (ph2 >> 31)) & 4294967295) ^ f0) ^ ((d3 ^ (d3 >> 1)) ^ ((d3 >> 2) ^ (d3 >> 7))));
-            let z1 = (((al_wrap((ph2 << 1)) | (p5 >> 31)) & 4294967295) ^ ((d2 ^ shr128_word(d3, d2, 1)) ^ (shr128_word(d3, d2, 2) ^ shr128_word(d3, d2, 7))));
-            let z2 = (((al_wrap((p5 << 1)) | (p4 >> 31)) & 4294967295) ^ ((d1 ^ shr128_word(d2, d1, 1)) ^ (shr128_word(d2, d1, 2) ^ shr128_word(d2, d1, 7))));
-            let z3 = (((al_wrap((p4 << 1)) | (p3 >> 31)) & 4294967295) ^ ((d0 ^ shr128_word(d1, d0, 1)) ^ (shr128_word(d1, d0, 2) ^ shr128_word(d1, d0, 7))));
-            ghash_loop(data, al_wrap((off + 16)), end, segs, h0, h1, h2, h3, z0, z1, z2, z3)
+            ghash_karatsuba_step(data, off, y0, y1, y2, y3, h0, h1, h2, h3, ghash_loop(data, al_wrap((off + 16)), end, segs, h0, h1, h2, h3, z0, z1, z2, z3))
         } else if (rem > 0) {
             ghash_loop(concat((&data[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */), zero_bytes(al_wrap((16 - rem)))), 0, 16, segs, h0, h1, h2, h3, y0, y1, y2, y3)
         } else if segs.is_none() {

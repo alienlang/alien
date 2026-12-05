@@ -372,19 +372,19 @@ chan_ctrl_owner_dead(Worker, Reason, Sent) ->
         [down, From_2, _] when (From_2 =:= Worker) -> true
     end.
 
-%% After the consumer dies, immediately answer further sends with SessionClosed
-%% and exit once the producer closes or terminates.
+%% After the consumer dies or close completes, keep answering further sends and closes
+%% immediately with SessionClosed and exit once the producer terminates.
 % local
 % !caps: !actors
-% -spec chan_ctrl_dead(pid(), atom()) -> boolean().
-chan_ctrl_dead(Owner, Reason) ->
+% -spec chan_ctrl_closed(pid(), atom()) -> boolean().
+chan_ctrl_closed(Owner, Reason) ->
     receive
         {chansendreq, Reply, _} -> (Reply ! {chanack, self(), make_sessionclosed(Reason)}),
-        chan_ctrl_dead(Owner, Reason);
+        chan_ctrl_closed(Owner, Reason);
         {chanclosereq, Reply_1} -> (Reply_1 ! {chanack, self(), make_sessionclosed(Reason)}),
-        true;
-        {chancredit, _, _} -> chan_ctrl_dead(Owner, Reason);
-        {chandrained, _} -> chan_ctrl_dead(Owner, Reason);
+        chan_ctrl_closed(Owner, Reason);
+        {chancredit, _, _} -> chan_ctrl_closed(Owner, Reason);
+        {chandrained, _} -> chan_ctrl_closed(Owner, Reason);
         [down, From, _] when (From =:= Owner) -> true
     end.
 
@@ -398,10 +398,13 @@ chan_ctrl_joining(Owner, Worker, Drained) ->
         {chancredit, From, _} when (From =:= Worker) -> chan_ctrl_joining(Owner, Worker, Drained);
         {chandrained, From_1} when (From_1 =:= Worker) -> chan_ctrl_joining(Owner, Worker, true);
         [down, From_2, Reason] when (From_2 =:= Worker) -> case (al_truthy(Drained) andalso (Reason =:= normal)) of
-            true -> (Owner ! {chanack, self(), true});
-            false -> (Owner ! {chanack, self(), make_sessionclosed(Reason)})
-        end,
-        true;
+            true ->
+                (Owner ! {chanack, self(), true}),
+                chan_ctrl_closed(Owner, closed);
+            false ->
+                (Owner ! {chanack, self(), make_sessionclosed(Reason)}),
+                chan_ctrl_closed(Owner, Reason)
+        end;
         [down, From_3, _] when (From_3 =:= Owner) -> true
     end.
 
@@ -425,15 +428,11 @@ chan_ctrl_recv(Owner, Worker, Credits, PendingSend, WaitingClose) ->
             false -> chan_ctrl_loop(Owner, Worker, Credits, {nopendingsend}, true)
         end;
         {chancredit, From, Count} when (From =:= Worker) -> chan_ctrl_loop(Owner, Worker, al_wrap((Credits + Count)), PendingSend, WaitingClose);
-        [down, From_1, Reason] when (From_1 =:= Worker) -> case al_truthy(WaitingClose) of
-            true -> (Owner ! {chanack, self(), make_sessionclosed(Reason)}),
-            true;
-            false -> case al_truthy(pending_send_p(PendingSend)) of
-                true -> (Owner ! {chanack, self(), make_sessionclosed(Reason)}),
-                chan_ctrl_dead(Owner, Reason);
-                false -> chan_ctrl_dead(Owner, Reason)
-            end
-        end;
+        [down, From_1, Reason] when (From_1 =:= Worker) -> case (al_truthy(WaitingClose) orelse al_truthy(pending_send_p(PendingSend))) of
+            true -> (Owner ! {chanack, self(), make_sessionclosed(Reason)});
+            false -> nil
+        end,
+        chan_ctrl_closed(Owner, Reason);
         [down, From_2, Reason_1] when (From_2 =:= Owner) -> case (Credits > 0) of
             true ->
                 (Worker ! {boundedabort, Reason_1}),
@@ -491,7 +490,7 @@ bounded_chan_new(Capacity, Consume) ->
     end.
 
 %% Atomically enqueue an item through the coordinator, blocking only when no credit is available.
-%% Repeated sends after SessionClosed return SessionClosed immediately without blocking.
+%% Repeated sends after SessionClosed or after close return SessionClosed immediately without blocking.
 % !caps: !actors
 % -spec bounded_chan_send(boundedchan(A), A) -> boolean() | sessionclosed().
 bounded_chan_send(Ch, Value) ->
@@ -548,8 +547,9 @@ bounded_chan_recv(Receiver) ->
             end
     end.
 
-%% Atomically send credited EOF through the coordinator and join the consumer. Closing after
-%% SessionClosed returns SessionClosed immediately without blocking and cleans up the coordinator.
+%% Atomically send credited EOF through the coordinator and join the consumer. Repeated closes
+%% or sends after close or SessionClosed return SessionClosed immediately without blocking;
+%% the coordinator exits automatically once the owner terminates.
 % !caps: !actors
 % -spec bounded_chan_close(boundedchan(A)) -> boolean() | sessionclosed().
 bounded_chan_close(Ch) ->
@@ -560,8 +560,7 @@ bounded_chan_close(Ch) ->
         false ->
             (Ctrl ! {chanclosereq, Owner}),
             receive
-                {chanack, From, Res} when (From =:= Ctrl) -> await_down(Ctrl),
-                Res;
+                {chanack, From, Res} when (From =:= Ctrl) -> Res;
                 [down, From_1, Reason] when (From_1 =:= Ctrl) -> make_sessionclosed(Reason)
             end
     end.

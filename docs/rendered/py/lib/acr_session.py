@@ -484,23 +484,23 @@ def acr_session__chan_ctrl_owner_dead[A](worker: Pid[AcrSession__BoundedFrame[A]
         case [_xa_m0, from_, _] if (_xa_m0 == sym("down") and al_equal(from_, worker)):
             return True
 
-# After the consumer dies, immediately answer further sends with SessionClosed
-# and exit once the producer closes or terminates.
+# After the consumer dies or close completes, keep answering further sends and closes
+# immediately with SessionClosed and exit once the producer terminates.
 # local
 # !caps: !actors
-def acr_session__chan_ctrl_dead(owner: Pid[AcrSession__ChanReply], reason: str) -> bool:
+def acr_session__chan_ctrl_closed(owner: Pid[AcrSession__ChanReply], reason: str) -> bool:
     __xar_msg = recv()  # recv-match
     match __xar_msg:
         case AcrSession__ChanSendReq(reply, _):
             send(reply, AcrSession__ChanAck(self(), acr_session__make_sessionclosed(reason)))
-            return acr_session__chan_ctrl_dead(owner, reason)
+            return acr_session__chan_ctrl_closed(owner, reason)
         case AcrSession__ChanCloseReq(reply):
             send(reply, AcrSession__ChanAck(self(), acr_session__make_sessionclosed(reason)))
-            return True
+            return acr_session__chan_ctrl_closed(owner, reason)
         case AcrSession__ChanCredit(_, _):
-            return acr_session__chan_ctrl_dead(owner, reason)
+            return acr_session__chan_ctrl_closed(owner, reason)
         case AcrSession__ChanDrained(_):
-            return acr_session__chan_ctrl_dead(owner, reason)
+            return acr_session__chan_ctrl_closed(owner, reason)
         case [_xa_m0, from_, _] if (_xa_m0 == sym("down") and al_equal(from_, owner)):
             return True
 
@@ -518,9 +518,10 @@ def acr_session__chan_ctrl_joining[A](owner: Pid[AcrSession__ChanReply], worker:
         case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, worker)):
             if (al_truthy(drained) and al_eq(reason, sym("normal"))):
                 send(owner, AcrSession__ChanAck(self(), True))
+                return acr_session__chan_ctrl_closed(owner, sym("closed"))
             else:
                 send(owner, AcrSession__ChanAck(self(), acr_session__make_sessionclosed(reason)))
-            return True
+                return acr_session__chan_ctrl_closed(owner, reason)
         case [_xa_m0, from_, _] if (_xa_m0 == sym("down") and al_equal(from_, owner)):
             return True
 
@@ -546,14 +547,9 @@ def acr_session__chan_ctrl_recv[A](owner: Pid[AcrSession__ChanReply], worker: Pi
         case AcrSession__ChanCredit(from_, count) if al_equal(from_, worker):
             return acr_session__chan_ctrl_loop(owner, worker, al_wrap((credits + count)), pending_send, waiting_close)
         case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, worker)):
-            if al_truthy(waiting_close):
+            if (al_truthy(waiting_close) or al_truthy(acr_session__pending_send_p(pending_send))):
                 send(owner, AcrSession__ChanAck(self(), acr_session__make_sessionclosed(reason)))
-                return True
-            elif al_truthy(acr_session__pending_send_p(pending_send)):
-                send(owner, AcrSession__ChanAck(self(), acr_session__make_sessionclosed(reason)))
-                return acr_session__chan_ctrl_dead(owner, reason)
-            else:
-                return acr_session__chan_ctrl_dead(owner, reason)
+            return acr_session__chan_ctrl_closed(owner, reason)
         case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, owner)):
             if (credits > 0):
                 send(worker, AcrSession__BoundedAbort(reason))
@@ -616,7 +612,7 @@ def acr_session__bounded_chan_new[A, Ignored](capacity: int, consume: Callable[[
         return acr_session__make_boundedchan(owner, ctrl, capacity)
 
 # Atomically enqueue an item through the coordinator, blocking only when no credit is available.
-# Repeated sends after SessionClosed return SessionClosed immediately without blocking.
+# Repeated sends after SessionClosed or after close return SessionClosed immediately without blocking.
 # !caps: !actors
 def acr_session__bounded_chan_send[A](ch: AcrSession__BoundedChan[A], value: A) -> bool | AcrSession__SessionClosed:
     owner = acr_session__boundedchan_owner(ch)
@@ -675,8 +671,9 @@ def acr_session__bounded_chan_recv[A](receiver: AcrSession__BoundedReceiver[A]) 
                 acr_session__bounded_pop_pending()
                 return acr_session__make_sessionclosed(reason)
 
-# Atomically send credited EOF through the coordinator and join the consumer. Closing after
-# SessionClosed returns SessionClosed immediately without blocking and cleans up the coordinator.
+# Atomically send credited EOF through the coordinator and join the consumer. Repeated closes
+# or sends after close or SessionClosed return SessionClosed immediately without blocking;
+# the coordinator exits automatically once the owner terminates.
 # !caps: !actors
 def acr_session__bounded_chan_close[A](ch: AcrSession__BoundedChan[A]) -> bool | AcrSession__SessionClosed:
     owner = acr_session__boundedchan_owner(ch)
@@ -688,7 +685,6 @@ def acr_session__bounded_chan_close[A](ch: AcrSession__BoundedChan[A]) -> bool |
         __xar_msg = recv()  # recv-match
         match __xar_msg:
             case AcrSession__ChanAck(from_, res) if al_equal(from_, ctrl):
-                acr_session__await_down(ctrl)
                 return res
             case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, ctrl)):
                 return acr_session__make_sessionclosed(reason)

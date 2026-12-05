@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 568 fns, 0 structs | 214 effectful]
+# [Alien pure view (python) | 598 fns, 0 structs | 236 effectful]
 # effects: sys-exec=65, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1231,11 +1231,10 @@ def xac_staging_dir_safe_for_file_p(dir: str) -> bool:
             else None
         )
 
-# Pre-create a private mode-0600 staging file in dir using 122-bit kernel CSPRNG entropy before spawning the compiler.
-# Returns ('file . path) on success, or nil to fall back to mktemp -d staging (unlinking any partial file created on failure).
+# Write a private mode-0600 staging file with a kernel CSPRNG name, or return nil for directory staging.
 # local
 # !caps: (!fs !try)
-def xac_alloc_staging_file(dir: str) -> Any:
+def xac_alloc_staging_file(dir: str, body: str) -> Any:
     if (al_num_eq(al_len(dir), 0) or (not al_truthy(xac_staging_dir_safe_for_file_p(dir)))):
         return None
     else:
@@ -1247,7 +1246,7 @@ def xac_alloc_staging_file(dir: str) -> Any:
             if (not (xac_try_lstat(path) is None)):
                 return None
             else:
-                w = xa_try((lambda : bytes_write_file("", path, 384)))
+                w = xa_try((lambda : bytes_write_file(body, path, 384)))
                 if (not al_eq(al_at(w, 0), sym("ok"))):
                     st_fail = xac_try_lstat(path)
                     if ((not (st_fail is None)) and
@@ -1262,7 +1261,7 @@ def xac_alloc_staging_file(dir: str) -> Any:
                     if ((not (st is None)) and
                         (nth(3, st) is None) and
                         al_num_eq((nth(2, st) & 61440), 32768) and
-                        al_num_eq(nth(0, st), 0) and
+                        al_num_eq(nth(0, st), al_len(body)) and
                         al_num_eq((nth(2, st) & 511), 384)):
                         return cons(sym("file"), path)
                     else:
@@ -1407,6 +1406,7 @@ def xac_print_help() -> int:
     print("  --file <path>             Input .aln source file to compile or extract")
     print("  --aln-manifest <path>     Manifest file listing .aln sources to compile")
     print("  --jit-aln <path>          Run in-process W^X JIT directly via native compiler")
+    print("  --no-macro-cache          Bypass the private macro expansion cache")
     print("  --sandbox                 Run --jit-aln in Tier 1 hardened in-process sandbox")
     print("  --safe-jit                Run --jit-aln in Tier 2 OS-isolated seccomp-bpf sandbox (--caps none)")
     print("  --compile-daemon          Invoke native compiler --compile-daemon")
@@ -1440,7 +1440,7 @@ def xac_print_help() -> int:
     print("  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_qos.aln enabled (with --acr)")
     print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
     print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
-    print("  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)")
+    print("  --target <triple>         Target OS/arch (default: x86-64-linux)")
     print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),")
     print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),")
     print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),")
@@ -1448,8 +1448,7 @@ def xac_print_help() -> int:
     print("                            x86-64-linux-android (x86_64-linux-android, android-x64),")
     print("                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),")
     print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)")
-    print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; a clang-linked Mach-O on a macOS host;")
-    print("                            default: temp file cleaned up after run)")
+    print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; default: temp file cleaned up after run)")
     print("  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),")
     print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools")
     print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)")
@@ -1638,20 +1637,15 @@ def xac_non_x64_target_p(opts: XacOpts) -> bool:
     tgt = opts.get("target")
     return (al_bool((not (tgt is None))) and al_bool((not al_equal(tgt, "x86-64-linux"))))
 
-# Check whether any object-emission or host-linking output flag is active (including the native macOS temporary
-# link `darwin-tmp-link`).
+# Check whether any object-emission or host-linking output flag is active.
 def xac_obj_mode_p(opts: XacOpts) -> bool:
     return (
-        True
-        if (not (opts.get("out-obj") is None))
-        else al_or(
-            opts.get("darwin-tmp-link"),
-            lambda: (
-                al_bool((not (opts.get("link-exe") is None))) or
-                (
-                    al_bool((not (opts.get("link-shared") is None))) or
-                    al_bool((not (opts.get("link-staticlib") is None)))
-                )
+        al_bool((not (opts.get("out-obj") is None))) or
+        (
+            al_bool((not (opts.get("link-exe") is None))) or
+            (
+                al_bool((not (opts.get("link-shared") is None))) or
+                al_bool((not (opts.get("link-staticlib") is None)))
             )
         )
     )
@@ -2051,6 +2045,8 @@ def xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult[Any]:
             return xac_take_str(a, rest, opts, "manifest")
         elif al_equal(a, "--jit-aln"):
             return xac_take_str(a, rest, opts, "jit-aln")
+        elif al_equal(a, "--no-macro-cache"):
+            return xac_parse_args_loop(rest, map_put(opts, "no-macro-cache", True))
         elif al_equal(a, "--reader-self-test"):
             return xac_parse_args_loop(rest, map_put(opts, "reader-self-test", True))
         elif al_equal(a, "--sandbox"):
@@ -3229,58 +3225,6 @@ def xac_host_darwin_p() -> bool:
     s = (xac_trim(nth(1, ex)) if al_num_eq(nth(0, ex), 0) else "")
     return al_equal(s, "Darwin")
 
-# Report whether this CLI runs on a macOS Apple Silicon host: a zero-fork stat of the macOS SystemVersion.plist
-# gates the `uname -sm` check, so a Linux host only pays one failed stat and never forks.
-# !caps: (!fs-ro !exec !try)
-def xac_host_macos_arm64_p() -> bool:
-    return (
-        (
-            lambda ex:
-                (al_bool(al_num_eq(nth(0, ex), 0)) and al_equal(xac_trim(nth(1, ex)), "Darwin arm64"))
-        )(sys_exec(["uname", "-sm"], ""))
-        if al_truthy(xac_regular_file_p("/System/Library/CoreServices/SystemVersion.plist"))
-        else None
-    )
-
-# True when opts describe a source build (a --file/--aln-manifest input with no non-compile mode such as --fmt,
-# --lean, --verify, --emit-air or --jit-aln), the only invocations whose default target follows the host.
-# local
-def xac_source_build_p(opts: XacOpts) -> bool:
-    return (
-        (al_bool((not (opts.get("file") is None))) or al_bool((not (opts.get("manifest") is None)))) and
-        (al_bool((opts.get("help") is None)) and al_bool((xac_active_non_compile_flag(opts) is None)))
-    )
-
-# Native macOS Apple Silicon host defaults: a source build without --target targets aarch64-apple-darwin, and an
-# aarch64-apple-darwin build links through host clang: --bin/--out-elf <path> becomes --link-exe <path>, and a build
-# without any output flag links a private temporary executable (`darwin-tmp-link`; run under --run or --acr, then
-# removed). Linux hosts and explicit non-Darwin targets keep their options unchanged.
-# !caps: (!fs-ro !exec !try)
-def xac_host_darwin_opts(opts: XacOpts) -> XacOpts:
-    tgt = opts.get("target")
-    if ((not al_truthy(xac_source_build_p(opts))) or
-        (not ((tgt is None) or al_equal(tgt, "aarch64-apple-darwin"))) or
-        (not al_truthy(xac_host_macos_arm64_p()))):
-        return opts
-    else:
-        o1 = (map_put(opts, "target", "aarch64-apple-darwin") if (tgt is None) else opts)
-        if al_truthy(o1.get("lib")):
-            return o1
-        elif ((not (o1.get("bin") is None)) and al_num_eq(xac_output_mode_count(o1), 1)):
-            return map_put(map_del(o1, "bin"), "link-exe", o1.get("bin"))
-        elif al_num_eq(xac_output_mode_count(o1), 0):
-            return map_put(o1, "darwin-tmp-link", True)
-        else:
-            return o1
-
-# Apply `xac-host-darwin-opts` to a successful option parse, passing parse errors through unchanged.
-# !caps: (!fs-ro !exec !try)
-def xac_host_darwin_result(r: XacResult[Any]) -> XacResult[Any]:
-    if al_truthy(head(r)):
-        return cons(True, xac_host_darwin_opts(tail(r)))
-    else:
-        return r
-
 # Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
 # `chk_hit`: neither it nor its directory is world-writable, every ancestor of the path and of its readlink -f target
 # passes `anc_ok`, and entries under $HOME are owned by the current user.
@@ -3790,62 +3734,71 @@ def xac_do_jit(opts: XacOpts, self_dir: str, t0: int) -> int:
             if (not al_truthy(xac_regular_file_p(jit_path))):
                 return xac_err_opts(opts, "jit", ("JIT input file not found: " + jit_path), 1, t0)
             else:
-                return xac_let_tagged(e(xac_err_opts(opts, "jit", e, 1, t0)), sym("bundled"), work_path, bpair, xac_prepare_bundled_file(opts, jit_path), xac_let_ok_with(e((xac_cleanup_bundle(bpair), xac_err_opts(opts, "jit", e, 1, t0))[-1]), (runner(xac_jit_resolve_runner(opts, self_dir)))(), (
-                    lambda compiler:
+                return xac_let_ok_with(e(xac_err_opts(opts, "jit", e, 1, t0)), (runner(xac_jit_resolve_runner(opts, self_dir)))(), xac_let_tagged(e(xac_err_opts(opts, "jit", e, 1, t0)), sym("bundled"), bundled_path, bpair, xac_prepare_bundled_file_ex(opts, jit_path, None, self_dir, runner), (
+                    lambda mac:
                         (
-                            lambda run_fn:
+                            lambda mpair:
                                 (
-                                    lambda base0:
+                                    lambda work_path:
                                         (
-                                            lambda base1:
+                                            lambda compiler:
                                                 (
-                                                    lambda cmd:
+                                                    lambda run_fn:
                                                         (
-                                                            lambda ex:
+                                                            lambda base0:
                                                                 (
-                                                                    lambda rc:
+                                                                    lambda base1:
                                                                         (
-                                                                            lambda out:
+                                                                            lambda cmd:
                                                                                 (
-                                                                                    lambda err:
+                                                                                    lambda ex:
                                                                                         (
-                                                                                            lambda nrc:
-                                                                                                (xac_cleanup_bundle(bpair), (
-                                                                                                    (
-                                                                                                        (print(
-                                                                                                            bytes_concat(
-                                                                                                                [
-                                                                                                                    "{\"ok\":true,\"stage\":\"jit\",\"file\":",
-                                                                                                                    xac_json_str(jit_path),
-                                                                                                                    ",\"stdout\":",
-                                                                                                                    xac_json_str(out),
-                                                                                                                    ",\"stderr\":",
-                                                                                                                    xac_json_str(err),
-                                                                                                                    ",\"rc\":0,\"ms\":",
-                                                                                                                    xac_format_ms((sys_time_ns() - t0)),
-                                                                                                                    "}"
-                                                                                                                ]
-                                                                                                            )
-                                                                                                        ), 0)[-1]
-                                                                                                        if al_num_eq(rc, 0)
-                                                                                                        else xac_emit_json_err("jit", xac_pick_err_msg(out, err, "JIT execution failed"), nrc, t0)
-                                                                                                    )
-                                                                                                    if al_truthy(opts.get("json"))
-                                                                                                    else (xac_forward_io(out, err), nrc)[-1]
-                                                                                                ))[-1]
-                                                                                        )(xac_norm_rc(rc))
-                                                                                )(nth(2, ex))
-                                                                        )(nth(1, ex))
-                                                                )(nth(0, ex))
-                                                        )(sys_exec(cmd, ""))
-                                                )(xac_append_run_flags(base1, opts))
-                                        )((base0 if (run_fn is None) else append(base0, ["--call", run_fn])))
-                                )(append(
-                                        head(runner),
-                                        ([compiler, "--no-typecheck", "--jit-aln", work_path] if al_truthy(opts.get("no-typecheck")) else ([compiler, "--strict-types", "--jit-aln", work_path] if al_truthy(opts.get("strict-types")) else [compiler, "--jit-aln", work_path]))
-                                    ))
-                        )(opts.get("run"))
-                )(tail(runner))))
+                                                                                            lambda rc:
+                                                                                                (
+                                                                                                    lambda out:
+                                                                                                        (
+                                                                                                            lambda err:
+                                                                                                                (
+                                                                                                                    lambda nrc:
+                                                                                                                        (xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), (
+                                                                                                                            (
+                                                                                                                                (print(
+                                                                                                                                    bytes_concat(
+                                                                                                                                        [
+                                                                                                                                            "{\"ok\":true,\"stage\":\"jit\",\"file\":",
+                                                                                                                                            xac_json_str(jit_path),
+                                                                                                                                            ",\"stdout\":",
+                                                                                                                                            xac_json_str(out),
+                                                                                                                                            ",\"stderr\":",
+                                                                                                                                            xac_json_str(err),
+                                                                                                                                            ",\"rc\":0,\"ms\":",
+                                                                                                                                            xac_format_ms((sys_time_ns() - t0)),
+                                                                                                                                            "}"
+                                                                                                                                        ]
+                                                                                                                                    )
+                                                                                                                                ), 0)[-1]
+                                                                                                                                if al_num_eq(rc, 0)
+                                                                                                                                else xac_emit_json_err("jit", xac_pick_err_msg(out, err, "JIT execution failed"), nrc, t0)
+                                                                                                                            )
+                                                                                                                            if al_truthy(opts.get("json"))
+                                                                                                                            else (xac_forward_io(out, err), nrc)[-1]
+                                                                                                                        ))[-1]
+                                                                                                                )(xac_norm_rc(rc))
+                                                                                                        )(nth(2, ex))
+                                                                                                )(nth(1, ex))
+                                                                                        )(nth(0, ex))
+                                                                                )(sys_exec(cmd, ""))
+                                                                        )(xac_append_run_flags(base1, opts))
+                                                                )((base0 if (run_fn is None) else append(base0, ["--call", run_fn])))
+                                                        )(append(
+                                                                head(runner),
+                                                                ([compiler, "--no-typecheck", "--jit-aln", work_path] if al_truthy(opts.get("no-typecheck")) else ([compiler, "--strict-types", "--jit-aln", work_path] if al_truthy(opts.get("strict-types")) else [compiler, "--jit-aln", work_path]))
+                                                            ))
+                                                )(opts.get("run"))
+                                        )(tail(runner))
+                                )((tail(mpair) if al_truthy(mpair) else bundled_path))
+                        )((tail(mac) if al_eq(head(mac), sym("expanded")) else None))
+                )(xac_macro_compile_input(opts, runner, bundled_path, bpair))))
 
 # Build the compiler CLI input flags for either --aln-manifest or --aln-file-arg.
 def xac_input_flags(opts: XacOpts) -> XacStrList:
@@ -4548,23 +4501,11 @@ def xac_preflight_link_tool(opts: XacOpts) -> XacResult[Any]:
         else:
             return cons(True, ln)
     else:
-        cc = (xac_find_apple_cc() if al_truthy(xac_apple_target_p(opts)) else xac_find_host_bin("cc"))
+        cc = xac_find_host_bin("cc")
         if (cc is None):
             return cons(None, ("--" + mode + " requires host C compiler 'cc' (not found on PATH)"))
         else:
             return cons(True, cc)
-
-# Host C driver for Apple links: $CC when it names a vetted absolute executable or a bare tool name found by
-# `xac-find-host-bin` (as `cc` is), else `cc` (Apple clang on macOS; SDKROOT reaches it through the environment).
-# local
-# !caps: (!fs-ro !exec !try)
-def xac_find_apple_cc() -> Any:
-    ev = xac_getenv("CC")
-    hit = (None if ((ev is None) or al_num_eq(al_len(ev), 0) or al_truthy(xac_has_bad_path_ctrl_p(ev))) else ((ev if al_truthy(xac_jit_safe_exec_p(ev)) else None) if al_truthy(xac_abs_path_p(ev)) else (None if (string_find(ev, "/", 0) >= 0) else xac_find_host_bin(ev))))
-    if (hit is None):
-        return xac_find_host_bin("cc")
-    else:
-        return hit
 
 # Prefix each item in a reversed list with pfx and append sfx in original CLI order (Windows /libpath: and .lib).
 def xac_wrap_link_args_loop(items: XacStrList, pfx: str, sfx: str, acc: XacStrList) -> XacStrList:
@@ -4607,7 +4548,7 @@ def xac_build_host_link_argv(opts: XacOpts, tool: str, obj_path: str, out_path: 
     elif al_truthy(xac_windows_target_p(opts)):
         return xac_build_win_link_argv(opts, tool, obj_path, out_path)
     elif (not (opts.get("link-shared") is None)):
-        head_2 = (append([tool, "-dynamiclib"], xac_darwin_link_arch_args(opts), [obj_path]) if al_truthy(apple) else ([tool, "-shared", obj_path] if al_truthy(android) else [tool, "-shared", obj_path, "-pthread"]))
+        head_2 = ([tool, "-dynamiclib", obj_path] if al_truthy(apple) else ([tool, "-shared", obj_path] if al_truthy(android) else [tool, "-shared", obj_path, "-pthread"]))
         return append(
             head_2,
             dir_args,
@@ -4615,23 +4556,8 @@ def xac_build_host_link_argv(opts: XacOpts, tool: str, obj_path: str, out_path: 
             (["-llog", "-o", out_path] if al_truthy(android) else ["-o", out_path])
         )
     else:
-        head_2 = (append([tool], xac_darwin_link_arch_args(opts), [obj_path]) if al_truthy(apple) else ([tool, obj_path] if al_truthy(android) else [tool, obj_path, "-pthread"]))
-        return append(
-            head_2,
-            dir_args,
-            lib_args,
-            ["-o", out_path],
-            (["-lpthread", "-lm"] if al_truthy(xac_darwin_target_p(opts)) else None)
-        )
-
-# clang driver flags pinning a macOS link to arm64 and to the object's LC_BUILD_VERSION minos (--minos, else 14.0), so
-# ld64 never warns that the object targets a newer macOS than the link; iOS links keep the toolchain defaults.
-# local
-def xac_darwin_link_arch_args(opts: XacOpts) -> XacStrList:
-    if al_truthy(xac_darwin_target_p(opts)):
-        return ["-arch", "arm64", ("-mmacosx-version-min=" + al_map_get_or(opts, "minos", "14.0"))]
-    else:
-        return None
+        head_2 = ([tool, obj_path] if (al_truthy(apple) or al_truthy(android)) else [tool, obj_path, "-pthread"])
+        return append(head_2, dir_args, lib_args, ["-o", out_path])
 
 # Return the staged object filename matching the target's object format (out.o, out.obj, or out.wasm).
 def xac_staged_obj_name(opts: XacOpts) -> str:
@@ -4653,22 +4579,8 @@ def xac_echo_cross_link_cmd(opts: XacOpts, argv: XacStrList) -> Any:
         return None
 
 # Compile to a staged .o file and either publish --out-obj or invoke host cc/ar for --link-exe/--link-shared/--link-staticlib.
-# A native macOS `darwin-tmp-link` build links into a private temporary directory that is removed afterwards.
 # !caps: (!io !fs !exec !try)
 def xac_do_compile_obj(opts: XacOpts, compiler: str, t0: int) -> int:
-    if al_truthy(opts.get("darwin-tmp-link")):
-        return xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), dir(xac_mktemp_dir("xa_cli_bin"))(), (
-            lambda rc:
-                (xac_rm_temp_dir(dir), rc)[-1]
-        )(xac_do_compile_obj_at(map_put(opts, "link-exe", xac_path_join(dir, "a.out")), compiler, t0)))
-    else:
-        return xac_do_compile_obj_at(opts, compiler, t0)
-
-# `xac-do-compile-obj` for a resolved destination: a temporary macOS link runs only under --run or --acr (like the
-# Linux temporary ELF), prints no build line, and its executable is unlinked after the run.
-# local
-# !caps: (!io !fs !exec !try)
-def xac_do_compile_obj_at(opts: XacOpts, compiler: str, t0: int) -> int:
     return xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), link_tool(xac_preflight_link_tool(opts))(), (
         lambda out_obj:
             (
@@ -4680,80 +4592,69 @@ def xac_do_compile_obj_at(opts: XacOpts, compiler: str, t0: int) -> int:
                                     (
                                         lambda dest:
                                             (
-                                                lambda tmp_link:
+                                                lambda will_run:
                                                     (
-                                                        lambda will_run:
-                                                            (
-                                                                lambda emit_ok:
-                                                                    xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), tmp_dir(xac_build_staging_dir(dest))(), (
-                                                                        lambda staged_obj:
+                                                        lambda emit_ok:
+                                                            xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), tmp_dir(xac_build_staging_dir(dest))(), (
+                                                                lambda staged_obj:
+                                                                    (
+                                                                        lambda cmd:
                                                                             (
-                                                                                lambda cmd:
+                                                                                lambda ex:
                                                                                     (
-                                                                                        lambda ex:
+                                                                                        lambda rc:
                                                                                             (
-                                                                                                lambda rc:
+                                                                                                lambda out:
                                                                                                     (
-                                                                                                        lambda out:
-                                                                                                            (
-                                                                                                                lambda err:
-                                                                                                                    ((xac_rm_temp_dir(tmp_dir), xac_emit_build_fail(opts, out, err, rc, "compiler failed", t0))[-1] if (not al_num_eq(rc, 0)) else ((xac_rm_temp_dir(tmp_dir), (
-                                                                                                                        xac_emit_json_err("compile", xac_pick_err_msg(out, err, "compiler produced no object output"), 1, t0)
-                                                                                                                        if al_truthy(opts.get("json"))
-                                                                                                                        else (xac_forward_io(out, err), xac_err("compiler produced no object output"))[-1]
-                                                                                                                    ))[-1] if (not al_truthy(xac_regular_file_p(staged_obj))) else ((
-                                                                                                                        lambda pub_ok:
-                                                                                                                            (xac_rm_temp_dir(tmp_dir), (
-                                                                                                                                xac_err_opts(opts, "compile", ("could not publish output: " + out_obj), 1, t0)
-                                                                                                                                if (not al_truthy(pub_ok))
-                                                                                                                                else ((xac_emit_build_ok(opts, out_obj, "obj", err, t0) if al_truthy(emit_ok) else None), 0)[-1]
-                                                                                                                            ))[-1]
-                                                                                                                    )(sys_rename(staged_obj, out_obj)) if (not (out_obj is None)) else (
-                                                                                                                        lambda staged_link:
+                                                                                                        lambda err:
+                                                                                                            ((xac_rm_temp_dir(tmp_dir), xac_emit_build_fail(opts, out, err, rc, "compiler failed", t0))[-1] if (not al_num_eq(rc, 0)) else ((xac_rm_temp_dir(tmp_dir), (
+                                                                                                                xac_emit_json_err("compile", xac_pick_err_msg(out, err, "compiler produced no object output"), 1, t0)
+                                                                                                                if al_truthy(opts.get("json"))
+                                                                                                                else (xac_forward_io(out, err), xac_err("compiler produced no object output"))[-1]
+                                                                                                            ))[-1] if (not al_truthy(xac_regular_file_p(staged_obj))) else ((
+                                                                                                                lambda pub_ok:
+                                                                                                                    (xac_rm_temp_dir(tmp_dir), (
+                                                                                                                        xac_err_opts(opts, "compile", ("could not publish output: " + out_obj), 1, t0)
+                                                                                                                        if (not al_truthy(pub_ok))
+                                                                                                                        else ((xac_emit_build_ok(opts, out_obj, "obj", err, t0) if al_truthy(emit_ok) else None), 0)[-1]
+                                                                                                                    ))[-1]
+                                                                                                            )(sys_rename(staged_obj, out_obj)) if (not (out_obj is None)) else (
+                                                                                                                lambda staged_link:
+                                                                                                                    (
+                                                                                                                        lambda lcmd:
                                                                                                                             (
-                                                                                                                                lambda lcmd:
+                                                                                                                                lambda _echo:
                                                                                                                                     (
-                                                                                                                                        lambda _echo:
+                                                                                                                                        lambda lex:
                                                                                                                                             (
-                                                                                                                                                lambda lex:
+                                                                                                                                                lambda lrc:
                                                                                                                                                     (
-                                                                                                                                                        lambda lrc:
+                                                                                                                                                        lambda lout:
                                                                                                                                                             (
-                                                                                                                                                                lambda lout:
+                                                                                                                                                                lambda lerr:
                                                                                                                                                                     (
-                                                                                                                                                                        lambda lerr:
-                                                                                                                                                                            (
-                                                                                                                                                                                lambda bname:
-                                                                                                                                                                                    (xac_safe_unlink(staged_obj), ((xac_rm_temp_dir(tmp_dir), xac_emit_build_fail(opts, lout, lerr, lrc, (bname + " failed"), t0))[-1] if (not al_num_eq(lrc, 0)) else ((xac_rm_temp_dir(tmp_dir), (
-                                                                                                                                                                                        xac_emit_json_err("compile", xac_pick_err_msg(lout, lerr, (bname + " produced no output")), 1, t0)
-                                                                                                                                                                                        if al_truthy(opts.get("json"))
-                                                                                                                                                                                        else (xac_forward_io(lout, lerr), xac_err((bname + " produced no output")))[-1]
-                                                                                                                                                                                    ))[-1] if (not al_truthy(xac_regular_file_p(staged_link))) else ((xac_rm_temp_dir(tmp_dir), xac_err_opts(opts, "compile", ("could not publish output: " + dest), 1, t0))[-1] if (not al_truthy(sys_rename(staged_link, dest))) else (xac_rm_temp_dir(tmp_dir), (xac_emit_build_ok(opts, dest, bname, lerr, t0) if al_truthy(emit_ok) else None), (xac_run_built(opts, dest, tmp_link, bname, t0) if al_truthy(will_run) else 0))[-1]))))[-1]
-                                                                                                                                                                            )(("link-staticlib" if (not (link_static is None)) else ("link-shared" if (not (link_shared is None)) else "link-exe")))
-                                                                                                                                                                    )(nth(2, lex))
-                                                                                                                                                            )(nth(1, lex))
-                                                                                                                                                    )(nth(0, lex))
-                                                                                                                                            )(sys_exec(lcmd, ""))
-                                                                                                                                    )(xac_echo_cross_link_cmd(opts, lcmd))
-                                                                                                                            )(xac_build_host_link_argv(opts, link_tool, staged_obj, staged_link))
-                                                                                                                    )(xac_path_join(tmp_dir, "out_linked")))))
-                                                                                                            )(nth(2, ex))
-                                                                                                    )(nth(1, ex))
-                                                                                            )(nth(0, ex))
-                                                                                    )(sys_exec(cmd, ""))
-                                                                            )(xac_obj_compile_argv(opts, compiler, staged_obj))
-                                                                    )(xac_path_join(tmp_dir, xac_staged_obj_name(opts))))
-                                                            )((al_bool((not al_truthy(will_run))) if al_truthy(opts.get("json")) else (None if al_truthy(tmp_link) else True)))
-                                                    )((
-                                                            (
-                                                                True
-                                                                if (not (opts.get("run") is None))
-                                                                else (al_bool((not (opts.get("acr") is None))) if al_truthy(tmp_link) else None)
-                                                            )
-                                                            if (not (link_exe is None))
-                                                            else None
-                                                        ))
-                                            )(al_bool((not (opts.get("darwin-tmp-link") is None))))
+                                                                                                                                                                        lambda bname:
+                                                                                                                                                                            (xac_safe_unlink(staged_obj), ((xac_rm_temp_dir(tmp_dir), xac_emit_build_fail(opts, lout, lerr, lrc, (bname + " failed"), t0))[-1] if (not al_num_eq(lrc, 0)) else ((xac_rm_temp_dir(tmp_dir), (
+                                                                                                                                                                                xac_emit_json_err("compile", xac_pick_err_msg(lout, lerr, (bname + " produced no output")), 1, t0)
+                                                                                                                                                                                if al_truthy(opts.get("json"))
+                                                                                                                                                                                else (xac_forward_io(lout, lerr), xac_err((bname + " produced no output")))[-1]
+                                                                                                                                                                            ))[-1] if (not al_truthy(xac_regular_file_p(staged_link))) else ((xac_rm_temp_dir(tmp_dir), xac_err_opts(opts, "compile", ("could not publish output: " + dest), 1, t0))[-1] if (not al_truthy(sys_rename(staged_link, dest))) else (xac_rm_temp_dir(tmp_dir), (xac_emit_build_ok(opts, dest, bname, lerr, t0) if al_truthy(emit_ok) else None), (xac_run_built(opts, dest, None, bname, t0) if al_truthy(will_run) else 0))[-1]))))[-1]
+                                                                                                                                                                    )(("link-staticlib" if (not (link_static is None)) else ("link-shared" if (not (link_shared is None)) else "link-exe")))
+                                                                                                                                                            )(nth(2, lex))
+                                                                                                                                                    )(nth(1, lex))
+                                                                                                                                            )(nth(0, lex))
+                                                                                                                                    )(sys_exec(lcmd, ""))
+                                                                                                                            )(xac_echo_cross_link_cmd(opts, lcmd))
+                                                                                                                    )(xac_build_host_link_argv(opts, link_tool, staged_obj, staged_link))
+                                                                                                            )(xac_path_join(tmp_dir, "out_linked")))))
+                                                                                                    )(nth(2, ex))
+                                                                                            )(nth(1, ex))
+                                                                                    )(nth(0, ex))
+                                                                            )(sys_exec(cmd, ""))
+                                                                    )(xac_obj_compile_argv(opts, compiler, staged_obj))
+                                                            )(xac_path_join(tmp_dir, xac_staged_obj_name(opts))))
+                                                    )((al_bool((not al_truthy(will_run))) if al_truthy(opts.get("json")) else True))
+                                            )((al_bool((not (link_exe is None))) and al_bool((not (opts.get("run") is None)))))
                                     )((
                                             out_obj
                                             if al_truthy(out_obj)
@@ -4774,7 +4675,7 @@ def xac_alloc_build_stage(opts: XacOpts, destination: Any, xao_destination: Any)
         (opts.get("xao-cache") is None) and
         (not al_truthy(xac_fast_eligible_p(opts)))):
         stage_dir = xac_dirname(destination)
-        sf = xac_alloc_staging_file(stage_dir)
+        sf = xac_alloc_staging_file(stage_dir, "")
         if (pairp(sf) and al_eq(head(sf), sym("file"))):
             return cons(True, [None, tail(sf)])
         else:
@@ -5002,7 +4903,7 @@ def xac_do_lean(opts: XacOpts, self_dir: str, t0: int) -> int:
     elif (not al_truthy(xac_regular_file_p(file_p))):
         return xac_err_opts(opts, "lean", ("input file not found: " + file_p), 1, t0)
     else:
-        return xac_let_tagged(e(xac_err_opts(opts, "lean", e, 1, t0)), sym("bundled"), work_path0, bpair, xac_prepare_bundled_file(opts, file_p), xac_let_tagged(e((xac_cleanup_bundle(bpair), xac_err_opts(opts, "lean", e, 1, t0))[-1]), sym("expanded"), work_path, mpair, xac_maybe_expand_macros(opts, self_dir, work_path0), (
+        return xac_let_tagged(e(xac_err_opts(opts, "lean", e, 1, t0)), sym("bundled"), work_path0, bpair, xac_prepare_bundled_file(opts, file_p, self_dir), xac_let_tagged(e((xac_cleanup_bundle(bpair), xac_err_opts(opts, "lean", e, 1, t0))[-1]), sym("expanded"), work_path, mpair, xac_maybe_expand_macros(opts, self_dir, work_path0, bpair), (
             xac_let_ok_with(e((xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), xac_err_opts(opts, "opt", e, 1, t0))[-1]), (opt_pair(xac_run_egraph_opt(opts, self_dir, work_path)))(), (
                 lambda rc:
                     (xac_cleanup_opt_pair(opt_pair), xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), rc)[-1]
@@ -5096,7 +4997,7 @@ def xac_do_render(opts: XacOpts, self_dir: str, t0: int) -> int:
     elif (not al_truthy(xac_regular_file_p(file_p))):
         return xac_err_opts(opts, "render", ("input file not found: " + file_p), 1, t0)
     else:
-        return xac_let_tagged(e(xac_err_opts(opts, "render", e, 1, t0)), sym("bundled"), work_path0, bpair, xac_prepare_bundled_file(opts, file_p), xac_let_tagged(e((xac_cleanup_bundle(bpair), xac_err_opts(opts, "render", e, 1, t0))[-1]), sym("expanded"), work_path, mpair, xac_maybe_expand_macros(opts, self_dir, work_path0), (
+        return xac_let_tagged(e(xac_err_opts(opts, "render", e, 1, t0)), sym("bundled"), work_path0, bpair, xac_prepare_bundled_file(opts, file_p, self_dir), xac_let_tagged(e((xac_cleanup_bundle(bpair), xac_err_opts(opts, "render", e, 1, t0))[-1]), sym("expanded"), work_path, mpair, xac_maybe_expand_macros(opts, self_dir, work_path0, bpair), (
             xac_let_ok_with(e((xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), xac_err_opts(opts, "opt", e, 1, t0))[-1]), (opt_pair(xac_run_egraph_opt(opts, self_dir, work_path)))(), (
                 lambda rc:
                     (xac_cleanup_opt_pair(opt_pair), xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), rc)[-1]
@@ -5324,20 +5225,29 @@ def xac_do_compile_file_ex(opts: XacOpts, file_p: str, compiler: str, self_dir: 
                 bsrc = xac_concat_pair_contents_loop(tail(dres), None)
                 return xac_let_ok_with(e(xac_err_opts(eff_opts, "compile", e, 1, t0)), (cached(xac_ensure_bundle_cached(xao_dir, bsrc)))(), xac_do_compile_with(map_put(eff_opts, "xao-files", [cached]), compiler, self_dir, t0))
     else:
-        return xac_let_tagged(e(xac_err_opts(eff_opts, "compile", e, 1, t0)), sym("bundled"), work_path, bpair, xac_prepare_bundled_file_ex(eff_opts, file_p, lib_ok), (
+        return xac_let_tagged(e(xac_err_opts(eff_opts, "compile", e, 1, t0)), sym("bundled"), work_path, bpair, xac_prepare_bundled_file_ex(eff_opts, file_p, lib_ok, self_dir, cons(None, compiler)), (
             lambda opts_w:
                 (
-                    xac_let_tagged(e((xac_cleanup_bundle(bpair), xac_err_opts(opts_w, "opt", e, 1, t0))[-1]), sym("expanded"), mac_path, mpair, xac_maybe_expand_macros(opts_w, self_dir, work_path), xac_let_ok_with(e((xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), xac_err_opts(opts_w, "opt", e, 1, t0))[-1]), (opt_pair(xac_run_egraph_opt(opts_w, self_dir, mac_path)))(), (
+                    xac_let_tagged(e((xac_cleanup_bundle(bpair), xac_err_opts(opts_w, "opt", e, 1, t0))[-1]), sym("expanded"), mac_path, mpair, xac_macro_source_input(opts_w, cons(None, compiler), work_path, bpair, True), xac_let_ok_with(e((xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), xac_err_opts(opts_w, "opt", e, 1, t0))[-1]), (opt_pair(xac_run_egraph_opt(opts_w, self_dir, mac_path)))(), (
                         lambda rc:
                             (xac_cleanup_opt_pair(opt_pair), xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), rc)[-1]
                     )(xac_do_compile_with(map_put(opts_w, "file", tail(opt_pair)), compiler, self_dir, t0))))
                     if al_truthy(opts_w.get("opt"))
                     else (
-                        lambda rc:
-                            (xac_cleanup_bundle(bpair), rc)[-1]
-                    )(xac_do_compile_with(opts_w, compiler, self_dir, t0))
+                        lambda mac:
+                            (
+                                lambda mpair:
+                                    (
+                                        lambda run_opts:
+                                            (
+                                                lambda rc:
+                                                    (xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), rc)[-1]
+                                            )(xac_do_compile_with(run_opts, compiler, self_dir, t0))
+                                    )((map_put(opts_w, "file", tail(mpair)) if al_truthy(mpair) else opts_w))
+                            )((tail(mac) if al_eq(head(mac), sym("expanded")) else None))
+                    )(xac_macro_compile_input(opts_w, cons(None, compiler), work_path, bpair))
                 )
-        )(map_put(eff_opts, "file", work_path)))
+        )(map_put(map_put(eff_opts, "orig-file", xac_orig_label(eff_opts, "file")), "file", work_path)))
 
 # Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 # !caps: (!io !fs !net !exec !try)
@@ -6246,46 +6156,526 @@ def xac_may_have_defmacro_p(s: Any) -> bool:
         n = al_len(s)
         return xac_may_have_defmacro_loop(s, xac_skip_shebang(s, n), n, True)
 
-# Remove the temporary directory created for macro-expanded source.
+# Check the CLI and environment bypasses before looking at the cache filesystem.
+# local
+# !caps: (!fs-ro !exec !try)
+def xac_macro_cache_enabled_p(opts: XacOpts) -> bool:
+    return (
+        al_bool((not al_truthy(opts.get("no-macro-cache")))) and
+        (
+            al_bool((not al_equal(xac_getenv("ALIEN_NO_MACRO_CACHE"), "1"))) and
+            (
+                al_bool((not al_equal(xac_getenv("ALIEN_NO_DERIVED_CACHE"), "1"))) and
+                al_bool((not al_equal(xac_getenv("ALIEN_SCRIPT_NO_CACHE"), "1")))
+            )
+        )
+    )
+
+# Treat an empty override as unset so cache directory precedence is unambiguous.
+# local
+# !caps: (!fs-ro !exec !try)
+def xac_macro_cache_env(name: str) -> Any:
+    value = xac_getenv(name)
+    if (al_truthy(value) and (al_len(value) > 0)):
+        return value
+    else:
+        return None
+
+# Select an absolute cache path and whether its managed immediate parent may be created.
+# local
+# !caps: (!fs-ro !exec !try)
+def xac_macro_cache_root() -> Any:
+    direct = xac_macro_cache_env("ALIEN_MACRO_CACHE")
+    if al_truthy(direct):
+        if al_truthy(xac_abs_path_p(direct)):
+            return cons(direct, None)
+        else:
+            return None
+    else:
+        derived = xac_macro_cache_env("ALIEN_DERIVED_CACHE")
+        if al_truthy(derived):
+            if al_truthy(xac_abs_path_p(derived)):
+                return cons(xac_path_join(derived, "macros"), True)
+            else:
+                return None
+        else:
+            xdg = xac_macro_cache_env("XDG_CACHE_HOME")
+            if al_truthy(xac_abs_path_p(xdg)):
+                return cons(xac_path_join(xdg, "alien-macros"), None)
+            else:
+                home = xac_macro_cache_env("HOME")
+                if al_truthy(xac_abs_path_p(home)):
+                    return cons(xac_path_join(home, ".cache/alien-macros"), True)
+                else:
+                    return None
+
+# Linux only exposes mode through sys-lstat. Without DAC bypass, successful search of
+# a mode-0700 directory proves ownership (POSIX ACL masks also exclude group/named users).
+# local
+# !caps: (!fs-ro !try)
+def xac_macro_cache_dac_p() -> bool:
+    r = xa_try((lambda : read_file("/proc/self/status")))
+    if al_eq(al_at(r, 0), sym("ok")):
+        s = al_at(r, 1)
+        i = string_find(s, "\nCapEff:\t", 0)
+        end = (-1 if (i < 0) else bytes_find_byte(s, al_wrap((i + 9)), 10))
+        return (
+            (
+                (
+                    lambda c:
+                        (
+                            al_bool(al_num_eq(c, 48)) or
+                            (al_bool(al_num_eq(c, 49)) or (al_bool(al_num_eq(c, 56)) or al_bool(al_num_eq(c, 57))))
+                        )
+                )(al_at(s, al_wrap((end - 1))))
+                if (i >= 0)
+                else None
+            )
+            if al_num_eq(end, al_wrap((i + 25)))
+            else None
+        )
+    else:
+        return None
+
+# Verify every directory component, returning the first missing path if safe to create.
+# A standard sticky temp directory must be followed by a private, searchable directory.
+# local
+# !caps: (!fs-ro !try)
+def xac_macro_dir_state(parent: str, segs: XacStrList, sticky: bool) -> Any:
+    dir = xac_path_join(parent, head(segs))
+    st = xac_try_lstat(dir)
+    if (st is None):
+        return dir
+    else:
+        mode = nth(2, st)
+        if (not al_truthy(nth(3, st))):
+            return sym("unsafe")
+        elif ((al_truthy(sticky) or (tail(segs) is None)) and
+            (not (al_num_eq((mode & 4095), 448) and al_truthy(xac_try_lstat((dir + "/.")))))):
+            return sym("unsafe")
+        elif (tail(segs) is None):
+            return sym("ready")
+        elif al_num_eq((mode & 18), 0):
+            return xac_macro_dir_state(dir, tail(segs), None)
+        elif ((al_equal(dir, "/tmp") or al_equal(dir, "/var/tmp") or al_equal(dir, "/dev/shm")) and
+            (not al_num_eq((mode & 512), 0)) and
+            al_truthy(xac_protected_symlinks_p())):
+            return xac_macro_dir_state(dir, tail(segs), True)
+        else:
+            return sym("unsafe")
+
+# Create one component at a time; never chmod or mark an existing user directory.
+# local
 # !caps: !exec
-def xac_cleanup_mac(mpair: Any):
-    if (mpair is None):
+def xac_macro_create_dir(dir: str, leaf: bool):
+    return sys_exec(
+        [
+            "/bin/sh",
+            "-c",
+            "PATH=/usr/bin:/bin:/usr/local/bin; unset -f mkdir chmod printf 2>/dev/null; umask 077; if mkdir -- \"$1\"; then chmod 00700 -- \"$1\" || exit; if [ \"$2\" = yes ]; then printf '%s\\n' 'Alien macro cache' > \"$1/.alien-cache-marker\"; fi; fi",
+            "_",
+            dir,
+            ("yes" if al_truthy(leaf) else "no")
+        ],
+        ""
+    )
+
+# Only create the leaf and, for a managed path, its immediate parent. Recheck after each creation.
+# local
+# !caps: (!fs-ro !exec !try)
+def xac_macro_ensure_dir(dir: str, segs: XacStrList, make_parent: bool) -> Any:
+    state = xac_macro_dir_state("/", segs, None)
+    if al_eq(state, sym("ready")):
+        return dir
+    elif al_equal(state, dir):
+        xa_try((lambda : xac_macro_create_dir(dir, True)))
+        if al_eq(xac_macro_dir_state("/", segs, None), sym("ready")):
+            return dir
+        else:
+            return None
+    elif (al_truthy(make_parent) and al_equal(state, xac_path_parent(dir))):
+        xa_try((lambda : xac_macro_create_dir(state, None)))
+        return xac_macro_ensure_dir(dir, segs, None)
+    else:
+        return None
+
+# Return a private, searchable cache directory or nil. Unsafe and unsupported hosts miss silently.
+# local
+# !caps: (!fs-ro !exec !try)
+def xac_macro_cache_dir(opts: XacOpts) -> Any:
+    if (not al_truthy(xac_macro_cache_enabled_p(opts))):
         return None
     else:
-        return xac_rm_temp_dir(head(mpair))
+        root = xac_macro_cache_root()
+        abs_2 = (head(root) if al_truthy(root) else None)
+        segs = (xac_split_path_segs(abs_2) if al_truthy(abs_2) else None)
+        if (al_truthy(segs) and
+            (not al_truthy(xac_has_bad_path_ctrl_p(abs_2))) and
+            (not al_truthy(xac_has_dot_seg_p(segs))) and
+            al_truthy(xac_macro_cache_dac_p())):
+            return xac_macro_ensure_dir(("/" + string_join(segs, "/")), segs, tail(root))
+        else:
+            return None
 
-# If src-path contains (defmacro ...), expand macros via alien-compiler into a
-# private 0700 temp file. Returns:
-#   ('direct . src-path) | ('expanded . (tmpdir . expanded-path)) | ('err . msg)
+# Encode a raw SHA-256 digest as 64 lowercase hexadecimal bytes for filenames and sidecars.
+# local
+def xac_macro_hex_loop(raw: str, i: int, acc: XacStrList) -> str:
+    if al_num_eq(i, 32):
+        return bytes_concat(reverse(acc))
+    else:
+        b = al_at(raw, i)
+        return xac_macro_hex_loop(raw, al_wrap((i + 1)), cons(xac_hex_nibble((b & 15)), cons(xac_hex_nibble((b >> 4)), acc)))
+
+# Format the SHA-256 of source bytes without delegating to a subprocess.
+# local
+def xac_macro_digest(src: str) -> str:
+    return xac_macro_hex_loop(sha256(src), 0, None)
+
+# Read a bounded span without copying the entire compiler (Alien's mmap-file is a copied snapshot).
+# local
+# !caps: !exec
+def xac_macro_compiler_span(path: str, offset: int) -> Any:
+    r = sys_exec(
+        [
+            "dd",
+            ("if=" + path),
+            "bs=4096",
+            "iflag=skip_bytes,fullblock",
+            ("skip=" + str(offset)),
+            "count=1",
+            "status=none"
+        ],
+        ""
+    )
+    if (al_num_eq(head(r), 0) and al_num_eq(al_len(nth(1, r)), 4096)):
+        return nth(1, r)
+    else:
+        return None
+
+# Hash small compilers and wrappers in full; sample only three 4 KiB spans of larger binaries.
+# local
+# !caps: (!fs-ro !exec !try)
+def xac_macro_compiler_digest(path: str, size: int) -> Any:
+    r = xa_try(
+        (lambda : (
+            (
+                lambda body:
+                    (xac_macro_digest(body) if al_num_eq(al_len(body), size) else None)
+            )(read_file(path))
+            if (size <= 65536)
+            else (
+                lambda head_2:
+                    (
+                        lambda mid:
+                            (
+                                lambda tail_2:
+                                    (xac_macro_digest(bytes_concat([head_2, mid, tail_2])) if al_truthy(tail_2) else None)
+                            )((xac_macro_compiler_span(path, al_wrap((size - 4096))) if al_truthy(mid) else None))
+                    )((xac_macro_compiler_span(path, al_wrap(((size >> 1) - 2048))) if al_truthy(head_2) else None))
+            )(xac_macro_compiler_span(path, 0))
+        ))
+    )
+    if al_eq(al_at(r, 0), sym("ok")):
+        return al_at(r, 1)
+    else:
+        return None
+
+# Bind both tiers to the resolved compiler's stat tuple and content fingerprint. Failed probes bypass caching.
+# local
+# !caps: (!fs-ro !exec !try)
+def xac_macro_context(opts: XacOpts, compiler: str) -> Any:
+    dir = xac_macro_cache_dir(opts)
+    path = (xac_realpath(compiler) if al_truthy(dir) else None)
+    st = (xac_try_stat(path) if al_truthy(path) else None)
+    digest = (xac_macro_compiler_digest(path, head(st)) if al_truthy(xac_stat_regular_p(st)) else None)
+    if (al_truthy(digest) and al_equal(st, xac_try_stat(path))):
+        return cons(dir, format_sexp([path, st, digest]))
+    else:
+        return None
+
+# Invalidate old module decisions without evicting compatible whole-program expansions.
+# local
+def xac_macro_key(ctx: Any, kind: str, src: str) -> str:
+    return xac_macro_digest((("alien-macro-cache-v2\n" if al_equal(kind, "prog") else "alien-macro-cache-v3\n") + kind + "\n" + tail(ctx) + "\n" + src))
+
+# Give an entry's payload and sidecar the same basename.
+# local
+def xac_macro_entry(ctx: Any, kind: str, key: str) -> str:
+    return xac_path_join(head(ctx), (kind + "_" + key))
+
+# Verify a private regular payload and its exact digest; return bytes, never an unchecked path.
+# local
+# !caps: (!fs-ro !try)
+def xac_macro_read(entry: str) -> Any:
+    src = (entry + ".aln")
+    sum_2 = (entry + ".sha256")
+    ss = xac_try_lstat(sum_2)
+    ps = (
+        xac_try_lstat(src)
+        if (al_truthy(ss) and al_num_eq(nth(2, ss), 33152) and al_num_eq(head(ss), 64))
+        else None
+    )
+    if (al_truthy(ps) and al_num_eq(nth(2, ps), 33152) and (head(ps) <= 33554432)):
+        r = xa_try(
+            (lambda : (
+                lambda body:
+                    (body if al_equal(read_file(sum_2), xac_macro_digest(body)) else None)
+            )(read_file(src)))
+        )
+        if al_eq(al_at(r, 0), sym("ok")):
+            return al_at(r, 1)
+        else:
+            return None
+    else:
+        return None
+
+# Identify only entries in this cache's namespace for best-effort bounded pruning.
+# local
+def xac_macro_prune_stems(names: XacStrList, acc: XacStrList) -> XacStrList:
+    if (names is None):
+        return acc
+    else:
+        name = head(names)
+        n = al_len(name)
+        suffix = (4 if al_truthy(xac_str_ends_with_p(name, ".aln")) else (7 if al_truthy(xac_str_ends_with_p(name, ".sha256")) else 0))
+        stem = al_sub(name, 0, al_wrap((n - suffix)))
+        valid = (
+            (
+                xac_uuid_chars_p(stem, al_wrap((al_len(stem) - 64)), al_len(stem))
+                if al_truthy(al_or(
+                    (xac_starts_with_p(stem, "mod_") if al_num_eq(al_len(stem), 68) else None),
+                    lambda: (
+                        al_or(xac_starts_with_p(stem, "skip_"), lambda: xac_starts_with_p(stem, "prog_"))
+                        if al_num_eq(al_len(stem), 69)
+                        else None
+                    )
+                ))
+                else None
+            )
+            if (suffix > 0)
+            else None
+        )
+        return xac_macro_prune_stems(tail(names), (cons(stem, acc) if al_truthy(valid) else acc))
+
+# Remove cache pairs when the number of artifact files exceeds twice the entry budget.
+# local
+# !caps: !fs
+def xac_macro_prune_loop(dir: str, stems: XacStrList, keep: str, excess: int) -> Any:
+    if ((stems is None) or (excess <= 0)):
+        return None
+    else:
+        entry = xac_path_join(dir, head(stems))
+        removed = (
+            0
+            if al_equal(entry, keep)
+            else al_wrap(((1 if al_truthy(sys_unlink((entry + ".aln"))) else 0) + (1 if al_truthy(sys_unlink((entry + ".sha256"))) else 0)))
+        )
+        return xac_macro_prune_loop(dir, tail(stems), keep, al_wrap((excess - removed)))
+
+# Reap only regular staging files in our namespace that predate this publication by at least a day.
+# local
+# !caps: (!fs !try)
+def xac_macro_prune_temps(dir: str, names: XacStrList, cutoff: int) -> Any:
+    if (names is None):
+        return None
+    else:
+        name = head(names)
+        n = al_len(name)
+        end = (al_wrap((n - 4)) if al_truthy(xac_str_ends_with_p(name, ".aln")) else (al_wrap((n - 7)) if al_truthy(xac_str_ends_with_p(name, ".sha256")) else 0))
+        if ((end >= 41) and
+            (end <= 69) and
+            al_truthy(xac_starts_with_p(name, ".tmp.")) and
+            al_truthy(xac_uuid_chars_p(name, 5, end))):
+            path = xac_path_join(dir, name)
+            st = xac_try_lstat(path)
+            if (al_truthy(xac_stat_regular_p(st)) and (nth(1, st) < cutoff)):
+                sys_unlink(path)
+        return xac_macro_prune_temps(dir, tail(names), cutoff)
+
+# Publish checked pairs atomically. A corrupt pair is replaced, not unlinked by racing readers.
+# local
+# !caps: (!fs !try)
+def xac_macro_publish(ctx: Any, entry: str, body: str) -> Any:
+    id = (xac_read_proc_uuid() if (al_len(body) <= 33554432) else None)
+    if al_truthy(id):
+        dir = head(ctx)
+        tmp = xac_path_join(dir, (".tmp." + id))
+        s = (tmp + ".sha256")
+        p = (tmp + ".aln")
+        _ = xa_try(
+            (lambda : (
+                (
+                    lambda names:
+                        (
+                            lambda published:
+                                (
+                                    lambda stems:
+                                        (
+                                            lambda n:
+                                                ((
+                                                    xac_macro_prune_temps(dir, names, (nth(1, published) - 86400))
+                                                    if al_truthy(published)
+                                                    else None
+                                                ), (xac_macro_prune_loop(dir, stems, entry, al_wrap((n - 1024))) if (n > 1024) else None))[-1]
+                                        )(al_len(stems))
+                                )(xac_macro_prune_stems(names, None))
+                        )(xac_try_lstat((entry + ".aln")))
+                )(sys_readdir(dir))
+                if (al_truthy(bytes_write_file(xac_macro_digest(body), s, 384)) and
+                    al_truthy(bytes_write_file(body, p, 384)) and
+                    al_truthy(sys_rename(s, (entry + ".sha256"))) and
+                    al_truthy(sys_rename(p, (entry + ".aln"))))
+                else None
+            ))
+        )
+        sys_unlink(s)
+        sys_unlink(p)
+        return None
+    else:
+        return None
+
+# Delete only private staging files or directories. Cache entries are never passed to cleanup.
+# local
 # !caps: (!fs !exec !try)
-def xac_maybe_expand_macros(opts: XacOpts, self_dir: str, src_path: str) -> XacTagged[Any]:
-    src = read_file(src_path)
-    if (xac_may_have_defmacro_p(src) is None):
+def xac_cleanup_source_stage(pair: Any) -> Any:
+    if al_truthy(pair):
+        tok = head(pair)
+        if al_eq(tok, sym("file")):
+            _ = xa_try((lambda : sys_unlink(tail(pair))))
+            return None
+        else:
+            return xac_rm_temp_dir(tok)
+    else:
+        return None
+
+# Snapshot source in private staging so a later cache replacement or prune cannot change compiler input.
+# local
+# !caps: (!fs !exec !try)
+def xac_stage_source(src: str) -> XacResult[Any]:
+    sf = xac_alloc_staging_file(xac_tmp_base(), src)
+    if al_truthy(sf):
+        return cons(True, sf)
+    else:
+        return xac_let_ok_with(e(cons(None, e)), dir(xac_mktemp_dir("xa_cli_src"))(), (
+            lambda path:
+                (
+                    lambda r:
+                        (
+                            cons(True, cons(dir, path))
+                            if al_eq(al_at(r, 0), sym("ok"))
+                            else (xac_rm_temp_dir(dir), cons(None, "cannot write temporary source"))[-1]
+                        )
+                )(xa_try((lambda : bytes_write_file(src, path, 384))))
+        )(xac_path_join(dir, "source.aln")))
+
+# Run the native pure macro expander, preserving the subprocess's status and diagnostics.
+# local
+# !caps: !exec
+def xac_macro_run(runner: Any, entry: str, path: str) -> Any:
+    return sys_exec(append(head(runner), [tail(runner), "--call", entry, "--aln-file-arg", path, "--raw"]), "")
+
+# Expand the exact bytes used as the cache key, not an input path that may have changed.
+# local
+# !caps: (!fs !exec !try)
+def xac_macro_run_snapshot(runner: Any, entry: str, src: str) -> Any:
+    st = xac_stage_source(src)
+    if al_truthy(head(st)):
+        pair = tail(st)
+        r = xa_try((lambda : xac_macro_run(runner, entry, tail(pair))))
+        xac_cleanup_source_stage(pair)
+        if al_eq(al_at(r, 0), sym("ok")):
+            return al_at(r, 1)
+        else:
+            return [1, "", format_sexp(al_at(r, 1))]
+    else:
+        return [1, "", tail(st)]
+
+# Return the cached whole-program expansion or expand/publish an exact snapshot on a miss.
+# local
+# !caps: (!fs !exec !try)
+def xac_macro_program(runner: Any, ctx: Any, path: str, src: str) -> Any:
+    if (ctx is None):
+        return xac_macro_run(runner, "xa-expand-program-source", path)
+    else:
+        entry = xac_macro_entry(ctx, "prog", xac_macro_key(ctx, "prog", src))
+        hit = xac_macro_read(entry)
+        if stringp(hit):
+            return [0, hit, ""]
+        else:
+            r = xac_macro_run_snapshot(runner, "xa-expand-program-source", src)
+            if al_num_eq(nth(0, r), 0):
+                xac_macro_publish(ctx, entry, nth(1, r))
+            return r
+
+# Release the staging snapshot of an expansion. It never points at a cache entry.
+# !caps: (!fs !exec !try)
+def xac_cleanup_mac(mpair: Any) -> Any:
+    return xac_cleanup_source_stage(mpair)
+
+# For compile/JIT, only split out expansion when caching is available. Tooling must expand even without it.
+# local
+# !caps: (!fs !exec !try)
+def xac_expand_macro_input(opts: XacOpts, runner: Any, src_path: str, src: str, bundle: Any, required: bool) -> XacTagged[Any]:
+    ctx = (al_at(head(bundle), 1) if al_truthy(bundle) else xac_macro_context(opts, tail(runner)))
+    if (al_truthy(ctx) or al_truthy(required)):
+        r = xac_macro_program(runner, ctx, src_path, src)
+        if al_num_eq(nth(0, r), 0):
+            return xac_let_ok_with(e((cons(sym("err"), e) if al_truthy(required) else cons(sym("direct"), src_path))), (stage(xac_stage_source(nth(1, r))))(), cons(sym("expanded"), stage))
+        elif al_truthy(required):
+            return cons(sym("err"), xac_pick_err_msg(nth(1, r), nth(2, r), "macro expansion failed"))
+        else:
+            return cons(sym("direct"), src_path)
+    else:
+        return cons(sym("direct"), src_path)
+
+# Reuse the validated compiler when the bundler already resolved it for Tier 1.
+# local
+# !caps: (!fs-ro !exec !try)
+def xac_bundle_compiler(opts: XacOpts, self_dir: str, bundle: Any) -> XacResult[str]:
+    runner = (al_at(head(bundle), 2) if al_truthy(bundle) else None)
+    if al_truthy(runner):
+        return cons(True, tail(runner))
+    else:
+        return xac_resolve_compiler(opts, self_dir)
+
+# Expand likely macro sources for tooling; return tagged read failures for the caller's bundle cleanup.
+# !caps: (!fs !exec !try)
+def xac_maybe_expand_macros(opts: XacOpts, self_dir: str, src_path: str, bundle: Any) -> XacTagged[Any]:
+    r = xa_try((lambda : read_file(src_path)))
+    if (not al_eq(al_at(r, 0), sym("ok"))):
+        return cons(sym("err"), format_sexp(al_at(r, 1)))
+    elif (not al_truthy(xac_may_have_defmacro_p(al_at(r, 1)))):
         return cons(sym("direct"), src_path)
     else:
-        return xac_let_ok_with(e(cons(sym("err"), e)), (compiler(xac_resolve_compiler(opts, self_dir)))(), xac_let_ok_with(e(cons(sym("err"), e)), dir(xac_mktemp_dir("xa_mac"))(), (
-            lambda dest:
-                (
-                    lambda ex:
-                        (
-                            lambda rc:
-                                (
-                                    lambda out:
-                                        (
-                                            lambda err:
-                                                (
-                                                    (xac_rm_temp_dir(dir), cons(sym("err"), xac_pick_err_msg(out, err, "macro expansion failed")))[-1]
-                                                    if (not al_num_eq(rc, 0))
-                                                    else cons(sym("expanded"), cons(dir, dest))
-                                                )
-                                        )(nth(2, ex))
-                                )(nth(1, ex))
-                        )(nth(0, ex))
-                )(sys_exec(
-                        [compiler, "--call", "xa-expand-program-source", "--aln-file-arg", src_path, "--raw", "--out", dest],
-                        ""
-                    ))
-        )(xac_path_join(dir, "expanded.aln"))))
+        return xac_let_ok_with(e(cons(sym("err"), e)), (compiler(xac_bundle_compiler(opts, self_dir, bundle)))(), xac_expand_macro_input(opts, cons(None, compiler), src_path, al_at(r, 1), bundle, True))
+
+# Skip expansion when the source has no macro token. Report required reads as tagged errors so callers can clean up.
+# local
+# !caps: (!fs !exec !try)
+def xac_macro_source_input(opts: XacOpts, runner: Any, src_path: str, bundle: Any, required: bool) -> XacTagged[Any]:
+    r = xa_try((lambda : read_file(src_path)))
+    if (not al_eq(al_at(r, 0), sym("ok"))):
+        if al_truthy(required):
+            return cons(sym("err"), format_sexp(al_at(r, 1)))
+        else:
+            return cons(sym("direct"), src_path)
+    elif al_truthy(xac_may_have_defmacro_p(al_at(r, 1))):
+        return xac_expand_macro_input(opts, runner, src_path, al_at(r, 1), bundle, required)
+    else:
+        return cons(sym("direct"), src_path)
+
+# Opportunistically expand for compile/JIT, falling back to the original compiler path after a failed cache probe.
+# local
+# !caps: (!fs !exec !try)
+def xac_macro_compile_input(opts: XacOpts, runner: Any, src_path: str, bundle: Any) -> XacTagged[Any]:
+    if al_truthy(xac_macro_cache_enabled_p(opts)):
+        r = xa_try((lambda : xac_macro_source_input(opts, runner, src_path, bundle, None)))
+        if al_eq(al_at(r, 0), sym("ok")):
+            return al_at(r, 1)
+        else:
+            return cons(sym("direct"), src_path)
+    else:
+        return cons(sym("direct"), src_path)
 
 # Find the first active CLI option key in ks rejected by a mode's allowed-key predicate.
 def xac_find_bad_opt_key(ks: XacStrList, opts: XacOpts, allowed_p: Callable[[str], bool]) -> Any:
@@ -6312,7 +6702,10 @@ def xac_expand_macros_allowed_key_p(k: str) -> bool:
                         al_equal(k, "lean-out") or
                         (
                             al_equal(k, "compiler") or
-                            (al_equal(k, "lib-dir") or (al_equal(k, "json") or al_equal(k, "assemble")))
+                            (
+                                al_equal(k, "lib-dir") or
+                                (al_equal(k, "no-macro-cache") or (al_equal(k, "json") or al_equal(k, "assemble")))
+                            )
                         )
                     )
                 )
@@ -6362,7 +6755,7 @@ def xac_do_expand_macros(opts: XacOpts, self_dir: str, t0: int) -> int:
     elif (not al_truthy(xac_regular_file_p(file_p))):
         return xac_err_opts(opts, "expand-macros", ("input file not found: " + file_p), 1, t0)
     else:
-        return xac_let_tagged(e(xac_err_opts(opts, "expand-macros", e, 1, t0)), sym("bundled"), work_path, bpair, xac_prepare_bundled_file(opts, file_p), xac_let_ok_with(e((xac_cleanup_bundle(bpair), xac_err_opts(opts, "expand-macros", e, 1, t0))[-1]), (compiler(xac_resolve_compiler(opts, self_dir)))(), (
+        return xac_let_tagged(e(xac_err_opts(opts, "expand-macros", e, 1, t0)), sym("bundled"), work_path, bpair, xac_prepare_bundled_file(opts, file_p, self_dir), xac_let_ok_with(e((xac_cleanup_bundle(bpair), xac_err_opts(opts, "expand-macros", e, 1, t0))[-1]), (compiler(xac_bundle_compiler(opts, self_dir, bpair)))(), (
             lambda out_p:
                 (
                     lambda oerr:
@@ -6370,58 +6763,77 @@ def xac_do_expand_macros(opts: XacOpts, self_dir: str, t0: int) -> int:
                             (xac_cleanup_bundle(bpair), xac_err_opts(opts, "expand-macros", oerr, 1, t0))[-1]
                             if (not (oerr is None))
                             else (
-                                lambda ex:
+                                lambda probe:
                                     (
-                                        lambda rc:
+                                        lambda ex:
                                             (
-                                                lambda out:
+                                                lambda rc:
                                                     (
-                                                        lambda err:
+                                                        lambda out:
                                                             (
-                                                                lambda nrc:
-                                                                    (xac_cleanup_bundle(bpair), (
-                                                                        (
-                                                                            xac_emit_json_err("expand-macros", xac_pick_err_msg(out, err, "macro expansion failed"), nrc, t0)
-                                                                            if al_truthy(opts.get("json"))
-                                                                            else (xac_forward_io(out, err), nrc)[-1]
-                                                                        )
-                                                                        if (not al_num_eq(rc, 0))
-                                                                        else (
-                                                                            lambda out_txt:
+                                                                lambda err:
+                                                                    (
+                                                                        lambda nrc:
+                                                                            (xac_cleanup_bundle(bpair), (
                                                                                 (
-                                                                                    lambda wres:
+                                                                                    xac_emit_json_err("expand-macros", xac_pick_err_msg(out, err, "macro expansion failed"), nrc, t0)
+                                                                                    if al_truthy(opts.get("json"))
+                                                                                    else (xac_forward_io(out, err), nrc)[-1]
+                                                                                )
+                                                                                if (not al_num_eq(rc, 0))
+                                                                                else (
+                                                                                    lambda out_txt:
                                                                                         (
-                                                                                            xac_err_opts(opts, "expand-macros", ("cannot write --out file " + out_p + ": " + (al_at(wres, 1) if stringp(al_at(wres, 1)) else format_sexp(al_at(wres, 1)))), 1, t0)
-                                                                                            if (not al_eq(al_at(wres, 0), sym("ok")))
-                                                                                            else (
-                                                                                                (print(
-                                                                                                    bytes_concat(
-                                                                                                        [
-                                                                                                            "{\"ok\":true,\"stage\":\"expand-macros\",\"file\":",
-                                                                                                            xac_json_str(xac_orig_label(opts, "file")),
-                                                                                                            (
-                                                                                                                (",\"stdout\":" + xac_json_str(out))
-                                                                                                                if (out_p is None)
-                                                                                                                else (",\"out\":" + xac_json_str(out_p))
-                                                                                                            ),
-                                                                                                            ",\"rc\":0,\"ms\":",
-                                                                                                            xac_format_ms((sys_time_ns() - t0)),
-                                                                                                            "}"
-                                                                                                        ]
+                                                                                            lambda wres:
+                                                                                                (
+                                                                                                    xac_err_opts(opts, "expand-macros", ("cannot write --out file " + out_p + ": " + (al_at(wres, 1) if stringp(al_at(wres, 1)) else format_sexp(al_at(wres, 1)))), 1, t0)
+                                                                                                    if (not al_eq(al_at(wres, 0), sym("ok")))
+                                                                                                    else (
+                                                                                                        (print(
+                                                                                                            bytes_concat(
+                                                                                                                [
+                                                                                                                    "{\"ok\":true,\"stage\":\"expand-macros\",\"file\":",
+                                                                                                                    xac_json_str(xac_orig_label(opts, "file")),
+                                                                                                                    (
+                                                                                                                        (",\"stdout\":" + xac_json_str(out))
+                                                                                                                        if (out_p is None)
+                                                                                                                        else (",\"out\":" + xac_json_str(out_p))
+                                                                                                                    ),
+                                                                                                                    ",\"rc\":0,\"ms\":",
+                                                                                                                    xac_format_ms((sys_time_ns() - t0)),
+                                                                                                                    "}"
+                                                                                                                ]
+                                                                                                            )
+                                                                                                        ), 0)[-1]
+                                                                                                        if al_truthy(opts.get("json"))
+                                                                                                        else ((xac_forward_io(out, err) if (out_p is None) else None), 0)[-1]
                                                                                                     )
-                                                                                                ), 0)[-1]
-                                                                                                if al_truthy(opts.get("json"))
-                                                                                                else ((xac_forward_io(out, err) if (out_p is None) else None), 0)[-1]
-                                                                                            )
-                                                                                        )
-                                                                                )(([sym("ok"), None] if (out_p is None) else xa_try((lambda : write_file(out_p, out_txt)))))
-                                                                        )(((out + "\n") if ((al_len(out) > 0) and (not al_num_eq(al_at(out, -1), 10))) else out))
-                                                                    ))[-1]
-                                                            )(xac_norm_rc(rc))
-                                                    )(nth(2, ex))
-                                            )(nth(1, ex))
-                                    )(nth(0, ex))
-                            )(sys_exec([compiler, "--call", "xa-expand-program-source", "--aln-file-arg", work_path, "--raw"], ""))
+                                                                                                )
+                                                                                        )(([sym("ok"), None] if (out_p is None) else xa_try((lambda : write_file(out_p, out_txt)))))
+                                                                                )(((out + "\n") if ((al_len(out) > 0) and (not al_num_eq(al_at(out, -1), 10))) else out))
+                                                                            ))[-1]
+                                                                    )(xac_norm_rc(rc))
+                                                            )(nth(2, ex))
+                                                    )(nth(1, ex))
+                                            )(nth(0, ex))
+                                    )((
+                                            al_at(probe, 1)
+                                            if al_eq(al_at(probe, 0), sym("ok"))
+                                            else [1, "", format_sexp(al_at(probe, 1))]
+                                        ))
+                            )(xa_try(
+                                    (lambda : (
+                                        lambda src:
+                                            (
+                                                lambda ctx:
+                                                    xac_macro_program(cons(None, compiler), ctx, work_path, src)
+                                            )((
+                                                    al_at(head(bpair), 1)
+                                                    if al_truthy(bpair)
+                                                    else (xac_macro_context(opts, compiler) if al_truthy(xac_may_have_defmacro_p(src)) else None)
+                                                ))
+                                    )(read_file(work_path)))
+                                ))
                         )
                 )(xac_validate_expand_out(opts, out_p, compiler))
         )(opts.get("lean-out"))))
@@ -6437,24 +6849,27 @@ def xac_emit_air_allowed_key_p(k: str) -> bool:
                 (
                     al_equal(k, "emit-air-l") or
                     (
-                        al_equal(k, "file") or
+                        al_equal(k, "no-macro-cache") or
                         (
-                            al_equal(k, "orig-file") or
+                            al_equal(k, "file") or
                             (
-                                al_equal(k, "compiler") or
+                                al_equal(k, "orig-file") or
                                 (
-                                    al_equal(k, "lib-dir") or
+                                    al_equal(k, "compiler") or
                                     (
-                                        al_equal(k, "caps") or
+                                        al_equal(k, "lib-dir") or
                                         (
-                                            al_equal(k, "shake") or
+                                            al_equal(k, "caps") or
                                             (
-                                                al_equal(k, "no-shake") or
+                                                al_equal(k, "shake") or
                                                 (
-                                                    al_equal(k, "o2") or
+                                                    al_equal(k, "no-shake") or
                                                     (
-                                                        al_equal(k, "o1-set") or
-                                                        (al_equal(k, "strict-types") or (al_equal(k, "json") or al_equal(k, "assemble")))
+                                                        al_equal(k, "o2") or
+                                                        (
+                                                            al_equal(k, "o1-set") or
+                                                            (al_equal(k, "strict-types") or (al_equal(k, "json") or al_equal(k, "assemble")))
+                                                        )
                                                     )
                                                 )
                                             )
@@ -6507,7 +6922,7 @@ def xac_do_emit_air(opts: XacOpts, self_dir: str, t0: int) -> int:
     elif (not al_truthy(xac_regular_file_p(file_p))):
         return xac_err_opts(opts, stage, ("input file not found: " + file_p), 1, t0)
     else:
-        return xac_let_tagged(e(xac_err_opts(opts, stage, e, 1, t0)), sym("bundled"), work_path, bpair, xac_prepare_bundled_file(opts, file_p), xac_let_ok_with(e((xac_cleanup_bundle(bpair), xac_err_opts(opts, stage, e, 1, t0))[-1]), (compiler(xac_resolve_compiler(opts, self_dir)))(), (
+        return xac_let_tagged(e(xac_err_opts(opts, stage, e, 1, t0)), sym("bundled"), work_path, bpair, xac_prepare_bundled_file(opts, file_p, self_dir), xac_let_ok_with(e((xac_cleanup_bundle(bpair), xac_err_opts(opts, stage, e, 1, t0))[-1]), (compiler(xac_bundle_compiler(opts, self_dir, bpair)))(), (
             lambda out_p:
                 (
                     lambda oerr:
@@ -7127,11 +7542,24 @@ def xac_push_visit_frames(imps: XacStrList, depth: int, stack: list[Any]) -> lis
 
 # Parse an Alien source file and extract its inline module names and external import list.
 def xac_scan_file_imports(path: str, txt: str) -> XacResult[Any]:
-    return xac_let_ok_with(e(cons(None, ("parse error in " + path + ": " + e))), forms(xac_parse_lisp(txt))(), xac_scan_ast_mods_imports(forms))
+    return xac_let_ok_with(e(cons(None, ("parse error in " + path + ": " + e))), forms(xac_parse_lisp(txt))(), xac_let_ok(info(xac_scan_ast_mods_imports(forms))(), cons(
+        True,
+        [
+            al_at(info, 0),
+            al_at(info, 1),
+            (
+                pairp(forms) and
+                (
+                    al_bool((tail(forms) is None)) and
+                    (pairp(head(forms)) and al_eq(head(head(forms)), sym("module")))
+                )
+            )
+        ]
+    )))
 
-# Iteratively resolve transitive external (import ...) dependencies in topological order with cycle/depth/count guards.
+# Resolve dependencies in topological order, retaining each file's name, imports and single-module flag for Tier 1.
 # !caps: (!fs-ro !exec !try)
-def xac_resolve_dfs_loop(stack: list[Any], visiting: XacStrSet, active: XacStrList, visited: XacStrSet, cnt: int, ordered_rev: list[XacStrPair], entry_dir: str, lib_dir: Any) -> XacResult[Any]:
+def xac_resolve_dfs_loop(stack: list[Any], visiting: XacStrSet, active: XacStrList, visited: XacStrSet, cnt: int, ordered_rev: list[Any], entry_dir: str, lib_dir: Any) -> XacResult[Any]:
     if (stack is None):
         return cons(True, reverse(ordered_rev))
     else:
@@ -7140,9 +7568,7 @@ def xac_resolve_dfs_loop(stack: list[Any], visiting: XacStrSet, active: XacStrLi
         tag = head(fr)
         mname = nth(1, fr)
         if al_eq(tag, sym("finish")):
-            mpath = nth(2, fr)
-            mtxt = nth(3, fr)
-            return xac_resolve_dfs_loop(rem, map_del(visiting, mname), tail(active), map_put(visited, mname, True), cnt, cons(cons(mpath, mtxt), ordered_rev), entry_dir, lib_dir)
+            return xac_resolve_dfs_loop(rem, map_del(visiting, mname), tail(active), map_put(visited, mname, True), cnt, cons(nth(2, fr), ordered_rev), entry_dir, lib_dir)
         else:
             depth = nth(2, fr)
             if (mname in visited):
@@ -7164,12 +7590,15 @@ def xac_resolve_dfs_loop(stack: list[Any], visiting: XacStrSet, active: XacStrLi
                                 (cons(None, ("Module error: file " + mpath + " must declare (module " + mname + " ...)")) if (not (mname in inlines)) else (cons(None, ("Module error: circular import detected: " + mname + " -> " + mname)) if al_truthy(xac_str_list_contains_p(imps, mname)) else (
                                     lambda ext_imps:
                                         (
-                                            lambda st1:
+                                            lambda part:
                                                 (
-                                                    lambda st2:
-                                                        xac_resolve_dfs_loop(st2, map_put(visiting, mname, True), cons(mname, active), visited, al_wrap((cnt + 1)), ordered_rev, entry_dir, lib_dir)
-                                                )(xac_push_visit_frames(reverse(ext_imps), al_wrap((depth + 1)), st1))
-                                        )(cons([sym("finish"), mname, mpath, mtxt], rem))
+                                                    lambda st1:
+                                                        (
+                                                            lambda st2:
+                                                                xac_resolve_dfs_loop(st2, map_put(visiting, mname, True), cons(mname, active), visited, al_wrap((cnt + 1)), ordered_rev, entry_dir, lib_dir)
+                                                        )(xac_push_visit_frames(reverse(ext_imps), al_wrap((depth + 1)), st1))
+                                                )(cons([sym("finish"), mname, part], rem))
+                                        )([cons(mpath, mtxt), mname, ext_imps, al_at(info, 2)])
                                 )(xac_filter_ext_imports_loop(imps, inlines, None))))
                         )(al_at(info, 0), al_at(info, 1)))
                 )(read_file(mpath)))
@@ -7197,10 +7626,18 @@ def xac_module_output_alias_p(output: Any, modules: list[XacStrPair]) -> bool:
         else:
             return xac_module_output_alias_loop(output, out_st, modules)
 
-# Resolve transitive external imports for an entry file, skipping --lib-dir re-validation when lib-ok is true.
+# Project resolved records back to source pairs for bundling and output-alias checks.
+# local
+def xac_dep_source_pairs(parts: list[Any], acc: list[XacStrPair]) -> list[XacStrPair]:
+    if (parts is None):
+        return reverse(acc)
+    else:
+        return xac_dep_source_pairs(tail(parts), cons(al_at(head(parts), 0), acc))
+
+# Resolve transitive imports and retain their metadata for macro expansion, with the entry record last.
 # local
 # !caps: (!fs-ro !exec !try)
-def xac_resolve_entry_deps_ex(opts: XacOpts, entry_path: str, lib_ok: bool) -> XacTagged[Any]:
+def xac_resolve_entry_deps_info(opts: XacOpts, entry_path: str, lib_ok: bool) -> XacTagged[Any]:
     lib_err = (None if al_truthy(lib_ok) else xac_validate_lib_dir(opts))
     if (not (lib_err is None)):
         return cons(sym("err"), lib_err)
@@ -7225,12 +7662,15 @@ def xac_resolve_entry_deps_ex(opts: XacOpts, entry_path: str, lib_ok: bool) -> X
                                                         (
                                                             lambda init_st:
                                                                 xac_let_ok_with(e(cons(sym("err"), e)), (mods(xac_resolve_dfs_loop(init_st, {}, None, {}, 0, None, entry_dir, lib_dir)))(), (
-                                                                    cons(sym("err"), "output aliases an imported source")
-                                                                    if (al_truthy(xac_module_output_alias_p(opts.get("bin"), mods)) or
-                                                                        (al_truthy(opts.get("expand-macros")) and
-                                                                            al_truthy(xac_module_output_alias_p(opts.get("lean-out"), mods))))
-                                                                    else cons(sym("mods"), append(mods, [cons(entry_path, src)]))
-                                                                ))
+                                                                    lambda pairs:
+                                                                        (
+                                                                            cons(sym("err"), "output aliases an imported source")
+                                                                            if (al_truthy(xac_module_output_alias_p(opts.get("bin"), pairs)) or
+                                                                                (al_truthy(opts.get("expand-macros")) and
+                                                                                    al_truthy(xac_module_output_alias_p(opts.get("lean-out"), pairs))))
+                                                                            else cons(sym("mods"), append(mods, [[cons(entry_path, src), None, None, None]]))
+                                                                        )
+                                                                )(xac_dep_source_pairs(mods, None)))
                                                         )(xac_push_visit_frames(reverse(ext_imps), 1, None))
                                                 )(opts.get("lib-dir"))
                                         )(xac_dirname(entry_path))
@@ -7238,6 +7678,16 @@ def xac_resolve_entry_deps_ex(opts: XacOpts, entry_path: str, lib_ok: bool) -> X
                             )(xac_filter_ext_imports_loop(imps, inlines, None))
                     )(al_at(info, 1))
             )(al_at(info, 0)))
+
+# Return the original source pairs to callers that do not need Tier 1 dependency metadata.
+# local
+# !caps: (!fs-ro !exec !try)
+def xac_resolve_entry_deps_ex(opts: XacOpts, entry_path: str, lib_ok: bool) -> XacTagged[Any]:
+    r = xac_resolve_entry_deps_info(opts, entry_path, lib_ok)
+    if al_eq(head(r), sym("mods")):
+        return cons(sym("mods"), xac_dep_source_pairs(tail(r), None))
+    else:
+        return r
 
 # Resolve transitive external imports for an entry file, guarding --lib-dir and output aliasing.
 # !caps: (!fs-ro !exec !try)
@@ -7259,98 +7709,182 @@ def xac_concat_pair_contents_loop(pairs: list[XacStrPair], acc: XacStrList) -> s
         acc2 = (acc1 if ((tn > 0) and al_num_eq(al_at(txt, -1), 10)) else cons("\n", acc1))
         return xac_concat_pair_contents_loop(tail(pairs), acc2)
 
-# Return the entry file directly when self-contained, or materialize a private bundle combining all resolved imports.
+# Check raw bundle parts so macro-free builds never resolve or hash a compiler for the cache.
+# local
+def xac_macro_pairs_p(pairs: list[XacStrPair]) -> bool:
+    return (
+        al_or(xac_may_have_defmacro_p(tail(head(pairs))), lambda: xac_macro_pairs_p(tail(pairs)))
+        if al_truthy(pairs)
+        else None
+    )
+
+# Order a target's clean dependency closure by its own imports, independent of the caller's DFS order.
+# Pending names visit dependencies; pending source pairs finish visits. A missing name fails closed.
+# local
+def xac_macro_deps_loop(pending: list[Any], clean_deps: dict[str, Any], seen: XacStrSet, acc: list[XacStrPair]) -> XacResult[list[XacStrPair]]:
+    if (pending is None):
+        return cons(True, reverse(acc))
+    else:
+        item = head(pending)
+        rest = tail(pending)
+        if pairp(item):
+            return xac_macro_deps_loop(rest, clean_deps, seen, cons(item, acc))
+        elif (item in seen):
+            return xac_macro_deps_loop(rest, clean_deps, seen, acc)
+        elif (item in clean_deps):
+            dep = clean_deps.get(item)
+            return xac_macro_deps_loop(append(al_at(dep, 1), cons(al_at(dep, 0), rest)), clean_deps, map_put(seen, item, True), acc)
+        else:
+            return cons(None, None)
+
+# Build the exact compiler input, or decline if a dependency cannot be supplied as a macro-free module.
+# local
+def xac_macro_module_input(part: Any, clean_deps: dict[str, Any]) -> Any:
+    if al_truthy(al_at(part, 3)):
+        imports = al_at(part, 2)
+        pair = al_at(part, 0)
+        if (imports is None):
+            return tail(pair)
+        else:
+            deps = xac_macro_deps_loop(imports, clean_deps, {}, None)
+            if al_truthy(head(deps)):
+                return xac_concat_pair_contents_loop(append(tail(deps), [pair]), None)
+            else:
+                return None
+    else:
+        return None
+
+# Only a single macro-free module with the target name can replace one source pair in the bundle.
+# local
+def xac_macro_module_output_p(out: str, name: str) -> bool:
+    return (
+        (
+            lambda r:
+                (
+                    lambda forms:
+                        (
+                            lambda form:
+                                (
+                                    (
+                                        pairp(form) and
+                                        (
+                                            al_bool((tail(forms) is None)) and
+                                            (
+                                                al_eq(head(form), sym("module")) and
+                                                (
+                                                    pairp(tail(form)) and
+                                                    (
+                                                        symbolp(head(tail(form))) and
+                                                        (al_equal(str(head(tail(form))), name) and al_bool((xac_proper_list_len_loop(form, 0) >= 2)))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                    if al_truthy(head(r))
+                                    else None
+                                )
+                        )((head(forms) if pairp(forms) else None))
+                )(tail(r))
+        )(xac_parse_lisp(out))
+        if (not al_truthy(xac_may_have_defmacro_p(out)))
+        else None
+    )
+
+# Cache only the expanded target. Keep its raw text when the closure is incomplete or expansion is rejected.
 # local
 # !caps: (!fs !exec !try)
-def xac_prepare_bundled_file_ex(opts: XacOpts, entry_path: str, lib_ok: bool) -> XacTagged[Any]:
-    dres = xac_resolve_entry_deps_ex(opts, entry_path, lib_ok)
+def xac_macro_module(runner: Any, ctx: Any, src: str, input: Any, name: str) -> str:
+    entry = (xac_macro_entry(ctx, "mod", xac_macro_key(ctx, "mod", input)) if al_truthy(input) else None)
+    hit = (xac_macro_read(entry) if al_truthy(entry) else None)
+    if stringp(hit):
+        return hit
+    else:
+        skip = xac_macro_entry(ctx, "skip", xac_macro_key(ctx, "skip", (input if al_truthy(input) else src)))
+        if al_equal(xac_macro_read(skip), "skip"):
+            return src
+        elif (input is None):
+            xac_macro_publish(ctx, skip, "skip")
+            return src
+        else:
+            r = xac_macro_run_snapshot(runner, "xa-expand-module-private-macros-source", input)
+            rc = nth(0, r)
+            out = nth(1, r)
+            if (al_num_eq(rc, 0) and al_truthy(xac_macro_module_output_p(out, name))):
+                xac_macro_publish(ctx, entry, out)
+                return out
+            else:
+                msg = (out + nth(2, r))
+                if (al_num_eq(rc, 0) or
+                    (string_find(msg, "NOT_PRIVATE_MODULE:", 0) >= 0) or
+                    (string_find(msg, "Unknown exported function", 0) >= 0)):
+                    xac_macro_publish(ctx, skip, "skip")
+                return src
+
+# Preserve bundle order and index preceding macro-free modules, including Tier 1 hits and expansions.
+# local
+# !caps: (!fs !exec !try)
+def xac_macro_modules_loop(runner: Any, ctx: Any, parts: list[Any], clean_deps: dict[str, Any], acc: list[XacStrPair]) -> list[XacStrPair]:
+    part = head(parts)
+    item = al_at(part, 0)
+    if (tail(parts) is None):
+        return reverse(cons(item, acc))
+    else:
+        src = tail(item)
+        next = (
+            cons(
+                head(item),
+                xac_macro_module(runner, ctx, src, xac_macro_module_input(part, clean_deps), al_at(part, 1))
+            )
+            if al_truthy(xac_may_have_defmacro_p(src))
+            else item
+        )
+        clean = (
+            map_put(clean_deps, al_at(part, 1), [next, al_at(part, 2)])
+            if (al_truthy(al_at(part, 3)) and (xac_may_have_defmacro_p(tail(next)) is None))
+            else clean_deps
+        )
+        return xac_macro_modules_loop(runner, ctx, tail(parts), clean, cons(next, acc))
+
+# Materialize imports and carry one cache context through both expansion tiers.
+# local
+# !caps: (!fs !exec !try)
+def xac_prepare_bundled_file_ex(opts: XacOpts, entry_path: str, lib_ok: bool, self_dir: str, runner: Any) -> XacTagged[Any]:
+    dres = xac_resolve_entry_deps_info(opts, entry_path, lib_ok)
     if al_eq(head(dres), sym("err")):
         return dres
     elif al_eq(head(dres), sym("direct")):
         return cons(sym("direct"), entry_path)
     else:
-        bundle_src = xac_concat_pair_contents_loop(tail(dres), None)
-        tbase = xac_tmp_base()
-        sf = (
+        resolved = tail(dres)
+        pairs = xac_dep_source_pairs(resolved, None)
+        mac_runner = (
             (
-                lambda uuid:
-                    (
-                        None
-                        if (uuid is None)
-                        else (
-                            lambda bpath:
-                                (
-                                    None
-                                    if (not (xac_try_lstat(bpath) is None))
-                                    else (
-                                        lambda w:
-                                            (
-                                                (
-                                                    lambda st_fail:
-                                                        (
-                                                            (lambda _: None)(xa_try((lambda : sys_unlink(bpath))))
-                                                            if ((not (st_fail is None)) and
-                                                                (nth(3, st_fail) is None) and
-                                                                al_num_eq((nth(2, st_fail) & 61440), 32768))
-                                                            else None
-                                                        )
-                                                )(xac_try_lstat(bpath))
-                                                if (not al_eq(al_at(w, 0), sym("ok")))
-                                                else (
-                                                    lambda st:
-                                                        (
-                                                            bpath
-                                                            if ((not (st is None)) and
-                                                                (nth(3, st) is None) and
-                                                                al_num_eq((nth(2, st) & 61440), 32768) and
-                                                                al_num_eq(nth(0, st), al_len(bundle_src)) and
-                                                                al_num_eq((nth(2, st) & 511), 384))
-                                                            else ((
-                                                                (lambda _: None)(xa_try((lambda : sys_unlink(bpath))))
-                                                                if ((not (st is None)) and (nth(3, st) is None) and al_num_eq((nth(2, st) & 61440), 32768))
-                                                                else None
-                                                            ), None)[-1]
-                                                        )
-                                                )(xac_try_lstat(bpath))
-                                            )
-                                    )(xa_try((lambda : bytes_write_file(bundle_src, bpath, 384))))
-                                )
-                        )(xac_path_join(tbase, (".alien-bundle." + uuid + ".aln")))
-                    )
-            )(xac_read_proc_uuid())
-            if al_truthy(xac_staging_dir_safe_for_file_p(tbase))
+                runner
+                if al_truthy(runner)
+                else (
+                    lambda r:
+                        (cons(None, tail(r)) if al_truthy(head(r)) else None)
+                )(xac_resolve_compiler(opts, self_dir))
+            )
+            if (al_truthy(xac_macro_cache_enabled_p(opts)) and al_truthy(xac_macro_pairs_p(pairs)))
             else None
         )
-        if (not (sf is None)):
-            return cons(sym("bundled"), cons(cons(sym("file"), sf), sf))
-        else:
-            return xac_let_ok_with(e(cons(sym("err"), e)), tmp_dir(xac_mktemp_dir("xa_cli_mod"))(), (
-                lambda bundle_path:
-                    (
-                        lambda w:
-                            (
-                                cons(sym("bundled"), cons(tmp_dir, bundle_path))
-                                if al_eq(al_at(w, 0), sym("ok"))
-                                else (xac_rm_temp_dir(tmp_dir), cons(sym("err"), "cannot write temporary module bundle"))[-1]
-                            )
-                    )(xa_try((lambda : bytes_write_file(bundle_src, bundle_path, 384))))
-            )(xac_path_join(tmp_dir, "bundle.aln")))
+        ctx = (xac_macro_context(opts, tail(mac_runner)) if al_truthy(mac_runner) else None)
+        parts = (xac_macro_modules_loop(mac_runner, ctx, resolved, {}, None) if al_truthy(ctx) else pairs)
+        src = xac_concat_pair_contents_loop(parts, None)
+        return xac_let_ok_with(e(cons(sym("err"), e)), stage(xac_stage_source(src))(), cons(sym("bundled"), cons([stage, ctx, mac_runner], tail(stage))))
 
-# Return the entry file directly when self-contained, or materialize a private bundle combining all resolved imports.
+# Return a self-contained entry directly or snapshot resolved imports for source tooling.
 # !caps: (!fs !exec !try)
-def xac_prepare_bundled_file(opts: XacOpts, entry_path: str) -> XacTagged[Any]:
-    return xac_prepare_bundled_file_ex(opts, entry_path, None)
+def xac_prepare_bundled_file(opts: XacOpts, entry_path: str, self_dir: str) -> XacTagged[Any]:
+    return xac_prepare_bundled_file_ex(opts, entry_path, None, self_dir, None)
 
-# Remove the temporary bundle file or directory created by xac-prepare-bundled-file.
+# Release only the staging snapshot, not the cache context or any of its entries.
 # !caps: (!fs !exec !try)
-def xac_cleanup_bundle(bpair: Any):
-    if (not (bpair is None)):
-        tok = head(bpair)
-        if (pairp(tok) and al_eq(head(tok), sym("file"))):
-            _ = xa_try((lambda : sys_unlink(tail(tok))))
-            return None
-        else:
-            return xac_rm_temp_dir(tok)
+def xac_cleanup_bundle(bpair: Any) -> Any:
+    if al_truthy(bpair):
+        return xac_cleanup_source_stage(al_at(head(bpair), 0))
     else:
         return None
 
@@ -9671,8 +10205,11 @@ def xac_verify_native_allowed_key_p(k: str) -> bool:
                                                     (
                                                         al_equal(k, "lib-dir") or
                                                         (
-                                                            al_equal(k, "json") or
-                                                            (al_equal(k, "o2") or (al_equal(k, "o1-set") or al_equal(k, "strict-types")))
+                                                            al_equal(k, "no-macro-cache") or
+                                                            (
+                                                                al_equal(k, "json") or
+                                                                (al_equal(k, "o2") or (al_equal(k, "o1-set") or al_equal(k, "strict-types")))
+                                                            )
                                                         )
                                                     )
                                                 )
@@ -9724,7 +10261,7 @@ def xac_do_verify_native(opts: XacOpts, self_dir: str, t0: int) -> int:
     elif (not al_truthy(xac_regular_file_p(file_p))):
         return xac_err_opts(opts, "verify-native", ("input file not found: " + file_p), 1, t0)
     else:
-        return xac_let_tagged(e(xac_err_opts(opts, "verify-native", e, 1, t0)), sym("bundled"), work_src0, bpair, xac_prepare_bundled_file(opts, file_p), xac_let_tagged(e((xac_cleanup_bundle(bpair), xac_err_opts(opts, "verify-native", e, 1, t0))[-1]), sym("expanded"), work_src, mpair, xac_maybe_expand_macros(opts, self_dir, work_src0), xac_let_ok_with(e((xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), xac_err_opts(opts, "verify-native", e, 1, t0))[-1]), (compiler(xac_resolve_compiler(opts, self_dir)))(
+        return xac_let_tagged(e(xac_err_opts(opts, "verify-native", e, 1, t0)), sym("bundled"), work_src0, bpair, xac_prepare_bundled_file(opts, file_p, self_dir), xac_let_tagged(e((xac_cleanup_bundle(bpair), xac_err_opts(opts, "verify-native", e, 1, t0))[-1]), sym("expanded"), work_src, mpair, xac_maybe_expand_macros(opts, self_dir, work_src0, bpair), xac_let_ok_with(e((xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), xac_err_opts(opts, "verify-native", e, 1, t0))[-1]), (compiler(xac_resolve_compiler(opts, self_dir)))(
             verify_bin(xac_resolve_verify_bin(opts, self_dir)),
             td(xac_mktemp_dir("xa_verify_nat"))
         ), (
@@ -9756,7 +10293,7 @@ def xac_do_verify(opts: XacOpts, self_dir: str, t0: int) -> int:
         elif al_truthy(opts.get("opt-laws")):
             return xac_err_opts(opts, "verify", "--verify requires built-in optimizer laws", 1, t0)
         else:
-            return xac_let_tagged(e(xac_err_opts(opts, "verify", e, 1, t0)), sym("bundled"), work_src0, bpair, xac_prepare_bundled_file(opts, file_p), xac_let_tagged(e((xac_cleanup_bundle(bpair), xac_err_opts(opts, "verify", e, 1, t0))[-1]), sym("expanded"), work_src, mpair, xac_maybe_expand_macros(opts, self_dir, work_src0), xac_let_ok_with(e((xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), xac_err_opts(opts, "verify", e, 1, t0))[-1]), (compiler(xac_resolve_compiler(opts, self_dir)))(lean_bin(xac_resolve_lean_bin(opts, self_dir))), (
+            return xac_let_tagged(e(xac_err_opts(opts, "verify", e, 1, t0)), sym("bundled"), work_src0, bpair, xac_prepare_bundled_file(opts, file_p, self_dir), xac_let_tagged(e((xac_cleanup_bundle(bpair), xac_err_opts(opts, "verify", e, 1, t0))[-1]), sym("expanded"), work_src, mpair, xac_maybe_expand_macros(opts, self_dir, work_src0, bpair), xac_let_ok_with(e((xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), xac_err_opts(opts, "verify", e, 1, t0))[-1]), (compiler(xac_resolve_compiler(opts, self_dir)))(lean_bin(xac_resolve_lean_bin(opts, self_dir))), (
                 lambda lean_exe:
                     (
                         (xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), xac_err_opts(opts, "verify", "Lean 4 binary not found on PATH or $HOME/.local/lean4/bin/lean", 1, t0))[-1]
@@ -10861,7 +11398,7 @@ def xa_cli_main() -> int:
                 if al_truthy(xac_list_contains_p(args, "--json"))
                 else xac_err(e)
             )
-        ), (opts0(xac_host_darwin_result(xac_parse_args_loop(args, xac_default_opts()))))(_args(xac_validate_args(opts0.get("args")))), (
+        ), (opts0(xac_parse_args_loop(args, xac_default_opts())))(_args(xac_validate_args(opts0.get("args")))), (
             lambda source_output_err:
                 (
                     lambda pre_err:

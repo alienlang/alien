@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1037 fns, 0 structs | 117 effectful]
+// [Alien pure view (js) | 1070 fns, 0 structs | 117 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -702,7 +702,11 @@ function xaInitPreinternQmap(pairs, slot, maxs, w, mod) {
   return xaInitPreinternQval(pairs, slot, maxs, al_wrap((w + 2n)), mod);
 }
 
-/** Pre-intern a quoted vector literal's elements and compute exact stack-slot watermark. */
+/**
+ * Pre-intern a quoted vector literal's elements and compute exact stack-slot watermark: a staged literal
+ * (`xa-init-qvec-staged-p`) holds its `n` elements in slots `slot..slot+n-1`, an in-place one only its heap vector in
+ * `slot`, and its elements build above those slots.
+ */
 function xaInitPreinternQvec(elems, slot, maxs, w, mod) {
   if ((xaChkPlen(elems, 0n) < 0n)) {
     throw new Error("Malformed vector literal: improper argument list");
@@ -711,7 +715,7 @@ function xaInitPreinternQvec(elems, slot, maxs, w, mod) {
     if ((n === 0n)) {
       return [maxs, al_wrap((w + 3n)), mod];
     } else {
-      const slot1 = al_wrap((slot + n));
+      const slot1 = (al_truthy(xaInitQvecStagedP(slot, n)) ? al_wrap((slot + n)) : al_wrap((slot + 1n)));
       const max1 = ((slot1 > maxs) ? slot1 : maxs);
       return xaInitPreinternQelems(elems, slot1, max1, al_wrap((w + 3n)), mod);
     }
@@ -808,16 +812,55 @@ function xaInitEmitQvecLoopBuf(elems, sl, slot1, qenv, acc) {
   }
 }
 
-/** Emit a quoted vector literal `#(...)` into rax as pre-normalized numeric IR onto a reverse accumulator. */
+/**
+ * Emit a quoted vector literal `#(...)` into rax as pre-normalized numeric IR onto a reverse accumulator. A literal too
+ * wide for init-frame staging (`xa-init-qvec-staged-p`) is built in place by `xa-init-emit-qvec-heap-buf`.
+ */
 function xaInitEmitQvecBuf(elems, slot, qenv, acc) {
   const n = xaListLen(elems);
   if ((n === 0n)) {
     return cons([9n, "rt_b_vec"], cons([4n, 6n, 0n], cons([4n, 7n, 0n], acc)));
-  } else {
+  } else if (al_truthy(xaInitQvecStagedP(slot, n))) {
     const slot1 = al_wrap((slot + n));
     const topsl = al_wrap((slot1 - 1n));
     const a1 = xaInitEmitQvecLoopBuf(elems, topsl, slot1, qenv, acc);
     return cons([9n, "rt_b_vec"], cons([14n, 6n, 5n, xaSlotOff(topsl)], cons([4n, 7n, n], a1)));
+  } else {
+    return xaInitEmitQvecHeapBuf(elems, n, slot, qenv, acc);
+  }
+}
+
+/**
+ * Emit an in-place quoted vector build as pre-normalized numeric IR: `rt_w2p_alloc_vec_nil` allocates the nil-filled
+ * `n`-element vector (from the old generation when it outgrows the nursery) into GC slot `slot`, then every element,
+ * built above that slot, is stored through the `rt_rem_slot` write barrier at the vector's current address, reloaded
+ * from the slot after each build since a collection may move it. Leaves the vector in rax.
+ */
+function xaInitEmitQvecHeapBuf(elems, n, slot, qenv, acc) {
+  const voff = xaSlotOff(slot);
+  const __th_1 = acc;
+  const __th_2 = cons([4n, 7n, n], __th_1);
+  const __th_3 = cons([9n, "rt_w2p_alloc_vec_nil"], __th_2);
+  const __th_4 = cons([3n, 5n, voff, 0n], __th_3);
+  const __th_5 = xaInitEmitQvecHeapLoopBuf(elems, 0n, voff, al_wrap((slot + 1n)), qenv, __th_4);
+  return cons([2n, 0n, 5n, voff], __th_5);
+}
+
+/**
+ * Store quoted vector elements `i..` into the heap vector rooted at `[rbp+voff]`: build the element into rsi (nested
+ * data uses slots from `slot1`), load the vector, point rdi at its element `i` (tagged address + 16 - 5 + 8i) and
+ * call `rt_rem_slot`, which stores and records the slot when an old-generation vector receives a nursery object.
+ */
+function xaInitEmitQvecHeapLoopBuf(elems, i, voff, slot1, qenv, acc) {
+  if ((elems === null)) {
+    return acc;
+  } else {
+    const __th_1 = acc;
+    const __th_2 = xaInitEmitQvalDst(head(elems), 6n, slot1, qenv, __th_1);
+    const __th_3 = cons([2n, 7n, 5n, voff], __th_2);
+    const __th_4 = cons([11n, 7n, al_wrap((11n + al_wrap((8n * i))))], __th_3);
+    const __th_5 = cons([9n, "rt_rem_slot"], __th_4);
+    return xaInitEmitQvecHeapLoopBuf(tail(elems), al_wrap((i + 1n)), voff, slot1, qenv, __th_5);
   }
 }
 
@@ -1084,7 +1127,10 @@ function xaInitBuildQvecLoop(elems, sl, ctx, mod) {
   }
 }
 
-/** Emit startup code constructing a quoted `#(...)` vector literal via `rt_b_vec`. */
+/**
+ * Emit startup code constructing a quoted `#(...)` vector literal via `rt_b_vec`, or in place
+ * (`xa-init-build-qvec-heap`) when its elements would overrun the init-frame staging budget.
+ */
 function xaInitBuildQvec(elems, ctx, mod) {
   if ((xaChkPlen(elems, 0n) < 0n)) {
     throw new Error("Malformed vector literal: improper argument list");
@@ -1092,6 +1138,8 @@ function xaInitBuildQvec(elems, ctx, mod) {
     const n = xaListLen(elems);
     if (al_equal(n, 0n)) {
       return xaInitBuildQvec0In(ctx, mod);
+    } else if ((!(al_truthy(xaInitQvecStagedP(xaFnctxXfcslot(ctx), n))))) {
+      return xaInitBuildQvecHeap(elems, n, ctx, mod);
     } else {
       const saved = xaFnctxXfcslot(ctx);
       const sp = xaCtxAllocSlots(n, ctx);
@@ -1105,6 +1153,44 @@ function xaInitBuildQvec(elems, ctx, mod) {
         xaEmit(xaEmit(tail(ev), movRi(7n, n)), leaRm(6n, 5n, xaSlotOff(topsl)), call("rt_b_vec"))
       );
     }
+  }
+}
+
+/**
+ * Emit startup code building a quoted vector literal too wide for init-frame staging (`xa-init-qvec-staged-p`) in
+ * place: `rt_w2p_alloc_vec_nil` allocates it nil-filled into one reserved GC slot, then each element, built above that
+ * slot, is stored through the `rt_rem_slot` barrier at the vector's current (reloaded) address. Leaves it in rax.
+ */
+function xaInitBuildQvecHeap(elems, n, ctx, mod) {
+  const saved = xaFnctxXfcslot(ctx);
+  const sp = xaCtxAllocSlot(ctx);
+  const voff = xaSlotOff(head(sp));
+  const m1 = xaEmit(mod, movRi(7n, n), call("rt_w2p_alloc_vec_nil"), movMr(5n, voff, 0n));
+  const ev = xaInitBuildQvecHeapLoop(elems, 0n, voff, tail(sp), m1);
+  const ctx2 = xaCtxRestoreSlot(saved, head(ev));
+  return cons(ctx2, xaEmit(tail(ev), movRm(0n, 5n, voff)));
+}
+
+/**
+ * Emit startup code storing quoted vector elements `i..` into the heap vector rooted at `[rbp+voff]`: build the
+ * element into rax, move it to rsi, point rdi at element `i` of the reloaded vector (tagged address + 16 - 5 + 8i)
+ * and call `rt_rem_slot`, which stores it and records the slot when an old-generation vector gets a nursery object.
+ */
+function xaInitBuildQvecHeapLoop(elems, i, voff, ctx, mod) {
+  if ((elems === null)) {
+    return cons(ctx, mod);
+  } else {
+    const saved = xaFnctxXfcslot(ctx);
+    const rr = xaInitBuildQval(head(elems), ctx, mod);
+    const ctx1 = xaCtxRestoreSlot(saved, head(rr));
+    const m1 = xaEmit(
+      tail(rr),
+      movRr(6n, 0n),
+      movRm(7n, 5n, voff),
+      addRi(7n, al_wrap((11n + al_wrap((8n * i))))),
+      call("rt_rem_slot")
+    );
+    return xaInitBuildQvecHeapLoop(tail(elems), al_wrap((i + 1n)), voff, ctx1, m1);
   }
 }
 
@@ -17202,7 +17288,10 @@ function xaAirM4bMergeBclos(a, b) {
   return xaAirM4bMergeBclosLoop(xaAppendFast(a, b), new Map(), null);
 }
 
-/** Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program. */
+/**
+ * Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program
+ * (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
+ */
 function xaAirM4bStaticRtRoots() {
   return [
     "rt_gc_run",
@@ -17241,6 +17330,7 @@ function xaAirM4bStaticRtRoots() {
     "rt_alloc",
     "rt_alloc_slow",
     "rt_rem_slot",
+    "rt_w2p_alloc_vec_nil",
     "rt_cli_file_arg",
     "rt_cli_aln_file_arg",
     "rt_cli_aln_manifest",
@@ -19677,22 +19767,13 @@ function xaObjCbFnNames(cbs, acc) {
  */
 /** @caps (!jit !try) */
 function xaAirPrepCmodMt(forms, capsStr, shk, o2, contracts, tcMode, mtOpts) {
-  return xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, null);
-}
-
-/**
- * `xa-air-prep-cmod-mt` with `allow-stash` admitting the host actor stash ops (`__xa_recv_stash_take` /
- * `__xa_recv_stash_put`) like `xa-compile-air-m4b-elf-eval`, for the trusted `tools/xa_eval_ext.aln` evaluator object.
- */
-/** @caps (!jit !try) */
-function xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash) {
   const cspec = xaParseCapsSpec(capsStr);
   const cflags0 = ((al_truthy(contracts) || (!(cspec === null))) ? [contracts, cspec, null, null] : null);
   const strictTc = al_eq(tcMode, sym("strict"));
   const noTc = (al_bool((!al_truthy(strictTc))) && al_bool((!(tcMode === null))));
   const cflags1 = xaCflagsWithTc(cflags0, noTc, strictTc);
   const cflags = xaCflagsWithMt(cflags1, mtOpts);
-  const uforms = xaExpandUserMacrosOpts(forms, allowStash);
+  const uforms = xaExpandUserMacrosOpts(forms, null);
   const hasUserStd = al_bool((!(xaPrepUserStdDefs(uforms, null) === null)));
   const hmask = xaAirNeededHookMask(uforms, true, hasUserStd);
   const needsPlp = xaAirRestApplyPlpP(uforms);
@@ -19701,7 +19782,7 @@ function xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts
       ? hasUserStd
       : (al_truthy(needsPlp) ? needsPlp : al_bool((!((hmask & 96n) === 0n))))
   );
-  const pforms = xaPrepFormsOpts(uforms, needEmbed, allowStash);
+  const pforms = xaPrepFormsOpts(uforms, needEmbed, null);
   const stdRoots0a = xaAirStdRoots(true, hmask, null);
   const stdRoots0 = (al_truthy(needsPlp) ? cons("xa-std-proper-list-p", stdRoots0a) : stdRoots0a);
   const mod0a = xaCmodNew();
@@ -19733,7 +19814,7 @@ function xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts
 /**
  * Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
  * BigInt literals and quoted constants (xa_init_program decodes them with rt_cstr_to_num) add that root in
- * xa-obj-rt-roots-for.
+ * xa-obj-rt-roots-for; `rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging.
  */
 function xaObjRtExtraRoots(libP, hasFfiP, bcloFlbls) {
   const base = [
@@ -19750,6 +19831,8 @@ function xaObjRtExtraRoots(libP, hasFfiP, bcloFlbls) {
     "rt_intern_buf",
     "rt_b_vec",
     "rt_b_f64",
+    "rt_rem_slot",
+    "rt_w2p_alloc_vec_nil",
     "rt_pal_init_fsgsbase",
     "rt_pal_mmap_anon_raw",
     "rt_pal_munmap_raw",
@@ -20020,8 +20103,12 @@ function xaObjX64EmitTramps(exps, libPfx, fnLblMap, acc) {
   return xaObjX64EmitTrampsTd(exps, libPfx, null, fnLblMap, acc);
 }
 
-/** Emit a GC-scannable 2-root prologue for tc-r15 mode (pushing tagged nil in slot -32 to preserve -40-slot*8 offsets). */
+/**
+ * Emit a GC-scannable 2-root prologue for tc-r15 mode (pushing tagged nil in slot -32 to preserve -40-slot*8 offsets).
+ * A frame needing more GC slots than the walkers scan fails the compile (`xa-frame-slots-check`).
+ */
 function xaObjX64ProR15(nslots, acc) {
+  const _n = xaFrameSlotsCheck(nslots);
   const buf = xaAsm(acc, push(5n));
   const buf_2 = xaAsm(buf, movRr(5n, 4n));
   const buf_3 = xaAsm(buf_2, pushI(nslots));
@@ -20720,15 +20807,6 @@ function xaObjModmapName(libPfx, hdrPath) {
 /** End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission. */
 /** @caps (!io !fs !try !jit) */
 function xaCompileAirObjOpts(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes) {
-  return xaCompileAirObjOptsStash(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, null);
-}
-
-/**
- * `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
- * evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
- */
-/** @caps (!io !fs !try !jit) */
-function xaCompileAirObjOptsStash(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, allowStash) {
   const td = (stringp(tgtDesc) ? xaTgtLookup(tgtDesc) : tgtDesc);
   const _tchk = (
     (td === null)
@@ -20749,7 +20827,7 @@ function xaCompileAirObjOptsStash(forms, tgtDesc, outObjPath, libP, libPfx, hdrP
   );
   const pfx = (stringp(libPfx) ? libPfx : "");
   const mtOpts = xaMtOptsMk(td, true, libP, pfx, minos, sdk);
-  const cmod0 = xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash);
+  const cmod0 = xaAirPrepCmodMt(forms, capsStr, shk, o2, contracts, tcMode, mtOpts);
   const ffi = xaCmodFfi(cmod0);
   const exts = (pairp(ffi) ? head(ffi) : null);
   const exps = (pairp(ffi) ? tail(ffi) : null);
@@ -20871,8 +20949,6 @@ function xaObjCliParse(av, opts) {
       return xaObjCliParse(rest, mapPut(opts, "shake", null));
     } else if (al_equal(a, "--check-contracts")) {
       return xaObjCliParse(rest, mapPut(opts, "contracts", true));
-    } else if (al_equal(a, "--eval-host")) {
-      return xaObjCliParse(rest, mapPut(opts, "eval-host", true));
     } else if (al_equal(a, "--file")) {
       return xaObjCliParse(tail(rest), mapPut(opts, "file", head(rest)));
     } else if (al_equal(a, "--aln-manifest")) {
@@ -20943,7 +21019,7 @@ function xaCompileAirObjCli() {
   const contracts = al_bool((!(opts.get("contracts") === null)));
   const tcMode = opts.get("tc");
   const nurseryBytes = xaObjMainNurseryBytesTd(opts.get("gc-size"), td);
-  xaCompileAirObjOptsStash(forms, td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes, al_bool((!(opts.get("eval-host") === null))));
+  xaCompileAirObjOpts(forms, td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes);
   return 0n;
 }
 
@@ -21379,6 +21455,504 @@ function xaJitAlnOverlap(uforms, embed, symalist, jitvbase, entry) {
       return xaJitX64FromCmod(full, symalist, jitvbase);
     } else {
       return tail(r);
+    }
+  }
+}
+
+/**
+ * Lowercase names of the functions an embedded-stdlib form list defines (the `(__xa_std_begin)` region that
+ * `xa-prep-std-forms` prepends), so the macro scratch shake can tell stdlib definitions from user roots.
+ */
+function xaUmacStdDefNames(forms, acc) {
+  if ((pairp(forms) === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    const nm = (
+      (pairp(f) &&
+        symbolp(head(f)) &&
+        pairp(tail(f)) &&
+        al_truthy((() => {
+          const hn = stringDowncase(al_str(head(f)));
+          return (
+            al_equal(hn, "def") ||
+            (al_equal(hn, "defun") || (al_equal(hn, "def-") || al_equal(hn, "defun-local")))
+          );
+        })()))
+        ? xaDefHdrName(nth(1n, f))
+        : null
+    );
+    return xaUmacStdDefNames(tail(forms), (((!(nm === null)) && symbolp(nm)) ? xaSbPut(al_str(nm), true, acc) : acc));
+  }
+}
+
+/** Reachability roots of a macro scratch module: every function not defined by the embedded stdlib, in order. */
+function xaUmacScratchRoots(names, stdset, acc) {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    return xaUmacScratchRoots(tail(names), stdset, (al_truthy(xaSbHasP(head(names), stdset)) ? acc : cons(head(names), acc)));
+  }
+}
+
+/**
+ * The defmacro expander's one-shot scratch sandbox (`xa-macro-scratch-caps`) compiles only what the walker and the
+ * user macros reach: every non-stdlib function stays a root, plus the variadic `apply` guard and the AIR hook-mask
+ * roots. The host runtime serves the runtime-to-stdlib hooks (`format-sexp`, `parse-lisp`, ...) from its own copies,
+ * so unreferenced embedded-stdlib functions skip lowering, verification and codegen.
+ */
+function xaUmacScratchShake(mod, uforms, stdforms) {
+  const stdset = xaUmacStdDefNames(stdforms, null);
+  const hooks = cons(
+    "xa-std-proper-list-p",
+    xaAirStdRoots(true, xaAirNeededHookMask(uforms, null, null), xaCmodTraceFn(mod))
+  );
+  const r0 = xaShakeSeedNames(hooks, xaCmodXcmfuns(mod), null, null);
+  return xaShakeModFinish(mod, xaUmacScratchRoots(xaCmodXcmfunord(mod), stdset, null), r0);
+}
+
+/**
+ * Fail-closed rejection for `xa-expand-module-private-macros-source`: callers treat any error (a non-zero exit) as
+ * "fall back to whole-bundle expansion", so every unsupported or unprovable shape raises this one prefixed error.
+ */
+function xaMpmReject(why) {
+  throw new Error(("NOT_PRIVATE_MODULE: " + why));
+}
+
+/** Lowercase head name of a list form, or "" for anything that is not a pair headed by a non-nil symbol. */
+function xaMpmHead(f) {
+  if ((pairp(f) && symbolp(head(f)) && (!(head(f) === null)))) {
+    return stringDowncase(al_str(head(f)));
+  } else {
+    return "";
+  }
+}
+
+/**
+ * Split a module body into `(headers . rest)`: `(import ...)` / `(export ...)` clauses and every other form, both in
+ * source order; a nested `(module ...)` is rejected.
+ */
+function xaMpmSplitBody(body, hdrs, rest) {
+  if ((body === null)) {
+    return cons(reverse(hdrs), reverse(rest));
+  } else if ((pairp(body) === null)) {
+    return xaMpmReject("module body is not a proper list");
+  } else {
+    const f = head(body);
+    const hn = xaMpmHead(f);
+    if (al_equal(hn, "module")) {
+      return xaMpmReject("nested (module ...) form");
+    } else if ((al_equal(hn, "import") || al_equal(hn, "export"))) {
+      return xaMpmSplitBody(tail(body), cons(f, hdrs), rest);
+    } else {
+      return xaMpmSplitBody(tail(body), hdrs, cons(f, rest));
+    }
+  }
+}
+
+/** AVL set of the lowercase names of the top-level `(defmacro name ...)` forms of a module body. */
+function xaMpmMacroNames(forms, acc) {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    if ((al_equal(xaMpmHead(f), "defmacro") &&
+      pairp(tail(f)) &&
+      symbolp(nth(1n, f)) &&
+      (!(nth(1n, f) === null)))) {
+      return xaMpmMacroNames(tail(forms), xaAvlPut(stringDowncase(al_str(nth(1n, f))), true, acc));
+    } else {
+      return xaMpmMacroNames(tail(forms), acc);
+    }
+  }
+}
+
+/** Check the symbols of one `(export ...)` clause: `*` or a defined macro name would export a macro (rejected). */
+function xaMpmChkExportSyms(syms, mset) {
+  if ((syms === null)) {
+    return true;
+  } else if ((pairp(syms) === null)) {
+    return xaMpmReject("malformed (export ...) clause");
+  } else {
+    const s = head(syms);
+    if ((symbolp(s) && (!(s === null)) && al_equal(al_str(s), "*"))) {
+      return xaMpmReject("(export *) may export a macro");
+    } else if ((symbolp(s) && (!(s === null)) && (!(xaAvlGet(stringDowncase(al_str(s)), mset) === null)))) {
+      return xaMpmReject(("exported defmacro " + stringDowncase(al_str(s))));
+    } else {
+      return xaMpmChkExportSyms(tail(syms), mset);
+    }
+  }
+}
+
+/**
+ * Validate the header clauses: no export may name a macro and every clause is a proper list naming its target;
+ * imports are resolved (non-partially) against the supplied macro-free dependency modules.
+ */
+function xaMpmChkHeaders(hdrs, mset) {
+  if ((hdrs === null)) {
+    return true;
+  } else {
+    const f = head(hdrs);
+    const hn = xaMpmHead(f);
+    if ((xaProperListP(f) === null)) {
+      return xaMpmReject(("malformed (" + (hn + " ...) clause")));
+    } else if (al_equal(hn, "export")) {
+      const _c = xaMpmChkExportSyms(tail(f), mset);
+      return xaMpmChkHeaders(tail(hdrs), mset);
+    } else if ((pairp(tail(f)) === null)) {
+      return xaMpmReject("malformed (import ...) clause");
+    } else {
+      return xaMpmChkHeaders(tail(hdrs), mset);
+    }
+  }
+}
+
+/** Exported names of the header `(export ...)` clauses, as an AVL set of lowercase strings. */
+function xaMpmExportSet(hdrs, acc) {
+  if ((hdrs === null)) {
+    return acc;
+  } else {
+    const f = head(hdrs);
+    if (al_equal(xaMpmHead(f), "export")) {
+      return xaMpmExportSet(tail(hdrs), xaMpmPutSyms(tail(f), acc));
+    } else {
+      return xaMpmExportSet(tail(hdrs), acc);
+    }
+  }
+}
+
+/** Add every non-nil symbol of a proper list to an AVL set of lowercase names. */
+function xaMpmPutSyms(syms, acc) {
+  if ((pairp(syms) === null)) {
+    return acc;
+  } else {
+    return xaMpmPutSyms(tail(syms), (
+      (symbolp(head(syms)) && (!(head(syms) === null)))
+        ? xaAvlPut(stringDowncase(al_str(head(syms))), true, acc)
+        : acc
+    ));
+  }
+}
+
+/** AVL set of the lowercase names every top-level def form of `forms` defines. */
+function xaMpmDefNames(forms, acc) {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const nm = xaUmacAnyDefName(head(forms));
+    return xaMpmDefNames(tail(forms), ((nm === null) ? acc : xaAvlPut(nm, true, acc)));
+  }
+}
+
+/** Exported names defined before expansion that are missing afterwards (an exported helper must never be pruned). */
+function xaMpmChkExportsKept(names, before, after) {
+  if ((names === null)) {
+    return true;
+  } else if (((!(xaAvlGet(head(names), before) === null)) && (xaAvlGet(head(names), after) === null))) {
+    return xaMpmReject(("expansion dropped exported definition " + head(names)));
+  } else {
+    return xaMpmChkExportsKept(tail(names), before, after);
+  }
+}
+
+/** Reject any `(module ...)`, `(import ...)` or `(export ...)` form a macro expansion spliced into the module body. */
+function xaMpmChkNoDecls(forms) {
+  if ((forms === null)) {
+    return true;
+  } else {
+    const hn = xaMpmHead(head(forms));
+    if ((al_equal(hn, "module") || al_equal(hn, "import") || al_equal(hn, "export"))) {
+      return xaMpmReject(("macro expansion emitted (" + (hn + " ...)")));
+    } else {
+      return xaMpmChkNoDecls(tail(forms));
+    }
+  }
+}
+
+/**
+ * Pre-expansion checks of an unflattened module body (the `xa-umac-prep-opts` checks minus flattening); returns
+ * the first free gensym id.
+ */
+function xaMpmBodyPrep(body) {
+  const _chk = xaCheckNoInternalSymsOnlyOpts(body, null);
+  const _chkx = xaUmacChkNoXamDefs(body);
+  const _clash = xaUmacChkFnMacroClash(body, xaUmacTopMacroNames(body, null));
+  const _tmc = xaTrChkMacroCollide(body, null);
+  return (xaUmacMaxMgLoop([body], 0n) + 1n);
+}
+
+/**
+ * Post-expansion checks of the expanded module body (no spliced declarations, no internal ops), then dead private
+ * macro-helper pruning.
+ */
+function xaMpmBodyPost(out0, hset) {
+  const _dchk = xaMpmChkNoDecls(out0);
+  const _ichk = xaCheckNoInternalOpsOpts(out0, null);
+  return xaUmacPruneDeadHelpers(out0, hset);
+}
+
+/**
+ * Reference prep: the standard frontend's checks and full (non-partial) module flattening, so every import must
+ * resolve to a supplied module; returns `(start-id . flattened-forms)`.
+ */
+function xaMpmFlatPrep(forms) {
+  const _chk = xaCheckNoInternalSymsOnlyOpts(forms, null);
+  const _chkx = xaUmacChkNoXamDefs(forms);
+  const _nchk = xaModChkNestedModimp(forms);
+  const mforms = xaExpandModulesIfOpt(forms, null, null);
+  const _pchk = xaModEnforcePrivs(mforms);
+  const _clash = xaUmacChkFnMacroClash(mforms, xaUmacTopMacroNames(mforms, null));
+  const _tmc = xaTrChkMacroCollide(mforms, null);
+  return cons((xaUmacMaxMgLoop([mforms], 0n) + 1n), mforms);
+}
+
+/** Reference post: strip macro-time helper copies, enforce module privacy, check internal ops, prune dead helpers. */
+function xaMpmFlatPost(out0, hset) {
+  const out1 = xaModEnforcePrivs(xaMhStrip(out0));
+  const _ichk = xaCheckNoInternalOpsOpts(out1, null);
+  return xaUmacPruneDeadHelpers(out1, hset);
+}
+
+/**
+ * Run the sandboxed macro waves over `forms` (sandbox batches cannot nest in `xa-try`, so the daemon-safe
+ * `xa-umac-run-pass-try-h` guards only the host-side steps); returns `(forms . hset)` or rejects.
+ */
+/** @caps (!try !jit) */
+function xaMpmRunWaves(what, forms, startId) {
+  const res = xaUmacRunPassTryH(forms, startId, 0n, null, xaUmacTotalFuel());
+  if (al_truthy(head(res))) {
+    return tail(res);
+  } else {
+    return xaMpmReject((what + (": " + (stringp(tail(res)) ? tail(res) : formatSexp(tail(res))))));
+  }
+}
+
+/** Flatten an already macro-free program exactly as a downstream build would (full non-partial flattening). */
+function xaMpmFlatten(forms) {
+  const _chk = xaCheckNoInternalOps(forms);
+  const _nchk = xaModChkNestedModimp(forms);
+  return xaModEnforcePrivs(xaExpandModulesIfOpt(forms, null, null));
+}
+
+/**
+ * Gensym id span of a (lowercased) symbol name: `(start . end)` of `__mg_<digits>` (end at the `_` after the digits),
+ * or nil when the name carries no gensym.
+ */
+function xaMpmMgSpan(s) {
+  const i = stringFind(s, "__mg_", 0n);
+  if ((i < 0n)) {
+    return null;
+  } else {
+    const j = xaMpmDigitsEnd(s, (i + 5n), al_len(s));
+    if (((j > (i + 5n)) && (j < al_len(s)) && al_equal(al_at(s, j), 95n))) {
+      return cons(i, j);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Index of the first non-digit byte of `s` at or after `i`. */
+function xaMpmDigitsEnd(s, i, n) {
+  if (((i < n) && (al_at(s, i) >= 48n) && (al_at(s, i) <= 57n))) {
+    return xaMpmDigitsEnd(s, (i + 1n), n);
+  } else {
+    return i;
+  }
+}
+
+/**
+ * Flatten an S-expression into canonical tokens (reversed), renumbering gensym ids by first occurrence so two
+ * expansions that differ only in gensym numbering compare equal; `nid` counts the ids seen so far. Plain symbols
+ * keep their exact case (tag "s") and renumbered gensyms use their own tag "g" so they never alias a literal name.
+ */
+function xaMpmCanonLoop(stk, acc, idmap, nid) {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if ((x === null)) {
+      return xaMpmCanonLoop(rem, cons(cons("n", null), acc), idmap, nid);
+    } else if (symbolp(x)) {
+      const s = al_str(x);
+      const sp = xaMpmMgSpan(stringDowncase(s));
+      if ((sp === null)) {
+        return xaMpmCanonLoop(rem, cons(cons("s", s), acc), idmap, nid);
+      } else {
+        const id = al_sub(s, (head(sp) + 5n), tail(sp));
+        const hit = xaAvlGet(id, idmap);
+        const k = ((hit === null) ? nid : tail(hit));
+        const cs = (al_sub(s, 0n, head(sp)) + ("__mg_c" + (al_str(k) + al_sub(s, tail(sp), al_len(s)))));
+        return xaMpmCanonLoop(rem, cons(cons("g", cs), acc), ((hit === null) ? xaAvlPut(id, k, idmap) : idmap), ((hit === null) ? (nid + 1n) : nid));
+      }
+    } else if (pairp(x)) {
+      return xaMpmCanonLoop(cons(head(x), cons(tail(x), rem)), cons(cons("p", null), acc), idmap, nid);
+    } else if (vecp(x)) {
+      return xaMpmCanonLoop(xaUmacPushVec(x, 0n, al_len(x), rem), cons(cons("v", al_len(x)), acc), idmap, nid);
+    } else {
+      return xaMpmCanonLoop(rem, cons(cons("a", x), acc), idmap, nid);
+    }
+  }
+}
+
+/** Compare two canonical token lists element by element (tag and payload `equal`). */
+function xaMpmTokensEq(as, bs) {
+  if (((as === null) && (bs === null))) {
+    return true;
+  } else if (((as === null) || (bs === null))) {
+    return null;
+  } else if ((al_equal(head(head(as)), head(head(bs))) && al_equal(tail(head(as)), tail(head(bs))))) {
+    return xaMpmTokensEq(tail(as), tail(bs));
+  } else {
+    return null;
+  }
+}
+
+/** True when two form lists are identical up to a consistent renumbering of gensym ids. */
+function xaMpmAlphaEq(a, b) {
+  return xaMpmTokensEq(xaMpmCanonLoop([a], null, null, 0n), xaMpmCanonLoop([b], null, null, 0n));
+}
+
+/** Unwrap an `xa-try` result vector, turning any failure into a fail-closed `NOT_PRIVATE_MODULE:` rejection. */
+function xaMpmUnwrap(what, r) {
+  if (al_equal(al_at(r, 0n), sym("ok"))) {
+    return al_at(r, 1n);
+  } else {
+    return xaMpmReject((what + (": " + (stringp(al_at(r, 1n)) ? al_at(r, 1n) : formatSexp(al_at(r, 1n))))));
+  }
+}
+
+/** Validate one module form's shape (proper list, valid module name); `what` names it in the rejection. */
+function xaMpmChkModShape(f, what) {
+  if (((!(al_equal(xaMpmHead(f), "module"))) || (xaProperListP(f) === null))) {
+    return xaMpmReject((what + " must be a (module ...) form"));
+  } else if (((pairp(tail(f)) === null) ||
+    (symbolp(nth(1n, f)) === null) ||
+    (nth(1n, f) === null) ||
+    (xaModValidNameP(stringDowncase(al_str(nth(1n, f)))) === null))) {
+    return xaMpmReject(("invalid module name in " + what));
+  } else {
+    return true;
+  }
+}
+
+/**
+ * Validate the dependency modules preceding the target: each is a well-formed `(module ...)` with no `defmacro`
+ * and no nested module, so it expands identically in the reference and the module-preserving pipelines.
+ */
+function xaMpmChkDeps(deps) {
+  if ((tail(deps) === null)) {
+    return true;
+  } else {
+    const d = head(deps);
+    const _s = xaMpmChkModShape(d, "dependency");
+    const _m = (
+      al_truthy(xaUmacHasDefmacroP([d]))
+        ? xaMpmReject(("dependency module " + (stringDowncase(al_str(nth(1n, d))) + " defines a defmacro")))
+        : true
+    );
+    const _n = xaMpmSplitBody(tail(tail(d)), null, null);
+    return xaMpmChkDeps(tail(deps));
+  }
+}
+
+/** All but the last element of a non-empty proper list, in order. */
+function xaMpmButlast(xs, acc) {
+  if ((tail(xs) === null)) {
+    return reverse(acc);
+  } else {
+    return xaMpmButlast(tail(xs), cons(head(xs), acc));
+  }
+}
+
+/** Last element of a non-empty proper list. */
+function xaMpmLast(xs) {
+  if ((tail(xs) === null)) {
+    return head(xs);
+  } else {
+    return xaMpmLast(tail(xs));
+  }
+}
+
+/**
+ * Expand only the private `defmacro`s of the last module of `(dep_1 ... dep_k target)` while keeping its
+ * `(module M (import ...) (export ...) ...)` wrapper, so a library module can be pre-expanded and cached
+ * independently of its importers. The `dep_i` are macro-free modules the target may import; every import must
+ * resolve against them (full non-partial flattening). Fails closed with `NOT_PRIVATE_MODULE: <reason>` unless the
+ * target exports no macro and the printed target, read back, prefixed with the deps and flattened, matches the
+ * standard flatten-then-expand frontend over the whole program up to gensym numbering. Returns only the target text.
+ */
+/** @caps (!try !jit) */
+function xaExpandModulePrivateMacrosSource(forms0) {
+  if (((pairp(forms0) === null) || (xaProperListP(forms0) === null))) {
+    return xaMpmReject("input must be a non-empty list of (module ...) forms ending in exactly one target module");
+  } else {
+    const _d = xaMpmChkDeps(forms0);
+    const _t = xaMpmChkModShape(xaMpmLast(forms0), "target");
+    const forms = xaMpmUnwrap("reader", xaTry(
+      (() => {
+        return xaNormVecLits(forms0);
+      })
+    ));
+    const deps = xaMpmButlast(forms, null);
+    const mf = xaMpmLast(forms);
+    const mname = nth(1n, mf);
+    const sp = xaMpmSplitBody(tail(tail(mf)), null, null);
+    const hdrs = head(sp);
+    const body = tail(sp);
+    const mset = xaMpmMacroNames(body, null);
+    if ((mset === null)) {
+      return xaMpmReject("module defines no defmacro");
+    } else {
+      const _h = xaMpmChkHeaders(hdrs, mset);
+      const rprep = xaMpmUnwrap("reference expansion", xaTry(
+        (() => {
+          return xaMpmFlatPrep(forms);
+        })
+      ));
+      const rres = xaMpmRunWaves("reference expansion", tail(rprep), head(rprep));
+      const ref = xaMpmUnwrap("reference expansion", xaTry(
+        (() => {
+          return xaMpmFlatPost(head(rres), tail(rres));
+        })
+      ));
+      const bstart = xaMpmUnwrap("private expansion", xaTry(
+        (() => {
+          return xaMpmBodyPrep(body);
+        })
+      ));
+      const bres = xaMpmRunWaves("private expansion", body, bstart);
+      const ebody = xaMpmUnwrap("private expansion", xaTry(
+        (() => {
+          return xaMpmBodyPost(head(bres), tail(bres));
+        })
+      ));
+      const exps = xaMpmExportSet(hdrs, null);
+      const _k = xaMpmChkExportsKept(xaAvlKeysStk([exps], null), xaMpmDefNames(body, null), xaMpmDefNames(ebody, null));
+      const out = cons(sym("module"), cons(mname, xaAppendFast(hdrs, ebody)));
+      const txt = xaFmtSrcProgLoop([out], null, xaStdLparen(), xaStdRparen());
+      const back = xaMpmUnwrap("re-read", xaTry(
+        (() => {
+          return xaNormVecLits(xaStdParseLisp(txt));
+        })
+      ));
+      const _one = (
+        (pairp(back) && (tail(back) === null))
+          ? true
+          : xaMpmReject("re-read yielded more than one form")
+      );
+      const chk = xaMpmUnwrap("re-flatten", xaTry(
+        (() => {
+          return xaMpmFlatten(xaAppendFast(deps, back));
+        })
+      ));
+      if (al_truthy(xaMpmAlphaEq(xaNormVecLits(ref), xaNormVecLits(chk)))) {
+        return txt;
+      } else {
+        return xaMpmReject("module-preserving expansion differs from the flattened reference expansion");
+      }
     }
   }
 }

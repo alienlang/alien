@@ -1,0 +1,1 @@
+COMPILE-ERROR: argument to add-rest expected (list i64), got (list str)
