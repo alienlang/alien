@@ -12,11 +12,11 @@
 ;;;   - rt_acr_pfold    ((map_fn val) (combine val) (init val) (xs val)) -> (val)
 ;;;   - rt_acr_par_run  ((thunks val)) -> (val)
 ;;;
-;;; AcrFutCell off-heap layout (4096B block from rt_w2p_msg_alloc, aligned with
+;;; AcrFutCell off-heap layout (one rt_w2p_msg_alloc slab node: 4 KiB on x86-64, 16 KiB on AArch64; aligned with
 ;;; rt_w1s_fut_weak_* / rt_w1s_fut_release_blk / rt_w2p_fut_release_blk /
 ;;; rt_w2p_fut_drain_dead / rt_wire_encode / rt_w2p_copy_capture):
 ;;;   +0   state       (i64: 0=pending, 1=ok, 2=err)
-;;;   +8   lock        (i64: spinlock 0/1)
+;;;   +8   lock        (i64: spinlock 0/1; every free path restores the node size here before rt_w2p_msg_free)
 ;;;   +16  waiters     (i64: singly-linked stack-pinned WaiterNode {act, next, done}; the worker
 ;;;                     publishes done with release after reading the node, then wakes and unpins act)
 ;;;   +24  owner_key   (i64: odd tagged local actor id, or aligned native TC, for single-owner caching)
