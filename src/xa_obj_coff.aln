@@ -41,19 +41,39 @@
     (xa-obj-coff-push-str-patched payload 0 (len payload) patch-m acc)
     (xa-obj-coff-push-list-patched payload 0 patch-m acc)))
 
+;; Push a little-endian 16-bit field onto COFF's reversed byte list.
+(def xa-obj-coff-push-u16 (v acc)
+  (cons (fxand (fxshr v 8) 255) (cons (fxand v 255) acc)))
+
+;; Push a little-endian 32-bit field onto COFF's reversed byte list.
+(def xa-obj-coff-push-u32 (v acc)
+  (xa-obj-coff-push-u16 (fxshr v 16) (xa-obj-coff-push-u16 v acc)))
+
+;; Push file padding onto COFF's reversed byte list.
+(def xa-obj-coff-push-zeros (n acc)
+  (if (fx<= n 0) acc (xa-obj-coff-push-zeros (fx- n 1) (cons 0 acc))))
+
+;; Push raw name bytes onto COFF's reversed byte list.
+(def xa-obj-coff-push-str-loop (s i n acc)
+  (if (fx>= i n) acc (xa-obj-coff-push-str-loop s (fx+ i 1) n (cons (byte s i) acc))))
+
+;; Push a section or table byte list onto COFF's reversed byte list.
+(def xa-obj-coff-push-bytes-list (xs acc)
+  (if (null xs) acc (xa-obj-coff-push-bytes-list (cdr xs) (cons (fxand (car xs) 255) acc))))
+
 ;; Push an 8-byte NUL-padded ASCII section or short symbol name onto reversed byte accumulator.
 (def xa-obj-coff-push-name8 (s acc)
   (let* ((n (len s))
          (k (if (fx> n 8) 8 n))
-         (a1 (xa-obj-elf-push-str-loop s 0 k acc)))
-    (xa-obj-elf-push-zeros (fx- 8 k) a1)))
+         (a1 (xa-obj-coff-push-str-loop s 0 k acc)))
+    (xa-obj-coff-push-zeros (fx- 8 k) a1)))
 
 ;; Intern symbol name into COFF string table if len > 8, returning (inline-p off str-rev str-off).
 (def xa-obj-coff-intern-str (name str-rev str-off)
   (if (fx<= (len name) 8)
     (list t 0 str-rev str-off)
     (let* ((n (len name))
-           (s1 (cons 0 (xa-obj-elf-push-str-loop name 0 n str-rev))))
+           (s1 (cons 0 (xa-obj-coff-push-str-loop name 0 n str-rev))))
       (list nil str-off s1 (fx+ str-off (fx+ n 1))))))
 
 ;; Push one 18-byte COFF symbol table entry onto reversed byte accumulator.
@@ -65,10 +85,10 @@
          (nstr-off (nth 3 ir))
          (a1 (if inline-p
                (xa-obj-coff-push-name8 name acc)
-               (xa-obj-elf-push-u32 soff (xa-obj-elf-push-u32 0 acc))))
-         (a2 (xa-obj-elf-push-u32 val a1))
-         (a3 (xa-obj-elf-push-u16 (fxand sec-num 65535) a2))
-         (a4 (xa-obj-elf-push-u16 sym-type a3))
+               (xa-obj-coff-push-u32 soff (xa-obj-coff-push-u32 0 acc))))
+         (a2 (xa-obj-coff-push-u32 val a1))
+         (a3 (xa-obj-coff-push-u16 (fxand sec-num 65535) a2))
+         (a4 (xa-obj-coff-push-u16 sym-type a3))
          (a5 (cons (fxand naux 255) (cons (fxand sclass 255) a4))))
     (list a5 nstr-rev nstr-off)))
 
@@ -76,29 +96,29 @@
 (def xa-obj-coff-push-aux-sec (sec-len nrelocs sec-num acc)
   (let ((nr16 (if (fx>= nrelocs 65535) 65535 nrelocs)))
     (->> acc
-      (xa-obj-elf-push-u32 sec-len)
-      (xa-obj-elf-push-u16 nr16)
-      (xa-obj-elf-push-u16 0)
-      (xa-obj-elf-push-u32 0)
-      (xa-obj-elf-push-u16 sec-num)
-      (xa-obj-elf-push-zeros 4))))
+      (xa-obj-coff-push-u32 sec-len)
+      (xa-obj-coff-push-u16 nr16)
+      (xa-obj-coff-push-u16 0)
+      (xa-obj-coff-push-u32 0)
+      (xa-obj-coff-push-u16 sec-num)
+      (xa-obj-coff-push-zeros 4))))
 
 ;; Push one 10-byte COFF relocation entry (VirtualAddress:u32, SymbolTableIndex:u32, Type:u16).
 (def xa-obj-coff-push-reloc (vaddr sym-idx rtype acc)
-  (xa-obj-elf-push-u16 rtype
-    (xa-obj-elf-push-u32 sym-idx
-      (xa-obj-elf-push-u32 vaddr acc))))
+  (xa-obj-coff-push-u16 rtype
+    (xa-obj-coff-push-u32 sym-idx
+      (xa-obj-coff-push-u32 vaddr acc))))
 
 ;; Push a 20-byte COFF File Header (IMAGE_FILE_MACHINE_AMD64 = 0x8664, TimeDateStamp = 0).
 (def xa-obj-coff-push-fhdr (nsec sym-off nsyms acc)
   (->> acc
-    (xa-obj-elf-push-u16 34404)
-    (xa-obj-elf-push-u16 nsec)
-    (xa-obj-elf-push-u32 0)
-    (xa-obj-elf-push-u32 sym-off)
-    (xa-obj-elf-push-u32 nsyms)
-    (xa-obj-elf-push-u16 0)
-    (xa-obj-elf-push-u16 0)))
+    (xa-obj-coff-push-u16 34404)
+    (xa-obj-coff-push-u16 nsec)
+    (xa-obj-coff-push-u32 0)
+    (xa-obj-coff-push-u32 sym-off)
+    (xa-obj-coff-push-u32 nsyms)
+    (xa-obj-coff-push-u16 0)
+    (xa-obj-coff-push-u16 0)))
 
 ;; Push a 40-byte COFF Section Header, setting IMAGE_SCN_LNK_NRELOC_OVFL when nrelocs >= 65535.
 (def xa-obj-coff-push-shdr (name raw-sz raw-ptr rel-ptr nrelocs chars acc)
@@ -107,15 +127,15 @@
          (ch (if ovfl-p (+ chars 16777216) chars)))
     (->> acc
       (xa-obj-coff-push-name8 name)
-      (xa-obj-elf-push-u32 0)
-      (xa-obj-elf-push-u32 0)
-      (xa-obj-elf-push-u32 raw-sz)
-      (xa-obj-elf-push-u32 raw-ptr)
-      (xa-obj-elf-push-u32 rel-ptr)
-      (xa-obj-elf-push-u32 0)
-      (xa-obj-elf-push-u16 nr16)
-      (xa-obj-elf-push-u16 0)
-      (xa-obj-elf-push-u32 ch))))
+      (xa-obj-coff-push-u32 0)
+      (xa-obj-coff-push-u32 0)
+      (xa-obj-coff-push-u32 raw-sz)
+      (xa-obj-coff-push-u32 raw-ptr)
+      (xa-obj-coff-push-u32 rel-ptr)
+      (xa-obj-coff-push-u32 0)
+      (xa-obj-coff-push-u16 nr16)
+      (xa-obj-coff-push-u16 0)
+      (xa-obj-coff-push-u32 ch))))
 
 ;; Return true if ops-asc has any push-nonvol or alloc after a set-fpreg (making FrameRegister unsafe).
 (def xa-obj-coff-has-post-fp-rsp-p (ops seen-fp)
@@ -193,7 +213,7 @@
 (def xa-obj-coff-push-u16-list (xs acc)
   (if (null xs)
     acc
-    (xa-obj-coff-push-u16-list (cdr xs) (xa-obj-elf-push-u16 (car xs) acc))))
+    (xa-obj-coff-push-u16-list (cdr xs) (xa-obj-coff-push-u16 (car xs) acc))))
 
 ;; Build .xdata bytes, .pdata bytes, and .pdata relocations from Win64 unwind entries.
 ;; Section symbol indices: .text = 0, .xdata = 8.
@@ -219,11 +239,11 @@
                  (cons (fxand ncodes 255))
                  (cons (fxor (fxand freg 15) (fxshl (fxand foff 15) 4)))
                  (xa-obj-coff-push-u16-list slots)))
-           (x2 (if odd-p (xa-obj-elf-push-u16 0 x1) x1))
+           (x2 (if odd-p (xa-obj-coff-push-u16 0 x1) x1))
            (p1 (->> prev
-                 (xa-obj-elf-push-u32 fn-start)
-                 (xa-obj-elf-push-u32 fn-end)
-                 (xa-obj-elf-push-u32 xoff))))
+                 (xa-obj-coff-push-u32 fn-start)
+                 (xa-obj-coff-push-u32 fn-end)
+                 (xa-obj-coff-push-u32 xoff))))
       (->> prel-rev
         (cons (list poff 0 3))
         (cons (list (fx+ poff 4) 0 3))
@@ -485,18 +505,18 @@
                     (xa-obj-coff-push-payload-patched text-payload tpatch-m)
                     (xa-obj-coff-push-reloc-tbl trelocs nt-rels)
                     ;; .data raw + relocs
-                    (xa-obj-elf-push-zeros pad-data)
+                    (xa-obj-coff-push-zeros pad-data)
                     (xa-obj-coff-push-payload-patched data-payload dpatch-m)
                     (xa-obj-coff-push-reloc-tbl drelocs nd-rels)
                     ;; .xdata raw
-                    (xa-obj-elf-push-zeros pad-xdata)
-                    (xa-obj-elf-push-bytes-list xdata-bytes)
+                    (xa-obj-coff-push-zeros pad-xdata)
+                    (xa-obj-coff-push-bytes-list xdata-bytes)
                     ;; .pdata raw + relocs
-                    (xa-obj-elf-push-zeros pad-pdata)
-                    (xa-obj-elf-push-bytes-list pdata-bytes)
+                    (xa-obj-coff-push-zeros pad-pdata)
+                    (xa-obj-coff-push-bytes-list pdata-bytes)
                     (xa-obj-coff-push-reloc-tbl prelocs np-rels)
                     ;; Symbol table + String table
-                    (xa-obj-elf-push-bytes-list sym-bytes)
-                    (xa-obj-elf-push-u32 str-sz)
-                    (xa-obj-elf-push-bytes-list (reverse str-rev)))))
+                    (xa-obj-coff-push-bytes-list sym-bytes)
+                    (xa-obj-coff-push-u32 str-sz)
+                    (xa-obj-coff-push-bytes-list (reverse str-rev)))))
     (reverse out-rev)))
