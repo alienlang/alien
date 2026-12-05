@@ -6451,6 +6451,9 @@
                (map)))
          (m1 (xa-air-rt-bclo-add-specs
                '(("bytes_skip_ws" 2) ("bytes_scan_atom" 2) ("bytes_find_byte" 3)
+                 ("bytes_find_byte_in" 4) ("bytes_find_json_special" 3) ("bytes_skip_json_ws" 3)
+                 ("strbuf_new" 1) ("strbufp" 1) ("strbuf_len" 1) ("strbuf_to_str" 1) ("strbuf_clear" 1)
+                 ("strbuf_push_byte" 2) ("strbuf_push_str" 2) ("strbuf_push_i64" 2) ("strbuf_push_slice" 4)
                  ("bytes_i64_at" 2) ("slice" 3) ("slicep" 1) ("slice_len" 1) ("slice_ref" 2)
                  ("slice_to_string" 1) ("slice_to_symbol" 1) ("slice_eq" 2)
                  ("map_from_pairs" 1) ("map_merge" 2) ("f64_vec_from_list" 1)

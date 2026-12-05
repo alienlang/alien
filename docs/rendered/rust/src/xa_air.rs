@@ -1017,6 +1017,8 @@ pub fn xa_air_kind_info_hi(name: Val) -> Val {
         vec![152, 5, -5, -1, true]
     } else if (name == "slice") {
         vec![200, 5, -5, 19, None]
+    } else if (name == "strbuf") {
+        vec![208, 5, -5, -1, true]
     } else if (name == "string") {
         vec![16, 2, -2, -1, true]
     } else if (name == "symbol") {
@@ -8403,20 +8405,23 @@ pub fn xa_air_v_ret_guard_kind_valid_p(k: Val) -> Val {
                                                 (
                                                     (k == "slice") ||
                                                     (
-                                                        (k == "pid") ||
+                                                        (k == "strbuf") ||
                                                         (
-                                                            (k == "i64-vec") ||
+                                                            (k == "pid") ||
                                                             (
-                                                                (k == "f64-vec") ||
+                                                                (k == "i64-vec") ||
                                                                 (
-                                                                    (k == "f32-vec") ||
+                                                                    (k == "f64-vec") ||
                                                                     (
-                                                                        (k == "i32-vec") ||
+                                                                        (k == "f32-vec") ||
                                                                         (
-                                                                            (k == "u8-vec") ||
+                                                                            (k == "i32-vec") ||
                                                                             (
-                                                                                (k == "number") ||
-                                                                                ((k == "bigint") || ((k == "future") || ((k == "raw-f64-struct") || (k == "raw-i64-struct"))))
+                                                                                (k == "u8-vec") ||
+                                                                                (
+                                                                                    (k == "number") ||
+                                                                                    ((k == "bigint") || ((k == "future") || ((k == "raw-f64-struct") || (k == "raw-i64-struct"))))
+                                                                                )
                                                                             )
                                                                         )
                                                                     )

@@ -1,0 +1,11 @@
+;;; A gradual type boundary must reject incorrect builder types.
+
+;; Keep the result dynamic so the export needs an actual return guard.
+(def- dynamic ((x any)) -> any x)
+
+;; Reject an invalid result without dereferencing it as a builder.
+(def bad-result () -> strbuf
+  (dynamic "wrong"))
+
+;; Reject an invalid parameter even when the function body does not use it.
+(def bad-param ((x strbuf)) -> i64 42)

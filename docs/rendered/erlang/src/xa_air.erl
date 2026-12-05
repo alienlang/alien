@@ -1194,15 +1194,18 @@ xa_air_kind_info_hi(Name) ->
                     true -> [152, 5, -5, -1, true];
                     false -> case (Name =:= "slice") of
                         true -> [200, 5, -5, 19, nil];
-                        false -> case (Name =:= "string") of
-                            true -> [16, 2, -2, -1, true];
-                            false -> case (Name =:= "symbol") of
-                                true -> [24, 3, -3, 21, nil];
-                                false -> case (Name =:= "u8-vec") of
-                                    true -> [248, 5, -5, -1, true];
-                                    false -> case (Name =:= "vec") of
-                                        true -> [104, 5, -5, -1, true];
-                                        false -> nil
+                        false -> case (Name =:= "strbuf") of
+                            true -> [208, 5, -5, -1, true];
+                            false -> case (Name =:= "string") of
+                                true -> [16, 2, -2, -1, true];
+                                false -> case (Name =:= "symbol") of
+                                    true -> [24, 3, -3, 21, nil];
+                                    false -> case (Name =:= "u8-vec") of
+                                        true -> [248, 5, -5, -1, true];
+                                        false -> case (Name =:= "vec") of
+                                            true -> [104, 5, -5, -1, true];
+                                            false -> nil
+                                        end
                                     end
                                 end
                             end
@@ -9699,6 +9702,7 @@ xa_air_v_ret_guard_kind_valid_p(K) ->
             (K =:= "map") orelse
             (K =:= "closure") orelse
             (K =:= "slice") orelse
+            (K =:= "strbuf") orelse
             (K =:= "pid") orelse
             (K =:= "i64-vec") orelse
             (K =:= "f64-vec") orelse

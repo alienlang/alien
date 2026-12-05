@@ -1224,6 +1224,8 @@ function xaAirLGuardKindSym(s) {
     return "pid";
   } else if (al_equal(low, "slice")) {
     return "slice";
+  } else if (al_equal(low, "strbuf")) {
+    return "strbuf";
   } else if ((al_equal(low, "closure") || al_equal(low, "fn") || al_equal(low, "function"))) {
     return "closure";
   } else if ((al_equal(low, "f64-vec") ||
@@ -2745,6 +2747,8 @@ function xaAirLPredKind(hn) {
     return "pid";
   } else if (al_equal(hn, "slicep")) {
     return "slice";
+  } else if (al_equal(hn, "strbufp")) {
+    return "strbuf";
   } else if (al_equal(hn, "functionp")) {
     return "closure";
   } else if (al_equal(hn, "i64-vecp")) {
@@ -3860,6 +3864,8 @@ function xaAirLTailRetguardKind(st) {
       const g0 = head(rguards);
       if ((g0 === null)) {
         return "any";
+      } else if (al_equal(g0, "strbuf")) {
+        return sym("unsupported");
       } else if (stringp(g0)) {
         return g0;
       } else {
@@ -7439,7 +7445,7 @@ function xaAirLEvalCallPlanned(hd, hn, argc, args, env, fnSigs, inTail, wantMv, 
         const r = xaAirLEmit1("tv", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), vn], [sym("imm-i"), al_wrap((11n + al_wrap((8n * slot))))]], st);
         return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
       } else if (((al_eq(tag, sym("prim-h")) || al_eq(tag, sym("prim-call-rt"))) &&
-        (argc === 3n) &&
+        ((argc === 3n) || al_truthy(stringEqAt(xaBiName(hn), 0n, "strbuf-"))) &&
         (!(xaAirLFbipUpdLbl(hn, args, env, st) === null)))) {
         return xaAirLEvalArgs(args, env, sym("prim-call-rt"), [xaAirLFbipUpdLbl(hn, args, env, st), null, inTail, wantMv], kstk, st);
       } else {
@@ -7546,7 +7552,9 @@ function xaAirLUniqSymBase(e, env, st) {
 
 /** Builtins always allocating a fresh container, mapped to its kind, else nil. */
 function xaAirLUniqFreshBase(bn, argc) {
-  if (al_equal(bn, "vec")) {
+  if (((argc === 1n) && al_equal(bn, "strbuf-new"))) {
+    return "strbuf";
+  } else if (al_equal(bn, "vec")) {
     return "vec";
   } else if (((al_equal(bn, "make-map") || al_equal(bn, "map")) && (argc === 0n))) {
     return "map";
@@ -7574,7 +7582,9 @@ function xaAirLUniqFreshBase(bn, argc) {
 
 /** Argument index of the container an ownership-preserving update builtin returns, else -1. */
 function xaAirLUniqUpdIdx(bn, argc) {
-  if (((argc === 3n) && al_equal(bn, "f64-vec-axpy"))) {
+  if ((al_truthy(xaStrbufUpdateP(bn, argc)) || ((argc === 1n) && al_equal(bn, "strbuf-clear!")))) {
+    return 0n;
+  } else if (((argc === 3n) && al_equal(bn, "f64-vec-axpy"))) {
     return 2n;
   } else if (((argc === 3n) &&
     (al_equal(bn, "put") ||
@@ -7628,10 +7638,18 @@ function xaAirLUniqExprBase(e, env, st) {
   }
 }
 
-/** In-place `rt_fbip_*` routine for a 3-argument update builtin on a uniquely owned container, else nil. */
+/** In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil. */
 function xaAirLFbipUpdLbl(hn, args, env, st) {
   const bn = xaBiName(hn);
-  if (al_equal(bn, "put")) {
+  if ((al_truthy(stringEqAt(bn, 0n, "strbuf-")) &&
+    (al_truthy(xaStrbufUpdateP(bn, xaListLen(args))) ||
+      (al_equal(bn, "strbuf-clear!") && (xaListLen(args) === 1n))))) {
+    if (al_equal(xaAirLUniqExprBase(head(args), env, st), "strbuf")) {
+      return ("rt_fbip" + al_sub((nth(1n, xaBuiltinInfo(bn))), 4n, al_len(nth(1n, xaBuiltinInfo(bn)))));
+    } else {
+      return null;
+    }
+  } else if (al_equal(bn, "put")) {
     const ub = xaAirLUniqExprBase(head(args), env, st);
     if (al_equal(ub, "map")) {
       return "rt_fbip_map_put";
@@ -10069,6 +10087,8 @@ function xaAirLCmodPrimGuardExpr(varSym, pt) {
     return [sym("__xa_b_mapp"), varSym];
   } else if (al_equal(pt, "slice")) {
     return [sym("__xa_b_slicep"), varSym];
+  } else if (al_equal(pt, "strbuf")) {
+    return [sym("__xa_b_strbufp"), varSym];
   } else if (al_equal(pt, "pid")) {
     return [sym("__xa_b_pidp"), varSym];
   } else if (al_equal(pt, "future")) {
@@ -10090,8 +10110,8 @@ function xaAirLCmodPrimGuardExpr(varSym, pt) {
 
 /**
  * Synthesize a source-level runtime guard expression for non-optional complex types (`pvec`, `tup:<N>`,
- * the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs; non-optional `future` uses
- * scalar `h.check`).
+ * the Wave-T9B length-indexed vector descriptors, boxed/raw structs, and ADTs). `future` and `strbuf` use
+ * scalar `h.check`, preserving the entry binding's ownership facts.
  */
 function xaAirLCmodStructGuardNonopt(varSym, pt, cmod) {
   if ((!stringp(pt))) {
@@ -10457,6 +10477,7 @@ function xaAirLCmodGuardReservedNames() {
     "__xa_b_functionp",
     "__xa_b_mapp",
     "__xa_b_slicep",
+    "__xa_b_strbufp",
     "__xa_b_pidp",
     "__xa_b_futurep",
     "__xa_b_i64-vecp",
@@ -14394,7 +14415,8 @@ function xaAirH2lInstKind(op, args, facts, kindMap, dataMap) {
       al_equal(rtn, "rt_b_symbol_to_string") ||
       al_equal(rtn, "rt_b_mmap_file") ||
       al_equal(rtn, "rt_b_read_file") ||
-      al_equal(rtn, "rt_b_bytes_concat"))) {
+      al_equal(rtn, "rt_b_bytes_concat") ||
+      al_equal(rtn, "rt_b_strbuf_to_str"))) {
       return "string";
     } else if ((al_equal(rtn, "rt_b_vec") || al_equal(rtn, "rt_b_vec_set") || al_equal(rtn, "rt_fbip_vec_set"))) {
       return "vec";
@@ -14414,7 +14436,11 @@ function xaAirH2lInstKind(op, args, facts, kindMap, dataMap) {
       al_equal(rtn, "rt_b_bytes_skip_ws") ||
       al_equal(rtn, "rt_b_bytes_scan_atom") ||
       al_equal(rtn, "rt_b_bytes_find_byte") ||
-      al_equal(rtn, "rt_b_bytes_u32_at"))) {
+      al_equal(rtn, "rt_b_bytes_u32_at") ||
+      al_equal(rtn, "rt_b_bytes_find_byte_in") ||
+      al_equal(rtn, "rt_b_bytes_find_json_special") ||
+      al_equal(rtn, "rt_b_bytes_skip_json_ws") ||
+      al_equal(rtn, "rt_b_strbuf_len"))) {
       return "fix";
     } else {
       return null;
@@ -15057,6 +15083,8 @@ function xaAirH2lKindSpec(k) {
     return cons(sym("subtags"), [184n]);
   } else if (al_equal(k, "slice")) {
     return cons(sym("subtags"), [200n]);
+  } else if (al_equal(k, "strbuf")) {
+    return cons(sym("subtags"), [208n]);
   } else if (al_equal(k, "f64")) {
     return cons(sym("subtags"), [216n]);
   } else if (al_equal(k, "hnode")) {

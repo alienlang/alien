@@ -8370,6 +8370,8 @@ export function xaBeX64EmitVBinop(opstr: unknown, d0Xloc: unknown, args: unknown
     return xaBeX64EmitXmmBinopEx(99n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "f64", null, true);
   } else if ((al_equal(opstr, "v.mul") && al_equal(ety, "f64") && (lanes === 2n))) {
     return xaBeX64EmitXmmBinopEx(100n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "f64", null, true);
+  } else if ((al_equal(opstr, "v.add") && al_equal(ety, "i8") && (lanes === 16n))) {
+    return xaBeX64EmitXmmBinopEx(179n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "i64", null, true);
   } else if ((al_equal(opstr, "v.cmpeq") && al_equal(ety, "i8") && (lanes === 16n))) {
     return xaBeX64EmitXmmBinopEx(82n, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "i64", null, true);
   } else {
@@ -9098,6 +9100,8 @@ export function xaBeX64VBinopOpc(opstr: unknown, ety: unknown, tb: unknown): unk
         return 169n;
       } else if (al_equal(ety, "i32")) {
         return 154n;
+      } else if (al_equal(ety, "i8")) {
+        return 179n;
       } else {
         return null;
       }
@@ -13880,8 +13884,8 @@ export function xaBeX64ChkOneInst(ins: unknown, idx: unknown, errs: unknown): un
     const op = head(ins);
     if ((!numberp(op))) {
       return cons(("non-integer opcode at #" + String(idx)), errs);
-    } else if (((op < 0n) || (op > 178n) || (op === 146n) || (op === 147n) || (op === 149n))) {
-      return cons(("opcode out of range 0..178 at #" + String(idx)), errs);
+    } else if (((op < 0n) || (op > 179n) || (op === 146n) || (op === 147n) || (op === 149n))) {
+      return cons(("opcode out of range 0..179 at #" + String(idx)), errs);
     } else if (((op === 177n) || (op === 178n))) {
       if (al_truthy(xaBeX64ChkRegP(nth(1n, ins)))) {
         return errs;
@@ -14052,7 +14056,8 @@ export function xaBeX64ChkOneInst(ins: unknown, idx: unknown, errs: unknown): un
       (op === 168n) ||
       (op === 169n) ||
       (op === 170n) ||
-      (op === 173n))) {
+      (op === 173n) ||
+      (op === 179n))) {
       if ((al_truthy(xaBeX64ChkRegP(nth(1n, ins))) && al_truthy(xaBeX64ChkRegP(nth(2n, ins))))) {
         return errs;
       } else {
@@ -17345,6 +17350,7 @@ export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, li
     case 174n:
     case 175n:
     case 176n:
+    case 179n:
     {
       return live;
     }
@@ -17429,6 +17435,7 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: unknown, k: unknown, callAr
       case 174n:
       case 175n:
       case 176n:
+      case 179n:
       {
         return xaBeX64LvBodyUd(rem, u, k, callArityM);
       }
@@ -20221,6 +20228,7 @@ export function xaBeX64LeaCse(xs: unknown, ref: unknown, lm: unknown, acc: unkno
         case 174n:
         case 175n:
         case 176n:
+        case 179n:
         {
           return true;
         }
@@ -21415,6 +21423,7 @@ export function xaBeX64RcsDefMask(ins: unknown, lblToBid: unknown): unknown {
     case 174n:
     case 175n:
     case 176n:
+    case 179n:
     {
       return 0n;
     }
@@ -21698,6 +21707,7 @@ export function xaBeX64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case 174n:
     case 175n:
     case 176n:
+    case 179n:
     {
       return ins;
     }
