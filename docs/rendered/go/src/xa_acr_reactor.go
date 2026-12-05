@@ -17378,7 +17378,16 @@ func xaAcrReactorTcpRoutines() any {
 										[]any{
 											alSym("if"),
 											[]any{alSym("=="), alSym("rc"), 0},
-											[]any{alSym("progn"), []any{alSym("set!"), alSym("eof"), 1}, []any{alSym("continue")}},
+											[]any{
+												alSym("if"),
+												[]any{
+													alSym("or"),
+													[]any{alSym("=="), []any{alSym("call"), "rt_acr_tcp_fd_live_p", alSym("sh")}, 0},
+													[]any{alSym("=="), []any{alSym("call"), "rt_acr_tcp_fd_live_p", alSym("th")}, 0},
+												},
+												[]any{alSym("progn"), []any{alSym("set!"), alSym("ok"), 0}, []any{alSym("break")}},
+												[]any{alSym("progn"), []any{alSym("set!"), alSym("eof"), 1}, []any{alSym("continue")}},
+											},
 										},
 										[]any{
 											alSym("if"),
