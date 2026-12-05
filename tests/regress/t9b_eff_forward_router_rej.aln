@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B Feature 1: forwarding an `(Router !io)` to an effect-polymorphic callee charges the caller
+;; with the effect the call instantiates.
+(struct (Router !e) (routes (list (fn (map) map !e))))
+
+(def (dispatch !e) ((r (Router !e)) (req map)) -> map !e
+  (funcall (car (Router-routes r)) req))
+
+(def pure-bad ((r (Router !io)) (q map)) -> map (dispatch r q))
+
+(def main () -> i64 0)
