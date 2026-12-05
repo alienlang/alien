@@ -1,0 +1,35 @@
+;; regress: modes=o1,o2,gc64k
+;; Neon 086d8feb on Opus r16 CRITICAL-1 sibling: the bottom-parameter function reached the tracked call through a generic struct field.
+
+;; Router whose effect parameter `!e` is erased at runtime: only the checker keeps `(Router !io)` and `(Router !pure)` apart.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+;; `!io` callback the laundering would run from a pure function.
+(def io-fn ((x i64)) -> i64 !io (print "IO-SIDE-EFFECT-ESCAPED") (+ x 1))
+
+;; Pure caller trusting its router's `!pure` claim.
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+;; Option type whose `None` payload is a phantom bottom slot.
+(data (Opt a) (None) (Some (v a)))
+
+;; Pure callback trusting the `!pure` router of its option.
+(def pf ((o (Opt (Router !pure)))) -> i64 (if (Some-p o) (pure-call (Some-v o) 1) 0))
+
+;; Effect-publishing generic builder: `(mk (None))` is a function typed to accept only `(Opt __err__)`.
+(def (mk A !e) ((x A)) -> (fn (A) i64 !e) (lambda ((y A)) -> i64 0))
+
+;; Effect-publishing unwrapper, so calling its result is an effect-tracked call.
+(def (unwrap B !e) ((xs (list (fn (B) i64 !e)))) -> (fn (B) i64 !e) (car xs))
+
+;; Generic picker returning its second argument.
+(def (pick P) ((a P) (b P)) -> P b)
+
+;; Helper `Two` for the escape probe.
+(struct (Two a) (x a) (y a))
+
+;; Pure launderer that must be rejected.
+(def launder ((r (Router !io))) -> i64 (funcall (unwrap (list (Two-y (make-Two (mk (None)) pf)))) (Some r)))
+
+;; Entry handing an `!io` router to the pure launderer.
+(def main () -> i64 !io (launder (make-Router io-fn)))

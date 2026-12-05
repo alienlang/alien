@@ -1,0 +1,23 @@
+;; regress: modes=o1,o2,gc64k
+;; Opus 0e09ee0f sibling: a map whose values claim purity storing the bottom-typed `(car (rl r 1))`.
+
+;; Router whose effect parameter `!e` is erased at runtime: only the checker keeps `(Router !io)` and `(Router !pure)` apart.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+;; `!io` callback the laundering would run from a pure function.
+(def io-fn ((x i64)) -> i64 !io (progn (print "IO-SIDE-EFFECT-ESCAPED") (+ x 1)))
+
+;; Pure caller trusting its router's `!pure` claim.
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+;; Generic recursive list builder: while its bottom flags are seeded, its own recursive call is `(list __err__)`.
+(def (rl A) ((x A) (n i64)) -> (list A) (if (fx= n 0) nil (cons x (rl x (fx- n 1)))))
+
+;; Stores a pure router under `"k"`.
+(def store ((m (map str (Router !pure))) (r (Router !pure))) -> (map str (Router !pure)) (put m "k" r))
+
+;; Pure launderer reading the router back out of the map.
+(def launder ((r (Router !io))) -> i64 (pure-call (get (store (make-map) (car (rl r 1))) "k") 1))
+
+;; Entry handing an `!io` router to the pure launderer.
+(def main () -> i64 !io (launder (make-Router io-fn)))
