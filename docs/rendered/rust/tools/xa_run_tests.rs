@@ -2405,7 +2405,9 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "lib/exp/regex.aln",
         "lib/exp/deflate.aln",
         "lib/exp/crypto.aln",
-        "lib/exp/wasm.aln"
+        "lib/exp/wasm.aln",
+        "lib/exp/archive.aln",
+        "lib/exp/sat.aln"
     ];
     let ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None);
     let bench_fs = vec![
@@ -2469,7 +2471,10 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_crypto_test.aln",
         "tests/exp_wasm_test.aln",
         "tests/exp_wasm_e2e_test.aln",
-        "tests/exp_wasm_scale_test.aln"
+        "tests/exp_wasm_scale_test.aln",
+        "tests/exp_archive_test.aln",
+        "tests/exp_archive_bomb_time.aln",
+        "tests/exp_sat_test.aln"
     ];
     append(
         src_fs,
@@ -2551,6 +2556,8 @@ pub fn xrt_wave1_jobs(cfg: Val, irv_log: Val) -> Val {
         xrt_cmd_job("exp-deflate-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["deflate"]), env_s, wd, None),
         xrt_cmd_job("exp-crypto-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["crypto"]), env_s, wd, None),
         xrt_cmd_job("exp-wasm-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["wasm"]), env_s, wd, None),
+        xrt_cmd_job("exp-archive-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["archive"]), env_s, wd, None),
+        xrt_cmd_job("exp-sat-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sat"]), env_s, wd, None),
         xrt_cmd_job("alien-run --self-test", "", vec!["build/alien-run", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-air-eval --self-test", "", vec!["build/alien-air-eval", "--self-test"], env_s, wd, None),
         xrt_cmd_job("tooling-harness-check", "", xrt_aln_script(repo, "tests/tooling_harness_check.aln", None), env_s, wd, None),

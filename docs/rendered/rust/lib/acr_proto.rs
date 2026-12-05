@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 87 fns, 4 structs | 0 effectful]
+// [Alien pure view (rust) | 90 fns, 4 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -612,9 +612,99 @@ pub mod acr_proto {
         }
     }
 
-    /// Encode a length-delimited UTF-8 string field with field number num.
+    /// Return t iff b is a UTF-8 continuation byte (0x80..0xBF).
+    // local
+    fn utf8_cont_p(b: i64) -> bool {
+        ((b >= 128) && (b <= 191))
+    }
+
+    /// Validate RFC 3629 UTF-8 bytes in s starting at pos (rejecting overlongs, surrogates, and > U+10FFFF).
+    // local
+    fn valid_utf8_loop(s: String, pos: i64, n: i64) -> bool {
+        if (pos >= n) {
+            true
+        } else {
+            let b0 = al_at(s, pos);
+            if (b0 < 128) {
+                valid_utf8_loop(s, al_wrap((pos + 1)), n)
+            } else if ((b0 >= 194) && (b0 <= 223)) {
+                if ((al_wrap((pos + 1)) < n) && al_truthy(utf8_cont_p(al_at(s, al_wrap((pos + 1)))))) {
+                    valid_utf8_loop(s, al_wrap((pos + 2)), n)
+                } else {
+                    None
+                }
+            } else if ((b0 >= 224) && (b0 <= 239)) {
+                if (al_wrap((pos + 2)) >= n) {
+                    None
+                } else {
+                    let b1 = al_at(s, al_wrap((pos + 1)));
+                    let b2 = al_at(s, al_wrap((pos + 2)));
+                    if (!al_truthy(utf8_cont_p(b2))) {
+                        None
+                    } else if (b0 == 224) {
+                        if ((b1 >= 160) && (b1 <= 191)) {
+                            valid_utf8_loop(s, al_wrap((pos + 3)), n)
+                        } else {
+                            None
+                        }
+                    } else if (b0 == 237) {
+                        if ((b1 >= 128) && (b1 <= 159)) {
+                            valid_utf8_loop(s, al_wrap((pos + 3)), n)
+                        } else {
+                            None
+                        }
+                    } else if al_truthy(utf8_cont_p(b1)) {
+                        valid_utf8_loop(s, al_wrap((pos + 3)), n)
+                    } else {
+                        None
+                    }
+                }
+            } else if ((b0 >= 240) && (b0 <= 244)) {
+                if (al_wrap((pos + 3)) >= n) {
+                    None
+                } else {
+                    let b1 = al_at(s, al_wrap((pos + 1)));
+                    let b2 = al_at(s, al_wrap((pos + 2)));
+                    let b3 = al_at(s, al_wrap((pos + 3)));
+                    if (!(al_truthy(utf8_cont_p(b2)) && al_truthy(utf8_cont_p(b3)))) {
+                        None
+                    } else if (b0 == 240) {
+                        if ((b1 >= 144) && (b1 <= 191)) {
+                            valid_utf8_loop(s, al_wrap((pos + 4)), n)
+                        } else {
+                            None
+                        }
+                    } else if (b0 == 244) {
+                        if ((b1 >= 128) && (b1 <= 143)) {
+                            valid_utf8_loop(s, al_wrap((pos + 4)), n)
+                        } else {
+                            None
+                        }
+                    } else if al_truthy(utf8_cont_p(b1)) {
+                        valid_utf8_loop(s, al_wrap((pos + 4)), n)
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Return t iff s is valid RFC 3629 UTF-8.
+    // local
+    fn valid_utf8_p(s: String) -> bool {
+        valid_utf8_loop(s, 0, s.len())
+    }
+
+    /// Encode a length-delimited UTF-8 string field with field number num, rejecting invalid UTF-8.
     pub fn proto_field_string(num: i64, s: String) -> Result<String, String> {
-        proto_field_bytes(num, s)
+        if (!al_truthy(valid_utf8_p(s))) {
+            err("proto: string field contains invalid UTF-8")
+        } else {
+            proto_field_bytes(num, s)
+        }
     }
 
     /// Encode an embedded length-delimited submessage with field number num.
@@ -622,7 +712,8 @@ pub mod acr_proto {
         proto_field_bytes(num, msg_bytes)
     }
 
-    /// Encode a list of ProtoField records into a flat chunk list for single-pass bytes-concat.
+    /// Encode a list of ProtoField records into a flat chunk list for single-pass bytes-concat,
+    /// verifying each field number and that wire-type matches the ProtoVal variant.
     // local
     fn encode_fields_loop(fs: Vec<ProtoField>, acc: Vec<String>) -> Result<String, String> {
         if fs.is_none() {
@@ -630,26 +721,41 @@ pub mod acr_proto {
         } else {
             let f = head(fs);
             let num = protofield_num(f);
+            let wt = protofield_wire_type(f);
             if ((num < 1) || (num > 536870911)) {
                 err("tag: field number out of valid range 1..536870911")
             } else {
                 match protofield_val(f) {
                     acr_proto::ProtoVal::PbVarint(u) => {
-                        encode_fields_loop(tail(fs), cons(proto_encode_varint_u64(u), cons(encode_tag_raw(num, 0), acc)))
+                        if (wt == 0) {
+                            encode_fields_loop(tail(fs), cons(proto_encode_varint_u64(u), cons(encode_tag_raw(num, 0), acc)))
+                        } else {
+                            err("proto: ProtoField wire-type does not match PbVarint")
+                        }
                     }
                     acr_proto::ProtoVal::PbFixed64(u) => {
-                        encode_fields_loop(tail(fs), cons(proto_encode_fixed64_u64(u), cons(encode_tag_raw(num, 1), acc)))
+                        if (wt == 1) {
+                            encode_fields_loop(tail(fs), cons(proto_encode_fixed64_u64(u), cons(encode_tag_raw(num, 1), acc)))
+                        } else {
+                            err("proto: ProtoField wire-type does not match PbFixed64")
+                        }
                     }
                     acr_proto::ProtoVal::PbBytes(bs) => {
                         let blen = bs.len();
-                        if (blen > 16777216) {
+                        if (!(wt == 2)) {
+                            err("proto: ProtoField wire-type does not match PbBytes")
+                        } else if (blen > 16777216) {
                             err("proto: length-delimited field exceeds 16 MiB bound")
                         } else {
                             encode_fields_loop(tail(fs), cons(bs, cons(encode_varint_pos(blen), cons(encode_tag_raw(num, 2), acc))))
                         }
                     }
                     acr_proto::ProtoVal::PbFixed32(v) => {
-                        encode_fields_loop(tail(fs), cons(bytes_u32(u32(v)), cons(encode_tag_raw(num, 5), acc)))
+                        if (wt == 5) {
+                            encode_fields_loop(tail(fs), cons(bytes_u32(u32(v)), cons(encode_tag_raw(num, 5), acc)))
+                        } else {
+                            err("proto: ProtoField wire-type does not match PbFixed32")
+                        }
                     }
                 }
             }
@@ -661,22 +767,44 @@ pub mod acr_proto {
         encode_fields_loop(fields, None)
     }
 
-    /// Encode a list of varints into packed payload bytes.
+    /// Encode a list of varints into packed payload bytes, failing fast on count or 16 MiB bounds.
     // local
-    fn pack_varints(xs: Vec<i64>, acc: Vec<String>) -> String {
+    fn pack_varints(xs: Vec<i64>, cnt: i64, nbytes: i64, acc: Vec<String>) -> Result<String, String> {
         if xs.is_none() {
-            bytes_concat(reverse(acc))
+            ok(bytes_concat(reverse(acc)))
+        } else if (cnt >= 1048576) {
+            err("packed: exceeds maximum element count")
         } else {
-            pack_varints(tail(xs), cons(proto_encode_varint(head(xs)), acc))
+            let chunk = proto_encode_varint(head(xs));
+            let next_bytes = al_wrap((nbytes + chunk.len()));
+            if (next_bytes > 16777216) {
+                err("proto: length-delimited field exceeds 16 MiB bound")
+            } else {
+                pack_varints(tail(xs), al_wrap((cnt + 1)), next_bytes, cons(chunk, acc))
+            }
         }
     }
 
-    /// Encode a packed repeated varint field with field number num.
+    /// Encode a packed repeated varint field with field number num (always validating num).
     pub fn proto_encode_packed_varint(num: i64, xs: Vec<i64>) -> Result<String, String> {
-        if xs.is_none() {
-            ok("")
+        let __xar_m = proto_encode_tag(num, 2);
+        if false {
+            err(e)
+        } else if false {
+            if xs.is_none() {
+                ok("")
+            } else {
+                let __xar_m_2 = pack_varints(xs, 0, 0, None);
+                if false {
+                    err(e)
+                } else if false {
+                    ok(concat(tag, encode_varint_pos(payload.len()), payload))
+                } else {
+                    None
+                }
+            }
         } else {
-            proto_field_bytes(num, pack_varints(xs, None))
+            None
         }
     }
 
@@ -716,25 +844,51 @@ pub mod acr_proto {
 
     /// Decode a packed repeated varint payload into a list of i64 values.
     pub fn proto_decode_packed_varint(data: String) -> Result<Vec<i64>, String> {
-        unpack_varints(data, data.len(), 0, 0, None)
-    }
-
-    /// Encode a list of sint64 values into packed ZigZag varint bytes.
-    // local
-    fn pack_sint64s(xs: Vec<i64>, acc: Vec<String>) -> String {
-        if xs.is_none() {
-            bytes_concat(reverse(acc))
+        if (data.len() > 16777216) {
+            err("proto: length-delimited field exceeds 16 MiB bound")
         } else {
-            pack_sint64s(tail(xs), cons(proto_encode_sint64(head(xs)), acc))
+            unpack_varints(data, data.len(), 0, 0, None)
         }
     }
 
-    /// Encode a packed repeated sint64 field with field number num.
-    pub fn proto_encode_packed_sint64(num: i64, xs: Vec<i64>) -> Result<String, String> {
+    /// Encode a list of sint64 values into packed ZigZag varint bytes, failing fast on bounds.
+    // local
+    fn pack_sint64s(xs: Vec<i64>, cnt: i64, nbytes: i64, acc: Vec<String>) -> Result<String, String> {
         if xs.is_none() {
-            ok("")
+            ok(bytes_concat(reverse(acc)))
+        } else if (cnt >= 1048576) {
+            err("packed: exceeds maximum element count")
         } else {
-            proto_field_bytes(num, pack_sint64s(xs, None))
+            let chunk = proto_encode_sint64(head(xs));
+            let next_bytes = al_wrap((nbytes + chunk.len()));
+            if (next_bytes > 16777216) {
+                err("proto: length-delimited field exceeds 16 MiB bound")
+            } else {
+                pack_sint64s(tail(xs), al_wrap((cnt + 1)), next_bytes, cons(chunk, acc))
+            }
+        }
+    }
+
+    /// Encode a packed repeated sint64 field with field number num (always validating num).
+    pub fn proto_encode_packed_sint64(num: i64, xs: Vec<i64>) -> Result<String, String> {
+        let __xar_m = proto_encode_tag(num, 2);
+        if false {
+            err(e)
+        } else if false {
+            if xs.is_none() {
+                ok("")
+            } else {
+                let __xar_m_2 = pack_sint64s(xs, 0, 0, None);
+                if false {
+                    err(e)
+                } else if false {
+                    ok(concat(tag, encode_varint_pos(payload.len()), payload))
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
         }
     }
 
@@ -759,25 +913,45 @@ pub mod acr_proto {
 
     /// Decode a packed repeated sint64 payload into a list of i64 values.
     pub fn proto_decode_packed_sint64(data: String) -> Result<Vec<i64>, String> {
-        unpack_sint64s(data, data.len(), 0, 0, None)
-    }
-
-    /// Encode a list of fixed32 values into packed 4-byte LE chunks.
-    // local
-    fn pack_fixed32s(xs: Vec<i64>, acc: Vec<String>) -> String {
-        if xs.is_none() {
-            bytes_concat(reverse(acc))
+        if (data.len() > 16777216) {
+            err("proto: length-delimited field exceeds 16 MiB bound")
         } else {
-            pack_fixed32s(tail(xs), cons(proto_encode_fixed32(head(xs)), acc))
+            unpack_sint64s(data, data.len(), 0, 0, None)
         }
     }
 
-    /// Encode a packed repeated fixed32 field with field number num.
-    pub fn proto_encode_packed_fixed32(num: i64, xs: Vec<i64>) -> Result<String, String> {
+    /// Encode a list of fixed32 values into packed 4-byte LE chunks, failing fast on bounds.
+    // local
+    fn pack_fixed32s(xs: Vec<i64>, cnt: i64, acc: Vec<String>) -> Result<String, String> {
         if xs.is_none() {
-            ok("")
+            ok(bytes_concat(reverse(acc)))
+        } else if (cnt >= 1048576) {
+            err("packed: exceeds maximum element count")
         } else {
-            proto_field_bytes(num, pack_fixed32s(xs, None))
+            pack_fixed32s(tail(xs), al_wrap((cnt + 1)), cons(proto_encode_fixed32(head(xs)), acc))
+        }
+    }
+
+    /// Encode a packed repeated fixed32 field with field number num (always validating num).
+    pub fn proto_encode_packed_fixed32(num: i64, xs: Vec<i64>) -> Result<String, String> {
+        let __xar_m = proto_encode_tag(num, 2);
+        if false {
+            err(e)
+        } else if false {
+            if xs.is_none() {
+                ok("")
+            } else {
+                let __xar_m_2 = pack_fixed32s(xs, 0, None);
+                if false {
+                    err(e)
+                } else if false {
+                    ok(concat(tag, encode_varint_pos(payload.len()), payload))
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
         }
     }
 
@@ -802,29 +976,47 @@ pub mod acr_proto {
 
     /// Decode a packed repeated fixed32 payload into a list of unsigned 32-bit i64 values.
     pub fn proto_decode_packed_fixed32(data: String) -> Result<Vec<i64>, String> {
-        if (!(al_mod(data.len(), 4) == 0)) {
+        if (data.len() > 16777216) {
+            err("proto: length-delimited field exceeds 16 MiB bound")
+        } else if (!(al_mod(data.len(), 4) == 0)) {
             err("packed fixed32: byte length is not a multiple of 4")
         } else {
             unpack_fixed32s(data, data.len(), 0, 0, None)
         }
     }
 
-    /// Encode a list of fixed64 values into packed 8-byte LE chunks.
+    /// Encode a list of fixed64 values into packed 8-byte LE chunks, failing fast on bounds.
     // local
-    fn pack_fixed64s(xs: Vec<i64>, acc: Vec<String>) -> String {
+    fn pack_fixed64s(xs: Vec<i64>, cnt: i64, acc: Vec<String>) -> Result<String, String> {
         if xs.is_none() {
-            bytes_concat(reverse(acc))
+            ok(bytes_concat(reverse(acc)))
+        } else if (cnt >= 1048576) {
+            err("packed: exceeds maximum element count")
         } else {
-            pack_fixed64s(tail(xs), cons(proto_encode_fixed64(head(xs)), acc))
+            pack_fixed64s(tail(xs), al_wrap((cnt + 1)), cons(proto_encode_fixed64(head(xs)), acc))
         }
     }
 
-    /// Encode a packed repeated fixed64 field with field number num.
+    /// Encode a packed repeated fixed64 field with field number num (always validating num).
     pub fn proto_encode_packed_fixed64(num: i64, xs: Vec<i64>) -> Result<String, String> {
-        if xs.is_none() {
-            ok("")
+        let __xar_m = proto_encode_tag(num, 2);
+        if false {
+            err(e)
+        } else if false {
+            if xs.is_none() {
+                ok("")
+            } else {
+                let __xar_m_2 = pack_fixed64s(xs, 0, None);
+                if false {
+                    err(e)
+                } else if false {
+                    ok(concat(tag, encode_varint_pos(payload.len()), payload))
+                } else {
+                    None
+                }
+            }
         } else {
-            proto_field_bytes(num, pack_fixed64s(xs, None))
+            None
         }
     }
 
@@ -849,7 +1041,9 @@ pub mod acr_proto {
 
     /// Decode a packed repeated fixed64 payload into a list of i64 values.
     pub fn proto_decode_packed_fixed64(data: String) -> Result<Vec<i64>, String> {
-        if (!(al_mod(data.len(), 8) == 0)) {
+        if (data.len() > 16777216) {
+            err("proto: length-delimited field exceeds 16 MiB bound")
+        } else if (!(al_mod(data.len(), 8) == 0)) {
             err("packed fixed64: byte length is not a multiple of 8")
         } else {
             unpack_fixed64s(data, data.len(), 0, 0, None)

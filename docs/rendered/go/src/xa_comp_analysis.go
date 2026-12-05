@@ -5469,13 +5469,17 @@ func xaMacTopNeedsP(forms any) any {
 				alEqual(hn, "type") ||
 				alEqual(hn, "trait") ||
 				alEqual(hn, "impl") ||
-				alEqual(hn, "__xa_type_meta") ||
 				alEqual(hn, "def") ||
 				alEqual(hn, "def-") ||
 				alEqual(hn, "__xa_mod_priv_meta") ||
 				alEqual(hn, "__xa_mod_top")) {
 				return true
-			} else if (alEqual(hn, "export") || alEqual(hn, "extern-c") || alEqual(hn, "export-c")) {
+			} else if (alEqual(hn, "export") ||
+				alEqual(hn, "extern-c") ||
+				alEqual(hn, "export-c") ||
+				alEqual(hn, "__xa_type_meta") ||
+				alEqual(hn, "__xa_struct_meta") ||
+				alEqual(hn, "__xa_data_meta")) {
 				return xaMacTopNeedsP(alTail(forms))
 			} else if (alEqual(hn, "defun") || alEqual(hn, "defun-local")) {
 				sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
@@ -17920,12 +17924,7 @@ func xaDefHdrName(hdr any) any {
 func xaTaHasAliasP(forms any, ifm any) any {
 	if pairp(forms) {
 		f := alHead(forms)
-		if (pairp(f) &&
-			symbolp(alHead(f)) &&
-			alTruthy(func() any {
-				hn := stringDowncase(alStr(alHead(f)))
-				return (alEqual(hn, "type") || alEqual(hn, "__xa_type_meta"))
-			}())) {
+		if (pairp(f) && symbolp(alHead(f)) && alEqual(stringDowncase(alStr(alHead(f))), "type")) {
 			return true
 		} else {
 			return xaTaHasAliasP(alTail(forms), ifm)
@@ -19076,14 +19075,15 @@ func xaTaRwTopLoop(forms any, sdmap any, declstbl any, tamap any, tlim any, acc 
 		f := alHead(forms)
 		if (pairp(f) && symbolp(alHead(f))) {
 			hn := stringDowncase(alStr(alHead(f)))
-			if (alEqual(hn, "type") || alEqual(hn, "__xa_type_meta")) {
+			if alEqual(hn, "type") {
 				return xaTaRwTopLoop(alTail(forms), sdmap, declstbl, tamap, tlim, acc)
 			} else if (alEqual(hn, "export") ||
 				alEqual(hn, "extern-c") ||
 				alEqual(hn, "export-c") ||
 				alEqual(hn, "__xa_mod_priv_meta") ||
 				alEqual(hn, "__xa_struct_meta") ||
-				alEqual(hn, "__xa_data_meta")) {
+				alEqual(hn, "__xa_data_meta") ||
+				alEqual(hn, "__xa_type_meta")) {
 				return xaTaRwTopLoop(alTail(forms), sdmap, declstbl, tamap, tlim, alCons(f, acc))
 			} else if alEqual(hn, "__xa_mod_top") {
 				ni := xaTaRwExprEval(nth(2, f), nil, sdmap, tamap, tlim, nil)

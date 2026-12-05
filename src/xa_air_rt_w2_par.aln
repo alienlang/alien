@@ -801,6 +801,18 @@
                       (progn
                         (store i64 (i64->ptr cur) 32 keep)
                         (set! keep cur))))
+                  (android
+                    ;; Android: detached Bionic pthreads (rt_pal_thread_spawn_tc) recycle their kernel tid, so the
+                    ;; trampoline's [tc+192] = 1 release store is the only safe "left Alien code" signal.
+                    (if (!= (load-acq i64 (i64->ptr (+ (load i64 (i64->ptr cur) 16) 192)) 0) 0)
+                      (let ((sb i64 (load i64 (i64->ptr cur) 0))
+                            (ssz i64 (load i64 (i64->ptr cur) 8))
+                            (tc i64 (load i64 (i64->ptr cur) 16)))
+                        (if (and (!= sb 0) (> ssz 0)) (sys-void munmap sb ssz))
+                        (if (!= tc 0) (sys-void munmap tc 131072)))
+                      (progn
+                        (store i64 (i64->ptr cur) 32 keep)
+                        (set! keep cur))))
                   (portable
                     (if (!= (call "rt_w2p_tid_dead_p" tid) 0)
                       (let ((sb i64 (load i64 (i64->ptr cur) 0))
@@ -4756,7 +4768,8 @@
               (ret payload))))))
 
     ;; Worker thread entrypoint (arg unused). Parking after a new L0 job trims its dead heap (rt_w2p_pool_park_trim);
-    ;; on Linux --lib/.o alien_lib_shutdown raises rt_pool_stop and the worker returns, so shutdown joins its pthread.
+    ;; on Linux --lib/.o and Android alien_lib_shutdown raises rt_pool_stop and the worker returns, so shutdown joins
+    ;; its pthread.
     (routine "rt_pool_worker_entry" ((arg i64)) -> ()
       (attrs noguard)
       (let ((l0_gen_seen i64 0) (trim_gen i64 (if (!= (tc-load old-start) 0) 0 -1)))
@@ -4764,6 +4777,8 @@
           (impl
             (static (progn))
             (linux
+              (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0) (break)))
+            (android
               (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0) (break))))
           (let ((l0_gen i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_l0_gen")) 0))
                 (did_work i64 0))
@@ -4855,6 +4870,9 @@
                           (impl
                             (static (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0))
                             (linux
+                              (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0)
+                                (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0)))
+                            (android
                               (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0)
                                 (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0)))
                             (portable (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0))))))))))))))
@@ -4980,7 +4998,7 @@
                       (store i64 dp 32 oe)))))
               (set! i (+ i 1)))
             ;; Pass 2: pure back-to-back thread starts (zero mmap/mprotect contention with active workers); Linux
-            ;; --lib/.o records each {pthread_t, tc} in rt_lib_pool_thr for alien_lib_shutdown to join.
+            ;; --lib/.o and Android record each {pthread_t, tc} in rt_lib_pool_thr for alien_lib_shutdown to join.
             (set! i 0)
             (while (< i nw)
               (impl
@@ -5005,6 +5023,39 @@
                             (sys-void munmap kb 2228224))
                           (set! k (+ k 1)))
                         (call-void "rt_w2p_pool_init_abort" i plk)))))
+                ;; Android: real Bionic pthreads (rt_pal_thread_spawn_tc, the TC stays in the worker block, the thread
+                ;; runs on a Bionic pthread stack). Never raw clone: app seccomp may forbid it and its TPIDR_EL0 / TCB
+                ;; setup would clobber Bionic TLS. Defensive fallback when pthread_create fails: worker 0 failing
+                ;; releases every staged block and publishes a zero-worker pool (par-let, pmap-vec, pfold and future run
+                ;; all their tasks on the calling thread); a later worker failing keeps the i workers already started.
+                (android
+                  (let* ((dp ptr (i64->ptr (+ descs (* i 40))))
+                         (blk i64 (load i64 dp 0))
+                         (tc i64 (+ blk 2097152))
+                         (hout i64 (ptr->i64 (alloca 8)))
+                         (tid i64 (call "rt_pal_thread_spawn_tc" (sym-addr "rt_pool_worker_entry") 0 tc hout)))
+                    ;; Joinable worker: record {pthread_t, tc} for rt_lib_stop_pool (alien_lib_shutdown joins it).
+                    (if (>= tid 0)
+                      (let ((ep ptr (i64->ptr (+ (sym-addr "rt_lib_pool_thr") (shl i 4)))))
+                        (store i64 ep 0 (load i64 (i64->ptr hout) 0))
+                        (store i64 ep 8 tc)))
+                    (if (< tid 0)
+                      (let ((k i64 i))
+                        (while (< k nw)
+                          (let* ((dp2 ptr (i64->ptr (+ descs (* k 40))))
+                                 (kb i64 (load i64 dp2 0))
+                                 (kn i64 (load i64 dp2 8))
+                                 (kw i64 (load i64 dp2 16))
+                                 (ko i64 (load i64 dp2 24))
+                                 (ke i64 (load i64 dp2 32)))
+                            (if (and (!= ko 0) (u> ke ko)) (sys-void munmap ko (- ke ko)))
+                            (sys-void munmap kn kw)
+                            (sys-void munmap kb 2228224))
+                          (set! k (+ k 1)))
+                        (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 i)
+                        (store-rel i64 (i64->ptr (sym-addr "rt_pool_inited")) 0 (or 1 (shl i 8)))
+                        (call-void "rt_spin_unlock" plk)
+                        (ret)))))
                 (portable
                   (let* ((dp ptr (i64->ptr (+ descs (* i 40))))
                          (blk i64 (load i64 dp 0))
@@ -5017,29 +5068,6 @@
                           (let ((ep ptr (i64->ptr (+ (sym-addr "rt_lib_pool_thr") (shl i 4)))))
                             (store i64 ep 0 tid)
                             (store i64 ep 8 tc)))))
-                    ;; Android has no runtime thread support yet (rt_pal_spawn_thread returns -ENOSYS): with no
-                    ;; worker started, release every staged block and publish a zero-worker pool, so par-let,
-                    ;; pmap-vec and pfold run all their tasks on the calling thread instead of raising "clone".
-                    (impl
-                      (android
-                        (if (and (== tid -38) (== i 0))
-                          (let ((k i64 0))
-                            (while (< k nw)
-                              (let* ((dp2 ptr (i64->ptr (+ descs (* k 40))))
-                                     (kb i64 (load i64 dp2 0))
-                                     (kn i64 (load i64 dp2 8))
-                                     (kw i64 (load i64 dp2 16))
-                                     (ko i64 (load i64 dp2 24))
-                                     (ke i64 (load i64 dp2 32)))
-                                (if (and (!= ko 0) (u> ke ko)) (sys-void munmap ko (- ke ko)))
-                                (sys-void munmap kn kw)
-                                (sys-void munmap kb 2228224))
-                              (set! k (+ k 1)))
-                            (store-rel i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0 0)
-                            (store-rel i64 (i64->ptr (sym-addr "rt_pool_inited")) 0 1)
-                            (call-void "rt_spin_unlock" plk)
-                            (ret))))
-                      (portable))
                     (if (u> tid -4096)
                       (let ((k i64 i))
                         (while (< k nw)
@@ -5598,8 +5626,9 @@
           (ret (i64->val (or fp 5)))))
       (call-void "rt_w2p_enter_multicore")
       (call-void "rt_pool_ensure_init")
-      ;; Android zero-worker pool (no runtime threads yet): no worker would ever run a queued future, so build a
-      ;; lazy future that touch evaluates on the calling thread, exactly like the sandbox/JIT path above.
+      ;; Android zero-worker pool (defensive fallback when pthread_create failed for worker 0): no worker would
+      ;; ever run a queued future, so build a lazy future that touch evaluates on the calling thread, exactly like
+      ;; the sandbox/JIT path above.
       (impl
         (android
           (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0) 0)

@@ -1668,7 +1668,8 @@
                        "lib/exp/sse.aln" "lib/exp/jsonrpc.aln"
                        "lib/exp/fs_safe.aln" "lib/exp/path.aln" "lib/exp/lsp.aln"
                        "lib/exp/prop.aln" "lib/exp/prop_json.aln" "lib/exp/prop_try.aln" "lib/exp/regex.aln"
-                       "lib/exp/deflate.aln" "lib/exp/crypto.aln" "lib/exp/wasm.aln"))
+                       "lib/exp/deflate.aln" "lib/exp/crypto.aln" "lib/exp/wasm.aln" "lib/exp/archive.aln"
+                       "lib/exp/sat.aln"))
          (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
          (bench-fs (list "bench/mini_alien.aln" "bench/workload_eval.aln"
                          "bench/f64_bench_run.aln" "bench/hmac_bench_run.aln"
@@ -1700,7 +1701,9 @@
                         "tests/exp_regex_test.aln" "tests/exp_regex_redos_test.aln"
                         "tests/exp_deflate_test.aln" "tests/exp_deflate_bomb_time.aln"
                         "tests/exp_crypto_test.aln" "tests/exp_wasm_test.aln" "tests/exp_wasm_e2e_test.aln"
-                        "tests/exp_wasm_scale_test.aln")))
+                        "tests/exp_wasm_scale_test.aln"
+                        "tests/exp_archive_test.aln" "tests/exp_archive_bomb_time.aln"
+                        "tests/exp_sat_test.aln")))
     (append src-fs
       (append tool-fs
         (append lib-fs
@@ -1803,6 +1806,10 @@
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "crypto")) env-s wd nil)
       (xrt-cmd-job "exp-wasm-test" ""
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "wasm")) env-s wd nil)
+      (xrt-cmd-job "exp-archive-test" ""
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "archive")) env-s wd nil)
+      (xrt-cmd-job "exp-sat-test" ""
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "sat")) env-s wd nil)
       (xrt-cmd-job "alien-run --self-test" "" (list "build/alien-run" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-air-eval --self-test" "" (list "build/alien-air-eval" "--self-test") env-s wd nil)
       (xrt-cmd-job "tooling-harness-check" ""

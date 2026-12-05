@@ -50,6 +50,8 @@ For Android, use the NDK target linker or set `ANDROID_NDK_HOME` (or `ANDROID_ND
 
 **Linux host linking contract:** Linux `--out-obj --lib` objects and `.a` archives call standard POSIX `pthread_*` and `getauxval` symbols for thread-local GC contexts and stack-limit probing. Always link Linux host binaries with `-pthread` (and standard `libc`). On macOS and iOS, all required symbols live in `libSystem` (`-lSystem`, linked automatically by `clang`/`ld64`).
 
+**Android runtime contract:** Android objects make system calls directly through the Linux kernel ABI, but every runtime thread (the `par-let` / `pmap-vec` / `pfold` / `future` worker pool) is a joinable Bionic `pthread_create` thread with an 8 MiB stack, entered through a machine-level start trampoline. `alien_lib_shutdown()` stops and `pthread_join`s every pool worker before it returns `0`, so no worker is left running library code when the host calls `dlclose()`. The trampoline never writes `TPIDR_EL0` on AArch64 and never touches `%gs`, FSGSBASE or `arch_prctl` on x86-64 (`tc-r15`), so app seccomp policy and Bionic TLS stay intact. If `pthread_create` fails for the first worker, the pool falls back to running every task on the calling thread. All imports (`pthread_*`, `malloc`, `free`, `__errno`) resolve against Bionic `libc.so` at API 26, so no `-pthread` flag is needed. Link with NDK clang (for example `aarch64-linux-android26-clang -shared -fPIC ... -llog`). Pass `-Wl,-z,max-page-size=16384` for 16 KiB page-size devices. [`tests/multi_target/android_ndk_test.aln`](../tests/multi_target/android_ndk_test.aln) links and audits real NDK builds and runs static Bionic builds on the host.
+
 ## 3. C-ABI Language Surface: `export-c`, `extern-c`, and `!ffi`
 
 ### Top-Level Declarations

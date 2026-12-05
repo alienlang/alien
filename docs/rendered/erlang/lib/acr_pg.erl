@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 89 fns, 7 structs | 14 effectful]
+% [Alien pure view (erlang) | 92 fns, 7 structs | 14 effectful]
 % effects: spawn=1
 -module(acr_pg).
--export([pg_protocol_v3/0, pg_max_msg_len/0, pg_max_cols/0, pg_max_rows/0, pg_max_result_bytes/0, pg_max_startup_msgs/0, pg_max_query_msgs/0, pg_max_startup_len/0, pg_max_timeout_ms/0, pg_md5_hex/1, pg_md5_password/3, pg_encode_startup/3, pg_encode_password/1, pg_encode_query/1, pg_encode_terminate/0, pg_encode_copy_fail/1, pg_encode_auth_ok/0, pg_encode_auth_cleartext/0, pg_encode_auth_md5/1, pg_encode_param_status/2, pg_encode_backend_key/2, pg_encode_ready/1, pg_encode_row_desc/1, pg_encode_data_row/1, pg_encode_cmd_complete/1, pg_encode_error/1, pg_decode_msg_at/2, pg_decode_msg/1, pg_error_message/1, pg_connect/6, pg_query/2, pg_close/1]).
+-export([pg_protocol_v3/0, pg_max_msg_len/0, pg_max_cols/0, pg_max_rows/0, pg_max_result_bytes/0, pg_max_startup_msgs/0, pg_max_query_msgs/0, pg_max_startup_len/0, pg_max_err_fields/0, pg_max_timeout_ms/0, pg_md5_hex/1, pg_md5_password/3, pg_encode_startup/3, pg_encode_password/1, pg_encode_query/1, pg_encode_terminate/0, pg_encode_copy_fail/1, pg_encode_auth_ok/0, pg_encode_auth_cleartext/0, pg_encode_auth_md5/1, pg_encode_param_status/2, pg_encode_backend_key/2, pg_encode_ready/1, pg_encode_row_desc/1, pg_encode_data_row/1, pg_encode_cmd_complete/1, pg_encode_error/1, pg_decode_msg_at/2, pg_decode_msg/1, pg_error_message/1, pg_connect/6, pg_query/2, pg_close/1]).
 
 %% Metadata describing one column from a PostgreSQL RowDescription message.
 -record(pgcoldesc, {name, table_oid, attr_num, type_oid, type_size, type_mod, fmt_code}).
@@ -66,6 +66,11 @@ pg_max_query_msgs() ->
 % -spec pg_max_startup_len() -> integer().
 pg_max_startup_len() ->
     10000.
+
+%% Maximum field pairs accepted in a single ErrorResponse or NoticeResponse message.
+% -spec pg_max_err_fields() -> integer().
+pg_max_err_fields() ->
+    256.
 
 %% Largest accepted per-request timeout-ms for PostgreSQL connections (1 hour); timeouts must be >= 1.
 % -spec pg_max_timeout_ms() -> integer().
@@ -486,18 +491,42 @@ i32_p(V) ->
 u32_p(V) ->
     ((V >= 0) andalso (V =< 4294967295)).
 
-%% Validate (key . val) startup parameters: non-empty NUL-free keys (an empty key would end the
-%% parameter list early) and NUL-free values.
+%% Validate extra startup parameters: reject empty keys, NUL bytes, and keys overriding user/database.
 % local
-% -spec startup_params_ok_p(list({string(), string()})) -> boolean().
-startup_params_ok_p(Ps) ->
+% -spec extra_startup_params_ok_p(list({string(), string()}), boolean()) -> boolean().
+extra_startup_params_ok_p(Ps, HasDb) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> true;
-        false -> case ((al_len(al_car(al_car(Ps))) =:= 0) orelse
-            al_truthy(has_nul(al_car(al_car(Ps)))) orelse
-            al_truthy(has_nul(al_cdr(al_car(Ps))))) of
-            true -> nil;
-            false -> startup_params_ok_p(al_cdr(Ps))
+        false ->
+            K = al_car(al_car(Ps)),
+            V = al_cdr(al_car(Ps)),
+            case ((al_len(K) =:= 0) orelse al_truthy(has_nul(K)) orelse al_truthy(has_nul(V))) of
+                true -> nil;
+                false -> case (K =:= "user") of
+                    true -> nil;
+                    false -> case (al_truthy(HasDb) andalso (K =:= "database")) of
+                        true -> nil;
+                        false -> extra_startup_params_ok_p(al_cdr(Ps), HasDb)
+                    end
+                end
+            end
+    end.
+
+%% Compute exact wire size of startup parameters, stopping early once acc exceeds limit.
+% local
+% -spec startup_params_size(list({string(), string()}), integer(), integer()) -> integer().
+startup_params_size(Ps, Acc, Limit) ->
+    case (Acc > Limit) of
+        true -> Acc;
+        false -> case (Ps =:= nil orelse Ps =:= []) of
+            true -> Acc;
+            false -> Kv = al_car(Ps),
+            Klen = al_len(al_car(Kv)),
+            Vlen = al_len(al_cdr(Kv)),
+            case ((Klen > Limit) orelse (Vlen > Limit)) of
+                true -> al_wrap((Limit + 1));
+                false -> startup_params_size(al_cdr(Ps), al_wrap((al_wrap((al_wrap((Acc + Klen)) + Vlen)) + 2)), Limit)
+            end
         end
     end.
 
@@ -516,22 +545,27 @@ encode_startup_params(Ps, Acc) ->
     end.
 
 %% Encode a PostgreSQL v3.0 StartupMessage frame (int32 len + int32 version + params + NUL), failing
-%% closed on an empty user, any NUL byte, an empty parameter key, or a frame above PG-MAX-STARTUP-LEN.
+%% closed on an empty user, NUL bytes, empty/override parameter keys, or frames above PG-MAX-STARTUP-LEN.
 % -spec pg_encode_startup(string(), string(), list({string(), string()})) -> result(string(), string()).
 pg_encode_startup(User, Database, Params) ->
-    Base = al_cons(al_cons("user", User), case (al_len(Database) > 0) of
+    HasDb = (al_len(Database) > 0),
+    case (al_len(User) =:= 0) of
+        true -> err("protocol: empty Postgres user");
+        false -> case (al_truthy(has_nul(User)) orelse al_truthy(has_nul(Database))) of
+            true -> err("protocol: NUL byte in Postgres user or database");
+            false -> case (not al_truthy(extra_startup_params_ok_p(Params, HasDb))) of
+                true -> err("protocol: invalid, NUL, or reserved key in Postgres startup parameters");
+                false -> Base = al_cons(al_cons("user", User), case al_truthy(HasDb) of
     true -> al_cons(al_cons("database", Database), Params);
     false -> Params
 end),
-    case (al_len(User) =:= 0) of
-        true -> err("protocol: empty Postgres user");
-        false -> case (not al_truthy(startup_params_ok_p(Base))) of
-            true -> err("protocol: NUL byte or empty key in Postgres startup parameters");
-            false -> Pbytes = (encode_startup_params(Base, nil) ++ bytes_byte(0)),
-            Total = al_wrap((8 + al_len(Pbytes))),
-            case (Total > 10000) of
-                true -> err("limit: Postgres StartupMessage exceeds 10000 bytes");
-                false -> ok(bytes_concat([encode_i32_be(Total), encode_i32_be(196608), Pbytes]))
+                Total = startup_params_size(Base, 9, 10000),
+                case (Total > 10000) of
+                    true -> err("limit: Postgres StartupMessage exceeds 10000 bytes");
+                    false ->
+                        Pbytes = (encode_startup_params(Base, nil) ++ bytes_byte(0)),
+                        ok(bytes_concat([encode_i32_be(Total), encode_i32_be(196608), Pbytes]))
+                end
             end
         end
     end.
@@ -643,10 +677,14 @@ col_descs_measure(Cols, Cnt, Blen) ->
                 al_truthy(i32_p(pgcoldesc_type_mod(C))) andalso
                 al_truthy(i16_p(pgcoldesc_fmt_code(C)))) of
                 true ->
+                    Nlen = al_len(pgcoldesc_name(C)),
                     col_descs_measure(
                         al_cdr(Cols),
                         al_wrap((Cnt + 1)),
-                        al_wrap((Blen + al_wrap((al_len(pgcoldesc_name(C)) + 19))))
+                        case ((Blen > 16777212) orelse (Nlen > 16777212)) of
+                            true -> 16777213;
+                            false -> al_wrap((Blen + al_wrap((Nlen + 19))))
+                        end
                     );
                 false -> al_cons(-1, 0)
             end
@@ -700,13 +738,17 @@ data_row_measure(Fields, Cnt, Blen) ->
         false -> case (Fields =:= nil orelse Fields =:= []) of
             true -> al_cons(Cnt, Blen);
             false -> F = al_car(Fields),
+            Flen = case (F =:= nil orelse F =:= []) of
+                true -> 0;
+                false -> al_len(F)
+            end,
             data_row_measure(
                 al_cdr(Fields),
                 al_wrap((Cnt + 1)),
-                al_wrap((Blen + al_wrap((4 + case (F =:= nil orelse F =:= []) of
-                    true -> 0;
-                    false -> al_len(F)
-                end))))
+                case ((Blen > 16777212) orelse (Flen > 16777212)) of
+                    true -> 16777213;
+                    false -> al_wrap((Blen + al_wrap((4 + Flen))))
+                end
             )
         end
     end.
@@ -758,6 +800,22 @@ err_fields_ok_p(Fields) ->
         end
     end.
 
+%% Compute exact ErrorResponse body byte length, stopping early once acc exceeds limit.
+% local
+% -spec err_fields_body_size(list({integer(), string()}), integer(), integer()) -> integer().
+err_fields_body_size(Fields, Acc, Limit) ->
+    case (Acc > Limit) of
+        true -> Acc;
+        false -> case (Fields =:= nil orelse Fields =:= []) of
+            true -> Acc;
+            false -> Vlen = al_len(al_cdr(al_car(Fields))),
+            case (Vlen > Limit) of
+                true -> al_wrap((Limit + 1));
+                false -> err_fields_body_size(al_cdr(Fields), al_wrap((al_wrap((Acc + 2)) + Vlen)), Limit)
+            end
+        end
+    end.
+
 %% Encode error/notice field pairs followed by a terminating NUL byte.
 % local
 % -spec encode_err_fields(list({integer(), string()}), list(string())) -> string().
@@ -772,12 +830,18 @@ encode_err_fields(Fields, Acc) ->
             )
     end.
 
-%% Encode a backend ErrorResponse ('E') message from (field-code . text) pairs.
+%% Encode a backend ErrorResponse ('E') message from at most PG-MAX-ERR-FIELDS (code . text) pairs.
 % -spec pg_encode_error(list({integer(), string()})) -> result(string(), string()).
 pg_encode_error(Fields) ->
-    case al_truthy(err_fields_ok_p(Fields)) of
-        true -> encode_tagged_msg(69, encode_err_fields(Fields, nil));
-        false -> err("protocol: invalid ErrorResponse field code or NUL in text")
+    case (al_len(Fields) > 256) of
+        true -> err("limit: ErrorResponse exceeds 256 fields");
+        false -> case (not al_truthy(err_fields_ok_p(Fields))) of
+            true -> err("protocol: invalid ErrorResponse field code or NUL in text");
+            false -> case (err_fields_body_size(Fields, 1, 16777212) > 16777212) of
+                true -> err("limit: Postgres message body exceeds 16 MiB");
+                false -> encode_tagged_msg(69, encode_err_fields(Fields, nil))
+            end
+        end
     end.
 
 %% Read a NUL-terminated C-string starting at pos within [pos, end), returning (Ok (cons str next-pos)).
@@ -860,27 +924,33 @@ decode_data_row_fields(Buf, Pos, End, Rem, Acc) ->
         end
     end.
 
-%% Decode (code . text) pairs from an ErrorResponse or NoticeResponse body whose terminating NUL
-%% must be its last byte.
+%% Decode at most PG-MAX-ERR-FIELDS (code . text) pairs from an ErrorResponse or NoticeResponse body.
 % local
-% -spec decode_err_fields(string(), integer(), integer(), list({integer(), string()})) -> result(list({integer(), string()}), string()).
-decode_err_fields(Buf, Pos, End, Acc) ->
+% -spec decode_err_fields(string(), integer(), integer(), integer(), list({integer(), string()})) -> result(list({integer(), string()}), string()).
+decode_err_fields(Buf, Pos, End, Count, Acc) ->
     case (Pos >= End) of
         true -> err("protocol: ErrorResponse missing terminating NUL byte");
         false ->
             Code = al_at(Buf, Pos),
             case (Code =:= 0) of
-                true ->
-                    case (al_wrap((Pos + 1)) =:= End) of
-                        true -> ok(lists:reverse(Acc));
-                        false -> err("protocol: trailing bytes in ErrorResponse")
-                    end;
-                false ->
-                    case read_cstr(Buf, al_wrap((Pos + 1)), End) of
+                true -> case (al_wrap((Pos + 1)) =:= End) of
+                    true -> ok(lists:reverse(Acc));
+                    false -> err("protocol: trailing bytes in ErrorResponse")
+                end;
+                false -> case (Count >= 256) of
+                    true -> err("limit: ErrorResponse exceeds 256 fields");
+                    false -> case read_cstr(Buf, al_wrap((Pos + 1)), End) of
                         _ -> err(e);
-                        _ -> decode_err_fields(Buf, al_cdr(sp), End, al_cons(al_cons(Code, al_car(sp)), Acc));
+                        _ -> decode_err_fields(
+                            Buf,
+                            al_cdr(sp),
+                            End,
+                            al_wrap((Count + 1)),
+                            al_cons(al_cons(Code, al_car(sp)), Acc)
+                        );
                         _ -> nil
                     end
+                end
             end
     end.
 
@@ -992,13 +1062,13 @@ decode_pg_body(Tag, Buf, Bstart, Bend) ->
                                         false -> err("protocol: EmptyQueryResponse must be empty")
                                     end;
                                     false -> case (Tag =:= 69) of
-                                        true -> case decode_err_fields(Buf, Bstart, Bend, nil) of
+                                        true -> case decode_err_fields(Buf, Bstart, Bend, 0, nil) of
                                             _ -> err(e);
                                             _ -> ok({pgerrorresp, fs});
                                             _ -> nil
                                         end;
                                         false -> case (Tag =:= 78) of
-                                            true -> case decode_err_fields(Buf, Bstart, Bend, nil) of
+                                            true -> case decode_err_fields(Buf, Bstart, Bend, 0, nil) of
                                                 _ -> err(e);
                                                 _ -> ok({pgnoticeresp, fs});
                                                 _ -> nil
@@ -1068,10 +1138,15 @@ find_err_field(Fields, Code) ->
             end
     end.
 
-%% Format a PostgreSQL ErrorResponse field list into a human-readable diagnostic string.
+%% Format a PostgreSQL ErrorResponse field list into a human-readable diagnostic string, falling back
+%% to the non-localized 'V' severity field when localized 'S' is absent.
 % -spec pg_error_message(list({integer(), string()})) -> string().
 pg_error_message(Fields) ->
-    Sev = find_err_field(Fields, 83),
+    SevS = find_err_field(Fields, 83),
+    Sev = case (SevS =:= nil orelse SevS =:= []) of
+        true -> find_err_field(Fields, 86);
+        false -> SevS
+    end,
     Sqlstate = find_err_field(Fields, 67),
     Msg = find_err_field(Fields, 77),
     (case (Sev =:= nil orelse Sev =:= []) of
@@ -1282,11 +1357,16 @@ end of
                 false -> err("protocol: BackendKeyData before AuthenticationOk")
             end;
             {pgerrorresp, Fs} -> err(pg_error_message(Fs));
+            {pgnoticeresp, _} -> pg_startup_loop(Fd, Nbuf, User, Password, Deadline, Bpid, Bsec, Params, Next, AuthSt);
             {pgreadyforquery, _} -> case (AuthSt =:= 2) of
                 true -> ok(make_pgstartupstate(Bpid, Bsec, lists:reverse(Params), cur_rest(Nbuf)));
                 false -> err("auth: ReadyForQuery before AuthenticationOk")
             end;
-            _ -> pg_startup_loop(Fd, Nbuf, User, Password, Deadline, Bpid, Bsec, Params, Next, AuthSt)
+            {pgunknown, Utag, _} -> case (Utag =:= 118) of
+                true -> pg_startup_loop(Fd, Nbuf, User, Password, Deadline, Bpid, Bsec, Params, Next, AuthSt);
+                false -> err("protocol: unexpected backend message during Postgres startup")
+            end;
+            _ -> err("protocol: unexpected backend message during Postgres startup")
         end;
         _ -> nil
     end.
@@ -1310,14 +1390,13 @@ row_bytes(Fs, Acc) ->
 
 %% Collect RowDescription, DataRow*, CommandComplete, and ErrorResponse until ReadyForQuery.
 %% Rows of a multi-statement query are concatenated (cols and tag come from the last statement).
-%% Results are bounded by PG-MAX-ROWS rows, PG-MAX-RESULT-BYTES payload bytes, and PG-MAX-QUERY-MSGS
-%% other messages. One CopyIn/CopyBoth request is refused with CopyFail; CopyOut (COPY TO STDOUT),
-%% stray CopyData/CopyDone, or a repeated CopyIn fail closed. If the server closes the socket after an
-%% ErrorResponse (e.g. FATAL), that diagnostic is kept in the returned error.
+%% Each DataRow must match the active RowDescription column count. Results are bounded by PG-MAX-ROWS,
+%% PG-MAX-RESULT-BYTES, and PG-MAX-QUERY-MSGS. One CopyIn/CopyBoth request is refused with CopyFail;
+%% CopyOut, stray CopyData/CopyDone, or repeated CopyIn fail closed.
 % local
 % !caps: !io
-% -spec pg_query_loop(integer(), {string(), integer()}, integer(), list(pgcoldesc()), list(list(string() | nil)), integer(), integer(), string(), string() | nil, integer(), boolean()) -> result({result(pgqueryresult(), string()), {string(), integer()}}, string()).
-pg_query_loop(Fd, Cur, Deadline, Cols, Rows, Nrows, Nbytes, Tag, ErrMsg, Steps, CopyFailed) ->
+% -spec pg_query_loop(integer(), {string(), integer()}, integer(), list(pgcoldesc()), boolean(), integer(), list(list(string() | nil)), integer(), integer(), string(), string() | nil, integer(), boolean()) -> result({result(pgqueryresult(), string()), {string(), integer()}}, string()).
+pg_query_loop(Fd, Cur, Deadline, Cols, HasRd, Ncols, Rows, Nrows, Nbytes, Tag, ErrMsg, Steps, CopyFailed) ->
     case case (Steps >= 65536) of
     true -> err("limit: Postgres query exceeded 65536 non-DataRow messages");
     false -> read_one_pg_msg(Fd, Cur, Deadline)
@@ -1330,39 +1409,64 @@ end of
         Nbuf = al_cdr(p),
         Next = al_wrap((Steps + 1)),
         case Msg of
-            {pgrowdesc, Cs} -> pg_query_loop(Fd, Nbuf, Deadline, Cs, Rows, Nrows, Nbytes, Tag, ErrMsg, Next, CopyFailed);
-            {pgdatarow, Fs} -> Nb = row_bytes(Fs, Nbytes),
-            case (Nrows >= 100000) of
-                true -> err("limit: Postgres query result exceeded 100000 rows");
-                false -> case (Nb > 67108864) of
-                    true -> err("limit: Postgres query result exceeded 64 MiB");
-                    false -> pg_query_loop(
-                        Fd,
-                        Nbuf,
-                        Deadline,
-                        Cols,
-                        al_cons(Fs, Rows),
-                        al_wrap((Nrows + 1)),
-                        Nb,
-                        Tag,
-                        ErrMsg,
-                        Steps,
-                        CopyFailed
-                    )
-                end
-            end;
-            {pgcmdcomplete, Ctag} -> pg_query_loop(Fd, Nbuf, Deadline, Cols, Rows, Nrows, Nbytes, Ctag, ErrMsg, Next, CopyFailed);
-            {pgemptyquery} -> pg_query_loop(Fd, Nbuf, Deadline, Cols, Rows, Nrows, Nbytes, "", ErrMsg, Next, CopyFailed);
-            {pgerrorresp, Fs_1} -> pg_query_loop(
+            {pgrowdesc, Cs} -> pg_query_loop(
                 Fd,
                 Nbuf,
                 Deadline,
-                Cols,
+                Cs,
+                true,
+                al_len(Cs),
                 Rows,
                 Nrows,
                 Nbytes,
                 Tag,
-                pg_error_message(Fs_1),
+                ErrMsg,
+                Next,
+                CopyFailed
+            );
+            {pgdatarow, Fs} -> Nb = row_bytes(Fs, Nbytes),
+            case ((not al_truthy(HasRd)) orelse (not (al_len(Fs) =:= Ncols))) of
+                true -> err("protocol: DataRow column count does not match RowDescription");
+                false -> case (Nrows >= 100000) of
+                    true -> err("limit: Postgres query result exceeded 100000 rows");
+                    false -> case (Nb > 67108864) of
+                        true -> err("limit: Postgres query result exceeded 64 MiB");
+                        false -> pg_query_loop(
+                            Fd,
+                            Nbuf,
+                            Deadline,
+                            Cols,
+                            HasRd,
+                            Ncols,
+                            al_cons(Fs, Rows),
+                            al_wrap((Nrows + 1)),
+                            Nb,
+                            Tag,
+                            ErrMsg,
+                            Steps,
+                            CopyFailed
+                        )
+                    end
+                end
+            end;
+            {pgcmdcomplete, Ctag} -> pg_query_loop(Fd, Nbuf, Deadline, Cols, nil, 0, Rows, Nrows, Nbytes, Ctag, ErrMsg, Next, CopyFailed);
+            {pgemptyquery} -> pg_query_loop(Fd, Nbuf, Deadline, Cols, nil, 0, Rows, Nrows, Nbytes, "", ErrMsg, Next, CopyFailed);
+            {pgerrorresp, Fs_1} -> FirstErr = case (ErrMsg =:= nil orelse ErrMsg =:= []) of
+                true -> pg_error_message(Fs_1);
+                false -> ErrMsg
+            end,
+            pg_query_loop(
+                Fd,
+                Nbuf,
+                Deadline,
+                Cols,
+                nil,
+                0,
+                Rows,
+                Nrows,
+                Nbytes,
+                Tag,
+                FirstErr,
                 Next,
                 CopyFailed
             );
@@ -1374,7 +1478,7 @@ end of
                 true -> case al_truthy(CopyFailed) of
                     true -> err("protocol: repeated CopyInResponse after CopyFail");
                     false -> case al_truthy(write_msg(Fd, pg_encode_copy_fail("COPY is not supported by acr_pg"), Deadline)) of
-                        true -> pg_query_loop(Fd, Nbuf, Deadline, Cols, Rows, Nrows, Nbytes, Tag, ErrMsg, Next, true);
+                        true -> pg_query_loop(Fd, Nbuf, Deadline, Cols, HasRd, Ncols, Rows, Nrows, Nbytes, Tag, ErrMsg, Next, true);
                         false -> err("io: failed sending CopyFail")
                     end
                 end;
@@ -1382,11 +1486,39 @@ end of
                     true -> err("protocol: COPY TO STDOUT (CopyOutResponse) is not supported by acr_pg");
                     false -> case ((Utag =:= 100) orelse (Utag =:= 99)) of
                         true -> err("protocol: unexpected CopyData/CopyDone outside COPY");
-                        false -> pg_query_loop(Fd, Nbuf, Deadline, Cols, Rows, Nrows, Nbytes, Tag, ErrMsg, Next, CopyFailed)
+                        false -> pg_query_loop(
+                            Fd,
+                            Nbuf,
+                            Deadline,
+                            Cols,
+                            HasRd,
+                            Ncols,
+                            Rows,
+                            Nrows,
+                            Nbytes,
+                            Tag,
+                            ErrMsg,
+                            Next,
+                            CopyFailed
+                        )
                     end
                 end
             end;
-            _ -> pg_query_loop(Fd, Nbuf, Deadline, Cols, Rows, Nrows, Nbytes, Tag, ErrMsg, Next, CopyFailed)
+            _ -> pg_query_loop(
+                Fd,
+                Nbuf,
+                Deadline,
+                Cols,
+                HasRd,
+                Ncols,
+                Rows,
+                Nrows,
+                Nbytes,
+                Tag,
+                ErrMsg,
+                Next,
+                CopyFailed
+            )
         end;
         _ -> nil
     end.
@@ -1398,28 +1530,32 @@ end of
 % -spec pg_conn_loop(integer(), string(), integer(), boolean()) -> atom().
 pg_conn_loop(Fd, Buf, TimeoutMs, Closed) ->
     receive
-        {pgreqquery, Reply, Ref, Sql} -> Deadline = deadline_after(TimeoutMs),
-        Wire = pg_encode_query(Sql),
-        case al_truthy(Closed) of
-            true -> (Reply ! {pgqueryreply, Ref, err("io: Postgres connection closed")}),
-            pg_conn_loop(Fd, Buf, TimeoutMs, true);
-            false -> case al_truthy(is_err_p(Wire)) of
-                true -> (Reply ! {pgqueryreply, Ref, err("protocol: NUL byte in Postgres simple-query SQL")}),
-                pg_conn_loop(Fd, Buf, TimeoutMs, nil);
-                false -> case (not al_truthy(write_msg(Fd, Wire, Deadline))) of
-                    true -> acr_net:acr_tcp_close(Fd),
-                    (Reply ! {pgqueryreply, Ref, err("io: failed writing Query message")}),
-                    pg_conn_loop(Fd, "", TimeoutMs, true);
-                    false -> case pg_query_loop(Fd, al_cons(Buf, 0), Deadline, nil, nil, 0, 0, "", nil, 0, nil) of
-                        _ -> (Reply ! {pgqueryreply, Ref, al_car(p)}),
-                        pg_conn_loop(Fd, cur_rest(al_cdr(p)), TimeoutMs, nil);
-                        _ -> acr_net:acr_tcp_close(Fd),
-                        (Reply ! {pgqueryreply, Ref, err(e)}),
-                        pg_conn_loop(Fd, "", TimeoutMs, true);
-                        _ -> nil
-                    end
+        {pgreqquery, Reply, Ref, Sql} -> case al_truthy(Closed) of
+            true ->
+                (Reply ! {pgqueryreply, Ref, err("io: Postgres connection closed")}),
+                pg_conn_loop(Fd, Buf, TimeoutMs, true);
+            false ->
+                case pg_encode_query(Sql) of
+                    _ -> (Reply ! {pgqueryreply, Ref, err(e)}),
+                    pg_conn_loop(Fd, Buf, TimeoutMs, nil);
+                    _ -> Deadline = deadline_after(TimeoutMs),
+                    case (not al_truthy(tcp_write_all(Fd, wbytes, Deadline))) of
+                        true ->
+                            acr_net:acr_tcp_close(Fd),
+                            (Reply ! {pgqueryreply, Ref, err("io: failed writing Query message")}),
+                            pg_conn_loop(Fd, "", TimeoutMs, true);
+                        false ->
+                            case pg_query_loop(Fd, al_cons(Buf, 0), Deadline, nil, nil, 0, nil, 0, 0, "", nil, 0, nil) of
+                                _ -> (Reply ! {pgqueryreply, Ref, al_car(p)}),
+                                pg_conn_loop(Fd, cur_rest(al_cdr(p)), TimeoutMs, nil);
+                                _ -> acr_net:acr_tcp_close(Fd),
+                                (Reply ! {pgqueryreply, Ref, err(e)}),
+                                pg_conn_loop(Fd, "", TimeoutMs, true);
+                                _ -> nil
+                            end
+                    end;
+                    _ -> nil
                 end
-            end
         end;
         {pgreqclose, Reply_1, Ref_1} -> case (not al_truthy(Closed)) of
             true ->
@@ -1513,8 +1649,9 @@ drain_pg_replies() ->
 pg_query(Conn, Sql) ->
     case al_truthy(has_nul(Sql)) of
         true -> err("protocol: NUL byte in Postgres simple-query SQL");
-        false ->
-            drain_pg_replies(),
+        false -> case (al_len(Sql) > 16777211) of
+            true -> err("limit: Postgres message body exceeds 16 MiB");
+            false -> drain_pg_replies(),
             Actor = pgconn_actor(Conn),
             Ref = fresh_ref(),
             Wait = reply_wait_ms(Conn),
@@ -1524,6 +1661,7 @@ pg_query(Conn, Sql) ->
             after Wait ->
                 err("io: pg-query actor reply timeout")
             end
+        end
     end.
 
 %% Send PostgreSQL Terminate ('X'), close the TCP socket, and stop the connection actor.

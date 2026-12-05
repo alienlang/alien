@@ -1,13 +1,23 @@
 #!/usr/bin/env alien-run
 ;;; tests/multi_target/android_ndk_test.aln -- Android NDK (aarch64-linux-android, x86-64-linux-android) suite
-;;; Builds --lib ELF64 objects for both Android triples from the repo root and audits them with llvm-readobj,
+;;; Part 1 builds --lib ELF64 objects for both Android triples from the repo root and audits them with llvm-readobj,
 ;;; llvm-objdump and llvm-nm: machine type, .note.GNU-stack, no text relocation that would force TEXTREL in a
 ;;; shared library, zero glibc-only symbols, zero gs:/FSGSBASE/arch_prctl on x86-64 Android (seccomp-safe TC),
-;;; fail-closed !exec / !actors / !jit, and a generated C99 JNI bridge checked with
-;;; clang --target=aarch64-linux-android26 -fsyntax-only against a minimal local jni.h.
-;;; Every optional tool is preflighted; a missing one prints [SKIP] and never counts as a pass.
+;;; fail-closed !exec / !actors / !jit, and a generated C99 JNI bridge syntax check against a minimal local jni.h.
+;;; Part 2 runs when an Android NDK is found (ANDROID_NDK_HOME, ANDROID_NDK_ROOT, ANDROID_NDK or a well-known
+;;; install directory): it links real Bionic shared libraries (libalien_jni_test.so, -shared -fPIC -llog) and PIE
+;;; executables (android_smoke, android_libhost, android_jnihost, android_dlhost) with NDK clang for API 26 on both ISAs, audits
+;;; them with the NDK llvm tools (every UND symbol resolved by Bionic libc/libm/libdl/liblog, zero GLIBC versions,
+;;; zero TEXTREL, zero TPIDR_EL0 writes / %gs / arch_prctl, pthread_create plus the machine-level start trampoline),
+;;; and runs statically linked Bionic builds of the same objects on this host (x86-64 natively, AArch64 under
+;;; qemu-aarch64), proving several OS threads ran pool tasks and that alien_lib_shutdown joins every Bionic pool
+;;; worker (shutdown 0, back to 1 thread, repeated runs). An x86-64 build host also dlopens the x86-64 Android par
+;;; object linked into a host .so for 3 init/par/shutdown/dlclose cycles. ALIEN_ANDROID_ARTIFACTS=<dir> copies the PIE
+;;; executables and shared libraries there for a live device or emulator run. Every optional tool is preflighted;
+;;; a missing one prints [SKIP] and never counts as a pass.
 
 (import exp.sh :as sh)
+(import exp.str :as s)
 
 ;; Record one check into the (pass fail skip) counters and print PASS or FAIL.
 (def and-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
@@ -63,6 +73,13 @@
 (def and-run ((cmd (list str))) -> (list any) !exec
   (sys-exec cmd ""))
 
+;; Run a command, returning t on exit status 0 (printing the command and its stderr on failure).
+(def and-run-ok ((cmd (list str))) -> bool (!io !exec)
+  (let ((r (sys-exec cmd "")))
+    (if (fx= (nth 0 r) 0)
+      t
+      (progn (print-err (cat "  [CMD] " (str cmd) "\n" (nth 2 r))) nil))))
+
 ;; Strip trailing newlines / carriage returns.
 (def s-trim-nl ((s str)) -> str
   (if (and (fx> (len s) 0) (or (fx= (char-code-at s (fx- (len s) 1)) 10) (fx= (char-code-at s (fx- (len s) 1)) 13)))
@@ -107,8 +124,8 @@
     "(export-c \"alien_android_compute\" and-compute ((n i64)) -> i64)\n"
     "(export-c \"alien_android_stat_ok\" and-stat-ok ((p c-str)) -> i64)\n"))
 
-;; Android --lib source with pure parallelism behind export-c: pmap-vec + par-let, pfold and future/force. Android has
-;; no runtime threads yet, so the pool falls back to running every task on the calling thread (R8 #6).
+;; Android --lib source with pure parallelism behind export-c: pmap-vec + par-let, pfold and future/force. Android
+;; pool workers are Bionic pthreads started through rt_pal_thread_spawn_tc and the machine-level start trampoline.
 (def and-par-src () -> str
   (cat
     "(def and-sq ((n i64)) -> i64 (fx* n n))\n"
@@ -123,8 +140,8 @@
     "(export-c \"and_fold\" and-fold ((n i64)) -> i64)\n"
     "(export-c \"and_fut\" and-fut ((n i64)) -> i64)\n"))
 
-;; C99 host that calls the parallel exports (x86-64 Android objects use tc-r15 and import only pthread symbols, so
-;; they link and run against the build host's libc).
+;; C99 host that calls the parallel exports (x86-64 Android objects use tc-r15 and import only libc / pthread
+;; symbols that glibc also provides, so they link and run against the build host's libc with real pthreads).
 (def and-par-host-c () -> str
   (cat
     "#include <stdio.h>\n#include <stdint.h>\n#include \"and_par.h\"\n"
@@ -141,7 +158,7 @@
     (cat "(def bad-actor () -> i64 !actors\n  (let ((p (spawn (lambda () 1)))) 1))\n"
          "(export-c \"alien_bad_actor\" bad-actor () -> i64)\n")))
 
-;; Minimal local jni.h for the -fsyntax-only JNI bridge check (no NDK on the host).
+;; Minimal local jni.h for the -fsyntax-only JNI bridge check (works without an NDK on the host).
 (def and-local-jni-h () -> str
   (cat
     "#ifndef ALIEN_LOCAL_JNI_H\n#define ALIEN_LOCAL_JNI_H\n#include <stdint.h>\n"
@@ -164,14 +181,329 @@
     "  int64_t r = alien_android_stat_ok(cpath);\n  (*env)->ReleaseStringUTFChars(env, jpath, cpath);\n"
     "  return (jlong)r;\n}\n"))
 
-;; Compile one Android --lib object (optionally emitting the C header), returning t on success.
-(def and-build ((comp str) (tgt str) (src str) (obj str) (hdr str)) -> bool (!io !exec !fs-ro)
-  (let* ((base (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" tgt "--lib" "--file" src "--out-obj" obj))
+;; Compile one Android object (lib-p selects --lib; hdr != "" also emits the C header; extra holds more CLI flags),
+;; returning t on success.
+(def and-build-opts ((comp str) (tgt str) (src str) (obj str) (hdr str) (lib-p bool) (extra (list str))) -> bool
+  (!io !exec !fs-ro)
+  (let* ((base (append (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" tgt)
+                 (append (if lib-p (list "--lib") nil) (append extra (list "--file" src "--out-obj" obj)))))
          (cmd (if (fx> (len hdr) 0) (append base (list "--emit-header" hdr)) base))
          (r (sys-exec cmd "")))
     (if (and (fx= (nth 0 r) 0) (and-nonempty-p obj))
       t
       (progn (print-err (cat "  [CMD] " (str cmd) "\n" (nth 2 r))) nil))))
+
+;; Compile one Android --lib object (optionally emitting the C header), returning t on success.
+(def and-build ((comp str) (tgt str) (src str) (obj str) (hdr str)) -> bool (!io !exec !fs-ro)
+  (and-build-opts comp tgt src obj hdr t nil))
+
+;; ------------------------------------------------------------------------------------------------
+;; Part 2: real Android NDK link, symbol audit and host execution.
+;; ------------------------------------------------------------------------------------------------
+
+;; Well-known NDK install directories probed after the environment variables.
+(def and-ndk-dirs () -> (list str)
+  (list "/tmp/alien-mt2-2db0613c/opt/android-ndk-r27c" "/opt/android-ndk-r27c" "/opt/android-ndk"
+        "/usr/local/lib/android/sdk/ndk/27.2.12479018" "/usr/local/android-ndk"))
+
+;; NDK host toolchain bin directory under root ("" when root has no usable LLVM toolchain).
+(def and-ndk-bin-of ((root str)) -> str !fs-ro
+  (cond
+    ((sh/exec-p (cat root "/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"))
+     (cat root "/toolchains/llvm/prebuilt/linux-x86_64/bin"))
+    ((sh/exec-p (cat root "/toolchains/llvm/prebuilt/darwin-x86_64/bin/clang"))
+     (cat root "/toolchains/llvm/prebuilt/darwin-x86_64/bin"))
+    (t "")))
+
+;; First root among roots with an NDK LLVM toolchain, or "".
+(def and-ndk-first ((roots (list any))) -> str !fs-ro
+  (cond
+    ((null roots) "")
+    ((and (stringp (car roots)) (fx> (len (car roots)) 0) (fx> (len (and-ndk-bin-of (car roots))) 0)) (car roots))
+    (t (and-ndk-first (cdr roots)))))
+
+;; Discover the NDK root: ANDROID_NDK_HOME, ANDROID_NDK_ROOT, ANDROID_NDK, then the well-known directories.
+(def and-ndk-root () -> str (!fs-ro !exec)
+  (and-ndk-first
+    (append (list (sh/getenv "ANDROID_NDK_HOME") (sh/getenv "ANDROID_NDK_ROOT") (sh/getenv "ANDROID_NDK"))
+      (and-ndk-dirs))))
+
+;; Last whitespace-separated token of each non-blank line of llvm-nm output (the symbol name, version suffix
+;; after "@" stripped), consed onto acc in reverse line order.
+(def and-nm-loop ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    acc
+    (let* ((toks (s/split-ws (car lines)))
+           (nm0 (if (null toks) "" (car (reverse toks))))
+           (at-i (s/index-of nm0 "@"))
+           (nm1 (if (fx> at-i 0) (sub nm0 0 at-i) nm0)))
+      (and-nm-loop (cdr lines) (if (fx> (len nm1) 0) (cons nm1 acc) acc)))))
+
+;; Symbol names of llvm-nm output text.
+(def and-nm-names ((out str)) -> (list str)
+  (and-nm-loop (s/split-lines out) nil))
+
+;; Insert every name of names into m.
+(def and-put-all ((m (map str bool)) (names (list str))) -> (map str bool)
+  (if (null names) m (and-put-all (put m (car names) t) (cdr names))))
+
+;; Map of every dynamic symbol defined by the shared libraries libs.
+(def and-defined-set ((nm str) (libs (list str)) (acc (map str bool))) -> (map str bool) !exec
+  (if (null libs)
+    acc
+    (and-defined-set nm (cdr libs)
+      (and-put-all acc (and-nm-names (nth 1 (and-run (list nm "-D" "--defined-only" (car libs)))))))))
+
+;; Names among names missing from defs.
+(def and-missing ((names (list str)) (defs (map str bool)) (acc (list str))) -> (list str)
+  (cond
+    ((null names) acc)
+    ((has defs (car names)) (and-missing (cdr names) defs acc))
+    (t (and-missing (cdr names) defs (cons (car names) acc)))))
+
+;; Lines of llvm-nm --undefined-only output that are strong references (weak "w" / "v" references bind to NULL
+;; when no library defines them, e.g. compiler-rt's optional memfd_create probe, so they need no provider).
+(def and-strong-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((toks (s/split-ws (car lines)))
+           (weak (and (not (null toks)) (or (equal (car toks) "w") (equal (car toks) "v")))))
+      (and-strong-lines (cdr lines) (if weak acc (cons (car lines) acc))))))
+
+;; Strong undefined dynamic symbols of an ELF file that no library in defs provides (nil when all are resolved).
+(def and-unresolved ((nm str) (elf str) (defs (map str bool))) -> (list str) !exec
+  (let ((lines (s/split-lines (nth 1 (and-run (list nm "-D" "--undefined-only" elf))))))
+    (and-missing (and-nm-loop (and-strong-lines lines nil) nil) defs nil)))
+
+;; Copy every file of files into dir.
+(def and-copy-all ((files (list str)) (dir str)) -> bool !exec
+  (cond
+    ((null files) t)
+    ((sh/cp-file (car files) (cat dir "/" (sh/basename (car files)))) (and-copy-all (cdr files) dir))
+    (t nil)))
+
+;; Body text of the disassembly of function fname inside objdump output dis ("" when absent).
+(def and-fn-dis ((dis str) (fname str)) -> str
+  (let ((i (string-find dis (cat "<" fname ">:") 0)))
+    (if (fx< i 0)
+      ""
+      (let ((e (string-find dis "\n\n" i)))
+        (sub dis i (if (fx< e 0) (len dis) e))))))
+
+;; Per-ISA build products: (isa-tag clang-target static-target alien-target dir).
+(def and-isas () -> (list (list str))
+  (list (list "arm64" "aarch64-linux-android26" "aarch64-linux-android29" "aarch64-linux-android")
+        (list "x64" "x86_64-linux-android26" "x86_64-linux-android26" "x86-64-linux-android")))
+
+;; Fixture path under tests/multi_target/android.
+(def and-fx ((name str)) -> str
+  (cat "tests/multi_target/android/" name))
+
+;; Compile the smoke (--gc-size 1 MiB) and --lib fixture objects of one ISA into dir; t on success.
+(def and-ndk-objs ((comp str) (isa (list str)) (dir str) (hdr str)) -> bool (!io !exec !fs-ro)
+  (and (and-build-opts comp (nth 3 isa) (and-fx "smoke.aln") (cat dir "/smoke.o") "" nil (list "--gc-size" "1048576"))
+       (and-build-opts comp (nth 3 isa) (and-fx "lib.aln") (cat dir "/lib.o") hdr t nil)))
+
+;; Link the Bionic API 26 shared library and PIE executables (android_dlhost dlopens the .so) of one ISA in dir with NDK clang (16 KiB-aligned LOAD
+;; segments, so they also load on 16 KiB page-size Android 15 devices); t on success.
+(def and-ndk-link ((clang str) (isa (list str)) (dir str) (inc str)) -> bool (!io !exec)
+  (let* ((tg (cat "--target=" (nth 1 isa)))
+         (w (list "-O2" "-Wall" "-Wextra" "-Werror" "-Wl,-z,max-page-size=16384" "-I" inc))
+         (so (cat dir "/libalien_jni_test.so")))
+    (and (and-run-ok (append (list clang tg "-shared" "-fPIC" "-Wl,-z,defs" "-Wl,--no-undefined"
+                                   "-Wl,-soname,libalien_jni_test.so")
+                       (append w (list (and-fx "jni_bridge.c") (cat dir "/lib.o") "-llog" "-o" so))))
+         (and-run-ok (append (list clang tg "-fPIE" "-pie")
+                       (append w (list (and-fx "smoke_ffi.c") (cat dir "/smoke.o")
+                                       "-o" (cat dir "/android_smoke_" (nth 0 isa))))))
+         (and-run-ok (append (list clang tg "-fPIE" "-pie")
+                       (append w (list (and-fx "lib_host.c") (cat dir "/lib.o")
+                                       "-o" (cat dir "/android_libhost_" (nth 0 isa))))))
+         (and-run-ok (append (list clang tg "-fPIE" "-pie")
+                       (append w (list (and-fx "jni_host.c") so "-Wl,-rpath,$ORIGIN"
+                                       "-o" (cat dir "/android_jnihost_" (nth 0 isa))))))
+         (and-run-ok (append (list clang tg "-fPIE" "-pie")
+                       (append w (list (and-fx "dl_host.c") "-ldl"
+                                       "-o" (cat dir "/android_dlhost_" (nth 0 isa)))))))))
+
+;; Link statically linked Bionic builds of the three executables for a host run (AArch64 uses API 29, whose
+;; crtbegin_static aligns the TLS segment to the 64 bytes arm64 Bionic requires; the objects are identical).
+(def and-ndk-link-static ((clang str) (isa (list str)) (dir str) (inc str)) -> bool (!io !exec)
+  (let ((tg (cat "--target=" (nth 2 isa)))
+        (w (list "-O2" "-static" "-I" inc)))
+    (and (and-run-ok (append (list clang tg)
+                       (append w (list (and-fx "smoke_ffi.c") (cat dir "/smoke.o") "-o" (cat dir "/static_smoke")))))
+         (and-run-ok (append (list clang tg)
+                       (append w (list (and-fx "lib_host.c") (cat dir "/lib.o") "-o" (cat dir "/static_libhost")))))
+         (and-run-ok (append (list clang tg)
+                       (append w (list (and-fx "jni_host.c") (and-fx "jni_bridge.c") (and-fx "log_stub.c")
+                                       (cat dir "/lib.o") "-o" (cat dir "/static_jnihost"))))))))
+
+;; The linked ELF files of one ISA in dir.
+(def and-ndk-elfs ((isa (list str)) (dir str)) -> (list str)
+  (list (cat dir "/libalien_jni_test.so") (cat dir "/android_smoke_" (nth 0 isa))
+        (cat dir "/android_libhost_" (nth 0 isa)) (cat dir "/android_jnihost_" (nth 0 isa))
+        (cat dir "/android_dlhost_" (nth 0 isa))))
+
+;; True when no ELF in elfs has a DT_TEXTREL entry or DF_TEXTREL flag.
+(def and-no-textrel ((ro str) (elfs (list str))) -> bool !exec
+  (cond
+    ((null elfs) t)
+    ((and-has-p (nth 1 (and-run (list ro "--dynamic-table" (car elfs)))) "TEXTREL") nil)
+    (t (and-no-textrel ro (cdr elfs)))))
+
+;; True when no ELF in elfs has a writable+executable LOAD segment or a PT_TLS segment (the Android linker rejects
+;; W+E segments for API >= 26 and arm64 executables with an under-aligned TLS segment).
+(def and-no-wx-tls ((ro str) (elfs (list str))) -> bool !exec
+  (cond
+    ((null elfs) t)
+    ((let ((ph (nth 1 (and-run (list (cat (sh/dirname ro) "/llvm-readelf") "-l" (car elfs))))))
+       (or (not (and-has-p ph "LOAD")) (and-has-p ph "RWE") (and-has-p ph "\n  TLS")))
+     nil)
+    (t (and-no-wx-tls ro (cdr elfs)))))
+
+;; True when every ELF in elfs has all undefined dynamic symbols resolved by defs (prints the offenders).
+(def and-all-resolved ((nm str) (elfs (list str)) (defs (map str bool))) -> bool (!io !exec)
+  (if (null elfs)
+    t
+    (let ((u (and-unresolved nm (car elfs) defs)))
+      (if (null u)
+        (and-all-resolved nm (cdr elfs) defs)
+        (progn (print-err (cat "  [UND] " (car elfs) ": " (str u))) nil)))))
+
+;; True when no ELF in elfs carries a GLIBC symbol version (readobj version info and dynamic symbols).
+(def and-no-glibc ((ro str) (nm str) (elfs (list str))) -> bool !exec
+  (cond
+    ((null elfs) t)
+    ((or (and-has-p (nth 1 (and-run (list ro "--version-info" (car elfs)))) "GLIBC")
+         (and-has-p (nth 1 (and-run (list nm "-D" (car elfs)))) "GLIBC"))
+     nil)
+    (t (and-no-glibc ro nm (cdr elfs)))))
+
+;; True when a lib_host run (rc stdout) passed with alien_lib_shutdown returning 0 and the thread count back to its
+;; pre-init value (every Bionic pool worker joined); a native run (qemu-p nil) must be back to exactly 1 thread.
+(def and-shutdown-ok ((r (list any)) (qemu-p bool)) -> bool
+  (and (fx= (nth 0 r) 0) (and-has-p (nth 1 r) "LIBHOST:PASS") (and-has-p (nth 1 r) " shutdown_rc=0 ")
+       (or qemu-p (and (and-has-p (nth 1 r) "threads_base=1 ") (and-has-p (nth 1 r) " threads_after=1\n")))))
+
+;; Run one static host build (argv after the optional qemu prefix), returning (rc stdout).
+(def and-host-run ((pre (list str)) (argv (list str))) -> (list any) (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil (append pre argv) "")))
+    (list (at r 0) (at r 1))))
+
+;; NDK checks for one ISA; returns the updated counters.
+(def and-ndk-isa ((st (list i64)) (comp str) (bin str) (sysroot str) (isa (list str)) (tmp str) (qemu str)
+                  (host-m str) (art str)) -> (list i64) (!io !fs !exec)
+  (let* ((tag (nth 0 isa))
+         (dir (cat tmp "/ndk_" tag))
+         (_d (sh/mkdir-p dir))
+         (clang (cat bin "/clang"))
+         (ro (cat bin "/llvm-readobj"))
+         (nm (cat bin "/llvm-nm"))
+         (od (cat bin "/llvm-objdump"))
+         (a64-p (equal tag "arm64"))
+         (b-obj (and-ndk-objs comp isa dir (cat dir "/and_lib.h")))
+         (s1 (and-check st (cat (nth 3 isa) ": smoke (--gc-size) + --lib fixture objects and C header build") b-obj))
+         (b-link (and b-obj (and-ndk-link clang isa dir dir)))
+         (s2 (and-check s1 (cat tag ": NDK r27c clang links libalien_jni_test.so (-shared -fPIC -Wl,-z,defs -llog, JNI)"
+                             " + PIE android_smoke / android_libhost / android_jnihost (API 26), zero link errors")
+               b-link))
+         (elfs (and-ndk-elfs isa dir))
+         (s3a (and-check s2 (cat tag ": zero DT_TEXTREL / DF_TEXTREL in the .so and every PIE")
+                (and b-link (and-no-textrel ro elfs))))
+         (jsyms (nth 1 (and-run (list nm "-D" "--defined-only" (cat dir "/libalien_jni_test.so")))))
+         (s3 (and-check s3a (cat tag ": no W+E or PT_TLS segment; .so exports Java_com_example_AlienBridge_compute"
+                              " + alien_lib_init")
+               (and b-link (and-no-wx-tls ro elfs) (and-has-p jsyms " T Java_com_example_AlienBridge_compute")
+                    (and-has-p jsyms " T alien_lib_init"))))
+         (libdir (cat sysroot "/usr/lib/" (if a64-p "aarch64-linux-android" "x86_64-linux-android") "/26"))
+         (defs (and-defined-set nm (list (cat libdir "/libc.so") (cat libdir "/libm.so") (cat libdir "/libdl.so")
+                                         (cat libdir "/liblog.so") (cat dir "/libalien_jni_test.so"))
+                 (map)))
+         (s4 (and-check s3 (cat tag ": every strong UND symbol resolved by Bionic libc/libm/libdl/liblog (API 26)"
+                             " or libalien_jni_test.so")
+               (and b-link (fx> (len defs) 100) (and-all-resolved nm elfs defs))))
+         (s5 (and-check s4 (cat tag ": zero GLIBC symbol versions") (and b-link (and-no-glibc ro nm elfs))))
+         (u-lib (nth 1 (and-run (list nm "-u" (cat dir "/lib.o")))))
+         (u-smk (nth 1 (and-run (list nm "-u" (cat dir "/smoke.o")))))
+         (d-lib (nth 1 (and-run (list nm (cat dir "/lib.o")))))
+         (dis-lib (nth 1 (and-run (list od "-d" "--no-show-raw-insn" (cat dir "/lib.o")))))
+         (dis-smk (nth 1 (and-run (list od "-d" "--no-show-raw-insn" (cat dir "/smoke.o")))))
+         (tr (and-fn-dis dis-lib "rt_pal_pthread_trampoline"))
+         (s6 (and-check s5 (cat tag ": pthread_create + machine-level rt_pal_pthread_trampoline ([tc+192] release store),"
+                             " zero abort placeholder import")
+               (and b-obj (and-has-p u-lib "pthread_create") (and-has-p u-smk "pthread_create")
+                    (and-has-p u-lib "pthread_attr_setdetachstate") (and-has-p u-lib "pthread_getattr_np")
+                    (and-has-p d-lib " t rt_pal_pthread_trampoline\n")
+                    (not (member "abort" (and-nm-names u-lib))) (not (member "abort" (and-nm-names u-smk)))
+                    (if a64-p
+                      (and (and-has-p tr "stlr") (and-has-p tr "blr"))
+                      (and (and-has-p tr "0xc0(%r10)") (and-has-p tr "callq\t*%rax"))))))
+         (lc-lib (string-downcase dis-lib))
+         (lc-smk (string-downcase dis-smk))
+         (s7 (and-check s6 (if a64-p
+                             "arm64: zero msr TPIDR_EL0 in the smoke and --lib objects (Bionic TLS intact)"
+                             "x64: zero %gs:, rdgsbase/wrgsbase and arch_prctl in the smoke and --lib objects (tc-r15)")
+               (and b-obj
+                    (if a64-p
+                      (and (not (and-has-p lc-lib "msr\ttpidr_el0")) (not (and-has-p lc-smk "msr\ttpidr_el0")))
+                      (and (and-none-p dis-lib (list "%gs:" "rdgsbase" "wrgsbase" "$0x9e, %eax"))
+                           (and-none-p dis-smk (list "%gs:" "rdgsbase" "wrgsbase" "$0x9e, %eax")))))))
+         (runnable (if a64-p (or (equal host-m "aarch64") (fx> (len qemu) 0)) (equal host-m "x86_64")))
+         (pre (if (and a64-p (not (equal host-m "aarch64"))) (list qemu) nil))
+         (b-st (and runnable b-obj (and-ndk-link-static clang isa dir dir)))
+         (r-smk (if b-st (and-host-run pre (list (cat dir "/static_smoke") dir)) (list 1 "")))
+         (r-lib (if b-st (and-host-run pre (list (cat dir "/static_libhost"))) (list 1 "")))
+         (r-lib2 (if b-st (and-host-run pre (list (cat dir "/static_libhost"))) (list 1 "")))
+         (r-lib3 (if b-st (and-host-run pre (list (cat dir "/static_libhost"))) (list 1 "")))
+         (r-jni (if b-st (and-host-run pre (list (cat dir "/static_jnihost"))) (list 1 "")))
+         (run-name (cat tag ": static Bionic smoke run (pure, par-let/pmap-vec/pfold/future on several OS threads,"
+                        " 16-arg FFI + ffi-callback, file/dir/stat, AF_UNIX, --gc-size)"))
+         (s8 (cond
+               ((not runnable) (and-skip s7 run-name (if a64-p "qemu-aarch64" "x86_64 host")))
+               (t (and-check s7 run-name
+                    (and b-st (fx= (nth 0 r-smk) 0) (and-has-p (nth 1 r-smk) "SMOKE:PASS")
+                         (and-has-p (nth 1 r-smk) "OK multiple OS threads ran tasks"))))))
+         (s9 (cond
+               ((not runnable) (and-skip s8 (cat tag ": static Bionic multi-threaded --lib host + JNI host runs")
+                                 (if a64-p "qemu-aarch64" "x86_64 host")))
+               (t (and-check s8 (cat tag ": static Bionic --lib host (4 pthread_create host threads) + JNI host runs")
+                    (and b-st (fx= (nth 0 r-lib) 0) (and-has-p (nth 1 r-lib) "LIBHOST:PASS")
+                         (fx= (nth 0 r-jni) 0) (and-has-p (nth 1 r-jni) "JNIHOST:PASS"))))))
+         (sd-name (cat tag ": static Bionic alien_lib_shutdown joins every pool worker (shutdown_rc=0, threads back to"
+                       " the pre-init count, 1 natively; 3 runs)"))
+         (s9b (cond
+                ((not runnable) (and-skip s9 sd-name (if a64-p "qemu-aarch64" "x86_64 host")))
+                (t (and-check s9 sd-name
+                     (and b-st (and-shutdown-ok r-lib (not (null pre))) (and-shutdown-ok r-lib2 (not (null pre)))
+                          (and-shutdown-ok r-lib3 (not (null pre))))))))
+         (_o (if b-st
+               (print (cat "  [INFO] " tag ": " (s/replace-all (s-trim-nl (nth 1 r-lib)) "\n" " | ") " || run 2: "
+                           (s/replace-all (s-trim-nl (nth 1 r-lib2)) "\n" " | ") " || run 3: "
+                           (s/replace-all (s-trim-nl (nth 1 r-lib3)) "\n" " | ")))
+               nil))
+         (_a (if (and b-link (fx> (len art) 0))
+               (progn
+                 (sh/mkdir-p (cat art "/" tag))
+                 (print (cat "  [INFO] " tag " artifacts " (if (and-copy-all elfs (cat art "/" tag)) "copied to " "FAILED to copy to ")
+                             art "/" tag)))
+               nil)))
+    s9b))
+
+;; Part 2 driver: NDK discovery and both ISAs (a single SKIP when no NDK is installed).
+(def and-ndk-suite ((st (list i64)) (comp str) (tmp str) (host-m str)) -> (list i64) (!io !fs !exec)
+  (let ((root (and-ndk-root)))
+    (if (fx= (len root) 0)
+      (and-skip st "Android NDK link / Bionic symbol / host-run checks (set ANDROID_NDK_HOME)" "Android NDK")
+      (let* ((bin (and-ndk-bin-of root))
+             (sysroot (cat bin "/../sysroot"))
+             (q (sh/find-qemu-aarch64))
+             (qemu (if (null q) "" q))
+             (art0 (sh/getenv "ALIEN_ANDROID_ARTIFACTS"))
+             (art (if (null art0) "" art0))
+             (_p (print (cat "  [INFO] Android NDK: " root))))
+        (and-ndk-isa (and-ndk-isa st comp bin sysroot (nth 0 (and-isas)) tmp qemu host-m art)
+          comp bin sysroot (nth 1 (and-isas)) tmp qemu host-m art)))))
 
 ;; Run every Android check in tmp and return the process exit code.
 (def and-suite ((tmp str)) -> i64 (!io !fs !exec)
@@ -185,12 +517,14 @@
          (lib-aln (cat tmp "/and_lib.aln"))
          (a64-obj (cat tmp "/and_a64.o"))
          (x64-obj (cat tmp "/and_x64.o"))
-         (hdr (cat tmp "/and_lib.h"))
-         (jni-c (cat tmp "/jni_bridge.c"))
+         (ldir (cat tmp "/local"))
+         (_l (sh/mkdir-p ldir))
+         (hdr (cat ldir "/and_lib.h"))
+         (jni-c (cat ldir "/jni_bridge.c"))
          (_w1 (write-file lib-aln (and-lib-src)))
          (_w2 (write-file (cat tmp "/bad_exec.aln") (and-denied-src "exec")))
          (_w3 (write-file (cat tmp "/bad_actors.aln") (and-denied-src "actors")))
-         (_w4 (write-file (cat tmp "/jni.h") (and-local-jni-h)))
+         (_w4 (write-file (cat ldir "/jni.h") (and-local-jni-h)))
          (_w5 (write-file jni-c (and-jni-bridge-c "and_lib.h")))
          (st0 (list 0 0 0))
          (b-a64 (and-build comp "aarch64-linux-android" lib-aln a64-obj hdr))
@@ -231,10 +565,10 @@
          (st7 (if (not (and-file-p clang))
                 (and-skip st6 "clang aarch64-linux-android26 C99 JNI bridge syntax check" "clang")
                 (let ((r (and-run (list clang "--target=aarch64-linux-android26" "-ffreestanding" "-fsyntax-only"
-                                    "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" tmp jni-c))))
+                                    "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" ldir jni-c))))
                   (and-check st6 "clang --target=aarch64-linux-android26 -std=c99 JNI bridge over the generated header"
                     (and b-a64 (fx= (nth 0 r) 0))))))
-         ;; R8 #6: pure parallelism on Android falls back to the calling thread (no clone, no TPIDR_EL0 write).
+         ;; Pure parallelism on Android: Bionic pthread pool workers (no clone, no TPIDR_EL0 write).
          (par-aln (cat tmp "/and_par.aln"))
          (par-hdr (cat tmp "/and_par.h"))
          (par-x64 (cat tmp "/and_par_x64.o"))
@@ -261,13 +595,26 @@
                  ((not host-x64)
                   (and-skip st9 "x86-64-linux-android par-let host run (needs an x86-64 build host)" "x86_64 host"))
                  ((not has-cc) (and-skip st9 "x86-64-linux-android par-let host run" "cc"))
-                 (t (and-check st9 "x86-64-linux-android par-let/pmap-vec/pfold/future run sequentially via a C host"
-                      (and b-px (fx= (at rr 0) 0) (and-has-p (at rr 1) "AND_PAR:95:45:70")))))))
-    (print (cat "=== android_ndk_test: PASS=" (str (nth 0 st10)) " FAIL=" (str (nth 1 st10))
-                " SKIP=" (str (nth 2 st10)) " ==="))
+                 (t (and-check st9 "x86-64-linux-android par-let/pmap-vec/pfold/future run on pthread workers via a C host"
+                      (and b-px (fx= (at rr 0) 0) (and-has-p (at rr 1) "AND_PAR:95:45:70"))))))
+         (dl-so (cat tmp "/libandpar_x64.so"))
+         (dl-bin (cat tmp "/and_dl_host"))
+         (dl-ok (and host-x64 has-cc b-px
+                     (fx= (nth 0 (and-run (list cc "-shared" "-pthread" par-x64 "-o" dl-so))) 0)
+                     (fx= (nth 0 (and-run (list cc "-O2" "-pthread" (and-fx "dl_host.c") "-ldl" "-o" dl-bin))) 0)))
+         (dr (if dl-ok (sh/exec-timeout 120 nil (list dl-bin dl-so) "") (vec 1 "" "not built")))
+         (_dl (if dl-ok (print (cat "  [INFO] x64 dlopen: " (s/replace-all (s-trim-nl (at dr 1)) "\n" " | "))) nil))
+         (dl-name "x86-64-linux-android .so: 3x dlopen/init/par-let/detach/shutdown==0/threads==1/dlclose cycles")
+         (st10b (cond
+                  ((not host-x64) (and-skip st10 dl-name "x86_64 host"))
+                  ((not has-cc) (and-skip st10 dl-name "cc"))
+                  (t (and-check st10 dl-name (and dl-ok (fx= (at dr 0) 0) (and-has-p (at dr 1) "DLHOST:PASS"))))))
+         (st11 (and-ndk-suite st10b comp tmp uname-m)))
+    (print (cat "=== android_ndk_test: PASS=" (str (nth 0 st11)) " FAIL=" (str (nth 1 st11))
+                " SKIP=" (str (nth 2 st11)) " ==="))
     (cond
-      ((not (fx= (nth 1 st10) 0)) 1)
-      ((and (fx> (nth 2 st10) 0) (and-no-skip-p))
+      ((not (fx= (nth 1 st11) 0)) 1)
+      ((and (fx> (nth 2 st11) 0) (and-no-skip-p))
        (progn (print "  [FAIL] SKIP > 0 with --no-skip / ALIEN_NO_SKIP / CI=1") 1))
       (t 0))))
 

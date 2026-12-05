@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 94 fns, 12 structs | 43 effectful]
+// [Alien pure view (go) | 97 fns, 12 structs | 43 effectful]
 // effects: spawn=3
 package acr_redis
 
@@ -819,12 +819,19 @@ func respEncodeCmd(args []string) string {
 	}
 }
 
-// Find the next CRLF starting at pos within RESP-MAX-LINE-LEN bytes, returning CR index or -1/-2.
-// Returns >= 0 on found, -1 if incomplete, -2 if line exceeds RESP-MAX-LINE-LEN.
+// Find the next CRLF starting at pos within limit bytes, rejecting bare CR or LF inside the line.
+// Returns >= 0 on found, -1 if incomplete, -2 if line exceeds limit, -3 on bare CR or LF.
 // local
 func findCrlf(buf string, n int64, pos int64, limit int64) int64 {
 	cr := bytesFindByte(buf, pos, 13)
-	if (cr < 0) {
+	lf := bytesFindByte(buf, pos, 10)
+	if ((lf >= 0) && ((cr < 0) || (lf < cr))) {
+		if (alWrap((lf - pos)) > limit) {
+			return -2
+		} else {
+			return -3
+		}
+	} else if (cr < 0) {
 		if (alWrap((n - pos)) > limit) {
 			return -2
 		} else {
@@ -837,36 +844,33 @@ func findCrlf(buf string, n int64, pos int64, limit int64) int64 {
 	} else if (alAt(buf, alWrap((cr + 1))) == 10) {
 		return cr
 	} else {
-		return findCrlf(buf, n, alWrap((cr + 1)), alWrap((limit - alWrap((alWrap((cr + 1)) - pos)))))
+		return -3
 	}
 }
 
-// Strictly parse a decimal signed integer from s[pos..end) checking for digits and 61-bit bounds.
+// Strictly parse decimal digits in s[pos..end) by accumulating negative values so -2^60 fits exactly.
 // local
 func parseStrictIntLoop(s string, pos int64, end int64, neg bool, acc int64) Result[int64, string] {
 	if (pos == end) {
-		return ok(func() any { if alTruthy(neg) { return alWrap((0 - acc)) }; return acc }())
+		return ok(func() any { if alTruthy(neg) { return acc }; return alWrap((0 - acc)) }())
 	} else {
 		c := alAt(s, pos)
 		if ((c < 48) || (c > 57)) {
 			return err("protocol: invalid integer digit in RESP frame")
 		} else {
 			d := alWrap((c - 48))
-			if (acc > 115292150460684697) {
+			maxLast := func() any { if alTruthy(neg) { return 6 }; return 5 }()
+			if ((acc < -115292150460684697) || ((acc == -115292150460684697) && (d > maxLast))) {
 				return err("limit: RESP integer overflows 61-bit i64")
 			} else {
-				next := alWrap((alWrap((acc * 10)) + d))
-				if (next < 0) {
-					return err("limit: RESP integer overflows 61-bit i64")
-				} else {
-					return parseStrictIntLoop(s, alWrap((pos + 1)), end, neg, next)
-				}
+				return parseStrictIntLoop(s, alWrap((pos + 1)), end, neg, alWrap((alWrap((acc * 10)) - d)))
 			}
 		}
 	}
 }
 
-// Strictly parse an exact signed decimal integer directly from s[start..end) with zero slicing.
+// Strictly parse an exact signed 61-bit decimal integer from s[start..end) with zero slicing
+// (non-empty, optional leading '-' or '+').
 // local
 func parseStrictIntRange(s string, start int64, end int64) Result[int64, string] {
 	if (start >= end) {
@@ -877,12 +881,38 @@ func parseStrictIntRange(s string, start int64, end int64) Result[int64, string]
 		} else {
 			return parseStrictIntLoop(s, alWrap((start + 1)), end, true, 0)
 		}
+	} else if (alAt(s, start) == 43) {
+		if (alWrap((start + 1)) == end) {
+			return err("protocol: lone plus sign in RESP integer")
+		} else {
+			return parseStrictIntLoop(s, alWrap((start + 1)), end, nil, 0)
+		}
 	} else {
 		return parseStrictIntLoop(s, start, end, nil, 0)
 	}
 }
 
-// Verify that s is a syntactically valid decimal big number (optional '-', 1+ ASCII digits).
+// Parse a non-negative RESP length directly from s[start..end) with zero slicing, rejecting '+'
+// signs, '-0', and negative lengths other than literal "-1" when allow-neg1 is true.
+// local
+func parseRespLenRange(s string, start int64, end int64, allowNeg1 bool) Result[int64, string] {
+	if (start >= end) {
+		return err("protocol: empty length in RESP frame")
+	} else if (alTruthy(allowNeg1) &&
+		(alWrap((end - start)) == 2) &&
+		(alAt(s, start) == 45) &&
+		(alAt(s, alWrap((start + 1))) == 49)) {
+		return ok(-1)
+	} else if (alAt(s, start) == 45) {
+		return err("protocol: invalid negative RESP length")
+	} else if (alAt(s, start) == 43) {
+		return err("protocol: invalid signed RESP length")
+	} else {
+		return parseStrictIntLoop(s, start, end, nil, 0)
+	}
+}
+
+// Verify that s is a syntactically valid decimal big number (optional '-' or '+', 1+ ASCII digits).
 // local
 func validBignumLoop(s string, pos int64, n int64) bool {
 	if (pos == n) {
@@ -903,7 +933,7 @@ func validBignumP(s string) bool {
 	n := alLen(s)
 	if (n == 0) {
 		return nil
-	} else if (alAt(s, 0) == 45) {
+	} else if ((alAt(s, 0) == 45) || (alAt(s, 0) == 43)) {
 		return alAnd((n > 1), func() any { return validBignumLoop(s, 1, n) })
 	} else {
 		return validBignumLoop(s, 0, n)
@@ -935,11 +965,11 @@ func validDoubleExp(s string, pos int64, n int64) bool {
 	}
 }
 
-// Validate a finite RESP3 double `-?digit+(.digit+)?([eE][+-]?digit+)?` before calling the f64 parser.
+// Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` before calling f64.
 // local
 func validDoubleP(s string) bool {
 	n := alLen(s)
-	p0 := func() any { if ((n > 0) && (alAt(s, 0) == 45)) { return 1 }; return 0 }()
+	p0 := func() any { if ((n > 0) && ((alAt(s, 0) == 45) || (alAt(s, 0) == 43))) { return 1 }; return 0 }()
 	p1 := skipDigits(s, p0, n)
 	if (p1 == p0) {
 		return nil
@@ -951,10 +981,10 @@ func validDoubleP(s string) bool {
 	}
 }
 
-// Parse a RESP3 double payload (supporting inf, -inf, nan, and finite decimal/scientific forms).
+// Parse a RESP3 double payload (supporting inf, +inf, -inf, nan, and finite decimal/scientific forms).
 // local
 func parseRespDouble(s string) Result[float64, string] {
-	if alEqual(s, "inf") {
+	if (alEqual(s, "inf") || alEqual(s, "+inf")) {
 		return ok(f64("inf"))
 	} else if alEqual(s, "-inf") {
 		return ok(f64("-inf"))
@@ -1042,8 +1072,10 @@ func decodeBulkSlow(buf string, n int64, lstart int64) Result[struct{ Head RespV
 		return err("incomplete: header line awaiting CRLF")
 	} else if (cr == -2) {
 		return err("limit: RESP header line exceeds 64 KiB")
+	} else if (cr == -3) {
+		return err("protocol: bare CR or LF in RESP header line")
 	} else {
-		_ = parseStrictIntRange(buf, lstart, cr)
+		_ = parseRespLenRange(buf, lstart, cr, true)
 		if false {
 			return err(e)
 		}
@@ -1124,10 +1156,12 @@ func decodeRespDepth(buf string, n int64, pos int64, depth int64) Result[struct{
 				return err("incomplete: header line awaiting CRLF")
 			} else if (cr == -2) {
 				return err("limit: RESP header line exceeds 64 KiB")
+			} else if (cr == -3) {
+				return err("protocol: bare CR or LF in RESP header line")
 			} else {
 				next := alWrap((cr + 2))
 				if (prefix == 42) {
-					_ = parseStrictIntRange(buf, lstart, cr)
+					_ = parseRespLenRange(buf, lstart, cr, true)
 					if false {
 						return err(e)
 					}
@@ -1181,7 +1215,7 @@ func decodeRespDepth(buf string, n int64, pos int64, depth int64) Result[struct{
 						return err("protocol: invalid RESP3 boolean (expected t or f)")
 					}
 				} else if (prefix == 37) {
-					_ = parseStrictIntRange(buf, lstart, cr)
+					_ = parseRespLenRange(buf, lstart, cr, nil)
 					if false {
 						return err(e)
 					}
@@ -1217,7 +1251,7 @@ func decodeRespDepth(buf string, n int64, pos int64, depth int64) Result[struct{
 						return err("protocol: invalid RESP3 bignum")
 					}
 				} else if (prefix == 33) {
-					_ = parseStrictIntRange(buf, lstart, cr)
+					_ = parseRespLenRange(buf, lstart, cr, nil)
 					if false {
 						return err(e)
 					}
@@ -1233,7 +1267,7 @@ func decodeRespDepth(buf string, n int64, pos int64, depth int64) Result[struct{
 					}
 					panic("non-exhaustive")
 				} else if (prefix == 61) {
-					_ = parseStrictIntRange(buf, lstart, cr)
+					_ = parseRespLenRange(buf, lstart, cr, nil)
 					if false {
 						return err(e)
 					}
@@ -1258,7 +1292,7 @@ func decodeRespDepth(buf string, n int64, pos int64, depth int64) Result[struct{
 					}
 					panic("non-exhaustive")
 				} else if (prefix == 126) {
-					_ = parseStrictIntRange(buf, lstart, cr)
+					_ = parseRespLenRange(buf, lstart, cr, nil)
 					if false {
 						return err(e)
 					}
@@ -1278,7 +1312,7 @@ func decodeRespDepth(buf string, n int64, pos int64, depth int64) Result[struct{
 					}
 					panic("non-exhaustive")
 				} else if (prefix == 62) {
-					_ = parseStrictIntRange(buf, lstart, cr)
+					_ = parseRespLenRange(buf, lstart, cr, nil)
 					if false {
 						return err(e)
 					}
@@ -1298,7 +1332,7 @@ func decodeRespDepth(buf string, n int64, pos int64, depth int64) Result[struct{
 					}
 					panic("non-exhaustive")
 				} else if (prefix == 124) {
-					_ = parseStrictIntRange(buf, lstart, cr)
+					_ = parseRespLenRange(buf, lstart, cr, nil)
 					if false {
 						return err(e)
 					}
@@ -1394,51 +1428,51 @@ func joinChunks(chunks []string) string {
 	}
 }
 
-// Lower bound on the total bytes buf must reach before its leading frame can decode: exact for a
-// top-level bulk, blob error, or verbatim frame whose header is complete, else one more byte.
+// Lower bound (need . exact-p) on the total bytes buf must reach before its leading frame can decode:
+// exact for a top-level bulk, blob error, or verbatim frame whose header is complete, else one more byte.
 // local
-func respNeed(buf string) int64 {
+func respNeed(buf string) struct{ Head int64; Tail bool } {
 	n := alLen(buf)
 	if (n == 0) {
-		return 1
+		return alCons(1, nil)
 	} else {
 		prefix := alAt(buf, 0)
 		if ((prefix == 36) || (prefix == 33) || (prefix == 61)) {
 			cr := findCrlf(buf, n, 1, 65536)
 			if (cr < 0) {
-				return alWrap((n + 1))
+				return alCons(alWrap((n + 1)), nil)
 			} else {
-				_ = parseStrictIntRange(buf, 1, cr)
+				_ = parseRespLenRange(buf, 1, cr, (prefix == 36))
 				if false {
-					return alWrap((n + 1))
+					return alCons(alWrap((n + 1)), nil)
 				}
 				if false {
 					if ((blen < 0) || (blen > 16777216)) {
-						return alWrap((n + 1))
+						return alCons(alWrap((n + 1)), nil)
 					} else {
 						full := alWrap((alWrap((cr + 4)) + blen))
 						if (full > n) {
-							return full
+							return alCons(full, true)
 						} else {
-							return alWrap((n + 1))
+							return alCons(alWrap((n + 1)), nil)
 						}
 					}
 				}
 				panic("non-exhaustive")
 			}
 		} else {
-			return alWrap((n + 1))
+			return alCons(alWrap((n + 1)), nil)
 		}
 	}
 }
 
-// Decode the joined chunks once enough bytes arrived: when total reaches need and either the socket
-// is drained or total doubled since the last attempt (amortized O(N) copying and re-parsing).
-// Success returns the frame plus a (buffer . offset) cursor just past it.
+// Decode the joined chunks once enough bytes arrived: immediately on an exact-length hit, when the
+// socket drained, when hitting the buffer cap, or when total doubled since the last attempt.
 // local
 // !caps: !io
-func respAttempt(fd int64, chunks []string, total int64, last int64, need int64, deadline int64, drained bool) Result[struct{ Head RespVal; Tail struct{ Head string; Tail int64 } }, string] {
-	if ((total >= need) && (alTruthy(drained) || (total >= alWrap((2 * last))))) {
+func respAttempt(fd int64, chunks []string, total int64, last int64, need int64, exact bool, deadline int64, drained bool) Result[struct{ Head RespVal; Tail struct{ Head string; Tail int64 } }, string] {
+	if (((total >= need) && (alTruthy(exact) || alTruthy(drained) || (total >= alWrap((2 * last))))) ||
+		(total >= 16842768)) {
 		joined := joinChunks(chunks)
 		_ = respDecodeAt(joined, 0)
 		if false {
@@ -1446,32 +1480,49 @@ func respAttempt(fd int64, chunks []string, total int64, last int64, need int64,
 		}
 		if false {
 			if alTruthy(errIncompleteP(e)) {
-				return respFill(fd, []any{joined}, total, total, respNeed(joined), deadline, true)
+				if (total >= 16842768) {
+					return err("limit: RESP frame buffer exceeded 16 MiB")
+				} else {
+					np := respNeed(joined)
+					return respFill(fd, []any{joined}, total, total, alHead(np), alTail(np), deadline, true)
+				}
 			} else {
 				return err(e)
 			}
 		}
 		panic("non-exhaustive")
 	} else {
-		return respFill(fd, chunks, total, last, need, deadline, drained)
+		return respFill(fd, chunks, total, last, need, exact, deadline, drained)
 	}
 }
 
-// Read more bytes into the chunk list: a blocking read bounded by deadline, or a zero-timeout probe
-// that detects a drained socket so a complete frame is always parsed before the next blocking read.
+// Read more bytes into the chunk list without overshooting a known exact frame end or the 16 MiB
+// frame buffer cap, so pipelined replies following a large frame never trigger false buffer overflow.
 // local
 // !caps: !io
-func respFill(fd int64, chunks []string, total int64, last int64, need int64, deadline int64, blocking bool) Result[struct{ Head RespVal; Tail struct{ Head string; Tail int64 } }, string] {
+func respFill(fd int64, chunks []string, total int64, last int64, need int64, exact bool, deadline int64, blocking bool) Result[struct{ Head RespVal; Tail struct{ Head string; Tail int64 } }, string] {
 	tmo := func() any { if alTruthy(blocking) { return remainingMs(deadline) }; return 0 }()
+	remCap := alWrap((16842768 - total))
+	remExact := func() any { if (alTruthy(exact) && (need > total)) { return alWrap((need - total)) }; return remCap }()
+	want0 := func() any { if (remExact < remCap) { return remExact }; return remCap }()
+	want := func() any {
+		if (want0 > 65536) {
+			return 65536
+		} else if (want0 < 1) {
+			return 1
+		} else {
+			return want0
+		}
+	}()
 	if (alTruthy(blocking) && (tmo <= 0)) {
 		return err("io: Redis request deadline exceeded")
 	} else {
-		chunk := net.acrTcpReadOpt(fd, 65536, tmo)
+		chunk := net.acrTcpReadOpt(fd, want, tmo)
 		if (chunk == nil) {
 			if alTruthy(blocking) {
 				return err("io: TCP read timeout or error")
 			} else {
-				return respAttempt(fd, chunks, total, last, need, deadline, true)
+				return respAttempt(fd, chunks, total, last, need, exact, deadline, true)
 			}
 		} else if (alLen(chunk) == 0) {
 			joined := joinChunks(chunks)
@@ -1489,11 +1540,7 @@ func respFill(fd int64, chunks []string, total int64, last int64, need int64, de
 			panic("non-exhaustive")
 		} else {
 			nt := alWrap((total + alLen(chunk)))
-			if (nt > 16842752) {
-				return err("limit: RESP frame buffer exceeded 16 MiB")
-			} else {
-				return respAttempt(fd, alCons(chunk, chunks), nt, last, need, deadline, nil)
-			}
+			return respAttempt(fd, alCons(chunk, chunks), nt, last, need, exact, deadline, nil)
 		}
 	}
 }
@@ -1512,7 +1559,8 @@ func readOneResp(fd int64, cur struct{ Head string; Tail int64 }, deadline int64
 	if false {
 		if alTruthy(errIncompleteP(e)) {
 			rest := func() any { if (pos == 0) { return buf }; return alSub(buf, pos, alLen(buf)) }()
-			return respFill(fd, []any{rest}, alLen(rest), alLen(rest), respNeed(rest), deadline, true)
+			np := respNeed(rest)
+			return respFill(fd, []any{rest}, alLen(rest), alLen(rest), alHead(np), alTail(np), deadline, true)
 		} else {
 			return err(e)
 		}
@@ -1575,6 +1623,29 @@ func curRest(cur struct{ Head string; Tail int64 }) string {
 	}
 }
 
+// Reject an empty Redis command locally (Redis does not reply to *0, which would otherwise stall
+// until timeout), without capping argument count or argument size below what Redis accepts.
+// local
+func validateCmdArgs(args []string) *string {
+	if (args == nil) {
+		return "protocol: empty Redis command"
+	} else {
+		panic("non-exhaustive")
+	}
+}
+
+// Reject any empty command inside a pipelined batch so reply framing stays aligned with cmds.
+// local
+func validatePipelineCmds(cmds [][]string) *string {
+	if (cmds == nil) {
+		return nil
+	} else if (alHead(cmds) == nil) {
+		return "protocol: empty Redis command"
+	} else {
+		return validatePipelineCmds(alTail(cmds))
+	}
+}
+
 // Encode a list of Redis commands into one contiguous pipelined byte buffer in a single pass.
 // local
 func encodePipeline(cmds [][]string, acc []string) string {
@@ -1602,9 +1673,13 @@ func redisConnLoop(fd int64, buf string, timeoutMs int64, closed bool) AlSym {
 		_ = ref
 		args := __xar_v.Args
 		_ = args
+		verr := validateCmdArgs(args)
 		if alTruthy(closed) {
 			send(reply, RConnValReply{Ref: ref, Res: err("io: connection closed")})
 			return redisConnLoop(fd, buf, timeoutMs, true)
+		} else if (!(verr == nil)) {
+			send(reply, RConnValReply{Ref: ref, Res: err(verr)})
+			return redisConnLoop(fd, buf, timeoutMs, nil)
 		} else {
 			wire := respEncodeCmd(args)
 			deadline := deadlineAfter(timeoutMs)
@@ -1634,11 +1709,15 @@ func redisConnLoop(fd int64, buf string, timeoutMs int64, closed bool) AlSym {
 		_ = ref
 		cmds := __xar_v.Cmds
 		_ = cmds
+		verr := func() any { if (cmds == nil) { return nil }; return validatePipelineCmds(cmds) }()
 		if alTruthy(closed) {
 			send(reply, RConnPipeReply{Ref: ref, Res: err("io: connection closed")})
 			return redisConnLoop(fd, buf, timeoutMs, true)
 		} else if (cmds == nil) {
 			send(reply, RConnPipeReply{Ref: ref, Res: ok(nil)})
+			return redisConnLoop(fd, buf, timeoutMs, nil)
+		} else if (!(verr == nil)) {
+			send(reply, RConnPipeReply{Ref: ref, Res: err(verr)})
 			return redisConnLoop(fd, buf, timeoutMs, nil)
 		} else {
 			wire := encodePipeline(cmds, nil)
@@ -2495,42 +2574,46 @@ func drainPoolReplies() bool {
 // pool (which dequeues it or reclaims a just-granted lease), so a timed-out caller never leaks a conn.
 // !caps: (!io !actors)
 func redisPoolCheckout(pool RedisPool, timeoutMs int64) Result[RedisConn, string] {
-	drainPoolReplies()
-	pactor := redispoolActor(pool)
-	ref := freshRef()
-	me := self()
-	send(pactor, RPoolCheckout{Reply: me, Ref: ref})
-	__xar_msg := alRecvTimeout(timeoutMs) // recv-match
-	if __xar_msg == nil {
-		send(pactor, RPoolCancel{Reply: me, Ref: ref})
-		{
-			__xar_msg_2 := alRecvTimeout(5000) // recv-match
-			if __xar_msg_2 == nil {
-				_ = nil
-			} else {
-				__xar_m := alAt(__xar_msg_2, 1)
-				if (func() bool { _, ok := __xar_m.(RPoolCancelAck); return ok }() &&
-					func() bool { r := __xar_m.(RPoolCancelAck).Ref; _ = r; return (r == ref) }()) {
-					r := __xar_m.(RPoolCancelAck).Ref
-					_ = r
-					_ = true
+	if (timeoutMs < 0) {
+		return err("pool: checkout timeout-ms must be >= 0")
+	} else {
+		drainPoolReplies()
+		pactor := redispoolActor(pool)
+		ref := freshRef()
+		me := self()
+		send(pactor, RPoolCheckout{Reply: me, Ref: ref})
+		__xar_msg := alRecvTimeout(timeoutMs) // recv-match
+		if __xar_msg == nil {
+			send(pactor, RPoolCancel{Reply: me, Ref: ref})
+			{
+				__xar_msg_2 := alRecvTimeout(5000) // recv-match
+				if __xar_msg_2 == nil {
+					_ = nil
+				} else {
+					__xar_m := alAt(__xar_msg_2, 1)
+					if (func() bool { _, ok := __xar_m.(RPoolCancelAck); return ok }() &&
+						func() bool { r := __xar_m.(RPoolCancelAck).Ref; _ = r; return (r == ref) }()) {
+						r := __xar_m.(RPoolCancelAck).Ref
+						_ = r
+						_ = true
+					}
 				}
 			}
-		}
-		drainPoolReplies()
-		return err("pool: checkout timeout")
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(RPoolConnReply); ok {
-			r := __xar_v.Ref
-			_ = r
-			res := __xar_v.Res
-			_ = res
-			if (r == ref) {
-				return res
+			drainPoolReplies()
+			return err("pool: checkout timeout")
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(RPoolConnReply); ok {
+				r := __xar_v.Ref
+				_ = r
+				res := __xar_v.Res
+				_ = res
+				if (r == ref) {
+					return res
+				}
 			}
+			panic("non-exhaustive")
 		}
-		panic("non-exhaustive")
 	}
 }
 
