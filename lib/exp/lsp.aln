@@ -203,6 +203,13 @@
       ((null (cdr acc)) (car acc))
       (t (string-join (reverse acc) ""))))
 
+  ;; Joins the k newest fragments of acc (newest first) into one, so an escape-heavy string keeps one list cell per
+  ;; 64 fragments instead of one or two per escape (out collects the popped fragments back in order).
+  (def- collapse-top ((acc (list str)) (k i64) (out (list str))) -> (list str)
+    (if (or (fx<= k 0) (null acc))
+      (cons (string-join out "") acc)
+      (collapse-top (cdr acc) (fx- k 1) (cons (car acc) out))))
+
   ;; Index of the first non-space/tab byte of s[i..n).
   (def- skip-blanks ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (blank-byte-p (byte s i))) (skip-blanks s (fx+ i 1) n) i))
@@ -312,21 +319,23 @@
           -1
           (fx+ (fxshl a 12) (fx+ (fxshl b 8) (fx+ (fxshl c 4) d)))))))
 
-  ;; Scans a string body from i (just past the quote), validating UTF-8 and control bytes.
-  (def- jstr-loop ((s str) (i i64) (n i64) (acc (list str))) -> JP
+  ;; Scans a string body from i (just past the quote), validating UTF-8 and control bytes; k counts the fragments
+  ;; since the last collapse, so an escape-heavy body keeps one list cell per 64 fragments (see collapse-top).
+  (def- jstr-loop ((s str) (i i64) (n i64) (acc (list str)) (k i64)) -> JP
     (let ((j (scan/scan-plain s i n)))
       (if (fx>= j n)
         (JPErr "unterminated JSON string")
-        (let ((b (byte s j))
-              (acc1 (if (fx> j i) (cons (sub s i j) acc) acc)))
+        (let* ((b (byte s j))
+               (run (fx> j i))
+               (acc1 (if run (cons (sub s i j) acc) acc)))
           (cond
             ((fx= b 34) (JPOk (JStr (cat-rev acc1)) (fx+ j 1)))
-            ((fx= b 92) (jesc s (fx+ j 1) n acc1))
+            ((fx= b 92) (if (fx< k 62) (jesc s (fx+ j 1) n acc1 (if run (fx+ k 2) (fx+ k 1))) (jstr-loop s i n (collapse-top acc k nil) 0)))
             ((fx< b 32) (JPErr (cat "control character in JSON string at byte " (str j))))
             (t (JPErr (cat "invalid UTF-8 in JSON string at byte " (str j)))))))))
 
-  ;; Decodes the escape letter at s[i] and resumes the string scan.
-  (def- jesc ((s str) (i i64) (n i64) (acc (list str))) -> JP
+  ;; Decodes the escape letter at s[i] and resumes the string scan (k already counts the fragment it pushes).
+  (def- jesc ((s str) (i i64) (n i64) (acc (list str)) (k i64)) -> JP
     (if (fx>= i n)
       (JPErr "unterminated JSON escape")
       (let* ((e (byte s i))
@@ -341,12 +350,12 @@
                     ((fx= e 116) "\t")
                     (t ""))))
         (cond
-          ((fx= e 117) (juni s (fx+ i 1) n acc))
+          ((fx= e 117) (juni s (fx+ i 1) n acc k))
           ((fx= (len rep) 0) (JPErr (cat "invalid JSON escape at byte " (str (fx- i 1)))))
-          (t (jstr-loop s (fx+ i 1) n (cons rep acc)))))))
+          (t (jstr-loop s (fx+ i 1) n (cons rep acc) k))))))
 
-  ;; Decodes \uXXXX at s[i], joining a surrogate pair; an unpaired surrogate is an error.
-  (def- juni ((s str) (i i64) (n i64) (acc (list str))) -> JP
+  ;; Decodes \uXXXX at s[i], joining a surrogate pair; an unpaired surrogate is an error (k counts its fragment).
+  (def- juni ((s str) (i i64) (n i64) (acc (list str)) (k i64)) -> JP
     (let ((cp (hex4 s i n)))
       (cond
         ((fx< cp 0) (JPErr (cat "invalid \\u escape at byte " (str i))))
@@ -354,10 +363,10 @@
          (let ((lo (if (and (fx<= (fx+ i 6) n) (string-eq-at s (fx+ i 4) "\\u")) (hex4 s (fx+ i 6) n) -1)))
            (if (and (fx>= lo 56320) (fx<= lo 57343))
              (jstr-loop s (fx+ i 10) n
-               (cons (utf8-enc (fx+ 65536 (fx+ (fxshl (fx- cp 55296) 10) (fx- lo 56320)))) acc))
+               (cons (utf8-enc (fx+ 65536 (fx+ (fxshl (fx- cp 55296) 10) (fx- lo 56320)))) acc) k)
              (JPErr (cat "unpaired UTF-16 surrogate escape at byte " (str i))))))
         ((and (fx>= cp 56320) (fx<= cp 57343)) (JPErr (cat "unpaired UTF-16 surrogate escape at byte " (str i))))
-        (t (jstr-loop s (fx+ i 4) n (cons (utf8-enc cp) acc))))))
+        (t (jstr-loop s (fx+ i 4) n (cons (utf8-enc cp) acc) k)))))
 
   ;; Index of the first non-digit byte at or after i.
   (def- scan-digits ((s str) (i i64) (n i64)) -> i64
@@ -419,7 +428,7 @@
     (let ((j (bytes-skip-ws s i)))
       (if (or (fx>= j n) (not (fx= (byte s j) 34)))
         (JPErr (cat "expected a JSON object key at byte " (str j)))
-        (match (jstr-loop s (fx+ j 1) n nil)
+        (match (jstr-loop s (fx+ j 1) n nil 0)
           ((JPErr m) (JPErr m))
           ((JPOk kv k1)
            (let ((key (match kv ((JStr x) x) (_ "")))
@@ -445,7 +454,7 @@
                    ((fx= b 123) (jobject-items s k n (fx+ depth 1) (map) nil))
                    ((and (fx< k n) (fx= (byte s k) 93)) (JPOk (JArr nil) (fx+ k 1)))
                    (t (jarray-items s k n (fx+ depth 1) nil))))))
-            ((fx= b 34) (jstr-loop s (fx+ j 1) n nil))
+            ((fx= b 34) (jstr-loop s (fx+ j 1) n nil 0))
             ((or (fx= b 45) (digit-p b)) (jnumber s j n))
             ((string-eq-at s j "true") (JPOk (JBool t) (fx+ j 4)))
             ((string-eq-at s j "false") (JPOk (JBool nil) (fx+ j 5)))
@@ -472,16 +481,22 @@
       ((fx< b 32) (cat "\\u00" (hex-digit (fxshr b 4)) (hex-digit (fxand b 15))))
       (t (utf8-enc 65533))))
 
-  ;; Appends the JSON-escaped bytes of s[i..n) to acc; invalid UTF-8 bytes become U+FFFD.
-  (def- jq-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  ;; Appends the JSON-escaped bytes of s[i..n) to acc; invalid UTF-8 bytes become U+FFFD. k counts the fragments since
+  ;; the last collapse, so every 64 of them become one fragment.
+  (def- jq-loop ((s str) (i i64) (n i64) (acc (list str)) (k i64)) -> (list str)
     (let* ((j (scan/scan-plain s i n))
-           (acc1 (if (fx> j i) (cons (sub s i j) acc) acc)))
-      (if (fx>= j n) acc1 (jq-loop s (fx+ j 1) n (cons (jesc-text (byte s j)) acc1)))))
+           (run (fx> j i))
+           (acc1 (if run (cons (sub s i j) acc) acc)))
+      (if (fx>= j n)
+        acc1
+        (let ((acc2 (cons (jesc-text (byte s j)) acc1))
+              (k1 (fx+ k (if run 2 1))))
+          (if (fx< k1 64) (jq-loop s (fx+ j 1) n acc2 k1) (jq-loop s (fx+ j 1) n (collapse-top acc2 k1 nil) 0))))))
 
   ;; Serializes s as a JSON string literal (always valid UTF-8).
   (def json-quote ((s str)) -> str
     (let ((n (len s)))
-      (if (fx= (scan/scan-plain s 0 n) n) (cat "\"" s "\"") (cat-rev (cons "\"" (jq-loop s 0 n (list "\"")))))))
+      (if (fx= (scan/scan-plain s 0 n) n) (cat "\"" s "\"") (cat-rev (cons "\"" (jq-loop s 0 n (list "\"") 0))))))
 
   ;; Appends the serialization of j to the reversed fragment list acc.
   (def- jenc ((j Json) (acc (list str))) -> (list str)
@@ -1187,17 +1202,23 @@
 
   ;; Decodes reader escapes (\n \t \r, otherwise the escaped byte itself) of a string or |symbol| body.
   (def- unescape ((raw str)) -> str
-    (if (fx< (bytes-find-byte raw 0 92) 0) raw (unesc-loop raw 0 (len raw) 0 nil)))
+    (if (fx< (bytes-find-byte raw 0 92) 0) raw (unesc-loop raw 0 (len raw) 0 nil 0)))
 
-  ;; Copies plain runs and decoded escapes from i.
-  (def- unesc-loop ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> str
+  ;; Copies plain runs and decoded escapes from i; k counts the fragments since the last collapse, so every 64 of
+  ;; them become one fragment.
+  (def- unesc-loop ((s str) (i i64) (n i64) (seg i64) (acc (list str)) (k i64)) -> str
     (cond
       ((fx>= i n) (cat-rev (if (fx> i seg) (cons (sub s seg i) acc) acc)))
       ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n))
        (let* ((c (byte s (fx+ i 1)))
-              (rep (cond ((fx= c 110) "\n") ((fx= c 116) "\t") ((fx= c 114) "\r") (t (bytes-byte c)))))
-         (unesc-loop s (fx+ i 2) n (fx+ i 2) (cons rep (if (fx> i seg) (cons (sub s seg i) acc) acc)))))
-      (t (unesc-loop s (fx+ i 1) n seg acc))))
+              (rep (cond ((fx= c 110) "\n") ((fx= c 116) "\t") ((fx= c 114) "\r") (t (bytes-byte c))))
+              (run (fx> i seg))
+              (acc1 (cons rep (if run (cons (sub s seg i) acc) acc)))
+              (k1 (fx+ k (if run 2 1))))
+         (if (fx< k1 64)
+           (unesc-loop s (fx+ i 2) n (fx+ i 2) acc1 k1)
+           (unesc-loop s (fx+ i 2) n (fx+ i 2) (collapse-top acc1 k1 nil) 0))))
+      (t (unesc-loop s (fx+ i 1) n seg acc k))))
 
   ;; Index of the LF ending a comment that starts before i (or n).
   (def- comment-end ((s str) (i i64) (n i64)) -> i64
