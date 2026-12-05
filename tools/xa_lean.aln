@@ -30,7 +30,8 @@
 ;;;      The extracted proofs must hold for every interpretation, so they cannot choose a convenient default.
 ;;;      The typed model's `aUtdInt op a b` (arithmetic on two unvalidated ints) uses the same interpretation.
 ;;;   4. Fail closed.  Forms with no faithful pure model are rejected at extraction (multiple `values`
-;;;      outside a direct bind/mv-let producer, unprovable vector bounds, contracts over string/symbol ops).
+;;;      outside a direct bind/mv-let producer, unprovable vector bounds, contracts over string/symbol ops, and any
+;;;      string literal or symbol name that is not valid UTF-8: Lean decodes each invalid sequence as U+FFFD).
 ;;;   5. Data-constructor values.  The runtime tag of a `data` variant is a compilation-dependent NUMERIC id (a
 ;;;      value prints as #(1203944 5)), so it is not a symbol and not predictable.  The model carries the tag as the
 ;;;      marker `AVal.err "__data_<len(type)>:<type>:<variant>"` (length-prefixed, hence injective: constructors, `match` and `equal` use it (same constructor <=>
@@ -331,12 +332,73 @@
         ((vecp x) (xal-has-f64-p (xal-rev-append (reverse (xal-vec-to-list x)) rest)))
         (t (xal-has-f64-p rest))))))
 
-;; Parses Alien source via the compiler's own parse-lisp reader and fails closed on any f64 literal.
+;; Tests whether a byte is a UTF-8 continuation byte (0x80..0xBF).
+(def xal-utf8-cont-p ((b i64)) -> bool
+  (and (fx>= b 128) (fx<= b 191)))
+
+;; Lean reads its source as UTF-8 and silently turns every invalid byte sequence into U+FFFD, so a literal is
+;; modelled faithfully only when bytes [i, n) are strict RFC 3629 UTF-8 (no overlongs, surrogates or > U+10FFFF).
+(def xal-utf8-valid-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b0 (at s i)))
+      (cond
+        ((fx< b0 128) (xal-utf8-valid-p s (fx+ i 1) n))
+        ((and (fx>= b0 194) (fx<= b0 223))
+         (if (and (fx< (fx+ i 1) n) (xal-utf8-cont-p (at s (fx+ i 1))))
+           (xal-utf8-valid-p s (fx+ i 2) n)
+           nil))
+        ((and (fx>= b0 224) (fx<= b0 239))
+         (if (and (fx< (fx+ i 2) n)
+                  (let ((b1 (at s (fx+ i 1))))
+                    (cond
+                      ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
+                      ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
+                      (t (xal-utf8-cont-p b1))))
+                  (xal-utf8-cont-p (at s (fx+ i 2))))
+           (xal-utf8-valid-p s (fx+ i 3) n)
+           nil))
+        ((and (fx>= b0 240) (fx<= b0 244))
+         (if (and (fx< (fx+ i 3) n)
+                  (let ((b1 (at s (fx+ i 1))))
+                    (cond
+                      ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
+                      ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
+                      (t (xal-utf8-cont-p b1))))
+                  (xal-utf8-cont-p (at s (fx+ i 2)))
+                  (xal-utf8-cont-p (at s (fx+ i 3))))
+           (xal-utf8-valid-p s (fx+ i 4) n)
+           nil))
+        (t nil)))))
+
+;; Iteratively walks parsed S-expressions and vectors for any string or symbol name whose bytes are not valid UTF-8
+;; (a runtime byte string that no Lean `String` can represent); returns t when one is found.
+(def xal-has-non-utf8-p ((stk (list any))) -> bool
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rest (cdr stk)))
+      (cond
+        ((stringp x) (if (xal-utf8-valid-p x 0 (len x)) (xal-has-non-utf8-p rest) t))
+        ((symbolp x)
+         (let ((nm (symbol-to-string x)))
+           (if (xal-utf8-valid-p nm 0 (len nm)) (xal-has-non-utf8-p rest) t)))
+        ((pairp x) (xal-has-non-utf8-p (cons (car x) (cons (cdr x) rest))))
+        ((vecp x) (xal-has-non-utf8-p (xal-rev-append (reverse (xal-vec-to-list x)) rest)))
+        (t (xal-has-non-utf8-p rest))))))
+
+;; Fail-closed message for a string or symbol whose bytes Lean would read back as a different (U+FFFD) value.
+(def xal-non-utf8-msg () -> str
+  "string literal or symbol name is not valid UTF-8 (Lean would decode it as a different string; extraction fails closed)")
+
+;; Parses Alien source via the compiler's own parse-lisp reader and fails closed on any f64 or non-UTF-8 literal.
 (def xal-parse-lisp ((src str)) -> xal-ResPair
   (let ((forms (parse-lisp src)))
-    (if (xal-has-f64-p (list forms))
-      (cons nil "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)")
-      (cons t forms))))
+    (cond
+      ((xal-has-f64-p (list forms))
+       (cons nil "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)"))
+      ((xal-has-non-utf8-p (list forms)) (cons nil (xal-non-utf8-msg)))
+      (t (cons t forms)))))
 
 ;; Parses Alien source with pure `try-parse-lisp`, returning `(t . forms)` or `(nil . msg)` without `!try`.
 (def xal-parse-lisp-guarded ((src str)) -> xal-ResPair
@@ -345,6 +407,7 @@
       ((not (eq (at r 0) 'ok)) (cons nil (cat "parse error: " (str (at r 1)))))
       ((xal-has-f64-p (list (at r 1)))
        (cons nil "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)"))
+      ((xal-has-non-utf8-p (list (at r 1))) (cons nil (xal-non-utf8-msg)))
       (t (cons t (at r 1))))))
 
 ;;; ============================================================================
@@ -999,6 +1062,10 @@
                   (xal-pure-push-cond-clauses-rev (reverse (cdr expr)) bnd rem)
                   ctx allowed effects vmap tmap epset)
                 (cons nil (cat "purity violation in " ctx ": malformed cond clauses"))))
+             ((and (eq hd 'case) (xal-proper-list-p expr) (xal-case-bare-vec-key-p (cdr expr)))
+              (cons nil (cat "Lean verify error: bare vector case key in " ctx
+                             " (the compiler reads #(a ...) as the key list (__xa_vec_lit a ...), so it matches each element"
+                             " and the symbol __xa_vec_lit, never the vector; write ((#(a ...)) ...) to match the vector)")))
              ((eq hd 'case)
               (if (and (xal-proper-list-p expr)
                        (fx>= (xal-proper-list-len expr) 2)
@@ -3962,12 +4029,19 @@
       "  if aHasNaN a || aHasNaN b then aUnmodelled \"equal-nan\" (AVal.pair a b)\n"
       "  else if aHasDataTagIntCmp a b then aUnmodelled \"equal-data-tag\" (AVal.pair a b)\n"
       "  else aBool (aValEq a b)\n"
+      "-- An undecidable key comparison yields a marker over the scrutinee AND every remaining key: a 1-element list\n"
+      "-- keeps the single-key \"case-opaque\" form expected by `alien-fuzz`'s `aCaseHit_int`, while multi-key lists use\n"
+      "-- \"case-opaque-list\" over the remaining vector so neither later keys nor a 1-key vector can collide.\n"
       "@[simp] def aCaseHit (sc : AVal) : List AVal -> AVal\n"
       "  | [] => AVal.nil\n"
-      "  | k :: rest =>\n"
+      "  | [k] =>\n"
       "    if aHasNaN sc || aHasNaN k || aHasDataTagIntCmp sc k then aUnmodelled \"case-opaque\" (AVal.pair sc k)\n"
       "    else if aValEq sc k then aTrue\n"
-      "    else aCaseHit sc rest\n"
+      "    else AVal.nil\n"
+      "  | k :: k2 :: rest =>\n"
+      "    if aHasNaN sc || aHasNaN k || aHasDataTagIntCmp sc k then aUnmodelled \"case-opaque-list\" (AVal.pair sc (AVal.vec (k :: k2 :: rest)))\n"
+      "    else if aValEq sc k then aTrue\n"
+      "    else aCaseHit sc (k2 :: rest)\n"
       "@[simp] def aPatEq (a b : AVal) : Option Bool :=\n"
       "  if aHasNaN a || aHasNaN b || aHasDataTagIntCmp a b then none else some (aValEq a b)\n"
       "@[simp] def aPatAnd : Option Bool -> Option Bool -> Option Bool\n"
@@ -4480,6 +4554,8 @@
       "@[simp] def aNth : AVal -> AVal -> AVal\n"
       "  | AVal.int i, xs => if i < 0 then AVal.nil else aNthNat i.toNat xs\n"
       "  | _, _ => AVal.nil\n"
+      "-- A key whose comparison with an element pairs a data-constructor tag with an integer (equal at runtime when the\n"
+      "-- integer is the tag's numeric id) makes the rest of the search kernel-opaque, exactly like `equal` and `case`.\n"
       "@[simp] def aAssocList (k : AVal) : AVal -> AVal\n"
       "  | AVal.pair (AVal.pair k' v') rest =>\n"
       "    if aHasDataTagIntCmp k k' then aUnmodelled \"assoc-data-tag\" (AVal.pair k (AVal.pair (AVal.pair k' v') rest))\n"
@@ -4839,6 +4915,18 @@
              (if seen-def nil (xal-valid-case-clauses-p (cdr cls) t)))
             ((and (pairp k) (not (xal-proper-list-p k))) nil)
             (t (xal-valid-case-clauses-p (cdr cls) seen-def))))))))
+
+;; Scans `case` clauses for one keyed by a bare vector literal `#(a ...)`, stopping at the first non-clause.
+(def xal-case-bare-vec-key-loop (cls)
+  (cond
+    ((not (pairp cls)) nil)
+    ((and (pairp (car cls)) (vecp (car (car cls)))) t)
+    (t (xal-case-bare-vec-key-loop (cdr cls)))))
+
+;; Detects a `case` form (given its arguments, scrutinee first) with a bare vector clause key: the compiler reads it as
+;; the key list `(__xa_vec_lit a ...)`, which the vector-alternative model would misstate, so extraction fails closed.
+(def xal-case-bare-vec-key-p (args)
+  (and (pairp args) (xal-case-bare-vec-key-loop (cdr args))))
 
 ;; Runtime `case` key semantics (observed): an atom key is one alternative, a list key is a set of
 ;; alternatives (each compared with `equal`), nil / () is the empty set (never matches).
@@ -16373,14 +16461,29 @@
          (fl-bad (list "(def bad-fl () 1.5)" "(def bad-fl () -0.0)" "(def bad-fl () '(a 1e5))" "(def bad-fl () (list 2E-3 +1.25 1.0e+22))"))
          (fl-ok (xal-parse-lisp "(def ok-fl () (list 'a.b 'e5 '1e '1. '.5 '1.2.3 '1/2 '0x1f 12 -7))"))
          (fl-rej (xal-st-all-parse-fail-p fl-bad))
+         ;; Non-UTF-8 literals: Lean would read each invalid sequence as U+FFFD (3 bytes), so (string-length "\xff")
+         ;; would "prove" 3 while the runtime returns 1, and distinct byte strings would compare equal.
+         (u8-bad (list (cat "(def bad-u8 () (string-length \"" (bytes-byte 255) "\"))")
+                       (cat "(def bad-u8 () (equal \"" (bytes-byte 254) "\" \"" (bytes-byte 255) "\"))")
+                       (cat "(def bad-u8 () '|a" (bytes-byte 195) "|)")
+                       (cat "(def bad-u8 () \"" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "\")")
+                       (cat "(def bad-u8 () \"" (bytes-byte 192) (bytes-byte 128) "\")")
+                       (cat "(def bad-u8 () \"" (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128) "\")")
+                       (cat "(law bad-u8 () (string-length \"" (bytes-byte 128) "\") 3)")))
+         (u8-rej (xal-st-all-parse-fail-p u8-bad))
+         (u8-ok (xal-parse-lisp (cat "(def ok-u8 () (list \"" (bytes-byte 195) (bytes-byte 169) "\" '|"
+                                     (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128) "|))")))
          (pass
            (and all-bad-rej
              (not (null (car r3)))
              (not (null t3))
              fl-rej
+             u8-rej
+             (not (null (car u8-ok)))
              (not (null (car fl-ok))))))
     (xal-st-report "purity-refuses-defvar-setq" pass
-      (if pass (cat "rejected " (str (length bad-srcs)) " impure or unmodeled cases + float literals (fail closed); accepted quoted symbols")
+      (if pass (cat "rejected " (str (length bad-srcs)) " impure or unmodeled cases + float and " (str (length u8-bad))
+                    " non-UTF-8 literals (fail closed); accepted quoted symbols and UTF-8 text")
         "FAILED strict purity/validation check"))))
 
 ;; Test whether an axiom name reported by `#print axioms` is one of the 3 standard Lean 4 kernel axioms.
@@ -19422,7 +19525,8 @@
              (cat "rc=" (str rc) " has_specs=" (if has-specs "t" "nil") " extract_rejected=" (if ex-rej "t" "nil")
                   " err=" err " out=" out))))))))
 
-;; Positive Alien source for the Wave-8 soundness and codegen suite covering all 7 fixes.
+;; Positive Alien source for the Wave-8 soundness and codegen suite covering all 7 fixes, plus R18 decided
+;; `member`/`assoc`/`case` results over data values that the data-tag opacity must keep provable.
 (def xal-st-w8-pos-src ()
   (cat
     "(struct RPtW8 (x i64) (y i64))\n"
@@ -19469,9 +19573,17 @@
     "(law true-w8-param-fall () (w8-param-fall (W8Some 3) 9) 9)\n"
     "(law true-w8-guard-param-hit () (w8-guard-param-fall (W8Some 3) 9) 3)\n"
     "(law true-w8-guard-param-fall () (w8-guard-param-fall (W8Some 0) 9) 9)\n"
-    "(law true-w8-guard-param-miss () (w8-guard-param-fall (W8None) 9) 9)\n"))
+    "(law true-w8-guard-param-miss () (w8-guard-param-fall (W8None) 9) 9)\n"
+    "(def r18-case-later (x) (case x ((#(1) 5) 'hit) (else 'miss)))\n"
+    "(def r18-case-data (x) (case x ((a b) 'sym) ((#(z)) 'vz) (else 'other)))\n"
+    "(law true-r18-member-data () (member (vec 'z) (list (W8None) (vec 'z))) (list (vec 'z)))\n"
+    "(law true-r18-assoc-data () (assoc 'b (list (cons 'a (W8None)) (cons 'b (W8Some 2)))) (cons 'b (W8Some 2)))\n"
+    "(law true-r18-member-int () (member 2 (list 1 2 3)) (list 2 3))\n"
+    "(law true-r18-case-later () (r18-case-later 5) 'hit)\n"
+    "(law true-r18-case-data () (r18-case-data (W8None)) 'other)\n"))
 
-;; Extraction-time negative cases for Wave-8 fixes (non-struct `(struct T)` and `data` variant collisions).
+;; Extraction-time negative cases for Wave-8 fixes (non-struct `(struct T)` and `data` variant collisions) and R18
+;; bare vector `case` keys (a key list at runtime, never a vector alternative).
 (def xal-st-w8-extract-negs ()
   (list
     "(def f ((x (struct i64))) -> i64 1)"
@@ -19487,10 +19599,14 @@
     "(struct Pt (x i64)) (data D (make-pt (x i64)))"
     "(data D (pt-x (x i64))) (struct Pt (x i64))"
     "(data W8Opt (W8None) (W8Some (v i64))) (def e1 ((x W8Opt)) -> i64 (match x ((W8None) 1) ((W8Some v) 2) ((NotACtor q) 3)))"
-    "(data W8Opt (W8None) (W8Some (v i64))) (def e3 ((x W8Opt)) -> i64 (match x ((W8None) 1) ((W8Some v) 2) ((W8Some a b c) 3)))"))
+    "(data W8Opt (W8None) (W8Some (v i64))) (def e3 ((x W8Opt)) -> i64 (match x ((W8None) 1) ((W8Some v) 2) ((W8Some a b c) 3)))"
+    "(def r18-bare-vec-key (x) (case x (#(7 8) 'hit) (else 'miss)))"
+    "(law r18-bare-vec-key-law () (case 7 (#(7 8) 'hit) (else 'miss)) 'miss)"))
 
 ;; Wave-8 bogus laws that live Lean 4.36.0 must refute (rawStruct quote, `#(...)` pat, `case` mnorm, ADT tag forgery,
-;; and opaque-pattern arms that must never collapse away the arm body, guard or fallthrough free variables).
+;; and opaque-pattern arms that must never collapse away the arm body, guard or fallthrough free variables), plus R18
+;; `case` forms differing only in keys after an opaque one, 1-key-vector vs multi-key collision, and `member`/`assoc`
+;; data-tag forgeries.
 (def xal-st-w8-kernel-negs ()
   (list
     "(struct RPt (x i64) (y i64)) (def f (p) (match p ('#(__struct_rpt 1 2) 'hit) (_ 'miss))) (law bogus-w8-1a () (f (make-rpt 1 2)) 'miss)"
@@ -19519,7 +19635,13 @@
     "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MySome v) :when (> v 0) v) (_ y))) (law bogus-w8-6c (y1 y2) (f (vec 0 5) y1) (f (vec 0 5) y2))"
     "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ('#(5301224) 'hit) (_ y))) (law bogus-w8-6d (y1 y2) (f (MyNone) y1) (f (MyNone) y2))"
     "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((or (MyNone) (MySome 1)) :when (> y 0) 1) (_ y))) (law bogus-w8-6e (y1 y2) (f (vec 0) y1) (f (vec 0) y2))"
-    "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MyNone) 1) (_ y))) (def g (x y) (match x ((MyNone) 7) (_ y))) (law bogus-w8-6f (y) (f (vec 0) y) (g (vec 0) y))"))
+    "(data MyOpt (MyNone) (MySome (v i64))) (def f (x y) (match x ((MyNone) 1) (_ y))) (def g (x y) (match x ((MyNone) 7) (_ y))) (law bogus-w8-6f (y) (f (vec 0) y) (g (vec 0) y))"
+    "(data MyOpt (MyNone) (MySome (v i64))) (def f (x) (case x ((#(5301225) #(5301224)) 'hit) (else 'miss))) (def g (x) (case x ((#(5301225)) 'hit) (else 'miss))) (law bogus-r18-1a () (f (MyNone)) (g (MyNone)))"
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-r18-1b () (case (MyNone) ((#(5301225) #(5301224)) 'hit) (else 'miss)) (case (MyNone) ((#(5301225)) 'hit) (else 'miss)))"
+    "(data MyOpt (MyNone) (MySome (v any))) (def f (x) (case x ((#(#(5301225 #(5301224)) #(5301224))) 'hit) (else 'miss))) (def g (x) (case x ((#(5301225 #(5301224)) #(5301224)) 'hit) (else 'miss))) (law bogus-r18-1c () (f (MySome (MyNone))) (g (MySome (MyNone))))"
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-r18-2a () (member (vec 5301224) (list (MyNone))) nil)"
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-r18-2b () (assoc (vec 5301224) (list (cons (MyNone) 1))) nil)"
+    "(data MyOpt (MyNone) (MySome (v i64))) (law bogus-r18-2c () (member (vec 5301225 3) (list 1 (MySome 3))) nil)"))
 
 ;; Prepares the Wave-8 Lean 4 soundness and codegen suite (positive file, extraction rejections, and kernel negatives).
 (def xal-st-prep-w8 (lean-bin tmp-dir use-pre) !fs
@@ -19541,7 +19663,10 @@
                                    (xal-str-contains-p lean-code "theorem law_true_w8_veclit")
                                    (xal-str-contains-p lean-code "theorem law_true_w8_case_hit")
                                    (xal-str-contains-p lean-code "theorem law_true_w8_param_fall")
-                                   (xal-str-contains-p lean-code "theorem law_true_w8_guard_param_fall")))
+                                   (xal-str-contains-p lean-code "theorem law_true_w8_guard_param_fall")
+                                   (xal-str-contains-p lean-code "theorem law_true_r18_member_data")
+                                   (xal-str-contains-p lean-code "theorem law_true_r18_assoc_data")
+                                   (xal-str-contains-p lean-code "theorem law_true_r18_case_later")))
                    (no-sorry-src (not (xal-str-contains-p lean-code "sorry")))
                    (nr (progn
                          (write-file ppath lean-code)
