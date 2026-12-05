@@ -92,10 +92,89 @@
          (chk "tao-acr-cross-shard-async-inverse" ok-inv)
          (chk "tao-acr-range" (and (= (len rng) 1) (= (tao/taoassoc-id2 (car rng)) 2))))))
 
+;; 3. Test follower refill-version fencing (stale refill ver < inv-ver rejected) and TaoFFlushAll.
+(def- test-tao-refill-fence-and-flush () -> bool (!io !actors)
+  (let* ((cl (tacr/tao-cluster-start 4 2 256))
+         (_a (tacr/tao-cluster-obj-add cl 0 10 'user "v1"))
+         (_u (tacr/tao-cluster-obj-update cl 0 10 "v2"))
+         ;; Follower 1 receives invalidation at ver=5, then a stale refill at ver=2 carrying "stale-v1".
+         (_iv (tacr/tao-cluster-inject-inv-obj cl 1 10 5))
+         (_sr (tacr/tao-cluster-inject-refill-obj cl 1 10 (tao/make-taoobj 10 'user 2 "stale-v1") 2))
+         ;; Reading id=10 on follower 1 MUST miss stale cache and fetch authoritative "v2" from leader!
+         (st-before (tacr/tao-cluster-follower-stats cl 1))
+         (g1 (tacr/tao-cluster-obj-get cl 1 10))
+         (st-after (tacr/tao-cluster-follower-stats cl 1))
+         ;; Same refill fence for association count cache: invalidate at ver=10, inject stale count=99 at ver=4.
+         (_ic (tacr/tao-cluster-inject-inv-assoc cl 1 10 'friend 10))
+         (_sc (tacr/tao-cluster-inject-refill-count cl 1 10 'friend 99 4))
+         (c-real (tacr/tao-cluster-assoc-count cl 1 10 'friend))
+         ;; Now populate follower 0 cache, verify hit, then flush all followers and verify miss!
+         (g0a (tacr/tao-cluster-obj-get cl 0 10))
+         (g0b (tacr/tao-cluster-obj-get cl 0 10))
+         (st0-pre (tacr/tao-cluster-follower-stats cl 0))
+         (fl-ok (tacr/tao-cluster-flush-all cl))
+         (g0c (tacr/tao-cluster-obj-get cl 0 10))
+         (st0-post (tacr/tao-cluster-follower-stats cl 0))
+         (_st (tacr/tao-cluster-stop cl)))
+    (and (chk "refill-fence-rejects-stale-obj"
+              (and (not (null g1)) (equal (tao/taoobj-data g1) "v2")
+                   (= (cdr st-after) (fx+ (cdr st-before) 1))))
+         (chk "refill-fence-rejects-stale-cnt" (= c-real 0))
+         (chk "flush-all-clears-cache"
+              (and fl-ok (not (null g0a)) (not (null g0b)) (not (null g0c))
+                   (= (cdr st0-post) (fx+ (cdr st0-pre) 1)))))))
+
+;; 4. Test canonical write-owner routing for cross-shard FRIEND <-> FRIEND and anti-entropy repair.
+(def- test-tao-canonical-and-anti-entropy () -> bool (!io !actors)
+  (let* ((cl (tacr/tao-cluster-start 4 2 256))
+         (_reg (tacr/tao-cluster-register-inverse cl 'friend 'friend))
+         ;; Simulate dropped async inverse messages across shards!
+         (_dr1 (tacr/tao-cluster-set-drop-inv cl t))
+         ;; Write (2, friend, 1) -> canonical owner is shard(min(1,2)) = shard 1!
+         ;; Because drop-inv is true, shard 1 has (1->2) but shard 2 dropped (2->1).
+         (ok1 (tacr/tao-cluster-assoc-add cl 1 2 'friend 1 1000 "from-2"))
+         (c1-pre (tacr/tao-cluster-assoc-count cl 0 1 'friend))
+         (c2-pre (tacr/tao-cluster-assoc-count cl 1 2 'friend))
+         ;; Run deterministic anti-entropy sync -> must repair dropped (2->1) symmetrically!
+         (synced1 (tacr/tao-cluster-anti-entropy-sync cl))
+         (_fl1 (tacr/tao-cluster-flush-all cl))
+         (c1-post (tacr/tao-cluster-assoc-count cl 0 1 'friend))
+         (c2-post (tacr/tao-cluster-assoc-count cl 1 2 'friend))
+         ;; Now delete from the non-canonical side (2, friend, 1) while drop-inv is still true!
+         (ok2 (tacr/tao-cluster-assoc-delete cl 1 2 'friend 1))
+         ;; Canonical owner shard 1 has tombstone (count 0), shard 2 still stale (count 1).
+         (_fl2 (tacr/tao-cluster-flush-all cl))
+         (c1-del-pre (tacr/tao-cluster-assoc-count cl 0 1 'friend))
+         (c2-del-pre (tacr/tao-cluster-assoc-count cl 1 2 'friend))
+         ;; Anti-entropy sync propagates the tombstone (ver=2, tombstone=t) symmetrically!
+         (synced2 (tacr/tao-cluster-anti-entropy-sync cl))
+         (_fl3 (tacr/tao-cluster-flush-all cl))
+         (c1-del-post (tacr/tao-cluster-assoc-count cl 0 1 'friend))
+         (c2-del-post (tacr/tao-cluster-assoc-count cl 1 2 'friend))
+         ;; Re-enable normal async delivery and add (3, friend, 1) + (1, friend, 3) from both sides.
+         (_dr2 (tacr/tao-cluster-set-drop-inv cl nil))
+         (_a1 (tacr/tao-cluster-assoc-add cl 0 3 'friend 1 2000 "side-3"))
+         (_a2 (tacr/tao-cluster-assoc-add cl 1 1 'friend 3 3000 "side-1"))
+         (_sync3 (tacr/tao-cluster-anti-entropy-sync cl))
+         (_fl4 (tacr/tao-cluster-flush-all cl))
+         (r1 (tacr/tao-cluster-assoc-range cl 0 1 'friend 0 10))
+         (r3 (tacr/tao-cluster-assoc-range cl 1 3 'friend 0 10))
+         (_st (tacr/tao-cluster-stop cl)))
+    (and (chk "canon-add-routed-to-min" (and ok1 (= c1-pre 1) (= c2-pre 0)))
+         (chk "anti-entropy-repairs-add" (and (>= synced1 1) (= c1-post 1) (= c2-post 1)))
+         (chk "canon-del-routed-to-min" (and ok2 (= c1-del-pre 0) (= c2-del-pre 1)))
+         (chk "anti-entropy-repairs-tombstone" (and (>= synced2 1) (= c1-del-post 0) (= c2-del-post 0)))
+         (chk "cross-shard-self-inv-converges"
+              (and (= (len r1) 1) (= (len r3) 1)
+                   (= (tao/taoassoc-time (car r1)) 3000)
+                   (= (tao/taoassoc-time (car r3)) 3000))))))
+
 ;; Run both pure TAO and distributed 2-tier ACR TAO test suites.
 (def main () -> i64 (!io !actors)
   (let* ((t1 (test-tao-pure))
-         (t2 (test-tao-acr-cluster)))
-    (if (and t1 t2)
+         (t2 (test-tao-acr-cluster))
+         (t3 (test-tao-refill-fence-and-flush))
+         (t4 (test-tao-canonical-and-anti-entropy)))
+    (if (and t1 t2 t3 t4)
       (progn (print "[PASS] AlienDB TAO pure graph + 2-tier ACR leader/follower cache ALL PASSED") 0)
       (progn (print "[FAIL] AlienDB TAO suite had failures") 1))))
