@@ -499,7 +499,11 @@ static void rt_plan_free_struct(RtCompiledPlan *pl) {
 
 /* True iff pl owns a CUDA Graph exec or device buffers, which freeing would cuMemFree. */
 static bool rt_plan_owns_cg(const RtCompiledPlan *pl) {
-    return pl->cg_exec || pl->cg_n_in > 0 || pl->cg_n_out > 0 || pl->cg_n_scratch > 0;
+    if (pl->cg_exec || pl->cg_n_in > 0 || pl->cg_n_out > 0 || pl->cg_n_scratch > 0) return true;
+    /* CR2-W3: plan-owned persistent device scratch (TBE_BWD_ADAGRAD) is cuMemFree'd too. */
+    for (int i = 0; pl->ops && i < pl->n_ops; ++i)
+        if (pl->ops[i].dscratch && pl->ops[i].dscratch->ptr) return true;
+    return false;
 }
 
 /* State-aware plan free (destroys any persistent CUDA Graph resources first). */
@@ -2061,6 +2065,12 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                 if (rank < 1 || rank > 8) {
                     strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "bad CUDA COPY_STRIDED rank"); return false;
                 }
+                /* Reject what the f32 kernel would refuse before allocating and zero-filling the output. */
+                if (!s->is_cuda || s->dtype != DT_F32 || op->in_st[rank - 1] != 1 || op->out_st[rank - 1] != 1) {
+                    strcpy(errcode, "ERR_INVALID_ARG");
+                    snprintf(errbuf, errsz, "CUDA COPY_STRIDED needs a device f32 source and unit inner strides");
+                    return false;
+                }
                 for (int d = 0; d < rank; ++d) {
                     if (op->shape[d] < 0 || __builtin_mul_overflow(iter_n, op->shape[d], &iter_n)) {
                         strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "bad CUDA COPY_STRIDED shape"); return false;
@@ -2346,10 +2356,15 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
             }
             /* CR2-W3 begin */
             if (st->is_cuda) {
+                /* Inside a caller's CGRAPH_BEGIN capture the caller's graph must not embed the
+                 * plan-owned scratch (PLAN_FREE would free it under the graph): a temporary pooled
+                 * slot is used instead, which CGRAPH_END pins for the graph's lifetime. */
+                bool caller_capture = st->cu.is_capturing && !st->plan_own_capture;
+                RtCudaScratch *tps = caller_capture ? NULL : op->dscratch;
                 if (!rt_cuda_op_tbe_bwd_adagrad(st, sw, sa, sd, sro, si, sbo, spsw,
                                                 op->dims[0], op->dims[1], op->dims[2],
                                                 op->fparams[0], op->fparams[1], op->fparams[2],
-                                                (int)op->dims[3], (int)op->dims[5], op->dscratch, out_h,
+                                                (int)op->dims[3], (int)op->dims[5], tps, out_h,
                                                 errcode, errbuf, errsz))
                     return false;
                 /* Only an executed (not recorded, not warm-up) update mutates caller state. */
@@ -2558,7 +2573,9 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                 strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "plan kernel no longer loaded"); return false;
             }
             AlienArg kargs[48];
-            int kslots[48];
+            /* CR2-W3: resolved slot pointers, never `sl - st->slots`: in a plan's own capture a
+             * REF_INPUT resolves to a synthetic capture slot outside st->slots. */
+            RtSlot *kslots[48];
             memset(kargs, 0, sizeof(kargs));
             memset(kslots, 0, sizeof(kslots));
             bool writes_ext = false;
@@ -2566,7 +2583,7 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                 const RtPlanKernelArg *pa = &kl->args[a];
                 if (pa->arg_kind == 3) {
                     kargs[a] = pa->scalar;
-                    kslots[a] = 0;
+                    kslots[a] = NULL;
                 } else {
                     RtSlot *sl = rt_plan_resolve_slot(st, &pa->ref, reg_h, in_slots);
 
@@ -2578,7 +2595,7 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                     kargs[a].dtype = (int32_t)pa->dtype;
                     kargs[a].ptr = sl->is_cuda ? (void *)(uintptr_t)sl->dev_ptr : sl->host_ptr;
                     kargs[a].len = sl->numel;
-                    kslots[a] = (int)(sl - st->slots);
+                    kslots[a] = sl;
                     if (pa->writes_ext) writes_ext = true;
                 }
             }
@@ -2950,6 +2967,7 @@ cg_replay_fail:
         }
         if (prep_ok && st->cu.cuStreamBeginCapture_v2(st->cu.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) == CUDA_SUCCESS) {
             st->cu.is_capturing = true;
+            st->plan_own_capture = true;
             capture_active = true;
             capture_attempted = true;
         } else {
@@ -3052,6 +3070,7 @@ plan_exec:
         CUgraph graph = NULL;
         CUresult eres = st->cu.cuStreamEndCapture(st->cu.stream, &graph);
         st->cu.is_capturing = false;
+        st->plan_own_capture = false;
         capture_active = false;
         if (eres != CUDA_SUCCESS || !graph) {
             if (graph) st->cu.cuGraphDestroy(graph);
@@ -3320,6 +3339,7 @@ plan_failed:
         (void)st->cu.cuStreamEndCapture(st->cu.stream, &g);
         if (g) (void)st->cu.cuGraphDestroy(g);
         st->cu.is_capturing = false;
+        st->plan_own_capture = false;
         capture_active = false;
         rt_plan_cg_destroy(st, pl);
         pl->cg_disabled = true;

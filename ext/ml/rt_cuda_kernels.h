@@ -997,11 +997,18 @@ static void rt_cpu_launch_pool_task(void *ctx, int tid, int nthreads) {
     }
 }
 
+/* Resolves handle-derived slot indices (0 = scalar or no slot) to slot pointers for
+ * rt_kernel_launch; an out-of-range index maps to NULL, which the launch rejects. */
+static void rt_kernel_slot_ptrs(RtState *st, int nargs, const int *slots, RtSlot **out) {
+    for (int i = 0; i < nargs; ++i)
+        out[i] = (slots[i] > 0 && slots[i] < RT_MAX_SLOTS) ? &st->slots[slots[i]] : NULL;
+}
+
 static bool rt_kernel_launch(RtState *st, int kid,
                              uint32_t gx, uint32_t gy, uint32_t gz,
                              uint32_t bx, uint32_t by, uint32_t bz,
                              bool checked, bool sync_after, bool plan_launch, int nargs,
-                             const AlienArg *args, const int *arg_slots,
+                             const AlienArg *args, RtSlot *const *arg_slot_ptrs,
                              uint32_t *out_err_flag, bool *submitted,
                              char *errcode, char *errbuf, size_t errsz) {
     if (out_err_flag) *out_err_flag = 0;
@@ -1050,21 +1057,25 @@ static bool rt_kernel_launch(RtState *st, int kid,
         }
     }
 
-    /* Enforce backend match between kernel (c11 vs ptx) and slice args */
-    if (arg_slots) {
+    /* Enforce backend match between kernel (c11 vs ptx) and slice args. arg_slot_ptrs[i] is the
+     * resolved slot of slice arg i: a live entry of st->slots or, during a plan's own CUDA Graph
+     * auto-capture, the synthetic slot standing for a plan input's persistent capture buffer, so
+     * it is checked by pointer and never converted to a st->slots index. */
+    if (arg_slot_ptrs) {
         for (int i = 0; i < nargs; ++i) {
             if (args[i].kind == 1 || args[i].kind == 2) {
-                if (arg_slots[i] <= 0 || arg_slots[i] >= RT_MAX_SLOTS || !st->slots[arg_slots[i]].in_use) {
+                const RtSlot *sp = arg_slot_ptrs[i];
+                if (!sp || !sp->in_use) {
                     if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
                     if (errbuf && errsz > 0) snprintf(errbuf, errsz, "invalid slice slot for arg %d", i);
                     return false;
                 }
-                if (st->slots[arg_slots[i]].is_cuda != k->is_ptx) {
+                if (sp->is_cuda != k->is_ptx) {
                     if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
                     if (errbuf && errsz > 0) snprintf(errbuf, errsz, "backend mismatch between kernel and arg %d", i);
                     return false;
                 }
-                if (args[i].kind == 2 && st->slots[arg_slots[i]].is_mmap && !st->slots[arg_slots[i]].mmap_writable) {
+                if (args[i].kind == 2 && sp->is_mmap && !sp->mmap_writable) {
                     if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
                     if (errbuf && errsz > 0) {
                         snprintf(errbuf, errsz, "cannot pass read-only mmap slot as writable slice (arg %d)", i);
@@ -1075,12 +1086,20 @@ static bool rt_kernel_launch(RtState *st, int kid,
         }
     }
 
-    /* Strict non-overlap alias check */
-    if (arg_slots) {
+    /* Strict non-overlap alias check: two slice args alias when they resolve to the same slot or
+     * to the same non-empty buffer (distinct synthetic capture slots can share a base address). */
+    if (arg_slot_ptrs) {
         for (int i = 0; i < nargs; ++i) {
-            if (arg_slots[i] <= 0) continue;
+            const RtSlot *si = (args[i].kind == 1 || args[i].kind == 2) ? arg_slot_ptrs[i] : NULL;
+            if (!si) continue;
             for (int j = i + 1; j < nargs; ++j) {
-                if (arg_slots[j] <= 0 || arg_slots[i] != arg_slots[j]) continue;
+                const RtSlot *sj = (args[j].kind == 1 || args[j].kind == 2) ? arg_slot_ptrs[j] : NULL;
+                if (!sj) continue;
+                bool same = si == sj;
+                if (!same && si->is_cuda == sj->is_cuda && si->nbytes > 0 && sj->nbytes > 0)
+                    same = si->is_cuda ? (si->dev_ptr != 0 && si->dev_ptr == sj->dev_ptr)
+                                       : (si->host_ptr != NULL && si->host_ptr == sj->host_ptr);
+                if (!same) continue;
                 if (args[i].kind != 2 && args[j].kind != 2) continue;
                 bool allowed = false;
                 for (int a = 0; a < k->naliases; ++a) {
@@ -1095,8 +1114,7 @@ static bool rt_kernel_launch(RtState *st, int kid,
                 if (!allowed) {
                     if (errcode) strcpy(errcode, "ERR_ALIAS_VIOLATION");
                     if (errbuf && errsz > 0) {
-                        snprintf(errbuf, errsz, "aliasing violation between args %d and %d (slot %d)",
-                                 i, j, arg_slots[i]);
+                        snprintf(errbuf, errsz, "aliasing violation between args %d and %d", i, j);
                     }
                     return false;
                 }
@@ -1120,8 +1138,8 @@ static bool rt_kernel_launch(RtState *st, int kid,
         size_t p_idx = 0;
         for (int i = 0; i < nargs; ++i) {
             if (args[i].kind == 1 || args[i].kind == 2) {
-                dev_ptrs[i] = (arg_slots && arg_slots[i] > 0)
-                                  ? st->slots[arg_slots[i]].dev_ptr
+                dev_ptrs[i] = (arg_slot_ptrs && arg_slot_ptrs[i])
+                                  ? arg_slot_ptrs[i]->dev_ptr
                                   : (CUdeviceptr)(uintptr_t)args[i].ptr;
                 lens[i] = args[i].len;
                 params[p_idx++] = &dev_ptrs[i];
