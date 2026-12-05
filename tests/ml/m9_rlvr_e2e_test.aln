@@ -1,6 +1,6 @@
 ;;; tests/ml/m9_rlvr_e2e_test.aln -- M9-E RLVR & Inference Benchmark E2E Acceptance Suite.
 ;;;
-;;; Exercises all 6 M9-E acceptance gates (strict, zero skips):
+;;; Exercises all 8 M9-E acceptance gates (strict, zero skips):
 ;;;   1. Train-serve LoRA parity: live InferEngine with published exp.ml.lora adapter
 ;;;      matches pure llama-forward(lora-apply-params(...)) token-for-token and diverges
 ;;;      from the unadapted base model.
@@ -17,6 +17,11 @@
 ;;;   6. Script entry points: build/alien-run on bench/ml/bench_infer.aln and
 ;;;      examples/ml/rlvr_loop_demo.aln reaches xa-cli-main (--help prints usage) and bad
 ;;;      flags or an --out path in a missing directory exit 2 before any work runs.
+;;;   7. Non-finite reward safety: NaN/+-Inf/overflowing rewards give all-zero advantages and a group holding any
+;;;      non-finite advantage skips backward with every LoRA tensor and AdamState bit-for-bit unchanged.
+;;;   8. Admission guards: infer-fork-rollouts! rejects unknown adapters, out-of-vocabulary or negative prompt IDs
+;;;      and prompts over the context limit exactly like infer-submit-request!, and LoRA bind/publish rejects
+;;;      rank <= 0 and a non-finite alpha.
 ;;;
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m9_rlvr_e2e_test.aln --run main
@@ -97,34 +102,38 @@
     (norm-advantages (cdr xs) mu sigma
       (cons (f64/ (f64- (car xs) mu) (f64+ sigma 1.0e-8)) acc))))
 
-;; Computes GRPO group-relative advantages; returns all zeros when std < 1e-8.
+;; Computes GRPO group-relative advantages. Returns all zeros (no learning signal: the update is skipped) when the
+;; group std is below 1e-8 or the mean or std is NaN/+-Inf. A NaN or +-Inf reward always makes the mean non-finite
+;; (and an overflowing finite spread the std), so a poisoned reward can never become a NaN advantage or gradient.
 (def- grpo-advantages ((rewards (list f64))) -> (list f64)
   (let* ((mu (list-mean rewards 0.0 0))
          (sigma (list-std rewards mu 0.0 0)))
-    (if (f64< sigma 1.0e-8)
+    (if (or (not (num/f64-finite-p mu)) (not (num/f64-finite-p sigma)) (f64< sigma 1.0e-8))
       (make-zero-list rewards nil)
       (norm-advantages rewards mu sigma nil))))
 
-;; Returns t iff every advantage in advs has magnitude < 1e-10.
+;; Returns t iff any f64 in xs is NaN or +-Inf.
+(def- any-nonfinite-p ((xs (list f64))) -> bool
+  (cond
+    ((null xs) nil)
+    ((not (num/f64-finite-p (car xs))) t)
+    (t (any-nonfinite-p (cdr xs)))))
+
+;; Returns t iff the advantages carry no usable learning signal, so grpo-update skips backward: every advantage is
+;; finite with magnitude < 1e-10, or any advantage is NaN/+-Inf (a poisoned group is skipped, never applied).
 (def- all-zero-advs-p ((advs (list f64))) -> bool
   (cond
     ((null advs) t)
-    ((not (f64< (abs-f64 (car advs)) 1.0e-10)) nil)
+    ((not (num/f64-finite-p (car advs))) t)
+    ((not (f64< (abs-f64 (car advs)) 1.0e-10)) (any-nonfinite-p (cdr advs)))
     (t (all-zero-advs-p (cdr advs)))))
 
-;; Returns t iff any f64 in xs is NaN.
-(def- any-nan-p ((xs (list f64))) -> bool
-  (cond
-    ((null xs) nil)
-    ((not (f64= (car xs) (car xs))) t)
-    (t (any-nan-p (cdr xs)))))
-
-;; Returns t iff no tensor in ts contains NaN.
-(def- check-no-nan ((ts (list ten/Tensor))) -> bool
+;; Returns t iff every tensor in ts holds only finite values (no NaN, no +-Inf).
+(def- check-all-finite ((ts (list ten/Tensor))) -> bool
   (cond
     ((null ts) t)
-    ((any-nan-p (ten/tensor-to-list (car ts))) nil)
-    (t (check-no-nan (cdr ts)))))
+    ((any-nonfinite-p (ten/tensor-to-list (car ts))) nil)
+    (t (check-all-finite (cdr ts)))))
 
 ;; Returns t iff two f64 lists are element-wise identical.
 (def- f64-lists-eq-p ((xs (list f64)) (ys (list f64))) -> bool
@@ -466,7 +475,7 @@
            (new-opt (car (cdr upd)))
            (mean-kl (car (cdr (cdr upd))))
            (_ckl (assert-true "k3 KL non-negative and finite"
-                   (and (f64= mean-kl mean-kl) (not (f64< mean-kl -1.0e-6)) (f64< mean-kl 1.0e30))))
+                   (and (num/f64-finite-p mean-kl) (not (f64< mean-kl -1.0e-6)))))
            (rpub (eng/infer-publish-lora! eng2 adapter-id lora-cfg new-adapter t)))
       (assert-true (cat "step " (str step-idx) " publish ok") (ok-p rpub))
       (list (cdr rpub) new-adapter new-opt (list-mean rewards 0.0 0) shared mean-kl))))
@@ -517,7 +526,7 @@
              (live-snaps (eng/inferengine-adapter-snaps final-engine2))
              (ents-after (sys-readdir tmpdir)))
         (assert-ok "rlvr teardown" (eng/infer-engine-teardown! final-engine2))
-        (assert-true "no NaN in final adapter" (check-no-nan (ag/tree-leaves final-adapter)))
+        (assert-true "no NaN/Inf in final adapter" (check-all-finite (ag/tree-leaves final-adapter)))
         (assert-eq "zero serialized checkpoint files written to tmpdir" ents-before ents-after)
         (assert-true "retired in-memory adapter snapshots drained (only active v13 remains)"
           (and (fx= (list-len live-snaps) 1)
@@ -555,7 +564,7 @@
     (assert-true "all rewards == 0.5" (f64-lists-eq-p rewards (list 0.5 0.5 0.5 0.5)))
     (assert-true "all zero advantages" (all-zero-advs-p advs))
     (assert-true "backward skipped on std==0" (null did-step))
-    (assert-true "no NaN in adapter" (check-no-nan (ag/tree-leaves adapter-after)))
+    (assert-true "no NaN/Inf in adapter" (check-all-finite (ag/tree-leaves adapter-after)))
     (assert-true "adapter tensors bit-for-bit unchanged"
       (param-maps-eq-p (map-keys adapter) adapter adapter-after))
     (assert-eq "adamw step counter unchanged"
@@ -630,6 +639,121 @@
     t))
 
 ;; ---------------------------------------------------------------------------
+;; Gate 7: Non-Finite Reward Safety (NaN / +-Inf never reach backward)
+;; ---------------------------------------------------------------------------
+
+;; Builds the fixed 4-rollout group of Gate 3 (prompt 1 2 3 4, four 4-token completions).
+(def- make-fixed-rollouts () -> (list eng/RolloutResult)
+  (list (eng/make-rolloutresult (list 1 2 3 4) (list 0 1 2 3) 'length 0 3 1 1)
+        (eng/make-rolloutresult (list 1 2 3 4) (list 4 5 6 7) 'length 0 3 1 1)
+        (eng/make-rolloutresult (list 1 2 3 4) (list 2 3 4 5) 'length 0 3 1 1)
+        (eng/make-rolloutresult (list 1 2 3 4) (list 6 7 8 9) 'length 0 3 1 1)))
+
+;; Gate 7: NaN, +-Inf and overflowing rewards yield all-zero advantages, all-zero-advs-p skips any group holding a
+;; non-finite advantage, and grpo-update on such a group is a bit-for-bit no-op on the adapter and AdamState.
+(def- test-nonfinite-rewards! () -> bool (!io)
+  (let* ((nan (num/f64-nan))
+         (inf (num/f64-inf))
+         (ninf (num/f64-ninf))
+         (big 1.0e308)
+         (nbig (f64- 0.0 1.0e308))
+         (zeros4 (list 0.0 0.0 0.0 0.0))
+         (a-nan (grpo-advantages (list 0.5 nan 0.25 1.0)))
+         (a-inf (grpo-advantages (list inf 0.0 0.5 1.0)))
+         (a-ninf (grpo-advantages (list 0.0 ninf 0.5 1.0)))
+         (a-mixed (grpo-advantages (list inf ninf 0.5 1.0)))
+         (a-ovf (grpo-advantages (list big nbig big nbig)))
+         (a-ok (grpo-advantages (list 0.0 1.0 0.0 1.0)))
+         (llama-cfg (make-rlvr-llama-cfg))
+         (base (init-base-params 42))
+         (lora-cfg (make-rlvr-lora-cfg))
+         (adapter (lora/lora-init-adapters base lora-cfg 7))
+         (opt0 (optim/adamw-init adapter))
+         (results (make-fixed-rollouts))
+         (ref-lps (compute-ref-log-probs llama-cfg base results 16 nil))
+         (upd (grpo-update llama-cfg base adapter lora-cfg opt0 results (list nan 1.0 -1.0 0.0) ref-lps 0.02 0.15 16))
+         (upd-inf (grpo-update llama-cfg base adapter lora-cfg opt0 results (list 1.0 -1.0 inf 0.0) ref-lps 0.02 0.15 16)))
+    (assert-true "NaN reward -> zero advantages" (f64-lists-eq-p a-nan zeros4))
+    (assert-true "+Inf reward -> zero advantages" (f64-lists-eq-p a-inf zeros4))
+    (assert-true "-Inf reward -> zero advantages" (f64-lists-eq-p a-ninf zeros4))
+    (assert-true "+Inf and -Inf rewards -> zero advantages" (f64-lists-eq-p a-mixed zeros4))
+    (assert-true "overflowing reward spread -> zero advantages" (f64-lists-eq-p a-ovf zeros4))
+    (assert-true "finite spread -> finite non-zero advantages"
+      (and (not (any-nonfinite-p a-ok)) (not (all-zero-advs-p a-ok))))
+    (assert-true "all-zero-advs-p skips a trailing NaN advantage" (all-zero-advs-p (list 1.0 nan)))
+    (assert-true "all-zero-advs-p skips a +Inf advantage" (all-zero-advs-p (list inf)))
+    (assert-true "all-zero-advs-p skips -Inf after zeros" (all-zero-advs-p (list 0.0 0.0 ninf)))
+    (assert-true "all-zero-advs-p keeps a finite signal" (not (all-zero-advs-p (list 0.5 -0.5))))
+    (assert-true "NaN-advantage group skips backward" (null (nth 3 upd)))
+    (assert-true "+Inf-advantage group skips backward" (null (nth 3 upd-inf)))
+    (assert-true "NaN group leaves adapter bit-for-bit unchanged"
+      (param-maps-eq-p (map-keys adapter) adapter (car upd)))
+    (assert-true "+Inf group leaves adapter bit-for-bit unchanged"
+      (param-maps-eq-p (map-keys adapter) adapter (car upd-inf)))
+    (assert-eq "NaN group leaves adamw step unchanged"
+      (optim/adamstate-step opt0) (optim/adamstate-step (car (cdr upd))))
+    (print "  [OK] Gate 7: Non-finite rewards (NaN/+-Inf/overflow -> 0 advantages, poisoned group skipped, 0 param change)")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 8: Fork-Rollout Admission + LoRA Bind Guards
+;; ---------------------------------------------------------------------------
+
+;; Returns t iff r is an err result whose message contains needle.
+(def- err-has-p ((r any) (needle str)) -> bool
+  (and (pairp r) (eq (car r) 'err) (stringp (cdr r)) (strx/contains (cdr r) needle)))
+
+;; Returns n copies of token id x prepended to acc (builds over-long prompts for the context-limit guard).
+(def- repeat-id ((x i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (repeat-id x (fx- n 1) (cons x acc))))
+
+;; Gate 8: infer-fork-rollouts! applies infer-submit-request!'s admission guards (unknown adapter, out-of-vocabulary
+;; or negative prompt IDs, a prompt over the engine context limit) and leaves the engine usable, while
+;; infer-bind-lora! and infer-publish-lora! reject rank <= 0 and a non-finite or negative alpha before any upload.
+(def- test-fork-admission-and-bind-guards! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((cfg (make-rlvr-cfg))
+         (base-params (init-base-params 42))
+         (lora-cfg (make-rlvr-lora-cfg))
+         (suffixes (lora/loraconfig-target-suffixes lora-cfg))
+         (adapter (lora/lora-init-adapters base-params lora-cfg 7))
+         (scfg (samp/make-samplingconfig 0.9 0 1.0 0.0 1.0 0.0 0.0 5 (list 15) nil))
+         (rinit (eng/infer-engine-init-live! sess cfg base-params 'none 64 4 t)))
+    (assert-true "guards init ok" (ok-p rinit))
+    (let* ((eng0 (cdr rinit))
+           (r-unk (eng/infer-fork-rollouts! eng0 (list 1 2 3) 2 "no_such_adapter" scfg 4))
+           (r-oov (eng/infer-fork-rollouts! eng0 (list 1 16 3) 2 "" scfg 4))
+           (r-neg (eng/infer-fork-rollouts! eng0 (list 1 -1 3) 2 "" scfg 4))
+           (r-ctx (eng/infer-fork-rollouts! eng0 (repeat-id 1 65 nil) 2 "" scfg 4))
+           (r-sub-ctx (eng/infer-submit-request! eng0 (repeat-id 1 65 nil) "" scfg nil 4))
+           (r-ok (eng/infer-fork-rollouts! eng0 (list 1 2 3) 2 "" scfg 4))
+           (_cok (assert-true "valid fork after rejected forks ok" (ok-p r-ok)))
+           (eng1 (car (cdr r-ok)))
+           (r-rank0 (eng/infer-publish-lora! eng1 "r0" (lora/make-loraconfig 0 4.0 suffixes) adapter t))
+           (r-rankn (eng/infer-publish-lora! eng1 "rn" (lora/make-loraconfig -2 4.0 suffixes) adapter t))
+           (r-alpha (eng/infer-publish-lora! eng1 "ra" (lora/make-loraconfig 4 (num/f64-nan) suffixes) adapter t))
+           (r-bind0 (mdl/infer-bind-lora! sess (lora/make-loraconfig 0 4.0 suffixes) adapter t))
+           (r-bindn (mdl/infer-bind-lora! sess (lora/make-loraconfig -1 4.0 suffixes) adapter t))
+           (r-bind-nan (mdl/infer-bind-lora! sess (lora/make-loraconfig 4 (num/f64-nan) suffixes) adapter t))
+           (r-bind-inf (mdl/infer-bind-lora! sess (lora/make-loraconfig 4 (num/f64-inf) suffixes) adapter t))
+           (r-bind-neg (mdl/infer-bind-lora! sess (lora/make-loraconfig 4 -1.0 suffixes) adapter t)))
+      (assert-ok "guards teardown" (eng/infer-engine-teardown! eng1))
+      (assert-true "fork rejects an unknown adapter" (err-has-p r-unk "unknown adapter"))
+      (assert-true "fork rejects an out-of-vocabulary prompt ID" (err-has-p r-oov "out of vocabulary"))
+      (assert-true "fork rejects a negative prompt ID" (err-has-p r-neg "out of vocabulary"))
+      (assert-true "fork rejects a prompt over the context limit" (err-has-p r-ctx "context limit"))
+      (assert-true "submit rejects the same over-long prompt" (err-has-p r-sub-ctx "context limit"))
+      (assert-true "publish rejects rank 0" (err-has-p r-rank0 "rank must be >= 1"))
+      (assert-true "publish rejects a negative rank" (err-has-p r-rankn "rank must be >= 1"))
+      (assert-true "publish rejects a NaN alpha" (err-has-p r-alpha "alpha must be finite"))
+      (assert-true "bind rejects rank 0" (err-has-p r-bind0 "infer-bind-lora!: lora rank must be >= 1"))
+      (assert-true "bind rejects a negative rank" (err-has-p r-bindn "infer-bind-lora!: lora rank must be >= 1"))
+      (assert-true "bind rejects a NaN alpha" (err-has-p r-bind-nan "infer-bind-lora!: lora alpha must be finite"))
+      (assert-true "bind rejects a +Inf alpha" (err-has-p r-bind-inf "infer-bind-lora!: lora alpha must be finite"))
+      (assert-true "bind rejects a negative alpha" (err-has-p r-bind-neg "infer-bind-lora!: lora alpha must be finite"))
+      (print "  [OK] Gate 8: Fork admission (unknown adapter, OOV/negative IDs, context limit) + LoRA rank/alpha guards")
+      t)))
+
+;; ---------------------------------------------------------------------------
 ;; Gate 5: Strict Zero-Leak Runtime Handle Gate
 ;; ---------------------------------------------------------------------------
 
@@ -690,7 +814,7 @@
         (if (fx= (at rc 0) 0) b-path
           (error (cat "gcc build failed: " (at rc 2))))))))
 
-;; Runs all 6 M9-E RLVR and inference acceptance gates.
+;; Runs all 8 M9-E RLVR and inference acceptance gates.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((tmpdir (sh/mktemp-dir "m9-rlvr-e2e"))
          (_td (assert-true "mktemp ok" (and (stringp tmpdir) (fx> (len tmpdir) 0)))))
@@ -700,6 +824,7 @@
               (lambda ()
                 (test-degenerate-std-zero!)
                 (test-script-entry-points!)
+                (test-nonfinite-rewards!)
                 (let* ((b-native (build-daemon! tmpdir))
                        (sess (assert-ok "start rt" (rt/rt-start b-native "cpu")))
                        (inner-res
@@ -708,6 +833,7 @@
                              (test-lora-train-serve-parity! sess)
                              (test-rlvr-loop! sess tmpdir)
                              (test-real-weight-footprint! sess)
+                             (test-fork-admission-and-bind-guards! sess)
                              (test-handles-zero! sess)
                              0)))
                        (_st (rt/rt-stop sess)))

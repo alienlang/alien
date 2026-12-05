@@ -11710,7 +11710,10 @@ xa_air_rt_bclo_table() ->
             ["unix_write_bounded", 3],
             ["unix_write", 2],
             ["unix_close", 1],
-            ["write_elf_raw", 2]
+            ["write_elf_raw", 2],
+            ["shm_ring_attach", 1],
+            ["shm_ring_call", 3],
+            ["shm_ring_close", 1]
         ],
         #{}
     ),
@@ -13087,6 +13090,8 @@ xa_air_rt_jit_syms_from(Lmap) ->
         "rt_ux_fd_lock",
         "rt_ux_fd_generation",
         "rt_unix_fd_tab",
+        "rt_shm_generation",
+        "rt_shm_tab",
         "rt_proc_lock",
         "rt_proc_generation",
         "rt_rl_stdin_poison",

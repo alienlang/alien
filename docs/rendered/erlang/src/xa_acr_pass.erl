@@ -333,7 +333,10 @@ xa_acr_p_rewrite_actor_rt(Nm) ->
                                                                                                                                                                     true -> "rt_acr_node_listen";
                                                                                                                                                                     false -> case (Nm =:= "rt_b_node_connect") of
                                                                                                                                                                         true -> "rt_acr_node_connect";
-                                                                                                                                                                        false -> nil
+                                                                                                                                                                        false -> case (Nm =:= "rt_b_shm_ring_call") of
+                                                                                                                                                                            true -> "rt_acr_io_shm_ring_call";
+                                                                                                                                                                            false -> nil
+                                                                                                                                                                        end
                                                                                                                                                                     end
                                                                                                                                                                 end
                                                                                                                                                             end
@@ -563,7 +566,13 @@ xa_acr_p_rewrite_actor_clo(Nm) ->
                                                                                                                                                                         (S =:= "rt_b_node_connect") orelse
                                                                                                                                                                         (S =:= "rt_clo_node_connect")) of
                                                                                                                                                                         true -> "__acr_b_node_connect";
-                                                                                                                                                                        false -> nil
+                                                                                                                                                                        false -> case ((S =:= "shm-ring-call") orelse
+                                                                                                                                                                            (S =:= "shm_ring_call") orelse
+                                                                                                                                                                            (S =:= "rt_b_shm_ring_call") orelse
+                                                                                                                                                                            (S =:= "rt_clo_shm_ring_call")) of
+                                                                                                                                                                            true -> "__acr_b_shm_ring_call";
+                                                                                                                                                                            false -> nil
+                                                                                                                                                                        end
                                                                                                                                                                     end
                                                                                                                                                                 end
                                                                                                                                                             end
@@ -649,7 +658,8 @@ xa_acr_p_actor_stock_clo_p(Lbl) ->
         (Lbl =:= "rt_clo_pfold") orelse
         (Lbl =:= "rt_clo_par_run") orelse
         (Lbl =:= "rt_clo_node_listen") orelse
-        (Lbl =:= "rt_clo_node_connect")).
+        (Lbl =:= "rt_clo_node_connect") orelse
+        (Lbl =:= "rt_clo_shm_ring_call")).
 
 %% Test whether an h.clo.new target name resolves to a forbidden builtin (respecting user shadowing).
 % local

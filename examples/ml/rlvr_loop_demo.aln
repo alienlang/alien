@@ -81,19 +81,30 @@
     (norm-advantages (cdr xs) mu sigma
       (cons (f64/ (f64- (car xs) mu) (f64+ sigma 1.0e-8)) acc))))
 
-;; Computes GRPO group-relative advantages; returns all zeros when std < 1e-8.
+;; Computes GRPO group-relative advantages. Returns all zeros (no learning signal: the update is skipped) when the
+;; group std is below 1e-8 or the mean or std is NaN/+-Inf. A NaN or +-Inf reward always makes the mean non-finite
+;; (and an overflowing finite spread the std), so a poisoned reward can never become a NaN advantage or gradient.
 (def- grpo-advantages ((rewards (list f64))) -> (list f64)
   (let* ((mu (list-mean rewards 0.0 0))
          (sigma (list-std rewards mu 0.0 0)))
-    (if (f64< sigma 1.0e-8)
+    (if (or (not (num/f64-finite-p mu)) (not (num/f64-finite-p sigma)) (f64< sigma 1.0e-8))
       (make-zero-list rewards nil)
       (norm-advantages rewards mu sigma nil))))
 
-;; Returns t iff every advantage in advs has magnitude < 1e-10.
+;; Returns t iff any f64 in xs is NaN or +-Inf.
+(def- any-nonfinite-p ((xs (list f64))) -> bool
+  (cond
+    ((null xs) nil)
+    ((not (num/f64-finite-p (car xs))) t)
+    (t (any-nonfinite-p (cdr xs)))))
+
+;; Returns t iff the advantages carry no usable learning signal, so grpo-update skips backward: every advantage is
+;; finite with magnitude < 1e-10, or any advantage is NaN/+-Inf (a poisoned group is skipped, never applied).
 (def- all-zero-advs-p ((advs (list f64))) -> bool
   (cond
     ((null advs) t)
-    ((not (f64< (abs-f64 (car advs)) 1.0e-10)) nil)
+    ((not (num/f64-finite-p (car advs))) t)
+    ((not (f64< (abs-f64 (car advs)) 1.0e-10)) (any-nonfinite-p (cdr advs)))
     (t (all-zero-advs-p (cdr advs)))))
 
 ;; Formats f64 to 3 decimal places.
