@@ -2393,7 +2393,8 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "lib/exp/sse.aln",
         "lib/exp/jsonrpc.aln",
         "lib/exp/fs_safe.aln",
-        "lib/exp/path.aln"
+        "lib/exp/path.aln",
+        "lib/exp/lsp.aln"
     ];
     let ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None);
     let bench_fs = vec![
@@ -2411,7 +2412,8 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tools/scripts/render-src.aln",
         "tools/scripts/update-bench-docs.aln",
         "tools/scripts/sync-doc-links.aln",
-        "tools/scripts/alien-flamegraph.aln"
+        "tools/scripts/alien-flamegraph.aln",
+        "tools/scripts/alien-lsp.aln"
     ];
     let test_fs = vec![
         "tests/tooling_harness_check.aln",
@@ -2443,7 +2445,9 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_sse_jsonrpc_test.aln",
         "tests/exp_sse_regress_test.aln",
         "tests/exp_jsonrpc_regress_test.aln",
-        "tests/exp_lib_fastpaths_test.aln"
+        "tests/exp_lib_fastpaths_test.aln",
+        "tests/exp_lsp_test.aln",
+        "tests/exp_lsp_e2e_test.aln"
     ];
     append(
         src_fs,
@@ -2519,6 +2523,7 @@ pub fn xrt_wave1_jobs(cfg: Val, irv_log: Val) -> Val {
         xrt_cmd_job("exp-script-pure-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["pure"]), env_s, wd, None),
         xrt_cmd_job("exp-script-os-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["os"]), env_s, wd, None),
         xrt_cmd_job("exp-lib-fastpaths-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["fastpaths"]), env_s, wd, None),
+        xrt_cmd_job("exp-lsp-e2e-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["lsp"]), env_s, wd, None),
         xrt_cmd_job("alien-run --self-test", "", vec!["build/alien-run", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-air-eval --self-test", "", vec!["build/alien-air-eval", "--self-test"], env_s, wd, None),
         xrt_cmd_job("tooling-harness-check", "", xrt_aln_script(repo, "tests/tooling_harness_check.aln", None), env_s, wd, None),
