@@ -166,6 +166,12 @@ struct RtCompiledPlan {
     uint64_t arena_builds;
     uint64_t arena_last_host_allocs;
     uint64_t arena_sig_mismatches;
+    bool arena_paused;
+    uint64_t arena_steady_streak;
+    int arena_last_n_in;
+    size_t arena_last_in_nbytes[RT_PLAN_MAX_IO];
+    int64_t arena_last_in_numel[RT_PLAN_MAX_IO];
+    RtDtype arena_last_in_dtype[RT_PLAN_MAX_IO];
     /* CR1-W3 end */
 };
 
@@ -267,6 +273,27 @@ static bool rt_plan_arena_sig_match(const RtCompiledPlan *pl, RtSlot *const *in_
             (int)s->dtype != (int)pl->arena_in_dtype[i]) return false;
     }
     return true;
+}
+
+static bool rt_plan_arena_last_sig_match(const RtCompiledPlan *pl, RtSlot *const *in_slots, int ni) {
+    if (!pl || pl->arena_last_n_in != ni) return false;
+    for (int i = 0; i < ni; ++i) {
+        const RtSlot *s = in_slots[i];
+        if (!s || s->is_cuda ||
+            s->nbytes != pl->arena_last_in_nbytes[i] ||
+            s->numel != pl->arena_last_in_numel[i] ||
+            (int)s->dtype != (int)pl->arena_last_in_dtype[i]) return false;
+    }
+    return true;
+}
+
+static void rt_plan_arena_save_last_sig(RtCompiledPlan *pl, RtSlot *const *in_slots, int ni) {
+    pl->arena_last_n_in = ni;
+    for (int i = 0; i < ni; ++i) {
+        pl->arena_last_in_nbytes[i] = in_slots[i]->nbytes;
+        pl->arena_last_in_numel[i] = in_slots[i]->numel;
+        pl->arena_last_in_dtype[i] = in_slots[i]->dtype;
+    }
 }
 
 /* Greedy descending-size interval packing for CPU non-output plan intermediates.
@@ -1324,6 +1351,7 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
     /* CR1-W3 begin */
     pl->last_use = last_use;
     pl->is_out = is_out;
+    pl->arena_last_n_in = -1;
     if (!st->is_cuda && rt_plan_is_arena_safe(pl)) {
         const char *aen = getenv("ALIEN_ML_PLAN_ARENA");
         pl->arena_enable = !(aen && aen[0] == '0' && aen[1] == '\0');
@@ -2089,19 +2117,30 @@ cg_replay_fail:
     bool use_cpu_arena = false;
     bool rec_cpu_arena = false;
     if (!st->is_cuda && pl->arena_enable) {
-        if (pl->arena_built && !rt_plan_arena_sig_match(pl, in_slots, (int)ni)) {
-            rt_plan_arena_destroy(st, pl);
-            pl->arena_sig_mismatches++;
-            if (pl->arena_sig_mismatches >= 4) {
-                pl->arena_enable = false;
+        if (pl->arena_paused) {
+            /* While thrash-paused, wait for 2 prior matching steady runs so the 3rd
+             * consecutive steady run records sizes and rebuilds the arena on success. */
+            if (rt_plan_arena_last_sig_match(pl, in_slots, (int)ni) &&
+                pl->arena_steady_streak >= 2) {
+                rec_cpu_arena = true;
+            }
+        } else {
+            if (pl->arena_built && !rt_plan_arena_sig_match(pl, in_slots, (int)ni)) {
+                rt_plan_arena_destroy(st, pl);
+                pl->arena_sig_mismatches++;
+                if (pl->arena_sig_mismatches >= 4) {
+                    pl->arena_paused = true;
+                    pl->arena_steady_streak = 0;
+                    pl->arena_last_n_in = -1;
+                }
+            }
+            if (!pl->arena_paused) {
+                use_cpu_arena = pl->arena_built;
+                rec_cpu_arena = !pl->arena_built;
             }
         }
-        if (pl->arena_enable) {
-            use_cpu_arena = pl->arena_built;
-            rec_cpu_arena = !pl->arena_built;
-            if (rec_cpu_arena && pl->n_ops > 0) {
-                memset(arena_rec_nbytes, 0, (size_t)pl->n_ops * sizeof(size_t));
-            }
+        if (rec_cpu_arena && pl->n_ops > 0) {
+            memset(arena_rec_nbytes, 0, (size_t)pl->n_ops * sizeof(size_t));
         }
     }
     /* CR1-W3 end */
@@ -2363,6 +2402,20 @@ cg_replay_fail:
             pl->arena_sig_mismatches = 0;
             if (pl->arena_buf && pl->arena_bytes > 0) {
                 RT_ASAN_POISON(pl->arena_buf, pl->arena_bytes);
+            }
+        } else if (pl->arena_paused) {
+            if (rt_plan_arena_last_sig_match(pl, in_slots, (int)ni)) {
+                pl->arena_steady_streak++;
+                if (rec_cpu_arena && pl->arena_steady_streak >= 3) {
+                    pl->arena_paused = false;
+                    pl->arena_sig_mismatches = 0;
+                    pl->arena_steady_streak = 0;
+                    pl->arena_last_n_in = -1;
+                    rt_plan_arena_build(st, pl, in_slots, (int)ni, arena_rec_nbytes);
+                }
+            } else {
+                rt_plan_arena_save_last_sig(pl, in_slots, (int)ni);
+                pl->arena_steady_streak = 1;
             }
         } else if (rec_cpu_arena) {
             rt_plan_arena_build(st, pl, in_slots, (int)ni, arena_rec_nbytes);

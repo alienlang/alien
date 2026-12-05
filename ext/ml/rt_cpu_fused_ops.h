@@ -550,99 +550,127 @@ static inline float rt_f32_pair_finish(const RtF32PairSum *ps) {
     return sum;
 }
 
+/* Computes f64-free compensated two-pass (mu, inv_std) for one f32 row of length D.
+ * Pass 1 computes an initial pairwise mean mu0; pass 2 accumulates both the
+ * residual sum (x - mu0) and sum((x - mu0)^2), applying Chan's shift correction
+ * mu = mu0 + delta and var = max(0, sum_sq/D - delta^2). Constant rows (including
+ * non-dyadic values like 1000.1 or 0.1) yield exact mu = c and var = 0. */
+static inline void rt_ln_row_stats(const float *xr, int64_t D, float eps,
+                                   float *out_mu, float *out_inv_std) {
+    const float d_f = (float)D;
+    RtF32PairSum ps_sum;
+    rt_f32_pair_init(&ps_sum);
+    int64_t j = 0;
+#if defined(__AVX512F__)
+    for (; j + 64 <= D; j += 64) {
+        __m512 v0 = _mm512_add_ps(_mm512_loadu_ps(xr + j), _mm512_loadu_ps(xr + j + 16));
+        __m512 v1 = _mm512_add_ps(_mm512_loadu_ps(xr + j + 32), _mm512_loadu_ps(xr + j + 48));
+        rt_f32_pair_add(&ps_sum, _mm512_reduce_add_ps(_mm512_add_ps(v0, v1)));
+    }
+    if (j + 16 <= D) {
+        __m512 vt = _mm512_setzero_ps();
+        for (; j + 16 <= D; j += 16) vt = _mm512_add_ps(vt, _mm512_loadu_ps(xr + j));
+        rt_f32_pair_add(&ps_sum, _mm512_reduce_add_ps(vt));
+    }
+#else
+    for (; j + 64 <= D; j += 64) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int64_t t = 0; t < 64; t += 4) {
+            s0 += xr[j + t];
+            s1 += xr[j + t + 1];
+            s2 += xr[j + t + 2];
+            s3 += xr[j + t + 3];
+        }
+        rt_f32_pair_add(&ps_sum, (s0 + s1) + (s2 + s3));
+    }
+#endif
+    if (j < D) {
+        float tail = 0.0f;
+        for (; j < D; ++j) tail += xr[j];
+        rt_f32_pair_add(&ps_sum, tail);
+    }
+    float mu0 = rt_f32_pair_finish(&ps_sum) / d_f;
+
+    RtF32PairSum ps_corr, ps_sq;
+    rt_f32_pair_init(&ps_corr);
+    rt_f32_pair_init(&ps_sq);
+    j = 0;
+#if defined(__AVX512F__)
+    __m512 vmu0 = _mm512_set1_ps(mu0);
+    for (; j + 64 <= D; j += 64) {
+        __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(xr + j), vmu0);
+        __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(xr + j + 16), vmu0);
+        __m512 d2 = _mm512_sub_ps(_mm512_loadu_ps(xr + j + 32), vmu0);
+        __m512 d3 = _mm512_sub_ps(_mm512_loadu_ps(xr + j + 48), vmu0);
+        __m512 c0 = _mm512_add_ps(d0, d1);
+        __m512 c1 = _mm512_add_ps(d2, d3);
+        rt_f32_pair_add(&ps_corr, _mm512_reduce_add_ps(_mm512_add_ps(c0, c1)));
+        __m512 q0 = _mm512_add_ps(_mm512_mul_ps(d0, d0), _mm512_mul_ps(d1, d1));
+        __m512 q1 = _mm512_add_ps(_mm512_mul_ps(d2, d2), _mm512_mul_ps(d3, d3));
+        rt_f32_pair_add(&ps_sq, _mm512_reduce_add_ps(_mm512_add_ps(q0, q1)));
+    }
+    if (j + 16 <= D) {
+        __m512 vc = _mm512_setzero_ps();
+        __m512 vsq = _mm512_setzero_ps();
+        for (; j + 16 <= D; j += 16) {
+            __m512 d = _mm512_sub_ps(_mm512_loadu_ps(xr + j), vmu0);
+            vc = _mm512_add_ps(vc, d);
+            vsq = _mm512_add_ps(vsq, _mm512_mul_ps(d, d));
+        }
+        rt_f32_pair_add(&ps_corr, _mm512_reduce_add_ps(vc));
+        rt_f32_pair_add(&ps_sq, _mm512_reduce_add_ps(vsq));
+    }
+#else
+    for (; j + 64 <= D; j += 64) {
+        float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+        float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+        for (int64_t t = 0; t < 64; t += 4) {
+            float d0 = xr[j + t] - mu0;
+            float d1 = xr[j + t + 1] - mu0;
+            float d2 = xr[j + t + 2] - mu0;
+            float d3 = xr[j + t + 3] - mu0;
+            c0 += d0; c1 += d1; c2 += d2; c3 += d3;
+            q0 += d0 * d0;
+            q1 += d1 * d1;
+            q2 += d2 * d2;
+            q3 += d3 * d3;
+        }
+        rt_f32_pair_add(&ps_corr, (c0 + c1) + (c2 + c3));
+        rt_f32_pair_add(&ps_sq, (q0 + q1) + (q2 + q3));
+    }
+#endif
+    if (j < D) {
+        float tail_c = 0.0f, tail_sq = 0.0f;
+        for (; j < D; ++j) {
+            float d = xr[j] - mu0;
+            tail_c += d;
+            tail_sq += d * d;
+        }
+        rt_f32_pair_add(&ps_corr, tail_c);
+        rt_f32_pair_add(&ps_sq, tail_sq);
+    }
+    float delta = rt_f32_pair_finish(&ps_corr) / d_f;
+    float mu = mu0 + delta;
+    float var = rt_f32_pair_finish(&ps_sq) / d_f - delta * delta;
+    if (var < 0.0f) var = 0.0f;
+    *out_mu = mu;
+    *out_inv_std = 1.0f / sqrtf(var + eps);
+}
+
 static void rt_ln_fwd_rows(const RtLnFwdCtx *c, int64_t r0, int64_t r1) {
     const int64_t D = c->D;
-    const float d_f = (float)D;
     const float *w = c->w;
     const float *b = c->b;
     const float eps = c->eps;
     for (int64_t r = r0; r < r1; ++r) {
         const float *xr = c->x + r * D;
         float *yr = c->y + r * D;
-        RtF32PairSum ps_sum;
-        rt_f32_pair_init(&ps_sum);
+        float mu = 0.0f, inv_std = 0.0f;
+        rt_ln_row_stats(xr, D, eps, &mu, &inv_std);
+
         int64_t j = 0;
 #if defined(__AVX512F__)
-        for (; j + 64 <= D; j += 64) {
-            __m512 v0 = _mm512_add_ps(_mm512_loadu_ps(xr + j), _mm512_loadu_ps(xr + j + 16));
-            __m512 v1 = _mm512_add_ps(_mm512_loadu_ps(xr + j + 32), _mm512_loadu_ps(xr + j + 48));
-            rt_f32_pair_add(&ps_sum, _mm512_reduce_add_ps(_mm512_add_ps(v0, v1)));
-        }
-        if (j + 16 <= D) {
-            __m512 vt = _mm512_setzero_ps();
-            for (; j + 16 <= D; j += 16) vt = _mm512_add_ps(vt, _mm512_loadu_ps(xr + j));
-            rt_f32_pair_add(&ps_sum, _mm512_reduce_add_ps(vt));
-        }
-#else
-        for (; j + 64 <= D; j += 64) {
-            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-            for (int64_t t = 0; t < 64; t += 4) {
-                s0 += xr[j + t];
-                s1 += xr[j + t + 1];
-                s2 += xr[j + t + 2];
-                s3 += xr[j + t + 3];
-            }
-            rt_f32_pair_add(&ps_sum, (s0 + s1) + (s2 + s3));
-        }
-#endif
-        if (j < D) {
-            float tail = 0.0f;
-            for (; j < D; ++j) tail += xr[j];
-            rt_f32_pair_add(&ps_sum, tail);
-        }
-        float mu = rt_f32_pair_finish(&ps_sum) / d_f;
-
-        RtF32PairSum ps_sq;
-        rt_f32_pair_init(&ps_sq);
-        j = 0;
-#if defined(__AVX512F__)
         __m512 vmu = _mm512_set1_ps(mu);
-        for (; j + 64 <= D; j += 64) {
-            __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(xr + j), vmu);
-            __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(xr + j + 16), vmu);
-            __m512 d2 = _mm512_sub_ps(_mm512_loadu_ps(xr + j + 32), vmu);
-            __m512 d3 = _mm512_sub_ps(_mm512_loadu_ps(xr + j + 48), vmu);
-            __m512 q0 = _mm512_add_ps(_mm512_mul_ps(d0, d0), _mm512_mul_ps(d1, d1));
-            __m512 q1 = _mm512_add_ps(_mm512_mul_ps(d2, d2), _mm512_mul_ps(d3, d3));
-            rt_f32_pair_add(&ps_sq, _mm512_reduce_add_ps(_mm512_add_ps(q0, q1)));
-        }
-        if (j + 16 <= D) {
-            __m512 vsq = _mm512_setzero_ps();
-            for (; j + 16 <= D; j += 16) {
-                __m512 d = _mm512_sub_ps(_mm512_loadu_ps(xr + j), vmu);
-                vsq = _mm512_add_ps(vsq, _mm512_mul_ps(d, d));
-            }
-            rt_f32_pair_add(&ps_sq, _mm512_reduce_add_ps(vsq));
-        }
-#else
-        for (; j + 64 <= D; j += 64) {
-            float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
-            for (int64_t t = 0; t < 64; t += 4) {
-                float d0 = xr[j + t] - mu;
-                float d1 = xr[j + t + 1] - mu;
-                float d2 = xr[j + t + 2] - mu;
-                float d3 = xr[j + t + 3] - mu;
-                q0 += d0 * d0;
-                q1 += d1 * d1;
-                q2 += d2 * d2;
-                q3 += d3 * d3;
-            }
-            rt_f32_pair_add(&ps_sq, (q0 + q1) + (q2 + q3));
-        }
-#endif
-        if (j < D) {
-            float tail_sq = 0.0f;
-            for (; j < D; ++j) {
-                float d = xr[j] - mu;
-                tail_sq += d * d;
-            }
-            rt_f32_pair_add(&ps_sq, tail_sq);
-        }
-        float var = rt_f32_pair_finish(&ps_sq) / d_f;
-        float inv_std = 1.0f / sqrtf(var + eps);
-
-        j = 0;
-#if defined(__AVX512F__)
         __m512 vinv = _mm512_set1_ps(inv_std);
         if (b) {
             for (; j + 16 <= D; j += 16) {
@@ -741,92 +769,15 @@ static void rt_ln_bwd_block(const RtLnBwdCtx *c, int64_t blk) {
         const float *dyr = c->dy + r * D;
         float *dxr = c->dx + r * D;
 
-        RtF32PairSum ps_sum;
-        rt_f32_pair_init(&ps_sum);
-        int64_t j = 0;
-#if defined(__AVX512F__)
-        for (; j + 64 <= D; j += 64) {
-            __m512 v0 = _mm512_add_ps(_mm512_loadu_ps(xr + j), _mm512_loadu_ps(xr + j + 16));
-            __m512 v1 = _mm512_add_ps(_mm512_loadu_ps(xr + j + 32), _mm512_loadu_ps(xr + j + 48));
-            rt_f32_pair_add(&ps_sum, _mm512_reduce_add_ps(_mm512_add_ps(v0, v1)));
-        }
-        if (j + 16 <= D) {
-            __m512 vt = _mm512_setzero_ps();
-            for (; j + 16 <= D; j += 16) vt = _mm512_add_ps(vt, _mm512_loadu_ps(xr + j));
-            rt_f32_pair_add(&ps_sum, _mm512_reduce_add_ps(vt));
-        }
-#else
-        for (; j + 64 <= D; j += 64) {
-            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-            for (int64_t t = 0; t < 64; t += 4) {
-                s0 += xr[j + t];
-                s1 += xr[j + t + 1];
-                s2 += xr[j + t + 2];
-                s3 += xr[j + t + 3];
-            }
-            rt_f32_pair_add(&ps_sum, (s0 + s1) + (s2 + s3));
-        }
-#endif
-        if (j < D) {
-            float tail = 0.0f;
-            for (; j < D; ++j) tail += xr[j];
-            rt_f32_pair_add(&ps_sum, tail);
-        }
-        float mu = rt_f32_pair_finish(&ps_sum) / d_f;
-
-        RtF32PairSum ps_sq;
-        rt_f32_pair_init(&ps_sq);
-        j = 0;
-#if defined(__AVX512F__)
-        __m512 vmu = _mm512_set1_ps(mu);
-        for (; j + 64 <= D; j += 64) {
-            __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(xr + j), vmu);
-            __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(xr + j + 16), vmu);
-            __m512 d2 = _mm512_sub_ps(_mm512_loadu_ps(xr + j + 32), vmu);
-            __m512 d3 = _mm512_sub_ps(_mm512_loadu_ps(xr + j + 48), vmu);
-            __m512 q0 = _mm512_add_ps(_mm512_mul_ps(d0, d0), _mm512_mul_ps(d1, d1));
-            __m512 q1 = _mm512_add_ps(_mm512_mul_ps(d2, d2), _mm512_mul_ps(d3, d3));
-            rt_f32_pair_add(&ps_sq, _mm512_reduce_add_ps(_mm512_add_ps(q0, q1)));
-        }
-        if (j + 16 <= D) {
-            __m512 vsq = _mm512_setzero_ps();
-            for (; j + 16 <= D; j += 16) {
-                __m512 d = _mm512_sub_ps(_mm512_loadu_ps(xr + j), vmu);
-                vsq = _mm512_add_ps(vsq, _mm512_mul_ps(d, d));
-            }
-            rt_f32_pair_add(&ps_sq, _mm512_reduce_add_ps(vsq));
-        }
-#else
-        for (; j + 64 <= D; j += 64) {
-            float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
-            for (int64_t t = 0; t < 64; t += 4) {
-                float d0 = xr[j + t] - mu;
-                float d1 = xr[j + t + 1] - mu;
-                float d2 = xr[j + t + 2] - mu;
-                float d3 = xr[j + t + 3] - mu;
-                q0 += d0 * d0;
-                q1 += d1 * d1;
-                q2 += d2 * d2;
-                q3 += d3 * d3;
-            }
-            rt_f32_pair_add(&ps_sq, (q0 + q1) + (q2 + q3));
-        }
-#endif
-        if (j < D) {
-            float tail_sq = 0.0f;
-            for (; j < D; ++j) {
-                float d = xr[j] - mu;
-                tail_sq += d * d;
-            }
-            rt_f32_pair_add(&ps_sq, tail_sq);
-        }
-        float inv_std = 1.0f / sqrtf(rt_f32_pair_finish(&ps_sq) / d_f + eps);
+        float mu = 0.0f, inv_std = 0.0f;
+        rt_ln_row_stats(xr, D, eps, &mu, &inv_std);
 
         RtF32PairSum ps_s1, ps_s2;
         rt_f32_pair_init(&ps_s1);
         rt_f32_pair_init(&ps_s2);
-        j = 0;
+        int64_t j = 0;
 #if defined(__AVX512F__)
+        __m512 vmu = _mm512_set1_ps(mu);
         __m512 vinv = _mm512_set1_ps(inv_std);
         for (; j + 64 <= D; j += 64) {
             __m512 vs1 = _mm512_setzero_ps();

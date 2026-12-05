@@ -257,6 +257,22 @@
            (src-bshape (list-take-i64 src-shape (fx- rank 2))))
       (not (equal src-bshape batch-shape))))
 
+  ;; CR1-W3 begin
+  ;; Preloads a list of (key family arg1 arg2) CUDA primitive kernels in sequence.
+  (def- preload-cuda-key-list! ((sess rt/RtSession)
+                                (specs (list any))
+                                (cuda-arch sym)
+                                (step-kids any)
+                                (kids-acc (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (if (null specs)
+      (cons 'ok (cons step-kids kids-acc))
+      (let* ((sp (car specs))
+             (r (preload-cuda-key! sess (at sp 0) (at sp 1) (at sp 2) (at sp 3) cuda-arch step-kids kids-acc)))
+        (if (eq (car r) 'err)
+          r
+          (preload-cuda-key-list! sess (cdr specs) cuda-arch (car (cdr r)) (cdr (cdr r)))))))
+  ;; CR1-W3 end
+
   ;; Preloads all cuda_ops PTX kernels required by an unfused 'rt-op node on CUDA.
   (def- preload-rt-op-cuda! ((sess rt/RtSession)
                              (nd gr/MlNode)
@@ -345,6 +361,22 @@
                    (if (eq (car r3) 'err)
                      r3
                      (preload-cuda-key! sess (cat "where:" dt-s) 'where dt nil cuda-arch (car (cdr r3)) (cdr (cdr r3))))))))))
+        ;; CR1-W3 begin
+        ((or (eq op 'layer-norm) (eq op 'layer-norm-bwd))
+         (if (not (eq dt 'f32))
+           (cons 'err (cat "ml-compile-plan: CUDA " (str op) " requires f32, got: " dt-s))
+           (let* ((base-specs (list (list "reduce:sum:f32" 'reduce-axis 'sum 'f32)
+                                    (list "binary:add:f32" 'binary 'add 'f32)
+                                    (list "binary:sub:f32" 'binary 'sub 'f32)
+                                    (list "binary:mul:f32" 'binary 'mul 'f32)
+                                    (list "binary:div:f32" 'binary 'div 'f32)
+                                    (list "unary:rsqrt:f32" 'unary 'rsqrt 'f32)
+                                    (list "copy-strided:f32:2" 'copy-strided 'f32 2)))
+                  (specs (if (eq op 'layer-norm-bwd)
+                           (cons (list "copy-strided:f32:1" 'copy-strided 'f32 1) base-specs)
+                           base-specs)))
+             (preload-cuda-key-list! sess specs cuda-arch step-kids kids-acc))))
+        ;; CR1-W3 end
         (t (cons 'err (cat "ml-compile-plan: unsupported CUDA rt-op: " (str op)))))))
 
   ;; Preloads copy-strided kernels for pass-through or duplicated graph outputs on CUDA.
