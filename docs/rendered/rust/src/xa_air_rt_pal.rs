@@ -2388,6 +2388,15 @@ pub fn xa_air_rt_pal_sync_net_routines() -> Val {
                     ],
                     vec![sym("ret")]
                 ],
+                vec![
+                    sym("android"),
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), sym("h"), 0],
+                        vec![sym("call-ext-raw-void"), "pthread_join", 0, sym("h"), 0]
+                    ],
+                    vec![sym("ret")]
+                ],
                 vec![sym("portable"), vec![sym("ret")]]
             ]
         ],
@@ -2720,7 +2729,11 @@ pub fn xa_air_rt_pal_sync_net_routines() -> Val {
                                     vec![sym("ret"), vec![sym("-"), 0, vec![sym("call"), "rt_pal_map_os_errno", sym("rc1")]]]
                                 ]
                             ],
-                            vec![sym("call-ext-raw-void"), "pthread_attr_setdetachstate", 0, sym("attr_i"), 1],
+                            vec![
+                                sym("if"),
+                                vec![sym("!="), sym("entry_fn"), vec![sym("sym-addr"), "rt_pool_worker_entry"]],
+                                vec![sym("call-ext-raw-void"), "pthread_attr_setdetachstate", 0, sym("attr_i"), 1]
+                            ],
                             vec![
                                 sym("let"),
                                 vec![
@@ -10062,6 +10075,128 @@ pub fn xa_air_rt_pal_lib_routines() -> Val {
                     ],
                     vec![sym("ret")]
                 ],
+                vec![
+                    sym("android"),
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("!="),
+                            vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_pool_inited"]], 0],
+                            0
+                        ],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("nw"),
+                                    sym("i64"),
+                                    vec![
+                                        sym("load-acq"),
+                                        sym("i64"),
+                                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_pool_nworkers"]],
+                                        0
+                                    ]
+                                ],
+                                vec![sym("tab"), sym("i64"), vec![sym("sym-addr"), "rt_lib_pool_thr"]],
+                                vec![sym("i"), sym("i64"), 0]
+                            ],
+                            vec![
+                                sym("store-rel"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_pool_stop"]],
+                                0,
+                                1
+                            ],
+                            vec![
+                                sym("xadd"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_pool_wake_seq"]],
+                                0,
+                                1
+                            ],
+                            vec![
+                                sym("sys-void"),
+                                sym("futex"),
+                                vec![sym("sym-addr"), "rt_pool_wake_seq"],
+                                129,
+                                2147483647,
+                                0,
+                                0,
+                                0
+                            ],
+                            vec![sym("if"), vec![sym(">"), sym("nw"), 8], vec![sym("set!"), sym("nw"), 8]],
+                            vec![
+                                sym("while"),
+                                vec![sym("<"), sym("i"), sym("nw")],
+                                vec![
+                                    sym("let*"),
+                                    vec![
+                                        vec![
+                                            sym("ep"),
+                                            sym("ptr"),
+                                            vec![sym("i64->ptr"), vec![sym("+"), sym("tab"), vec![sym("shl"), sym("i"), 4]]]
+                                        ],
+                                        vec![sym("h"), sym("i64"), vec![sym("load"), sym("i64"), sym("ep"), 0]],
+                                        vec![sym("tc"), sym("i64"), vec![sym("load"), sym("i64"), sym("ep"), 8]]
+                                    ],
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("!="), sym("h"), 0],
+                                        vec![
+                                            sym("progn"),
+                                            vec![sym("call-void"), "rt_pal_thread_join", sym("h")],
+                                            vec![sym("call-void"), "rt_lib_tc_free", sym("tc")],
+                                            vec![sym("call-void"), "rt_pal_munmap_raw", vec![sym("-"), sym("tc"), 2097152], 2097152]
+                                        ]
+                                    ],
+                                    vec![sym("store"), sym("i64"), sym("ep"), 0, 0],
+                                    vec![sym("store"), sym("i64"), sym("ep"), 8, 0]
+                                ],
+                                vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                            ],
+                            vec![
+                                sym("store-rel"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_pool_nworkers"]],
+                                0,
+                                0
+                            ],
+                            vec![
+                                sym("store-rel"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_pool_inited"]],
+                                0,
+                                0
+                            ],
+                            vec![
+                                sym("store-rel"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_pool_stop"]],
+                                0,
+                                0
+                            ]
+                        ]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("sc"),
+                                sym("i64"),
+                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_pool_l0_scratch"]], 0]
+                            ]
+                        ],
+                        vec![sym("call-void"), "rt_lib_free_scratch", sym("sc")],
+                        vec![
+                            sym("store-rel"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_pool_l0_scratch"]],
+                            0,
+                            0
+                        ]
+                    ],
+                    vec![sym("ret")]
+                ],
                 vec![sym("portable"), vec![sym("ret")]]
             ]
         ],
@@ -10171,6 +10306,25 @@ pub fn xa_air_rt_pal_lib_routines() -> Val {
                                 vec![sym("sys-void"), sym("close"), sym("lfd2")]
                             ]
                         ]
+                    ],
+                    vec![sym("call-void"), "rt_lib_stop_pool"],
+                    vec![
+                        sym("store-rel"),
+                        sym("i64"),
+                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_lib_stopping"]],
+                        0,
+                        0
+                    ],
+                    vec![sym("ret"), 0]
+                ],
+                vec![
+                    sym("android"),
+                    vec![
+                        sym("store-rel"),
+                        sym("i64"),
+                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_lib_stopping"]],
+                        0,
+                        1
                     ],
                     vec![sym("call-void"), "rt_lib_stop_pool"],
                     vec![
@@ -10492,9 +10646,9 @@ pub fn xa_air_rt_pal_lib_routines() -> Val {
 /// Return the Apple AArch64 machine-level pthread start routine rt_pal_pthread_trampoline (C ABI, x0 = start
 /// packet) as AArch64 ASM IR: saves x19..x30, unpacks the packet through rt_pal_pthread_trampoline_prep, sets
 /// x28 = tc, x27 = [tc+16] (hp), x26 = [tc+24] (hl), x19..x22 = nil and a hard-terminated counted frame
-/// ([x29] = 0, [x29-8] = 0 slots), calls entry(arg), publishes [tc+192] = 1 (store-release; the reaper may
-/// free the TC only after this), clears the --lib TLS binding and returns NULL. Appended to Apple and Android objects
-/// only (never writes TPIDR_EL0, so Bionic's thread pointer stays intact).
+/// ([x29] = 0, [x29-8] = 0 slots), calls entry(arg), clears the --lib TLS binding, then publishes [tc+192] = 1
+/// (store-release, last: a reaper or shutdown that sees it may free the TC and delete rt_lib_tc_key) and returns NULL.
+/// Appended to Apple and Android objects only (never writes TPIDR_EL0, so Bionic's thread pointer stays intact).
 pub fn xa_air_rt_pal_a64_pthread_tramp_ir() -> Val {
     vec![
         vec![sym("lbl"), "rt_pal_pthread_trampoline"],
@@ -10522,12 +10676,12 @@ pub fn xa_air_rt_pal_a64_pthread_tramp_ir() -> Val {
         vec![sym("str-x"), 31, 29, 0],
         vec![sym("stur-x"), 31, 29, -8],
         vec![sym("blr"), 9],
+        vec![sym("ldr-x"), 0, 31, 24],
+        vec![sym("bl"), "rt_pal_pthread_trampoline_fini"],
         vec![sym("ldr-x"), 16, 31, 16],
         vec![sym("add-i"), 16, 16, 192],
         vec![sym("movz"), 17, 1, 0],
         vec![sym("stlr-x"), 17, 16],
-        vec![sym("ldr-x"), 0, 31, 24],
-        vec![sym("bl"), "rt_pal_pthread_trampoline_fini"],
         vec![sym("add-i"), 31, 31, 48],
         vec![sym("ldp-post"), 27, 28, 31, 2],
         vec![sym("ldp-post"), 25, 26, 31, 2],
@@ -10543,9 +10697,9 @@ pub fn xa_air_rt_pal_a64_pthread_tramp_ir() -> Val {
 /// Return the x86-64 Android (tc-r15) machine-level pthread start routine rt_pal_pthread_trampoline (SysV C ABI, rdi =
 /// start packet) as x86-64 IR: saves rbx/rbp/r12..r15, unpacks the packet through rt_pal_pthread_trampoline_prep,
 /// sets r15 = tc ([tc] = tc), r12 = [tc+16] (hp), r13 = [tc+24] (hl), rbx/r14 = nil and a terminated counted frame
-/// ([rbp] = 0, [rbp-8] = 0 slots), calls entry(arg), publishes [tc+192] = 1 (a plain x86-64 store is a release
-/// store; the reaper may free the TC only after this), clears the --lib TLS binding, restores the callee-saved
-/// registers and returns NULL. Never touches %gs, FSGSBASE or arch_prctl (Bionic owns the thread's TLS).
+/// ([rbp] = 0, [rbp-8] = 0 slots), calls entry(arg), clears the --lib TLS binding, then publishes [tc+192] = 1
+/// (a plain x86-64 store is a release store; last, since a reaper or shutdown that sees it may free the TC and delete
+/// rt_lib_tc_key), restores the callee-saved registers and returns NULL. Never touches %gs, FSGSBASE or arch_prctl (Bionic owns the thread's TLS).
 pub fn xa_air_rt_pal_x64_pthread_tramp_ir() -> Val {
     vec![
         vec![0, "rt_pal_pthread_trampoline"],
@@ -10571,11 +10725,11 @@ pub fn xa_air_rt_pal_x64_pthread_tramp_ir() -> Val {
         vec![20, 0],
         vec![59, 0],
         vec![11, 4, 16],
+        vec![2, 7, 4, 24],
+        vec![9, "rt_pal_pthread_trampoline_fini"],
         vec![2, 10, 4, 16],
         vec![4, 11, 1],
         vec![3, 10, 192, 11],
-        vec![2, 7, 4, 24],
-        vec![9, "rt_pal_pthread_trampoline_fini"],
         vec![11, 4, 40],
         vec![19, 15],
         vec![19, 14],
