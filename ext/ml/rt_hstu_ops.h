@@ -89,6 +89,30 @@ static inline __mmask16 hstu_mask16(int count) {
     return (__mmask16)((1u << (unsigned)count) - 1u);
 }
 
+/* Fast FMA Estrin-scheme exp(x) for x in [-87, 0]: < 1 ULP error vs expf, half the latency
+ * and instructions of non-FMA Horner under -ffp-contract=off. */
+static inline __m512 hstu_exp_fma_avx512(__m512 x) {
+    const __m512 inv_ln2 = _mm512_set1_ps(1.44269504088896341f);
+    const __m512 ln2_hi  = _mm512_set1_ps(0.693359375f);
+    const __m512 ln2_lo  = _mm512_set1_ps(-2.12194440e-4f);
+    const __m512 vone    = _mm512_set1_ps(1.0f);
+    __m512 fx = _mm512_roundscale_ps(_mm512_mul_ps(x, inv_ln2),
+                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_fnmadd_ps(fx, ln2_hi, x);
+    r = _mm512_fnmadd_ps(fx, ln2_lo, r);
+    __m512 r2 = _mm512_mul_ps(r, r);
+    __m512 r4 = _mm512_mul_ps(r2, r2);
+    __m512 p01 = _mm512_add_ps(vone, r);
+    __m512 p23 = _mm512_fmadd_ps(_mm512_set1_ps(1.6666667e-1f), r, _mm512_set1_ps(5.0000000e-1f));
+    __m512 p45 = _mm512_fmadd_ps(_mm512_set1_ps(8.3333338e-3f), r, _mm512_set1_ps(4.1666668e-2f));
+    __m512 p03 = _mm512_fmadd_ps(p23, r2, p01);
+    __m512 p46 = _mm512_fmadd_ps(_mm512_set1_ps(1.3888889e-3f), r2, p45);
+    __m512 p   = _mm512_fmadd_ps(p46, r4, p03);
+    __m512i ki = _mm512_cvtps_epi32(fx);
+    __m512i pow2i = _mm512_slli_epi32(_mm512_add_epi32(ki, _mm512_set1_epi32(127)), 23);
+    return _mm512_mul_ps(p, _mm512_castsi512_ps(pow2i));
+}
+
 static inline __m512 hstu_silu_scaled_avx512(__m512 s, __m512 norm_scale) {
     const __m512 vzero = _mm512_setzero_ps();
     const __m512 vone  = _mm512_set1_ps(1.0f);
@@ -99,8 +123,11 @@ static inline __m512 hstu_silu_scaled_avx512(__m512 s, __m512 norm_scale) {
     __mmask16 nan_m = _mm512_cmp_ps_mask(s, s, _CMP_UNORD_Q);
     __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(s), vabs_mask));
     __m512 ax_c = _mm512_min_ps(ax, v87);
-    __m512 e = rt_avx512_exp_ps(_mm512_sub_ps(vzero, ax_c));
-    __m512 inv = _mm512_div_ps(vone, _mm512_add_ps(vone, e));
+    __m512 e = hstu_exp_fma_avx512(_mm512_sub_ps(vzero, ax_c));
+    /* denom = 1 + e is in [1, 2]; rcp14 + 1 NR step gives < 0.06 ULP error at 6x div throughput. */
+    __m512 denom = _mm512_add_ps(vone, e);
+    __m512 r0 = _mm512_rcp14_ps(denom);
+    __m512 inv = _mm512_fmadd_ps(_mm512_fnmadd_ps(denom, r0, vone), r0, r0);
 
     __mmask16 neg_m = _mm512_cmp_ps_mask(s, vzero, _CMP_LT_OQ);
     __m512 sig = _mm512_mask_blend_ps(neg_m, inv, _mm512_mul_ps(e, inv));
@@ -124,8 +151,10 @@ static inline void hstu_silu_and_grad_avx512(__m512 s, __m512 *out_silu, __m512 
     __mmask16 nan_m = _mm512_cmp_ps_mask(s, s, _CMP_UNORD_Q);
     __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(s), vabs_mask));
     __m512 ax_c = _mm512_min_ps(ax, v87);
-    __m512 e = rt_avx512_exp_ps(_mm512_sub_ps(vzero, ax_c));
-    __m512 inv = _mm512_div_ps(vone, _mm512_add_ps(vone, e));
+    __m512 e = hstu_exp_fma_avx512(_mm512_sub_ps(vzero, ax_c));
+    __m512 denom = _mm512_add_ps(vone, e);
+    __m512 r0 = _mm512_rcp14_ps(denom);
+    __m512 inv = _mm512_fmadd_ps(_mm512_fnmadd_ps(denom, r0, vone), r0, r0);
     __m512 e_inv = _mm512_mul_ps(e, inv);
 
     __mmask16 neg_m = _mm512_cmp_ps_mask(s, vzero, _CMP_LT_OQ);
@@ -149,116 +178,370 @@ static inline void hstu_silu_and_grad_avx512(__m512 s, __m512 *out_silu, __m512 
     *out_dsilu = dsilu;
 }
 
+/* Pack B[0..n, 0..dc] transposed into B_T[dc][32] using 4x4 SSE transposes (row-major reads). */
+static inline void hstu_pack_bt_avx512(const float *B_base, int64_t row_st, int n, int dc, float *B_T) {
+    if (n < HSTU_BC) memset(B_T, 0, (size_t)dc * HSTU_BC * sizeof(float));
+    int j = 0;
+    for (; j + 4 <= n; j += 4) {
+        const float *b0 = B_base + (int64_t)(j + 0) * row_st;
+        const float *b1 = B_base + (int64_t)(j + 1) * row_st;
+        const float *b2 = B_base + (int64_t)(j + 2) * row_st;
+        const float *b3 = B_base + (int64_t)(j + 3) * row_st;
+        int dd = 0;
+        for (; dd + 4 <= dc; dd += 4) {
+            __m128 r0 = _mm_loadu_ps(b0 + dd);
+            __m128 r1 = _mm_loadu_ps(b1 + dd);
+            __m128 r2 = _mm_loadu_ps(b2 + dd);
+            __m128 r3 = _mm_loadu_ps(b3 + dd);
+            _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+            _mm_store_ps(B_T + (dd + 0) * HSTU_BC + j, r0);
+            _mm_store_ps(B_T + (dd + 1) * HSTU_BC + j, r1);
+            _mm_store_ps(B_T + (dd + 2) * HSTU_BC + j, r2);
+            _mm_store_ps(B_T + (dd + 3) * HSTU_BC + j, r3);
+        }
+        for (; dd < dc; ++dd) {
+            float *dst = B_T + dd * HSTU_BC + j;
+            dst[0] = b0[dd]; dst[1] = b1[dd]; dst[2] = b2[dd]; dst[3] = b3[dd];
+        }
+    }
+    for (; j < n; ++j) {
+        const float *bj = B_base + (int64_t)j * row_st;
+        for (int dd = 0; dd < dc; ++dd) B_T[dd * HSTU_BC + j] = bj[dd];
+    }
+}
+
+/* Compute C_tile[m][32] (+)= A[0..m, 0..dc] @ B_T[0..dc, 0..32] with 12x32 / 16x16 register blocking. */
+static void hstu_qk_tile_packed_avx512(const float *A_base, const float *B_T,
+                                       int64_t row_st, int m, int n, int dc,
+                                       float *C_tile, bool zero_init) {
+    if (n <= 16) {
+        int r = 0;
+        for (; r + 16 <= m; r += 16) {
+            __m512 c[16];
+            if (zero_init) {
+                for (int u = 0; u < 16; ++u) c[u] = _mm512_setzero_ps();
+            } else {
+                for (int u = 0; u < 16; ++u) c[u] = _mm512_load_ps(C_tile + (r + u) * HSTU_BC);
+            }
+            const float *ap[16];
+            for (int u = 0; u < 16; ++u) ap[u] = A_base + (int64_t)(r + u) * row_st;
+            for (int dd = 0; dd < dc; ++dd) {
+                __m512 b0 = _mm512_load_ps(B_T + dd * HSTU_BC);
+                for (int u = 0; u < 16; ++u) {
+                    c[u] = _mm512_fmadd_ps(_mm512_set1_ps(ap[u][dd]), b0, c[u]);
+                }
+            }
+            for (int u = 0; u < 16; ++u) {
+                _mm512_store_ps(C_tile + (r + u) * HSTU_BC, c[u]);
+                if (zero_init) _mm512_store_ps(C_tile + (r + u) * HSTU_BC + 16, _mm512_setzero_ps());
+            }
+        }
+        for (; r + 4 <= m; r += 4) {
+            __m512 c0 = zero_init ? _mm512_setzero_ps() : _mm512_load_ps(C_tile + (r + 0) * HSTU_BC);
+            __m512 c1 = zero_init ? _mm512_setzero_ps() : _mm512_load_ps(C_tile + (r + 1) * HSTU_BC);
+            __m512 c2 = zero_init ? _mm512_setzero_ps() : _mm512_load_ps(C_tile + (r + 2) * HSTU_BC);
+            __m512 c3 = zero_init ? _mm512_setzero_ps() : _mm512_load_ps(C_tile + (r + 3) * HSTU_BC);
+            const float *a0 = A_base + (int64_t)(r + 0) * row_st;
+            const float *a1 = A_base + (int64_t)(r + 1) * row_st;
+            const float *a2 = A_base + (int64_t)(r + 2) * row_st;
+            const float *a3 = A_base + (int64_t)(r + 3) * row_st;
+            for (int dd = 0; dd < dc; ++dd) {
+                __m512 b0 = _mm512_load_ps(B_T + dd * HSTU_BC);
+                c0 = _mm512_fmadd_ps(_mm512_set1_ps(a0[dd]), b0, c0);
+                c1 = _mm512_fmadd_ps(_mm512_set1_ps(a1[dd]), b0, c1);
+                c2 = _mm512_fmadd_ps(_mm512_set1_ps(a2[dd]), b0, c2);
+                c3 = _mm512_fmadd_ps(_mm512_set1_ps(a3[dd]), b0, c3);
+            }
+            _mm512_store_ps(C_tile + (r + 0) * HSTU_BC, c0);
+            _mm512_store_ps(C_tile + (r + 1) * HSTU_BC, c1);
+            _mm512_store_ps(C_tile + (r + 2) * HSTU_BC, c2);
+            _mm512_store_ps(C_tile + (r + 3) * HSTU_BC, c3);
+            if (zero_init) {
+                __m512 vz = _mm512_setzero_ps();
+                _mm512_store_ps(C_tile + (r + 0) * HSTU_BC + 16, vz);
+                _mm512_store_ps(C_tile + (r + 1) * HSTU_BC + 16, vz);
+                _mm512_store_ps(C_tile + (r + 2) * HSTU_BC + 16, vz);
+                _mm512_store_ps(C_tile + (r + 3) * HSTU_BC + 16, vz);
+            }
+        }
+        for (; r < m; ++r) {
+            __m512 c0 = zero_init ? _mm512_setzero_ps() : _mm512_load_ps(C_tile + r * HSTU_BC);
+            const float *ar = A_base + (int64_t)r * row_st;
+            for (int dd = 0; dd < dc; ++dd) {
+                c0 = _mm512_fmadd_ps(_mm512_set1_ps(ar[dd]), _mm512_load_ps(B_T + dd * HSTU_BC), c0);
+            }
+            _mm512_store_ps(C_tile + r * HSTU_BC, c0);
+            if (zero_init) _mm512_store_ps(C_tile + r * HSTU_BC + 16, _mm512_setzero_ps());
+        }
+        return;
+    }
+
+    int r = 0;
+    for (; r + 12 <= m; r += 12) {
+        __m512 c00, c01, c10, c11, c20, c21, c30, c31;
+        __m512 c40, c41, c50, c51, c60, c61, c70, c71;
+        __m512 c80, c81, c90, c91, ca0, ca1, cb0, cb1;
+        if (zero_init) {
+            c00 = c01 = c10 = c11 = c20 = c21 = c30 = c31 = _mm512_setzero_ps();
+            c40 = c41 = c50 = c51 = c60 = c61 = c70 = c71 = _mm512_setzero_ps();
+            c80 = c81 = c90 = c91 = ca0 = ca1 = cb0 = cb1 = _mm512_setzero_ps();
+        } else {
+            c00 = _mm512_load_ps(C_tile + (r + 0) * HSTU_BC);      c01 = _mm512_load_ps(C_tile + (r + 0) * HSTU_BC + 16);
+            c10 = _mm512_load_ps(C_tile + (r + 1) * HSTU_BC);      c11 = _mm512_load_ps(C_tile + (r + 1) * HSTU_BC + 16);
+            c20 = _mm512_load_ps(C_tile + (r + 2) * HSTU_BC);      c21 = _mm512_load_ps(C_tile + (r + 2) * HSTU_BC + 16);
+            c30 = _mm512_load_ps(C_tile + (r + 3) * HSTU_BC);      c31 = _mm512_load_ps(C_tile + (r + 3) * HSTU_BC + 16);
+            c40 = _mm512_load_ps(C_tile + (r + 4) * HSTU_BC);      c41 = _mm512_load_ps(C_tile + (r + 4) * HSTU_BC + 16);
+            c50 = _mm512_load_ps(C_tile + (r + 5) * HSTU_BC);      c51 = _mm512_load_ps(C_tile + (r + 5) * HSTU_BC + 16);
+            c60 = _mm512_load_ps(C_tile + (r + 6) * HSTU_BC);      c61 = _mm512_load_ps(C_tile + (r + 6) * HSTU_BC + 16);
+            c70 = _mm512_load_ps(C_tile + (r + 7) * HSTU_BC);      c71 = _mm512_load_ps(C_tile + (r + 7) * HSTU_BC + 16);
+            c80 = _mm512_load_ps(C_tile + (r + 8) * HSTU_BC);      c81 = _mm512_load_ps(C_tile + (r + 8) * HSTU_BC + 16);
+            c90 = _mm512_load_ps(C_tile + (r + 9) * HSTU_BC);      c91 = _mm512_load_ps(C_tile + (r + 9) * HSTU_BC + 16);
+            ca0 = _mm512_load_ps(C_tile + (r + 10) * HSTU_BC);     ca1 = _mm512_load_ps(C_tile + (r + 10) * HSTU_BC + 16);
+            cb0 = _mm512_load_ps(C_tile + (r + 11) * HSTU_BC);     cb1 = _mm512_load_ps(C_tile + (r + 11) * HSTU_BC + 16);
+        }
+        const float *a0 = A_base + (int64_t)(r + 0) * row_st;
+        const float *a1 = A_base + (int64_t)(r + 1) * row_st;
+        const float *a2 = A_base + (int64_t)(r + 2) * row_st;
+        const float *a3 = A_base + (int64_t)(r + 3) * row_st;
+        const float *a4 = A_base + (int64_t)(r + 4) * row_st;
+        const float *a5 = A_base + (int64_t)(r + 5) * row_st;
+        const float *a6 = A_base + (int64_t)(r + 6) * row_st;
+        const float *a7 = A_base + (int64_t)(r + 7) * row_st;
+        const float *a8 = A_base + (int64_t)(r + 8) * row_st;
+        const float *a9 = A_base + (int64_t)(r + 9) * row_st;
+        const float *aa = A_base + (int64_t)(r + 10) * row_st;
+        const float *ab = A_base + (int64_t)(r + 11) * row_st;
+        for (int dd = 0; dd < dc; ++dd) {
+            __m512 b0 = _mm512_load_ps(B_T + dd * HSTU_BC);
+            __m512 b1 = _mm512_load_ps(B_T + dd * HSTU_BC + 16);
+            __m512 q;
+            q = _mm512_set1_ps(a0[dd]); c00 = _mm512_fmadd_ps(q, b0, c00); c01 = _mm512_fmadd_ps(q, b1, c01);
+            q = _mm512_set1_ps(a1[dd]); c10 = _mm512_fmadd_ps(q, b0, c10); c11 = _mm512_fmadd_ps(q, b1, c11);
+            q = _mm512_set1_ps(a2[dd]); c20 = _mm512_fmadd_ps(q, b0, c20); c21 = _mm512_fmadd_ps(q, b1, c21);
+            q = _mm512_set1_ps(a3[dd]); c30 = _mm512_fmadd_ps(q, b0, c30); c31 = _mm512_fmadd_ps(q, b1, c31);
+            q = _mm512_set1_ps(a4[dd]); c40 = _mm512_fmadd_ps(q, b0, c40); c41 = _mm512_fmadd_ps(q, b1, c41);
+            q = _mm512_set1_ps(a5[dd]); c50 = _mm512_fmadd_ps(q, b0, c50); c51 = _mm512_fmadd_ps(q, b1, c51);
+            q = _mm512_set1_ps(a6[dd]); c60 = _mm512_fmadd_ps(q, b0, c60); c61 = _mm512_fmadd_ps(q, b1, c61);
+            q = _mm512_set1_ps(a7[dd]); c70 = _mm512_fmadd_ps(q, b0, c70); c71 = _mm512_fmadd_ps(q, b1, c71);
+            q = _mm512_set1_ps(a8[dd]); c80 = _mm512_fmadd_ps(q, b0, c80); c81 = _mm512_fmadd_ps(q, b1, c81);
+            q = _mm512_set1_ps(a9[dd]); c90 = _mm512_fmadd_ps(q, b0, c90); c91 = _mm512_fmadd_ps(q, b1, c91);
+            q = _mm512_set1_ps(aa[dd]); ca0 = _mm512_fmadd_ps(q, b0, ca0); ca1 = _mm512_fmadd_ps(q, b1, ca1);
+            q = _mm512_set1_ps(ab[dd]); cb0 = _mm512_fmadd_ps(q, b0, cb0); cb1 = _mm512_fmadd_ps(q, b1, cb1);
+        }
+        _mm512_store_ps(C_tile + (r + 0) * HSTU_BC, c00);  _mm512_store_ps(C_tile + (r + 0) * HSTU_BC + 16, c01);
+        _mm512_store_ps(C_tile + (r + 1) * HSTU_BC, c10);  _mm512_store_ps(C_tile + (r + 1) * HSTU_BC + 16, c11);
+        _mm512_store_ps(C_tile + (r + 2) * HSTU_BC, c20);  _mm512_store_ps(C_tile + (r + 2) * HSTU_BC + 16, c21);
+        _mm512_store_ps(C_tile + (r + 3) * HSTU_BC, c30);  _mm512_store_ps(C_tile + (r + 3) * HSTU_BC + 16, c31);
+        _mm512_store_ps(C_tile + (r + 4) * HSTU_BC, c40);  _mm512_store_ps(C_tile + (r + 4) * HSTU_BC + 16, c41);
+        _mm512_store_ps(C_tile + (r + 5) * HSTU_BC, c50);  _mm512_store_ps(C_tile + (r + 5) * HSTU_BC + 16, c51);
+        _mm512_store_ps(C_tile + (r + 6) * HSTU_BC, c60);  _mm512_store_ps(C_tile + (r + 6) * HSTU_BC + 16, c61);
+        _mm512_store_ps(C_tile + (r + 7) * HSTU_BC, c70);  _mm512_store_ps(C_tile + (r + 7) * HSTU_BC + 16, c71);
+        _mm512_store_ps(C_tile + (r + 8) * HSTU_BC, c80);  _mm512_store_ps(C_tile + (r + 8) * HSTU_BC + 16, c81);
+        _mm512_store_ps(C_tile + (r + 9) * HSTU_BC, c90);  _mm512_store_ps(C_tile + (r + 9) * HSTU_BC + 16, c91);
+        _mm512_store_ps(C_tile + (r + 10) * HSTU_BC, ca0); _mm512_store_ps(C_tile + (r + 10) * HSTU_BC + 16, ca1);
+        _mm512_store_ps(C_tile + (r + 11) * HSTU_BC, cb0); _mm512_store_ps(C_tile + (r + 11) * HSTU_BC + 16, cb1);
+    }
+    for (; r + 8 <= m; r += 8) {
+        __m512 c00, c01, c10, c11, c20, c21, c30, c31;
+        __m512 c40, c41, c50, c51, c60, c61, c70, c71;
+        if (zero_init) {
+            c00 = c01 = c10 = c11 = c20 = c21 = c30 = c31 = _mm512_setzero_ps();
+            c40 = c41 = c50 = c51 = c60 = c61 = c70 = c71 = _mm512_setzero_ps();
+        } else {
+            c00 = _mm512_load_ps(C_tile + (r + 0) * HSTU_BC); c01 = _mm512_load_ps(C_tile + (r + 0) * HSTU_BC + 16);
+            c10 = _mm512_load_ps(C_tile + (r + 1) * HSTU_BC); c11 = _mm512_load_ps(C_tile + (r + 1) * HSTU_BC + 16);
+            c20 = _mm512_load_ps(C_tile + (r + 2) * HSTU_BC); c21 = _mm512_load_ps(C_tile + (r + 2) * HSTU_BC + 16);
+            c30 = _mm512_load_ps(C_tile + (r + 3) * HSTU_BC); c31 = _mm512_load_ps(C_tile + (r + 3) * HSTU_BC + 16);
+            c40 = _mm512_load_ps(C_tile + (r + 4) * HSTU_BC); c41 = _mm512_load_ps(C_tile + (r + 4) * HSTU_BC + 16);
+            c50 = _mm512_load_ps(C_tile + (r + 5) * HSTU_BC); c51 = _mm512_load_ps(C_tile + (r + 5) * HSTU_BC + 16);
+            c60 = _mm512_load_ps(C_tile + (r + 6) * HSTU_BC); c61 = _mm512_load_ps(C_tile + (r + 6) * HSTU_BC + 16);
+            c70 = _mm512_load_ps(C_tile + (r + 7) * HSTU_BC); c71 = _mm512_load_ps(C_tile + (r + 7) * HSTU_BC + 16);
+        }
+        const float *a0 = A_base + (int64_t)(r + 0) * row_st;
+        const float *a1 = A_base + (int64_t)(r + 1) * row_st;
+        const float *a2 = A_base + (int64_t)(r + 2) * row_st;
+        const float *a3 = A_base + (int64_t)(r + 3) * row_st;
+        const float *a4 = A_base + (int64_t)(r + 4) * row_st;
+        const float *a5 = A_base + (int64_t)(r + 5) * row_st;
+        const float *a6 = A_base + (int64_t)(r + 6) * row_st;
+        const float *a7 = A_base + (int64_t)(r + 7) * row_st;
+        for (int dd = 0; dd < dc; ++dd) {
+            __m512 b0 = _mm512_load_ps(B_T + dd * HSTU_BC);
+            __m512 b1 = _mm512_load_ps(B_T + dd * HSTU_BC + 16);
+            __m512 q;
+            q = _mm512_set1_ps(a0[dd]); c00 = _mm512_fmadd_ps(q, b0, c00); c01 = _mm512_fmadd_ps(q, b1, c01);
+            q = _mm512_set1_ps(a1[dd]); c10 = _mm512_fmadd_ps(q, b0, c10); c11 = _mm512_fmadd_ps(q, b1, c11);
+            q = _mm512_set1_ps(a2[dd]); c20 = _mm512_fmadd_ps(q, b0, c20); c21 = _mm512_fmadd_ps(q, b1, c21);
+            q = _mm512_set1_ps(a3[dd]); c30 = _mm512_fmadd_ps(q, b0, c30); c31 = _mm512_fmadd_ps(q, b1, c31);
+            q = _mm512_set1_ps(a4[dd]); c40 = _mm512_fmadd_ps(q, b0, c40); c41 = _mm512_fmadd_ps(q, b1, c41);
+            q = _mm512_set1_ps(a5[dd]); c50 = _mm512_fmadd_ps(q, b0, c50); c51 = _mm512_fmadd_ps(q, b1, c51);
+            q = _mm512_set1_ps(a6[dd]); c60 = _mm512_fmadd_ps(q, b0, c60); c61 = _mm512_fmadd_ps(q, b1, c61);
+            q = _mm512_set1_ps(a7[dd]); c70 = _mm512_fmadd_ps(q, b0, c70); c71 = _mm512_fmadd_ps(q, b1, c71);
+        }
+        _mm512_store_ps(C_tile + (r + 0) * HSTU_BC, c00); _mm512_store_ps(C_tile + (r + 0) * HSTU_BC + 16, c01);
+        _mm512_store_ps(C_tile + (r + 1) * HSTU_BC, c10); _mm512_store_ps(C_tile + (r + 1) * HSTU_BC + 16, c11);
+        _mm512_store_ps(C_tile + (r + 2) * HSTU_BC, c20); _mm512_store_ps(C_tile + (r + 2) * HSTU_BC + 16, c21);
+        _mm512_store_ps(C_tile + (r + 3) * HSTU_BC, c30); _mm512_store_ps(C_tile + (r + 3) * HSTU_BC + 16, c31);
+        _mm512_store_ps(C_tile + (r + 4) * HSTU_BC, c40); _mm512_store_ps(C_tile + (r + 4) * HSTU_BC + 16, c41);
+        _mm512_store_ps(C_tile + (r + 5) * HSTU_BC, c50); _mm512_store_ps(C_tile + (r + 5) * HSTU_BC + 16, c51);
+        _mm512_store_ps(C_tile + (r + 6) * HSTU_BC, c60); _mm512_store_ps(C_tile + (r + 6) * HSTU_BC + 16, c61);
+        _mm512_store_ps(C_tile + (r + 7) * HSTU_BC, c70); _mm512_store_ps(C_tile + (r + 7) * HSTU_BC + 16, c71);
+    }
+    for (; r + 4 <= m; r += 4) {
+        __m512 c00 = zero_init ? _mm512_setzero_ps() : _mm512_load_ps(C_tile + (r + 0) * HSTU_BC);
+        __m512 c01 = zero_init ? _mm512_setzero_ps() : _mm512_load_ps(C_tile + (r + 0) * HSTU_BC + 16);
+        __m512 c10 = zero_init ? _mm512_setzero_ps() : _mm512_load_ps(C_tile + (r + 1) * HSTU_BC);
+        __m512 c11 = zero_init ? _mm512_setzero_ps() : _mm512_load_ps(C_tile + (r + 1) * HSTU_BC + 16);
+        __m512 c20 = zero_init ? _mm512_setzero_ps() : _mm512_load_ps(C_tile + (r + 2) * HSTU_BC);
+        __m512 c21 = zero_init ? _mm512_setzero_ps() : _mm512_load_ps(C_tile + (r + 2) * HSTU_BC + 16);
+        __m512 c30 = zero_init ? _mm512_setzero_ps() : _mm512_load_ps(C_tile + (r + 3) * HSTU_BC);
+        __m512 c31 = zero_init ? _mm512_setzero_ps() : _mm512_load_ps(C_tile + (r + 3) * HSTU_BC + 16);
+        const float *a0 = A_base + (int64_t)(r + 0) * row_st;
+        const float *a1 = A_base + (int64_t)(r + 1) * row_st;
+        const float *a2 = A_base + (int64_t)(r + 2) * row_st;
+        const float *a3 = A_base + (int64_t)(r + 3) * row_st;
+        for (int dd = 0; dd < dc; ++dd) {
+            __m512 b0 = _mm512_load_ps(B_T + dd * HSTU_BC);
+            __m512 b1 = _mm512_load_ps(B_T + dd * HSTU_BC + 16);
+            __m512 q;
+            q = _mm512_set1_ps(a0[dd]); c00 = _mm512_fmadd_ps(q, b0, c00); c01 = _mm512_fmadd_ps(q, b1, c01);
+            q = _mm512_set1_ps(a1[dd]); c10 = _mm512_fmadd_ps(q, b0, c10); c11 = _mm512_fmadd_ps(q, b1, c11);
+            q = _mm512_set1_ps(a2[dd]); c20 = _mm512_fmadd_ps(q, b0, c20); c21 = _mm512_fmadd_ps(q, b1, c21);
+            q = _mm512_set1_ps(a3[dd]); c30 = _mm512_fmadd_ps(q, b0, c30); c31 = _mm512_fmadd_ps(q, b1, c31);
+        }
+        _mm512_store_ps(C_tile + (r + 0) * HSTU_BC, c00); _mm512_store_ps(C_tile + (r + 0) * HSTU_BC + 16, c01);
+        _mm512_store_ps(C_tile + (r + 1) * HSTU_BC, c10); _mm512_store_ps(C_tile + (r + 1) * HSTU_BC + 16, c11);
+        _mm512_store_ps(C_tile + (r + 2) * HSTU_BC, c20); _mm512_store_ps(C_tile + (r + 2) * HSTU_BC + 16, c21);
+        _mm512_store_ps(C_tile + (r + 3) * HSTU_BC, c30); _mm512_store_ps(C_tile + (r + 3) * HSTU_BC + 16, c31);
+    }
+    for (; r < m; ++r) {
+        __m512 c0 = zero_init ? _mm512_setzero_ps() : _mm512_load_ps(C_tile + r * HSTU_BC);
+        __m512 c1 = zero_init ? _mm512_setzero_ps() : _mm512_load_ps(C_tile + r * HSTU_BC + 16);
+        const float *ar = A_base + (int64_t)r * row_st;
+        for (int dd = 0; dd < dc; ++dd) {
+            __m512 b0 = _mm512_load_ps(B_T + dd * HSTU_BC);
+            __m512 b1 = _mm512_load_ps(B_T + dd * HSTU_BC + 16);
+            __m512 qr = _mm512_set1_ps(ar[dd]);
+            c0 = _mm512_fmadd_ps(qr, b0, c0);
+            c1 = _mm512_fmadd_ps(qr, b1, c1);
+        }
+        _mm512_store_ps(C_tile + r * HSTU_BC, c0);
+        _mm512_store_ps(C_tile + r * HSTU_BC + 16, c1);
+    }
+}
+
 /* Compute C_tile[m][32] = A[0..m, 0..D] @ B[0..n, 0..D]^T (m <= 32, n <= 32). */
 static void hstu_qk_tile_avx512(const float *A_base, const float *B_base,
                                 int64_t row_st, int m, int n, int64_t D,
                                 float *C_tile) {
     _Alignas(64) float B_T[HSTU_DC * HSTU_BC];
-    memset(C_tile, 0, (size_t)m * HSTU_BC * sizeof(float));
-
+    if (D <= 0) {
+        memset(C_tile, 0, (size_t)m * HSTU_BC * sizeof(float));
+        return;
+    }
     for (int64_t d0 = 0; d0 < D; d0 += HSTU_DC) {
         int dc = (D - d0 < HSTU_DC) ? (int)(D - d0) : HSTU_DC;
-        /* Pack B[0..n, d0..d0+dc] transposed into B_T[dc][32]. */
-        for (int dd = 0; dd < dc; ++dd) {
-            float *bt_row = B_T + dd * HSTU_BC;
-            for (int j = 0; j < n; ++j) {
-                bt_row[j] = B_base[(int64_t)j * row_st + d0 + dd];
-            }
-            for (int j = n; j < HSTU_BC; ++j) {
-                bt_row[j] = 0.0f;
-            }
-        }
-
-        int r = 0;
-        for (; r + 8 <= m; r += 8) {
-            __m512 c00 = _mm512_load_ps(C_tile + (r + 0) * HSTU_BC);
-            __m512 c01 = _mm512_load_ps(C_tile + (r + 0) * HSTU_BC + 16);
-            __m512 c10 = _mm512_load_ps(C_tile + (r + 1) * HSTU_BC);
-            __m512 c11 = _mm512_load_ps(C_tile + (r + 1) * HSTU_BC + 16);
-            __m512 c20 = _mm512_load_ps(C_tile + (r + 2) * HSTU_BC);
-            __m512 c21 = _mm512_load_ps(C_tile + (r + 2) * HSTU_BC + 16);
-            __m512 c30 = _mm512_load_ps(C_tile + (r + 3) * HSTU_BC);
-            __m512 c31 = _mm512_load_ps(C_tile + (r + 3) * HSTU_BC + 16);
-            __m512 c40 = _mm512_load_ps(C_tile + (r + 4) * HSTU_BC);
-            __m512 c41 = _mm512_load_ps(C_tile + (r + 4) * HSTU_BC + 16);
-            __m512 c50 = _mm512_load_ps(C_tile + (r + 5) * HSTU_BC);
-            __m512 c51 = _mm512_load_ps(C_tile + (r + 5) * HSTU_BC + 16);
-            __m512 c60 = _mm512_load_ps(C_tile + (r + 6) * HSTU_BC);
-            __m512 c61 = _mm512_load_ps(C_tile + (r + 6) * HSTU_BC + 16);
-            __m512 c70 = _mm512_load_ps(C_tile + (r + 7) * HSTU_BC);
-            __m512 c71 = _mm512_load_ps(C_tile + (r + 7) * HSTU_BC + 16);
-
-            const float *a0 = A_base + (int64_t)(r + 0) * row_st + d0;
-            const float *a1 = A_base + (int64_t)(r + 1) * row_st + d0;
-            const float *a2 = A_base + (int64_t)(r + 2) * row_st + d0;
-            const float *a3 = A_base + (int64_t)(r + 3) * row_st + d0;
-            const float *a4 = A_base + (int64_t)(r + 4) * row_st + d0;
-            const float *a5 = A_base + (int64_t)(r + 5) * row_st + d0;
-            const float *a6 = A_base + (int64_t)(r + 6) * row_st + d0;
-            const float *a7 = A_base + (int64_t)(r + 7) * row_st + d0;
-
-            for (int dd = 0; dd < dc; ++dd) {
-                __m512 b0 = _mm512_load_ps(B_T + dd * HSTU_BC);
-                __m512 b1 = _mm512_load_ps(B_T + dd * HSTU_BC + 16);
-                __m512 q0 = _mm512_set1_ps(a0[dd]);
-                __m512 q1 = _mm512_set1_ps(a1[dd]);
-                __m512 q2 = _mm512_set1_ps(a2[dd]);
-                __m512 q3 = _mm512_set1_ps(a3[dd]);
-                c00 = _mm512_fmadd_ps(q0, b0, c00); c01 = _mm512_fmadd_ps(q0, b1, c01);
-                c10 = _mm512_fmadd_ps(q1, b0, c10); c11 = _mm512_fmadd_ps(q1, b1, c11);
-                c20 = _mm512_fmadd_ps(q2, b0, c20); c21 = _mm512_fmadd_ps(q2, b1, c21);
-                c30 = _mm512_fmadd_ps(q3, b0, c30); c31 = _mm512_fmadd_ps(q3, b1, c31);
-                __m512 q4 = _mm512_set1_ps(a4[dd]);
-                __m512 q5 = _mm512_set1_ps(a5[dd]);
-                __m512 q6 = _mm512_set1_ps(a6[dd]);
-                __m512 q7 = _mm512_set1_ps(a7[dd]);
-                c40 = _mm512_fmadd_ps(q4, b0, c40); c41 = _mm512_fmadd_ps(q4, b1, c41);
-                c50 = _mm512_fmadd_ps(q5, b0, c50); c51 = _mm512_fmadd_ps(q5, b1, c51);
-                c60 = _mm512_fmadd_ps(q6, b0, c60); c61 = _mm512_fmadd_ps(q6, b1, c61);
-                c70 = _mm512_fmadd_ps(q7, b0, c70); c71 = _mm512_fmadd_ps(q7, b1, c71);
-            }
-
-            _mm512_store_ps(C_tile + (r + 0) * HSTU_BC, c00);
-            _mm512_store_ps(C_tile + (r + 0) * HSTU_BC + 16, c01);
-            _mm512_store_ps(C_tile + (r + 1) * HSTU_BC, c10);
-            _mm512_store_ps(C_tile + (r + 1) * HSTU_BC + 16, c11);
-            _mm512_store_ps(C_tile + (r + 2) * HSTU_BC, c20);
-            _mm512_store_ps(C_tile + (r + 2) * HSTU_BC + 16, c21);
-            _mm512_store_ps(C_tile + (r + 3) * HSTU_BC, c30);
-            _mm512_store_ps(C_tile + (r + 3) * HSTU_BC + 16, c31);
-            _mm512_store_ps(C_tile + (r + 4) * HSTU_BC, c40);
-            _mm512_store_ps(C_tile + (r + 4) * HSTU_BC + 16, c41);
-            _mm512_store_ps(C_tile + (r + 5) * HSTU_BC, c50);
-            _mm512_store_ps(C_tile + (r + 5) * HSTU_BC + 16, c51);
-            _mm512_store_ps(C_tile + (r + 6) * HSTU_BC, c60);
-            _mm512_store_ps(C_tile + (r + 6) * HSTU_BC + 16, c61);
-            _mm512_store_ps(C_tile + (r + 7) * HSTU_BC, c70);
-            _mm512_store_ps(C_tile + (r + 7) * HSTU_BC + 16, c71);
-        }
-        for (; r < m; ++r) {
-            __m512 c0 = _mm512_load_ps(C_tile + r * HSTU_BC);
-            __m512 c1 = _mm512_load_ps(C_tile + r * HSTU_BC + 16);
-            const float *ar = A_base + (int64_t)r * row_st + d0;
-            for (int dd = 0; dd < dc; ++dd) {
-                __m512 b0 = _mm512_load_ps(B_T + dd * HSTU_BC);
-                __m512 b1 = _mm512_load_ps(B_T + dd * HSTU_BC + 16);
-                __m512 qr = _mm512_set1_ps(ar[dd]);
-                c0 = _mm512_fmadd_ps(qr, b0, c0);
-                c1 = _mm512_fmadd_ps(qr, b1, c1);
-            }
-            _mm512_store_ps(C_tile + r * HSTU_BC, c0);
-            _mm512_store_ps(C_tile + r * HSTU_BC + 16, c1);
-        }
+        hstu_pack_bt_avx512(B_base + d0, row_st, n, dc, B_T);
+        hstu_qk_tile_packed_avx512(A_base + d0, B_T, row_st, m, n, dc, C_tile, d0 == 0);
     }
 }
 
-/* Accumulate O[0..m, 0..D] (+)= W_tile[m][32] @ V[0..n, 0..D]. */
+/* Accumulate O[0..m, 0..D] (+)= W_tile[m][32] @ V[0..n, 0..D] with separate V/O row strides. */
 static void hstu_wv_tile_accum_avx512(const float *W_tile, const float *V_base,
-                                      float *O_base, int64_t row_st,
+                                      float *O_base, int64_t v_row_st, int64_t o_row_st,
                                       int m, int n, int64_t D, bool zero_init) {
     int64_t d0 = 0;
     for (; d0 + 32 <= D; d0 += 32) {
         int r = 0;
+        for (; r + 12 <= m; r += 12) {
+            __m512 o00, o01, o10, o11, o20, o21, o30, o31;
+            __m512 o40, o41, o50, o51, o60, o61, o70, o71;
+            __m512 o80, o81, o90, o91, oa0, oa1, ob0, ob1;
+            if (zero_init) {
+                o00 = o01 = o10 = o11 = o20 = o21 = o30 = o31 = _mm512_setzero_ps();
+                o40 = o41 = o50 = o51 = o60 = o61 = o70 = o71 = _mm512_setzero_ps();
+                o80 = o81 = o90 = o91 = oa0 = oa1 = ob0 = ob1 = _mm512_setzero_ps();
+            } else {
+                o00 = _mm512_loadu_ps(O_base + (int64_t)(r + 0) * o_row_st + d0);
+                o01 = _mm512_loadu_ps(O_base + (int64_t)(r + 0) * o_row_st + d0 + 16);
+                o10 = _mm512_loadu_ps(O_base + (int64_t)(r + 1) * o_row_st + d0);
+                o11 = _mm512_loadu_ps(O_base + (int64_t)(r + 1) * o_row_st + d0 + 16);
+                o20 = _mm512_loadu_ps(O_base + (int64_t)(r + 2) * o_row_st + d0);
+                o21 = _mm512_loadu_ps(O_base + (int64_t)(r + 2) * o_row_st + d0 + 16);
+                o30 = _mm512_loadu_ps(O_base + (int64_t)(r + 3) * o_row_st + d0);
+                o31 = _mm512_loadu_ps(O_base + (int64_t)(r + 3) * o_row_st + d0 + 16);
+                o40 = _mm512_loadu_ps(O_base + (int64_t)(r + 4) * o_row_st + d0);
+                o41 = _mm512_loadu_ps(O_base + (int64_t)(r + 4) * o_row_st + d0 + 16);
+                o50 = _mm512_loadu_ps(O_base + (int64_t)(r + 5) * o_row_st + d0);
+                o51 = _mm512_loadu_ps(O_base + (int64_t)(r + 5) * o_row_st + d0 + 16);
+                o60 = _mm512_loadu_ps(O_base + (int64_t)(r + 6) * o_row_st + d0);
+                o61 = _mm512_loadu_ps(O_base + (int64_t)(r + 6) * o_row_st + d0 + 16);
+                o70 = _mm512_loadu_ps(O_base + (int64_t)(r + 7) * o_row_st + d0);
+                o71 = _mm512_loadu_ps(O_base + (int64_t)(r + 7) * o_row_st + d0 + 16);
+                o80 = _mm512_loadu_ps(O_base + (int64_t)(r + 8) * o_row_st + d0);
+                o81 = _mm512_loadu_ps(O_base + (int64_t)(r + 8) * o_row_st + d0 + 16);
+                o90 = _mm512_loadu_ps(O_base + (int64_t)(r + 9) * o_row_st + d0);
+                o91 = _mm512_loadu_ps(O_base + (int64_t)(r + 9) * o_row_st + d0 + 16);
+                oa0 = _mm512_loadu_ps(O_base + (int64_t)(r + 10) * o_row_st + d0);
+                oa1 = _mm512_loadu_ps(O_base + (int64_t)(r + 10) * o_row_st + d0 + 16);
+                ob0 = _mm512_loadu_ps(O_base + (int64_t)(r + 11) * o_row_st + d0);
+                ob1 = _mm512_loadu_ps(O_base + (int64_t)(r + 11) * o_row_st + d0 + 16);
+            }
+            const float *w0 = W_tile + (r + 0) * HSTU_BC;
+            const float *w1 = W_tile + (r + 1) * HSTU_BC;
+            const float *w2 = W_tile + (r + 2) * HSTU_BC;
+            const float *w3 = W_tile + (r + 3) * HSTU_BC;
+            const float *w4 = W_tile + (r + 4) * HSTU_BC;
+            const float *w5 = W_tile + (r + 5) * HSTU_BC;
+            const float *w6 = W_tile + (r + 6) * HSTU_BC;
+            const float *w7 = W_tile + (r + 7) * HSTU_BC;
+            const float *w8 = W_tile + (r + 8) * HSTU_BC;
+            const float *w9 = W_tile + (r + 9) * HSTU_BC;
+            const float *wa = W_tile + (r + 10) * HSTU_BC;
+            const float *wb = W_tile + (r + 11) * HSTU_BC;
+            for (int j = 0; j < n; ++j) {
+                const float *vj = V_base + (int64_t)j * v_row_st + d0;
+                __m512 v0 = _mm512_loadu_ps(vj);
+                __m512 v1 = _mm512_loadu_ps(vj + 16);
+                __m512 p;
+                p = _mm512_set1_ps(w0[j]); o00 = _mm512_fmadd_ps(p, v0, o00); o01 = _mm512_fmadd_ps(p, v1, o01);
+                p = _mm512_set1_ps(w1[j]); o10 = _mm512_fmadd_ps(p, v0, o10); o11 = _mm512_fmadd_ps(p, v1, o11);
+                p = _mm512_set1_ps(w2[j]); o20 = _mm512_fmadd_ps(p, v0, o20); o21 = _mm512_fmadd_ps(p, v1, o21);
+                p = _mm512_set1_ps(w3[j]); o30 = _mm512_fmadd_ps(p, v0, o30); o31 = _mm512_fmadd_ps(p, v1, o31);
+                p = _mm512_set1_ps(w4[j]); o40 = _mm512_fmadd_ps(p, v0, o40); o41 = _mm512_fmadd_ps(p, v1, o41);
+                p = _mm512_set1_ps(w5[j]); o50 = _mm512_fmadd_ps(p, v0, o50); o51 = _mm512_fmadd_ps(p, v1, o51);
+                p = _mm512_set1_ps(w6[j]); o60 = _mm512_fmadd_ps(p, v0, o60); o61 = _mm512_fmadd_ps(p, v1, o61);
+                p = _mm512_set1_ps(w7[j]); o70 = _mm512_fmadd_ps(p, v0, o70); o71 = _mm512_fmadd_ps(p, v1, o71);
+                p = _mm512_set1_ps(w8[j]); o80 = _mm512_fmadd_ps(p, v0, o80); o81 = _mm512_fmadd_ps(p, v1, o81);
+                p = _mm512_set1_ps(w9[j]); o90 = _mm512_fmadd_ps(p, v0, o90); o91 = _mm512_fmadd_ps(p, v1, o91);
+                p = _mm512_set1_ps(wa[j]); oa0 = _mm512_fmadd_ps(p, v0, oa0); oa1 = _mm512_fmadd_ps(p, v1, oa1);
+                p = _mm512_set1_ps(wb[j]); ob0 = _mm512_fmadd_ps(p, v0, ob0); ob1 = _mm512_fmadd_ps(p, v1, ob1);
+            }
+            _mm512_storeu_ps(O_base + (int64_t)(r + 0) * o_row_st + d0, o00);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 0) * o_row_st + d0 + 16, o01);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 1) * o_row_st + d0, o10);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 1) * o_row_st + d0 + 16, o11);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 2) * o_row_st + d0, o20);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 2) * o_row_st + d0 + 16, o21);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 3) * o_row_st + d0, o30);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 3) * o_row_st + d0 + 16, o31);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 4) * o_row_st + d0, o40);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 4) * o_row_st + d0 + 16, o41);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 5) * o_row_st + d0, o50);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 5) * o_row_st + d0 + 16, o51);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 6) * o_row_st + d0, o60);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 6) * o_row_st + d0 + 16, o61);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 7) * o_row_st + d0, o70);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 7) * o_row_st + d0 + 16, o71);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 8) * o_row_st + d0, o80);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 8) * o_row_st + d0 + 16, o81);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 9) * o_row_st + d0, o90);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 9) * o_row_st + d0 + 16, o91);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 10) * o_row_st + d0, oa0);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 10) * o_row_st + d0 + 16, oa1);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 11) * o_row_st + d0, ob0);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 11) * o_row_st + d0 + 16, ob1);
+        }
         for (; r + 8 <= m; r += 8) {
             __m512 o00, o01, o10, o11, o20, o21, o30, o31;
             __m512 o40, o41, o50, o51, o60, o61, o70, o71;
@@ -266,22 +549,22 @@ static void hstu_wv_tile_accum_avx512(const float *W_tile, const float *V_base,
                 o00 = o01 = o10 = o11 = o20 = o21 = o30 = o31 = _mm512_setzero_ps();
                 o40 = o41 = o50 = o51 = o60 = o61 = o70 = o71 = _mm512_setzero_ps();
             } else {
-                o00 = _mm512_loadu_ps(O_base + (int64_t)(r + 0) * row_st + d0);
-                o01 = _mm512_loadu_ps(O_base + (int64_t)(r + 0) * row_st + d0 + 16);
-                o10 = _mm512_loadu_ps(O_base + (int64_t)(r + 1) * row_st + d0);
-                o11 = _mm512_loadu_ps(O_base + (int64_t)(r + 1) * row_st + d0 + 16);
-                o20 = _mm512_loadu_ps(O_base + (int64_t)(r + 2) * row_st + d0);
-                o21 = _mm512_loadu_ps(O_base + (int64_t)(r + 2) * row_st + d0 + 16);
-                o30 = _mm512_loadu_ps(O_base + (int64_t)(r + 3) * row_st + d0);
-                o31 = _mm512_loadu_ps(O_base + (int64_t)(r + 3) * row_st + d0 + 16);
-                o40 = _mm512_loadu_ps(O_base + (int64_t)(r + 4) * row_st + d0);
-                o41 = _mm512_loadu_ps(O_base + (int64_t)(r + 4) * row_st + d0 + 16);
-                o50 = _mm512_loadu_ps(O_base + (int64_t)(r + 5) * row_st + d0);
-                o51 = _mm512_loadu_ps(O_base + (int64_t)(r + 5) * row_st + d0 + 16);
-                o60 = _mm512_loadu_ps(O_base + (int64_t)(r + 6) * row_st + d0);
-                o61 = _mm512_loadu_ps(O_base + (int64_t)(r + 6) * row_st + d0 + 16);
-                o70 = _mm512_loadu_ps(O_base + (int64_t)(r + 7) * row_st + d0);
-                o71 = _mm512_loadu_ps(O_base + (int64_t)(r + 7) * row_st + d0 + 16);
+                o00 = _mm512_loadu_ps(O_base + (int64_t)(r + 0) * o_row_st + d0);
+                o01 = _mm512_loadu_ps(O_base + (int64_t)(r + 0) * o_row_st + d0 + 16);
+                o10 = _mm512_loadu_ps(O_base + (int64_t)(r + 1) * o_row_st + d0);
+                o11 = _mm512_loadu_ps(O_base + (int64_t)(r + 1) * o_row_st + d0 + 16);
+                o20 = _mm512_loadu_ps(O_base + (int64_t)(r + 2) * o_row_st + d0);
+                o21 = _mm512_loadu_ps(O_base + (int64_t)(r + 2) * o_row_st + d0 + 16);
+                o30 = _mm512_loadu_ps(O_base + (int64_t)(r + 3) * o_row_st + d0);
+                o31 = _mm512_loadu_ps(O_base + (int64_t)(r + 3) * o_row_st + d0 + 16);
+                o40 = _mm512_loadu_ps(O_base + (int64_t)(r + 4) * o_row_st + d0);
+                o41 = _mm512_loadu_ps(O_base + (int64_t)(r + 4) * o_row_st + d0 + 16);
+                o50 = _mm512_loadu_ps(O_base + (int64_t)(r + 5) * o_row_st + d0);
+                o51 = _mm512_loadu_ps(O_base + (int64_t)(r + 5) * o_row_st + d0 + 16);
+                o60 = _mm512_loadu_ps(O_base + (int64_t)(r + 6) * o_row_st + d0);
+                o61 = _mm512_loadu_ps(O_base + (int64_t)(r + 6) * o_row_st + d0 + 16);
+                o70 = _mm512_loadu_ps(O_base + (int64_t)(r + 7) * o_row_st + d0);
+                o71 = _mm512_loadu_ps(O_base + (int64_t)(r + 7) * o_row_st + d0 + 16);
             }
             const float *w0 = W_tile + (r + 0) * HSTU_BC;
             const float *w1 = W_tile + (r + 1) * HSTU_BC;
@@ -292,50 +575,75 @@ static void hstu_wv_tile_accum_avx512(const float *W_tile, const float *V_base,
             const float *w6 = W_tile + (r + 6) * HSTU_BC;
             const float *w7 = W_tile + (r + 7) * HSTU_BC;
             for (int j = 0; j < n; ++j) {
-                const float *vj = V_base + (int64_t)j * row_st + d0;
+                const float *vj = V_base + (int64_t)j * v_row_st + d0;
                 __m512 v0 = _mm512_loadu_ps(vj);
                 __m512 v1 = _mm512_loadu_ps(vj + 16);
-                __m512 p0 = _mm512_set1_ps(w0[j]);
-                __m512 p1 = _mm512_set1_ps(w1[j]);
-                __m512 p2 = _mm512_set1_ps(w2[j]);
-                __m512 p3 = _mm512_set1_ps(w3[j]);
-                o00 = _mm512_fmadd_ps(p0, v0, o00); o01 = _mm512_fmadd_ps(p0, v1, o01);
-                o10 = _mm512_fmadd_ps(p1, v0, o10); o11 = _mm512_fmadd_ps(p1, v1, o11);
-                o20 = _mm512_fmadd_ps(p2, v0, o20); o21 = _mm512_fmadd_ps(p2, v1, o21);
-                o30 = _mm512_fmadd_ps(p3, v0, o30); o31 = _mm512_fmadd_ps(p3, v1, o31);
-                __m512 p4 = _mm512_set1_ps(w4[j]);
-                __m512 p5 = _mm512_set1_ps(w5[j]);
-                __m512 p6 = _mm512_set1_ps(w6[j]);
-                __m512 p7 = _mm512_set1_ps(w7[j]);
-                o40 = _mm512_fmadd_ps(p4, v0, o40); o41 = _mm512_fmadd_ps(p4, v1, o41);
-                o50 = _mm512_fmadd_ps(p5, v0, o50); o51 = _mm512_fmadd_ps(p5, v1, o51);
-                o60 = _mm512_fmadd_ps(p6, v0, o60); o61 = _mm512_fmadd_ps(p6, v1, o61);
-                o70 = _mm512_fmadd_ps(p7, v0, o70); o71 = _mm512_fmadd_ps(p7, v1, o71);
+                __m512 p;
+                p = _mm512_set1_ps(w0[j]); o00 = _mm512_fmadd_ps(p, v0, o00); o01 = _mm512_fmadd_ps(p, v1, o01);
+                p = _mm512_set1_ps(w1[j]); o10 = _mm512_fmadd_ps(p, v0, o10); o11 = _mm512_fmadd_ps(p, v1, o11);
+                p = _mm512_set1_ps(w2[j]); o20 = _mm512_fmadd_ps(p, v0, o20); o21 = _mm512_fmadd_ps(p, v1, o21);
+                p = _mm512_set1_ps(w3[j]); o30 = _mm512_fmadd_ps(p, v0, o30); o31 = _mm512_fmadd_ps(p, v1, o31);
+                p = _mm512_set1_ps(w4[j]); o40 = _mm512_fmadd_ps(p, v0, o40); o41 = _mm512_fmadd_ps(p, v1, o41);
+                p = _mm512_set1_ps(w5[j]); o50 = _mm512_fmadd_ps(p, v0, o50); o51 = _mm512_fmadd_ps(p, v1, o51);
+                p = _mm512_set1_ps(w6[j]); o60 = _mm512_fmadd_ps(p, v0, o60); o61 = _mm512_fmadd_ps(p, v1, o61);
+                p = _mm512_set1_ps(w7[j]); o70 = _mm512_fmadd_ps(p, v0, o70); o71 = _mm512_fmadd_ps(p, v1, o71);
             }
-            _mm512_storeu_ps(O_base + (int64_t)(r + 0) * row_st + d0, o00);
-            _mm512_storeu_ps(O_base + (int64_t)(r + 0) * row_st + d0 + 16, o01);
-            _mm512_storeu_ps(O_base + (int64_t)(r + 1) * row_st + d0, o10);
-            _mm512_storeu_ps(O_base + (int64_t)(r + 1) * row_st + d0 + 16, o11);
-            _mm512_storeu_ps(O_base + (int64_t)(r + 2) * row_st + d0, o20);
-            _mm512_storeu_ps(O_base + (int64_t)(r + 2) * row_st + d0 + 16, o21);
-            _mm512_storeu_ps(O_base + (int64_t)(r + 3) * row_st + d0, o30);
-            _mm512_storeu_ps(O_base + (int64_t)(r + 3) * row_st + d0 + 16, o31);
-            _mm512_storeu_ps(O_base + (int64_t)(r + 4) * row_st + d0, o40);
-            _mm512_storeu_ps(O_base + (int64_t)(r + 4) * row_st + d0 + 16, o41);
-            _mm512_storeu_ps(O_base + (int64_t)(r + 5) * row_st + d0, o50);
-            _mm512_storeu_ps(O_base + (int64_t)(r + 5) * row_st + d0 + 16, o51);
-            _mm512_storeu_ps(O_base + (int64_t)(r + 6) * row_st + d0, o60);
-            _mm512_storeu_ps(O_base + (int64_t)(r + 6) * row_st + d0 + 16, o61);
-            _mm512_storeu_ps(O_base + (int64_t)(r + 7) * row_st + d0, o70);
-            _mm512_storeu_ps(O_base + (int64_t)(r + 7) * row_st + d0 + 16, o71);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 0) * o_row_st + d0, o00);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 0) * o_row_st + d0 + 16, o01);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 1) * o_row_st + d0, o10);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 1) * o_row_st + d0 + 16, o11);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 2) * o_row_st + d0, o20);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 2) * o_row_st + d0 + 16, o21);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 3) * o_row_st + d0, o30);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 3) * o_row_st + d0 + 16, o31);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 4) * o_row_st + d0, o40);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 4) * o_row_st + d0 + 16, o41);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 5) * o_row_st + d0, o50);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 5) * o_row_st + d0 + 16, o51);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 6) * o_row_st + d0, o60);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 6) * o_row_st + d0 + 16, o61);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 7) * o_row_st + d0, o70);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 7) * o_row_st + d0 + 16, o71);
+        }
+        for (; r + 4 <= m; r += 4) {
+            __m512 o00 = zero_init ? _mm512_setzero_ps() : _mm512_loadu_ps(O_base + (int64_t)(r + 0) * o_row_st + d0);
+            __m512 o01 = zero_init ? _mm512_setzero_ps() : _mm512_loadu_ps(O_base + (int64_t)(r + 0) * o_row_st + d0 + 16);
+            __m512 o10 = zero_init ? _mm512_setzero_ps() : _mm512_loadu_ps(O_base + (int64_t)(r + 1) * o_row_st + d0);
+            __m512 o11 = zero_init ? _mm512_setzero_ps() : _mm512_loadu_ps(O_base + (int64_t)(r + 1) * o_row_st + d0 + 16);
+            __m512 o20 = zero_init ? _mm512_setzero_ps() : _mm512_loadu_ps(O_base + (int64_t)(r + 2) * o_row_st + d0);
+            __m512 o21 = zero_init ? _mm512_setzero_ps() : _mm512_loadu_ps(O_base + (int64_t)(r + 2) * o_row_st + d0 + 16);
+            __m512 o30 = zero_init ? _mm512_setzero_ps() : _mm512_loadu_ps(O_base + (int64_t)(r + 3) * o_row_st + d0);
+            __m512 o31 = zero_init ? _mm512_setzero_ps() : _mm512_loadu_ps(O_base + (int64_t)(r + 3) * o_row_st + d0 + 16);
+            const float *w0 = W_tile + (r + 0) * HSTU_BC;
+            const float *w1 = W_tile + (r + 1) * HSTU_BC;
+            const float *w2 = W_tile + (r + 2) * HSTU_BC;
+            const float *w3 = W_tile + (r + 3) * HSTU_BC;
+            for (int j = 0; j < n; ++j) {
+                const float *vj = V_base + (int64_t)j * v_row_st + d0;
+                __m512 v0 = _mm512_loadu_ps(vj);
+                __m512 v1 = _mm512_loadu_ps(vj + 16);
+                __m512 p;
+                p = _mm512_set1_ps(w0[j]); o00 = _mm512_fmadd_ps(p, v0, o00); o01 = _mm512_fmadd_ps(p, v1, o01);
+                p = _mm512_set1_ps(w1[j]); o10 = _mm512_fmadd_ps(p, v0, o10); o11 = _mm512_fmadd_ps(p, v1, o11);
+                p = _mm512_set1_ps(w2[j]); o20 = _mm512_fmadd_ps(p, v0, o20); o21 = _mm512_fmadd_ps(p, v1, o21);
+                p = _mm512_set1_ps(w3[j]); o30 = _mm512_fmadd_ps(p, v0, o30); o31 = _mm512_fmadd_ps(p, v1, o31);
+            }
+            _mm512_storeu_ps(O_base + (int64_t)(r + 0) * o_row_st + d0, o00);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 0) * o_row_st + d0 + 16, o01);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 1) * o_row_st + d0, o10);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 1) * o_row_st + d0 + 16, o11);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 2) * o_row_st + d0, o20);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 2) * o_row_st + d0 + 16, o21);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 3) * o_row_st + d0, o30);
+            _mm512_storeu_ps(O_base + (int64_t)(r + 3) * o_row_st + d0 + 16, o31);
         }
         for (; r < m; ++r) {
-            float *orow = O_base + (int64_t)r * row_st + d0;
+            float *orow = O_base + (int64_t)r * o_row_st + d0;
             __m512 o0 = zero_init ? _mm512_setzero_ps() : _mm512_loadu_ps(orow);
             __m512 o1 = zero_init ? _mm512_setzero_ps() : _mm512_loadu_ps(orow + 16);
             const float *wr = W_tile + r * HSTU_BC;
             for (int j = 0; j < n; ++j) {
-                const float *vj = V_base + (int64_t)j * row_st + d0;
+                const float *vj = V_base + (int64_t)j * v_row_st + d0;
                 __m512 p = _mm512_set1_ps(wr[j]);
                 o0 = _mm512_fmadd_ps(p, _mm512_loadu_ps(vj), o0);
                 o1 = _mm512_fmadd_ps(p, _mm512_loadu_ps(vj + 16), o1);
@@ -344,15 +652,70 @@ static void hstu_wv_tile_accum_avx512(const float *W_tile, const float *V_base,
             _mm512_storeu_ps(orow + 16, o1);
         }
     }
+    /* Blocked 16-column strip (critical for D = 16, 48, 80, etc.). */
     for (; d0 < D; d0 += 16) {
         int rem = (D - d0 < 16) ? (int)(D - d0) : 16;
         __mmask16 dm = hstu_mask16(rem);
-        for (int r = 0; r < m; ++r) {
-            float *orow = O_base + (int64_t)r * row_st + d0;
+        int r = 0;
+        for (; r + 16 <= m; r += 16) {
+            __m512 o[16];
+            if (zero_init) {
+                for (int u = 0; u < 16; ++u) o[u] = _mm512_setzero_ps();
+            } else {
+                for (int u = 0; u < 16; ++u)
+                    o[u] = _mm512_maskz_loadu_ps(dm, O_base + (int64_t)(r + u) * o_row_st + d0);
+            }
+            for (int j = 0; j < n; ++j) {
+                __m512 vj = _mm512_maskz_loadu_ps(dm, V_base + (int64_t)j * v_row_st + d0);
+                for (int u = 0; u < 16; ++u) {
+                    o[u] = _mm512_fmadd_ps(_mm512_set1_ps(W_tile[(r + u) * HSTU_BC + j]), vj, o[u]);
+                }
+            }
+            for (int u = 0; u < 16; ++u) {
+                _mm512_mask_storeu_ps(O_base + (int64_t)(r + u) * o_row_st + d0, dm, o[u]);
+            }
+        }
+        for (; r + 8 <= m; r += 8) {
+            __m512 o[8];
+            if (zero_init) {
+                for (int u = 0; u < 8; ++u) o[u] = _mm512_setzero_ps();
+            } else {
+                for (int u = 0; u < 8; ++u)
+                    o[u] = _mm512_maskz_loadu_ps(dm, O_base + (int64_t)(r + u) * o_row_st + d0);
+            }
+            for (int j = 0; j < n; ++j) {
+                __m512 vj = _mm512_maskz_loadu_ps(dm, V_base + (int64_t)j * v_row_st + d0);
+                for (int u = 0; u < 8; ++u) {
+                    o[u] = _mm512_fmadd_ps(_mm512_set1_ps(W_tile[(r + u) * HSTU_BC + j]), vj, o[u]);
+                }
+            }
+            for (int u = 0; u < 8; ++u) {
+                _mm512_mask_storeu_ps(O_base + (int64_t)(r + u) * o_row_st + d0, dm, o[u]);
+            }
+        }
+        for (; r + 4 <= m; r += 4) {
+            __m512 o0 = zero_init ? _mm512_setzero_ps() : _mm512_maskz_loadu_ps(dm, O_base + (int64_t)(r + 0) * o_row_st + d0);
+            __m512 o1 = zero_init ? _mm512_setzero_ps() : _mm512_maskz_loadu_ps(dm, O_base + (int64_t)(r + 1) * o_row_st + d0);
+            __m512 o2 = zero_init ? _mm512_setzero_ps() : _mm512_maskz_loadu_ps(dm, O_base + (int64_t)(r + 2) * o_row_st + d0);
+            __m512 o3 = zero_init ? _mm512_setzero_ps() : _mm512_maskz_loadu_ps(dm, O_base + (int64_t)(r + 3) * o_row_st + d0);
+            for (int j = 0; j < n; ++j) {
+                __m512 vj = _mm512_maskz_loadu_ps(dm, V_base + (int64_t)j * v_row_st + d0);
+                o0 = _mm512_fmadd_ps(_mm512_set1_ps(W_tile[(r + 0) * HSTU_BC + j]), vj, o0);
+                o1 = _mm512_fmadd_ps(_mm512_set1_ps(W_tile[(r + 1) * HSTU_BC + j]), vj, o1);
+                o2 = _mm512_fmadd_ps(_mm512_set1_ps(W_tile[(r + 2) * HSTU_BC + j]), vj, o2);
+                o3 = _mm512_fmadd_ps(_mm512_set1_ps(W_tile[(r + 3) * HSTU_BC + j]), vj, o3);
+            }
+            _mm512_mask_storeu_ps(O_base + (int64_t)(r + 0) * o_row_st + d0, dm, o0);
+            _mm512_mask_storeu_ps(O_base + (int64_t)(r + 1) * o_row_st + d0, dm, o1);
+            _mm512_mask_storeu_ps(O_base + (int64_t)(r + 2) * o_row_st + d0, dm, o2);
+            _mm512_mask_storeu_ps(O_base + (int64_t)(r + 3) * o_row_st + d0, dm, o3);
+        }
+        for (; r < m; ++r) {
+            float *orow = O_base + (int64_t)r * o_row_st + d0;
             __m512 o0 = zero_init ? _mm512_setzero_ps() : _mm512_maskz_loadu_ps(dm, orow);
             const float *wr = W_tile + r * HSTU_BC;
             for (int j = 0; j < n; ++j) {
-                __m512 vj = _mm512_maskz_loadu_ps(dm, V_base + (int64_t)j * row_st + d0);
+                __m512 vj = _mm512_maskz_loadu_ps(dm, V_base + (int64_t)j * v_row_st + d0);
                 o0 = _mm512_fmadd_ps(_mm512_set1_ps(wr[j]), vj, o0);
             }
             _mm512_mask_storeu_ps(orow, dm, o0);
@@ -377,17 +740,17 @@ static void hstu_qk_tile_scalar(const float *A_base, const float *B_base,
 }
 
 static void hstu_wv_tile_accum_scalar(const float *W_tile, const float *V_base,
-                                      float *O_base, int64_t row_st,
+                                      float *O_base, int64_t v_row_st, int64_t o_row_st,
                                       int m, int n, int64_t D, bool zero_init) {
     for (int r = 0; r < m; ++r) {
-        float *orow = O_base + (int64_t)r * row_st;
+        float *orow = O_base + (int64_t)r * o_row_st;
         const float *wr = W_tile + r * HSTU_BC;
         if (zero_init) {
             for (int64_t d = 0; d < D; ++d) orow[d] = 0.0f;
         }
         for (int j = 0; j < n; ++j) {
             float w = wr[j];
-            const float *vj = V_base + (int64_t)j * row_st;
+            const float *vj = V_base + (int64_t)j * v_row_st;
             for (int64_t d = 0; d < D; ++d) orow[d] += w * vj[d];
         }
     }
@@ -395,11 +758,45 @@ static void hstu_wv_tile_accum_scalar(const float *W_tile, const float *V_base,
 #endif
 
 static inline void hstu_transpose_tile32(const float *src, float *dst, int rows, int cols) {
+#if defined(__AVX512F__)
+    int c = 0;
+    for (; c + 4 <= cols; c += 4) {
+        int r = 0;
+        for (; r + 4 <= rows; r += 4) {
+            __m128 a0 = _mm_loadu_ps(src + (r + 0) * HSTU_BC + c);
+            __m128 a1 = _mm_loadu_ps(src + (r + 1) * HSTU_BC + c);
+            __m128 a2 = _mm_loadu_ps(src + (r + 2) * HSTU_BC + c);
+            __m128 a3 = _mm_loadu_ps(src + (r + 3) * HSTU_BC + c);
+            _MM_TRANSPOSE4_PS(a0, a1, a2, a3);
+            _mm_storeu_ps(dst + (c + 0) * HSTU_BC + r, a0);
+            _mm_storeu_ps(dst + (c + 1) * HSTU_BC + r, a1);
+            _mm_storeu_ps(dst + (c + 2) * HSTU_BC + r, a2);
+            _mm_storeu_ps(dst + (c + 3) * HSTU_BC + r, a3);
+        }
+        for (; r < rows; ++r) {
+            dst[(c + 0) * HSTU_BC + r] = src[r * HSTU_BC + c + 0];
+            dst[(c + 1) * HSTU_BC + r] = src[r * HSTU_BC + c + 1];
+            dst[(c + 2) * HSTU_BC + r] = src[r * HSTU_BC + c + 2];
+            dst[(c + 3) * HSTU_BC + r] = src[r * HSTU_BC + c + 3];
+        }
+        if (rows < HSTU_BC) {
+            for (int u = 0; u < 4; ++u) {
+                memset(dst + (c + u) * HSTU_BC + rows, 0, (size_t)(HSTU_BC - rows) * sizeof(float));
+            }
+        }
+    }
+    for (; c < cols; ++c) {
+        float *drow = dst + c * HSTU_BC;
+        for (int r = 0; r < rows; ++r) drow[r] = src[r * HSTU_BC + c];
+        if (rows < HSTU_BC) memset(drow + rows, 0, (size_t)(HSTU_BC - rows) * sizeof(float));
+    }
+#else
     for (int c = 0; c < cols; ++c) {
         float *drow = dst + c * HSTU_BC;
         for (int r = 0; r < rows; ++r) drow[r] = src[r * HSTU_BC + c];
         for (int r = rows; r < HSTU_BC; ++r) drow[r] = 0.0f;
     }
+#endif
 }
 
 #if defined(__AVX512F__)
@@ -417,22 +814,23 @@ static inline int hstu_clamp_cols(int64_t v, int n) {
  * row that cannot see it. Rows go in groups of 8: the common prefix [0, n_first) uses the blocked
  * kernel, then each row adds its own tail in ascending j order (same summation order as full tiles). */
 static void hstu_wv_accum_causal_rows(const float *W_tile, const float *V_base, float *O_base,
-                                      int64_t row_st, int m, int n, int64_t diag, int64_t D,
-                                      bool zero_init) {
+                                      int64_t v_row_st, int64_t o_row_st, int m, int n,
+                                      int64_t diag, int64_t D, bool zero_init) {
     if (diag >= (int64_t)n) {
-        HSTU_WV_ACCUM(W_tile, V_base, O_base, row_st, m, n, D, zero_init);
+        HSTU_WV_ACCUM(W_tile, V_base, O_base, v_row_st, o_row_st, m, n, D, zero_init);
         return;
     }
     for (int r0 = 0; r0 < m; r0 += 8) {
         int g = (m - r0 < 8) ? (m - r0) : 8;
         int jmin = hstu_clamp_cols(diag + r0, n);
-        HSTU_WV_ACCUM(W_tile + r0 * HSTU_BC, V_base, O_base + (int64_t)r0 * row_st, row_st,
-                      g, jmin, D, zero_init);
+        HSTU_WV_ACCUM(W_tile + r0 * HSTU_BC, V_base, O_base + (int64_t)r0 * o_row_st,
+                      v_row_st, o_row_st, g, jmin, D, zero_init);
         for (int i = 0; i < g; ++i) {
             int jr = hstu_clamp_cols(diag + r0 + i, n);
             if (jr > jmin) {
-                HSTU_WV_ACCUM(W_tile + (r0 + i) * HSTU_BC + jmin, V_base + (int64_t)jmin * row_st,
-                              O_base + (int64_t)(r0 + i) * row_st, row_st, 1, jr - jmin, D, false);
+                HSTU_WV_ACCUM(W_tile + (r0 + i) * HSTU_BC + jmin, V_base + (int64_t)jmin * v_row_st,
+                              O_base + (int64_t)(r0 + i) * o_row_st, v_row_st, o_row_st,
+                              1, jr - jmin, D, false);
             }
         }
     }
@@ -442,9 +840,10 @@ static void hstu_wv_accum_causal_rows(const float *W_tile, const float *V_base, 
  * j in [lo_c, n) with lo_c = clamp(off + c, 0, n) (queries at or after the key), again in ascending j
  * order: per-row heads first, then the blocked kernel over the group's common suffix. */
 static void hstu_wv_accum_causal_keys(const float *W_tile, const float *V_base, float *O_base,
-                                      int64_t row_st, int m, int n, int64_t off, int64_t D) {
+                                      int64_t v_row_st, int64_t o_row_st, int m, int n,
+                                      int64_t off, int64_t D) {
     if (off + (int64_t)m - 1 <= 0) {
-        HSTU_WV_ACCUM(W_tile, V_base, O_base, row_st, m, n, D, false);
+        HSTU_WV_ACCUM(W_tile, V_base, O_base, v_row_st, o_row_st, m, n, D, false);
         return;
     }
     for (int c0 = 0; c0 < m; c0 += 8) {
@@ -453,13 +852,15 @@ static void hstu_wv_accum_causal_keys(const float *W_tile, const float *V_base, 
         for (int i = 0; i < g; ++i) {
             int lo = hstu_clamp_cols(off + c0 + i, n);
             if (jmax > lo) {
-                HSTU_WV_ACCUM(W_tile + (c0 + i) * HSTU_BC + lo, V_base + (int64_t)lo * row_st,
-                              O_base + (int64_t)(c0 + i) * row_st, row_st, 1, jmax - lo, D, false);
+                HSTU_WV_ACCUM(W_tile + (c0 + i) * HSTU_BC + lo, V_base + (int64_t)lo * v_row_st,
+                              O_base + (int64_t)(c0 + i) * o_row_st, v_row_st, o_row_st,
+                              1, jmax - lo, D, false);
             }
         }
         if (n > jmax) {
-            HSTU_WV_ACCUM(W_tile + c0 * HSTU_BC + jmax, V_base + (int64_t)jmax * row_st,
-                          O_base + (int64_t)c0 * row_st, row_st, g, n - jmax, D, false);
+            HSTU_WV_ACCUM(W_tile + c0 * HSTU_BC + jmax, V_base + (int64_t)jmax * v_row_st,
+                          O_base + (int64_t)c0 * o_row_st, v_row_st, o_row_st,
+                          g, n - jmax, D, false);
         }
     }
 }
@@ -485,6 +886,24 @@ static void hstu_fwd_qtile(const float *Q, const float *K, const float *V,
         : NULL;
 
     _Alignas(64) float SW_tile[HSTU_BR * HSTU_BC];
+    _Alignas(64) float O_tile[HSTU_BR * 128];
+    const bool use_otile = (D > 0 && D <= 128);
+    const float *Q_q0 = Qb + q0 * row_st;
+#if defined(__AVX512F__)
+    _Alignas(64) float Q_tile[HSTU_BR * 128];
+    const float *Q_src = Q_q0;
+    int64_t q_st = row_st;
+    if (use_otile) {
+        for (int r = 0; r < br; ++r) {
+            memcpy(Q_tile + (int64_t)r * D, Q_q0 + (int64_t)r * row_st, (size_t)D * sizeof(float));
+        }
+        Q_src = Q_tile;
+        q_st = D;
+    }
+#endif
+    float *O_q0 = Ob + q0 * row_st;
+    float *O_dst = use_otile ? O_tile : O_q0;
+    int64_t o_st = use_otile ? D : row_st;
     int64_t k_limit = causal ? ((q0 + br < L_b) ? (q0 + br) : L_b) : L_b;
 
 #if defined(__AVX512F__)
@@ -496,13 +915,34 @@ static void hstu_fwd_qtile(const float *Q, const float *K, const float *V,
 
     for (int64_t k0 = 0; k0 < k_limit; k0 += HSTU_BC) {
         int bc = (L_b - k0 < HSTU_BC) ? (int)(L_b - k0) : HSTU_BC;
-        const float *Q_q0 = Qb + q0 * row_st;
         const float *K_k0 = Kb + k0 * row_st;
         const float *V_k0 = Vb + k0 * row_st;
-        float *O_q0 = Ob + q0 * row_st;
 
 #if defined(__AVX512F__)
-        hstu_qk_tile_avx512(Q_q0, K_k0, row_st, br, bc, D, SW_tile);
+        if (use_otile) {
+            _Alignas(64) float B_T[128 * HSTU_BC];
+            hstu_pack_bt_avx512(K_k0, row_st, bc, (int)D, B_T);
+            hstu_qk_tile_packed_avx512(Q_src, B_T, q_st, br, bc, (int)D, SW_tile, true);
+        } else {
+            hstu_qk_tile_avx512(Q_src, K_k0, row_st, br, bc, D, SW_tile);
+        }
+        bool full_tile = (bc == HSTU_BC) && (!causal || q0 >= k0 + bc - 1);
+        if (full_tile) {
+            for (int r = 0; r < br; ++r) {
+                float *sw_row = SW_tile + r * HSTU_BC;
+                __m512 s0 = _mm512_mul_ps(_mm512_load_ps(sw_row), vscale);
+                __m512 s1 = _mm512_mul_ps(_mm512_load_ps(sw_row + 16), vscale);
+                if (bias_row) {
+                    int64_t bias_base = (q0 + r) - k0 + (max_S - 1);
+                    s0 = _mm512_add_ps(s0, _mm512_permutexvar_ps(vrev16, _mm512_loadu_ps(bias_row + bias_base - 15)));
+                    s1 = _mm512_add_ps(s1, _mm512_permutexvar_ps(vrev16, _mm512_loadu_ps(bias_row + bias_base - 31)));
+                }
+                _mm512_store_ps(sw_row, hstu_silu_scaled_avx512(s0, vnorm));
+                _mm512_store_ps(sw_row + 16, hstu_silu_scaled_avx512(s1, vnorm));
+            }
+            hstu_wv_tile_accum_avx512(SW_tile, V_k0, O_dst, row_st, o_st, br, bc, D, k0 == 0);
+            continue;
+        }
         for (int r = 0; r < br; ++r) {
             int64_t qi = q0 + r;
             int j_valid = bc;
@@ -557,7 +997,7 @@ static void hstu_fwd_qtile(const float *Q, const float *K, const float *V,
                 _mm512_store_ps(sw_row + 16, _mm512_setzero_ps());
             }
         }
-        hstu_wv_accum_causal_rows(SW_tile, V_k0, O_q0, row_st, br, bc,
+        hstu_wv_accum_causal_rows(SW_tile, V_k0, O_dst, row_st, o_st, br, bc,
                                   causal ? (q0 - k0 + 1) : (int64_t)bc, D, k0 == 0);
 #else
         hstu_qk_tile_scalar(Q_q0, K_k0, row_st, br, bc, D, SW_tile);
@@ -577,9 +1017,188 @@ static void hstu_fwd_qtile(const float *Q, const float *K, const float *V,
             }
             for (int j = j_valid; j < bc; ++j) sw_row[j] = 0.0f;
         }
-        hstu_wv_accum_causal_rows(SW_tile, V_k0, O_q0, row_st, br, bc,
+        hstu_wv_accum_causal_rows(SW_tile, V_k0, O_dst, row_st, o_st, br, bc,
                                   causal ? (q0 - k0 + 1) : (int64_t)bc, D, k0 == 0);
 #endif
+    }
+    if (use_otile) {
+        for (int r = 0; r < br; ++r) {
+            memcpy(O_q0 + (int64_t)r * row_st, O_tile + (int64_t)r * D, (size_t)D * sizeof(float));
+        }
+    }
+}
+
+/* Full (b, h) Toeplitz/no-bias forward with k0 outer / q0 inner: packs K/V once per k0 tile
+ * and keeps Q_bh/O_bh contiguous when L_b * D <= 16384. Bit-identical to hstu_fwd_qtile. */
+static void hstu_fwd_bh(const float *Q, const float *K, const float *V,
+                        const float *rel_bias, float *O,
+                        int64_t start_b, int64_t L_b, int64_t H, int64_t D,
+                        int64_t h, int64_t max_S, int64_t bias_H,
+                        float scale, float norm_scale, bool causal) {
+    if (L_b <= 0) return;
+    if (!rel_bias) max_S = 1;
+    int64_t row_st = H * D;
+    const float *Qb = Q + (start_b * H + h) * D;
+    const float *Kb = K + (start_b * H + h) * D;
+    const float *Vb = V + (start_b * H + h) * D;
+    float *Ob = O + (start_b * H + h) * D;
+    const float *bias_row = rel_bias
+        ? (rel_bias + ((bias_H == 1) ? 0 : h) * (2 * max_S - 1))
+        : NULL;
+
+    _Alignas(64) float SW_tile[HSTU_BR * HSTU_BC];
+    _Alignas(64) float V_tile[HSTU_BC * 128];
+    _Alignas(64) float Q_bh[16384];
+    _Alignas(64) float O_bh[16384];
+    const bool use_ktile = (D > 0 && D <= 128);
+    const bool use_qbh = (use_ktile && L_b * D <= 16384);
+    const float *Q_src = Qb;
+    float *O_dst = Ob;
+    int64_t qo_st = row_st;
+    if (use_qbh) {
+        for (int64_t i = 0; i < L_b; ++i) {
+            memcpy(Q_bh + i * D, Qb + i * row_st, (size_t)D * sizeof(float));
+        }
+        Q_src = Q_bh;
+        O_dst = O_bh;
+        qo_st = D;
+    }
+    (void)Q_src;
+
+#if defined(__AVX512F__)
+    _Alignas(64) float K_T[128 * HSTU_BC];
+    const __m512 vscale = _mm512_set1_ps(scale);
+    const __m512 vnorm  = _mm512_set1_ps(norm_scale);
+    const __m512i vrev16 = _mm512_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8,
+                                             7, 6, 5, 4, 3, 2, 1, 0);
+#endif
+
+    for (int64_t k0 = 0; k0 < L_b; k0 += HSTU_BC) {
+        int bc = (L_b - k0 < HSTU_BC) ? (int)(L_b - k0) : HSTU_BC;
+        const float *K_k0 = Kb + k0 * row_st;
+        const float *V_k0 = Vb + k0 * row_st;
+        const float *V_src = V_k0;
+        int64_t v_st = row_st;
+        if (use_ktile) {
+            for (int c = 0; c < bc; ++c) {
+                memcpy(V_tile + (int64_t)c * D, V_k0 + (int64_t)c * row_st, (size_t)D * sizeof(float));
+            }
+            V_src = V_tile;
+            v_st = D;
+        }
+#if defined(__AVX512F__)
+        if (use_ktile) {
+            hstu_pack_bt_avx512(K_k0, row_st, bc, (int)D, K_T);
+        }
+#endif
+        int64_t q_start = causal ? k0 : 0;
+        for (int64_t q0 = q_start; q0 < L_b; q0 += HSTU_BR) {
+            int br = (L_b - q0 < HSTU_BR) ? (int)(L_b - q0) : HSTU_BR;
+            float *O_q0 = O_dst + q0 * qo_st;
+
+#if defined(__AVX512F__)
+            const float *Q_q0 = Q_src + q0 * qo_st;
+            if (use_ktile) {
+                hstu_qk_tile_packed_avx512(Q_q0, K_T, qo_st, br, bc, (int)D, SW_tile, true);
+            } else {
+                hstu_qk_tile_avx512(Qb + q0 * row_st, K_k0, row_st, br, bc, D, SW_tile);
+            }
+            bool full_tile = (bc == HSTU_BC) && (!causal || q0 >= k0 + bc - 1);
+            if (full_tile) {
+                for (int r = 0; r < br; ++r) {
+                    float *sw_row = SW_tile + r * HSTU_BC;
+                    __m512 s0 = _mm512_mul_ps(_mm512_load_ps(sw_row), vscale);
+                    __m512 s1 = _mm512_mul_ps(_mm512_load_ps(sw_row + 16), vscale);
+                    if (bias_row) {
+                        int64_t bias_base = (q0 + r) - k0 + (max_S - 1);
+                        s0 = _mm512_add_ps(s0, _mm512_permutexvar_ps(vrev16, _mm512_loadu_ps(bias_row + bias_base - 15)));
+                        s1 = _mm512_add_ps(s1, _mm512_permutexvar_ps(vrev16, _mm512_loadu_ps(bias_row + bias_base - 31)));
+                    }
+                    _mm512_store_ps(sw_row, hstu_silu_scaled_avx512(s0, vnorm));
+                    _mm512_store_ps(sw_row + 16, hstu_silu_scaled_avx512(s1, vnorm));
+                }
+                hstu_wv_tile_accum_avx512(SW_tile, V_src, O_q0, v_st, qo_st, br, bc, D, k0 == 0);
+                continue;
+            }
+            for (int r = 0; r < br; ++r) {
+                int64_t qi = q0 + r;
+                int j_valid = bc;
+                if (causal) {
+                    int64_t cmax = qi - k0 + 1;
+                    if (cmax < j_valid) j_valid = (cmax > 0) ? (int)cmax : 0;
+                }
+                float *sw_row = SW_tile + r * HSTU_BC;
+                if (j_valid <= 0) {
+                    _mm512_store_ps(sw_row, _mm512_setzero_ps());
+                    _mm512_store_ps(sw_row + 16, _mm512_setzero_ps());
+                    continue;
+                }
+                int64_t bias_base = bias_row ? (qi - k0 + (max_S - 1)) : 0;
+                {
+                    __m512 s = _mm512_mul_ps(_mm512_load_ps(sw_row), vscale);
+                    __mmask16 jm = hstu_mask16(j_valid);
+                    if (bias_row) {
+                        if (j_valid >= 16) {
+                            __m512 b = _mm512_permutexvar_ps(vrev16, _mm512_loadu_ps(bias_row + bias_base - 15));
+                            s = _mm512_add_ps(s, b);
+                        } else {
+                            _Alignas(64) float btmp[16];
+                            memset(btmp, 0, sizeof(btmp));
+                            for (int j = 0; j < j_valid; ++j) btmp[j] = bias_row[bias_base - j];
+                            s = _mm512_add_ps(s, _mm512_load_ps(btmp));
+                        }
+                    }
+                    _mm512_store_ps(sw_row, _mm512_maskz_mov_ps(jm, hstu_silu_scaled_avx512(s, vnorm)));
+                }
+                if (j_valid > 16) {
+                    int rem = j_valid - 16;
+                    __m512 s = _mm512_mul_ps(_mm512_load_ps(sw_row + 16), vscale);
+                    __mmask16 jm = hstu_mask16(rem);
+                    if (bias_row) {
+                        if (rem >= 16) {
+                            __m512 b = _mm512_permutexvar_ps(vrev16, _mm512_loadu_ps(bias_row + bias_base - 31));
+                            s = _mm512_add_ps(s, b);
+                        } else {
+                            _Alignas(64) float btmp[16];
+                            memset(btmp, 0, sizeof(btmp));
+                            for (int j = 0; j < rem; ++j) btmp[j] = bias_row[bias_base - (16 + j)];
+                            s = _mm512_add_ps(s, _mm512_load_ps(btmp));
+                        }
+                    }
+                    _mm512_store_ps(sw_row + 16, _mm512_maskz_mov_ps(jm, hstu_silu_scaled_avx512(s, vnorm)));
+                } else {
+                    _mm512_store_ps(sw_row + 16, _mm512_setzero_ps());
+                }
+            }
+            hstu_wv_accum_causal_rows(SW_tile, V_src, O_q0, v_st, qo_st, br, bc,
+                                      causal ? (q0 - k0 + 1) : (int64_t)bc, D, k0 == 0);
+#else
+            hstu_qk_tile_scalar(Qb + q0 * row_st, K_k0, row_st, br, bc, D, SW_tile);
+            for (int r = 0; r < br; ++r) {
+                int64_t qi = q0 + r;
+                int j_valid = bc;
+                if (causal) {
+                    int64_t cmax = qi - k0 + 1;
+                    if (cmax < j_valid) j_valid = (cmax > 0) ? (int)cmax : 0;
+                }
+                float *sw_row = SW_tile + r * HSTU_BC;
+                int64_t bias_base = bias_row ? (qi - k0 + (max_S - 1)) : 0;
+                for (int j = 0; j < j_valid; ++j) {
+                    float s = sw_row[j] * scale;
+                    if (bias_row) s += bias_row[bias_base - j];
+                    sw_row[j] = hstu_silu_scalar(s) * norm_scale;
+                }
+                for (int j = j_valid; j < bc; ++j) sw_row[j] = 0.0f;
+            }
+            hstu_wv_accum_causal_rows(SW_tile, V_src, O_q0, v_st, qo_st, br, bc,
+                                      causal ? (q0 - k0 + 1) : (int64_t)bc, D, k0 == 0);
+#endif
+        }
+    }
+    if (use_qbh) {
+        for (int64_t i = 0; i < L_b; ++i) {
+            memcpy(Ob + i * row_st, O_bh + i * D, (size_t)D * sizeof(float));
+        }
     }
 }
 
@@ -612,8 +1231,42 @@ static void hstu_bwd_bh(const float *dO, const float *Q, const float *K, const f
     _Alignas(64) float dS_tile[HSTU_BR * HSTU_BC];
     _Alignas(64) float W_T[HSTU_BC * HSTU_BR];
     _Alignas(64) float dS_T[HSTU_BC * HSTU_BR];
-
+    _Alignas(64) float dK_tile[HSTU_BC * 128];
+    _Alignas(64) float dV_tile[HSTU_BC * 128];
+    _Alignas(64) float K_tile[HSTU_BC * 128];
+    _Alignas(64) float Q_bh[16384];
+    _Alignas(64) float dO_bh[16384];
+    _Alignas(64) float dQ_bh[16384];
+    const bool use_kvtile = (D > 0 && D <= 128);
+    const bool use_qbh = (use_kvtile && L_b * D <= 16384);
+    const float *Q_src = Qb;
+    const float *dO_src = dOb;
+    float *dQ_dst = dQb;
+    int64_t q_st = row_st;
+    if (use_qbh) {
+        for (int64_t i = 0; i < L_b; ++i) {
+            memcpy(Q_bh + i * D, Qb + i * row_st, (size_t)D * sizeof(float));
+            memcpy(dO_bh + i * D, dOb + i * row_st, (size_t)D * sizeof(float));
+        }
+        memset(dQ_bh, 0, (size_t)(L_b * D) * sizeof(float));
+        Q_src = Q_bh;
+        dO_src = dO_bh;
+        dQ_dst = dQ_bh;
+        q_st = D;
+    } else {
+        for (int64_t i = 0; i < L_b; ++i) {
+            memset(dQb + i * row_st, 0, (size_t)D * sizeof(float));
+        }
+    }
+    if (!use_kvtile) {
+        for (int64_t i = 0; i < L_b; ++i) {
+            memset(dKb + i * row_st, 0, (size_t)D * sizeof(float));
+            memset(dVb + i * row_st, 0, (size_t)D * sizeof(float));
+        }
+    }
 #if defined(__AVX512F__)
+    _Alignas(64) float K_T[128 * HSTU_BC];
+    _Alignas(64) float V_T[128 * HSTU_BC];
     const __m512 vscale = _mm512_set1_ps(scale);
     const __m512 vnorm  = _mm512_set1_ps(norm_scale);
     const __m512i vrev16 = _mm512_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8,
@@ -624,20 +1277,45 @@ static void hstu_bwd_bh(const float *dO, const float *Q, const float *K, const f
         int bc = (L_b - k0 < HSTU_BC) ? (int)(L_b - k0) : HSTU_BC;
         const float *K_k0 = Kb + k0 * row_st;
         const float *V_k0 = Vb + k0 * row_st;
+        const float *K_src = K_k0;
+        int64_t k_st = row_st;
         float *dK_k0 = dKb + k0 * row_st;
         float *dV_k0 = dVb + k0 * row_st;
+        float *dK_dst = use_kvtile ? dK_tile : dK_k0;
+        float *dV_dst = use_kvtile ? dV_tile : dV_k0;
+        int64_t kv_st = use_kvtile ? D : row_st;
+        if (use_kvtile) {
+            for (int c = 0; c < bc; ++c) {
+                memcpy(K_tile + (int64_t)c * D, K_k0 + (int64_t)c * row_st, (size_t)D * sizeof(float));
+            }
+            K_src = K_tile;
+            k_st = D;
+            memset(dK_tile, 0, (size_t)bc * (size_t)D * sizeof(float));
+            memset(dV_tile, 0, (size_t)bc * (size_t)D * sizeof(float));
+        }
+#if defined(__AVX512F__)
+        if (use_kvtile) {
+            hstu_pack_bt_avx512(K_src, k_st, bc, (int)D, K_T);
+            hstu_pack_bt_avx512(V_k0, row_st, bc, (int)D, V_T);
+        }
+#endif
 
         /* Since HSTU_BR == HSTU_BC, when causal all tiles with q0 < k0 are strictly masked out. */
         int64_t q_start = causal ? k0 : 0;
         for (int64_t q0 = q_start; q0 < L_b; q0 += HSTU_BR) {
             int br = (L_b - q0 < HSTU_BR) ? (int)(L_b - q0) : HSTU_BR;
-            const float *Q_q0  = Qb + q0 * row_st;
-            const float *dO_q0 = dOb + q0 * row_st;
-            float *dQ_q0 = dQb + q0 * row_st;
+            const float *Q_q0  = Q_src + q0 * q_st;
+            const float *dO_q0 = dO_src + q0 * q_st;
+            float *dQ_q0 = dQ_dst + q0 * q_st;
 
 #if defined(__AVX512F__)
-            hstu_qk_tile_avx512(Q_q0, K_k0, row_st, br, bc, D, S_tile);
-            hstu_qk_tile_avx512(dO_q0, V_k0, row_st, br, bc, D, dW_tile);
+            if (use_kvtile) {
+                hstu_qk_tile_packed_avx512(Q_q0, K_T, q_st, br, bc, (int)D, S_tile, true);
+                hstu_qk_tile_packed_avx512(dO_q0, V_T, q_st, br, bc, (int)D, dW_tile, true);
+            } else {
+                hstu_qk_tile_avx512(Q_q0, K_k0, row_st, br, bc, D, S_tile);
+                hstu_qk_tile_avx512(dO_q0, V_k0, row_st, br, bc, D, dW_tile);
+            }
 
             for (int r = 0; r < br; ++r) {
                 int64_t qi = q0 + r;
@@ -734,17 +1412,17 @@ static void hstu_bwd_bh(const float *dO, const float *Q, const float *K, const f
                 }
             }
 
-            hstu_wv_accum_causal_rows(dS_tile, K_k0, dQ_q0, row_st, br, bc,
+            hstu_wv_accum_causal_rows(dS_tile, K_src, dQ_q0, k_st, q_st, br, bc,
                                       causal ? (q0 - k0 + 1) : (int64_t)bc, D, false);
             hstu_transpose_tile32(dS_tile, dS_T, br, bc);
             hstu_transpose_tile32(W_tile, W_T, br, bc);
-            hstu_wv_accum_causal_keys(dS_T, Q_q0, dK_k0, row_st, bc, br,
+            hstu_wv_accum_causal_keys(dS_T, Q_q0, dK_dst, q_st, kv_st, bc, br,
                                       causal ? (k0 - q0) : -(int64_t)bc, D);
-            hstu_wv_accum_causal_keys(W_T, dO_q0, dV_k0, row_st, bc, br,
+            hstu_wv_accum_causal_keys(W_T, dO_q0, dV_dst, q_st, kv_st, bc, br,
                                       causal ? (k0 - q0) : -(int64_t)bc, D);
 #else
-            hstu_qk_tile_scalar(Q_q0, K_k0, row_st, br, bc, D, S_tile);
-            hstu_qk_tile_scalar(dO_q0, V_k0, row_st, br, bc, D, dW_tile);
+            hstu_qk_tile_scalar(Qb + q0 * row_st, K_k0, row_st, br, bc, D, S_tile);
+            hstu_qk_tile_scalar(dOb + q0 * row_st, V_k0, row_st, br, bc, D, dW_tile);
 
             for (int r = 0; r < br; ++r) {
                 int64_t qi = q0 + r;
@@ -774,15 +1452,26 @@ static void hstu_bwd_bh(const float *dO, const float *Q, const float *K, const f
                 }
             }
 
-            hstu_wv_accum_causal_rows(dS_tile, K_k0, dQ_q0, row_st, br, bc,
+            hstu_wv_accum_causal_rows(dS_tile, K_src, dQ_q0, k_st, q_st, br, bc,
                                       causal ? (q0 - k0 + 1) : (int64_t)bc, D, false);
             hstu_transpose_tile32(dS_tile, dS_T, br, bc);
             hstu_transpose_tile32(W_tile, W_T, br, bc);
-            hstu_wv_accum_causal_keys(dS_T, Q_q0, dK_k0, row_st, bc, br,
+            hstu_wv_accum_causal_keys(dS_T, Q_q0, dK_dst, q_st, kv_st, bc, br,
                                       causal ? (k0 - q0) : -(int64_t)bc, D);
-            hstu_wv_accum_causal_keys(W_T, dO_q0, dV_k0, row_st, bc, br,
+            hstu_wv_accum_causal_keys(W_T, dO_q0, dV_dst, q_st, kv_st, bc, br,
                                       causal ? (k0 - q0) : -(int64_t)bc, D);
 #endif
+        }
+        if (use_kvtile) {
+            for (int c = 0; c < bc; ++c) {
+                memcpy(dK_k0 + (int64_t)c * row_st, dK_tile + (int64_t)c * D, (size_t)D * sizeof(float));
+                memcpy(dV_k0 + (int64_t)c * row_st, dV_tile + (int64_t)c * D, (size_t)D * sizeof(float));
+            }
+        }
+    }
+    if (use_qbh) {
+        for (int64_t i = 0; i < L_b; ++i) {
+            memcpy(dQb + i * row_st, dQ_bh + i * D, (size_t)D * sizeof(float));
         }
     }
 }
@@ -792,7 +1481,17 @@ typedef struct {
     int64_t b;
     int64_t h;
     int64_t q0;
+    int64_t work;
 } RtHstuFwdTask;
+
+static int hstu_fwd_task_cmp_desc(const void *pa, const void *pb) {
+    const RtHstuFwdTask *a = (const RtHstuFwdTask *)pa;
+    const RtHstuFwdTask *b = (const RtHstuFwdTask *)pb;
+    if (a->work != b->work) return (a->work < b->work) ? 1 : -1;
+    if (a->b != b->b) return (a->b < b->b) ? -1 : 1;
+    if (a->h != b->h) return (a->h < b->h) ? -1 : 1;
+    return (a->q0 < b->q0) ? 1 : ((a->q0 > b->q0) ? -1 : 0);
+}
 
 typedef struct {
     const float *Q;
@@ -824,9 +1523,15 @@ static void rt_hstu_fwd_pool_worker(void *arg, int tid, int nthreads) {
         int64_t s0 = c->offs_i64[t.b];
         int64_t L_b = c->offs_i64[t.b + 1] - s0;
         float nscale = hstu_norm_scale(L_b, c->max_S, c->norm_mode);
-        hstu_fwd_qtile(c->Q, c->K, c->V, c->rel_bias, c->O,
-                       s0, L_b, c->H, c->D, t.h, c->max_S, c->bias_H,
-                       c->scale, nscale, c->causal, t.q0);
+        if (t.q0 < 0) {
+            hstu_fwd_bh(c->Q, c->K, c->V, c->rel_bias, c->O,
+                        s0, L_b, c->H, c->D, t.h, c->max_S, c->bias_H,
+                        c->scale, nscale, c->causal);
+        } else {
+            hstu_fwd_qtile(c->Q, c->K, c->V, c->rel_bias, c->O,
+                           s0, L_b, c->H, c->D, t.h, c->max_S, c->bias_H,
+                           c->scale, nscale, c->causal, t.q0);
+        }
     }
 }
 
@@ -1290,6 +1995,11 @@ static void hstu_bwd_bh_bf16(const uint16_t *dO, const uint16_t *Q, const uint16
     float *dQb = dQ + (start_b * H + h) * D;
     float *dKb = dK + (start_b * H + h) * D;
     float *dVb = dV + (start_b * H + h) * D;
+    for (int64_t i = 0; i < L_b; ++i) {
+        memset(dQb + i * row_st, 0, (size_t)D * sizeof(float));
+        memset(dKb + i * row_st, 0, (size_t)D * sizeof(float));
+        memset(dVb + i * row_st, 0, (size_t)D * sizeof(float));
+    }
     int64_t bias_len = 2 * max_S - 1;
     const float *bias_row = rel_bias ? (rel_bias + ((bias_H == 1) ? 0 : h) * bias_len) : NULL;
     float *dbias_row = dbias_local ? (dbias_local + ((bias_H == 1) ? 0 : h) * bias_len) : NULL;
@@ -1568,6 +2278,24 @@ static void hstu_fwd_qtile_dense(const float *Q, const float *K, const float *V,
     float *Ob = O + (start_b * H + h) * D;
 
     _Alignas(64) float SW_tile[HSTU_BR * HSTU_BC];
+    _Alignas(64) float O_tile[HSTU_BR * 128];
+    const bool use_otile = (D > 0 && D <= 128);
+    const float *Q_q0 = Qb + q0 * row_st;
+#if defined(__AVX512F__)
+    _Alignas(64) float Q_tile[HSTU_BR * 128];
+    const float *Q_src = Q_q0;
+    int64_t q_st = row_st;
+    if (use_otile) {
+        for (int r = 0; r < br; ++r) {
+            memcpy(Q_tile + (int64_t)r * D, Q_q0 + (int64_t)r * row_st, (size_t)D * sizeof(float));
+        }
+        Q_src = Q_tile;
+        q_st = D;
+    }
+#endif
+    float *O_q0 = Ob + q0 * row_st;
+    float *O_dst = use_otile ? O_tile : O_q0;
+    int64_t o_st = use_otile ? D : row_st;
     int64_t k_limit = causal ? ((q0 + br < L_b) ? (q0 + br) : L_b) : L_b;
 
 #if defined(__AVX512F__)
@@ -1577,13 +2305,30 @@ static void hstu_fwd_qtile_dense(const float *Q, const float *K, const float *V,
 
     for (int64_t k0 = 0; k0 < k_limit; k0 += HSTU_BC) {
         int bc = (L_b - k0 < HSTU_BC) ? (int)(L_b - k0) : HSTU_BC;
-        const float *Q_q0 = Qb + q0 * row_st;
         const float *K_k0 = Kb + k0 * row_st;
         const float *V_k0 = Vb + k0 * row_st;
-        float *O_q0 = Ob + q0 * row_st;
 
 #if defined(__AVX512F__)
-        hstu_qk_tile_avx512(Q_q0, K_k0, row_st, br, bc, D, SW_tile);
+        if (use_otile) {
+            _Alignas(64) float B_T[128 * HSTU_BC];
+            hstu_pack_bt_avx512(K_k0, row_st, bc, (int)D, B_T);
+            hstu_qk_tile_packed_avx512(Q_src, B_T, q_st, br, bc, (int)D, SW_tile, true);
+        } else {
+            hstu_qk_tile_avx512(Q_src, K_k0, row_st, br, bc, D, SW_tile);
+        }
+        bool full_tile = (bc == HSTU_BC) && (!causal || q0 >= k0 + bc - 1);
+        if (full_tile) {
+            for (int r = 0; r < br; ++r) {
+                float *sw_row = SW_tile + r * HSTU_BC;
+                const float *brow = bias_bh + (q0 + r) * max_S + k0;
+                __m512 s0 = _mm512_fmadd_ps(_mm512_load_ps(sw_row), vscale, _mm512_loadu_ps(brow));
+                __m512 s1 = _mm512_fmadd_ps(_mm512_load_ps(sw_row + 16), vscale, _mm512_loadu_ps(brow + 16));
+                _mm512_store_ps(sw_row, hstu_silu_scaled_avx512(s0, vnorm));
+                _mm512_store_ps(sw_row + 16, hstu_silu_scaled_avx512(s1, vnorm));
+            }
+            hstu_wv_tile_accum_avx512(SW_tile, V_k0, O_dst, row_st, o_st, br, bc, D, k0 == 0);
+            continue;
+        }
         for (int r = 0; r < br; ++r) {
             int64_t qi = q0 + r;
             int j_valid = bc;
@@ -1600,20 +2345,18 @@ static void hstu_fwd_qtile_dense(const float *Q, const float *K, const float *V,
             const float *brow = bias_bh + qi * max_S + k0;
             {
                 __mmask16 jm = hstu_mask16(j_valid);
-                __m512 s = _mm512_mul_ps(_mm512_load_ps(sw_row), vscale);
-                s = _mm512_add_ps(s, _mm512_maskz_loadu_ps(jm, brow));
+                __m512 s = _mm512_fmadd_ps(_mm512_load_ps(sw_row), vscale, _mm512_maskz_loadu_ps(jm, brow));
                 _mm512_store_ps(sw_row, _mm512_maskz_mov_ps(jm, hstu_silu_scaled_avx512(s, vnorm)));
             }
             if (j_valid > 16) {
                 __mmask16 jm = hstu_mask16(j_valid - 16);
-                __m512 s = _mm512_mul_ps(_mm512_load_ps(sw_row + 16), vscale);
-                s = _mm512_add_ps(s, _mm512_maskz_loadu_ps(jm, brow + 16));
+                __m512 s = _mm512_fmadd_ps(_mm512_load_ps(sw_row + 16), vscale, _mm512_maskz_loadu_ps(jm, brow + 16));
                 _mm512_store_ps(sw_row + 16, _mm512_maskz_mov_ps(jm, hstu_silu_scaled_avx512(s, vnorm)));
             } else {
                 _mm512_store_ps(sw_row + 16, _mm512_setzero_ps());
             }
         }
-        hstu_wv_accum_causal_rows(SW_tile, V_k0, O_q0, row_st, br, bc,
+        hstu_wv_accum_causal_rows(SW_tile, V_k0, O_dst, row_st, o_st, br, bc,
                                   causal ? (q0 - k0 + 1) : (int64_t)bc, D, k0 == 0);
 #else
         hstu_qk_tile_scalar(Q_q0, K_k0, row_st, br, bc, D, SW_tile);
@@ -1632,9 +2375,155 @@ static void hstu_fwd_qtile_dense(const float *Q, const float *K, const float *V,
             }
             for (int j = (j_valid > 0 ? j_valid : 0); j < bc; ++j) sw_row[j] = 0.0f;
         }
-        hstu_wv_accum_causal_rows(SW_tile, V_k0, O_q0, row_st, br, bc,
+        hstu_wv_accum_causal_rows(SW_tile, V_k0, O_dst, row_st, o_st, br, bc,
                                   causal ? (q0 - k0 + 1) : (int64_t)bc, D, k0 == 0);
 #endif
+    }
+    if (use_otile) {
+        for (int r = 0; r < br; ++r) {
+            memcpy(O_q0 + (int64_t)r * row_st, O_tile + (int64_t)r * D, (size_t)D * sizeof(float));
+        }
+    }
+}
+
+/* Full (b, h) forward with k0 outer / q0 inner: packs K and V once per k0 tile (4-8x fewer packs)
+ * and keeps Q_bh/O_bh contiguous in L1/L2 when L_b * D <= 16384. Bit-identical to hstu_fwd_qtile_dense
+ * because each query row accumulates k0 = 0, 32, ... in the exact same ascending order. */
+static void hstu_fwd_bh_dense(const float *Q, const float *K, const float *V,
+                              const float *bias_bh, float *O,
+                              int64_t start_b, int64_t L_b, int64_t H, int64_t D,
+                              int64_t h, int64_t max_S,
+                              float scale, float norm_scale, bool causal) {
+    if (L_b <= 0) return;
+    int64_t row_st = H * D;
+    const float *Qb = Q + (start_b * H + h) * D;
+    const float *Kb = K + (start_b * H + h) * D;
+    const float *Vb = V + (start_b * H + h) * D;
+    float *Ob = O + (start_b * H + h) * D;
+
+    _Alignas(64) float SW_tile[HSTU_BR * HSTU_BC];
+    _Alignas(64) float V_tile[HSTU_BC * 128];
+    _Alignas(64) float Q_bh[16384];
+    _Alignas(64) float O_bh[16384];
+    const bool use_ktile = (D > 0 && D <= 128);
+    const bool use_qbh = (use_ktile && L_b * D <= 16384);
+    const float *Q_src = Qb;
+    float *O_dst = Ob;
+    int64_t qo_st = row_st;
+    if (use_qbh) {
+        for (int64_t i = 0; i < L_b; ++i) {
+            memcpy(Q_bh + i * D, Qb + i * row_st, (size_t)D * sizeof(float));
+        }
+        Q_src = Q_bh;
+        O_dst = O_bh;
+        qo_st = D;
+    }
+    (void)Q_src;
+
+#if defined(__AVX512F__)
+    _Alignas(64) float K_T[128 * HSTU_BC];
+    const __m512 vscale = _mm512_set1_ps(scale);
+    const __m512 vnorm  = _mm512_set1_ps(norm_scale);
+#endif
+
+    for (int64_t k0 = 0; k0 < L_b; k0 += HSTU_BC) {
+        int bc = (L_b - k0 < HSTU_BC) ? (int)(L_b - k0) : HSTU_BC;
+        const float *K_k0 = Kb + k0 * row_st;
+        const float *V_k0 = Vb + k0 * row_st;
+        const float *V_src = V_k0;
+        int64_t v_st = row_st;
+        if (use_ktile) {
+            for (int c = 0; c < bc; ++c) {
+                memcpy(V_tile + (int64_t)c * D, V_k0 + (int64_t)c * row_st, (size_t)D * sizeof(float));
+            }
+            V_src = V_tile;
+            v_st = D;
+        }
+#if defined(__AVX512F__)
+        if (use_ktile) {
+            hstu_pack_bt_avx512(K_k0, row_st, bc, (int)D, K_T);
+        }
+#endif
+        int64_t q_start = causal ? k0 : 0;
+        for (int64_t q0 = q_start; q0 < L_b; q0 += HSTU_BR) {
+            int br = (L_b - q0 < HSTU_BR) ? (int)(L_b - q0) : HSTU_BR;
+            float *O_q0 = O_dst + q0 * qo_st;
+
+#if defined(__AVX512F__)
+            const float *Q_q0 = Q_src + q0 * qo_st;
+            if (use_ktile) {
+                hstu_qk_tile_packed_avx512(Q_q0, K_T, qo_st, br, bc, (int)D, SW_tile, true);
+            } else {
+                hstu_qk_tile_avx512(Qb + q0 * row_st, K_k0, row_st, br, bc, D, SW_tile);
+            }
+            bool full_tile = (bc == HSTU_BC) && (!causal || q0 >= k0 + bc - 1);
+            if (full_tile) {
+                for (int r = 0; r < br; ++r) {
+                    float *sw_row = SW_tile + r * HSTU_BC;
+                    const float *brow = bias_bh + (q0 + r) * max_S + k0;
+                    __m512 s0 = _mm512_fmadd_ps(_mm512_load_ps(sw_row), vscale, _mm512_loadu_ps(brow));
+                    __m512 s1 = _mm512_fmadd_ps(_mm512_load_ps(sw_row + 16), vscale, _mm512_loadu_ps(brow + 16));
+                    _mm512_store_ps(sw_row, hstu_silu_scaled_avx512(s0, vnorm));
+                    _mm512_store_ps(sw_row + 16, hstu_silu_scaled_avx512(s1, vnorm));
+                }
+                hstu_wv_tile_accum_avx512(SW_tile, V_src, O_q0, v_st, qo_st, br, bc, D, k0 == 0);
+                continue;
+            }
+            for (int r = 0; r < br; ++r) {
+                int64_t qi = q0 + r;
+                int j_valid = bc;
+                if (causal) {
+                    int64_t cmax = qi - k0 + 1;
+                    if (cmax < j_valid) j_valid = (cmax > 0) ? (int)cmax : 0;
+                }
+                float *sw_row = SW_tile + r * HSTU_BC;
+                if (j_valid <= 0) {
+                    _mm512_store_ps(sw_row, _mm512_setzero_ps());
+                    _mm512_store_ps(sw_row + 16, _mm512_setzero_ps());
+                    continue;
+                }
+                const float *brow = bias_bh + qi * max_S + k0;
+                {
+                    __mmask16 jm = hstu_mask16(j_valid);
+                    __m512 s = _mm512_fmadd_ps(_mm512_load_ps(sw_row), vscale, _mm512_maskz_loadu_ps(jm, brow));
+                    _mm512_store_ps(sw_row, _mm512_maskz_mov_ps(jm, hstu_silu_scaled_avx512(s, vnorm)));
+                }
+                if (j_valid > 16) {
+                    __mmask16 jm = hstu_mask16(j_valid - 16);
+                    __m512 s = _mm512_fmadd_ps(_mm512_load_ps(sw_row + 16), vscale, _mm512_maskz_loadu_ps(jm, brow + 16));
+                    _mm512_store_ps(sw_row + 16, _mm512_maskz_mov_ps(jm, hstu_silu_scaled_avx512(s, vnorm)));
+                } else {
+                    _mm512_store_ps(sw_row + 16, _mm512_setzero_ps());
+                }
+            }
+            hstu_wv_accum_causal_rows(SW_tile, V_src, O_q0, v_st, qo_st, br, bc,
+                                      causal ? (q0 - k0 + 1) : (int64_t)bc, D, k0 == 0);
+#else
+            hstu_qk_tile_scalar(Qb + q0 * row_st, K_k0, row_st, br, bc, D, SW_tile);
+            for (int r = 0; r < br; ++r) {
+                int64_t qi = q0 + r;
+                int j_valid = bc;
+                if (causal) {
+                    int64_t cmax = qi - k0 + 1;
+                    if (cmax < j_valid) j_valid = (cmax > 0) ? (int)cmax : 0;
+                }
+                float *sw_row = SW_tile + r * HSTU_BC;
+                const float *brow = bias_bh + qi * max_S + k0;
+                for (int j = 0; j < j_valid; ++j) {
+                    float s = sw_row[j] * scale + brow[j];
+                    sw_row[j] = hstu_silu_scalar(s) * norm_scale;
+                }
+                for (int j = (j_valid > 0 ? j_valid : 0); j < bc; ++j) sw_row[j] = 0.0f;
+            }
+            hstu_wv_accum_causal_rows(SW_tile, V_src, O_q0, v_st, qo_st, br, bc,
+                                      causal ? (q0 - k0 + 1) : (int64_t)bc, D, k0 == 0);
+#endif
+        }
+    }
+    if (use_qbh) {
+        for (int64_t i = 0; i < L_b; ++i) {
+            memcpy(Ob + i * row_st, O_bh + i * D, (size_t)D * sizeof(float));
+        }
     }
 }
 
@@ -1664,8 +2553,42 @@ static void hstu_bwd_bh_dense(const float *dO, const float *Q, const float *K, c
     _Alignas(64) float dS_tile[HSTU_BR * HSTU_BC];
     _Alignas(64) float W_T[HSTU_BC * HSTU_BR];
     _Alignas(64) float dS_T[HSTU_BC * HSTU_BR];
-
+    _Alignas(64) float dK_tile[HSTU_BC * 128];
+    _Alignas(64) float dV_tile[HSTU_BC * 128];
+    _Alignas(64) float K_tile[HSTU_BC * 128];
+    _Alignas(64) float Q_bh[16384];
+    _Alignas(64) float dO_bh[16384];
+    _Alignas(64) float dQ_bh[16384];
+    const bool use_kvtile = (D > 0 && D <= 128);
+    const bool use_qbh = (use_kvtile && L_b * D <= 16384);
+    const float *Q_src = Qb;
+    const float *dO_src = dOb;
+    float *dQ_dst = dQb;
+    int64_t q_st = row_st;
+    if (use_qbh) {
+        for (int64_t i = 0; i < L_b; ++i) {
+            memcpy(Q_bh + i * D, Qb + i * row_st, (size_t)D * sizeof(float));
+            memcpy(dO_bh + i * D, dOb + i * row_st, (size_t)D * sizeof(float));
+        }
+        memset(dQ_bh, 0, (size_t)(L_b * D) * sizeof(float));
+        Q_src = Q_bh;
+        dO_src = dO_bh;
+        dQ_dst = dQ_bh;
+        q_st = D;
+    } else {
+        for (int64_t i = 0; i < L_b; ++i) {
+            memset(dQb + i * row_st, 0, (size_t)D * sizeof(float));
+        }
+    }
+    if (!use_kvtile) {
+        for (int64_t i = 0; i < L_b; ++i) {
+            memset(dKb + i * row_st, 0, (size_t)D * sizeof(float));
+            memset(dVb + i * row_st, 0, (size_t)D * sizeof(float));
+        }
+    }
 #if defined(__AVX512F__)
+    _Alignas(64) float K_T[128 * HSTU_BC];
+    _Alignas(64) float V_T[128 * HSTU_BC];
     const __m512 vscale = _mm512_set1_ps(scale);
     const __m512 vnorm  = _mm512_set1_ps(norm_scale);
 #endif
@@ -1674,19 +2597,75 @@ static void hstu_bwd_bh_dense(const float *dO, const float *Q, const float *K, c
         int bc = (L_b - k0 < HSTU_BC) ? (int)(L_b - k0) : HSTU_BC;
         const float *K_k0 = Kb + k0 * row_st;
         const float *V_k0 = Vb + k0 * row_st;
+        const float *K_src = K_k0;
+        int64_t k_st = row_st;
         float *dK_k0 = dKb + k0 * row_st;
         float *dV_k0 = dVb + k0 * row_st;
+        float *dK_dst = use_kvtile ? dK_tile : dK_k0;
+        float *dV_dst = use_kvtile ? dV_tile : dV_k0;
+        int64_t kv_st = use_kvtile ? D : row_st;
+        if (use_kvtile) {
+            for (int c = 0; c < bc; ++c) {
+                memcpy(K_tile + (int64_t)c * D, K_k0 + (int64_t)c * row_st, (size_t)D * sizeof(float));
+            }
+            K_src = K_tile;
+            k_st = D;
+            memset(dK_tile, 0, (size_t)bc * (size_t)D * sizeof(float));
+            memset(dV_tile, 0, (size_t)bc * (size_t)D * sizeof(float));
+        }
+#if defined(__AVX512F__)
+        if (use_kvtile) {
+            hstu_pack_bt_avx512(K_src, k_st, bc, (int)D, K_T);
+            hstu_pack_bt_avx512(V_k0, row_st, bc, (int)D, V_T);
+        }
+#endif
 
         int64_t q_start = causal ? k0 : 0;
         for (int64_t q0 = q_start; q0 < L_b; q0 += HSTU_BR) {
             int br = (L_b - q0 < HSTU_BR) ? (int)(L_b - q0) : HSTU_BR;
-            const float *Q_q0  = Qb + q0 * row_st;
-            const float *dO_q0 = dOb + q0 * row_st;
-            float *dQ_q0 = dQb + q0 * row_st;
+            const float *Q_q0  = Q_src + q0 * q_st;
+            const float *dO_q0 = dO_src + q0 * q_st;
+            float *dQ_q0 = dQ_dst + q0 * q_st;
 
 #if defined(__AVX512F__)
-            hstu_qk_tile_avx512(Q_q0, K_k0, row_st, br, bc, D, S_tile);
-            hstu_qk_tile_avx512(dO_q0, V_k0, row_st, br, bc, D, dW_tile);
+            if (use_kvtile) {
+                hstu_qk_tile_packed_avx512(Q_q0, K_T, q_st, br, bc, (int)D, S_tile, true);
+                hstu_qk_tile_packed_avx512(dO_q0, V_T, q_st, br, bc, (int)D, dW_tile, true);
+            } else {
+                hstu_qk_tile_avx512(Qb + q0 * row_st, K_k0, row_st, br, bc, D, S_tile);
+                hstu_qk_tile_avx512(dOb + q0 * row_st, V_k0, row_st, br, bc, D, dW_tile);
+            }
+            bool full_tile = (bc == HSTU_BC) && (!causal || q0 >= k0 + bc - 1);
+            if (full_tile) {
+                for (int r = 0; r < br; ++r) {
+                    int64_t qi = q0 + r;
+                    const float *s_row  = S_tile + r * HSTU_BC;
+                    const float *dw_row = dW_tile + r * HSTU_BC;
+                    float *w_row  = W_tile + r * HSTU_BC;
+                    float *ds_row = dS_tile + r * HSTU_BC;
+                    const float *brow = bias_bh + qi * max_S + k0;
+                    float *dbrow = dbias_bh + hstu_dense_row_off(row_mode, qi, L_b, max_S) + k0;
+                    __m512 s0 = _mm512_fmadd_ps(_mm512_load_ps(s_row), vscale, _mm512_loadu_ps(brow));
+                    __m512 s1 = _mm512_fmadd_ps(_mm512_load_ps(s_row + 16), vscale, _mm512_loadu_ps(brow + 16));
+                    __m512 silu0, dsilu0, silu1, dsilu1;
+                    hstu_silu_and_grad_avx512(s0, &silu0, &dsilu0);
+                    hstu_silu_and_grad_avx512(s1, &silu1, &dsilu1);
+                    __m512 ds_raw0 = _mm512_mul_ps(_mm512_mul_ps(_mm512_load_ps(dw_row), vnorm), dsilu0);
+                    __m512 ds_raw1 = _mm512_mul_ps(_mm512_mul_ps(_mm512_load_ps(dw_row + 16), vnorm), dsilu1);
+                    _mm512_store_ps(w_row, _mm512_mul_ps(silu0, vnorm));
+                    _mm512_store_ps(w_row + 16, _mm512_mul_ps(silu1, vnorm));
+                    _mm512_store_ps(ds_row, _mm512_mul_ps(ds_raw0, vscale));
+                    _mm512_store_ps(ds_row + 16, _mm512_mul_ps(ds_raw1, vscale));
+                    _mm512_storeu_ps(dbrow, ds_raw0);
+                    _mm512_storeu_ps(dbrow + 16, ds_raw1);
+                }
+                hstu_wv_tile_accum_avx512(dS_tile, K_src, dQ_q0, k_st, q_st, br, bc, D, false);
+                hstu_transpose_tile32(dS_tile, dS_T, br, bc);
+                hstu_transpose_tile32(W_tile, W_T, br, bc);
+                hstu_wv_tile_accum_avx512(dS_T, Q_q0, dK_dst, q_st, kv_st, bc, br, D, false);
+                hstu_wv_tile_accum_avx512(W_T, dO_q0, dV_dst, q_st, kv_st, bc, br, D, false);
+                continue;
+            }
             for (int r = 0; r < br; ++r) {
                 int64_t qi = q0 + r;
                 int j_valid = bc;
@@ -1715,8 +2694,7 @@ static void hstu_bwd_bh_dense(const float *dO, const float *Q, const float *K, c
                         continue;
                     }
                     __mmask16 jm = hstu_mask16(cnt);
-                    __m512 s = _mm512_mul_ps(_mm512_load_ps(s_row + 16 * c), vscale);
-                    s = _mm512_add_ps(s, _mm512_maskz_loadu_ps(jm, brow + 16 * c));
+                    __m512 s = _mm512_fmadd_ps(_mm512_load_ps(s_row + 16 * c), vscale, _mm512_maskz_loadu_ps(jm, brow + 16 * c));
                     __m512 silu, dsilu;
                     hstu_silu_and_grad_avx512(s, &silu, &dsilu);
                     __m512 w = _mm512_maskz_mov_ps(jm, _mm512_mul_ps(silu, vnorm));
@@ -1727,17 +2705,17 @@ static void hstu_bwd_bh_dense(const float *dO, const float *Q, const float *K, c
                     _mm512_mask_storeu_ps(dbrow + 16 * c, jm, ds_raw);
                 }
             }
-            hstu_wv_accum_causal_rows(dS_tile, K_k0, dQ_q0, row_st, br, bc,
+            hstu_wv_accum_causal_rows(dS_tile, K_src, dQ_q0, k_st, q_st, br, bc,
                                       causal ? (q0 - k0 + 1) : (int64_t)bc, D, false);
             hstu_transpose_tile32(dS_tile, dS_T, br, bc);
             hstu_transpose_tile32(W_tile, W_T, br, bc);
-            hstu_wv_accum_causal_keys(dS_T, Q_q0, dK_k0, row_st, bc, br,
+            hstu_wv_accum_causal_keys(dS_T, Q_q0, dK_dst, q_st, kv_st, bc, br,
                                       causal ? (k0 - q0) : -(int64_t)bc, D);
-            hstu_wv_accum_causal_keys(W_T, dO_q0, dV_k0, row_st, bc, br,
+            hstu_wv_accum_causal_keys(W_T, dO_q0, dV_dst, q_st, kv_st, bc, br,
                                       causal ? (k0 - q0) : -(int64_t)bc, D);
 #else
-            hstu_qk_tile_scalar(Q_q0, K_k0, row_st, br, bc, D, S_tile);
-            hstu_qk_tile_scalar(dO_q0, V_k0, row_st, br, bc, D, dW_tile);
+            hstu_qk_tile_scalar(Qb + q0 * row_st, K_k0, row_st, br, bc, D, S_tile);
+            hstu_qk_tile_scalar(dOb + q0 * row_st, V_k0, row_st, br, bc, D, dW_tile);
             for (int r = 0; r < br; ++r) {
                 int64_t qi = q0 + r;
                 int j_valid = bc;
@@ -1765,15 +2743,26 @@ static void hstu_bwd_bh_dense(const float *dO, const float *Q, const float *K, c
                     ds_row[j] = 0.0f;
                 }
             }
-            hstu_wv_accum_causal_rows(dS_tile, K_k0, dQ_q0, row_st, br, bc,
+            hstu_wv_accum_causal_rows(dS_tile, K_src, dQ_q0, k_st, q_st, br, bc,
                                       causal ? (q0 - k0 + 1) : (int64_t)bc, D, false);
             hstu_transpose_tile32(dS_tile, dS_T, br, bc);
             hstu_transpose_tile32(W_tile, W_T, br, bc);
-            hstu_wv_accum_causal_keys(dS_T, Q_q0, dK_k0, row_st, bc, br,
+            hstu_wv_accum_causal_keys(dS_T, Q_q0, dK_dst, q_st, kv_st, bc, br,
                                       causal ? (k0 - q0) : -(int64_t)bc, D);
-            hstu_wv_accum_causal_keys(W_T, dO_q0, dV_k0, row_st, bc, br,
+            hstu_wv_accum_causal_keys(W_T, dO_q0, dV_dst, q_st, kv_st, bc, br,
                                       causal ? (k0 - q0) : -(int64_t)bc, D);
 #endif
+        }
+        if (use_kvtile) {
+            for (int c = 0; c < bc; ++c) {
+                memcpy(dK_k0 + (int64_t)c * row_st, dK_tile + (int64_t)c * D, (size_t)D * sizeof(float));
+                memcpy(dV_k0 + (int64_t)c * row_st, dV_tile + (int64_t)c * D, (size_t)D * sizeof(float));
+            }
+        }
+    }
+    if (use_qbh) {
+        for (int64_t i = 0; i < L_b; ++i) {
+            memcpy(dQb + i * row_st, dQ_bh + i * D, (size_t)D * sizeof(float));
         }
     }
 }
@@ -1798,7 +2787,7 @@ typedef struct {
     _Atomic int64_t next_idx;
 } RtHstuDenseFwdCtx;
 
-/* Pool worker: drains (b, h, q_tile) tasks; every task writes disjoint O rows. */
+/* Pool worker: drains (b, h, q_tile) or whole (b, h) (when q0 < 0) tasks; disjoint O rows. */
 static void rt_hstu_dense_fwd_worker(void *arg, int tid, int nthreads) {
     (void)tid;
     (void)nthreads;
@@ -1812,9 +2801,26 @@ static void rt_hstu_dense_fwd_worker(void *arg, int tid, int nthreads) {
         int64_t L_b = c->offs_i64[t.b + 1] - s0;
         float nscale = hstu_norm_scale(L_b, c->max_S, c->norm_mode);
         const float *bs = c->bias + hstu_dense_slice_index(t.b, t.h, c->Bb, c->Hb) * ss;
-        hstu_fwd_qtile_dense(c->Q, c->K, c->V, bs, c->O, s0, L_b, c->H, c->D, t.h, c->max_S,
-                             c->scale, nscale, c->causal, t.q0);
+        if (t.q0 < 0) {
+            hstu_fwd_bh_dense(c->Q, c->K, c->V, bs, c->O, s0, L_b, c->H, c->D, t.h, c->max_S,
+                              c->scale, nscale, c->causal);
+        } else {
+            hstu_fwd_qtile_dense(c->Q, c->K, c->V, bs, c->O, s0, L_b, c->H, c->D, t.h, c->max_S,
+                                 c->scale, nscale, c->causal, t.q0);
+        }
     }
+}
+
+typedef struct {
+    int64_t bh;
+    int64_t work;
+} RtHstuBwdOrder;
+
+static int hstu_bwd_order_cmp_desc(const void *pa, const void *pb) {
+    const RtHstuBwdOrder *a = (const RtHstuBwdOrder *)pa;
+    const RtHstuBwdOrder *b = (const RtHstuBwdOrder *)pb;
+    if (a->work != b->work) return (a->work < b->work) ? 1 : -1;
+    return (a->bh < b->bh) ? -1 : ((a->bh > b->bh) ? 1 : 0);
 }
 
 typedef struct {
@@ -1830,6 +2836,7 @@ typedef struct {
     float *scratch;
     const int64_t *seq_off; /* compact scratch prefix per live sequence (H regions of rl(L_b) each) */
     const int64_t *live_b;  /* increasing indices of the sequences with L_b > 0 */
+    const RtHstuBwdOrder *wave_order; /* optional LPT dispatch order within [bh_begin, bh_end) */
     int64_t n_live;
     const int64_t *offs_i64;
     int64_t H;
@@ -1861,9 +2868,11 @@ static void rt_hstu_dense_bwd_worker(void *arg, int tid, int nthreads) {
     (void)nthreads;
     RtHstuDenseBwdCtx *c = (RtHstuDenseBwdCtx *)arg;
     int64_t ss = c->max_S * c->max_S;
+    int64_t nbh = c->bh_end - c->bh_begin;
     for (;;) {
-        int64_t bh = c->bh_begin + atomic_fetch_add_explicit(&c->next, 1, memory_order_relaxed);
-        if (bh >= c->bh_end) break;
+        int64_t idx = atomic_fetch_add_explicit(&c->next, 1, memory_order_relaxed);
+        if (idx >= nbh) break;
+        int64_t bh = c->wave_order ? c->wave_order[idx].bh : (c->bh_begin + idx);
         int64_t b = c->live_b[bh / c->H];
         int64_t h = bh % c->H;
         int64_t s0 = c->offs_i64[b];
@@ -1899,7 +2908,22 @@ static void hstu_dense_reduce_stripe(const RtHstuDenseBwdCtx *c, int64_t first_r
                     int64_t jlim = c->causal ? (i + 1) : L_b;
                     float *dst = slice + i * c->max_S;
                     const float *src = pair_src + hstu_dense_row_off(row_mode, i, L_b, c->max_S);
-                    for (int64_t j = 0; j < jlim; ++j) dst[j] += src[j];
+                    int64_t j = 0;
+#if defined(__AVX512F__)
+                    for (; j + 16 <= jlim; j += 16) {
+                        __m512 vd = _mm512_loadu_ps(dst + j);
+                        __m512 vs = _mm512_loadu_ps(src + j);
+                        _mm512_storeu_ps(dst + j, _mm512_add_ps(vd, vs));
+                    }
+                    if (j < jlim) {
+                        __mmask16 jm = hstu_mask16((int)(jlim - j));
+                        __m512 vd = _mm512_maskz_loadu_ps(jm, dst + j);
+                        __m512 vs = _mm512_maskz_loadu_ps(jm, src + j);
+                        _mm512_mask_storeu_ps(dst + j, jm, _mm512_add_ps(vd, vs));
+                    }
+#else
+                    for (; j < jlim; ++j) dst[j] += src[j];
+#endif
                 }
             }
         }
@@ -1969,11 +2993,22 @@ static bool rt_op_hstu_attn_fwd_dense(RtState *st,
     int64_t ss = max_S * max_S;
 
     double est_flops = 4.0 * total_pairs * (double)H * (double)D;
-    int64_t n_tasks = 0;
+    int64_t n_live_b = 0;
+    int64_t n_q_tasks = 0;
     for (int64_t b = 0; b < B; ++b) {
         int64_t L_b = off_arr[b + 1] - off_arr[b];
-        if (L_b > 0) n_tasks += ((L_b + HSTU_BR - 1) / HSTU_BR) * H;
+        if (L_b > 0) {
+            n_live_b++;
+            n_q_tasks += ((L_b + HSTU_BR - 1) / HSTU_BR) * H;
+        }
     }
+    /* When there are plenty of (b, h) pairs (>= 64), dispatch whole (b, h) tasks (q0 = -1)
+     * so K/V are packed once per k0 instead of once per (q0, k0). */
+    int64_t n_bh_tasks = 0;
+    bool use_bh_granularity = (D > 0 && D <= 128 &&
+                               !__builtin_mul_overflow(n_live_b, H, &n_bh_tasks) &&
+                               n_bh_tasks >= 64);
+    int64_t n_tasks = use_bh_granularity ? n_bh_tasks : n_q_tasks;
     if (est_flops >= 131072.0 && n_tasks > 1) {
         RtHstuFwdTask stack_tasks[256];
         RtHstuFwdTask *tasks = stack_tasks;
@@ -1988,17 +3023,36 @@ static bool rt_op_hstu_attn_fwd_dense(RtState *st,
         }
         if (tasks) {
             int64_t ti = 0;
-            for (int64_t b = 0; b < B; ++b) {
-                int64_t L_b = off_arr[b + 1] - off_arr[b];
-                if (L_b <= 0) continue;
-                for (int64_t h = 0; h < H; ++h) {
-                    for (int64_t q0 = 0; q0 < L_b; q0 += HSTU_BR) {
+            if (use_bh_granularity) {
+                for (int64_t b = 0; b < B; ++b) {
+                    int64_t L_b = off_arr[b + 1] - off_arr[b];
+                    if (L_b <= 0) continue;
+                    for (int64_t h = 0; h < H; ++h) {
                         tasks[ti].b = b;
                         tasks[ti].h = h;
-                        tasks[ti].q0 = q0;
+                        tasks[ti].q0 = -1;
+                        tasks[ti].work = L_b;
                         ti++;
                     }
                 }
+            } else {
+                for (int64_t b = 0; b < B; ++b) {
+                    int64_t L_b = off_arr[b + 1] - off_arr[b];
+                    if (L_b <= 0) continue;
+                    for (int64_t h = 0; h < H; ++h) {
+                        for (int64_t q0 = 0; q0 < L_b; q0 += HSTU_BR) {
+                            int64_t qend = (q0 + HSTU_BR < L_b) ? (q0 + HSTU_BR) : L_b;
+                            tasks[ti].b = b;
+                            tasks[ti].h = h;
+                            tasks[ti].q0 = q0;
+                            tasks[ti].work = causal ? qend : L_b;
+                            ti++;
+                        }
+                    }
+                }
+            }
+            if (n_tasks > 1 && n_tasks <= 32768) {
+                qsort(tasks, (size_t)n_tasks, sizeof(RtHstuFwdTask), hstu_fwd_task_cmp_desc);
             }
             RtHstuDenseFwdCtx ctx;
             ctx.Q = qp; ctx.K = kp; ctx.V = vp; ctx.bias = bp; ctx.O = op;
@@ -2020,10 +3074,8 @@ static bool rt_op_hstu_attn_fwd_dense(RtState *st,
         float nscale = hstu_norm_scale(L_b, max_S, (int)norm_mode);
         for (int64_t h = 0; h < H; ++h) {
             const float *bs = bp + hstu_dense_slice_index(b, h, Bb, Hb) * ss;
-            for (int64_t q0 = 0; q0 < L_b; q0 += HSTU_BR) {
-                hstu_fwd_qtile_dense(qp, kp, vp, bs, op, s0, L_b, H, D, h, max_S,
-                                     fscale, nscale, causal != 0, q0);
-            }
+            hstu_fwd_bh_dense(qp, kp, vp, bs, op, s0, L_b, H, D, h, max_S,
+                              fscale, nscale, causal != 0);
         }
     }
     free(offs_heap);
@@ -2084,10 +3136,18 @@ static bool rt_op_hstu_attn_bwd_dense(RtState *st,
         return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     }
     float *outp = (float *)st->slots[oslot].host_ptr;
-    if (total_out > 0) memset(outp, 0, (size_t)total_out * sizeof(float));
+    /* Only zero d_bias on the main thread; every (b, h) worker initializes/writes its own dQ/dK/dV
+     * rows in parallel. For large mmap-backed buffers (>= 4 MiB), pre-touch one float per 4 KiB
+     * page sequentially to avoid multi-thread mmap_lock page-fault contention. */
+    if (bias_numel > 0) memset(outp + three_qkv, 0, (size_t)bias_numel * sizeof(float));
     if (n_pairs == 0) {
+        if (three_qkv > 0) memset(outp, 0, (size_t)three_qkv * sizeof(float));
         free(offs_heap);
         return true;
+    }
+    if (three_qkv >= (1 << 20)) {
+        for (int64_t p = 0; p < three_qkv; p += 1024) outp[p] = 0.0f;
+        outp[three_qkv - 1] = 0.0f;
     }
     /* Scratch is needed only when several (b, h) pairs share one bias slice (Bb < B or Hb < H). All
      * heads of one sequence have the same compact region length rl(L_b) (at most max_S^2, since
@@ -2170,6 +3230,7 @@ static bool rt_op_hstu_attn_bwd_dense(RtState *st,
     ctx.scratch = need_scratch ? scratch : NULL;
     ctx.seq_off = seq_off;
     ctx.live_b = live_b;
+    ctx.wave_order = NULL;
     ctx.n_live = n_live;
     ctx.offs_i64 = off_arr;
     ctx.H = H; ctx.D = D; ctx.max_S = max_S; ctx.Bb = Bb; ctx.Hb = Hb;
@@ -2177,6 +3238,8 @@ static bool rt_op_hstu_attn_bwd_dense(RtState *st,
 
     double est_flops = 10.0 * total_pairs * (double)H * (double)D;
     bool par = (est_flops >= 131072.0 && n_pairs > 1);
+    RtHstuBwdOrder *ord_buf = NULL;
+    int64_t ord_cap = 0;
     int64_t w0 = 0;
     while (w0 < n_pairs) {
         /* Same greedy wave split as the sizing above (depends only on shape and offsets). */
@@ -2191,6 +3254,23 @@ static bool rt_op_hstu_attn_bwd_dense(RtState *st,
         atomic_init(&ctx.next, 0);
         int64_t nbh = w1 - w0;
         int max_t = par ? ((nbh < RT_POOL_MAX_THREADS) ? (int)nbh : RT_POOL_MAX_THREADS) : 1;
+        ctx.wave_order = NULL;
+        if (max_t > 1 && nbh > 1 && nbh <= 32768) {
+            if (nbh > ord_cap) {
+                RtHstuBwdOrder *nb = (RtHstuBwdOrder *)realloc(ord_buf, (size_t)nbh * sizeof(RtHstuBwdOrder));
+                if (nb) { ord_buf = nb; ord_cap = nbh; }
+            }
+            if (ord_buf && ord_cap >= nbh) {
+                for (int64_t i = 0; i < nbh; ++i) {
+                    int64_t bh = w0 + i;
+                    int64_t b = live_b[bh / H];
+                    ord_buf[i].bh = bh;
+                    ord_buf[i].work = off_arr[b + 1] - off_arr[b];
+                }
+                qsort(ord_buf, (size_t)nbh, sizeof(RtHstuBwdOrder), hstu_bwd_order_cmp_desc);
+                ctx.wave_order = ord_buf;
+            }
+        }
         rt_pool_run(&st->pool, max_t, rt_hstu_dense_bwd_worker, &ctx);
         if (need_scratch) {
             atomic_store_explicit(&ctx.next, 0, memory_order_relaxed);
@@ -2202,6 +3282,7 @@ static bool rt_op_hstu_attn_bwd_dense(RtState *st,
         }
         w0 = w1;
     }
+    free(ord_buf);
     free(seq_off);
     free(scratch);
     free(live_b);
@@ -2275,12 +3356,17 @@ static bool rt_op_hstu_attn_fwd(RtState *st,
                     int64_t L_b = off_arr[b + 1] - off_arr[b];
                     for (int64_t h = 0; h < H; ++h) {
                         for (int64_t q0 = 0; q0 < L_b; q0 += HSTU_BR) {
+                            int64_t qend = (q0 + HSTU_BR < L_b) ? (q0 + HSTU_BR) : L_b;
                             tasks[ti].b = b;
                             tasks[ti].h = h;
                             tasks[ti].q0 = q0;
+                            tasks[ti].work = causal ? qend : L_b;
                             ti++;
                         }
                     }
+                }
+                if (n_tasks > 1 && n_tasks <= 32768) {
+                    qsort(tasks, (size_t)n_tasks, sizeof(RtHstuFwdTask), hstu_fwd_task_cmp_desc);
                 }
                 RtHstuFwdBf16PoolCtx ctx;
                 ctx.Q = qp; ctx.K = kp; ctx.V = vp; ctx.rel_bias = bp; ctx.O = op;
@@ -2341,11 +3427,20 @@ static bool rt_op_hstu_attn_fwd(RtState *st,
     float fscale = (float)scale;
 
     double est_flops = 4.0 * total_pairs * (double)H * (double)D;
-    int64_t n_tasks = 0;
+    int64_t n_live_b = 0;
+    int64_t n_q_tasks = 0;
     for (int64_t b = 0; b < B; ++b) {
         int64_t L_b = off_arr[b + 1] - off_arr[b];
-        if (L_b > 0) n_tasks += (((L_b - 1) / HSTU_BR) + 1) * H;
+        if (L_b > 0) {
+            n_live_b++;
+            n_q_tasks += (((L_b - 1) / HSTU_BR) + 1) * H;
+        }
     }
+    int64_t n_bh_tasks = 0;
+    bool use_bh_granularity = (D > 0 && D <= 128 &&
+                               !__builtin_mul_overflow(n_live_b, H, &n_bh_tasks) &&
+                               n_bh_tasks >= 64);
+    int64_t n_tasks = use_bh_granularity ? n_bh_tasks : n_q_tasks;
 
     if (est_flops >= 131072.0 && n_tasks > 1) {
         RtHstuFwdTask stack_tasks[256];
@@ -2359,16 +3454,35 @@ static bool rt_op_hstu_attn_fwd(RtState *st,
         }
         if (tasks) {
             int64_t ti = 0;
-            for (int64_t b = 0; b < B; ++b) {
-                int64_t L_b = off_arr[b + 1] - off_arr[b];
-                for (int64_t h = 0; h < H; ++h) {
-                    for (int64_t q0 = 0; q0 < L_b; q0 += HSTU_BR) {
+            if (use_bh_granularity) {
+                for (int64_t b = 0; b < B; ++b) {
+                    int64_t L_b = off_arr[b + 1] - off_arr[b];
+                    if (L_b <= 0) continue;
+                    for (int64_t h = 0; h < H; ++h) {
                         tasks[ti].b = b;
                         tasks[ti].h = h;
-                        tasks[ti].q0 = q0;
+                        tasks[ti].q0 = -1;
+                        tasks[ti].work = L_b;
                         ti++;
                     }
                 }
+            } else {
+                for (int64_t b = 0; b < B; ++b) {
+                    int64_t L_b = off_arr[b + 1] - off_arr[b];
+                    for (int64_t h = 0; h < H; ++h) {
+                        for (int64_t q0 = 0; q0 < L_b; q0 += HSTU_BR) {
+                            int64_t qend = (q0 + HSTU_BR < L_b) ? (q0 + HSTU_BR) : L_b;
+                            tasks[ti].b = b;
+                            tasks[ti].h = h;
+                            tasks[ti].q0 = q0;
+                            tasks[ti].work = causal ? qend : L_b;
+                            ti++;
+                        }
+                    }
+                }
+            }
+            if (n_tasks > 1 && n_tasks <= 32768) {
+                qsort(tasks, (size_t)n_tasks, sizeof(RtHstuFwdTask), hstu_fwd_task_cmp_desc);
             }
             RtHstuFwdPoolCtx ctx;
             ctx.Q = qp; ctx.K = kp; ctx.V = vp; ctx.rel_bias = bp; ctx.O = op;
@@ -2390,11 +3504,9 @@ static bool rt_op_hstu_attn_fwd(RtState *st,
         if (L_b <= 0) continue;
         float nscale = hstu_norm_scale(L_b, max_S, (int)norm_mode);
         for (int64_t h = 0; h < H; ++h) {
-            for (int64_t q0 = 0; q0 < L_b; q0 += HSTU_BR) {
-                hstu_fwd_qtile(qp, kp, vp, bp, op,
-                               s0, L_b, H, D, h, max_S, bias_H,
-                               fscale, nscale, causal != 0, q0);
-            }
+            hstu_fwd_bh(qp, kp, vp, bp, op,
+                        s0, L_b, H, D, h, max_S, bias_H,
+                        fscale, nscale, causal != 0);
         }
     }
     free(offs_heap);
@@ -2443,10 +3555,15 @@ static bool rt_op_hstu_attn_bwd(RtState *st,
         return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     }
     float *outp = (float *)st->slots[oslot].host_ptr;
-    if (total_out > 0) memset(outp, 0, (size_t)total_out * sizeof(float));
+    if (bias_numel > 0) memset(outp + three_qkv, 0, (size_t)bias_numel * sizeof(float));
     if (B == 0 || total_L == 0) {
+        if (three_qkv > 0) memset(outp, 0, (size_t)three_qkv * sizeof(float));
         free(offs_heap);
         return true;
+    }
+    if (three_qkv >= (1 << 20)) {
+        for (int64_t p = 0; p < three_qkv; p += 1024) outp[p] = 0.0f;
+        outp[three_qkv - 1] = 0.0f;
     }
 
 /* CR1-W1 begin */
