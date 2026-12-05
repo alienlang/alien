@@ -1694,7 +1694,9 @@
                    (sec i64 (load i64 tp 0))
                    (nsec i64 (load i64 tp 8)))
               (if (or (< sec 0) (< nsec 0) (>= nsec 1000000000)) (ret -22))
-              (let ((ns i64 (+ (* sec 1000000000) nsec)))
+              (let ((ns i64 (if (or (> sec 9223372036) (and (== sec 9223372036) (> nsec 854775807)))
+                              9223372036854775807
+                              (+ (* sec 1000000000) nsec))))
                 (if (== cmd 9)
                   (let* ((now_ts i64 (ptr->i64 (alloca 16)))
                          (crc i64 (call "rt_pal_sys_clock_gettime" (if (!= (and op 256) 0) 0 1) now_ts)))
@@ -2398,6 +2400,7 @@
     ;; fixnum off with no wrap and a positive fixnum sum returns without any helper call; else falls back.
     (routine "rt_ffi_ptr_add" ((pv val) (offv val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (call-void "rt_w1s_chk_cap" 512))
       (let ((wp i64 (val->i64 pv))
             (wo i64 (val->i64 offv)))
         (if (and (== (and (or wp wo) 7) 0) (> wp 0))
@@ -2413,6 +2416,7 @@
     ;; Builtin (ffi-read-bytes p n): read n bytes from foreign pointer p into a fresh immutable Alien u8-vec (0 <= n <= 256 MiB).
     (routine "rt_ffi_read_bytes" ((pv val) (nv val)) -> (val)
       (attrs noguard)
+      (call-void "rt_w1s_chk_cap" 512)
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
         (if (== p 0)
@@ -2435,6 +2439,7 @@
     ;; Traps "expected u8-vec or str" when b is neither type (via rt_err_not_u8v_or_str).
     (routine "rt_ffi_write_bytes" ((pv val) (capv val) (b val)) -> (val)
       (attrs noguard)
+      (call-void "rt_w1s_chk_cap" 512)
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (cap i64 (call "rt_ffi_val_to_i64" capv)))
         (if (== p 0)
@@ -2464,6 +2469,7 @@
     ;; Builtin (ffi-read-str p n): read n bytes from foreign pointer p into a fresh immutable Alien str (0 <= n <= 256 MiB).
     (routine "rt_ffi_read_str" ((pv val) (nv val)) -> (val)
       (attrs noguard)
+      (call-void "rt_w1s_chk_cap" 512)
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
         (if (== p 0)
@@ -2479,6 +2485,7 @@
     ;; Builtin (ffi-read-cstr p max-n): read NUL-terminated C string up to min(max_n, 16 MiB); returns nil if p == 0.
     (routine "rt_ffi_read_cstr" ((pv val) (maxv val)) -> (val)
       (attrs noguard)
+      (call-void "rt_w1s_chk_cap" 512)
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (max_n i64 (call "rt_ffi_val_to_i64" maxv)))
         (if (== p 0) (ret (nil)))
@@ -2503,6 +2510,7 @@
     ;; AND resulting addr > 0 (sum == 0 maps to NULL and traps); i64 outside [-2^60, 2^60-1] boxes via rt_i64_to_val.
     (routine "rt_ffi_read_i64" ((pv val) (offv val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (call-void "rt_w1s_chk_cap" 512))
       (let ((wp i64 (val->i64 pv))
             (wo i64 (val->i64 offv)))
         (if (and (== (and (or wp wo) 7) 0) (> wp 0))
@@ -2525,6 +2533,7 @@
     ;; resulting addr > 0 (sum == 0 maps to NULL and traps).
     (routine "rt_ffi_write_i64" ((pv val) (offv val) (v val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (call-void "rt_w1s_chk_cap" 512))
       (let ((wp i64 (val->i64 pv))
             (wo i64 (val->i64 offv))
             (wv i64 (val->i64 v)))
@@ -2548,6 +2557,7 @@
     ;; AND resulting addr > 0 (sum == 0 maps to NULL and traps); tail-boxes via rt_f64_box (inlined nursery bump).
     (routine "rt_ffi_read_f64" ((pv val) (offv val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (call-void "rt_w1s_chk_cap" 512))
       (let ((wp i64 (val->i64 pv))
             (wo i64 (val->i64 offv)))
         (if (and (== (and (or wp wo) 7) 0) (> wp 0))
@@ -2567,6 +2577,7 @@
     ;; resulting addr > 0 (sum == 0 maps to NULL and traps); rt_f64_unbox handles any numeric v generically.
     (routine "rt_ffi_write_f64" ((pv val) (offv val) (v val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (call-void "rt_w1s_chk_cap" 512))
       (let ((wp i64 (val->i64 pv))
             (wo i64 (val->i64 offv)))
         (if (and (== (and (or wp wo) 7) 0) (> wp 0))
@@ -2588,6 +2599,7 @@
     ;; Builtin (ffi-read-u8 p off): unsigned 8-bit load from foreign address p + off (addr > 0 enforced), returned as Alien int.
     (routine "rt_ffi_read_u8" ((pv val) (offv val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (call-void "rt_w1s_chk_cap" 512))
       (let ((wp i64 (val->i64 pv))
             (wo i64 (val->i64 offv)))
         (if (and (== (and (or wp wo) 7) 0) (> wp 0))
@@ -2607,6 +2619,7 @@
     ;; Builtin (ffi-write-u8 p off b): unsigned 8-bit store to foreign address p + off (addr > 0 enforced); b must be Alien int in [0,255].
     (routine "rt_ffi_write_u8" ((pv val) (offv val) (bv val)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (call-void "rt_w1s_chk_cap" 512))
       (let ((wp i64 (val->i64 pv))
             (wo i64 (val->i64 offv))
             (wb i64 (val->i64 bv)))
@@ -2634,6 +2647,7 @@
     ;; dst and src MUST NOT overlap (not memmove); overlapping ranges are undefined behavior.
     (routine "rt_ffi_memcpy" ((dstv val) (srcv val) (nv val)) -> (val)
       (attrs noguard)
+      (call-void "rt_w1s_chk_cap" 512)
       (let* ((d i64 (call "rt_ffi_val_to_u64" dstv))
              (s i64 (call "rt_ffi_val_to_u64" srcv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
@@ -2648,6 +2662,7 @@
     ;; Builtin (ffi-memset dst byte n): raw foreign memset of n bytes (0 <= n <= 256 MiB, byte in [0,255]); returns n.
     (routine "rt_ffi_memset" ((dstv val) (bv val) (nv val)) -> (val)
       (attrs noguard)
+      (call-void "rt_w1s_chk_cap" 512)
       (let* ((d i64 (call "rt_ffi_val_to_u64" dstv))
              (bi i64 (call "rt_ffi_val_to_i64" bv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
@@ -2745,6 +2760,7 @@
     ;; Builtin (ffi-write-f64-vec p cap v): bulk memcpy from f64-vec v into foreign p[0..cap*8); returns len(v).
     (routine "rt_ffi_write_f64_vec" ((pv val) (capv val) (v val)) -> (val)
       (attrs noguard)
+      (call-void "rt_w1s_chk_cap" 512)
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (cap i64 (call "rt_ffi_val_to_i64" capv)))
         (if (== p 0)
@@ -2764,13 +2780,13 @@
     ;; Builtin (ffi-read-i64-vec p n): bulk memcpy of n i64s from foreign p into a fresh immutable i64-vec.
     (routine "rt_ffi_read_i64_vec" ((pv val) (nv val)) -> (val)
       (attrs noguard)
+      (call-void "rt_w1s_chk_cap" 512)
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
         (if (== p 0)
           (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
         (if (or (< n 0) (u> n 33554432))
           (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ (shr n 6) 1)))
         (let* ((totb i64 (+ 16 (shl n 3)))
                (raw i64 (call "rt_alloc" totb))
                (pp ptr (i64->ptr raw)))
@@ -2783,6 +2799,7 @@
     ;; Builtin (ffi-write-i64-vec p cap v): bulk memcpy from i64-vec v into foreign p[0..cap*8); returns len(v).
     (routine "rt_ffi_write_i64_vec" ((pv val) (capv val) (v val)) -> (val)
       (attrs noguard)
+      (call-void "rt_w1s_chk_cap" 512)
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (cap i64 (call "rt_ffi_val_to_i64" capv)))
         (if (== p 0)
@@ -2802,6 +2819,7 @@
     ;; Builtin (ffi-alloc-buf n): PAL anonymous page-aligned buffer allocation (0 < n <= 256 MiB); returns raw ptr int.
     (routine "rt_ffi_alloc_buf" ((nv val)) -> (val)
       (attrs noguard)
+      (call-void "rt_w1s_chk_cap" 512)
       (let ((n i64 (call "rt_ffi_val_to_i64" nv)))
         (if (or (<= n 0) (u> n 268435456))
           (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
@@ -2814,6 +2832,7 @@
     ;; Builtin (ffi-free-buf ptr n): PAL munmap of a page-aligned raw buffer allocated via ffi-alloc-buf; returns nil.
     (routine "rt_ffi_free_buf" ((pv val) (nv val)) -> (val)
       (attrs noguard)
+      (call-void "rt_w1s_chk_cap" 512)
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
         (if (== p 0)
@@ -2967,22 +2986,36 @@
     (routine "rt_lib_free_scratch" ((sc i64)) -> ()
       (attrs noguard no-tc)
       (if (== sc 0) (ret))
-      (let ((sp ptr (i64->ptr sc)))
-        (let ((ns i64 (load i64 sp 0))
-              (nsz i64 (load i64 sp 16))
-              (os i64 (load i64 sp 24))
-              (oe i64 (load i64 sp 32))
-              (rb i64 (load i64 sp 48))
-              (rcap i64 (load i64 sp 56)))
-          (if (and (!= ns 0) (> nsz 0)) (call-void "rt_pal_munmap_raw" ns nsz))
-          (if (and (!= os 0) (u> oe os)) (call-void "rt_pal_munmap_raw" os (- oe os)))
-          (if (and (!= rb 0) (> rcap 0)) (call-void "rt_pal_munmap_raw" rb (shl rcap 3)))
-          (store i64 sp 0 0)
-          (store i64 sp 8 0)
-          (store i64 sp 24 0)
-          (store i64 sp 32 0)
-          (store i64 sp 48 0)
-          (store i64 sp 56 0))))
+      (let ((ns i64 (load i64 (i64->ptr sc) 0))
+            (nsz i64 (load i64 (i64->ptr sc) 16))
+            (os i64 (load i64 (i64->ptr sc) 24))
+            (oe i64 (load i64 (i64->ptr sc) 32))
+            (rb i64 (load i64 (i64->ptr sc) 48))
+            (rcap i64 (load i64 (i64->ptr sc) 56))
+            (nc i64 (load i64 (i64->ptr (+ sc 2152)) 0)))
+        (if (and (!= ns 0) (> nsz 0)) (call-void "rt_pal_munmap_raw" ns nsz))
+        (if (and (!= os 0) (u> oe os)) (call-void "rt_pal_munmap_raw" os (- oe os)))
+        (if (and (!= rb 0) (> rcap 0)) (call-void "rt_pal_munmap_raw" rb (shl rcap 3)))
+        ;; Unmap every 16 KiB small-message slab chunk recorded at [sc+2160..2671] by rt_w2p_smsg_alloc.
+        (if (u> nc 64) (set! nc 64))
+        (let ((ci i64 0))
+          (while (< ci nc)
+            (let* ((slot i64 (+ (+ sc 2160) (shl ci 3)))
+                   (ch i64 (load i64 (i64->ptr slot) 0)))
+              (if (!= ch 0)
+                (progn
+                  (store i64 (i64->ptr slot) 0 0)
+                  (call-void "rt_pal_munmap_raw" ch 16384))))
+            (set! ci (+ ci 1))))
+        (store i64 (i64->ptr sc) 0 0)
+        (store i64 (i64->ptr sc) 8 0)
+        (store i64 (i64->ptr sc) 24 0)
+        (store i64 (i64->ptr sc) 32 0)
+        (store i64 (i64->ptr sc) 48 0)
+        (store i64 (i64->ptr sc) 56 0)
+        (store i64 (i64->ptr (+ sc 2136)) 0 0)
+        (store i64 (i64->ptr (+ sc 2144)) 0 0)
+        (store i64 (i64->ptr (+ sc 2152)) 0 0)))
 
     ;; Release a chain (node+0 links, 0 or the closed sentinel 1 ends it) of actor message nodes without a TC:
     ;; plain message pages are unmapped; nodes whose flags still own shared payloads (xfer refs, shared bins,

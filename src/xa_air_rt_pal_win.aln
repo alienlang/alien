@@ -951,7 +951,9 @@
                      (sec i64 (load i64 tp 0))
                      (nsec i64 (load i64 tp 8)))
                 (if (or (< sec 0) (< nsec 0) (>= nsec 1000000000)) (ret -22))
-                (set! tns (+ (* sec 1000000000) nsec))))
+                (set! tns (if (or (> sec 9223372036) (and (== sec 9223372036) (> nsec 854775807)))
+                            9223372036854775807
+                            (+ (* sec 1000000000) nsec)))))
             (ret (call "rt_pal_futex_wait" addr val tns))))
         (if (== cmd 1)
           (ret (call "rt_pal_futex_wake" addr val)))
