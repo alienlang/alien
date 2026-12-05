@@ -1309,7 +1309,7 @@
     (let* ((bsh (ten/tensor-shape bias))
            (r (ten/tensor-rank bias)))
       (cond
-        ((not (eq (ten/tensor-dtype bias) 'f32)) nil)
+        ((or (not (eq (ten/tensor-dtype bias) 'f32)) (fx< b 1)) nil)
         ((and (fx= r 2) (fx= (car bsh) s) (fx= (nth-i64 bsh 1) s))
          (ten/t-reshape (ten/t-contiguous bias) (list 1 1 s s)))
         ((fx= r 2)
@@ -1324,6 +1324,28 @@
               (fx= (nth-i64 bsh 2) s) (fx= (nth-i64 bsh 3) s))
          (ten/t-contiguous bias))
         (t nil))))
+
+  ;; Builds the (S, S) i64 Toeplitz index map i - j + S - 1 (row-major), the column of a
+  ;; (1|H, 2*S - 1) relative bias read at within-sequence positions (i, j) by the fused kernel.
+  (def- hstu-toeplitz-idx ((i i64) (j i64) (s i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx>= i s) (reverse acc))
+      ((fx>= j s) (hstu-toeplitz-idx (fx+ i 1) 0 s acc))
+      (t (hstu-toeplitz-idx i (fx+ j 1) s (cons (fx+ (fx- i j) (fx- s 1)) acc)))))
+
+  ;; Returns the composed-path bias: a Toeplitz (1|H, 2*S - 1) bias (any rank-2 bias other than (S, S))
+  ;; is expanded differentiably into the dense (1, 1|H, S, S) bias the fused kernel applies, so the
+  ;; composed fallback (attn-mask, qk-dim != v-dim) agrees with the fused path; other biases pass through.
+  (def- hstu-composed-bias ((bias ten/Tensor) (h i64) (s i64)) -> ten/Tensor
+    (let ((bsh (ten/tensor-shape bias)))
+      (if (and (fx= (ten/tensor-rank bias) 2)
+               (not (and (fx= (car bsh) s) (fx= (nth-i64 bsh 1) s)))
+               (or (fx= (car bsh) 1) (fx= (car bsh) h))
+               (fx= (nth-i64 bsh 1) (fx- (fx* 2 s) 1)))
+        (let* ((ids (ten/tensor-from-i64-list (list s s) (hstu-toeplitz-idx 0 0 s nil)))
+               (g (ops/t-embedding (ten/t-contiguous (ten/t-transpose bias 0 1)) ids)))
+          (ten/t-reshape (ten/t-contiguous (ten/t-permute g '(2 0 1))) (list 1 (car bsh) s s)))
+        bias)))
   ;; CR1-W7 end
 
   ;; Evaluates one open-source HSTU block on x of shape (B, S, D):
@@ -1331,8 +1353,11 @@
   ;;   u, v, q, k = split(SiLU(Linear(x_norm)))
   ;;   attn = (SiLU(q @ k^T + rel_bias) * mask) / S
   ;;   out = x + Linear(LayerNorm(attn @ v) * u)
-  ;; Uses the fused O(S)-memory t-hstu-attn fast path for f32 when qk-dim == v-dim, no attn-mask, and
-  ;; the bias is absent, dense (1|B, 1|H, S, S) (rank 2..4) or Toeplitz (1|H, 2*S - 1); else composed ops.
+  ;; CR1-W7 begin
+  ;; Uses the fused O(S)-memory t-hstu-attn fast path for f32 when B >= 1, qk-dim == v-dim, no attn-mask,
+  ;; and the bias is absent, dense (1|B, 1|H, S, S) (rank 2..4) or Toeplitz (1|H, 2*S - 1); else composed
+  ;; ops, where a Toeplitz bias is first expanded to its dense (1, 1|H, S, S) form (same semantics).
+  ;; CR1-W7 end
   (def hstu-layer-fwd ((cfg HstuCfg) (params (map str ten/Tensor)) (prefix str)
                        (x ten/Tensor) (rel-bias-opt (? ten/Tensor))
                        (attn-mask-opt (? ten/Tensor))) -> ten/Tensor
@@ -1379,7 +1404,11 @@
                              (q (ten/t-transpose (ten/t-reshape (ten/t-contiguous q-raw) (list b s h dq)) 1 2))
                              (k (ten/t-transpose (ten/t-reshape (ten/t-contiguous k-raw) (list b s h dq)) 1 2))
                              (raw-scores (ops/t-matmul q (ten/t-transpose k -2 -1)))
-                             (biased (if (null rel-bias-opt) raw-scores (ops/t-add raw-scores rel-bias-opt)))
+                             ;; CR1-W7 begin
+                             (biased (if (null rel-bias-opt)
+                                       raw-scores
+                                       (ops/t-add raw-scores (hstu-composed-bias rel-bias-opt h s))))
+                             ;; CR1-W7 end
                              (silu-attn (ops/t-div (ops/t-silu biased) (ten/tensor-full '() dt (f64 s))))
                              (masked0 (if (hstucfg-causal-p cfg)
                                         (let* ((zero (ten/tensor-full '() dt 0.0))
@@ -1470,16 +1499,50 @@
          (fx= (ten/tensor-rank jagged-x) 2)
          (fx= (nth-i64 (ten/tensor-shape jagged-x) 1) (hstucfg-d-model cfg))
          (fx= (ten/tensor-rank offsets) 1)
-         (fx>= (car (ten/tensor-shape offsets)) 1)
+         (fx>= (car (ten/tensor-shape offsets)) 2)
          (hstucfg-causal-p cfg)
          (fx= (hstucfg-qk-dim cfg) (hstucfg-v-dim cfg))
          (null attn-mask-opt)
          (or (null rel-bias-opt) (not (null fast-bias)))))
+
+  ;; Folds the max segment length over CSR offsets, or returns -1 when offsets break the fused-op
+  ;; contract (offsets[0] = 0, non-decreasing, offsets[B] = L).
+  (def- hstu-offsets-max-len ((xs (list any)) (prev i64) (mx i64) (l i64)) -> i64
+    (cond
+      ((null xs) (if (fx= prev l) mx -1))
+      ((fx< (car xs) prev) -1)
+      (t (hstu-offsets-max-len (cdr xs) (car xs) (if (fx> (fx- (car xs) prev) mx) (fx- (car xs) prev) mx) l))))
+
+  ;; Classifies host-visible offsets for the no-pad path: the max segment length when offsets are a
+  ;; realized in-process tensor satisfying the fused-op contract, max-s + 1 when they are realized but
+  ;; violate it (forcing the exact padded path), and -1 when they live on the daemon or are lazy.
+  (def- hstu-host-offsets-max ((offsets ten/Tensor) (l i64) (max-s i64)) -> i64
+    (cond
+      ((not (ten/tensor-is-pure-p offsets)) -1)
+      ((not (or (eq (ten/tensor-dtype offsets) 'i64) (eq (ten/tensor-dtype offsets) 'i32))) (fx+ max-s 1))
+      (t
+       (let ((xs (ten/tensor-to-list offsets)))
+         (if (and (pairp xs) (fx= (car xs) 0))
+           (let ((mx (hstu-offsets-max-len (cdr xs) 0 0 l)))
+             (if (fx< mx 0) (fx+ max-s 1) mx))
+           (fx+ max-s 1))))))
+
+  ;; Returns a (L, 1) f32 row mask equal to 1 for rows at within-sequence position < max-s and 0 for the
+  ;; rows jagged_to_padded truncates (built with the same ops, so it matches the padded path exactly).
+  (def- hstu-jagged-trunc-mask ((offsets ten/Tensor) (l i64) (max-s i64)) -> ten/Tensor
+    (ops/t-padded-to-jagged (ops/t-jagged-to-padded (ten/tensor-ones (list l 1) 'f32) offsets max-s 0.0)
+                            offsets l))
   ;; CR1-W7 end
 
+  ;; CR1-W7 begin
   ;; Evaluates an N-layer HSTU stack end-to-end on jagged CSR sequences (L, D). The causal f32 case runs
   ;; every layer on the jagged rows with fused attention over the real offsets (no padding); anything else
-  ;; (attn-mask, non-causal, qk-dim != v-dim, other bias shapes) goes through jagged_to_padded/padded_to_jagged.
+  ;; (attn-mask, non-causal, qk-dim != v-dim, B = 0, other bias shapes) goes through
+  ;; jagged_to_padded/padded_to_jagged. Host offsets with a segment longer than max_seq_len (truncated by the
+  ;; padded path) or offsets[0] != 0 / offsets[B] != L also take the padded path. For daemon or lazy offsets
+  ;; the no-bias fused result is multiplied by the truncation row mask (exact padded semantics, causal rows
+  ;; below max_seq_len never see truncated keys); with a bias the fused op fails closed on such offsets.
+  ;; CR1-W7 end
   (def hstu-jagged-forward ((cfg HstuCfg) (params (map str ten/Tensor)) (prefix str)
                             (jagged-x ten/Tensor) (offsets ten/Tensor)
                             (rel-bias-opt (? ten/Tensor)) (attn-mask-opt (? ten/Tensor))) -> ten/Tensor
@@ -1488,10 +1551,15 @@
            ;; CR1-W7 begin
            (bsz (if (fx= (ten/tensor-rank offsets) 1) (fx- (car (ten/tensor-shape offsets)) 1) 0))
            (fast-bias (if (null rel-bias-opt) nil
-                        (hstu-fast-bias rel-bias-opt bsz (hstucfg-num-heads cfg) ml))))
-      (if (and (not (null (validate-hstu-cfg cfg)))
-               (hstu-jagged-fast-p cfg jagged-x offsets rel-bias-opt fast-bias attn-mask-opt))
-        (hstu-jagged-stack-loop cfg params prefix 0 (hstucfg-num-layers cfg) jagged-x offsets fast-bias)
+                        (hstu-fast-bias rel-bias-opt bsz (hstucfg-num-heads cfg) ml)))
+           (fast-p (and (not (null (validate-hstu-cfg cfg)))
+                        (hstu-jagged-fast-p cfg jagged-x offsets rel-bias-opt fast-bias attn-mask-opt)))
+           (hmax (if fast-p (hstu-host-offsets-max offsets l ml) 0)))
+      (if (and fast-p (fx<= hmax ml))
+        (let ((y (hstu-jagged-stack-loop cfg params prefix 0 (hstucfg-num-layers cfg) jagged-x offsets fast-bias)))
+          (if (and (null fast-bias) (fx< hmax 0))
+            (ops/t-mul y (hstu-jagged-trunc-mask offsets l ml))
+            y))
         ;; CR1-W7 end
         (let* ((padded (ops/t-jagged-to-padded jagged-x offsets ml 0.0))
                (out-pad (hstu-stack-fwd cfg params prefix padded rel-bias-opt attn-mask-opt)))

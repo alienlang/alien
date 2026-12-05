@@ -159,6 +159,8 @@
     (cons (list (cat pfx (car ks)) 'f32 (ten/tensor-shape (get m (car ks)))) (specs-of m (cdr ks) pfx))))
 
 ;; One BCE + AdamW train step on (ids offs labels bias . p ++ m ++ v): returns loss, p', m', v'.
+;; The AdamW step count is a trace-time constant (0) of the compiled PLAN, so every replay applies the
+;; step-1 bias correction (PyTorch increments it); cost is identical and parity is checked after step 1.
 (def- train-step ((cfg rec/HstuCfg) (ks (list str)) (xs (list ten/Tensor))) -> (list ten/Tensor)
   (let* ((n (length ks))
          (ids (at xs 0)) (offs (at xs 1)) (labels (at xs 2)) (bias (at xs 3))
