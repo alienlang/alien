@@ -11554,6 +11554,7 @@ function xaAirRtPalLibRoutines() {
       [
         sym("impl"),
         [sym("static"), [sym("ret"), -1n]],
+        [sym("acr-lib"), [sym("tailcall"), "rt_acr_lib_init_rollback", sym("itc")]],
         [
           sym("portable"),
           [
