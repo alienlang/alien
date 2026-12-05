@@ -73,6 +73,8 @@
  *     identity x * sigmoid(2z), so very negative finite inputs return a tiny value
  *     (or -0) where the primitives return exactly -0 (difference < 1e-30).
  *   - silu(+-Inf) takes the EW_UNARY silu limits (+Inf, 0); dsilu(+-Inf) is 1 / 0.
+ *     Finite gates below -87, where the AVX-512 sigmoid saturates, keep their tiny
+ *     nonzero silu and dsilu (as EW_UNARY silu does) in every build.
  *   - Intentional difference: causal SDPA with Sk < Sq gives query rows that see
  *     no key an all-zero output (and zero gradient); the portable t-causal-sdpa
  *     only accepts Sq == Sk, where every row sees at least one key.
@@ -440,6 +442,14 @@ static inline double rt_cfo_dsilu_d(double g) {
     if (isinf(g)) return g > 0.0 ? 1.0 : 0.0;
     double s = rt_cfo_sigmoid_d(g);
     return s * (1.0 + g * (1.0 - s));
+}
+
+/* Portable f32 SwiGLU element i for rt_cfo_swiglu_k's mode: silu or dsilu in f64, one rounding to
+ * f32, then the f32 products. The AVX-512 path reuses it for gates below -87 so both builds agree. */
+static inline float rt_cfo_swiglu1_f32(int mode, const float *g, const float *u, const float *d, int64_t i) {
+    if (mode == 0) return (float)rt_cfo_silu_d((double)g[i]) * u[i];
+    if (mode == 1) return (d[i] * u[i]) * (float)rt_cfo_dsilu_d((double)g[i]);
+    return d[i] * (float)rt_cfo_silu_d((double)g[i]);
 }
 
 static inline double rt_cfo_gelu_tanh_d(double x) {
@@ -815,14 +825,21 @@ static void rt_cfo_swiglu_k(const RtCfoArgs *a, int tid, int64_t i0, int64_t i1)
                 __m512 other = _mm512_maskz_loadu_ps(k, mode == 0 ? u + i : d + i);
                 r = mode == 0 ? _mm512_mul_ps(si, other) : _mm512_mul_ps(other, si);
             }
+            /* The vector sigmoid saturates to exactly 0 for gates below -87, but silu and dsilu are
+             * still tiny nonzero values there, which a large up or dout scales back into range (and
+             * an infinite one turns into -+Inf, not NaN). Like the EW_UNARY silu fallback, those rare
+             * lanes take the portable formula, so AVX-512 and -mno-avx512f builds agree exactly. */
+            if (__builtin_expect(gneg != 0, 0)) {
+                float lane[16];
+                _mm512_storeu_ps(lane, r);
+                for (int j = 0; j < 16; ++j)
+                    if ((gneg >> j) & 1u) lane[j] = rt_cfo_swiglu1_f32(mode, g, u, d, i + j);
+                r = _mm512_loadu_ps(lane);
+            }
             _mm512_mask_storeu_ps(o + i, k, r);
         }
 #else
-        for (int64_t i = i0; i < i1; ++i) {
-            if (mode == 0) o[i] = (float)rt_cfo_silu_d((double)g[i]) * u[i];
-            else if (mode == 1) o[i] = (d[i] * u[i]) * (float)rt_cfo_dsilu_d((double)g[i]);
-            else o[i] = d[i] * (float)rt_cfo_silu_d((double)g[i]);
-        }
+        for (int64_t i = i0; i < i1; ++i) o[i] = rt_cfo_swiglu1_f32(mode, g, u, d, i);
 #endif
     } else {
         const double *g = (const double *)a->x, *u = (const double *)a->w, *d = (const double *)a->y;
