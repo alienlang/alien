@@ -693,6 +693,8 @@ def xa_air_cap_bit(name: str) -> int:
         return 256
     elif al_equal(name, "ffi"):
         return 512
+    elif al_equal(name, "io+ffi"):
+        return 513
     else:
         return 0
 

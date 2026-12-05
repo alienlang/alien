@@ -6899,16 +6899,20 @@
 (def xa-air-rt-pal-data-label-set (ds m)
   (if (null ds) m (xa-air-rt-pal-data-label-set (cdr ds) (xa-sb-put (nth 1 (car ds)) t m))))
 
-;; Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
-;; strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
-;; references them, so they never enter a static binary.
-(def xa-air-rt-drop-pal-data (forms pal-m acc)
+;; Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) needed by zero-libc raw-buffer builtins.
+(def xa-air-rt-pal-ffi-str-p (nm)
+  (and (fx>= (len nm) 9) (equal (sub nm 0 9) "rt_d_ffi_")))
+
+;; Drops PAL-only data forms (--lib lifecycle, thread state, Darwin futex table, and unused FFI strings) on static
+;; targets; retains `rt_d_ffi_*` error strings when `keep-ffi` is non-nil (static binary uses `ffi-*`/`sys-fd-*-ptr`).
+(def xa-air-rt-drop-pal-data (forms pal-m keep-ffi acc)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
-      (xa-air-rt-drop-pal-data (cdr forms) pal-m
+      (xa-air-rt-drop-pal-data (cdr forms) pal-m keep-ffi
         (if (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "data") (pairp (cdr f)) (stringp (nth 1 f))
-                 (xa-sb-has-p (nth 1 f) pal-m))
+                 (xa-sb-has-p (nth 1 f) pal-m)
+                 (not (and keep-ffi (xa-air-rt-pal-ffi-str-p (nth 1 f)))))
           acc
           (cons f acc))))))
 
@@ -6938,7 +6942,8 @@
                     (xa-air-rt-raw-worklist wl0 (map) alias-m body-m target bclo-tbl)))
          (kept-forms0 (xa-air-rt-raw-filter-forms forms visited nil))
          (kept-forms (if (xa-air-rt-static-target-p target)
-                       (xa-air-rt-drop-pal-data kept-forms0 (xa-air-rt-pal-data-label-set (xa-air-rt-pal-data) (map)) nil)
+                       (xa-air-rt-drop-pal-data kept-forms0 (xa-air-rt-pal-data-label-set (xa-air-rt-pal-data) (map))
+                         (not (null (xa-sb-get "rt_ffi_trap_msg" visited))) nil)
                        kept-forms0))
          (dr (xa-air-rt-split-mod-items kept-forms nil nil)))
     (list (if trim-data (xa-air-rt-raw-live-data (car dr) visited nil) (car dr)) (cdr dr) sigs lbl-map)))

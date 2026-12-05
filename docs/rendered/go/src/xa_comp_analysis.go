@@ -1237,6 +1237,10 @@ func xaBuiltinInfoFfi(name any) any {
 		return []any{2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"}
 	} else if alEqual(name, "ffi-write-f64") {
 		return []any{3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"}
+	} else if alEqual(name, "ffi-alloc-buf") {
+		return []any{1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"}
+	} else if alEqual(name, "ffi-free-buf") {
+		return []any{2, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"}
 	} else {
 		return nil
 	}
@@ -1452,6 +1456,16 @@ func xaBuiltinInfoSy(name any) any {
 		return []any{1, "rt_b_sys_readdir", "rt_clo_sys_readdir"}
 	} else if alEqual(name, "sys-exec") {
 		return []any{2, "rt_b_sys_exec", "rt_clo_sys_exec"}
+	} else if alEqual(name, "sys-fd-read-ptr") {
+		return []any{3, "rt_b_sys_fd_read_ptr", "rt_clo_sys_fd_read_ptr"}
+	} else if alEqual(name, "sys-fd-read-exact-ptr") {
+		return []any{3, "rt_b_sys_fd_read_exact_ptr", "rt_clo_sys_fd_read_exact_ptr"}
+	} else if alEqual(name, "sys-fd-write-ptr") {
+		return []any{3, "rt_b_sys_fd_write_ptr", "rt_clo_sys_fd_write_ptr"}
+	} else if alEqual(name, "sys-fd-read-bytes") {
+		return []any{2, "rt_b_sys_fd_read_bytes", "rt_clo_sys_fd_read_bytes"}
+	} else if alEqual(name, "sys-fd-write-bytes") {
+		return []any{4, "rt_b_sys_fd_write_bytes", "rt_clo_sys_fd_write_bytes"}
 	} else {
 		return nil
 	}
@@ -3702,6 +3716,7 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			"i32-vec-len",
 			"u8-vec-len",
 			"u8-vec-sum",
+			"ffi-alloc-buf",
 		)) {
 			return 1
 		} else {
@@ -3735,7 +3750,22 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			return 0
 		}
 	} else if alEqual(argc, 3) {
-		if alTruthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes")) {
+		if alTruthy(xaStrIn(
+			hname,
+			"string-find",
+			"bytes-find-byte",
+			"u8-vec-find",
+			"ffi-write-bytes",
+			"sys-fd-read-ptr",
+			"sys-fd-read-exact-ptr",
+			"sys-fd-write-ptr",
+		)) {
+			return 1
+		} else {
+			return 0
+		}
+	} else if alEqual(argc, 4) {
+		if alEqual(hname, "sys-fd-write-bytes") {
 			return 1
 		} else {
 			return 0
@@ -3892,7 +3922,8 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				(alEqual(argc, 3) && alEqual(hname, "i32-vec-set"))) {
 				return "i32-vec"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "u8-vec-from-list")) ||
-				(alEqual(argc, 2) && alTruthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes"))) ||
+				(alEqual(argc, 2) &&
+					alTruthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) ||
 				(alEqual(argc, 3) && alEqual(hname, "u8-vec-set"))) {
 				return "u8-vec"
 			} else if (alEqual(argc, 2) && alEqual(hname, "ffi-read-cstr")) {
@@ -22328,7 +22359,9 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "ffi-read-i64") ||
 				alEqual(nm, "ffi-write-i64") ||
 				alEqual(nm, "ffi-read-f64") ||
-				alEqual(nm, "ffi-write-f64")) {
+				alEqual(nm, "ffi-write-f64") ||
+				alEqual(nm, "ffi-alloc-buf") ||
+				alEqual(nm, "ffi-free-buf")) {
 				return "ffi"
 			} else {
 				return nil
@@ -22373,8 +22406,15 @@ func xaOpRequiredCap(hname0 any) any {
 				return nil
 			}
 		case 115:
-			if (alEqual(nm, "sys-argv") || alEqual(nm, "sys-time-ns")) {
+			if (alEqual(nm, "sys-argv") ||
+				alEqual(nm, "sys-time-ns") ||
+				alEqual(nm, "sys-fd-read-bytes") ||
+				alEqual(nm, "sys-fd-write-bytes")) {
 				return "io"
+			} else if (alEqual(nm, "sys-fd-read-ptr") ||
+				alEqual(nm, "sys-fd-read-exact-ptr") ||
+				alEqual(nm, "sys-fd-write-ptr")) {
+				return "io+ffi"
 			} else if (alEqual(nm, "sys-stat") ||
 				alEqual(nm, "sys-readdir") ||
 				alEqual(nm, "sys-lstat") ||
@@ -22454,6 +22494,8 @@ func xaCapAllowedP(reqcap string, allowedList XaCompAnaStrList) bool {
 		return alOr(xaStrInListP("fs", allowedList), func() any { return xaStrInListP("fs-rw", allowedList) })
 	} else if alEqual(reqcap, "fs-rw") {
 		return xaStrInListP("fs", allowedList)
+	} else if alEqual(reqcap, "io+ffi") {
+		return alAnd(xaStrInListP("io", allowedList), func() any { return xaStrInListP("ffi", allowedList) })
 	} else {
 		return alAnd(
 			alEqual(reqcap, "fs"),
@@ -22769,16 +22811,10 @@ func xaCapsFromDenyMask(denyMask any) any {
 	return xaMaskToCaps((1023 & (1023 ^ denyMask)))
 }
 
-// Return the capability deny mask enforced on mod: the target's mask, plus ffi (bit 9, 512) for every build that is
-// not a relocatable --out-obj (static ELF binaries contain no C ABI). `fxor` is Alien's bitwise inclusive OR
-// (`fxxor` is exclusive OR), so bit 9 is set whether or not the target already denies it.
+// Return the target-level capability deny mask enforced on mod. Static zero-libc ELF builds allow PAL-backed
+// `!ffi` raw-buffer/FD builtins (while `extern-c` / `export-c` remain strictly gated on `--out-obj` / `--lib`).
 func xaCapsEffDenyMask(mod any) any {
-	denyMask := xaTgtCapsDeny(xaCmodTargetDesc(mod))
-	if alTruthy(xaCmodOutObjP(mod)) {
-		return denyMask
-	} else {
-		return (denyMask | 512)
-	}
+	return xaTgtCapsDeny(xaCmodTargetDesc(mod))
 }
 
 // Module-level static `--caps`, target-denied capability, and FFI validation gate. Target denial walks every function
@@ -53930,6 +53966,7 @@ func xaCapOneMask(c any) any {
 		"try"(128),
 		"dyn"(256),
 		"ffi"(512),
+		"io+ffi"(513),
 		t(0),
 	)
 }
