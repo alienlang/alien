@@ -284,6 +284,30 @@
                 "max 16")))
     s21))
 
+;; Check that only statically proven callback values can cross a typed C function-pointer boundary.
+(def fv2-test-callback-flow (st) (!io !try !dyn)
+  (let* ((src (fv2-cb-prelude))
+         (good "(ffi-callback add2 ((a i64) (b i64)) -> i64)")
+         (other "(ffi-callback mul2 ((a i64) (b i64)) -> i64)")
+         (bad "(ffi-callback add2 ((a i64) (b i64)) -> i32)")
+         (unknown "ffi-callback passed to c-fn parameter must be statically known on every path")
+         (s1 (fv2-expect-ok st "if and exhaustive cond prove all callback arms through let* aliases"
+               (lambda () (fv2-analyze (cat src "(def run (flag) !ffi (let* ((cb (if flag " good " " other ")) (alias cb)) (c-apply (cond (flag alias) (t " good ")) 1 2)))") nil "x86-64-linux" t))))
+         (s2 (fv2-expect-err s1 "reject mismatched callback inside if"
+               (lambda () (fv2-analyze (cat src "(def run (flag) !ffi (c-apply (if flag " bad " 0) 1 2))") nil "x86-64-linux" t)) unknown))
+         (s3 (fv2-expect-err s2 "reject mixed signatures inside cond even when let-bound"
+               (lambda () (fv2-analyze (cat src "(def run (flag) !ffi (let ((cb (cond (flag " good ") (t " bad ")))) (c-apply cb 1 2)))") nil "x86-64-linux" t)) unknown))
+         (s4 (fv2-expect-err s3 "reject non-exhaustive cond producing a callback"
+               (lambda () (fv2-analyze (cat src "(def run (flag) !ffi (c-apply (cond (flag " good ")) 1 2))") nil "x86-64-linux" t)) unknown))
+         (s5 (fv2-expect-err s4 "reject unknown function parameter even without any ffi-callback forms"
+               (lambda () (fv2-analyze (cat src "(def run (cb) !ffi (c-apply cb 1 2))") nil "x86-64-linux" t)) unknown))
+         (s6 (fv2-expect-err s5 "reject an unknown function result, even from a callback factory"
+               (lambda () (fv2-analyze (cat src "(def make-cb () !ffi " good ") (def run () !ffi (c-apply (make-cb) 1 2))") nil "x86-64-linux" t)) unknown))
+         (s7 (fv2-expect-err s6 "reject indirect calls to extern-c with c-fn parameters"
+               (lambda () (fv2-analyze (cat src "(def run () !ffi (funcall c-apply " good " 1 2))") nil "x86-64-linux" t)) "requires a direct call")))
+    (fv2-expect-ok s7 "let* initializers see aliases before later bindings shadow them"
+      (lambda () (fv2-analyze (cat src "(def run () !ffi (let* ((cb " good ") (r (c-apply cb 1 2)) (cb 0)) r))") nil "x86-64-linux" t)))))
+
 ;; Group 4: AIR lowering emits `l.sym.addr` of the callback label boxed as c-ptr and passes the privileged verifier.
 (def fv2-test-lowering (st) (!io !try !dyn)
   (let* ((src (cat (fv2-cb-prelude)
@@ -522,7 +546,7 @@
          (_p (print "=== FFI v2 frontend / classifier / lowering / header / tools suite ==="))
          (s1 (fv2-test-classify (fv2-st0)))
          (s2 (fv2-test-parse s1))
-         (s3 (fv2-test-analysis s2))
+         (s3 (fv2-test-callback-flow (fv2-test-analysis s2)))
          (s4 (fv2-test-lowering s3))
          (s5 (fv2-test-header s4 tmp))
          (s6 (fv2-test-fmt s5 tmp))
