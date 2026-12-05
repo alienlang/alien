@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1090 fns, 0 structs | 35 effectful]
+// [Alien pure view (ts) | 1094 fns, 0 structs | 35 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -21576,6 +21576,22 @@ export function xanT9cDropPat(pat: unknown, env: unknown): unknown {
 }
 
 /**
+ * Give every symbol a match pattern may bind the scrutinee's type-variable tags (or forget it when the scrutinee
+ * carries none), so a value destructured out of a tagged scrutinee keeps every constraint the scrutinee carries.
+ */
+export function xanT9cTagPat(pat: unknown, tags: unknown, env: unknown): unknown {
+  if ((tags === null)) {
+    return xanT9cDropPat(pat, env);
+  } else if (pairp(pat)) {
+    return xanT9cTagPat(tail(pat), tags, xanT9cTagPat(head(pat), tags, env));
+  } else if ((symbolp(pat) && (!(pat === null)) && (!(al_eq(pat, true))))) {
+    return mapPut(env, xanT9cLc(pat), tags);
+  } else {
+    return env;
+  }
+}
+
+/**
  * A local binder may never shadow a trait method or constrained generic name: the call head would then be
  * rewritten to a monomorphic target the binder was meant to hide.
  */
@@ -21731,17 +21747,30 @@ export function xanT9cTvsItems(es: unknown, tvenv: unknown, gt: unknown, acc: un
   }
 }
 
-/** Union of type-variable tags produced across every clause body of a `cond` expression. */
+/**
+ * Union of the tags of every element of a form that is not a proper list with a symbol head (a call through a
+ * computed head such as `((lambda (w) w) x)`, or an improper list), walked to its final cdr.
+ */
+export function xanT9cTvsTree(e: unknown, tvenv: unknown, gt: unknown, acc: unknown): unknown {
+  if (pairp(e)) {
+    return xanT9cTvsTree(tail(e), tvenv, gt, xanT9cTvsUnion(xanT9cTvsOf(head(e), tvenv, gt), acc));
+  } else if ((e === null)) {
+    return acc;
+  } else {
+    return xanT9cTvsUnion(xanT9cTvsOf(e, tvenv, gt), acc);
+  }
+}
+
+/**
+ * Union of type-variable tags produced across every clause of a `cond` expression: a clause's final body form, or
+ * the test itself for a body-less clause, which returns the test's own value.
+ */
 export function xanT9cTvsCond(cls: unknown, tvenv: unknown, gt: unknown, acc: unknown): unknown {
   if ((cls === null)) {
     return acc;
   } else {
     const c = head(cls);
-    return xanT9cTvsCond(tail(cls), tvenv, gt, (
-      (pairp(c) && al_truthy(xanProperListP(c)) && pairp(tail(c)))
-        ? xanT9cTvsUnion(xanT9cTvsOf(xanT9cLastExpr(tail(c)), tvenv, gt), acc)
-        : acc
-    ));
+    return xanT9cTvsCond(tail(cls), tvenv, gt, ((!(pairp(c) && al_truthy(xanProperListP(c)))) ? acc : ((tail(c) === null) ? xanT9cTvsUnion(xanT9cTvsOf(head(c), tvenv, gt), acc) : xanT9cTvsUnion(xanT9cTvsOf(xanT9cLastExpr(tail(c)), tvenv, gt), acc))));
   }
 }
 
@@ -21759,16 +21788,19 @@ export function xanT9cTvsCase(cls: unknown, tvenv: unknown, gt: unknown, acc: un
   }
 }
 
-/** Union of type-variable tags produced across every arm body of a `match` expression. */
-export function xanT9cTvsMatch(cls: unknown, tvenv: unknown, gt: unknown, acc: unknown): unknown {
+/**
+ * Union of type-variable tags produced across every arm body of a `match` (or `recv-match`) expression, each arm read
+ * with its pattern binders carrying the scrutinee's tags `stags` (none for a received message).
+ */
+export function xanT9cTvsMatch(cls: unknown, stags: unknown, tvenv: unknown, gt: unknown, acc: unknown): unknown {
   if ((cls === null)) {
     return acc;
   } else {
     const c = head(cls);
-    return xanT9cTvsMatch(tail(cls), tvenv, gt, (
+    return xanT9cTvsMatch(tail(cls), stags, tvenv, gt, (
       (pairp(c) && al_truthy(xanProperListP(c)) && pairp(tail(c)))
         ? (() => {
-          const ntv = xanT9cDropPat(head(c), tvenv);
+          const ntv = xanT9cTagPat(head(c), stags, tvenv);
           return xanT9cTvsUnion(xanT9cTvsOf(xanT9cLastExpr(tail(c)), ntv, gt), acc);
         })()
         : acc
@@ -21794,16 +21826,24 @@ export function xanT9cTvsGenRet(ps: unknown, args: unknown, gtvs: unknown, tvenv
 }
 
 /**
- * Compute all caller type variables an expression can evaluate to, closing constraint-laundering through
- * `if`/`cond`/`let`/`par-let`/`bind`/trait-call/generic-call wrappers.
+ * Compute all caller type variables an expression can evaluate to, closing constraint laundering. Binding forms carry
+ * tags into their binders (`let`/`let*`/`par-let`, `bind`/`mv-let` over any producer, nested non-literal ones
+ * included, `match` binders destructured out of a tagged scrutinee, `lambda` bodies), branching forms union their
+ * arms, and a trait method or generic whose declared result is concrete carries none, nor does a total builtin of any
+ * argument type with a fixed scalar result (`xan-t9c-poly-scalar-builtin-p`). Every other call or form
+ * (containers such as `list`, `vec`, `pvec`, `vec-make`, `vec-set`, `append`, `reverse`, `pvec-push`, `pvec-set`,
+ * accessors, helpers, closures and calls through a computed head) conservatively keeps the union of the tags of all
+ * its subexpressions, so no wrapper can silently drop a constraint.
  */
 export function xanT9cTvsOf(e: unknown, tvenv: unknown, gt: unknown): unknown {
   if (((tvenv === null) || (al_len(tvenv) === 0n))) {
     return null;
   } else if ((symbolp(e) && (!(e === null)))) {
     return al_map_get_or(tvenv, xanT9cLc(e), null);
-  } else if ((!(pairp(e) && al_truthy(xanProperListP(e)) && symbolp(head(e))))) {
+  } else if ((!pairp(e))) {
     return null;
+  } else if ((!(al_truthy(xanProperListP(e)) && symbolp(head(e))))) {
+    return xanT9cTvsTree(e, tvenv, gt, null);
   } else {
     const hd = head(e);
     const hlc = xanT9cLc(head(e));
@@ -21815,8 +21855,10 @@ export function xanT9cTvsOf(e: unknown, tvenv: unknown, gt: unknown): unknown {
       return xanT9cTvsCond(tail(e), tvenv, gt, null);
     } else if ((al_eq(hd, sym("case")) && (xanProperListLen(e) >= 2n))) {
       return xanT9cTvsCase(tail(tail(e)), tvenv, gt, null);
-    } else if (((al_eq(hd, sym("match")) || al_eq(hd, sym("recv-match"))) && (xanProperListLen(e) >= 2n))) {
-      return xanT9cTvsMatch(tail(tail(e)), tvenv, gt, null);
+    } else if ((al_eq(hd, sym("match")) && (xanProperListLen(e) >= 2n))) {
+      return xanT9cTvsMatch(tail(tail(e)), xanT9cTvsOf(head(tail(e)), tvenv, gt), tvenv, gt, null);
+    } else if (al_eq(hd, sym("recv-match"))) {
+      return xanT9cTvsMatch(tail(e), null, tvenv, gt, null);
     } else if (((al_eq(hd, sym("progn")) || al_eq(hd, sym("with-arena"))) && pairp(tail(e)))) {
       return xanT9cTvsOf(xanT9cLastExpr(tail(e)), tvenv, gt);
     } else if (al_eq(hd, sym("values"))) {
@@ -21834,22 +21876,32 @@ export function xanT9cTvsOf(e: unknown, tvenv: unknown, gt: unknown): unknown {
           ? tail(prod)
           : null
       );
-      const ntv = xanT9cTvsBindVals(head(tail(e)), vs, tvenv, xanT9cDropParams(head(tail(e)), tvenv), gt);
+      const base = xanT9cDropParams(head(tail(e)), tvenv);
+      const ntv = (
+        (vs === null)
+          ? xanT9cTvsBindAll(head(tail(e)), xanT9cTvsOf(prod, tvenv, gt), base)
+          : xanT9cTvsBindVals(head(tail(e)), vs, tvenv, base, gt)
+      );
       return xanT9cTvsOf(xanT9cLastExpr(tail(tail(tail(e)))), ntv, gt);
+    } else if ((al_eq(hd, sym("lambda")) &&
+      (xanProperListLen(e) >= 3n) &&
+      al_truthy(xanProperListP(head(tail(e)))))) {
+      return xanT9cTvsOf(xanT9cLastExpr(tail(tail(e))), xanT9cDropParams(head(tail(e)), tvenv), gt);
     } else if (xanT9cGtMmap(gt).has(hlc)) {
       const trec = xanT9cGtTraits(gt).get(xanT9cGtMmap(gt).get(hlc));
       const mrec = xanT9cFindMethod(al_at(trec, 2n), hlc);
-      if (((!(mrec === null)) &&
-        pairp(tail(e)) &&
-        al_equal(xanT9cLc(al_at(mrec, 2n)), xanT9cLc(al_at(trec, 1n))))) {
-        return xanT9cTvsOf(head(tail(e)), tvenv, gt);
-      } else {
+      if (((!(mrec === null)) && (xanT9cTyTvs(al_at(mrec, 2n), [al_at(trec, 1n)], null) === null))) {
         return null;
+      } else {
+        return xanT9cTvsItems(tail(e), tvenv, gt, null);
       }
     } else if (xanT9cGtGmap(gt).has(hlc)) {
       const g = xanT9cGtGmap(gt).get(hlc);
-      const rtvs = xanT9cTyTvs(xanT9cGret(g, xanT9cGtMts(gt)), al_at(g, 2n), null);
-      if ((rtvs === null)) {
+      const gr = xanT9cGret(g, xanT9cGtMts(gt));
+      const rtvs = xanT9cTyTvs(gr, al_at(g, 2n), null);
+      if ((gr === null)) {
+        return xanT9cTvsItems(tail(e), tvenv, gt, null);
+      } else if ((rtvs === null)) {
         return null;
       } else {
         return xanT9cTvsGenRet(al_at(g, 5n), tail(e), rtvs, tvenv, gt, null);
@@ -21862,16 +21914,29 @@ export function xanT9cTvsOf(e: unknown, tvenv: unknown, gt: unknown): unknown {
       } else {
         return xanT9cTvsGenRet(al_at(sig, 1n), tail(e), rtvs, tvenv, gt, null);
       }
-    } else if (((xanProperListLen(e) === 2n) && (al_equal(hlc, "car") || al_equal(hlc, "cdr")))) {
-      return xanT9cTvsOf(head(tail(e)), tvenv, gt);
-    } else if (((xanProperListLen(e) === 3n) && (al_equal(hlc, "at") || al_equal(hlc, "vec-ref")))) {
-      return xanT9cTvsOf(head(tail(e)), tvenv, gt);
-    } else if (((xanProperListLen(e) === 3n) && al_equal(hlc, "cons"))) {
-      return xanT9cTvsUnion(xanT9cTvsOf(nth(1n, e), tvenv, gt), xanT9cTvsOf(nth(2n, e), tvenv, gt));
-    } else {
+    } else if ((al_truthy(xanT9cPolyScalarBuiltinP(hlc)) && (!tvenv.has(hlc)) && (!xanT9cGtRmap(gt).has(hlc)))) {
       return null;
+    } else {
+      return xanT9cTvsItems(e, tvenv, gt, null);
     }
   }
+}
+
+/**
+ * Total builtins that accept a value of any type and return a fixed scalar type, so their result never carries a
+ * caller type variable.
+ */
+export function xanT9cPolyScalarBuiltinP(hlc: unknown): unknown {
+  return (
+    al_equal(hlc, "len") ||
+    (
+      al_equal(hlc, "null") ||
+      (
+        al_equal(hlc, "not") ||
+        (al_equal(hlc, "equal") || (al_equal(hlc, "eq") || al_equal(hlc, "str")))
+      )
+    )
+  );
 }
 
 /** True when every caller type variable in `tvs` declares trait `trlc` in `cmap`. */
@@ -22007,16 +22072,19 @@ export function xanT9cRwLambda(e: unknown, env: unknown, tvenv: unknown, cmap: u
   return xanLetOk((_s(xanT9cCheckShadow(xanT9cParamNames(head(tail(e)), null), gt, ctx)))(tl(xanT9cRwItems(tail(tail(e)), xanT9cParamEnv(head(tail(e)), env, xanT9cGtMts(gt)), xanT9cDropParams(head(tail(e)), tvenv), cmap, gt, ctx, null))), cons(true, cons(head(e), cons(head(tail(e)), tl))));
 }
 
-/** Rewrite each match clause body under an environment with the clause's pattern binders removed. */
-export function xanT9cRwClauses(cs: unknown, env: unknown, tvenv: unknown, cmap: unknown, gt: unknown, ctx: unknown, acc: unknown): unknown {
+/**
+ * Rewrite each match clause body under an environment with the clause's pattern binders removed from the type
+ * environment and given the scrutinee's type-variable tags `stags` (`xan-t9c-tag-pat`).
+ */
+export function xanT9cRwClauses(cs: unknown, stags: unknown, env: unknown, tvenv: unknown, cmap: unknown, gt: unknown, ctx: unknown, acc: unknown): unknown {
   if ((cs === null)) {
     return cons(true, reverse(acc));
   } else {
     const c = head(cs);
     if ((!(pairp(c) && al_truthy(xanProperListP(c))))) {
-      return xanT9cRwClauses(tail(cs), env, tvenv, cmap, gt, ctx, cons(c, acc));
+      return xanT9cRwClauses(tail(cs), stags, env, tvenv, cmap, gt, ctx, cons(c, acc));
     } else {
-      return xanLetOk((_s(xanT9cCheckShadow(xanT9cPatSyms(head(c), null), gt, ctx)))(bod(xanT9cRwItems(tail(c), xanT9cDropPat(head(c), env), xanT9cDropPat(head(c), tvenv), cmap, gt, ctx, null))), xanT9cRwClauses(tail(cs), env, tvenv, cmap, gt, ctx, cons(cons(head(c), bod), acc)));
+      return xanLetOk((_s(xanT9cCheckShadow(xanT9cPatSyms(head(c), null), gt, ctx)))(bod(xanT9cRwItems(tail(c), xanT9cDropPat(head(c), env), xanT9cTagPat(head(c), stags, tvenv), cmap, gt, ctx, null))), xanT9cRwClauses(tail(cs), stags, env, tvenv, cmap, gt, ctx, cons(cons(head(c), bod), acc)));
     }
   }
 }
@@ -22040,9 +22108,9 @@ export function xanT9cRwCase(e: unknown, env: unknown, tvenv: unknown, cmap: unk
   return xanLetOk((sc(xanT9cRw(head(tail(e)), env, tvenv, cmap, gt, ctx)))(cs(xanT9cRwCaseClauses(tail(tail(e)), env, tvenv, cmap, gt, ctx, null))), cons(true, cons(head(e), cons(sc, cs))));
 }
 
-/** Rewrite a match form, keeping its patterns verbatim. */
+/** Rewrite a match form, keeping its patterns verbatim; a `match` arm's binders carry the scrutinee's tags. */
 export function xanT9cRwMatch(e: unknown, env: unknown, tvenv: unknown, cmap: unknown, gt: unknown, ctx: unknown): unknown {
-  return xanLetOk((sc(xanT9cRw(head(tail(e)), env, tvenv, cmap, gt, ctx)))(cs(xanT9cRwClauses(tail(tail(e)), env, tvenv, cmap, gt, ctx, null))), cons(true, cons(head(e), cons(sc, cs))));
+  return xanLetOk((sc(xanT9cRw(head(tail(e)), env, tvenv, cmap, gt, ctx)))(cs(xanT9cRwClauses(tail(tail(e)), (al_eq(head(e), sym("match")) ? xanT9cTvsOf(head(tail(e)), tvenv, gt) : null), env, tvenv, cmap, gt, ctx, null))), cons(true, cons(head(e), cons(sc, cs))));
 }
 
 /** Resolve a trait method call to its lowered impl function, failing closed on arity, constraint, and impl gaps. */
@@ -22084,7 +22152,10 @@ export function xanT9cCheckRecvArgs(ps: unknown, args: unknown, tvlc: unknown, r
     return xanErrCat("Unconstrained trait method call: ", what);
   } else if ((!(al_truthy((() => {
     const aty = xanT9cTypeof(head(args), env, gt);
-    return (al_bool((!(aty === null))) && al_equal(xanT9cLc(aty), xanT9cLc(rty)));
+    return (
+      (al_bool((!(aty === null))) && al_equal(xanT9cLc(aty), xanT9cLc(rty))) ||
+      (al_bool((head(args) === null)) && al_equal(xanT9cLc(rty), "bool"))
+    );
   })())))) {
     return xanErrCat("Inconsistent receiver types in trait method call ", what);
   } else {
@@ -24849,12 +24920,76 @@ export function xanStT9cTraitsConstrainedGenerics(): unknown {
     )
   ];
   const eqFail = xanStEquivSuiteFail(eqGood, eqBad, "eq", "an invalid T9C equivalence was unexpectedly accepted", 1n);
+  const sink = (ordPlain + shPlain + " (def (fl (a Ord)) ((xs (list a)) (n a)) -> i64 (cmp n n))" + " (def (fv (a Ord)) ((xs (vec a)) (n a)) -> i64 (cmp n n))" + " (def (fp (a Ord)) ((xs (pvec a)) (n a)) -> i64 (cmp n n))");
+  const lstTop = " (def top ((w (list i64))) -> i64 (bad w))";
+  const ordb2 = (ordPlain + " (impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if x 1 0)))" + shPlain);
+  const launderSrcs = [
+    (sink + " (def (bad (b Sh)) ((x b)) -> i64 (ensures (= result 0))" + " (let (((u b) (bind ((y b)) (if t (values x) (values x)) y))) (cmp u u))) (def top () -> i64 (bad 5))"),
+    (sink + " (def (bad (b Sh)) ((v (list b))) -> i64" + " (fl (bind ((y (list b))) (if t (values v) (values v)) y) 5))" + lstTop),
+    (sink + " (def (bad (b Sh)) ((x b)) -> i64 (fl (list x) 5)) (def top () -> i64 (bad 5))"),
+    (sink + " (def (bad (b Sh)) ((x b)) -> i64 (fv (vec x x) 5)) (def top () -> i64 (bad 5))"),
+    (sink + " (def (bad (b Sh)) ((x b)) -> i64 (let ((l (list x))) (fl l 5))) (def top () -> i64 (bad 5))"),
+    (sink + " (def (bad (b Sh)) ((x b)) -> i64 (fp (pvec x) 5)) (def top () -> i64 (bad 5))"),
+    (sink + " (def (bad (b Sh)) ((x b)) -> i64 (fv (vec-make 2 x) 5)) (def top () -> i64 (bad 5))"),
+    (sink + " (def (bad (b Sh)) ((x b) (v (vec b))) -> i64 (fv (vec-set v 0 x) 5))" + " (def top ((w (vec i64))) -> i64 (bad 5 w))"),
+    (sink + " (def (bad (b Sh)) ((v (list b))) -> i64 (fl (append v v) 5))" + lstTop),
+    (sink + " (def (bad (b Sh)) ((v (list b))) -> i64 (fl (reverse v) 5))" + lstTop),
+    (sink + " (def (bad (b Sh)) ((x b) (pv (pvec b))) -> i64 (fp (pvec-push pv x) 5))" + " (def top ((w (pvec i64))) -> i64 (bad 5 w))"),
+    (sink + " (def (bad (b Sh)) ((x b) (pv (pvec b))) -> i64 (fp (pvec-set pv 0 x) 5))" + " (def top ((w (pvec i64))) -> i64 (bad 5 w))"),
+    (sink + " (def (bad (b Sh)) ((v (list b))) -> i64 (fl (if t v) 5))" + lstTop),
+    (sink + " (def (bad (b Sh)) ((v (list b))) -> i64 (fl (and t v) 5))" + lstTop),
+    (sink + " (def (bad (b Sh)) ((v (list b))) -> i64 (match v (z (fl z 5))))" + lstTop),
+    (sink + " (def (bad (b Sh)) ((x b)) -> i64 (cmp (fx+ x 1) 0)) (def top () -> i64 (bad 5))"),
+    (sink + " (def (bad (b Sh)) ((x b)) -> i64 (cmp (string-length x) 0)) (def top () -> i64 (bad 5))"),
+    (sink + " (def (bad (b Sh)) ((x b)) -> i64 (cmp (char-code x) 0)) (def top () -> i64 (bad 5))"),
+    (sink + " (def len ((x any)) -> any x) (def (bad (b Sh)) ((x b)) -> i64 (cmp (len x) 0))" + " (def top () -> i64 (bad 5))"),
+    (sink + " (def (bad (b Sh)) ((x b)) -> i64 (let ((len (lambda (q) x))) (cmp (len 1) 0)))" + " (def top () -> i64 (bad 5))")
+  ];
+  const launderR = xanStAllRejectedWith(launderSrcs, "Unconstrained", 0n);
+  const launderOkR = xanStAllRejectedNot([
+    (sink + " (def (good (b Ord)) ((x b)) -> i64 (fl (list x) x)) (def top () -> i64 (good 5))"),
+    (sink + " (def (good (b Ord Sh)) ((x b) (v (list b))) -> i64 (+ (fl (cons x v) x) (shw x)))" + " (def top ((w (list i64))) -> i64 (good 5 w))"),
+    (sink + " (def (good (b Ord)) ((x b)) -> i64" + " (let (((u b) (bind ((y b)) (if t (values x) (values x)) y))) (cmp u u))) (def top () -> i64 (good 5))"),
+    (ordb2 + " (def (good (b Sh)) ((xs (list b))) -> i64 (cmp (len xs) 0))" + " (def top ((w (list i64))) -> i64 (good w))"),
+    (ordb2 + " (def (good (b Sh)) ((x b) (y b)) -> i64 (+ (cmp (equal x y) t) (cmp (eq x y) t)))" + " (def top () -> i64 (good 1 2))"),
+    (ordb2 + " (def (good (b Sh)) ((xs (list b))) -> i64 (cmp (null xs) nil))" + " (def top ((w (list i64))) -> i64 (good w))")
+  ], 0n);
   const ok = (
     al_truthy(head(okR))
-      ? (al_truthy(head(strR)) ? (al_truthy(head(badR)) ? al_bool((eqFail === null)) : null) : null)
+      ? (
+        al_truthy(head(strR))
+          ? (
+            al_truthy(head(badR))
+              ? ((eqFail === null) ? (al_truthy(head(launderR)) ? head(launderOkR) : null) : null)
+              : null
+          )
+          : null
+      )
       : null
   );
-  return xanStReport("t9c-traits-constrained-generics", ok, (al_truthy(ok) ? ("positive=ok defuns=" + al_str(al_at(tail(okR), 0n)) + " kernel_certs=" + al_str(al_at(tail(okR), 4n)) + " struct_adt_container_positive=ok defuns=" + al_str(al_at(tail(strR), 0n)) + " kernel_certs=" + al_str(al_at(tail(strR), 4n)) + " " + xanStRejCount(badR, badSrcs) + xanStEquivCounts(eqGood, eqBad)) : ((head(okR) === null) ? ("positive suite failed: " + al_str(tail(okR))) : ((head(strR) === null) ? ("struct/ADT/container suite failed: " + al_str(tail(strR))) : ((head(badR) === null) ? tail(badR) : eqFail)))));
+  return xanStReport("t9c-traits-constrained-generics", ok, (al_truthy(ok) ? ("positive=ok defuns=" + al_str(al_at(tail(okR), 0n)) + " kernel_certs=" + al_str(al_at(tail(okR), 4n)) + " struct_adt_container_positive=ok defuns=" + al_str(al_at(tail(strR), 0n)) + " kernel_certs=" + al_str(al_at(tail(strR), 4n)) + " " + xanStRejCount(badR, badSrcs) + xanStEquivCounts(eqGood, eqBad) + " launder_rejected=" + al_str(tail(launderR)) + "/" + al_str(xanProperListLen(launderSrcs)) + " launder_controls_ok=" + al_str(tail(launderOkR)) + "/6") : ((head(okR) === null) ? ("positive suite failed: " + al_str(tail(okR))) : ((head(strR) === null) ? ("struct/ADT/container suite failed: " + al_str(tail(strR))) : ((head(badR) === null) ? tail(badR) : ((head(launderR) === null) ? tail(launderR) : ((head(launderOkR) === null) ? tail(launderOkR) : eqFail)))))));
+}
+
+/**
+ * Assert that every source is rejected by the verifier with an error message containing `token`, so a case refused
+ * for an unrelated reason (an unmodelled op checked later, say) cannot pass for the property under test.
+ */
+export function xanStAllRejectedWith(srcs: XanStrList, token: string, idx: bigint): XanResPair {
+  if ((srcs === null)) {
+    return cons(true, idx);
+  } else {
+    const r = xanVerifySource(head(srcs));
+    if (al_truthy(head(r))) {
+      return cons(null, ("case #" + al_str(idx) + " unexpectedly PASSED: " + head(srcs)));
+    } else if ((stringFind(al_str(tail(r)), token, 0n) < 0n)) {
+      return cons(
+        null,
+        ("case #" + al_str(idx) + " was rejected without '" + token + "' (" + al_str(tail(r)) + "): " + head(srcs))
+      );
+    } else {
+      return xanStAllRejectedWith(tail(srcs), token, al_wrap((idx + 1n)));
+    }
+  }
 }
 
 /** Run --equiv-orig on each (orig-f . opt-f) pair over shared declarations and count the rejected pairs. */

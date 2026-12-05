@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1090 fns, 0 structs | 35 effectful]
+# [Alien pure view (python) | 1094 fns, 0 structs | 35 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -18585,6 +18585,18 @@ def xan_t9c_drop_pat(pat, env):
     else:
         return env
 
+# Give every symbol a match pattern may bind the scrutinee's type-variable tags (or forget it when the scrutinee
+# carries none), so a value destructured out of a tagged scrutinee keeps every constraint the scrutinee carries.
+def xan_t9c_tag_pat(pat, tags, env):
+    if (tags is None):
+        return xan_t9c_drop_pat(pat, env)
+    elif pairp(pat):
+        return xan_t9c_tag_pat(tail(pat), tags, xan_t9c_tag_pat(head(pat), tags, env))
+    elif (symbolp(pat) and (not (pat is None)) and (not al_eq(pat, True))):
+        return map_put(env, xan_t9c_lc(pat), tags)
+    else:
+        return env
+
 # A local binder may never shadow a trait method or constrained generic name: the call head would then be
 # rewritten to a monomorphic target the binder was meant to hide.
 def xan_t9c_check_shadow(names, gt, ctx):
@@ -18712,17 +18724,24 @@ def xan_t9c_tvs_items(es, tvenv, gt, acc):
     else:
         return xan_t9c_tvs_items(tail(es), tvenv, gt, xan_t9c_tvs_union(xan_t9c_tvs_of(head(es), tvenv, gt), acc))
 
-# Union of type-variable tags produced across every clause body of a `cond` expression.
+# Union of the tags of every element of a form that is not a proper list with a symbol head (a call through a
+# computed head such as `((lambda (w) w) x)`, or an improper list), walked to its final cdr.
+def xan_t9c_tvs_tree(e, tvenv, gt, acc):
+    if pairp(e):
+        return xan_t9c_tvs_tree(tail(e), tvenv, gt, xan_t9c_tvs_union(xan_t9c_tvs_of(head(e), tvenv, gt), acc))
+    elif (e is None):
+        return acc
+    else:
+        return xan_t9c_tvs_union(xan_t9c_tvs_of(e, tvenv, gt), acc)
+
+# Union of type-variable tags produced across every clause of a `cond` expression: a clause's final body form, or
+# the test itself for a body-less clause, which returns the test's own value.
 def xan_t9c_tvs_cond(cls, tvenv, gt, acc):
     if (cls is None):
         return acc
     else:
         c = head(cls)
-        return xan_t9c_tvs_cond(tail(cls), tvenv, gt, (
-            xan_t9c_tvs_union(xan_t9c_tvs_of(xan_t9c_last_expr(tail(c)), tvenv, gt), acc)
-            if (pairp(c) and al_truthy(xan_proper_list_p(c)) and pairp(tail(c)))
-            else acc
-        ))
+        return xan_t9c_tvs_cond(tail(cls), tvenv, gt, (acc if (not (pairp(c) and al_truthy(xan_proper_list_p(c)))) else (xan_t9c_tvs_union(xan_t9c_tvs_of(head(c), tvenv, gt), acc) if (tail(c) is None) else xan_t9c_tvs_union(xan_t9c_tvs_of(xan_t9c_last_expr(tail(c)), tvenv, gt), acc))))
 
 # Union of type-variable tags produced across every clause body of a `case` expression.
 def xan_t9c_tvs_case(cls, tvenv, gt, acc):
@@ -18736,17 +18755,18 @@ def xan_t9c_tvs_case(cls, tvenv, gt, acc):
             else acc
         ))
 
-# Union of type-variable tags produced across every arm body of a `match` expression.
-def xan_t9c_tvs_match(cls, tvenv, gt, acc):
+# Union of type-variable tags produced across every arm body of a `match` (or `recv-match`) expression, each arm read
+# with its pattern binders carrying the scrutinee's tags `stags` (none for a received message).
+def xan_t9c_tvs_match(cls, stags, tvenv, gt, acc):
     if (cls is None):
         return acc
     else:
         c = head(cls)
-        return xan_t9c_tvs_match(tail(cls), tvenv, gt, (
+        return xan_t9c_tvs_match(tail(cls), stags, tvenv, gt, (
             (
                 lambda ntv:
                     xan_t9c_tvs_union(xan_t9c_tvs_of(xan_t9c_last_expr(tail(c)), ntv, gt), acc)
-            )(xan_t9c_drop_pat(head(c), tvenv))
+            )(xan_t9c_tag_pat(head(c), stags, tvenv))
             if (pairp(c) and al_truthy(xan_proper_list_p(c)) and pairp(tail(c)))
             else acc
         ))
@@ -18764,15 +18784,23 @@ def xan_t9c_tvs_gen_ret(ps, args, gtvs, tvenv, gt, acc):
             else xan_t9c_tvs_union(xan_t9c_tvs_of(head(args), tvenv, gt), acc)
         ))
 
-# Compute all caller type variables an expression can evaluate to, closing constraint-laundering through
-# `if`/`cond`/`let`/`par-let`/`bind`/trait-call/generic-call wrappers.
+# Compute all caller type variables an expression can evaluate to, closing constraint laundering. Binding forms carry
+# tags into their binders (`let`/`let*`/`par-let`, `bind`/`mv-let` over any producer, nested non-literal ones
+# included, `match` binders destructured out of a tagged scrutinee, `lambda` bodies), branching forms union their
+# arms, and a trait method or generic whose declared result is concrete carries none, nor does a total builtin of any
+# argument type with a fixed scalar result (`xan-t9c-poly-scalar-builtin-p`). Every other call or form
+# (containers such as `list`, `vec`, `pvec`, `vec-make`, `vec-set`, `append`, `reverse`, `pvec-push`, `pvec-set`,
+# accessors, helpers, closures and calls through a computed head) conservatively keeps the union of the tags of all
+# its subexpressions, so no wrapper can silently drop a constraint.
 def xan_t9c_tvs_of(e, tvenv, gt):
     if ((tvenv is None) or al_num_eq(al_len(tvenv), 0)):
         return None
     elif (symbolp(e) and (not (e is None))):
         return al_map_get_or(tvenv, xan_t9c_lc(e), None)
-    elif (not (pairp(e) and al_truthy(xan_proper_list_p(e)) and symbolp(head(e)))):
+    elif (not pairp(e)):
         return None
+    elif (not (al_truthy(xan_proper_list_p(e)) and symbolp(head(e)))):
+        return xan_t9c_tvs_tree(e, tvenv, gt, None)
     else:
         hd = head(e)
         hlc = xan_t9c_lc(head(e))
@@ -18784,8 +18812,10 @@ def xan_t9c_tvs_of(e, tvenv, gt):
             return xan_t9c_tvs_cond(tail(e), tvenv, gt, None)
         elif (al_eq(hd, sym("case")) and (xan_proper_list_len(e) >= 2)):
             return xan_t9c_tvs_case(tail(tail(e)), tvenv, gt, None)
-        elif ((al_eq(hd, sym("match")) or al_eq(hd, sym("recv-match"))) and (xan_proper_list_len(e) >= 2)):
-            return xan_t9c_tvs_match(tail(tail(e)), tvenv, gt, None)
+        elif (al_eq(hd, sym("match")) and (xan_proper_list_len(e) >= 2)):
+            return xan_t9c_tvs_match(tail(tail(e)), xan_t9c_tvs_of(head(tail(e)), tvenv, gt), tvenv, gt, None)
+        elif al_eq(hd, sym("recv-match")):
+            return xan_t9c_tvs_match(tail(e), None, tvenv, gt, None)
         elif ((al_eq(hd, sym("progn")) or al_eq(hd, sym("with-arena"))) and pairp(tail(e))):
             return xan_t9c_tvs_of(xan_t9c_last_expr(tail(e)), tvenv, gt)
         elif al_eq(hd, sym("values")):
@@ -18803,21 +18833,31 @@ def xan_t9c_tvs_of(e, tvenv, gt):
                 if (pairp(prod) and al_truthy(xan_proper_list_p(prod)) and al_eq(head(prod), sym("values")))
                 else None
             )
-            ntv = xan_t9c_tvs_bind_vals(head(tail(e)), vs, tvenv, xan_t9c_drop_params(head(tail(e)), tvenv), gt)
+            base = xan_t9c_drop_params(head(tail(e)), tvenv)
+            ntv = (
+                xan_t9c_tvs_bind_all(head(tail(e)), xan_t9c_tvs_of(prod, tvenv, gt), base)
+                if (vs is None)
+                else xan_t9c_tvs_bind_vals(head(tail(e)), vs, tvenv, base, gt)
+            )
             return xan_t9c_tvs_of(xan_t9c_last_expr(tail(tail(tail(e)))), ntv, gt)
+        elif (al_eq(hd, sym("lambda")) and
+            (xan_proper_list_len(e) >= 3) and
+            al_truthy(xan_proper_list_p(head(tail(e))))):
+            return xan_t9c_tvs_of(xan_t9c_last_expr(tail(tail(e))), xan_t9c_drop_params(head(tail(e)), tvenv), gt)
         elif (hlc in xan_t9c_gt_mmap(gt)):
             trec = xan_t9c_gt_traits(gt).get(xan_t9c_gt_mmap(gt).get(hlc))
             mrec = xan_t9c_find_method(al_at(trec, 2), hlc)
-            if ((not (mrec is None)) and
-                pairp(tail(e)) and
-                al_equal(xan_t9c_lc(al_at(mrec, 2)), xan_t9c_lc(al_at(trec, 1)))):
-                return xan_t9c_tvs_of(head(tail(e)), tvenv, gt)
-            else:
+            if ((not (mrec is None)) and (xan_t9c_ty_tvs(al_at(mrec, 2), [al_at(trec, 1)], None) is None)):
                 return None
+            else:
+                return xan_t9c_tvs_items(tail(e), tvenv, gt, None)
         elif (hlc in xan_t9c_gt_gmap(gt)):
             g = xan_t9c_gt_gmap(gt).get(hlc)
-            rtvs = xan_t9c_ty_tvs(xan_t9c_gret(g, xan_t9c_gt_mts(gt)), al_at(g, 2), None)
-            if (rtvs is None):
+            gr = xan_t9c_gret(g, xan_t9c_gt_mts(gt))
+            rtvs = xan_t9c_ty_tvs(gr, al_at(g, 2), None)
+            if (gr is None):
+                return xan_t9c_tvs_items(tail(e), tvenv, gt, None)
+            elif (rtvs is None):
                 return None
             else:
                 return xan_t9c_tvs_gen_ret(al_at(g, 5), tail(e), rtvs, tvenv, gt, None)
@@ -18828,14 +18868,26 @@ def xan_t9c_tvs_of(e, tvenv, gt):
                 return None
             else:
                 return xan_t9c_tvs_gen_ret(al_at(sig, 1), tail(e), rtvs, tvenv, gt, None)
-        elif (al_num_eq(xan_proper_list_len(e), 2) and (al_equal(hlc, "car") or al_equal(hlc, "cdr"))):
-            return xan_t9c_tvs_of(head(tail(e)), tvenv, gt)
-        elif (al_num_eq(xan_proper_list_len(e), 3) and (al_equal(hlc, "at") or al_equal(hlc, "vec-ref"))):
-            return xan_t9c_tvs_of(head(tail(e)), tvenv, gt)
-        elif (al_num_eq(xan_proper_list_len(e), 3) and al_equal(hlc, "cons")):
-            return xan_t9c_tvs_union(xan_t9c_tvs_of(nth(1, e), tvenv, gt), xan_t9c_tvs_of(nth(2, e), tvenv, gt))
-        else:
+        elif (al_truthy(xan_t9c_poly_scalar_builtin_p(hlc)) and
+            (not (hlc in tvenv)) and
+            (not (hlc in xan_t9c_gt_rmap(gt)))):
             return None
+        else:
+            return xan_t9c_tvs_items(e, tvenv, gt, None)
+
+# Total builtins that accept a value of any type and return a fixed scalar type, so their result never carries a
+# caller type variable.
+def xan_t9c_poly_scalar_builtin_p(hlc):
+    return (
+        al_equal(hlc, "len") or
+        (
+            al_equal(hlc, "null") or
+            (
+                al_equal(hlc, "not") or
+                (al_equal(hlc, "equal") or (al_equal(hlc, "eq") or al_equal(hlc, "str")))
+            )
+        )
+    )
 
 # True when every caller type variable in `tvs` declares trait `trlc` in `cmap`.
 def xan_t9c_tvs_have_trait_p(tvs, trlc, cmap):
@@ -18954,16 +19006,17 @@ def xan_t9c_rw_bind(e, env, tvenv, cmap, gt, ctx):
 def xan_t9c_rw_lambda(e, env, tvenv, cmap, gt, ctx):
     return xan_let_ok((_s(xan_t9c_check_shadow(xan_t9c_param_names(head(tail(e)), None), gt, ctx)))(tl(xan_t9c_rw_items(tail(tail(e)), xan_t9c_param_env(head(tail(e)), env, xan_t9c_gt_mts(gt)), xan_t9c_drop_params(head(tail(e)), tvenv), cmap, gt, ctx, None))), cons(True, cons(head(e), cons(head(tail(e)), tl))))
 
-# Rewrite each match clause body under an environment with the clause's pattern binders removed.
-def xan_t9c_rw_clauses(cs, env, tvenv, cmap, gt, ctx, acc):
+# Rewrite each match clause body under an environment with the clause's pattern binders removed from the type
+# environment and given the scrutinee's type-variable tags `stags` (`xan-t9c-tag-pat`).
+def xan_t9c_rw_clauses(cs, stags, env, tvenv, cmap, gt, ctx, acc):
     if (cs is None):
         return cons(True, reverse(acc))
     else:
         c = head(cs)
         if (not (pairp(c) and al_truthy(xan_proper_list_p(c)))):
-            return xan_t9c_rw_clauses(tail(cs), env, tvenv, cmap, gt, ctx, cons(c, acc))
+            return xan_t9c_rw_clauses(tail(cs), stags, env, tvenv, cmap, gt, ctx, cons(c, acc))
         else:
-            return xan_let_ok((_s(xan_t9c_check_shadow(xan_t9c_pat_syms(head(c), None), gt, ctx)))(bod(xan_t9c_rw_items(tail(c), xan_t9c_drop_pat(head(c), env), xan_t9c_drop_pat(head(c), tvenv), cmap, gt, ctx, None))), xan_t9c_rw_clauses(tail(cs), env, tvenv, cmap, gt, ctx, cons(cons(head(c), bod), acc)))
+            return xan_let_ok((_s(xan_t9c_check_shadow(xan_t9c_pat_syms(head(c), None), gt, ctx)))(bod(xan_t9c_rw_items(tail(c), xan_t9c_drop_pat(head(c), env), xan_t9c_tag_pat(head(c), stags, tvenv), cmap, gt, ctx, None))), xan_t9c_rw_clauses(tail(cs), stags, env, tvenv, cmap, gt, ctx, cons(cons(head(c), bod), acc)))
 
 # Rewrite each case clause body, leaving every clause key untouched: a key is matched literally, never called.
 def xan_t9c_rw_case_clauses(cs, env, tvenv, cmap, gt, ctx, acc):
@@ -18980,9 +19033,9 @@ def xan_t9c_rw_case_clauses(cs, env, tvenv, cmap, gt, ctx, acc):
 def xan_t9c_rw_case(e, env, tvenv, cmap, gt, ctx):
     return xan_let_ok((sc(xan_t9c_rw(head(tail(e)), env, tvenv, cmap, gt, ctx)))(cs(xan_t9c_rw_case_clauses(tail(tail(e)), env, tvenv, cmap, gt, ctx, None))), cons(True, cons(head(e), cons(sc, cs))))
 
-# Rewrite a match form, keeping its patterns verbatim.
+# Rewrite a match form, keeping its patterns verbatim; a `match` arm's binders carry the scrutinee's tags.
 def xan_t9c_rw_match(e, env, tvenv, cmap, gt, ctx):
-    return xan_let_ok((sc(xan_t9c_rw(head(tail(e)), env, tvenv, cmap, gt, ctx)))(cs(xan_t9c_rw_clauses(tail(tail(e)), env, tvenv, cmap, gt, ctx, None))), cons(True, cons(head(e), cons(sc, cs))))
+    return xan_let_ok((sc(xan_t9c_rw(head(tail(e)), env, tvenv, cmap, gt, ctx)))(cs(xan_t9c_rw_clauses(tail(tail(e)), (xan_t9c_tvs_of(head(tail(e)), tvenv, gt) if al_eq(head(e), sym("match")) else None), env, tvenv, cmap, gt, ctx, None))), cons(True, cons(head(e), cons(sc, cs))))
 
 # Resolve a trait method call to its lowered impl function, failing closed on arity, constraint, and impl gaps.
 def xan_t9c_rw_trait_call(e, env, tvenv, cmap, gt, ctx):
@@ -19019,7 +19072,10 @@ def xan_t9c_check_recv_args(ps, args, tvlc, rty, trlc, env, tvenv, cmap, gt, wha
         return xan_err_cat("Unconstrained trait method call: ", what)
     elif (not al_truthy((
         lambda aty:
-            (al_bool((not (aty is None))) and al_equal(xan_t9c_lc(aty), xan_t9c_lc(rty)))
+            (
+                (al_bool((not (aty is None))) and al_equal(xan_t9c_lc(aty), xan_t9c_lc(rty))) or
+                (al_bool((head(args) is None)) and al_equal(xan_t9c_lc(rty), "bool"))
+            )
     )(xan_t9c_typeof(head(args), env, gt)))):
         return xan_err_cat("Inconsistent receiver types in trait method call ", what)
     else:
@@ -21605,16 +21661,71 @@ def xan_st_t9c_traits_constrained_generics():
         )
     ]
     eq_fail = xan_st_equiv_suite_fail(eq_good, eq_bad, "eq", "an invalid T9C equivalence was unexpectedly accepted", 1)
+    sink = (ord_plain + sh_plain + " (def (fl (a Ord)) ((xs (list a)) (n a)) -> i64 (cmp n n))" + " (def (fv (a Ord)) ((xs (vec a)) (n a)) -> i64 (cmp n n))" + " (def (fp (a Ord)) ((xs (pvec a)) (n a)) -> i64 (cmp n n))")
+    lst_top = " (def top ((w (list i64))) -> i64 (bad w))"
+    ordb2 = (ord_plain + " (impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if x 1 0)))" + sh_plain)
+    launder_srcs = [
+        (sink + " (def (bad (b Sh)) ((x b)) -> i64 (ensures (= result 0))" + " (let (((u b) (bind ((y b)) (if t (values x) (values x)) y))) (cmp u u))) (def top () -> i64 (bad 5))"),
+        (sink + " (def (bad (b Sh)) ((v (list b))) -> i64" + " (fl (bind ((y (list b))) (if t (values v) (values v)) y) 5))" + lst_top),
+        (sink + " (def (bad (b Sh)) ((x b)) -> i64 (fl (list x) 5)) (def top () -> i64 (bad 5))"),
+        (sink + " (def (bad (b Sh)) ((x b)) -> i64 (fv (vec x x) 5)) (def top () -> i64 (bad 5))"),
+        (sink + " (def (bad (b Sh)) ((x b)) -> i64 (let ((l (list x))) (fl l 5))) (def top () -> i64 (bad 5))"),
+        (sink + " (def (bad (b Sh)) ((x b)) -> i64 (fp (pvec x) 5)) (def top () -> i64 (bad 5))"),
+        (sink + " (def (bad (b Sh)) ((x b)) -> i64 (fv (vec-make 2 x) 5)) (def top () -> i64 (bad 5))"),
+        (sink + " (def (bad (b Sh)) ((x b) (v (vec b))) -> i64 (fv (vec-set v 0 x) 5))" + " (def top ((w (vec i64))) -> i64 (bad 5 w))"),
+        (sink + " (def (bad (b Sh)) ((v (list b))) -> i64 (fl (append v v) 5))" + lst_top),
+        (sink + " (def (bad (b Sh)) ((v (list b))) -> i64 (fl (reverse v) 5))" + lst_top),
+        (sink + " (def (bad (b Sh)) ((x b) (pv (pvec b))) -> i64 (fp (pvec-push pv x) 5))" + " (def top ((w (pvec i64))) -> i64 (bad 5 w))"),
+        (sink + " (def (bad (b Sh)) ((x b) (pv (pvec b))) -> i64 (fp (pvec-set pv 0 x) 5))" + " (def top ((w (pvec i64))) -> i64 (bad 5 w))"),
+        (sink + " (def (bad (b Sh)) ((v (list b))) -> i64 (fl (if t v) 5))" + lst_top),
+        (sink + " (def (bad (b Sh)) ((v (list b))) -> i64 (fl (and t v) 5))" + lst_top),
+        (sink + " (def (bad (b Sh)) ((v (list b))) -> i64 (match v (z (fl z 5))))" + lst_top),
+        (sink + " (def (bad (b Sh)) ((x b)) -> i64 (cmp (fx+ x 1) 0)) (def top () -> i64 (bad 5))"),
+        (sink + " (def (bad (b Sh)) ((x b)) -> i64 (cmp (string-length x) 0)) (def top () -> i64 (bad 5))"),
+        (sink + " (def (bad (b Sh)) ((x b)) -> i64 (cmp (char-code x) 0)) (def top () -> i64 (bad 5))"),
+        (sink + " (def len ((x any)) -> any x) (def (bad (b Sh)) ((x b)) -> i64 (cmp (len x) 0))" + " (def top () -> i64 (bad 5))"),
+        (sink + " (def (bad (b Sh)) ((x b)) -> i64 (let ((len (lambda (q) x))) (cmp (len 1) 0)))" + " (def top () -> i64 (bad 5))")
+    ]
+    launder_r = xan_st_all_rejected_with(launder_srcs, "Unconstrained", 0)
+    launder_ok_r = xan_st_all_rejected_not([
+        (sink + " (def (good (b Ord)) ((x b)) -> i64 (fl (list x) x)) (def top () -> i64 (good 5))"),
+        (sink + " (def (good (b Ord Sh)) ((x b) (v (list b))) -> i64 (+ (fl (cons x v) x) (shw x)))" + " (def top ((w (list i64))) -> i64 (good 5 w))"),
+        (sink + " (def (good (b Ord)) ((x b)) -> i64" + " (let (((u b) (bind ((y b)) (if t (values x) (values x)) y))) (cmp u u))) (def top () -> i64 (good 5))"),
+        (ordb2 + " (def (good (b Sh)) ((xs (list b))) -> i64 (cmp (len xs) 0))" + " (def top ((w (list i64))) -> i64 (good w))"),
+        (ordb2 + " (def (good (b Sh)) ((x b) (y b)) -> i64 (+ (cmp (equal x y) t) (cmp (eq x y) t)))" + " (def top () -> i64 (good 1 2))"),
+        (ordb2 + " (def (good (b Sh)) ((xs (list b))) -> i64 (cmp (null xs) nil))" + " (def top ((w (list i64))) -> i64 (good w))")
+    ], 0)
     ok = (
         (
-            (al_bool((eq_fail is None)) if al_truthy(head(bad_r)) else None)
+            (
+                ((head(launder_ok_r) if al_truthy(head(launder_r)) else None) if (eq_fail is None) else None)
+                if al_truthy(head(bad_r))
+                else None
+            )
             if al_truthy(head(str_r))
             else None
         )
         if al_truthy(head(ok_r))
         else None
     )
-    return xan_st_report("t9c-traits-constrained-generics", ok, (("positive=ok defuns=" + str(al_at(tail(ok_r), 0)) + " kernel_certs=" + str(al_at(tail(ok_r), 4)) + " struct_adt_container_positive=ok defuns=" + str(al_at(tail(str_r), 0)) + " kernel_certs=" + str(al_at(tail(str_r), 4)) + " " + xan_st_rej_count(bad_r, bad_srcs) + xan_st_equiv_counts(eq_good, eq_bad)) if al_truthy(ok) else (("positive suite failed: " + str(tail(ok_r))) if (head(ok_r) is None) else (("struct/ADT/container suite failed: " + str(tail(str_r))) if (head(str_r) is None) else (tail(bad_r) if (head(bad_r) is None) else eq_fail)))))
+    return xan_st_report("t9c-traits-constrained-generics", ok, (("positive=ok defuns=" + str(al_at(tail(ok_r), 0)) + " kernel_certs=" + str(al_at(tail(ok_r), 4)) + " struct_adt_container_positive=ok defuns=" + str(al_at(tail(str_r), 0)) + " kernel_certs=" + str(al_at(tail(str_r), 4)) + " " + xan_st_rej_count(bad_r, bad_srcs) + xan_st_equiv_counts(eq_good, eq_bad) + " launder_rejected=" + str(tail(launder_r)) + "/" + str(xan_proper_list_len(launder_srcs)) + " launder_controls_ok=" + str(tail(launder_ok_r)) + "/6") if al_truthy(ok) else (("positive suite failed: " + str(tail(ok_r))) if (head(ok_r) is None) else (("struct/ADT/container suite failed: " + str(tail(str_r))) if (head(str_r) is None) else (tail(bad_r) if (head(bad_r) is None) else (tail(launder_r) if (head(launder_r) is None) else (tail(launder_ok_r) if (head(launder_ok_r) is None) else eq_fail)))))))
+
+# Assert that every source is rejected by the verifier with an error message containing `token`, so a case refused
+# for an unrelated reason (an unmodelled op checked later, say) cannot pass for the property under test.
+def xan_st_all_rejected_with(srcs: XanStrList, token: str, idx: int) -> XanResPair:
+    if (srcs is None):
+        return cons(True, idx)
+    else:
+        r = xan_verify_source(head(srcs))
+        if al_truthy(head(r)):
+            return cons(None, ("case #" + str(idx) + " unexpectedly PASSED: " + head(srcs)))
+        elif (string_find(str(tail(r)), token, 0) < 0):
+            return cons(
+                None,
+                ("case #" + str(idx) + " was rejected without '" + token + "' (" + str(tail(r)) + "): " + head(srcs))
+            )
+        else:
+            return xan_st_all_rejected_with(tail(srcs), token, al_wrap((idx + 1)))
 
 # Run --equiv-orig on each (orig-f . opt-f) pair over shared declarations and count the rejected pairs.
 def xan_st_eqv_rejected(decls, pairs, n):

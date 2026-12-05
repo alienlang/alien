@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1215 fns, 0 structs | 81 effectful]
+// [Alien pure view (rust) | 1242 fns, 0 structs | 81 effectful]
 // effects: sys-exec=5, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -21615,8 +21615,9 @@ fn xal_t9c_struct_ops(sn: Val, flds: Val, acc: HashMap<String, bool>) -> XalResP
     }
 }
 
-/// Collects a `data` declaration's variant constructor names, bare nullary variants included; an unreadable
-/// variant fails the program closed.
+/// Collects a `data` declaration's variant constructor names, bare nullary variants included, with each variant's
+/// generated `<variant>-p` predicate (as the native verifier's `xan-t9c-sop-var` does); an unreadable variant fails the
+/// program closed.
 // local
 fn xal_t9c_data_ops(vs: Val, acc: HashMap<String, bool>) -> XalResPair {
     if vs.is_none() {
@@ -21629,7 +21630,8 @@ fn xal_t9c_data_ops(vs: Val, acc: HashMap<String, bool>) -> XalResPair {
     } else {
         let v = head(vs);
         if (symbolp(v) && (!v.is_none()) && (!(al_eq(v, true)))) {
-            xal_t9c_data_ops(tail(vs), map_put(acc, string_downcase(v.to_string()), true))
+            let vlow = string_downcase(v.to_string());
+            xal_t9c_data_ops(tail(vs), map_put(map_put(acc, vlow, true), concat(vlow, "-p"), true))
         } else if (pairp(v) && symbolp(head(v)) && (!head(v).is_none())) {
             let vlow = string_downcase(head(v).to_string());
             xal_let_ok((a(xal_t9c_var_field_ops(vlow, tail(v), map_put(map_put(acc, vlow, true), concat(vlow, "-p"), true))))(), xal_t9c_data_ops(tail(vs), a))
@@ -22734,7 +22736,8 @@ fn xal_t9c_named_ty(ty: Val, tvmap: HashMap<String, Val>, mts: HashMap<String, b
 
 /// Static type of a declared annotation for T9C dispatch: a scalar, a declared pure struct or data type, a
 /// header type variable while checking a generic pre-substitution, one of the container shapes an element is
-/// read back out of (`("list" T)`, `("vec" T)`, `("pair" A B)`), or nil (unknown), which fails closed.
+/// read back out of (`("list" T)`, `("vec" T)`, `("pair" A B)`), an optional `("?" T)` or map `("map" K V)` that
+/// constrained-generic solving matches structurally, or nil (unknown), which fails closed.
 // local
 fn xal_t9c_ty_of(ty: Val, tvmap: HashMap<String, Val>, mts: HashMap<String, bool>) -> Val {
     if symbolp(ty) {
@@ -22779,6 +22782,21 @@ fn xal_t9c_ty_of(ty: Val, tvmap: HashMap<String, Val>, mts: HashMap<String, bool
                 None
             } else {
                 vec!["pair", a, b]
+            }
+        } else if ((n == 2) && (h == "?")) {
+            let e = xal_t9c_ty_of(nth(1, ty), tvmap, mts);
+            if e.is_none() {
+                None
+            } else {
+                vec!["?", e]
+            }
+        } else if ((n == 3) && (h == "map")) {
+            let k = xal_t9c_ty_of(nth(1, ty), tvmap, mts);
+            let v = xal_t9c_ty_of(nth(2, ty), tvmap, mts);
+            if (k.is_none() || v.is_none()) {
+                None
+            } else {
+                vec!["map", k, v]
             }
         } else if ((n == 2) && pairp(head(tail(ty)))) {
             xal_t9c_named_ty(head(ty), tvmap, mts)
@@ -23093,6 +23111,113 @@ fn xal_t9c_sop_vars(nstr: String, vars: Val, mts: HashMap<String, bool>, acc: Ha
     }
 }
 
+/// Declared parameters of every plain (non-parameterized) def and of the constructors, accessors and updaters the
+/// readable struct and data declarations generate, one `(type . annotation)` pair per parameter (an untyped one is
+/// `(nil . nil)`), so a generic body cannot pass a value of a caller type variable where one declares a concrete type.
+// local
+fn xal_t9c_psigs(forms: Val, mts: HashMap<String, bool>, acc: HashMap<String, Val>) -> HashMap<String, Val> {
+    if (!pairp(forms)) {
+        acc
+    } else {
+        let f = head(forms);
+        let hn = xal_t9c_head(f);
+        let nm = if (pairp(f) &&
+                pairp(tail(f)) &&
+                symbolp(head(tail(f))) &&
+                (!head(tail(f)).is_none()) &&
+                (!(al_eq(head(tail(f)), true)))) {
+            head(tail(f))
+        } else {
+            None
+        };
+        let nstr = (if nm.is_none() { "" } else { string_downcase(nm.to_string()) });
+        if nm.is_none() {
+            xal_t9c_psigs(tail(forms), mts, acc)
+        } else if (((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) &&
+            pairp(tail(tail(f)))) {
+            xal_t9c_psigs(tail(forms), mts, map_put(acc, nstr, xal_t9c_psig_params(nth(2, f), mts, None)))
+        } else if ((hn == "struct") || (hn == "defstruct")) {
+            let fs = xal_t9c_flat_fields(tail(tail(f)), None);
+            let self_ = cons(nstr, nm);
+            xal_t9c_psigs(tail(forms), mts, xal_t9c_psig_sfields(nstr, self_, fs, mts, map_put(acc, concat("make-", nstr), xal_t9c_psig_params(fs, mts, None))))
+        } else if (hn == "data") {
+            xal_t9c_psigs(tail(forms), mts, xal_t9c_psig_vars(cons(nstr, nm), tail(tail(f)), mts, acc))
+        } else {
+            xal_t9c_psigs(tail(forms), mts, acc)
+        }
+    }
+}
+
+/// `(type . annotation)` pairs of one parameter or field list, in order.
+// local
+fn xal_t9c_psig_params(ps: Val, mts: HashMap<String, bool>, acc: Vec<Val>) -> Vec<Val> {
+    if (!pairp(ps)) {
+        reverse(acc)
+    } else {
+        let p = head(ps);
+        xal_t9c_psig_params(tail(ps), mts, cons(
+            if (pairp(p) && pairp(tail(p)) && symbolp(head(p))) {
+                cons(xal_t9c_ty_of(nth(1, p), HashMap::new(), mts), nth(1, p))
+            } else {
+                cons(None, None)
+            },
+            acc
+        ))
+    }
+}
+
+/// Accessor and updater parameters of one struct's fields: `<s>-<f>` takes the struct, `<s>-with-<f>` the struct and
+/// the field's type.
+// local
+fn xal_t9c_psig_sfields(nstr: String, self_: Val, fs: Val, mts: HashMap<String, bool>, acc: HashMap<String, Val>) -> HashMap<String, Val> {
+    if (!pairp(fs)) {
+        acc
+    } else {
+        let fd = head(fs);
+        let ok = (pairp(fd) && (pairp(tail(fd)) && (symbolp(head(fd)) && (!head(fd).is_none()))));
+        let fnm = (if al_truthy(ok) { string_downcase(head(fd).to_string()) } else { "" });
+        xal_t9c_psig_sfields(nstr, self_, tail(fs), mts, if (!al_truthy(ok)) {
+            acc
+        } else {
+            map_put(map_put(acc, concat(nstr, "-", fnm), vec![self_]), concat(nstr, "-with-", fnm), vec![self_, cons(xal_t9c_ty_of(nth(1, fd), HashMap::new(), mts), nth(1, fd))])
+        })
+    }
+}
+
+/// Constructor and accessor parameters of every variant of one data declaration: a variant constructor takes its
+/// fields and a field accessor `<v>-<f>` the data type.
+// local
+fn xal_t9c_psig_vars(self_: Val, vars: Val, mts: HashMap<String, bool>, acc: HashMap<String, Val>) -> HashMap<String, Val> {
+    if (!pairp(vars)) {
+        acc
+    } else {
+        let v = head(vars);
+        xal_t9c_psig_vars(self_, tail(vars), mts, if (pairp(v) && symbolp(head(v)) && (!head(v).is_none())) {
+            {
+                let vstr = string_downcase(head(v).to_string());
+                let fs = xal_t9c_flat_fields(tail(v), None);
+                xal_t9c_psig_vfields(vstr, self_, fs, map_put(acc, vstr, xal_t9c_psig_params(fs, mts, None)))
+            }
+        } else {
+            acc
+        })
+    }
+}
+
+/// Field accessor parameters `<v>-<f>` of one data variant.
+// local
+fn xal_t9c_psig_vfields(vstr: String, self_: Val, fs: Val, acc: HashMap<String, Val>) -> HashMap<String, Val> {
+    if (!pairp(fs)) {
+        acc
+    } else {
+        xal_t9c_psig_vfields(vstr, self_, tail(fs), if (pairp(head(fs)) && symbolp(head(head(fs))) && (!head(head(fs)).is_none())) {
+            map_put(acc, concat(vstr, "-", string_downcase(head(head(fs)).to_string())), vec![self_])
+        } else {
+            acc
+        })
+    }
+}
+
 /// Carries the declaration-generated operation types into the return-type table, never over a type a
 /// definition of the same name already supplied.
 // local
@@ -23230,6 +23355,9 @@ fn xal_t9c_all_i64_tys_p(tys: Vec<Val>) -> bool {
 }
 
 /// Infers the static result type of a plain call to a total builtin or declared def, returning nil when unknown.
+/// `string-length` and `char-code` stay unknown: the compiler's resolver does not type them as receivers either. Inside
+/// a generic body (`'check` mode) an `fx` operation over an operand of unknown type is unknown too, since that operand
+/// may hold a caller type variable the compiler would reject there.
 // local
 fn xal_t9c_plain_ret_ty(hn: String, atys: Vec<Val>, ctx: Vec<Val>) -> Val {
     let dr = al_map_get_or(al_at(ctx, 4), hn, None);
@@ -23248,10 +23376,13 @@ fn xal_t9c_plain_ret_ty(hn: String, atys: Vec<Val>, ctx: Vec<Val>) -> Val {
         (hn == "fxor") ||
         (hn == "fxxor") ||
         (hn == "fxshl") ||
-        (hn == "fxshr") ||
-        (hn == "len") ||
-        (hn == "string-length") ||
-        (hn == "char-code")) {
+        (hn == "fxshr")) {
+        if (al_eq(al_at(ctx, 6), sym("check")) && (!al_truthy(xal_t9c_all_known_p(atys)))) {
+            None
+        } else {
+            "i64"
+        }
+    } else if (hn == "len") {
         "i64"
     } else if (((hn == "+") || (hn == "-") || (hn == "*")) &&
         pairp(atys) &&
@@ -23275,22 +23406,353 @@ fn xal_t9c_plain_ret_ty(hn: String, atys: Vec<Val>, ctx: Vec<Val>) -> Val {
     } else if ((hn == "cat") || (hn == "str") || (hn == "string-append")) {
         "str"
     } else if ((hn == "if") && (xal_proper_list_len(atys) == 3)) {
-        let t1 = nth(1, atys);
-        let t2 = nth(2, atys);
-        if ((!t1.is_none()) && (t1 == t2)) {
-            t1
-        } else {
-            None
-        }
+        xal_t9c_join_ty(nth(1, atys), nth(2, atys))
+    } else if ((hn == "progn") && pairp(atys)) {
+        nth(al_wrap((xal_proper_list_len(atys) - 1)), atys)
+    } else if (hn == "list") {
+        xal_t9c_lit_ty("list-lit", atys)
+    } else if (hn == "vec") {
+        xal_t9c_lit_ty("vec-lit", atys)
+    } else if ((hn == "cons") && (xal_proper_list_len(atys) == 2)) {
+        xal_t9c_cons_lit_ty(head(atys), nth(1, atys))
+    } else if ((hn == "reverse") && (xal_proper_list_len(atys) == 1)) {
+        xal_t9c_as_lit_ty("list", head(atys))
+    } else if ((hn == "append") && pairp(atys)) {
+        xal_t9c_append_lit_ty(atys, vec!["list-lit"])
     } else {
         None
     }
 }
 
+/// True when no inferred type in `tys` is unknown.
+// local
+fn xal_t9c_all_known_p(tys: Vec<Val>) -> bool {
+    if tys.is_none() {
+        true
+    } else if head(tys).is_none() {
+        None
+    } else {
+        xal_t9c_all_known_p(tail(tys))
+    }
+}
+
+/// Type of an `if` whose branches have types `t1` and `t2`: their common type, or the literal form of a list or
+/// vector both branches are (a declared `(list T)` joins a `(list ...)` literal of T, or nil, as `("list-lit" T)`).
+// local
+fn xal_t9c_join_ty(t1: Val, t2: Val) -> Val {
+    if ((!t1.is_none()) && (t1 == t2)) {
+        t1
+    } else if (t1.is_none() || t2.is_none()) {
+        None
+    } else {
+        let l1 = xal_t9c_as_lit_ty("list", t1);
+        let l2 = xal_t9c_as_lit_ty("list", t2);
+        let v1 = xal_t9c_as_lit_ty("vec", t1);
+        let v2 = xal_t9c_as_lit_ty("vec", t2);
+        if ((!l1.is_none()) && (!l2.is_none())) {
+            xal_t9c_meet_lit_ty(l1, l2)
+        } else if ((!v1.is_none()) && (!v2.is_none())) {
+            xal_t9c_meet_lit_ty(v1, v2)
+        } else {
+            None
+        }
+    }
+}
+
+/// Literal form `("list-lit" ...)` (or `("vec-lit" ...)` for `kind` "vec") of a declared or literal container type of
+/// that kind, else nil.
+// local
+fn xal_t9c_as_lit_ty(kind: String, ty: Val) -> Val {
+    let h = xal_t9c_cty_head(ty);
+    let lit = concat(kind, "-lit");
+    if (h == lit) {
+        ty
+    } else if ((h == kind) && (xal_proper_list_len(ty) == 2)) {
+        vec![lit, nth(1, ty)]
+    } else {
+        None
+    }
+}
+
+/// Common literal type of two literal container types of one kind: an empty literal takes the other's element type,
+/// equal element types are kept, and different ones are unknown.
+// local
+fn xal_t9c_meet_lit_ty(a: Val, b: Val) -> Val {
+    if tail(a).is_none() {
+        b
+    } else if tail(b).is_none() {
+        a
+    } else if (nth(1, a) == nth(1, b)) {
+        a
+    } else {
+        None
+    }
+}
+
+/// Type of `(append l ...)`: the literal list type every argument shares, or nil when one is not a list of the
+/// common element type.
+// local
+fn xal_t9c_append_lit_ty(tys: Vec<Val>, acc: Val) -> Val {
+    if tys.is_none() {
+        acc
+    } else {
+        let l = xal_t9c_as_lit_ty("list", head(tys));
+        if l.is_none() {
+            None
+        } else {
+            let m = xal_t9c_meet_lit_ty(acc, l);
+            if m.is_none() {
+                None
+            } else {
+                xal_t9c_append_lit_ty(tail(tys), m)
+            }
+        }
+    }
+}
+
+/// Literal container type `(head T)` when every element type is the one named type T, `(head)` when there are no
+/// elements, else nil (unknown).
+// local
+fn xal_t9c_lit_ty(head_2: String, atys: Vec<Val>) -> Val {
+    if atys.is_none() {
+        vec![head_2]
+    } else if (stringp(head(atys)) && al_truthy(xal_t9c_all_ty_p(tail(atys), head(atys)))) {
+        vec![head_2, head(atys)]
+    } else {
+        None
+    }
+}
+
+/// True when every type in `tys` is the named type `ty`.
+// local
+fn xal_t9c_all_ty_p(tys: Vec<Val>, ty: String) -> bool {
+    if tys.is_none() {
+        true
+    } else if (!(head(tys) == ty)) {
+        None
+    } else {
+        xal_t9c_all_ty_p(tail(tys), ty)
+    }
+}
+
+/// Type of `(cons e l)`: a literal list of e's named type when l is a list (literal or declared) of that type or the
+/// empty literal, a literal pair `("pair-lit" E L)` when l has a known non-list type, else nil (unknown).
+// local
+fn xal_t9c_cons_lit_ty(ety: Val, lty: Val) -> Val {
+    let h = xal_t9c_cty_head(lty);
+    if (ety.is_none() || lty.is_none()) {
+        None
+    } else if ((h == "list") || (h == "list-lit")) {
+        if (!stringp(ety)) {
+            None
+        } else if ((h == "list-lit") && tail(lty).is_none()) {
+            vec!["list-lit", ety]
+        } else if (nth(1, lty) == ety) {
+            vec!["list-lit", ety]
+        } else {
+            None
+        }
+    } else {
+        vec!["pair-lit", ety, lty]
+    }
+}
+
 /// Rewrites an ordinary call or special form, inferring concrete scalar types from known defs, `if`, and total builtins.
+/// Inside a generic body (`'check` mode) a named call's arguments are first checked by `xal-t9c-check-plain-args`.
 // local
 fn xal_t9c_rw_plain(e: Val, hn: String, env: HashMap<String, Val>, ctx: Vec<Val>) -> XalResPair {
-    xal_let_ok((hr((if symbolp(head(e)) { cons(true, vec![head(e), None]) } else { xal_t9c_rw(head(e), env, ctx) })))(ar(xal_t9c_rw_args(tail(e), env, ctx, None, None))), cons(true, vec![cons(al_at(hr, 0), al_at(ar, 0)), xal_t9c_plain_ret_ty(hn, al_at(ar, 1), ctx)]))
+    xal_let_ok((hr((if symbolp(head(e)) { cons(true, vec![head(e), None]) } else { xal_t9c_rw(head(e), env, ctx) })))(
+        ar(xal_t9c_rw_args(tail(e), env, ctx, None, None)),
+        _ck(
+            if (al_eq(al_at(ctx, 6), sym("check")) && symbolp(head(e)) && (!env.contains_key(hn))) {
+                xal_t9c_check_plain_args(hn, al_at(ar, 1), ctx)
+            } else {
+                cons(true, true)
+            }
+        )
+    ), cons(true, vec![cons(al_at(hr, 0), al_at(ar, 0)), xal_t9c_plain_ret_ty(hn, al_at(ar, 1), ctx)]))
+}
+
+/// Inside a generic body, refuses a value whose type mentions a caller type variable where the compiler requires a
+/// concrete type: an operand of an arithmetic, comparison or string builtin, or a parameter a plain def or a struct
+/// or data operation declares at a type other than `any`, so the value can never reach a trait call as that type
+/// (`(cmp (fx+ x 1) 0)`, `(cmp (box-v (make-box x)) 0)` for `x : b`).
+// local
+fn xal_t9c_check_plain_args(hn: String, atys: Vec<Val>, ctx: Vec<Val>) -> XalResPair {
+    let caller = al_at(ctx, 5);
+    if (al_at(ctx, 8)).contains_key(hn) {
+        xal_t9c_check_psig(hn, (al_at(ctx, 8)).get(hn), atys, caller)
+    } else if al_truthy(xal_t9c_operand_op_p(hn)) {
+        if al_truthy(xal_t9c_some_caller_tv_p(atys, caller)) {
+            cons(
+                None,
+                concat("Trait error: ", hn, " takes a value of a caller type variable inside a constrained generic")
+            )
+        } else {
+            cons(true, true)
+        }
+    } else {
+        cons(true, true)
+    }
+}
+
+/// Builtins whose operands must have a concrete numeric or string type, which the compiler refuses for a value of a
+/// caller type variable (`len`, `null`, `not`, `=`, `equal`, `eq`, `str` and `char-code` accept any value).
+// local
+fn xal_t9c_operand_op_p(hn: String) -> bool {
+    (
+        (hn == "fx+") ||
+        (
+            (hn == "fx-") ||
+            (
+                (hn == "fx*") ||
+                (
+                    (hn == "fxand") ||
+                    (
+                        (hn == "fxor") ||
+                        (
+                            (hn == "fxxor") ||
+                            (
+                                (hn == "fxshl") ||
+                                (
+                                    (hn == "fxshr") ||
+                                    (
+                                        (hn == "fx=") ||
+                                        (
+                                            (hn == "fx<") ||
+                                            (
+                                                (hn == "fx>") ||
+                                                (
+                                                    (hn == "fx<=") ||
+                                                    (
+                                                        (hn == "fx>=") ||
+                                                        (
+                                                            (hn == "+") ||
+                                                            (
+                                                                (hn == "-") ||
+                                                                (
+                                                                    (hn == "*") ||
+                                                                    (
+                                                                        (hn == "<") ||
+                                                                        (
+                                                                            (hn == ">") ||
+                                                                            (
+                                                                                (hn == "<=") ||
+                                                                                ((hn == ">=") || ((hn == "cat") || ((hn == "string-append") || (hn == "string-length"))))
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// True when some type in `tys` mentions a caller type variable.
+// local
+fn xal_t9c_some_caller_tv_p(tys: Vec<Val>, caller: HashMap<String, Val>) -> bool {
+    if tys.is_none() {
+        None
+    } else if al_truthy(xal_t9c_ty_mentions_caller_tv_p(head(tys), caller)) {
+        true
+    } else {
+        xal_t9c_some_caller_tv_p(tail(tys), caller)
+    }
+}
+
+/// True when an inferred type is, or has a component that is, one of the caller type variables in `caller`.
+// local
+fn xal_t9c_ty_mentions_caller_tv_p(ty: Val, caller: HashMap<String, Val>) -> bool {
+    if stringp(ty) {
+        caller.contains_key(ty)
+    } else if pairp(ty) {
+        al_or(
+            xal_t9c_ty_mentions_caller_tv_p(head(ty), caller),
+            || xal_t9c_ty_mentions_caller_tv_p(tail(ty), caller)
+        )
+    } else {
+        None
+    }
+}
+
+/// Walks one call's argument types against a plain callee's declared `(type . annotation)` parameters: an argument
+/// whose type mentions a caller type variable must match a parameter annotated at anything but `any`.
+// local
+fn xal_t9c_check_psig(hn: String, ps: Vec<Val>, atys: Vec<Val>, caller: HashMap<String, Val>) -> XalResPair {
+    if ((!pairp(ps)) || (!pairp(atys))) {
+        cons(true, true)
+    } else if ((!tail(head(ps)).is_none()) &&
+        (!al_truthy(xal_t9c_any_ann_p(tail(head(ps))))) &&
+        al_truthy(xal_t9c_ty_mentions_caller_tv_p(head(atys), caller)) &&
+        (!((!head(head(ps)).is_none()) && al_truthy(xal_t9c_ty_compat_p(head(head(ps)), head(atys)))))) {
+        cons(
+            None,
+            concat("Trait error: an argument to ", hn, " of a caller type variable does not have its declared type", " inside a constrained generic")
+        )
+    } else {
+        xal_t9c_check_psig(hn, tail(ps), tail(atys), caller)
+    }
+}
+
+/// True for the dynamic annotation `any`, which accepts a value of any type.
+// local
+fn xal_t9c_any_ann_p(ann: Val) -> bool {
+    (symbolp(ann) && ((!ann.is_none()) && (string_downcase(ann.to_string()) == "any")))
+}
+
+/// True when a value of inferred type `i` may stand where type `d` is declared: the same type, a list, vector or pair
+/// literal of its shape, a bare value of T or nil at an optional `(? T)`, or nil (false) at `bool`.
+// local
+fn xal_t9c_ty_compat_p(d: Val, i: Val) -> bool {
+    let dh = xal_t9c_cty_head(d);
+    if (d == i) {
+        true
+    } else if ((dh == "list") || (dh == "vec")) {
+        let l = xal_t9c_as_lit_ty(dh, i);
+        ((!l.is_none()) && (tail(l).is_none() || (nth(1, l) == nth(1, d))))
+    } else if (dh == "pair") {
+        ((xal_t9c_cty_head(i) == "pair-lit") && (tail(i) == tail(d)))
+    } else if (dh == "?") {
+        ((nth(1, d) == i) || ((xal_t9c_cty_head(i) == "list-lit") && tail(i).is_none()))
+    } else if (d == "bool") {
+        ((xal_t9c_cty_head(i) == "list-lit") && tail(i).is_none())
+    } else {
+        None
+    }
+}
+
+/// Static type of one typed `let` binder. Outside a generic body it is the declared type, as the compiler checks the
+/// value against it. Inside one (`'check` mode) the declaration must agree with a value whose type mentions a caller
+/// type variable (the compiler rejects `((u i64) x)` for `x : b`, so the annotation can never launder `b` into an i64
+/// trait call), and a declaration over a value of unknown type is not trusted, the binder staying unknown, since that
+/// value may hold a caller type variable too.
+// local
+fn xal_t9c_bind_ty(nm: Val, ann: Val, dty: Val, ity: Val, ctx: Vec<Val>) -> XalResPair {
+    if (!(al_eq(al_at(ctx, 6), sym("check")))) {
+        cons(true, dty)
+    } else if ((!dty.is_none()) && (!ity.is_none()) && al_truthy(xal_t9c_ty_compat_p(dty, ity))) {
+        cons(true, dty)
+    } else if (al_truthy(xal_t9c_ty_mentions_caller_tv_p(ity, al_at(ctx, 5))) &&
+        (!al_truthy(xal_t9c_any_ann_p(ann)))) {
+        cons(
+            None,
+            concat("Trait error: typed binding ", string_downcase(nm.to_string()), " declares another type than its value", " of a caller type variable inside a constrained generic")
+        )
+    } else {
+        cons(true, None)
+    }
 }
 
 /// Rewrites one binding list, rejecting binders that shadow trait methods or generics and extending the environment;
@@ -23317,12 +23779,15 @@ fn xal_t9c_rw_binds(bs: Val, ienv: HashMap<String, Val>, cur: HashMap<String, Va
                 None
             };
             let nm = (if al_truthy(typed) { head(bv) } else { (if (symbolp(bv) && (!bv.is_none())) { bv } else { None }) });
-            xal_let_ok((_sh((if nm.is_none() { cons(true, true) } else { xal_t9c_check_shadow(vec![nm], ctx) })))(), {
-                let ty = if al_truthy(typed) {
-                    xal_t9c_ty_of(nth(1, bv), al_at(ctx, 5), al_at(ctx, 7))
-                } else {
-                    al_at(ir, 1)
-                };
+            xal_let_ok((_sh((if nm.is_none() { cons(true, true) } else { xal_t9c_check_shadow(vec![nm], ctx) })))(
+                ty(
+                    if al_truthy(typed) {
+                        xal_t9c_bind_ty(nm, nth(1, bv), xal_t9c_ty_of(nth(1, bv), al_at(ctx, 5), al_at(ctx, 7)), al_at(ir, 1), ctx)
+                    } else {
+                        cons(true, al_at(ir, 1))
+                    }
+                )
+            ), {
                 let ncur = (if nm.is_none() { cur } else { map_put(cur, string_downcase(nm.to_string()), ty) });
                 xal_t9c_rw_binds(tail(bs), (if al_truthy(seq) { ncur } else { ienv }), ncur, seq, ctx, cons(vec![bv, al_at(ir, 0)], acc))
             })
@@ -23330,13 +23795,27 @@ fn xal_t9c_rw_binds(bs: Val, ienv: HashMap<String, Val>, cur: HashMap<String, Va
     }
 }
 
-/// Rewrites `let` / `let*` / `par-let`, threading binder types into the body environment.
+/// Rewrites a body form list like `xal-t9c-rw-list`, also returning the inferred type of its last form (nil for an
+/// empty or dotted list), so a `let` has the type its body returns.
+// local
+fn xal_t9c_rw_body(xs: Val, env: HashMap<String, Val>, ctx: Vec<Val>, acc: Vec<Val>, lty: Val) -> XalResPair {
+    if xs.is_none() {
+        cons(true, vec![reverse(acc), lty])
+    } else if (!pairp(xs)) {
+        cons(true, vec![xal_rev_append(acc, xs), None])
+    } else {
+        xal_let_ok((r(xal_t9c_rw(head(xs), env, ctx)))(), xal_t9c_rw_body(tail(xs), env, ctx, cons(al_at(r, 0), acc), al_at(r, 1)))
+    }
+}
+
+/// Rewrites `let` / `let*` / `par-let`, threading binder types into the body environment; the form has the type of
+/// its last body form, as in the compiler.
 // local
 fn xal_t9c_rw_let(e: Val, env: HashMap<String, Val>, ctx: Vec<Val>, seq: bool) -> XalResPair {
     if (!pairp(tail(e))) {
         xal_t9c_rw_plain(e, xal_t9c_head(e), env, ctx)
     } else {
-        xal_let_ok((br(xal_t9c_rw_binds(head(tail(e)), env, env, seq, ctx, None)))(), xal_let_ok((body(xal_t9c_rw_list(tail(tail(e)), al_at(br, 1), ctx, None)))(), cons(true, vec![cons(head(e), cons(al_at(br, 0), body)), None])))
+        xal_let_ok((br(xal_t9c_rw_binds(head(tail(e)), env, env, seq, ctx, None)))(), xal_let_ok((body(xal_t9c_rw_body(tail(tail(e)), al_at(br, 1), ctx, None, None)))(), cons(true, vec![cons(head(e), cons(al_at(br, 0), al_at(body, 0))), al_at(body, 1)])))
     }
 }
 
@@ -23564,14 +24043,35 @@ fn xal_t9c_solve(ps: Val, tys: Vec<Val>, tvset: HashMap<String, Val>, caller_tvs
                 xal_t9c_solve(tail(ps), tail(tys), tvset, caller_tvs, mts, map_put(sol, low, aty))
             }
         } else {
-            xal_let_ok((nsol(xal_t9c_unify_ty(pty, head(tys), tvset, sol)))(), xal_t9c_solve(tail(ps), tail(tys), tvset, caller_tvs, mts, nsol))
+            if (head(tys).is_none() && al_truthy(xal_t9c_ty_mentions_tv_p(pty, tvset))) {
+                cons(None, "Trait error: cannot infer the type of an argument at a constrained generic call")
+            } else {
+                xal_let_ok((nsol(xal_t9c_unify_ty(pty, head(tys), tvset, sol)))(), xal_t9c_solve(tail(ps), tail(tys), tvset, caller_tvs, mts, nsol))
+            }
         }
     }
 }
 
+/// True when a declared parameter type mentions one of the callee type variables in `tvset`.
+// local
+fn xal_t9c_ty_mentions_tv_p(ty: Val, tvset: HashMap<String, Val>) -> bool {
+    if (symbolp(ty) && (!ty.is_none())) {
+        tvset.contains_key(string_downcase(ty.to_string()))
+    } else if pairp(ty) {
+        al_or(xal_t9c_ty_mentions_tv_p(head(ty), tvset), || xal_t9c_ty_mentions_tv_p(tail(ty), tvset))
+    } else {
+        None
+    }
+}
+
 /// Binds a callee type variable by matching one declared parameter type against one inferred argument type.
-/// An unknown component or a shape the resolver cannot see through binds nothing, and a second argument that
-/// disagrees with a binding already made fails the call closed rather than keeping the first one.
+/// An unknown argument type binds nothing, while a known one must match the declared shape wherever the declared type
+/// mentions a variable: a second argument that disagrees with a binding already made, a compound argument type (a
+/// list read at an element position, say) at a bare variable, and a known argument no structural rule below matches
+/// (another container, a bare value at `(map K a)`, an unmodelled head such as `tuple`) all fail the call closed
+/// rather than leave the variable to another argument. A declared `list`/`vec`/`pair` also accepts the literal types
+/// `("list-lit" T)`/`("vec-lit" T)`/`("pair-lit" A B)`, and an optional `(? T)` takes `(? T)`, a bare value of T (the
+/// compiler binds T from it) or nil, exactly as the compiler's own unifier does.
 // local
 fn xal_t9c_unify_ty(pty: Val, aty: Val, tvset: HashMap<String, Val>, sol: HashMap<String, String>) -> XalResPair {
     if aty.is_none() {
@@ -23579,7 +24079,10 @@ fn xal_t9c_unify_ty(pty: Val, aty: Val, tvset: HashMap<String, Val>, sol: HashMa
     } else if (symbolp(pty) && (!pty.is_none()) && tvset.contains_key(string_downcase(pty.to_string()))) {
         let low = string_downcase(pty.to_string());
         if (!stringp(aty)) {
-            cons(true, sol)
+            cons(
+                None,
+                concat("Trait error: type variable ", low, " is bound to a compound type at a constrained generic call")
+            )
         } else if (sol.contains_key(low) && (!(sol.get(low) == aty))) {
             cons(
                 None,
@@ -23596,19 +24099,41 @@ fn xal_t9c_unify_ty(pty: Val, aty: Val, tvset: HashMap<String, Val>, sol: HashMa
         al_truthy(xal_proper_list_p(pty)) &&
         symbolp(head(pty)) &&
         (!head(pty).is_none()))) {
-        cons(true, sol)
+        if al_truthy(xal_t9c_ty_mentions_tv_p(pty, tvset)) {
+            cons(
+                None,
+                "Trait error: an argument does not have the declared shape of its type variables at a constrained generic call"
+            )
+        } else {
+            cons(true, sol)
+        }
     } else {
         let h = string_downcase(head(pty).to_string());
         let n = xal_proper_list_len(pty);
         let ah = xal_t9c_cty_head(aty);
-        if ((n >= 2) && (h == "list") && (ah == "list")) {
+        if ((n == 2) && (h == "list") && ((ah == "list") || (ah == "list-lit"))) {
             xal_t9c_unify_ty(nth(1, pty), nth(1, aty), tvset, sol)
-        } else if ((n >= 2) && (h == "pvec") && (ah == "pvec")) {
+        } else if ((n == 2) && (h == "pvec") && (ah == "pvec")) {
             xal_t9c_unify_ty(nth(1, pty), nth(1, aty), tvset, sol)
-        } else if ((n >= 2) && (h == "vec") && (ah == "vec")) {
+        } else if (((n == 2) || ((n == 3) && numberp(nth(2, pty)))) &&
+            (h == "vec") &&
+            ((ah == "vec") || (ah == "vec-lit"))) {
             xal_t9c_unify_ty(nth(1, pty), nth(1, aty), tvset, sol)
-        } else if ((n == 3) && (h == "pair") && (ah == "pair")) {
+        } else if ((n == 3) && (h == "pair") && ((ah == "pair") || (ah == "pair-lit"))) {
             xal_let_ok((s1(xal_t9c_unify_ty(nth(1, pty), nth(1, aty), tvset, sol)))(), xal_t9c_unify_ty(nth(2, pty), nth(2, aty), tvset, s1))
+        } else if ((n == 2) && (h == "?") && (ah == "?")) {
+            xal_t9c_unify_ty(nth(1, pty), nth(1, aty), tvset, sol)
+        } else if ((n == 2) && (h == "?") && stringp(aty)) {
+            xal_t9c_unify_ty(nth(1, pty), aty, tvset, sol)
+        } else if ((n == 2) && (h == "?") && (ah == "list-lit") && tail(aty).is_none()) {
+            cons(true, sol)
+        } else if ((n == 3) && (h == "map") && (ah == "map")) {
+            xal_let_ok((s1(xal_t9c_unify_ty(nth(1, pty), nth(1, aty), tvset, sol)))(), xal_t9c_unify_ty(nth(2, pty), nth(2, aty), tvset, s1))
+        } else if al_truthy(xal_t9c_ty_mentions_tv_p(pty, tvset)) {
+            cons(
+                None,
+                concat("Trait error: an argument does not have the declared ", h, " shape of its type variables at a constrained generic call")
+            )
         } else {
             cons(true, sol)
         }
@@ -23772,7 +24297,7 @@ fn xal_t9c_rw_form(e: Val, env: HashMap<String, Val>, ctx: Vec<Val>) -> XalResPa
 // local
 fn xal_t9c_rw(e: Val, env: HashMap<String, Val>, ctx: Vec<Val>) -> XalResPair {
     if e.is_none() {
-        cons(true, vec![e, None])
+        cons(true, vec![e, vec!["list-lit"]])
     } else if al_eq(e, true) {
         cons(true, vec![e, "bool"])
     } else if numberp(e) {
@@ -23883,7 +24408,8 @@ fn xal_t9c_mask_ctx(ctx: Vec<Val>, hdr: Val) -> Vec<Val> {
             al_at(ctx, 4),
             al_at(ctx, 5),
             al_at(ctx, 6),
-            xal_t9c_mask_mts(tail(hdr), al_at(ctx, 7))
+            xal_t9c_mask_mts(tail(hdr), al_at(ctx, 7)),
+            al_at(ctx, 8)
         ]
     }
 }
@@ -23984,7 +24510,8 @@ fn xal_t9c_check_generic(g: Vec<Val>, ctx: Vec<Val>) -> XalResPair {
         al_at(ctx, 4),
         tvmap,
         sym("check"),
-        al_at(ctx, 7)
+        al_at(ctx, 7),
+        al_at(ctx, 8)
     ];
     let env = xal_t9c_param_env(al_at(g, 4), tvmap, al_at(ctx, 7), HashMap::new());
     let sig = al_at(g, 5);
@@ -24088,7 +24615,8 @@ fn xal_t9c_run(forms: Val) -> XalResPair {
                 xal_t9c_defret_sops(map_keys(sops), sops, xal_t9c_defret(out, mts, HashMap::new())),
                 HashMap::new(),
                 sym("rw"),
-                mts
+                mts,
+                xal_t9c_psigs(forms, mts, HashMap::new())
             ];
             xal_let_ok((_c(xal_t9c_check_generics(al_at(cr, 3), ctx)))(), xal_t9c_resolve_forms(out, ctx, None))
         }))
@@ -30102,8 +30630,85 @@ fn xal_st_t9c_extract_negs() -> Val {
         "(trait (NoRecv a) (nr ((n i64)) -> i64))",
         "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (def (g (a Ord Ord)) ((x a)) -> i64 (cmp x x))",
         "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (impl (Sh str) (def shw ((x str)) -> i64 1)) (def (g (a Ord Sh)) ((x a)) -> i64 (cmp x x))",
-        "(trait (T1 a) (m1 ((x a)) -> i64)) (trait (T2 a) (m2 ((x a)) -> i64)) (trait (T3 a) (m3 ((x a)) -> i64)) (trait (T4 a) (m4 ((x a)) -> i64)) (impl (T1 i64) (def m1 ((x i64)) -> i64 0)) (impl (T1 bool) (def m1 ((x bool)) -> i64 0)) (impl (T1 str) (def m1 ((x str)) -> i64 0)) (impl (T2 i64) (def m2 ((x i64)) -> i64 0)) (impl (T2 bool) (def m2 ((x bool)) -> i64 0)) (impl (T2 str) (def m2 ((x str)) -> i64 0)) (impl (T3 i64) (def m3 ((x i64)) -> i64 0)) (impl (T3 bool) (def m3 ((x bool)) -> i64 0)) (impl (T3 str) (def m3 ((x str)) -> i64 0)) (impl (T4 i64) (def m4 ((x i64)) -> i64 0)) (impl (T4 bool) (def m4 ((x bool)) -> i64 0)) (impl (T4 str) (def m4 ((x str)) -> i64 0)) (def (big (p T1) (q T2) (r T3) (s T4)) ((a p) (b q) (c r) (d s)) -> i64 (m1 a))"
+        "(trait (T1 a) (m1 ((x a)) -> i64)) (trait (T2 a) (m2 ((x a)) -> i64)) (trait (T3 a) (m3 ((x a)) -> i64)) (trait (T4 a) (m4 ((x a)) -> i64)) (impl (T1 i64) (def m1 ((x i64)) -> i64 0)) (impl (T1 bool) (def m1 ((x bool)) -> i64 0)) (impl (T1 str) (def m1 ((x str)) -> i64 0)) (impl (T2 i64) (def m2 ((x i64)) -> i64 0)) (impl (T2 bool) (def m2 ((x bool)) -> i64 0)) (impl (T2 str) (def m2 ((x str)) -> i64 0)) (impl (T3 i64) (def m3 ((x i64)) -> i64 0)) (impl (T3 bool) (def m3 ((x bool)) -> i64 0)) (impl (T3 str) (def m3 ((x str)) -> i64 0)) (impl (T4 i64) (def m4 ((x i64)) -> i64 0)) (impl (T4 bool) (def m4 ((x bool)) -> i64 0)) (impl (T4 str) (def m4 ((x str)) -> i64 0)) (def (big (p T1) (q T2) (r T3) (s T4)) ((a p) (b q) (c r) (d s)) -> i64 (m1 a))",
+        "(data Flag Off (On (n i64))) (trait (Q a) (off-p ((x a)) -> i64)) (impl (Q i64) (def off-p ((x i64)) -> i64 9))",
+        "(data Flag Off (On (n i64))) (trait (Q a) (off-p ((x a)) -> bool)) (impl (Q Flag) (def off-p ((x Flag)) -> bool nil)) (def f ((g Flag)) -> bool (ensures (not result)) (off-p g))",
+        concat(xal_st_t9c_r16_pick("list"), "(def f ((p (list i64)) (q (list (list i64)))) -> i64 (pick p q))"),
+        concat(xal_st_t9c_r16_pick("list"), "(def f ((p (list i64))) -> i64 (pick p (list (list 1))))"),
+        concat(xal_st_t9c_r16_pick("list"), "(def f () -> i64 (pick (list 42) (list (list 1))))"),
+        concat(xal_st_t9c_r16_pick("vec"), "(def f ((p (vec i64)) (q (vec (vec i64)))) -> i64 (pick p q))"),
+        concat(xal_st_t9c_r16_pick("list"), "(def f ((p (list i64)) (q (vec i64))) -> i64 (pick p q))"),
+        concat(xal_st_t9c_r16_sink(), "(def top () -> i64 (fl 3 5))"),
+        concat(xal_st_t9c_r16_sink(), "(def (bad (b Sh)) ((x b)) -> i64 (fl (list x) 5)) (def top () -> i64 (bad 5))"),
+        concat(xal_st_t9c_r16_sink(), "(def (bad (b Sh)) ((x b)) -> i64 (fv (vec x x) 5)) (def top () -> i64 (bad 5))"),
+        concat(xal_st_t9c_r16_sink(), "(def (bad (b Sh)) ((v (list b))) -> i64 (fl (bind ((y (list b))) (if t (values v) (values v)) y) 5)) (def top ((w (list i64))) -> i64 (bad w))"),
+        concat(xal_st_t9c_r16_sink(), "(def (bad (b Sh)) ((v (list b))) -> i64 (fl (if t v) 5)) (def top ((w (list i64))) -> i64 (bad w))"),
+        concat(xal_st_t9c_r16_sink(), "(def (bad (b Sh)) ((v (list b))) -> i64 (fl (and t v) 5)) (def top ((w (list i64))) -> i64 (bad w))"),
+        concat(xal_st_t9c_r16_sink(), "(def (bad (b Sh)) ((v (list b))) -> i64 (match v (z (fl z 5)))) (def top ((w (list i64))) -> i64 (bad w))"),
+        concat(xal_st_t9c_r16_sink(), "(def (bad (b Sh)) ((x b)) -> i64 (fl x 5)) (def top () -> i64 (bad 5))"),
+        concat(xal_st_t9c_r16_sink(), "(def (fo (a Ord)) ((m (? a)) (n a)) -> i64 (cmp n n)) (def (bad (b Sh)) ((x b)) -> i64 (fo x 5)) (def top () -> i64 (bad 5))"),
+        concat(xal_st_t9c_r16_sink(), "(def (fm (a Ord)) ((m (map i64 a)) (n a)) -> i64 (cmp n n)) (def (bad (b Sh)) ((x b)) -> i64 (fm x 5)) (def top () -> i64 (bad 5))"),
+        concat(xal_st_t9c_r16_sink(), "(def (ft (a Ord)) ((m (tuple a i64)) (n a)) -> i64 (cmp n n)) (def (bad (b Sh)) ((x b)) -> i64 (ft x 5)) (def top () -> i64 (bad 5))"),
+        concat(xal_st_t9c_r16_sink(), "(def (flo (a Ord)) ((m (list (? a))) (n a)) -> i64 (cmp n n)) (def (bad (b Sh)) ((v (list b))) -> i64 (flo v 5)) (def top ((w (list i64))) -> i64 (bad w))"),
+        concat(xal_st_t9c_r16_sink(), "(def (fpo (a Ord)) ((m (pair (? a) i64)) (n a)) -> i64 (cmp n n)) (def (bad (b Sh)) ((p (pair b i64))) -> i64 (fpo p 5)) (def top ((w (pair i64 i64))) -> i64 (bad w))"),
+        concat(xal_st_t9c_r16_sink(), "(def (bad (b Sh)) ((x b)) -> i64 (ensures (= result 0)) (let (((u i64) x)) (cmp u u))) (def top () -> i64 (bad 5))"),
+        concat(xal_st_t9c_r16_sink(), "(def (bad (b Sh)) ((x b)) -> i64 (let (((u i64) (car (list x)))) (cmp u u))) (def top () -> i64 (bad 5))"),
+        concat(xal_st_t9c_r16_sink(), "(def (bad (b Sh)) ((x b)) -> i64 (cmp (fx+ x 1) 0)) (def top () -> i64 (bad 5))"),
+        concat(xal_st_t9c_r16_sink(), "(def (bad (b Sh)) ((x b)) -> i64 (cmp (fx+ (car (list x)) 1) 0)) (def top () -> i64 (bad 5))"),
+        concat(xal_st_t9c_r16_sink(), "(struct Box (v i64)) (def (bad (b Sh)) ((x b)) -> i64 (cmp (Box-v (make-Box x)) 0)) (def top () -> i64 (bad 5))"),
+        concat(xal_st_t9c_r16_sink(), "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (cmp (h x) 0)) (def top () -> i64 (bad 5))"),
+        concat(xal_st_t9c_r16_sink(), "(def (bad (b Sh)) ((x b)) -> i64 (cmp (if (< x 1) 1 0) 0)) (def top () -> i64 (bad 5))"),
+        concat(xal_st_t9c_r16_sink(), "(def top ((s str)) -> i64 (cmp (string-length s) 0))")
     ]
+}
+
+/// Wave-T9C programs that MUST extract: the well-typed controls of the round-2 rejections, an optional parameter
+/// solved from an optional, a bare value or nil, and the typed containers solving reads through (a `cons` pair, an
+/// `if` joining a declared list with a literal, a `let` or `progn` result, `reverse` and `append`).
+// local
+fn xal_st_t9c_extract_poss() -> Vec<String> {
+    let pre = concat(xal_st_t9c_r16_sink(), "(def (fo (a Ord)) ((m (? a)) (n a)) -> i64 (cmp n n)) ", "(def (fpr (a Ord)) ((xs (pair a a)) (n a)) -> i64 (cmp n n)) ", "(def (cgt (a Ord)) ((xs (list a)) (p a) (acc i64)) -> i64 (if (null xs) acc (cgt (cdr xs) p (+ acc 1)))) ");
+    vec![
+        concat(pre, "(def (good (b Ord)) ((o (? b)) (x b)) -> i64 (fo o x)) (def top ((o (? i64))) -> i64 (good o 5))"),
+        concat(pre, "(def (good (b Ord)) ((x b)) -> i64 (fo x x)) (def top () -> i64 (+ (good 5) (fo nil 3) (fo 4 3)))"),
+        concat(pre, "(def (good (b Ord)) ((x b)) -> i64 (let (((u b) x)) (cmp u u))) (def top () -> i64 (good 5))"),
+        concat(pre, "(def (good (b Sh)) ((xs (list b)) (k i64)) -> i64 (let (((n i64) (len xs))) (cmp (fx+ n k) 0))) (def top ((w (list i64))) -> i64 (good w 3))"),
+        concat(pre, "(struct Box (v i64)) (def (good (b Sh)) ((x b) (k i64)) -> i64 (cmp (Box-v (make-Box k)) 0)) (def top () -> i64 (good 5 3))"),
+        concat(pre, "(def top () -> i64 (fpr (cons 1 2) 5))"),
+        concat(pre, "(def top ((c bool) (xs (list i64))) -> i64 (cgt (if c xs (list 1 2)) 3 0))"),
+        concat(pre, "(def top ((xs (list i64))) -> i64 (cgt (let ((y xs)) y) 3 0))"),
+        concat(pre, "(def top ((xs (list i64))) -> i64 (+ (fl (reverse xs) 5) (fl (append xs xs) 5)))"),
+        concat(pre, "(def top ((x i64)) -> i64 (+ (cmp (let ((y x)) y) 3) (cmp (progn 1 x) 3)))")
+    ]
+}
+
+/// Verifies that every positive snippet parses and extracts through `xal-translate-program`.
+// local
+fn xal_st_all_extracted_p(srcs: Vec<String>) -> bool {
+    if srcs.is_none() {
+        true
+    } else {
+        xal_let_ok_nil(p(xal_parse_lisp(head(srcs)))(), {
+            let (ok, _msg, _dc, _lc) = xal_translate_program(p, "ExtractTest");
+            if al_truthy(ok) {
+                xal_st_all_extracted_p(tail(srcs))
+            } else {
+                None
+            }
+        })
+    }
+}
+
+/// Shared prefix of the r16 HIGH-3 rejections: Tag at i64 and a generic `pick` over two `(shape a)` parameters.
+// local
+fn xal_st_t9c_r16_pick(shape: String) -> String {
+    concat("(trait (Tag a) (tg ((x a)) -> i64)) (impl (Tag i64) (def tg ((x i64)) -> i64 1)) (def (pick (a Tag)) ((xs (", shape, " a)) (ys (", shape, " a))) -> i64 0) ")
+}
+
+/// Shared prefix of the r16 laundering rejections: Ord and Sh at i64 only and Ord-constrained container sinks.
+// local
+fn xal_st_t9c_r16_sink() -> String {
+    concat("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) ", "(trait (Sh b) (shw ((x b)) -> i64)) (impl (Sh i64) (def shw ((x i64)) -> i64 1)) ", "(def (fl (a Ord)) ((xs (list a)) (n a)) -> i64 (cmp n n)) (def (fv (a Ord)) ((xs (vec a)) (n a)) -> i64 (cmp n n)) ")
 }
 
 /// Wave-T9C buggy impls, buggy carried contracts and buggy laws that MUST extract cleanly and then be
@@ -30139,10 +30744,13 @@ fn xal_st_t9c_kernel_negs() -> Val {
 fn xal_st_prep_t9c_traits(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
     let negs = xal_st_t9c_extract_negs();
     let all_rej = xal_st_all_rejected_p(negs);
+    let all_ext = xal_st_all_extracted_p(xal_st_t9c_extract_poss());
     let rej_cnt = xal_proper_list_len(negs);
     let pres = xal_parse_lisp(xal_st_t9c_pos_src());
     if all_rej.is_none() {
         vec![sym("done"), None, "T9C negative extraction parity case was not rejected"]
+    } else if all_ext.is_none() {
+        vec![sym("done"), None, "T9C positive extraction parity case was rejected"]
     } else if head(pres).is_none() {
         vec![sym("done"), None, tail(pres)]
     } else if lean_bin.is_none() {

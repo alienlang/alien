@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1215 fns, 0 structs | 81 effectful]
+// [Alien pure view (ts) | 1242 fns, 0 structs | 81 effectful]
 // effects: sys-exec=5, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -22407,8 +22407,9 @@ function xalT9cStructOps(sn: unknown, flds: unknown, acc: ReadonlyMap<string, bo
 }
 
 /**
- * Collects a `data` declaration's variant constructor names, bare nullary variants included; an unreadable
- * variant fails the program closed.
+ * Collects a `data` declaration's variant constructor names, bare nullary variants included, with each variant's
+ * generated `<variant>-p` predicate (as the native verifier's `xan-t9c-sop-var` does); an unreadable variant fails the
+ * program closed.
  */
 // local
 function xalT9cDataOps(vs: unknown, acc: ReadonlyMap<string, boolean>): XalResPair {
@@ -22422,7 +22423,8 @@ function xalT9cDataOps(vs: unknown, acc: ReadonlyMap<string, boolean>): XalResPa
   } else {
     const v = head(vs);
     if ((symbolp(v) && (!(v === null)) && (!(al_eq(v, true))))) {
-      return xalT9cDataOps(tail(vs), mapPut(acc, stringDowncase(al_str(v)), true));
+      const vlow = stringDowncase(al_str(v));
+      return xalT9cDataOps(tail(vs), mapPut(mapPut(acc, vlow, true), (vlow + "-p"), true));
     } else if ((pairp(v) && symbolp(head(v)) && (!(head(v) === null)))) {
       const vlow = stringDowncase(al_str(head(v)));
       return xalLetOk((a(xalT9cVarFieldOps(vlow, tail(v), mapPut(mapPut(acc, vlow, true), (vlow + "-p"), true))))(), xalT9cDataOps(tail(vs), a));
@@ -23538,7 +23540,8 @@ function xalT9cNamedTy(ty: unknown, tvmap: ReadonlyMap<string, unknown>, mts: Re
 /**
  * Static type of a declared annotation for T9C dispatch: a scalar, a declared pure struct or data type, a
  * header type variable while checking a generic pre-substitution, one of the container shapes an element is
- * read back out of (`("list" T)`, `("vec" T)`, `("pair" A B)`), or nil (unknown), which fails closed.
+ * read back out of (`("list" T)`, `("vec" T)`, `("pair" A B)`), an optional `("?" T)` or map `("map" K V)` that
+ * constrained-generic solving matches structurally, or nil (unknown), which fails closed.
  */
 // local
 function xalT9cTyOf(ty: unknown, tvmap: ReadonlyMap<string, unknown>, mts: ReadonlyMap<string, boolean>): unknown {
@@ -23584,6 +23587,21 @@ function xalT9cTyOf(ty: unknown, tvmap: ReadonlyMap<string, unknown>, mts: Reado
         return null;
       } else {
         return ["pair", a, b];
+      }
+    } else if (((n === 2n) && al_equal(h, "?"))) {
+      const e = xalT9cTyOf(nth(1n, ty), tvmap, mts);
+      if ((e === null)) {
+        return null;
+      } else {
+        return ["?", e];
+      }
+    } else if (((n === 3n) && al_equal(h, "map"))) {
+      const k = xalT9cTyOf(nth(1n, ty), tvmap, mts);
+      const v = xalT9cTyOf(nth(2n, ty), tvmap, mts);
+      if (((k === null) || (v === null))) {
+        return null;
+      } else {
+        return ["map", k, v];
       }
     } else if (((n === 2n) && pairp(head(tail(ty))))) {
       return xalT9cNamedTy(head(ty), tvmap, mts);
@@ -23909,6 +23927,122 @@ function xalT9cSopVars(nstr: string, vars: unknown, mts: ReadonlyMap<string, boo
 }
 
 /**
+ * Declared parameters of every plain (non-parameterized) def and of the constructors, accessors and updaters the
+ * readable struct and data declarations generate, one `(type . annotation)` pair per parameter (an untyped one is
+ * `(nil . nil)`), so a generic body cannot pass a value of a caller type variable where one declares a concrete type.
+ */
+// local
+function xalT9cPsigs(forms: unknown, mts: ReadonlyMap<string, boolean>, acc: ReadonlyMap<string, unknown>): ReadonlyMap<string, unknown> {
+  if ((!pairp(forms))) {
+    return acc;
+  } else {
+    const f = head(forms);
+    const hn = xalT9cHead(f);
+    const nm = (
+      (pairp(f) &&
+        pairp(tail(f)) &&
+        symbolp(head(tail(f))) &&
+        (!(head(tail(f)) === null)) &&
+        (!(al_eq(head(tail(f)), true))))
+        ? head(tail(f))
+        : null
+    );
+    const nstr = ((nm === null) ? "" : stringDowncase(al_str(nm)));
+    if ((nm === null)) {
+      return xalT9cPsigs(tail(forms), mts, acc);
+    } else if (((al_equal(hn, "def") ||
+        al_equal(hn, "def-") ||
+        al_equal(hn, "defun") ||
+        al_equal(hn, "defun-local")) &&
+      pairp(tail(tail(f))))) {
+      return xalT9cPsigs(tail(forms), mts, mapPut(acc, nstr, xalT9cPsigParams(nth(2n, f), mts, null)));
+    } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
+      const fs = xalT9cFlatFields(tail(tail(f)), null);
+      const self = cons(nstr, nm);
+      return xalT9cPsigs(tail(forms), mts, xalT9cPsigSfields(nstr, self, fs, mts, mapPut(acc, ("make-" + nstr), xalT9cPsigParams(fs, mts, null))));
+    } else if (al_equal(hn, "data")) {
+      return xalT9cPsigs(tail(forms), mts, xalT9cPsigVars(cons(nstr, nm), tail(tail(f)), mts, acc));
+    } else {
+      return xalT9cPsigs(tail(forms), mts, acc);
+    }
+  }
+}
+
+/** `(type . annotation)` pairs of one parameter or field list, in order. */
+// local
+function xalT9cPsigParams(ps: unknown, mts: ReadonlyMap<string, boolean>, acc: readonly unknown[]): readonly unknown[] {
+  if ((!pairp(ps))) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    return xalT9cPsigParams(tail(ps), mts, cons(
+      (
+        (pairp(p) && pairp(tail(p)) && symbolp(head(p)))
+          ? cons(xalT9cTyOf(nth(1n, p), new Map(), mts), nth(1n, p))
+          : cons(null, null)
+      ),
+      acc
+    ));
+  }
+}
+
+/**
+ * Accessor and updater parameters of one struct's fields: `<s>-<f>` takes the struct, `<s>-with-<f>` the struct and
+ * the field's type.
+ */
+// local
+function xalT9cPsigSfields(nstr: string, self: unknown, fs: unknown, mts: ReadonlyMap<string, boolean>, acc: ReadonlyMap<string, unknown>): ReadonlyMap<string, unknown> {
+  if ((!pairp(fs))) {
+    return acc;
+  } else {
+    const fd = head(fs);
+    const ok = (pairp(fd) && (pairp(tail(fd)) && (symbolp(head(fd)) && al_bool((!(head(fd) === null))))));
+    const fnm = (al_truthy(ok) ? stringDowncase(al_str(head(fd))) : "");
+    return xalT9cPsigSfields(nstr, self, tail(fs), mts, (
+      (!al_truthy(ok))
+        ? acc
+        : mapPut(mapPut(acc, (nstr + "-" + fnm), [self]), (nstr + "-with-" + fnm), [self, cons(xalT9cTyOf(nth(1n, fd), new Map(), mts), nth(1n, fd))])
+    ));
+  }
+}
+
+/**
+ * Constructor and accessor parameters of every variant of one data declaration: a variant constructor takes its
+ * fields and a field accessor `<v>-<f>` the data type.
+ */
+// local
+function xalT9cPsigVars(self: unknown, vars: unknown, mts: ReadonlyMap<string, boolean>, acc: ReadonlyMap<string, unknown>): ReadonlyMap<string, unknown> {
+  if ((!pairp(vars))) {
+    return acc;
+  } else {
+    const v = head(vars);
+    return xalT9cPsigVars(self, tail(vars), mts, (
+      (pairp(v) && symbolp(head(v)) && (!(head(v) === null)))
+        ? (() => {
+          const vstr = stringDowncase(al_str(head(v)));
+          const fs = xalT9cFlatFields(tail(v), null);
+          return xalT9cPsigVfields(vstr, self, fs, mapPut(acc, vstr, xalT9cPsigParams(fs, mts, null)));
+        })()
+        : acc
+    ));
+  }
+}
+
+/** Field accessor parameters `<v>-<f>` of one data variant. */
+// local
+function xalT9cPsigVfields(vstr: string, self: unknown, fs: unknown, acc: ReadonlyMap<string, unknown>): ReadonlyMap<string, unknown> {
+  if ((!pairp(fs))) {
+    return acc;
+  } else {
+    return xalT9cPsigVfields(vstr, self, tail(fs), (
+      (pairp(head(fs)) && symbolp(head(head(fs))) && (!(head(head(fs)) === null)))
+        ? mapPut(acc, (vstr + "-" + stringDowncase(al_str(head(head(fs))))), [self])
+        : acc
+    ));
+  }
+}
+
+/**
  * Carries the declaration-generated operation types into the return-type table, never over a type a
  * definition of the same name already supplied.
  */
@@ -24050,7 +24184,12 @@ function xalT9cAllI64TysP(tys: readonly unknown[]): boolean {
   }
 }
 
-/** Infers the static result type of a plain call to a total builtin or declared def, returning nil when unknown. */
+/**
+ * Infers the static result type of a plain call to a total builtin or declared def, returning nil when unknown.
+ * `string-length` and `char-code` stay unknown: the compiler's resolver does not type them as receivers either. Inside
+ * a generic body (`'check` mode) an `fx` operation over an operand of unknown type is unknown too, since that operand
+ * may hold a caller type variable the compiler would reject there.
+ */
 // local
 function xalT9cPlainRetTy(hn: string, atys: readonly unknown[], ctx: readonly unknown[]): unknown {
   const dr = al_map_get_or(al_at(ctx, 4n), hn, null);
@@ -24069,10 +24208,13 @@ function xalT9cPlainRetTy(hn: string, atys: readonly unknown[], ctx: readonly un
     al_equal(hn, "fxor") ||
     al_equal(hn, "fxxor") ||
     al_equal(hn, "fxshl") ||
-    al_equal(hn, "fxshr") ||
-    al_equal(hn, "len") ||
-    al_equal(hn, "string-length") ||
-    al_equal(hn, "char-code"))) {
+    al_equal(hn, "fxshr"))) {
+    if ((al_eq(al_at(ctx, 6n), sym("check")) && (!al_truthy(xalT9cAllKnownP(atys))))) {
+      return null;
+    } else {
+      return "i64";
+    }
+  } else if (al_equal(hn, "len")) {
     return "i64";
   } else if (((al_equal(hn, "+") || al_equal(hn, "-") || al_equal(hn, "*")) &&
     pairp(atys) &&
@@ -24096,22 +24238,382 @@ function xalT9cPlainRetTy(hn: string, atys: readonly unknown[], ctx: readonly un
   } else if ((al_equal(hn, "cat") || al_equal(hn, "str") || al_equal(hn, "string-append"))) {
     return "str";
   } else if ((al_equal(hn, "if") && (xalProperListLen(atys) === 3n))) {
-    const t1 = nth(1n, atys);
-    const t2 = nth(2n, atys);
-    if (((!(t1 === null)) && al_equal(t1, t2))) {
-      return t1;
-    } else {
-      return null;
-    }
+    return xalT9cJoinTy(nth(1n, atys), nth(2n, atys));
+  } else if ((al_equal(hn, "progn") && pairp(atys))) {
+    return nth(al_wrap((xalProperListLen(atys) - 1n)), atys);
+  } else if (al_equal(hn, "list")) {
+    return xalT9cLitTy("list-lit", atys);
+  } else if (al_equal(hn, "vec")) {
+    return xalT9cLitTy("vec-lit", atys);
+  } else if ((al_equal(hn, "cons") && (xalProperListLen(atys) === 2n))) {
+    return xalT9cConsLitTy(head(atys), nth(1n, atys));
+  } else if ((al_equal(hn, "reverse") && (xalProperListLen(atys) === 1n))) {
+    return xalT9cAsLitTy("list", head(atys));
+  } else if ((al_equal(hn, "append") && pairp(atys))) {
+    return xalT9cAppendLitTy(atys, ["list-lit"]);
   } else {
     return null;
   }
 }
 
-/** Rewrites an ordinary call or special form, inferring concrete scalar types from known defs, `if`, and total builtins. */
+/** True when no inferred type in `tys` is unknown. */
+// local
+function xalT9cAllKnownP(tys: readonly unknown[]): boolean {
+  if ((tys === null)) {
+    return true;
+  } else if ((head(tys) === null)) {
+    return null;
+  } else {
+    return xalT9cAllKnownP(tail(tys));
+  }
+}
+
+/**
+ * Type of an `if` whose branches have types `t1` and `t2`: their common type, or the literal form of a list or
+ * vector both branches are (a declared `(list T)` joins a `(list ...)` literal of T, or nil, as `("list-lit" T)`).
+ */
+// local
+function xalT9cJoinTy(t1: unknown, t2: unknown): unknown {
+  if (((!(t1 === null)) && al_equal(t1, t2))) {
+    return t1;
+  } else if (((t1 === null) || (t2 === null))) {
+    return null;
+  } else {
+    const l1 = xalT9cAsLitTy("list", t1);
+    const l2 = xalT9cAsLitTy("list", t2);
+    const v1 = xalT9cAsLitTy("vec", t1);
+    const v2 = xalT9cAsLitTy("vec", t2);
+    if (((!(l1 === null)) && (!(l2 === null)))) {
+      return xalT9cMeetLitTy(l1, l2);
+    } else if (((!(v1 === null)) && (!(v2 === null)))) {
+      return xalT9cMeetLitTy(v1, v2);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Literal form `("list-lit" ...)` (or `("vec-lit" ...)` for `kind` "vec") of a declared or literal container type of
+ * that kind, else nil.
+ */
+// local
+function xalT9cAsLitTy(kind: string, ty: unknown): unknown {
+  const h = xalT9cCtyHead(ty);
+  const lit = (kind + "-lit");
+  if (al_equal(h, lit)) {
+    return ty;
+  } else if ((al_equal(h, kind) && (xalProperListLen(ty) === 2n))) {
+    return [lit, nth(1n, ty)];
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Common literal type of two literal container types of one kind: an empty literal takes the other's element type,
+ * equal element types are kept, and different ones are unknown.
+ */
+// local
+function xalT9cMeetLitTy(a: unknown, b: unknown): unknown {
+  if ((tail(a) === null)) {
+    return b;
+  } else if ((tail(b) === null)) {
+    return a;
+  } else if (al_equal(nth(1n, a), nth(1n, b))) {
+    return a;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Type of `(append l ...)`: the literal list type every argument shares, or nil when one is not a list of the
+ * common element type.
+ */
+// local
+function xalT9cAppendLitTy(tys: readonly unknown[], acc: unknown): unknown {
+  if ((tys === null)) {
+    return acc;
+  } else {
+    const l = xalT9cAsLitTy("list", head(tys));
+    if ((l === null)) {
+      return null;
+    } else {
+      const m = xalT9cMeetLitTy(acc, l);
+      if ((m === null)) {
+        return null;
+      } else {
+        return xalT9cAppendLitTy(tail(tys), m);
+      }
+    }
+  }
+}
+
+/**
+ * Literal container type `(head T)` when every element type is the one named type T, `(head)` when there are no
+ * elements, else nil (unknown).
+ */
+// local
+function xalT9cLitTy(head_2: string, atys: readonly unknown[]): unknown {
+  if ((atys === null)) {
+    return [head_2];
+  } else if ((stringp(head(atys)) && al_truthy(xalT9cAllTyP(tail(atys), head(atys))))) {
+    return [head_2, head(atys)];
+  } else {
+    return null;
+  }
+}
+
+/** True when every type in `tys` is the named type `ty`. */
+// local
+function xalT9cAllTyP(tys: readonly unknown[], ty: string): boolean {
+  if ((tys === null)) {
+    return true;
+  } else if ((!(al_equal(head(tys), ty)))) {
+    return null;
+  } else {
+    return xalT9cAllTyP(tail(tys), ty);
+  }
+}
+
+/**
+ * Type of `(cons e l)`: a literal list of e's named type when l is a list (literal or declared) of that type or the
+ * empty literal, a literal pair `("pair-lit" E L)` when l has a known non-list type, else nil (unknown).
+ */
+// local
+function xalT9cConsLitTy(ety: unknown, lty: unknown): unknown {
+  const h = xalT9cCtyHead(lty);
+  if (((ety === null) || (lty === null))) {
+    return null;
+  } else if ((al_equal(h, "list") || al_equal(h, "list-lit"))) {
+    if ((!stringp(ety))) {
+      return null;
+    } else if ((al_equal(h, "list-lit") && (tail(lty) === null))) {
+      return ["list-lit", ety];
+    } else if (al_equal(nth(1n, lty), ety)) {
+      return ["list-lit", ety];
+    } else {
+      return null;
+    }
+  } else {
+    return ["pair-lit", ety, lty];
+  }
+}
+
+/**
+ * Rewrites an ordinary call or special form, inferring concrete scalar types from known defs, `if`, and total builtins.
+ * Inside a generic body (`'check` mode) a named call's arguments are first checked by `xal-t9c-check-plain-args`.
+ */
 // local
 function xalT9cRwPlain(e: unknown, hn: string, env: ReadonlyMap<string, unknown>, ctx: readonly unknown[]): XalResPair {
-  return xalLetOk((hr((symbolp(head(e)) ? cons(true, [head(e), null]) : xalT9cRw(head(e), env, ctx))))(ar(xalT9cRwArgs(tail(e), env, ctx, null, null))), cons(true, [cons(al_at(hr, 0n), al_at(ar, 0n)), xalT9cPlainRetTy(hn, al_at(ar, 1n), ctx)]));
+  return xalLetOk((hr((symbolp(head(e)) ? cons(true, [head(e), null]) : xalT9cRw(head(e), env, ctx))))(
+    ar(xalT9cRwArgs(tail(e), env, ctx, null, null)),
+    _ck(
+      (
+        (al_eq(al_at(ctx, 6n), sym("check")) && symbolp(head(e)) && (!env.has(hn)))
+          ? xalT9cCheckPlainArgs(hn, al_at(ar, 1n), ctx)
+          : cons(true, true)
+      )
+    )
+  ), cons(true, [cons(al_at(hr, 0n), al_at(ar, 0n)), xalT9cPlainRetTy(hn, al_at(ar, 1n), ctx)]));
+}
+
+/**
+ * Inside a generic body, refuses a value whose type mentions a caller type variable where the compiler requires a
+ * concrete type: an operand of an arithmetic, comparison or string builtin, or a parameter a plain def or a struct
+ * or data operation declares at a type other than `any`, so the value can never reach a trait call as that type
+ * (`(cmp (fx+ x 1) 0)`, `(cmp (box-v (make-box x)) 0)` for `x : b`).
+ */
+// local
+function xalT9cCheckPlainArgs(hn: string, atys: readonly unknown[], ctx: readonly unknown[]): XalResPair {
+  const caller = al_at(ctx, 5n);
+  if ((al_at(ctx, 8n)).has(hn)) {
+    return xalT9cCheckPsig(hn, (al_at(ctx, 8n)).get(hn), atys, caller);
+  } else if (al_truthy(xalT9cOperandOpP(hn))) {
+    if (al_truthy(xalT9cSomeCallerTvP(atys, caller))) {
+      return cons(
+        null,
+        ("Trait error: " + hn + " takes a value of a caller type variable inside a constrained generic")
+      );
+    } else {
+      return cons(true, true);
+    }
+  } else {
+    return cons(true, true);
+  }
+}
+
+/**
+ * Builtins whose operands must have a concrete numeric or string type, which the compiler refuses for a value of a
+ * caller type variable (`len`, `null`, `not`, `=`, `equal`, `eq`, `str` and `char-code` accept any value).
+ */
+// local
+function xalT9cOperandOpP(hn: string): boolean {
+  return (
+    al_equal(hn, "fx+") ||
+    (
+      al_equal(hn, "fx-") ||
+      (
+        al_equal(hn, "fx*") ||
+        (
+          al_equal(hn, "fxand") ||
+          (
+            al_equal(hn, "fxor") ||
+            (
+              al_equal(hn, "fxxor") ||
+              (
+                al_equal(hn, "fxshl") ||
+                (
+                  al_equal(hn, "fxshr") ||
+                  (
+                    al_equal(hn, "fx=") ||
+                    (
+                      al_equal(hn, "fx<") ||
+                      (
+                        al_equal(hn, "fx>") ||
+                        (
+                          al_equal(hn, "fx<=") ||
+                          (
+                            al_equal(hn, "fx>=") ||
+                            (
+                              al_equal(hn, "+") ||
+                              (
+                                al_equal(hn, "-") ||
+                                (
+                                  al_equal(hn, "*") ||
+                                  (
+                                    al_equal(hn, "<") ||
+                                    (
+                                      al_equal(hn, ">") ||
+                                      (
+                                        al_equal(hn, "<=") ||
+                                        (
+                                          al_equal(hn, ">=") ||
+                                          (al_equal(hn, "cat") || (al_equal(hn, "string-append") || al_equal(hn, "string-length")))
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** True when some type in `tys` mentions a caller type variable. */
+// local
+function xalT9cSomeCallerTvP(tys: readonly unknown[], caller: ReadonlyMap<string, unknown>): boolean {
+  if ((tys === null)) {
+    return null;
+  } else if (al_truthy(xalT9cTyMentionsCallerTvP(head(tys), caller))) {
+    return true;
+  } else {
+    return xalT9cSomeCallerTvP(tail(tys), caller);
+  }
+}
+
+/** True when an inferred type is, or has a component that is, one of the caller type variables in `caller`. */
+// local
+function xalT9cTyMentionsCallerTvP(ty: unknown, caller: ReadonlyMap<string, unknown>): boolean {
+  if (stringp(ty)) {
+    return al_bool(caller.has(ty));
+  } else if (pairp(ty)) {
+    return al_or(
+      xalT9cTyMentionsCallerTvP(head(ty), caller),
+      () => xalT9cTyMentionsCallerTvP(tail(ty), caller)
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Walks one call's argument types against a plain callee's declared `(type . annotation)` parameters: an argument
+ * whose type mentions a caller type variable must match a parameter annotated at anything but `any`.
+ */
+// local
+function xalT9cCheckPsig(hn: string, ps: readonly unknown[], atys: readonly unknown[], caller: ReadonlyMap<string, unknown>): XalResPair {
+  if (((!pairp(ps)) || (!pairp(atys)))) {
+    return cons(true, true);
+  } else if (((!(tail(head(ps)) === null)) &&
+    (!al_truthy(xalT9cAnyAnnP(tail(head(ps))))) &&
+    al_truthy(xalT9cTyMentionsCallerTvP(head(atys), caller)) &&
+    (!((!(head(head(ps)) === null)) && al_truthy(xalT9cTyCompatP(head(head(ps)), head(atys))))))) {
+    return cons(
+      null,
+      ("Trait error: an argument to " + hn + " of a caller type variable does not have its declared type" + " inside a constrained generic")
+    );
+  } else {
+    return xalT9cCheckPsig(hn, tail(ps), tail(atys), caller);
+  }
+}
+
+/** True for the dynamic annotation `any`, which accepts a value of any type. */
+// local
+function xalT9cAnyAnnP(ann: unknown): boolean {
+  return (symbolp(ann) && (al_bool((!(ann === null))) && al_equal(stringDowncase(al_str(ann)), "any")));
+}
+
+/**
+ * True when a value of inferred type `i` may stand where type `d` is declared: the same type, a list, vector or pair
+ * literal of its shape, a bare value of T or nil at an optional `(? T)`, or nil (false) at `bool`.
+ */
+// local
+function xalT9cTyCompatP(d: unknown, i: unknown): boolean {
+  const dh = xalT9cCtyHead(d);
+  if (al_equal(d, i)) {
+    return true;
+  } else if ((al_equal(dh, "list") || al_equal(dh, "vec"))) {
+    const l = xalT9cAsLitTy(dh, i);
+    return (al_bool((!(l === null))) && (al_bool((tail(l) === null)) || al_equal(nth(1n, l), nth(1n, d))));
+  } else if (al_equal(dh, "pair")) {
+    return (al_equal(xalT9cCtyHead(i), "pair-lit") && al_equal(tail(i), tail(d)));
+  } else if (al_equal(dh, "?")) {
+    return (
+      al_equal(nth(1n, d), i) ||
+      (al_equal(xalT9cCtyHead(i), "list-lit") && al_bool((tail(i) === null)))
+    );
+  } else if (al_equal(d, "bool")) {
+    return (al_equal(xalT9cCtyHead(i), "list-lit") && al_bool((tail(i) === null)));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Static type of one typed `let` binder. Outside a generic body it is the declared type, as the compiler checks the
+ * value against it. Inside one (`'check` mode) the declaration must agree with a value whose type mentions a caller
+ * type variable (the compiler rejects `((u i64) x)` for `x : b`, so the annotation can never launder `b` into an i64
+ * trait call), and a declaration over a value of unknown type is not trusted, the binder staying unknown, since that
+ * value may hold a caller type variable too.
+ */
+// local
+function xalT9cBindTy(nm: unknown, ann: unknown, dty: unknown, ity: unknown, ctx: readonly unknown[]): XalResPair {
+  if ((!(al_eq(al_at(ctx, 6n), sym("check"))))) {
+    return cons(true, dty);
+  } else if (((!(dty === null)) && (!(ity === null)) && al_truthy(xalT9cTyCompatP(dty, ity)))) {
+    return cons(true, dty);
+  } else if ((al_truthy(xalT9cTyMentionsCallerTvP(ity, al_at(ctx, 5n))) && (!al_truthy(xalT9cAnyAnnP(ann))))) {
+    return cons(
+      null,
+      ("Trait error: typed binding " + stringDowncase(al_str(nm)) + " declares another type than its value" + " of a caller type variable inside a constrained generic")
+    );
+  } else {
+    return cons(true, null);
+  }
 }
 
 /**
@@ -24141,8 +24643,15 @@ function xalT9cRwBinds(bs: unknown, ienv: ReadonlyMap<string, unknown>, cur: Rea
           : null
       );
       const nm = (al_truthy(typed) ? head(bv) : ((symbolp(bv) && (!(bv === null))) ? bv : null));
-      return xalLetOk((_sh(((nm === null) ? cons(true, true) : xalT9cCheckShadow([nm], ctx))))(), (() => {
-        const ty = (al_truthy(typed) ? xalT9cTyOf(nth(1n, bv), al_at(ctx, 5n), al_at(ctx, 7n)) : al_at(ir, 1n));
+      return xalLetOk((_sh(((nm === null) ? cons(true, true) : xalT9cCheckShadow([nm], ctx))))(
+        ty(
+          (
+            al_truthy(typed)
+              ? xalT9cBindTy(nm, nth(1n, bv), xalT9cTyOf(nth(1n, bv), al_at(ctx, 5n), al_at(ctx, 7n)), al_at(ir, 1n), ctx)
+              : cons(true, al_at(ir, 1n))
+          )
+        )
+      ), (() => {
         const ncur = ((nm === null) ? cur : mapPut(cur, stringDowncase(al_str(nm)), ty));
         return xalT9cRwBinds(tail(bs), (al_truthy(seq) ? ncur : ienv), ncur, seq, ctx, cons([bv, al_at(ir, 0n)], acc));
       })());
@@ -24150,13 +24659,31 @@ function xalT9cRwBinds(bs: unknown, ienv: ReadonlyMap<string, unknown>, cur: Rea
   }
 }
 
-/** Rewrites `let` / `let*` / `par-let`, threading binder types into the body environment. */
+/**
+ * Rewrites a body form list like `xal-t9c-rw-list`, also returning the inferred type of its last form (nil for an
+ * empty or dotted list), so a `let` has the type its body returns.
+ */
+// local
+function xalT9cRwBody(xs: unknown, env: ReadonlyMap<string, unknown>, ctx: readonly unknown[], acc: readonly unknown[], lty: unknown): XalResPair {
+  if ((xs === null)) {
+    return cons(true, [reverse(acc), lty]);
+  } else if ((!pairp(xs))) {
+    return cons(true, [xalRevAppend(acc, xs), null]);
+  } else {
+    return xalLetOk((r(xalT9cRw(head(xs), env, ctx)))(), xalT9cRwBody(tail(xs), env, ctx, cons(al_at(r, 0n), acc), al_at(r, 1n)));
+  }
+}
+
+/**
+ * Rewrites `let` / `let*` / `par-let`, threading binder types into the body environment; the form has the type of
+ * its last body form, as in the compiler.
+ */
 // local
 function xalT9cRwLet(e: unknown, env: ReadonlyMap<string, unknown>, ctx: readonly unknown[], seq: boolean): XalResPair {
   if ((!pairp(tail(e)))) {
     return xalT9cRwPlain(e, xalT9cHead(e), env, ctx);
   } else {
-    return xalLetOk((br(xalT9cRwBinds(head(tail(e)), env, env, seq, ctx, null)))(), xalLetOk((body(xalT9cRwList(tail(tail(e)), al_at(br, 1n), ctx, null)))(), cons(true, [cons(head(e), cons(al_at(br, 0n), body)), null])));
+    return xalLetOk((br(xalT9cRwBinds(head(tail(e)), env, env, seq, ctx, null)))(), xalLetOk((body(xalT9cRwBody(tail(tail(e)), al_at(br, 1n), ctx, null, null)))(), cons(true, [cons(head(e), cons(al_at(br, 0n), al_at(body, 0n))), al_at(body, 1n)])));
   }
 }
 
@@ -24384,15 +24911,36 @@ function xalT9cSolve(ps: unknown, tys: readonly unknown[], tvset: ReadonlyMap<st
         return xalT9cSolve(tail(ps), tail(tys), tvset, callerTvs, mts, mapPut(sol, low, aty));
       }
     } else {
-      return xalLetOk((nsol(xalT9cUnifyTy(pty, head(tys), tvset, sol)))(), xalT9cSolve(tail(ps), tail(tys), tvset, callerTvs, mts, nsol));
+      if (((head(tys) === null) && al_truthy(xalT9cTyMentionsTvP(pty, tvset)))) {
+        return cons(null, "Trait error: cannot infer the type of an argument at a constrained generic call");
+      } else {
+        return xalLetOk((nsol(xalT9cUnifyTy(pty, head(tys), tvset, sol)))(), xalT9cSolve(tail(ps), tail(tys), tvset, callerTvs, mts, nsol));
+      }
     }
+  }
+}
+
+/** True when a declared parameter type mentions one of the callee type variables in `tvset`. */
+// local
+function xalT9cTyMentionsTvP(ty: unknown, tvset: ReadonlyMap<string, unknown>): boolean {
+  if ((symbolp(ty) && (!(ty === null)))) {
+    return al_bool(tvset.has(stringDowncase(al_str(ty))));
+  } else if (pairp(ty)) {
+    return al_or(xalT9cTyMentionsTvP(head(ty), tvset), () => xalT9cTyMentionsTvP(tail(ty), tvset));
+  } else {
+    return null;
   }
 }
 
 /**
  * Binds a callee type variable by matching one declared parameter type against one inferred argument type.
- * An unknown component or a shape the resolver cannot see through binds nothing, and a second argument that
- * disagrees with a binding already made fails the call closed rather than keeping the first one.
+ * An unknown argument type binds nothing, while a known one must match the declared shape wherever the declared type
+ * mentions a variable: a second argument that disagrees with a binding already made, a compound argument type (a
+ * list read at an element position, say) at a bare variable, and a known argument no structural rule below matches
+ * (another container, a bare value at `(map K a)`, an unmodelled head such as `tuple`) all fail the call closed
+ * rather than leave the variable to another argument. A declared `list`/`vec`/`pair` also accepts the literal types
+ * `("list-lit" T)`/`("vec-lit" T)`/`("pair-lit" A B)`, and an optional `(? T)` takes `(? T)`, a bare value of T (the
+ * compiler binds T from it) or nil, exactly as the compiler's own unifier does.
  */
 // local
 function xalT9cUnifyTy(pty: unknown, aty: unknown, tvset: ReadonlyMap<string, unknown>, sol: ReadonlyMap<string, string>): XalResPair {
@@ -24401,7 +24949,10 @@ function xalT9cUnifyTy(pty: unknown, aty: unknown, tvset: ReadonlyMap<string, un
   } else if ((symbolp(pty) && (!(pty === null)) && tvset.has(stringDowncase(al_str(pty))))) {
     const low = stringDowncase(al_str(pty));
     if ((!stringp(aty))) {
-      return cons(true, sol);
+      return cons(
+        null,
+        ("Trait error: type variable " + low + " is bound to a compound type at a constrained generic call")
+      );
     } else if ((sol.has(low) && (!(al_equal(sol.get(low), aty))))) {
       return cons(
         null,
@@ -24415,19 +24966,41 @@ function xalT9cUnifyTy(pty: unknown, aty: unknown, tvset: ReadonlyMap<string, un
   } else if (symbolp(pty)) {
     return cons(true, sol);
   } else if ((!(pairp(pty) && al_truthy(xalProperListP(pty)) && symbolp(head(pty)) && (!(head(pty) === null))))) {
-    return cons(true, sol);
+    if (al_truthy(xalT9cTyMentionsTvP(pty, tvset))) {
+      return cons(
+        null,
+        "Trait error: an argument does not have the declared shape of its type variables at a constrained generic call"
+      );
+    } else {
+      return cons(true, sol);
+    }
   } else {
     const h = stringDowncase(al_str(head(pty)));
     const n = xalProperListLen(pty);
     const ah = xalT9cCtyHead(aty);
-    if (((n >= 2n) && al_equal(h, "list") && al_equal(ah, "list"))) {
+    if (((n === 2n) && al_equal(h, "list") && (al_equal(ah, "list") || al_equal(ah, "list-lit")))) {
       return xalT9cUnifyTy(nth(1n, pty), nth(1n, aty), tvset, sol);
-    } else if (((n >= 2n) && al_equal(h, "pvec") && al_equal(ah, "pvec"))) {
+    } else if (((n === 2n) && al_equal(h, "pvec") && al_equal(ah, "pvec"))) {
       return xalT9cUnifyTy(nth(1n, pty), nth(1n, aty), tvset, sol);
-    } else if (((n >= 2n) && al_equal(h, "vec") && al_equal(ah, "vec"))) {
+    } else if ((((n === 2n) || ((n === 3n) && numberp(nth(2n, pty)))) &&
+      al_equal(h, "vec") &&
+      (al_equal(ah, "vec") || al_equal(ah, "vec-lit")))) {
       return xalT9cUnifyTy(nth(1n, pty), nth(1n, aty), tvset, sol);
-    } else if (((n === 3n) && al_equal(h, "pair") && al_equal(ah, "pair"))) {
+    } else if (((n === 3n) && al_equal(h, "pair") && (al_equal(ah, "pair") || al_equal(ah, "pair-lit")))) {
       return xalLetOk((s1(xalT9cUnifyTy(nth(1n, pty), nth(1n, aty), tvset, sol)))(), xalT9cUnifyTy(nth(2n, pty), nth(2n, aty), tvset, s1));
+    } else if (((n === 2n) && al_equal(h, "?") && al_equal(ah, "?"))) {
+      return xalT9cUnifyTy(nth(1n, pty), nth(1n, aty), tvset, sol);
+    } else if (((n === 2n) && al_equal(h, "?") && stringp(aty))) {
+      return xalT9cUnifyTy(nth(1n, pty), aty, tvset, sol);
+    } else if (((n === 2n) && al_equal(h, "?") && al_equal(ah, "list-lit") && (tail(aty) === null))) {
+      return cons(true, sol);
+    } else if (((n === 3n) && al_equal(h, "map") && al_equal(ah, "map"))) {
+      return xalLetOk((s1(xalT9cUnifyTy(nth(1n, pty), nth(1n, aty), tvset, sol)))(), xalT9cUnifyTy(nth(2n, pty), nth(2n, aty), tvset, s1));
+    } else if (al_truthy(xalT9cTyMentionsTvP(pty, tvset))) {
+      return cons(
+        null,
+        ("Trait error: an argument does not have the declared " + h + " shape of its type variables at a constrained generic call")
+      );
     } else {
       return cons(true, sol);
     }
@@ -24589,7 +25162,7 @@ function xalT9cRwForm(e: unknown, env: ReadonlyMap<string, unknown>, ctx: readon
 // local
 function xalT9cRw(e: unknown, env: ReadonlyMap<string, unknown>, ctx: readonly unknown[]): XalResPair {
   if ((e === null)) {
-    return cons(true, [e, null]);
+    return cons(true, [e, ["list-lit"]]);
   } else if (al_eq(e, true)) {
     return cons(true, [e, "bool"]);
   } else if (numberp(e)) {
@@ -24702,7 +25275,8 @@ function xalT9cMaskCtx(ctx: readonly unknown[], hdr: unknown): readonly unknown[
       al_at(ctx, 4n),
       al_at(ctx, 5n),
       al_at(ctx, 6n),
-      xalT9cMaskMts(tail(hdr), al_at(ctx, 7n))
+      xalT9cMaskMts(tail(hdr), al_at(ctx, 7n)),
+      al_at(ctx, 8n)
     ];
   }
 }
@@ -24805,7 +25379,8 @@ function xalT9cCheckGeneric(g: readonly unknown[], ctx: readonly unknown[]): Xal
     al_at(ctx, 4n),
     tvmap,
     sym("check"),
-    al_at(ctx, 7n)
+    al_at(ctx, 7n),
+    al_at(ctx, 8n)
   ];
   const env = xalT9cParamEnv(al_at(g, 4n), tvmap, al_at(ctx, 7n), new Map());
   const sig = al_at(g, 5n);
@@ -24911,7 +25486,8 @@ function xalT9cRun(forms: unknown): XalResPair {
         xalT9cDefretSops(mapKeys(sops), sops, xalT9cDefret(out, mts, new Map())),
         new Map(),
         sym("rw"),
-        mts
+        mts,
+        xalT9cPsigs(forms, mts, new Map())
       ];
       return xalLetOk((_c(xalT9cCheckGenerics(al_at(cr, 3n), ctx)))(), xalT9cResolveForms(out, ctx, null));
     })()));
@@ -30933,8 +31509,87 @@ function xalStT9cExtractNegs(): unknown {
     "(trait (NoRecv a) (nr ((n i64)) -> i64))",
     "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (def (g (a Ord Ord)) ((x a)) -> i64 (cmp x x))",
     "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (impl (Sh str) (def shw ((x str)) -> i64 1)) (def (g (a Ord Sh)) ((x a)) -> i64 (cmp x x))",
-    "(trait (T1 a) (m1 ((x a)) -> i64)) (trait (T2 a) (m2 ((x a)) -> i64)) (trait (T3 a) (m3 ((x a)) -> i64)) (trait (T4 a) (m4 ((x a)) -> i64)) (impl (T1 i64) (def m1 ((x i64)) -> i64 0)) (impl (T1 bool) (def m1 ((x bool)) -> i64 0)) (impl (T1 str) (def m1 ((x str)) -> i64 0)) (impl (T2 i64) (def m2 ((x i64)) -> i64 0)) (impl (T2 bool) (def m2 ((x bool)) -> i64 0)) (impl (T2 str) (def m2 ((x str)) -> i64 0)) (impl (T3 i64) (def m3 ((x i64)) -> i64 0)) (impl (T3 bool) (def m3 ((x bool)) -> i64 0)) (impl (T3 str) (def m3 ((x str)) -> i64 0)) (impl (T4 i64) (def m4 ((x i64)) -> i64 0)) (impl (T4 bool) (def m4 ((x bool)) -> i64 0)) (impl (T4 str) (def m4 ((x str)) -> i64 0)) (def (big (p T1) (q T2) (r T3) (s T4)) ((a p) (b q) (c r) (d s)) -> i64 (m1 a))"
+    "(trait (T1 a) (m1 ((x a)) -> i64)) (trait (T2 a) (m2 ((x a)) -> i64)) (trait (T3 a) (m3 ((x a)) -> i64)) (trait (T4 a) (m4 ((x a)) -> i64)) (impl (T1 i64) (def m1 ((x i64)) -> i64 0)) (impl (T1 bool) (def m1 ((x bool)) -> i64 0)) (impl (T1 str) (def m1 ((x str)) -> i64 0)) (impl (T2 i64) (def m2 ((x i64)) -> i64 0)) (impl (T2 bool) (def m2 ((x bool)) -> i64 0)) (impl (T2 str) (def m2 ((x str)) -> i64 0)) (impl (T3 i64) (def m3 ((x i64)) -> i64 0)) (impl (T3 bool) (def m3 ((x bool)) -> i64 0)) (impl (T3 str) (def m3 ((x str)) -> i64 0)) (impl (T4 i64) (def m4 ((x i64)) -> i64 0)) (impl (T4 bool) (def m4 ((x bool)) -> i64 0)) (impl (T4 str) (def m4 ((x str)) -> i64 0)) (def (big (p T1) (q T2) (r T3) (s T4)) ((a p) (b q) (c r) (d s)) -> i64 (m1 a))",
+    "(data Flag Off (On (n i64))) (trait (Q a) (off-p ((x a)) -> i64)) (impl (Q i64) (def off-p ((x i64)) -> i64 9))",
+    "(data Flag Off (On (n i64))) (trait (Q a) (off-p ((x a)) -> bool)) (impl (Q Flag) (def off-p ((x Flag)) -> bool nil)) (def f ((g Flag)) -> bool (ensures (not result)) (off-p g))",
+    (xalStT9cR16Pick("list") + "(def f ((p (list i64)) (q (list (list i64)))) -> i64 (pick p q))"),
+    (xalStT9cR16Pick("list") + "(def f ((p (list i64))) -> i64 (pick p (list (list 1))))"),
+    (xalStT9cR16Pick("list") + "(def f () -> i64 (pick (list 42) (list (list 1))))"),
+    (xalStT9cR16Pick("vec") + "(def f ((p (vec i64)) (q (vec (vec i64)))) -> i64 (pick p q))"),
+    (xalStT9cR16Pick("list") + "(def f ((p (list i64)) (q (vec i64))) -> i64 (pick p q))"),
+    (xalStT9cR16Sink() + "(def top () -> i64 (fl 3 5))"),
+    (xalStT9cR16Sink() + "(def (bad (b Sh)) ((x b)) -> i64 (fl (list x) 5)) (def top () -> i64 (bad 5))"),
+    (xalStT9cR16Sink() + "(def (bad (b Sh)) ((x b)) -> i64 (fv (vec x x) 5)) (def top () -> i64 (bad 5))"),
+    (xalStT9cR16Sink() + "(def (bad (b Sh)) ((v (list b))) -> i64 (fl (bind ((y (list b))) (if t (values v) (values v)) y) 5)) (def top ((w (list i64))) -> i64 (bad w))"),
+    (xalStT9cR16Sink() + "(def (bad (b Sh)) ((v (list b))) -> i64 (fl (if t v) 5)) (def top ((w (list i64))) -> i64 (bad w))"),
+    (xalStT9cR16Sink() + "(def (bad (b Sh)) ((v (list b))) -> i64 (fl (and t v) 5)) (def top ((w (list i64))) -> i64 (bad w))"),
+    (xalStT9cR16Sink() + "(def (bad (b Sh)) ((v (list b))) -> i64 (match v (z (fl z 5)))) (def top ((w (list i64))) -> i64 (bad w))"),
+    (xalStT9cR16Sink() + "(def (bad (b Sh)) ((x b)) -> i64 (fl x 5)) (def top () -> i64 (bad 5))"),
+    (xalStT9cR16Sink() + "(def (fo (a Ord)) ((m (? a)) (n a)) -> i64 (cmp n n)) (def (bad (b Sh)) ((x b)) -> i64 (fo x 5)) (def top () -> i64 (bad 5))"),
+    (xalStT9cR16Sink() + "(def (fm (a Ord)) ((m (map i64 a)) (n a)) -> i64 (cmp n n)) (def (bad (b Sh)) ((x b)) -> i64 (fm x 5)) (def top () -> i64 (bad 5))"),
+    (xalStT9cR16Sink() + "(def (ft (a Ord)) ((m (tuple a i64)) (n a)) -> i64 (cmp n n)) (def (bad (b Sh)) ((x b)) -> i64 (ft x 5)) (def top () -> i64 (bad 5))"),
+    (xalStT9cR16Sink() + "(def (flo (a Ord)) ((m (list (? a))) (n a)) -> i64 (cmp n n)) (def (bad (b Sh)) ((v (list b))) -> i64 (flo v 5)) (def top ((w (list i64))) -> i64 (bad w))"),
+    (xalStT9cR16Sink() + "(def (fpo (a Ord)) ((m (pair (? a) i64)) (n a)) -> i64 (cmp n n)) (def (bad (b Sh)) ((p (pair b i64))) -> i64 (fpo p 5)) (def top ((w (pair i64 i64))) -> i64 (bad w))"),
+    (xalStT9cR16Sink() + "(def (bad (b Sh)) ((x b)) -> i64 (ensures (= result 0)) (let (((u i64) x)) (cmp u u))) (def top () -> i64 (bad 5))"),
+    (xalStT9cR16Sink() + "(def (bad (b Sh)) ((x b)) -> i64 (let (((u i64) (car (list x)))) (cmp u u))) (def top () -> i64 (bad 5))"),
+    (xalStT9cR16Sink() + "(def (bad (b Sh)) ((x b)) -> i64 (cmp (fx+ x 1) 0)) (def top () -> i64 (bad 5))"),
+    (xalStT9cR16Sink() + "(def (bad (b Sh)) ((x b)) -> i64 (cmp (fx+ (car (list x)) 1) 0)) (def top () -> i64 (bad 5))"),
+    (xalStT9cR16Sink() + "(struct Box (v i64)) (def (bad (b Sh)) ((x b)) -> i64 (cmp (Box-v (make-Box x)) 0)) (def top () -> i64 (bad 5))"),
+    (xalStT9cR16Sink() + "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (cmp (h x) 0)) (def top () -> i64 (bad 5))"),
+    (xalStT9cR16Sink() + "(def (bad (b Sh)) ((x b)) -> i64 (cmp (if (< x 1) 1 0) 0)) (def top () -> i64 (bad 5))"),
+    (xalStT9cR16Sink() + "(def top ((s str)) -> i64 (cmp (string-length s) 0))")
   ];
+}
+
+/**
+ * Wave-T9C programs that MUST extract: the well-typed controls of the round-2 rejections, an optional parameter
+ * solved from an optional, a bare value or nil, and the typed containers solving reads through (a `cons` pair, an
+ * `if` joining a declared list with a literal, a `let` or `progn` result, `reverse` and `append`).
+ */
+// local
+function xalStT9cExtractPoss(): readonly string[] {
+  const pre = (xalStT9cR16Sink() + "(def (fo (a Ord)) ((m (? a)) (n a)) -> i64 (cmp n n)) " + "(def (fpr (a Ord)) ((xs (pair a a)) (n a)) -> i64 (cmp n n)) " + "(def (cgt (a Ord)) ((xs (list a)) (p a) (acc i64)) -> i64 (if (null xs) acc (cgt (cdr xs) p (+ acc 1)))) ");
+  return [
+    (pre + "(def (good (b Ord)) ((o (? b)) (x b)) -> i64 (fo o x)) (def top ((o (? i64))) -> i64 (good o 5))"),
+    (pre + "(def (good (b Ord)) ((x b)) -> i64 (fo x x)) (def top () -> i64 (+ (good 5) (fo nil 3) (fo 4 3)))"),
+    (pre + "(def (good (b Ord)) ((x b)) -> i64 (let (((u b) x)) (cmp u u))) (def top () -> i64 (good 5))"),
+    (pre + "(def (good (b Sh)) ((xs (list b)) (k i64)) -> i64 (let (((n i64) (len xs))) (cmp (fx+ n k) 0))) (def top ((w (list i64))) -> i64 (good w 3))"),
+    (pre + "(struct Box (v i64)) (def (good (b Sh)) ((x b) (k i64)) -> i64 (cmp (Box-v (make-Box k)) 0)) (def top () -> i64 (good 5 3))"),
+    (pre + "(def top () -> i64 (fpr (cons 1 2) 5))"),
+    (pre + "(def top ((c bool) (xs (list i64))) -> i64 (cgt (if c xs (list 1 2)) 3 0))"),
+    (pre + "(def top ((xs (list i64))) -> i64 (cgt (let ((y xs)) y) 3 0))"),
+    (pre + "(def top ((xs (list i64))) -> i64 (+ (fl (reverse xs) 5) (fl (append xs xs) 5)))"),
+    (pre + "(def top ((x i64)) -> i64 (+ (cmp (let ((y x)) y) 3) (cmp (progn 1 x) 3)))")
+  ];
+}
+
+/** Verifies that every positive snippet parses and extracts through `xal-translate-program`. */
+// local
+function xalStAllExtractedP(srcs: readonly string[]): boolean {
+  if ((srcs === null)) {
+    return true;
+  } else {
+    return xalLetOkNil(p(xalParseLisp(head(srcs)))(), (() => {
+      const [ok, _msg, _dc, _lc] = xalTranslateProgram(p, "ExtractTest");
+      if (al_truthy(ok)) {
+        return xalStAllExtractedP(tail(srcs));
+      } else {
+        return null;
+      }
+    })());
+  }
+}
+
+/** Shared prefix of the r16 HIGH-3 rejections: Tag at i64 and a generic `pick` over two `(shape a)` parameters. */
+// local
+function xalStT9cR16Pick(shape: string): string {
+  return ("(trait (Tag a) (tg ((x a)) -> i64)) (impl (Tag i64) (def tg ((x i64)) -> i64 1)) (def (pick (a Tag)) ((xs (" + shape + " a)) (ys (" + shape + " a))) -> i64 0) ");
+}
+
+/** Shared prefix of the r16 laundering rejections: Ord and Sh at i64 only and Ord-constrained container sinks. */
+// local
+function xalStT9cR16Sink(): string {
+  return ("(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) " + "(trait (Sh b) (shw ((x b)) -> i64)) (impl (Sh i64) (def shw ((x i64)) -> i64 1)) " + "(def (fl (a Ord)) ((xs (list a)) (n a)) -> i64 (cmp n n)) (def (fv (a Ord)) ((xs (vec a)) (n a)) -> i64 (cmp n n)) ");
 }
 
 /**
@@ -30974,10 +31629,13 @@ function xalStT9cKernelNegs(): unknown {
 function xalStPrepT9cTraits(leanBin: unknown, tmpDir: unknown, usePre: unknown): unknown {
   const negs = xalStT9cExtractNegs();
   const allRej = xalStAllRejectedP(negs);
+  const allExt = xalStAllExtractedP(xalStT9cExtractPoss());
   const rejCnt = xalProperListLen(negs);
   const pres = xalParseLisp(xalStT9cPosSrc());
   if ((allRej === null)) {
     return [sym("done"), null, "T9C negative extraction parity case was not rejected"];
+  } else if ((allExt === null)) {
+    return [sym("done"), null, "T9C positive extraction parity case was rejected"];
   } else if ((head(pres) === null)) {
     return [sym("done"), null, tail(pres)];
   } else if ((leanBin === null)) {
