@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 46 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 54 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_m4b_tmpl_corrupt/0, xa_air_m4b_tmpl_b64_val/1, xa_air_m4b_tmpl_lut/2, xa_air_m4b_tmpl_ch/3, xa_air_m4b_tmpl_idx/3, xa_air_m4b_tmpl_num_loop/4, xa_air_m4b_tmpl_num/3, xa_air_m4b_tmpl_digits_p/3, xa_air_m4b_tmpl_int/3, xa_air_m4b_tmpl_tok_end/3, xa_air_m4b_tmpl_w48/3, xa_air_m4b_tmpl_wpart/6, xa_air_m4b_tmpl_run_len/2, xa_air_m4b_tmpl_run/5, xa_air_m4b_tmpl_bytes/4, xa_air_m4b_tmpl_words/4, xa_air_m4b_tmpl_pieces/5, xa_air_m4b_tmpl_records/8, xa_air_m4b_tmpl_max_shards/0, xa_air_m4b_tmpl_shard/5, xa_air_m4b_tmpl_index_loop/6, xa_air_m4b_tmpl_index/1, xa_air_m4b_tmpl_find/3, xa_air_m4b_tmpl_align_op_p/1, xa_air_m4b_tmpl_align_p/1, xa_air_m4b_tmpl_align/1, xa_air_m4b_cmod_set_id/2, xa_air_m4b_tmpl_event/7, xa_air_m4b_tmpl_events/8, xa_air_m4b_tmpl_label/3, xa_air_m4b_tmpl_bclos/6, xa_air_m4b_tmpl_defs/9, xa_air_m4b_tmpl_data_ins/6, xa_air_m4b_tmpl_data/7, xa_air_m4b_tmpl_skip_deps/3, xa_air_m4b_tmpl_push_deps/6, xa_air_m4b_tmpl_deps/3, xa_air_m4b_tmpl_code/8, xa_air_m4b_tmpl_link/5, xa_air_m4b_tmpl_texts/0, xa_air_m4b_tmpl_any_text_p/1, xa_air_m4b_tmpl_have_p/0, xa_air_m4b_full_runtime_ref_p/1, xa_air_m4b_any_full_runtime_ref_p/1, xa_air_m4b_mod_uses_jit_p/2, xa_air_m4b_unbacked_jit_roots/3]).
+-export([xa_air_m4b_tmpl_corrupt/0, xa_air_m4b_tmpl_b64_val/1, xa_air_m4b_tmpl_lut/2, xa_air_m4b_tmpl_ch/3, xa_air_m4b_tmpl_idx/3, xa_air_m4b_tmpl_num_loop/4, xa_air_m4b_tmpl_num/3, xa_air_m4b_tmpl_digits_p/3, xa_air_m4b_tmpl_int/3, xa_air_m4b_tmpl_tok_end/3, xa_air_m4b_tmpl_w48/3, xa_air_m4b_tmpl_wpart/6, xa_air_m4b_tmpl_run_len/2, xa_air_m4b_tmpl_run/5, xa_air_m4b_tmpl_bytes/4, xa_air_m4b_tmpl_words/4, xa_air_m4b_tmpl_pieces/5, xa_air_m4b_tmpl_records/8, xa_air_m4b_tmpl_max_shards/0, xa_air_m4b_tmpl_link_at/3, xa_air_m4b_tmpl_shard/5, xa_air_m4b_tmpl_index_loop/6, xa_air_m4b_tmpl_index/1, xa_air_m4b_tmpl_find/3, xa_air_m4b_tmpl_align_op_p/1, xa_air_m4b_tmpl_align_p/1, xa_air_m4b_tmpl_align/1, xa_air_m4b_cmod_set_id/2, xa_air_m4b_tmpl_event/7, xa_air_m4b_tmpl_events/8, xa_air_m4b_tmpl_label/3, xa_air_m4b_tmpl_bclos/6, xa_air_m4b_tmpl_defs/9, xa_air_m4b_tmpl_data_ins/6, xa_air_m4b_tmpl_data/7, xa_air_m4b_tmpl_skip_deps/3, xa_air_m4b_tmpl_tok_end_nl/2, xa_air_m4b_tmpl_push_deps/6, xa_air_m4b_tmpl_deps/3, xa_air_m4b_tmpl_start_deps/3, xa_air_m4b_tmpl_link_aliases/5, xa_air_m4b_tmpl_link_info/4, xa_air_m4b_tmpl_err_roots/2, xa_air_m4b_tmpl_reach/6, xa_air_m4b_tmpl_kept/4, xa_air_m4b_tmpl_code/8, xa_air_m4b_tmpl_link/5, xa_air_m4b_tmpl_texts/0, xa_air_m4b_tmpl_any_text_p/1, xa_air_m4b_tmpl_have_p/0, xa_air_m4b_full_runtime_ref_p/1, xa_air_m4b_any_full_runtime_ref_p/1, xa_air_m4b_mod_uses_jit_p/2, xa_air_m4b_unbacked_jit_roots/3]).
 
 %% Abort an air-m4b compile on a malformed template table instead of linking wrong code.
 xa_air_m4b_tmpl_corrupt() ->
@@ -234,12 +234,20 @@ xa_air_m4b_tmpl_records(Lut, S, I, N, Dict, Shard, Acc, Acc2) ->
 xa_air_m4b_tmpl_max_shards() ->
     16.
 
-%% Parse one shard table into its #(text labels pieces) sub-index and add its records to the shared name maps.
-%% Returns (sub o1 o2); an empty shard (a stubbed or routine-free table) contributes no records.
+%% Return the offset of the optional link line at line offset i (its first byte is =), or -1 when records start there.
+xa_air_m4b_tmpl_link_at(S, I, N) ->
+    case ((I < N) andalso (al_at(S, I) =:= 61)) of
+        true -> I;
+        false -> -1
+    end.
+
+%% Parse one shard table into its #(text labels pieces link) sub-index, where link is the offset of its link line or -1,
+%% and add its records to the shared name maps. Returns (sub o1 o2); an empty shard (a stubbed or routine-free table)
+%% contributes no records.
 xa_air_m4b_tmpl_shard(Lut, Text, Shard, O1, O2) ->
     N = al_len(Text),
     case (N =:= 0) of
-        true -> [al_vec([Text, al_vec([]), al_vec([])]), O1, O2];
+        true -> [al_vec([Text, al_vec([]), al_vec([]), -1]), O1, O2];
         false ->
             E1 = string_find(Text, "\n", 0),
             E2 = case (E1 < 0) of
@@ -249,10 +257,15 @@ xa_air_m4b_tmpl_shard(Lut, Text, Shard, O1, O2) ->
             case ((E2 < 0) orelse (not (al_at(Text, al_wrap((N - 1))) =:= 10))) of
                 true -> xa_air_m4b_tmpl_corrupt();
                 false ->
+                    Lk = xa_air_m4b_tmpl_link_at(Text, al_wrap((E2 + 1)), N),
+                    R0 = case (Lk < 0) of
+                        true -> al_wrap((E2 + 1));
+                        false -> al_wrap((string_find(Text, "\n", Lk) + 1))
+                    end,
                     Dict = xa_air_list_to_vec(xa_air_m4b_tmpl_words(Text, 0, E1, nil)),
-                    Recs = xa_air_m4b_tmpl_records(Lut, Text, al_wrap((E2 + 1)), N, Dict, Shard, O1, O2),
+                    Recs = xa_air_m4b_tmpl_records(Lut, Text, R0, N, Dict, Shard, O1, O2),
                     [
-                        al_vec([Text, Dict, xa_air_m4b_tmpl_pieces(Lut, Text, al_wrap((E1 + 1)), E2, nil)]),
+                        al_vec([Text, Dict, xa_air_m4b_tmpl_pieces(Lut, Text, al_wrap((E1 + 1)), E2, nil), Lk]),
                         al_car(Recs),
                         al_cdr(Recs)
                     ]
@@ -493,6 +506,15 @@ xa_air_m4b_tmpl_skip_deps(S, I, End) ->
         false -> I
     end.
 
+%% Return the end of the token at i, its next space or newline byte (every table line ends with a newline), without
+%% scanning the rest of a long record line.
+xa_air_m4b_tmpl_tok_end_nl(S, I) ->
+    C = al_at(S, I),
+    case ((C =:= 32) orelse (C =:= 10)) of
+        true -> I;
+        false -> xa_air_m4b_tmpl_tok_end_nl(S, al_wrap((I + 1)))
+    end.
+
 %% Prepend decoded dependencies to the link worklist; all tokens are compiler-generated label indices.
 xa_air_m4b_tmpl_push_deps(Lut, Dict, S, I, End, Wl) ->
     case (I =:= End) of
@@ -519,24 +541,157 @@ xa_air_m4b_tmpl_deps(Index, Name, Wl) ->
     end,
     case (Start =:= nil orelse Start =:= []) of
         true -> nil;
-        false ->
-            Sub = al_at(al_at(Index, 0), (Start band 15)),
-            S = al_at(Sub, 0),
-            Off = (Start bsr 4),
-            End = string_find(S, "\n", Off),
-            I = al_wrap((xa_air_m4b_tmpl_tok_end(S, al_wrap((Off + 3)), End) + 1)),
-            case ((I < End) andalso (al_at(S, I) =:= 94)) of
-                true ->
-                    al_cons(true, xa_air_m4b_tmpl_push_deps(
+        false -> xa_air_m4b_tmpl_start_deps(Index, Start, Wl)
+    end.
+
+%% Prepend the dependency prefix of the record packed in `start` to wl, returning (t . wl1), or nil without a prefix.
+xa_air_m4b_tmpl_start_deps(Index, Start, Wl) ->
+    Sub = al_at(al_at(Index, 0), (Start band 15)),
+    S = al_at(Sub, 0),
+    H = xa_air_m4b_tmpl_tok_end_nl(S, al_wrap(((Start bsr 4) + 3))),
+    case ((al_at(S, H) =:= 32) andalso (al_at(S, al_wrap((H + 1))) =:= 94)) of
+        true ->
+            al_cons(true, xa_air_m4b_tmpl_push_deps(
     al_at(Index, 4),
     al_at(Sub, 1),
     S,
-    al_wrap((I + 1)),
-    xa_air_m4b_tmpl_tok_end(S, I, End),
+    al_wrap((H + 2)),
+    xa_air_m4b_tmpl_tok_end_nl(S, al_wrap((H + 1))),
     Wl
 ));
+        false -> nil
+    end.
+
+%% Add the ~CANON ALIAS tokens of a link line, from the delimiter at i (a space, or the line's newline) on, to the
+%% alias -> routine map acc.
+xa_air_m4b_tmpl_link_aliases(Lut, Dict, S, I, Acc) ->
+    case (al_at(S, I) =:= 10) of
+        true -> Acc;
+        false ->
+            J = xa_air_m4b_tmpl_tok_end_nl(S, al_wrap((I + 1))),
+            case ((al_wrap((J - I)) =:= 6) andalso (al_at(S, al_wrap((I + 1))) =:= 126)) of
+                true ->
+                    xa_air_m4b_tmpl_link_aliases(
+                        Lut,
+                        Dict,
+                        S,
+                        J,
+                        xa_sb_put(
+                            al_at(Dict, xa_air_m4b_tmpl_idx(Lut, S, al_wrap((I + 4)))),
+                            al_at(Dict, xa_air_m4b_tmpl_idx(Lut, S, al_wrap((I + 2)))),
+                            Acc
+                        )
+                    );
+                false -> xa_air_m4b_tmpl_corrupt()
+            end
+    end.
+
+%% Collect every shard's link line from shard k on: (merged-order routine names, reversed . alias map), or nil when a
+%% shard has none (a stubbed live-path or older table), so the caller falls back to the raw routine forms.
+xa_air_m4b_tmpl_link_info(Index, K, Names, Als) ->
+    Subs = al_at(Index, 0),
+    case (K >= al_len(Subs)) of
+        true -> al_cons(Names, Als);
+        false ->
+            Sub = al_at(Subs, K),
+            Lk = case (al_len(Sub) > 3) of
+                true -> al_at(Sub, 3);
+                false -> -1
+            end,
+            case (Lk < 0) of
+                true -> nil;
+                false ->
+                    S = al_at(Sub, 0),
+                    E = xa_air_m4b_tmpl_tok_end_nl(S, al_wrap((Lk + 1))),
+                    xa_air_m4b_tmpl_link_info(
+                        Index,
+                        al_wrap((K + 1)),
+                        xa_air_m4b_tmpl_push_deps(al_at(Index, 4), al_at(Sub, 1), S, al_wrap((Lk + 1)), E, Names),
+                        xa_air_m4b_tmpl_link_aliases(al_at(Index, 4), al_at(Sub, 1), S, E, Als)
+                    )
+            end
+    end.
+
+%% Prepend the routine names starting with rt_err_ (runtime error entry points every shaken runtime keeps) onto acc.
+xa_air_m4b_tmpl_err_roots(Names, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_m4b_tmpl_err_roots(
+                al_cdr(Names),
+                case al_truthy(string_eq_at(al_car(Names), 0, "rt_err_")) of
+                    true -> al_cons(al_car(Names), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Raw runtime reachability from template dependency prefixes alone, reaching the same set as
+%% xa-air-rt-raw-worklist-indexed: a name is a routine when the -O1 record map recs holds it, an alias in als stands for
+%% its routine, and an rt_clo_* label reaches its builtin's target. Returns the visited set (routine names plus the
+%% other labels they reference, for static-data liveness), or nil when a reached routine has no dependency prefix.
+xa_air_m4b_tmpl_reach(Wl, Visited, Recs, Als, BcloTbl, Index) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> Visited;
+        false ->
+            Sym = al_car(Wl),
+            Rest = al_cdr(Wl),
+            case ((not is_list(Sym)) orelse al_truthy(xa_sb_has_p(Sym, Visited))) of
+                true -> xa_air_m4b_tmpl_reach(Rest, Visited, Recs, Als, BcloTbl, Index);
+                false ->
+                    Start0 = xa_sb_get_val(Sym, Recs),
+                    Canon = case (Start0 =:= nil orelse Start0 =:= []) of
+                        true -> xa_sb_get_val(Sym, Als);
+                        false -> nil
+                    end,
+                    Key = case (Canon =:= nil orelse Canon =:= []) of
+                        true -> Sym;
+                        false -> Canon
+                    end,
+                    Start = case (Canon =:= nil orelse Canon =:= []) of
+                        true -> Start0;
+                        false -> xa_sb_get_val(Canon, Recs)
+                    end,
+                    case ((not (Canon =:= nil orelse Canon =:= [])) andalso al_truthy(xa_sb_has_p(Key, Visited))) of
+                        true -> xa_air_m4b_tmpl_reach(Rest, Visited, Recs, Als, BcloTbl, Index);
+                        false -> case (Start =:= nil orelse Start =:= []) of
+                            true -> Clo = case al_truthy(string_eq_at(Key, 0, "rt_clo_")) of
+                                true -> xa_sb_get_val(Key, BcloTbl);
+                                false -> nil
+                            end,
+                            xa_air_m4b_tmpl_reach(
+                                case (Clo =:= nil orelse Clo =:= []) of
+                                    true -> Rest;
+                                    false -> al_cons(al_car(Clo), Rest)
+                                end,
+                                xa_sb_put(Key, true, Visited),
+                                Recs,
+                                Als,
+                                BcloTbl,
+                                Index
+                            );
+                            false -> Deps = xa_air_m4b_tmpl_start_deps(Index, Start, Rest),
+                            case (Deps =:= nil orelse Deps =:= []) of
+                                true -> nil;
+                                false -> xa_air_m4b_tmpl_reach(al_cdr(Deps), xa_sb_put(Key, true, Visited), Recs, Als, BcloTbl, Index)
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Keep the reached routines of the reversed merged-order name list in forward merged order. Returns nil when a reached
+%% routine has no -O1 record, so it would have to be lowered live from its raw form.
+xa_air_m4b_tmpl_kept(Rnames, Visited, Recs, Acc) ->
+    case (Rnames =:= nil orelse Rnames =:= []) of
+        true -> Acc;
+        false -> case (not al_truthy(xa_sb_has_p(al_car(Rnames), Visited))) of
+            true -> xa_air_m4b_tmpl_kept(al_cdr(Rnames), Visited, Recs, Acc);
+            false -> case al_truthy(xa_sb_has_p(al_car(Rnames), Recs)) of
+                true -> xa_air_m4b_tmpl_kept(al_cdr(Rnames), Visited, Recs, al_cons(al_car(Rnames), Acc));
                 false -> nil
             end
+        end
     end.
 
 %% Append a record's code runs, pool pieces and deferred rel32 references at the chunk position, reading the labels

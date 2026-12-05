@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 313 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 323 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -13690,17 +13690,30 @@ function xaAirRtCoreFnLblMap() {
   return xaSbPut("rt_gc_entry", ["rt_gc_entry", null, 0n], m0);
 }
 
-/** Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL. */
-function xaAirRtFullMergedForms() {
-  const dataList = [
+/**
+ * Flattens the static (data ...) forms of core, W1 (num/data/sys), W2 (sb/par), and PAL in merge order: the data
+ * prefix of `xa-air-rt-full-merged-forms`, built without touching any routine form.
+ */
+function xaAirRtFullDataForms() {
+  return xaAirRtFullDataFormsPal(xaAirRtPalData());
+}
+
+/** `xa-air-rt-full-data-forms` over an already computed PAL data list (callers that also index the PAL labels). */
+function xaAirRtFullDataFormsPal(pal) {
+  return xaAirRtFlattenData([
     xaAirRtCoreData(),
     xaAirRtW1nData(),
     xaAirRtW1dData(),
     xaAirRtW1sData(),
     xaAirRtW2sData(),
     xaAirRtW2pData(),
-    xaAirRtPalData()
-  ];
+    pal
+  ], null);
+}
+
+/** Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL. */
+function xaAirRtFullMergedForms() {
+  const dlist = xaAirRtFullDataForms();
   const routineLists = [
     xaAirRtCoreRoutines(),
     xaAirRtW1nRoutines(),
@@ -13710,7 +13723,6 @@ function xaAirRtFullMergedForms() {
     xaAirRtW2pRoutines(),
     xaAirRtPalRoutines()
   ];
-  const dlist = xaAirRtFlattenData(dataList, null);
   const routines = xaAirRtMergeRoutineGroups(routineLists, null);
   return xaAppendFast(dlist, routines);
 }
@@ -14641,19 +14653,9 @@ function xaAirRtDropPalData(forms, palM, acc) {
   }
 }
 
-/**
- * Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
- * data on static targets), keeping complete signatures and function label map for lowering and lookup.
- */
-function xaAirRtShakenRawFromRefsOpts(target, uRefs, extraRoots, trimData, index) {
-  const forms = xaAirRtFullMergedFormsFor(target);
-  const maps = xaAirRtRawBuildMapsAndLbls(forms, new Map(), new Map(), xaAirRtDefaultSigs(), null, new Map());
-  const bodyM = nth(0n, maps);
-  const aliasM = nth(1n, maps);
-  const sigs = nth(2n, maps);
-  const errRoots = nth(3n, maps);
-  const lblMap = xaAirRtAddTrampLbls(nth(4n, maps));
-  const coreRoots = [
+/** Returns the GC, allocation, symbol, arena and error routines every shaken raw runtime keeps, whatever the program. */
+function xaAirRtShakeCoreRoots() {
+  return [
     "rt_alloc",
     "rt_alloc_slow",
     "rt_rem_slot",
@@ -14683,7 +14685,21 @@ function xaAirRtShakenRawFromRefsOpts(target, uRefs, extraRoots, trimData, index
     "rt_arena_unwind_to",
     "rt_alloc_clo"
   ];
-  const wl0 = xaRevPrepend(errRoots, xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs)));
+}
+
+/**
+ * Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
+ * data on static targets), keeping complete signatures and function label map for lowering and lookup.
+ */
+function xaAirRtShakenRawFromRefsOpts(target, uRefs, extraRoots, trimData, index) {
+  const forms = xaAirRtFullMergedFormsFor(target);
+  const maps = xaAirRtRawBuildMapsAndLbls(forms, new Map(), new Map(), xaAirRtDefaultSigs(), null, new Map());
+  const bodyM = nth(0n, maps);
+  const aliasM = nth(1n, maps);
+  const sigs = nth(2n, maps);
+  const errRoots = nth(3n, maps);
+  const lblMap = xaAirRtAddTrampLbls(nth(4n, maps));
+  const wl0 = xaRevPrepend(errRoots, xaRevPrepend(xaAirRtShakeCoreRoots(), xaRevPrepend(extraRoots, uRefs)));
   const bcloTbl = xaAirRtBcloTable();
   const visited = (
     al_truthy(trimData)
@@ -16084,6 +16100,115 @@ function xaAirRtRawLiveData(data, visited, acc) {
   } else {
     const item = head(data);
     return xaAirRtRawLiveData(tail(data), visited, (al_truthy(xaSbHasP(head(item), visited)) ? cons(item, acc) : acc));
+  }
+}
+
+/**
+ * Parse only the portable data a static ELF interns eagerly, straight from the flattened data forms: PAL-only labels
+ * (pal-m) and labels the reachability walk never recorded are dropped before parsing, keeping the merged order.
+ */
+function xaAirRtLiveDataForms(forms, palM, visited, acc) {
+  if ((forms === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(forms);
+    const lbl = ((pairp(f) && pairp(tail(f))) ? head(tail(f)) : null);
+    if ((stringp(lbl) && (al_truthy(xaSbHasP(lbl, palM)) || (!(al_truthy(xaSbHasP(lbl, visited))))))) {
+      return xaAirRtLiveDataForms(tail(forms), palM, visited, acc);
+    } else {
+      const dr = xaAirParseData(f);
+      if (al_truthy(xaAirErrP(dr))) {
+        throw new Error(tail(dr));
+      } else if (al_truthy(xaSbHasP(head(tail(dr)), visited))) {
+        return xaAirRtLiveDataForms(tail(forms), palM, visited, cons(tail(dr), acc));
+      } else {
+        return xaAirRtLiveDataForms(tail(forms), palM, visited, acc);
+      }
+    }
+  }
+}
+
+/**
+ * The program-independent half of `xa-air-rt-live-data-forms` (a fused wave computes it on a worker): every portable
+ * data form but the PAL-only ones (pal-m), parsed, each paired with the builtin-closure labels a scan of the record
+ * finds, in scan order. Returns ((label kind payload) . closures) pairs in merged order.
+ */
+function xaAirRtStaticDataItems(forms, palM, tbl, acc) {
+  if ((forms === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(forms);
+    const lbl = ((pairp(f) && pairp(tail(f))) ? head(tail(f)) : null);
+    if ((stringp(lbl) && al_truthy(xaSbHasP(lbl, palM)))) {
+      return xaAirRtStaticDataItems(tail(forms), palM, tbl, acc);
+    } else {
+      const dr = xaAirParseData(f);
+      if (al_truthy(xaAirErrP(dr))) {
+        throw new Error(tail(dr));
+      } else {
+        return xaAirRtStaticDataItems(tail(forms), palM, tbl, cons(cons(tail(dr), reverse(tail(xaAirRtScanSexpBclos([tail(dr)], tbl, new Map(), null)))), acc));
+      }
+    }
+  }
+}
+
+/**
+ * Keep the `xa-air-rt-static-data-items` records whose label the reachability walk recorded, in order. Returns
+ * (records . per-record-closure-lists).
+ */
+function xaAirRtLiveDataItems(items, visited, acc, bacc) {
+  if ((items === null)) {
+    return cons(reverse(acc), reverse(bacc));
+  } else {
+    const it = head(items);
+    if (al_truthy(xaSbHasP(head(head(it)), visited))) {
+      return xaAirRtLiveDataItems(tail(items), visited, cons(head(it), acc), cons(tail(it), bacc));
+    } else {
+      return xaAirRtLiveDataItems(tail(items), visited, acc, bacc);
+    }
+  }
+}
+
+/**
+ * `xa-air-rt-bclo-refs-from-fn-lists` without a module, for data records whose closures were scanned per record
+ * (`data-lists`, in record order): the same first-occurrence merge without walking the payloads again.
+ */
+function xaAirRtBcloRefsFromLists(fnLists, dataLists) {
+  const r0 = xaAirRtMergeFnBcloLists(fnLists, new Map(), null);
+  const r1 = xaAirRtMergeFnBcloLists(dataLists, head(r0), tail(r0));
+  return reverse(tail(r1));
+}
+
+/** Map routine names (a template-selected runtime carries names) back to their merged raw forms; forms pass through. */
+function xaAirRtNamedForms(rforms) {
+  if (((rforms === null) || (!stringp(head(rforms))))) {
+    return rforms;
+  } else {
+    return xaAirRtNamesToForms(rforms, xaAirRtIndexFormsByName(xaAirRtFullMergedForms(), new Map()), null);
+  }
+}
+
+/** Index the merged raw routine forms by routine name. */
+function xaAirRtIndexFormsByName(forms, m) {
+  if ((forms === null)) {
+    return m;
+  } else {
+    const nm = xaAirRtRoutineName(head(forms));
+    return xaAirRtIndexFormsByName(tail(forms), (stringp(nm) ? xaSbPut(nm, head(forms), m) : m));
+  }
+}
+
+/** Look every name up in the form index, raising on a name that is not a runtime routine. */
+function xaAirRtNamesToForms(names, m, acc) {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    const f = xaSbGetVal(head(names), m);
+    if ((f === null)) {
+      throw new Error(("xa-air-rt: unknown runtime routine " + head(names)));
+    } else {
+      return xaAirRtNamesToForms(tail(names), m, cons(f, acc));
+    }
   }
 }
 
