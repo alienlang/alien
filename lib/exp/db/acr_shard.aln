@@ -20,8 +20,10 @@
     db-shard-snap db-shard-subscribe db-shard-ack-cdc db-shard-stop
     db-cluster-start db-cluster-create-table db-cluster-put db-cluster-get db-cluster-del
     db-cluster-scatter-count db-cluster-stop
-    RaftDbShard make-raftdbshard raftdbshard-cluster raftdbshard-table-id
-    raft-db-start raft-db-put raft-db-get raft-db-del raft-db-stop
+    RaftDbShard make-raftdbshard raftdbshard-cluster raftdbshard-table-id raftdbshard-replicas
+    raft-db-start raft-db-leader raft-db-put raft-db-get raft-db-del
+    raft-db-commit-txn raft-db-read-wal-txn raft-db-wait-replica-applied
+    raft-db-replay-replica raft-db-failover-leader raft-db-restart-node raft-db-stop
     crdt-merge-lww-row)
 
   (import result :as res)
@@ -29,6 +31,7 @@
   (import acr_crdt :as crdt)
   (import exp.db.types :as dbt)
   (import exp.db.store :as st)
+  (import exp.db.wal :as wal)
   (import exp.db.storage :as stor)
 
   ;; ---------------------------------------------------------------------------
@@ -458,7 +461,8 @@
   ;; Strongly consistent Raft-replicated table shard using acr_raft as the single authoritative log.
   (struct RaftDbShard
     (cluster raft/RaftCluster)
-    (table-id i64))
+    (table-id i64)
+    (replicas i64))
 
   ;; Start an N-replica Raft consensus shard and wait for leader election.
   (def raft-db-start ((replicas i64) (table-id i64) (timeout-ms i64))
@@ -468,11 +472,19 @@
       (if (fx< ldr 0)
         (let ((_ (raft/raft-cluster-stop rc)))
           (res/Err "raft leader election timed out"))
-        (res/Ok (make-raftdbshard rc table-id)))))
+        (res/Ok (make-raftdbshard rc table-id replicas)))))
+
+  ;; Return the current elected Raft leader id for shard rs, or -1 if none is known.
+  (def raft-db-leader ((rs RaftDbShard)) -> i64 !actors
+    (raft/raft-leader (raftdbshard-cluster rs)))
 
   ;; Format canonical Raft key for (table-id, pk).
   (def- raft-row-key ((tid i64) (pk i64)) -> str
     (cat "t" (str tid) ":k" (str pk)))
+
+  ;; Format canonical Raft key for WAL-encoded transaction entry (table-id, tx-id).
+  (def- raft-wal-key ((tid i64) (tx-id i64)) -> str
+    (cat "wal:t" (str tid) ":" (str tx-id)))
 
   ;; Replicate a canonical binary DbRow put through Raft consensus (single authoritative log).
   (def raft-db-put ((rs RaftDbShard) (schema-ver i64) (row dbt/DbRow) (timeout-ms i64))
@@ -500,6 +512,89 @@
   (def raft-db-del ((rs RaftDbShard) (pk i64) (timeout-ms i64)) -> bool !actors
     (raft/raft-kv-del (raftdbshard-cluster rs)
                       (raft-row-key (raftdbshard-table-id rs) pk) timeout-ms))
+
+  ;; Encode a list of TxnOps into an ADBW v1 WAL segment, replicate via Raft, and return updated DbSnap.
+  (def raft-db-commit-txn ((rs RaftDbShard) (snap st/DbSnap) (tx-id i64) (ops (list st/TxnOp))
+                           (timeout-ms i64)) -> (res/Result st/DbSnap str) !actors
+    (let ((first-lsn (fx+ (st/dbsnap-lsn snap) 1)))
+      (match (wal/wal-header-encode (st/dbsnap-db-uuid snap) 1)
+        ((res/Err e) (res/Err (dbt/db-err-msg e)))
+        ((res/Ok hdr)
+         (match (wal/wal-encode-txn snap first-lsn tx-id ops)
+           ((res/Err e) (res/Err (dbt/db-err-msg e)))
+           ((res/Ok body)
+            (let ((seg (cat hdr body))
+                  (wkey (raft-wal-key (raftdbshard-table-id rs) tx-id)))
+              (if (not (raft/raft-kv-put (raftdbshard-cluster rs) wkey seg timeout-ms))
+                (res/Err "raft wal txn commit failed or timed out")
+                (match (wal/wal-replay snap 1 seg)
+                  ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                  ((res/Ok rec) (res/Ok (wal/walrecovery-snap rec))))))))))))
+
+  ;; Linearizable ReadIndex fetch of a committed WAL-encoded transaction segment from the current leader.
+  (def raft-db-read-wal-txn ((rs RaftDbShard) (tx-id i64) (timeout-ms i64)) -> (? str) !actors
+    (raft/raft-kv-get (raftdbshard-cluster rs)
+                      (raft-wal-key (raftdbshard-table-id rs) tx-id) timeout-ms))
+
+  ;; Poll replica node-id until its committed applied KV contains WAL txn tx-id or timeout expires.
+  (def raft-db-wait-replica-applied ((rs RaftDbShard) (node-id i64) (tx-id i64) (timeout-ms i64))
+      -> bool !actors
+    (let* ((wkey (raft-wal-key (raftdbshard-table-id rs) tx-id))
+           (nst (raft/raft-node-state (raftdbshard-cluster rs) node-id)))
+      (cond
+        ((and (not (null nst)) (raft/raftnodestate-alive nst) (has (raft/raftnodestate-kv nst) wkey)) t)
+        ((fx<= timeout-ms 0) nil)
+        (t
+         (let ((_ (recv-match ((:after 15) nil))))
+           (raft-db-wait-replica-applied rs node-id tx-id (fx- timeout-ms 15)))))))
+
+  ;; Replay committed WAL entries 1..max-tx from a replica's applied Raft KV map in strict tx order.
+  (def- replay-kv-txns-loop ((kv (map str str)) (tid i64) (cur-tx i64) (max-tx i64)
+                             (snap st/DbSnap)) -> (res/Result st/DbSnap str)
+    (if (fx> cur-tx max-tx)
+      (res/Ok snap)
+      (let ((wkey (raft-wal-key tid cur-tx)))
+        (if (not (has kv wkey))
+          (res/Err (cat "replica missing committed wal entry: " wkey))
+          (match (wal/wal-replay snap 1 (get kv wkey))
+            ((res/Err e) (res/Err (dbt/db-err-msg e)))
+            ((res/Ok rec)
+             (replay-kv-txns-loop kv tid (fx+ cur-tx 1) max-tx (wal/walrecovery-snap rec))))))))
+
+  ;; Replay all committed WAL transactions 1..max-tx on replica node-id starting from base-snap.
+  (def raft-db-replay-replica ((rs RaftDbShard) (node-id i64) (base-snap st/DbSnap) (max-tx i64))
+      -> (res/Result st/DbSnap str) !actors
+    (let ((nst (raft/raft-node-state (raftdbshard-cluster rs) node-id)))
+      (if (null nst)
+        (res/Err "raft replica state unavailable")
+        (replay-kv-txns-loop (raft/raftnodestate-kv nst) (raftdbshard-table-id rs) 1 max-tx base-snap))))
+
+  ;; Poll until a Raft leader distinct from old-ldr is elected or timeout expires.
+  (def- await-new-leader ((rc raft/RaftCluster) (old-ldr i64) (timeout-ms i64)) -> i64 !actors
+    (let ((cur (raft/raft-leader rc)))
+      (cond
+        ((and (fx>= cur 0) (not (fx= cur old-ldr))) cur)
+        ((fx<= timeout-ms 0) -1)
+        (t
+         (let ((_ (recv-match ((:after 20) nil))))
+           (await-new-leader rc old-ldr (fx- timeout-ms 20)))))))
+
+  ;; Stop the current Raft leader and wait for a new leader to be elected, returning (old . new).
+  (def raft-db-failover-leader ((rs RaftDbShard) (timeout-ms i64))
+      -> (res/Result (pair i64 i64) str) !actors
+    (let* ((rc (raftdbshard-cluster rs))
+           (old-ldr (raft/raft-await-leader rc timeout-ms)))
+      (if (fx< old-ldr 0)
+        (res/Err "no active raft leader to fail over")
+        (let ((_k (raft/raft-kill-node rc old-ldr))
+              (new-ldr (await-new-leader rc old-ldr timeout-ms)))
+          (if (fx< new-ldr 0)
+            (res/Err "raft leader re-election timed out")
+            (res/Ok (cons old-ldr new-ldr)))))))
+
+  ;; Restart a previously stopped Raft replica so it catches up from the current leader.
+  (def raft-db-restart-node ((rs RaftDbShard) (node-id i64)) -> bool !actors
+    (raft/raft-restart-node (raftdbshard-cluster rs) node-id))
 
   ;; Stop all replicas of Raft shard rs.
   (def raft-db-stop ((rs RaftDbShard)) -> bool !actors
