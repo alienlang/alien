@@ -2180,14 +2180,32 @@
                                                     (sub-ascii-lower header-val sub-start sub-end)
                                                     params))))))))))))))
 
-  ;; Parses a non-negative RFC 9111 delta-seconds string (1*DIGIT, bounded to 2^60 - 1).
+  ;; Saturation point of delta-seconds: RFC 9111 section 1.2.2 makes caches treat larger values as 2^31 (infinity).
+  (def- max-delta-seconds () -> i64
+    2147483648)
+
+  ;; Accumulates 1*DIGIT delta-seconds digits of s[i .. end), saturating at 2^31 so no digit string can overflow.
+  (def- delta-seconds-loop ((s str) (i i64) (end i64) (acc i64)) -> (res/Result i64 str)
+    (if (fx>= i end)
+      (res/Ok acc)
+      (let ((b (byte s i)))
+        (if (digit? b)
+          (let ((v (fx+ (fx* acc 10) (fx- b 48))))
+            (delta-seconds-loop s (fx+ i 1) end (if (fx> v (max-delta-seconds)) (max-delta-seconds) v)))
+          (res/Err "http1: invalid Cache-Control delta-seconds")))))
+
+  ;; Parses a non-negative RFC 9111 delta-seconds string (1*DIGIT). Values above 2^31, including digit strings too
+  ;; long for any integer type, yield 2147483648 as RFC 9111 section 1.2.2 requires instead of failing the header.
   (def- parse-delta-seconds ((s str)) -> (res/Result i64 str)
-    (let ((n (len s)))
-      (if (fx= n 0)
-        (res/Err "http1: empty delta-seconds value in Cache-Control")
-        (parse-uint-bounded-loop s 0 n 0 1152921504606846975
-                                 "http1: Cache-Control delta-seconds overflow"
-                                 "http1: invalid Cache-Control delta-seconds"))))
+    (if (fx= (len s) 0)
+      (res/Err "http1: empty delta-seconds value in Cache-Control")
+      (delta-seconds-loop s 0 (len s) 0)))
+
+  ;; Keeps the first occurrence of a repeated delta-seconds directive, as RFC 9111 section 4.2.1 asks of caches.
+  (def- first-delta ((cur (res/Option i64)) (secs i64)) -> (res/Option i64)
+    (match cur
+      ((res/None) (res/Some secs))
+      ((res/Some _) cur)))
 
   ;; Returns an empty HttpCacheControl struct with all flags false and all numeric options None.
   (def- empty-cache-control () -> HttpCacheControl
@@ -2250,13 +2268,17 @@
                          (httpcachecontrol-public? cc) (httpcachecontrol-private? cc)
                          (httpcachecontrol-must-revalidate? cc) (httpcachecontrol-proxy-revalidate? cc)
                          (httpcachecontrol-immutable? cc)
-                         (if (equal name "max-age") (res/Some secs) (httpcachecontrol-max-age cc))
-                         (if (equal name "s-maxage") (res/Some secs) (httpcachecontrol-s-maxage cc))
+                         (if (equal name "max-age") (first-delta (httpcachecontrol-max-age cc) secs)
+                           (httpcachecontrol-max-age cc))
+                         (if (equal name "s-maxage") (first-delta (httpcachecontrol-s-maxage cc) secs)
+                           (httpcachecontrol-s-maxage cc))
                          (httpcachecontrol-max-stale cc)
-                         (if (equal name "min-fresh") (res/Some secs) (httpcachecontrol-min-fresh cc))
-                         (if (equal name "stale-while-revalidate") (res/Some secs)
+                         (if (equal name "min-fresh") (first-delta (httpcachecontrol-min-fresh cc) secs)
+                           (httpcachecontrol-min-fresh cc))
+                         (if (equal name "stale-while-revalidate")
+                           (first-delta (httpcachecontrol-stale-while-revalidate cc) secs)
                            (httpcachecontrol-stale-while-revalidate cc))
-                         (if (equal name "stale-if-error") (res/Some secs)
+                         (if (equal name "stale-if-error") (first-delta (httpcachecontrol-stale-if-error cc) secs)
                            (httpcachecontrol-stale-if-error cc))
                          dirs)))))))
         ((equal name "max-stale")
@@ -2281,7 +2303,7 @@
                          (httpcachecontrol-public? cc) (httpcachecontrol-private? cc)
                          (httpcachecontrol-must-revalidate? cc) (httpcachecontrol-proxy-revalidate? cc)
                          (httpcachecontrol-immutable? cc) (httpcachecontrol-max-age cc)
-                         (httpcachecontrol-s-maxage cc) (res/Some secs)
+                         (httpcachecontrol-s-maxage cc) (first-delta (httpcachecontrol-max-stale cc) secs)
                          (httpcachecontrol-min-fresh cc) (httpcachecontrol-stale-while-revalidate cc)
                          (httpcachecontrol-stale-if-error cc) dirs)))))))
         (t
@@ -2354,7 +2376,8 @@
                        ((res/Ok cc2)
                         (parse-cc-loop s (if (fx< p2 end) (fx+ p2 1) p2) end (fx+ cnt 1) cc2)))))))))))))
 
-  ;; Parses an RFC 9111 Cache-Control header value into typed flags, delta-seconds, and ordered directives.
+  ;; Parses an RFC 9111 Cache-Control header value into typed flags, delta-seconds, and ordered directives. Typed
+  ;; delta-seconds saturate at 2^31 (section 1.2.2) and keep the first of repeated directives (section 4.2.1).
   (def http-parse-cache-control ((header-val str)) -> (res/Result HttpCacheControl str)
     (let ((n (len header-val)))
       (if (fx> n 65536)
