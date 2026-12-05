@@ -1102,6 +1102,8 @@ function xaAirKindInfoHi(name) {
     return [152n, 5n, -5n, -1n, true];
   } else if (al_equal(name, "slice")) {
     return [200n, 5n, -5n, 19n, null];
+  } else if (al_equal(name, "strbuf")) {
+    return [208n, 5n, -5n, -1n, true];
   } else if (al_equal(name, "string")) {
     return [16n, 2n, -2n, -1n, true];
   } else if (al_equal(name, "symbol")) {
@@ -6611,151 +6613,148 @@ function xaAirVKnownSysP(sname) {
                         (
                           al_equal(sname, "munmap") ||
                           (
-                            al_equal(sname, "madvise") ||
+                            al_equal(sname, "brk") ||
                             (
-                              al_equal(sname, "brk") ||
+                              al_equal(sname, "rt_sigaction") ||
                               (
-                                al_equal(sname, "rt_sigaction") ||
+                                al_equal(sname, "ioctl") ||
                                 (
-                                  al_equal(sname, "ioctl") ||
+                                  al_equal(sname, "pread64") ||
                                   (
-                                    al_equal(sname, "pread64") ||
+                                    al_equal(sname, "pwrite64") ||
                                     (
-                                      al_equal(sname, "pwrite64") ||
+                                      al_equal(sname, "pipe") ||
                                       (
-                                        al_equal(sname, "pipe") ||
+                                        al_equal(sname, "sched_yield") ||
                                         (
-                                          al_equal(sname, "sched_yield") ||
+                                          al_equal(sname, "dup") ||
                                           (
-                                            al_equal(sname, "dup") ||
+                                            al_equal(sname, "dup2") ||
                                             (
-                                              al_equal(sname, "dup2") ||
+                                              al_equal(sname, "nanosleep") ||
                                               (
-                                                al_equal(sname, "nanosleep") ||
+                                                al_equal(sname, "getpid") ||
                                                 (
-                                                  al_equal(sname, "getpid") ||
+                                                  al_equal(sname, "socket") ||
                                                   (
-                                                    al_equal(sname, "socket") ||
+                                                    al_equal(sname, "connect") ||
                                                     (
-                                                      al_equal(sname, "connect") ||
+                                                      al_equal(sname, "accept") ||
                                                       (
-                                                        al_equal(sname, "accept") ||
+                                                        al_equal(sname, "sendto") ||
                                                         (
-                                                          al_equal(sname, "sendto") ||
+                                                          al_equal(sname, "recvfrom") ||
                                                           (
-                                                            al_equal(sname, "recvfrom") ||
+                                                            al_equal(sname, "shutdown") ||
                                                             (
-                                                              al_equal(sname, "shutdown") ||
+                                                              al_equal(sname, "bind") ||
                                                               (
-                                                                al_equal(sname, "bind") ||
+                                                                al_equal(sname, "listen") ||
                                                                 (
-                                                                  al_equal(sname, "listen") ||
+                                                                  al_equal(sname, "setsockopt") ||
                                                                   (
-                                                                    al_equal(sname, "setsockopt") ||
+                                                                    al_equal(sname, "getsockopt") ||
                                                                     (
-                                                                      al_equal(sname, "getsockopt") ||
+                                                                      al_equal(sname, "clone") ||
                                                                       (
-                                                                        al_equal(sname, "clone") ||
+                                                                        al_equal(sname, "fork") ||
                                                                         (
-                                                                          al_equal(sname, "fork") ||
+                                                                          al_equal(sname, "execve") ||
                                                                           (
-                                                                            al_equal(sname, "execve") ||
+                                                                            al_equal(sname, "exit") ||
                                                                             (
-                                                                              al_equal(sname, "exit") ||
+                                                                              al_equal(sname, "wait4") ||
                                                                               (
-                                                                                al_equal(sname, "wait4") ||
+                                                                                al_equal(sname, "waitid") ||
                                                                                 (
-                                                                                  al_equal(sname, "waitid") ||
+                                                                                  al_equal(sname, "kill") ||
                                                                                   (
-                                                                                    al_equal(sname, "kill") ||
+                                                                                    al_equal(sname, "setpgid") ||
                                                                                     (
-                                                                                      al_equal(sname, "setpgid") ||
+                                                                                      al_equal(sname, "fcntl") ||
                                                                                       (
-                                                                                        al_equal(sname, "fcntl") ||
+                                                                                        al_equal(sname, "flock") ||
                                                                                         (
-                                                                                          al_equal(sname, "flock") ||
+                                                                                          al_equal(sname, "fsync") ||
                                                                                           (
-                                                                                            al_equal(sname, "fsync") ||
+                                                                                            al_equal(sname, "fdatasync") ||
                                                                                             (
-                                                                                              al_equal(sname, "fdatasync") ||
+                                                                                              al_equal(sname, "ftruncate") ||
                                                                                               (
-                                                                                                al_equal(sname, "ftruncate") ||
+                                                                                                al_equal(sname, "getcwd") ||
                                                                                                 (
-                                                                                                  al_equal(sname, "getcwd") ||
+                                                                                                  al_equal(sname, "chdir") ||
                                                                                                   (
-                                                                                                    al_equal(sname, "chdir") ||
+                                                                                                    al_equal(sname, "rename") ||
                                                                                                     (
-                                                                                                      al_equal(sname, "rename") ||
+                                                                                                      al_equal(sname, "mkdir") ||
                                                                                                       (
-                                                                                                        al_equal(sname, "mkdir") ||
+                                                                                                        al_equal(sname, "rmdir") ||
                                                                                                         (
-                                                                                                          al_equal(sname, "rmdir") ||
+                                                                                                          al_equal(sname, "unlink") ||
                                                                                                           (
-                                                                                                            al_equal(sname, "unlink") ||
+                                                                                                            al_equal(sname, "readlink") ||
                                                                                                             (
-                                                                                                              al_equal(sname, "readlink") ||
+                                                                                                              al_equal(sname, "chmod") ||
                                                                                                               (
-                                                                                                                al_equal(sname, "chmod") ||
+                                                                                                                al_equal(sname, "umask") ||
                                                                                                                 (
-                                                                                                                  al_equal(sname, "umask") ||
+                                                                                                                  al_equal(sname, "getrlimit") ||
                                                                                                                   (
-                                                                                                                    al_equal(sname, "getrlimit") ||
+                                                                                                                    al_equal(sname, "getuid") ||
                                                                                                                     (
-                                                                                                                      al_equal(sname, "getuid") ||
+                                                                                                                      al_equal(sname, "getgid") ||
                                                                                                                       (
-                                                                                                                        al_equal(sname, "getgid") ||
+                                                                                                                        al_equal(sname, "geteuid") ||
                                                                                                                         (
-                                                                                                                          al_equal(sname, "geteuid") ||
+                                                                                                                          al_equal(sname, "getegid") ||
                                                                                                                           (
-                                                                                                                            al_equal(sname, "getegid") ||
+                                                                                                                            al_equal(sname, "getppid") ||
                                                                                                                             (
-                                                                                                                              al_equal(sname, "getppid") ||
+                                                                                                                              al_equal(sname, "arch_prctl") ||
                                                                                                                               (
-                                                                                                                                al_equal(sname, "arch_prctl") ||
+                                                                                                                                al_equal(sname, "gettid") ||
                                                                                                                                 (
-                                                                                                                                  al_equal(sname, "gettid") ||
+                                                                                                                                  al_equal(sname, "futex") ||
                                                                                                                                   (
-                                                                                                                                    al_equal(sname, "futex") ||
+                                                                                                                                    al_equal(sname, "getdents64") ||
                                                                                                                                     (
-                                                                                                                                      al_equal(sname, "getdents64") ||
+                                                                                                                                      al_equal(sname, "clock_gettime") ||
                                                                                                                                       (
-                                                                                                                                        al_equal(sname, "clock_gettime") ||
+                                                                                                                                        al_equal(sname, "exit_group") ||
                                                                                                                                         (
-                                                                                                                                          al_equal(sname, "exit_group") ||
+                                                                                                                                          al_equal(sname, "openat") ||
                                                                                                                                           (
-                                                                                                                                            al_equal(sname, "openat") ||
+                                                                                                                                            al_equal(sname, "mkdirat") ||
                                                                                                                                             (
-                                                                                                                                              al_equal(sname, "mkdirat") ||
+                                                                                                                                              al_equal(sname, "newfstatat") ||
                                                                                                                                               (
-                                                                                                                                                al_equal(sname, "newfstatat") ||
+                                                                                                                                                al_equal(sname, "unlinkat") ||
                                                                                                                                                 (
-                                                                                                                                                  al_equal(sname, "unlinkat") ||
+                                                                                                                                                  al_equal(sname, "readlinkat") ||
                                                                                                                                                   (
-                                                                                                                                                    al_equal(sname, "readlinkat") ||
+                                                                                                                                                    al_equal(sname, "renameat") ||
                                                                                                                                                     (
-                                                                                                                                                      al_equal(sname, "renameat") ||
+                                                                                                                                                      al_equal(sname, "fchmodat") ||
                                                                                                                                                       (
-                                                                                                                                                        al_equal(sname, "fchmodat") ||
+                                                                                                                                                        al_equal(sname, "ppoll") ||
                                                                                                                                                         (
-                                                                                                                                                          al_equal(sname, "ppoll") ||
+                                                                                                                                                          al_equal(sname, "dup3") ||
                                                                                                                                                           (
-                                                                                                                                                            al_equal(sname, "dup3") ||
+                                                                                                                                                            al_equal(sname, "pipe2") ||
                                                                                                                                                             (
-                                                                                                                                                              al_equal(sname, "pipe2") ||
+                                                                                                                                                              al_equal(sname, "renameat2") ||
                                                                                                                                                               (
-                                                                                                                                                                al_equal(sname, "renameat2") ||
+                                                                                                                                                                al_equal(sname, "getrandom") ||
                                                                                                                                                                 (
-                                                                                                                                                                  al_equal(sname, "getrandom") ||
+                                                                                                                                                                  al_equal(sname, "statx") ||
                                                                                                                                                                   (
-                                                                                                                                                                    al_equal(sname, "statx") ||
+                                                                                                                                                                    al_equal(sname, "prctl") ||
                                                                                                                                                                     (
-                                                                                                                                                                      al_equal(sname, "prctl") ||
+                                                                                                                                                                      al_equal(sname, "accept4") ||
                                                                                                                                                                       (
-                                                                                                                                                                        al_equal(sname, "accept4") ||
-                                                                                                                                                                        (
-                                                                                                                                                                          al_equal(sname, "prlimit64") ||
-                                                                                                                                                                          (al_equal(sname, "seccomp") || (al_equal(sname, "close_range") || al_equal(sname, "fchmod")))
-                                                                                                                                                                        )
+                                                                                                                                                                        al_equal(sname, "prlimit64") ||
+                                                                                                                                                                        (al_equal(sname, "seccomp") || (al_equal(sname, "close_range") || al_equal(sname, "fchmod")))
                                                                                                                                                                       )
                                                                                                                                                                     )
                                                                                                                                                                   )
@@ -8426,22 +8425,25 @@ function xaAirVRetGuardKindValidP(k) {
                         (
                           al_equal(k, "slice") ||
                           (
-                            al_equal(k, "pid") ||
+                            al_equal(k, "strbuf") ||
                             (
-                              al_equal(k, "i64-vec") ||
+                              al_equal(k, "pid") ||
                               (
-                                al_equal(k, "f64-vec") ||
+                                al_equal(k, "i64-vec") ||
                                 (
-                                  al_equal(k, "f32-vec") ||
+                                  al_equal(k, "f64-vec") ||
                                   (
-                                    al_equal(k, "i32-vec") ||
+                                    al_equal(k, "f32-vec") ||
                                     (
-                                      al_equal(k, "u8-vec") ||
+                                      al_equal(k, "i32-vec") ||
                                       (
-                                        al_equal(k, "number") ||
+                                        al_equal(k, "u8-vec") ||
                                         (
-                                          al_equal(k, "bigint") ||
-                                          (al_equal(k, "future") || (al_equal(k, "raw-f64-struct") || al_equal(k, "raw-i64-struct")))
+                                          al_equal(k, "number") ||
+                                          (
+                                            al_equal(k, "bigint") ||
+                                            (al_equal(k, "future") || (al_equal(k, "raw-f64-struct") || al_equal(k, "raw-i64-struct")))
+                                          )
                                         )
                                       )
                                     )
@@ -10640,7 +10642,7 @@ function xaAirVHdrKindTag(kind) {
   }
 }
 
-/** Validates that an allocation header's low kind byte matches one of the 20 defined heap object kinds. */
+/** Validates that an allocation header's low kind byte matches a defined heap object kind. */
 function xaAirVHdrKindValidP(kind) {
   return (
     al_bool((kind === 8n)) ||
@@ -10676,7 +10678,10 @@ function xaAirVHdrKindValidP(kind) {
                                   al_bool((kind === 184n)) ||
                                   (
                                     al_bool((kind === 200n)) ||
-                                    (al_bool((kind === 216n)) || (al_bool((kind === 232n)) || al_bool((kind === 248n))))
+                                    (
+                                      al_bool((kind === 216n)) ||
+                                      (al_bool((kind === 208n)) || (al_bool((kind === 232n)) || al_bool((kind === 248n))))
+                                    )
                                   )
                                 )
                               )
@@ -10739,6 +10744,8 @@ function xaAirVHdrKindSizeOkP(kind, sz) {
     return al_bool((sz >= 24n));
   } else if ((kind === 32n)) {
     return al_bool((sz >= 40n));
+  } else if ((kind === 208n)) {
+    return al_bool((sz >= 56n));
   } else if (((kind === 16n) ||
     (kind === 56n) ||
     (kind === 88n) ||
@@ -10763,7 +10770,10 @@ function xaAirVHdrKindPrivAllocP(kind) {
       al_bool((kind === 32n)) ||
       (
         al_bool((kind === 168n)) ||
-        (al_bool((kind === 176n)) || (al_bool((kind === 200n)) || al_bool((kind === 232n))))
+        (
+          al_bool((kind === 176n)) ||
+          (al_bool((kind === 200n)) || (al_bool((kind === 208n)) || al_bool((kind === 232n))))
+        )
       )
     )
   );

@@ -1716,8 +1716,6 @@ def xa_air_rt_apple_sys_pal_name(sname):
         return "rt_pal_munmap"
     elif al_equal(sname, "mprotect"):
         return "rt_pal_mprotect"
-    elif al_equal(sname, "madvise"):
-        return "rt_pal_madvise"
     elif al_equal(sname, "close"):
         return "rt_pal_close"
     elif al_equal(sname, "read"):
@@ -3617,6 +3615,7 @@ def xa_air_rt_core_data():
         [sym("data"), "rt_d_type_map", "string", "map"],
         [sym("data"), "rt_d_type_i32v", "string", "i32-vec"],
         [sym("data"), "rt_d_type_slice", "string", "slice"],
+        [sym("data"), "rt_d_type_strbuf", "string", "strbuf"],
         [sym("data"), "rt_d_type_f64", "string", "f64"],
         [sym("data"), "rt_d_type_u8v", "string", "u8-vec"],
         [sym("data"), "rt_d_type_f64v", "string", "f64-vec"],
@@ -4088,6 +4087,7 @@ def xa_air_rt_core_io_err_routines():
                         [sym("if"), [sym("=="), sym("kind"), 168], [sym("ret"), [sym("data"), "rt_d_type_map"]]],
                         [sym("if"), [sym("=="), sym("kind"), 184], [sym("ret"), [sym("data"), "rt_d_type_i32v"]]],
                         [sym("if"), [sym("=="), sym("kind"), 200], [sym("ret"), [sym("data"), "rt_d_type_slice"]]],
+                        [sym("if"), [sym("=="), sym("kind"), 208], [sym("ret"), [sym("data"), "rt_d_type_strbuf"]]],
                         [sym("if"), [sym("=="), sym("kind"), 216], [sym("ret"), [sym("data"), "rt_d_type_f64"]]],
                         [sym("if"), [sym("=="), sym("kind"), 248], [sym("ret"), [sym("data"), "rt_d_type_u8v"]]],
                         [sym("if"), [sym("=="), sym("kind"), 56], [sym("ret"), [sym("data"), "rt_d_type_f64v"]]],
@@ -13206,6 +13206,18 @@ def xa_air_rt_bclo_table():
         ["bytes_skip_ws", 2],
         ["bytes_scan_atom", 2],
         ["bytes_find_byte", 3],
+        ["bytes_find_byte_in", 4],
+        ["bytes_find_json_special", 3],
+        ["bytes_skip_json_ws", 3],
+        ["strbuf_new", 1],
+        ["strbufp", 1],
+        ["strbuf_len", 1],
+        ["strbuf_to_str", 1],
+        ["strbuf_clear", 1],
+        ["strbuf_push_byte", 2],
+        ["strbuf_push_str", 2],
+        ["strbuf_push_i64", 2],
+        ["strbuf_push_slice", 4],
         ["bytes_i64_at", 2],
         ["slice", 3],
         ["slicep", 1],
