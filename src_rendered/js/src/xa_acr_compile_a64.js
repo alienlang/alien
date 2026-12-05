@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 42 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 44 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -49,18 +49,6 @@ function xaAcrA64StartsWithP(s, pfx) {
   return (stringp(s) ? stringEqAt(s, 0n, pfx) : null);
 }
 
-/** Look up a statically named handwritten ASM root entry (name ptypes rtypes) in roots, or nil. */
-// local
-function xaAcrA64AsmRoot(roots, name) {
-  if ((roots === null)) {
-    return null;
-  } else if (al_equal(name, head(head(roots)))) {
-    return head(roots);
-  } else {
-    return xaAcrA64AsmRoot(tail(roots), name);
-  }
-}
-
 /** Verify lowered SSA argument types match the exact expected native ABI parameter types. */
 // local
 function xaAcrA64AsmArgsMatch(args, types, table) {
@@ -75,10 +63,10 @@ function xaAcrA64AsmArgsMatch(args, types, table) {
   }
 }
 
-/** Check a lowered call or tailcall against declared handwritten ASM root signatures. */
+/** Check a lowered call or tailcall against the indexed handwritten ASM root signature map. */
 // local
-function xaAcrA64AsmSigOk(args, rets, table, roots) {
-  const root = xaAcrA64AsmRoot(roots, xaAirVCalleeName(args));
+function xaAcrA64AsmSigOk(args, rets, table, rootsM) {
+  const root = xaSbGetVal(xaAirVCalleeName(args), rootsM);
   return (
     (root === null)
       ? true
@@ -88,24 +76,24 @@ function xaAcrA64AsmSigOk(args, rets, table, roots) {
 
 /** Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch. */
 // local
-function xaAcrA64CheckAsmInsts(is, i, n, table, roots) {
+function xaAcrA64CheckAsmInsts(is, i, n, table, rootsM) {
   if ((i >= n)) {
     return true;
   } else {
     const ins = xaAirVInstAt(is, i);
     const op = xaAirInstOp(ins);
     if ((al_truthy(xaAirVAnyCallOpP(op)) &&
-      (!(al_truthy(xaAcrA64AsmSigOk(xaAirInstArgs(ins), xaAcrParamTypes(xaAirInstDsts(ins), null), table, roots)))))) {
+      (!(al_truthy(xaAcrA64AsmSigOk(xaAirInstArgs(ins), xaAcrParamTypes(xaAirInstDsts(ins), null), table, rootsM)))))) {
       throw new Error(("acr-compile-a64: ASM call signature mismatch: " + xaAirVCalleeName(xaAirInstArgs(ins))));
     } else {
-      return xaAcrA64CheckAsmInsts(is, al_wrap((i + 1n)), n, table, roots);
+      return xaAcrA64CheckAsmInsts(is, al_wrap((i + 1n)), n, table, rootsM);
     }
   }
 }
 
 /** Walk all blocks and tailcall terminators of one AIR-L function to verify ASM root signatures. */
 // local
-function xaAcrA64CheckAsmBlocks(bs, i, n, table, rets, roots) {
+function xaAcrA64CheckAsmBlocks(bs, i, n, table, rets, rootsM) {
   if ((i >= n)) {
     return true;
   } else {
@@ -113,27 +101,33 @@ function xaAcrA64CheckAsmBlocks(bs, i, n, table, rets, roots) {
     const is = xaAirBlkInsts(b);
     const term = xaAirBlkTerm(b);
     const op = xaAirTermOp(term);
-    xaAcrA64CheckAsmInsts(is, 0n, xaAirVNinsts(is), table, roots);
+    xaAcrA64CheckAsmInsts(is, 0n, xaAirVNinsts(is), table, rootsM);
     if (((al_equal(op, "tailcall.rt") || al_equal(op, "tailcall") || al_equal(op, "tailcall.u")) &&
-      (!(al_truthy(xaAcrA64AsmSigOk(xaAirTermArgs(term), rets, table, roots)))))) {
+      (!(al_truthy(xaAcrA64AsmSigOk(xaAirTermArgs(term), rets, table, rootsM)))))) {
       throw new Error(("acr-compile-a64: ASM tailcall signature mismatch: " + xaAirVCalleeName(xaAirTermArgs(term))));
     } else {
-      return xaAcrA64CheckAsmBlocks(bs, al_wrap((i + 1n)), n, table, rets, roots);
+      return xaAcrA64CheckAsmBlocks(bs, al_wrap((i + 1n)), n, table, rets, rootsM);
     }
+  }
+}
+
+/** Walk every lowered optional runtime routine against the indexed handwritten ASM root map. */
+// local
+function xaAcrA64CheckAsmCallsM(fs, rootsM) {
+  if ((fs === null)) {
+    return true;
+  } else {
+    const f = head(fs);
+    const bs = xaAirFnBlocks(f);
+    xaAcrA64CheckAsmBlocks(bs, 0n, xaAirVNblks(bs), xaAirFnValtbl(f), xaAirFnRets(f), rootsM);
+    return xaAcrA64CheckAsmCallsM(tail(fs), rootsM);
   }
 }
 
 /** Check every lowered optional runtime routine against declared handwritten ASM root signatures. */
 // local
 function xaAcrA64CheckAsmCalls(fs, roots) {
-  if ((fs === null)) {
-    return true;
-  } else {
-    const f = head(fs);
-    const bs = xaAirFnBlocks(f);
-    xaAcrA64CheckAsmBlocks(bs, 0n, xaAirVNblks(bs), xaAirFnValtbl(f), xaAirFnRets(f), roots);
-    return xaAcrA64CheckAsmCalls(tail(fs), roots);
-  }
+  return xaAcrA64CheckAsmCallsM(fs, xaAcrIndexAsmRoots(roots, new Map()));
 }
 
 /**
@@ -295,20 +289,35 @@ function xaAcrA64MkRaw(bid, icnt, pollP, tkind, targ, fallP, lblsRev) {
   return [bid, icnt, pollP, tkind, targ, fallP, lblsRev];
 }
 
+/** Record any address-taken label operand from one non-terminating AArch64 instruction into refs. */
+// local
+function xaAcrA64AddAddrRef(op, ins, refs) {
+  if ((al_eq(op, sym("adr-lbl")) || al_eq(op, sym("adr-lbl-add")) || al_eq(op, sym("adr-ldr-x")))) {
+    return xaSbPut(nth(2n, ins), true, refs);
+  } else if (al_eq(op, sym("adr-str-x"))) {
+    return xaSbPut(nth(3n, ins), true, refs);
+  } else if ((al_eq(op, sym("u64-lbl")) || al_eq(op, sym("addr")))) {
+    return xaSbPut(nth(1n, ins), true, refs);
+  } else {
+    return refs;
+  }
+}
+
 /**
- * Partition compiled AArch64 IR into machine basic blocks, splitting immediately after every
- * `(bl "rt_acr_poll")` so every intra-procedural poll-free path is exact.
+ * Partition compiled AArch64 IR into machine basic blocks while simultaneously collecting address-taken
+ * label refs in one pass, splitting immediately after every `(bl "rt_acr_poll")`.
  */
 // local
-function xaAcrA64CfgSplit(xs, bid, icnt, jst, lblsRev, lblMap, rawAcc) {
+function xaAcrA64CfgSplit(xs, bid, icnt, jst, lblsRev, lblMap, rawAcc, refs) {
   if ((xs === null)) {
     if (((icnt > 0n) || (!(lblsRev === null)))) {
-      return cons(
+      return [
         reverse(cons(xaAcrA64MkRaw(bid, icnt, null, sym("none"), null, null, lblsRev), rawAcc)),
-        lblMap
-      );
+        lblMap,
+        refs
+      ];
     } else {
-      return cons(reverse(rawAcc), lblMap);
+      return [reverse(rawAcc), lblMap, refs];
     }
   } else {
     const ins = head(xs);
@@ -319,24 +328,25 @@ function xaAcrA64CfgSplit(xs, bid, icnt, jst, lblsRev, lblMap, rawAcc) {
       if ((icnt > 0n)) {
         const blk = xaAcrA64MkRaw(bid, icnt, null, sym("fall"), null, true, lblsRev);
         const nbid = al_wrap((bid + 1n));
-        return xaAcrA64CfgSplit(rest, nbid, 0n, null, [lbl], xaSbPut(lbl, nbid, lblMap), cons(blk, rawAcc));
+        return xaAcrA64CfgSplit(rest, nbid, 0n, null, [lbl], xaSbPut(lbl, nbid, lblMap), cons(blk, rawAcc), refs);
       } else {
-        return xaAcrA64CfgSplit(rest, bid, 0n, null, cons(lbl, lblsRev), xaSbPut(lbl, bid, lblMap), rawAcc);
+        return xaAcrA64CfgSplit(rest, bid, 0n, null, cons(lbl, lblsRev), xaSbPut(lbl, bid, lblMap), rawAcc, refs);
       }
     } else if (al_eq(op, sym("bl"))) {
       const tgt = nth(1n, ins);
       const nic = al_wrap((icnt + 1n));
+      const refs1 = xaSbPut(nth(1n, ins), true, refs);
       if (al_equal(tgt, "rt_acr_poll")) {
         const blk = xaAcrA64MkRaw(bid, nic, true, sym("poll"), null, null, lblsRev);
-        return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+        return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs1);
       } else if (al_truthy(xaAcrA64KnownTrapP(tgt))) {
         const hasBrk = (pairp(rest) && (pairp(head(rest)) && al_eq(head(head(rest)), sym("brk"))));
         const rest1 = (al_truthy(hasBrk) ? tail(rest) : rest);
         const nic1 = (al_truthy(hasBrk) ? al_wrap((nic + 1n)) : nic);
         const blk = xaAcrA64MkRaw(bid, nic1, null, sym("trap"), tgt, null, lblsRev);
-        return xaAcrA64CfgSplit(rest1, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+        return xaAcrA64CfgSplit(rest1, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs1);
       } else {
-        return xaAcrA64CfgSplit(rest, bid, nic, null, lblsRev, lblMap, rawAcc);
+        return xaAcrA64CfgSplit(rest, bid, nic, null, lblsRev, lblMap, rawAcc, refs1);
       }
     } else if ((al_eq(op, sym("bcond")) ||
       al_eq(op, sym("bcond-far")) ||
@@ -345,29 +355,29 @@ function xaAcrA64CfgSplit(xs, bid, icnt, jst, lblsRev, lblMap, rawAcc) {
       al_eq(op, sym("cbz-far")) ||
       al_eq(op, sym("cbnz-far")))) {
       const blk = xaAcrA64MkRaw(bid, al_wrap((icnt + 1n)), null, sym("jcc"), nth(2n, ins), true, lblsRev);
-      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs);
     } else if ((al_eq(op, sym("tbz")) ||
       al_eq(op, sym("tbnz")) ||
       al_eq(op, sym("tbz-far")) ||
       al_eq(op, sym("tbnz-far")))) {
       const blk = xaAcrA64MkRaw(bid, al_wrap((icnt + 1n)), null, sym("jcc"), nth(3n, ins), true, lblsRev);
-      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs);
     } else if ((al_eq(op, sym("b")) || al_eq(op, sym("b-far")))) {
       const blk = xaAcrA64MkRaw(bid, al_wrap((icnt + 1n)), null, sym("jmp"), nth(1n, ins), null, lblsRev);
-      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs);
     } else if (al_eq(op, sym("ret"))) {
       const blk = xaAcrA64MkRaw(bid, al_wrap((icnt + 1n)), null, sym("ret"), null, null, lblsRev);
-      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs);
     } else if (al_eq(op, sym("brk"))) {
       const blk = xaAcrA64MkRaw(bid, al_wrap((icnt + 1n)), null, sym("trap"), "brk", null, lblsRev);
-      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs);
     } else if (al_eq(op, sym("br"))) {
       const r = nth(1n, ins);
       const isJtbl = (pairp(jst) && (al_eq(nth(0n, jst), sym("loaded")) && al_bool((nth(1n, jst) === r))));
       const blk = xaAcrA64MkRaw(bid, al_wrap((icnt + 1n)), null, (al_truthy(isJtbl) ? sym("jtbl") : sym("br-ind")), (al_truthy(isJtbl) ? nth(2n, jst) : r), null, lblsRev);
-      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs);
     } else {
-      return xaAcrA64CfgSplit(rest, bid, al_wrap((icnt + 1n)), xaAcrA64StepJtbl(op, ins, jst), lblsRev, lblMap, rawAcc);
+      return xaAcrA64CfgSplit(rest, bid, al_wrap((icnt + 1n)), xaAcrA64StepJtbl(op, ins, jst), lblsRev, lblMap, rawAcc, xaAcrA64AddAddrRef(op, ins, refs));
     }
   }
 }
@@ -525,30 +535,6 @@ function xaAcrA64LblsGlobalP(lbls) {
   }
 }
 
-/**
- * Collect AArch64 address-taken labels over every instruction, dead blocks included: the label operand of
- * adr-lbl/adr-lbl-add/adr-ldr-x (2), adr-str-x (3), and u64-lbl/addr/bl (1). A catch frame's handler adr makes
- * its landing pad enterable by runtime unwind; branch targets are CFG edges, not entries.
- */
-// local
-function xaAcrA64AddrRefs(xs, refs) {
-  if ((xs === null)) {
-    return refs;
-  } else {
-    const ins = head(xs);
-    const op = (pairp(ins) ? head(ins) : null);
-    if ((al_eq(op, sym("adr-lbl")) || al_eq(op, sym("adr-lbl-add")) || al_eq(op, sym("adr-ldr-x")))) {
-      return xaAcrA64AddrRefs(tail(xs), xaSbPut(nth(2n, ins), true, refs));
-    } else if (al_eq(op, sym("adr-str-x"))) {
-      return xaAcrA64AddrRefs(tail(xs), xaSbPut(nth(3n, ins), true, refs));
-    } else if ((al_eq(op, sym("u64-lbl")) || al_eq(op, sym("addr")) || al_eq(op, sym("bl")))) {
-      return xaAcrA64AddrRefs(tail(xs), xaSbPut(nth(1n, ins), true, refs));
-    } else {
-      return xaAcrA64AddrRefs(tail(xs), refs);
-    }
-  }
-}
-
 /** True iff any label in lbls is in the address-taken label set refs. */
 // local
 function xaAcrA64LblsInRefsP(lbls, refs) {
@@ -611,9 +597,10 @@ function xaAcrVerifyPostRaCfgA64Opts(fnName, irList, jtblMap) {
   if ((irList === null)) {
     throw new Error(("acr-cfg-a64: empty IR for " + fnName));
   } else {
-    const sr = xaAcrA64CfgSplit(irList, 0n, 0n, null, null, new Map(), null);
-    const rawBlks = head(sr);
-    const lblMap = tail(sr);
+    const sr = xaAcrA64CfgSplit(irList, 0n, 0n, null, null, new Map(), null, new Map());
+    const rawBlks = nth(0n, sr);
+    const lblMap = nth(1n, sr);
+    const addrRefs = nth(2n, sr);
     const rawVec = xaAirListToVec(rawBlks);
     const nb = al_len(rawVec);
     if ((nb <= 0n)) {
@@ -623,7 +610,7 @@ function xaAcrVerifyPostRaCfgA64Opts(fnName, irList, jtblMap) {
       const icntV = nth(0n, rr);
       const succsV = nth(1n, rr);
       const extV = nth(2n, rr);
-      const roots = xaAcrA64CollectRoots(rawVec, 0n, nb, xaAcrA64AddrRefs(irList, new Map()), null);
+      const roots = xaAcrA64CollectRoots(rawVec, 0n, nb, addrRefs, null);
       const _e = xaAcrA64CheckEntryTail(roots, new Map(), succsV, extV, fnName);
       const mx = xaAcrCfgAllPaths(
         0n,
@@ -780,18 +767,18 @@ function xaAcrA64VerifyUserIr(fname, irList, jtblMap, preemptP) {
 }
 
 /**
- * Compile a list of user AIR-L functions to AArch64 IR via stock xa-be-a64-compile-fn-with-tgt,
+ * Compile a list of user AIR-L functions to AArch64 IR via stock xa-be-a64-compile-fn-with-tgt-sv,
  * verify post-RA CFG when preempt-p is truthy, track the max frame size, and stream into one chunk.
  */
 // local
-function xaAcrA64CompileUserLoop(funcs, fnLblMap, dataMap, cmod, preemptP, target, sst, mf) {
+function xaAcrA64CompileUserLoop(funcs, fnLblMap, dataMap, cmod, preemptP, target, sst, mf, svM) {
   if ((funcs === null)) {
     return [xaBeA64StreamFinishChunk(sst), cmod, mf];
   } else {
     const afn = head(funcs);
     const fname = xaAirFnName(afn);
     const oldData = xaCmodXcmdata(cmod);
-    const res = xaBeA64CompileFnWithTgt(afn, fnLblMap, dataMap, cmod, null, null, target);
+    const res = xaBeA64CompileFnWithTgtSv(afn, fnLblMap, dataMap, cmod, null, null, target, svM);
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
@@ -804,19 +791,86 @@ function xaAcrA64CompileUserLoop(funcs, fnLblMap, dataMap, cmod, preemptP, targe
           : null
       );
       xaAcrA64VerifyUserIr(fname, irList, jtblMap, preemptP);
-      return xaAcrA64CompileUserLoop(tail(funcs), fnLblMap, dataMap, xaBeA64CmodResetCode(newCmod), preemptP, target, xaBeA64StreamAddFnIr(irList, 0n, sst), xaAcrA64MaxFrame(mf, irList));
+      return xaAcrA64CompileUserLoop(tail(funcs), fnLblMap, dataMap, xaBeA64CmodResetCode(newCmod), preemptP, target, xaBeA64StreamAddFnIr(irList, 0n, sst), xaAcrA64MaxFrame(mf, irList), svM);
     }
   }
 }
 
-/** Compile a possibly empty list of user AIR-L functions into (list chunks cmod max-frame-bytes). */
+/** Parallel AArch64 ACR user codegen worker: compiles, post-RA verifies, tracks max frame, and packs one chunk. */
+function xaAcrA64ParCompileUserChunk(task) {
+  const baseId = nth(0n, task);
+  const chunkFuncs = nth(1n, task);
+  const cmod = nth(2n, task);
+  const fnLblMap = nth(3n, task);
+  const dataMap = nth(4n, task);
+  const preemptP = nth(5n, task);
+  const svM = nth(6n, task);
+  const m0 = xaBeA64CmodChunkInit(cmod, baseId);
+  const r = xaAcrA64CompileUserLoop(chunkFuncs, fnLblMap, dataMap, m0, preemptP, xaAirRaTargetA64(), xaBeA64StreamNew(0n, null), 0n, svM);
+  return xaAirOk(r);
+}
+
+/** Fold the maximum frame byte claim across all parallel AArch64 worker chunk results. */
 // local
-function xaAcrA64CompileUserChunks(funcs, fnLblMap, dataMap, cmod, preemptP, target, mf) {
+function xaAcrA64FoldChunkMf(resVec, i, n, mf) {
+  if ((i >= n)) {
+    return mf;
+  } else {
+    const cr = al_at(resVec, i);
+    if (al_truthy(xaAirErrP(cr))) {
+      throw new Error(tail(cr));
+    } else {
+      const cmf = nth(2n, tail(cr));
+      return xaAcrA64FoldChunkMf(resVec, al_wrap((i + 1n)), n, ((cmf > mf) ? cmf : mf));
+    }
+  }
+}
+
+/**
+ * Compile a possibly empty list of user AIR-L functions into (list chunks cmod max-frame-bytes),
+ * parallelizing across pmap-vec workers when >= 16 functions exist.
+ */
+// local
+function xaAcrA64CompileUserChunks(funcs, fnLblMap, dataMap, cmod, preemptP, target, mf, svM) {
   if ((funcs === null)) {
     return [null, cmod, mf];
   } else {
-    const r = xaAcrA64CompileUserLoop(funcs, fnLblMap, dataMap, cmod, preemptP, target, xaBeA64StreamNew(0n, null), mf);
-    return [[nth(0n, r)], nth(1n, r), nth(2n, r)];
+    const nfuncs = xaListLen(funcs);
+    if (((nfuncs >= 16n) && (xaCmodSandboxP(cmod) === null))) {
+      const nworkers = ((nfuncs >= 24n) ? 8n : 4n);
+      const cmodw = xaAirStripCmodWorker(cmod, xaCmodXcmprof(cmod));
+      const id0 = xaCmodXcmid(cmod);
+      const idStep = 10000000n;
+      const tasks = xaAirSplitChunksRr(funcs, nworkers, id0, idStep, cmodw, fnLblMap, dataMap, preemptP, svM);
+      const resVec = pmapVec(xaAcrA64ParCompileUserChunk, tasks);
+      const mf1 = xaAcrA64FoldChunkMf(resVec, 0n, nworkers, mf);
+      const newId = (id0 + ((nworkers + 1n) * idStep));
+      const mres = xaBeA64ParMergePackedRes(
+        resVec,
+        0n,
+        nworkers,
+        cmod,
+        newId,
+        null,
+        xaCmodXcmsyms(cmod),
+        xaCmodXcmsymord(cmod),
+        xaCmodXcmstrs(cmod),
+        xaCmodXcmstrord(cmod),
+        xaCmodXcmbigs(cmod),
+        xaCmodXcmbigord(cmod),
+        xaCmodXcmquos(cmod),
+        xaCmodXcmdata(cmod)
+      );
+      if (al_truthy(xaAirErrP(mres))) {
+        throw new Error(tail(mres));
+      } else {
+        const pl = tail(mres);
+        return [nth(0n, pl), nth(1n, pl), mf1];
+      }
+    } else {
+      const r = xaAcrA64CompileUserLoop(funcs, fnLblMap, dataMap, cmod, preemptP, target, xaBeA64StreamNew(0n, null), mf, svM);
+      return [[nth(0n, r)], nth(1n, r), nth(2n, r)];
+    }
   }
 }
 
@@ -855,10 +909,17 @@ function xaAcrCompileUserFormsA64(forms, o2P, preemptP) {
     } else {
       const vv = tail(vr);
       const optData = nth(0n, vv);
-      const optRforms = nth(1n, vv);
+      const optRforms0 = nth(1n, vv);
       const optSigs = nth(2n, vv);
       const optLbls = nth(3n, vv);
-      const dataNorm = nth(5n, vv);
+      const dataNorm0 = nth(5n, vv);
+      const userLfuncs = xaAirModFuncs(lmod1);
+      const uRefs0 = xaAirRtShakeScanModFns(userLfuncs, null);
+      const optUserRefs = ((bcloRefs1 === null) ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0));
+      const asmOptRefs = xaAcrScanA64AsmRefs(a64AsmIr, null);
+      const shaken = xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, "aarch64");
+      const optRforms = nth(0n, shaken);
+      const dataNorm = nth(1n, shaken);
       const mergedSigs = xaAcrMergeMap(optSigs, nth(2n, stockRaw));
       const mergedLbls = xaAcrMergeMap(optLbls, nth(3n, stockRaw));
       const optFns0 = xaAirRtLowerRoutines(optRforms, "aarch64", mergedSigs);
@@ -869,21 +930,20 @@ function xaAcrCompileUserFormsA64(forms, o2P, preemptP) {
       if ((nth(0n, ver) === null)) {
         throw new Error(("acr-compile-a64: optional AIR verification failed: " + xaBeA64JoinErrs(nth(1n, ver))));
       } else {
-        const userLfuncs = xaAirModFuncs(lmod1);
         const cmod0p = xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b);
         const fSp = xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmod0p), null, null);
         const raTgt = xaAirRaTargetA64();
-        const uPr = xaAcrA64CompileUserChunks(head(fSp), fnLblMap, dataMap, cmod0p, preemptP, raTgt, 0n);
+        const svM = xaBeA64ComputeSvLbls(userLfuncs, fnLblMap);
+        const uPr = xaAcrA64CompileUserChunks(head(fSp), fnLblMap, dataMap, cmod0p, preemptP, raTgt, 0n, svM);
         const uChunks = nth(0n, uPr);
         const cmod0c1 = nth(1n, uPr);
-        const tPr = xaAcrA64CompileUserChunks(tail(fSp), fnLblMap, dataMap, cmod0c1, preemptP, raTgt, nth(2n, uPr));
+        const tPr = xaAcrA64CompileUserChunks(tail(fSp), fnLblMap, dataMap, cmod0c1, preemptP, raTgt, nth(2n, uPr), svM);
         const topChunks = nth(0n, tPr);
         const cmod0c = nth(1n, tPr);
         const mf = nth(2n, tPr);
         const bcloTbl = xaAirRtBcloTable();
         const bcloRefs2 = xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(optLmod, cmod0c));
         const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs2, bcloTbl, null);
-        const uRefs0 = xaAirRtShakeScanModFns(userLfuncs, null);
         const uRefs1 = xaAirRtShakeScanModFns(optFns, uRefs0);
         const asmRefs = xaAcrRtStockAsmRefs();
         const uRefs = ((asmRefs === null) ? uRefs1 : xaAppendFast(asmRefs, uRefs1));

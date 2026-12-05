@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 97 fns, 16 structs | 37 effectful]
-% effects: spawn=4
+% [Alien pure view (erlang) | 143 fns, 21 structs | 70 effectful]
+% effects: spawn=9
 -module(acr_ws).
--export([acr_ws_sha1/1, acr_ws_base64_encode/1, acr_ws_accept_key/1, acr_ws_rand_bytes/1, acr_ws_default_opts/0, acr_ws_upgrade/2, acr_ws_connect_opts/4, acr_ws_connect/3, acr_ws_send_text/2, acr_ws_send_binary/2, acr_ws_send_fragment/4, acr_ws_ping/2, acr_ws_recv_timeout/2, acr_ws_recv/1, acr_ws_close/3, acr_ws_serve_opts/3, acr_ws_serve/2, acr_ws_port/1, acr_ws_stop/1]).
+-export([acr_ws_sha1/1, acr_ws_base64_encode/1, acr_ws_accept_key/1, acr_ws_rand_bytes/1, acr_ws_default_opts/0, acr_ws_upgrade/2, acr_ws_connect_opts/4, acr_ws_connect/3, acr_ws_send_text/2, acr_ws_send_binary/2, acr_ws_send_fragment/4, acr_ws_ping/2, acr_ws_recv_timeout/2, acr_ws_recv/1, acr_ws_close/3, acr_ws_serve_opts/3, acr_ws_serve/2, acr_ws_port/1, acr_ws_stop/1, acr_wss_connect_pinned/5, acr_wss_connect_ca/6, acr_wss_serve_opts/5, acr_wss_serve/4]).
 
 %% Configuration options for WebSocket servers, upgrades, and clients.
 %% max-frame-bytes caps both single frames and reassembled fragmented messages (default 4 MiB).
@@ -28,6 +28,13 @@
 %% Outcome of one ws-read-message-loop invocation: decoded message, leftover buf, and terminal flag.
 -record(wsreadstep, {msg, next_buf, terminal}).
 
+%% WSS reader buffering state: plaintext buf from off, unjoined chunks (newest first) with their byte
+%% count, bytes needed for progress, fragmented-message reassembly, and pump EOF / terminal flags.
+-record(wssrd, {buf, off, pend, pend_len, need, frag_op, frag_len, frag_parts, frag_count, eof, closed}).
+
+%% One reader step: the updated buffering state and the message to deliver (nil on timeout or EOF).
+-record(wssrdout, {st, msg}).
+
 %% Control messages accepted by a lib/acr_supervisor.aln supervisor handle.
 %% -type wssupcmd() :: acr_supervisor:supctl().
 
@@ -38,15 +45,17 @@
 %% -type wsconnreply() :: wswriterreply() | wsreaderreply().
 
 %% Messages sent to a connection's dedicated writer actor.
-%% -type wswritercmd() :: {wswriteframe, pid(), integer(), boolean(), string()} | {wswriteclose, pid(), integer(), string(), boolean()} | {wswriterstop, pid()}.
+%% -type wswritercmd() :: {wswriteframe, pid(), integer(), boolean(), string()} | {wswriteclose, pid(), integer(), string(), boolean()} | {wswriterstop, pid()} | {wswritekeyupdate}.
 
 %% Reply from writer actor confirming whether the frame/close completed, tagged with writer pid.
 %% -type wswriterreply() :: {wswriteack, pid(), boolean(), boolean()}.
 
 %% Messages sent to a connection's dedicated reader actor.
-%% -type wsreadercmd() :: {wsreadmsg, pid(), integer()} | {wsreaderdrainclose, pid(), integer()} | {wsreaderstop, pid()}.
+%% WsReaderPumpData / WsReaderPumpEof carry decrypted plaintext from a WSS connection's TLS pump.
+%% -type wsreadercmd() :: {wsreadmsg, pid(), integer()} | {wsreaderdrainclose, pid(), integer()} | {wsreaderstop, pid()} | {wsreaderpumpdata, string()} | {wsreaderpumpeof}.
 
 %% Reply from reader actor carrying decoded message or nil on timeout/EOF, tagged with reader pid.
+%% Callers drain stale answers and kill a reader that misses its deadline, so tags never go stale.
 %% -type wsreaderreply() :: {wsreadans, pid(), wsmessage() | nil}.
 
 %% Internal messages handled by the WebSocket server connection reaper actor.
@@ -63,6 +72,16 @@
 
 %% Result of reading exact byte count from buffered TCP stream.
 %% -type wsexactres() :: {wsexactok, string(), string()} | {wsexacttimeout} | {wsexacterr}.
+
+%% Result of reading an HTTP Upgrade header block from a TLS stream; both carry the latest TLS state.
+%% -type wsstlshdr() :: {wsstlshdrok, acr_tls:tlsconnection(), string(), string()} | {wsstlshdrerr, acr_tls:tlsconnection(), atom(), string()}.
+
+%% Result of parsing one WebSocket frame from buffered plaintext: bytes still needed past the offset,
+%% a complete frame and the bytes it used, or a protocol error with its close code.
+%% -type wssparse() :: {wssparseneed, integer()} | {wssparseframe, boolean(), integer(), string(), integer()} | {wssparseerr, integer(), string()}.
+
+%% Messages accepted by a WSS TLS pump actor: credits returned by the reader as it consumes chunks.
+%% -type wsspumpcmd() :: {wsspumpcredit, integer()}.
 
 % module acr_ws
 
@@ -1145,11 +1164,23 @@ read_one_frame(Fd, Buf, IsClient, MaxFrameBytes, TimeoutMs) ->
         _ -> nil
     end.
 
+%% Discard writer acknowledgements left over from an earlier timed-out request (requests are synchronous).
+% local
+% !caps: !actors
+% -spec ws_flush_write_acks() -> boolean().
+ws_flush_write_acks() ->
+    receive
+        {wswriteack, _, _, _} -> ws_flush_write_acks()
+    after 0 ->
+        true
+    end.
+
 %% Synchronously request writer actor to transmit one frame, returning t on success.
 % local
 % !caps: !actors
 % -spec writer_send_frame(pid(), integer(), boolean(), string()) -> boolean().
 writer_send_frame(Writer, Opcode, Fin, Payload) ->
+    ws_flush_write_acks(),
     Me = self(),
     (Writer ! {wswriteframe, Me, Opcode, Fin, Payload}),
     receive
@@ -1163,6 +1194,7 @@ writer_send_frame(Writer, Opcode, Fin, Payload) ->
 % !caps: !actors
 % -spec writer_send_close_ack(pid(), integer(), string(), boolean()) -> wswriterreply().
 writer_send_close_ack(Writer, Code, Reason, ShutdownFd) ->
+    ws_flush_write_acks(),
     Me = self(),
     (Writer ! {wswriteclose, Me, Code, Reason, ShutdownFd}),
     receive
@@ -1388,6 +1420,27 @@ ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, TimeoutMs, Writer, FragOp
         _ -> nil
     end.
 
+%% After this side sent Close, keep reading (discarding in-flight data and Pong messages) until the
+%% peer's Close, a protocol error, EOF, or the shared deadline; returns the terminating message or nil.
+% local
+% !caps: (!io !actors)
+% -spec ws_drain_close_loop(integer(), string(), boolean(), integer(), pid(), integer()) -> wsmessage() | nil.
+ws_drain_close_loop(Fd, Buf, IsClient, MaxFrameBytes, Writer, DeadlineNs) ->
+    RemMs = al_div((DeadlineNs - sys_time_ns()), 1000000),
+    case (RemMs =< 0) of
+        true -> nil;
+        false ->
+            Step = ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, RemMs, Writer, 0, 0, nil),
+            Msg = wsreadstep_msg(Step),
+            case ((Msg =:= nil orelse Msg =:= []) orelse al_truthy(wsreadstep_terminal(Step))) of
+                true -> Msg;
+                false -> case ((wsmessage_kind(Msg) =:= close) orelse (wsmessage_kind(Msg) =:= error)) of
+                    true -> Msg;
+                    false -> ws_drain_close_loop(Fd, wsreadstep_next_buf(Step), IsClient, MaxFrameBytes, Writer, DeadlineNs)
+                end
+            end
+    end.
+
 %% Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
 %% Also collects the writer acknowledgements for the auto-Pong and Close frames it drives.
 % local
@@ -1425,8 +1478,15 @@ ws_reader_loop(Fd, Buf, IsClient, MaxFrameBytes, Writer, Closed, Owner) ->
                 (ReplyTo_1 ! {wsreadans, Rself, nil}),
                 stopped;
             false ->
-                Step_1 = ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, TimeoutMs_1, Writer, 0, 0, nil),
-                (ReplyTo_1 ! {wsreadans, Rself, wsreadstep_msg(Step_1)}),
+                Msg_1 = ws_drain_close_loop(
+                    Fd,
+                    Buf,
+                    IsClient,
+                    MaxFrameBytes,
+                    Writer,
+                    (sys_time_ns() + (TimeoutMs_1 * 1000000))
+                ),
+                (ReplyTo_1 ! {wsreadans, Rself, Msg_1}),
                 stopped
         end;
         {wsreaderstop, ReplyTo_2} -> (ReplyTo_2 ! {wsreadans, Rself, nil}),
@@ -1688,13 +1748,41 @@ acr_ws_ping(Conn, Payload) ->
         false -> writer_send_frame(wsconn_writer(Conn), 9, true, Payload)
     end.
 
+%% Discard reader answers left over from an earlier call; receives are synchronous, so none are current.
+% local
+% !caps: !actors
+% -spec ws_flush_read_answers() -> boolean().
+ws_flush_read_answers() ->
+    receive
+        {wsreadans, _, _} -> ws_flush_read_answers()
+    after 0 ->
+        true
+    end.
+
+%% Retire a reader that missed its answer deadline: kill it, wait for its 'down so it can send nothing
+%% more, then drop any answer it sent meanwhile, so a late answer can never satisfy a later receive.
+% local
+% !caps: !actors
+% -spec ws_abandon_reader(pid()) -> boolean().
+ws_abandon_reader(Reader) ->
+    erlang:monitor(process, Reader),
+    acr_supervisor:exit_actor(Reader, kill),
+    receive
+        [down, P, _] when (P =:= Reader) -> true
+    after 1000 ->
+        nil
+    end,
+    ws_flush_read_answers().
+
 %% Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
-%% Returns WsMessage on data/pong/close/protocol-error, or nil on EOF/timeout.
+%% Returns WsMessage on data/pong/close/protocol-error, or nil on EOF/timeout. A reader that does not
+%% answer within timeout-ms + 5 s is killed, so the connection then reads as closed.
 % !caps: !actors
 % -spec acr_ws_recv_timeout(wsconn(), integer()) -> wsmessage() | nil.
 acr_ws_recv_timeout(Conn, TimeoutMs) ->
     Me = self(),
     Reader = wsconn_reader(Conn),
+    ws_flush_read_answers(),
     (Reader ! {wsreadmsg, Me, TimeoutMs}),
     case (TimeoutMs < 0) of
         true ->
@@ -1705,6 +1793,7 @@ acr_ws_recv_timeout(Conn, TimeoutMs) ->
             receive
                 {wsreadans, From_1, Msg_1} when (From_1 =:= Reader) -> Msg_1
             after al_wrap((TimeoutMs + 5000)) ->
+                ws_abandon_reader(Reader),
                 nil
             end
     end.
@@ -1715,8 +1804,27 @@ acr_ws_recv_timeout(Conn, TimeoutMs) ->
 acr_ws_recv(Conn) ->
     acr_ws_recv_timeout(Conn, wsconn_timeout_ms(Conn)).
 
+%% Abandon a wedged Close handshake: kill the reader (and with it any TLS pump) and queue WsWriterStop,
+%% which the writer runs as soon as its bounded in-progress write returns, closing the socket exactly once.
+% local
+% !caps: !actors
+% -spec ws_force_teardown(wsconn()) -> boolean().
+ws_force_teardown(Conn) ->
+    Me = self(),
+    Writer = wsconn_writer(Conn),
+    Reader = wsconn_reader(Conn),
+    acr_supervisor:exit_actor(Reader, kill),
+    (Writer ! {wswriterstop, Me}),
+    receive
+        [down, P, _] when (P =:= Reader) -> true
+    after 1000 ->
+        nil
+    end,
+    ws_flush_read_answers().
+
 %% Perform a clean, idempotent RFC 6455 Close handshake (validating UTF-8 reason and wire close code),
-%% stop helper actors, drain monitor notices, and close fd.
+%% stop helper actors, drain monitor notices, and close fd. Returns nil for an invalid code/reason or
+%% when the writer could not finish within 5 s (the connection is then torn down forcibly).
 % !caps: !actors
 % -spec acr_ws_close(wsconn(), integer(), string()) -> boolean().
 acr_ws_close(Conn, Code, Reason) ->
@@ -1728,6 +1836,8 @@ acr_ws_close(Conn, Code, Reason) ->
             Me = self(),
             Writer = wsconn_writer(Conn),
             Reader = wsconn_reader(Conn),
+            ws_flush_read_answers(),
+            ws_flush_write_acks(),
             erlang:monitor(process, Writer),
             erlang:monitor(process, Reader),
             (Writer ! {wswriteclose, Me, Code, Reason, nil}),
@@ -1741,23 +1851,30 @@ acr_ws_close(Conn, Code, Reason) ->
                 timeout
             end,
             case (WState =:= dead) of
-                true ->
-                    receive
-                        [down, P_1, _] when (P_1 =:= Reader) -> true
-                    after 50 ->
-                        true
-                    end,
-                    true;
-                false ->
-                    case (WState =:= sent) of
+                true -> receive
+                    [down, P_1, _] when (P_1 =:= Reader) -> true
+                after 50 ->
+                    true
+                end,
+                true;
+                false -> case (WState =:= timeout) of
+                    true -> ws_force_teardown(Conn),
+                    nil;
+                    false -> case (WState =:= sent) of
                         true -> (Reader ! {wsreaderdrainclose, Me, 500});
                         false -> (Reader ! {wsreaderstop, Me})
                     end,
-                    receive
-                        {wsreadans, From_1, _} when (From_1 =:= Reader) -> true;
-                        [down, P_2, _] when (P_2 =:= Reader) -> true
-                    after 600 ->
-                        nil
+                    begin
+                        Answered = receive
+                            {wsreadans, From_1, _} when (From_1 =:= Reader) -> true;
+                            [down, P_2, _] when (P_2 =:= Reader) -> true
+                        after 1500 ->
+                            nil
+                        end,
+                        case al_truthy(Answered) of
+                            true -> nil;
+                            false -> acr_supervisor:exit_actor(Reader, kill)
+                        end
                     end,
                     (Writer ! {wswriterstop, Me}),
                     receive
@@ -1776,7 +1893,9 @@ acr_ws_close(Conn, Code, Reason) ->
                     after 200 ->
                         nil
                     end,
+                    ws_flush_read_answers(),
                     true
+                end
             end
     end.
 
@@ -2046,6 +2165,1172 @@ acr_ws_stop(Srv) ->
     end,
     true.
 
+make_wssrd(Buf, Off, Pend, PendLen, Need, FragOp, FragLen, FragParts, FragCount, Eof, Closed) -> #wssrd{buf = Buf, off = Off, pend = Pend, pend_len = PendLen, need = Need, frag_op = FragOp, frag_len = FragLen, frag_parts = FragParts, frag_count = FragCount, eof = Eof, closed = Closed}.
+wssrd_p(X) -> is_record(X, wssrd).
+wssrd_buf(#wssrd{buf = Val}) -> Val.
+wssrd_with_buf(Rec, Val) -> Rec#wssrd{buf = Val}.
+wssrd_off(#wssrd{off = Val}) -> Val.
+wssrd_with_off(Rec, Val) -> Rec#wssrd{off = Val}.
+wssrd_pend(#wssrd{pend = Val}) -> Val.
+wssrd_with_pend(Rec, Val) -> Rec#wssrd{pend = Val}.
+wssrd_pend_len(#wssrd{pend_len = Val}) -> Val.
+wssrd_with_pend_len(Rec, Val) -> Rec#wssrd{pend_len = Val}.
+wssrd_need(#wssrd{need = Val}) -> Val.
+wssrd_with_need(Rec, Val) -> Rec#wssrd{need = Val}.
+wssrd_frag_op(#wssrd{frag_op = Val}) -> Val.
+wssrd_with_frag_op(Rec, Val) -> Rec#wssrd{frag_op = Val}.
+wssrd_frag_len(#wssrd{frag_len = Val}) -> Val.
+wssrd_with_frag_len(Rec, Val) -> Rec#wssrd{frag_len = Val}.
+wssrd_frag_parts(#wssrd{frag_parts = Val}) -> Val.
+wssrd_with_frag_parts(Rec, Val) -> Rec#wssrd{frag_parts = Val}.
+wssrd_frag_count(#wssrd{frag_count = Val}) -> Val.
+wssrd_with_frag_count(Rec, Val) -> Rec#wssrd{frag_count = Val}.
+wssrd_eof(#wssrd{eof = Val}) -> Val.
+wssrd_with_eof(Rec, Val) -> Rec#wssrd{eof = Val}.
+wssrd_closed(#wssrd{closed = Val}) -> Val.
+wssrd_with_closed(Rec, Val) -> Rec#wssrd{closed = Val}.
+
+make_wssrdout(St, Msg) -> #wssrdout{st = St, msg = Msg}.
+wssrdout_p(X) -> is_record(X, wssrdout).
+wssrdout_st(#wssrdout{st = Val}) -> Val.
+wssrdout_with_st(Rec, Val) -> Rec#wssrdout{st = Val}.
+wssrdout_msg(#wssrdout{msg = Val}) -> Val.
+wssrdout_with_msg(Rec, Val) -> Rec#wssrdout{msg = Val}.
+
+%% Extract the underlying TCP socket descriptor from a TLSConnection.
+% local
+% -spec wss_tls_fd(acr_tls:tlsconnection()) -> integer().
+wss_tls_fd(Conn) ->
+    case Conn of
+        _ -> f;
+        _ -> nil
+    end.
+
+%% Traffic secret protecting records this endpoint receives; it changes whenever the peer's KeyUpdate
+%% is applied, which lets the pump notice an update the writer may owe.
+% local
+% -spec wss_peer_secret(acr_tls:tlsconnection()) -> string().
+wss_peer_secret(Conn) ->
+    case Conn of
+        _ -> case al_truthy(client) of
+            true -> 's-secret';
+            false -> 'c-secret'
+        end;
+        _ -> nil
+    end.
+
+%% True when the TLS state records that this endpoint owes the peer a KeyUpdate.
+% local
+% -spec wss_update_owed_p(acr_tls:tlsconnection()) -> boolean().
+wss_update_owed_p(Conn) ->
+    acr_tls:acr_tls_update_owed(Conn).
+
+%% Write complete plaintext data through TLS, returning the updated connection or nil (socket closed).
+% local
+% !caps: !io
+% -spec wss_tls_write_all(acr_tls:tlsconnection(), string()) -> acr_tls:tlsconnection() | nil.
+wss_tls_write_all(Conn, Data) ->
+    acr_tls:acr_tls_write(Conn, Data).
+
+%% Milliseconds left before an absolute deadline (at least 1 while time remains, 0 once expired).
+% local
+% !caps: !io
+% -spec wss_ms_left(integer()) -> integer().
+wss_ms_left(DeadlineNs) ->
+    Left = (DeadlineNs - sys_time_ns()),
+    case (Left =< 0) of
+        true -> 0;
+        false -> (al_div(Left, 1000000) + 1)
+    end.
+
+%% Absolute deadline for a relative timeout, or -1 for an infinite (negative) timeout.
+% local
+% !caps: !io
+% -spec wss_deadline(integer()) -> integer().
+wss_deadline(TimeoutMs) ->
+    case (TimeoutMs < 0) of
+        true -> -1;
+        false -> (sys_time_ns() + (TimeoutMs * 1000000))
+    end.
+
+%% Read HTTP headers from TLS until "\r\n\r\n" (bounded by max-bytes and one absolute deadline). A nil
+%% TLS read is terminal, so every error returns the latest state for the caller to close.
+% local
+% !caps: !io
+% -spec wss_tls_read_http_hdr(acr_tls:tlsconnection(), string(), integer(), integer(), integer(), integer()) -> wsstlshdr().
+wss_tls_read_http_hdr(Conn, Buf, MaxBytes, DeadlineNs, ScanFrom, EmptyBudget) ->
+    Blen = al_len(Buf),
+    Idx = case (Blen =:= 0) of
+        true -> -1;
+        false -> string_find(Buf, "\r\n\r\n", ScanFrom)
+    end,
+    case (Idx >= 0) of
+        true -> case (Idx > MaxBytes) of
+            true -> {wsstlshdrerr, Conn, 'too-large', "header too large"};
+            false ->
+                After = al_wrap((Idx + 4)),
+                {wsstlshdrok, Conn, al_sub(Buf, 0, Idx), case (After =:= Blen) of
+    true -> "";
+    false -> al_sub(Buf, After, Blen)
+end}
+        end;
+        false -> case (Blen >= al_wrap((MaxBytes + 4))) of
+            true -> {wsstlshdrerr, Conn, 'too-large', "header too large"};
+            false -> Ms = wss_ms_left(DeadlineNs),
+            case (Ms =< 0) of
+                true -> {wsstlshdrerr, Conn, timeout, "header read timeout"};
+                false ->
+                    Rd = acr_tls:acr_tls_read(Conn, Ms),
+                    case (Rd =:= nil orelse Rd =:= []) of
+                        true -> {wsstlshdrerr, Conn, eof, "tls read failed"};
+                        false -> case (not is_list(al_cdr(Rd))) of
+                            true -> {wsstlshdrerr, al_car(Rd), eof, "unexpected eof in headers"};
+                            false -> case (al_len(al_cdr(Rd)) =:= 0) of
+                                true -> case (EmptyBudget =< 0) of
+                                    true -> {wsstlshdrerr, al_car(Rd), eof, "empty record flood"};
+                                    false -> wss_tls_read_http_hdr(al_car(Rd), Buf, MaxBytes, DeadlineNs, ScanFrom, al_wrap((EmptyBudget - 1)))
+                                end;
+                                false -> wss_tls_read_http_hdr(
+                                    al_car(Rd),
+                                    (Buf ++ al_cdr(Rd)),
+                                    MaxBytes,
+                                    DeadlineNs,
+                                    case (Blen > 3) of
+                                        true -> al_wrap((Blen - 3));
+                                        false -> 0
+                                    end,
+                                    32
+                                )
+                            end
+                        end
+                    end
+            end
+        end
+    end.
+
+%% Finish parsing once header and payload length are known: wait for the whole frame, then unmask it.
+% local
+% -spec wss_parse_body(string(), integer(), integer(), boolean(), integer(), boolean(), integer(), integer()) -> wssparse().
+wss_parse_body(Buf, Off, N, Fin, Opcode, Masked, Hlen, Plen) ->
+    Mlen = case al_truthy(Masked) of
+        true -> 4;
+        false -> 0
+    end,
+    Total = al_wrap((al_wrap((Hlen + Mlen)) + Plen)),
+    case (N < Total) of
+        true -> {wssparseneed, Total};
+        false ->
+            Pstart = al_wrap((Off + al_wrap((Hlen + Mlen)))),
+            Raw = al_sub(Buf, Pstart, al_wrap((Pstart + Plen))),
+            {wssparseframe, Fin, Opcode, case al_truthy(Masked) of
+    true -> ws_xor_mask(Raw, al_sub(Buf, al_wrap((Off + Hlen)), al_wrap((Off + al_wrap((Hlen + 4))))));
+    false -> Raw
+end, Total}
+    end.
+
+%% Parse and validate one RFC 6455 frame at buf[off..]: RSV, opcode, control-frame FIN and length,
+%% mask direction, minimal length encoding, and max-frame-bytes, reporting errors as soon as known.
+% local
+% -spec wss_parse_frame(string(), integer(), boolean(), integer()) -> wssparse().
+wss_parse_frame(Buf, Off, IsClient, MaxFrameBytes) ->
+    N = al_wrap((al_len(Buf) - Off)),
+    case (N < 2) of
+        true -> {wssparseneed, 2};
+        false ->
+            B0 = al_at(Buf, Off),
+            B1 = al_at(Buf, al_wrap((Off + 1))),
+            Fin = (not ((B0 band 128) =:= 0)),
+            Rsv = (B0 band 112),
+            Opcode = (B0 band 15),
+            Masked = (not ((B1 band 128) =:= 0)),
+            Len7 = (B1 band 127),
+            IsCtrl = (Opcode >= 8),
+            Hlen = case (Len7 =:= 126) of
+                true -> 4;
+                false -> case (Len7 =:= 127) of
+                    true -> 10;
+                    false -> 2
+                end
+            end,
+            case (not (Rsv =:= 0)) of
+                true -> {wssparseerr, 1002, "non-zero RSV bits"};
+                false -> case (not al_truthy(ws_valid_opcode_p(Opcode))) of
+                    true -> {wssparseerr, 1002, "unsupported opcode"};
+                    false -> case (al_truthy(IsCtrl) andalso (not al_truthy(Fin))) of
+                        true -> {wssparseerr, 1002, "fragmented control frame"};
+                        false -> case (al_truthy(IsCtrl) andalso (Len7 > 125)) of
+                            true -> {wssparseerr, 1002, "control frame payload > 125"};
+                            false -> case ((not al_truthy(IsClient)) andalso (not al_truthy(Masked))) of
+                                true -> {wssparseerr, 1002, "unmasked client frame"};
+                                false -> case (al_truthy(IsClient) andalso al_truthy(Masked)) of
+                                    true -> {wssparseerr, 1002, "masked server frame"};
+                                    false -> case (Len7 =< 125) of
+                                        true -> case (Len7 > MaxFrameBytes) of
+                                            true -> {wssparseerr, 1009, "frame exceeds max-frame-bytes"};
+                                            false -> wss_parse_body(Buf, Off, N, Fin, Opcode, Masked, 2, Len7)
+                                        end;
+                                        false -> case (N < Hlen) of
+                                            true -> {wssparseneed, Hlen};
+                                            false -> case (Len7 =:= 126) of
+                                                true -> Plen = u16_be_at(Buf, al_wrap((Off + 2))),
+                                                case (Plen < 126) of
+                                                    true -> {wssparseerr, 1002, "non-minimal 16-bit payload length"};
+                                                    false -> case (Plen > MaxFrameBytes) of
+                                                        true -> {wssparseerr, 1009, "frame exceeds max-frame-bytes"};
+                                                        false -> wss_parse_body(Buf, Off, N, Fin, Opcode, Masked, 4, Plen)
+                                                    end
+                                                end;
+                                                false -> Hi = u32_be_at(Buf, al_wrap((Off + 2))),
+                                                Lo = u32_be_at(Buf, al_wrap((Off + 6))),
+                                                MaxHi = (MaxFrameBytes bsr 32),
+                                                MaxLo = (MaxFrameBytes band 4294967295),
+                                                case (not ((Hi band 2147483648) =:= 0)) of
+                                                    true -> {wssparseerr, 1002, "64-bit payload length has MSB set"};
+                                                    false -> case ((Hi =:= 0) andalso (Lo < 65536)) of
+                                                        true -> {wssparseerr, 1002, "non-minimal 64-bit payload length"};
+                                                        false -> case ((Hi > MaxHi) orelse ((Hi =:= MaxHi) andalso (Lo > MaxLo))) of
+                                                            true -> {wssparseerr, 1009, "frame exceeds max-frame-bytes"};
+                                                            false -> wss_parse_body(Buf, Off, N, Fin, Opcode, Masked, 10, (al_wrap((Hi bsl 32)) bor Lo))
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Maximum frames (including empty continuations) in one fragmented message.
+% local
+% -spec wss_max_fragments() -> integer().
+wss_max_fragments() ->
+    65536.
+
+%% Plaintext chunks the pump may forward before it must wait for reader credit.
+% local
+% -spec wss_pump_window() -> integer().
+wss_pump_window() ->
+    16.
+
+%% Fresh reader state holding the plaintext left over from the HTTP upgrade.
+% local
+% -spec wss_rd_init(string()) -> wssrd().
+wss_rd_init(Leftover) ->
+    make_wssrd(Leftover, 0, nil, 0, 2, 0, 0, nil, 0, nil, nil).
+
+%% Copy a reader state with new buffer position, need, and fragment state.
+% local
+% -spec wss_rd_with(wssrd(), string(), integer(), integer(), integer(), integer(), list(string()), integer()) -> wssrd().
+wss_rd_with(St, Buf, Off, Need, FragOp, FragLen, FragParts, FragCount) ->
+    make_wssrd(
+        Buf,
+        Off,
+        wssrd_pend(St),
+        wssrd_pend_len(St),
+        Need,
+        FragOp,
+        FragLen,
+        FragParts,
+        FragCount,
+        wssrd_eof(St),
+        wssrd_closed(St)
+    ).
+
+%% Terminal reader state: every buffer released and further reads answered with nil.
+% local
+% -spec wss_rd_closed(wssrd()) -> wssrd().
+wss_rd_closed(St) ->
+    make_wssrd("", 0, nil, 0, 2, 0, 0, nil, 0, true, true).
+
+%% Join pending chunks onto the unread tail of buf in one copy.
+% local
+% -spec wss_rd_compact(wssrd()) -> wssrd().
+wss_rd_compact(St) ->
+    Buf = wssrd_buf(St),
+    Tail = al_sub(Buf, wssrd_off(St), al_len(Buf)),
+    make_wssrd(
+        bytes_concat(al_cons(Tail, lists:reverse(wssrd_pend(St)))),
+        0,
+        nil,
+        0,
+        wssrd_need(St),
+        wssrd_frag_op(St),
+        wssrd_frag_len(St),
+        wssrd_frag_parts(St),
+        wssrd_frag_count(St),
+        wssrd_eof(St),
+        wssrd_closed(St)
+    ).
+
+%% Queue one plaintext chunk from the pump without copying the buffer.
+% local
+% -spec wss_rd_add_chunk(wssrd(), string()) -> wssrd().
+wss_rd_add_chunk(St, Chunk) ->
+    make_wssrd(
+        wssrd_buf(St),
+        wssrd_off(St),
+        al_cons(Chunk, wssrd_pend(St)),
+        al_wrap((wssrd_pend_len(St) + al_len(Chunk))),
+        wssrd_need(St),
+        wssrd_frag_op(St),
+        wssrd_frag_len(St),
+        wssrd_frag_parts(St),
+        wssrd_frag_count(St),
+        wssrd_eof(St),
+        wssrd_closed(St)
+    ).
+
+%% Record that the pump finished (TLS EOF, close_notify, or a terminal TLS error).
+% local
+% -spec wss_rd_set_eof(wssrd()) -> wssrd().
+wss_rd_set_eof(St) ->
+    make_wssrd(
+        wssrd_buf(St),
+        wssrd_off(St),
+        wssrd_pend(St),
+        wssrd_pend_len(St),
+        wssrd_need(St),
+        wssrd_frag_op(St),
+        wssrd_frag_len(St),
+        wssrd_frag_parts(St),
+        wssrd_frag_count(St),
+        true,
+        wssrd_closed(St)
+    ).
+
+%% Queue a frame on the writer without waiting for its acknowledgement (the reader drops the acks), so
+%% a backpressured writer cannot stretch a receive past its deadline.
+% local
+% !caps: !actors
+% -spec wss_post_frame(pid(), integer(), string()) -> boolean().
+wss_post_frame(Writer, Opcode, Payload) ->
+    Me = self(),
+    (Writer ! {wswriteframe, Me, Opcode, true, Payload}).
+
+%% Queue a Close frame (at most once per connection) on the writer, optionally closing the transport.
+% local
+% !caps: !actors
+% -spec wss_post_close(pid(), integer(), string(), boolean()) -> boolean().
+wss_post_close(Writer, Code, Reason, Shutdown) ->
+    Me = self(),
+    (Writer ! {wswriteclose, Me, Code, Reason, Shutdown}).
+
+%% Fail the connection with a protocol error: queue the Close and deliver a terminal 'error message.
+% local
+% !caps: !actors
+% -spec wss_rd_fail(pid(), integer(), string()) -> wssrdout().
+wss_rd_fail(Writer, Code, Detail) ->
+    wss_post_close(Writer, Code, Detail, nil),
+    make_wssrdout(wss_rd_closed(wss_rd_init("")), make_wsmessage(error, Detail, Code)).
+
+%% Handle a validated peer Close frame: check status code and UTF-8 reason, echo Close, and finish.
+% local
+% !caps: !actors
+% -spec wss_rd_close_frame(pid(), string()) -> wssrdout().
+wss_rd_close_frame(Writer, Payload) ->
+    Plen = al_len(Payload),
+    Done = wss_rd_closed(wss_rd_init("")),
+    case (Plen =:= 0) of
+        true -> wss_post_close(Writer, 0, "", nil),
+        make_wssrdout(Done, make_wsmessage(close, "", 1005));
+        false -> case (Plen =:= 1) of
+            true -> wss_rd_fail(Writer, 1002, "invalid close payload length");
+            false -> Code = u16_be_at(Payload, 0),
+            Reason = case (Plen > 2) of
+                true -> al_sub(Payload, 2, Plen);
+                false -> ""
+            end,
+            case (not al_truthy(ws_valid_close_code_p(Code))) of
+                true -> wss_rd_fail(Writer, 1002, "invalid close status code");
+                false -> case (not al_truthy(ws_valid_utf8_p(Reason))) of
+                    true -> wss_rd_fail(Writer, 1007, "invalid UTF-8 in close reason");
+                    false -> wss_post_close(Writer, Code, Reason, nil),
+                    make_wssrdout(Done, make_wsmessage(close, Reason, Code))
+                end
+            end
+        end
+    end.
+
+%% Wait (until the deadline, -1 = forever) for the pump's next chunk or EOF, returning credit for each
+%% chunk consumed; on timeout the state is returned unchanged with a nil message.
+% local
+% !caps: (!io !actors)
+% -spec wss_rd_wait(wssrd(), boolean(), integer(), pid(), pid() | nil, integer()) -> wssrdout().
+wss_rd_wait(St, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs) ->
+    Ms = case (DeadlineNs < 0) of
+        true -> -1;
+        false -> wss_ms_left(DeadlineNs)
+    end,
+    case (Ms =:= 0) of
+        true -> make_wssrdout(St, nil);
+        false -> case (Ms < 0) of
+            true -> receive
+                {wsreaderpumpdata, Chunk} -> case (Pump =:= nil orelse Pump =:= []) of
+                    true -> nil;
+                    false -> (Pump ! {wsspumpcredit, 1})
+                end,
+                wss_rd_next(wss_rd_add_chunk(St, Chunk), IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs);
+                {wsreaderpumpeof} -> wss_rd_next(wss_rd_set_eof(St), IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs)
+            end;
+            false -> receive
+                {wsreaderpumpdata, Chunk_1} -> case (Pump =:= nil orelse Pump =:= []) of
+                    true -> nil;
+                    false -> (Pump ! {wsspumpcredit, 1})
+                end,
+                wss_rd_next(wss_rd_add_chunk(St, Chunk_1), IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs);
+                {wsreaderpumpeof} -> wss_rd_next(wss_rd_set_eof(St), IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs)
+            after Ms ->
+                make_wssrdout(St, nil)
+            end
+        end
+    end.
+
+%% Apply one parsed frame: auto-Pong Pings, deliver Pongs outside fragmentation, finish on Close, and
+%% reassemble data/continuation frames with size, fragment-count, and UTF-8 checks.
+% local
+% !caps: (!io !actors)
+% -spec wss_rd_frame(wssrd(), boolean(), integer(), string(), integer(), boolean(), integer(), pid(), pid() | nil, integer()) -> wssrdout().
+wss_rd_frame(St, Fin, Opcode, Payload, Used, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs) ->
+    FragOp = wssrd_frag_op(St),
+    FragLen = wssrd_frag_len(St),
+    Parts = wssrd_frag_parts(St),
+    Fcount = wssrd_frag_count(St),
+    Buf = wssrd_buf(St),
+    Off1 = al_wrap((wssrd_off(St) + Used)),
+    Plen = al_len(Payload),
+    case (Opcode =:= 9) of
+        true -> wss_post_frame(Writer, 10, Payload),
+        wss_rd_next(
+            wss_rd_with(St, Buf, Off1, 2, FragOp, FragLen, Parts, Fcount),
+            IsClient,
+            MaxFrameBytes,
+            Writer,
+            Pump,
+            DeadlineNs
+        );
+        false -> case (Opcode =:= 10) of
+            true -> St1 = wss_rd_with(St, Buf, Off1, 2, FragOp, FragLen, Parts, Fcount),
+            case (FragOp > 0) of
+                true -> wss_rd_next(St1, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs);
+                false -> make_wssrdout(St1, make_wsmessage(pong, Payload, 0))
+            end;
+            false -> case (Opcode =:= 8) of
+                true -> wss_rd_close_frame(Writer, Payload);
+                false -> case (Opcode =:= 0) of
+                    true -> case (FragOp =:= 0) of
+                        true -> wss_rd_fail(Writer, 1002, "unexpected continuation frame");
+                        false -> case (Plen > al_wrap((MaxFrameBytes - FragLen))) of
+                            true -> wss_rd_fail(Writer, 1009, "fragmented message exceeds max-frame-bytes");
+                            false -> case (Fcount >= wss_max_fragments()) of
+                                true -> wss_rd_fail(Writer, 1009, "fragmented message has too many frames");
+                                false -> case al_truthy(Fin) of
+                                    true -> Full = bytes_concat(
+                                        lists:reverse(case (Plen =:= 0) of
+                                            true -> Parts;
+                                            false -> al_cons(Payload, Parts)
+                                        end)
+                                    ),
+                                    case ((FragOp =:= 1) andalso (not al_truthy(ws_valid_utf8_p(Full)))) of
+                                        true -> wss_rd_fail(Writer, 1007, "invalid UTF-8 in text message");
+                                        false ->
+                                            make_wssrdout(
+                                                wss_rd_with(St, Buf, Off1, 2, 0, 0, nil, 0),
+                                                make_wsmessage(
+                                                    case (FragOp =:= 1) of
+                                                        true -> text;
+                                                        false -> binary
+                                                    end,
+                                                    Full,
+                                                    0
+                                                )
+                                            )
+                                    end;
+                                    false -> wss_rd_next(
+                                        wss_rd_with(
+                                            St,
+                                            Buf,
+                                            Off1,
+                                            2,
+                                            FragOp,
+                                            al_wrap((FragLen + Plen)),
+                                            case (Plen =:= 0) of
+                                                true -> Parts;
+                                                false -> al_cons(Payload, Parts)
+                                            end,
+                                            al_wrap((Fcount + 1))
+                                        ),
+                                        IsClient,
+                                        MaxFrameBytes,
+                                        Writer,
+                                        Pump,
+                                        DeadlineNs
+                                    )
+                                end
+                            end
+                        end
+                    end;
+                    false -> case (FragOp > 0) of
+                        true -> wss_rd_fail(Writer, 1002, "data frame interleaved in fragmented message");
+                        false -> case al_truthy(Fin) of
+                            true -> case ((Opcode =:= 1) andalso (not al_truthy(ws_valid_utf8_p(Payload)))) of
+                                true -> wss_rd_fail(Writer, 1007, "invalid UTF-8 in text frame");
+                                false ->
+                                    make_wssrdout(
+                                        wss_rd_with(St, Buf, Off1, 2, 0, 0, nil, 0),
+                                        make_wsmessage(
+                                            case (Opcode =:= 1) of
+                                                true -> text;
+                                                false -> binary
+                                            end,
+                                            Payload,
+                                            0
+                                        )
+                                    )
+                            end;
+                            false -> wss_rd_next(
+                                wss_rd_with(
+                                    St,
+                                    Buf,
+                                    Off1,
+                                    2,
+                                    Opcode,
+                                    Plen,
+                                    case (Plen =:= 0) of
+                                        true -> nil;
+                                        false -> [Payload]
+                                    end,
+                                    1
+                                ),
+                                IsClient,
+                                MaxFrameBytes,
+                                Writer,
+                                Pump,
+                                DeadlineNs
+                            )
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Produce the next complete message from buffered plaintext, pulling pump chunks until the deadline.
+%% Pending chunks are joined only once enough bytes for the next parse step have arrived.
+% local
+% !caps: (!io !actors)
+% -spec wss_rd_next(wssrd(), boolean(), integer(), pid(), pid() | nil, integer()) -> wssrdout().
+wss_rd_next(St, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs) ->
+    Avail = al_wrap((al_wrap((al_len(wssrd_buf(St)) - wssrd_off(St))) + wssrd_pend_len(St))),
+    case al_truthy(wssrd_closed(St)) of
+        true -> make_wssrdout(St, nil);
+        false -> case ((not al_null(wssrd_pend(St))) andalso (Avail >= wssrd_need(St))) of
+            true -> wss_rd_next(wss_rd_compact(St), IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs);
+            false -> case wss_parse_frame(wssrd_buf(St), wssrd_off(St), IsClient, MaxFrameBytes) of
+                {wssparseerr, Code, Detail} -> wss_rd_fail(Writer, Code, Detail);
+                {wssparseframe, Fin, Opcode, Payload, Used} -> wss_rd_frame(St, Fin, Opcode, Payload, Used, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs);
+                {wssparseneed, K} -> St1 = wss_rd_with(
+                    St,
+                    wssrd_buf(St),
+                    wssrd_off(St),
+                    K,
+                    wssrd_frag_op(St),
+                    wssrd_frag_len(St),
+                    wssrd_frag_parts(St),
+                    wssrd_frag_count(St)
+                ),
+                case ((not al_null(wssrd_pend(St))) andalso (Avail >= K)) of
+                    true -> wss_rd_next(wss_rd_compact(St1), IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs);
+                    false -> case al_truthy(wssrd_eof(St)) of
+                        true -> make_wssrdout(wss_rd_closed(St), nil);
+                        false -> wss_rd_wait(St1, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs)
+                    end
+                end;
+                _ -> nil
+            end
+        end
+    end.
+
+%% After the peer's Close was requested, keep reading (discarding in-flight data and Pongs) until the
+%% peer's Close, a protocol error, EOF, or the shared deadline.
+% local
+% !caps: (!io !actors)
+% -spec wss_rd_drain(wssrd(), boolean(), integer(), pid(), pid() | nil, integer()) -> wsmessage() | nil.
+wss_rd_drain(St, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs) ->
+    Out = wss_rd_next(St, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs),
+    Msg = wssrdout_msg(Out),
+    St1 = wssrdout_st(Out),
+    case ((Msg =:= nil orelse Msg =:= []) orelse al_truthy(wssrd_closed(St1))) of
+        true -> Msg;
+        false -> case ((wsmessage_kind(Msg) =:= close) orelse (wsmessage_kind(Msg) =:= error)) of
+            true -> Msg;
+            false -> wss_rd_drain(St1, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs)
+        end
+    end.
+
+%% Collect returned credits without blocking, then block for credit while the window is full; a dead
+%% reader never returns credit, but its link then kills the pump.
+% local
+% !caps: !actors
+% -spec wss_pump_credits(integer()) -> integer().
+wss_pump_credits(Inflight) ->
+    case (Inflight >= wss_pump_window()) of
+        true ->
+            receive
+                {wsspumpcredit, N} -> wss_pump_credits(al_wrap((Inflight - N)))
+            end;
+        false ->
+            receive
+                {wsspumpcredit, N_1} -> wss_pump_credits(al_wrap((Inflight - N_1)))
+            after 0 ->
+                Inflight
+            end
+    end.
+
+%% TLS receive pump: reads with no timeout and forwards plaintext to the reader. It never retries a nil
+%% read (terminal), and when a peer KeyUpdate leaves this side owing one it tells the writer before
+%% forwarding the data that followed, so replies to that data go out under the updated keys.
+% local
+% !caps: (!io !actors)
+% -spec wss_pump_loop(acr_tls:tlsconnection(), pid(), pid(), string(), integer()) -> atom().
+wss_pump_loop(Conn, Reader, Writer, PeerSecret, Inflight) ->
+    Credit = wss_pump_credits(Inflight),
+    Rd = acr_tls:acr_tls_read(Conn, -1),
+    case (Rd =:= nil orelse Rd =:= []) of
+        true -> (Reader ! {wsreaderpumpeof}),
+        'tls-error';
+        false -> case (not is_list(al_cdr(Rd))) of
+            true -> (Reader ! {wsreaderpumpeof}),
+            'close-notify';
+            false -> C1 = al_car(Rd),
+            Chunk = al_cdr(Rd),
+            Sec1 = wss_peer_secret(C1),
+            case (al_truthy(wss_update_owed_p(C1)) andalso (not (Sec1 =:= PeerSecret))) of
+                true -> (Writer ! {wswritekeyupdate});
+                false -> nil
+            end,
+            case (al_len(Chunk) =:= 0) of
+                true -> wss_pump_loop(C1, Reader, Writer, Sec1, Credit);
+                false ->
+                    (Reader ! {wsreaderpumpdata, Chunk}),
+                    wss_pump_loop(C1, Reader, Writer, Sec1, al_wrap((Credit + 1)))
+            end
+        end
+    end.
+
+%% Dedicated WSS writer actor serializing outgoing frames through TLS (never reuses AEAD nonces). It
+%% also answers a KeyUpdate the peer requested and sends close_notify with its latest state.
+% local
+% !caps: (!io !fs-ro !actors)
+% -spec wss_writer_loop(acr_tls:tlsconnection() | nil, boolean(), boolean(), boolean(), pid() | nil) -> atom().
+wss_writer_loop(Conn, IsClient, CloseSent, ConnClosed, Owner) ->
+    Wself = self(),
+    receive
+        [down, P, Reason] when ((not (Owner =:= nil orelse Owner =:= [])) andalso (P =:= Owner)) -> case ((Reason =:= normal) andalso
+            (not al_truthy(ConnClosed)) andalso
+            (not (Conn =:= nil orelse Conn =:= []))) of
+            true -> acr_tls:acr_tls_close(Conn);
+            false -> nil
+        end,
+        'owner-down';
+        {wswriteframe, ReplyTo, Opcode, Fin, Payload} -> case (al_truthy(CloseSent) orelse al_truthy(ConnClosed) orelse (Conn =:= nil orelse Conn =:= [])) of
+            true ->
+                (ReplyTo ! {wswriteack, Wself, nil, true}),
+                wss_writer_loop(Conn, IsClient, CloseSent, ConnClosed, Owner);
+            false ->
+                Mask4 = case al_truthy(IsClient) of
+                    true -> acr_ws_rand_bytes(4);
+                    false -> ""
+                end,
+                Wire = encode_ws_frame(Opcode, Fin, IsClient, Mask4, Payload),
+                C1 = wss_tls_write_all(Conn, Wire),
+                Ok = (not (C1 =:= nil orelse C1 =:= [])),
+                (ReplyTo ! {wswriteack, Wself, Ok, nil}),
+                wss_writer_loop(
+                    case al_truthy(Ok) of
+                        true -> C1;
+                        false -> Conn
+                    end,
+                    IsClient,
+                    CloseSent,
+                    (not al_truthy(Ok)),
+                    Owner
+                )
+        end;
+        {wswritekeyupdate} -> case (al_truthy(ConnClosed) orelse (Conn =:= nil orelse Conn =:= [])) of
+            true -> wss_writer_loop(Conn, IsClient, CloseSent, ConnClosed, Owner);
+            false ->
+                C1_1 = acr_tls:acr_tls_key_update(Conn, nil),
+                wss_writer_loop(
+                    case (C1_1 =:= nil orelse C1_1 =:= []) of
+                        true -> Conn;
+                        false -> C1_1
+                    end,
+                    IsClient,
+                    CloseSent,
+                    (C1_1 =:= nil orelse C1_1 =:= []),
+                    Owner
+                )
+        end;
+        {wswriteclose, ReplyTo_1, Code, Reason_1, ShutdownFd} -> Already = CloseSent,
+        C1_2 = case (al_truthy(CloseSent) orelse al_truthy(ConnClosed) orelse (Conn =:= nil orelse Conn =:= [])) of
+            true -> Conn;
+            false ->
+                Payload_1 = encode_close_payload(Code, Reason_1),
+                Mask4_1 = case al_truthy(IsClient) of
+                    true -> acr_ws_rand_bytes(4);
+                    false -> ""
+                end,
+                Wire_1 = encode_ws_frame(8, true, IsClient, Mask4_1, Payload_1),
+                wss_tls_write_all(Conn, Wire_1)
+        end,
+        Ok_1 = case CloseSent of
+            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            _ ->
+                case ConnClosed of
+                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                    _ ->
+                        ((Conn =:= nil orelse Conn =:= []) orelse (not (C1_2 =:= nil orelse C1_2 =:= [])))
+                end
+        end,
+        WriteFailed = ((not al_truthy(CloseSent)) andalso
+            (not al_truthy(ConnClosed)) andalso
+            (not (Conn =:= nil orelse Conn =:= [])) andalso
+            (C1_2 =:= nil orelse C1_2 =:= [])),
+        AlreadyClosed = case ConnClosed of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> WriteFailed end,
+        _Cl = case (al_truthy(ShutdownFd) andalso
+            (not al_truthy(AlreadyClosed)) andalso
+            (not (C1_2 =:= nil orelse C1_2 =:= []))) of
+            true -> acr_tls:acr_tls_close(C1_2);
+            false -> nil
+        end,
+        NextClosed = case AlreadyClosed of
+            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+            _ ->
+                ShutdownFd
+        end,
+        (ReplyTo_1 ! {wswriteack, Wself, Ok_1, Already}),
+        wss_writer_loop(
+            case (C1_2 =:= nil orelse C1_2 =:= []) of
+                true -> Conn;
+                false -> C1_2
+            end,
+            IsClient,
+            true,
+            NextClosed,
+            Owner
+        );
+        {wswriterstop, ReplyTo_2} -> case ((not al_truthy(ConnClosed)) andalso (not (Conn =:= nil orelse Conn =:= []))) of
+            true -> acr_tls:acr_tls_close(Conn);
+            false -> nil
+        end,
+        (ReplyTo_2 ! {wswriteack, Wself, true, true}),
+        stopped;
+        _ -> wss_writer_loop(Conn, IsClient, CloseSent, ConnClosed, Owner)
+    end.
+
+%% Unlink (so its death cannot propagate back to the reader), kill the pump if still running, and wait
+%% briefly for its 'down so it is gone before the writer closes the socket.
+% local
+% !caps: !actors
+% -spec wss_stop_pump(pid() | nil) -> boolean().
+wss_stop_pump(Pump) ->
+    case (Pump =:= nil orelse Pump =:= []) of
+        true -> true;
+        false ->
+            acr_supervisor:unlink(Pump),
+            erlang:monitor(process, Pump),
+            acr_supervisor:exit_actor(Pump, kill),
+            receive
+                [down, P, _] when (P =:= Pump) -> true
+            after 1000 ->
+                nil
+            end
+    end.
+
+%% React to the reader reaching a terminal state: stop the pump, and on a client (which has no owning
+%% connection actor) ask the writer to close the transport so a dropped handle leaks nothing.
+% local
+% !caps: !actors
+% -spec wss_rd_terminal(boolean(), pid(), pid() | nil, pid() | nil) -> boolean().
+wss_rd_terminal(IsClient, Writer, Pump, Owner) ->
+    wss_stop_pump(Pump),
+    case (al_truthy(IsClient) andalso (Owner =:= nil orelse Owner =:= [])) of
+        true -> wss_post_close(Writer, 0, "", true);
+        false -> nil
+    end.
+
+%% Dedicated WSS reader actor: owns buffered plaintext and reassembly state, answers each request by its
+%% deadline, and leaves pump chunks in its mailbox between requests (preserving TLS backpressure).
+% local
+% !caps: (!io !actors)
+% -spec wss_reader_loop(wssrd(), boolean(), integer(), pid(), pid() | nil, pid() | nil) -> atom().
+wss_reader_loop(St, IsClient, MaxFrameBytes, Writer, Pump, Owner) ->
+    Rself = self(),
+    receive
+        [down, P, _] when ((not (Owner =:= nil orelse Owner =:= [])) andalso (P =:= Owner)) -> wss_stop_pump(Pump),
+        'owner-down';
+        {wsreadmsg, ReplyTo, TimeoutMs} -> Out = wss_rd_next(St, IsClient, MaxFrameBytes, Writer, Pump, wss_deadline(TimeoutMs)),
+        St1 = wssrdout_st(Out),
+        NowClosed = case al_truthy(wssrd_closed(St1)) of true -> (not al_truthy(wssrd_closed(St))); false -> nil end,
+        case al_truthy(NowClosed) of
+            true -> wss_rd_terminal(IsClient, Writer, Pump, Owner);
+            false -> nil
+        end,
+        (ReplyTo ! {wsreadans, Rself, wssrdout_msg(Out)}),
+        wss_reader_loop(
+            St1,
+            IsClient,
+            MaxFrameBytes,
+            Writer,
+            case al_truthy(wssrd_closed(St1)) of
+                true -> nil;
+                false -> Pump
+            end,
+            Owner
+        );
+        {wsreaderdrainclose, ReplyTo_1, TimeoutMs_1} -> Msg = case al_truthy(wssrd_closed(St)) of
+            true -> nil;
+            false -> wss_rd_drain(St, IsClient, MaxFrameBytes, Writer, Pump, wss_deadline(TimeoutMs_1))
+        end,
+        wss_stop_pump(Pump),
+        (ReplyTo_1 ! {wsreadans, Rself, Msg}),
+        stopped;
+        {wsreaderstop, ReplyTo_2} -> wss_stop_pump(Pump),
+        (ReplyTo_2 ! {wsreadans, Rself, nil}),
+        stopped;
+        {wswriteack, _, _, _} -> wss_reader_loop(St, IsClient, MaxFrameBytes, Writer, Pump, Owner);
+        [down, _, _] -> wss_reader_loop(St, IsClient, MaxFrameBytes, Writer, Pump, Owner)
+    end.
+
+%% Construct a WsConn for WSS: the writer gets the sending half of the TLS state and the reader spawns a
+%% linked pump with the receiving half (so killing the reader also stops the pump).
+% local
+% !caps: (!io !fs-ro !actors)
+% -spec wss_make_conn(acr_tls:tlsconnection(), boolean(), wsopts(), string(), string(), #{string() => string()}, pid() | nil) -> wsconn().
+wss_make_conn(Conn, IsClient, Opts, Leftover, Path, Headers, Owner) ->
+    MaxFb = wsopts_max_frame_bytes(Opts),
+    RdTmo = wsopts_read_timeout_ms(Opts),
+    Fd = wss_tls_fd(Conn),
+    Writer = spawn(fun() -> al_apply(fun() -> case (not (Owner =:= nil orelse Owner =:= [])) of
+        true -> erlang:monitor(process, Owner);
+        false -> nil
+    end,
+    wss_writer_loop(Conn, IsClient, nil, nil, Owner) end, nil) end),
+    Reader = spawn(fun() -> al_apply(fun() -> case (not (Owner =:= nil orelse Owner =:= [])) of
+        true -> erlang:monitor(process, Owner);
+        false -> nil
+    end,
+    Rself = self(),
+    Pump = spawn(fun() -> al_apply(fun() -> acr_supervisor:link(Rself),
+    wss_pump_loop(Conn, Rself, Writer, wss_peer_secret(Conn), 0) end, nil) end),
+    wss_reader_loop(wss_rd_init(Leftover), IsClient, MaxFb, Writer, Pump, Owner) end, nil) end),
+    make_wsconn(Fd, IsClient, MaxFb, RdTmo, Writer, Reader, Path, Headers).
+
+%% Send an HTTP rejection over TLS, then close with the state returned by that write (never an older
+%% one, so close_notify cannot reuse the response's AEAD nonce); a nil write already closed the socket.
+% local
+% !caps: !io
+% -spec wss_reject(acr_tls:tlsconnection(), string()) -> boolean().
+wss_reject(Conn, Wire) ->
+    C1 = wss_tls_write_all(Conn, Wire),
+    case (C1 =:= nil orelse C1 =:= []) of
+        true -> nil;
+        false -> acr_tls:acr_tls_close(C1)
+    end.
+
+%% Perform HTTP/1.1 WebSocket Upgrade over an accepted TLS 1.3 connection. On any failure the TLS
+%% connection is closed here with its latest state and nil returned; the caller must not close it again.
+% local
+% !caps: (!io !fs-ro !actors)
+% -spec wss_upgrade_impl(acr_tls:tlsconnection(), wsopts(), pid() | nil) -> wsconn() | nil.
+wss_upgrade_impl(TlsConn, Opts, Owner) ->
+    RdTmo = wsopts_read_timeout_ms(Opts),
+    case wss_tls_read_http_hdr(
+    TlsConn,
+    "",
+    16384,
+    wss_deadline(
+        case (RdTmo > 0) of
+            true -> RdTmo;
+            false -> 15000
+        end
+    ),
+    0,
+    32
+) of
+        {wsstlshdrerr, C1, _, _} -> acr_tls:acr_tls_close(C1),
+        nil;
+        {wsstlshdrok, C1_1, Block, Rest} -> Blen = al_len(Block),
+        FirstCrlf = string_find(Block, "\r\n", 0),
+        Rline = case (FirstCrlf >= 0) of
+            true -> al_sub(Block, 0, FirstCrlf);
+            false -> Block
+        end,
+        HdrStart = case (FirstCrlf >= 0) of
+            true -> al_wrap((FirstCrlf + 2));
+            false -> Blen
+        end,
+        Path = case al_truthy(head_framing_ok_p(Block)) of
+            true -> parse_ws_req_line(Rline);
+            false -> nil
+        end,
+        Hdrs = case (Path =:= nil orelse Path =:= []) of
+            true -> nil;
+            false -> parse_headers_loop(Block, HdrStart, Blen, #{})
+        end,
+        case ((Path =:= nil orelse Path =:= []) orelse (Hdrs =:= nil orelse Hdrs =:= [])) of
+            true -> wss_reject(C1_1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            nil;
+            false -> case (not (al_map_get_or(Hdrs, "sec-websocket-version", "") =:= "13")) of
+                true -> wss_reject(
+                    C1_1,
+                    ("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n" ++ "Content-Length: 0\r\nConnection: close\r\n\r\n")
+                ),
+                nil;
+                false -> case (not (al_truthy(ws_valid_host_p(al_map_get_or(Hdrs, "host", ""))) andalso
+                    al_truthy(header_has_token_ci(al_map_get_or(Hdrs, "upgrade", ""), "websocket")) andalso
+                    al_truthy(header_has_token_ci(al_map_get_or(Hdrs, "connection", ""), "upgrade")) andalso
+                    al_truthy(ws_valid_client_key_p(al_map_get_or(Hdrs, "sec-websocket-key", ""))))) of
+                    true -> wss_reject(C1_1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                    nil;
+                    false -> Accept = acr_ws_accept_key(maps:get("sec-websocket-key", Hdrs, nil)),
+                    Resp = ("HTTP/1.1 101 Switching Protocols\r\n" ++ "Upgrade: websocket\r\n" ++ "Connection: Upgrade\r\n" ++ "Sec-WebSocket-Accept: " ++ Accept ++ "\r\n\r\n"),
+                    C2 = wss_tls_write_all(C1_1, Resp),
+                    case (C2 =:= nil orelse C2 =:= []) of
+                        true -> nil;
+                        false -> wss_make_conn(C2, nil, Opts, Rest, Path, Hdrs, Owner)
+                    end
+                end
+            end
+        end;
+        _ -> nil
+    end.
+
+%% Complete client-side HTTP/1.1 WebSocket Upgrade over an established TLS 1.3 connection, closing the
+%% TLS connection with its latest state on any failure.
+% local
+% !caps: (!io !fs-ro !actors)
+% -spec wss_client_upgrade(acr_tls:tlsconnection(), string(), integer(), string(), wsopts()) -> wsconn() | nil.
+wss_client_upgrade(TlsConn, Host, Port, ReqPath, Opts) ->
+    RdTmo = wsopts_read_timeout_ms(Opts),
+    Nonce16 = acr_ws_rand_bytes(16),
+    WsKey = acr_ws_base64_encode(Nonce16),
+    ExpectedAccept = acr_ws_accept_key(WsKey),
+    Req = ("GET " ++ ReqPath ++ " HTTP/1.1\r\n" ++ "Host: " ++ Host ++ ":" ++ al_str(Port) ++ "\r\n" ++ "Upgrade: websocket\r\n" ++ "Connection: Upgrade\r\n" ++ "Sec-WebSocket-Key: " ++ WsKey ++ "\r\n" ++ "Sec-WebSocket-Version: 13\r\n\r\n"),
+    C1 = wss_tls_write_all(TlsConn, Req),
+    case (C1 =:= nil orelse C1 =:= []) of
+        true -> nil;
+        false ->
+            case wss_tls_read_http_hdr(
+    C1,
+    "",
+    16384,
+    wss_deadline(
+        case (RdTmo > 0) of
+            true -> RdTmo;
+            false -> 15000
+        end
+    ),
+    0,
+    32
+) of
+                {wsstlshdrerr, C2, _, _} -> acr_tls:acr_tls_close(C2),
+                nil;
+                {wsstlshdrok, C2_1, Block, Rest} -> Blen = al_len(Block),
+                FirstCrlf = string_find(Block, "\r\n", 0),
+                Sline = case (FirstCrlf >= 0) of
+                    true -> al_sub(Block, 0, FirstCrlf);
+                    false -> Block
+                end,
+                HdrStart = case (FirstCrlf >= 0) of
+                    true -> al_wrap((FirstCrlf + 2));
+                    false -> Blen
+                end,
+                Hdrs = case (al_truthy(head_framing_ok_p(Block)) andalso al_truthy(ws_status_101_p(Sline))) of
+                    true -> parse_headers_loop(Block, HdrStart, Blen, #{});
+                    false -> nil
+                end,
+                case ((not (Hdrs =:= nil orelse Hdrs =:= [])) andalso
+                    al_truthy(header_has_token_ci(al_map_get_or(Hdrs, "upgrade", ""), "websocket")) andalso
+                    al_truthy(header_has_token_ci(al_map_get_or(Hdrs, "connection", ""), "upgrade")) andalso
+                    (not maps:is_key("sec-websocket-protocol", Hdrs)) andalso
+                    (not maps:is_key("sec-websocket-extensions", Hdrs)) andalso
+                    al_truthy(bytes_ct_eq(al_map_get_or(Hdrs, "sec-websocket-accept", ""), ExpectedAccept))) of
+                    true -> wss_make_conn(C2_1, true, Opts, Rest, ReqPath, Hdrs, nil);
+                    false ->
+                        acr_tls:acr_tls_close(C2_1),
+                        nil
+                end;
+                _ -> nil
+            end
+    end.
+
+%% Connect as a WSS client with Ed25519 public key pinning.
+% !caps: (!io !fs-ro !actors)
+% -spec acr_wss_connect_pinned(string(), integer(), string(), string(), wsopts()) -> wsconn() | nil.
+acr_wss_connect_pinned(Host, Port, Path, ExpectedPub, Opts) ->
+    ReqPath = case (al_len(Path) > 0) of
+        true -> Path;
+        false -> "/"
+    end,
+    RdTmo = wsopts_read_timeout_ms(Opts),
+    case (not (al_truthy(wire_atom_p(Host)) andalso al_truthy(wire_atom_p(ReqPath)))) of
+        true -> nil;
+        false ->
+            TlsConn = acr_tls:acr_tls_connect_pinned(Host, Port, ExpectedPub, RdTmo),
+            case (TlsConn =:= nil orelse TlsConn =:= []) of
+                true -> nil;
+                false -> wss_client_upgrade(TlsConn, Host, Port, ReqPath, Opts)
+            end
+    end.
+
+%% Connect as a WSS client with CA-based certificate validation.
+% !caps: (!io !fs-ro !actors)
+% -spec acr_wss_connect_ca(string(), integer(), string(), string(), string(), wsopts()) -> wsconn() | nil.
+acr_wss_connect_ca(Host, Port, Sni, Path, CaPemOrPath, Opts) ->
+    ReqPath = case (al_len(Path) > 0) of
+        true -> Path;
+        false -> "/"
+    end,
+    case (not (al_truthy(wire_atom_p(Host)) andalso al_truthy(wire_atom_p(ReqPath)))) of
+        true -> nil;
+        false ->
+            TlsConn = acr_tls:acr_tls_connect_ca(Host, Port, Sni, CaPemOrPath),
+            case (TlsConn =:= nil orelse TlsConn =:= []) of
+                true -> nil;
+                false -> wss_client_upgrade(TlsConn, Host, Port, ReqPath, Opts)
+            end
+    end.
+
+%% Per-connection WSS green actor: runs the TLS handshake on the raw socket the reaper already tracks
+%% (so a stalled client blocks only itself and is closed on stop), then upgrades and runs the handler.
+% local
+% !caps: (!io !fs-ro !actors !e)
+% -spec wss_conn_actor(integer(), string(), string(), fun((wsconn()) -> R), wsopts(), pid()) -> atom().
+wss_conn_actor(Cfd, CertDer, PrivSeed, Handler, Opts, Reaper) ->
+    RdTmo = wsopts_read_timeout_ms(Opts),
+    TlsConn = acr_tls:acr_tls_accept_fd(
+        Cfd,
+        CertDer,
+        PrivSeed,
+        case (RdTmo > 0) of
+            true -> RdTmo;
+            false -> 15000
+        end
+    ),
+    case (TlsConn =:= nil orelse TlsConn =:= []) of
+        true ->
+            (Reaper ! {wsreaperclosed, self()}),
+            'bad-handshake';
+        false ->
+            WsConn = wss_upgrade_impl(TlsConn, Opts, self()),
+            case (WsConn =:= nil orelse WsConn =:= []) of
+                true ->
+                    (Reaper ! {wsreaperclosed, self()}),
+                    'bad-upgrade';
+                false ->
+                    (Reaper ! {wsreapertrack, self(), wsconn_writer(WsConn), wsconn_reader(WsConn)}),
+                    Handler(WsConn),
+                    acr_ws_close(WsConn, 1000, ""),
+                    (Reaper ! {wsreaperclosed, self()}),
+                    ok
+            end
+    end.
+
+%% WSS reaper: takes ownership of each accepted socket before its handshake, spawns its connection
+%% actor, and closes sockets / kills helpers of crashed or (on stop) still-running connections.
+% local
+% !caps: (!io !fs-ro !actors !e)
+% -spec wss_reaper_loop(string(), string(), fun((wsconn()) -> R), wsopts(), pid(), #{pid() => wsconntrack()}) -> atom().
+wss_reaper_loop(CertDer, PrivSeed, Handler, Opts, ReaperSelf, Active) ->
+    receive
+        [down, Cpid, Reason] -> case (is_pid(Cpid) andalso maps:is_key(Cpid, Active)) of
+            true ->
+                case (not (Reason =:= normal)) of
+                    true -> ws_reaper_cleanup(maps:get(Cpid, Active, nil));
+                    false -> nil
+                end,
+                wss_reaper_loop(CertDer, PrivSeed, Handler, Opts, ReaperSelf, maps:remove(Cpid, Active));
+            false -> wss_reaper_loop(CertDer, PrivSeed, Handler, Opts, ReaperSelf, Active)
+        end;
+        {wsreaperaccept, Cfd} -> Cpid_1 = spawn(fun() -> al_apply(fun() -> wss_conn_actor(Cfd, CertDer, PrivSeed, Handler, Opts, ReaperSelf) end, nil) end),
+        erlang:monitor(process, Cpid_1),
+        wss_reaper_loop(
+            CertDer,
+            PrivSeed,
+            Handler,
+            Opts,
+            ReaperSelf,
+            al_put(Active, Cpid_1, make_wsconntrack(Cfd, nil, nil))
+        );
+        {wsreapertrack, Cpid_2, Writer, Reader} -> case maps:is_key(Cpid_2, Active) of
+            true ->
+                Tr = maps:get(Cpid_2, Active, nil),
+                wss_reaper_loop(
+                    CertDer,
+                    PrivSeed,
+                    Handler,
+                    Opts,
+                    ReaperSelf,
+                    al_put(Active, Cpid_2, make_wsconntrack(wsconntrack_cfd(Tr), Writer, Reader))
+                );
+            false -> wss_reaper_loop(CertDer, PrivSeed, Handler, Opts, ReaperSelf, Active)
+        end;
+        {wsreaperclosed, Cpid_3} -> wss_reaper_loop(
+            CertDer,
+            PrivSeed,
+            Handler,
+            Opts,
+            ReaperSelf,
+            case maps:is_key(Cpid_3, Active) of
+                true -> maps:remove(Cpid_3, Active);
+                false -> Active
+            end
+        );
+        {wsreaperstop, ReplyTo} -> begin
+            Pending = ws_reaper_kill_all(Active, maps:keys(Active), make_wspendingdowns(#{}, #{}, #{})),
+            ws_reaper_await_downs(Pending, (sys_time_ns() + 2000000000))
+        end,
+        (ReplyTo ! {wsreaperstopped, ReaperSelf}),
+        stopped;
+        _ -> wss_reaper_loop(CertDer, PrivSeed, Handler, Opts, ReaperSelf, Active)
+    end.
+
+%% Start a supervised green-actor WSS server on port (0 = ephemeral) with custom WsOpts. The accept loop
+%% only accepts raw TCP (polling every accept-poll-ms); each TLS handshake runs in its own actor, bounded
+%% by read-timeout-ms (15 s when <= 0). TLS record writes use acr_tls's fixed per-record write timeout.
+% !caps: (!io !fs-ro !actors !dyn !e)
+% -spec acr_wss_serve_opts(integer(), string(), string(), fun((wsconn()) -> R), wsopts()) -> wsserver() | nil.
+acr_wss_serve_opts(Port, CertDer, PrivSeed, Handler, Opts) ->
+    Lp = acr_net:acr_tcp_listen_opt(Port),
+    case (Lp =:= nil orelse Lp =:= []) of
+        true -> nil;
+        false ->
+            Lfd = al_car(Lp),
+            BoundPort = al_cdr(Lp),
+            PollMs = wsopts_accept_poll_ms(Opts),
+            Reaper = spawn(fun() -> al_apply(fun() -> wss_reaper_loop(CertDer, PrivSeed, Handler, Opts, self(), #{}) end, nil) end),
+            Specs = [['wss-listener', fun ws_accept_loop/3, [Lfd, Reaper, PollMs]]],
+            SupPid = acr_supervisor:start_supervisor_opts('one-for-one', Specs, 100, 60),
+            _Ready = receive
+                ['sup-ready', P, _] when (P =:= SupPid) -> ok
+            after 5000 ->
+                timeout
+            end,
+            make_wsserver(Lfd, BoundPort, SupPid, Reaper)
+    end.
+
+%% Start a supervised green-actor WSS server on port (0 = ephemeral) with default WsOpts.
+% !caps: (!io !fs-ro !actors !dyn !e)
+% -spec acr_wss_serve(integer(), string(), string(), fun((wsconn()) -> R)) -> wsserver() | nil.
+acr_wss_serve(Port, CertDer, PrivSeed, Handler) ->
+    acr_wss_serve_opts(Port, CertDer, PrivSeed, Handler, acr_ws_default_opts()).
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -2130,4 +3415,8 @@ al_int(S) when is_list(S) ->
     end.
 
 al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
 

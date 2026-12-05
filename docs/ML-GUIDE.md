@@ -6,7 +6,7 @@ Modern ML engineering splits one problem across four incompatible worlds: Python
 
 - **Zero core compiler bloat**: All ML code lives under `lib/exp/ml/` and `ext/ml/`. Core Alien (`src/xa_*.aln`), static ELF64 defaults, Stage-2 == Stage-3 fixed point, and core Lean 4 proofs stay untouched.
 - **Zero LLVM, zero compile-time CUDA/NCCL SDK**: Alien-S-GPU and `exp.ml.triton` (`deftile`) compile kernels directly to NVIDIA PTX 7.x (`sm_80` / `sm_90`, including `cp.async` and `mma.sync.aligned.m16n8k16`) or headerless C11, and the local runtime daemon loads `libcuda.so.1`, `libcublas.so.*`, and `libnccl.so.2` via `dlopen` at runtime.
-- **One AST from Transformer blocks down to PTX**: Pure graph construction (`--caps none`), higher-order reverse-mode autodiff, mixed precision (`bf16`/`f16`), automatic kernel fusion, static SIMT barrier and 32-bank SMEM verification, 158 Lean 4 `0 sorry` theorems across 7 pure modules, full-stack LLM serving & closed-loop online RLVR, and deadlock-safe multi-GPU collectives share one representation.
+- **One AST from Transformer blocks down to PTX**: Pure graph construction (`--caps none`), higher-order reverse-mode autodiff, mixed precision (`bf16`/`f16`), automatic kernel fusion, static SIMT barrier and 32-bank SMEM verification, 123 Lean 4 `0 sorry` theorems, and deadlock-safe distributed collectives share one representation.
 
 ---
 
@@ -15,9 +15,9 @@ Modern ML engineering splits one problem across four incompatible worlds: Python
 | Audience | What You Care About | Jump To |
 | :--- | :--- | :--- |
 | **PyTorch Developers** | `nn` / `ops` (`F`) / `AdamW`, pure functional `value-and-grad` & `grad(grad(f))` on arbitrary PyTrees, HuggingFace GPT-2 & Llama-3/Qwen + BPE + KV-cache + LoRA, strict `.safetensors` interchange, Python views via `alien-render --lang py` | [Track 1: PyTorch Developers](#track-1-for-pytorch-developers) & [GPT-2, Llama-3 & LoRA](#huggingface-gpt-2-llama-3qwen-bpe-kv-cache-and-lora-m7c--m8-llama) |
-| **GPU Kernel Hackers** | Custom SIMT kernels (`Alien-S-GPU` / `defkernel`), FlashAttention-2 & `mma.sync`/`cp.async`, certifying Triton-like `deftile` DSL + `ptxas`/`nvdisasm` auto-tuner, 11 built-in PTX modules (157 0-spill kernels), cuBLASLt, CUDA Graphs & multi-stream overlap, C++20 views via `alien-render --lang cpp` | [Track 2: GPU Kernel Hackers](#track-2-for-gpu-kernel-hackers), [Mixed Precision & FlashAttention-2](#mixed-precision-bf16f16-cublasgemmex-and-flashattention-2-m7a--m7b), [Certifying Tile GPU DSL](#certifying-triton-like-tile-gpu-dsl-expmltriton--deftile) & [Phase 2 GPU Stack](#phase-2-nvidia-a100-gpu-stack-157-0-spill-ptx-kernels) |
-| **Distributed Systems Engineers** | Effect-typed collectives (`!ml-dist`), preflight schedule agreement (`ERR_DIST_SCHEDULE_MISMATCH`), bounded fail-closed timeouts, authenticated TCP ring & `libnccl.so.2` (P2P, 1F1B, AllToAll, uneven collectives), transactional `BATCH_RUN` + `:donate`, DDP, ZeRO-1, FSDP (**2.16x lower `peak_bytes`**), 1D TP, `2x2` DPxTP, and 4-GPU sharded RecSys | [Track 3: Distributed Systems Engineers](#track-3-for-distributed-systems-engineers) |
-| **Verification & Performance Engineers** | 158 Lean 4 `0 sorry` theorems (1,634 VCs, 1,250 kernel certs), 4-way GPU/PTX/C11 fuzzer, 20-DAG fusion TV, 33-op gradcheck, TSan/ASan/UBSan/DST hardening, AVX-512F 233 GF/s + SHM-IPC 1,841 tok/s inference & closed-loop RLVR | [M8 & M9 Full-Stack Verifiability](#m8-full-stack-verifiability-and-turnkey-proof-certificates), [Performance & Benchmarks](#performance-engineering-and-measured-benchmarks-perf-swarm-r1--recsysm7r2) & [M9 Inference & Closed-Loop RLVR](#m9-full-stack-inference-and-closed-loop-online-rlvr) |
+| **GPU Kernel Hackers** | Custom SIMT kernels (`Alien-S-GPU` / `defkernel`), FlashAttention-2 & `mma.sync`/`cp.async`, certifying Triton-like `deftile` DSL + `ptxas`/`nvdisasm` auto-tuner, 32-bank SMEM analysis, C++20 views via `alien-render --lang cpp` | [Track 2: GPU Kernel Hackers](#track-2-for-gpu-kernel-hackers), [Mixed Precision & FlashAttention-2](#mixed-precision-bf16f16-cublasgemmex-and-flashattention-2-m7a--m7b) & [Certifying Tile GPU DSL](#certifying-triton-like-tile-gpu-dsl-expmltriton--deftile) |
+| **Distributed Systems Engineers** | Effect-typed collectives (`!ml-dist`), preflight schedule agreement (`ERR_DIST_SCHEDULE_MISMATCH`), bounded fail-closed timeouts, authenticated TCP ring & `libnccl.so.2`, transactional `BATCH_RUN` + `:donate`, DDP, ZeRO-1, FSDP (**2.16x lower `peak_bytes`**), 1D TP & `2x2` DPxTP | [Track 3: Distributed Systems Engineers](#track-3-for-distributed-systems-engineers) |
+| **Verification & Performance Engineers** | 123 Lean 4 `0 sorry` theorems (1,066 VCs, 811 kernel certs), 4-way GPU/PTX/C11 fuzzer, 20-DAG fusion TV, 33-op gradcheck, TSan/ASan/UBSan/DST hardening, AVX-512F 233 GF/s benchmarks, and M9 inference/RLVR preview | [M8 Full-Stack Verifiability](#m8-full-stack-verifiability-and-turnkey-proof-certificates), [Performance & Benchmarks](#performance-engineering-and-measured-benchmarks-perf-swarm-r1--recsysm7r2) & [M9 Preview](#preview-m9-full-stack-inference-and-closed-loop-rlvr) |
 | **GPU Infrastructure / Ops** | Turnkey `sm_80+` silicon runbook, NCCL multi-GPU launch commands, runtime `INFO` telemetry, honest certification boundary | [Turnkey NVIDIA GPU Runbook](#turnkey-nvidia-gpu-runbook-sm_80) |
 
 ---
@@ -82,11 +82,11 @@ Pure modules (autograd, layers, optimizer math, kernel parser/verifier, SIMT sim
 | **Language Surface** | Python + C++/ATen + Triton/CUDA C++ + NCCL | One language (Alien S-expr), with live `alien-render --lang py` (high-level ML) and `alien-render --lang cpp` (low-level GPU) views for code review |
 | **Graph Capture & Autodiff** | Eager mutation (`.grad`, `zero_grad()`); `torch.compile` traces Python bytecode and can hit graph breaks | Pure immutable DAGs (`--caps none`); single explicit `ml-run!` boundary; invocation-scoped `TagLeaf` AD handles higher-order `grad(grad(f))` and nested closures without perturbation confusion |
 | **Custom GPU Kernels** | Triton (Python DSL -> MLIR -> LLVM -> PTX) or CUDA C++ (`nvcc`) | `Alien-S-GPU` (`defkernel`), `air_ptx`, and certifying Triton-like `deftile` DSL -> structured GPU-IR -> direct PTX 7.0/7.8 (`cp.async` + `mma.sync.aligned.m16n8k16`, zero LLVM, zero `nvcc`), plus deterministic SIMT race sim and C11 CPU backend |
-| **Static Kernel Safety** | Runtime illegal-memory-access / silent warp deadlock on divergent `bar.sync` | Compile-time control-dependence uniformity verifier, 32-bank static SMEM analyzer (`gpu_bank_check.aln`), `cp.async` drain checks, `:alias` RMW checks, non-trapping `_err_flag` fault model, and 158 Lean 4 `0 sorry` theorems across 7 pure modules |
+| **Static Kernel Safety** | Runtime illegal-memory-access / silent warp deadlock on divergent `bar.sync` | Compile-time control-dependence uniformity verifier, 32-bank static SMEM analyzer (`gpu_bank_check.aln`), `cp.async` drain checks, `:alias` RMW checks, non-trapping `_err_flag` fault model, and 123 Lean 4 `0 sorry` theorems |
 | **Distributed Safety** | Collective mismatch or rank drop commonly hangs until NCCL watchdog timeout | Preflight schedule digest rejects mismatches immediately (`ERR_DIST_SCHEDULE_MISMATCH`); bounded `poll()` deadlines; auth-token TCP ring; fail-closed `ERR_DIST_GROUP_ABORTED` |
 | **Buffer Reuse & Memory Safety** | Caching allocator + manual `del`/in-place ops (aliasing hazards) | Whole-graph `:donate` liveness analysis + `pytree_uniq` static/dynamic linear ownership (`ERR_DOUBLE_DONATE`, `ERR_ALIAS_LIVE_INPUT`, `ERR_USE_AFTER_DONATE`) + generation-tagged handles (`ERR_STALE_HANDLE`) + `with-ml-epoch` deterministic cleanup + transactional rollback |
 | **Weight Interchange** | Native `.safetensors`, HuggingFace Hub, massive pretrained ecosystem | Strict `.safetensors` read/write (duplicate-key & overlap rejecting, `"__metadata__"` compatible with PyTorch/HF), HuggingFace GPT-2 & Llama-3/Qwen loaders, byte-level BPE, KV-cache, and LoRA |
-| **Ecosystem & Maturity (Honest Trade-off)** | Production-hardened across thousands of models, FlashAttention-3, FP8/FP4 Tensor Cores, multi-node RDMA/InfiniBand | Experimental research/systems stack: `f32`/`f64` + `bf16`/`f16` mixed precision (`cublasGemmEx`/`cuBLASLt` + `mma.sync.aligned.m16n8k16`), FlashAttention-2, GPU PagedAttention & W4/W8 Turbo quant, CUDA Graphs, 4-GPU NCCL P2P/1F1B/AllToAll, POSIX SHM SPSC Ring IPC, AVX-512F CPU microkernels (up to 233 GF/s), full M9 LLM serving & closed-loop RLVR; no Hopper `wgmma`/`tcgen05` or multi-node InfiniBand RDMA yet |
+| **Ecosystem & Maturity (Honest Trade-off)** | Production-hardened across thousands of models, FlashAttention-3, FP8/FP4 Tensor Cores, multi-node RDMA/InfiniBand | Experimental research/systems stack: `f32`/`f64` + `bf16`/`f16` mixed precision (`cublasGemmEx` + `mma.sync.aligned.m16n8k16`), FlashAttention-2, AVX-512F microkernels (up to 233 GF/s), no Hopper `wgmma`/`tcgen05` or InfiniBand RDMA yet, CPU-devserver verified (`ptxas`/`nvdisasm` + `ptx_interp` + mocks) with turnkey `sm_80+` GPU runbook ready for live silicon |
 
 ---
 
@@ -1174,7 +1174,7 @@ Here are the bank-conflict padding logic and the built-in `tile_fused_rmsnorm_si
 
 Milestone M8 elevates Alien-ML from unit-tested to **machine-checked end-to-end**, combining Lean 4 kernel proofs, static 32-bank SMEM analysis, 4-way differential fuzzing, fusion translation validation, exhaustive finite-difference gradchecks, and sanitizer/DST runtime hardening.
 
-### 158 Lean 4 `0 sorry` Theorems Across 7 Pure `--caps none` Modules
+### 123 Lean 4 `0 sorry` Theorems Across 5 Pure `--caps none` Modules
 
 | Formal Module (`--caps none`) | Lean 4 Theorems (`0 sorry`) | Invariants Proven |
 | :--- | :---: | :--- |
@@ -1183,9 +1183,7 @@ Milestone M8 elevates Alien-ML from unit-tested to **machine-checked end-to-end*
 | [`lib/exp/ml/verify_pytree.aln`](../lib/exp/ml/verify_pytree.aln) | `20` | Linear donation ownership, duplicate-donate rejection, live-input aliasing rejection, post-consume use rejection |
 | [`lib/exp/ml/verify_gpu.aln`](../lib/exp/ml/verify_gpu.aln) | `17` | Uniform barrier depth (`div-depth == 0`), `cp.async` commit/wait-group accounting, shared-memory bounds, exact 32-bank conflict degree |
 | [`lib/exp/ml/verify_fusion_laws.aln`](../lib/exp/ml/verify_fusion_laws.aln) | `25` | Algebraic fusion rewrite soundness laws certified both in Lean 4 and by `./build/alien-verify --equiv-orig` |
-| [`lib/exp/ml/verify_paged_kv.aln`](../lib/exp/ml/verify_paged_kv.aln) | `18` | Paged KV block/slot bounds, GQA head mapping, CoW exclusivity, block conservation, and fork/truncation refcount deltas |
-| [`lib/exp/ml/verify_infer.aln`](../lib/exp/ml/verify_infer.aln) | `17` | Q8/Q4 group packing bounds, VNNI chunk overflow safety, speculative decoding cursor conservation, and sampling invariants |
-| **Total** | **`158` (`0 sorry`)** | **`1,634` native VCs, `1,250` kernel certificates** |
+| **Total** | **`123` (`0 sorry`)** | **`1,066` native VCs, `811` kernel certificates** |
 
 ### 32-Bank Static Shared-Memory Analyzer (`gpu_bank_check.aln` & `verify_gpu.aln`)
 
@@ -1269,12 +1267,11 @@ Here are the core barrier, `cp.async`, and 32-bank conflict contracts from [`lib
 
 | Verification Suite | Test File | Coverage |
 | :--- | :--- | :--- |
-| **Formal Proofs & Exhaustive Bit-Exact Formats** | [`tests/ml/m8_formal_proofs_test.aln`](../tests/ml/m8_formal_proofs_test.aln), [`tests/ml/m9_formal_infer_test.aln`](../tests/ml/m9_formal_infer_test.aln) | All 7 Lean 4 modules (`158` theorems, `0 sorry`), `gpu_bank_check` on real kernels, PagedKV/Radix & quant/sampling proofs, plus **exhaustive `65,536` `f16` + `65,536` `bf16`** bit-for-bit parity against C11 `ext/ml/rt_common.h` |
+| **Formal Proofs & Exhaustive Bit-Exact Formats** | [`tests/ml/m8_formal_proofs_test.aln`](../tests/ml/m8_formal_proofs_test.aln) | All 5 Lean 4 modules (`123` theorems, `0 sorry`), `gpu_bank_check` on real kernels, plus **exhaustive `65,536` `f16` + `65,536` `bf16`** bit-for-bit parity against C11 `ext/ml/rt_common.h` |
 | **4-Way GPU-IR Differential Fuzzer** | [`tests/ml/m8_diff_verify_test.aln`](../tests/ml/m8_diff_verify_test.aln) | **26 diverse `GirKernel`s** verified 4 ways: `simt_sim == ptx_interp == cpu_emit == ptxas` |
 | **Certified Fusion Translation Validation** | [`tests/ml/m8_diff_verify_test.aln`](../tests/ml/m8_diff_verify_test.aln) | **20 fusion DAGs** checked fused vs eager + `./build/alien-verify --equiv-orig` kernel-certified rewrite pairs |
 | **Exhaustive Autograd Gradcheck** | [`tests/ml/m8_diff_verify_test.aln`](../tests/ml/m8_diff_verify_test.aln) | **33-op** central finite-difference gradcheck spanning `ops`, `nn`, `flash_attn` backward, `lora`, and `mixed_precision` |
 | **Runtime & Distributed Hardening** | [`tests/ml/m8_rt_hardening_test.aln`](../tests/ml/m8_rt_hardening_test.aln) | **TSan** + **ASan/UBSan**, **65 hostile wire-protocol** rejection tests, **36 malformed `.safetensors`** rejection tests, and distributed deterministic simulation testing (**DST**) |
-| **M9 Inference & Closed-Loop RLVR E2E** | [`tests/ml/m9_quant_paged_test.aln`](../tests/ml/m9_quant_paged_test.aln), [`tests/ml/m9_sampling_spec_test.aln`](../tests/ml/m9_sampling_spec_test.aln), [`tests/ml/m9_serve_e2e_test.aln`](../tests/ml/m9_serve_e2e_test.aln), [`tests/ml/m9_rlvr_e2e_test.aln`](../tests/ml/m9_rlvr_e2e_test.aln) | Quantized Q8/Q4 GEMM + PagedAttention, Philox Top-K/Top-P + speculative decode parity, ACR HTTP/SSE OpenAI serving, continuous batching, and closed-loop online GRPO/RLVR with strict `active_handles == 0` |
 
 Generate a signed, machine-readable JSON verification certificate in one command:
 
@@ -1311,53 +1308,14 @@ Reproduce the full CPU/GPU benchmark comparison directly via the pure Alien runn
 
 ---
 
-## M9 Full-Stack Inference and Closed-Loop Online RLVR
+## Preview: M9 Full-Stack Inference and Closed-Loop RLVR
 
-**M9 (`exp.ml.infer`)** is now landed and verified end-to-end, extending Alien-ML into a unified, formally verified LLM serving and online post-training binary with zero Python and zero serialization between training and serving (full design spec: [`docs/EXP-ML-INFER.md`](EXP-ML-INFER.md)):
+The approved **M9 (`exp.ml.infer`)** architecture extends Alien-ML into a unified, formally verified LLM serving and post-training binary with zero Python and zero serialization between training and serving. Full specification and design details live in [`docs/EXP-ML-INFER.md`](EXP-ML-INFER.md):
 
-- **Zero-Serialization Shared-Slot Live Train <-> Serve**: Trainer (`autograd`/`optim`/`lora`) and inference engine ([`lib/exp/ml/infer_engine.aln`](../lib/exp/ml/infer_engine.aln), [`lib/exp/ml/infer_model.aln`](../lib/exp/ml/infer_model.aln)) share root-epoch-pinned (`EPOCH_KEEP`) tensor handles via generation-stamped `WeightSnapshot` and `AdapterSnapshot` descriptors over POSIX SHM SPSC Ring IPC (`ext/ml/rt_shm.h`), eliminating `.safetensors` disk round-trips and mid-stream weight tearing.
-- **Formally Verified PagedAttention & Quantized Decode**: Pure `--caps none` 2-phase block table + leaf-only LRU radix prefix cache ([`lib/exp/ml/kv_pager.aln`](../lib/exp/ml/kv_pager.aln)), `q8_0` / `q8_vnni` (`vpdpbusd`) / `q4_g32/64/128` quantized GEMM ([`lib/exp/ml/quant.aln`](../lib/exp/ml/quant.aln)), ragged `PAGED_ATTN`, lossless speculative decoding ([`lib/exp/ml/spec_decode.aln`](../lib/exp/ml/spec_decode.aln)), and certified `deftile` PTX kernels (`tile-q4-gemv`, `tile-q8-gemv`, `tile-paged-attn-decode`).
-- **Multi-Tenant Zero-Copy LoRA Hot-Swapping & Closed-Loop Online RLVR/GRPO**: Single-binary prefill-once + `infer-fork-rollouts!` copy-on-write rollouts, pure `--caps none` deterministic grading, GRPO with differentiable Schulman `k3` KL against the frozen base policy (`adapter = nil`), live in-memory `infer-publish-lora!`, and OpenAI-compatible SSE serving ([`lib/exp/ml/infer_openai.aln`](../lib/exp/ml/infer_openai.aln), [`examples/ml/serve_llm.aln`](../examples/ml/serve_llm.aln)).
-- **35 Lean 4 `0 sorry` Serving Theorems**: [`lib/exp/ml/verify_paged_kv.aln`](../lib/exp/ml/verify_paged_kv.aln) (18 theorems) and [`lib/exp/ml/verify_infer.aln`](../lib/exp/ml/verify_infer.aln) (17 theorems), bringing the turnkey certificate total to **158 Lean 4 `0 sorry` theorems** across 7 pure modules.
-
-### Measured M9 Inference & RLVR Benchmarks (AMD EPYC Genoa AVX-512F, POSIX SHM SPSC Ring IPC)
-
-Measured via [`bench/ml/bench_infer.aln`](../bench/ml/bench_infer.aln) (2-layer Llama, `d=128, h=4, kv=2, ff=256, V=256`, `-O3 -march=native` C11 daemon) and [`examples/ml/rlvr_loop_demo.aln`](../examples/ml/rlvr_loop_demo.aln):
-
-| Mode / Workload | Med TTFT (ms) | P95 TTFT (ms) | Med TPOT (ms) | Decode Tok/s | Linear Weight Bytes |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **FP32** | `2.17` | `2.30` | `0.54` | **`1,841.58`** | `1,179,648 B` (`100%`) |
-| **Q8_0** | **`1.98`** | `2.15` | `0.59` | **`1,709.39`** | `303,104 B` (`25.69%`) |
-| **Q8_VNNI** | `2.11` | `2.25` | `0.65` | **`1,548.07`** | `303,104 B` (`25.69%`) |
-| **Q4_G32** | `2.13` | `2.62` | `0.69` | **`1,454.35`** | `184,320 B` (`15.63%`, 6.4x smaller) |
-
-- **Radix Prefix Cache (32-tok shared prompt)**: `9.97 ms` cold -> **`0.81 ms` warm (`12.30x` TTFT speedup**, `cached_tokens = 32`).
-- **CoW Fork-Rollouts (`G=4`, 24-tok prompt)**: `15.30 ms` vs `22.70 ms` independent (**`1.48x` speedup**, `shared = 23` tok).
-- **Speculative Decode (`Q4_G32` draft + `FP32` target)**: **EXACT** lossless greedy parity, `active_handles = 0`.
-- **Closed-Loop Online RLVR (`examples/ml/rlvr_loop_demo.aln`)**: Baseline `0.563` -> **Post-RLVR `0.875` (`+0.313` reward gain)** over 12 online GRPO + Schulman `k3` KL steps, `fork_shared = 3`, `adapter_ver = 1..13`, **0 bytes serialized to disk**, exact live train-serve LoRA parity (`0` skew), `active_handles = 0`.
-
-```bash
-# Run closed-loop online RLVR/GRPO demo, inference benchmark, or M9 E2E suites
-./build/alien -O1 --lib-dir lib --file examples/ml/rlvr_loop_demo.aln --run main
-./build/alien -O2 --lib-dir lib --file bench/ml/bench_infer.aln --run main
-./tests/ml/run_ml_tests.aln m9
-```
-
----
-
-## Phase 2 NVIDIA A100 GPU Stack (157 0-Spill PTX Kernels)
-
-The Phase 2 GPU stack integrates **11 self-contained built-in CUDA PTX 7.0/7.1 modules (157 kernel entries, all `ptxas`-verified at `0` bytes spill on both `sm_80` and `sm_90`)** alongside 15 zero-`!dyn` Alien GPU modules under `lib/exp/ml/` and 8 GPU certification/fuzz/stress suites under `tests/ml/`:
-
-| Subsystem | C11 Runtime Header (`ext/ml/`) | Alien Module (`lib/exp/ml/`) | Capabilities |
-| :--- | :--- | :--- | :--- |
-| **cuBLASLt Tensor Core Epilogues** | `rt_cublaslt.h` | [`cuda_cublaslt.aln`](../lib/exp/ml/cuda_cublaslt.aln) | Heuristic-cached BF16/F16/F32 GEMM + bias/GELU/ReLU epilogue fusion |
-| **FlashAttention-2 Fwd/Bwd/Decode** | `rt_cuda_flash_attn.h` (26 kernels) | [`cuda_flash_attn.aln`](../lib/exp/ml/cuda_flash_attn.aln) | Built-in `sm_80`/`sm_90` causal/non-causal FlashAttention-2 with CUDA Graph slot validation |
-| **Fused Transformer Ops Pack** | `rt_cuda_xform_ops.h` (23 kernels) | [`cuda_xform_ops.aln`](../lib/exp/ml/cuda_xform_ops.aln) | Fused RMSNorm/LayerNorm, Softmax/XEnt, SwiGLU, RoPE, KV-append, DecodeAttn, Embed, AdamW |
-| **GPU PagedAttention & W4/W8 Quant** | `rt_cuda_paged_attn.h`, `rt_cuda_quant.h`, `rt_cuda_quant_w4_turbo.h` | [`cuda_paged_attn.aln`](../lib/exp/ml/cuda_paged_attn.aln), [`cuda_quant.aln`](../lib/exp/ml/cuda_quant.aln), [`cuda_quant_w4_turbo.aln`](../lib/exp/ml/cuda_quant_w4_turbo.aln) | Paged KV decode + W8A16/W4A16 Turbo GEMV kernels |
-| **On-GPU Sampling & Multi-Tensor Optim** | `rt_cuda_sampling.h` (15 kernels), `rt_cuda_optim.h` (6 kernels) | [`cuda_sampling.aln`](../lib/exp/ml/cuda_sampling.aln), [`cuda_optim.aln`](../lib/exp/ml/cuda_optim.aln) | Device-resident Philox Top-K/Top-P sampling + multi-tensor AdamW/grad-clip |
-| **CUDA Fusion, Memory Planning & Checkpointing** | `rt_cuda_graph.h`, `rt_cuda_streams.h`, `rt_cuda_kernels.h` (S15 HBM2e) | [`cuda_fuse_lower.aln`](../lib/exp/ml/cuda_fuse_lower.aln), [`cuda_mem_plan.aln`](../lib/exp/ml/cuda_mem_plan.aln), [`cuda_checkpoint.aln`](../lib/exp/ml/cuda_checkpoint.aln), [`cuda_streams.aln`](../lib/exp/ml/cuda_streams.aln) | Automatic CUDA pointwise/view fusion, in-place buffer aliasing, activation checkpointing, multi-stream overlap, monotonic/safe CUDA Graph lifecycle, 64-bit grid-stride HBM2e kernels, 32k handle slots, 4 GiB chunked streaming upload/download |
-| **RecSys v2, Flash-HSTU, CPU TBE & 4-GPU NCCL** | `rt_cuda_recsys.h`, `rt_cuda_recsys_v2.h` (25 kernels), `rt_nccl_p2p.h`, `rt_tbe_ops.h`, `rt_hstu_ops.h` | [`cuda_recsys_v2.aln`](../lib/exp/ml/cuda_recsys_v2.aln), [`dist_4gpu.aln`](../lib/exp/ml/dist_4gpu.aln), [`recsys_sharded_4gpu.aln`](../lib/exp/ml/recsys_sharded_4gpu.aln), [`tbe.aln`](../lib/exp/ml/tbe.aln), [`flash_hstu.aln`](../lib/exp/ml/flash_hstu.aln) | Mixed-precision BF16/F16 RecSys v2, deterministic TBE backward (`SET_DETERMINISTIC`), 4-GPU NCCL P2P / 1F1B / AllToAll sharded DLRM, jagged Flash-HSTU, and CPU INT8/INT4 quantized TBE + bucketed DDP |
+- **Zero-Serialization Shared-Slot Live Train <-> Serve**: Trainer (`autograd`/`optim`/`lora`) and inference engine (`infer_engine`) share root-epoch-pinned (`EPOCH_KEEP`) tensor handles via generation-stamped `WeightSnapshot` and `AdapterSnapshot` descriptors, eliminating `.safetensors` disk round-trips and mid-stream weight tearing.
+- **Formally Verified PagedAttention & Quantized Decode**: Pure `--caps none` 2-phase block table + leaf-only LRU radix prefix cache (`kv_pager.aln`), `q8_0` / `q8_vnni` (`vpdpbusd`) / `q4_g32/64/128` quantized GEMM, ragged `PAGED_ATTN`, and certified `deftile` PTX kernels (`tile-q4-gemv`, `tile-q8-gemv`, `tile-paged-attn-decode`).
+- **Multi-Tenant Zero-Copy LoRA Hot-Swapping & Closed-Loop Online RLVR/GRPO**: Single-binary prefill-once + `pager-fork-seq` copy-on-write rollouts, bounded `--caps none` deterministic grading, GRPO with Schulman `k3` KL against the frozen base policy, and live adapter publishing over `lib/acr_http.aln` OpenAI-compatible SSE endpoints.
+- **35 Lean 4 `0 sorry` Serving Theorems**: `verify_paged_kv.aln` (18 theorems covering block/slot bounds, GQA mapping, CoW exclusivity, conservation, and fork/truncation deltas) and `verify_infer.aln` (17 theorems covering Q8/Q4 packing bounds, VNNI chunk overflow safety, speculative cursor conservation, and grammar/sampling invariants).
 
 ---
 
@@ -1427,9 +1385,6 @@ Calling `(rt/rt-info sess)` queries the daemon's `INFO` RPC. It returns `(ok . f
 | `cuda_allocs` / `cuda_reuses` | Raw `cuMemAlloc` count vs. stream-event-safe pool hits (`cuda_reuses` should dominate after step 1) |
 | `pool_bytes` / `active_bytes` / `peak_bytes` | Cached pool bytes, currently live tensor bytes, and high-water mark (resettable via `RESET_PEAK`) |
 | `last_batch_ms` | GPU event-timed duration (ms) of the most recent `BATCH_RUN` execution |
-| `vram_free` / `vram_total` | Live CUDA device free and total VRAM bytes (`cuMemGetInfo_v2`, outside graph capture) |
-| `capturing` / `live_graphs` | `1` during active CUDA Graph capture, and count of currently instantiated live CUDA Graphs |
-| `deterministic` / `cublas_workspaces` | `1` when fixed-order deterministic RecSys backward is active (`ALIEN_ML_DETERMINISTIC=1` / `SET_DETERMINISTIC`), plus attached persistent per-stream 32 MiB cuBLAS workspaces |
 | `active_handles` | Live tensor handle count (must return to `0` after `with-ml-epoch` or clean shutdown) |
 
 Useful runtime environment knobs:
@@ -1450,7 +1405,7 @@ export PATH="$PWD/build:$PATH"
 ./tests/ml/run_ml_tests.aln verify --cert "$PWD/build/ml_verify_cert.json"
 ```
 
-The [runner](../tests/ml/run_ml_tests.aln) runs native and Lean verification over all seven formal sources (five M8 + two M9 inference), then the formal/runtime parity, differential, runtime hardening, and M9 inference/RLVR fixtures at `-O1`. The JSON records each module and suite, including failures and skipped subchecks. An optional skip makes the certificate `PARTIAL`, not `PASS`; a required failure makes it `FAIL`. `./tests/ml/run_ml_tests.aln m8` and `./tests/ml/run_ml_tests.aln m9` run milestone tests under `-O1`, `-O2`, and `-O1` with a 64 KiB heap. To select a specific Clang build for TSan and ASan/UBSan, set `ALIEN_ML_SANITIZER_CC` to its executable path. The runtime hardening fixture checks malformed runtime and checkpoint inputs and local distributed recovery.
+The [runner](../tests/ml/run_ml_tests.aln) runs native and Lean verification over five sources, then the formal/runtime parity, differential, and runtime hardening fixtures at `-O1`. The JSON records each module and suite, including failures and skipped subchecks. An optional skip makes the certificate `PARTIAL`, not `PASS`; a required failure makes it `FAIL`. `./tests/ml/run_ml_tests.aln m8` instead runs M8 milestone tests under `-O1`, `-O2`, and `-O1` with a 64 KiB heap. To select a specific Clang build for TSan and ASan/UBSan, set `ALIEN_ML_SANITIZER_CC` to its executable path. The runtime hardening fixture checks malformed runtime and checkpoint inputs and local distributed recovery.
 
 Set `ALIEN_ML_PTXAS` to an executable `ptxas` path or put it on `PATH` to check assembly and register spills for `sm_80` and `sm_90`. The Triton auto-tuner accepts the path only when it is absolute and every directory on it is owned by root or the current user and is not group- or world-writable. Without it, the assembly check is skipped; the SIMT, PTX interpreter, and native C11 comparisons still run. Assembly is not a GPU execution check. Use the [live GPU runbook](#turnkey-nvidia-gpu-runbook-sm_80) for silicon testing.
 

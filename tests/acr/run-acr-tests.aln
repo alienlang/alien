@@ -560,7 +560,13 @@
                                     "t_hunt2b_tls_sni_crlf"
                                     "t_hunt2b_tls_san_ipv6_dns"
                                     "t_hunt2b_tls_chain_time"
-                                    "t_hunt4c_x509_usage"))
+                                    "t_hunt4c_x509_usage"
+                                    "t32_acr_sharded_epoll"
+                                    "t33_acr_otp_ets_wss"
+                                    "t34_acr_tls_mtls_aesgcm"
+                                    "t35_acr_raft_kv"
+                                    "t40_acr_crdt_swim"
+                                    "t_hunt_acr_cluster"))
              (strict-p (get opts "strict"))
              (t0 (mk-tally))
              (t1 (run-stage-selftests t0 acr-comp stock-cli work-dir verbose))

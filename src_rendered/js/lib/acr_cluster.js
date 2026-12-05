@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 44 fns, 2 structs | 37 effectful]
-// effects: spawn=3
+// [Alien pure view (js) | 48 fns, 2 structs | 38 effectful]
+// effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -107,8 +107,18 @@ class AcrCluster__ClusterTlsListener {
 /** Frame read result pairing updated TLS state and payload with the next record cursor. */
 /** @typedef {[tls.Tlsconnection, [string, AcrCluster__TlsCursor]]} AcrCluster__TlsReadChunk */
 
-/** Keep the name table and both directions of the remote-monitor index in step. */
-/** @typedef {[ReadonlyMap<string, AcrCluster__ServicePid>, ReadonlyMap<bigint, string>, ReadonlyMap<string, bigint>]} AcrCluster__RegistryNames */
+/** Keep bindings, the remote-monitor indexes, and the set of local watchers together. */
+/** @typedef {[ReadonlyMap<string, AcrCluster__ServicePid>, ReadonlyMap<bigint, string>, ReadonlyMap<string, bigint>, ReadonlyMap<string, boolean>]} AcrCluster__RegistryNames */
+
+/** Hold the expected registry and its optional acknowledged name snapshot until commit. */
+/** @typedef {[bigint, AcrCluster__RegistryPid, boolean, AcrCluster__NameSnapshot]} AcrCluster__PendingPeer */
+
+/** Create an attempt that has not yet received an ACK, even if its eventual snapshot is empty. */
+// local
+/** @param {bigint} nid @param {AcrCluster__RegistryPid} reg @returns {AcrCluster__PendingPeer} */
+function acr_cluster__pendingPeer(nid, reg) {
+  return [nid, reg, null, null];
+}
 
 /**
  * Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_demonitor) ref).
@@ -227,80 +237,95 @@ function acr_cluster__demonitorI64Refs(ks, m) {
   }
 }
 
-/** Collect all registered names currently bound to target-pid. */
+/** Pre-listen PIDs use node 0 as a local alias, but exit notices use the current node ID. */
 // local
-/** @param {readonly string[]} ks @param {ReadonlyMap<string, AcrCluster__ServicePid>} names @param {AcrCluster__ServicePid} target @param {readonly string[]} acc @returns {readonly string[]} */
-function acr_cluster__findNamesForPid(ks, names, target, acc) {
+/** @param {AcrCluster__ServicePid} p @param {bigint} nid @returns {string} */
+function acr_cluster__localWatchKey(p, nid) {
+  const key = formatSexp(p);
+  if (al_truthy(stringEqAt(key, 0n, "#<pid:0."))) {
+    return ("#<pid:" + String(nid) + al_sub(key, 7n, al_len(key)));
+  } else {
+    return key;
+  }
+}
+
+/** Collect bindings for the exited local actor, including its pre-listen aliases. */
+// local
+/** @param {readonly string[]} ks @param {ReadonlyMap<string, AcrCluster__ServicePid>} names @param {bigint} nid @param {string} targetKey @param {readonly string[]} acc @returns {readonly string[]} */
+function acr_cluster__findNamesForPid(ks, names, nid, targetKey, acc) {
   if ((ks === null)) {
     return acc;
   } else {
     const k = head(ks);
-    if ((names.has(k) && al_equal(names.get(k), target))) {
-      return acr_cluster__findNamesForPid(tail(ks), names, target, cons(k, acc));
+    if (al_equal(acr_cluster__localWatchKey(names.get(k), nid), targetKey)) {
+      return acr_cluster__findNamesForPid(tail(ks), names, nid, targetKey, cons(k, acc));
     } else {
-      return acr_cluster__findNamesForPid(tail(ks), names, target, acc);
+      return acr_cluster__findNamesForPid(tail(ks), names, nid, targetKey, acc);
     }
   }
 }
 
 /** Remove a binding and retire both sides of its remote-monitor index together. */
 // local
-/** @param {string} name @param {ReadonlyMap<string, AcrCluster__ServicePid>} names @param {ReadonlyMap<bigint, string>} rmonNames @param {ReadonlyMap<string, bigint>} nameRmons @caps !actors @returns {AcrCluster__RegistryNames} */
-function acr_cluster__regUnbindName(name, names, rmonNames, nameRmons) {
+/** @param {string} name @param {AcrCluster__RegistryNames} state @caps !actors @returns {AcrCluster__RegistryNames} */
+function acr_cluster__regUnbindName(name, state) {
+  const names = mapDel(al_at(state, 0n), name);
+  const rmonNames = al_at(state, 1n);
+  const nameRmons = al_at(state, 2n);
   const ref = al_map_get_or(nameRmons, name, 0n);
   if ((ref === 0n)) {
-    return [mapDel(names, name), rmonNames, nameRmons];
+    return [names, rmonNames, nameRmons, al_at(state, 3n)];
   } else {
     acr_cluster__demonitor(ref);
-    return [mapDel(names, name), mapDel(rmonNames, ref), mapDel(nameRmons, name)];
+    return [names, mapDel(rmonNames, ref), mapDel(nameRmons, name), al_at(state, 3n)];
   }
 }
 
 /** Retire all bindings for an exited local actor, including any monitor index entries. */
 // local
-/** @param {readonly string[]} ks @param {ReadonlyMap<string, AcrCluster__ServicePid>} names @param {ReadonlyMap<bigint, AcrCluster__RegistryPid>} peers @param {AcrCluster__ServicePid} deadPid @param {ReadonlyMap<bigint, string>} rmonNames @param {ReadonlyMap<string, bigint>} nameRmons @caps (!actors !try !dyn) @returns {AcrCluster__RegistryNames} */
-function acr_cluster__evictNamesLoop(ks, names, peers, deadPid, rmonNames, nameRmons) {
+/** @param {readonly string[]} ks @param {AcrCluster__RegistryNames} state @param {ReadonlyMap<bigint, AcrCluster__RegistryPid>} peers @caps (!actors !try !dyn) @returns {AcrCluster__RegistryNames} */
+function acr_cluster__evictNamesLoop(ks, state, peers) {
   if ((ks === null)) {
-    return [names, rmonNames, nameRmons];
+    return state;
   } else {
     const k = head(ks);
-    const upd = acr_cluster__regUnbindName(k, names, rmonNames, nameRmons);
-    acr_cluster__broadcastPeers(peers, [sym("peer-unreg"), k, deadPid]);
-    return acr_cluster__evictNamesLoop(tail(ks), al_at(upd, 0n), peers, deadPid, al_at(upd, 1n), al_at(upd, 2n));
+    acr_cluster__broadcastPeers(peers, [sym("peer-unreg"), k, (al_at(state, 0n)).get(k)]);
+    return acr_cluster__evictNamesLoop(tail(ks), acr_cluster__regUnbindName(k, state), peers);
   }
 }
 
-/**
- * Replace a binding and rearm remote monitors across reconnects. An unchanged local binding
- * already has a runtime watcher, which cannot be explicitly cancelled by reference.
- */
+/** Rearm remote monitors across reconnects, but reuse local watchers until their actors exit. */
 // local
-/** @param {string} name @param {AcrCluster__ServicePid} target @param {ReadonlyMap<string, AcrCluster__ServicePid>} names @param {ReadonlyMap<bigint, string>} rmonNames @param {ReadonlyMap<string, bigint>} nameRmons @caps (!actors !dyn) @returns {AcrCluster__RegistryNames} */
-function acr_cluster__regBindName(name, target, names, rmonNames, nameRmons) {
+/** @param {string} name @param {AcrCluster__ServicePid} target @param {bigint} nid @param {AcrCluster__RegistryNames} state @caps (!actors !dyn) @returns {AcrCluster__RegistryNames} */
+function acr_cluster__regBindName(name, target, nid, state) {
+  const rmonNames = al_at(state, 1n);
+  const nameRmons = al_at(state, 2n);
+  const localWatchers = al_at(state, 3n);
   const oldRef = al_map_get_or(nameRmons, name, 0n);
-  if (((oldRef === 0n) && al_equal(al_map_get_or(names, name, null), target))) {
-    return [names, rmonNames, nameRmons];
+  const _dm = ((oldRef > 0n) ? acr_cluster__demonitor(oldRef) : null);
+  const rmonNames1 = ((oldRef > 0n) ? mapDel(rmonNames, oldRef) : rmonNames);
+  const nameRmons1 = ((oldRef > 0n) ? mapDel(nameRmons, name) : nameRmons);
+  const names1 = mapPut(al_at(state, 0n), name, target);
+  const key = acr_cluster__localWatchKey(target, nid);
+  if (localWatchers.has(key)) {
+    return [names1, rmonNames1, nameRmons1, localWatchers];
   } else {
-    const _dm = ((oldRef > 0n) ? acr_cluster__demonitor(oldRef) : null);
-    const rmonNames1 = ((oldRef > 0n) ? mapDel(rmonNames, oldRef) : rmonNames);
-    const nameRmons1 = ((oldRef > 0n) ? mapDel(nameRmons, name) : nameRmons);
     const mref = monitor(target);
-    const names2 = mapPut(names, name, target);
     if (numberp(mref)) {
       const r = al_wrap((mref + 0n));
-      return [names2, mapPut(rmonNames1, r, name), mapPut(nameRmons1, name, r)];
+      return [names1, mapPut(rmonNames1, r, name), mapPut(nameRmons1, name, r), localWatchers];
     } else {
-      return [names2, rmonNames1, nameRmons1];
+      return [names1, rmonNames1, nameRmons1, mapPut(localWatchers, key, true)];
     }
   }
 }
 
-/** Merge a synced (list (list name pid) ...) alist from a peer into local registry state. */
+/** Merge the peer's snapshot through the same monitor bookkeeping as a local bind. */
 // local
-/** @param {AcrCluster__NameSnapshot} entries @param {ReadonlyMap<string, AcrCluster__ServicePid>} names @param {ReadonlyMap<bigint, string>} rmonNames @param {ReadonlyMap<string, bigint>} nameRmons @caps (!actors !dyn) @returns {AcrCluster__RegistryNames} */
-function acr_cluster__regMergeAlist(entries, names, rmonNames, nameRmons) {
+/** @param {AcrCluster__NameSnapshot} entries @param {bigint} nid @param {AcrCluster__RegistryNames} state @caps (!actors !dyn) @returns {AcrCluster__RegistryNames} */
+function acr_cluster__regMergeAlist(entries, nid, state) {
   if ((!pairp(entries))) {
-    return [names, rmonNames, nameRmons];
+    return state;
   } else {
     const ent = head(entries);
     if ((pairp(ent) &&
@@ -308,12 +333,9 @@ function acr_cluster__regMergeAlist(entries, names, rmonNames, nameRmons) {
       pairp(tail(ent)) &&
       al_truthy(pidp(head(tail(ent)))) &&
       (tail(tail(ent)) === null))) {
-      const nm = head(ent);
-      const tp = head(tail(ent));
-      const upd = acr_cluster__regBindName(nm, tp, names, rmonNames, nameRmons);
-      return acr_cluster__regMergeAlist(tail(entries), al_at(upd, 0n), al_at(upd, 1n), al_at(upd, 2n));
+      return acr_cluster__regMergeAlist(tail(entries), nid, acr_cluster__regBindName(head(ent), head(tail(ent)), nid, state));
     } else {
-      return acr_cluster__regMergeAlist(tail(entries), names, rmonNames, nameRmons);
+      return acr_cluster__regMergeAlist(tail(entries), nid, state);
     }
   }
 }
@@ -348,23 +370,28 @@ function acr_cluster__wireIdOk(field, minVal, maxVal) {
   return (numberp(n) && (al_bool((n >= minVal)) && al_bool((n <= maxVal))));
 }
 
+/** Alien exposes no PID node accessor; the canonical #<pid:N.A> prefix gives the exact node. */
+// local
+/** @template M @param {Pid<M>} p @param {bigint} nid @returns {boolean} */
+function acr_cluster__pidOnNode(p, nid) {
+  return stringEqAt(formatSexp(p), 0n, ("#<pid:" + String(nid) + "."));
+}
+
 /** Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction. */
 // local
-/** @param {bigint} myNid @param {bigint} myPort @param {ReadonlyMap<string, AcrCluster__ServicePid>} names @param {ReadonlyMap<bigint, AcrCluster__RegistryPid>} peers @param {ReadonlyMap<bigint, string>} rmonNames @param {ReadonlyMap<string, bigint>} nameRmons @param {ReadonlyMap<bigint, bigint>} peerRmons @param {ReadonlyMap<bigint, bigint>} nodeRmons @caps (!net !actors !try !dyn) @returns {string} */
-function acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons) {
+/** @param {bigint} myNid @param {bigint} myPort @param {AcrCluster__RegistryNames} state @param {ReadonlyMap<bigint, AcrCluster__RegistryPid>} peers @param {ReadonlyMap<bigint, bigint>} peerRmons @param {ReadonlyMap<bigint, bigint>} nodeRmons @param {ReadonlyMap<string, AcrCluster__PendingPeer>} pending @caps (!net !actors !try !dyn) @returns {string} */
+function acr_cluster__regLoop(myNid, myPort, state, peers, peerRmons, nodeRmons, pending) {
+  const names = al_at(state, 0n);
   const __xar_m = recv();
   if ((isPair(__xar_m) && (head(__xar_m) === sym("cmd-register")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (isPair(tail(tail(tail(__xar_m)))) && true && (tail(tail(tail(tail(__xar_m)))) === null)))))) {
     const replyTo = head(tail(__xar_m));
     const nm = head(tail(tail(__xar_m)));
     const tp = head(tail(tail(tail(__xar_m))));
     if ((al_truthy(pidp(replyTo)) && stringp(nm) && al_truthy(pidp(tp)))) {
-      const upd = acr_cluster__regBindName(nm, tp, names, rmonNames, nameRmons);
-      const names2 = al_at(upd, 0n);
-      const rmonNames2 = al_at(upd, 1n);
-      const nameRmons2 = al_at(upd, 2n);
+      const upd = acr_cluster__regBindName(nm, tp, myNid, state);
       acr_cluster__broadcastPeers(peers, [sym("peer-reg"), nm, tp]);
       acr_cluster__regSend(replyTo, [sym("reg-ok"), true]);
-      return acr_cluster__regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons);
+      return acr_cluster__regLoop(myNid, myPort, upd, peers, peerRmons, nodeRmons, pending);
     }
   }
   if ((isPair(__xar_m) && (head(__xar_m) === sym("cmd-whereis")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
@@ -373,7 +400,7 @@ function acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons,
     if ((al_truthy(pidp(replyTo)) && stringp(nm))) {
       const res = al_map_get_or(names, nm, null);
       acr_cluster__regSend(replyTo, [sym("whereis-reply"), res]);
-      return acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons);
+      return acr_cluster__regLoop(myNid, myPort, state, peers, peerRmons, nodeRmons, pending);
     }
   }
   if ((isPair(__xar_m) && (head(__xar_m) === sym("cmd-unregister")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
@@ -381,37 +408,58 @@ function acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons,
     const nm = head(tail(tail(__xar_m)));
     if ((al_truthy(pidp(replyTo)) && stringp(nm))) {
       const oldPid = al_map_get_or(names, nm, null);
-      const upd = acr_cluster__regUnbindName(nm, names, rmonNames, nameRmons);
+      const upd = acr_cluster__regUnbindName(nm, state);
       if (al_truthy(pidp(oldPid))) {
         acr_cluster__broadcastPeers(peers, [sym("peer-unreg"), nm, oldPid]);
       }
       acr_cluster__regSend(replyTo, [sym("unreg-ok"), pidp(oldPid)]);
-      return acr_cluster__regLoop(myNid, myPort, al_at(upd, 0n), peers, al_at(upd, 1n), al_at(upd, 2n), peerRmons, nodeRmons);
+      return acr_cluster__regLoop(myNid, myPort, upd, peers, peerRmons, nodeRmons, pending);
     }
   }
   if ((isPair(__xar_m) && (head(__xar_m) === sym("cmd-nodes")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
     const replyTo = head(tail(__xar_m));
     if (al_truthy(pidp(replyTo))) {
       acr_cluster__regSend(replyTo, [sym("nodes-reply"), cons(myNid, mapKeys(peers))]);
-      return acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons);
+      return acr_cluster__regLoop(myNid, myPort, state, peers, peerRmons, nodeRmons, pending);
     }
   }
   if ((isPair(__xar_m) && (head(__xar_m) === sym("cmd-add-peer")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (isPair(tail(tail(tail(__xar_m)))) && true && (isPair(tail(tail(tail(tail(__xar_m))))) && true && (tail(tail(tail(tail(tail(__xar_m))))) === null))))))) {
-    const replyTo = head(tail(__xar_m));
+    const waiter = head(tail(__xar_m));
     const peerNid = head(tail(tail(__xar_m)));
     const peerHost = head(tail(tail(tail(__xar_m))));
     const peerReg = head(tail(tail(tail(tail(__xar_m)))));
-    if ((al_truthy(pidp(replyTo)) &&
-      al_truthy(acr_cluster__wireIdOk(peerNid, 1n, 4294967294n)) &&
-      (!(al_equal(peerNid, myNid))) &&
-      stringp(peerHost) &&
-      al_truthy(pidp(peerReg)))) {
-      if (al_truthy(acr_cluster__regSend(peerReg, [sym("peer-hello"), myNid, peerHost, myPort, self(), acr_cluster__namesToAlist(names), replyTo]))) {
-        const pupd = acr_cluster__regTrackPeer(peerNid, peerReg, peers, peerRmons, nodeRmons);
-        return acr_cluster__regLoop(myNid, myPort, names, al_at(pupd, 0n), rmonNames, nameRmons, al_at(pupd, 1n), al_at(pupd, 2n));
+    if ((al_truthy(pidp(waiter)) && al_truthy(acr_cluster__pidOnNode(waiter, myNid)))) {
+      if ((al_truthy(acr_cluster__wireIdOk(peerNid, 1n, 4294967294n)) &&
+        (!(al_equal(peerNid, myNid))) &&
+        stringp(peerHost) &&
+        al_truthy(pidp(peerReg)) &&
+        (!(al_equal(peerReg, self()))) &&
+        al_truthy(acr_cluster__pidOnNode(peerReg, peerNid)) &&
+        al_truthy(acr_cluster__regSend(peerReg, [sym("peer-hello"), myNid, peerHost, myPort, self(), acr_cluster__namesToAlist(names), waiter])))) {
+        return acr_cluster__regLoop(myNid, myPort, state, peers, peerRmons, nodeRmons, mapPut(pending, formatSexp(waiter), acr_cluster__pendingPeer(peerNid, peerReg)));
       } else {
-        acr_cluster__regSend(replyTo, [sym("peer-connected"), null]);
-        return acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons);
+        acr_cluster__regSend(waiter, [sym("peer-connected"), null]);
+        return acr_cluster__regLoop(myNid, myPort, state, peers, peerRmons, nodeRmons, pending);
+      }
+    }
+  }
+  if ((isPair(__xar_m) && (head(__xar_m) === sym("cmd-cancel-peer")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
+    const waiter = head(tail(__xar_m));
+    if ((al_truthy(pidp(waiter)) && al_truthy(acr_cluster__pidOnNode(waiter, myNid)))) {
+      return acr_cluster__regLoop(myNid, myPort, state, peers, peerRmons, nodeRmons, mapDel(pending, formatSexp(waiter)));
+    }
+  }
+  if ((isPair(__xar_m) && (head(__xar_m) === sym("cmd-confirm-peer")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
+    const waiter = head(tail(__xar_m));
+    if ((al_truthy(pidp(waiter)) && al_truthy(acr_cluster__pidOnNode(waiter, myNid)))) {
+      const key = formatSexp(waiter);
+      const attempt = al_map_get_or(pending, key, null);
+      if ((vecp(attempt) && al_truthy(al_at(attempt, 2n)))) {
+        const pupd = acr_cluster__regTrackPeer(al_at(attempt, 0n), al_at(attempt, 1n), peers, peerRmons, nodeRmons);
+        const mupd = acr_cluster__regMergeAlist(al_at(attempt, 3n), myNid, state);
+        return acr_cluster__regLoop(myNid, myPort, mupd, al_at(pupd, 0n), al_at(pupd, 1n), al_at(pupd, 2n), mapDel(pending, key));
+      } else {
+        return acr_cluster__regLoop(myNid, myPort, state, peers, peerRmons, nodeRmons, pending);
       }
     }
   }
@@ -427,8 +475,10 @@ function acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons,
       stringp(fromHost) &&
       al_truthy(acr_cluster__wireIdOk(fromPort, 0n, 65535n)) &&
       al_truthy(pidp(fromReg)) &&
+      al_truthy(acr_cluster__pidOnNode(fromReg, fromNid)) &&
       (pairp(fromAlist) || (fromAlist === null)) &&
-      al_truthy(pidp(waiter)))) {
+      al_truthy(pidp(waiter)) &&
+      al_truthy(acr_cluster__pidOnNode(waiter, fromNid)))) {
       if (((!peers.has(fromNid)) && (fromPort > 0n))) {
         xaTry(
           (() => {
@@ -438,10 +488,10 @@ function acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons,
       }
       if (al_truthy(acr_cluster__regSend(fromReg, [sym("peer-hello-ack"), myNid, self(), acr_cluster__namesToAlist(names), waiter]))) {
         const pupd = acr_cluster__regTrackPeer(fromNid, fromReg, peers, peerRmons, nodeRmons);
-        const mupd = acr_cluster__regMergeAlist(fromAlist, names, rmonNames, nameRmons);
-        return acr_cluster__regLoop(myNid, myPort, al_at(mupd, 0n), al_at(pupd, 0n), al_at(mupd, 1n), al_at(mupd, 2n), al_at(pupd, 1n), al_at(pupd, 2n));
+        const mupd = acr_cluster__regMergeAlist(fromAlist, myNid, state);
+        return acr_cluster__regLoop(myNid, myPort, mupd, al_at(pupd, 0n), al_at(pupd, 1n), al_at(pupd, 2n), pending);
       } else {
-        return acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons);
+        return acr_cluster__regLoop(myNid, myPort, state, peers, peerRmons, nodeRmons, pending);
       }
     }
   }
@@ -452,45 +502,44 @@ function acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons,
     const waiter = head(tail(tail(tail(tail(__xar_m)))));
     if ((al_truthy(acr_cluster__wireIdOk(fromNid, 1n, 4294967294n)) &&
       al_truthy(pidp(fromReg)) &&
-      peers.has(fromNid) &&
-      al_equal(fromReg, peers.get(fromNid)) &&
       (pairp(fromAlist) || (fromAlist === null)) &&
       al_truthy(pidp(waiter)))) {
-      const mupd = acr_cluster__regMergeAlist(fromAlist, names, rmonNames, nameRmons);
-      const names2 = al_at(mupd, 0n);
-      const rmonNames2 = al_at(mupd, 1n);
-      const nameRmons2 = al_at(mupd, 2n);
-      acr_cluster__regSend(waiter, [sym("peer-connected"), true]);
-      return acr_cluster__regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons);
+      const key = formatSexp(waiter);
+      const attempt = al_map_get_or(pending, key, null);
+      if ((vecp(attempt) &&
+        (!(al_truthy(al_at(attempt, 2n)))) &&
+        al_equal(fromNid, al_at(attempt, 0n)) &&
+        al_equal(fromReg, al_at(attempt, 1n)) &&
+        al_truthy(acr_cluster__regSend(waiter, [sym("peer-connected"), true])))) {
+        return acr_cluster__regLoop(myNid, myPort, state, peers, peerRmons, nodeRmons, mapPut(pending, key, [fromNid, fromReg, true, fromAlist]));
+      } else {
+        return acr_cluster__regLoop(myNid, myPort, state, peers, peerRmons, nodeRmons, pending);
+      }
     }
   }
   if ((isPair(__xar_m) && (head(__xar_m) === sym("peer-reg")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
     const nm = head(tail(__xar_m));
     const tp = head(tail(tail(__xar_m)));
     if ((stringp(nm) && al_truthy(pidp(tp)))) {
-      const upd = acr_cluster__regBindName(nm, tp, names, rmonNames, nameRmons);
-      return acr_cluster__regLoop(myNid, myPort, al_at(upd, 0n), peers, al_at(upd, 1n), al_at(upd, 2n), peerRmons, nodeRmons);
+      return acr_cluster__regLoop(myNid, myPort, acr_cluster__regBindName(nm, tp, myNid, state), peers, peerRmons, nodeRmons, pending);
     }
   }
   if ((isPair(__xar_m) && (head(__xar_m) === sym("peer-unreg")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
     const nm = head(tail(__xar_m));
     const tp = head(tail(tail(__xar_m)));
     if ((stringp(nm) && al_truthy(pidp(tp)))) {
-      if (al_equal(al_map_get_or(names, nm, null), tp)) {
-        const upd = acr_cluster__regUnbindName(nm, names, rmonNames, nameRmons);
-        return acr_cluster__regLoop(myNid, myPort, al_at(upd, 0n), peers, al_at(upd, 1n), al_at(upd, 2n), peerRmons, nodeRmons);
-      } else {
-        return acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons);
-      }
+      return acr_cluster__regLoop(myNid, myPort, (al_equal(al_map_get_or(names, nm, null), tp) ? acr_cluster__regUnbindName(nm, state) : state), peers, peerRmons, nodeRmons, pending);
     }
   }
   if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
     const deadPid = head(tail(__xar_m));
     const _reason = head(tail(tail(__xar_m)));
     if (al_truthy(pidp(deadPid))) {
-      const victims = acr_cluster__findNamesForPid(mapKeys(names), names, deadPid, null);
-      const upd = acr_cluster__evictNamesLoop(victims, names, peers, deadPid, rmonNames, nameRmons);
-      return acr_cluster__regLoop(myNid, myPort, al_at(upd, 0n), peers, al_at(upd, 1n), al_at(upd, 2n), peerRmons, nodeRmons);
+      const key = acr_cluster__localWatchKey(deadPid, myNid);
+      const victims = acr_cluster__findNamesForPid(mapKeys(names), names, myNid, key, null);
+      const retired = [names, al_at(state, 1n), al_at(state, 2n), mapDel(al_at(state, 3n), key)];
+      const upd = acr_cluster__evictNamesLoop(victims, retired, peers);
+      return acr_cluster__regLoop(myNid, myPort, upd, peers, peerRmons, nodeRmons, pending);
     }
   }
   if ((isPair(__xar_m) && (head(__xar_m) === sym(":down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (isPair(tail(tail(tail(__xar_m)))) && true && (tail(tail(tail(tail(__xar_m)))) === null)))))) {
@@ -498,6 +547,8 @@ function acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons,
     const deadPid = head(tail(tail(__xar_m)));
     const _reason = head(tail(tail(tail(__xar_m))));
     if ((numberp(ref) && al_truthy(pidp(deadPid)))) {
+      const rmonNames = al_at(state, 1n);
+      const nameRmons = al_at(state, 2n);
       const nm = al_map_get_or(rmonNames, ref, "");
       const evictNm = (
         al_bool(rmonNames.has(ref)) &&
@@ -520,30 +571,34 @@ function acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons,
       const peerRmons1 = (al_truthy(evictPeer) ? mapDel(peerRmons, ref) : peerRmons);
       const peers1 = (al_truthy(evictPeer) ? mapDel(peers, pnid) : peers);
       const nodeRmons1 = (al_truthy(evictPeer) ? mapDel(nodeRmons, pnid) : nodeRmons);
-      return acr_cluster__regLoop(myNid, myPort, names1, peers1, rmonNames1, nameRmons1, peerRmons1, nodeRmons1);
+      return acr_cluster__regLoop(myNid, myPort, [names1, rmonNames1, nameRmons1, al_at(state, 3n)], peers1, peerRmons1, nodeRmons1, pending);
     }
   }
   if ((isPair(__xar_m) && (head(__xar_m) === sym("cmd-stop")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
     const replyTo = head(tail(__xar_m));
     if (al_truthy(pidp(replyTo))) {
-      acr_cluster__demonitorStrRefs(mapKeys(nameRmons), nameRmons);
+      acr_cluster__demonitorStrRefs(mapKeys(al_at(state, 2n)), al_at(state, 2n));
       acr_cluster__demonitorI64Refs(mapKeys(nodeRmons), nodeRmons);
       acr_cluster__regSend(replyTo, [sym("stopped"), true]);
       return sym("stopped");
     }
   }
-  return acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons);
+  return acr_cluster__regLoop(myNid, myPort, state, peers, peerRmons, nodeRmons, pending);
 }
 
 /** Start a local ACR distributed node listener on (node-id, port) and spawn its registry actor. */
 /** @param {bigint} nodeId @param {bigint} port @caps (!net !actors !try !dyn) @returns {AcrCluster__ClusterNode} */
 function acr_cluster__clusterStart(nodeId, port) {
   nodeListen(nodeId, port);
+  const names = new Map();
+  const rmonNames = new Map();
+  const nameRmons = new Map();
+  const localWatchers = new Map();
   const parent = self();
   const rpid = spawn(
     (() => {
       send(parent, [sym("reg-ready"), self()]);
-      return acr_cluster__regLoop(nodeId, port, new Map(), new Map(), new Map(), new Map(), new Map(), new Map());
+      return acr_cluster__regLoop(nodeId, port, [names, rmonNames, nameRmons, localWatchers], new Map(), new Map(), new Map(), new Map());
     }),
     null
   );
@@ -566,25 +621,64 @@ function acr_cluster__clusterRegPid(cluster) {
   return acr_cluster__clusternodeRegPid(cluster);
 }
 
-/** Connect this cluster node to a remote peer node, install bidirectional remote monitors, and sync names. */
-/** @param {AcrCluster__ClusterNode} cluster @param {bigint} peerNodeId @param {string} host @param {bigint} peerPort @param {AcrCluster__RegistryPid} peerRegPid @caps (!net !actors !dyn) @returns {boolean} */
-function acr_cluster__clusterConnect(cluster, peerNodeId, host, peerPort, peerRegPid) {
-  if ((peerNodeId === acr_cluster__clusternodeNodeId(cluster))) {
-    return null;
-  } else {
-    nodeConnect(peerNodeId, host, peerPort);
-    acr_cluster__sendWire(acr_cluster__clusternodeRegPid(cluster), [sym("cmd-add-peer"), self(), peerNodeId, host, peerRegPid]);
+/** A private wire waiter bounds ACK delivery and isolates responses from later attempts. */
+// local
+/** @template M @param {Pid<M>} caller @caps (!actors !dyn) @returns {boolean} */
+function acr_cluster__awaitPeer(caller) {
+  const ok = (() => {
     const __xar_msg = recvTimeout(5000n); // recv-match
     if (__xar_msg === null) {
       return null;
     } else {
       const __xar_m = __xar_msg[1];
       if ((isPair(__xar_m) && (head(__xar_m) === sym("peer-connected")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
-        const ok = head(tail(__xar_m));
-        return al_bool((!(ok === null)));
+        const success = head(tail(__xar_m));
+        return al_bool((!(success === null)));
       }
       return null;
     }
+  })();
+  return acr_cluster__sendWire(caller, [sym("connect-result"), self(), ok]);
+}
+
+/** Connect a remote registry, publishing it only after its matching handshake ack. */
+/** @param {AcrCluster__ClusterNode} cluster @param {bigint} peerNodeId @param {string} host @param {bigint} peerPort @param {AcrCluster__RegistryPid} peerRegPid @caps (!net !actors !dyn) @returns {boolean} */
+function acr_cluster__clusterConnect(cluster, peerNodeId, host, peerPort, peerRegPid) {
+  const reg = acr_cluster__clusternodeRegPid(cluster);
+  if (((peerNodeId < 1n) ||
+    (peerNodeId > 4294967294n) ||
+    (peerNodeId === acr_cluster__clusternodeNodeId(cluster)) ||
+    al_equal(peerRegPid, reg) ||
+    (!(al_truthy(acr_cluster__pidOnNode(peerRegPid, peerNodeId)))))) {
+    return null;
+  } else {
+    const _dial = nodeConnect(peerNodeId, host, peerPort);
+    const caller = self();
+    const waiter = spawn(
+      (() => {
+        return acr_cluster__awaitPeer(caller);
+      }),
+      null
+    );
+    const _request = acr_cluster__sendWire(reg, [sym("cmd-add-peer"), waiter, peerNodeId, host, peerRegPid]);
+    const ok = (() => {
+      const __xar_msg = recvTimeout(6000n); // recv-match
+      if (__xar_msg === null) {
+        return null;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((isPair(__xar_m) && (head(__xar_m) === sym("connect-result")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+          const attempt = head(tail(__xar_m));
+          const success = head(tail(tail(__xar_m)));
+          if (al_equal(attempt, waiter)) {
+            return al_bool((!(success === null)));
+          }
+        }
+        return null;
+      }
+    })();
+    acr_cluster__sendWire(reg, [(al_truthy(ok) ? sym("cmd-confirm-peer") : sym("cmd-cancel-peer")), waiter]);
+    return ok;
   }
 }
 

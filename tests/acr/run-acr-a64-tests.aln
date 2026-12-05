@@ -393,10 +393,34 @@
                      t57))
               (t59 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case t58 acr-comp alien-cli "t_r12_acr_kill_handoff" "4" 90 verbose)
-                     t58)))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t59 0))
-                     " FAIL=" (str (at t59 1)) " SKIP=" (str (at t59 2)) " ==="))
-         (if (fx= (at t59 1) 0) 0 1))))))
+                     t58))
+              (t60 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t59 acr-comp alien-cli "t32_acr_sharded_epoll" "4" 120 verbose
+                       (list "--strict-types"))
+                     t59))
+              (t61 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t60 acr-comp alien-cli "t33_acr_otp_ets_wss" "4" 180 verbose
+                       (list "--strict-types"))
+                     t60))
+              (t62 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t61 acr-comp alien-cli "t34_acr_tls_mtls_aesgcm" "4" 180 verbose
+                       (list "--strict-types"))
+                     t61))
+              (t63 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t62 acr-comp alien-cli "t35_acr_raft_kv" "4" 180 verbose
+                       (list "--strict-types"))
+                     t62))
+              (t64 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t63 acr-comp alien-cli "t40_acr_crdt_swim" "4" 180 verbose
+                       (list "--strict-types"))
+                     t63))
+              (t65 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t64 acr-comp alien-cli "t_hunt_acr_cluster" "4" 180 verbose
+                       (list "--strict-types"))
+                     t64)))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t65 0))
+                     " FAIL=" (str (at t65 1)) " SKIP=" (str (at t65 2)) " ==="))
+         (if (fx= (at t65 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)

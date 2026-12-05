@@ -12,8 +12,6 @@
 
 Alien compiles pure S-expression ASTs through one portable SSA compiler (**AIR**) into standalone, static, zero-libc Linux ELF64 executables for **x86-64** and **AArch64**, strict W^X in-process JIT machine code, and kernel-checked **Lean 4** proofs. The day-to-day toolchain (compiler, linker, optimizer, evaluator, renderer, formatter, native verifier, fuzzer, test suite) is self-hosted in Alien and needs **no `gcc`, no `as`/`ld`, no `libc`, and no Python**.
 
-For updates follow [@yarivs](http://x.com/yarivs).
-
 ---
 
 ## Highlights

@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 97 fns, 16 structs | 37 effectful]
-// effects: spawn=4
+// [Alien pure view (go) | 143 fns, 21 structs | 70 effectful]
+// effects: spawn=9
 package acr_ws
 
 // Alien semantics helpers used below
@@ -169,11 +169,13 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_ws
 
-// export: wsconn, wsmessage, wsserver, wsopts, make-wsopts, wsopts-max-frame-bytes, wsopts-read-timeout-ms, wsopts-write-timeout-ms, wsopts-accept-poll-ms, wsmessage-kind, wsmessage-data, wsmessage-code, wsconn-path, wsconn-headers, wsconn-is-client, wsconn-max-frame-bytes, acr-ws-sha1, acr-ws-base64-encode, acr-ws-accept-key, acr-ws-rand-bytes, acr-ws-default-opts, acr-ws-upgrade, acr-ws-serve-opts, acr-ws-serve, acr-ws-port, acr-ws-stop, acr-ws-connect-opts, acr-ws-connect, acr-ws-send-text, acr-ws-send-binary, acr-ws-send-fragment, acr-ws-ping, acr-ws-recv, acr-ws-recv-timeout, acr-ws-close
+// export: wsconn, wsmessage, wsserver, wsopts, make-wsopts, wsopts-max-frame-bytes, wsopts-read-timeout-ms, wsopts-write-timeout-ms, wsopts-accept-poll-ms, wsmessage-kind, wsmessage-data, wsmessage-code, wsconn-path, wsconn-headers, wsconn-is-client, wsconn-max-frame-bytes, acr-ws-sha1, acr-ws-base64-encode, acr-ws-accept-key, acr-ws-rand-bytes, acr-ws-default-opts, acr-ws-upgrade, acr-ws-serve-opts, acr-ws-serve, acr-ws-port, acr-ws-stop, acr-ws-connect-opts, acr-ws-connect, acr-ws-send-text, acr-ws-send-binary, acr-ws-send-fragment, acr-ws-ping, acr-ws-recv, acr-ws-recv-timeout, acr-ws-close, acr-wss-serve, acr-wss-serve-opts, acr-wss-connect-pinned, acr-wss-connect-ca
 
 // import acr_net as net
 
 // import acr_supervisor as sup
+
+// import acr_tls as tls
 
 // Configuration options for WebSocket servers, upgrades, and clients.
 // max-frame-bytes caps both single frames and reassembled fragmented messages (default 4 MiB).
@@ -267,6 +269,10 @@ type WsWriterStop struct {
 
 func (WsWriterStop) isWsWriterCmd() {}
 
+type WsWriteKeyUpdate struct{}
+
+func (WsWriteKeyUpdate) isWsWriterCmd() {}
+
 // Reply from writer actor confirming whether the frame/close completed, tagged with writer pid.
 type WsWriterReply interface {
 	isWsWriterReply()
@@ -281,6 +287,7 @@ type WsWriteAck struct {
 func (WsWriteAck) isWsWriterReply() {}
 
 // Messages sent to a connection's dedicated reader actor.
+// WsReaderPumpData / WsReaderPumpEof carry decrypted plaintext from a WSS connection's TLS pump.
 type WsReaderCmd interface {
 	isWsReaderCmd()
 }
@@ -305,7 +312,18 @@ type WsReaderStop struct {
 
 func (WsReaderStop) isWsReaderCmd() {}
 
+type WsReaderPumpData struct {
+	Chunk string
+}
+
+func (WsReaderPumpData) isWsReaderCmd() {}
+
+type WsReaderPumpEof struct{}
+
+func (WsReaderPumpEof) isWsReaderCmd() {}
+
 // Reply from reader actor carrying decoded message or nil on timeout/EOF, tagged with reader pid.
+// Callers drain stale answers and kill a reader that misses its deadline, so tags never go stale.
 type WsReaderReply interface {
 	isWsReaderReply()
 }
@@ -1462,10 +1480,27 @@ func readOneFrame(fd int64, buf string, isClient bool, maxFrameBytes int64, time
 	panic("non-exhaustive")
 }
 
+// Discard writer acknowledgements left over from an earlier timed-out request (requests are synchronous).
+// local
+// !caps: !actors
+func wsFlushWriteAcks() bool {
+	__xar_msg := alRecvTimeout(0) // recv-match
+	if __xar_msg == nil {
+		return true
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if _, ok := __xar_m.(WsWriteAck); ok {
+			return wsFlushWriteAcks()
+		}
+		panic("non-exhaustive")
+	}
+}
+
 // Synchronously request writer actor to transmit one frame, returning t on success.
 // local
 // !caps: !actors
 func writerSendFrame(writer AlPid[WsWriterCmd], opcode int64, fin bool, payload string) bool {
+	wsFlushWriteAcks()
 	me := self()
 	send(writer, WsWriteFrame{ReplyTo: me, Opcode: opcode, Fin: fin, Payload: payload})
 	__xar_msg := alRecvTimeout(30000) // recv-match
@@ -1490,6 +1525,7 @@ func writerSendFrame(writer AlPid[WsWriterCmd], opcode int64, fin bool, payload 
 // local
 // !caps: !actors
 func writerSendCloseAck(writer AlPid[WsWriterCmd], code int64, reason string, shutdownFd bool) WsWriterReply {
+	wsFlushWriteAcks()
 	me := self()
 	send(writer, WsWriteClose{ReplyTo: me, Code: code, Reason: reason, ShutdownFd: shutdownFd})
 	__xar_msg := alRecvTimeout(15000) // recv-match
@@ -1762,6 +1798,27 @@ func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64,
 	panic("non-exhaustive")
 }
 
+// After this side sent Close, keep reading (discarding in-flight data and Pong messages) until the
+// peer's Close, a protocol error, EOF, or the shared deadline; returns the terminating message or nil.
+// local
+// !caps: (!io !actors)
+func wsDrainCloseLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, writer AlPid[WsWriterCmd], deadlineNs int64) *WsMessage {
+	remMs := alDiv((deadlineNs - sysTimeNs()), 1000000)
+	if (remMs <= 0) {
+		return nil
+	} else {
+		step := wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, remMs, writer, 0, 0, nil)
+		msg := wsreadstepMsg(step)
+		if ((msg == nil) || alTruthy(wsreadstepTerminal(step))) {
+			return msg
+		} else if (alEq(wsmessageKind(msg), alSym("close")) || alEq(wsmessageKind(msg), alSym("error"))) {
+			return msg
+		} else {
+			return wsDrainCloseLoop(fd, wsreadstepNextBuf(step), isClient, maxFrameBytes, writer, deadlineNs)
+		}
+	}
+}
+
 // Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
 // Also collects the writer acknowledgements for the auto-Pong and Close frames it drives.
 // local
@@ -1813,8 +1870,15 @@ func wsReaderLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, writ
 			send(replyTo, WsReadAns{From: rself, Msg: nil})
 			return alSym("stopped")
 		} else {
-			step := wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, timeoutMs, writer, 0, 0, nil)
-			send(replyTo, WsReadAns{From: rself, Msg: wsreadstepMsg(step)})
+			msg := wsDrainCloseLoop(
+				fd,
+				buf,
+				isClient,
+				maxFrameBytes,
+				writer,
+				(sysTimeNs() + (timeoutMs * 1000000)),
+			)
+			send(replyTo, WsReadAns{From: rself, Msg: msg})
 			return alSym("stopped")
 		}
 	}
@@ -2079,12 +2143,57 @@ func acrWsPing(conn WsConn, payload string) bool {
 	}
 }
 
+// Discard reader answers left over from an earlier call; receives are synchronous, so none are current.
+// local
+// !caps: !actors
+func wsFlushReadAnswers() bool {
+	__xar_msg := alRecvTimeout(0) // recv-match
+	if __xar_msg == nil {
+		return true
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if _, ok := __xar_m.(WsReadAns); ok {
+			return wsFlushReadAnswers()
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Retire a reader that missed its answer deadline: kill it, wait for its 'down so it can send nothing
+// more, then drop any answer it sent meanwhile, so a late answer can never satisfy a later receive.
+// local
+// !caps: !actors
+func wsAbandonReader(reader AlPid[WsReaderCmd]) bool {
+	monitor(reader)
+	sup.exitActor(reader, alSym("kill"))
+	{
+		__xar_msg := alRecvTimeout(1000) // recv-match
+		if __xar_msg == nil {
+			_ = nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if ((alIsPair(__xar_m) &&
+					(alHead(__xar_m) == alSym("down")) &&
+					(alIsPair(alTail(__xar_m)) &&
+						(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) &&
+				func() bool { p := alHead(alTail(__xar_m)); _ = p; return alEqual(p, reader) }()) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				_ = true
+			}
+		}
+	}
+	return wsFlushReadAnswers()
+}
+
 // Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
-// Returns WsMessage on data/pong/close/protocol-error, or nil on EOF/timeout.
+// Returns WsMessage on data/pong/close/protocol-error, or nil on EOF/timeout. A reader that does not
+// answer within timeout-ms + 5 s is killed, so the connection then reads as closed.
 // !caps: !actors
 func acrWsRecvTimeout(conn WsConn, timeoutMs int64) *WsMessage {
 	me := self()
 	reader := wsconnReader(conn)
+	wsFlushReadAnswers()
 	send(reader, WsReadMsg{ReplyTo: me, TimeoutMs: timeoutMs})
 	if (timeoutMs < 0) {
 		__xar_msg := alRecv() // recv-match
@@ -2101,6 +2210,7 @@ func acrWsRecvTimeout(conn WsConn, timeoutMs int64) *WsMessage {
 	} else {
 		__xar_msg := alRecvTimeout(alWrap((timeoutMs + 5000))) // recv-match
 		if __xar_msg == nil {
+			wsAbandonReader(reader)
 			return nil
 		} else {
 			__xar_m := alAt(__xar_msg, 1)
@@ -2124,8 +2234,39 @@ func acrWsRecv(conn WsConn) *WsMessage {
 	return acrWsRecvTimeout(conn, wsconnTimeoutMs(conn))
 }
 
+// Abandon a wedged Close handshake: kill the reader (and with it any TLS pump) and queue WsWriterStop,
+// which the writer runs as soon as its bounded in-progress write returns, closing the socket exactly once.
+// local
+// !caps: !actors
+func wsForceTeardown(conn WsConn) bool {
+	me := self()
+	writer := wsconnWriter(conn)
+	reader := wsconnReader(conn)
+	sup.exitActor(reader, alSym("kill"))
+	send(writer, WsWriterStop{ReplyTo: me})
+	{
+		__xar_msg := alRecvTimeout(1000) // recv-match
+		if __xar_msg == nil {
+			_ = nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if ((alIsPair(__xar_m) &&
+					(alHead(__xar_m) == alSym("down")) &&
+					(alIsPair(alTail(__xar_m)) &&
+						(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) &&
+				func() bool { p := alHead(alTail(__xar_m)); _ = p; return alEqual(p, reader) }()) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				_ = true
+			}
+		}
+	}
+	return wsFlushReadAnswers()
+}
+
 // Perform a clean, idempotent RFC 6455 Close handshake (validating UTF-8 reason and wire close code),
-// stop helper actors, drain monitor notices, and close fd.
+// stop helper actors, drain monitor notices, and close fd. Returns nil for an invalid code/reason or
+// when the writer could not finish within 5 s (the connection is then torn down forcibly).
 // !caps: !actors
 func acrWsClose(conn WsConn, code int64, reason string) bool {
 	if ((!alTruthy(wsValidUtf8P(reason))) ||
@@ -2136,6 +2277,8 @@ func acrWsClose(conn WsConn, code int64, reason string) bool {
 		me := self()
 		writer := wsconnWriter(conn)
 		reader := wsconnReader(conn)
+		wsFlushReadAnswers()
+		wsFlushWriteAcks()
 		monitor(writer)
 		monitor(reader)
 		send(writer, WsWriteClose{ReplyTo: me, Code: code, Reason: reason, ShutdownFd: nil})
@@ -2190,6 +2333,9 @@ func acrWsClose(conn WsConn, code int64, reason string) bool {
 				}
 			}
 			return true
+		} else if alEq(wState, alSym("timeout")) {
+			wsForceTeardown(conn)
+			return nil
 		} else {
 			if alEq(wState, alSym("sent")) {
 				send(reader, WsReaderDrainClose{ReplyTo: me, TimeoutMs: 500})
@@ -2197,25 +2343,36 @@ func acrWsClose(conn WsConn, code int64, reason string) bool {
 				send(reader, WsReaderStop{ReplyTo: me})
 			}
 			{
-				__xar_msg := alRecvTimeout(600) // recv-match
-				if __xar_msg == nil {
-					_ = nil
-				} else {
-					__xar_m := alAt(__xar_msg, 1)
-					if (func() bool { _, ok := __xar_m.(WsReadAns); return ok }() &&
-						func() bool { from := __xar_m.(WsReadAns).From; _ = from; return alEqual(from, reader) }()) {
-						from := __xar_m.(WsReadAns).From
-						_ = from
-						_ = true
-					} else if ((alIsPair(__xar_m) &&
+				answered := func() any {
+					__xar_msg := alRecvTimeout(1500) // recv-match
+					if __xar_msg == nil {
+						return nil
+					} else {
+						__xar_m := alAt(__xar_msg, 1)
+						if __xar_v, ok := __xar_m.(WsReadAns); ok {
+							from := __xar_v.From
+							_ = from
+							if alEqual(from, reader) {
+								return true
+							}
+						}
+						if (alIsPair(__xar_m) &&
 							(alHead(__xar_m) == alSym("down")) &&
 							(alIsPair(alTail(__xar_m)) &&
-								(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) &&
-						func() bool { p := alHead(alTail(__xar_m)); _ = p; return alEqual(p, reader) }()) {
-						p := alHead(alTail(__xar_m))
-						_ = p
-						_ = true
+								(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+							p := alHead(alTail(__xar_m))
+							_ = p
+							if alEqual(p, reader) {
+								return true
+							}
+						}
+						return nil
 					}
+				}()
+				if alTruthy(answered) {
+					_ = nil
+				} else {
+					sup.exitActor(reader, alSym("kill"))
 				}
 			}
 			send(writer, WsWriterStop{ReplyTo: me})
@@ -2275,6 +2432,7 @@ func acrWsClose(conn WsConn, code int64, reason string) bool {
 					}
 				}
 			}
+			wsFlushReadAnswers()
 			return true
 		}
 	}
@@ -2630,5 +2788,1323 @@ func acrWsStop(srv WsServer) bool {
 		}
 	}
 	return true
+}
+
+// Result of reading an HTTP Upgrade header block from a TLS stream; both carry the latest TLS state.
+type WssTlsHdr interface {
+	isWssTlsHdr()
+}
+
+type WssTlsHdrOk struct {
+	Tconn tls.Tlsconnection
+	Block string
+	Rest string
+}
+
+func (WssTlsHdrOk) isWssTlsHdr() {}
+
+type WssTlsHdrErr struct {
+	Tconn tls.Tlsconnection
+	Tag AlSym
+	Detail string
+}
+
+func (WssTlsHdrErr) isWssTlsHdr() {}
+
+// Result of parsing one WebSocket frame from buffered plaintext: bytes still needed past the offset,
+// a complete frame and the bytes it used, or a protocol error with its close code.
+type WssParse interface {
+	isWssParse()
+}
+
+type WssParseNeed struct {
+	Need int64
+}
+
+func (WssParseNeed) isWssParse() {}
+
+type WssParseFrame struct {
+	Fin bool
+	Opcode int64
+	Payload string
+	Used int64
+}
+
+func (WssParseFrame) isWssParse() {}
+
+type WssParseErr struct {
+	Code int64
+	Detail string
+}
+
+func (WssParseErr) isWssParse() {}
+
+// Messages accepted by a WSS TLS pump actor: credits returned by the reader as it consumes chunks.
+type WssPumpCmd interface {
+	isWssPumpCmd()
+}
+
+type WssPumpCredit struct {
+	N int64
+}
+
+func (WssPumpCredit) isWssPumpCmd() {}
+
+// WSS reader buffering state: plaintext buf from off, unjoined chunks (newest first) with their byte
+// count, bytes needed for progress, fragmented-message reassembly, and pump EOF / terminal flags.
+type WssRd struct {
+	Buf string
+	Off int64
+	Pend []string
+	PendLen int64
+	Need int64
+	FragOp int64
+	FragLen int64
+	FragParts []string
+	FragCount int64
+	Eof bool
+	Closed bool
+}
+
+func makeWssrd(buf string, off int64, pend []string, pendLen int64, need int64, fragOp int64, fragLen int64, fragParts []string, fragCount int64, eof bool, closed bool) WssRd {
+	return WssRd{Buf: buf, Off: off, Pend: pend, PendLen: pendLen, Need: need, FragOp: fragOp, FragLen: fragLen, FragParts: fragParts, FragCount: fragCount, Eof: eof, Closed: closed}
+}
+
+// One reader step: the updated buffering state and the message to deliver (nil on timeout or EOF).
+type WssRdOut struct {
+	St WssRd
+	Msg *WsMessage
+}
+
+func makeWssrdout(st WssRd, msg *WsMessage) WssRdOut {
+	return WssRdOut{St: st, Msg: msg}
+}
+
+// Extract the underlying TCP socket descriptor from a TLSConnection.
+// local
+func wssTlsFd(conn tls.Tlsconnection) int64 {
+	_ = conn
+	if false {
+		return f
+	}
+	panic("non-exhaustive")
+}
+
+// Traffic secret protecting records this endpoint receives; it changes whenever the peer's KeyUpdate
+// is applied, which lets the pump notice an update the writer may owe.
+// local
+func wssPeerSecret(conn tls.Tlsconnection) string {
+	_ = conn
+	if false {
+		if alTruthy(client) {
+			return sSecret
+		} else {
+			return cSecret
+		}
+	}
+	panic("non-exhaustive")
+}
+
+// True when the TLS state records that this endpoint owes the peer a KeyUpdate.
+// local
+func wssUpdateOwedP(conn tls.Tlsconnection) bool {
+	return tls.acrTlsUpdateOwed(conn)
+}
+
+// Write complete plaintext data through TLS, returning the updated connection or nil (socket closed).
+// local
+// !caps: !io
+func wssTlsWriteAll(conn tls.Tlsconnection, data string) *tls.Tlsconnection {
+	return tls.acrTlsWrite(conn, data)
+}
+
+// Milliseconds left before an absolute deadline (at least 1 while time remains, 0 once expired).
+// local
+// !caps: !io
+func wssMsLeft(deadlineNs int64) int64 {
+	left := (deadlineNs - sysTimeNs())
+	if (left <= 0) {
+		return 0
+	} else {
+		return (alDiv(left, 1000000) + 1)
+	}
+}
+
+// Absolute deadline for a relative timeout, or -1 for an infinite (negative) timeout.
+// local
+// !caps: !io
+func wssDeadline(timeoutMs int64) int64 {
+	if (timeoutMs < 0) {
+		return -1
+	} else {
+		return (sysTimeNs() + (timeoutMs * 1000000))
+	}
+}
+
+// Read HTTP headers from TLS until "\r\n\r\n" (bounded by max-bytes and one absolute deadline). A nil
+// TLS read is terminal, so every error returns the latest state for the caller to close.
+// local
+// !caps: !io
+func wssTlsReadHttpHdr(conn tls.Tlsconnection, buf string, maxBytes int64, deadlineNs int64, scanFrom int64, emptyBudget int64) WssTlsHdr {
+	blen := alLen(buf)
+	idx := func() any { if (blen == 0) { return -1 }; return stringFind(buf, "\r\n\r\n", scanFrom) }()
+	if (idx >= 0) {
+		if (idx > maxBytes) {
+			return WssTlsHdrErr{Tconn: conn, Tag: alSym("too-large"), Detail: "header too large"}
+		} else {
+			after := alWrap((idx + 4))
+			return WssTlsHdrOk{Tconn: conn, Block: alSub(buf, 0, idx), Rest: func() any { if (after == blen) { return "" }; return alSub(buf, after, blen) }()}
+		}
+	} else if (blen >= alWrap((maxBytes + 4))) {
+		return WssTlsHdrErr{Tconn: conn, Tag: alSym("too-large"), Detail: "header too large"}
+	} else {
+		ms := wssMsLeft(deadlineNs)
+		if (ms <= 0) {
+			return WssTlsHdrErr{Tconn: conn, Tag: alSym("timeout"), Detail: "header read timeout"}
+		} else {
+			rd := tls.acrTlsRead(conn, ms)
+			if (rd == nil) {
+				return WssTlsHdrErr{Tconn: conn, Tag: alSym("eof"), Detail: "tls read failed"}
+			} else if (!stringp(alTail(rd))) {
+				return WssTlsHdrErr{Tconn: alHead(rd), Tag: alSym("eof"), Detail: "unexpected eof in headers"}
+			} else if (alLen(alTail(rd)) == 0) {
+				if (emptyBudget <= 0) {
+					return WssTlsHdrErr{Tconn: alHead(rd), Tag: alSym("eof"), Detail: "empty record flood"}
+				} else {
+					return wssTlsReadHttpHdr(alHead(rd), buf, maxBytes, deadlineNs, scanFrom, alWrap((emptyBudget - 1)))
+				}
+			} else {
+				return wssTlsReadHttpHdr(
+					alHead(rd),
+					alCat(buf, alTail(rd)),
+					maxBytes,
+					deadlineNs,
+					func() any { if (blen > 3) { return alWrap((blen - 3)) }; return 0 }(),
+					32,
+				)
+			}
+		}
+	}
+}
+
+// Finish parsing once header and payload length are known: wait for the whole frame, then unmask it.
+// local
+func wssParseBody(buf string, off int64, n int64, fin bool, opcode int64, masked bool, hlen int64, plen int64) WssParse {
+	mlen := func() any { if alTruthy(masked) { return 4 }; return 0 }()
+	total := alWrap((alWrap((hlen + mlen)) + plen))
+	if (n < total) {
+		return WssParseNeed{Need: total}
+	} else {
+		pstart := alWrap((off + alWrap((hlen + mlen))))
+		raw := alSub(buf, pstart, alWrap((pstart + plen)))
+		return WssParseFrame{Fin: fin, Opcode: opcode, Payload: func() any { if alTruthy(masked) { return wsXorMask(raw, alSub(buf, alWrap((off + hlen)), alWrap((off + alWrap((hlen + 4)))))) }; return raw }(), Used: total}
+	}
+}
+
+// Parse and validate one RFC 6455 frame at buf[off..]: RSV, opcode, control-frame FIN and length,
+// mask direction, minimal length encoding, and max-frame-bytes, reporting errors as soon as known.
+// local
+func wssParseFrame(buf string, off int64, isClient bool, maxFrameBytes int64) WssParse {
+	n := alWrap((alLen(buf) - off))
+	if (n < 2) {
+		return WssParseNeed{Need: 2}
+	} else {
+		b0 := alAt(buf, off)
+		b1 := alAt(buf, alWrap((off + 1)))
+		fin := (!((b0 & 128) == 0))
+		rsv := (b0 & 112)
+		opcode := (b0 & 15)
+		masked := (!((b1 & 128) == 0))
+		len7 := (b1 & 127)
+		isCtrl := (opcode >= 8)
+		hlen := func() any {
+			if (len7 == 126) {
+				return 4
+			} else if (len7 == 127) {
+				return 10
+			} else {
+				return 2
+			}
+		}()
+		if (!(rsv == 0)) {
+			return WssParseErr{Code: 1002, Detail: "non-zero RSV bits"}
+		} else if (!alTruthy(wsValidOpcodeP(opcode))) {
+			return WssParseErr{Code: 1002, Detail: "unsupported opcode"}
+		} else if (alTruthy(isCtrl) && (!alTruthy(fin))) {
+			return WssParseErr{Code: 1002, Detail: "fragmented control frame"}
+		} else if (alTruthy(isCtrl) && (len7 > 125)) {
+			return WssParseErr{Code: 1002, Detail: "control frame payload > 125"}
+		} else if ((!alTruthy(isClient)) && (!alTruthy(masked))) {
+			return WssParseErr{Code: 1002, Detail: "unmasked client frame"}
+		} else if (alTruthy(isClient) && alTruthy(masked)) {
+			return WssParseErr{Code: 1002, Detail: "masked server frame"}
+		} else if (len7 <= 125) {
+			if (len7 > maxFrameBytes) {
+				return WssParseErr{Code: 1009, Detail: "frame exceeds max-frame-bytes"}
+			} else {
+				return wssParseBody(buf, off, n, fin, opcode, masked, 2, len7)
+			}
+		} else if (n < hlen) {
+			return WssParseNeed{Need: hlen}
+		} else if (len7 == 126) {
+			plen := u16BeAt(buf, alWrap((off + 2)))
+			if (plen < 126) {
+				return WssParseErr{Code: 1002, Detail: "non-minimal 16-bit payload length"}
+			} else if (plen > maxFrameBytes) {
+				return WssParseErr{Code: 1009, Detail: "frame exceeds max-frame-bytes"}
+			} else {
+				return wssParseBody(buf, off, n, fin, opcode, masked, 4, plen)
+			}
+		} else {
+			hi := u32BeAt(buf, alWrap((off + 2)))
+			lo := u32BeAt(buf, alWrap((off + 6)))
+			maxHi := alShr(maxFrameBytes, 32)
+			maxLo := (maxFrameBytes & 4294967295)
+			if (!((hi & 2147483648) == 0)) {
+				return WssParseErr{Code: 1002, Detail: "64-bit payload length has MSB set"}
+			} else if ((hi == 0) && (lo < 65536)) {
+				return WssParseErr{Code: 1002, Detail: "non-minimal 64-bit payload length"}
+			} else if ((hi > maxHi) || ((hi == maxHi) && (lo > maxLo))) {
+				return WssParseErr{Code: 1009, Detail: "frame exceeds max-frame-bytes"}
+			} else {
+				return wssParseBody(buf, off, n, fin, opcode, masked, 10, (alWrap(alShl(hi, 32)) | lo))
+			}
+		}
+	}
+}
+
+// Maximum frames (including empty continuations) in one fragmented message.
+// local
+func wssMaxFragments() int64 {
+	return 65536
+}
+
+// Plaintext chunks the pump may forward before it must wait for reader credit.
+// local
+func wssPumpWindow() int64 {
+	return 16
+}
+
+// Fresh reader state holding the plaintext left over from the HTTP upgrade.
+// local
+func wssRdInit(leftover string) WssRd {
+	return makeWssrd(leftover, 0, nil, 0, 2, 0, 0, nil, 0, nil, nil)
+}
+
+// Copy a reader state with new buffer position, need, and fragment state.
+// local
+func wssRdWith(st WssRd, buf string, off int64, need int64, fragOp int64, fragLen int64, fragParts []string, fragCount int64) WssRd {
+	return makeWssrd(
+		buf,
+		off,
+		wssrdPend(st),
+		wssrdPendLen(st),
+		need,
+		fragOp,
+		fragLen,
+		fragParts,
+		fragCount,
+		wssrdEof(st),
+		wssrdClosed(st),
+	)
+}
+
+// Terminal reader state: every buffer released and further reads answered with nil.
+// local
+func wssRdClosed(st WssRd) WssRd {
+	return makeWssrd("", 0, nil, 0, 2, 0, 0, nil, 0, true, true)
+}
+
+// Join pending chunks onto the unread tail of buf in one copy.
+// local
+func wssRdCompact(st WssRd) WssRd {
+	buf := wssrdBuf(st)
+	tail := alSub(buf, wssrdOff(st), alLen(buf))
+	return makeWssrd(
+		bytesConcat(alCons(tail, reverse(wssrdPend(st)))),
+		0,
+		nil,
+		0,
+		wssrdNeed(st),
+		wssrdFragOp(st),
+		wssrdFragLen(st),
+		wssrdFragParts(st),
+		wssrdFragCount(st),
+		wssrdEof(st),
+		wssrdClosed(st),
+	)
+}
+
+// Queue one plaintext chunk from the pump without copying the buffer.
+// local
+func wssRdAddChunk(st WssRd, chunk string) WssRd {
+	return makeWssrd(
+		wssrdBuf(st),
+		wssrdOff(st),
+		alCons(chunk, wssrdPend(st)),
+		alWrap((wssrdPendLen(st) + alLen(chunk))),
+		wssrdNeed(st),
+		wssrdFragOp(st),
+		wssrdFragLen(st),
+		wssrdFragParts(st),
+		wssrdFragCount(st),
+		wssrdEof(st),
+		wssrdClosed(st),
+	)
+}
+
+// Record that the pump finished (TLS EOF, close_notify, or a terminal TLS error).
+// local
+func wssRdSetEof(st WssRd) WssRd {
+	return makeWssrd(
+		wssrdBuf(st),
+		wssrdOff(st),
+		wssrdPend(st),
+		wssrdPendLen(st),
+		wssrdNeed(st),
+		wssrdFragOp(st),
+		wssrdFragLen(st),
+		wssrdFragParts(st),
+		wssrdFragCount(st),
+		true,
+		wssrdClosed(st),
+	)
+}
+
+// Queue a frame on the writer without waiting for its acknowledgement (the reader drops the acks), so
+// a backpressured writer cannot stretch a receive past its deadline.
+// local
+// !caps: !actors
+func wssPostFrame(writer AlPid[WsWriterCmd], opcode int64, payload string) bool {
+	var me AlPid[WsWriterReply] = self()
+	return send(writer, WsWriteFrame{ReplyTo: me, Opcode: opcode, Fin: true, Payload: payload})
+}
+
+// Queue a Close frame (at most once per connection) on the writer, optionally closing the transport.
+// local
+// !caps: !actors
+func wssPostClose(writer AlPid[WsWriterCmd], code int64, reason string, shutdown bool) bool {
+	var me AlPid[WsWriterReply] = self()
+	return send(writer, WsWriteClose{ReplyTo: me, Code: code, Reason: reason, ShutdownFd: shutdown})
+}
+
+// Fail the connection with a protocol error: queue the Close and deliver a terminal 'error message.
+// local
+// !caps: !actors
+func wssRdFail(writer AlPid[WsWriterCmd], code int64, detail string) WssRdOut {
+	wssPostClose(writer, code, detail, nil)
+	return makeWssrdout(wssRdClosed(wssRdInit("")), makeWsmessage(alSym("error"), detail, code))
+}
+
+// Handle a validated peer Close frame: check status code and UTF-8 reason, echo Close, and finish.
+// local
+// !caps: !actors
+func wssRdCloseFrame(writer AlPid[WsWriterCmd], payload string) WssRdOut {
+	plen := alLen(payload)
+	done := wssRdClosed(wssRdInit(""))
+	if (plen == 0) {
+		wssPostClose(writer, 0, "", nil)
+		return makeWssrdout(done, makeWsmessage(alSym("close"), "", 1005))
+	} else if (plen == 1) {
+		return wssRdFail(writer, 1002, "invalid close payload length")
+	} else {
+		code := u16BeAt(payload, 0)
+		reason := func() any { if (plen > 2) { return alSub(payload, 2, plen) }; return "" }()
+		if (!alTruthy(wsValidCloseCodeP(code))) {
+			return wssRdFail(writer, 1002, "invalid close status code")
+		} else if (!alTruthy(wsValidUtf8P(reason))) {
+			return wssRdFail(writer, 1007, "invalid UTF-8 in close reason")
+		} else {
+			wssPostClose(writer, code, reason, nil)
+			return makeWssrdout(done, makeWsmessage(alSym("close"), reason, code))
+		}
+	}
+}
+
+// Wait (until the deadline, -1 = forever) for the pump's next chunk or EOF, returning credit for each
+// chunk consumed; on timeout the state is returned unchanged with a nil message.
+// local
+// !caps: (!io !actors)
+func wssRdWait(st WssRd, isClient bool, maxFrameBytes int64, writer AlPid[WsWriterCmd], pump *AlPid[WssPumpCmd], deadlineNs int64) WssRdOut {
+	ms := func() any { if (deadlineNs < 0) { return -1 }; return wssMsLeft(deadlineNs) }()
+	if (ms == 0) {
+		return makeWssrdout(st, nil)
+	} else if (ms < 0) {
+		__xar_msg := alRecv() // recv-match
+		if __xar_v, ok := __xar_msg.(WsReaderPumpData); ok {
+			chunk := __xar_v.Chunk
+			_ = chunk
+			if (pump == nil) {
+				_ = nil
+			} else {
+				send(pump, WssPumpCredit{N: 1})
+			}
+			return wssRdNext(wssRdAddChunk(st, chunk), isClient, maxFrameBytes, writer, pump, deadlineNs)
+		}
+		if _, ok := __xar_msg.(WsReaderPumpEof); ok {
+			return wssRdNext(wssRdSetEof(st), isClient, maxFrameBytes, writer, pump, deadlineNs)
+		}
+		panic("non-exhaustive")
+	} else {
+		__xar_msg := alRecvTimeout(ms) // recv-match
+		if __xar_msg == nil {
+			return makeWssrdout(st, nil)
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(WsReaderPumpData); ok {
+				chunk := __xar_v.Chunk
+				_ = chunk
+				if (pump == nil) {
+					_ = nil
+				} else {
+					send(pump, WssPumpCredit{N: 1})
+				}
+				return wssRdNext(wssRdAddChunk(st, chunk), isClient, maxFrameBytes, writer, pump, deadlineNs)
+			}
+			if _, ok := __xar_m.(WsReaderPumpEof); ok {
+				return wssRdNext(wssRdSetEof(st), isClient, maxFrameBytes, writer, pump, deadlineNs)
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Apply one parsed frame: auto-Pong Pings, deliver Pongs outside fragmentation, finish on Close, and
+// reassemble data/continuation frames with size, fragment-count, and UTF-8 checks.
+// local
+// !caps: (!io !actors)
+func wssRdFrame(st WssRd, fin bool, opcode int64, payload string, used int64, isClient bool, maxFrameBytes int64, writer AlPid[WsWriterCmd], pump *AlPid[WssPumpCmd], deadlineNs int64) WssRdOut {
+	fragOp := wssrdFragOp(st)
+	fragLen := wssrdFragLen(st)
+	parts := wssrdFragParts(st)
+	fcount := wssrdFragCount(st)
+	buf := wssrdBuf(st)
+	off1 := alWrap((wssrdOff(st) + used))
+	plen := alLen(payload)
+	if (opcode == 9) {
+		wssPostFrame(writer, 10, payload)
+		return wssRdNext(
+			wssRdWith(st, buf, off1, 2, fragOp, fragLen, parts, fcount),
+			isClient,
+			maxFrameBytes,
+			writer,
+			pump,
+			deadlineNs,
+		)
+	} else if (opcode == 10) {
+		st1 := wssRdWith(st, buf, off1, 2, fragOp, fragLen, parts, fcount)
+		if (fragOp > 0) {
+			return wssRdNext(st1, isClient, maxFrameBytes, writer, pump, deadlineNs)
+		} else {
+			return makeWssrdout(st1, makeWsmessage(alSym("pong"), payload, 0))
+		}
+	} else if (opcode == 8) {
+		return wssRdCloseFrame(writer, payload)
+	} else if (opcode == 0) {
+		if (fragOp == 0) {
+			return wssRdFail(writer, 1002, "unexpected continuation frame")
+		} else if (plen > alWrap((maxFrameBytes - fragLen))) {
+			return wssRdFail(writer, 1009, "fragmented message exceeds max-frame-bytes")
+		} else if (fcount >= wssMaxFragments()) {
+			return wssRdFail(writer, 1009, "fragmented message has too many frames")
+		} else if alTruthy(fin) {
+			full := bytesConcat(reverse(func() any { if (plen == 0) { return parts }; return alCons(payload, parts) }()))
+			if ((fragOp == 1) && (!alTruthy(wsValidUtf8P(full)))) {
+				return wssRdFail(writer, 1007, "invalid UTF-8 in text message")
+			} else {
+				return makeWssrdout(
+					wssRdWith(st, buf, off1, 2, 0, 0, nil, 0),
+					makeWsmessage(
+						func() any { if (fragOp == 1) { return alSym("text") }; return alSym("binary") }(),
+						full,
+						0,
+					),
+				)
+			}
+		} else {
+			return wssRdNext(
+				wssRdWith(
+					st,
+					buf,
+					off1,
+					2,
+					fragOp,
+					alWrap((fragLen + plen)),
+					func() any { if (plen == 0) { return parts }; return alCons(payload, parts) }(),
+					alWrap((fcount + 1)),
+				),
+				isClient,
+				maxFrameBytes,
+				writer,
+				pump,
+				deadlineNs,
+			)
+		}
+	} else if (fragOp > 0) {
+		return wssRdFail(writer, 1002, "data frame interleaved in fragmented message")
+	} else if alTruthy(fin) {
+		if ((opcode == 1) && (!alTruthy(wsValidUtf8P(payload)))) {
+			return wssRdFail(writer, 1007, "invalid UTF-8 in text frame")
+		} else {
+			return makeWssrdout(
+				wssRdWith(st, buf, off1, 2, 0, 0, nil, 0),
+				makeWsmessage(
+					func() any { if (opcode == 1) { return alSym("text") }; return alSym("binary") }(),
+					payload,
+					0,
+				),
+			)
+		}
+	} else {
+		return wssRdNext(
+			wssRdWith(
+				st,
+				buf,
+				off1,
+				2,
+				opcode,
+				plen,
+				func() any { if (plen == 0) { return nil }; return []any{payload} }(),
+				1,
+			),
+			isClient,
+			maxFrameBytes,
+			writer,
+			pump,
+			deadlineNs,
+		)
+	}
+}
+
+// Produce the next complete message from buffered plaintext, pulling pump chunks until the deadline.
+// Pending chunks are joined only once enough bytes for the next parse step have arrived.
+// local
+// !caps: (!io !actors)
+func wssRdNext(st WssRd, isClient bool, maxFrameBytes int64, writer AlPid[WsWriterCmd], pump *AlPid[WssPumpCmd], deadlineNs int64) WssRdOut {
+	avail := alWrap((alWrap((alLen(wssrdBuf(st)) - wssrdOff(st))) + wssrdPendLen(st)))
+	if alTruthy(wssrdClosed(st)) {
+		return makeWssrdout(st, nil)
+	} else if ((!(wssrdPend(st) == nil)) && (avail >= wssrdNeed(st))) {
+		return wssRdNext(wssRdCompact(st), isClient, maxFrameBytes, writer, pump, deadlineNs)
+	} else {
+		__xar_m := wssParseFrame(wssrdBuf(st), wssrdOff(st), isClient, maxFrameBytes)
+		if __xar_v, ok := __xar_m.(WssParseErr); ok {
+			code := __xar_v.Code
+			_ = code
+			detail := __xar_v.Detail
+			_ = detail
+			return wssRdFail(writer, code, detail)
+		}
+		if __xar_v, ok := __xar_m.(WssParseFrame); ok {
+			fin := __xar_v.Fin
+			_ = fin
+			opcode := __xar_v.Opcode
+			_ = opcode
+			payload := __xar_v.Payload
+			_ = payload
+			used := __xar_v.Used
+			_ = used
+			return wssRdFrame(st, fin, opcode, payload, used, isClient, maxFrameBytes, writer, pump, deadlineNs)
+		}
+		if __xar_v, ok := __xar_m.(WssParseNeed); ok {
+			k := __xar_v.Need
+			_ = k
+			st1 := wssRdWith(
+				st,
+				wssrdBuf(st),
+				wssrdOff(st),
+				k,
+				wssrdFragOp(st),
+				wssrdFragLen(st),
+				wssrdFragParts(st),
+				wssrdFragCount(st),
+			)
+			if ((!(wssrdPend(st) == nil)) && (avail >= k)) {
+				return wssRdNext(wssRdCompact(st1), isClient, maxFrameBytes, writer, pump, deadlineNs)
+			} else if alTruthy(wssrdEof(st)) {
+				return makeWssrdout(wssRdClosed(st), nil)
+			} else {
+				return wssRdWait(st1, isClient, maxFrameBytes, writer, pump, deadlineNs)
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// After the peer's Close was requested, keep reading (discarding in-flight data and Pongs) until the
+// peer's Close, a protocol error, EOF, or the shared deadline.
+// local
+// !caps: (!io !actors)
+func wssRdDrain(st WssRd, isClient bool, maxFrameBytes int64, writer AlPid[WsWriterCmd], pump *AlPid[WssPumpCmd], deadlineNs int64) *WsMessage {
+	out := wssRdNext(st, isClient, maxFrameBytes, writer, pump, deadlineNs)
+	msg := wssrdoutMsg(out)
+	st1 := wssrdoutSt(out)
+	if ((msg == nil) || alTruthy(wssrdClosed(st1))) {
+		return msg
+	} else if (alEq(wsmessageKind(msg), alSym("close")) || alEq(wsmessageKind(msg), alSym("error"))) {
+		return msg
+	} else {
+		return wssRdDrain(st1, isClient, maxFrameBytes, writer, pump, deadlineNs)
+	}
+}
+
+// Collect returned credits without blocking, then block for credit while the window is full; a dead
+// reader never returns credit, but its link then kills the pump.
+// local
+// !caps: !actors
+func wssPumpCredits(inflight int64) int64 {
+	if (inflight >= wssPumpWindow()) {
+		__xar_msg := alRecv() // recv-match
+		if __xar_v, ok := __xar_msg.(WssPumpCredit); ok {
+			n := __xar_v.N
+			_ = n
+			return wssPumpCredits(alWrap((inflight - n)))
+		}
+		panic("non-exhaustive")
+	} else {
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
+			return inflight
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(WssPumpCredit); ok {
+				n := __xar_v.N
+				_ = n
+				return wssPumpCredits(alWrap((inflight - n)))
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// TLS receive pump: reads with no timeout and forwards plaintext to the reader. It never retries a nil
+// read (terminal), and when a peer KeyUpdate leaves this side owing one it tells the writer before
+// forwarding the data that followed, so replies to that data go out under the updated keys.
+// local
+// !caps: (!io !actors)
+func wssPumpLoop(conn tls.Tlsconnection, reader AlPid[WsReaderCmd], writer AlPid[WsWriterCmd], peerSecret string, inflight int64) AlSym {
+	credit := wssPumpCredits(inflight)
+	rd := tls.acrTlsRead(conn, -1)
+	if (rd == nil) {
+		send(reader, WsReaderPumpEof{})
+		return alSym("tls-error")
+	} else if (!stringp(alTail(rd))) {
+		send(reader, WsReaderPumpEof{})
+		return alSym("close-notify")
+	} else {
+		c1 := alHead(rd)
+		chunk := alTail(rd)
+		sec1 := wssPeerSecret(c1)
+		if (alTruthy(wssUpdateOwedP(c1)) && (!(alEqual(sec1, peerSecret)))) {
+			send(writer, WsWriteKeyUpdate{})
+		}
+		if (alLen(chunk) == 0) {
+			return wssPumpLoop(c1, reader, writer, sec1, credit)
+		} else {
+			send(reader, WsReaderPumpData{Chunk: chunk})
+			return wssPumpLoop(c1, reader, writer, sec1, alWrap((credit + 1)))
+		}
+	}
+}
+
+// Dedicated WSS writer actor serializing outgoing frames through TLS (never reuses AEAD nonces). It
+// also answers a KeyUpdate the peer requested and sends close_notify with its latest state.
+// local
+// !caps: (!io !fs-ro !actors)
+func wssWriterLoop(conn *tls.Tlsconnection, isClient bool, closeSent bool, connClosed bool, owner *AlPid[WsConnReply]) AlSym {
+	wself := self()
+	__xar_msg := alRecv() // recv-match
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		p := alHead(alTail(__xar_msg))
+		_ = p
+		reason := alHead(alTail(alTail(__xar_msg)))
+		_ = reason
+		if ((!(owner == nil)) && alEqual(p, owner)) {
+			if (alEq(reason, alSym("normal")) && (!alTruthy(connClosed)) && (!(conn == nil))) {
+				tls.acrTlsClose(conn)
+			}
+			return alSym("owner-down")
+		}
+	}
+	if __xar_v, ok := __xar_msg.(WsWriteFrame); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		opcode := __xar_v.Opcode
+		_ = opcode
+		fin := __xar_v.Fin
+		_ = fin
+		payload := __xar_v.Payload
+		_ = payload
+		if (alTruthy(closeSent) || alTruthy(connClosed) || (conn == nil)) {
+			send(replyTo, WsWriteAck{From: wself, Ok: nil, AlreadyClosed: true})
+			return wssWriterLoop(conn, isClient, closeSent, connClosed, owner)
+		} else {
+			mask4 := func() any { if alTruthy(isClient) { return acrWsRandBytes(4) }; return "" }()
+			wire := encodeWsFrame(opcode, fin, isClient, mask4, payload)
+			c1 := wssTlsWriteAll(conn, wire)
+			ok := (!(c1 == nil))
+			send(replyTo, WsWriteAck{From: wself, Ok: ok, AlreadyClosed: nil})
+			return wssWriterLoop(
+				func() any { if alTruthy(ok) { return c1 }; return conn }(),
+				isClient,
+				closeSent,
+				(!alTruthy(ok)),
+				owner,
+			)
+		}
+	}
+	if _, ok := __xar_msg.(WsWriteKeyUpdate); ok {
+		if (alTruthy(connClosed) || (conn == nil)) {
+			return wssWriterLoop(conn, isClient, closeSent, connClosed, owner)
+		} else {
+			c1 := tls.acrTlsKeyUpdate(conn, nil)
+			return wssWriterLoop(
+				func() any { if (c1 == nil) { return conn }; return c1 }(),
+				isClient,
+				closeSent,
+				(c1 == nil),
+				owner,
+			)
+		}
+	}
+	if __xar_v, ok := __xar_msg.(WsWriteClose); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		code := __xar_v.Code
+		_ = code
+		reason := __xar_v.Reason
+		_ = reason
+		shutdownFd := __xar_v.ShutdownFd
+		_ = shutdownFd
+		already := closeSent
+		c1 := func() any {
+			if (alTruthy(closeSent) || alTruthy(connClosed) || (conn == nil)) {
+				return conn
+			} else {
+				payload := encodeClosePayload(code, reason)
+				mask4 := func() any { if alTruthy(isClient) { return acrWsRandBytes(4) }; return "" }()
+				wire := encodeWsFrame(8, true, isClient, mask4, payload)
+				return wssTlsWriteAll(conn, wire)
+			}
+		}()
+		ok := alOr(
+			closeSent,
+			func() any {
+				return alOr(connClosed, func() any { return ((conn == nil) || (!(c1 == nil))) })
+			},
+		)
+		writeFailed := ((!alTruthy(closeSent)) && (!alTruthy(connClosed)) && (!(conn == nil)) && (c1 == nil))
+		alreadyClosed := alOr(connClosed, func() any { return writeFailed })
+		_cl := func() any { if (alTruthy(shutdownFd) && (!alTruthy(alreadyClosed)) && (!(c1 == nil))) { return tls.acrTlsClose(c1) }; return nil }()
+		nextClosed := alOr(alreadyClosed, func() any { return shutdownFd })
+		send(replyTo, WsWriteAck{From: wself, Ok: ok, AlreadyClosed: already})
+		return wssWriterLoop(
+			func() any { if (c1 == nil) { return conn }; return c1 }(),
+			isClient,
+			true,
+			nextClosed,
+			owner,
+		)
+	}
+	if __xar_v, ok := __xar_msg.(WsWriterStop); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		if ((!alTruthy(connClosed)) && (!(conn == nil))) {
+			tls.acrTlsClose(conn)
+		}
+		send(replyTo, WsWriteAck{From: wself, Ok: true, AlreadyClosed: true})
+		return alSym("stopped")
+	}
+	return wssWriterLoop(conn, isClient, closeSent, connClosed, owner)
+}
+
+// Unlink (so its death cannot propagate back to the reader), kill the pump if still running, and wait
+// briefly for its 'down so it is gone before the writer closes the socket.
+// local
+// !caps: !actors
+func wssStopPump(pump *AlPid[WssPumpCmd]) bool {
+	if (pump == nil) {
+		return true
+	} else {
+		sup.unlink(pump)
+		monitor(pump)
+		sup.exitActor(pump, alSym("kill"))
+		__xar_msg := alRecvTimeout(1000) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("down")) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				if alEqual(p, pump) {
+					return true
+				}
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// React to the reader reaching a terminal state: stop the pump, and on a client (which has no owning
+// connection actor) ask the writer to close the transport so a dropped handle leaks nothing.
+// local
+// !caps: !actors
+func wssRdTerminal(isClient bool, writer AlPid[WsWriterCmd], pump *AlPid[WssPumpCmd], owner *AlPid[WsConnReply]) bool {
+	wssStopPump(pump)
+	if (alTruthy(isClient) && (owner == nil)) {
+		return wssPostClose(writer, 0, "", true)
+	} else {
+		panic("non-exhaustive")
+	}
+}
+
+// Dedicated WSS reader actor: owns buffered plaintext and reassembly state, answers each request by its
+// deadline, and leaves pump chunks in its mailbox between requests (preserving TLS backpressure).
+// local
+// !caps: (!io !actors)
+func wssReaderLoop(st WssRd, isClient bool, maxFrameBytes int64, writer AlPid[WsWriterCmd], pump *AlPid[WssPumpCmd], owner *AlPid[WsConnReply]) AlSym {
+	rself := self()
+	__xar_msg := alRecv() // recv-match
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		p := alHead(alTail(__xar_msg))
+		_ = p
+		if ((!(owner == nil)) && alEqual(p, owner)) {
+			wssStopPump(pump)
+			return alSym("owner-down")
+		}
+	}
+	if __xar_v, ok := __xar_msg.(WsReadMsg); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		timeoutMs := __xar_v.TimeoutMs
+		_ = timeoutMs
+		out := wssRdNext(st, isClient, maxFrameBytes, writer, pump, wssDeadline(timeoutMs))
+		st1 := wssrdoutSt(out)
+		nowClosed := alAnd(wssrdClosed(st1), func() any { return (!alTruthy(wssrdClosed(st))) })
+		if alTruthy(nowClosed) {
+			wssRdTerminal(isClient, writer, pump, owner)
+		}
+		send(replyTo, WsReadAns{From: rself, Msg: wssrdoutMsg(out)})
+		return wssReaderLoop(
+			st1,
+			isClient,
+			maxFrameBytes,
+			writer,
+			func() any { if alTruthy(wssrdClosed(st1)) { return nil }; return pump }(),
+			owner,
+		)
+	}
+	if __xar_v, ok := __xar_msg.(WsReaderDrainClose); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		timeoutMs := __xar_v.TimeoutMs
+		_ = timeoutMs
+		msg := func() any { if alTruthy(wssrdClosed(st)) { return nil }; return wssRdDrain(st, isClient, maxFrameBytes, writer, pump, wssDeadline(timeoutMs)) }()
+		wssStopPump(pump)
+		send(replyTo, WsReadAns{From: rself, Msg: msg})
+		return alSym("stopped")
+	}
+	if __xar_v, ok := __xar_msg.(WsReaderStop); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		wssStopPump(pump)
+		send(replyTo, WsReadAns{From: rself, Msg: nil})
+		return alSym("stopped")
+	}
+	if _, ok := __xar_msg.(WsWriteAck); ok {
+		return wssReaderLoop(st, isClient, maxFrameBytes, writer, pump, owner)
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		return wssReaderLoop(st, isClient, maxFrameBytes, writer, pump, owner)
+	}
+	panic("non-exhaustive")
+}
+
+// Construct a WsConn for WSS: the writer gets the sending half of the TLS state and the reader spawns a
+// linked pump with the receiving half (so killing the reader also stops the pump).
+// local
+// !caps: (!io !fs-ro !actors)
+func wssMakeConn(conn tls.Tlsconnection, isClient bool, opts WsOpts, leftover string, path string, headers map[string]string, owner *AlPid[WsConnReply]) WsConn {
+	maxFb := wsoptsMaxFrameBytes(opts)
+	rdTmo := wsoptsReadTimeoutMs(opts)
+	fd := wssTlsFd(conn)
+	var writer AlPid[WsWriterCmd] = spawn(
+		func() any {
+			if (!(owner == nil)) {
+				monitor(owner)
+			}
+			return wssWriterLoop(conn, isClient, nil, nil, owner)
+		},
+		nil,
+	)
+	var reader AlPid[WsReaderCmd] = spawn(
+		func() any {
+			if (!(owner == nil)) {
+				monitor(owner)
+			}
+			var rself AlPid[WsReaderCmd] = self()
+			var pump AlPid[WssPumpCmd] = spawn(
+				func() any {
+					sup.link(rself)
+					return wssPumpLoop(conn, rself, writer, wssPeerSecret(conn), 0)
+				},
+				nil,
+			)
+			return wssReaderLoop(wssRdInit(leftover), isClient, maxFb, writer, pump, owner)
+		},
+		nil,
+	)
+	return makeWsconn(fd, isClient, maxFb, rdTmo, writer, reader, path, headers)
+}
+
+// Send an HTTP rejection over TLS, then close with the state returned by that write (never an older
+// one, so close_notify cannot reuse the response's AEAD nonce); a nil write already closed the socket.
+// local
+// !caps: !io
+func wssReject(conn tls.Tlsconnection, wire string) bool {
+	c1 := wssTlsWriteAll(conn, wire)
+	if (c1 == nil) {
+		return nil
+	} else {
+		return tls.acrTlsClose(c1)
+	}
+}
+
+// Perform HTTP/1.1 WebSocket Upgrade over an accepted TLS 1.3 connection. On any failure the TLS
+// connection is closed here with its latest state and nil returned; the caller must not close it again.
+// local
+// !caps: (!io !fs-ro !actors)
+func wssUpgradeImpl(tlsConn tls.Tlsconnection, opts WsOpts, owner *AlPid[WsConnReply]) *WsConn {
+	rdTmo := wsoptsReadTimeoutMs(opts)
+	__xar_m := wssTlsReadHttpHdr(
+		tlsConn,
+		"",
+		16384,
+		wssDeadline(func() any { if (rdTmo > 0) { return rdTmo }; return 15000 }()),
+		0,
+		32,
+	)
+	if __xar_v, ok := __xar_m.(WssTlsHdrErr); ok {
+		c1 := __xar_v.Tconn
+		_ = c1
+		tls.acrTlsClose(c1)
+		return nil
+	}
+	if __xar_v, ok := __xar_m.(WssTlsHdrOk); ok {
+		c1 := __xar_v.Tconn
+		_ = c1
+		block := __xar_v.Block
+		_ = block
+		rest := __xar_v.Rest
+		_ = rest
+		blen := alLen(block)
+		firstCrlf := stringFind(block, "\r\n", 0)
+		rline := func() any { if (firstCrlf >= 0) { return alSub(block, 0, firstCrlf) }; return block }()
+		hdrStart := func() any { if (firstCrlf >= 0) { return alWrap((firstCrlf + 2)) }; return blen }()
+		path := func() any { if alTruthy(headFramingOkP(block)) { return parseWsReqLine(rline) }; return nil }()
+		hdrs := func() any { if (path == nil) { return nil }; return parseHeadersLoop(block, hdrStart, blen, map[any]any{}) }()
+		if ((path == nil) || (hdrs == nil)) {
+			wssReject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			return nil
+		} else if (!(alEqual(alMapGetOr(hdrs, "sec-websocket-version", ""), "13"))) {
+			wssReject(
+				c1,
+				alCat("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n", "Content-Length: 0\r\nConnection: close\r\n\r\n"),
+			)
+			return nil
+		} else if (!(alTruthy(wsValidHostP(alMapGetOr(hdrs, "host", ""))) &&
+			alTruthy(headerHasTokenCi(alMapGetOr(hdrs, "upgrade", ""), "websocket")) &&
+			alTruthy(headerHasTokenCi(alMapGetOr(hdrs, "connection", ""), "upgrade")) &&
+			alTruthy(wsValidClientKeyP(alMapGetOr(hdrs, "sec-websocket-key", ""))))) {
+			wssReject(c1, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			return nil
+		} else {
+			accept := acrWsAcceptKey(alGet(hdrs, "sec-websocket-key"))
+			resp := alCat("HTTP/1.1 101 Switching Protocols\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Accept: ", accept, "\r\n\r\n")
+			c2 := wssTlsWriteAll(c1, resp)
+			if (c2 == nil) {
+				return nil
+			} else {
+				return wssMakeConn(c2, nil, opts, rest, path, hdrs, owner)
+			}
+		}
+	}
+	panic("non-exhaustive")
+}
+
+// Complete client-side HTTP/1.1 WebSocket Upgrade over an established TLS 1.3 connection, closing the
+// TLS connection with its latest state on any failure.
+// local
+// !caps: (!io !fs-ro !actors)
+func wssClientUpgrade(tlsConn tls.Tlsconnection, host string, port int64, reqPath string, opts WsOpts) *WsConn {
+	rdTmo := wsoptsReadTimeoutMs(opts)
+	nonce16 := acrWsRandBytes(16)
+	wsKey := acrWsBase64Encode(nonce16)
+	expectedAccept := acrWsAcceptKey(wsKey)
+	req := alCat("GET ", reqPath, " HTTP/1.1\r\n", "Host: ", host, ":", alStr(port), "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", wsKey, "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n")
+	c1 := wssTlsWriteAll(tlsConn, req)
+	if (c1 == nil) {
+		return nil
+	} else {
+		__xar_m := wssTlsReadHttpHdr(
+			c1,
+			"",
+			16384,
+			wssDeadline(func() any { if (rdTmo > 0) { return rdTmo }; return 15000 }()),
+			0,
+			32,
+		)
+		if __xar_v, ok := __xar_m.(WssTlsHdrErr); ok {
+			c2 := __xar_v.Tconn
+			_ = c2
+			tls.acrTlsClose(c2)
+			return nil
+		}
+		if __xar_v, ok := __xar_m.(WssTlsHdrOk); ok {
+			c2 := __xar_v.Tconn
+			_ = c2
+			block := __xar_v.Block
+			_ = block
+			rest := __xar_v.Rest
+			_ = rest
+			blen := alLen(block)
+			firstCrlf := stringFind(block, "\r\n", 0)
+			sline := func() any { if (firstCrlf >= 0) { return alSub(block, 0, firstCrlf) }; return block }()
+			hdrStart := func() any { if (firstCrlf >= 0) { return alWrap((firstCrlf + 2)) }; return blen }()
+			hdrs := func() any { if (alTruthy(headFramingOkP(block)) && alTruthy(wsStatus101P(sline))) { return parseHeadersLoop(block, hdrStart, blen, map[any]any{}) }; return nil }()
+			if ((!(hdrs == nil)) &&
+				alTruthy(headerHasTokenCi(alMapGetOr(hdrs, "upgrade", ""), "websocket")) &&
+				alTruthy(headerHasTokenCi(alMapGetOr(hdrs, "connection", ""), "upgrade")) &&
+				(!(alHas(hdrs, "sec-websocket-protocol"))) &&
+				(!(alHas(hdrs, "sec-websocket-extensions"))) &&
+				alTruthy(bytesCtEq(alMapGetOr(hdrs, "sec-websocket-accept", ""), expectedAccept))) {
+				return wssMakeConn(c2, true, opts, rest, reqPath, hdrs, nil)
+			} else {
+				tls.acrTlsClose(c2)
+				return nil
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Connect as a WSS client with Ed25519 public key pinning.
+// !caps: (!io !fs-ro !actors)
+func acrWssConnectPinned(host string, port int64, path string, expectedPub string, opts WsOpts) *WsConn {
+	reqPath := func() any { if (alLen(path) > 0) { return path }; return "/" }()
+	rdTmo := wsoptsReadTimeoutMs(opts)
+	if (!(alTruthy(wireAtomP(host)) && alTruthy(wireAtomP(reqPath)))) {
+		return nil
+	} else {
+		tlsConn := tls.acrTlsConnectPinned(host, port, expectedPub, rdTmo)
+		if (tlsConn == nil) {
+			return nil
+		} else {
+			return wssClientUpgrade(tlsConn, host, port, reqPath, opts)
+		}
+	}
+}
+
+// Connect as a WSS client with CA-based certificate validation.
+// !caps: (!io !fs-ro !actors)
+func acrWssConnectCa(host string, port int64, sni string, path string, caPemOrPath string, opts WsOpts) *WsConn {
+	reqPath := func() any { if (alLen(path) > 0) { return path }; return "/" }()
+	if (!(alTruthy(wireAtomP(host)) && alTruthy(wireAtomP(reqPath)))) {
+		return nil
+	} else {
+		tlsConn := tls.acrTlsConnectCa(host, port, sni, caPemOrPath)
+		if (tlsConn == nil) {
+			return nil
+		} else {
+			return wssClientUpgrade(tlsConn, host, port, reqPath, opts)
+		}
+	}
+}
+
+// Per-connection WSS green actor: runs the TLS handshake on the raw socket the reaper already tracks
+// (so a stalled client blocks only itself and is closed on stop), then upgrades and runs the handler.
+// local
+// !caps: (!io !fs-ro !actors !e)
+func wssConnActor[R any](cfd int64, certDer string, privSeed string, handler func(WsConn) R, opts WsOpts, reaper AlPid[WsReaperMsg]) AlSym {
+	rdTmo := wsoptsReadTimeoutMs(opts)
+	tlsConn := tls.acrTlsAcceptFd(
+		cfd,
+		certDer,
+		privSeed,
+		func() any { if (rdTmo > 0) { return rdTmo }; return 15000 }(),
+	)
+	if (tlsConn == nil) {
+		send(reaper, WsReaperClosed{Cpid: self()})
+		return alSym("bad-handshake")
+	} else {
+		wsConn := wssUpgradeImpl(tlsConn, opts, self())
+		if (wsConn == nil) {
+			send(reaper, WsReaperClosed{Cpid: self()})
+			return alSym("bad-upgrade")
+		} else {
+			send(
+				reaper,
+				WsReaperTrack{Cpid: self(), Writer: wsconnWriter(wsConn), Reader: wsconnReader(wsConn)},
+			)
+			handler(wsConn)
+			acrWsClose(wsConn, 1000, "")
+			send(reaper, WsReaperClosed{Cpid: self()})
+			return alSym("ok")
+		}
+	}
+}
+
+// WSS reaper: takes ownership of each accepted socket before its handshake, spawns its connection
+// actor, and closes sockets / kills helpers of crashed or (on stop) still-running connections.
+// local
+// !caps: (!io !fs-ro !actors !e)
+func wssReaperLoop[R any](certDer string, privSeed string, handler func(WsConn) R, opts WsOpts, reaperSelf AlPid[WsReaperMsg], active map[AlPid[WsConnReply]]WsConnTrack) AlSym {
+	__xar_msg := alRecv() // recv-match
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		cpid := alHead(alTail(__xar_msg))
+		_ = cpid
+		reason := alHead(alTail(alTail(__xar_msg)))
+		_ = reason
+		if (alTruthy(pidp(cpid)) && alHas(active, cpid)) {
+			if (!(alEq(reason, alSym("normal")))) {
+				wsReaperCleanup(alGet(active, cpid))
+			}
+			return wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, alDel(active, cpid))
+		} else {
+			return wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, active)
+		}
+	}
+	if __xar_v, ok := __xar_msg.(WsReaperAccept); ok {
+		cfd := __xar_v.Cfd
+		_ = cfd
+		cpid := spawn(
+			func() any {
+				return wssConnActor(cfd, certDer, privSeed, handler, opts, reaperSelf)
+			},
+			nil,
+		)
+		monitor(cpid)
+		return wssReaperLoop(
+			certDer,
+			privSeed,
+			handler,
+			opts,
+			reaperSelf,
+			alPut(active, cpid, makeWsconntrack(cfd, nil, nil)),
+		)
+	}
+	if __xar_v, ok := __xar_msg.(WsReaperTrack); ok {
+		cpid := __xar_v.Cpid
+		_ = cpid
+		writer := __xar_v.Writer
+		_ = writer
+		reader := __xar_v.Reader
+		_ = reader
+		if alHas(active, cpid) {
+			tr := alGet(active, cpid)
+			return wssReaperLoop(
+				certDer,
+				privSeed,
+				handler,
+				opts,
+				reaperSelf,
+				alPut(active, cpid, makeWsconntrack(wsconntrackCfd(tr), writer, reader)),
+			)
+		} else {
+			return wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, active)
+		}
+	}
+	if __xar_v, ok := __xar_msg.(WsReaperClosed); ok {
+		cpid := __xar_v.Cpid
+		_ = cpid
+		return wssReaperLoop(
+			certDer,
+			privSeed,
+			handler,
+			opts,
+			reaperSelf,
+			func() any { if alHas(active, cpid) { return alDel(active, cpid) }; return active }(),
+		)
+	}
+	if __xar_v, ok := __xar_msg.(WsReaperStop); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		{
+			pending := wsReaperKillAll(
+				active,
+				mapKeys(active),
+				makeWspendingdowns(map[any]any{}, map[any]any{}, map[any]any{}),
+			)
+			wsReaperAwaitDowns(pending, (sysTimeNs() + 2000000000))
+		}
+		send(replyTo, WsReaperStopped{From: reaperSelf})
+		return alSym("stopped")
+	}
+	return wssReaperLoop(certDer, privSeed, handler, opts, reaperSelf, active)
+}
+
+// Start a supervised green-actor WSS server on port (0 = ephemeral) with custom WsOpts. The accept loop
+// only accepts raw TCP (polling every accept-poll-ms); each TLS handshake runs in its own actor, bounded
+// by read-timeout-ms (15 s when <= 0). TLS record writes use acr_tls's fixed per-record write timeout.
+// !caps: (!io !fs-ro !actors !dyn !e)
+func acrWssServeOpts[R any](port int64, certDer string, privSeed string, handler func(WsConn) R, opts WsOpts) *WsServer {
+	lp := net.acrTcpListenOpt(port)
+	if (lp == nil) {
+		return nil
+	} else {
+		lfd := alHead(lp)
+		boundPort := alTail(lp)
+		pollMs := wsoptsAcceptPollMs(opts)
+		reaper := spawn(
+			func() any {
+				return wssReaperLoop(certDer, privSeed, handler, opts, self(), map[any]any{})
+			},
+			nil,
+		)
+		specs := []any{[]any{alSym("wss-listener"), wsAcceptLoop, []any{lfd, reaper, pollMs}}}
+		var supPid AlPid[WsSupCmd] = sup.startSupervisorOpts(alSym("one-for-one"), specs, 100, 60)
+		_ready := func() any {
+			__xar_msg := alRecvTimeout(5000) // recv-match
+			if __xar_msg == nil {
+				return alSym("timeout")
+			} else {
+				__xar_m := alAt(__xar_msg, 1)
+				if (alIsPair(__xar_m) &&
+					(alHead(__xar_m) == alSym("sup-ready")) &&
+					(alIsPair(alTail(__xar_m)) &&
+						(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+					p := alHead(alTail(__xar_m))
+					_ = p
+					if alEqual(p, supPid) {
+						return alSym("ok")
+					}
+				}
+				return nil
+			}
+		}()
+		return makeWsserver(lfd, boundPort, supPid, reaper)
+	}
+}
+
+// Start a supervised green-actor WSS server on port (0 = ephemeral) with default WsOpts.
+// !caps: (!io !fs-ro !actors !dyn !e)
+func acrWssServe[R any](port int64, certDer string, privSeed string, handler func(WsConn) R) *WsServer {
+	return acrWssServeOpts(port, certDer, privSeed, handler, acrWsDefaultOpts())
 }
 

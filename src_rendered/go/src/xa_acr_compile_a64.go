@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 42 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 44 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -116,18 +116,6 @@ func xaAcrA64StartsWithP(s any, pfx any) any {
 	return alAnd(stringp(s), func() any { return stringEqAt(s, 0, pfx) })
 }
 
-// Look up a statically named handwritten ASM root entry (name ptypes rtypes) in roots, or nil.
-// local
-func xaAcrA64AsmRoot(roots any, name any) any {
-	if (roots == nil) {
-		return nil
-	} else if alEqual(name, alHead(alHead(roots))) {
-		return alHead(roots)
-	} else {
-		return xaAcrA64AsmRoot(alTail(roots), name)
-	}
-}
-
 // Verify lowered SSA argument types match the exact expected native ABI parameter types.
 // local
 func xaAcrA64AsmArgsMatch(args any, types any, table any) any {
@@ -142,10 +130,10 @@ func xaAcrA64AsmArgsMatch(args any, types any, table any) any {
 	}
 }
 
-// Check a lowered call or tailcall against declared handwritten ASM root signatures.
+// Check a lowered call or tailcall against the indexed handwritten ASM root signature map.
 // local
-func xaAcrA64AsmSigOk(args any, rets any, table any, roots any) any {
-	root := xaAcrA64AsmRoot(roots, xaAirVCalleeName(args))
+func xaAcrA64AsmSigOk(args any, rets any, table any, rootsM any) any {
+	root := xaSbGetVal(xaAirVCalleeName(args), rootsM)
 	return alOr(
 		(root == nil),
 		func() any {
@@ -161,24 +149,24 @@ func xaAcrA64AsmSigOk(args any, rets any, table any, roots any) any {
 
 // Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
 // local
-func xaAcrA64CheckAsmInsts(is any, i any, n any, table any, roots any) any {
+func xaAcrA64CheckAsmInsts(is any, i any, n any, table any, rootsM any) any {
 	if (i >= n) {
 		return true
 	} else {
 		ins := xaAirVInstAt(is, i)
 		op := xaAirInstOp(ins)
 		if (alTruthy(xaAirVAnyCallOpP(op)) &&
-			(!(alTruthy(xaAcrA64AsmSigOk(xaAirInstArgs(ins), xaAcrParamTypes(xaAirInstDsts(ins), nil), table, roots))))) {
+			(!(alTruthy(xaAcrA64AsmSigOk(xaAirInstArgs(ins), xaAcrParamTypes(xaAirInstDsts(ins), nil), table, rootsM))))) {
 			panic(alCat("acr-compile-a64: ASM call signature mismatch: ", xaAirVCalleeName(xaAirInstArgs(ins))))
 		} else {
-			return xaAcrA64CheckAsmInsts(is, alWrap((i + 1)), n, table, roots)
+			return xaAcrA64CheckAsmInsts(is, alWrap((i + 1)), n, table, rootsM)
 		}
 	}
 }
 
 // Walk all blocks and tailcall terminators of one AIR-L function to verify ASM root signatures.
 // local
-func xaAcrA64CheckAsmBlocks(bs any, i any, n any, table any, rets any, roots any) any {
+func xaAcrA64CheckAsmBlocks(bs any, i any, n any, table any, rets any, rootsM any) any {
 	if (i >= n) {
 		return true
 	} else {
@@ -186,27 +174,33 @@ func xaAcrA64CheckAsmBlocks(bs any, i any, n any, table any, rets any, roots any
 		is := xaAirBlkInsts(b)
 		term := xaAirBlkTerm(b)
 		op := xaAirTermOp(term)
-		xaAcrA64CheckAsmInsts(is, 0, xaAirVNinsts(is), table, roots)
+		xaAcrA64CheckAsmInsts(is, 0, xaAirVNinsts(is), table, rootsM)
 		if ((alEqual(op, "tailcall.rt") || alEqual(op, "tailcall") || alEqual(op, "tailcall.u")) &&
-			(!(alTruthy(xaAcrA64AsmSigOk(xaAirTermArgs(term), rets, table, roots))))) {
+			(!(alTruthy(xaAcrA64AsmSigOk(xaAirTermArgs(term), rets, table, rootsM))))) {
 			panic(alCat("acr-compile-a64: ASM tailcall signature mismatch: ", xaAirVCalleeName(xaAirTermArgs(term))))
 		} else {
-			return xaAcrA64CheckAsmBlocks(bs, alWrap((i + 1)), n, table, rets, roots)
+			return xaAcrA64CheckAsmBlocks(bs, alWrap((i + 1)), n, table, rets, rootsM)
 		}
+	}
+}
+
+// Walk every lowered optional runtime routine against the indexed handwritten ASM root map.
+// local
+func xaAcrA64CheckAsmCallsM(fs any, rootsM any) any {
+	if (fs == nil) {
+		return true
+	} else {
+		f := alHead(fs)
+		bs := xaAirFnBlocks(f)
+		xaAcrA64CheckAsmBlocks(bs, 0, xaAirVNblks(bs), xaAirFnValtbl(f), xaAirFnRets(f), rootsM)
+		return xaAcrA64CheckAsmCallsM(alTail(fs), rootsM)
 	}
 }
 
 // Check every lowered optional runtime routine against declared handwritten ASM root signatures.
 // local
 func xaAcrA64CheckAsmCalls(fs any, roots any) any {
-	if (fs == nil) {
-		return true
-	} else {
-		f := alHead(fs)
-		bs := xaAirFnBlocks(f)
-		xaAcrA64CheckAsmBlocks(bs, 0, xaAirVNblks(bs), xaAirFnValtbl(f), xaAirFnRets(f), roots)
-		return xaAcrA64CheckAsmCalls(alTail(fs), roots)
-	}
+	return xaAcrA64CheckAsmCallsM(fs, xaAcrIndexAsmRoots(roots, map[any]any{}))
 }
 
 // Scan an AArch64 IR instruction list for all (lbl name) definitions, failing closed on duplicates
@@ -356,15 +350,33 @@ func xaAcrA64MkRaw(bid any, icnt any, pollP any, tkind any, targ any, fallP any,
 	return []any{bid, icnt, pollP, tkind, targ, fallP, lblsRev}
 }
 
-// Partition compiled AArch64 IR into machine basic blocks, splitting immediately after every
-// `(bl "rt_acr_poll")` so every intra-procedural poll-free path is exact.
+// Record any address-taken label operand from one non-terminating AArch64 instruction into refs.
 // local
-func xaAcrA64CfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap any, rawAcc any) any {
+func xaAcrA64AddAddrRef(op any, ins any, refs any) any {
+	if (alEq(op, alSym("adr-lbl")) || alEq(op, alSym("adr-lbl-add")) || alEq(op, alSym("adr-ldr-x"))) {
+		return xaSbPut(nth(2, ins), true, refs)
+	} else if alEq(op, alSym("adr-str-x")) {
+		return xaSbPut(nth(3, ins), true, refs)
+	} else if (alEq(op, alSym("u64-lbl")) || alEq(op, alSym("addr"))) {
+		return xaSbPut(nth(1, ins), true, refs)
+	} else {
+		return refs
+	}
+}
+
+// Partition compiled AArch64 IR into machine basic blocks while simultaneously collecting address-taken
+// label refs in one pass, splitting immediately after every `(bl "rt_acr_poll")`.
+// local
+func xaAcrA64CfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap any, rawAcc any, refs any) any {
 	if (xs == nil) {
 		if ((icnt > 0) || (!(lblsRev == nil))) {
-			return alCons(reverse(alCons(xaAcrA64MkRaw(bid, icnt, nil, alSym("none"), nil, nil, lblsRev), rawAcc)), lblMap)
+			return []any{
+				reverse(alCons(xaAcrA64MkRaw(bid, icnt, nil, alSym("none"), nil, nil, lblsRev), rawAcc)),
+				lblMap,
+				refs,
+			}
 		} else {
-			return alCons(reverse(rawAcc), lblMap)
+			return []any{reverse(rawAcc), lblMap, refs}
 		}
 	} else {
 		ins := alHead(xs)
@@ -383,24 +395,35 @@ func xaAcrA64CfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap an
 					[]any{lbl},
 					xaSbPut(lbl, nbid, lblMap),
 					alCons(blk, rawAcc),
+					refs,
 				)
 			} else {
-				return xaAcrA64CfgSplit(rest, bid, 0, nil, alCons(lbl, lblsRev), xaSbPut(lbl, bid, lblMap), rawAcc)
+				return xaAcrA64CfgSplit(
+					rest,
+					bid,
+					0,
+					nil,
+					alCons(lbl, lblsRev),
+					xaSbPut(lbl, bid, lblMap),
+					rawAcc,
+					refs,
+				)
 			}
 		} else if alEq(op, alSym("bl")) {
 			tgt := nth(1, ins)
 			nic := alWrap((icnt + 1))
+			refs1 := xaSbPut(nth(1, ins), true, refs)
 			if alEqual(tgt, "rt_acr_poll") {
 				blk := xaAcrA64MkRaw(bid, nic, true, alSym("poll"), nil, nil, lblsRev)
-				return xaAcrA64CfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+				return xaAcrA64CfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), refs1)
 			} else if alTruthy(xaAcrA64KnownTrapP(tgt)) {
 				hasBrk := (pairp(rest) && pairp(alHead(rest)) && alEq(alHead(alHead(rest)), alSym("brk")))
 				rest1 := func() any { if alTruthy(hasBrk) { return alTail(rest) }; return rest }()
 				nic1 := func() any { if alTruthy(hasBrk) { return alWrap((nic + 1)) }; return nic }()
 				blk := xaAcrA64MkRaw(bid, nic1, nil, alSym("trap"), tgt, nil, lblsRev)
-				return xaAcrA64CfgSplit(rest1, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+				return xaAcrA64CfgSplit(rest1, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), refs1)
 			} else {
-				return xaAcrA64CfgSplit(rest, bid, nic, nil, lblsRev, lblMap, rawAcc)
+				return xaAcrA64CfgSplit(rest, bid, nic, nil, lblsRev, lblMap, rawAcc, refs1)
 			}
 		} else if (alEq(op, alSym("bcond")) ||
 			alEq(op, alSym("bcond-far")) ||
@@ -409,22 +432,22 @@ func xaAcrA64CfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap an
 			alEq(op, alSym("cbz-far")) ||
 			alEq(op, alSym("cbnz-far"))) {
 			blk := xaAcrA64MkRaw(bid, alWrap((icnt + 1)), nil, alSym("jcc"), nth(2, ins), true, lblsRev)
-			return xaAcrA64CfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+			return xaAcrA64CfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), refs)
 		} else if (alEq(op, alSym("tbz")) ||
 			alEq(op, alSym("tbnz")) ||
 			alEq(op, alSym("tbz-far")) ||
 			alEq(op, alSym("tbnz-far"))) {
 			blk := xaAcrA64MkRaw(bid, alWrap((icnt + 1)), nil, alSym("jcc"), nth(3, ins), true, lblsRev)
-			return xaAcrA64CfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+			return xaAcrA64CfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), refs)
 		} else if (alEq(op, alSym("b")) || alEq(op, alSym("b-far"))) {
 			blk := xaAcrA64MkRaw(bid, alWrap((icnt + 1)), nil, alSym("jmp"), nth(1, ins), nil, lblsRev)
-			return xaAcrA64CfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+			return xaAcrA64CfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), refs)
 		} else if alEq(op, alSym("ret")) {
 			blk := xaAcrA64MkRaw(bid, alWrap((icnt + 1)), nil, alSym("ret"), nil, nil, lblsRev)
-			return xaAcrA64CfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+			return xaAcrA64CfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), refs)
 		} else if alEq(op, alSym("brk")) {
 			blk := xaAcrA64MkRaw(bid, alWrap((icnt + 1)), nil, alSym("trap"), "brk", nil, lblsRev)
-			return xaAcrA64CfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+			return xaAcrA64CfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), refs)
 		} else if alEq(op, alSym("br")) {
 			r := nth(1, ins)
 			isJtbl := (pairp(jst) && alEq(nth(0, jst), alSym("loaded")) && (nth(1, jst) == r))
@@ -437,7 +460,7 @@ func xaAcrA64CfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap an
 				nil,
 				lblsRev,
 			)
-			return xaAcrA64CfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+			return xaAcrA64CfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc), refs)
 		} else {
 			return xaAcrA64CfgSplit(
 				rest,
@@ -447,6 +470,7 @@ func xaAcrA64CfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap an
 				lblsRev,
 				lblMap,
 				rawAcc,
+				xaAcrA64AddAddrRef(op, ins, refs),
 			)
 		}
 	}
@@ -633,28 +657,6 @@ func xaAcrA64LblsGlobalP(lbls any) any {
 	}
 }
 
-// Collect AArch64 address-taken labels over every instruction, dead blocks included: the label operand of
-// adr-lbl/adr-lbl-add/adr-ldr-x (2), adr-str-x (3), and u64-lbl/addr/bl (1). A catch frame's handler adr makes
-// its landing pad enterable by runtime unwind; branch targets are CFG edges, not entries.
-// local
-func xaAcrA64AddrRefs(xs any, refs any) any {
-	if (xs == nil) {
-		return refs
-	} else {
-		ins := alHead(xs)
-		op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
-		if (alEq(op, alSym("adr-lbl")) || alEq(op, alSym("adr-lbl-add")) || alEq(op, alSym("adr-ldr-x"))) {
-			return xaAcrA64AddrRefs(alTail(xs), xaSbPut(nth(2, ins), true, refs))
-		} else if alEq(op, alSym("adr-str-x")) {
-			return xaAcrA64AddrRefs(alTail(xs), xaSbPut(nth(3, ins), true, refs))
-		} else if (alEq(op, alSym("u64-lbl")) || alEq(op, alSym("addr")) || alEq(op, alSym("bl"))) {
-			return xaAcrA64AddrRefs(alTail(xs), xaSbPut(nth(1, ins), true, refs))
-		} else {
-			return xaAcrA64AddrRefs(alTail(xs), refs)
-		}
-	}
-}
-
 // True iff any label in lbls is in the address-taken label set refs.
 // local
 func xaAcrA64LblsInRefsP(lbls any, refs any) any {
@@ -717,9 +719,10 @@ func xaAcrVerifyPostRaCfgA64Opts(fnName any, irList any, jtblMap any) any {
 	if (irList == nil) {
 		panic(alCat("acr-cfg-a64: empty IR for ", fnName))
 	} else {
-		sr := xaAcrA64CfgSplit(irList, 0, 0, nil, nil, map[any]any{}, nil)
-		rawBlks := alHead(sr)
-		lblMap := alTail(sr)
+		sr := xaAcrA64CfgSplit(irList, 0, 0, nil, nil, map[any]any{}, nil, map[any]any{})
+		rawBlks := nth(0, sr)
+		lblMap := nth(1, sr)
+		addrRefs := nth(2, sr)
 		rawVec := xaAirListToVec(rawBlks)
 		nb := alLen(rawVec)
 		if (nb <= 0) {
@@ -729,7 +732,7 @@ func xaAcrVerifyPostRaCfgA64Opts(fnName any, irList any, jtblMap any) any {
 			icntV := nth(0, rr)
 			succsV := nth(1, rr)
 			extV := nth(2, rr)
-			roots := xaAcrA64CollectRoots(rawVec, 0, nb, xaAcrA64AddrRefs(irList, map[any]any{}), nil)
+			roots := xaAcrA64CollectRoots(rawVec, 0, nb, addrRefs, nil)
 			_e := xaAcrA64CheckEntryTail(roots, map[any]any{}, succsV, extV, fnName)
 			mx := xaAcrCfgAllPaths(
 				0,
@@ -879,17 +882,17 @@ func xaAcrA64VerifyUserIr(fname any, irList any, jtblMap any, preemptP any) any 
 	}
 }
 
-// Compile a list of user AIR-L functions to AArch64 IR via stock xa-be-a64-compile-fn-with-tgt,
+// Compile a list of user AIR-L functions to AArch64 IR via stock xa-be-a64-compile-fn-with-tgt-sv,
 // verify post-RA CFG when preempt-p is truthy, track the max frame size, and stream into one chunk.
 // local
-func xaAcrA64CompileUserLoop(funcs any, fnLblMap any, dataMap any, cmod any, preemptP any, target any, sst any, mf any) any {
+func xaAcrA64CompileUserLoop(funcs any, fnLblMap any, dataMap any, cmod any, preemptP any, target any, sst any, mf any, svM any) any {
 	if (funcs == nil) {
 		return []any{xaBeA64StreamFinishChunk(sst), cmod, mf}
 	} else {
 		afn := alHead(funcs)
 		fname := xaAirFnName(afn)
 		oldData := xaCmodXcmdata(cmod)
-		res := xaBeA64CompileFnWithTgt(afn, fnLblMap, dataMap, cmod, nil, nil, target)
+		res := xaBeA64CompileFnWithTgtSv(afn, fnLblMap, dataMap, cmod, nil, nil, target, svM)
 		if alTruthy(xaAirErrP(res)) {
 			panic(alTail(res))
 		} else {
@@ -907,28 +910,110 @@ func xaAcrA64CompileUserLoop(funcs any, fnLblMap any, dataMap any, cmod any, pre
 				target,
 				xaBeA64StreamAddFnIr(irList, 0, sst),
 				xaAcrA64MaxFrame(mf, irList),
+				svM,
 			)
 		}
 	}
 }
 
-// Compile a possibly empty list of user AIR-L functions into (list chunks cmod max-frame-bytes).
+// Parallel AArch64 ACR user codegen worker: compiles, post-RA verifies, tracks max frame, and packs one chunk.
+func xaAcrA64ParCompileUserChunk(task any) any {
+	baseId := nth(0, task)
+	chunkFuncs := nth(1, task)
+	cmod := nth(2, task)
+	fnLblMap := nth(3, task)
+	dataMap := nth(4, task)
+	preemptP := nth(5, task)
+	svM := nth(6, task)
+	m0 := xaBeA64CmodChunkInit(cmod, baseId)
+	r := xaAcrA64CompileUserLoop(
+		chunkFuncs,
+		fnLblMap,
+		dataMap,
+		m0,
+		preemptP,
+		xaAirRaTargetA64(),
+		xaBeA64StreamNew(0, nil),
+		0,
+		svM,
+	)
+	return xaAirOk(r)
+}
+
+// Fold the maximum frame byte claim across all parallel AArch64 worker chunk results.
 // local
-func xaAcrA64CompileUserChunks(funcs any, fnLblMap any, dataMap any, cmod any, preemptP any, target any, mf any) any {
+func xaAcrA64FoldChunkMf(resVec any, i any, n any, mf any) any {
+	if (i >= n) {
+		return mf
+	} else {
+		cr := alAt(resVec, i)
+		if alTruthy(xaAirErrP(cr)) {
+			panic(alTail(cr))
+		} else {
+			cmf := nth(2, alTail(cr))
+			return xaAcrA64FoldChunkMf(
+				resVec,
+				alWrap((i + 1)),
+				n,
+				func() any { if (cmf > mf) { return cmf }; return mf }(),
+			)
+		}
+	}
+}
+
+// Compile a possibly empty list of user AIR-L functions into (list chunks cmod max-frame-bytes),
+// parallelizing across pmap-vec workers when >= 16 functions exist.
+// local
+func xaAcrA64CompileUserChunks(funcs any, fnLblMap any, dataMap any, cmod any, preemptP any, target any, mf any, svM any) any {
 	if (funcs == nil) {
 		return []any{nil, cmod, mf}
 	} else {
-		r := xaAcrA64CompileUserLoop(
-			funcs,
-			fnLblMap,
-			dataMap,
-			cmod,
-			preemptP,
-			target,
-			xaBeA64StreamNew(0, nil),
-			mf,
-		)
-		return []any{[]any{nth(0, r)}, nth(1, r), nth(2, r)}
+		nfuncs := xaListLen(funcs)
+		if ((nfuncs >= 16) && (xaCmodSandboxP(cmod) == nil)) {
+			nworkers := func() any { if (nfuncs >= 24) { return 8 }; return 4 }()
+			cmodw := xaAirStripCmodWorker(cmod, xaCmodXcmprof(cmod))
+			id0 := xaCmodXcmid(cmod)
+			idStep := 10000000
+			tasks := xaAirSplitChunksRr(funcs, nworkers, id0, idStep, cmodw, fnLblMap, dataMap, preemptP, svM)
+			resVec := pmapVec(xaAcrA64ParCompileUserChunk, tasks)
+			mf1 := xaAcrA64FoldChunkMf(resVec, 0, nworkers, mf)
+			newId := (id0 + ((nworkers + 1) * idStep))
+			mres := xaBeA64ParMergePackedRes(
+				resVec,
+				0,
+				nworkers,
+				cmod,
+				newId,
+				nil,
+				xaCmodXcmsyms(cmod),
+				xaCmodXcmsymord(cmod),
+				xaCmodXcmstrs(cmod),
+				xaCmodXcmstrord(cmod),
+				xaCmodXcmbigs(cmod),
+				xaCmodXcmbigord(cmod),
+				xaCmodXcmquos(cmod),
+				xaCmodXcmdata(cmod),
+			)
+			if alTruthy(xaAirErrP(mres)) {
+				panic(alTail(mres))
+			} else {
+				pl := alTail(mres)
+				return []any{nth(0, pl), nth(1, pl), mf1}
+			}
+		} else {
+			r := xaAcrA64CompileUserLoop(
+				funcs,
+				fnLblMap,
+				dataMap,
+				cmod,
+				preemptP,
+				target,
+				xaBeA64StreamNew(0, nil),
+				mf,
+				svM,
+			)
+			return []any{[]any{nth(0, r)}, nth(1, r), nth(2, r)}
+		}
 	}
 }
 
@@ -965,10 +1050,17 @@ func xaAcrCompileUserFormsA64(forms any, o2P any, preemptP any) any {
 		} else {
 			vv := alTail(vr)
 			optData := nth(0, vv)
-			optRforms := nth(1, vv)
+			optRforms0 := nth(1, vv)
 			optSigs := nth(2, vv)
 			optLbls := nth(3, vv)
-			dataNorm := nth(5, vv)
+			dataNorm0 := nth(5, vv)
+			userLfuncs := xaAirModFuncs(lmod1)
+			uRefs0 := xaAirRtShakeScanModFns(userLfuncs, nil)
+			optUserRefs := func() any { if (bcloRefs1 == nil) { return uRefs0 }; return xaRevPrepend(bcloRefs1, uRefs0) }()
+			asmOptRefs := xaAcrScanA64AsmRefs(a64AsmIr, nil)
+			shaken := xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, "aarch64")
+			optRforms := nth(0, shaken)
+			dataNorm := nth(1, shaken)
 			mergedSigs := xaAcrMergeMap(optSigs, nth(2, stockRaw))
 			mergedLbls := xaAcrMergeMap(optLbls, nth(3, stockRaw))
 			optFns0 := xaAirRtLowerRoutines(optRforms, "aarch64", mergedSigs)
@@ -979,21 +1071,29 @@ func xaAcrCompileUserFormsA64(forms any, o2P any, preemptP any) any {
 			if (nth(0, ver) == nil) {
 				panic(alCat("acr-compile-a64: optional AIR verification failed: ", xaBeA64JoinErrs(nth(1, ver))))
 			} else {
-				userLfuncs := xaAirModFuncs(lmod1)
 				cmod0p := xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b)
 				fSp := xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmod0p), nil, nil)
 				raTgt := xaAirRaTargetA64()
-				uPr := xaAcrA64CompileUserChunks(alHead(fSp), fnLblMap, dataMap, cmod0p, preemptP, raTgt, 0)
+				svM := xaBeA64ComputeSvLbls(userLfuncs, fnLblMap)
+				uPr := xaAcrA64CompileUserChunks(alHead(fSp), fnLblMap, dataMap, cmod0p, preemptP, raTgt, 0, svM)
 				uChunks := nth(0, uPr)
 				cmod0c1 := nth(1, uPr)
-				tPr := xaAcrA64CompileUserChunks(alTail(fSp), fnLblMap, dataMap, cmod0c1, preemptP, raTgt, nth(2, uPr))
+				tPr := xaAcrA64CompileUserChunks(
+					alTail(fSp),
+					fnLblMap,
+					dataMap,
+					cmod0c1,
+					preemptP,
+					raTgt,
+					nth(2, uPr),
+					svM,
+				)
 				topChunks := nth(0, tPr)
 				cmod0c := nth(1, tPr)
 				mf := nth(2, tPr)
 				bcloTbl := xaAirRtBcloTable()
 				bcloRefs2 := xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(optLmod, cmod0c))
 				bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs2, bcloTbl, nil)
-				uRefs0 := xaAirRtShakeScanModFns(userLfuncs, nil)
 				uRefs1 := xaAirRtShakeScanModFns(optFns, uRefs0)
 				asmRefs := xaAcrRtStockAsmRefs()
 				uRefs := func() any { if (asmRefs == nil) { return uRefs1 }; return xaAppendFast(asmRefs, uRefs1) }()
