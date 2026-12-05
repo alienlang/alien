@@ -414,15 +414,16 @@
          (a10 (xa-obj-wasm-section 10 (xa-obj-wasm-enc-code funcs (xa-obj-wasm-uleb (xa-obj-wasm-len funcs) nil))
                 (not (null funcs)) a9))
          (a11 (xa-obj-wasm-section 11 (xa-obj-wasm-enc-datas datas (xa-obj-wasm-uleb (xa-obj-wasm-len datas) nil))
-                (not (null datas)) a10))
-         (a12 (if (null names)
-                a11
-                (let* ((sub (xa-obj-wasm-enc-fnames names 0 (xa-obj-wasm-uleb (xa-obj-wasm-len names) nil)))
-                       (sub1 (xa-obj-wasm-bs (reverse sub) (xa-obj-wasm-uleb (xa-obj-wasm-len sub) (list 1))))
-                       (content (xa-obj-wasm-name "name" nil)))
-                  (xa-obj-wasm-section 0 (xa-obj-wasm-bs (reverse sub1) content) t a11))))
-         (a13 (xa-obj-wasm-enc-customs customs a12)))
-    (reverse a13)))
+                (not (null datas)) a10)))
+    (->>
+      (if (null names)
+        a11
+        (let* ((sub (xa-obj-wasm-enc-fnames names 0 (xa-obj-wasm-uleb (xa-obj-wasm-len names) nil)))
+               (sub1 (xa-obj-wasm-bs (reverse sub) (xa-obj-wasm-uleb (xa-obj-wasm-len sub) (list 1))))
+               (content (xa-obj-wasm-name "name" nil)))
+          (xa-obj-wasm-section 0 (xa-obj-wasm-bs (reverse sub1) content) t a11)))
+      (xa-obj-wasm-enc-customs customs)
+      reverse)))
 
 ;; Append custom sections (name, raw string payload).
 (def xa-obj-wasm-enc-customs (cs acc)
