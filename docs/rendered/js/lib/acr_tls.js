@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -113,7 +114,7 @@ function acr_tls__bytesCtEq(a, b) {
 // local
 /** @param {bigint} n @returns {string} */
 function acr_tls__numberToString(n) {
-  return String(n);
+  return al_str(n);
 }
 
 /** Lowercase one ASCII byte while leaving nonletters unchanged. */
@@ -817,7 +818,7 @@ function acr_tls__decimalToLe32(dec) {
 /** @param {string} input @returns {string} */
 function acr_tls__le32Decimal(input) {
   const radix = 18446744073709551616n;
-  return String((bytesU64At(input, 0n) + (radix * (bytesU64At(input, 8n) + (radix * (bytesU64At(input, 16n) + (radix * bytesU64At(input, 24n))))))));
+  return al_str((bytesU64At(input, 0n) + (radix * (bytesU64At(input, 8n) + (radix * (bytesU64At(input, 16n) + (radix * bytesU64At(input, 24n))))))));
 }
 
 /** Mask a fixnum to the low 32 bits. */
@@ -3827,7 +3828,7 @@ function acr_tls__ed25519Pubkey(seed) {
 // local
 /** @param {string} h @returns {string} */
 function acr_tls__edHashToScalar(h) {
-  return acr_tls__decimalToLe32(String(al_mod((al_int(acr_tls__le32Decimal(al_sub(h, 0n, 32n))) + (115792089237316195423570985008687907853269984665640564039457584007913129639936n * al_int(acr_tls__le32Decimal(al_sub(h, 32n, 64n))))), 7237005577332262213973186563042994240857116359379907606001950938285454250989n)));
+  return acr_tls__decimalToLe32(al_str(al_mod((al_int(acr_tls__le32Decimal(al_sub(h, 0n, 32n))) + (115792089237316195423570985008687907853269984665640564039457584007913129639936n * al_int(acr_tls__le32Decimal(al_sub(h, 32n, 64n))))), 7237005577332262213973186563042994240857116359379907606001950938285454250989n)));
 }
 
 /**
@@ -3849,7 +3850,7 @@ function acr_tls__ed25519Sign(seed, msg) {
     const rEnc = acr_tls__edEncodePoint(acr_tls__edScalarmult(rSc, btbl, true));
     const kHash = acr_tls__sha512((rEnc + pub + msg));
     const k = acr_tls__edHashToScalar(kHash);
-    const sv = acr_tls__decimalToLe32(String(al_mod((al_int(acr_tls__le32Decimal(rSc)) + (al_int(acr_tls__le32Decimal(k)) * al_int(acr_tls__le32Decimal(a)))), 7237005577332262213973186563042994240857116359379907606001950938285454250989n)));
+    const sv = acr_tls__decimalToLe32(al_str(al_mod((al_int(acr_tls__le32Decimal(rSc)) + (al_int(acr_tls__le32Decimal(k)) * al_int(acr_tls__le32Decimal(a)))), 7237005577332262213973186563042994240857116359379907606001950938285454250989n)));
     return (rEnc + sv);
   }
 }
@@ -3917,7 +3918,7 @@ function acr_tls__decimalMulByteLoop(s, i, carry, acc) {
     if ((carry === 0n)) {
       return acc;
     } else {
-      return (String(carry) + acc);
+      return (al_str(carry) + acc);
     }
   } else {
     const v = al_wrap((al_wrap((al_wrap((al_at(s, i) - 48n)) * 256n)) + carry));
@@ -3945,7 +3946,7 @@ function acr_tls__intStringToBeLoop(v, n, acc) {
     return bytesConcat(acc);
   } else {
     const number = al_int(v);
-    return acr_tls__intStringToBeLoop(String(al_div(number, 256n)), al_wrap((n - 1n)), cons(bytesByte(al_int(al_mod(number, 256n))), acc));
+    return acr_tls__intStringToBeLoop(al_str(al_div(number, 256n)), al_wrap((n - 1n)), cons(bytesByte(al_int(al_mod(number, 256n))), acc));
   }
 }
 
@@ -3957,7 +3958,7 @@ function acr_tls__intBitLength(v, n) {
   if ((number === 0n)) {
     return n;
   } else {
-    return acr_tls__intBitLength(String(al_div(number, 2n)), al_wrap((n + 1n)));
+    return acr_tls__intBitLength(al_str(al_div(number, 2n)), al_wrap((n + 1n)));
   }
 }
 
@@ -3972,7 +3973,7 @@ function acr_tls__modPowLoop(baseStr, expStr, mStr, accStr) {
   if ((exp === 0n)) {
     return accStr;
   } else {
-    return acr_tls__modPowLoop(String(al_mod((base * base), m)), String(al_div(exp, 2n)), mStr, String(((al_mod(exp, 2n) === 1n) ? al_mod((acc * base), m) : acc)));
+    return acr_tls__modPowLoop(al_str(al_mod((base * base), m)), al_str(al_div(exp, 2n)), mStr, al_str(((al_mod(exp, 2n) === 1n) ? al_mod((acc * base), m) : acc)));
   }
 }
 
@@ -4015,7 +4016,7 @@ function acr_tls__p256Double(p) {
     const nx = al_mod(((m * m) - (2n * s)), pp);
     const ny = al_mod(((m * al_mod((s - nx), pp)) - (8n * yyyy)), pp);
     const nz = al_mod((2n * (y * z)), pp);
-    return acr_tls__makeP256point(String(nx), String(ny), String(nz));
+    return acr_tls__makeP256point(al_str(nx), al_str(ny), al_str(nz));
   }
 }
 
@@ -4052,7 +4053,7 @@ function acr_tls__p256Add(p, q) {
       const nx = al_mod((((r * r) - hhh) - (2n * v)), pp);
       const ny = al_mod(((r * al_mod((v - nx), pp)) - (s1 * hhh)), pp);
       const nz = al_mod((h * (pz * qz)), pp);
-      return acr_tls__makeP256point(String(nx), String(ny), String(nz));
+      return acr_tls__makeP256point(al_str(nx), al_str(ny), al_str(nz));
     }
   }
 }
@@ -4065,7 +4066,7 @@ function acr_tls__p256MulLoop(kStr, p, acc) {
   if ((k === 0n)) {
     return acc;
   } else {
-    return acr_tls__p256MulLoop(String(al_div(k, 2n)), acr_tls__p256Double(p), ((al_mod(k, 2n) === 1n) ? acr_tls__p256Add(acc, p) : acc));
+    return acr_tls__p256MulLoop(al_str(al_div(k, 2n)), acr_tls__p256Double(p), ((al_mod(k, 2n) === 1n) ? acr_tls__p256Add(acc, p) : acc));
   }
 }
 
@@ -4074,9 +4075,9 @@ function acr_tls__p256MulLoop(kStr, p, acc) {
 /** @param {AcrTls__P256Point} p @returns {string} */
 function acr_tls__p256AffineX(p) {
   const pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951n;
-  const zi = al_int(acr_tls__modPowLoop(String(al_mod(al_int(acr_tls__p256pointZ(p)), pp)), String((pp - 2n)), String(pp), "1"));
+  const zi = al_int(acr_tls__modPowLoop(al_str(al_mod(al_int(acr_tls__p256pointZ(p)), pp)), al_str((pp - 2n)), al_str(pp), "1"));
   const zi2 = al_mod((zi * zi), pp);
-  return String(al_mod((al_int(acr_tls__p256pointX(p)) * zi2), pp));
+  return al_str(al_mod((al_int(acr_tls__p256pointX(p)) * zi2), pp));
 }
 
 /** Validate and decode an uncompressed SEC1 P-256 public point. */
@@ -4094,7 +4095,7 @@ function acr_tls__p256DecodePublic(wire) {
       (!(al_mod((y * y), pp) === al_mod(((((x * x) * x) - (3n * x)) + 41058363725152142129326129780047268409114441015993725554835256314039467401291n), pp))))) {
       return null;
     } else {
-      return acr_tls__makeP256point(String(x), String(y), "1");
+      return acr_tls__makeP256point(al_str(x), al_str(y), "1");
     }
   }
 }
@@ -4116,7 +4117,7 @@ function acr_tls__derPositiveInteger(s, off, end) {
       ((n > 1n) && (al_at(s, start) === 0n) && ((al_at(s, al_wrap((start + 1n))) & 128n) === 0n)))) {
       return null;
     } else {
-      return cons(String(al_int(acr_tls__beToDecimalLoop(al_sub(s, start, next), 0n, "0"))), next);
+      return cons(al_str(al_int(acr_tls__beToDecimalLoop(al_sub(s, start, next), 0n, "0"))), next);
     }
   }
 }
@@ -4159,7 +4160,7 @@ function acr_tls__ecdsaP256Verify(publicKey, msg, signature) {
     if (((r <= 0n) || (r >= pn) || (s <= 0n) || (s >= pn))) {
       return null;
     } else {
-      const w = al_int(acr_tls__modPowLoop(String(al_mod(s, pn)), String((pn - 2n)), String(pn), "1"));
+      const w = al_int(acr_tls__modPowLoop(al_str(al_mod(s, pn)), al_str((pn - 2n)), al_str(pn), "1"));
       const z = al_int(acr_tls__beToDecimalLoop(sha256(msg), 0n, "0"));
       const u1 = al_mod((z * w), pn);
       const u2 = al_mod((r * w), pn);
@@ -4168,7 +4169,7 @@ function acr_tls__ecdsaP256Verify(publicKey, msg, signature) {
         "36134250956749795798585127919587881956611106672985015071877198253568414405109",
         "1"
       );
-      const rpoint = acr_tls__p256Add(acr_tls__p256MulLoop(String(u1), g, acr_tls__p256Infinity()), acr_tls__p256MulLoop(String(u2), q, acr_tls__p256Infinity()));
+      const rpoint = acr_tls__p256Add(acr_tls__p256MulLoop(al_str(u1), g, acr_tls__p256Infinity()), acr_tls__p256MulLoop(al_str(u2), q, acr_tls__p256Infinity()));
       return (
         al_bool((!(al_int(acr_tls__p256pointZ(rpoint)) === 0n))) &&
         al_bool((al_mod(al_int(acr_tls__p256AffineX(rpoint)), pn) === r))
@@ -4223,7 +4224,7 @@ function acr_tls__p256MulBaseSecret(kb) {
       ? (k1 + pn)
       : k1
   );
-  return acr_tls__p256Ladder(acr_tls__intStringToBeLoop(String(k2), 33n, null), 255n, acr_tls__p256Generator(), acr_tls__p256Double(acr_tls__p256Generator()));
+  return acr_tls__p256Ladder(acr_tls__intStringToBeLoop(al_str(k2), 33n, null), 255n, acr_tls__p256Generator(), acr_tls__p256Double(acr_tls__p256Generator()));
 }
 
 /** Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point (p is the field prime). */
@@ -4231,10 +4232,10 @@ function acr_tls__p256MulBaseSecret(kb) {
 /** @param {AcrTls__P256Point} p @returns {string} */
 function acr_tls__p256EncodeAffine(p) {
   const pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951n;
-  const zi = al_int(acr_tls__modPowLoop(String(al_mod(al_int(acr_tls__p256pointZ(p)), pp)), String((pp - 2n)), String(pp), "1"));
+  const zi = al_int(acr_tls__modPowLoop(al_str(al_mod(al_int(acr_tls__p256pointZ(p)), pp)), al_str((pp - 2n)), al_str(pp), "1"));
   const zi2 = al_mod((zi * zi), pp);
   const zi3 = al_mod((zi2 * zi), pp);
-  return (bytesByte(4n) + acr_tls__intStringToBeLoop(String(al_mod((al_int(acr_tls__p256pointX(p)) * zi2), pp)), 32n, null) + acr_tls__intStringToBeLoop(String(al_mod((al_int(acr_tls__p256pointY(p)) * zi3), pp)), 32n, null));
+  return (bytesByte(4n) + acr_tls__intStringToBeLoop(al_str(al_mod((al_int(acr_tls__p256pointX(p)) * zi2), pp)), 32n, null) + acr_tls__intStringToBeLoop(al_str(al_mod((al_int(acr_tls__p256pointY(p)) * zi3), pp)), 32n, null));
 }
 
 /** A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n. */
@@ -4286,11 +4287,11 @@ function acr_tls__ecdsaP256SignWith(dBytes, zBytes, kb) {
   const z = al_int(acr_tls__beToDecimalLoop(zBytes, 0n, "0"));
   const k = al_int(acr_tls__beToDecimalLoop(kb, 0n, "0"));
   const r = al_mod(al_int(acr_tls__p256AffineX(acr_tls__p256MulBaseSecret(kb))), pn);
-  const s = al_mod((al_int(acr_tls__modPowLoop(String(al_mod(k, pn)), String((pn - 2n)), String(pn), "1")) * (z + (r * d))), pn);
+  const s = al_mod((al_int(acr_tls__modPowLoop(al_str(al_mod(k, pn)), al_str((pn - 2n)), al_str(pn), "1")) * (z + (r * d))), pn);
   if (((r === 0n) || (s === 0n))) {
     return null;
   } else {
-    return acr_tls__derSeq((acr_tls__derUint32Bytes(acr_tls__intStringToBeLoop(String(r), 32n, null), 0n) + acr_tls__derUint32Bytes(acr_tls__intStringToBeLoop(String(s), 32n, null), 0n)));
+    return acr_tls__derSeq((acr_tls__derUint32Bytes(acr_tls__intStringToBeLoop(al_str(r), 32n, null), 0n) + acr_tls__derUint32Bytes(acr_tls__intStringToBeLoop(al_str(s), 32n, null), 0n)));
   }
 }
 
@@ -4324,7 +4325,7 @@ function acr_tls__ecdsaP256Sign(privateKey, msg) {
   if ((!al_truthy(acr_tls__p256ScalarOk(privateKey)))) {
     return null;
   } else {
-    const h1 = acr_tls__intStringToBeLoop(String(al_mod(al_int(acr_tls__beToDecimalLoop(sha256(msg), 0n, "0")), 115792089210356248762697446949407573529996955224135760342422259061068512044369n)), 32n, null);
+    const h1 = acr_tls__intStringToBeLoop(al_str(al_mod(al_int(acr_tls__beToDecimalLoop(sha256(msg), 0n, "0")), 115792089210356248762697446949407573529996955224135760342422259061068512044369n)), 32n, null);
     const one = bytesU64(72340172838076673n);
     const v0 = (one + one + one + one);
     const k1 = hmacSha256(acr_tls__zeroBytes(32n), (v0 + bytesByte(0n) + privateKey + h1));
@@ -4595,7 +4596,7 @@ function acr_tls__rsaRecover(modulus, exponent, signature) {
     (!((al_at(modulus, 0n) & 128n) === 128n)))) {
     return null;
   } else {
-    return acr_tls__intStringToBeLoop(acr_tls__modPowLoop(String(al_mod(s, n)), String(exponent), String(n), "1"), k, null);
+    return acr_tls__intStringToBeLoop(acr_tls__modPowLoop(al_str(al_mod(s, n)), al_str(exponent), al_str(n), "1"), k, null);
   }
 }
 
@@ -6810,7 +6811,7 @@ function acr_tls__x509SanLoop(buf, off, end, dnsAcc, ipAcc) {
       const n = al_wrap((nth(2n, name) - nth(1n, name)));
       if ((n === 4n)) {
         return acr_tls__x509SanLoop(buf, nth(3n, name), end, dnsAcc, cons(
-          (String(al_at(buf, nth(1n, name))) + "." + String(al_at(buf, al_wrap((nth(1n, name) + 1n)))) + "." + String(al_at(buf, al_wrap((nth(1n, name) + 2n)))) + "." + String(al_at(buf, al_wrap((nth(1n, name) + 3n))))),
+          (al_str(al_at(buf, nth(1n, name))) + "." + al_str(al_at(buf, al_wrap((nth(1n, name) + 1n)))) + "." + al_str(al_at(buf, al_wrap((nth(1n, name) + 2n)))) + "." + al_str(al_at(buf, al_wrap((nth(1n, name) + 3n))))),
           ipAcc
         ));
       } else if ((n === 16n)) {

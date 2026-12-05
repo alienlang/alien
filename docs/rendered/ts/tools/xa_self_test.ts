@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -320,7 +321,7 @@ export function xatGenPrefixedLoop(pfx: unknown, cur: unknown, lim: unknown, acc
   if ((cur >= lim)) {
     return stringJoin(reverse(acc), " ");
   } else {
-    return xatGenPrefixedLoop(pfx, al_wrap((cur + 1n)), lim, cons((pfx + String(cur)), acc));
+    return xatGenPrefixedLoop(pfx, al_wrap((cur + 1n)), lim, cons((pfx + al_str(cur)), acc));
   }
 }
 
@@ -329,7 +330,7 @@ export function xatGenRangeLoop(cur: unknown, lim: unknown, acc: unknown): unkno
   if ((cur > lim)) {
     return stringJoin(reverse(acc), " ");
   } else {
-    return xatGenRangeLoop(al_wrap((cur + 1n)), lim, cons(String(cur), acc));
+    return xatGenRangeLoop(al_wrap((cur + 1n)), lim, cons(al_str(cur), acc));
   }
 }
 
@@ -517,7 +518,7 @@ export function xatExecCheck(argv: unknown, stdinStr: unknown, label: unknown): 
   if ((rc === 0n)) {
     return [true, out, err];
   } else {
-    return [null, (label + " exited rc=" + String(rc) + " stdout=" + xatTrunc(out, 200n) + " stderr=" + xatTrunc(err, 200n)), out];
+    return [null, (label + " exited rc=" + al_str(rc) + " stdout=" + xatTrunc(out, 200n) + " stderr=" + xatTrunc(err, 200n)), out];
   }
 }
 
@@ -562,7 +563,7 @@ export function xatObjdumpVerdict(out: unknown, label: unknown): unknown {
   if (al_truthy(xatContains(out, "(bad)"))) {
     return (label + " objdump found (bad) opcode");
   } else if ((xatCountInsnLinesLoop(out, 0n, 0n) < xatMinObjdumpInsns())) {
-    return (label + " objdump produced no usable disassembly (" + String(xatCountInsnLinesLoop(out, 0n, 0n)) + " instruction lines, expected >= " + String(xatMinObjdumpInsns()) + "); tool present but unusable");
+    return (label + " objdump produced no usable disassembly (" + al_str(xatCountInsnLinesLoop(out, 0n, 0n)) + " instruction lines, expected >= " + al_str(xatMinObjdumpInsns()) + "); tool present but unusable");
   } else {
     return "";
   }
@@ -630,10 +631,10 @@ export function xatCheckObjdumpElfRun(od: unknown, bin: unknown, label: unknown)
   const raw = readFile(bin);
   const n = al_len(raw);
   if ((n < 176n)) {
-    return (label + " ELF too small: " + String(n));
+    return (label + " ELF too small: " + al_str(n));
   } else {
     const pFilesz = bytesU64At(raw, 96n);
-    const stopArg = ("--stop-address=" + String(pFilesz));
+    const stopArg = ("--stop-address=" + al_str(pFilesz));
     const [ok, out, err] = xatExecCheck([od, "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel", "--start-address=176", stopArg, bin], "", (label + " objdump binary"));
     const v = xatObjdumpVerdict(out, label);
     if ((ok === null)) {
@@ -941,7 +942,7 @@ export function xatOracleCheck(evalBin: unknown, srcPath: unknown, fn: unknown, 
     const out = xatRstripNl(head(tail(res)));
     const err = nth(2n, res);
     if ((!(rc === 0n))) {
-      return (label + " eval-oracle rc=" + String(rc) + " err=" + xatTrunc(err, 200n));
+      return (label + " eval-oracle rc=" + al_str(rc) + " err=" + xatTrunc(err, 200n));
     } else if (al_equal(out, got)) {
       return null;
     } else {
@@ -1303,7 +1304,7 @@ export function xatTparamsValidP(tps: unknown, seen: unknown, allowEff: unknown,
       (xatSymsNonemptyP(ent) === null))) {
       return null;
     } else {
-      const nm = stringDowncase(String(head(ent)));
+      const nm = stringDowncase(al_str(head(ent)));
       if ((al_equal(nm, "t") || seen.has(nm) || (al_at(nm, 0n) === 33n))) {
         return null;
       } else {
@@ -1311,7 +1312,7 @@ export function xatTparamsValidP(tps: unknown, seen: unknown, allowEff: unknown,
       }
     }
   } else if ((pairp(tps) && (!(head(tps) === null)) && symbolp(head(tps)))) {
-    const nm = stringDowncase(String(head(tps)));
+    const nm = stringDowncase(al_str(head(tps)));
     if ((al_equal(nm, "t") || seen.has(nm))) {
       return null;
     } else if (((al_len(nm) > 0n) && (al_at(nm, 0n) === 33n))) {
@@ -1344,12 +1345,12 @@ export function xatSymsNonemptyP(xs: unknown): unknown {
  * trait constraints when enabled.
  */
 export function xatHdrSym(hdr: unknown, allowEff: unknown, allowCon: unknown): unknown {
-  if (((!(hdr === null)) && symbolp(hdr) && (!(al_equal(stringDowncase(String(hdr)), "t"))))) {
+  if (((!(hdr === null)) && symbolp(hdr) && (!(al_equal(stringDowncase(al_str(hdr)), "t"))))) {
     return hdr;
   } else if ((pairp(hdr) &&
     (!(head(hdr) === null)) &&
     symbolp(head(hdr)) &&
-    (!(al_equal(stringDowncase(String(head(hdr))), "t"))) &&
+    (!(al_equal(stringDowncase(al_str(head(hdr))), "t"))) &&
     pairp(tail(hdr)) &&
     al_truthy(xatTparamsValidP(tail(hdr), new Map(), allowEff, allowCon)))) {
     return head(hdr);
@@ -1379,7 +1380,7 @@ export function xatHdrTparamsMapLoop(tps: unknown, acc: unknown): unknown {
   if ((pairp(tps) === null)) {
     return acc;
   } else {
-    return xatHdrTparamsMapLoop(tail(tps), (((!(head(tps) === null)) && symbolp(head(tps))) ? mapPut(acc, stringDowncase(String(head(tps))), true) : ((pairp(head(tps)) && (!(head(head(tps)) === null)) && symbolp(head(head(tps)))) ? mapPut(acc, stringDowncase(String(head(head(tps)))), true) : acc)));
+    return xatHdrTparamsMapLoop(tail(tps), (((!(head(tps) === null)) && symbolp(head(tps))) ? mapPut(acc, stringDowncase(al_str(head(tps))), true) : ((pairp(head(tps)) && (!(head(head(tps)) === null)) && symbolp(head(head(tps)))) ? mapPut(acc, stringDowncase(al_str(head(head(tps)))), true) : acc)));
   }
 }
 
@@ -1397,7 +1398,7 @@ export function xatIsTypeSpec(t0: unknown, tpset: unknown, tdecls: unknown): unk
   if (pairp(t0)) {
     return true;
   } else if (symbolp(t0)) {
-    const s = stringDowncase(String(t0));
+    const s = stringDowncase(al_str(t0));
     return (
       al_equal(s, "i64") ||
       (
@@ -1537,7 +1538,7 @@ export function xatAddStructFieldArities(nstr: unknown, fields: unknown, arities
     const sp = head(fields);
     const fsym = (pairp(sp) ? head(sp) : sp);
     if (symbolp(fsym)) {
-      const fnm = stringDowncase(String(fsym));
+      const fnm = stringDowncase(al_str(fsym));
       const accNm = (nstr + "-" + fnm);
       const updNm = (nstr + "-with-" + fnm);
       const a1 = mapPut(mapPut(arities, accNm, 1n), updNm, 2n);
@@ -1550,7 +1551,7 @@ export function xatAddStructFieldArities(nstr: unknown, fields: unknown, arities
 
 /** Recognize the `&rest` marker introducing a function's rest parameter (never a bound variable, never counted in arity). */
 export function xatRestMarkerP(p: unknown): unknown {
-  return (al_bool((!(p === null))) && (symbolp(p) && al_equal(stringDowncase(String(p)), "&rest")));
+  return (al_bool((!(p === null))) && (symbolp(p) && al_equal(stringDowncase(al_str(p)), "&rest")));
 }
 
 /** Count a parameter list's declared arity, skipping the `&rest` marker so `(a &rest (xs (list T)))` stays arity 2. */
@@ -1630,14 +1631,14 @@ export function xatLetBindSym(lhs: unknown): unknown {
 /** Check whether a type annotation carries a `!` uniqueness prefix (symbol, string, or parameterized `(!vec T)`). */
 export function xatTypeIsUniqueP(typ: unknown): unknown {
   if (symbolp(typ)) {
-    const s = String(typ);
+    const s = al_str(typ);
     return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
   } else if (stringp(typ)) {
     return (al_bool((al_len(typ) > 0n)) && al_bool((al_at(typ, 0n) === 33n)));
   } else if (pairp(typ)) {
     const hd = head(typ);
     if (symbolp(hd)) {
-      const s = String(hd);
+      const s = al_str(hd);
       return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
     } else if (stringp(hd)) {
       return (al_bool((al_len(hd) > 0n)) && al_bool((al_at(hd, 0n) === 33n)));
@@ -1669,7 +1670,7 @@ export function xatLamBindSym(spec: unknown): unknown {
 export function xatLambdaBody(rest: unknown): unknown {
   if ((pairp(rest) &&
     symbolp(head(rest)) &&
-    al_equal(String(head(rest)), "->") &&
+    al_equal(al_str(head(rest)), "->") &&
     pairp(tail(rest)) &&
     pairp(tail(tail(rest))))) {
     return tail(tail(rest));
@@ -1685,7 +1686,7 @@ export function xatStripContracts(rest: unknown): unknown {
     if ((pairp(f0) &&
       symbolp(head(f0)) &&
       al_truthy((() => {
-        const hn = stringDowncase(String(head(f0)));
+        const hn = stringDowncase(al_str(head(f0)));
         return (al_equal(hn, "requires") || (al_equal(hn, "ensures") || al_equal(hn, "decreases")));
       })()))) {
       return xatStripContracts(tail(rest));
@@ -1704,7 +1705,7 @@ export function xatEffListP(xs: unknown): unknown {
   } else if ((pairp(xs) &&
     symbolp(head(xs)) &&
     al_truthy((() => {
-      const s = String(head(xs));
+      const s = al_str(head(xs));
       return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
     })()))) {
     return xatEffListP(tail(xs));
@@ -1719,7 +1720,7 @@ export function xatStripCap(rest: unknown): unknown {
     const c0 = head(rest);
     if ((symbolp(c0) &&
       al_truthy((() => {
-        const s = String(c0);
+        const s = al_str(c0);
         return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
       })()))) {
       return tail(rest);
@@ -1739,7 +1740,7 @@ export function xatDefunBody(f: unknown): unknown {
   const body0 = (
     (pairp(rest) &&
       symbolp(head(rest)) &&
-      al_equal(String(head(rest)), "->") &&
+      al_equal(al_str(head(rest)), "->") &&
       pairp(tail(rest)) &&
       pairp(tail(tail(rest))))
       ? tail(tail(rest))
@@ -1759,7 +1760,7 @@ export function xatAddTraitMethods(sigs: unknown, arities: unknown, names: unkno
     const sg = head(sigs);
     if ((pairp(sg) && (!(head(sg) === null)) && symbolp(head(sg)) && pairp(tail(sg)))) {
       const [ar, _var] = xatParamsFixedArity(head(tail(sg)), 0n);
-      return xatAddTraitMethods(tail(sigs), mapPut(arities, String(head(sg)), ar), cons(String(head(sg)), names));
+      return xatAddTraitMethods(tail(sigs), mapPut(arities, al_str(head(sg)), ar), cons(al_str(head(sg)), names));
     } else {
       return xatAddTraitMethods(tail(sigs), arities, names);
     }
@@ -1777,7 +1778,7 @@ export function xatCollectAritiesLoop(forms: unknown, arities: unknown, names: u
         const hsym = xatDefHdrSym(head(tail(f)));
         if ((!(hsym === null))) {
           const [ar, isVar] = xatParamsFixedArity(nth(2n, f), 0n);
-          const nm = String(hsym);
+          const nm = al_str(hsym);
           const a1 = mapPut(arities, nm, ar);
           const a2 = (al_truthy(isVar) ? mapPut(a1, xatVarfnKey(nm), true) : a1);
           return xatCollectAritiesLoop(tail(forms), a2, cons(nm, names), tdecls);
@@ -1793,7 +1794,7 @@ export function xatCollectAritiesLoop(forms: unknown, arities: unknown, names: u
       } else if ((al_truthy(xatIsStructHead(head(f))) && pairp(tail(f)))) {
         const hsym = xatTypeHdrSym(head(tail(f)));
         if ((!(hsym === null))) {
-          const nstr = stringDowncase(String(hsym));
+          const nstr = stringDowncase(al_str(hsym));
           const tpset = xatHdrTparamsMap(head(tail(f)));
           const fields = xatStructFields(f, tpset, tdecls);
           const mkNm = ("make-" + nstr);
@@ -1827,21 +1828,21 @@ export function xatCollectTypeNamesLoop(forms: unknown, acc: unknown): unknown {
         (tail(tail(tail(f))) === null))) {
         const hsym = xatTypeHdrSym(head(tail(f)));
         if ((!(hsym === null))) {
-          return xatCollectTypeNamesLoop(tail(forms), cons(stringDowncase(String(hsym)), acc));
+          return xatCollectTypeNamesLoop(tail(forms), cons(stringDowncase(al_str(hsym)), acc));
         } else {
           return xatCollectTypeNamesLoop(tail(forms), acc);
         }
       } else if ((al_truthy(xatIsStructHead(head(f))) && pairp(tail(f)))) {
         const hsym = xatTypeHdrSym(head(tail(f)));
         if ((!(hsym === null))) {
-          return xatCollectTypeNamesLoop(tail(forms), cons(stringDowncase(String(hsym)), acc));
+          return xatCollectTypeNamesLoop(tail(forms), cons(stringDowncase(al_str(hsym)), acc));
         } else {
           return xatCollectTypeNamesLoop(tail(forms), acc);
         }
       } else if ((al_eq(head(f), sym("trait")) && pairp(tail(f)))) {
         const hsym = xatTypeHdrSym(head(tail(f)));
         if ((!(hsym === null))) {
-          return xatCollectTypeNamesLoop(tail(forms), cons(stringDowncase(String(hsym)), acc));
+          return xatCollectTypeNamesLoop(tail(forms), cons(stringDowncase(al_str(hsym)), acc));
         } else {
           return xatCollectTypeNamesLoop(tail(forms), acc);
         }
@@ -1881,7 +1882,7 @@ export function xatAuditParams(params: unknown, bmap: unknown, fn: unknown, issu
     if ((ps === null)) {
       return xatAuditParams(tail(params), bmap, fn, cons((fn + ":bad_param"), issues));
     } else {
-      return xatAuditParams(tail(params), mapPut(bmap, String(ps), true), fn, issues);
+      return xatAuditParams(tail(params), mapPut(bmap, al_str(ps), true), fn, issues);
     }
   }
 }
@@ -1907,7 +1908,7 @@ export function xatAuditLetBinds(bnds: unknown, oldb: unknown, newb: unknown, fn
     if ((vsym === null)) {
       return xatAuditLetBinds(tail(bnds), oldb, newb, fn, stk, cons((fn + ":bad_let"), issues));
     } else {
-      const vnm = String(vsym);
+      const vnm = al_str(vsym);
       const rhs = head(tail(b));
       return xatAuditLetBinds(tail(bnds), oldb, mapPut(newb, vnm, true), fn, cons(cons(rhs, oldb), stk), issues);
     }
@@ -1926,7 +1927,7 @@ export function xatAuditLetstarBinds(bnds: unknown, curb: unknown, fn: unknown, 
     if ((vsym === null)) {
       return xatAuditLetstarBinds(tail(bnds), curb, fn, stk, cons((fn + ":bad_let*"), issues));
     } else {
-      const vnm = String(vsym);
+      const vnm = al_str(vsym);
       const rhs = head(tail(b));
       return xatAuditLetstarBinds(tail(bnds), mapPut(curb, vnm, true), fn, cons(cons(rhs, curb), stk), issues);
     }
@@ -1977,7 +1978,7 @@ export function xatAuditLamParams(params: unknown, bmap: unknown, seen: unknown,
     if ((ps === null)) {
       return xatAuditLamParams(tail(params), bmap, seen, fn, cons((fn + ":bad_lambda"), issues));
     } else {
-      const pnm = String(ps);
+      const pnm = al_str(ps);
       if (seen.has(pnm)) {
         return xatAuditLamParams(tail(params), bmap, seen, fn, cons((fn + ":bad_lambda"), issues));
       } else {
@@ -1998,7 +1999,7 @@ export function xatAuditMvVars(vars: unknown, bmap: unknown, seen: unknown, fn: 
     if ((vs === null)) {
       return xatAuditMvVars(tail(vars), bmap, seen, fn, cons((fn + ":bad_mv_let"), issues));
     } else {
-      const vnm = String(vs);
+      const vnm = al_str(vs);
       if (seen.has(vnm)) {
         return xatAuditMvVars(tail(vars), bmap, seen, fn, cons((fn + ":bad_mv_let"), issues));
       } else {
@@ -2129,7 +2130,7 @@ export function xatAuditThreadSteps(fn: unknown, steps: unknown, bound: unknown,
   } else {
     const st = head(steps);
     if (symbolp(st)) {
-      const sh = String(st);
+      const sh = al_str(st);
       const iss1 = (((st === null) || al_truthy(xatThreadBadHeadP(sh))) ? cons((fn + ":bad_thread:" + sh), issues) : (bound.has(sh) ? cons((fn + ":call_local:" + sh), issues) : (arities.has(sh) ? (al_truthy(xatArityCallOkP(sh, 1n, arities)) ? issues : cons((fn + ":arity:" + sh), issues)) : (builtins.has(sh) ? issues : cons((fn + ":unknown:" + sh), issues)))));
       return xatAuditThreadSteps(fn, tail(steps), bound, arities, builtins, stk, iss1);
     } else if ((pairp(st) && al_truthy(xatProperListP(st)))) {
@@ -2138,7 +2139,7 @@ export function xatAuditThreadSteps(fn: unknown, steps: unknown, bound: unknown,
       if ((symbolp(shd) === null)) {
         return xatAuditThreadSteps(fn, tail(steps), bound, arities, builtins, xatPushSameBound(sargs, bound, stk), cons((fn + ":non_sym_head"), issues));
       } else {
-        const sh = String(shd);
+        const sh = al_str(shd);
         const iss1 = (((shd === null) || al_truthy(xatThreadBadHeadP(sh))) ? cons((fn + ":bad_thread:" + sh), issues) : (bound.has(sh) ? cons((fn + ":call_local:" + sh), issues) : (arities.has(sh) ? (
           al_truthy(xatArityCallOkP(sh, al_wrap((xatListLen(sargs) + 1n)), arities))
             ? issues
@@ -2167,7 +2168,7 @@ export function xatPushQqUnq(qstk: unknown, bound: unknown, out: unknown): unkno
       const hd = head(e);
       const tl = tail(e);
       if ((symbolp(hd) &&
-        (al_equal(String(hd), "unquote") || al_equal(String(hd), "unquote-splicing")) &&
+        (al_equal(al_str(hd), "unquote") || al_equal(al_str(hd), "unquote-splicing")) &&
         pairp(tl) &&
         (tail(tl) === null))) {
         if ((d === 0n)) {
@@ -2175,7 +2176,7 @@ export function xatPushQqUnq(qstk: unknown, bound: unknown, out: unknown): unkno
         } else {
           return xatPushQqUnq(cons(cons(head(tl), al_wrap((d - 1n))), rem), bound, out);
         }
-      } else if ((symbolp(hd) && al_equal(String(hd), "quasiquote") && pairp(tl) && (tail(tl) === null))) {
+      } else if ((symbolp(hd) && al_equal(al_str(hd), "quasiquote") && pairp(tl) && (tail(tl) === null))) {
         return xatPushQqUnq(cons(cons(head(tl), al_wrap((d + 1n))), rem), bound, out);
       } else {
         return xatPushQqUnq(cons(cons(hd, d), cons(cons(tl, d), rem)), bound, out);
@@ -2196,7 +2197,7 @@ export function xatAuditWalk(fn: unknown, stk: unknown, arities: unknown, builti
     if (((expr === null) || al_eq(expr, true) || numberp(expr) || stringp(expr))) {
       return xatAuditWalk(fn, rem, arities, builtins, specials, issues);
     } else if (symbolp(expr)) {
-      const nm = String(expr);
+      const nm = al_str(expr);
       if ((bound.has(nm) ||
         arities.has(nm) ||
         builtins.has(nm) ||
@@ -2214,7 +2215,7 @@ export function xatAuditWalk(fn: unknown, stk: unknown, arities: unknown, builti
       if ((symbolp(hd) === null)) {
         return xatAuditWalk(fn, rem, arities, builtins, specials, cons((fn + ":non_sym_head"), issues));
       } else {
-        const h = String(hd);
+        const h = al_str(hd);
         if (al_equal(h, "quote")) {
           return xatAuditWalk(fn, rem, arities, builtins, specials, issues);
         } else if (al_equal(h, "quasiquote")) {
@@ -2258,7 +2259,7 @@ export function xatAuditWalk(fn: unknown, stk: unknown, arities: unknown, builti
             const rest = tail(args);
             const hasArrow = (
               pairp(rest) &&
-              (symbolp(head(rest)) && (al_equal(String(head(rest)), "->") && pairp(tail(rest))))
+              (symbolp(head(rest)) && (al_equal(al_str(head(rest)), "->") && pairp(tail(rest))))
             );
             if ((al_truthy(hasArrow) &&
               ((pairp(tail(tail(rest))) === null) || al_truthy(xatTypeIsUniqueP(head(tail(rest))))))) {
@@ -2314,7 +2315,7 @@ export function xatStaticAuditLoop(forms: unknown, arities: unknown, builtins: u
         if ((hsym === null)) {
           return xatStaticAuditLoop(tail(forms), arities, builtins, specials, cons("def:bad_hdr", issues));
         } else {
-          const fn = String(hsym);
+          const fn = al_str(hsym);
           const [b0, iss0] = xatAuditParams(nth(2n, f), new Map(), fn, issues);
           const body = xatDefunBody(f);
           const iss0b = (al_truthy(xatProperListP(body)) ? iss0 : cons((fn + ":bad_body"), iss0));
@@ -2391,7 +2392,7 @@ export function xatAuditImplClauses(cls: unknown, arities: unknown, builtins: un
       pairp(tail(tail(f))) &&
       pairp(tail(tail(tail(f)))) &&
       (!(xatDefHdrSym(head(tail(f))) === null)))) {
-      const fn = String(xatDefHdrSym(head(tail(f))));
+      const fn = al_str(xatDefHdrSym(head(tail(f))));
       const [b0, iss0] = xatAuditParams(nth(2n, f), new Map(), fn, issues);
       const body = xatDefunBody(f);
       const iss0b = (al_truthy(xatProperListP(body)) ? iss0 : cons((fn + ":bad_body"), iss0));
@@ -2546,7 +2547,7 @@ export function xatTrWalk(fn: unknown, stk: unknown): unknown {
       if ((symbolp(hd) === null)) {
         return xatTrWalk(fn, xatTrPushAll(expr, null, rem));
       } else {
-        const h = String(hd);
+        const h = al_str(hd);
         if (al_equal(h, "quote")) {
           return xatTrWalk(fn, rem);
         } else if (al_equal(h, "quasiquote")) {
@@ -2602,7 +2603,7 @@ export function xatTrImplClauses(cls: unknown, bad: unknown): unknown {
       al_truthy(xatIsDefunHead(head(f))) &&
       pairp(tail(f)) &&
       (!(xatDefHdrSym(head(tail(f))) === null)))) {
-      const fn = String(xatDefHdrSym(head(tail(f))));
+      const fn = al_str(xatDefHdrSym(head(tail(f))));
       const body = xatDefunBody(f);
       return xatTrImplClauses(tail(cls), (al_truthy(xatTrWalk(fn, xatTrPushSeq(body, true, null))) ? cons(fn, bad) : bad));
     } else {
@@ -2628,7 +2629,7 @@ export function xatAuditTailRecLoop(forms: unknown, bad: unknown): unknown {
       if ((hsym === null)) {
         return xatAuditTailRecLoop(tail(forms), bad);
       } else {
-        const fn = String(hsym);
+        const fn = al_str(hsym);
         const body = xatDefunBody(f);
         const stk = xatTrPushSeq(body, true, null);
         if (al_truthy(xatTrWalk(fn, stk))) {
@@ -2815,7 +2816,7 @@ export function xatFindDefForm(forms: unknown, name: unknown): unknown {
         ? xatDefHdrSym(nth(1n, f))
         : null
     );
-    if (((!(hsym === null)) && al_equal(String(hsym), name))) {
+    if (((!(hsym === null)) && al_equal(al_str(hsym), name))) {
       return f;
     } else {
       return xatFindDefForm(tail(forms), name);
@@ -2844,8 +2845,8 @@ export function xatStdDefNames(forms: unknown, acc: unknown): unknown {
     const f = head(forms);
     if ((pairp(f) && pairp(tail(f)) && symbolp(head(f)) && al_truthy(xatIsDefunHead(head(f))))) {
       const hsym = xatDefHdrSym(nth(1n, f));
-      if (((!(hsym === null)) && al_truthy(xatStartswith(String(hsym), "xa-std-")))) {
-        return xatStdDefNames(tail(forms), cons(String(hsym), acc));
+      if (((!(hsym === null)) && al_truthy(xatStartswith(al_str(hsym), "xa-std-")))) {
+        return xatStdDefNames(tail(forms), cons(al_str(hsym), acc));
       } else {
         return xatStdDefNames(tail(forms), acc);
       }
@@ -2899,7 +2900,7 @@ export function xatFormsHasDefmacro(forms: unknown): unknown {
     return null;
   } else if ((pairp(head(forms)) &&
     symbolp(head(head(forms))) &&
-    al_equal(stringDowncase(String(head(head(forms)))), "defmacro"))) {
+    al_equal(stringDowncase(al_str(head(head(forms)))), "defmacro"))) {
     return true;
   } else {
     return xatFormsHasDefmacro(tail(forms));
@@ -2912,10 +2913,10 @@ export function xatCheckDefmacroNs(forms: unknown): unknown {
     return null;
   } else if ((pairp(head(forms)) &&
     symbolp(head(head(forms))) &&
-    al_equal(stringDowncase(String(head(head(forms)))), "defmacro") &&
+    al_equal(stringDowncase(al_str(head(head(forms)))), "defmacro") &&
     pairp(tail(head(forms))) &&
     symbolp(head(tail(head(forms)))))) {
-    const nm = stringDowncase(String(head(tail(head(forms)))));
+    const nm = stringDowncase(al_str(head(tail(head(forms)))));
     if (al_truthy(xatStartswith(nm, "xa-"))) {
       return xatCheckDefmacroNs(tail(forms));
     } else {
@@ -3219,7 +3220,7 @@ export function xatRunPhase0(cfg: unknown): unknown {
   const assembled = xatReadModsLoop(dir, xatCompilerModules(), null);
   const existing = (al_truthy(xatStatExists(allPath)) ? readFile(allPath) : "");
   if (((!(al_equal(existing, ""))) && (!(al_equal(assembled, existing))))) {
-    return ("Phase 0: 29-module concat != xa_compiler_all.aln (" + String(al_len(assembled)) + " vs " + String(al_len(existing)) + ")");
+    return ("Phase 0: 29-module concat != xa_compiler_all.aln (" + al_str(al_len(assembled)) + " vs " + al_str(al_len(existing)) + ")");
   } else {
     const rawForms = xaStdParseLisp(assembled);
     const hasMac = xatFormsHasDefmacro(rawForms);
@@ -3262,7 +3263,7 @@ export function xatRunPhase0(cfg: unknown): unknown {
         } else if ((!(dupTypes === null))) {
           return ("Phase 0 duplicate type alias: " + head(dupTypes));
         } else if ((!(issues === null))) {
-          return ("Phase 0 static issues (" + String(xatListLen(issues)) + "): " + stringJoin(issues, ", "));
+          return ("Phase 0 static issues (" + al_str(xatListLen(issues)) + "): " + stringJoin(issues, ", "));
         } else if ((!(badTr === null))) {
           return ("Phase 0 non-tail self-rec: " + head(badTr));
         } else if ((!(badNs === null))) {
@@ -3316,9 +3317,9 @@ export function xatRunPhase0(cfg: unknown): unknown {
           } else if (al_truthy(embedErr)) {
             return embedErr;
           } else if ((fcnt < 8n)) {
-            return ("Phase 0 tools scan found only " + String(fcnt) + " tools/*.aln files (expected >= 8) in " + toolsDir);
+            return ("Phase 0 tools scan found only " + al_str(fcnt) + " tools/*.aln files (expected >= 8) in " + toolsDir);
           } else {
-            print(("  [PASS] Phase 0 (" + String(ms) + " ms): " + String(ndefs) + " defuns (" + String(al_len(assembled)) + " B), " + "44-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + String(al_len(sibMap)) + " tool defuns (" + String(fcnt) + " tools/*.aln files)"));
+            print(("  [PASS] Phase 0 (" + al_str(ms) + " ms): " + al_str(ndefs) + " defuns (" + al_str(al_len(assembled)) + " B), " + "44-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + al_str(al_len(sibMap)) + " tool defuns (" + al_str(fcnt) + " tools/*.aln files)"));
             return null;
           }
         }
@@ -3499,7 +3500,7 @@ export function xatRunIrGas(comp: unknown, argsS: unknown, sP: unknown, oP: unkn
       } else {
         const rg = sysExec([gasBin], "");
         if ((!((head(rg) === 42n) && al_equal(head(tail(rg)), "OK:385\n")))) {
-          return ("Phase1 IR GAS bad result rc=" + String(head(rg)) + " out=" + head(tail(rg)));
+          return ("Phase1 IR GAS bad result rc=" + al_str(head(rg)) + " out=" + head(tail(rg)));
         } else {
           return xatFirstErr([xatCheckLddStatic(gasBin, "IR GAS"), xatCheckObjdumpGas(gasBin, "IR GAS")]);
         }
@@ -3530,7 +3531,7 @@ export function xatRunIrOpcodes(comp: unknown, td: unknown): unknown {
     } else {
       const re = sysExec([elfBin], "");
       if ((!((head(re) === 42n) && al_equal(head(tail(re)), "OK:385\n")))) {
-        return ("Phase1 IR ELF64 bad result rc=" + String(head(re)) + " out=" + head(tail(re)));
+        return ("Phase1 IR ELF64 bad result rc=" + al_str(head(re)) + " out=" + head(tail(re)));
       } else {
         return xatFirstErr([xatCheckLddStatic(elfBin, "IR ELF64"), xatCheckObjdumpElf(elfBin, "IR ELF64")]);
       }
@@ -3634,7 +3635,7 @@ export function xatVerifyParityBin(bin: unknown, label: unknown, isGas: unknown)
                 } else {
                   const gcN = xatExtractIntAfter(err6, "GC_COLLECTIONS=");
                   if ((gcN < 10n)) {
-                    return [null, (label + " expected >=10 GCs, got " + String(gcN))];
+                    return [null, (label + " expected >=10 GCs, got " + al_str(gcN))];
                   } else {
                     return [true, parS];
                   }
@@ -3655,7 +3656,7 @@ export function xatPhase1Finish(t0: unknown, evalBin: unknown, parLp: unknown, o
   if ((!(oErr === null))) {
     return [oErr, ""];
   } else {
-    print(("  [PASS] Phase 1 (" + String(xatMsSince(t0)) + " ms): " + "IR 0..75 (popcnt/lock/pause) ELF64 rc=42 OK:385" + (", ldd=static, " + xatObjdumpNote() + ", ") + "1M self/mut & 300k/200k TCO, 100!+BigInt divmod, 64KB Cheney GC OK"));
+    print(("  [PASS] Phase 1 (" + al_str(xatMsSince(t0)) + " ms): " + "IR 0..75 (popcnt/lock/pause) ELF64 rc=42 OK:385" + (", ldd=static, " + xatObjdumpNote() + ", ") + "1M self/mut & 300k/200k TCO, 100!+BigInt divmod, 64KB Cheney GC OK"));
     return [null, oute];
   }
 }
@@ -3718,9 +3719,9 @@ export function xatRunPhase2(cfg: unknown, td: unknown): unknown {
       const bRaw = readFile(s3Raw);
       const bHex = readFile(s3Hex);
       if ((!(al_equal(bS2, bRaw)))) {
-        return ("Phase 2 FIXED POINT MISMATCH: Stage-2 (" + String(al_len(bS2)) + " B) != Stage-3 RAW (" + String(al_len(bRaw)) + " B)");
+        return ("Phase 2 FIXED POINT MISMATCH: Stage-2 (" + al_str(al_len(bS2)) + " B) != Stage-3 RAW (" + al_str(al_len(bRaw)) + " B)");
       } else if ((!(al_equal(bRaw, bHex)))) {
-        return ("Phase 2 HEX MISMATCH: Stage-3 RAW (" + String(al_len(bRaw)) + " B) != Stage-3 HEX (" + String(al_len(bHex)) + " B)");
+        return ("Phase 2 HEX MISMATCH: Stage-3 RAW (" + al_str(al_len(bRaw)) + " B) != Stage-3 HEX (" + al_str(al_len(bHex)) + " B)");
       } else {
         const eChk = xatFirstErr([xatCheckLddStatic(s3Raw, "Stage3 RAW"), xatCheckObjdumpElf(s3Raw, "Stage3 RAW")]);
         if ((!(eChk === null))) {
@@ -3730,7 +3731,7 @@ export function xatRunPhase2(cfg: unknown, td: unknown): unknown {
           const bijBin = xatPathJoin(td, "el_bij_elf");
           if ((!al_truthy(xatStatExists(bijLp)))) {
             const ms = xatMsSince(t0);
-            print(("  [PASS] Phase 2 (" + String(ms) + " ms): " + "Stage-2 == Stage-3 RAW == Stage-3 HEX (" + String(al_len(bRaw)) + " B, exact byte-for-byte!), ldd=static, " + xatObjdumpNote()));
+            print(("  [PASS] Phase 2 (" + al_str(ms) + " ms): " + "Stage-2 == Stage-3 RAW == Stage-3 HEX (" + al_str(al_len(bRaw)) + " B, exact byte-for-byte!), ldd=static, " + xatObjdumpNote()));
             return null;
           } else {
             const ceB = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", bijLp, bijBin, "Phase2 bijection compile");
@@ -3748,7 +3749,7 @@ export function xatRunPhase2(cfg: unknown, td: unknown): unknown {
                   return ("Phase 2 bijection failed: " + bt);
                 } else {
                   const ms = xatMsSince(t0);
-                  print(("  [PASS] Phase 2 (" + String(ms) + " ms): " + "Stage-2 == Stage-3 RAW == Stage-3 HEX (" + String(al_len(bRaw)) + " B, exact byte-for-byte!), ldd=static, " + xatObjdumpNote() + ", " + "bijection=" + bt));
+                  print(("  [PASS] Phase 2 (" + al_str(ms) + " ms): " + "Stage-2 == Stage-3 RAW == Stage-3 HEX (" + al_str(al_len(bRaw)) + " B, exact byte-for-byte!), ldd=static, " + xatObjdumpNote() + ", " + "bijection=" + bt));
                   return null;
                 }
               }
@@ -3825,7 +3826,7 @@ export function xatRunPhase3(cfg: unknown, td: unknown, parityExp: unknown): unk
       return "Phase 3 W^X JIT parity missing GC_COLLECTIONS";
     } else {
       const ms = xatMsSince(t0);
-      print(("  [PASS] Phase 3 (" + String(ms) + " ms): " + "W^X JIT parity(64KB GC)==EXACT (standalone Alien mode)"));
+      print(("  [PASS] Phase 3 (" + al_str(ms) + " ms): " + "W^X JIT parity(64KB GC)==EXACT (standalone Alien mode)"));
       return null;
     }
   } else {
@@ -3842,7 +3843,7 @@ export function xatRunPhase3(cfg: unknown, td: unknown, parityExp: unknown): unk
         if ((okVj === null)) {
           return outVj;
         } else if (((al_len(outVa) < 1000n) || (!(al_equal(outVa, outVj))))) {
-          return ("Phase 3 self_hosted_v2 AOT!=JIT (" + String(al_len(outVa)) + " vs " + String(al_len(outVj)) + ")");
+          return ("Phase 3 self_hosted_v2 AOT!=JIT (" + al_str(al_len(outVa)) + " vs " + al_str(al_len(outVj)) + ")");
         } else {
           const clLp = xatPathJoin(parentDir, "cipher_lang.aln");
           const clBin = xatPathJoin(td, "cipher_elf");
@@ -3879,7 +3880,7 @@ export function xatRunPhase3(cfg: unknown, td: unknown, parityExp: unknown): unk
                     return "Phase 3 W^X JIT parity missing GC_COLLECTIONS";
                   } else {
                     const ms = xatMsSince(t0);
-                    print(("  [PASS] Phase 3 (" + String(ms) + " ms): " + "self_hosted_v2(composer.en) AOT==JIT (" + String(al_len(outVa)) + " B), " + "cipher_lang(H2) AOT==JIT (760/1350), " + "W^X JIT parity(64KB GC)==EXACT"));
+                    print(("  [PASS] Phase 3 (" + al_str(ms) + " ms): " + "self_hosted_v2(composer.en) AOT==JIT (" + al_str(al_len(outVa)) + " B), " + "cipher_lang(H2) AOT==JIT (760/1350), " + "W^X JIT parity(64KB GC)==EXACT"));
                     return null;
                   }
                 }
@@ -4030,7 +4031,7 @@ export function xatRunPhase4Part2(comp: unknown, td: unknown): unknown {
         } else {
           const swept = xatExtractIntAfter(err3, "WEAK_SWEPT=");
           if ((swept < 25000n)) {
-            return ("Phase4 WEAK_SWEPT too small: " + String(swept));
+            return ("Phase4 WEAK_SWEPT too small: " + al_str(swept));
           } else {
             return null;
           }
@@ -4062,13 +4063,13 @@ export function xatRunPhase4Part3(comp: unknown, td: unknown): unknown {
     const rJit = sysExec([comp, "--jit-aln", btLp, "--call", "bt-outer", "--int-arg", "41"], "");
     const rBad = sysExec([btBin, "--call", "bt-badcar", "--int-arg", "42"], "");
     if ((!(head(rAot) === 1n))) {
-      return ("Phase4 AOT bt expected rc=1 got " + String(head(rAot)));
+      return ("Phase4 AOT bt expected rc=1 got " + al_str(head(rAot)));
     } else {
       const ea = xatCheckAllTokens(nth(2n, rAot), req);
       if ((!(ea === null))) {
         return ("Phase4 AOT bt: " + ea);
       } else if ((!(head(rJit) === 1n))) {
-        return ("Phase4 JIT bt expected rc=1 got " + String(head(rJit)));
+        return ("Phase4 JIT bt expected rc=1 got " + al_str(head(rJit)));
       } else {
         const ej = xatCheckAllTokens(nth(2n, rJit), req);
         if ((!(ej === null))) {
@@ -4197,7 +4198,7 @@ export function xatP4gRun(argv: unknown, stdinStr: unknown, wantRc: unknown, tok
   const out = head(tail(res));
   const err = nth(2n, res);
   if ((!(rc === wantRc))) {
-    return (label + " expected rc=" + String(wantRc) + " got " + String(rc) + " stdout=" + xatTrunc(out, 120n) + " stderr=" + xatTrunc(err, 200n));
+    return (label + " expected rc=" + al_str(wantRc) + " got " + al_str(rc) + " stdout=" + xatTrunc(out, 120n) + " stderr=" + xatTrunc(err, 200n));
   } else {
     const miss = xatCheckAllTokens((out + err), toks);
     if ((miss === null)) {
@@ -4287,7 +4288,7 @@ export function xatP4gTrace(cliBin: unknown, comp: unknown, lp: unknown, td: unk
   const res = sysExec([cliBin, "--compiler", comp, "--file", lp, "--trace", "tr-id", "--run", "tr-cases"], "");
   const err = nth(2n, res);
   if ((!(head(res) === 0n))) {
-    return ("Phase4 --trace JSON run failed rc=" + String(head(res)) + " " + xatTrunc(err, 200n));
+    return ("Phase4 --trace JSON run failed rc=" + al_str(head(res)) + " " + xatTrunc(err, 200n));
   } else {
     const miss = xatCheckAllTokens(err, [
       "TRACE {\"fn\":\"tr-id\"",
@@ -4341,7 +4342,7 @@ export function xatP4gTrace(cliBin: unknown, comp: unknown, lp: unknown, td: unk
         (() => {
           const rfn = sysExec([cliBin, "--compiler", comp, "--file", fnP, "--trace", "*", "--run", "tr-run"], "");
           if ((!(head(rfn) === 0n))) {
-            return ("Phase4 --trace invalid-UTF8 fn name failed rc=" + String(head(rfn)) + " " + xatTrunc(nth(2n, rfn), 200n));
+            return ("Phase4 --trace invalid-UTF8 fn name failed rc=" + al_str(head(rfn)) + " " + xatTrunc(nth(2n, rfn), 200n));
           } else if (((!(al_truthy(xatContains(nth(2n, rfn), "TRACE {\"fn\":\"f\\u00ff\"")))) ||
             al_truthy(xatContains(nth(2n, rfn), badFn)))) {
             return ("Phase4 --trace invalid-UTF8 fn name leaked raw bytes: " + xatTrunc(nth(2n, rfn), 200n));
@@ -4396,7 +4397,7 @@ export function xatRunPhase4(cfg: unknown, td: unknown): unknown {
     return e;
   } else {
     const ms = xatMsSince(t0);
-    print(("  [PASS] Phase 4 (" + String(ms) + " ms): " + "Pass-3 130-arg+61b overflow+qword eq, 2-Gen WB+>6MB tenured+30k weak-sym, " + "real backtraces AOT+JIT+fatal, --aln-manifest & --repl-*, stack-overflow LispError, runtime flag validation, non-regular read-file/mmap-file, UTF-8-safe --trace OK"));
+    print(("  [PASS] Phase 4 (" + al_str(ms) + " ms): " + "Pass-3 130-arg+61b overflow+qword eq, 2-Gen WB+>6MB tenured+30k weak-sym, " + "real backtraces AOT+JIT+fatal, --aln-manifest & --repl-*, stack-overflow LispError, runtime flag validation, non-regular read-file/mmap-file, UTF-8-safe --trace OK"));
     return null;
   }
 }
@@ -4566,7 +4567,7 @@ export function xatCheckPureRejects(comp: unknown, td: unknown, cases: unknown):
     const rc = head(res);
     const err = nth(2n, res);
     if (((rc === 0n) || (!(al_truthy(xatContains(err, tok)))))) {
-      return ("Phase5 pure-by-default did not reject " + lbl + " (want " + tok + "): rc=" + String(rc) + " err=" + err);
+      return ("Phase5 pure-by-default did not reject " + lbl + " (want " + tok + "): rc=" + al_str(rc) + " err=" + err);
     } else {
       return xatCheckPureRejects(comp, td, tail(cases));
     }
@@ -4778,8 +4779,8 @@ export function xatRunPhase5ActorsTcp(comp: unknown, evalBin: unknown, td: unkno
           return ("Phase5 p5-zerocopy mismatch: " + outZ);
         } else {
           const base = (29500n + al_mod(sysTimeNs(), 3000n));
-          const p1S = String(base);
-          const p2S = String((base + 1n));
+          const p1S = al_str(base);
+          const p2S = al_str((base + 1n));
           const n1Lp = xatPathJoin(td, "p5_n1.aln");
           const n2Lp = xatPathJoin(td, "p5_n2.aln");
           const n2Bp = xatPathJoin(td, "p5_n2_elf");
@@ -4808,9 +4809,9 @@ export function xatRunPhase5ActorsTcp(comp: unknown, evalBin: unknown, td: unkno
               } else {
                 const rN1 = tail(mN1);
                 if ((!(head(rN1) === 0n))) {
-                  return ("Phase5 TCP Node1 rc=" + String(head(rN1)) + " err=" + nth(2n, rN1));
+                  return ("Phase5 TCP Node1 rc=" + al_str(head(rN1)) + " err=" + nth(2n, rN1));
                 } else if ((!(head(rN2) === 0n))) {
-                  return ("Phase5 TCP Node2 rc=" + String(head(rN2)) + " err=" + nth(2n, rN2));
+                  return ("Phase5 TCP Node2 rc=" + al_str(head(rN2)) + " err=" + nth(2n, rN2));
                 } else if ((!(al_equal(xatTrim(head(tail(rN2))), "(dist-ok #<pid:1.1> (tcp 2000000000000000000000000000000 t 2 4 t 0 4194304))")))) {
                   return ("Phase5 TCP Node2 mismatch: " + head(tail(rN2)));
                 } else if ((!(al_equal(xatTrim(head(tail(rN1))), "bye")))) {
@@ -4884,7 +4885,7 @@ export function xatSecNetIdleWorker(parent: unknown, port: unknown): unknown {
     [
       "/bin/bash",
       "-c",
-      ("exec 3<>/dev/tcp/127.0.0.1/" + String(port) + "; head -c 40 <&3 >/dev/null; read -t 12 -n 1 -u 3 x; exit $?")
+      ("exec 3<>/dev/tcp/127.0.0.1/" + al_str(port) + "; head -c 40 <&3 >/dev/null; read -t 12 -n 1 -u 3 x; exit $?")
     ],
     ""
   );
@@ -4898,7 +4899,7 @@ export function xatSecNetInject(port: unknown): unknown {
     [
       "/bin/bash",
       "-c",
-      ("exec 3<>/dev/tcp/127.0.0.1/" + String(port) + "; " + "printf '\\x45\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x07\\x00\\x00\\x00\\x03\\x40\\x00\\x00\\x00INJECTED-FROM-NETWORK-0123456789abcdefghijklmnopqrstuvwxyzABCDEF' >&3; sleep 0.3")
+      ("exec 3<>/dev/tcp/127.0.0.1/" + al_str(port) + "; " + "printf '\\x45\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x07\\x00\\x00\\x00\\x03\\x40\\x00\\x00\\x00INJECTED-FROM-NETWORK-0123456789abcdefghijklmnopqrstuvwxyzABCDEF' >&3; sleep 0.3")
     ],
     ""
   );
@@ -4908,7 +4909,7 @@ export function xatSecNetInject(port: unknown): unknown {
 /** @caps !exec */
 export function xatSecNetClient(bin: unknown, cookie: unknown, tag: unknown, port: unknown): unknown {
   return sysExec(
-    xatSecNetArgv(cookie, null, bin, ["--call", "sec-net-cli", "--args", ("(\"" + tag + "\" " + String(port) + ")")]),
+    xatSecNetArgv(cookie, null, bin, ["--call", "sec-net-cli", "--args", ("(\"" + tag + "\" " + al_str(port) + ")")]),
     ""
   );
 }
@@ -4917,7 +4918,7 @@ export function xatSecNetClient(bin: unknown, cookie: unknown, tag: unknown, por
 /** @caps !exec */
 export function xatSecNetEvalClient(evalBin: unknown, lp: unknown, cookie: unknown, tag: unknown, port: unknown): unknown {
   return sysExec(
-    xatSecNetArgv(cookie, null, evalBin, ["--eval-file", lp, "--call", "sec-net-cli", "--args", ("(\"" + tag + "\" " + String(port) + ")")]),
+    xatSecNetArgv(cookie, null, evalBin, ["--eval-file", lp, "--call", "sec-net-cli", "--args", ("(\"" + tag + "\" " + al_str(port) + ")")]),
     ""
   );
 }
@@ -4988,15 +4989,15 @@ export function xatSecNetCollect(needs: unknown, acc: unknown): unknown {
 export function xatSecNetSrvOk(acc: unknown, tag: unknown): unknown {
   const e = assoc(tag, acc);
   if ((e === null)) {
-    return ("SecNet " + String(tag) + " server never finished");
+    return ("SecNet " + al_str(tag) + " server never finished");
   } else {
     const res = head(tail(e));
     if ((!(head(res) === 0n))) {
-      return ("SecNet " + String(tag) + " server rc=" + String(head(res)) + " err=" + xatTrunc(nth(2n, res), 200n));
+      return ("SecNet " + al_str(tag) + " server rc=" + al_str(head(res)) + " err=" + xatTrunc(nth(2n, res), 200n));
     } else if (al_equal(xatTrim(head(tail(res))), "(\"good\")")) {
       return null;
     } else {
-      return ("SecNet " + String(tag) + " delivered " + xatTrunc(head(tail(res)), 200n) + " (expected only the authenticated message)");
+      return ("SecNet " + al_str(tag) + " delivered " + xatTrunc(head(tail(res)), 200n) + " (expected only the authenticated message)");
     }
   }
 }
@@ -5044,7 +5045,7 @@ export function xatSecNetPos(bin: unknown, evalBin: unknown, lp: unknown): unkno
   const p2 = al_wrap((base + 1n));
   const p3 = al_wrap((base + 2n));
   const p4 = al_wrap((base + 3n));
-  const ckb = ("sec-net-cookie-" + String(sysTimeNs()) + "-");
+  const ckb = ("sec-net-cookie-" + al_str(sysTimeNs()) + "-");
   const ck = (ckb + "A");
   const me = self();
   const k1 = ("0100007F:" + xatSecNetHex4(p1) + " 00000000:0000 0A");
@@ -5057,7 +5058,7 @@ export function xatSecNetPos(bin: unknown, evalBin: unknown, lp: unknown): unkno
     [
       me,
       sym("w1"),
-      xatSecNetArgv(ck, null, bin, ["--call", "sec-net-srv", "--args", ("(" + String(p1) + " 20000)")])
+      xatSecNetArgv(ck, null, bin, ["--call", "sec-net-srv", "--args", ("(" + al_str(p1) + " 20000)")])
     ]
   );
   const _w2 = spawn(
@@ -5065,7 +5066,7 @@ export function xatSecNetPos(bin: unknown, evalBin: unknown, lp: unknown): unkno
     [
       me,
       sym("w2"),
-      xatSecNetArgv(ck, ["ALIEN_NODE_BIND=0.0.0.0"], bin, ["--call", "sec-net-srv", "--args", ("(" + String(p2) + " 20000)")])
+      xatSecNetArgv(ck, ["ALIEN_NODE_BIND=0.0.0.0"], bin, ["--call", "sec-net-srv", "--args", ("(" + al_str(p2) + " 20000)")])
     ]
   );
   const _w3 = spawn(
@@ -5073,7 +5074,7 @@ export function xatSecNetPos(bin: unknown, evalBin: unknown, lp: unknown): unkno
     [
       me,
       sym("w3"),
-      xatSecNetArgv(ck, null, bin, ["--call", "sec-net-srv", "--args", ("(" + String(p3) + " 20000)")])
+      xatSecNetArgv(ck, null, bin, ["--call", "sec-net-srv", "--args", ("(" + al_str(p3) + " 20000)")])
     ]
   );
   const _w4 = (
@@ -5083,16 +5084,16 @@ export function xatSecNetPos(bin: unknown, evalBin: unknown, lp: unknown): unkno
         [
           me,
           sym("w4"),
-          xatSecNetArgv(ck, null, evalBin, ["--eval-file", lp, "--call", "sec-net-srv", "--args", ("(" + String(p4) + " 20000)")])
+          xatSecNetArgv(ck, null, evalBin, ["--eval-file", lp, "--call", "sec-net-srv", "--args", ("(" + al_str(p4) + " 20000)")])
         ]
       )
       : null
   );
   const tcp = xatSecNetWaitListen((al_truthy(haveEval) ? [k1, k2Any, k3, k4] : [k1, k2Any, k3]), 80n);
   if ((tcp === null)) {
-    return ("SecNet listeners (127.0.0.1:" + String(p1) + ", ALIEN_NODE_BIND 0.0.0.0:" + String(p2) + ", 127.0.0.1:" + String(p3) + ") not found in /proc/net/tcp");
+    return ("SecNet listeners (127.0.0.1:" + al_str(p1) + ", ALIEN_NODE_BIND 0.0.0.0:" + al_str(p2) + ", 127.0.0.1:" + al_str(p3) + ") not found in /proc/net/tcp");
   } else if (al_truthy(xatContains(tcp, k1Any))) {
-    return ("SecNet node-listen bound 0.0.0.0:" + String(p1) + " by default (must be loopback only)");
+    return ("SecNet node-listen bound 0.0.0.0:" + al_str(p1) + " by default (must be loopback only)");
   } else {
     const _idle = spawn(xatSecNetIdleWorker, [me, p3]);
     const _a = xatSecNetBattery(bin, p1, ckb);
@@ -5131,9 +5132,9 @@ export function xatSecNetPos(bin: unknown, evalBin: unknown, lp: unknown): unkno
             const rc = head(head(tail(idle)));
             const ms = head(tail(head(tail(idle))));
             if ((!(rc === 1n))) {
-              return ("SecNet idle unauthenticated socket was not closed by the listener (rc=" + String(rc) + ")");
+              return ("SecNet idle unauthenticated socket was not closed by the listener (rc=" + al_str(rc) + ")");
             } else if (((ms < 3500n) || (ms > 7500n))) {
-              return ("SecNet handshake timeout not ~5 s: closed after " + String(ms) + " ms");
+              return ("SecNet handshake timeout not ~5 s: closed after " + al_str(ms) + " ms");
             } else {
               return null;
             }
@@ -5514,7 +5515,7 @@ export function xatSecNetChat(port: unknown, payload: unknown): unknown {
     [
       "/bin/bash",
       "-c",
-      ("exec 3<>/dev/tcp/127.0.0.1/" + String(port) + "; head -c 40 <&3 | od -An -tx1 | tr -d ' \\n'; echo; " + "printf '" + xatSecNetEscLoop(payload, 0n, al_len(payload), null) + "' >&3; " + "timeout 4 cat <&3 | wc -c")
+      ("exec 3<>/dev/tcp/127.0.0.1/" + al_str(port) + "; head -c 40 <&3 | od -An -tx1 | tr -d ' \\n'; echo; " + "printf '" + xatSecNetEscLoop(payload, 0n, al_len(payload), null) + "' >&3; " + "timeout 4 cat <&3 | wc -c")
     ],
     ""
   )));
@@ -5544,7 +5545,7 @@ export function xatSecNetHsChecks(acc: unknown, ck: unknown, chal1: unknown, cha
     (
       (al_len(cap) === 64n)
         ? null
-        : ("SecNet fake listener should receive exactly Nc|MAC (64 bytes), got " + String(al_len(cap)))
+        : ("SecNet fake listener should receive exactly Nc|MAC (64 bytes), got " + al_str(al_len(cap)))
     ),
     (al_truthy(xatContains(cap, ck)) ? "SecNet COOKIE LEAKED to a fake listener" : null),
     (
@@ -5591,7 +5592,7 @@ export function xatSecNetHsChecks(acc: unknown, ck: unknown, chal1: unknown, cha
           if ((rc === 0n)) {
             return "SecNet node-connect to a silent listener did not fail";
           } else if (((ms < 3500n) || (ms > 7800n))) {
-            return ("SecNet connector handshake timeout not ~5 s: " + String(ms) + " ms");
+            return ("SecNet connector handshake timeout not ~5 s: " + al_str(ms) + " ms");
           } else {
             return null;
           }
@@ -5609,7 +5610,7 @@ export function xatSecNetHs(comp: unknown, bin: unknown, td: unknown): unknown {
   const pf1 = al_wrap((base + 1n));
   const p5 = al_wrap((base + 2n));
   const p6 = al_wrap((base + 3n));
-  const ckb = ("sec-hs-cookie-" + String(sysTimeNs()) + "-");
+  const ckb = ("sec-hs-cookie-" + al_str(sysTimeNs()) + "-");
   const ck = (ckb + "A");
   const ckw = (ckb + "W");
   const me = self();
@@ -5627,7 +5628,7 @@ export function xatSecNetHs(comp: unknown, bin: unknown, td: unknown): unknown {
       [
         me,
         sym("w5"),
-        xatSecNetArgv(ck, null, bin, ["--call", "sec-net-srv", "--args", ("(" + String(p5) + " 20000)")])
+        xatSecNetArgv(ck, null, bin, ["--call", "sec-net-srv", "--args", ("(" + al_str(p5) + " 20000)")])
       ]
     );
     const _w6 = spawn(
@@ -5635,7 +5636,7 @@ export function xatSecNetHs(comp: unknown, bin: unknown, td: unknown): unknown {
       [
         me,
         sym("w6"),
-        xatSecNetArgv(ckw, null, bin, ["--call", "sec-net-srv", "--args", ("(" + String(p6) + " 6000)")])
+        xatSecNetArgv(ckw, null, bin, ["--call", "sec-net-srv", "--args", ("(" + al_str(p6) + " 6000)")])
       ]
     );
     const keys = [
@@ -5744,7 +5745,7 @@ export function xatRunPhase5(cfg: unknown, td: unknown): unknown {
     return e;
   } else {
     const ms = xatMsSince(t0);
-    print(("  [PASS] Phase 5 (" + String(ms) + " ms): " + "Pass-5 pure-by-default dialect (vec/values/fx/case/HAMT/bytes), 5 legacy rejects, " + "--shake/--profile/xa-jit-call/--compile-daemon, " + "actors+5k ring+1MiB zero-copy eq=(t t t), 2-proc TCP remote JIT OK, " + "TCP transport loopback + mutual HMAC-SHA256 handshake (no cookie on the wire, replay/fake-peer rejected) + SHA-256/HMAC KATs OK"));
+    print(("  [PASS] Phase 5 (" + al_str(ms) + " ms): " + "Pass-5 pure-by-default dialect (vec/values/fx/case/HAMT/bytes), 5 legacy rejects, " + "--shake/--profile/xa-jit-call/--compile-daemon, " + "actors+5k ring+1MiB zero-copy eq=(t t t), 2-proc TCP remote JIT OK, " + "TCP transport loopback + mutual HMAC-SHA256 handshake (no cookie on the wire, replay/fake-peer rejected) + SHA-256/HMAC KATs OK"));
     return null;
   }
 }
@@ -5949,8 +5950,8 @@ export function xatXmLink(linker: unknown, comp: unknown, man: unknown, elf: unk
   if ((ok === null)) {
     return out;
   } else if ((al_truthy(wantUmiss) &&
-    (!(al_truthy(xatContains(out, ("\"user_misses\": " + String(wantUmiss) + ","))))))) {
-    return (label + " expected user_misses=" + String(wantUmiss) + " got: " + xatTrunc(out, 400n));
+    (!(al_truthy(xatContains(out, ("\"user_misses\": " + al_str(wantUmiss) + ","))))))) {
+    return (label + " expected user_misses=" + al_str(wantUmiss) + " got: " + xatTrunc(out, 400n));
   } else {
     return null;
   }
@@ -6143,7 +6144,7 @@ export function xatRunPhase6(cfg: unknown, td: unknown): unknown {
             return eXm;
           } else {
             const ms = xatMsSince(t0);
-            print(("  [PASS] Phase 6 (" + String(ms) + " ms): " + "10/10 Pass-6 OS/binary builtins OK, " + sEv + ", " + sLk + "+xmod, " + sCl));
+            print(("  [PASS] Phase 6 (" + al_str(ms) + " ms): " + "10/10 Pass-6 OS/binary builtins OK, " + sEv + ", " + sLk + "+xmod, " + sCl));
             return null;
           }
         }
@@ -6374,10 +6375,10 @@ export function xatRunPhase7(cfg: unknown, td: unknown): unknown {
         } else {
           const gcN = xatExtractIntAfter(errG, "GC_COLLECTIONS=");
           if ((gcN < 3n)) {
-            return ("Phase7 slice expected >=3 GCs, got " + String(gcN));
+            return ("Phase7 slice expected >=3 GCs, got " + al_str(gcN));
           } else {
             const ms = xatMsSince(t0);
-            print(("  [PASS] Phase 7 (" + String(ms) + " ms): " + "Wave 1-3 pure-by-default + " + xatObjdumpNote() + ": SSE2, slice+GC(" + String(gcN) + "), " + "HAMT(eq-noop/merge), f64+vec, defstruct+match(100k TCO), " + "pvec(1500), pmap(pool+nested), 8-actor sys-exec OK"));
+            print(("  [PASS] Phase 7 (" + al_str(ms) + " ms): " + "Wave 1-3 pure-by-default + " + xatObjdumpNote() + ": SSE2, slice+GC(" + al_str(gcN) + "), " + "HAMT(eq-noop/merge), f64+vec, defstruct+match(100k TCO), " + "pvec(1500), pmap(pool+nested), 8-actor sys-exec OK"));
             return null;
           }
         }
@@ -6563,7 +6564,7 @@ export function xatRunPhase8(cfg: unknown, td: unknown): unknown {
                 } else {
                   const gcN = xatExtractIntAfter(err2g, "GC_COLLECTIONS=");
                   const ms = xatMsSince(t0);
-                  print(("  [PASS] Phase 8 (" + String(ms) + " ms): " + "-O1 == -O2 exact parity + " + xatObjdumpNote() + " + GC64K(" + String(gcN) + "): " + "leaf-TCO, escape-slice, FBIP(5000+nil-guard), mv3, tco6, cons2, peel-inline, " + sCli));
+                  print(("  [PASS] Phase 8 (" + al_str(ms) + " ms): " + "-O1 == -O2 exact parity + " + xatObjdumpNote() + " + GC64K(" + al_str(gcN) + "): " + "leaf-TCO, escape-slice, FBIP(5000+nil-guard), mv3, tco6, cons2, peel-inline, " + sCli));
                   return null;
                 }
               }
@@ -6822,7 +6823,7 @@ export function xatRunPhase9(cfg: unknown, td: unknown): unknown {
                 } else {
                   const gcN = xatExtractIntAfter(err2g, "GC_COLLECTIONS=");
                   const ms = xatMsSince(t0);
-                  print(("  [PASS] Phase 9 (" + String(ms) + " ms): " + "gradual types + unboxed f64 + vec(0..6) + struct->vec + " + "-O1 == -O2 == GC64K(" + String(gcN) + ") + 4x Type error OK"));
+                  print(("  [PASS] Phase 9 (" + al_str(ms) + " ms): " + "gradual types + unboxed f64 + vec(0..6) + struct->vec + " + "-O1 == -O2 == GC64K(" + al_str(gcN) + ") + 4x Type error OK"));
                   return null;
                 }
               }
@@ -6885,7 +6886,7 @@ export function xatSecFnDefsCaps(cases: unknown, idx: unknown, forceCaps: unknow
   } else {
     const body = nth(1n, head(cases));
     const caps = ((!(al_equal(forceCaps, ""))) ? forceCaps : ((al_truthy(xatContains(body, "print \"S\"")) || al_truthy(xatContains(body, "(shp-"))) ? " (!io !dyn)" : ((al_truthy(xatContains(body, "(print ")) || al_truthy(xatContains(body, "(sk6 "))) ? " !io" : (al_truthy(xatContains(body, "(xa-try ")) ? " !try" : (al_truthy(xatContains(body, "(xa-jit-call ")) ? " !jit" : "")))));
-    return xatSecFnDefsCaps(tail(cases), al_wrap((idx + 1n)), forceCaps, cons(("(def s" + String(idx) + " ()" + caps + " " + body + ")"), acc));
+    return xatSecFnDefsCaps(tail(cases), al_wrap((idx + 1n)), forceCaps, cons(("(def s" + al_str(idx) + " ()" + caps + " " + body + ")"), acc));
   }
 }
 
@@ -6901,7 +6902,7 @@ export function xatSecRunBad(bin: unknown, cases: unknown, idx: unknown, label: 
     return null;
   } else {
     const c = head(cases);
-    const e = xatExpectFailTokens([bin, "--call", ("s" + String(idx))], [nth(2n, c)], (label + " " + head(c)));
+    const e = xatExpectFailTokens([bin, "--call", ("s" + al_str(idx))], [nth(2n, c)], (label + " " + head(c)));
     if ((e === null)) {
       return xatSecRunBad(bin, tail(cases), al_wrap((idx + 1n)), label);
     } else {
@@ -6930,7 +6931,7 @@ export function xatSecCutBt(s: unknown): unknown {
 export function xatSecRun1(bin: unknown, fn: unknown, gc: unknown): unknown {
   const argv = (al_truthy(gc) ? [bin, "--gc-size", "65536", "--call", fn] : [bin, "--call", fn]);
   const res = sysExec(argv, "");
-  return ("rc=" + String(head(res)) + " out=" + xatTrim(head(tail(res))) + " err=" + xatSecCutBt(xatTrim(nth(2n, res))));
+  return ("rc=" + al_str(head(res)) + " out=" + xatTrim(head(tail(res))) + " err=" + xatSecCutBt(xatTrim(nth(2n, res))));
 }
 
 /** Write a temporary `.aln` snippet and compile it at -O1 or -O2, returning `(err bin-path)`. */
@@ -7016,8 +7017,8 @@ export function xatSecD2BadLoop(dm: unknown, comp: unknown, td: unknown, cases: 
     return null;
   } else {
     const c = head(cases);
-    const lp = xatPathJoin(td, ("sec_unb" + String(idx) + ".aln"));
-    const bp = xatPathJoin(td, ("sec_unb" + String(idx) + "_elf"));
+    const lp = xatPathJoin(td, ("sec_unb" + al_str(idx) + ".aln"));
+    const bp = xatPathJoin(td, ("sec_unb" + al_str(idx) + "_elf"));
     writeFile(lp, nth(1n, c));
     const e2 = xatDmExpectFailTokens(dm, comp, lp, bp, null, [("Unbound variable: " + head(names))], ("SecD2 -O1 " + head(c)));
     const e3 = xatDmExpectFailTokens(dm, comp, lp, bp, true, [("Unbound variable: " + head(names))], ("SecD2 -O2 " + head(c)));
@@ -7115,7 +7116,7 @@ export function xatSecD2Xao(linker: unknown, comp: unknown, td: unknown): unknow
     } else {
       const run = sysExec([xe], "");
       if ((!(head(run) === 5n))) {
-        return ("SecD2 xao cross-module read expected rc=5 got " + String(head(run)));
+        return ("SecD2 xao cross-module read expected rc=5 got " + al_str(head(run)));
       } else {
         writeFile(xb, "(defun xa-cli-main () zzz-nowhere)\n");
         return xatExpectFailTokens([
@@ -7195,7 +7196,7 @@ export function xatSecD3Cmp(b1: unknown, b2: unknown, cases: unknown, idx: unkno
     return null;
   } else {
     const c = head(cases);
-    const fn = ("s" + String(idx));
+    const fn = ("s" + al_str(idx));
     const r1 = xatSecRun1(b1, fn, null);
     const r2 = xatSecRun1(b2, fn, null);
     const r2g = xatSecRun1(b2, fn, true);
@@ -7446,8 +7447,8 @@ export function xatSecArLoop(dm: unknown, comp: unknown, td: unknown, cases: unk
     return null;
   } else {
     const c = head(cases);
-    const lp = xatPathJoin(td, ("sec_ar" + String(idx) + ".aln"));
-    const bp = xatPathJoin(td, ("sec_ar" + String(idx) + "_elf"));
+    const lp = xatPathJoin(td, ("sec_ar" + al_str(idx) + ".aln"));
+    const bp = xatPathJoin(td, ("sec_ar" + al_str(idx) + "_elf"));
     writeFile(lp, nth(1n, c));
     const e = xatFirstErr([
       xatDmExpectFailTokens(dm, comp, lp, bp, null, [nth(2n, c)], ("SecArity -O1 " + head(c))),
@@ -7588,7 +7589,7 @@ export function xatSecAxRun(linker: unknown, comp: unknown, td: unknown, kf: unk
     if ((head(run) === want)) {
       return null;
     } else {
-      return (label + " expected rc=" + String(want) + " got " + String(head(run)) + " (poisoned cache object was linked)");
+      return (label + " expected rc=" + al_str(want) + " got " + al_str(head(run)) + " (poisoned cache object was linked)");
     }
   }
 }
@@ -7910,7 +7911,7 @@ export function xatSecShPlist(k: unknown, i: unknown, acc: unknown): unknown {
   if ((i >= k)) {
     return stringJoin(reverse(acc), " ");
   } else {
-    return xatSecShPlist(k, al_wrap((i + 1n)), cons(("p" + String(i)), acc));
+    return xatSecShPlist(k, al_wrap((i + 1n)), cons(("p" + al_str(i)), acc));
   }
 }
 
@@ -7921,7 +7922,7 @@ export function xatSecShLam(k: unknown): unknown {
 
 /** cases for one (name, expr): let / let* / lambda-param / mv-let binder shapes + a param shape */
 export function xatSecShBinderCases(name: unknown, idx: unknown, lam: unknown, expr: unknown): unknown {
-  const pfn = ("shp-" + String(idx));
+  const pfn = ("shp-" + al_str(idx));
   return [
     [(name + " let"), ("(let ((" + name + " " + lam + ")) (let ((x 3)) " + expr + "))"), "S"],
     [(name + " let*"), ("(let* ((" + name + " " + lam + ")) (let ((x 3)) " + expr + "))"), "S"],
@@ -7941,7 +7942,7 @@ export function xatSecShBinderCases(name: unknown, idx: unknown, lam: unknown, e
 
 /** Build a helper definition whose parameter shadows a target builtin name. */
 export function xatSecShParDef(name: unknown, idx: unknown, expr: unknown): unknown {
-  return ("(def shp-" + String(idx) + " (" + name + ") !dyn (let ((x 3)) " + expr + "))\n");
+  return ("(def shp-" + al_str(idx) + " (" + name + ") !dyn (let ((x 3)) " + expr + "))\n");
 }
 
 /** Batch all binder-shadowing entries (only local bindings, zero top-level shadowing) into one O1/O2 pair. */
@@ -8005,7 +8006,7 @@ export function xatSecShDriverCalls(i: unknown, n: unknown, acc: unknown): unkno
   if ((i >= n)) {
     return ("(def sh-run-all () (!io !dyn !try) (list " + stringJoin(reverse(acc), " ") + "))\n");
   } else {
-    return xatSecShDriverCalls(al_wrap((i + 1n)), n, cons(("(progn (print \"B\") (xa-try (lambda () (s" + String(i) + "))))"), acc));
+    return xatSecShDriverCalls(al_wrap((i + 1n)), n, cons(("(progn (print \"B\") (xa-try (lambda () (s" + al_str(i) + "))))"), acc));
   }
 }
 
@@ -8038,7 +8039,7 @@ export function xatDiffSnippet(a: unknown, b: unknown): unknown {
   const st = ((di > 20n) ? al_wrap((di - 20n)) : 0n);
   const ea = ((al_wrap((di + 120n)) < na) ? al_wrap((di + 120n)) : na);
   const eb = ((al_wrap((di + 120n)) < nb) ? al_wrap((di + 120n)) : nb);
-  return ("diff@" + String(di) + " A=" + al_sub(a, st, ea) + " B=" + al_sub(b, st, eb));
+  return ("diff@" + al_str(di) + " A=" + al_sub(a, st, ea) + " B=" + al_sub(b, st, eb));
 }
 
 /** Compile and run a batched shadowing test suite under `-O1`, `-O2`, and `-O2` GC64K, asserting identical output and exact `B/S` marker counts. */
@@ -8071,7 +8072,7 @@ export function xatSecShRunBatch(dm: unknown, comp: unknown, td: unknown, pdefs:
         al_truthy(xatContains(r1, "B\nB\n")) ||
         al_truthy(xatContains(r1, "B\n(")))) {
         const nl = al_len(r1);
-        return ("SecShadow binder case mismatch (expected " + String(nc) + " B/S pairs, got " + String(nbs) + "): tail=" + al_sub(r1, ((nl > 240n) ? al_wrap((nl - 240n)) : 0n), nl));
+        return ("SecShadow binder case mismatch (expected " + al_str(nc) + " B/S pairs, got " + al_str(nbs) + "): tail=" + al_sub(r1, ((nl > 240n) ? al_wrap((nl - 240n)) : 0n), nl));
       } else {
         return null;
       }
@@ -8671,7 +8672,7 @@ export function xatSecTypesRun(cfg: unknown, td: unknown): unknown {
   if ((vecp(tr) && al_eq(al_at(tr, 0n), sym("ok")))) {
     return al_at(tr, 1n);
   } else {
-    return ("Phase9 exception: " + String(al_at(tr, 1n)));
+    return ("Phase9 exception: " + al_str(al_at(tr, 1n)));
   }
 }
 
@@ -9355,7 +9356,7 @@ export function xatRunPhase10(cfg: unknown, td: unknown): unknown {
               return e10e;
             } else {
               const ms = xatMsSince(t0);
-              print(("  [PASS] Phase 10 (" + String(ms) + " ms): " + "f64-struct+xmm-TCO + i64/f64-vec + HAMT + TCO-reclaim(-O1==-O2==GC64K(" + String(gcN) + ")) + " + "contracts + caps + W^X sandbox(6) + DX(--json/git-diff/daemon) OK"));
+              print(("  [PASS] Phase 10 (" + al_str(ms) + " ms): " + "f64-struct+xmm-TCO + i64/f64-vec + HAMT + TCO-reclaim(-O1==-O2==GC64K(" + al_str(gcN) + ")) + " + "contracts + caps + W^X sandbox(6) + DX(--json/git-diff/daemon) OK"));
               return null;
             }
           }
@@ -9814,7 +9815,7 @@ export function xatRunPhase11(cfg: unknown, td: unknown): unknown {
               return e11e;
             } else {
               const ms = xatMsSince(t0);
-              print(("  [PASS] Phase 11 (" + String(ms) + " ms): " + "SSE2(axpy/0..17)+RAW_I64_STRUCT+mmap(-O1==-O2==GC64K(" + String(gcN) + ")) + " + "ADT/match(3x err)+decreases + --verify(sorry=0) + AF_UNIX daemon(--fast/--eval-fast) + " + "sandbox-stats/--profile-json/--trace OK"));
+              print(("  [PASS] Phase 11 (" + al_str(ms) + " ms): " + "SSE2(axpy/0..17)+RAW_I64_STRUCT+mmap(-O1==-O2==GC64K(" + al_str(gcN) + ")) + " + "ADT/match(3x err)+decreases + --verify(sorry=0) + AF_UNIX daemon(--fast/--eval-fast) + " + "sandbox-stats/--profile-json/--trace OK"));
               return null;
             }
           }
@@ -10234,7 +10235,7 @@ export function xatRunPhase12(cfg: unknown, td: unknown): unknown {
         return est;
       } else {
         const ms = xatMsSince(t0);
-        print(("  [PASS] Phase 12 (" + String(ms) + " ms): " + "58x RT(-O1/-O2/GC64K)+19x SB(stack-guard/actor/jit-cap/fs-ro/list300/map/spawn/evac)+self-TCO/FBIP/LICM/verify-opt/daemon OK"));
+        print(("  [PASS] Phase 12 (" + al_str(ms) + " ms): " + "58x RT(-O1/-O2/GC64K)+19x SB(stack-guard/actor/jit-cap/fs-ro/list300/map/spawn/evac)+self-TCO/FBIP/LICM/verify-opt/daemon OK"));
         return null;
       }
     }
@@ -10750,7 +10751,7 @@ export function xatSecSandboxRun(cfg: unknown, td: unknown): unknown {
       } else if ((!(est === null))) {
         return est;
       } else {
-        print(("  [PASS] SecSandbox (" + String(xatMsSince(t0)) + " ms): " + "jit/nested/xa-try caps, 16 MiB sandbox stack, nesting/width/cost guards (time-bounded), daemon survival OK"));
+        print(("  [PASS] SecSandbox (" + al_str(xatMsSince(t0)) + " ms): " + "jit/nested/xa-try caps, 16 MiB sandbox stack, nesting/width/cost guards (time-bounded), daemon survival OK"));
         return null;
       }
     }
@@ -10775,7 +10776,7 @@ export function xatRunPhase13Core(cfg: unknown, td: unknown): unknown {
         return e13c;
       } else {
         const ms = xatMsSince(t0);
-        print(("  [PASS] Phase 13 (" + String(ms) + " ms): " + "AVX2+FMA3(0..33/set/put/BigInt/alias)+FBIP(i64/vec/f64/axpy/alias/const/rev-vlin-log)+" + "LICM(xmm12..15/shadow)+CF-GPR(r8/r9/r11/cf-let-bug/dyn-cca)+leaf-case(-O1==-O2==GC64K(" + String(gcA) + "," + String(gcB) + "," + String(gcC) + ")) OK"));
+        print(("  [PASS] Phase 13 (" + al_str(ms) + " ms): " + "AVX2+FMA3(0..33/set/put/BigInt/alias)+FBIP(i64/vec/f64/axpy/alias/const/rev-vlin-log)+" + "LICM(xmm12..15/shadow)+CF-GPR(r8/r9/r11/cf-let-bug/dyn-cca)+leaf-case(-O1==-O2==GC64K(" + al_str(gcA) + "," + al_str(gcB) + "," + al_str(gcC) + ")) OK"));
         return null;
       }
     }
@@ -10872,11 +10873,11 @@ export function xatSecToolchainA2(cliBin: unknown, comp: unknown, td: unknown): 
   if ((al_truthy(m1) || al_truthy(m2) || al_truthy(m3))) {
     return ("SecA2 CLI executed a planted tool from the CWD (sh=" + (al_truthy(m1) ? "yes" : "no") + ", alien-compiler=" + (al_truthy(m2) ? "yes" : "no") + ", mktemp=" + (al_truthy(m3) ? "yes" : "no") + ")");
   } else if ((!((head(res) === 0n) && al_truthy(xatContains(head(tail(res)), "42"))))) {
-    return ("SecA2 PATH-invoked CLI failed to run the real sibling compiler: rc=" + String(head(res)) + " out=" + xatTrunc(head(tail(res)), 100n) + " err=" + xatTrunc(nth(2n, res), 120n));
+    return ("SecA2 PATH-invoked CLI failed to run the real sibling compiler: rc=" + al_str(head(res)) + " out=" + xatTrunc(head(tail(res)), 100n) + " err=" + xatTrunc(nth(2n, res), 120n));
   } else if (((head(res2) === 0n) && al_truthy(xatContains(head(tail(res2)), "42")))) {
     return null;
   } else {
-    return ("SecA2 explicit bare --compiler name failed: rc=" + String(head(res2)) + " out=" + xatTrunc(head(tail(res2)), 100n) + " err=" + xatTrunc(nth(2n, res2), 120n));
+    return ("SecA2 explicit bare --compiler name failed: rc=" + al_str(head(res2)) + " out=" + xatTrunc(head(tail(res2)), 100n) + " err=" + xatTrunc(nth(2n, res2), 120n));
   }
 }
 
@@ -10896,7 +10897,7 @@ export function xatSecToolchainA3(cliBin: unknown, td: unknown): unknown {
     (!(al_truthy(xatContains(out, "\"textconv\":\"'rel/")))))) {
     return null;
   } else {
-    return ("SecA3 textconv path is not absolute/canonical: rc=" + String(head(res)) + " out=" + xatTrunc(out, 240n));
+    return ("SecA3 textconv path is not absolute/canonical: rc=" + al_str(head(res)) + " out=" + xatTrunc(out, 240n));
   }
 }
 
@@ -10945,7 +10946,7 @@ export function xatSecToolchainA4(comp: unknown, td: unknown): unknown {
     if (((head(r) === 0n) && al_truthy(xatContains(out, "6008 \"ORIGINAL\" \"ORIGINAL\" 120 0)")))) {
       return null;
     } else {
-      return ("SecA4 mmap-file not a snapshot (rc=" + String(head(r)) + " out=" + xatTrunc(out, 160n) + " err=" + xatTrunc(nth(2n, r), 80n) + ")");
+      return ("SecA4 mmap-file not a snapshot (rc=" + al_str(head(r)) + " out=" + xatTrunc(out, 160n) + " err=" + xatTrunc(nth(2n, r), 80n) + ")");
     }
   }
 }
@@ -10996,7 +10997,7 @@ export function xatSecToolchainA6(cliBin: unknown, comp: unknown, td: unknown): 
   const script = "cli=$(readlink -f \"$1\") && cd \"$2\" && \"$cli\" --file w.aln --out-elf barebin --run demo";
   const r1 = sysExec(["/bin/sh", "-c", script, "_", cliBin, d], "");
   if ((!((head(r1) === 0n) && al_truthy(xatContains(head(tail(r1)), "7"))))) {
-    return ("SecA6 bare --out-elf name did not run: rc=" + String(head(r1)) + " out=" + xatTrunc(head(tail(r1)), 100n) + " err=" + xatTrunc(nth(2n, r1), 100n));
+    return ("SecA6 bare --out-elf name did not run: rc=" + al_str(head(r1)) + " out=" + xatTrunc(head(tail(r1)), 100n) + " err=" + xatTrunc(nth(2n, r1), 100n));
   } else {
     const r2 = sysExec(["/bin/sh", "-c", "cd \"$1\" && ./barebin --call nf", "_", d], "");
     if ((!(al_truthy(xatContains(head(tail(r2)), "cannot execute 'no-such-cmd-xyz'")) &&
@@ -11015,7 +11016,7 @@ export function xatSecToolchainA6(cliBin: unknown, comp: unknown, td: unknown): 
         al_equal(readFile(xatPathJoin(d, "victim.txt")), "orig\n"))) {
         return null;
       } else {
-        return ("SecA6 --setup-git-diff did not refuse a .gitattributes symlink: rc=" + String(head(r3)) + " out=" + xatTrunc(head(tail(r3)), 100n));
+        return ("SecA6 --setup-git-diff did not refuse a .gitattributes symlink: rc=" + al_str(head(r3)) + " out=" + xatTrunc(head(tail(r3)), 100n));
       }
     }
   }
@@ -11038,7 +11039,7 @@ export function xatSecToolchainA7(cliBin: unknown, td: unknown): unknown {
   if (al_truthy(m1)) {
     return "SecA7 CLI invoked via symlink ran the compiler planted next to the symlink";
   } else if ((!((head(r1) === 0n) && al_truthy(xatContains(head(tail(r1)), "7"))))) {
-    return ("SecA7 symlink-invoked CLI failed: rc=" + String(head(r1)) + " out=" + xatTrunc(head(tail(r1)), 100n) + " err=" + xatTrunc(nth(2n, r1), 100n));
+    return ("SecA7 symlink-invoked CLI failed: rc=" + al_str(head(r1)) + " out=" + xatTrunc(head(tail(r1)), 100n) + " err=" + xatTrunc(nth(2n, r1), 100n));
   } else {
     const g = xatPathJoin(d, "g");
     const _g1 = sysMkdir(g);
@@ -11051,7 +11052,7 @@ export function xatSecToolchainA7(cliBin: unknown, td: unknown): unknown {
       al_truthy(xatContains(ga, "diff=alien")))) {
       return null;
     } else {
-      return ("SecA7 .gitattributes was written through a hardlink/symlink or not updated: rc=" + String(head(r2)) + " err=" + xatTrunc(nth(2n, r2), 100n));
+      return ("SecA7 .gitattributes was written through a hardlink/symlink or not updated: rc=" + al_str(head(r2)) + " err=" + xatTrunc(nth(2n, r2), 100n));
     }
   }
 }
@@ -11445,7 +11446,7 @@ export function xatRunSecToolchain(cfg: unknown, td: unknown): unknown {
     xatSecToolchainA16(cli, comp, cfg.get("eval"), td, cfg.get("linker"))
   ]);
   if ((e === null)) {
-    print(("  [PASS] Security/toolchain (" + String(xatMsSince(t0)) + " ms): sys-exec-no-CWD-exec+CLI-absolute-tool-resolution+git-textconv-abs+mmap-file-snapshot+script-hygiene OK"));
+    print(("  [PASS] Security/toolchain (" + al_str(xatMsSince(t0)) + " ms): sys-exec-no-CWD-exec+CLI-absolute-tool-resolution+git-textconv-abs+mmap-file-snapshot+script-hygiene OK"));
     return null;
   } else {
     return e;
@@ -11906,7 +11907,7 @@ export function xatP14PmapRoundExpLoop(r: unknown, i: unknown, acc: unknown): un
     return stringJoin(reverse(acc), " ");
   } else {
     const s = al_wrap((al_wrap((80n * al_wrap((al_wrap((r * 100n)) + i)))) + 3160n));
-    return xatP14PmapRoundExpLoop(r, al_wrap((i + 1n)), cons(("(" + String(i) + " 80 " + String(s) + " 32 " + String(al_wrap((i + 17n))) + " t)"), acc));
+    return xatP14PmapRoundExpLoop(r, al_wrap((i + 1n)), cons(("(" + al_str(i) + " 80 " + al_str(s) + " 32 " + al_str(al_wrap((i + 17n))) + " t)"), acc));
   }
 }
 
@@ -12549,7 +12550,7 @@ export function xatCheckP14e(comp: unknown, td: unknown): unknown {
   if ((!(e === null))) {
     return [e, 0n];
   } else if ((gc <= 0n)) {
-    return [("Phase14E GC64K expected >0 minor GCs to verify hybrid nursery/oldgen FBIP reverse and 6K symtab GC survival, got " + String(gc)), 0n];
+    return [("Phase14E GC64K expected >0 minor GCs to verify hybrid nursery/oldgen FBIP reverse and 6K symtab GC survival, got " + al_str(gc)), 0n];
   } else {
     return [null, gc];
   }
@@ -12576,7 +12577,7 @@ export function xatRunPhase14(cfg: unknown, td: unknown): unknown {
     if ((!(e14b === null))) {
       return e14b;
     } else if ((gcB <= 0n)) {
-      return ("Phase14B GC64K expected >0 minor GCs to verify old-gen CoW fallback, got " + String(gcB));
+      return ("Phase14B GC64K expected >0 minor GCs to verify old-gen CoW fallback, got " + al_str(gcB));
     } else {
       const [e14c1, gcC1] = xatP14CheckParity(comp, td, "p14c_axpy", xatP14cAxpySrc(), "p14c-axpy-run", exp14cAx, true, "Phase14C-axpy");
       if ((!(e14c1 === null))) {
@@ -12615,7 +12616,7 @@ export function xatRunPhase14(cfg: unknown, td: unknown): unknown {
                         return e14e;
                       } else {
                         const ms = xatMsSince(t0);
-                        print(("  [PASS] Phase 14 (" + String(ms) + " ms): " + "L1-LUT(skip-ws/scan-atom/find-byte 0..127)+HAMT-fast(550sym/fx/mix)+" + "HAMT-FBIP(1050sym+1050int/ovw/rw/mid-lin/escape/CoW)+AVX2-4x-axpy(0..65)+" + "-O2-unroll4(asc/desc/neg/v3-LICM/i-dep)+pmap(32x4+arena-reset)+" + "14D(export-fbip/eq-tco/leaf-let/f64-xmm8/pmap-try/mini-audit/r2-shad-oob)+" + "14E(fbip-rev/inline-skip-ws/swar-hash-6ksym/noalloc) -O1==-O2==GC64K(" + String(gcA) + "," + String(gcB) + "," + String(gcC1) + "," + String(gcC2) + "," + String(gcC3) + "," + String(gcD1) + "," + String(gcD2) + "," + String(gcD3) + "," + String(gcD4) + "," + String(gcD5) + "," + String(gcE) + ") OK"));
+                        print(("  [PASS] Phase 14 (" + al_str(ms) + " ms): " + "L1-LUT(skip-ws/scan-atom/find-byte 0..127)+HAMT-fast(550sym/fx/mix)+" + "HAMT-FBIP(1050sym+1050int/ovw/rw/mid-lin/escape/CoW)+AVX2-4x-axpy(0..65)+" + "-O2-unroll4(asc/desc/neg/v3-LICM/i-dep)+pmap(32x4+arena-reset)+" + "14D(export-fbip/eq-tco/leaf-let/f64-xmm8/pmap-try/mini-audit/r2-shad-oob)+" + "14E(fbip-rev/inline-skip-ws/swar-hash-6ksym/noalloc) -O1==-O2==GC64K(" + al_str(gcA) + "," + al_str(gcB) + "," + al_str(gcC1) + "," + al_str(gcC2) + "," + al_str(gcC3) + "," + al_str(gcD1) + "," + al_str(gcD2) + "," + al_str(gcD3) + "," + al_str(gcD4) + "," + al_str(gcD5) + "," + al_str(gcE) + ") OK"));
                         return null;
                       }
                     }
@@ -12979,7 +12980,7 @@ export function xatCheckP15SeccompKernel(comp: unknown, td: unknown): unknown {
   const tokSc = ("Seccomp:" + bytesByte(9n) + "2");
   const tokNnp = ("NoNewPrivs:" + bytesByte(9n) + "1");
   if ((!(rc === 0n))) {
-    return ("Phase15D B-M3 live kernel seccomp probe exited rc=" + String(rc) + " err=" + xatTrunc(err, 200n));
+    return ("Phase15D B-M3 live kernel seccomp probe exited rc=" + al_str(rc) + " err=" + xatTrunc(err, 200n));
   } else if ((al_truthy(xatContains(out, tokSc)) && al_truthy(xatContains(out, tokNnp)))) {
     return null;
   } else {
@@ -13110,7 +13111,7 @@ export function xatRunP15dCli(cliBin: unknown, comp: unknown, td: unknown): unkn
       if ((head(res) === 0n)) {
         return "Phase15D cli --safe-jit timeout expected non-zero rc, got 0";
       } else if ((ms >= 2500n)) {
-        return ("Phase15D cli --safe-jit timeout took too long: " + String(ms) + " ms");
+        return ("Phase15D cli --safe-jit timeout took too long: " + al_str(ms) + " ms");
       } else if ((!(al_truthy(xatContains(comb, "timeout"))))) {
         return ("Phase15D cli --safe-jit timeout missing 'timeout' token in: " + xatTrunc(comb, 200n));
       } else {
@@ -13136,7 +13137,7 @@ export function xatRunP15dCli(cliBin: unknown, comp: unknown, td: unknown): unkn
         if ((head(rb) === 0n)) {
           return "Phase15D B-H1 big-int parse expected non-zero rc, got 0";
         } else if ((msb >= 2500n)) {
-          return ("Phase15D B-H1 big-int parse took too long (host parse?): " + String(msb) + " ms");
+          return ("Phase15D B-H1 big-int parse took too long (host parse?): " + al_str(msb) + " ms");
         } else {
           return null;
         }
@@ -13358,7 +13359,7 @@ export function xatRunPhase15(cfg: unknown, td: unknown): unknown {
     return err;
   } else {
     const ms = xatMsSince(t0);
-    print(("  [PASS] Phase 15 (" + String(ms) + " ms): " + "Untrusted JIT Tier1(E1-E4/D1-D4/H1-H3/M1/A-C1/A-H1/A-M1/A-M3/A-M4 + AOT-E3/A-H2 + 2MiB-actor-D1 + GC64K + E-unique-entry-args) + " + "Tier2(seccomp-bpf Seccomp:2+NoNewPrivs:1/BigInt/map/timeout/OOM/caps/6arg/raw/big-reply/E1-H1) + " + "CLI(--safe-jit/--sandbox/--json/--file-arg/B-H1/B-L1) + F1(sandbox type budgets) OK"));
+    print(("  [PASS] Phase 15 (" + al_str(ms) + " ms): " + "Untrusted JIT Tier1(E1-E4/D1-D4/H1-H3/M1/A-C1/A-H1/A-M1/A-M3/A-M4 + AOT-E3/A-H2 + 2MiB-actor-D1 + GC64K + E-unique-entry-args) + " + "Tier2(seccomp-bpf Seccomp:2+NoNewPrivs:1/BigInt/map/timeout/OOM/caps/6arg/raw/big-reply/E1-H1) + " + "CLI(--safe-jit/--sandbox/--json/--file-arg/B-H1/B-L1) + F1(sandbox type budgets) OK"));
     return null;
   }
 }
@@ -13406,7 +13407,7 @@ export function xatRunEnvStats(bin: unknown, args: unknown, label: unknown): unk
   const out = head(tail(res));
   const err = nth(2n, res);
   if ((!(rc === 0n))) {
-    return [(label + " exited rc=" + String(rc) + " out=" + xatTrunc(out, 160n) + " err=" + xatTrunc(err, 160n)), 0n, -1n, out, err];
+    return [(label + " exited rc=" + al_str(rc) + " out=" + xatTrunc(out, 160n) + " err=" + xatTrunc(err, 160n)), 0n, -1n, out, err];
   } else {
     return [null, xatExtractIntAfter(err, "GC_COLLECTIONS="), xatExtractIntAfter(err, "ALLOC_BYTES="), out, err];
   }
@@ -13839,7 +13840,7 @@ export function xatCheckP15b(comp: unknown, td: unknown): unknown {
   if ((!(ep === null))) {
     return [ep, 0n];
   } else if ((gc <= 0n)) {
-    return [("Phase15B GC64K expected >0 minor GCs for p15rf churn, got " + String(gc)), 0n];
+    return [("Phase15B GC64K expected >0 minor GCs for p15rf churn, got " + al_str(gc)), 0n];
   } else {
     const bp1 = xatPathJoin(td, "p15b_f64_sra_o1_elf");
     const bp2 = xatPathJoin(td, "p15b_f64_sra_o2_elf");
@@ -13859,7 +13860,7 @@ export function xatCheckP15b(comp: unknown, td: unknown): unknown {
           al_equal(xatTrim(ob), "3000")))) {
           return [("Phase15B $f64 ABI result mismatch: O1=" + xatTrim(o1) + " O2=" + xatTrim(o2) + " boxed=" + xatTrim(ob) + " (expected 3000)"), 0n];
         } else if (((abb < 50000n) || (al_wrap((ab1 * 10n)) >= abb) || (al_wrap((ab2 * 10n)) >= abb))) {
-          return [("Phase15B $f64 ABI alloc check failed: O1 ALLOC_BYTES=" + String(ab1) + " O2 ALLOC_BYTES=" + String(ab2) + " vs boxed ALLOC_BYTES=" + String(abb)), 0n];
+          return [("Phase15B $f64 ABI alloc check failed: O1 ALLOC_BYTES=" + al_str(ab1) + " O2 ALLOC_BYTES=" + al_str(ab2) + " vs boxed ALLOC_BYTES=" + al_str(abb)), 0n];
         } else {
           return [null, gc];
         }
@@ -13872,8 +13873,8 @@ export function xatCheckP15b(comp: unknown, td: unknown): unknown {
 /** @caps (!io !fs !exec !actors) */
 export function xatCheckP15dTcp(comp: unknown, td: unknown): unknown {
   const base = (25000n + al_mod(sysTimeNs(), 3499n));
-  const p1S = String(base);
-  const p2S = String((base + 1n));
+  const p1S = al_str(base);
+  const p2S = al_str((base + 1n));
   const n1Lp = xatPathJoin(td, "p15d_n1.aln");
   const n2Lp = xatPathJoin(td, "p15d_n2.aln");
   const n2Bp = xatPathJoin(td, "p15d_n2_elf");
@@ -13902,9 +13903,9 @@ export function xatCheckP15dTcp(comp: unknown, td: unknown): unknown {
       } else {
         const rN1 = tail(mN1);
         if ((!(head(rN1) === 0n))) {
-          return ("Phase15D TCP Node1 rc=" + String(head(rN1)) + " err=" + nth(2n, rN1));
+          return ("Phase15D TCP Node1 rc=" + al_str(head(rN1)) + " err=" + nth(2n, rN1));
         } else if ((!(head(rN2) === 0n))) {
-          return ("Phase15D TCP Node2 rc=" + String(head(rN2)) + " err=" + nth(2n, rN2));
+          return ("Phase15D TCP Node2 rc=" + al_str(head(rN2)) + " err=" + nth(2n, rN2));
         } else if ((!(al_equal(xatTrim(head(tail(rN2))), "(tcp-pvec-ok t 4 1400 2 t)")))) {
           return ("Phase15D TCP Node2 mismatch: " + head(tail(rN2)));
         } else if ((!(al_equal(xatTrim(head(tail(rN1))), "bye")))) {
@@ -14307,7 +14308,7 @@ export function xatRunPhase16(cfg: unknown, td: unknown): unknown {
         if ((!(e15d === null))) {
           return e15d;
         } else if ((gcD <= 0n)) {
-          return ("Phase15D GC64K expected >0 minor GCs for packed vec FBIP/CoW test, got " + String(gcD));
+          return ("Phase15D GC64K expected >0 minor GCs for packed vec FBIP/CoW test, got " + al_str(gcD));
         } else {
           const e15dTcp = xatCheckP15dTcp(comp, td);
           if ((!(e15dTcp === null))) {
@@ -14318,7 +14319,7 @@ export function xatRunPhase16(cfg: unknown, td: unknown): unknown {
               return e15e;
             } else {
               const ms = xatMsSince(t0);
-              print(("  [PASS] Phase 16 (" + String(ms) + " ms): " + "env-telem+dual-$u+shrink-wrap+29sym-case+HAMT-sym-inline+GPR-LICM+" + "$f64-cross-call+p15rf-GC64K+SRA(cons/vec/struct/data+L2R)+BCE(let-shad/interproc/refinement/wrap)+DCE/CSE/LICM-soundness+O2-precheck+AVX2(f32/i32/u8-vec+tcp-pvec) " + "-O1==-O2==GC64K(" + String(gcA) + "," + String(gcB) + "," + String(gcC) + "," + String(gcD) + ") OK"));
+              print(("  [PASS] Phase 16 (" + al_str(ms) + " ms): " + "env-telem+dual-$u+shrink-wrap+29sym-case+HAMT-sym-inline+GPR-LICM+" + "$f64-cross-call+p15rf-GC64K+SRA(cons/vec/struct/data+L2R)+BCE(let-shad/interproc/refinement/wrap)+DCE/CSE/LICM-soundness+O2-precheck+AVX2(f32/i32/u8-vec+tcp-pvec) " + "-O1==-O2==GC64K(" + al_str(gcA) + "," + al_str(gcB) + "," + al_str(gcC) + "," + al_str(gcD) + ") OK"));
               return null;
             }
           }
@@ -14387,7 +14388,7 @@ export function xatCheckP16a(cliBin: unknown, comp: unknown, td: unknown): unkno
     if ((!(es === null))) {
       return es;
     } else if (((_ab < 0n) || (_ab >= 32768n))) {
-      return ("Phase16A expected low FBIP ALLOC_BYTES (< 32768) across 1024 updates, got " + String(_ab));
+      return ("Phase16A expected low FBIP ALLOC_BYTES (< 32768) across 1024 updates, got " + al_str(_ab));
     } else {
       return xatCheckCliRejectsLoop(cliBin, comp, td, [
         [
@@ -14601,7 +14602,7 @@ export function xatP16bGrowChk(bp: unknown, label: unknown): unknown {
   if ((!(e === null))) {
     return e;
   } else if (((!(al_equal(xatTrim(out), "2"))) || (gc <= 0n))) {
-    return (label + " expected 2 with >0 GCs after the nested scopes exit, got out=" + xatTrim(out) + " gc=" + String(gc));
+    return (label + " expected 2 with >0 GCs after the nested scopes exit, got out=" + xatTrim(out) + " gc=" + al_str(gc));
   } else {
     return null;
   }
@@ -14623,7 +14624,7 @@ export function xatCheckP16b(comp: unknown, td: unknown): unknown {
     if ((!(eb === null))) {
       return eb;
     } else if (((!(al_equal(xatTrim(out_b), "200"))) || (!(gc_b === 0n)) || (ab_b >= 16384n))) {
-      return ("Phase16B bump-reset expected 200, 0 GCs, tiny ALLOC_BYTES (<16384), got out=" + xatTrim(out_b) + " gc=" + String(gc_b) + " alloc=" + String(ab_b));
+      return ("Phase16B bump-reset expected 200, 0 GCs, tiny ALLOC_BYTES (<16384), got out=" + xatTrim(out_b) + " gc=" + al_str(gc_b) + " alloc=" + al_str(ab_b));
     } else {
       return xatFirstErr([
         xatP16bGrowChk(bp1, "Phase16B arena grow-shrink -O1"),
@@ -15133,7 +15134,7 @@ export function xatCheckP16d(cliBin: unknown, comp: unknown, td: unknown): unkno
     if ((!(er === null))) {
       return er;
     } else if ((dtMs < 45n)) {
-      return ("Phase16D :after 25 across 3 runs completed too fast (" + String(dtMs) + " ms < 45 ms)");
+      return ("Phase16D :after 25 across 3 runs completed too fast (" + al_str(dtMs) + " ms < 45 ms)");
     } else {
       return null;
     }
@@ -15999,7 +16000,7 @@ export function xatP16eMk180Defuns(i: bigint, n: bigint, acc: readonly unknown[]
         ? cons("(def b0 () 100000000000000000000)", cons("(def s0 () \"shared-parcg-lit\")", acc))
         : acc
     );
-    return xatP16eMk180Defuns(al_wrap((i + 1n)), n, cons(("(def f" + String(i) + " ((x i64)) -> i64 (+ x " + String(i) + "))"), acc1));
+    return xatP16eMk180Defuns(al_wrap((i + 1n)), n, cons(("(def f" + al_str(i) + " ((x i64)) -> i64 (+ x " + al_str(i) + "))"), acc1));
   }
 }
 
@@ -16181,7 +16182,7 @@ export function xatRunPhase17(cfg: unknown, td: unknown): unknown {
     xatCheckP16e(cliBin, comp, td)
   ]);
   if ((e === null)) {
-    print(("  [PASS] Phase 17 (" + String(xatMsSince(t0)) + " ms): " + "!unique(7 types+FBIP+10 rejects+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+" + "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+" + "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg)+xao-shape-preservation(module/macro/alias params+binders+fields, dotted ret; cli --xao-cache) OK"));
+    print(("  [PASS] Phase 17 (" + al_str(xatMsSince(t0)) + " ms): " + "!unique(7 types+FBIP+10 rejects+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+" + "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+" + "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg)+xao-shape-preservation(module/macro/alias params+binders+fields, dotted ret; cli --xao-cache) OK"));
     return null;
   } else {
     return e;
@@ -17358,7 +17359,7 @@ export function xatRunPhase18(cfg: unknown, td: unknown): unknown {
                 return e18f;
               } else {
                 const ms = xatMsSince(t0);
-                print(("  [PASS] Phase 18 (" + String(ms) + " ms): " + "generics(Option/Result/Box/nested+5 rejects)+refinements(--check-contracts+OOB+--verify)+" + "deep-match(:when/nested-O1-jtbl/OR+5 rejects)+module/import(single+multi+util.math+diamond+--lib-dir+--auto-xao+14 rejects)+" + "parse-lisp(AOT/JIT/sandbox fuel+mem+AST bounds)+dup-param/let/case/stdlib-redef rejects(AOT/JIT/sandbox/--eval-fast) OK"));
+                print(("  [PASS] Phase 18 (" + al_str(ms) + " ms): " + "generics(Option/Result/Box/nested+5 rejects)+refinements(--check-contracts+OOB+--verify)+" + "deep-match(:when/nested-O1-jtbl/OR+5 rejects)+module/import(single+multi+util.math+diamond+--lib-dir+--auto-xao+14 rejects)+" + "parse-lisp(AOT/JIT/sandbox fuel+mem+AST bounds)+dup-param/let/case/stdlib-redef rejects(AOT/JIT/sandbox/--eval-fast) OK"));
                 return null;
               }
             }
@@ -17374,7 +17375,7 @@ export function xatP19Nums(i: unknown, n: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return stringJoin(reverse(acc), " ");
   } else {
-    return xatP19Nums(al_wrap((i + 1n)), n, cons(String(i), acc));
+    return xatP19Nums(al_wrap((i + 1n)), n, cons(al_str(i), acc));
   }
 }
 
@@ -17624,7 +17625,7 @@ export function xatP19BuiltinDefs(names: unknown, caps: unknown, i: unknown, acc
     return reverse(acc);
   } else {
     const nm = head(names);
-    const form = (al_equal(nm, "pmap") ? ("(def pb" + String(i) + " () " + caps + " (if (fx= (len \"a\") 0) (pmap (lambda (x) x) nil) 1))") : (al_equal(nm, "pmap-vec") ? ("(def pb" + String(i) + " () " + caps + " (if (fx= (len \"a\") 0) (pmap-vec (lambda (x) x) (vec)) 1))") : (al_equal(nm, "pfold") ? ("(def pb" + String(i) + " () " + caps + " (if (fx= (len \"a\") 0) (pfold (lambda (x) x) (lambda (a b) a) 0 nil) 1))") : ("(def pb" + String(i) + " () " + caps + " (let ((f " + nm + ")) 1))"))));
+    const form = (al_equal(nm, "pmap") ? ("(def pb" + al_str(i) + " () " + caps + " (if (fx= (len \"a\") 0) (pmap (lambda (x) x) nil) 1))") : (al_equal(nm, "pmap-vec") ? ("(def pb" + al_str(i) + " () " + caps + " (if (fx= (len \"a\") 0) (pmap-vec (lambda (x) x) (vec)) 1))") : (al_equal(nm, "pfold") ? ("(def pb" + al_str(i) + " () " + caps + " (if (fx= (len \"a\") 0) (pfold (lambda (x) x) (lambda (a b) a) 0 nil) 1))") : ("(def pb" + al_str(i) + " () " + caps + " (let ((f " + nm + ")) 1))"))));
     return xatP19BuiltinDefs(tail(names), caps, al_wrap((i + 1n)), cons(form, acc));
   }
 }
@@ -17634,7 +17635,7 @@ export function xatP19BuiltinSum(n: unknown, caps: unknown, i: unknown, acc: unk
   if ((i >= n)) {
     return ("(def pb-all () " + caps + " (+ " + stringJoin(reverse(acc), " ") + "))");
   } else {
-    return xatP19BuiltinSum(n, caps, al_wrap((i + 1n)), cons(("(pb" + String(i) + ")"), acc));
+    return xatP19BuiltinSum(n, caps, al_wrap((i + 1n)), cons(("(pb" + al_str(i) + ")"), acc));
   }
 }
 
@@ -17700,7 +17701,7 @@ export function xatP19BuiltinParity(cfg: unknown, cliBin: unknown, comp: unknown
     "\n"
   );
   if (((a < 0n) || (z < a) || (n < 150n))) {
-    return ("Phase19 builtin-name scan failed (found " + String(n) + " names)");
+    return ("Phase19 builtin-name scan failed (found " + al_str(n) + " names)");
   } else {
     writeFile(lp, src);
     writeFile(lps, srcs);
@@ -17709,8 +17710,8 @@ export function xatP19BuiltinParity(cfg: unknown, cliBin: unknown, comp: unknown
       return ce;
     } else {
       return xatFirstErr([
-        xatCallOk(bp, "pb-all", String(n), "Phase19 builtin parity AOT"),
-        xatCmdCallOk(comp, "--jit-aln", lp, "pb-all", String(n), "Phase19 builtin parity --jit-aln"),
+        xatCallOk(bp, "pb-all", al_str(n), "Phase19 builtin parity AOT"),
+        xatCmdCallOk(comp, "--jit-aln", lp, "pb-all", al_str(n), "Phase19 builtin parity --jit-aln"),
         xatExpectOkExact([
           cliBin,
           "--compiler",
@@ -17724,7 +17725,7 @@ export function xatP19BuiltinParity(cfg: unknown, cliBin: unknown, comp: unknown
           "pb-all",
           "--max-steps",
           "100000000"
-        ], String(nsb), "Phase19 builtin parity sandbox")
+        ], al_str(nsb), "Phase19 builtin parity sandbox")
       ]);
     }
   }
@@ -17990,7 +17991,7 @@ export function xatRunPhase19(cfg: unknown, td: unknown): unknown {
     if ((!(e === null))) {
       return e;
     } else {
-      print(("  [PASS] Phase 19 (" + String(xatMsSince(t0)) + " ms): " + "quoted/unquoted/1500-element vector literals(AOT/JIT/sandbox/--eval-fast)+pvec in JIT/sandbox+" + "builtin-table availability parity(AOT/JIT/sandbox)+dynamic f64 arithmetic == typed(NaN/inf/-0)+" + "tail-position apply(1M iterations)+f32-vec f64 accumulation(len 0..300)+raw-i64 struct errors+" + "malformed special forms(AOT/JIT/sandbox/--eval-fast) OK"));
+      print(("  [PASS] Phase 19 (" + al_str(xatMsSince(t0)) + " ms): " + "quoted/unquoted/1500-element vector literals(AOT/JIT/sandbox/--eval-fast)+pvec in JIT/sandbox+" + "builtin-table availability parity(AOT/JIT/sandbox)+dynamic f64 arithmetic == typed(NaN/inf/-0)+" + "tail-position apply(1M iterations)+f32-vec f64 accumulation(len 0..300)+raw-i64 struct errors+" + "malformed special forms(AOT/JIT/sandbox/--eval-fast) OK"));
       return null;
     }
   }
@@ -18001,7 +18002,7 @@ export function xatP20Params(i: unknown, n: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return stringJoin(reverse(acc), " ");
   } else {
-    return xatP20Params(al_wrap((i + 1n)), n, cons(("a" + String(i)), acc));
+    return xatP20Params(al_wrap((i + 1n)), n, cons(("a" + al_str(i)), acc));
   }
 }
 
@@ -18127,7 +18128,7 @@ export function xatRunPhase20(cfg: unknown, td: unknown): unknown {
     if ((!(e === null))) {
       return e;
     } else {
-      print(("  [PASS] Phase 20 (" + String(xatMsSince(t0)) + " ms): " + "boxed-f64 chained compare/arith register contract(-O1/-O2/GC64K/JIT)+4-actor error-message race+" + "sandbox FIFO open(read/write/mmap)+procfs read-file+--gc-size mmap failure+xa-try stack overflow label OK"));
+      print(("  [PASS] Phase 20 (" + al_str(xatMsSince(t0)) + " ms): " + "boxed-f64 chained compare/arith register contract(-O1/-O2/GC64K/JIT)+4-actor error-message race+" + "sandbox FIFO open(read/write/mmap)+procfs read-file+--gc-size mmap failure+xa-try stack overflow label OK"));
       return null;
     }
   }
@@ -18259,7 +18260,7 @@ export function xatP21Repeat(bin: unknown, fns: unknown, n: unknown): unknown {
     return null;
   } else {
     const c = head(fns);
-    const e = xatFirstErr([xatCallOk(bin, head(c), head(tail(c)), ("P21 repeat " + head(c) + " #" + String(n)))]);
+    const e = xatFirstErr([xatCallOk(bin, head(c), head(tail(c)), ("P21 repeat " + head(c) + " #" + al_str(n)))]);
     if ((!(e === null))) {
       return e;
     } else if ((tail(fns) === null)) {
@@ -19553,12 +19554,12 @@ export function xatRunPhase21(cfg: unknown, td: unknown): unknown {
   const e = (
     (vecp(tr) && al_eq(al_at(tr, 0n), sym("ok")))
       ? al_at(tr, 1n)
-      : ("Phase21 exception: " + String(al_at(tr, 1n)))
+      : ("Phase21 exception: " + al_str(al_at(tr, 1n)))
   );
   if ((!(e === null))) {
     return e;
   } else {
-    print(("  [PASS] Phase 21 (" + String(xatMsSince(t0)) + " ms): " + "canonical map-keys order (mixed/nested/map keys, 200000-deep lists, 20000-deep maps)+builtin-shadowing immunity+slice/f64 key speed+3 repeated runs+-O1/-O2/GC64K/JIT/evaluator parity+" + "sandbox order/fuel/memory metering+100k keys+per-process random hash seed OK"));
+    print(("  [PASS] Phase 21 (" + al_str(xatMsSince(t0)) + " ms): " + "canonical map-keys order (mixed/nested/map keys, 200000-deep lists, 20000-deep maps)+builtin-shadowing immunity+slice/f64 key speed+3 repeated runs+-O1/-O2/GC64K/JIT/evaluator parity+" + "sandbox order/fuel/memory metering+100k keys+per-process random hash seed OK"));
     return null;
   }
 }
@@ -19624,9 +19625,9 @@ export function xatRgExpectLine(argv: unknown, exp: unknown, label: unknown): un
   const got = xatRgOutLine(r);
   const wantErr = xatStartswith(exp, "LispError:");
   if ((!(al_equal(got, exp)))) {
-    return (label + " expected '" + xatTrunc(exp, 160n) + "' got '" + xatTrunc(got, 160n) + "' rc=" + String(head(r)));
+    return (label + " expected '" + xatTrunc(exp, 160n) + "' got '" + xatTrunc(got, 160n) + "' rc=" + al_str(head(r)));
   } else if (((!al_truthy(wantErr)) && (!(head(r) === 0n)))) {
-    return (label + " printed the expected line but exited rc=" + String(head(r)) + " (value cases require rc 0)");
+    return (label + " printed the expected line but exited rc=" + al_str(head(r)) + " (value cases require rc 0)");
   } else if ((al_truthy(wantErr) && (head(r) === 0n))) {
     return (label + " expected a runtime error but exited rc=0");
   } else {
@@ -19710,7 +19711,7 @@ export function xatRgA64Build(comp: unknown, entry: unknown, lp: unknown, bp: un
       return [(label + " compile failed without '" + sub + "': " + xatTrunc(comb, 200n)), null];
     }
   } else if ((!(head(r) === 0n))) {
-    return [(label + " compile failed rc=" + String(head(r)) + ": " + xatTrunc(comb, 200n)), null];
+    return [(label + " compile failed rc=" + al_str(head(r)) + ": " + xatTrunc(comb, 200n)), null];
   } else {
     return [null, true];
   }
@@ -20069,7 +20070,7 @@ export function xatRgNotcTier(comp: unknown, runner: unknown, entry: unknown, la
   const pre = (al_equal(runner, "") ? [bp] : [runner, bp]);
   const err = (
     (!(head(r) === 0n))
-      ? (label + " compile failed rc=" + String(head(r)) + ": " + xatTrunc((head(tail(r)) + nth(2n, r)), 200n))
+      ? (label + " compile failed rc=" + al_str(head(r)) + ": " + xatTrunc((head(tail(r)) + nth(2n, r)), 200n))
       : (() => {
         const e1 = xatRgExpectLine(xatRgTimeout("120", append(pre, ["--call", "main"])), exp, label);
         if (((!(e1 === null)) || (!al_truthy(gc)))) {
@@ -20209,7 +20210,7 @@ export function xatRgWorker(parent: unknown, wid: unknown, comp: unknown, evalBi
     return null;
   } else {
     const needDm = ((dm === null) ? ((!al_truthy(dmTried)) ? xatRgUnitNeedsDmP(msg) : null) : null);
-    const dm2 = (al_truthy(needDm) ? xatDmStart(comp, td, ("rg" + String(wid))) : dm);
+    const dm2 = (al_truthy(needDm) ? xatDmStart(comp, td, ("rg" + al_str(wid))) : dm);
     const tried2 = (al_truthy(needDm) ? true : dmTried);
     const name = al_at(msg, 3n);
     const tr = xaTry(
@@ -20221,7 +20222,7 @@ export function xatRgWorker(parent: unknown, wid: unknown, comp: unknown, evalBi
     const pairs = (
       al_truthy(okP)
         ? head(al_at(tr, 1n))
-        : xatRgUnitFailPairs(msg, ("regress " + name + ": worker exception: " + String(al_at(tr, 1n))))
+        : xatRgUnitFailPairs(msg, ("regress " + name + ": worker exception: " + al_str(al_at(tr, 1n))))
     );
     const dm3 = (
       (al_truthy(okP) && al_truthy(tail(al_at(tr, 1n))))
@@ -20271,7 +20272,7 @@ export function xatRgFailQueuedUnits(remJobs: unknown, reason: unknown, resMap: 
   } else {
     const u = head(remJobs);
     const name = al_at(u, 3n);
-    const msg = ("regress " + name + ": not run (all pool workers crashed: " + String(reason) + ")");
+    const msg = ("regress " + name + ": not run (all pool workers crashed: " + al_str(reason) + ")");
     return xatRgFailQueuedUnits(tail(remJobs), reason, xatRgStorePairs(resMap, name, xatRgUnitFailPairs(u, msg)));
   }
 }
@@ -20296,7 +20297,7 @@ export function xatRgPoolLoop(remJobs: unknown, pending: unknown, alive: unknown
       } else {
         const nactive = mapDel(active, wpid);
         const name = al_at(cur, 3n);
-        const cmsg = ("regress " + name + ": worker crashed (" + String(reason) + ")");
+        const cmsg = ("regress " + name + ": worker crashed (" + al_str(reason) + ")");
         const nmap = xatRgStorePairs(resMap, name, xatRgUnitFailPairs(cur, cmsg));
         const npend = al_wrap((pending - 1n));
         if (((npend <= 0n) && pairp(remJobs))) {
@@ -20411,7 +20412,7 @@ export function xatRgAggregate(prep: unknown, resMap: unknown, td: unknown, t0: 
   } else if ((n === 0n)) {
     return "Regress: 0 cases passed";
   } else {
-    print(("  [PASS] Regress (" + String(xatMsSince(t0)) + " ms): " + String(n) + " tests/regress cases (-O1/-O2/GC64K/eval + a64/notc per header) OK"));
+    print(("  [PASS] Regress (" + al_str(xatMsSince(t0)) + " ms): " + al_str(n) + " tests/regress cases (-O1/-O2/GC64K/eval + a64/notc per header) OK"));
     return null;
   }
 }
@@ -20525,7 +20526,7 @@ export function xatParsePhasesLoop(s: unknown, acc: unknown): unknown {
   } else {
     const p = al_int(tok);
     if (al_truthy(xatIntInList(p, acc))) {
-      return cons(("--phases contains duplicate phase " + String(p)), null);
+      return cons(("--phases contains duplicate phase " + al_str(p)), null);
     } else if ((c < 0n)) {
       return cons(null, reverse(cons(p, acc)));
     } else {
@@ -20812,7 +20813,7 @@ export function xatRunPhaseList(phases: unknown, cfg: unknown, td: unknown, pexp
     if ((e === null)) {
       return xatRunPhaseList(tail(phases), cfg, td, pexp2, al_wrap((npass + 1n)), fails, ((xatSkipCount(td) > sk0) ? al_wrap((nws + 1n)) : nws), nps);
     } else if (al_eq(e, sym("xat-skipped"))) {
-      print(("  [SKIP] Phase " + String(n) + " executed nothing (prerequisite phase did not pass)"));
+      print(("  [SKIP] Phase " + al_str(n) + " executed nothing (prerequisite phase did not pass)"));
       return xatRunPhaseList(tail(phases), cfg, td, pexp2, npass, fails, nws, al_wrap((nps + 1n)));
     } else {
       print(("  [FAIL] " + e));
@@ -20835,7 +20836,7 @@ export function xatRunAll(n: unknown, cfg: unknown, td: unknown, pexp: unknown, 
     if ((e === null)) {
       return xatRunAll(al_wrap((n + 1n)), cfg, td, pexp2, al_wrap((npass + 1n)), fails, ((xatSkipCount(td) > sk0) ? al_wrap((nws + 1n)) : nws), nps);
     } else if (al_eq(e, sym("xat-skipped"))) {
-      print(("  [SKIP] Phase " + String(n) + " executed nothing (prerequisite phase did not pass)"));
+      print(("  [SKIP] Phase " + al_str(n) + " executed nothing (prerequisite phase did not pass)"));
       return xatRunAll(al_wrap((n + 1n)), cfg, td, pexp2, npass, fails, nws, al_wrap((nps + 1n)));
     } else {
       print(("  [FAIL] " + e));
@@ -20912,7 +20913,7 @@ export function xatWriteWorkerOuts(cfg: unknown, skips: unknown, npass: unknown,
     writeFile(skipOut, skips);
   }
   if (((!(sumOut === null)) && (!(al_equal(sumOut, ""))))) {
-    const hdr = [String(npass), String(nws), String(nps)];
+    const hdr = [al_str(npass), al_str(nws), al_str(nps)];
     const lines = xatAppendList(hdr, xatMapFlattenFails(fails, null));
     return writeFile(sumOut, (stringJoin(lines, "\n") + "\n"));
   } else {
@@ -20934,7 +20935,7 @@ export function xatCleanupAndFinishCfg(cfg: unknown, td: unknown, t0: unknown, r
   const workerP = al_bool((!(cfg.get("worker") === null)));
   xatWriteWorkerOuts(cfg, skips, npass, nws, nps, fails);
   if ((!al_truthy(workerP))) {
-    print(("=== SUMMARY: PASS=" + String(al_wrap((npass - nws))) + " PASS-WITH-SKIPS=" + String(nws) + " SKIPPED-PHASES=" + String(nps) + " FAIL=" + String(nfail) + " SKIP=" + String(nskip) + " (phases fully passed / phases passed with some sub-checks skipped / phases that executed nothing / phases failed / optional-tool checks skipped) ==="));
+    print(("=== SUMMARY: PASS=" + al_str(al_wrap((npass - nws))) + " PASS-WITH-SKIPS=" + al_str(nws) + " SKIPPED-PHASES=" + al_str(nps) + " FAIL=" + al_str(nfail) + " SKIP=" + al_str(nskip) + " (phases fully passed / phases passed with some sub-checks skipped / phases that executed nothing / phases failed / optional-tool checks skipped) ==="));
     if ((nskip > 0n)) {
       print("Skipped checks (optional tool missing; NOT counted as PASS):");
       xatPrintSkipsLoop(skips, 0n, al_len(skips));
@@ -20960,15 +20961,15 @@ export function xatCleanupAndFinishCfg(cfg: unknown, td: unknown, t0: unknown, r
   } else if ((nfail === 0n)) {
     if ((!al_truthy(workerP))) {
       if (((nskip > 0n) || (nps > 0n))) {
-        print(("PASSED WITH " + String(nskip) + " SKIPPED CHECKS: " + String(al_wrap((npass - nws))) + " phases fully passed, " + String(nws) + " passed with skipped sub-checks, " + String(nps) + " phases skipped entirely; optional tools missing (see [SKIP] lines; skipped checks are NOT verified) (" + String(totMs) + " ms total)"));
+        print(("PASSED WITH " + al_str(nskip) + " SKIPPED CHECKS: " + al_str(al_wrap((npass - nws))) + " phases fully passed, " + al_str(nws) + " passed with skipped sub-checks, " + al_str(nps) + " phases skipped entirely; optional tools missing (see [SKIP] lines; skipped checks are NOT verified) (" + al_str(totMs) + " ms total)"));
       } else {
-        print(("ALL " + String(npass) + " PURE-LISP ZERO-PYTHON VERIFICATION PHASES PASSED (" + String(totMs) + " ms total, 0 optional-tool checks SKIPPED)!"));
+        print(("ALL " + al_str(npass) + " PURE-LISP ZERO-PYTHON VERIFICATION PHASES PASSED (" + al_str(totMs) + " ms total, 0 optional-tool checks SKIPPED)!"));
       }
     }
     return 0n;
   } else {
     if ((!al_truthy(workerP))) {
-      print(("FAILED: " + String(nfail) + " phase(s) after " + String(totMs) + " ms"));
+      print(("FAILED: " + al_str(nfail) + " phase(s) after " + al_str(totMs) + " ms"));
     }
     return 1n;
   }
@@ -21073,8 +21074,8 @@ export function xatUnifiedWorker(parent: unknown, wid: unknown, selfExe: unknown
   } else if (al_eq(al_at(job, 0n), sym("phase"))) {
     const idx = al_at(job, 1n);
     const spec = al_at(job, 2n);
-    const skipP = (td + "/w_" + String(idx) + ".skips");
-    const sumP = (td + "/w_" + String(idx) + ".sum");
+    const skipP = (td + "/w_" + al_str(idx) + ".skips");
+    const sumP = (td + "/w_" + al_str(idx) + ".sum");
     const wArgs = [
       "--phases",
       spec,
@@ -21082,7 +21083,7 @@ export function xatUnifiedWorker(parent: unknown, wid: unknown, selfExe: unknown
       "1",
       "--worker",
       "--work-dir",
-      (td + "/c_" + String(idx)),
+      (td + "/c_" + al_str(idx)),
       "--skip-out",
       skipP,
       "--summary-out",
@@ -21097,13 +21098,13 @@ export function xatUnifiedWorker(parent: unknown, wid: unknown, selfExe: unknown
     const res = (
       (vecp(tr) && al_eq(al_at(tr, 0n), sym("ok")))
         ? al_at(tr, 1n)
-        : [-1n, "", ("phase worker exception: " + String(al_at(tr, 1n)))]
+        : [-1n, "", ("phase worker exception: " + al_str(al_at(tr, 1n)))]
     );
     send(parent, [sym("ph-ok"), self(), idx, spec, head(res), head(tail(res)), nth(2n, res)]);
     return xatUnifiedWorker(parent, wid, selfExe, baseArgs, comp, evalBin, qemu, td, dm, dmTried);
   } else {
     const needDm = ((dm === null) ? ((!al_truthy(dmTried)) ? xatRgUnitNeedsDmP(job) : null) : null);
-    const dm2 = (al_truthy(needDm) ? xatDmStart(comp, td, ("u" + String(wid))) : dm);
+    const dm2 = (al_truthy(needDm) ? xatDmStart(comp, td, ("u" + al_str(wid))) : dm);
     const tried2 = (al_truthy(needDm) ? true : dmTried);
     const name = al_at(job, 3n);
     const tr = xaTry(
@@ -21115,7 +21116,7 @@ export function xatUnifiedWorker(parent: unknown, wid: unknown, selfExe: unknown
     const pairs = (
       al_truthy(okP)
         ? head(al_at(tr, 1n))
-        : xatRgUnitFailPairs(job, ("regress " + name + ": worker exception: " + String(al_at(tr, 1n))))
+        : xatRgUnitFailPairs(job, ("regress " + name + ": worker exception: " + al_str(al_at(tr, 1n))))
     );
     const dm3 = (
       (al_truthy(okP) && al_truthy(tail(al_at(tr, 1n))))
@@ -21153,7 +21154,7 @@ export function xatPhaseCrashMsg(job: unknown, reason: unknown): unknown {
     al_at(job, 2n),
     -1n,
     "",
-    ("phase worker crashed (" + String(reason) + ")")
+    ("phase worker crashed (" + al_str(reason) + ")")
   ];
 }
 
@@ -21167,7 +21168,7 @@ export function xatUnifiedFailQueued(remJobs: unknown, reason: unknown, phMap: u
       return xatUnifiedFailQueued(tail(remJobs), reason, mapPut(phMap, al_at(job, 1n), xatPhaseCrashMsg(job, reason)), rgMap);
     } else {
       const name = al_at(job, 3n);
-      const msg = ("regress " + name + ": not run (all pool workers crashed: " + String(reason) + ")");
+      const msg = ("regress " + name + ": not run (all pool workers crashed: " + al_str(reason) + ")");
       return xatUnifiedFailQueued(tail(remJobs), reason, phMap, xatRgStorePairs(rgMap, name, xatRgUnitFailPairs(job, msg)));
     }
   }
@@ -21204,7 +21205,7 @@ export function xatUnifiedPoolLoop(remJobs: unknown, pending: unknown, alive: un
           }
         } else {
           const name = al_at(cur, 3n);
-          const cmsg = ("regress " + name + ": worker crashed (" + String(reason) + ")");
+          const cmsg = ("regress " + name + ": worker crashed (" + al_str(reason) + ")");
           const nrg = xatRgStorePairs(rgMap, name, xatRgUnitFailPairs(cur, cmsg));
           if (((npend <= 0n) && pairp(remJobs))) {
             const [fph, frg] = xatUnifiedFailQueued(remJobs, reason, phMap, nrg);
@@ -21342,14 +21343,14 @@ export function xatAggregateBuckets(idx: unknown, specs: unknown, td: unknown, r
       const rc = al_at(msg, 4n);
       const out = al_at(msg, 5n);
       const err = al_at(msg, 6n);
-      const skipP = (td + "/w_" + String(idx) + ".skips");
-      const sumP = (td + "/w_" + String(idx) + ".sum");
+      const skipP = (td + "/w_" + al_str(idx) + ".skips");
+      const sumP = (td + "/w_" + al_str(idx) + ".sum");
       const _po = (al_equal(out, "") ? null : print(xatStripOneNl(out)));
       const _pe = (al_equal(err, "") ? null : print(xatStripOneNl(err)));
       const _as = xatAppendSkipFile(td, skipP);
       const parsed = xatParseSummaryFile(sumP);
       if ((parsed === null)) {
-        const syn = ("Phase bucket " + spec + " failed unexpectedly (rc=" + String(rc) + ")");
+        const syn = ("Phase bucket " + spec + " failed unexpectedly (rc=" + al_str(rc) + ")");
         print(("  [FAIL] " + syn));
         return xatAggregateBuckets(al_wrap((idx + 1n)), tail(specs), td, resMap, npass, cons(syn, failsRev), nws, nps);
       } else {
@@ -21363,8 +21364,8 @@ export function xatAggregateBuckets(idx: unknown, specs: unknown, td: unknown, r
           al_truthy(synNeeded)
             ? (
               al_truthy(zeroRun)
-                ? ("Phase bucket " + spec + " executed zero phases (rc=" + String(rc) + ")")
-                : ("Phase bucket " + spec + " failed unexpectedly (rc=" + String(rc) + ")")
+                ? ("Phase bucket " + spec + " executed zero phases (rc=" + al_str(rc) + ")")
+                : ("Phase bucket " + spec + " failed unexpectedly (rc=" + al_str(rc) + ")")
             )
             : ""
         );

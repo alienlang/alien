@@ -3,6 +3,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
@@ -38069,7 +38070,7 @@ export function xaAirRtW1dAddA64Arm(f: unknown): unknown {
     al_eq(head(x86), sym("x86-64")) &&
     (xaListLen(f) === 7n) &&
     (!(al_truthy(xaAirRtW1dHasArmP(tail(impl), sym("aarch64")))))))) {
-    throw new Error(("xa-air-rt-w1d: cannot share the x86-64 arm of " + String(nth(1n, f))));
+    throw new Error(("xa-air-rt-w1d: cannot share the x86-64 arm of " + al_str(nth(1n, f))));
   } else {
     return [
       nth(0n, f),

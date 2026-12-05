@@ -3,6 +3,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -765,7 +766,7 @@ export function xaAsmIsXaSymP(s: unknown): unknown {
   if ((symbolp(s) === null)) {
     return null;
   } else {
-    const st = stringDowncase(String(s));
+    const st = stringDowncase(al_str(s));
     return (al_bool((al_len(st) >= 3n)) && al_equal(al_sub(st, 0n, 3n), "xa-"));
   }
 }
@@ -775,7 +776,7 @@ export function xaAsmForbidNestedP(s: unknown): unknown {
   if ((symbolp(s) === null)) {
     return null;
   } else {
-    const st = stringDowncase(String(s));
+    const st = stringDowncase(al_str(s));
     return (
       al_equal(st, "xa-asm") ||
       (al_equal(st, "xa-emit") || (al_equal(st, "xa-cmod-upd") || al_equal(st, "xa-fnctx-upd")))
@@ -798,18 +799,18 @@ export function xaAsmProperListP(xs: unknown): unknown {
 export function xaAsmStep(op: unknown): unknown {
   if ((symbolp(op) && (!(op === null)) && (!(al_eq(op, true))))) {
     if (al_truthy(xaAsmForbidNestedP(op))) {
-      throw new Error(("xa-asm: nested macro step not allowed: " + String(op)));
+      throw new Error(("xa-asm: nested macro step not allowed: " + al_str(op)));
     } else {
       return op;
     }
   } else if ((pairp(op) && al_truthy(xaAsmIsXaSymP(head(op))))) {
     if (al_truthy(xaAsmForbidNestedP(head(op)))) {
-      throw new Error(("xa-asm: nested macro step not allowed: " + String(head(op))));
+      throw new Error(("xa-asm: nested macro step not allowed: " + al_str(head(op))));
     } else {
       return op;
     }
   } else if ((pairp(op) && symbolp(head(op)) && al_truthy(xaAsmProperListP(tail(op))))) {
-    const mn = stringDowncase(String(head(op)));
+    const mn = stringDowncase(al_str(head(op)));
     const id = xaOpId(mn);
     const args = tail(op);
     const n = xaListLen(args);
@@ -848,18 +849,18 @@ export function xaAsm(acc: unknown, ...ops: readonly unknown[]): unknown {
 export function xaEmitStep(op: unknown): unknown {
   if ((symbolp(op) && (!(op === null)) && (!(al_eq(op, true))))) {
     if (al_truthy(xaAsmForbidNestedP(op))) {
-      throw new Error(("xa-emit: nested macro step not allowed: " + String(op)));
+      throw new Error(("xa-emit: nested macro step not allowed: " + al_str(op)));
     } else {
       return op;
     }
   } else if ((pairp(op) && al_truthy(xaAsmIsXaSymP(head(op))))) {
     if (al_truthy(xaAsmForbidNestedP(head(op)))) {
-      throw new Error(("xa-emit: nested macro step not allowed: " + String(head(op))));
+      throw new Error(("xa-emit: nested macro step not allowed: " + al_str(head(op))));
     } else {
       return op;
     }
   } else if ((pairp(op) && symbolp(head(op)) && al_truthy(xaAsmProperListP(tail(op))))) {
-    const mn = stringDowncase(String(head(op)));
+    const mn = stringDowncase(al_str(head(op)));
     const id = xaOpId(mn);
     const args = tail(op);
     const n = xaListLen(args);
@@ -1507,12 +1508,12 @@ export function xaReg16Name(r: bigint): string {
 
 /** Format an XMM vector register index as its Intel/GAS name (xmm0..xmm15). */
 export function xaXmmName(r: bigint): string {
-  return ("xmm" + String(r));
+  return ("xmm" + al_str(r));
 }
 
 /** Format a YMM AVX register index as its Intel/GAS name (ymm0..ymm15). */
 export function xaYmmName(r: bigint): string {
-  return ("ymm" + String(r));
+  return ("ymm" + al_str(r));
 }
 
 /** Map a condition-code mnemonic string (o/b/e/l/g/...) to its 4-bit x86-64 opcode nibble 0..15. */
@@ -4727,10 +4728,10 @@ export function xaGasMem(base: bigint, disp: bigint): string {
   if (al_equal(disp, 0n)) {
     return xaCat3("[", bn, "]");
   } else if ((disp > 0n)) {
-    return xaCat5("[", bn, " + ", String(disp), "]");
+    return xaCat5("[", bn, " + ", al_str(disp), "]");
   } else {
     const negd = (0n - disp);
-    return xaCat5("[", bn, " - ", String(negd), "]");
+    return xaCat5("[", bn, " - ", al_str(negd), "]");
   }
 }
 
@@ -4738,8 +4739,8 @@ export function xaGasMem(base: bigint, disp: bigint): string {
 export function xaGasIdxmemDisp(base: bigint, idx: bigint, scale: bigint, disp: bigint): string {
   const bn = xaRegName(base);
   const iname = xaRegName(idx);
-  const idxpart = (al_equal(scale, 1n) ? iname : (iname + ("*" + String(scale))));
-  const dpart = (al_equal(disp, 0n) ? "" : ((disp > 0n) ? (" + " + String(disp)) : (" - " + String((0n - disp)))));
+  const idxpart = (al_equal(scale, 1n) ? iname : (iname + ("*" + al_str(scale))));
+  const dpart = (al_equal(disp, 0n) ? "" : ((disp > 0n) ? (" + " + al_str(disp)) : (" - " + al_str((0n - disp)))));
   return ("[" + (bn + (" + " + (idxpart + (dpart + "]")))));
 }
 
@@ -4749,7 +4750,7 @@ export function xaGasBytesLoop(s: string, idx: bigint, lim: bigint, acc: XaIrStr
     return xaJoinRev(acc);
   } else {
     const cc = al_at(s, idx);
-    const piece = String(cc);
+    const piece = al_str(cc);
     if ((acc === null)) {
       return xaGasBytesLoop(s, al_wrap((idx + 1n)), lim, [piece]);
     } else {
@@ -4836,7 +4837,7 @@ export function xaGasAscii(s: string): string {
 /** Format a label ID as a GAS symbol name, prefixing numeric local labels with '.L'. */
 export function xaGasLbl(lbl: unknown): unknown {
   if (numberp(lbl)) {
-    return (".L" + String(lbl));
+    return (".L" + al_str(lbl));
   } else {
     return lbl;
   }
@@ -4864,7 +4865,7 @@ export function xaGasInst(ins: unknown): unknown {
     }
     case 4n:
     {
-      return xaCat5("  mov ", xaRegName(nth(1n, ins)), ", ", String(nth(2n, ins)), "\n");
+      return xaCat5("  mov ", xaRegName(nth(1n, ins)), ", ", al_str(nth(2n, ins)), "\n");
     }
     case 5n:
     case 6n:
@@ -4891,7 +4892,7 @@ export function xaGasInst(ins: unknown): unknown {
     case 35n:
     case 36n:
     {
-      return xaGasAluLine(("  " + xaGasAluOp(op)), xaRegName(nth(1n, ins)), String(nth(2n, ins)));
+      return xaGasAluLine(("  " + xaGasAluOp(op)), xaRegName(nth(1n, ins)), al_str(nth(2n, ins)));
     }
     case 14n:
     {
@@ -4919,7 +4920,7 @@ export function xaGasInst(ins: unknown): unknown {
     }
     case 20n:
     {
-      return xaCat3("  push ", String(nth(1n, ins)), "\n");
+      return xaCat3("  push ", al_str(nth(1n, ins)), "\n");
     }
     case 21n:
     {
@@ -4959,7 +4960,7 @@ export function xaGasInst(ins: unknown): unknown {
     }
     case 46n:
     {
-      return xaCat3("  .quad ", String(nth(1n, ins)), "\n");
+      return xaCat3("  .quad ", al_str(nth(1n, ins)), "\n");
     }
     case 47n:
     {
@@ -4971,7 +4972,7 @@ export function xaGasInst(ins: unknown): unknown {
     }
     case 49n:
     {
-      return xaCat3("  .zero ", String(nth(1n, ins)), "\n");
+      return xaCat3("  .zero ", al_str(nth(1n, ins)), "\n");
     }
     case 50n:
     {
@@ -5011,7 +5012,7 @@ export function xaGasInst(ins: unknown): unknown {
     }
     case 137n:
     {
-      return xaCat5("  ror ", xaReg32Name(nth(1n, ins)), ", ", String(nth(2n, ins)), "\n");
+      return xaCat5("  ror ", xaReg32Name(nth(1n, ins)), ", ", al_str(nth(2n, ins)), "\n");
     }
     case 138n:
     {
@@ -5071,11 +5072,11 @@ export function xaGasInst(ins: unknown): unknown {
     }
     case 70n:
     {
-      return xaCat5("  mov ", xaRegName(nth(1n, ins)), ", qword ptr gs:[", String(nth(2n, ins)), "]\n");
+      return xaCat5("  mov ", xaRegName(nth(1n, ins)), ", qword ptr gs:[", al_str(nth(2n, ins)), "]\n");
     }
     case 71n:
     {
-      return xaCat5("  mov qword ptr gs:[", String(nth(1n, ins)), "], ", xaRegName(nth(2n, ins)), "\n");
+      return xaCat5("  mov qword ptr gs:[", al_str(nth(1n, ins)), "], ", xaRegName(nth(2n, ins)), "\n");
     }
     case 72n:
     {
@@ -5099,7 +5100,7 @@ export function xaGasInst(ins: unknown): unknown {
     }
     case 77n:
     {
-      return xaCat5("  imul ", xaRegName(nth(1n, ins)), ", ", xaRegName(nth(2n, ins)), xaCat3(", ", String(nth(3n, ins)), "\n"));
+      return xaCat5("  imul ", xaRegName(nth(1n, ins)), ", ", xaRegName(nth(2n, ins)), xaCat3(", ", al_str(nth(3n, ins)), "\n"));
     }
     case 78n:
     {
@@ -5243,7 +5244,7 @@ export function xaGasInst(ins: unknown): unknown {
     }
     case 112n:
     {
-      return xaCat5("  vextractf128 ", xaXmmName(nth(1n, ins)), ", ", xaYmmName(nth(2n, ins)), xaCat3(", ", String(nth(3n, ins)), "\n"));
+      return xaCat5("  vextractf128 ", xaXmmName(nth(1n, ins)), ", ", xaYmmName(nth(2n, ins)), xaCat3(", ", al_str(nth(3n, ins)), "\n"));
     }
     case 113n:
     {
@@ -5343,7 +5344,7 @@ export function xaGasInst(ins: unknown): unknown {
     }
     case 142n:
     {
-      return xaGasMr("  mov qword ptr ", nth(1n, ins), nth(2n, ins), String(nth(3n, ins)));
+      return xaGasMr("  mov qword ptr ", nth(1n, ins), nth(2n, ins), al_str(nth(3n, ins)));
     }
     case 143n:
     {
@@ -5363,7 +5364,7 @@ export function xaGasInst(ins: unknown): unknown {
     }
     case 150n:
     {
-      return xaCat5("  mov qword ptr gs:[", String(nth(1n, ins)), "], ", String(nth(2n, ins)), "\n");
+      return xaCat5("  mov qword ptr gs:[", al_str(nth(1n, ins)), "], ", al_str(nth(2n, ins)), "\n");
     }
     case 151n:
     {
@@ -5387,7 +5388,7 @@ export function xaGasInst(ins: unknown): unknown {
     }
     case 155n:
     {
-      return xaCat5("  pshufd ", xaXmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), xaCat3(", ", String(nth(3n, ins)), "\n"));
+      return xaCat5("  pshufd ", xaXmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), xaCat3(", ", al_str(nth(3n, ins)), "\n"));
     }
     case 156n:
     {
@@ -5395,7 +5396,7 @@ export function xaGasInst(ins: unknown): unknown {
     }
     case 157n:
     {
-      return xaCat5("  palignr ", xaXmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), xaCat3(", ", String(nth(3n, ins)), "\n"));
+      return xaCat5("  palignr ", xaXmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), xaCat3(", ", al_str(nth(3n, ins)), "\n"));
     }
     case 158n:
     {
@@ -5602,7 +5603,7 @@ export function xaEmitGas(codeinsts: readonly unknown[], datainsts: readonly unk
   const ctxt = xaEmitGasLoop(xaNormInsts(codeinsts), null);
   const dhdr = "\n.data\n.p2align 3\n";
   const dtxt = xaEmitGasLoop(xaNormInsts(datainsts), null);
-  const btxt = xaCat3("\n.bss\n.p2align 3\nxa_bss_base:\n  .zero ", String(bsssize), "\n");
+  const btxt = xaCat3("\n.bss\n.p2align 3\nxa_bss_base:\n  .zero ", al_str(bsssize), "\n");
   return xaCat5(hdr, ctxt, dhdr, dtxt, btxt);
 }
 
@@ -7041,7 +7042,7 @@ export function xaChkReg16(r: unknown, what: unknown): unknown {
   if (((r >= 0n) && (r <= 15n))) {
     return r;
   } else {
-    throw new Error((what + ": register out of range 0..15: " + String(r)));
+    throw new Error((what + ": register out of range 0..15: " + al_str(r)));
   }
 }
 
@@ -7113,7 +7114,7 @@ export function xaChkShift(n: unknown): unknown {
   if (((n >= 0n) && (n <= 31n))) {
     return n;
   } else {
-    throw new Error(("ror-ri32: rotate count out of range 0..31: " + String(n)));
+    throw new Error(("ror-ri32: rotate count out of range 0..31: " + al_str(n)));
   }
 }
 
@@ -7233,7 +7234,7 @@ export function xaChkU8(n: unknown, what: unknown): unknown {
   if ((numberp(n) && (n >= 0n) && (n <= 255n))) {
     return n;
   } else {
-    throw new Error(("Invalid u8 immediate in " + what + ": " + String(n)));
+    throw new Error(("Invalid u8 immediate in " + what + ": " + al_str(n)));
   }
 }
 
@@ -7633,7 +7634,7 @@ export function xaEncIdxopDispRaw(w: unknown, opc: unknown, r: unknown, base: un
     const _sc = (
       ((sc >= 0n) && (sc <= 3n))
         ? sc
-        : (() => { throw new Error(("Invalid SIB scale log2: " + String(sc))); })()
+        : (() => { throw new Error(("Invalid SIB scale log2: " + al_str(sc))); })()
     );
     const rex = xaRex(w, xaRegHi(r), xaRegHi(idx), xaRegHi(base));
     const rl = xaRegLo(r);
@@ -7734,7 +7735,7 @@ export function xaEncMovsxRrRaw(wty: unknown, rd: unknown, rs: unknown, acc: unk
     }
     default:
     {
-      throw new Error(("movsx-rr: invalid width: " + String(wty)));
+      throw new Error(("movsx-rr: invalid width: " + al_str(wty)));
     }
   }
 }
@@ -9367,7 +9368,7 @@ export function xaObjX64Pass1(insts: unknown, pos: unknown, lmap: unknown, revOr
     if ((op === 0n)) {
       const lbl = nth(1n, ins);
       if (lmap.has(lbl)) {
-        throw new Error(("xa-emit-x64-obj-bundle: duplicate label definition: " + String(lbl)));
+        throw new Error(("xa-emit-x64-obj-bundle: duplicate label definition: " + al_str(lbl)));
       } else {
         return xaObjX64Pass1(tail(insts), pos, mapPut(lmap, lbl, pos), cons(cons(lbl, pos), revOrd));
       }
@@ -9511,7 +9512,7 @@ export function xaObjX64Pass2Code(insts: unknown, pos: unknown, textM: unknown, 
       }
       case 47n:
       {
-        throw new Error(("xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: " + String(nth(1n, ins))));
+        throw new Error(("xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: " + al_str(nth(1n, ins))));
       }
       default:
       {
@@ -9566,7 +9567,7 @@ export function xaObjX64Pass2Data(insts: unknown, pos: unknown, textM: unknown, 
       }
       default:
       {
-        throw new Error(("xa-emit-x64-obj-bundle: unsupported .data opcode: " + String(op)));
+        throw new Error(("xa-emit-x64-obj-bundle: unsupported .data opcode: " + al_str(op)));
       }
     }
   }
@@ -9613,7 +9614,7 @@ export function xaObjX64ResolveGlobals(gdefs: unknown, symM: unknown, acc: unkno
     } else {
       const hit = symM.get(g);
       if ((hit === null)) {
-        throw new Error(("xa-emit-x64-obj-bundle: exported global symbol not defined: " + String(g)));
+        throw new Error(("xa-emit-x64-obj-bundle: exported global symbol not defined: " + al_str(g)));
       } else {
         return xaObjX64ResolveGlobals(tail(gdefs), symM, cons(hit, acc));
       }
@@ -9768,7 +9769,7 @@ export function xaObjX64Pass1Opts(insts: unknown, pos: unknown, lmap: unknown, r
     if ((op === 0n)) {
       const lbl = nth(1n, ins);
       if (lmap.has(lbl)) {
-        throw new Error(("xa-emit-x64-obj-bundle-opts: duplicate label definition: " + String(lbl)));
+        throw new Error(("xa-emit-x64-obj-bundle-opts: duplicate label definition: " + al_str(lbl)));
       } else {
         return xaObjX64Pass1Opts(tail(insts), pos, mapPut(lmap, lbl, pos), cons(cons(lbl, pos), revOrd), tcR15P);
       }
@@ -9869,7 +9870,7 @@ export function xaObjX64Pass2CodeOpts(insts: unknown, pos: unknown, textM: unkno
       }
       case 47n:
       {
-        throw new Error(("xa-emit-x64-obj-bundle-opts: quad-label (op 47) is not permitted in .text: " + String(nth(1n, ins))));
+        throw new Error(("xa-emit-x64-obj-bundle-opts: quad-label (op 47) is not permitted in .text: " + al_str(nth(1n, ins))));
       }
       default:
       {
