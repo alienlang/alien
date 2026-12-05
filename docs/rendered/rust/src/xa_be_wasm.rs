@@ -2541,8 +2541,8 @@ pub fn xa_be_wasm_emit_tc_store(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
     cons(xa_be_wasm_store_ty(mty, head(r1)), tail(r1))
 }
 
-/// Lower l.memcpy dst src n / l.memset dst byte n: a zero count is a no-op, and a count or range outside linear memory
-/// raises the recoverable memory-fault error before memory.copy/fill could trap uncatchably.
+/// Lower l.memcpy dst src n / l.memset dst byte n: a non-positive count is a no-op (as on x86-64 and AArch64), and a
+/// positive count or range outside linear memory raises the recoverable memory fault before memory.copy/fill can trap.
 pub fn xa_be_wasm_emit_mem_bulk(ins: Val, copy_p: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let args = xa_air_inst_args(ins);
     let tc = fx.get("tc");
@@ -2550,16 +2550,16 @@ pub fn xa_be_wasm_emit_mem_bulk(ins: Val, copy_p: Val, fx: Val, mc: Val, acc: Va
     let a0 = {
         let __th_1 = head(r0);
         let __th_2 = xa_obj_wasm_local_tee(tc, __th_1);
-        let __th_3 = xa_obj_wasm_global_get(xa_be_wasm_g_memlim(), __th_2);
-        let __th_4 = xa_obj_wasm_op(86, __th_3);
+        let __th_3 = xa_obj_wasm_i64_const(0, __th_2);
+        let __th_4 = xa_obj_wasm_op(85, __th_3);
         let __th_5 = xa_obj_wasm_if(64, __th_4);
-        let __th_6 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_oob_trap", mc), __th_5);
-        let __th_7 = xa_obj_wasm_unreachable(__th_6);
-        let __th_8 = xa_obj_wasm_end(__th_7);
-        let __th_9 = xa_obj_wasm_local_get(tc, __th_8);
-        let __th_10 = xa_obj_wasm_op(80, __th_9);
-        let __th_11 = xa_obj_wasm_op(69, __th_10);
-        xa_obj_wasm_if(64, __th_11)
+        let __th_6 = xa_obj_wasm_local_get(tc, __th_5);
+        let __th_7 = xa_obj_wasm_global_get(xa_be_wasm_g_memlim(), __th_6);
+        let __th_8 = xa_obj_wasm_op(86, __th_7);
+        let __th_9 = xa_obj_wasm_if(64, __th_8);
+        let __th_10 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_oob_trap", mc), __th_9);
+        let __th_11 = xa_obj_wasm_unreachable(__th_10);
+        xa_obj_wasm_end(__th_11)
     };
     let r1 = xa_be_wasm_op(nth(0, args), 126, None, fx, tail(r0), a0);
     let a1 = xa_be_wasm_chk_range(tc, fx, tail(r1), xa_be_wasm_chk_addr(1, fx, tail(r1), head(r1)));
@@ -2598,7 +2598,7 @@ pub fn xa_be_wasm_emit_atomic(ins: Val, kind: Val, fx: Val, mc: Val, acc: Val) -
     if (kind == "cas") {
         let r1 = xa_be_wasm_op(nth(2, rem), 126, None, fx, tail(r0), xa_obj_wasm_local_get(tb, a1));
         let a2 = {
-            let __th_1 = head(r1);
+            let __th_1 = xa_be_wasm_wrap(mty, head(r1));
             let __th_2 = xa_obj_wasm_op(81, __th_1);
             let __th_3 = xa_obj_wasm_local_tee(fx.get("ti2"), __th_2);
             let __th_4 = xa_obj_wasm_if(64, __th_3);
