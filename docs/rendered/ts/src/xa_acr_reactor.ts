@@ -12648,7 +12648,16 @@ function xaAcrReactorTcpRoutines(): unknown {
                     [
                       sym("if"),
                       [sym("=="), sym("rc"), 0n],
-                      [sym("progn"), [sym("set!"), sym("eof"), 1n], [sym("continue")]]
+                      [
+                        sym("if"),
+                        [
+                          sym("or"),
+                          [sym("=="), [sym("call"), "rt_acr_tcp_fd_live_p", sym("sh")], 0n],
+                          [sym("=="), [sym("call"), "rt_acr_tcp_fd_live_p", sym("th")], 0n]
+                        ],
+                        [sym("progn"), [sym("set!"), sym("ok"), 0n], [sym("break")]],
+                        [sym("progn"), [sym("set!"), sym("eof"), 1n], [sym("continue")]]
+                      ]
                     ],
                     [sym("if"), [sym("<"), sym("rc"), 0n], [sym("progn"), [sym("set!"), sym("ok"), 0n], [sym("break")]]],
                     [sym("set!"), sym("inpipe"), sym("rc")]
