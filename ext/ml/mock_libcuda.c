@@ -45,17 +45,23 @@ static int mock_ptx_has_entry(const char *image, const char *name) {
 
 /* Mock CUDA Graphs. Work queued on a capturing stream is recorded instead of
  * executed and replayed by cuGraphLaunch: kernel launches (the nine built-in
- * plan kernels are emulated on the CPU, others are no-ops), memsets, device
+ * plan kernels, the alien_pr_* RecSys plan kernels and the f32 vec add / sub /
+ * mul / div kernels are emulated on the CPU, others are no-ops), memsets, device
  * copies and host-to-device copies (which re-read their source on every
  * replay). Calls the CUDA driver forbids during capture (synchronizing the
  * capturing stream, legacy-stream work while a blocking stream captures,
  * device-to-host copies, cuMemFree, and cuMemAlloc or module loads outside
  * relaxed mode) fail and invalidate the capture, as on real hardware. */
+#define MOCK_STREAM_MAGIC UINT64_C(0x4d4f434b53545231)
+#define MOCK_HOST_CTX_MAX 160
+typedef void (*MockHostFn)(const void *ctx);
+
 typedef enum {
     MOCK_NODE_LAUNCH = 1,
     MOCK_NODE_MEMCPY_D2D = 2,
     MOCK_NODE_MEMSET = 3,
-    MOCK_NODE_MEMCPY_H2D = 4
+    MOCK_NODE_MEMCPY_H2D = 4,
+    MOCK_NODE_HOST = 5
 } MockNodeKind;
 
 typedef struct {
@@ -73,6 +79,9 @@ typedef struct {
     unsigned int memset_val;
     unsigned int memset_elem;
     size_t memset_n;
+    /* MOCK_NODE_HOST: host callback and its copied argument block */
+    MockHostFn host_fn;
+    unsigned char host_ctx[MOCK_HOST_CTX_MAX];
 } MockGraphNode;
 
 struct CUgraph_st {
@@ -86,8 +95,15 @@ struct CUgraphExec_st {
     size_t len;
 };
 
+/* CR2-W3: test-only host-work hook. mock_libcublas.so reaches it through the stream it was
+ * given (magic-checked), so its GEMMs are recorded into and replayed by mock CUDA Graphs
+ * instead of running once at capture time. */
+
 struct CUstream_st {
     unsigned int flags;
+    unsigned int pad;
+    uint64_t magic;
+    CUresult (*enqueue_host)(CUstream, MockHostFn, const void *, size_t);
 };
 
 struct CUevent_st {
@@ -389,6 +405,513 @@ static void mock_exec_unique_consecutive_i64(const MockGraphNode *n) {
     *n_unique = w + 1;
 }
 
+/* CR2-W3 begin */
+/* -------------------------------------------------------------------------
+ * CPU emulation of the RT_CUDA_PLAN_RECSYS_PTX kernels (alien_pr_*) and the four
+ * equal-numel f32 vec kernels plans route EW_BINARY to. Each launch runs the whole
+ * problem sequentially with the kernel's own arithmetic contract (atomics become
+ * ordered adds), so mock-CUDA plans match the CPU daemon within float rounding.
+ * ------------------------------------------------------------------------- */
+
+static float mock_pr_bf16_to_f32(uint16_t h) {
+    uint32_t u = (uint32_t)h << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static uint16_t mock_pr_f32_to_bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x40u);
+    uint32_t r = u + 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(r >> 16);
+}
+
+static float mock_pr_f16_to_f32(uint16_t h) {
+    uint32_t s = (uint32_t)(h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, m = h & 0x3ffu, u;
+    if (e == 0) {
+        if (m == 0) { u = s; }
+        else {
+            int sh = 0;
+            while (!(m & 0x400u)) { m <<= 1; sh++; }
+            m &= 0x3ffu;
+            u = s | ((uint32_t)(113 - sh) << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        u = s | 0x7f800000u | (m << 13);
+    } else {
+        u = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static uint16_t mock_pr_f32_to_f16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    uint32_t s = (u >> 16) & 0x8000u, a = u & 0x7fffffffu;
+    if (a > 0x7f800000u) return (uint16_t)(s | 0x7e00u);
+    if (a >= 0x477ff000u) return (uint16_t)(s | 0x7c00u);
+    if (a < 0x33000001u) return (uint16_t)s;
+    int e = (int)(a >> 23) - 127;
+    uint32_t m = (a & 0x7fffffu) | 0x800000u;
+    if (e < -14) {
+        int sh = -14 - e + 13;
+        uint32_t q = m >> sh, rem = m & ((1u << sh) - 1u), half = 1u << (sh - 1);
+        if (rem > half || (rem == half && (q & 1u))) q++;
+        return (uint16_t)(s | q);
+    }
+    uint32_t q = m >> 13, rem = m & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (q & 1u))) q++;
+    uint32_t hv = ((uint32_t)(e + 15) << 10) + (q - 0x400u);
+    return (uint16_t)(s | hv);
+}
+
+static float mock_pr_load_w(const void *w, int wdt, int64_t i) {
+    if (wdt == 0) return ((const float *)w)[i];
+    uint16_t h = ((const uint16_t *)w)[i];
+    return wdt == 1 ? mock_pr_bf16_to_f32(h) : mock_pr_f16_to_f32(h);
+}
+
+static uint64_t mock_pr_hash(int64_t row) {
+    uint64_t x = (uint64_t)row;
+    x ^= x >> 33; x *= UINT64_C(0xff51afd7ed558ccd);
+    x ^= x >> 33; x *= UINT64_C(0xc4ceb9fe1a85ec53);
+    x ^= x >> 33;
+    return x;
+}
+
+/* Bag geometry shared by the TBE kernels; returns 0 for a malformed bag or table segment. */
+static int mock_pr_bag(const void *ro, int ro64, const void *bo, int bo64, int64_t B, int64_t t, int64_t b,
+                       int64_t L, int64_t R, int64_t *s0, int64_t *s1, int64_t *rb, int64_t *lv) {
+    int64_t tb = t * B + b;
+    *s0 = mock_read_idx(bo, bo64, tb);
+    *s1 = mock_read_idx(bo, bo64, tb + 1);
+    *rb = mock_read_idx(ro, ro64, t);
+    int64_t re = mock_read_idx(ro, ro64, t + 1);
+    if (*s0 < 0 || *s1 > L || *s1 < *s0 || *rb < 0 || re > R || re < *rb) return 0;
+    *lv = re - *rb;
+    return 1;
+}
+
+static void mock_exec_pr_tbe_fwd(const MockGraphNode *n, int quant) {
+    int k0 = quant ? 1 : 0;
+    const void *w = (const void *)(uintptr_t)n->params[0];
+    const float *qp = quant ? (const float *)(uintptr_t)n->params[1] : NULL;
+    const void *ro = (const void *)(uintptr_t)n->params[1 + k0];
+    const void *idx = (const void *)(uintptr_t)n->params[2 + k0];
+    const void *bo = (const void *)(uintptr_t)n->params[3 + k0];
+    const float *psw = (const float *)(uintptr_t)n->params[4 + k0];
+    float *out = (float *)(uintptr_t)n->params[5 + k0];
+    int64_t B = mock_read_s64(n->params[6 + k0]), T = mock_read_s64(n->params[7 + k0]);
+    int64_t D = mock_read_s64(n->params[8 + k0]), L = mock_read_s64(n->params[9 + k0]);
+    int64_t R = mock_read_s64(n->params[10 + k0]);
+    int64_t qstride = quant ? mock_read_s64(n->params[12]) : 0;
+    int base = quant ? 14 : 11;
+    int32_t bits = quant ? mock_read_s32(n->params[13]) : 0;
+    int32_t mode = mock_read_s32(n->params[base]);
+    int32_t wdt = quant ? 0 : mock_read_s32(n->params[base + 1]);
+    int off = quant ? 1 : 2;
+    int32_t i64 = mock_read_s32(n->params[base + off]);
+    int32_t ro64 = mock_read_s32(n->params[base + off + 1]);
+    int32_t bo64 = mock_read_s32(n->params[base + off + 2]);
+    if (!w || !ro || !idx || !bo || !out || D <= 0) return;
+    for (int64_t o = 0; o < B * T; ++o) {
+        int64_t b = o / T, t = o - b * T, s0, s1, rb, lv;
+        float *dst = out + o * D;
+        for (int64_t d = 0; d < D; ++d) dst[d] = 0.0f;
+        if (!mock_pr_bag(ro, ro64, bo, bo64, B, t, b, L, R, &s0, &s1, &rb, &lv)) continue;
+        for (int64_t k = s0; k < s1; ++k) {
+            int64_t ix = mock_read_idx(idx, i64, k);
+            if (ix < 0 || ix >= lv) continue;
+            int64_t row = rb + ix;
+            for (int64_t d = 0; d < D; ++d) {
+                float v;
+                if (quant) {
+                    const uint8_t *qr = (const uint8_t *)w + row * qstride;
+                    uint32_t q = bits == 8 ? qr[d] : (uint32_t)((qr[d >> 1] >> ((d & 1) * 4)) & 15u);
+                    float sc = qp[2 * row], bi = qp[2 * row + 1];
+                    float mp = (bits == 8 ? 255.0f : 15.0f) * sc;
+                    v = isfinite(mp) ? (float)q * sc + bi : (float)((double)q * (double)sc + (double)bi);
+                } else {
+                    v = mock_pr_load_w(w, wdt, row * D + d);
+                }
+                if (psw) v = v * psw[k];
+                dst[d] = dst[d] + v;
+            }
+        }
+        if (mode == 1 && s1 - s0 > 1) {
+            float inv = 1.0f / (float)(s1 - s0);
+            for (int64_t d = 0; d < D; ++d) dst[d] = dst[d] * inv;
+        }
+    }
+}
+
+static void mock_exec_pr_tbe_insert(const MockGraphNode *n) {
+    const void *ro = (const void *)(uintptr_t)n->params[0];
+    const void *idx = (const void *)(uintptr_t)n->params[1];
+    const void *bo = (const void *)(uintptr_t)n->params[2];
+    int64_t *keys = (int64_t *)(uintptr_t)n->params[3];
+    int64_t B = mock_read_s64(n->params[4]), T = mock_read_s64(n->params[5]);
+    int64_t L = mock_read_s64(n->params[6]), R = mock_read_s64(n->params[7]), mask = mock_read_s64(n->params[8]);
+    int32_t i64 = mock_read_s32(n->params[9]), ro64 = mock_read_s32(n->params[10]), bo64 = mock_read_s32(n->params[11]);
+    if (!ro || !idx || !bo || !keys) return;
+    for (int64_t tb = 0; tb < T * B; ++tb) {
+        int64_t t = tb / B, b = tb - t * B, s0, s1, rb, lv;
+        if (!mock_pr_bag(ro, ro64, bo, bo64, B, t, b, L, R, &s0, &s1, &rb, &lv)) continue;
+        for (int64_t k = s0; k < s1; ++k) {
+            int64_t ix = mock_read_idx(idx, i64, k);
+            if (ix < 0 || ix >= lv) continue;
+            int64_t g = rb + ix;
+            uint64_t h = mock_pr_hash(g) & (uint64_t)mask;
+            for (int64_t p = 0; p <= mask; ++p) {
+                if (keys[h] == -1) { keys[h] = g; break; }
+                if (keys[h] == g) break;
+                h = (h + 1) & (uint64_t)mask;
+            }
+        }
+    }
+}
+
+static void mock_exec_pr_tbe_assign(const MockGraphNode *n) {
+    const int64_t *keys = (const int64_t *)(uintptr_t)n->params[0];
+    int64_t *vals = (int64_t *)(uintptr_t)n->params[1];
+    int64_t *rows = (int64_t *)(uintptr_t)n->params[2];
+    int64_t *cnt = (int64_t *)(uintptr_t)n->params[3];
+    int64_t cap = mock_read_s64(n->params[4]), rows_cap = mock_read_s64(n->params[5]);
+    if (!keys || !vals || !rows || !cnt) return;
+    for (int64_t h = 0; h < cap; ++h) {
+        if (keys[h] == -1) continue;
+        int64_t slot = (*cnt)++;
+        if (slot >= rows_cap) { vals[h] = -1; continue; }
+        vals[h] = slot;
+        rows[slot] = keys[h];
+    }
+}
+
+static void mock_exec_pr_tbe_accum(const MockGraphNode *n) {
+    const void *ro = (const void *)(uintptr_t)n->params[0];
+    const void *idx = (const void *)(uintptr_t)n->params[1];
+    const void *bo = (const void *)(uintptr_t)n->params[2];
+    const float *psw = (const float *)(uintptr_t)n->params[3];
+    const float *dout = (const float *)(uintptr_t)n->params[4];
+    const int64_t *keys = (const int64_t *)(uintptr_t)n->params[5];
+    const int64_t *vals = (const int64_t *)(uintptr_t)n->params[6];
+    float *grads = (float *)(uintptr_t)n->params[7];
+    int64_t B = mock_read_s64(n->params[8]), T = mock_read_s64(n->params[9]), D = mock_read_s64(n->params[10]);
+    int64_t L = mock_read_s64(n->params[11]), R = mock_read_s64(n->params[12]), mask = mock_read_s64(n->params[13]);
+    int32_t mode = mock_read_s32(n->params[14]), i64 = mock_read_s32(n->params[15]);
+    int32_t ro64 = mock_read_s32(n->params[16]), bo64 = mock_read_s32(n->params[17]);
+    if (!ro || !idx || !bo || !dout || !keys || !vals || !grads || D <= 0) return;
+    for (int64_t o = 0; o < B * T; ++o) {
+        int64_t b = o / T, t = o - b * T, s0, s1, rb, lv;
+        if (!mock_pr_bag(ro, ro64, bo, bo64, B, t, b, L, R, &s0, &s1, &rb, &lv)) continue;
+        float inv = mode == 1 ? 1.0f / (float)(s1 - s0) : 1.0f;
+        for (int64_t k = s0; k < s1; ++k) {
+            int64_t ix = mock_read_idx(idx, i64, k);
+            if (ix < 0 || ix >= lv) continue;
+            int64_t g = rb + ix, slot = -1;
+            uint64_t h = mock_pr_hash(g) & (uint64_t)mask;
+            for (int64_t p = 0; p <= mask; ++p) {
+                if (keys[h] == g) { slot = vals[h]; break; }
+                if (keys[h] == -1) break;
+                h = (h + 1) & (uint64_t)mask;
+            }
+            if (slot < 0) continue;
+            float sc = psw ? psw[k] * inv : inv;
+            for (int64_t d = 0; d < D; ++d) grads[slot * D + d] += dout[o * D + d] * sc;
+        }
+    }
+}
+
+static void mock_exec_pr_tbe_adagrad(const MockGraphNode *n) {
+    void *w = (void *)(uintptr_t)n->params[0];
+    float *acc = (float *)(uintptr_t)n->params[1];
+    const int64_t *rows = (const int64_t *)(uintptr_t)n->params[2];
+    float *grads = (float *)(uintptr_t)n->params[3];
+    const int64_t *cnt = (const int64_t *)(uintptr_t)n->params[4];
+    int64_t D = mock_read_s64(n->params[5]);
+    float lr = mock_read_f32(n->params[6]), eps = mock_read_f32(n->params[7]);
+    float wd = mock_read_f32(n->params[8]), inv_d = mock_read_f32(n->params[9]);
+    int32_t wdt = mock_read_s32(n->params[10]);
+    if (!w || !acc || !rows || !grads || !cnt || D <= 0) return;
+    for (int64_t s = 0; s < *cnt; ++s) {
+        int64_t row = rows[s];
+        float *g = grads + s * D;
+        float lanes[16] = {0}, sum = 0.0f;
+        int64_t d = 0;
+        if (D >= 16) {
+            for (; d + 16 <= D; d += 16) {
+                for (int k = 0; k < 16; ++k) {
+                    float ge = g[d + k];
+                    if (wd != 0.0f) ge = ge + wd * mock_pr_load_w(w, wdt, row * D + d + k);
+                    lanes[k] = lanes[k] + ge * ge;
+                }
+            }
+            for (int k = 0; k < 16; ++k) sum = sum + lanes[k];
+        }
+        for (; d < D; ++d) {
+            float ge = g[d];
+            if (wd != 0.0f) ge = ge + wd * mock_pr_load_w(w, wdt, row * D + d);
+            sum = sum + ge * ge;
+        }
+        float na = sum == 0.0f ? acc[row] : acc[row] + sum * inv_d;
+        acc[row] = na;
+        int upd = sum != 0.0f || wd != 0.0f;
+        for (int64_t j = 0; !upd && j < D; ++j) upd = g[j] != 0.0f;
+        if (upd) {
+            float denom = sqrtf(na) + eps, step = lr / denom;
+            int slow = !isfinite(step) || (step == 0.0f && lr != 0.0f);
+            for (int64_t j = 0; j < D; ++j) {
+                float wv = mock_pr_load_w(w, wdt, row * D + j);
+                float ge = wd == 0.0f ? g[j] : g[j] + wd * wv;
+                wv = slow ? wv - lr * (ge / denom) : wv - ge * step;
+                if (wdt == 0) ((float *)w)[row * D + j] = wv;
+                else if (wdt == 1) ((uint16_t *)w)[row * D + j] = mock_pr_f32_to_bf16(wv);
+                else ((uint16_t *)w)[row * D + j] = mock_pr_f32_to_f16(wv);
+            }
+        }
+        for (int64_t j = 0; j < D; ++j) g[j] = 0.0f;
+    }
+}
+
+/* Pointer to vector r of batch b in the interaction's [dense[b], sparse[b, 0..T-1]] list. */
+static const float *mock_pr_ivec(const float *dense, const float *sparse, int64_t b, int64_t r, int64_t T, int64_t D) {
+    return r == 0 ? dense + b * D : sparse + (b * T + r - 1) * D;
+}
+
+static void mock_exec_pr_interact_fwd(const MockGraphNode *n) {
+    const float *dense = (const float *)(uintptr_t)n->params[0];
+    const float *sparse = (const float *)(uintptr_t)n->params[1];
+    float *out = (float *)(uintptr_t)n->params[2];
+    int64_t B = mock_read_s64(n->params[3]), T = mock_read_s64(n->params[4]), D = mock_read_s64(n->params[5]);
+    if (!dense || !sparse || !out) return;
+    int64_t M = T + 1, P = T * M / 2, OD = D + P;
+    for (int64_t b = 0; b < B; ++b) {
+        float *ob = out + b * OD;
+        for (int64_t d = 0; d < D; ++d) ob[d] = dense[b * D + d];
+        int64_t p = 0;
+        for (int64_t r = 0; r < T; ++r) {
+            for (int64_t c = r + 1; c < M; ++c) {
+                const float *vr = mock_pr_ivec(dense, sparse, b, r, T, D), *vc = mock_pr_ivec(dense, sparse, b, c, T, D);
+                float acc = 0.0f;
+                for (int64_t k = 0; k < D; ++k) acc = acc + vr[k] * vc[k];
+                ob[D + p++] = acc;
+            }
+        }
+    }
+}
+
+static void mock_exec_pr_interact_bwd(const MockGraphNode *n) {
+    const float *dout = (const float *)(uintptr_t)n->params[0];
+    const float *dense = (const float *)(uintptr_t)n->params[1];
+    const float *sparse = (const float *)(uintptr_t)n->params[2];
+    float *out = (float *)(uintptr_t)n->params[3];
+    int64_t B = mock_read_s64(n->params[4]), T = mock_read_s64(n->params[5]), D = mock_read_s64(n->params[6]);
+    if (!dout || !dense || !sparse || !out) return;
+    int64_t M = T + 1, OD = D + T * M / 2;
+    for (int64_t b = 0; b < B; ++b) {
+        const float *gp = dout + b * OD + D;
+        for (int64_t i = 0; i < M; ++i) {
+            float *dst = i == 0 ? out + b * D : out + B * D + (b * T + i - 1) * D;
+            for (int64_t d = 0; d < D; ++d) {
+                float acc = i == 0 ? dout[b * OD + d] : 0.0f;
+                for (int64_t j = 0; j < M; ++j) {
+                    if (j == i) continue;
+                    int64_t r = j < i ? j : i, c = j < i ? i : j;
+                    int64_t p = r * M - r * (r + 1) / 2 + (c - r - 1);
+                    acc = acc + gp[p] * mock_pr_ivec(dense, sparse, b, j, T, D)[d];
+                }
+                dst[d] = acc;
+            }
+        }
+    }
+}
+
+static float mock_pr_act(int act, float x) {
+    switch (act) {
+        case 1: return (isnan(x) || x > 0.0f) ? x : 0.0f;
+        case 2: return x / (1.0f + expf(-x));
+        case 3: return 0.5f * x * (1.0f + erff(x * 0.70710678118654752f));
+        case 4: {
+            if (fabsf(x) > 10.0f) return x > 0.0f ? x : -0.0f;
+            float in = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+            return 0.5f * x * (1.0f + tanhf(in));
+        }
+        case 5: return 1.0f / (1.0f + expf(-x));
+        default: return x;
+    }
+}
+
+static void mock_exec_pr_gemm_epi(const MockGraphNode *n) {
+    float *c = (float *)(uintptr_t)n->params[0];
+    const float *bias = (const float *)(uintptr_t)n->params[1];
+    const float *res = (const float *)(uintptr_t)n->params[2];
+    int64_t M = mock_read_s64(n->params[3]), N = mock_read_s64(n->params[4]);
+    int32_t act = mock_read_s32(n->params[5]);
+    const float *a = (const float *)(uintptr_t)n->params[6];
+    const float *b = (const float *)(uintptr_t)n->params[7];
+    if (!c || N <= 0) return;
+    for (int64_t i = 0; i < M * N; ++i) {
+        float v = a ? a[i / N] * b[i % N] : c[i];
+        if (act == 6) {
+            if (res && res[i] <= 0.0f) v = 0.0f;
+        } else {
+            if (bias) v = v + bias[i % N];
+            if (res) v = v + res[i];
+            v = mock_pr_act(act, v);
+        }
+        c[i] = v;
+    }
+}
+
+static void mock_exec_pr_p2j(const MockGraphNode *n) {
+    const uint8_t *pad = (const uint8_t *)(uintptr_t)n->params[0];
+    const void *offs = (const void *)(uintptr_t)n->params[1];
+    uint8_t *out = (uint8_t *)(uintptr_t)n->params[2];
+    int64_t D = mock_read_s64(n->params[3]), L = mock_read_s64(n->params[4]);
+    int64_t B = mock_read_s64(n->params[5]), ml = mock_read_s64(n->params[6]);
+    int32_t o64 = mock_read_s32(n->params[7]), e8 = mock_read_s32(n->params[8]);
+    size_t es = e8 ? 8u : 4u;
+    if (!pad || !offs || !out || D <= 0) return;
+    for (int64_t l = 0; l < L; ++l) {
+        int64_t lo = 0, hi = B + 1;
+        while (lo < hi) {
+            int64_t mid = (lo + hi) >> 1;
+            if (mock_read_idx(offs, o64, mid) > l) hi = mid; else lo = mid + 1;
+        }
+        int64_t b = lo - 1, j = -1;
+        if (b >= 0 && b < B) {
+            int64_t s0 = mock_read_idx(offs, o64, b), s1 = mock_read_idx(offs, o64, b + 1);
+            if (l >= s0 && l < s1 && l - s0 < ml) j = l - s0;
+        }
+        for (int64_t d = 0; d < D; ++d) {
+            uint8_t *dst = out + (size_t)(l * D + d) * es;
+            if (j < 0) memset(dst, 0, es);
+            else memcpy(dst, pad + (size_t)((b * ml + j) * D + d) * es, es);
+        }
+    }
+}
+
+/* HSTU kernels: kind 0 = forward (O), 1 = dQ + d_bias pass, 2 = dK / dV pass. */
+static float mock_pr_silu(float s, float *dsilu) {
+    float sig, oms;
+    if (isnan(s)) { *dsilu = s; return s; }
+    if (s > 87.0f) { *dsilu = 1.0f; return s; }
+    if (s < -87.0f) { *dsilu = 0.0f; return 0.0f; }
+    float e = expf(-fabsf(s)), inv = 1.0f / (1.0f + e);
+    if (s >= 0.0f) { sig = inv; oms = e * inv; } else { sig = e * inv; oms = inv; }
+    *dsilu = sig * (1.0f + s * oms);
+    return s * sig;
+}
+
+static float mock_pr_rb(float x, int bf) { return bf ? mock_pr_bf16_to_f32(mock_pr_f32_to_bf16(x)) : x; }
+
+static void mock_exec_pr_hstu(const MockGraphNode *n, int kind) {
+    const void *Q = (const void *)(uintptr_t)n->params[0], *K = (const void *)(uintptr_t)n->params[1];
+    const void *V = (const void *)(uintptr_t)n->params[2], *offs = (const void *)(uintptr_t)n->params[3];
+    const float *bias = (const float *)(uintptr_t)n->params[4];
+    void *out = (void *)(uintptr_t)n->params[5];
+    const void *dO = (const void *)(uintptr_t)n->params[6];
+    float *dbias = (float *)(uintptr_t)n->params[7];
+    int64_t totL = mock_read_s64(n->params[8]);
+    int32_t H = mock_read_s32(n->params[9]), D = mock_read_s32(n->params[10]), maxS = mock_read_s32(n->params[11]);
+    int32_t bmode = mock_read_s32(n->params[12]), biasH = mock_read_s32(n->params[13]);
+    int32_t dBb = mock_read_s32(n->params[14]), dHb = mock_read_s32(n->params[15]);
+    int32_t norm = mock_read_s32(n->params[16]), causal = mock_read_s32(n->params[17]);
+    int32_t bf = mock_read_s32(n->params[18]), o64 = mock_read_s32(n->params[19]);
+    float scale = mock_read_f32(n->params[22]);
+    int64_t B = (int64_t)n->gz, HD = (int64_t)H * D, nqkv = totL * HD;
+    if (!Q || !K || !V || !offs || !out || D <= 0) return;
+#define MOCK_HLD(P, i) (bf ? mock_pr_bf16_to_f32(((const uint16_t *)(P))[i]) : ((const float *)(P))[i])
+    for (int64_t b = 0; b < B; ++b) {
+        int64_t s0 = mock_read_idx(offs, o64, b), s1 = mock_read_idx(offs, o64, b + 1), Lb = s1 - s0;
+        if (s0 < 0 || Lb < 0 || s1 > totL || (bmode != 0 && Lb > maxS)) continue;
+        float nsc = norm == 0 ? (maxS > 0 ? 1.0f / (float)maxS : 0.0f)
+                              : (norm == 1 ? (Lb > 0 ? 1.0f / (float)Lb : 0.0f) : 1.0f);
+        for (int64_t h = 0; h < H; ++h) {
+            const float *brow = NULL;
+            float *dbrow = NULL;
+            if (bmode == 1) {
+                int64_t off = (biasH == 1 ? 0 : h) * (2 * (int64_t)maxS - 1);
+                brow = bias + off; dbrow = dbias ? dbias + off : NULL;
+            } else if (bmode == 2) {
+                int64_t Hb = dHb ? H : 1, slice = (dBb ? b : 0) * Hb + (dHb ? h : 0);
+                brow = bias + slice * (int64_t)maxS * maxS; dbrow = dbias ? dbias + slice * (int64_t)maxS * maxS : NULL;
+            }
+            for (int64_t i = 0; kind != 0 && i < Lb; ++i) {
+                int64_t qi = (s0 + i) * HD + h * D;
+                for (int64_t j = 0; j < Lb; ++j) {
+                    if (causal && j > i) continue;
+                    int64_t kj = (s0 + j) * HD + h * D;
+                    float s = 0.0f, dw = 0.0f, dsil = 0.0f;
+                    for (int64_t d = 0; d < D; ++d) s += MOCK_HLD(Q, qi + d) * MOCK_HLD(K, kj + d);
+                    s = s * scale;
+                    if (bmode == 1) s = s + brow[i - j + maxS - 1];
+                    else if (bmode == 2) s = s + brow[i * maxS + j];
+                    float w = mock_pr_silu(s, &dsil) * nsc;
+                    for (int64_t d = 0; d < D; ++d) dw += MOCK_HLD(dO, qi + d) * MOCK_HLD(V, kj + d);
+                    float dsr = dw * nsc * dsil, ds = mock_pr_rb(dsr * scale, bf);
+                    float *fo = (float *)out;
+                    if (kind == 1) {
+                        for (int64_t d = 0; d < D; ++d) fo[qi + d] += ds * MOCK_HLD(K, kj + d);
+                        if (dbrow) {
+                            if (bmode == 1) dbrow[i - j + maxS - 1] += dsr;
+                            else dbrow[i * maxS + j] += dsr;
+                        }
+                    } else {
+                        float wr = mock_pr_rb(w, bf);
+                        for (int64_t d = 0; d < D; ++d) {
+                            fo[nqkv + kj + d] += ds * MOCK_HLD(Q, qi + d);
+                            fo[2 * nqkv + kj + d] += wr * MOCK_HLD(dO, qi + d);
+                        }
+                    }
+                }
+            }
+            if (kind == 0) {
+                /* Forward: recompute per row with an f32 accumulator, then store in O's dtype. */
+                float *acc = (float *)calloc((size_t)D, sizeof(float));
+                if (!acc) return;
+                for (int64_t i = 0; i < Lb; ++i) {
+                    int64_t qi = (s0 + i) * HD + h * D;
+                    memset(acc, 0, (size_t)D * sizeof(float));
+                    for (int64_t j = 0; j < Lb; ++j) {
+                        if (causal && j > i) continue;
+                        int64_t kj = (s0 + j) * HD + h * D;
+                        float s = 0.0f, dsil = 0.0f;
+                        for (int64_t d = 0; d < D; ++d) s += MOCK_HLD(Q, qi + d) * MOCK_HLD(K, kj + d);
+                        s = s * scale;
+                        if (bmode == 1) s = s + brow[i - j + maxS - 1];
+                        else if (bmode == 2) s = s + brow[i * maxS + j];
+                        float w = mock_pr_rb(mock_pr_silu(s, &dsil) * nsc, bf);
+                        for (int64_t d = 0; d < D; ++d) acc[d] += w * MOCK_HLD(V, kj + d);
+                    }
+                    for (int64_t d = 0; d < D; ++d) {
+                        if (bf) ((uint16_t *)out)[qi + d] = mock_pr_f32_to_bf16(acc[d]);
+                        else ((float *)out)[qi + d] = acc[d];
+                    }
+                }
+                free(acc);
+            }
+        }
+    }
+#undef MOCK_HLD
+}
+
+static void mock_exec_vec_bin_f32(const MockGraphNode *n, int op) {
+    const float *a = (const float *)(uintptr_t)n->params[0], *b = (const float *)(uintptr_t)n->params[1];
+    float *o = (float *)(uintptr_t)n->params[2];
+    uint64_t cnt = n->params[3];
+    if (!a || !b || !o) return;
+    for (uint64_t i = 0; i < cnt; ++i) {
+        float x = a[i], y = b[i];
+        o[i] = op == 0 ? x + y : (op == 1 ? x - y : (op == 2 ? x * y : x / y));
+    }
+}
+/* CR2-W3 end */
+
 static void mock_dispatch_kernel(struct CUfunc_st *func, const MockGraphNode *n) {
     if (!func) return;
     const char *name = func->name;
@@ -401,6 +924,25 @@ static void mock_dispatch_kernel(struct CUfunc_st *func, const MockGraphNode *n)
     else if (strcmp(name, "alien_plan_bucketize_f32_i64") == 0) mock_exec_bucketize_f32_i64(n);
     else if (strcmp(name, "alien_plan_argsort_i64_rank") == 0) mock_exec_argsort_i64(n);
     else if (strcmp(name, "alien_plan_unique_consecutive_i64") == 0) mock_exec_unique_consecutive_i64(n);
+    /* CR2-W3 begin */
+    else if (strcmp(name, "alien_pr_tbe_fwd") == 0) mock_exec_pr_tbe_fwd(n, 0);
+    else if (strcmp(name, "alien_pr_tbe_quant_fwd") == 0) mock_exec_pr_tbe_fwd(n, 1);
+    else if (strcmp(name, "alien_pr_tbe_insert") == 0) mock_exec_pr_tbe_insert(n);
+    else if (strcmp(name, "alien_pr_tbe_assign") == 0) mock_exec_pr_tbe_assign(n);
+    else if (strcmp(name, "alien_pr_tbe_accum") == 0) mock_exec_pr_tbe_accum(n);
+    else if (strcmp(name, "alien_pr_tbe_adagrad") == 0) mock_exec_pr_tbe_adagrad(n);
+    else if (strncmp(name, "alien_pr_interact_fwd", 21) == 0) mock_exec_pr_interact_fwd(n);
+    else if (strncmp(name, "alien_pr_interact_bwd", 21) == 0) mock_exec_pr_interact_bwd(n);
+    else if (strcmp(name, "alien_pr_gemm_epi") == 0) mock_exec_pr_gemm_epi(n);
+    else if (strcmp(name, "alien_pr_p2j_bsearch") == 0) mock_exec_pr_p2j(n);
+    else if (strcmp(name, "alien_pr_hstu_fwd") == 0) mock_exec_pr_hstu(n, 0);
+    else if (strcmp(name, "alien_pr_hstu_dq") == 0) mock_exec_pr_hstu(n, 1);
+    else if (strcmp(name, "alien_pr_hstu_dkv") == 0) mock_exec_pr_hstu(n, 2);
+    else if (strcmp(name, "alien_vec_add_f32") == 0) mock_exec_vec_bin_f32(n, 0);
+    else if (strcmp(name, "alien_vec_sub_f32") == 0) mock_exec_vec_bin_f32(n, 1);
+    else if (strcmp(name, "alien_vec_mul_f32") == 0) mock_exec_vec_bin_f32(n, 2);
+    else if (strcmp(name, "alien_vec_div_f32") == 0) mock_exec_vec_bin_f32(n, 3);
+    /* CR2-W3 end */
     /* Unknown kernels are silently ignored by the mock (other kernels under test
      * use their own mock paths; the plan auto-capture path only launches the 9 above). */
 }
@@ -415,6 +957,20 @@ static int mock_kernel_schema(const char *name, int *out_sizes, int max_sizes) {
     static const int K7[6]  = {8,8,8, 8,8, 4};
     static const int K8[5]  = {8,8, 8, 4, 8};
     static const int K9[6]  = {8,8,8,8,8, 8};
+    /* CR2-W3 begin */
+    static const int PR_FWD[16] = {8,8,8,8,8,8, 8,8,8,8,8, 4,4,4,4,4};
+    static const int PR_QFWD[18] = {8,8,8,8,8,8,8, 8,8,8,8,8,8, 4,4,4,4,4};
+    static const int PR_INS[12] = {8,8,8,8, 8,8,8,8,8, 4,4,4};
+    static const int PR_ASG[6] = {8,8,8,8, 8,8};
+    static const int PR_ACC[18] = {8,8,8,8,8,8,8,8, 8,8,8,8,8,8, 4,4,4,4};
+    static const int PR_UPD[11] = {8,8,8,8,8, 8, 4,4,4,4, 4};
+    static const int PR_IF[6] = {8,8,8, 8,8,8};
+    static const int PR_IB[7] = {8,8,8,8, 8,8,8};
+    static const int PR_GE[8] = {8,8,8, 8,8, 4, 8,8};
+    static const int PR_PJ[9] = {8,8,8, 8,8,8,8, 4,4};
+    static const int PR_HS[23] = {8,8,8,8,8,8,8,8, 8, 4,4,4,4,4,4,4,4,4,4,4,4,4, 4};
+    static const int PR_VB[4] = {8,8,8,8};
+    /* CR2-W3 end */
     const int *src = NULL; int n = 0;
     if (strcmp(name, "alien_plan_embedding_bag_f32") == 0 ||
         strcmp(name, "alien_plan_embedding_bag_bwd_f32") == 0) { src = K1; n = 13; }
@@ -425,6 +981,21 @@ static int mock_kernel_schema(const char *name, int *out_sizes, int max_sizes) {
     else if (strcmp(name, "alien_plan_bucketize_f32_i64") == 0) { src = K7; n = 6; }
     else if (strcmp(name, "alien_plan_argsort_i64_rank") == 0) { src = K8; n = 5; }
     else if (strcmp(name, "alien_plan_unique_consecutive_i64") == 0) { src = K9; n = 6; }
+    /* CR2-W3 begin */
+    else if (strcmp(name, "alien_pr_tbe_fwd") == 0) { src = PR_FWD; n = 16; }
+    else if (strcmp(name, "alien_pr_tbe_quant_fwd") == 0) { src = PR_QFWD; n = 18; }
+    else if (strcmp(name, "alien_pr_tbe_insert") == 0) { src = PR_INS; n = 12; }
+    else if (strcmp(name, "alien_pr_tbe_assign") == 0) { src = PR_ASG; n = 6; }
+    else if (strcmp(name, "alien_pr_tbe_accum") == 0) { src = PR_ACC; n = 18; }
+    else if (strcmp(name, "alien_pr_tbe_adagrad") == 0) { src = PR_UPD; n = 11; }
+    else if (strncmp(name, "alien_pr_interact_fwd", 21) == 0) { src = PR_IF; n = 6; }
+    else if (strncmp(name, "alien_pr_interact_bwd", 21) == 0) { src = PR_IB; n = 7; }
+    else if (strcmp(name, "alien_pr_gemm_epi") == 0) { src = PR_GE; n = 8; }
+    else if (strcmp(name, "alien_pr_p2j_bsearch") == 0) { src = PR_PJ; n = 9; }
+    else if (strncmp(name, "alien_pr_hstu_", 14) == 0) { src = PR_HS; n = 23; }
+    else if (strcmp(name, "alien_vec_add_f32") == 0 || strcmp(name, "alien_vec_sub_f32") == 0 ||
+             strcmp(name, "alien_vec_mul_f32") == 0 || strcmp(name, "alien_vec_div_f32") == 0) { src = PR_VB; n = 4; }
+    /* CR2-W3 end */
     else return 0;
     if (n > max_sizes) n = max_sizes;
     for (int i = 0; i < n; ++i) out_sizes[i] = src[i];
@@ -531,6 +1102,9 @@ static void mock_replay_node(const MockGraphNode *node) {
             break;
         case MOCK_NODE_MEMSET:
             mock_memset_exec(node->dst, node->memset_val, node->memset_elem, node->memset_n);
+            break;
+        case MOCK_NODE_HOST:
+            if (node->host_fn) node->host_fn(node->host_ctx);
             break;
         default: break;
     }
@@ -1038,6 +1612,21 @@ CUresult cuGraphExecDestroy(CUgraphExec hExec) {
     return CUDA_SUCCESS;
 }
 
+/* Runs host work in stream order: recorded as a MOCK_NODE_HOST while the stream captures. */
+static CUresult mock_enqueue_host(CUstream s, MockHostFn fn, const void *ctx, size_t len) {
+    if (!s || s != g_stream || !fn || len > MOCK_HOST_CTX_MAX) return CUDA_ERROR_INVALID_VALUE;
+    if (mock_capturing(s)) {
+        MockGraphNode n;
+        memset(&n, 0, sizeof(n));
+        n.kind = MOCK_NODE_HOST;
+        n.host_fn = fn;
+        if (len) memcpy(n.host_ctx, ctx, len);
+        return mock_record(&n);
+    }
+    fn(ctx);
+    return CUDA_SUCCESS;
+}
+
 CUresult cuStreamCreate(CUstream *phStream, unsigned int Flags) {
     mock_log_call("cuStreamCreate");
     if (!phStream) {
@@ -1049,6 +1638,8 @@ CUresult cuStreamCreate(CUstream *phStream, unsigned int Flags) {
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     s->flags = Flags;
+    s->magic = MOCK_STREAM_MAGIC;
+    s->enqueue_host = mock_enqueue_host;
     *phStream = s;
     g_stream = s;
     return CUDA_SUCCESS;

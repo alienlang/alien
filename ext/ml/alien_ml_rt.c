@@ -1729,6 +1729,13 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             !rt_parse_i64(toks[13], &norm_mode) || !rt_parse_i64(toks[14], &causal)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad HSTU_ATTN_FWD args"); return false;
         }
+        /* CR2-W3 begin */
+        if (st->is_cuda)
+            return rt_cuda_op_hstu_fwd(st, rt_lookup_handle(st, hq), rt_lookup_handle(st, hk),
+                                       rt_lookup_handle(st, hv), rt_lookup_handle(st, ho), sb,
+                                       B, total_L, H, D, max_S, bias_H, scale_a.val.f64,
+                                       norm_mode, causal, out_h, errcode, errbuf, errsz);
+        /* CR2-W3 end */
         return rt_op_hstu_attn_fwd(st, rt_lookup_handle(st, hq), rt_lookup_handle(st, hk),
                                    rt_lookup_handle(st, hv), rt_lookup_handle(st, ho), sb,
                                    B, total_L, H, D, max_S, bias_H, scale_a.val.f64,
@@ -1757,6 +1764,14 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             !rt_parse_i64(toks[14], &norm_mode) || !rt_parse_i64(toks[15], &causal)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad HSTU_ATTN_BWD args"); return false;
         }
+        /* CR2-W3 begin */
+        if (st->is_cuda)
+            return rt_cuda_op_hstu_bwd(st, rt_lookup_handle(st, hdo),
+                                       rt_lookup_handle(st, hq), rt_lookup_handle(st, hk),
+                                       rt_lookup_handle(st, hv), rt_lookup_handle(st, ho), sb,
+                                       B, total_L, H, D, max_S, bias_H, scale_a.val.f64,
+                                       norm_mode, causal, out_h, errcode, errbuf, errsz);
+        /* CR2-W3 end */
         return rt_op_hstu_attn_bwd(st, rt_lookup_handle(st, hdo),
                                    rt_lookup_handle(st, hq), rt_lookup_handle(st, hk),
                                    rt_lookup_handle(st, hv), rt_lookup_handle(st, ho), sb,
@@ -1782,6 +1797,12 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             (mode != 0 && mode != 1)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad TBE_FWD dims or mode"); return false;
         }
+        /* CR2-W3 begin */
+        if (st->is_cuda)
+            return rt_cuda_op_tbe_fwd(st, rt_lookup_handle(st, hw), rt_lookup_handle(st, hro),
+                                      rt_lookup_handle(st, hi), rt_lookup_handle(st, hbo), spsw,
+                                      B, T, D, (int)mode, out_h, errcode, errbuf, errsz);
+        /* CR2-W3 end */
         return rt_op_tbe_fwd(st, rt_lookup_handle(st, hw), rt_lookup_handle(st, hro),
                              rt_lookup_handle(st, hi), rt_lookup_handle(st, hbo), spsw,
                              B, T, D, (int)mode, out_h, errcode, errbuf, errsz);
@@ -1807,6 +1828,13 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             (bits != 4 && bits != 8) || (mode != 0 && mode != 1)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad TBE_QUANT_FWD dims, bits, or mode"); return false;
         }
+        /* CR2-W3 begin */
+        if (st->is_cuda)
+            return rt_cuda_op_tbe_quant_fwd(st, rt_lookup_handle(st, hq), rt_lookup_handle(st, hp),
+                                            rt_lookup_handle(st, hro), rt_lookup_handle(st, hi),
+                                            rt_lookup_handle(st, hbo), spsw,
+                                            B, T, D, (int)bits, (int)mode, out_h, errcode, errbuf, errsz);
+        /* CR2-W3 end */
         return rt_op_tbe_quant_fwd(st, rt_lookup_handle(st, hq), rt_lookup_handle(st, hp),
                                    rt_lookup_handle(st, hro), rt_lookup_handle(st, hi),
                                    rt_lookup_handle(st, hbo), spsw,
@@ -1822,6 +1850,11 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         if (!rt_parse_i64(toks[3], &B) || !rt_parse_i64(toks[4], &T) || !rt_parse_i64(toks[5], &D)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad INTERACT_DOT_FWD dims"); return false;
         }
+        /* CR2-W3 begin */
+        if (st->is_cuda)
+            return rt_cuda_op_interact_fwd(st, rt_lookup_handle(st, hd), rt_lookup_handle(st, hs),
+                                           B, T, D, out_h, errcode, errbuf, errsz);
+        /* CR2-W3 end */
         return rt_op_interact_dot_fwd(st, rt_lookup_handle(st, hd), rt_lookup_handle(st, hs),
                                       B, T, D, out_h, errcode, errbuf, errsz);
     }
@@ -1835,6 +1868,12 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         if (!rt_parse_i64(toks[4], &B) || !rt_parse_i64(toks[5], &T) || !rt_parse_i64(toks[6], &D)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad INTERACT_DOT_BWD dims"); return false;
         }
+        /* CR2-W3 begin */
+        if (st->is_cuda)
+            return rt_cuda_op_interact_bwd(st, rt_lookup_handle(st, hdo),
+                                           rt_lookup_handle(st, hd), rt_lookup_handle(st, hs),
+                                           B, T, D, out_h, errcode, errbuf, errsz);
+        /* CR2-W3 end */
         return rt_op_interact_dot_bwd(st, rt_lookup_handle(st, hdo),
                                       rt_lookup_handle(st, hd), rt_lookup_handle(st, hs),
                                       B, T, D, out_h, errcode, errbuf, errsz);
@@ -1997,6 +2036,11 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             snprintf(errbuf, errsz, "bad GEMM_EPI dims or transpose flags");
             return false;
         }
+        /* CR2-W3 begin */
+        if (st->is_cuda)
+            return rt_cuda_op_gemm_epi(st, toks[1], rt_lookup_handle(st, ha), rt_lookup_handle(st, hb),
+                                       sbias, sres, M, N, K, ta != 0, tb != 0, out_h, errcode, errbuf, errsz);
+        /* CR2-W3 end */
         return rt_op_gemm_epi(st, toks[1], rt_lookup_handle(st, ha), rt_lookup_handle(st, hb),
                               sbias, sres, M, N, K, ta != 0, tb != 0, out_h, errcode, errbuf, errsz);
     }
@@ -4285,6 +4329,21 @@ static bool handle_line(RtState *st, int fd, char *line) {
         uint64_t out_w_h = hw, out_acc_h = ha;
         int64_t active_rows = 0;
         char errcode[64] = {0}, errbuf[256] = {0};
+        /* CR2-W3 begin */
+        if (st->is_cuda) {
+            if (!rt_cuda_tbe_bwd_direct(st, sw, sa, sd, rt_lookup_handle(st, hro), rt_lookup_handle(st, hi),
+                                        rt_lookup_handle(st, hbo), spsw, B, T, D,
+                                        lr_a.val.f64, eps_a.val.f64, wd_a.val.f64, (int)mode, in_place != 0, 0,
+                                        &out_w_h, &out_acc_h, errcode, errbuf, sizeof(errbuf))) {
+                send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_INTERNAL"), errbuf);
+                return true;
+            }
+            char payload[128];
+            snprintf(payload, sizeof(payload), "%" PRIu64 " %" PRIu64, out_w_h, out_acc_h);
+            send_ok(fd, req_id, payload);
+            return true;
+        }
+        /* CR2-W3 end */
         if (!rt_op_tbe_bwd_adagrad_core(st, sw, sa, sd,
                                         rt_lookup_handle(st, hro), rt_lookup_handle(st, hi),
                                         rt_lookup_handle(st, hbo), spsw,
@@ -4350,6 +4409,21 @@ static bool handle_line(RtState *st, int fd, char *line) {
         uint64_t out_w_h = hw, out_acc_h = ha;
         int64_t active_rows = 0;
         char errcode[64] = {0}, errbuf[256] = {0};
+        /* CR2-W3 begin */
+        if (st->is_cuda) {
+            if (!rt_cuda_tbe_bwd_direct(st, sw, sa, sd, rt_lookup_handle(st, hro), rt_lookup_handle(st, hi),
+                                        rt_lookup_handle(st, hbo), spsw, B, T, D,
+                                        lr_a.val.f64, eps_a.val.f64, wd_a.val.f64, (int)mode, in_place != 0,
+                                        (int)sr_mode, &out_w_h, &out_acc_h, errcode, errbuf, sizeof(errbuf))) {
+                send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_INTERNAL"), errbuf);
+                return true;
+            }
+            char payload[128];
+            snprintf(payload, sizeof(payload), "%" PRIu64 " %" PRIu64, out_w_h, out_acc_h);
+            send_ok(fd, req_id, payload);
+            return true;
+        }
+        /* CR2-W3 end */
         if (!rt_op_tbe_bwd_adagrad_ex(st, sw, sa, sd,
                                       rt_lookup_handle(st, hro), rt_lookup_handle(st, hi),
                                       rt_lookup_handle(st, hbo), spsw,
@@ -4390,8 +4464,12 @@ static bool handle_line(RtState *st, int fd, char *line) {
         }
         uint64_t out_q_h = 0, out_p_h = 0;
         char errcode[64] = {0}, errbuf[256] = {0};
-        if (!rt_op_tbe_quant_pack(st, sw, rows, D, (int)bits, &out_q_h, &out_p_h,
-                                  errcode, errbuf, sizeof(errbuf))) {
+        /* CR2-W3 begin */
+        bool packed = st->is_cuda
+            ? rt_cuda_op_tbe_quant_pack(st, sw, rows, D, (int)bits, &out_q_h, &out_p_h, errcode, errbuf, sizeof(errbuf))
+            : rt_op_tbe_quant_pack(st, sw, rows, D, (int)bits, &out_q_h, &out_p_h, errcode, errbuf, sizeof(errbuf));
+        /* CR2-W3 end */
+        if (!packed) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             return true;
         }
