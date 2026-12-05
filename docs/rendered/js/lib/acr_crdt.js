@@ -2,6 +2,7 @@
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
@@ -1363,57 +1364,30 @@ function acr_crdt__crdtSameVariant(a, b) {
   return al_bool((acr_crdt__crdtTagRank(a) === acr_crdt__crdtTagRank(b)));
 }
 
+/** Generate a typed join arm per variant; an unexpected second tag keeps the original state. */
+// macro
+function acr_crdt__crdtJoinVariants(a, b, ...variants) {
+  const arms = ((self, xs) => {
+    if ((xs === null)) {
+      return null;
+    } else {
+      const row = head(xs);
+      const tag = head(row);
+      const join = head(tail(row));
+      return cons(
+        [[tag, sym("left")], [sym("match"), b, [[tag, sym("right")], [tag, [join, sym("left"), sym("right")]]], [sym("_"), a]]],
+        self(self, tail(xs))
+      );
+    }
+  });
+  return [sym("match"), a, ...(arms(arms, variants))];
+}
+
 /** Merge two states of the same variant with that variant's semilattice join. */
 // local
 /** @param {AcrCrdt__CrdtVal} a @param {AcrCrdt__CrdtVal} b @returns {AcrCrdt__CrdtVal} */
 function acr_crdt__crdtMergeSame(a, b) {
-  const __xar_m = a;
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrCrdt__CrdtGCounter")) {
-    const ga = __xar_m.gc;
-    const __xar_m_2 = b;
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrCrdt__CrdtGCounter")) {
-      const gb = __xar_m_2.gc;
-      return AcrCrdt__CrdtGCounter(acr_crdt__gcounterMerge(ga, gb));
-    }
-    return a;
-  }
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrCrdt__CrdtPNCounter")) {
-    const pa = __xar_m.pn;
-    const __xar_m_2 = b;
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrCrdt__CrdtPNCounter")) {
-      const pb = __xar_m_2.pn;
-      return AcrCrdt__CrdtPNCounter(acr_crdt__pncounterMerge(pa, pb));
-    }
-    return a;
-  }
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrCrdt__CrdtLWW")) {
-    const la = __xar_m.reg;
-    const __xar_m_2 = b;
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrCrdt__CrdtLWW")) {
-      const lb = __xar_m_2.reg;
-      return AcrCrdt__CrdtLWW(acr_crdt__lwwMerge(la, lb));
-    }
-    return a;
-  }
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrCrdt__CrdtORSet")) {
-    const oa = __xar_m.os;
-    const __xar_m_2 = b;
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrCrdt__CrdtORSet")) {
-      const ob = __xar_m_2.os;
-      return AcrCrdt__CrdtORSet(acr_crdt__orsetMerge(oa, ob));
-    }
-    return a;
-  }
-  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrCrdt__CrdtMVReg")) {
-    const ma = __xar_m.mv;
-    const __xar_m_2 = b;
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrCrdt__CrdtMVReg")) {
-      const mb = __xar_m_2.mv;
-      return AcrCrdt__CrdtMVReg(acr_crdt__mvregMerge(ma, mb));
-    }
-    return a;
-  }
-  return null;
+  return acr_crdt__crdtJoinVariants(a, b, AcrCrdt__CrdtGCounter(acr_crdt__gcounterMerge), AcrCrdt__CrdtPNCounter(acr_crdt__pncounterMerge), AcrCrdt__CrdtLWW(acr_crdt__lwwMerge), AcrCrdt__CrdtORSet(acr_crdt__orsetMerge), AcrCrdt__CrdtMVReg(acr_crdt__mvregMerge));
 }
 
 /**

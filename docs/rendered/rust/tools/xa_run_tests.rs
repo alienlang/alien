@@ -1572,7 +1572,11 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_be_x64.aln",
         "src/xa_be_a64.aln",
         "src/xa_be_wasm.aln",
-        "src/xa_comp_analysis.aln",
+        "src/xa_comp_mac.aln",
+        "src/xa_comp_traits.aln",
+        "src/xa_comp_types.aln",
+        "src/xa_comp_o2.aln",
+        "src/xa_comp_caps.aln",
         "src/xa_comp_mod.aln",
         "src/xa_acr_driver.aln",
         "src/xa_acr_x64_switch.aln",
@@ -2414,7 +2418,11 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "lib/exp/graph.aln",
         "lib/exp/diff.aln",
         "lib/exp/datetime.aln",
-        "lib/exp/markdown.aln"
+        "lib/exp/markdown.aln",
+        "lib/exp/semver.aln",
+        "lib/exp/http1.aln",
+        "lib/exp/csv.aln",
+        "lib/exp/template.aln"
     ];
     let ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None);
     let bench_fs = vec![
@@ -2486,13 +2494,20 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_sql_test.aln",
         "tests/exp_toml_test.aln",
         "tests/exp_toml_dos_time.aln",
+        "tests/exp_toml_mem_test.aln",
         "tests/exp_graph_test.aln",
         "tests/exp_diff_test.aln",
         "tests/exp_diff_scale_test.aln",
         "tests/exp_datetime_test.aln",
         "tests/exp_datetime_cron_time.aln",
         "tests/exp_markdown_test.aln",
-        "tests/exp_markdown_redos_test.aln"
+        "tests/exp_markdown_redos_test.aln",
+        "tests/exp_semver_test.aln",
+        "tests/exp_http1_test.aln",
+        "tests/exp_csv_test.aln",
+        "tests/exp_csv_scale_test.aln",
+        "tests/exp_template_test.aln",
+        "tests/exp_template_bomb_time.aln"
     ];
     append(
         src_fs,
@@ -2583,6 +2598,10 @@ pub fn xrt_wave1_jobs(cfg: Val, irv_log: Val) -> Val {
         xrt_cmd_job("exp-diff-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["diff"]), env_s, wd, None),
         xrt_cmd_job("exp-datetime-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["datetime"]), env_s, wd, None),
         xrt_cmd_job("exp-markdown-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["markdown"]), env_s, wd, None),
+        xrt_cmd_job("exp-semver-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["semver"]), env_s, wd, None),
+        xrt_cmd_job("exp-http1-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["http1"]), env_s, wd, None),
+        xrt_cmd_job("exp-csv-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["csv"]), env_s, wd, None),
+        xrt_cmd_job("exp-template-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["template"]), env_s, wd, None),
         xrt_cmd_job("alien-run --self-test", "", vec!["build/alien-run", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-air-eval --self-test", "", vec!["build/alien-air-eval", "--self-test"], env_s, wd, None),
         xrt_cmd_job("tooling-harness-check", "", xrt_aln_script(repo, "tests/tooling_harness_check.aln", None), env_s, wd, None),

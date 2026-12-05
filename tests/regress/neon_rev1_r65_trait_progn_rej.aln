@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; LOW-2 parity: a user-written top-level `(progn (trait ...) (impl ...))` is rejected identically by compiler and eval.
+(progn
+  (trait (Foo a) (bar ((x a)) -> i64))
+  (impl (Foo i64) (def bar ((x i64)) -> i64 (+ x 1))))
+(def main () -> i64 (bar 5))

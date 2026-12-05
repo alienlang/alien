@@ -50,7 +50,7 @@ Target predicates in `src/xa_air.aln`:
 
 ### 1.3 Exact `COMPILER_MODULES` List (40 Existing + 4 New = **44 Stage-0 Modules**)
 > Rebase note (2026-12-04): Wave 0 was written against 33 modules (37 with the 4 new ones). origin/main `56e8a05` then split `xa_air_rt_x64_tmpl.aln` into a reader plus 7 generated shards (`xa_air_rt_x64_tmpl_{core,num,data,sys,sb,par,pal}.aln`), so main has 40 modules and the rebased Wave 0 base has **44**. The 4 new modules keep the positions below.
-Current `Makefile:19` has **33** modules (`ir_asm`, `obj_elf`, `obj_macho`, `stdlib`, `stdlib_embed`, `air`, `air_lower`, `ffi_abi`, `air_rt`, `air_rt_pal`, `air_rt_w1_num`, `air_rt_w1_data`, `air_rt_w1_sys`, `air_rt_w2_sb`, `air_rt_w2_par`, `air_rt_x64_tmpl`, `air_opt`, `air_ra`, `be_x64`, `be_a64`, `comp_analysis`, `comp_mod`, `acr_driver`, `acr_x64_switch`, `acr_a64_switch`, `acr_links`, `acr_runtime`, `acr_dirty_io`, `acr_reactor`, `acr_par`, `acr_pass`, `acr_compile`, `acr_compile_a64`).
+At the time of writing, `Makefile:19` had **33** modules (`ir_asm`, `obj_elf`, `obj_macho`, `stdlib`, `stdlib_embed`, `air`, `air_lower`, `ffi_abi`, `air_rt`, `air_rt_pal`, `air_rt_w1_num`, `air_rt_w1_data`, `air_rt_w1_sys`, `air_rt_w2_sb`, `air_rt_w2_par`, `air_rt_x64_tmpl`, `air_opt`, `air_ra`, `be_x64`, `be_a64`, `comp_analysis`, `comp_mod`, `acr_driver`, `acr_x64_switch`, `acr_a64_switch`, `acr_links`, `acr_runtime`, `acr_dirty_io`, `acr_reactor`, `acr_par`, `acr_pass`, `acr_compile`, `acr_compile_a64`).
 
 We add **4** new Stage-0 modules (total **44** after the rebase onto the 40-module main), placed in exact dependency order:
 1. `src/xa_obj_coff.aln` (immediately after `obj_macho.aln`) — PE/COFF x86-64 `.obj` + `.pdata`/`.xdata` SEH unwind writer.
@@ -343,7 +343,7 @@ Implemented as an **Alien script** (`tools/scripts/mt-swarm.aln`, run via `alien
 | Worker | Branch (`refs/heads/...`) | Exclusive Owned Files (100% Disjoint) |
 |---|---|---|
 | **W1 — Apple 2B + Android PAL + CI** | `feat/mt2-w1-apple-android` | `src/xa_air_rt_pal.aln`, `src/xa_air_rt_w1_sys.aln`, `src/xa_air_rt_w2_par.aln`, `src/xa_acr_reactor.aln`, `src/xa_acr_runtime.aln`, `src/xa_acr_dirty_io.aln`, `src/xa_acr_compile_a64.aln`, `.github/workflows/multi-target.yml`, `tests/multi_target/phase2b_apple_test.aln`, `tests/multi_target/android_ndk_test.aln` |
-| **W2 — FFI v2 Frontend, Lowering & 5 Tools** | `feat/mt2-w2-ffiv2-front` | `src/xa_ffi_abi.aln`, `src/xa_comp_analysis.aln`, `src/xa_air_lower.aln`, `tools/xa_fmt.aln`, `tools/xa_render.aln`, `tools/xa_eval_ext.aln`, `tools/xa_verify.aln`, `tools/xa_lean.aln`, `tests/multi_target/ffi_v2_test.aln` |
+| **W2 — FFI v2 Frontend, Lowering & 5 Tools** | `feat/mt2-w2-ffiv2-front` | `src/xa_ffi_abi.aln`, `src/xa_comp_mac.aln`, `src/xa_air_lower.aln`, `tools/xa_fmt.aln`, `tools/xa_render.aln`, `tools/xa_eval_ext.aln`, `tools/xa_verify.aln`, `tools/xa_lean.aln`, `tests/multi_target/ffi_v2_test.aln` |
 | **W3 — Wasm32 Encoder & AIR-L Backend** | `feat/mt2-w3-wasm32` | `src/xa_obj_wasm.aln`, `src/xa_be_wasm.aln`, `tests/multi_target/wasm32_e2e_test.aln` |
 | **W4 — Win64 COFF, Win32 PAL, `tc-r15` & x64 FFI v2** | `feat/mt2-w4-win64-x64` | `src/xa_obj_coff.aln`, `src/xa_air_rt_pal_win.aln`, `src/xa_ir_asm.aln`, `src/xa_be_x64.aln`, `tests/multi_target/win64_coff_test.aln` |
 | **W5 — AArch64 FFI v2, Driver, CLI & XCFramework** | `feat/mt2-w5-a64-cli` | `src/xa_be_a64.aln`, `src/xa_comp_mod.aln`, `tools/xa_cli.aln`, `tools/scripts/build-xcframework.aln`, `tests/multi_target/a64_ffi2_cli_test.aln` |

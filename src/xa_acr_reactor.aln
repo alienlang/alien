@@ -274,6 +274,52 @@
     (list 'svc 0)
     (list 'ret)))
 
+;; True for the raw syscall stubs Android app seccomp policy kills with SIGSYS (io_uring setup/enter/register on every
+;; release, epoll_pwait2 before Android 15); Android objects replace their bodies with an -ENOSYS return.
+(def xa-acr-android-blocked-stub-p (lbl)
+  (or (equal lbl "rt_acr_sys_io_uring_setup") (equal lbl "rt_acr_sys_io_uring_enter")
+      (equal lbl "rt_acr_sys_io_uring_register") (equal lbl "rt_acr_sys_epoll_pwait2")))
+
+;; Drop normalized x86-64 IR up to and including the next ret (op 21).
+(def- xa-acr-x64-drop-to-ret (ir)
+  (cond
+    ((null ir) nil)
+    ((fx= (car (car ir)) 21) (cdr ir))
+    (t (xa-acr-x64-drop-to-ret (cdr ir)))))
+
+;; Rewrite Android-blocked x86-64 stubs in normalized IR to `mov rax, -38; ret` (zero blocked syscall instructions).
+(def- xa-acr-x64-android-stub-loop (ir acc)
+  (cond
+    ((null ir) (reverse acc))
+    ((and (fx= (car (car ir)) 0) (xa-acr-android-blocked-stub-p (nth 1 (car ir))))
+     (xa-acr-x64-android-stub-loop (xa-acr-x64-drop-to-ret (cdr ir))
+       (cons (list 21) (cons (list 4 0 -38) (cons (car ir) acc)))))
+    (t (xa-acr-x64-android-stub-loop (cdr ir) (cons (car ir) acc)))))
+
+;; x86-64 reactor syscall stubs for x86-64 Android: io_uring and epoll_pwait2 return -ENOSYS without a syscall.
+(def xa-acr-reactor-x64-asm-ir-android ()
+  (xa-acr-x64-android-stub-loop (xa-acr-reactor-x64-asm-ir) nil))
+
+;; Drop AArch64 ASM IR up to and including the next (ret).
+(def- xa-acr-a64-drop-to-ret (ir)
+  (cond
+    ((null ir) nil)
+    ((equal (car ir) (list 'ret)) (cdr ir))
+    (t (xa-acr-a64-drop-to-ret (cdr ir)))))
+
+;; Rewrite Android-blocked AArch64 stubs to `movn x0, #37; ret` (-ENOSYS, zero blocked svc instructions).
+(def- xa-acr-a64-android-stub-loop (ir acc)
+  (cond
+    ((null ir) (reverse acc))
+    ((and (eq (car (car ir)) 'lbl) (xa-acr-android-blocked-stub-p (nth 1 (car ir))))
+     (xa-acr-a64-android-stub-loop (xa-acr-a64-drop-to-ret (cdr ir))
+       (cons (list 'ret) (cons (list 'movn 0 37 0) (cons (car ir) acc)))))
+    (t (xa-acr-a64-android-stub-loop (cdr ir) (cons (car ir) acc)))))
+
+;; AArch64 reactor syscall stubs for aarch64-linux-android: io_uring and epoll_pwait2 return -ENOSYS without an svc.
+(def xa-acr-reactor-a64-asm-ir-android ()
+  (xa-acr-a64-android-stub-loop (xa-acr-reactor-a64-asm-ir) nil))
+
 ;; Declare handwritten ASM root signatures checked by xa-acr-c-check-asm-calls.
 (def xa-acr-reactor-asm-roots ()
   (list
@@ -1208,19 +1254,25 @@
         (ret (if (>= d 1000000000) 1000000000 d))))
 
     ;; Use nanosecond waits only for positive timeouts. Cache kernel/policy rejection process-wide
-    ;; and retry the same wait using rounded-up milliseconds. The 1s cap encodes as {1, 0}.
+    ;; and retry the same wait using rounded-up milliseconds. The 1s cap encodes as {1, 0}. Android always waits in
+    ;; milliseconds: app seccomp policies before Android 15 kill the process (SIGSYS) on epoll_pwait2.
     (routine "rt_acr_reactor_epoll_wait" ((epfd i64) (buf i64) (ns i64) (ts i64)) -> (i64)
       (attrs noguard)
-      (if (<= ns 0) (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 ns 0 8))
-      (let ((disabled i64 (sym-addr "acr_reactor_no_pwait2")))
-        (if (== (load-acq i64 (i64->ptr disabled) 0) 0)
-          (let ((sec i64 (if (>= ns 1000000000) 1 0)))
-            (store i64 (i64->ptr ts) 0 sec)
-            (store i64 (i64->ptr ts) 8 (- ns (* sec 1000000000)))
-            (let ((rc i64 (call "rt_acr_sys_epoll_pwait2" epfd buf 64 ts 0 8)))
-              (if (and (!= rc -38) (!= rc -1) (!= rc -13)) (ret rc))
-              (store-rel i64 (i64->ptr disabled) 0 1)))))
-      (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 (sdiv (+ ns 999999) 1000000) 0 8))
+      (impl
+        (android
+          (if (<= ns 0) (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 ns 0 8))
+          (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 (sdiv (+ ns 999999) 1000000) 0 8))
+        (portable
+          (if (<= ns 0) (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 ns 0 8))
+          (let ((disabled i64 (sym-addr "acr_reactor_no_pwait2")))
+            (if (== (load-acq i64 (i64->ptr disabled) 0) 0)
+              (let ((sec i64 (if (>= ns 1000000000) 1 0)))
+                (store i64 (i64->ptr ts) 0 sec)
+                (store i64 (i64->ptr ts) 8 (- ns (* sec 1000000000)))
+                (let ((rc i64 (call "rt_acr_sys_epoll_pwait2" epfd buf 64 ts 0 8)))
+                  (if (and (!= rc -38) (!= rc -1) (!= rc -13)) (ret rc))
+                  (store-rel i64 (i64->ptr disabled) 0 1)))))
+          (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 (sdiv (+ ns 999999) 1000000) 0 8))))
 
     ;; Poll an integrated epoll shard on its owning worker, or steal-poll it without blocking.
     ;; Preserve #236's wait_until/sleep-mode handshake; only the owner drains its eventfd.
@@ -1711,6 +1763,9 @@
                 (impl
                   (apple
                     (progn))
+                  ;; Android: app seccomp policy kills io_uring_setup (SIGSYS), so Android shards always run epoll.
+                  (android
+                    (progn))
                   (portable
                     (if (!= uring_req 0)
                       (call-void "rt_acr_uring_init_shards" shards nshards))))
@@ -1722,6 +1777,19 @@
                             (tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
                             (tid_out i64 (ptr->i64 (alloca 8))))
                         ;; Apple: libSystem pthreads own the reactor thread stack (rt_pal_thread_spawn_tc).
+                        (if (== tc 0)
+                          (progn (call-void "rt_spin_unlock" lk)
+                                 (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
+                        (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_reactor_entry") sb tc tid_out) 0)
+                          (progn (sys-void munmap tc 131072)
+                                 (call-void "rt_spin_unlock" lk)
+                                 (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))))
+                    ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
+                    (android
+                      (let ((sb i64 (+ shards (shl si 7)))
+                            (tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                            (tid_out i64 (ptr->i64 (alloca 8))))
+                        ;; Android: Bionic pthreads own the reactor thread stack (rt_pal_thread_spawn_tc).
                         (if (== tc 0)
                           (progn (call-void "rt_spin_unlock" lk)
                                  (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
@@ -2131,35 +2199,55 @@
     ;; Portable nofollow lstat helper taking i64 out_i (mode@0, ino@24, dev@32) with statx -> newfstatat fallback.
     (routine "rt_acr_ux_lstat" ((cpath i64) (out_i i64)) -> (i64)
       (attrs noguard)
-      (let ((buf ptr (alloca 256)))
-        (memset buf 0 256)
-        (let ((rc i64 (sys statx -100 cpath 2304 2047 (ptr->i64 buf))))
-          (if (== rc 0)
-            (progn
-              (store i64 (i64->ptr out_i) 0 (and (zext i64 (load i16 buf 28)) 65535))
-              (store i64 (i64->ptr out_i) 24 (load i64 buf 32))
-              (store i64 (i64->ptr out_i) 32
-                (or (shl (zext i64 (load i32 buf 136)) 32)
-                    (and (zext i64 (load i32 buf 140)) 4294967295)))
-              (ret 0)))
-          (if (or (== rc -38) (== rc -1))
-            (progn
-              (memset buf 0 256)
-              (set! rc (sys newfstatat -100 cpath (ptr->i64 buf) 256))
+      ;; Android: newfstatat only (the API 26-29 app seccomp filter kills the process with SIGSYS on statx).
+      (impl
+        (android
+          (let ((buf ptr (alloca 256)))
+            (memset buf 0 256)
+            (let ((rc i64 (sys newfstatat -100 cpath (ptr->i64 buf) 256)))
+              (if (!= rc 0) (ret rc))
+              (let* ((st_dev i64 (load i64 buf 0))
+                     (maj i64 (or (and (shr st_dev 8) 4095)
+                                  (and (shr st_dev 32) 4294963200)))
+                     (min i64 (or (and st_dev 255)
+                                  (and (shr st_dev 12) 4294967040)))
+                     (mode i64 (if (== (arch-id) 0)
+                                 (and (zext i64 (load i32 buf 24)) 4294967295)
+                                 (and (zext i64 (load i32 buf 16)) 4294967295))))
+                (store i64 (i64->ptr out_i) 0 mode)
+                (store i64 (i64->ptr out_i) 24 (load i64 buf 8))
+                (store i64 (i64->ptr out_i) 32 (or (shl maj 32) min))
+                (ret 0)))))
+        (portable
+          (let ((buf ptr (alloca 256)))
+            (memset buf 0 256)
+            (let ((rc i64 (sys statx -100 cpath 2304 2047 (ptr->i64 buf))))
               (if (== rc 0)
-                (let* ((st_dev i64 (load i64 buf 0))
-                       (maj i64 (or (and (shr st_dev 8) 4095)
-                                    (and (shr st_dev 32) 4294963200)))
-                       (min i64 (or (and st_dev 255)
-                                    (and (shr st_dev 12) 4294967040)))
-                       (mode i64 (if (== (arch-id) 0)
-                                   (and (zext i64 (load i32 buf 24)) 4294967295)
-                                   (and (zext i64 (load i32 buf 16)) 4294967295))))
-                  (store i64 (i64->ptr out_i) 0 mode)
-                  (store i64 (i64->ptr out_i) 24 (load i64 buf 8))
-                  (store i64 (i64->ptr out_i) 32 (or (shl maj 32) min))
-                  (ret 0)))))
-          (ret rc))))
+                (progn
+                  (store i64 (i64->ptr out_i) 0 (and (zext i64 (load i16 buf 28)) 65535))
+                  (store i64 (i64->ptr out_i) 24 (load i64 buf 32))
+                  (store i64 (i64->ptr out_i) 32
+                    (or (shl (zext i64 (load i32 buf 136)) 32)
+                        (and (zext i64 (load i32 buf 140)) 4294967295)))
+                  (ret 0)))
+              (if (or (== rc -38) (== rc -1))
+                (progn
+                  (memset buf 0 256)
+                  (set! rc (sys newfstatat -100 cpath (ptr->i64 buf) 256))
+                  (if (== rc 0)
+                    (let* ((st_dev i64 (load i64 buf 0))
+                           (maj i64 (or (and (shr st_dev 8) 4095)
+                                        (and (shr st_dev 32) 4294963200)))
+                           (min i64 (or (and st_dev 255)
+                                        (and (shr st_dev 12) 4294967040)))
+                           (mode i64 (if (== (arch-id) 0)
+                                       (and (zext i64 (load i32 buf 24)) 4294967295)
+                                       (and (zext i64 (load i32 buf 16)) 4294967295))))
+                      (store i64 (i64->ptr out_i) 0 mode)
+                      (store i64 (i64->ptr out_i) 24 (load i64 buf 8))
+                      (store i64 (i64->ptr out_i) 32 (or (shl maj 32) min))
+                      (ret 0)))))
+              (ret rc))))))
 
     ;; Non-blocking green-actor wrapper for (unix-listen path).
     (routine "rt_acr_unix_listen" ((path val)) -> (val)
@@ -3372,18 +3460,22 @@
 
     ;; Probe native io_uring support with a throwaway 4-entry ring (io_uring_setup, then close). Returns 1
     ;; when the kernel grants a ring, else its negative errno (-ENOSYS, -EPERM under a sysctl or seccomp
-    ;; policy, ...). This does not initialize reactors or report the backend actually selected.
+    ;; policy, ...; always -ENOSYS on Android). This does not initialize reactors or report the backend actually selected.
     (routine "rt_acr_uring_probe" () -> (i64)
       (attrs noguard)
-      (let ((params i64 (ptr->i64 (alloca 128)))
-            (i i64 0))
-        (while (< i 128)
-          (store i64 (i64->ptr (+ params i)) 0 0)
-          (set! i (+ i 8)))
-        (let ((rfd i64 (call "rt_acr_sys_io_uring_setup" 4 params)))
-          (if (< rfd 0) (ret rfd))
-          (sys-void close rfd)
-          (ret 1))))
+      ;; Android: never issue io_uring_setup (app seccomp policy kills the process with SIGSYS); report -ENOSYS.
+      (impl
+        (android (ret -38))
+        (portable
+          (let ((params i64 (ptr->i64 (alloca 128)))
+                (i i64 0))
+            (while (< i 128)
+              (store i64 (i64->ptr (+ params i)) 0 0)
+              (set! i (+ i 8)))
+            (let ((rfd i64 (call "rt_acr_sys_io_uring_setup" 4 params)))
+              (if (< rfd 0) (ret rfd))
+              (sys-void close rfd)
+              (ret 1))))))
 
     ;; Close an owned TCP/UDP handle: mark it CLOSING, wake reactor waiters parked under it, and shut
     ;; the socket down so every in-flight syscall on it completes (EOF/EPIPE/EINVAL); whoever drops the
@@ -4408,6 +4500,18 @@
                   (sys-void munmap tc 131072)
                   (call-void "rt_spin_unlock" lk)
                   (ret)))))
+          ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
+          (android
+            ;; Android: Bionic pthread (8 MiB stack owned by pthreads) via rt_pal_thread_spawn_tc.
+            (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                  (tid_out i64 (ptr->i64 (alloca 8))))
+              (if (== tc 0)
+                (progn (call-void "rt_spin_unlock" lk) (ret)))
+              (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_ctrl_worker_entry") 0 tc tid_out) 0)
+                (progn
+                  (sys-void munmap tc 131072)
+                  (call-void "rt_spin_unlock" lk)
+                  (ret)))))
           (portable
             (let ((stk i64 (sys mmap 0 524288 3 34 -1 0)))
               (if (or (<= stk 0) (u> stk -4096))
@@ -4592,6 +4696,10 @@
             (apple
               (if (> tid 0)
                 (call-void "rt_w2p_dead_push" sb ssz tc tid)))
+            ;; Android: Bionic pthread stacks too (sb = 0); the reaper keys on the trampoline [tc+192] flag.
+            (android
+              (if (> tid 0)
+                (call-void "rt_w2p_dead_push" sb ssz tc tid)))
             (portable
               (if (and (!= sb 0) (> tid 0))
                 (call-void "rt_w2p_dead_push" sb ssz tc tid)))))))
@@ -4765,6 +4873,10 @@
             (apple
               (if (> tid 0)
                 (call-void "rt_w2p_dead_push" sb ssz tc tid)))
+            ;; Android: Bionic pthread stacks too (sb = 0); the reaper keys on the trampoline [tc+192] flag.
+            (android
+              (if (> tid 0)
+                (call-void "rt_w2p_dead_push" sb ssz tc tid)))
             (portable
               (if (and (!= sb 0) (> tid 0))
                 (call-void "rt_w2p_dead_push" sb ssz tc tid)))))))
@@ -4793,6 +4905,23 @@
             (impl
               (apple
                 ;; Apple: pthread-owned stack (tc +584/+592 stay 0 so the reaper never unmaps one).
+                (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                      (tid_out i64 (ptr->i64 (alloca 8))))
+                  (if (== tc 0)
+                    (progn
+                      (call "rt_w2p_hs_rel" cfd)
+                      (sys-void close cfd)
+                      (continue)))
+                  (store i64 (i64->ptr tc) 584 0)
+                  (store i64 (i64->ptr tc) 592 0)
+                  (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_node_conn_loop") cfd tc tid_out) 0)
+                    (progn
+                      (sys-void munmap tc 131072)
+                      (call "rt_w2p_hs_rel" cfd)
+                      (sys-void close cfd)))))
+              ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
+              (android
+                ;; Android: pthread-owned stack (tc +584/+592 stay 0 so the reaper never unmaps one).
                 (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
                       (tid_out i64 (ptr->i64 (alloca 8))))
                   (if (== tc 0)
@@ -4929,6 +5058,27 @@
                                (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil)))))
                     (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 2)
                     (ret (true)))
+                  ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
+                  (android
+                    ;; Android: pthread-owned accept-loop stack via rt_pal_thread_spawn_tc.
+                    (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                          (tid_out i64 (ptr->i64 (alloca 8))))
+                      (if (== tc 0)
+                        (progn (sys-void close fd)
+                               (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
+                               (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil))))
+                      (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 ni)
+                      (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 bport)
+                      (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 fd)
+                      (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_node_accept_loop") fd tc tid_out) 0)
+                        (progn (store-rel i64 (i64->ptr (sym-addr "rt_listen_fd")) 0 -1)
+                               (store-rel i64 (i64->ptr (sym-addr "rt_listen_port")) 0 0)
+                               (store-rel i64 (i64->ptr (sym-addr "rt_node_id")) 0 0)
+                               (sys-void munmap tc 131072) (sys-void close fd)
+                               (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 0)
+                               (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err")) (ret (nil)))))
+                    (store-rel i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0 2)
+                    (ret (true)))
                   (portable
                     (let ((stk i64 (sys mmap 0 2097152 3 34 -1 0)))
                       (if (or (<= stk 0) (u> stk -4096))
@@ -5008,6 +5158,67 @@
                 (impl
                   (apple
                     ;; Apple: same publish protocol, with a pthread-owned watcher stack (tc +584/+592 = 0).
+                    (let ((ctx i64 (call "rt_acr_conn_alloc")))
+                      (if (== ctx 0)
+                        (progn
+                          (sys-void close fd)
+                          (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
+                          (ret (nil))))
+                      (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                            (tid_out i64 (ptr->i64 (alloca 8))))
+                        (if (== tc 0)
+                          (progn
+                            (call-void "rt_acr_conn_release" ctx)
+                            (sys-void close fd)
+                            (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
+                            (ret (nil))))
+                        (store i64 (i64->ptr tc) 584 0)
+                        (store i64 (i64->ptr tc) 592 0)
+                        (let ((now i64 (call "rt_w1s_now_ns")))
+                          (if (or (< now 0) (!= (call "rt_acr_node_lock_peer" peer (+ now 10000000000)) 0))
+                            (progn
+                              (call-void "rt_acr_conn_release" ctx)
+                              (sys-void munmap tc 131072)
+                              (sys-void close fd)
+                              (call-void "rt_fatal_str" (data "acr_d_node_msg_net_err"))
+                              (ret (nil)))))
+                        (let* ((old_fd i64 (load-acq i64 (i64->ptr peer) 8))
+                               (old_gen i64 (load-acq i64 (i64->ptr peer) 32))
+                               (new_gen i64 (+ old_gen 1)))
+                          (store i64 (i64->ptr ctx) 0 fd)
+                          (store i64 (i64->ptr ctx) 8 peer)
+                          (store i64 (i64->ptr ctx) 24 ni)
+                          (store i64 (i64->ptr ctx) 32 new_gen)
+                          (store-rel i64 (i64->ptr peer) 32 new_gen)
+                          (store-rel i64 (i64->ptr peer) 8 fd)
+                          (if (>= old_fd 0)
+                            (progn
+                              (call-void "rt_acr_reactor_del_fd" old_fd)
+                              (sys-void shutdown old_fd 2)))
+                          (call-void "rt_spin_unlock" (+ peer 16))
+                          (if (>= old_fd 0)
+                            (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
+                          (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_peer_watch_loop") ctx tc tid_out) 0)
+                            (progn
+                              (let ((now2 i64 (call "rt_w1s_now_ns")))
+                                (if (and (>= now2 0) (== (call "rt_acr_node_lock_peer" peer (+ now2 2000000000)) 0))
+                                  (progn
+                                    (if (and (== (load-acq i64 (i64->ptr peer) 8) fd)
+                                             (== (load-acq i64 (i64->ptr peer) 32) new_gen))
+                                      (progn
+                                        (store-rel i64 (i64->ptr peer) 8 -1)
+                                        (call-void "rt_acr_reactor_del_fd" fd)))
+                                    (call-void "rt_spin_unlock" (+ peer 16)))))
+                              (call-void "rt_acr_conn_release" ctx)
+                              (sys-void munmap tc 131072)
+                              (sys-void close fd)
+                              (call-void "rt_acr_rmon_flush_node_gen" ni new_gen)
+                              (call-void "rt_fatal_str" (data "acr_d_node_msg_clone_err"))
+                              (ret (nil)))))
+                        (ret (true)))))
+                  ;; Android: Bionic pthread_create via rt_pal_thread_spawn_tc (never raw clone, TPIDR_EL0 or %gs writes).
+                  (android
+                    ;; Android: same publish protocol, with a pthread-owned watcher stack (tc +584/+592 = 0).
                     (let ((ctx i64 (call "rt_acr_conn_alloc")))
                       (if (== ctx 0)
                         (progn

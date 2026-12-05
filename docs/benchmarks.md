@@ -51,20 +51,20 @@ Steady-state runtime across all 7 languages on the Mini-Alien workloads. The tab
 <!-- BENCH:STEADY_TABLE:START -->
 | Workload | **Alien `-O2`** | **Alien `-O1`** | C `-O2` | Go (`go1.27.3`) | Rust `-O` | Node.js (v24) | Erlang (BEAM OTP 26) | Python (CPython 3.12) | C `-O0` / Rust `-O0` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `parse-audit` (`1,473,686` nodes) | **108.10 ms** | 154.49 ms | 109.67 ms | 101.16 ms | 217.73 ms | 237.20 ms | 613.56 ms | 2,410.57 ms | 272.5 / 920.4 ms |
-| `eval-symbolic` (`50k` TCO + HAMT) | **15.27 ms** | 17.58 ms | 20.31 ms | 37.99 ms | 28.86 ms | 117.69 ms | 218.13 ms | 476.57 ms | 33.7 / 107.9 ms |
-| `parallel-batch` (`56` files, `5,243,916` nodes, 4c) | **74.79 ms** | 108.82 ms | 80.14 ms | 101.16 ms | 206.22 ms | 334.54 ms | 630.96 ms | 1,631.41 ms | 220.6 / 625.5 ms |
-| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | — | **39.67 ms** *(1-shot 282.91)* | 1,011.74 ms | 7,359.89 ms | 4,119.91 ms | 59.26 ms | 334.66 ms | 180.26 ms | 957.1 / 4,280.0 ms |
+| `parse-audit` (`1,753,055` nodes) | **114.00 ms** | 188.69 ms | 142.99 ms | 141.33 ms | 284.75 ms | 357.98 ms | 994.42 ms | 2,953.99 ms | 376.2 / 1,235.9 ms |
+| `eval-symbolic` (`50k` TCO + HAMT) | **12.58 ms** | 16.64 ms | 18.55 ms | 32.74 ms | 26.10 ms | 104.68 ms | 202.85 ms | 450.12 ms | 29.4 / 92.4 ms |
+| `parallel-batch` (`72` files, `5,957,324` nodes, 4c) | **28.25 ms** | 35.30 ms | 77.95 ms | 90.80 ms | 168.19 ms | 272.57 ms | 471.34 ms | 1,373.22 ms | 230.6 / 586.2 ms |
+| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | — | **18.50 ms** *(1-shot 29.21)* | 769.67 ms | 7,900.13 ms | 3,590.23 ms | 59.29 ms | 425.94 ms | 187.62 ms | 767.5 / 3,593.8 ms |
 
 Verified bit-for-bit identical stdout across all 10 execution arms (7 languages):
-- `parse-audit`: `AUDIT defuns=9016 forms=9126 nodes=1473686 issues=11896`
+- `parse-audit`: `AUDIT defuns=11016 forms=11126 nodes=1753055 issues=15405`
 - `eval-symbolic`: `EVAL (420999161 1700250 (1500 31497000) 156500)`
-- `parallel-batch`: `PAR files=56 defuns=39028 forms=39968 nodes=5243916`
+- `parallel-batch`: `PAR files=72 defuns=45472 forms=46444 nodes=5957324`
 - `live-codegen`: `CODEGEN n=20 checksum=13525010`
 <!-- BENCH:STEADY_TABLE:END -->
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-In runtime comparison on the `1.47M`-node corpus, Alien `-O2` beats `rustc -O` by **2.01x** on `parse-audit` (`108.1` vs `217.7 ms`) and **2.76x** on `parallel-batch` (`74.8` vs `206.2 ms`, zero-copy `pmap` + `with-arena`), beats Go by **2.49x** on `eval-symbolic` (`15.3` vs `38.0 ms`), beats Node.js by **2.2x–7.7x**, Erlang/BEAM by **5.7x–14.3x**, and Python by **21.8x–31.2x**, and beats `gcc -O2` (`109.7` / `80.1 ms`), while compiling **16.0x–48.7x faster** than C `-O2` / Rust `-O`, **1.2x–1.4x** faster than Go, and **18.7x–21.9x** faster than Erlang `erlc`.
+In runtime comparison on the `1.75M`-node corpus, Alien `-O2` beats `rustc -O` by **2.50x** on `parse-audit` (`114.0` vs `284.8 ms`) and **5.95x** on `parallel-batch` (`28.2` vs `168.2 ms`, zero-copy `pmap` + `with-arena`), beats Go by **2.60x** on `eval-symbolic` (`12.6` vs `32.7 ms`), beats Node.js by **3.1x–9.6x**, Erlang/BEAM by **8.7x–16.7x**, and Python by **25.9x–48.6x**, and beats `gcc -O2` (`143.0` / `78.0 ms`), while compiling **20.4x–59.7x faster** than C `-O2` / Rust `-O`, **1.7x–1.8x** faster than Go, and **28.8x–31.3x** faster than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 <sup>1</sup> *`live-codegen` methodology note: `live-codegen` is not a like-for-like compiler comparison. Alien runs an in-process W^X JIT (host binary compile time excluded from steady-state; `1-shot` is the single `--jit-aln` invocation), Erlang compiles forms in-VM (`compile:forms` + `code:load_binary`), Node.js uses `new Function`, Python uses `exec`, and C, Rust, and Go fork `cc`/`rustc`/`go build -buildmode=plugin` + `dlopen` to compile the 20 generated functions. The ratio measures dynamic-codegen latency rather than general compiler throughput. Node.js and Python have no separate ahead-of-time compile step (`n/a`).*
@@ -152,7 +152,7 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
 
 | Verification-Surface Metric | **Alien** | Erlang/OTP | Python | Rust | Go | Node.js | C11 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Total LOC / Functions | **1,314 / 79** | 1,630 / 83 | 1,637 / 95 | 2,454 / 44 | 3,178 / 73 | 1,897 / 71 | 2,835 / 90 |
+| Total LOC / Functions | **1,318 / 79** | 1,634 / 83 | 1,641 / 95 | 2,458 / 44 | 3,182 / 73 | 1,899 / 71 | 2,841 / 90 |
 | Mutable globals | **0** | 0 | 2 | 0 | 6 | 2 | 0 *(1 atomic)* |
 | Mutating bindings / `RefCell` | **0** | 0 | 103 mut sites | 124 `mut` + 10 `RefCell` | 316 mut sites | 523 mut sites | unmanaged |
 | Raw ptr derefs / `malloc`+`free` | **0 / 0** | 0 / 0 | 0 / 0 | 1 / 0 | 17 / 0 | 0 / 0 | 716 / 18 |
@@ -162,7 +162,7 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
 | **Total counted hazards** | **0** | 2 | 106 | 146 | 342 | 526 | 968 |
 | GC managed | **YES** | YES | YES | no | YES | YES | no |
 | Compiler pure enforcement | **YES** | no | no | no | no | no | no |
-| Direct 1-to-1 Lean 4 extraction | **YES (`3.28 ms`)** | no | no | no *(Charon/Aeneas)* | no | no | no *(CompCert/VST)* |
+| Direct 1-to-1 Lean 4 extraction | **YES (`3.20 ms`)** | no | no | no *(Charon/Aeneas)* | no | no | no *(CompCert/VST)* |
 
 *\*C11 has no safe/unsafe boundary; raw pointers and undefined behavior apply throughout.*
 
@@ -170,7 +170,7 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
 
 | Lean 4.36.0 Metric | **Alien** | C11 Machine Model | Ratio (C11 / Alien) |
 |---|---:|---:|---:|
-| Mechanical AST -> Lean 4 extraction | **3.28 ms** *(1,236 LOC auto)* | manual | automated |
+| Mechanical AST -> Lean 4 extraction | **3.20 ms** *(1,236 LOC auto)* | manual | automated |
 | Handwritten Lean 4 proof/model LOC | **103 LOC** *(77 code LOC)* | 514 LOC *(423 code LOC)* | **4.99x** *(5.49x code)* |
 | Total Lean LOC (auto + handwritten) | 1,339 LOC | 514 LOC | 0.38x |
 | Side-condition hypotheses (7 thms) | **1** *(`k1 != k2` only)* | 53 *(ptr/alias/frame/UB)* | **53.0x** |
@@ -192,13 +192,13 @@ Pure S-expressions, 1-token polymorphic defaults, GC (eliminating ownership/life
 <!-- BENCH:TOKEN_TABLE:START -->
 | Language | Code LOC | Code Bytes | Est. LLM Tokens (`chars/4`) | Lex Tokens | Gzip Entropy | Ratio vs Alien |
 |---|---:|---:|---:|---:|---:|---:|
-| **Alien (`mini_alien.aln`)** | **1,173** | **47.8 KB** | **11,956** | 12,595 | **9.0 KB** | **1.00x** |
-| Python (`mini_alien.py`) | 1,352 | 49.2 KB | 12,299 | 10,375 | 10.4 KB | 1.03x |
-| Erlang (`mini_alien.erl`) | 1,484 | 61.1 KB | 15,271 | 17,234 | 11.1 KB | 1.28x |
-| Node.js (`mini_alien.js`) | 1,752 | 70.1 KB | 17,524 | 18,892 | 15.6 KB | 1.47x |
-| Go (`mini_alien.go`) | 2,965 | 72.9 KB | 18,234 | 20,050 | 17.5 KB | 1.53x |
-| Rust (`mini_alien.rs`) | 2,323 | 88.2 KB | 22,042 | 17,538 | 14.9 KB | 1.84x |
-| C11 (`mini_alien.c`) | 2,554 | 90.0 KB | 22,494 | 20,863 | 17.9 KB | 1.88x |
+| **Alien (`mini_alien.aln`)** | **1,177** | **47.9 KB** | **11,982** | 12,599 | **9.1 KB** | **1.00x** |
+| Python (`mini_alien.py`) | 1,356 | 49.3 KB | 12,326 | 10,383 | 10.4 KB | 1.03x |
+| Erlang (`mini_alien.erl`) | 1,488 | 61.2 KB | 15,302 | 17,242 | 11.1 KB | 1.28x |
+| Node.js (`mini_alien.js`) | 1,754 | 70.2 KB | 17,548 | 18,900 | 15.6 KB | 1.46x |
+| Go (`mini_alien.go`) | 2,969 | 73.0 KB | 18,258 | 20,058 | 17.5 KB | 1.52x |
+| Rust (`mini_alien.rs`) | 2,327 | 88.3 KB | 22,070 | 17,546 | 15.0 KB | 1.84x |
+| C11 (`mini_alien.c`) | 2,559 | 90.2 KB | 22,547 | 20,879 | 17.9 KB | 1.88x |
 
 *Comments are stripped before measuring `Code LOC`, `Code Bytes`, `Est. LLM Tokens`, `Lex Tokens`, and `Gzip Entropy`. Note that S-expression parentheses are counted individually in `Lex Tokens` (where Python (`mini_alien.py`) is lowest) while Alien has the fewest non-comment LOC, code bytes, estimated LLM tokens, and compressed gzip entropy across all 7 languages.*
 <!-- BENCH:TOKEN_TABLE:END -->
@@ -212,16 +212,16 @@ Total source size and compiled binary/bytecode footprint across all 7 languages.
 <!-- BENCH:CODE_TABLE:START -->
 | Arm | Compile (med) | Compile (min) | Binary / Bytecode | Deps / Runtime | Source LOC | Source Bytes | Est. LLM Tokens |
 |---|---:|---:|---:|---|---:|---:|---:|
-| **Alien (`-O1`)** | **51.08 ms** | 44.38 ms | **689.4 KB** | **static (0 libc)** | **1,314** | **51.8 KB** | **~12,960** |
-| **Alien (`-O2`)** | **59.79 ms** | 58.18 ms | **693.6 KB** | **static (0 libc)** | **1,314** | **51.8 KB** | **~12,960** |
-| Go (`go1.27.3`) | 71.63 ms | 66.67 ms | 5.65 MB | dynamic (1 libs) | 3,178 | 76.0 KB | ~19,001 |
-| Erlang (`erlc`, BEAM OTP 26) | 1,118.49 ms | 1,087.52 ms | 38.0 KB | BEAM OTP 26 | 1,630 | 64.3 KB | ~16,070 |
-| C11 (`gcc -O0`) | 177.28 ms | 176.59 ms | 71.9 KB | dynamic (1 libs) | 2,835 | 94.0 KB | ~23,510 |
-| C11 (`gcc -O2`) | 959.07 ms | 865.78 ms | 65.7 KB | dynamic (1 libs) | 2,835 | 94.0 KB | ~23,510 |
-| Rust (`rustc -O0`) | 992.05 ms | 781.99 ms | 11.22 MB | dynamic (2 libs) | 2,454 | 90.2 KB | ~22,560 |
-| Rust (`rustc -O`) | 2,489.26 ms | 2,481.26 ms | 10.78 MB | dynamic (2 libs) | 2,454 | 90.2 KB | ~22,560 |
-| Node.js (v24.19.0) | n/a | n/a | n/a | Node.js v24.19.0 | 1,897 | 72.6 KB | ~18,143 |
-| Python (CPython 3.12.16) | n/a | n/a | n/a | CPython 3.12.16 | 1,637 | 52.7 KB | ~13,170 |
+| **Alien (`-O1`)** | **43.45 ms** | 36.48 ms | **361.0 KB** | **static (0 libc)** | **1,318** | **51.9 KB** | **~12,986** |
+| **Alien (`-O2`)** | **47.23 ms** | 46.51 ms | **370.2 KB** | **static (0 libc)** | **1,318** | **51.9 KB** | **~12,986** |
+| Go (`go1.27.3`) | 78.55 ms | 75.80 ms | 5.65 MB | dynamic (1 libs) | 3,182 | 76.1 KB | ~19,025 |
+| Erlang (`erlc`, BEAM OTP 26) | 1,359.50 ms | 924.93 ms | 38.0 KB | BEAM OTP 26 | 1,634 | 64.4 KB | ~16,101 |
+| C11 (`gcc -O0`) | 223.80 ms | 212.07 ms | 71.9 KB | dynamic (1 libs) | 2,841 | 94.3 KB | ~23,563 |
+| C11 (`gcc -O2`) | 963.63 ms | 894.04 ms | 65.7 KB | dynamic (1 libs) | 2,841 | 94.3 KB | ~23,563 |
+| Rust (`rustc -O0`) | 637.13 ms | 616.42 ms | 11.22 MB | dynamic (2 libs) | 2,458 | 90.3 KB | ~22,587 |
+| Rust (`rustc -O`) | 2,592.59 ms | 2,313.01 ms | 10.78 MB | dynamic (2 libs) | 2,458 | 90.3 KB | ~22,587 |
+| Node.js (v24.19.0) | n/a | n/a | n/a | Node.js v24.19.0 | 1,899 | 72.7 KB | ~18,167 |
+| Python (CPython 3.12.16) | n/a | n/a | n/a | CPython 3.12.16 | 1,641 | 52.8 KB | ~13,197 |
 <!-- BENCH:CODE_TABLE:END -->
 
 ---

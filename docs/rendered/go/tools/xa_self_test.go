@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 660 fns, 0 structs | 317 effectful]
-// effects: sys-exec=118, spawn=14, io=2
+// [Alien pure view (go) | 668 fns, 0 structs | 321 effectful]
+// effects: sys-exec=117, spawn=13, io=2
 package alien
 
 // Alien semantics helpers used below
@@ -178,6 +178,84 @@ func xatCallOk(bin any, fn any, exp any, msg any) any {
 // macro
 func xatCmdCallOk(bin any, arg1 any, arg2 any, fn any, exp any, msg any) any {
 	return alQuasiquote(alList(alSym("xat-expect-ok-exact"), alList(alSym("list"), alUnquote(bin), alUnquote(arg1), alUnquote(arg2), "--call", alUnquote(fn)), alUnquote(exp), alUnquote(msg)))
+}
+
+// Expand a table of subprocess assertions into one eager `xat-first-err` chain: `(:ok argv toks label)`, `(:fail ...)`,
+// `(:fail-out ...)` and `(:exact argv exp label)` rows splice into `(list ...)`, `(:lean ref row)` skips row without
+// lean (logged under the row label), and any other form passes through unchanged.
+// macro
+func xatChecks(rows ...any) any {
+	call := func(fn any, r any, toks any) any {
+		return []any{fn, alCons(alSym("list"), nth(1, r)), toks, nth(3, r)}
+	}
+	toks := func(r any) any {
+		if (nth(2, r) == nil) {
+			return nil
+		} else {
+			return alCons(alSym("list"), nth(2, r))
+		}
+	}
+	conv := func(r any) any {
+		k := func() any { if pairp(r) { return alHead(r) }; return nil }()
+		if alEq(k, alSym(":ok")) {
+			return call(alSym("xat-expect-ok-tokens"), r, toks(r))
+		} else if alEq(k, alSym(":fail")) {
+			return call(alSym("xat-expect-fail-tokens"), r, toks(r))
+		} else if alEq(k, alSym(":fail-out")) {
+			return call(alSym("xat-expect-fail-stdout-tokens"), r, toks(r))
+		} else if alEq(k, alSym(":exact")) {
+			return call(alSym("xat-expect-ok-exact"), r, nth(2, r))
+		} else {
+			return r
+		}
+	}
+	lean := func(r any) any {
+		if (pairp(r) && alEq(alHead(r), alSym(":lean"))) {
+			return []any{
+				alSym("if"),
+				[]any{alSym("xat-lean-skip"), nth(3, nth(2, r)), nth(1, r)},
+				nil,
+				conv(nth(2, r)),
+			}
+		} else {
+			return conv(r)
+		}
+	}
+	go_ := func(self any, xs any, acc any) any {
+		if (xs == nil) {
+			return reverse(acc)
+		} else {
+			return self(self, alTail(xs), alCons(lean(alHead(xs)), acc))
+		}
+	}
+	return []any{alSym("xat-first-err"), alCons(alSym("list"), go_(go_, rows, nil))}
+}
+
+// Bind a `(values ok out ...)` check result and short-circuit to the `out` diagnostic unless `ok`, else evaluate body.
+// macro
+func xatBindOk(vars any, call any, body any) any {
+	return alQuasiquote(alList(alSym("bind"), alUnquote(vars), alUnquote(call), alList(alSym("if"), alList(alSym("null"), alUnquote(alHead(vars))), alUnquote(alHead(alTail(vars))), alUnquote(body))))
+}
+
+// Bind a `(values err ...)` result and short-circuit to `err` when it is non-nil, else evaluate body.
+// macro
+func xatBindErr(vars any, call any, body any) any {
+	return alQuasiquote(alList(alSym("bind"), alUnquote(vars), alUnquote(call), alList(alSym("if"), alList(alSym("not"), alList(alSym("null"), alUnquote(alHead(vars)))), alUnquote(alHead(vars)), alUnquote(body))))
+}
+
+// Print a phase `[PASS]` banner with the milliseconds elapsed since `t0` and return nil to end an error chain.
+// !caps: !io
+func xatPass(t0 any, name any, msg any) any {
+	print(alCat("  [PASS] ", name, " (", alStr(xatMsSince(t0)), " ms): ", msg))
+	return nil
+}
+
+// Write fixture text to a file under a scratch directory and return its path, so one binding names and populates it.
+// !caps: !fs
+func xatPutFile(dir any, name any, text any) any {
+	p := xatPathJoin(dir, name)
+	writeFile(p, text)
+	return p
 }
 
 // Test whether a substring appears anywhere inside a target string.
@@ -1075,7 +1153,7 @@ func xatFirstErr(errs any) any {
 	}
 }
 
-// Return the canonical 44-module concatenation order for assembling `src/xa_compiler_all.aln`.
+// Return the canonical 48-module concatenation order for assembling `src/xa_compiler_all.aln`.
 func xatCompilerModules() any {
 	return []any{
 		"xa_ir_asm",
@@ -1109,7 +1187,11 @@ func xatCompilerModules() any {
 		"xa_be_x64",
 		"xa_be_a64",
 		"xa_be_wasm",
-		"xa_comp_analysis",
+		"xa_comp_mac",
+		"xa_comp_traits",
+		"xa_comp_types",
+		"xa_comp_o2",
+		"xa_comp_caps",
 		"xa_comp_mod",
 		"xa_acr_driver",
 		"xa_acr_x64_switch",
@@ -2883,7 +2965,7 @@ func xatScanFileDefuns(txt any, fname any, sibMap any) any {
 	return xatScanDefLines(txt, 0, n, fname, xatScanDefAt(txt, 0, n, fname, sibMap))
 }
 
-// Scan every `tools/*.aln` file into a map of tool defun names to detect collisions with `src/`.
+// Scan every `tools/*.aln` and `tools/render/*.aln` file into a map of tool defun names to detect collisions with `src/`.
 // !caps: !fs-ro
 func xatScanSiblingsLoop(parentDir any, files any, sibMap any, fcnt any) (any, any) {
 	if (files == nil) {
@@ -3066,73 +3148,105 @@ func xatCheckDefmacroNs(forms any) any {
 	}
 }
 
+// Report whether any expected audit finding is absent from an issue list, so a selfcheck can demand several at once.
+// local
+func xatMissingAny(xs any, names any) any {
+	if (names == nil) {
+		return nil
+	} else if (member(alHead(names), xs) == nil) {
+		return true
+	} else {
+		return xatMissingAny(xs, alTail(names))
+	}
+}
+
+// Collect a selfcheck fixture's def names (arity table discarded) for namespace and duplicate-name audits.
+// local
+func xatScNames(forms any) any {
+	_ar, names := xatCollectAritiesLoop(forms, map[any]any{}, nil, map[any]any{})
+	return names
+}
+
+// Statically audit a selfcheck fixture against its own arity table and return the issue list.
+// local
+func xatScAudit(forms any) any {
+	ar, _names := xatCollectAritiesLoop(forms, map[any]any{}, nil, map[any]any{})
+	return xatStaticAudit(forms, ar)
+}
+
+// Parse a known-good auditor fixture and return `(values err arities names tnames)`, where err tags the first
+// false static, non-tail, or namespace finding (nil when the fixture audits clean).
+// local
+func xatScPositive(tag any, src any) (any, any, any, any) {
+	forms := xaStdParseLisp(src)
+	tnames := xatCollectTypeNamesLoop(forms, nil)
+	tdecls := xatMapPutList(map[any]any{}, tnames)
+	ar, names := xatCollectAritiesLoop(forms, map[any]any{}, nil, tdecls)
+	iss := xatStaticAudit(forms, ar)
+	tr := xatAuditTailRec(forms)
+	ns := xatAppendList(xatCheckNsLoop(names, nil), xatCheckTypeNsLoop(tnames, nil))
+	return func() any {
+		if (!(iss == nil)) {
+			return alCat(tag, " static issues: ", stringJoin(iss, ", "))
+		} else if (!(tr == nil)) {
+			return alCat(tag, " false non-tail: ", alHead(tr))
+		} else if (!(ns == nil)) {
+			return alCat(tag, " false ns: ", alHead(ns))
+		} else {
+			return nil
+		}
+	}(), ar, names, tnames
+}
+
 // Verify Phase 0 auditor handles Wave 1+2 syntax (generic defs, type aliases, generic structs, typed let/let*/lambda) while still catching real bugs.
 func xatPhase0Wave12Selfcheck() any {
 	okSrc := alCat("(type xa-Score i64)\n", "(type (xa-Tbl v) (map str v))\n", "(struct (xa-box a) (val a))\n", "(struct xa-sbox (val xa-Score))\n", "(struct xa-ubox (v !vec))\n", "(def (xa-w2-id a) ((x a)) -> a x)\n", "(def- (xa-w2-swap a b) ((p (pair a b))) -> (pair b a) (cons (cdr p) (car p)))\n", "(def (xa-w2-mk a) ((x a)) -> (xa-box a) (make-xa-box x))\n", "(def xa-w2-use ((xs (vec i64)) (u !vec)) -> i64\n", "  (let (((v (!vec i64)) xs)\n", "        ((sb xa-sbox) (make-xa-sbox 1))\n", "        ((ub xa-ubox) (make-xa-ubox u))\n", "        ((f (fn (i64) i64)) (lambda ((k i64)) -> i64 (+ k 1))))\n", "    (let* (((n i64) (vec-len v))\n", "           ((m (!map str i64)) (put (map) \"n\" (funcall f n))))\n", "      (xa-w2-id (+ (xa-sbox-val sb) (+ (vec-len (xa-ubox-v ub)) (get m \"n\")))))))\n")
-	okForms := xaStdParseLisp(okSrc)
-	okTnames := xatCollectTypeNamesLoop(okForms, nil)
-	okTdecls := xatMapPutList(map[any]any{}, okTnames)
-	badTrForms := xaStdParseLisp("(def (xa-bad-rec a) ((x a)) -> a (+ 1 (xa-bad-rec x)))\n")
 	badNsForms := xaStdParseLisp("(type BadAlias i64)\n(type (BadGen v) (map str v))\n(type make-xa-bad i64)\n(def (bad-fn a) ((x a)) -> a x)\n")
-	badVarForms := xaStdParseLisp("(type xa-Env (map str i64))\n(def (xa-bad-var a) ((x a)) -> a (xa-Env y))\n")
-	badLetForms := xaStdParseLisp("(def xa-bad-let () (let (((123 i64) 1)) 1))\n(def xa-empty-let () (let))\n(def xa-nob-let () (let ((a 1))))\n")
-	badTpForms := xaStdParseLisp("(type (xa-dup-tp a a) (pair a a))\n(def (xa-bad-tp t) ((x i64)) x)\n")
 	badImpForms := xaStdParseLisp("(def xa-imp-p (x . y) x)\n(def xa-imp-l (x) (let ((a 1) . b) a))\n(def xa-imp-b (x) 1 . 2)\n")
-	dupForms := xaStdParseLisp("(def (xa-dup a) ((x a)) -> a x)\n(def xa-dup (x) x)\n")
-	dupTsForms := xaStdParseLisp("(type xa-ts i64)\n(struct xa-ts (a i64))\n")
-	toolScan := xatScanFileDefuns("(def (xa-coll a) ((x a)) -> a x)\n", "t.aln", map[any]any{})
-	okAr, okNames := xatCollectAritiesLoop(okForms, map[any]any{}, nil, okTdecls)
-	bvAr, bvNames := xatCollectAritiesLoop(badVarForms, map[any]any{}, nil, map[any]any{})
-	blAr, blNames := xatCollectAritiesLoop(badLetForms, map[any]any{}, nil, map[any]any{})
-	bnAr, bnNames := xatCollectAritiesLoop(badNsForms, map[any]any{}, nil, map[any]any{})
-	biAr, biNames := xatCollectAritiesLoop(badImpForms, map[any]any{}, nil, map[any]any{})
-	dpAr, dpNames := xatCollectAritiesLoop(dupForms, map[any]any{}, nil, map[any]any{})
-	okIss := xatStaticAudit(okForms, okAr)
-	okTr := xatAuditTailRec(okForms)
-	okNs := xatAppendList(xatCheckNsLoop(okNames, nil), xatCheckTypeNsLoop(okTnames, nil))
-	okDup := xatFindDupNamesLoop(okNames, map[any]any{}, nil)
-	okTdup := xatFindDupNamesLoop(okTnames, map[any]any{}, nil)
-	btr := xatAuditTailRec(badTrForms)
+	btr := xatAuditTailRec(xaStdParseLisp("(def (xa-bad-rec a) ((x a)) -> a (+ 1 (xa-bad-rec x)))\n"))
 	bns := xatAppendList(
-		xatCheckNsLoop(bnNames, nil),
+		xatCheckNsLoop(xatScNames(badNsForms), nil),
 		xatCheckTypeNsLoop(xatCollectTypeNamesLoop(badNsForms, nil), nil),
 	)
-	bvar := xatStaticAudit(badVarForms, bvAr)
-	blet := xatStaticAudit(badLetForms, blAr)
-	btp := xatStaticAudit(badTpForms, map[any]any{})
-	bimp := xatStaticAudit(badImpForms, biAr)
+	bvar := xatScAudit(xaStdParseLisp("(type xa-Env (map str i64))\n(def (xa-bad-var a) ((x a)) -> a (xa-Env y))\n"))
+	blet := xatScAudit(xaStdParseLisp("(def xa-bad-let () (let (((123 i64) 1)) 1))\n(def xa-empty-let () (let))\n(def xa-nob-let () (let ((a 1))))\n"))
+	btp := xatStaticAudit(
+		xaStdParseLisp("(type (xa-dup-tp a a) (pair a a))\n(def (xa-bad-tp t) ((x i64)) x)\n"),
+		map[any]any{},
+	)
+	bimp := xatScAudit(badImpForms)
 	bimpTr := xatAuditTailRec(badImpForms)
-	bdup := xatFindDupNamesLoop(dpNames, map[any]any{}, nil)
-	bdupts := xatFindDupNamesLoop(xatCollectTypeNamesLoop(dupTsForms, nil), map[any]any{}, nil)
-	if (!(okIss == nil)) {
-		return alCat("positive static issues: ", stringJoin(okIss, ", "))
-	} else if (!(okTr == nil)) {
-		return alCat("positive false non-tail: ", alHead(okTr))
-	} else if (!(okNs == nil)) {
-		return alCat("positive false ns: ", alHead(okNs))
+	bdup := xatFindDupNamesLoop(
+		xatScNames(xaStdParseLisp("(def (xa-dup a) ((x a)) -> a x)\n(def xa-dup (x) x)\n")),
+		map[any]any{},
+		nil,
+	)
+	bdupts := xatFindDupNamesLoop(
+		xatCollectTypeNamesLoop(xaStdParseLisp("(type xa-ts i64)\n(struct xa-ts (a i64))\n"), nil),
+		map[any]any{},
+		nil,
+	)
+	toolScan := xatScanFileDefuns("(def (xa-coll a) ((x a)) -> a x)\n", "t.aln", map[any]any{})
+	okErr, _ar, okNames, okTnames := xatScPositive("positive", okSrc)
+	okDup := xatFindDupNamesLoop(okNames, map[any]any{}, nil)
+	okTdup := xatFindDupNamesLoop(okTnames, map[any]any{}, nil)
+	if alTruthy(okErr) {
+		return okErr
 	} else if (!(okDup == nil)) {
 		return alCat("positive false dup: ", alHead(okDup))
 	} else if (!(okTdup == nil)) {
 		return alCat("positive false type dup: ", alHead(okTdup))
 	} else if (member("xa-bad-rec", btr) == nil) {
 		return "missed non-tail self-rec in generic def"
-	} else if ((member("bad-fn", bns) == nil) ||
-		(member("badalias", bns) == nil) ||
-		(member("badgen", bns) == nil) ||
-		(member("make-xa-bad", bns) == nil)) {
+	} else if alTruthy(xatMissingAny(bns, []any{"bad-fn", "badalias", "badgen", "make-xa-bad"})) {
 		return "missed namespace violation on generic def or type alias"
-	} else if ((member("xa-bad-var:unknown:xa-env", bvar) == nil) ||
-		(member("xa-bad-var:unbound:y", bvar) == nil)) {
+	} else if alTruthy(xatMissingAny(bvar, []any{"xa-bad-var:unknown:xa-env", "xa-bad-var:unbound:y"})) {
 		return "missed unknown type-alias call or unbound runtime var"
-	} else if ((member("xa-bad-let:bad_let", blet) == nil) ||
-		(member("xa-empty-let:bad_let", blet) == nil) ||
-		(member("xa-nob-let:bad_let", blet) == nil)) {
+	} else if alTruthy(xatMissingAny(blet, []any{"xa-bad-let:bad_let", "xa-empty-let:bad_let", "xa-nob-let:bad_let"})) {
 		return "missed malformed/empty let binding"
-	} else if ((member("type:bad_decl", btp) == nil) || (member("def:bad_hdr", btp) == nil)) {
+	} else if alTruthy(xatMissingAny(btp, []any{"type:bad_decl", "def:bad_hdr"})) {
 		return "missed duplicate/reserved type parameter"
-	} else if ((member("xa-imp-p:bad_params", bimp) == nil) ||
-		(member("xa-imp-l:bad_let", bimp) == nil) ||
-		(member("xa-imp-b:bad_body", bimp) == nil) ||
+	} else if (alTruthy(xatMissingAny(bimp, []any{"xa-imp-p:bad_params", "xa-imp-l:bad_let", "xa-imp-b:bad_body"})) ||
 		(!(bimpTr == nil))) {
 		return "improper list audit mismatch"
 	} else if (member("xa-dup", bdup) == nil) {
@@ -3149,54 +3263,40 @@ func xatPhase0Wave12Selfcheck() any {
 // Verify Phase 0 auditor handles Wave T7 forms (typed lambda/bind, effect-poly def, ?/tuple/future/values) while catching bugs and non-tail recursion.
 func xatPhase0T7Selfcheck() any {
 	okSrc := alCat("(type xa-OptInt (? i64))\n", "(type xa-PairIS (tuple i64 str))\n", "(type xa-FutInt (future i64))\n", "(type xa-MvIS (values i64 str))\n", "(struct xa-s-opt (v ?))\n", "(struct xa-s-tup (v tuple))\n", "(struct xa-s-fut (v future))\n", "(struct xa-s-val (v values))\n", "(def (xa-t7-poly a !e) ((x a) (f (fn (a) a !e))) -> a !e (funcall f x))\n", "(def (xa-t7-poly2 a !e) ((x a) (f (fn (a) a !e))) -> a (!io !e) (funcall f x))\n", "(def xa-t7-tail-bind ((x i64)) -> i64\n", "  (if (fx<= x 0) 0 (bind ((a i64)) (values (fx- x 1)) (xa-t7-tail-bind a))))\n", "(def xa-t7-use ((o (? i64)) (p (tuple i64 str)) (fut (future i64))) -> (values i64 str)\n", "  (let ((inc (lambda ((n i64) d) -> i64 (+ n d)))\n", "        (so (make-xa-s-opt o))\n", "        (st (make-xa-s-tup p))\n", "        (sf (make-xa-s-fut fut))\n", "        (sv (make-xa-s-val (values 1 2))))\n", "    (bind ((a i64) (b str)) (values (funcall inc (if (null o) 0 o) (at p 0)) (at p 1))\n", "      (mv-let ((k i64) s) (values (+ a (force fut)) b)\n", "        (let ((_keep (list so st sf sv)))\n", "          (values (xa-t7-poly k inc) s))))))\n")
-	okForms := xaStdParseLisp(okSrc)
-	okTnames := xatCollectTypeNamesLoop(okForms, nil)
-	okTdecls := xatMapPutList(map[any]any{}, okTnames)
-	badTrForms := xaStdParseLisp(alCat("(def xa-t7-nt-lam ((x i64)) -> i64 (let ((f (lambda ((y i64)) -> i64 (xa-t7-nt-lam y)))) (funcall f x)))\n", "(def xa-t7-nt-bind1 ((x i64)) -> i64 (bind ((a i64)) (values (xa-t7-nt-bind1 x)) a))\n", "(def xa-t7-nt-bind2 ((x i64)) -> i64 (bind ((a i64)) (values x) (+ 1 (xa-t7-nt-bind2 a))))\n"))
-	badStForms := xaStdParseLisp(alCat("(def xa-t7-ub-lam ((x i64)) -> i64 (funcall (lambda ((y i64)) -> i64 (+ y z)) x))\n", "(def xa-t7-ub-bind ((x i64)) -> i64 (bind ((a i64)) (values x) (+ a w)))\n", "(def xa-t7-bad-lu () (lambda ((v !vec)) (at v 0)))\n", "(def xa-t7-bad-lup () (lambda ((v (!vec i64))) (at v 0)))\n", "(def xa-t7-bad-lus () (lambda ((v \"!vec\")) (at v 0)))\n", "(def xa-t7-bad-lret () (lambda ((x i64)) -> !vec x))\n", "(def xa-t7-bad-ldup () (lambda ((x i64) x) x))\n", "(def xa-t7-bad-lnb () (lambda ((x i64)) -> i64))\n", "(def xa-t7-bad-bu () (bind ((v !vec)) (values (vec 1)) v))\n", "(def xa-t7-bad-bus () (bind ((v \"!vec\")) (values (vec 1)) v))\n", "(def xa-t7-bad-bd () (bind ((a i64) (a str)) (values 1 \"x\") a))\n", "(def (xa-t7-bad-cl a !e) ((x a)) -> a (!io missing-v) x)\n", "(type (xa-t7-bad-te !io) i64)\n", "(struct (xa-t7-bad-se !vec) (x i64))\n", "(data (xa-t7-bad-de !dyn) (xa-c i64))\n"))
-	badCapForms := xaStdParseLisp("(def (xa-t7-bad-cap !io) ((x i64)) x)\n")
-	badUniqForms := xaStdParseLisp("(def (xa-t7-bad-uniq !vec) ((x i64)) x)\n")
-	badEmptyForms := xaStdParseLisp("(def (xa-t7-bad-empty !) ((x i64)) x)\n")
-	okAr, okNames := xatCollectAritiesLoop(okForms, map[any]any{}, nil, okTdecls)
-	bsAr, _bsNames := xatCollectAritiesLoop(badStForms, map[any]any{}, nil, map[any]any{})
-	okIss := xatStaticAudit(okForms, okAr)
-	okTr := xatAuditTailRec(okForms)
-	okNs := xatAppendList(xatCheckNsLoop(okNames, nil), xatCheckTypeNsLoop(okTnames, nil))
-	btr := xatAuditTailRec(badTrForms)
-	bst := xatStaticAudit(badStForms, bsAr)
-	bcap := xatStaticAudit(badCapForms, map[any]any{})
-	buniq := xatStaticAudit(badUniqForms, map[any]any{})
-	bemp := xatStaticAudit(badEmptyForms, map[any]any{})
-	if (!(okIss == nil)) {
-		return alCat("t7 positive static issues: ", stringJoin(okIss, ", "))
-	} else if (!(okTr == nil)) {
-		return alCat("t7 positive false non-tail: ", alHead(okTr))
-	} else if (!(okNs == nil)) {
-		return alCat("t7 positive false ns: ", alHead(okNs))
-	} else if ((member("xa-t7-nt-lam", btr) == nil) ||
-		(member("xa-t7-nt-bind1", btr) == nil) ||
-		(member("xa-t7-nt-bind2", btr) == nil)) {
+	btr := xatAuditTailRec(xaStdParseLisp(alCat("(def xa-t7-nt-lam ((x i64)) -> i64 (let ((f (lambda ((y i64)) -> i64 (xa-t7-nt-lam y)))) (funcall f x)))\n", "(def xa-t7-nt-bind1 ((x i64)) -> i64 (bind ((a i64)) (values (xa-t7-nt-bind1 x)) a))\n", "(def xa-t7-nt-bind2 ((x i64)) -> i64 (bind ((a i64)) (values x) (+ 1 (xa-t7-nt-bind2 a))))\n")))
+	bst := xatScAudit(xaStdParseLisp(alCat("(def xa-t7-ub-lam ((x i64)) -> i64 (funcall (lambda ((y i64)) -> i64 (+ y z)) x))\n", "(def xa-t7-ub-bind ((x i64)) -> i64 (bind ((a i64)) (values x) (+ a w)))\n", "(def xa-t7-bad-lu () (lambda ((v !vec)) (at v 0)))\n", "(def xa-t7-bad-lup () (lambda ((v (!vec i64))) (at v 0)))\n", "(def xa-t7-bad-lus () (lambda ((v \"!vec\")) (at v 0)))\n", "(def xa-t7-bad-lret () (lambda ((x i64)) -> !vec x))\n", "(def xa-t7-bad-ldup () (lambda ((x i64) x) x))\n", "(def xa-t7-bad-lnb () (lambda ((x i64)) -> i64))\n", "(def xa-t7-bad-bu () (bind ((v !vec)) (values (vec 1)) v))\n", "(def xa-t7-bad-bus () (bind ((v \"!vec\")) (values (vec 1)) v))\n", "(def xa-t7-bad-bd () (bind ((a i64) (a str)) (values 1 \"x\") a))\n", "(def (xa-t7-bad-cl a !e) ((x a)) -> a (!io missing-v) x)\n", "(type (xa-t7-bad-te !io) i64)\n", "(struct (xa-t7-bad-se !vec) (x i64))\n", "(data (xa-t7-bad-de !dyn) (xa-c i64))\n")))
+	bcap := xatStaticAudit(xaStdParseLisp("(def (xa-t7-bad-cap !io) ((x i64)) x)\n"), map[any]any{})
+	buniq := xatStaticAudit(xaStdParseLisp("(def (xa-t7-bad-uniq !vec) ((x i64)) x)\n"), map[any]any{})
+	bemp := xatStaticAudit(xaStdParseLisp("(def (xa-t7-bad-empty !) ((x i64)) x)\n"), map[any]any{})
+	okErr, _ar, _names, _tnames := xatScPositive("t7 positive", okSrc)
+	if alTruthy(okErr) {
+		return okErr
+	} else if alTruthy(xatMissingAny(btr, []any{"xa-t7-nt-lam", "xa-t7-nt-bind1", "xa-t7-nt-bind2"})) {
 		return "t7 missed non-tail self-rec in typed lambda or bind"
-	} else if ((member("xa-t7-ub-lam:unbound:z", bst) == nil) ||
-		(member("xa-t7-ub-bind:unbound:w", bst) == nil) ||
-		(member("xa-t7-bad-cl:unbound:missing-v", bst) == nil)) {
+	} else if alTruthy(xatMissingAny(
+		bst,
+		[]any{"xa-t7-ub-lam:unbound:z", "xa-t7-ub-bind:unbound:w", "xa-t7-bad-cl:unbound:missing-v"},
+	)) {
 		return "t7 missed unbound var in typed lambda, bind, or malformed cap list"
-	} else if ((member("xa-t7-bad-lu:bad_lambda", bst) == nil) ||
-		(member("xa-t7-bad-lup:bad_lambda", bst) == nil) ||
-		(member("xa-t7-bad-lus:bad_lambda", bst) == nil) ||
-		(member("xa-t7-bad-lret:bad_lambda", bst) == nil) ||
-		(member("xa-t7-bad-ldup:bad_lambda", bst) == nil) ||
-		(member("xa-t7-bad-lnb:bad_lambda", bst) == nil) ||
-		(member("xa-t7-bad-bu:bad_mv_let", bst) == nil) ||
-		(member("xa-t7-bad-bus:bad_mv_let", bst) == nil) ||
-		(member("xa-t7-bad-bd:bad_mv_let", bst) == nil)) {
+	} else if alTruthy(xatMissingAny(
+		bst,
+		[]any{
+			"xa-t7-bad-lu:bad_lambda",
+			"xa-t7-bad-lup:bad_lambda",
+			"xa-t7-bad-lus:bad_lambda",
+			"xa-t7-bad-lret:bad_lambda",
+			"xa-t7-bad-ldup:bad_lambda",
+			"xa-t7-bad-lnb:bad_lambda",
+			"xa-t7-bad-bu:bad_mv_let",
+			"xa-t7-bad-bus:bad_mv_let",
+			"xa-t7-bad-bd:bad_mv_let",
+		},
+	)) {
 		return "t7 missed invalid typed lambda or bind form"
 	} else if ((member("def:bad_hdr", bcap) == nil) ||
 		(member("def:bad_hdr", buniq) == nil) ||
 		(member("def:bad_hdr", bemp) == nil) ||
-		(member("type:bad_decl", bst) == nil) ||
-		(member("struct:bad_hdr", bst) == nil) ||
-		(member("data:bad_hdr", bst) == nil)) {
+		alTruthy(xatMissingAny(bst, []any{"type:bad_decl", "struct:bad_hdr", "data:bad_hdr"}))) {
 		return "t7 missed invalid effect/type parameter header"
 	} else {
 		return nil
@@ -3208,25 +3308,11 @@ func xatPhase0T7Selfcheck() any {
 // any number of rest arguments passes, and under-application plus bad rest/lambda shapes are still caught.
 func xatPhase0T9aSelfcheck() any {
 	okSrc := alCat("(type xa-t9a-u (or i64 str))\n", "(type xa-t9a-ou (? (or i64 str)))\n", "(struct xa-s-t9a (v (or i64 str)) (p (pid i64)))\n", "(def xa-t9a-pick ((x (or i64 str))) -> (or i64 str) x)\n", "(def xa-t9a-pid ((p (pid i64))) -> (pid i64) p)\n", "(def xa-t9a-rest ((a i64) &rest (xs (list i64))) -> i64 (fx+ a (len xs)))\n", "(def xa-t9a-rest-bare ((a i64) &rest xs) -> i64 (fx+ a (len xs)))\n", "(def xa-t9a-use ((n i64) (p (pid i64))) -> i64\n", "  (let ((f (lambda ((a i64) &rest (zs (list i64))) -> i64 (fx+ a (len zs)))))\n", "    (fx+ (xa-t9a-rest n)\n", "         (fx+ (xa-t9a-rest n n n)\n", "              (fx+ (xa-t9a-rest-bare n n)\n", "                   (fx+ (funcall f n n n)\n", "                        (len (list (xa-t9a-pick n)\n", "                                   (make-xa-s-t9a n (xa-t9a-pid p))))))))))\n")
-	okForms := xaStdParseLisp(okSrc)
-	okTnames := xatCollectTypeNamesLoop(okForms, nil)
-	okTdecls := xatMapPutList(map[any]any{}, okTnames)
-	badForms := xaStdParseLisp(alCat("(def xa-t9a-bad-lu () (lambda ((a i64) &rest (zs !vec)) a))\n", "(def xa-t9a-bad-ub ((a i64) &rest (zs (list i64))) (fx+ a (len qq)))\n"))
-	badArityForms := xaStdParseLisp(alCat("(def xa-t9a-r2 ((a i64) &rest (xs (list i64))) -> i64 a)\n", "(def xa-t9a-f1 ((a i64)) -> i64 a)\n", "(def xa-t9a-call3 ((a i64)) -> i64 (xa-t9a-r2 a a a))\n", "(def xa-t9a-call1 ((a i64)) -> i64 (xa-t9a-r2 a))\n", "(def xa-t9a-call0 () -> i64 (xa-t9a-r2))\n", "(def xa-t9a-call2 ((a i64)) -> i64 (xa-t9a-f1 a a))\n"))
-	okAr, okNames := xatCollectAritiesLoop(okForms, map[any]any{}, nil, okTdecls)
-	badAr, _bn := xatCollectAritiesLoop(badForms, map[any]any{}, nil, map[any]any{})
-	baAr, _ban := xatCollectAritiesLoop(badArityForms, map[any]any{}, nil, map[any]any{})
-	okIss := xatStaticAudit(okForms, okAr)
-	okTr := xatAuditTailRec(okForms)
-	okNs := xatAppendList(xatCheckNsLoop(okNames, nil), xatCheckTypeNsLoop(okTnames, nil))
-	badIss := xatStaticAudit(badForms, badAr)
-	baIss := xatStaticAudit(badArityForms, baAr)
-	if (!(okIss == nil)) {
-		return alCat("t9a positive static issues: ", stringJoin(okIss, ", "))
-	} else if (!(okTr == nil)) {
-		return alCat("t9a positive false non-tail: ", alHead(okTr))
-	} else if (!(okNs == nil)) {
-		return alCat("t9a positive false ns: ", alHead(okNs))
+	badIss := xatScAudit(xaStdParseLisp(alCat("(def xa-t9a-bad-lu () (lambda ((a i64) &rest (zs !vec)) a))\n", "(def xa-t9a-bad-ub ((a i64) &rest (zs (list i64))) (fx+ a (len qq)))\n")))
+	baIss := xatScAudit(xaStdParseLisp(alCat("(def xa-t9a-r2 ((a i64) &rest (xs (list i64))) -> i64 a)\n", "(def xa-t9a-f1 ((a i64)) -> i64 a)\n", "(def xa-t9a-call3 ((a i64)) -> i64 (xa-t9a-r2 a a a))\n", "(def xa-t9a-call1 ((a i64)) -> i64 (xa-t9a-r2 a))\n", "(def xa-t9a-call0 () -> i64 (xa-t9a-r2))\n", "(def xa-t9a-call2 ((a i64)) -> i64 (xa-t9a-f1 a a))\n")))
+	okErr, okAr, _names, _tnames := xatScPositive("t9a positive", okSrc)
+	if alTruthy(okErr) {
+		return okErr
 	} else if (!(alMapGetOr(okAr, "xa-t9a-rest", -1) == 1)) {
 		return "t9a &rest arity must count only the fixed leading parameters"
 	} else if (!(alMapGetOr(okAr, "xa-t9a-rest-bare", -1) == 1)) {
@@ -3258,26 +3344,14 @@ func xatPhase0T9aSelfcheck() any {
 // length-indexed vector annotations) while still catching body bugs and rejecting concrete capability binders.
 func xatPhase0T9bSelfcheck() any {
 	okSrc := alCat("(type (xa-t9b-handler !e) (fn (i64) i64 !e))\n", "(type xa-t9b-v4 (f64-vec 4))\n", "(struct (xa-s-t9b !e) (h (fn (i64) i64 !e)) (v (f64-vec 4)))\n", "(data (xa-d-t9b !e) (xa-t9b-mk (f (fn () i64 !e))))\n", "(def (xa-t9b-run !e) ((s (xa-s-t9b !e)) (x i64)) -> i64 !e (funcall (xa-s-t9b-h s) x))\n", "(def xa-t9b-lanes ((v (f64-vec 4)) (w (vec i64 3)) (b (!i64-vec 2))) -> i64\n", "  (fx+ (f64-vec-len v) (fx+ (len w) (i64-vec-len b))))\n", "(def xa-t9b-use ((s (xa-s-t9b !io)) (v xa-t9b-v4) (w (vec i64 3)) (b (!i64-vec 2))) -> i64\n", "  (fx+ (xa-t9b-run s 1) (xa-t9b-lanes v w b)))\n")
-	okForms := xaStdParseLisp(okSrc)
-	okTnames := xatCollectTypeNamesLoop(okForms, nil)
-	okTdecls := xatMapPutList(map[any]any{}, okTnames)
-	badForms := xaStdParseLisp("(def xa-t9b-bad-ub ((v (f64-vec 4))) -> i64 (fx+ (f64-vec-len v) qq))\n")
+	badIss := xatScAudit(xaStdParseLisp("(def xa-t9b-bad-ub ((v (f64-vec 4))) -> i64 (fx+ (f64-vec-len v) qq))\n"))
 	badHdrTnames := xatCollectTypeNamesLoop(
 		xaStdParseLisp(alCat("(struct (xa-s-t9b-bad !io) (x i64))\n", "(type (xa-t9b-bad-u !vec) i64)\n", "(struct (xa-s-t9b-dup !e !e) (x i64))\n")),
 		nil,
 	)
-	okAr, okNames := xatCollectAritiesLoop(okForms, map[any]any{}, nil, okTdecls)
-	badAr, _bn := xatCollectAritiesLoop(badForms, map[any]any{}, nil, map[any]any{})
-	okIss := xatStaticAudit(okForms, okAr)
-	okTr := xatAuditTailRec(okForms)
-	okNs := xatAppendList(xatCheckNsLoop(okNames, nil), xatCheckTypeNsLoop(okTnames, nil))
-	badIss := xatStaticAudit(badForms, badAr)
-	if (!(okIss == nil)) {
-		return alCat("t9b positive static issues: ", stringJoin(okIss, ", "))
-	} else if (!(okTr == nil)) {
-		return alCat("t9b positive false non-tail: ", alHead(okTr))
-	} else if (!(okNs == nil)) {
-		return alCat("t9b positive false ns: ", alHead(okNs))
+	okErr, okAr, _names, okTnames := xatScPositive("t9b positive", okSrc)
+	if alTruthy(okErr) {
+		return okErr
 	} else if (member("xa-s-t9b", okTnames) == nil) {
 		return "t9b dropped an effect-parameterized struct type name"
 	} else if (member("xa-t9b-handler", okTnames) == nil) {
@@ -3304,35 +3378,14 @@ func xatPhase0T9bSelfcheck() any {
 // malformed trait/impl declarations.
 func xatPhase0T9cSelfcheck() any {
 	okSrc := alCat("(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n", "(trait (xa-t9c-show b) (xa-t9c-shw ((x b)) -> str))\n", "(impl (xa-t9c-ord i64)\n", "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (if (fx< x y) -1 1)))\n", "(impl (xa-t9c-show sym)\n", "  (def xa-t9c-shw ((x sym)) -> str (str x)))\n", "(def (xa-t9c-max (a xa-t9c-ord) (b xa-t9c-show) !e) ((x a) (y a) (tg b)) -> str !e\n", "  (cat (xa-t9c-shw tg) (str (if (fx> (xa-t9c-cmp x y) 0) x y))))\n")
-	okForms := xaStdParseLisp(okSrc)
-	okTnames := xatCollectTypeNamesLoop(okForms, nil)
-	okTdecls := xatMapPutList(map[any]any{}, okTnames)
-	badBodyForms := xaStdParseLisp(alCat("(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n", "(impl (xa-t9c-ord i64)\n", "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (fx+ x qq)))\n", "(def xa-t9c-call ((x i64)) -> i64 (xa-t9c-cmp x))\n"))
-	badTrForms := xaStdParseLisp(alCat("(trait (xa-t9c-num a) (xa-t9c-dbl ((x a)) -> a))\n", "(impl (xa-t9c-num i64)\n", "  (def xa-t9c-dbl ((x i64)) -> i64 (if (fx= x 0) 0 (fx+ 1 (xa-t9c-dbl (fx- x 1))))))\n"))
-	badDeclForms := xaStdParseLisp(alCat("(trait xa-t9c-flat (xa-t9c-m ((x a)) -> i64))\n", "(impl xa-t9c-ord (def xa-t9c-m ((x i64)) -> i64 1))\n"))
+	badIss := xatScAudit(xaStdParseLisp(alCat("(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n", "(impl (xa-t9c-ord i64)\n", "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (fx+ x qq)))\n", "(def xa-t9c-call ((x i64)) -> i64 (xa-t9c-cmp x))\n")))
+	badTr := xatAuditTailRec(xaStdParseLisp(alCat("(trait (xa-t9c-num a) (xa-t9c-dbl ((x a)) -> a))\n", "(impl (xa-t9c-num i64)\n", "  (def xa-t9c-dbl ((x i64)) -> i64 (if (fx= x 0) 0 (fx+ 1 (xa-t9c-dbl (fx- x 1))))))\n")))
+	badDeclIss := xatScAudit(xaStdParseLisp(alCat("(trait xa-t9c-flat (xa-t9c-m ((x a)) -> i64))\n", "(impl xa-t9c-ord (def xa-t9c-m ((x i64)) -> i64 1))\n")))
 	modSrc := alCat("(trait (xa-t9cm/ord a) (xa-t9cm/cmp ((x a) (y a)) -> i64))\n", "(struct xa-t9cm/pt (x i64))\n", "(impl (xa-t9cm/ord xa-t9cm/pt)\n", "  (def xa-t9cm/cmp ((p xa-t9cm/pt) (q xa-t9cm/pt)) -> i64\n", "    (fx- (xa-t9cm/pt-x p) (xa-t9cm/pt-x q))))\n", "(def (xa-t9cm/max (a xa-t9cm/ord)) ((x a) (y a)) -> a\n", "  (if (fx> (xa-t9cm/cmp x y) 0) x y))\n")
-	modForms := xaStdParseLisp(modSrc)
-	modTnames := xatCollectTypeNamesLoop(modForms, nil)
-	modTdecls := xatMapPutList(map[any]any{}, modTnames)
-	okAr, okNames := xatCollectAritiesLoop(okForms, map[any]any{}, nil, okTdecls)
-	badAr, _bn := xatCollectAritiesLoop(badBodyForms, map[any]any{}, nil, map[any]any{})
-	badDeclAr, _dn := xatCollectAritiesLoop(badDeclForms, map[any]any{}, nil, map[any]any{})
-	modAr, modNames := xatCollectAritiesLoop(modForms, map[any]any{}, nil, modTdecls)
-	okIss := xatStaticAudit(okForms, okAr)
-	okTr := xatAuditTailRec(okForms)
-	okNs := xatAppendList(xatCheckNsLoop(okNames, nil), xatCheckTypeNsLoop(okTnames, nil))
-	badIss := xatStaticAudit(badBodyForms, badAr)
-	badTr := xatAuditTailRec(badTrForms)
-	badDeclIss := xatStaticAudit(badDeclForms, badDeclAr)
-	modIss := xatStaticAudit(modForms, modAr)
-	modTr := xatAuditTailRec(modForms)
-	modNs := xatAppendList(xatCheckNsLoop(modNames, nil), xatCheckTypeNsLoop(modTnames, nil))
-	if (!(okIss == nil)) {
-		return alCat("t9c positive static issues: ", stringJoin(okIss, ", "))
-	} else if (!(okTr == nil)) {
-		return alCat("t9c positive false non-tail: ", alHead(okTr))
-	} else if (!(okNs == nil)) {
-		return alCat("t9c positive false ns: ", alHead(okNs))
+	okErr, okAr, okNames, okTnames := xatScPositive("t9c positive", okSrc)
+	modErr, modAr, modNames, modTnames := xatScPositive("t9c module-scoped", modSrc)
+	if alTruthy(okErr) {
+		return okErr
 	} else if (member("xa-t9c-ord", okTnames) == nil) {
 		return "t9c dropped a trait declaration type name"
 	} else if (!(alMapGetOr(okAr, "xa-t9c-cmp", -1) == 2)) {
@@ -3341,12 +3394,8 @@ func xatPhase0T9cSelfcheck() any {
 		return "t9c miscounted the arity of a trait-constrained generic def"
 	} else if (member("xa-t9c-cmp", okNames) == nil) {
 		return "t9c dropped a trait method from the namespace audit"
-	} else if (!(modIss == nil)) {
-		return alCat("t9c module-scoped static issues: ", stringJoin(modIss, ", "))
-	} else if (!(modTr == nil)) {
-		return alCat("t9c module-scoped false non-tail: ", alHead(modTr))
-	} else if (!(modNs == nil)) {
-		return alCat("t9c module-scoped false ns: ", alHead(modNs))
+	} else if alTruthy(modErr) {
+		return modErr
 	} else if (member("xa-t9cm/ord", modTnames) == nil) {
 		return "t9c dropped the type name of a trait declared inside a module"
 	} else if (!(alMapGetOr(modAr, "xa-t9cm/cmp", -1) == 2)) {
@@ -3370,7 +3419,7 @@ func xatPhase0T9cSelfcheck() any {
 	}
 }
 
-// Phase 0: verify 29-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
+// Phase 0: verify 48-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions (tools/render included).
 // !caps: (!io !fs-ro !exec)
 func xatRunPhase0(cfg any) any {
 	t0 := sysTimeNs()
@@ -3381,7 +3430,7 @@ func xatRunPhase0(cfg any) any {
 	assembled := xatReadModsLoop(dir, xatCompilerModules(), nil)
 	existing := func() any { if alTruthy(xatStatExists(allPath)) { return readFile(allPath) }; return "" }()
 	if ((!(alEqual(existing, ""))) && (!(alEqual(assembled, existing)))) {
-		return alCat("Phase 0: 29-module concat != xa_compiler_all.aln (", alStr(alLen(assembled)), " vs ", alStr(alLen(existing)), ")")
+		return alCat("Phase 0: 48-module concat != xa_compiler_all.aln (", alStr(alLen(assembled)), " vs ", alStr(alLen(existing)), ")")
 	} else {
 		rawForms := xaStdParseLisp(assembled)
 		hasMac := xatFormsHasDefmacro(rawForms)
@@ -3435,7 +3484,10 @@ func xatRunPhase0(cfg any) any {
 				} else {
 					toolsDir := func() any { if alTruthy(xatContains(dir, "/")) { return xatPathJoin(parentDir, "tools") }; return "tools" }()
 					entries := sysReaddir(toolsDir)
-					sibMap, fcnt := xatScanSiblingsLoop(toolsDir, entries, map[any]any{}, 0)
+					renderDir := xatPathJoin(toolsDir, "render")
+					renderEntries := sysReaddir(renderDir)
+					sibMap0, fcnt0 := xatScanSiblingsLoop(toolsDir, entries, map[any]any{}, 0)
+					sibMap, fcnt := xatScanSiblingsLoop(renderDir, renderEntries, sibMap0, fcnt0)
 					dups := xatFindCollisionsLoop(names, sibMap, nil)
 					w12Sc := xatPhase0Wave12Selfcheck()
 					t7Sc := xatPhase0T7Selfcheck()
@@ -3487,7 +3539,7 @@ func xatRunPhase0(cfg any) any {
 					} else if (fcnt < 8) {
 						return alCat("Phase 0 tools scan found only ", alStr(fcnt), " tools/*.aln files (expected >= 8) in ", toolsDir)
 					} else {
-						print(alCat("  [PASS] Phase 0 (", alStr(ms), " ms): ", alStr(ndefs), " defuns (", alStr(alLen(assembled)), " B), ", "44-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", alStr(alLen(sibMap)), " tool defuns (", alStr(fcnt), " tools/*.aln files)"))
+						print(alCat("  [PASS] Phase 0 (", alStr(ms), " ms): ", alStr(ndefs), " defuns (", alStr(alLen(assembled)), " B), ", "48-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", alStr(alLen(sibMap)), " tool defuns (", alStr(fcnt), " tools/*.aln + tools/render/*.aln files)"))
 						return nil
 					}
 				}
@@ -3660,31 +3712,30 @@ func xatIrTestArgsStr() any {
 // Emit GAS assembly for the direct IR opcode test, assemble/link with `as`/`ld`, run it, and check `ldd`/`objdump`.
 // !caps: (!io !fs !exec)
 func xatRunIrGas(comp any, argsS any, sP any, oP any, gasBin any) any {
-	ok1, out1, err1 := xatExecCheck(
-	[]any{comp, "--call", "xa-emit-gas", "--args", argsS, "--raw", "--out", sP},
-	"",
-	"Phase1 IR xa-emit-gas",
-)
-	if (ok1 == nil) {
-		return out1
-	} else {
-		ok2, out2, err2 := xatExecCheck([]any{xatWhich("as"), "--64", sP, "-o", oP}, "", "Phase1 IR as")
-		if (ok2 == nil) {
-			return out2
-		} else {
-			ok3, out3, err3 := xatExecCheck([]any{xatWhich("ld"), oP, "-o", gasBin}, "", "Phase1 IR ld")
-			if (ok3 == nil) {
-				return out3
-			} else {
-				rg := sysExec([]any{gasBin}, "")
-				if (!((alHead(rg) == 42) && alEqual(alHead(alTail(rg)), "OK:385\n"))) {
-					return alCat("Phase1 IR GAS bad result rc=", alStr(alHead(rg)), " out=", alHead(alTail(rg)))
-				} else {
-					return xatFirstErr([]any{xatCheckLddStatic(gasBin, "IR GAS"), xatCheckObjdumpGas(gasBin, "IR GAS")})
-				}
-			}
-		}
-	}
+	return xatBindOk(
+		ok1(out1, err1),
+		xatExecCheck(
+			[]any{comp, "--call", "xa-emit-gas", "--args", argsS, "--raw", "--out", sP},
+			"",
+			"Phase1 IR xa-emit-gas",
+		),
+		xatBindOk(
+			ok2(out2, err2),
+			xatExecCheck([]any{xatWhich("as"), "--64", sP, "-o", oP}, "", "Phase1 IR as"),
+			xatBindOk(
+				ok3(out3, err3),
+				xatExecCheck([]any{xatWhich("ld"), oP, "-o", gasBin}, "", "Phase1 IR ld"),
+				func() any {
+					rg := sysExec([]any{gasBin}, "")
+					if (!((alHead(rg) == 42) && alEqual(alHead(alTail(rg)), "OK:385\n"))) {
+						return alCat("Phase1 IR GAS bad result rc=", alStr(alHead(rg)), " out=", alHead(alTail(rg)))
+					} else {
+						return xatFirstErr([]any{xatCheckLddStatic(gasBin, "IR GAS"), xatCheckObjdumpGas(gasBin, "IR GAS")})
+					}
+				}(),
+			),
+		),
+	)
 }
 
 // Run the direct IR opcode suite on both GAS (when available) and direct ELF64 backends, asserting rc=42 and `OK:385`.
@@ -3695,36 +3746,37 @@ func xatRunIrOpcodes(comp any, td any) any {
 	oP := xatPathJoin(td, "ir_op.o")
 	gasBin := xatPathJoin(td, "ir_op_gas")
 	elfBin := xatPathJoin(td, "ir_op_elf")
-	gasErr := func() any {
-		if alTruthy(xatGasAvailable()) {
-			return xatRunIrGas(comp, argsS, sP, oP, gasBin)
-		} else {
-			return xatSkip(
-				func() any { if alEqual(xatWhich("as"), "") { return "as" }; return "ld" }(),
-				"Phase1 IR GAS backend (as/ld)",
-				td,
-			)
-		}
-	}()
-	if (!(gasErr == nil)) {
-		return gasErr
-	} else {
-		ok4, out4, err4 := xatExecCheck(
-	[]any{comp, "--call", "xa-emit-elf-packed", "--args", argsS, "--out-elf", elfBin},
-	"",
-	"Phase1 IR xa-emit-elf-packed",
-)
-		if (ok4 == nil) {
-			return out4
-		} else {
-			re := sysExec([]any{elfBin}, "")
-			if (!((alHead(re) == 42) && alEqual(alHead(alTail(re)), "OK:385\n"))) {
-				return alCat("Phase1 IR ELF64 bad result rc=", alStr(alHead(re)), " out=", alHead(alTail(re)))
+	return alOr(
+		func() any {
+			if alTruthy(xatGasAvailable()) {
+				return xatRunIrGas(comp, argsS, sP, oP, gasBin)
 			} else {
-				return xatFirstErr([]any{xatCheckLddStatic(elfBin, "IR ELF64"), xatCheckObjdumpElf(elfBin, "IR ELF64")})
+				return xatSkip(
+					func() any { if alEqual(xatWhich("as"), "") { return "as" }; return "ld" }(),
+					"Phase1 IR GAS backend (as/ld)",
+					td,
+				)
 			}
-		}
-	}
+		}(),
+		func() any {
+			return xatBindOk(
+				ok4(out4, err4),
+				xatExecCheck(
+					[]any{comp, "--call", "xa-emit-elf-packed", "--args", argsS, "--out-elf", elfBin},
+					"",
+					"Phase1 IR xa-emit-elf-packed",
+				),
+				func() any {
+					re := sysExec([]any{elfBin}, "")
+					if (!((alHead(re) == 42) && alEqual(alHead(alTail(re)), "OK:385\n"))) {
+						return alCat("Phase1 IR ELF64 bad result rc=", alStr(alHead(re)), " out=", alHead(alTail(re)))
+					} else {
+						return xatFirstErr([]any{xatCheckLddStatic(elfBin, "IR ELF64"), xatCheckObjdumpElf(elfBin, "IR ELF64")})
+					}
+				}(),
+			)
+		},
+	)
 }
 
 // Return the Phase 1 Lisp workload covering mutual/8-arg/higher-order TCO, closures, BigInt divmod, inlining, builtins, and Cheney GC.
@@ -3895,9 +3947,8 @@ func xatRunPhase1(cfg any, td any) (any, any) {
 	if (!(irErr == nil)) {
 		return irErr, ""
 	} else {
-		parLp := xatPathJoin(td, "parity.aln")
+		parLp := xatPutFile(td, "parity.aln", xatParityLispSrc())
 		parElf := xatPathJoin(td, "parity_elf")
-		writeFile(parLp, xatParityLispSrc())
 		ce := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", parLp, parElf, "Phase1 parity ELF64")
 		if (!(ce == nil)) {
 			return ce, ""
@@ -3922,87 +3973,94 @@ func xatRunPhase2(cfg any, td any) any {
 	allPath := xatPathJoin(dir, "xa_compiler_all.aln")
 	s3Raw := xatPathJoin(td, "xa_s3_raw")
 	s3Hex := xatPathJoin(td, "xa_s3_hex")
-	ok1, out1, err1 := xatExecCheck(
-	[]any{
-		comp,
-		"--gc-stats",
-		"--call",
-		"xa-compile-air-m4b-elf-packed",
-		"--aln-file-arg",
-		allPath,
-		"--out-elf",
-		s3Raw,
-	},
-	"",
-	"Phase2 Stage3 RAW",
-)
-	if (ok1 == nil) {
-		return out1
-	} else {
-		ok2, out2, err2 := xatExecCheck(
-	[]any{
-		comp,
-		"--call",
-		"xa-compile-air-m4b-elf",
-		"--aln-file-arg",
-		allPath,
-		"--out-elf-hex",
-		s3Hex,
-	},
-	"",
-	"Phase2 Stage3 HEX",
-)
-		if (ok2 == nil) {
-			return out2
-		} else {
-			bS2 := readFile(comp)
-			bRaw := readFile(s3Raw)
-			bHex := readFile(s3Hex)
-			if (!(alEqual(bS2, bRaw))) {
-				return alCat("Phase 2 FIXED POINT MISMATCH: Stage-2 (", alStr(alLen(bS2)), " B) != Stage-3 RAW (", alStr(alLen(bRaw)), " B)")
-			} else if (!(alEqual(bRaw, bHex))) {
-				return alCat("Phase 2 HEX MISMATCH: Stage-3 RAW (", alStr(alLen(bRaw)), " B) != Stage-3 HEX (", alStr(alLen(bHex)), " B)")
-			} else {
-				eChk := xatFirstErr([]any{xatCheckLddStatic(s3Raw, "Stage3 RAW"), xatCheckObjdumpElf(s3Raw, "Stage3 RAW")})
-				if (!(eChk == nil)) {
-					return eChk
+	return xatBindOk(
+		ok1(out1, err1),
+		xatExecCheck(
+			[]any{
+				comp,
+				"--gc-stats",
+				"--call",
+				"xa-compile-air-m4b-elf-packed",
+				"--aln-file-arg",
+				allPath,
+				"--out-elf",
+				s3Raw,
+			},
+			"",
+			"Phase2 Stage3 RAW",
+		),
+		xatBindOk(
+			ok2(out2, err2),
+			xatExecCheck(
+				[]any{
+					comp,
+					"--call",
+					"xa-compile-air-m4b-elf",
+					"--aln-file-arg",
+					allPath,
+					"--out-elf-hex",
+					s3Hex,
+				},
+				"",
+				"Phase2 Stage3 HEX",
+			),
+			func() any {
+				bS2 := readFile(comp)
+				bRaw := readFile(s3Raw)
+				bHex := readFile(s3Hex)
+				if (!(alEqual(bS2, bRaw))) {
+					return alCat("Phase 2 FIXED POINT MISMATCH: Stage-2 (", alStr(alLen(bS2)), " B) != Stage-3 RAW (", alStr(alLen(bRaw)), " B)")
+				} else if (!(alEqual(bRaw, bHex))) {
+					return alCat("Phase 2 HEX MISMATCH: Stage-3 RAW (", alStr(alLen(bRaw)), " B) != Stage-3 HEX (", alStr(alLen(bHex)), " B)")
 				} else {
-					bijLp := xatPathJoin(parentDir, "en_lisp_bijection.aln")
-					bijBin := xatPathJoin(td, "el_bij_elf")
-					if (!alTruthy(xatStatExists(bijLp))) {
-						ms := xatMsSince(t0)
-						print(alCat("  [PASS] Phase 2 (", alStr(ms), " ms): ", "Stage-2 == Stage-3 RAW == Stage-3 HEX (", alStr(alLen(bRaw)), " B, exact byte-for-byte!), ldd=static, ", xatObjdumpNote()))
-						return nil
-					} else {
-						ceB := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", bijLp, bijBin, "Phase2 bijection compile")
-						if (!(ceB == nil)) {
-							return ceB
-						} else {
-							okb, outb, errb := xatExecCheck(
-	[]any{bijBin, "--call", "el-roundtrip-file", "--arg", allPath, "--raw"},
-	"",
-	"Phase2 el-roundtrip-file",
-)
-							if (okb == nil) {
-								return outb
-							} else {
-								bt := xatTrim(outb)
-								if (!(alTruthy(xatStartswith(bt, "OK ")) &&
-									alTruthy(xatContains(bt, "parens=0")) &&
-									alTruthy(xatContains(bt, "exact=true")))) {
-									return alCat("Phase 2 bijection failed: ", bt)
+					return alOr(
+						xatFirstErr([]any{xatCheckLddStatic(s3Raw, "Stage3 RAW"), xatCheckObjdumpElf(s3Raw, "Stage3 RAW")}),
+						func() any {
+							return func() any {
+								bijLp := xatPathJoin(parentDir, "en_lisp_bijection.aln")
+								bijBin := xatPathJoin(td, "el_bij_elf")
+								if (!alTruthy(xatStatExists(bijLp))) {
+									return xatPass(
+										t0,
+										"Phase 2",
+										alCat("Stage-2 == Stage-3 RAW == Stage-3 HEX (", alStr(alLen(bRaw)), " B, exact byte-for-byte!), ldd=static, ", xatObjdumpNote()),
+									)
 								} else {
-									ms := xatMsSince(t0)
-									print(alCat("  [PASS] Phase 2 (", alStr(ms), " ms): ", "Stage-2 == Stage-3 RAW == Stage-3 HEX (", alStr(alLen(bRaw)), " B, exact byte-for-byte!), ldd=static, ", xatObjdumpNote(), ", ", "bijection=", bt))
-									return nil
+									return alOr(
+										xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", bijLp, bijBin, "Phase2 bijection compile"),
+										func() any {
+											return xatBindOk(
+												okb(outb, errb),
+												xatExecCheck(
+													[]any{bijBin, "--call", "el-roundtrip-file", "--arg", allPath, "--raw"},
+													"",
+													"Phase2 el-roundtrip-file",
+												),
+												func() any {
+													bt := xatTrim(outb)
+													if (!(alTruthy(xatStartswith(bt, "OK ")) &&
+														alTruthy(xatContains(bt, "parens=0")) &&
+														alTruthy(xatContains(bt, "exact=true")))) {
+														return alCat("Phase 2 bijection failed: ", bt)
+													} else {
+														return xatPass(
+															t0,
+															"Phase 2",
+															alCat("Stage-2 == Stage-3 RAW == Stage-3 HEX (", alStr(alLen(bRaw)), " B, exact byte-for-byte!), ldd=static, ", xatObjdumpNote(), ", ", "bijection=", bt),
+														)
+													}
+												}(),
+											)
+										},
+									)
 								}
-							}
-						}
-					}
+							}()
+						},
+					)
 				}
-			}
-		}
-	}
+			}(),
+		),
+	)
 }
 
 // Unescape a JSON string literal (`\n`, `\t`, `\r`, `\"`, `\\`) up to its closing quote.
@@ -4075,115 +4133,125 @@ func xatRunPhase3(cfg any, td any, parityExp any) any {
 	compEn := xatPathJoin(parentDir, "composer.en")
 	if (!(alTruthy(xatStatExists(v2Lp)) && alTruthy(xatStatExists(compEn)))) {
 		parLp := xatPathJoin(td, "parity.aln")
-		okPj, outPj, errPj := xatExecCheck(
-	[]any{comp, "--gc-size", "65536", "--gc-stats", "--jit-aln", parLp, "--call", "run-all-parity"},
-	"",
-	"Phase3 JIT parity 64KB",
-)
-		if (okPj == nil) {
-			return outPj
-		} else if (!(alEqual(xatRstripNl(outPj), parityExp))) {
-			return "Phase 3 W^X JIT parity 64KB != Phase 1 AOT!"
-		} else if (!(alTruthy(xatContains(errPj, "GC_COLLECTIONS=")))) {
-			return "Phase 3 W^X JIT parity missing GC_COLLECTIONS"
-		} else {
-			ms := xatMsSince(t0)
-			print(alCat("  [PASS] Phase 3 (", alStr(ms), " ms): ", "W^X JIT parity(64KB GC)==EXACT (standalone Alien mode)"))
-			return nil
-		}
+		return xatBindOk(
+			okPj(outPj, errPj),
+			xatExecCheck(
+				[]any{comp, "--gc-size", "65536", "--gc-stats", "--jit-aln", parLp, "--call", "run-all-parity"},
+				"",
+				"Phase3 JIT parity 64KB",
+			),
+			func() any {
+				if (!(alEqual(xatRstripNl(outPj), parityExp))) {
+					return "Phase 3 W^X JIT parity 64KB != Phase 1 AOT!"
+				} else if (!(alTruthy(xatContains(errPj, "GC_COLLECTIONS=")))) {
+					return "Phase 3 W^X JIT parity missing GC_COLLECTIONS"
+				} else {
+					return xatPass(t0, "Phase 3", "W^X JIT parity(64KB GC)==EXACT (standalone Alien mode)")
+				}
+			}(),
+		)
 	} else {
 		v2Bin := xatPathJoin(td, "v2_elf")
-		ceV2 := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", v2Lp, v2Bin, "Phase3 v2 compile")
-		if (!(ceV2 == nil)) {
-			return ceV2
-		} else {
-			okVa, outVa, errVa := xatExecCheck(
-	[]any{v2Bin, "--call", "parse-english", "--file-arg", compEn, "--format-program"},
-	"",
-	"Phase3 v2 AOT",
-)
-			if (okVa == nil) {
-				return outVa
-			} else {
-				okVj, outVj, errVj := xatExecCheck(
-	[]any{
-		comp,
-		"--jit-aln",
-		v2Lp,
-		"--call",
-		"parse-english",
-		"--file-arg",
-		compEn,
-		"--format-program",
-	},
-	"",
-	"Phase3 v2 JIT",
-)
-				if (okVj == nil) {
-					return outVj
-				} else if ((alLen(outVa) < 1000) || (!(alEqual(outVa, outVj)))) {
-					return alCat("Phase 3 self_hosted_v2 AOT!=JIT (", alStr(alLen(outVa)), " vs ", alStr(alLen(outVj)), ")")
-				} else {
-					clLp := xatPathJoin(parentDir, "cipher_lang.aln")
-					clBin := xatPathJoin(td, "cipher_elf")
-					hcJson := xatPathJoin(
-						xatPathJoin(xatPathJoin(parentDir, "llm_mysteries"), "hard_tier"),
-						"hard_cases.json",
-					)
-					h2Prose := func() any { if alTruthy(xatStatExists(hcJson)) { return xatExtractH2Prose(hcJson) }; return nil }()
-					h2File := xatPathJoin(td, "h2_story.en")
-					if (h2Prose == nil) {
-						return "Phase 3 failed to extract H2_stroop_rpn_cipher prose from hard_cases.json"
-					} else {
-						writeFile(h2File, h2Prose)
-						ceCl := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", clLp, clBin, "Phase3 cipher_lang compile")
-						if (!(ceCl == nil)) {
-							return ceCl
-						} else {
-							okCa, outCa, errCa := xatExecCheck(
-	[]any{clBin, "--call", "cl-solve-story", "--file-arg", h2File},
-	"",
-	"Phase3 cipher_lang AOT",
-)
-							if (okCa == nil) {
-								return outCa
+		return alOr(
+			xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", v2Lp, v2Bin, "Phase3 v2 compile"),
+			func() any {
+				return xatBindOk(
+					okVa(outVa, errVa),
+					xatExecCheck(
+						[]any{v2Bin, "--call", "parse-english", "--file-arg", compEn, "--format-program"},
+						"",
+						"Phase3 v2 AOT",
+					),
+					xatBindOk(
+						okVj(outVj, errVj),
+						xatExecCheck(
+							[]any{
+								comp,
+								"--jit-aln",
+								v2Lp,
+								"--call",
+								"parse-english",
+								"--file-arg",
+								compEn,
+								"--format-program",
+							},
+							"",
+							"Phase3 v2 JIT",
+						),
+						func() any {
+							if ((alLen(outVa) < 1000) || (!(alEqual(outVa, outVj)))) {
+								return alCat("Phase 3 self_hosted_v2 AOT!=JIT (", alStr(alLen(outVa)), " vs ", alStr(alLen(outVj)), ")")
 							} else {
-								okCj, outCj, errCj := xatExecCheck(
-	[]any{comp, "--jit-aln", clLp, "--call", "cl-solve-story", "--file-arg", h2File},
-	"",
-	"Phase3 cipher_lang JIT",
-)
-								if (okCj == nil) {
-									return outCj
-								} else if (!(alEqual(outCa, outCj))) {
-									return "Phase 3 cipher_lang AOT != W^X JIT!"
-								} else if ((!(alTruthy(xatContains(outCa, "760")))) || (!(alTruthy(xatContains(outCa, "1350"))))) {
-									return alCat("Phase 3 cipher_lang H2 missing 760/1350: ", xatTrunc(outCa, 200))
+								clLp := xatPathJoin(parentDir, "cipher_lang.aln")
+								clBin := xatPathJoin(td, "cipher_elf")
+								hcJson := xatPathJoin(
+									xatPathJoin(xatPathJoin(parentDir, "llm_mysteries"), "hard_tier"),
+									"hard_cases.json",
+								)
+								h2Prose := func() any { if alTruthy(xatStatExists(hcJson)) { return xatExtractH2Prose(hcJson) }; return nil }()
+								h2File := xatPathJoin(td, "h2_story.en")
+								if (h2Prose == nil) {
+									return "Phase 3 failed to extract H2_stroop_rpn_cipher prose from hard_cases.json"
 								} else {
-									parLp := xatPathJoin(td, "parity.aln")
-									okPj, outPj, errPj := xatExecCheck(
-	[]any{comp, "--gc-size", "65536", "--gc-stats", "--jit-aln", parLp, "--call", "run-all-parity"},
-	"",
-	"Phase3 JIT parity 64KB",
-)
-									if (okPj == nil) {
-										return outPj
-									} else if (!(alEqual(xatRstripNl(outPj), parityExp))) {
-										return "Phase 3 W^X JIT parity 64KB != Phase 1 AOT!"
-									} else if (!(alTruthy(xatContains(errPj, "GC_COLLECTIONS=")))) {
-										return "Phase 3 W^X JIT parity missing GC_COLLECTIONS"
-									} else {
-										ms := xatMsSince(t0)
-										print(alCat("  [PASS] Phase 3 (", alStr(ms), " ms): ", "self_hosted_v2(composer.en) AOT==JIT (", alStr(alLen(outVa)), " B), ", "cipher_lang(H2) AOT==JIT (760/1350), ", "W^X JIT parity(64KB GC)==EXACT"))
-										return nil
-									}
+									writeFile(h2File, h2Prose)
+									return alOr(
+										xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", clLp, clBin, "Phase3 cipher_lang compile"),
+										func() any {
+											return xatBindOk(
+												okCa(outCa, errCa),
+												xatExecCheck(
+													[]any{clBin, "--call", "cl-solve-story", "--file-arg", h2File},
+													"",
+													"Phase3 cipher_lang AOT",
+												),
+												xatBindOk(
+													okCj(outCj, errCj),
+													xatExecCheck(
+														[]any{comp, "--jit-aln", clLp, "--call", "cl-solve-story", "--file-arg", h2File},
+														"",
+														"Phase3 cipher_lang JIT",
+													),
+													func() any {
+														if (!(alEqual(outCa, outCj))) {
+															return "Phase 3 cipher_lang AOT != W^X JIT!"
+														} else if ((!(alTruthy(xatContains(outCa, "760")))) || (!(alTruthy(xatContains(outCa, "1350"))))) {
+															return alCat("Phase 3 cipher_lang H2 missing 760/1350: ", xatTrunc(outCa, 200))
+														} else {
+															parLp := xatPathJoin(td, "parity.aln")
+															return xatBindOk(
+																okPj(outPj, errPj),
+																xatExecCheck(
+																	[]any{comp, "--gc-size", "65536", "--gc-stats", "--jit-aln", parLp, "--call", "run-all-parity"},
+																	"",
+																	"Phase3 JIT parity 64KB",
+																),
+																func() any {
+																	if (!(alEqual(xatRstripNl(outPj), parityExp))) {
+																		return "Phase 3 W^X JIT parity 64KB != Phase 1 AOT!"
+																	} else if (!(alTruthy(xatContains(errPj, "GC_COLLECTIONS=")))) {
+																		return "Phase 3 W^X JIT parity missing GC_COLLECTIONS"
+																	} else {
+																		return xatPass(
+																			t0,
+																			"Phase 3",
+																			alCat("self_hosted_v2(composer.en) AOT==JIT (", alStr(alLen(outVa)), " B), ", "cipher_lang(H2) AOT==JIT (760/1350), ", "W^X JIT parity(64KB GC)==EXACT"),
+																		)
+																	}
+																}(),
+															)
+														}
+													}(),
+												),
+											)
+										},
+									)
 								}
 							}
-						}
-					}
-				}
-			}
-		}
+						}(),
+					),
+				)
+			},
+		)
 	}
 }
 
@@ -4279,78 +4347,79 @@ func xatP3BtSrc() any {
 // Phase 4 part 1: compile and verify the 130-arg / 61-bit overflow / qword-eq codegen fixture against expected output and oracle.
 // !caps: (!fs !exec)
 func xatRunPhase4Part1(comp any, evalBin any, td any) any {
-	cgLp := xatPathJoin(td, "p3_codegen.aln")
+	cgLp := xatPutFile(td, "p3_codegen.aln", xatP3CodegenSrc())
 	cgBin := xatPathJoin(td, "p3_codegen_elf")
 	expCg := "(1152921504606846976 -1152921504606846977 2305843009213693950 1329227995784915870597964051066650625 7 1 16 1 (t nil nil 1152921504606846977 2305843009213693952 384307168202282325 1) (t t 1152921504606846976 1152921504606846976) (t nil nil 1152921504606846976 42) t nil 383)"
-	writeFile(cgLp, xatP3CodegenSrc())
-	ce := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", cgLp, cgBin, "Phase4 p3_codegen")
-	if (!(ce == nil)) {
-		return ce
-	} else {
-		ok, out, err := xatExecCheck([]any{cgBin, "--call", "test-p3-codegen"}, "", "Phase4 test-p3-codegen")
-		if (ok == nil) {
-			return out
-		} else {
-			got := xatTrim(out)
-			if (!(alEqual(got, expCg))) {
-				return alCat("Phase4 p3_codegen mismatch:\n  GOT=", got, "\n  EXP=", expCg)
-			} else {
-				return xatOracleCheck(evalBin, cgLp, "test-p3-codegen", "()", got, "Phase4 p3_codegen")
-			}
-		}
-	}
+	return alOr(
+		xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", cgLp, cgBin, "Phase4 p3_codegen"),
+		func() any {
+			return xatBindOk(
+				ok(out, err),
+				xatExecCheck([]any{cgBin, "--call", "test-p3-codegen"}, "", "Phase4 test-p3-codegen"),
+				func() any {
+					got := xatTrim(out)
+					if (!(alEqual(got, expCg))) {
+						return alCat("Phase4 p3_codegen mismatch:\n  GOT=", got, "\n  EXP=", expCg)
+					} else {
+						return xatOracleCheck(evalBin, cgLp, "test-p3-codegen", "()", got, "Phase4 p3_codegen")
+					}
+				}(),
+			)
+		},
+	)
 }
 
 // Phase 4 part 2: verify 2-gen write barriers, 6MB tenured strings, and >=25k swept weak symbols under 64KB GC.
 // !caps: (!fs !exec)
 func xatRunPhase4Part2(comp any, td any) any {
-	gcLp := xatPathJoin(td, "p3_gc.aln")
+	gcLp := xatPutFile(td, "p3_gc.aln", xatP3GcSrc())
 	gcBin := xatPathJoin(td, "p3_gc_elf")
-	writeFile(gcLp, xatP3GcSrc())
-	ce := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", gcLp, gcBin, "Phase4 p3_gc")
-	if (!(ce == nil)) {
-		return ce
-	} else {
-		ok1, out1, err1 := xatExecCheck(
-	[]any{gcBin, "--call", "test-wb", "--gc-size", "65536", "--gc-stats"},
-	"",
-	"Phase4 test-wb",
-)
-		if ((ok1 == nil) || (!(alEqual(xatTrim(out1), "(t 1499 \"v-1499\")")))) {
-			return alCat("Phase4 test-wb failed: ", out1)
-		} else {
-			ok2, out2, err2 := xatExecCheck(
-	[]any{gcBin, "--call", "test-large", "--gc-size", "65536"},
-	"",
-	"Phase4 test-large",
-)
-			if ((ok2 == nil) || (!(alEqual(xatTrim(out2), "(6291456 \"abcdef\" \"abcdef\")")))) {
-				return alCat("Phase4 test-large failed: ", out2)
-			} else {
-				ok3, out3, err3 := xatExecCheck(
-	[]any{gcBin, "--call", "test-weak", "--gc-size", "65536", "--gc-stats"},
-	"",
-	"Phase4 test-weak",
-)
-				if ((ok3 == nil) || (!(alEqual(xatTrim(out3), "(t t t)")))) {
-					return alCat("Phase4 test-weak failed: ", out3)
+	return alOr(
+		xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", gcLp, gcBin, "Phase4 p3_gc"),
+		func() any {
+			return func() any {
+				ok1, out1, err1 := xatExecCheck(
+				[]any{gcBin, "--call", "test-wb", "--gc-size", "65536", "--gc-stats"},
+				"",
+				"Phase4 test-wb",
+			)
+				if ((ok1 == nil) || (!(alEqual(xatTrim(out1), "(t 1499 \"v-1499\")")))) {
+					return alCat("Phase4 test-wb failed: ", out1)
 				} else {
-					swept := xatExtractIntAfter(err3, "WEAK_SWEPT=")
-					if (swept < 25000) {
-						return alCat("Phase4 WEAK_SWEPT too small: ", alStr(swept))
+					ok2, out2, err2 := xatExecCheck(
+				[]any{gcBin, "--call", "test-large", "--gc-size", "65536"},
+				"",
+				"Phase4 test-large",
+			)
+					if ((ok2 == nil) || (!(alEqual(xatTrim(out2), "(6291456 \"abcdef\" \"abcdef\")")))) {
+						return alCat("Phase4 test-large failed: ", out2)
 					} else {
-						return nil
+						ok3, out3, err3 := xatExecCheck(
+				[]any{gcBin, "--call", "test-weak", "--gc-size", "65536", "--gc-stats"},
+				"",
+				"Phase4 test-weak",
+			)
+						if ((ok3 == nil) || (!(alEqual(xatTrim(out3), "(t t t)")))) {
+							return alCat("Phase4 test-weak failed: ", out3)
+						} else {
+							swept := xatExtractIntAfter(err3, "WEAK_SWEPT=")
+							if (swept < 25000) {
+								return alCat("Phase4 WEAK_SWEPT too small: ", alStr(swept))
+							} else {
+								return nil
+							}
+						}
 					}
 				}
-			}
-		}
-	}
+			}()
+		},
+	)
 }
 
 // Phase 4 part 3: verify full symbolic stack backtraces on both AOT, W^X JIT, and `rt_fatal` bad-car errors.
 // !caps: (!fs !exec)
 func xatRunPhase4Part3(comp any, td any) any {
-	btLp := xatPathJoin(td, "p3_bt.aln")
+	btLp := xatPutFile(td, "p3_bt.aln", xatP3BtSrc())
 	btBin := xatPathJoin(td, "p3_bt_elf")
 	req := []any{
 		"LispError: kaboom 42",
@@ -4360,119 +4429,125 @@ func xatRunPhase4Part3(comp any, td any) any {
 		"  at bt-middle",
 		"  at bt-outer",
 	}
-	writeFile(btLp, xatP3BtSrc())
-	ce := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", btLp, btBin, "Phase4 p3_bt")
-	if (!(ce == nil)) {
-		return ce
-	} else {
-		rAot := sysExec([]any{btBin, "--call", "bt-outer", "--int-arg", "41"}, "")
-		rJit := sysExec([]any{comp, "--jit-aln", btLp, "--call", "bt-outer", "--int-arg", "41"}, "")
-		rBad := sysExec([]any{btBin, "--call", "bt-badcar", "--int-arg", "42"}, "")
-		if (!(alHead(rAot) == 1)) {
-			return alCat("Phase4 AOT bt expected rc=1 got ", alStr(alHead(rAot)))
-		} else {
-			ea := xatCheckAllTokens(nth(2, rAot), req)
-			if (!(ea == nil)) {
-				return alCat("Phase4 AOT bt: ", ea)
-			} else if (!(alHead(rJit) == 1)) {
-				return alCat("Phase4 JIT bt expected rc=1 got ", alStr(alHead(rJit)))
-			} else {
-				ej := xatCheckAllTokens(nth(2, rJit), req)
-				if (!(ej == nil)) {
-					return alCat("Phase4 JIT bt: ", ej)
-				} else if (!((alHead(rBad) == 1) &&
-					alTruthy(xatContains(nth(2, rBad), "Expected pair")) &&
-					alTruthy(xatContains(nth(2, rBad), "  at bt-badcar")))) {
-					return alCat("Phase4 rt_fatal badcar mismatch: ", nth(2, rBad))
+	return alOr(
+		xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", btLp, btBin, "Phase4 p3_bt"),
+		func() any {
+			return func() any {
+				rAot := sysExec([]any{btBin, "--call", "bt-outer", "--int-arg", "41"}, "")
+				rJit := sysExec([]any{comp, "--jit-aln", btLp, "--call", "bt-outer", "--int-arg", "41"}, "")
+				rBad := sysExec([]any{btBin, "--call", "bt-badcar", "--int-arg", "42"}, "")
+				if (!(alHead(rAot) == 1)) {
+					return alCat("Phase4 AOT bt expected rc=1 got ", alStr(alHead(rAot)))
 				} else {
-					return nil
+					ea := xatCheckAllTokens(nth(2, rAot), req)
+					if (!(ea == nil)) {
+						return alCat("Phase4 AOT bt: ", ea)
+					} else if (!(alHead(rJit) == 1)) {
+						return alCat("Phase4 JIT bt expected rc=1 got ", alStr(alHead(rJit)))
+					} else {
+						ej := xatCheckAllTokens(nth(2, rJit), req)
+						if (!(ej == nil)) {
+							return alCat("Phase4 JIT bt: ", ej)
+						} else if (!((alHead(rBad) == 1) &&
+							alTruthy(xatContains(nth(2, rBad), "Expected pair")) &&
+							alTruthy(xatContains(nth(2, rBad), "  at bt-badcar")))) {
+							return alCat("Phase4 rt_fatal badcar mismatch: ", nth(2, rBad))
+						} else {
+							return nil
+						}
+					}
 				}
-			}
-		}
-	}
+			}()
+		},
+	)
 }
 
 // Phase 4 part 4: verify multi-file `--aln-manifest` compilation, wire-compatible `--repl-*` turns, and `--script-file` mode.
 // !caps: (!fs !exec)
 func xatRunPhase4Part4(comp any, td any) any {
-	m1 := xatPathJoin(td, "m1.aln")
-	m2 := xatPathJoin(td, "m2.aln")
-	man := xatPathJoin(td, "manifest.txt")
-	replBin := xatPathJoin(td, "p3_repl_elf")
-	sf := xatPathJoin(td, "script.txt")
-	writeFile(
-		m1,
+	m1 := xatPutFile(
+		td,
+		"m1.aln",
 		"(defun d-init () (cons 0 \"boot\"))\n(defun d-step (cmd st) (let ((n (+ (car st) 1))) (cons n (string-append \"t\" (number-to-string n) \":\" cmd))))\n",
 	)
-	writeFile(m2, "(defun d-reply (st) (cdr st))\n")
-	writeFile(man, alCat("# manifest\n", m1, "\n\n", m2, "\n"))
-	okc, outc, errc := xatExecCheck(
-	[]any{
-		comp,
-		"--call",
-		"xa-compile-air-m4b-elf-packed",
-		"--aln-manifest",
-		man,
-		"--out-elf",
-		replBin,
-	},
-	"",
-	"Phase4 manifest compile",
-)
-	if (okc == nil) {
-		return outc
-	} else {
-		replIn := "hello\n===ENDTURN===\nline1\nline2\n===ENDTURN===\ndone\n===ENDTURN===\nQUIT\n===ENDTURN===\n"
-		replExp := "===TURN 1===\nt1:hello\n===END_TURN 1===\n===TURN 2===\nt2:line1\nline2\n===END_TURN 2===\n===TURN 3===\nt3:done\n===END_TURN 3===\n"
-		okr, outr, errr := xatExecCheck(
-	[]any{
-		replBin,
-		"--repl-init",
-		"d-init",
-		"--repl-step",
-		"d-step",
-		"--repl-reply",
-		"d-reply",
-		"--turn-sep",
-		"===ENDTURN===",
-		"--gc-size",
-		"65536",
-		"--gc-stats",
-	},
-	replIn,
-	"Phase4 --repl-*",
-)
-		if (okr == nil) {
-			return outr
-		} else if (!(alEqual(outr, replExp))) {
-			return alCat("Phase4 --repl-* output mismatch:\nGOT=", outr, "\nEXP=", replExp)
-		} else {
-			writeFile(sf, "# skip\nalpha\nexit\nbeta\n")
-			oks, outs, errs := xatExecCheck(
-	[]any{
-		replBin,
-		"--repl-init",
-		"d-init",
-		"--repl-step",
-		"d-step",
-		"--repl-reply",
-		"d-reply",
-		"--script-file",
-		sf,
-		"--raw",
-	},
-	"",
-	"Phase4 --script-file",
-)
-			if (oks == nil) {
-				return outs
-			} else if (!(alEqual(outs, "t1:alpha\n"))) {
-				return alCat("Phase4 --script-file mismatch: ", outs)
-			} else {
-				return nil
-			}
-		}
-	}
+	m2 := xatPutFile(td, "m2.aln", "(defun d-reply (st) (cdr st))\n")
+	man := xatPutFile(td, "manifest.txt", alCat("# manifest\n", m1, "\n\n", m2, "\n"))
+	replBin := xatPathJoin(td, "p3_repl_elf")
+	sf := xatPathJoin(td, "script.txt")
+	return xatBindOk(
+		okc(outc, errc),
+		xatExecCheck(
+			[]any{
+				comp,
+				"--call",
+				"xa-compile-air-m4b-elf-packed",
+				"--aln-manifest",
+				man,
+				"--out-elf",
+				replBin,
+			},
+			"",
+			"Phase4 manifest compile",
+		),
+		func() any {
+			replIn := "hello\n===ENDTURN===\nline1\nline2\n===ENDTURN===\ndone\n===ENDTURN===\nQUIT\n===ENDTURN===\n"
+			replExp := "===TURN 1===\nt1:hello\n===END_TURN 1===\n===TURN 2===\nt2:line1\nline2\n===END_TURN 2===\n===TURN 3===\nt3:done\n===END_TURN 3===\n"
+			return xatBindOk(
+				okr(outr, errr),
+				xatExecCheck(
+					[]any{
+						replBin,
+						"--repl-init",
+						"d-init",
+						"--repl-step",
+						"d-step",
+						"--repl-reply",
+						"d-reply",
+						"--turn-sep",
+						"===ENDTURN===",
+						"--gc-size",
+						"65536",
+						"--gc-stats",
+					},
+					replIn,
+					"Phase4 --repl-*",
+				),
+				func() any {
+					if (!(alEqual(outr, replExp))) {
+						return alCat("Phase4 --repl-* output mismatch:\nGOT=", outr, "\nEXP=", replExp)
+					} else {
+						writeFile(sf, "# skip\nalpha\nexit\nbeta\n")
+						return xatBindOk(
+							oks(outs, errs),
+							xatExecCheck(
+								[]any{
+									replBin,
+									"--repl-init",
+									"d-init",
+									"--repl-step",
+									"d-step",
+									"--repl-reply",
+									"d-reply",
+									"--script-file",
+									sf,
+									"--raw",
+								},
+								"",
+								"Phase4 --script-file",
+							),
+							func() any {
+								if (!(alEqual(outs, "t1:alpha\n"))) {
+									return alCat("Phase4 --script-file mismatch: ", outs)
+								} else {
+									return nil
+								}
+							}(),
+						)
+					}
+				}(),
+			)
+		}(),
+	)
 }
 
 // Phase 4 part 5 -- runtime guards: stack overflow -> LispError, CLI flag validation,
@@ -4738,10 +4813,8 @@ func xatP4gFlags(bin any) any {
 // Verify `read-file` and `mmap-file` behavior on regular files, pipes, `/proc/self/status`, `/dev/zero`, and directories.
 // !caps: (!fs !exec)
 func xatP4gFiles(bin any, td any) any {
-	reg := xatPathJoin(td, "p4g_reg.txt")
-	emp := xatPathJoin(td, "p4g_empty.txt")
-	writeFile(reg, "hello")
-	writeFile(emp, "")
+	reg := xatPutFile(td, "p4g_reg.txt", "hello")
+	emp := xatPutFile(td, "p4g_empty.txt", "")
 	return xatFirstErr(
 		[]any{
 			xatP4gRun(
@@ -4842,10 +4915,9 @@ func xatP4gFiles(bin any, td any) any {
 // Verify `--trace` JSON escapes invalid UTF-8 bytes in values and function names and composes with `(export)` and `--shake`.
 // !caps: (!fs !exec)
 func xatP4gTrace(cliBin any, comp any, lp any, td any) any {
-	expP := xatPathJoin(td, "p4g_tr_exp.aln")
+	expP := xatPutFile(td, "p4g_tr_exp.aln", "(export tr-exp)\n(def tr-exp (x) (+ x 1))\n")
 	fnP := xatPathJoin(td, "p4g_tr_fn.aln")
 	badFn := alCat("f", alSub(bytesU32(255), 0, 1))
-	_w1 := writeFile(expP, "(export tr-exp)\n(def tr-exp (x) (+ x 1))\n")
 	_w2 := writeFile(fnP, alCat("(def ", badFn, " () 7)\n(def tr-run () (", badFn, "))\n"))
 	res := sysExec(
 		[]any{cliBin, "--compiler", comp, "--file", lp, "--trace", "tr-id", "--run", "tr-cases"},
@@ -4940,28 +5012,27 @@ func xatP4gTrace(cliBin any, comp any, lp any, td any) any {
 // Phase 4 part 5: compile the runtime-guards fixture at -O1/-O2 and run stack, flag, file-I/O, and trace-JSON checks.
 // !caps: (!fs !exec)
 func xatRunPhase4Part5(cliBin any, comp any, td any) any {
-	lp := xatPathJoin(td, "p4g_guards.aln")
+	lp := xatPutFile(td, "p4g_guards.aln", xatP4gSrc())
 	b1 := xatPathJoin(td, "p4g_o1")
 	b2 := xatPathJoin(td, "p4g_o2")
-	writeFile(lp, xatP4gSrc())
-	c1 := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, b1, "Phase4 guards -O1")
-	if (!(c1 == nil)) {
-		return c1
-	} else {
-		c2 := xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, b2, "Phase4 guards -O2")
-		if (!(c2 == nil)) {
-			return c2
-		} else {
-			return xatFirstErr(
-				[]any{
-					xatP4gStack(comp, b1, b2, lp),
-					xatP4gFlags(b1),
-					xatP4gFiles(b1, td),
-					xatP4gTrace(cliBin, comp, lp, td),
+	return alOr(
+		xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, b1, "Phase4 guards -O1"),
+		func() any {
+			return alOr(
+				xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, b2, "Phase4 guards -O2"),
+				func() any {
+					return xatFirstErr(
+						[]any{
+							xatP4gStack(comp, b1, b2, lp),
+							xatP4gFlags(b1),
+							xatP4gFiles(b1, td),
+							xatP4gTrace(cliBin, comp, lp, td),
+						},
+					)
 				},
 			)
-		}
-	}
+		},
+	)
 }
 
 // Phase 4: run all 5 Pass-3 runtime, GC, backtrace, manifest/REPL, and runtime-guard verification parts.
@@ -4970,22 +5041,24 @@ func xatRunPhase4(cfg any, td any) any {
 	t0 := sysTimeNs()
 	comp := alGet(cfg, "compiler")
 	evalBin := alGet(cfg, "eval")
-	e := xatFirstErr(
-		[]any{
-			xatRunPhase4Part1(comp, evalBin, td),
-			xatRunPhase4Part2(comp, td),
-			xatRunPhase4Part3(comp, td),
-			xatRunPhase4Part4(comp, td),
-			xatRunPhase4Part5(alGet(cfg, "cli"), comp, td),
+	return alOr(
+		xatFirstErr(
+			[]any{
+				xatRunPhase4Part1(comp, evalBin, td),
+				xatRunPhase4Part2(comp, td),
+				xatRunPhase4Part3(comp, td),
+				xatRunPhase4Part4(comp, td),
+				xatRunPhase4Part5(alGet(cfg, "cli"), comp, td),
+			},
+		),
+		func() any {
+			return xatPass(
+				t0,
+				"Phase 4",
+				alCat("Pass-3 130-arg+61b overflow+qword eq, 2-Gen WB+>6MB tenured+30k weak-sym, ", "real backtraces AOT+JIT+fatal, --aln-manifest & --repl-*, stack-overflow LispError, runtime flag validation, non-regular read-file/mmap-file, UTF-8-safe --trace OK"),
+			)
 		},
 	)
-	if (!(e == nil)) {
-		return e
-	} else {
-		ms := xatMsSince(t0)
-		print(alCat("  [PASS] Phase 4 (", alStr(ms), " ms): ", "Pass-3 130-arg+61b overflow+qword eq, 2-Gen WB+>6MB tenured+30k weak-sym, ", "real backtraces AOT+JIT+fatal, --aln-manifest & --repl-*, stack-overflow LispError, runtime flag validation, non-regular read-file/mmap-file, UTF-8-safe --trace OK"))
-		return nil
-	}
 }
 
 // Return the Phase 5 pure-by-default dialect fixture exercising vectors, `values`/`mv-let`, `fx*`, `case`, HAMT maps, and byte ops.
@@ -5084,12 +5157,12 @@ func xatCheckP5Calls(comp any, evalBin any, lp any, bp any, calls any) any {
 				if ((ok3 == nil) || (!(alEqual(xatTrim(out3), exp)))) {
 					return alCat("Phase5 JIT ", fn, astr, " mismatch:\n  GOT=", xatTrim(out3), "\n  EXP=", exp)
 				} else {
-					oe := xatOracleCheck(evalBin, lp, fn, astr, exp, alCat("Phase5 ", fn))
-					if (!(oe == nil)) {
-						return oe
-					} else {
-						return xatCheckP5Calls(comp, evalBin, lp, bp, alTail(calls))
-					}
+					return alOr(
+						xatOracleCheck(evalBin, lp, fn, astr, exp, alCat("Phase5 ", fn)),
+						func() any {
+							return xatCheckP5Calls(comp, evalBin, lp, bp, alTail(calls))
+						},
+					)
 				}
 			}
 		}
@@ -5100,51 +5173,52 @@ func xatCheckP5Calls(comp any, evalBin any, lp any, bp any, calls any) any {
 // !caps: (!fs !exec)
 func xatRunPhase5Dialect(comp any, evalBin any, td any) any {
 	bytesOut := xatPathJoin(td, "p5_bytes_out.bin")
-	lp := xatPathJoin(td, "p5_dialect.aln")
+	lp := xatPutFile(td, "p5_dialect.aln", xatP5DialectSrc(bytesOut))
 	bp := xatPathJoin(td, "p5_dialect_elf")
-	writeFile(lp, xatP5DialectSrc(bytesOut))
-	ce := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "Phase5 dialect")
-	if (!(ce == nil)) {
-		return ce
-	} else {
-		errCalls := xatCheckP5Calls(
-			comp,
-			evalBin,
-			lp,
-			bp,
-			[]any{
-				[]any{
-					"p5-vec",
-					"(#(10 20 30))",
-					"(t t nil 3 4 3 30 3 99 77 t nil \"#(foo #(1 \\\"bar\\\") (x y))\" \"(#(10 20 30) #())\")",
+	return alOr(
+		xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "Phase5 dialect"),
+		func() any {
+			return alOr(
+				xatCheckP5Calls(
+					comp,
+					evalBin,
+					lp,
+					bp,
+					[]any{
+						[]any{
+							"p5-vec",
+							"(#(10 20 30))",
+							"(t t nil 3 4 3 30 3 99 77 t nil \"#(foo #(1 \\\"bar\\\") (x y))\" \"(#(10 20 30) #())\")",
+						},
+						[]any{
+							"p5-mv",
+							"()",
+							"((13 7 nil) (nil nil) (99 nil) (10 11 12 13 14 15 16 17 nil) (55 89 144) (11 22 33) (44 55 66) (14 21 18 27) (3 7 104 99) (715 nil) (70 150 60 80))",
+						},
+						[]any{"p5-fx", "(-17 5)", "(-12 -22 17 -85 -4 3 5 -17 -22 -136 -5 -544 -1 1 1 0 17 -22 -4 3)"},
+						[]any{"p5-fx", "(17 -5)", "(12 22 -17 -85 -4 -3 17 -5 -22 136 4 136 2 0 0 0 -17 22 -4 -3)"},
+						[]any{"p5-case", "()", "(\"neg\" \"z\" \"other\" \"five\" \"other\" 1 2 9)"},
+						[]any{
+							"p5-map",
+							"(150)",
+							"(t nil 0 150 152 t nil t nil t nil (1 1) 888 999 \"nested-ok\" 152 \"#<map:0>\" \"#<map:150>\")",
+						},
+						[]any{"p5-bytes-str", "()", "(15 15 0 65 \"AbcABCD\" 65 0 t 6 -1 \"x-yy-z\" t)"},
+					},
+				),
+				func() any {
+					return func() any {
+						st := sysStat(bytesOut)
+						if ((st == nil) || (!((nth(2, st) & 511) == 493))) {
+							return "Phase5 bytes-write-file mode != 0o755 (493)"
+						} else {
+							return nil
+						}
+					}()
 				},
-				[]any{
-					"p5-mv",
-					"()",
-					"((13 7 nil) (nil nil) (99 nil) (10 11 12 13 14 15 16 17 nil) (55 89 144) (11 22 33) (44 55 66) (14 21 18 27) (3 7 104 99) (715 nil) (70 150 60 80))",
-				},
-				[]any{"p5-fx", "(-17 5)", "(-12 -22 17 -85 -4 3 5 -17 -22 -136 -5 -544 -1 1 1 0 17 -22 -4 3)"},
-				[]any{"p5-fx", "(17 -5)", "(12 22 -17 -85 -4 -3 17 -5 -22 136 4 136 2 0 0 0 -17 22 -4 -3)"},
-				[]any{"p5-case", "()", "(\"neg\" \"z\" \"other\" \"five\" \"other\" 1 2 9)"},
-				[]any{
-					"p5-map",
-					"(150)",
-					"(t nil 0 150 152 t nil t nil t nil (1 1) 888 999 \"nested-ok\" 152 \"#<map:0>\" \"#<map:150>\")",
-				},
-				[]any{"p5-bytes-str", "()", "(15 15 0 65 \"AbcABCD\" 65 0 t 6 -1 \"x-yy-z\" t)"},
-			},
-		)
-		if (!(errCalls == nil)) {
-			return errCalls
-		} else {
-			st := sysStat(bytesOut)
-			if ((st == nil) || (!((nth(2, st) & 511) == 493))) {
-				return "Phase5 bytes-write-file mode != 0o755 (493)"
-			} else {
-				return nil
-			}
-		}
-	}
+			)
+		},
+	)
 }
 
 // Verify pure-by-default compilation rejects legacy imperative constructs (`defvar`, `setq`, `while`, `!pure`) with expected errors.
@@ -5157,9 +5231,8 @@ func xatCheckPureRejects(comp any, td any, cases any) any {
 		lbl := alHead(c)
 		src := alHead(alTail(c))
 		tok := nth(2, c)
-		lp := xatPathJoin(td, alCat("p5_bad_", lbl, ".aln"))
+		lp := xatPutFile(td, alCat("p5_bad_", lbl, ".aln"), src)
 		bp := xatPathJoin(td, alCat("p5_bad_", lbl, "_elf"))
-		writeFile(lp, src)
 		res := sysExec(
 			[]any{comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lp, "--out-elf", bp},
 			"",
@@ -5177,93 +5250,96 @@ func xatCheckPureRejects(comp any, td any, cases any) any {
 // Phase 5 tooling check: verify `--shake`, `--profile`, `xa-jit-call` GC evacuation, and `--compile-daemon`.
 // !caps: (!fs !exec)
 func xatRunPhase5Tools(comp any, td any) any {
-	shLp := xatPathJoin(td, "p5_shake.aln")
+	shLp := xatPutFile(
+		td,
+		"p5_shake.aln",
+		"(export entry)\n(defun-local loop-sum (n acc) (if (<= n 0) acc (loop-sum (- n 1) (+ acc n))))\n(defun dead-fn (x) \"DEAD_SHAKEN_MARKER\")\n(defun entry (n) (loop-sum (+ n 0) 0))\n",
+	)
 	shBp := xatPathJoin(td, "p5_shake_elf")
 	prBp := xatPathJoin(td, "p5_prof_elf")
 	jcLp := xatPathJoin(td, "p5_jitcall.aln")
 	dmLp := xatPathJoin(td, "p5_dm.aln")
 	dmBp := xatPathJoin(td, "p5_dm_elf")
-	writeFile(
-		shLp,
-		"(export entry)\n(defun-local loop-sum (n acc) (if (<= n 0) acc (loop-sum (- n 1) (+ acc n))))\n(defun dead-fn (x) \"DEAD_SHAKEN_MARKER\")\n(defun entry (n) (loop-sum (+ n 0) 0))\n",
-	)
-	ce1 := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", shLp, shBp, "Phase5 --shake")
-	if (!(ce1 == nil)) {
-		return ce1
-	} else {
-		ok1, out1, err1 := xatExecCheck([]any{shBp, "--call", "entry", "--args", "(100)"}, "", "Phase5 shaken entry")
-		if ((ok1 == nil) || (!(alEqual(xatTrim(out1), "5050")))) {
-			return alCat("Phase5 shaken entry mismatch: ", out1)
-		} else {
-			rDead := sysExec([]any{shBp, "--call", "dead-fn", "--args", "(1)"}, "")
-			if (alHead(rDead) == 0) {
-				return "Phase5 shaken dead-fn should fail!"
-			} else if alTruthy(xatContains(readFile(shBp), "DEAD_SHAKEN_MARKER")) {
-				return "Phase5 DEAD_SHAKEN_MARKER still in shaken binary!"
-			} else {
-				okp, outp, errp := xatExecCheck(
-	[]any{
-		comp,
-		"--call",
-		"xa-compile-air-m4b-elf-full-prof",
-		"--aln-file-arg",
-		shLp,
-		"--args",
-		"(\"all\" t t t nil nil nil)",
-		"--out-elf",
-		prBp,
-	},
-	"",
-	"Phase5 --profile",
-)
-				if (okp == nil) {
-					return outp
+	return alOr(
+		xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", shLp, shBp, "Phase5 --shake"),
+		func() any {
+			return func() any {
+				ok1, out1, err1 := xatExecCheck([]any{shBp, "--call", "entry", "--args", "(100)"}, "", "Phase5 shaken entry")
+				if ((ok1 == nil) || (!(alEqual(xatTrim(out1), "5050")))) {
+					return alCat("Phase5 shaken entry mismatch: ", out1)
 				} else {
-					ok2, out2, err2 := xatExecCheck(
-	[]any{prBp, "--profile", "--call", "entry", "--args", "(200)"},
-	"",
-	"Phase5 profile run",
-)
-					if ((ok2 == nil) ||
-						(!(alEqual(xatTrim(out2), "20100"))) ||
-						(!(alTruthy(xatContains(err2, "PROFILE_TOP:")))) ||
-						(!(alTruthy(xatContains(err2, "loop-sum calls=1 "))))) {
-						return alCat("Phase5 --profile mismatch out=", out2, " err=", err2)
+					rDead := sysExec([]any{shBp, "--call", "dead-fn", "--args", "(1)"}, "")
+					if (alHead(rDead) == 0) {
+						return "Phase5 shaken dead-fn should fail!"
+					} else if alTruthy(xatContains(readFile(shBp), "DEAD_SHAKEN_MARKER")) {
+						return "Phase5 DEAD_SHAKEN_MARKER still in shaken binary!"
 					} else {
-						writeFile(
-							jcLp,
-							alCat("(defun churn-jc (i g) (if (fx< i 3000) (churn-jc (fx+ i 1) (cons i g)) g))\n", "(defun run-jc () !jit (let ((r (xa-jit-call '((defun mk (n) (list (fx+ n 1) \"jit-evac-ok\" (vec \"vstr\" n) (map-put (make-map) 'k n)))) \"mk\" '(41))) (_c (churn-jc 0 nil))) (list (nth 0 r) (nth 1 r) (nth 2 r) (map-get (nth 3 r) 'k))))\n"),
-						)
-						ok3, out3, err3 := xatExecCheck(
-	[]any{comp, "--gc-size", "65536", "--jit-aln", jcLp, "--call", "run-jc"},
-	"",
-	"Phase5 xa-jit-call",
-)
-						if ((ok3 == nil) || (!(alEqual(xatTrim(out3), "(42 \"jit-evac-ok\" #(\"vstr\" 41) 41)")))) {
-							return alCat("Phase5 xa-jit-call evac mismatch: ", out3)
-						} else {
-							writeFile(dmLp, "(defun sq (x) (fx* x x))\n")
-							ok4, out4, err4 := xatExecCheck(
-	[]any{comp, "--compile-daemon"},
-	alCat("file\t", dmLp, "\t", dmBp, "\nquit\n"),
-	"Phase5 --compile-daemon",
-)
-							if ((ok4 == nil) || (!(alTruthy(xatContains(out4, alCat("OK ", dmBp)))))) {
-								return alCat("Phase5 --compile-daemon failed: ", out4)
-							} else {
-								ok5, out5, err5 := xatExecCheck([]any{dmBp, "--call", "sq", "--args", "(11)"}, "", "Phase5 daemon binary")
-								if ((ok5 == nil) || (!(alEqual(xatTrim(out5), "121")))) {
-									return alCat("Phase5 daemon sq(11) mismatch: ", out5)
+						return xatBindOk(
+							okp(outp, errp),
+							xatExecCheck(
+								[]any{
+									comp,
+									"--call",
+									"xa-compile-air-m4b-elf-full-prof",
+									"--aln-file-arg",
+									shLp,
+									"--args",
+									"(\"all\" t t t nil nil nil)",
+									"--out-elf",
+									prBp,
+								},
+								"",
+								"Phase5 --profile",
+							),
+							func() any {
+								ok2, out2, err2 := xatExecCheck(
+								[]any{prBp, "--profile", "--call", "entry", "--args", "(200)"},
+								"",
+								"Phase5 profile run",
+							)
+								if ((ok2 == nil) ||
+									(!(alEqual(xatTrim(out2), "20100"))) ||
+									(!(alTruthy(xatContains(err2, "PROFILE_TOP:")))) ||
+									(!(alTruthy(xatContains(err2, "loop-sum calls=1 "))))) {
+									return alCat("Phase5 --profile mismatch out=", out2, " err=", err2)
 								} else {
-									return nil
+									writeFile(
+										jcLp,
+										alCat("(defun churn-jc (i g) (if (fx< i 3000) (churn-jc (fx+ i 1) (cons i g)) g))\n", "(defun run-jc () !jit (let ((r (xa-jit-call '((defun mk (n) (list (fx+ n 1) \"jit-evac-ok\" (vec \"vstr\" n) (map-put (make-map) 'k n)))) \"mk\" '(41))) (_c (churn-jc 0 nil))) (list (nth 0 r) (nth 1 r) (nth 2 r) (map-get (nth 3 r) 'k))))\n"),
+									)
+									ok3, out3, err3 := xatExecCheck(
+								[]any{comp, "--gc-size", "65536", "--jit-aln", jcLp, "--call", "run-jc"},
+								"",
+								"Phase5 xa-jit-call",
+							)
+									if ((ok3 == nil) || (!(alEqual(xatTrim(out3), "(42 \"jit-evac-ok\" #(\"vstr\" 41) 41)")))) {
+										return alCat("Phase5 xa-jit-call evac mismatch: ", out3)
+									} else {
+										writeFile(dmLp, "(defun sq (x) (fx* x x))\n")
+										ok4, out4, err4 := xatExecCheck(
+								[]any{comp, "--compile-daemon"},
+								alCat("file\t", dmLp, "\t", dmBp, "\nquit\n"),
+								"Phase5 --compile-daemon",
+							)
+										if ((ok4 == nil) || (!(alTruthy(xatContains(out4, alCat("OK ", dmBp)))))) {
+											return alCat("Phase5 --compile-daemon failed: ", out4)
+										} else {
+											ok5, out5, err5 := xatExecCheck([]any{dmBp, "--call", "sq", "--args", "(11)"}, "", "Phase5 daemon binary")
+											if ((ok5 == nil) || (!(alEqual(xatTrim(out5), "121")))) {
+												return alCat("Phase5 daemon sq(11) mismatch: ", out5)
+											} else {
+												return nil
+											}
+										}
+									}
 								}
-							}
-						}
+							}(),
+						)
 					}
 				}
-			}
-		}
-	}
+			}()
+		},
+	)
 }
 
 // Return the Phase 5 actor fixture covering spawn/send/recv/monitor, 2500-hop ring, nested closure capture safety, and 1MiB zero-copy.
@@ -5356,108 +5432,125 @@ func xatTcpN1Worker(parent any, comp any, n1Lp any) any {
 	return send(parent, sysExec([]any{comp, "--jit-aln", n1Lp, "--call", "run-n1"}, ""))
 }
 
+// Run a two-process TCP exchange: spawn the JIT node 1 from `n1-lp`, run the node 2 binary `n2-bp`, and require
+// both to exit 0 with node 2 printing `exp-n2` and node 1 printing `bye`; returns nil or a labeled error.
+// !caps: (!actors !exec)
+func xatTcpPairRun(comp any, n1Lp any, n2Bp any, expN2 any, label any) any {
+	me := self()
+	_w := spawn(xatTcpN1Worker, []any{me, comp, n1Lp})
+	early := recvTimeout(750)
+	if (!(early == nil)) {
+		return alCat(label, " TCP Node1 exited prematurely: ", formatSexp(early))
+	} else {
+		rN2 := sysExec([]any{n2Bp, "--call", "run-n2"}, "")
+		mN1 := recvTimeout(15000)
+		if (mN1 == nil) {
+			return alCat(label, " TCP Node1 timed out!")
+		} else {
+			rN1 := alTail(mN1)
+			if (!(alHead(rN1) == 0)) {
+				return alCat(label, " TCP Node1 rc=", alStr(alHead(rN1)), " err=", nth(2, rN1))
+			} else if (!(alHead(rN2) == 0)) {
+				return alCat(label, " TCP Node2 rc=", alStr(alHead(rN2)), " err=", nth(2, rN2))
+			} else if (!(alEqual(xatTrim(alHead(alTail(rN2))), expN2))) {
+				return alCat(label, " TCP Node2 mismatch: ", alHead(alTail(rN2)))
+			} else if (!(alEqual(xatTrim(alHead(alTail(rN1))), "bye"))) {
+				return alCat(label, " TCP Node1 stdout mismatch: ", alHead(alTail(rN1)))
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
 // Run the closure-capture GC/VM-growth actor check under 64KB GC to verify captures survive parent exit without leaking memory.
 // !caps: !exec
 func xatCheckP5ActorCaptures(bin any) any {
-	ok, out, err := xatExecCheck(
-	[]any{bin, "--gc-size", "65536", "--call", "p5-captures"},
-	"",
-	"Phase5 closure captures",
-)
-	if (ok == nil) {
-		return out
-	} else if alEqual(xatTrim(out), "((ok t 1 12000) (ok t 1 14000 14000) capture-ok capture-ok t)") {
-		return nil
-	} else {
-		return alCat("Phase5 closure captures mismatch: ", out)
-	}
+	return xatBindOk(
+		ok(out, err),
+		xatExecCheck(
+			[]any{bin, "--gc-size", "65536", "--call", "p5-captures"},
+			"",
+			"Phase5 closure captures",
+		),
+		func() any {
+			if alEqual(xatTrim(out), "((ok t 1 12000) (ok t 1 14000 14000) capture-ok capture-ok t)") {
+				return nil
+			} else {
+				return alCat("Phase5 closure captures mismatch: ", out)
+			}
+		}(),
+	)
 }
 
 // Phase 5 actors & distributed TCP check: verify local actors, ring, zero-copy binaries, and 2-process TCP remote JIT.
 // !caps: (!io !fs !exec !actors)
 func xatRunPhase5ActorsTcp(comp any, evalBin any, td any) any {
-	actLp := xatPathJoin(td, "p5_actors.aln")
+	actLp := xatPutFile(td, "p5_actors.aln", xatP5ActorsSrc())
 	actBp := xatPathJoin(td, "p5_actors_elf")
-	writeFile(actLp, xatP5ActorsSrc())
-	ce := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", actLp, actBp, "Phase5 actors")
-	if (!(ce == nil)) {
-		return ce
-	} else {
-		eAct := alOr(
-			xatCheckP5Calls(
-				comp,
-				evalBin,
-				actLp,
-				actBp,
-				[]any{[]any{"p5-actors", "()", "(t t nil 630 nil (down noproc) t t (ok . queued))"}},
-			),
-			func() any {
-				return xatCheckP5ActorCaptures(actBp)
-			},
-		)
-		if (!(eAct == nil)) {
-			return eAct
-		} else {
-			okR, outR, errR := xatExecCheck([]any{actBp, "--gc-size", "65536", "--call", "p5-ring"}, "", "Phase5 p5-ring")
-			if ((okR == nil) || (!(alEqual(xatTrim(outR), "2500")))) {
-				return alCat("Phase5 p5-ring mismatch: ", outR)
-			} else {
-				okZ, outZ, errZ := xatExecCheck(
-	[]any{actBp, "--gc-size", "65536", "--call", "p5-zerocopy"},
-	"",
-	"Phase5 p5-zerocopy",
-)
-				if ((okZ == nil) || (!(alEqual(xatTrim(outZ), "(1048576 65 72 t t t)")))) {
-					return alCat("Phase5 p5-zerocopy mismatch: ", outZ)
-				} else {
-					base := (29500 + alMod(sysTimeNs(), 3000))
-					p1S := alStr(base)
-					p2S := alStr((base + 1))
-					n1Lp := xatPathJoin(td, "p5_n1.aln")
-					n2Lp := xatPathJoin(td, "p5_n2.aln")
-					n2Bp := xatPathJoin(td, "p5_n2_elf")
-					writeFile(
-						n1Lp,
-						alCat("(defun run-n1 () (!net !actors !jit) (progn (node-listen 1 ", p1S, ") ", "(let* ((msg (recv)) (rpid (nth 0 msg)) (rport (nth 1 msg)) ", "(code (nth 2 msg)) (fn (nth 3 msg)) (pay (nth 4 msg)) ", "(ans (xa-jit-call code fn (list pay)))) ", "(node-connect 2 \"127.0.0.1\" rport) ", "(send rpid (list 'dist-ok (self) ans)) (recv))))\n"),
-					)
-					writeFile(
-						n2Lp,
-						alCat("(defun run-n2 () (!net !actors) (progn (node-listen 2 ", p2S, ") ", "(node-connect 1 \"127.0.0.1\" ", p1S, ") ", "(node-connect 1 \"127.0.0.1\" ", p1S, ") ", "(let* ((rm (make-pid 1 1)) ", "(code '((defun rev (m) (list (map-get m 'k) (* (map-get m 'n) 2) (f64-vecp (map-get m 'fv)) (len (map-get m 'fv)) (f64->int (f64-vec-sum (map-get m 'fv))) (f64-vecp (map-get m 'fv0)) (len (map-get m 'fv0)) (len (map-get m 'big)))))) ", "(m (map-put (map-put (map-put (map-put (map-put (make-map) 'k 'tcp) 'n 1000000000000000000000000000000) 'fv (f64-vec-from-list (list (f64/ (f64 3) (f64 2)) (f64/ (f64 5) (f64 2))))) 'fv0 (f64-vec-from-list nil)) 'big (u8-vec-make 4194304 65)))) ", "(send rm (list (self) ", p2S, " code \"rev\" m)) ", "(let ((ans (recv))) (send rm 'bye) ans))))\n"),
-					)
-					ceN2 := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", n2Lp, n2Bp, "Phase5 n2")
-					if (!(ceN2 == nil)) {
-						return ceN2
-					} else {
-						me := self()
-						_w := spawn(xatTcpN1Worker, []any{me, comp, n1Lp})
-						early := recvTimeout(750)
-						if (!(early == nil)) {
-							return alCat("Phase5 TCP Node1 exited prematurely: ", formatSexp(early))
-						} else {
-							rN2 := sysExec([]any{n2Bp, "--call", "run-n2"}, "")
-							mN1 := recvTimeout(15000)
-							if (mN1 == nil) {
-								return "Phase5 TCP Node1 timed out!"
-							} else {
-								rN1 := alTail(mN1)
-								if (!(alHead(rN1) == 0)) {
-									return alCat("Phase5 TCP Node1 rc=", alStr(alHead(rN1)), " err=", nth(2, rN1))
-								} else if (!(alHead(rN2) == 0)) {
-									return alCat("Phase5 TCP Node2 rc=", alStr(alHead(rN2)), " err=", nth(2, rN2))
-								} else if (!(alEqual(xatTrim(alHead(alTail(rN2))), "(dist-ok #<pid:1.1> (tcp 2000000000000000000000000000000 t 2 4 t 0 4194304))"))) {
-									return alCat("Phase5 TCP Node2 mismatch: ", alHead(alTail(rN2)))
-								} else if (!(alEqual(xatTrim(alHead(alTail(rN1))), "bye"))) {
-									return alCat("Phase5 TCP Node1 stdout mismatch: ", alHead(alTail(rN1)))
+	return alOr(
+		xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", actLp, actBp, "Phase5 actors"),
+		func() any {
+			return alOr(
+				xatCheckP5Calls(
+					comp,
+					evalBin,
+					actLp,
+					actBp,
+					[]any{[]any{"p5-actors", "()", "(t t nil 630 nil (down noproc) t t (ok . queued))"}},
+				),
+				func() any {
+					return alOr(
+						xatCheckP5ActorCaptures(actBp),
+						func() any {
+							return func() any {
+								okR, outR, errR := xatExecCheck([]any{actBp, "--gc-size", "65536", "--call", "p5-ring"}, "", "Phase5 p5-ring")
+								if ((okR == nil) || (!(alEqual(xatTrim(outR), "2500")))) {
+									return alCat("Phase5 p5-ring mismatch: ", outR)
 								} else {
-									return nil
+									okZ, outZ, errZ := xatExecCheck(
+								[]any{actBp, "--gc-size", "65536", "--call", "p5-zerocopy"},
+								"",
+								"Phase5 p5-zerocopy",
+							)
+									if ((okZ == nil) || (!(alEqual(xatTrim(outZ), "(1048576 65 72 t t t)")))) {
+										return alCat("Phase5 p5-zerocopy mismatch: ", outZ)
+									} else {
+										base := (29500 + alMod(sysTimeNs(), 3000))
+										p1S := alStr(base)
+										p2S := alStr((base + 1))
+										n1Lp := xatPutFile(
+											td,
+											"p5_n1.aln",
+											alCat("(defun run-n1 () (!net !actors !jit) (progn (node-listen 1 ", p1S, ") ", "(let* ((msg (recv)) (rpid (nth 0 msg)) (rport (nth 1 msg)) ", "(code (nth 2 msg)) (fn (nth 3 msg)) (pay (nth 4 msg)) ", "(ans (xa-jit-call code fn (list pay)))) ", "(node-connect 2 \"127.0.0.1\" rport) ", "(send rpid (list 'dist-ok (self) ans)) (recv))))\n"),
+										)
+										n2Lp := xatPutFile(
+											td,
+											"p5_n2.aln",
+											alCat("(defun run-n2 () (!net !actors) (progn (node-listen 2 ", p2S, ") ", "(node-connect 1 \"127.0.0.1\" ", p1S, ") ", "(node-connect 1 \"127.0.0.1\" ", p1S, ") ", "(let* ((rm (make-pid 1 1)) ", "(code '((defun rev (m) (list (map-get m 'k) (* (map-get m 'n) 2) (f64-vecp (map-get m 'fv)) (len (map-get m 'fv)) (f64->int (f64-vec-sum (map-get m 'fv))) (f64-vecp (map-get m 'fv0)) (len (map-get m 'fv0)) (len (map-get m 'big)))))) ", "(m (map-put (map-put (map-put (map-put (map-put (make-map) 'k 'tcp) 'n 1000000000000000000000000000000) 'fv (f64-vec-from-list (list (f64/ (f64 3) (f64 2)) (f64/ (f64 5) (f64 2))))) 'fv0 (f64-vec-from-list nil)) 'big (u8-vec-make 4194304 65)))) ", "(send rm (list (self) ", p2S, " code \"rev\" m)) ", "(let ((ans (recv))) (send rm 'bye) ans))))\n"),
+										)
+										n2Bp := xatPathJoin(td, "p5_n2_elf")
+										return alOr(
+											xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", n2Lp, n2Bp, "Phase5 n2"),
+											func() any {
+												return xatTcpPairRun(
+													comp,
+													n1Lp,
+													n2Bp,
+													"(dist-ok #<pid:1.1> (tcp 2000000000000000000000000000000 t 2 4 t 0 4194304))",
+													"Phase5",
+												)
+											},
+										)
+									}
 								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
+							}()
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Convert a 0..15 nibble to an uppercase hex digit for `/proc/net/tcp` port matching.
@@ -5839,19 +5932,19 @@ func xatSecNetRun(comp any, evalBin any, td any) any {
 		return "SecNet needs /bin/bash (/dev/tcp raw client)"
 	} else {
 		writeFile(lp, xatSecNetSrc())
-		ce := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "SecNet compile")
-		if (!(ce == nil)) {
-			return ce
-		} else {
-			return xatFirstErr(
-				[]any{
-					xatSecNetNeg(bp, evalBin, lp),
-					xatSecNetPos(bp, evalBin, lp),
-					xatSecNetHs(comp, bp, td),
-					xatSecKatRun(comp, evalBin, td),
-				},
-			)
-		}
+		return alOr(
+			xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "SecNet compile"),
+			func() any {
+				return xatFirstErr(
+					[]any{
+						xatSecNetNeg(bp, evalBin, lp),
+						xatSecNetPos(bp, evalBin, lp),
+						xatSecNetHs(comp, bp, td),
+						xatSecKatRun(comp, evalBin, td),
+					},
+				)
+			},
+		)
 	}
 }
 
@@ -6037,10 +6130,9 @@ func xatSecKatAll(bin any, evalBin any, lp any, comp any) any {
 // Compile the SHA-256/HMAC fixture at -O1/-O2 and run the full cryptographic KAT verification suite.
 // !caps: (!fs !exec)
 func xatSecKatRun(comp any, evalBin any, td any) any {
-	lp := xatPathJoin(td, "sec_kat.aln")
+	lp := xatPutFile(td, "sec_kat.aln", xatSecKatSrc())
 	b1 := xatPathJoin(td, "sec_kat_o1")
 	b2 := xatPathJoin(td, "sec_kat_o2")
-	writeFile(lp, xatSecKatSrc())
 	c1 := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, b1, "SecKat compile -O1")
 	c2 := xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, b2, "SecKat compile -O2")
 	return xatFirstErr(
@@ -6497,37 +6589,39 @@ func xatRunPhase5(cfg any, td any) any {
 	t0 := sysTimeNs()
 	comp := alGet(cfg, "compiler")
 	evalBin := alGet(cfg, "eval")
-	e := xatFirstErr(
-		[]any{
-			xatRunPhase5Dialect(comp, evalBin, td),
-			xatCheckPureRejects(
-				comp,
-				td,
-				[]any{
-					[]any{"defvar", "(defvar *g* 1)\n(defun f () *g*)\n", "Pure error"},
-					[]any{"global-setq", "(defun f () (setq *x* 2))\n", "Pure error"},
+	return alOr(
+		xatFirstErr(
+			[]any{
+				xatRunPhase5Dialect(comp, evalBin, td),
+				xatCheckPureRejects(
+					comp,
+					td,
 					[]any{
-						"captured-setq",
-						"(defun f (n) (let ((x n)) (lambda (d) (setq x (+ x d)) x)))\n",
-						"Pure error",
+						[]any{"defvar", "(defvar *g* 1)\n(defun f () *g*)\n", "Pure error"},
+						[]any{"global-setq", "(defun f () (setq *x* 2))\n", "Pure error"},
+						[]any{
+							"captured-setq",
+							"(defun f (n) (let ((x n)) (lambda (d) (setq x (+ x d)) x)))\n",
+							"Pure error",
+						},
+						[]any{"while", "(defun f () (while t 1))\n", "Pure error"},
+						[]any{"bang-pure", "(defun f (x) !pure x)\n", "Capability error"},
 					},
-					[]any{"while", "(defun f () (while t 1))\n", "Pure error"},
-					[]any{"bang-pure", "(defun f (x) !pure x)\n", "Capability error"},
-				},
-			),
-			xatRunPhase5Tools(comp, td),
-			xatRunPhase5ActorsTcp(comp, evalBin, td),
-			xatCheckP5JitCallback(alGet(cfg, "dir")),
-			xatSecNetRun(comp, evalBin, td),
+				),
+				xatRunPhase5Tools(comp, td),
+				xatRunPhase5ActorsTcp(comp, evalBin, td),
+				xatCheckP5JitCallback(alGet(cfg, "dir")),
+				xatSecNetRun(comp, evalBin, td),
+			},
+		),
+		func() any {
+			return xatPass(
+				t0,
+				"Phase 5",
+				alCat("Pass-5 pure-by-default dialect (vec/values/fx/case/HAMT/bytes), 5 legacy rejects, ", "--shake/--profile/xa-jit-call/--compile-daemon, ", "actors+5k ring+1MiB zero-copy eq=(t t t), 2-proc TCP remote JIT OK, ", "TCP transport loopback + mutual HMAC-SHA256 handshake (no cookie on the wire, replay/fake-peer rejected) + SHA-256/HMAC KATs OK"),
+			)
 		},
 	)
-	if (!(e == nil)) {
-		return e
-	} else {
-		ms := xatMsSince(t0)
-		print(alCat("  [PASS] Phase 5 (", alStr(ms), " ms): ", "Pass-5 pure-by-default dialect (vec/values/fx/case/HAMT/bytes), 5 legacy rejects, ", "--shake/--profile/xa-jit-call/--compile-daemon, ", "actors+5k ring+1MiB zero-copy eq=(t t t), 2-proc TCP remote JIT OK, ", "TCP transport loopback + mutual HMAC-SHA256 handshake (no cookie on the wire, replay/fake-peer rejected) + SHA-256/HMAC KATs OK"))
-		return nil
-	}
 }
 
 // Verify Pass-6 OS and binary builtins (`sys-argv`, `sys-mkdir/stat/readdir/rename/unlink`, `sys-time-ns`, `sys-exec`, `bytes-u32/u64-at`).
@@ -6621,17 +6715,19 @@ func xatVerifyLinkerBin(linkerBin any, comp any, td any) (any, any) {
 		if (ok0 == nil) {
 			return out0, "linker:FAIL"
 		} else {
-			xa := xatPathJoin(td, "xao_a.aln")
-			xb := xatPathJoin(td, "xao_b.aln")
-			xm := xatPathJoin(td, "xao.manifest")
-			xc := xatPathJoin(td, "xao_cache")
-			xe := xatPathJoin(td, "xao_linked_elf")
-			writeFile(
-				xa,
+			xa := xatPutFile(
+				td,
+				"xao_a.aln",
 				"(defun bias () 10)\n(defun-local h (x) (fx+ x 1))\n(defun fa (x) (fx+ (h x) (bias)))\n",
 			)
-			writeFile(xb, "(defun-local h (x) (fx* x 2))\n(defun fb (x) (fx+ (fa x) (h x)))\n")
-			writeFile(xm, alCat(xa, "\n", xb, "\n"))
+			xb := xatPutFile(
+				td,
+				"xao_b.aln",
+				"(defun-local h (x) (fx* x 2))\n(defun fb (x) (fx+ (fa x) (h x)))\n",
+			)
+			xm := xatPutFile(td, "xao.manifest", alCat(xa, "\n", xb, "\n"))
+			xc := xatPathJoin(td, "xao_cache")
+			xe := xatPathJoin(td, "xao_linked_elf")
 			ok1, out1, err1 := xatExecCheck(
 	[]any{
 		linkerBin,
@@ -6743,15 +6839,18 @@ func xatXmLinkArgv(linker any, comp any, man any, elf any, cache any) any {
 // Link must succeed and report exactly `want-umiss` user-object recompiles; returns nil or an error string
 // !caps: !exec
 func xatXmLink(linker any, comp any, man any, elf any, cache any, wantUmiss any, label any) any {
-	ok, out, err := xatExecCheck(xatXmLinkArgv(linker, comp, man, elf, cache), "", label)
-	if (ok == nil) {
-		return out
-	} else if (alTruthy(wantUmiss) &&
-		(!(alTruthy(xatContains(out, alCat("\"user_misses\": ", alStr(wantUmiss), ",")))))) {
-		return alCat(label, " expected user_misses=", alStr(wantUmiss), " got: ", xatTrunc(out, 400))
-	} else {
-		return nil
-	}
+	return xatBindOk(
+		ok(out, err),
+		xatExecCheck(xatXmLinkArgv(linker, comp, man, elf, cache), "", label),
+		func() any {
+			if (alTruthy(wantUmiss) &&
+				(!(alTruthy(xatContains(out, alCat("\"user_misses\": ", alStr(wantUmiss), ",")))))) {
+				return alCat(label, " expected user_misses=", alStr(wantUmiss), " got: ", xatTrunc(out, 400))
+			} else {
+				return nil
+			}
+		}(),
+	)
 }
 
 // Execute a cross-module linked binary's 0-arg entry function and assert exact trimmed output.
@@ -6814,19 +6913,16 @@ func xatVerifyLinkerXmod(linkerBin any, comp any, td any) any {
 		return nil
 	} else {
 		xa := xatPathJoin(td, "xm_a.aln")
-		xb := xatPathJoin(td, "xm_b.aln")
-		xd := xatPathJoin(td, "xm_d.aln")
 		xn := xatPathJoin(td, "xm_n.aln")
 		xm := xatPathJoin(td, "xm.manifest")
-		xmn := xatPathJoin(td, "xm_n.manifest")
 		xc := xatPathJoin(td, "xao_cache")
 		xe := xatPathJoin(td, "xm_elf")
 		a0 := xatXmA0()
+		xb := xatPutFile(td, "xm_b.aln", xatXmB())
+		xd := xatPutFile(td, "xm_d.aln", "(def dd () 5)\n")
+		xmn := xatPutFile(td, "xm_n.manifest", alCat(xa, "\n", xn, "\n"))
 		writeFile(xa, a0)
-		writeFile(xb, xatXmB())
-		writeFile(xd, "(def dd () 5)\n")
 		writeFile(xm, alCat(xa, "\n", xb, "\n", xd, "\n"))
-		writeFile(xmn, alCat(xa, "\n", xn, "\n"))
 		return alOr(
 			xatXmLink(linkerBin, comp, xm, xe, xc, nil, "Phase6 xmod cold"),
 			func() any {
@@ -6956,8 +7052,11 @@ func xatVerifyCliBin(cliBin any, comp any, td any) (any, any) {
 	if (alEqual(cliBin, "") || (xatStatExists(cliBin) == nil)) {
 		return nil, "cli:skip"
 	} else {
-		src := xatPathJoin(td, "cli_demo.aln")
-		writeFile(src, "(defun sq-sum (n acc) (if (<= n 0) acc (sq-sum (- n 1) (+ acc (* n n)))))\n")
+		src := xatPutFile(
+			td,
+			"cli_demo.aln",
+			"(defun sq-sum (n acc) (if (<= n 0) acc (sq-sum (- n 1) (+ acc (* n n)))))\n",
+		)
 		ok1, out1, err1 := xatExecCheck(
 	[]any{cliBin, "--native-compiler", comp, "--file", src, "--run", "sq-sum", "--args", "(100 0)"},
 	"",
@@ -6976,34 +7075,33 @@ func xatVerifyCliBin(cliBin any, comp any, td any) (any, any) {
 func xatRunPhase6(cfg any, td any) any {
 	t0 := sysTimeNs()
 	comp := alGet(cfg, "compiler")
-	eOs := xatVerifyOsBuiltins(td)
-	if (!(eOs == nil)) {
-		return eOs
-	} else {
-		eEv, sEv := xatVerifyEvalBin(alGet(cfg, "eval"))
-		if (!(eEv == nil)) {
-			return eEv
-		} else {
-			eLk, sLk := xatVerifyLinkerBin(alGet(cfg, "linker"), comp, td)
-			if (!(eLk == nil)) {
-				return eLk
-			} else {
-				eCl, sCl := xatVerifyCliBin(alGet(cfg, "cli"), comp, td)
-				if (!(eCl == nil)) {
-					return eCl
-				} else {
-					eXm := xatVerifyLinkerXmod(alGet(cfg, "linker"), comp, td)
-					if (!(eXm == nil)) {
-						return eXm
-					} else {
-						ms := xatMsSince(t0)
-						print(alCat("  [PASS] Phase 6 (", alStr(ms), " ms): ", "10/10 Pass-6 OS/binary builtins OK, ", sEv, ", ", sLk, "+xmod, ", sCl))
-						return nil
-					}
-				}
-			}
-		}
-	}
+	return alOr(
+		xatVerifyOsBuiltins(td),
+		func() any {
+			return xatBindErr(
+				eEv(sEv),
+				xatVerifyEvalBin(alGet(cfg, "eval")),
+				xatBindErr(
+					eLk(sLk),
+					xatVerifyLinkerBin(alGet(cfg, "linker"), comp, td),
+					xatBindErr(
+						eCl(sCl),
+						xatVerifyCliBin(alGet(cfg, "cli"), comp, td),
+						alOr(
+							xatVerifyLinkerXmod(alGet(cfg, "linker"), comp, td),
+							func() any {
+								return xatPass(
+									t0,
+									"Phase 6",
+									alCat("10/10 Pass-6 OS/binary builtins OK, ", sEv, ", ", sLk, "+xmod, ", sCl),
+								)
+							},
+						),
+					),
+				),
+			)
+		},
+	)
 }
 
 // Return the Phase 7 Wave 1-3 fixture testing SSE2 scanners, slices+GC, HAMT, f64, `defstruct`+`match`, 32-way `pvec`, `pmap`, and 8-actor `sys-exec`.
@@ -7190,61 +7288,66 @@ func xatCheckP7Calls(bp any, calls any) any {
 func xatRunPhase7(cfg any, td any) any {
 	t0 := sysTimeNs()
 	comp := alGet(cfg, "compiler")
-	lp := xatPathJoin(td, "p7_v2.aln")
+	lp := xatPutFile(td, "p7_v2.aln", xatP7V2Src())
 	bp := xatPathJoin(td, "p7_v2_elf")
-	writeFile(lp, xatP7V2Src())
-	ce := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "Phase7 v2")
-	if (!(ce == nil)) {
-		return ce
-	} else {
-		eBin := xatFirstErr([]any{xatCheckLddStatic(bp, "Phase7 ELF64"), xatCheckObjdumpElf(bp, "Phase7 ELF64")})
-		if (!(eBin == nil)) {
-			return eBin
-		} else {
-			expSse := "(4 4 6 70 70 70 11 5 0 5 72 72 72 4 -1 -1 65 65 -1 -1 123456789012345 -42 -1 -9223372036854775808)"
-			expSl := "(t nil nil 0 14 9 3 70 122 122 70 \"\" \"F\" \"Bar\" t t t t t nil nil t)"
-			expHm := "(500 41541750 250 nil nil 249001 500 10000 t t nil 2 77 20 0 3 1 99 3 t)"
-			expF64 := "(t nil nil \"42.0\" \"-3.25\" 3 -3 \"3.75\" \"6.5\" \"10.0\" \"2.25\" \"1.5\" t nil t nil t nil t 0 3 \"1.5\" \"-3.0\" \"-2.0\")"
-			expSm := "(t nil 10 20 99 20 30 610 15 wild-hit 55 100000)"
-			expPv := "(t nil nil 0 1500 1500 0 31 32 500 1023 1024 1055 1056 1499 1499 0 999999 1499 999999 888888)"
-			expPm := "((1 4 9 16 25 36 49 64 81 100 121 144 169 196 225 256) ((11 12 13 14) (15 16 17 18) (19 20 21 22) (23 24 25 26)) nil (42))"
-			expEx := "(t 8)"
-			eCalls := xatCheckP7Calls(
-				bp,
-				[]any{
-					[]any{"p7-sse", expSse},
-					[]any{"p7-slice", expSl},
-					[]any{"p7-hamt", expHm},
-					[]any{"p7-f64", expF64},
-					[]any{"p7-struct-match", expSm},
-					[]any{"p7-pvec", expPv},
-					[]any{"p7-pmap", expPm},
-					[]any{"p7-exec-actors", expEx},
+	return alOr(
+		xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "Phase7 v2"),
+		func() any {
+			return alOr(
+				xatFirstErr([]any{xatCheckLddStatic(bp, "Phase7 ELF64"), xatCheckObjdumpElf(bp, "Phase7 ELF64")}),
+				func() any {
+					return func() any {
+						expSse := "(4 4 6 70 70 70 11 5 0 5 72 72 72 4 -1 -1 65 65 -1 -1 123456789012345 -42 -1 -9223372036854775808)"
+						expSl := "(t nil nil 0 14 9 3 70 122 122 70 \"\" \"F\" \"Bar\" t t t t t nil nil t)"
+						expHm := "(500 41541750 250 nil nil 249001 500 10000 t t nil 2 77 20 0 3 1 99 3 t)"
+						expF64 := "(t nil nil \"42.0\" \"-3.25\" 3 -3 \"3.75\" \"6.5\" \"10.0\" \"2.25\" \"1.5\" t nil t nil t nil t 0 3 \"1.5\" \"-3.0\" \"-2.0\")"
+						expSm := "(t nil 10 20 99 20 30 610 15 wild-hit 55 100000)"
+						expPv := "(t nil nil 0 1500 1500 0 31 32 500 1023 1024 1055 1056 1499 1499 0 999999 1499 999999 888888)"
+						expPm := "((1 4 9 16 25 36 49 64 81 100 121 144 169 196 225 256) ((11 12 13 14) (15 16 17 18) (19 20 21 22) (23 24 25 26)) nil (42))"
+						expEx := "(t 8)"
+						return alOr(
+							xatCheckP7Calls(
+								bp,
+								[]any{
+									[]any{"p7-sse", expSse},
+									[]any{"p7-slice", expSl},
+									[]any{"p7-hamt", expHm},
+									[]any{"p7-f64", expF64},
+									[]any{"p7-struct-match", expSm},
+									[]any{"p7-pvec", expPv},
+									[]any{"p7-pmap", expPm},
+									[]any{"p7-exec-actors", expEx},
+								},
+							),
+							func() any {
+								return func() any {
+									okG, outG, errG := xatExecCheck(
+									[]any{bp, "--gc-size", "65536", "--gc-stats", "--call", "p7-slice"},
+									"",
+									"Phase7 slice GC stats",
+								)
+									if ((okG == nil) || (!(alEqual(xatTrim(outG), expSl)))) {
+										return alCat("Phase7 slice GC64K stats mismatch: ", outG)
+									} else {
+										gcN := xatExtractIntAfter(errG, "GC_COLLECTIONS=")
+										if (gcN < 3) {
+											return alCat("Phase7 slice expected >=3 GCs, got ", alStr(gcN))
+										} else {
+											return xatPass(
+												t0,
+												"Phase 7",
+												alCat("Wave 1-3 pure-by-default + ", xatObjdumpNote(), ": SSE2, slice+GC(", alStr(gcN), "), ", "HAMT(eq-noop/merge), f64+vec, defstruct+match(100k TCO), ", "pvec(1500), pmap(pool+nested), 8-actor sys-exec OK"),
+											)
+										}
+									}
+								}()
+							},
+						)
+					}()
 				},
 			)
-			if (!(eCalls == nil)) {
-				return eCalls
-			} else {
-				okG, outG, errG := xatExecCheck(
-	[]any{bp, "--gc-size", "65536", "--gc-stats", "--call", "p7-slice"},
-	"",
-	"Phase7 slice GC stats",
-)
-				if ((okG == nil) || (!(alEqual(xatTrim(outG), expSl)))) {
-					return alCat("Phase7 slice GC64K stats mismatch: ", outG)
-				} else {
-					gcN := xatExtractIntAfter(errG, "GC_COLLECTIONS=")
-					if (gcN < 3) {
-						return alCat("Phase7 slice expected >=3 GCs, got ", alStr(gcN))
-					} else {
-						ms := xatMsSince(t0)
-						print(alCat("  [PASS] Phase 7 (", alStr(ms), " ms): ", "Wave 1-3 pure-by-default + ", xatObjdumpNote(), ": SSE2, slice+GC(", alStr(gcN), "), ", "HAMT(eq-noop/merge), f64+vec, defstruct+match(100k TCO), ", "pvec(1500), pmap(pool+nested), 8-actor sys-exec OK"))
-						return nil
-					}
-				}
-			}
-		}
-	}
+		},
+	)
 }
 
 // Return the Phase 8 -O2 differential fixture exercising leaf TCO, escape slices, FBIP spine reuse, `mv-let`, 6-arg TCO, cons batching, and peel inlining.
@@ -7386,62 +7489,62 @@ func xatRunPhase8(cfg any, td any) any {
 	t0 := sysTimeNs()
 	comp := alGet(cfg, "compiler")
 	cliBin := alGet(cfg, "cli")
-	lp := xatPathJoin(td, "p8_o2.aln")
+	lp := xatPutFile(td, "p8_o2.aln", xatP8O2Src())
 	bp1 := xatPathJoin(td, "p8_o1_elf")
 	bp2 := xatPathJoin(td, "p8_o2_elf")
 	bpCli := xatPathJoin(td, "p8_cli_o2_elf")
-	writeFile(lp, xatP8O2Src())
 	ce1 := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase8 -O1")
 	ce2 := xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase8 -O2")
-	ce := xatFirstErr([]any{ce1, ce2})
-	if (!(ce == nil)) {
-		return ce
-	} else {
-		eBin := xatFirstErr([]any{xatCheckLddStatic(bp2, "Phase8 -O2 ELF64"), xatCheckObjdumpElf(bp2, "Phase8 -O2 ELF64")})
-		if (!(eBin == nil)) {
-			return eBin
-		} else {
-			ok1, out1, err1 := xatExecCheck([]any{bp1, "--call", "o2-run-all"}, "", "Phase8 -O1 run")
-			if (ok1 == nil) {
-				return out1
-			} else {
-				ok2, out2, err2 := xatExecCheck([]any{bp2, "--call", "o2-run-all"}, "", "Phase8 -O2 run")
-				if (ok2 == nil) {
-					return out2
-				} else {
-					s1 := xatTrim(out1)
-					s2 := xatTrim(out2)
-					if (!(alEqual(s1, s2))) {
-						return alCat("Phase8 -O1 vs -O2 parity mismatch:\n  O1=", s1, "\n  O2=", s2)
-					} else {
-						ok1g, out1g, err1g := xatExecCheck([]any{bp1, "--gc-size", "65536", "--call", "o2-run-all"}, "", "Phase8 -O1 GC64K")
-						if ((ok1g == nil) || (!(alEqual(xatTrim(out1g), s1)))) {
-							return alCat("Phase8 -O1 GC64K mismatch: ", out1g)
-						} else {
-							ok2g, out2g, err2g := xatExecCheck(
-	[]any{bp2, "--gc-size", "65536", "--gc-stats", "--call", "o2-run-all"},
-	"",
-	"Phase8 -O2 GC64K",
-)
-							if ((ok2g == nil) || (!(alEqual(xatTrim(out2g), s1)))) {
-								return alCat("Phase8 -O2 GC64K mismatch: ", out2g)
-							} else {
-								eCli, sCli := xatVerifyCliO2(cliBin, comp, lp, bpCli, s1)
-								if (!(eCli == nil)) {
-									return eCli
+	return alOr(
+		xatFirstErr([]any{ce1, ce2}),
+		func() any {
+			return alOr(
+				xatFirstErr([]any{xatCheckLddStatic(bp2, "Phase8 -O2 ELF64"), xatCheckObjdumpElf(bp2, "Phase8 -O2 ELF64")}),
+				func() any {
+					return xatBindOk(
+						ok1(out1, err1),
+						xatExecCheck([]any{bp1, "--call", "o2-run-all"}, "", "Phase8 -O1 run"),
+						xatBindOk(
+							ok2(out2, err2),
+							xatExecCheck([]any{bp2, "--call", "o2-run-all"}, "", "Phase8 -O2 run"),
+							func() any {
+								s1 := xatTrim(out1)
+								s2 := xatTrim(out2)
+								if (!(alEqual(s1, s2))) {
+									return alCat("Phase8 -O1 vs -O2 parity mismatch:\n  O1=", s1, "\n  O2=", s2)
 								} else {
-									gcN := xatExtractIntAfter(err2g, "GC_COLLECTIONS=")
-									ms := xatMsSince(t0)
-									print(alCat("  [PASS] Phase 8 (", alStr(ms), " ms): ", "-O1 == -O2 exact parity + ", xatObjdumpNote(), " + GC64K(", alStr(gcN), "): ", "leaf-TCO, escape-slice, FBIP(5000+nil-guard), mv3, tco6, cons2, peel-inline, ", sCli))
-									return nil
+									ok1g, out1g, err1g := xatExecCheck([]any{bp1, "--gc-size", "65536", "--call", "o2-run-all"}, "", "Phase8 -O1 GC64K")
+									if ((ok1g == nil) || (!(alEqual(xatTrim(out1g), s1)))) {
+										return alCat("Phase8 -O1 GC64K mismatch: ", out1g)
+									} else {
+										ok2g, out2g, err2g := xatExecCheck(
+								[]any{bp2, "--gc-size", "65536", "--gc-stats", "--call", "o2-run-all"},
+								"",
+								"Phase8 -O2 GC64K",
+							)
+										if ((ok2g == nil) || (!(alEqual(xatTrim(out2g), s1)))) {
+											return alCat("Phase8 -O2 GC64K mismatch: ", out2g)
+										} else {
+											return xatBindErr(
+												eCli(sCli),
+												xatVerifyCliO2(cliBin, comp, lp, bpCli, s1),
+												func() any {
+													gcN := xatExtractIntAfter(err2g, "GC_COLLECTIONS=")
+													ms := xatMsSince(t0)
+													print(alCat("  [PASS] Phase 8 (", alStr(ms), " ms): ", "-O1 == -O2 exact parity + ", xatObjdumpNote(), " + GC64K(", alStr(gcN), "): ", "leaf-TCO, escape-slice, FBIP(5000+nil-guard), mv3, tco6, cons2, peel-inline, ", sCli))
+													return nil
+												}(),
+											)
+										}
+									}
 								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
+							}(),
+						),
+					)
+				},
+			)
+		},
+	)
 }
 
 // Return the Phase 9 gradual-typing fixture exercising typed structs, unboxed f64 ops, polymorphic `len`/`at`/`put`/`str`/`sym`/`int`, and dynamic ops.
@@ -7627,9 +7730,8 @@ func xatCheckP9TypeErrs(comp any, td any, cases any) any {
 		c := alHead(cases)
 		lbl := alHead(c)
 		src := alHead(alTail(c))
-		lp := xatPathJoin(td, alCat("p9_", lbl, ".aln"))
+		lp := xatPutFile(td, alCat("p9_", lbl, ".aln"), src)
 		bp := xatPathJoin(td, alCat("p9_", lbl, "_elf"))
-		writeFile(lp, src)
 		res := sysExec(
 			[]any{comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lp, "--out-elf", bp},
 			"",
@@ -7651,76 +7753,77 @@ func xatCheckP9TypeErrs(comp any, td any, cases any) any {
 func xatRunPhase9(cfg any, td any) any {
 	t0 := sysTimeNs()
 	comp := alGet(cfg, "compiler")
-	lp := xatPathJoin(td, "p9_types.aln")
+	lp := xatPutFile(td, "p9_types.aln", xatP9TypesSrc())
 	bp1 := xatPathJoin(td, "p9_o1_elf")
 	bp2 := xatPathJoin(td, "p9_o2_elf")
 	expOut := "(42 198 5 42 33 (0 10 10 2 2 3 3 4 4 5 5 6 6) 9003000 (t nil t 11 22 33) 10 (98 101 101 98) (t t t t t t nil) 69 7 9 nil (6 11 6 48 8) 42 77 31 25 (9 3 18 2 nil t nil 12 21 31 42) ((6 3 4 0 3 4 4 2 3) (98 30 4 99 3 22 33) (4 40 t nil 3 88 99 1) (\"55\" \"3.0\" \"ok\" \"bcde\" \"abcdef\") (foo bcd bar) (3 123 55) (\"\" \"x\" \"ab\" \"abcd\") (\"bcd\" 97)) (bcd \"bcd\" 77) ((4 67 \"2\" dynsym 42 2 4 \"abc\") (3 20 \"1\" dynsym 42 1 3 \"abc\") (3 33 \"2\" dynsym 42 2 3 \"abc\") (4 98 \"0\" dynsym 42 1 4 \"abc\")))"
-	writeFile(lp, xatP9TypesSrc())
 	ce1 := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase9 -O1")
 	ce2 := xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase9 -O2")
-	ce := xatFirstErr([]any{ce1, ce2})
-	if (!(ce == nil)) {
-		return ce
-	} else {
-		eBin := xatFirstErr(
-			[]any{
-				xatCheckLddStatic(bp1, "Phase9 -O1 ELF64"),
-				xatCheckObjdumpElf(bp1, "Phase9 -O1 ELF64"),
-				xatCheckLddStatic(bp2, "Phase9 -O2 ELF64"),
-				xatCheckObjdumpElf(bp2, "Phase9 -O2 ELF64"),
-			},
-		)
-		if (!(eBin == nil)) {
-			return eBin
-		} else {
-			ok1, out1, err1 := xatExecCheck([]any{bp1, "--call", "p9-run-all"}, "", "Phase9 -O1 run")
-			if (ok1 == nil) {
-				return out1
-			} else {
-				ok2, out2, err2 := xatExecCheck([]any{bp2, "--call", "p9-run-all"}, "", "Phase9 -O2 run")
-				if (ok2 == nil) {
-					return out2
-				} else {
-					s1 := xatTrim(out1)
-					s2 := xatTrim(out2)
-					if (!(alEqual(s1, expOut))) {
-						return alCat("Phase9 -O1 expected mismatch:\n  GOT=", s1, "\n  EXP=", expOut)
-					} else if (!(alEqual(s1, s2))) {
-						return alCat("Phase9 -O1 vs -O2 parity mismatch:\n  O1=", s1, "\n  O2=", s2)
-					} else {
-						ok1g, out1g, err1g := xatExecCheck([]any{bp1, "--gc-size", "65536", "--call", "p9-run-all"}, "", "Phase9 -O1 GC64K")
-						if ((ok1g == nil) || (!(alEqual(xatTrim(out1g), s1)))) {
-							return alCat("Phase9 -O1 GC64K mismatch: ", out1g)
-						} else {
-							ok2g, out2g, err2g := xatExecCheck(
-	[]any{bp2, "--gc-size", "65536", "--gc-stats", "--call", "p9-run-all"},
-	"",
-	"Phase9 -O2 GC64K",
-)
-							if ((ok2g == nil) || (!(alEqual(xatTrim(out2g), s1)))) {
-								return alCat("Phase9 -O2 GC64K mismatch: ", out2g)
-							} else {
-								eTerr := alOr(
-									xatCheckP9TypeErrs(comp, td, xatP9ErrCases()),
-									func() any {
-										return xatSecTypesRun(cfg, td)
-									},
-								)
-								if (!(eTerr == nil)) {
-									return eTerr
+	return alOr(
+		xatFirstErr([]any{ce1, ce2}),
+		func() any {
+			return alOr(
+				xatFirstErr(
+					[]any{
+						xatCheckLddStatic(bp1, "Phase9 -O1 ELF64"),
+						xatCheckObjdumpElf(bp1, "Phase9 -O1 ELF64"),
+						xatCheckLddStatic(bp2, "Phase9 -O2 ELF64"),
+						xatCheckObjdumpElf(bp2, "Phase9 -O2 ELF64"),
+					},
+				),
+				func() any {
+					return xatBindOk(
+						ok1(out1, err1),
+						xatExecCheck([]any{bp1, "--call", "p9-run-all"}, "", "Phase9 -O1 run"),
+						xatBindOk(
+							ok2(out2, err2),
+							xatExecCheck([]any{bp2, "--call", "p9-run-all"}, "", "Phase9 -O2 run"),
+							func() any {
+								s1 := xatTrim(out1)
+								s2 := xatTrim(out2)
+								if (!(alEqual(s1, expOut))) {
+									return alCat("Phase9 -O1 expected mismatch:\n  GOT=", s1, "\n  EXP=", expOut)
+								} else if (!(alEqual(s1, s2))) {
+									return alCat("Phase9 -O1 vs -O2 parity mismatch:\n  O1=", s1, "\n  O2=", s2)
 								} else {
-									gcN := xatExtractIntAfter(err2g, "GC_COLLECTIONS=")
-									ms := xatMsSince(t0)
-									print(alCat("  [PASS] Phase 9 (", alStr(ms), " ms): ", "gradual types + unboxed f64 + vec(0..6) + struct->vec + ", "-O1 == -O2 == GC64K(", alStr(gcN), ") + 4x Type error OK"))
-									return nil
+									ok1g, out1g, err1g := xatExecCheck([]any{bp1, "--gc-size", "65536", "--call", "p9-run-all"}, "", "Phase9 -O1 GC64K")
+									if ((ok1g == nil) || (!(alEqual(xatTrim(out1g), s1)))) {
+										return alCat("Phase9 -O1 GC64K mismatch: ", out1g)
+									} else {
+										ok2g, out2g, err2g := xatExecCheck(
+								[]any{bp2, "--gc-size", "65536", "--gc-stats", "--call", "p9-run-all"},
+								"",
+								"Phase9 -O2 GC64K",
+							)
+										if ((ok2g == nil) || (!(alEqual(xatTrim(out2g), s1)))) {
+											return alCat("Phase9 -O2 GC64K mismatch: ", out2g)
+										} else {
+											return alOr(
+												xatCheckP9TypeErrs(comp, td, xatP9ErrCases()),
+												func() any {
+													return alOr(
+														xatSecTypesRun(cfg, td),
+														func() any {
+															return func() any {
+																gcN := xatExtractIntAfter(err2g, "GC_COLLECTIONS=")
+																ms := xatMsSince(t0)
+																print(alCat("  [PASS] Phase 9 (", alStr(ms), " ms): ", "gradual types + unboxed f64 + vec(0..6) + struct->vec + ", "-O1 == -O2 == GC64K(", alStr(gcN), ") + 4x Type error OK"))
+																return nil
+															}()
+														},
+													)
+												},
+											)
+										}
+									}
 								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
+							}(),
+						),
+					)
+				},
+			)
+		},
+	)
 }
 
 // Return an opaque `(def hide (x) ...)` helper that defeats constant folding so runtime tag/bounds checks execute.
@@ -7817,16 +7920,16 @@ func xatSecRunBad(bin any, cases any, idx any, label any) any {
 		return nil
 	} else {
 		c := alHead(cases)
-		e := xatExpectFailTokens(
-			[]any{bin, "--call", alCat("s", alStr(idx))},
-			[]any{nth(2, c)},
-			alCat(label, " ", alHead(c)),
+		return alOr(
+			xatExpectFailTokens(
+				[]any{bin, "--call", alCat("s", alStr(idx))},
+				[]any{nth(2, c)},
+				alCat(label, " ", alHead(c)),
+			),
+			func() any {
+				return xatSecRunBad(bin, alTail(cases), alWrap((idx + 1)), label)
+			},
 		)
-		if (e == nil) {
-			return xatSecRunBad(bin, alTail(cases), alWrap((idx + 1)), label)
-		} else {
-			return e
-		}
 	}
 }
 
@@ -7880,48 +7983,50 @@ func xatSecCompile(dm any, comp any, td any, tag any, src any, o2 any) (any, any
 func xatSecD1One(dm any, comp any, td any, o2 any) any {
 	label := func() any { if alTruthy(o2) { return "SecD1 -O2" }; return "SecD1 -O1" }()
 	cases := xatSecD1BadCases()
-	e, bp := xatSecCompile(
-	dm,
-	comp,
-	td,
-	func() any { if alTruthy(o2) { return "d1o2" }; return "d1o1" }(),
-	alCat(xatSecHide(), xatSecFnDefs(cases, 0, nil), "\n"),
-	o2,
-)
-	if (!(e == nil)) {
-		return e
-	} else {
-		r := xatSecRunBad(bp, cases, 0, label)
-		xatSafeUnlink(bp)
-		return r
-	}
+	return xatBindErr(
+		e(bp),
+		xatSecCompile(
+			dm,
+			comp,
+			td,
+			func() any { if alTruthy(o2) { return "d1o2" }; return "d1o1" }(),
+			alCat(xatSecHide(), xatSecFnDefs(cases, 0, nil), "\n"),
+			o2,
+		),
+		func() any {
+			r := xatSecRunBad(bp, cases, 0, label)
+			xatSafeUnlink(bp)
+			return r
+		}(),
+	)
 }
 
 // Compile and verify the D1 valid-string fixture matches expected output under normal and 64KB GC.
 // !caps: (!fs !net !exec)
 func xatSecD1OkOne(dm any, comp any, td any, o2 any, exp any) any {
-	e, bp := xatSecCompile(
-	dm,
-	comp,
-	td,
-	func() any { if alTruthy(o2) { return "d1ko2" }; return "d1ko1" }(),
-	xatSecOkSrc(),
-	o2,
-)
-	if (!(e == nil)) {
-		return e
-	} else {
-		got := xatSecRun1(bp, "ok1", nil)
-		gotg := xatSecRun1(bp, "ok1", true)
-		_u := xatSafeUnlink(bp)
-		if (!(alEqual(got, exp))) {
-			return alCat("SecD1 valid-string results ", func() any { if alTruthy(o2) { return "-O2" }; return "-O1" }(), " mismatch got=", got, " exp=", exp)
-		} else if (!(alEqual(gotg, exp))) {
-			return alCat("SecD1 valid-string results GC64K mismatch got=", gotg)
-		} else {
-			return nil
-		}
-	}
+	return xatBindErr(
+		e(bp),
+		xatSecCompile(
+			dm,
+			comp,
+			td,
+			func() any { if alTruthy(o2) { return "d1ko2" }; return "d1ko1" }(),
+			xatSecOkSrc(),
+			o2,
+		),
+		func() any {
+			got := xatSecRun1(bp, "ok1", nil)
+			gotg := xatSecRun1(bp, "ok1", true)
+			_u := xatSafeUnlink(bp)
+			if (!(alEqual(got, exp))) {
+				return alCat("SecD1 valid-string results ", func() any { if alTruthy(o2) { return "-O2" }; return "-O1" }(), " mismatch got=", got, " exp=", exp)
+			} else if (!(alEqual(gotg, exp))) {
+				return alCat("SecD1 valid-string results GC64K mismatch got=", gotg)
+			} else {
+				return nil
+			}
+		}(),
+	)
 }
 
 // D2 -- unbound variables
@@ -7958,9 +8063,8 @@ func xatSecD2BadLoop(dm any, comp any, td any, cases any, names any, idx any) an
 		return nil
 	} else {
 		c := alHead(cases)
-		lp := xatPathJoin(td, alCat("sec_unb", alStr(idx), ".aln"))
+		lp := xatPutFile(td, alCat("sec_unb", alStr(idx), ".aln"), nth(1, c))
 		bp := xatPathJoin(td, alCat("sec_unb", alStr(idx), "_elf"))
-		writeFile(lp, nth(1, c))
 		e2 := xatDmExpectFailTokens(
 			dm,
 			comp,
@@ -7979,12 +8083,12 @@ func xatSecD2BadLoop(dm any, comp any, td any, cases any, names any, idx any) an
 			[]any{alCat("Unbound variable: ", alHead(names))},
 			alCat("SecD2 -O2 ", alHead(c)),
 		)
-		e := xatFirstErr([]any{e2, e3})
-		if (e == nil) {
-			return xatSecD2BadLoop(dm, comp, td, alTail(cases), alTail(names), alWrap((idx + 1)))
-		} else {
-			return e
-		}
+		return alOr(
+			xatFirstErr([]any{e2, e3}),
+			func() any {
+				return xatSecD2BadLoop(dm, comp, td, alTail(cases), alTail(names), alWrap((idx + 1)))
+			},
+		)
 	}
 }
 
@@ -8009,76 +8113,70 @@ func xatSecD2PureRejLoop(dm any, comp any, td any, cases any, o2 any) any {
 		return nil
 	} else {
 		c := alHead(cases)
-		lp := xatPathJoin(td, alCat("sec_prej_", alHead(c), ".aln"))
+		lp := xatPutFile(td, alCat("sec_prej_", alHead(c), ".aln"), nth(1, c))
 		bp := xatPathJoin(td, alCat("sec_prej_", alHead(c), "_elf"))
-		writeFile(lp, nth(1, c))
-		e := xatDmExpectFailTokens(
-			dm,
-			comp,
-			lp,
-			bp,
-			o2,
-			[]any{"Pure error"},
-			alCat("SecD2 pure-reject ", alHead(c), func() any { if alTruthy(o2) { return " -O2" }; return " -O1" }()),
+		return alOr(
+			xatDmExpectFailTokens(
+				dm,
+				comp,
+				lp,
+				bp,
+				o2,
+				[]any{"Pure error"},
+				alCat("SecD2 pure-reject ", alHead(c), func() any { if alTruthy(o2) { return " -O2" }; return " -O1" }()),
+			),
+			func() any {
+				return xatSecD2PureRejLoop(dm, comp, td, alTail(cases), o2)
+			},
 		)
-		if (e == nil) {
-			return xatSecD2PureRejLoop(dm, comp, td, alTail(cases), o2)
-		} else {
-			return e
-		}
 	}
 }
 
 // Verify D2 positive forward-reference/mutual-recursion execution and pure-mode rejects at -O1 or -O2.
 // !caps: (!fs !net !exec)
 func xatSecD2OkOne(dm any, comp any, td any, o2 any) any {
-	e, bp := xatSecCompile(
-	dm,
-	comp,
-	td,
-	func() any { if alTruthy(o2) { return "d2o2" }; return "d2o1" }(),
-	xatSecD2OkSrc(),
-	o2,
-)
-	if (!(e == nil)) {
-		return e
-	} else {
-		got := xatSecRun1(bp, "sec-ok", nil)
-		_u := xatSafeUnlink(bp)
-		if (!(alEqual(got, "rc=0 out=(11 41 t 11 b c) err="))) {
-			return alCat("SecD2 valid forward refs/mutual-rec ", func() any { if alTruthy(o2) { return "-O2" }; return "-O1" }(), " got ", got)
-		} else {
-			return xatSecD2PureRejLoop(dm, comp, td, xatSecD2PureRejSrc(), o2)
-		}
-	}
+	return xatBindErr(
+		e(bp),
+		xatSecCompile(
+			dm,
+			comp,
+			td,
+			func() any { if alTruthy(o2) { return "d2o2" }; return "d2o1" }(),
+			xatSecD2OkSrc(),
+			o2,
+		),
+		func() any {
+			got := xatSecRun1(bp, "sec-ok", nil)
+			_u := xatSafeUnlink(bp)
+			if (!(alEqual(got, "rc=0 out=(11 41 t 11 b c) err="))) {
+				return alCat("SecD2 valid forward refs/mutual-rec ", func() any { if alTruthy(o2) { return "-O2" }; return "-O1" }(), " got ", got)
+			} else {
+				return xatSecD2PureRejLoop(dm, comp, td, xatSecD2PureRejSrc(), o2)
+			}
+		}(),
+	)
 }
 
 // Verify unbound variables and D1 string tag errors inside `xa-jit-sandbox` return clean error vectors.
 // !caps: (!fs !exec)
 func xatSecD2Sandbox(comp any, td any) any {
-	lp := xatPathJoin(td, "sec_sbx.aln")
-	writeFile(
-		lp,
+	lp := xatPutFile(
+		td,
+		"sec_sbx.aln",
 		"(def p1 () !jit (xa-jit-sandbox '((def f (x) (string-length undefined-zzz))) \"f\" (list 9) \"none\" 1048576 100000))\n(def p2 () !jit (xa-jit-sandbox '((def h (x) (car (cdr (list 0 x)))) (def f (x) (string-length (h 1000)))) \"f\" (list 9) \"none\" 1048576 100000))\n(def p3 () !jit (xa-jit-sandbox '((def h (x) (car (cdr (list 0 x)))) (def f (x) (cat \"\" (h 'some-symbol-name)))) \"f\" (list 9) \"none\" 1048576 100000))\n",
 	)
-	return xatFirstErr(
-		[]any{
-			xatExpectOkTokens(
-				[]any{comp, "--jit-aln", lp, "--call", "p1"},
-				[]any{"Unbound variable: undefined-zzz"},
-				"SecD2 sandbox unbound",
-			),
-			xatExpectOkTokens(
-				[]any{comp, "--jit-aln", lp, "--call", "p2"},
-				[]any{"Expected string"},
-				"SecD1 sandbox string-length(fixnum)",
-			),
-			xatExpectOkTokens(
-				[]any{comp, "--jit-aln", lp, "--call", "p3"},
-				[]any{"Expected string"},
-				"SecD1 sandbox cat(symbol)",
-			),
-		},
+	return xatChecks(
+		_ok(
+			comp("--jit-aln", lp, "--call", "p1"),
+			("Unbound variable: undefined-zzz")(),
+			"SecD2 sandbox unbound",
+		),
+		_ok(
+			comp("--jit-aln", lp, "--call", "p2"),
+			("Expected string")(),
+			"SecD1 sandbox string-length(fixnum)",
+		),
+		_ok(comp("--jit-aln", lp, "--call", "p3"), ("Expected string")(), "SecD1 sandbox cat(symbol)"),
 	)
 }
 
@@ -8088,13 +8186,11 @@ func xatSecD2Xao(linker any, comp any, td any) any {
 	if ((linker == nil) || alEqual(linker, "") || (xatStatExists(linker) == nil)) {
 		return nil
 	} else {
-		xa := xatPathJoin(td, "sec_xa.aln")
-		xb := xatPathJoin(td, "sec_xb.aln")
+		xa := xatPutFile(td, "sec_xa.aln", "(defun counter () 5)\n")
+		xb := xatPutFile(td, "sec_xb.aln", "(defun xa-cli-main () (counter))\n")
 		xm := xatPathJoin(td, "sec_xao.manifest")
 		xc := xatPathJoin(td, "sec_xao_cache")
 		xe := xatPathJoin(td, "sec_xao_elf")
-		writeFile(xa, "(defun counter () 5)\n")
-		writeFile(xb, "(defun xa-cli-main () (counter))\n")
 		writeFile(xm, alCat(xa, "\n", xb, "\n"))
 		okRes := sysExec(
 			[]any{linker, "--manifest", xm, "--out-elf", xe, "--compiler", comp, "--cache-dir", xc},
@@ -8237,21 +8333,22 @@ func xatSecD3Cmp(b1 any, b2 any, cases any, idx any) any {
 // !caps: (!fs !net !exec)
 func xatSecParCaps(dm any, comp any, td any, tag any, prefix any, forceCaps any, cases any) any {
 	src := alCat(prefix, xatSecFnDefsCaps(cases, 0, forceCaps, nil), "\n")
-	e1, b1 := xatSecCompile(dm, comp, td, alCat(tag, "o1"), src, nil)
-	if (!(e1 == nil)) {
-		return e1
-	} else {
-		e2, b2 := xatSecCompile(dm, comp, td, alCat(tag, "o2"), src, true)
-		if (!(e2 == nil)) {
-			xatSafeUnlink(b1)
-			return e2
-		} else {
-			r := xatSecD3Cmp(b1, b2, cases, 0)
-			xatSafeUnlink(b1)
-			xatSafeUnlink(b2)
-			return r
-		}
-	}
+	return xatBindErr(
+		e1(b1),
+		xatSecCompile(dm, comp, td, alCat(tag, "o1"), src, nil),
+		func() any {
+			e2, b2 := xatSecCompile(dm, comp, td, alCat(tag, "o2"), src, true)
+			if (!(e2 == nil)) {
+				xatSafeUnlink(b1)
+				return e2
+			} else {
+				r := xatSecD3Cmp(b1, b2, cases, 0)
+				xatSafeUnlink(b1)
+				xatSafeUnlink(b2)
+				return r
+			}
+		}(),
+	)
 }
 
 // Compile a parity case list at -O1 and -O2 with inferred capabilities and run differential comparison.
@@ -8496,36 +8593,35 @@ func xatSecArLoop(dm any, comp any, td any, cases any, idx any) any {
 		return nil
 	} else {
 		c := alHead(cases)
-		lp := xatPathJoin(td, alCat("sec_ar", alStr(idx), ".aln"))
+		lp := xatPutFile(td, alCat("sec_ar", alStr(idx), ".aln"), nth(1, c))
 		bp := xatPathJoin(td, alCat("sec_ar", alStr(idx), "_elf"))
-		writeFile(lp, nth(1, c))
-		e := xatFirstErr(
-			[]any{
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					lp,
-					bp,
-					nil,
-					[]any{nth(2, c)},
-					alCat("SecArity -O1 ", alHead(c)),
-				),
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					lp,
-					bp,
-					true,
-					[]any{nth(2, c)},
-					alCat("SecArity -O2 ", alHead(c)),
-				),
+		return alOr(
+			xatFirstErr(
+				[]any{
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						lp,
+						bp,
+						nil,
+						[]any{nth(2, c)},
+						alCat("SecArity -O1 ", alHead(c)),
+					),
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						lp,
+						bp,
+						true,
+						[]any{nth(2, c)},
+						alCat("SecArity -O2 ", alHead(c)),
+					),
+				},
+			),
+			func() any {
+				return xatSecArLoop(dm, comp, td, alTail(cases), alWrap((idx + 1)))
 			},
 		)
-		if (e == nil) {
-			return xatSecArLoop(dm, comp, td, alTail(cases), alWrap((idx + 1)))
-		} else {
-			return e
-		}
 	}
 }
 
@@ -8553,29 +8649,23 @@ func xatSecArOk(dm any, comp any, td any) any {
 // sandbox / JIT: compile-time arity errors come back as #(err ...) with the host alive
 // !caps: (!fs !exec)
 func xatSecArSandbox(comp any, td any) any {
-	lp := xatPathJoin(td, "sec_ar_sbx.aln")
-	writeFile(
-		lp,
+	lp := xatPutFile(
+		td,
+		"sec_ar_sbx.aln",
 		"(def p1 () !jit (xa-jit-sandbox '((def f (x) (cons 1))) \"f\" (list 9) \"none\" 1048576 100000))\n(def p2 () !jit (xa-jit-sandbox '((def g (a b) (list a b)) (def f (x) (g 1))) \"f\" (list 9) \"none\" 1048576 100000))\n(def p3 () !jit (xa-jit-sandbox '((def f (x y) (list x y))) \"f\" (list 9) \"none\" 1048576 100000))\n",
 	)
-	return xatFirstErr(
-		[]any{
-			xatExpectOkTokens(
-				[]any{comp, "--jit-aln", lp, "--call", "p1"},
-				[]any{"Arity mismatch: cons expects 2 arguments, got 1"},
-				"SecArity sandbox builtin",
-			),
-			xatExpectOkTokens(
-				[]any{comp, "--jit-aln", lp, "--call", "p2"},
-				[]any{"Arity mismatch: g expects 2 arguments, got 1"},
-				"SecArity sandbox user fn",
-			),
-			xatExpectOkTokens(
-				[]any{comp, "--jit-aln", lp, "--call", "p3"},
-				[]any{"Arity mismatch"},
-				"SecArity sandbox entry arity",
-			),
-		},
+	return xatChecks(
+		_ok(
+			comp("--jit-aln", lp, "--call", "p1"),
+			("Arity mismatch: cons expects 2 arguments, got 1")(),
+			"SecArity sandbox builtin",
+		),
+		_ok(
+			comp("--jit-aln", lp, "--call", "p2"),
+			("Arity mismatch: g expects 2 arguments, got 1")(),
+			"SecArity sandbox user fn",
+		),
+		_ok(comp("--jit-aln", lp, "--call", "p3"), ("Arity mismatch")(), "SecArity sandbox entry arity"),
 	)
 }
 
@@ -8585,12 +8675,10 @@ func xatSecArXao(linker any, comp any, td any) any {
 	if ((linker == nil) || alEqual(linker, "") || (xatStatExists(linker) == nil)) {
 		return nil
 	} else {
-		xa := xatPathJoin(td, "sec_axa.aln")
-		xb := xatPathJoin(td, "sec_axb.aln")
+		xa := xatPutFile(td, "sec_axa.aln", "(defun fa (a b) (list a b))\n")
+		xb := xatPutFile(td, "sec_axb.aln", "(defun xa-cli-main () (length (fa 1)))\n")
 		xm := xatPathJoin(td, "sec_ax.manifest")
 		xc := xatPathJoin(td, "sec_ax_cache")
-		writeFile(xa, "(defun fa (a b) (list a b))\n")
-		writeFile(xb, "(defun xa-cli-main () (length (fa 1)))\n")
 		writeFile(xm, alCat(xa, "\n", xb, "\n"))
 		return alOr(
 			xatExpectFailTokens(
@@ -8882,8 +8970,6 @@ func xatSecXaoAuth(linker any, comp any, td any) any {
 		pb := xatPathJoin(root, "b")
 		ca := xatPathJoin(root, "cache_a")
 		cb := xatPathJoin(root, "cache_b")
-		sa := xatPathJoin(pa, "sec_pz.aln")
-		sb := xatPathJoin(pb, "sec_pz.aln")
 		ma := xatPathJoin(pa, "m")
 		mb := xatPathJoin(pb, "m")
 		mk := sysExec(
@@ -8896,8 +8982,8 @@ func xatSecXaoAuth(linker any, comp any, td any) any {
 			},
 			"",
 		)
-		writeFile(sa, "(defun xa-cli-main () 7)\n")
-		writeFile(sb, "(defun xa-cli-main () 99)\n")
+		sa := xatPutFile(pa, "sec_pz.aln", "(defun xa-cli-main () 7)\n")
+		sb := xatPutFile(pb, "sec_pz.aln", "(defun xa-cli-main () 99)\n")
 		writeFile(ma, alCat(sa, "\n"))
 		writeFile(mb, alCat(sb, "\n"))
 		return alOr(
@@ -9191,20 +9277,20 @@ func xatSecShUdefLoop(dm any, comp any, td any, entries any) any {
 		if (alEqual(name, "list") || alEqual(name, "vec")) {
 			return xatSecShUdefLoop(dm, comp, td, alTail(entries))
 		} else {
-			e := xatSecParCaps(
-				dm,
-				comp,
-				td,
-				alCat("su", name),
-				alCat("(def ", name, " (", xatSecShPlist(k, 0, nil), ") (error \"USHAD\"))\n"),
-				"",
-				xatSecShUdefCases(name, exprs, nil),
+			return alOr(
+				xatSecParCaps(
+					dm,
+					comp,
+					td,
+					alCat("su", name),
+					alCat("(def ", name, " (", xatSecShPlist(k, 0, nil), ") (error \"USHAD\"))\n"),
+					"",
+					xatSecShUdefCases(name, exprs, nil),
+				),
+				func() any {
+					return xatSecShUdefLoop(dm, comp, td, alTail(entries))
+				},
 			)
-			if (e == nil) {
-				return xatSecShUdefLoop(dm, comp, td, alTail(entries))
-			} else {
-				return e
-			}
 		}
 	}
 }
@@ -9259,37 +9345,38 @@ func xatDiffSnippet(a any, b any) any {
 func xatSecShRunBatch(dm any, comp any, td any, pdefs any, cases any) any {
 	nc := xatListLen(cases)
 	src := alCat(pdefs, xatSecFnDefsCaps(cases, 0, "", nil), "\n", xatSecShDriverCalls(0, nc, nil))
-	e1, b1 := xatSecCompile(dm, comp, td, "sh_allo1", src, nil)
-	if (!(e1 == nil)) {
-		return e1
-	} else {
-		e2, b2 := xatSecCompile(dm, comp, td, "sh_allo2", src, true)
-		if (!(e2 == nil)) {
-			xatSafeUnlink(b1)
-			return e2
-		} else {
-			r1 := xatSecRun1(b1, "sh-run-all", nil)
-			r2 := xatSecRun1(b2, "sh-run-all", nil)
-			r2g := xatSecRun1(b2, "sh-run-all", true)
-			_u1 := xatSafeUnlink(b1)
-			_u2 := xatSafeUnlink(b2)
-			nbs := xatCountSubLoop(r1, "B\nS\n", 0, 4, 0)
-			if (!(alEqual(r1, r2))) {
-				return alCat("SecShadow -O1 != -O2: ", xatDiffSnippet(r1, r2))
-			} else if (!(alEqual(r1, r2g))) {
-				return alCat("SecShadow -O1 != -O2 GC64K: ", xatDiffSnippet(r1, r2g))
-			} else if ((!(alTruthy(xatStartswith(r1, "rc=0 out=B\nS\n")))) ||
-				(!(alTruthy(xatEndswith(r1, " err=")))) ||
-				(!(nbs == nc)) ||
-				alTruthy(xatContains(r1, "B\nB\n")) ||
-				alTruthy(xatContains(r1, "B\n("))) {
-				nl := alLen(r1)
-				return alCat("SecShadow binder case mismatch (expected ", alStr(nc), " B/S pairs, got ", alStr(nbs), "): tail=", alSub(r1, func() any { if (nl > 240) { return alWrap((nl - 240)) }; return 0 }(), nl))
+	return xatBindErr(
+		e1(b1),
+		xatSecCompile(dm, comp, td, "sh_allo1", src, nil),
+		func() any {
+			e2, b2 := xatSecCompile(dm, comp, td, "sh_allo2", src, true)
+			if (!(e2 == nil)) {
+				xatSafeUnlink(b1)
+				return e2
 			} else {
-				return nil
+				r1 := xatSecRun1(b1, "sh-run-all", nil)
+				r2 := xatSecRun1(b2, "sh-run-all", nil)
+				r2g := xatSecRun1(b2, "sh-run-all", true)
+				_u1 := xatSafeUnlink(b1)
+				_u2 := xatSafeUnlink(b2)
+				nbs := xatCountSubLoop(r1, "B\nS\n", 0, 4, 0)
+				if (!(alEqual(r1, r2))) {
+					return alCat("SecShadow -O1 != -O2: ", xatDiffSnippet(r1, r2))
+				} else if (!(alEqual(r1, r2g))) {
+					return alCat("SecShadow -O1 != -O2 GC64K: ", xatDiffSnippet(r1, r2g))
+				} else if ((!(alTruthy(xatStartswith(r1, "rc=0 out=B\nS\n")))) ||
+					(!(alTruthy(xatEndswith(r1, " err=")))) ||
+					(!(nbs == nc)) ||
+					alTruthy(xatContains(r1, "B\nB\n")) ||
+					alTruthy(xatContains(r1, "B\n("))) {
+					nl := alLen(r1)
+					return alCat("SecShadow binder case mismatch (expected ", alStr(nc), " B/S pairs, got ", alStr(nbs), "): tail=", alSub(r1, func() any { if (nl > 240) { return alWrap((nl - 240)) }; return 0 }(), nl))
+				} else {
+					return nil
+				}
 			}
-		}
-	}
+		}(),
+	)
 }
 
 // Entry point for the Phase 9 -O2 builtin-shadowing parity suite.
@@ -9352,26 +9439,24 @@ func xatSecCapNoFiles(dir any, label any) any {
 // !caps: (!fs !exec)
 func xatSecCapOne(cli any, td any, flags any, tag any) any {
 	dir := xatPathJoin(td, alCat("capd_", tag))
-	src := xatPathJoin(td, alCat("cap_", tag, ".aln"))
 	bin := xatPathJoin(td, alCat("cap_", tag, "_elf"))
 	label := alCat("SecCap ", tag)
 	_m := sysMkdir(dir)
-	writeFile(src, xatSecCapSrc(dir))
-	ok, out, err := xatExecCheck(
-	append([]any{cli, "--file", src, "--caps", "none"}, append(flags, []any{"--out-elf", bin})),
-	"",
-	label,
-)
-	if (ok == nil) {
-		return out
-	} else {
-		return alOr(
+	src := xatPutFile(td, alCat("cap_", tag, ".aln"), xatSecCapSrc(dir))
+	return xatBindOk(
+		ok(out, err),
+		xatExecCheck(
+			append([]any{cli, "--file", src, "--caps", "none"}, append(flags, []any{"--out-elf", bin})),
+			"",
+			label,
+		),
+		alOr(
 			xatSecCapRunFns(bin, xatSecCapFns(), label),
 			func() any {
 				return xatSecCapNoFiles(dir, label)
 			},
-		)
-	}
+		),
+	)
 }
 
 // Verify the warm compile daemon enforces `--caps none` identically at `-O2`.
@@ -9379,71 +9464,71 @@ func xatSecCapOne(cli any, td any, flags any, tag any) any {
 func xatSecCapDaemon(cli any, comp any, td any) any {
 	dir := xatPathJoin(td, "capd_dm")
 	ddir := xatPathJoin(td, "sdd")
-	src := xatPathJoin(td, "cap_dm.aln")
 	bin := xatPathJoin(td, "cap_dm_elf")
 	_m := sysMkdir(dir)
 	_m2 := sysMkdir(ddir)
-	writeFile(src, xatSecCapSrc(dir))
-	eStart := xatExpectOkTokens(
-		[]any{cli, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"},
-		[]any{"\"ok\":true"},
-		"SecCap daemon-start",
-	)
-	if (!(eStart == nil)) {
-		return eStart
-	} else {
-		eRun := alOr(
-			xatExpectOkTokens(
-				[]any{
-					cli,
-					"--fast",
-					"--daemon-dir",
-					ddir,
-					"--file",
-					src,
-					"--caps",
-					"none",
-					"-O2",
-					"--bin",
-					bin,
-					"--json",
-				},
-				[]any{"\"ok\":true", "\"backend\":\"daemon\""},
-				"SecCap --fast -O2",
-			),
-			func() any {
-				return alOr(
-					xatSecCapRunFns(bin, xatSecCapFns(), "SecCap --fast -O2"),
+	src := xatPutFile(td, "cap_dm.aln", xatSecCapSrc(dir))
+	return alOr(
+		xatExpectOkTokens(
+			[]any{cli, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"},
+			[]any{"\"ok\":true"},
+			"SecCap daemon-start",
+		),
+		func() any {
+			return func() any {
+				eRun := alOr(
+					xatExpectOkTokens(
+						[]any{
+							cli,
+							"--fast",
+							"--daemon-dir",
+							ddir,
+							"--file",
+							src,
+							"--caps",
+							"none",
+							"-O2",
+							"--bin",
+							bin,
+							"--json",
+						},
+						[]any{"\"ok\":true", "\"backend\":\"daemon\""},
+						"SecCap --fast -O2",
+					),
 					func() any {
-						return xatSecCapNoFiles(dir, "SecCap --fast -O2")
+						return alOr(
+							xatSecCapRunFns(bin, xatSecCapFns(), "SecCap --fast -O2"),
+							func() any {
+								return xatSecCapNoFiles(dir, "SecCap --fast -O2")
+							},
+						)
 					},
 				)
-			},
-		)
-		eStop := xatExpectOkTokens(
-			[]any{cli, "--daemon-stop", "--daemon-dir", ddir, "--json"},
-			[]any{"\"ok\":true"},
-			"SecCap daemon-stop",
-		)
-		if (!(eRun == nil)) {
-			return eRun
-		} else {
-			return eStop
-		}
-	}
+				eStop := xatExpectOkTokens(
+					[]any{cli, "--daemon-stop", "--daemon-dir", ddir, "--json"},
+					[]any{"\"ok\":true"},
+					"SecCap daemon-stop",
+				)
+				if (!(eRun == nil)) {
+					return eRun
+				} else {
+					return eStop
+				}
+			}()
+		},
+	)
 }
 
 // Verify unannotated or disallowed `sys-exec` calls fail with `Capability error` at both -O1 and -O2.
 // !caps: (!fs !exec)
 func xatSecCapEvil(cli any, td any) any {
-	srcU := xatPathJoin(td, "cap_evil_unann.aln")
-	src := xatPathJoin(td, "cap_evil.aln")
-	bin := xatPathJoin(td, "cap_evil_elf")
-	writeFile(srcU, "(def evil () (sys-exec (list \"/bin/true\") \"\"))\n")
-	writeFile(
-		src,
+	srcU := xatPutFile(td, "cap_evil_unann.aln", "(def evil () (sys-exec (list \"/bin/true\") \"\"))\n")
+	src := xatPutFile(
+		td,
+		"cap_evil.aln",
 		"(def evil () !exec (sys-exec (list \"/bin/true\") \"\"))\n(def evil2 (f) (!exec !dyn) (let ((g sys-exec)) (g (list \"/bin/true\") \"\")))\n",
 	)
+	bin := xatPathJoin(td, "cap_evil_elf")
 	return alOr(
 		xatExpectFailTokens(
 			[]any{cli, "--file", srcU, "-O1", "--out-elf", bin},
@@ -9534,61 +9619,61 @@ func xatRtfixSandboxSrc() any {
 func xatRtfixDot(dm any, comp any, td any) any {
 	src := xatRtfixDotSrc()
 	lp := xatPathJoin(td, "rtfix_dot.aln")
-	e1, b1 := xatSecCompile(dm, comp, td, "rfd1", src, nil)
-	if (!(e1 == nil)) {
-		return e1
-	} else {
-		e2, b2 := xatSecCompile(dm, comp, td, "rfd2", src, true)
-		if (!(e2 == nil)) {
-			xatSafeUnlink(b1)
-			return e2
-		} else {
-			writeFile(lp, src)
-			r := xatFirstErr(
-				[]any{
-					xatCallOk(b1, "rf-dot-ext", xatRtfixDotExtExp(), "RtFix i32-vec-dot exact extremes -O1"),
-					xatCallOk(b2, "rf-dot-ext", xatRtfixDotExtExp(), "RtFix i32-vec-dot exact extremes -O2"),
-					xatCmdCallOk(
-						b1,
-						"--gc-size",
-						"65536",
-						"rf-dot-ext",
-						xatRtfixDotExtExp(),
-						"RtFix i32-vec-dot exact extremes GC64K",
-					),
-					xatCmdCallOk(
-						comp,
-						"--jit-aln",
-						lp,
-						"rf-dot-ext",
-						xatRtfixDotExtExp(),
-						"RtFix i32-vec-dot exact extremes JIT",
-					),
-					xatCallOk(b1, "rf-dot-fuzz", "0", "RtFix i32-vec-dot lengths 0..1025 vs exact reference -O1"),
-					xatCallOk(b2, "rf-dot-fuzz", "0", "RtFix i32-vec-dot lengths 0..1025 vs exact reference -O2"),
-					xatCmdCallOk(
-						b2,
-						"--gc-size",
-						"65536",
-						"rf-dot-fuzz",
-						"0",
-						"RtFix i32-vec-dot lengths 0..1025 GC64K",
-					),
-					xatCmdCallOk(comp, "--jit-aln", lp, "rf-dot-fuzz", "0", "RtFix i32-vec-dot lengths 0..1025 JIT"),
-				},
-			)
-			xatSafeUnlink(b1)
-			xatSafeUnlink(b2)
-			return r
-		}
-	}
+	return xatBindErr(
+		e1(b1),
+		xatSecCompile(dm, comp, td, "rfd1", src, nil),
+		func() any {
+			e2, b2 := xatSecCompile(dm, comp, td, "rfd2", src, true)
+			if (!(e2 == nil)) {
+				xatSafeUnlink(b1)
+				return e2
+			} else {
+				writeFile(lp, src)
+				r := xatFirstErr(
+					[]any{
+						xatCallOk(b1, "rf-dot-ext", xatRtfixDotExtExp(), "RtFix i32-vec-dot exact extremes -O1"),
+						xatCallOk(b2, "rf-dot-ext", xatRtfixDotExtExp(), "RtFix i32-vec-dot exact extremes -O2"),
+						xatCmdCallOk(
+							b1,
+							"--gc-size",
+							"65536",
+							"rf-dot-ext",
+							xatRtfixDotExtExp(),
+							"RtFix i32-vec-dot exact extremes GC64K",
+						),
+						xatCmdCallOk(
+							comp,
+							"--jit-aln",
+							lp,
+							"rf-dot-ext",
+							xatRtfixDotExtExp(),
+							"RtFix i32-vec-dot exact extremes JIT",
+						),
+						xatCallOk(b1, "rf-dot-fuzz", "0", "RtFix i32-vec-dot lengths 0..1025 vs exact reference -O1"),
+						xatCallOk(b2, "rf-dot-fuzz", "0", "RtFix i32-vec-dot lengths 0..1025 vs exact reference -O2"),
+						xatCmdCallOk(
+							b2,
+							"--gc-size",
+							"65536",
+							"rf-dot-fuzz",
+							"0",
+							"RtFix i32-vec-dot lengths 0..1025 GC64K",
+						),
+						xatCmdCallOk(comp, "--jit-aln", lp, "rf-dot-fuzz", "0", "RtFix i32-vec-dot lengths 0..1025 JIT"),
+					},
+				)
+				xatSafeUnlink(b1)
+				xatSafeUnlink(b2)
+				return r
+			}
+		}(),
+	)
 }
 
 // Verify `i32-vec-dot` fuel metering and exact BigInt output inside `xa-jit-sandbox`.
 // !caps: (!fs !exec)
 func xatRtfixDotSandbox(comp any, td any) any {
-	lp := xatPathJoin(td, "rtfix_dot_sb.aln")
-	writeFile(lp, xatRtfixSandboxSrc())
+	lp := xatPutFile(td, "rtfix_dot_sb.aln", xatRtfixSandboxSrc())
 	return xatFirstErr(
 		[]any{
 			xatCmdCallOk(
@@ -9646,39 +9731,40 @@ func xatRtfixApply(dm any, comp any, td any) any {
 	lp := xatPathJoin(td, "rtfix_apply.aln")
 	expBig := alCat("(5000050000 5000050003 t 100000 100000 7 8000 -2 10893 ", "2001000000000000000000000000 1031 t t 529938)")
 	expSmall := "(6 (1 2 3) 530965 1030)"
-	e1, b1 := xatSecCompile(dm, comp, td, "rfa1", src, nil)
-	if (!(e1 == nil)) {
-		return e1
-	} else {
-		e2, b2 := xatSecCompile(dm, comp, td, "rfa2", src, true)
-		if (!(e2 == nil)) {
-			xatSafeUnlink(b1)
-			return e2
-		} else {
-			writeFile(lp, src)
-			r := xatFirstErr(
-				[]any{
-					xatCallOk(b1, "rf-apply-big", expBig, "RtFix apply long lists -O1"),
-					xatCallOk(b2, "rf-apply-big", expBig, "RtFix apply long lists -O2"),
-					xatCmdCallOk(b1, "--gc-size", "65536", "rf-apply-big", expBig, "RtFix apply long lists GC64K"),
-					xatCmdCallOk(
-						b2,
-						"--gc-size",
-						"65536",
-						"rf-apply-big",
-						expBig,
-						"RtFix apply long lists -O2 GC64K",
-					),
-					xatCmdCallOk(comp, "--jit-aln", lp, "rf-apply-big", expBig, "RtFix apply long lists JIT"),
-					xatCallOk(b1, "rf-apply-small", expSmall, "RtFix apply short lists unchanged -O1"),
-					xatCallOk(b2, "rf-apply-small", expSmall, "RtFix apply short lists unchanged -O2"),
-				},
-			)
-			xatSafeUnlink(b1)
-			xatSafeUnlink(b2)
-			return r
-		}
-	}
+	return xatBindErr(
+		e1(b1),
+		xatSecCompile(dm, comp, td, "rfa1", src, nil),
+		func() any {
+			e2, b2 := xatSecCompile(dm, comp, td, "rfa2", src, true)
+			if (!(e2 == nil)) {
+				xatSafeUnlink(b1)
+				return e2
+			} else {
+				writeFile(lp, src)
+				r := xatFirstErr(
+					[]any{
+						xatCallOk(b1, "rf-apply-big", expBig, "RtFix apply long lists -O1"),
+						xatCallOk(b2, "rf-apply-big", expBig, "RtFix apply long lists -O2"),
+						xatCmdCallOk(b1, "--gc-size", "65536", "rf-apply-big", expBig, "RtFix apply long lists GC64K"),
+						xatCmdCallOk(
+							b2,
+							"--gc-size",
+							"65536",
+							"rf-apply-big",
+							expBig,
+							"RtFix apply long lists -O2 GC64K",
+						),
+						xatCmdCallOk(comp, "--jit-aln", lp, "rf-apply-big", expBig, "RtFix apply long lists JIT"),
+						xatCallOk(b1, "rf-apply-small", expSmall, "RtFix apply short lists unchanged -O1"),
+						xatCallOk(b2, "rf-apply-small", expSmall, "RtFix apply short lists unchanged -O2"),
+					},
+				)
+				xatSafeUnlink(b1)
+				xatSafeUnlink(b2)
+				return r
+			}
+		}(),
+	)
 }
 
 // Return shared helper defs (`hide`, `addi`, `Fvs`, `sq`, `rf-iota`) for runtime error-message tests.
@@ -9819,51 +9905,53 @@ func xatRtfixErrCases() any {
 // !caps: (!fs !net !exec)
 func xatRtfixErrsOne(dm any, comp any, td any, o2 any) any {
 	cases := xatRtfixErrCases()
-	e, bp := xatSecCompile(
-	dm,
-	comp,
-	td,
-	func() any { if alTruthy(o2) { return "rfe2" }; return "rfe1" }(),
-	alCat(xatRtfixPrefix(), xatSecFnDefs(cases, 0, nil), "\n"),
-	o2,
-)
-	if (!(e == nil)) {
-		return e
-	} else {
-		r := xatSecRunBad(
-			bp,
-			cases,
-			0,
-			func() any { if alTruthy(o2) { return "RtFix errors -O2" }; return "RtFix errors -O1" }(),
-		)
-		xatSafeUnlink(bp)
-		return r
-	}
+	return xatBindErr(
+		e(bp),
+		xatSecCompile(
+			dm,
+			comp,
+			td,
+			func() any { if alTruthy(o2) { return "rfe2" }; return "rfe1" }(),
+			alCat(xatRtfixPrefix(), xatSecFnDefs(cases, 0, nil), "\n"),
+			o2,
+		),
+		func() any {
+			r := xatSecRunBad(
+				bp,
+				cases,
+				0,
+				func() any { if alTruthy(o2) { return "RtFix errors -O2" }; return "RtFix errors -O1" }(),
+			)
+			xatSafeUnlink(bp)
+			return r
+		}(),
+	)
 }
 
 // Verify `xa-try` captures and returns the updated descriptive runtime error text.
 // !caps: (!fs !net !exec)
 func xatRtfixTry(dm any, comp any, td any) any {
-	e, bp := xatSecCompile(
-	dm,
-	comp,
-	td,
-	"rfe3",
-	alCat(xatSecHide(), "(def rf-try () !try (xa-try (lambda () (len (hide 5)))))\n"),
-	nil,
-)
-	if (!(e == nil)) {
-		return e
-	} else {
-		r := xatCallOk(
-			bp,
-			"rf-try",
-			"#(err \"len expects str, vec, map, slice, or list, got integer\\n\")",
-			"RtFix xa-try carries the new error text",
-		)
-		xatSafeUnlink(bp)
-		return r
-	}
+	return xatBindErr(
+		e(bp),
+		xatSecCompile(
+			dm,
+			comp,
+			td,
+			"rfe3",
+			alCat(xatSecHide(), "(def rf-try () !try (xa-try (lambda () (len (hide 5)))))\n"),
+			nil,
+		),
+		func() any {
+			r := xatCallOk(
+				bp,
+				"rf-try",
+				"#(err \"len expects str, vec, map, slice, or list, got integer\\n\")",
+				"RtFix xa-try carries the new error text",
+			)
+			xatSafeUnlink(bp)
+			return r
+		}(),
+	)
 }
 
 // Return the distinct `f64-vec` type fixture testing predicates, equality, actor send/recv, FBIP, `with-arena`, canonical `map-keys`, 20k AVX2, and GC torture.
@@ -9874,109 +9962,110 @@ func xatF64vSrc() any {
 // Compile and run all distinct-`f64-vec` checks (normal and GC64K) at -O1 or -O2.
 // !caps: (!fs !net !exec)
 func xatF64vOne(dm any, comp any, td any, o2 any) any {
-	e, bp := xatSecCompile(
-	dm,
-	comp,
-	td,
-	func() any { if alTruthy(o2) { return "fvt2" }; return "fvt1" }(),
-	xatF64vSrc(),
-	o2,
-)
-	if (!(e == nil)) {
-		return e
-	} else {
-		r := alOr(
-			xatCallOk(
-				bp,
-				"fvt-all",
-				"(nil t nil \"#<f64-vec:3>\" 3 t 7 \"2.0\" \"15.0\" \"6.0\")",
-				"f64-vec distinct type: predicates/print/equal/hash/at/put",
-			),
-			func() any {
-				return alOr(
-					xatCallOk(bp, "fvt-send", "(t nil \"6.0\")", "f64-vec send/recv round trip"),
-					func() any {
-						return alOr(
-							xatCallOk(bp, "fvt-fbip", "\"8994.0\"", "f64-vec FBIP set loop"),
-							func() any {
-								return alOr(
-									xatCmdCallOk(
-										bp,
-										"--gc-size",
-										"65536",
-										"fvt-arena",
-										"(338350 6 3)",
-										"f64-vec in with-arena GC64K (dot, escaping vec in pair)",
-									),
-									func() any {
-										return alOr(
-											xatCmdCallOk(
-												bp,
-												"--gc-size",
-												"65536",
-												"fvt-arena2",
-												"(10100 100)",
-												"f64-vec in with-arena GC64K (add, escaping vec in map)",
-											),
-											func() any {
-												return alOr(
-													xatCmdCallOk(
-														bp,
-														"--gc-size",
-														"65536",
-														"fvt-arena-reg",
-														"(42 16384 255)",
-														"with-arena dead callee-saved regs GC64K",
-													),
-													func() any {
-														return alOr(
-															xatCallOk(
-																bp,
-																"fvt-par20k",
-																"(20000 20000 40000 60000 120000 40000 100000 60000)",
-																"f64-vec 20k parallel AVX2+FBIP",
-															),
-															func() any {
-																return alOr(
-																	xatCmdCallOk(
-																		bp,
-																		"--gc-size",
-																		"65536",
-																		"fvt-par20k-ws",
-																		"(fvt_dyn_42 (20000 20000 40000 60000 120000 40000 100000 60000) (2 3 4))",
-																		"f64-vec 20k parallel AVX2 with weak sym + pmap GC64K",
-																	),
-																	func() any {
-																		return alOr(
-																			xatF64vKeys(bp),
-																			func() any {
-																				return alOr(
-																					xatCallOk(bp, "fvt-gc", "\"37520002500.0\"", "f64-vec GC torture O-tier"),
-																					func() any {
-																						return xatCmdCallOk(bp, "--gc-size", "65536", "fvt-gc", "\"37520002500.0\"", "f64-vec GC64K")
-																					},
-																				)
-																			},
-																		)
-																	},
-																)
-															},
-														)
-													},
-												)
-											},
-										)
-									},
-								)
-							},
-						)
-					},
-				)
-			},
-		)
-		xatSafeUnlink(bp)
-		return r
-	}
+	return xatBindErr(
+		e(bp),
+		xatSecCompile(
+			dm,
+			comp,
+			td,
+			func() any { if alTruthy(o2) { return "fvt2" }; return "fvt1" }(),
+			xatF64vSrc(),
+			o2,
+		),
+		func() any {
+			r := alOr(
+				xatCallOk(
+					bp,
+					"fvt-all",
+					"(nil t nil \"#<f64-vec:3>\" 3 t 7 \"2.0\" \"15.0\" \"6.0\")",
+					"f64-vec distinct type: predicates/print/equal/hash/at/put",
+				),
+				func() any {
+					return alOr(
+						xatCallOk(bp, "fvt-send", "(t nil \"6.0\")", "f64-vec send/recv round trip"),
+						func() any {
+							return alOr(
+								xatCallOk(bp, "fvt-fbip", "\"8994.0\"", "f64-vec FBIP set loop"),
+								func() any {
+									return alOr(
+										xatCmdCallOk(
+											bp,
+											"--gc-size",
+											"65536",
+											"fvt-arena",
+											"(338350 6 3)",
+											"f64-vec in with-arena GC64K (dot, escaping vec in pair)",
+										),
+										func() any {
+											return alOr(
+												xatCmdCallOk(
+													bp,
+													"--gc-size",
+													"65536",
+													"fvt-arena2",
+													"(10100 100)",
+													"f64-vec in with-arena GC64K (add, escaping vec in map)",
+												),
+												func() any {
+													return alOr(
+														xatCmdCallOk(
+															bp,
+															"--gc-size",
+															"65536",
+															"fvt-arena-reg",
+															"(42 16384 255)",
+															"with-arena dead callee-saved regs GC64K",
+														),
+														func() any {
+															return alOr(
+																xatCallOk(
+																	bp,
+																	"fvt-par20k",
+																	"(20000 20000 40000 60000 120000 40000 100000 60000)",
+																	"f64-vec 20k parallel AVX2+FBIP",
+																),
+																func() any {
+																	return alOr(
+																		xatCmdCallOk(
+																			bp,
+																			"--gc-size",
+																			"65536",
+																			"fvt-par20k-ws",
+																			"(fvt_dyn_42 (20000 20000 40000 60000 120000 40000 100000 60000) (2 3 4))",
+																			"f64-vec 20k parallel AVX2 with weak sym + pmap GC64K",
+																		),
+																		func() any {
+																			return alOr(
+																				xatF64vKeys(bp),
+																				func() any {
+																					return alOr(
+																						xatCallOk(bp, "fvt-gc", "\"37520002500.0\"", "f64-vec GC torture O-tier"),
+																						func() any {
+																							return xatCmdCallOk(bp, "--gc-size", "65536", "fvt-gc", "\"37520002500.0\"", "f64-vec GC64K")
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+			xatSafeUnlink(bp)
+			return r
+		}(),
+	)
 }
 
 // Verify `map-keys` over `f64-vec` keys (including empty, `-0.0`, `NaN`, and ties) is canonical across repeated runs.
@@ -10228,71 +10317,12 @@ func xatP10PerfSrc() any {
 
 // Phase 10A: compile and verify performance/TCO-reclaim fixture across -O1, -O2, GC64K, static `ldd`, and `objdump`.
 // !caps: (!io !fs !exec)
-func xatRunP10a(comp any, td any) (any, any) {
-	lp := xatPathJoin(td, "p10_perf.aln")
+func xatRunP10a(comp any, td any) any {
+	lp := xatPutFile(td, "p10_perf.aln", xatP10PerfSrc())
 	bp1 := xatPathJoin(td, "p10_o1_elf")
 	bp2 := xatPathJoin(td, "p10_o2_elf")
 	expOut := "((t 4 __struct_p10v3 1 2 3 t 9 2 t nil t \"#(__struct_p10v3 1.0 2.0 3.0)\" 1 2 3) 160000 30000 (t nil 4 25 10 4 10 55 4 3 99 t nil \"#<i64-vec:4>\") (110 300 30 10) (0 nil nil 2 t 10 20 nil nil) (\"alpha\" \"beta\" \"gamma\" \"delta\") (10 8 10 60))"
-	writeFile(lp, xatP10PerfSrc())
-	ce := xatFirstErr(
-		[]any{
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase10A -O1"),
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase10A -O2"),
-		},
-	)
-	if (!(ce == nil)) {
-		return ce, 0
-	} else {
-		eBin := xatFirstErr(
-			[]any{
-				xatCheckLddStatic(bp1, "Phase10A -O1 ELF64"),
-				xatCheckObjdumpElf(bp1, "Phase10A -O1 ELF64"),
-				xatCheckLddStatic(bp2, "Phase10A -O2 ELF64"),
-				xatCheckObjdumpElf(bp2, "Phase10A -O2 ELF64"),
-			},
-		)
-		if (!(eBin == nil)) {
-			return eBin, 0
-		} else {
-			ok1, out1, err1 := xatExecCheck([]any{bp1, "--call", "p10-run-all"}, "", "Phase10A -O1 run")
-			if (ok1 == nil) {
-				return out1, 0
-			} else {
-				ok2, out2, err2 := xatExecCheck([]any{bp2, "--call", "p10-run-all"}, "", "Phase10A -O2 run")
-				if (ok2 == nil) {
-					return out2, 0
-				} else {
-					s1 := xatTrim(out1)
-					s2 := xatTrim(out2)
-					if (!(alEqual(s1, expOut))) {
-						return alCat("Phase10A -O1 expected mismatch:\n  GOT=", s1, "\n  EXP=", expOut), 0
-					} else if (!(alEqual(s1, s2))) {
-						return alCat("Phase10A -O1 vs -O2 parity mismatch:\n  O1=", s1, "\n  O2=", s2), 0
-					} else {
-						ok1g, out1g, err1g := xatExecCheck(
-	[]any{bp1, "--gc-size", "65536", "--call", "p10-run-all"},
-	"",
-	"Phase10A -O1 GC64K",
-)
-						if ((ok1g == nil) || (!(alEqual(xatTrim(out1g), s1)))) {
-							return alCat("Phase10A -O1 GC64K mismatch: ", out1g), 0
-						} else {
-							ok2g, out2g, err2g := xatExecCheck(
-	[]any{bp2, "--gc-size", "65536", "--gc-stats", "--call", "p10-run-all"},
-	"",
-	"Phase10A -O2 GC64K",
-)
-							if ((ok2g == nil) || (!(alEqual(xatTrim(out2g), s1)))) {
-								return alCat("Phase10A -O2 GC64K mismatch: ", out2g), 0
-							} else {
-								return nil, xatExtractIntAfter(err2g, "GC_COLLECTIONS=")
-							}
-						}
-					}
-				}
-			}
-		}
-	}
+	return xatParityBins(comp, lp, bp1, bp2, "p10-run-all", expOut, "Phase10A")
 }
 
 // Assert a subprocess exits non-zero and its combined stdout+stderr contains all required tokens.
@@ -10335,187 +10365,177 @@ func xatExpectFailStdoutTokens(argv any, toks any, label any) any {
 // Assert a subprocess exits 0 and its stdout contains all required tokens.
 // !caps: !exec
 func xatExpectOkTokens(argv any, toks any, label any) any {
-	ok, out, err := xatExecCheck(argv, "", label)
-	if (ok == nil) {
-		return out
-	} else {
-		miss := xatCheckAllTokens(out, toks)
-		if (miss == nil) {
-			return nil
-		} else {
-			return alCat(label, " ", miss, " in stdout: ", xatTrunc(out, 200))
-		}
-	}
+	return xatBindOk(
+		ok(out, err),
+		xatExecCheck(argv, "", label),
+		func() any {
+			miss := xatCheckAllTokens(out, toks)
+			if (miss == nil) {
+				return nil
+			} else {
+				return alCat(label, " ", miss, " in stdout: ", xatTrunc(out, 200))
+			}
+		}(),
+	)
 }
 
 // Assert a subprocess exits 0 and its trimmed stdout matches an exact expected string.
 // !caps: !exec
 func xatExpectOkExact(argv any, exp any, label any) any {
-	ok, out, err := xatExecCheck(argv, "", label)
-	if (ok == nil) {
-		return out
-	} else {
-		got := xatTrim(out)
-		if alEqual(got, exp) {
-			return nil
-		} else {
-			return alCat(label, " mismatch got=", xatTrunc(got, 160), " exp=", exp)
-		}
-	}
+	return xatBindOk(
+		ok(out, err),
+		xatExecCheck(argv, "", label),
+		func() any {
+			got := xatTrim(out)
+			if alEqual(got, exp) {
+				return nil
+			} else {
+				return alCat(label, " mismatch got=", xatTrunc(got, 160), " exp=", exp)
+			}
+		}(),
+	)
 }
 
 // Phase 10B: verify `requires`/`ensures` contracts are stripped at `-O2` and enforced under `--check-contracts` (even if user shadows `error`).
 // !caps: (!fs !exec)
 func xatRunP10b(cliBin any, comp any, td any) any {
-	lp := xatPathJoin(td, "p10_contracts.aln")
 	bO2 := xatPathJoin(td, "p10_con_o2")
 	bChk := xatPathJoin(td, "p10_con_chk")
-	src := stringJoin(
-		[]any{
-			"(def error (message) -1)",
-			"(def clamp (x lo hi)",
-			"  (requires (<= lo hi))",
-			"  (ensures (and (>= result lo) (<= result hi)))",
-			"  (if (< x lo) lo (if (> x hi) hi x)))",
-			"(def bad-ens (x)",
-			"  (ensures (> result 100))",
-			"  (+ x 1))",
-		},
-		"\n",
+	lp := xatPutFile(
+		td,
+		"p10_contracts.aln",
+		stringJoin(
+			[]any{
+				"(def error (message) -1)",
+				"(def clamp (x lo hi)",
+				"  (requires (<= lo hi))",
+				"  (ensures (and (>= result lo) (<= result hi)))",
+				"  (if (< x lo) lo (if (> x hi) hi x)))",
+				"(def bad-ens (x)",
+				"  (ensures (> result 100))",
+				"  (+ x 1))",
+			},
+			"\n",
+		),
 	)
-	writeFile(lp, src)
-	return xatFirstErr(
-		[]any{
-			func() any {
-				ok1, out1, err1 := xatExecCheck(
-				[]any{cliBin, "--compiler", comp, "--file", lp, "-O2", "--bin", bO2},
-				"",
-				"Phase10B build -O2",
-			)
-				if alTruthy(ok1) {
-					return nil
-				} else {
-					return out1
-				}
-			}(),
-			xatExpectOkExact(
-				[]any{bO2, "--call", "clamp", "--args", "(5 1 10)"},
-				"5",
-				"Phase10B -O2 valid clamp",
-			),
-			xatExpectOkExact(
-				[]any{bO2, "--call", "clamp", "--args", "(5 10 1)"},
-				"10",
-				"Phase10B -O2 stripped requires",
-			),
-			func() any {
-				ok2, out2, err2 := xatExecCheck(
-				[]any{cliBin, "--compiler", comp, "--file", lp, "--check-contracts", "--bin", bChk},
-				"",
-				"Phase10B build --check-contracts",
-			)
-				if alTruthy(ok2) {
-					return nil
-				} else {
-					return out2
-				}
-			}(),
-			xatExpectOkExact(
-				[]any{bChk, "--call", "clamp", "--args", "(5 1 10)"},
-				"5",
-				"Phase10B chk valid clamp",
-			),
-			xatExpectFailTokens(
-				[]any{bChk, "--call", "clamp", "--args", "(5 10 1)"},
-				[]any{"Contract violation: requires in clamp"},
-				"Phase10B chk requires",
-			),
-			xatExpectFailTokens(
-				[]any{bChk, "--call", "bad-ens", "--args", "(5)"},
-				[]any{"Contract violation: ensures in bad-ens"},
-				"Phase10B chk ensures",
-			),
-		},
+	return xatChecks(
+		func() any {
+			ok1, out1, err1 := xatExecCheck(
+			[]any{cliBin, "--compiler", comp, "--file", lp, "-O2", "--bin", bO2},
+			"",
+			"Phase10B build -O2",
+		)
+			if alTruthy(ok1) {
+				return nil
+			} else {
+				return out1
+			}
+		}(),
+		_exact(bO2("--call", "clamp", "--args", "(5 1 10)"), "5", "Phase10B -O2 valid clamp"),
+		_exact(bO2("--call", "clamp", "--args", "(5 10 1)"), "10", "Phase10B -O2 stripped requires"),
+		func() any {
+			ok2, out2, err2 := xatExecCheck(
+			[]any{cliBin, "--compiler", comp, "--file", lp, "--check-contracts", "--bin", bChk},
+			"",
+			"Phase10B build --check-contracts",
+		)
+			if alTruthy(ok2) {
+				return nil
+			} else {
+				return out2
+			}
+		}(),
+		_exact(bChk("--call", "clamp", "--args", "(5 1 10)"), "5", "Phase10B chk valid clamp"),
+		_fail(
+			bChk("--call", "clamp", "--args", "(5 10 1)"),
+			("Contract violation: requires in clamp")(),
+			"Phase10B chk requires",
+		),
+		_fail(
+			bChk("--call", "bad-ens", "--args", "(5)"),
+			("Contract violation: ensures in bad-ens")(),
+			"Phase10B chk ensures",
+		),
 	)
 }
 
 // Phase 10C: verify static `--caps` enforcement (`none`, `io`, `fs-ro`, `fs`, `exec`) on the CLI.
 // !caps: (!fs !exec)
 func xatRunP10c(cliBin any, comp any, td any) any {
-	pPure := xatPathJoin(td, "p10_pure.aln")
-	pFsro := xatPathJoin(td, "p10_cap_fsro.aln")
-	pIo := xatPathJoin(td, "p10_cap_io.aln")
-	pExec := xatPathJoin(td, "p10_cap_exec.aln")
+	pPure := xatPutFile(td, "p10_pure.aln", "(def p10-pure-ans () 42)\n")
+	pFsro := xatPutFile(td, "p10_cap_fsro.aln", "(def p10-read-cfg (p) !fs-ro (read-file p))\n")
+	pIo := xatPutFile(td, "p10_cap_io.aln", "(def p10-say-hi () !io (print \"hi\"))\n")
+	pExec := xatPutFile(
+		td,
+		"p10_cap_exec.aln",
+		"(def p10-run-cmd () !exec (sys-exec (list \"true\") \"\"))\n",
+	)
 	outB := xatPathJoin(td, "p10_cap_out")
-	writeFile(pPure, "(def p10-pure-ans () 42)\n")
-	writeFile(pFsro, "(def p10-read-cfg (p) !fs-ro (read-file p))\n")
-	writeFile(pIo, "(def p10-say-hi () !io (print \"hi\"))\n")
-	writeFile(pExec, "(def p10-run-cmd () !exec (sys-exec (list \"true\") \"\"))\n")
-	return xatFirstErr(
-		[]any{
-			xatExpectOkTokens(
-				[]any{cliBin, "--compiler", comp, "--file", pPure, "--caps", "none", "--bin", outB},
-				nil,
-				"Phase10C pure --caps none",
-			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--file", pFsro, "--caps", "none", "--bin", outB},
-				[]any{"Capability error", "fs-ro"},
-				"Phase10C fs-ro rejected by none",
-			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--file", pFsro, "--caps", "io", "--bin", outB},
-				[]any{"Capability error", "fs-ro"},
-				"Phase10C fs-ro rejected by io",
-			),
-			xatExpectOkTokens(
-				[]any{cliBin, "--compiler", comp, "--file", pFsro, "--caps", "fs-ro", "--bin", outB},
-				nil,
-				"Phase10C fs-ro accepted by fs-ro",
-			),
-			xatExpectOkTokens(
-				[]any{cliBin, "--compiler", comp, "--file", pFsro, "--caps", "fs", "--bin", outB},
-				nil,
-				"Phase10C fs-ro accepted by fs",
-			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--file", pIo, "--caps", "none", "--bin", outB},
-				[]any{"Capability error", "io"},
-				"Phase10C io rejected by none",
-			),
-			xatExpectOkTokens(
-				[]any{cliBin, "--compiler", comp, "--file", pIo, "--caps", "io", "--bin", outB},
-				nil,
-				"Phase10C io accepted by io",
-			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--file", pExec, "--caps", "io,fs", "--bin", outB},
-				[]any{"Capability error", "exec"},
-				"Phase10C exec rejected by io,fs",
-			),
-		},
+	return xatChecks(
+		_ok(
+			cliBin("--compiler", comp, "--file", pPure, "--caps", "none", "--bin", outB),
+			nil,
+			"Phase10C pure --caps none",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--file", pFsro, "--caps", "none", "--bin", outB),
+			("Capability error")("fs-ro"),
+			"Phase10C fs-ro rejected by none",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--file", pFsro, "--caps", "io", "--bin", outB),
+			("Capability error")("fs-ro"),
+			"Phase10C fs-ro rejected by io",
+		),
+		_ok(
+			cliBin("--compiler", comp, "--file", pFsro, "--caps", "fs-ro", "--bin", outB),
+			nil,
+			"Phase10C fs-ro accepted by fs-ro",
+		),
+		_ok(
+			cliBin("--compiler", comp, "--file", pFsro, "--caps", "fs", "--bin", outB),
+			nil,
+			"Phase10C fs-ro accepted by fs",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--file", pIo, "--caps", "none", "--bin", outB),
+			("Capability error")("io"),
+			"Phase10C io rejected by none",
+		),
+		_ok(
+			cliBin("--compiler", comp, "--file", pIo, "--caps", "io", "--bin", outB),
+			nil,
+			"Phase10C io accepted by io",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--file", pExec, "--caps", "io,fs", "--bin", outB),
+			("Capability error")("exec"),
+			"Phase10C exec rejected by io,fs",
+		),
 	)
 }
 
 // Phase 10D: verify W^X `xa-jit-sandbox` return values, fuel/memory limits, capability denial, error handling, and recovery under GC64K.
 // !caps: (!fs !exec)
 func xatRunP10d(comp any, td any) any {
-	lp := xatPathJoin(td, "p10_sb.aln")
 	expSb := "(#(ok 42) #(err \"Sandbox fuel limit exceeded\") #(err \"Sandbox memory limit exceeded\") #(err \"Capability error in bad: requires !fs-ro (functions are pure by default; annotate !fs-ro if intended)\") #(err \"boom-msg\") #(ok 42))"
-	src := stringJoin(
-		[]any{
-			"(def p10-run-sb () !jit",
-			"  (list",
-			"    (xa-jit-sandbox '((def sb-ok (x) (+ x 2))) \"sb-ok\" '(40) \"none\" 1048576 100000)",
-			"    (xa-jit-sandbox '((def sb-inf (n) (sb-inf (+ n 1)))) \"sb-inf\" '(0) \"none\" 1048576 200)",
-			"    (xa-jit-sandbox '((def sb-oom (n acc) (if (<= n 0) acc (sb-oom (- n 1) (cons n acc))))) \"sb-oom\" '(500 nil) \"none\" 4096 100000)",
-			"    (xa-jit-sandbox '((def bad (p) (read-file p))) \"bad\" '(\"/etc/hosts\") \"none\" 1048576 100000)",
-			"    (xa-jit-sandbox '((def sb-boom () (error \"boom-msg\"))) \"sb-boom\" nil \"none\" 1048576 100000)",
-			"    (xa-jit-sandbox '((def sb-ok2 (x) (* x 6))) \"sb-ok2\" '(7) \"none\" 1048576 100000)))",
-		},
-		"\n",
+	lp := xatPutFile(
+		td,
+		"p10_sb.aln",
+		stringJoin(
+			[]any{
+				"(def p10-run-sb () !jit",
+				"  (list",
+				"    (xa-jit-sandbox '((def sb-ok (x) (+ x 2))) \"sb-ok\" '(40) \"none\" 1048576 100000)",
+				"    (xa-jit-sandbox '((def sb-inf (n) (sb-inf (+ n 1)))) \"sb-inf\" '(0) \"none\" 1048576 200)",
+				"    (xa-jit-sandbox '((def sb-oom (n acc) (if (<= n 0) acc (sb-oom (- n 1) (cons n acc))))) \"sb-oom\" '(500 nil) \"none\" 4096 100000)",
+				"    (xa-jit-sandbox '((def bad (p) (read-file p))) \"bad\" '(\"/etc/hosts\") \"none\" 1048576 100000)",
+				"    (xa-jit-sandbox '((def sb-boom () (error \"boom-msg\"))) \"sb-boom\" nil \"none\" 1048576 100000)",
+				"    (xa-jit-sandbox '((def sb-ok2 (x) (* x 6))) \"sb-ok2\" '(7) \"none\" 1048576 100000)))",
+			},
+			"\n",
+		),
 	)
-	writeFile(lp, src)
 	return xatFirstErr(
 		[]any{
 			xatCmdCallOk(comp, "--jit-aln", lp, "p10-run-sb", expSb, "Phase10D sandbox JIT"),
@@ -10534,35 +10554,37 @@ func xatRunP10eDaemon(cliBin any, comp any, pPure any, td any) any {
 	ddir := xatPathJoin(td, "daemon")
 	fastElf := xatPathJoin(td, "p10_fast_elf")
 	_mk := sysMkdir(ddir)
-	eStart := xatExpectOkTokens(
-		[]any{cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"},
-		[]any{"\"ok\":true"},
-		"Phase10E daemon-start",
-	)
-	if (!(eStart == nil)) {
-		return eStart
-	} else {
-		eFast := xatFirstErr(
-			[]any{
-				xatExpectOkTokens(
-					[]any{cliBin, "--fast", "--daemon-dir", ddir, "--file", pPure, "--bin", fastElf, "--json"},
-					[]any{"\"ok\":true", "\"backend\":\"daemon\""},
-					"Phase10E --fast",
-				),
-				xatCallOk(fastElf, "p10-pure-ans", "42", "Phase10E fast elf run"),
-			},
-		)
-		eStop := xatExpectOkTokens(
-			[]any{cliBin, "--daemon-stop", "--daemon-dir", ddir, "--json"},
+	return alOr(
+		xatExpectOkTokens(
+			[]any{cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"},
 			[]any{"\"ok\":true"},
-			"Phase10E daemon-stop",
-		)
-		if (!(eFast == nil)) {
-			return eFast
-		} else {
-			return eStop
-		}
-	}
+			"Phase10E daemon-start",
+		),
+		func() any {
+			return func() any {
+				eFast := xatFirstErr(
+					[]any{
+						xatExpectOkTokens(
+							[]any{cliBin, "--fast", "--daemon-dir", ddir, "--file", pPure, "--bin", fastElf, "--json"},
+							[]any{"\"ok\":true", "\"backend\":\"daemon\""},
+							"Phase10E --fast",
+						),
+						xatCallOk(fastElf, "p10-pure-ans", "42", "Phase10E fast elf run"),
+					},
+				)
+				eStop := xatExpectOkTokens(
+					[]any{cliBin, "--daemon-stop", "--daemon-dir", ddir, "--json"},
+					[]any{"\"ok\":true"},
+					"Phase10E daemon-stop",
+				)
+				if (!(eFast == nil)) {
+					return eFast
+				} else {
+					return eStop
+				}
+			}()
+		},
+	)
 }
 
 // Verify warm daemon resolves relative paths per client CWD, rejects aliased outputs, preserves binaries on failed builds, and detects compiler replacement.
@@ -10618,7 +10640,11 @@ func xatCheckDaemonClientIsolation(cli any, comp any, td any) any {
 // Verify daemon CLI clients time out cleanly against a stalled peer socket without deleting the socket.
 // !caps: (!fs !exec)
 func xatCheckDaemonClientDeadline(cli any, comp any, td any) any {
-	source := xatPathJoin(td, "daemon-delayed-peer.aln")
+	source := xatPutFile(
+		td,
+		"daemon-delayed-peer.aln",
+		alCat("(def delayed (path) (!net !exec)\n", "  (let* ((listener (unix-listen path))\n", "         (first (unix-accept listener))\n", "         (_ping (unix-read-line-bounded first 128 2000))\n", "         (second (unix-accept listener))\n", "         (_quit (unix-read-line-bounded second 128 2000)))\n", "    (sys-exec (list \"/bin/sleep\" \"4\") \"\")\n", "    (unix-close second) (unix-close first) (unix-close listener)))\n"),
+	)
 	peer := xatPathJoin(td, "daemon-delayed-peer")
 	script := stringJoin(
 		[]any{
@@ -10635,10 +10661,6 @@ func xatCheckDaemonClientDeadline(cli any, comp any, td any) any {
 			"[ -S \"$3/alien.sock\" ]",
 		},
 		"\n",
-	)
-	writeFile(
-		source,
-		alCat("(def delayed (path) (!net !exec)\n", "  (let* ((listener (unix-listen path))\n", "         (first (unix-accept listener))\n", "         (_ping (unix-read-line-bounded first 128 2000))\n", "         (second (unix-accept listener))\n", "         (_quit (unix-read-line-bounded second 128 2000)))\n", "    (sys-exec (list \"/bin/sleep\" \"4\") \"\")\n", "    (unix-close second) (unix-close first) (unix-close listener)))\n"),
 	)
 	return alOr(
 		xatCompileElf(
@@ -10707,66 +10729,67 @@ func xatCheckBuildPublication(cli any, comp any, td any) any {
 func xatRunP10e(cliBin any, comp any, td any) any {
 	pPure := xatPathJoin(td, "p10_pure.aln")
 	pFsro := xatPathJoin(td, "p10_cap_fsro.aln")
-	pTerr := xatPathJoin(td, "p10_type_err.aln")
+	pTerr := xatPutFile(
+		td,
+		"p10_type_err.aln",
+		"(defun p10-te ((n i64)) -> i64 n)\n(defun xa-cli-main () (p10-te \"bad\"))\n",
+	)
 	outB := xatPathJoin(td, "p10_json_elf")
-	writeFile(pTerr, "(defun p10-te ((n i64)) -> i64 n)\n(defun xa-cli-main () (p10-te \"bad\"))\n")
-	return xatFirstErr(
-		[]any{
-			xatExpectOkTokens(
-				[]any{cliBin, "--compiler", comp, "--file", pPure, "--bin", outB, "--json"},
-				[]any{"\"ok\":true", "\"stage\":\"compile\""},
-				"Phase10E --json compile",
-			),
-			xatExpectFailStdoutTokens(
-				[]any{cliBin, "--compiler", comp, "--file", pTerr, "--json"},
-				[]any{"\"ok\":false", "\"kind\":\"type_error\""},
-				"Phase10E --json type_error",
-			),
-			xatExpectFailStdoutTokens(
-				[]any{cliBin, "--compiler", comp, "--file", pFsro, "--caps", "none", "--json"},
-				[]any{"\"ok\":false", "\"kind\":\"capability_error\""},
-				"Phase10E --json capability_error",
-			),
-			xatExpectOkTokens(
-				[]any{cliBin, "--setup-git-diff", "py", "--dry-run", "--json"},
-				[]any{"\"ok\":true", "diff.alien.textconv", "\"attr\":\"*.aln diff=alien\""},
-				"Phase10E --setup-git-diff --dry-run --json",
-			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--lisp-file-arg", pPure},
-				[]any{"unknown argument"},
-				"Phase10E CLI rejects removed --lisp-file-arg",
-			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--lisp-manifest", pPure},
-				[]any{"unknown argument"},
-				"Phase10E CLI rejects removed --lisp-manifest",
-			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--jit-lisp", pPure},
-				[]any{"unknown argument"},
-				"Phase10E CLI rejects removed --jit-lisp",
-			),
-			xatExpectFailTokens(
-				[]any{comp, "--call", "xa-compile-air-m4b-elf-packed", "--lisp-file-arg", pPure},
-				[]any{"unknown option"},
-				"Phase10E runtime rejects removed --lisp-file-arg",
-			),
-			xatExpectFailTokens(
-				[]any{comp, "--call", "xa-compile-air-m4b-elf-packed", "--lisp-manifest", pPure},
-				[]any{"unknown option"},
-				"Phase10E runtime rejects removed --lisp-manifest",
-			),
-			xatExpectFailTokens(
-				[]any{comp, "--jit-lisp", pPure},
-				[]any{"unknown option"},
-				"Phase10E runtime rejects removed --jit-lisp",
-			),
-			xatRunP10eDaemon(cliBin, comp, pPure, td),
-			xatCheckDaemonClientIsolation(cliBin, comp, td),
-			xatCheckDaemonClientDeadline(cliBin, comp, td),
-			xatCheckBuildPublication(cliBin, comp, td),
-		},
+	return xatChecks(
+		_ok(
+			cliBin("--compiler", comp, "--file", pPure, "--bin", outB, "--json"),
+			"\"ok\":true"("\"stage\":\"compile\""),
+			"Phase10E --json compile",
+		),
+		_failOut(
+			cliBin("--compiler", comp, "--file", pTerr, "--json"),
+			"\"ok\":false"("\"kind\":\"type_error\""),
+			"Phase10E --json type_error",
+		),
+		_failOut(
+			cliBin("--compiler", comp, "--file", pFsro, "--caps", "none", "--json"),
+			"\"ok\":false"("\"kind\":\"capability_error\""),
+			"Phase10E --json capability_error",
+		),
+		_ok(
+			cliBin("--setup-git-diff", "py", "--dry-run", "--json"),
+			"\"ok\":true"("diff.alien.textconv", "\"attr\":\"*.aln diff=alien\""),
+			"Phase10E --setup-git-diff --dry-run --json",
+		),
+		_fail(
+			cliBin("--lisp-file-arg", pPure),
+			("unknown argument")(),
+			"Phase10E CLI rejects removed --lisp-file-arg",
+		),
+		_fail(
+			cliBin("--lisp-manifest", pPure),
+			("unknown argument")(),
+			"Phase10E CLI rejects removed --lisp-manifest",
+		),
+		_fail(
+			cliBin("--jit-lisp", pPure),
+			("unknown argument")(),
+			"Phase10E CLI rejects removed --jit-lisp",
+		),
+		_fail(
+			comp("--call", "xa-compile-air-m4b-elf-packed", "--lisp-file-arg", pPure),
+			("unknown option")(),
+			"Phase10E runtime rejects removed --lisp-file-arg",
+		),
+		_fail(
+			comp("--call", "xa-compile-air-m4b-elf-packed", "--lisp-manifest", pPure),
+			("unknown option")(),
+			"Phase10E runtime rejects removed --lisp-manifest",
+		),
+		_fail(
+			comp("--jit-lisp", pPure),
+			("unknown option")(),
+			"Phase10E runtime rejects removed --jit-lisp",
+		),
+		xatRunP10eDaemon(cliBin, comp, pPure, td),
+		xatCheckDaemonClientIsolation(cliBin, comp, td),
+		xatCheckDaemonClientDeadline(cliBin, comp, td),
+		xatCheckBuildPublication(cliBin, comp, td),
 	)
 }
 
@@ -10817,38 +10840,40 @@ func xatCheckCompilerSafetyOutput(bin any, extra any) any {
 // Compile and run the compiler lexical-binding, slice-view, and native bounds/fixnum safety suite across -O1/-O2/GC64K.
 // !caps: (!fs !exec)
 func xatRunCompilerSafety(comp any, td any) any {
-	input := xatPathJoin(td, "compiler-safety.aln")
 	bin1 := xatPathJoin(td, "compiler-safety-o1")
 	bin2 := xatPathJoin(td, "compiler-safety-o2")
-	src := stringJoin(
-		[]any{
-			"(def not (x) (if (eq x 'sentinel) t (if x nil t)))",
-			"(def pair-values (x) (values x x))",
-			"(def module-predicate () (if (not 'sentinel) 11 0))",
-			"(def local-predicate () (let ((not (lambda (x) t))) (if (not t) 12 0)))",
-			"(def scalar-call () (let ((cons (lambda (x y) (list y x)))) (car (cons 0 13))))",
-			"(def bound-producer () (let ((pair-values (lambda (x) x))) (bind (a b) (pair-values 15) (list a b))))",
-			"(def matching (__xm_1) (match 0 (0 __xm_1) (_ nil)))",
-			"(def alias-call (target) (let ((alias target)) (alias)))",
-			"(def safe-calls () (list (module-predicate) (local-predicate) (scalar-call) (bound-producer) (matching 17) (alias-call (lambda () 19))))",
-			"(def safe-strings (s i) (list (string-ref s i) (funcall string-ref s i) (char-code (string-ref s i)) (string-length s)))",
-			"(def conditional-values (else) (cond (else (values 1 2))))",
-			"(def case-values (key) (case key (1 (values 3 4)) (otherwise (values 5 6))))",
-			"(def safe-values ()",
-			"  (list (bind (a b) (conditional-values nil) (list a b))",
-			"        (bind (a b) (conditional-values t) (list a b))",
-			"        (bind (a b) (case-values 0) (list a b))",
-			"        (bind (a b) (case-values 'otherwise) (list a b))))",
-			"(def nested-slice (end) (slice-to-string (slice (slice \"abcdef\" 1 5) 1 end)))",
-			"(def safe-slices ()",
-			"  (let* ((outer (slice \"abcdef\" 1 5)) (inner (slice outer 1 3)))",
-			"    (list (slice-to-string inner) (str inner) (sym inner) (slice-eq inner \"cd\")",
-			"          (get (map (slice \"xxcdxx\" 2 4) 32) inner))))",
-			"(def fixed-operand (x) (fx+ x 0))",
-		},
-		"\n",
+	input := xatPutFile(
+		td,
+		"compiler-safety.aln",
+		stringJoin(
+			[]any{
+				"(def not (x) (if (eq x 'sentinel) t (if x nil t)))",
+				"(def pair-values (x) (values x x))",
+				"(def module-predicate () (if (not 'sentinel) 11 0))",
+				"(def local-predicate () (let ((not (lambda (x) t))) (if (not t) 12 0)))",
+				"(def scalar-call () (let ((cons (lambda (x y) (list y x)))) (car (cons 0 13))))",
+				"(def bound-producer () (let ((pair-values (lambda (x) x))) (bind (a b) (pair-values 15) (list a b))))",
+				"(def matching (__xm_1) (match 0 (0 __xm_1) (_ nil)))",
+				"(def alias-call (target) (let ((alias target)) (alias)))",
+				"(def safe-calls () (list (module-predicate) (local-predicate) (scalar-call) (bound-producer) (matching 17) (alias-call (lambda () 19))))",
+				"(def safe-strings (s i) (list (string-ref s i) (funcall string-ref s i) (char-code (string-ref s i)) (string-length s)))",
+				"(def conditional-values (else) (cond (else (values 1 2))))",
+				"(def case-values (key) (case key (1 (values 3 4)) (otherwise (values 5 6))))",
+				"(def safe-values ()",
+				"  (list (bind (a b) (conditional-values nil) (list a b))",
+				"        (bind (a b) (conditional-values t) (list a b))",
+				"        (bind (a b) (case-values 0) (list a b))",
+				"        (bind (a b) (case-values 'otherwise) (list a b))))",
+				"(def nested-slice (end) (slice-to-string (slice (slice \"abcdef\" 1 5) 1 end)))",
+				"(def safe-slices ()",
+				"  (let* ((outer (slice \"abcdef\" 1 5)) (inner (slice outer 1 3)))",
+				"    (list (slice-to-string inner) (str inner) (sym inner) (slice-eq inner \"cd\")",
+				"          (get (map (slice \"xxcdxx\" 2 4) 32) inner))))",
+				"(def fixed-operand (x) (fx+ x 0))",
+			},
+			"\n",
+		),
 	)
-	writeFile(input, src)
 	return alOr(
 		xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", input, bin1, "compiler safety -O1"),
 		func() any {
@@ -10972,10 +10997,9 @@ func xatCheckNativeRuntimeSafety(bin any, scratch any) any {
 // Compile and verify native runtime safety at -O1/-O2 plus sandbox BigInt multiply fuel metering.
 // !caps: (!fs !exec)
 func xatRunNativeRuntimeSafety(comp any, td any) any {
-	input := xatPathJoin(td, "native-runtime-safety.aln")
+	input := xatPutFile(td, "native-runtime-safety.aln", xatNativeRuntimeSafetySrc())
 	bin1 := xatPathJoin(td, "native-runtime-safety-o1")
 	bin2 := xatPathJoin(td, "native-runtime-safety-o2")
-	writeFile(input, xatNativeRuntimeSafetySrc())
 	return alOr(
 		xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", input, bin1, "native runtime safety -O1"),
 		func() any {
@@ -11015,39 +11039,45 @@ func xatRunPhase10(cfg any, td any) any {
 	if (alEqual(cliBin, "") || (xatStatExists(cliBin) == nil)) {
 		return alCat("Phase10 missing alien CLI binary: ", cliBin)
 	} else {
-		e10a, gcN := xatRunP10a(comp, td)
-		if (!(e10a == nil)) {
-			return e10a
-		} else {
-			e10b := alOr(
+		return xatBindErr(
+			e10a(gcN),
+			xatRunP10a(comp, td),
+			alOr(
 				xatRunP10b(cliBin, comp, td),
 				func() any {
-					return alOr(xatRunCompilerSafety(comp, td), func() any { return xatRunNativeRuntimeSafety(comp, td) })
+					return alOr(
+						xatRunCompilerSafety(comp, td),
+						func() any {
+							return alOr(
+								xatRunNativeRuntimeSafety(comp, td),
+								func() any {
+									return alOr(
+										xatRunP10c(cliBin, comp, td),
+										func() any {
+											return alOr(
+												xatRunP10d(comp, td),
+												func() any {
+													return alOr(
+														xatRunP10e(cliBin, comp, td),
+														func() any {
+															return xatPass(
+																t0,
+																"Phase 10",
+																alCat("f64-struct+xmm-TCO + i64/f64-vec + HAMT + TCO-reclaim(-O1==-O2==GC64K(", alStr(gcN), ")) + ", "contracts + caps + W^X sandbox(6) + DX(--json/git-diff/daemon) OK"),
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
 				},
-			)
-			if (!(e10b == nil)) {
-				return e10b
-			} else {
-				e10c := xatRunP10c(cliBin, comp, td)
-				if (!(e10c == nil)) {
-					return e10c
-				} else {
-					e10d := xatRunP10d(comp, td)
-					if (!(e10d == nil)) {
-						return e10d
-					} else {
-						e10e := xatRunP10e(cliBin, comp, td)
-						if (!(e10e == nil)) {
-							return e10e
-						} else {
-							ms := xatMsSince(t0)
-							print(alCat("  [PASS] Phase 10 (", alStr(ms), " ms): ", "f64-struct+xmm-TCO + i64/f64-vec + HAMT + TCO-reclaim(-O1==-O2==GC64K(", alStr(gcN), ")) + ", "contracts + caps + W^X sandbox(6) + DX(--json/git-diff/daemon) OK"))
-							return nil
-						}
-					}
-				}
-			}
-		}
+			),
+		)
 	}
 }
 
@@ -11114,67 +11144,12 @@ func xatP11SimdI64Src() any {
 
 // Phase 11A: verify SSE2 SIMD, `RAW_I64_STRUCT`, and `mmap-file` across -O1, -O2, GC64K, `ldd`, and `objdump`.
 // !caps: (!io !fs !exec)
-func xatRunP11a(comp any, td any) (any, any) {
-	lp := xatPathJoin(td, "p11_simd_i64.aln")
+func xatRunP11a(comp any, td any) any {
+	lp := xatPutFile(td, "p11_simd_i64.aln", xatP11SimdI64Src())
 	bp1 := xatPathJoin(td, "p11_a_o1_elf")
 	bp2 := xatPathJoin(td, "p11_a_o2_elf")
 	expOut := "((t t 3 __struct_p11span 10 20 99 42 t 10 t 3 __struct_p11span \"str\" 20 t nil nil \"#(__struct_p11span 10 20)\" \"#(__struct_p11span \\\"str\\\" 20)\" t t t t t t) (t t t t 16 t) ((0 0 0 0 0 0 0) (1 2 1 3 2 3 4) (3 20 6 15 20 18 21) (8 240 36 80 240 108 116) (17 1938 153 323 1938 459 476)))"
-	writeFile(lp, xatP11SimdI64Src())
-	ce := xatFirstErr(
-		[]any{
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase11A -O1"),
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase11A -O2"),
-		},
-	)
-	if (!(ce == nil)) {
-		return ce, 0
-	} else {
-		eBin := xatFirstErr(
-			[]any{
-				xatCheckLddStatic(bp1, "Phase11A -O1 ELF64"),
-				xatCheckObjdumpElf(bp1, "Phase11A -O1 ELF64"),
-				xatCheckLddStatic(bp2, "Phase11A -O2 ELF64"),
-				xatCheckObjdumpElf(bp2, "Phase11A -O2 ELF64"),
-			},
-		)
-		if (!(eBin == nil)) {
-			return eBin, 0
-		} else {
-			ok1, out1, err1 := xatExecCheck([]any{bp1, "--call", "p11-run-a"}, "", "Phase11A -O1 run")
-			if (ok1 == nil) {
-				return out1, 0
-			} else {
-				ok2, out2, err2 := xatExecCheck([]any{bp2, "--call", "p11-run-a"}, "", "Phase11A -O2 run")
-				if (ok2 == nil) {
-					return out2, 0
-				} else {
-					s1 := xatTrim(out1)
-					s2 := xatTrim(out2)
-					if (!(alEqual(s1, expOut))) {
-						return alCat("Phase11A -O1 expected mismatch:\n  GOT=", s1, "\n  EXP=", expOut), 0
-					} else if (!(alEqual(s1, s2))) {
-						return alCat("Phase11A -O1 vs -O2 parity mismatch:\n  O1=", s1, "\n  O2=", s2), 0
-					} else {
-						ok1g, out1g, err1g := xatExecCheck([]any{bp1, "--gc-size", "65536", "--call", "p11-run-a"}, "", "Phase11A -O1 GC64K")
-						if ((ok1g == nil) || (!(alEqual(xatTrim(out1g), s1)))) {
-							return alCat("Phase11A -O1 GC64K mismatch: ", out1g), 0
-						} else {
-							ok2g, out2g, err2g := xatExecCheck(
-	[]any{bp2, "--gc-size", "65536", "--gc-stats", "--call", "p11-run-a"},
-	"",
-	"Phase11A -O2 GC64K",
-)
-							if ((ok2g == nil) || (!(alEqual(xatTrim(out2g), s1)))) {
-								return alCat("Phase11A -O2 GC64K mismatch: ", out2g), 0
-							} else {
-								return nil, xatExtractIntAfter(err2g, "GC_COLLECTIONS=")
-							}
-						}
-					}
-				}
-			}
-		}
-	}
+	return xatParityBins(comp, lp, bp1, bp2, "p11-run-a", expOut, "Phase11A")
 }
 
 // Return the Phase 11B fixture exercising recursive ADTs (`Expr`, `Opt`), exhaustive `match`, `decreases` contracts, and `t`-shadowing.
@@ -11217,285 +11192,255 @@ func xatP11AdtSrc() any {
 // Phase 11B: verify ADT/`match` at -O1/-O2, `--check-contracts` violation trapping, and 3 compile-time match errors (non-exhaustive, dup, arity).
 // !caps: (!fs !exec)
 func xatRunP11b(cliBin any, comp any, td any) any {
-	lp := xatPathJoin(td, "p11_adt.aln")
+	lp := xatPutFile(td, "p11_adt.aln", xatP11AdtSrc())
 	bp1 := xatPathJoin(td, "p11_b_o1_elf")
 	bp2 := xatPathJoin(td, "p11_b_o2_elf")
 	bChk := xatPathJoin(td, "p11_b_chk_elf")
-	me1 := xatPathJoin(td, "p11_me1_nonexh.aln")
-	me2 := xatPathJoin(td, "p11_me2_dup.aln")
-	me3 := xatPathJoin(td, "p11_me3_arity.aln")
-	meElf := xatPathJoin(td, "p11_me_elf")
-	expOut := "(t t 5 3 t 9 77 55)"
-	writeFile(lp, xatP11AdtSrc())
-	writeFile(
-		me1,
+	me1 := xatPutFile(
+		td,
+		"p11_me1_nonexh.aln",
 		alCat("(data Color (Red) (Green) (Blue))\n", "(def cval ((c Color)) -> i64 (match c (Red 1) (Green 2)))\n", "(def xa-cli-main () (cval (Red)))\n"),
 	)
-	writeFile(
-		me2,
+	me2 := xatPutFile(
+		td,
+		"p11_me2_dup.aln",
 		alCat("(data Color (Red) (Green) (Blue))\n", "(def cval ((c Color)) -> i64 (match c (Red 1) (Red 2) (Green 3) (Blue 4)))\n", "(def xa-cli-main () (cval (Red)))\n"),
 	)
-	writeFile(
-		me3,
+	me3 := xatPutFile(
+		td,
+		"p11_me3_arity.aln",
 		alCat("(data Opt2 (None2) (Some2 (v i64)))\n", "(def oval ((o Opt2)) -> i64 (match o (None2 0) ((Some2 a b) (+ a b))))\n", "(def xa-cli-main () (oval (None2)))\n"),
 	)
-	return xatFirstErr(
-		[]any{
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase11B -O1"),
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase11B -O2"),
-			xatCallOk(bp1, "run-p11-adt", expOut, "Phase11B -O1 run"),
-			xatCallOk(bp2, "run-p11-adt", expOut, "Phase11B -O2 run"),
-			xatExpectOkTokens(
-				[]any{cliBin, "--compiler", comp, "--file", lp, "--check-contracts", "--bin", bChk},
-				nil,
-				"Phase11B build --check-contracts",
-			),
-			xatExpectFailTokens(
-				[]any{bChk, "--call", "sum-to", "--args", "(-3)"},
-				[]any{"Contract violation"},
-				"Phase11B sum-to(-3) Contract violation",
-			),
-			xatExpectFailTokens(
-				[]any{
-					comp,
-					"--call",
-					"xa-compile-air-m4b-elf-packed",
-					"--aln-file-arg",
-					me1,
-					"--out-elf",
-					meElf,
-				},
-				[]any{"Non-exhaustive match"},
-				"Phase11B non-exhaustive match",
-			),
-			xatExpectFailStdoutTokens(
-				[]any{cliBin, "--compiler", comp, "--file", me1, "--json"},
-				[]any{"\"ok\":false", "\"kind\":\"match_error\""},
-				"Phase11B --json match_error",
-			),
-			xatExpectFailTokens(
-				[]any{
-					comp,
-					"--call",
-					"xa-compile-air-m4b-elf-packed",
-					"--aln-file-arg",
-					me2,
-					"--out-elf",
-					meElf,
-				},
-				[]any{"Match error: duplicate pattern"},
-				"Phase11B duplicate pattern",
-			),
-			xatExpectFailTokens(
-				[]any{
-					comp,
-					"--call",
-					"xa-compile-air-m4b-elf-packed",
-					"--aln-file-arg",
-					me3,
-					"--out-elf",
-					meElf,
-				},
-				[]any{"Match error: variant"},
-				"Phase11B wrong variant arity",
-			),
-		},
+	meElf := xatPathJoin(td, "p11_me_elf")
+	expOut := "(t t 5 3 t 9 77 55)"
+	return xatChecks(
+		xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase11B -O1"),
+		xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase11B -O2"),
+		xatCallOk(bp1, "run-p11-adt", expOut, "Phase11B -O1 run"),
+		xatCallOk(bp2, "run-p11-adt", expOut, "Phase11B -O2 run"),
+		_ok(
+			cliBin("--compiler", comp, "--file", lp, "--check-contracts", "--bin", bChk),
+			nil,
+			"Phase11B build --check-contracts",
+		),
+		_fail(
+			bChk("--call", "sum-to", "--args", "(-3)"),
+			("Contract violation")(),
+			"Phase11B sum-to(-3) Contract violation",
+		),
+		_fail(
+			comp("--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", me1, "--out-elf", meElf),
+			("Non-exhaustive match")(),
+			"Phase11B non-exhaustive match",
+		),
+		_failOut(
+			cliBin("--compiler", comp, "--file", me1, "--json"),
+			"\"ok\":false"("\"kind\":\"match_error\""),
+			"Phase11B --json match_error",
+		),
+		_fail(
+			comp("--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", me2, "--out-elf", meElf),
+			("Match error: duplicate pattern")(),
+			"Phase11B duplicate pattern",
+		),
+		_fail(
+			comp("--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", me3, "--out-elf", meElf),
+			("Match error: variant")(),
+			"Phase11B wrong variant arity",
+		),
 	)
 }
 
 // Phase 11C: verify `--verify-native` (with/without `--opt`, spoofed opt count rejection, conflicting flags) and Lean 4 `--verify` when installed.
 // !caps: (!io !fs !exec)
 func xatRunP11c(cliBin any, td any) any {
-	lp := xatPathJoin(td, "p11_verify.aln")
-	lpBad := xatPathJoin(td, "p11_verify_bad.aln")
-	lpOpt := xatPathJoin(td, "p11_verify_opt.aln")
-	lpReq := xatPathJoin(td, "p11_verify_req.aln")
-	lpModimp := xatPathJoin(td, "p11_verify_modimp.aln")
-	noexec := xatPathJoin(td, "p11_noexec_bin")
-	spoofOpt := xatPathJoin(td, "p11_spoof_opt.sh")
-	src := stringJoin(
-		[]any{
-			"(data Expr (Lit (n i64)) (Add (a Expr) (b Expr)))",
-			"(def size-expr ((e Expr)) -> i64",
-			"  (ensures (and (>= result 1) (<= result 1000000)))",
-			"  (match e",
-			"    ((Lit _) 1)",
-			"    ((Add a b) (let ((s (+ 1 (+ (size-expr a) (size-expr b))))) (if (> s 1000000) 1000000 s)))))",
-			"(def sum-to ((n i64)) -> i64",
-			"  (requires (and (>= n 0) (<= n 1000000)))",
-			"  (decreases n)",
-			"  (ensures (and (>= result 0) (<= result (* n 1000000))))",
-			"  (if (= n 0) 0 (+ n (sum-to (- n 1)))))",
-		},
-		"\n",
-	)
-	srcOpt := stringJoin(
-		[]any{
-			"(def mul2 ((x i64)) -> i64",
-			"  (requires (and (>= x -1000) (<= x 1000)))",
-			"  (ensures (= result (* x 2)))",
-			"  (fx* x 2))",
-		},
-		"\n",
-	)
-	srcReq := "(def pos-only ((x i64 (> x 0))) -> i64 x)\n"
-	srcModimp := stringJoin(
-		[]any{
-			"(module m (export Box make-Box) (struct (Box a) (v a)))",
-			"(module app",
-			"  (import m :only (Box make-Box))",
-			"  (export f)",
-			"  (def f ((b (Box (list i64)))) -> (Box (list i64)) b))",
-		},
-		"\n",
-	)
-	spoofSh := stringJoin(
-		[]any{
-			"#!/bin/sh",
-			"src=\"\"; out=\"\"",
-			"while [ $# -gt 0 ]; do",
-			"  if [ \"$1\" = \"--file\" ]; then src=\"$2\"; shift 2",
-			"  elif [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2",
-			"  else shift; fi",
-			"done",
-			"cp \"$src\" \"$out\"",
-			"echo \"OPT defuns=1 rewritten=9 verified=9\"",
-		},
-		"\n",
-	)
-	writeFile(lp, src)
-	writeFile(
-		lpBad,
+	lpBad := xatPutFile(
+		td,
+		"p11_verify_bad.aln",
 		"(def bad-c ((x i64)) -> i64 (requires (>= x 0)) (ensures (> result 100)) (+ x 1))\n",
 	)
-	writeFile(lpOpt, srcOpt)
-	writeFile(lpReq, srcReq)
-	writeFile(lpModimp, srcModimp)
-	writeFile(noexec, "#!/bin/sh\nexit 0\n")
-	writeFile(spoofOpt, spoofSh)
+	noexec := xatPutFile(td, "p11_noexec_bin", "#!/bin/sh\nexit 0\n")
+	lp := xatPutFile(
+		td,
+		"p11_verify.aln",
+		stringJoin(
+			[]any{
+				"(data Expr (Lit (n i64)) (Add (a Expr) (b Expr)))",
+				"(def size-expr ((e Expr)) -> i64",
+				"  (ensures (and (>= result 1) (<= result 1000000)))",
+				"  (match e",
+				"    ((Lit _) 1)",
+				"    ((Add a b) (let ((s (+ 1 (+ (size-expr a) (size-expr b))))) (if (> s 1000000) 1000000 s)))))",
+				"(def sum-to ((n i64)) -> i64",
+				"  (requires (and (>= n 0) (<= n 1000000)))",
+				"  (decreases n)",
+				"  (ensures (and (>= result 0) (<= result (* n 1000000))))",
+				"  (if (= n 0) 0 (+ n (sum-to (- n 1)))))",
+			},
+			"\n",
+		),
+	)
+	lpOpt := xatPutFile(
+		td,
+		"p11_verify_opt.aln",
+		stringJoin(
+			[]any{
+				"(def mul2 ((x i64)) -> i64",
+				"  (requires (and (>= x -1000) (<= x 1000)))",
+				"  (ensures (= result (* x 2)))",
+				"  (fx* x 2))",
+			},
+			"\n",
+		),
+	)
+	lpReq := xatPutFile(td, "p11_verify_req.aln", "(def pos-only ((x i64 (> x 0))) -> i64 x)\n")
+	lpModimp := xatPutFile(
+		td,
+		"p11_verify_modimp.aln",
+		stringJoin(
+			[]any{
+				"(module m (export Box make-Box) (struct (Box a) (v a)))",
+				"(module app",
+				"  (import m :only (Box make-Box))",
+				"  (export f)",
+				"  (def f ((b (Box (list i64)))) -> (Box (list i64)) b))",
+			},
+			"\n",
+		),
+	)
+	spoofOpt := xatPutFile(
+		td,
+		"p11_spoof_opt.sh",
+		stringJoin(
+			[]any{
+				"#!/bin/sh",
+				"src=\"\"; out=\"\"",
+				"while [ $# -gt 0 ]; do",
+				"  if [ \"$1\" = \"--file\" ]; then src=\"$2\"; shift 2",
+				"  elif [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2",
+				"  else shift; fi",
+				"done",
+				"cp \"$src\" \"$out\"",
+				"echo \"OPT defuns=1 rewritten=9 verified=9\"",
+			},
+			"\n",
+		),
+	)
 	sysExec([]any{"/bin/chmod", "+x", spoofOpt}, "")
-	return xatFirstErr(
-		[]any{
-			xatExpectOkTokens(
-				[]any{cliBin, "--verify-native", "--file", lp, "--json"},
-				[]any{
-					"\"ok\":true",
-					"\"stage\":\"verify-native\"",
-					"\"backend\":\"native\"",
-					"\"contracts\":2",
-					"\"specs\":2",
-				},
-				"Phase11C --verify-native --json",
+	return xatChecks(
+		_ok(
+			cliBin("--verify-native", "--file", lp, "--json"),
+			"\"ok\":true"(
+				"\"stage\":\"verify-native\"",
+				"\"backend\":\"native\"",
+				"\"contracts\":2",
+				"\"specs\":2",
 			),
-			xatExpectOkTokens(
-				[]any{cliBin, "--verify", "--native", "--opt", "--file", lp, "--json"},
-				[]any{
-					"\"ok\":true",
-					"\"stage\":\"verify-native\"",
-					"\"optimized_contracts_checked\":true",
-					"\"opt_equiv_verified\":true",
-					"\"specs\":2",
-				},
-				"Phase11C --verify --native --opt --json",
+			"Phase11C --verify-native --json",
+		),
+		_ok(
+			cliBin("--verify", "--native", "--opt", "--file", lp, "--json"),
+			"\"ok\":true"(
+				"\"stage\":\"verify-native\"",
+				"\"optimized_contracts_checked\":true",
+				"\"opt_equiv_verified\":true",
+				"\"specs\":2",
 			),
-			xatExpectOkTokens(
-				[]any{cliBin, "--verify-native", "--opt", "--file", lpOpt, "--json"},
-				[]any{
-					"\"ok\":true",
-					"\"stage\":\"verify-native\"",
-					"\"opt_rewrites_verified\":1",
-					"\"opt_equiv_verified\":true",
-					"\"opt_equiv_certs\":",
-				},
-				"Phase11C --verify-native --opt fx*2->fxshl equiv",
+			"Phase11C --verify --native --opt --json",
+		),
+		_ok(
+			cliBin("--verify-native", "--opt", "--file", lpOpt, "--json"),
+			"\"ok\":true"(
+				"\"stage\":\"verify-native\"",
+				"\"opt_rewrites_verified\":1",
+				"\"opt_equiv_verified\":true",
+				"\"opt_equiv_certs\":",
 			),
-			xatExpectOkTokens(
-				[]any{cliBin, "--verify-native", "--file", lpReq, "--json"},
-				[]any{"\"ok\":true", "\"contracts\":1", "\"specs\":1", "\"laws\":0"},
-				"Phase11C --verify-native param-refinement specs=1",
+			"Phase11C --verify-native --opt fx*2->fxshl equiv",
+		),
+		_ok(
+			cliBin("--verify-native", "--file", lpReq, "--json"),
+			"\"ok\":true"("\"contracts\":1", "\"specs\":1", "\"laws\":0"),
+			"Phase11C --verify-native param-refinement specs=1",
+		),
+		_ok(
+			cliBin("--verify-native", "--file", lpModimp, "--json"),
+			"\"ok\":true"("\"contracts\":0", "\"specs\":0"),
+			"Phase11C --verify-native out-of-order module import",
+		),
+		_failOut(
+			cliBin("--verify-native", "--file", lpBad, "--json"),
+			"\"ok\":false"(),
+			"Phase11C --verify-native rejects false ensures",
+		),
+		_failOut(
+			cliBin("--verify-native", "--opt", "--opt-bin", spoofOpt, "--file", lpOpt, "--json"),
+			"\"ok\":false"("mismatch"),
+			"Phase11C --verify-native rejects spoofed opt rewritten count",
+		),
+		_failOut(
+			cliBin("--verify-native", "--opt", "--opt-laws", "/dev/null", "--file", lp, "--json"),
+			"\"ok\":false"("built-in optimizer laws"),
+			"Phase11C --verify-native rejects --opt-laws",
+		),
+		_failOut(
+			cliBin("--verify-native", "--caps", "io", "--file", lp, "--json"),
+			"\"ok\":false"("--caps none"),
+			"Phase11C --verify-native rejects --caps io",
+		),
+		_failOut(
+			cliBin("--verify-native", "--run", "sum-to", "--file", lp, "--json"),
+			"\"ok\":false"("cannot be combined with --run"),
+			"Phase11C --verify-native rejects --run",
+		),
+		_failOut(
+			cliBin("--verify-native", "--daemon-status", "--file", lpBad, "--json"),
+			"\"ok\":false"("cannot be combined with --daemon-status"),
+			"Phase11C --verify-native rejects --daemon-status preemption",
+		),
+		_failOut(
+			cliBin("--verify-native", "--eval-fast", "(def f () 1)", "--file", lpBad, "--json"),
+			"\"ok\":false"("cannot be combined with --eval-fast"),
+			"Phase11C --verify-native rejects --eval-fast preemption",
+		),
+		_failOut(
+			cliBin("--verify-native", "--shake", "--file", lp, "--json"),
+			"\"ok\":false"("cannot be combined with --shake"),
+			"Phase11C --verify-native rejects --shake",
+		),
+		_failOut(
+			cliBin("--verify-native", "--args", "(1)", "--file", lp, "--json"),
+			"\"ok\":false"("cannot be combined with --args"),
+			"Phase11C --verify-native rejects --args",
+		),
+		_failOut(
+			cliBin("--native", "--file", lp, "--json"),
+			"\"ok\":false"("--native is only valid with --verify"),
+			"Phase11C rejects standalone --native",
+		),
+		_failOut(
+			cliBin("--assemble", "src", "--native", "--json"),
+			"\"ok\":false"("--native is only valid with --verify"),
+			"Phase11C rejects --assemble --native",
+		),
+		_failOut(
+			cliBin("--verify-native", "--verify-bin", noexec, "--file", lp, "--json"),
+			"\"ok\":false"("not executable"),
+			"Phase11C rejects non-executable --verify-bin",
+		),
+		_failOut(
+			cliBin("--verify-native", "--verify-bin", "", "--file", lp, "--json"),
+			"\"ok\":false"("cannot be empty"),
+			"Phase11C rejects empty --verify-bin",
+		),
+		_lean(
+			lp,
+			_ok(
+				cliBin("--verify", "--file", lp, "--json"),
+				"\"ok\":true"("\"stage\":\"verify\"", "\"sorry\":0", "\"lean_exit\":0"),
+				"Phase11C --verify --json",
 			),
-			xatExpectOkTokens(
-				[]any{cliBin, "--verify-native", "--file", lpModimp, "--json"},
-				[]any{"\"ok\":true", "\"contracts\":0", "\"specs\":0"},
-				"Phase11C --verify-native out-of-order module import",
-			),
-			xatExpectFailStdoutTokens(
-				[]any{cliBin, "--verify-native", "--file", lpBad, "--json"},
-				[]any{"\"ok\":false"},
-				"Phase11C --verify-native rejects false ensures",
-			),
-			xatExpectFailStdoutTokens(
-				[]any{cliBin, "--verify-native", "--opt", "--opt-bin", spoofOpt, "--file", lpOpt, "--json"},
-				[]any{"\"ok\":false", "mismatch"},
-				"Phase11C --verify-native rejects spoofed opt rewritten count",
-			),
-			xatExpectFailStdoutTokens(
-				[]any{cliBin, "--verify-native", "--opt", "--opt-laws", "/dev/null", "--file", lp, "--json"},
-				[]any{"\"ok\":false", "built-in optimizer laws"},
-				"Phase11C --verify-native rejects --opt-laws",
-			),
-			xatExpectFailStdoutTokens(
-				[]any{cliBin, "--verify-native", "--caps", "io", "--file", lp, "--json"},
-				[]any{"\"ok\":false", "--caps none"},
-				"Phase11C --verify-native rejects --caps io",
-			),
-			xatExpectFailStdoutTokens(
-				[]any{cliBin, "--verify-native", "--run", "sum-to", "--file", lp, "--json"},
-				[]any{"\"ok\":false", "cannot be combined with --run"},
-				"Phase11C --verify-native rejects --run",
-			),
-			xatExpectFailStdoutTokens(
-				[]any{cliBin, "--verify-native", "--daemon-status", "--file", lpBad, "--json"},
-				[]any{"\"ok\":false", "cannot be combined with --daemon-status"},
-				"Phase11C --verify-native rejects --daemon-status preemption",
-			),
-			xatExpectFailStdoutTokens(
-				[]any{cliBin, "--verify-native", "--eval-fast", "(def f () 1)", "--file", lpBad, "--json"},
-				[]any{"\"ok\":false", "cannot be combined with --eval-fast"},
-				"Phase11C --verify-native rejects --eval-fast preemption",
-			),
-			xatExpectFailStdoutTokens(
-				[]any{cliBin, "--verify-native", "--shake", "--file", lp, "--json"},
-				[]any{"\"ok\":false", "cannot be combined with --shake"},
-				"Phase11C --verify-native rejects --shake",
-			),
-			xatExpectFailStdoutTokens(
-				[]any{cliBin, "--verify-native", "--args", "(1)", "--file", lp, "--json"},
-				[]any{"\"ok\":false", "cannot be combined with --args"},
-				"Phase11C --verify-native rejects --args",
-			),
-			xatExpectFailStdoutTokens(
-				[]any{cliBin, "--native", "--file", lp, "--json"},
-				[]any{"\"ok\":false", "--native is only valid with --verify"},
-				"Phase11C rejects standalone --native",
-			),
-			xatExpectFailStdoutTokens(
-				[]any{cliBin, "--assemble", "src", "--native", "--json"},
-				[]any{"\"ok\":false", "--native is only valid with --verify"},
-				"Phase11C rejects --assemble --native",
-			),
-			xatExpectFailStdoutTokens(
-				[]any{cliBin, "--verify-native", "--verify-bin", noexec, "--file", lp, "--json"},
-				[]any{"\"ok\":false", "not executable"},
-				"Phase11C rejects non-executable --verify-bin",
-			),
-			xatExpectFailStdoutTokens(
-				[]any{cliBin, "--verify-native", "--verify-bin", "", "--file", lp, "--json"},
-				[]any{"\"ok\":false", "cannot be empty"},
-				"Phase11C rejects empty --verify-bin",
-			),
-			func() any {
-				if alTruthy(xatLeanSkip("Phase11C --verify --json", lp)) {
-					return nil
-				} else {
-					return xatExpectOkTokens(
-						[]any{cliBin, "--verify", "--file", lp, "--json"},
-						[]any{"\"ok\":true", "\"stage\":\"verify\"", "\"sorry\":0", "\"lean_exit\":0"},
-						"Phase11C --verify --json",
-					)
-				}
-			}(),
-		},
+		),
 	)
 }
 
@@ -11506,104 +11451,103 @@ func xatRunP11d(cliBin any, comp any, td any) any {
 	pAdt := xatPathJoin(td, "p11_adt.aln")
 	uxElf := xatPathJoin(td, "p11_ux_elf")
 	_mk := sysMkdir(ddir)
-	eStart := xatExpectOkTokens(
-		[]any{cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"},
-		[]any{"\"ok\":true"},
-		"Phase11D daemon-start",
-	)
-	if (!(eStart == nil)) {
-		return eStart
-	} else {
-		eBody := xatFirstErr(
-			[]any{
-				xatExpectOkTokens(
-					[]any{cliBin, "--daemon-status", "--daemon-dir", ddir, "--json"},
-					[]any{"\"running\":true"},
-					"Phase11D daemon-status",
-				),
-				xatExpectOkTokens(
-					[]any{
-						cliBin,
-						"--fast",
-						"--daemon-dir",
-						ddir,
-						"--file",
-						pAdt,
-						"-O2",
-						"--caps",
-						"none",
-						"--bin",
-						uxElf,
-						"--json",
-					},
-					[]any{"\"ok\":true", "\"backend\":\"daemon\""},
-					"Phase11D --fast -O2 --caps none",
-				),
-				xatCallOk(uxElf, "run-p11-adt", "(t t 5 3 t 9 77 55)", "Phase11D --fast elf run"),
-				xatExpectOkTokens(
-					[]any{
-						cliBin,
-						"--eval-fast",
-						"(def sq (x) (* x x))",
-						"--run",
-						"sq",
-						"--args",
-						"(9)",
-						"--daemon-dir",
-						ddir,
-						"--json",
-					},
-					[]any{"\"ok\":true", "81"},
-					"Phase11D --eval-fast sq(9)",
-				),
-				xatExpectFailStdoutTokens(
-					[]any{
-						cliBin,
-						"--eval-fast",
-						"(def bad () (read-file \"/etc/passwd\"))",
-						"--run",
-						"bad",
-						"--daemon-dir",
-						ddir,
-						"--json",
-					},
-					[]any{"\"ok\":false", "\"kind\":\"capability_error\""},
-					"Phase11D --eval-fast capability_error",
-				),
-			},
-		)
-		eStop := xatExpectOkTokens(
-			[]any{cliBin, "--daemon-stop", "--daemon-dir", ddir, "--json"},
+	return alOr(
+		xatExpectOkTokens(
+			[]any{cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"},
 			[]any{"\"ok\":true"},
-			"Phase11D daemon-stop",
-		)
-		if (!(eBody == nil)) {
-			return eBody
-		} else {
-			return eStop
-		}
-	}
+			"Phase11D daemon-start",
+		),
+		func() any {
+			return func() any {
+				eBody := xatChecks(
+					_ok(
+						cliBin("--daemon-status", "--daemon-dir", ddir, "--json"),
+						"\"running\":true"(),
+						"Phase11D daemon-status",
+					),
+					_ok(
+						cliBin(
+							"--fast",
+							"--daemon-dir",
+							ddir,
+							"--file",
+							pAdt,
+							"-O2",
+							"--caps",
+							"none",
+							"--bin",
+							uxElf,
+							"--json",
+						),
+						"\"ok\":true"("\"backend\":\"daemon\""),
+						"Phase11D --fast -O2 --caps none",
+					),
+					xatCallOk(uxElf, "run-p11-adt", "(t t 5 3 t 9 77 55)", "Phase11D --fast elf run"),
+					_ok(
+						cliBin(
+							"--eval-fast",
+							"(def sq (x) (* x x))",
+							"--run",
+							"sq",
+							"--args",
+							"(9)",
+							"--daemon-dir",
+							ddir,
+							"--json",
+						),
+						"\"ok\":true"("81"),
+						"Phase11D --eval-fast sq(9)",
+					),
+					_failOut(
+						cliBin(
+							"--eval-fast",
+							"(def bad () (read-file \"/etc/passwd\"))",
+							"--run",
+							"bad",
+							"--daemon-dir",
+							ddir,
+							"--json",
+						),
+						"\"ok\":false"("\"kind\":\"capability_error\""),
+						"Phase11D --eval-fast capability_error",
+					),
+				)
+				eStop := xatExpectOkTokens(
+					[]any{cliBin, "--daemon-stop", "--daemon-dir", ddir, "--json"},
+					[]any{"\"ok\":true"},
+					"Phase11D daemon-stop",
+				)
+				if (!(eBody == nil)) {
+					return eBody
+				} else {
+					return eStop
+				}
+			}()
+		},
+	)
 }
 
 // Phase 11E: verify `xa-jit-sandbox-stats` telemetry, `--profile-json`, and `--trace` JSON output.
 // !caps: (!fs !exec)
 func xatRunP11e(cliBin any, comp any, td any) any {
-	lpSb := xatPathJoin(td, "p11_sb_stats.aln")
 	lpAdt := xatPathJoin(td, "p11_adt.aln")
 	expSb := "(ok 42 t t err \"Sandbox fuel limit exceeded\" t err \"Sandbox memory limit exceeded\" t)"
-	sbSrc := stringJoin(
-		[]any{
-			"(def p11-run-sb-stats () !jit",
-			"  (let ((r1 (xa-jit-sandbox-stats '((def sb-ok (x) (+ x 2))) \"sb-ok\" '(40) \"none\" 1048576 100000))",
-			"        (r2 (xa-jit-sandbox-stats '((def sb-inf (n) (sb-inf (+ n 1)))) \"sb-inf\" '(0) \"none\" 1048576 200))",
-			"        (r3 (xa-jit-sandbox-stats '((def sb-oom (n acc) (if (<= n 0) acc (sb-oom (- n 1) (cons n acc))))) \"sb-oom\" '(500 nil) \"none\" 4096 100000)))",
-			"    (list (at r1 0) (at r1 1) (>= (at r1 2) 0) (>= (at r1 4) 0)",
-			"          (at r2 0) (at r2 1) (>= (at r2 2) 200)",
-			"          (at r3 0) (at r3 1) (>= (at r3 3) 0))))",
-		},
-		"\n",
+	lpSb := xatPutFile(
+		td,
+		"p11_sb_stats.aln",
+		stringJoin(
+			[]any{
+				"(def p11-run-sb-stats () !jit",
+				"  (let ((r1 (xa-jit-sandbox-stats '((def sb-ok (x) (+ x 2))) \"sb-ok\" '(40) \"none\" 1048576 100000))",
+				"        (r2 (xa-jit-sandbox-stats '((def sb-inf (n) (sb-inf (+ n 1)))) \"sb-inf\" '(0) \"none\" 1048576 200))",
+				"        (r3 (xa-jit-sandbox-stats '((def sb-oom (n acc) (if (<= n 0) acc (sb-oom (- n 1) (cons n acc))))) \"sb-oom\" '(500 nil) \"none\" 4096 100000)))",
+				"    (list (at r1 0) (at r1 1) (>= (at r1 2) 0) (>= (at r1 4) 0)",
+				"          (at r2 0) (at r2 1) (>= (at r2 2) 200)",
+				"          (at r3 0) (at r3 1) (>= (at r3 3) 0))))",
+			},
+			"\n",
+		),
 	)
-	writeFile(lpSb, sbSrc)
 	return xatFirstErr(
 		[]any{
 			xatCmdCallOk(
@@ -11614,40 +11558,40 @@ func xatRunP11e(cliBin any, comp any, td any) any {
 				expSb,
 				"Phase11E xa-jit-sandbox-stats",
 			),
-			func() any {
-				okP, outP, errP := xatExecCheck(
-				[]any{cliBin, "--compiler", comp, "--file", lpAdt, "--profile-json", "--run", "run-p11-adt"},
-				"",
-				"Phase11E --profile-json",
-			)
-				if (okP == nil) {
-					return outP
-				} else if alTruthy(xatContains(errP, "{\"profile\":[")) {
-					return nil
-				} else {
-					return alCat("Phase11E --profile-json missing header in stderr: ", xatTrunc(errP, 200))
-				}
-			}(),
-			func() any {
-				okT, outT, errT := xatExecCheck(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--file",
-					lpAdt,
-					"-O2",
-					"--trace",
-					"eval-expr",
-					"--run",
-					"run-p11-adt",
-				},
-				"",
-				"Phase11E --trace eval-expr",
-			)
-				if (okT == nil) {
-					return outT
-				} else {
+			xatBindOk(
+				okP(outP, errP),
+				xatExecCheck(
+					[]any{cliBin, "--compiler", comp, "--file", lpAdt, "--profile-json", "--run", "run-p11-adt"},
+					"",
+					"Phase11E --profile-json",
+				),
+				func() any {
+					if alTruthy(xatContains(errP, "{\"profile\":[")) {
+						return nil
+					} else {
+						return alCat("Phase11E --profile-json missing header in stderr: ", xatTrunc(errP, 200))
+					}
+				}(),
+			),
+			xatBindOk(
+				okT(outT, errT),
+				xatExecCheck(
+					[]any{
+						cliBin,
+						"--compiler",
+						comp,
+						"--file",
+						lpAdt,
+						"-O2",
+						"--trace",
+						"eval-expr",
+						"--run",
+						"run-p11-adt",
+					},
+					"",
+					"Phase11E --trace eval-expr",
+				),
+				func() any {
 					gotT := xatTrim(outT)
 					if (!(alTruthy(xatContains(gotT, "(t t 5 3 t 9 77 55)")))) {
 						return alCat("Phase11E --trace stdout mismatch: ", xatTrunc(gotT, 160))
@@ -11656,8 +11600,8 @@ func xatRunP11e(cliBin any, comp any, td any) any {
 					} else {
 						return alCat("Phase11E --trace missing TRACE line in stderr: ", xatTrunc(errT, 200))
 					}
-				}
-			}(),
+				}(),
+			),
 		},
 	)
 }
@@ -11671,34 +11615,35 @@ func xatRunPhase11(cfg any, td any) any {
 	if (alEqual(cliBin, "") || (xatStatExists(cliBin) == nil)) {
 		return alCat("Phase11 missing alien CLI binary: ", cliBin)
 	} else {
-		e11a, gcN := xatRunP11a(comp, td)
-		if (!(e11a == nil)) {
-			return e11a
-		} else {
-			e11b := xatRunP11b(cliBin, comp, td)
-			if (!(e11b == nil)) {
-				return e11b
-			} else {
-				e11c := xatRunP11c(cliBin, td)
-				if (!(e11c == nil)) {
-					return e11c
-				} else {
-					e11d := xatRunP11d(cliBin, comp, td)
-					if (!(e11d == nil)) {
-						return e11d
-					} else {
-						e11e := xatRunP11e(cliBin, comp, td)
-						if (!(e11e == nil)) {
-							return e11e
-						} else {
-							ms := xatMsSince(t0)
-							print(alCat("  [PASS] Phase 11 (", alStr(ms), " ms): ", "SSE2(axpy/0..17)+RAW_I64_STRUCT+mmap(-O1==-O2==GC64K(", alStr(gcN), ")) + ", "ADT/match(3x err)+decreases + --verify(sorry=0) + AF_UNIX daemon(--fast/--eval-fast) + ", "sandbox-stats/--profile-json/--trace OK"))
-							return nil
-						}
-					}
-				}
-			}
-		}
+		return xatBindErr(
+			e11a(gcN),
+			xatRunP11a(comp, td),
+			alOr(
+				xatRunP11b(cliBin, comp, td),
+				func() any {
+					return alOr(
+						xatRunP11c(cliBin, td),
+						func() any {
+							return alOr(
+								xatRunP11d(cliBin, comp, td),
+								func() any {
+									return alOr(
+										xatRunP11e(cliBin, comp, td),
+										func() any {
+											return xatPass(
+												t0,
+												"Phase 11",
+												alCat("SSE2(axpy/0..17)+RAW_I64_STRUCT+mmap(-O1==-O2==GC64K(", alStr(gcN), ")) + ", "ADT/match(3x err)+decreases + --verify(sorry=0) + AF_UNIX daemon(--fast/--eval-fast) + ", "sandbox-stats/--profile-json/--trace OK"),
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			),
+		)
 	}
 }
 
@@ -11924,56 +11869,50 @@ func xatRunPhase12(cfg any, td any) any {
 	t0 := sysTimeNs()
 	comp := alGet(cfg, "compiler")
 	cliBin := alGet(cfg, "cli")
-	lpRt := xatPathJoin(td, "p12_rt.aln")
-	lpSb := xatPathJoin(td, "p12_sb.aln")
+	lpRt := xatPutFile(td, "p12_rt.aln", xatP12RtSrc())
+	lpSb := xatPutFile(td, "p12_sb.aln", xatP12SbSrc())
 	bp1 := xatPathJoin(td, "p12_rt_o1")
 	bp2 := xatPathJoin(td, "p12_rt_o2")
-	lpInt := xatPathJoin(td, "p12_internal.aln")
-	lpDup := xatPathJoin(td, "p12_dupvar.aln")
-	lpDpv := xatPathJoin(td, "p12_duppvar.aln")
-	lpDupdata := xatPathJoin(td, "p12_dupdata.aln")
-	lpDupna := xatPathJoin(td, "p12_dupna.aln")
-	lpFakeraw := xatPathJoin(td, "p12_fakeraw.aln")
-	lpHtr := xatPathJoin(td, "p12_htrace.aln")
-	lpVbad1 := xatPathJoin(td, "p12_vbad1.aln")
-	lpVbad2 := xatPathJoin(td, "p12_vbad2.aln")
-	lpVopt := xatPathJoin(td, "p12_vopt.aln")
-	lpEvillaw := xatPathJoin(td, "p12_evillaw.aln")
-	lpCap1 := xatPathJoin(td, "p12_cap_elf.aln")
-	lpCap2 := xatPathJoin(td, "p12_cap_rl.aln")
-	lpCap3 := xatPathJoin(td, "p12_cap_try.aln")
-	lpCap4 := xatPathJoin(td, "p12_cap_tr.aln")
+	lpInt := xatPutFile(td, "p12_internal.aln", "(def bad (v) (__xa_raw_f64_ref v 1))\n")
+	lpDup := xatPutFile(td, "p12_dupvar.aln", "(data DupD (DupV) (DupV (x i64)))\n(def f () 1)\n")
+	lpDpv := xatPutFile(
+		td,
+		"p12_duppvar.aln",
+		"(data PairD (MkP (a i64) (b i64)))\n(def f ((p PairD)) (match p ((MkP x x) x)))\n",
+	)
+	lpDupdata := xatPutFile(td, "p12_dupdata.aln", "(data DupT (DA))\n(data DupT (DB))\n(def f () 1)\n")
+	lpDupna := xatPutFile(td, "p12_dupna.aln", "(def f (p) (match p ((cons x x) x) (_ 0)))\n")
+	lpFakeraw := xatPutFile(
+		td,
+		"p12_fakeraw.aln",
+		"(struct pf (x f64) (y f64))\n(def fake () -> pf (vec 'pf))\n",
+	)
+	lpHtr := xatPutFile(
+		td,
+		"p12_htrace.aln",
+		"(def htr (list cat str) (if (fx= list 1) (+ cat str) 0))\n(def run-htr () (htr 1 20 22))\n",
+	)
+	lpVbad1 := xatPutFile(
+		td,
+		"p12_vbad1.aln",
+		"(def vbad1 ((x i64)) -> i64 (ensures (= result -1)) (car (cons x 0)))\n",
+	)
+	lpVbad2 := xatPutFile(td, "p12_vbad2.aln", "(def vbad2 ((x i64)) -> i64 (ensures (= result 0)) (/ x 0))\n")
+	lpVopt := xatPutFile(
+		td,
+		"p12_vopt.aln",
+		"(def p12-vopt-fn ((x i64) (y i64)) -> i64 (requires (and (>= x 0) (>= y 0))) (ensures (>= result 0)) (+ (if t x 0) (if nil 0 y)))\n",
+	)
+	lpEvillaw := xatPutFile(td, "p12_evillaw.aln", "(law add-zero-r (x) (+ x 0) 999)\n")
+	lpCap1 := xatPutFile(td, "p12_cap_elf.aln", "(def f () !fs (xa-write-elf-raw \"/tmp/no\" nil))\n")
+	lpCap2 := xatPutFile(td, "p12_cap_rl.aln", "(def f () !io (read-line))\n")
+	lpCap3 := xatPutFile(td, "p12_cap_try.aln", "(def f () !try (xa-try (lambda () 1)))\n")
+	lpCap4 := xatPutFile(td, "p12_cap_tr.aln", "(def f (x) (+ x 1))\n")
 	outBad := xatPathJoin(td, "p12_bad_elf")
 	expRt := "(t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t)"
 	expSb := "(t t t t t t t t t t t t t t t t t t t)"
-	writeFile(lpRt, xatP12RtSrc())
-	writeFile(lpSb, xatP12SbSrc())
-	writeFile(lpInt, "(def bad (v) (__xa_raw_f64_ref v 1))\n")
-	writeFile(lpDup, "(data DupD (DupV) (DupV (x i64)))\n(def f () 1)\n")
-	writeFile(
-		lpDpv,
-		"(data PairD (MkP (a i64) (b i64)))\n(def f ((p PairD)) (match p ((MkP x x) x)))\n",
-	)
-	writeFile(lpDupdata, "(data DupT (DA))\n(data DupT (DB))\n(def f () 1)\n")
-	writeFile(lpDupna, "(def f (p) (match p ((cons x x) x) (_ 0)))\n")
-	writeFile(lpFakeraw, "(struct pf (x f64) (y f64))\n(def fake () -> pf (vec 'pf))\n")
-	writeFile(
-		lpHtr,
-		"(def htr (list cat str) (if (fx= list 1) (+ cat str) 0))\n(def run-htr () (htr 1 20 22))\n",
-	)
-	writeFile(lpVbad1, "(def vbad1 ((x i64)) -> i64 (ensures (= result -1)) (car (cons x 0)))\n")
-	writeFile(lpVbad2, "(def vbad2 ((x i64)) -> i64 (ensures (= result 0)) (/ x 0))\n")
-	writeFile(
-		lpVopt,
-		"(def p12-vopt-fn ((x i64) (y i64)) -> i64 (requires (and (>= x 0) (>= y 0))) (ensures (>= result 0)) (+ (if t x 0) (if nil 0 y)))\n",
-	)
-	writeFile(lpEvillaw, "(law add-zero-r (x) (+ x 0) 999)\n")
-	writeFile(lpCap1, "(def f () !fs (xa-write-elf-raw \"/tmp/no\" nil))\n")
-	writeFile(lpCap2, "(def f () !io (read-line))\n")
-	writeFile(lpCap3, "(def f () !try (xa-try (lambda () 1)))\n")
-	writeFile(lpCap4, "(def f (x) (+ x 1))\n")
-	err := xatFirstErr(
-		[]any{
+	return alOr(
+		xatChecks(
 			xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lpRt, bp1, "Phase12 RT -O1"),
 			xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lpRt, bp2, "Phase12 RT -O2"),
 			xatCallOk(bp1, "p12-run-rt", expRt, "Phase12 RT -O1 run"),
@@ -11988,324 +11927,252 @@ func xatRunPhase12(cfg any, td any) any {
 				expSb,
 				"Phase12 Sandbox evac/fuel/clo/list300/map/spawn",
 			),
-			xatExpectOkExact(
-				[]any{comp, "--gc-size", "65536", "--jit-aln", lpSb, "--call", "p12-run-sb"},
+			_exact(
+				comp("--gc-size", "65536", "--jit-aln", lpSb, "--call", "p12-run-sb"),
 				expSb,
 				"Phase12 Sandbox GC64K",
 			),
-			xatExpectFailTokens(
-				[]any{
-					comp,
-					"--call",
-					"xa-compile-air-m4b-elf-packed",
-					"--aln-file-arg",
-					lpInt,
-					"--out-elf",
-					outBad,
-				},
-				[]any{"internal"},
+			_fail(
+				comp("--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lpInt, "--out-elf", outBad),
+				"internal"(),
 				"Phase12 internal op blocked",
 			),
-			xatExpectFailTokens(
-				[]any{
-					comp,
-					"--call",
-					"xa-compile-air-m4b-elf-packed",
-					"--aln-file-arg",
-					lpDup,
-					"--out-elf",
-					outBad,
-				},
-				[]any{"duplicate"},
+			_fail(
+				comp("--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lpDup, "--out-elf", outBad),
+				"duplicate"(),
 				"Phase12 dup variant blocked",
 			),
-			xatExpectFailTokens(
-				[]any{
-					comp,
-					"--call",
-					"xa-compile-air-m4b-elf-packed",
-					"--aln-file-arg",
-					lpDpv,
-					"--out-elf",
-					outBad,
-				},
-				[]any{"duplicate"},
+			_fail(
+				comp("--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lpDpv, "--out-elf", outBad),
+				"duplicate"(),
 				"Phase12 dup pvar blocked",
 			),
-			xatExpectFailTokens(
-				[]any{
-					comp,
+			_fail(
+				comp(
 					"--call",
 					"xa-compile-air-m4b-elf-packed",
 					"--aln-file-arg",
 					lpDupdata,
 					"--out-elf",
 					outBad,
-				},
-				[]any{"duplicate"},
+				),
+				"duplicate"(),
 				"Phase12 dup data type blocked",
 			),
-			xatExpectFailTokens(
-				[]any{
-					comp,
-					"--call",
-					"xa-compile-air-m4b-elf-packed",
-					"--aln-file-arg",
-					lpDupna,
-					"--out-elf",
-					outBad,
-				},
-				[]any{"duplicate"},
+			_fail(
+				comp("--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lpDupna, "--out-elf", outBad),
+				"duplicate"(),
 				"Phase12 non-ADT dup pvar blocked",
 			),
-			xatExpectFailTokens(
-				[]any{
-					comp,
+			_fail(
+				comp(
 					"--call",
 					"xa-compile-air-m4b-elf-packed",
 					"--aln-file-arg",
 					lpFakeraw,
 					"--out-elf",
 					outBad,
-				},
-				[]any{"Type error"},
+				),
+				("Type error")(),
 				"Phase12 forged vec raw-struct static type error",
 			),
-			func() any {
-				okHt, outHt, errHt := xatExecCheck(
-				[]any{cliBin, "--compiler", comp, "--file", lpHtr, "--trace", "htr", "--run", "run-htr"},
-				"",
-				"Phase12 hygienic --trace",
-			)
-				if (okHt == nil) {
-					return outHt
-				} else if (!(alTruthy(xatContains(outHt, "\n42")))) {
-					return alCat("Phase12 hygienic --trace stdout mismatch: ", xatTrunc(outHt, 120))
-				} else if alTruthy(xatContains(errHt, "TRACE {\"fn\":\"htr\"")) {
-					return nil
-				} else {
-					return alCat("Phase12 hygienic --trace missing TRACE line: ", xatTrunc(errHt, 160))
-				}
-			}(),
-			func() any {
-				if alTruthy(xatLeanSkip("Phase12 --verify fails closed on untranslatable contract", lpVbad1)) {
-					return nil
-				} else {
-					return xatExpectFailStdoutTokens(
-						[]any{cliBin, "--verify", "--file", lpVbad1, "--json"},
-						[]any{"\"ok\":false"},
-						"Phase12 --verify fails closed on untranslatable contract",
-					)
-				}
-			}(),
-			func() any {
-				if alTruthy(xatLeanSkip("Phase12 --verify rejects div-by-zero", lpVbad1)) {
-					return nil
-				} else {
-					return xatExpectFailStdoutTokens(
-						[]any{cliBin, "--verify", "--file", lpVbad2, "--json"},
-						[]any{"\"ok\":false"},
-						"Phase12 --verify rejects div-by-zero",
-					)
-				}
-			}(),
-			func() any {
-				if alTruthy(xatLeanSkip("Phase12 --verify rejects --aln-manifest", lpVbad1)) {
-					return nil
-				} else {
-					return xatExpectFailStdoutTokens(
-						[]any{cliBin, "--verify", "--file", lpVbad1, "--aln-manifest", "/dev/null", "--json"},
-						[]any{"\"ok\":false"},
-						"Phase12 --verify rejects --aln-manifest",
-					)
-				}
-			}(),
-			func() any {
-				if alTruthy(xatLeanSkip("Phase12 --verify --opt passes on valid file", lpVbad1)) {
-					return nil
-				} else {
-					return xatExpectOkTokens(
-						[]any{cliBin, "--verify", "--opt", "--file", lpVopt, "--json"},
-						[]any{
-							"\"ok\":true",
-							"\"stage\":\"verify\"",
-							"\"opt_theorems\":3",
-							"\"sorry\":0",
-							"\"lean_exit\":0",
-						},
-						"Phase12 --verify --opt passes on valid file",
-					)
-				}
-			}(),
-			func() any {
-				if alTruthy(xatLeanSkip("Phase12 --verify --opt rejects --opt-laws", lpVbad1)) {
-					return nil
-				} else {
-					return xatExpectFailStdoutTokens(
-						[]any{cliBin, "--verify", "--opt", "--opt-laws", lpEvillaw, "--file", lpVopt, "--json"},
-						[]any{"\"ok\":false"},
-						"Phase12 --verify --opt rejects --opt-laws",
-					)
-				}
-			}(),
-			func() any {
-				if alTruthy(xatLeanSkip("Phase12 --verify rejects custom optimizer laws", lpVbad1)) {
-					return nil
-				} else {
-					return xatExpectFailStdoutTokens(
-						[]any{cliBin, "--verify", "--file", lpVbad1, "--opt", "--opt-laws", "/dev/null", "--json"},
-						[]any{"\"ok\":false", "requires built-in optimizer laws"},
-						"Phase12 --verify rejects custom optimizer laws",
-					)
-				}
-			}(),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--file", lpCap1, "--caps", "none", "--bin", outBad},
-				[]any{"Capability"},
+			xatBindOk(
+				okHt(outHt, errHt),
+				xatExecCheck(
+					[]any{cliBin, "--compiler", comp, "--file", lpHtr, "--trace", "htr", "--run", "run-htr"},
+					"",
+					"Phase12 hygienic --trace",
+				),
+				func() any {
+					if (!(alTruthy(xatContains(outHt, "\n42")))) {
+						return alCat("Phase12 hygienic --trace stdout mismatch: ", xatTrunc(outHt, 120))
+					} else if alTruthy(xatContains(errHt, "TRACE {\"fn\":\"htr\"")) {
+						return nil
+					} else {
+						return alCat("Phase12 hygienic --trace missing TRACE line: ", xatTrunc(errHt, 160))
+					}
+				}(),
+			),
+			_lean(
+				lpVbad1,
+				_failOut(
+					cliBin("--verify", "--file", lpVbad1, "--json"),
+					"\"ok\":false"(),
+					"Phase12 --verify fails closed on untranslatable contract",
+				),
+			),
+			_lean(
+				lpVbad1,
+				_failOut(
+					cliBin("--verify", "--file", lpVbad2, "--json"),
+					"\"ok\":false"(),
+					"Phase12 --verify rejects div-by-zero",
+				),
+			),
+			_lean(
+				lpVbad1,
+				_failOut(
+					cliBin("--verify", "--file", lpVbad1, "--aln-manifest", "/dev/null", "--json"),
+					"\"ok\":false"(),
+					"Phase12 --verify rejects --aln-manifest",
+				),
+			),
+			_lean(
+				lpVbad1,
+				_ok(
+					cliBin("--verify", "--opt", "--file", lpVopt, "--json"),
+					"\"ok\":true"("\"stage\":\"verify\"", "\"opt_theorems\":3", "\"sorry\":0", "\"lean_exit\":0"),
+					"Phase12 --verify --opt passes on valid file",
+				),
+			),
+			_lean(
+				lpVbad1,
+				_failOut(
+					cliBin("--verify", "--opt", "--opt-laws", lpEvillaw, "--file", lpVopt, "--json"),
+					"\"ok\":false"(),
+					"Phase12 --verify --opt rejects --opt-laws",
+				),
+			),
+			_lean(
+				lpVbad1,
+				_failOut(
+					cliBin("--verify", "--file", lpVbad1, "--opt", "--opt-laws", "/dev/null", "--json"),
+					"\"ok\":false"("requires built-in optimizer laws"),
+					"Phase12 --verify rejects custom optimizer laws",
+				),
+			),
+			_fail(
+				cliBin("--compiler", comp, "--file", lpCap1, "--caps", "none", "--bin", outBad),
+				"Capability"(),
 				"Phase12 xa-write-elf-raw cap",
 			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--file", lpCap2, "--caps", "none", "--bin", outBad},
-				[]any{"Capability"},
+			_fail(
+				cliBin("--compiler", comp, "--file", lpCap2, "--caps", "none", "--bin", outBad),
+				"Capability"(),
 				"Phase12 read-line cap",
 			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--file", lpCap3, "--caps", "none", "--bin", outBad},
-				[]any{"Capability"},
+			_fail(
+				cliBin("--compiler", comp, "--file", lpCap3, "--caps", "none", "--bin", outBad),
+				"Capability"(),
 				"Phase12 xa-try cap",
 			),
-			xatExpectFailTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--file",
-					lpCap4,
-					"--caps",
-					"none",
-					"--trace",
-					"f",
-					"--bin",
-					outBad,
-				},
-				[]any{"Capability"},
+			_fail(
+				cliBin("--compiler", comp, "--file", lpCap4, "--caps", "none", "--trace", "f", "--bin", outBad),
+				"Capability"(),
 				"Phase12 --trace cap",
 			),
+		),
+		func() any {
+			return func() any {
+				ddir := xatPathJoin(td, "p12d")
+				_mk := sysMkdir(ddir)
+				return alOr(
+					xatExpectOkTokens(
+						[]any{cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"},
+						[]any{"\"ok\":true"},
+						"Phase12 daemon-start",
+					),
+					func() any {
+						return func() any {
+							eb := xatChecks(
+								_failOut(
+									cliBin(
+										"--eval-fast",
+										"(def bad () (read-file \"/etc/passwd\"))",
+										"--caps",
+										"fs",
+										"--run",
+										"bad",
+										"--daemon-dir",
+										ddir,
+										"--json",
+									),
+									"\"ok\":false"(),
+									"Phase12 daemon blocks fs cap in eval-fast",
+								),
+								_failOut(
+									cliBin(
+										"--eval-fast",
+										"(def bad () (spawn (lambda () 1)))",
+										"--caps",
+										"actors",
+										"--run",
+										"bad",
+										"--daemon-dir",
+										ddir,
+										"--json",
+									),
+									"\"ok\":false"(),
+									"Phase12 daemon blocks actors cap in eval-fast",
+								),
+								_failOut(
+									cliBin(
+										"--eval-fast",
+										"(def ok () 42)",
+										"--caps",
+										"io",
+										"--run",
+										"ok",
+										"--daemon-dir",
+										ddir,
+										"--json",
+									),
+									"\"ok\":false"(),
+									"Phase12 daemon blocks io cap in eval-fast",
+								),
+								_failOut(
+									cliBin(
+										"--eval-fast",
+										"(def bad (x) (__xa_raw_f64_ref x 1))",
+										"--run",
+										"bad",
+										"--args",
+										"(1)",
+										"--daemon-dir",
+										ddir,
+										"--json",
+									),
+									"\"ok\":false"(),
+									"Phase12 daemon survives bad eval-fast",
+								),
+								_ok(
+									cliBin(
+										"--eval-fast",
+										"(def ok (x) (+ x 5))",
+										"--run",
+										"ok",
+										"--args",
+										"(37)",
+										"--daemon-dir",
+										ddir,
+										"--json",
+									),
+									"\"ok\":true"("42"),
+									"Phase12 daemon recovery after error",
+								),
+							)
+							est := xatExpectOkTokens(
+								[]any{cliBin, "--daemon-stop", "--daemon-dir", ddir, "--json"},
+								[]any{"\"ok\":true"},
+								"Phase12 daemon-stop",
+							)
+							if (!(eb == nil)) {
+								return eb
+							} else if (!(est == nil)) {
+								return est
+							} else {
+								return xatPass(
+									t0,
+									"Phase 12",
+									"58x RT(-O1/-O2/GC64K)+19x SB(stack-guard/actor/jit-cap/fs-ro/list300/map/spawn/evac)+self-TCO/FBIP/LICM/verify-opt/daemon OK",
+								)
+							}
+						}()
+					},
+				)
+			}()
 		},
 	)
-	if (!(err == nil)) {
-		return err
-	} else {
-		ddir := xatPathJoin(td, "p12d")
-		_mk := sysMkdir(ddir)
-		es := xatExpectOkTokens(
-			[]any{cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"},
-			[]any{"\"ok\":true"},
-			"Phase12 daemon-start",
-		)
-		if (!(es == nil)) {
-			return es
-		} else {
-			eb := xatFirstErr(
-				[]any{
-					xatExpectFailStdoutTokens(
-						[]any{
-							cliBin,
-							"--eval-fast",
-							"(def bad () (read-file \"/etc/passwd\"))",
-							"--caps",
-							"fs",
-							"--run",
-							"bad",
-							"--daemon-dir",
-							ddir,
-							"--json",
-						},
-						[]any{"\"ok\":false"},
-						"Phase12 daemon blocks fs cap in eval-fast",
-					),
-					xatExpectFailStdoutTokens(
-						[]any{
-							cliBin,
-							"--eval-fast",
-							"(def bad () (spawn (lambda () 1)))",
-							"--caps",
-							"actors",
-							"--run",
-							"bad",
-							"--daemon-dir",
-							ddir,
-							"--json",
-						},
-						[]any{"\"ok\":false"},
-						"Phase12 daemon blocks actors cap in eval-fast",
-					),
-					xatExpectFailStdoutTokens(
-						[]any{
-							cliBin,
-							"--eval-fast",
-							"(def ok () 42)",
-							"--caps",
-							"io",
-							"--run",
-							"ok",
-							"--daemon-dir",
-							ddir,
-							"--json",
-						},
-						[]any{"\"ok\":false"},
-						"Phase12 daemon blocks io cap in eval-fast",
-					),
-					xatExpectFailStdoutTokens(
-						[]any{
-							cliBin,
-							"--eval-fast",
-							"(def bad (x) (__xa_raw_f64_ref x 1))",
-							"--run",
-							"bad",
-							"--args",
-							"(1)",
-							"--daemon-dir",
-							ddir,
-							"--json",
-						},
-						[]any{"\"ok\":false"},
-						"Phase12 daemon survives bad eval-fast",
-					),
-					xatExpectOkTokens(
-						[]any{
-							cliBin,
-							"--eval-fast",
-							"(def ok (x) (+ x 5))",
-							"--run",
-							"ok",
-							"--args",
-							"(37)",
-							"--daemon-dir",
-							ddir,
-							"--json",
-						},
-						[]any{"\"ok\":true", "42"},
-						"Phase12 daemon recovery after error",
-					),
-				},
-			)
-			est := xatExpectOkTokens(
-				[]any{cliBin, "--daemon-stop", "--daemon-dir", ddir, "--json"},
-				[]any{"\"ok\":true"},
-				"Phase12 daemon-stop",
-			)
-			if (!(eb == nil)) {
-				return eb
-			} else if (!(est == nil)) {
-				return est
-			} else {
-				ms := xatMsSince(t0)
-				print(alCat("  [PASS] Phase 12 (", alStr(ms), " ms): ", "58x RT(-O1/-O2/GC64K)+19x SB(stack-guard/actor/jit-cap/fs-ro/list300/map/spawn/evac)+self-TCO/FBIP/LICM/verify-opt/daemon OK"))
-				return nil
-			}
-		}
-	}
 }
 
 // Return the Phase 13A AVX2+FMA3 fixture sweeping `f64-vec` lengths 0..33, self-aliasing ops, negative indexing, and BigInt-to-f64 sets.
@@ -12371,68 +12238,13 @@ func xatP13aSrc() any {
 
 // Phase 13A: verify AVX2+FMA3 `f64-vec` operations across -O1, -O2, GC64K, `ldd`, and `objdump`.
 // !caps: (!io !fs !exec)
-func xatRunP13a(comp any, td any) (any, any) {
-	lp := xatPathJoin(td, "p13a_avx2.aln")
+func xatRunP13a(comp any, td any) any {
+	lp := xatPutFile(td, "p13a_avx2.aln", xatP13aSrc())
 	bp1 := xatPathJoin(td, "p13a_o1_elf")
 	bp2 := xatPathJoin(td, "p13a_o2_elf")
 	expLens := "((0 0 0 0 0 0 0 0 0 t) (1 2 1 3 2 3 4 100 200 t) (2 8 3 8 8 9 11 102 201 t) (3 20 6 15 20 18 21 105 203 t) (4 40 10 24 40 30 34 109 206 t) (5 70 15 35 70 45 50 114 210 t) (7 168 28 63 168 84 91 127 221 t) (8 240 36 80 240 108 116 135 228 t) (9 330 45 99 330 135 144 144 236 t) (15 1360 120 255 1360 360 375 219 305 t) (16 1632 136 288 1632 408 424 235 320 t) (17 1938 153 323 1938 459 476 252 336 t) (31 10912 496 1023 10912 1488 1519 595 665 t) (32 11968 528 1088 11968 1584 1616 627 696 t) (33 13090 561 1155 13090 1683 1716 660 728 t))"
 	expOut := alCat("(", expLens, " (12529 1122 1683 561) (5 3 t t 9 5 11))")
-	writeFile(lp, xatP13aSrc())
-	ce := xatFirstErr(
-		[]any{
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase13A -O1"),
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase13A -O2"),
-		},
-	)
-	if (!(ce == nil)) {
-		return ce, 0
-	} else {
-		eBin := xatFirstErr(
-			[]any{
-				xatCheckLddStatic(bp1, "Phase13A -O1 ELF64"),
-				xatCheckObjdumpElf(bp1, "Phase13A -O1 ELF64"),
-				xatCheckLddStatic(bp2, "Phase13A -O2 ELF64"),
-				xatCheckObjdumpElf(bp2, "Phase13A -O2 ELF64"),
-			},
-		)
-		if (!(eBin == nil)) {
-			return eBin, 0
-		} else {
-			ok1, out1, err1 := xatExecCheck([]any{bp1, "--call", "p13a-run"}, "", "Phase13A -O1 run")
-			if (ok1 == nil) {
-				return out1, 0
-			} else {
-				ok2, out2, err2 := xatExecCheck([]any{bp2, "--call", "p13a-run"}, "", "Phase13A -O2 run")
-				if (ok2 == nil) {
-					return out2, 0
-				} else {
-					s1 := xatTrim(out1)
-					s2 := xatTrim(out2)
-					if (!(alEqual(s1, expOut))) {
-						return alCat("Phase13A -O1 expected mismatch:\n  GOT=", s1, "\n  EXP=", expOut), 0
-					} else if (!(alEqual(s1, s2))) {
-						return alCat("Phase13A -O1 vs -O2 parity mismatch:\n  O1=", s1, "\n  O2=", s2), 0
-					} else {
-						ok1g, out1g, err1g := xatExecCheck([]any{bp1, "--gc-size", "65536", "--call", "p13a-run"}, "", "Phase13A -O1 GC64K")
-						if ((ok1g == nil) || (!(alEqual(xatTrim(out1g), s1)))) {
-							return alCat("Phase13A -O1 GC64K mismatch: ", out1g), 0
-						} else {
-							ok2g, out2g, err2g := xatExecCheck(
-	[]any{bp2, "--gc-size", "65536", "--gc-stats", "--call", "p13a-run"},
-	"",
-	"Phase13A -O2 GC64K",
-)
-							if ((ok2g == nil) || (!(alEqual(xatTrim(out2g), s1)))) {
-								return alCat("Phase13A -O2 GC64K mismatch: ", out2g), 0
-							} else {
-								return nil, xatExtractIntAfter(err2g, "GC_COLLECTIONS=")
-							}
-						}
-					}
-				}
-			}
-		}
-	}
+	return xatParityBins(comp, lp, bp1, bp2, "p13a-run", expOut, "Phase13A")
 }
 
 // Return the Phase 13B flat-vector FBIP fixture (`i64-vec`, `vec`, `f64-vec`, `axpy`, aliasing CoW safety, const literals, and `rev-vlin-log` eval order).
@@ -12493,67 +12305,12 @@ func xatP13bSrc() any {
 
 // Phase 13B: verify flat-vector FBIP and aliasing CoW preservation across -O1, -O2, GC64K, `ldd`, and `objdump`.
 // !caps: (!io !fs !exec)
-func xatRunP13b(comp any, td any) (any, any) {
-	lp := xatPathJoin(td, "p13b_fbip.aln")
+func xatRunP13b(comp any, td any) any {
+	lp := xatPutFile(td, "p13b_fbip.aln", xatP13bSrc())
 	bp1 := xatPathJoin(td, "p13b_o1_elf")
 	bp2 := xatPathJoin(td, "p13b_o2_elf")
 	expOut := alCat("A\nB\nA\nB\nA\nB\nA\nB\n", "(2001000 455 9810 16000 32 (70 55) (2 99 11 t) 16 6 10)")
-	writeFile(lp, xatP13bSrc())
-	ce := xatFirstErr(
-		[]any{
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase13B -O1"),
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase13B -O2"),
-		},
-	)
-	if (!(ce == nil)) {
-		return ce, 0
-	} else {
-		eBin := xatFirstErr(
-			[]any{
-				xatCheckLddStatic(bp1, "Phase13B -O1 ELF64"),
-				xatCheckObjdumpElf(bp1, "Phase13B -O1 ELF64"),
-				xatCheckLddStatic(bp2, "Phase13B -O2 ELF64"),
-				xatCheckObjdumpElf(bp2, "Phase13B -O2 ELF64"),
-			},
-		)
-		if (!(eBin == nil)) {
-			return eBin, 0
-		} else {
-			ok1, out1, err1 := xatExecCheck([]any{bp1, "--call", "p13b-run"}, "", "Phase13B -O1 run")
-			if (ok1 == nil) {
-				return out1, 0
-			} else {
-				ok2, out2, err2 := xatExecCheck([]any{bp2, "--call", "p13b-run"}, "", "Phase13B -O2 run")
-				if (ok2 == nil) {
-					return out2, 0
-				} else {
-					s1 := xatTrim(out1)
-					s2 := xatTrim(out2)
-					if (!(alEqual(s1, expOut))) {
-						return alCat("Phase13B -O1 expected mismatch:\n  GOT=", s1, "\n  EXP=", expOut), 0
-					} else if (!(alEqual(s1, s2))) {
-						return alCat("Phase13B -O1 vs -O2 parity mismatch:\n  O1=", s1, "\n  O2=", s2), 0
-					} else {
-						ok1g, out1g, err1g := xatExecCheck([]any{bp1, "--gc-size", "65536", "--call", "p13b-run"}, "", "Phase13B -O1 GC64K")
-						if ((ok1g == nil) || (!(alEqual(xatTrim(out1g), s1)))) {
-							return alCat("Phase13B -O1 GC64K mismatch: ", out1g), 0
-						} else {
-							ok2g, out2g, err2g := xatExecCheck(
-	[]any{bp2, "--gc-size", "65536", "--gc-stats", "--call", "p13b-run"},
-	"",
-	"Phase13B -O2 GC64K",
-)
-							if ((ok2g == nil) || (!(alEqual(xatTrim(out2g), s1)))) {
-								return alCat("Phase13B -O2 GC64K mismatch: ", out2g), 0
-							} else {
-								return nil, xatExtractIntAfter(err2g, "GC_COLLECTIONS=")
-							}
-						}
-					}
-				}
-			}
-		}
-	}
+	return xatParityBins(comp, lp, bp1, bp2, "p13b-run", expOut, "Phase13B")
 }
 
 // Return the Phase 13C fixture testing self-TCO LICM (`xmm12..15` + shadowing), call-free GPR regalloc (`cf-let-bug`, 6-arg str), and leaf string `case`.
@@ -12616,67 +12373,12 @@ func xatP13cSrc() any {
 
 // Phase 13C: verify self-TCO LICM, call-free GPR allocation, and leaf string `case` across -O1, -O2, GC64K, `ldd`, and `objdump`.
 // !caps: (!io !fs !exec)
-func xatRunP13c(comp any, td any) (any, any) {
-	lp := xatPathJoin(td, "p13c_licm_cf.aln")
+func xatRunP13c(comp any, td any) any {
+	lp := xatPutFile(td, "p13c_licm_cf.aln", xatP13cSrc())
 	bp1 := xatPathJoin(td, "p13c_o1_elf")
 	bp2 := xatPathJoin(td, "p13c_o2_elf")
 	expOut := "(0 320000 1300 1500 225 930 42 (\"fact\" \"on\") nil nil)"
-	writeFile(lp, xatP13cSrc())
-	ce := xatFirstErr(
-		[]any{
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase13C -O1"),
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase13C -O2"),
-		},
-	)
-	if (!(ce == nil)) {
-		return ce, 0
-	} else {
-		eBin := xatFirstErr(
-			[]any{
-				xatCheckLddStatic(bp1, "Phase13C -O1 ELF64"),
-				xatCheckObjdumpElf(bp1, "Phase13C -O1 ELF64"),
-				xatCheckLddStatic(bp2, "Phase13C -O2 ELF64"),
-				xatCheckObjdumpElf(bp2, "Phase13C -O2 ELF64"),
-			},
-		)
-		if (!(eBin == nil)) {
-			return eBin, 0
-		} else {
-			ok1, out1, err1 := xatExecCheck([]any{bp1, "--call", "p13c-run"}, "", "Phase13C -O1 run")
-			if (ok1 == nil) {
-				return out1, 0
-			} else {
-				ok2, out2, err2 := xatExecCheck([]any{bp2, "--call", "p13c-run"}, "", "Phase13C -O2 run")
-				if (ok2 == nil) {
-					return out2, 0
-				} else {
-					s1 := xatTrim(out1)
-					s2 := xatTrim(out2)
-					if (!(alEqual(s1, expOut))) {
-						return alCat("Phase13C -O1 expected mismatch:\n  GOT=", s1, "\n  EXP=", expOut), 0
-					} else if (!(alEqual(s1, s2))) {
-						return alCat("Phase13C -O1 vs -O2 parity mismatch:\n  O1=", s1, "\n  O2=", s2), 0
-					} else {
-						ok1g, out1g, err1g := xatExecCheck([]any{bp1, "--gc-size", "65536", "--call", "p13c-run"}, "", "Phase13C -O1 GC64K")
-						if ((ok1g == nil) || (!(alEqual(xatTrim(out1g), s1)))) {
-							return alCat("Phase13C -O1 GC64K mismatch: ", out1g), 0
-						} else {
-							ok2g, out2g, err2g := xatExecCheck(
-	[]any{bp2, "--gc-size", "65536", "--gc-stats", "--call", "p13c-run"},
-	"",
-	"Phase13C -O2 GC64K",
-)
-							if ((ok2g == nil) || (!(alEqual(xatTrim(out2g), s1)))) {
-								return alCat("Phase13C -O2 GC64K mismatch: ", out2g), 0
-							} else {
-								return nil, xatExtractIntAfter(err2g, "GC_COLLECTIONS=")
-							}
-						}
-					}
-				}
-			}
-		}
-	}
+	return xatParityBins(comp, lp, bp1, bp2, "p13c-run", expOut, "Phase13C")
 }
 
 // Return the 33-check JIT sandbox capability/nesting/cost/stack fixture (blocks `jit` escalation, `xa-try` nesting, deep ASTs, and compile-time DoS).
@@ -12787,101 +12489,103 @@ func xatSecSandboxRun(cfg any, td any) any {
 	t0 := sysTimeNs()
 	comp := alGet(cfg, "compiler")
 	cliBin := alGet(cfg, "cli")
-	lp := xatPathJoin(td, "sec_sb.aln")
-	lpTry := xatPathJoin(td, "sec_try.aln")
-	lpJit := xatPathJoin(td, "sec_jit.aln")
+	lp := xatPutFile(td, "sec_sb.aln", xatSecSandboxSrc())
+	lpTry := xatPutFile(td, "sec_try.aln", "(def f () !try (xa-try (lambda () (+ 1 2))))\n")
+	lpJit := xatPutFile(
+		td,
+		"sec_jit.aln",
+		"(def f () !jit (xa-jit-call (quote ((def h () 1))) \"h\" nil))\n",
+	)
 	outBad := xatPathJoin(td, "sec_bad_elf")
 	exp := "(t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t)"
-	_w1 := writeFile(lp, xatSecSandboxSrc())
-	_w2 := writeFile(lpTry, "(def f () !try (xa-try (lambda () (+ 1 2))))\n")
-	_w3 := writeFile(lpJit, "(def f () !jit (xa-jit-call (quote ((def h () 1))) \"h\" nil))\n")
-	err := xatFirstErr(
-		[]any{
+	return alOr(
+		xatChecks(
 			xatCmdCallOk(comp, "--jit-aln", lp, "sec-run", exp, "SecSandbox caps/nesting/stack"),
-			xatExpectOkExact(
-				[]any{comp, "--gc-size", "65536", "--jit-aln", lp, "--call", "sec-run"},
+			_exact(
+				comp("--gc-size", "65536", "--jit-aln", lp, "--call", "sec-run"),
 				exp,
 				"SecSandbox GC64K",
 			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--file", lpTry, "--caps", "jit", "--bin", outBad},
-				[]any{"Capability", "try"},
+			_fail(
+				cliBin("--compiler", comp, "--file", lpTry, "--caps", "jit", "--bin", outBad),
+				"Capability"("try"),
 				"SecSandbox jit does not grant xa-try",
 			),
-			xatExpectOkTokens(
-				[]any{cliBin, "--compiler", comp, "--file", lpTry, "--caps", "try", "--run", "f"},
-				[]any{"ok"},
+			_ok(
+				cliBin("--compiler", comp, "--file", lpTry, "--caps", "try", "--run", "f"),
+				"ok"(),
 				"SecSandbox try cap grants xa-try",
 			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--file", lpJit, "--caps", "try", "--bin", outBad},
-				[]any{"Capability", "jit"},
+			_fail(
+				cliBin("--compiler", comp, "--file", lpJit, "--caps", "try", "--bin", outBad),
+				"Capability"("jit"),
 				"SecSandbox try does not grant xa-jit-call",
 			),
+		),
+		func() any {
+			return func() any {
+				ddir := xatPathJoin(td, "secd")
+				_mk := sysMkdir(ddir)
+				return alOr(
+					xatExpectOkTokens(
+						[]any{cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"},
+						[]any{"\"ok\":true"},
+						"SecSandbox daemon-start",
+					),
+					func() any {
+						return func() any {
+							ed := xatChecks(
+								_failOut(
+									cliBin(
+										"--eval-fast",
+										"(def g (n) (+ 1 (g (+ n 1)))) (def f () (g 0))",
+										"--run",
+										"f",
+										"--daemon-dir",
+										ddir,
+										"--json",
+									),
+									"\"ok\":false"("stack limit"),
+									"SecSandbox daemon deep recursion -> err",
+								),
+								_ok(
+									cliBin(
+										"--eval-fast",
+										"(def ok (x) (+ x 5))",
+										"--run",
+										"ok",
+										"--args",
+										"(37)",
+										"--daemon-dir",
+										ddir,
+										"--json",
+									),
+									"\"ok\":true"("42"),
+									"SecSandbox daemon alive after stack overflow",
+								),
+							)
+							est := xatExpectOkTokens(
+								[]any{cliBin, "--daemon-stop", "--daemon-dir", ddir, "--json"},
+								[]any{"\"ok\":true"},
+								"SecSandbox daemon-stop",
+							)
+							if (!(ed == nil)) {
+								return ed
+							} else if (!(est == nil)) {
+								return est
+							} else {
+								return xatPass(
+									t0,
+									"SecSandbox",
+									"jit/nested/xa-try caps, 16 MiB sandbox stack, nesting/width/cost guards (time-bounded), daemon survival OK",
+								)
+							}
+						}()
+					},
+				)
+			}()
 		},
 	)
-	if (!(err == nil)) {
-		return err
-	} else {
-		ddir := xatPathJoin(td, "secd")
-		_mk := sysMkdir(ddir)
-		es := xatExpectOkTokens(
-			[]any{cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"},
-			[]any{"\"ok\":true"},
-			"SecSandbox daemon-start",
-		)
-		if (!(es == nil)) {
-			return es
-		} else {
-			ed := xatFirstErr(
-				[]any{
-					xatExpectFailStdoutTokens(
-						[]any{
-							cliBin,
-							"--eval-fast",
-							"(def g (n) (+ 1 (g (+ n 1)))) (def f () (g 0))",
-							"--run",
-							"f",
-							"--daemon-dir",
-							ddir,
-							"--json",
-						},
-						[]any{"\"ok\":false", "stack limit"},
-						"SecSandbox daemon deep recursion -> err",
-					),
-					xatExpectOkTokens(
-						[]any{
-							cliBin,
-							"--eval-fast",
-							"(def ok (x) (+ x 5))",
-							"--run",
-							"ok",
-							"--args",
-							"(37)",
-							"--daemon-dir",
-							ddir,
-							"--json",
-						},
-						[]any{"\"ok\":true", "42"},
-						"SecSandbox daemon alive after stack overflow",
-					),
-				},
-			)
-			est := xatExpectOkTokens(
-				[]any{cliBin, "--daemon-stop", "--daemon-dir", ddir, "--json"},
-				[]any{"\"ok\":true"},
-				"SecSandbox daemon-stop",
-			)
-			if (!(ed == nil)) {
-				return ed
-			} else if (!(est == nil)) {
-				return est
-			} else {
-				print(alCat("  [PASS] SecSandbox (", alStr(xatMsSince(t0)), " ms): ", "jit/nested/xa-try caps, 16 MiB sandbox stack, nesting/width/cost guards (time-bounded), daemon survival OK"))
-				return nil
-			}
-		}
-	}
 }
 
 // Run Phase 13A (AVX2+FMA3), 13B (flat-vector FBIP), and 13C (LICM + call-free GPR) and print the Phase 13 summary.
@@ -12889,35 +12593,29 @@ func xatSecSandboxRun(cfg any, td any) any {
 func xatRunPhase13Core(cfg any, td any) any {
 	t0 := sysTimeNs()
 	comp := alGet(cfg, "compiler")
-	e13a, gcA := xatRunP13a(comp, td)
-	if (!(e13a == nil)) {
-		return e13a
-	} else {
-		e13b, gcB := xatRunP13b(comp, td)
-		if (!(e13b == nil)) {
-			return e13b
-		} else {
-			e13c, gcC := xatRunP13c(comp, td)
-			if (!(e13c == nil)) {
-				return e13c
-			} else {
-				ms := xatMsSince(t0)
-				print(alCat("  [PASS] Phase 13 (", alStr(ms), " ms): ", "AVX2+FMA3(0..33/set/put/BigInt/alias)+FBIP(i64/vec/f64/axpy/alias/const/rev-vlin-log)+", "LICM(xmm12..15/shadow)+CF-GPR(r8/r9/r11/cf-let-bug/dyn-cca)+leaf-case(-O1==-O2==GC64K(", alStr(gcA), ",", alStr(gcB), ",", alStr(gcC), ")) OK"))
-				return nil
-			}
-		}
-	}
+	return xatBindErr(
+		e13a(gcA),
+		xatRunP13a(comp, td),
+		xatBindErr(
+			e13b(gcB),
+			xatRunP13b(comp, td),
+			xatBindErr(
+				e13c(gcC),
+				xatRunP13c(comp, td),
+				xatPass(
+					t0,
+					"Phase 13",
+					alCat("AVX2+FMA3(0..33/set/put/BigInt/alias)+FBIP(i64/vec/f64/axpy/alias/const/rev-vlin-log)+", "LICM(xmm12..15/shadow)+CF-GPR(r8/r9/r11/cf-let-bug/dyn-cca)+leaf-case(-O1==-O2==GC64K(", alStr(gcA), ",", alStr(gcB), ",", alStr(gcC), ")) OK"),
+				),
+			),
+		),
+	)
 }
 
 // Phase 13: run the JIT sandbox security suite followed by AVX2+FMA3, flat-vector FBIP, and LICM/regalloc checks.
 // !caps: (!io !fs !exec)
 func xatRunPhase13(cfg any, td any) any {
-	esec := xatSecSandboxRun(cfg, td)
-	if (!(esec == nil)) {
-		return esec
-	} else {
-		return xatRunPhase13Core(cfg, td)
-	}
+	return alOr(xatSecSandboxRun(cfg, td), func() any { return xatRunPhase13Core(cfg, td) })
 }
 
 // Write an executable canary script at a path to test that tools never execute planted CWD or sibling binaries.
@@ -12932,12 +12630,12 @@ func xatSecToolchainPlanted(path any, body any) any {
 // !caps: (!fs !exec)
 func xatSecToolchainA1(comp any, td any) any {
 	evil := xatPathJoin(td, "a1_evil")
-	lp := xatPathJoin(td, "a1.aln")
 	bp := xatPathJoin(td, "a1_elf")
 	_m := sysMkdir(evil)
 	_p := xatSecToolchainPlanted(xatPathJoin(evil, "true"), "#!/bin/sh\n: > planted_marker\nexit 7\n")
-	_w := writeFile(
-		lp,
+	lp := xatPutFile(
+		td,
+		"a1.aln",
 		stringJoin(
 			[]any{
 				"(def sx-bare () !exec (car (sys-exec (list \"true\") \"\")))",
@@ -13034,7 +12732,6 @@ func xatSecToolchainA3(cliBin any, td any) any {
 // !caps: (!fs !exec)
 func xatSecToolchainA4(comp any, td any) any {
 	fp := xatPathJoin(td, "a4_data.txt")
-	zp := xatPathJoin(td, "a4_empty.txt")
 	lp := xatPathJoin(td, "a4.aln")
 	bp := xatPathJoin(td, "a4_elf")
 	_f := sysExec(
@@ -13047,7 +12744,7 @@ func xatSecToolchainA4(comp any, td any) any {
 		},
 		"",
 	)
-	_z := writeFile(zp, "")
+	zp := xatPutFile(td, "a4_empty.txt", "")
 	src := stringJoin(
 		[]any{
 			"(def sx-mm () (!fs !exec)",
@@ -13063,18 +12760,20 @@ func xatSecToolchainA4(comp any, td any) any {
 		"\n",
 	)
 	_w2 := writeFile(lp, src)
-	ce := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "SecA4 compile")
-	if (!(ce == nil)) {
-		return ce
-	} else {
-		r := sysExec([]any{bp, "--call", "sx-mm"}, "")
-		out := xatTrim(alHead(alTail(r)))
-		if ((alHead(r) == 0) && alTruthy(xatContains(out, "6008 \"ORIGINAL\" \"ORIGINAL\" 120 0)"))) {
-			return nil
-		} else {
-			return alCat("SecA4 mmap-file not a snapshot (rc=", alStr(alHead(r)), " out=", xatTrunc(out, 160), " err=", xatTrunc(nth(2, r), 80), ")")
-		}
-	}
+	return alOr(
+		xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "SecA4 compile"),
+		func() any {
+			return func() any {
+				r := sysExec([]any{bp, "--call", "sx-mm"}, "")
+				out := xatTrim(alHead(alTail(r)))
+				if ((alHead(r) == 0) && alTruthy(xatContains(out, "6008 \"ORIGINAL\" \"ORIGINAL\" 120 0)"))) {
+					return nil
+				} else {
+					return alCat("SecA4 mmap-file not a snapshot (rc=", alStr(alHead(r)), " out=", xatTrunc(out, 160), " err=", xatTrunc(nth(2, r), 80), ")")
+				}
+			}()
+		},
+	)
 }
 
 // A5: build/script hygiene + --eval-fast limit validation.
@@ -13091,33 +12790,30 @@ func xatSecToolchainA5(cliBin any) any {
 		(!(alTruthy(xatContains(rv, "mktemp-dir"))))) {
 		return "SecA5 bench scripts still use predictable /tmp dirs"
 	} else {
-		return xatFirstErr(
-			[]any{
-				xatExpectFailTokens(
-					[]any{cliBin, "--eval-fast", "(def sq (x) x)", "--run", "sq", "--max-bytes", "0", "--json"},
-					[]any{"positive decimal"},
-					"SecA5 --max-bytes 0",
+		return xatChecks(
+			_fail(
+				cliBin("--eval-fast", "(def sq (x) x)", "--run", "sq", "--max-bytes", "0", "--json"),
+				("positive decimal")(),
+				"SecA5 --max-bytes 0",
+			),
+			_fail(
+				cliBin("--eval-fast", "(def sq (x) x)", "--run", "sq", "--max-steps", "00", "--json"),
+				("positive decimal")(),
+				"SecA5 --max-steps 00",
+			),
+			_fail(
+				cliBin(
+					"--eval-fast",
+					"(def sq (x) x)",
+					"--run",
+					"sq",
+					"--max-bytes",
+					"99999999999999999999",
+					"--json",
 				),
-				xatExpectFailTokens(
-					[]any{cliBin, "--eval-fast", "(def sq (x) x)", "--run", "sq", "--max-steps", "00", "--json"},
-					[]any{"positive decimal"},
-					"SecA5 --max-steps 00",
-				),
-				xatExpectFailTokens(
-					[]any{
-						cliBin,
-						"--eval-fast",
-						"(def sq (x) x)",
-						"--run",
-						"sq",
-						"--max-bytes",
-						"99999999999999999999",
-						"--json",
-					},
-					[]any{"positive decimal"},
-					"SecA5 --max-bytes huge",
-				),
-			},
+				("positive decimal")(),
+				"SecA5 --max-bytes huge",
+			),
 		)
 	}
 }
@@ -13558,44 +13254,43 @@ func xatRunSecToolchain(cfg any, td any) any {
 	t0 := sysTimeNs()
 	comp := alGet(cfg, "compiler")
 	cli := alGet(cfg, "cli")
-	e := xatFirstErr(
-		[]any{
-			xatSecToolchainA1(comp, td),
-			xatSecToolchainA2(cli, comp, td),
-			xatSecToolchainA3(cli, td),
-			xatSecToolchainA4(comp, td),
-			xatSecToolchainA5(cli),
-			xatSecToolchainA6(cli, comp, td),
-			xatSecToolchainA7(cli, td),
-			xatSecToolchainA8(cli, td),
-			xatSecToolchainA9(cli, td),
-			xatSecToolchainA10(cli, td),
-			xatSecToolchainA11(cli, td),
-			xatSecToolchainA12(cli, td),
-			xatSecToolchainA13(cli, td),
-			xatSecToolchainA14(alGet(cfg, "linker"), comp, td),
-			xatSecToolchainA15(cli, comp, td, alGet(cfg, "linker")),
-			xatSecPgFixtures(alGet(cfg, "linker"), cli, td),
-			xatSecToolchainA16(cli, comp, alGet(cfg, "eval"), td, alGet(cfg, "linker")),
+	return alOr(
+		xatFirstErr(
+			[]any{
+				xatSecToolchainA1(comp, td),
+				xatSecToolchainA2(cli, comp, td),
+				xatSecToolchainA3(cli, td),
+				xatSecToolchainA4(comp, td),
+				xatSecToolchainA5(cli),
+				xatSecToolchainA6(cli, comp, td),
+				xatSecToolchainA7(cli, td),
+				xatSecToolchainA8(cli, td),
+				xatSecToolchainA9(cli, td),
+				xatSecToolchainA10(cli, td),
+				xatSecToolchainA11(cli, td),
+				xatSecToolchainA12(cli, td),
+				xatSecToolchainA13(cli, td),
+				xatSecToolchainA14(alGet(cfg, "linker"), comp, td),
+				xatSecToolchainA15(cli, comp, td, alGet(cfg, "linker")),
+				xatSecPgFixtures(alGet(cfg, "linker"), cli, td),
+				xatSecToolchainA16(cli, comp, alGet(cfg, "eval"), td, alGet(cfg, "linker")),
+			},
+		),
+		func() any {
+			return func() any {
+				print(alCat("  [PASS] Security/toolchain (", alStr(xatMsSince(t0)), " ms): sys-exec-no-CWD-exec+CLI-absolute-tool-resolution+git-textconv-abs+mmap-file-snapshot+script-hygiene OK"))
+				return nil
+			}()
 		},
 	)
-	if (e == nil) {
-		print(alCat("  [PASS] Security/toolchain (", alStr(xatMsSince(t0)), " ms): sys-exec-no-CWD-exec+CLI-absolute-tool-resolution+git-textconv-abs+mmap-file-snapshot+script-hygiene OK"))
-		return nil
-	} else {
-		return e
-	}
 }
 
-// Generic differential harness: compile a snippet at -O1 and -O2, check `ldd`/`objdump`, and assert `-O1 == -O2 == GC64K` against expected output.
+// Build `lp` at -O1/-O2 into `bp1`/`bp2`, require static sane ELF64s, and check `--call entry-fn` output against
+// `exp-out` (when non-nil) with -O1 == -O2 == GC64K parity; returns `(values err o2-gc64k-collections)`.
 // !caps: (!io !fs !exec)
-func xatP14CheckParity(comp any, td any, stem any, srcStr any, entryFn any, expOut any, _unusedPure any, label any) (any, any) {
-	lp := xatPathJoin(td, alCat(stem, ".aln"))
-	bp1 := xatPathJoin(td, alCat(stem, "_o1_elf"))
-	bp2 := xatPathJoin(td, alCat(stem, "_o2_elf"))
+func xatParityBins(comp any, lp any, bp1 any, bp2 any, entryFn any, expOut any, label any) (any, any) {
 	e1 := "xa-compile-air-m4b-elf-packed"
 	e2 := "xa-compile-air-m4b-elf-o2"
-	writeFile(lp, srcStr)
 	ce := xatFirstErr(
 		[]any{
 			xatCompileElf(comp, e1, lp, bp1, alCat(label, " -O1")),
@@ -13655,6 +13350,20 @@ func xatP14CheckParity(comp any, td any, stem any, srcStr any, entryFn any, expO
 			}
 		}
 	}
+}
+
+// Write a snippet as `<td>/<stem>.aln` and run the shared `xat-parity-bins` -O1 == -O2 == GC64K differential harness on it.
+// !caps: (!io !fs !exec)
+func xatP14CheckParity(comp any, td any, stem any, srcStr any, entryFn any, expOut any, _unusedPure any, label any) any {
+	return xatParityBins(
+		comp,
+		xatPutFile(td, alCat(stem, ".aln"), srcStr),
+		xatPathJoin(td, alCat(stem, "_o1_elf")),
+		xatPathJoin(td, alCat(stem, "_o2_elf")),
+		entryFn,
+		expOut,
+		label,
+	)
 }
 
 // Return the Phase 14A fixture testing L1-LUT byte scanners (`bytes-skip-ws`, `bytes-scan-atom`, `bytes-find-byte` over ASCII 0..127) and fast HAMT lookup.
@@ -14236,26 +13945,26 @@ func xatCheckP14dMiniAlien(cfg any, td any) (any, any) {
 		comp := alGet(cfg, "compiler")
 		bp1 := xatPathJoin(td, "p14d_ma_o1")
 		bp2 := xatPathJoin(td, "p14d_ma_o2")
-		okLp := xatPathJoin(td, "p14d_audit_ok.aln")
-		errLp := xatPathJoin(td, "p14d_audit_err.aln")
-		okSrc := stringJoin(
-			[]any{
-				"(defvar g-redef 10)",
-				"(def g-redef (a) a)",
-				"(def + (a) a)",
-				"(def cond (a) a)",
-				"(def p14-ok ()",
-				"  (let (x)",
-				"    (let ((a 1) b (e))",
-				"      (let* (c (d c))",
-				"        (let ((g))",
-				"          (cond (t (+ (g-redef (list x a b c d e g))))))))))",
-			},
-			"\n",
+		okLp := xatPutFile(
+			td,
+			"p14d_audit_ok.aln",
+			stringJoin(
+				[]any{
+					"(defvar g-redef 10)",
+					"(def g-redef (a) a)",
+					"(def + (a) a)",
+					"(def cond (a) a)",
+					"(def p14-ok ()",
+					"  (let (x)",
+					"    (let ((a 1) b (e))",
+					"      (let* (c (d c))",
+					"        (let ((g))",
+					"          (cond (t (+ (g-redef (list x a b c d e g))))))))))",
+				},
+				"\n",
+			),
 		)
-		errSrc := "(def + (a) a)\n(def p14-err () (+ 1 2))\n"
-		writeFile(okLp, okSrc)
-		writeFile(errLp, errSrc)
+		errLp := xatPutFile(td, "p14d_audit_err.aln", "(def + (a) a)\n(def p14-err () (+ 1 2))\n")
 		ce := xatFirstErr(
 			[]any{
 				xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", maSrc, bp1, "Phase14D-mini-alien -O1"),
@@ -14785,129 +14494,124 @@ func xatRunPhase14(cfg any, td any) any {
 	exp14dExp := "((3 314) 3 3 1 10 t 2 1 2 1 55 t 2 1 2 314 28 7 7 314 100 200 28 7 7 314 100 200)"
 	exp14dTco := "(0 1 0 1 0 1 0 1 45 7 (210 230 17 27 37 47 57 67 77 87 2 87) 80 460)"
 	exp14dTry := "(t (11 12 13 14) t (10 12 14 16))"
-	e14a, gcA := xatP14CheckParity(
-	comp,
-	td,
-	"p14a_scan_hamt",
-	xatP14aSrc(),
-	"p14a-run",
-	exp14a,
-	true,
-	"Phase14A",
-)
-	if (!(e14a == nil)) {
-		return e14a
-	} else {
-		e14b, gcB := xatP14CheckParity(comp, td, "p14b_fbip_map", xatP14bSrc(), "p14b-run", exp14b, true, "Phase14B")
-		if (!(e14b == nil)) {
-			return e14b
-		} else if (gcB <= 0) {
-			return alCat("Phase14B GC64K expected >0 minor GCs to verify old-gen CoW fallback, got ", alStr(gcB))
-		} else {
-			e14c1, gcC1 := xatP14CheckParity(
-	comp,
-	td,
-	"p14c_axpy",
-	xatP14cAxpySrc(),
-	"p14c-axpy-run",
-	exp14cAx,
-	true,
-	"Phase14C-axpy",
-)
-			if (!(e14c1 == nil)) {
-				return e14c1
-			} else {
-				e14c2, gcC2 := xatP14CheckParity(
-	comp,
-	td,
-	"p14c_unroll",
-	xatP14cUnrollSrc(),
-	"p14c-unroll-run",
-	exp14cUn,
-	true,
-	"Phase14C-unroll",
-)
-				if (!(e14c2 == nil)) {
-					return e14c2
+	return xatBindErr(
+		e14a(gcA),
+		xatP14CheckParity(
+			comp,
+			td,
+			"p14a_scan_hamt",
+			xatP14aSrc(),
+			"p14a-run",
+			exp14a,
+			true,
+			"Phase14A",
+		),
+		xatBindErr(
+			e14b(gcB),
+			xatP14CheckParity(comp, td, "p14b_fbip_map", xatP14bSrc(), "p14b-run", exp14b, true, "Phase14B"),
+			func() any {
+				if (gcB <= 0) {
+					return alCat("Phase14B GC64K expected >0 minor GCs to verify old-gen CoW fallback, got ", alStr(gcB))
 				} else {
-					e14c3, gcC3 := xatP14CheckParity(
-	comp,
-	td,
-	"p14c_pmap",
-	xatP14cPmapSrc(),
-	"p14c-pmap-run",
-	exp14cPm,
-	true,
-	"Phase14C-pmap",
-)
-					if (!(e14c3 == nil)) {
-						return e14c3
-					} else {
-						e14d1, gcD1 := xatP14CheckParity(
-	comp,
-	td,
-	"p14d_export_fbip",
-	xatP14dExportFbipSrc(),
-	"p14d-exp-run",
-	exp14dExp,
-	true,
-	"Phase14D-export-fbip",
-)
-						if (!(e14d1 == nil)) {
-							return e14d1
-						} else {
-							e14d2, gcD2 := xatP14CheckParity(
-	comp,
-	td,
-	"p14d_tco_leaf_f64",
-	xatP14dTcoLeafF64Src(),
-	"p14d-tco-run",
-	exp14dTco,
-	true,
-	"Phase14D-tco-leaf-f64",
-)
-							if (!(e14d2 == nil)) {
-								return e14d2
-							} else {
-								e14d3, gcD3 := xatP14CheckParity(
-	comp,
-	td,
-	"p14d_pmap_try",
-	xatP14dPmapTrySrc(),
-	"p14d-pmap-try-run",
-	exp14dTry,
-	nil,
-	"Phase14D-pmap-try",
-)
-								if (!(e14d3 == nil)) {
-									return e14d3
-								} else {
-									e14d4, gcD4 := xatCheckP14dMiniAlien(cfg, td)
-									if (!(e14d4 == nil)) {
-										return e14d4
-									} else {
-										e14d5, gcD5 := xatCheckP14dR2(comp, td)
-										if (!(e14d5 == nil)) {
-											return e14d5
-										} else {
-											e14e, gcE := xatCheckP14e(comp, td)
-											if (!(e14e == nil)) {
-												return e14e
-											} else {
-												ms := xatMsSince(t0)
-												print(alCat("  [PASS] Phase 14 (", alStr(ms), " ms): ", "L1-LUT(skip-ws/scan-atom/find-byte 0..127)+HAMT-fast(550sym/fx/mix)+", "HAMT-FBIP(1050sym+1050int/ovw/rw/mid-lin/escape/CoW)+AVX2-4x-axpy(0..65)+", "-O2-unroll4(asc/desc/neg/v3-LICM/i-dep)+pmap(32x4+arena-reset)+", "14D(export-fbip/eq-tco/leaf-let/f64-xmm8/pmap-try/mini-audit/r2-shad-oob)+", "14E(fbip-rev/inline-skip-ws/swar-hash-6ksym/noalloc) -O1==-O2==GC64K(", alStr(gcA), ",", alStr(gcB), ",", alStr(gcC1), ",", alStr(gcC2), ",", alStr(gcC3), ",", alStr(gcD1), ",", alStr(gcD2), ",", alStr(gcD3), ",", alStr(gcD4), ",", alStr(gcD5), ",", alStr(gcE), ") OK"))
-												return nil
-											}
-										}
-									}
-								}
-							}
-						}
-					}
+					return xatBindErr(
+						e14c1(gcC1),
+						xatP14CheckParity(
+							comp,
+							td,
+							"p14c_axpy",
+							xatP14cAxpySrc(),
+							"p14c-axpy-run",
+							exp14cAx,
+							true,
+							"Phase14C-axpy",
+						),
+						xatBindErr(
+							e14c2(gcC2),
+							xatP14CheckParity(
+								comp,
+								td,
+								"p14c_unroll",
+								xatP14cUnrollSrc(),
+								"p14c-unroll-run",
+								exp14cUn,
+								true,
+								"Phase14C-unroll",
+							),
+							xatBindErr(
+								e14c3(gcC3),
+								xatP14CheckParity(
+									comp,
+									td,
+									"p14c_pmap",
+									xatP14cPmapSrc(),
+									"p14c-pmap-run",
+									exp14cPm,
+									true,
+									"Phase14C-pmap",
+								),
+								xatBindErr(
+									e14d1(gcD1),
+									xatP14CheckParity(
+										comp,
+										td,
+										"p14d_export_fbip",
+										xatP14dExportFbipSrc(),
+										"p14d-exp-run",
+										exp14dExp,
+										true,
+										"Phase14D-export-fbip",
+									),
+									xatBindErr(
+										e14d2(gcD2),
+										xatP14CheckParity(
+											comp,
+											td,
+											"p14d_tco_leaf_f64",
+											xatP14dTcoLeafF64Src(),
+											"p14d-tco-run",
+											exp14dTco,
+											true,
+											"Phase14D-tco-leaf-f64",
+										),
+										xatBindErr(
+											e14d3(gcD3),
+											xatP14CheckParity(
+												comp,
+												td,
+												"p14d_pmap_try",
+												xatP14dPmapTrySrc(),
+												"p14d-pmap-try-run",
+												exp14dTry,
+												nil,
+												"Phase14D-pmap-try",
+											),
+											xatBindErr(
+												e14d4(gcD4),
+												xatCheckP14dMiniAlien(cfg, td),
+												xatBindErr(
+													e14d5(gcD5),
+													xatCheckP14dR2(comp, td),
+													xatBindErr(
+														e14e(gcE),
+														xatCheckP14e(comp, td),
+														xatPass(
+															t0,
+															"Phase 14",
+															alCat("L1-LUT(skip-ws/scan-atom/find-byte 0..127)+HAMT-fast(550sym/fx/mix)+", "HAMT-FBIP(1050sym+1050int/ovw/rw/mid-lin/escape/CoW)+AVX2-4x-axpy(0..65)+", "-O2-unroll4(asc/desc/neg/v3-LICM/i-dep)+pmap(32x4+arena-reset)+", "14D(export-fbip/eq-tco/leaf-let/f64-xmm8/pmap-try/mini-audit/r2-shad-oob)+", "14E(fbip-rev/inline-skip-ws/swar-hash-6ksym/noalloc) -O1==-O2==GC64K(", alStr(gcA), ",", alStr(gcB), ",", alStr(gcC1), ",", alStr(gcC2), ",", alStr(gcC3), ",", alStr(gcD1), ",", alStr(gcD2), ",", alStr(gcD3), ",", alStr(gcD4), ",", alStr(gcD5), ",", alStr(gcE), ") OK"),
+														),
+													),
+												),
+											),
+										),
+									),
+								),
+							),
+						),
+					)
 				}
-			}
-		}
-	}
+			}(),
+		),
+	)
 }
 
 // Return the Phase 15 Tier-1 untrusted-JIT security fixture (E1-E4, D1-D4, H1-H3, M1, and audit cases AC1-AM6f).
@@ -15140,94 +14844,90 @@ func xatP15Tier2Src() any {
 // Phase 15B: verify AOT pure `setq` rejection, 2MiB actor deep-vector `str` survival, and A-H2 `f64->int`/shadowing parity.
 // !caps: (!fs !exec)
 func xatRunP15bAot(comp any, td any) any {
-	lpE3 := xatPathJoin(td, "p15_e3_aot.aln")
 	bE31 := xatPathJoin(td, "p15_e3_o1")
 	bE32 := xatPathJoin(td, "p15_e3_o2")
-	lpD1 := xatPathJoin(td, "p15_d1_actor.aln")
 	bD11 := xatPathJoin(td, "p15_d1_o1")
 	bD12 := xatPathJoin(td, "p15_d1_o2")
-	lpAh2 := xatPathJoin(td, "p15_ah2_aot.aln")
 	bAh21 := xatPathJoin(td, "p15_ah2_o1")
 	bAh22 := xatPathJoin(td, "p15_ah2_o2")
-	srcE3 := "(let ((a 0) (b 0)) (let ((f (lambda (v) (setq a v) b))) (funcall f 0)))\n(def main () 0)\n"
-	srcD1 := stringJoin(
-		[]any{
-			"(def- p15-mkv (n v) (if (fx<= n 0) v (p15-mkv (fx- n 1) (vec v))))",
-			"(def p15-d1-actor () (!actors !try)",
-			"  (let* ((me (self))",
-			"         (_ (spawn (lambda ()",
-			"                     (let ((r (xa-try (lambda () (len (str (p15-mkv 20000 0)))))))",
-			"                       (send me (and (vecp r) (fx>= (len r) 2)",
-			"                                     (or (eq (at r 0) 'err)",
-			"                                         (and (eq (at r 0) 'ok) (numberp (at r 1)) (fx> (at r 1) 0)))))))",
-			"                   nil)))",
-			"    (recv-timeout 5000)))",
-		},
-		"\n",
+	lpE3 := xatPutFile(
+		td,
+		"p15_e3_aot.aln",
+		"(let ((a 0) (b 0)) (let ((f (lambda (v) (setq a v) b))) (funcall f 0)))\n(def main () 0)\n",
 	)
-	srcAh2 := stringJoin(
-		[]any{
-			"(def cat (x) x)",
-			"(def len (x) \"abc\")",
-			"(def error (x) 0)",
-			"(def- k (n) n)",
-			"(def typed-id ((n int)) -> int n)",
-			"(def apply-bi (vec-len x) (vec-len x))",
-			"(def apply-fx (fx+ x) (progn (fx+ x \"ok\") x))",
-			"(def p15-ah2-run ()",
-			"  (let* ((a (f64->int (f64* (f64 1000000000) (f64 2000000000))))",
-			"         (b (int (f64* (f64 1000000000) (f64 2000000000))))",
-			"         (c (cat 42))",
-			"         (d (k (len 0)))",
-			"         (e (if nil \"ok\" (error 0)))",
-			"         (f (apply-bi (lambda (v) \"ok\") 42))",
-			"         (g (apply-fx (lambda (u s) s) (typed-id 7))))",
-			"    (list a (+ a 1) b (+ b 2) c d e f g)))",
-		},
-		"\n",
+	lpD1 := xatPutFile(
+		td,
+		"p15_d1_actor.aln",
+		stringJoin(
+			[]any{
+				"(def- p15-mkv (n v) (if (fx<= n 0) v (p15-mkv (fx- n 1) (vec v))))",
+				"(def p15-d1-actor () (!actors !try)",
+				"  (let* ((me (self))",
+				"         (_ (spawn (lambda ()",
+				"                     (let ((r (xa-try (lambda () (len (str (p15-mkv 20000 0)))))))",
+				"                       (send me (and (vecp r) (fx>= (len r) 2)",
+				"                                     (or (eq (at r 0) 'err)",
+				"                                         (and (eq (at r 0) 'ok) (numberp (at r 1)) (fx> (at r 1) 0)))))))",
+				"                   nil)))",
+				"    (recv-timeout 5000)))",
+			},
+			"\n",
+		),
+	)
+	lpAh2 := xatPutFile(
+		td,
+		"p15_ah2_aot.aln",
+		stringJoin(
+			[]any{
+				"(def cat (x) x)",
+				"(def len (x) \"abc\")",
+				"(def error (x) 0)",
+				"(def- k (n) n)",
+				"(def typed-id ((n int)) -> int n)",
+				"(def apply-bi (vec-len x) (vec-len x))",
+				"(def apply-fx (fx+ x) (progn (fx+ x \"ok\") x))",
+				"(def p15-ah2-run ()",
+				"  (let* ((a (f64->int (f64* (f64 1000000000) (f64 2000000000))))",
+				"         (b (int (f64* (f64 1000000000) (f64 2000000000))))",
+				"         (c (cat 42))",
+				"         (d (k (len 0)))",
+				"         (e (if nil \"ok\" (error 0)))",
+				"         (f (apply-bi (lambda (v) \"ok\") 42))",
+				"         (g (apply-fx (lambda (u s) s) (typed-id 7))))",
+				"    (list a (+ a 1) b (+ b 2) c d e f g)))",
+			},
+			"\n",
+		),
 	)
 	expAh2 := "(2000000000000000000 2000000000000000001 2000000000000000000 2000000000000000002 42 \"abc\" 0 \"ok\" 7)"
-	writeFile(lpE3, srcE3)
-	writeFile(lpD1, srcD1)
-	writeFile(lpAh2, srcAh2)
-	return xatFirstErr(
-		[]any{
-			xatExpectFailTokens(
-				[]any{
-					comp,
-					"--call",
-					"xa-compile-air-m4b-elf-packed",
-					"--aln-file-arg",
-					lpE3,
-					"--out-elf",
-					bE31,
-				},
-				[]any{"Pure error"},
-				"Phase15B E3 AOT -O1 setq rejected",
-			),
-			xatExpectFailTokens(
-				[]any{comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", lpE3, "--out-elf", bE32},
-				[]any{"Pure error"},
-				"Phase15B E3 AOT -O2 setq rejected",
-			),
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lpD1, bD11, "Phase15B D1 actor -O1"),
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lpD1, bD12, "Phase15B D1 actor -O2"),
-			xatCallOk(bD11, "p15-d1-actor", "(ok . t)", "Phase15B D1 2MiB actor -O1"),
-			xatCallOk(bD12, "p15-d1-actor", "(ok . t)", "Phase15B D1 2MiB actor -O2"),
-			xatCmdCallOk(
-				bD12,
-				"--gc-size",
-				"65536",
-				"p15-d1-actor",
-				"(ok . t)",
-				"Phase15B D1 2MiB actor GC64K",
-			),
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lpAh2, bAh21, "Phase15B A-H2 AOT -O1"),
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lpAh2, bAh22, "Phase15B A-H2 AOT -O2"),
-			xatCallOk(bAh21, "p15-ah2-run", expAh2, "Phase15B A-H2 AOT -O1 run"),
-			xatCallOk(bAh22, "p15-ah2-run", expAh2, "Phase15B A-H2 AOT -O2 run"),
-			xatCmdCallOk(bAh22, "--gc-size", "65536", "p15-ah2-run", expAh2, "Phase15B A-H2 AOT GC64K"),
-		},
+	return xatChecks(
+		_fail(
+			comp("--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lpE3, "--out-elf", bE31),
+			("Pure error")(),
+			"Phase15B E3 AOT -O1 setq rejected",
+		),
+		_fail(
+			comp("--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", lpE3, "--out-elf", bE32),
+			("Pure error")(),
+			"Phase15B E3 AOT -O2 setq rejected",
+		),
+		xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lpD1, bD11, "Phase15B D1 actor -O1"),
+		xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lpD1, bD12, "Phase15B D1 actor -O2"),
+		xatCallOk(bD11, "p15-d1-actor", "(ok . t)", "Phase15B D1 2MiB actor -O1"),
+		xatCallOk(bD12, "p15-d1-actor", "(ok . t)", "Phase15B D1 2MiB actor -O2"),
+		xatCmdCallOk(
+			bD12,
+			"--gc-size",
+			"65536",
+			"p15-d1-actor",
+			"(ok . t)",
+			"Phase15B D1 2MiB actor GC64K",
+		),
+		xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lpAh2, bAh21, "Phase15B A-H2 AOT -O1"),
+		xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lpAh2, bAh22, "Phase15B A-H2 AOT -O2"),
+		xatCallOk(bAh21, "p15-ah2-run", expAh2, "Phase15B A-H2 AOT -O1 run"),
+		xatCallOk(bAh22, "p15-ah2-run", expAh2, "Phase15B A-H2 AOT -O2 run"),
+		xatCmdCallOk(bAh22, "--gc-size", "65536", "p15-ah2-run", expAh2, "Phase15B A-H2 AOT GC64K"),
 	)
 }
 
@@ -15301,33 +15001,26 @@ func xatRunP15dCli(cliBin any, comp any, td any) any {
 	} else if (alEqual(cliBin, "") || (xatStatExists(cliBin) == nil)) {
 		return nil
 	} else {
-		fOk := xatPathJoin(td, "p15_cli_ok.aln")
-		fArgs := xatPathJoin(td, "p15_cli_args.aln")
-		fBad := xatPathJoin(td, "p15_cli_bad.aln")
-		fLoop := xatPathJoin(td, "p15_cli_loop.aln")
-		fFargProg := xatPathJoin(td, "p15_cli_farg_prog.aln")
-		fFargDat := xatPathJoin(td, "p15_cli_farg_dat.txt")
 		fBig := xatPathJoin(td, "p15_cli_bh1_big.aln")
 		d100 := xatP15RepeatChunk(10, "9999999999", nil)
 		d1000 := xatP15RepeatChunk(10, d100, nil)
 		d400k := xatP15RepeatChunk(400, d1000, nil)
-		writeFile(fOk, "(def main () (+ 20 22))\n")
-		writeFile(fArgs, "(def main (a b) (+ a b))\n")
-		writeFile(fBad, "(def main () (read-file \"/etc/passwd\"))\n")
-		writeFile(fLoop, "(def spin (n) (spin (+ n 1)))\n(def main () (spin 0))\n")
-		writeFile(fFargProg, "(def main (s) (cat \"GOT:\" s))\n")
-		writeFile(fFargDat, "hello-safe-jit")
+		fOk := xatPutFile(td, "p15_cli_ok.aln", "(def main () (+ 20 22))\n")
+		fArgs := xatPutFile(td, "p15_cli_args.aln", "(def main (a b) (+ a b))\n")
+		fBad := xatPutFile(td, "p15_cli_bad.aln", "(def main () (read-file \"/etc/passwd\"))\n")
+		fLoop := xatPutFile(td, "p15_cli_loop.aln", "(def spin (n) (spin (+ n 1)))\n(def main () (spin 0))\n")
+		fFargProg := xatPutFile(td, "p15_cli_farg_prog.aln", "(def main (s) (cat \"GOT:\" s))\n")
+		fFargDat := xatPutFile(td, "p15_cli_farg_dat.txt", "hello-safe-jit")
 		writeFile(fBig, alCat("(def main () ", d400k, ")\n"))
-		eCore := xatFirstErr(
-			[]any{
-				xatExpectOkExact(
-					[]any{cliBin, "--compiler", comp, "--jit-aln", fOk, "--safe-jit", "--call", "main"},
+		return alOr(
+			xatChecks(
+				_exact(
+					cliBin("--compiler", comp, "--jit-aln", fOk, "--safe-jit", "--call", "main"),
 					"42",
 					"Phase15D cli --safe-jit ok",
 				),
-				xatExpectOkExact(
-					[]any{
-						cliBin,
+				_exact(
+					cliBin(
 						"--compiler",
 						comp,
 						"--jit-aln",
@@ -15337,13 +15030,12 @@ func xatRunP15dCli(cliBin any, comp any, td any) any {
 						"main",
 						"--args",
 						"(20 22)",
-					},
+					),
 					"42",
 					"Phase15D cli --safe-jit args",
 				),
-				xatExpectOkExact(
-					[]any{
-						cliBin,
+				_exact(
+					cliBin(
 						"--compiler",
 						comp,
 						"--jit-aln",
@@ -15353,13 +15045,12 @@ func xatRunP15dCli(cliBin any, comp any, td any) any {
 						"main",
 						"--args",
 						"(20 22) ; ok",
-					},
+					),
 					"42",
 					"Phase15D cli --safe-jit args trailing comment",
 				),
-				xatExpectOkExact(
-					[]any{
-						cliBin,
+				_exact(
+					cliBin(
 						"--compiler",
 						comp,
 						"--jit-aln",
@@ -15370,13 +15061,12 @@ func xatRunP15dCli(cliBin any, comp any, td any) any {
 						"--raw",
 						"--file-arg",
 						fFargDat,
-					},
+					),
 					"GOT:hello-safe-jit",
 					"Phase15D cli --safe-jit --file-arg",
 				),
-				xatExpectFailTokens(
-					[]any{
-						cliBin,
+				_fail(
+					cliBin(
 						"--compiler",
 						comp,
 						"--jit-aln",
@@ -15386,13 +15076,12 @@ func xatRunP15dCli(cliBin any, comp any, td any) any {
 						"main",
 						"--args",
 						"(1 . 2)",
-					},
-					[]any{"invalid --args"},
+					),
+					("invalid --args")(),
 					"Phase15D cli --safe-jit rejects dotted --args",
 				),
-				xatExpectFailTokens(
-					[]any{
-						cliBin,
+				_fail(
+					cliBin(
 						"--compiler",
 						comp,
 						"--jit-aln",
@@ -15402,127 +15091,105 @@ func xatRunP15dCli(cliBin any, comp any, td any) any {
 						"main",
 						"--args",
 						"(20 22) (99)",
-					},
-					[]any{"invalid --args"},
+					),
+					("invalid --args")(),
 					"Phase15D cli --safe-jit rejects trailing form in --args",
 				),
-				xatExpectFailTokens(
-					[]any{
-						cliBin,
-						"--compiler",
-						comp,
-						"--jit-aln",
-						fArgs,
-						"--safe-jit",
-						"--call",
-						"main",
-						"--args",
-						"42",
-					},
-					[]any{"invalid --args"},
+				_fail(
+					cliBin("--compiler", comp, "--jit-aln", fArgs, "--safe-jit", "--call", "main", "--args", "42"),
+					("invalid --args")(),
 					"Phase15D cli --safe-jit rejects non-list --args",
 				),
-				xatExpectOkTokens(
-					[]any{cliBin, "--compiler", comp, "--jit-aln", fOk, "--safe-jit", "--call", "main", "--json"},
-					[]any{"\"ok\":true", "\"mode\":\"safe-jit\""},
+				_ok(
+					cliBin("--compiler", comp, "--jit-aln", fOk, "--safe-jit", "--call", "main", "--json"),
+					"\"ok\":true"("\"mode\":\"safe-jit\""),
 					"Phase15D cli --safe-jit --json",
 				),
-				xatExpectFailTokens(
-					[]any{cliBin, "--compiler", comp, "--jit-aln", fBad, "--safe-jit", "--call", "main"},
+				_fail(
+					cliBin("--compiler", comp, "--jit-aln", fBad, "--safe-jit", "--call", "main"),
 					nil,
 					"Phase15D cli --safe-jit bad-file",
 				),
-				xatExpectFailStdoutTokens(
-					[]any{cliBin, "--compiler", comp, "--jit-aln", fBad, "--safe-jit", "--call", "main", "--json"},
-					[]any{"\"ok\":false"},
+				_failOut(
+					cliBin("--compiler", comp, "--jit-aln", fBad, "--safe-jit", "--call", "main", "--json"),
+					"\"ok\":false"(),
 					"Phase15D cli --safe-jit bad-file --json",
 				),
-				xatExpectFailTokens(
-					[]any{
-						cliBin,
-						"--compiler",
-						comp,
-						"--jit-aln",
-						fOk,
-						"--safe-jit",
-						"--caps",
-						"io",
-						"--call",
-						"main",
-					},
-					[]any{"none"},
+				_fail(
+					cliBin("--compiler", comp, "--jit-aln", fOk, "--safe-jit", "--caps", "io", "--call", "main"),
+					"none"(),
 					"Phase15D cli --safe-jit rejects non-none caps",
 				),
-				xatExpectOkExact(
-					[]any{cliBin, "--compiler", comp, "--jit-aln", fOk, "--sandbox", "--call", "main"},
+				_exact(
+					cliBin("--compiler", comp, "--jit-aln", fOk, "--sandbox", "--call", "main"),
 					"42",
 					"Phase15D cli --sandbox ok",
 				),
-				xatExpectFailTokens(
-					[]any{cliBin, "--compiler", comp, "--jit-aln", fBad, "--sandbox", "--call", "main"},
+				_fail(
+					cliBin("--compiler", comp, "--jit-aln", fBad, "--sandbox", "--call", "main"),
 					nil,
 					"Phase15D cli --sandbox bad-file",
 				),
+			),
+			func() any {
+				return func() any {
+					t0 := sysTimeNs()
+					res := sysExec(
+						[]any{
+							cliBin,
+							"--compiler",
+							comp,
+							"--jit-aln",
+							fLoop,
+							"--safe-jit",
+							"--max-steps",
+							"1000000000",
+							"--timeout-ms",
+							"300",
+							"--call",
+							"main",
+						},
+						"",
+					)
+					ms := xatMsSince(t0)
+					comb := stringDowncase(alCat(alHead(alTail(res)), nth(2, res)))
+					if (alHead(res) == 0) {
+						return "Phase15D cli --safe-jit timeout expected non-zero rc, got 0"
+					} else if (ms >= 2500) {
+						return alCat("Phase15D cli --safe-jit timeout took too long: ", alStr(ms), " ms")
+					} else if (!(alTruthy(xatContains(comb, "timeout")))) {
+						return alCat("Phase15D cli --safe-jit timeout missing 'timeout' token in: ", xatTrunc(comb, 200))
+					} else {
+						t1 := sysTimeNs()
+						rb := sysExec(
+							[]any{
+								cliBin,
+								"--compiler",
+								comp,
+								"--jit-aln",
+								fBig,
+								"--safe-jit",
+								"--timeout-ms",
+								"300",
+								"--max-bytes",
+								"65536",
+								"--call",
+								"main",
+							},
+							"",
+						)
+						msb := xatMsSince(t1)
+						if (alHead(rb) == 0) {
+							return "Phase15D B-H1 big-int parse expected non-zero rc, got 0"
+						} else if (msb >= 2500) {
+							return alCat("Phase15D B-H1 big-int parse took too long (host parse?): ", alStr(msb), " ms")
+						} else {
+							return nil
+						}
+					}
+				}()
 			},
 		)
-		if (!(eCore == nil)) {
-			return eCore
-		} else {
-			t0 := sysTimeNs()
-			res := sysExec(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--jit-aln",
-					fLoop,
-					"--safe-jit",
-					"--max-steps",
-					"1000000000",
-					"--timeout-ms",
-					"300",
-					"--call",
-					"main",
-				},
-				"",
-			)
-			ms := xatMsSince(t0)
-			comb := stringDowncase(alCat(alHead(alTail(res)), nth(2, res)))
-			if (alHead(res) == 0) {
-				return "Phase15D cli --safe-jit timeout expected non-zero rc, got 0"
-			} else if (ms >= 2500) {
-				return alCat("Phase15D cli --safe-jit timeout took too long: ", alStr(ms), " ms")
-			} else if (!(alTruthy(xatContains(comb, "timeout")))) {
-				return alCat("Phase15D cli --safe-jit timeout missing 'timeout' token in: ", xatTrunc(comb, 200))
-			} else {
-				t1 := sysTimeNs()
-				rb := sysExec(
-					[]any{
-						cliBin,
-						"--compiler",
-						comp,
-						"--jit-aln",
-						fBig,
-						"--safe-jit",
-						"--timeout-ms",
-						"300",
-						"--max-bytes",
-						"65536",
-						"--call",
-						"main",
-					},
-					"",
-				)
-				msb := xatMsSince(t1)
-				if (alHead(rb) == 0) {
-					return "Phase15D B-H1 big-int parse expected non-zero rc, got 0"
-				} else if (msb >= 2500) {
-					return alCat("Phase15D B-H1 big-int parse took too long (host parse?): ", alStr(msb), " ms")
-				} else {
-					return nil
-				}
-			}
-		}
 	}
 }
 
@@ -15646,38 +15313,37 @@ func xatP15uNamesLoop(comp any, lp any, gc any, names any) any {
 	} else {
 		n := alHead(names)
 		base := func() any { if alTruthy(gc) { return []any{comp, "--gc-size", "65536", "--jit-aln", lp} }; return []any{comp, "--jit-aln", lp} }()
-		e := xatFirstErr(
-			[]any{
-				xatExpectOkExact(
-					append(base, []any{"--call", alCat("p15u-", n, "-sb")}),
-					"t",
-					alCat("Phase15E unique entry param ", n, " sandbox"),
-				),
-				xatExpectOkExact(
-					append(base, []any{"--call", alCat("p15u-", n, "-st")}),
-					"t",
-					alCat("Phase15E unique entry param ", n, " sandbox-stats"),
-				),
-				xatExpectOkExact(
-					append(base, []any{"--call", alCat("p15u-", n, "-jc")}),
-					"t",
-					alCat("Phase15E unique entry param ", n, " jit-call"),
-				),
+		return alOr(
+			xatFirstErr(
+				[]any{
+					xatExpectOkExact(
+						append(base, []any{"--call", alCat("p15u-", n, "-sb")}),
+						"t",
+						alCat("Phase15E unique entry param ", n, " sandbox"),
+					),
+					xatExpectOkExact(
+						append(base, []any{"--call", alCat("p15u-", n, "-st")}),
+						"t",
+						alCat("Phase15E unique entry param ", n, " sandbox-stats"),
+					),
+					xatExpectOkExact(
+						append(base, []any{"--call", alCat("p15u-", n, "-jc")}),
+						"t",
+						alCat("Phase15E unique entry param ", n, " jit-call"),
+					),
+				},
+			),
+			func() any {
+				return xatP15uNamesLoop(comp, lp, gc, alTail(names))
 			},
 		)
-		if (e == nil) {
-			return xatP15uNamesLoop(comp, lp, gc, alTail(names))
-		} else {
-			return e
-		}
 	}
 }
 
 // Phase 15E: run unique JIT/sandbox entry-argument protection checks under both normal and 64KB GC.
 // !caps: (!fs !exec)
 func xatRunP15eUniq(comp any, td any) any {
-	lp := xatPathJoin(td, "p15_uniq_entry.aln")
-	writeFile(lp, xatP15uSrc())
+	lp := xatPutFile(td, "p15_uniq_entry.aln", xatP15uSrc())
 	return xatFirstErr([]any{xatP15uChecks(comp, lp, nil), xatP15uChecks(comp, lp, true)})
 }
 
@@ -15711,54 +15377,52 @@ func xatP15Iso64mSrc() any {
 // Verify `xa-peep-op-modifies-reg-p` and `xa-peephole-o2` preserve live moves around `movsx-rr` (op 145, opus-o2audit F3).
 // !caps: !exec
 func xatCheckP15PeepF3(comp any) any {
-	return xatFirstErr(
-		[]any{
-			xatExpectOkExact(
-				[]any{comp, "--call", "xa-peephole-o2", "--args", "(((1 0 3) (145 32 0 2) (1 3 0) (21)))"},
-				"((1 0 3) (145 32 0 2) (1 3 0) (21))",
-				"Phase15-F3 peephole movsx-rr roundtrip keep",
-			),
-			xatExpectOkExact(
-				[]any{comp, "--call", "xa-peep-op-modifies-reg-p", "--args", "((145 32 0 2) 0)"},
-				"t",
-				"Phase15-F3 movsx-rr-32 dst=rax",
-			),
-			xatExpectOkExact(
-				[]any{comp, "--call", "xa-peep-op-modifies-reg-p", "--args", "((145 32 0 2) 2)"},
-				"nil",
-				"Phase15-F3 movsx-rr-32 src=rdx",
-			),
-			xatExpectOkExact(
-				[]any{comp, "--call", "xa-peep-op-modifies-reg-p", "--args", "((145 8 0 2) 8)"},
-				"nil",
-				"Phase15-F3 movsx-rr-8 width!=r8",
-			),
-			xatExpectOkExact(
-				[]any{comp, "--call", "xa-peep-op-modifies-reg-p", "--args", "((145 16 1 2) 1)"},
-				"t",
-				"Phase15-F3 movsx-rr-16 dst=rcx",
-			),
-			xatExpectOkExact(
-				[]any{comp, "--call", "xa-peep-op-modifies-reg-p", "--args", "((76 \"e\" 0 2) 0)"},
-				"t",
-				"Phase15-F3 cmovcc dst=rax",
-			),
-			xatExpectOkExact(
-				[]any{comp, "--call", "xa-peep-op-modifies-reg-p", "--args", "((140 \"e\" 0) 0)"},
-				"t",
-				"Phase15-F3 setcc dst=rax",
-			),
-			xatExpectOkExact(
-				[]any{comp, "--call", "xa-peep-op-modifies-reg-p", "--args", "((56 0 2) 0)"},
-				"t",
-				"Phase15-F3 mov32 dst=rax",
-			),
-			xatExpectOkExact(
-				[]any{comp, "--call", "xa-peep-op-modifies-reg-p", "--args", "((3 5 -8 0) 0)"},
-				"nil",
-				"Phase15-F3 store no-gpr-write",
-			),
-		},
+	return xatChecks(
+		_exact(
+			comp("--call", "xa-peephole-o2", "--args", "(((1 0 3) (145 32 0 2) (1 3 0) (21)))"),
+			"((1 0 3) (145 32 0 2) (1 3 0) (21))",
+			"Phase15-F3 peephole movsx-rr roundtrip keep",
+		),
+		_exact(
+			comp("--call", "xa-peep-op-modifies-reg-p", "--args", "((145 32 0 2) 0)"),
+			"t",
+			"Phase15-F3 movsx-rr-32 dst=rax",
+		),
+		_exact(
+			comp("--call", "xa-peep-op-modifies-reg-p", "--args", "((145 32 0 2) 2)"),
+			"nil",
+			"Phase15-F3 movsx-rr-32 src=rdx",
+		),
+		_exact(
+			comp("--call", "xa-peep-op-modifies-reg-p", "--args", "((145 8 0 2) 8)"),
+			"nil",
+			"Phase15-F3 movsx-rr-8 width!=r8",
+		),
+		_exact(
+			comp("--call", "xa-peep-op-modifies-reg-p", "--args", "((145 16 1 2) 1)"),
+			"t",
+			"Phase15-F3 movsx-rr-16 dst=rcx",
+		),
+		_exact(
+			comp("--call", "xa-peep-op-modifies-reg-p", "--args", "((76 \"e\" 0 2) 0)"),
+			"t",
+			"Phase15-F3 cmovcc dst=rax",
+		),
+		_exact(
+			comp("--call", "xa-peep-op-modifies-reg-p", "--args", "((140 \"e\" 0) 0)"),
+			"t",
+			"Phase15-F3 setcc dst=rax",
+		),
+		_exact(
+			comp("--call", "xa-peep-op-modifies-reg-p", "--args", "((56 0 2) 0)"),
+			"t",
+			"Phase15-F3 mov32 dst=rax",
+		),
+		_exact(
+			comp("--call", "xa-peep-op-modifies-reg-p", "--args", "((3 5 -8 0) 0)"),
+			"nil",
+			"Phase15-F3 store no-gpr-write",
+		),
 	)
 }
 
@@ -15823,8 +15487,7 @@ func xatP15F1Src() any {
 // Phase 15F: run the F1 sandbox type-budget fixture under the default heap and the 64 KiB GC nursery.
 // !caps: (!fs !exec)
 func xatCheckP15F1(comp any, td any) any {
-	lp := xatPathJoin(td, "p15_f1_budget.aln")
-	writeFile(lp, xatP15F1Src())
+	lp := xatPutFile(td, "p15_f1_budget.aln", xatP15F1Src())
 	return xatFirstErr(
 		[]any{
 			xatCmdCallOk(comp, "--jit-aln", lp, "p15f-run", "\"OK\"", "Phase15F F1 sandbox type budgets"),
@@ -15843,17 +15506,14 @@ func xatRunPhase15(cfg any, td any) any {
 	t0 := sysTimeNs()
 	comp := alGet(cfg, "compiler")
 	cliBin := alGet(cfg, "cli")
-	lp1 := xatPathJoin(td, "p15_tier1.aln")
-	lp2 := xatPathJoin(td, "p15_tier2.aln")
-	lp3 := xatPathJoin(td, "p15_iso_64m.aln")
-	writeFile(lp1, xatP15Tier1Src())
-	writeFile(lp2, xatP15Tier2Src())
-	writeFile(lp3, xatP15Iso64mSrc())
-	err := xatFirstErr(
-		[]any{
+	lp1 := xatPutFile(td, "p15_tier1.aln", xatP15Tier1Src())
+	lp2 := xatPutFile(td, "p15_tier2.aln", xatP15Tier2Src())
+	lp3 := xatPutFile(td, "p15_iso_64m.aln", xatP15Iso64mSrc())
+	return alOr(
+		xatChecks(
 			xatCmdCallOk(comp, "--jit-aln", lp1, "p15-tier1-run", "\"OK\"", "Phase15A Tier1 untrusted JIT"),
-			xatExpectOkExact(
-				[]any{comp, "--gc-size", "65536", "--jit-aln", lp1, "--call", "p15-tier1-run"},
+			_exact(
+				comp("--gc-size", "65536", "--jit-aln", lp1, "--call", "p15-tier1-run"),
 				"\"OK\"",
 				"Phase15A Tier1 untrusted JIT GC64K",
 			),
@@ -15867,8 +15527,8 @@ func xatRunPhase15(cfg any, td any) any {
 				"\"OK\"",
 				"Phase15C Tier2 seccomp-bpf isolated JIT",
 			),
-			xatExpectOkExact(
-				[]any{comp, "--gc-size", "65536", "--jit-aln", lp2, "--call", "p15-tier2-run"},
+			_exact(
+				comp("--gc-size", "65536", "--jit-aln", lp2, "--call", "p15-tier2-run"),
 				"\"OK\"",
 				"Phase15C Tier2 seccomp-bpf isolated JIT GC64K",
 			),
@@ -15883,15 +15543,15 @@ func xatRunPhase15(cfg any, td any) any {
 			xatCheckP15PeepF3(comp),
 			xatCheckP15F1(comp, td),
 			xatRunP15dCli(cliBin, comp, td),
+		),
+		func() any {
+			return xatPass(
+				t0,
+				"Phase 15",
+				alCat("Untrusted JIT Tier1(E1-E4/D1-D4/H1-H3/M1/A-C1/A-H1/A-M1/A-M3/A-M4 + AOT-E3/A-H2 + 2MiB-actor-D1 + GC64K + E-unique-entry-args) + ", "Tier2(seccomp-bpf Seccomp:2+NoNewPrivs:1/BigInt/map/timeout/OOM/caps/6arg/raw/big-reply/E1-H1) + ", "CLI(--safe-jit/--sandbox/--json/--file-arg/B-H1/B-L1) + F1(sandbox type budgets) OK"),
+			)
 		},
 	)
-	if (!(err == nil)) {
-		return err
-	} else {
-		ms := xatMsSince(t0)
-		print(alCat("  [PASS] Phase 15 (", alStr(ms), " ms): ", "Untrusted JIT Tier1(E1-E4/D1-D4/H1-H3/M1/A-C1/A-H1/A-M1/A-M3/A-M4 + AOT-E3/A-H2 + 2MiB-actor-D1 + GC64K + E-unique-entry-args) + ", "Tier2(seccomp-bpf Seccomp:2+NoNewPrivs:1/BigInt/map/timeout/OOM/caps/6arg/raw/big-reply/E1-H1) + ", "CLI(--safe-jit/--sandbox/--json/--file-arg/B-H1/B-L1) + F1(sandbox type budgets) OK"))
-		return nil
-	}
 }
 
 // Write and compile a list of negative `.aln` cases via the CLI, asserting each fails with its required diagnostic tokens.
@@ -15906,16 +15566,15 @@ func xatCheckCliRejectsLoop(cliBin any, comp any, td any, cases any) any {
 		flags := nth(2, c)
 		toks := nth(3, c)
 		lbl := nth(4, c)
-		lp := xatPathJoin(td, alCat(stem, ".aln"))
+		lp := xatPutFile(td, alCat(stem, ".aln"), src)
 		bp := xatPathJoin(td, alCat(stem, "_bad_elf"))
-		_w := writeFile(lp, src)
 		argv := append([]any{cliBin, "--compiler", comp, "--file", lp}, append(flags, []any{"--bin", bp}))
-		err := xatExpectFailTokens(argv, toks, lbl)
-		if (!(err == nil)) {
-			return err
-		} else {
-			return xatCheckCliRejectsLoop(cliBin, comp, td, alTail(cases))
-		}
+		return alOr(
+			xatExpectFailTokens(argv, toks, lbl),
+			func() any {
+				return xatCheckCliRejectsLoop(cliBin, comp, td, alTail(cases))
+			},
+		)
 	}
 }
 
@@ -16331,9 +15990,12 @@ func xatP15dSrc() any {
 // Phase 16A: verify env-var telemetry (`ALIEN_GC_STATS`/`ALIEN_PROFILE_JSON`) and -O1/-O2/GC64K parity for `xat-p15a-src`.
 // !caps: (!io !fs !exec)
 func xatCheckP15a(comp any, td any) (any, any) {
-	tLp := xatPathJoin(td, "p15_telem.aln")
+	tLp := xatPutFile(
+		td,
+		"p15_telem.aln",
+		"(defun xa-cli-main () !io (let ((xs (list 10 20 30))) (print (len xs)) 0))\n",
+	)
 	tBp := xatPathJoin(td, "p15_telem_elf")
-	_tw := writeFile(tLp, "(defun xa-cli-main () !io (let ((xs (list 10 20 30))) (print (len xs)) 0))\n")
 	tce := xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", tLp, tBp, "Phase15A telem")
 	if (!(tce == nil)) {
 		return tce, 0
@@ -16415,47 +16077,23 @@ func xatCheckP15dTcp(comp any, td any) any {
 	base := (25000 + alMod(sysTimeNs(), 3499))
 	p1S := alStr(base)
 	p2S := alStr((base + 1))
-	n1Lp := xatPathJoin(td, "p15d_n1.aln")
-	n2Lp := xatPathJoin(td, "p15d_n2.aln")
-	n2Bp := xatPathJoin(td, "p15d_n2_elf")
-	writeFile(
-		n1Lp,
+	n1Lp := xatPutFile(
+		td,
+		"p15d_n1.aln",
 		alCat("(defun run-n1 () (!net !actors) (progn (node-listen 1 ", p1S, ") ", "(let* ((msg (recv)) (rpid (nth 0 msg)) (rport (nth 1 msg)) (pay (nth 2 msg)) ", "(rfv (nth 0 pay)) (riv (nth 1 pay)) (rbv (nth 2 pay)) ", "(ok (and (equal rfv (f32-vec-from-list (list (f64 \"0.5\") (f64 \"1.5\") (f64 2)))) ", "(and (equal riv (i32-vec-from-list '(10 -20 30))) ", "(and (equal rbv (u8-vec-from-list '(5 10 250))) ", "(and (fx= (f64->int (f32-vec-sum rfv)) 4) ", "(and (fx= (i32-vec-dot riv riv) 1400) ", "(fx= (u8-vec-find rbv 250 0) 2)))))))) ", "(node-connect 2 \"127.0.0.1\" rport) ", "(send rpid (list 'tcp-pvec-ok ok (f64->int (f32-vec-sum rfv)) (i32-vec-dot riv riv) (u8-vec-find rbv 250 0) pay)) ", "(recv))))\n"),
 	)
-	writeFile(
-		n2Lp,
+	n2Lp := xatPutFile(
+		td,
+		"p15d_n2.aln",
 		alCat("(defun run-n2 () (!net !actors) (progn (node-listen 2 ", p2S, ") ", "(node-connect 1 \"127.0.0.1\" ", p1S, ") ", "(let* ((rm (make-pid 1 1)) ", "(pay (list (f32-vec-from-list (list (f64 \"0.5\") (f64 \"1.5\") (f64 2))) ", "(i32-vec-from-list '(10 -20 30)) ", "(u8-vec-from-list '(5 10 250))))) ", "(send rm (list (self) ", p2S, " pay)) ", "(let* ((ans (recv)) (rpay (nth 5 ans)) ", "(back-ok (and (equal (nth 0 rpay) (nth 0 pay)) ", "(and (equal (nth 1 rpay) (nth 1 pay)) (equal (nth 2 rpay) (nth 2 pay)))))) ", "(send rm 'bye) (list (nth 0 ans) (nth 1 ans) (nth 2 ans) (nth 3 ans) (nth 4 ans) back-ok)))))\n"),
 	)
-	ceN2 := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", n2Lp, n2Bp, "Phase15D tcp n2")
-	if (!(ceN2 == nil)) {
-		return ceN2
-	} else {
-		me := self()
-		_w := spawn(xatTcpN1Worker, []any{me, comp, n1Lp})
-		early := recvTimeout(750)
-		if (!(early == nil)) {
-			return alCat("Phase15D TCP Node1 exited prematurely: ", formatSexp(early))
-		} else {
-			rN2 := sysExec([]any{n2Bp, "--call", "run-n2"}, "")
-			mN1 := recvTimeout(15000)
-			if (mN1 == nil) {
-				return "Phase15D TCP Node1 timed out!"
-			} else {
-				rN1 := alTail(mN1)
-				if (!(alHead(rN1) == 0)) {
-					return alCat("Phase15D TCP Node1 rc=", alStr(alHead(rN1)), " err=", nth(2, rN1))
-				} else if (!(alHead(rN2) == 0)) {
-					return alCat("Phase15D TCP Node2 rc=", alStr(alHead(rN2)), " err=", nth(2, rN2))
-				} else if (!(alEqual(xatTrim(alHead(alTail(rN2))), "(tcp-pvec-ok t 4 1400 2 t)"))) {
-					return alCat("Phase15D TCP Node2 mismatch: ", alHead(alTail(rN2)))
-				} else if (!(alEqual(xatTrim(alHead(alTail(rN1))), "bye"))) {
-					return alCat("Phase15D TCP Node1 stdout mismatch: ", alHead(alTail(rN1)))
-				} else {
-					return nil
-				}
-			}
-		}
-	}
+	n2Bp := xatPathJoin(td, "p15d_n2_elf")
+	return alOr(
+		xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", n2Lp, n2Bp, "Phase15D tcp n2"),
+		func() any {
+			return xatTcpPairRun(comp, n1Lp, n2Bp, "(tcp-pvec-ok t 4 1400 2 t)", "Phase15D")
+		},
+	)
 }
 
 // Return the Phase 16E optimizer soundness fixture (DCE/CSE/LICM trap preservation, allocation identity, shadowing, interproc BCE, 1031-arg indirect calls).
@@ -16684,306 +16322,190 @@ func xatCheckP15e(cliBin any, comp any, td any) any {
 	bp2 := xatPathJoin(td, "p15e_opt_reg_o2_elf")
 	bpChk := xatPathJoin(td, "p15e_opt_reg_chk_elf")
 	lam1032 := alCat("(def f () (if nil (lambda (", xatGenPrefixedLoop("p", 0, 1032, nil), ") 1) 42))\n")
-	ep, _gc := xatP14CheckParity(
-	comp,
-	td,
-	"p15e_opt_reg",
-	xatP15eSrc(),
-	"p15e-run",
-	exp,
-	true,
-	"Phase15E-opt-reg",
-)
-	if (!(ep == nil)) {
-		return ep
-	} else {
-		ef5, _gcf5 := xatP14CheckParity(
-	comp,
-	td,
-	"p15e_f5_raw",
-	xatP15eF5Src(),
-	"p15e-f5-run",
-	"(nil nil nil nil nil)",
-	true,
-	"Phase15E-F5-raw",
-)
-		if (!(ef5 == nil)) {
-			return ef5
-		} else {
-			ebChk := xatExpectOkTokens(
-				[]any{cliBin, "--compiler", comp, "--file", lp, "-O2", "--check-contracts", "--bin", bpChk},
-				[]any{"Built"},
-				"Phase15E build -O2 --check-contracts",
-			)
-			if (!(ebChk == nil)) {
-				return ebChk
-			} else {
-				eRt := xatFirstErr(
-					[]any{
-						xatCallOk(bpChk, "p15e-run", exp, "Phase15E -O2 --check-contracts"),
-						xatCmdCallOk(
-							bpChk,
-							"--gc-size",
-							"65536",
-							"p15e-run",
-							exp,
-							"Phase15E -O2 --check-contracts GC64K",
+	return xatBindErr(
+		ep(_gc),
+		xatP14CheckParity(
+			comp,
+			td,
+			"p15e_opt_reg",
+			xatP15eSrc(),
+			"p15e-run",
+			exp,
+			true,
+			"Phase15E-opt-reg",
+		),
+		xatBindErr(
+			ef5(_gcf5),
+			xatP14CheckParity(
+				comp,
+				td,
+				"p15e_f5_raw",
+				xatP15eF5Src(),
+				"p15e-f5-run",
+				"(nil nil nil nil nil)",
+				true,
+				"Phase15E-F5-raw",
+			),
+			alOr(
+				xatExpectOkTokens(
+					[]any{cliBin, "--compiler", comp, "--file", lp, "-O2", "--check-contracts", "--bin", bpChk},
+					[]any{"Built"},
+					"Phase15E build -O2 --check-contracts",
+				),
+				func() any {
+					return alOr(
+						xatChecks(
+							xatCallOk(bpChk, "p15e-run", exp, "Phase15E -O2 --check-contracts"),
+							xatCmdCallOk(
+								bpChk,
+								"--gc-size",
+								"65536",
+								"p15e-run",
+								exp,
+								"Phase15E -O2 --check-contracts GC64K",
+							),
+							_fail(bp1("--call", "p15e-trap-div0"), ("Division by zero")(), "Phase15E-trap-div0 -O1"),
+							_fail(bp2("--call", "p15e-trap-div0"), ("Division by zero")(), "Phase15E-trap-div0 -O2"),
+							_fail(bp1("--call", "p15e-trap-div0-ls"), ("Division by zero")(), "Phase15E-trap-div0-ls -O1"),
+							_fail(bp2("--call", "p15e-trap-div0-ls"), ("Division by zero")(), "Phase15E-trap-div0-ls -O2"),
+							_fail(bp1("--call", "p15e-trap-rec"), "rec-base-trap"(), "Phase15E-trap-rec -O1"),
+							_fail(bp2("--call", "p15e-trap-rec"), "rec-base-trap"(), "Phase15E-trap-rec -O2"),
+							_fail(bp1("--call", "p15e-trap-rec-ls"), "rec-base-trap"(), "Phase15E-trap-rec-ls -O1"),
+							_fail(bp2("--call", "p15e-trap-rec-ls"), "rec-base-trap"(), "Phase15E-trap-rec-ls -O2"),
+							_fail(bp1("--call", "p15e-trap-bloop"), "first-trap"(), "Phase15E-trap-bloop -O1"),
+							_fail(bp2("--call", "p15e-trap-bloop"), "first-trap"(), "Phase15E-trap-bloop -O2"),
+							_fail(bp1("--call", "p15e-trap-bloop-typed"), "first-trap"(), "Phase15E-trap-bloop-typed -O1"),
+							_fail(bp2("--call", "p15e-trap-bloop-typed"), "first-trap"(), "Phase15E-trap-bloop-typed -O2"),
+							_fail(bp1("--call", "p15e-bad-ref"), ("Index out of bounds")(), "Phase15E-bad-ref -O1"),
+							_fail(bp2("--call", "p15e-bad-ref"), ("Index out of bounds")(), "Phase15E-bad-ref -O2"),
+							_fail(
+								bpChk("--call", "p15e-bad-ref"),
+								("Contract violation")(),
+								"Phase15E-bad-ref -O2 --check-contracts",
+							),
+							_fail(bp1("--call", "p15e-bad-wrap"), ("Index out of bounds")(), "Phase15E-bad-wrap -O1"),
+							_fail(bp2("--call", "p15e-bad-wrap"), ("Index out of bounds")(), "Phase15E-bad-wrap -O2"),
+							_fail(bp1("--call", "p15e-bad-f1"), ("Index out of bounds")(), "Phase15E-bad-f1 -O1"),
+							_fail(bp2("--call", "p15e-bad-f1"), ("Index out of bounds")(), "Phase15E-bad-f1 -O2"),
+							_fail(bp1("--call", "p15e-bad-f1-hi"), ("Index out of bounds")(), "Phase15E-bad-f1-hi -O1"),
+							_fail(bp2("--call", "p15e-bad-f1-hi"), ("Index out of bounds")(), "Phase15E-bad-f1-hi -O2"),
+							_fail(bp1("--call", "p15e-bad-f2-let"), ("Index out of bounds")(), "Phase15E-bad-f2-let -O1"),
+							_fail(bp2("--call", "p15e-bad-f2-let"), ("Index out of bounds")(), "Phase15E-bad-f2-let -O2"),
+							_fail(
+								bp1("--call", "p15e-bad-f2-letstar"),
+								("Index out of bounds")(),
+								"Phase15E-bad-f2-letstar -O1",
+							),
+							_fail(
+								bp2("--call", "p15e-bad-f2-letstar"),
+								("Index out of bounds")(),
+								"Phase15E-bad-f2-letstar -O2",
+							),
+							_fail(bp1("--call", "p15e-bad-f3"), ("Expected integer")(), "Phase15E-bad-f3 -O1"),
+							_fail(bp2("--call", "p15e-bad-f3"), ("Expected integer")(), "Phase15E-bad-f3 -O2"),
+							_fail(bp1("--call", "p15e-bad-f6"), ("Type error: expected i64")(), "Phase15E-bad-f6 -O1"),
+							_fail(bp2("--call", "p15e-bad-f6"), ("Type error: expected i64")(), "Phase15E-bad-f6 -O2"),
+							_fail(bp1("--call", "p15e-bad-f6b"), ("Type error: expected i64")(), "Phase15E-bad-f6b -O1"),
+							_fail(bp2("--call", "p15e-bad-f6b"), ("Type error: expected i64")(), "Phase15E-bad-f6b -O2"),
 						),
-						xatExpectFailTokens(
-							[]any{bp1, "--call", "p15e-trap-div0"},
-							[]any{"Division by zero"},
-							"Phase15E-trap-div0 -O1",
-						),
-						xatExpectFailTokens(
-							[]any{bp2, "--call", "p15e-trap-div0"},
-							[]any{"Division by zero"},
-							"Phase15E-trap-div0 -O2",
-						),
-						xatExpectFailTokens(
-							[]any{bp1, "--call", "p15e-trap-div0-ls"},
-							[]any{"Division by zero"},
-							"Phase15E-trap-div0-ls -O1",
-						),
-						xatExpectFailTokens(
-							[]any{bp2, "--call", "p15e-trap-div0-ls"},
-							[]any{"Division by zero"},
-							"Phase15E-trap-div0-ls -O2",
-						),
-						xatExpectFailTokens(
-							[]any{bp1, "--call", "p15e-trap-rec"},
-							[]any{"rec-base-trap"},
-							"Phase15E-trap-rec -O1",
-						),
-						xatExpectFailTokens(
-							[]any{bp2, "--call", "p15e-trap-rec"},
-							[]any{"rec-base-trap"},
-							"Phase15E-trap-rec -O2",
-						),
-						xatExpectFailTokens(
-							[]any{bp1, "--call", "p15e-trap-rec-ls"},
-							[]any{"rec-base-trap"},
-							"Phase15E-trap-rec-ls -O1",
-						),
-						xatExpectFailTokens(
-							[]any{bp2, "--call", "p15e-trap-rec-ls"},
-							[]any{"rec-base-trap"},
-							"Phase15E-trap-rec-ls -O2",
-						),
-						xatExpectFailTokens(
-							[]any{bp1, "--call", "p15e-trap-bloop"},
-							[]any{"first-trap"},
-							"Phase15E-trap-bloop -O1",
-						),
-						xatExpectFailTokens(
-							[]any{bp2, "--call", "p15e-trap-bloop"},
-							[]any{"first-trap"},
-							"Phase15E-trap-bloop -O2",
-						),
-						xatExpectFailTokens(
-							[]any{bp1, "--call", "p15e-trap-bloop-typed"},
-							[]any{"first-trap"},
-							"Phase15E-trap-bloop-typed -O1",
-						),
-						xatExpectFailTokens(
-							[]any{bp2, "--call", "p15e-trap-bloop-typed"},
-							[]any{"first-trap"},
-							"Phase15E-trap-bloop-typed -O2",
-						),
-						xatExpectFailTokens(
-							[]any{bp1, "--call", "p15e-bad-ref"},
-							[]any{"Index out of bounds"},
-							"Phase15E-bad-ref -O1",
-						),
-						xatExpectFailTokens(
-							[]any{bp2, "--call", "p15e-bad-ref"},
-							[]any{"Index out of bounds"},
-							"Phase15E-bad-ref -O2",
-						),
-						xatExpectFailTokens(
-							[]any{bpChk, "--call", "p15e-bad-ref"},
-							[]any{"Contract violation"},
-							"Phase15E-bad-ref -O2 --check-contracts",
-						),
-						xatExpectFailTokens(
-							[]any{bp1, "--call", "p15e-bad-wrap"},
-							[]any{"Index out of bounds"},
-							"Phase15E-bad-wrap -O1",
-						),
-						xatExpectFailTokens(
-							[]any{bp2, "--call", "p15e-bad-wrap"},
-							[]any{"Index out of bounds"},
-							"Phase15E-bad-wrap -O2",
-						),
-						xatExpectFailTokens(
-							[]any{bp1, "--call", "p15e-bad-f1"},
-							[]any{"Index out of bounds"},
-							"Phase15E-bad-f1 -O1",
-						),
-						xatExpectFailTokens(
-							[]any{bp2, "--call", "p15e-bad-f1"},
-							[]any{"Index out of bounds"},
-							"Phase15E-bad-f1 -O2",
-						),
-						xatExpectFailTokens(
-							[]any{bp1, "--call", "p15e-bad-f1-hi"},
-							[]any{"Index out of bounds"},
-							"Phase15E-bad-f1-hi -O1",
-						),
-						xatExpectFailTokens(
-							[]any{bp2, "--call", "p15e-bad-f1-hi"},
-							[]any{"Index out of bounds"},
-							"Phase15E-bad-f1-hi -O2",
-						),
-						xatExpectFailTokens(
-							[]any{bp1, "--call", "p15e-bad-f2-let"},
-							[]any{"Index out of bounds"},
-							"Phase15E-bad-f2-let -O1",
-						),
-						xatExpectFailTokens(
-							[]any{bp2, "--call", "p15e-bad-f2-let"},
-							[]any{"Index out of bounds"},
-							"Phase15E-bad-f2-let -O2",
-						),
-						xatExpectFailTokens(
-							[]any{bp1, "--call", "p15e-bad-f2-letstar"},
-							[]any{"Index out of bounds"},
-							"Phase15E-bad-f2-letstar -O1",
-						),
-						xatExpectFailTokens(
-							[]any{bp2, "--call", "p15e-bad-f2-letstar"},
-							[]any{"Index out of bounds"},
-							"Phase15E-bad-f2-letstar -O2",
-						),
-						xatExpectFailTokens(
-							[]any{bp1, "--call", "p15e-bad-f3"},
-							[]any{"Expected integer"},
-							"Phase15E-bad-f3 -O1",
-						),
-						xatExpectFailTokens(
-							[]any{bp2, "--call", "p15e-bad-f3"},
-							[]any{"Expected integer"},
-							"Phase15E-bad-f3 -O2",
-						),
-						xatExpectFailTokens(
-							[]any{bp1, "--call", "p15e-bad-f6"},
-							[]any{"Type error: expected i64"},
-							"Phase15E-bad-f6 -O1",
-						),
-						xatExpectFailTokens(
-							[]any{bp2, "--call", "p15e-bad-f6"},
-							[]any{"Type error: expected i64"},
-							"Phase15E-bad-f6 -O2",
-						),
-						xatExpectFailTokens(
-							[]any{bp1, "--call", "p15e-bad-f6b"},
-							[]any{"Type error: expected i64"},
-							"Phase15E-bad-f6b -O1",
-						),
-						xatExpectFailTokens(
-							[]any{bp2, "--call", "p15e-bad-f6b"},
-							[]any{"Type error: expected i64"},
-							"Phase15E-bad-f6b -O2",
-						),
-					},
-				)
-				if (!(eRt == nil)) {
-					return eRt
-				} else {
-					return xatCheckCliRejectsLoop(
-						cliBin,
-						comp,
-						td,
-						[]any{
-							[]any{
-								"p15e_rej_ub_o1",
-								"(def f () (if nil totally_unbound_xyz 42))\n",
-								[]any{"-O1"},
-								[]any{"Unbound variable", "totally_unbound_xyz"},
-								"Phase15E-rej-dead-unbound -O1",
-							},
-							[]any{
-								"p15e_rej_ub_o2",
-								"(def f () (if nil totally_unbound_xyz 42))\n",
-								[]any{"-O2"},
-								[]any{"Unbound variable", "totally_unbound_xyz"},
-								"Phase15E-rej-dead-unbound -O2",
-							},
-							[]any{
-								"p15e_rej_ar_o1",
-								"(def f () (if nil (car 1 2) 42))\n",
-								[]any{"-O1"},
-								[]any{"Arity mismatch", "car"},
-								"Phase15E-rej-dead-arity -O1",
-							},
-							[]any{
-								"p15e_rej_ar_o2",
-								"(def f () (if nil (car 1 2) 42))\n",
-								[]any{"-O2"},
-								[]any{"Arity mismatch", "car"},
-								"Phase15E-rej-dead-arity -O2",
-							},
-							[]any{
-								"p15e_rej_ty_o1",
-								"(def g ((n i64)) -> i64 n)\n(def f () (if nil (f64+ \"bad\" 1) 42))\n",
-								[]any{"-O1"},
-								[]any{"Type error", "f64+"},
-								"Phase15E-rej-dead-type -O1",
-							},
-							[]any{
-								"p15e_rej_ty_o2",
-								"(def g ((n i64)) -> i64 n)\n(def f () (if nil (f64+ \"bad\" 1) 42))\n",
-								[]any{"-O2"},
-								[]any{"Type error", "f64+"},
-								"Phase15E-rej-dead-type -O2",
-							},
-							[]any{
-								"p15e_rej_ty2_o1",
-								"(def f () -> f64 (if nil (f64+ \"bad\" (f64 1)) (f64 42)))\n",
-								[]any{"-O1"},
-								[]any{"Type error", "f64+"},
-								"Phase15E-rej-dead-type-ret -O1",
-							},
-							[]any{
-								"p15e_rej_ty2_o2",
-								"(def f () -> f64 (if nil (f64+ \"bad\" (f64 1)) (f64 42)))\n",
-								[]any{"-O2"},
-								[]any{"Type error", "f64+"},
-								"Phase15E-rej-dead-type-ret -O2",
-							},
-							[]any{
-								"p15e_rej_lp_o1",
-								"(def f () (if (= 1 2) (xa-std-lparen 1) 42))\n",
-								[]any{"-O1"},
-								[]any{"Arity mismatch", "xa-std-lparen"},
-								"Phase15E-rej-dead-lparen1 -O1",
-							},
-							[]any{
-								"p15e_rej_lp_o2",
-								"(def f () (if (= 1 2) (xa-std-lparen 1) 42))\n",
-								[]any{"-O2"},
-								[]any{"Arity mismatch", "xa-std-lparen"},
-								"Phase15E-rej-dead-lparen1 -O2",
-							},
-							[]any{
-								"p15e_rej_lam1032_o1",
-								lam1032,
-								[]any{"-O1"},
-								[]any{"Too many function parameters (max 1030)"},
-								"Phase15E-rej-dead-lam1032 -O1",
-							},
-							[]any{
-								"p15e_rej_lam1032_o2",
-								lam1032,
-								[]any{"-O2"},
-								[]any{"Too many function parameters (max 1030)"},
-								"Phase15E-rej-dead-lam1032 -O2",
-							},
+						func() any {
+							return xatCheckCliRejectsLoop(
+								cliBin,
+								comp,
+								td,
+								[]any{
+									[]any{
+										"p15e_rej_ub_o1",
+										"(def f () (if nil totally_unbound_xyz 42))\n",
+										[]any{"-O1"},
+										[]any{"Unbound variable", "totally_unbound_xyz"},
+										"Phase15E-rej-dead-unbound -O1",
+									},
+									[]any{
+										"p15e_rej_ub_o2",
+										"(def f () (if nil totally_unbound_xyz 42))\n",
+										[]any{"-O2"},
+										[]any{"Unbound variable", "totally_unbound_xyz"},
+										"Phase15E-rej-dead-unbound -O2",
+									},
+									[]any{
+										"p15e_rej_ar_o1",
+										"(def f () (if nil (car 1 2) 42))\n",
+										[]any{"-O1"},
+										[]any{"Arity mismatch", "car"},
+										"Phase15E-rej-dead-arity -O1",
+									},
+									[]any{
+										"p15e_rej_ar_o2",
+										"(def f () (if nil (car 1 2) 42))\n",
+										[]any{"-O2"},
+										[]any{"Arity mismatch", "car"},
+										"Phase15E-rej-dead-arity -O2",
+									},
+									[]any{
+										"p15e_rej_ty_o1",
+										"(def g ((n i64)) -> i64 n)\n(def f () (if nil (f64+ \"bad\" 1) 42))\n",
+										[]any{"-O1"},
+										[]any{"Type error", "f64+"},
+										"Phase15E-rej-dead-type -O1",
+									},
+									[]any{
+										"p15e_rej_ty_o2",
+										"(def g ((n i64)) -> i64 n)\n(def f () (if nil (f64+ \"bad\" 1) 42))\n",
+										[]any{"-O2"},
+										[]any{"Type error", "f64+"},
+										"Phase15E-rej-dead-type -O2",
+									},
+									[]any{
+										"p15e_rej_ty2_o1",
+										"(def f () -> f64 (if nil (f64+ \"bad\" (f64 1)) (f64 42)))\n",
+										[]any{"-O1"},
+										[]any{"Type error", "f64+"},
+										"Phase15E-rej-dead-type-ret -O1",
+									},
+									[]any{
+										"p15e_rej_ty2_o2",
+										"(def f () -> f64 (if nil (f64+ \"bad\" (f64 1)) (f64 42)))\n",
+										[]any{"-O2"},
+										[]any{"Type error", "f64+"},
+										"Phase15E-rej-dead-type-ret -O2",
+									},
+									[]any{
+										"p15e_rej_lp_o1",
+										"(def f () (if (= 1 2) (xa-std-lparen 1) 42))\n",
+										[]any{"-O1"},
+										[]any{"Arity mismatch", "xa-std-lparen"},
+										"Phase15E-rej-dead-lparen1 -O1",
+									},
+									[]any{
+										"p15e_rej_lp_o2",
+										"(def f () (if (= 1 2) (xa-std-lparen 1) 42))\n",
+										[]any{"-O2"},
+										[]any{"Arity mismatch", "xa-std-lparen"},
+										"Phase15E-rej-dead-lparen1 -O2",
+									},
+									[]any{
+										"p15e_rej_lam1032_o1",
+										lam1032,
+										[]any{"-O1"},
+										[]any{"Too many function parameters (max 1030)"},
+										"Phase15E-rej-dead-lam1032 -O1",
+									},
+									[]any{
+										"p15e_rej_lam1032_o2",
+										lam1032,
+										[]any{"-O2"},
+										[]any{"Too many function parameters (max 1030)"},
+										"Phase15E-rej-dead-lam1032 -O2",
+									},
+								},
+							)
 						},
 					)
-				}
-			}
-		}
-	}
+				},
+			),
+		),
+	)
 }
 
 // Phase 16: run Sprint 1-2 compiler optimizations (16A-16C), AVX2 packed vectors + TCP (16D), and DCE/CSE/LICM/BCE soundness (16E).
@@ -16992,59 +16514,61 @@ func xatRunPhase16(cfg any, td any) any {
 	t0 := sysTimeNs()
 	comp := alGet(cfg, "compiler")
 	cliBin := alGet(cfg, "cli")
-	e15a, gcA := xatCheckP15a(comp, td)
-	if (!(e15a == nil)) {
-		return e15a
-	} else {
-		e15b, gcB := xatCheckP15b(comp, td)
-		if (!(e15b == nil)) {
-			return e15b
-		} else {
-			e15c, gcC := xatP14CheckParity(
-	comp,
-	td,
-	"p15c_bce",
-	xatP15cSrc(),
-	"p15c-run",
-	"(100 15 10 150 198 t t t t)",
-	true,
-	"Phase15C-BCE",
-)
-			if (!(e15c == nil)) {
-				return e15c
-			} else {
-				e15d, gcD := xatP14CheckParity(
-	comp,
-	td,
-	"p15d_pvec",
-	xatP15dSrc(),
-	"p15d-run",
-	"(t 48 58 17 74 t t t t t t t)",
-	true,
-	"Phase15D-packed-vecs",
-)
-				if (!(e15d == nil)) {
-					return e15d
-				} else if (gcD <= 0) {
-					return alCat("Phase15D GC64K expected >0 minor GCs for packed vec FBIP/CoW test, got ", alStr(gcD))
-				} else {
-					e15dTcp := xatCheckP15dTcp(comp, td)
-					if (!(e15dTcp == nil)) {
-						return e15dTcp
-					} else {
-						e15e := xatCheckP15e(cliBin, comp, td)
-						if (!(e15e == nil)) {
-							return e15e
+	return xatBindErr(
+		e15a(gcA),
+		xatCheckP15a(comp, td),
+		xatBindErr(
+			e15b(gcB),
+			xatCheckP15b(comp, td),
+			xatBindErr(
+				e15c(gcC),
+				xatP14CheckParity(
+					comp,
+					td,
+					"p15c_bce",
+					xatP15cSrc(),
+					"p15c-run",
+					"(100 15 10 150 198 t t t t)",
+					true,
+					"Phase15C-BCE",
+				),
+				xatBindErr(
+					e15d(gcD),
+					xatP14CheckParity(
+						comp,
+						td,
+						"p15d_pvec",
+						xatP15dSrc(),
+						"p15d-run",
+						"(t 48 58 17 74 t t t t t t t)",
+						true,
+						"Phase15D-packed-vecs",
+					),
+					func() any {
+						if (gcD <= 0) {
+							return alCat("Phase15D GC64K expected >0 minor GCs for packed vec FBIP/CoW test, got ", alStr(gcD))
 						} else {
-							ms := xatMsSince(t0)
-							print(alCat("  [PASS] Phase 16 (", alStr(ms), " ms): ", "env-telem+dual-$u+shrink-wrap+29sym-case+HAMT-sym-inline+GPR-LICM+", "$f64-cross-call+p15rf-GC64K+SRA(cons/vec/struct/data+L2R)+BCE(let-shad/interproc/refinement/wrap)+DCE/CSE/LICM-soundness+O2-precheck+AVX2(f32/i32/u8-vec+tcp-pvec) ", "-O1==-O2==GC64K(", alStr(gcA), ",", alStr(gcB), ",", alStr(gcC), ",", alStr(gcD), ") OK"))
-							return nil
+							return alOr(
+								xatCheckP15dTcp(comp, td),
+								func() any {
+									return alOr(
+										xatCheckP15e(cliBin, comp, td),
+										func() any {
+											return xatPass(
+												t0,
+												"Phase 16",
+												alCat("env-telem+dual-$u+shrink-wrap+29sym-case+HAMT-sym-inline+GPR-LICM+", "$f64-cross-call+p15rf-GC64K+SRA(cons/vec/struct/data+L2R)+BCE(let-shad/interproc/refinement/wrap)+DCE/CSE/LICM-soundness+O2-precheck+AVX2(f32/i32/u8-vec+tcp-pvec) ", "-O1==-O2==GC64K(", alStr(gcA), ",", alStr(gcB), ",", alStr(gcC), ",", alStr(gcD), ") OK"),
+											)
+										},
+									)
+								},
+							)
 						}
-					}
-				}
-			}
-		}
-	}
+					}(),
+				),
+			),
+		),
+	)
 }
 
 // Return the Phase 17A explicit uniqueness (`!`) fixture exercising all 7 `!` container types and an in-place FBIP benchmark.
@@ -17097,105 +16621,109 @@ func xatP16aPosSrc() any {
 // Phase 17A: verify `!` uniqueness parity, low FBIP `ALLOC_BYTES` (<32 KiB over 1024 updates), and 10 static uniqueness error rejects.
 // !caps: (!io !fs !exec)
 func xatCheckP16a(cliBin any, comp any, td any) any {
-	ep, gc := xatP14CheckParity(
-	comp,
-	td,
-	"p16a_uniq",
-	xatP16aPosSrc(),
-	"p16a-run",
-	"(21 42 6 3 4 8 10 1024)",
-	true,
-	"Phase16A-uniq",
-)
-	if (!(ep == nil)) {
-		return ep
-	} else {
-		bp2 := xatPathJoin(td, "p16a_uniq_o2_elf")
-		es, _g, _ab, out, _err := xatRunEnvStats(bp2, []any{"--call", "p16a-fbip-bench"}, "Phase16A FBIP alloc")
-		if (!(es == nil)) {
-			return es
-		} else if ((_ab < 0) || (_ab >= 32768)) {
-			return alCat("Phase16A expected low FBIP ALLOC_BYTES (< 32768) across 1024 updates, got ", alStr(_ab))
-		} else {
-			return xatCheckCliRejectsLoop(
-				cliBin,
-				comp,
-				td,
-				[]any{
-					[]any{
-						"p16a_rej_alias",
-						"(def f ((v !vec)) (vec v v))\n",
-						nil,
-						[]any{"Uniqueness error", "aliased/double use"},
-						"Phase16A-rej-double-use",
-					},
-					[]any{
-						"p16a_rej_uac",
-						"(def f ((v !vec)) (let ((w (put v 0 9))) (at v 0)))\n",
-						nil,
-						[]any{"Uniqueness error", "use after consume"},
-						"Phase16A-rej-use-after-consume",
-					},
-					[]any{
-						"p16a_rej_cap",
-						"(def f ((v !vec)) (lambda () (at v 0)))\n",
-						nil,
-						[]any{"Uniqueness error", "cannot capture unique variable"},
-						"Phase16A-rej-closure-capture",
-					},
-					[]any{
-						"p16a_rej_branch",
-						"(def f ((v !vec) c) (let ((w (if c (put v 0 1) 0))) (put v 0 2)))\n",
-						nil,
-						[]any{"Uniqueness error"},
-						"Phase16A-rej-branch-consume",
-					},
-					[]any{
-						"p16a_rej_shared",
-						"(def tk ((v !vec)) -> i64 (at v 0))\n(def f () (let ((s (vec 1 2))) (tk s)))\n",
-						nil,
-						[]any{"Uniqueness error", "non-unique value"},
-						"Phase16A-rej-shared-arg",
-					},
-					[]any{
-						"p16a_rej_badt",
-						"(def f ((x !i64)) x)\n",
-						nil,
-						[]any{"Uniqueness annotation !"},
-						"Phase16A-rej-invalid-type",
-					},
-					[]any{
-						"p16a_rej_or",
-						"(def f ((v !vec)) (let ((w (or v nil))) (put v 0 999)))\n",
-						nil,
-						[]any{"Uniqueness error"},
-						"Phase16A-rej-or-borrow",
-					},
-					[]any{
-						"p16a_rej_funcall",
-						"(def mut-u ((v !vec)) -> !vec (put v 0 999))\n(def f () (let ((s (vec 1 2)) (g mut-u)) (funcall g s)))\n",
-						nil,
-						[]any{"Uniqueness error"},
-						"Phase16A-rej-funcall",
-					},
-					[]any{
-						"p16a_rej_apply",
-						"(def mut-u ((v !vec)) -> !vec (put v 0 999))\n(def f () (apply mut-u (list (vec 1 2))))\n",
-						nil,
-						[]any{"Uniqueness error"},
-						"Phase16A-rej-apply",
-					},
-					[]any{
-						"p16a_rej_lam",
-						"(def f () (lambda ((v !vec)) (at v 0)))\n",
-						nil,
-						[]any{"not supported in lambda/bind"},
-						"Phase16A-rej-lambda-uniq",
-					},
-				},
+	return xatBindErr(
+		ep(gc),
+		xatP14CheckParity(
+			comp,
+			td,
+			"p16a_uniq",
+			xatP16aPosSrc(),
+			"p16a-run",
+			"(21 42 6 3 4 8 10 1024)",
+			true,
+			"Phase16A-uniq",
+		),
+		func() any {
+			bp2 := xatPathJoin(td, "p16a_uniq_o2_elf")
+			return xatBindErr(
+				es(_g, _ab, out, _err),
+				xatRunEnvStats(bp2, []any{"--call", "p16a-fbip-bench"}, "Phase16A FBIP alloc"),
+				func() any {
+					if ((_ab < 0) || (_ab >= 32768)) {
+						return alCat("Phase16A expected low FBIP ALLOC_BYTES (< 32768) across 1024 updates, got ", alStr(_ab))
+					} else {
+						return xatCheckCliRejectsLoop(
+							cliBin,
+							comp,
+							td,
+							[]any{
+								[]any{
+									"p16a_rej_alias",
+									"(def f ((v !vec)) (vec v v))\n",
+									nil,
+									[]any{"Uniqueness error", "aliased/double use"},
+									"Phase16A-rej-double-use",
+								},
+								[]any{
+									"p16a_rej_uac",
+									"(def f ((v !vec)) (let ((w (put v 0 9))) (at v 0)))\n",
+									nil,
+									[]any{"Uniqueness error", "use after consume"},
+									"Phase16A-rej-use-after-consume",
+								},
+								[]any{
+									"p16a_rej_cap",
+									"(def f ((v !vec)) (lambda () (at v 0)))\n",
+									nil,
+									[]any{"Uniqueness error", "cannot capture unique variable"},
+									"Phase16A-rej-closure-capture",
+								},
+								[]any{
+									"p16a_rej_branch",
+									"(def f ((v !vec) c) (let ((w (if c (put v 0 1) 0))) (put v 0 2)))\n",
+									nil,
+									[]any{"Uniqueness error"},
+									"Phase16A-rej-branch-consume",
+								},
+								[]any{
+									"p16a_rej_shared",
+									"(def tk ((v !vec)) -> i64 (at v 0))\n(def f () (let ((s (vec 1 2))) (tk s)))\n",
+									nil,
+									[]any{"Uniqueness error", "non-unique value"},
+									"Phase16A-rej-shared-arg",
+								},
+								[]any{
+									"p16a_rej_badt",
+									"(def f ((x !i64)) x)\n",
+									nil,
+									[]any{"Uniqueness annotation !"},
+									"Phase16A-rej-invalid-type",
+								},
+								[]any{
+									"p16a_rej_or",
+									"(def f ((v !vec)) (let ((w (or v nil))) (put v 0 999)))\n",
+									nil,
+									[]any{"Uniqueness error"},
+									"Phase16A-rej-or-borrow",
+								},
+								[]any{
+									"p16a_rej_funcall",
+									"(def mut-u ((v !vec)) -> !vec (put v 0 999))\n(def f () (let ((s (vec 1 2)) (g mut-u)) (funcall g s)))\n",
+									nil,
+									[]any{"Uniqueness error"},
+									"Phase16A-rej-funcall",
+								},
+								[]any{
+									"p16a_rej_apply",
+									"(def mut-u ((v !vec)) -> !vec (put v 0 999))\n(def f () (apply mut-u (list (vec 1 2))))\n",
+									nil,
+									[]any{"Uniqueness error"},
+									"Phase16A-rej-apply",
+								},
+								[]any{
+									"p16a_rej_lam",
+									"(def f () (lambda ((v !vec)) (at v 0)))\n",
+									nil,
+									[]any{"not supported in lambda/bind"},
+									"Phase16A-rej-lambda-uniq",
+								},
+							},
+						)
+					}
+				}(),
 			)
-		}
-	}
+		}(),
+	)
 }
 
 // Return the Phase 17B `with-arena` fixture (200-iter bump reset, 280-round GC64K evacuation, depth 64/65, catch-return 1709/1710, weak-sym intern).
@@ -17328,103 +16856,107 @@ func xatP16bJitSrc() any {
 // later allocation must collect again (the outermost exit shrinks the nursery back); nil or an error string.
 // !caps: !exec
 func xatP16bGrowChk(bp any, label any) any {
-	e, gc, _ab, out, _err := xatRunEnvStats(bp, []any{"--gc-size", "65536", "--call", "p16b-grow-nested"}, label)
-	if (!(e == nil)) {
-		return e
-	} else if ((!(alEqual(xatTrim(out), "2"))) || (gc <= 0)) {
-		return alCat(label, " expected 2 with >0 GCs after the nested scopes exit, got out=", xatTrim(out), " gc=", alStr(gc))
-	} else {
-		return nil
-	}
+	return xatBindErr(
+		e(gc, _ab, out, _err),
+		xatRunEnvStats(bp, []any{"--gc-size", "65536", "--call", "p16b-grow-nested"}, label),
+		func() any {
+			if ((!(alEqual(xatTrim(out), "2"))) || (gc <= 0)) {
+				return alCat(label, " expected 2 with >0 GCs after the nested scopes exit, got out=", xatTrim(out), " gc=", alStr(gc))
+			} else {
+				return nil
+			}
+		}(),
+	)
 }
 
 // Phase 17B: verify `with-arena` parity, 0-GC bump reset, depth/catch-return traps, weak-symbol survival, and sandbox limits.
 // !caps: (!io !fs !exec)
 func xatCheckP16b(comp any, td any) any {
 	expPure := "(200 t 75 (91 1))"
-	sbLp := xatPathJoin(td, "p16b_sb.aln")
-	writeFile(sbLp, xatP16bJitSrc())
-	ep, _gc := xatP14CheckParity(
-	comp,
-	td,
-	"p16b_arena",
-	xatP16bPureSrc(),
-	"p16b-run",
-	expPure,
-	true,
-	"Phase16B-arena",
-)
-	if (!(ep == nil)) {
-		return ep
-	} else {
-		bp1 := xatPathJoin(td, "p16b_arena_o1_elf")
-		bp2 := xatPathJoin(td, "p16b_arena_o2_elf")
-		eb, gc_b, ab_b, out_b, _eb := xatRunEnvStats(
-	bp2,
-	[]any{"--gc-size", "65536", "--call", "p16b-bump-200"},
-	"Phase16B bump-reset",
-)
-		if (!(eb == nil)) {
-			return eb
-		} else if ((!(alEqual(xatTrim(out_b), "200"))) || (!(gc_b == 0)) || (ab_b >= 16384)) {
-			return alCat("Phase16B bump-reset expected 200, 0 GCs, tiny ALLOC_BYTES (<16384), got out=", xatTrim(out_b), " gc=", alStr(gc_b), " alloc=", alStr(ab_b))
-		} else {
-			return xatFirstErr(
-				[]any{
-					xatP16bGrowChk(bp1, "Phase16B arena grow-shrink -O1"),
-					xatP16bGrowChk(bp2, "Phase16B arena grow-shrink -O2"),
-					xatCmdCallOk(comp, "--jit-aln", sbLp, "p16b-jit-sb", "t", "Phase16B xa-jit-sandbox with-arena"),
-					xatExpectOkExact(
-						[]any{comp, "--gc-size", "65536", "--jit-aln", sbLp, "--call", "p16b-jit-sb"},
-						"t",
-						"Phase16B xa-jit-sandbox with-arena GC64K",
-					),
-					xatCallOk(bp1, "p16b-arena-64", "75", "Phase16B arena depth 64 -O1"),
-					xatCallOk(bp2, "p16b-arena-64", "75", "Phase16B arena depth 64 -O2"),
-					xatExpectFailTokens(
-						[]any{bp1, "--call", "p16b-arena-65"},
-						[]any{"with-arena nesting depth exceeded"},
-						"Phase16B arena depth 65 trap -O1",
-					),
-					xatExpectFailTokens(
-						[]any{bp2, "--call", "p16b-arena-65"},
-						[]any{"with-arena nesting depth exceeded"},
-						"Phase16B arena depth 65 trap -O2",
-					),
-					xatCallOk(bp1, "p16b-catch-ok", "1716", "Phase16B catch depth 1709 -O1"),
-					xatCallOk(bp2, "p16b-catch-ok", "1716", "Phase16B catch depth 1709 -O2"),
-					xatExpectFailTokens(
-						[]any{bp1, "--call", "p16b-catch-trap"},
-						[]any{"Catch-return nesting depth exceeded"},
-						"Phase16B catch depth 1710 trap -O1",
-					),
-					xatExpectFailTokens(
-						[]any{bp2, "--call", "p16b-catch-trap"},
-						[]any{"Catch-return nesting depth exceeded"},
-						"Phase16B catch depth 1710 trap -O2",
-					),
-					xatCallOk(bp1, "p16b-wsym-arena", "(t \"wsym_ar_63\" t)", "Phase16B arena wsym -O1"),
-					xatCallOk(bp2, "p16b-wsym-arena", "(t \"wsym_ar_63\" t)", "Phase16B arena wsym -O2"),
-					xatCmdCallOk(
-						bp1,
-						"--gc-size",
-						"65536",
-						"p16b-wsym-arena",
-						"(t \"wsym_ar_63\" t)",
-						"Phase16B arena wsym -O1 GC64K",
-					),
-					xatCmdCallOk(
-						bp2,
-						"--gc-size",
-						"65536",
-						"p16b-wsym-arena",
-						"(t \"wsym_ar_63\" t)",
-						"Phase16B arena wsym -O2 GC64K",
-					),
-				},
+	sbLp := xatPutFile(td, "p16b_sb.aln", xatP16bJitSrc())
+	return xatBindErr(
+		ep(_gc),
+		xatP14CheckParity(
+			comp,
+			td,
+			"p16b_arena",
+			xatP16bPureSrc(),
+			"p16b-run",
+			expPure,
+			true,
+			"Phase16B-arena",
+		),
+		func() any {
+			bp1 := xatPathJoin(td, "p16b_arena_o1_elf")
+			bp2 := xatPathJoin(td, "p16b_arena_o2_elf")
+			return xatBindErr(
+				eb(gc_b, ab_b, out_b, _eb),
+				xatRunEnvStats(
+					bp2,
+					[]any{"--gc-size", "65536", "--call", "p16b-bump-200"},
+					"Phase16B bump-reset",
+				),
+				func() any {
+					if ((!(alEqual(xatTrim(out_b), "200"))) || (!(gc_b == 0)) || (ab_b >= 16384)) {
+						return alCat("Phase16B bump-reset expected 200, 0 GCs, tiny ALLOC_BYTES (<16384), got out=", xatTrim(out_b), " gc=", alStr(gc_b), " alloc=", alStr(ab_b))
+					} else {
+						return xatChecks(
+							xatP16bGrowChk(bp1, "Phase16B arena grow-shrink -O1"),
+							xatP16bGrowChk(bp2, "Phase16B arena grow-shrink -O2"),
+							xatCmdCallOk(comp, "--jit-aln", sbLp, "p16b-jit-sb", "t", "Phase16B xa-jit-sandbox with-arena"),
+							_exact(
+								comp("--gc-size", "65536", "--jit-aln", sbLp, "--call", "p16b-jit-sb"),
+								"t",
+								"Phase16B xa-jit-sandbox with-arena GC64K",
+							),
+							xatCallOk(bp1, "p16b-arena-64", "75", "Phase16B arena depth 64 -O1"),
+							xatCallOk(bp2, "p16b-arena-64", "75", "Phase16B arena depth 64 -O2"),
+							_fail(
+								bp1("--call", "p16b-arena-65"),
+								("with-arena nesting depth exceeded")(),
+								"Phase16B arena depth 65 trap -O1",
+							),
+							_fail(
+								bp2("--call", "p16b-arena-65"),
+								("with-arena nesting depth exceeded")(),
+								"Phase16B arena depth 65 trap -O2",
+							),
+							xatCallOk(bp1, "p16b-catch-ok", "1716", "Phase16B catch depth 1709 -O1"),
+							xatCallOk(bp2, "p16b-catch-ok", "1716", "Phase16B catch depth 1709 -O2"),
+							_fail(
+								bp1("--call", "p16b-catch-trap"),
+								("Catch-return nesting depth exceeded")(),
+								"Phase16B catch depth 1710 trap -O1",
+							),
+							_fail(
+								bp2("--call", "p16b-catch-trap"),
+								("Catch-return nesting depth exceeded")(),
+								"Phase16B catch depth 1710 trap -O2",
+							),
+							xatCallOk(bp1, "p16b-wsym-arena", "(t \"wsym_ar_63\" t)", "Phase16B arena wsym -O1"),
+							xatCallOk(bp2, "p16b-wsym-arena", "(t \"wsym_ar_63\" t)", "Phase16B arena wsym -O2"),
+							xatCmdCallOk(
+								bp1,
+								"--gc-size",
+								"65536",
+								"p16b-wsym-arena",
+								"(t \"wsym_ar_63\" t)",
+								"Phase16B arena wsym -O1 GC64K",
+							),
+							xatCmdCallOk(
+								bp2,
+								"--gc-size",
+								"65536",
+								"p16b-wsym-arena",
+								"(t \"wsym_ar_63\" t)",
+								"Phase16B arena wsym -O2 GC64K",
+							),
+						)
+					}
+				}(),
 			)
-		}
-	}
+		}(),
+	)
 }
 
 // Phase 17C XAO check: verify cross-module capability propagation and `!dyn` enforcement in `alien-link`.
@@ -17469,96 +17001,94 @@ func xatCheckP16cXao(linkerBin any, comp any, td any) any {
 		writeFile(okMan, alCat(c1, "\n", c2Ok, "\n"))
 		writeFile(dynMan, alCat(d1, "\n", d2, "\n"))
 		writeFile(dbadMan, alCat(d1, "\n", d3Bad, "\n"))
-		eb := xatExpectFailTokens(
-			[]any{
-				linkerBin,
-				"--manifest",
-				badMan,
-				"--out-elf",
-				badElf,
-				"--compiler",
-				comp,
-				"--cache-dir",
-				cd1,
-				"--workers",
-				"1",
-			},
-			[]any{"Capability error"},
-			"Phase16C-xao-bad",
-		)
-		if (!(eb == nil)) {
-			return eb
-		} else {
-			ok, out, _err := xatExecCheck(
-	[]any{
-		linkerBin,
-		"--manifest",
-		okMan,
-		"--out-elf",
-		okElf,
-		"--compiler",
-		comp,
-		"--cache-dir",
-		cd2,
-		"--workers",
-		"1",
-	},
-	"",
-	"Phase16C-xao-ok-link",
-)
-			if (ok == nil) {
-				return out
-			} else {
-				eok := xatExpectOkTokens([]any{okElf, "--call", "main-c"}, []any{"0", "42"}, "Phase16C-xao-ok-run")
-				if (!(eok == nil)) {
-					return eok
-				} else {
-					okd, outd, _errd := xatExecCheck(
-	[]any{
-		linkerBin,
-		"--manifest",
-		dynMan,
-		"--out-elf",
-		dynElf,
-		"--compiler",
-		comp,
-		"--cache-dir",
-		cd3,
-		"--workers",
-		"1",
-	},
-	"",
-	"Phase16C-xao-dyn-link",
-)
-					if (okd == nil) {
-						return outd
-					} else {
-						edok := xatExpectOkTokens([]any{dynElf, "--call", "main-d"}, []any{"77"}, "Phase16C-xao-dyn-run")
-						if (!(edok == nil)) {
-							return edok
-						} else {
-							return xatExpectFailTokens(
-								[]any{
-									linkerBin,
-									"--manifest",
-									dbadMan,
-									"--out-elf",
-									dbadElf,
-									"--compiler",
-									comp,
-									"--cache-dir",
-									cd4,
-									"--workers",
-									"1",
-								},
-								[]any{"Link error"},
-								"Phase16C-xao-dyn-pure-ind",
+		return alOr(
+			xatExpectFailTokens(
+				[]any{
+					linkerBin,
+					"--manifest",
+					badMan,
+					"--out-elf",
+					badElf,
+					"--compiler",
+					comp,
+					"--cache-dir",
+					cd1,
+					"--workers",
+					"1",
+				},
+				[]any{"Capability error"},
+				"Phase16C-xao-bad",
+			),
+			func() any {
+				return xatBindOk(
+					ok(out, _err),
+					xatExecCheck(
+						[]any{
+							linkerBin,
+							"--manifest",
+							okMan,
+							"--out-elf",
+							okElf,
+							"--compiler",
+							comp,
+							"--cache-dir",
+							cd2,
+							"--workers",
+							"1",
+						},
+						"",
+						"Phase16C-xao-ok-link",
+					),
+					alOr(
+						xatExpectOkTokens([]any{okElf, "--call", "main-c"}, []any{"0", "42"}, "Phase16C-xao-ok-run"),
+						func() any {
+							return xatBindOk(
+								okd(outd, _errd),
+								xatExecCheck(
+									[]any{
+										linkerBin,
+										"--manifest",
+										dynMan,
+										"--out-elf",
+										dynElf,
+										"--compiler",
+										comp,
+										"--cache-dir",
+										cd3,
+										"--workers",
+										"1",
+									},
+									"",
+									"Phase16C-xao-dyn-link",
+								),
+								alOr(
+									xatExpectOkTokens([]any{dynElf, "--call", "main-d"}, []any{"77"}, "Phase16C-xao-dyn-run"),
+									func() any {
+										return xatExpectFailTokens(
+											[]any{
+												linkerBin,
+												"--manifest",
+												dbadMan,
+												"--out-elf",
+												dbadElf,
+												"--compiler",
+												comp,
+												"--cache-dir",
+												cd4,
+												"--workers",
+												"1",
+											},
+											[]any{"Link error"},
+											"Phase16C-xao-dyn-pure-ind",
+										)
+									},
+								),
 							)
-						}
-					}
-				}
-			}
-		}
+						},
+					),
+				)
+			},
+		)
 	}
 }
 
@@ -17653,51 +17183,49 @@ func xatCheckP16cXaoTarg(linkerBin any, comp any, td any) any {
 				)
 			}
 		}()
-		e5 := func() any {
-			if alTruthy(e4) {
-				return e4
-			} else {
-				return xatExpectOkTokens(
-					[]any{spElf, "--call", "main-s"},
-					[]any{"WK-RAN", "WK2-RAN", "11"},
-					"Phase16C-xao-spawn-run",
-				)
-			}
-		}()
-		if alTruthy(e5) {
-			return e5
-		} else {
-			sysMkdir(np)
-			sysExec([]any{"/bin/chmod", "000", np}, "")
-			probe := sysExec([]any{"/bin/sh", "-c", "ls -- \"$1\" >/dev/null 2>&1", "_", np}, "")
-			res := func() any { if (alHead(probe) == 0) { return nil }; return sysExec(link(okMan, xatPathJoin(xd, "np_elf"), np), "") }()
-			comb := func() any { if (res == nil) { return "" }; return alCat(alHead(alTail(res)), nth(2, res)) }()
-			sysExec([]any{"/bin/chmod", "700", np}, "")
-			if (res == nil) {
-				return nil
-			} else if (alHead(res) == 0) {
-				return "Phase16C-xao-noperm-cache: link into an unsearchable --cache-dir succeeded"
-			} else if ((stringFind(comb, "Cannot access XAO cache directory", 0) < 0) ||
-				(stringFind(comb, "Backtrace", 0) >= 0)) {
-				return alCat("Phase16C-xao-noperm-cache: expected a clean cache-access diagnostic, got: ", xatTrunc(comb, 200))
-			} else {
-				return nil
-			}
-		}
+		return alOr(
+			func() any {
+				if alTruthy(e4) {
+					return e4
+				} else {
+					return xatExpectOkTokens(
+						[]any{spElf, "--call", "main-s"},
+						[]any{"WK-RAN", "WK2-RAN", "11"},
+						"Phase16C-xao-spawn-run",
+					)
+				}
+			}(),
+			func() any {
+				return func() any {
+					sysMkdir(np)
+					sysExec([]any{"/bin/chmod", "000", np}, "")
+					probe := sysExec([]any{"/bin/sh", "-c", "ls -- \"$1\" >/dev/null 2>&1", "_", np}, "")
+					res := func() any { if (alHead(probe) == 0) { return nil }; return sysExec(link(okMan, xatPathJoin(xd, "np_elf"), np), "") }()
+					comb := func() any { if (res == nil) { return "" }; return alCat(alHead(alTail(res)), nth(2, res)) }()
+					sysExec([]any{"/bin/chmod", "700", np}, "")
+					if (res == nil) {
+						return nil
+					} else if (alHead(res) == 0) {
+						return "Phase16C-xao-noperm-cache: link into an unsearchable --cache-dir succeeded"
+					} else if ((stringFind(comb, "Cannot access XAO cache directory", 0) < 0) ||
+						(stringFind(comb, "Backtrace", 0) >= 0)) {
+						return alCat("Phase16C-xao-noperm-cache: expected a clean cache-access diagnostic, got: ", xatTrunc(comb, 200))
+					} else {
+						return nil
+					}
+				}()
+			},
+		)
 	}
 }
 
 // Phase 17C: verify pure-by-default `!caps`/`!dyn` builds, 23 static capability/purity/escape rejects, and cross-module XAO capability checks.
 // !caps: (!fs !exec)
 func xatCheckP16c(cliBin any, comp any, linkerBin any, td any) any {
-	fIn := xatPathJoin(td, "p16c_in.txt")
-	lpPos := xatPathJoin(td, "p16c_pos.aln")
-	bpPos := xatPathJoin(td, "p16c_pos_elf")
-	lpDyn := xatPathJoin(td, "p16c_dyn.aln")
-	bpDyn := xatPathJoin(td, "p16c_dyn_elf")
-	_w1 := writeFile(fIn, "hello-caps")
-	_w2 := writeFile(
-		lpPos,
+	fIn := xatPutFile(td, "p16c_in.txt", "hello-caps")
+	lpPos := xatPutFile(
+		td,
+		"p16c_pos.aln",
 		stringJoin(
 			[]any{
 				"(def- p16c-add ((a i64) (b i64)) -> i64 (+ a b))",
@@ -17710,8 +17238,10 @@ func xatCheckP16c(cliBin any, comp any, linkerBin any, td any) any {
 			"\n",
 		),
 	)
-	_w3 := writeFile(
-		lpDyn,
+	bpPos := xatPathJoin(td, "p16c_pos_elf")
+	lpDyn := xatPutFile(
+		td,
+		"p16c_dyn.aln",
 		stringJoin(
 			[]any{
 				"(def- p16c-dyn-map (f xs) !dyn (if (null xs) nil (cons (funcall f (car xs)) (p16c-dyn-map f (cdr xs)))))",
@@ -17720,6 +17250,7 @@ func xatCheckP16c(cliBin any, comp any, linkerBin any, td any) any {
 			"\n",
 		),
 	)
+	bpDyn := xatPathJoin(td, "p16c_dyn_elf")
 	eb := xatExecCheck(
 		[]any{
 			cliBin,
@@ -17736,282 +17267,282 @@ func xatCheckP16c(cliBin any, comp any, linkerBin any, td any) any {
 		"",
 		"Phase16C build pos",
 	)
-	ok, _out, _err := eb
-	if (ok == nil) {
-		return _out
-	} else {
-		er := xatExpectOkTokens(
-			[]any{bpPos, "--call", "p16c-run"},
-			[]any{"hi", "10", "(42 (11 21) \"hello-caps\" 42)"},
-			"Phase16C run pos",
-		)
-		if (!(er == nil)) {
-			return er
-		} else {
-			okd, outd, _errd := xatExecCheck(
-	[]any{cliBin, "--compiler", comp, "--file", lpDyn, "--caps", "io", "-O2", "--bin", bpDyn},
-	"",
-	"Phase16C build dyn",
-)
-			if (okd == nil) {
-				return outd
-			} else {
-				edyn := xatCallOk(bpDyn, "p16c-dyn-run", "5\n6\n(6 7)", "Phase16C run dyn")
-				if (!(edyn == nil)) {
-					return edyn
-				} else {
-					erej := xatCheckCliRejectsLoop(
-						cliBin,
-						comp,
-						td,
-						[]any{
-							[]any{
-								"p16c_rej_unann_bi",
-								"(def f () (print 1))\n",
-								nil,
-								[]any{"Capability error", "pure by default"},
-								"Phase16C-rej-unann-builtin",
-							},
-							[]any{
-								"p16c_rej_unann_call",
-								"(def h (x) !io (print x))\n(def f (x) (h x))\n",
-								nil,
-								[]any{"Capability error", "!io"},
-								"Phase16C-rej-unann-helper",
-							},
-							[]any{
-								"p16c_rej_bang_pure",
-								"(def f (x) !pure x)\n",
-								nil,
-								[]any{"Capability error", "!pure is removed"},
-								"Phase16C-rej-bang-pure",
-							},
-							[]any{
-								"p16c_rej_none",
-								"(def f () !io 1)\n",
-								[]any{"--caps", "none"},
-								[]any{"Capability error", "declared !io", "--caps"},
-								"Phase16C-rej-caps-none",
-							},
-							[]any{
-								"p16c_rej_defvar",
-								"(defvar pg 0)\n(def f () 1)\n",
-								nil,
-								[]any{"Pure error"},
-								"Phase16C-rej-defvar",
-							},
-							[]any{
-								"p16c_rej_setq",
-								"(def f () (let ((x 1)) (setq x 2) x))\n",
-								nil,
-								[]any{"Pure error"},
-								"Phase16C-rej-setq",
-							},
-							[]any{
-								"p16c_rej_while",
-								"(def f () (while t 1))\n",
-								nil,
-								[]any{"Pure error"},
-								"Phase16C-rej-while",
-							},
-							[]any{
-								"p16c_rej_esc_bi",
-								"(def my-map (f xs) !dyn (if (null xs) nil (cons (funcall f (car xs)) (my-map f (cdr xs)))))\n(def run () !io (my-map print '(1 2)))\n",
-								nil,
-								[]any{"Capability error", "cannot escape", "!dyn"},
-								"Phase16C-rej-escape-builtin",
-							},
-							[]any{
-								"p16c_rej_esc_lam",
-								"(def my-map (f xs) !dyn (if (null xs) nil (cons (funcall f (car xs)) (my-map f (cdr xs)))))\n(def run () !io (my-map (lambda (x) (print x) x) '(1 2)))\n",
-								nil,
-								[]any{"Capability error", "cannot escape", "!dyn"},
-								"Phase16C-rej-escape-lambda",
-							},
-							[]any{
-								"p16c_rej_missing_dyn",
-								"(def my-map (f xs) (if (null xs) nil (cons (funcall f (car xs)) (my-map f (cdr xs)))))\n(def run () (!io !dyn) (my-map (lambda (x) (print x) x) '(1 2)))\n",
-								nil,
-								[]any{"Capability error", "dynamic closure call requires !dyn"},
-								"Phase16C-rej-missing-dyn",
-							},
-							[]any{
-								"p16c_rej_pmap_lam",
-								"(def run () (!actors !io) (pmap (lambda (x) (print x) x) '(1 2)))\n",
-								nil,
-								[]any{"Capability error", "pmap worker function must be pure"},
-								"Phase16C-rej-pmap-impure-lam",
-							},
-							[]any{
-								"p16c_rej_pmap_fn",
-								"(def log-v (x) !io (print x) x)\n(def run () (!actors !io) (pmap log-v '(1 2)))\n",
-								nil,
-								[]any{"Capability error", "pmap target", "must be pure"},
-								"Phase16C-rej-pmap-impure-fn",
-							},
-							[]any{
-								"p16c_rej_dyn_call",
-								"(def dyn-call (f x) !dyn (funcall f x))\n(def pure-fn (f x) (dyn-call f x))\n",
-								nil,
-								[]any{"Capability error", "!dyn"},
-								"Phase16C-rej-dyn-call",
-							},
-							[]any{
-								"p16c_rej_dyn_esc",
-								"(def dyn-call (f x) !dyn (funcall f x))\n(def pure-esc () dyn-call)\n",
-								nil,
-								[]any{"Capability error"},
-								"Phase16C-rej-dyn-esc",
-							},
-							[]any{
-								"p16c_rej_dyn_lam",
-								"(def dyn-call (f x) !dyn (funcall f x))\n(def pure-lam () (lambda (f x) (dyn-call f x)))\n",
-								nil,
-								[]any{"Capability error"},
-								"Phase16C-rej-dyn-lam",
-							},
-							[]any{
-								"p16c_rej_pmap_ind",
-								"(def mk () (!io !dyn) (lambda (x) (print x) x))\n(def run-w1 (fs) (!actors !dyn) (pmap (lambda (f) (funcall f 1)) fs))\n(def main () (!io !actors !dyn) (run-w1 (list (mk))))\n",
-								nil,
-								[]any{"Capability error"},
-								"Phase16C-rej-pmap-ind",
-							},
-							[]any{
-								"p16c_rej_pmap_dyn",
-								"(def dyn-call (f x) !dyn (funcall f x))\n(def run-w2 (fs) !actors (pmap (lambda (f) (dyn-call f 1)) fs))\n",
-								nil,
-								[]any{"Capability error"},
-								"Phase16C-rej-pmap-dyn",
-							},
-							[]any{
-								"p16c_rej_top_ind",
-								"(def mk () (!io !dyn) (lambda (x) (print x)))\n(def id (x) x)\n((id (mk)) 42)\n",
-								nil,
-								[]any{"Capability error"},
-								"Phase16C-rej-top-ind",
-							},
-							[]any{
-								"p16c_rej_pmap_funcall",
-								"(def mk () (!io !dyn) (lambda () (print 42)))\n(def run-s (fs) !actors (pmap funcall fs))\n(def main () (!io !actors !dyn) (run-s (list (mk))))\n",
-								nil,
-								[]any{"Capability error"},
-								"Phase16C-rej-pmap-funcall",
-							},
-							[]any{
-								"p16c_rej_fc_funcall",
-								"(def pure-c (f x) (funcall funcall f x))\n(def main () (!io !dyn) (pure-c (lambda (v) (print v) v) 42))\n",
-								nil,
-								[]any{"Capability error"},
-								"Phase16C-rej-fc-funcall",
-							},
-							[]any{
-								"p16c_rej_fc_pmap",
-								"(def run-fp (xs) (!actors !io !dyn) (funcall pmap (lambda (x) (print x) x) xs))\n",
-								nil,
-								[]any{"Capability error"},
-								"Phase16C-rej-fc-pmap",
-							},
-							[]any{
-								"p16c_rej_esc_pmap",
-								"(def run-ep (xs) (!actors !io !dyn) (let ((p pmap)) (funcall p (lambda (x) (print x) x) xs)))\n",
-								nil,
-								[]any{"Capability error"},
-								"Phase16C-rej-esc-pmap",
-							},
-							[]any{
-								"p16c_rej_fc_spawn",
-								"(def mk () (!io !dyn) (lambda () (print 1)))\n(def run-fs (f) !actors (funcall spawn f nil))\n(def main () (!io !actors !dyn) (run-fs (mk)))\n",
-								nil,
-								[]any{"Capability error"},
-								"Phase16C-rej-fc-spawn",
-							},
+	return xatBindOk(
+		ok(_out, _err),
+		eb,
+		alOr(
+			xatExpectOkTokens(
+				[]any{bpPos, "--call", "p16c-run"},
+				[]any{"hi", "10", "(42 (11 21) \"hello-caps\" 42)"},
+				"Phase16C run pos",
+			),
+			func() any {
+				return xatBindOk(
+					okd(outd, _errd),
+					xatExecCheck(
+						[]any{cliBin, "--compiler", comp, "--file", lpDyn, "--caps", "io", "-O2", "--bin", bpDyn},
+						"",
+						"Phase16C build dyn",
+					),
+					alOr(
+						xatCallOk(bpDyn, "p16c-dyn-run", "5\n6\n(6 7)", "Phase16C run dyn"),
+						func() any {
+							return alOr(
+								xatCheckCliRejectsLoop(
+									cliBin,
+									comp,
+									td,
+									[]any{
+										[]any{
+											"p16c_rej_unann_bi",
+											"(def f () (print 1))\n",
+											nil,
+											[]any{"Capability error", "pure by default"},
+											"Phase16C-rej-unann-builtin",
+										},
+										[]any{
+											"p16c_rej_unann_call",
+											"(def h (x) !io (print x))\n(def f (x) (h x))\n",
+											nil,
+											[]any{"Capability error", "!io"},
+											"Phase16C-rej-unann-helper",
+										},
+										[]any{
+											"p16c_rej_bang_pure",
+											"(def f (x) !pure x)\n",
+											nil,
+											[]any{"Capability error", "!pure is removed"},
+											"Phase16C-rej-bang-pure",
+										},
+										[]any{
+											"p16c_rej_none",
+											"(def f () !io 1)\n",
+											[]any{"--caps", "none"},
+											[]any{"Capability error", "declared !io", "--caps"},
+											"Phase16C-rej-caps-none",
+										},
+										[]any{
+											"p16c_rej_defvar",
+											"(defvar pg 0)\n(def f () 1)\n",
+											nil,
+											[]any{"Pure error"},
+											"Phase16C-rej-defvar",
+										},
+										[]any{
+											"p16c_rej_setq",
+											"(def f () (let ((x 1)) (setq x 2) x))\n",
+											nil,
+											[]any{"Pure error"},
+											"Phase16C-rej-setq",
+										},
+										[]any{
+											"p16c_rej_while",
+											"(def f () (while t 1))\n",
+											nil,
+											[]any{"Pure error"},
+											"Phase16C-rej-while",
+										},
+										[]any{
+											"p16c_rej_esc_bi",
+											"(def my-map (f xs) !dyn (if (null xs) nil (cons (funcall f (car xs)) (my-map f (cdr xs)))))\n(def run () !io (my-map print '(1 2)))\n",
+											nil,
+											[]any{"Capability error", "cannot escape", "!dyn"},
+											"Phase16C-rej-escape-builtin",
+										},
+										[]any{
+											"p16c_rej_esc_lam",
+											"(def my-map (f xs) !dyn (if (null xs) nil (cons (funcall f (car xs)) (my-map f (cdr xs)))))\n(def run () !io (my-map (lambda (x) (print x) x) '(1 2)))\n",
+											nil,
+											[]any{"Capability error", "cannot escape", "!dyn"},
+											"Phase16C-rej-escape-lambda",
+										},
+										[]any{
+											"p16c_rej_missing_dyn",
+											"(def my-map (f xs) (if (null xs) nil (cons (funcall f (car xs)) (my-map f (cdr xs)))))\n(def run () (!io !dyn) (my-map (lambda (x) (print x) x) '(1 2)))\n",
+											nil,
+											[]any{"Capability error", "dynamic closure call requires !dyn"},
+											"Phase16C-rej-missing-dyn",
+										},
+										[]any{
+											"p16c_rej_pmap_lam",
+											"(def run () (!actors !io) (pmap (lambda (x) (print x) x) '(1 2)))\n",
+											nil,
+											[]any{"Capability error", "pmap worker function must be pure"},
+											"Phase16C-rej-pmap-impure-lam",
+										},
+										[]any{
+											"p16c_rej_pmap_fn",
+											"(def log-v (x) !io (print x) x)\n(def run () (!actors !io) (pmap log-v '(1 2)))\n",
+											nil,
+											[]any{"Capability error", "pmap target", "must be pure"},
+											"Phase16C-rej-pmap-impure-fn",
+										},
+										[]any{
+											"p16c_rej_dyn_call",
+											"(def dyn-call (f x) !dyn (funcall f x))\n(def pure-fn (f x) (dyn-call f x))\n",
+											nil,
+											[]any{"Capability error", "!dyn"},
+											"Phase16C-rej-dyn-call",
+										},
+										[]any{
+											"p16c_rej_dyn_esc",
+											"(def dyn-call (f x) !dyn (funcall f x))\n(def pure-esc () dyn-call)\n",
+											nil,
+											[]any{"Capability error"},
+											"Phase16C-rej-dyn-esc",
+										},
+										[]any{
+											"p16c_rej_dyn_lam",
+											"(def dyn-call (f x) !dyn (funcall f x))\n(def pure-lam () (lambda (f x) (dyn-call f x)))\n",
+											nil,
+											[]any{"Capability error"},
+											"Phase16C-rej-dyn-lam",
+										},
+										[]any{
+											"p16c_rej_pmap_ind",
+											"(def mk () (!io !dyn) (lambda (x) (print x) x))\n(def run-w1 (fs) (!actors !dyn) (pmap (lambda (f) (funcall f 1)) fs))\n(def main () (!io !actors !dyn) (run-w1 (list (mk))))\n",
+											nil,
+											[]any{"Capability error"},
+											"Phase16C-rej-pmap-ind",
+										},
+										[]any{
+											"p16c_rej_pmap_dyn",
+											"(def dyn-call (f x) !dyn (funcall f x))\n(def run-w2 (fs) !actors (pmap (lambda (f) (dyn-call f 1)) fs))\n",
+											nil,
+											[]any{"Capability error"},
+											"Phase16C-rej-pmap-dyn",
+										},
+										[]any{
+											"p16c_rej_top_ind",
+											"(def mk () (!io !dyn) (lambda (x) (print x)))\n(def id (x) x)\n((id (mk)) 42)\n",
+											nil,
+											[]any{"Capability error"},
+											"Phase16C-rej-top-ind",
+										},
+										[]any{
+											"p16c_rej_pmap_funcall",
+											"(def mk () (!io !dyn) (lambda () (print 42)))\n(def run-s (fs) !actors (pmap funcall fs))\n(def main () (!io !actors !dyn) (run-s (list (mk))))\n",
+											nil,
+											[]any{"Capability error"},
+											"Phase16C-rej-pmap-funcall",
+										},
+										[]any{
+											"p16c_rej_fc_funcall",
+											"(def pure-c (f x) (funcall funcall f x))\n(def main () (!io !dyn) (pure-c (lambda (v) (print v) v) 42))\n",
+											nil,
+											[]any{"Capability error"},
+											"Phase16C-rej-fc-funcall",
+										},
+										[]any{
+											"p16c_rej_fc_pmap",
+											"(def run-fp (xs) (!actors !io !dyn) (funcall pmap (lambda (x) (print x) x) xs))\n",
+											nil,
+											[]any{"Capability error"},
+											"Phase16C-rej-fc-pmap",
+										},
+										[]any{
+											"p16c_rej_esc_pmap",
+											"(def run-ep (xs) (!actors !io !dyn) (let ((p pmap)) (funcall p (lambda (x) (print x) x) xs)))\n",
+											nil,
+											[]any{"Capability error"},
+											"Phase16C-rej-esc-pmap",
+										},
+										[]any{
+											"p16c_rej_fc_spawn",
+											"(def mk () (!io !dyn) (lambda () (print 1)))\n(def run-fs (f) !actors (funcall spawn f nil))\n(def main () (!io !actors !dyn) (run-fs (mk)))\n",
+											nil,
+											[]any{"Capability error"},
+											"Phase16C-rej-fc-spawn",
+										},
+									},
+								),
+								func() any {
+									return alOr(
+										xatCheckP16cXao(linkerBin, comp, td),
+										func() any {
+											return xatCheckP16cXaoTarg(linkerBin, comp, td)
+										},
+									)
+								},
+							)
 						},
-					)
-					if (!(erej == nil)) {
-						return erej
-					} else {
-						ex := xatCheckP16cXao(linkerBin, comp, td)
-						if (!(ex == nil)) {
-							return ex
-						} else {
-							return xatCheckP16cXaoTarg(linkerBin, comp, td)
-						}
-					}
-				}
-			}
-		}
-	}
+					),
+				)
+			},
+		),
+	)
 }
 
 // Phase 17D: verify selective `recv-match` (`:when` guards, `:after 0`/25ms real wait, FIFO preservation, ADT patterns) under `--caps actors`.
 // !caps: (!io !fs !exec)
 func xatCheckP16d(cliBin any, comp any, td any) any {
-	lp := xatPathJoin(td, "p16d_recvmatch.aln")
 	bp1 := xatPathJoin(td, "p16d_o1_elf")
 	bp2 := xatPathJoin(td, "p16d_o2_elf")
-	src := stringJoin(
-		[]any{
-			"(data p16msg (Ping (id i64) (tag str)) (Stop))",
-			"(def p16d-run () !actors",
-			"  (send (self) (list 'num 5))",
-			"  (send (self) (list 'other \"skip\"))",
-			"  (send (self) (list 'num 25))",
-			"  (let* ((r1 (recv-match",
-			"               ((list 'num n) :when (> n 10) (list 'hit n))",
-			"               ((:after 100) 'timeout)))",
-			"         (r2 (recv))",
-			"         (r3 (recv))",
-			"         (r4 (recv-match ((list 'num n) n) ((:after 0) 'timed0)))",
-			"         (r5 (recv-match ((list 'num n) n) ((:after 25) 'timed25)))",
-			"         (_p0 (send (self) (Stop)))",
-			"         (_p1 (send (self) (Ping 3 \"lo\")))",
-			"         (_p2 (send (self) (Ping 42 \"hi\")))",
-			"         (a1 (recv-match",
-			"               ((Ping id tag) :when (> id 10) (list id tag))",
-			"               ((:after 100) 'atmo)))",
-			"         (a2 (recv))",
-			"         (a3 (recv)))",
-			"    (list r1 r2 r3 r4 r5 a1 (stop-p a2) (list (ping-id a3) (ping-tag a3)))))",
-		},
-		"\n",
+	lp := xatPutFile(
+		td,
+		"p16d_recvmatch.aln",
+		stringJoin(
+			[]any{
+				"(data p16msg (Ping (id i64) (tag str)) (Stop))",
+				"(def p16d-run () !actors",
+				"  (send (self) (list 'num 5))",
+				"  (send (self) (list 'other \"skip\"))",
+				"  (send (self) (list 'num 25))",
+				"  (let* ((r1 (recv-match",
+				"               ((list 'num n) :when (> n 10) (list 'hit n))",
+				"               ((:after 100) 'timeout)))",
+				"         (r2 (recv))",
+				"         (r3 (recv))",
+				"         (r4 (recv-match ((list 'num n) n) ((:after 0) 'timed0)))",
+				"         (r5 (recv-match ((list 'num n) n) ((:after 25) 'timed25)))",
+				"         (_p0 (send (self) (Stop)))",
+				"         (_p1 (send (self) (Ping 3 \"lo\")))",
+				"         (_p2 (send (self) (Ping 42 \"hi\")))",
+				"         (a1 (recv-match",
+				"               ((Ping id tag) :when (> id 10) (list id tag))",
+				"               ((:after 100) 'atmo)))",
+				"         (a2 (recv))",
+				"         (a3 (recv)))",
+				"    (list r1 r2 r3 r4 r5 a1 (stop-p a2) (list (ping-id a3) (ping-tag a3)))))",
+			},
+			"\n",
+		),
 	)
 	exp := "((hit 25) (num 5) (other \"skip\") timed0 timed25 (42 \"hi\") t (3 \"lo\"))"
-	writeFile(lp, src)
-	eb := xatFirstErr(
-		[]any{
-			xatExpectOkTokens(
-				[]any{cliBin, "--compiler", comp, "--file", lp, "--caps", "actors", "--bin", bp1},
-				[]any{"Built"},
+	return alOr(
+		xatChecks(
+			_ok(
+				cliBin("--compiler", comp, "--file", lp, "--caps", "actors", "--bin", bp1),
+				"Built"(),
 				"Phase16D build -O1",
 			),
-			xatExpectOkTokens(
-				[]any{cliBin, "--compiler", comp, "--file", lp, "--caps", "actors", "-O2", "--bin", bp2},
-				[]any{"Built"},
+			_ok(
+				cliBin("--compiler", comp, "--file", lp, "--caps", "actors", "-O2", "--bin", bp2),
+				"Built"(),
 				"Phase16D build -O2",
 			),
+		),
+		func() any {
+			return func() any {
+				t0 := sysTimeNs()
+				er := xatFirstErr(
+					[]any{
+						xatCallOk(bp1, "p16d-run", exp, "Phase16D -O1"),
+						xatCallOk(bp2, "p16d-run", exp, "Phase16D -O2"),
+						xatCmdCallOk(bp2, "--gc-size", "65536", "p16d-run", exp, "Phase16D -O2 GC64K"),
+					},
+				)
+				dtMs := alDiv((sysTimeNs() - t0), 1000000)
+				if (!(er == nil)) {
+					return er
+				} else if (dtMs < 45) {
+					return alCat("Phase16D :after 25 across 3 runs completed too fast (", alStr(dtMs), " ms < 45 ms)")
+				} else {
+					return nil
+				}
+			}()
 		},
 	)
-	if (!(eb == nil)) {
-		return eb
-	} else {
-		t0 := sysTimeNs()
-		er := xatFirstErr(
-			[]any{
-				xatCallOk(bp1, "p16d-run", exp, "Phase16D -O1"),
-				xatCallOk(bp2, "p16d-run", exp, "Phase16D -O2"),
-				xatCmdCallOk(bp2, "--gc-size", "65536", "p16d-run", exp, "Phase16D -O2 GC64K"),
-			},
-		)
-		dtMs := alDiv((sysTimeNs() - t0), 1000000)
-		if (!(er == nil)) {
-			return er
-		} else if (dtMs < 45) {
-			return alCat("Phase16D :after 25 across 3 runs completed too fast (", alStr(dtMs), " ms < 45 ms)")
-		} else {
-			return nil
-		}
-	}
 }
 
 // Phase 17A XAO check: verify cross-module `!` uniqueness enforcement (plain, string-typed, mixed-case) in `alien-link`.
@@ -18039,26 +17570,26 @@ func xatCheckP16aXao(linkerBin any, comp any, td any) any {
 	writeFile(u2Ok, "(defun main-u () -> i64 (vec-ref (mut-xao (vec 1 2)) 0))\n")
 	writeFile(badMan, alCat(u1, "\n", u2Bad, "\n"))
 	writeFile(okMan, alCat(u1, "\n", u2Ok, "\n"))
-	u2Bad2 := xatPathJoin(xd, "u2_bad2.aln")
-	bad2Man := xatPathJoin(xd, "bad2.manifest")
-	bad2Elf := xatPathJoin(xd, "bad2_elf")
-	c3 := xatPathJoin(xd, "c3")
-	u2Bad3 := xatPathJoin(xd, "u2_bad3.aln")
-	bad3Man := xatPathJoin(xd, "bad3.manifest")
-	bad3Elf := xatPathJoin(xd, "bad3_elf")
-	c4 := xatPathJoin(xd, "c4")
-	_w2 := writeFile(
-		u2Bad2,
+	u2Bad2 := xatPutFile(
+		xd,
+		"u2_bad2.aln",
 		"(defun main-u () -> i64 (let ((s (vec 1 2))) (let ((a s)) (mut-str s) (vec-ref a 0))))\n",
 	)
-	_wm2 := writeFile(bad2Man, alCat(u1, "\n", u2Bad2, "\n"))
-	_w3 := writeFile(u2Bad3, "(defun main-u () -> i64 (let ((s (vec 1 2))) (MutCase s) (MutCase s) 0))\n")
-	_wm3 := writeFile(bad3Man, alCat(u1, "\n", u2Bad3, "\n"))
-	eb := xatFirstErr(
-		[]any{
-			xatExpectFailTokens(
-				[]any{
-					linkerBin,
+	bad2Man := xatPutFile(xd, "bad2.manifest", alCat(u1, "\n", u2Bad2, "\n"))
+	bad2Elf := xatPathJoin(xd, "bad2_elf")
+	c3 := xatPathJoin(xd, "c3")
+	u2Bad3 := xatPutFile(
+		xd,
+		"u2_bad3.aln",
+		"(defun main-u () -> i64 (let ((s (vec 1 2))) (MutCase s) (MutCase s) 0))\n",
+	)
+	bad3Man := xatPutFile(xd, "bad3.manifest", alCat(u1, "\n", u2Bad3, "\n"))
+	bad3Elf := xatPathJoin(xd, "bad3_elf")
+	c4 := xatPathJoin(xd, "c4")
+	return alOr(
+		xatChecks(
+			_fail(
+				linkerBin(
 					"--manifest",
 					badMan,
 					"--out-elf",
@@ -18069,13 +17600,12 @@ func xatCheckP16aXao(linkerBin any, comp any, td any) any {
 					c1,
 					"--workers",
 					"1",
-				},
-				[]any{"Uniqueness error"},
+				),
+				("Uniqueness error")(),
 				"Phase16A-xao-bad",
 			),
-			xatExpectFailTokens(
-				[]any{
-					linkerBin,
+			_fail(
+				linkerBin(
 					"--manifest",
 					bad2Man,
 					"--out-elf",
@@ -18086,13 +17616,12 @@ func xatCheckP16aXao(linkerBin any, comp any, td any) any {
 					c3,
 					"--workers",
 					"1",
-				},
-				[]any{"Uniqueness error"},
+				),
+				("Uniqueness error")(),
 				"Phase16A-xao-bad-str-export",
 			),
-			xatExpectFailTokens(
-				[]any{
-					linkerBin,
+			_fail(
+				linkerBin(
 					"--manifest",
 					bad3Man,
 					"--out-elf",
@@ -18103,38 +17632,35 @@ func xatCheckP16aXao(linkerBin any, comp any, td any) any {
 					c4,
 					"--workers",
 					"1",
-				},
-				[]any{"Uniqueness error"},
+				),
+				("Uniqueness error")(),
 				"Phase16A-xao-bad-mixedcase",
 			),
+		),
+		func() any {
+			return xatBindOk(
+				ok(out, _err),
+				xatExecCheck(
+					[]any{
+						linkerBin,
+						"--manifest",
+						okMan,
+						"--out-elf",
+						okElf,
+						"--compiler",
+						comp,
+						"--cache-dir",
+						c2,
+						"--workers",
+						"1",
+					},
+					"",
+					"Phase16A-xao-ok-link",
+				),
+				xatCallOk(okElf, "main-u", "99", "Phase16A-xao-ok-run"),
+			)
 		},
 	)
-	if (!(eb == nil)) {
-		return eb
-	} else {
-		ok, out, _err := xatExecCheck(
-	[]any{
-		linkerBin,
-		"--manifest",
-		okMan,
-		"--out-elf",
-		okElf,
-		"--compiler",
-		comp,
-		"--cache-dir",
-		c2,
-		"--workers",
-		"1",
-	},
-	"",
-	"Phase16A-xao-ok-link",
-)
-		if (ok == nil) {
-			return out
-		} else {
-			return xatCallOk(okElf, "main-u", "99", "Phase16A-xao-ok-run")
-		}
-	}
 }
 
 // Write each `(file . source)` unit under `cd`, returning the manifest text (one absolute path per line).
@@ -18143,8 +17669,7 @@ func xatP17ovrWrite(cd any, units any, acc any) any {
 	if (units == nil) {
 		return acc
 	} else {
-		fp := xatPathJoin(cd, alHead(alHead(units)))
-		writeFile(fp, alTail(alHead(units)))
+		fp := xatPutFile(cd, alHead(alHead(units)), alTail(alHead(units)))
 		return xatP17ovrWrite(cd, alTail(units), alCat(acc, fp, "\n"))
 	}
 }
@@ -18155,9 +17680,8 @@ func xatP17ovrWrite(cd any, units any, acc any) any {
 func xatP17ovrCase(linkerBin any, comp any, xd any, tag any, units any, failP any, want any) any {
 	cd := xatPathJoin(xd, tag)
 	_d := sysMkdir(cd)
-	man := xatPathJoin(cd, "manifest")
+	man := xatPutFile(cd, "manifest", xatP17ovrWrite(cd, units, ""))
 	elf := xatPathJoin(cd, "bin")
-	_m := writeFile(man, xatP17ovrWrite(cd, units, ""))
 	argv := []any{
 		linkerBin,
 		"--manifest",
@@ -18175,12 +17699,11 @@ func xatP17ovrCase(linkerBin any, comp any, xd any, tag any, units any, failP an
 	if alTruthy(failP) {
 		return xatExpectFailTokens(argv, []any{want}, label)
 	} else {
-		ok, out, _err := xatExecCheck(argv, "", alCat(label, "-link"))
-		if (ok == nil) {
-			return out
-		} else {
-			return xatCallOk(elf, "main", want, alCat(label, "-run"))
-		}
+		return xatBindOk(
+			ok(out, _err),
+			xatExecCheck(argv, "", alCat(label, "-link")),
+			xatCallOk(elf, "main", want, alCat(label, "-run")),
+		)
 	}
 }
 
@@ -18190,8 +17713,7 @@ func xatP17ovrCase(linkerBin any, comp any, xd any, tag any, units any, failP an
 func xatO4r9CliXaoCase(cliBin any, comp any, linkerBin any, xd any, tag any, units any, failP any, want any) any {
 	cd := xatPathJoin(xd, tag)
 	_d := sysMkdir(cd)
-	man := xatPathJoin(cd, "manifest")
-	_m := writeFile(man, xatP17ovrWrite(cd, units, ""))
+	man := xatPutFile(cd, "manifest", xatP17ovrWrite(cd, units, ""))
 	argv := []any{
 		cliBin,
 		"--aln-manifest",
@@ -18209,14 +17731,17 @@ func xatO4r9CliXaoCase(cliBin any, comp any, linkerBin any, xd any, tag any, uni
 	if alTruthy(failP) {
 		return xatExpectFailTokens(argv, []any{want}, label)
 	} else {
-		ok, out, _err := xatExecCheck(argv, "", label)
-		if (ok == nil) {
-			return out
-		} else if alTruthy(xatContains(out, want)) {
-			return nil
-		} else {
-			return alCat(label, " expected output containing '", want, "', got: ", xatTrunc(out, 200))
-		}
+		return xatBindOk(
+			ok(out, _err),
+			xatExecCheck(argv, "", label),
+			func() any {
+				if alTruthy(xatContains(out, want)) {
+					return nil
+				} else {
+					return alCat(label, " expected output containing '", want, "', got: ", xatTrunc(out, 200))
+				}
+			}(),
+		)
 	}
 }
 
@@ -18738,83 +18263,67 @@ func xatCheckP17aXaoXif2(linkerBin any, comp any, td any) any {
 				"Reserved internal name: xa-pvec-len",
 			),
 			func() any {
-				src := xatPathJoin(xd, "br06_src.aln")
-				trail := xatPathJoin(xd, "br06_items.aln")
-				ptUnit := xatPathJoin(xd, "r3_pt_unit.aln")
-				ptBadArity := xatPathJoin(xd, "r3_pt_bad_arity.aln")
-				ptBadLen1 := xatPathJoin(xd, "r3_pt_bad_len1.aln")
-				ptBadLen3 := xatPathJoin(xd, "r3_pt_bad_len3.aln")
-				_w1 := writeFile(src, "(type Real f64)\n(struct Pt (x Real))\n")
-				_w2 := writeFile(trail, "((xif-meta (__xa_type_meta \"real\" 0 nil f64)))\n(trailing-junk 1 2 3)\n")
-				_w3 := writeFile(ptUnit, "(def main () 42)\n")
-				_w4 := writeFile(ptBadArity, "(xao-pre-types ((\"real\" \"not-a-num\")))\n")
-				_w5 := writeFile(ptBadLen1, "(xao-pre-types)\n")
-				_w6 := writeFile(ptBadLen3, "(xao-pre-types ((\"real\" 0)) extra)\n")
-				return xatFirstErr(
-					[]any{
-						xatExpectFailTokens(
-							[]any{
-								comp,
-								"--call",
-								"xa-xao-iface-with",
-								"--aln-file-arg",
-								src,
-								"--aln-file-arg",
-								trail,
-								"--raw",
-							},
-							[]any{"Malformed XAO extforms"},
-							"Phase17A-xao-br06-trailing-extforms",
+				src := xatPutFile(xd, "br06_src.aln", "(type Real f64)\n(struct Pt (x Real))\n")
+				trail := xatPutFile(
+					xd,
+					"br06_items.aln",
+					"((xif-meta (__xa_type_meta \"real\" 0 nil f64)))\n(trailing-junk 1 2 3)\n",
+				)
+				ptUnit := xatPutFile(xd, "r3_pt_unit.aln", "(def main () 42)\n")
+				ptBadArity := xatPutFile(xd, "r3_pt_bad_arity.aln", "(xao-pre-types ((\"real\" \"not-a-num\")))\n")
+				ptBadLen1 := xatPutFile(xd, "r3_pt_bad_len1.aln", "(xao-pre-types)\n")
+				ptBadLen3 := xatPutFile(xd, "r3_pt_bad_len3.aln", "(xao-pre-types ((\"real\" 0)) extra)\n")
+				return xatChecks(
+					_fail(
+						comp("--call", "xa-xao-iface-with", "--aln-file-arg", src, "--aln-file-arg", trail, "--raw"),
+						("Malformed XAO extforms")(),
+						"Phase17A-xao-br06-trailing-extforms",
+					),
+					_fail(
+						comp(
+							"--call",
+							"xa-xao-expand-unit",
+							"--aln-file-arg",
+							ptUnit,
+							"--aln-file-arg",
+							ptBadArity,
+							"--arg",
+							"0",
+							"--raw",
 						),
-						xatExpectFailTokens(
-							[]any{
-								comp,
-								"--call",
-								"xa-xao-expand-unit",
-								"--aln-file-arg",
-								ptUnit,
-								"--aln-file-arg",
-								ptBadArity,
-								"--arg",
-								"0",
-								"--raw",
-							},
-							[]any{"Malformed XAO macro prelude type header"},
-							"Phase17A-xao-r3-pre-types-nonnum-arity",
+						("Malformed XAO macro prelude type header")(),
+						"Phase17A-xao-r3-pre-types-nonnum-arity",
+					),
+					_fail(
+						comp(
+							"--call",
+							"xa-xao-expand-unit",
+							"--aln-file-arg",
+							ptUnit,
+							"--aln-file-arg",
+							ptBadLen1,
+							"--arg",
+							"0",
+							"--raw",
 						),
-						xatExpectFailTokens(
-							[]any{
-								comp,
-								"--call",
-								"xa-xao-expand-unit",
-								"--aln-file-arg",
-								ptUnit,
-								"--aln-file-arg",
-								ptBadLen1,
-								"--arg",
-								"0",
-								"--raw",
-							},
-							[]any{"Malformed XAO macro prelude type headers"},
-							"Phase17A-xao-r3-pre-types-len1",
+						("Malformed XAO macro prelude type headers")(),
+						"Phase17A-xao-r3-pre-types-len1",
+					),
+					_fail(
+						comp(
+							"--call",
+							"xa-xao-expand-unit",
+							"--aln-file-arg",
+							ptUnit,
+							"--aln-file-arg",
+							ptBadLen3,
+							"--arg",
+							"0",
+							"--raw",
 						),
-						xatExpectFailTokens(
-							[]any{
-								comp,
-								"--call",
-								"xa-xao-expand-unit",
-								"--aln-file-arg",
-								ptUnit,
-								"--aln-file-arg",
-								ptBadLen3,
-								"--arg",
-								"0",
-								"--raw",
-							},
-							[]any{"Malformed XAO macro prelude type headers"},
-							"Phase17A-xao-r3-pre-types-len3",
-						),
-					},
+						("Malformed XAO macro prelude type headers")(),
+						"Phase17A-xao-r3-pre-types-len3",
+					),
 				)
 			}(),
 		},
@@ -18824,44 +18333,57 @@ func xatCheckP17aXaoXif2(linkerBin any, comp any, td any) any {
 // Check the installed macro definitions without embedding copies or relying on a later type error.
 // !caps: (!fs !exec)
 func xatCheckP17MacroValidation(cliBin any, comp any, libd any, td any) any {
-	dupR := xatPathJoin(td, "p17_let_result_dup.aln")
-	dupO := xatPathJoin(td, "p17_let_some_dup.aln")
-	badType := xatPathJoin(td, "p17_newtype_bad_bang.aln")
-	numType := xatPathJoin(td, "p17_newtype_numeric_bang.aln")
-	goodType := xatPathJoin(td, "p17_newtype_valid_bang.aln")
-	writeFile(dupR, "(import macros)\n(def main () (let-result (Ok oK) () 42))\n")
-	writeFile(dupO, "(import macros)\n(def main () (let-some (Some sOmE) () 42))\n")
-	writeFile(badType, "(import macros)\n(newtype Bad !nil)\n(def main () 42)\n")
-	writeFile(numType, "(import macros)\n(newtype Bad !123)\n(def main () 42)\n")
-	writeFile(goodType, "(import macros)\n(newtype Good !vec)\n(def main () 42)\n")
-	return xatFirstErr(
-		[]any{
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--lib-dir", libd, "--file", dupR, "--macroexpand"},
-				[]any{"let-result: constructor pair must be distinct"},
-				"Phase17 let-result duplicate constructors",
-			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--lib-dir", libd, "--file", dupO, "--macroexpand"},
-				[]any{"let-some: constructor pair must be distinct"},
-				"Phase17 let-some duplicate constructors",
-			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--lib-dir", libd, "--file", badType, "--macroexpand"},
-				[]any{"newtype: invalid base type"},
-				"Phase17 newtype invalid !base type",
-			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--lib-dir", libd, "--file", numType, "--macroexpand"},
-				[]any{"newtype: invalid base type"},
-				"Phase17 newtype numeric !base type",
-			),
-			xatExpectOkTokens(
-				[]any{cliBin, "--compiler", comp, "--lib-dir", libd, "--file", goodType, "--macroexpand"},
-				[]any{"!vec"},
-				"Phase17 newtype valid !base type",
-			),
-		},
+	dupR := xatPutFile(
+		td,
+		"p17_let_result_dup.aln",
+		"(import macros)\n(def main () (let-result (Ok oK) () 42))\n",
+	)
+	dupO := xatPutFile(
+		td,
+		"p17_let_some_dup.aln",
+		"(import macros)\n(def main () (let-some (Some sOmE) () 42))\n",
+	)
+	badType := xatPutFile(
+		td,
+		"p17_newtype_bad_bang.aln",
+		"(import macros)\n(newtype Bad !nil)\n(def main () 42)\n",
+	)
+	numType := xatPutFile(
+		td,
+		"p17_newtype_numeric_bang.aln",
+		"(import macros)\n(newtype Bad !123)\n(def main () 42)\n",
+	)
+	goodType := xatPutFile(
+		td,
+		"p17_newtype_valid_bang.aln",
+		"(import macros)\n(newtype Good !vec)\n(def main () 42)\n",
+	)
+	return xatChecks(
+		_fail(
+			cliBin("--compiler", comp, "--lib-dir", libd, "--file", dupR, "--macroexpand"),
+			("let-result: constructor pair must be distinct")(),
+			"Phase17 let-result duplicate constructors",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--lib-dir", libd, "--file", dupO, "--macroexpand"),
+			("let-some: constructor pair must be distinct")(),
+			"Phase17 let-some duplicate constructors",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--lib-dir", libd, "--file", badType, "--macroexpand"),
+			("newtype: invalid base type")(),
+			"Phase17 newtype invalid !base type",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--lib-dir", libd, "--file", numType, "--macroexpand"),
+			("newtype: invalid base type")(),
+			"Phase17 newtype numeric !base type",
+		),
+		_ok(
+			cliBin("--compiler", comp, "--lib-dir", libd, "--file", goodType, "--macroexpand"),
+			"!vec"(),
+			"Phase17 newtype valid !base type",
+		),
 	)
 }
 
@@ -18869,14 +18391,14 @@ func xatCheckP17MacroValidation(cliBin any, comp any, libd any, td any) any {
 // dropping the explicit gensyms fails even if the runtime output remains correct.
 // !caps: (!fs !exec)
 func xatCheckP17ResultIoHygiene(cliBin any, comp any, libd any, td any) any {
-	src := xatPathJoin(td, "p17_result_io_hygiene.aln")
+	src := xatPutFile(
+		td,
+		"p17_result_io_hygiene.aln",
+		alCat("(import result)\n(import result_io)\n", "(def main ((rio-path str) (rio-data str) (rio-stdin str) (rio-argv (list str))) (!fs !exec !try)\n", "  (let ((rio-res \"outer\"))\n", "    (list (ok-p (try-write-file rio-data rio-path))\n", "          (ok-val (try-read-file rio-data))\n", "          (ok-val (try-mmap-file rio-data))\n", "          (ok-val (try-sys-exec rio-argv rio-stdin))\n", "          rio-res)))\n"),
+	)
 	dst := xatPathJoin(td, "p17_result_io_data")
 	bin := xatPathJoin(td, "p17_result_io_hygiene.elf")
 	argv := []any{cliBin, "--compiler", comp, "--lib-dir", libd, "--file", src}
-	writeFile(
-		src,
-		alCat("(import result)\n(import result_io)\n", "(def main ((rio-path str) (rio-data str) (rio-stdin str) (rio-argv (list str))) (!fs !exec !try)\n", "  (let ((rio-res \"outer\"))\n", "    (list (ok-p (try-write-file rio-data rio-path))\n", "          (ok-val (try-read-file rio-data))\n", "          (ok-val (try-mmap-file rio-data))\n", "          (ok-val (try-sys-exec rio-argv rio-stdin))\n", "          rio-res)))\n"),
-	)
 	expanded := sysExec(append(argv, []any{"--macroexpand"}), "")
 	out := alHead(alTail(expanded))
 	if (!(alHead(expanded) == 0)) {
@@ -18928,119 +18450,102 @@ func xatCheckP17ResultIoHygiene(cliBin any, comp any, libd any, td any) any {
 func xatCheckP17NeonLib(cfg any, cliBin any, comp any, td any) any {
 	dir := alGet(cfg, "dir")
 	libd := func() any { if alEqual(dir, "src") { return "lib" }; return xatPathJoin(dir, "../lib") }()
-	lok := xatPathJoin(td, "p17_letok_typed.aln")
-	rio := xatPathJoin(td, "p17_result_io_caps.aln")
-	rhj := xatPathJoin(td, "p17_result_hijack.aln")
-	rioBad := xatPathJoin(td, "p17_result_io_caps_bad.aln")
-	rioTy := xatPathJoin(td, "p17_result_io_types.aln")
-	_wty := writeFile(
-		rioTy,
-		"(import result)\n(import result_io)\n(def main () (!fs-ro !try) (try-read-file 12345))\n",
-	)
-	writeFile(
-		lok,
+	lok := xatPutFile(
+		td,
+		"p17_letok_typed.aln",
 		alCat("(import result)\n(import macros)\n(def mk-l ((x i64)) -> (list i64) (list x))\n", "(def main () (list (let-ok ((x (cons 'ok 42))) (cons 'ok (+ x 1))) (let-ok ((y (vec 'err \"e\"))) y)))\n"),
 	)
-	writeFile(
-		rio,
+	rio := xatPutFile(
+		td,
+		"p17_result_io_caps.aln",
 		alCat("(import result)\n(import result_io)\n", "(def main () !try (list (err-p (try-result (lambda () (/ 1 0)))) (ok-val (try-result (lambda () 7)))))\n"),
 	)
-	writeFile(
-		rioBad,
-		alCat("(import result)\n(import result_io)\n", "(def main () (!fs-ro !try) (err-p (try-read-file \"/nonexistent/alien-p17\")))\n"),
-	)
-	writeFile(
-		rhj,
+	rhj := xatPutFile(
+		td,
+		"p17_result_hijack.aln",
 		alCat("(import result)\n(def pvec-len (pv) 1000)\n(def try-parse-lisp (s) (vec 'ok 'hijacked))\n", "(def main () !try (let ((pv (pvec-push (pvec-empty) 42))) ", "(list (none-p (pvec-get-opt pv 5)) (option-unwrap-or (pvec-get-opt pv 0) 0) ", "(ok-val (parse-lisp-result \"(+ 1 2)\")) (pvec-len pv))))\n"),
 	)
-	return xatFirstErr(
-		[]any{
-			xatExpectOkTokens(
-				[]any{cliBin, "--compiler", comp, "--lib-dir", libd, "--file", lok, "--run", "main"},
-				[]any{"((ok . 43) #(err \"e\"))"},
-				"Phase17 N-11 let-ok in a typed module",
+	rioBad := xatPutFile(
+		td,
+		"p17_result_io_caps_bad.aln",
+		alCat("(import result)\n(import result_io)\n", "(def main () (!fs-ro !try) (err-p (try-read-file \"/nonexistent/alien-p17\")))\n"),
+	)
+	rioTy := xatPutFile(
+		td,
+		"p17_result_io_types.aln",
+		"(import result)\n(import result_io)\n(def main () (!fs-ro !try) (try-read-file 12345))\n",
+	)
+	return xatChecks(
+		_ok(
+			cliBin("--compiler", comp, "--lib-dir", libd, "--file", lok, "--run", "main"),
+			("((ok . 43) #(err \"e\"))")(),
+			"Phase17 N-11 let-ok in a typed module",
+		),
+		_ok(
+			cliBin("--compiler", comp, "--lib-dir", libd, "--caps", "try", "--file", rio, "--run", "main"),
+			("(t 7)")(),
+			"Phase17 N-12 (import result_io) under --caps try",
+		),
+		_ok(
+			cliBin(
+				"--compiler",
+				comp,
+				"--lib-dir",
+				libd,
+				"--caps",
+				"fs-ro,try",
+				"--file",
+				rio,
+				"--run",
+				"main",
 			),
-			xatExpectOkTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--lib-dir",
-					libd,
-					"--caps",
-					"try",
-					"--file",
-					rio,
-					"--run",
-					"main",
-				},
-				[]any{"(t 7)"},
-				"Phase17 N-12 (import result_io) under --caps try",
+			("(t 7)")(),
+			"Phase17 N-12 (import result_io) under --caps fs-ro,try",
+		),
+		_ok(
+			cliBin(
+				"--compiler",
+				comp,
+				"--lib-dir",
+				libd,
+				"--caps",
+				"fs-ro,try",
+				"--file",
+				rioBad,
+				"--run",
+				"main",
 			),
-			xatExpectOkTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--lib-dir",
-					libd,
-					"--caps",
-					"fs-ro,try",
-					"--file",
-					rio,
-					"--run",
-					"main",
-				},
-				[]any{"(t 7)"},
-				"Phase17 N-12 (import result_io) under --caps fs-ro,try",
+			"t"(),
+			"Phase17 N-12 try-read-file under --caps fs-ro,try",
+		),
+		_fail(
+			cliBin(
+				"--compiler",
+				comp,
+				"--lib-dir",
+				libd,
+				"--caps",
+				"try",
+				"--file",
+				rioBad,
+				"--run",
+				"main",
 			),
-			xatExpectOkTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--lib-dir",
-					libd,
-					"--caps",
-					"fs-ro,try",
-					"--file",
-					rioBad,
-					"--run",
-					"main",
-				},
-				[]any{"t"},
-				"Phase17 N-12 try-read-file under --caps fs-ro,try",
-			),
-			xatExpectFailTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--lib-dir",
-					libd,
-					"--caps",
-					"try",
-					"--file",
-					rioBad,
-					"--run",
-					"main",
-				},
-				[]any{"Capability error"},
-				"Phase17 N-12 try-read-file still needs fs-ro at the call site",
-			),
-			xatExpectOkTokens(
-				[]any{cliBin, "--compiler", comp, "--lib-dir", libd, "--file", rhj, "--run", "main"},
-				[]any{"(t 42 ((+ 1 2)) 1000)"},
-				"Phase17 N-13 lib/result immune to user pvec-len/try-parse-lisp",
-			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--lib-dir", libd, "--file", rioTy, "--run", "main"},
-				[]any{"let binding expected str, got i64"},
-				"Phase17 N-12 result_io macros keep static argument types",
-			),
-			xatCheckP17MacroValidation(cliBin, comp, libd, td),
-			xatCheckP17ResultIoHygiene(cliBin, comp, libd, td),
-		},
+			("Capability error")(),
+			"Phase17 N-12 try-read-file still needs fs-ro at the call site",
+		),
+		_ok(
+			cliBin("--compiler", comp, "--lib-dir", libd, "--file", rhj, "--run", "main"),
+			("(t 42 ((+ 1 2)) 1000)")(),
+			"Phase17 N-13 lib/result immune to user pvec-len/try-parse-lisp",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--lib-dir", libd, "--file", rioTy, "--run", "main"),
+			("let binding expected str, got i64")(),
+			"Phase17 N-12 result_io macros keep static argument types",
+		),
+		xatCheckP17MacroValidation(cliBin, comp, libd, td),
+		xatCheckP17ResultIoHygiene(cliBin, comp, libd, td),
 	)
 }
 
@@ -19362,99 +18867,99 @@ func xatP16eRejectCasesAt(optFlag any, optLbl any) any {
 // !caps: (!io !fs !exec)
 func xatCheckP16e(cliBin any, comp any, td any) any {
 	expConc := alCat("((t t t t) (t t t t) (72 44 72 36 116 36 204) ", "(77 42 42 105 6765 t 255 (7 12)) ", "(42 t nil 42 42 (1 2 3) (1 2 3) 39060 27 42) ", "(20 420) (t t t 30 (2 3 4 5 6 7)) ", "(120000 160000 240000 280000 240000 200000 60000 t 320000 480000 280000 480000 t t t t 420000))")
-	sbLp := xatPathJoin(td, "p16e_sb.aln")
-	_wsb := writeFile(sbLp, xatP16eJitSrc())
-	ep, _gc := xatP14CheckParity(
-	comp,
-	td,
-	"p16e_conc",
-	xatP16eSrc(),
-	"p16e-run",
-	expConc,
-	true,
-	"Phase16E-conc",
-)
-	if (!(ep == nil)) {
-		return ep
-	} else {
-		esb := xatFirstErr(
-			[]any{
-				xatCmdCallOk(
-					comp,
-					"--jit-aln",
-					sbLp,
-					"p16e-jit-sb",
-					"t",
-					"Phase16E xa-jit-sandbox future/with-arena",
-				),
-				xatExpectOkExact(
-					[]any{comp, "--gc-size", "65536", "--jit-aln", sbLp, "--call", "p16e-jit-sb"},
-					"t",
-					"Phase16E xa-jit-sandbox future/with-arena GC64K",
-				),
-			},
-		)
-		if (!(esb == nil)) {
-			return esb
-		} else {
-			hygSrc := alCat("(module M\n", "  (export main)\n", "  (def vec (a b) !io (print \"x\") a)\n", "  (def vec-ref (a b) !io (print \"y\") b)\n", "  (def main () (par-let ((x 1) (y 2)) (+ x y))))\n", "(import M :only (main))\n", "(def p16e-hyg-run () (main))\n")
-			cgSrc := alCat(stringJoin(xatP16eMk180Defuns(0, 179, nil), "\n"), "\n")
-			eh, _gh := xatP14CheckParity(
-	comp,
-	td,
-	"p16e_hyg",
-	hygSrc,
-	"p16e-hyg-run",
-	"3",
-	true,
-	"Phase16E-comp2-hygiene",
-)
-			if (!(eh == nil)) {
-				return eh
-			} else {
-				cgLp := xatPathJoin(td, "p16e_180.aln")
-				cgB1 := xatPathJoin(td, "p16e_180_o1_elf")
-				cgB2 := xatPathJoin(td, "p16e_180_o2_elf")
-				_wcg := writeFile(cgLp, cgSrc)
-				ec := xatFirstErr(
-					[]any{
-						xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", cgLp, cgB1, "Phase16E-par-cg-180 -O1"),
-						xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", cgLp, cgB2, "Phase16E-par-cg-180 -O2"),
-						xatCheckLddStatic(cgB1, "Phase16E-par-cg-180 -O1 ELF64"),
-						xatCheckLddStatic(cgB2, "Phase16E-par-cg-180 -O2 ELF64"),
-						xatCallOk(cgB1, "p16e-parcg-main", "(360 t t)", "Phase16E-par-cg-180 -O1 run"),
-						xatCallOk(cgB2, "p16e-parcg-main", "(360 t t)", "Phase16E-par-cg-180 -O2 run"),
-						xatCmdCallOk(
-							cgB1,
-							"--gc-size",
-							"65536",
-							"p16e-parcg-main",
-							"(360 t t)",
-							"Phase16E-par-cg-180 -O1 GC64K",
-						),
-						xatCmdCallOk(
-							cgB2,
-							"--gc-size",
-							"65536",
-							"p16e-parcg-main",
-							"(360 t t)",
-							"Phase16E-par-cg-180 -O2 GC64K",
-						),
-					},
-				)
-				if (!(ec == nil)) {
-					return ec
-				} else {
-					return xatCheckCliRejectsLoop(
-						cliBin,
+	sbLp := xatPutFile(td, "p16e_sb.aln", xatP16eJitSrc())
+	return xatBindErr(
+		ep(_gc),
+		xatP14CheckParity(
+			comp,
+			td,
+			"p16e_conc",
+			xatP16eSrc(),
+			"p16e-run",
+			expConc,
+			true,
+			"Phase16E-conc",
+		),
+		alOr(
+			xatFirstErr(
+				[]any{
+					xatCmdCallOk(
 						comp,
-						td,
-						append(xatP16eRejectCasesAt("-O1", "o1"), xatP16eRejectCasesAt("-O2", "o2")),
+						"--jit-aln",
+						sbLp,
+						"p16e-jit-sb",
+						"t",
+						"Phase16E xa-jit-sandbox future/with-arena",
+					),
+					xatExpectOkExact(
+						[]any{comp, "--gc-size", "65536", "--jit-aln", sbLp, "--call", "p16e-jit-sb"},
+						"t",
+						"Phase16E xa-jit-sandbox future/with-arena GC64K",
+					),
+				},
+			),
+			func() any {
+				return func() any {
+					hygSrc := alCat("(module M\n", "  (export main)\n", "  (def vec (a b) !io (print \"x\") a)\n", "  (def vec-ref (a b) !io (print \"y\") b)\n", "  (def main () (par-let ((x 1) (y 2)) (+ x y))))\n", "(import M :only (main))\n", "(def p16e-hyg-run () (main))\n")
+					cgSrc := alCat(stringJoin(xatP16eMk180Defuns(0, 179, nil), "\n"), "\n")
+					return xatBindErr(
+						eh(_gh),
+						xatP14CheckParity(
+							comp,
+							td,
+							"p16e_hyg",
+							hygSrc,
+							"p16e-hyg-run",
+							"3",
+							true,
+							"Phase16E-comp2-hygiene",
+						),
+						func() any {
+							cgLp := xatPutFile(td, "p16e_180.aln", cgSrc)
+							cgB1 := xatPathJoin(td, "p16e_180_o1_elf")
+							cgB2 := xatPathJoin(td, "p16e_180_o2_elf")
+							return alOr(
+								xatFirstErr(
+									[]any{
+										xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", cgLp, cgB1, "Phase16E-par-cg-180 -O1"),
+										xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", cgLp, cgB2, "Phase16E-par-cg-180 -O2"),
+										xatCheckLddStatic(cgB1, "Phase16E-par-cg-180 -O1 ELF64"),
+										xatCheckLddStatic(cgB2, "Phase16E-par-cg-180 -O2 ELF64"),
+										xatCallOk(cgB1, "p16e-parcg-main", "(360 t t)", "Phase16E-par-cg-180 -O1 run"),
+										xatCallOk(cgB2, "p16e-parcg-main", "(360 t t)", "Phase16E-par-cg-180 -O2 run"),
+										xatCmdCallOk(
+											cgB1,
+											"--gc-size",
+											"65536",
+											"p16e-parcg-main",
+											"(360 t t)",
+											"Phase16E-par-cg-180 -O1 GC64K",
+										),
+										xatCmdCallOk(
+											cgB2,
+											"--gc-size",
+											"65536",
+											"p16e-parcg-main",
+											"(360 t t)",
+											"Phase16E-par-cg-180 -O2 GC64K",
+										),
+									},
+								),
+								func() any {
+									return xatCheckCliRejectsLoop(
+										cliBin,
+										comp,
+										td,
+										append(xatP16eRejectCasesAt("-O1", "o1"), xatP16eRejectCasesAt("-O2", "o2")),
+									)
+								},
+							)
+						}(),
 					)
-				}
-			}
-		}
-	}
+				}()
+			},
+		),
+	)
 }
 
 // Phase 17: run explicit uniqueness (17A), `with-arena` (17B), pure-by-default/`!caps`/`!dyn` (17C), `recv-match` (17D), and pure concurrency (17E).
@@ -19464,26 +18969,29 @@ func xatRunPhase17(cfg any, td any) any {
 	comp := alGet(cfg, "compiler")
 	cliBin := alGet(cfg, "cli")
 	linkerBin := alGet(cfg, "linker")
-	e := xatFirstErr(
-		[]any{
-			xatCheckP16a(cliBin, comp, td),
-			xatCheckP16aXao(linkerBin, comp, td),
-			xatCheckP17aXaoOvr(linkerBin, comp, td),
-			xatCheckP17aXaoXif2(linkerBin, comp, td),
-			xatCheckP17NeonLib(cfg, cliBin, comp, td),
-			xatCheckP16b(comp, td),
-			xatCheckO4r9Xao(cliBin, comp, linkerBin, td),
-			xatCheckP16c(cliBin, comp, linkerBin, td),
-			xatCheckP16d(cliBin, comp, td),
-			xatCheckP16e(cliBin, comp, td),
+	return alOr(
+		xatFirstErr(
+			[]any{
+				xatCheckP16a(cliBin, comp, td),
+				xatCheckP16aXao(linkerBin, comp, td),
+				xatCheckP17aXaoOvr(linkerBin, comp, td),
+				xatCheckP17aXaoXif2(linkerBin, comp, td),
+				xatCheckP17NeonLib(cfg, cliBin, comp, td),
+				xatCheckP16b(comp, td),
+				xatCheckO4r9Xao(cliBin, comp, linkerBin, td),
+				xatCheckP16c(cliBin, comp, linkerBin, td),
+				xatCheckP16d(cliBin, comp, td),
+				xatCheckP16e(cliBin, comp, td),
+			},
+		),
+		func() any {
+			return xatPass(
+				t0,
+				"Phase 17",
+				alCat("!unique(7 types+FBIP+10 rejects+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+", "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+", "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg)+xao-shape-preservation(module/macro/alias params+binders+fields, dotted ret; cli --xao-cache) OK"),
+			)
 		},
 	)
-	if (e == nil) {
-		print(alCat("  [PASS] Phase 17 (", alStr(xatMsSince(t0)), " ms): ", "!unique(7 types+FBIP+10 rejects+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+", "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+", "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg)+xao-shape-preservation(module/macro/alias params+binders+fields, dotted ret; cli --xao-cache) OK"))
-		return nil
-	} else {
-		return e
-	}
 }
 
 // Return the Phase 18A generics fixture testing parameterized `(Option a)`, `(Result ok err)`, `(Box a)`, and nested generic `match`.
@@ -19520,20 +19028,19 @@ func xatP17aSrc() any {
 // Phase 18A: verify generic `data`/`struct` parity and 5 static type-parameter/unification error rejections.
 // !caps: (!io !fs !exec)
 func xatCheckP17a(cliBin any, comp any, td any) any {
-	ep, gc := xatP14CheckParity(
-	comp,
-	td,
-	"p17a_gen",
-	xatP17aSrc(),
-	"p17a-run",
-	"(0 42 -1 3 7 \"hi\")",
-	true,
-	"Phase17A-generics",
-)
-	if (!(ep == nil)) {
-		return ep
-	} else {
-		return xatCheckCliRejectsLoop(
+	return xatBindErr(
+		ep(gc),
+		xatP14CheckParity(
+			comp,
+			td,
+			"p17a_gen",
+			xatP17aSrc(),
+			"p17a-run",
+			"(0 42 -1 3 7 \"hi\")",
+			true,
+			"Phase17A-generics",
+		),
+		xatCheckCliRejectsLoop(
 			cliBin,
 			comp,
 			td,
@@ -19574,8 +19081,8 @@ func xatCheckP17a(cliBin any, comp any, td any) any {
 					"Phase17A-rej-unann-helper",
 				},
 			},
-		)
-	}
+		),
+	)
 }
 
 // Check whether a usable `lean` binary is present on the host.
@@ -19587,233 +19094,238 @@ func xatHasLeanP() any {
 // Phase 18B: verify inline parameter/return refinements at -O1/-O2/`--check-contracts` and (when Lean is installed) 8 `--verify` proof checks.
 // !caps: (!io !fs !exec)
 func xatCheckP17b(cliBin any, comp any, td any) any {
-	lp := xatPathJoin(td, "p17b_ref.aln")
 	bO1 := xatPathJoin(td, "p17b_o1_elf")
 	bO2 := xatPathJoin(td, "p17b_o2_elf")
 	bChk := xatPathJoin(td, "p17b_chk_elf")
 	bChk1 := xatPathJoin(td, "p17b_chk1_elf")
-	lpVok := xatPathJoin(td, "p17b_v_inline_ok.aln")
-	lpVbadRet := xatPathJoin(td, "p17b_v_inline_bad.aln")
-	lpVbadI32 := xatPathJoin(td, "p17b_v_bad_i32.aln")
-	lpVbadU8f := xatPathJoin(td, "p17b_v_bad_u8f.aln")
-	lpVbadBm := xatPathJoin(td, "p17b_v_bad_bm.aln")
-	lpVbadParlet := xatPathJoin(td, "p17b_v_parlet.aln")
-	lpVbadOrt := xatPathJoin(td, "p17b_v_ort.aln")
-	lpVbadIo := xatPathJoin(td, "p17b_v_io_skip.aln")
-	lpVbadJson2 := xatPathJoin(td, "p17b_v_json2.aln")
-	src := stringJoin(
-		[]any{
-			"(struct p17pt (x i64))",
-			"(def p17-safe-at ((v vec) (i i64 (and (>= i 0) (< i (vec-len v))))) -> (i64 (>= result 0))",
-			"  (vec-ref v i))",
-			"(def p17-clamp ((x i64 (>= x 0))) -> (i64 (>= result 10))",
-			"  (if (< x 100) x 100))",
-			"(def p17-mkpt ((x i64)) -> (p17pt (> (p17pt-x result) 0))",
-			"  (make-p17pt x))",
-			"(def p17-nonempty ((x i64)) -> (list (pairp result))",
-			"  (if (> x 0) (list x) nil))",
-			"(def p17-patch-u8 ((buf !u8-vec) (idx i64) (b i64)) -> i64",
-			"  (requires (and (>= idx 0) (< idx (u8-vec-len buf)) (>= b 0) (<= b 255)))",
-			"  (ensures (= result (u8-vec-len buf)))",
-			"  (u8-vec-len (u8-vec-set buf idx b)))",
-			"(def p17-bump-u ((v !i64-vec)) -> !i64-vec",
-			"  (requires (> (i64-vec-len v) 0))",
-			"  (ensures (= (i64-vec-ref result 0) (+ (i64-vec-ref v 0) 1)))",
-			"  (i64-vec-set v 0 (+ (i64-vec-ref v 0) 1)))",
-			"(def p17-bump-u-guard ((v !i64-vec)) -> !i64-vec",
-			"  (ensures (or (<= (i64-vec-len v) 0) (= (i64-vec-ref result 0) (+ (i64-vec-ref v 0) 1))))",
-			"  (if (<= (i64-vec-len v) 0) v (i64-vec-set v 0 (+ (i64-vec-ref v 0) 1))))",
-			"(def p17-bump-u-buggy ((v !i64-vec)) -> !i64-vec",
-			"  (requires (> (i64-vec-len v) 0))",
-			"  (ensures (= (i64-vec-ref result 0) (+ (i64-vec-ref v 0) 1)))",
-			"  (i64-vec-set v 0 (+ (i64-vec-ref v 0) 2)))",
-			"(def p17b-ok () (list (p17-safe-at (vec 10 20 30) 1) (p17-clamp 25) (p17pt-x (p17-mkpt 9)) (p17-nonempty 4)))",
-			"(def p17b-uniq-ok () (let* ((n (p17-patch-u8 (u8-vec-from-list '(10 20 30)) 1 99)) ((v1 !i64-vec) (p17-bump-u (i64-vec-make 4 10))) ((v2 !i64-vec) (p17-bump-u-guard (i64-vec-make 0 0))) ((v3 !i64-vec) (p17-bump-u-guard (i64-vec-make 2 20)))) (list n (i64-vec-ref v1 0) (i64-vec-len v2) (i64-vec-ref v3 0))))",
-			"(def p17b-bad-param () (p17-safe-at (vec 10 20) 5))",
-			"(def p17b-bad-ret () (p17-clamp 5))",
-			"(def p17b-bad-mkpt () (p17-mkpt -1))",
-			"(def p17b-bad-nonempty () (p17-nonempty 0))",
-			"(def p17b-bad-uniq-ens () (i64-vec-ref (p17-bump-u-buggy (i64-vec-make 4 10)) 0))",
-		},
-		"\n",
+	lpVok := xatPutFile(
+		td,
+		"p17b_v_inline_ok.aln",
+		"(def pos-inc ((x i64 (>= x 0))) -> (i64 (> result 0)) (+ x 1))\n",
 	)
-	lpBadv := xatPathJoin(td, "p17b_bad_verify.aln")
-	_wbv := writeFile(lpBadv, "(def p17b-badv ((x i64)) -> i64 !io\n  (ensures (> result 0))\n  0)\n")
-	writeFile(lp, src)
-	writeFile(lpVok, "(def pos-inc ((x i64 (>= x 0))) -> (i64 (> result 0)) (+ x 1))\n")
-	writeFile(lpVbadRet, "(def bad-inc ((x i64 (>= x 0))) -> (i64 (> result 100)) (+ x 1))\n")
-	writeFile(
-		lpVbadI32,
+	lpVbadRet := xatPutFile(
+		td,
+		"p17b_v_inline_bad.aln",
+		"(def bad-inc ((x i64 (>= x 0))) -> (i64 (> result 100)) (+ x 1))\n",
+	)
+	lpVbadI32 := xatPutFile(
+		td,
+		"p17b_v_bad_i32.aln",
 		"(def bad-i32 ((v i32-vec)) -> i64 (ensures (= result 0)) (i32-vec-ref v 999))\n",
 	)
-	writeFile(
-		lpVbadU8f,
+	lpVbadU8f := xatPutFile(
+		td,
+		"p17b_v_bad_u8f.aln",
 		"(def bad-u8f ((v u8-vec)) -> i64 (ensures (>= result -1)) (u8-vec-find v 1 999))\n",
 	)
-	writeFile(
-		lpVbadBm,
+	lpVbadBm := xatPutFile(
+		td,
+		"p17b_v_bad_bm.aln",
 		"(def bad-bm ((b bool) (x i64)) -> bool (ensures (= result nil)) (match b (t :when (> x 0) t) (nil :when (> x 0) nil)))\n",
 	)
-	writeFile(
-		lpVbadParlet,
+	lpVbadParlet := xatPutFile(
+		td,
+		"p17b_v_parlet.aln",
 		"(def bad-parlet ((v i32-vec) (w i32-vec) (n i64)) -> i64 (requires (= (i32-vec-len v) n) (> n 0)) (ensures (= result 0)) (let ((v w) (m (i32-vec-len v))) (i32-vec-ref v 0)))\n",
 	)
-	writeFile(
-		lpVbadOrt,
+	lpVbadOrt := xatPutFile(
+		td,
+		"p17b_v_ort.aln",
 		"(data OptR2 (NoneR2) (SomeR2 (v i64)))\n(def bad-ort ((x OptR2)) -> i64 (ensures (= result 1)) (match x ((or NoneR2 t) 1)))\n",
 	)
-	writeFile(lpVbadIo, "(def u-skip (x) (ensures (> result 0)) (+ x 1))\n")
-	writeFile(
-		lpVbadJson2,
+	lpVbadIo := xatPutFile(td, "p17b_v_io_skip.aln", "(def u-skip (x) (ensures (> result 0)) (+ x 1))\n")
+	lpVbadJson2 := xatPutFile(
+		td,
+		"p17b_v_json2.aln",
 		"(def ok-first ((x i64 (>= x 0))) -> (i64 (>= result 0)) x)\n(def bad-second ((x i64 (>= x 0))) -> (i64 (> result 0)) x)\n",
 	)
-	eb := xatFirstErr(
-		[]any{
-			xatExpectOkTokens(
-				[]any{cliBin, "--compiler", comp, "--file", lp, "-O1", "--bin", bO1},
-				[]any{"Built"},
+	lp := xatPutFile(
+		td,
+		"p17b_ref.aln",
+		stringJoin(
+			[]any{
+				"(struct p17pt (x i64))",
+				"(def p17-safe-at ((v vec) (i i64 (and (>= i 0) (< i (vec-len v))))) -> (i64 (>= result 0))",
+				"  (vec-ref v i))",
+				"(def p17-clamp ((x i64 (>= x 0))) -> (i64 (>= result 10))",
+				"  (if (< x 100) x 100))",
+				"(def p17-mkpt ((x i64)) -> (p17pt (> (p17pt-x result) 0))",
+				"  (make-p17pt x))",
+				"(def p17-nonempty ((x i64)) -> (list (pairp result))",
+				"  (if (> x 0) (list x) nil))",
+				"(def p17-patch-u8 ((buf !u8-vec) (idx i64) (b i64)) -> i64",
+				"  (requires (and (>= idx 0) (< idx (u8-vec-len buf)) (>= b 0) (<= b 255)))",
+				"  (ensures (= result (u8-vec-len buf)))",
+				"  (u8-vec-len (u8-vec-set buf idx b)))",
+				"(def p17-bump-u ((v !i64-vec)) -> !i64-vec",
+				"  (requires (> (i64-vec-len v) 0))",
+				"  (ensures (= (i64-vec-ref result 0) (+ (i64-vec-ref v 0) 1)))",
+				"  (i64-vec-set v 0 (+ (i64-vec-ref v 0) 1)))",
+				"(def p17-bump-u-guard ((v !i64-vec)) -> !i64-vec",
+				"  (ensures (or (<= (i64-vec-len v) 0) (= (i64-vec-ref result 0) (+ (i64-vec-ref v 0) 1))))",
+				"  (if (<= (i64-vec-len v) 0) v (i64-vec-set v 0 (+ (i64-vec-ref v 0) 1))))",
+				"(def p17-bump-u-buggy ((v !i64-vec)) -> !i64-vec",
+				"  (requires (> (i64-vec-len v) 0))",
+				"  (ensures (= (i64-vec-ref result 0) (+ (i64-vec-ref v 0) 1)))",
+				"  (i64-vec-set v 0 (+ (i64-vec-ref v 0) 2)))",
+				"(def p17b-ok () (list (p17-safe-at (vec 10 20 30) 1) (p17-clamp 25) (p17pt-x (p17-mkpt 9)) (p17-nonempty 4)))",
+				"(def p17b-uniq-ok () (let* ((n (p17-patch-u8 (u8-vec-from-list '(10 20 30)) 1 99)) ((v1 !i64-vec) (p17-bump-u (i64-vec-make 4 10))) ((v2 !i64-vec) (p17-bump-u-guard (i64-vec-make 0 0))) ((v3 !i64-vec) (p17-bump-u-guard (i64-vec-make 2 20)))) (list n (i64-vec-ref v1 0) (i64-vec-len v2) (i64-vec-ref v3 0))))",
+				"(def p17b-bad-param () (p17-safe-at (vec 10 20) 5))",
+				"(def p17b-bad-ret () (p17-clamp 5))",
+				"(def p17b-bad-mkpt () (p17-mkpt -1))",
+				"(def p17b-bad-nonempty () (p17-nonempty 0))",
+				"(def p17b-bad-uniq-ens () (i64-vec-ref (p17-bump-u-buggy (i64-vec-make 4 10)) 0))",
+			},
+			"\n",
+		),
+	)
+	lpBadv := xatPutFile(
+		td,
+		"p17b_bad_verify.aln",
+		"(def p17b-badv ((x i64)) -> i64 !io\n  (ensures (> result 0))\n  0)\n",
+	)
+	return alOr(
+		xatChecks(
+			_ok(
+				cliBin("--compiler", comp, "--file", lp, "-O1", "--bin", bO1),
+				"Built"(),
 				"Phase17B build -O1",
 			),
-			xatExpectOkTokens(
-				[]any{cliBin, "--compiler", comp, "--file", lp, "-O2", "--bin", bO2},
-				[]any{"Built"},
+			_ok(
+				cliBin("--compiler", comp, "--file", lp, "-O2", "--bin", bO2),
+				"Built"(),
 				"Phase17B build -O2",
 			),
-			xatExpectOkTokens(
-				[]any{cliBin, "--compiler", comp, "--file", lp, "-O1", "--check-contracts", "--bin", bChk1},
-				[]any{"Built"},
+			_ok(
+				cliBin("--compiler", comp, "--file", lp, "-O1", "--check-contracts", "--bin", bChk1),
+				"Built"(),
 				"Phase17B build -O1 --check-contracts",
 			),
-			xatExpectOkTokens(
-				[]any{cliBin, "--compiler", comp, "--file", lp, "-O2", "--check-contracts", "--bin", bChk},
-				[]any{"Built"},
+			_ok(
+				cliBin("--compiler", comp, "--file", lp, "-O2", "--check-contracts", "--bin", bChk),
+				"Built"(),
 				"Phase17B build -O2 --check-contracts",
 			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--file", lpBadv, "--verify"},
-				[]any{"error"},
+			_fail(
+				cliBin("--compiler", comp, "--file", lpBadv, "--verify"),
+				"error"(),
 				"Phase17B --verify !io+ensures fail-closed",
 			),
+		),
+		func() any {
+			return func() any {
+				eRt := xatChecks(
+					xatCallOk(bO1, "p17b-ok", "(20 25 9 (4))", "Phase17B valid -O1"),
+					xatCallOk(bO2, "p17b-ok", "(20 25 9 (4))", "Phase17B valid -O2"),
+					xatCallOk(bChk, "p17b-ok", "(20 25 9 (4))", "Phase17B valid --check-contracts"),
+					xatCallOk(bChk1, "p17b-uniq-ok", "(3 11 0 21)", "Phase17B unique+ensures -O1 --check-contracts"),
+					xatCallOk(bChk, "p17b-uniq-ok", "(3 11 0 21)", "Phase17B unique+ensures -O2 --check-contracts"),
+					_fail(
+						bChk1("--call", "p17b-bad-uniq-ens"),
+						("Contract violation")("ensures"),
+						"Phase17B unique+ensures -O1 violation trap",
+					),
+					_fail(
+						bChk("--call", "p17b-bad-uniq-ens"),
+						("Contract violation")("ensures"),
+						"Phase17B unique+ensures -O2 violation trap",
+					),
+					xatCallOk(bO2, "p17b-bad-ret", "5", "Phase17B unchecked bad-ret"),
+					_fail(
+						bChk("--call", "p17b-bad-param"),
+						("Contract violation")("requires"),
+						"Phase17B checked param trap",
+					),
+					_fail(
+						bChk("--call", "p17b-bad-ret"),
+						("Contract violation")("ensures"),
+						"Phase17B checked ret trap",
+					),
+					_fail(
+						bChk("--call", "p17b-bad-mkpt"),
+						("Contract violation")("ensures"),
+						"Phase17B checked struct ret trap",
+					),
+					_fail(
+						bChk("--call", "p17b-bad-nonempty"),
+						("Contract violation")("ensures"),
+						"Phase17B checked list ret trap",
+					),
+					_fail(
+						bO1("--call", "p17b-bad-param"),
+						("Index out of bounds")(),
+						"Phase17B unchecked -O1 retains OOB",
+					),
+					_fail(
+						bO2("--call", "p17b-bad-param"),
+						("Index out of bounds")(),
+						"Phase17B unchecked -O2 retains OOB",
+					),
+				)
+				if (!(eRt == nil)) {
+					return eRt
+				} else if (!((!(alTruthy(xatLeanSkip("Phase17B --verify refinement checks (7)", td)))) &&
+					(alTruthy(xatStatExists(xatPathJoin(xatDirname(cliBin), "alien-lean"))) ||
+						alTruthy(xatStatExists("build/alien-lean"))))) {
+					return nil
+				} else {
+					return xatChecks(
+						_ok(
+							cliBin("--verify", "--file", lpVok, "--json"),
+							"\"ok\":true"(
+								"\"stage\":\"verify\"",
+								"\"contracts\":1",
+								"\"theorems\":1",
+								"\"sorry\":0",
+								"\"lean_exit\":0",
+							),
+							"Phase17B --verify inline-refinement ok",
+						),
+						_failOut(
+							cliBin("--verify", "--file", lpVbadRet, "--json"),
+							"\"ok\":false"(),
+							"Phase17B --verify broken inline-refinement fails",
+						),
+						_failOut(
+							cliBin("--verify", "--file", lpVbadJson2, "--json"),
+							"\"ok\":false"("error: unsolved goals"),
+							"Phase17B --verify --json reports Lean error line after passing theorem",
+						),
+						_failOut(
+							cliBin("--verify", "--file", lpVbadI32, "--json"),
+							"\"ok\":false"(),
+							"Phase17B --verify OOB i32-vec-ref fails",
+						),
+						_failOut(
+							cliBin("--verify", "--file", lpVbadU8f, "--json"),
+							"\"ok\":false"(),
+							"Phase17B --verify invalid u8-vec-find start fails",
+						),
+						_failOut(
+							cliBin("--verify", "--file", lpVbadBm, "--json"),
+							"\"ok\":false"(),
+							"Phase17B --verify guarded non-exhaustive bool match fails",
+						),
+						_failOut(
+							cliBin("--verify", "--file", lpVbadParlet, "--json"),
+							"\"ok\":false"(),
+							"Phase17B --verify parallel let v/w fails",
+						),
+						_failOut(
+							cliBin("--verify", "--file", lpVbadOrt, "--json"),
+							"\"ok\":false"(),
+							"Phase17B --verify or-pattern t fails",
+						),
+						_failOut(
+							cliBin("--verify", "--file", lpVbadIo, "--json"),
+							"\"ok\":false"("cannot extract contract"),
+							"Phase17B --verify untyped ensures fail-closed",
+						),
+					)
+				}
+			}()
 		},
 	)
-	if (!(eb == nil)) {
-		return eb
-	} else {
-		eRt := xatFirstErr(
-			[]any{
-				xatCallOk(bO1, "p17b-ok", "(20 25 9 (4))", "Phase17B valid -O1"),
-				xatCallOk(bO2, "p17b-ok", "(20 25 9 (4))", "Phase17B valid -O2"),
-				xatCallOk(bChk, "p17b-ok", "(20 25 9 (4))", "Phase17B valid --check-contracts"),
-				xatCallOk(bChk1, "p17b-uniq-ok", "(3 11 0 21)", "Phase17B unique+ensures -O1 --check-contracts"),
-				xatCallOk(bChk, "p17b-uniq-ok", "(3 11 0 21)", "Phase17B unique+ensures -O2 --check-contracts"),
-				xatExpectFailTokens(
-					[]any{bChk1, "--call", "p17b-bad-uniq-ens"},
-					[]any{"Contract violation", "ensures"},
-					"Phase17B unique+ensures -O1 violation trap",
-				),
-				xatExpectFailTokens(
-					[]any{bChk, "--call", "p17b-bad-uniq-ens"},
-					[]any{"Contract violation", "ensures"},
-					"Phase17B unique+ensures -O2 violation trap",
-				),
-				xatCallOk(bO2, "p17b-bad-ret", "5", "Phase17B unchecked bad-ret"),
-				xatExpectFailTokens(
-					[]any{bChk, "--call", "p17b-bad-param"},
-					[]any{"Contract violation", "requires"},
-					"Phase17B checked param trap",
-				),
-				xatExpectFailTokens(
-					[]any{bChk, "--call", "p17b-bad-ret"},
-					[]any{"Contract violation", "ensures"},
-					"Phase17B checked ret trap",
-				),
-				xatExpectFailTokens(
-					[]any{bChk, "--call", "p17b-bad-mkpt"},
-					[]any{"Contract violation", "ensures"},
-					"Phase17B checked struct ret trap",
-				),
-				xatExpectFailTokens(
-					[]any{bChk, "--call", "p17b-bad-nonempty"},
-					[]any{"Contract violation", "ensures"},
-					"Phase17B checked list ret trap",
-				),
-				xatExpectFailTokens(
-					[]any{bO1, "--call", "p17b-bad-param"},
-					[]any{"Index out of bounds"},
-					"Phase17B unchecked -O1 retains OOB",
-				),
-				xatExpectFailTokens(
-					[]any{bO2, "--call", "p17b-bad-param"},
-					[]any{"Index out of bounds"},
-					"Phase17B unchecked -O2 retains OOB",
-				),
-			},
-		)
-		if (!(eRt == nil)) {
-			return eRt
-		} else if (!((!(alTruthy(xatLeanSkip("Phase17B --verify refinement checks (7)", td)))) &&
-			(alTruthy(xatStatExists(xatPathJoin(xatDirname(cliBin), "alien-lean"))) ||
-				alTruthy(xatStatExists("build/alien-lean"))))) {
-			return nil
-		} else {
-			return xatFirstErr(
-				[]any{
-					xatExpectOkTokens(
-						[]any{cliBin, "--verify", "--file", lpVok, "--json"},
-						[]any{
-							"\"ok\":true",
-							"\"stage\":\"verify\"",
-							"\"contracts\":1",
-							"\"theorems\":1",
-							"\"sorry\":0",
-							"\"lean_exit\":0",
-						},
-						"Phase17B --verify inline-refinement ok",
-					),
-					xatExpectFailStdoutTokens(
-						[]any{cliBin, "--verify", "--file", lpVbadRet, "--json"},
-						[]any{"\"ok\":false"},
-						"Phase17B --verify broken inline-refinement fails",
-					),
-					xatExpectFailStdoutTokens(
-						[]any{cliBin, "--verify", "--file", lpVbadJson2, "--json"},
-						[]any{"\"ok\":false", "error: unsolved goals"},
-						"Phase17B --verify --json reports Lean error line after passing theorem",
-					),
-					xatExpectFailStdoutTokens(
-						[]any{cliBin, "--verify", "--file", lpVbadI32, "--json"},
-						[]any{"\"ok\":false"},
-						"Phase17B --verify OOB i32-vec-ref fails",
-					),
-					xatExpectFailStdoutTokens(
-						[]any{cliBin, "--verify", "--file", lpVbadU8f, "--json"},
-						[]any{"\"ok\":false"},
-						"Phase17B --verify invalid u8-vec-find start fails",
-					),
-					xatExpectFailStdoutTokens(
-						[]any{cliBin, "--verify", "--file", lpVbadBm, "--json"},
-						[]any{"\"ok\":false"},
-						"Phase17B --verify guarded non-exhaustive bool match fails",
-					),
-					xatExpectFailStdoutTokens(
-						[]any{cliBin, "--verify", "--file", lpVbadParlet, "--json"},
-						[]any{"\"ok\":false"},
-						"Phase17B --verify parallel let v/w fails",
-					),
-					xatExpectFailStdoutTokens(
-						[]any{cliBin, "--verify", "--file", lpVbadOrt, "--json"},
-						[]any{"\"ok\":false"},
-						"Phase17B --verify or-pattern t fails",
-					),
-					xatExpectFailStdoutTokens(
-						[]any{cliBin, "--verify", "--file", lpVbadIo, "--json"},
-						[]any{"\"ok\":false", "cannot extract contract"},
-						"Phase17B --verify untyped ensures fail-closed",
-					),
-				},
-			)
-		}
-	}
 }
 
 // Return the Phase 18C deep-`match` fixture (`:when` guards, `or`/`OR` patterns, nested ADTs, `recv-match` nested `or`, sentinel hygiene).
@@ -19920,97 +19432,97 @@ func xatP17cHygieneSrc() any {
 // Phase 18C: verify deep `match` and hygiene parity plus 8 static exhaustiveness, duplicate-arm, `:when`, `or`-var, and internal-alias rejects.
 // !caps: (!io !fs !exec)
 func xatCheckP17c(cliBin any, comp any, td any) any {
-	ep := xatFirstErr(
-		[]any{
-			xatP14CheckParity(
+	return alOr(
+		xatFirstErr(
+			[]any{
+				xatP14CheckParity(
+					comp,
+					td,
+					"p17c_match",
+					xatP17cSrc(),
+					"p17c-run",
+					"(7 40 7 8 -1 7 7 999 -4 60 1 1 7 0 42 77 5000 42)",
+					true,
+					"Phase17C-deep-match",
+				),
+				xatP14CheckParity(
+					comp,
+					td,
+					"p17c_hygiene",
+					xatP17cHygieneSrc(),
+					"check-semantics",
+					"((11 13) \"field\" quoted err)",
+					nil,
+					"Phase17C-match-hygiene-and-equality-trap",
+				),
+			},
+		),
+		func() any {
+			return xatCheckCliRejectsLoop(
+				cliBin,
 				comp,
 				td,
-				"p17c_match",
-				xatP17cSrc(),
-				"p17c-run",
-				"(7 40 7 8 -1 7 7 999 -4 60 1 1 7 0 42 77 5000 42)",
-				true,
-				"Phase17C-deep-match",
-			),
-			xatP14CheckParity(
-				comp,
-				td,
-				"p17c_hygiene",
-				xatP17cHygieneSrc(),
-				"check-semantics",
-				"((11 13) \"field\" quoted err)",
-				nil,
-				"Phase17C-match-hygiene-and-equality-trap",
-			),
+				[]any{
+					[]any{
+						"p17c_rej_nonexh",
+						"(data m2 (MA (x i64)) (MB))\n(def f (v) (match v ((MA x) :when (> x 0) x) (MB 0)))\n",
+						nil,
+						[]any{"Non-exhaustive match", "missing variant"},
+						"Phase17C-rej-nonexh-guarded",
+					},
+					[]any{
+						"p17c_rej_dup",
+						"(data m2 (MA (x i64)) (MB))\n(def f (v) (match v ((MA x) x) ((MA y) (+ y 1)) (MB 0)))\n",
+						nil,
+						[]any{"Match error", "duplicate pattern"},
+						"Phase17C-rej-dup-arm",
+					},
+					[]any{
+						"p17c_rej_nobody",
+						"(def f (v) (match v (x :when (> x 0))))\n",
+						nil,
+						[]any{"Match error", "missing body after :when"},
+						"Phase17C-rej-when-nobody",
+					},
+					[]any{
+						"p17c_rej_orvars",
+						"(def f (v) (match v ((or (list a b) (list a c)) a) (_ 0)))\n",
+						nil,
+						[]any{"Match error", "identical variables"},
+						"Phase17C-rej-or-mismatched",
+					},
+					[]any{
+						"p17c_rej_alias_local",
+						"(def f (x) (let ((__xa_b_eq (lambda (a b) nil))) (match x (7 1) (_ 0))))\n",
+						nil,
+						[]any{"Forbidden internal compiler op", "__xa_b_eq"},
+						"Phase17C-rej-alias-local",
+					},
+					[]any{
+						"p17c_rej_alias_pattern",
+						"(def f (x) (match x ((cons __xa_b_eq _) 1) (_ 0)))\n",
+						nil,
+						[]any{"Forbidden internal compiler op", "__xa_b_eq"},
+						"Phase17C-rej-alias-pattern",
+					},
+					[]any{
+						"p17c_rej_field_type",
+						"(struct match-field (label str))\n(def f ((v match-field)) -> i64 (let ((vec-ref (lambda (p i) 0))) (match v ((match-field label) label))))\n",
+						nil,
+						[]any{"Type error", "return expected i64, got str"},
+						"Phase17C-rej-field-type",
+					},
+					[]any{
+						"p17c_rej_nested_t",
+						"(data mwrap (Mk (b bool)))\n(def f ((w mwrap)) (match w ((Mk t) 1)))\n",
+						nil,
+						[]any{"Non-exhaustive match"},
+						"Phase17C-rej-nested-t",
+					},
+				},
+			)
 		},
 	)
-	if (!(ep == nil)) {
-		return ep
-	} else {
-		return xatCheckCliRejectsLoop(
-			cliBin,
-			comp,
-			td,
-			[]any{
-				[]any{
-					"p17c_rej_nonexh",
-					"(data m2 (MA (x i64)) (MB))\n(def f (v) (match v ((MA x) :when (> x 0) x) (MB 0)))\n",
-					nil,
-					[]any{"Non-exhaustive match", "missing variant"},
-					"Phase17C-rej-nonexh-guarded",
-				},
-				[]any{
-					"p17c_rej_dup",
-					"(data m2 (MA (x i64)) (MB))\n(def f (v) (match v ((MA x) x) ((MA y) (+ y 1)) (MB 0)))\n",
-					nil,
-					[]any{"Match error", "duplicate pattern"},
-					"Phase17C-rej-dup-arm",
-				},
-				[]any{
-					"p17c_rej_nobody",
-					"(def f (v) (match v (x :when (> x 0))))\n",
-					nil,
-					[]any{"Match error", "missing body after :when"},
-					"Phase17C-rej-when-nobody",
-				},
-				[]any{
-					"p17c_rej_orvars",
-					"(def f (v) (match v ((or (list a b) (list a c)) a) (_ 0)))\n",
-					nil,
-					[]any{"Match error", "identical variables"},
-					"Phase17C-rej-or-mismatched",
-				},
-				[]any{
-					"p17c_rej_alias_local",
-					"(def f (x) (let ((__xa_b_eq (lambda (a b) nil))) (match x (7 1) (_ 0))))\n",
-					nil,
-					[]any{"Forbidden internal compiler op", "__xa_b_eq"},
-					"Phase17C-rej-alias-local",
-				},
-				[]any{
-					"p17c_rej_alias_pattern",
-					"(def f (x) (match x ((cons __xa_b_eq _) 1) (_ 0)))\n",
-					nil,
-					[]any{"Forbidden internal compiler op", "__xa_b_eq"},
-					"Phase17C-rej-alias-pattern",
-				},
-				[]any{
-					"p17c_rej_field_type",
-					"(struct match-field (label str))\n(def f ((v match-field)) -> i64 (let ((vec-ref (lambda (p i) 0))) (match v ((match-field label) label))))\n",
-					nil,
-					[]any{"Type error", "return expected i64, got str"},
-					"Phase17C-rej-field-type",
-				},
-				[]any{
-					"p17c_rej_nested_t",
-					"(data mwrap (Mk (b bool)))\n(def f ((w mwrap)) (match w ((Mk t) 1)))\n",
-					nil,
-					[]any{"Non-exhaustive match"},
-					"Phase17C-rej-nested-t",
-				},
-			},
-		)
-	}
 }
 
 // Return the Phase 18D single-file `(module ...)` / `(import ...)` fixture testing `:only`, `:as`, private defs, and case-insensitive shadowing.
@@ -20112,100 +19624,83 @@ func xatCheckP17dMultifile(cliBin any, comp any, linkerBin any, td any) any {
 		),
 	)
 	writeFile(xaoSingleP, xatP17dSingleSrc())
-	ep := xatFirstErr(
-		[]any{
-			xatExpectOkTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--file",
-					mainP,
-					"--lib-dir",
-					libs,
-					"-O1",
-					"--run",
-					"app-main",
-				},
-				[]any{exp},
-				"Phase17D multi-file -O1 --lib-dir",
+	ep := xatChecks(
+		_ok(
+			cliBin("--compiler", comp, "--file", mainP, "--lib-dir", libs, "-O1", "--run", "app-main"),
+			exp(),
+			"Phase17D multi-file -O1 --lib-dir",
+		),
+		_ok(
+			cliBin("--compiler", comp, "--file", mainP, "--lib-dir", libs, "-O2", "--bin", appBp),
+			"Built"(),
+			"Phase17D multi-file build -O2",
+		),
+		xatCallOk(appBp, "app-main", exp, "Phase17D multi-file -O2"),
+		xatCmdCallOk(appBp, "--gc-size", "65536", "app-main", exp, "Phase17D multi-file -O2 GC64K"),
+		_ok(
+			cliBin(
+				"--compiler",
+				comp,
+				"--xao-linker",
+				linkerBin,
+				"--file",
+				xaoSingleP,
+				"--auto-xao",
+				"--run",
+				"p17d-single-run",
 			),
-			xatExpectOkTokens(
-				[]any{cliBin, "--compiler", comp, "--file", mainP, "--lib-dir", libs, "-O2", "--bin", appBp},
-				[]any{"Built"},
-				"Phase17D multi-file build -O2",
+			("(10 41 7)")(),
+			"Phase17D --auto-xao single cold",
+		),
+		_ok(
+			cliBin(
+				"--compiler",
+				comp,
+				"--xao-linker",
+				linkerBin,
+				"--file",
+				xaoSingleP,
+				"--auto-xao",
+				"--run",
+				"p17d-single-run",
 			),
-			xatCallOk(appBp, "app-main", exp, "Phase17D multi-file -O2"),
-			xatCmdCallOk(appBp, "--gc-size", "65536", "app-main", exp, "Phase17D multi-file -O2 GC64K"),
-			xatExpectOkTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--xao-linker",
-					linkerBin,
-					"--file",
-					xaoSingleP,
-					"--auto-xao",
-					"--run",
-					"p17d-single-run",
-				},
-				[]any{"(10 41 7)"},
-				"Phase17D --auto-xao single cold",
+			("(10 41 7)")(),
+			"Phase17D --auto-xao single warm",
+		),
+		_ok(
+			cliBin(
+				"--compiler",
+				comp,
+				"--xao-linker",
+				linkerBin,
+				"--file",
+				mainP,
+				"--lib-dir",
+				libs,
+				"--auto-xao",
+				"--run",
+				"app-main",
 			),
-			xatExpectOkTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--xao-linker",
-					linkerBin,
-					"--file",
-					xaoSingleP,
-					"--auto-xao",
-					"--run",
-					"p17d-single-run",
-				},
-				[]any{"(10 41 7)"},
-				"Phase17D --auto-xao single warm",
+			exp(),
+			"Phase17D --auto-xao multi-file cold",
+		),
+		_ok(
+			cliBin(
+				"--compiler",
+				comp,
+				"--xao-linker",
+				linkerBin,
+				"--file",
+				mainP,
+				"--lib-dir",
+				libs,
+				"--auto-xao",
+				"--run",
+				"app-main",
 			),
-			xatExpectOkTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--xao-linker",
-					linkerBin,
-					"--file",
-					mainP,
-					"--lib-dir",
-					libs,
-					"--auto-xao",
-					"--run",
-					"app-main",
-				},
-				[]any{exp},
-				"Phase17D --auto-xao multi-file cold",
-			),
-			xatExpectOkTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--xao-linker",
-					linkerBin,
-					"--file",
-					mainP,
-					"--lib-dir",
-					libs,
-					"--auto-xao",
-					"--run",
-					"app-main",
-				},
-				[]any{exp},
-				"Phase17D --auto-xao multi-file warm",
-			),
-		},
+			exp(),
+			"Phase17D --auto-xao multi-file warm",
+		),
 	)
 	if (!(ep == nil)) {
 		return ep
@@ -20354,173 +19849,127 @@ func xatCheckP17dRejects(cliBin any, comp any, td any) any {
 	_e14a := writeFile(xatPathJoin(d, "legacy_mod.lisp"), "(module legacy_mod (export lf) (def lf () 1))\n")
 	_e14b := writeFile(xatPathJoin(d, "bad_legacy_ext.aln"), "(import legacy_mod)\n(def main () (lf))\n")
 	badOut := xatPathJoin(d, "bad_out")
-	return xatFirstErr(
-		[]any{
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--file", xatPathJoin(d, "bad_trav.aln"), "--bin", badOut},
-				[]any{"Security error", "invalid module name"},
-				"Phase17D-rej-traversal",
+	return xatChecks(
+		_fail(
+			cliBin("--compiler", comp, "--file", xatPathJoin(d, "bad_trav.aln"), "--bin", badOut),
+			("Security error")("invalid module name"),
+			"Phase17D-rej-traversal",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--file", xatPathJoin(d, "bad_abs.aln"), "--bin", badOut),
+			("Security error")("invalid module name"),
+			"Phase17D-rej-abspath",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--file", xatPathJoin(d, "bad_symf.aln"), "--bin", badOut),
+			("Security error")("symlink"),
+			"Phase17D-rej-symlink-file",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--file", xatPathJoin(d, "bad_symd.aln"), "--bin", badOut),
+			("Security error")("symlink"),
+			"Phase17D-rej-symlink-dir",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--file", xatPathJoin(d, "bad_cyc.aln"), "--bin", badOut),
+			("Module error")("circular import"),
+			"Phase17D-rej-cycle",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--file", xatPathJoin(d, "bad_unexp.aln"), "--bin", badOut),
+			("Module error")("not exported"),
+			"Phase17D-rej-unexported",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--file", xatPathJoin(d, "bad_ambig.aln"), "--bin", badOut),
+			("Module error")("ambiguous unqualified import"),
+			"Phase17D-rej-ambiguous",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--file", xatPathJoin(d, "bad_macro_priv.aln"), "--bin", badOut),
+			("Module error")(),
+			"Phase17D-rej-macro-priv",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--file", xatPathJoin(d, "bad_direct_priv.aln"), "--bin", badOut),
+			("Module error")(),
+			"Phase17D-rej-direct-priv",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--file", xatPathJoin(d, "bad_nested_imp.aln"), "--bin", badOut),
+			("Module error")(),
+			"Phase17D-rej-nested-import",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--file", xatPathJoin(d, "bad_veclit_priv.aln"), "--bin", badOut),
+			("Module error")(),
+			"Phase17D-rej-veclit-priv",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--file", xatPathJoin(d, "bad_9seg_mod.aln"), "--bin", badOut),
+			("Module error")(),
+			"Phase17D-rej-9seg-mod",
+		),
+		_fail(
+			cliBin("--compiler", comp, "--file", xatPathJoin(d, "bad_legacy_ext.aln"), "--bin", badOut),
+			("Module error")("not found"),
+			"Phase17D-rej-legacy-lisp-ext",
+		),
+		_fail(
+			cliBin(
+				"--compiler",
+				comp,
+				"--file",
+				xatPathJoin(d, "ok_symlib_entry.aln"),
+				"--lib-dir",
+				xatPathJoin(d, "sym_libs"),
+				"--bin",
+				badOut,
 			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--file", xatPathJoin(d, "bad_abs.aln"), "--bin", badOut},
-				[]any{"Security error", "invalid module name"},
-				"Phase17D-rej-abspath",
+			("Security error")("symlink"),
+			"Phase17D-rej-symlink-libdir",
+		),
+		_fail(
+			cliBin(
+				"--compiler",
+				comp,
+				"--file",
+				xatPathJoin(xatPathJoin(d, "sym_entry"), "main.aln"),
+				"--bin",
+				badOut,
 			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--file", xatPathJoin(d, "bad_symf.aln"), "--bin", badOut},
-				[]any{"Security error", "symlink"},
-				"Phase17D-rej-symlink-file",
+			("Security error")("symlink"),
+			"Phase17D-rej-symlink-entrydir",
+		),
+		_fail(
+			cliBin(
+				"--compiler",
+				comp,
+				"--file",
+				xatPathJoin(rentry, "main.aln"),
+				"--auto-xao",
+				"-O2",
+				"--bin",
+				badOut,
 			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--file", xatPathJoin(d, "bad_symd.aln"), "--bin", badOut},
-				[]any{"Security error", "symlink"},
-				"Phase17D-rej-symlink-dir",
+			("does not support -O2")(),
+			"Phase17D-rej-autoxao-o2",
+		),
+		_fail(
+			cliBin(
+				"--compiler",
+				comp,
+				"--file",
+				xatPathJoin(rentry, "main.aln"),
+				"--auto-xao",
+				"--trace",
+				"*",
+				"--bin",
+				badOut,
 			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--file", xatPathJoin(d, "bad_cyc.aln"), "--bin", badOut},
-				[]any{"Module error", "circular import"},
-				"Phase17D-rej-cycle",
-			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--file", xatPathJoin(d, "bad_unexp.aln"), "--bin", badOut},
-				[]any{"Module error", "not exported"},
-				"Phase17D-rej-unexported",
-			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--file", xatPathJoin(d, "bad_ambig.aln"), "--bin", badOut},
-				[]any{"Module error", "ambiguous unqualified import"},
-				"Phase17D-rej-ambiguous",
-			),
-			xatExpectFailTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--file",
-					xatPathJoin(d, "bad_macro_priv.aln"),
-					"--bin",
-					badOut,
-				},
-				[]any{"Module error"},
-				"Phase17D-rej-macro-priv",
-			),
-			xatExpectFailTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--file",
-					xatPathJoin(d, "bad_direct_priv.aln"),
-					"--bin",
-					badOut,
-				},
-				[]any{"Module error"},
-				"Phase17D-rej-direct-priv",
-			),
-			xatExpectFailTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--file",
-					xatPathJoin(d, "bad_nested_imp.aln"),
-					"--bin",
-					badOut,
-				},
-				[]any{"Module error"},
-				"Phase17D-rej-nested-import",
-			),
-			xatExpectFailTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--file",
-					xatPathJoin(d, "bad_veclit_priv.aln"),
-					"--bin",
-					badOut,
-				},
-				[]any{"Module error"},
-				"Phase17D-rej-veclit-priv",
-			),
-			xatExpectFailTokens(
-				[]any{cliBin, "--compiler", comp, "--file", xatPathJoin(d, "bad_9seg_mod.aln"), "--bin", badOut},
-				[]any{"Module error"},
-				"Phase17D-rej-9seg-mod",
-			),
-			xatExpectFailTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--file",
-					xatPathJoin(d, "bad_legacy_ext.aln"),
-					"--bin",
-					badOut,
-				},
-				[]any{"Module error", "not found"},
-				"Phase17D-rej-legacy-lisp-ext",
-			),
-			xatExpectFailTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--file",
-					xatPathJoin(d, "ok_symlib_entry.aln"),
-					"--lib-dir",
-					xatPathJoin(d, "sym_libs"),
-					"--bin",
-					badOut,
-				},
-				[]any{"Security error", "symlink"},
-				"Phase17D-rej-symlink-libdir",
-			),
-			xatExpectFailTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--file",
-					xatPathJoin(xatPathJoin(d, "sym_entry"), "main.aln"),
-					"--bin",
-					badOut,
-				},
-				[]any{"Security error", "symlink"},
-				"Phase17D-rej-symlink-entrydir",
-			),
-			xatExpectFailTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--file",
-					xatPathJoin(rentry, "main.aln"),
-					"--auto-xao",
-					"-O2",
-					"--bin",
-					badOut,
-				},
-				[]any{"does not support -O2"},
-				"Phase17D-rej-autoxao-o2",
-			),
-			xatExpectFailTokens(
-				[]any{
-					cliBin,
-					"--compiler",
-					comp,
-					"--file",
-					xatPathJoin(rentry, "main.aln"),
-					"--auto-xao",
-					"--trace",
-					"*",
-					"--bin",
-					badOut,
-				},
-				[]any{"does not support --trace"},
-				"Phase17D-rej-autoxao-trace",
-			),
-		},
+			("does not support --trace")(),
+			"Phase17D-rej-autoxao-trace",
+		),
 	)
 }
 
@@ -20729,29 +20178,28 @@ func xatCheckFrontendFixes(cliBin any, comp any, td any) any {
 	jp3 := xatPathJoin(td, "fe_jitrej3.aln")
 	pe := xatFeParseExp()
 	se := xatFeSandboxExp()
-	ep, gc := xatP14CheckParity(
-	comp,
-	td,
-	"fe_front",
-	xatFeSrc(),
-	"fe-parse-run",
-	pe,
-	nil,
-	"Phase18F-parse-lisp-AOT",
-)
-	if (!(ep == nil)) {
-		return ep
-	} else {
-		_w := []any{
-			writeFile(jp1, xatFeJitRejectSrc(1)),
-			writeFile(jp2, xatFeJitRejectSrc(2)),
-			writeFile(jp3, xatFeJitRejectSrc(3)),
-		}
-		return xatFirstErr(
-			[]any{
+	return xatBindErr(
+		ep(gc),
+		xatP14CheckParity(
+			comp,
+			td,
+			"fe_front",
+			xatFeSrc(),
+			"fe-parse-run",
+			pe,
+			nil,
+			"Phase18F-parse-lisp-AOT",
+		),
+		func() any {
+			_w := []any{
+				writeFile(jp1, xatFeJitRejectSrc(1)),
+				writeFile(jp2, xatFeJitRejectSrc(2)),
+				writeFile(jp3, xatFeJitRejectSrc(3)),
+			}
+			return xatChecks(
 				xatCmdCallOk(comp, "--jit-aln", lp, "fe-parse-run", pe, "Phase18F parse-lisp JIT"),
-				xatExpectOkExact(
-					[]any{comp, "--gc-size", "65536", "--jit-aln", lp, "--call", "fe-parse-run"},
+				_exact(
+					comp("--gc-size", "65536", "--jit-aln", lp, "--call", "fe-parse-run"),
 					pe,
 					"Phase18F parse-lisp JIT GC64K",
 				),
@@ -20763,31 +20211,31 @@ func xatCheckFrontendFixes(cliBin any, comp any, td any) any {
 					se,
 					"Phase18F sandbox parse-lisp+dup+std-redef",
 				),
-				xatExpectOkExact(
-					[]any{comp, "--gc-size", "65536", "--jit-aln", lp, "--call", "fe-sandbox-run"},
+				_exact(
+					comp("--gc-size", "65536", "--jit-aln", lp, "--call", "fe-sandbox-run"),
 					se,
 					"Phase18F sandbox GC64K",
 				),
-				xatExpectFailTokens(
-					[]any{comp, "--jit-aln", jp1, "--call", "fe-bad-param"},
-					[]any{"Duplicate parameter x in fe-bad-param"},
+				_fail(
+					comp("--jit-aln", jp1, "--call", "fe-bad-param"),
+					("Duplicate parameter x in fe-bad-param")(),
 					"Phase18F JIT rej dup param",
 				),
-				xatExpectFailTokens(
-					[]any{comp, "--jit-aln", jp2, "--call", "fe-bad-case"},
-					[]any{"Duplicate case key 1"},
+				_fail(
+					comp("--jit-aln", jp2, "--call", "fe-bad-case"),
+					("Duplicate case key 1")(),
 					"Phase18F JIT rej dup case",
 				),
-				xatExpectFailTokens(
-					[]any{comp, "--jit-aln", jp3, "--call", "fe-bad-let"},
-					[]any{"Duplicate binding a in let"},
+				_fail(
+					comp("--jit-aln", jp3, "--call", "fe-bad-let"),
+					("Duplicate binding a in let")(),
 					"Phase18F JIT rej dup let",
 				),
 				xatCheckCliRejectsLoop(cliBin, comp, td, xatFeRejectCases()),
 				xatCheckFrontendEvalfast(cliBin, comp, td),
-			},
-		)
-	}
+			)
+		}(),
+	)
 }
 
 // Verify the warm compile daemon's `--eval-fast` enforces duplicate checks and exposes `parse-lisp` cleanly.
@@ -20795,93 +20243,89 @@ func xatCheckFrontendFixes(cliBin any, comp any, td any) any {
 func xatCheckFrontendEvalfast(cliBin any, comp any, td any) any {
 	ddir := xatPathJoin(td, "fe_daemon")
 	_mk := sysMkdir(ddir)
-	eStart := xatExpectOkTokens(
-		[]any{cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"},
-		[]any{"\"ok\":true"},
-		"Phase18F daemon-start",
-	)
-	if (!(eStart == nil)) {
-		return eStart
-	} else {
-		eBody := xatFirstErr(
-			[]any{
-				xatExpectFailStdoutTokens(
-					[]any{
-						cliBin,
-						"--eval-fast",
-						"(def f (x x) x)",
-						"--run",
-						"f",
-						"--args",
-						"(1 2)",
-						"--daemon-dir",
-						ddir,
-						"--json",
-					},
-					[]any{"\"ok\":false", "Duplicate parameter x in f"},
-					"Phase18F --eval-fast dup param",
-				),
-				xatExpectFailStdoutTokens(
-					[]any{
-						cliBin,
-						"--eval-fast",
-						"(def f (x) (case x (1 2) (1 3) (else 0)))",
-						"--run",
-						"f",
-						"--args",
-						"(1)",
-						"--daemon-dir",
-						ddir,
-						"--json",
-					},
-					[]any{"\"ok\":false", "Duplicate case key 1"},
-					"Phase18F --eval-fast dup case",
-				),
-				xatExpectOkTokens(
-					[]any{
-						cliBin,
-						"--eval-fast",
-						"(def f (x) (parse-lisp x))",
-						"--run",
-						"f",
-						"--args",
-						"(\"(a #(1 2))\")",
-						"--daemon-dir",
-						ddir,
-						"--json",
-					},
-					[]any{"\"ok\":true", "((a #(1 2)))"},
-					"Phase18F --eval-fast parse-lisp",
-				),
-				xatExpectFailStdoutTokens(
-					[]any{
-						cliBin,
-						"--eval-fast",
-						"(def f (x) (parse-lisp x))",
-						"--run",
-						"f",
-						"--args",
-						"(\")\")",
-						"--daemon-dir",
-						ddir,
-						"--json",
-					},
-					[]any{"\"ok\":false", "Unexpected"},
-					"Phase18F --eval-fast parse-lisp malformed",
-				),
-			},
-		)
-		eStop := xatExpectOkTokens(
-			[]any{cliBin, "--daemon-stop", "--daemon-dir", ddir, "--json"},
+	return alOr(
+		xatExpectOkTokens(
+			[]any{cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"},
 			[]any{"\"ok\":true"},
-			"Phase18F daemon-stop",
-		)
-		if (!(eBody == nil)) {
-			return eBody
-		} else {
-			return eStop
-		}
-	}
+			"Phase18F daemon-start",
+		),
+		func() any {
+			return func() any {
+				eBody := xatChecks(
+					_failOut(
+						cliBin(
+							"--eval-fast",
+							"(def f (x x) x)",
+							"--run",
+							"f",
+							"--args",
+							"(1 2)",
+							"--daemon-dir",
+							ddir,
+							"--json",
+						),
+						"\"ok\":false"("Duplicate parameter x in f"),
+						"Phase18F --eval-fast dup param",
+					),
+					_failOut(
+						cliBin(
+							"--eval-fast",
+							"(def f (x) (case x (1 2) (1 3) (else 0)))",
+							"--run",
+							"f",
+							"--args",
+							"(1)",
+							"--daemon-dir",
+							ddir,
+							"--json",
+						),
+						"\"ok\":false"("Duplicate case key 1"),
+						"Phase18F --eval-fast dup case",
+					),
+					_ok(
+						cliBin(
+							"--eval-fast",
+							"(def f (x) (parse-lisp x))",
+							"--run",
+							"f",
+							"--args",
+							"(\"(a #(1 2))\")",
+							"--daemon-dir",
+							ddir,
+							"--json",
+						),
+						"\"ok\":true"("((a #(1 2)))"),
+						"Phase18F --eval-fast parse-lisp",
+					),
+					_failOut(
+						cliBin(
+							"--eval-fast",
+							"(def f (x) (parse-lisp x))",
+							"--run",
+							"f",
+							"--args",
+							"(\")\")",
+							"--daemon-dir",
+							ddir,
+							"--json",
+						),
+						"\"ok\":false"("Unexpected"),
+						"Phase18F --eval-fast parse-lisp malformed",
+					),
+				)
+				eStop := xatExpectOkTokens(
+					[]any{cliBin, "--daemon-stop", "--daemon-dir", ddir, "--json"},
+					[]any{"\"ok\":true"},
+					"Phase18F daemon-stop",
+				)
+				if (!(eBody == nil)) {
+					return eBody
+				} else {
+					return eStop
+				}
+			}()
+		},
+	)
 }
 
 // Compiles each negative contract-type fixture both with and without `--check-contracts` at `-O1` and `-O2`.
@@ -20894,33 +20338,30 @@ func xatCheckUniqueContractTypesLoop(cli any, comp any, td any, cases any) any {
 		nm := nth(0, c)
 		src := nth(1, c)
 		tok := nth(2, c)
-		lp := xatPathJoin(td, alCat("n4_ct_", nm, ".aln"))
+		lp := xatPutFile(td, alCat("n4_ct_", nm, ".aln"), src)
 		bp := xatPathJoin(td, alCat("n4_ct_", nm, "_bin"))
-		_w := writeFile(lp, src)
-		err := xatFirstErr(
-			[]any{
-				xatExpectFailTokens(
-					[]any{cli, "--compiler", comp, "--file", lp, "-O1", "--bin", bp},
-					[]any{"Type error", tok},
+		return alOr(
+			xatChecks(
+				_fail(
+					cli("--compiler", comp, "--file", lp, "-O1", "--bin", bp),
+					("Type error")(tok),
 					alCat("Phase18B contract type ", nm, " -O1"),
 				),
-				xatExpectFailTokens(
-					[]any{cli, "--compiler", comp, "--file", lp, "-O1", "--check-contracts", "--bin", bp},
-					[]any{"Type error", tok},
+				_fail(
+					cli("--compiler", comp, "--file", lp, "-O1", "--check-contracts", "--bin", bp),
+					("Type error")(tok),
 					alCat("Phase18B contract type ", nm, " -O1 --check-contracts"),
 				),
-				xatExpectFailTokens(
-					[]any{cli, "--compiler", comp, "--file", lp, "-O2", "--check-contracts", "--bin", bp},
-					[]any{"Type error", tok},
+				_fail(
+					cli("--compiler", comp, "--file", lp, "-O2", "--check-contracts", "--bin", bp),
+					("Type error")(tok),
 					alCat("Phase18B contract type ", nm, " -O2 --check-contracts"),
 				),
+			),
+			func() any {
+				return xatCheckUniqueContractTypesLoop(cli, comp, td, alTail(cases))
 			},
 		)
-		if (!(err == nil)) {
-			return err
-		} else {
-			return xatCheckUniqueContractTypesLoop(cli, comp, td, alTail(cases))
-		}
 	}
 }
 
@@ -20981,31 +20422,33 @@ func xatCheckUniqueContractOrder(cfg any, td any, modes any) any {
 		)
 		bp := xatPathJoin(td, alCat("n4_contract_", alHead(mode)))
 		label := alCat("Phase18B unique contract order ", alHead(mode))
-		buildErr := xatExpectOkTokens(
-			append([]any{cli, "--compiler", comp, "--file", lp, "--check-contracts", "--bin", bp}, flags),
-			[]any{"Built"},
-			alCat(label, " build"),
+		return alOr(
+			xatExpectOkTokens(
+				append([]any{cli, "--compiler", comp, "--file", lp, "--check-contracts", "--bin", bp}, flags),
+				[]any{"Built"},
+				alCat(label, " build"),
+			),
+			func() any {
+				return func() any {
+					okErr := xatExpectOkExact(
+						[]any{bp, "--call", "main"},
+						"(#(err \"empty input\") 7 11 0 11 7 8 5 99 21)",
+						label,
+					)
+					badErr := xatExpectFailTokens(
+						[]any{bp, "--call", "bad"},
+						[]any{"Contract violation: ensures in check-first"},
+						label,
+					)
+					return alOr(
+						okErr,
+						func() any {
+							return alOr(badErr, func() any { return xatCheckUniqueContractOrder(cfg, td, alTail(modes)) })
+						},
+					)
+				}()
+			},
 		)
-		if (!(buildErr == nil)) {
-			return buildErr
-		} else {
-			okErr := xatExpectOkExact(
-				[]any{bp, "--call", "main"},
-				"(#(err \"empty input\") 7 11 0 11 7 8 5 99 21)",
-				label,
-			)
-			badErr := xatExpectFailTokens(
-				[]any{bp, "--call", "bad"},
-				[]any{"Contract violation: ensures in check-first"},
-				label,
-			)
-			return alOr(
-				okErr,
-				func() any {
-					return alOr(badErr, func() any { return xatCheckUniqueContractOrder(cfg, td, alTail(modes)) })
-				},
-			)
-		}
 	}
 }
 
@@ -21016,63 +20459,64 @@ func xatRunPhase18(cfg any, td any) any {
 	comp := alGet(cfg, "compiler")
 	cliBin := alGet(cfg, "cli")
 	linkerBin := alGet(cfg, "linker")
-	e17a := xatCheckP17a(cliBin, comp, td)
-	if (!(e17a == nil)) {
-		return e17a
-	} else {
-		e17b := alOr(
-			xatCheckP17b(cliBin, comp, td),
-			func() any {
-				return alOr(
-					xatCheckUniqueContractOrder(cfg, td, []any{[]any{"o1", "-O1"}, []any{"o2", "-O2"}}),
-					func() any {
-						return xatCheckUniqueContractTypes(cfg, td)
-					},
-				)
-			},
-		)
-		if (!(e17b == nil)) {
-			return e17b
-		} else {
-			e17c := xatCheckP17c(cliBin, comp, td)
-			if (!(e17c == nil)) {
-				return e17c
-			} else {
-				e17d1, _g1 := xatP14CheckParity(
-	comp,
-	td,
-	"p17d_single",
-	xatP17dSingleSrc(),
-	"p17d-single-run",
-	"(10 41 7)",
-	true,
-	"Phase17D-single-mod",
-)
-				if (!(e17d1 == nil)) {
-					return e17d1
-				} else {
-					e17d2 := xatCheckP17dMultifile(cliBin, comp, linkerBin, td)
-					if (!(e17d2 == nil)) {
-						return e17d2
-					} else {
-						e17d3 := xatCheckP17dRejects(cliBin, comp, td)
-						if (!(e17d3 == nil)) {
-							return e17d3
-						} else {
-							e18f := xatCheckFrontendFixes(cliBin, comp, td)
-							if (!(e18f == nil)) {
-								return e18f
-							} else {
-								ms := xatMsSince(t0)
-								print(alCat("  [PASS] Phase 18 (", alStr(ms), " ms): ", "generics(Option/Result/Box/nested+5 rejects)+refinements(--check-contracts+OOB+--verify)+", "deep-match(:when/nested-O1-jtbl/OR+5 rejects)+module/import(single+multi+util.math+diamond+--lib-dir+--auto-xao+14 rejects)+", "parse-lisp(AOT/JIT/sandbox fuel+mem+AST bounds)+dup-param/let/case/stdlib-redef rejects(AOT/JIT/sandbox/--eval-fast) OK"))
-								return nil
-							}
-						}
-					}
-				}
-			}
-		}
-	}
+	return alOr(
+		xatCheckP17a(cliBin, comp, td),
+		func() any {
+			return alOr(
+				xatCheckP17b(cliBin, comp, td),
+				func() any {
+					return alOr(
+						xatCheckUniqueContractOrder(cfg, td, []any{[]any{"o1", "-O1"}, []any{"o2", "-O2"}}),
+						func() any {
+							return alOr(
+								xatCheckUniqueContractTypes(cfg, td),
+								func() any {
+									return alOr(
+										xatCheckP17c(cliBin, comp, td),
+										func() any {
+											return xatBindErr(
+												e17d1(_g1),
+												xatP14CheckParity(
+													comp,
+													td,
+													"p17d_single",
+													xatP17dSingleSrc(),
+													"p17d-single-run",
+													"(10 41 7)",
+													true,
+													"Phase17D-single-mod",
+												),
+												alOr(
+													xatCheckP17dMultifile(cliBin, comp, linkerBin, td),
+													func() any {
+														return alOr(
+															xatCheckP17dRejects(cliBin, comp, td),
+															func() any {
+																return alOr(
+																	xatCheckFrontendFixes(cliBin, comp, td),
+																	func() any {
+																		return xatPass(
+																			t0,
+																			"Phase 18",
+																			alCat("generics(Option/Result/Box/nested+5 rejects)+refinements(--check-contracts+OOB+--verify)+", "deep-match(:when/nested-O1-jtbl/OR+5 rejects)+module/import(single+multi+util.math+diamond+--lib-dir+--auto-xao+14 rejects)+", "parse-lisp(AOT/JIT/sandbox fuel+mem+AST bounds)+dup-param/let/case/stdlib-redef rejects(AOT/JIT/sandbox/--eval-fast) OK"),
+																		)
+																	},
+																)
+															},
+														)
+													},
+												),
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Generate a space-separated `i .. n-1` integer sequence for large literal/call fixtures.
@@ -21273,19 +20717,19 @@ func xatP19RunCalls(comp any, bp1 any, bp2 any, lp any, calls any) any {
 		c := alHead(calls)
 		fn := alHead(c)
 		exp := alHead(alTail(c))
-		e := xatFirstErr(
-			[]any{
-				xatCallOk(bp1, fn, exp, alCat("P19 -O1 ", fn)),
-				xatCallOk(bp2, fn, exp, alCat("P19 -O2 ", fn)),
-				xatCmdCallOk(bp1, "--gc-size", "65536", fn, exp, alCat("P19 GC64K ", fn)),
-				xatCmdCallOk(comp, "--jit-aln", lp, fn, exp, alCat("P19 JIT ", fn)),
+		return alOr(
+			xatFirstErr(
+				[]any{
+					xatCallOk(bp1, fn, exp, alCat("P19 -O1 ", fn)),
+					xatCallOk(bp2, fn, exp, alCat("P19 -O2 ", fn)),
+					xatCmdCallOk(bp1, "--gc-size", "65536", fn, exp, alCat("P19 GC64K ", fn)),
+					xatCmdCallOk(comp, "--jit-aln", lp, fn, exp, alCat("P19 JIT ", fn)),
+				},
+			),
+			func() any {
+				return xatP19RunCalls(comp, bp1, bp2, lp, alTail(calls))
 			},
 		)
-		if (!(e == nil)) {
-			return e
-		} else {
-			return xatP19RunCalls(comp, bp1, bp2, lp, alTail(calls))
-		}
 	}
 }
 
@@ -21293,7 +20737,7 @@ func xatP19RunCalls(comp any, bp1 any, bp2 any, lp any, calls any) any {
 // ship embedded in every program (pvec-*), as a program that references each one as a value (and calls pmap directly,
 // since pure-by-default forbids first-class pmap). AOT, --jit-aln and the Tier-1 sandbox (every capability granted)
 // must all accept it: a builtin that is missing from one of them fails this test.
-// Scan `xa_comp_analysis.aln` for every non-internal builtin name in `xa-builtin-info*`.
+// Scan `xa_comp_mac.aln` for every non-internal builtin name in `xa-builtin-info*`.
 func xatP19CollectNames(txt any, pos any, lim any, acc any) any {
 	p := stringFind(txt, "(equal name \"", pos)
 	if ((p < 0) || (p >= lim)) {
@@ -21400,7 +20844,7 @@ func xatP19DropFfi(names any, acc any) any {
 // !caps: (!fs !exec)
 func xatP19BuiltinParity(cfg any, cliBin any, comp any, td any) any {
 	dir := alGet(cfg, "dir")
-	anal := readFile(xatPathJoin(dir, "xa_comp_analysis.aln"))
+	anal := readFile(xatPathJoin(dir, "xa_comp_mac.aln"))
 	emb := readFile(xatPathJoin(dir, "xa_stdlib_embed.aln"))
 	a := stringFind(anal, "(def xa-builtin-info-a", 0)
 	z := stringFind(anal, "(def xa-builtin-arity-range", 0)
@@ -21426,35 +20870,35 @@ func xatP19BuiltinParity(cfg any, cliBin any, comp any, td any) any {
 	} else {
 		writeFile(lp, src)
 		writeFile(lps, srcs)
-		ce := xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "Phase19 builtin parity")
-		if (!(ce == nil)) {
-			return ce
-		} else {
-			return xatFirstErr(
-				[]any{
-					xatCallOk(bp, "pb-all", alStr(n), "Phase19 builtin parity AOT"),
-					xatCmdCallOk(comp, "--jit-aln", lp, "pb-all", alStr(n), "Phase19 builtin parity --jit-aln"),
-					xatExpectOkExact(
-						[]any{
-							cliBin,
-							"--compiler",
-							comp,
-							"--jit-aln",
-							lps,
-							"--sandbox",
-							"--caps",
-							"io,fs-ro,fs-rw,net,exec,actors,try",
-							"--run",
-							"pb-all",
-							"--max-steps",
-							"100000000",
-						},
-						alStr(nsb),
-						"Phase19 builtin parity sandbox",
-					),
-				},
-			)
-		}
+		return alOr(
+			xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "Phase19 builtin parity"),
+			func() any {
+				return xatFirstErr(
+					[]any{
+						xatCallOk(bp, "pb-all", alStr(n), "Phase19 builtin parity AOT"),
+						xatCmdCallOk(comp, "--jit-aln", lp, "pb-all", alStr(n), "Phase19 builtin parity --jit-aln"),
+						xatExpectOkExact(
+							[]any{
+								cliBin,
+								"--compiler",
+								comp,
+								"--jit-aln",
+								lps,
+								"--sandbox",
+								"--caps",
+								"io,fs-ro,fs-rw,net,exec,actors,try",
+								"--run",
+								"pb-all",
+								"--max-steps",
+								"100000000",
+							},
+							alStr(nsb),
+							"Phase19 builtin parity sandbox",
+						),
+					},
+				)
+			},
+		)
 	}
 }
 
@@ -21647,106 +21091,101 @@ func xatP19JitRejectSrc(n any) any {
 func xatP19Evalfast(cliBin any, comp any, td any) any {
 	ddir := xatPathJoin(td, "p19_daemon")
 	_mk := sysMkdir(ddir)
-	eStart := xatExpectOkTokens(
-		[]any{cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"},
-		[]any{"\"ok\":true"},
-		"Phase19 daemon-start",
-	)
-	if (!(eStart == nil)) {
-		return eStart
-	} else {
-		eBody := xatFirstErr(
-			[]any{
-				xatExpectOkTokens(
-					[]any{
-						cliBin,
-						"--eval-fast",
-						"(def f () (quote #(1 (2 3))))",
-						"--run",
-						"f",
-						"--daemon-dir",
-						ddir,
-						"--json",
-					},
-					[]any{"\"ok\":true", "#(1 (2 3))"},
-					"Phase19 --eval-fast quoted vector literal",
-				),
-				xatExpectOkTokens(
-					[]any{
-						cliBin,
-						"--eval-fast",
-						"(def f () (list #(1 2) (vec-len #(1 2 3))))",
-						"--run",
-						"f",
-						"--daemon-dir",
-						ddir,
-						"--json",
-					},
-					[]any{"\"ok\":true", "(#(1 2) 3)"},
-					"Phase19 --eval-fast unquoted vector literal",
-				),
-				xatExpectOkTokens(
-					[]any{
-						cliBin,
-						"--eval-fast",
-						"(def f () (pvec-len (pvec-push (pvec-empty) 1)))",
-						"--run",
-						"f",
-						"--daemon-dir",
-						ddir,
-						"--json",
-					},
-					[]any{"\"ok\":true", "\"result\":\"1\""},
-					"Phase19 --eval-fast pvec",
-				),
-				xatExpectOkTokens(
-					[]any{
-						cliBin,
-						"--eval-fast",
-						"(def id (x) x) (def f () (let ((a (id (f64 \"1.5\")))) (+ a a)))",
-						"--run",
-						"f",
-						"--daemon-dir",
-						ddir,
-						"--json",
-					},
-					[]any{"\"ok\":true", "\"result\":\"3.0\""},
-					"Phase19 --eval-fast dynamic f64",
-				),
-				xatExpectFailStdoutTokens(
-					[]any{cliBin, "--eval-fast", "(def f () (if))", "--run", "f", "--daemon-dir", ddir, "--json"},
-					[]any{"\"ok\":false", "Malformed if"},
-					"Phase19 --eval-fast malformed if",
-				),
-				xatExpectFailStdoutTokens(
-					[]any{
-						cliBin,
-						"--eval-fast",
-						"(def f (x) (case x (1 2) (else 3) (else 4)))",
-						"--run",
-						"f",
-						"--args",
-						"(1)",
-						"--daemon-dir",
-						ddir,
-						"--json",
-					},
-					[]any{"\"ok\":false", "Duplicate else clause in case"},
-					"Phase19 --eval-fast duplicate else",
-				),
-			},
-		)
-		eStop := xatExpectOkTokens(
-			[]any{cliBin, "--daemon-stop", "--daemon-dir", ddir, "--json"},
+	return alOr(
+		xatExpectOkTokens(
+			[]any{cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"},
 			[]any{"\"ok\":true"},
-			"Phase19 daemon-stop",
-		)
-		if (!(eBody == nil)) {
-			return eBody
-		} else {
-			return eStop
-		}
-	}
+			"Phase19 daemon-start",
+		),
+		func() any {
+			return func() any {
+				eBody := xatChecks(
+					_ok(
+						cliBin(
+							"--eval-fast",
+							"(def f () (quote #(1 (2 3))))",
+							"--run",
+							"f",
+							"--daemon-dir",
+							ddir,
+							"--json",
+						),
+						"\"ok\":true"("#(1 (2 3))"),
+						"Phase19 --eval-fast quoted vector literal",
+					),
+					_ok(
+						cliBin(
+							"--eval-fast",
+							"(def f () (list #(1 2) (vec-len #(1 2 3))))",
+							"--run",
+							"f",
+							"--daemon-dir",
+							ddir,
+							"--json",
+						),
+						"\"ok\":true"("(#(1 2) 3)"),
+						"Phase19 --eval-fast unquoted vector literal",
+					),
+					_ok(
+						cliBin(
+							"--eval-fast",
+							"(def f () (pvec-len (pvec-push (pvec-empty) 1)))",
+							"--run",
+							"f",
+							"--daemon-dir",
+							ddir,
+							"--json",
+						),
+						"\"ok\":true"("\"result\":\"1\""),
+						"Phase19 --eval-fast pvec",
+					),
+					_ok(
+						cliBin(
+							"--eval-fast",
+							"(def id (x) x) (def f () (let ((a (id (f64 \"1.5\")))) (+ a a)))",
+							"--run",
+							"f",
+							"--daemon-dir",
+							ddir,
+							"--json",
+						),
+						"\"ok\":true"("\"result\":\"3.0\""),
+						"Phase19 --eval-fast dynamic f64",
+					),
+					_failOut(
+						cliBin("--eval-fast", "(def f () (if))", "--run", "f", "--daemon-dir", ddir, "--json"),
+						"\"ok\":false"("Malformed if"),
+						"Phase19 --eval-fast malformed if",
+					),
+					_failOut(
+						cliBin(
+							"--eval-fast",
+							"(def f (x) (case x (1 2) (else 3) (else 4)))",
+							"--run",
+							"f",
+							"--args",
+							"(1)",
+							"--daemon-dir",
+							ddir,
+							"--json",
+						),
+						"\"ok\":false"("Duplicate else clause in case"),
+						"Phase19 --eval-fast duplicate else",
+					),
+				)
+				eStop := xatExpectOkTokens(
+					[]any{cliBin, "--daemon-stop", "--daemon-dir", ddir, "--json"},
+					[]any{"\"ok\":true"},
+					"Phase19 daemon-stop",
+				)
+				if (!(eBody == nil)) {
+					return eBody
+				} else {
+					return eStop
+				}
+			}()
+		},
+	)
 }
 
 // Phase 19: run runtime/compiler parity checks across AOT -O1/-O2/GC64K, `--jit-aln`, sandbox, builtin tables, 29 malformed forms, and `--eval-fast`.
@@ -21755,70 +21194,62 @@ func xatRunPhase19(cfg any, td any) any {
 	t0 := sysTimeNs()
 	comp := alGet(cfg, "compiler")
 	cliBin := alGet(cfg, "cli")
-	lp := xatPathJoin(td, "p19_a.aln")
-	sbp := xatPathJoin(td, "p19_b.aln")
+	lp := xatPutFile(td, "p19_a.aln", xatP19Src())
+	sbp := xatPutFile(td, "p19_b.aln", xatP19SbSrc())
 	bp1 := xatPathJoin(td, "p19_a_o1")
 	bp2 := xatPathJoin(td, "p19_a_o2")
-	jp1 := xatPathJoin(td, "p19_jitrej1.aln")
-	jp2 := xatPathJoin(td, "p19_jitrej2.aln")
-	jp3 := xatPathJoin(td, "p19_jitrej3.aln")
-	writeFile(lp, xatP19Src())
-	writeFile(sbp, xatP19SbSrc())
-	writeFile(jp1, xatP19JitRejectSrc(1))
-	writeFile(jp2, xatP19JitRejectSrc(2))
-	writeFile(jp3, xatP19JitRejectSrc(3))
-	ce := xatFirstErr(
-		[]any{
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase19 -O1"),
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase19 -O2"),
+	jp1 := xatPutFile(td, "p19_jitrej1.aln", xatP19JitRejectSrc(1))
+	jp2 := xatPutFile(td, "p19_jitrej2.aln", xatP19JitRejectSrc(2))
+	jp3 := xatPutFile(td, "p19_jitrej3.aln", xatP19JitRejectSrc(3))
+	return alOr(
+		xatFirstErr(
+			[]any{
+				xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase19 -O1"),
+				xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase19 -O2"),
+			},
+		),
+		func() any {
+			return alOr(
+				xatChecks(
+					xatP19RunCalls(comp, bp1, bp2, lp, xatP19Calls()),
+					xatCmdCallOk(
+						comp,
+						"--jit-aln",
+						sbp,
+						"p19-sb",
+						xatP19ExpSb(),
+						"Phase19 sandbox (vector literal/pvec/f64/tail apply/malformed forms)",
+					),
+					_exact(
+						comp("--gc-size", "65536", "--jit-aln", sbp, "--call", "p19-sb"),
+						xatP19ExpSb(),
+						"Phase19 sandbox GC64K",
+					),
+					xatP19BuiltinParity(cfg, cliBin, comp, td),
+					_fail(comp("--jit-aln", jp1, "--call", "p19-bad-if"), ("Malformed if")(), "Phase19 JIT rej if"),
+					_fail(
+						comp("--jit-aln", jp2, "--call", "p19-bad-quote"),
+						("quote expects 1 arg")(),
+						"Phase19 JIT rej quote",
+					),
+					_fail(
+						comp("--jit-aln", jp3, "--call", "p19-bad-setq"),
+						("setq target must be symbol: 1")(),
+						"Phase19 JIT rej setq",
+					),
+					xatCheckCliRejectsLoop(cliBin, comp, td, xatP19RejectCases()),
+					xatP19Evalfast(cliBin, comp, td),
+				),
+				func() any {
+					return xatPass(
+						t0,
+						"Phase 19",
+						alCat("quoted/unquoted/1500-element vector literals(AOT/JIT/sandbox/--eval-fast)+pvec in JIT/sandbox+", "builtin-table availability parity(AOT/JIT/sandbox)+dynamic f64 arithmetic == typed(NaN/inf/-0)+", "tail-position apply(1M iterations)+f32-vec f64 accumulation(len 0..300)+raw-i64 struct errors+", "malformed special forms(AOT/JIT/sandbox/--eval-fast) OK"),
+					)
+				},
+			)
 		},
 	)
-	if (!(ce == nil)) {
-		return ce
-	} else {
-		e := xatFirstErr(
-			[]any{
-				xatP19RunCalls(comp, bp1, bp2, lp, xatP19Calls()),
-				xatCmdCallOk(
-					comp,
-					"--jit-aln",
-					sbp,
-					"p19-sb",
-					xatP19ExpSb(),
-					"Phase19 sandbox (vector literal/pvec/f64/tail apply/malformed forms)",
-				),
-				xatExpectOkExact(
-					[]any{comp, "--gc-size", "65536", "--jit-aln", sbp, "--call", "p19-sb"},
-					xatP19ExpSb(),
-					"Phase19 sandbox GC64K",
-				),
-				xatP19BuiltinParity(cfg, cliBin, comp, td),
-				xatExpectFailTokens(
-					[]any{comp, "--jit-aln", jp1, "--call", "p19-bad-if"},
-					[]any{"Malformed if"},
-					"Phase19 JIT rej if",
-				),
-				xatExpectFailTokens(
-					[]any{comp, "--jit-aln", jp2, "--call", "p19-bad-quote"},
-					[]any{"quote expects 1 arg"},
-					"Phase19 JIT rej quote",
-				),
-				xatExpectFailTokens(
-					[]any{comp, "--jit-aln", jp3, "--call", "p19-bad-setq"},
-					[]any{"setq target must be symbol: 1"},
-					"Phase19 JIT rej setq",
-				),
-				xatCheckCliRejectsLoop(cliBin, comp, td, xatP19RejectCases()),
-				xatP19Evalfast(cliBin, comp, td),
-			},
-		)
-		if (!(e == nil)) {
-			return e
-		} else {
-			print(alCat("  [PASS] Phase 19 (", alStr(xatMsSince(t0)), " ms): ", "quoted/unquoted/1500-element vector literals(AOT/JIT/sandbox/--eval-fast)+pvec in JIT/sandbox+", "builtin-table availability parity(AOT/JIT/sandbox)+dynamic f64 arithmetic == typed(NaN/inf/-0)+", "tail-position apply(1M iterations)+f32-vec f64 accumulation(len 0..300)+raw-i64 struct errors+", "malformed special forms(AOT/JIT/sandbox/--eval-fast) OK"))
-			return nil
-		}
-	}
 }
 
 // Generate space-separated `a1 a2 ...` parameter names for the 200-arg TLS error-buffer test.
@@ -21916,77 +21347,78 @@ func xatP20FifoSrc(path any) any {
 func xatRunPhase20(cfg any, td any) any {
 	t0 := sysTimeNs()
 	comp := alGet(cfg, "compiler")
-	lp := xatPathJoin(td, "p20_a.aln")
+	lp := xatPutFile(td, "p20_a.aln", xatP20Src())
 	bp1 := xatPathJoin(td, "p20_a_o1")
 	bp2 := xatPathJoin(td, "p20_a_o2")
 	fifo := xatPathJoin(td, "p20_fifo")
-	flp := xatPathJoin(td, "p20_fifo.aln")
-	_w := writeFile(lp, xatP20Src())
-	_f := writeFile(flp, xatP20FifoSrc(fifo))
+	flp := xatPutFile(td, "p20_fifo.aln", xatP20FifoSrc(fifo))
 	mk := sysExec([]any{"/usr/bin/mkfifo", fifo}, "")
-	ce := xatFirstErr(
-		[]any{
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase20 -O1"),
-			xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase20 -O2"),
+	return alOr(
+		xatFirstErr(
+			[]any{
+				xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase20 -O1"),
+				xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase20 -O2"),
+			},
+		),
+		func() any {
+			return alOr(
+				xatFirstErr(
+					[]any{
+						xatP19RunCalls(comp, bp1, bp2, lp, xatP20Calls()),
+						xatCmdCallOk(
+							comp,
+							"--jit-aln",
+							lp,
+							"p20-so-sb",
+							"#(err \"Sandbox stack limit exceeded\")",
+							"Phase20 sandbox stack message unchanged",
+						),
+						xatExpectOkExact(
+							[]any{"/usr/bin/timeout", "30", comp, "--jit-aln", flp, "--call", "p20f-rd"},
+							"#(err \"File I/O error\\n\")",
+							"Phase20 sandbox read-file FIFO",
+						),
+						xatExpectOkExact(
+							[]any{"/usr/bin/timeout", "30", comp, "--jit-aln", flp, "--call", "p20f-wr"},
+							"#(err \"File I/O error\\n\")",
+							"Phase20 sandbox write-file FIFO",
+						),
+						xatExpectOkTokens(
+							[]any{"/usr/bin/timeout", "30", comp, "--jit-aln", flp, "--call", "p20f-mm"},
+							[]any{"err"},
+							"Phase20 sandbox mmap-file FIFO",
+						),
+						xatExpectFailTokens(
+							[]any{bp1, "--gc-size", "17179869184", "--call", "p20-chain"},
+							[]any{"invalid value"},
+							"Phase20 --gc-size above maximum",
+						),
+						xatExpectFailTokens(
+							[]any{
+								"/bin/sh",
+								"-c",
+								"ulimit -v 200000; exec \"$0\" \"$@\"",
+								bp1,
+								"--gc-size",
+								"300000000",
+								"--call",
+								"p20-chain",
+							},
+							[]any{"cannot map the GC heap"},
+							"Phase20 --gc-size mmap failure is a clean error",
+						),
+					},
+				),
+				func() any {
+					return xatPass(
+						t0,
+						"Phase 20",
+						alCat("boxed-f64 chained compare/arith register contract(-O1/-O2/GC64K/JIT)+4-actor error-message race+", "sandbox FIFO open(read/write/mmap)+procfs read-file+--gc-size mmap failure+xa-try stack overflow label OK"),
+					)
+				},
+			)
 		},
 	)
-	if (!(ce == nil)) {
-		return ce
-	} else {
-		e := xatFirstErr(
-			[]any{
-				xatP19RunCalls(comp, bp1, bp2, lp, xatP20Calls()),
-				xatCmdCallOk(
-					comp,
-					"--jit-aln",
-					lp,
-					"p20-so-sb",
-					"#(err \"Sandbox stack limit exceeded\")",
-					"Phase20 sandbox stack message unchanged",
-				),
-				xatExpectOkExact(
-					[]any{"/usr/bin/timeout", "30", comp, "--jit-aln", flp, "--call", "p20f-rd"},
-					"#(err \"File I/O error\\n\")",
-					"Phase20 sandbox read-file FIFO",
-				),
-				xatExpectOkExact(
-					[]any{"/usr/bin/timeout", "30", comp, "--jit-aln", flp, "--call", "p20f-wr"},
-					"#(err \"File I/O error\\n\")",
-					"Phase20 sandbox write-file FIFO",
-				),
-				xatExpectOkTokens(
-					[]any{"/usr/bin/timeout", "30", comp, "--jit-aln", flp, "--call", "p20f-mm"},
-					[]any{"err"},
-					"Phase20 sandbox mmap-file FIFO",
-				),
-				xatExpectFailTokens(
-					[]any{bp1, "--gc-size", "17179869184", "--call", "p20-chain"},
-					[]any{"invalid value"},
-					"Phase20 --gc-size above maximum",
-				),
-				xatExpectFailTokens(
-					[]any{
-						"/bin/sh",
-						"-c",
-						"ulimit -v 200000; exec \"$0\" \"$@\"",
-						bp1,
-						"--gc-size",
-						"300000000",
-						"--call",
-						"p20-chain",
-					},
-					[]any{"cannot map the GC heap"},
-					"Phase20 --gc-size mmap failure is a clean error",
-				),
-			},
-		)
-		if (!(e == nil)) {
-			return e
-		} else {
-			print(alCat("  [PASS] Phase 20 (", alStr(xatMsSince(t0)), " ms): ", "boxed-f64 chained compare/arith register contract(-O1/-O2/GC64K/JIT)+4-actor error-message race+", "sandbox FIFO open(read/write/mmap)+procfs read-file+--gc-size mmap failure+xa-try stack overflow label OK"))
-			return nil
-		}
-	}
 }
 
 // Return the Phase 21 canonical `map-keys` fixture (mixed/nested/map/NaN/fn keys, 200k-deep lists, 20k-deep maps, 100k sort, slice/f64 perf, sandbox fuel/mem).
@@ -22130,19 +21562,19 @@ func xatP21EvalCalls(evalBin any, lp any, calls any) any {
 	if (calls == nil) {
 		return nil
 	} else {
-		e := xatCmdCallOk(
-			evalBin,
-			"--eval-file",
-			lp,
-			alHead(alHead(calls)),
-			alHead(alTail(alHead(calls))),
-			alCat("P21 evaluator ", alHead(alHead(calls))),
+		return alOr(
+			xatCmdCallOk(
+				evalBin,
+				"--eval-file",
+				lp,
+				alHead(alHead(calls)),
+				alHead(alTail(alHead(calls))),
+				alCat("P21 evaluator ", alHead(alHead(calls))),
+			),
+			func() any {
+				return xatP21EvalCalls(evalBin, lp, alTail(calls))
+			},
 		)
-		if (!(e == nil)) {
-			return e
-		} else {
-			return xatP21EvalCalls(evalBin, lp, alTail(calls))
-		}
 	}
 }
 
@@ -22239,108 +21671,101 @@ func xatP21ThreadCalls() any {
 // Compile and verify `->>` threading across -O1/-O2/GC64K/JIT/evaluator plus 6 invalid `->>` step compile rejections.
 // !caps: (!fs !net !exec)
 func xatP21ThreadRun(dm any, comp any, evalBin any, td any) any {
-	lp := xatPathJoin(td, "p21_th.aln")
+	lp := xatPutFile(td, "p21_th.aln", xatP21ThreadSrc())
 	bp1 := xatPathJoin(td, "p21_th_o1")
 	bp2 := xatPathJoin(td, "p21_th_o2")
-	bad1 := xatPathJoin(td, "p21_th_bad1.aln")
-	bad2 := xatPathJoin(td, "p21_th_bad2.aln")
-	bad3 := xatPathJoin(td, "p21_th_bad3.aln")
-	bad4 := xatPathJoin(td, "p21_th_bad4.aln")
-	bad5 := xatPathJoin(td, "p21_th_bad5.aln")
-	bad6 := xatPathJoin(td, "p21_th_bad6.aln")
-	badOut := xatPathJoin(td, "p21_th_bad_out")
-	_w := writeFile(lp, xatP21ThreadSrc())
-	_w1 := writeFile(bad1, "(def f () (->>))\n")
-	_w2 := writeFile(bad2, "(def f () (->> 1 (let ((x 2)) x)))\n")
-	_w3 := writeFile(bad3, "(def f () (->> 1 42))\n")
-	_w4 := writeFile(
-		bad4,
+	bad1 := xatPutFile(td, "p21_th_bad1.aln", "(def f () (->>))\n")
+	bad2 := xatPutFile(td, "p21_th_bad2.aln", "(def f () (->> 1 (let ((x 2)) x)))\n")
+	bad3 := xatPutFile(td, "p21_th_bad3.aln", "(def f () (->> 1 42))\n")
+	bad4 := xatPutFile(
+		td,
+		"p21_th_bad4.aln",
 		"(module mp (export pub) (def priv (x) x) (def pub (x) (priv x)))\n(def f (x) (->> x mp/priv))\n",
 	)
-	_w5 := writeFile(bad5, "(def f () (->> 1 (nil 2)))\n")
-	_w6 := writeFile(bad6, "(def f () (->> 1 (42 2)))\n")
-	ce := xatFirstErr(
-		[]any{
-			xatDmCompileElf(dm, comp, lp, bp1, nil, "Phase21 thread -O1"),
-			xatDmCompileElf(dm, comp, lp, bp2, true, "Phase21 thread -O2"),
+	bad5 := xatPutFile(td, "p21_th_bad5.aln", "(def f () (->> 1 (nil 2)))\n")
+	bad6 := xatPutFile(td, "p21_th_bad6.aln", "(def f () (->> 1 (42 2)))\n")
+	badOut := xatPathJoin(td, "p21_th_bad_out")
+	return alOr(
+		xatFirstErr(
+			[]any{
+				xatDmCompileElf(dm, comp, lp, bp1, nil, "Phase21 thread -O1"),
+				xatDmCompileElf(dm, comp, lp, bp2, true, "Phase21 thread -O2"),
+			},
+		),
+		func() any {
+			return xatFirstErr(
+				[]any{
+					xatP19RunCalls(comp, bp1, bp2, lp, xatP21ThreadCalls()),
+					func() any { if alEqual(evalBin, "") { return nil }; return xatP21EvalCalls(evalBin, lp, xatP21ThreadCalls()) }(),
+					xatDmExpectFailTokens(dm, comp, bad1, badOut, nil, []any{"->>"}, "Phase21 reject empty ->>"),
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						bad2,
+						badOut,
+						nil,
+						[]any{"Invalid ->> step"},
+						"Phase21 reject special-form ->> step",
+					),
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						bad3,
+						badOut,
+						nil,
+						[]any{"Invalid ->> step"},
+						"Phase21 reject numeric ->> step",
+					),
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						bad4,
+						badOut,
+						nil,
+						[]any{"Module error"},
+						"Phase21 reject private module call in ->>",
+					),
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						bad5,
+						badOut,
+						nil,
+						[]any{"Invalid ->> step"},
+						"Phase21 reject (nil ...) ->> step",
+					),
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						bad6,
+						badOut,
+						nil,
+						[]any{"Invalid ->> step"},
+						"Phase21 reject (42 ...) ->> step",
+					),
+				},
+			)
 		},
 	)
-	if (!(ce == nil)) {
-		return ce
-	} else {
-		return xatFirstErr(
-			[]any{
-				xatP19RunCalls(comp, bp1, bp2, lp, xatP21ThreadCalls()),
-				func() any { if alEqual(evalBin, "") { return nil }; return xatP21EvalCalls(evalBin, lp, xatP21ThreadCalls()) }(),
-				xatDmExpectFailTokens(dm, comp, bad1, badOut, nil, []any{"->>"}, "Phase21 reject empty ->>"),
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					bad2,
-					badOut,
-					nil,
-					[]any{"Invalid ->> step"},
-					"Phase21 reject special-form ->> step",
-				),
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					bad3,
-					badOut,
-					nil,
-					[]any{"Invalid ->> step"},
-					"Phase21 reject numeric ->> step",
-				),
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					bad4,
-					badOut,
-					nil,
-					[]any{"Module error"},
-					"Phase21 reject private module call in ->>",
-				),
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					bad5,
-					badOut,
-					nil,
-					[]any{"Invalid ->> step"},
-					"Phase21 reject (nil ...) ->> step",
-				),
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					bad6,
-					badOut,
-					nil,
-					[]any{"Invalid ->> step"},
-					"Phase21 reject (42 ...) ->> step",
-				),
-			},
-		)
-	}
 }
 
 // Compile and run the 25-builtin stdlib-shadowing immunity suite across -O1, -O2, GC64K, and JIT.
 // !caps: (!fs !net !exec)
 func xatP21ShadowRun(dm any, comp any, td any) any {
-	lp := xatPathJoin(td, "p21_s.aln")
+	lp := xatPutFile(td, "p21_s.aln", xatP21ShadowSrc())
 	bp1 := xatPathJoin(td, "p21_s_o1")
 	bp2 := xatPathJoin(td, "p21_s_o2")
-	_w := writeFile(lp, xatP21ShadowSrc())
-	ce := xatFirstErr(
-		[]any{
-			xatDmCompileElf(dm, comp, lp, bp1, nil, "Phase21 shadow -O1"),
-			xatDmCompileElf(dm, comp, lp, bp2, true, "Phase21 shadow -O2"),
+	return alOr(
+		xatFirstErr(
+			[]any{
+				xatDmCompileElf(dm, comp, lp, bp1, nil, "Phase21 shadow -O1"),
+				xatDmCompileElf(dm, comp, lp, bp2, true, "Phase21 shadow -O2"),
+			},
+		),
+		func() any {
+			return xatP19RunCalls(comp, bp1, bp2, lp, xatP21ShadowCalls())
 		},
 	)
-	if (!(ce == nil)) {
-		return ce
-	} else {
-		return xatP19RunCalls(comp, bp1, bp2, lp, xatP21ShadowCalls())
-	}
 }
 
 // Verify CLI `--fmt` / `--fmt-check` / `--fmt-in-place` / `--json`, flag conflicts, symlink/device/arg-injection guards, and mode preservation.
@@ -22349,7 +21774,11 @@ func xatP21FmtCliRun(cliBin any, td any) any {
 	if ((cliBin == nil) || alEqual(cliBin, "")) {
 		return nil
 	} else {
-		fp := xatPathJoin(td, "p21_fmt.aln")
+		fp := xatPutFile(
+			td,
+			"p21_fmt.aln",
+			"(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n",
+		)
 		secSh := stringJoin(
 			[]any{
 				"set -eu",
@@ -22384,83 +21813,76 @@ func xatP21FmtCliRun(cliBin any, td any) any {
 			},
 			"\n",
 		)
-		_w := writeFile(fp, "(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n")
-		return xatFirstErr(
-			[]any{
-				xatExpectFailTokens(
-					[]any{cliBin, "--fmt-check", "--file", fp},
-					[]any{"[DIFF]"},
-					"Phase21 CLI --fmt-check detects diff",
-				),
-				xatExpectFailTokens(
-					[]any{cliBin, "--fmt-in-place", "--fmt-check", "--file", fp},
-					[]any{"mutually exclusive"},
-					"Phase21 CLI --fmt-in-place --fmt-check rejected",
-				),
-				xatExpectFailTokens(
-					[]any{cliBin, "--fmt", "--lean", "--file", fp},
-					[]any{"cannot be combined"},
-					"Phase21 CLI --fmt --lean rejected",
-				),
-				xatExpectFailTokens(
-					[]any{cliBin, "--fmt", "--verify-native", "--file", fp},
-					[]any{"cannot be combined"},
-					"Phase21 CLI --fmt --verify-native rejected",
-				),
-				xatExpectFailTokens(
-					[]any{cliBin, "--fmt", "--out-elf", xatPathJoin(td, "unused.elf"), "--file", fp},
-					[]any{"cannot be combined"},
-					"Phase21 CLI --fmt --out-elf rejected",
-				),
-				xatExpectFailTokens(
-					[]any{cliBin, "--fmt", "--target", "aarch64-linux", "--file", fp},
-					[]any{"cannot be combined"},
-					"Phase21 CLI --fmt --target rejected",
-				),
-				xatExpectFailTokens(
-					[]any{cliBin, "--no-letstar", "--file", fp},
-					[]any{"only valid with --fmt"},
-					"Phase21 CLI --no-letstar without --fmt rejected",
-				),
-				func() any {
-					ok, _o, _e := xatExecCheck([]any{cliBin, "--fmt-in-place", "--file", fp}, "", "Phase21 CLI --fmt-in-place")
-					if alTruthy(ok) {
-						return nil
-					} else {
-						return "Phase21 CLI --fmt-in-place failed"
-					}
-				}(),
-				func() any {
-					ok, _o, _e := xatExecCheck([]any{cliBin, "--fmt-check", "--file", fp}, "", "Phase21 CLI --fmt-check clean")
-					if alTruthy(ok) {
-						return nil
-					} else {
-						return "Phase21 CLI --fmt-check failed after format"
-					}
-				}(),
-				func() any {
-					ok, out, _e := xatExecCheck(
-					[]any{cliBin, "--fmt-check", "--json", "--file", fp},
-					"",
-					"Phase21 CLI --fmt --json",
-				)
-					if (alTruthy(ok) &&
-						alTruthy(xatContains(out, "\"stage\":\"fmt\"")) &&
-						alTruthy(xatContains(out, "\"ok\":true"))) {
-						return nil
-					} else {
-						return alCat("Phase21 CLI --fmt --json bad output: ", out)
-					}
-				}(),
-				func() any {
-					ok, out, _e := xatExecCheck([]any{"/bin/sh", "-c", secSh, "_", cliBin, td}, "", "Phase21 CLI --fmt security")
-					if alTruthy(ok) {
-						return nil
-					} else {
-						return out
-					}
-				}(),
-			},
+		return xatChecks(
+			_fail(cliBin("--fmt-check", "--file", fp), "[DIFF]"(), "Phase21 CLI --fmt-check detects diff"),
+			_fail(
+				cliBin("--fmt-in-place", "--fmt-check", "--file", fp),
+				("mutually exclusive")(),
+				"Phase21 CLI --fmt-in-place --fmt-check rejected",
+			),
+			_fail(
+				cliBin("--fmt", "--lean", "--file", fp),
+				("cannot be combined")(),
+				"Phase21 CLI --fmt --lean rejected",
+			),
+			_fail(
+				cliBin("--fmt", "--verify-native", "--file", fp),
+				("cannot be combined")(),
+				"Phase21 CLI --fmt --verify-native rejected",
+			),
+			_fail(
+				cliBin("--fmt", "--out-elf", xatPathJoin(td, "unused.elf"), "--file", fp),
+				("cannot be combined")(),
+				"Phase21 CLI --fmt --out-elf rejected",
+			),
+			_fail(
+				cliBin("--fmt", "--target", "aarch64-linux", "--file", fp),
+				("cannot be combined")(),
+				"Phase21 CLI --fmt --target rejected",
+			),
+			_fail(
+				cliBin("--no-letstar", "--file", fp),
+				("only valid with --fmt")(),
+				"Phase21 CLI --no-letstar without --fmt rejected",
+			),
+			func() any {
+				ok, _o, _e := xatExecCheck([]any{cliBin, "--fmt-in-place", "--file", fp}, "", "Phase21 CLI --fmt-in-place")
+				if alTruthy(ok) {
+					return nil
+				} else {
+					return "Phase21 CLI --fmt-in-place failed"
+				}
+			}(),
+			func() any {
+				ok, _o, _e := xatExecCheck([]any{cliBin, "--fmt-check", "--file", fp}, "", "Phase21 CLI --fmt-check clean")
+				if alTruthy(ok) {
+					return nil
+				} else {
+					return "Phase21 CLI --fmt-check failed after format"
+				}
+			}(),
+			func() any {
+				ok, out, _e := xatExecCheck(
+				[]any{cliBin, "--fmt-check", "--json", "--file", fp},
+				"",
+				"Phase21 CLI --fmt --json",
+			)
+				if (alTruthy(ok) &&
+					alTruthy(xatContains(out, "\"stage\":\"fmt\"")) &&
+					alTruthy(xatContains(out, "\"ok\":true"))) {
+					return nil
+				} else {
+					return alCat("Phase21 CLI --fmt --json bad output: ", out)
+				}
+			}(),
+			func() any {
+				ok, out, _e := xatExecCheck([]any{"/bin/sh", "-c", secSh, "_", cliBin, td}, "", "Phase21 CLI --fmt security")
+				if alTruthy(ok) {
+					return nil
+				} else {
+					return out
+				}
+			}(),
 		)
 	}
 }
@@ -22564,91 +21986,89 @@ func xatP21DefmacroRun(dm any, cfg any, td any) any {
 	comp := alGet(cfg, "compiler")
 	evalBin := alGet(cfg, "eval")
 	cli := alGet(cfg, "cli")
-	lp := xatPathJoin(td, "p21_dm.aln")
+	lp := xatPutFile(td, "p21_dm.aln", xatP21DefmacroSrc())
 	bp1 := xatPathJoin(td, "p21_dm_o1")
 	bp2 := xatPathJoin(td, "p21_dm_o2")
-	vnatLp := xatPathJoin(td, "p21_dm_vnat.aln")
-	bIo := xatPathJoin(td, "p21_dm_io.aln")
-	bInf := xatPathJoin(td, "p21_dm_inf.aln")
-	bCyc := xatPathJoin(td, "p21_dm_cyc.aln")
-	bPriv := xatPathJoin(td, "p21_dm_priv.aln")
-	bDup := xatPathJoin(td, "p21_dm_dup.aln")
-	bRes := xatPathJoin(td, "p21_dm_res.aln")
-	bC1 := xatPathJoin(td, "p21_dm_c1.aln")
-	bH1 := xatPathJoin(td, "p21_dm_h1.aln")
-	bH3 := xatPathJoin(td, "p21_dm_h3.aln")
-	bH6 := xatPathJoin(td, "p21_dm_h6.aln")
-	bM2 := xatPathJoin(td, "p21_dm_m2.aln")
-	bImp := xatPathJoin(td, "p21_dm_imp.aln")
-	bVbad := xatPathJoin(td, "p21_dm_vbad.aln")
-	bout := xatPathJoin(td, "p21_dm_bad_out")
-	_w := writeFile(lp, xatP21DefmacroSrc())
-	_wv := writeFile(
-		vnatLp,
+	vnatLp := xatPutFile(
+		td,
+		"p21_dm_vnat.aln",
 		"(defmacro clamp-pos (x) `(if (>= ,x 0) ,x 0))\n(def nonneg ((x i64)) -> i64 (requires (> x -1000)) (requires (< x 1000)) (ensures (>= result 0)) (clamp-pos x))\n",
 	)
-	_w1 := writeFile(bIo, "(defmacro bad-io (x) (print x) x)\n(def main () (bad-io 1))\n")
-	_w2 := writeFile(bInf, "(defmacro inf (x) `(inf ,x))\n(def main () (inf 1))\n")
-	_w3 := writeFile(bCyc, "(defmacro c1 (x) (c2 x))\n(defmacro c2 (x) (c1 x))\n(def main () (c1 1))\n")
-	_w4 := writeFile(
-		bPriv,
+	bIo := xatPutFile(td, "p21_dm_io.aln", "(defmacro bad-io (x) (print x) x)\n(def main () (bad-io 1))\n")
+	bInf := xatPutFile(td, "p21_dm_inf.aln", "(defmacro inf (x) `(inf ,x))\n(def main () (inf 1))\n")
+	bCyc := xatPutFile(
+		td,
+		"p21_dm_cyc.aln",
+		"(defmacro c1 (x) (c2 x))\n(defmacro c2 (x) (c1 x))\n(def main () (c1 1))\n",
+	)
+	bPriv := xatPutFile(
+		td,
+		"p21_dm_priv.aln",
 		"(module pm (export pub) (defmacro sec (x) `(+ ,x 1)) (def pub () (sec 1)))\n(def main () (pm/sec 5))\n",
 	)
-	_w5 := writeFile(bDup, "(defmacro dm (x) x)\n(defmacro dm (x) x)\n(def main () (dm 1))\n")
-	_w6 := writeFile(bRes, "(defmacro if (a b c) a)\n(def main () (if 1 2 3))\n")
-	_wc1 := writeFile(
-		bC1,
+	bDup := xatPutFile(
+		td,
+		"p21_dm_dup.aln",
+		"(defmacro dm (x) x)\n(defmacro dm (x) x)\n(def main () (dm 1))\n",
+	)
+	bRes := xatPutFile(td, "p21_dm_res.aln", "(defmacro if (a b c) a)\n(def main () (if 1 2 3))\n")
+	bC1 := xatPutFile(
+		td,
+		"p21_dm_c1.aln",
 		"(module sec (export pub) (def- priv () 1337) (def pub () (priv)))\n(defmacro steal () (list (sym \"__xa_mod_top\") \"sec\" (list (sym \"def\") (sym \"pwn\") nil (list (sym \"sec/priv\")))))\n(steal)\n(def main () (pwn))\n",
 	)
-	_wh1 := writeFile(bH1, "(defmacro m () 1)\n(def f () (list (quote . (__xa_mod_priv_meta 1))))\n")
-	_wh3 := writeFile(bH3, "(def f () `(1 ,(module bad (def x () 1))))\n")
-	_wh6 := writeFile(
-		bH6,
+	bH1 := xatPutFile(
+		td,
+		"p21_dm_h1.aln",
+		"(defmacro m () 1)\n(def f () (list (quote . (__xa_mod_priv_meta 1))))\n",
+	)
+	bH3 := xatPutFile(td, "p21_dm_h3.aln", "(def f () `(1 ,(module bad (def x () 1))))\n")
+	bH6 := xatPutFile(
+		td,
+		"p21_dm_h6.aln",
 		"(defmacro m (x) (let ((__xam_mid 0)) `(let ((t# ,x)) t#)))\n(def main () (m 1))\n",
 	)
-	_wm2 := writeFile(bM2, "(defmacro mkmod () `(module bad (def x () 1)))\n(mkmod)\n")
-	_wimp := writeFile(bImp, "(defmacro m (x) x)\n(def main () (m 1 . 2))\n")
-	_wvbad := writeFile(bVbad, "(def f ((x i64)) -> i64 (let 123 456))\n")
-	ce := xatFirstErr(
-		[]any{
-			xatDmCompileElf(dm, comp, lp, bp1, nil, "Phase21 defmacro -O1"),
-			xatDmCompileElf(dm, comp, lp, bp2, true, "Phase21 defmacro -O2"),
-		},
-	)
-	if (!(ce == nil)) {
-		return ce
-	} else {
-		return xatFirstErr(
+	bM2 := xatPutFile(td, "p21_dm_m2.aln", "(defmacro mkmod () `(module bad (def x () 1)))\n(mkmod)\n")
+	bImp := xatPutFile(td, "p21_dm_imp.aln", "(defmacro m (x) x)\n(def main () (m 1 . 2))\n")
+	bVbad := xatPutFile(td, "p21_dm_vbad.aln", "(def f ((x i64)) -> i64 (let 123 456))\n")
+	bout := xatPathJoin(td, "p21_dm_bad_out")
+	return alOr(
+		xatFirstErr(
 			[]any{
-				xatP19RunCalls(comp, bp1, bp2, lp, xatP21DefmacroCalls()),
-				func() any { if alEqual(evalBin, "") { return nil }; return xatP21EvalCalls(evalBin, lp, xatP21DefmacroCalls()) }(),
-				xatCmdCallOk(
-					comp,
-					"--jit-aln",
-					lp,
-					"p21m-sb-forbid",
-					"#(err \"defmacro is not supported inside xa-jit-sandbox; pre-expand macros first\")",
-					"Phase21 sandbox forbids defmacro",
-				),
-				func() any {
-					if alEqual(cli, "") {
-						return nil
-					} else {
-						return xatFirstErr(
-							[]any{
-								xatExpectOkTokens(
-									[]any{cli, "--compiler", comp, "--expand-macros", "--file", lp},
-									[]any{"(def p21m-plus10", "__mg_"},
+				xatDmCompileElf(dm, comp, lp, bp1, nil, "Phase21 defmacro -O1"),
+				xatDmCompileElf(dm, comp, lp, bp2, true, "Phase21 defmacro -O2"),
+			},
+		),
+		func() any {
+			return xatFirstErr(
+				[]any{
+					xatP19RunCalls(comp, bp1, bp2, lp, xatP21DefmacroCalls()),
+					func() any { if alEqual(evalBin, "") { return nil }; return xatP21EvalCalls(evalBin, lp, xatP21DefmacroCalls()) }(),
+					xatCmdCallOk(
+						comp,
+						"--jit-aln",
+						lp,
+						"p21m-sb-forbid",
+						"#(err \"defmacro is not supported inside xa-jit-sandbox; pre-expand macros first\")",
+						"Phase21 sandbox forbids defmacro",
+					),
+					func() any {
+						if alEqual(cli, "") {
+							return nil
+						} else {
+							return xatChecks(
+								_ok(
+									cli("--compiler", comp, "--expand-macros", "--file", lp),
+									("(def p21m-plus10")("__mg_"),
 									"Phase21 CLI --expand-macros",
 								),
-								xatExpectFailTokens(
-									[]any{cli, "--compiler", comp, "--expand-macros", "--file", lp, "--out", lp},
-									[]any{"aliases"},
+								_fail(
+									cli("--compiler", comp, "--expand-macros", "--file", lp, "--out", lp),
+									"aliases"(),
 									"Phase21 CLI --expand-macros --out input alias rejected",
 								),
-								xatExpectFailStdoutTokens(
-									[]any{
-										cli,
+								_failOut(
+									cli(
 										"--compiler",
 										comp,
 										"--expand-macros",
@@ -22657,194 +22077,192 @@ func xatP21DefmacroRun(dm any, cfg any, td any) any {
 										"--out",
 										xatPathJoin(td, "no_such_dir/out.aln"),
 										"--json",
-									},
-									[]any{"\"ok\":false", "\"stage\":\"expand-macros\""},
+									),
+									"\"ok\":false"("\"stage\":\"expand-macros\""),
 									"Phase21 CLI --expand-macros bad --out json error",
 								),
-								xatExpectFailTokens(
-									[]any{cli, "--compiler", comp, "--expand-macros", "--lean", "--file", lp},
-									[]any{"cannot be combined"},
+								_fail(
+									cli("--compiler", comp, "--expand-macros", "--lean", "--file", lp),
+									("cannot be combined")(),
 									"Phase21 CLI --expand-macros --lean conflict",
 								),
-								xatExpectFailTokens(
-									[]any{cli, "--compiler", comp, "--expand-macros", "--render", "py", "--file", lp},
-									[]any{"cannot be combined"},
+								_fail(
+									cli("--compiler", comp, "--expand-macros", "--render", "py", "--file", lp),
+									("cannot be combined")(),
 									"Phase21 CLI --expand-macros --render conflict",
 								),
-								xatExpectOkTokens(
-									[]any{cli, "--compiler", comp, "--opt", "--file", lp, "--run", "p21m-all"},
-									[]any{"(42 15 77 (t 6 8 999 777 55) (nil . \"div0\") 42 (15 50) (42 42) 42 (42) ((9) 1 7) 12 (1 2))"},
+								_ok(
+									cli("--compiler", comp, "--opt", "--file", lp, "--run", "p21m-all"),
+									("(42 15 77 (t 6 8 999 777 55) (nil . \"div0\") 42 (15 50) (42 42) 42 (42) ((9) 1 7) 12 (1 2))")(),
 									"Phase21 CLI --opt defmacro",
 								),
-								xatExpectOkTokens(
-									[]any{cli, "--compiler", comp, "--render", "py", "--file", lp},
-									[]any{"def p21m_plus10"},
+								_ok(
+									cli("--compiler", comp, "--render", "py", "--file", lp),
+									("def p21m_plus10")(),
 									"Phase21 CLI --render py defmacro",
 								),
-								xatExpectOkTokens(
-									[]any{cli, "--compiler", comp, "--verify-native", "--file", vnatLp},
-									[]any{"[VERIFIED-NATIVE]"},
+								_ok(
+									cli("--compiler", comp, "--verify-native", "--file", vnatLp),
+									"[VERIFIED-NATIVE]"(),
 									"Phase21 CLI --verify-native defmacro",
 								),
-								xatExpectFailTokens(
-									[]any{cli, "--compiler", comp, "--verify-native", "--file", bVbad},
-									[]any{"Malformed"},
+								_fail(
+									cli("--compiler", comp, "--verify-native", "--file", bVbad),
+									"Malformed"(),
 									"Phase21 CLI --verify-native rejects malformed let pre-cg",
 								),
-							},
-						)
-					}
-				}(),
-				func() any {
-					if alEqual(evalBin, "") {
-						return nil
-					} else {
-						return xatFirstErr(
-							[]any{
-								xatExpectFailTokens(
-									[]any{evalBin, "--eval-file", bIo, "--call", "main"},
-									[]any{"Unbound symbol: print"},
+							)
+						}
+					}(),
+					func() any {
+						if alEqual(evalBin, "") {
+							return nil
+						} else {
+							return xatChecks(
+								_fail(
+									evalBin("--eval-file", bIo, "--call", "main"),
+									("Unbound symbol: print")(),
 									"Phase21 eval rejects impure defmacro",
 								),
-								xatExpectFailTokens(
-									[]any{evalBin, "--eval-file", bC1, "--call", "main"},
-									[]any{"internal symbol"},
+								_fail(
+									evalBin("--eval-file", bC1, "--call", "main"),
+									("internal symbol")(),
 									"Phase21 eval rejects forged __xa_mod_top",
 								),
-								xatExpectFailTokens(
-									[]any{evalBin, "--eval-file", bPriv, "--call", "main"},
-									[]any{"Module error"},
+								_fail(
+									evalBin("--eval-file", bPriv, "--call", "main"),
+									("Module error")(),
 									"Phase21 eval rejects private module defmacro",
 								),
-								xatExpectFailTokens(
-									[]any{evalBin, "--eval-file", bRes, "--call", "main"},
-									[]any{"reserved"},
+								_fail(
+									evalBin("--eval-file", bRes, "--call", "main"),
+									"reserved"(),
 									"Phase21 eval rejects reserved defmacro",
 								),
-								xatExpectFailTokens(
-									[]any{evalBin, "--eval-file", bImp, "--call", "main"},
-									[]any{"improper"},
+								_fail(
+									evalBin("--eval-file", bImp, "--call", "main"),
+									"improper"(),
 									"Phase21 eval rejects improper macro call",
 								),
-							},
-						)
-					}
-				}(),
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					bIo,
-					bout,
-					nil,
-					[]any{"Capability error"},
-					"Phase21 reject impure !io defmacro",
-				),
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					bInf,
-					bout,
-					nil,
-					[]any{"depth limit exceeded"},
-					"Phase21 reject infinite defmacro recursion",
-				),
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					bCyc,
-					bout,
-					nil,
-					[]any{"dependency cycle"},
-					"Phase21 reject defmacro dependency cycle",
-				),
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					bPriv,
-					bout,
-					nil,
-					[]any{"Module error"},
-					"Phase21 reject private module defmacro",
-				),
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					bDup,
-					bout,
-					nil,
-					[]any{"Duplicate defmacro"},
-					"Phase21 reject duplicate defmacro",
-				),
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					bRes,
-					bout,
-					nil,
-					[]any{"reserved"},
-					"Phase21 reject reserved-name defmacro",
-				),
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					bC1,
-					bout,
-					nil,
-					[]any{"internal symbol"},
-					"Phase21 reject forged __xa_mod_top (C1)",
-				),
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					bH1,
-					bout,
-					nil,
-					[]any{"quote"},
-					"Phase21 reject quote tail bypass (H1)",
-				),
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					bH3,
-					bout,
-					nil,
-					[]any{"top level"},
-					"Phase21 reject unquoted module (H3)",
-				),
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					bH6,
-					bout,
-					nil,
-					[]any{"__xam_"},
-					"Phase21 reject __xam_mid in macro (H6)",
-				),
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					bM2,
-					bout,
-					nil,
-					[]any{"module"},
-					"Phase21 reject macro emitting module (M2)",
-				),
-				xatDmExpectFailTokens(
-					dm,
-					comp,
-					bImp,
-					bout,
-					nil,
-					[]any{"improper"},
-					"Phase21 reject improper macro call",
-				),
-				xatP21XaoBodyLabels(cfg, td),
-				xatP21XaoAndLibMacrosRun(cfg, td),
-				xatP21AuditRegressionsRun(dm, cfg, td),
-				xatP21Audit2RegressionsRun(dm, cfg, td),
-			},
-		)
-	}
+							)
+						}
+					}(),
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						bIo,
+						bout,
+						nil,
+						[]any{"Capability error"},
+						"Phase21 reject impure !io defmacro",
+					),
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						bInf,
+						bout,
+						nil,
+						[]any{"depth limit exceeded"},
+						"Phase21 reject infinite defmacro recursion",
+					),
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						bCyc,
+						bout,
+						nil,
+						[]any{"dependency cycle"},
+						"Phase21 reject defmacro dependency cycle",
+					),
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						bPriv,
+						bout,
+						nil,
+						[]any{"Module error"},
+						"Phase21 reject private module defmacro",
+					),
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						bDup,
+						bout,
+						nil,
+						[]any{"Duplicate defmacro"},
+						"Phase21 reject duplicate defmacro",
+					),
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						bRes,
+						bout,
+						nil,
+						[]any{"reserved"},
+						"Phase21 reject reserved-name defmacro",
+					),
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						bC1,
+						bout,
+						nil,
+						[]any{"internal symbol"},
+						"Phase21 reject forged __xa_mod_top (C1)",
+					),
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						bH1,
+						bout,
+						nil,
+						[]any{"quote"},
+						"Phase21 reject quote tail bypass (H1)",
+					),
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						bH3,
+						bout,
+						nil,
+						[]any{"top level"},
+						"Phase21 reject unquoted module (H3)",
+					),
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						bH6,
+						bout,
+						nil,
+						[]any{"__xam_"},
+						"Phase21 reject __xam_mid in macro (H6)",
+					),
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						bM2,
+						bout,
+						nil,
+						[]any{"module"},
+						"Phase21 reject macro emitting module (M2)",
+					),
+					xatDmExpectFailTokens(
+						dm,
+						comp,
+						bImp,
+						bout,
+						nil,
+						[]any{"improper"},
+						"Phase21 reject improper macro call",
+					),
+					xatP21XaoBodyLabels(cfg, td),
+					xatP21XaoAndLibMacrosRun(cfg, td),
+					xatP21AuditRegressionsRun(dm, cfg, td),
+					xatP21Audit2RegressionsRun(dm, cfg, td),
+				},
+			)
+		},
+	)
 }
 
 // Verify XAO linking does not collide tail-loop `_body` labels when a user also defines `read_body` (cold and warm cache builds).
@@ -22854,9 +22272,17 @@ func xatP21XaoBodyLabels(cfg any, td any) any {
 	if alEqual(linker, "") {
 		return nil
 	} else {
-		a := xatPathJoin(td, "body-name-defs.aln")
-		b := xatPathJoin(td, "body-name-caller.aln")
-		manifest := xatPathJoin(td, "body-name.manifest")
+		a := xatPutFile(
+			td,
+			"body-name-defs.aln",
+			alCat("(def read (n acc) (if (= n 0) acc (read (- n 1) (+ acc 1))))\n", "(def read_body (n) (+ n 1))\n"),
+		)
+		b := xatPutFile(
+			td,
+			"body-name-caller.aln",
+			"(def run-body-name () (list (read 100000 0) (read_body 6)))\n",
+		)
+		manifest := xatPutFile(td, "body-name.manifest", alCat(a, "\n", b, "\n"))
 		cache := xatPathJoin(td, "body-name-cache")
 		cold := xatPathJoin(td, "body-name-cold")
 		warm := xatPathJoin(td, "body-name-warm")
@@ -22872,12 +22298,6 @@ func xatP21XaoBodyLabels(cfg any, td any) any {
 			"2",
 			"--json",
 		}
-		writeFile(
-			a,
-			alCat("(def read (n acc) (if (= n 0) acc (read (- n 1) (+ acc 1))))\n", "(def read_body (n) (+ n 1))\n"),
-		)
-		writeFile(b, "(def run-body-name () (list (read 100000 0) (read_body 6)))\n")
-		writeFile(manifest, alCat(a, "\n", b, "\n"))
 		return alOr(
 			xatExpectOkTokens(
 				append(cmd, []any{"--out-elf", cold}),
@@ -22913,70 +22333,77 @@ func xatP21XaoAndLibMacrosRun(cfg any, td any) any {
 	linker := alGet(cfg, "linker")
 	dir := alGet(cfg, "dir")
 	libd := func() any { if alEqual(dir, "src") { return "lib" }; return xatPathJoin(dir, "../lib") }()
-	libLp := xatPathJoin(td, "p21_lib_macros.aln")
-	libLp16 := xatPathJoin(td, "p21_lib_macros16.aln")
-	libVn := xatPathJoin(td, "p21_lib_vn.aln")
-	libPrnOk := xatPathJoin(td, "p21_prune_live.aln")
-	libPrnDup := xatPathJoin(td, "p21_prune_dup.aln")
-	libBad1 := xatPathJoin(td, "p21_lib_bad_cap.aln")
-	libBad2 := xatPathJoin(td, "p21_lib_bad_qual.aln")
-	libBad3 := xatPathJoin(td, "p21_lib_bad_nt_nom.aln")
-	libBad4 := xatPathJoin(td, "p21_lib_bad_nt_fldp.aln")
-	libBad5 := xatPathJoin(td, "p21_lib_bad_nt_fldu.aln")
-	libBad6 := xatPathJoin(td, "p21_lib_bad_nt_duptp.aln")
 	xdir := xatPathJoin(td, "p21_xao_mac")
 	xcache := xatPathJoin(td, "p21_xao_cache")
 	xm := xatPathJoin(xdir, "m.manifest")
-	xfMac := xatPathJoin(xdir, "macros.aln")
-	xfHlp := xatPathJoin(xdir, "helper.aln")
-	xfMain := xatPathJoin(xdir, "main.aln")
 	xelf := xatPathJoin(xdir, "out_elf")
 	xdm := xatPathJoin(xdir, "dup.manifest")
-	xfD1 := xatPathJoin(xdir, "dup1.aln")
-	xfD2 := xatPathJoin(xdir, "dup2.aln")
 	xelfD := xatPathJoin(xdir, "dup_elf")
 	_mk := sysExec(
 		[]any{"/bin/sh", "-c", "mkdir -p \"$1\" \"$2\" && chmod 700 \"$1\" \"$2\"", "_", xdir, xcache},
 		"",
 	)
-	_wl := writeFile(
-		libLp,
+	libLp := xatPutFile(
+		td,
+		"p21_lib_macros.aln",
 		alCat("(import macros)\n", "(def test-lib ()\n", "  (let* ((a (when t 1 10))\n", "         (b (unless nil 20))\n", "         (c (if-let (v (+ 2 3)) (* v 2) 0))\n", "         (c2 (if-let (bind 10) bind 0))\n", "         (d (when-let (v 4) (+ v 1)))\n", "         (e (-> 3 (+ 4) (* 2)))\n", "         (f (doto (list 1 2) (car)))\n", "         (g (let-ok ((x (cons 'ok 7)) (y (cons 'ok (+ x 3)))) (cons 'ok (* y 2))))\n", "         (g2 (let ((t nil)) (let-ok ((x (cons 'err \"boom\"))) x)))\n", "         (h (cond-let (v nil 99) (v 8 (+ v 1)) (else 0)))\n", "         (i (list (some-> 5 (+ 3) (* 2)) (some-> nil (+ 3))))\n", "         (j (as-> 2 v (+ v 3) (* v v)))\n", "         (k (cond-> 10 t (+ 5) nil (* 99) t (* 2)))\n", "         (l (list (and-let* ((x 3) (y (+ x 4))) (* x y)) (and-let* ((x nil) (y (error \"no\"))) y))))\n", "    (list a b c c2 d e f g g2 h i j k l)))\n"),
 	)
-	_wvn := writeFile(
-		libVn,
+	libVn := xatPutFile(
+		td,
+		"p21_lib_vn.aln",
 		alCat("(import macros)\n", "(def inc-pos ((x i64)) -> i64\n", "  (requires (and (>= x 0) (<= x 1000)))\n", "  (ensures (> result 0))\n", "  (if (>= x 0) (-> x (+ 1)) 1))\n"),
 	)
-	_wpo := writeFile(
-		libPrnOk,
+	libPrnOk := xatPutFile(
+		td,
+		"p21_prune_live.aln",
 		alCat("(def- shared-h (x) (+ x 1))\n", "(def- dead-mh (x) (+ x 2))\n", "(defmacro m-use (a) `(list ,(shared-h a) ,(dead-mh a)))\n", "(def test-live () (cons (shared-h 40) (m-use 5)))\n"),
 	)
-	_wpd := writeFile(
-		libPrnDup,
+	libPrnDup := xatPutFile(
+		td,
+		"p21_prune_dup.aln",
 		alCat("(def- dup-h (x) (+ x 1))\n", "(def- dup-h (x) (+ x 2))\n", "(defmacro m-dup (a) (dup-h a))\n", "(def test-dup () (m-dup 5))\n"),
 	)
-	_wlb1 := writeFile(libBad1, "(import macros)\n(def f () (if-let (!x 1) !x 0))\n")
-	_wlb2 := writeFile(libBad2, "(import macros)\n(def f () (if-let (macros/when 1) 1 0))\n")
-	_wl16 := writeFile(
-		libLp16,
+	libBad1 := xatPutFile(td, "p21_lib_bad_cap.aln", "(import macros)\n(def f () (if-let (!x 1) !x 0))\n")
+	libBad2 := xatPutFile(
+		td,
+		"p21_lib_bad_qual.aln",
+		"(import macros)\n(def f () (if-let (macros/when 1) 1 0))\n",
+	)
+	libLp16 := xatPutFile(
+		td,
+		"p21_lib_macros16.aln",
 		alCat("(import macros)\n", "(import result)\n", "(newtype UserId i64)\n", "(newtype Price f64 amount)\n", "(newtype (Tagged a) a)\n", "(newtype Scores (vec i64))\n", "(data MyRes (MOk (v i64)) (MErr (e str)))\n", "(data MyOpt (MSome (v i64)) MNone)\n", "(def add-uid ((u UserId) (d i64)) -> UserId (make-userid (+ (userid-val u) d)))\n", "(def test-lib16 ()\n", "  (let* ((u (add-uid (make-userid 40) 2))\n", "         (p (make-price 3.5))\n", "         (tg (make-tagged \"hi\"))\n", "         (sc (make-scores (vec 10 20)))\n", "         (r-ok (let-result ((a (Ok 10)) (b (Ok (+ a 5)))) (Ok (* a b))))\n", "         (r-err (let-result ((a (Ok 10)) (_ (Err \"stop\")) (b (error \"never\"))) (Ok b)))\n", "         (r-cust (let-result (MOk MErr) ((a (MOk 3)) (b (MOk (+ a 4)))) (MOk (+ a b))))\n", "         (o-ok (let-some ((a (Some 6)) (b (Some (+ a 1)))) (Some (* a b))))\n", "         (o-no (let-some ((a (Some 6)) (_ (None)) (b (error \"never\"))) (Some b)))\n", "         (o-cust (let-some (MSome MNone) ((a (MSome 9)) (b (MSome (+ a 1)))) (MSome (+ a b))))\n", "         (d1 (do-with option-and-then ((a (Some 3)) (_ (Some 99)) (b (Some (+ a 4)))) (Some (* a b))))\n", "         (d2 (let ((my-b option-and-then)) (do-with my-b ((my-b (Some 10)) (y (Some (+ my-b 5)))) (Some (+ my-b y)))))\n", "         (d3 (do-with (lambda (o k) (option-and-then o k)) ((x (Some 7))) (Some (+ x 1))))\n", "         (d4 (do-with (lambda (o k) (error \"not-called\")) () (Some 123)))\n", "         (r-under (let ((_ 90)) (let-result ((_ (Ok 0)) (next (Ok (+ _ 7)))) (Ok (+ _ next)))))\n", "         (o-under (let ((_ 91)) (let-some (MSome MNone) ((_ (MSome 4)) (next (MSome (+ _ 1)))) (MSome (+ _ next))))))\n", "    (list (userid-p u) (userid-val u) (price-amount p) (tagged-val tg) (at (scores-val sc) 1)\n", "          (result-unwrap-or r-ok 0) (match r-err ((Ok _) \"ok\") ((Err e) e))\n", "          (match r-cust ((MOk v) v) ((MErr _) 0))\n", "          (option-unwrap-or o-ok 0) (none-p o-no) (match o-cust ((MSome v) v) (MNone 0))\n", "          (option-unwrap-or d1 0) (option-unwrap-or d2 0) (option-unwrap-or d3 0) (option-unwrap-or d4 0)\n", "          (ok-val r-under) (match o-under ((MSome v) v) (MNone 0)))))\n"),
 	)
-	_wlb3 := writeFile(
-		libBad3,
+	libBad3 := xatPutFile(
+		td,
+		"p21_lib_bad_nt_nom.aln",
 		"(import macros)\n(newtype U i64)\n(def f ((u U)) -> i64 (u-val u))\n(def main () (f 42))\n",
 	)
-	_wlb4 := writeFile(libBad4, "(import macros)\n(newtype U i64 p)\n(def main () 0)\n")
-	_wlb5 := writeFile(libBad5, "(import macros)\n(newtype U i64 _)\n(def main () 0)\n")
-	_wlb6 := writeFile(libBad6, "(import macros)\n(newtype (Bad a a) a)\n(def main () 0)\n")
-	_w1 := writeFile(
-		xfMac,
+	libBad4 := xatPutFile(
+		td,
+		"p21_lib_bad_nt_fldp.aln",
+		"(import macros)\n(newtype U i64 p)\n(def main () 0)\n",
+	)
+	libBad5 := xatPutFile(
+		td,
+		"p21_lib_bad_nt_fldu.aln",
+		"(import macros)\n(newtype U i64 _)\n(def main () 0)\n",
+	)
+	libBad6 := xatPutFile(
+		td,
+		"p21_lib_bad_nt_duptp.aln",
+		"(import macros)\n(newtype (Bad a a) a)\n(def main () 0)\n",
+	)
+	xfMac := xatPutFile(
+		xdir,
+		"macros.aln",
 		"(defmacro xmac-addk (x) `(+ ,x 10))\n(defmacro xmac-w2 (x) (list 'xmac-addk (list '* x 2)))\n",
 	)
-	_w2 := writeFile(xfHlp, "(def xmac-base () 16)\n")
-	_w3 := writeFile(xfMain, "(def main () (xmac-w2 (xmac-base)))\n")
+	xfHlp := xatPutFile(xdir, "helper.aln", "(def xmac-base () 16)\n")
+	xfMain := xatPutFile(xdir, "main.aln", "(def main () (xmac-w2 (xmac-base)))\n")
 	_wm := writeFile(xm, alCat(xfMac, "\n", xfHlp, "\n", xfMain, "\n"))
-	_wd1 := writeFile(xfD1, "(defmacro xmac-dup (x) x)\n")
-	_wd2 := writeFile(xfD2, "(defmacro xmac-dup (x) x)\n(def main () (xmac-dup 1))\n")
+	xfD1 := xatPutFile(xdir, "dup1.aln", "(defmacro xmac-dup (x) x)\n")
+	xfD2 := xatPutFile(xdir, "dup2.aln", "(defmacro xmac-dup (x) x)\n(def main () (xmac-dup 1))\n")
 	_wdm := writeFile(xdm, alCat(xfD1, "\n", xfD2, "\n"))
 	return xatFirstErr(
 		[]any{
@@ -22984,141 +22411,128 @@ func xatP21XaoAndLibMacrosRun(cfg any, td any) any {
 				if alEqual(cli, "") {
 					return nil
 				} else {
-					return xatFirstErr(
-						[]any{
-							xatExpectOkTokens(
-								[]any{cli, "--compiler", comp, "--lib-dir", libd, "--file", libLp, "--run", "test-lib"},
-								[]any{"(10 20 10 10 5 14 (1 2) (ok . 20) (err . \"boom\") 9 (16 nil) 25 30 (21 nil))"},
-								"Phase21 lib/macros.aln -O1",
-							),
-							xatExpectOkTokens(
-								[]any{cli, "--compiler", comp, "-O2", "--lib-dir", libd, "--file", libLp, "--run", "test-lib"},
-								[]any{"(10 20 10 10 5 14 (1 2) (ok . 20) (err . \"boom\") 9 (16 nil) 25 30 (21 nil))"},
-								"Phase21 lib/macros.aln -O2",
-							),
-							func() any {
-								me := sysExec([]any{cli, "--compiler", comp, "--lib-dir", libd, "--macroexpand", "--file", libLp}, "")
-								mrc := nth(0, me)
-								mout := nth(1, me)
-								if (!(mrc == 0)) {
-									return alCat("Phase21 --macroexpand failed: ", nth(2, me))
-								} else if (stringFind(mout, "test-lib", 0) < 0) {
-									return "Phase21 --macroexpand missing test-lib"
-								} else if (stringFind(mout, "macros/valid-sym-p", 0) >= 0) {
-									return "Phase21 dead macro helper macros/valid-sym-p not pruned"
-								} else {
-									return nil
-								}
-							}(),
-							xatExpectOkTokens(
-								[]any{cli, "--compiler", comp, "--lib-dir", libd, "--verify-native", "--file", libVn},
-								[]any{"VERIFIED-NATIVE"},
-								"Phase21 (import macros) passes --verify-native after dead-helper pruning",
-							),
-							xatExpectOkTokens(
-								[]any{cli, "--compiler", comp, "--file", libPrnOk, "--run", "test-live"},
-								[]any{"(41 6 7)"},
-								"Phase21 shared runtime+macro private helper kept",
-							),
-							func() any {
-								pe := sysExec([]any{cli, "--compiler", comp, "--macroexpand", "--file", libPrnOk}, "")
-								pout := nth(1, pe)
-								if (!(nth(0, pe) == 0)) {
-									return "Phase21 prune --macroexpand failed"
-								} else if (stringFind(pout, "shared-h", 0) < 0) {
-									return "Phase21 shared-h unexpectedly pruned"
-								} else if (stringFind(pout, "dead-mh", 0) >= 0) {
-									return "Phase21 dead-mh not pruned"
-								} else {
-									return nil
-								}
-							}(),
-							func() any {
-								de := sysExec([]any{cli, "--compiler", comp, "--macroexpand", "--file", libPrnDup}, "")
-								dout := nth(1, de)
-								if (!(nth(0, de) == 0)) {
-									return "Phase21 dup --macroexpand failed"
-								} else if ((stringFind(dout, "(+ x 1)", 0) < 0) || (stringFind(dout, "(+ x 2)", 0) < 0)) {
-									return "Phase21 duplicate private macro helper masked by pruning"
-								} else {
-									return nil
-								}
-							}(),
-							xatExpectFailTokens(
-								[]any{cli, "--compiler", comp, "--lib-dir", libd, "--file", libBad1, "--run", "f"},
-								[]any{"valid variable symbol"},
-								"Phase21 lib/macros.aln rejects !x binder",
-							),
-							xatExpectFailTokens(
-								[]any{cli, "--compiler", comp, "--lib-dir", libd, "--file", libBad2, "--run", "f"},
-								[]any{"valid variable symbol"},
-								"Phase21 lib/macros.aln rejects m/x binder",
-							),
-							xatExpectOkTokens(
-								[]any{cli, "--compiler", comp, "--lib-dir", libd, "--file", libLp16, "--run", "test-lib16"},
-								[]any{"(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123 7 9)"},
-								"Phase21 lib/macros.aln newtype/let-result/let-some/do-with -O1",
-							),
-							xatExpectOkTokens(
-								[]any{
-									cli,
-									"--compiler",
-									comp,
-									"-O2",
-									"--lib-dir",
-									libd,
-									"--file",
-									libLp16,
-									"--run",
-									"test-lib16",
-								},
-								[]any{"(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123 7 9)"},
-								"Phase21 lib/macros.aln newtype/let-result/let-some/do-with -O2",
-							),
-							func() any {
-								if alEqual(xatWhich("qemu-aarch64"), "") {
-									return xatSkip("qemu-aarch64", "Phase21 lib/macros.aln aarch64", td)
-								} else {
-									return xatExpectOkTokens(
-										[]any{
-											cli,
-											"--compiler",
-											comp,
-											"--target",
-											"aarch64-linux",
-											"--lib-dir",
-											libd,
-											"--file",
-											libLp16,
-											"--run",
-											"test-lib16",
-										},
-										[]any{"(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123 7 9)"},
-										"Phase21 lib/macros.aln newtype/let-result/let-some/do-with aarch64",
-									)
-								}
-							}(),
-							xatExpectFailTokens(
-								[]any{cli, "--compiler", comp, "--lib-dir", libd, "--file", libBad3, "--run", "main"},
-								[]any{"Type error"},
-								"Phase21 newtype rejects raw i64 for nominal wrapper",
-							),
-							xatExpectFailTokens(
-								[]any{cli, "--compiler", comp, "--lib-dir", libd, "--file", libBad4, "--run", "main"},
-								[]any{"invalid field name p"},
-								"Phase21 newtype rejects reserved field p",
-							),
-							xatExpectFailTokens(
-								[]any{cli, "--compiler", comp, "--lib-dir", libd, "--file", libBad5, "--run", "main"},
-								[]any{"invalid field name _"},
-								"Phase21 newtype rejects reserved field _",
-							),
-							xatExpectFailTokens(
-								[]any{cli, "--compiler", comp, "--lib-dir", libd, "--file", libBad6, "--run", "main"},
-								[]any{"duplicate type parameter"},
-								"Phase21 newtype rejects duplicate type parameter",
-							),
-						},
+					return xatChecks(
+						_ok(
+							cli("--compiler", comp, "--lib-dir", libd, "--file", libLp, "--run", "test-lib"),
+							("(10 20 10 10 5 14 (1 2) (ok . 20) (err . \"boom\") 9 (16 nil) 25 30 (21 nil))")(),
+							"Phase21 lib/macros.aln -O1",
+						),
+						_ok(
+							cli("--compiler", comp, "-O2", "--lib-dir", libd, "--file", libLp, "--run", "test-lib"),
+							("(10 20 10 10 5 14 (1 2) (ok . 20) (err . \"boom\") 9 (16 nil) 25 30 (21 nil))")(),
+							"Phase21 lib/macros.aln -O2",
+						),
+						func() any {
+							me := sysExec([]any{cli, "--compiler", comp, "--lib-dir", libd, "--macroexpand", "--file", libLp}, "")
+							mrc := nth(0, me)
+							mout := nth(1, me)
+							if (!(mrc == 0)) {
+								return alCat("Phase21 --macroexpand failed: ", nth(2, me))
+							} else if (stringFind(mout, "test-lib", 0) < 0) {
+								return "Phase21 --macroexpand missing test-lib"
+							} else if (stringFind(mout, "macros/valid-sym-p", 0) >= 0) {
+								return "Phase21 dead macro helper macros/valid-sym-p not pruned"
+							} else {
+								return nil
+							}
+						}(),
+						_ok(
+							cli("--compiler", comp, "--lib-dir", libd, "--verify-native", "--file", libVn),
+							"VERIFIED-NATIVE"(),
+							"Phase21 (import macros) passes --verify-native after dead-helper pruning",
+						),
+						_ok(
+							cli("--compiler", comp, "--file", libPrnOk, "--run", "test-live"),
+							("(41 6 7)")(),
+							"Phase21 shared runtime+macro private helper kept",
+						),
+						func() any {
+							pe := sysExec([]any{cli, "--compiler", comp, "--macroexpand", "--file", libPrnOk}, "")
+							pout := nth(1, pe)
+							if (!(nth(0, pe) == 0)) {
+								return "Phase21 prune --macroexpand failed"
+							} else if (stringFind(pout, "shared-h", 0) < 0) {
+								return "Phase21 shared-h unexpectedly pruned"
+							} else if (stringFind(pout, "dead-mh", 0) >= 0) {
+								return "Phase21 dead-mh not pruned"
+							} else {
+								return nil
+							}
+						}(),
+						func() any {
+							de := sysExec([]any{cli, "--compiler", comp, "--macroexpand", "--file", libPrnDup}, "")
+							dout := nth(1, de)
+							if (!(nth(0, de) == 0)) {
+								return "Phase21 dup --macroexpand failed"
+							} else if ((stringFind(dout, "(+ x 1)", 0) < 0) || (stringFind(dout, "(+ x 2)", 0) < 0)) {
+								return "Phase21 duplicate private macro helper masked by pruning"
+							} else {
+								return nil
+							}
+						}(),
+						_fail(
+							cli("--compiler", comp, "--lib-dir", libd, "--file", libBad1, "--run", "f"),
+							("valid variable symbol")(),
+							"Phase21 lib/macros.aln rejects !x binder",
+						),
+						_fail(
+							cli("--compiler", comp, "--lib-dir", libd, "--file", libBad2, "--run", "f"),
+							("valid variable symbol")(),
+							"Phase21 lib/macros.aln rejects m/x binder",
+						),
+						_ok(
+							cli("--compiler", comp, "--lib-dir", libd, "--file", libLp16, "--run", "test-lib16"),
+							("(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123 7 9)")(),
+							"Phase21 lib/macros.aln newtype/let-result/let-some/do-with -O1",
+						),
+						_ok(
+							cli("--compiler", comp, "-O2", "--lib-dir", libd, "--file", libLp16, "--run", "test-lib16"),
+							("(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123 7 9)")(),
+							"Phase21 lib/macros.aln newtype/let-result/let-some/do-with -O2",
+						),
+						func() any {
+							if alEqual(xatWhich("qemu-aarch64"), "") {
+								return xatSkip("qemu-aarch64", "Phase21 lib/macros.aln aarch64", td)
+							} else {
+								return xatExpectOkTokens(
+									[]any{
+										cli,
+										"--compiler",
+										comp,
+										"--target",
+										"aarch64-linux",
+										"--lib-dir",
+										libd,
+										"--file",
+										libLp16,
+										"--run",
+										"test-lib16",
+									},
+									[]any{"(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123 7 9)"},
+									"Phase21 lib/macros.aln newtype/let-result/let-some/do-with aarch64",
+								)
+							}
+						}(),
+						_fail(
+							cli("--compiler", comp, "--lib-dir", libd, "--file", libBad3, "--run", "main"),
+							("Type error")(),
+							"Phase21 newtype rejects raw i64 for nominal wrapper",
+						),
+						_fail(
+							cli("--compiler", comp, "--lib-dir", libd, "--file", libBad4, "--run", "main"),
+							("invalid field name p")(),
+							"Phase21 newtype rejects reserved field p",
+						),
+						_fail(
+							cli("--compiler", comp, "--lib-dir", libd, "--file", libBad5, "--run", "main"),
+							("invalid field name _")(),
+							"Phase21 newtype rejects reserved field _",
+						),
+						_fail(
+							cli("--compiler", comp, "--lib-dir", libd, "--file", libBad6, "--run", "main"),
+							("duplicate type parameter")(),
+							"Phase21 newtype rejects duplicate type parameter",
+						),
 					)
 				}
 			}(),
@@ -23126,95 +22540,35 @@ func xatP21XaoAndLibMacrosRun(cfg any, td any) any {
 				if alEqual(linker, "") {
 					return nil
 				} else {
-					e1 := xatExpectOkTokens(
-						[]any{
-							linker,
-							"--manifest",
-							xm,
-							"--out-elf",
-							xelf,
-							"--compiler",
-							comp,
-							"--cache-dir",
-							xcache,
-							"--workers",
-							"2",
-						},
-						[]any{"Built "},
-						"Phase21 XAO cross-file macro cold build",
-					)
-					if alTruthy(e1) {
-						return e1
-					} else {
-						e2 := xatCallOk(xelf, "main", "42", "Phase21 XAO cross-file macro run 1")
-						if alTruthy(e2) {
-							return e2
-						} else {
-							_u1 := writeFile(
-								xfMac,
-								"(defmacro xmac-addk (x) `(+ ,x 20))\n(defmacro xmac-w2 (x) (list 'xmac-addk (list '* x 2)))\n",
-							)
-							e3 := xatExpectOkTokens(
-								[]any{
-									linker,
-									"--manifest",
-									xm,
-									"--out-elf",
-									xelf,
-									"--compiler",
-									comp,
-									"--cache-dir",
-									xcache,
-									"--workers",
-									"2",
-								},
-								[]any{"Built "},
-								"Phase21 XAO macro-edit invalidation build",
-							)
-							if alTruthy(e3) {
-								return e3
-							} else {
-								e4 := xatCallOk(xelf, "main", "52", "Phase21 XAO macro-edit invalidation run")
-								if alTruthy(e4) {
-									return e4
-								} else {
-									_u2 := writeFile(xfHlp, "(def xmac-base () 20)\n")
-									e5 := xatExpectOkTokens(
-										[]any{
-											linker,
-											"--manifest",
-											xm,
-											"--out-elf",
-											xelf,
-											"--compiler",
-											comp,
-											"--cache-dir",
-											xcache,
-											"--workers",
-											"2",
-											"--json",
-										},
-										[]any{"\"user_hits\": 2", "\"user_misses\": 1"},
-										"Phase21 XAO non-macro edit preserves macro cache hits",
-									)
-									if alTruthy(e5) {
-										return e5
-									} else {
-										e6 := xatCallOk(xelf, "main", "60", "Phase21 XAO non-macro edit run")
-										if alTruthy(e6) {
-											return e6
-										} else {
-											_tmp := sysExec(
-												[]any{
-													"/bin/sh",
-													"-c",
-													"rm -f \"$1\"/_plan_v2.bin \"$1\"/_plan_v2.bin.mac && for f in \"$1\"/xme_*.xme; do printf 'CORRUPT' > \"$f\"; done",
-													"_",
-													xcache,
-												},
-												"",
-											)
-											e7 := xatExpectOkTokens(
+					return alOr(
+						xatExpectOkTokens(
+							[]any{
+								linker,
+								"--manifest",
+								xm,
+								"--out-elf",
+								xelf,
+								"--compiler",
+								comp,
+								"--cache-dir",
+								xcache,
+								"--workers",
+								"2",
+							},
+							[]any{"Built "},
+							"Phase21 XAO cross-file macro cold build",
+						),
+						func() any {
+							return alOr(
+								xatCallOk(xelf, "main", "42", "Phase21 XAO cross-file macro run 1"),
+								func() any {
+									return func() any {
+										_u1 := writeFile(
+											xfMac,
+											"(defmacro xmac-addk (x) `(+ ,x 20))\n(defmacro xmac-w2 (x) (list 'xmac-addk (list '* x 2)))\n",
+										)
+										return alOr(
+											xatExpectOkTokens(
 												[]any{
 													linker,
 													"--manifest",
@@ -23229,40 +22583,106 @@ func xatP21XaoAndLibMacrosRun(cfg any, td any) any {
 													"2",
 												},
 												[]any{"Built "},
-												"Phase21 XAO tampered .xme recovery build",
-											)
-											if alTruthy(e7) {
-												return e7
-											} else {
-												return xatFirstErr(
-													[]any{
-														xatCallOk(xelf, "main", "60", "Phase21 XAO tampered .xme recovery run"),
-														xatExpectFailTokens(
-															[]any{
-																linker,
-																"--manifest",
-																xdm,
-																"--out-elf",
-																xelfD,
-																"--compiler",
-																comp,
-																"--cache-dir",
-																xcache,
-																"--workers",
-																"2",
-															},
-															[]any{"Duplicate defmacro"},
-															"Phase21 XAO duplicate cross-file defmacro rejected",
-														),
+												"Phase21 XAO macro-edit invalidation build",
+											),
+											func() any {
+												return alOr(
+													xatCallOk(xelf, "main", "52", "Phase21 XAO macro-edit invalidation run"),
+													func() any {
+														return func() any {
+															_u2 := writeFile(xfHlp, "(def xmac-base () 20)\n")
+															return alOr(
+																xatExpectOkTokens(
+																	[]any{
+																		linker,
+																		"--manifest",
+																		xm,
+																		"--out-elf",
+																		xelf,
+																		"--compiler",
+																		comp,
+																		"--cache-dir",
+																		xcache,
+																		"--workers",
+																		"2",
+																		"--json",
+																	},
+																	[]any{"\"user_hits\": 2", "\"user_misses\": 1"},
+																	"Phase21 XAO non-macro edit preserves macro cache hits",
+																),
+																func() any {
+																	return alOr(
+																		xatCallOk(xelf, "main", "60", "Phase21 XAO non-macro edit run"),
+																		func() any {
+																			return func() any {
+																				_tmp := sysExec(
+																					[]any{
+																						"/bin/sh",
+																						"-c",
+																						"rm -f \"$1\"/_plan_v2.bin \"$1\"/_plan_v2.bin.mac && for f in \"$1\"/xme_*.xme; do printf 'CORRUPT' > \"$f\"; done",
+																						"_",
+																						xcache,
+																					},
+																					"",
+																				)
+																				return alOr(
+																					xatExpectOkTokens(
+																						[]any{
+																							linker,
+																							"--manifest",
+																							xm,
+																							"--out-elf",
+																							xelf,
+																							"--compiler",
+																							comp,
+																							"--cache-dir",
+																							xcache,
+																							"--workers",
+																							"2",
+																						},
+																						[]any{"Built "},
+																						"Phase21 XAO tampered .xme recovery build",
+																					),
+																					func() any {
+																						return xatFirstErr(
+																							[]any{
+																								xatCallOk(xelf, "main", "60", "Phase21 XAO tampered .xme recovery run"),
+																								xatExpectFailTokens(
+																									[]any{
+																										linker,
+																										"--manifest",
+																										xdm,
+																										"--out-elf",
+																										xelfD,
+																										"--compiler",
+																										comp,
+																										"--cache-dir",
+																										xcache,
+																										"--workers",
+																										"2",
+																									},
+																									[]any{"Duplicate defmacro"},
+																									"Phase21 XAO duplicate cross-file defmacro rejected",
+																								),
+																							},
+																						)
+																					},
+																				)
+																			}()
+																		},
+																	)
+																},
+															)
+														}()
 													},
 												)
-											}
-										}
-									}
-								}
-							}
-						}
-					}
+											},
+										)
+									}()
+								},
+							)
+						},
+					)
 				}
 			}(),
 		},
@@ -23274,112 +22694,117 @@ func xatP21XaoAndLibMacrosRun(cfg any, td any) any {
 func xatP21AuditRegressionsRun(dm any, cfg any, td any) any {
 	comp := alGet(cfg, "compiler")
 	linker := alGet(cfg, "linker")
-	lc1 := xatPathJoin(td, "p21_lc1.aln")
 	lc1Bin := xatPathJoin(td, "p21_lc1_bin")
-	lc3a := xatPathJoin(td, "p21_lc3a.aln")
-	lc3b := xatPathJoin(td, "p21_lc3b.aln")
 	lc3Out := xatPathJoin(td, "p21_lc3_out")
 	adir := xatPathJoin(td, "p21_xao_audit")
 	acache := xatPathJoin(td, "p21_xao_audit_cache")
-	aU0 := xatPathJoin(adir, "u0.aln")
-	aU1 := xatPathJoin(adir, "u1.aln")
-	aU2 := xatPathJoin(adir, "u2.aln")
 	aMan := xatPathJoin(adir, "ok.manifest")
 	aElf := xatPathJoin(adir, "ok_elf")
-	pU0 := xatPathJoin(adir, "priv0.aln")
-	pU1 := xatPathJoin(adir, "priv1.aln")
 	pMan := xatPathJoin(adir, "priv.manifest")
 	pElf := xatPathJoin(adir, "priv_elf")
-	gU0 := xatPathJoin(adir, "mg0.aln")
-	gU1 := xatPathJoin(adir, "mg1.aln")
 	gMan := xatPathJoin(adir, "mg.manifest")
 	gElf := xatPathJoin(adir, "mg_elf")
-	tU0 := xatPathJoin(adir, "ty0.aln")
-	tU1 := xatPathJoin(adir, "ty1.aln")
-	tU2 := xatPathJoin(adir, "ty2.aln")
 	tMan := xatPathJoin(adir, "ty.manifest")
 	tElf := xatPathJoin(adir, "ty_elf")
-	cbU0 := xatPathJoin(adir, "cb0.aln")
-	cbU1 := xatPathJoin(adir, "cb1.aln")
 	cbMan := xatPathJoin(adir, "cb.manifest")
 	cbElf := xatPathJoin(adir, "cb_elf")
-	pmU0 := xatPathJoin(adir, "pm0.aln")
-	pmU1 := xatPathJoin(adir, "pm1.aln")
 	pmMan := xatPathJoin(adir, "pm.manifest")
 	pmElf := xatPathJoin(adir, "pm_elf")
 	_mk := sysExec(
 		[]any{"/bin/sh", "-c", "mkdir -p \"$1\" \"$2\" && chmod 700 \"$1\" \"$2\"", "_", adir, acache},
 		"",
 	)
-	_wlc1 := writeFile(
-		lc1,
+	lc1 := xatPutFile(
+		td,
+		"p21_lc1.aln",
 		alCat("(defmacro my-mac (x) `(let ((tmp# 99)) ,x))\n", "(def test () (let ((__mg_999999999999999_a 0) (__mg_1000000000000000_tmp 42)) (my-mac __mg_1000000000000000_tmp)))\n"),
 	)
-	_wlc3a := writeFile(lc3a, "(defmacro m () (vec (sym \"__xa_mod_top\") 'foo 1))\n(def test () (m))\n")
-	_wlc3b := writeFile(lc3b, "(defmacro m () (vec (sym \"__xa_vec_lit\")))\n(def test () (m))\n")
-	_wu0 := writeFile(
-		aU0,
+	lc3a := xatPutFile(
+		td,
+		"p21_lc3a.aln",
+		"(defmacro m () (vec (sym \"__xa_mod_top\") 'foo 1))\n(def test () (m))\n",
+	)
+	lc3b := xatPutFile(
+		td,
+		"p21_lc3b.aln",
+		"(defmacro m () (vec (sym \"__xa_vec_lit\")))\n(def test () (m))\n",
+	)
+	aU0 := xatPutFile(
+		adir,
+		"u0.aln",
 		alCat("(module M (export car) (def car (x) x))\n(import M)\n", "(def- h (x) (+ x 1))\n", "(defmacro m-priv-iso (x) (h x))\n", "(defmacro foo () 42)\n", "(struct cfg v)\n", "(defmacro get-v (x) (cfg-v (make-cfg x)))\n", "(struct Inner (x i64))\n", "(data Opt (Some v) (None))\n"),
 	)
-	_wu1 := writeFile(
-		aU1,
+	aU1 := xatPutFile(
+		adir,
+		"u1.aln",
 		alCat("(struct Outer (a i64) (in Inner))\n", "(def id-pt ((p Inner)) -> Inner p)\n", "(def unwrap (x) (match x ((Some v) v) (None 0)))\n", "(defmacro first-of (xs) (car xs))\n", "(defmacro calc-h3 (v) (+ (outer-a (make-outer v (id-pt (make-inner 1)))) (unwrap (Some 2)) (unwrap (None))))\n"),
 	)
-	_wu2 := writeFile(
-		aU2,
+	aU2 := xatPutFile(
+		adir,
+		"u2.aln",
 		alCat("(def- h (x) (+ x 999))\n", "(def foo () 99)\n", "(def cfg () 1)\n", "(def main () (list (m-priv-iso 41) (foo) (get-v 7) (first-of (42 99)) (calc-h3 39)))\n"),
 	)
 	_wam := writeFile(aMan, alCat(aU0, "\n", aU1, "\n", aU2, "\n"))
-	_wp0 := writeFile(
-		pU0,
+	pU0 := xatPutFile(
+		adir,
+		"priv0.aln",
 		"(module Sec (export pub-mac) (def- secret () 1337) (defmacro priv-mac () 1337) (defmacro pub-mac () (secret)) (def pub () (priv-mac)))\n",
 	)
-	_wp1 := writeFile(pU1, "(defmacro steal () (list (sym \"sec/priv-mac\")))\n(def main () (steal))\n")
+	pU1 := xatPutFile(
+		adir,
+		"priv1.aln",
+		"(defmacro steal () (list (sym \"sec/priv-mac\")))\n(def main () (steal))\n",
+	)
 	_wpm := writeFile(pMan, alCat(pU0, "\n", pU1, "\n"))
-	_wg0 := writeFile(
-		gU0,
+	gU0 := xatPutFile(
+		adir,
+		"mg0.aln",
 		alCat("(defmacro def-const (n v) `(defmacro ,n () ,v))\n(def-const ans 42)\n", "(def- add-helper (x k) `(+ ,x ,k))\n", "(defmacro def-adder (name k) `(defmacro ,name (x) (add-helper x ,k)))\n", "(module ModM (export pub-mac) (defmacro priv-mac (x) `(+ ,x 1)) (defmacro pub-mac (x) (priv-mac x)))\n", "(def- pos-ok (v) (> v 0))\n", "(def check-pos ((v i64 (pos-ok v))) -> (i64 (pos-ok result)) v)\n", "(defmacro use-ref (v) (check-pos v))\n"),
 	)
-	_wg1 := writeFile(
-		gU1,
+	gU1 := xatPutFile(
+		adir,
+		"mg1.aln",
 		"(def-adder add5 5)\n(def main () (list (ans) (add5 37) (modm/pub-mac 41) (use-ref 7)))\n",
 	)
 	_wgm := writeFile(gMan, alCat(gU0, "\n", gU1, "\n"))
-	_wt0 := writeFile(
-		tU0,
+	tU0 := xatPutFile(
+		adir,
+		"ty0.aln",
 		alCat("(def helper (x) (+ x 1))\n(defmacro m-pub-iso (x) (helper x))\n", "(struct cfg2 v)\n(def unbox-cfg2 ((c cfg2)) (cfg2-v c))\n(defmacro get-v2 (x) (unbox-cfg2 (make-cfg2 x)))\n", "(struct Box (my-mac i64))\n(defmacro my-mac (x) (box-my-mac (make-box x)))\n", "(struct Point (x i64) (y i64))\n(defmacro get-px (a b) (point-x (make-point a b)))\n"),
 	)
-	_wt1 := writeFile(tU1, "(def other-fn () 1)\n")
-	_wt2 := writeFile(
-		tU2,
+	tU1 := xatPutFile(adir, "ty1.aln", "(def other-fn () 1)\n")
+	tU2 := xatPutFile(
+		adir,
+		"ty2.aln",
 		alCat("(def- helper (x) (+ x 999))\n(def cfg2 () (other-fn))\n(def x () (other-fn))\n", "(def main () (list (m-pub-iso 41) (get-v2 7) (my-mac 42) (get-px 9 10)))\n"),
 	)
 	_wtm := writeFile(tMan, alCat(tU0, "\n", tU1, "\n", tU2, "\n"))
-	_wcb0 := writeFile(
-		cbU0,
+	cbU0 := xatPutFile(
+		adir,
+		"cb0.aln",
 		alCat("(struct Inner2 (x i64))\n", "(def cb-helper (x) (+ x 1))\n", "(def mk-empty () -> (vec (vec Inner2)) (vec))\n", "(def main () (list (cb-mac 41) (cb-empty-len)))\n"),
 	)
-	_wcb1 := writeFile(
-		cbU1,
+	cbU1 := xatPutFile(
+		adir,
+		"cb1.aln",
 		alCat("(defmacro cb-mac (x) (cb-helper x))\n", "(defmacro cb-empty-len () (len (mk-empty)))\n"),
 	)
 	_wcbm := writeFile(cbMan, alCat(cbU0, "\n", cbU1, "\n"))
-	_wpm0 := writeFile(
-		pmU0,
+	pmU0 := xatPutFile(
+		adir,
+		"pm0.aln",
 		"(module SecM (export def-a) (def- secret (x) (+ x 1337)) (defmacro def-a (n) `(defmacro ,n (x) (secret x))))\n",
 	)
-	_wpm1 := writeFile(pmU1, "(defmacro steal () (secm/secret 0))\n(def main () (steal))\n")
+	pmU1 := xatPutFile(adir, "pm1.aln", "(defmacro steal () (secm/secret 0))\n(def main () (steal))\n")
 	_wpmm := writeFile(pmMan, alCat(pmU0, "\n", pmU1, "\n"))
 	return xatFirstErr(
 		[]any{
-			func() any {
-				ec1 := xatDmCompileElf(dm, comp, lc1, lc1Bin, nil, "Phase21 Lean C1 10^15 hygiene compile")
-				if alTruthy(ec1) {
-					return ec1
-				} else {
+			alOr(
+				xatDmCompileElf(dm, comp, lc1, lc1Bin, nil, "Phase21 Lean C1 10^15 hygiene compile"),
+				func() any {
 					return xatCallOk(lc1Bin, "test", "42", "Phase21 Lean C1 10^15 hygiene run")
-				}
-			}(),
+				},
+			),
 			xatDmExpectFailTokens(
 				dm,
 				comp,
@@ -23402,39 +22827,15 @@ func xatP21AuditRegressionsRun(dm any, cfg any, td any) any {
 				if alEqual(linker, "") {
 					return nil
 				} else {
-					return xatFirstErr(
-						[]any{
-							func() any {
-								ea := xatExpectOkTokens(
-									[]any{
-										linker,
-										"--manifest",
-										aMan,
-										"--out-elf",
-										aElf,
-										"--compiler",
-										comp,
-										"--cache-dir",
-										acache,
-										"--workers",
-										"2",
-									},
-									[]any{"Built "},
-									"Phase21 XAO C1+C2+C3+H3 audit build",
-								)
-								if alTruthy(ea) {
-									return ea
-								} else {
-									return xatCallOk(aElf, "main", "(42 42 7 42 41)", "Phase21 XAO C1+C2+C3+H3 audit run")
-								}
-							}(),
-							xatExpectFailTokens(
+					return xatChecks(
+						alOr(
+							xatExpectOkTokens(
 								[]any{
 									linker,
 									"--manifest",
-									pMan,
+									aMan,
 									"--out-elf",
-									pElf,
+									aElf,
 									"--compiler",
 									comp,
 									"--cache-dir",
@@ -23442,88 +22843,37 @@ func xatP21AuditRegressionsRun(dm any, cfg any, td any) any {
 									"--workers",
 									"2",
 								},
-								[]any{"Unbound variable", "sec/priv-mac"},
-								"Phase21 XAO H2 private module macro blocked",
+								[]any{"Built "},
+								"Phase21 XAO C1+C2+C3+H3 audit build",
 							),
 							func() any {
-								eg := xatExpectOkTokens(
-									[]any{
-										linker,
-										"--manifest",
-										gMan,
-										"--out-elf",
-										gElf,
-										"--compiler",
-										comp,
-										"--cache-dir",
-										acache,
-										"--workers",
-										"2",
-									},
-									[]any{"Built "},
-									"Phase21 XAO C1+H2+M1 macgen+priv-mod-mac build",
-								)
-								if alTruthy(eg) {
-									return eg
-								} else {
-									return xatCallOk(gElf, "main", "(42 42 42 7)", "Phase21 XAO C1+H2+M1 run")
-								}
-							}(),
-							func() any {
-								et := xatExpectOkTokens(
-									[]any{
-										linker,
-										"--manifest",
-										tMan,
-										"--out-elf",
-										tElf,
-										"--compiler",
-										comp,
-										"--cache-dir",
-										acache,
-										"--workers",
-										"2",
-									},
-									[]any{"Built "},
-									"Phase21 XAO C2+H1 pub-def+type-ns build",
-								)
-								if alTruthy(et) {
-									return et
-								} else {
-									return xatCallOk(tElf, "main", "(42 7 42 9)", "Phase21 XAO C2+H1 run")
-								}
-							}(),
-							func() any {
-								ecb := xatExpectOkTokens(
-									[]any{
-										linker,
-										"--manifest",
-										cbMan,
-										"--out-elf",
-										cbElf,
-										"--compiler",
-										comp,
-										"--cache-dir",
-										acache,
-										"--workers",
-										"2",
-									},
-									[]any{"Built "},
-									"Phase21 XAO unit0-cb+nested-ret build",
-								)
-								if alTruthy(ecb) {
-									return ecb
-								} else {
-									return xatCallOk(cbElf, "main", "(42 0)", "Phase21 XAO unit0-cb+nested-ret run")
-								}
-							}(),
-							xatExpectFailTokens(
+								return xatCallOk(aElf, "main", "(42 42 7 42 41)", "Phase21 XAO C1+C2+C3+H3 audit run")
+							},
+						),
+						_fail(
+							linker(
+								"--manifest",
+								pMan,
+								"--out-elf",
+								pElf,
+								"--compiler",
+								comp,
+								"--cache-dir",
+								acache,
+								"--workers",
+								"2",
+							),
+							("Unbound variable")("sec/priv-mac"),
+							"Phase21 XAO H2 private module macro blocked",
+						),
+						alOr(
+							xatExpectOkTokens(
 								[]any{
 									linker,
 									"--manifest",
-									pmMan,
+									gMan,
 									"--out-elf",
-									pmElf,
+									gElf,
 									"--compiler",
 									comp,
 									"--cache-dir",
@@ -23531,10 +22881,73 @@ func xatP21AuditRegressionsRun(dm any, cfg any, td any) any {
 									"--workers",
 									"2",
 								},
-								[]any{"Unbound", "secm/secret"},
-								"Phase21 XAO module-private alias blocked",
+								[]any{"Built "},
+								"Phase21 XAO C1+H2+M1 macgen+priv-mod-mac build",
 							),
-						},
+							func() any {
+								return xatCallOk(gElf, "main", "(42 42 42 7)", "Phase21 XAO C1+H2+M1 run")
+							},
+						),
+						alOr(
+							xatExpectOkTokens(
+								[]any{
+									linker,
+									"--manifest",
+									tMan,
+									"--out-elf",
+									tElf,
+									"--compiler",
+									comp,
+									"--cache-dir",
+									acache,
+									"--workers",
+									"2",
+								},
+								[]any{"Built "},
+								"Phase21 XAO C2+H1 pub-def+type-ns build",
+							),
+							func() any {
+								return xatCallOk(tElf, "main", "(42 7 42 9)", "Phase21 XAO C2+H1 run")
+							},
+						),
+						alOr(
+							xatExpectOkTokens(
+								[]any{
+									linker,
+									"--manifest",
+									cbMan,
+									"--out-elf",
+									cbElf,
+									"--compiler",
+									comp,
+									"--cache-dir",
+									acache,
+									"--workers",
+									"2",
+								},
+								[]any{"Built "},
+								"Phase21 XAO unit0-cb+nested-ret build",
+							),
+							func() any {
+								return xatCallOk(cbElf, "main", "(42 0)", "Phase21 XAO unit0-cb+nested-ret run")
+							},
+						),
+						_fail(
+							linker(
+								"--manifest",
+								pmMan,
+								"--out-elf",
+								pmElf,
+								"--compiler",
+								comp,
+								"--cache-dir",
+								acache,
+								"--workers",
+								"2",
+							),
+							"Unbound"("secm/secret"),
+							"Phase21 XAO module-private alias blocked",
+						),
 					)
 				}
 			}(),
@@ -23550,93 +22963,96 @@ func xatP21Audit2RegressionsRun(dm any, cfg any, td any) any {
 	linker := alGet(cfg, "linker")
 	d2 := xatPathJoin(td, "p21_a2")
 	c2 := xatPathJoin(td, "p21_a2_cache")
-	fBadc := xatPathJoin(d2, "bad_contract.aln")
-	fBadr := xatPathJoin(d2, "bad_ref.aln")
-	fBadlr := xatPathJoin(d2, "bad_list_ref.aln")
-	fNgen := xatPathJoin(d2, "nested_gen.aln")
 	bNgen := xatPathJoin(d2, "nested_gen_bin")
-	fTcol := xatPathJoin(d2, "t_collision.aln")
 	bTcol := xatPathJoin(d2, "t_collision_bin")
-	fXamp := xatPathJoin(d2, "xam_push.aln")
 	bXamp := xatPathJoin(d2, "xam_push_bin")
-	ciU0 := xatPathJoin(d2, "ci0.aln")
-	ciU1 := xatPathJoin(d2, "ci1.aln")
 	ciM := xatPathJoin(d2, "ci.manifest")
 	ciE := xatPathJoin(d2, "ci_elf")
-	hjU0 := xatPathJoin(d2, "hj0.aln")
-	hjU1 := xatPathJoin(d2, "hj1.aln")
-	hjU2 := xatPathJoin(d2, "hj2.aln")
 	hjM := xatPathJoin(d2, "hj.manifest")
 	hjE := xatPathJoin(d2, "hj_elf")
-	ubU0 := xatPathJoin(d2, "ub0.aln")
-	ubU1 := xatPathJoin(d2, "ub1.aln")
 	ubM := xatPathJoin(d2, "ub.manifest")
 	ubE := xatPathJoin(d2, "ub_elf")
-	mhU0 := xatPathJoin(d2, "mh0.aln")
-	mhU1 := xatPathJoin(d2, "mh1.aln")
-	mhU2 := xatPathJoin(d2, "mh2.aln")
 	mhM1 := xatPathJoin(d2, "mh1.manifest")
 	mhE1 := xatPathJoin(d2, "mh1_elf")
 	mhM2 := xatPathJoin(d2, "mh2.manifest")
 	mhE2 := xatPathJoin(d2, "mh2_elf")
-	pmhU0 := xatPathJoin(d2, "pmh0.aln")
-	pmhU1 := xatPathJoin(d2, "pmh1.aln")
 	pmhM := xatPathJoin(d2, "pmh.manifest")
 	pmhE := xatPathJoin(d2, "pmh_elf")
 	_mk := sysExec(
 		[]any{"/bin/sh", "-c", "mkdir -p \"$1\" \"$2\" && chmod 700 \"$1\" \"$2\"", "_", d2, c2},
 		"",
 	)
-	_w1 := writeFile(
-		fBadc,
+	fBadc := xatPutFile(
+		d2,
+		"bad_contract.aln",
 		alCat("(def- bad ((x i64)) -> i64 (requires (and (>= x 0) (<= x 100))) (ensures (> result x)) (- x 1))\n", "(defmacro m () (bad 5))\n", "(def main () -> i64 (ensures (= result 4)) (m))\n"),
 	)
-	_w2 := writeFile(
-		fBadr,
+	fBadr := xatPutFile(
+		d2,
+		"bad_ref.aln",
 		alCat("(def- badref ((x i64)) -> (i64 (> result x)) (requires (and (>= x 0) (<= x 100))) (- x 1))\n", "(defmacro m () (badref 5))\n", "(def main () -> i64 (ensures (= result 4)) (m))\n"),
 	)
-	_w2b := writeFile(
-		fBadlr,
+	fBadlr := xatPutFile(
+		d2,
+		"bad_list_ref.aln",
 		alCat("(def- bad ((x i64)) -> (list (= x 999)) (list x))\n", "(defmacro m () (car (bad 5)))\n", "(def main () -> i64 (ensures (= result 5)) (m))\n"),
 	)
-	_w2c := writeFile(
-		fNgen,
+	fNgen := xatPutFile(
+		d2,
+		"nested_gen.aln",
 		alCat("(struct (inner a) (w a))\n", "(struct (box a) (v a))\n", "(def- h ((x any)) -> (box (inner i64)) (make-box x))\n", "(defmacro m () (box-v (h 42)))\n", "(def main () (m))\n"),
 	)
-	_w3 := writeFile(
-		fTcol,
+	fTcol := xatPutFile(
+		d2,
+		"t_collision.aln",
 		alCat("(struct foo (x i64))\n", "(def $t:foo (x) (+ x 1))\n", "(defmacro $t:foo-m (x) `(+ ,x 2))\n", "(struct bar (f foo))\n", "(defmacro use-bar (v) (foo-x (bar-f (make-bar (make-foo v)))))\n", "(def main () (list (use-bar 40) ($t:foo 1) ($t:foo-m 2)))\n"),
 	)
-	_w4 := writeFile(fXamp, alCat("(defmacro m () '__xam_push_vec)\n", "(def main () (m))\n"))
-	_wci0 := writeFile(ciU0, "(def- secret (x) (+ x 99))\n")
-	_wci1 := writeFile(
-		ciU1,
+	fXamp := xatPutFile(
+		d2,
+		"xam_push.aln",
+		alCat("(defmacro m () '__xam_push_vec)\n", "(def main () (m))\n"),
+	)
+	ciU0 := xatPutFile(d2, "ci0.aln", "(def- secret (x) (+ x 99))\n")
+	ciU1 := xatPutFile(
+		d2,
+		"ci1.aln",
 		alCat("(defmacro mk-leak () (let ((_ '0:secret)) '(defmacro leak-m (y) (secret y))))\n", "(mk-leak)\n(def main () (leak-m 5))\n"),
 	)
 	_wcim := writeFile(ciM, alCat(ciU0, "\n", ciU1, "\n"))
-	_whj0 := writeFile(
-		hjU0,
+	hjU0 := xatPutFile(
+		d2,
+		"hj0.aln",
 		"(def- helper (x) (+ x 1000))\n(defmacro gen0 () '(defmacro m0 (v) (helper v)))\n",
 	)
-	_whj1 := writeFile(hjU1, "(def helper (x) (+ x 1))\n(defmacro gen1 () '(defmacro m1 (v) (helper v)))\n")
-	_whj2 := writeFile(hjU2, "(gen1)\n(def main () (m1 5))\n")
+	hjU1 := xatPutFile(
+		d2,
+		"hj1.aln",
+		"(def helper (x) (+ x 1))\n(defmacro gen1 () '(defmacro m1 (v) (helper v)))\n",
+	)
+	hjU2 := xatPutFile(d2, "hj2.aln", "(gen1)\n(def main () (m1 5))\n")
 	_whjm := writeFile(hjM, alCat(hjU0, "\n", hjU1, "\n", hjU2, "\n"))
-	_wub0 := writeFile(ubU0, "(def a () 1\n")
-	_wub1 := writeFile(ubU1, ") (def b () 2)\n(defmacro m () 1)\n(def main () (m))\n")
+	ubU0 := xatPutFile(d2, "ub0.aln", "(def a () 1\n")
+	ubU1 := xatPutFile(d2, "ub1.aln", ") (def b () 2)\n(defmacro m () 1)\n(def main () (m))\n")
 	_wubm := writeFile(ubM, alCat(ubU0, "\n", ubU1, "\n"))
-	_wmh0 := writeFile(
-		mhU0,
+	mhU0 := xatPutFile(
+		d2,
+		"mh0.aln",
 		alCat("(module M (export pub-m gen-priv)\n", "  (defmacro priv-m (x) `(+ ,x 10))\n", "  (def- helper (x) (priv-m x))\n", "  (defmacro pub-m (x) (helper x))\n", "  (defmacro gen-priv () '(defmacro m/secret-m (x) (+ x 99))))\n", "(import M)\n(gen-priv)\n"),
 	)
-	_wmh1 := writeFile(mhU1, "(def main () (m/pub-m 32))\n")
-	_wmh2 := writeFile(mhU2, "(def main () (m/secret-m 1))\n")
+	mhU1 := xatPutFile(d2, "mh1.aln", "(def main () (m/pub-m 32))\n")
+	mhU2 := xatPutFile(d2, "mh2.aln", "(def main () (m/secret-m 1))\n")
 	_wmhm1 := writeFile(mhM1, alCat(mhU0, "\n", mhU1, "\n"))
 	_wmhm2 := writeFile(mhM2, alCat(mhU0, "\n", mhU2, "\n"))
-	_wpmh0 := writeFile(
-		pmhU0,
+	pmhU0 := xatPutFile(
+		d2,
+		"pmh0.aln",
 		alCat("(module mp (export pub-helper)\n", "  (defmacro priv-mac (x) `(+ ,x 10))\n", "  (def pub-helper (x) (priv-mac x)))\n"),
 	)
-	_wpmh1 := writeFile(pmhU1, "(defmacro use-m (y) `(list ,(mp/pub-helper y)))\n(def main () (use-m 5))\n")
+	pmhU1 := xatPutFile(
+		d2,
+		"pmh1.aln",
+		"(defmacro use-m (y) `(list ,(mp/pub-helper y)))\n(def main () (use-m 5))\n",
+	)
 	_wpmhm := writeFile(pmhM, alCat(pmhU0, "\n", pmhU1, "\n"))
 	return xatFirstErr(
 		[]any{
@@ -23644,43 +23060,37 @@ func xatP21Audit2RegressionsRun(dm any, cfg any, td any) any {
 				if alEqual(cli, "") {
 					return nil
 				} else {
-					return xatFirstErr(
-						[]any{
-							xatExpectFailTokens(
-								[]any{cli, "--compiler", comp, "--verify-native", "--file", fBadc},
-								[]any{"Verification failed"},
-								"Phase21 contracted macro helper NOT pruned (--verify-native)",
-							),
-							xatExpectFailTokens(
-								[]any{cli, "--compiler", comp, "--verify-native", "--file", fBadr},
-								[]any{"Verification failed"},
-								"Phase21 refined macro helper NOT pruned (--verify-native)",
-							),
-							xatExpectFailTokens(
-								[]any{cli, "--compiler", comp, "--verify-native", "--file", fBadlr},
-								[]any{"Verification failed"},
-								"Phase21 list-refined macro helper NOT pruned (--verify-native)",
-							),
-						},
+					return xatChecks(
+						_fail(
+							cli("--compiler", comp, "--verify-native", "--file", fBadc),
+							("Verification failed")(),
+							"Phase21 contracted macro helper NOT pruned (--verify-native)",
+						),
+						_fail(
+							cli("--compiler", comp, "--verify-native", "--file", fBadr),
+							("Verification failed")(),
+							"Phase21 refined macro helper NOT pruned (--verify-native)",
+						),
+						_fail(
+							cli("--compiler", comp, "--verify-native", "--file", fBadlr),
+							("Verification failed")(),
+							"Phase21 list-refined macro helper NOT pruned (--verify-native)",
+						),
 					)
 				}
 			}(),
-			func() any {
-				eng := xatDmCompileElf(dm, comp, fNgen, bNgen, nil, "Phase21 nested generic return type compile")
-				if alTruthy(eng) {
-					return eng
-				} else {
+			alOr(
+				xatDmCompileElf(dm, comp, fNgen, bNgen, nil, "Phase21 nested generic return type compile"),
+				func() any {
 					return xatCallOk(bNgen, "main", "42", "Phase21 nested generic return type run")
-				}
-			}(),
-			func() any {
-				et := xatDmCompileElf(dm, comp, fTcol, bTcol, nil, "Phase21 $t: type/val separation compile")
-				if alTruthy(et) {
-					return et
-				} else {
+				},
+			),
+			alOr(
+				xatDmCompileElf(dm, comp, fTcol, bTcol, nil, "Phase21 $t: type/val separation compile"),
+				func() any {
 					return xatCallOk(bTcol, "main", "(40 2 4)", "Phase21 $t: type/val separation run")
-				}
-			}(),
+				},
+			),
 			xatDmExpectFailTokens(
 				dm,
 				comp,
@@ -23694,15 +23104,31 @@ func xatP21Audit2RegressionsRun(dm any, cfg any, td any) any {
 				if alEqual(linker, "") {
 					return nil
 				} else {
-					return xatFirstErr(
-						[]any{
-							xatExpectFailTokens(
+					return xatChecks(
+						_fail(
+							linker(
+								"--manifest",
+								ciM,
+								"--out-elf",
+								ciE,
+								"--compiler",
+								comp,
+								"--cache-dir",
+								c2,
+								"--workers",
+								"2",
+							),
+							"Unbound"(),
+							"Phase21 XAO colon-injection blocked",
+						),
+						alOr(
+							xatExpectOkTokens(
 								[]any{
 									linker,
 									"--manifest",
-									ciM,
+									hjM,
 									"--out-elf",
-									ciE,
+									hjE,
 									"--compiler",
 									comp,
 									"--cache-dir",
@@ -23710,40 +23136,37 @@ func xatP21Audit2RegressionsRun(dm any, cfg any, td any) any {
 									"--workers",
 									"2",
 								},
-								[]any{"Unbound"},
-								"Phase21 XAO colon-injection blocked",
+								[]any{"Built "},
+								"Phase21 XAO public-wins mg-alias build",
 							),
 							func() any {
-								eh := xatExpectOkTokens(
-									[]any{
-										linker,
-										"--manifest",
-										hjM,
-										"--out-elf",
-										hjE,
-										"--compiler",
-										comp,
-										"--cache-dir",
-										c2,
-										"--workers",
-										"2",
-									},
-									[]any{"Built "},
-									"Phase21 XAO public-wins mg-alias build",
-								)
-								if alTruthy(eh) {
-									return eh
-								} else {
-									return xatCallOk(hjE, "main", "6", "Phase21 XAO public helper not hijacked by private")
-								}
-							}(),
-							xatExpectFailTokens(
+								return xatCallOk(hjE, "main", "6", "Phase21 XAO public helper not hijacked by private")
+							},
+						),
+						_fail(
+							linker(
+								"--manifest",
+								ubM,
+								"--out-elf",
+								ubE,
+								"--compiler",
+								comp,
+								"--cache-dir",
+								c2,
+								"--workers",
+								"2",
+							),
+							"Unclosed"(),
+							"Phase21 XAO unbalanced unit paren rejected",
+						),
+						alOr(
+							xatExpectOkTokens(
 								[]any{
 									linker,
 									"--manifest",
-									ubM,
+									mhM1,
 									"--out-elf",
-									ubE,
+									mhE1,
 									"--compiler",
 									comp,
 									"--cache-dir",
@@ -23751,40 +23174,37 @@ func xatP21Audit2RegressionsRun(dm any, cfg any, td any) any {
 									"--workers",
 									"2",
 								},
-								[]any{"Unclosed"},
-								"Phase21 XAO unbalanced unit paren rejected",
+								[]any{"Built "},
+								"Phase21 XAO mod-helper calling priv-mac build",
 							),
 							func() any {
-								em := xatExpectOkTokens(
-									[]any{
-										linker,
-										"--manifest",
-										mhM1,
-										"--out-elf",
-										mhE1,
-										"--compiler",
-										comp,
-										"--cache-dir",
-										c2,
-										"--workers",
-										"2",
-									},
-									[]any{"Built "},
-									"Phase21 XAO mod-helper calling priv-mac build",
-								)
-								if alTruthy(em) {
-									return em
-								} else {
-									return xatCallOk(mhE1, "main", "42", "Phase21 XAO mod-helper calling priv-mac run")
-								}
-							}(),
-							xatExpectFailTokens(
+								return xatCallOk(mhE1, "main", "42", "Phase21 XAO mod-helper calling priv-mac run")
+							},
+						),
+						_fail(
+							linker(
+								"--manifest",
+								mhM2,
+								"--out-elf",
+								mhE2,
+								"--compiler",
+								comp,
+								"--cache-dir",
+								c2,
+								"--workers",
+								"2",
+							),
+							"Unbound"(),
+							"Phase21 XAO generated unexported mod-mac blocked",
+						),
+						alOr(
+							xatExpectOkTokens(
 								[]any{
 									linker,
 									"--manifest",
-									mhM2,
+									pmhM,
 									"--out-elf",
-									mhE2,
+									pmhE,
 									"--compiler",
 									comp,
 									"--cache-dir",
@@ -23792,34 +23212,13 @@ func xatP21Audit2RegressionsRun(dm any, cfg any, td any) any {
 									"--workers",
 									"2",
 								},
-								[]any{"Unbound"},
-								"Phase21 XAO generated unexported mod-mac blocked",
+								[]any{"Built "},
+								"Phase21 XAO helper-only mod priv-mac build",
 							),
 							func() any {
-								epm := xatExpectOkTokens(
-									[]any{
-										linker,
-										"--manifest",
-										pmhM,
-										"--out-elf",
-										pmhE,
-										"--compiler",
-										comp,
-										"--cache-dir",
-										c2,
-										"--workers",
-										"2",
-									},
-									[]any{"Built "},
-									"Phase21 XAO helper-only mod priv-mac build",
-								)
-								if alTruthy(epm) {
-									return epm
-								} else {
-									return xatCallOk(pmhE, "main", "(15)", "Phase21 XAO helper-only mod priv-mac run")
-								}
-							}(),
-						},
+								return xatCallOk(pmhE, "main", "(15)", "Phase21 XAO helper-only mod priv-mac run")
+							},
+						),
 					)
 				}
 			}(),
@@ -23832,106 +23231,105 @@ func xatP21Audit2RegressionsRun(dm any, cfg any, td any) any {
 func xatRunPhase21Body(dm any, cfg any, td any) any {
 	comp := alGet(cfg, "compiler")
 	evalBin := alGet(cfg, "eval")
-	lp := xatPathJoin(td, "p21_a.aln")
+	lp := xatPutFile(td, "p21_a.aln", xatP21Src())
 	bp1 := xatPathJoin(td, "p21_a_o1")
 	bp2 := xatPathJoin(td, "p21_a_o2")
-	_w := writeFile(lp, xatP21Src())
-	ce := xatFirstErr(
-		[]any{
-			xatDmCompileElf(dm, comp, lp, bp1, nil, "Phase21 -O1"),
-			xatDmCompileElf(dm, comp, lp, bp2, true, "Phase21 -O2"),
+	return alOr(
+		xatFirstErr(
+			[]any{
+				xatDmCompileElf(dm, comp, lp, bp1, nil, "Phase21 -O1"),
+				xatDmCompileElf(dm, comp, lp, bp2, true, "Phase21 -O2"),
+			},
+		),
+		func() any {
+			return xatFirstErr(
+				[]any{
+					xatP19RunCalls(comp, bp1, bp2, lp, xatP21Calls()),
+					xatP21Repeat(bp1, xatP21Calls(), 3),
+					func() any { if alEqual(evalBin, "") { return nil }; return xatP21EvalCalls(evalBin, lp, xatP21Calls()) }(),
+					xatCmdCallOk(
+						comp,
+						"--jit-aln",
+						lp,
+						"p21-sb",
+						"#(ok (-7 10 \"a\" \"b\" \"c\" q))",
+						"Phase21 sandbox map-keys order",
+					),
+					xatCmdCallOk(
+						comp,
+						"--jit-aln",
+						lp,
+						"p21-fuel-len",
+						"#(ok 300)",
+						"Phase21 sandbox fuel baseline",
+					),
+					xatCmdCallOk(
+						comp,
+						"--jit-aln",
+						lp,
+						"p21-fuel-keys",
+						"#(err \"Sandbox fuel limit exceeded\")",
+						"Phase21 sandbox map-keys sort is fuel-metered",
+					),
+					xatCmdCallOk(
+						comp,
+						"--jit-aln",
+						lp,
+						"p21-mem-len",
+						"#(ok 300)",
+						"Phase21 sandbox memory baseline",
+					),
+					xatCmdCallOk(
+						comp,
+						"--jit-aln",
+						lp,
+						"p21-mem-keys",
+						"#(err \"Sandbox memory limit exceeded\")",
+						"Phase21 sandbox map-keys sort is memory-metered",
+					),
+					xatCmdCallOk("/usr/bin/timeout", "120", bp1, "p21-big", "(100000 t t)", "Phase21 100k keys -O1"),
+					xatCmdCallOk("/usr/bin/timeout", "120", bp2, "p21-big", "(100000 t t)", "Phase21 100k keys -O2"),
+					xatCmdCallOk(
+						comp,
+						"--jit-aln",
+						lp,
+						"p21-sb-shadow",
+						"#(ok (\"a\" \"b\" \"c\"))",
+						"Phase21 sandbox map-keys with user-shadowed reverse/get",
+					),
+					xatCmdCallOk(
+						comp,
+						"--jit-aln",
+						lp,
+						"p21-fuel-sort",
+						"#(err \"Sandbox fuel limit exceeded\")",
+						"Phase21 sandbox sort charges fuel",
+					),
+					xatCmdCallOk(
+						comp,
+						"--jit-aln",
+						lp,
+						"p21-fuel-sort-ok",
+						"#(ok 300)",
+						"Phase21 sandbox sort within fuel",
+					),
+					xatCmdCallOk(
+						comp,
+						"--jit-aln",
+						lp,
+						"p21-fuel-str-bypass",
+						"#(err \"Sandbox fuel limit exceeded\")",
+						"Phase21 sandbox shared-prefix string sort is fuel-metered",
+					),
+					xatP21ShadowRun(dm, comp, td),
+					xatP21ThreadRun(dm, comp, evalBin, td),
+					xatP21FmtCliRun(alGet(cfg, "cli"), td),
+					xatP21DefmacroRun(dm, cfg, td),
+					xatP21SeedCheck(bp1),
+				},
+			)
 		},
 	)
-	if (!(ce == nil)) {
-		return ce
-	} else {
-		return xatFirstErr(
-			[]any{
-				xatP19RunCalls(comp, bp1, bp2, lp, xatP21Calls()),
-				xatP21Repeat(bp1, xatP21Calls(), 3),
-				func() any { if alEqual(evalBin, "") { return nil }; return xatP21EvalCalls(evalBin, lp, xatP21Calls()) }(),
-				xatCmdCallOk(
-					comp,
-					"--jit-aln",
-					lp,
-					"p21-sb",
-					"#(ok (-7 10 \"a\" \"b\" \"c\" q))",
-					"Phase21 sandbox map-keys order",
-				),
-				xatCmdCallOk(
-					comp,
-					"--jit-aln",
-					lp,
-					"p21-fuel-len",
-					"#(ok 300)",
-					"Phase21 sandbox fuel baseline",
-				),
-				xatCmdCallOk(
-					comp,
-					"--jit-aln",
-					lp,
-					"p21-fuel-keys",
-					"#(err \"Sandbox fuel limit exceeded\")",
-					"Phase21 sandbox map-keys sort is fuel-metered",
-				),
-				xatCmdCallOk(
-					comp,
-					"--jit-aln",
-					lp,
-					"p21-mem-len",
-					"#(ok 300)",
-					"Phase21 sandbox memory baseline",
-				),
-				xatCmdCallOk(
-					comp,
-					"--jit-aln",
-					lp,
-					"p21-mem-keys",
-					"#(err \"Sandbox memory limit exceeded\")",
-					"Phase21 sandbox map-keys sort is memory-metered",
-				),
-				xatCmdCallOk("/usr/bin/timeout", "120", bp1, "p21-big", "(100000 t t)", "Phase21 100k keys -O1"),
-				xatCmdCallOk("/usr/bin/timeout", "120", bp2, "p21-big", "(100000 t t)", "Phase21 100k keys -O2"),
-				xatCmdCallOk(
-					comp,
-					"--jit-aln",
-					lp,
-					"p21-sb-shadow",
-					"#(ok (\"a\" \"b\" \"c\"))",
-					"Phase21 sandbox map-keys with user-shadowed reverse/get",
-				),
-				xatCmdCallOk(
-					comp,
-					"--jit-aln",
-					lp,
-					"p21-fuel-sort",
-					"#(err \"Sandbox fuel limit exceeded\")",
-					"Phase21 sandbox sort charges fuel",
-				),
-				xatCmdCallOk(
-					comp,
-					"--jit-aln",
-					lp,
-					"p21-fuel-sort-ok",
-					"#(ok 300)",
-					"Phase21 sandbox sort within fuel",
-				),
-				xatCmdCallOk(
-					comp,
-					"--jit-aln",
-					lp,
-					"p21-fuel-str-bypass",
-					"#(err \"Sandbox fuel limit exceeded\")",
-					"Phase21 sandbox shared-prefix string sort is fuel-metered",
-				),
-				xatP21ShadowRun(dm, comp, td),
-				xatP21ThreadRun(dm, comp, evalBin, td),
-				xatP21FmtCliRun(alGet(cfg, "cli"), td),
-				xatP21DefmacroRun(dm, cfg, td),
-				xatP21SeedCheck(bp1),
-			},
-		)
-	}
 }
 
 // Phase 21: run canonical `map-keys` parity/repeat/seed/sandbox checks, stdlib shadowing, `->>`, `--fmt` CLI, and full `defmacro`/XAO suites.
@@ -23945,13 +23343,16 @@ func xatRunPhase21(cfg any, td any) any {
 		},
 	)
 	_st := xatDmStop(dm)
-	e := func() any { if (vecp(tr) && alEq(alAt(tr, 0), alSym("ok"))) { return alAt(tr, 1) }; return alCat("Phase21 exception: ", alStr(alAt(tr, 1))) }()
-	if (!(e == nil)) {
-		return e
-	} else {
-		print(alCat("  [PASS] Phase 21 (", alStr(xatMsSince(t0)), " ms): ", "canonical map-keys order (mixed/nested/map keys, 200000-deep lists, 20000-deep maps)+builtin-shadowing immunity+slice/f64 key speed+3 repeated runs+-O1/-O2/GC64K/JIT/evaluator parity+", "sandbox order/fuel/memory metering+100k keys+per-process random hash seed OK"))
-		return nil
-	}
+	return alOr(
+		func() any { if (vecp(tr) && alEq(alAt(tr, 0), alSym("ok"))) { return alAt(tr, 1) }; return alCat("Phase21 exception: ", alStr(alAt(tr, 1))) }(),
+		func() any {
+			return xatPass(
+				t0,
+				"Phase 21",
+				alCat("canonical map-keys order (mixed/nested/map keys, 200000-deep lists, 20000-deep maps)+builtin-shadowing immunity+slice/f64 key speed+3 repeated runs+-O1/-O2/GC64K/JIT/evaluator parity+", "sandbox order/fuel/memory metering+100k keys+per-process random hash seed OK"),
+			)
+		},
+	)
 }
 
 // Return the first line of a string with trailing LF/CR stripped.
@@ -24028,16 +23429,16 @@ func xatRgExpectLine(argv any, exp any, label any) any {
 // Compile a regression case to an ELF binary and verify its `main` output line (optionally under 64KB GC).
 // !caps: !exec
 func xatRgRunCompiled(comp any, bin any, entry any, lp any, bp any, exp any, label any, gc any) any {
-	ce := xatCompileElf(comp, entry, lp, bp, label)
-	if (!(ce == nil)) {
-		return ce
-	} else {
-		return xatRgExpectLine(
-			func() any { if alTruthy(gc) { return []any{bp, "--gc-size", "65536", "--call", "main"} }; return []any{bp, "--call", "main"} }(),
-			exp,
-			label,
-		)
-	}
+	return alOr(
+		xatCompileElf(comp, entry, lp, bp, label),
+		func() any {
+			return xatRgExpectLine(
+				func() any { if alTruthy(gc) { return []any{bp, "--gc-size", "65536", "--call", "main"} }; return []any{bp, "--call", "main"} }(),
+				exp,
+				label,
+			)
+		},
+	)
 }
 
 // Format one executed case/mode result as (err . log-line).
@@ -24977,8 +24378,11 @@ func xatRgAggregate(prep any, resMap any, td any, t0 any) any {
 	} else if (n == 0) {
 		return "Regress: 0 cases passed"
 	} else {
-		print(alCat("  [PASS] Regress (", alStr(xatMsSince(t0)), " ms): ", alStr(n), " tests/regress cases (-O1/-O2/GC64K/eval + a64/notc per header) OK"))
-		return nil
+		return xatPass(
+			t0,
+			"Regress",
+			alCat(alStr(n), " tests/regress cases (-O1/-O2/GC64K/eval + a64/notc per header) OK"),
+		)
 	}
 }
 

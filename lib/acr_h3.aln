@@ -262,10 +262,16 @@
               ((has seen (car k)) nil)
               (t (settings-valid s (cdr v) (put seen (car k) t)))))))))
 
+  ;; Bind adjacent QUIC varint results without attempting the second read when the first fails.
+  (defmacro with-vlq-pair (names s off &rest body)
+    (let ((fst (car names)) (snd (car (cdr names))))
+      `(let* ((,fst (q/quic-vlq-decode ,s ,off))
+              (,snd (if (null ,fst) nil (q/quic-vlq-decode ,s (cdr ,fst)))))
+         ,@body)))
+
   ;; Decode the pairs of a validated SETTINGS payload.
   (def- dec-settings ((s str) (off i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (let* ((k (q/quic-vlq-decode s off))
-           (v (if (null k) nil (q/quic-vlq-decode s (cdr k)))))
+    (with-vlq-pair (k v) s off
       (if (or (null k) (null v)) (reverse acc) (dec-settings s (cdr v) (cons (cons (car k) (car v)) acc)))))
 
   ;; Decode a payload that must be exactly one varint.
@@ -298,8 +304,7 @@
 
   ;; Decode the complete frame at off as (frame . next).
   (def- frame-at ((s str) (off i64)) -> (? (pair H3Frame i64))
-    (let* ((t1 (q/quic-vlq-decode s off))
-           (l1 (if (null t1) nil (q/quic-vlq-decode s (cdr t1)))))
+    (with-vlq-pair (t1 l1) s off
       (if (or (null t1) (null l1)) nil
         (let* ((p0 (cdr l1))
                (n (car l1))
@@ -637,14 +642,13 @@
   ;; end of the stream is H3_FRAME_ERROR (262). Returns 0 when every frame is permitted.
   (def- request-frame-code ((s str) (off i64) (from-server bool)) -> i64
     (if (fx>= off (len s)) 0
-      (let* ((t1 (q/quic-vlq-decode s off))
-             (l1 (if (null t1) nil (q/quic-vlq-decode s (cdr t1))))
-             (ft (if (null t1) -1 (car t1))))
-        (cond
-          ((or (fx= ft 2) (fx= ft 3) (fx= ft 4) (fx= ft 6) (fx= ft 7) (fx= ft 8) (fx= ft 9) (fx= ft 13)) 261)
-          ((fx= ft 5) (if from-server 264 261))
-          ((or (null l1) (fx> (car l1) (fx- (len s) (cdr l1)))) 262)
-          (t (request-frame-code s (fx+ (cdr l1) (car l1)) from-server))))))
+      (with-vlq-pair (t1 l1) s off
+        (let ((ft (if (null t1) -1 (car t1))))
+          (cond
+            ((or (fx= ft 2) (fx= ft 3) (fx= ft 4) (fx= ft 6) (fx= ft 7) (fx= ft 8) (fx= ft 9) (fx= ft 13)) 261)
+            ((fx= ft 5) (if from-server 264 261))
+            ((or (null l1) (fx> (car l1) (fx- (len s) (cdr l1)))) 262)
+            (t (request-frame-code s (fx+ (cdr l1) (car l1)) from-server)))))))
 
   ;; Test hook: the H3 connection error for a complete request (from-server nil) or response stream, or 0.
   (def h3-request-frame-check ((wire str) (from-server bool)) -> i64 (request-frame-code wire 0 from-server))
@@ -686,8 +690,7 @@
 
   ;; Declared payload length of the frame at the start of buf, or -1 while its header is incomplete.
   (def- declared-len ((buf str)) -> i64
-    (let* ((t1 (q/quic-vlq-decode buf 0))
-           (l1 (if (null t1) nil (q/quic-vlq-decode buf (cdr t1)))))
+    (with-vlq-pair (t1 l1) buf 0
       (if (null l1) -1 (car l1))))
 
   ;; Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf:

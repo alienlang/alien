@@ -209,6 +209,50 @@ export namespace acr_raft {
     readonly statReord: bigint;
   }
 
+  /** Thread a struct through a sequence of (setter-fn value) updates in left-to-right order. */
+  // macro
+  export function setSt(st: unknown, ...updates: readonly unknown[]): unknown {
+    const go = ((self, acc, us) => {
+      if ((us === null)) {
+        return acc;
+      } else {
+        return self(self, [head(head(us)), acc, head(tail(head(us)))], tail(us));
+      }
+    });
+    return go(go, st, updates);
+  }
+
+  /** Emit a correlated router control RPC allocating ref via new-ref and awaiting reply up to 2000 ms. */
+  // macro
+  export function rcall(cluster: unknown, msgCtor: unknown, ...args: readonly unknown[]): unknown {
+    return [
+      sym("let"),
+      [[sym("__ref"), [sym("new-ref"), cluster]]],
+      [
+        sym("router-call"),
+        cluster,
+        sym("__ref"),
+        cons(msgCtor, cons([sym("self")], cons(sym("__ref"), args))),
+        2000n
+      ]
+    ];
+  }
+
+  /** Emit a correlated router RPC and extract one RaftResult variant, returning default on nil or mismatch. */
+  // macro
+  export function rcallAs(cluster: unknown, msgCtor: unknown, args: unknown, default_: unknown, pat: unknown, expr: unknown): unknown {
+    return [
+      sym("let"),
+      [[sym("__res"), cons(sym("rcall"), cons(cluster, cons(msgCtor, args)))]],
+      [
+        sym("if"),
+        [sym("null"), sym("__res")],
+        default_,
+        [sym("match"), sym("__res"), [pat, expr], [sym("_"), default_]]
+      ]
+    ];
+  }
+
   /** Logical clock period in milliseconds: one heartbeat per tick on leaders. */
   // local
   function tickMs(): bigint {
@@ -314,29 +358,14 @@ export namespace acr_raft {
   /** Append one entry at last-index + 1 in O(log n), updating the cached tail index and term. */
   // local
   function stAppend(st: RaftNodeState, e: RaftLogEntry): RaftNodeState {
-    return raftnodestateWithLastTerm(
-      raftnodestateWithLastIndex(
-        raftnodestateWithLog(st, mapPut(raftnodestateLog(st), raftlogentryIndex(e), e)),
-        raftlogentryIndex(e)
-      ),
-      raftlogentryTerm(e)
-    );
+    return setSt(st, raftnodestateWithLog(mapPut(raftnodestateLog(st), raftlogentryIndex(e), e)), raftnodestateWithLastIndex(raftlogentryIndex(e)), raftnodestateWithLastTerm(raftlogentryTerm(e)));
   }
 
   /** Drop every entry after keep-index (conflict truncation), recomputing the cached tail. */
   // local
   function stTruncateAfter(st: RaftNodeState, keepIndex: bigint): RaftNodeState {
     const keepTerm = raftTermAt(st, keepIndex);
-    return raftnodestateWithLastTerm(
-      raftnodestateWithLastIndex(
-        raftnodestateWithLog(
-          st,
-          logDropRange(raftnodestateLog(st), al_wrap((keepIndex + 1n)), raftnodestateLastIndex(st))
-        ),
-        keepIndex
-      ),
-      keepTerm
-    );
+    return setSt(st, raftnodestateWithLog(logDropRange(raftnodestateLog(st), al_wrap((keepIndex + 1n)), raftnodestateLastIndex(st))), raftnodestateWithLastIndex(keepIndex), raftnodestateWithLastTerm(keepTerm));
   }
 
   /** Insert chronological entries into an indexed log map. */
@@ -390,10 +419,7 @@ export namespace acr_raft {
   // local
   function stepDownIfHigher(st: RaftNodeState, rpcTerm: bigint): RaftNodeState {
     if ((rpcTerm > raftnodestateTerm(st))) {
-      return raftnodestateWithVotedFor(
-        raftnodestateWithRole(raftnodestateWithTerm(st, rpcTerm), sym("follower")),
-        null
-      );
+      return setSt(st, raftnodestateWithTerm(rpcTerm), raftnodestateWithRole(sym("follower")), raftnodestateWithVotedFor(null));
     } else {
       return st;
     }
@@ -1637,16 +1663,7 @@ export namespace acr_raft {
           al_wrap((raftrouterstStatDup(rs1) + 1n))
         ));
       } else if ((al_truthy(chaosHit(raftrouterstReorderEvery(rs1), c)) && (raftrouterstHeld(rs1) === null))) {
-        return raftrouterstWithHeld(
-          raftrouterstWithHeldTo(
-            raftrouterstWithHeldFrom(
-              raftrouterstWithStatReord(rs1, al_wrap((raftrouterstStatReord(rs1) + 1n))),
-              from
-            ),
-            to
-          ),
-          rpc
-        );
+        return setSt(rs1, raftrouterstWithStatReord(al_wrap((raftrouterstStatReord(rs1) + 1n))), raftrouterstWithHeldFrom(from), raftrouterstWithHeldTo(to), raftrouterstWithHeld(rpc));
       } else {
         routerDeliver(rs1, from, to, rpc);
         return releaseHeld(raftrouterstWithStatFwd(rs1, al_wrap((raftrouterstStatFwd(rs1) + 1n))));
@@ -1798,10 +1815,7 @@ export namespace acr_raft {
       const dropEvery = __xar_msg.dropEvery;
       const dupEvery = __xar_msg.dupEvery;
       const reorderEvery = __xar_msg.reorderEvery;
-      const rs1 = raftrouterstWithReorderEvery(
-        raftrouterstWithDupEvery(raftrouterstWithDropEvery(rs, dropEvery), dupEvery),
-        reorderEvery
-      );
+      const rs1 = setSt(rs, raftrouterstWithDropEvery(dropEvery), raftrouterstWithDupEvery(dupEvery), raftrouterstWithReorderEvery(reorderEvery));
       const rs2 = ((reorderEvery > 0n) ? rs1 : releaseHeld(rs1));
       send(replyTo, RaftReply(ref, ResBool(true)));
       return routerLoop(rs2);
@@ -2084,87 +2098,43 @@ export namespace acr_raft {
   /** Split the transport into group-a, group-b, and a third group of all unlisted nodes. */
   /** @caps !actors */
   export function raftPartition(cluster: RaftCluster, groupA: readonly bigint[], groupB: readonly bigint[]): boolean {
-    return resultBool((() => {
-      const ref = newRef(cluster);
-      return routerCall(cluster, ref, RouterPartition(self(), ref, groupA, groupB), 2000n);
-    })());
+    return resultBool(rcall(cluster, routerpartition, groupA, groupB));
   }
 
   /** Restore full transport connectivity. */
   /** @caps !actors */
   export function raftHeal(cluster: RaftCluster): boolean {
-    return resultBool((() => {
-      const ref = newRef(cluster);
-      return routerCall(cluster, ref, RouterHeal(self(), ref), 2000n);
-    })());
+    return resultBool(rcall(cluster, routerheal));
   }
 
   /** Crash one replica: it stops participating but keeps persistent state for restart. */
   /** @caps !actors */
   export function raftKillNode(cluster: RaftCluster, id: bigint): boolean {
-    return resultBool((() => {
-      const ref = newRef(cluster);
-      return routerCall(cluster, ref, RouterAlive(self(), ref, id, null), 2000n);
-    })());
+    return resultBool(rcall(cluster, routeralive, id, null));
   }
 
   /** Restart one replica; it catches up from AppendEntries or an InstallSnapshot. */
   /** @caps !actors */
   export function raftRestartNode(cluster: RaftCluster, id: bigint): boolean {
-    return resultBool((() => {
-      const ref = newRef(cluster);
-      return routerCall(cluster, ref, RouterAlive(self(), ref, id, true), 2000n);
-    })());
+    return resultBool(rcall(cluster, routeralive, id, true));
   }
 
   /** Enable deterministic transport chaos: drop, duplicate, or reorder every k-th peer RPC (0 = off). */
   /** @caps !actors */
   export function raftSetChaos(cluster: RaftCluster, dropEvery: bigint, dupEvery: bigint, reorderEvery: bigint): boolean {
-    return resultBool((() => {
-      const ref = newRef(cluster);
-      return routerCall(cluster, ref, RouterChaos(self(), ref, dropEvery, dupEvery, reorderEvery), 2000n);
-    })());
+    return resultBool(rcall(cluster, routerchaos, dropEvery, dupEvery, reorderEvery));
   }
 
   /** Return #(forwarded dropped duplicated reordered) peer RPC counters, or nil on timeout. */
   /** @caps !actors */
   export function raftChaosStats(cluster: RaftCluster): [bigint, bigint, bigint, bigint] | null {
-    const res = (() => {
-      const ref = newRef(cluster);
-      return routerCall(cluster, ref, RouterStats(self(), ref), 2000n);
-    })();
-    if ((res === null)) {
-      return null;
-    } else {
-      const __xar_m = res;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ResStats")) {
-        const f = __xar_m.forwarded;
-        const d = __xar_m.dropped;
-        const u = __xar_m.duplicated;
-        const r = __xar_m.reordered;
-        return [f, d, u, r];
-      }
-      return null;
-    }
+    return rcallAs(cluster, routerstats, null, null, ResStats(f, d, u, r), [f, d, u, r]);
   }
 
   /** Return the discovered majority-backed leader id, or -1 while none is known. */
   /** @caps !actors */
   export function raftLeader(cluster: RaftCluster): bigint {
-    const res = (() => {
-      const ref = newRef(cluster);
-      return routerCall(cluster, ref, RouterLeader(self(), ref), 2000n);
-    })();
-    if ((res === null)) {
-      return -1n;
-    } else {
-      const __xar_m = res;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ResLeader")) {
-        const id = __xar_m.leaderId;
-        return id;
-      }
-      return -1n;
-    }
+    return rcallAs(cluster, routerleader, null, -1n, ResLeader(id), id);
   }
 
   /** Poll for a majority-backed leader for up to timeout-ms, returning its id or -1. */
@@ -2182,38 +2152,19 @@ export namespace acr_raft {
   /** Return a snapshot of one replica's Raft state (alive is nil while crashed), or nil. */
   /** @caps !actors */
   export function raftNodeState(cluster: RaftCluster, id: bigint): RaftNodeState | null {
-    const res = (() => {
-      const ref = newRef(cluster);
-      return routerCall(cluster, ref, RouterInspect(self(), ref, id), 2000n);
-    })();
-    if ((res === null)) {
-      return null;
-    } else {
-      const __xar_m = res;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ResState")) {
-        const st = __xar_m.st;
-        return st;
-      }
-      return null;
-    }
+    return rcallAs(cluster, routerinspect, id(), null, ResState(st), st);
   }
 
   /** Compact the discovered leader at lastApplied; lagging peers then receive InstallSnapshot. */
   /** @caps !actors */
   export function raftSnapshot(cluster: RaftCluster): boolean {
-    return resultBool((() => {
-      const ref = newRef(cluster);
-      return routerCall(cluster, ref, RouterSnapshot(self(), ref), 2000n);
-    })());
+    return resultBool(rcall(cluster, routersnapshot));
   }
 
   /** Stop the router and every replica actor. */
   /** @caps !actors */
   export function raftClusterStop(cluster: RaftCluster): boolean {
-    return resultBool((() => {
-      const ref = newRef(cluster);
-      return routerCall(cluster, ref, RouterStop(self(), ref), 2000n);
-    })());
+    return resultBool(rcall(cluster, routerstop));
   }
 
 }

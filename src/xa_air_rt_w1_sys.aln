@@ -856,6 +856,9 @@
           (tc-store semi-size isz))
         (ret 1)))
 
+    ;; Old-generation bump allocation of nbytes for a large request (rt_w2s_alloc_old_large): a full old generation
+    ;; first takes a major GC sized for the request (is-major = its size), which rt_gc_run consumes on entry, so a
+    ;; caught OOM from that collection leaves no request behind.
     (routine "rt_old_alloc" ((nbytes i64)) -> (i64)
       (attrs noguard)
       (if (u> nbytes 536870912)
@@ -2422,6 +2425,11 @@
              (alt_s i64 (tc-load old-alt-start))
              (alt_e i64 (tc-load old-alt-end))
              (maj_req i64 (tc-load is-major)))
+        ;; Consume the pending major-GC request (rt_old_alloc's request size, or 1 for a forced major GC): maj_req carries
+        ;; it from here on, so no exit of this collection, its catchable OOMs included, leaves it behind. A stale request
+        ;; made the first collection after a caught OOM a major GC sized for the abandoned request again (Opus Rev
+        ;; 774c0242: under RLIMIT_AS, the churn after an xa-try that caught a failed large request died).
+        (tc-store is-major 0)
         ;; A ring spare (old-alt tagged with bit 0, rt_w1s_ring_ok) only serves collections of the main heap; drop the
         ;; ring before anything else when this collection is not one (no old-gen, a pool scratch heap, or a nursery
         ;; that no longer starts at the with-arena reservation).
@@ -2487,7 +2495,6 @@
                 (tc-store old-alt-start ns)
                 (tc-store old-alt-end ne)
                 (tc-store old-bump 0)
-                (tc-store is-major 0)
                 (tc-store remset-count 0)
                 (tc-store gc-minor-cnt (+ (tc-load gc-minor-cnt) 1))
                 (tc-store gc-bytes-live (- new_hp to_s))
@@ -2622,7 +2629,6 @@
                   (tc-store semi-size s_cur)
                   (tc-store gc-bytes-live live_o))
                 (tc-store remset-count 0)
-                (tc-store is-major 0)
                 (tc-store gc-major-cnt (+ (tc-load gc-major-cnt) 1))
                 (if (and (!= alt_s 0) (== ring_keep 0) (!= alt_s os) (u> alt_e alt_s))
                   (if (and (!= ns 0) (u> (- alt_e alt_s) nsz))

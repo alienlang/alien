@@ -725,6 +725,68 @@ def xa_acr_links_routines():
         ],
         [
             sym("routine"),
+            "rt_acr_pid_alive",
+            [[sym("target_pid_val"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("call-void"), "rt_w1s_chk_cap", 32],
+            [
+                sym("let"),
+                [[sym("wp"), sym("i64"), [sym("val->i64"), sym("target_pid_val")]]],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("!="), [sym("and"), sym("wp"), 7], 5],
+                        [
+                            sym("!="),
+                            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wp"), 5]], 0], 248],
+                            72
+                        ]
+                    ],
+                    [
+                        sym("progn"),
+                        [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_not_pid"]],
+                        [sym("ret"), [None]]
+                    ]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [
+                            sym("raw_pid"),
+                            sym("i64"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wp"), 5]], 8]
+                        ],
+                        [sym("dst_node"), sym("i64"), [sym("shr"), sym("raw_pid"), 32]],
+                        [sym("dst_local"), sym("i64"), [sym("and"), sym("raw_pid"), 4294967295]],
+                        [
+                            sym("my_node"),
+                            sym("i64"),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_node_id"]], 0]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("and"), [sym("!="), sym("dst_node"), sym("my_node")], [sym("!="), sym("dst_node"), 0]],
+                        [sym("ret"), [sym("true")]]
+                    ],
+                    [
+                        sym("let"),
+                        [[sym("target"), sym("i64"), [sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]]],
+                        [sym("if"), [sym("=="), sym("target"), 0], [sym("ret"), [None]]],
+                        [
+                            sym("let"),
+                            [[sym("live"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("target")], 88]]],
+                            [sym("call-void"), "rt_acr_desc_release", sym("target")],
+                            [sym("ret"), [sym("if"), [sym("!="), sym("live"), 0], [sym("true")], [None]]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_acr_trap_exit",
             [[sym("flag_val"), sym("val")]],
             sym("->"),
@@ -2291,6 +2353,7 @@ def xa_acr_links_expected_sigs():
         ["rt_acr_otp_deliver_exit_sym", ["i64", "i64", "i64"], None],
         ["rt_acr_link", ["val"], ["val"]],
         ["rt_acr_unlink", ["val"], ["val"]],
+        ["rt_acr_pid_alive", ["val"], ["val"]],
         ["rt_acr_trap_exit", ["val"], ["val"]],
         ["rt_acr_exit_signal", ["val", "val"], ["val"]],
         ["rt_acr_propagate_links", ["i64", "i64"], None],
