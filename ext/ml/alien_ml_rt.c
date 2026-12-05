@@ -954,6 +954,10 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
  * Unified Compute Op Executor (Standalone + BATCH_RUN)
  * ------------------------------------------------------------------------- */
 
+/* CR1-W5 begin */
+#include "rt_featprep_ops.h"
+/* CR1-W5 end */
+
 static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
                             const uint64_t *reg_h, int cur_op,
                             uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
@@ -1699,6 +1703,12 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         return rt_cuda_vec_softmax_row(st, rt_lookup_handle(st, h), rows, cols,
                                        out_h, errcode, errbuf, errsz);
     }
+    /* CR1-W5 begin */
+    if (fp_verb(verb)) {
+        FpRpc rpc = {st, in_batch, reg_h, cur_op, out_h, errcode, errbuf, errsz};
+        return fp_exec(&rpc, toks, ntoks);
+    }
+    /* CR1-W5 end */
     strcpy(errcode, "ERR_PARSE");
     snprintf(errbuf, errsz, "unknown compute verb");
     return false;
@@ -1723,6 +1733,9 @@ static bool is_compute_verb(const char *v) {
            strcmp(v, "CUDA_VEC_BIN") == 0 || strcmp(v, "CUDA_VEC_BCAST") == 0 ||
            strcmp(v, "CUDA_VEC_UNARY") == 0 || strcmp(v, "CUDA_TRIL_MASK") == 0 ||
            strcmp(v, "CUDA_COPY_STRIDED_F32") == 0 || strcmp(v, "CUDA_COPY_STRIDED_INTO_F32") == 0 ||
+           /* CR1-W5 begin */
+           fp_verb(v) ||
+           /* CR1-W5 end */
            strcmp(v, "CUDA_REDUCE_ROW_F32") == 0 || strcmp(v, "CUDA_SOFTMAX_ROW_F32") == 0;
 }
 
