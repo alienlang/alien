@@ -1171,7 +1171,7 @@
   (def- in-dir-argv ((dir str) (argv ArgvList) (ifs EnvOverride)) -> ArgvList
     (let (((head ArgvList) (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
                                  "/bin/sh" "-c"
-                                 "unset -f cd 2>/dev/null; case \"$3\" in -) CDPATH= cd -- \"./-\";; *) CDPATH= cd -- \"$3\";; esac && { case \"$1\" in s) IFS=\"$2\"; export IFS;; u) unset IFS;; esac; shift 3; exec -- \"$@\"; }"
+                                 "unset -f cd 2>/dev/null; case \"$3\" in -) CDPATH= cd -- \"./-\";; *) CDPATH= cd -- \"$3\";; esac && { case \"$1\" in s) IFS=\"$2\"; export IFS;; u) unset IFS;; esac; shift 3; case \"$1\" in -*) _c=\"$1\"; shift; exec \"./$_c\" \"$@\";; *) exec \"$@\";; esac; }"
                                  "_" (at ifs 0) (at ifs 1) dir)))
       (append head argv)))
 
@@ -1342,7 +1342,7 @@
                     (inner (env-command-argv nil (at pe 2) (at rres 1)))
                     ((sh-head ArgvList) (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
                                                "/bin/sh" "-c"
-                                               "unset -f ulimit 2>/dev/null; ulimit -v \"$3\" && { case \"$1\" in s) IFS=\"$2\"; export IFS;; u) unset IFS;; esac; shift 3; exec -- \"$@\"; }"
+                                               "unset -f ulimit 2>/dev/null; ulimit -v \"$3\" && { case \"$1\" in s) IFS=\"$2\"; export IFS;; u) unset IFS;; esac; shift 3; case \"$1\" in -*) _c=\"$1\"; shift; exec \"./$_c\" \"$@\";; *) exec \"$@\";; esac; }"
                                                "_" (at pe 0) (at pe 1) kb-s))
                     (sh-argv (append sh-head inner)))
                (exec-cmd sh-argv stdin))))))))

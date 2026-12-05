@@ -48,10 +48,10 @@ jobs:
       - name: Install optional host tools (clang/LLVM, qemu-aarch64, node)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential clang llvm qemu-user nodejs
+          sudo apt-get install -y -qq build-essential clang llvm qemu-user strace
           ./tools/scripts/setup-deps.sh --check || true
           # The Apple / Android suites resolve these through PATH (llvm-nm, llvm-nm-18, /usr/bin, /opt/llvm/bin).
-          command -v qemu-aarch64 && command -v clang
+          command -v qemu-aarch64 && command -v clang && command -v node && node -v
           command -v llvm-nm || command -v llvm-nm-18
 
       - name: Cold bootstrap (README path) and Stage-2 == Stage-3 fixed point
@@ -148,7 +148,7 @@ jobs:
       - name: Install optional host tools (same set as linux-x64)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential clang llvm qemu-user nodejs
+          sudo apt-get install -y -qq build-essential clang llvm qemu-user strace
           command -v qemu-aarch64
 
       - name: Cold bootstrap
