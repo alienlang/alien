@@ -1,0 +1,411 @@
+;;; lib/exp/db/tao_acr.aln -- Distributed 2-tier ACR TAO Leader/Follower Social Graph Cluster
+;;; Compile with: build/alien --acr --lib-dir lib ...
+;;; Implements Meta TAO's 2-tier architecture inside one ACR process/cluster (zero separate
+;;; Memcache/MySQL/Wormhole stack): N sharded authoritative TaoLeader actors (id1 % N) +
+;;; M bounded TaoFollower read-cache actors with read-your-own-writes, push invalidation,
+;;; and idempotent async cross-shard inverse edge delivery.
+
+(module exp.db.tao_acr
+  (export
+    TaoReply TaoOk TaoObjReply TaoAssocsReply TaoCountReply TaoCacheStatsReply TaoErr
+    TaoLeaderCmd TaoLRegInv TaoLObjAdd TaoLObjGet TaoLObjUpd TaoLAssocAdd TaoLAssocDel
+    TaoLAssocRange TaoLAssocCount TaoLAddFollower TaoLStop
+    TaoFollowerCmd TaoFObjGet TaoFObjAdd TaoFAssocAdd TaoFAssocRange TaoFAssocCount
+    TaoFInvalidateObj TaoFInvalidateAssoc TaoFStats TaoFStop
+    TaoCluster make-taocluster taocluster-leaders taocluster-followers taocluster-n-shards
+    tao-cluster-start tao-cluster-register-inverse
+    tao-cluster-obj-add tao-cluster-obj-get
+    tao-cluster-assoc-add tao-cluster-assoc-range tao-cluster-assoc-count
+    tao-cluster-follower-stats tao-cluster-stop)
+
+  (import exp.db.types :as dbt)
+  (import exp.db.tao :as tao)
+  (import result :as res)
+
+  ;; Replies returned from TaoLeader or TaoFollower actors to callers.
+  (data TaoReply
+    (TaoOk (ref i64))
+    (TaoObjReply (ref i64) (obj (? tao/TaoObj)))
+    (TaoAssocsReply (ref i64) (edges (list tao/TaoAssoc)))
+    (TaoCountReply (ref i64) (cnt i64))
+    (TaoCacheStatsReply (ref i64) (hits i64) (misses i64))
+    (TaoErr (ref i64) (msg str)))
+
+  ;; Commands accepted by each authoritative sharded TaoLeader actor.
+  (data TaoLeaderCmd
+    (TaoLRegInv (atype sym) (inv sym) (reply-to (pid TaoReply)) (ref i64))
+    (TaoLObjAdd (id i64) (otype sym) (data str) (reply-to (pid TaoReply)) (ref i64))
+    (TaoLObjGet (id i64) (reply-to (pid TaoReply)) (ref i64))
+    (TaoLObjUpd (id i64) (data str) (reply-to (pid TaoReply)) (ref i64))
+    (TaoLAssocAdd (id1 i64) (atype sym) (id2 i64) (time i64) (data str) (is-inv bool)
+                  (reply-to (? (pid TaoReply))) (ref i64))
+    (TaoLAssocDel (id1 i64) (atype sym) (id2 i64) (is-inv bool) (reply-to (? (pid TaoReply))) (ref i64))
+    (TaoLAssocRange (id1 i64) (atype sym) (pos i64) (limit i64) (reply-to (pid TaoReply)) (ref i64))
+    (TaoLAssocCount (id1 i64) (atype sym) (reply-to (pid TaoReply)) (ref i64))
+    (TaoLAddFollower (fpid (pid TaoFollowerCmd)) (reply-to (pid TaoReply)) (ref i64))
+    (TaoLSetPeers (peers (vec (pid TaoLeaderCmd))) (reply-to (pid TaoReply)) (ref i64))
+    (TaoLStop))
+
+  ;; Commands accepted by each bounded TaoFollower read-cache actor.
+  (data TaoFollowerCmd
+    (TaoFObjGet (id i64) (reply-to (pid TaoReply)) (ref i64))
+    (TaoFObjAdd (id i64) (otype sym) (data str) (reply-to (pid TaoReply)) (ref i64))
+    (TaoFAssocAdd (id1 i64) (atype sym) (id2 i64) (time i64) (data str) (reply-to (pid TaoReply)) (ref i64))
+    (TaoFAssocRange (id1 i64) (atype sym) (pos i64) (limit i64) (reply-to (pid TaoReply)) (ref i64))
+    (TaoFAssocCount (id1 i64) (atype sym) (reply-to (pid TaoReply)) (ref i64))
+    (TaoFInvalidateObj (id i64))
+    (TaoFInvalidateAssoc (id1 i64) (atype sym))
+    (TaoFStats (reply-to (pid TaoReply)) (ref i64))
+    (TaoFStop))
+
+  ;; Handle to a 2-tier distributed ACR TAO cluster (N leader shards + M follower read caches).
+  (struct TaoCluster
+    (leaders (vec (pid TaoLeaderCmd)))
+    (followers (vec (pid TaoFollowerCmd)))
+    (n-shards i64))
+
+  ;; Overflow-safe non-negative shard index mapping any 61-bit signed id (including DB-I61-MIN) to 0..n-1.
+  (def- id-to-shard ((id i64) (n i64)) -> i64
+    (let ((r (fxmod id n)))
+      (if (fx< r 0) (fx+ r n) r)))
+
+  ;; Broadcast an object invalidation notice to all peer followers (skipping the originating write-through follower).
+  (def- push-inv-obj ((fs (list (pid TaoFollowerCmd))) (id i64) (skip (? (pid TaoReply)))) -> bool !actors
+    (if (null fs)
+      t
+      (let* ((fp (car fs))
+             (_ (if (and (not (null skip)) (equal fp skip)) nil (send fp (TaoFInvalidateObj id)))))
+        (push-inv-obj (cdr fs) id skip))))
+
+  ;; Broadcast an association invalidation notice to all peer followers (skipping the originating write-through follower).
+  (def- push-inv-assoc ((fs (list (pid TaoFollowerCmd))) (id1 i64) (atype sym) (skip (? (pid TaoReply)))) -> bool !actors
+    (if (null fs)
+      t
+      (let* ((fp (car fs))
+             (_ (if (and (not (null skip)) (equal fp skip)) nil (send fp (TaoFInvalidateAssoc id1 atype)))))
+        (push-inv-assoc (cdr fs) id1 atype skip))))
+
+  ;; Authoritative TaoLeader shard actor event loop with push invalidation & cross-shard async inverse delivery.
+  (def- leader-loop ((sid i64) (st tao/TaoStore) (followers (list (pid TaoFollowerCmd)))
+                     (peers (vec (pid TaoLeaderCmd)))) -> bool !actors
+    (recv-match
+      ((TaoLRegInv atype inv rto ref)
+       (let ((_ (send rto (TaoOk ref))))
+         (leader-loop sid (tao/tao-register-inverse st atype inv) followers peers)))
+      ((TaoLObjAdd id otype data rto ref)
+       (match (tao/tao-obj-add st id otype data)
+         ((res/Err e)
+          (let ((_ (send rto (TaoErr ref (dbt/db-err-msg e)))))
+            (leader-loop sid st followers peers)))
+         ((res/Ok st2)
+          (let ((_i (push-inv-obj followers id rto))
+                (_r (send rto (TaoOk ref))))
+            (leader-loop sid st2 followers peers)))))
+      ((TaoLObjGet id rto ref)
+       (let ((_ (send rto (TaoObjReply ref (tao/tao-obj-get st id)))))
+         (leader-loop sid st followers peers)))
+      ((TaoLObjUpd id data rto ref)
+       (match (tao/tao-obj-update st id data)
+         ((res/Err e)
+          (let ((_ (send rto (TaoErr ref (dbt/db-err-msg e)))))
+            (leader-loop sid st followers peers)))
+         ((res/Ok st2)
+          (let ((_i (push-inv-obj followers id rto))
+                (_r (send rto (TaoOk ref))))
+            (leader-loop sid st2 followers peers)))))
+      ((TaoLAssocAdd id1 atype id2 time data is-inv rto ref)
+       (let* ((st1 (tao/tao-assoc-add-single st id1 atype id2 time data))
+              (inv (if is-inv nil (tao/tao-inverse-of st1 atype)))
+              (nsh (len peers))
+              (st2 (if (null inv)
+                     st1
+                     (let ((inv-sid (if (fx> nsh 0) (id-to-shard id2 nsh) sid)))
+                       (if (fx= inv-sid sid)
+                         (let ((_ii (push-inv-assoc followers id2 inv nil)))
+                           (tao/tao-assoc-add-single st1 id2 inv id1 time data))
+                         (let ((_as (send (at peers inv-sid)
+                                          (TaoLAssocAdd id2 inv id1 time data t nil 0))))
+                           st1)))))
+              (_i (push-inv-assoc followers id1 atype rto))
+              (_r (if (null rto) nil (send rto (TaoOk ref)))))
+         (leader-loop sid st2 followers peers)))
+      ((TaoLAssocDel id1 atype id2 is-inv rto ref)
+       (let* ((st1 (tao/tao-assoc-del-single st id1 atype id2))
+              (inv (if is-inv nil (tao/tao-inverse-of st1 atype)))
+              (nsh (len peers))
+              (st2 (if (null inv)
+                     st1
+                     (let ((inv-sid (if (fx> nsh 0) (id-to-shard id2 nsh) sid)))
+                       (if (fx= inv-sid sid)
+                         (let ((_ii (push-inv-assoc followers id2 inv nil)))
+                           (tao/tao-assoc-del-single st1 id2 inv id1))
+                         (let ((_as (send (at peers inv-sid)
+                                          (TaoLAssocDel id2 inv id1 t nil 0))))
+                           st1)))))
+              (_i (push-inv-assoc followers id1 atype rto))
+              (_r (if (null rto) nil (send rto (TaoOk ref)))))
+         (leader-loop sid st2 followers peers)))
+      ((TaoLAssocRange id1 atype pos lim rto ref)
+       (let ((_ (send rto (TaoAssocsReply ref (tao/tao-assoc-range st id1 atype pos lim)))))
+         (leader-loop sid st followers peers)))
+      ((TaoLAssocCount id1 atype rto ref)
+       (let ((_ (send rto (TaoCountReply ref (tao/tao-assoc-count st id1 atype)))))
+         (leader-loop sid st followers peers)))
+      ((TaoLAddFollower fpid rto ref)
+       (let ((_ (send rto (TaoOk ref))))
+         (leader-loop sid st (cons fpid followers) peers)))
+      ((TaoLSetPeers ps rto ref)
+       (let ((_ (send rto (TaoOk ref))))
+         (leader-loop sid st followers ps)))
+      (TaoLStop t)))
+
+  ;; Spawn entrypoint for one TaoLeader shard actor.
+  (def- leader-entry ((sid i64)) -> bool !actors
+    (leader-loop sid (tao/tao-empty) nil (vec)))
+
+  ;; Bounded follower read-cache state with monotonic RPC correlation counter preventing stale-reply poisoning.
+  (struct FollowerState
+    (leaders (vec (pid TaoLeaderCmd)))
+    (obj-cache (map i64 tao/TaoObj))
+    (cnt-cache (map str i64))
+    (max-entries i64)
+    (hits i64)
+    (misses i64)
+    (next-ref i64))
+
+  ;; Canonical cache key for (id1, atype) association counts.
+  (def- f-ckey ((id1 i64) (atype sym)) -> str (cat (str id1) ":" (str atype)))
+
+  ;; Evict one entry from a bounded map when at capacity instead of dropping the whole cache.
+  (def- evict-one-i64 ((m (map i64 tao/TaoObj)) (cap i64)) -> (map i64 tao/TaoObj)
+    (if (fx< (len m) cap)
+      m
+      (let ((ks (map-keys m)))
+        (if (null ks) m (del m (car ks))))))
+
+  ;; Evict one entry from a bounded string-keyed count cache when at capacity.
+  (def- evict-one-str ((m (map str i64)) (cap i64)) -> (map str i64)
+    (if (fx< (len m) cap)
+      m
+      (let ((ks (map-keys m)))
+        (if (null ks) m (del m (car ks))))))
+
+  ;; Wait for a leader reply matching exact monotonic correlation ref inside a follower actor.
+  (def- f-await-leader ((ref i64)) -> TaoReply !actors
+    (recv-match
+      ((TaoOk r) :when (= r ref) (TaoOk r))
+      ((TaoObjReply r o) :when (= r ref) (TaoObjReply r o))
+      ((TaoAssocsReply r es) :when (= r ref) (TaoAssocsReply r es))
+      ((TaoCountReply r c) :when (= r ref) (TaoCountReply r c))
+      ((TaoErr r m) :when (= r ref) (TaoErr r m))
+      ((:after 2000) (TaoErr ref "leader timeout"))))
+
+  ;; Bounded TaoFollower cache actor serving local hot reads and write-through updates to TaoLeaders.
+  (def- follower-loop ((fs FollowerState)) -> bool !actors
+    (let* ((ldrs (followerstate-leaders fs))
+           (nsh (len ldrs))
+           (oc (followerstate-obj-cache fs))
+           (cc (followerstate-cnt-cache fs))
+           (cap (followerstate-max-entries fs))
+           (hits (followerstate-hits fs))
+           (misses (followerstate-misses fs))
+           (lref (followerstate-next-ref fs))
+           (nref (fx+ lref 1)))
+      (recv-match
+        ((TaoFObjGet id rto ref)
+         (if (has oc id)
+           (let ((_ (send rto (TaoObjReply ref (get oc id)))))
+             (follower-loop (make-followerstate ldrs oc cc cap (fx+ hits 1) misses lref)))
+           (let* ((_q (send (at ldrs (id-to-shard id nsh)) (TaoLObjGet id (self) lref)))
+                  (rep (f-await-leader lref)))
+             (match rep
+               ((TaoObjReply _ obj)
+                (let* ((oc1 (if (null obj) oc (put (evict-one-i64 oc cap) id obj)))
+                       (_ (send rto (TaoObjReply ref obj))))
+                  (follower-loop (make-followerstate ldrs oc1 cc cap hits (fx+ misses 1) nref))))
+               (_
+                (let ((_ (send rto (TaoObjReply ref nil))))
+                  (follower-loop (make-followerstate ldrs oc cc cap hits (fx+ misses 1) nref))))))))
+        ((TaoFObjAdd id otype data rto ref)
+         (let* ((_q (send (at ldrs (id-to-shard id nsh)) (TaoLObjAdd id otype data (self) lref)))
+                (rep (f-await-leader lref)))
+           (match rep
+             ((TaoOk _)
+              (let* ((oc1 (put (evict-one-i64 oc cap) id (tao/make-taoobj id otype 1 data)))
+                     (_ (send rto (TaoOk ref))))
+                (follower-loop (make-followerstate ldrs oc1 cc cap hits misses nref))))
+             ((TaoErr _ m)
+              (let ((_ (send rto (TaoErr ref m))))
+                (follower-loop (make-followerstate ldrs oc cc cap hits misses nref))))
+             (_
+              (let ((_ (send rto (TaoErr ref "obj add failed"))))
+                (follower-loop (make-followerstate ldrs oc cc cap hits misses nref)))))))
+        ((TaoFAssocAdd id1 atype id2 time data rto ref)
+         (let* ((_q (send (at ldrs (id-to-shard id1 nsh))
+                          (TaoLAssocAdd id1 atype id2 time data nil (self) lref)))
+                (rep (f-await-leader lref))
+                (cc1 (del cc (f-ckey id1 atype)))
+                (_ (send rto (match rep ((TaoOk _) (TaoOk ref)) ((TaoErr _ m) (TaoErr ref m)) (_ (TaoErr ref "assoc add err"))))))
+           (follower-loop (make-followerstate ldrs oc cc1 cap hits misses nref))))
+        ((TaoFAssocRange id1 atype pos lim rto ref)
+         (let* ((_q (send (at ldrs (id-to-shard id1 nsh))
+                          (TaoLAssocRange id1 atype pos lim (self) lref)))
+                (rep (f-await-leader lref))
+                (_ (send rto (match rep
+                               ((TaoAssocsReply _ es) (TaoAssocsReply ref es))
+                               (_ (TaoAssocsReply ref nil))))))
+           (follower-loop (make-followerstate ldrs oc cc cap hits misses nref))))
+        ((TaoFAssocCount id1 atype rto ref)
+         (let ((ck (f-ckey id1 atype)))
+           (if (has cc ck)
+             (let ((_ (send rto (TaoCountReply ref (get cc ck)))))
+               (follower-loop (make-followerstate ldrs oc cc cap (fx+ hits 1) misses lref)))
+             (let* ((_q (send (at ldrs (id-to-shard id1 nsh)) (TaoLAssocCount id1 atype (self) lref)))
+                    (rep (f-await-leader lref)))
+               (match rep
+                 ((TaoCountReply _ c)
+                  (let* ((cc1 (put (evict-one-str cc cap) ck c))
+                         (_ (send rto (TaoCountReply ref c))))
+                    (follower-loop (make-followerstate ldrs oc cc1 cap hits (fx+ misses 1) nref))))
+                 (_
+                  (let ((_ (send rto (TaoCountReply ref 0))))
+                    (follower-loop (make-followerstate ldrs oc cc cap hits (fx+ misses 1) nref)))))))))
+        ((TaoFInvalidateObj id)
+         (follower-loop (make-followerstate ldrs (del oc id) cc cap hits misses lref)))
+        ((TaoFInvalidateAssoc id1 atype)
+         (follower-loop (make-followerstate ldrs oc (del cc (f-ckey id1 atype)) cap hits misses lref)))
+        ((TaoFStats rto ref)
+         (let ((_ (send rto (TaoCacheStatsReply ref hits misses))))
+           (follower-loop fs)))
+        (TaoFStop t))))
+
+  ;; Spawn entrypoint for one TaoFollower cache actor.
+  (def- follower-entry ((ldrs (vec (pid TaoLeaderCmd))) (cap i64)) -> bool !actors
+    (follower-loop (make-followerstate ldrs (map) (map) cap 0 0 1000)))
+
+  ;; Spawn n TaoLeader shard actors.
+  (def- spawn-leaders ((i i64) (n i64) (acc (list (pid TaoLeaderCmd)))) -> (list (pid TaoLeaderCmd)) !actors
+    (if (fx>= i n)
+      (reverse acc)
+      (spawn-leaders (fx+ i 1) n (cons (spawn leader-entry (list i)) acc))))
+
+  ;; Spawn m TaoFollower read-cache actors wired to all leader shards.
+  (def- spawn-followers ((i i64) (m i64) (ldrs (vec (pid TaoLeaderCmd))) (cap i64)
+                         (acc (list (pid TaoFollowerCmd)))) -> (list (pid TaoFollowerCmd)) !actors
+    (if (fx>= i m)
+      (reverse acc)
+      (spawn-followers (fx+ i 1) m ldrs cap (cons (spawn follower-entry (list ldrs cap)) acc))))
+
+  ;; Synchronously register peer vector and all follower pids on every leader shard (zero startup race).
+  (def- wire-leaders-loop ((ldrs (vec (pid TaoLeaderCmd))) (i i64) (n i64) (foll (list (pid TaoFollowerCmd))))
+      -> bool !actors
+    (if (fx>= i n)
+      t
+      (let* ((lp (at ldrs i))
+             (r0 (fx+ 50000 (fx* i 100)))
+             (_p (send lp (TaoLSetPeers ldrs (self) r0)))
+             (_pa (await-tao r0 2000))
+             (_f (wire-followers-one lp foll (fx+ r0 1))))
+        (wire-leaders-loop ldrs (fx+ i 1) n foll))))
+
+  ;; Synchronously register every follower pid on one leader shard.
+  (def- wire-followers-one ((lp (pid TaoLeaderCmd)) (foll (list (pid TaoFollowerCmd))) (ref i64)) -> bool !actors
+    (if (null foll)
+      t
+      (let* ((_ (send lp (TaoLAddFollower (car foll) (self) ref)))
+             (_a (await-tao ref 2000)))
+        (wire-followers-one lp (cdr foll) (fx+ ref 1)))))
+
+  ;; Start a 2-tier ACR TAO social graph cluster with n-leaders shards and n-followers bounded read caches.
+  (def tao-cluster-start ((n-leaders i64) (n-followers i64) (cache-cap i64)) -> TaoCluster !actors
+    (let* ((nl (if (fx< n-leaders 1) 1 n-leaders))
+           (nf (if (fx< n-followers 1) 1 n-followers))
+           (l-list (spawn-leaders 0 nl nil))
+           (l-vec (apply vec l-list))
+           (f-list (spawn-followers 0 nf l-vec (if (fx< cache-cap 16) 16 cache-cap) nil))
+           (_w (wire-leaders-loop l-vec 0 nl f-list)))
+      (make-taocluster l-vec (apply vec f-list) nl)))
+
+  ;; Await caller reply matching correlation ref.
+  (def- await-tao ((ref i64) (tmo i64)) -> TaoReply !actors
+    (recv-match
+      ((TaoOk r) :when (= r ref) (TaoOk r))
+      ((TaoObjReply r o) :when (= r ref) (TaoObjReply r o))
+      ((TaoAssocsReply r es) :when (= r ref) (TaoAssocsReply r es))
+      ((TaoCountReply r c) :when (= r ref) (TaoCountReply r c))
+      ((TaoCacheStatsReply r h m) :when (= r ref) (TaoCacheStatsReply r h m))
+      ((TaoErr r m) :when (= r ref) (TaoErr r m))
+      ((:after tmo) (TaoErr ref "tao rpc timeout"))))
+
+  ;; Register bidirectional inverse pair on all leader shards.
+  (def- reg-inv-loop ((ldrs (vec (pid TaoLeaderCmd))) (i i64) (n i64) (a sym) (inv sym)) -> bool !actors
+    (if (fx>= i n)
+      t
+      (let* ((_ (send (at ldrs i) (TaoLRegInv a inv (self) (fx+ 200 i))))
+             (_r (await-tao (fx+ 200 i) 2000)))
+        (reg-inv-loop ldrs (fx+ i 1) n a inv))))
+
+  ;; Register bidirectional inverse association types across all shards of cluster cl.
+  (def tao-cluster-register-inverse ((cl TaoCluster) (atype sym) (inv sym)) -> bool !actors
+    (reg-inv-loop (taocluster-leaders cl) 0 (taocluster-n-shards cl) atype inv))
+
+  ;; Safe positive follower lookup handling negative fidx cleanly.
+  (def- pick-follower ((cl TaoCluster) (fidx i64)) -> (pid TaoFollowerCmd)
+    (let* ((fs (taocluster-followers cl))
+           (nf (len fs))
+           (r (fxmod fidx nf))
+           (idx (if (fx< r 0) (fx+ r nf) r)))
+      (at fs idx)))
+
+  ;; Write-through object add via follower index fidx (maintains read-your-own-writes + peer invalidation).
+  (def tao-cluster-obj-add ((cl TaoCluster) (fidx i64) (id i64) (otype sym) (data str)) -> bool !actors
+    (let* ((fp (pick-follower cl fidx))
+           (_ (send fp (TaoFObjAdd id otype data (self) 10))))
+      (match (await-tao 10 2000) ((TaoOk _) t) (_ nil))))
+
+  ;; Read-through cached object get via follower index fidx.
+  (def tao-cluster-obj-get ((cl TaoCluster) (fidx i64) (id i64)) -> (? tao/TaoObj) !actors
+    (let* ((fp (pick-follower cl fidx))
+           (_ (send fp (TaoFObjGet id (self) 11))))
+      (match (await-tao 11 2000) ((TaoObjReply _ o) o) (_ nil))))
+
+  ;; Write-through association add via follower fidx (dispatches async cross-shard inverse + cache invalidation).
+  (def tao-cluster-assoc-add ((cl TaoCluster) (fidx i64) (id1 i64) (atype sym) (id2 i64) (time i64) (data str))
+      -> bool !actors
+    (let* ((fp (pick-follower cl fidx))
+           (_ (send fp (TaoFAssocAdd id1 atype id2 time data (self) 12))))
+      (match (await-tao 12 2000) ((TaoOk _) t) (_ nil))))
+
+  ;; Fetch time-descending association range via follower fidx.
+  (def tao-cluster-assoc-range ((cl TaoCluster) (fidx i64) (id1 i64) (atype sym) (pos i64) (limit i64))
+      -> (list tao/TaoAssoc) !actors
+    (let* ((fp (pick-follower cl fidx))
+           (_ (send fp (TaoFAssocRange id1 atype pos limit (self) 13))))
+      (match (await-tao 13 2000) ((TaoAssocsReply _ es) es) (_ nil))))
+
+  ;; Read-through cached O(1) association count via follower fidx.
+  (def tao-cluster-assoc-count ((cl TaoCluster) (fidx i64) (id1 i64) (atype sym)) -> i64 !actors
+    (let* ((fp (pick-follower cl fidx))
+           (_ (send fp (TaoFAssocCount id1 atype (self) 14))))
+      (match (await-tao 14 2000) ((TaoCountReply _ c) c) (_ -1))))
+
+  ;; Return (hits . misses) cache statistics for follower fidx.
+  (def tao-cluster-follower-stats ((cl TaoCluster) (fidx i64)) -> (pair i64 i64) !actors
+    (let* ((fp (pick-follower cl fidx))
+           (_ (send fp (TaoFStats (self) 15))))
+      (match (await-tao 15 2000) ((TaoCacheStatsReply _ h m) (cons h m)) (_ (cons -1 -1)))))
+
+  ;; Stop all actors in a vector.
+  (def- stop-leaders ((ls (vec (pid TaoLeaderCmd))) (i i64) (n i64)) -> bool !actors
+    (if (fx>= i n) t (let ((_ (send (at ls i) (TaoLStop)))) (stop-leaders ls (fx+ i 1) n))))
+
+  ;; Stop all follower cache actors.
+  (def- stop-followers ((fs (vec (pid TaoFollowerCmd))) (i i64) (n i64)) -> bool !actors
+    (if (fx>= i n) t (let ((_ (send (at fs i) (TaoFStop)))) (stop-followers fs (fx+ i 1) n))))
+
+  ;; Cleanly stop all leader and follower actors in cluster cl.
+  (def tao-cluster-stop ((cl TaoCluster)) -> bool !actors
+    (let ((_f (stop-followers (taocluster-followers cl) 0 (len (taocluster-followers cl))))
+          (_l (stop-leaders (taocluster-leaders cl) 0 (taocluster-n-shards cl))))
+      t))
+)

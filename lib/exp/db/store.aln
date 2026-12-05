@@ -1,0 +1,720 @@
+;;; lib/exp/db/store.aln -- Pure MVCC persistent storage engine, secondary indexes, ColSegment & SI
+;;; 100% pure (--caps none --strict-types). Implements single authoritative commit root DbSnap,
+;;; hash & ordered secondary indexes, snapshot-keyed ColSegment SIMD projections, single-writer
+;;; strictly serializable db-exec-txn, and 4-precondition First-Committer-Wins SI.
+
+(module exp.db.store
+  (export
+    ColSegment make-colsegment colsegment-p colsegment-db-uuid colsegment-table-id
+    colsegment-snap-tx colsegment-col-idx colsegment-pks colsegment-i64s colsegment-valid
+    TableData make-tabledata tabledata-p tabledata-schema tabledata-rows tabledata-hash-idxs
+    tabledata-ord-idxs tabledata-pk-ord tabledata-col-segs
+    DbSnap make-dbsnap dbsnap-p dbsnap-db-uuid dbsnap-tx-id dbsnap-lsn dbsnap-tables dbsnap-name-to-id
+    TxnOp TxnPut TxnDel TxnSchemaReg
+    DbTxn make-dbtxn dbtxn-p dbtxn-base-snap dbtxn-staging-snap dbtxn-ops dbtxn-touched-keys
+    dbtxn-touched-tables dbtxn-lease-id dbtxn-lease-deadline
+    CommitHistEntry make-commithistentry commithistentry-tx-id commithistentry-keys
+    SnapLease make-snaplease snaplease-snap-tx snaplease-deadline-ms
+    DbEngine make-dbengine dbengine-p dbengine-snap dbengine-history dbengine-min-retained-tx
+    dbengine-leases dbengine-next-lease-id dbengine-fenced dbengine-max-mem-rows
+    db-empty-snap db-empty-engine db-create-table db-table-by-id db-table-by-name
+    db-snap-get db-snap-put db-snap-del db-snap-count db-snap-all-rows
+    db-index-eq db-index-range db-index-range-desc db-pk-range
+    db-build-col-segment db-ensure-col-segment db-col-sum-i64 db-col-sum-where-ge
+    db-txn-begin db-txn-create-table db-txn-get db-txn-put db-txn-del
+    db-exec-txn db-begin-si db-commit-si db-release-lease db-prune-history db-prune-expired)
+
+  (import result :as res)
+  (import exp.db.types :as dbt)
+  (import exp.db.btree :as bt)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Storage, Snapshot & Engine Data Structures
+  ;; ---------------------------------------------------------------------------
+
+  ;; Immutable snapshot-keyed columnar projection for SIMD i64 scans and aggregations.
+  (struct ColSegment
+    (db-uuid str)
+    (table-id i64)
+    (snap-tx i64)
+    (col-idx i64)
+    (pks i64-vec)
+    (i64s i64-vec)
+    (valid i64-vec))
+
+  ;; Persistent table state holding PK HAMT, secondary hash/ordered indexes, and optional ColSegments.
+  (struct TableData
+    (schema dbt/TableSchema)
+    (rows (map i64 dbt/DbRow))
+    (hash-idxs (map str (map str (map i64 bool))))
+    (ord-idxs (map str bt/OrdTree))
+    (pk-ord bt/OrdTree)
+    (col-segs (map i64 ColSegment)))
+
+  ;; Single authoritative immutable commit root combining all tables, indexes, and schemas.
+  (struct DbSnap
+    (db-uuid str)
+    (tx-id i64)
+    (lsn i64)
+    (tables (map i64 TableData))
+    (name-to-id (map str i64)))
+
+  ;; Staged write operation captured inside a pure transaction for WAL encoding and SI checks.
+  (data TxnOp
+    (TxnPut (table-id i64) (pk i64) (row dbt/DbRow))
+    (TxnDel (table-id i64) (pk i64))
+    (TxnSchemaReg (schema dbt/TableSchema)))
+
+  ;; Pure immutable transaction staging handle passed into deftxn bodies.
+  (struct DbTxn
+    (base-snap DbSnap)
+    (staging-snap DbSnap)
+    (ops (list TxnOp))
+    (touched-keys (map str bool))
+    (touched-tables (map i64 i64))
+    (lease-id i64)
+    (lease-deadline i64))
+
+  ;; Committed write-set summary retained for First-Committer-Wins SI overlap detection.
+  (struct CommitHistEntry
+    (tx-id i64)
+    (keys (map str bool)))
+
+  ;; Active reader or SI snapshot lease pinning conflict history until release or expiry.
+  (struct SnapLease
+    (snap-tx i64)
+    (deadline-ms i64))
+
+  ;; Complete pure database engine state tracking committed snap, SI history, leases, and fencing.
+  (struct DbEngine
+    (snap DbSnap)
+    (history (list CommitHistEntry))
+    (min-retained-tx i64)
+    (leases (map i64 SnapLease))
+    (next-lease-id i64)
+    (fenced bool)
+    (max-mem-rows i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Initialization & Schema Registration
+  ;; ---------------------------------------------------------------------------
+
+  ;; Construct an empty initial DbSnap at tx_id=0, lsn=0 with the given 16-byte db_uuid.
+  (def db-empty-snap ((db-uuid str)) -> DbSnap
+    (make-dbsnap db-uuid 0 0 (map) (map)))
+
+  ;; Construct a fresh unfenced DbEngine with configurable row-count soft memory limit.
+  (def db-empty-engine ((db-uuid str) (max-mem-rows i64)) -> DbEngine
+    (make-dbengine (db-empty-snap db-uuid) nil 0 (map) 1 nil max-mem-rows))
+
+  ;; Find the 0-based positional index of column name in schema col list, or -1 if absent.
+  (def- col-pos-loop ((cols (list dbt/ColDef)) (name str) (idx i64)) -> i64
+    (cond
+      ((null cols) -1)
+      ((equal (dbt/coldef-name (car cols)) name) idx)
+      (t (col-pos-loop (cdr cols) name (fx+ idx 1)))))
+
+  ;; Build empty hash and ordered secondary index maps from a schema's index declarations.
+  (def- init-idxs-loop ((idxs (list dbt/IndexDef))
+                        (hmap (map str (map str (map i64 bool))))
+                        (omap (map str bt/OrdTree)))
+      -> (pair (map str (map str (map i64 bool))) (map str bt/OrdTree))
+    (if (null idxs)
+      (cons hmap omap)
+      (let ((ix (car idxs)))
+        (if (dbt/indexdef-ordered ix)
+          (init-idxs-loop (cdr idxs) hmap (put omap (dbt/indexdef-name ix) (bt/ord-empty)))
+          (init-idxs-loop (cdr idxs) (put hmap (dbt/indexdef-name ix) (map)) omap)))))
+
+  ;; Register a new table schema in snap, rejecting duplicate table IDs or names fail-closed.
+  (def db-create-table ((snap DbSnap) (schema dbt/TableSchema)) -> (res/Result DbSnap dbt/DbErr)
+    (let ((tid (dbt/tableschema-id schema))
+          (tname (dbt/tableschema-name schema)))
+      (cond
+        ((has (dbsnap-tables snap) tid)
+         (res/Err (dbt/DbErrConflict (cat "duplicate table id: " (str tid)))))
+        ((has (dbsnap-name-to-id snap) tname)
+         (res/Err (dbt/DbErrConflict (cat "duplicate table name: " tname))))
+        (t
+         (let* ((ipr (init-idxs-loop (dbt/tableschema-indexes schema) (map) (map)))
+                (td (make-tabledata schema (map) (car ipr) (cdr ipr) (bt/ord-empty) (map))))
+           (res/Ok (make-dbsnap
+                     (dbsnap-db-uuid snap)
+                     (dbsnap-tx-id snap)
+                     (dbsnap-lsn snap)
+                     (put (dbsnap-tables snap) tid td)
+                     (put (dbsnap-name-to-id snap) tname tid))))))))
+
+  ;; Look up TableData by numeric table ID.
+  (def db-table-by-id ((snap DbSnap) (tid i64)) -> (res/Result TableData dbt/DbErr)
+    (if (has (dbsnap-tables snap) tid)
+      (res/Ok (get (dbsnap-tables snap) tid))
+      (res/Err (dbt/DbErrNotFound (cat "table id not found: " (str tid))))))
+
+  ;; Look up TableData by table name.
+  (def db-table-by-name ((snap DbSnap) (tname str)) -> (res/Result TableData dbt/DbErr)
+    (if (has (dbsnap-name-to-id snap) tname)
+      (db-table-by-id snap (get (dbsnap-name-to-id snap) tname))
+      (res/Err (dbt/DbErrNotFound (cat "table name not found: " tname)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Synchronous Secondary Index Maintenance & Row Point Operations
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extract the indexed column's DbVal from row using schema column positions.
+  (def- row-col-val ((schema dbt/TableSchema) (row dbt/DbRow) (col-name str)) -> dbt/DbVal
+    (let ((pos (col-pos-loop (dbt/tableschema-cols schema) col-name 0))
+          (vs (dbt/dbrow-vals row)))
+      (if (and (fx>= pos 0) (fx< pos (len vs)))
+        (at vs pos)
+        (dbt/DbNull))))
+
+  ;; Remove one row's entries from all declared hash and ordered secondary indexes.
+  (def- unindex-row-loop ((schema dbt/TableSchema) (idxs (list dbt/IndexDef)) (row dbt/DbRow)
+                          (hmap (map str (map str (map i64 bool))))
+                          (omap (map str bt/OrdTree)))
+      -> (pair (map str (map str (map i64 bool))) (map str bt/OrdTree))
+    (if (null idxs)
+      (cons hmap omap)
+      (let* ((ix (car idxs))
+             (iname (dbt/indexdef-name ix))
+             (val (row-col-val schema row (dbt/indexdef-col ix)))
+             (pk (dbt/dbrow-pk row)))
+        (if (dbt/indexdef-ordered ix)
+          (let ((tree (map-get-or omap iname (bt/ord-empty))))
+            (unindex-row-loop schema (cdr idxs) row hmap (put omap iname (bt/ord-delete tree val pk))))
+          (let* ((kstr (dbt/dbval-key-str val))
+                 (idx (map-get-or hmap iname (map)))
+                 (bucket (del (map-get-or idx kstr (map)) pk))
+                 (idx2 (if (fx= (len bucket) 0) (del idx kstr) (put idx kstr bucket))))
+            (unindex-row-loop schema (cdr idxs) row (put hmap iname idx2) omap))))))
+
+  ;; Insert one row's entries into all declared hash and ordered secondary indexes.
+  (def- index-row-loop ((schema dbt/TableSchema) (idxs (list dbt/IndexDef)) (row dbt/DbRow)
+                        (hmap (map str (map str (map i64 bool))))
+                        (omap (map str bt/OrdTree)))
+      -> (pair (map str (map str (map i64 bool))) (map str bt/OrdTree))
+    (if (null idxs)
+      (cons hmap omap)
+      (let* ((ix (car idxs))
+             (iname (dbt/indexdef-name ix))
+             (val (row-col-val schema row (dbt/indexdef-col ix)))
+             (pk (dbt/dbrow-pk row)))
+        (if (dbt/indexdef-ordered ix)
+          (let ((tree (map-get-or omap iname (bt/ord-empty))))
+            (index-row-loop schema (cdr idxs) row hmap (put omap iname (bt/ord-insert tree val pk))))
+          (let* ((kstr (dbt/dbval-key-str val))
+                 (idx (map-get-or hmap iname (map)))
+                 (bucket (put (map-get-or idx kstr (map)) pk t)))
+            (index-row-loop schema (cdr idxs) row (put hmap iname (put idx kstr bucket)) omap))))))
+
+  ;; Look up a row by primary key in table tid from immutable snapshot snap.
+  (def db-snap-get ((snap DbSnap) (tid i64) (pk i64)) -> (res/Result dbt/DbRow dbt/DbErr)
+    (match (db-table-by-id snap tid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok td)
+       (if (has (tabledata-rows td) pk)
+         (res/Ok (get (tabledata-rows td) pk))
+         (res/Err (dbt/DbErrNotFound (cat "pk not found: " (str pk))))))))
+
+  ;; Update secondary indexes for an overwrite skipping indexes whose column value did not change (HOT fast path).
+  (def- reindex-diff-loop ((schema dbt/TableSchema) (idxs (list dbt/IndexDef))
+                           (old-row dbt/DbRow) (new-row dbt/DbRow)
+                           (hmap (map str (map str (map i64 bool))))
+                           (omap (map str bt/OrdTree)))
+      -> (pair (map str (map str (map i64 bool))) (map str bt/OrdTree))
+    (if (null idxs)
+      (cons hmap omap)
+      (let* ((ix (car idxs))
+             (col (dbt/indexdef-col ix))
+             (ov (row-col-val schema old-row col))
+             (nv (row-col-val schema new-row col)))
+        (if (dbt/dbval-eq ov nv)
+          (reindex-diff-loop schema (cdr idxs) old-row new-row hmap omap)
+          (let* ((iname (dbt/indexdef-name ix))
+                 (pk (dbt/dbrow-pk new-row)))
+            (if (dbt/indexdef-ordered ix)
+              (let* ((t0 (map-get-or omap iname (bt/ord-empty)))
+                     (t1 (bt/ord-insert (bt/ord-delete t0 ov pk) nv pk)))
+                (reindex-diff-loop schema (cdr idxs) old-row new-row hmap (put omap iname t1)))
+              (let* ((ok (dbt/dbval-key-str ov))
+                     (nk (dbt/dbval-key-str nv))
+                     (idx0 (map-get-or hmap iname (map)))
+                     (ob (del (map-get-or idx0 ok (map)) pk))
+                     (idx1 (if (fx= (len ob) 0) (del idx0 ok) (put idx0 ok ob)))
+                     (nb (put (map-get-or idx1 nk (map)) pk t)))
+                (reindex-diff-loop schema (cdr idxs) old-row new-row (put hmap iname (put idx1 nk nb)) omap))))))))
+
+  ;; Validate every column value against schema arity and strict finite-float invariants.
+  (def- validate-row-vals ((vs (vec dbt/DbVal)) (i i64) (n i64)) -> (res/Result bool dbt/DbErr)
+    (if (fx>= i n)
+      (res/Ok t)
+      (match (at vs i)
+        ((dbt/DbReal r)
+         (if (dbt/db-f64-finite-p r)
+           (validate-row-vals vs (fx+ i 1) n)
+           (res/Err (dbt/DbErrConstraint "non-finite float rejected on row write"))))
+        (_ (validate-row-vals vs (fx+ i 1) n)))))
+
+  ;; Insert or replace row by PK in snap, validating row arity & finite floats and skipping unchanged secondary indexes.
+  (def db-snap-put ((snap DbSnap) (tid i64) (row dbt/DbRow)) -> (res/Result DbSnap dbt/DbErr)
+    (match (db-table-by-id snap tid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok td)
+       (let* ((schema (tabledata-schema td))
+              (vs (dbt/dbrow-vals row))
+              (ncols (len (dbt/tableschema-cols schema))))
+         (if (not (fx= (len vs) ncols))
+           (res/Err (dbt/DbErrConstraint (cat "row arity mismatch: expected " (str ncols) " got " (str (len vs)))))
+           (match (validate-row-vals vs 0 ncols)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _)
+              (let* ((idxs (dbt/tableschema-indexes schema))
+                     (rows (tabledata-rows td))
+                     (pk (dbt/dbrow-pk row))
+                     (had-old (has rows pk))
+                     (ipr1 (if had-old
+                             (reindex-diff-loop schema idxs (get rows pk) row (tabledata-hash-idxs td) (tabledata-ord-idxs td))
+                             (index-row-loop schema idxs row (tabledata-hash-idxs td) (tabledata-ord-idxs td))))
+                     (pk-ord1 (if had-old (tabledata-pk-ord td) (bt/ord-insert (tabledata-pk-ord td) (dbt/DbInt pk) pk)))
+                     (td2 (make-tabledata schema (put rows pk row) (car ipr1) (cdr ipr1) pk-ord1 (map))))
+                (res/Ok (make-dbsnap (dbsnap-db-uuid snap) (dbsnap-tx-id snap) (dbsnap-lsn snap)
+                                     (put (dbsnap-tables snap) tid td2) (dbsnap-name-to-id snap)))))))))))
+
+  ;; Delete row by PK in snap if present, updating all secondary indexes synchronously.
+  (def db-snap-del ((snap DbSnap) (tid i64) (pk i64)) -> (res/Result DbSnap dbt/DbErr)
+    (match (db-table-by-id snap tid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok td)
+       (let ((rows (tabledata-rows td)))
+         (if (not (has rows pk))
+           (res/Ok snap)
+           (let* ((schema (tabledata-schema td))
+                  (idxs (dbt/tableschema-indexes schema))
+                  (old-row (get rows pk))
+                  (ipr (unindex-row-loop schema idxs old-row (tabledata-hash-idxs td) (tabledata-ord-idxs td)))
+                  (pk-ord1 (bt/ord-delete (tabledata-pk-ord td) (dbt/DbInt pk) pk))
+                  (td2 (make-tabledata schema (del rows pk) (car ipr) (cdr ipr) pk-ord1 (map))))
+             (res/Ok (make-dbsnap (dbsnap-db-uuid snap) (dbsnap-tx-id snap) (dbsnap-lsn snap)
+                                  (put (dbsnap-tables snap) tid td2) (dbsnap-name-to-id snap)))))))))
+
+  ;; Return number of rows currently in table tid.
+  (def db-snap-count ((snap DbSnap) (tid i64)) -> i64
+    (match (db-table-by-id snap tid)
+      ((res/Err _) 0)
+      ((res/Ok td) (len (tabledata-rows td)))))
+
+  ;; Collect DbRow values for a list of PKs from rows map.
+  (def- fetch-pks-loop ((rows (map i64 dbt/DbRow)) (pks (list i64)) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+    (if (null pks)
+      (reverse acc)
+      (let ((pk (car pks)))
+        (if (has rows pk)
+          (fetch-pks-loop rows (cdr pks) (cons (get rows pk) acc))
+          (fetch-pks-loop rows (cdr pks) acc)))))
+
+  ;; Return all rows in table tid ordered by ascending primary key.
+  (def db-snap-all-rows ((snap DbSnap) (tid i64)) -> (list dbt/DbRow)
+    (match (db-table-by-id snap tid)
+      ((res/Err _) nil)
+      ((res/Ok td)
+       (let ((keys (bt/ord-to-list (tabledata-pk-ord td))))
+         (fetch-ordkeys-loop (tabledata-rows td) keys nil)))))
+
+  ;; Materialize rows from a sorted list of OrdKey entries.
+  (def- fetch-ordkeys-loop ((rows (map i64 dbt/DbRow)) (ks (list bt/OrdKey)) (acc (list dbt/DbRow)))
+      -> (list dbt/DbRow)
+    (if (null ks)
+      (reverse acc)
+      (let ((pk (bt/ordkey-pk (car ks))))
+        (if (has rows pk)
+          (fetch-ordkeys-loop rows (cdr ks) (cons (get rows pk) acc))
+          (fetch-ordkeys-loop rows (cdr ks) acc)))))
+
+  ;; Lookup matching rows using either a hash equality index or ordered secondary index.
+  (def db-index-eq ((snap DbSnap) (tid i64) (idx-name str) (val dbt/DbVal)) -> (list dbt/DbRow)
+    (match (db-table-by-id snap tid)
+      ((res/Err _) nil)
+      ((res/Ok td)
+       (cond
+         ((has (tabledata-hash-idxs td) idx-name)
+          (let* ((idx (get (tabledata-hash-idxs td) idx-name))
+                 (kstr (dbt/dbval-key-str val)))
+            (if (has idx kstr)
+              (fetch-pks-loop (tabledata-rows td) (map-keys (get idx kstr)) nil)
+              nil)))
+         ((has (tabledata-ord-idxs td) idx-name)
+          (let ((pks (bt/ord-eq-pks (get (tabledata-ord-idxs td) idx-name) val)))
+            (fetch-pks-loop (tabledata-rows td) pks nil)))
+         (t nil)))))
+
+  ;; Execute an ascending ordered range scan [lo, hi] on an ordered secondary index (limit < 0 = all).
+  (def db-index-range ((snap DbSnap) (tid i64) (idx-name str) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64))
+      -> (list dbt/DbRow)
+    (match (db-table-by-id snap tid)
+      ((res/Err _) nil)
+      ((res/Ok td)
+       (if (has (tabledata-ord-idxs td) idx-name)
+         (fetch-pks-loop (tabledata-rows td) (bt/ord-range (get (tabledata-ord-idxs td) idx-name) lo hi limit) nil)
+         nil))))
+
+  ;; Execute a descending ordered range scan [lo, hi] on an ordered secondary index (limit < 0 = all).
+  (def db-index-range-desc ((snap DbSnap) (tid i64) (idx-name str) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64))
+      -> (list dbt/DbRow)
+    (match (db-table-by-id snap tid)
+      ((res/Err _) nil)
+      ((res/Ok td)
+       (if (has (tabledata-ord-idxs td) idx-name)
+         (fetch-pks-loop (tabledata-rows td) (bt/ord-range-desc (get (tabledata-ord-idxs td) idx-name) lo hi limit) nil)
+         nil))))
+
+  ;; Execute an ascending primary-key range scan [lo-pk, hi-pk] bounded by limit (< 0 = all).
+  (def db-pk-range ((snap DbSnap) (tid i64) (lo-pk i64) (hi-pk i64) (limit i64)) -> (list dbt/DbRow)
+    (match (db-table-by-id snap tid)
+      ((res/Err _) nil)
+      ((res/Ok td)
+       (fetch-pks-loop (tabledata-rows td)
+                       (bt/ord-range (tabledata-pk-ord td) (dbt/DbInt lo-pk) (dbt/DbInt hi-pk) limit)
+                       nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Snapshot-Keyed Immutable Columnar Segment Projection & SIMD Scans
+  ;; ---------------------------------------------------------------------------
+
+  ;; Populate affine packed i64-vec arrays for one integer column in canonical PK order.
+  (def- fill-colseg-loop ((rows (map i64 dbt/DbRow)) (ks (list bt/OrdKey)) (col-idx i64) (i i64)
+                          (pks !i64-vec) (vals !i64-vec) (valid !i64-vec)) -> (tuple i64-vec i64-vec i64-vec)
+    (if (null ks)
+      (vec pks vals valid)
+      (let* ((pk (bt/ordkey-pk (car ks)))
+             (row (get rows pk))
+             (dv (at (dbt/dbrow-vals row) col-idx)))
+        (match dv
+          ((dbt/DbInt n)
+           (fill-colseg-loop rows (cdr ks) col-idx (fx+ i 1)
+                             (i64-vec-set pks i pk) (i64-vec-set vals i n) (i64-vec-set valid i 1)))
+          (_
+           (fill-colseg-loop rows (cdr ks) col-idx (fx+ i 1)
+                             (i64-vec-set pks i pk) (i64-vec-set vals i 0) (i64-vec-set valid i 0)))))))
+
+  ;; Materialize an immutable ColSegment keyed by (db_uuid, tid, snap_tx_id) with col-idx bounds check.
+  (def db-build-col-segment ((snap DbSnap) (tid i64) (col-idx i64)) -> (res/Result ColSegment dbt/DbErr)
+    (match (db-table-by-id snap tid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok td)
+       (let ((ncols (len (dbt/tableschema-cols (tabledata-schema td)))))
+         (if (or (fx< col-idx 0) (fx>= col-idx ncols))
+           (res/Err (dbt/DbErrRange (cat "col-idx out of bounds: " (str col-idx))))
+           (let* ((ks (bt/ord-to-list (tabledata-pk-ord td)))
+                  (n (len ks))
+                  (tri (fill-colseg-loop (tabledata-rows td) ks col-idx 0
+                                         (i64-vec-make n 0) (i64-vec-make n 0) (i64-vec-make n 0))))
+             (res/Ok (make-colsegment (dbsnap-db-uuid snap) tid (dbsnap-tx-id snap) col-idx
+                                      (vec-ref tri 0) (vec-ref tri 1) (vec-ref tri 2)))))))))
+
+  ;; Materialize and cache ColSegment inside snap for subsequent zero-build SIMD scans.
+  (def db-ensure-col-segment ((snap DbSnap) (tid i64) (col-idx i64)) -> (res/Result DbSnap dbt/DbErr)
+    (match (db-table-by-id snap tid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok td)
+       (if (has (tabledata-col-segs td) col-idx)
+         (res/Ok snap)
+         (match (db-build-col-segment snap tid col-idx)
+           ((res/Err e) (res/Err e))
+           ((res/Ok seg)
+            (let ((td2 (make-tabledata (tabledata-schema td) (tabledata-rows td)
+                                       (tabledata-hash-idxs td) (tabledata-ord-idxs td)
+                                       (tabledata-pk-ord td) (put (tabledata-col-segs td) col-idx seg))))
+              (res/Ok (make-dbsnap (dbsnap-db-uuid snap) (dbsnap-tx-id snap) (dbsnap-lsn snap)
+                                   (put (dbsnap-tables snap) tid td2) (dbsnap-name-to-id snap))))))))))
+
+  ;; Sum all non-null values in a ColSegment with checked 61-bit overflow detection.
+  (def- col-sum-checked-loop ((vals i64-vec) (valid i64-vec) (i i64) (n i64) (acc i64) (cnt i64)) -> (res/Result (pair i64 i64) dbt/DbErr)
+    (cond
+      ((fx>= i n) (res/Ok (cons acc cnt)))
+      ((fx= (i64-vec-ref valid i) 1)
+       (match (dbt/db-i64-add acc (i64-vec-ref vals i))
+         ((res/Err e) (res/Err e))
+         ((res/Ok nxt) (col-sum-checked-loop vals valid (fx+ i 1) n nxt (fx+ cnt 1)))))
+      (t (col-sum-checked-loop vals valid (fx+ i 1) n acc cnt))))
+
+  ;; Sum column col-idx over a snapshot-aligned ColSegment (returns (sum . non-null-count)).
+  (def db-col-sum-i64 ((seg ColSegment)) -> (res/Result (pair i64 i64) dbt/DbErr)
+    (let ((vals (colsegment-i64s seg)))
+      (col-sum-checked-loop vals (colsegment-valid seg) 0 (i64-vec-len vals) 0 0)))
+
+  ;; Filtered checked sum+count of rows where column value >= threshold over packed i64-vec.
+  (def- col-sum-ge-loop ((vals i64-vec) (valid i64-vec) (i i64) (n i64) (thresh i64) (acc i64) (cnt i64)) -> (res/Result (pair i64 i64) dbt/DbErr)
+    (cond
+      ((fx>= i n) (res/Ok (cons acc cnt)))
+      ((fx= (i64-vec-ref valid i) 1)
+       (let ((v (i64-vec-ref vals i)))
+         (if (fx>= v thresh)
+           (match (dbt/db-i64-add acc v)
+             ((res/Err e) (res/Err e))
+             ((res/Ok nxt) (col-sum-ge-loop vals valid (fx+ i 1) n thresh nxt (fx+ cnt 1))))
+           (col-sum-ge-loop vals valid (fx+ i 1) n thresh acc cnt))))
+      (t (col-sum-ge-loop vals valid (fx+ i 1) n thresh acc cnt))))
+
+  ;; Compute checked (sum . count) for all non-null entries >= threshold in ColSegment.
+  (def db-col-sum-where-ge ((seg ColSegment) (thresh i64)) -> (res/Result (pair i64 i64) dbt/DbErr)
+    (let ((vals (colsegment-i64s seg)))
+      (col-sum-ge-loop vals (colsegment-valid seg) 0 (i64-vec-len vals) thresh 0 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Transactions: Single-Writer Serializable & First-Committer-Wins SI
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build a canonical string key identifying (table-id, pk) for write-write conflict maps.
+  (def- conflict-key ((tid i64) (pk i64)) -> str
+    (cat (str tid) ":" (str pk)))
+
+  ;; Record table tid's base schema_version in the transaction's accessed-table map.
+  (def- mark-touched-table ((snap DbSnap) (tt (map i64 i64)) (tid i64)) -> (map i64 i64)
+    (if (has tt tid)
+      tt
+      (match (db-table-by-id snap tid)
+        ((res/Err _) tt)
+        ((res/Ok td) (put tt tid (dbt/tableschema-version (tabledata-schema td)))))))
+
+  ;; Begin a pure DbTxn staging context against base-snap.
+  (def db-txn-begin ((base-snap DbSnap) (lease-id i64) (lease-deadline i64)) -> DbTxn
+    (make-dbtxn base-snap base-snap nil (map) (map) lease-id lease-deadline))
+
+  ;; Stage creation of a new table schema inside pure transaction tx.
+  (def db-txn-create-table ((tx DbTxn) (schema dbt/TableSchema)) -> (res/Result DbTxn dbt/DbErr)
+    (match (db-create-table (dbtxn-staging-snap tx) schema)
+      ((res/Err e) (res/Err e))
+      ((res/Ok s2)
+       (res/Ok (make-dbtxn (dbtxn-base-snap tx) s2
+                           (cons (TxnSchemaReg schema) (dbtxn-ops tx))
+                           (dbtxn-touched-keys tx) (dbtxn-touched-tables tx)
+                           (dbtxn-lease-id tx) (dbtxn-lease-deadline tx))))))
+
+  ;; Read row pk from table tid inside tx (sees own uncommitted writes via staging-snap).
+  (def db-txn-get ((tx DbTxn) (tid i64) (pk i64)) -> (res/Result (pair DbTxn dbt/DbRow) dbt/DbErr)
+    (match (db-snap-get (dbtxn-staging-snap tx) tid pk)
+      ((res/Err e) (res/Err e))
+      ((res/Ok row)
+       (let ((tt (mark-touched-table (dbtxn-base-snap tx) (dbtxn-touched-tables tx) tid)))
+         (res/Ok (cons (make-dbtxn (dbtxn-base-snap tx) (dbtxn-staging-snap tx) (dbtxn-ops tx)
+                                   (dbtxn-touched-keys tx) tt (dbtxn-lease-id tx) (dbtxn-lease-deadline tx))
+                       row))))))
+
+  ;; Stage an insert/update of row in table tid inside pure transaction tx (skips conflict key allocation if lease-id == 0 and no SI history needed).
+  (def db-txn-put ((tx DbTxn) (tid i64) (row dbt/DbRow)) -> (res/Result DbTxn dbt/DbErr)
+    (match (db-snap-put (dbtxn-staging-snap tx) tid row)
+      ((res/Err e) (res/Err e))
+      ((res/Ok s2)
+       (let* ((lid (dbtxn-lease-id tx))
+              (tt (if (fx= lid 0) (dbtxn-touched-tables tx)
+                    (mark-touched-table (dbtxn-base-snap tx) (dbtxn-touched-tables tx) tid)))
+              (tk (if (fx= lid 0) (dbtxn-touched-keys tx)
+                    (put (dbtxn-touched-keys tx) (conflict-key tid (dbt/dbrow-pk row)) t))))
+         (res/Ok (make-dbtxn (dbtxn-base-snap tx) s2
+                             (cons (TxnPut tid (dbt/dbrow-pk row) row) (dbtxn-ops tx))
+                             tk tt lid (dbtxn-lease-deadline tx)))))))
+
+  ;; Stage a delete of pk from table tid inside pure transaction tx.
+  (def db-txn-del ((tx DbTxn) (tid i64) (pk i64)) -> (res/Result DbTxn dbt/DbErr)
+    (match (db-snap-del (dbtxn-staging-snap tx) tid pk)
+      ((res/Err e) (res/Err e))
+      ((res/Ok s2)
+       (let ((tt (mark-touched-table (dbtxn-base-snap tx) (dbtxn-touched-tables tx) tid))
+             (tk (put (dbtxn-touched-keys tx) (conflict-key tid pk) t)))
+         (res/Ok (make-dbtxn (dbtxn-base-snap tx) s2
+                             (cons (TxnDel tid pk) (dbtxn-ops tx))
+                             tk tt (dbtxn-lease-id tx) (dbtxn-lease-deadline tx)))))))
+
+  ;; Apply a chronological list of TxnOp writes onto snap.
+  (def- apply-ops-loop ((snap DbSnap) (ops (list TxnOp))) -> (res/Result DbSnap dbt/DbErr)
+    (if (null ops)
+      (res/Ok snap)
+      (match (car ops)
+        ((TxnPut tid _ row)
+         (match (db-snap-put snap tid row)
+           ((res/Err e) (res/Err e))
+           ((res/Ok s2) (apply-ops-loop s2 (cdr ops)))))
+        ((TxnDel tid pk)
+         (match (db-snap-del snap tid pk)
+           ((res/Err e) (res/Err e))
+           ((res/Ok s2) (apply-ops-loop s2 (cdr ops)))))
+        ((TxnSchemaReg schema)
+         (match (db-create-table snap schema)
+           ((res/Err e) (res/Err e))
+           ((res/Ok s2) (apply-ops-loop s2 (cdr ops))))))))
+
+  ;; Count total rows across all tables in snap for soft memory budget checks.
+  (def- total-rows-loop ((tables (map i64 TableData)) (tids (list i64)) (acc i64)) -> i64
+    (if (null tids)
+      acc
+      (total-rows-loop tables (cdr tids) (fx+ acc (len (tabledata-rows (get tables (car tids))))))))
+
+  ;; Fast-path publish skipping history list allocation when zero SI leases are pinned.
+  (def- publish-commit ((eng DbEngine) (new-snap-body DbSnap) (ops-ordered (list TxnOp))
+                        (tkeys (map str bool)) (drop-lease i64)) -> (res/Result DbEngine dbt/DbErr)
+    (let* ((old-snap (dbengine-snap eng))
+           (new-tx (fx+ (dbsnap-tx-id old-snap) 1))
+           (new-lsn (fx+ (dbsnap-lsn old-snap) (fx+ (len ops-ordered) 2)))
+           (max-r (dbengine-max-mem-rows eng)))
+      (cond
+        ((not (dbt/db-u60-valid-p new-tx)) (res/Err (dbt/DbErrRange "tx_id u60 exhausted")))
+        ((not (dbt/db-u60-valid-p new-lsn)) (res/Err (dbt/DbErrRange "lsn u60 exhausted")))
+        ((and (fx> max-r 0)
+              (fx> (total-rows-loop (dbsnap-tables new-snap-body) (map-keys (dbsnap-tables new-snap-body)) 0) max-r))
+         (res/Err (dbt/DbErrMemLimit "engine exceeded max_mem_rows")))
+        (t
+         (let* ((pub-snap (make-dbsnap (dbsnap-db-uuid old-snap) new-tx new-lsn
+                                       (dbsnap-tables new-snap-body) (dbsnap-name-to-id new-snap-body)))
+                (leases0 (dbengine-leases eng))
+                (leases1 (if (fx> drop-lease 0) (del leases0 drop-lease) leases0)))
+           (if (fx= (len leases1) 0)
+             (res/Ok (make-dbengine pub-snap nil new-tx leases1 (dbengine-next-lease-id eng) nil max-r))
+             (let* ((hist1 (cons (make-commithistentry new-tx tkeys) (dbengine-history eng)))
+                    (eng1 (make-dbengine pub-snap hist1 (dbengine-min-retained-tx eng)
+                                         leases1 (dbengine-next-lease-id eng) nil max-r)))
+               (res/Ok (db-prune-history eng1)))))))))
+
+  ;; Execute a pure transaction body serially inside the single-writer strictly serializable lane.
+  (def (db-exec-txn a) ((eng DbEngine) (body (fn (DbTxn) (res/Result (pair DbTxn a) dbt/DbErr))))
+      -> (res/Result (tuple DbEngine a (list TxnOp)) dbt/DbErr)
+    (if (dbengine-fenced eng)
+      (res/Err (dbt/DbErrUncertainWrite "writer fenced until recovery"))
+      (let* ((track-lid (if (fx> (len (dbengine-leases eng)) 0) -1 0))
+             (tx0 (db-txn-begin (dbengine-snap eng) track-lid 0)))
+        (match (funcall body tx0)
+          ((res/Err e) (res/Err e))
+          ((res/Ok pr)
+           (let* ((tx1 (car pr))
+                  (ret (cdr pr))
+                  (ops-ord (reverse (dbtxn-ops tx1))))
+             (match (publish-commit eng (dbtxn-staging-snap tx1) ops-ord (dbtxn-touched-keys tx1) 0)
+               ((res/Err e) (res/Err e))
+               ((res/Ok eng2) (res/Ok (vec eng2 ret ops-ord))))))))))
+
+  ;; Pin an immutable snapshot lease for an opt-in First-Committer-Wins SI transaction.
+  (def db-begin-si ((eng DbEngine) (now-ms i64) (lease-ms i64)) -> (pair DbEngine DbTxn)
+    (let* ((lid (dbengine-next-lease-id eng))
+           (dl (fx+ now-ms lease-ms))
+           (snap (dbengine-snap eng))
+           (leases1 (put (dbengine-leases eng) lid (make-snaplease (dbsnap-tx-id snap) dl)))
+           (eng1 (make-dbengine snap (dbengine-history eng) (dbengine-min-retained-tx eng)
+                                leases1 (fx+ lid 1) (dbengine-fenced eng) (dbengine-max-mem-rows eng))))
+      (cons eng1 (db-txn-begin snap lid dl))))
+
+  ;; Check whether any key in ks overlaps with map m.
+  (def- keys-overlap-p ((ks (list str)) (m (map str bool))) -> bool
+    (cond
+      ((null ks) nil)
+      ((has m (car ks)) t)
+      (t (keys-overlap-p (cdr ks) m))))
+
+  ;; Check whether staged write keys overlap any committed entry with tx_id > base_tx.
+  (def- hist-conflict-p ((hist (list CommitHistEntry)) (base-tx i64) (staged-ks (list str))) -> bool
+    (if (null hist)
+      nil
+      (let ((e (car hist)))
+        (cond
+          ((fx<= (commithistentry-tx-id e) base-tx) nil)
+          ((keys-overlap-p staged-ks (commithistentry-keys e)) t)
+          (t (hist-conflict-p (cdr hist) base-tx staged-ks))))))
+
+  ;; Verify every accessed table retains its exact base schema_version in current-snap.
+  (def- schema-versions-match-p ((cur DbSnap) (tt (map i64 i64)) (tids (list i64))) -> bool
+    (if (null tids)
+      t
+      (let ((tid (car tids)))
+        (match (db-table-by-id cur tid)
+          ((res/Err _) nil)
+          ((res/Ok td)
+           (if (fx= (dbt/tableschema-version (tabledata-schema td)) (get tt tid))
+             (schema-versions-match-p cur tt (cdr tids))
+             nil))))))
+
+  ;; Commit an SI transaction after validating active engine lease, db_uuid, expiry, history retention, overlap & schema versions.
+  (def db-commit-si ((eng DbEngine) (tx DbTxn) (now-ms i64))
+      -> (res/Result (pair DbEngine (list TxnOp)) dbt/DbErr)
+    (let* ((lid (dbtxn-lease-id tx))
+           (leases (dbengine-leases eng))
+           (ops-ord (reverse (dbtxn-ops tx)))
+           (tkeys (dbtxn-touched-keys tx))
+           (tt (dbtxn-touched-tables tx)))
+      (cond
+        ((dbengine-fenced eng) (res/Err (dbt/DbErrUncertainWrite "writer fenced until recovery")))
+        ((or (fx<= lid 0) (not (has leases lid)))
+         (res/Err (dbt/DbErrLeaseExpired "SI lease missing, already committed, or released")))
+        ((not (equal (dbsnap-db-uuid (dbtxn-base-snap tx)) (dbsnap-db-uuid (dbengine-snap eng))))
+         (res/Err (dbt/DbErrConflict "SI transaction db_uuid mismatch")))
+        (t
+         (let* ((lease (get leases lid))
+                (base-tx (snaplease-snap-tx lease))
+                (dl (snaplease-deadline-ms lease)))
+           (cond
+             ((not (fx= base-tx (dbsnap-tx-id (dbtxn-base-snap tx))))
+              (res/Err (dbt/DbErrConflict "SI base_tx does not match engine lease")))
+             ((fx> now-ms dl) (res/Err (dbt/DbErrLeaseExpired "SI snapshot lease expired")))
+             ((fx< base-tx (dbengine-min-retained-tx eng))
+              (res/Err (dbt/DbErrHistoryPruned "SI conflict history pruned past base_tx")))
+             ((not (schema-versions-match-p (dbengine-snap eng) tt (map-keys tt)))
+              (res/Err (dbt/DbErrConflict "schema version changed during SI txn")))
+             ((hist-conflict-p (dbengine-history eng) base-tx (map-keys tkeys))
+              (res/Err (dbt/DbErrConflict "write-write conflict detected (First-Committer-Wins SI)")))
+             (t
+              (match (apply-ops-loop (dbengine-snap eng) ops-ord)
+                ((res/Err e) (res/Err e))
+                ((res/Ok merged)
+                 (match (publish-commit eng merged ops-ord tkeys lid)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok eng2) (res/Ok (cons eng2 ops-ord)))))))))))))
+
+  ;; Release an active snapshot lease and prune obsolete conflict history entries.
+  (def db-release-lease ((eng DbEngine) (lease-id i64)) -> DbEngine
+    (let ((eng1 (make-dbengine (dbengine-snap eng) (dbengine-history eng) (dbengine-min-retained-tx eng)
+                               (del (dbengine-leases eng) lease-id) (dbengine-next-lease-id eng)
+                               (dbengine-fenced eng) (dbengine-max-mem-rows eng))))
+      (db-prune-history eng1)))
+
+  ;; Compute the minimum snap_tx pinned by any live lease, or current snap tx_id when none exist.
+  (def- min-lease-tx-loop ((leases (map i64 SnapLease)) (lids (list i64)) (cur-min i64)) -> i64
+    (if (null lids)
+      cur-min
+      (let ((stx (snaplease-snap-tx (get leases (car lids)))))
+        (min-lease-tx-loop leases (cdr lids) (if (fx< stx cur-min) stx cur-min)))))
+
+  ;; Retain only conflict history entries strictly newer than min-tx.
+  (def- keep-hist-above ((hist (list CommitHistEntry)) (min-tx i64) (acc (list CommitHistEntry)))
+      -> (list CommitHistEntry)
+    (if (null hist)
+      (reverse acc)
+      (let ((e (car hist)))
+        (if (fx> (commithistentry-tx-id e) min-tx)
+          (keep-hist-above (cdr hist) min-tx (cons e acc))
+          (reverse acc)))))
+
+  ;; Prune conflict history older than the oldest active snapshot lease watermark.
+  (def db-prune-history ((eng DbEngine)) -> DbEngine
+    (let* ((leases (dbengine-leases eng))
+           (cur-tx (dbsnap-tx-id (dbengine-snap eng)))
+           (watermark (min-lease-tx-loop leases (map-keys leases) cur-tx))
+           (new-min (if (fx> watermark (dbengine-min-retained-tx eng)) watermark (dbengine-min-retained-tx eng)))
+           (hist1 (keep-hist-above (dbengine-history eng) new-min nil)))
+      (make-dbengine (dbengine-snap eng) hist1 new-min leases (dbengine-next-lease-id eng)
+                     (dbengine-fenced eng) (dbengine-max-mem-rows eng))))
+
+  ;; Remove all leases whose deadline-ms < now-ms.
+  (def- sweep-expired-leases ((leases (map i64 SnapLease)) (lids (list i64)) (now-ms i64))
+      -> (map i64 SnapLease)
+    (if (null lids)
+      leases
+      (let* ((id (car lids))
+             (ls (get leases id)))
+        (sweep-expired-leases (if (fx< (snaplease-deadline-ms ls) now-ms) (del leases id) leases)
+                              (cdr lids) now-ms))))
+
+  ;; Evict expired SI leases as of now-ms and prune now-unpinned conflict history.
+  (def db-prune-expired ((eng DbEngine) (now-ms i64)) -> DbEngine
+    (let* ((ls0 (dbengine-leases eng))
+           (ls1 (sweep-expired-leases ls0 (map-keys ls0) now-ms)))
+      (db-prune-history (make-dbengine (dbengine-snap eng) (dbengine-history eng) (dbengine-min-retained-tx eng)
+                                       ls1 (dbengine-next-lease-id eng) (dbengine-fenced eng)
+                                       (dbengine-max-mem-rows eng))))))
